@@ -13,3 +13,28 @@ be pulled in.
   through an mprotect window instead of the slab; four mandatory soundness
   conditions, two contract touchpoints, win unmeasured. *Lands: when the
   first fresh-region builder is implemented.*
+- **[append-aware-splits](append-aware-splits.md)** — ascending-key trees
+  (change feed, changelogs) strand half-full pages under balanced splits;
+  lopsided right-edge splits + a rightmost-leaf hint; sequential-insert
+  corpus gap noted. *Lands: when split heuristics are implemented.*
+- **[descent-hints](descent-hints.md)** — DNS queries make 4-8 spatially
+  correlated gets per snapshot; a last-leaf containment hint skips most
+  branch descents. *Lands: when the read path is implemented.*
+- **[next-logical-skip](next-logical-skip.md)** — version-run skipping
+  from delta headers alone (length equality + shared >= len−w); collapse
+  scans approach plain-scan cost. *Lands: when suffix-aware iteration is
+  implemented.*
+- **[mmap-reservation-model](mmap-reservation-model.md)** — one contiguous
+  mapping at MaxSize, ftruncate growth, remap forbidden by the borrowed-
+  slice contract; segments retired to platform fallback; PROT_NONE
+  reserve-and-fix-in as the escape hatch; WILLNEED prefetch companion.
+  *Lands: when the durability/mmap spec is authored.*
+- **[write-concurrency-ladder](write-concurrency-ladder.md)** — rung 1
+  single writer + group commit + pipelining; rung 2 parallel apply inside
+  group commit, designed for via five rung-1 obligations, built when
+  apply time crowds the fsync window; publication never relaxed. *Lands:
+  when the transactions spec is authored.*
+- **[consumer-tree-mapping](consumer-tree-mapping.md)** — wholesale-drop
+  groupings map to trees (drop = subtree retirement); registry must treat
+  tens of thousands of trees as the sizing target. *Lands: when the tree
+  registry is designed.*
