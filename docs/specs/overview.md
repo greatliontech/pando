@@ -1,0 +1,131 @@
+# pando overview
+
+pando is a single-process, embedded, ordered key-value storage engine for
+Go: copy-on-write B+trees — with buffered, B-epsilon-style interior nodes
+as a per-tree option — over memory-mapped fixed-size pages,
+prefix-compressed leaves with restart groups, snapshot reads that borrow
+directly from the map, and shadow-paging durability with no log.
+
+pando targets two concrete consumers. mindns, an authoritative DNS server:
+read-dominated, values stored in DNS wire format and served without
+copying, batchy zone updates, one short read view per query. protodb, a
+protobuf database: layered multi-version concurrency control with
+hybrid-logical-clock version suffixes, atomic multi-tree commits, ranged
+tombstones, and background garbage collection, all built above the engine.
+Two prior engines inform the design: grove, the single-process proof of
+concept this engine replaces, and gmdb, the multi-process sibling whose
+mechanisms carry over wherever they are not entangled with cross-process
+coordination.
+
+## How to read these specs
+
+The settled design is split across `docs/specs/*.md`, compiled and
+verified with stipulator. Each spec opens with a scope statement, declares
+its load-bearing requirements explicitly, and is self-contained for a
+reader scoped to that file. Coverage deferrals are stipulator gap records;
+tracked work that is not requirement-shaped lives under `docs/issues/`.
+
+## Terminology
+
+**page** (term): the fixed-size unit of storage, allocation, and
+copy-on-write; every durable byte of a database belongs to exactly one
+page.
+
+**tree** (term): one named, ordered keyspace within a database — a B+tree
+of pages hanging from a per-tree root, published and versioned as part of
+the database's single root swap.
+
+**commit** (term): the act that makes a write transaction's changes
+visible: flushing its freshly written pages and performing one root swap.
+
+**root swap** (term): the atomic publication step of a commit — installing
+a new meta root that references the new per-tree roots of every tree the
+commit touched.
+
+**snapshot** (term): a read view pinned to one committed root; the unit of
+read isolation and of page-reclamation accounting.
+
+**version suffix** (term): a per-tree, fixed-width trailing region of the
+key that orders the versions of one logical key; byte order over the whole
+key is version order, and the engine sees the suffix as structure, never
+as semantics.
+
+**consumer** (term): a system embedding pando and owning every semantic
+above ordered bytes — key encodings, version meaning, retention, and
+indexing.
+
+## Root requirements
+
+**REQ-core-cow** (invariant): A page reachable from any committed root
+MUST NOT be modified in place; a mutation writes its result into freshly
+allocated pages, so every committed state remains intact until reclaimed.
+
+**REQ-core-commit-atomic** (invariant): A commit MUST publish all of its
+changes, across every tree it touched, through exactly one root swap — an
+observer sees the whole commit or none of it.
+
+**REQ-core-commit-order** (invariant): Commits MUST be totally ordered,
+each producing the sole successor of the previous committed state;
+concurrent write activity inside the engine never relaxes this order.
+
+**REQ-core-snapshot-isolation** (invariant): A snapshot MUST observe
+exactly the committed state it pinned, for its whole lifetime, regardless
+of later commits.
+
+**REQ-core-zero-copy** (behavior): Values returned by reads MUST be
+borrowed slices referencing the memory-mapped file, valid until the owning
+snapshot is released.
+
+> Keys reconstructed from prefix-compressed pages may be served from a
+> per-cursor buffer; the borrowed-reference contract covers values.
+
+**REQ-core-recovery** (behavior): Opening a database after a crash MUST
+yield the state of the most recent durable commit, with no log replay —
+the last durable meta root already denotes a complete, consistent state.
+
+**REQ-core-reclaim-safety** (invariant): A page MUST NOT be reallocated
+while it is reachable from a live snapshot's root or from the most recent
+durable meta root.
+
+> Under a relaxed sync mode the durable root lags the newest committed
+> root; a crash recovers to that older state, so the pages it references
+> stay off-limits even when no live snapshot pins them.
+
+**REQ-core-key-neutrality** (structural): The engine MUST NOT interpret
+key bytes beyond byte-lexicographic order and the tree's declared version
+suffix width; clocks, retention, version semantics, and key encodings
+belong to consumers.
+
+**REQ-core-no-merge** (structural): The public API MUST NOT expose
+user-defined merge operators or any read-time value-combination hook.
+
+## Non-goals
+
+Multi-process access. gmdb is the multi-process engine in this family;
+pando trades that capability for the freedoms of a single address space —
+in-process reader accounting, no cross-process coordination, no shared
+lock file.
+
+Sustained high-rate small independent commits. Shadow paging pays a
+root-path rewrite plus fsync per commit where a log-structured engine pays
+an append; group commit and commit pipelining narrow the gap, and the
+remainder is accepted. The boundary is revisited only if a real deployment
+presents a sustained tiny-commit rate that group commit cannot absorb.
+
+Engine-maintained secondary indexes. Consumers maintain their own indexes
+through atomic multi-tree commits; an engine-level indexer would duplicate
+that machinery without the consumer's semantics.
+
+## Design decisions
+
+| Decision | Choice | Rationale |
+|---|---|---|
+| Data structure | copy-on-write B+tree; per-tree buffered interior nodes (B-epsilon) as an option | unbuffered trees keep the pure zero-copy read path; buffering absorbs scattered small-write fan-out (postings, covers, multi-emit index entries) without changing the read contract |
+| Durability | shadow paging — dual meta slots, atomic root swap, no write-ahead log | instant open with no replay; commit is one bounded publication step; recovery is reading the newest valid meta |
+| Read path | read-only mmap, borrowed slices, restart-group prefix compression | zero-copy hot path; density from key compression rather than block compression, which would break borrowing |
+| Write path | copy into slab buffers, pwrite at commit, never write through the map | stray-pointer corruption is impossible by construction; one commit path across platforms |
+| Concurrency | many snapshot readers, single serialized commit publication | readers never block and are never blocked; writer-side concurrency below the publication point stays an implementation freedom |
+| Version storage | page-level via pinned roots and epoch-based reclamation; key-level via the consumer-declared version suffix | the engine stays semantics-free; protodb layers hybrid-logical clocks above it, mindns declares no suffix at all |
+| Key order | byte-lexicographic, no pluggable comparators | consumers use order-preserving encodings (canonical DNS name codec, bit-inverted clock suffixes); prefix compression and restart groups stay valid |
+| Checksums | 8-byte xxh3-64 page footers, on by default | bitrot defense proportional to a file format that is the single source of truth |
+| Large keys and values | inline up to a threshold, overflow extents past it, for keys and values alike | key size never bounded by page size; comparisons resolve in the inline prefix except on deep ties |
