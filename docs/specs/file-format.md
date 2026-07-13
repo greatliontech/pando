@@ -1,0 +1,222 @@
+# Node page and overflow formats
+
+This spec pins the on-disk encoding of tree node pages — leaves and
+branches — and the overflow machinery for keys and values that exceed
+their page-resident portions. Meta slots, the allocation bitmap, and the
+retired-page log are separate documents. Layout choices here were settled
+by measurement; the numbers and the losing candidates are recoverable via
+`git log --all -- spike/leaflayout spike/branchlayout`.
+
+## Terminology
+
+**entry** (term): one key/value pair as encoded in a leaf page.
+
+**restart group** (term): a run of consecutive entries opening with a
+restart entry that stores its full key; each following entry stores only
+the byte count it shares with its immediate predecessor plus its unshared
+tail.
+
+**separator** (term): a key stored by a branch page to divide two
+children; the child at or above a separator covers keys from it up to the
+next separator.
+
+**extent** (term): the bytes of a key or value past its page-resident
+portion, stored in an overflow run outside the node page.
+
+**overflow run** (term): a physically contiguous sequence of pages holding
+one extent — a head page followed by headerless follower pages.
+
+**inline threshold** (term): the per-tree byte count, written `T`, above
+which a key stores an extent; derived from the page size and the tree's
+declared layouts.
+
+**segregated leaf** (term): the leaf layout that packs entry headers and
+key bytes contiguously from the page front and value bytes, in entry
+order, in a separate region below the restart table.
+
+**interleaved leaf** (term): the leaf layout that stores each entry's
+value bytes immediately after its key bytes, with every fixed-length field
+preceding the variable bytes.
+
+**plain branch** (term): the branch layout storing full separators in
+cells addressed by an offset-and-length directory.
+
+**segregated branch** (term): the branch layout storing one shared prefix
+once, separator suffixes packed in a heap addressed by an offsets-only
+directory, and child pointers in a separate array.
+
+## Page frame
+
+**REQ-format-page-size** (wire): Pages MUST be fixed-size, a power of two
+between 4 KiB and 64 KiB chosen at database creation and immutable for the
+database's lifetime.
+
+**REQ-format-page-type** (wire): The first byte of every node and overflow
+head page MUST identify the page's type and layout variant, and a reader
+rejects a page whose type byte it does not recognize.
+
+> The type byte is what keeps layout variants per-tree and future variants
+> additive rather than format-breaking.
+
+**REQ-format-page-digest** (wire): When the database enables page
+checksums, every page except overflow-run follower pages MUST end with an
+8-byte XXH3-64 digest over the page bytes that precede it.
+
+**REQ-format-version-gate** (behavior): Opening a database whose format
+version is a recognized prior version MUST classify it by its magic and
+version fields alone, without digest verification under the current
+checksum family.
+
+> A digest family can change between format versions; requiring the
+> current family to verify a prior-family file misdiagnoses every old
+> file as corrupt, by construction.
+
+## Leaf pages
+
+**REQ-format-leaf-variants** (wire): Every leaf entry of a tree MUST be
+encoded in the tree's declared leaf layout, either the segregated leaf or
+the interleaved leaf.
+
+**REQ-format-restart-table** (wire): A leaf page MUST encode its entries
+in restart groups described by a table of fixed-size records at the
+content end, one per group in key order:
+
+| field | size | meaning |
+|---|---|---|
+| `Offset` | u16 | page offset of the group's restart entry |
+| `Count` | u8 | entries in the group |
+| reserved | u8 | zero |
+
+> Group sizes are explicit on disk, so a page outlives any change to the
+> tree's configured group-size target.
+
+**REQ-format-group-contiguity** (invariant): Leaf groups MUST pack
+contiguously in table order from the fixed header, the recorded data end
+naming the byte where the last group ends.
+
+**REQ-format-interleaved-entry** (wire): Interleaved leaf entries MUST
+place every fixed-length field before the variable bytes:
+
+| form | encoding |
+|---|---|
+| restart | `Flags` u8, `KeyLen` u16, `ValueLen` u32, key bytes, value bytes |
+| delta | `Flags` u8, `Shared` u16, `Unshared` u16, `ValueLen` u32, unshared bytes, value bytes |
+
+**REQ-format-segregated-entry** (wire): Segregated leaf entries MUST store
+headers and key bytes in the key region and locate their value by an
+absolute u16 page offset, the value's length given by the next entry's
+offset in entry order, or by the value region's end for the last entry:
+
+| form | encoding |
+|---|---|
+| restart | `Flags` u8, `KeyLen` u16, `VOff` u16, key bytes |
+| delta | `Flags` u8, `Shared` u16, `Unshared` u16, `VOff` u16, unshared bytes |
+
+**REQ-format-voff-entry-order** (invariant): Any maintenance of segregated
+value offsets MUST decide which entries to adjust by entry order, never by
+comparing value addresses.
+
+> Zero-length values make adjacent entries share a value address; an
+> address rule misclassifies the boundary entry.
+
+## Branch pages
+
+**REQ-format-branch-variants** (wire): Every separator of a tree MUST be
+encoded in the tree's declared branch layout, either the plain branch or
+the segregated branch.
+
+**REQ-format-plain-branch** (wire): A plain branch page MUST hold a
+below-first-separator child pointer, a forward directory of
+(`Offset` u16, `KeyLen` u16) records in key order, and backward-packed
+cells of full separator bytes followed by an 8-byte child pointer.
+
+**REQ-format-segregated-branch** (wire): A segregated branch page MUST
+hold the separators' shared prefix once at the content end, an
+offsets-only directory of heap-relative u16 records with one sentinel
+naming the heap's extent, suffix bytes packed in key order, and an
+8-byte-per-child pointer array below the prefix.
+
+> Offsets are heap-relative so growing the directory by one slot moves
+> the heap base without rewriting stored offsets.
+
+## Overflow
+
+**REQ-format-value-extent** (wire): A value stored outside its page MUST
+be represented by a 16-byte reference of `ExtPage` u64 and `TotalLen` u64
+with an entry-header flag marking the form; the interleaved leaf stores
+the reference in place of the inline value, and the segregated leaf
+stores it as the entry's value-region content.
+
+**REQ-format-key-extent** (wire): A key longer than the inline threshold
+MUST store its first `T` bytes as the entry's resident key and the
+remainder in an extent named by a 12-byte reference of `ExtPage` u64 and
+`TotalLen` u32; the interleaved leaf places the reference after the
+resident bytes, and the segregated leaf prepends it to the entry's
+value-region content.
+
+> Reference placement in the value region keeps the segregated search
+> region pure key bytes; the reference is read only when a comparison
+> ties through all resident bytes.
+
+**REQ-format-key-extent-cut** (invariant): The resident/extent cut of an
+overflow key MUST fall at absolute key byte `T` regardless of the holding
+page's state, so that moving the key between pages carries the extent by
+reference.
+
+**REQ-format-overflow-singleton** (invariant): An overflow-key leaf entry
+MUST be the restart entry of a group of one; delta entries never share
+bytes with or against a key whose bytes are not page-resident.
+
+**REQ-format-branch-overflow-marker** (wire): A branch cell holding an
+overflow separator MUST mark the form in bit 15 of its directory record —
+the `KeyLen` field in the plain branch, the offset field in the
+segregated branch — with the resident portion covering the separator from
+the page prefix's end to `T`.
+
+**REQ-format-inline-threshold** (wire): The inline threshold MUST be
+derived from the page size and the tree's declared leaf and branch
+layouts such that every page type can always hold two entries of
+worst-case overflow form.
+
+**REQ-format-run-contiguity** (wire): An overflow run MUST occupy
+physically consecutive pages, its follower pages carrying no header and
+no digest footer, so a value of any size is one contiguous byte range.
+
+> This is what keeps the zero-copy value contract unconditional: a
+> per-page footer would punch holes through a multi-page value.
+
+**REQ-format-run-digest** (wire): When the database enables page
+checksums, an overflow run's head page MUST carry an XXH3-64 digest over
+the extent bytes, verified on first access per transaction.
+
+**REQ-format-extent-conservation** (invariant): Every extent MUST be
+referenced by exactly one live entry or separator, or be retired; a path
+that removes or replaces entries without visiting them individually —
+bulk subtree retirement, in-place displacement — retires the extents it
+unreferences.
+
+> The two demonstrated leak shapes are rewrite paths that displace an
+> entry without freeing its extent, and whole-subtree retirement that
+> frees interior pages without walking the separators they hold.
+
+> A version suffix can fall inside a key's extent when the logical key
+> alone exceeds `T`; comparisons between versions of such a key then
+> resolve through extent reads. This degradation is accepted — it
+> requires logical keys near the page-size scale — and the engine's
+> statistics surface is expected to count extent-resolved comparisons so
+> a workload that hits this path is visible in production.
+
+## Design decisions
+
+| Decision | Choice | Rationale |
+|---|---|---|
+| Leaf field order | fixed-length fields before variable bytes | next-entry arithmetic overlaps the key copy; measured faster on both tested microarchitectures, never slower |
+| Leaf default layout | segregated | densest on every corpus, best full-page decode, top-tier point search; mutation pays a bounded splice premium borne by write-heavy trees, which pick interleaved |
+| Delta base | immediate predecessor | anchored deltas provably never compress better (sorted-lcp) and their splice is not cheaper |
+| Group-size default | 6 | search latency rises steadily with group size while density saturates at 6; explicit on-disk counts make the default freely tunable per tree |
+| Branch default layout | plain for small hot trees, segregated for large trees | separator minimization already removes most compression opportunity; full keys are the latency floor, segregation buys up to +42% fanout where prefixes survive |
+| Branch prefix truncation alone | rejected | dominated: identical to plain at zero prefix, slower than plain and less dense than segregated otherwise |
+| Delta-compressed branches | rejected | probe-mix-sensitive latency, rebuild-class splice, narrow density niche |
+| Key extent reference size | 12 bytes, u32 length | keys beyond 4 GiB are outside any consumer's space; 4 bytes matter in the interleaved search path |
+| Value extent reference size | 16 bytes, u64 length | value refs never sit in a search path, so the width is free; no cap forced on value size |
+| Run digest granularity | whole-run, head-resident | preserves follower contiguity; verification amortizes per transaction like page digests |
