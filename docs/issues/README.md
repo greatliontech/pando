@@ -43,6 +43,11 @@ be pulled in.
   windows; dispatch settled by measurement (interface +~2ns/op, generic
   with realistic bodies +~7% and slowest); inner loops duplicated, not
   abstracted. *Lands: when the package layout is drawn.*
+- **[dst-verification](dst-verification.md)** — crash-schedule verification
+  rides the godst DST tier (protodb-proven: dst build tag, bubble tests);
+  pager effects stay behind fault-injectable seams; the anchored reclaim
+  bound gets adjudicated in-model. *Lands: when the durability spec is
+  authored.*
 - **[bepsilon-branch-format](bepsilon-branch-format.md)** — the buffered
   branch is in pando's identity but absent from the file-format spec;
   declares the gap: layout spike (corpora synthesizable from consumer
