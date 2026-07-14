@@ -38,3 +38,15 @@ be pulled in.
   groupings map to trees (drop = subtree retirement); registry must treat
   tens of thousands of trees as the sizing target. *Lands: when the tree
   registry is designed.*
+- **[package-architecture](package-architecture.md)** — the node algebra
+  as the btree/page seam; node byte-pure, tree format-blind, pager owns
+  windows; dispatch settled by measurement (interface +~2ns/op, generic
+  with realistic bodies +~7% and slowest); inner loops duplicated, not
+  abstracted. *Lands: when the package layout is drawn.*
+- **[bepsilon-branch-format](bepsilon-branch-format.md)** — the buffered
+  branch is in pando's identity but absent from the file-format spec;
+  declares the gap: layout spike (corpora synthesizable from consumer
+  contracts), then wire requirements superseding the branch-variants
+  clause; implementation sequenced after the plain tree as its
+  differential oracle. *Lands: before buffered-tree implementation
+  begins.*
