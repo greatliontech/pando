@@ -42,14 +42,30 @@ func exactProp(l Layout, page []byte) suffixProp {
 func TestSuffixPropConservative(t *testing.T) {
 	c := HLCCorpus(3000)
 	sp := seg{name: "segkeys"}
+	// Interleave: evens become residents, odds an IN-RANGE insert pool —
+	// building the page from a sorted prefix leaves every pool key beyond
+	// the resident range, which killed the insert path entirely in the
+	// first version of this test (0 inserts executed; delete-only churn is
+	// trivially conservative).
+	var half, pool []Entry
+	for i, e := range c.Entries {
+		if i%2 == 0 {
+			half = append(half, e)
+		} else {
+			pool = append(pool, e)
+		}
+	}
 	page := make([]byte, PageSize)
-	n := sp.Build(page, c.Entries)
+	n := sp.Build(page, half)
 	if n < 2*groupTarget {
 		t.Fatalf("only %d entries fit", n)
 	}
 	prop := exactProp(sp, page) // rebuild: exact
-	resident := slices.Clone(c.Entries[:n])
-	pool := c.Entries[n:]
+	resident := slices.Clone(half[:n])
+	maxKey := resident[len(resident)-1].Key
+	pool = slices.DeleteFunc(slices.Clone(pool), func(e Entry) bool {
+		return bytes.Compare(e.Key, maxKey) > 0
+	})
 	// Slack so inserts fit.
 	for i := 0; i < 6; i++ {
 		v := resident[len(resident)-1]
@@ -59,8 +75,9 @@ func TestSuffixPropConservative(t *testing.T) {
 		resident = resident[:len(resident)-1]
 	}
 	r := rnd(77)
+	inserts := 0
 	for op := 0; op < 300; op++ {
-		if r.IntN(2) == 0 && len(resident) > 2*groupTarget {
+		if r.IntN(2) == 0 && len(resident) > groupTarget {
 			i := r.IntN(len(resident))
 			if !sp.Delete(page, resident[i].Key) {
 				t.Fatalf("op %d: delete failed", op)
@@ -70,12 +87,10 @@ func TestSuffixPropConservative(t *testing.T) {
 		} else if len(pool) > 0 {
 			e := pool[0]
 			pool = pool[1:]
-			if bytes.Compare(e.Key, c.Entries[n-1].Key) > 0 {
-				continue // outside the page's range in a real tree
-			}
 			if sp.Insert(page, e) {
 				resident = append(resident, e)
 				prop.widen(wallOf(e.Key))
+				inserts++
 			}
 		}
 		exact := suffixProp{min: ^uint64(0), max: 0}
@@ -86,6 +101,9 @@ func TestSuffixPropConservative(t *testing.T) {
 			t.Fatalf("op %d: property [%d,%d] fails to cover exact [%d,%d]",
 				op, prop.min, prop.max, exact.min, exact.max)
 		}
+	}
+	if inserts < 25 {
+		t.Fatalf("insert path under-exercised: %d inserts", inserts)
 	}
 	// Rebuild restores exactness (the CoW rewrite path).
 	sort := slices.Clone(resident)
@@ -106,7 +124,10 @@ func TestSuffixPropConservative(t *testing.T) {
 }
 
 // BenchmarkSuffixPropWiden prices the maintenance: the seg splice
-// delete+reinsert cycle with and without the per-insert widen.
+// delete+reinsert cycle with and without the per-insert EXTRACT+WIDEN
+// (the measured delta covers suffix extraction plus the compares; the
+// saturated property under-prices the store branch slightly — both noted
+// so the claim's wording matches what was measured).
 func BenchmarkSuffixPropWiden(b *testing.B) {
 	c := HLCCorpus(3000)
 	for _, widen := range []bool{false, true} {

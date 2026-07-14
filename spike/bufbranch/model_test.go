@@ -25,23 +25,36 @@ func TestModelConservation(t *testing.T) {
 	}
 }
 
-// TestModelSanity: ordering properties the model must reproduce — a
-// buffered tree never dirties MORE leaf pages than plain (drains batch
-// same-leaf messages), and a sequential stream (multiemit's timestamp
-// field alone would be one) keeps plain competitive.
+// TestModelSanity pins two DIRECTIONAL behaviors, not a universal law:
+// large buffers batch scattered streams below plain's leaf events — but a
+// SMALL buffer on a BURST-LOCAL stream legitimately dirties MORE leaves
+// than plain (drain boundaries straddle bursts), which is the genuine
+// mechanism behind geo's net-negative and is pinned here as intentional.
 func TestModelSanity(t *testing.T) {
 	s := Postings(600)
 	plain := RunModel(s, ModelCfg{LeafCap: 60, Fanout: 100, BufCap: 0})
 	buf := RunModel(s, ModelCfg{LeafCap: 60, Fanout: 100, BufCap: 154})
 	if buf.LeafEvents > plain.LeafEvents {
-		t.Fatalf("buffered dirties more leaves than plain: %d > %d", buf.LeafEvents, plain.LeafEvents)
+		t.Fatalf("large buffer dirties more leaves than plain on scattered stream: %d > %d",
+			buf.LeafEvents, plain.LeafEvents)
+	}
+	g := GeoCovers(4000)
+	gPlain := RunModel(g, ModelCfg{LeafCap: 60, Fanout: 100, BufCap: 0})
+	gBuf := RunModel(g, ModelCfg{LeafCap: 60, Fanout: 100, BufCap: 39})
+	if gBuf.LeafEvents <= gPlain.LeafEvents {
+		t.Fatalf("expected burst-straddling overshoot on geo/smallbuf: %d <= %d",
+			gBuf.LeafEvents, gPlain.LeafEvents)
 	}
 }
 
 // TestModelResults logs the decision table: write-amplification of plain
-// vs buffered configurations across the three consumer streams, plus the
-// effective per-message CPU estimate combining Stage A lifecycle constants
-// (buffer append+drain per message per level) with the event counts.
+// vs buffered configurations across the three consumer streams.
+//
+// The C/F (epsilon) law, stated precisely: leaf events are set by level-1
+// drain batching, so configurations with equal C/F produce NEAR-equal
+// leaf-event counts for scattered streams (inpage77/F50 vs spill154/F100,
+// both C/F=1.54: within 0.2-0.8%) while clustered streams diverge (geo
+// 4-12%) — an approximate law for uniform scatter, never an identity.
 func TestModelResults(t *testing.T) {
 	cfgs := []ModelCfg{
 		{Name: "plain", LeafCap: 60, Fanout: 100, BufCap: 0},
@@ -51,6 +64,11 @@ func TestModelResults(t *testing.T) {
 		// Stage A measured spill capacity ~152 at separator load 50: the
 		// epsilon dial C/F=3, the deepest measured point.
 		{Name: "spill152/f50", LeafCap: 60, Fanout: 50, BufCap: 152},
+		// Pessimistic bound: spill's sidecar is a second page the base
+		// accounting does not price; this row doubles every buffered-node
+		// event. The true spill cost lies between the spill rows and these.
+		{Name: "spill154-2x", LeafCap: 60, Fanout: 100, BufCap: 154, SidecarBound: true},
+		{Name: "spill152/f50-2x", LeafCap: 60, Fanout: 50, BufCap: 152, SidecarBound: true},
 	}
 	for _, s := range Streams() {
 		var plainTotal int

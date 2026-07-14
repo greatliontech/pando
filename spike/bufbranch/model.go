@@ -21,6 +21,10 @@ type ModelCfg struct {
 	LeafCap int // entries per leaf page
 	Fanout  int // children per interior node
 	BufCap  int // messages per interior node buffer; 0 = plain B+tree
+	// SidecarBound doubles buffered-node dirty events: the pessimistic
+	// bound for spill configurations, whose buffer spans a second page the
+	// base accounting does not price.
+	SidecarBound bool
 }
 
 // ModelResult is the touch-count outcome of one (stream, config) run.
@@ -105,6 +109,9 @@ func (t *simTree) push(level, node, leaf, epoch int) {
 		t.bufs[level] = map[int][]int{}
 	}
 	t.dirty(level, node, epoch)
+	if t.cfg.SidecarBound {
+		t.dirty(level, -node-1, epoch) // phantom sidecar page, epoch-merged
+	}
 	t.bufs[level][node] = append(t.bufs[level][node], leaf)
 	if len(t.bufs[level][node]) >= t.cfg.BufCap {
 		t.drainNode(level, node, epoch)
@@ -112,6 +119,13 @@ func (t *simTree) push(level, node, leaf, epoch int) {
 }
 
 func (t *simTree) drainNode(level, node, epoch int) {
+	// The drained node itself rewrites (stream-time drains epoch-merge
+	// away with the triggering push; final-flush drains would otherwise
+	// go uncounted).
+	t.dirty(level, node, epoch)
+	if t.cfg.SidecarBound {
+		t.dirty(level, -node-1, epoch)
+	}
 	msgs := t.bufs[level][node]
 	delete(t.bufs[level], node)
 	for _, leaf := range msgs {
