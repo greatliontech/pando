@@ -21,6 +21,10 @@ type Msg struct {
 type Stream struct {
 	Name string
 	Msgs []Msg
+	// Bursts holds the message count of each arrival burst (one document,
+	// one geometry cover, one multi-emit fan-out) — the consumer's natural
+	// commit unit, which the tree-tier model uses as its dirty-page epoch.
+	Bursts []int
 }
 
 func rnd(seed uint64) *rand.Rand { return rand.New(rand.NewPCG(seed, seed^0x9e3779b97f4a7c15)) }
@@ -84,11 +88,13 @@ func Postings(nDocs int) Stream {
 	}
 	z := newZipf(vocabSize, 1.07)
 	var msgs []Msg
+	var bursts []int
 	seen := make(map[int]struct{}, 256)
 	for d := 0; d < nDocs; d++ {
 		doc := randBytes(r, 8)
 		nTok := 50 + r.IntN(200)
 		clear(seen)
+		start := len(msgs)
 		for len(seen) < nTok {
 			t := z.draw(r)
 			if _, dup := seen[t]; dup {
@@ -101,8 +107,9 @@ func Postings(nDocs int) Stream {
 			k = append(k, doc...)
 			msgs = append(msgs, Msg{Key: k, Val: randBytes(r, 4+r.IntN(16))})
 		}
+		bursts = append(bursts, len(msgs)-start)
 	}
-	return Stream{Name: "postings", Msgs: msgs}
+	return Stream{Name: "postings", Msgs: msgs, Bursts: bursts}
 }
 
 // GeoCovers: per geometry, a burst of 4-12 hierarchically clustered cell
@@ -113,6 +120,7 @@ func Postings(nDocs int) Stream {
 func GeoCovers(nGeoms int) Stream {
 	r := rnd(202)
 	var msgs []Msg
+	var bursts []int
 	for g := 0; g < nGeoms; g++ {
 		center := r.Uint64()
 		pk := randBytes(r, 8)
@@ -125,8 +133,9 @@ func GeoCovers(nGeoms int) Stream {
 			k = append(k, pk...)
 			msgs = append(msgs, Msg{Key: k, Val: nil})
 		}
+		bursts = append(bursts, n)
 	}
-	return Stream{Name: "geo", Msgs: msgs}
+	return Stream{Name: "geo", Msgs: msgs, Bursts: bursts}
 }
 
 // MultiEmit: composite secondary-index maintenance — per document, one
@@ -139,6 +148,7 @@ func MultiEmit(nDocs int) Stream {
 	enum := newZipf(100, 1.2)
 	ts := uint64(1_700_000_000_000)
 	var msgs []Msg
+	var bursts []int
 	for d := 0; d < nDocs; d++ {
 		pk := randBytes(r, 8)
 		ts += uint64(1 + r.IntN(1000))
@@ -152,8 +162,9 @@ func MultiEmit(nDocs int) Stream {
 		emit(0, binary.BigEndian.AppendUint64(nil, ts))
 		emit(1, []byte{byte(enum.draw(r))})
 		emit(2, randBytes(r, 12))
+		bursts = append(bursts, 3)
 	}
-	return Stream{Name: "multiemit", Msgs: msgs}
+	return Stream{Name: "multiemit", Msgs: msgs, Bursts: bursts}
 }
 
 // Streams returns the three workloads at model scale.
