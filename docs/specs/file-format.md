@@ -45,6 +45,12 @@ cells addressed by an offset-and-length directory.
 once, separator suffixes packed in a heap addressed by an offsets-only
 directory, and child pointers in a separate array.
 
+**message** (term): one buffered write — an operation byte, a key, and a
+value — awaiting application further down the tree.
+
+**message buffer** (term): the sorted run of messages a buffered branch
+holds in its free gap, drained toward children when full.
+
 ## Page frame
 
 **REQ-format-page-size** (wire): Pages MUST be fixed-size, a power of two
@@ -122,8 +128,8 @@ comparing value addresses.
 ## Branch pages
 
 **REQ-format-branch-variants** (wire): Every separator of a tree MUST be
-encoded in the tree's declared branch layout, either the plain branch or
-the segregated branch.
+encoded in the tree's declared branch layout — the plain branch, the
+segregated branch, or the segregated branch with a message buffer.
 
 **REQ-format-plain-branch** (wire): A plain branch page MUST hold a
 below-first-separator child pointer, a forward directory of
@@ -138,6 +144,54 @@ naming the heap's extent, suffix bytes packed in key order, and an
 
 > Offsets are heap-relative so growing the directory by one slot moves
 > the heap base without rewriting stored offsets.
+
+## Message buffers
+
+**REQ-format-buffered-branch** (wire): A buffered branch page MUST be a
+bit-valid segregated branch whose message buffer occupies only the free
+gap between the suffix heap and the pointer array, so that descending the
+page never reads buffer state and an empty buffer costs nothing.
+
+**REQ-format-buffer-window** (invariant): Buffer bookkeeping MUST occupy
+only the gap; a page whose gap cannot hold the bookkeeping carries no
+buffer state at all.
+
+> The demonstrated violation: at high separator loads the gap shrinks
+> below the bookkeeping size, and unguarded meta writes stomp the suffix
+> heap — corrupting separators while the descend identity silently breaks.
+
+**REQ-format-message-encoding** (wire): Buffered messages MUST be encoded
+as a sorted run in key order, arrival-stable within a key:
+
+| field | encoding |
+|---|---|
+| run meta | `Count` u16, `Bytes` u16 at the region top |
+| offset table | u16 per message, growing down from the meta |
+| message | `Op` u8, `KLen` u16, `VLen` u16, key bytes, value bytes |
+
+**REQ-format-buffer-fence** (wire): A message buffer MAY carry a fence — a
+conservative key-prefix band of `MinLen` u8, `MaxLen` u8, and two 24-byte
+prefixes — that reads consult before searching the run; the fence widens
+on append and resets only when the buffer empties.
+
+**REQ-format-buffer-sidecar** (wire): A message buffer MAY extend into one
+sidecar overflow page holding a second sorted run of older messages; the
+in-page run holds strictly newer messages than the sidecar run, and a
+drain merges the two with the sidecar's entries first on equal keys.
+
+## Page suffix bounds
+
+**REQ-format-suffix-bounds** (wire): Every node page of a tree with a
+declared version suffix MUST carry a 16-byte pair of the minimum and
+maximum suffix wall-clock values reachable through it, maintained
+conservatively — widened on mutation, never narrowed in place, recomputed
+exactly on page rebuild.
+
+> The bounds are a cold-subtree skipper for changed-since-T scans; under
+> logical-key-major sort, warm pages span wide time ranges and
+> point-in-time reads prune poorly. Per-child bounds were rejected on
+> fanout arithmetic (8 to 24 bytes per child); per-page bounds cost 16
+> bytes and copy-on-write path rewrites make interior maintenance free.
 
 ## Overflow
 
@@ -220,3 +274,8 @@ unreferences.
 | Key extent reference size | 12 bytes, u32 length | keys beyond 4 GiB are outside any consumer's space; 4 bytes matter in the interleaved search path |
 | Value extent reference size | 16 bytes, u64 length | value refs never sit in a search path, so the width is free; no cap forced on value size |
 | Run digest granularity | whole-run, head-resident | preserves follower contiguity; verification amortizes per transaction like page digests |
+| Buffer organization | sorted run | beats append logs on the full message lifecycle and on reads, both measured rounds; child-tagged logs dominated |
+| Buffer fence | optional | costs 11-16ns per message, buys ~8x on out-of-band reads; value depends on band width at the node's level |
+| Buffer placement and flush policy | runtime choices, one wire shape | in-page and sidecar-extended buffers share the encoding; the tree-tier model prices the trade per workload (spill wins scattered and hot-spot streams, is unproven for burst-local ones) |
+| Per-tree buffering | epsilon dial, including off | burst-local workloads measured net-negative under buffering — a geo-shaped tree declares no buffer and pays nothing by construction |
+| Suffix bounds granularity | per page, not per child | per-child costs ~40% fanout on exactly the trees that want the property |

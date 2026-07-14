@@ -48,10 +48,8 @@ be pulled in.
   pager effects stay behind fault-injectable seams; the anchored reclaim
   bound gets adjudicated in-model. *Lands: when the durability spec is
   authored.*
-- **[bepsilon-branch-format](bepsilon-branch-format.md)** — the buffered
-  branch is in pando's identity but absent from the file-format spec;
-  declares the gap: layout spike (corpora synthesizable from consumer
-  contracts), then wire requirements superseding the branch-variants
-  clause; implementation sequenced after the plain tree as its
-  differential oracle. *Lands: before buffered-tree implementation
-  begins.*
+- **[bepsilon-branch-format](bepsilon-branch-format.md)** — the format
+  work is done (spike + wire requirements landed); what remains parked is
+  the sequencing obligation: plain tree first as the buffered tree's
+  differential oracle, flush policy workload-gated behind counters.
+  *Lands: when the tree implementation is planned.*
