@@ -1,6 +1,6 @@
 # Buffered-tree implementation sequencing
 
-Lands: when the tree implementation is planned.
+Lands: 7.
 
 The buffered-branch format work this issue originally declared is done:
 spike (three stages, reviewed) and wire requirements in the file-format

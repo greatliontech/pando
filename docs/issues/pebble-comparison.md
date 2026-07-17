@@ -1,8 +1,6 @@
 # Pebble comparison suite: the protodb-shaped measurements
 
-Lands: when the write path, snapshots, and reclamation exist to
-measure — after build-out and first-principles optimization, not
-before.
+Lands: 9.
 
 Framing: pando is a product in its own right; this comparison informs
 the protodb-swap decision, it is not a build gate. The engine is built

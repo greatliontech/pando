@@ -1,7 +1,7 @@
 # Consumer contract digests: what the engine API must satisfy
 
-Lands: when the engine API / transactions / MVCC-support specs are
-authored.
+Lands: 4 — the commit and write-shape items bind there; the read-path
+operation set is redeferred with a fresh trigger at that gate.
 
 Condensed from full walks of both consumers (sources: protodb
 docs/specs/engine-interface.md, mvcc.md, pitr.md, watch.md and its

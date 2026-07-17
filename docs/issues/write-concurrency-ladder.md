@@ -1,6 +1,7 @@
 # Write concurrency: the ladder and rung 1's obligations
 
-Lands: when the transactions spec is authored.
+Lands: 3 — the allocator and commit-boundary obligations bind there;
+the rest is redeferred with a fresh trigger at that gate.
 
 Settled direction, sequencing not scope. Publication is never relaxed —
 one serialized root swap is what makes commit atomicity and total order

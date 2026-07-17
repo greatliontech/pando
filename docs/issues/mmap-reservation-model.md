@@ -1,6 +1,6 @@
 # Mmap reservation model: one contiguous mapping, ftruncate growth
 
-Lands: when the durability/mmap spec is authored.
+Lands: 3.
 
 Settled direction. Map the file once at MaxSize — mapping beyond EOF is
 legal; pages past EOF fault only if touched, and readers are gated by the

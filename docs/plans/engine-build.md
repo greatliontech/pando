@@ -2,7 +2,7 @@
 
 Derived from docs/specs/overview.md and docs/specs/file-format.md.
 
-- [ ] 1. Triage gate; module bootstrap and package skeleton along the
+- [x] 1. Triage gate; module bootstrap and package skeleton along the
       node-algebra seam (node byte-pure, tree format-blind, pager owns
       windows).
 - [ ] 2. Page tier: promote the spike leaf and branch layouts into

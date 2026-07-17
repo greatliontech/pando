@@ -1,6 +1,6 @@
 # Per-transaction descent hints for correlated point reads
 
-Lands: when the read path is implemented.
+Lands: 5.
 
 One DNS query is 4-8 point gets within one snapshot against one tree, and
 the keys are spatially correlated by construction: under the

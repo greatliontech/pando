@@ -1,6 +1,6 @@
 # Append-aware split policy and right-edge descent hint
 
-Lands: when leaf/branch split heuristics are implemented.
+Lands: 4.
 
 Both consumers carry append-shaped trees: the protodb change feed is
 keyed (commit-HLC, seq) ascending, the mindns changelog (serial, seq)

@@ -1,10 +1,12 @@
 # Cursor materialization failure and page-tier purity contracts
 
-Lands: when the tree/cursor spec is first authored.
+Lands: 2 — page-tier purity binds the page packages there; the cursor
+materialization choke point is redeferred with a fresh trigger at that
+gate.
 
 Two contracts proven necessary in the sibling multi-process engine's
-overflow-key landing have no home spec in this corpus yet; they must be
-folded into the tree/cursor document when it exists.
+overflow-key landing; they fold into the page packages' boundary rules
+and the cursor implementation as those are built.
 
 **Cursor materialization choke point.** Full keys (including extent
 reassembly for overflow keys) materialize at exactly one cursor point, so

@@ -1,7 +1,8 @@
 # gmdb backport ledger
 
-Lands: when the corresponding spec documents are authored (durability,
-free-space, mmap strategy, transactions).
+Lands: 3 — pager-tier items land there; every later-binding item
+(reclamation, bulk load, transactions, maintenance, tree-tier tests)
+is redeferred with a fresh trigger at that gate.
 
 Mechanisms from the multi-process sibling worth carrying into the
 single-process engine, from a full spec walk plus its overflow-landing

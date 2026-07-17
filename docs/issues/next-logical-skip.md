@@ -1,6 +1,6 @@
 # NextLogical: version-run skipping in O(1) header arithmetic
 
-Lands: when suffix-aware iteration is implemented.
+Lands: 5.
 
 Version-collapse scans want one result per logical key: take the newest
 version, skip the rest. For a tree with declared version-suffix width w,

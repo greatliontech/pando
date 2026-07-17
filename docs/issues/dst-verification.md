@@ -1,6 +1,6 @@
 # Durability verification rides the godst DST tier
 
-Lands: when the durability/transactions spec is authored.
+Lands: 3.
 
 Crash-schedule verification — recovery always lands on a consistent
 root; no page reachable from any recoverable state is ever reclaimed;
