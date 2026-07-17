@@ -162,7 +162,7 @@ func TestBufferedDescendUntouched(t *testing.T) {
 			}
 			for i := 0; i < len(msgs); i += 13 {
 				k := msgs[i].Key
-				if buf.Descend(cfg, page, k) != seg.Descend(cfg, plain, k) {
+				if buf.Descend(cfg, page, k, nil) != seg.Descend(cfg, plain, k, nil) {
 					t.Fatalf("%s/s%d: descend diverges from plain page for %x", cfgName(cfg), load, k)
 				}
 			}
@@ -254,7 +254,7 @@ func TestBufferTightGapNoStomp(t *testing.T) {
 				t.Fatal("bytes above the buffer window differ from plain")
 			}
 			for i := 0; i < len(seps); i += 7 {
-				if buf.Descend(cfg, page, seps[i].Key) != seg.Descend(baseCfg, plain, seps[i].Key) {
+				if buf.Descend(cfg, page, seps[i].Key, nil) != seg.Descend(baseCfg, plain, seps[i].Key, nil) {
 					t.Fatal("descend diverges on the tight-gap page")
 				}
 			}
@@ -281,17 +281,17 @@ func TestBufferedSpliceDrainFirst(t *testing.T) {
 				}
 			}
 			extra := Sep{Key: append(bytes.Clone(seps[0].Key), 0x01), Ptr: 999}
-			if l.InsertSep(cfg, page, extra) {
+			if l.InsertSep(cfg, page, extra, nil) {
 				t.Fatal("separator insert accepted with a non-empty buffer")
 			}
-			if l.DeleteSep(cfg, page, seps[1].Key) {
+			if _, ok := l.DeleteSep(cfg, page, seps[1].Key, nil); ok {
 				t.Fatal("separator delete accepted with a non-empty buffer")
 			}
 			l.DrainBuffer(cfg, page, func(Msg) {})
-			if !l.InsertSep(cfg, page, extra) {
+			if !l.InsertSep(cfg, page, extra, nil) {
 				t.Fatal("separator insert failed after drain")
 			}
-			if !l.DeleteSep(cfg, page, seps[1].Key) {
+			if _, ok := l.DeleteSep(cfg, page, seps[1].Key, nil); !ok {
 				t.Fatal("separator delete failed after drain")
 			}
 			// The re-initialized buffer at the new geometry works.
@@ -302,7 +302,7 @@ func TestBufferedSpliceDrainFirst(t *testing.T) {
 			if !ok || !bytes.Equal(got.Val, msgs[0].Val) {
 				t.Fatal("buffered read after splice wrong")
 			}
-			if got := l.Descend(cfg, page, extra.Key); got != 999 {
+			if got := l.Descend(cfg, page, extra.Key, nil); got != 999 {
 				t.Fatalf("post-splice descend routed to %#x", got)
 			}
 		})

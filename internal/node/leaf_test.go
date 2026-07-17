@@ -30,8 +30,8 @@ func TestLeafRoundTrip(t *testing.T) {
 					}
 					var got []Entry
 					var kb []byte
-					l.DecodeAll(cfg, page, &kb, func(k, v []byte) {
-						got = append(got, Entry{Key: bytes.Clone(k), Val: bytes.Clone(v)})
+					l.DecodeAll(cfg, page, &kb, func(e Entry) {
+						got = append(got, Entry{Key: bytes.Clone(e.Key), Val: bytes.Clone(e.Val)})
 					})
 					if len(got) != n {
 						t.Fatalf("DecodeAll returned %d entries, Build consumed %d", len(got), n)
@@ -46,7 +46,7 @@ func TestLeafRoundTrip(t *testing.T) {
 						}
 					}
 					for i, e := range c.Entries[:n] {
-						v, ok := l.Search(cfg, page, e.Key, &kb)
+						v, _, ok := l.Search(cfg, page, e.Key, &kb, nil)
 						if !ok {
 							t.Fatalf("Search missed present key %d: %x", i, e.Key)
 						}
@@ -72,15 +72,15 @@ func TestLeafRoundTrip(t *testing.T) {
 							if present(c.Entries[:n], p) {
 								continue
 							}
-							if _, ok := l.Search(cfg, page, p, &kb); ok {
+							if _, _, ok := l.Search(cfg, page, p, &kb, nil); ok {
 								t.Fatalf("Search hit absent key (probe from entry %d): %x", i, p)
 							}
 						}
 					}
-					if _, ok := l.Search(cfg, page, []byte{0x00}, &kb); ok && !bytes.Equal(c.Entries[0].Key, []byte{0x00}) {
+					if _, _, ok := l.Search(cfg, page, []byte{0x00}, &kb, nil); ok && !bytes.Equal(c.Entries[0].Key, []byte{0x00}) {
 						t.Fatal("Search hit before first key")
 					}
-					if _, ok := l.Search(cfg, page, bytes.Repeat([]byte{0xff}, 40), &kb); ok {
+					if _, _, ok := l.Search(cfg, page, bytes.Repeat([]byte{0xff}, 40), &kb, nil); ok {
 						t.Fatal("Search hit past last key")
 					}
 				})
@@ -138,7 +138,7 @@ func TestLeafSplice(t *testing.T) {
 				// Slack so inserts don't spuriously fail on a brim-full page.
 				for i := 0; i < 6; i++ {
 					victim := model[len(model)/2]
-					if !l.Delete(cfg, page, &sc, victim.Key) {
+					if _, ok := l.Delete(cfg, page, &sc, victim.Key, nil); !ok {
 						t.Fatalf("slack delete failed for %x", victim.Key)
 					}
 					model = slices.DeleteFunc(model, func(e Entry) bool {
@@ -152,14 +152,14 @@ func TestLeafSplice(t *testing.T) {
 					if r.IntN(2) == 0 && len(model) > 2*cfg.GroupTarget {
 						i := r.IntN(len(model))
 						k := model[i].Key
-						if !l.Delete(cfg, page, &sc, k) {
+						if _, ok := l.Delete(cfg, page, &sc, k, nil); !ok {
 							t.Fatalf("op %d: delete of resident key failed: %x", op, k)
 						}
 						model = slices.Delete(model, i, i+1)
 					} else if len(pool) > 0 {
 						e := pool[0]
 						pool = pool[1:]
-						if l.Insert(cfg, page, &sc, e) {
+						if l.Insert(cfg, page, &sc, e, nil) {
 							i, _ := slices.BinarySearchFunc(model, e, func(a, b Entry) int {
 								return bytes.Compare(a.Key, b.Key)
 							})
@@ -179,8 +179,8 @@ func verifyLeaf(t *testing.T, cfg *Config, l Leaf, page []byte, model []Entry, o
 	t.Helper()
 	var got []Entry
 	var kb []byte
-	l.DecodeAll(cfg, page, &kb, func(k, v []byte) {
-		got = append(got, Entry{Key: bytes.Clone(k), Val: bytes.Clone(v)})
+	l.DecodeAll(cfg, page, &kb, func(e Entry) {
+		got = append(got, Entry{Key: bytes.Clone(e.Key), Val: bytes.Clone(e.Val)})
 	})
 	if len(got) != len(model) {
 		t.Fatalf("op %d: page has %d entries, model %d", op, len(got), len(model))
@@ -259,19 +259,19 @@ func TestLeafEmptyPageInsert(t *testing.T) {
 		t.Run(leafName(l), func(t *testing.T) {
 			page := make([]byte, cfg.PageSize)
 			var sc Scratch
-			if !l.Insert(cfg, page, &sc, Entry{Key: []byte("bb"), Val: []byte("v1")}) {
+			if !l.Insert(cfg, page, &sc, Entry{Key: []byte("bb"), Val: []byte("v1")}, nil) {
 				t.Fatal("first insert into empty page failed")
 			}
-			if !l.Insert(cfg, page, &sc, Entry{Key: []byte("aa"), Val: []byte("v0")}) {
+			if !l.Insert(cfg, page, &sc, Entry{Key: []byte("aa"), Val: []byte("v0")}, nil) {
 				t.Fatal("second insert (below first key) failed")
 			}
 			var kb []byte
 			var keys []string
-			l.DecodeAll(cfg, page, &kb, func(k, v []byte) { keys = append(keys, string(k)) })
+			l.DecodeAll(cfg, page, &kb, func(e Entry) { keys = append(keys, string(e.Key)) })
 			if len(keys) != 2 || keys[0] != "aa" || keys[1] != "bb" {
 				t.Fatalf("page decodes to %v, want [aa bb]", keys)
 			}
-			if !l.Delete(cfg, page, &sc, []byte("zz")) == false {
+			if _, ok := l.Delete(cfg, page, &sc, []byte("zz"), nil); ok {
 				t.Fatal("delete of absent key reported success")
 			}
 		})
@@ -309,7 +309,7 @@ func TestSuffixBoundsConservative(t *testing.T) {
 			var sc Scratch
 			for i := 0; i < 6; i++ {
 				v := resident[len(resident)-1]
-				if !l.Delete(cfg, page, &sc, v.Key) {
+				if _, ok := l.Delete(cfg, page, &sc, v.Key, nil); !ok {
 					t.Fatal("slack delete failed")
 				}
 				resident = resident[:len(resident)-1]
@@ -319,7 +319,7 @@ func TestSuffixBoundsConservative(t *testing.T) {
 			for op := 0; op < 300; op++ {
 				if r.IntN(2) == 0 && len(resident) > cfg.GroupTarget {
 					i := r.IntN(len(resident))
-					if !l.Delete(cfg, page, &sc, resident[i].Key) {
+					if _, ok := l.Delete(cfg, page, &sc, resident[i].Key, nil); !ok {
 						t.Fatalf("op %d: delete failed", op)
 					}
 					resident = slices.Delete(resident, i, i+1)
@@ -327,7 +327,7 @@ func TestSuffixBoundsConservative(t *testing.T) {
 				} else if len(pool) > 0 {
 					e := pool[0]
 					pool = pool[1:]
-					if l.Insert(cfg, page, &sc, e) {
+					if l.Insert(cfg, page, &sc, e, nil) {
 						resident = append(resident, e)
 						inserts++
 					}
@@ -483,11 +483,11 @@ func FuzzLeafSplice(f *testing.F) {
 					if _, dup := model[string(key)]; dup {
 						continue
 					}
-					if l.Insert(cfg, page, &sc, Entry{Key: key, Val: val}) {
+					if l.Insert(cfg, page, &sc, Entry{Key: key, Val: val}, nil) {
 						model[string(key)] = val
 					}
 				default:
-					ok := l.Delete(cfg, page, &sc, key)
+					_, ok := l.Delete(cfg, page, &sc, key, nil)
 					_, had := model[string(key)]
 					if ok != had {
 						t.Fatalf("%s: delete(%x) = %v, model had %v", leafName(l), key, ok, had)
@@ -498,22 +498,22 @@ func FuzzLeafSplice(f *testing.F) {
 			var kb []byte
 			seen := 0
 			var prev []byte
-			l.DecodeAll(cfg, page, &kb, func(k, v []byte) {
-				if prev != nil && bytes.Compare(prev, k) >= 0 {
+			l.DecodeAll(cfg, page, &kb, func(e Entry) {
+				if prev != nil && bytes.Compare(prev, e.Key) >= 0 {
 					t.Fatalf("%s: decode order violation", leafName(l))
 				}
-				want, ok := model[string(k)]
-				if !ok || !bytes.Equal(want, v) {
-					t.Fatalf("%s: decoded entry %x not in model or wrong value", leafName(l), k)
+				want, ok := model[string(e.Key)]
+				if !ok || !bytes.Equal(want, e.Val) {
+					t.Fatalf("%s: decoded entry %x not in model or wrong value", leafName(l), e.Key)
 				}
-				prev = bytes.Clone(k)
+				prev = bytes.Clone(e.Key)
 				seen++
 			})
 			if seen != len(model) {
 				t.Fatalf("%s: decoded %d entries, model has %d", leafName(l), seen, len(model))
 			}
 			for k, v := range model {
-				got, ok := l.Search(cfg, page, []byte(k), &kb)
+				got, _, ok := l.Search(cfg, page, []byte(k), &kb, nil)
 				if !ok || !bytes.Equal(got, v) {
 					t.Fatalf("%s: search(%x) missed or wrong", leafName(l), k)
 				}

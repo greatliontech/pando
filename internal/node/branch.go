@@ -24,11 +24,18 @@ import "bytes"
 type PageID uint64
 
 // Sep is one separator and the child covering keys >= it (up to the next
-// separator).
+// separator). A non-nil KeyExt marks an overflow separator: Key holds the
+// full separator on the build path; on-page cells store the resident
+// portion (prefix end to T) plus the 12-byte reference, marked in bit 15
+// of the directory record.
 type Sep struct {
-	Key []byte
-	Ptr PageID
+	Key    []byte
+	Ptr    PageID
+	KeyExt *KeyExtentRef
 }
+
+// ovfMark is the overflow marker: bit 15 of a branch directory record.
+const ovfMark = 0x8000
 
 // Branch is the branch half of the node algebra. It grows with the
 // algebra; every operation works on one page's bytes and nothing else.
@@ -40,18 +47,25 @@ type Branch interface {
 	// below the first separator.
 	Build(c *Config, page []byte, ps []Sep, ptr0 PageID) int
 	// Descend returns the child covering key: the pointer of the last
-	// separator <= key, or ptr0 when key precedes them all.
-	Descend(c *Config, page []byte, key []byte) PageID
+	// separator <= key, or ptr0 when key precedes them all. tc resolves
+	// ties through overflow separators' resident bytes.
+	Descend(c *Config, page []byte, key []byte, tc TailCompare) PageID
 	// InsertSep splices s in; false (page unchanged) when it does not
-	// fit or s.Key falls outside the page prefix's key space. s.Key must
-	// be absent. The page must have been initialized by this layout's
+	// fit, s.Key falls outside the page prefix's key space, or the
+	// layout routes overflow separators through Build instead (the
+	// segregated layout refuses splices touching marked cells — the
+	// tree rebuilds the page, its ordinary fallback). s.Key must be
+	// absent. The page must have been initialized by this layout's
 	// Build — a zeroed page or another layout's page is refused (branch
 	// pages are always born from Build; there is no first-insert
 	// initialization, unlike leaves).
-	InsertSep(c *Config, page []byte, s Sep) bool
-	// DeleteSep removes the separator equal to key; false when absent
-	// or when the page was not initialized by this layout's Build.
-	DeleteSep(c *Config, page []byte, key []byte) bool
+	InsertSep(c *Config, page []byte, s Sep, tc TailCompare) bool
+	// DeleteSep removes the separator equal to key, returning the extent
+	// references the removal unreferences (a marked cell's key extent) —
+	// the caller routes them to Retire. ok is false when absent, when
+	// the page was not initialized by this layout's Build, or under the
+	// segregated layout's marked-cell refusal.
+	DeleteSep(c *Config, page []byte, key []byte, tc TailCompare) (freed []ExtentRef, ok bool)
 }
 
 // Branch header slots (see the header comment in node.go for the common

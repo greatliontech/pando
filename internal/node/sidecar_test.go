@@ -131,7 +131,7 @@ func TestSidecarSpillOracle(t *testing.T) {
 				t.Fatal("ClearSidecar failed on drained runs")
 			}
 			extra := Sep{Key: append(bytes.Clone(seps[0].Key), 0x02), Ptr: 777}
-			if !l.InsertSep(cfg, page, extra) {
+			if !l.InsertSep(cfg, page, extra, nil) {
 				t.Fatal("splice failed after unlink")
 			}
 			if !l.SetSidecar(cfg, page, side, 0x51de) {
@@ -184,10 +184,10 @@ func TestSidecarLinkageGolden(t *testing.T) {
 		t.Fatalf("fenceOff %d, want %d", got, ptrBase-fenceBlock)
 	}
 	// Splice refuses while linked; descend still works.
-	if l.InsertSep(cfg, page, Sep{Key: []byte("k-mmm"), Ptr: 3}) {
+	if l.InsertSep(cfg, page, Sep{Key: []byte("k-mmm"), Ptr: 3}, nil) {
 		t.Fatal("splice accepted with a linked sidecar")
 	}
-	if got := l.Descend(cfg, page, []byte("k-bbb")); got != 1 {
+	if got := l.Descend(cfg, page, []byte("k-bbb"), nil); got != 1 {
 		t.Fatalf("descend routed to %#x", got)
 	}
 	// The fence arms on the first append even while linked: the armed

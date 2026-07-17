@@ -8,11 +8,89 @@ import "bytes"
 // 8-byte child pointer. Full keys are the latency floor; the layout suits
 // small hot trees where separator minimization already removed most
 // compression opportunity.
+//
+// An overflow separator marks bit 15 of its KeyLen record; its cell holds
+// the resident first T bytes, the 12-byte key-extent reference, then the
+// child pointer.
 type BranchPlain struct{}
 
 func (BranchPlain) Type() byte { return PageBranchPlain }
 
 const plainDirEntry = 4
+
+// plainSepResident is the separator's on-page key length.
+func plainSepResident(c *Config, s Sep) int {
+	if s.KeyExt != nil {
+		return min(len(s.Key), c.inlineT())
+	}
+	return len(s.Key)
+}
+
+// plainCellSize is the full cell size for s.
+func plainCellSize(c *Config, s Sep) int {
+	sz := plainSepResident(c, s) + 8
+	if s.KeyExt != nil {
+		sz += keyExtSize
+	}
+	return sz
+}
+
+// plainRecord reads directory record i: cell offset, resident key length,
+// and the overflow marker.
+func plainRecord(c *Config, page []byte, i int) (off, kl int, ovf bool) {
+	bs := branchStart(c)
+	off = int(le.Uint16(page[bs+plainDirEntry*i:]))
+	raw := int(le.Uint16(page[bs+plainDirEntry*i+2:]))
+	return off, raw &^ ovfMark, raw&ovfMark != 0
+}
+
+// plainCellSizeAt is the byte size of record i's cell.
+func plainCellSizeAt(c *Config, page []byte, i int) int {
+	_, kl, ovf := plainRecord(c, page, i)
+	sz := kl + 8
+	if ovf {
+		sz += keyExtSize
+	}
+	return sz
+}
+
+// plainCmp orders record i's separator against a full probe key.
+func plainCmp(c *Config, page []byte, i int, key []byte, tc TailCompare) int {
+	off, kl, ovf := plainRecord(c, page, i)
+	res := page[off : off+kl]
+	if ovf {
+		return cmpOvf(res, getKeyExt(page[off+kl:]), key, tc)
+	}
+	return bytes.Compare(res, key)
+}
+
+// plainPtrAt returns record i's child pointer.
+func plainPtrAt(c *Config, page []byte, i int) PageID {
+	off, kl, ovf := plainRecord(c, page, i)
+	pos := off + kl
+	if ovf {
+		pos += keyExtSize
+	}
+	return PageID(le.Uint64(page[pos:]))
+}
+
+// plainPutCell writes s's cell ending at top, returning the new top and
+// the record fields.
+func plainPutCell(c *Config, page []byte, top int, s Sep) (newTop, kl int, raw uint16) {
+	kl = plainSepResident(c, s)
+	sz := plainCellSize(c, s)
+	top -= sz
+	copy(page[top:], s.Key[:kl])
+	pos := top + kl
+	rawKL := uint16(kl)
+	if s.KeyExt != nil {
+		putKeyExt(page[pos:], *s.KeyExt)
+		pos += keyExtSize
+		rawKL |= ovfMark
+	}
+	le.PutUint64(page[pos:], uint64(s.Ptr))
+	return top, kl, rawKL
+}
 
 // Build fills page from sorted separators and returns how many fit.
 // Suffix bounds, when declared, reset to the empty interval — the tree
@@ -27,15 +105,14 @@ func (l BranchPlain) Build(c *Config, page []byte, ps []Sep, p0 PageID) int {
 	top := ce
 	n := 0
 	for _, s := range ps {
-		cell := len(s.Key) + 8
+		cell := plainCellSize(c, s)
 		if bs+plainDirEntry*(n+1) > top-cell {
 			break
 		}
-		top -= cell
-		copy(page[top:], s.Key)
-		le.PutUint64(page[top+len(s.Key):], uint64(s.Ptr))
+		var raw uint16
+		top, _, raw = plainPutCell(c, page, top, s)
 		le.PutUint16(page[bs+plainDirEntry*n:], uint16(top))
-		le.PutUint16(page[bs+plainDirEntry*n+2:], uint16(len(s.Key)))
+		le.PutUint16(page[bs+plainDirEntry*n+2:], raw)
 		n++
 	}
 	putBranchHeader(c, page, l.Type(), n, bs+plainDirEntry*n, 0, p0)
@@ -52,16 +129,13 @@ func (l BranchPlain) Build(c *Config, page []byte, ps []Sep, p0 PageID) int {
 
 // findIdx returns the insertion index for key — the first separator
 // > key — and whether the separator at that comparison matched exactly.
-func (l BranchPlain) findIdx(c *Config, page []byte, key []byte) (idx int, exact bool) {
-	bs := branchStart(c)
+func (l BranchPlain) findIdx(c *Config, page []byte, key []byte, tc TailCompare) (idx int, exact bool) {
 	n := pageCount(page)
 	lo, hi := 0, n-1
 	idx = n
 	for lo <= hi {
 		m := int(uint(lo+hi) >> 1)
-		off := int(le.Uint16(page[bs+plainDirEntry*m:]))
-		kl := int(le.Uint16(page[bs+plainDirEntry*m+2:]))
-		cc := bytes.Compare(page[off:off+kl], key)
+		cc := plainCmp(c, page, m, key, tc)
 		if cc == 0 {
 			return m, true
 		}
@@ -76,23 +150,20 @@ func (l BranchPlain) findIdx(c *Config, page []byte, key []byte) (idx int, exact
 }
 
 // Descend returns the child covering key.
-func (l BranchPlain) Descend(c *Config, page []byte, key []byte) PageID {
-	i, exact := l.findIdx(c, page, key)
+func (l BranchPlain) Descend(c *Config, page []byte, key []byte, tc TailCompare) PageID {
+	i, exact := l.findIdx(c, page, key, tc)
 	if !exact {
 		i-- // last separator <= key
 	}
 	if i < 0 {
 		return ptr0(c, page)
 	}
-	bs := branchStart(c)
-	off := int(le.Uint16(page[bs+plainDirEntry*i:]))
-	kl := int(le.Uint16(page[bs+plainDirEntry*i+2:]))
-	return PageID(le.Uint64(page[off+kl:]))
+	return plainPtrAt(c, page, i)
 }
 
 // InsertSep splices s in; false when it does not fit. s.Key must be
 // absent. The page must have been initialized by Build.
-func (l BranchPlain) InsertSep(c *Config, page []byte, s Sep) bool {
+func (l BranchPlain) InsertSep(c *Config, page []byte, s Sep, tc TailCompare) bool {
 	if pageType(page) != l.Type() {
 		return false // never Built, or another layout's page
 	}
@@ -102,40 +173,43 @@ func (l BranchPlain) InsertSep(c *Config, page []byte, s Sep) bool {
 	if n == 0 {
 		top = c.contentEnd() // CellTop 0 is the empty-page convention
 	}
-	sz := len(s.Key) + 8
+	sz := plainCellSize(c, s)
 	if bs+plainDirEntry*(n+1) > top-sz {
 		return false
 	}
-	i, exact := l.findIdx(c, page, s.Key)
+	i, exact := l.findIdx(c, page, s.Key, tc)
 	if exact {
 		return false
 	}
-	top -= sz
-	copy(page[top:], s.Key)
-	le.PutUint64(page[top+len(s.Key):], uint64(s.Ptr))
+	var raw uint16
+	top, _, raw = plainPutCell(c, page, top, s)
 	copy(page[bs+plainDirEntry*(i+1):bs+plainDirEntry*(n+1)], page[bs+plainDirEntry*i:bs+plainDirEntry*n])
 	le.PutUint16(page[bs+plainDirEntry*i:], uint16(top))
-	le.PutUint16(page[bs+plainDirEntry*i+2:], uint16(len(s.Key)))
+	le.PutUint16(page[bs+plainDirEntry*i+2:], raw)
 	le.PutUint16(page[2:], uint16(n+1))
 	le.PutUint16(page[6:], uint16(bs+plainDirEntry*(n+1)))
 	putCellTop(page, top)
 	return true
 }
 
-// DeleteSep removes the separator equal to key; false when absent.
-func (l BranchPlain) DeleteSep(c *Config, page []byte, key []byte) bool {
+// DeleteSep removes the separator equal to key, returning a marked
+// cell's key extent; false when absent.
+func (l BranchPlain) DeleteSep(c *Config, page []byte, key []byte, tc TailCompare) ([]ExtentRef, bool) {
 	if pageType(page) != l.Type() {
-		return false
+		return nil, false
 	}
 	bs := branchStart(c)
 	n := pageCount(page)
-	i, exact := l.findIdx(c, page, key)
+	i, exact := l.findIdx(c, page, key, tc)
 	if !exact {
-		return false
+		return nil, false
 	}
-	off := int(le.Uint16(page[bs+plainDirEntry*i:]))
-	kl := int(le.Uint16(page[bs+plainDirEntry*i+2:]))
-	sz := kl + 8
+	off, kl, ovf := plainRecord(c, page, i)
+	var freed []ExtentRef
+	if ovf {
+		freed = append(freed, freedFromKeyExt(c, getKeyExt(page[off+kl:])))
+	}
+	sz := plainCellSizeAt(c, page, i)
 	top := cellTop(page)
 	// Compact the cell region: cells below the hole slide up.
 	copy(page[top+sz:off+sz], page[top:off])
@@ -153,5 +227,5 @@ func (l BranchPlain) DeleteSep(c *Config, page []byte, key []byte) bool {
 	} else {
 		putCellTop(page, top+sz)
 	}
-	return true
+	return freed, true
 }

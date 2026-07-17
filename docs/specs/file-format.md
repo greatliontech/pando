@@ -259,7 +259,11 @@ bytes with or against a key whose bytes are not page-resident.
 overflow separator MUST mark the form in bit 15 of its directory record —
 the `KeyLen` field in the plain branch, the offset field in the
 segregated branch — with the resident portion covering the separator from
-the page prefix's end to `T`.
+the page prefix's end to `T`, immediately followed by the separator's
+12-byte key-extent reference: in the plain branch between the resident
+bytes and the child pointer, in the segregated branch as the trailing 12
+bytes of the entry's heap span (excluded from resident-length arithmetic
+by the marked adjacent offsets).
 
 **REQ-format-inline-threshold** (wire): The inline threshold MUST be
 derived from the page size and the tree's declared leaf and branch

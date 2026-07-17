@@ -97,35 +97,35 @@ func TestBranchDescend(t *testing.T) {
 				fitted := c.Seps[:n]
 				for _, k := range c.Keys {
 					want := sepOracle(fitted, p0, k)
-					if got := b.Descend(cfg, page, k); got != want {
+					if got := b.Descend(cfg, page, k, nil); got != want {
 						t.Fatalf("key %x: got %#x want %#x", k, got, want)
 					}
 				}
 				for i, s := range fitted {
-					if got := b.Descend(cfg, page, s.Key); got != s.Ptr {
+					if got := b.Descend(cfg, page, s.Key, nil); got != s.Ptr {
 						t.Fatalf("separator %d self-route: got %#x want %#x", i, got, s.Ptr)
 					}
 					m := bytes.Clone(s.Key)
 					m[len(m)-1] ^= 0x77
 					want := sepOracle(fitted, p0, m)
-					if got := b.Descend(cfg, page, m); got != want {
+					if got := b.Descend(cfg, page, m, nil); got != want {
 						t.Fatalf("mutated separator %d: got %#x want %#x", i, got, want)
 					}
 					pre := s.Key[:len(s.Key)-1]
 					want = sepOracle(fitted, p0, pre)
-					if got := b.Descend(cfg, page, pre); got != want {
+					if got := b.Descend(cfg, page, pre, nil); got != want {
 						t.Fatalf("prefix of separator %d: got %#x want %#x", i, got, want)
 					}
 					suf := append(bytes.Clone(s.Key), 0x01)
 					want = sepOracle(fitted, p0, suf)
-					if got := b.Descend(cfg, page, suf); got != want {
+					if got := b.Descend(cfg, page, suf, nil); got != want {
 						t.Fatalf("suffixed separator %d: got %#x want %#x", i, got, want)
 					}
 				}
-				if got := b.Descend(cfg, page, []byte{}); got != p0 {
+				if got := b.Descend(cfg, page, []byte{}, nil); got != p0 {
 					t.Fatalf("empty key: got %#x want ptr0", got)
 				}
-				if got := b.Descend(cfg, page, bytes.Repeat([]byte{0xff}, 64)); got != fitted[n-1].Ptr {
+				if got := b.Descend(cfg, page, bytes.Repeat([]byte{0xff}, 64), nil); got != fitted[n-1].Ptr {
 					t.Fatalf("max key: got %#x want last child", got)
 				}
 			})
@@ -166,7 +166,7 @@ func TestBranchSplice(t *testing.T) {
 				// Slack: delete last entries — phase-neutral on a full page.
 				for i := 0; i < 6; i++ {
 					v := model[len(model)-1]
-					if !b.DeleteSep(cfg, page, v.Key) {
+					if _, ok := b.DeleteSep(cfg, page, v.Key, nil); !ok {
 						t.Fatalf("slack delete failed: %x", v.Key)
 					}
 					model = model[:len(model)-1]
@@ -178,14 +178,14 @@ func TestBranchSplice(t *testing.T) {
 					if r.IntN(2) == 0 && len(model) > 16 {
 						i := r.IntN(len(model))
 						k := model[i].Key
-						if !b.DeleteSep(cfg, page, k) {
+						if _, ok := b.DeleteSep(cfg, page, k, nil); !ok {
 							t.Fatalf("op %d: delete of resident separator failed: %x", op, k)
 						}
 						model = slices.Delete(model, i, i+1)
 					} else if len(pool) > 0 {
 						s := pool[0]
 						pool = pool[1:]
-						if b.InsertSep(cfg, page, s) {
+						if b.InsertSep(cfg, page, s, nil) {
 							i, _ := slices.BinarySearchFunc(model, s, func(a, x Sep) int {
 								return bytes.Compare(a.Key, x.Key)
 							})
@@ -210,14 +210,14 @@ func verifyBranch(t *testing.T, cfg *Config, b Branch, page []byte, model []Sep,
 		t.Fatalf("op %d: page count %d, model %d", op, pageCount(page), len(model))
 	}
 	for i, s := range model {
-		if got := b.Descend(cfg, page, s.Key); got != s.Ptr {
+		if got := b.Descend(cfg, page, s.Key, nil); got != s.Ptr {
 			t.Fatalf("op %d: separator %d self-route: got %#x want %#x", op, i, got, s.Ptr)
 		}
 	}
 	for i := 0; i < len(probes); i += 97 {
 		k := probes[i]
 		want := sepOracle(model, p0, k)
-		if got := b.Descend(cfg, page, k); got != want {
+		if got := b.Descend(cfg, page, k, nil); got != want {
 			t.Fatalf("op %d: key %x: got %#x want %#x", op, k, got, want)
 		}
 	}
@@ -289,31 +289,31 @@ func TestBranchEmptyAndSingle(t *testing.T) {
 			if n := b.Build(cfg, page, nil, 7); n != 0 {
 				t.Fatalf("empty build consumed %d", n)
 			}
-			if got := b.Descend(cfg, page, []byte("anything")); got != 7 {
+			if got := b.Descend(cfg, page, []byte("anything"), nil); got != 7 {
 				t.Fatalf("empty branch routed to %#x, want ptr0", got)
 			}
-			if !b.InsertSep(cfg, page, Sep{Key: []byte("mm"), Ptr: 11}) {
+			if !b.InsertSep(cfg, page, Sep{Key: []byte("mm"), Ptr: 11}, nil) {
 				t.Fatal("insert into empty branch failed")
 			}
-			if got := b.Descend(cfg, page, []byte("zz")); got != 11 {
+			if got := b.Descend(cfg, page, []byte("zz"), nil); got != 11 {
 				t.Fatalf("routed to %#x, want 11", got)
 			}
-			if got := b.Descend(cfg, page, []byte("aa")); got != 7 {
+			if got := b.Descend(cfg, page, []byte("aa"), nil); got != 7 {
 				t.Fatalf("routed to %#x, want ptr0", got)
 			}
-			if !b.DeleteSep(cfg, page, []byte("mm")) {
+			if _, ok := b.DeleteSep(cfg, page, []byte("mm"), nil); !ok {
 				t.Fatal("delete failed")
 			}
 			if pageCount(page) != 0 {
 				t.Fatalf("count %d after emptying", pageCount(page))
 			}
-			if got := b.Descend(cfg, page, []byte("zz")); got != 7 {
+			if got := b.Descend(cfg, page, []byte("zz"), nil); got != 7 {
 				t.Fatalf("emptied branch routed to %#x, want ptr0", got)
 			}
-			if !b.InsertSep(cfg, page, Sep{Key: []byte("qq"), Ptr: 13}) {
+			if !b.InsertSep(cfg, page, Sep{Key: []byte("qq"), Ptr: 13}, nil) {
 				t.Fatal("reinsert into emptied branch failed")
 			}
-			if got := b.Descend(cfg, page, []byte("qq")); got != 13 {
+			if got := b.Descend(cfg, page, []byte("qq"), nil); got != 13 {
 				t.Fatalf("routed to %#x, want 13", got)
 			}
 		})
@@ -338,25 +338,28 @@ func TestBranchEmptiedWithPrefix(t *testing.T) {
 	if pagePrefix(page) == 0 {
 		t.Fatal("test premise broken: no shared prefix established")
 	}
-	if !b.DeleteSep(cfg, page, seps[0].Key) || !b.DeleteSep(cfg, page, seps[1].Key) {
-		t.Fatal("deletes failed")
+	if _, ok := b.DeleteSep(cfg, page, seps[0].Key, nil); !ok {
+		t.Fatal("first delete failed")
+	}
+	if _, ok := b.DeleteSep(cfg, page, seps[1].Key, nil); !ok {
+		t.Fatal("second delete failed")
 	}
 	// "t" sorts above "shared-": the stale-prefix bug routed this to the
 	// deleted last separator's pointer bytes.
-	if got := b.Descend(cfg, page, []byte("t")); got != 7 {
+	if got := b.Descend(cfg, page, []byte("t"), nil); got != 7 {
 		t.Fatalf("above-prefix key on emptied page routed to %#x, want ptr0", got)
 	}
-	if got := b.Descend(cfg, page, []byte("a")); got != 7 {
+	if got := b.Descend(cfg, page, []byte("a"), nil); got != 7 {
 		t.Fatalf("below-prefix key on emptied page routed to %#x, want ptr0", got)
 	}
 	if pagePrefix(page) != 0 {
 		t.Fatalf("emptied page retains prefix length %d", pagePrefix(page))
 	}
 	// A key outside the old prefix space must be insertable again.
-	if !b.InsertSep(cfg, page, Sep{Key: []byte("zzz"), Ptr: 9}) {
+	if !b.InsertSep(cfg, page, Sep{Key: []byte("zzz"), Ptr: 9}, nil) {
 		t.Fatal("insert of out-of-old-prefix key refused on emptied page")
 	}
-	if got := b.Descend(cfg, page, []byte("zzz")); got != 9 {
+	if got := b.Descend(cfg, page, []byte("zzz"), nil); got != 9 {
 		t.Fatalf("routed to %#x, want 9", got)
 	}
 }
@@ -374,22 +377,22 @@ func TestBranchEmptiedCellTop64K(t *testing.T) {
 	if cellTop(page) != 0 {
 		t.Fatalf("empty build CellTop %d, want 0", cellTop(page))
 	}
-	if !b.InsertSep(cfg, page, Sep{Key: []byte("kk"), Ptr: 3}) {
+	if !b.InsertSep(cfg, page, Sep{Key: []byte("kk"), Ptr: 3}, nil) {
 		t.Fatal("insert into empty 64K branch failed")
 	}
-	if got := b.Descend(cfg, page, []byte("kk")); got != 3 {
+	if got := b.Descend(cfg, page, []byte("kk"), nil); got != 3 {
 		t.Fatalf("routed to %#x, want 3", got)
 	}
-	if !b.DeleteSep(cfg, page, []byte("kk")) {
+	if _, ok := b.DeleteSep(cfg, page, []byte("kk"), nil); !ok {
 		t.Fatal("delete failed")
 	}
 	if cellTop(page) != 0 {
 		t.Fatalf("delete-to-empty CellTop %d, want 0", cellTop(page))
 	}
-	if !b.InsertSep(cfg, page, Sep{Key: []byte("mm"), Ptr: 4}) {
+	if !b.InsertSep(cfg, page, Sep{Key: []byte("mm"), Ptr: 4}, nil) {
 		t.Fatal("reinsert after delete-to-empty failed — the insert-dead-page bug")
 	}
-	if got := b.Descend(cfg, page, []byte("zz")); got != 4 {
+	if got := b.Descend(cfg, page, []byte("zz"), nil); got != 4 {
 		t.Fatalf("routed to %#x, want 4", got)
 	}
 }
@@ -400,22 +403,22 @@ func TestBranchSpliceRefusesForeignPage(t *testing.T) {
 	cfg := testConfig(0)
 	zero := make([]byte, cfg.PageSize)
 	for _, b := range branchLayouts() {
-		if b.InsertSep(cfg, bytes.Clone(zero), Sep{Key: []byte("k"), Ptr: 1}) {
+		if b.InsertSep(cfg, bytes.Clone(zero), Sep{Key: []byte("k"), Ptr: 1}, nil) {
 			t.Fatalf("%s: insert into zeroed page fabricated a page", branchName(b))
 		}
-		if b.DeleteSep(cfg, bytes.Clone(zero), []byte("k")) {
+		if _, ok := b.DeleteSep(cfg, bytes.Clone(zero), []byte("k"), nil); ok {
 			t.Fatalf("%s: delete on zeroed page reported success", branchName(b))
 		}
 	}
 	// A plain page refused by the segregated splicer and vice versa.
 	plain := make([]byte, cfg.PageSize)
 	BranchPlain{}.Build(cfg, plain, []Sep{{Key: []byte("k"), Ptr: 1}}, 7)
-	if (BranchSegregated{}).InsertSep(cfg, plain, Sep{Key: []byte("m"), Ptr: 2}) {
+	if (BranchSegregated{}).InsertSep(cfg, plain, Sep{Key: []byte("m"), Ptr: 2}, nil) {
 		t.Fatal("segregated splicer accepted a plain page")
 	}
 	seg := make([]byte, cfg.PageSize)
 	BranchSegregated{}.Build(cfg, seg, []Sep{{Key: []byte("k"), Ptr: 1}}, 7)
-	if (BranchPlain{}).InsertSep(cfg, seg, Sep{Key: []byte("m"), Ptr: 2}) {
+	if (BranchPlain{}).InsertSep(cfg, seg, Sep{Key: []byte("m"), Ptr: 2}, nil) {
 		t.Fatal("plain splicer accepted a segregated page")
 	}
 }
@@ -522,11 +525,11 @@ func FuzzBranchSplice(f *testing.F) {
 						continue
 					}
 					s := Sep{Key: key, Ptr: PageID(0x100 + int(a)<<8 + int(v))}
-					if b.InsertSep(cfg, page, s) {
+					if b.InsertSep(cfg, page, s, nil) {
 						model = slices.Insert(model, idx, s)
 					}
 				default:
-					ok := b.DeleteSep(cfg, page, key)
+					_, ok := b.DeleteSep(cfg, page, key, nil)
 					if ok != exact {
 						t.Fatalf("%s: delete(%x) = %v, model had %v", branchName(b), key, ok, exact)
 					}
@@ -539,7 +542,7 @@ func FuzzBranchSplice(f *testing.F) {
 				t.Fatalf("%s: count %d, model %d", branchName(b), pageCount(page), len(model))
 			}
 			for _, s := range model {
-				if got := b.Descend(cfg, page, s.Key); got != s.Ptr {
+				if got := b.Descend(cfg, page, s.Key, nil); got != s.Ptr {
 					t.Fatalf("%s: separator %x routes to %#x, want %#x", branchName(b), s.Key, got, s.Ptr)
 				}
 			}
@@ -547,7 +550,7 @@ func FuzzBranchSplice(f *testing.F) {
 			for a := byte(0); a < 0x20; a += 3 {
 				k := []byte{a, 0x21}
 				want := sepOracle(model, p0, k)
-				if got := b.Descend(cfg, page, k); got != want {
+				if got := b.Descend(cfg, page, k, nil); got != want {
 					t.Fatalf("%s: probe %x: got %#x want %#x", branchName(b), k, got, want)
 				}
 			}

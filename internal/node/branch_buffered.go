@@ -491,14 +491,14 @@ func (l BranchBuffered) DrainSpilled(c *Config, page []byte, side []byte, sink f
 // sidecar (drain merged, unlink, splice, relink — a splice moves the
 // window and the id field with it); the buffer window re-initializes at
 // the post-splice geometry.
-func (l BranchBuffered) InsertSep(c *Config, page []byte, s Sep) bool {
+func (l BranchBuffered) InsertSep(c *Config, page []byte, s Sep, tc TailCompare) bool {
 	if pageType(page) != l.Type() || page[1]&flagBufferSidecar != 0 {
 		return false
 	}
 	if l.BufferCount(c, page) != 0 {
 		return false
 	}
-	if !segbInsertSepBody(c, page, s) {
+	if !segbInsertSepBody(c, page, s, tc) {
 		return false
 	}
 	l.initBuffer(c, page)
@@ -507,16 +507,16 @@ func (l BranchBuffered) InsertSep(c *Config, page []byte, s Sep) bool {
 
 // DeleteSep on a buffered page requires an empty buffer and no linked
 // sidecar; the buffer window re-initializes at the post-splice geometry.
-func (l BranchBuffered) DeleteSep(c *Config, page []byte, key []byte) bool {
+func (l BranchBuffered) DeleteSep(c *Config, page []byte, key []byte, tc TailCompare) ([]ExtentRef, bool) {
 	if pageType(page) != l.Type() || page[1]&flagBufferSidecar != 0 {
-		return false
+		return nil, false
 	}
 	if l.BufferCount(c, page) != 0 {
-		return false
+		return nil, false
 	}
-	if !segbDeleteSepBody(c, page, key) {
-		return false
+	if !segbDeleteSepBody(c, page, key, tc) {
+		return nil, false
 	}
 	l.initBuffer(c, page)
-	return true
+	return nil, true
 }

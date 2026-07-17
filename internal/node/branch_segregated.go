@@ -30,6 +30,31 @@ func (l BranchSegregated) Build(c *Config, page []byte, ps []Sep, p0 PageID) int
 
 // segbBuildInto is the segregated build body, shared with the buffered
 // variant (same bit layout, different type byte).
+// segbSpanLen is s's heap-span byte length under page prefix p: the
+// resident suffix, plus the trailing key-extent reference for overflow
+// separators (resident covers the separator from the prefix's end to T).
+func segbSpanLen(c *Config, s Sep, p int) int {
+	if s.KeyExt != nil {
+		return min(len(s.Key), c.inlineT()) - p + keyExtSize
+	}
+	return len(s.Key) - p
+}
+
+// segbPrefix is the page prefix for the first n separators: their full
+// keys' shared prefix, clamped to the inline threshold when any of them
+// is an overflow form — resident portions cover only prefix-end to T,
+// so a prefix past T would make residents negative (the spec's
+// "prefix's end to T" presupposes p <= T).
+func segbPrefix(c *Config, ps []Sep, n int) int {
+	p := sharedPrefix(ps, n)
+	for _, s := range ps[:n] {
+		if s.KeyExt != nil {
+			return min(p, c.inlineT())
+		}
+	}
+	return p
+}
+
 func segbBuildInto(c *Config, page []byte, ps []Sep, p0 PageID, typ byte) int {
 	clear(page[:c.PageSize])
 	if c.SuffixWidth > 0 {
@@ -39,11 +64,11 @@ func segbBuildInto(c *Config, page []byte, ps []Sep, p0 PageID, typ byte) int {
 	bs := branchStart(c)
 	n := len(ps)
 	for pass := 0; pass < 2; pass++ {
-		p := sharedPrefix(ps, n)
+		p := segbPrefix(c, ps, n)
 		fit := 0
 		heap := 0
 		for _, s := range ps {
-			sl := len(s.Key) - p
+			sl := segbSpanLen(c, s, p)
 			// dir (n+1 offsets) + heap + ptrs + prefix
 			if bs+2*(fit+2)+heap+sl+8*(fit+1)+p > ce {
 				break
@@ -53,14 +78,14 @@ func segbBuildInto(c *Config, page []byte, ps []Sep, p0 PageID, typ byte) int {
 		}
 		n = fit
 	}
-	p := sharedPrefix(ps, n)
+	p := segbPrefix(c, ps, n)
 	if p > 0 {
 		copy(page[ce-p:], ps[0].Key[:p])
 	}
 	// Final fit with the settled prefix.
 	fit, heap := 0, 0
 	for _, s := range ps[:n] {
-		sl := len(s.Key) - p
+		sl := segbSpanLen(c, s, p)
 		if bs+2*(fit+2)+heap+sl+8*(fit+1)+p > ce {
 			break
 		}
@@ -71,9 +96,18 @@ func segbBuildInto(c *Config, page []byte, ps []Sep, p0 PageID, typ byte) int {
 	ho := 0
 	ptrBase := ce - p - 8*fit
 	for i, s := range ps[:fit] {
-		le.PutUint16(page[bs+2*i:], uint16(ho))
-		copy(page[dirEnd+ho:], s.Key[p:])
-		ho += len(s.Key) - p
+		raw := uint16(ho)
+		if s.KeyExt != nil {
+			raw |= ovfMark
+			res := min(len(s.Key), c.inlineT()) - p
+			copy(page[dirEnd+ho:], s.Key[p:p+res])
+			putKeyExt(page[dirEnd+ho+res:], *s.KeyExt)
+			ho += res + keyExtSize
+		} else {
+			copy(page[dirEnd+ho:], s.Key[p:])
+			ho += len(s.Key) - p
+		}
+		le.PutUint16(page[bs+2*i:], raw)
 		le.PutUint64(page[ptrBase+8*i:], uint64(s.Ptr))
 	}
 	le.PutUint16(page[bs+2*fit:], uint16(ho)) // sentinel offset
@@ -81,19 +115,50 @@ func segbBuildInto(c *Config, page []byte, ps []Sep, p0 PageID, typ byte) int {
 	return fit
 }
 
-// findIdx returns the insertion index for the prefix-stripped key t and
-// whether an exact separator match was found.
-func (l BranchSegregated) findIdx(c *Config, page []byte, t []byte) (idx int, exact bool) {
-	bs := branchStart(c)
+// segbSlot reads directory slot i: the heap-relative offset and the
+// overflow marker. The sentinel slot (i == n) is never marked.
+func segbSlot(c *Config, page []byte, i int) (off int, ovf bool) {
+	raw := int(le.Uint16(page[branchStart(c)+2*i:]))
+	return raw &^ ovfMark, raw&ovfMark != 0
+}
+
+// segbHasMarked reports whether any resident separator is an overflow
+// form — the segregated splice refuses those pages (the tree rebuilds).
+func segbHasMarked(c *Config, page []byte) bool {
+	n := pageCount(page)
+	for i := 0; i < n; i++ {
+		if _, ovf := segbSlot(c, page, i); ovf {
+			return true
+		}
+	}
+	return false
+}
+
+// segbCmp orders slot i's separator (prefix-stripped) against the
+// prefix-stripped probe t. For a marked slot the tie past the resident
+// suffix resolves through tc — the probe tail there is exactly the full
+// key's bytes past the resident cut.
+func segbCmp(c *Config, page []byte, i int, t []byte, tc TailCompare) int {
 	n := pageCount(page)
 	hb := segbHeapBase(c, n)
+	off, ovf := segbSlot(c, page, i)
+	end, _ := segbSlot(c, page, i+1)
+	if !ovf {
+		return bytes.Compare(page[hb+off:hb+end], t)
+	}
+	res := page[hb+off : hb+end-keyExtSize]
+	return cmpOvf(res, getKeyExt(page[hb+end-keyExtSize:]), t, tc)
+}
+
+// findIdx returns the insertion index for the prefix-stripped key t and
+// whether an exact separator match was found.
+func (l BranchSegregated) findIdx(c *Config, page []byte, t []byte, tc TailCompare) (idx int, exact bool) {
+	n := pageCount(page)
 	lo, hi := 0, n-1
 	idx = n
 	for lo <= hi {
 		m := int(uint(lo+hi) >> 1)
-		off := hb + int(le.Uint16(page[bs+2*m:]))
-		end := hb + int(le.Uint16(page[bs+2*m+2:]))
-		cc := bytes.Compare(page[off:end], t)
+		cc := segbCmp(c, page, m, t, tc)
 		if cc == 0 {
 			return m, true
 		}
@@ -108,7 +173,7 @@ func (l BranchSegregated) findIdx(c *Config, page []byte, t []byte) (idx int, ex
 }
 
 // Descend returns the child covering key.
-func (l BranchSegregated) Descend(c *Config, page []byte, key []byte) PageID {
+func (l BranchSegregated) Descend(c *Config, page []byte, key []byte, tc TailCompare) PageID {
 	ce := c.contentEnd()
 	n := pageCount(page)
 	if n == 0 {
@@ -126,7 +191,7 @@ func (l BranchSegregated) Descend(c *Config, page []byte, key []byte) PageID {
 		}
 		t = key[p:]
 	}
-	i, exact := l.findIdx(c, page, t)
+	i, exact := l.findIdx(c, page, t, tc)
 	if !exact {
 		i--
 	}
@@ -140,16 +205,20 @@ func (l BranchSegregated) Descend(c *Config, page []byte, key []byte) PageID {
 // outside the page prefix's key space (the local splice cannot change an
 // established prefix — the tree rebuilds instead). s.Key must be absent.
 // The page must have been initialized by Build.
-func (l BranchSegregated) InsertSep(c *Config, page []byte, s Sep) bool {
+func (l BranchSegregated) InsertSep(c *Config, page []byte, s Sep, tc TailCompare) bool {
 	if pageType(page) != l.Type() {
 		return false // never Built, or another layout's page
 	}
-	return segbInsertSepBody(c, page, s)
+	return segbInsertSepBody(c, page, s, tc)
 }
 
 // segbInsertSepBody is the splice body, shared with the buffered variant
 // (which adds its own preconditions before delegating).
-func segbInsertSepBody(c *Config, page []byte, s Sep) bool {
+func segbInsertSepBody(c *Config, page []byte, s Sep, tc TailCompare) bool {
+	if s.KeyExt != nil || segbHasMarked(c, page) {
+		// Marked cells route through Build: the tree rebuilds the page.
+		return false
+	}
 	ce := c.contentEnd()
 	bs := branchStart(c)
 	n := pageCount(page)
@@ -166,7 +235,7 @@ func segbInsertSepBody(c *Config, page []byte, s Sep) bool {
 	if hb+2+heapEnd+sl > ptrBase-8 {
 		return false
 	}
-	i, exact := (BranchSegregated{}).findIdx(c, page, t)
+	i, exact := (BranchSegregated{}).findIdx(c, page, t, tc)
 	if exact {
 		return false
 	}
@@ -192,15 +261,19 @@ func segbInsertSepBody(c *Config, page []byte, s Sep) bool {
 
 // DeleteSep removes the separator equal to key; false when absent or when
 // key falls outside the page prefix's key space.
-func (l BranchSegregated) DeleteSep(c *Config, page []byte, key []byte) bool {
+func (l BranchSegregated) DeleteSep(c *Config, page []byte, key []byte, tc TailCompare) ([]ExtentRef, bool) {
 	if pageType(page) != l.Type() {
-		return false
+		return nil, false
 	}
-	return segbDeleteSepBody(c, page, key)
+	return nil, segbDeleteSepBody(c, page, key, tc)
 }
 
 // segbDeleteSepBody is the delete body, shared with the buffered variant.
-func segbDeleteSepBody(c *Config, page []byte, key []byte) bool {
+func segbDeleteSepBody(c *Config, page []byte, key []byte, tc TailCompare) bool {
+	if segbHasMarked(c, page) {
+		// Marked cells route through Build: the tree rebuilds the page.
+		return false
+	}
 	ce := c.contentEnd()
 	bs := branchStart(c)
 	n := pageCount(page)
@@ -209,7 +282,7 @@ func segbDeleteSepBody(c *Config, page []byte, key []byte) bool {
 		return false
 	}
 	t := key[p:]
-	i, exact := (BranchSegregated{}).findIdx(c, page, t)
+	i, exact := (BranchSegregated{}).findIdx(c, page, t, tc)
 	if !exact {
 		return false
 	}

@@ -56,8 +56,17 @@ type Config struct {
 	PageSize    int  // power of two in [4096, 65536]
 	GroupTarget int  // restart-group size target; on-disk counts make it freely tunable
 	SuffixWidth int  // declared version-suffix width W; 0 = no suffix
+	InlineT     int  // inline threshold T; 0 = DeriveInlineT's maximum
 	Checksums   bool // page digests enabled: the last 8 page bytes are reserved
 	BufferFence bool // buffered branches carry the key-prefix fence band
+}
+
+// inlineT resolves the effective threshold.
+func (c *Config) inlineT() int {
+	if c.InlineT > 0 {
+		return c.InlineT
+	}
+	return DeriveInlineT(c)
 }
 
 // Validate reports the first violated constraint on c.
@@ -70,6 +79,9 @@ func (c *Config) Validate() error {
 	}
 	if c.SuffixWidth < 0 {
 		return fmt.Errorf("node: negative suffix width %d", c.SuffixWidth)
+	}
+	if max := DeriveInlineT(c); c.InlineT > max {
+		return fmt.Errorf("node: inline threshold %d exceeds the geometry's maximum %d", c.InlineT, max)
 	}
 	return nil
 }
@@ -93,32 +105,149 @@ func (c *Config) contentStart() int {
 	return headerSize
 }
 
-// Entry is one key/value pair. Keys are unique and sorted where a slice of
-// entries feeds a builder.
+// Entry flag bits (byte 0 of every leaf entry).
+const (
+	entryRestart = 0x01 // restart form (full key) vs delta form
+	entryValExt  = 0x02 // value lives in an extent; the 16-byte reference stands in
+	entryKeyExt  = 0x04 // key overflows: resident first T bytes + 12-byte reference
+)
+
+// ExtentRef names a value extent: 16 bytes on the wire, ExtPage u64 and
+// TotalLen u64 — value refs never sit in a search path, so the width is
+// free and no cap is forced on value size.
+type ExtentRef struct {
+	Page PageID
+	Len  uint64
+}
+
+// KeyExtentRef names a key extent: 12 bytes on the wire, ExtPage u64 and
+// TotalLen u32 (the full key's length) — keys beyond 4 GiB are outside
+// any consumer's space, and the narrower field matters in search paths.
+type KeyExtentRef struct {
+	Page PageID
+	Len  uint32
+}
+
+// freedFromKeyExt converts a key-extent reference into the retire-facing
+// form: the extent's page and its byte length (the key's bytes past the
+// resident cut).
+func freedFromKeyExt(c *Config, ke KeyExtentRef) ExtentRef {
+	return ExtentRef{Page: ke.Page, Len: uint64(ke.Len) - uint64(c.inlineT())}
+}
+
+// TailCompare resolves a comparison that ties through an overflow key's
+// resident bytes: it compares the extent remainder named by ref against
+// keyTail (the probe key's bytes past the resident cut) and reports the
+// usual sign. Injected by the tree tier; the node tier never reads other
+// pages.
+type TailCompare func(ref KeyExtentRef, keyTail []byte) int
+
+// Entry is one key/value pair. Keys are unique and sorted where a slice
+// of entries feeds a builder. A non-nil KeyExt means Key holds exactly
+// the resident first T bytes and the remainder lives in the extent; a
+// non-nil ValExt means the value lives in an extent and Val is unused.
 type Entry struct {
 	Key, Val []byte
+	KeyExt   *KeyExtentRef
+	ValExt   *ExtentRef
+}
+
+const (
+	valExtSize = 16
+	keyExtSize = 12
+)
+
+func putValExt(dst []byte, r ExtentRef) {
+	le.PutUint64(dst[0:], uint64(r.Page))
+	le.PutUint64(dst[8:], r.Len)
+}
+
+func getValExt(src []byte) ExtentRef {
+	return ExtentRef{Page: PageID(le.Uint64(src[0:])), Len: le.Uint64(src[8:])}
+}
+
+func putKeyExt(dst []byte, r KeyExtentRef) {
+	le.PutUint64(dst[0:], uint64(r.Page))
+	le.PutUint32(dst[8:], r.Len)
+}
+
+func getKeyExt(src []byte) KeyExtentRef {
+	return KeyExtentRef{Page: PageID(le.Uint64(src[0:])), Len: le.Uint32(src[8:])}
+}
+
+// DeriveInlineT computes the inline threshold from the page geometry: the
+// largest T such that every page type can always hold two entries of
+// worst-case overflow form. Worst cases per type (content bytes for two
+// entries plus their table records):
+//
+//	interleaved leaf:  2 x (7 + T + 12 + 16) + 2 x 4
+//	segregated leaf:   2 x (5 + T) + 2 x (12 + 16) + 2 x 4
+//	plain branch:      2 x (T + 12 + 8) + 2 x 4
+//	segregated branch: 2 x (T + 12) + 2 x 8 + 3 x 2   (zero shared prefix)
+func DeriveInlineT(c *Config) int {
+	t := 1 << 30
+	fit := func(usable, perEntryOverhead int) {
+		if v := usable/2 - perEntryOverhead; v < t {
+			t = v
+		}
+	}
+	leafUsable := c.contentEnd() - c.contentStart()
+	fit(leafUsable, 7+12+16+restartSize)
+	fit(leafUsable, 5+12+16+restartSize)
+	branchUsable := c.contentEnd() - (c.contentStart() + 8)
+	fit(branchUsable, 12+8+plainDirEntry)
+	fit(branchUsable-2, 12+8+2) // seg: n+1 offsets — one extra slot overall
+	return t
 }
 
 // Leaf is the leaf half of the node algebra: the page-granular operations
 // the tree tier requires of any leaf layout. It grows with the algebra;
-// every operation works on one page's bytes and nothing else.
+// every operation works on one page's bytes and nothing else. tc resolves
+// comparisons that tie through an overflow key's resident bytes; nil is
+// legal only for trees that never store overflow keys.
 type Leaf interface {
 	// Type is the layout's page type byte.
 	Type() byte
 	// Build encodes as many of es as fit into page and returns how many
-	// it consumed. es is sorted and unique.
+	// it consumed. es is sorted and unique, keys full-length; entries
+	// with a key extent encode their resident first T bytes.
 	Build(c *Config, page []byte, es []Entry) int
-	// Search returns the value stored under key; the slice borrows the
-	// page. kb is the caller's key-reconstruction buffer.
-	Search(c *Config, page []byte, key []byte, kb *[]byte) ([]byte, bool)
+	// Search returns the entry stored under key: an inline value, or a
+	// value-extent reference. Slices borrow the page; kb is the caller's
+	// key-reconstruction buffer.
+	Search(c *Config, page []byte, key []byte, kb *[]byte, tc TailCompare) (val []byte, ve *ExtentRef, ok bool)
 	// Insert splices e into sorted position; false (page unchanged) when
-	// it does not fit. e.Key must be absent.
-	Insert(c *Config, page []byte, sc *Scratch, e Entry) bool
-	// Delete splices key out; false when key is absent.
-	Delete(c *Config, page []byte, sc *Scratch, key []byte) bool
-	// DecodeAll walks every entry in order; the key slice passed to sink
-	// is valid only until the next call.
-	DecodeAll(c *Config, page []byte, kb *[]byte, sink func(k, v []byte))
+	// it does not fit. e.Key must be absent and full-length.
+	Insert(c *Config, page []byte, sc *Scratch, e Entry, tc TailCompare) bool
+	// Delete splices the entry under key out, returning the extent
+	// references the removal unreferences — the caller routes them to
+	// Retire; a dropped reference is a leaked extent. ok is false when
+	// the key is absent (freed is then nil).
+	Delete(c *Config, page []byte, sc *Scratch, key []byte, tc TailCompare) (freed []ExtentRef, ok bool)
+	// DecodeAll walks every entry in order. Views borrow the page and
+	// the shared key buffer: valid only until the next call. Overflow
+	// keys surface their resident bytes plus the extent reference.
+	DecodeAll(c *Config, page []byte, kb *[]byte, sink func(e Entry))
+}
+
+// cmpOvf orders a stored overflow key (resident bytes + extent ref)
+// against a full probe key. Resolvable from resident bytes alone except
+// when the probe extends past an equal resident prefix — the one case
+// that reads the extent, via tc.
+func cmpOvf(resident []byte, ref KeyExtentRef, probe []byte, tc TailCompare) int {
+	n := min(len(resident), len(probe))
+	if c := bytes.Compare(resident[:n], probe[:n]); c != 0 {
+		return c
+	}
+	if len(probe) <= len(resident) {
+		// The stored key strictly extends the probe (its tail is
+		// non-empty by construction): stored > probe.
+		return 1
+	}
+	if tc == nil {
+		panic("node: TailCompare required — overflow key comparison ties through resident bytes")
+	}
+	return tc(ref, probe[len(resident):])
 }
 
 // Scratch owns the reusable buffers a splice needs. One Scratch belongs to
@@ -141,7 +270,12 @@ type Scratch struct {
 	msgs  []Msg   // spill merge: message views over arena
 }
 
-type span struct{ ko, kl, vo, vl int }
+type span struct {
+	ko, kl, vo, vl int
+	ke             KeyExtentRef
+	ve             ExtentRef
+	hasKE, hasVE   bool
+}
 
 func (sc *Scratch) ensure(c *Config) {
 	if cap(sc.tmp) < c.PageSize {
@@ -159,28 +293,52 @@ func groupCap(c *Config) int {
 }
 
 // rebuildWithInsert re-encodes the whole page with e added, staged so a
-// failure leaves the page untouched. This is the group-cap escape: Build
-// re-groups at the target and recomputes suffix bounds exactly. Returns
-// false when the page's entries plus e no longer fit.
-func rebuildWithInsert(c *Config, l Leaf, page []byte, sc *Scratch, e Entry) bool {
+// failure leaves the page untouched. This is the escape for the group-cap
+// and every overflow-adjacent insert: Build re-groups at the target,
+// keeps overflow singletons, and recomputes suffix bounds exactly.
+// Returns false when the page's entries plus e no longer fit.
+func rebuildWithInsert(c *Config, l Leaf, page []byte, sc *Scratch, e Entry, tc TailCompare) bool {
 	sc.blob = sc.blob[:0]
 	sc.spans = sc.spans[:0]
-	l.DecodeAll(c, page, &sc.prev, func(k, v []byte) {
+	l.DecodeAll(c, page, &sc.prev, func(d Entry) {
 		ko := len(sc.blob)
-		sc.blob = append(sc.blob, k...)
+		sc.blob = append(sc.blob, d.Key...)
 		vo := len(sc.blob)
-		sc.blob = append(sc.blob, v...)
-		sc.spans = append(sc.spans, span{ko, len(k), vo, len(v)})
+		sc.blob = append(sc.blob, d.Val...)
+		sp := span{ko: ko, kl: len(d.Key), vo: vo, vl: len(d.Val)}
+		if d.KeyExt != nil {
+			sp.ke, sp.hasKE = *d.KeyExt, true
+		}
+		if d.ValExt != nil {
+			sp.ve, sp.hasVE = *d.ValExt, true
+		}
+		sc.spans = append(sc.spans, sp)
 	})
 	sc.ents = sc.ents[:0]
 	inserted := false
-	for _, sp := range sc.spans {
+	for i := range sc.spans {
+		sp := &sc.spans[i]
 		k := sc.blob[sp.ko : sp.ko+sp.kl]
-		if !inserted && bytes.Compare(e.Key, k) < 0 {
-			sc.ents = append(sc.ents, e)
-			inserted = true
+		if !inserted {
+			var cmp int
+			if sp.hasKE {
+				cmp = cmpOvf(k, sp.ke, e.Key, tc)
+			} else {
+				cmp = bytes.Compare(k, e.Key)
+			}
+			if cmp > 0 {
+				sc.ents = append(sc.ents, e)
+				inserted = true
+			}
 		}
-		sc.ents = append(sc.ents, Entry{Key: k, Val: sc.blob[sp.vo : sp.vo+sp.vl]})
+		d := Entry{Key: k, Val: sc.blob[sp.vo : sp.vo+sp.vl]}
+		if sp.hasKE {
+			d.KeyExt = &sp.ke
+		}
+		if sp.hasVE {
+			d.ValExt = &sp.ve
+		}
+		sc.ents = append(sc.ents, d)
 	}
 	if !inserted {
 		sc.ents = append(sc.ents, e)
@@ -292,13 +450,14 @@ func compareLCP(a, b []byte) (cmp, l int) {
 	return 0, l
 }
 
-// phase1 binary-searches the restart table for the last group whose restart
-// key is <= key. rk must return group j's full restart key.
-func phase1(p []byte, key []byte, rk func(j int) []byte) int {
+// phase1 binary-searches the restart table for the last group whose
+// restart key is <= the probe. cmp must return the sign of group j's
+// restart key against the probe (overflow ties included).
+func phase1(p []byte, cmp func(j int) int) int {
 	lo, hi, j := 0, pageRestarts(p)-1, -1
 	for lo <= hi {
 		m := int(uint(lo+hi) >> 1)
-		if bytes.Compare(rk(m), key) <= 0 {
+		if cmp(m) <= 0 {
 			j = m
 			lo = m + 1
 		} else {
