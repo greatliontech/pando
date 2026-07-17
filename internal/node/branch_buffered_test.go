@@ -361,35 +361,66 @@ func TestBufferGoldenEncoding(t *testing.T) {
 	}
 }
 
-// FuzzBufferOps drives append/read/drain cycles against a model.
+// FuzzBufferOps drives append/read/drain/link/spill cycles against a
+// two-run model: inRun mirrors the in-page run, sideRun the sidecar
+// (kept in drain order — merging side-first-on-ties equals a stable
+// key-sort of side-then-in concatenation).
 func FuzzBufferOps(f *testing.F) {
 	f.Add([]byte{0x01, 0x42, 0x03, 0x80, 0x11, 0x22, 0xf0})
 	f.Add([]byte{0xff, 0x00, 0xaa, 0x55, 0x10, 0x20, 0x30})
+	f.Add([]byte{0x04, 0x01, 0x01, 0x05, 0x40, 0x09, 0x05, 0x41, 0x09, 0x03, 0x00, 0x00})
 	f.Fuzz(func(t *testing.T, data []byte) {
-		msgs := []Msg{}
 		l := BranchBuffered{}
 		for _, cfg := range bufferedConfigs() {
 			page := make([]byte, cfg.PageSize)
 			seps := []Sep{{Key: []byte{0x20}, Ptr: 1}, {Key: []byte{0x60}, Ptr: 2}}
 			l.Build(cfg, page, seps, 9)
-			msgs = msgs[:0]
+			var side []byte
+			var sc Scratch
+			linked := false
+			var inRun, sideRun []Msg
+			mergeModel := func() []Msg {
+				all := append(append([]Msg(nil), sideRun...), inRun...)
+				sort.SliceStable(all, func(i, j int) bool { return bytes.Compare(all[i].Key, all[j].Key) < 0 })
+				return all
+			}
+			checkDrain := func(drained, want []Msg) {
+				if len(drained) != len(want) {
+					t.Fatalf("drained %d, model %d", len(drained), len(want))
+				}
+				for i := range want {
+					if want[i].Op != drained[i].Op || !bytes.Equal(want[i].Key, drained[i].Key) || !bytes.Equal(want[i].Val, drained[i].Val) {
+						t.Fatalf("drain mismatch at %d", i)
+					}
+				}
+			}
 			for i := 0; i+2 < len(data); i += 3 {
 				op, a, v := data[i], data[i+1], data[i+2]
-				switch op % 4 {
+				switch op % 6 {
 				case 0, 1:
 					m := Msg{Op: op, Key: []byte{a & 0x7f, v}, Val: bytes.Repeat([]byte{v}, int(a%17))}
 					if l.AppendMessage(cfg, page, m) {
-						msgs = append(msgs, m)
+						inRun = append(inRun, m)
 					}
 				case 2:
 					key := []byte{a & 0x7f, v}
 					var want *Msg
-					for i := range msgs {
-						if bytes.Equal(msgs[i].Key, key) {
-							want = &msgs[i]
+					for i := range inRun {
+						if bytes.Equal(inRun[i].Key, key) {
+							want = &inRun[i]
+						}
+					}
+					if want == nil && linked {
+						for i := range sideRun {
+							if bytes.Equal(sideRun[i].Key, key) {
+								want = &sideRun[i]
+							}
 						}
 					}
 					got, ok := l.BufferRead(cfg, page, key)
+					if !ok && linked {
+						got, ok = SidecarRead(cfg, side, key)
+					}
 					if ok != (want != nil) {
 						t.Fatalf("read(%x) presence %v, model %v", key, ok, want != nil)
 					}
@@ -398,24 +429,57 @@ func FuzzBufferOps(f *testing.F) {
 					}
 				case 3:
 					var drained []Msg
-					l.DrainBuffer(cfg, page, func(m Msg) {
+					collect := func(m Msg) {
 						drained = append(drained, Msg{Op: m.Op, Key: bytes.Clone(m.Key), Val: bytes.Clone(m.Val)})
-					})
-					want := append([]Msg(nil), msgs...)
-					sort.SliceStable(want, func(i, j int) bool { return bytes.Compare(want[i].Key, want[j].Key) < 0 })
-					if len(drained) != len(want) {
-						t.Fatalf("drained %d, model %d", len(drained), len(want))
 					}
-					for i := range want {
-						if want[i].Op != drained[i].Op || !bytes.Equal(want[i].Key, drained[i].Key) || !bytes.Equal(want[i].Val, drained[i].Val) {
-							t.Fatalf("drain mismatch at %d", i)
+					if linked {
+						l.DrainSpilled(cfg, page, side, collect)
+						checkDrain(drained, mergeModel())
+						sideRun = sideRun[:0]
+					} else {
+						l.DrainBuffer(cfg, page, collect)
+						checkDrain(drained, mergeModel())
+					}
+					inRun = inRun[:0]
+				case 4:
+					if linked {
+						if l.ClearSidecar(cfg, page, side) {
+							if len(inRun) != 0 || len(sideRun) != 0 {
+								t.Fatal("ClearSidecar accepted with modeled messages")
+							}
+							linked = false
+						}
+					} else {
+						if side == nil {
+							side = make([]byte, cfg.PageSize)
+						}
+						InitSidecar(cfg, side)
+						if l.SetSidecar(cfg, page, side, 0x51de) {
+							if len(inRun) != 0 {
+								t.Fatal("SetSidecar accepted with modeled messages")
+							}
+							linked = true
+							sideRun = sideRun[:0]
 						}
 					}
-					msgs = msgs[:0]
+				case 5:
+					m := Msg{Op: op, Key: []byte{a & 0x7f, v}, Val: bytes.Repeat([]byte{v}, int(a%17))}
+					if l.AppendMessage(cfg, page, m) {
+						inRun = append(inRun, m)
+					} else if linked && l.SpillMessage(cfg, page, side, &sc, m) {
+						sideRun = mergeModel()
+						inRun = append(inRun[:0], m)
+					}
 				}
 			}
-			if l.BufferCount(cfg, page) != len(msgs) {
-				t.Fatalf("count %d, model %d", l.BufferCount(cfg, page), len(msgs))
+			wantIn := len(inRun)
+			if got := l.BufferCount(cfg, page); got != wantIn {
+				t.Fatalf("in-page count %d, model %d", got, wantIn)
+			}
+			if linked {
+				if got := SidecarCount(cfg, side); got != len(sideRun) {
+					t.Fatalf("sidecar count %d, model %d", got, len(sideRun))
+				}
 			}
 		}
 	})

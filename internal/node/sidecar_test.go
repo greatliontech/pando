@@ -1,0 +1,356 @@
+package node
+
+import (
+	"bytes"
+	"sort"
+	"testing"
+)
+
+func zeroPage(cfg *Config) []byte { return make([]byte, cfg.PageSize) }
+
+// TestSidecarSpillOracle: appends overflow the in-page run into the
+// sidecar via SpillMessage; reads see the newest message across both
+// runs (in-page strictly newer); the merged drain yields the exact
+// multiset in key order, sidecar entries first on equal keys — global
+// arrival order — and empties both runs.
+func TestSidecarSpillOracle(t *testing.T) {
+	msgs := msgStream(600)
+	// 100 separators shrink the in-page window so several spills fit the
+	// sidecar before it fills.
+	seps := fixtureSeps(msgs, 100)
+	l := BranchBuffered{}
+	for _, cfg := range bufferedConfigs() {
+		t.Run(cfgName(cfg), func(t *testing.T) {
+			var sc Scratch
+			page := make([]byte, cfg.PageSize)
+			if n := l.Build(cfg, page, seps, 0x0fff); n != len(seps) {
+				t.Fatalf("only %d separators fit", n)
+			}
+			side := make([]byte, cfg.PageSize)
+			InitSidecar(cfg, side)
+			if !l.SetSidecar(cfg, page, side, 0x51de) {
+				t.Fatal("SetSidecar failed")
+			}
+			if id, ok := l.Sidecar(cfg, page); !ok || id != 0x51de {
+				t.Fatalf("Sidecar() = %#x, %v", id, ok)
+			}
+			var model []Msg
+			newest := map[string]Msg{}
+			spills := 0
+			add := func(m Msg) bool {
+				if !l.AppendMessage(cfg, page, m) {
+					if !l.SpillMessage(cfg, page, side, &sc, m) {
+						return false
+					}
+					spills++
+				}
+				model = append(model, m)
+				newest[string(m.Key)] = m
+				return true
+			}
+			// Duplicate keys spread across spill boundaries: the same key
+			// must land in both runs so tie-order is pinned non-vacuously.
+			dupKey := msgs[0].Key
+			add(msgs[0])
+			for _, m := range msgs[1:] {
+				if !add(m) {
+					break
+				}
+				if len(model)%17 == 0 {
+					if !add(Msg{Op: 7, Key: dupKey, Val: []byte{byte(len(model))}}) {
+						break
+					}
+				}
+			}
+			if spills < 2 {
+				t.Fatalf("only %d spills; the sidecar path is under-exercised", spills)
+			}
+			if got := l.BufferCount(cfg, page) + SidecarCount(cfg, side); got != len(model) {
+				t.Fatalf("counts sum %d, appended %d", got, len(model))
+			}
+			if SidecarCount(cfg, side) == 0 {
+				t.Fatal("nothing spilled to the sidecar")
+			}
+			// Newest-wins across runs: in-page first, then sidecar.
+			read := func(key []byte) (Msg, bool) {
+				if m, ok := l.BufferRead(cfg, page, key); ok {
+					return m, true
+				}
+				return SidecarRead(cfg, side, key)
+			}
+			for k, want := range newest {
+				got, ok := read([]byte(k))
+				if !ok {
+					t.Fatalf("miss on buffered key %x", k)
+				}
+				if got.Op != want.Op || !bytes.Equal(got.Val, want.Val) {
+					t.Fatalf("key %x: stale message (got op %d val %x)", k, got.Op, got.Val)
+				}
+			}
+			for i := 0; i < len(model); i += 7 {
+				probe := append(bytes.Clone(model[i].Key), 0x01)
+				if _, dup := newest[string(probe)]; dup {
+					continue
+				}
+				if _, ok := read(probe); ok {
+					t.Fatalf("hit on absent key %x", probe)
+				}
+			}
+			// Premise pin: the dup key is resident in BOTH runs right now,
+			// so the tie-order assertion below cannot pass vacuously.
+			if _, ok := l.BufferRead(cfg, page, dupKey); !ok {
+				t.Fatal("premise: dup key not in the in-page run")
+			}
+			if _, ok := SidecarRead(cfg, side, dupKey); !ok {
+				t.Fatal("premise: dup key not in the sidecar run")
+			}
+			// The in-page-only drain must refuse while the sidecar is
+			// linked (it would apply newer writes below older ones).
+			l.DrainBuffer(cfg, page, func(Msg) { t.Fatal("DrainBuffer ran with a sidecar linked") })
+			// Merged drain: exact multiset, key order, arrival-stable.
+			var drained []Msg
+			l.DrainSpilled(cfg, page, side, func(m Msg) {
+				drained = append(drained, Msg{Op: m.Op, Key: bytes.Clone(m.Key), Val: bytes.Clone(m.Val)})
+			})
+			if len(drained) != len(model) {
+				t.Fatalf("drained %d, appended %d", len(drained), len(model))
+			}
+			want := append([]Msg(nil), model...)
+			sort.SliceStable(want, func(i, j int) bool { return bytes.Compare(want[i].Key, want[j].Key) < 0 })
+			for i := range want {
+				if want[i].Op != drained[i].Op || !bytes.Equal(drained[i].Key, want[i].Key) || !bytes.Equal(drained[i].Val, want[i].Val) {
+					t.Fatalf("drain order/content mismatch at %d: got op %d key %x, want op %d key %x",
+						i, drained[i].Op, drained[i].Key, want[i].Op, want[i].Key)
+				}
+			}
+			if l.BufferCount(cfg, page) != 0 || SidecarCount(cfg, side) != 0 {
+				t.Fatal("runs not empty after merged drain")
+			}
+			// Unlink, splice, relink — the drain-unlink-splice flow.
+			if !l.ClearSidecar(cfg, page, side) {
+				t.Fatal("ClearSidecar failed on drained runs")
+			}
+			extra := Sep{Key: append(bytes.Clone(seps[0].Key), 0x02), Ptr: 777}
+			if !l.InsertSep(cfg, page, extra) {
+				t.Fatal("splice failed after unlink")
+			}
+			if !l.SetSidecar(cfg, page, side, 0x51de) {
+				t.Fatal("relink failed after splice")
+			}
+			if !l.AppendMessage(cfg, page, model[0]) {
+				t.Fatal("append after relink failed")
+			}
+		})
+	}
+}
+
+// TestSidecarLinkageGolden pins the linkage wire form: flag bit 1, the
+// 8-byte id at the top of the buffer region below the fence block, and
+// the window shrink.
+func TestSidecarLinkageGolden(t *testing.T) {
+	cfg := testConfig(0)
+	cfg.BufferFence = true
+	l := BranchBuffered{}
+	seps := []Sep{{Key: []byte("k-aaa"), Ptr: 1}, {Key: []byte("k-zzz"), Ptr: 2}}
+	page := make([]byte, cfg.PageSize)
+	if n := l.Build(cfg, page, seps, 7); n != 2 {
+		t.Fatal("build failed")
+	}
+	side := make([]byte, cfg.PageSize)
+	InitSidecar(cfg, side)
+	_, hiBefore, _ := bufWindow(cfg, page)
+	if !l.SetSidecar(cfg, page, side, 0xdeadbeefcafe) {
+		t.Fatal("SetSidecar failed")
+	}
+	if page[1]&flagBufferSidecar == 0 {
+		t.Fatal("sidecar flag not set")
+	}
+	_, hiAfter, _ := bufWindow(cfg, page)
+	if hiAfter != hiBefore-8 {
+		t.Fatalf("window top %d, want %d (8-byte shrink)", hiAfter, hiBefore-8)
+	}
+	n := pageCount(page)
+	p := pagePrefix(page)
+	ptrBase := cfg.contentEnd() - p - 8*n
+	wantOff := ptrBase - fenceBlock - 8
+	if got := sidOff(cfg, page); got != wantOff {
+		t.Fatalf("sidOff %d, want %d (below the fence block)", got, wantOff)
+	}
+	if le.Uint64(page[wantOff:]) != 0xdeadbeefcafe {
+		t.Fatalf("id bytes wrong: %#x", le.Uint64(page[wantOff:]))
+	}
+	// Fence block still directly below the pointer array.
+	if got := fenceOff(cfg, page); got != ptrBase-fenceBlock {
+		t.Fatalf("fenceOff %d, want %d", got, ptrBase-fenceBlock)
+	}
+	// Splice refuses while linked; descend still works.
+	if l.InsertSep(cfg, page, Sep{Key: []byte("k-mmm"), Ptr: 3}) {
+		t.Fatal("splice accepted with a linked sidecar")
+	}
+	if got := l.Descend(cfg, page, []byte("k-bbb")); got != 1 {
+		t.Fatalf("descend routed to %#x", got)
+	}
+	// The fence arms on the first append even while linked: the armed
+	// bit distinguishes the seeded band from an unset all-zero one, so
+	// the min side works through the whole linkage epoch.
+	if page[1]&flagFenceArmed != 0 {
+		t.Fatal("fence armed before any append")
+	}
+	if !l.AppendMessage(cfg, page, Msg{Op: 1, Key: []byte("k-ccc"), Val: []byte("v")}) {
+		t.Fatal("append failed")
+	}
+	if page[1]&flagFenceArmed == 0 {
+		t.Fatal("fence not armed by the first widen")
+	}
+	fb := fenceOff(cfg, page)
+	if int(page[fb]) == 0 {
+		t.Fatal("fence min never seeded while a sidecar is linked")
+	}
+	if _, ok := l.BufferRead(cfg, page, []byte("k-ccc")); !ok {
+		t.Fatal("read through the armed fence missed a buffered key")
+	}
+}
+
+// TestSidecarNewestWithin: two copies of one key spilled in separate
+// batches both land in the sidecar; SidecarRead returns the newer copy.
+func TestSidecarNewestWithin(t *testing.T) {
+	cfg := testConfig(0)
+	l := BranchBuffered{}
+	var sc Scratch
+	// Many separators shrink the in-page window so tiny batches spill.
+	msgs := msgStream(600)
+	seps := fixtureSeps(msgs, 100)
+	page := make([]byte, cfg.PageSize)
+	if l.Build(cfg, page, seps, 7) != len(seps) {
+		t.Fatal("build failed")
+	}
+	side := make([]byte, cfg.PageSize)
+	InitSidecar(cfg, side)
+	if !l.SetSidecar(cfg, page, side, 5) {
+		t.Fatal("SetSidecar failed")
+	}
+	dup := []byte("dup-key")
+	fill := func(tag byte) {
+		if !l.AppendMessage(cfg, page, Msg{Op: tag, Key: dup, Val: []byte{tag}}) {
+			t.Fatalf("dup append %d failed", tag)
+		}
+		for i := 0; ; i++ {
+			m := Msg{Op: 1, Key: []byte{byte(i), byte(i >> 8), tag}, Val: bytes.Repeat([]byte{9}, 30)}
+			if !l.AppendMessage(cfg, page, m) {
+				if !l.SpillMessage(cfg, page, side, &sc, m) {
+					t.Fatal("spill refused too early")
+				}
+				return
+			}
+		}
+	}
+	fill(1) // dup copy 1 spills with batch 1
+	fill(2) // dup copy 2 spills with batch 2
+	got, ok := SidecarRead(cfg, side, dup)
+	if !ok {
+		t.Fatal("dup key missing from sidecar")
+	}
+	if got.Op != 2 {
+		t.Fatalf("SidecarRead returned copy %d, want the newer copy 2", got.Op)
+	}
+}
+
+// TestSidecarRefusals: type guards and precondition refusals leave
+// everything unchanged.
+func TestSidecarRefusals(t *testing.T) {
+	cfg := testConfig(0)
+	l := BranchBuffered{}
+	seps := []Sep{{Key: []byte("k-aaa"), Ptr: 1}, {Key: []byte("k-zzz"), Ptr: 2}}
+	page := make([]byte, cfg.PageSize)
+	l.Build(cfg, page, seps, 7)
+	side := make([]byte, cfg.PageSize)
+	InitSidecar(cfg, side)
+	var sc Scratch
+	// Spill without a link refuses.
+	if l.SpillMessage(cfg, page, side, &sc, Msg{Key: []byte("x")}) {
+		t.Fatal("spill without a linked sidecar accepted")
+	}
+	// SetSidecar with buffered messages refuses.
+	if !l.AppendMessage(cfg, page, Msg{Op: 1, Key: []byte("k-b"), Val: []byte("v")}) {
+		t.Fatal("append failed")
+	}
+	if l.SetSidecar(cfg, page, side, 5) {
+		t.Fatal("SetSidecar accepted with buffered messages")
+	}
+	l.DrainBuffer(cfg, page, func(Msg) {})
+	if l.SetSidecar(cfg, page, zeroPage(cfg), 5) {
+		t.Fatal("SetSidecar accepted an untyped sidecar page")
+	}
+	if !l.SetSidecar(cfg, page, side, 5) {
+		t.Fatal("SetSidecar failed on empty buffer")
+	}
+	// ClearSidecar with sidecar messages refuses.
+	if !l.AppendMessage(cfg, page, Msg{Op: 1, Key: []byte("k-c"), Val: []byte("v")}) {
+		t.Fatal("append failed")
+	}
+	for i := 0; ; i++ {
+		m := Msg{Op: 1, Key: []byte{byte('k'), byte(i), byte(i >> 8)}, Val: bytes.Repeat([]byte{9}, 40)}
+		if !l.AppendMessage(cfg, page, m) {
+			if !l.SpillMessage(cfg, page, side, &sc, m) {
+				t.Fatal("spill failed before sidecar held anything")
+			}
+			break
+		}
+	}
+	if SidecarCount(cfg, side) == 0 {
+		t.Fatal("no sidecar messages after spill")
+	}
+	if l.ClearSidecar(cfg, page, side) {
+		t.Fatal("ClearSidecar accepted with sidecar messages")
+	}
+	// Foreign-page guards.
+	zero := make([]byte, cfg.PageSize)
+	if l.SpillMessage(cfg, page, zero, &sc, Msg{Key: []byte("x")}) {
+		t.Fatal("spill into a zeroed sidecar accepted")
+	}
+	if _, ok := SidecarRead(cfg, zero, []byte("x")); ok {
+		t.Fatal("read from a zeroed sidecar page hit")
+	}
+	if SidecarCount(cfg, zero) != 0 {
+		t.Fatal("zeroed sidecar page reported messages")
+	}
+}
+
+// TestBufferedBoundsWiden: on suffix-declared trees, appended message
+// keys widen the branch page's suffix bounds — buffered writes are
+// reachable state a changed-since-T scan must not skip.
+func TestBufferedBoundsWiden(t *testing.T) {
+	c := hlcCorpus(400)
+	cfg := testConfig(c.SuffixWidth)
+	l := BranchBuffered{}
+	var seps []Sep
+	for i := 40; i < len(c.Entries); i += 40 {
+		seps = append(seps, Sep{Key: minSeparator(c.Entries[i-1].Key, c.Entries[i].Key), Ptr: PageID(i)})
+	}
+	page := make([]byte, cfg.PageSize)
+	if l.Build(cfg, page, seps, 1) < 4 {
+		t.Fatal("too few separators fit")
+	}
+	mn0, mx0 := SuffixBounds(cfg, page)
+	var reg [boundLen]byte
+	widened := 0
+	for _, e := range c.Entries[:60] {
+		if !l.AppendMessage(cfg, page, Msg{Op: 1, Key: e.Key, Val: nil}) {
+			break
+		}
+		if boundRegion(cfg, e.Key, &reg) {
+			widened++
+			mn, mx := SuffixBounds(cfg, page)
+			if lessBytes(reg[:], mn[:]) || lessBytes(mx[:], reg[:]) {
+				t.Fatalf("appended key's region %x outside stored bounds [%x,%x]", reg, mn, mx)
+			}
+		}
+	}
+	if widened < 10 {
+		t.Fatalf("only %d suffixed appends; under-exercised", widened)
+	}
+	mn1, mx1 := SuffixBounds(cfg, page)
+	if mn0 == mn1 && mx0 == mx1 {
+		t.Fatal("bounds never moved from the empty sentinel")
+	}
+}

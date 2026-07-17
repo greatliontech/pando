@@ -17,6 +17,7 @@ const (
 	PageBranchSegBase   = 0x04
 	PageBranchSegBuffer = 0x05
 	PageOverflowHead    = 0x06
+	PageBufferSidecar   = 0x07
 )
 
 const (
@@ -27,7 +28,8 @@ const (
 	// per-class meanings:
 	//
 	//	[0]     Type     u8
-	//	[1]     Flags    u8   (0x05 pages: bit 0 = buffer fence present)
+	//	[1]     Flags    u8   (0x05 pages: bit 0 = fence present,
+	//	                       bit 1 = sidecar linked, bit 2 = fence armed)
 	//	[2:4]   Count    u16
 	//	[4:6]   leaves: Restarts u16 | branches: PrefixLen u16
 	//	[6:8]   DataEnd  u16
@@ -135,6 +137,8 @@ type Scratch struct {
 	spans []span  // rebuild: blob offsets per entry
 	ents  []Entry // rebuild: entry views over blob
 	page  []byte  // rebuild: staging page
+	arena []byte  // spill merge: flattened message bytes
+	msgs  []Msg   // spill merge: message views over arena
 }
 
 type span struct{ ko, kl, vo, vl int }

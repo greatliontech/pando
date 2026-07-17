@@ -36,8 +36,18 @@ type BranchBuffered struct {
 
 func (BranchBuffered) Type() byte { return PageBranchSegBuffer }
 
-// flagBufferFence marks a fence-carrying buffer in the page flags byte.
-const flagBufferFence = 0x01
+// flagBufferFence marks a fence-carrying buffer in the page flags byte;
+// flagBufferSidecar marks a buffer extended into a sidecar page — both
+// shift where the gap region's bookkeeping sits, so readers derive the
+// window from the flags alone. flagFenceArmed marks the fence band
+// valid: armed by the first widen, cleared by every reset. An all-zero
+// band cannot double as "unset" because zero-length message keys are
+// legal.
+const (
+	flagBufferFence   = 0x01
+	flagBufferSidecar = 0x02
+	flagFenceArmed    = 0x04
+)
 
 // Msg is one buffered write awaiting application further down the tree.
 type Msg struct {
@@ -68,9 +78,10 @@ func getMsg(src []byte) (Msg, int) {
 }
 
 // bufWindow returns the buffer-usable window on the page: heap end
-// (DataEnd) up to the pointer array, minus the fence block when the page
-// carries one. ok=false means the gap cannot hold even the bookkeeping:
-// the page has no buffer state.
+// (DataEnd) up to the pointer array, minus the fence block and the
+// sidecar-id field when the page carries them (fence highest, id below
+// it, run meta below that). ok=false means the gap cannot hold even the
+// bookkeeping: the page has no buffer state.
 func bufWindow(c *Config, page []byte) (lo, hi int, ok bool) {
 	n := pageCount(page)
 	p := pagePrefix(page)
@@ -79,7 +90,18 @@ func bufWindow(c *Config, page []byte) (lo, hi int, ok bool) {
 	if page[1]&flagBufferFence != 0 {
 		hi -= fenceBlock
 	}
+	if page[1]&flagBufferSidecar != 0 {
+		hi -= 8
+	}
 	return lo, hi, hi-4 >= lo
+}
+
+// fenceOff is the fence block's offset — directly below the pointer
+// array, above the sidecar-id field.
+func fenceOff(c *Config, page []byte) int {
+	n := pageCount(page)
+	p := pagePrefix(page)
+	return c.contentEnd() - p - 8*n - fenceBlock
 }
 
 // Sorted-run primitives over an arbitrary window [lo, hi) of b.
@@ -134,32 +156,40 @@ func runSearch(b []byte, lo, hi int, key []byte) (Msg, bool) {
 	return m, true
 }
 
-// Fence primitives. fb is the fence block's offset (the fence-adjusted
-// window top). The fence is valid only while the run is non-empty.
+// Fence primitives. fb is the fence block's offset. Validity rides the
+// armed flag bit: fenceReset disarms, the first widen arms and seeds
+// both prefixes.
 
-func fenceReset(b []byte, fb int) {
-	b[fb], b[fb+1] = 0, 0
+func fenceReset(page []byte, fb int) {
+	page[fb], page[fb+1] = 0, 0
+	page[1] &^= flagFenceArmed
 }
 
-func fenceWiden(b []byte, fb int, key []byte, first bool) {
+func fenceWiden(page []byte, fb int, key []byte) {
 	kf := key[:min(len(key), fenceLen)]
-	if first || bytes.Compare(kf, b[fb+2:fb+2+int(b[fb])]) < 0 {
-		b[fb] = uint8(copy(b[fb+2:fb+2+fenceLen], kf))
+	first := page[1]&flagFenceArmed == 0
+	page[1] |= flagFenceArmed
+	if first || bytes.Compare(kf, page[fb+2:fb+2+int(page[fb])]) < 0 {
+		page[fb] = uint8(copy(page[fb+2:fb+2+fenceLen], kf))
 	}
-	if first || bytes.Compare(kf, b[fb+2+fenceLen:fb+2+fenceLen+int(b[fb+1])]) > 0 {
-		b[fb+1] = uint8(copy(b[fb+2+fenceLen:fb+2+2*fenceLen], kf))
+	if first || bytes.Compare(kf, page[fb+2+fenceLen:fb+2+fenceLen+int(page[fb+1])]) > 0 {
+		page[fb+1] = uint8(copy(page[fb+2+fenceLen:fb+2+2*fenceLen], kf))
 	}
 }
 
-// fenceSkip reports keys provably outside the band. Prefix conservatism:
-// above-max compares only the prefix bytes, below-min the full forms.
-func fenceSkip(b []byte, fb int, key []byte) bool {
+// fenceSkip reports keys provably outside the band; an unarmed fence
+// never skips. Prefix conservatism: above-max compares only the prefix
+// bytes, below-min the full forms.
+func fenceSkip(page []byte, fb int, key []byte) bool {
+	if page[1]&flagFenceArmed == 0 {
+		return false
+	}
 	kf := key[:min(len(key), fenceLen)]
-	if bytes.Compare(kf, b[fb+2:fb+2+int(b[fb])]) < 0 {
+	if bytes.Compare(kf, page[fb+2:fb+2+int(page[fb])]) < 0 {
 		return true
 	}
-	maxL := int(b[fb+1])
-	return bytes.Compare(kf[:min(len(kf), maxL)], b[fb+2+fenceLen:fb+2+fenceLen+maxL]) > 0
+	maxL := int(page[fb+1])
+	return bytes.Compare(kf[:min(len(kf), maxL)], page[fb+2+fenceLen:fb+2+fenceLen+maxL]) > 0
 }
 
 // Build encodes the separators exactly as the segregated layout does,
@@ -178,7 +208,7 @@ func (l BranchBuffered) initBuffer(c *Config, page []byte) {
 	if _, hi, ok := bufWindow(c, page); ok {
 		runReset(page, hi)
 		if page[1]&flagBufferFence != 0 {
-			fenceReset(page, hi)
+			fenceReset(page, fenceOff(c, page))
 		}
 	}
 }
@@ -206,13 +236,13 @@ func (l BranchBuffered) AppendMessage(c *Config, page []byte, m Msg) bool {
 	if !ok {
 		return false
 	}
-	first := runCount(page, hi) == 0
 	if !runAppend(page, lo, hi, m) {
 		return false
 	}
 	if page[1]&flagBufferFence != 0 {
-		fenceWiden(page, hi, m.Key, first)
+		fenceWiden(page, fenceOff(c, page), m.Key)
 	}
+	widenSuffixBoundsKey(c, page, m.Key)
 	return true
 }
 
@@ -226,18 +256,19 @@ func (l BranchBuffered) BufferRead(c *Config, page []byte, key []byte) (Msg, boo
 	if !ok {
 		return Msg{}, false
 	}
-	if page[1]&flagBufferFence != 0 {
-		if runCount(page, hi) == 0 || fenceSkip(page, hi, key) {
-			return Msg{}, false
-		}
+	if page[1]&flagBufferFence != 0 && fenceSkip(page, fenceOff(c, page), key) {
+		return Msg{}, false
 	}
 	return runSearch(page, lo, hi, key)
 }
 
 // DrainBuffer yields every buffered message in key order, arrival-stable
-// within a key, then empties the buffer and resets the fence.
+// within a key, then empties the buffer and resets the fence. With a
+// sidecar linked it is a no-op: draining the newer in-page run alone
+// would apply writes below out of order against the older sidecar run —
+// DrainSpilled is the only legal drain then.
 func (l BranchBuffered) DrainBuffer(c *Config, page []byte, sink func(Msg)) {
-	if pageType(page) != l.Type() {
+	if pageType(page) != l.Type() || page[1]&flagBufferSidecar != 0 {
 		return
 	}
 	lo, hi, ok := bufWindow(c, page)
@@ -250,14 +281,218 @@ func (l BranchBuffered) DrainBuffer(c *Config, page []byte, sink func(Msg)) {
 	}
 	runReset(page, hi)
 	if page[1]&flagBufferFence != 0 {
-		fenceReset(page, hi)
+		fenceReset(page, fenceOff(c, page))
 	}
 }
 
-// InsertSep on a buffered page requires an empty buffer (drain first);
-// the buffer window re-initializes at the post-splice geometry.
+// sidOff is the sidecar-id field's offset: top of the buffer region,
+// below the fence block when one is present.
+func sidOff(c *Config, page []byte) int {
+	n := pageCount(page)
+	p := pagePrefix(page)
+	off := c.contentEnd() - p - 8*n - 8
+	if page[1]&flagBufferFence != 0 {
+		off -= fenceBlock
+	}
+	return off
+}
+
+// Sidecar returns the linked sidecar page id, if any.
+func (l BranchBuffered) Sidecar(c *Config, page []byte) (PageID, bool) {
+	if pageType(page) != l.Type() || page[1]&flagBufferSidecar == 0 {
+		return 0, false
+	}
+	return PageID(le.Uint64(page[sidOff(c, page):])), true
+}
+
+// SetSidecar links a sidecar page. It requires an empty buffer (the id
+// field shifts the run-meta position), an empty typed sidecar (a stale
+// non-empty page would silently violate the strictly-newer invariant),
+// and a window that stays legal after the 8-byte shrink; false leaves
+// the page unchanged.
+func (l BranchBuffered) SetSidecar(c *Config, page []byte, side []byte, id PageID) bool {
+	if pageType(page) != l.Type() || page[1]&flagBufferSidecar != 0 {
+		return false
+	}
+	if pageType(side) != PageBufferSidecar || SidecarCount(c, side) != 0 {
+		return false
+	}
+	if l.BufferCount(c, page) != 0 {
+		return false
+	}
+	page[1] |= flagBufferSidecar
+	if _, _, ok := bufWindow(c, page); !ok {
+		page[1] &^= flagBufferSidecar
+		return false
+	}
+	le.PutUint64(page[sidOff(c, page):], uint64(id))
+	l.initBuffer(c, page)
+	return true
+}
+
+// ClearSidecar unlinks the sidecar. Both runs must be empty (drained);
+// the caller owns retiring the sidecar page.
+func (l BranchBuffered) ClearSidecar(c *Config, page []byte, side []byte) bool {
+	if pageType(page) != l.Type() || page[1]&flagBufferSidecar == 0 {
+		return false
+	}
+	if l.BufferCount(c, page) != 0 || SidecarCount(c, side) != 0 {
+		return false
+	}
+	page[1] &^= flagBufferSidecar
+	l.initBuffer(c, page)
+	return true
+}
+
+// InitSidecar stamps a fresh sidecar page: its run occupies the content
+// region past the fixed header (sidecar pages carry no suffix-bounds
+// pair — their messages are covered by the branch page's bounds).
+func InitSidecar(c *Config, side []byte) {
+	clear(side[:c.PageSize])
+	putPageType(side, PageBufferSidecar)
+	runReset(side, c.contentEnd())
+}
+
+// SidecarCount returns the sidecar run's message count.
+func SidecarCount(c *Config, side []byte) int {
+	if pageType(side) != PageBufferSidecar {
+		return 0
+	}
+	return runCount(side, c.contentEnd())
+}
+
+// SidecarRead returns the newest sidecar message for key. The in-page
+// run holds strictly newer messages: callers consult BufferRead first.
+func SidecarRead(c *Config, side []byte, key []byte) (Msg, bool) {
+	if pageType(side) != PageBufferSidecar {
+		return Msg{}, false
+	}
+	return runSearch(side, headerSize, c.contentEnd(), key)
+}
+
+// SpillMessage is the append fallback when the in-page run is full: the
+// whole in-page run merges into the sidecar run (older-side-first on
+// equal keys, preserving global arrival order), then m lands in the
+// emptied in-page run. False — with nothing mutated — when the sidecar
+// cannot absorb the spill or m alone cannot fit the empty in-page
+// window: a drain is required.
+func (l BranchBuffered) SpillMessage(c *Config, page []byte, side []byte, sc *Scratch, m Msg) bool {
+	if pageType(page) != l.Type() || page[1]&flagBufferSidecar == 0 ||
+		pageType(side) != PageBufferSidecar {
+		return false
+	}
+	lo, hi, ok := bufWindow(c, page)
+	if !ok {
+		return false
+	}
+	sideLo, sideHi := headerSize, c.contentEnd()
+	// The retry after the merge appends into an EMPTY in-page run; if
+	// even that cannot hold m, refuse before mutating anything.
+	if lo+msgSize(m) > hi-4-2 {
+		return false
+	}
+	inCnt := runCount(page, hi)
+	inBytes := int(le.Uint16(page[hi-2:]))
+	sideCnt := runCount(side, sideHi)
+	sideBytes := int(le.Uint16(side[sideHi-2:]))
+	if sideLo+sideBytes+inBytes > sideHi-4-2*(sideCnt+inCnt) {
+		return false // sidecar cannot absorb the spill: drain required
+	}
+	// Copy both runs into the arena (the sidecar rewrite would otherwise
+	// read bytes it is overwriting). Capacity is known up front, so the
+	// message views stay stable.
+	need := inBytes + sideBytes
+	if cap(sc.arena) < need {
+		sc.arena = make([]byte, 0, need)
+	}
+	sc.arena = sc.arena[:0]
+	sc.msgs = sc.msgs[:0]
+	collect := func(b []byte, lo, hi, cnt int) (first, n int) {
+		first = len(sc.msgs)
+		for i := 0; i < cnt; i++ {
+			mm := runAt(b, lo, hi, i)
+			ks := len(sc.arena)
+			sc.arena = append(sc.arena, mm.Key...)
+			vs := len(sc.arena)
+			sc.arena = append(sc.arena, mm.Val...)
+			sc.msgs = append(sc.msgs, Msg{Op: mm.Op, Key: sc.arena[ks:vs], Val: sc.arena[vs:]})
+		}
+		return first, cnt
+	}
+	sFirst, sN := collect(side, sideLo, sideHi, sideCnt)
+	iFirst, iN := collect(page, lo, hi, inCnt)
+	runReset(side, sideHi)
+	i, j := 0, 0
+	for i < sN || j < iN {
+		var next Msg
+		if j >= iN || (i < sN && bytes.Compare(sc.msgs[sFirst+i].Key, sc.msgs[iFirst+j].Key) <= 0) {
+			next = sc.msgs[sFirst+i] // older side first on ties
+			i++
+		} else {
+			next = sc.msgs[iFirst+j]
+			j++
+		}
+		if !runAppend(side, sideLo, sideHi, next) {
+			panic("node: spill merge overflow despite capacity check")
+		}
+	}
+	runReset(page, hi)
+	if !runAppend(page, lo, hi, m) {
+		panic("node: append to emptied in-page run failed despite fit check")
+	}
+	if page[1]&flagBufferFence != 0 {
+		fenceWiden(page, fenceOff(c, page), m.Key)
+	}
+	widenSuffixBoundsKey(c, page, m.Key)
+	return true
+}
+
+// DrainSpilled yields both runs merged in key order — the sidecar's
+// entries first on equal keys (they are strictly older), arrival-stable
+// overall — then empties both and resets the fence. The sidecar stays
+// linked; ClearSidecar unlinks it.
+func (l BranchBuffered) DrainSpilled(c *Config, page []byte, side []byte, sink func(Msg)) {
+	if pageType(page) != l.Type() || page[1]&flagBufferSidecar == 0 ||
+		pageType(side) != PageBufferSidecar {
+		return
+	}
+	lo, hi, ok := bufWindow(c, page)
+	if !ok {
+		return
+	}
+	sideLo, sideHi := headerSize, c.contentEnd()
+	inCnt := runCount(page, hi)
+	sideCnt := runCount(side, sideHi)
+	i, j := 0, 0
+	for i < sideCnt || j < inCnt {
+		switch {
+		case j >= inCnt:
+			sink(runAt(side, sideLo, sideHi, i))
+			i++
+		case i >= sideCnt:
+			sink(runAt(page, lo, hi, j))
+			j++
+		case bytes.Compare(runAt(side, sideLo, sideHi, i).Key, runAt(page, lo, hi, j).Key) <= 0:
+			sink(runAt(side, sideLo, sideHi, i)) // older side first on ties
+			i++
+		default:
+			sink(runAt(page, lo, hi, j))
+			j++
+		}
+	}
+	runReset(page, hi)
+	runReset(side, sideHi)
+	if page[1]&flagBufferFence != 0 {
+		fenceReset(page, fenceOff(c, page))
+	}
+}
+
+// InsertSep on a buffered page requires an empty buffer and no linked
+// sidecar (drain merged, unlink, splice, relink — a splice moves the
+// window and the id field with it); the buffer window re-initializes at
+// the post-splice geometry.
 func (l BranchBuffered) InsertSep(c *Config, page []byte, s Sep) bool {
-	if pageType(page) != l.Type() {
+	if pageType(page) != l.Type() || page[1]&flagBufferSidecar != 0 {
 		return false
 	}
 	if l.BufferCount(c, page) != 0 {
@@ -270,10 +505,10 @@ func (l BranchBuffered) InsertSep(c *Config, page []byte, s Sep) bool {
 	return true
 }
 
-// DeleteSep on a buffered page requires an empty buffer (drain first);
-// the buffer window re-initializes at the post-splice geometry.
+// DeleteSep on a buffered page requires an empty buffer and no linked
+// sidecar; the buffer window re-initializes at the post-splice geometry.
 func (l BranchBuffered) DeleteSep(c *Config, page []byte, key []byte) bool {
-	if pageType(page) != l.Type() {
+	if pageType(page) != l.Type() || page[1]&flagBufferSidecar != 0 {
 		return false
 	}
 	if l.BufferCount(c, page) != 0 {

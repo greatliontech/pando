@@ -30,9 +30,9 @@ be pulled in; a bare number names a chunk of the active plan
   cursor choke point redeferred there.*
 - **[format-spec-debt](format-spec-debt.md)** — wire encodings the
   build discovered that the file-format spec does not yet pin: the
-  node-page header section, the flags-byte vocabulary, and the buffer
-  sidecar's linkage encoding (amend before implementing). *Lands:
-  before chunk 2 closes; sidecar linkage before its sub-chunk.*
+  node-page header section (the buffer flag bits and sidecar linkage
+  already landed in the buffer requirements). *Lands: before chunk 2
+  closes.*
 - **[page-read-validation](page-read-validation.md)** — the read-side
   rejection duties of the page frame: type-byte rejection, digest
   verification on first access, structural corruption bounds at the

@@ -172,12 +172,32 @@ as a sorted run in key order, arrival-stable within a key:
 **REQ-format-buffer-fence** (wire): A message buffer MAY carry a fence — a
 conservative key-prefix band of `MinLen` u8, `MaxLen` u8, and two 24-byte
 prefixes — that reads consult before searching the run; the fence widens
-on append and resets only when the buffer empties.
+on append and resets only when the buffer empties. The fence's presence
+is recorded in bit 0 of the page's flags byte, its validity in bit 2 —
+armed by the first widen, cleared by every reset — and the fence block
+sits directly below the pointer array.
+
+> The armed bit exists because an all-zero band is ambiguous: zero-length
+> message keys are legal, so a genuinely-armed empty-prefix band must
+> stay distinguishable from a never-widened one — re-seeding over it
+> could false-skip a buffered empty-key read.
 
 **REQ-format-buffer-sidecar** (wire): A message buffer MAY extend into one
 sidecar overflow page holding a second sorted run of older messages; the
 in-page run holds strictly newer messages than the sidecar run, and a
 drain merges the two with the sidecar's entries first on equal keys.
+The branch records the extension in bit 1 of its flags byte and stores
+the sidecar's page id as an 8-byte field at the top of the buffer
+region, below the fence block when one is present. The sidecar page
+carries its own type byte and no suffix-bounds pair — its messages are
+covered by the branch page's bounds, widened as messages arrive — and
+its run occupies the bytes between the fixed header and the content
+end.
+
+> Both flag bits change how the gap region parses (the run-meta position
+> shifts by the fence block and the id field), so the page is
+> self-describing: a reader derives the buffer window from the flags,
+> count, prefix length, and data end alone.
 
 ## Page suffix bounds
 
