@@ -6,8 +6,9 @@ mindns (authoritative DNS; read-dominated, wire-format values) and protodb
 (protobuf database; layered MVCC over HLC-suffixed keys). Reference
 engines: grove (`../grove`, the single-process PoC this replaces) and gmdb
 (`../gmdb`, the multi-process sibling — knowledge flows both ways, code
-does not). Currently pure design stage: specs + measurement spikes, no
-engine code yet.
+does not). Built through the plan's tree/commit chunk: page tier, pager,
+COW tree, registry, and the public DB surface (group commit) are live;
+cursors, reclamation, and buffering remain.
 
 ## Repo map
 
@@ -18,9 +19,12 @@ engine code yet.
 - `docs/issues/` — the ledger (indexed in its README). Every deferred
   design direction, optimization, and consumer-contract input lives here
   with a `Lands:` trigger. This is where "what next" comes from.
-- `internal/` — the engine (node: the page tier; tree, pager, file:
-  built along the plan). The measurement spikes that decided the wire
-  tier are deleted; recovery: `git log --all -- spike/`.
+- `internal/` — the engine: node (byte-pure page algebra), tree
+  (format-blind structure; owns the interfaces both seams consume),
+  pager (durability: mapping, allocation, commit I/O, snapshots), file
+  (meta slots). The root package is the only public surface and the one
+  wiring point. The measurement spikes that decided the wire tier are
+  deleted; recovery: `git log --all -- spike/`.
 - Measured numbers and losing candidates live in **commit messages** —
   `git log` is the lab notebook.
 

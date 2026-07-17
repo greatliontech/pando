@@ -10,7 +10,7 @@ Derived from docs/specs/overview.md and docs/specs/file-format.md.
       fixtures.
 - [x] 3. Pager: mmap reservation model, allocation bitmap, meta slots,
       durable commit (root swap + fsync).
-- [ ] 4. Plain COW B+tree: descent, insert with splits, delete, point
+- [x] 4. Plain COW B+tree: descent, insert with splits, delete, point
       get, atomic multi-tree commit; map oracle and property tests.
 - [ ] 5. Cursors and reads: ordered scans, SeekGE,
       predecessor/successor seeks, prefix operations, zero-copy

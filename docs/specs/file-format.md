@@ -64,8 +64,8 @@ commit writes the slot at `Seq mod 2`. Slot layout (little-endian):
 | 12:16 | `PageSize` u32 | fixed at creation |
 | 16:24 | `Seq` u64 | commit sequence, monotone |
 | 24:32 | `HighWater` u64 | first unallocated page id |
-| 32:40 | `Root` u64 | root page (0 = empty database) |
-| 40:48 | `Registry` u64 | reserved: multi-tree registry root |
+| 32:40 | `Root` u64 | registry-tree root page (0 = empty database) |
+| 40:48 | `Registry` u64 | reserved |
 | 48:56 | `Anchor` u64 | reserved: anchored durable epoch |
 | 56:64 | `Flags` u64 | bit 0: page digests enabled |
 | 64:72 | `Digest` u64 | XXH3-64 over bytes 0:64 |
@@ -79,6 +79,27 @@ commit writes the slot at `Seq mod 2`. Slot layout (little-endian):
 > cannot validate; the offset check keeps foreign bytes at later offsets
 > from outranking a valid slot). One digest family — XXH3-64 — serves
 > the slots and the page digests.
+
+> `Root` names the registry tree — the tree of trees: one entry per
+> named tree carrying its root page and per-tree configuration
+> (REQ-format-registry-record). Publishing the registry root IS the
+> multi-tree root swap: every tree a commit touched becomes visible
+> through this one field or not at all.
+
+**REQ-format-registry-record** (wire): A registry entry's key MUST be
+the tree's name and its value the 16-byte record (little-endian):
+
+| offset | field | meaning |
+|---|---|---|
+| 0:8 | `Root` u64 | the tree's root page (0 = empty tree) |
+| 8:10 | `SuffixWidth` u16 | declared version-suffix width (0 = none) |
+| 10 | `GroupTarget` u8 | restart-group size target |
+| 11 | `LeafType` u8 | leaf layout's page type byte |
+| 12 | `BranchType` u8 | branch layout's page type byte |
+| 13:16 | reserved | zero |
+
+The registry tree itself is fixed: interleaved leaves, plain branches,
+no version suffix, group target 16.
 
 ## Page frame
 
@@ -327,6 +348,30 @@ no digest footer, so a value of any size is one contiguous byte range.
 
 > This is what keeps the zero-copy value contract unconditional: a
 > per-page footer would punch holes through a multi-page value.
+
+**REQ-format-overflow-head** (wire): An overflow run's head page MUST
+hold no extent content — the extent bytes start at the first follower —
+opening with (little-endian):
+
+| offset | field | meaning |
+|---|---|---|
+| 0 | `Type` u8 | `0x06` |
+| 1:8 | reserved | zero |
+| 8:16 | `RunDigest` u64 | XXH3-64 over the extent bytes; zero when checksums are disabled |
+| 16:24 | `Len` u64 | the extent's byte length |
+
+The remainder is reserved to the trailing page digest, which the head —
+unlike its followers — carries like any node page; a reader
+cross-checks `Len` against the referencing entry's length and rejects a
+mismatch.
+
+> The three overflow constraints only compose this way: run contiguity
+> demands the content be one unbroken range, the page-digest rule
+> exempts only followers and meta pages, so a content-bearing head
+> would either punch its trailing digest through the range or go
+> digest-unprotected. The accepted cost is one page of overhead per
+> extent — a one-byte overflow tail occupies two pages; the inline
+> threshold keeps extents rare and large.
 
 **REQ-format-run-digest** (wire): When the database enables page
 checksums, an overflow run's head page MUST carry an XXH3-64 digest over

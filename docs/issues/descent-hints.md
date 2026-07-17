@@ -14,6 +14,12 @@ into a range check plus the in-leaf search, skipping branch descents
 almost every time. Cost when the hint misses: one comparison against the
 leaf bounds.
 
+The write-side sibling rides along: a rightmost-leaf hint, so inserting
+a new maximum skips the descent entirely. The right-edge split policy
+it pairs with landed with the tree tier (append detection rides the
+descent today); the hint is the remaining latency half for
+append-shaped trees (change feeds, changelogs).
+
 Measure with the DNS query shapes (the grove reference PoC carries
 bench_dns_test.go traces): the consumer's whole-query budget is ~1µs, and
 each skipped descent saves depth × ~85ns of branch probes.

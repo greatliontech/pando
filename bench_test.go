@@ -44,9 +44,13 @@ func benchDB(b *testing.B) *DB {
 func BenchmarkViewGet(b *testing.B) {
 	db := benchDB(b)
 	rng := rand.New(rand.NewPCG(3, 4))
+	keys := make([][]byte, 50_000)
+	for i := range keys {
+		keys[i] = []byte(fmt.Sprintf("host-%06d", i))
+	}
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		k := []byte(fmt.Sprintf("host-%06d", rng.IntN(50_000)))
+		k := keys[rng.IntN(len(keys))]
 		if err := db.View(func(tx *Tx) error {
 			tr, err := tx.Tree("t")
 			if err != nil {

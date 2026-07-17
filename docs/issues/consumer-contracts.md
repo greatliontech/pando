@@ -1,7 +1,10 @@
 # Consumer contract digests: what the engine API must satisfy
 
-Lands: 4 — the commit and write-shape items bind there; the read-path
-operation set is redeferred with a fresh trigger at that gate.
+Lands: 5 — the read-path operation set (scans, seeks, prefix
+operations, next-logical-skip inputs) binds at the cursor chunk; the
+commit and write-shape items landed with the engine surface (atomic
+multi-tree commit through the registry root swap, group commit,
+per-closure isolation).
 
 Condensed from full walks of both consumers (sources: protodb
 docs/specs/engine-interface.md, mvcc.md, pitr.md, watch.md and its

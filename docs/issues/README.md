@@ -8,15 +8,13 @@ be pulled in; a bare number names a chunk of the active plan
   what both consumers require of the engine API: protodb's MVCC-layer
   needs (inverted-HLC version suffix, range-tombstone support, GC/lease
   machinery as layer logic, change feed) and mindns's operation set with
-  its latency targets. *Lands: 4 — commit/write-shape items; the
-  read-path set redeferred there.*
+  its latency targets. *Lands: 5 — the read-path operation set; the
+  commit/write-shape items landed.*
 - **[gmdb-backports](gmdb-backports.md)** — the prioritized mechanism
   ledger from the multi-process sibling (anchored reclaim bound, RPL
-  hardening, commit headroom, corruption bounds, madvise, bulk load,
-  subtree retirement, maintenance loop, savepoints), with the
-  not-carried list. *Lands: 3 — pager-tier items; every later-binding
-  item redeferred there.*
-
+  hardening, corruption bounds, madvise, bulk load, subtree retirement,
+  maintenance loop), with the not-carried list. *Lands: 6 —
+  reclamation-tier items; pager- and tree-tier items landed.*
 - **[pebble-comparison](pebble-comparison.md)** — the protodb-shaped
   comparison suite, run after build-out and optimization to inform the
   swap decision (not a build gate): write amplification under the raft
@@ -25,26 +23,17 @@ be pulled in; a bare number names a chunk of the active plan
   acceptance parked alongside. *Lands: 9.*
 - **[cursor-and-page-tier-lessons](cursor-and-page-tier-lessons.md)** —
   cursor full-key materialization needs one choke point whose failure
-  cannot present as a valid entry; page packages stay pure over one page's
-  bytes with extent access injected by the tree tier. *Lands: 5 — the
-  page-purity half landed with the page tier; the cursor choke point
-  remains.*
-- **[page-read-validation](page-read-validation.md)** — the read-side
-  rejection duties of the page frame: type-byte rejection, digest
-  verification on first access, structural corruption bounds at the
-  pager/file boundary. *Lands: 3.*
+  cannot present as a valid entry; the cursor position POD's shape waits
+  for its call sites. *Lands: 5.*
 - **[map-write-windows](map-write-windows.md)** — fresh-region builders
   (bulk load, large overflow runs, compaction relocation) may write
   through an mprotect window instead of the slab; four mandatory soundness
   conditions, two contract touchpoints, win unmeasured. *Lands: when the
   first fresh-region builder is implemented.*
-- **[append-aware-splits](append-aware-splits.md)** — ascending-key trees
-  (change feed, changelogs) strand half-full pages under balanced splits;
-  lopsided right-edge splits + a rightmost-leaf hint; sequential-insert
-  corpus gap noted. *Lands: 4.*
 - **[descent-hints](descent-hints.md)** — DNS queries make 4-8 spatially
   correlated gets per snapshot; a last-leaf containment hint skips most
-  branch descents. *Lands: 5.*
+  branch descents; the rightmost-leaf hint is the append-side sibling.
+  *Lands: 5.*
 - **[next-logical-skip](next-logical-skip.md)** — version-run skipping
   from delta headers alone (length equality + shared >= len−w); collapse
   scans approach plain-scan cost. *Lands: 5.*
@@ -52,27 +41,28 @@ be pulled in; a bare number names a chunk of the active plan
   mapping at MaxSize, ftruncate growth, remap forbidden by the borrowed-
   slice contract; segments retired to platform fallback; PROT_NONE
   reserve-and-fix-in as the escape hatch; WILLNEED prefetch companion.
-  *Lands: 3.*
+  *Lands: 8.*
 - **[write-concurrency-ladder](write-concurrency-ladder.md)** — rung 1
-  single writer + group commit + pipelining; rung 2 parallel apply inside
-  group commit, designed for via five rung-1 obligations, built when
+  (single writer + group commit + its five obligations) is complete and
+  measured; rung 2 is parallel apply inside group commit, built when
   apply time crowds the fsync window; publication never relaxed.
-  *Lands: 3 — allocator/commit-boundary obligations; the rest
-  redeferred there.*
+  *Lands: when apply time crowds the fsync window.*
 - **[consumer-tree-mapping](consumer-tree-mapping.md)** — wholesale-drop
-  groupings map to trees (drop = subtree retirement); registry must treat
-  tens of thousands of trees as the sizing target. *Lands: when the tree
-  registry is designed.*
-- **[package-architecture](package-architecture.md)** — the
-  operation-set sketch and flow walkthroughs for the page and tree
-  tiers, plus the open items (cursor POD shape, epoch seam placement,
-  registry placement); boundary and dispatch rationale now live in the
-  package doc comments. *Lands: 4 — the page-tier portion landed; the
-  tree/pager seam sketch remains.*
+  groupings map to trees (drop = subtree retirement); the registry's
+  tens-of-thousands sizing target holds structurally since it is itself
+  a tree. *Lands: 6.*
+- **[package-architecture](package-architecture.md)** — the remaining
+  open decisions: the epoch/snapshot seam placement and the buffered
+  layout's join of the Branch contract. *Lands: 6.*
+- **[read-path-overheads](read-path-overheads.md)** — the first
+  composed-engine profile: per-View digest re-verification (with a
+  per-page-version cache as a flagged spec-amend candidate), the
+  18-allocation View shape, the batch Run lookup. *Lands: 8.*
 - **[dst-verification](dst-verification.md)** — crash-schedule verification
   rides the godst DST tier (protodb-proven: dst build tag, bubble tests);
-  pager effects stay behind fault-injectable seams; the anchored reclaim
-  bound gets adjudicated in-model. *Lands: 3.*
+  pager effects stay behind fault-injectable seams; the db-tier crash
+  hook and the anchored reclaim bound get adjudicated in-model.
+  *Lands: 6.*
 - **[bepsilon-branch-format](bepsilon-branch-format.md)** — the format
   work is done (spike + wire requirements landed); what remains parked is
   the sequencing obligation: plain tree first as the buffered tree's

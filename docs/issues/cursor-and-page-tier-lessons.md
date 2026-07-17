@@ -14,3 +14,8 @@ be unable to present as a valid positioned entry. The demonstrated fault
 shape: a failed materialization yielding a phantom empty-key pair that
 range-walking mutators then targeted.
 
+**Cursor position POD.** The position representation across layouts
+(offset/index/group triple or equivalent) is deliberately undecided
+until the cursor call sites shape it — the last open item of the
+package-architecture sketch that isn't owned by a later chunk.
+

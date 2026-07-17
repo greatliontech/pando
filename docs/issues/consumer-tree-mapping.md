@@ -1,8 +1,11 @@
 # Consumer tree-mapping guidance and registry scaling
 
-Lands: when the tree registry is designed.
+Lands: 6 — the registry landed as a tree of trees (per-touched-tree
+O(log n), the tens-of-thousands sizing target holds structurally); the
+wholesale-drop guidance becomes actionable when subtree retirement
+lands with reclamation.
 
-Two coupled notes for the registry design:
+Two coupled notes, the first now load-bearing for consumers only:
 
 Collections (and comparable consumer groupings: zones, indexes,
 keyspaces) should map to trees rather than key prefixes where the

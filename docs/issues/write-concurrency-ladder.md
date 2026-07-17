@@ -1,9 +1,13 @@
 # Write concurrency: the ladder and rung 1's obligations
 
-Lands: 4 — obligations 1 (contiguous-range allocation) and the
-compose-after-barrier ordering landed with the pager; the remaining
-rung-1 obligations and the ladder itself bind at the tree/commit
-chunk.
+Lands: when apply time crowds the fsync window — the rung-2 climb
+trigger, arriving as production evidence through the apply/sync
+counters. Rung 1 is complete: single writer, group commit (measured
+16.1 updates/commit under 8 parallel updaters on the quiet box — the
+3.7ms fsync floor amortizing 13.9x), and all five obligations landed
+(contiguous runs and compose-after-barrier with the pager; explicit
+handles, the apply/publish boundary, the Batch contract, and the
+counters with the engine surface).
 
 Settled direction, sequencing not scope. Publication is never relaxed —
 one serialized root swap is what makes commit atomicity and total order

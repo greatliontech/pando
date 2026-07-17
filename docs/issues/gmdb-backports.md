@@ -2,9 +2,13 @@
 
 Lands: 6 — the reclamation, RPL, and maintenance items bind there; the
 pager-tier items (commit headroom, compose-after-barrier, corruption
-bounds' reachability half) landed with the pager. Savepoints and the
-split regression test are redeferred to 4 at that gate; bulk load rides
-the fresh-region-builder condition in map-write-windows.
+bounds' reachability half) landed with the pager, and the tree/commit
+tier landed savepoints (items 9: pager savepoints with frozen-frontier
+rollback, per-closure isolation in group commit), the byte-balanced
+split regression test (item 10), and the read-path corruption bounds'
+cross-check half (item 4's overflow cross-checks and type rejection);
+bulk load rides the fresh-region-builder condition in
+map-write-windows.
 
 Mechanisms from the multi-process sibling worth carrying into the
 single-process engine, from a full spec walk plus its overflow-landing
@@ -41,8 +45,8 @@ order:
    coordination dropped.
 9. **Nested transactions / savepoints** — portable child-txn model.
 10. **Byte-balanced split regression test** (the mechanism exists in both
-    engines; the test is the asset) — superseded for append-shaped trees
-    by append-aware-splits.
+    engines; the test is the asset) — landed with the tree tier, which
+    also carries the right-edge split policy for append-shaped trees.
 
 Not carried: cross-process machinery (reader tables, takeover, lock
 file), per-page Version byte (versioning lives at the meta tier), branch

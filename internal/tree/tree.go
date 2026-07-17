@@ -50,7 +50,7 @@ type Tree struct {
 	// seen tracks digest-verified pages per tree — an upper bound on the
 	// per-transaction cadence; a transaction holding several trees
 	// re-verifies pages only if trees shared them, which they never do.
-	seen map[node.PageID]struct{}
+	seen  map[node.PageID]struct{}
 	sc    node.Scratch
 	kb    []byte  // key-reconstruction buffer for searches
 	path  []level // write-descent scratch
