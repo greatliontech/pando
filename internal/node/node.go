@@ -23,14 +23,16 @@ const (
 	// digestSize is the per-page XXH3-64 reserve when checksums are enabled.
 	digestSize = 8
 
-	// headerSize is the fixed node-page header:
+	// headerSize is the fixed node-page header. Two slots carry
+	// per-class meanings:
 	//
-	//	[0]    Type      u8
-	//	[1]    Flags     u8
-	//	[2:4]  Count     u16
-	//	[4:6]  Restarts  u16
-	//	[6:8]  DataEnd   u16
-	//	[8:10] VBase     u16   (segregated leaf only; zero elsewhere)
+	//	[0]     Type     u8
+	//	[1]     Flags    u8
+	//	[2:4]   Count    u16
+	//	[4:6]   leaves: Restarts u16 | branches: PrefixLen u16
+	//	[6:8]   DataEnd  u16
+	//	[8:10]  leaves: VBase u16 (segregated; 0 when emptied)
+	//	        branches: CellTop u16 (plain; 0 when empty)
 	//	[10:12] reserved u16
 	headerSize = 12
 

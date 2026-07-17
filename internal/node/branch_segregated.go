@@ -1,0 +1,227 @@
+package node
+
+import "bytes"
+
+// BranchSegregated is the segregated branch layout — the leaf segregation
+// lesson transferred: the separators' shared prefix stored once at the
+// content end, an offsets-only directory (u16 x n+1, lengths from
+// adjacent offsets, one sentinel naming the heap's extent), the suffix
+// heap packed forward in key order, and the 8-byte-per-child pointer
+// array backward below the prefix. A descend touches directory + heap;
+// exactly one pointer-array read at the end. Segregation buys fanout
+// where prefixes survive — the large-tree default.
+//
+// Directory offsets are heap-relative: growing the directory by a slot
+// moves the heap base without invalidating a single stored offset.
+type BranchSegregated struct{}
+
+func (BranchSegregated) Type() byte { return PageBranchSegBase }
+
+func segbHeapBase(c *Config, n int) int { return branchStart(c) + 2*(n+1) }
+
+// Build fills page from sorted separators and returns how many fit. The
+// page prefix and the fitting set interdepend; two fixpoint passes settle
+// them (a subset's lcp is >= the full set's, so the final prefix is always
+// valid for the final set). Suffix bounds, when declared, reset to the
+// empty interval — the tree tier sets them from child bounds.
+func (l BranchSegregated) Build(c *Config, page []byte, ps []Sep, p0 PageID) int {
+	clear(page[:c.PageSize])
+	if c.SuffixWidth > 0 {
+		resetSuffixBounds(page)
+	}
+	ce := c.contentEnd()
+	bs := branchStart(c)
+	n := len(ps)
+	for pass := 0; pass < 2; pass++ {
+		p := sharedPrefix(ps, n)
+		fit := 0
+		heap := 0
+		for _, s := range ps {
+			sl := len(s.Key) - p
+			// dir (n+1 offsets) + heap + ptrs + prefix
+			if bs+2*(fit+2)+heap+sl+8*(fit+1)+p > ce {
+				break
+			}
+			heap += sl
+			fit++
+		}
+		n = fit
+	}
+	p := sharedPrefix(ps, n)
+	if p > 0 {
+		copy(page[ce-p:], ps[0].Key[:p])
+	}
+	// Final fit with the settled prefix.
+	fit, heap := 0, 0
+	for _, s := range ps[:n] {
+		sl := len(s.Key) - p
+		if bs+2*(fit+2)+heap+sl+8*(fit+1)+p > ce {
+			break
+		}
+		heap += sl
+		fit++
+	}
+	dirEnd := bs + 2*(fit+1)
+	ho := 0
+	ptrBase := ce - p - 8*fit
+	for i, s := range ps[:fit] {
+		le.PutUint16(page[bs+2*i:], uint16(ho))
+		copy(page[dirEnd+ho:], s.Key[p:])
+		ho += len(s.Key) - p
+		le.PutUint64(page[ptrBase+8*i:], uint64(s.Ptr))
+	}
+	le.PutUint16(page[bs+2*fit:], uint16(ho)) // sentinel offset
+	putBranchHeader(c, page, l.Type(), fit, dirEnd+ho, p, p0)
+	return fit
+}
+
+// findIdx returns the insertion index for the prefix-stripped key t and
+// whether an exact separator match was found.
+func (l BranchSegregated) findIdx(c *Config, page []byte, t []byte) (idx int, exact bool) {
+	bs := branchStart(c)
+	n := pageCount(page)
+	hb := segbHeapBase(c, n)
+	lo, hi := 0, n-1
+	idx = n
+	for lo <= hi {
+		m := int(uint(lo+hi) >> 1)
+		off := hb + int(le.Uint16(page[bs+2*m:]))
+		end := hb + int(le.Uint16(page[bs+2*m+2:]))
+		cc := bytes.Compare(page[off:end], t)
+		if cc == 0 {
+			return m, true
+		}
+		if cc < 0 {
+			lo = m + 1
+		} else {
+			idx = m
+			hi = m - 1
+		}
+	}
+	return lo, false
+}
+
+// Descend returns the child covering key.
+func (l BranchSegregated) Descend(c *Config, page []byte, key []byte) PageID {
+	ce := c.contentEnd()
+	n := pageCount(page)
+	if n == 0 {
+		return ptr0(c, page)
+	}
+	p := pagePrefix(page)
+	t := key
+	if p > 0 {
+		prefix := page[ce-p : ce]
+		switch gatePrefix(key, prefix) {
+		case -1:
+			return ptr0(c, page)
+		case 1:
+			return PageID(le.Uint64(page[ce-p-8:]))
+		}
+		t = key[p:]
+	}
+	i, exact := l.findIdx(c, page, t)
+	if !exact {
+		i--
+	}
+	if i < 0 {
+		return ptr0(c, page)
+	}
+	return PageID(le.Uint64(page[ce-p-8*(n-i):]))
+}
+
+// InsertSep splices s in; false when it does not fit or s.Key falls
+// outside the page prefix's key space (the local splice cannot change an
+// established prefix — the tree rebuilds instead). s.Key must be absent.
+// The page must have been initialized by Build.
+func (l BranchSegregated) InsertSep(c *Config, page []byte, s Sep) bool {
+	if pageType(page) != l.Type() {
+		return false // never Built, or another layout's page
+	}
+	ce := c.contentEnd()
+	bs := branchStart(c)
+	n := pageCount(page)
+	p := pagePrefix(page)
+	if p > 0 && gatePrefix(s.Key, page[ce-p:ce]) != 0 {
+		return false
+	}
+	t := s.Key[p:]
+	heapEnd := int(le.Uint16(page[bs+2*n:])) // relative
+	hb := segbHeapBase(c, n)
+	ptrBase := ce - p - 8*n
+	sl := len(t)
+	// dir +2, heap +sl, ptrs +8
+	if hb+2+heapEnd+sl > ptrBase-8 {
+		return false
+	}
+	i, exact := l.findIdx(c, page, t)
+	if exact {
+		return false
+	}
+	relOff := int(le.Uint16(page[bs+2*i:]))
+	// Heap: shift [0,relOff) right 2 (dir grows), [relOff,end) right 2+sl.
+	copy(page[hb+2+relOff+sl:hb+2+heapEnd+sl], page[hb+relOff:hb+heapEnd])
+	copy(page[hb+2:hb+2+relOff], page[hb:hb+relOff])
+	copy(page[hb+2+relOff:], t)
+	// Directory: open slot i, bump relative offsets past it by sl.
+	copy(page[bs+2*(i+1):bs+2*(n+2)], page[bs+2*i:bs+2*(n+1)])
+	le.PutUint16(page[bs+2*i:], uint16(relOff))
+	for j := i + 1; j <= n+1; j++ {
+		o := int(le.Uint16(page[bs+2*j:]))
+		le.PutUint16(page[bs+2*j:], uint16(o+sl))
+	}
+	// Pointer array: entries [0,i) slide down 8.
+	copy(page[ptrBase-8:ptrBase-8+8*i], page[ptrBase:ptrBase+8*i])
+	le.PutUint64(page[ptrBase-8+8*i:], uint64(s.Ptr))
+	le.PutUint16(page[2:], uint16(n+1))
+	le.PutUint16(page[6:], uint16(segbHeapBase(c, n+1)+heapEnd+sl))
+	return true
+}
+
+// DeleteSep removes the separator equal to key; false when absent or when
+// key falls outside the page prefix's key space.
+func (l BranchSegregated) DeleteSep(c *Config, page []byte, key []byte) bool {
+	if pageType(page) != l.Type() {
+		return false
+	}
+	ce := c.contentEnd()
+	bs := branchStart(c)
+	n := pageCount(page)
+	p := pagePrefix(page)
+	if p > 0 && gatePrefix(key, page[ce-p:ce]) != 0 {
+		return false
+	}
+	t := key[p:]
+	i, exact := l.findIdx(c, page, t)
+	if !exact {
+		return false
+	}
+	hb := segbHeapBase(c, n)
+	heapEnd := int(le.Uint16(page[bs+2*n:]))
+	relOff := int(le.Uint16(page[bs+2*i:]))
+	relEnd := int(le.Uint16(page[bs+2*(i+1):]))
+	sl := relEnd - relOff
+	ptrBase := ce - p - 8*n
+	// Heap: close the hole (all writes at or above hb).
+	copy(page[hb+relOff:hb+heapEnd-sl], page[hb+relEnd:hb+heapEnd])
+	// Directory next, while the old sentinel slot is still intact: drop
+	// slot i, decrease offsets past it by sl.
+	copy(page[bs+2*i:bs+2*n], page[bs+2*(i+1):bs+2*(n+1)])
+	for j := i; j <= n-1; j++ {
+		o := int(le.Uint16(page[bs+2*j:]))
+		le.PutUint16(page[bs+2*j:], uint16(o-sl))
+	}
+	// Only now slide the heap left 2 over the dead sentinel slot.
+	copy(page[hb-2:hb-2+heapEnd-sl], page[hb:hb+heapEnd-sl])
+	// Pointer array: entries [0,i) slide up 8.
+	copy(page[ptrBase+8:ptrBase+8+8*i], page[ptrBase:ptrBase+8*i])
+	le.PutUint16(page[2:], uint16(n-1))
+	le.PutUint16(page[6:], uint16(segbHeapBase(c, n-1)+heapEnd-sl))
+	if n-1 == 0 {
+		// The prefix is a function of the resident separator set; with the
+		// set empty it must not survive as truth-bearing state (a stale
+		// prefix would gate Descend into a zero-length pointer array).
+		putPagePrefix(page, 0)
+	}
+	return true
+}

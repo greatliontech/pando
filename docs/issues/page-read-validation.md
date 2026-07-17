@@ -8,7 +8,10 @@ enter the process — the pager/file open and page-access path:
 
 - **Type-byte rejection** (the reader half of REQ-format-page-type): a
   page whose type byte the reader does not recognize is an error, never
-  a decode attempt.
+  a decode attempt. The branch splice ops already refuse foreign pages
+  at the node tier; the leaf ops do not (a leaf Insert handed a branch
+  page would misread PrefixLen as a restart count) — symmetric refusal
+  or dispatch-tier rejection lands here.
 - **Page-digest verification** (REQ-format-page-digest,
   REQ-format-run-digest): verify on first access per transaction when
   checksums are enabled; the node tier already reserves the trailing 8
