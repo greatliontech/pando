@@ -1,0 +1,216 @@
+package tree
+
+import (
+	"errors"
+	"fmt"
+
+	"github.com/greatliontech/pando/internal/node"
+)
+
+// ErrCorrupt tags every structural-corruption error the tree surfaces:
+// unreadable page ids, foreign type bytes, extent cross-check failures.
+// Corrupt input yields an error, never a fault.
+var ErrCorrupt = errors.New("tree: corrupt structure")
+
+// ErrReadOnly reports a mutation attempted through a read view.
+var ErrReadOnly = errors.New("tree: read-only view")
+
+// ErrPoisoned reports an operation on a tree whose write state is
+// abort-only: an earlier mutating operation failed mid-flight and the
+// only sound continuation is rolling the batch back.
+var ErrPoisoned = errors.New("tree: write state poisoned, abort-only")
+
+// maxDepth bounds descent so a pointer cycle in corrupt input terminates
+// as an error. A tree of this depth cannot arise: fanout is at least two
+// at every level.
+const maxDepth = 64
+
+// Tree is one open tree bound to one transaction: its configuration and
+// layouts, the current root, and the page seam the transaction supplies.
+// Not safe for concurrent use; a write transaction's trees share its
+// single writer.
+type Tree struct {
+	cfg    node.Config
+	leaf   Leaf
+	branch Branch
+	root   node.PageID
+	r      PageReader
+	w      PageWriter // nil in a read view
+
+	inlineT int // effective inline threshold T
+
+	// poisoned marks the tree abort-only: a mutating operation errored
+	// mid-flight, so the batch may hold half-applied state (a replaced
+	// entry already removed, extents already retired, a splice done
+	// under a parked comparator error). Every operation refuses until a
+	// rollback rewinds the state; committing a poisoned tree would make
+	// the residue durable.
+	poisoned error
+
+	// seen tracks digest-verified pages per tree — an upper bound on the
+	// per-transaction cadence; a transaction holding several trees
+	// re-verifies pages only if trees shared them, which they never do.
+	seen map[node.PageID]struct{}
+	sc    node.Scratch
+	kb    []byte  // key-reconstruction buffer for searches
+	path  []level // write-descent scratch
+	tcErr error   // deferred extent-read error from a TailCompare
+
+	dirty bool // root changed by this transaction
+}
+
+// NewReader opens a read view of a tree.
+func NewReader(cfg node.Config, leaf Leaf, branch Branch, root node.PageID, r PageReader) *Tree {
+	return &Tree{cfg: cfg, leaf: leaf, branch: branch, root: root, r: r, inlineT: cfg.InlineThreshold()}
+}
+
+// NewWriter opens a writable view of a tree.
+func NewWriter(cfg node.Config, leaf Leaf, branch Branch, root node.PageID, w PageWriter) *Tree {
+	return &Tree{cfg: cfg, leaf: leaf, branch: branch, root: root, r: w, w: w, inlineT: cfg.InlineThreshold()}
+}
+
+// Root is the tree's current root page (0 = empty tree).
+func (t *Tree) Root() node.PageID { return t.root }
+
+// Dirty reports whether this transaction changed the tree's root.
+func (t *Tree) Dirty() bool { return t.dirty }
+
+// SetRoot rewinds the tree to an earlier root — the savepoint-rollback
+// path; the caller owns the validity of the target. Rewinding discards
+// whatever poisoned the state, so the tree is usable again.
+func (t *Tree) SetRoot(root node.PageID, dirty bool) {
+	t.root, t.dirty = root, dirty
+	t.poisoned = nil
+}
+
+// Poisoned returns the error that made the write state abort-only, or
+// nil.
+func (t *Tree) Poisoned() error { return t.poisoned }
+
+// gate refuses operations on poisoned state.
+func (t *Tree) gate() error {
+	if t.poisoned != nil {
+		return fmt.Errorf("%w (cause: %v)", ErrPoisoned, t.poisoned)
+	}
+	return nil
+}
+
+// poison marks a mutating operation's failure, making the state
+// abort-only.
+func (t *Tree) poison(err error) error {
+	if err != nil && t.poisoned == nil {
+		t.poisoned = err
+	}
+	return err
+}
+
+// page returns id's bytes with the transaction's first-access digest
+// verification applied. A nil page is corruption: the reference points
+// outside the readable extent.
+func (t *Tree) page(id node.PageID) ([]byte, error) {
+	if t.cfg.Checksums {
+		if _, ok := t.seen[id]; !ok {
+			if err := t.r.VerifyPage(id); err != nil {
+				return nil, fmt.Errorf("%w: %v", ErrCorrupt, err)
+			}
+			if t.seen == nil {
+				t.seen = make(map[node.PageID]struct{})
+			}
+			t.seen[id] = struct{}{}
+		}
+	}
+	b := t.r.Page(id)
+	if b == nil {
+		return nil, fmt.Errorf("%w: unreadable page %d", ErrCorrupt, id)
+	}
+	return b, nil
+}
+
+// typedPage is page plus type-byte rejection: the reader half of the
+// page-type contract — a page whose type byte is not the expected one
+// for this position is an error, never a decode attempt.
+func (t *Tree) typedPage(id node.PageID, want byte) ([]byte, error) {
+	b, err := t.page(id)
+	if err != nil {
+		return nil, err
+	}
+	if node.TypeOf(b) != want {
+		return nil, fmt.Errorf("%w: page %d type %#x, want %#x", ErrCorrupt, id, node.TypeOf(b), want)
+	}
+	return b, nil
+}
+
+// nodePage is page plus this tree's two legal node types: the declared
+// branch layout above the leaf level, the declared leaf layout at it.
+// It reports which one the page is.
+func (t *Tree) nodePage(id node.PageID) (b []byte, isLeaf bool, err error) {
+	b, err = t.page(id)
+	if err != nil {
+		return nil, false, err
+	}
+	switch node.TypeOf(b) {
+	case t.leaf.Type():
+		return b, true, nil
+	case t.branch.Type():
+		return b, false, nil
+	}
+	return nil, false, fmt.Errorf("%w: page %d type %#x is neither the tree's leaf %#x nor branch %#x",
+		ErrCorrupt, id, node.TypeOf(b), t.leaf.Type(), t.branch.Type())
+}
+
+// checkTC surfaces an extent-read failure recorded by the injected
+// TailCompare during the preceding node operation. The signature of a
+// comparator cannot carry an error; the tree parks it and every
+// operation checks before trusting its result.
+func (t *Tree) checkTC() error {
+	if t.tcErr != nil {
+		err := t.tcErr
+		t.tcErr = nil
+		return err
+	}
+	return nil
+}
+
+// Get returns the value stored under key, borrowed from the underlying
+// view (the mapping for committed state, write buffers for the open
+// batch): valid until the transaction ends. ok is false when the key is
+// absent.
+func (t *Tree) Get(key []byte) (val []byte, ok bool, err error) {
+	if err := t.gate(); err != nil {
+		return nil, false, err
+	}
+	if t.root == 0 {
+		return nil, false, nil
+	}
+	id := t.root
+	for depth := 0; ; depth++ {
+		if depth > maxDepth {
+			return nil, false, fmt.Errorf("%w: descent exceeded depth %d", ErrCorrupt, maxDepth)
+		}
+		b, isLeaf, err := t.nodePage(id)
+		if err != nil {
+			return nil, false, err
+		}
+		if isLeaf {
+			v, ve, ok := t.leaf.Search(&t.cfg, b, key, &t.kb, t.tc)
+			if err := t.checkTC(); err != nil {
+				return nil, false, err
+			}
+			if !ok {
+				return nil, false, nil
+			}
+			if ve != nil {
+				ext, err := t.extent(ve.Page, ve.Len)
+				if err != nil {
+					return nil, false, err
+				}
+				return ext, true, nil
+			}
+			return v, true, nil
+		}
+		id = t.branch.Descend(&t.cfg, b, key, t.tc)
+		if err := t.checkTC(); err != nil {
+			return nil, false, err
+		}
+	}
+}

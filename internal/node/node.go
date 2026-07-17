@@ -69,6 +69,12 @@ func (c *Config) inlineT() int {
 	return DeriveInlineT(c)
 }
 
+// InlineThreshold is the effective inline threshold T — the single
+// source for the resident/extent cut: the tree tier's cut and the
+// layouts' resident arithmetic must be the same T, so both read it
+// here.
+func (c *Config) InlineThreshold() int { return c.inlineT() }
+
 // Validate reports the first violated constraint on c.
 func (c *Config) Validate() error {
 	if c.PageSize < 4096 || c.PageSize > 65536 || bits.OnesCount(uint(c.PageSize)) != 1 {

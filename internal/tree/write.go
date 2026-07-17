@@ -1,0 +1,526 @@
+package tree
+
+import (
+	"bytes"
+	"fmt"
+	"math"
+
+	"github.com/greatliontech/pando/internal/node"
+)
+
+// level is one branch visited by a write descent: its (post-shadow) id,
+// writable buffer, and the pointer index the descent took.
+type level struct {
+	id  node.PageID
+	idx int
+	buf []byte
+}
+
+// writableNode returns a writable buffer for id, shadowing when the
+// page is committed or savepoint-frozen. The source is digest-verified
+// before it is copied — a shadow must not launder corruption into a
+// fresh page — and retired when a shadow happens: the new state no
+// longer references it.
+func (t *Tree) writableNode(id node.PageID) (node.PageID, []byte, error) {
+	if b := t.w.Writable(id); b != nil {
+		return id, b, nil
+	}
+	if _, err := t.page(id); err != nil {
+		return 0, nil, err
+	}
+	nid, buf, err := t.w.Shadow(id)
+	if err != nil {
+		return 0, nil, fmt.Errorf("%w: %v", ErrCorrupt, err)
+	}
+	t.w.Retire(id)
+	return nid, buf, nil
+}
+
+// descendWrite walks root-to-leaf making every node on the path
+// writable, re-pointing parents across shadows as it goes. It returns
+// the branch path (top-down), the leaf's writable buffer, and whether
+// the descent took the rightmost pointer at every level (the
+// append-detection half of the right-edge split policy).
+func (t *Tree) descendWrite(key []byte) (path []level, leafBuf []byte, leafID node.PageID, rightmost bool, err error) {
+	t.path = t.path[:0]
+	id, buf, err := t.writableNode(t.root)
+	if err != nil {
+		return nil, nil, 0, false, err
+	}
+	if id != t.root {
+		t.root = id
+	}
+	t.dirty = true
+	rightmost = true
+	for depth := 0; ; depth++ {
+		if depth > maxDepth {
+			return nil, nil, 0, false, fmt.Errorf("%w: descent exceeded depth %d", ErrCorrupt, maxDepth)
+		}
+		switch node.TypeOf(buf) {
+		case t.leaf.Type():
+			return t.path, buf, id, rightmost, nil
+		case t.branch.Type():
+		default:
+			return nil, nil, 0, false, fmt.Errorf("%w: page %d type %#x is neither the tree's leaf %#x nor branch %#x",
+				ErrCorrupt, id, node.TypeOf(buf), t.leaf.Type(), t.branch.Type())
+		}
+		idx, child := t.branch.DescendIdx(&t.cfg, buf, key, t.tc)
+		if err := t.checkTC(); err != nil {
+			return nil, nil, 0, false, err
+		}
+		rightmost = rightmost && idx == node.Count(buf)-1
+		cid, cbuf, err := t.writableNode(child)
+		if err != nil {
+			return nil, nil, 0, false, err
+		}
+		if cid != child {
+			t.branch.SetChild(&t.cfg, buf, idx, cid)
+		}
+		t.path = append(t.path, level{id: id, idx: idx, buf: buf})
+		id, buf = cid, cbuf
+	}
+}
+
+// Put stores val under key, replacing any existing value (the replaced
+// entry's extents are retired). Keys and values longer than the inline
+// threshold move their overflow to extents before the entry is placed —
+// written before placement, so an error after this point strands them
+// in the batch; the poison gate makes that residue abort-only rather
+// than committable.
+func (t *Tree) Put(key, val []byte) error {
+	if t.w == nil {
+		return ErrReadOnly
+	}
+	if err := t.gate(); err != nil {
+		return err
+	}
+	return t.poison(t.put(key, val))
+}
+
+func (t *Tree) put(key, val []byte) error {
+	if len(key) > math.MaxUint32 {
+		return fmt.Errorf("tree: key length %d exceeds the 4 GiB key bound", len(key))
+	}
+	e := node.Entry{Key: key, Val: val}
+	if len(key) > t.inlineT {
+		head := t.writeExtent(key[t.inlineT:])
+		e.KeyExt = &node.KeyExtentRef{Page: head, Len: uint32(len(key))}
+	}
+	if len(val) > t.inlineT {
+		head := t.writeExtent(val)
+		e.ValExt = &node.ExtentRef{Page: head, Len: uint64(len(val))}
+		e.Val = nil
+	}
+	if t.root == 0 {
+		id, buf := t.w.AllocRun(1)
+		if t.leaf.Build(&t.cfg, buf, []node.Entry{e}) != 1 {
+			return fmt.Errorf("%w: single entry does not fit an empty leaf", ErrCorrupt)
+		}
+		t.root = id
+		t.dirty = true
+		return nil
+	}
+	path, leafBuf, _, rightmost, err := t.descendWrite(key)
+	if err != nil {
+		return err
+	}
+	// Upsert: remove an existing entry first; Delete reports absence.
+	freed, replaced := t.leaf.Delete(&t.cfg, leafBuf, &t.sc, key, t.tc)
+	if err := t.checkTC(); err != nil {
+		return err
+	}
+	if replaced {
+		t.retireFreed(freed)
+	}
+	if t.leaf.Insert(&t.cfg, leafBuf, &t.sc, e, t.tc) {
+		return t.checkTC()
+	}
+	if err := t.checkTC(); err != nil {
+		return err
+	}
+	up, err := t.splitLeaf(leafBuf, e, rightmost)
+	if err != nil {
+		return err
+	}
+	if up == nil { // re-encode absorbed the insert without splitting
+		return nil
+	}
+	return t.pushSep(path, len(path)-1, *up)
+}
+
+// splitLeaf distributes the leaf's entries plus e across the page and a
+// fresh right sibling and returns the pushed-up separator (nil when a
+// fresh re-encode absorbed everything into the one page). rightEdge
+// biases the pivot at the tree's right edge: the page stays full and
+// the new sibling opens nearly empty, so ascending inserts do not
+// strand half-full pages.
+func (t *Tree) splitLeaf(page []byte, e node.Entry, rightEdge bool) (*node.Sep, error) {
+	cfg := &t.cfg
+	ents := node.MergedEntries(cfg, t.leaf, page, &t.sc, &e, t.tc)
+	if err := t.checkTC(); err != nil {
+		return nil, err
+	}
+	n := len(ents)
+	rightEdge = rightEdge && bytes.Equal(ents[n-1].Key, e.Key)
+	stage := node.StagingPage(cfg, &t.sc)
+	kmax := t.leaf.Build(cfg, stage, ents)
+	if kmax == n {
+		copy(page[:cfg.PageSize], stage)
+		return nil, nil
+	}
+	kmax = min(kmax, n-1)
+	// Smallest k whose suffix fits one page; fitting is monotone in k on
+	// both sides (a prefix of a fitting prefix fits, a suffix of a
+	// fitting suffix fits), so the feasible pivots form [kmin, kmax].
+	lo, hi, kmin := 1, n-1, -1
+	for lo <= hi {
+		m := (lo + hi) / 2
+		if t.leaf.Build(cfg, stage, ents[m:]) == n-m {
+			kmin = m
+			hi = m - 1
+		} else {
+			lo = m + 1
+		}
+	}
+	if kmin < 0 || kmin > kmax {
+		// Unreachable by construction: the set fit one page before the
+		// one added entry, and any entry is bounded by half a page (the
+		// two-worst-case-entries guarantee behind the inline threshold —
+		// which is why Config.Validate caps InlineT at the derived
+		// maximum). Loud, not silent, if analysis is ever wrong.
+		return nil, fmt.Errorf("%w: leaf split found no feasible pivot (%d entries, kmin %d, kmax %d)",
+			ErrCorrupt, n, kmin, kmax)
+	}
+	var k int
+	if rightEdge {
+		k = kmax
+	} else {
+		k = t.balancedPivot(ents, kmin, kmax)
+	}
+	rid, rbuf := t.w.AllocRun(1)
+	if t.leaf.Build(cfg, page, ents[:k]) != k {
+		return nil, fmt.Errorf("%w: feasible left pivot failed to build", ErrCorrupt)
+	}
+	if t.leaf.Build(cfg, rbuf, ents[k:]) != n-k {
+		return nil, fmt.Errorf("%w: feasible right pivot failed to build", ErrCorrupt)
+	}
+	sep, err := t.separator(ents[k-1], ents[k])
+	if err != nil {
+		return nil, err
+	}
+	sep.Ptr = rid
+	return &sep, nil
+}
+
+// balancedPivot picks the pivot that halves the full-byte weight,
+// clamped to the feasible interval.
+func (t *Tree) balancedPivot(ents []node.Entry, kmin, kmax int) int {
+	total := 0
+	for i := range ents {
+		total += len(ents[i].Key) + len(ents[i].Val) + 24
+	}
+	acc, k := 0, kmax
+	for i := 0; i < len(ents)-1; i++ {
+		acc += len(ents[i].Key) + len(ents[i].Val) + 24
+		if 2*acc >= total {
+			k = i + 1
+			break
+		}
+	}
+	return max(kmin, min(k, kmax))
+}
+
+// separator derives the parent separator between adjacent entries a
+// (last of the left page) and b (first of the right): the shortest byte
+// string strictly above a's key and at most b's. Shortening works on
+// resident bytes; when the divergence point ties through a truncated
+// resident, the full keys are materialized from their extents. A
+// separator longer than the inline threshold gets its own extent —
+// never a shared reference with the leaf entry, which must stay the
+// extent's sole referent.
+func (t *Tree) separator(a, b node.Entry) (node.Sep, error) {
+	ka, kb := a.Key, b.Key
+	l := lcpLen(ka, kb)
+	tied := (l == len(ka) && a.KeyExt != nil) || (l == len(kb) && b.KeyExt != nil)
+	if tied {
+		var err error
+		if ka, err = t.materialize(a); err != nil {
+			return node.Sep{}, err
+		}
+		if kb, err = t.materialize(b); err != nil {
+			return node.Sep{}, err
+		}
+		l = lcpLen(ka, kb)
+	}
+	if l >= len(kb) {
+		return node.Sep{}, fmt.Errorf("%w: split boundary keys out of order", ErrCorrupt)
+	}
+	sep := append([]byte(nil), kb[:l+1]...)
+	if len(sep) > t.inlineT {
+		head := t.writeExtent(sep[t.inlineT:])
+		return node.Sep{Key: sep, KeyExt: &node.KeyExtentRef{Page: head, Len: uint32(len(sep))}}, nil
+	}
+	return node.Sep{Key: sep}, nil
+}
+
+// materialize returns an entry's full key: resident bytes plus the
+// extent tail, copied.
+func (t *Tree) materialize(e node.Entry) ([]byte, error) {
+	if e.KeyExt == nil {
+		return e.Key, nil
+	}
+	tail, err := t.keyTail(*e.KeyExt)
+	if err != nil {
+		return nil, err
+	}
+	full := make([]byte, 0, len(e.Key)+len(tail))
+	full = append(full, e.Key...)
+	return append(full, tail...), nil
+}
+
+func lcpLen(a, b []byte) int {
+	n := min(len(a), len(b))
+	i := 0
+	for i < n && a[i] == b[i] {
+		i++
+	}
+	return i
+}
+
+// pushSep inserts s into the branch at path index li, splitting upward
+// as needed; li -1 grows a new root above the current one.
+func (t *Tree) pushSep(path []level, li int, s node.Sep) error {
+	if li < 0 {
+		id, buf := t.w.AllocRun(1)
+		if t.branch.Build(&t.cfg, buf, []node.Sep{s}, t.root) != 1 {
+			return fmt.Errorf("%w: single separator does not fit an empty branch", ErrCorrupt)
+		}
+		t.root = id
+		return nil
+	}
+	lv := &path[li]
+	if t.branch.InsertSep(&t.cfg, lv.buf, s, t.tc) {
+		return t.checkTC()
+	}
+	if err := t.checkTC(); err != nil {
+		return err
+	}
+	ok, err := t.rebuildInsertSep(lv.buf, s)
+	if err != nil {
+		return err
+	}
+	if ok {
+		return nil
+	}
+	up, err := t.splitBranch(lv.buf, s)
+	if err != nil {
+		return err
+	}
+	return t.pushSep(path, li-1, up)
+}
+
+// rebuildInsertSep re-encodes the branch with s merged — the ordinary
+// fallback when a layout refuses the local splice (established prefix,
+// marked cells) or splice-level space runs out while a fresh encode
+// still fits.
+func (t *Tree) rebuildInsertSep(page []byte, s node.Sep) (bool, error) {
+	seps := node.MergedSeps(&t.cfg, t.branch, page, &t.sc, &s, t.tc)
+	if err := t.checkTC(); err != nil {
+		return false, err
+	}
+	p0 := t.branch.Ptr0(&t.cfg, page)
+	stage := node.StagingPage(&t.cfg, &t.sc)
+	if t.branch.Build(&t.cfg, stage, seps, p0) != len(seps) {
+		return false, nil
+	}
+	copy(page[:t.cfg.PageSize], stage)
+	return true, nil
+}
+
+// splitBranch distributes the branch's separators plus s across the
+// page and a fresh right sibling; the median moves up — its key travels
+// (reference and all, still one referent), its child becomes the right
+// page's below-first pointer, and the returned separator routes to the
+// new sibling.
+func (t *Tree) splitBranch(page []byte, s node.Sep) (node.Sep, error) {
+	cfg := &t.cfg
+	seps := node.MergedSeps(cfg, t.branch, page, &t.sc, &s, t.tc)
+	if err := t.checkTC(); err != nil {
+		return node.Sep{}, err
+	}
+	n := len(seps)
+	p0 := t.branch.Ptr0(cfg, page)
+	stage := node.StagingPage(cfg, &t.sc)
+	mmax := min(t.branch.Build(cfg, stage, seps, p0), n-1)
+	lo, hi, mmin := 0, n-1, -1
+	for lo <= hi {
+		m := (lo + hi) / 2
+		if t.branch.Build(cfg, stage, seps[m+1:], seps[m].Ptr) == n-m-1 {
+			mmin = m
+			hi = m - 1
+		} else {
+			lo = m + 1
+		}
+	}
+	if mmin < 0 || mmin > mmax {
+		return node.Sep{}, fmt.Errorf("%w: branch split found no feasible pivot (%d separators, mmin %d, mmax %d)",
+			ErrCorrupt, n, mmin, mmax)
+	}
+	m := t.balancedSepPivot(seps, mmin, mmax)
+	rid, rbuf := t.w.AllocRun(1)
+	if t.branch.Build(cfg, rbuf, seps[m+1:], seps[m].Ptr) != n-m-1 {
+		return node.Sep{}, fmt.Errorf("%w: feasible right pivot failed to build", ErrCorrupt)
+	}
+	up := node.Sep{Key: append([]byte(nil), seps[m].Key...), Ptr: rid}
+	if seps[m].KeyExt != nil {
+		ke := *seps[m].KeyExt
+		up.KeyExt = &ke
+	}
+	if t.branch.Build(cfg, page, seps[:m], p0) != m {
+		return node.Sep{}, fmt.Errorf("%w: feasible left pivot failed to build", ErrCorrupt)
+	}
+	return up, nil
+}
+
+// balancedSepPivot halves the separator key weight within the feasible
+// interval.
+func (t *Tree) balancedSepPivot(seps []node.Sep, mmin, mmax int) int {
+	total := 0
+	for i := range seps {
+		total += len(seps[i].Key) + 10
+	}
+	acc, m := 0, mmax
+	for i := 0; i < len(seps)-1; i++ {
+		acc += len(seps[i].Key) + 10
+		if 2*acc >= total {
+			m = i
+			break
+		}
+	}
+	return max(mmin, min(m, mmax))
+}
+
+// Delete removes key's entry, retiring the extents it unreferences.
+// ok is false when the key is absent — nothing is shadowed then.
+func (t *Tree) Delete(key []byte) (bool, error) {
+	if t.w == nil {
+		return false, ErrReadOnly
+	}
+	if err := t.gate(); err != nil {
+		return false, err
+	}
+	ok, err := t.del(key)
+	return ok, t.poison(err)
+}
+
+func (t *Tree) del(key []byte) (bool, error) {
+	if t.root == 0 {
+		return false, nil
+	}
+	found, err := t.contains(key)
+	if err != nil || !found {
+		return false, err
+	}
+	path, leafBuf, leafID, _, err := t.descendWrite(key)
+	if err != nil {
+		return false, err
+	}
+	freed, ok := t.leaf.Delete(&t.cfg, leafBuf, &t.sc, key, t.tc)
+	if err := t.checkTC(); err != nil {
+		return false, err
+	}
+	if !ok {
+		return false, fmt.Errorf("%w: entry present on probe, absent on delete", ErrCorrupt)
+	}
+	t.retireFreed(freed)
+	if node.Count(leafBuf) == 0 {
+		if err := t.removeEmpty(path, leafID); err != nil {
+			return false, err
+		}
+	}
+	return true, nil
+}
+
+// contains is the read-only presence probe deletes run before shadowing
+// anything: an absent key must not smear copy-on-write garbage through
+// the batch.
+func (t *Tree) contains(key []byte) (bool, error) {
+	id := t.root
+	for depth := 0; ; depth++ {
+		if depth > maxDepth {
+			return false, fmt.Errorf("%w: descent exceeded depth %d", ErrCorrupt, maxDepth)
+		}
+		b, isLeaf, err := t.nodePage(id)
+		if err != nil {
+			return false, err
+		}
+		if isLeaf {
+			_, _, ok := t.leaf.Search(&t.cfg, b, key, &t.kb, t.tc)
+			if err := t.checkTC(); err != nil {
+				return false, err
+			}
+			return ok, nil
+		}
+		id = t.branch.Descend(&t.cfg, b, key, t.tc)
+		if err := t.checkTC(); err != nil {
+			return false, err
+		}
+	}
+}
+
+// removeEmpty unlinks an emptied child from the branch at the path's
+// end, collapsing branches that lose their last routing decision: a
+// branch left with zero separators routes everything to its remaining
+// below-first child and is replaced by it; an emptied root resets the
+// tree. The retired page's extents stay live — its entries moved or
+// were individually retired before this point; only separator key
+// extents freed here are retired.
+func (t *Tree) removeEmpty(path []level, emptyID node.PageID) error {
+	t.w.Retire(emptyID)
+	li := len(path) - 1
+	if li < 0 {
+		t.root = 0
+		return nil
+	}
+	lv := &path[li]
+	seps := node.MergedSeps(&t.cfg, t.branch, lv.buf, &t.sc, nil, t.tc)
+	if err := t.checkTC(); err != nil {
+		return err
+	}
+	if lv.idx == -1 {
+		if len(seps) == 0 {
+			// The branch's only child is gone: the branch goes too.
+			return t.removeEmpty(path[:li], lv.id)
+		}
+		// The first separator's child becomes the below-first child; its
+		// key is no longer stored anywhere.
+		if seps[0].KeyExt != nil {
+			t.retireExtent(node.ExtentRef{Page: seps[0].KeyExt.Page, Len: uint64(seps[0].KeyExt.Len) - uint64(t.inlineT)})
+		}
+		p0 := seps[0].Ptr
+		if t.branch.Build(&t.cfg, lv.buf, seps[1:], p0) != len(seps)-1 {
+			return fmt.Errorf("%w: separator subset failed to rebuild", ErrCorrupt)
+		}
+	} else {
+		s := seps[lv.idx]
+		if s.KeyExt != nil {
+			t.retireExtent(node.ExtentRef{Page: s.KeyExt.Page, Len: uint64(s.KeyExt.Len) - uint64(t.inlineT)})
+		}
+		rest := append(seps[:lv.idx:lv.idx], seps[lv.idx+1:]...)
+		if t.branch.Build(&t.cfg, lv.buf, rest, t.branch.Ptr0(&t.cfg, lv.buf)) != len(rest) {
+			return fmt.Errorf("%w: separator subset failed to rebuild", ErrCorrupt)
+		}
+	}
+	if node.Count(lv.buf) == 0 {
+		// One child left: the branch is a unary hop — collapse it.
+		child := t.branch.Ptr0(&t.cfg, lv.buf)
+		t.w.Retire(lv.id)
+		if li == 0 {
+			t.root = child
+		} else {
+			parent := &path[li-1]
+			t.branch.SetChild(&t.cfg, parent.buf, parent.idx, child)
+		}
+	}
+	return nil
+}

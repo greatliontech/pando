@@ -1,0 +1,139 @@
+package tree
+
+import "github.com/greatliontech/pando/internal/node"
+
+// The tree defines what it consumes, at both seams: the node algebra
+// below (Leaf, Branch — one value per layout, bound per tree at open)
+// and the page store below that (PageReader, PageWriter — the pager
+// satisfies them, the root package wires the two). The data vocabulary
+// (Config, Entry, Sep, Scratch, PageID, extent references) stays in
+// package node, the import-free base both sides share.
+
+// Leaf is the leaf half of the node algebra: the page-granular
+// operations the tree requires of any leaf layout. Every operation works
+// on one page's bytes and nothing else; tc resolves comparisons that tie
+// through an overflow key's resident bytes (nil is legal only for trees
+// that never store overflow keys).
+type Leaf interface {
+	// Type is the layout's page type byte.
+	Type() byte
+	// Build encodes as many of es as fit into page and returns how many
+	// it consumed. es is sorted and unique, keys full-length; entries
+	// with a key extent may carry either the full key or exactly the
+	// resident first T bytes.
+	Build(c *node.Config, page []byte, es []node.Entry) int
+	// Search returns the entry stored under key: an inline value, or a
+	// value-extent reference. Slices borrow the page; kb is the caller's
+	// key-reconstruction buffer.
+	Search(c *node.Config, page []byte, key []byte, kb *[]byte, tc node.TailCompare) (val []byte, ve *node.ExtentRef, ok bool)
+	// Insert splices e into sorted position; false (page unchanged) when
+	// it does not fit. e.Key must be absent and full-length.
+	Insert(c *node.Config, page []byte, sc *node.Scratch, e node.Entry, tc node.TailCompare) bool
+	// Delete splices the entry under key out, returning the extent
+	// references the removal unreferences — the caller routes them to
+	// Retire; a dropped reference is a leaked extent. ok is false when
+	// the key is absent (freed is then nil).
+	Delete(c *node.Config, page []byte, sc *node.Scratch, key []byte, tc node.TailCompare) (freed []node.ExtentRef, ok bool)
+	// DecodeAll walks every entry in order, passing the key and value
+	// views plus the extent references (nil for inline entries). Views
+	// borrow the page, the shared key buffer, and per-call ref storage:
+	// valid only until the next call. Overflow keys surface their
+	// resident bytes plus the reference.
+	DecodeAll(c *node.Config, page []byte, kb *[]byte, sink func(k, v []byte, ke *node.KeyExtentRef, ve *node.ExtentRef))
+}
+
+// Branch is the branch half of the node algebra. Every operation works
+// on one page's bytes and nothing else.
+type Branch interface {
+	// Type is the layout's page type byte.
+	Type() byte
+	// Build encodes as many of ps as fit and returns how many it
+	// consumed. ps is sorted and unique; ptr0 is the child for keys
+	// below the first separator.
+	Build(c *node.Config, page []byte, ps []node.Sep, ptr0 node.PageID) int
+	// Descend returns the child covering key: the pointer of the last
+	// separator <= key, or ptr0 when key precedes them all. tc resolves
+	// ties through overflow separators' resident bytes.
+	Descend(c *node.Config, page []byte, key []byte, tc node.TailCompare) node.PageID
+	// DescendIdx is Descend returning also the separator index whose
+	// pointer was taken; -1 names the below-first-separator child. The
+	// index re-points the followed child after a copy-on-write shadow,
+	// via SetChild.
+	DescendIdx(c *node.Config, page []byte, key []byte, tc node.TailCompare) (idx int, child node.PageID)
+	// Ptr0 is the below-first-separator child pointer.
+	Ptr0(c *node.Config, page []byte) node.PageID
+	// SetChild overwrites the pointer of separator idx in place; idx -1
+	// names the below-first-separator pointer. Pointer bytes are
+	// position-independent in every layout, so this never moves content.
+	// Legal only on a writable (open-batch) page — an in-place write to
+	// a committed page would violate the copy-on-write invariant; a
+	// foreign page or out-of-range idx panics.
+	SetChild(c *node.Config, page []byte, idx int, child node.PageID)
+	// DecodeAll walks every separator in order. Key views borrow the
+	// page or kb, valid only until the next call; overflow separators
+	// surface their resident bytes (absolute key bytes up to T) plus the
+	// reference.
+	DecodeAll(c *node.Config, page []byte, kb *[]byte, sink func(s node.Sep))
+	// InsertSep splices s in; false (page unchanged) when it does not
+	// fit or the layout refuses the splice (established prefix, marked
+	// cells) — the tree rebuilds the page, its ordinary fallback. s.Key
+	// must be absent.
+	InsertSep(c *node.Config, page []byte, s node.Sep, tc node.TailCompare) bool
+	// DeleteSep removes the separator equal to key, returning the extent
+	// references the removal unreferences — the caller routes them to
+	// Retire. ok is false when absent or when the layout refuses the
+	// splice (the tree rebuilds instead).
+	DeleteSep(c *node.Config, page []byte, key []byte, tc node.TailCompare) (freed []node.ExtentRef, ok bool)
+}
+
+// PageReader is the tree's read seam: page bytes by id. A nil return
+// means the id is not readable in this view — beyond the allocation
+// frontier, the meta head, or past the file extent — and the tree turns
+// it into a corruption error, never a fault.
+type PageReader interface {
+	// Page returns page id's bytes, borrowed: committed pages reference
+	// the file mapping, open-batch pages their write buffers.
+	Page(id node.PageID) []byte
+	// Run returns n consecutive pages starting at first as one
+	// contiguous borrowed slice — the overflow-extent read path; run
+	// contiguity is physical and virtual by construction (one mapping,
+	// one slab buffer per run). nil when any page of the run is not
+	// readable in this view.
+	Run(first node.PageID, n int) []byte
+	// VerifyPage checks a committed page's digest when checksums are
+	// enabled. The tree calls it on the first access per transaction; a
+	// mismatch is a corruption error.
+	VerifyPage(id node.PageID) error
+}
+
+// PageWriter is the tree's write seam: copy-on-write allocation over
+// PageReader. The pager satisfies it; the tree threads one explicit
+// handle per write transaction — no globals.
+type PageWriter interface {
+	PageReader
+	// Writable returns page id's buffer when the page may be mutated in
+	// place — allocated in the open batch after the last savepoint — and
+	// nil otherwise (committed pages and savepoint-frozen pages must be
+	// shadowed instead).
+	Writable(id node.PageID) []byte
+	// Shadow allocates a fresh page and copies id's bytes into its
+	// writable buffer: the copy-on-write primitive. The caller re-points
+	// the parent and retires the source.
+	Shadow(id node.PageID) (node.PageID, []byte, error)
+	// AllocRun allocates n physically consecutive pages, returning the
+	// first id and one contiguous writable buffer for the whole run.
+	AllocRun(n int) (node.PageID, []byte)
+	// AllocExtent allocates an overflow run for contentLen extent bytes:
+	// a head page plus enough follower pages, returning the head id, the
+	// head's page buffer, and the content buffer spanning exactly the
+	// followers. The provider exempts the followers from trailing page
+	// digests — they are raw content end to end.
+	AllocExtent(contentLen uint64) (head node.PageID, headBuf, content []byte)
+	// Retire hands over pages the new state no longer references —
+	// shadowed sources and unreferenced extent runs. Retires are
+	// batch-scoped: discarded on abort and rolled back with a savepoint,
+	// handed to reclamation's epoch accounting only when the batch
+	// commits — a sticky retire would mark pages the durable state still
+	// references. Dropping a page instead of retiring it is a leak.
+	Retire(ids ...node.PageID)
+}
