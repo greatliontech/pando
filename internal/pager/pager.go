@@ -1,0 +1,352 @@
+// Package pager owns everything durability: the file mapping and write
+// slab, page allocation, and commit I/O with its write ordering. It will
+// satisfy the page-access interfaces the tree tier defines; nothing above
+// this package sees mapping, allocation, or sync mechanics.
+//
+// The mapping is established once at MaxSize and never remapped: a moved
+// base would invalidate every borrowed slice, and long-lived pinned
+// snapshots mean there is no safe remap moment. Mapping beyond EOF is
+// legal; growth and shrink are pure ftruncate, and readers are gated by
+// the high-water mark. One VMA per database; a page's address is base
+// plus id times page size, no indirection.
+//
+// Allocation is a high-water mark handing out contiguous page ranges
+// (bulk builders and parallel apply both need runs, so single-page
+// allocation is just a run of one). Free-page reuse arrives with epochs
+// and the retired-page log; until then the file is append-allocated and
+// every committed state stays intact by construction.
+//
+// Commit ordering is the whole durability story: grow the file to cover
+// the allocation frontier first (space failures surface before any byte
+// is written — commit never fails mid-flight for space), write the dirty
+// pages, barrier, then compose the meta slot only after the data barrier
+// (the anchor never names state that might not be durable), write it to
+// the alternating slot, barrier again. Recovery is meta-slot selection;
+// there is no log to replay.
+package pager
+
+import (
+	"errors"
+	"fmt"
+
+	"github.com/greatliontech/pando/internal/file"
+	"github.com/greatliontech/pando/internal/node"
+)
+
+// Options configures Open.
+type Options struct {
+	// PageSize is fixed at creation and immutable for the database's
+	// lifetime; on an existing file it must match or be zero.
+	PageSize int
+	// MaxSize bounds the mapping (virtual address space is the only
+	// cost). Immutable and generous by default: 1 TiB.
+	MaxSize int64
+	// Checksums enables page digests at creation. The digest family
+	// (XXH3-64) is not wired yet: enabling refuses at Open rather than
+	// writing a wrong family.
+	Checksums bool
+	// vfs overrides the OS implementation (tests inject faults).
+	vfs vfs
+}
+
+const (
+	defaultPageSize = 4096
+	defaultMaxSize  = 1 << 40
+
+	// metaPages is the file's fixed head: two alternating meta slots,
+	// one page each (slot bytes at each page's start).
+	metaPages = 2
+)
+
+// Pager is one open database file. The zero value is not usable; Open
+// constructs it. Not safe for concurrent mutation: the engine's write
+// path is single-writer by design, and read snapshots arrive with the
+// epoch machinery.
+type Pager struct {
+	f        vfs
+	m        []byte // the read-only mapping, [0, MaxSize)
+	pageSize int
+	maxSize  int64
+	fileSize int64 // current file length (covers committed pages)
+
+	meta file.Meta // the last durable commit's meta
+
+	highWater node.PageID // first unallocated page id
+	dirty     map[node.PageID][]byte
+	slab      [][]byte // dirty buffers in allocation order, for ordered writeback
+}
+
+// ErrChecksumsUnwired: the XXH3-64 digest dependency is not adopted yet.
+var ErrChecksumsUnwired = errors.New("pager: page checksums require the XXH3 digest, not wired yet")
+
+// Open maps path and recovers the most recent durable commit. A fresh
+// file is initialized with an empty database (root 0).
+func Open(path string, opt Options) (*Pager, error) {
+	if opt.Checksums {
+		return nil, ErrChecksumsUnwired
+	}
+	if opt.PageSize == 0 {
+		opt.PageSize = defaultPageSize
+	}
+	if opt.MaxSize == 0 {
+		opt.MaxSize = defaultMaxSize
+	}
+	v := opt.vfs
+	if v == nil {
+		osv, err := openOSVFS(path)
+		if err != nil {
+			return nil, err
+		}
+		v = osv
+	}
+	size, err := v.Size()
+	if err != nil {
+		return nil, err
+	}
+	p := &Pager{
+		f:        v,
+		pageSize: opt.PageSize,
+		maxSize:  opt.MaxSize,
+		fileSize: size,
+		dirty:    map[node.PageID][]byte{},
+	}
+	if size == 0 {
+		if err := p.initFresh(); err != nil {
+			return nil, err
+		}
+	} else if err := p.recover(); err != nil {
+		return nil, err
+	}
+	if p.m, err = v.Map(p.maxSize); err != nil {
+		return nil, err
+	}
+	return p, nil
+}
+
+// initFresh writes the initial meta pair for an empty database and makes
+// it durable before the first mapping is taken.
+func (p *Pager) initFresh() error {
+	m := file.Meta{
+		Version:   file.FormatVersion,
+		PageSize:  uint32(p.pageSize),
+		Seq:       0,
+		HighWater: metaPages,
+		Root:      0,
+	}
+	if err := p.f.Truncate(int64(metaPages) * int64(p.pageSize)); err != nil {
+		return err
+	}
+	buf := make([]byte, file.SlotSize)
+	file.EncodeMeta(buf, m)
+	// Both slots start identical: recovery finds seq 0 in either.
+	if err := p.f.Pwrite(buf, 0); err != nil {
+		return err
+	}
+	if err := p.f.Pwrite(buf, int64(p.pageSize)); err != nil {
+		return err
+	}
+	if err := p.f.Sync(); err != nil {
+		return err
+	}
+	p.meta = m
+	p.fileSize = int64(metaPages) * int64(p.pageSize)
+	p.highWater = node.PageID(m.HighWater)
+	return nil
+}
+
+// recover selects the newest valid meta slot and adopts its state.
+// Slot B lives at the file's page size — file state the caller may not
+// know. Two cases keep a torn slot from ever letting foreign bytes
+// outrank a valid one:
+//
+// A valid: B's offset is exactly A.PageSize — read only there, never
+// probe. Probing past a torn B would reach offsets holding node pages
+// (unforgeable: their type byte is never the magic's first byte) but
+// also headerless overflow follower bytes, which are consumer content
+// and could carry a fabricated slot that outranks A by seq.
+//
+// A invalid (torn while being replaced): probe the legal power-of-two
+// offsets ascending, first valid slot wins, requiring the slot's own
+// PageSize to equal its offset. Every offset below the true page size
+// falls in meta page 0's zero tail (only SlotSize bytes are ever
+// written at offset 0) and cannot decode valid, so an intact true B is
+// reached before any forge-capable offset; the PageSize==offset check
+// confines the residue to deliberate forgery in a both-slots-torn file
+// — the corruption-detection posture, tightening further when digests
+// land.
+func (p *Pager) recover() error {
+	a := make([]byte, file.SlotSize)
+	if err := p.readAt(a, 0); err != nil {
+		return err
+	}
+	b := make([]byte, file.SlotSize)
+	if ma, okA := file.DecodeMeta(a); okA &&
+		ma.PageSize >= 4096 && ma.PageSize <= 65536 {
+		if err := p.readAt(b, int64(ma.PageSize)); err != nil {
+			return err
+		}
+	} else {
+		for ps := int64(4096); ps <= 65536; ps <<= 1 {
+			if err := p.readAt(b, ps); err != nil {
+				return err
+			}
+			if m, ok := file.DecodeMeta(b); ok && int64(m.PageSize) == ps {
+				break
+			}
+			clear(b)
+		}
+	}
+	m, err := file.Recover(a, b)
+	if err != nil {
+		return err
+	}
+	if m.Version != file.FormatVersion {
+		return fmt.Errorf("pager: unrecognized format version %d", m.Version)
+	}
+	if int(m.PageSize) != p.pageSize {
+		if p.pageSize != defaultPageSize {
+			return fmt.Errorf("pager: page size %d does not match the file's %d", p.pageSize, m.PageSize)
+		}
+		p.pageSize = int(m.PageSize)
+	}
+	p.meta = m
+	p.highWater = node.PageID(m.HighWater)
+	return nil
+}
+
+// readAt reads into b at off through the file (the mapping may not exist
+// yet during recovery).
+func (p *Pager) readAt(b []byte, off int64) error {
+	if off+int64(len(b)) > p.fileSize {
+		for i := range b {
+			b[i] = 0
+		}
+		return nil
+	}
+	// Recovery-time reads go through a temporary mapping-free path: the
+	// vfs seam has no Pread — recovery happens before Map, so use a
+	// short-lived map of the head.
+	m, err := p.f.Map(off + int64(len(b)))
+	if err != nil {
+		return err
+	}
+	copy(b, m[off:])
+	return p.f.Unmap(m)
+}
+
+// PageSize reports the database's page size.
+func (p *Pager) PageSize() int { return p.pageSize }
+
+// Meta returns the last durable commit's meta.
+func (p *Pager) Meta() file.Meta { return p.meta }
+
+// Root returns the last committed root page (0 = empty database).
+func (p *Pager) Root() node.PageID { return node.PageID(p.meta.Root) }
+
+// Page returns page id's bytes. Committed pages are borrowed slices of
+// the mapping, valid until the pager closes (reclamation tightens this
+// to snapshot lifetimes); pages allocated in the open write batch return
+// their slab buffers, so the writer reads its own uncommitted pages.
+// Out-of-range ids — beyond the allocation frontier, or the meta head —
+// return nil: corrupt references yield an error path, never a fault.
+func (p *Pager) Page(id node.PageID) []byte {
+	if b, ok := p.dirty[id]; ok {
+		return b
+	}
+	if id < metaPages || id >= p.highWater {
+		return nil
+	}
+	off := int64(id) * int64(p.pageSize)
+	if off+int64(p.pageSize) > p.fileSize {
+		return nil
+	}
+	return p.m[off : off+int64(p.pageSize)]
+}
+
+// AllocRun allocates n physically consecutive pages and returns the
+// first id with one contiguous writable buffer for the whole run. The
+// buffer is slab memory until commit; the mapping serves it afterwards.
+func (p *Pager) AllocRun(n int) (node.PageID, []byte) {
+	id := p.highWater
+	buf := make([]byte, n*p.pageSize)
+	for i := 0; i < n; i++ {
+		p.dirty[id+node.PageID(i)] = buf[i*p.pageSize : (i+1)*p.pageSize]
+	}
+	p.slab = append(p.slab, buf)
+	p.highWater += node.PageID(n)
+	return id, buf
+}
+
+// AllocPage allocates one page: a run of one.
+func (p *Pager) AllocPage() (node.PageID, []byte) {
+	id, buf := p.AllocRun(1)
+	return id, buf
+}
+
+// Commit makes the batch durable and publishes root as the new committed
+// state: grow to the frontier, write pages, barrier, compose and write
+// the alternating meta slot, barrier. On error the file may hold
+// unreachable garbage past the old state but the old state itself is
+// intact — recovery selects it — and the batch stays open: the caller
+// may retry Commit (idempotent recomposition from the unchanged meta)
+// or Abort back to the committed frontier.
+func (p *Pager) Commit(root node.PageID) error {
+	need := int64(p.highWater) * int64(p.pageSize)
+	if need > p.maxSize {
+		return fmt.Errorf("pager: allocation frontier %d exceeds MaxSize %d", need, p.maxSize)
+	}
+	if need > p.fileSize {
+		// Space failures surface here, before any page write: commit
+		// never fails mid-flight for space.
+		if err := p.f.Truncate(need); err != nil {
+			return err
+		}
+		p.fileSize = need
+	}
+	for id, b := range p.dirty {
+		if err := p.f.Pwrite(b, int64(id)*int64(p.pageSize)); err != nil {
+			return err
+		}
+	}
+	if err := p.f.Sync(); err != nil {
+		return err
+	}
+	// The meta slot is composed only after the data barrier: it never
+	// names state that might not be durable.
+	m := p.meta
+	m.Seq++
+	m.HighWater = uint64(p.highWater)
+	m.Root = uint64(root)
+	buf := make([]byte, file.SlotSize)
+	file.EncodeMeta(buf, m)
+	slotOff := int64(m.Seq%metaPages) * int64(p.pageSize)
+	if err := p.f.Pwrite(buf, slotOff); err != nil {
+		return err
+	}
+	if err := p.f.Sync(); err != nil {
+		return err
+	}
+	p.meta = m
+	p.dirty = map[node.PageID][]byte{}
+	p.slab = nil
+	return nil
+}
+
+// Abort discards the open batch: allocation rolls back to the committed
+// frontier and every slab buffer is dropped. Nothing durable changed.
+func (p *Pager) Abort() {
+	p.highWater = node.PageID(p.meta.HighWater)
+	p.dirty = map[node.PageID][]byte{}
+	p.slab = nil
+}
+
+// Close unmaps and closes the file. Open batches are discarded.
+func (p *Pager) Close() error {
+	if p.m != nil {
+		if err := p.f.Unmap(p.m); err != nil {
+			return err
+		}
+		p.m = nil
+	}
+	return p.f.Close()
+}

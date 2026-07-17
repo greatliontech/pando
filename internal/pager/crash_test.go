@@ -1,0 +1,497 @@
+package pager
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"testing"
+
+	"github.com/greatliontech/pando/internal/file"
+	"github.com/greatliontech/pando/internal/node"
+)
+
+// memVFS is the fault-injecting in-memory vfs: it counts effectful
+// operations and can crash (fail permanently) at the nth one, tearing
+// the in-flight Pwrite at an arbitrary byte boundary. Sync barriers
+// model volatile-vs-durable: unsynced writes may be lost at a crash.
+//
+// Two deliberate optimisms, safe for the current commit ordering and
+// pointed at the godst tier for the general treatment: truncate growth
+// is modeled as immediately durable (real filesystems may revert the
+// size — harmless here because a durable meta naming grown state
+// implies a completed barrier, whose contract covers size), and
+// unsynced writes are always lost at a crash (real crashes may durably
+// persist any subset — early data persistence is harmless, early meta
+// persistence is just an early commit, and a durably-torn slot falls to
+// the CRC). Under subset-persistence the crash property weakens to
+// gen >= maxDurableGen bounded by attempted gens; remember that at the
+// godst port.
+type memVFS struct {
+	durable  []byte // survives a crash
+	volatile []byte // pending writes since the last Sync
+	size     int64
+
+	ops      int // effectful operations performed
+	crashAt  int // crash before performing op #crashAt (-1 = never)
+	tearAt   int // byte offset within the crashing Pwrite that persists (volatile)
+	crashed  bool
+	maxSize  int64
+	unsynced bool
+}
+
+var errCrashed = errors.New("memVFS: crashed")
+
+func newMemVFS() *memVFS {
+	return &memVFS{crashAt: -1, maxSize: 1 << 24}
+}
+
+func (v *memVFS) grow(n int64) {
+	if int64(len(v.volatile)) < n {
+		nv := make([]byte, n)
+		copy(nv, v.volatile)
+		v.volatile = nv
+	}
+	if int64(len(v.durable)) < n {
+		nd := make([]byte, n)
+		copy(nd, v.durable)
+		v.durable = nd
+	}
+}
+
+// step consumes one effectful operation; reports whether to crash now.
+func (v *memVFS) step() bool {
+	if v.crashed {
+		return true
+	}
+	if v.ops == v.crashAt {
+		v.crashed = true
+		return true
+	}
+	v.ops++
+	return false
+}
+
+func (v *memVFS) Pwrite(b []byte, off int64) error {
+	if v.crashed {
+		return errCrashed
+	}
+	if v.ops == v.crashAt {
+		// The crashing write tears: an arbitrary prefix reaches the
+		// volatile layer (and is then lost unless something synced it —
+		// it cannot be, the crash is now).
+		v.crashed = true
+		n := v.tearAt
+		if n > len(b) {
+			n = len(b)
+		}
+		v.grow(off + int64(n))
+		copy(v.volatile[off:], b[:n])
+		return errCrashed
+	}
+	v.ops++
+	v.grow(off + int64(len(b)))
+	copy(v.volatile[off:], b)
+	v.unsynced = true
+	return nil
+}
+
+func (v *memVFS) Sync() error {
+	if v.step() {
+		return errCrashed
+	}
+	copy(v.durable, v.volatile)
+	v.unsynced = false
+	return nil
+}
+
+func (v *memVFS) Truncate(size int64) error {
+	if v.step() {
+		return errCrashed
+	}
+	v.grow(size)
+	if size < v.size {
+		for i := size; i < v.size; i++ {
+			v.volatile[i] = 0
+		}
+	}
+	v.size = size
+	return nil
+}
+
+func (v *memVFS) Map(maxSize int64) ([]byte, error) {
+	// Reads after "reboot" see the durable layer only.
+	m := make([]byte, maxSize)
+	copy(m, v.durable)
+	return m, nil
+}
+
+func (v *memVFS) Unmap(m []byte) error { return nil }
+
+func (v *memVFS) Size() (int64, error) { return v.size, nil }
+
+func (v *memVFS) Close() error { return nil }
+
+// reboot returns a fresh vfs over the durable image — what a crash and
+// restart would find. The volatile layer is discarded.
+func (v *memVFS) reboot() *memVFS {
+	nv := newMemVFS()
+	nv.durable = bytes.Clone(v.durable)
+	nv.volatile = bytes.Clone(v.durable)
+	nv.size = int64(len(v.durable))
+	return nv
+}
+
+// liveVFS returns a pass-through (never crashing) memVFS view sharing
+// state — but memVFS is single-owner; tests construct fresh pagers per
+// phase instead.
+
+// writePage builds a recognizable single-page payload.
+func payload(pageSize int, gen, idx int) []byte {
+	b := make([]byte, pageSize)
+	for i := range b {
+		b[i] = byte(gen*31 + idx*7 + i)
+	}
+	copy(b[0:], fmt.Sprintf("gen%03d-idx%03d", gen, idx))
+	return b
+}
+
+// commitGen runs one commit: allocate two pages with generation-tagged
+// contents, commit with the first as root. Returns the root id.
+func commitGen(t *testing.T, p *Pager, gen int) (node.PageID, error) {
+	t.Helper()
+	id, buf := p.AllocRun(2)
+	copy(buf[:p.PageSize()], payload(p.PageSize(), gen, 0))
+	copy(buf[p.PageSize():], payload(p.PageSize(), gen, 1))
+	return id, p.Commit(id)
+}
+
+// checkState verifies that the recovered pager names a consistent
+// committed state: its root's pages carry exactly that generation's
+// payloads and the meta agrees with itself.
+// checkState also re-reads EVERY generation at or below the recovered
+// one: append-only allocation must preserve all committed states — the
+// copy-on-write witness at this tier.
+func checkState(t *testing.T, p *Pager, genRoots map[node.PageID]int) int {
+	t.Helper()
+	root := p.Root()
+	if root == 0 {
+		if p.Meta().Seq != 0 {
+			t.Fatalf("empty root with nonzero seq %d", p.Meta().Seq)
+		}
+		return -1
+	}
+	gen, ok := genRoots[root]
+	if !ok {
+		t.Fatalf("recovered root %d matches no committed generation", root)
+	}
+	for idx := 0; idx < 2; idx++ {
+		got := p.Page(root + node.PageID(idx))
+		if got == nil {
+			t.Fatalf("gen %d page %d unreadable after recovery", gen, idx)
+		}
+		if !bytes.Equal(got, payload(p.PageSize(), gen, idx)) {
+			t.Fatalf("gen %d page %d content mismatch after recovery", gen, idx)
+		}
+	}
+	if p.Meta().HighWater < uint64(root)+2 {
+		t.Fatalf("high water %d below the recovered root's pages", p.Meta().HighWater)
+	}
+	for r, g := range genRoots {
+		if g > gen {
+			continue
+		}
+		for idx := 0; idx < 2; idx++ {
+			got := p.Page(r + node.PageID(idx))
+			if got == nil || !bytes.Equal(got, payload(p.PageSize(), g, idx)) {
+				t.Fatalf("older durable gen %d page %d lost or altered (recovered gen %d)", g, idx, gen)
+			}
+		}
+	}
+	return gen
+}
+
+// TestCrashScheduleEveryPoint drives a fixed three-commit workload and
+// crashes at EVERY effectful operation index (with three tear points for
+// the crashing write). After each crash, recovery must land on a
+// consistent committed state — the newest fully durable generation or an
+// older one, never a mix, never a loss of an older durable generation.
+func TestCrashScheduleEveryPoint(t *testing.T) {
+	for _, ps := range []int{4096, 8192} {
+		t.Run(fmt.Sprintf("ps%d", ps), func(t *testing.T) { crashScheduleLap(t, ps) })
+	}
+}
+
+func crashScheduleLap(t *testing.T, pageSize int) {
+	// First, a golden run to count operations and record generation
+	// roots.
+	golden := newMemVFS()
+	p, err := Open("", Options{PageSize: pageSize, MaxSize: 1 << 24, vfs: golden})
+	if err != nil {
+		t.Fatal(err)
+	}
+	genRoots := map[node.PageID]int{}
+	rootsInOrder := []node.PageID{}
+	for gen := 1; gen <= 3; gen++ {
+		root, err := commitGen(t, p, gen)
+		if err != nil {
+			t.Fatal(err)
+		}
+		genRoots[root] = gen
+		rootsInOrder = append(rootsInOrder, root)
+	}
+	totalOps := golden.ops
+	if totalOps < 10 {
+		t.Fatalf("golden run only %d ops; harness broken", totalOps)
+	}
+
+	for crashAt := 0; crashAt < totalOps; crashAt++ {
+		for _, tear := range []int{0, 13, 1 << 20} {
+			v := newMemVFS()
+			v.crashAt = crashAt
+			v.tearAt = tear
+			p, err := Open("", Options{PageSize: pageSize, MaxSize: 1 << 24, vfs: v})
+			maxDurableGen := -1
+			if err == nil {
+				for gen := 1; gen <= 3; gen++ {
+					if _, err := commitGen(t, p, gen); err != nil {
+						break
+					}
+					maxDurableGen = gen
+				}
+			}
+			// Reboot from the durable image and recover.
+			rv := v.reboot()
+			rp, err := Open("", Options{MaxSize: 1 << 24, vfs: rv})
+			if err != nil {
+				// Only a crash before the very first meta barrier may
+				// leave no valid slot.
+				if errors.Is(err, file.ErrNoValidMeta) && maxDurableGen == -1 {
+					continue
+				}
+				t.Fatalf("crashAt %d tear %d: recovery failed: %v (max durable gen %d)",
+					crashAt, tear, err, maxDurableGen)
+			}
+			gen := checkState(t, rp, genRoots)
+			// Durability floor: a commit that RETURNED must survive.
+			if gen < maxDurableGen {
+				t.Fatalf("crashAt %d tear %d: recovered gen %d below durable gen %d",
+					crashAt, tear, gen, maxDurableGen)
+			}
+			// And never a generation that was not fully committed.
+			if gen > maxDurableGen {
+				t.Fatalf("crashAt %d tear %d: recovered gen %d beyond durable gen %d",
+					crashAt, tear, gen, maxDurableGen)
+			}
+		}
+	}
+}
+
+// TestRecoveryPicksNewestSlot: both slots valid, differing seq — the
+// newer wins; a torn newer slot falls back to the older.
+func TestRecoveryPicksNewestSlot(t *testing.T) {
+	v := newMemVFS()
+	p, err := Open("", Options{PageSize: 4096, MaxSize: 1 << 24, vfs: v})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r1, err := commitGen(t, p, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r2, err := commitGen(t, p, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r1 == r2 {
+		t.Fatal("roots must differ")
+	}
+	// Clean reboot: newest (gen 2) wins.
+	rp, err := Open("", Options{PageSize: 4096, MaxSize: 1 << 24, vfs: v.reboot()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rp.Root() != r2 {
+		t.Fatalf("recovered root %d, want newest %d", rp.Root(), r2)
+	}
+	// Corrupt the newest slot in the durable image: fall back to gen 1.
+	rv := v.reboot()
+	slotOff := int64(rp.Meta().Seq%metaPages) * 4096
+	rv.durable[slotOff+20] ^= 0xff
+	rv.volatile[slotOff+20] ^= 0xff
+	rp2, err := Open("", Options{PageSize: 4096, MaxSize: 1 << 24, vfs: rv})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rp2.Root() != r1 {
+		t.Fatalf("with the newest slot torn, recovered root %d, want %d", rp2.Root(), r1)
+	}
+}
+
+// TestAbortRollsBack: an aborted batch leaves allocation and state at
+// the committed frontier; reads of the aborted pages fail.
+func TestAbortRollsBack(t *testing.T) {
+	v := newMemVFS()
+	p, err := Open("", Options{PageSize: 4096, MaxSize: 1 << 24, vfs: v})
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err := commitGen(t, p, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hw := p.highWater
+	id, buf := p.AllocRun(3)
+	copy(buf, []byte("doomed"))
+	if p.Page(id) == nil {
+		t.Fatal("writer must read its own uncommitted page")
+	}
+	p.Abort()
+	if p.highWater != hw {
+		t.Fatalf("high water %d after abort, want %d", p.highWater, hw)
+	}
+	if p.Page(id) != nil {
+		t.Fatal("aborted page still readable")
+	}
+	if p.Root() != root {
+		t.Fatal("abort disturbed the committed root")
+	}
+}
+
+// TestPageBounds: the reachability guard — meta head, the allocation
+// frontier, and beyond-file ids all return nil.
+func TestPageBounds(t *testing.T) {
+	v := newMemVFS()
+	p, err := Open("", Options{PageSize: 4096, MaxSize: 1 << 24, vfs: v})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Page(0) != nil || p.Page(1) != nil {
+		t.Fatal("meta head readable as a node page")
+	}
+	if p.Page(2) != nil {
+		t.Fatal("unallocated page readable")
+	}
+	root, err := commitGen(t, p, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Page(root) == nil {
+		t.Fatal("committed page unreadable")
+	}
+	if p.Page(p.highWater) != nil {
+		t.Fatal("frontier page readable")
+	}
+	if p.Page(1<<30) != nil {
+		t.Fatal("wild id readable")
+	}
+}
+
+// TestChecksumsRefused: enabling checksums without the digest family
+// wired refuses loudly instead of writing a wrong-family file.
+func TestChecksumsRefused(t *testing.T) {
+	_, err := Open("", Options{Checksums: true, vfs: newMemVFS()})
+	if !errors.Is(err, ErrChecksumsUnwired) {
+		t.Fatalf("got %v, want ErrChecksumsUnwired", err)
+	}
+}
+
+
+// TestRecoveryNonDefaultPageSize is the slot-offset regression: a
+// database created at 8 KiB whose newest commit sits in slot B must
+// recover that commit when reopened with PageSize 0 — slot B's offset
+// is file state, learned from slot A, never assumed from the options.
+func TestRecoveryNonDefaultPageSize(t *testing.T) {
+	v := newMemVFS()
+	p, err := Open("", Options{PageSize: 8192, MaxSize: 1 << 24, vfs: v})
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err := commitGen(t, p, 1) // seq 1 -> slot B at offset 8192
+	if err != nil {
+		t.Fatal(err)
+	}
+	rp, err := Open("", Options{MaxSize: 1 << 24, vfs: v.reboot()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rp.PageSize() != 8192 {
+		t.Fatalf("recovered page size %d, want 8192", rp.PageSize())
+	}
+	if rp.Root() != root {
+		t.Fatalf("recovered root %d, want %d — the slot-B commit vanished", rp.Root(), root)
+	}
+	// The torn-slot-A corner: damage A durably; the probe must still
+	// find slot B at 8192.
+	rv := v.reboot()
+	rv.durable[9] ^= 0xff
+	rv.volatile[9] ^= 0xff
+	rp2, err := Open("", Options{MaxSize: 1 << 24, vfs: rv})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rp2.Root() != root {
+		t.Fatalf("with slot A torn, recovered root %d, want %d", rp2.Root(), root)
+	}
+}
+
+
+// TestForgedSlotCannotOutrankValidA: with slot A valid and the true
+// slot B torn, planted fake-slot bytes inside a committed page (an
+// overflow-follower shape: headerless consumer content) must NOT be
+// taken as slot B — recovery lands on A.
+func TestForgedSlotCannotOutrankValidA(t *testing.T) {
+	v := newMemVFS()
+	p, err := Open("", Options{PageSize: 4096, MaxSize: 1 << 24, vfs: v})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Two commits: seq 2 lives in slot A (offset 0), the newest state.
+	if _, err := commitGen(t, p, 1); err != nil {
+		t.Fatal(err)
+	}
+	rootA, err := commitGen(t, p, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rv := v.reboot()
+	// Tear the true slot B (seq 1, offset 4096).
+	rv.durable[4096+9] ^= 0xff
+	rv.volatile[4096+9] ^= 0xff
+	// Plant a fabricated slot with a huge seq inside a committed page at
+	// offset 8192 (page id 2 — consumer-writable bytes in real files).
+	forged := make([]byte, file.SlotSize)
+	file.EncodeMeta(forged, file.Meta{Version: file.FormatVersion,
+		PageSize: 8192, Seq: 999, HighWater: 4, Root: 2})
+	copy(rv.durable[8192:], forged)
+	copy(rv.volatile[8192:], forged)
+	rp, err := Open("", Options{MaxSize: 1 << 24, vfs: rv})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rp.Meta().Seq == 999 {
+		t.Fatal("forged slot adopted")
+	}
+	if rp.Root() != rootA {
+		t.Fatalf("recovered root %d, want slot A's %d", rp.Root(), rootA)
+	}
+	// And in the A-invalid probe case, a forged slot whose PageSize does
+	// not match its offset is rejected too.
+	rv2 := v.reboot()
+	rv2.durable[9] ^= 0xff
+	rv2.volatile[9] ^= 0xff // slot A torn
+	rv2.durable[4096+9] ^= 0xff
+	rv2.volatile[4096+9] ^= 0xff // true B torn
+	copy(rv2.durable[8192:], forged) // forged claims PageSize 8192 at offset 8192!
+	copy(rv2.volatile[8192:], forged)
+	// PageSize==offset holds for the forgery here, so it CAN be adopted —
+	// this is the documented both-slots-torn residue. Assert only that a
+	// mismatched forgery is rejected: re-plant claiming 4096.
+	forged2 := make([]byte, file.SlotSize)
+	file.EncodeMeta(forged2, file.Meta{Version: file.FormatVersion,
+		PageSize: 4096, Seq: 999, HighWater: 4, Root: 2})
+	copy(rv2.durable[8192:], forged2)
+	copy(rv2.volatile[8192:], forged2)
+	if _, err := Open("", Options{MaxSize: 1 << 24, vfs: rv2}); err == nil {
+		t.Fatal("both-slots-torn with only a mismatched forgery must fail recovery, not adopt it")
+	}
+}

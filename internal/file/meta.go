@@ -1,0 +1,116 @@
+// Package file owns the database file's fixed structures outside node
+// pages: the meta slots and recovery over them. The last durable meta
+// root denotes a complete, consistent state, so recovery is root
+// selection — never log replay.
+package file
+
+import (
+	"encoding/binary"
+	"errors"
+	"hash/crc32"
+)
+
+// Meta is one decoded meta slot: the durable naming of a committed
+// state. Two slots alternate at the file's head (pages 0 and 1); a
+// commit writes seq's parity slot, so a torn meta write can only damage
+// the slot being replaced, never the one recovery falls back to.
+//
+// Slot layout (little-endian):
+//
+//	[0:8]   Magic     "pando\0db"
+//	[8:12]  Version   u32 format version
+//	[12:16] PageSize  u32
+//	[16:24] Seq       u64 commit sequence, monotone
+//	[24:32] HighWater u64 first unallocated page id
+//	[32:40] Root      u64 root page of the tree (0 = empty database)
+//	[40:48] Registry  u64 reserved: the multi-tree registry root
+//	[48:56] Anchor    u64 reserved: the anchored durable epoch
+//	[56:64] Flags     u64 (bit 0: checksums enabled)
+//	[64:68] CRC       u32 Castagnoli over [0:64]
+//
+// The trailing CRC makes a torn slot self-evident: recovery requires it
+// to match, and a slot torn mid-write fails the check.
+type Meta struct {
+	Version   uint32
+	PageSize  uint32
+	Seq       uint64
+	HighWater uint64
+	Root      uint64
+	Registry  uint64
+	Anchor    uint64
+	Flags     uint64
+}
+
+const (
+	// SlotSize is one encoded meta slot.
+	SlotSize = 68
+
+	// FormatVersion is the current file format.
+	FormatVersion = 1
+
+	// FlagChecksums marks page digests enabled at creation.
+	FlagChecksums = 1 << 0
+)
+
+var magic = [8]byte{'p', 'a', 'n', 'd', 'o', 0, 'd', 'b'}
+
+var castagnoli = crc32.MakeTable(crc32.Castagnoli)
+
+// ErrNoValidMeta reports a file with no recoverable meta slot.
+var ErrNoValidMeta = errors.New("file: no valid meta slot")
+
+// EncodeMeta writes m into dst (at least SlotSize bytes).
+func EncodeMeta(dst []byte, m Meta) {
+	copy(dst[0:8], magic[:])
+	le := binary.LittleEndian
+	le.PutUint32(dst[8:], m.Version)
+	le.PutUint32(dst[12:], m.PageSize)
+	le.PutUint64(dst[16:], m.Seq)
+	le.PutUint64(dst[24:], m.HighWater)
+	le.PutUint64(dst[32:], m.Root)
+	le.PutUint64(dst[40:], m.Registry)
+	le.PutUint64(dst[48:], m.Anchor)
+	le.PutUint64(dst[56:], m.Flags)
+	le.PutUint32(dst[64:], crc32.Checksum(dst[0:64], castagnoli))
+}
+
+// DecodeMeta parses one slot; ok is false for a missing, foreign, or
+// torn slot.
+func DecodeMeta(src []byte) (Meta, bool) {
+	if len(src) < SlotSize || [8]byte(src[0:8]) != magic {
+		return Meta{}, false
+	}
+	le := binary.LittleEndian
+	if crc32.Checksum(src[0:64], castagnoli) != le.Uint32(src[64:]) {
+		return Meta{}, false
+	}
+	return Meta{
+		Version:   le.Uint32(src[8:]),
+		PageSize:  le.Uint32(src[12:]),
+		Seq:       le.Uint64(src[16:]),
+		HighWater: le.Uint64(src[24:]),
+		Root:      le.Uint64(src[32:]),
+		Registry:  le.Uint64(src[40:]),
+		Anchor:    le.Uint64(src[48:]),
+		Flags:     le.Uint64(src[56:]),
+	}, true
+}
+
+// Recover picks the newest valid slot of the two: the most recent
+// durable commit. Classification is by magic, version, and CRC alone.
+func Recover(slotA, slotB []byte) (Meta, error) {
+	a, okA := DecodeMeta(slotA)
+	b, okB := DecodeMeta(slotB)
+	switch {
+	case okA && okB:
+		if b.Seq > a.Seq {
+			return b, nil
+		}
+		return a, nil
+	case okA:
+		return a, nil
+	case okB:
+		return b, nil
+	}
+	return Meta{}, ErrNoValidMeta
+}
