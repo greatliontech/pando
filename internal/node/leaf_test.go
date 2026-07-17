@@ -30,8 +30,8 @@ func TestLeafRoundTrip(t *testing.T) {
 					}
 					var got []Entry
 					var kb []byte
-					l.DecodeAll(cfg, page, &kb, func(e Entry) {
-						got = append(got, Entry{Key: bytes.Clone(e.Key), Val: bytes.Clone(e.Val)})
+					l.DecodeAll(cfg, page, &kb, func(k, v []byte, ke *KeyExtentRef, ve *ExtentRef) {
+						got = append(got, Entry{Key: bytes.Clone(k), Val: bytes.Clone(v)})
 					})
 					if len(got) != n {
 						t.Fatalf("DecodeAll returned %d entries, Build consumed %d", len(got), n)
@@ -179,8 +179,8 @@ func verifyLeaf(t *testing.T, cfg *Config, l Leaf, page []byte, model []Entry, o
 	t.Helper()
 	var got []Entry
 	var kb []byte
-	l.DecodeAll(cfg, page, &kb, func(e Entry) {
-		got = append(got, Entry{Key: bytes.Clone(e.Key), Val: bytes.Clone(e.Val)})
+	l.DecodeAll(cfg, page, &kb, func(k, v []byte, ke *KeyExtentRef, ve *ExtentRef) {
+		got = append(got, Entry{Key: bytes.Clone(k), Val: bytes.Clone(v)})
 	})
 	if len(got) != len(model) {
 		t.Fatalf("op %d: page has %d entries, model %d", op, len(got), len(model))
@@ -267,7 +267,7 @@ func TestLeafEmptyPageInsert(t *testing.T) {
 			}
 			var kb []byte
 			var keys []string
-			l.DecodeAll(cfg, page, &kb, func(e Entry) { keys = append(keys, string(e.Key)) })
+			l.DecodeAll(cfg, page, &kb, func(k, v []byte, ke *KeyExtentRef, ve *ExtentRef) { keys = append(keys, string(k)) })
 			if len(keys) != 2 || keys[0] != "aa" || keys[1] != "bb" {
 				t.Fatalf("page decodes to %v, want [aa bb]", keys)
 			}
@@ -498,15 +498,15 @@ func FuzzLeafSplice(f *testing.F) {
 			var kb []byte
 			seen := 0
 			var prev []byte
-			l.DecodeAll(cfg, page, &kb, func(e Entry) {
-				if prev != nil && bytes.Compare(prev, e.Key) >= 0 {
+			l.DecodeAll(cfg, page, &kb, func(k, v []byte, ke *KeyExtentRef, ve *ExtentRef) {
+				if prev != nil && bytes.Compare(prev, k) >= 0 {
 					t.Fatalf("%s: decode order violation", leafName(l))
 				}
-				want, ok := model[string(e.Key)]
-				if !ok || !bytes.Equal(want, e.Val) {
-					t.Fatalf("%s: decoded entry %x not in model or wrong value", leafName(l), e.Key)
+				want, ok := model[string(k)]
+				if !ok || !bytes.Equal(want, v) {
+					t.Fatalf("%s: decoded entry %x not in model or wrong value", leafName(l), k)
 				}
-				prev = bytes.Clone(e.Key)
+				prev = bytes.Clone(k)
 				seen++
 			})
 			if seen != len(model) {

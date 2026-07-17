@@ -26,13 +26,9 @@ be pulled in; a bare number names a chunk of the active plan
 - **[cursor-and-page-tier-lessons](cursor-and-page-tier-lessons.md)** —
   cursor full-key materialization needs one choke point whose failure
   cannot present as a valid entry; page packages stay pure over one page's
-  bytes with extent access injected by the tree tier. *Lands: 2 — the
-  cursor choke point redeferred there.*
-- **[format-spec-debt](format-spec-debt.md)** — wire encodings the
-  build discovered that the file-format spec does not yet pin: the
-  node-page header section (the buffer flag bits and sidecar linkage
-  already landed in the buffer requirements). *Lands: before chunk 2
-  closes.*
+  bytes with extent access injected by the tree tier. *Lands: 5 — the
+  page-purity half landed with the page tier; the cursor choke point
+  remains.*
 - **[page-read-validation](page-read-validation.md)** — the read-side
   rejection duties of the page frame: type-byte rejection, digest
   verification on first access, structural corruption bounds at the
@@ -71,7 +67,8 @@ be pulled in; a bare number names a chunk of the active plan
   operation-set sketch and flow walkthroughs for the page and tree
   tiers, plus the open items (cursor POD shape, epoch seam placement,
   registry placement); boundary and dispatch rationale now live in the
-  package doc comments. *Lands: 2 — the remainder redeferred there.*
+  package doc comments. *Lands: 4 — the page-tier portion landed; the
+  tree/pager seam sketch remains.*
 - **[dst-verification](dst-verification.md)** — crash-schedule verification
   rides the godst DST tier (protodb-proven: dst build tag, bubble tests);
   pager effects stay behind fault-injectable seams; the anchored reclaim

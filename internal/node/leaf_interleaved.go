@@ -260,22 +260,63 @@ func (l LeafInterleaved) Search(c *Config, page []byte, key []byte, kb *[]byte, 
 	return nil, nil, false
 }
 
-// DecodeAll walks every entry in order; views are valid only until the
-// next call. Overflow keys surface resident bytes plus their reference.
-func (l LeafInterleaved) DecodeAll(c *Config, page []byte, kb *[]byte, sink func(Entry)) {
+// DecodeAll walks every entry in order; views and ref pointers are
+// valid only until the next sink call. Overflow keys surface resident
+// bytes plus their reference. The loop is hand-flattened and mirrors
+// ivlRestartView/ivlDeltaView — keep the offset arithmetic in sync
+// (the round-trip tests pin the two against each other): this is the
+// rebuild and scan workhorse, and per-entry helper calls measured as a
+// parity regression against the spike.
+func (l LeafInterleaved) DecodeAll(c *Config, page []byte, kb *[]byte, sink func(k, v []byte, ke *KeyExtentRef, ve *ExtentRef)) {
+	ce := c.contentEnd()
 	nR := pageRestarts(page)
 	buf := (*kb)[:0]
+	var keRef KeyExtentRef
+	var veRef ExtentRef
 	for j := 0; j < nR; j++ {
-		off, cnt := restartOff(c, page, j), restartCnt(c, page, j)
-		e, next := ivlRestartView(page, off)
-		buf = append(buf[:0], e.Key...)
-		e.Key = buf
-		sink(e)
+		base := ce - restartSize*(j+1)
+		off := int(le.Uint16(page[base:]))
+		cnt := int(page[base+2])
+		flags := page[off]
+		kl := int(le.Uint16(page[off+1:]))
+		vl := int(le.Uint32(page[off+3:]))
+		pos := off + 7
+		buf = append(buf[:0], page[pos:pos+kl]...)
+		pos += kl
+		if flags&(entryKeyExt|entryValExt) == 0 {
+			sink(buf, page[pos:pos+vl], nil, nil)
+		} else {
+			var ke *KeyExtentRef
+			var ve *ExtentRef
+			var val []byte
+			if flags&entryKeyExt != 0 {
+				keRef = getKeyExt(page[pos:])
+				ke = &keRef
+				pos += keyExtSize
+			}
+			if flags&entryValExt != 0 {
+				veRef = getValExt(page[pos:])
+				ve = &veRef
+			} else {
+				val = page[pos : pos+vl]
+			}
+			sink(buf, val, ke, ve)
+		}
+		next := pos + vl
 		for i := 1; i < cnt; i++ {
-			s, uns, val, ve, nx := ivlDeltaView(page, next)
-			buf = append(buf[:s], uns...)
-			sink(Entry{Key: buf, Val: val, ValExt: ve})
-			next = nx
+			dflags := page[next]
+			sh := int(le.Uint16(page[next+1:]))
+			u := int(le.Uint16(page[next+3:]))
+			dvl := int(le.Uint32(page[next+5:]))
+			buf = append(buf[:sh], page[next+9:next+9+u]...)
+			pos = next + 9 + u
+			if dflags&entryValExt == 0 {
+				sink(buf, page[pos:pos+dvl], nil, nil)
+			} else {
+				veRef = getValExt(page[pos:])
+				sink(buf, nil, nil, &veRef)
+			}
+			next = pos + dvl
 		}
 	}
 	*kb = buf

@@ -259,31 +259,74 @@ func (l LeafSegregated) Search(c *Config, page []byte, key []byte, kb *[]byte, t
 	return nil, nil, false
 }
 
-// DecodeAll walks every entry in order; views are valid only until the
-// next call. Overflow keys surface resident bytes plus their reference.
-func (l LeafSegregated) DecodeAll(c *Config, page []byte, kb *[]byte, sink func(Entry)) {
+// DecodeAll walks every entry in order; the pointed-to Entry is reused —
+// valid only until the next call. Overflow keys surface resident bytes
+// plus their reference.
+func (l LeafSegregated) DecodeAll(c *Config, page []byte, kb *[]byte, sink func(k, v []byte, ke *KeyExtentRef, ve *ExtentRef)) {
+	ce := c.contentEnd()
 	nR := pageRestarts(page)
+	vregEnd := ce - restartSize*nR
 	buf := (*kb)[:0]
+	var keRef KeyExtentRef
+	var veRef ExtentRef
 	for j := 0; j < nR; j++ {
-		off, cnt := restartOff(c, page, j), restartCnt(c, page, j)
+		base := ce - restartSize*(j+1)
+		off := int(le.Uint16(page[base:]))
+		cnt := int(page[base+2])
+		// The group's content ceiling: the next group's restart VOff, or
+		// the value-region end for the last group.
+		groupEnd := vregEnd
+		if j+1 < nR {
+			no := int(le.Uint16(page[base-restartSize:]))
+			groupEnd = int(le.Uint16(page[no+3:]))
+		}
 		flags := page[off]
 		kl := int(le.Uint16(page[off+1:]))
-		voff := segEntryVOff(page, off, true)
+		voff := int(le.Uint16(page[off+3:]))
 		buf = append(buf[:0], page[off+5:off+5+kl]...)
 		next := off + 5 + kl
-		bound := segValBound(c, page, next, cnt-1, j)
-		val, ke, ve := segEntryContent(page, flags, voff, bound)
-		sink(Entry{Key: buf, Val: val, KeyExt: ke, ValExt: ve})
+		// Lookahead bound: the successor delta's VOff, else the ceiling.
+		bound := groupEnd
+		if cnt > 1 {
+			bound = int(le.Uint16(page[next+5:]))
+		}
+		if flags&(entryKeyExt|entryValExt) == 0 {
+			sink(buf, page[voff:bound], nil, nil)
+		} else {
+			var ke *KeyExtentRef
+			var ve *ExtentRef
+			var val []byte
+			pos := voff
+			if flags&entryKeyExt != 0 {
+				keRef = getKeyExt(page[pos:])
+				ke = &keRef
+				pos += keyExtSize
+			}
+			if flags&entryValExt != 0 {
+				veRef = getValExt(page[pos:])
+				ve = &veRef
+			} else {
+				val = page[pos:bound]
+			}
+			sink(buf, val, ke, ve)
+		}
 		for i := 1; i < cnt; i++ {
 			dflags := page[next]
-			s := int(le.Uint16(page[next+1:]))
+			sh := int(le.Uint16(page[next+1:]))
 			u := int(le.Uint16(page[next+3:]))
 			vo := int(le.Uint16(page[next+5:]))
-			buf = append(buf[:s], page[next+7:next+7+u]...)
+			buf = append(buf[:sh], page[next+7:next+7+u]...)
 			next = next + 7 + u
-			dbound := segValBound(c, page, next, cnt-1-i, j)
-			dval, _, dve := segEntryContent(page, dflags, vo, dbound)
-			sink(Entry{Key: buf, Val: dval, ValExt: dve})
+			dbound := groupEnd
+			if i < cnt-1 {
+				dbound = int(le.Uint16(page[next+5:]))
+			}
+			if dflags&entryValExt == 0 {
+				sink(buf, page[vo:dbound], nil, nil)
+			} else {
+				veRef = getValExt(page[vo:])
+				sink(buf, nil, nil, &veRef)
+			}
 		}
 	}
 	*kb = buf

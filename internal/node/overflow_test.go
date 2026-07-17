@@ -120,16 +120,16 @@ func TestLeafOverflowRoundTrip(t *testing.T) {
 			}
 			// Decode: overflow entries surface resident bytes + ref.
 			i := 0
-			l.DecodeAll(cfg, page, &kb, func(d Entry) {
+			l.DecodeAll(cfg, page, &kb, func(k, v []byte, ke *KeyExtentRef, ve *ExtentRef) {
 				want := es[i]
 				if want.KeyExt != nil {
-					if d.KeyExt == nil || d.KeyExt.Page != want.KeyExt.Page || d.KeyExt.Len != want.KeyExt.Len {
+					if ke == nil || ke.Page != want.KeyExt.Page || ke.Len != want.KeyExt.Len {
 						t.Fatalf("decode %d: key-extent ref mismatch", i)
 					}
-					if !bytes.Equal(d.Key, want.Key[:cfg.inlineT()]) {
+					if !bytes.Equal(k, want.Key[:cfg.inlineT()]) {
 						t.Fatalf("decode %d: resident bytes wrong", i)
 					}
-				} else if !bytes.Equal(d.Key, want.Key) {
+				} else if !bytes.Equal(k, want.Key) {
 					t.Fatalf("decode %d: key mismatch", i)
 				}
 				i++
@@ -201,7 +201,7 @@ func TestLeafOverflowSplice(t *testing.T) {
 				// Full verify each op: decode against the model.
 				var kb []byte
 				i := 0
-				l.DecodeAll(cfg, page, &kb, func(d Entry) {
+				l.DecodeAll(cfg, page, &kb, func(k, v []byte, ke *KeyExtentRef, ve *ExtentRef) {
 					if i >= len(model) {
 						t.Fatalf("op %d: more entries than model", op)
 					}
@@ -210,7 +210,7 @@ func TestLeafOverflowSplice(t *testing.T) {
 					if want.KeyExt != nil {
 						wantKey = want.Key[:cfg.inlineT()]
 					}
-					if !bytes.Equal(d.Key, wantKey) {
+					if !bytes.Equal(k, wantKey) {
 						t.Fatalf("op %d: entry %d key mismatch", op, i)
 					}
 					i++

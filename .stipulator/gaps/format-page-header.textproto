@@ -1,0 +1,6 @@
+# proto-file: proto/stipulator/v1/records.proto
+# proto-message: stipulator.v1.Gap
+
+requirement_id: "REQ-format-page-header"
+reason: "design stage: header encoding specced ahead of the durability tier that will witness it"
+lands { covered: "REQ-format-page-header" }

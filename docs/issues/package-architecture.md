@@ -1,7 +1,9 @@
 # Package architecture: the operation-set sketch
 
-Lands: 2 — the page-tier portion of the sketch binds there; the
-remainder is redeferred with a fresh trigger at that gate.
+Lands: 4 — the page-tier portion landed with the page tier (node
+algebra, layouts, freed-ref signatures); what remains is the tree/pager
+seam sketch (PageReader/PageWriter, flow walkthroughs), the settled
+consumer-interface move, and the open items.
 
 The boundary and dispatch rationale (operation-set seam, byte-pure
 node tier, dependency inversion at the tree/pager seam, interface

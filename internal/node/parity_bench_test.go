@@ -1,0 +1,198 @@
+package node
+
+import (
+	"bytes"
+	"testing"
+)
+
+// Parity benchmarks: production twins of the spike harnesses
+// (spike/leaflayout, spike/branchlayout, spike/bufbranch) for verifying
+// that the promotion — variable geometry, the type-byte header, explicit
+// scratch, overflow flag parsing — did not regress the measured numbers.
+// Run both modules in one session on the quiet box; cross-run absolutes
+// are not comparable. The hlc corpus differs from the spike's by the
+// framing bytes (bare 12-byte suffix now); dns and rnd are generator-
+// identical.
+
+// Sink defeats dead-code elimination.
+var Sink uint64
+
+// benchConfig mirrors the spike geometry: 4 KiB, checksum reserve,
+// group target 16.
+func benchConfig(w int) *Config {
+	return &Config{PageSize: 4096, GroupTarget: 16, SuffixWidth: w, Checksums: true}
+}
+
+type benchFixture struct {
+	cfg  *Config
+	page []byte
+	keys [][]byte
+	miss [][]byte
+}
+
+func benchBuild(l Leaf, c Corpus) benchFixture {
+	cfg := benchConfig(c.SuffixWidth)
+	page := make([]byte, cfg.PageSize)
+	n := l.Build(cfg, page, c.Entries)
+	f := benchFixture{cfg: cfg, page: page}
+	for _, e := range c.Entries[:n] {
+		f.keys = append(f.keys, e.Key)
+		m := bytes.Clone(e.Key)
+		m[len(m)-1] ^= 0xa5
+		if !present(c.Entries[:n], m) {
+			f.miss = append(f.miss, m)
+		}
+	}
+	r := rnd(9)
+	r.Shuffle(len(f.keys), func(i, j int) { f.keys[i], f.keys[j] = f.keys[j], f.keys[i] })
+	r.Shuffle(len(f.miss), func(i, j int) { f.miss[i], f.miss[j] = f.miss[j], f.miss[i] })
+	return f
+}
+
+func benchForAll(b *testing.B, fn func(b *testing.B, l Leaf, f benchFixture)) {
+	for _, c := range []Corpus{dnsCorpus(3000), hlcCorpus(3000), randomCorpus(3000)} {
+		for _, l := range leafLayouts() {
+			f := benchBuild(l, c)
+			b.Run(c.Name+"/"+leafName(l), func(b *testing.B) { fn(b, l, f) })
+		}
+	}
+}
+
+func BenchmarkSearchHit(b *testing.B) {
+	benchForAll(b, func(b *testing.B, l Leaf, f benchFixture) {
+		var kb []byte
+		for i := 0; b.Loop(); i++ {
+			v, _, ok := l.Search(f.cfg, f.page, f.keys[i%len(f.keys)], &kb, nil)
+			if !ok {
+				b.Fatal("miss on resident key")
+			}
+			Sink += uint64(len(v))
+		}
+	})
+}
+
+func BenchmarkSearchMiss(b *testing.B) {
+	benchForAll(b, func(b *testing.B, l Leaf, f benchFixture) {
+		var kb []byte
+		for i := 0; b.Loop(); i++ {
+			if _, _, ok := l.Search(f.cfg, f.page, f.miss[i%len(f.miss)], &kb, nil); ok {
+				b.Fatal("hit on absent key")
+			}
+		}
+	})
+}
+
+func BenchmarkDecodeKeys(b *testing.B) {
+	benchForAll(b, func(b *testing.B, l Leaf, f benchFixture) {
+		var kb []byte
+		for b.Loop() {
+			l.DecodeAll(f.cfg, f.page, &kb, func(k, v []byte, ke *KeyExtentRef, ve *ExtentRef) {
+				Sink += uint64(len(k)) + uint64(k[0])
+			})
+		}
+	})
+}
+
+func BenchmarkScan(b *testing.B) {
+	benchForAll(b, func(b *testing.B, l Leaf, f benchFixture) {
+		var kb []byte
+		for b.Loop() {
+			l.DecodeAll(f.cfg, f.page, &kb, func(k, v []byte, ke *KeyExtentRef, ve *ExtentRef) {
+				Sink += uint64(len(k)) + uint64(k[0])
+				if len(v) > 0 {
+					Sink += uint64(v[0]) + uint64(v[len(v)-1])
+				}
+			})
+		}
+	})
+}
+
+// BenchmarkSplice mirrors the spike's delete+reinsert cycle, with the
+// same two harness hazards handled: shuffled permutation and periodic
+// rebuild (group-cap re-grouping makes decay milder here, but the
+// rebuild keeps the measured shape identical to the spike's).
+func BenchmarkSplice(b *testing.B) {
+	for _, c := range []Corpus{dnsCorpus(3000), hlcCorpus(3000), randomCorpus(3000)} {
+		for _, l := range leafLayouts() {
+			cfg := benchConfig(c.SuffixWidth)
+			probe := make([]byte, cfg.PageSize)
+			n := l.Build(cfg, probe, c.Entries)
+			var sc Scratch
+			rebuild := func(page []byte) []Entry {
+				l.Build(cfg, page, c.Entries)
+				for i := 0; i < 4; i++ {
+					if _, ok := l.Delete(cfg, page, &sc, c.Entries[n-1-i].Key, nil); !ok {
+						b.Fatal("slack delete failed")
+					}
+				}
+				return c.Entries[:n-4]
+			}
+			page := make([]byte, cfg.PageSize)
+			ents := rebuild(page)
+			perm := rnd(11).Perm(len(ents))
+			b.Run(c.Name+"/"+leafName(l), func(b *testing.B) {
+				for i := 0; i < b.N; i++ {
+					if i%64 == 63 {
+						b.StopTimer()
+						ents = rebuild(page)
+						b.StartTimer()
+					}
+					e := ents[perm[i%len(perm)]]
+					if _, ok := l.Delete(cfg, page, &sc, e.Key, nil); !ok {
+						b.Fatalf("delete failed for resident key %x", e.Key)
+					}
+					if !l.Insert(cfg, page, &sc, e, nil) {
+						b.Fatalf("reinsert failed for %x", e.Key)
+					}
+				}
+			})
+		}
+	}
+}
+
+// BenchmarkBranchDescend mirrors the spike's descend benchmark: route
+// the full key population through a built separator page.
+func BenchmarkBranchDescend(b *testing.B) {
+	for _, c := range sepCorpora() {
+		for _, l := range branchLayouts() {
+			cfg := benchConfig(0)
+			page := make([]byte, cfg.PageSize)
+			n := l.Build(cfg, page, c.Seps, 1)
+			if n < 8 {
+				b.Fatalf("only %d separators fit", n)
+			}
+			keys := make([][]byte, len(c.Keys))
+			copy(keys, c.Keys)
+			r := rnd(13)
+			r.Shuffle(len(keys), func(i, j int) { keys[i], keys[j] = keys[j], keys[i] })
+			b.Run(c.Name+"/"+branchName(l), func(b *testing.B) {
+				for i := 0; b.Loop(); i++ {
+					Sink += uint64(l.Descend(cfg, page, keys[i%len(keys)], nil))
+				}
+			})
+		}
+	}
+}
+
+// BenchmarkBufferAppendDrain mirrors the spike's message lifecycle:
+// append until full, drain, repeat.
+func BenchmarkBufferAppendDrain(b *testing.B) {
+	msgs := msgStream(600)
+	seps := fixtureSeps(msgs, 100)
+	for _, cfg := range bufferedConfigs() {
+		l := BranchBuffered{}
+		page := make([]byte, cfg.PageSize)
+		if l.Build(cfg, page, seps, 1) != len(seps) {
+			b.Fatal("build failed")
+		}
+		b.Run(cfgName(cfg), func(b *testing.B) {
+			j := 0
+			for b.Loop() {
+				if !l.AppendMessage(cfg, page, msgs[j%len(msgs)]) {
+					l.DrainBuffer(cfg, page, func(m Msg) { Sink += uint64(len(m.Key)) })
+				}
+				j++
+			}
+		})
+	}
+}

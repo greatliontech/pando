@@ -77,6 +77,26 @@ checksum family.
 > current family to verify a prior-family file misdiagnoses every old
 > file as corrupt, by construction.
 
+**REQ-format-page-header** (wire): Every node page MUST open with a
+12-byte header:
+
+| offset | field | meaning |
+|---|---|---|
+| 0 | `Type` u8 | page type and layout variant |
+| 1 | `Flags` u8 | type-scoped bits (the buffered branch's fence/sidecar/armed bits are pinned in the message-buffer requirements) |
+| 2:4 | `Count` u16 | entries (leaf) or separators (branch) |
+| 4:6 | per-class u16 | leaf: restart-group count; branch: page-prefix length |
+| 6:8 | `DataEnd` u16 | byte where the last content group ends |
+| 8:10 | per-class u16 | segregated leaf: value-region base; plain branch: lowest cell offset |
+| 10:12 | reserved | zero |
+
+The 16-byte suffix-bounds pair, when the tree declares a version
+suffix, follows the header; on branch pages the 8-byte
+below-first-separator child pointer follows next, and content begins
+after it. An emptied page stores 0 in its [8:10] slot — the true region
+end equals the content end, which exceeds the field at the largest
+checksumless geometry.
+
 ## Leaf pages
 
 **REQ-format-leaf-variants** (wire): Every leaf entry of a tree MUST be

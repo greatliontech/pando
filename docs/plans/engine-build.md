@@ -5,7 +5,7 @@ Derived from docs/specs/overview.md and docs/specs/file-format.md.
 - [x] 1. Triage gate; module bootstrap and package skeleton along the
       node-algebra seam (node byte-pure, tree format-blind, pager owns
       windows).
-- [ ] 2. Page tier: promote the spike leaf and branch layouts into
+- [x] 2. Page tier: promote the spike leaf and branch layouts into
       byte-pure page packages; property tests and deterministic
       fixtures.
 - [ ] 3. Pager: mmap reservation model, allocation bitmap, meta slots,

@@ -224,10 +224,15 @@ type Leaf interface {
 	// Retire; a dropped reference is a leaked extent. ok is false when
 	// the key is absent (freed is then nil).
 	Delete(c *Config, page []byte, sc *Scratch, key []byte, tc TailCompare) (freed []ExtentRef, ok bool)
-	// DecodeAll walks every entry in order. Views borrow the page and
-	// the shared key buffer: valid only until the next call. Overflow
-	// keys surface their resident bytes plus the extent reference.
-	DecodeAll(c *Config, page []byte, kb *[]byte, sink func(e Entry))
+	// DecodeAll walks every entry in order, passing the key and value
+	// views plus the extent references (nil for inline entries). Views
+	// borrow the page, the shared key buffer, and per-call ref storage:
+	// valid only until the next call. Overflow keys surface their
+	// resident bytes plus the reference. Plain arguments, not an Entry:
+	// the sink runs per entry on the rebuild and scan workhorse, and
+	// struct traffic through an escaping parameter measured as a parity
+	// regression against the spike.
+	DecodeAll(c *Config, page []byte, kb *[]byte, sink func(k, v []byte, ke *KeyExtentRef, ve *ExtentRef))
 }
 
 // cmpOvf orders a stored overflow key (resident bytes + extent ref)
@@ -300,17 +305,17 @@ func groupCap(c *Config) int {
 func rebuildWithInsert(c *Config, l Leaf, page []byte, sc *Scratch, e Entry, tc TailCompare) bool {
 	sc.blob = sc.blob[:0]
 	sc.spans = sc.spans[:0]
-	l.DecodeAll(c, page, &sc.prev, func(d Entry) {
+	l.DecodeAll(c, page, &sc.prev, func(k, v []byte, ke *KeyExtentRef, ve *ExtentRef) {
 		ko := len(sc.blob)
-		sc.blob = append(sc.blob, d.Key...)
+		sc.blob = append(sc.blob, k...)
 		vo := len(sc.blob)
-		sc.blob = append(sc.blob, d.Val...)
-		sp := span{ko: ko, kl: len(d.Key), vo: vo, vl: len(d.Val)}
-		if d.KeyExt != nil {
-			sp.ke, sp.hasKE = *d.KeyExt, true
+		sc.blob = append(sc.blob, v...)
+		sp := span{ko: ko, kl: len(k), vo: vo, vl: len(v)}
+		if ke != nil {
+			sp.ke, sp.hasKE = *ke, true
 		}
-		if d.ValExt != nil {
-			sp.ve, sp.hasVE = *d.ValExt, true
+		if ve != nil {
+			sp.ve, sp.hasVE = *ve, true
 		}
 		sc.spans = append(sc.spans, sp)
 	})
