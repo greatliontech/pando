@@ -27,9 +27,10 @@ import (
 // gen >= maxDurableGen bounded by attempted gens; remember that at the
 // godst port.
 type memVFS struct {
-	durable  []byte // survives a crash
-	volatile []byte // pending writes since the last Sync
+	durable  []byte // survives a crash (fixed capacity, [:hi] meaningful)
+	volatile []byte // the page-cache view; mappings alias it live
 	size     int64
+	hi       int64 // highest byte ever written; bounds Sync/reboot copies
 
 	ops      int // effectful operations performed
 	crashAt  int // crash before performing op #crashAt (-1 = never)
@@ -42,19 +43,21 @@ type memVFS struct {
 var errCrashed = errors.New("memVFS: crashed")
 
 func newMemVFS() *memVFS {
-	return &memVFS{crashAt: -1, maxSize: 1 << 24}
+	const capacity = 1 << 24
+	return &memVFS{
+		crashAt:  -1,
+		maxSize:  capacity,
+		durable:  make([]byte, capacity),
+		volatile: make([]byte, capacity),
+	}
 }
 
 func (v *memVFS) grow(n int64) {
-	if int64(len(v.volatile)) < n {
-		nv := make([]byte, n)
-		copy(nv, v.volatile)
-		v.volatile = nv
+	if n > v.maxSize {
+		panic("memVFS: write beyond fixed capacity")
 	}
-	if int64(len(v.durable)) < n {
-		nd := make([]byte, n)
-		copy(nd, v.durable)
-		v.durable = nd
+	if n > v.hi {
+		v.hi = n
 	}
 }
 
@@ -99,7 +102,7 @@ func (v *memVFS) Sync() error {
 	if v.step() {
 		return errCrashed
 	}
-	copy(v.durable, v.volatile)
+	copy(v.durable[:v.hi], v.volatile[:v.hi])
 	v.unsynced = false
 	return nil
 }
@@ -118,11 +121,14 @@ func (v *memVFS) Truncate(size int64) error {
 	return nil
 }
 
+// Map returns a LIVE alias of the page-cache view — matching real mmap,
+// where the mapping reflects writes whether or not they are synced.
+// Post-crash reads happen only through reboot(), which sees durable.
 func (v *memVFS) Map(maxSize int64) ([]byte, error) {
-	// Reads after "reboot" see the durable layer only.
-	m := make([]byte, maxSize)
-	copy(m, v.durable)
-	return m, nil
+	if maxSize > v.maxSize {
+		return nil, fmt.Errorf("memVFS: map %d beyond capacity %d", maxSize, v.maxSize)
+	}
+	return v.volatile[:maxSize], nil
 }
 
 func (v *memVFS) Unmap(m []byte) error { return nil }
@@ -132,12 +138,13 @@ func (v *memVFS) Size() (int64, error) { return v.size, nil }
 func (v *memVFS) Close() error { return nil }
 
 // reboot returns a fresh vfs over the durable image — what a crash and
-// restart would find. The volatile layer is discarded.
+// restart would find. The volatile (page-cache) layer is discarded.
 func (v *memVFS) reboot() *memVFS {
 	nv := newMemVFS()
-	nv.durable = bytes.Clone(v.durable)
-	nv.volatile = bytes.Clone(v.durable)
-	nv.size = int64(len(v.durable))
+	copy(nv.durable[:v.hi], v.durable[:v.hi])
+	copy(nv.volatile[:v.hi], v.durable[:v.hi])
+	nv.hi = v.hi
+	nv.size = v.hi
 	return nv
 }
 
@@ -413,6 +420,7 @@ func TestPageDigests(t *testing.T) {
 	rv := v.reboot()
 	off := int64(root) * 4096
 	rv.durable[off+100] ^= 0x01
+	rv.volatile[off+100] ^= 0x01
 	rp2, err := Open("", Options{MaxSize: 1 << 24, vfs: rv})
 	if err != nil {
 		t.Fatal(err)
@@ -525,5 +533,72 @@ func TestForgedSlotCannotOutrankValidA(t *testing.T) {
 	copy(rv2.volatile[8192:], forged2)
 	if _, err := Open("", Options{MaxSize: 1 << 24, vfs: rv2}); err == nil {
 		t.Fatal("both-slots-torn with only a mismatched forgery must fail recovery, not adopt it")
+	}
+}
+
+
+// TestShadowCoW: the copy-on-write primitive — the shadow starts as a
+// byte copy, mutates independently, and the source page's committed
+// bytes survive the shadow's commit.
+func TestShadowCoW(t *testing.T) {
+	v := newMemVFS()
+	p, err := Open("", Options{PageSize: 4096, MaxSize: 1 << 24, vfs: v})
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err := commitGen(t, p, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nid, buf, err := p.Shadow(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(buf, payload(4096, 1, 0)) {
+		t.Fatal("shadow does not start as a byte copy")
+	}
+	copy(buf, "mutated-shadow")
+	if !bytes.Equal(p.Page(root), payload(4096, 1, 0)) {
+		t.Fatal("mutating the shadow disturbed the source")
+	}
+	if err := p.Commit(nid); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(p.Page(root), payload(4096, 1, 0)) {
+		t.Fatal("source page altered after the shadow committed")
+	}
+	if string(p.Page(nid)[:14]) != "mutated-shadow" {
+		t.Fatal("shadowed content lost")
+	}
+	if _, _, err := p.Shadow(1 << 30); err == nil {
+		t.Fatal("shadow of an unreadable page must error")
+	}
+}
+
+// BenchmarkCommit measures the commit path's CPU ordering cost over the
+// in-memory vfs (fsync-free): 8 dirty pages per commit.
+func BenchmarkCommit(b *testing.B) {
+	v := newMemVFS()
+	p, err := Open("", Options{PageSize: 4096, MaxSize: 1 << 24, vfs: v})
+	if err != nil {
+		b.Fatal(err)
+	}
+	i := 0
+	for b.Loop() {
+		if i++; i%128 == 0 {
+			// Append-only allocation: restart the file before the fixed
+			// capacity fills.
+			b.StopTimer()
+			v = newMemVFS()
+			if p, err = Open("", Options{PageSize: 4096, MaxSize: 1 << 24, vfs: v}); err != nil {
+				b.Fatal(err)
+			}
+			b.StartTimer()
+		}
+		id, buf := p.AllocRun(8)
+		buf[0] = 1
+		if err := p.Commit(id); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

@@ -1,8 +1,10 @@
 # gmdb backport ledger
 
-Lands: 3 — pager-tier items land there; every later-binding item
-(reclamation, bulk load, transactions, maintenance, tree-tier tests)
-is redeferred with a fresh trigger at that gate.
+Lands: 6 — the reclamation, RPL, and maintenance items bind there; the
+pager-tier items (commit headroom, compose-after-barrier, corruption
+bounds' reachability half) landed with the pager. Savepoints and the
+split regression test are redeferred to 4 at that gate; bulk load rides
+the fresh-region-builder condition in map-write-windows.
 
 Mechanisms from the multi-process sibling worth carrying into the
 single-process engine, from a full spec walk plus its overflow-landing

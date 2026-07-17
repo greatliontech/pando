@@ -1,7 +1,9 @@
 # Write concurrency: the ladder and rung 1's obligations
 
-Lands: 3 — the allocator and commit-boundary obligations bind there;
-the rest is redeferred with a fresh trigger at that gate.
+Lands: 4 — obligations 1 (contiguous-range allocation) and the
+compose-after-barrier ordering landed with the pager; the remaining
+rung-1 obligations and the ladder itself bind at the tree/commit
+chunk.
 
 Settled direction, sequencing not scope. Publication is never relaxed —
 one serialized root swap is what makes commit atomicity and total order

@@ -318,6 +318,22 @@ func (p *Pager) AllocPage() (node.PageID, []byte) {
 	return id, buf
 }
 
+// Shadow allocates a fresh page and copies id's current bytes into its
+// writable buffer: the copy-on-write primitive — a mutation writes its
+// result into freshly allocated pages and every committed state remains
+// intact. The source may be a committed page or an open-batch page; the
+// caller re-points its parent, and retiring the source belongs to the
+// reclamation machinery. An unreadable source errors, never faults.
+func (p *Pager) Shadow(id node.PageID) (node.PageID, []byte, error) {
+	src := p.Page(id)
+	if src == nil {
+		return 0, nil, fmt.Errorf("pager: shadow of unreadable page %d", id)
+	}
+	nid, buf := p.AllocPage()
+	copy(buf, src)
+	return nid, buf, nil
+}
+
 // Commit makes the batch durable and publishes root as the new committed
 // state: grow to the frontier, write pages, barrier, compose and write
 // the alternating meta slot, barrier. On error the file may hold

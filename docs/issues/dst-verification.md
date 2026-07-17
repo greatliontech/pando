@@ -1,6 +1,12 @@
 # Durability verification rides the godst DST tier
 
-Lands: 3.
+Lands: 6.
+
+The seam half landed with the pager: every effectful operation sits
+behind an injectable vfs, and a crash-at-every-operation schedule suite
+(with torn writes) runs today. What remains is the godst tier proper —
+the systematic subset-persistence crash model this issue describes —
+and the anchored-bound adjudication, both landing with reclamation.
 
 Crash-schedule verification — recovery always lands on a consistent
 root; no page reachable from any recoverable state is ever reclaimed;

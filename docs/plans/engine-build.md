@@ -8,7 +8,7 @@ Derived from docs/specs/overview.md and docs/specs/file-format.md.
 - [x] 2. Page tier: promote the spike leaf and branch layouts into
       byte-pure page packages; property tests and deterministic
       fixtures.
-- [ ] 3. Pager: mmap reservation model, allocation bitmap, meta slots,
+- [x] 3. Pager: mmap reservation model, allocation bitmap, meta slots,
       durable commit (root swap + fsync).
 - [ ] 4. Plain COW B+tree: descent, insert with splits, delete, point
       get, atomic multi-tree commit; map oracle and property tests.

@@ -51,6 +51,35 @@ value — awaiting application further down the tree.
 **message buffer** (term): the sorted run of messages a buffered branch
 holds in its free gap, drained toward children when full.
 
+## File head
+
+**REQ-format-file-head** (wire): A database file MUST open with two meta
+pages (ids 0 and 1), each holding one 72-byte slot at its start; a
+commit writes the slot at `Seq mod 2`. Slot layout (little-endian):
+
+| offset | field | meaning |
+|---|---|---|
+| 0:8 | `Magic` | `pando\0db` |
+| 8:12 | `Version` u32 | format version |
+| 12:16 | `PageSize` u32 | fixed at creation |
+| 16:24 | `Seq` u64 | commit sequence, monotone |
+| 24:32 | `HighWater` u64 | first unallocated page id |
+| 32:40 | `Root` u64 | root page (0 = empty database) |
+| 40:48 | `Registry` u64 | reserved: multi-tree registry root |
+| 48:56 | `Anchor` u64 | reserved: anchored durable epoch |
+| 56:64 | `Flags` u64 | bit 0: page digests enabled |
+| 64:72 | `Digest` u64 | XXH3-64 over bytes 0:64 |
+
+> Alternating parity means a torn meta write can only damage the slot
+> being replaced, never the one recovery falls back to; the digest makes
+> the tear self-evident. Slot B sits at the file's page size — when slot
+> A is torn, it is discovered by an ascending power-of-two probe whose
+> first valid slot must claim a `PageSize` equal to its own offset
+> (offsets below the true page size are meta page 0's zero tail and
+> cannot validate; the offset check keeps foreign bytes at later offsets
+> from outranking a valid slot). One digest family — XXH3-64 — serves
+> the slots and the page digests.
+
 ## Page frame
 
 **REQ-format-page-size** (wire): Pages MUST be fixed-size, a power of two

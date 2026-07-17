@@ -1,6 +1,9 @@
 # Mmap reservation model: one contiguous mapping, ftruncate growth
 
-Lands: 3.
+Lands: 8 — the model itself landed with the pager (map once at
+MaxSize, ftruncate growth, no remap; the doc comment carries the
+rationale); what remains is the madvise/WILLNEED hint companion and
+the PROT_NONE escape hatch, both measurement-gated.
 
 Settled direction. Map the file once at MaxSize — mapping beyond EOF is
 legal; pages past EOF fault only if touched, and readers are gated by the

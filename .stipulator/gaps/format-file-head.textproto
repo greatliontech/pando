@@ -1,0 +1,6 @@
+# proto-file: proto/stipulator/v1/records.proto
+# proto-message: stipulator.v1.Gap
+
+requirement_id: "REQ-format-file-head"
+reason: "design stage: file-head encoding specced from the landed pager; witnessed when the durability suite is bound"
+lands { covered: "REQ-format-file-head" }

@@ -1,6 +1,13 @@
 # Read-side page validation
 
-Lands: 3.
+Lands: 4.
+
+The reachability half landed with the pager (Page() gates the meta
+head, the allocation frontier, and the file extent — nil, never a
+fault) along with digest verification (VerifyPage; the
+first-access-per-transaction cadence is the tree tier's to wire). What
+remains is type-byte rejection at the read/dispatch path and the
+overflow cross-checks.
 
 The write side of the page frame is built (type bytes written and
 tested); the read side's rejection duties land where foreign bytes first
