@@ -18,11 +18,11 @@ engine code yet.
 - `docs/issues/` — the ledger (indexed in its README). Every deferred
   design direction, optimization, and consumer-contract input lives here
   with a `Lands:` trigger. This is where "what next" comes from.
-- `spike/` — measurement spikes, **its own Go module**. Not production
-  code; the evidence behind wire-tier decisions. Deleted when the real
-  implementation lands.
+- `internal/` — the engine (node: the page tier; tree, pager, file:
+  built along the plan). The measurement spikes that decided the wire
+  tier are deleted; recovery: `git log --all -- spike/`.
 - Measured numbers and losing candidates live in **commit messages** —
-  `git log` is the lab notebook. Recovery: `git log --all -- spike/`.
+  `git log` is the lab notebook.
 
 ## Toolchain
 
@@ -32,19 +32,15 @@ engine code yet.
   requirement carries a gap with `covered(<itself>)` — declare per
   requirement (the bulk `--req` form shares ONE landing condition; 22
   gaps were once mis-targeted that way).
-- **Spike tests**: run from `spike/` (`cd spike && go test ./...`) — the
-  repo root has no go.mod, and `go test ./spike/...` from root fails.
-  gopls emits "not included in your workspace" noise plus cascading
-  undefined-symbol diagnostics for spike files; the compiler is the
-  arbiter (a root go.work would silence it, deliberately not added yet).
-  NEVER pipe `go test` through `tail`/`grep` inside a `&&` chain: the
-  pipe launders the exit code and the guard becomes decorative (this
-  slipped through twice).
+- **Tests**: `go test ./...` from the repo root (root go.mod). NEVER
+  pipe `go test` through `tail`/`grep` inside a `&&` chain: the pipe
+  launders the exit code and the guard becomes decorative (this slipped
+  through repeatedly).
 - **Benchmarks**: the local laptop (Lunar Lake) is thermally jittery —
   it once manufactured a 400ns delta for a 1.1ns effect via run
   ordering. Decision-grade numbers come from the Hetzner box:
-  `ssh -i ~/.ssh/id root@95.217.193.82`, spike synced to
-  `/root/pando-spike`, run `taskset -c 2 go test ./<pkg>/ -run '^$'
+  `ssh -i ~/.ssh/id root@95.217.193.82`, repo synced to
+  `/root/pando-full`, run `taskset -c 2 go test ./<pkg>/ -run '^$'
   -bench <X> -benchtime=300ms -count=10`, summarize with benchstat.
   Governor is already set to performance. Cross-run absolute numbers on
   ANY machine are not comparable — only within-run.

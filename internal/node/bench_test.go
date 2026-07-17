@@ -197,3 +197,72 @@ func BenchmarkBufferAppendDrain(b *testing.B) {
 		})
 	}
 }
+
+// BenchmarkDispatch: the algebra-boundary question, kept for re-running
+// against future toolchains — what does one page-granular operation cost
+// through each dispatch strategy? Same fixture, same keys, same concrete
+// implementation:
+//
+//	direct        concrete method call
+//	iface         through the Leaf interface, target hidden from
+//	              devirtualization behind a package var
+//	generic       constraint-as-interface, concrete instantiation,
+//	              natural inlining
+//	generic-deep  same, but the generic body cannot inline — emulating a
+//	              deep call graph, where gcshape dictionary calls bite
+func BenchmarkDispatch(b *testing.B) {
+	for _, c := range []Corpus{dnsCorpus(3000), hlcCorpus(3000), randomCorpus(3000)} {
+		concrete := LeafSegregated{}
+		f := benchBuild(concrete, c)
+		modes := []struct {
+			name string
+			fn   func(cfg *Config, page, key []byte, kb *[]byte) ([]byte, *ExtentRef, bool)
+		}{
+			{"direct", func(cfg *Config, p, k []byte, kb *[]byte) ([]byte, *ExtentRef, bool) {
+				return concrete.Search(cfg, p, k, kb, nil)
+			}},
+			{"iface", func(cfg *Config, p, k []byte, kb *[]byte) ([]byte, *ExtentRef, bool) {
+				return hiddenLeaf.Search(cfg, p, k, kb, nil)
+			}},
+			{"generic", func(cfg *Config, p, k []byte, kb *[]byte) ([]byte, *ExtentRef, bool) {
+				return searchGeneric(concrete, cfg, p, k, kb)
+			}},
+			{"generic-deep", func(cfg *Config, p, k []byte, kb *[]byte) ([]byte, *ExtentRef, bool) {
+				return searchGenericDeep(concrete, cfg, p, k, kb)
+			}},
+		}
+		for _, m := range modes {
+			b.Run(c.Name+"/"+m.name, func(b *testing.B) {
+				var kb []byte
+				for i := 0; b.Loop(); i++ {
+					v, _, ok := m.fn(f.cfg, f.page, f.keys[i%len(f.keys)], &kb)
+					if !ok {
+						b.Fatal("miss")
+					}
+					Sink += uint64(len(v))
+				}
+			})
+		}
+	}
+}
+
+// hiddenLeaf defeats interface devirtualization: assigned through a
+// slice the compiler cannot see through.
+var hiddenLeaf Leaf
+
+func init() {
+	for _, l := range leafLayouts() {
+		if _, ok := l.(LeafSegregated); ok {
+			hiddenLeaf = l
+		}
+	}
+}
+
+func searchGeneric[L Leaf](l L, cfg *Config, page, key []byte, kb *[]byte) ([]byte, *ExtentRef, bool) {
+	return l.Search(cfg, page, key, kb, nil)
+}
+
+//go:noinline
+func searchGenericDeep[L Leaf](l L, cfg *Config, page, key []byte, kb *[]byte) ([]byte, *ExtentRef, bool) {
+	return l.Search(cfg, page, key, kb, nil)
+}
