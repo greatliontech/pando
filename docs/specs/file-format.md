@@ -182,10 +182,21 @@ drain merges the two with the sidecar's entries first on equal keys.
 ## Page suffix bounds
 
 **REQ-format-suffix-bounds** (wire): Every node page of a tree with a
-declared version suffix MUST carry a 16-byte pair of the minimum and
-maximum suffix wall-clock values reachable through it, maintained
-conservatively — widened on mutation, never narrowed in place, recomputed
-exactly on page rebuild.
+declared version suffix MUST carry a 16-byte pair of the
+byte-lexicographic minimum and maximum over the bound regions of every
+suffix reachable through it — the bound region being the suffix's leading
+`min(W, 8)` bytes for declared width `W`, each bound stored left-aligned
+and zero-padded to 8 bytes — maintained conservatively: widened on
+mutation, never narrowed in place, recomputed exactly on page rebuild.
+
+> The aggregation is structural: the engine compares raw suffix bytes and
+> never interprets them (key neutrality). Under the intended consumer
+> convention the leading 8 bytes are a wall clock stored bit-inverted, so
+> the byte-minimum bound denotes the newest wall-clock time; a
+> changed-since-T consumer maps its plain time window to inverted byte
+> bounds, and the conservative over-cover semantics are unaffected. At
+> the tree's fixed declared width the zero padding is uniform across
+> bounds, so it never distorts their order.
 
 > The bounds are a cold-subtree skipper for changed-since-T scans; under
 > logical-key-major sort, warm pages span wide time ranges and

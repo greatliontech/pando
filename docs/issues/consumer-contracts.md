@@ -44,12 +44,12 @@ byte-lex-smaller than any suffixed key. What the engine must supply:
   timestamps as layer logic over snapshot epochs
 - change feed: chg tree keyed (commit-HLC, seq), monotone under the
   serialized commit order; head-floor truncation
-- per-page suffix wall-clock bounds for changed-since-T pruning (in the
-  file-format spec; cold-subtree skipper, not a time-travel accelerator);
-  the bounds union raw suffix bytes, so under inverted storage the
-  consumer maps its plain [lo, hi] window to inverted byte bounds
-  (min byte = newest) — the conservative over-cover semantics survive
-  unchanged
+- per-page suffix bounds for changed-since-T pruning (in the
+  file-format spec; cold-subtree skipper, not a time-travel
+  accelerator); the bounds are byte-lexicographic min/max over the
+  suffix's leading region, so under inverted storage the consumer maps
+  its plain [lo, hi] window to inverted byte bounds (min byte = newest)
+  — the conservative over-cover semantics survive unchanged
 - chg tree carries over with NO change: keyed marker byte + plain
   big-endian 12-byte HLC core + big-endian seq, already byte-order =
   time-order in the key body, comparator-free — it maps as a plain
