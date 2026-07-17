@@ -233,3 +233,120 @@ func TestMergedEntriesDecodeOnly(t *testing.T) {
 		}
 	}
 }
+
+// TestGroupOps pins the group-granular leaf tier: DecodeGroup
+// concatenated over all groups is exactly DecodeAll, and SeekGroup
+// agrees with a scan-derived oracle for every stored key plus synthetic
+// probes.
+func TestGroupOps(t *testing.T) {
+	type gleaf interface {
+		leaf
+		SeekGroup(c *Config, page []byte, key []byte, tc TailCompare) int
+		DecodeGroup(c *Config, page []byte, j int, kb *[]byte, sink func(k, v []byte, ke *KeyExtentRef, ve *ExtentRef))
+	}
+	for _, li := range leafLayouts() {
+		l := li.(gleaf)
+		for _, c := range corpora() {
+			cfg := testConfig(c.SuffixWidth)
+			t.Run(leafName(li)+"/"+c.Name, func(t *testing.T) {
+				page := make([]byte, cfg.PageSize)
+				n := l.Build(cfg, page, c.Entries)
+				type row struct{ k, v string }
+				var all []row
+				var kb []byte
+				l.DecodeAll(cfg, page, &kb, func(k, v []byte, ke *KeyExtentRef, ve *ExtentRef) {
+					all = append(all, row{string(k), string(v)})
+				})
+				if len(all) != n {
+					t.Fatalf("DecodeAll %d of %d", len(all), n)
+				}
+				var cat []row
+				groupOf := make([]int, 0, n)
+				for g := 0; g < Groups(page); g++ {
+					l.DecodeGroup(cfg, page, g, &kb, func(k, v []byte, ke *KeyExtentRef, ve *ExtentRef) {
+						cat = append(cat, row{string(k), string(v)})
+						groupOf = append(groupOf, g)
+					})
+				}
+				if len(cat) != len(all) {
+					t.Fatalf("group concatenation %d entries, DecodeAll %d", len(cat), len(all))
+				}
+				for i := range all {
+					if all[i] != cat[i] {
+						t.Fatalf("entry %d differs: %q vs %q", i, all[i].k, cat[i].k)
+					}
+				}
+				// SeekGroup oracle: for each stored key (and neighbors), the
+				// returned group must be the one holding the last key <= probe.
+				oracleFor := func(probe string) int {
+					last := -1
+					for i := range all {
+						if all[i].k <= probe {
+							last = i
+						}
+					}
+					if last < 0 {
+						return -1
+					}
+					return groupOf[last]
+				}
+				for i := 0; i < len(all); i += 7 {
+					for _, probe := range []string{all[i].k, all[i].k + "\x00"} {
+						want := oracleFor(probe)
+						if got := l.SeekGroup(cfg, page, []byte(probe), nil); got != want {
+							t.Fatalf("SeekGroup(%q) = %d, want %d", probe, got, want)
+						}
+					}
+				}
+				if got := l.SeekGroup(cfg, page, []byte{}, nil); got != -1 && all[0].k != "" {
+					t.Fatalf("SeekGroup(empty) = %d, want -1", got)
+				}
+			})
+		}
+		// Overflow ties: restart singletons whose resident bytes equal the
+		// probe's prefix — the group decision must route through tc.
+		t.Run(leafName(li)+"/overflow-tie", func(t *testing.T) {
+			cfg := testConfig(0)
+			cfg.InlineT = 64
+			store := extStore{}
+			es := ovfFixture(cfg, store)
+			page := make([]byte, cfg.PageSize)
+			n := l.Build(cfg, page, es)
+			var rows []string
+			groupOf := []int{}
+			var kb []byte
+			for g := 0; g < Groups(page); g++ {
+				l.DecodeGroup(cfg, page, g, &kb, func(k, v []byte, ke *KeyExtentRef, ve *ExtentRef) {
+					full := string(k)
+					if ke != nil {
+						full += string(store[ke.Page])
+					}
+					rows = append(rows, full)
+					groupOf = append(groupOf, g)
+				})
+			}
+			if len(rows) != n {
+				t.Fatalf("decoded %d of %d", len(rows), n)
+			}
+			oracleFor := func(probe string) int {
+				last := -1
+				for i, k := range rows {
+					if k <= probe {
+						last = i
+					}
+				}
+				if last < 0 {
+					return -1
+				}
+				return groupOf[last]
+			}
+			for i := 0; i < len(rows); i++ {
+				for _, probe := range []string{rows[i], rows[i] + "\x00"} {
+					if got, want := l.SeekGroup(cfg, page, []byte(probe), store.tc), oracleFor(probe); got != want {
+						t.Fatalf("SeekGroup(%.20q...) = %d, want %d", probe, got, want)
+					}
+				}
+			}
+		})
+	}
+}

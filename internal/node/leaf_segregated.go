@@ -293,11 +293,21 @@ func (l LeafSegregated) Search(c *Config, page []byte, key []byte, kb *[]byte, t
 // valid only until the next call. Overflow keys surface resident bytes
 // plus their reference.
 func (l LeafSegregated) DecodeAll(c *Config, page []byte, kb *[]byte, sink func(k, v []byte, ke *KeyExtentRef, ve *ExtentRef)) {
+	nR := pageRestarts(page)
+	buf := (*kb)[:0]
+	for j := 0; j < nR; j++ {
+		buf = segDecodeGroup(c, page, j, buf, sink)
+	}
+	*kb = buf
+}
+
+// segDecodeGroup is DecodeAll's per-group body, shared with the
+// cursor's group-granular DecodeGroup.
+func segDecodeGroup(c *Config, page []byte, j int, buf []byte, sink func(k, v []byte, ke *KeyExtentRef, ve *ExtentRef)) []byte {
 	ce := c.contentEnd()
 	nR := pageRestarts(page)
 	vregEnd := ce - restartSize*nR
-	buf := (*kb)[:0]
-	for j := 0; j < nR; j++ {
+	{
 		base := ce - restartSize*(j+1)
 		off := int(le.Uint16(page[base:]))
 		cnt := int(page[base+2])
@@ -357,7 +367,7 @@ func (l LeafSegregated) DecodeAll(c *Config, page []byte, kb *[]byte, sink func(
 			}
 		}
 	}
-	*kb = buf
+	return buf
 }
 
 // segWriteRestartRaw / segWriteDeltaRaw encode inline-key key-region

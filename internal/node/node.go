@@ -239,6 +239,8 @@ type leaf interface {
 	// struct traffic through an escaping parameter measured as a parity
 	// regression against the spike.
 	DecodeAll(c *Config, page []byte, kb *[]byte, sink func(k, v []byte, ke *KeyExtentRef, ve *ExtentRef))
+	SeekGroup(c *Config, page []byte, key []byte, tc TailCompare) int
+	DecodeGroup(c *Config, page []byte, j int, kb *[]byte, sink func(k, v []byte, ke *KeyExtentRef, ve *ExtentRef))
 }
 
 // cmpOvf orders a stored overflow key (resident bytes + extent ref)

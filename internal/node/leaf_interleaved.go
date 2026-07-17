@@ -322,10 +322,20 @@ func (l LeafInterleaved) Search(c *Config, page []byte, key []byte, kb *[]byte, 
 // rebuild and scan workhorse, and per-entry helper calls measured as a
 // parity regression against the spike.
 func (l LeafInterleaved) DecodeAll(c *Config, page []byte, kb *[]byte, sink func(k, v []byte, ke *KeyExtentRef, ve *ExtentRef)) {
-	ce := c.contentEnd()
 	nR := pageRestarts(page)
 	buf := (*kb)[:0]
 	for j := 0; j < nR; j++ {
+		buf = ivlDecodeGroup(c, page, j, buf, sink)
+	}
+	*kb = buf
+}
+
+// ivlDecodeGroup is DecodeAll's per-group body, shared with the
+// cursor's group-granular DecodeGroup — keep the offset arithmetic in
+// sync with the view helpers (the round-trip tests pin them).
+func ivlDecodeGroup(c *Config, page []byte, j int, buf []byte, sink func(k, v []byte, ke *KeyExtentRef, ve *ExtentRef)) []byte {
+	ce := c.contentEnd()
+	{
 		base := ce - restartSize*(j+1)
 		off := int(le.Uint16(page[base:]))
 		cnt := int(page[base+2])
@@ -371,7 +381,7 @@ func (l LeafInterleaved) DecodeAll(c *Config, page []byte, kb *[]byte, sink func
 			next = pos + dvl
 		}
 	}
-	*kb = buf
+	return buf
 }
 
 // ivlCursor walks one group of an interleaved page, maintaining the full

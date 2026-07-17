@@ -447,3 +447,28 @@ func TestNextLogicalSpansLeaves(t *testing.T) {
 		t.Fatal(cur.Err())
 	}
 }
+
+// TestCursorAccessorsGateOnMutation: after a mutation, the accessors —
+// not just the positioning calls — refuse: a write transaction's leaf
+// window is a slab buffer the mutation may have rewritten in place.
+func TestCursorAccessorsGateOnMutation(t *testing.T) {
+	lc := layoutCases()[0]
+	cfg := node.Config{PageSize: 4096, GroupTarget: 16}
+	_, tr := buildSmallTree(t, cfg, lc, 500)
+	cur := tr.Cursor()
+	if !cur.First() {
+		t.Fatal(cur.Err())
+	}
+	if err := tr.Put(cur.Key(), []byte("rewrites the very leaf under the cursor")); err != nil {
+		t.Fatal(err)
+	}
+	if cur.Valid() {
+		t.Fatal("Valid() true after a mutation")
+	}
+	if k := cur.Key(); k != nil {
+		t.Fatalf("Key() after mutation: %q", k)
+	}
+	if v, _ := cur.Value(); v != nil {
+		t.Fatalf("Value() after mutation: %q", v)
+	}
+}

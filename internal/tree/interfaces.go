@@ -40,6 +40,12 @@ type Leaf interface {
 	// valid only until the next call. Overflow keys surface their
 	// resident bytes plus the reference.
 	DecodeAll(c *node.Config, page []byte, kb *[]byte, sink func(k, v []byte, ke *node.KeyExtentRef, ve *node.ExtentRef))
+	// SeekGroup returns the last restart group whose restart key is <=
+	// key, -1 when key precedes every restart. DecodeGroup walks one
+	// group with DecodeAll's contract — together the cursor's
+	// positioning tier: a seek decodes one group, not the leaf.
+	SeekGroup(c *node.Config, page []byte, key []byte, tc node.TailCompare) int
+	DecodeGroup(c *node.Config, page []byte, j int, kb *[]byte, sink func(k, v []byte, ke *node.KeyExtentRef, ve *node.ExtentRef))
 }
 
 // Branch is the branch half of the node algebra. Every operation works

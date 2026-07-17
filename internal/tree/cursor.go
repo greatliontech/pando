@@ -12,13 +12,17 @@ import (
 // tree: the pages it stands on may no longer exist in the tree's state.
 var ErrCursorInvalidated = fmt.Errorf("tree: cursor invalidated by tree mutation")
 
-// cursorLevel is one branch on the cursor's descent: its children in
-// order (index 0 is the below-first-separator child) and the index the
-// descent took.
+// cursorLevel is one branch on the cursor's descent: the page (borrowed
+// — stable at fixed generation), the child index the descent took
+// (array position: 0 is the below-first-separator child), and the
+// children ids, decoded lazily — a seek that never transitions off its
+// leaf never pays a sibling walk.
 type cursorLevel struct {
-	id   node.PageID
-	kids []node.PageID
-	idx  int
+	id       node.PageID
+	page     []byte
+	kids     []node.PageID
+	haveKids bool
+	idx      int
 }
 
 // cEnt is one decoded leaf entry: the key span in the cursor's key
@@ -39,9 +43,19 @@ type cEnt struct {
 // are valid until the next positioning call; a mutation of the tree
 // invalidates the cursor. Not safe for concurrent use.
 type Cursor struct {
-	t      *Tree
-	gen    uint64
-	stack  []cursorLevel
+	t     *Tree
+	gen   uint64
+	stack []cursorLevel
+
+	// The leaf window: one decoded restart group of the current leaf.
+	// A whole-leaf decode priced single seeks at the full page; the
+	// group is the natural window, and the choke point moves with it —
+	// full keys still materialize at exactly one place, per group.
+	leafID   node.PageID
+	leafPage []byte
+	grp      int
+	nGrps    int
+
 	ents   []cEnt
 	kbuf   []byte
 	idx    int
@@ -56,8 +70,11 @@ func (t *Tree) Cursor() *Cursor {
 }
 
 // Valid reports whether the cursor stands on an entry. False means
-// exhausted, unpositioned, or failed — Err distinguishes the last.
-func (c *Cursor) Valid() bool { return c.valid }
+// exhausted, unpositioned, failed, or invalidated by a mutation (the
+// accessors gate on the generation too: a write transaction's leaf
+// window is a slab buffer a later Put rewrites in place, and serving
+// bytes at stale offsets would be silent garbage).
+func (c *Cursor) Valid() bool { return c.valid && c.gen == c.t.gen }
 
 // Err returns the error that invalidated the cursor, if any.
 func (c *Cursor) Err() error { return c.err }
@@ -65,7 +82,7 @@ func (c *Cursor) Err() error { return c.err }
 // Key returns the current entry's full key, valid until the next
 // positioning call.
 func (c *Cursor) Key() []byte {
-	if !c.valid {
+	if !c.Valid() {
 		return nil
 	}
 	e := &c.ents[c.idx]
@@ -76,7 +93,7 @@ func (c *Cursor) Key() []byte {
 // view: inline values reference the page, overflow values the extent
 // run. Valid until the next positioning call.
 func (c *Cursor) Value() ([]byte, error) {
-	if !c.valid {
+	if !c.Valid() {
 		return nil, c.err
 	}
 	e := &c.ents[c.idx]
@@ -107,19 +124,34 @@ func (c *Cursor) live() bool {
 	return true
 }
 
-// decodeLeaf materializes id's entries: the choke point where full keys
-// assemble. A failed extent read poisons the whole positioning — no
-// partial entry ever presents as valid.
-func (c *Cursor) decodeLeaf(id node.PageID) bool {
+// enterLeaf binds the cursor to leaf id without decoding; callers pick
+// the group to open.
+func (c *Cursor) enterLeaf(id node.PageID) bool {
 	b, err := c.t.typedPage(id, c.t.leaf.Type())
 	if err != nil {
 		c.fail(err)
 		return false
 	}
+	c.leafID, c.leafPage = id, b
+	c.nGrps = node.Groups(b)
+	c.grp = -1
+	c.ents = c.ents[:0]
+	return true
+}
+
+// decodeGrp materializes group g of the current leaf: the choke point
+// where full keys assemble. A failed extent read poisons the whole
+// positioning — no partial entry ever presents as valid. Out-of-range
+// groups leave the window empty (the settle loops walk on).
+func (c *Cursor) decodeGrp(g int) bool {
 	c.ents = c.ents[:0]
 	c.kbuf = c.kbuf[:0]
+	c.grp = g
+	if g < 0 || g >= c.nGrps {
+		return true
+	}
 	failed := false
-	c.t.leaf.DecodeAll(&c.t.cfg, b, &c.t.kb, func(k, v []byte, ke *node.KeyExtentRef, ve *node.ExtentRef) {
+	c.t.leaf.DecodeGroup(&c.t.cfg, c.leafPage, g, &c.t.kb, func(k, v []byte, ke *node.KeyExtentRef, ve *node.ExtentRef) {
 		if failed {
 			return
 		}
@@ -151,23 +183,34 @@ func (c *Cursor) key(i int) []byte {
 	return c.kbuf[e.ko : e.ko+e.kl]
 }
 
-// pushBranch decodes a branch's children into a stack level.
+// pushBranch records a branch level without decoding its children.
 func (c *Cursor) pushBranch(id node.PageID, b []byte) *cursorLevel {
 	c.stack = append(c.stack, cursorLevel{})
 	lv := &c.stack[len(c.stack)-1]
-	lv.id = id
-	lv.kids = lv.kids[:0]
-	lv.kids = append(lv.kids, c.t.branch.Ptr0(&c.t.cfg, b))
-	c.t.branch.DecodeAll(&c.t.cfg, b, &c.t.kb, func(s node.Sep) {
-		lv.kids = append(lv.kids, s.Ptr)
-	})
+	lv.id, lv.page = id, b
+	lv.kids, lv.haveKids = lv.kids[:0], false
 	return lv
 }
 
+// ensureKids decodes a level's children on first need — only the
+// transition paths pay the sibling walk.
+func (c *Cursor) ensureKids(lv *cursorLevel) {
+	if lv.haveKids {
+		return
+	}
+	lv.kids = lv.kids[:0]
+	lv.kids = append(lv.kids, c.t.branch.Ptr0(&c.t.cfg, lv.page))
+	c.t.branch.DecodeAll(&c.t.cfg, lv.page, &c.t.kb, func(s node.Sep) {
+		lv.kids = append(lv.kids, s.Ptr)
+	})
+	lv.haveKids = true
+}
+
 // descend walks from id to a leaf, choosing the child by pick at every
-// branch, and decodes the leaf. pick receives the branch page and the
-// level; it returns the child index to take.
-func (c *Cursor) descend(id node.PageID, pick func(b []byte, lv *cursorLevel) int) bool {
+// branch. pick returns the array-position child index (0 = the
+// below-first-separator child) and the child id; it may decode the
+// level's children if it needs them.
+func (c *Cursor) descend(id node.PageID, pick func(lv *cursorLevel) (int, node.PageID, bool)) bool {
 	for depth := 0; ; depth++ {
 		if depth > maxDepth {
 			c.fail(fmt.Errorf("%w: descent exceeded depth %d", ErrCorrupt, maxDepth))
@@ -179,15 +222,41 @@ func (c *Cursor) descend(id node.PageID, pick func(b []byte, lv *cursorLevel) in
 			return false
 		}
 		if isLeaf {
-			return c.decodeLeaf(id)
+			return c.enterLeaf(id)
 		}
 		lv := c.pushBranch(id, b)
-		lv.idx = pick(b, lv)
-		if lv.idx < 0 || lv.idx >= len(lv.kids) {
-			c.fail(fmt.Errorf("%w: descent index %d of %d children", ErrCorrupt, lv.idx, len(lv.kids)))
+		idx, child, ok := pick(lv)
+		if !ok {
 			return false
 		}
-		id = lv.kids[lv.idx]
+		if child == 0 {
+			c.fail(fmt.Errorf("%w: descent chose the null page", ErrCorrupt))
+			return false
+		}
+		lv.idx = idx
+		id = child
+	}
+}
+
+// pickFirst descends to the leftmost leaf; pickLast to the rightmost.
+func (c *Cursor) pickFirst(lv *cursorLevel) (int, node.PageID, bool) {
+	return 0, c.t.branch.Ptr0(&c.t.cfg, lv.page), true
+}
+
+func (c *Cursor) pickLast(lv *cursorLevel) (int, node.PageID, bool) {
+	c.ensureKids(lv)
+	return len(lv.kids) - 1, lv.kids[len(lv.kids)-1], true
+}
+
+// pickSeek routes by probe through the branch's own descent.
+func (c *Cursor) pickSeek(probe []byte) func(lv *cursorLevel) (int, node.PageID, bool) {
+	return func(lv *cursorLevel) (int, node.PageID, bool) {
+		i, child := c.t.branch.DescendIdx(&c.t.cfg, lv.page, probe, c.t.tc)
+		if err := c.t.checkTC(); err != nil {
+			c.fail(err)
+			return 0, 0, false
+		}
+		return i + 1, child, true
 	}
 }
 
@@ -206,7 +275,10 @@ func (c *Cursor) First() bool {
 	if c.t.root == 0 {
 		return false
 	}
-	if !c.descend(c.t.root, func([]byte, *cursorLevel) int { return 0 }) {
+	if !c.descend(c.t.root, c.pickFirst) {
+		return false
+	}
+	if !c.decodeGrp(0) {
 		return false
 	}
 	return c.settleForward(0)
@@ -221,7 +293,10 @@ func (c *Cursor) Last() bool {
 	if c.t.root == 0 {
 		return false
 	}
-	if !c.descend(c.t.root, func(_ []byte, lv *cursorLevel) int { return len(lv.kids) - 1 }) {
+	if !c.descend(c.t.root, c.pickLast) {
+		return false
+	}
+	if !c.decodeGrp(c.nGrps - 1) {
 		return false
 	}
 	return c.settleBackward(len(c.ents) - 1)
@@ -236,15 +311,19 @@ func (c *Cursor) SeekGE(probe []byte) bool {
 	if c.t.root == 0 {
 		return false
 	}
-	ok := c.descend(c.t.root, func(b []byte, lv *cursorLevel) int {
-		i, _ := c.t.branch.DescendIdx(&c.t.cfg, b, probe, c.t.tc)
-		if err := c.t.checkTC(); err != nil {
-			c.fail(err)
-			return -1
-		}
-		return i + 1
-	})
+	ok := c.descend(c.t.root, c.pickSeek(probe))
 	if !ok {
+		return false
+	}
+	g := c.t.leaf.SeekGroup(&c.t.cfg, c.leafPage, probe, c.t.tc)
+	if err := c.t.checkTC(); err != nil {
+		c.fail(err)
+		return false
+	}
+	if g < 0 {
+		g = 0
+	}
+	if !c.decodeGrp(g) {
 		return false
 	}
 	i := sort.Search(len(c.ents), func(i int) bool {
@@ -263,15 +342,19 @@ func (c *Cursor) SeekLT(probe []byte) bool {
 	if c.t.root == 0 {
 		return false
 	}
-	ok := c.descend(c.t.root, func(b []byte, lv *cursorLevel) int {
-		i, _ := c.t.branch.DescendIdx(&c.t.cfg, b, probe, c.t.tc)
-		if err := c.t.checkTC(); err != nil {
-			c.fail(err)
-			return -1
-		}
-		return i + 1
-	})
+	ok := c.descend(c.t.root, c.pickSeek(probe))
 	if !ok {
+		return false
+	}
+	g := c.t.leaf.SeekGroup(&c.t.cfg, c.leafPage, probe, c.t.tc)
+	if err := c.t.checkTC(); err != nil {
+		c.fail(err)
+		return false
+	}
+	if g < 0 {
+		g = 0
+	}
+	if !c.decodeGrp(g) {
 		return false
 	}
 	i := sort.Search(len(c.ents), func(i int) bool {
@@ -296,11 +379,15 @@ func (c *Cursor) Prev() bool {
 	return c.settleBackward(c.idx - 1)
 }
 
-// settleForward lands on ents[i], walking to following leaves while i
-// runs past the current leaf's end.
+// settleForward lands on ents[i], walking forward through groups and
+// leaves while i runs past the current window's end.
 func (c *Cursor) settleForward(i int) bool {
 	for i >= len(c.ents) {
-		if !c.nextLeaf() {
+		if c.grp+1 < c.nGrps {
+			if !c.decodeGrp(c.grp + 1) {
+				return false
+			}
+		} else if !c.nextLeaf() {
 			return false
 		}
 		i = 0
@@ -309,11 +396,15 @@ func (c *Cursor) settleForward(i int) bool {
 	return true
 }
 
-// settleBackward lands on ents[i], walking to preceding leaves while i
-// runs below the current leaf's start.
+// settleBackward lands on ents[i], walking backward through groups and
+// leaves while i runs below the current window's start.
 func (c *Cursor) settleBackward(i int) bool {
 	for i < 0 {
-		if !c.prevLeaf() {
+		if c.grp > 0 {
+			if !c.decodeGrp(c.grp - 1) {
+				return false
+			}
+		} else if !c.prevLeaf() {
 			return false
 		}
 		i = len(c.ents) - 1
@@ -322,14 +413,16 @@ func (c *Cursor) settleBackward(i int) bool {
 	return true
 }
 
-// nextLeaf advances the stack to the following leaf; false at the
-// tree's end (or on error — Err distinguishes).
+// nextLeaf advances the stack to the following leaf and opens its first
+// group; false at the tree's end (or on error — Err distinguishes).
 func (c *Cursor) nextLeaf() bool {
 	for len(c.stack) > 0 {
 		lv := &c.stack[len(c.stack)-1]
+		c.ensureKids(lv)
 		lv.idx++
 		if lv.idx < len(lv.kids) {
-			return c.descend(lv.kids[lv.idx], func([]byte, *cursorLevel) int { return 0 })
+			return c.descend(lv.kids[lv.idx], c.pickFirst) &&
+				c.decodeGrp(0)
 		}
 		c.stack = c.stack[:len(c.stack)-1]
 	}
@@ -337,13 +430,16 @@ func (c *Cursor) nextLeaf() bool {
 	return false
 }
 
-// prevLeaf steps the stack to the preceding leaf.
+// prevLeaf steps the stack to the preceding leaf and opens its last
+// group.
 func (c *Cursor) prevLeaf() bool {
 	for len(c.stack) > 0 {
 		lv := &c.stack[len(c.stack)-1]
+		c.ensureKids(lv)
 		lv.idx--
 		if lv.idx >= 0 {
-			return c.descend(lv.kids[lv.idx], func(_ []byte, lv *cursorLevel) int { return len(lv.kids) - 1 })
+			return c.descend(lv.kids[lv.idx], c.pickLast) &&
+				c.decodeGrp(c.nGrps-1)
 		}
 		c.stack = c.stack[:len(c.stack)-1]
 	}
