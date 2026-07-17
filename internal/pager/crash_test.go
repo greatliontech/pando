@@ -386,12 +386,44 @@ func TestPageBounds(t *testing.T) {
 	}
 }
 
-// TestChecksumsRefused: enabling checksums without the digest family
-// wired refuses loudly instead of writing a wrong-family file.
-func TestChecksumsRefused(t *testing.T) {
-	_, err := Open("", Options{Checksums: true, vfs: newMemVFS()})
-	if !errors.Is(err, ErrChecksumsUnwired) {
-		t.Fatalf("got %v, want ErrChecksumsUnwired", err)
+// TestPageDigests: commits write the trailing XXH3-64; VerifyPage
+// passes on intact pages, fails on a flipped byte, and the setting is a
+// creation property adopted at reopen.
+func TestPageDigests(t *testing.T) {
+	v := newMemVFS()
+	p, err := Open("", Options{PageSize: 4096, MaxSize: 1 << 24, Checksums: true, vfs: v})
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err := commitGen(t, p, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rp, err := Open("", Options{MaxSize: 1 << 24, vfs: v.reboot()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !rp.Checksums() {
+		t.Fatal("checksums flag not adopted at reopen")
+	}
+	if err := rp.VerifyPage(root); err != nil {
+		t.Fatalf("intact page failed verification: %v", err)
+	}
+	// Flip one payload byte in the durable image: verification fails.
+	rv := v.reboot()
+	off := int64(root) * 4096
+	rv.durable[off+100] ^= 0x01
+	rp2, err := Open("", Options{MaxSize: 1 << 24, vfs: rv})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rp2.VerifyPage(root); !errors.Is(err, ErrPageDigest) {
+		t.Fatalf("corrupt page verification: got %v, want ErrPageDigest", err)
+	}
+	// Open-batch pages verify as no-ops (digest written at commit).
+	id, _ := rp2.AllocPage()
+	if err := rp2.VerifyPage(id); err != nil {
+		t.Fatalf("open-batch page: %v", err)
 	}
 }
 

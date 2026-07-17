@@ -7,7 +7,8 @@ package file
 import (
 	"encoding/binary"
 	"errors"
-	"hash/crc32"
+
+	"github.com/zeebo/xxh3"
 )
 
 // Meta is one decoded meta slot: the durable naming of a committed
@@ -26,10 +27,11 @@ import (
 //	[40:48] Registry  u64 reserved: the multi-tree registry root
 //	[48:56] Anchor    u64 reserved: the anchored durable epoch
 //	[56:64] Flags     u64 (bit 0: checksums enabled)
-//	[64:68] CRC       u32 Castagnoli over [0:64]
+//	[64:72] Digest    u64 XXH3-64 over [0:64]
 //
-// The trailing CRC makes a torn slot self-evident: recovery requires it
-// to match, and a slot torn mid-write fails the check.
+// The trailing digest makes a torn slot self-evident: recovery requires
+// it to match, and a slot torn mid-write fails the check. One digest
+// family serves the whole file: XXH3-64 here and in the page digests.
 type Meta struct {
 	Version   uint32
 	PageSize  uint32
@@ -43,7 +45,7 @@ type Meta struct {
 
 const (
 	// SlotSize is one encoded meta slot.
-	SlotSize = 68
+	SlotSize = 72
 
 	// FormatVersion is the current file format.
 	FormatVersion = 1
@@ -53,8 +55,6 @@ const (
 )
 
 var magic = [8]byte{'p', 'a', 'n', 'd', 'o', 0, 'd', 'b'}
-
-var castagnoli = crc32.MakeTable(crc32.Castagnoli)
 
 // ErrNoValidMeta reports a file with no recoverable meta slot.
 var ErrNoValidMeta = errors.New("file: no valid meta slot")
@@ -71,17 +71,17 @@ func EncodeMeta(dst []byte, m Meta) {
 	le.PutUint64(dst[40:], m.Registry)
 	le.PutUint64(dst[48:], m.Anchor)
 	le.PutUint64(dst[56:], m.Flags)
-	le.PutUint32(dst[64:], crc32.Checksum(dst[0:64], castagnoli))
+	le.PutUint64(dst[64:], xxh3.Hash(dst[0:64]))
 }
 
 // DecodeMeta parses one slot; ok is false for a missing, foreign, or
-// torn slot.
+// torn slot (the digest discriminates).
 func DecodeMeta(src []byte) (Meta, bool) {
 	if len(src) < SlotSize || [8]byte(src[0:8]) != magic {
 		return Meta{}, false
 	}
 	le := binary.LittleEndian
-	if crc32.Checksum(src[0:64], castagnoli) != le.Uint32(src[64:]) {
+	if xxh3.Hash(src[0:64]) != le.Uint64(src[64:]) {
 		return Meta{}, false
 	}
 	return Meta{

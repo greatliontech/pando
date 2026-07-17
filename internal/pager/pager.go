@@ -26,12 +26,17 @@
 package pager
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
+
+	"github.com/zeebo/xxh3"
 
 	"github.com/greatliontech/pando/internal/file"
 	"github.com/greatliontech/pando/internal/node"
 )
+
+var le = binary.LittleEndian
 
 // Options configures Open.
 type Options struct {
@@ -41,9 +46,10 @@ type Options struct {
 	// MaxSize bounds the mapping (virtual address space is the only
 	// cost). Immutable and generous by default: 1 TiB.
 	MaxSize int64
-	// Checksums enables page digests at creation. The digest family
-	// (XXH3-64) is not wired yet: enabling refuses at Open rather than
-	// writing a wrong family.
+	// Checksums enables page digests at creation: every committed node
+	// page carries a trailing XXH3-64 over the bytes before it, written
+	// at commit and verified via VerifyPage. A creation property,
+	// recorded in the meta flags; reopening adopts the file's setting.
 	Checksums bool
 	// vfs overrides the OS implementation (tests inject faults).
 	vfs vfs
@@ -71,20 +77,20 @@ type Pager struct {
 
 	meta file.Meta // the last durable commit's meta
 
+	checksums bool
+
 	highWater node.PageID // first unallocated page id
 	dirty     map[node.PageID][]byte
 	slab      [][]byte // dirty buffers in allocation order, for ordered writeback
 }
 
-// ErrChecksumsUnwired: the XXH3-64 digest dependency is not adopted yet.
-var ErrChecksumsUnwired = errors.New("pager: page checksums require the XXH3 digest, not wired yet")
+// ErrPageDigest reports a page whose stored digest does not match its
+// bytes: corruption between commit and read.
+var ErrPageDigest = errors.New("pager: page digest mismatch")
 
 // Open maps path and recovers the most recent durable commit. A fresh
 // file is initialized with an empty database (root 0).
 func Open(path string, opt Options) (*Pager, error) {
-	if opt.Checksums {
-		return nil, ErrChecksumsUnwired
-	}
 	if opt.PageSize == 0 {
 		opt.PageSize = defaultPageSize
 	}
@@ -104,11 +110,12 @@ func Open(path string, opt Options) (*Pager, error) {
 		return nil, err
 	}
 	p := &Pager{
-		f:        v,
-		pageSize: opt.PageSize,
-		maxSize:  opt.MaxSize,
-		fileSize: size,
-		dirty:    map[node.PageID][]byte{},
+		f:         v,
+		pageSize:  opt.PageSize,
+		maxSize:   opt.MaxSize,
+		fileSize:  size,
+		checksums: opt.Checksums,
+		dirty:     map[node.PageID][]byte{},
 	}
 	if size == 0 {
 		if err := p.initFresh(); err != nil {
@@ -132,6 +139,9 @@ func (p *Pager) initFresh() error {
 		Seq:       0,
 		HighWater: metaPages,
 		Root:      0,
+	}
+	if p.checksums {
+		m.Flags |= file.FlagChecksums
 	}
 	if err := p.f.Truncate(int64(metaPages) * int64(p.pageSize)); err != nil {
 		return err
@@ -211,6 +221,7 @@ func (p *Pager) recover() error {
 	}
 	p.meta = m
 	p.highWater = node.PageID(m.HighWater)
+	p.checksums = m.Flags&file.FlagChecksums != 0
 	return nil
 }
 
@@ -242,6 +253,30 @@ func (p *Pager) Meta() file.Meta { return p.meta }
 
 // Root returns the last committed root page (0 = empty database).
 func (p *Pager) Root() node.PageID { return node.PageID(p.meta.Root) }
+
+// Checksums reports whether page digests are enabled for this file.
+func (p *Pager) Checksums() bool { return p.checksums }
+
+// VerifyPage checks a committed page's digest (first access per
+// transaction is the intended cadence; the tree tier owns the
+// tracking). A no-op when checksums are disabled or the page is in the
+// open batch (its digest is written at commit).
+func (p *Pager) VerifyPage(id node.PageID) error {
+	if !p.checksums {
+		return nil
+	}
+	if _, ok := p.dirty[id]; ok {
+		return nil
+	}
+	b := p.Page(id)
+	if b == nil {
+		return fmt.Errorf("pager: verify of unreadable page %d", id)
+	}
+	if xxh3.Hash(b[:p.pageSize-8]) != le.Uint64(b[p.pageSize-8:]) {
+		return fmt.Errorf("%w: page %d", ErrPageDigest, id)
+	}
+	return nil
+}
 
 // Page returns page id's bytes. Committed pages are borrowed slices of
 // the mapping, valid until the pager closes (reclamation tightens this
@@ -304,6 +339,11 @@ func (p *Pager) Commit(root node.PageID) error {
 		p.fileSize = need
 	}
 	for id, b := range p.dirty {
+		if p.checksums {
+			// The trailing 8 bytes are the page digest over everything
+			// before them; the node layouts reserve them.
+			le.PutUint64(b[p.pageSize-8:], xxh3.Hash(b[:p.pageSize-8]))
+		}
 		if err := p.f.Pwrite(b, int64(id)*int64(p.pageSize)); err != nil {
 			return err
 		}
