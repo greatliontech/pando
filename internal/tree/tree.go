@@ -87,11 +87,15 @@ func (t *Tree) SetRoot(root node.PageID, dirty bool) {
 // nil.
 func (t *Tree) Poisoned() error { return t.poisoned }
 
-// gate refuses operations on poisoned state.
+// gate opens an operation: it refuses poisoned state and clears any
+// parked comparator error — a parked error belongs to the operation
+// that parked it, and an error return that skipped checkTC (or a panic
+// unwind) must not fail an unrelated later operation.
 func (t *Tree) gate() error {
 	if t.poisoned != nil {
 		return fmt.Errorf("%w (cause: %v)", ErrPoisoned, t.poisoned)
 	}
+	t.tcErr = nil
 	return nil
 }
 

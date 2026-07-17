@@ -275,3 +275,21 @@ func TestPoisonedAbortOnly(t *testing.T) {
 		t.Fatalf("Put after rollback: %v", err)
 	}
 }
+
+// TestParkedErrorScopedToOp: a stale parked comparator error (an error
+// return that skipped checkTC, a panic unwind) must not fail a later,
+// unrelated operation — operations clear the parking slot on entry.
+func TestParkedErrorScopedToOp(t *testing.T) {
+	lc := layoutCases()[0]
+	cfg := node.Config{PageSize: 4096, GroupTarget: 16}
+	m, tr := buildSmallTree(t, cfg, lc, 100)
+	_ = m
+	tr.tcErr = fmt.Errorf("stale parked error")
+	if _, ok, err := tr.Get([]byte("key-000050")); err != nil || !ok {
+		t.Fatalf("Get under stale parked error: ok=%v err=%v", ok, err)
+	}
+	tr.tcErr = fmt.Errorf("stale parked error")
+	if err := tr.Put([]byte("fresh"), []byte("v")); err != nil {
+		t.Fatalf("Put under stale parked error: %v", err)
+	}
+}

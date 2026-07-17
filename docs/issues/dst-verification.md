@@ -2,6 +2,13 @@
 
 Lands: 6.
 
+Also owed to this tier: a database-tier crash hook. The pager's vfs is
+package-private and the public Open takes only a path, so today no test
+can crash a full engine between apply and publish and reopen it — the
+multi-tree atomicity of the registry root swap rests on the pager crash
+suite plus composition reasoning. The dst tier (or an internal test
+hook threading a vfs through Open) closes that.
+
 The seam half landed with the pager: every effectful operation sits
 behind an injectable vfs, and a crash-at-every-operation schedule suite
 (with torn writes) runs today. What remains is the godst tier proper —

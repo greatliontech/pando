@@ -23,8 +23,8 @@ import (
 //	[12:16] PageSize  u32
 //	[16:24] Seq       u64 commit sequence, monotone
 //	[24:32] HighWater u64 first unallocated page id
-//	[32:40] Root      u64 root page of the tree (0 = empty database)
-//	[40:48] Registry  u64 reserved: the multi-tree registry root
+//	[32:40] Root      u64 registry-tree root page (0 = empty database)
+//	[40:48] Registry  u64 reserved
 //	[48:56] Anchor    u64 reserved: the anchored durable epoch
 //	[56:64] Flags     u64 (bit 0: checksums enabled)
 //	[64:72] Digest    u64 XXH3-64 over [0:64]

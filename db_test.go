@@ -1,0 +1,343 @@
+package pando
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"sync"
+	"testing"
+)
+
+func openTemp(t *testing.T, opt Options) (*DB, string) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "db.pando")
+	db, err := Open(path, opt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return db, path
+}
+
+// TestReopenDurability: a multi-tree commit survives close and reopen —
+// the batch's trees publish under one root swap and recovery finds all
+// of them.
+func TestReopenDurability(t *testing.T) {
+	db, path := openTemp(t, Options{})
+	err := db.Update(func(tx *Tx) error {
+		records, err := tx.CreateTree("records", TreeConfig{})
+		if err != nil {
+			return err
+		}
+		changelog, err := tx.CreateTree("changelog", TreeConfig{Leaf: LeafSegregated, Branch: BranchSegregated})
+		if err != nil {
+			return err
+		}
+		for i := 0; i < 3000; i++ {
+			if err := records.Put([]byte(fmt.Sprintf("rec-%05d", i)), []byte(fmt.Sprintf("v%d", i))); err != nil {
+				return err
+			}
+		}
+		return changelog.Put([]byte("serial"), []byte("42"))
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A big value through the overflow path, in its own commit.
+	big := bytes.Repeat([]byte{0xc3}, 3*4096+17)
+	if err := db.Update(func(tx *Tx) error {
+		records, err := tx.Tree("records")
+		if err != nil {
+			return err
+		}
+		return records.Put([]byte("big"), big)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	db2, err := Open(path, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db2.Close()
+	if err := db2.View(func(tx *Tx) error {
+		records, err := tx.Tree("records")
+		if err != nil {
+			return err
+		}
+		for i := 0; i < 3000; i++ {
+			v, ok, err := records.Get([]byte(fmt.Sprintf("rec-%05d", i)))
+			if err != nil || !ok || string(v) != fmt.Sprintf("v%d", i) {
+				return fmt.Errorf("rec-%05d = %q,%v,%v", i, v, ok, err)
+			}
+		}
+		v, ok, err := records.Get([]byte("big"))
+		if err != nil || !ok || !bytes.Equal(v, big) {
+			return fmt.Errorf("big value: ok=%v err=%v len=%d", ok, err, len(v))
+		}
+		changelog, err := tx.Tree("changelog")
+		if err != nil {
+			return err
+		}
+		if v, ok, _ := changelog.Get([]byte("serial")); !ok || string(v) != "42" {
+			return fmt.Errorf("changelog serial = %q,%v", v, ok)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestGroupCommitConcurrency: concurrent updates through the write path
+// stay serialized, all commit durably, and views run concurrently
+// without ever seeing a partial batch (run under -race).
+func TestGroupCommitConcurrency(t *testing.T) {
+	db, _ := openTemp(t, Options{})
+	defer db.Close()
+	if err := db.Update(func(tx *Tx) error {
+		_, err := tx.CreateTree("t", TreeConfig{})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	const workers, per = 8, 50
+	var writers, readers sync.WaitGroup
+	stop := make(chan struct{})
+	// A concurrent reader: a snapshot must always see the two keys of
+	// one update together — never a torn pair.
+	readers.Add(1)
+	go func() {
+		defer readers.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			_ = db.View(func(tx *Tx) error {
+				tr, err := tx.Tree("t")
+				if err != nil {
+					return err
+				}
+				a, okA, _ := tr.Get([]byte("pair-a"))
+				b, okB, _ := tr.Get([]byte("pair-b"))
+				if okA != okB || (okA && !bytes.Equal(a, b)) {
+					t.Errorf("torn pair visible: %q vs %q", a, b)
+				}
+				return nil
+			})
+		}
+	}()
+	for w := 0; w < workers; w++ {
+		writers.Add(1)
+		go func(w int) {
+			defer writers.Done()
+			for i := 0; i < per; i++ {
+				k := []byte(fmt.Sprintf("w%d-%04d", w, i))
+				pair := []byte(fmt.Sprintf("%d-%d", w, i))
+				if err := db.Update(func(tx *Tx) error {
+					tr, err := tx.Tree("t")
+					if err != nil {
+						return err
+					}
+					if err := tr.Put(k, k); err != nil {
+						return err
+					}
+					if err := tr.Put([]byte("pair-a"), pair); err != nil {
+						return err
+					}
+					return tr.Put([]byte("pair-b"), pair)
+				}); err != nil {
+					t.Errorf("update: %v", err)
+				}
+			}
+		}(w)
+	}
+	writers.Wait()
+	close(stop)
+	readers.Wait()
+	if err := db.View(func(tx *Tx) error {
+		tr, err := tx.Tree("t")
+		if err != nil {
+			return err
+		}
+		for w := 0; w < workers; w++ {
+			for i := 0; i < per; i++ {
+				k := []byte(fmt.Sprintf("w%d-%04d", w, i))
+				if _, ok, err := tr.Get(k); err != nil || !ok {
+					return fmt.Errorf("missing %s: ok=%v err=%v", k, ok, err)
+				}
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	st := db.Stats()
+	if st.Updates < workers*per {
+		t.Fatalf("stats: %d updates, want >= %d", st.Updates, workers*per)
+	}
+	if st.Commits == 0 || st.Batches == 0 {
+		t.Fatalf("stats: commits=%d batches=%d", st.Commits, st.Batches)
+	}
+	// Commit order is total: the published sequence number advanced by
+	// exactly one per commit (a fresh file starts at 0; the counter
+	// includes the setup commit).
+	if seq := db.committed.Load().Meta().Seq; seq != st.Commits {
+		t.Fatalf("meta seq %d, want %d (one per commit, total order)", seq, st.Commits)
+	}
+	t.Logf("updates=%d batches=%d commits=%d (grouping %.1fx) apply=%dus sync=%dus",
+		st.Updates, st.Batches, st.Commits,
+		float64(st.Updates)/float64(st.Batches),
+		st.ApplyNanos/1e3, st.SyncNanos/1e3)
+}
+
+// TestFailureIsolation: a failing closure rolls back without touching
+// its batchmates; a closure that swallows a mutation error is rolled
+// back anyway.
+func TestFailureIsolation(t *testing.T) {
+	db, _ := openTemp(t, Options{})
+	defer db.Close()
+	if err := db.Update(func(tx *Tx) error {
+		tr, err := tx.CreateTree("t", TreeConfig{})
+		if err != nil {
+			return err
+		}
+		return tr.Put([]byte("stable"), []byte("before"))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	boom := errors.New("boom")
+	err := db.Update(func(tx *Tx) error {
+		tr, err := tx.Tree("t")
+		if err != nil {
+			return err
+		}
+		if err := tr.Put([]byte("stable"), []byte("clobbered")); err != nil {
+			return err
+		}
+		if _, err := tx.CreateTree("ghost", TreeConfig{}); err != nil {
+			return err
+		}
+		return boom
+	})
+	if !errors.Is(err, boom) {
+		t.Fatalf("got %v, want boom", err)
+	}
+	if err := db.View(func(tx *Tx) error {
+		tr, err := tx.Tree("t")
+		if err != nil {
+			return err
+		}
+		if v, ok, _ := tr.Get([]byte("stable")); !ok || string(v) != "before" {
+			return fmt.Errorf("rolled-back write visible: %q,%v", v, ok)
+		}
+		if _, err := tx.Tree("ghost"); !errors.Is(err, ErrTreeNotFound) {
+			return fmt.Errorf("ghost tree survived the rollback: %v", err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// The database remains fully usable.
+	if err := db.Update(func(tx *Tx) error {
+		tr, err := tx.Tree("t")
+		if err != nil {
+			return err
+		}
+		return tr.Put([]byte("after"), []byte("ok"))
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestUpdatePanicRollsBack: a panicking closure is rolled back and the
+// panic propagates to the Update caller; the write path survives.
+func TestUpdatePanicRollsBack(t *testing.T) {
+	db, _ := openTemp(t, Options{})
+	defer db.Close()
+	if err := db.Update(func(tx *Tx) error {
+		tr, err := tx.CreateTree("t", TreeConfig{})
+		if err != nil {
+			return err
+		}
+		return tr.Put([]byte("k"), []byte("v1"))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	func() {
+		defer func() {
+			if r := recover(); r == nil {
+				t.Fatal("panic did not propagate")
+			}
+		}()
+		_ = db.Update(func(tx *Tx) error {
+			tr, _ := tx.Tree("t")
+			_ = tr.Put([]byte("k"), []byte("v2"))
+			panic("closure exploded")
+		})
+	}()
+	if err := db.View(func(tx *Tx) error {
+		tr, err := tx.Tree("t")
+		if err != nil {
+			return err
+		}
+		if v, _, _ := tr.Get([]byte("k")); string(v) != "v1" {
+			return fmt.Errorf("panicked closure's write visible: %q", v)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestTxAPIErrors: the small contract surface — unknown tree, duplicate
+// create, read-only refusal, closed database.
+func TestTxAPIErrors(t *testing.T) {
+	db, _ := openTemp(t, Options{})
+	if err := db.Update(func(tx *Tx) error {
+		_, err := tx.CreateTree("t", TreeConfig{})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Update(func(tx *Tx) error {
+		_, err := tx.CreateTree("t", TreeConfig{})
+		if !errors.Is(err, ErrTreeExists) {
+			return fmt.Errorf("duplicate create: %v", err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.View(func(tx *Tx) error {
+		if _, err := tx.Tree("missing"); !errors.Is(err, ErrTreeNotFound) {
+			return fmt.Errorf("missing tree: %v", err)
+		}
+		if _, err := tx.CreateTree("x", TreeConfig{}); !errors.Is(err, ErrReadOnly) {
+			return fmt.Errorf("create in view: %v", err)
+		}
+		tr, err := tx.Tree("t")
+		if err != nil {
+			return err
+		}
+		if err := tr.Put([]byte("k"), nil); !errors.Is(err, ErrReadOnly) {
+			return fmt.Errorf("put in view: %v", err)
+		}
+		if _, err := tr.Delete([]byte("k")); !errors.Is(err, ErrReadOnly) {
+			return fmt.Errorf("delete in view: %v", err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Update(func(tx *Tx) error { return nil }); !errors.Is(err, ErrClosed) {
+		t.Fatalf("update after close: %v", err)
+	}
+}
