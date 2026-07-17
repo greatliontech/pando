@@ -7,8 +7,8 @@ mindns (authoritative DNS; read-dominated, wire-format values) and protodb
 engines: grove (`../grove`, the single-process PoC this replaces) and gmdb
 (`../gmdb`, the multi-process sibling — knowledge flows both ways, code
 does not). Built through the plan's tree/commit chunk: page tier, pager,
-COW tree, registry, and the public DB surface (group commit) are live;
-cursors, reclamation, and buffering remain.
+COW tree, cursors, registry, and the public DB surface (group commit)
+are live; reclamation and buffering remain.
 
 ## Repo map
 

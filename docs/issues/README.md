@@ -8,8 +8,8 @@ be pulled in; a bare number names a chunk of the active plan
   what both consumers require of the engine API: protodb's MVCC-layer
   needs (inverted-HLC version suffix, range-tombstone support, GC/lease
   machinery as layer logic, change feed) and mindns's operation set with
-  its latency targets. *Lands: 5 — the read-path operation set; the
-  commit/write-shape items landed.*
+  its latency targets, updated with the engine's measured numbers.
+  *Lands: 9.*
 - **[gmdb-backports](gmdb-backports.md)** — the prioritized mechanism
   ledger from the multi-process sibling (anchored reclaim bound, RPL
   hardening, corruption bounds, madvise, bulk load, subtree retirement,
@@ -21,22 +21,20 @@ be pulled in; a bare number names a chunk of the active plan
   apply-batch pattern and space amplification under a long-lived pin,
   pando vs Pebble on identical traces; further comparisons and the swap
   acceptance parked alongside. *Lands: 9.*
-- **[cursor-and-page-tier-lessons](cursor-and-page-tier-lessons.md)** —
-  cursor full-key materialization needs one choke point whose failure
-  cannot present as a valid entry; the cursor position POD's shape waits
-  for its call sites. *Lands: 5.*
 - **[map-write-windows](map-write-windows.md)** — fresh-region builders
   (bulk load, large overflow runs, compaction relocation) may write
   through an mprotect window instead of the slab; four mandatory soundness
   conditions, two contract touchpoints, win unmeasured. *Lands: when the
   first fresh-region builder is implemented.*
-- **[descent-hints](descent-hints.md)** — DNS queries make 4-8 spatially
-  correlated gets per snapshot; a last-leaf containment hint skips most
-  branch descents; the rightmost-leaf hint is the append-side sibling.
-  *Lands: 5.*
-- **[next-logical-skip](next-logical-skip.md)** — version-run skipping
-  from delta headers alone (length equality + shared >= len−w); collapse
-  scans approach plain-scan cost. *Lands: 5.*
+- **[descent-hints](descent-hints.md)** — the found-fast-path hint
+  landed (correlated gets 273ns vs 519ns, adaptive miss gate); the
+  containment variant (covering misses) and the rightmost-leaf write
+  hint remain, measurement-gated. *Lands: 8.*
+- **[cursor-seek-cost](cursor-seek-cost.md)** — whole-leaf
+  materialization prices SeekGE at 3.2-3.8µs against mindns's ~2.5µs
+  NSEC budget; lazy group-granular decode + the O(1) delta-header
+  version skip are the candidates; branch-bounds recompute cost rides
+  along. *Lands: 8.*
 - **[mmap-reservation-model](mmap-reservation-model.md)** — one contiguous
   mapping at MaxSize, ftruncate growth, remap forbidden by the borrowed-
   slice contract; segments retired to platform fallback; PROT_NONE

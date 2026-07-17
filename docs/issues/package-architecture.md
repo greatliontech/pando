@@ -8,7 +8,8 @@ The sketch this issue carried is spent: the consumer-interface move,
 the tree/pager seam, the registry placement (a tree of trees), and the
 generics question (none — interface dispatch measured at parity) all
 landed with the tree and engine-surface tiers; the cursor position POD
-moved to cursor-and-page-tier-lessons. What remains:
+resolved by the cursor's call sites (stack levels plus an index into
+the decoded leaf). What remains:
 
 - **Epoch/snapshot seam placement.** Whether epochs and snapshot
   accounting stay inside the pager or split into their own seam between

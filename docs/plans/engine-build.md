@@ -12,7 +12,7 @@ Derived from docs/specs/overview.md and docs/specs/file-format.md.
       durable commit (root swap + fsync).
 - [x] 4. Plain COW B+tree: descent, insert with splits, delete, point
       get, atomic multi-tree commit; map oracle and property tests.
-- [ ] 5. Cursors and reads: ordered scans, SeekGE,
+- [x] 5. Cursors and reads: ordered scans, SeekGE,
       predecessor/successor seeks, prefix operations, zero-copy
       borrowed values, per-tree suffix declaration.
 - [ ] 6. Snapshots and reclamation: pinned roots, epoch accounting,

@@ -13,9 +13,9 @@ map-write-windows.
 Mechanisms from the multi-process sibling worth carrying into the
 single-process engine, from a full spec walk plus its overflow-landing
 lessons (the format-tier lessons — extent conservation, version-gate
-rule, cursor choke point, page-tier purity — already landed in the
-file-format spec and the cursor-and-page-tier-lessons issue). Priority
-order:
+rule, page-tier purity — already landed in the file-format spec; the
+cursor materialization choke point lives in the cursor's doc
+contract). Priority order:
 
 1. **Anchored durable epoch in the reclaim bound** — reclamation floor =
    min(oldest reader, anchored durable root), the term the overview's

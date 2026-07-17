@@ -1,10 +1,11 @@
 # Consumer contract digests: what the engine API must satisfy
 
-Lands: 5 — the read-path operation set (scans, seeks, prefix
-operations, next-logical-skip inputs) binds at the cursor chunk; the
-commit and write-shape items landed with the engine surface (atomic
-multi-tree commit through the registry root swap, group commit,
-per-closure isolation).
+Lands: 9 — the digest informs the comparison and integration work;
+the engine-side operation sets landed (commit/write shape with the
+engine surface; the read-path set with the cursor tier), and the
+remaining engine items carry their own triggers (bulk load with
+map-write-windows, drop-a-tree with reclamation, the health signal
+with the optimization pass).
 
 Condensed from full walks of both consumers (sources: protodb
 docs/specs/engine-interface.md, mvcc.md, pitr.md, watch.md and its
@@ -37,7 +38,8 @@ byte-lex-smaller than any suffixed key. What the engine must supply:
   pinned roots give this free; Pebble needed snapshot-stripes)
 - fast SeekGE + next-logical-key skipping (the suffix declaration plus
   delta-header arithmetic: same logical key iff equal lengths and shared
-  >= len minus suffix width — see next-logical-skip)
+  >= len minus suffix width; the comparison-based collapse landed, the
+  header-arithmetic variant rides cursor-seek-cost)
 - exact-timestamp visitation and snapshot-at-T (layer logic over seeks)
 - MVCC range-tombstone support: a fragments tree in the same root swap,
   read-time masking as a merged cursor, ranges-only iteration,
@@ -91,7 +93,7 @@ One protodb-side item gates the swap, recorded here so the dependency
 is visible: protodb's encoding spec declares engine-portability an
 explicit non-goal and prices the B+tree contingency against missing
 analogues, parts of which this design now supplies (suffix bounds,
-next-logical-skip, the tombstone-set reconciliation); that clause
+next-logical skipping, the tombstone-set reconciliation); that clause
 routes through protodb's spec-amend channel before any swap work
 starts.
 
@@ -123,5 +125,8 @@ Latency targets to hold the engine's share of (whole-query budgets from
 the current implementation's best commit, single query, ns/B/allocs):
 DirectA 1062/992/20; CNAMEChase 2932/2496/54; DelegationGlue
 3579/3408/71; Wildcard 2213/2072/43; NXDOMAIN 2553/2544/49. Zero-copy
-should push B and allocs sharply down; the descent-hint issue targets the
-ns share.
+should push B and allocs sharply down. Engine-side numbers as of the
+cursor landing (quiet box): point get 519ns, correlated cluster gets
+273ns each under the descent hint, cursor SeekGE 3.2-3.8µs — the seek
+number blows the NSEC shape's budget and is tracked in
+cursor-seek-cost.

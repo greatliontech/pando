@@ -1,6 +1,12 @@
 # Per-transaction descent hints for correlated point reads
 
-Lands: 5.
+Lands: 8 — the found-fast-path half landed with the cursor tier
+(probe the remembered leaf, hits are proof-positive by routing
+uniqueness, adaptive miss gate erases the scattered-workload cost:
+correlated 273ns vs 519ns baseline, scattered unchanged); what remains
+is the containment variant below — covering misses too — and the
+rightmost-leaf write hint, both measurement-gated on the optimization
+pass.
 
 One DNS query is 4-8 point gets within one snapshot against one tree, and
 the keys are spatially correlated by construction: under the
