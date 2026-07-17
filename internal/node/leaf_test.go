@@ -1,0 +1,523 @@
+package node
+
+import (
+	"bytes"
+	"slices"
+	"testing"
+)
+
+// TestLeafRoundTrip pins every layout against the oracle: what Build
+// consumed, DecodeAll returns verbatim and in order; every consumed key
+// Searches to its value; mutated and out-of-range keys miss. Runs at both
+// the production group target and the dense test target.
+func TestLeafRoundTrip(t *testing.T) {
+	for _, l := range leafLayouts() {
+		for _, c := range corpora() {
+			for _, gt := range []int{6, 16} {
+				cfg := testConfig(c.SuffixWidth)
+				cfg.GroupTarget = gt
+				t.Run(leafName(l)+"/"+c.Name+"/gt"+string(rune('0'+gt/10))+string(rune('0'+gt%10)), func(t *testing.T) {
+					if err := cfg.Validate(); err != nil {
+						t.Fatal(err)
+					}
+					page := make([]byte, cfg.PageSize)
+					n := l.Build(cfg, page, c.Entries)
+					if n < 2*cfg.GroupTarget {
+						t.Fatalf("only %d entries fit; need at least two groups to exercise phase 1", n)
+					}
+					if page[0] != l.Type() {
+						t.Fatalf("page type byte %#x, want %#x", page[0], l.Type())
+					}
+					var got []Entry
+					var kb []byte
+					l.DecodeAll(cfg, page, &kb, func(k, v []byte) {
+						got = append(got, Entry{Key: bytes.Clone(k), Val: bytes.Clone(v)})
+					})
+					if len(got) != n {
+						t.Fatalf("DecodeAll returned %d entries, Build consumed %d", len(got), n)
+					}
+					for i, e := range c.Entries[:n] {
+						if !bytes.Equal(got[i].Key, e.Key) {
+							t.Fatalf("entry %d key mismatch: got %x want %x", i, got[i].Key, e.Key)
+						}
+						if !bytes.Equal(got[i].Val, e.Val) {
+							t.Fatalf("entry %d value mismatch (key %x): got %d bytes want %d",
+								i, e.Key, len(got[i].Val), len(e.Val))
+						}
+					}
+					for i, e := range c.Entries[:n] {
+						v, ok := l.Search(cfg, page, e.Key, &kb)
+						if !ok {
+							t.Fatalf("Search missed present key %d: %x", i, e.Key)
+						}
+						if !bytes.Equal(v, e.Val) {
+							t.Fatalf("Search key %d wrong value: got %d bytes want %d", i, len(v), len(e.Val))
+						}
+					}
+					// Miss shapes: last-byte flip, mid-key divergence, strict
+					// prefix of a resident key, resident key plus a suffix.
+					for i, e := range c.Entries[:n] {
+						probes := [][]byte{}
+						m := bytes.Clone(e.Key)
+						m[len(m)-1] ^= 0xa5
+						probes = append(probes, m)
+						m2 := bytes.Clone(e.Key)
+						m2[len(m2)/2] ^= 0x5a
+						probes = append(probes, m2)
+						if len(e.Key) > 4 {
+							probes = append(probes, e.Key[:len(e.Key)-3])
+						}
+						probes = append(probes, append(bytes.Clone(e.Key), 0x00))
+						for _, p := range probes {
+							if present(c.Entries[:n], p) {
+								continue
+							}
+							if _, ok := l.Search(cfg, page, p, &kb); ok {
+								t.Fatalf("Search hit absent key (probe from entry %d): %x", i, p)
+							}
+						}
+					}
+					if _, ok := l.Search(cfg, page, []byte{0x00}, &kb); ok && !bytes.Equal(c.Entries[0].Key, []byte{0x00}) {
+						t.Fatal("Search hit before first key")
+					}
+					if _, ok := l.Search(cfg, page, bytes.Repeat([]byte{0xff}, 40), &kb); ok {
+						t.Fatal("Search hit past last key")
+					}
+				})
+			}
+		}
+	}
+}
+
+func present(es []Entry, k []byte) bool {
+	for _, e := range es {
+		if bytes.Equal(e.Key, k) {
+			return true
+		}
+	}
+	return false
+}
+
+// TestLeafSplice drives random delete/insert sequences against a model
+// slice, verifying the full page decodes to the model after every
+// operation. The page is built from alternating corpus entries so the
+// withheld half inserts everywhere — group heads, group middles, before
+// the first key, after the last.
+func TestLeafSplice(t *testing.T) {
+	for _, l := range leafLayouts() {
+		for _, c := range corpora() {
+			cfg := testConfig(c.SuffixWidth)
+			t.Run(leafName(l)+"/"+c.Name, func(t *testing.T) {
+				var half, pool []Entry
+				for i, e := range c.Entries {
+					if i%2 == 1 {
+						half = append(half, e)
+					} else {
+						pool = append(pool, e)
+					}
+				}
+				page := make([]byte, cfg.PageSize)
+				n := l.Build(cfg, page, half)
+				if n < 2*cfg.GroupTarget {
+					t.Fatalf("only %d entries fit", n)
+				}
+				model := slices.Clone(half[:n])
+				// Only pool keys inside the page's key range stay
+				// splice-relevant; keys beyond the last resident key would
+				// belong to the next page in a real tree but are legal here.
+				maxKey := model[len(model)-1].Key
+				pool = slices.DeleteFunc(slices.Clone(pool), func(e Entry) bool {
+					return bytes.Compare(e.Key, maxKey) > 0
+				})
+				// Shuffled insert order: ascending consumption is a
+				// sequential-insert bias and reaches the below-first-key
+				// (group-head) path at most once, at op 0.
+				pr := rnd(17)
+				pr.Shuffle(len(pool), func(i, j int) { pool[i], pool[j] = pool[j], pool[i] })
+				var sc Scratch
+				// Slack so inserts don't spuriously fail on a brim-full page.
+				for i := 0; i < 6; i++ {
+					victim := model[len(model)/2]
+					if !l.Delete(cfg, page, &sc, victim.Key) {
+						t.Fatalf("slack delete failed for %x", victim.Key)
+					}
+					model = slices.DeleteFunc(model, func(e Entry) bool {
+						return bytes.Equal(e.Key, victim.Key)
+					})
+				}
+				verifyLeaf(t, cfg, l, page, model, -1)
+
+				r := rnd(42)
+				for op := 0; op < 400; op++ {
+					if r.IntN(2) == 0 && len(model) > 2*cfg.GroupTarget {
+						i := r.IntN(len(model))
+						k := model[i].Key
+						if !l.Delete(cfg, page, &sc, k) {
+							t.Fatalf("op %d: delete of resident key failed: %x", op, k)
+						}
+						model = slices.Delete(model, i, i+1)
+					} else if len(pool) > 0 {
+						e := pool[0]
+						pool = pool[1:]
+						if l.Insert(cfg, page, &sc, e) {
+							i, _ := slices.BinarySearchFunc(model, e, func(a, b Entry) int {
+								return bytes.Compare(a.Key, b.Key)
+							})
+							model = slices.Insert(model, i, e)
+						} else {
+							verifyLeaf(t, cfg, l, page, model, op) // failed insert must leave the page intact
+						}
+					}
+					verifyLeaf(t, cfg, l, page, model, op)
+				}
+			})
+		}
+	}
+}
+
+func verifyLeaf(t *testing.T, cfg *Config, l Leaf, page []byte, model []Entry, op int) {
+	t.Helper()
+	var got []Entry
+	var kb []byte
+	l.DecodeAll(cfg, page, &kb, func(k, v []byte) {
+		got = append(got, Entry{Key: bytes.Clone(k), Val: bytes.Clone(v)})
+	})
+	if len(got) != len(model) {
+		t.Fatalf("op %d: page has %d entries, model %d", op, len(got), len(model))
+	}
+	for i := range model {
+		if !bytes.Equal(got[i].Key, model[i].Key) {
+			t.Fatalf("op %d: entry %d key = %x, want %x", op, i, got[i].Key, model[i].Key)
+		}
+		if !bytes.Equal(got[i].Val, model[i].Val) {
+			t.Fatalf("op %d: entry %d (key %x) value mismatch: %d bytes, want %d",
+				op, i, model[i].Key, len(got[i].Val), len(model[i].Val))
+		}
+	}
+	if pageCount(page) != len(model) {
+		t.Fatalf("op %d: header count %d, model %d", op, pageCount(page), len(model))
+	}
+	auditLeaf(t, cfg, l, page, model, op)
+}
+
+// auditLeaf recomputes structural invariants from an independent walk:
+// group counts sum to the header count, groups pack contiguously from the
+// content start, the walked data end matches the DataEnd header, and
+// (segregated) the stored value-region base matches the model's total
+// value bytes.
+func auditLeaf(t *testing.T, cfg *Config, l Leaf, page []byte, model []Entry, op int) {
+	t.Helper()
+	nR := pageRestarts(page)
+	sum := 0
+	for j := 0; j < nR; j++ {
+		sum += restartCnt(cfg, page, j)
+	}
+	if sum != len(model) {
+		t.Fatalf("op %d: group counts sum to %d, model has %d", op, sum, len(model))
+	}
+	end := cfg.contentStart()
+	for j := 0; j < nR; j++ {
+		off := restartOff(cfg, page, j)
+		if off != end {
+			t.Fatalf("op %d: group %d starts at %d, walk expected %d", op, j, off, end)
+		}
+		cnt := restartCnt(cfg, page, j)
+		kl := int(le.Uint16(page[off+1:]))
+		switch l.(type) {
+		case LeafSegregated:
+			end = off + 5 + kl
+			for i := 1; i < cnt; i++ {
+				end += 7 + int(le.Uint16(page[end+3:]))
+			}
+		case LeafInterleaved:
+			end = off + 7 + kl + int(le.Uint32(page[off+3:]))
+			for i := 1; i < cnt; i++ {
+				end += 9 + int(le.Uint16(page[end+3:])) + int(le.Uint32(page[end+5:]))
+			}
+		}
+	}
+	if de := pageDataEnd(page); de != end {
+		t.Fatalf("op %d: DataEnd header %d, walked %d", op, de, end)
+	}
+	if _, ok := l.(LeafSegregated); ok {
+		total := 0
+		for _, e := range model {
+			total += len(e.Val)
+		}
+		want := segVregEnd(cfg, page) - total
+		if vbase(page) != want {
+			t.Fatalf("op %d: vbase header %d, model implies %d", op, vbase(page), want)
+		}
+	}
+}
+
+// TestLeafEmptyPageInsert pins the fresh-root path: the first insert into
+// a zeroed page initializes it, and a following insert lands beside it.
+func TestLeafEmptyPageInsert(t *testing.T) {
+	for _, l := range leafLayouts() {
+		cfg := testConfig(0)
+		t.Run(leafName(l), func(t *testing.T) {
+			page := make([]byte, cfg.PageSize)
+			var sc Scratch
+			if !l.Insert(cfg, page, &sc, Entry{Key: []byte("bb"), Val: []byte("v1")}) {
+				t.Fatal("first insert into empty page failed")
+			}
+			if !l.Insert(cfg, page, &sc, Entry{Key: []byte("aa"), Val: []byte("v0")}) {
+				t.Fatal("second insert (below first key) failed")
+			}
+			var kb []byte
+			var keys []string
+			l.DecodeAll(cfg, page, &kb, func(k, v []byte) { keys = append(keys, string(k)) })
+			if len(keys) != 2 || keys[0] != "aa" || keys[1] != "bb" {
+				t.Fatalf("page decodes to %v, want [aa bb]", keys)
+			}
+			if !l.Delete(cfg, page, &sc, []byte("zz")) == false {
+				t.Fatal("delete of absent key reported success")
+			}
+		})
+	}
+}
+
+// TestSuffixBoundsConservative: under random splice churn the maintained
+// per-page bounds always cover the exact bounds recomputed from the
+// resident set; a rebuild restores exactness. Bounds are byte-order
+// min/max over each suffix's bound region — raw bytes, never interpreted.
+func TestSuffixBoundsConservative(t *testing.T) {
+	c := hlcCorpus(3000)
+	for _, l := range leafLayouts() {
+		cfg := testConfig(c.SuffixWidth)
+		t.Run(leafName(l), func(t *testing.T) {
+			var half, pool []Entry
+			for i, e := range c.Entries {
+				if i%2 == 0 {
+					half = append(half, e)
+				} else {
+					pool = append(pool, e)
+				}
+			}
+			page := make([]byte, cfg.PageSize)
+			n := l.Build(cfg, page, half)
+			if n < 2*cfg.GroupTarget {
+				t.Fatalf("only %d entries fit", n)
+			}
+			resident := slices.Clone(half[:n])
+			checkExact(t, cfg, page, resident, "build")
+			maxKey := resident[len(resident)-1].Key
+			pool = slices.DeleteFunc(slices.Clone(pool), func(e Entry) bool {
+				return bytes.Compare(e.Key, maxKey) > 0
+			})
+			var sc Scratch
+			for i := 0; i < 6; i++ {
+				v := resident[len(resident)-1]
+				if !l.Delete(cfg, page, &sc, v.Key) {
+					t.Fatal("slack delete failed")
+				}
+				resident = resident[:len(resident)-1]
+			}
+			r := rnd(77)
+			inserts := 0
+			for op := 0; op < 300; op++ {
+				if r.IntN(2) == 0 && len(resident) > cfg.GroupTarget {
+					i := r.IntN(len(resident))
+					if !l.Delete(cfg, page, &sc, resident[i].Key) {
+						t.Fatalf("op %d: delete failed", op)
+					}
+					resident = slices.Delete(resident, i, i+1)
+					// Deletes never narrow: the bounds stay as-is.
+				} else if len(pool) > 0 {
+					e := pool[0]
+					pool = pool[1:]
+					if l.Insert(cfg, page, &sc, e) {
+						resident = append(resident, e)
+						inserts++
+					}
+				}
+				mn, mx := SuffixBounds(cfg, page)
+				emn, emx := exactBounds(cfg, resident)
+				if lessBytes(emn[:], mn[:]) || lessBytes(mx[:], emx[:]) {
+					t.Fatalf("op %d: bounds [%x,%x] fail to cover exact [%x,%x]",
+						op, mn, mx, emn, emx)
+				}
+			}
+			if inserts < 25 {
+				t.Fatalf("insert path under-exercised: %d inserts", inserts)
+			}
+			// Rebuild restores exactness (the copy-on-write rewrite path).
+			sorted := slices.Clone(resident)
+			slices.SortFunc(sorted, func(a, b Entry) int { return bytes.Compare(a.Key, b.Key) })
+			page2 := make([]byte, cfg.PageSize)
+			if m := l.Build(cfg, page2, sorted); m != len(sorted) {
+				t.Fatalf("rebuild lost entries: %d of %d", m, len(sorted))
+			}
+			checkExact(t, cfg, page2, sorted, "rebuild")
+		})
+	}
+}
+
+func exactBounds(cfg *Config, es []Entry) (mn, mx [boundLen]byte) {
+	for i := range mn {
+		mn[i] = 0xff
+	}
+	var reg [boundLen]byte
+	for _, e := range es {
+		if boundRegion(cfg, e.Key, &reg) {
+			if lessBytes(reg[:], mn[:]) {
+				mn = reg
+			}
+			if lessBytes(mx[:], reg[:]) {
+				mx = reg
+			}
+		}
+	}
+	return mn, mx
+}
+
+func checkExact(t *testing.T, cfg *Config, page []byte, es []Entry, stage string) {
+	t.Helper()
+	mn, mx := SuffixBounds(cfg, page)
+	emn, emx := exactBounds(cfg, es)
+	if mn != emn || mx != emx {
+		t.Fatalf("%s: bounds [%x,%x] differ from exact [%x,%x]", stage, mn, mx, emn, emx)
+	}
+}
+
+// TestLeafGoldenEncoding pins the wire forms field by field on a tiny
+// deterministic page: flags byte, field widths, and field order per the
+// file-format spec's entry tables.
+func TestLeafGoldenEncoding(t *testing.T) {
+	es := []Entry{
+		{Key: []byte("apple"), Val: []byte("V1")},
+		{Key: []byte("apricot"), Val: []byte("V02")},
+		{Key: []byte("banana"), Val: []byte("V003")},
+	}
+	cfg := &Config{PageSize: 4096, GroupTarget: 2, Checksums: true}
+
+	t.Run("interleaved", func(t *testing.T) {
+		l := LeafInterleaved{}
+		page := make([]byte, cfg.PageSize)
+		if n := l.Build(cfg, page, es); n != 3 {
+			t.Fatalf("built %d entries, want 3", n)
+		}
+		if page[0] != PageLeafInterleaved {
+			t.Fatalf("type byte %#x", page[0])
+		}
+		off := cfg.contentStart()
+		// Restart: [1][KL=5][VL=2]["apple"]["V1"]
+		if page[off] != 1 || le.Uint16(page[off+1:]) != 5 || le.Uint32(page[off+3:]) != 2 {
+			t.Fatalf("restart header wrong: % x", page[off:off+7])
+		}
+		if string(page[off+7:off+12]) != "apple" || string(page[off+12:off+14]) != "V1" {
+			t.Fatalf("restart bytes wrong: % x", page[off:off+14])
+		}
+		// Delta: shared("ap")=2 uns="ricot" [0][S=2][U=5][VL=3]["ricot"]["V02"]
+		d := off + 14
+		if page[d] != 0 || le.Uint16(page[d+1:]) != 2 || le.Uint16(page[d+3:]) != 5 || le.Uint32(page[d+5:]) != 3 {
+			t.Fatalf("delta header wrong: % x", page[d:d+9])
+		}
+		if string(page[d+9:d+14]) != "ricot" || string(page[d+14:d+17]) != "V02" {
+			t.Fatalf("delta bytes wrong: % x", page[d:d+17])
+		}
+		// Third entry opens group 2 as a restart.
+		if pageRestarts(page) != 2 {
+			t.Fatalf("restarts = %d, want 2", pageRestarts(page))
+		}
+	})
+
+	t.Run("segregated", func(t *testing.T) {
+		l := LeafSegregated{}
+		page := make([]byte, cfg.PageSize)
+		if n := l.Build(cfg, page, es); n != 3 {
+			t.Fatalf("built %d entries, want 3", n)
+		}
+		if page[0] != PageLeafSegregated {
+			t.Fatalf("type byte %#x", page[0])
+		}
+		off := cfg.contentStart()
+		vb := vbase(page)
+		// Values pack in entry order ending at the restart-table base.
+		if got := string(page[vb : vb+9]); got != "V1V02V003" {
+			t.Fatalf("value region = %q", got)
+		}
+		if segVregEnd(cfg, page) != vb+9 {
+			t.Fatalf("value region end %d, vbase %d + 9 bytes", segVregEnd(cfg, page), vb)
+		}
+		// Restart: [1][KL=5][VOff][key]
+		if page[off] != 1 || le.Uint16(page[off+1:]) != 5 {
+			t.Fatalf("restart header wrong: % x", page[off:off+5])
+		}
+		if int(le.Uint16(page[off+3:])) != vb {
+			t.Fatalf("restart VOff %d, want vbase %d", le.Uint16(page[off+3:]), vb)
+		}
+		if string(page[off+5:off+10]) != "apple" {
+			t.Fatalf("restart key wrong")
+		}
+		// Delta: [0][S=2][U=5][VOff=vb+2]["ricot"]
+		d := off + 10
+		if page[d] != 0 || le.Uint16(page[d+1:]) != 2 || le.Uint16(page[d+3:]) != 5 {
+			t.Fatalf("delta header wrong: % x", page[d:d+7])
+		}
+		if int(le.Uint16(page[d+5:])) != vb+2 {
+			t.Fatalf("delta VOff %d, want %d", le.Uint16(page[d+5:]), vb+2)
+		}
+	})
+}
+
+// FuzzLeafSplice drives both layouts through an op stream decoded from the
+// fuzz input against a model map, checking Search and full decode after
+// every mutation.
+func FuzzLeafSplice(f *testing.F) {
+	f.Add([]byte{0x01, 0x42, 0x03, 0x80, 0x11, 0x22})
+	f.Add([]byte{0xff, 0x00, 0xaa, 0x55, 0x10, 0x20, 0x30, 0x40, 0x50})
+	f.Fuzz(func(t *testing.T, data []byte) {
+		for _, l := range leafLayouts() {
+			cfg := testConfig(0)
+			page := make([]byte, cfg.PageSize)
+			var sc Scratch
+			model := map[string][]byte{}
+			for i := 0; i+2 < len(data); i += 3 {
+				op, a, b := data[i], data[i+1], data[i+2]
+				key := []byte{a & 0x3f, b}
+				switch {
+				case op&1 == 0:
+					val := bytes.Repeat([]byte{b}, int(a%29))
+					if _, dup := model[string(key)]; dup {
+						continue
+					}
+					if l.Insert(cfg, page, &sc, Entry{Key: key, Val: val}) {
+						model[string(key)] = val
+					}
+				default:
+					ok := l.Delete(cfg, page, &sc, key)
+					_, had := model[string(key)]
+					if ok != had {
+						t.Fatalf("%s: delete(%x) = %v, model had %v", leafName(l), key, ok, had)
+					}
+					delete(model, string(key))
+				}
+			}
+			var kb []byte
+			seen := 0
+			var prev []byte
+			l.DecodeAll(cfg, page, &kb, func(k, v []byte) {
+				if prev != nil && bytes.Compare(prev, k) >= 0 {
+					t.Fatalf("%s: decode order violation", leafName(l))
+				}
+				want, ok := model[string(k)]
+				if !ok || !bytes.Equal(want, v) {
+					t.Fatalf("%s: decoded entry %x not in model or wrong value", leafName(l), k)
+				}
+				prev = bytes.Clone(k)
+				seen++
+			})
+			if seen != len(model) {
+				t.Fatalf("%s: decoded %d entries, model has %d", leafName(l), seen, len(model))
+			}
+			for k, v := range model {
+				got, ok := l.Search(cfg, page, []byte(k), &kb)
+				if !ok || !bytes.Equal(got, v) {
+					t.Fatalf("%s: search(%x) missed or wrong", leafName(l), k)
+				}
+			}
+		}
+	})
+}

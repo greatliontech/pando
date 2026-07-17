@@ -188,6 +188,9 @@ suffix reachable through it — the bound region being the suffix's leading
 `min(W, 8)` bytes for declared width `W`, each bound stored left-aligned
 and zero-padded to 8 bytes — maintained conservatively: widened on
 mutation, never narrowed in place, recomputed exactly on page rebuild.
+A key shorter than `W` carries no suffix and contributes no region; a
+page whose reachable entries contribute no regions stores the empty
+interval — minimum all-`0xFF`, maximum all-`0x00`.
 
 > The aggregation is structural: the engine compares raw suffix bytes and
 > never interprets them (key neutrality). Under the intended consumer

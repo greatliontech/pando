@@ -28,6 +28,10 @@ be pulled in; a bare number names a chunk of the active plan
   cannot present as a valid entry; page packages stay pure over one page's
   bytes with extent access injected by the tree tier. *Lands: 2 — the
   cursor choke point redeferred there.*
+- **[page-read-validation](page-read-validation.md)** — the read-side
+  rejection duties of the page frame: type-byte rejection, digest
+  verification on first access, structural corruption bounds at the
+  pager/file boundary. *Lands: 3.*
 - **[map-write-windows](map-write-windows.md)** — fresh-region builders
   (bulk load, large overflow runs, compaction relocation) may write
   through an mprotect window instead of the slab; four mandatory soundness
