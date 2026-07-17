@@ -11,6 +11,20 @@ internal/pager, and internal/file. What remains parked here is the
 operation-set sketch — design input, not contract; signatures live in
 code once written — and the open items.
 
+**Settled (user decision): consumer-defined interfaces at both tree
+seams.** The tree declares what it consumes — `PageReader`/`PageWriter`
+(pager-facing, as sketched) and also `Leaf`/`Branch` (node-facing);
+node's own interface declarations are deleted when the tree's are born,
+so the contract has one owner shaped by real call sites. Data
+vocabulary stays below both consumers (in node, the import-free base,
+or a minimal shared package once the pager's `PageID` need decides it) —
+implicit satisfaction moves interfaces freely but parameter types
+travel with them, and moving the types up would force node/pager to
+import tree. Conformance pins at the wiring layer
+(`var _ tree.Leaf = node.LeafSegregated{}` in the root package). The
+`PageID` home lands with the pager; the interface move is the tree
+chunk's opening step.
+
 **Open at design time**: the cursor position POD's shape across
 layouts; whether epochs/snapshots stay in pager or split into an mvcc
 seam; registry placement (see consumer-tree-mapping); generics at the

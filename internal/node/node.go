@@ -27,7 +27,7 @@ const (
 	// per-class meanings:
 	//
 	//	[0]     Type     u8
-	//	[1]     Flags    u8
+	//	[1]     Flags    u8   (0x05 pages: bit 0 = buffer fence present)
 	//	[2:4]   Count    u16
 	//	[4:6]   leaves: Restarts u16 | branches: PrefixLen u16
 	//	[6:8]   DataEnd  u16
@@ -55,6 +55,7 @@ type Config struct {
 	GroupTarget int  // restart-group size target; on-disk counts make it freely tunable
 	SuffixWidth int  // declared version-suffix width W; 0 = no suffix
 	Checksums   bool // page digests enabled: the last 8 page bytes are reserved
+	BufferFence bool // buffered branches carry the key-prefix fence band
 }
 
 // Validate reports the first violated constraint on c.

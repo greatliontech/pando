@@ -25,6 +25,12 @@ func segbHeapBase(c *Config, n int) int { return branchStart(c) + 2*(n+1) }
 // valid for the final set). Suffix bounds, when declared, reset to the
 // empty interval — the tree tier sets them from child bounds.
 func (l BranchSegregated) Build(c *Config, page []byte, ps []Sep, p0 PageID) int {
+	return segbBuildInto(c, page, ps, p0, l.Type())
+}
+
+// segbBuildInto is the segregated build body, shared with the buffered
+// variant (same bit layout, different type byte).
+func segbBuildInto(c *Config, page []byte, ps []Sep, p0 PageID, typ byte) int {
 	clear(page[:c.PageSize])
 	if c.SuffixWidth > 0 {
 		resetSuffixBounds(page)
@@ -71,7 +77,7 @@ func (l BranchSegregated) Build(c *Config, page []byte, ps []Sep, p0 PageID) int
 		le.PutUint64(page[ptrBase+8*i:], uint64(s.Ptr))
 	}
 	le.PutUint16(page[bs+2*fit:], uint16(ho)) // sentinel offset
-	putBranchHeader(c, page, l.Type(), fit, dirEnd+ho, p, p0)
+	putBranchHeader(c, page, typ, fit, dirEnd+ho, p, p0)
 	return fit
 }
 
@@ -138,6 +144,12 @@ func (l BranchSegregated) InsertSep(c *Config, page []byte, s Sep) bool {
 	if pageType(page) != l.Type() {
 		return false // never Built, or another layout's page
 	}
+	return segbInsertSepBody(c, page, s)
+}
+
+// segbInsertSepBody is the splice body, shared with the buffered variant
+// (which adds its own preconditions before delegating).
+func segbInsertSepBody(c *Config, page []byte, s Sep) bool {
 	ce := c.contentEnd()
 	bs := branchStart(c)
 	n := pageCount(page)
@@ -154,7 +166,7 @@ func (l BranchSegregated) InsertSep(c *Config, page []byte, s Sep) bool {
 	if hb+2+heapEnd+sl > ptrBase-8 {
 		return false
 	}
-	i, exact := l.findIdx(c, page, t)
+	i, exact := (BranchSegregated{}).findIdx(c, page, t)
 	if exact {
 		return false
 	}
@@ -184,6 +196,11 @@ func (l BranchSegregated) DeleteSep(c *Config, page []byte, key []byte) bool {
 	if pageType(page) != l.Type() {
 		return false
 	}
+	return segbDeleteSepBody(c, page, key)
+}
+
+// segbDeleteSepBody is the delete body, shared with the buffered variant.
+func segbDeleteSepBody(c *Config, page []byte, key []byte) bool {
 	ce := c.contentEnd()
 	bs := branchStart(c)
 	n := pageCount(page)
@@ -192,7 +209,7 @@ func (l BranchSegregated) DeleteSep(c *Config, page []byte, key []byte) bool {
 		return false
 	}
 	t := key[p:]
-	i, exact := l.findIdx(c, page, t)
+	i, exact := (BranchSegregated{}).findIdx(c, page, t)
 	if !exact {
 		return false
 	}

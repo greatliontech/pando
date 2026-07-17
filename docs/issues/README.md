@@ -28,6 +28,11 @@ be pulled in; a bare number names a chunk of the active plan
   cannot present as a valid entry; page packages stay pure over one page's
   bytes with extent access injected by the tree tier. *Lands: 2 — the
   cursor choke point redeferred there.*
+- **[format-spec-debt](format-spec-debt.md)** — wire encodings the
+  build discovered that the file-format spec does not yet pin: the
+  node-page header section, the flags-byte vocabulary, and the buffer
+  sidecar's linkage encoding (amend before implementing). *Lands:
+  before chunk 2 closes; sidecar linkage before its sub-chunk.*
 - **[page-read-validation](page-read-validation.md)** — the read-side
   rejection duties of the page frame: type-byte rejection, digest
   verification on first access, structural corruption bounds at the
