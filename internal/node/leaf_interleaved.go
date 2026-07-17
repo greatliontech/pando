@@ -301,7 +301,7 @@ func (l LeafInterleaved) Search(c *Config, page []byte, key []byte, kb *[]byte, 
 				ve := getValExt(page[vpos:])
 				return nil, &ve, true
 			}
-			return page[vpos:vpos+dvl], nil, true
+			return page[vpos : vpos+dvl], nil, true
 		}
 		if cc > 0 {
 			*kb = buf

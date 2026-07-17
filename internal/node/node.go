@@ -200,12 +200,12 @@ func DeriveInlineT(c *Config) int {
 	return t
 }
 
-// Leaf is the leaf half of the node algebra: the page-granular operations
-// the tree tier requires of any leaf layout. It grows with the algebra;
-// every operation works on one page's bytes and nothing else. tc resolves
-// comparisons that tie through an overflow key's resident bytes; nil is
-// legal only for trees that never store overflow keys.
-type Leaf interface {
+// leaf is the package-internal twin of the tree tier's Leaf interface —
+// the contract's one owner is its consumer (package tree); this
+// unexported set exists only so the package's helpers and tests can
+// range over the layouts. Method docs live with the concrete layouts
+// and the tree-side declaration.
+type leaf interface {
 	// Type is the layout's page type byte.
 	Type() byte
 	// Build encodes as many of es as fit into page and returns how many
@@ -270,6 +270,7 @@ type Scratch struct {
 	blob  []byte  // rebuild: flattened key/value bytes
 	spans []span  // rebuild: blob offsets per entry
 	ents  []Entry // rebuild: entry views over blob
+	seps  []Sep   // branch rebuild: separator views over blob
 	page  []byte  // rebuild: staging page
 	arena []byte  // spill merge: flattened message bytes
 	msgs  []Msg   // spill merge: message views over arena
@@ -277,6 +278,7 @@ type Scratch struct {
 
 type span struct {
 	ko, kl, vo, vl int
+	ptr            PageID // branch decode: the separator's child
 	ke             KeyExtentRef
 	ve             ExtentRef
 	hasKE, hasVE   bool
@@ -297,12 +299,13 @@ func groupCap(c *Config) int {
 	return min(255, 4*c.GroupTarget)
 }
 
-// rebuildWithInsert re-encodes the whole page with e added, staged so a
-// failure leaves the page untouched. This is the escape for the group-cap
-// and every overflow-adjacent insert: Build re-groups at the target,
-// keeps overflow singletons, and recomputes suffix bounds exactly.
-// Returns false when the page's entries plus e no longer fit.
-func rebuildWithInsert(c *Config, l Leaf, page []byte, sc *Scratch, e Entry, tc TailCompare) bool {
+// MergedEntries decodes page's entries into Scratch-backed storage,
+// merging e (when non-nil) into sorted position, and returns the entry
+// views. The views and their backing are valid until the next operation
+// that uses sc; e.Key must be full-length and absent from the page. This
+// is the decode half of every rebuild and split: the caller re-encodes
+// the result through Build.
+func MergedEntries(c *Config, l leaf, page []byte, sc *Scratch, e *Entry, tc TailCompare) []Entry {
 	sc.blob = sc.blob[:0]
 	sc.spans = sc.spans[:0]
 	l.DecodeAll(c, page, &sc.prev, func(k, v []byte, ke *KeyExtentRef, ve *ExtentRef) {
@@ -320,7 +323,7 @@ func rebuildWithInsert(c *Config, l Leaf, page []byte, sc *Scratch, e Entry, tc 
 		sc.spans = append(sc.spans, sp)
 	})
 	sc.ents = sc.ents[:0]
-	inserted := false
+	inserted := e == nil
 	for i := range sc.spans {
 		sp := &sc.spans[i]
 		k := sc.blob[sp.ko : sp.ko+sp.kl]
@@ -332,7 +335,7 @@ func rebuildWithInsert(c *Config, l Leaf, page []byte, sc *Scratch, e Entry, tc 
 				cmp = bytes.Compare(k, e.Key)
 			}
 			if cmp > 0 {
-				sc.ents = append(sc.ents, e)
+				sc.ents = append(sc.ents, *e)
 				inserted = true
 			}
 		}
@@ -346,28 +349,99 @@ func rebuildWithInsert(c *Config, l Leaf, page []byte, sc *Scratch, e Entry, tc 
 		sc.ents = append(sc.ents, d)
 	}
 	if !inserted {
-		sc.ents = append(sc.ents, e)
+		sc.ents = append(sc.ents, *e)
 	}
+	return sc.ents
+}
+
+// MergedSeps is MergedEntries for branch pages: page's separators with s
+// (when non-nil) merged into sorted position, Scratch-backed. The
+// below-first-separator pointer is the layout's Ptr0, unaffected here.
+func MergedSeps(c *Config, b branch, page []byte, sc *Scratch, s *Sep, tc TailCompare) []Sep {
+	sc.blob = sc.blob[:0]
+	sc.spans = sc.spans[:0]
+	b.DecodeAll(c, page, &sc.prev, func(d Sep) {
+		ko := len(sc.blob)
+		sc.blob = append(sc.blob, d.Key...)
+		sp := span{ko: ko, kl: len(d.Key), ptr: d.Ptr}
+		if d.KeyExt != nil {
+			sp.ke, sp.hasKE = *d.KeyExt, true
+		}
+		sc.spans = append(sc.spans, sp)
+	})
+	sc.seps = sc.seps[:0]
+	inserted := s == nil
+	for i := range sc.spans {
+		sp := &sc.spans[i]
+		k := sc.blob[sp.ko : sp.ko+sp.kl]
+		if !inserted {
+			var cmp int
+			if sp.hasKE {
+				cmp = cmpOvf(k, sp.ke, s.Key, tc)
+			} else {
+				cmp = bytes.Compare(k, s.Key)
+			}
+			if cmp > 0 {
+				sc.seps = append(sc.seps, *s)
+				inserted = true
+			}
+		}
+		d := Sep{Key: k, Ptr: sp.ptr}
+		if sp.hasKE {
+			d.KeyExt = &sp.ke
+		}
+		sc.seps = append(sc.seps, d)
+	}
+	if !inserted {
+		sc.seps = append(sc.seps, *s)
+	}
+	return sc.seps
+}
+
+// StagingPage returns sc's page-sized staging buffer — rebuilds encode
+// into it and copy over the source page only on success, so a failed
+// re-encode leaves the source untouched.
+func StagingPage(c *Config, sc *Scratch) []byte {
 	if cap(sc.page) < c.PageSize {
 		sc.page = make([]byte, c.PageSize)
 	}
 	sc.page = sc.page[:c.PageSize]
-	if l.Build(c, sc.page, sc.ents) != len(sc.ents) {
+	return sc.page
+}
+
+// rebuildWithInsert re-encodes the whole page with e added, staged so a
+// failure leaves the page untouched. This is the escape for the group-cap
+// and every overflow-adjacent insert: Build re-groups at the target,
+// keeps overflow singletons, and recomputes suffix bounds exactly.
+// Returns false when the page's entries plus e no longer fit.
+func rebuildWithInsert(c *Config, l leaf, page []byte, sc *Scratch, e Entry, tc TailCompare) bool {
+	ents := MergedEntries(c, l, page, sc, &e, tc)
+	stage := StagingPage(c, sc)
+	if l.Build(c, stage, ents) != len(ents) {
 		return false
 	}
-	copy(page[:c.PageSize], sc.page)
+	copy(page[:c.PageSize], stage)
 	return true
 }
+
+// TypeOf is page p's type byte — the dispatch discriminator. The tree
+// tier rejects a page whose type byte is not the one its descent
+// expects; rejection before decode is the reader half of the page-type
+// contract.
+func TypeOf(p []byte) byte { return p[0] }
+
+// Count is page p's entry count (leaf) or separator count (branch).
+func Count(p []byte) int { return int(le.Uint16(p[2:])) }
 
 // Header accessors. DataEnd names the byte where the last group ends;
 // groups pack contiguously in table order from contentStart.
 
-func pageType(p []byte) byte     { return p[0] }
-func pageCount(p []byte) int     { return int(le.Uint16(p[2:])) }
-func pageRestarts(p []byte) int  { return int(le.Uint16(p[4:])) }
-func pageDataEnd(p []byte) int   { return int(le.Uint16(p[6:])) }
-func vbase(p []byte) int         { return int(le.Uint16(p[8:])) }
-func putVBase(p []byte, v int)   { le.PutUint16(p[8:], uint16(v)) }
+func pageType(p []byte) byte       { return p[0] }
+func pageCount(p []byte) int       { return int(le.Uint16(p[2:])) }
+func pageRestarts(p []byte) int    { return int(le.Uint16(p[4:])) }
+func pageDataEnd(p []byte) int     { return int(le.Uint16(p[6:])) }
+func vbase(p []byte) int           { return int(le.Uint16(p[8:])) }
+func putVBase(p []byte, v int)     { le.PutUint16(p[8:], uint16(v)) }
 func putPageType(p []byte, t byte) { p[0] = t }
 
 func putHeader(p []byte, count, restarts, dataEnd int) {

@@ -1,6 +1,9 @@
 package node
 
-import "bytes"
+import (
+	"bytes"
+	"fmt"
+)
 
 // BranchSegregated is the segregated branch layout — the leaf segregation
 // lesson transferred: the separators' shared prefix stored once at the
@@ -174,10 +177,17 @@ func (l BranchSegregated) findIdx(c *Config, page []byte, t []byte, tc TailCompa
 
 // Descend returns the child covering key.
 func (l BranchSegregated) Descend(c *Config, page []byte, key []byte, tc TailCompare) PageID {
+	_, child := l.DescendIdx(c, page, key, tc)
+	return child
+}
+
+// DescendIdx is Descend returning also the separator index whose pointer
+// was taken; -1 names the below-first-separator child.
+func (l BranchSegregated) DescendIdx(c *Config, page []byte, key []byte, tc TailCompare) (int, PageID) {
 	ce := c.contentEnd()
 	n := pageCount(page)
 	if n == 0 {
-		return ptr0(c, page)
+		return -1, ptr0(c, page)
 	}
 	p := pagePrefix(page)
 	t := key
@@ -185,9 +195,9 @@ func (l BranchSegregated) Descend(c *Config, page []byte, key []byte, tc TailCom
 		prefix := page[ce-p : ce]
 		switch gatePrefix(key, prefix) {
 		case -1:
-			return ptr0(c, page)
+			return -1, ptr0(c, page)
 		case 1:
-			return PageID(le.Uint64(page[ce-p-8:]))
+			return n - 1, PageID(le.Uint64(page[ce-p-8:]))
 		}
 		t = key[p:]
 	}
@@ -196,9 +206,64 @@ func (l BranchSegregated) Descend(c *Config, page []byte, key []byte, tc TailCom
 		i--
 	}
 	if i < 0 {
-		return ptr0(c, page)
+		return -1, ptr0(c, page)
 	}
-	return PageID(le.Uint64(page[ce-p-8*(n-i):]))
+	return i, PageID(le.Uint64(page[ce-p-8*(n-i):]))
+}
+
+// Ptr0 is the below-first-separator child pointer.
+func (l BranchSegregated) Ptr0(c *Config, page []byte) PageID { return ptr0(c, page) }
+
+// SetChild overwrites separator idx's child pointer in place; idx -1
+// names the below-first-separator pointer. Legal only on a writable
+// (open-batch) page — an in-place write to a committed page would
+// violate the copy-on-write invariant. A foreign page or an
+// out-of-range idx is a caller bug and panics: a silent misdirected
+// 8-byte write would corrupt the page.
+func (l BranchSegregated) SetChild(c *Config, page []byte, idx int, child PageID) {
+	if pageType(page) != l.Type() || idx >= pageCount(page) {
+		panic(fmt.Sprintf("node: SetChild on type %#x page, idx %d of %d", pageType(page), idx, pageCount(page)))
+	}
+	if idx < 0 {
+		putPtr0(c, page, child)
+		return
+	}
+	ce := c.contentEnd()
+	n := pageCount(page)
+	p := pagePrefix(page)
+	le.PutUint64(page[ce-p-8*(n-idx):], uint64(child))
+}
+
+// DecodeAll walks every separator in order. Keys are assembled into kb
+// (page prefix plus heap suffix), valid only until the next call, as is
+// the per-call reference storage; overflow separators surface their
+// resident bytes — absolute key bytes from 0 to T.
+func (l BranchSegregated) DecodeAll(c *Config, page []byte, kb *[]byte, sink func(s Sep)) {
+	ce := c.contentEnd()
+	n := pageCount(page)
+	p := pagePrefix(page)
+	hb := segbHeapBase(c, n)
+	prefix := page[ce-p : ce]
+	var ke KeyExtentRef
+	for i := 0; i < n; i++ {
+		off, ovf := segbSlot(c, page, i)
+		end, _ := segbSlot(c, page, i+1)
+		span := page[hb+off : hb+end]
+		s := Sep{Ptr: PageID(le.Uint64(page[ce-p-8*(n-i):]))}
+		if ovf {
+			ke = getKeyExt(span[len(span)-keyExtSize:])
+			s.KeyExt = &ke
+			span = span[:len(span)-keyExtSize]
+		}
+		if p > 0 {
+			*kb = append((*kb)[:0], prefix...)
+			*kb = append(*kb, span...)
+			s.Key = *kb
+		} else {
+			s.Key = span
+		}
+		sink(s)
+	}
 }
 
 // InsertSep splices s in; false when it does not fit or s.Key falls

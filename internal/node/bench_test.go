@@ -28,7 +28,7 @@ type benchFixture struct {
 	miss [][]byte
 }
 
-func benchBuild(l Leaf, c Corpus) benchFixture {
+func benchBuild(l leaf, c Corpus) benchFixture {
 	cfg := benchConfig(c.SuffixWidth)
 	page := make([]byte, cfg.PageSize)
 	n := l.Build(cfg, page, c.Entries)
@@ -47,7 +47,7 @@ func benchBuild(l Leaf, c Corpus) benchFixture {
 	return f
 }
 
-func benchForAll(b *testing.B, fn func(b *testing.B, l Leaf, f benchFixture)) {
+func benchForAll(b *testing.B, fn func(b *testing.B, l leaf, f benchFixture)) {
 	for _, c := range []Corpus{dnsCorpus(3000), hlcCorpus(3000), randomCorpus(3000)} {
 		for _, l := range leafLayouts() {
 			f := benchBuild(l, c)
@@ -57,7 +57,7 @@ func benchForAll(b *testing.B, fn func(b *testing.B, l Leaf, f benchFixture)) {
 }
 
 func BenchmarkSearchHit(b *testing.B) {
-	benchForAll(b, func(b *testing.B, l Leaf, f benchFixture) {
+	benchForAll(b, func(b *testing.B, l leaf, f benchFixture) {
 		var kb []byte
 		for i := 0; b.Loop(); i++ {
 			v, _, ok := l.Search(f.cfg, f.page, f.keys[i%len(f.keys)], &kb, nil)
@@ -70,7 +70,7 @@ func BenchmarkSearchHit(b *testing.B) {
 }
 
 func BenchmarkSearchMiss(b *testing.B) {
-	benchForAll(b, func(b *testing.B, l Leaf, f benchFixture) {
+	benchForAll(b, func(b *testing.B, l leaf, f benchFixture) {
 		var kb []byte
 		for i := 0; b.Loop(); i++ {
 			if _, _, ok := l.Search(f.cfg, f.page, f.miss[i%len(f.miss)], &kb, nil); ok {
@@ -81,7 +81,7 @@ func BenchmarkSearchMiss(b *testing.B) {
 }
 
 func BenchmarkDecodeKeys(b *testing.B) {
-	benchForAll(b, func(b *testing.B, l Leaf, f benchFixture) {
+	benchForAll(b, func(b *testing.B, l leaf, f benchFixture) {
 		var kb []byte
 		for b.Loop() {
 			l.DecodeAll(f.cfg, f.page, &kb, func(k, v []byte, ke *KeyExtentRef, ve *ExtentRef) {
@@ -92,7 +92,7 @@ func BenchmarkDecodeKeys(b *testing.B) {
 }
 
 func BenchmarkScan(b *testing.B) {
-	benchForAll(b, func(b *testing.B, l Leaf, f benchFixture) {
+	benchForAll(b, func(b *testing.B, l leaf, f benchFixture) {
 		var kb []byte
 		for b.Loop() {
 			l.DecodeAll(f.cfg, f.page, &kb, func(k, v []byte, ke *KeyExtentRef, ve *ExtentRef) {
@@ -204,7 +204,7 @@ func BenchmarkBufferAppendDrain(b *testing.B) {
 // implementation:
 //
 //	direct        concrete method call
-//	iface         through the Leaf interface, target hidden from
+//	iface         through the leaf interface, target hidden from
 //	              devirtualization behind a package var
 //	generic       constraint-as-interface, concrete instantiation,
 //	              natural inlining
@@ -248,7 +248,7 @@ func BenchmarkDispatch(b *testing.B) {
 
 // hiddenLeaf defeats interface devirtualization: assigned through a
 // slice the compiler cannot see through.
-var hiddenLeaf Leaf
+var hiddenLeaf leaf
 
 func init() {
 	for _, l := range leafLayouts() {
@@ -258,11 +258,11 @@ func init() {
 	}
 }
 
-func searchGeneric[L Leaf](l L, cfg *Config, page, key []byte, kb *[]byte) ([]byte, *ExtentRef, bool) {
+func searchGeneric[L leaf](l L, cfg *Config, page, key []byte, kb *[]byte) ([]byte, *ExtentRef, bool) {
 	return l.Search(cfg, page, key, kb, nil)
 }
 
 //go:noinline
-func searchGenericDeep[L Leaf](l L, cfg *Config, page, key []byte, kb *[]byte) ([]byte, *ExtentRef, bool) {
+func searchGenericDeep[L leaf](l L, cfg *Config, page, key []byte, kb *[]byte) ([]byte, *ExtentRef, bool) {
 	return l.Search(cfg, page, key, kb, nil)
 }

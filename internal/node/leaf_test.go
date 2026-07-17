@@ -175,7 +175,7 @@ func TestLeafSplice(t *testing.T) {
 	}
 }
 
-func verifyLeaf(t *testing.T, cfg *Config, l Leaf, page []byte, model []Entry, op int) {
+func verifyLeaf(t *testing.T, cfg *Config, l leaf, page []byte, model []Entry, op int) {
 	t.Helper()
 	var got []Entry
 	var kb []byte
@@ -205,7 +205,7 @@ func verifyLeaf(t *testing.T, cfg *Config, l Leaf, page []byte, model []Entry, o
 // content start, the walked data end matches the DataEnd header, and
 // (segregated) the stored value-region base matches the model's total
 // value bytes.
-func auditLeaf(t *testing.T, cfg *Config, l Leaf, page []byte, model []Entry, op int) {
+func auditLeaf(t *testing.T, cfg *Config, l leaf, page []byte, model []Entry, op int) {
 	t.Helper()
 	nR := pageRestarts(page)
 	sum := 0

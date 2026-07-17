@@ -51,11 +51,11 @@ func sepCorpora() []sepCorpus {
 	return out
 }
 
-func branchLayouts() []Branch {
-	return []Branch{BranchPlain{}, BranchSegregated{}}
+func branchLayouts() []branch {
+	return []branch{BranchPlain{}, BranchSegregated{}}
 }
 
-func branchName(b Branch) string {
+func branchName(b branch) string {
 	switch b.(type) {
 	case BranchPlain:
 		return "plain"
@@ -204,7 +204,7 @@ func TestBranchSplice(t *testing.T) {
 	}
 }
 
-func verifyBranch(t *testing.T, cfg *Config, b Branch, page []byte, model []Sep, p0 PageID, probes [][]byte, op int) {
+func verifyBranch(t *testing.T, cfg *Config, b branch, page []byte, model []Sep, p0 PageID, probes [][]byte, op int) {
 	t.Helper()
 	if pageCount(page) != len(model) {
 		t.Fatalf("op %d: page count %d, model %d", op, pageCount(page), len(model))
@@ -227,7 +227,7 @@ func verifyBranch(t *testing.T, cfg *Config, b Branch, page []byte, model []Sep,
 // auditBranch recomputes structural invariants from independent walks —
 // DataEnd and region bookkeeping must be read by something or mutations
 // to them are vacuously green.
-func auditBranch(t *testing.T, cfg *Config, b Branch, page []byte, want int, op int) {
+func auditBranch(t *testing.T, cfg *Config, b branch, page []byte, want int, op int) {
 	t.Helper()
 	bs := branchStart(cfg)
 	ce := cfg.contentEnd()

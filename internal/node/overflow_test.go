@@ -49,7 +49,7 @@ func ovfFixture(c *Config, store extStore) []Entry {
 
 // auditSingletons: every overflow entry decodes as a restart of a group
 // of one with resident length T, and no delta ever follows one.
-func auditSingletons(t *testing.T, cfg *Config, l Leaf, page []byte) {
+func auditSingletons(t *testing.T, cfg *Config, l leaf, page []byte) {
 	t.Helper()
 	nR := pageRestarts(page)
 	for j := 0; j < nR; j++ {
@@ -426,7 +426,6 @@ func TestBranchOverflowMarkers(t *testing.T) {
 	}
 }
 
-
 // TestDeleteReturnsFreedRefs: deleting extent-bearing entries surfaces
 // their references — a caller that drops them leaks extents, so the
 // signature forces the routing decision.
@@ -506,7 +505,7 @@ func TestSegBranchPrefixPastThreshold(t *testing.T) {
 		{Key: k1, Ptr: 1, KeyExt: &KeyExtentRef{Page: 0xB1, Len: uint32(len(k1))}},
 		{Key: k2, Ptr: 2, KeyExt: &KeyExtentRef{Page: 0xB2, Len: uint32(len(k2))}},
 	}
-	for _, b := range []Branch{BranchSegregated{}, BranchBuffered{}} {
+	for _, b := range []branch{BranchSegregated{}, BranchBuffered{}} {
 		page := make([]byte, cfg.PageSize)
 		if n := b.Build(cfg, page, seps, 7); n != 2 { // must not panic
 			t.Fatalf("%T built %d of 2", b, n)

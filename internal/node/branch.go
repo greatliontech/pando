@@ -37,34 +37,22 @@ type Sep struct {
 // ovfMark is the overflow marker: bit 15 of a branch directory record.
 const ovfMark = 0x8000
 
-// Branch is the branch half of the node algebra. It grows with the
-// algebra; every operation works on one page's bytes and nothing else.
-type Branch interface {
-	// Type is the layout's page type byte.
+// branch is the package-internal twin of the tree tier's Branch
+// interface — the contract's one owner is its consumer (package tree);
+// this unexported set exists only so the package's helpers and tests
+// can range over the layouts. Method docs live with the concrete
+// layouts and the tree-side declaration. The buffered layout joins the
+// set when the buffered tree is built; until then it satisfies only the
+// original operation set.
+type branch interface {
 	Type() byte
-	// Build encodes as many of ps as fit and returns how many it
-	// consumed. ps is sorted and unique; ptr0 is the child for keys
-	// below the first separator.
 	Build(c *Config, page []byte, ps []Sep, ptr0 PageID) int
-	// Descend returns the child covering key: the pointer of the last
-	// separator <= key, or ptr0 when key precedes them all. tc resolves
-	// ties through overflow separators' resident bytes.
 	Descend(c *Config, page []byte, key []byte, tc TailCompare) PageID
-	// InsertSep splices s in; false (page unchanged) when it does not
-	// fit, s.Key falls outside the page prefix's key space, or the
-	// layout routes overflow separators through Build instead (the
-	// segregated layout refuses splices touching marked cells — the
-	// tree rebuilds the page, its ordinary fallback). s.Key must be
-	// absent. The page must have been initialized by this layout's
-	// Build — a zeroed page or another layout's page is refused (branch
-	// pages are always born from Build; there is no first-insert
-	// initialization, unlike leaves).
+	DescendIdx(c *Config, page []byte, key []byte, tc TailCompare) (int, PageID)
+	Ptr0(c *Config, page []byte) PageID
+	SetChild(c *Config, page []byte, idx int, child PageID)
+	DecodeAll(c *Config, page []byte, kb *[]byte, sink func(s Sep))
 	InsertSep(c *Config, page []byte, s Sep, tc TailCompare) bool
-	// DeleteSep removes the separator equal to key, returning the extent
-	// references the removal unreferences (a marked cell's key extent) —
-	// the caller routes them to Retire. ok is false when absent, when
-	// the page was not initialized by this layout's Build, or under the
-	// segregated layout's marked-cell refusal.
 	DeleteSep(c *Config, page []byte, key []byte, tc TailCompare) (freed []ExtentRef, ok bool)
 }
 

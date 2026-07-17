@@ -142,11 +142,11 @@ func corpora() []Corpus {
 }
 
 // leafLayouts enumerates the production leaf layouts.
-func leafLayouts() []Leaf {
-	return []Leaf{LeafInterleaved{}, LeafSegregated{}}
+func leafLayouts() []leaf {
+	return []leaf{LeafInterleaved{}, LeafSegregated{}}
 }
 
-func leafName(l Leaf) string {
+func leafName(l leaf) string {
 	switch l.(type) {
 	case LeafInterleaved:
 		return "ivl"

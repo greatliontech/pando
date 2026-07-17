@@ -1,6 +1,9 @@
 package node
 
-import "bytes"
+import (
+	"bytes"
+	"fmt"
+)
 
 // BranchPlain is the plain branch layout: a forward directory of
 // (Offset u16, KeyLen u16) records in key order growing from the content
@@ -151,14 +154,64 @@ func (l BranchPlain) findIdx(c *Config, page []byte, key []byte, tc TailCompare)
 
 // Descend returns the child covering key.
 func (l BranchPlain) Descend(c *Config, page []byte, key []byte, tc TailCompare) PageID {
+	_, child := l.DescendIdx(c, page, key, tc)
+	return child
+}
+
+// DescendIdx is Descend returning also the separator index whose pointer
+// was taken; -1 names the below-first-separator child.
+func (l BranchPlain) DescendIdx(c *Config, page []byte, key []byte, tc TailCompare) (int, PageID) {
 	i, exact := l.findIdx(c, page, key, tc)
 	if !exact {
 		i-- // last separator <= key
 	}
 	if i < 0 {
-		return ptr0(c, page)
+		return -1, ptr0(c, page)
 	}
-	return plainPtrAt(c, page, i)
+	return i, plainPtrAt(c, page, i)
+}
+
+// Ptr0 is the below-first-separator child pointer.
+func (l BranchPlain) Ptr0(c *Config, page []byte) PageID { return ptr0(c, page) }
+
+// SetChild overwrites separator idx's child pointer in place; idx -1
+// names the below-first-separator pointer. Legal only on a writable
+// (open-batch) page — an in-place write to a committed page would
+// violate the copy-on-write invariant. A foreign page or an
+// out-of-range idx is a caller bug and panics: a silent misdirected
+// 8-byte write would corrupt the page.
+func (l BranchPlain) SetChild(c *Config, page []byte, idx int, child PageID) {
+	if pageType(page) != l.Type() || idx >= pageCount(page) {
+		panic(fmt.Sprintf("node: SetChild on type %#x page, idx %d of %d", pageType(page), idx, pageCount(page)))
+	}
+	if idx < 0 {
+		putPtr0(c, page, child)
+		return
+	}
+	off, kl, ovf := plainRecord(c, page, idx)
+	pos := off + kl
+	if ovf {
+		pos += keyExtSize
+	}
+	le.PutUint64(page[pos:], uint64(child))
+}
+
+// DecodeAll walks every separator in order. Key views borrow the page
+// (the plain layout stores full separator bytes); the reference points
+// at per-call storage — both valid only until the next call. kb is
+// unused here; the segregated layout assembles keys into it.
+func (l BranchPlain) DecodeAll(c *Config, page []byte, kb *[]byte, sink func(s Sep)) {
+	n := pageCount(page)
+	var ke KeyExtentRef
+	for i := 0; i < n; i++ {
+		off, kl, ovf := plainRecord(c, page, i)
+		s := Sep{Key: page[off : off+kl], Ptr: plainPtrAt(c, page, i)}
+		if ovf {
+			ke = getKeyExt(page[off+kl:])
+			s.KeyExt = &ke
+		}
+		sink(s)
+	}
 }
 
 // InsertSep splices s in; false when it does not fit. s.Key must be

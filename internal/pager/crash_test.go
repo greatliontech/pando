@@ -453,7 +453,6 @@ func TestPageDigests(t *testing.T) {
 	}
 }
 
-
 // TestRecoveryNonDefaultPageSize is the slot-offset regression: a
 // database created at 8 KiB whose newest commit sits in slot B must
 // recover that commit when reopened with PageSize 0 — slot B's offset
@@ -490,7 +489,6 @@ func TestRecoveryNonDefaultPageSize(t *testing.T) {
 		t.Fatalf("with slot A torn, recovered root %d, want %d", rp2.Root(), root)
 	}
 }
-
 
 // TestForgedSlotCannotOutrankValidA: with slot A valid and the true
 // slot B torn, planted fake-slot bytes inside a committed page (an
@@ -533,8 +531,8 @@ func TestForgedSlotCannotOutrankValidA(t *testing.T) {
 	// And in the A-invalid probe case, a forged slot whose PageSize does
 	// not match its offset is rejected too.
 	rv2 := v.reboot()
-	rv2.corrupt(9)        // slot A torn
-	rv2.corrupt(4096 + 9) // true B torn
+	rv2.corrupt(9)                   // slot A torn
+	rv2.corrupt(4096 + 9)            // true B torn
 	copy(rv2.durable[8192:], forged) // forged claims PageSize 8192 at offset 8192!
 	copy(rv2.volatile[8192:], forged)
 	// PageSize==offset holds for the forgery here, so it CAN be adopted —
@@ -549,7 +547,6 @@ func TestForgedSlotCannotOutrankValidA(t *testing.T) {
 		t.Fatal("both-slots-torn with only a mismatched forgery must fail recovery, not adopt it")
 	}
 }
-
 
 // TestShadowCoW: the copy-on-write primitive — the shadow starts as a
 // byte copy, mutates independently, and the source page's committed
@@ -607,7 +604,6 @@ func TestShadowCoW(t *testing.T) {
 		t.Fatal("committed source disturbed by aborted shadows")
 	}
 }
-
 
 // BenchmarkCommitOS measures the real commit path — fsync-bound — over
 // a temp file: the number that matters for the write-path budget.
