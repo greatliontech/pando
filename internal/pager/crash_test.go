@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"os"
 	"testing"
 
 	"github.com/greatliontech/pando/internal/file"
@@ -25,7 +26,9 @@ import (
 // persistence is just an early commit, and a durably-torn slot falls to
 // the CRC). Under subset-persistence the crash property weakens to
 // gen >= maxDurableGen bounded by attempted gens; remember that at the
-// godst port.
+// godst port. Truncate SHRINK durability is likewise unmodeled (hi
+// never decreases and reboot sizes from it) — shrink is unused by the
+// pager; model it before it ever is.
 type memVFS struct {
 	durable  []byte // survives a crash (fixed capacity, [:hi] meaningful)
 	volatile []byte // the page-cache view; mappings alias it live
@@ -39,6 +42,8 @@ type memVFS struct {
 	maxSize  int64
 	unsynced bool
 }
+
+func init() { poisonRecycled = true }
 
 var errCrashed = errors.New("memVFS: crashed")
 
@@ -136,6 +141,21 @@ func (v *memVFS) Unmap(m []byte) error { return nil }
 func (v *memVFS) Size() (int64, error) { return v.size, nil }
 
 func (v *memVFS) Close() error { return nil }
+
+// corrupt flips one byte in BOTH layers — the only sound way to model
+// at-rest damage now that mappings alias the volatile layer; a
+// single-layer flip would silently test nothing.
+func (v *memVFS) corrupt(off int64) {
+	v.durable[off] ^= 0xff
+	v.volatile[off] ^= 0xff
+}
+
+// reset zeroes the written range for harness reuse (benchmarks).
+func (v *memVFS) reset() {
+	clear(v.durable[:v.hi])
+	clear(v.volatile[:v.hi])
+	v.hi, v.size, v.ops, v.crashed = 0, 0, 0, false
+}
 
 // reboot returns a fresh vfs over the durable image — what a crash and
 // restart would find. The volatile (page-cache) layer is discarded.
@@ -323,8 +343,7 @@ func TestRecoveryPicksNewestSlot(t *testing.T) {
 	// Corrupt the newest slot in the durable image: fall back to gen 1.
 	rv := v.reboot()
 	slotOff := int64(rp.Meta().Seq%metaPages) * 4096
-	rv.durable[slotOff+20] ^= 0xff
-	rv.volatile[slotOff+20] ^= 0xff
+	rv.corrupt(slotOff + 20)
 	rp2, err := Open("", Options{PageSize: 4096, MaxSize: 1 << 24, vfs: rv})
 	if err != nil {
 		t.Fatal(err)
@@ -419,8 +438,7 @@ func TestPageDigests(t *testing.T) {
 	// Flip one payload byte in the durable image: verification fails.
 	rv := v.reboot()
 	off := int64(root) * 4096
-	rv.durable[off+100] ^= 0x01
-	rv.volatile[off+100] ^= 0x01
+	rv.corrupt(off + 100)
 	rp2, err := Open("", Options{MaxSize: 1 << 24, vfs: rv})
 	if err != nil {
 		t.Fatal(err)
@@ -463,8 +481,7 @@ func TestRecoveryNonDefaultPageSize(t *testing.T) {
 	// The torn-slot-A corner: damage A durably; the probe must still
 	// find slot B at 8192.
 	rv := v.reboot()
-	rv.durable[9] ^= 0xff
-	rv.volatile[9] ^= 0xff
+	rv.corrupt(9)
 	rp2, err := Open("", Options{MaxSize: 1 << 24, vfs: rv})
 	if err != nil {
 		t.Fatal(err)
@@ -495,8 +512,7 @@ func TestForgedSlotCannotOutrankValidA(t *testing.T) {
 	}
 	rv := v.reboot()
 	// Tear the true slot B (seq 1, offset 4096).
-	rv.durable[4096+9] ^= 0xff
-	rv.volatile[4096+9] ^= 0xff
+	rv.corrupt(4096 + 9)
 	// Plant a fabricated slot with a huge seq inside a committed page at
 	// offset 8192 (page id 2 — consumer-writable bytes in real files).
 	forged := make([]byte, file.SlotSize)
@@ -517,10 +533,8 @@ func TestForgedSlotCannotOutrankValidA(t *testing.T) {
 	// And in the A-invalid probe case, a forged slot whose PageSize does
 	// not match its offset is rejected too.
 	rv2 := v.reboot()
-	rv2.durable[9] ^= 0xff
-	rv2.volatile[9] ^= 0xff // slot A torn
-	rv2.durable[4096+9] ^= 0xff
-	rv2.volatile[4096+9] ^= 0xff // true B torn
+	rv2.corrupt(9)        // slot A torn
+	rv2.corrupt(4096 + 9) // true B torn
 	copy(rv2.durable[8192:], forged) // forged claims PageSize 8192 at offset 8192!
 	copy(rv2.volatile[8192:], forged)
 	// PageSize==offset holds for the forgery here, so it CAN be adopted —
@@ -573,32 +587,155 @@ func TestShadowCoW(t *testing.T) {
 	if _, _, err := p.Shadow(1 << 30); err == nil {
 		t.Fatal("shadow of an unreadable page must error")
 	}
+	// Shadow then Abort: the committed source survives, the shadow dies;
+	// a batch-local source and its shadow die together.
+	sid, _, err := p.Shadow(nid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bid, bbuf := p.AllocPage()
+	bbuf[0] = 0x42
+	bsid, _, err := p.Shadow(bid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.Abort()
+	if p.Page(sid) != nil || p.Page(bid) != nil || p.Page(bsid) != nil {
+		t.Fatal("aborted shadow or batch-local pages still readable")
+	}
+	if string(p.Page(nid)[:14]) != "mutated-shadow" {
+		t.Fatal("committed source disturbed by aborted shadows")
+	}
 }
 
-// BenchmarkCommit measures the commit path's CPU ordering cost over the
-// in-memory vfs (fsync-free): 8 dirty pages per commit.
-func BenchmarkCommit(b *testing.B) {
+
+// BenchmarkCommitOS measures the real commit path — fsync-bound — over
+// a temp file: the number that matters for the write-path budget.
+func BenchmarkCommitOS(b *testing.B) {
+	for _, pages := range []int{1, 8, 64} {
+		b.Run(fmt.Sprintf("run%d", pages), func(b *testing.B) {
+			// NOT b.TempDir(): TMPDIR is tmpfs on the bench box, where
+			// fsync is a lie. The working directory sits on the real
+			// filesystem.
+			dir, err := os.MkdirTemp(".", "pagerbench")
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer os.RemoveAll(dir)
+			p, err := Open(dir+"/bench.pando", Options{PageSize: 4096, MaxSize: 1 << 32})
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer p.Close()
+			for b.Loop() {
+				id, buf := p.AllocRun(pages)
+				buf[0] = 1
+				if err := p.Commit(id); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+// BenchmarkPageRead: the mapped read path (bounds checks + slice
+// arithmetic — the per-descent-step pager cost).
+func BenchmarkPageRead(b *testing.B) {
 	v := newMemVFS()
 	p, err := Open("", Options{PageSize: 4096, MaxSize: 1 << 24, vfs: v})
 	if err != nil {
 		b.Fatal(err)
 	}
+	id, buf := p.AllocRun(64)
+	buf[0] = 1
+	if err := p.Commit(id); err != nil {
+		b.Fatal(err)
+	}
+	var sink byte
+	for i := 0; b.Loop(); i++ {
+		pg := p.Page(id + node.PageID(i%64))
+		sink += pg[0]
+	}
+	_ = sink
+}
+
+// BenchmarkShadow: the CoW copy cost per page.
+func BenchmarkShadow(b *testing.B) {
+	v := newMemVFS()
+	p, err := Open("", Options{PageSize: 4096, MaxSize: 1 << 24, vfs: v})
+	if err != nil {
+		b.Fatal(err)
+	}
+	id, buf := p.AllocRun(1)
+	buf[0] = 1
+	if err := p.Commit(id); err != nil {
+		b.Fatal(err)
+	}
 	i := 0
 	for b.Loop() {
-		if i++; i%128 == 0 {
-			// Append-only allocation: restart the file before the fixed
-			// capacity fills.
+		if i++; i%256 == 0 {
 			b.StopTimer()
-			v = newMemVFS()
+			v.reset()
 			if p, err = Open("", Options{PageSize: 4096, MaxSize: 1 << 24, vfs: v}); err != nil {
+				b.Fatal(err)
+			}
+			id, buf = p.AllocRun(1)
+			buf[0] = 1
+			if err := p.Commit(id); err != nil {
 				b.Fatal(err)
 			}
 			b.StartTimer()
 		}
-		id, buf := p.AllocRun(8)
-		buf[0] = 1
-		if err := p.Commit(id); err != nil {
+		if _, _, err := p.Shadow(id); err != nil {
 			b.Fatal(err)
 		}
 	}
 }
+
+// TestVersionGate: a coherent future-version file refuses by name; a
+// slot torn in its version bytes must NOT mask a valid sibling.
+func TestVersionGate(t *testing.T) {
+	v := newMemVFS()
+	p, err := Open("", Options{PageSize: 4096, MaxSize: 1 << 24, vfs: v})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := commitGen(t, p, 1); err != nil {
+		t.Fatal(err)
+	}
+	// Torn version byte in slot A, valid slot B: recovery succeeds.
+	rv := v.reboot()
+	rv.corrupt(8) // version field
+	if _, err := Open("", Options{MaxSize: 1 << 24, vfs: rv}); err != nil {
+		t.Fatalf("torn version byte masked the valid sibling: %v", err)
+	}
+	// Both slots claim version 2 with intact magic: refuse by name.
+	rv2 := v.reboot()
+	for _, off := range []int64{0, 4096} {
+		copy(rv2.durable[off:], magicBytes())
+		copy(rv2.volatile[off:], magicBytes())
+		rv2.durable[off+8] = 2
+		rv2.volatile[off+8] = 2
+	}
+	_, err = Open("", Options{MaxSize: 1 << 24, vfs: rv2})
+	if err == nil || !bytes.Contains([]byte(err.Error()), []byte("format version 2")) {
+		t.Fatalf("future-version file: got %v, want refusal naming version 2", err)
+	}
+	// Fully-torn slot A (magic destroyed) beside a v2 slot B: the probe
+	// must preserve the version evidence and refuse by name, not
+	// misdiagnose as torn.
+	rv3 := v.reboot()
+	for i := int64(0); i < 8; i++ {
+		rv3.corrupt(i) // slot A's magic
+	}
+	copy(rv3.durable[4096:], magicBytes())
+	copy(rv3.volatile[4096:], magicBytes())
+	rv3.durable[4096+8] = 2
+	rv3.volatile[4096+8] = 2
+	_, err = Open("", Options{MaxSize: 1 << 24, vfs: rv3})
+	if err == nil || !bytes.Contains([]byte(err.Error()), []byte("format version 2")) {
+		t.Fatalf("torn-A + v2-B: got %v, want refusal naming version 2", err)
+	}
+}
+
+func magicBytes() []byte { return []byte{'p', 'a', 'n', 'd', 'o', 0, 'd', 'b'} }

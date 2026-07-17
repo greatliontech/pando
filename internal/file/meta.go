@@ -74,10 +74,24 @@ func EncodeMeta(dst []byte, m Meta) {
 	le.PutUint64(dst[64:], xxh3.Hash(dst[0:64]))
 }
 
-// DecodeMeta parses one slot; ok is false for a missing, foreign, or
-// torn slot (the digest discriminates).
+// ClassifyMeta reads the magic and version fields ALONE — no digest
+// verification. A prior-version file classifies here even though its
+// slot digest family may differ from the current one; requiring the
+// current family to verify a prior-family slot would misdiagnose every
+// old file as torn (REQ-format-version-gate).
+func ClassifyMeta(src []byte) (isMeta bool, version uint32) {
+	if len(src) < 12 || [8]byte(src[0:8]) != magic {
+		return false, 0
+	}
+	return true, binary.LittleEndian.Uint32(src[8:])
+}
+
+// DecodeMeta parses one CURRENT-version slot; ok is false for a
+// missing, foreign, torn, or other-version slot. Verification is
+// dispatched by version — one family per version, XXH3-64 for v1.
 func DecodeMeta(src []byte) (Meta, bool) {
-	if len(src) < SlotSize || [8]byte(src[0:8]) != magic {
+	isMeta, version := ClassifyMeta(src)
+	if !isMeta || version != FormatVersion || len(src) < SlotSize {
 		return Meta{}, false
 	}
 	le := binary.LittleEndian

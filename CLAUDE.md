@@ -51,6 +51,18 @@ engine code yet.
 
 ## Method (project-specific reinforcements)
 
+- **Perf is continuous, not end-loaded** (user directive): every chunk
+  carries its own benchmark and profile slot — the tier it lands gets
+  quiet-box numbers and a pprof pass before the chunk closes, and
+  regressions or accidental costs are fixed while the code is fresh.
+  The optimization plan chunk remains the systematic cross-tier pass
+  over the composed engine, not the place where per-tier perf debt
+  accumulates.
+- **Every change set runs the adversarial review loop before its
+  commit** — close-out and "small" deltas included; a post-commit
+  review is the exception that requires immediate remediation, never
+  the norm.
+
 - Wire-tier decisions are spiked before they are specced: candidates
   incl. naive controls, oracle + property tests first, corpora derived
   from consumer contracts (the corpus IS the conclusion — both reviews

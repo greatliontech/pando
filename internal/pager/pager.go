@@ -81,8 +81,13 @@ type Pager struct {
 
 	highWater node.PageID // first unallocated page id
 	dirty     map[node.PageID][]byte
-	slab      [][]byte // dirty buffers in allocation order, for ordered writeback
+	slab      [][]byte // dirty buffers of the open batch
+	pool      [][]byte // recycled single-page buffers (contents undefined)
 }
+
+// poisonRecycled, set by the test harness, fills pool-hit buffers with
+// 0xAA so a zero-assuming caller fails deterministically.
+var poisonRecycled = false
 
 // ErrPageDigest reports a page whose stored digest does not match its
 // bytes: corruption between commit and read.
@@ -190,6 +195,7 @@ func (p *Pager) recover() error {
 		return err
 	}
 	b := make([]byte, file.SlotSize)
+	sawOtherVersion := uint32(0)
 	if ma, okA := file.DecodeMeta(a); okA &&
 		ma.PageSize >= 4096 && ma.PageSize <= 65536 {
 		if err := p.readAt(b, int64(ma.PageSize)); err != nil {
@@ -203,16 +209,40 @@ func (p *Pager) recover() error {
 			if m, ok := file.DecodeMeta(b); ok && int64(m.PageSize) == ps {
 				break
 			}
+			// Version evidence must survive the clear: a fully-torn slot
+			// A beside a future-version slot B should refuse by name,
+			// not misdiagnose as torn.
+			if isMeta, ver := file.ClassifyMeta(b); isMeta && ver != file.FormatVersion {
+				sawOtherVersion = ver
+			}
 			clear(b)
 		}
 	}
 	m, err := file.Recover(a, b)
 	if err != nil {
+		// No slot verifies under the current version. If a slot
+		// CLASSIFIES as another version (magic + version fields alone —
+		// its digest family is that version's, unknowable here), refuse
+		// by name instead of misdiagnosing the file as torn
+		// (REQ-format-version-gate). Refusal is the conclusion of failed
+		// current-version recovery, never a pre-check: a slot torn in
+		// its version bytes must not mask a valid sibling slot.
+		for _, slot := range [][]byte{a, b} {
+			if isMeta, ver := file.ClassifyMeta(slot); isMeta && ver != file.FormatVersion {
+				return fmt.Errorf("pager: unrecognized format version %d", ver)
+			}
+		}
+		if sawOtherVersion != 0 {
+			return fmt.Errorf("pager: unrecognized format version %d", sawOtherVersion)
+		}
 		return err
 	}
-	if m.Version != file.FormatVersion {
-		return fmt.Errorf("pager: unrecognized format version %d", m.Version)
-	}
+	// Deliberate: when a valid current-version slot exists, an
+	// other-version sibling is silently ignored — mixed-version state is
+	// crashed-upgrade territory, owned by the upgrade protocol when one
+	// is specced; recovery here answers only for whole current-version
+	// files.
+	_ = sawOtherVersion
 	if int(m.PageSize) != p.pageSize {
 		if p.pageSize != defaultPageSize {
 			return fmt.Errorf("pager: page size %d does not match the file's %d", p.pageSize, m.PageSize)
@@ -303,7 +333,22 @@ func (p *Pager) Page(id node.PageID) []byte {
 // buffer is slab memory until commit; the mapping serves it afterwards.
 func (p *Pager) AllocRun(n int) (node.PageID, []byte) {
 	id := p.highWater
-	buf := make([]byte, n*p.pageSize)
+	var buf []byte
+	if n == 1 && len(p.pool) > 0 {
+		// Recycled buffer, contents undefined — every page initializer
+		// (Build, Shadow's copy) overwrites the full page.
+		buf = p.pool[len(p.pool)-1]
+		p.pool = p.pool[:len(p.pool)-1]
+		if poisonRecycled {
+			// Tests observe the contents-undefined contract instead of
+			// meeting zeros by scheduling luck.
+			for i := range buf {
+				buf[i] = 0xAA
+			}
+		}
+	} else {
+		buf = make([]byte, n*p.pageSize)
+	}
 	for i := 0; i < n; i++ {
 		p.dirty[id+node.PageID(i)] = buf[i*p.pageSize : (i+1)*p.pageSize]
 	}
@@ -339,8 +384,12 @@ func (p *Pager) Shadow(id node.PageID) (node.PageID, []byte, error) {
 // the alternating meta slot, barrier. On error the file may hold
 // unreachable garbage past the old state but the old state itself is
 // intact — recovery selects it — and the batch stays open: the caller
-// may retry Commit (idempotent recomposition from the unchanged meta)
-// or Abort back to the committed frontier.
+// may retry Commit (idempotent recomposition from the unchanged meta;
+// digest stamping rewrites the same trailer bytes) or Abort back to the
+// committed frontier. Digests are stamped in place into the batch
+// buffers — outside the node layouts' content region — and the buffers
+// are pager-owned again after Commit or Abort returns: the mapping
+// serves committed pages, and reused buffers carry undefined contents.
 func (p *Pager) Commit(root node.PageID) error {
 	need := int64(p.highWater) * int64(p.pageSize)
 	if need > p.maxSize {
@@ -383,17 +432,27 @@ func (p *Pager) Commit(root node.PageID) error {
 		return err
 	}
 	p.meta = m
+	p.recycle()
+	return nil
+}
+
+// recycle reclaims the batch's single-page buffers for reuse and drops
+// the batch state.
+func (p *Pager) recycle() {
+	for _, b := range p.slab {
+		if len(b) == p.pageSize {
+			p.pool = append(p.pool, b)
+		}
+	}
 	p.dirty = map[node.PageID][]byte{}
 	p.slab = nil
-	return nil
 }
 
 // Abort discards the open batch: allocation rolls back to the committed
 // frontier and every slab buffer is dropped. Nothing durable changed.
 func (p *Pager) Abort() {
 	p.highWater = node.PageID(p.meta.HighWater)
-	p.dirty = map[node.PageID][]byte{}
-	p.slab = nil
+	p.recycle()
 }
 
 // Close unmaps and closes the file. Open batches are discarded.

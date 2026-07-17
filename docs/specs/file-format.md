@@ -94,8 +94,10 @@ rejects a page whose type byte it does not recognize.
 > additive rather than format-breaking.
 
 **REQ-format-page-digest** (wire): When the database enables page
-checksums, every page except overflow-run follower pages MUST end with an
-8-byte XXH3-64 digest over the page bytes that precede it.
+checksums, every page except overflow-run follower pages and the meta
+pages MUST end with an 8-byte XXH3-64 digest over the page bytes that
+precede it; a meta page's slot carries its own digest, and its bytes
+past the slot are semantically empty and unprotected.
 
 **REQ-format-version-gate** (behavior): Opening a database whose format
 version is a recognized prior version MUST classify it by its magic and
