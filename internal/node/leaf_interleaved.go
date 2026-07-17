@@ -223,37 +223,91 @@ func ivlCmpRestart(p []byte, off int, key []byte, tc TailCompare) int {
 	return bytes.Compare(rk, key)
 }
 
-// Search returns the entry stored under key.
+// Search returns the entry stored under key. The group scan is a
+// skip-scan: predecessor-delta shared lengths against the running
+// lcp(entry, key) decide order without comparing bytes when possible —
+// reconstruction still runs (later deltas reference the running key),
+// the saving is comparisons. Hand-flattened per the search profile
+// (comparison work dominates; the view helpers do not inline here).
 func (l LeafInterleaved) Search(c *Config, page []byte, key []byte, kb *[]byte, tc TailCompare) ([]byte, *ExtentRef, bool) {
-	j := phase1(page, func(g int) int {
-		return ivlCmpRestart(page, restartOff(c, page, g), key, tc)
-	})
+	ce := c.contentEnd()
+	lo, hi, j := 0, pageRestarts(page)-1, -1
+	for lo <= hi {
+		m := int(uint(lo+hi) >> 1)
+		if ivlCmpRestart(page, int(le.Uint16(page[ce-restartSize*(m+1):])), key, tc) <= 0 {
+			j = m
+			lo = m + 1
+		} else {
+			hi = m - 1
+		}
+	}
 	if j < 0 {
 		return nil, nil, false
 	}
-	off, cnt := restartOff(c, page, j), restartCnt(c, page, j)
-	cmp := ivlCmpRestart(page, off, key, tc)
-	e, next := ivlRestartView(page, off)
-	if cmp == 0 {
-		return e.Val, e.ValExt, true
+	base := ce - restartSize*(j+1)
+	off := int(le.Uint16(page[base:]))
+	cnt := int(page[base+2])
+	flags := page[off]
+	kl := int(le.Uint16(page[off+1:]))
+	vl := int(le.Uint32(page[off+3:]))
+	rk := page[off+7 : off+7+kl]
+	pos := off + 7 + kl
+	// One pass yields both the restart's order and the scan's starting
+	// lcp; overflow restarts route through the tail comparison instead.
+	var cmp, l0 int
+	if flags&entryKeyExt != 0 {
+		cmp = cmpOvf(rk, getKeyExt(page[pos:]), key, tc)
+	} else {
+		cmp, l0 = compareLCP(rk, key)
 	}
-	if cmp > 0 || e.KeyExt != nil {
+	if cmp == 0 {
+		if flags&entryKeyExt != 0 {
+			pos += keyExtSize
+		}
+		if flags&entryValExt != 0 {
+			ve := getValExt(page[pos:])
+			return nil, &ve, true
+		}
+		return page[pos : pos+vl], nil, true
+	}
+	if cmp > 0 || flags&entryKeyExt != 0 {
 		// An overflow restart is a singleton: nothing follows it.
 		return nil, nil, false
 	}
-	buf := append((*kb)[:0], e.Key...)
+	buf := append((*kb)[:0], rk...)
+	next := pos + vl
 	for i := 1; i < cnt; i++ {
-		s, uns, val, ve, nx := ivlDeltaView(page, next)
-		buf = append(buf[:s], uns...)
-		cc := bytes.Compare(buf, key)
+		dflags := page[next]
+		sh := int(le.Uint16(page[next+1:]))
+		u := int(le.Uint16(page[next+3:]))
+		dvl := int(le.Uint32(page[next+5:]))
+		uns := page[next+9 : next+9+u]
+		vpos := next + 9 + u
+		nx := vpos + dvl
+		switch {
+		case sh > l0: // entry diverges where the predecessor did: entry < key
+			buf = append(buf[:sh], uns...)
+			next = nx
+			continue
+		case sh < l0: // entry's first unshared byte exceeds key's: entry > key
+			*kb = buf
+			return nil, nil, false
+		}
+		cc, li := compareLCP(uns, key[l0:])
+		buf = append(buf[:sh], uns...)
 		if cc == 0 {
 			*kb = buf
-			return val, ve, true
+			if dflags&entryValExt != 0 {
+				ve := getValExt(page[vpos:])
+				return nil, &ve, true
+			}
+			return page[vpos:vpos+dvl], nil, true
 		}
 		if cc > 0 {
 			*kb = buf
 			return nil, nil, false
 		}
+		l0 += li
 		next = nx
 	}
 	*kb = buf
@@ -271,8 +325,6 @@ func (l LeafInterleaved) DecodeAll(c *Config, page []byte, kb *[]byte, sink func
 	ce := c.contentEnd()
 	nR := pageRestarts(page)
 	buf := (*kb)[:0]
-	var keRef KeyExtentRef
-	var veRef ExtentRef
 	for j := 0; j < nR; j++ {
 		base := ce - restartSize*(j+1)
 		off := int(le.Uint16(page[base:]))
@@ -290,12 +342,12 @@ func (l LeafInterleaved) DecodeAll(c *Config, page []byte, kb *[]byte, sink func
 			var ve *ExtentRef
 			var val []byte
 			if flags&entryKeyExt != 0 {
-				keRef = getKeyExt(page[pos:])
+				keRef := getKeyExt(page[pos:])
 				ke = &keRef
 				pos += keyExtSize
 			}
 			if flags&entryValExt != 0 {
-				veRef = getValExt(page[pos:])
+				veRef := getValExt(page[pos:])
 				ve = &veRef
 			} else {
 				val = page[pos : pos+vl]
@@ -313,7 +365,7 @@ func (l LeafInterleaved) DecodeAll(c *Config, page []byte, kb *[]byte, sink func
 			if dflags&entryValExt == 0 {
 				sink(buf, page[pos:pos+dvl], nil, nil)
 			} else {
-				veRef = getValExt(page[pos:])
+				veRef := getValExt(page[pos:])
 				sink(buf, nil, nil, &veRef)
 			}
 			next = pos + dvl
@@ -553,14 +605,12 @@ func (l LeafInterleaved) Insert(c *Config, page []byte, sc *Scratch, e Entry, tc
 	j := phase1(page, func(g int) int {
 		return ivlCmpRestart(page, restartOff(c, page, g), e.Key, tc)
 	})
-	if restartCnt(c, page, max(j, 0)) >= groupCap(c) {
-		// The receiving group is at cap: one more bump risks the u8
-		// count's wire bound. Re-group the whole page instead.
-		return rebuildWithInsert(c, l, page, sc, e, tc)
-	}
-	if e.KeyExt != nil || page[restartOff(c, page, max(j, 0))]&entryKeyExt != 0 {
-		// Overflow keys are singletons and never share delta bytes:
-		// inserting one, or inserting beside one, re-groups the page.
+	tbase := ce - restartSize*(max(j, 0)+1)
+	if int(page[tbase+2]) >= groupCap(c) ||
+		e.KeyExt != nil || page[int(le.Uint16(page[tbase:]))]&entryKeyExt != 0 {
+		// The receiving group is at cap (one more bump risks the u8
+		// count's wire bound), or overflow keys are involved (singletons
+		// never share delta bytes): re-group the whole page instead.
 		return rebuildWithInsert(c, l, page, sc, e, tc)
 	}
 	if j < 0 {

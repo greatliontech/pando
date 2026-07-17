@@ -5,20 +5,18 @@ import (
 	"testing"
 )
 
-// Parity benchmarks: production twins of the spike harnesses
-// (spike/leaflayout, spike/branchlayout, spike/bufbranch) for verifying
-// that the promotion — variable geometry, the type-byte header, explicit
-// scratch, overflow flag parsing — did not regress the measured numbers.
-// Run both modules in one session on the quiet box; cross-run absolutes
-// are not comparable. The hlc corpus differs from the spike's by the
-// framing bytes (bare 12-byte suffix now); dns and rnd are generator-
-// identical.
+// The node package's benchmark suite: point search (hit and miss),
+// full-page decode and scan, the leaf splice cycle, branch descend, and
+// the buffer message lifecycle, over the consumer-shaped corpora.
+// Decision-grade numbers come from the quiet-box protocol (one session,
+// pinned core, count>=6, benchstat); cross-run absolutes are not
+// comparable.
 
 // Sink defeats dead-code elimination.
 var Sink uint64
 
-// benchConfig mirrors the spike geometry: 4 KiB, checksum reserve,
-// group target 16.
+// benchConfig: 4 KiB pages with the checksum reserve, group target 16
+// (dense groups keep the group-scan paths visible in the numbers).
 func benchConfig(w int) *Config {
 	return &Config{PageSize: 4096, GroupTarget: 16, SuffixWidth: w, Checksums: true}
 }
@@ -107,10 +105,13 @@ func BenchmarkScan(b *testing.B) {
 	})
 }
 
-// BenchmarkSplice mirrors the spike's delete+reinsert cycle, with the
-// same two harness hazards handled: shuffled permutation and periodic
-// rebuild (group-cap re-grouping makes decay milder here, but the
-// rebuild keeps the measured shape identical to the spike's).
+// BenchmarkSplice: one delete + one reinsert of a resident entry per
+// iteration — the leaf mutation cycle. Keys are visited in a shuffled
+// permutation (a fixed stride shares factors with some fixtures' entry
+// counts and silently cycles a subset), and the page is rebuilt with
+// the timer stopped every 64 iterations (delete/reinsert churn migrates
+// entries across groups; an unbounded run would measure a decayed
+// grouping shape).
 func BenchmarkSplice(b *testing.B) {
 	for _, c := range []Corpus{dnsCorpus(3000), hlcCorpus(3000), randomCorpus(3000)} {
 		for _, l := range leafLayouts() {
@@ -150,8 +151,8 @@ func BenchmarkSplice(b *testing.B) {
 	}
 }
 
-// BenchmarkBranchDescend mirrors the spike's descend benchmark: route
-// the full key population through a built separator page.
+// BenchmarkBranchDescend routes the full key population through a
+// built separator page — the interior routing workload.
 func BenchmarkBranchDescend(b *testing.B) {
 	for _, c := range sepCorpora() {
 		for _, l := range branchLayouts() {
@@ -174,7 +175,7 @@ func BenchmarkBranchDescend(b *testing.B) {
 	}
 }
 
-// BenchmarkBufferAppendDrain mirrors the spike's message lifecycle:
+// BenchmarkBufferAppendDrain: the buffered-branch message lifecycle —
 // append until full, drain, repeat.
 func BenchmarkBufferAppendDrain(b *testing.B) {
 	msgs := msgStream(600)
