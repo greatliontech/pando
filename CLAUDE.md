@@ -34,6 +34,9 @@ engine code yet.
   gaps were once mis-targeted that way).
 - **Spike tests**: run from `spike/` (`cd spike && go test ./...`) — the
   repo root has no go.mod, and `go test ./spike/...` from root fails.
+  gopls emits "not included in your workspace" noise plus cascading
+  undefined-symbol diagnostics for spike files; the compiler is the
+  arbiter (a root go.work would silence it, deliberately not added yet).
   NEVER pipe `go test` through `tail`/`grep` inside a `&&` chain: the
   pipe launders the exit code and the guard becomes decorative (this
   slipped through twice).

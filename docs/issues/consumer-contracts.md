@@ -46,6 +46,14 @@ unrepresentable here), comparer-name manifests (format versioning covers
 it). Write shape: short apply-batches through group commit — protodb
 does its own transaction concurrency above.
 
+Architecture guidance from the feature census: protodb's columnar cold
+tier is a mini-LSM regardless of substrate (immutable multi-megabyte row
+groups, its own compactor, delete bitmaps, retention by range-delete) —
+it stays a separate append-only sidecar store beside the hot engine, not
+an engine requirement; its row-group values flow through overflow runs
+(or its already-specced external-file escape hatch), ideally via
+map-write windows.
+
 ## mindns (the DNS layer above the engine)
 
 Every hot-path shape reduces to generic ordered KV + snapshots — nothing
