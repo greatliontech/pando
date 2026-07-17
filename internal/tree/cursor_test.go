@@ -259,7 +259,11 @@ func TestNextLogical(t *testing.T) {
 	for _, lc := range layoutCases()[:2] {
 		t.Run(lc.name, func(t *testing.T) {
 			rng := rand.New(rand.NewPCG(0xF00D, 0xBEEF))
-			cfg := node.Config{PageSize: 4096, GroupTarget: 16, SuffixWidth: w}
+			// InlineT small enough that the overflow logical keys below
+			// really overflow: their version runs exercise the header
+			// walk's conservative restart landing (an overflow restart is
+			// never trusted as a version; the decoded re-check decides).
+			cfg := node.Config{PageSize: 4096, GroupTarget: 16, SuffixWidth: w, InlineT: 64}
 			m := newMemPager(cfg.PageSize)
 			tr := NewWriter(cfg, lc.leaf, lc.branch, 0, m)
 			var all []string
@@ -288,6 +292,19 @@ func TestNextLogical(t *testing.T) {
 						t.Fatal(err)
 					}
 					all = append(all, string(k))
+				}
+				if i%7 == 0 {
+					// Overflow logical keys: versions of a key past the
+					// inline threshold — every version is an overflow
+					// singleton restart.
+					long := fmt.Sprintf("overflow/%03d/%s", rng.IntN(40), string(bytes.Repeat([]byte{'L'}, 80)))
+					for j := 0; j < 1+rng.IntN(3); j++ {
+						k := append([]byte(long), suffix(rng.Uint64())...)
+						if err := tr.Put(k, []byte("v")); err != nil {
+							t.Fatal(err)
+						}
+						all = append(all, string(k))
+					}
 				}
 			}
 			sort.Strings(all)

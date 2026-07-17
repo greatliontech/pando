@@ -19,9 +19,10 @@ Derived from docs/specs/overview.md and docs/specs/file-format.md.
       retired-page log, free-page reuse.
 - [ ] 7. Epsilon buffering with the plain tree as its differential
       oracle.
-- [ ] 8. Optimization rounds: profiling and benchmarks under the
-      Hetzner protocol on consumer-shaped corpora (mindns query
-      shapes, protodb apply batches), gmdb-referenced tuning.
+- [ ] 8. Composed-engine pass: profiling and benchmarks under the
+      Hetzner protocol on consumer-shaped corpora (full mindns query
+      traces, protodb apply batches) — cross-tier interactions only;
+      per-tier performance lands with its tier, never parked here.
 - [ ] 9. Pebble comparison per docs/issues/pebble-comparison.md; swap
       decision reasoned from the numbers.
 - [ ] 10. Close-out gate: disposition every open item, retarget

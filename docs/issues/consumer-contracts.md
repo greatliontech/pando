@@ -38,8 +38,8 @@ byte-lex-smaller than any suffixed key. What the engine must supply:
   pinned roots give this free; Pebble needed snapshot-stripes)
 - fast SeekGE + next-logical-key skipping (the suffix declaration plus
   delta-header arithmetic: same logical key iff equal lengths and shared
-  >= len minus suffix width; the comparison-based collapse landed, the
-  header-arithmetic variant rides cursor-seek-cost)
+  >= len minus suffix width — landed: the cursor's NextLogical
+  header-walks version runs without decoding them)
 - exact-timestamp visitation and snapshot-at-T (layer logic over seeks)
 - MVCC range-tombstone support: a fragments tree in the same root swap,
   read-time masking as a merged cursor, ranges-only iteration,
@@ -128,5 +128,5 @@ DirectA 1062/992/20; CNAMEChase 2932/2496/54; DelegationGlue
 should push B and allocs sharply down. Engine-side numbers after the
 cursor tier's perf pass (quiet box): point get 519ns, correlated
 cluster gets 258ns each under the descent hint, cursor SeekGE
-804-832ns, scans 27ns/entry — every consumer read shape inside budget;
-residual candidates in cursor-seek-cost.
+804-832ns, scans 25.5ns/entry, version collapse 606ns per 50-version
+row — every consumer read shape inside budget.

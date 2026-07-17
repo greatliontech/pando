@@ -241,6 +241,7 @@ type leaf interface {
 	DecodeAll(c *Config, page []byte, kb *[]byte, sink func(k, v []byte, ke *KeyExtentRef, ve *ExtentRef))
 	SeekGroup(c *Config, page []byte, key []byte, tc TailCompare) int
 	DecodeGroup(c *Config, page []byte, j int, kb *[]byte, sink func(k, v []byte, ke *KeyExtentRef, ve *ExtentRef))
+	VersionRunEnd(c *Config, page []byte, j int, prefix []byte, curLen int) (idx int, all bool)
 }
 
 // cmpOvf orders a stored overflow key (resident bytes + extent ref)

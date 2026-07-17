@@ -46,6 +46,12 @@ type Leaf interface {
 	// positioning tier: a seek decodes one group, not the leaf.
 	SeekGroup(c *node.Config, page []byte, key []byte, tc node.TailCompare) int
 	DecodeGroup(c *node.Config, page []byte, j int, kb *[]byte, sink func(k, v []byte, ke *node.KeyExtentRef, ve *node.ExtentRef))
+	// VersionRunEnd reports how far group j continues a version run of
+	// the logical key (prefix, curLen) from headers alone: idx is the
+	// first in-group index that is not such a version, all reports the
+	// whole group is. Conservative at overflow restarts (not-a-version);
+	// the caller decodes the landing group and re-checks.
+	VersionRunEnd(c *node.Config, page []byte, j int, prefix []byte, curLen int) (idx int, all bool)
 }
 
 // Branch is the branch half of the node algebra. Every operation works

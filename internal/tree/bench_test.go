@@ -157,3 +157,88 @@ func BenchmarkScatteredGets(b *testing.B) {
 		}
 	}
 }
+
+// BenchmarkNextLogicalCollapse measures version-collapse against the
+// plain scan on a version-heavy tree: 2000 logical keys x 50 versions.
+// The delta-header skip's candidate win is the gap between these two.
+func BenchmarkNextLogicalCollapse(b *testing.B) {
+	const w = 12
+	cfg := node.Config{PageSize: 4096, GroupTarget: 16, SuffixWidth: w}
+	lc := layoutCases()[0]
+	m := newMemPager(cfg.PageSize)
+	tr := NewWriter(cfg, lc.leaf, lc.branch, 0, m)
+	for k := 0; k < 2000; k++ {
+		for v := 0; v < 50; v++ {
+			key := append([]byte(fmt.Sprintf("row/%06d/", k)), make([]byte, w)...)
+			key[len(key)-8] = byte(v >> 8)
+			key[len(key)-7] = byte(v)
+			if err := tr.Put(key, []byte("v")); err != nil {
+				b.Fatal(err)
+			}
+		}
+	}
+	m.commitAll()
+	rd := NewReader(cfg, lc.leaf, lc.branch, tr.Root(), m)
+	b.Run("collapse", func(b *testing.B) {
+		cur := rd.Cursor()
+		rows := 0
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if !cur.Valid() {
+				if !cur.First() {
+					b.Fatal(cur.Err())
+				}
+				rows = 0
+			}
+			rows++
+			if !cur.NextLogical() {
+				if rows != 2000 {
+					b.Fatalf("collapse surfaced %d rows", rows)
+				}
+				cur = rd.Cursor()
+			}
+		}
+		b.ReportMetric(50, "versions/row")
+	})
+	b.Run("plain-scan", func(b *testing.B) {
+		cur := rd.Cursor()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if !cur.Valid() {
+				if !cur.First() {
+					b.Fatal(cur.Err())
+				}
+			}
+			if !cur.Next() {
+				cur = rd.Cursor()
+			}
+		}
+	})
+}
+
+// BenchmarkSuffixWritePath measures put throughput on a suffix tree —
+// the workload where branch-bounds maintenance (widen per level,
+// recompute per rebuild) is on the write path.
+func BenchmarkSuffixWritePath(b *testing.B) {
+	const w = 12
+	for _, width := range []int{0, w} {
+		b.Run(fmt.Sprintf("suffix-%d", width), func(b *testing.B) {
+			cfg := node.Config{PageSize: 4096, GroupTarget: 16, SuffixWidth: width}
+			lc := layoutCases()[0]
+			m := newMemPager(cfg.PageSize)
+			tr := NewWriter(cfg, lc.leaf, lc.branch, 0, m)
+			rng := rand.New(rand.NewPCG(11, 12))
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				key := append([]byte(fmt.Sprintf("row/%06d/", rng.IntN(100_000))), make([]byte, w)...)
+				le2 := uint64(i)
+				for j := 0; j < 8; j++ {
+					key[len(key)-8+j] = byte(le2 >> (56 - 8*j))
+				}
+				if err := tr.Put(key, []byte("payload-16bytes!")); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
