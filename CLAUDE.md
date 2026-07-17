@@ -1,0 +1,76 @@
+# pando
+
+Single-process embedded storage engine for Go: copy-on-write B+/B-epsilon
+trees over mmap, zero-copy reads, shadow paging, no WAL. Two consumers:
+mindns (authoritative DNS; read-dominated, wire-format values) and protodb
+(protobuf database; layered MVCC over HLC-suffixed keys). Reference
+engines: grove (`../grove`, the single-process PoC this replaces) and gmdb
+(`../gmdb`, the multi-process sibling — knowledge flows both ways, code
+does not). Currently pure design stage: specs + measurement spikes, no
+engine code yet.
+
+## Repo map
+
+- `docs/specs/` — the stipulator-managed corpus (the contract). Overview
+  pins identity and root invariants; file-format pins the wire tier
+  (complete: both leaf layouts, both branch layouts, message buffers,
+  overflow, suffix bounds).
+- `docs/issues/` — the ledger (indexed in its README). Every deferred
+  design direction, optimization, and consumer-contract input lives here
+  with a `Lands:` trigger. This is where "what next" comes from.
+- `spike/` — measurement spikes, **its own Go module**. Not production
+  code; the evidence behind wire-tier decisions. Deleted when the real
+  implementation lands.
+- Measured numbers and losing candidates live in **commit messages** —
+  `git log` is the lab notebook. Recovery: `git log --all -- spike/`.
+
+## Toolchain
+
+- **stipulator** (spec compiler/verifier): `stipulator compile` and
+  `stipulator gate` from the repo root; the MCP server roots by cwd, so a
+  session started in this repo needs nothing. Design-stage idiom: every
+  requirement carries a gap with `covered(<itself>)` — declare per
+  requirement (the bulk `--req` form shares ONE landing condition; 22
+  gaps were once mis-targeted that way).
+- **Spike tests**: run from `spike/` (`cd spike && go test ./...`) — the
+  repo root has no go.mod, and `go test ./spike/...` from root fails.
+  NEVER pipe `go test` through `tail`/`grep` inside a `&&` chain: the
+  pipe launders the exit code and the guard becomes decorative (this
+  slipped through twice).
+- **Benchmarks**: the local laptop (Lunar Lake) is thermally jittery —
+  it once manufactured a 400ns delta for a 1.1ns effect via run
+  ordering. Decision-grade numbers come from the Hetzner box:
+  `ssh -i ~/.ssh/id root@95.217.193.82`, spike synced to
+  `/root/pando-spike`, run `taskset -c 2 go test ./<pkg>/ -run '^$'
+  -bench <X> -benchtime=300ms -count=10`, summarize with benchstat.
+  Governor is already set to performance. Cross-run absolute numbers on
+  ANY machine are not comparable — only within-run.
+- **pew** (benchmark provenance, `../pew`) is not installed yet;
+  **gomutant** is available; the future DST tier runs under the godst
+  fork toolchain (`~/repos/github.com/thegrumpylion/go`), protodb-style
+  (`dst` build tag) — see docs/issues/dst-verification.md.
+
+## Method (project-specific reinforcements)
+
+- Wire-tier decisions are spiked before they are specced: candidates
+  incl. naive controls, oracle + property tests first, corpora derived
+  from consumer contracts (the corpus IS the conclusion — both reviews
+  punished corpus bias hardest), benchmarks on both machines, adversarial
+  review per round, mutation-test every load-bearing fix. Retired
+  candidates stay in the spike with their numbers in the commit message.
+- Deterministic synthetic fixtures beat corpus-derived ones for fault
+  detection: corpus content can hide stomps by coincidence (a guard
+  mutant survived two corpus-based oracles and died only on a 0xAA
+  fixture).
+- Per-tree configuration is load-bearing, not a nicety: buffering
+  measured net-negative for burst-local workloads, so epsilon=1 must
+  stay free (the descend-identity invariant in the file-format spec).
+
+## Sibling repos (context sources)
+
+`../protodb` (its docs/specs/engine-interface.md + mvcc.md define what
+the MVCC layer needs), `../mindns` (docs/storage-design.md +
+docs/perf/query-path-benchmarks.md carry the DNS requirements and the
+latency targets), `../grove` (bench_dns_test.go has the query shapes;
+its docs/issues are known gaps pando resolves), `../gmdb` (specs are the
+backport source — see docs/issues/gmdb-backports.md).

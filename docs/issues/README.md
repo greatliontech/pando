@@ -3,6 +3,19 @@
 Deferred follow-ups. Each carries a `Lands:` trigger saying when it should
 be pulled in.
 
+- **[consumer-contracts](consumer-contracts.md)** — condensed digests of
+  what both consumers require of the engine API: protodb's MVCC-layer
+  needs (inverted-HLC suffix framing, range-tombstone support, GC/lease
+  machinery as layer logic, change feed) and mindns's operation set with
+  its latency targets. *Lands: when the engine API / transactions /
+  MVCC-support specs are authored.*
+- **[gmdb-backports](gmdb-backports.md)** — the prioritized mechanism
+  ledger from the multi-process sibling (anchored reclaim bound, RPL
+  hardening, commit headroom, corruption bounds, madvise, bulk load,
+  subtree retirement, maintenance loop, savepoints), with the
+  not-carried list. *Lands: when the durability / free-space / mmap /
+  transactions specs are authored.*
+
 - **[cursor-and-page-tier-lessons](cursor-and-page-tier-lessons.md)** —
   cursor full-key materialization needs one choke point whose failure
   cannot present as a valid entry; page packages stay pure over one page's
