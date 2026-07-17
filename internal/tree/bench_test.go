@@ -242,3 +242,21 @@ func BenchmarkSuffixWritePath(b *testing.B) {
 		})
 	}
 }
+
+// BenchmarkAbsentCorrelated is the NXDOMAIN shape: clusters of absent
+// probes falling in one leaf's range — the containment bounds' target.
+func BenchmarkAbsentCorrelated(b *testing.B) {
+	_, rd, keys := benchTree(b, layoutCases()[0], 100_000)
+	sort.Slice(keys, func(i, j int) bool { return bytes.Compare(keys[i], keys[j]) < 0 })
+	rng := rand.New(rand.NewPCG(13, 14))
+	b.ResetTimer()
+	for i := 0; i < b.N; i += 8 {
+		base := rng.IntN(len(keys) - 8)
+		for j := 0; j < 8; j++ {
+			probe := append(append([]byte{}, keys[base+j]...), '~')
+			if _, ok, err := rd.Get(probe); ok || err != nil {
+				b.Fatal(ok, err)
+			}
+		}
+	}
+}

@@ -1,6 +1,7 @@
 package tree
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 
@@ -68,6 +69,30 @@ type Tree struct {
 	hintGen  uint64
 	hintMiss uint8 // consecutive probe misses; the probe disarms at the cap
 
+	// The containment upgrade: the hinted leaf's stored key range,
+	// extracted lazily when correlation shows (a descent landing on the
+	// hinted leaf). Within [hintLo, hintHi] the leaf's routing window
+	// contains the probe, so absence in the leaf proves absence in the
+	// tree — the NXDOMAIN shape needs no descent. Not armed when either
+	// edge key is an overflow form: truncated resident bounds cannot
+	// prove containment.
+	hintBounds     bool
+	hintLo, hintHi []byte
+
+	// The rightmost write cache: after a write descent that took the
+	// rightmost pointer at every level, an append (key strictly above
+	// the tree's maximum) can reuse the cached path — no descent, no
+	// upsert probe (the key is absent by construction). Validity is
+	// structural: the root must be unchanged and the leaf still
+	// writable (savepoints freeze it, rollbacks deallocate it, batch
+	// ends recycle it — all fail the Writable check); deletes and
+	// rollbacks clear the flag as belt.
+	wcValid   bool
+	wcRoot    node.PageID
+	wcLeafID  node.PageID
+	wcLastKey []byte
+	wcPath    []level // the cache's OWN path copy: t.path is rewritten by every descent
+
 	dirty bool // root changed by this transaction
 }
 
@@ -92,6 +117,7 @@ func (t *Tree) ResetReader(cfg node.Config, leaf Leaf, branch Branch, root node.
 	t.r, t.w = r, nil
 	t.inlineT = cfg.InlineThreshold()
 	t.poisoned, t.tcErr, t.dirty = nil, nil, false
+	t.wcValid, t.hintBounds = false, false
 	t.gen++ // outstanding cursors on the previous state die
 }
 
@@ -114,6 +140,7 @@ func (t *Tree) SetRoot(root node.PageID, dirty bool) {
 	t.root, t.dirty = root, dirty
 	t.poisoned = nil
 	t.gen++ // outstanding cursors stand on discarded state
+	t.wcValid = false
 }
 
 // Poisoned returns the error that made the write state abort-only, or
@@ -214,7 +241,8 @@ func (t *Tree) Get(key []byte) (val []byte, ok bool, err error) {
 		return nil, false, nil
 	}
 	if t.hintID != 0 && t.hintGen == t.gen && t.hintID != t.root && t.hintMiss < 2 {
-		if v, ve, ok := t.hintProbe(key); ok {
+		v, ve, ok, absent := t.hintProbe(key)
+		if ok {
 			if ve != nil {
 				ext, err := t.extent(ve.Page, ve.Len)
 				if err != nil {
@@ -223,6 +251,9 @@ func (t *Tree) Get(key []byte) (val []byte, ok bool, err error) {
 				return ext, true, nil
 			}
 			return v, true, nil
+		}
+		if absent {
+			return nil, false, nil
 		}
 	}
 	id := t.root
@@ -235,10 +266,24 @@ func (t *Tree) Get(key []byte) (val []byte, ok bool, err error) {
 			return nil, false, err
 		}
 		if isLeaf {
+			if t.hintGen != t.gen {
+				// Bounds from another generation may describe a page id
+				// that an in-place rebuild has since repartitioned:
+				// trusting them would prove absence for keys that moved
+				// to a sibling. Fresh landing, fresh extraction.
+				t.hintBounds = false
+			}
 			if id == t.hintID {
 				// The hint would have answered: a burst of correlated
-				// reads re-arms a probe the miss streak had disarmed.
+				// reads re-arms a probe the miss streak had disarmed —
+				// and earns the containment extraction, so repeated
+				// absent probes in this leaf's range stop descending.
 				t.hintMiss = 0
+				if !t.hintBounds {
+					t.extractHintBounds(b)
+				}
+			} else {
+				t.hintBounds = false
 			}
 			t.hintID, t.hintGen = id, t.gen
 			v, ve, ok := t.leaf.Search(&t.cfg, b, key, &t.kb, t.tc)
@@ -271,27 +316,63 @@ func (t *Tree) Get(key []byte) (val []byte, ok bool, err error) {
 // verification is never marked verified, so the descent's own
 // VerifyPage of the same page repeats the check instead of dedup-
 // skipping it.
-func (t *Tree) hintProbe(key []byte) (val []byte, ve *node.ExtentRef, ok bool) {
+func (t *Tree) hintProbe(key []byte) (val []byte, ve *node.ExtentRef, ok, absent bool) {
 	b := t.r.Page(t.hintID)
 	if b == nil || node.TypeOf(b) != t.leaf.Type() {
 		t.hintMiss++
-		return nil, nil, false
+		return nil, nil, false, false
 	}
 	if t.cfg.Checksums {
 		if err := t.r.VerifyPage(t.hintID); err != nil {
 			t.hintMiss++
-			return nil, nil, false
+			return nil, nil, false, false
 		}
 	}
 	v, ve, found := t.leaf.Search(&t.cfg, b, key, &t.kb, t.tc)
 	if err := t.checkTC(); err != nil {
 		t.hintMiss++
-		return nil, nil, false
+		return nil, nil, false, false
 	}
 	if found {
 		t.hintMiss = 0
-	} else {
-		t.hintMiss++
+		if !t.hintBounds {
+			// A probe hit is correlation evidence, and the page is in
+			// hand: arm the containment bounds now.
+			t.extractHintBounds(b)
+		}
+		return v, ve, true, false
 	}
-	return v, ve, found
+	if t.hintBounds &&
+		bytes.Compare(key, t.hintLo) >= 0 && bytes.Compare(key, t.hintHi) <= 0 {
+		// Contained and absent from the leaf: absent from the tree —
+		// the containment proof, and a hit for the streak.
+		t.hintMiss = 0
+		return nil, nil, false, true
+	}
+	t.hintMiss++
+	return nil, nil, false, false
+}
+
+// extractHintBounds copies the leaf's first and last stored keys. An
+// overflow edge key leaves the bounds disarmed: its resident bytes
+// cannot bound containment safely.
+func (t *Tree) extractHintBounds(b []byte) {
+	n := node.Groups(b)
+	if n == 0 {
+		return
+	}
+	loOK, hiOK := false, false
+	first := true
+	t.leaf.DecodeGroup(&t.cfg, b, 0, &t.kb, func(k, v []byte, ke *node.KeyExtentRef, ve *node.ExtentRef) {
+		if first {
+			t.hintLo = append(t.hintLo[:0], k...)
+			loOK = ke == nil
+			first = false
+		}
+	})
+	t.leaf.DecodeGroup(&t.cfg, b, n-1, &t.kb, func(k, v []byte, ke *node.KeyExtentRef, ve *node.ExtentRef) {
+		t.hintHi = append(t.hintHi[:0], k...)
+		hiOK = ke == nil
+	})
+	t.hintBounds = loOK && hiOK
 }

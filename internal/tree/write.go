@@ -98,9 +98,64 @@ func (t *Tree) Put(key, val []byte) error {
 	return t.poison(t.put(key, val))
 }
 
-func (t *Tree) put(key, val []byte) error {
+// appendFast is the rightmost write cache's fast path: key is strictly
+// above the tree's maximum, so it belongs at the end of the cached
+// rightmost leaf — no descent, no upsert probe. Reports false (nothing
+// changed) when the cache is invalid or the fast insert cannot apply.
+func (t *Tree) appendFast(key, val []byte) (bool, error) {
+	if !t.wcValid || t.root != t.wcRoot || bytes.Compare(key, t.wcLastKey) <= 0 {
+		return false, nil
+	}
+	leafBuf := t.w.Writable(t.wcLeafID)
+	if leafBuf == nil {
+		t.wcValid = false
+		return false, nil
+	}
+	e, err := t.buildEntry(key, val)
+	if err != nil {
+		return false, err
+	}
+	if t.leaf.Insert(&t.cfg, leafBuf, &t.sc, e, t.tc) {
+		if err := t.checkTC(); err != nil {
+			return true, err
+		}
+		t.wcLastKey = append(t.wcLastKey[:0], key...)
+		t.widenPathBounds(t.wcPath, key)
+		t.dirty = true
+		return true, nil
+	}
+	if err := t.checkTC(); err != nil {
+		return true, err
+	}
+	up, _, err := t.splitLeaf(leafBuf, e, true)
+	if err != nil {
+		return true, err
+	}
+	if up != nil {
+		// The new right sibling is the rightmost leaf now (the appended
+		// key is by construction the merged set's last entry here).
+		t.wcLeafID = up.Ptr
+		deep, err := t.pushSep(t.wcPath, len(t.wcPath)-1, *up)
+		if err != nil {
+			return true, err
+		}
+		if deep {
+			// A branch split or root growth moved the leaf's ancestry
+			// off the cached path.
+			t.wcValid = false
+		}
+	}
+	t.wcLastKey = append(t.wcLastKey[:0], key...)
+	t.widenPathBounds(t.wcPath, key)
+	t.dirty = true
+	return true, nil
+}
+
+// buildEntry cuts key and value into their stored forms, writing
+// overflow extents as needed.
+func (t *Tree) buildEntry(key, val []byte) (node.Entry, error) {
 	if len(key) > math.MaxUint32 {
-		return fmt.Errorf("tree: key length %d exceeds the 4 GiB key bound", len(key))
+		return node.Entry{}, fmt.Errorf("tree: key length %d exceeds the 4 GiB key bound", len(key))
 	}
 	e := node.Entry{Key: key, Val: val}
 	if len(key) > t.inlineT {
@@ -112,6 +167,19 @@ func (t *Tree) put(key, val []byte) error {
 		e.ValExt = &node.ExtentRef{Page: head, Len: uint64(len(val))}
 		e.Val = nil
 	}
+	return e, nil
+}
+
+func (t *Tree) put(key, val []byte) error {
+	if done, err := t.appendFast(key, val); done {
+		return err
+	} else if err != nil {
+		return err
+	}
+	e, err := t.buildEntry(key, val)
+	if err != nil {
+		return err
+	}
 	if t.root == 0 {
 		id, buf := t.w.AllocRun(1)
 		if t.leaf.Build(&t.cfg, buf, []node.Entry{e}) != 1 {
@@ -121,7 +189,7 @@ func (t *Tree) put(key, val []byte) error {
 		t.dirty = true
 		return nil
 	}
-	path, leafBuf, _, rightmost, err := t.descendWrite(key)
+	path, leafBuf, leafID, rightmost, err := t.descendWrite(key)
 	if err != nil {
 		return err
 	}
@@ -138,21 +206,42 @@ func (t *Tree) put(key, val []byte) error {
 			return err
 		}
 		t.widenPathBounds(path, key)
+		// No arming here: a key satisfying "valid cache and strictly
+		// above its maximum" is consumed by appendFast before this path
+		// runs, and without a valid cache the previous maximum is
+		// unknown — "rightmost descent" alone does not prove the key
+		// landed last. A cold cache re-arms at the next rightmost split,
+		// where the merged set supplies the proof.
 		return nil
 	}
 	if err := t.checkTC(); err != nil {
 		return err
 	}
-	up, err := t.splitLeaf(leafBuf, e, rightmost)
+	up, appendedLast, err := t.splitLeaf(leafBuf, e, rightmost)
 	if err != nil {
 		return err
 	}
+	deep := false
 	if up != nil {
-		if err := t.pushSep(path, len(path)-1, *up); err != nil {
+		if appendedLast {
+			leafID = up.Ptr // the appended entry sits in the new sibling
+		}
+		if deep, err = t.pushSep(path, len(path)-1, *up); err != nil {
 			return err
 		}
 	}
 	t.widenPathBounds(path, key)
+	// Cold arming needs proof the key is the tree maximum: a rightmost
+	// descent whose merged entry set ended with the key — and a path
+	// that is still the leaf's true ancestry (no branch split or root
+	// growth moved it).
+	if rightmost && appendedLast && !deep {
+		t.wcValid, t.wcRoot, t.wcLeafID = true, t.root, leafID
+		t.wcLastKey = append(t.wcLastKey[:0], key...)
+		t.wcPath = append(t.wcPath[:0], path...)
+	} else if deep {
+		t.wcValid = false
+	}
 	return nil
 }
 
@@ -162,19 +251,20 @@ func (t *Tree) put(key, val []byte) error {
 // biases the pivot at the tree's right edge: the page stays full and
 // the new sibling opens nearly empty, so ascending inserts do not
 // strand half-full pages.
-func (t *Tree) splitLeaf(page []byte, e node.Entry, rightEdge bool) (*node.Sep, error) {
+func (t *Tree) splitLeaf(page []byte, e node.Entry, rightEdge bool) (up *node.Sep, appendedLast bool, err error) {
 	cfg := &t.cfg
 	ents := node.MergedEntries(cfg, t.leaf, page, &t.sc, &e, t.tc)
 	if err := t.checkTC(); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	n := len(ents)
-	rightEdge = rightEdge && bytes.Equal(ents[n-1].Key, e.Key)
+	appendedLast = bytes.Equal(ents[n-1].Key, e.Key)
+	rightEdge = rightEdge && appendedLast
 	stage := node.StagingPage(cfg, &t.sc)
 	kmax := t.leaf.Build(cfg, stage, ents)
 	if kmax == n {
 		copy(page[:cfg.PageSize], stage)
-		return nil, nil
+		return nil, appendedLast, nil
 	}
 	kmax = min(kmax, n-1)
 	// Smallest k whose suffix fits one page; fitting is monotone in k on
@@ -196,7 +286,7 @@ func (t *Tree) splitLeaf(page []byte, e node.Entry, rightEdge bool) (*node.Sep, 
 		// two-worst-case-entries guarantee behind the inline threshold —
 		// which is why Config.Validate caps InlineT at the derived
 		// maximum). Loud, not silent, if analysis is ever wrong.
-		return nil, fmt.Errorf("%w: leaf split found no feasible pivot (%d entries, kmin %d, kmax %d)",
+		return nil, false, fmt.Errorf("%w: leaf split found no feasible pivot (%d entries, kmin %d, kmax %d)",
 			ErrCorrupt, n, kmin, kmax)
 	}
 	var k int
@@ -207,17 +297,17 @@ func (t *Tree) splitLeaf(page []byte, e node.Entry, rightEdge bool) (*node.Sep, 
 	}
 	rid, rbuf := t.w.AllocRun(1)
 	if t.leaf.Build(cfg, page, ents[:k]) != k {
-		return nil, fmt.Errorf("%w: feasible left pivot failed to build", ErrCorrupt)
+		return nil, false, fmt.Errorf("%w: feasible left pivot failed to build", ErrCorrupt)
 	}
 	if t.leaf.Build(cfg, rbuf, ents[k:]) != n-k {
-		return nil, fmt.Errorf("%w: feasible right pivot failed to build", ErrCorrupt)
+		return nil, false, fmt.Errorf("%w: feasible right pivot failed to build", ErrCorrupt)
 	}
 	sep, err := t.separator(ents[k-1], ents[k])
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	sep.Ptr = rid
-	return &sep, nil
+	return &sep, appendedLast, nil
 }
 
 // balancedPivot picks the pivot that halves the full-byte weight,
@@ -333,38 +423,43 @@ func (t *Tree) widenPathBounds(path []level, key []byte) {
 }
 
 // pushSep inserts s into the branch at path index li, splitting upward
-// as needed; li -1 grows a new root above the current one.
-func (t *Tree) pushSep(path []level, li int, s node.Sep) error {
+// as needed; li -1 grows a new root above the current one. deep reports
+// that the insertion went past the immediate parent (a branch split or
+// root growth) — the rightmost write cache's path is stale then.
+func (t *Tree) pushSep(path []level, li int, s node.Sep) (deep bool, err error) {
 	if li < 0 {
 		id, buf := t.w.AllocRun(1)
 		if t.branch.Build(&t.cfg, buf, []node.Sep{s}, t.root) != 1 {
-			return fmt.Errorf("%w: single separator does not fit an empty branch", ErrCorrupt)
+			return true, fmt.Errorf("%w: single separator does not fit an empty branch", ErrCorrupt)
 		}
 		if err := t.recomputeBranchBounds(buf); err != nil {
-			return err
+			return true, err
 		}
 		t.root = id
-		return nil
+		return true, nil
 	}
 	lv := &path[li]
 	if t.branch.InsertSep(&t.cfg, lv.buf, s, t.tc) {
-		return t.checkTC()
+		return false, t.checkTC()
 	}
 	if err := t.checkTC(); err != nil {
-		return err
+		return false, err
 	}
 	ok, err := t.rebuildInsertSep(lv.buf, s)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if ok {
-		return nil
+		return false, nil
 	}
 	up, err := t.splitBranch(lv.buf, s)
 	if err != nil {
-		return err
+		return true, err
 	}
-	return t.pushSep(path, li-1, up)
+	if _, err := t.pushSep(path, li-1, up); err != nil {
+		return true, err
+	}
+	return true, nil
 }
 
 // rebuildInsertSep re-encodes the branch with s merged — the ordinary
@@ -467,6 +562,7 @@ func (t *Tree) Delete(key []byte) (bool, error) {
 		return false, err
 	}
 	t.gen++
+	t.wcValid = false // a delete may empty and unlink the cached leaf
 	ok, err := t.del(key)
 	return ok, t.poison(err)
 }
