@@ -5,7 +5,7 @@ be pulled in.
 
 - **[consumer-contracts](consumer-contracts.md)** — condensed digests of
   what both consumers require of the engine API: protodb's MVCC-layer
-  needs (inverted-HLC suffix framing, range-tombstone support, GC/lease
+  needs (inverted-HLC version suffix, range-tombstone support, GC/lease
   machinery as layer logic, change feed) and mindns's operation set with
   its latency targets. *Lands: when the engine API / transactions /
   MVCC-support specs are authored.*
@@ -16,6 +16,12 @@ be pulled in.
   not-carried list. *Lands: when the durability / free-space / mmap /
   transactions specs are authored.*
 
+- **[gate-1-spikes](gate-1-spikes.md)** — the two pre-engine falsifiers
+  on protodb's workload shape: write amplification under the raft
+  apply-batch pattern and space amplification under a long-lived pin,
+  rivaled against Pebble on identical traces with pre-registered verdict
+  criteria; gate-2 quantification items parked alongside. *Lands: before
+  any engine build-out — the verdicts are its precondition.*
 - **[cursor-and-page-tier-lessons](cursor-and-page-tier-lessons.md)** —
   cursor full-key materialization needs one choke point whose failure
   cannot present as a valid entry; page packages stay pure over one page's

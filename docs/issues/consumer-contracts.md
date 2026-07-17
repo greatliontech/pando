@@ -13,9 +13,19 @@ fixed-width version suffix, already in the overview.
 
 ## protodb (the MVCC layer above the engine)
 
-Versions are key-suffix HLC timestamps, framed 0x00 + 12 bytes + 0x0d,
-stored bit-inverted so newest-first ordering IS byte order — this is what
-dissolved the custom-comparator requirement. What the engine must supply:
+Versions are key-suffix HLC timestamps, stored as a bare 12-byte
+bit-inverted HLC (complemented wall then complemented logical) so
+ascending byte order IS newest-first — this is what dissolved the
+custom-comparator requirement. protodb's own substrate audit
+(@ 10b0ea09, 2026-07-17) confirms the mapping from its side: the current
+0x00-sentinel + 0x0d-length framing exists solely so Pebble's Split can
+recover the suffix boundary from key bytes — under a per-tree declared
+width it is dead structure and drops (a protodb-side directory-format
+break its comparer-name lock already classifies as such); the retired
+complemented-HLC draft's NextPrefix objection was specific to Pebble's
+self-describing Split model and is void under a declared width; and
+empty-suffix-sorts-first comes free, a bare prefix being
+byte-lex-smaller than any suffixed key. What the engine must supply:
 
 - ordered KV with atomic multi-tree commit (data + index + intent + meta
   + chg + range-fragment trees under one root swap) — grove-shaped,
@@ -35,16 +45,51 @@ dissolved the custom-comparator requirement. What the engine must supply:
 - change feed: chg tree keyed (commit-HLC, seq), monotone under the
   serialized commit order; head-floor truncation
 - per-page suffix wall-clock bounds for changed-since-T pruning (in the
-  file-format spec; cold-subtree skipper, not a time-travel accelerator)
+  file-format spec; cold-subtree skipper, not a time-travel accelerator);
+  the bounds union raw suffix bytes, so under inverted storage the
+  consumer maps its plain [lo, hi] window to inverted byte bounds
+  (min byte = newest) — the conservative over-cover semantics survive
+  unchanged
+- chg tree carries over with NO change: keyed marker byte + plain
+  big-endian 12-byte HLC core + big-endian seq, already byte-order =
+  time-order in the key body, comparator-free — it maps as a plain
+  no-suffix tree
+- keyspace-to-tree boundary: as of the audit, every MVCC keyspace holds
+  only versioned stored keys (no-version forms appear only as bounds or
+  synthesized keys), so each maps cleanly to one tree with the declared
+  fixed-width suffix; the plain keyspaces (meta, txn, intent, chg)
+  declare no suffix. Mixed-suffix content inside one tree does not
+  arise today — keeping it that way is a per-keyspace discipline
+  protodb owns, not something the engine checks (see
+  consumer-tree-mapping)
 - bulk ingest at caller-supplied HLC (backfill, replication snapshot
   recovery, PITR rebuild — all bottom-up bulk loads; replaces SST ingest)
 - drain-gate close; open-snapshot accounting in the stats surface
+- an engine-native write-pressure/health signal: protodb's admission
+  control keys on substrate telemetry behind a contract-frozen
+  observability surface, and protodb must restate that contract against
+  whatever the engine exposes; the audit fixes only that the LSM forms
+  drop — candidate engine-side classes (dirty-page backlog, reclaim
+  debt) are this digest's sketch, not protodb's requirement
 
-Dropped as Pebble-incidental: LSM health signals (write stalls,
-compaction pressure), merge operators (excluded by protodb; made
-unrepresentable here), comparer-name manifests (format versioning covers
-it). Write shape: short apply-batches through group commit — protodb
-does its own transaction concurrency above.
+Dropped as Pebble-incidental: LSM health signals in their Pebble form
+(write stalls, compaction pressure — the pressure need itself survives
+engine-native, see the bullet above), merge operators (the audit
+confirms no custom Merger is composed anywhere; made unrepresentable
+here), comparer-name manifests (format versioning covers it), EFOS
+(wired nowhere in protodb, parked there as a pure optimization — its
+pin-cost concern retargets to pinned-root reclamation economics,
+measured by the gate-1 space-amp spike). Write shape: short
+apply-batches through group commit — protodb does its own transaction
+concurrency above.
+
+One protodb-side item gates the swap, recorded here so the dependency
+is visible: protodb's encoding spec declares engine-portability an
+explicit non-goal and prices the B+tree contingency against missing
+analogues, parts of which this design now supplies (suffix bounds,
+next-logical-skip, the tombstone-set reconciliation); that clause
+routes through protodb's spec-amend channel before any swap work
+starts.
 
 Architecture guidance from the feature census: protodb's columnar cold
 tier is a mini-LSM regardless of substrate (immutable multi-megabyte row

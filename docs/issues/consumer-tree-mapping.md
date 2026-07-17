@@ -16,3 +16,13 @@ a known weak point (full registry scan per listing, per-transaction
 lock-acquisition costs linear in trees touched); the registry design
 should treat tree count in the tens of thousands as the sizing target,
 not the pathology.
+
+protodb's keyspace census (its substrate audit @ 10b0ea09) supplies the
+first concrete mapping input: as of the audit, every MVCC keyspace
+holds only versioned stored keys (no-version forms appear only as
+bounds or synthesized keys), so each maps cleanly to one tree with the
+declared fixed-width version suffix; the plain keyspaces (meta, txn,
+intent, chg) declare no suffix. Mixed-suffix content inside one tree
+does not arise today — keeping it that way is a per-keyspace discipline
+the consumer owns; the suffix declaration is decided once per
+keyspace-to-tree mapping.
