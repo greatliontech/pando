@@ -1,8 +1,10 @@
 package tree
 
 import (
+	"bytes"
 	"fmt"
 	"math/rand/v2"
+	"sort"
 	"testing"
 
 	"github.com/greatliontech/pando/internal/node"
@@ -82,5 +84,76 @@ func BenchmarkTreeAscendingPut(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+// BenchmarkCursorScan is full-tree iteration throughput.
+func BenchmarkCursorScan(b *testing.B) {
+	for _, lc := range layoutCases()[:2] {
+		b.Run(lc.name, func(b *testing.B) {
+			_, rd, keys := benchTree(b, lc, 100_000)
+			b.ResetTimer()
+			n := 0
+			cur := rd.Cursor()
+			for i := 0; i < b.N; i++ {
+				if !cur.Valid() {
+					if !cur.First() {
+						b.Fatal(cur.Err())
+					}
+				}
+				n += len(cur.Key())
+				if !cur.Next() {
+					cur = rd.Cursor()
+				}
+			}
+			_ = keys
+		})
+	}
+}
+
+// BenchmarkSeekGE is cold-position latency.
+func BenchmarkSeekGE(b *testing.B) {
+	for _, lc := range layoutCases()[:2] {
+		b.Run(lc.name, func(b *testing.B) {
+			_, rd, keys := benchTree(b, lc, 100_000)
+			rng := rand.New(rand.NewPCG(5, 6))
+			cur := rd.Cursor()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if !cur.SeekGE(keys[rng.IntN(len(keys))]) {
+					b.Fatal(cur.Err())
+				}
+			}
+		})
+	}
+}
+
+// BenchmarkCorrelatedGets is the DNS query shape: clusters of adjacent
+// gets within one view — the descent hint's target. BenchmarkScatteredGets
+// is its adversary: uncorrelated probes where the hint mostly misses and
+// only costs.
+func BenchmarkCorrelatedGets(b *testing.B) {
+	_, rd, keys := benchTree(b, layoutCases()[0], 100_000)
+	sort.Slice(keys, func(i, j int) bool { return bytes.Compare(keys[i], keys[j]) < 0 })
+	rng := rand.New(rand.NewPCG(7, 8))
+	b.ResetTimer()
+	for i := 0; i < b.N; i += 8 {
+		base := rng.IntN(len(keys) - 8)
+		for j := 0; j < 8; j++ {
+			if _, ok, err := rd.Get(keys[base+j]); !ok || err != nil {
+				b.Fatal(ok, err)
+			}
+		}
+	}
+}
+
+func BenchmarkScatteredGets(b *testing.B) {
+	_, rd, keys := benchTree(b, layoutCases()[0], 100_000)
+	rng := rand.New(rand.NewPCG(9, 10))
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, ok, err := rd.Get(keys[rng.IntN(len(keys))]); !ok || err != nil {
+			b.Fatal(ok, err)
+		}
 	}
 }

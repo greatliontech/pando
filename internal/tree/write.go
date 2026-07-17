@@ -94,6 +94,7 @@ func (t *Tree) Put(key, val []byte) error {
 	if err := t.gate(); err != nil {
 		return err
 	}
+	t.gen++
 	return t.poison(t.put(key, val))
 }
 
@@ -133,7 +134,11 @@ func (t *Tree) put(key, val []byte) error {
 		t.retireFreed(freed)
 	}
 	if t.leaf.Insert(&t.cfg, leafBuf, &t.sc, e, t.tc) {
-		return t.checkTC()
+		if err := t.checkTC(); err != nil {
+			return err
+		}
+		t.widenPathBounds(path, key)
+		return nil
 	}
 	if err := t.checkTC(); err != nil {
 		return err
@@ -142,10 +147,13 @@ func (t *Tree) put(key, val []byte) error {
 	if err != nil {
 		return err
 	}
-	if up == nil { // re-encode absorbed the insert without splitting
-		return nil
+	if up != nil {
+		if err := t.pushSep(path, len(path)-1, *up); err != nil {
+			return err
+		}
 	}
-	return t.pushSep(path, len(path)-1, *up)
+	t.widenPathBounds(path, key)
+	return nil
 }
 
 // splitLeaf distributes the leaf's entries plus e across the page and a
@@ -287,6 +295,43 @@ func lcpLen(a, b []byte) int {
 	return i
 }
 
+// recomputeBranchBounds recomputes a rebuilt branch page's suffix
+// bounds exactly, as the union of its children's — a fresh Build resets
+// the pair to the empty interval, and an unmaintained interior page
+// would under-cover: a false skip for any consumer pruning by bounds.
+func (t *Tree) recomputeBranchBounds(page []byte) error {
+	if t.cfg.SuffixWidth == 0 {
+		return nil
+	}
+	kids := t.sc2kids[:0]
+	kids = append(kids, t.branch.Ptr0(&t.cfg, page))
+	t.branch.DecodeAll(&t.cfg, page, &t.kb, func(s node.Sep) {
+		kids = append(kids, s.Ptr)
+	})
+	t.sc2kids = kids
+	for _, kid := range kids {
+		cb, err := t.page(kid)
+		if err != nil {
+			return err
+		}
+		mn, mx := node.SuffixBounds(&t.cfg, cb)
+		node.WidenSuffixBoundsPair(&t.cfg, page, mn, mx)
+	}
+	return nil
+}
+
+// widenPathBounds widens every branch on the write path with the placed
+// key's suffix region — the widen-on-mutation half of interior
+// maintenance (rebuild sites recompute exactly instead).
+func (t *Tree) widenPathBounds(path []level, key []byte) {
+	if t.cfg.SuffixWidth == 0 {
+		return
+	}
+	for i := range path {
+		node.WidenSuffixBoundsKey(&t.cfg, path[i].buf, key)
+	}
+}
+
 // pushSep inserts s into the branch at path index li, splitting upward
 // as needed; li -1 grows a new root above the current one.
 func (t *Tree) pushSep(path []level, li int, s node.Sep) error {
@@ -294,6 +339,9 @@ func (t *Tree) pushSep(path []level, li int, s node.Sep) error {
 		id, buf := t.w.AllocRun(1)
 		if t.branch.Build(&t.cfg, buf, []node.Sep{s}, t.root) != 1 {
 			return fmt.Errorf("%w: single separator does not fit an empty branch", ErrCorrupt)
+		}
+		if err := t.recomputeBranchBounds(buf); err != nil {
+			return err
 		}
 		t.root = id
 		return nil
@@ -334,6 +382,9 @@ func (t *Tree) rebuildInsertSep(page []byte, s node.Sep) (bool, error) {
 		return false, nil
 	}
 	copy(page[:t.cfg.PageSize], stage)
+	if err := t.recomputeBranchBounds(page); err != nil {
+		return false, err
+	}
 	return true, nil
 }
 
@@ -379,6 +430,12 @@ func (t *Tree) splitBranch(page []byte, s node.Sep) (node.Sep, error) {
 	if t.branch.Build(cfg, page, seps[:m], p0) != m {
 		return node.Sep{}, fmt.Errorf("%w: feasible left pivot failed to build", ErrCorrupt)
 	}
+	if err := t.recomputeBranchBounds(rbuf); err != nil {
+		return node.Sep{}, err
+	}
+	if err := t.recomputeBranchBounds(page); err != nil {
+		return node.Sep{}, err
+	}
 	return up, nil
 }
 
@@ -409,6 +466,7 @@ func (t *Tree) Delete(key []byte) (bool, error) {
 	if err := t.gate(); err != nil {
 		return false, err
 	}
+	t.gen++
 	ok, err := t.del(key)
 	return ok, t.poison(err)
 }
@@ -501,6 +559,9 @@ func (t *Tree) removeEmpty(path []level, emptyID node.PageID) error {
 		if t.branch.Build(&t.cfg, lv.buf, seps[1:], p0) != len(seps)-1 {
 			return fmt.Errorf("%w: separator subset failed to rebuild", ErrCorrupt)
 		}
+		if err := t.recomputeBranchBounds(lv.buf); err != nil {
+			return err
+		}
 	} else {
 		s := seps[lv.idx]
 		if s.KeyExt != nil {
@@ -509,6 +570,9 @@ func (t *Tree) removeEmpty(path []level, emptyID node.PageID) error {
 		rest := append(seps[:lv.idx:lv.idx], seps[lv.idx+1:]...)
 		if t.branch.Build(&t.cfg, lv.buf, rest, t.branch.Ptr0(&t.cfg, lv.buf)) != len(rest) {
 			return fmt.Errorf("%w: separator subset failed to rebuild", ErrCorrupt)
+		}
+		if err := t.recomputeBranchBounds(lv.buf); err != nil {
+			return err
 		}
 	}
 	if node.Count(lv.buf) == 0 {

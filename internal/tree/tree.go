@@ -47,10 +47,26 @@ type Tree struct {
 	// the residue durable.
 	poisoned error
 
-	sc    node.Scratch
-	kb    []byte  // key-reconstruction buffer for searches
-	path  []level // write-descent scratch
-	tcErr error   // deferred extent-read error from a TailCompare
+	sc      node.Scratch
+	kb      []byte        // key-reconstruction buffer for searches
+	path    []level       // write-descent scratch
+	sc2kids []node.PageID // bounds-recompute scratch
+	tcErr   error         // deferred extent-read error from a TailCompare
+
+	// gen counts mutations; cursors capture it at open and refuse to
+	// run once it moves — their decoded position stands on pages a
+	// mutation may have rebuilt or retired.
+	gen uint64
+
+	// The descent hint: the last leaf a Get landed on. A hit in the
+	// hinted leaf is proof-positive — a stored key routes to exactly one
+	// leaf, so finding it anywhere IS the answer — while absence proves
+	// nothing and falls through to a full descent. Correlated point
+	// reads (a DNS query's ancestor walk) skip most descents this way;
+	// the generation guard kills the hint on any mutation.
+	hintID   node.PageID
+	hintGen  uint64
+	hintMiss uint8 // consecutive probe misses; the probe disarms at the cap
 
 	dirty bool // root changed by this transaction
 }
@@ -76,6 +92,7 @@ func (t *Tree) ResetReader(cfg node.Config, leaf Leaf, branch Branch, root node.
 	t.r, t.w = r, nil
 	t.inlineT = cfg.InlineThreshold()
 	t.poisoned, t.tcErr, t.dirty = nil, nil, false
+	t.gen++ // outstanding cursors on the previous state die
 }
 
 // ResetWriter re-points t at a writable view, keeping its buffers.
@@ -96,6 +113,7 @@ func (t *Tree) Dirty() bool { return t.dirty }
 func (t *Tree) SetRoot(root node.PageID, dirty bool) {
 	t.root, t.dirty = root, dirty
 	t.poisoned = nil
+	t.gen++ // outstanding cursors stand on discarded state
 }
 
 // Poisoned returns the error that made the write state abort-only, or
@@ -195,6 +213,18 @@ func (t *Tree) Get(key []byte) (val []byte, ok bool, err error) {
 	if t.root == 0 {
 		return nil, false, nil
 	}
+	if t.hintID != 0 && t.hintGen == t.gen && t.hintID != t.root && t.hintMiss < 2 {
+		if v, ve, ok := t.hintProbe(key); ok {
+			if ve != nil {
+				ext, err := t.extent(ve.Page, ve.Len)
+				if err != nil {
+					return nil, false, err
+				}
+				return ext, true, nil
+			}
+			return v, true, nil
+		}
+	}
 	id := t.root
 	for depth := 0; ; depth++ {
 		if depth > maxDepth {
@@ -205,6 +235,12 @@ func (t *Tree) Get(key []byte) (val []byte, ok bool, err error) {
 			return nil, false, err
 		}
 		if isLeaf {
+			if id == t.hintID {
+				// The hint would have answered: a burst of correlated
+				// reads re-arms a probe the miss streak had disarmed.
+				t.hintMiss = 0
+			}
+			t.hintID, t.hintGen = id, t.gen
 			v, ve, ok := t.leaf.Search(&t.cfg, b, key, &t.kb, t.tc)
 			if err := t.checkTC(); err != nil {
 				return nil, false, err
@@ -226,4 +262,36 @@ func (t *Tree) Get(key []byte) (val []byte, ok bool, err error) {
 			return nil, false, err
 		}
 	}
+}
+
+// hintProbe searches the hinted leaf. Only a positive hit is
+// meaningful; every failure mode — unreadable page, foreign type, a
+// comparator error, plain absence — reports a miss and the caller runs
+// the full descent, which surfaces real corruption properly: a FAILED
+// verification is never marked verified, so the descent's own
+// VerifyPage of the same page repeats the check instead of dedup-
+// skipping it.
+func (t *Tree) hintProbe(key []byte) (val []byte, ve *node.ExtentRef, ok bool) {
+	b := t.r.Page(t.hintID)
+	if b == nil || node.TypeOf(b) != t.leaf.Type() {
+		t.hintMiss++
+		return nil, nil, false
+	}
+	if t.cfg.Checksums {
+		if err := t.r.VerifyPage(t.hintID); err != nil {
+			t.hintMiss++
+			return nil, nil, false
+		}
+	}
+	v, ve, found := t.leaf.Search(&t.cfg, b, key, &t.kb, t.tc)
+	if err := t.checkTC(); err != nil {
+		t.hintMiss++
+		return nil, nil, false
+	}
+	if found {
+		t.hintMiss = 0
+	} else {
+		t.hintMiss++
+	}
+	return v, ve, found
 }

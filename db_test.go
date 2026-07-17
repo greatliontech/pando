@@ -341,3 +341,99 @@ func TestTxAPIErrors(t *testing.T) {
 		t.Fatalf("update after close: %v", err)
 	}
 }
+
+// TestPublicCursor drives the cursor through the public surface: full
+// scan against sorted inserts, a prefix scan bounded by PrefixEnd, and
+// version collapse on a suffix tree.
+func TestPublicCursor(t *testing.T) {
+	db, _ := openTemp(t, Options{})
+	defer db.Close()
+	if err := db.Update(func(tx *Tx) error {
+		plain, err := tx.CreateTree("plain", TreeConfig{})
+		if err != nil {
+			return err
+		}
+		for z := 0; z < 4; z++ {
+			for i := 0; i < 500; i++ {
+				if err := plain.Put([]byte(fmt.Sprintf("zone%d/rec%04d", z, i)), []byte("v")); err != nil {
+					return err
+				}
+			}
+		}
+		vers, err := tx.CreateTree("vers", TreeConfig{SuffixWidth: 12})
+		if err != nil {
+			return err
+		}
+		suffix := func(v byte) []byte { s := make([]byte, 12); s[0] = v; return s }
+		for i := 0; i < 100; i++ {
+			for v := byte(1); v <= 3; v++ {
+				k := append([]byte(fmt.Sprintf("row%03d/", i)), suffix(v)...)
+				if err := vers.Put(k, []byte{v}); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.View(func(tx *Tx) error {
+		plain, err := tx.Tree("plain")
+		if err != nil {
+			return err
+		}
+		cur := plain.Cursor()
+		n := 0
+		var prev []byte
+		for ok := cur.First(); ok; ok = cur.Next() {
+			if prev != nil && bytes.Compare(prev, cur.Key()) >= 0 {
+				return fmt.Errorf("order violation at %q", cur.Key())
+			}
+			prev = append(prev[:0], cur.Key()...)
+			n++
+		}
+		if err := cur.Err(); err != nil {
+			return err
+		}
+		if n != 2000 {
+			return fmt.Errorf("scan surfaced %d, want 2000", n)
+		}
+		// Prefix scan: zone2 exactly.
+		prefix := []byte("zone2/")
+		end := PrefixEnd(prefix)
+		count := 0
+		for ok := cur.SeekGE(prefix); ok && bytes.Compare(cur.Key(), end) < 0; ok = cur.Next() {
+			if !bytes.HasPrefix(cur.Key(), prefix) {
+				return fmt.Errorf("prefix scan leaked %q", cur.Key())
+			}
+			count++
+		}
+		if count != 500 {
+			return fmt.Errorf("prefix scan surfaced %d, want 500", count)
+		}
+		// Version collapse: one entry per logical row, the smallest
+		// suffix (newest under inversion) each.
+		vers, err := tx.Tree("vers")
+		if err != nil {
+			return err
+		}
+		vcur := vers.Cursor()
+		rows := 0
+		for ok := vcur.First(); ok; ok = vcur.NextLogical() {
+			v, err := vcur.Value()
+			if err != nil {
+				return err
+			}
+			if len(v) != 1 || v[0] != 1 {
+				return fmt.Errorf("collapse at %q picked version %v, want the first", vcur.Key(), v)
+			}
+			rows++
+		}
+		if rows != 100 {
+			return fmt.Errorf("collapse surfaced %d rows, want 100", rows)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}

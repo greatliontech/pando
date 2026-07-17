@@ -409,3 +409,68 @@ func (tx *Tx) flushRegistry() error {
 	}
 	return nil
 }
+
+// Cursor iterates a tree in key order: First/Last/SeekGE/SeekLT
+// position it, Next/Prev/NextLogical move it. Key and Value views are
+// valid until the next positioning call; the cursor itself — like every
+// handle — dies when the transaction's closure returns, and any
+// mutation of the tree invalidates it.
+type Cursor struct {
+	c *tree.Cursor
+}
+
+// Cursor opens a cursor over the tree's current state.
+func (t *Tree) Cursor() *Cursor { return &Cursor{c: t.t.Cursor()} }
+
+// First positions at the smallest key.
+func (c *Cursor) First() bool { return c.c.First() }
+
+// Last positions at the greatest key.
+func (c *Cursor) Last() bool { return c.c.Last() }
+
+// SeekGE positions at the first entry with key >= probe.
+func (c *Cursor) SeekGE(probe []byte) bool { return c.c.SeekGE(probe) }
+
+// SeekLT positions at the last entry with key < probe — the strict
+// predecessor. (The strict successor composes: SeekGE, then Next on an
+// exact hit.)
+func (c *Cursor) SeekLT(probe []byte) bool { return c.c.SeekLT(probe) }
+
+// Next advances to the following entry.
+func (c *Cursor) Next() bool { return c.c.Next() }
+
+// Prev steps to the preceding entry.
+func (c *Cursor) Prev() bool { return c.c.Prev() }
+
+// NextLogical advances past the remaining versions of the current
+// logical key (per the tree's declared suffix width), landing on the
+// next logical key's first entry.
+func (c *Cursor) NextLogical() bool { return c.c.NextLogical() }
+
+// Valid reports whether the cursor stands on an entry; Err
+// distinguishes failure from exhaustion.
+func (c *Cursor) Valid() bool { return c.c.Valid() }
+
+// Err returns the error that invalidated the cursor, if any.
+func (c *Cursor) Err() error { return c.c.Err() }
+
+// Key returns the current full key, valid until the next positioning
+// call.
+func (c *Cursor) Key() []byte { return c.c.Key() }
+
+// Value returns the current value, borrowed from the snapshot.
+func (c *Cursor) Value() ([]byte, error) { return c.c.Value() }
+
+// PrefixEnd returns the smallest key greater than every key carrying
+// prefix — the exclusive upper bound of a prefix scan. nil means no
+// such key exists (the prefix is empty or all 0xFF): scan to the end.
+func PrefixEnd(prefix []byte) []byte {
+	for i := len(prefix) - 1; i >= 0; i-- {
+		if prefix[i] != 0xff {
+			end := append([]byte(nil), prefix[:i+1]...)
+			end[i]++
+			return end
+		}
+	}
+	return nil
+}

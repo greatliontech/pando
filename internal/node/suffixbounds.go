@@ -1,5 +1,7 @@
 package node
 
+import "bytes"
+
 // Per-page suffix bounds: a 16-byte min/max pair over the bound regions of
 // every version suffix reachable through the page, maintained
 // conservatively — widened on mutation, never narrowed in place, recomputed
@@ -72,4 +74,26 @@ func lessBytes(a, b []byte) bool {
 		}
 	}
 	return false
+}
+
+// WidenSuffixBoundsKey widens page p's bounds with key's suffix region;
+// a key without a suffix contributes nothing. The tree tier calls this
+// on every branch of a write descent — interior maintenance rides the
+// copy-on-write path rewrite.
+func WidenSuffixBoundsKey(c *Config, p []byte, key []byte) {
+	widenSuffixBoundsKey(c, p, key)
+}
+
+// WidenSuffixBoundsPair widens page p's bounds with a child's [mn, mx]
+// pair. An empty-interval child (min all-FF, max all-00) contributes
+// nothing by construction.
+func WidenSuffixBoundsPair(c *Config, p []byte, mn, mx [boundLen]byte) {
+	pmn := p[suffixBoundsOff : suffixBoundsOff+boundLen]
+	pmx := p[suffixBoundsOff+boundLen : suffixBoundsOff+2*boundLen]
+	if bytes.Compare(mn[:], pmn) < 0 {
+		copy(pmn, mn[:])
+	}
+	if bytes.Compare(mx[:], pmx) > 0 {
+		copy(pmx, mx[:])
+	}
 }
