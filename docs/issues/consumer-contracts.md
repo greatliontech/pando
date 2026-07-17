@@ -79,7 +79,8 @@ confirms no custom Merger is composed anywhere; made unrepresentable
 here), comparer-name manifests (format versioning covers it), EFOS
 (wired nowhere in protodb, parked there as a pure optimization — its
 pin-cost concern retargets to pinned-root reclamation economics,
-measured by the gate-1 space-amp spike). Write shape: short
+measured by the pin-cost comparison in pebble-comparison). Write
+shape: short
 apply-batches through group commit — protodb does its own transaction
 concurrency above.
 
