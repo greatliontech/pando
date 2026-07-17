@@ -127,6 +127,8 @@ DirectA 1062/992/20; CNAMEChase 2932/2496/54; DelegationGlue
 3579/3408/71; Wildcard 2213/2072/43; NXDOMAIN 2553/2544/49. Zero-copy
 should push B and allocs sharply down. Engine-side numbers after the
 cursor tier's perf pass (quiet box): point get 519ns, correlated
-cluster gets 258ns each under the descent hint, cursor SeekGE
+cluster gets 258ns and absent (NXDOMAIN-shaped) clusters 508ns under
+the descent hints, ascending puts 1366ns under the append fast path,
+cursor SeekGE
 804-832ns, scans 25.5ns/entry, version collapse 606ns per 50-version
 row — every consumer read shape inside budget.

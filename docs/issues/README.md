@@ -26,10 +26,6 @@ be pulled in; a bare number names a chunk of the active plan
   through an mprotect window instead of the slab; four mandatory soundness
   conditions, two contract touchpoints, win unmeasured. *Lands: when the
   first fresh-region builder is implemented.*
-- **[descent-hints](descent-hints.md)** — the found-fast-path hint
-  landed (correlated gets 273ns vs 519ns, adaptive miss gate); the
-  containment variant (covering misses) and the rightmost-leaf write
-  hint remain, measurement-gated. *Lands: 8.*
 - **[mmap-reservation-model](mmap-reservation-model.md)** — one contiguous
   mapping at MaxSize, ftruncate growth, remap forbidden by the borrowed-
   slice contract; segments retired to platform fallback; PROT_NONE
