@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/greatliontech/pando/internal/pager"
-	"github.com/greatliontech/pando/internal/tree"
 )
 
 // ErrClosed reports an operation on a closed database.
@@ -32,6 +31,14 @@ type Options struct {
 type DB struct {
 	p         *pager.Pager
 	committed atomic.Pointer[pager.Snap]
+
+	// cat caches resolved registry entries per registry root; viewPool
+	// recycles read-transaction state (a View is otherwise a fistful of
+	// allocations on a sub-microsecond path); writeTx is the committer's
+	// persistent batch transaction, reset per batch.
+	cat      atomic.Pointer[catalog]
+	viewPool sync.Pool
+	writeTx  *Tx
 
 	writeq  chan *update
 	closing chan struct{}
@@ -94,10 +101,28 @@ func Open(path string, opt Options) (*DB, error) {
 		writeq:  make(chan *update, 256),
 		closing: make(chan struct{}),
 	}
+	db.viewPool.New = func() any { return &Tx{} }
+	db.writeTx = &Tx{}
 	db.committed.Store(p.Snapshot())
 	db.wg.Add(1)
 	go db.committer()
 	return db, nil
+}
+
+// publishCatEntry adds a resolved registry entry to the catalog for
+// regRoot, replacing the map wholesale. Concurrent publishers may drop
+// each other's entries — only repeated resolution work, never wrong
+// results: entries are pure functions of the immutable registry root.
+func (db *DB) publishCatEntry(seq uint64, name string, ent catEntry) {
+	old := db.cat.Load()
+	m := make(map[string]catEntry, 8)
+	if old != nil && old.seq == seq {
+		for k, v := range old.m {
+			m[k] = v
+		}
+	}
+	m[name] = ent
+	db.cat.Store(&catalog{seq: seq, m: m})
 }
 
 // Close shuts the write path down and closes the file. In-flight
@@ -127,10 +152,12 @@ func (db *DB) View(fn func(*Tx) error) error {
 		return ErrClosed
 	}
 	s := db.committed.Load()
-	tx := &Tx{db: db, r: s, open: map[string]*Tree{}}
-	regLeaf, regBranch := tree.RegistryLayouts()
-	tx.reg = tree.NewReader(tree.RegistryConfig(db.p.PageSize(), db.p.Checksums()), regLeaf, regBranch, s.Root(), s)
-	return fn(tx)
+	tx := db.viewPool.Get().(*Tx)
+	tx.reset(db, s, nil, s.Root(), s.Meta().Seq)
+	err := fn(tx)
+	tx.release()
+	db.viewPool.Put(tx)
+	return err
 }
 
 // Update queues fn for the write path and waits for its outcome: fn ran
@@ -240,7 +267,9 @@ func (db *DB) applyOne(tx *Tx, u *update) {
 func (db *DB) runBatch(batch []*update) {
 	db.stats.batches.Add(1)
 	t0 := time.Now()
-	tx := db.newWriteTx()
+	tx := db.writeTx
+	tx.reset(db, db.p, db.p, db.p.Root(), db.p.Meta().Seq)
+	defer tx.release()
 	for _, u := range batch {
 		db.stats.updates.Add(1)
 		db.applyOne(tx, u)
@@ -271,12 +300,4 @@ func (db *DB) runBatch(batch []*update) {
 		}
 		close(u.done)
 	}
-}
-
-// newWriteTx opens the batch transaction over the pager.
-func (db *DB) newWriteTx() *Tx {
-	tx := &Tx{db: db, r: db.p, w: db.p, open: map[string]*Tree{}}
-	regLeaf, regBranch := tree.RegistryLayouts()
-	tx.reg = tree.NewWriter(tree.RegistryConfig(db.p.PageSize(), db.p.Checksums()), regLeaf, regBranch, db.p.Root(), db.p)
-	return tx
 }

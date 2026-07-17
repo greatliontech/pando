@@ -22,6 +22,11 @@ type Snap struct {
 	highWater node.PageID
 	meta      file.Meta
 	checksums bool
+
+	// The verified sets are the pager's, shared: the once-per-version
+	// cadence spans every view of this open, and their internals are
+	// safe for concurrent readers.
+	pv, rv *verifiedSet
 }
 
 // Snapshot captures the current committed state as an immutable read
@@ -35,6 +40,8 @@ func (p *Pager) Snapshot() *Snap {
 		highWater: node.PageID(p.meta.HighWater),
 		meta:      p.meta,
 		checksums: p.checksums,
+		pv:        &p.pageVerified,
+		rv:        &p.runVerified,
 	}
 }
 
@@ -69,9 +76,11 @@ func (s *Snap) Run(first node.PageID, n int) []byte {
 	return s.m[off:end]
 }
 
-// VerifyPage checks a committed page's trailing digest.
+// VerifyPage checks a committed page's trailing digest, once per
+// committed page version per open (the dedup is shared with the pager
+// and every other snapshot).
 func (s *Snap) VerifyPage(id node.PageID) error {
-	if !s.checksums {
+	if !s.checksums || s.pv.has(id) {
 		return nil
 	}
 	b := s.Page(id)
@@ -81,5 +90,13 @@ func (s *Snap) VerifyPage(id node.PageID) error {
 	if xxh3.Hash(b[:s.pageSize-8]) != le.Uint64(b[s.pageSize-8:]) {
 		return fmt.Errorf("%w: page %d", ErrPageDigest, id)
 	}
+	s.pv.set(id)
 	return nil
 }
+
+// RunVerified reports whether head's extent run digest was already
+// checked this open.
+func (s *Snap) RunVerified(head node.PageID) bool { return s.rv.has(head) }
+
+// MarkRunVerified records a successful extent-run digest check.
+func (s *Snap) MarkRunVerified(head node.PageID) { s.rv.set(head) }

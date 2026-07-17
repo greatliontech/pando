@@ -118,7 +118,9 @@ rejects a page whose type byte it does not recognize.
 checksums, every page except overflow-run follower pages and the meta
 pages MUST end with an 8-byte XXH3-64 digest over the page bytes that
 precede it; a meta page's slot carries its own digest, and its bytes
-past the slot are semantically empty and unprotected.
+past the slot are semantically empty and unprotected. A digest is
+verified on the first access to that committed page version within one
+open of the database.
 
 **REQ-format-version-gate** (behavior): Opening a database whose format
 version is a recognized prior version MUST classify it by its magic and
@@ -375,7 +377,14 @@ mismatch.
 
 **REQ-format-run-digest** (wire): When the database enables page
 checksums, an overflow run's head page MUST carry an XXH3-64 digest over
-the extent bytes, verified on first access per transaction.
+the extent bytes, verified on the first access to that committed page
+version within one open of the database.
+
+> Committed pages are immutable until reclaimed, so one verification per
+> page version delivers the same bitrot defense as re-verifying per
+> transaction at a fraction of the cost; reallocation of a reclaimed
+> page id invalidates its verified state. The same cadence governs the
+> trailing page digests.
 
 **REQ-format-extent-conservation** (invariant): Every extent MUST be
 referenced by exactly one live entry or separator, or be retired; a path

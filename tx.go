@@ -52,21 +52,97 @@ type TreeConfig struct {
 	Branch      BranchLayout
 }
 
+// catEntry is one resolved registry entry: the record plus its bound
+// layouts and node configuration, valid for one registry root.
+type catEntry struct {
+	rec    tree.RegRecord
+	cfg    node.Config
+	leaf   tree.Leaf
+	branch tree.Branch
+}
+
+// catalog caches resolved registry entries for one committed state,
+// keyed by the commit sequence — monotone and never reused, where a
+// registry-root page id could recur once reclamation reuses ids.
+// Replaced wholesale (copy-on-write map); racing publishers lose
+// nothing but repeated work.
+type catalog struct {
+	seq uint64
+	m   map[string]catEntry
+}
+
 // Tx is one transaction: read-only over a pinned snapshot (View) or the
 // write path's serialized batch state (Update). Not safe for concurrent
-// use.
+// use. Transactions, tree handles, and borrowed slices are all valid
+// only until the closure returns — the state is pooled.
 type Tx struct {
-	db   *DB
-	r    tree.PageReader
-	w    tree.PageWriter // nil in views
-	reg  *tree.Tree
-	open map[string]*Tree
+	db      *DB
+	r       tree.PageReader
+	w       tree.PageWriter // nil in views
+	regRoot node.PageID     // the registry root this transaction started from
+	seq     uint64          // the commit sequence it started from (catalog key)
+	reg     tree.Tree
+	open    map[string]*Tree
+
+	// freelists: handle and tree objects live across pool cycles so
+	// their addresses stay stable while in use.
+	freeT []*tree.Tree
+	freeH []*Tree
 
 	// poisoned makes the closure abort-only: a mutating operation failed
 	// mid-flight and the batch holds half-applied state. The write path
 	// rolls the closure back even if it swallowed the error — committing
 	// the residue is never an option.
 	poisoned error
+}
+
+// reset re-points the pooled transaction at a view or the write state.
+func (tx *Tx) reset(db *DB, r tree.PageReader, w tree.PageWriter, regRoot node.PageID, seq uint64) {
+	tx.db, tx.r, tx.w, tx.regRoot, tx.seq = db, r, w, regRoot, seq
+	tx.poisoned = nil
+	if tx.open == nil {
+		tx.open = map[string]*Tree{}
+	}
+	regLeaf, regBranch := tree.RegistryLayouts()
+	cfg := tree.RegistryConfig(db.p.PageSize(), db.p.Checksums())
+	if w != nil {
+		tx.reg.ResetWriter(cfg, regLeaf, regBranch, regRoot, w)
+	} else {
+		tx.reg.ResetReader(cfg, regLeaf, regBranch, regRoot, r)
+	}
+}
+
+// release returns the transaction's handles to the freelists and
+// poisons the seams, so a retained *Tx panics deterministically on its
+// next use instead of silently aliasing a later transaction's state
+// (retained handles already panic: their pointers are nilled). Handles
+// and borrowed slices must not be retained past the closure.
+func (tx *Tx) release() {
+	tx.db, tx.r, tx.w = nil, nil, nil
+	for name, h := range tx.open {
+		tx.freeT = append(tx.freeT, h.t)
+		h.t, h.tx = nil, nil
+		tx.freeH = append(tx.freeH, h)
+		delete(tx.open, name)
+	}
+}
+
+func (tx *Tx) allocTree() *tree.Tree {
+	if n := len(tx.freeT); n > 0 {
+		t := tx.freeT[n-1]
+		tx.freeT = tx.freeT[:n-1]
+		return t
+	}
+	return &tree.Tree{}
+}
+
+func (tx *Tx) allocHandle() *Tree {
+	if n := len(tx.freeH); n > 0 {
+		h := tx.freeH[n-1]
+		tx.freeH = tx.freeH[:n-1]
+		return h
+	}
+	return &Tree{}
 }
 
 // poison records a mutating-operation failure at the transaction level.
@@ -77,7 +153,8 @@ func (tx *Tx) poison(err error) error {
 	return err
 }
 
-// Tree is a handle on one named tree within a transaction.
+// Tree is a handle on one named tree within a transaction, valid only
+// until the transaction's closure returns — the state is pooled.
 type Tree struct {
 	tx   *Tx
 	name string
@@ -137,33 +214,52 @@ func (tx *Tx) nodeConfig(rec tree.RegRecord) node.Config {
 	}
 }
 
+// resolve looks a tree's registry entry up: catalog hit for this
+// transaction's registry root, or a registry descent that then
+// publishes the entry for later transactions at the same root.
+func (tx *Tx) resolve(name string) (catEntry, error) {
+	if cat := tx.db.cat.Load(); cat != nil && cat.seq == tx.seq {
+		if ent, ok := cat.m[name]; ok {
+			return ent, nil
+		}
+	}
+	raw, ok, err := tx.reg.Get([]byte(name))
+	if err != nil {
+		return catEntry{}, err
+	}
+	if !ok {
+		return catEntry{}, fmt.Errorf("%w: %q", ErrTreeNotFound, name)
+	}
+	rec, err := tree.DecodeRegRecord(raw)
+	if err != nil {
+		return catEntry{}, err
+	}
+	l, b, err := layoutsOf(rec)
+	if err != nil {
+		return catEntry{}, err
+	}
+	ent := catEntry{rec: rec, cfg: tx.nodeConfig(rec), leaf: l, branch: b}
+	tx.db.publishCatEntry(tx.seq, name, ent)
+	return ent, nil
+}
+
 // Tree opens an existing named tree.
 func (tx *Tx) Tree(name string) (*Tree, error) {
 	if h, ok := tx.open[name]; ok {
 		return h, nil
 	}
-	raw, ok, err := tx.reg.Get([]byte(name))
+	ent, err := tx.resolve(name)
 	if err != nil {
 		return nil, err
 	}
-	if !ok {
-		return nil, fmt.Errorf("%w: %q", ErrTreeNotFound, name)
-	}
-	rec, err := tree.DecodeRegRecord(raw)
-	if err != nil {
-		return nil, err
-	}
-	l, b, err := layoutsOf(rec)
-	if err != nil {
-		return nil, err
-	}
-	var t *tree.Tree
+	t := tx.allocTree()
 	if tx.w != nil {
-		t = tree.NewWriter(tx.nodeConfig(rec), l, b, rec.Root, tx.w)
+		t.ResetWriter(ent.cfg, ent.leaf, ent.branch, ent.rec.Root, tx.w)
 	} else {
-		t = tree.NewReader(tx.nodeConfig(rec), l, b, rec.Root, tx.r)
+		t.ResetReader(ent.cfg, ent.leaf, ent.branch, ent.rec.Root, tx.r)
 	}
-	h := &Tree{tx: tx, name: name, rec: rec, t: t}
+	h := tx.allocHandle()
+	*h = Tree{tx: tx, name: name, rec: ent.rec, t: t}
 	tx.open[name] = h
 	return h, nil
 }
@@ -210,7 +306,10 @@ func (tx *Tx) CreateTree(name string, cfg TreeConfig) (*Tree, error) {
 	if err != nil {
 		return nil, err
 	}
-	h := &Tree{tx: tx, name: name, rec: rec, t: tree.NewWriter(nc, l, b, 0, tx.w)}
+	t := tx.allocTree()
+	t.ResetWriter(nc, l, b, 0, tx.w)
+	h := tx.allocHandle()
+	*h = Tree{tx: tx, name: name, rec: rec, t: t}
 	tx.open[name] = h
 	return h, nil
 }
@@ -269,9 +368,13 @@ func (tx *Tx) restore(s txSnap) {
 			h.t.SetRoot(s.roots[i], s.dirty[i])
 		}
 	}
-	for name := range tx.open {
+	for name, h := range tx.open {
 		if _, ok := kept[name]; !ok {
-			delete(tx.open, name) // opened or created by the failed closure
+			// Opened or created by the failed closure.
+			tx.freeT = append(tx.freeT, h.t)
+			h.t, h.tx = nil, nil
+			tx.freeH = append(tx.freeH, h)
+			delete(tx.open, name)
 		}
 	}
 }

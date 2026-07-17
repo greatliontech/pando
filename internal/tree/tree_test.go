@@ -19,6 +19,7 @@ type memPager struct {
 	next      node.PageID
 	committed node.PageID // ids below are not writable (simulated durable state)
 	retired   map[node.PageID]int
+	runOK     map[node.PageID]bool  // extent-run digest dedup
 	verifyErr map[node.PageID]error // injected digest failures
 }
 
@@ -29,6 +30,7 @@ func newMemPager(ps int) *memPager {
 		next:      1, // id 0 is never valid
 		committed: 1,
 		retired:   map[node.PageID]int{},
+		runOK:     map[node.PageID]bool{},
 		verifyErr: map[node.PageID]error{},
 	}
 }
@@ -403,3 +405,6 @@ func TestAscendingDensity(t *testing.T) {
 }
 
 func testRNG() *rand.Rand { return rand.New(rand.NewPCG(7, 11)) }
+
+func (m *memPager) RunVerified(head node.PageID) bool { return m.runOK[head] }
+func (m *memPager) MarkRunVerified(head node.PageID)  { m.runOK[head] = true }

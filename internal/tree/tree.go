@@ -47,10 +47,6 @@ type Tree struct {
 	// the residue durable.
 	poisoned error
 
-	// seen tracks digest-verified pages per tree — an upper bound on the
-	// per-transaction cadence; a transaction holding several trees
-	// re-verifies pages only if trees shared them, which they never do.
-	seen  map[node.PageID]struct{}
 	sc    node.Scratch
 	kb    []byte  // key-reconstruction buffer for searches
 	path  []level // write-descent scratch
@@ -61,12 +57,31 @@ type Tree struct {
 
 // NewReader opens a read view of a tree.
 func NewReader(cfg node.Config, leaf Leaf, branch Branch, root node.PageID, r PageReader) *Tree {
-	return &Tree{cfg: cfg, leaf: leaf, branch: branch, root: root, r: r, inlineT: cfg.InlineThreshold()}
+	t := &Tree{}
+	t.ResetReader(cfg, leaf, branch, root, r)
+	return t
 }
 
 // NewWriter opens a writable view of a tree.
 func NewWriter(cfg node.Config, leaf Leaf, branch Branch, root node.PageID, w PageWriter) *Tree {
-	return &Tree{cfg: cfg, leaf: leaf, branch: branch, root: root, r: w, w: w, inlineT: cfg.InlineThreshold()}
+	t := &Tree{}
+	t.ResetWriter(cfg, leaf, branch, root, w)
+	return t
+}
+
+// ResetReader re-points t at a read view, keeping its buffers — the
+// pooled-transaction path; equivalent to a fresh NewReader.
+func (t *Tree) ResetReader(cfg node.Config, leaf Leaf, branch Branch, root node.PageID, r PageReader) {
+	t.cfg, t.leaf, t.branch, t.root = cfg, leaf, branch, root
+	t.r, t.w = r, nil
+	t.inlineT = cfg.InlineThreshold()
+	t.poisoned, t.tcErr, t.dirty = nil, nil, false
+}
+
+// ResetWriter re-points t at a writable view, keeping its buffers.
+func (t *Tree) ResetWriter(cfg node.Config, leaf Leaf, branch Branch, root node.PageID, w PageWriter) {
+	t.ResetReader(cfg, leaf, branch, root, w)
+	t.w = w
 }
 
 // Root is the tree's current root page (0 = empty tree).
@@ -108,19 +123,13 @@ func (t *Tree) poison(err error) error {
 	return err
 }
 
-// page returns id's bytes with the transaction's first-access digest
-// verification applied. A nil page is corruption: the reference points
-// outside the readable extent.
+// page returns id's bytes, digest-verified (the provider dedups to once
+// per committed page version per open). A nil page is corruption: the
+// reference points outside the readable extent.
 func (t *Tree) page(id node.PageID) ([]byte, error) {
 	if t.cfg.Checksums {
-		if _, ok := t.seen[id]; !ok {
-			if err := t.r.VerifyPage(id); err != nil {
-				return nil, fmt.Errorf("%w: %v", ErrCorrupt, err)
-			}
-			if t.seen == nil {
-				t.seen = make(map[node.PageID]struct{})
-			}
-			t.seen[id] = struct{}{}
+		if err := t.r.VerifyPage(id); err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrCorrupt, err)
 		}
 	}
 	b := t.r.Page(id)

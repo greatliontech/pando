@@ -85,8 +85,12 @@ type Pager struct {
 	slab      [][]byte                 // dirty buffers of the open batch
 	runs      map[node.PageID][]byte   // whole-run buffers by first id (batch-local Run lookup)
 	exempt    map[node.PageID]struct{} // overflow followers: no trailing page digest
+	extHeads  []node.PageID            // overflow heads of the open batch
 	retired   []node.PageID            // pages the batch unreferenced (future retired-page log)
 	pool      [][]byte                 // recycled single-page buffers (contents undefined)
+
+	pageVerified verifiedSet // trailing page digests checked this open
+	runVerified  verifiedSet // extent run digests checked this open, by head id
 }
 
 // poisonRecycled, set by the test harness, fills pool-hit buffers with
@@ -294,12 +298,13 @@ func (p *Pager) Root() node.PageID { return node.PageID(p.meta.Root) }
 // Checksums reports whether page digests are enabled for this file.
 func (p *Pager) Checksums() bool { return p.checksums }
 
-// VerifyPage checks a committed page's digest (first access per
-// transaction is the intended cadence; the tree tier owns the
-// tracking). A no-op when checksums are disabled or the page is in the
-// open batch (its digest is written at commit).
+// VerifyPage checks a committed page's digest, once per committed page
+// version per open — the provider owns the dedup; callers just call. A
+// no-op when checksums are disabled or the page is in the open batch
+// (its digest is written at commit, and commit marks it verified: the
+// bytes hashed are the bytes written).
 func (p *Pager) VerifyPage(id node.PageID) error {
-	if !p.checksums {
+	if !p.checksums || p.pageVerified.has(id) {
 		return nil
 	}
 	if _, ok := p.dirty[id]; ok {
@@ -312,8 +317,18 @@ func (p *Pager) VerifyPage(id node.PageID) error {
 	if xxh3.Hash(b[:p.pageSize-8]) != le.Uint64(b[p.pageSize-8:]) {
 		return fmt.Errorf("%w: page %d", ErrPageDigest, id)
 	}
+	p.pageVerified.set(id)
 	return nil
 }
+
+// RunVerified reports whether head's extent run digest was already
+// checked this open; MarkRunVerified records a successful check. The
+// hashing itself lives with the extent reader (the run layout is the
+// tree tier's); the provider only owns the once-per-version dedup.
+func (p *Pager) RunVerified(head node.PageID) bool { return p.runVerified.has(head) }
+
+// MarkRunVerified records a successful extent-run digest check.
+func (p *Pager) MarkRunVerified(head node.PageID) { p.runVerified.set(head) }
 
 // Page returns page id's bytes. Committed pages are borrowed slices of
 // the mapping, valid until the pager closes (reclamation tightens this
@@ -358,6 +373,11 @@ func (p *Pager) AllocRun(n int) (node.PageID, []byte) {
 	}
 	for i := 0; i < n; i++ {
 		p.dirty[id+node.PageID(i)] = buf[i*p.pageSize : (i+1)*p.pageSize]
+		// A reallocated id is a new page version: its verified state
+		// must not carry over (append-only today; load-bearing once
+		// reclamation reuses ids).
+		p.pageVerified.clear(id + node.PageID(i))
+		p.runVerified.clear(id + node.PageID(i))
 	}
 	p.slab = append(p.slab, buf)
 	p.runs[id] = buf
@@ -381,6 +401,7 @@ func (p *Pager) AllocExtent(contentLen uint64) (node.PageID, []byte, []byte) {
 	for i := 1; i < pages; i++ {
 		p.exempt[id+node.PageID(i)] = struct{}{}
 	}
+	p.extHeads = append(p.extHeads, id)
 	return id, buf[:p.pageSize], buf[p.pageSize:]
 }
 
@@ -440,6 +461,7 @@ type Savepoint struct {
 	hw      node.PageID
 	slabLen int
 	retLen  int
+	extLen  int
 	frozen  node.PageID
 }
 
@@ -447,7 +469,7 @@ type Savepoint struct {
 // them now shadows), so rolling back is dropping every page allocated
 // after it.
 func (p *Pager) Save() Savepoint {
-	sp := Savepoint{hw: p.highWater, slabLen: len(p.slab), retLen: len(p.retired), frozen: p.frozen}
+	sp := Savepoint{hw: p.highWater, slabLen: len(p.slab), retLen: len(p.retired), extLen: len(p.extHeads), frozen: p.frozen}
 	p.frozen = p.highWater
 	return sp
 }
@@ -468,6 +490,7 @@ func (p *Pager) RollbackTo(sp Savepoint) {
 	}
 	p.slab = p.slab[:sp.slabLen]
 	p.retired = p.retired[:sp.retLen]
+	p.extHeads = p.extHeads[:sp.extLen]
 	p.highWater = sp.hw
 	p.frozen = sp.frozen
 }
@@ -545,6 +568,19 @@ func (p *Pager) Commit(root node.PageID) error {
 		return err
 	}
 	p.meta = m
+	if p.checksums {
+		// The batch's pages were hashed from the very buffers just
+		// written, and its extent runs were stamped at build: verified
+		// by construction. Exempt followers get marked too — harmless
+		// (nothing calls VerifyPage on a follower; the mark only rides
+		// that invariant).
+		for id := range p.dirty {
+			p.pageVerified.set(id)
+		}
+		for _, h := range p.extHeads {
+			p.runVerified.set(h)
+		}
+	}
 	p.recycle()
 	return nil
 }
@@ -560,6 +596,7 @@ func (p *Pager) recycle() {
 	p.dirty = map[node.PageID][]byte{}
 	p.runs = map[node.PageID][]byte{}
 	p.exempt = map[node.PageID]struct{}{}
+	p.extHeads = nil
 	p.retired = nil
 	p.slab = nil
 	p.frozen = p.highWater

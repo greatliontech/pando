@@ -101,9 +101,16 @@ type PageReader interface {
 	// readable in this view.
 	Run(first node.PageID, n int) []byte
 	// VerifyPage checks a committed page's digest when checksums are
-	// enabled. The tree calls it on the first access per transaction; a
-	// mismatch is a corruption error.
+	// enabled; the provider owns the once-per-(page, committed version)
+	// per open dedup, so callers call unconditionally. A mismatch is a
+	// corruption error.
 	VerifyPage(id node.PageID) error
+	// RunVerified and MarkRunVerified are the same dedup for extent run
+	// digests, keyed by head page: the hashing lives with the extent
+	// reader (the run layout is the tree's), the bookkeeping with the
+	// provider — one cadence across every view of one open.
+	RunVerified(head node.PageID) bool
+	MarkRunVerified(head node.PageID)
 }
 
 // PageWriter is the tree's write seam: copy-on-write allocation over

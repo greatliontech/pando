@@ -191,3 +191,59 @@ func TestCloseWaitsForViews(t *testing.T) {
 		t.Fatalf("View after close: %v", err)
 	}
 }
+
+// TestRunDigestCatchesFollowerCorruption: an extent follower corrupted
+// on disk between opens fails the run-digest check on the fresh open —
+// followers carry no page digest of their own, so the run digest is
+// their only net.
+func TestRunDigestCatchesFollowerCorruption(t *testing.T) {
+	db, path := openTemp(t, Options{})
+	big := bytes.Repeat([]byte{0xd7}, 2*4096+33)
+	if err := db.Update(func(tx *Tx) error {
+		tr, err := tx.CreateTree("t", TreeConfig{})
+		if err != nil {
+			return err
+		}
+		return tr.Put([]byte("big"), big)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Find the overflow head, corrupt one byte in its second follower.
+	stomped := false
+	for off := 2 * 4096; off+3*4096 <= len(raw); off += 4096 {
+		if raw[off] == 0x06 {
+			raw[off+2*4096+70] ^= 0xff
+			stomped = true
+			break
+		}
+	}
+	if !stomped {
+		t.Fatal("no overflow head found")
+	}
+	if err := os.WriteFile(path, raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	db2, err := Open(path, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db2.Close()
+	err = db2.View(func(tx *Tx) error {
+		tr, err := tx.Tree("t")
+		if err != nil {
+			return err
+		}
+		_, _, err = tr.Get([]byte("big"))
+		return err
+	})
+	if !errors.Is(err, tree.ErrCorrupt) {
+		t.Fatalf("corrupt follower read: %v, want ErrCorrupt", err)
+	}
+}

@@ -54,10 +54,6 @@ be pulled in; a bare number names a chunk of the active plan
 - **[package-architecture](package-architecture.md)** — the remaining
   open decisions: the epoch/snapshot seam placement and the buffered
   layout's join of the Branch contract. *Lands: 6.*
-- **[read-path-overheads](read-path-overheads.md)** — the first
-  composed-engine profile: per-View digest re-verification (with a
-  per-page-version cache as a flagged spec-amend candidate), the
-  18-allocation View shape, the batch Run lookup. *Lands: 8.*
 - **[dst-verification](dst-verification.md)** — crash-schedule verification
   rides the godst DST tier (protodb-proven: dst build tag, bubble tests);
   pager effects stay behind fault-injectable seams; the db-tier crash

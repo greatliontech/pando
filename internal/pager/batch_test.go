@@ -150,3 +150,51 @@ func TestRunBatchAndCommitted(t *testing.T) {
 	}
 	_ = node.PageID(0)
 }
+
+// TestVerifyOncePerVersion pins the digest cadence: a page verifies on
+// its first read this open and never re-hashes (corruption arriving
+// AFTER a successful verification is invisible until reopen — the
+// accepted trade of the per-version cadence); a fresh open sees it. A
+// batch's own pages are verified by construction at commit, and
+// reallocating an id clears its verified state.
+func TestVerifyOncePerVersion(t *testing.T) {
+	v := newMemVFS()
+	p, err := Open("", Options{PageSize: 4096, MaxSize: 1 << 24, Checksums: true, vfs: v})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, buf := p.AllocPage()
+	buf[0] = 0x01
+	if err := p.Commit(id); err != nil {
+		t.Fatal(err)
+	}
+	// Commit marked it verified: the first VerifyPage is the cached path
+	// even though we corrupt the durable bytes first.
+	v.corrupt(int64(id)*4096 + 100)
+	if err := p.VerifyPage(id); err != nil {
+		t.Fatalf("verified-by-construction page re-hashed: %v", err)
+	}
+	// A fresh open has fresh verified state and must catch it.
+	rp, err := Open("", Options{PageSize: 4096, MaxSize: 1 << 24, vfs: v.reboot()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rp.VerifyPage(id); err == nil {
+		t.Fatal("fresh open did not verify the corrupt page")
+	}
+	// Reallocation clears verified state.
+	p.pageVerified.set(77)
+	if !p.pageVerified.has(77) {
+		t.Fatal("set/has roundtrip")
+	}
+	for p.highWater < 77 {
+		p.AllocPage()
+	}
+	id2, _ := p.AllocPage()
+	if id2 != 77 {
+		t.Fatalf("expected to reallocate id 77, got %d", id2)
+	}
+	if p.pageVerified.has(77) {
+		t.Fatal("reallocation did not clear the verified bit")
+	}
+}

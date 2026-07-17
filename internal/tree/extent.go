@@ -58,14 +58,11 @@ func (t *Tree) writeExtent(content []byte) node.PageID {
 // extent returns the extent bytes behind a head page: borrowed, one
 // contiguous slice. length is the referencing entry's — a mismatch with
 // the head's own is corruption, as is a foreign type byte or a failed
-// run digest. Digests verify on first access per transaction (the head's
-// membership in the seen set covers the run).
+// run digest. Run digests verify once per committed page version per
+// open; the provider carries the dedup, the hashing happens here where
+// the run layout lives.
 func (t *Tree) extent(head node.PageID, length uint64) ([]byte, error) {
-	verify := false
-	if t.cfg.Checksums {
-		_, ok := t.seen[head]
-		verify = !ok
-	}
+	verify := t.cfg.Checksums && !t.r.RunVerified(head)
 	hb, err := t.typedPage(head, node.PageOverflowHead)
 	if err != nil {
 		return nil, err
@@ -82,6 +79,7 @@ func (t *Tree) extent(head node.PageID, length uint64) ([]byte, error) {
 		if xxh3.Hash(content) != le.Uint64(hb[extRunDigestOff:]) {
 			return nil, fmt.Errorf("%w: extent %d run digest mismatch", ErrCorrupt, head)
 		}
+		t.r.MarkRunVerified(head)
 	}
 	return content, nil
 }
