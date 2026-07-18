@@ -53,3 +53,8 @@ be pulled in; a bare number names a chunk of the active plan
   the sequencing obligation: plain tree first as the buffered tree's
   differential oracle, flush policy workload-gated behind counters.
   *Lands: 7.*
+- **[subset-persistence-crash-model](subset-persistence-crash-model.md)**
+  — both crash harnesses (memVFS, simulation host) model unsynced writes
+  as all-lost; real power loss persists arbitrary subsets. The engine's
+  safety under subset persistence is analytic, tested nowhere. *Lands:
+  when the simulation host models subset persistence.*

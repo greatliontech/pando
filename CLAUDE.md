@@ -49,9 +49,14 @@ are live; reclamation and buffering remain.
   Governor is already set to performance. Cross-run absolute numbers on
   ANY machine are not comparable — only within-run.
 - **pew** (benchmark provenance, `../pew`) is not installed yet;
-  **gomutant** is available; the future DST tier runs under the godst
-  fork toolchain (`~/repos/github.com/thegrumpylion/go`), protodb-style
-  (`dst` build tag) — see docs/issues/dst-verification.md.
+  **gomutant** is available.
+- **DST tier** (live): `scripts/test-dst.sh` runs the real engine in
+  godst simulation bubbles (fork toolchain at
+  `~/repos/github.com/thegrumpylion/go`, `dst` build tag, cgo off) —
+  crash schedules over the simulated host filesystem, seed-swept.
+  The engine's vfs speaks std `syscall` (not x/sys) because the fork
+  models mmap only through the managed entry points. Caught the
+  missing directory-fsync-at-creation bug on its first schedule.
 
 ## Method (project-specific reinforcements)
 
