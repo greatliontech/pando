@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+
+	"github.com/greatliontech/pando/internal/pager"
 )
 
 func openTemp(t *testing.T, opt Options) (*DB, string) {
@@ -435,5 +437,64 @@ func TestPublicCursor(t *testing.T) {
 		return nil
 	}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// TestPinSnapRevalidates pins the acquisition protocol: a publication
+// landing between the pin and its revalidation forces a retry onto the
+// newer state, with the stale pin released before any page access.
+func TestPinSnapRevalidates(t *testing.T) {
+	s1, s2 := new(pager.Snap), new(pager.Snap)
+	// Stable state: one load, pin sticks.
+	calls := 0
+	got := pinSnap(func() *pager.Snap { calls++; return s1 })
+	if got != s1 {
+		t.Fatal("stable pin returned wrong snap")
+	}
+	s1.Release()
+	// A publication between pin and revalidation: the protocol must
+	// drop the stale pin and land on the newer state.
+	seq := []*pager.Snap{s1, s2, s2}
+	i := 0
+	got = pinSnap(func() *pager.Snap { s := seq[i]; i++; return s })
+	if got != s2 {
+		t.Fatal("revalidation did not move to the newer snap")
+	}
+	if s1.Refs() != 0 {
+		t.Fatalf("stale pin leaked: s1 refs = %d", s1.Refs())
+	}
+	if s2.Refs() != 1 {
+		t.Fatalf("s2 refs = %d, want 1", s2.Refs())
+	}
+}
+
+// TestViewReleasesPin: a completed View leaves no pin behind — a leaked
+// pin would hold the reclaim floor forever.
+func TestViewReleasesPin(t *testing.T) {
+	db, _ := openTemp(t, Options{})
+	defer db.Close()
+	if err := db.Update(func(tx *Tx) error {
+		tr, err := tx.CreateTree("t", TreeConfig{})
+		if err != nil {
+			return err
+		}
+		return tr.Put([]byte("k"), []byte("v"))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 3; i++ {
+		if err := db.View(func(tx *Tx) error {
+			tr, err := tx.Tree("t")
+			if err != nil {
+				return err
+			}
+			_, _, err = tr.Get([]byte("k"))
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if refs := db.committed.Load().Refs(); refs != 0 {
+		t.Fatalf("pins leaked after Views completed: refs = %d", refs)
 	}
 }

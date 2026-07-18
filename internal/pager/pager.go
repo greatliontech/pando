@@ -91,6 +91,20 @@ type Pager struct {
 
 	pageVerified verifiedSet // trailing page digests checked this open
 	runVerified  verifiedSet // extent run digests checked this open, by head id
+
+	// snaps is the epoch list: every published snapshot, seq-ascending,
+	// drained from the head as pins release. The tail is the newest
+	// published state and is never drained — a pin can land on it at any
+	// moment without failing revalidation, so only its successor's
+	// publication makes it drainable. Owned by the write path's
+	// goroutine; readers touch only the Snaps' atomics.
+	snaps []*Snap
+
+	// anchor is the seq of the newest meta slot whose data and slot
+	// barriers both returned — the reclaim floor's durable term. Equal
+	// to meta.Seq while every commit syncs; the anchored sync mode makes
+	// it lag.
+	anchor uint64
 }
 
 // poisonRecycled, set by the test harness, fills pool-hit buffers with
@@ -143,6 +157,9 @@ func Open(path string, opt Options) (*Pager, error) {
 		return nil, err
 	}
 	p.frozen = p.highWater
+	// The recovered (or freshly initialized) meta is durable by
+	// construction: it is the anchor until a commit advances it.
+	p.anchor = p.meta.Seq
 	return p, nil
 }
 
@@ -568,6 +585,10 @@ func (p *Pager) Commit(root node.PageID) error {
 		return err
 	}
 	p.meta = m
+	// Both barriers returned: this commit's meta is the anchor — the
+	// reclaim floor's durable term (the anchored sync mode will advance
+	// this only at checkpoints).
+	p.anchor = m.Seq
 	if p.checksums {
 		// The batch's pages were hashed from the very buffers just
 		// written, and its extent runs were stamped at build: verified

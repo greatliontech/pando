@@ -2,6 +2,7 @@ package pager
 
 import (
 	"fmt"
+	"sync/atomic"
 
 	"github.com/zeebo/xxh3"
 
@@ -12,9 +13,10 @@ import (
 // Snap is an immutable read view of one committed state: the mapping,
 // the commit's meta, and nothing shared with the write path — readers
 // never observe the open batch and never touch mutable pager state, so
-// snapshots are safe against a concurrently running writer. Until
-// free-page reuse arrives with reclamation, a snapshot stays valid for
-// the pager's whole lifetime: committed pages are never overwritten.
+// snapshots are safe against a concurrently running writer. A reader
+// holds a Snap pinned (Acquire/Release) for as long as it dereferences
+// borrowed slices: the reclaim floor never passes a pinned seq, so the
+// pages the pinned state references are never rewritten underneath it.
 type Snap struct {
 	m         []byte
 	pageSize  int
@@ -23,17 +25,38 @@ type Snap struct {
 	meta      file.Meta
 	checksums bool
 
+	// refs counts live pins. Pinning follows pin-then-revalidate: after
+	// Acquire, the reader re-loads the newest published Snap and, if it
+	// moved, releases and retries on the newer one — the total order
+	// over these atomics guarantees any floor scan that runs after a
+	// later publication observes the pin (see the reclamation spec's
+	// pin requirement).
+	refs atomic.Int64
+
 	// The verified sets are the pager's, shared: the once-per-version
 	// cadence spans every view of this open, and their internals are
 	// safe for concurrent readers.
 	pv, rv *verifiedSet
 }
 
+// Acquire pins the snapshot. Safe for any goroutine.
+func (s *Snap) Acquire() { s.refs.Add(1) }
+
+// Release drops a pin taken by Acquire.
+func (s *Snap) Release() { s.refs.Add(-1) }
+
+// Seq is the commit seq this snapshot pins.
+func (s *Snap) Seq() uint64 { return s.meta.Seq }
+
+// Refs reports the live pin count (test observability).
+func (s *Snap) Refs() int64 { return s.refs.Load() }
+
 // Snapshot captures the current committed state as an immutable read
-// view. Must be called from the write path's goroutine (it reads pager
-// state); the returned Snap itself is safe for any goroutine.
+// view and enters it into the epoch list. Must be called from the write
+// path's goroutine (it reads pager state); the returned Snap itself is
+// safe for any goroutine.
 func (p *Pager) Snapshot() *Snap {
-	return &Snap{
+	s := &Snap{
 		m:         p.m,
 		pageSize:  p.pageSize,
 		fileSize:  int64(p.meta.HighWater) * int64(p.pageSize),
@@ -43,6 +66,31 @@ func (p *Pager) Snapshot() *Snap {
 		pv:        &p.pageVerified,
 		rv:        &p.runVerified,
 	}
+	p.drainSnaps()
+	p.snaps = append(p.snaps, s)
+	return s
+}
+
+// drainSnaps pops unpinned snapshots from the epoch list's head. The
+// newest entry stays: revalidation succeeds against it, so a pin may
+// land there at any moment — harmless for the floor (its seq is never
+// below the anchor) but wrong to forget.
+func (p *Pager) drainSnaps() {
+	for len(p.snaps) > 1 && p.snaps[0].refs.Load() == 0 {
+		p.snaps[0] = nil
+		p.snaps = p.snaps[1:]
+	}
+}
+
+// ReclaimFloor is the largest seq whose retired pages are reusable:
+// min(anchor, oldest pinned snapshot's seq). Write-path goroutine only.
+func (p *Pager) ReclaimFloor() uint64 {
+	p.drainSnaps()
+	floor := p.anchor
+	if len(p.snaps) > 0 && p.snaps[0].meta.Seq < floor {
+		floor = p.snaps[0].meta.Seq
+	}
+	return floor
 }
 
 // Root is the committed root this snapshot pins (0 = empty database).

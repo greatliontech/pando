@@ -151,13 +151,34 @@ func (db *DB) View(fn func(*Tx) error) error {
 	if db.closed {
 		return ErrClosed
 	}
-	s := db.committed.Load()
+	s := pinSnap(db.committed.Load)
 	tx := db.viewPool.Get().(*Tx)
 	tx.reset(db, s, nil, s.Root(), s.Meta().Seq)
 	err := fn(tx)
 	tx.release()
+	s.Release()
 	db.viewPool.Put(tx)
 	return err
+}
+
+// pinSnap acquires the newest published snapshot, pin-then-revalidate:
+// after the pin lands, re-load the published state; if it moved, retry
+// on the newer one. The total order over these sequentially consistent
+// atomics is what guarantees any reclaim-floor scan running after a
+// later publication observes the pin — a pin that failed revalidation
+// is released before any page access, so pages it might have
+// referenced are never read.
+func pinSnap(load func() *pager.Snap) *pager.Snap {
+	s := load()
+	for {
+		s.Acquire()
+		s2 := load()
+		if s2 == s {
+			return s
+		}
+		s.Release()
+		s = s2
+	}
 }
 
 // Update queues fn for the write path and waits for its outcome: fn ran
