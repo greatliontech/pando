@@ -2,8 +2,9 @@
 
 This spec pins the on-disk encoding of tree node pages — leaves and
 branches — and the overflow machinery for keys and values that exceed
-their page-resident portions. Meta slots, the allocation bitmap, and the
-retired-page log are separate documents. Layout choices here were settled
+their page-resident portions, plus the file head's meta slots. The
+retired-page log and the reclamation contract are pinned in
+`reclamation.md`. Layout choices here were settled
 by measurement; the numbers and the losing candidates are recoverable via
 `git log --all -- spike/leaflayout spike/branchlayout`.
 
@@ -54,8 +55,12 @@ holds in its free gap, drained toward children when full.
 ## File head
 
 **REQ-format-file-head** (wire): A database file MUST open with two meta
-pages (ids 0 and 1), each holding one 72-byte slot at its start; a
-commit writes the slot at `Seq mod 2`. Slot layout (little-endian):
+pages (ids 0 and 1), each holding one 80-byte slot at its start; a slot
+write targets the slot NOT holding the newest valid state — the two
+slots always hold the two most recent durable states, and recovery
+selects the valid slot with the higher `Seq` (on a seq tie, the fresh
+file's twin slots, either selection is sound and either target safe).
+Slot layout (little-endian):
 
 | offset | field | meaning |
 |---|---|---|
@@ -65,14 +70,29 @@ commit writes the slot at `Seq mod 2`. Slot layout (little-endian):
 | 16:24 | `Seq` u64 | commit sequence, monotone |
 | 24:32 | `HighWater` u64 | first unallocated page id |
 | 32:40 | `Root` u64 | registry-tree root page (0 = empty database) |
-| 40:48 | `Registry` u64 | reserved |
-| 48:56 | `Anchor` u64 | reserved: anchored durable epoch |
-| 56:64 | `Flags` u64 | bit 0: page digests enabled |
-| 64:72 | `Digest` u64 | XXH3-64 over bytes 0:64 |
+| 40:48 | `RPLHead` u64 | oldest retired-page-log segment (0 = empty log) |
+| 48:56 | `RPLTail` u64 | newest retired-page-log segment (0 = empty log) |
+| 56:60 | `RPLHeadSkip` u32 | head-segment entries already consumed |
+| 60:64 | reserved | zero |
+| 64:72 | `Flags` u64 | bit 0: page digests enabled |
+| 72:80 | `Digest` u64 | XXH3-64 over bytes 0:72 |
 
-> Alternating parity means a torn meta write can only damage the slot
-> being replaced, never the one recovery falls back to; the digest makes
-> the tear self-evident. Slot B sits at the file's page size — when slot
+> The three `RPL` fields are the retired-page log's chain authority;
+> their contract lives in `reclamation.md`. Slots are written only at
+> durable anchor points, which is why no anchor field exists — see the
+> sync-mode requirement there.
+
+> Alternating by last-written slot — not by `Seq` parity — means a torn
+> meta write can only damage the slot being replaced, never the newest
+> durable one recovery falls back to; the digest makes the tear
+> self-evident. Seq parity would coincide in every-commit sync but
+> breaks under anchored sync, where consecutive checkpoint seqs can
+> share parity and a torn write would destroy the only recent slot.
+> The fallback protects against the in-flight write's crash window,
+> during which the fallback state is still the reclaim anchor and its
+> pages are untouched; bitrot of an already-durable newest slot is a
+> different posture — detected by digest, fallback best-effort. Slot B
+> sits at the file's page size — when slot
 > A is torn, it is discovered by an ascending power-of-two probe whose
 > first valid slot must claim a `PageSize` equal to its own offset
 > (offsets below the true page size are meta page 0's zero tail and

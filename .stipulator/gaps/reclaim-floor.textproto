@@ -1,0 +1,6 @@
+# proto-file: proto/stipulator/v1/records.proto
+# proto-message: stipulator.v1.Gap
+
+requirement_id: "REQ-reclaim-floor"
+reason: "reclamation not yet built; free reuse lands with the retired-page log"
+lands { covered: "REQ-reclaim-floor" }

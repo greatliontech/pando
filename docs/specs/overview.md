@@ -56,9 +56,11 @@ indexing.
 
 ## Root requirements
 
-**REQ-core-cow** (invariant): A page reachable from any committed root
-MUST NOT be modified in place; a mutation writes its result into freshly
-allocated pages, so every committed state remains intact until reclaimed.
+**REQ-core-cow** (invariant): A page reachable from any committed meta
+— through its root or any other pointer-reachable durable structure the
+meta names — MUST NOT be modified in place; a mutation writes its result into freshly
+allocated pages, so every committed state remains intact until
+reclaimed.
 
 **REQ-core-commit-atomic** (invariant): A commit MUST publish all of its
 changes, across every tree it touched, through exactly one root swap — an
@@ -84,8 +86,9 @@ yield the state of the most recent durable commit, with no log replay —
 the last durable meta root already denotes a complete, consistent state.
 
 **REQ-core-reclaim-safety** (invariant): A page MUST NOT be reallocated
-while it is reachable from a live snapshot's root or from the most recent
-durable meta root.
+while it is reachable from a live snapshot's meta or from the most
+recent durable meta — through the root or any other pointer-reachable
+durable structure the meta names.
 
 > Under a relaxed sync mode the durable root lags the newest committed
 > root; a crash recovers to that older state, so the pages it references
