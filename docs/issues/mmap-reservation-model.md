@@ -1,16 +1,16 @@
 # Mmap reservation model: one contiguous mapping, ftruncate growth
 
-Lands: 8 — the model itself landed with the pager (map once at
+Lands: 14 — the model itself landed with the pager (map once at
 MaxSize, ftruncate growth, no remap; the doc comment carries the
 rationale); what remains is the madvise strategy and the PROT_NONE
-escape hatch, both measurement-gated.
+escape hatch, measured at the composed pass.
 
 Madvise strategy (from the multi-process sibling's measurements, folded
 here from its ledger): POPULATE_READ at open (page-in up to the
 high-water mark ahead of first access), HUGEPAGE for the mapping, COLD
 on read-mostly regions at close — all opt-in and Linux-gated — plus the
 WILLNEED prefetch companion for scan-ahead. Only measurable composed
-(chunk 8's cross-tier pass); note the simulation tier's vfs constraint:
+(chunk 14's cross-tier pass); note the simulation tier's vfs constraint:
 hints must ride the modeled syscall surface or stay outside the dst
 build.
 

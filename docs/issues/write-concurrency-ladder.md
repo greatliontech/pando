@@ -1,8 +1,9 @@
 # Write concurrency: the ladder and rung 1's obligations
 
-Lands: when apply time crowds the fsync window — the rung-2 climb
-trigger, arriving as production evidence through the apply/sync
-counters. Rung 1 is complete: single writer, group commit (measured
+Lands: 10 — rung 2 (parallel apply inside group commit); the
+epoch-sharding instrumentation at the end of this doc lands with
+chunk 13's snapshot surface. Rung 1 is complete: single writer, group
+commit (measured
 16.1 updates/commit under 8 parallel updaters on the quiet box — the
 3.7ms fsync floor amortizing 13.9x), and all five obligations landed
 (contiguous runs and compose-after-barrier with the pager; explicit
@@ -22,15 +23,15 @@ one-database-per-zone pressure (and its MaxSize-times-N reservation
 blowup) dissolves; one database with batched cross-zone commits also
 amortizes fsync strictly better than per-zone databases could.
 
-**Rung 2 (designed for now, built on evidence): parallel apply inside
-group commit.** The batch leader fans independent closures over worker
-goroutines, still publishing one root swap with one fsync — tree-level
-parallelism without a concurrent-write API or its lock-ordering surface.
-Build order is epistemic: the sequential engine is the parallel apply's
-differential oracle (same batch applied both ways must produce identical
-state), and the real design inputs — trees-per-batch and closure-cost
-distributions, failure-isolation semantics under partial batch failure —
-are outputs of rung 1 in production.
+**Rung 2 (chunk 10): parallel apply inside group commit.** The batch
+leader fans independent closures over worker goroutines, still
+publishing one root swap with one fsync — tree-level parallelism
+without a concurrent-write API or its lock-ordering surface. Build
+order is epistemic: the sequential engine is the parallel apply's
+differential oracle (same batch applied both ways must produce
+identical state); trees-per-batch and closure-cost distributions and
+failure-isolation semantics come from the consumer-shaped corpora and
+the Batch contract specced at the chunk's open.
 
 Rung 1 carries five obligations so rung 2 lands as a contained delta:
 
@@ -43,9 +44,8 @@ Rung 1 carries five obligations so rung 2 lands as a contained delta:
 4. the Batch contract (exactly-once closures, failure isolation) is
    specced before any parallelism, so rung 2 changes execution, never
    observable semantics;
-5. apply-time vs sync-time counters exist from day one — the climb
-   trigger is apply time crowding the fsync window, arriving as
-   production evidence.
+5. apply-time vs sync-time counters exist from day one — they size the
+   worker pool and verify the win when rung 2 lands.
 
 Per-worker page ranges keep concurrent map-write windows disjoint; the
 two mechanisms compose.
@@ -53,7 +53,7 @@ two mechanisms compose.
 **Rung 3 (no consumer shape suggests it): public concurrent tree-write
 transactions.** Only interactive concurrent writers would want it.
 
-Adjacent instrumentation, same profiling-guided pattern: snapshot-epoch
-acquisition contention (one read snapshot per DNS query makes the epoch
-refcount a shared cache line at high QPS; per-P sharding is the known
-cure, built only if the counter shows it).
+Adjacent: snapshot-epoch acquisition contention (one read snapshot per
+DNS query makes the epoch refcount a shared cache line at high QPS;
+per-P sharding is the cure — chunk 13, verified under the mindns trace
+at the composed pass).

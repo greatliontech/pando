@@ -10,9 +10,11 @@ does not). Built through the plan's buffering chunk: page tier, pager,
 COW tree, cursors, registry, the public DB surface (group commit),
 reclamation (pinned snapshots, retired-page log, free reuse, DropTree,
 anchored sync, the DST tier), and epsilon buffering (full-drain
-B-epsilon with the merge cursor; flush policy parked behind counters)
-are live. What remains: the composed-engine pass, the Pebble
-comparison, plan close-out.
+B-epsilon with the merge cursor) are live. What remains, in plan
+order: map-write windows + bulk load, engine-tier range delete,
+parallel apply (rung 2), the flush-policy surface, the maintenance
+loop, the snapshot surface (epoch sharding, open-snapshot stats),
+then the composed-engine pass, the Pebble comparison, plan close-out.
 
 ## Repo map
 

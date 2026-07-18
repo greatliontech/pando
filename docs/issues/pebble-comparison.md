@@ -1,6 +1,6 @@
 # Pebble comparison suite: the protodb-shaped measurements
 
-Lands: 9.
+Lands: 15.
 
 Framing: pando is a product in its own right; this comparison informs
 the protodb-swap decision, it is not a build gate. The engine is built

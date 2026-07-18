@@ -1,11 +1,11 @@
 # Consumer contract digests: what the engine API must satisfy
 
-Lands: 9 — the digest informs the comparison and integration work;
+Lands: 15 — the digest informs the comparison and integration work;
 the engine-side operation sets landed (commit/write shape with the
 engine surface; the read-path set with the cursor tier), and the
-remaining engine items carry their own triggers (bulk load with
-map-write-windows, drop-a-tree with reclamation, the health signal
-with the optimization pass).
+remaining engine items are scheduled chunks (bulk load at 8, range
+delete at 9, the maintenance loop at 12, the health signal with 14's
+composed pass).
 
 Condensed from full walks of both consumers (sources: protodb
 docs/specs/engine-interface.md, mvcc.md, pitr.md, watch.md and its
@@ -76,16 +76,13 @@ byte-lex-smaller than any suffixed key. What the engine must supply:
   sizing target, not a pathology — the predecessor's linear registry
   scan does not recur
 - range-delete subtree retirement (interior ranges within one tree,
-  O(boundary + depth^2) with extent retirement) is NOT built — only
-  wholesale DropTree is. Whether an engine-tier range delete exists at
-  all is decided here, against the consumers' real shapes (mindns
-  changelog pruning names a prefix range-delete; protodb's ranged
-  tombstones live above the engine)
+  O(boundary + depth^2) with extent retirement) lands at chunk 9 —
+  mindns changelog pruning and zone purge name the prefix form;
+  protodb's ranged tombstones live above the engine
 - background maintenance loop (leak-reclaim sweep for quarantined
-  retired-page-log residue, checksum scrub, incremental compaction) is
-  NOT built — reclamation's primitives make steady-state churn
-  self-balancing, so the loop is pure policy; whether any of it is
-  wanted, and driven by which consumer signal, is decided here
+  retired-page-log residue, checksum scrub, incremental compaction)
+  lands at chunk 12; which signals drive it in each consumer is still
+  informed by this digest
 - bulk ingest at caller-supplied HLC (backfill, replication snapshot
   recovery, PITR rebuild — all bottom-up bulk loads; replaces SST ingest)
 - drain-gate close; open-snapshot accounting in the stats surface

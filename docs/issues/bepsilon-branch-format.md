@@ -1,8 +1,8 @@
 # Buffered-tree flush policy
 
-Lands: when write-amplification or drain counters demand a policy
-beyond full-drain (measured on a real consumer workload; the engine
-ships full-drain until then).
+Lands: 11 — the flush-policy surface (sidecar arming, fence plumb,
+drain variants, right-edge bias); policy defaults are picked from the
+composed pass's consumer-workload measurements.
 
 The buffered-branch format work this issue originally declared is done
 (spike and wire requirements), and the buffered tree itself landed —
@@ -17,11 +17,11 @@ commit-batch size and tree depth, not key locality alone. Point reads
 through buffers cost +40% (420->591ns) on the buffered tree itself;
 unbuffered trees are untouched.
 
-What remains parked is the flush-policy surface, workload-gated behind
-counters (the tree-tier model bounds it: full-drain semantics were
-modeled; drain-fullest-child variants unexplored). The build wired
-full-drain with three deliberate omissions that land with the policy
-work, recorded here so no artifact silently forgets them:
+What remains is the flush-policy surface (the tree-tier model bounds
+it: full-drain semantics were modeled; drain-fullest-child variants
+unexplored). The build wired full-drain with three deliberate
+omissions that land with the policy work, recorded here so no artifact
+silently forgets them:
 
 - **Sidecar arming.** SetSidecar binds only on an empty buffer, so
   arming is a policy choice; the build never arms one and REFUSES a

@@ -1,7 +1,8 @@
 # Map-write windows for fresh-region builders
 
-Lands: when the first fresh-region builder (bulk load or the overflow-run
-writer) is implemented.
+Lands: 8 — the window mechanism, bulk load (its first customer), and
+the overflow-run writer (its second) land together; relocation batches
+ride chunk 12's incremental compaction.
 
 Proposal: paths that write substantial data into pages unreachable until a
 later publish step may write through the mapping directly — `mprotect` a
