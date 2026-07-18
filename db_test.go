@@ -856,3 +856,68 @@ func TestDropTreeHandleDies(t *testing.T) {
 		_ = err
 	}
 }
+
+// TestAnchoredMode: commits publish immediately for readers, an
+// explicit Checkpoint succeeds, and a graceful close makes everything
+// durable — the anchored contract at the public surface. (Crash-shaped
+// loss bounds are pinned at the pager tier; the public Open has no
+// fault injection yet.)
+func TestAnchoredMode(t *testing.T) {
+	db, path := openTemp(t, Options{Anchored: true})
+	if err := db.Update(func(tx *Tx) error {
+		tr, err := tx.CreateTree("t", TreeConfig{})
+		if err != nil {
+			return err
+		}
+		return tr.Put([]byte("a"), []byte("1"))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Immediately visible to readers.
+	if err := db.View(func(tx *Tx) error {
+		tr, err := tx.Tree("t")
+		if err != nil {
+			return err
+		}
+		if v, ok, _ := tr.Get([]byte("a")); !ok || string(v) != "1" {
+			return fmt.Errorf("unanchored commit invisible: %q %v", v, ok)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Checkpoint(); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Update(func(tx *Tx) error {
+		tr, err := tx.Tree("t")
+		if err != nil {
+			return err
+		}
+		return tr.Put([]byte("b"), []byte("2"))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db2, err := Open(path, Options{Anchored: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db2.Close()
+	if err := db2.View(func(tx *Tx) error {
+		tr, err := tx.Tree("t")
+		if err != nil {
+			return err
+		}
+		for k, want := range map[string]string{"a": "1", "b": "2"} {
+			if v, ok, _ := tr.Get([]byte(k)); !ok || string(v) != want {
+				return fmt.Errorf("%s = %q,%v after graceful close", k, v, ok)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}

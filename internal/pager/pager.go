@@ -54,6 +54,13 @@ type Options struct {
 	// at commit and verified via VerifyPage. A creation property,
 	// recorded in the meta flags; reopening adopts the file's setting.
 	Checksums bool
+	// Anchored selects the anchored sync mode: commits write their
+	// pages and publish in memory without barriers or a meta slot
+	// write; Checkpoint (and Close) makes everything since the last
+	// anchor durable in one barrier pair. A crash recovers to the last
+	// anchor — bounded loss, never an inconsistent state. Default is
+	// every-commit sync.
+	Anchored bool
 	// vfs overrides the OS implementation (tests inject faults).
 	vfs vfs
 }
@@ -128,9 +135,12 @@ type Pager struct {
 
 	// anchor is the seq of the newest meta slot whose data and slot
 	// barriers both returned — the reclaim floor's durable term. Equal
-	// to meta.Seq while every commit syncs; the anchored sync mode makes
-	// it lag.
-	anchor uint64
+	// to meta.Seq in every-commit sync; in anchored sync it lags until
+	// Checkpoint. anchored selects the mode; meta is always the newest
+	// COMMITTED state (what Snapshot and the next commit build on),
+	// durable or not.
+	anchor   uint64
+	anchored bool
 
 	// lastSlot is the meta slot (0 or 1) holding the newest durable
 	// state; the next slot write targets the other one.
@@ -146,7 +156,10 @@ var poisonRecycled = false
 var ErrPageDigest = errors.New("pager: page digest mismatch")
 
 // Open maps path and recovers the most recent durable commit. A fresh
-// file is initialized with an empty database (root 0).
+// file is initialized with an empty database (root 0). A database that
+// crashed during its very first initialization can be left half-made
+// and reports no valid meta slot — nothing was ever accepted, so
+// delete and recreate.
 func Open(path string, opt Options) (*Pager, error) {
 	if opt.PageSize == 0 {
 		opt.PageSize = defaultPageSize
@@ -172,6 +185,7 @@ func Open(path string, opt Options) (*Pager, error) {
 		maxSize:     opt.MaxSize,
 		fileSize:    size,
 		checksums:   opt.Checksums,
+		anchored:    opt.Anchored,
 		dirty:       map[node.PageID][]byte{},
 		runs:        map[node.PageID][]byte{},
 		exempt:      map[node.PageID]struct{}{},
@@ -639,9 +653,11 @@ func (p *Pager) Shadow(id node.PageID) (node.PageID, []byte, error) {
 	return nid, buf, nil
 }
 
-// Commit makes the batch durable and publishes root as the new committed
-// state: grow to the frontier, write pages, barrier, compose and write
-// the alternating meta slot, barrier. On error the file may hold
+// Commit publishes root as the new committed state: grow to the
+// frontier, write pages, barrier, compose and write the alternating
+// meta slot, barrier. In anchored sync the barriers and the slot write
+// are deferred to Checkpoint — the commit publishes in memory and its
+// durability rides the next anchor. On error the file may hold
 // unreachable garbage past the old state but the old state itself is
 // intact — recovery selects it — and the batch stays open: the caller
 // may retry Commit (idempotent recomposition from the unchanged meta;
@@ -694,11 +710,6 @@ func (p *Pager) Commit(root node.PageID) error {
 			return err
 		}
 	}
-	if err := p.f.Sync(); err != nil {
-		return err
-	}
-	// The meta slot is composed only after the data barrier: it never
-	// names state that might not be durable.
 	m := p.meta
 	m.Seq++
 	m.HighWater = uint64(p.highWater)
@@ -707,33 +718,44 @@ func (p *Pager) Commit(root node.PageID) error {
 	m.RPLHead = u.head
 	m.RPLTail = u.tail
 	m.RPLHeadSkip = u.headSkip
-	buf := make([]byte, file.SlotSize)
-	file.EncodeMeta(buf, m)
-	// Alternation is by last-written slot, never Seq parity: the target
-	// is the slot holding the older durable state, so a torn write can
-	// only damage that one. A retried Commit after a failed slot write
-	// re-targets the same (already sacrificed) slot — lastSlot advances
-	// only on success.
-	slotOff := int64(1-p.lastSlot) * int64(p.pageSize)
-	if err := p.f.Pwrite(buf, slotOff); err != nil {
-		return err
+	if p.anchored {
+		// Anchored sync: publication is in-memory only. The pages are
+		// written (above) but not barriered, and no slot names this
+		// state yet — Checkpoint does both. The anchor, and with it the
+		// reclaim floor, stays where the last checkpoint put it, which
+		// is exactly what keeps every page the recovery state references
+		// unreused until this state is durable.
+		p.meta = m
+		p.adoptRPL(*u)
+		p.finishPublish()
+		return nil
 	}
 	if err := p.f.Sync(); err != nil {
 		return err
 	}
-	p.lastSlot = 1 - p.lastSlot
+	// The meta slot is composed only after the data barrier: it never
+	// names state that might not be durable.
+	if err := p.writeSlot(m); err != nil {
+		return err
+	}
 	p.meta = m
 	// Both barriers returned: this commit's meta is the anchor — the
-	// reclaim floor's durable term (the anchored sync mode will advance
-	// this only at checkpoints).
+	// reclaim floor's durable term.
 	p.anchor = m.Seq
 	p.adoptRPL(*u)
+	p.finishPublish()
+	return nil
+}
+
+// finishPublish closes out a successful publication: verified marks
+// for the batch's pages (the bytes hashed are the bytes written —
+// verification is about content, not durability) and batch-state
+// recycling.
+func (p *Pager) finishPublish() {
 	if p.checksums {
-		// The batch's pages were hashed from the very buffers just
-		// written, and its extent runs were stamped at build: verified
-		// by construction. Exempt followers get marked too — harmless
-		// (nothing calls VerifyPage on a follower; the mark only rides
-		// that invariant).
+		// Exempt followers get marked too — harmless (nothing calls
+		// VerifyPage on a follower; the mark only rides that
+		// invariant).
 		for id := range p.dirty {
 			p.pageVerified.set(id)
 		}
@@ -742,6 +764,44 @@ func (p *Pager) Commit(root node.PageID) error {
 		}
 	}
 	p.recycle()
+}
+
+// writeSlot writes m to the alternating meta slot and barriers it.
+// Alternation is by last-written slot, never Seq parity: the target is
+// the slot holding the older durable state, so a torn write can only
+// damage that one. A retry after a failed slot write re-targets the
+// same (already sacrificed) slot — lastSlot advances only on success.
+func (p *Pager) writeSlot(m file.Meta) error {
+	buf := make([]byte, file.SlotSize)
+	file.EncodeMeta(buf, m)
+	slotOff := int64(1-p.lastSlot) * int64(p.pageSize)
+	if err := p.f.Pwrite(buf, slotOff); err != nil {
+		return err
+	}
+	if err := p.f.Sync(); err != nil {
+		return err
+	}
+	p.lastSlot = 1 - p.lastSlot
+	return nil
+}
+
+// Checkpoint makes everything committed since the last anchor durable:
+// one data barrier covering every page written since, then the meta
+// slot for the newest committed state, then the slot barrier — the
+// anchor advances to the committed seq. A no-op when the anchor is
+// current. Safe mid-batch: open-batch pages are unwritten and the meta
+// names only committed state.
+func (p *Pager) Checkpoint() error {
+	if p.anchor == p.meta.Seq {
+		return nil
+	}
+	if err := p.f.Sync(); err != nil {
+		return err
+	}
+	if err := p.writeSlot(p.meta); err != nil {
+		return err
+	}
+	p.anchor = p.meta.Seq
 	return nil
 }
 
@@ -776,13 +836,24 @@ func (p *Pager) Abort() {
 	p.recycle()
 }
 
-// Close unmaps and closes the file. Open batches are discarded.
+// Close unmaps and closes the file. Open batches are discarded; in
+// anchored sync, committed-but-unanchored state is checkpointed first —
+// a graceful close loses nothing. A failed close-time checkpoint is
+// reported but never leaks the mapping or the file: recovery falls to
+// the previous anchor, exactly the crash contract.
 func (p *Pager) Close() error {
+	var firstErr error
+	if p.anchored && p.m != nil && p.anchor != p.meta.Seq {
+		firstErr = p.Checkpoint()
+	}
 	if p.m != nil {
-		if err := p.f.Unmap(p.m); err != nil {
-			return err
+		if err := p.f.Unmap(p.m); err != nil && firstErr == nil {
+			firstErr = err
 		}
 		p.m = nil
 	}
-	return p.f.Close()
+	if err := p.f.Close(); err != nil && firstErr == nil {
+		firstErr = err
+	}
+	return firstErr
 }

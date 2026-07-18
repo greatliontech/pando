@@ -24,6 +24,13 @@ type Options struct {
 	// NoChecksums disables page digests at creation. Checksums are on by
 	// default; reopening adopts the file's setting.
 	NoChecksums bool
+	// Anchored selects the anchored sync mode: Update returns once its
+	// batch publishes in memory — no barrier per commit — and
+	// Checkpoint (or Close) makes everything since the last anchor
+	// durable in one barrier pair. A crash loses at most the commits
+	// since the last anchor, never consistency. Default: every commit
+	// syncs.
+	Anchored bool
 }
 
 // DB is one open database: many concurrent snapshot readers, one
@@ -83,12 +90,14 @@ type Stats struct {
 	Quarantined  uint64 // retired-page-log truncations found at open (leaked segments)
 }
 
-// update is one queued Update closure and its reply channel.
+// update is one queued Update closure and its reply channel; a
+// checkpoint request rides the same queue with a nil fn.
 type update struct {
-	fn       func(*Tx) error
-	done     chan struct{}
-	err      error
-	panicVal any
+	fn         func(*Tx) error
+	checkpoint bool
+	done       chan struct{}
+	err        error
+	panicVal   any
 }
 
 // Open opens or creates the database at path.
@@ -97,6 +106,7 @@ func Open(path string, opt Options) (*DB, error) {
 		PageSize:  opt.PageSize,
 		MaxSize:   opt.MaxSize,
 		Checksums: !opt.NoChecksums,
+		Anchored:  opt.Anchored,
 	})
 	if err != nil {
 		return nil, err
@@ -187,11 +197,13 @@ func pinSnap(load func() *pager.Snap) *pager.Snap {
 }
 
 // Update queues fn for the write path and waits for its outcome: fn ran
-// against the serialized write state and its changes are durable, or fn
-// failed (error or panic) and its changes were rolled back — other
-// closures in the same batch are isolated from the failure. Batching is
-// the engine's: closures queued together commit under one fsync. fn
-// must not call Update on the same DB (the write path is single).
+// against the serialized write state and its changes are durable — in
+// anchored sync, published, becoming durable at the next Checkpoint or
+// Close — or fn failed (error or panic) and its changes were rolled
+// back; other closures in the same batch are isolated from the
+// failure. Batching is the engine's: closures queued together commit
+// under one fsync. fn must not call Update on the same DB (the write
+// path is single).
 func (db *DB) Update(fn func(*Tx) error) error {
 	u := &update{fn: fn, done: make(chan struct{})}
 	db.closeMu.RLock()
@@ -207,6 +219,25 @@ func (db *DB) Update(fn func(*Tx) error) error {
 	if u.panicVal != nil {
 		panic(u.panicVal)
 	}
+	return u.err
+}
+
+// Checkpoint durably anchors every Update that returned success before
+// Checkpoint returned: one barrier pair covering everything since the
+// last anchor. Meaningful in anchored sync (where commits publish in
+// memory); in every-commit sync it is a no-op. Close checkpoints
+// implicitly — ErrClosed from a closing database is non-confirmation,
+// not non-durability.
+func (db *DB) Checkpoint() error {
+	u := &update{checkpoint: true, done: make(chan struct{})}
+	db.closeMu.RLock()
+	if db.closed {
+		db.closeMu.RUnlock()
+		return ErrClosed
+	}
+	db.writeq <- u
+	db.closeMu.RUnlock()
+	<-u.done
 	return u.err
 }
 
@@ -298,7 +329,12 @@ func (db *DB) runBatch(batch []*update) {
 	tx := db.writeTx
 	tx.reset(db, db.p, db.p, db.p.Root(), db.p.Meta().Seq)
 	defer tx.release()
+	ckpt := false
 	for _, u := range batch {
+		if u.checkpoint {
+			ckpt = true
+			continue
+		}
 		db.stats.updates.Add(1)
 		db.applyOne(tx, u)
 	}
@@ -323,8 +359,16 @@ func (db *DB) runBatch(batch []*update) {
 	} else {
 		db.p.Abort()
 	}
+	var ckptErr error
+	if ckpt {
+		// After the batch's publication: the checkpoint covers every
+		// commit accepted before it, including this batch's.
+		ckptErr = db.p.Checkpoint()
+	}
 	for _, u := range batch {
-		if u.err == nil && commitErr != nil {
+		if u.checkpoint {
+			u.err = ckptErr
+		} else if u.err == nil && commitErr != nil {
 			u.err = commitErr
 		}
 		close(u.done)
