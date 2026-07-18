@@ -17,7 +17,7 @@ Derived from docs/specs/overview.md and docs/specs/file-format.md.
       borrowed values, per-tree suffix declaration.
 - [x] 6. Snapshots and reclamation: pinned roots, epoch accounting,
       retired-page log, free-page reuse.
-- [ ] 7. Epsilon buffering with the plain tree as its differential
+- [x] 7. Epsilon buffering with the plain tree as its differential
       oracle.
 - [ ] 8. Composed-engine pass: profiling and benchmarks under the
       Hetzner protocol on consumer-shaped corpora (full mindns query

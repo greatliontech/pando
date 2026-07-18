@@ -1,10 +1,21 @@
-# Buffered-tree implementation sequencing
+# Buffered-tree flush policy
 
-Lands: 7.
+Lands: when write-amplification or drain counters demand a policy
+beyond full-drain (measured on a real consumer workload; the engine
+ships full-drain until then).
 
-The buffered-branch format work this issue originally declared is done:
-spike (three stages, reviewed) and wire requirements in the file-format
-spec (message buffers, buffer window, fence, sidecar, suffix bounds).
+The buffered-branch format work this issue originally declared is done
+(spike and wire requirements), and the buffered tree itself landed —
+write path, read path, merge cursor, differential oracle. Measured at
+landing (quiet box): at an 8-op commit profile over depth 3,
+full-drain buffering cuts pages written per op 2.1x (scattered
+388->182 milli-pages/op) at +8.5% CPU, with burst-local similar and
+hotspot at a small CPU WIN (-2%: the buffer collapses repeat-key
+updates before they touch leaves); at 256-op batches intra-batch page
+sharing collapses the gap to parity — the epsilon dial depends on
+commit-batch size and tree depth, not key locality alone. Point reads
+through buffers cost +40% (420->591ns) on the buffered tree itself;
+unbuffered trees are untouched.
 
 What remains parked is the flush-policy surface, workload-gated behind
 counters (the tree-tier model bounds it: full-drain semantics were

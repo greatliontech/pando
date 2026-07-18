@@ -43,11 +43,6 @@ type cEnt struct {
 // are valid until the next positioning call; a mutation of the tree
 // invalidates the cursor. Not safe for concurrent use.
 type Cursor struct {
-	// mc, when non-nil, is the buffered tree's merge implementation;
-	// every public method dispatches to it and the plain machinery
-	// below never runs.
-	mc *mergeCursor
-
 	t     *Tree
 	gen   uint64
 	stack []cursorLevel
@@ -69,6 +64,36 @@ type Cursor struct {
 	valid  bool
 	err    error
 	logBuf []byte // NextLogical's copy of the current logical prefix
+
+	// mc, when non-nil, is the buffered tree's merge implementation.
+	// Only the POSITIONING methods dispatch; each mirrors the merge
+	// result into the plain fields above (one synthetic entry), so the
+	// hot accessors keep their original inlinable bodies — dispatching
+	// inside Key() alone cost the plain scan several ns/entry on the
+	// box by blowing the inline budget. Last field on purpose: the
+	// positioning dispatch must not displace the hot cache line.
+	mc *mergeCursor
+}
+
+// syncMC mirrors the merge cursor's position into the plain accessor
+// fields: the current entry becomes a one-element window whose key
+// buffer aliases the merge cursor's owned key (stable until the next
+// positioning call, exactly the accessors' contract).
+func (c *Cursor) syncMC(ok bool) bool {
+	m := c.mc
+	c.valid, c.err = m.valid, m.err
+	if !ok {
+		return false
+	}
+	c.kbuf = m.key
+	c.ents = c.ents[:0]
+	e := cEnt{ko: 0, kl: len(m.key), val: m.val}
+	if m.ve != nil {
+		e.ve, e.hasVE = *m.ve, true
+	}
+	c.ents = append(c.ents, e)
+	c.idx = 0
+	return true
 }
 
 // Cursor opens a cursor over the tree's current state.
@@ -88,27 +113,14 @@ func (t *Tree) Cursor() *Cursor {
 // accessors gate on the generation too: a write transaction's leaf
 // window is a slab buffer a later Put rewrites in place, and serving
 // bytes at stale offsets would be silent garbage).
-func (c *Cursor) Valid() bool {
-	if c.mc != nil {
-		return c.mc.Valid()
-	}
-	return c.valid && c.gen == c.t.gen
-}
+func (c *Cursor) Valid() bool { return c.valid && c.gen == c.t.gen }
 
 // Err returns the error that invalidated the cursor, if any.
-func (c *Cursor) Err() error {
-	if c.mc != nil {
-		return c.mc.Err()
-	}
-	return c.err
-}
+func (c *Cursor) Err() error { return c.err }
 
 // Key returns the current entry's full key, valid until the next
 // positioning call.
 func (c *Cursor) Key() []byte {
-	if c.mc != nil {
-		return c.mc.Key()
-	}
 	if !c.Valid() {
 		return nil
 	}
@@ -120,9 +132,6 @@ func (c *Cursor) Key() []byte {
 // view: inline values reference the page, overflow values the extent
 // run. Valid until the next positioning call.
 func (c *Cursor) Value() ([]byte, error) {
-	if c.mc != nil {
-		return c.mc.Value()
-	}
 	if !c.Valid() {
 		return nil, c.err
 	}
@@ -318,7 +327,7 @@ func (c *Cursor) reset() {
 // First positions at the tree's smallest key.
 func (c *Cursor) First() bool {
 	if c.mc != nil {
-		return c.mc.First()
+		return c.syncMC(c.mc.First())
 	}
 	if !c.live() {
 		return false
@@ -339,7 +348,7 @@ func (c *Cursor) First() bool {
 // Last positions at the tree's greatest key.
 func (c *Cursor) Last() bool {
 	if c.mc != nil {
-		return c.mc.Last()
+		return c.syncMC(c.mc.Last())
 	}
 	if !c.live() {
 		return false
@@ -360,7 +369,7 @@ func (c *Cursor) Last() bool {
 // SeekGE positions at the first entry with key >= probe.
 func (c *Cursor) SeekGE(probe []byte) bool {
 	if c.mc != nil {
-		return c.mc.SeekGE(probe)
+		return c.syncMC(c.mc.SeekGE(probe))
 	}
 	if !c.live() {
 		return false
@@ -394,7 +403,7 @@ func (c *Cursor) SeekGE(probe []byte) bool {
 // predecessor.
 func (c *Cursor) SeekLT(probe []byte) bool {
 	if c.mc != nil {
-		return c.mc.SeekLT(probe)
+		return c.syncMC(c.mc.SeekLT(probe))
 	}
 	if !c.live() {
 		return false
@@ -427,7 +436,7 @@ func (c *Cursor) SeekLT(probe []byte) bool {
 // Next advances to the following entry.
 func (c *Cursor) Next() bool {
 	if c.mc != nil {
-		return c.mc.Next()
+		return c.syncMC(c.mc.Next())
 	}
 	if !c.live() || !c.valid {
 		return false
@@ -438,7 +447,7 @@ func (c *Cursor) Next() bool {
 // Prev steps to the preceding entry.
 func (c *Cursor) Prev() bool {
 	if c.mc != nil {
-		return c.mc.Prev()
+		return c.syncMC(c.mc.Prev())
 	}
 	if !c.live() || !c.valid {
 		return false
@@ -529,7 +538,7 @@ func (c *Cursor) prevLeaf() bool {
 // declared suffix this is Next.
 func (c *Cursor) NextLogical() bool {
 	if c.mc != nil {
-		return c.mc.NextLogical()
+		return c.syncMC(c.mc.NextLogical())
 	}
 	if !c.live() || !c.valid {
 		return false

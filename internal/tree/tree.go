@@ -34,15 +34,9 @@ type Tree struct {
 	cfg    node.Config
 	leaf   Leaf
 	branch Branch
-	// bb is non-nil when branch carries the message-buffer capability:
-	// the write path buffers messages at the root and drains them down
-	// in batches, the read path consults buffers along the descent, and
-	// the descent hint and rightmost write cache stay off (both bypass
-	// interior levels, which is exactly where buffered state lives).
-	bb   BufferedBranch
-	root node.PageID
-	r    PageReader
-	w    PageWriter // nil in a read view
+	root   node.PageID
+	r      PageReader
+	w      PageWriter // nil in a read view
 
 	inlineT int // effective inline threshold T
 
@@ -98,6 +92,14 @@ type Tree struct {
 	wcLeafID  node.PageID
 	wcLastKey []byte
 	wcPath    []level // the cache's OWN path copy: t.path is rewritten by every descent
+
+	// bb is non-nil when branch carries the message-buffer capability:
+	// the write path buffers messages at the root and drains them down
+	// in batches, the read path consults buffers along the descent, and
+	// the descent hint and rightmost write cache stay off (both bypass
+	// interior levels, which is exactly where buffered state lives).
+	// Placed with the buffered-path state, below the hot fields.
+	bb BufferedBranch
 
 	// Buffered-path state: reinjects bounds the drain/reinject cycle
 	// per public operation. structGen is the structural-change signal —
@@ -262,6 +264,14 @@ func (t *Tree) Get(key []byte) (val []byte, ok bool, err error) {
 	if t.bb != nil {
 		return t.getBuffered(key)
 	}
+	return t.getPlain(key)
+}
+
+// getPlain is the unbuffered point get, outlined verbatim so the
+// buffered dispatch cannot perturb its code layout (inlining budget
+// and block placement — the dispatch inside one big Get measured a
+// few percent on the box).
+func (t *Tree) getPlain(key []byte) (val []byte, ok bool, err error) {
 	if t.hintID != 0 && t.hintGen == t.gen && t.hintID != t.root && t.hintMiss < 2 {
 		v, ve, ok, absent := t.hintProbe(key)
 		if ok {

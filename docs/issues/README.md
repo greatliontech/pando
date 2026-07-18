@@ -34,14 +34,13 @@ be pulled in; a bare number names a chunk of the active plan
   measured; rung 2 is parallel apply inside group commit, built when
   apply time crowds the fsync window; publication never relaxed.
   *Lands: when apply time crowds the fsync window.*
-- **[package-architecture](package-architecture.md)** — the last open
-  decision: the buffered layout joins the Branch contract when the
-  buffered tree is built. *Lands: 7.*
-- **[bepsilon-branch-format](bepsilon-branch-format.md)** — the format
-  work is done (spike + wire requirements landed); what remains parked is
-  the sequencing obligation: plain tree first as the buffered tree's
-  differential oracle, flush policy workload-gated behind counters.
-  *Lands: 7.*
+- **[bepsilon-branch-format](bepsilon-branch-format.md)** — the buffered
+  tree landed (full-drain, differential-oracle-verified, with measured
+  write-amplification numbers); what remains parked is the flush-policy
+  surface: sidecar arming, the buffer fence plumb, drain-variant
+  selection, right-edge bias under drains. *Lands: when
+  write-amplification or drain counters demand a policy beyond
+  full-drain.*
 - **[subset-persistence-crash-model](subset-persistence-crash-model.md)**
   — both crash harnesses (memVFS, simulation host) model unsynced writes
   as all-lost; real power loss persists arbitrary subsets. The engine's

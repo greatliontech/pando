@@ -26,13 +26,15 @@ import (
 // need tight reverse scans live on unbuffered trees (the plain cursor
 // is untouched), and the close-out bench slot prices this form.
 
-// mEnt is one decoded leaf entry: key owned by the cursor's arena,
-// value borrowed from the page (or an extent reference).
+// mEnt is one decoded leaf entry: the key as a span into the cursor's
+// arena (one buffer per leaf landing — per-entry clones cost the
+// merge scan 3x on the box), value borrowed from the page (or an
+// extent reference).
 type mEnt struct {
-	key []byte
-	val []byte
-	ve  *node.ExtentRef
-	ves node.ExtentRef
+	ko, kl int
+	val    []byte
+	ves    node.ExtentRef
+	hasVE  bool
 }
 
 // mLevel is one branch on the merge cursor's descent.
@@ -44,21 +46,28 @@ type mLevel struct {
 	ci   int      // current child
 	mi   int      // next unconsumed message (forward order)
 	mcnt int
+	// cur caches the decoded message at mi: the candidate fold probes
+	// every level once per emission, and re-decoding the header each
+	// probe was the scan's largest per-entry cost after the escapes.
+	cur   node.Msg
+	curAt int // mi value cur decodes; -1 = invalid
 }
 
 type mergeCursor struct {
 	t   *Tree
 	gen uint64
 
-	lv   []mLevel
-	ents []mEnt
-	li   int
+	lv    []mLevel
+	ents  []mEnt
+	earena []byte // key arena for ents, reset per leaf landing
+	li    int
 
-	key   []byte // current key, owned
-	val   []byte // borrowed value (nil when ve != nil)
-	ve    *node.ExtentRef
-	valid bool
-	err   error
+	key     []byte // current key, owned
+	val     []byte // borrowed value (nil when ve != nil)
+	ve      *node.ExtentRef
+	veStore node.ExtentRef
+	valid   bool
+	err     error
 }
 
 func (m *mergeCursor) fail(err error) {
@@ -115,7 +124,7 @@ func (m *mergeCursor) pageOf(id node.PageID) ([]byte, bool) {
 // resident bytes, which order correctly up to the tie the comparator
 // resolves during descent).
 func (m *mergeCursor) pushLevel(id node.PageID, b []byte) *mLevel {
-	m.lv = append(m.lv, mLevel{id: id, page: b})
+	m.lv = append(m.lv, mLevel{id: id, page: b, curAt: -1})
 	lv := &m.lv[len(m.lv)-1]
 	lv.kids = append(lv.kids, m.t.branch.Ptr0(&m.t.cfg, b))
 	lv.lows = append(lv.lows, nil)
@@ -133,6 +142,15 @@ func (m *mergeCursor) msgAt(lv *mLevel, i int) node.Msg {
 	return m.t.bb.BufferAt(&m.t.cfg, lv.page, i)
 }
 
+// curMsg returns the decoded message at lv.mi, cached until mi moves.
+func (m *mergeCursor) curMsg(lv *mLevel) node.Msg {
+	if lv.curAt != lv.mi {
+		lv.cur = m.t.bb.BufferAt(&m.t.cfg, lv.page, lv.mi)
+		lv.curAt = lv.mi
+	}
+	return lv.cur
+}
+
 // seekMsgs positions lv.mi at the first message >= bound (all when
 // bound is nil).
 func (m *mergeCursor) seekMsgs(lv *mLevel, bound []byte) {
@@ -145,17 +163,24 @@ func (m *mergeCursor) seekMsgs(lv *mLevel, bound []byte) {
 	})
 }
 
-// decodeLeaf decodes the whole leaf into ents; keys are materialized
-// copies (extent tails resolved), values borrowed or referenced.
+// entKey returns decoded entry i's key span.
+func (m *mergeCursor) entKey(i int) []byte {
+	e := &m.ents[i]
+	return m.earena[e.ko : e.ko+e.kl]
+}
+
+// decodeLeaf decodes the whole leaf into ents; keys materialize into
+// the arena (extent tails resolved), values borrowed or referenced.
 func (m *mergeCursor) decodeLeaf(b []byte) bool {
 	m.ents = m.ents[:0]
+	m.earena = m.earena[:0]
 	failed := false
-	var kb []byte
-	m.t.leaf.DecodeAll(&m.t.cfg, b, &kb, func(k, v []byte, ke *node.KeyExtentRef, ve *node.ExtentRef) {
+	m.t.leaf.DecodeAll(&m.t.cfg, b, &m.t.kb, func(k, v []byte, ke *node.KeyExtentRef, ve *node.ExtentRef) {
 		if failed {
 			return
 		}
-		e := mEnt{key: bytes.Clone(k)}
+		e := mEnt{ko: len(m.earena), kl: len(k)}
+		m.earena = append(m.earena, k...)
 		if ke != nil {
 			tail, err := m.t.keyTail(*ke)
 			if err != nil {
@@ -163,26 +188,21 @@ func (m *mergeCursor) decodeLeaf(b []byte) bool {
 				failed = true
 				return
 			}
-			e.key = append(e.key, tail...)
+			m.earena = append(m.earena, tail...)
+			e.kl += len(tail)
 		}
 		if ve != nil {
-			e.ves = *ve
-			e.ve = &e.ves
+			// Value semantics on purpose: taking a pointer into the
+			// stack-local entry forces every mEnt to escape — one heap
+			// allocation per decoded entry, measured at a third of the
+			// merge scan's allocations.
+			e.ves, e.hasVE = *ve, true
 		} else {
 			e.val = v
 		}
 		m.ents = append(m.ents, e)
 	})
-	if failed {
-		return false
-	}
-	// ve pointers must reference the final slice elements.
-	for i := range m.ents {
-		if m.ents[i].ve != nil {
-			m.ents[i].ve = &m.ents[i].ves
-		}
-	}
-	return true
+	return !failed
 }
 
 // descendFrom pushes the path covering bound (leftmost when nil) from
@@ -205,7 +225,7 @@ func (m *mergeCursor) descendFrom(id node.PageID, bound []byte) bool {
 			m.li = 0
 			if bound != nil {
 				m.li = sort.Search(len(m.ents), func(i int) bool {
-					return bytes.Compare(m.ents[i].key, bound) >= 0
+					return bytes.Compare(m.entKey(i), bound) >= 0
 				})
 			}
 			return true
@@ -286,7 +306,7 @@ func (m *mergeCursor) stepForward() bool {
 		// current message.
 		var cand []byte
 		if m.li < len(m.ents) {
-			cand = m.ents[m.li].key
+			cand = m.entKey(m.li)
 		}
 		winner := -1 // -1 = leaf; else level index (shallower = newer)
 		for i := range m.lv {
@@ -294,7 +314,7 @@ func (m *mergeCursor) stepForward() bool {
 			if lv.mi >= lv.mcnt {
 				continue
 			}
-			k := m.msgAt(lv, lv.mi).Key
+			k := m.curMsg(lv).Key
 			switch {
 			case cand == nil || bytes.Compare(k, cand) < 0:
 				cand, winner = k, i
@@ -319,14 +339,16 @@ func (m *mergeCursor) stepForward() bool {
 		}
 		// Shallowest equal level wins; find the winner level's newest
 		// (last) equal message and advance every source past the key.
-		key := bytes.Clone(cand)
+		// cand's bytes are stable through the emission (advancing
+		// indices moves no bytes), so no defensive copy.
+		key := cand
 		var win node.Msg
 		haveMsg := false
 		for i := range m.lv {
 			lv := &m.lv[i]
-			for lv.mi < lv.mcnt && bytes.Equal(m.msgAt(lv, lv.mi).Key, key) {
+			for lv.mi < lv.mcnt && bytes.Equal(m.curMsg(lv).Key, key) {
 				if i == winner {
-					win = m.msgAt(lv, lv.mi)
+					win = m.curMsg(lv)
 					haveMsg = true
 				}
 				lv.mi++
@@ -334,8 +356,10 @@ func (m *mergeCursor) stepForward() bool {
 		}
 		fromLeaf := false
 		var leafEnt mEnt
-		if m.li < len(m.ents) && bytes.Equal(m.ents[m.li].key, key) {
+		var leafKey []byte
+		if m.li < len(m.ents) && bytes.Equal(m.entKey(m.li), key) {
 			leafEnt = m.ents[m.li]
+			leafKey = m.entKey(m.li)
 			fromLeaf = true
 			m.li++
 		}
@@ -351,8 +375,13 @@ func (m *mergeCursor) stepForward() bool {
 			m.fail(errUnknownOp(win.Op))
 			return false
 		case fromLeaf:
-			m.key = append(m.key[:0], leafEnt.key...)
-			m.val, m.ve = leafEnt.val, leafEnt.ve
+			m.key = append(m.key[:0], leafKey...)
+			if leafEnt.hasVE {
+				m.ve, m.val = &m.veStore, nil
+				m.veStore = leafEnt.ves
+			} else {
+				m.val, m.ve = leafEnt.val, nil
+			}
 			m.valid = true
 			return true
 		}
@@ -381,7 +410,7 @@ func (m *mergeCursor) position(bound []byte) bool {
 		m.li = 0
 		if bound != nil {
 			m.li = sort.Search(len(m.ents), func(i int) bool {
-				return bytes.Compare(m.ents[i].key, bound) >= 0
+				return bytes.Compare(m.entKey(i), bound) >= 0
 			})
 		}
 		return m.stepForward()

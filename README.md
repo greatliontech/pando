@@ -17,13 +17,15 @@ hybrid-logical-clock key suffixes).
 ## Status
 
 Under construction, most tiers live: pages, pager, copy-on-write tree,
-cursors, the registry and public DB surface (group commit), and
+cursors, the registry and public DB surface (group commit),
 reclamation — pinned snapshots, the retired-page log, free-page reuse,
-DropTree, and the anchored sync mode (in-memory commits with durable
-checkpoints). Crash safety is exercised three ways: a fault-injecting
-vfs sweep, mutation testing, and a deterministic-simulation tier
-(`scripts/test-dst.sh`) running the real engine under seed-swept crash
-schedules. Epsilon buffering remains. The contract lives in
+DropTree, the anchored sync mode (in-memory commits with durable
+checkpoints) — and epsilon buffering (per-tree B-epsilon interior
+buffers with merged scans; an unbuffered tree pays nothing). Crash
+safety is exercised three ways: a fault-injecting vfs sweep, mutation
+testing, and a deterministic-simulation tier (`scripts/test-dst.sh`)
+running the real engine under seed-swept crash schedules. The
+contract lives in
 [docs/specs](docs/specs/overview.md), compiled and verified with
 stipulator; deferred work is tracked in
 [docs/issues](docs/issues/README.md). Measured evidence — winning and

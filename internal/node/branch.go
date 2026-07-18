@@ -41,9 +41,8 @@ const ovfMark = 0x8000
 // interface — the contract's one owner is its consumer (package tree);
 // this unexported set exists only so the package's helpers and tests
 // can range over the layouts. Method docs live with the concrete
-// layouts and the tree-side declaration. The buffered layout joins the
-// set when the buffered tree is built; until then it satisfies only the
-// original operation set.
+// layouts and the tree-side declaration. All three branch layouts,
+// the buffered one included, satisfy the full set.
 type branch interface {
 	Type() byte
 	Build(c *Config, page []byte, ps []Sep, ptr0 PageID) int
