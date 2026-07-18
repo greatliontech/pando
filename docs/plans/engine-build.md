@@ -15,7 +15,7 @@ Derived from docs/specs/overview.md and docs/specs/file-format.md.
 - [x] 5. Cursors and reads: ordered scans, SeekGE,
       predecessor/successor seeks, prefix operations, zero-copy
       borrowed values, per-tree suffix declaration.
-- [ ] 6. Snapshots and reclamation: pinned roots, epoch accounting,
+- [x] 6. Snapshots and reclamation: pinned roots, epoch accounting,
       retired-page log, free-page reuse.
 - [ ] 7. Epsilon buffering with the plain tree as its differential
       oracle.

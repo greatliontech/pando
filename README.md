@@ -16,13 +16,18 @@ hybrid-logical-clock key suffixes).
 
 ## Status
 
-Design stage. The contract lives in [docs/specs](docs/specs/overview.md),
-compiled and verified with stipulator; the wire tier (page formats,
-message buffers, overflow) is fully specified, with every layout decision
-settled by measurement. Deferred work and design directions are tracked
-in [docs/issues](docs/issues/README.md). Measured evidence — winning and
-losing candidates alike — lives in the commit history alongside the
-`spike/` measurement harnesses.
+Under construction, most tiers live: pages, pager, copy-on-write tree,
+cursors, the registry and public DB surface (group commit), and
+reclamation — pinned snapshots, the retired-page log, free-page reuse,
+DropTree, and the anchored sync mode (in-memory commits with durable
+checkpoints). Crash safety is exercised three ways: a fault-injecting
+vfs sweep, mutation testing, and a deterministic-simulation tier
+(`scripts/test-dst.sh`) running the real engine under seed-swept crash
+schedules. Epsilon buffering remains. The contract lives in
+[docs/specs](docs/specs/overview.md), compiled and verified with
+stipulator; deferred work is tracked in
+[docs/issues](docs/issues/README.md). Measured evidence — winning and
+losing candidates alike — lives in the commit history.
 
 ## Working on it
 

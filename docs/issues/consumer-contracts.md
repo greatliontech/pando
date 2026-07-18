@@ -65,8 +65,27 @@ byte-lex-smaller than any suffixed key. What the engine must supply:
   fixed-width suffix; the plain keyspaces (meta, txn, intent, chg)
   declare no suffix. Mixed-suffix content inside one tree does not
   arise today — keeping it that way is a per-keyspace discipline
-  protodb owns, not something the engine checks (see
-  consumer-tree-mapping)
+  protodb owns, not something the engine checks
+- tree-mapping guidance (now actionable — DropTree landed with
+  reclamation): collections and comparable groupings (zones, indexes,
+  keyspaces) map to trees rather than key prefixes wherever the
+  consumer drops them wholesale — DropTree turns a structural drop into
+  a retire walk proportional to pages plus entry headers, no tombstone
+  masking or read-time filtering. The registry is itself a tree
+  (per-touched-tree O(log n)), so tens of thousands of trees is the
+  sizing target, not a pathology — the predecessor's linear registry
+  scan does not recur
+- range-delete subtree retirement (interior ranges within one tree,
+  O(boundary + depth^2) with extent retirement) is NOT built — only
+  wholesale DropTree is. Whether an engine-tier range delete exists at
+  all is decided here, against the consumers' real shapes (mindns
+  changelog pruning names a prefix range-delete; protodb's ranged
+  tombstones live above the engine)
+- background maintenance loop (leak-reclaim sweep for quarantined
+  retired-page-log residue, checksum scrub, incremental compaction) is
+  NOT built — reclamation's primitives make steady-state churn
+  self-balancing, so the loop is pure policy; whether any of it is
+  wanted, and driven by which consumer signal, is decided here
 - bulk ingest at caller-supplied HLC (backfill, replication snapshot
   recovery, PITR rebuild — all bottom-up bulk loads; replaces SST ingest)
 - drain-gate close; open-snapshot accounting in the stats surface

@@ -6,9 +6,10 @@ mindns (authoritative DNS; read-dominated, wire-format values) and protodb
 (protobuf database; layered MVCC over HLC-suffixed keys). Reference
 engines: grove (`../grove`, the single-process PoC this replaces) and gmdb
 (`../gmdb`, the multi-process sibling — knowledge flows both ways, code
-does not). Built through the plan's tree/commit chunk: page tier, pager,
-COW tree, cursors, registry, and the public DB surface (group commit)
-are live; reclamation and buffering remain.
+does not). Built through the plan's reclamation chunk: page tier, pager,
+COW tree, cursors, registry, the public DB surface (group commit), and
+reclamation (pinned snapshots, retired-page log, free reuse, DropTree,
+anchored sync, the DST tier) are live; epsilon buffering remains.
 
 ## Repo map
 
@@ -92,5 +93,8 @@ are live; reclamation and buffering remain.
 the MVCC layer needs), `../mindns` (docs/storage-design.md +
 docs/perf/query-path-benchmarks.md carry the DNS requirements and the
 latency targets), `../grove` (bench_dns_test.go has the query shapes;
-its docs/issues are known gaps pando resolves), `../gmdb` (specs are the
-backport source — see docs/issues/gmdb-backports.md).
+its docs/issues are known gaps pando resolves), `../gmdb` (the
+multi-process sibling; its distilled mechanism ledger is fully
+dispositioned — landed through the reclamation chunk or retargeted
+into the surviving issue docs; recovery of the original ledger:
+`git log --all -- docs/issues/gmdb-backports.md`).

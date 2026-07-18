@@ -2,8 +2,17 @@
 
 Lands: 8 — the model itself landed with the pager (map once at
 MaxSize, ftruncate growth, no remap; the doc comment carries the
-rationale); what remains is the madvise/WILLNEED hint companion and
-the PROT_NONE escape hatch, both measurement-gated.
+rationale); what remains is the madvise strategy and the PROT_NONE
+escape hatch, both measurement-gated.
+
+Madvise strategy (from the multi-process sibling's measurements, folded
+here from its ledger): POPULATE_READ at open (page-in up to the
+high-water mark ahead of first access), HUGEPAGE for the mapping, COLD
+on read-mostly regions at close — all opt-in and Linux-gated — plus the
+WILLNEED prefetch companion for scan-ahead. Only measurable composed
+(chunk 8's cross-tier pass); note the simulation tier's vfs constraint:
+hints must ride the modeled syscall surface or stay outside the dst
+build.
 
 Settled direction. Map the file once at MaxSize — mapping beyond EOF is
 legal; pages past EOF fault only if touched, and readers are gated by the

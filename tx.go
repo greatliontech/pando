@@ -63,7 +63,7 @@ type catEntry struct {
 
 // catalog caches resolved registry entries for one committed state,
 // keyed by the commit sequence — monotone and never reused, where a
-// registry-root page id could recur once reclamation reuses ids.
+// registry-root page id recurs now that reclamation reuses ids.
 // Replaced wholesale (copy-on-write map); racing publishers lose
 // nothing but repeated work.
 type catalog struct {

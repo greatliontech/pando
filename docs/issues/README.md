@@ -7,14 +7,10 @@ be pulled in; a bare number names a chunk of the active plan
 - **[consumer-contracts](consumer-contracts.md)** — condensed digests of
   what both consumers require of the engine API: protodb's MVCC-layer
   needs (inverted-HLC version suffix, range-tombstone support, GC/lease
-  machinery as layer logic, change feed) and mindns's operation set with
-  its latency targets, updated with the engine's measured numbers.
-  *Lands: 9.*
-- **[gmdb-backports](gmdb-backports.md)** — the prioritized mechanism
-  ledger from the multi-process sibling (anchored reclaim bound, RPL
-  hardening, corruption bounds, madvise, bulk load, subtree retirement,
-  maintenance loop), with the not-carried list. *Lands: 6 —
-  reclamation-tier items; pager- and tree-tier items landed.*
+  machinery as layer logic, change feed), mindns's operation set with
+  its latency targets, tree-mapping guidance (wholesale drops map to
+  trees), and the decisions parked for consumer evidence: engine-tier
+  range delete, background maintenance loop. *Lands: 9.*
 - **[pebble-comparison](pebble-comparison.md)** — the protodb-shaped
   comparison suite, run after build-out and optimization to inform the
   swap decision (not a build gate): write amplification under the raft
@@ -24,30 +20,23 @@ be pulled in; a bare number names a chunk of the active plan
 - **[map-write-windows](map-write-windows.md)** — fresh-region builders
   (bulk load, large overflow runs, compaction relocation) may write
   through an mprotect window instead of the slab; four mandatory soundness
-  conditions, two contract touchpoints, win unmeasured. *Lands: when the
-  first fresh-region builder is implemented.*
+  conditions, two contract touchpoints, win unmeasured. Bulk load
+  (bottom-up, slab-bypassing, with the indexed merge-sort variant as
+  consumer-side reference) rides this trigger. *Lands: when the first
+  fresh-region builder is implemented.*
 - **[mmap-reservation-model](mmap-reservation-model.md)** — one contiguous
   mapping at MaxSize, ftruncate growth, remap forbidden by the borrowed-
   slice contract; segments retired to platform fallback; PROT_NONE
-  reserve-and-fix-in as the escape hatch; WILLNEED prefetch companion.
-  *Lands: 8.*
+  reserve-and-fix-in as the escape hatch; the madvise strategy
+  (POPULATE_READ/HUGEPAGE/COLD/WILLNEED, opt-in Linux-gated). *Lands: 8.*
 - **[write-concurrency-ladder](write-concurrency-ladder.md)** — rung 1
   (single writer + group commit + its five obligations) is complete and
   measured; rung 2 is parallel apply inside group commit, built when
   apply time crowds the fsync window; publication never relaxed.
   *Lands: when apply time crowds the fsync window.*
-- **[consumer-tree-mapping](consumer-tree-mapping.md)** — wholesale-drop
-  groupings map to trees (drop = subtree retirement); the registry's
-  tens-of-thousands sizing target holds structurally since it is itself
-  a tree. *Lands: 6.*
-- **[package-architecture](package-architecture.md)** — the remaining
-  open decisions: the epoch/snapshot seam placement and the buffered
-  layout's join of the Branch contract. *Lands: 6.*
-- **[dst-verification](dst-verification.md)** — crash-schedule verification
-  rides the godst DST tier (protodb-proven: dst build tag, bubble tests);
-  pager effects stay behind fault-injectable seams; the db-tier crash
-  hook and the anchored reclaim bound get adjudicated in-model.
-  *Lands: 6.*
+- **[package-architecture](package-architecture.md)** — the last open
+  decision: the buffered layout joins the Branch contract when the
+  buffered tree is built. *Lands: 7.*
 - **[bepsilon-branch-format](bepsilon-branch-format.md)** — the format
   work is done (spike + wire requirements landed); what remains parked is
   the sequencing obligation: plain tree first as the buffered tree's
