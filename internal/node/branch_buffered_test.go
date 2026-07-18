@@ -484,3 +484,99 @@ func FuzzBufferOps(f *testing.F) {
 		}
 	})
 }
+
+// TestBufferedBranchContract pins the full Branch-contract surface on a
+// page carrying live buffer state (messages, armed fence, sidecar):
+// DescendIdx, Ptr0, SetChild, and DecodeAll agree exactly with the
+// plain segregated page built from the same separators — the descend
+// identity across the whole navigation surface, not just Descend.
+func TestBufferedBranchContract(t *testing.T) {
+	msgs := msgStream(600)
+	seg := BranchSegregated{}
+	buf := BranchBuffered{}
+	for _, load := range []int{20, 60, 120} {
+		seps := fixtureSeps(msgs, load)
+		for _, cfg := range bufferedConfigs() {
+			plain := make([]byte, cfg.PageSize)
+			if seg.Build(cfg, plain, seps, 0x0fff) != len(seps) {
+				t.Fatalf("s%d: plain build refused", load)
+			}
+			page := make([]byte, cfg.PageSize)
+			if buf.Build(cfg, page, seps, 0x0fff) != len(seps) {
+				t.Fatalf("s%d: buffered build refused", load)
+			}
+			// Live buffer state: in-page messages, then a sidecar spill.
+			appended := 0
+			for _, m := range msgs[:150] {
+				if !buf.AppendMessage(cfg, page, m) {
+					break
+				}
+				appended++
+			}
+			side := make([]byte, cfg.PageSize)
+			if appended > 0 {
+				if buf.SetSidecar(cfg, page, side, 0x77) {
+					buf.SpillMessage(cfg, page, side, &Scratch{}, msgs[appended%len(msgs)])
+				}
+			}
+			// DescendIdx and Ptr0 agree for probes around every separator.
+			if buf.Ptr0(cfg, page) != seg.Ptr0(cfg, plain) {
+				t.Fatalf("%s/s%d: Ptr0 diverges", cfgName(cfg), load)
+			}
+			for i := 0; i < len(msgs); i += 7 {
+				k := msgs[i].Key
+				bi, bc := buf.DescendIdx(cfg, page, k, nil)
+				si, sc := seg.DescendIdx(cfg, plain, k, nil)
+				if bi != si || bc != sc {
+					t.Fatalf("%s/s%d: DescendIdx diverges for %x: (%d,%d) vs (%d,%d)",
+						cfgName(cfg), load, k, bi, bc, si, sc)
+				}
+			}
+			// DecodeAll walks identical separator sequences.
+			var got, want []Sep
+			var kb1, kb2 []byte
+			buf.DecodeAll(cfg, page, &kb1, func(s Sep) {
+				got = append(got, Sep{Key: bytes.Clone(s.Key), Ptr: s.Ptr})
+			})
+			seg.DecodeAll(cfg, plain, &kb2, func(s Sep) {
+				want = append(want, Sep{Key: bytes.Clone(s.Key), Ptr: s.Ptr})
+			})
+			if len(got) != len(want) {
+				t.Fatalf("%s/s%d: DecodeAll count %d vs %d", cfgName(cfg), load, len(got), len(want))
+			}
+			for i := range got {
+				if !bytes.Equal(got[i].Key, want[i].Key) || got[i].Ptr != want[i].Ptr {
+					t.Fatalf("%s/s%d: DecodeAll diverges at %d", cfgName(cfg), load, i)
+				}
+			}
+			// SetChild re-points identically and leaves the buffer intact.
+			before := buf.BufferCount(cfg, page)
+			buf.SetChild(cfg, page, -1, 0xABCD)
+			seg.SetChild(cfg, plain, -1, 0xABCD)
+			buf.SetChild(cfg, page, len(seps)/2, 0xBEEF)
+			seg.SetChild(cfg, plain, len(seps)/2, 0xBEEF)
+			if buf.Ptr0(cfg, page) != 0xABCD || seg.Ptr0(cfg, plain) != 0xABCD {
+				t.Fatalf("%s/s%d: SetChild(-1) diverges", cfgName(cfg), load)
+			}
+			k := seps[len(seps)/2].Key
+			if bc := buf.Descend(cfg, page, k, nil); bc != 0xBEEF || bc != seg.Descend(cfg, plain, k, nil) {
+				t.Fatalf("%s/s%d: SetChild(mid) diverges", cfgName(cfg), load)
+			}
+			if buf.BufferCount(cfg, page) != before {
+				t.Fatalf("%s/s%d: SetChild disturbed the buffer", cfgName(cfg), load)
+			}
+			// The guard stays per-layout: crossing the family's types is
+			// still a wiring bug that panics, both directions.
+			mustPanic := func(name string, f func()) {
+				defer func() {
+					if recover() == nil {
+						t.Fatalf("%s/s%d: %s did not panic", cfgName(cfg), load, name)
+					}
+				}()
+				f()
+			}
+			mustPanic("plain SetChild on buffered page", func() { seg.SetChild(cfg, page, 0, 0x1) })
+			mustPanic("buffered SetChild on plain page", func() { buf.SetChild(cfg, plain, 0, 0x1) })
+		}
+	}
+}

@@ -204,7 +204,9 @@ func TestDSTAnchoredBound(t *testing.T) {
 							return
 						}
 						if err := db.Update(func(tx *pando.Tx) error {
-							_, err := tx.CreateTree("t", pando.TreeConfig{})
+							// Buffered: drain cascades ride the same
+							// crash schedules as everything else.
+							_, err := tx.CreateTree("t", pando.TreeConfig{Branch: pando.BranchBuffered})
 							return err
 						}); err != nil {
 							return

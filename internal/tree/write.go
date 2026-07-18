@@ -171,6 +171,17 @@ func (t *Tree) buildEntry(key, val []byte) (node.Entry, error) {
 }
 
 func (t *Tree) put(key, val []byte) error {
+	if t.bb != nil {
+		return t.putBuffered(key, val)
+	}
+	return t.putPlain(key, val)
+}
+
+// putPlain is the unbuffered write path: full descent, in-place upsert
+// or split. Buffered trees reach it only where no buffer exists on the
+// way (a lone leaf root) or after the path was drained (the oversized
+// apply) — the write cache stays off for them either way.
+func (t *Tree) putPlain(key, val []byte) error {
 	if done, err := t.appendFast(key, val); done {
 		return err
 	} else if err != nil {
@@ -193,17 +204,43 @@ func (t *Tree) put(key, val []byte) error {
 	if err != nil {
 		return err
 	}
+	leafID, appendedLast, deep, err := t.upsertLeaf(path, leafBuf, leafID, rightmost, e, key)
+	if err != nil {
+		return err
+	}
+	// Cold arming needs proof the key is the tree maximum: a rightmost
+	// descent whose merged entry set ended with the key — and a path
+	// that is still the leaf's true ancestry (no branch split or root
+	// growth moved it). Buffered trees never arm: the fast path skips
+	// the buffers.
+	if t.bb == nil && rightmost && appendedLast && !deep {
+		t.wcValid, t.wcRoot, t.wcLeafID = true, t.root, leafID
+		t.wcLastKey = append(t.wcLastKey[:0], key...)
+		t.wcPath = append(t.wcPath[:0], path...)
+	} else if deep {
+		t.wcValid = false
+	}
+	return nil
+}
+
+// upsertLeaf is the post-descent half of a put: delete-first upsert,
+// insert-or-split, separator push, bounds widening. rightEdge biases
+// the split pivot (the plain path's right-edge policy; drains pass
+// false). Returns the id of the leaf now holding the entry, whether
+// the entry landed last in a split's merged set, and whether the push
+// went deep.
+func (t *Tree) upsertLeaf(path []level, leafBuf []byte, leafID node.PageID, rightEdge bool, e node.Entry, key []byte) (node.PageID, bool, bool, error) {
 	// Upsert: remove an existing entry first; Delete reports absence.
 	freed, replaced := t.leaf.Delete(&t.cfg, leafBuf, &t.sc, key, t.tc)
 	if err := t.checkTC(); err != nil {
-		return err
+		return leafID, false, false, err
 	}
 	if replaced {
 		t.retireFreed(freed)
 	}
 	if t.leaf.Insert(&t.cfg, leafBuf, &t.sc, e, t.tc) {
 		if err := t.checkTC(); err != nil {
-			return err
+			return leafID, false, false, err
 		}
 		t.widenPathBounds(path, key)
 		// No arming here: a key satisfying "valid cache and strictly
@@ -212,14 +249,14 @@ func (t *Tree) put(key, val []byte) error {
 		// unknown — "rightmost descent" alone does not prove the key
 		// landed last. A cold cache re-arms at the next rightmost split,
 		// where the merged set supplies the proof.
-		return nil
+		return leafID, false, false, nil
 	}
 	if err := t.checkTC(); err != nil {
-		return err
+		return leafID, false, false, err
 	}
-	up, appendedLast, err := t.splitLeaf(leafBuf, e, rightmost)
+	up, appendedLast, err := t.splitLeaf(leafBuf, e, rightEdge)
 	if err != nil {
-		return err
+		return leafID, false, false, err
 	}
 	deep := false
 	if up != nil {
@@ -227,22 +264,11 @@ func (t *Tree) put(key, val []byte) error {
 			leafID = up.Ptr // the appended entry sits in the new sibling
 		}
 		if deep, err = t.pushSep(path, len(path)-1, *up); err != nil {
-			return err
+			return leafID, appendedLast, deep, err
 		}
 	}
 	t.widenPathBounds(path, key)
-	// Cold arming needs proof the key is the tree maximum: a rightmost
-	// descent whose merged entry set ended with the key — and a path
-	// that is still the leaf's true ancestry (no branch split or root
-	// growth moved it).
-	if rightmost && appendedLast && !deep {
-		t.wcValid, t.wcRoot, t.wcLeafID = true, t.root, leafID
-		t.wcLastKey = append(t.wcLastKey[:0], key...)
-		t.wcPath = append(t.wcPath[:0], path...)
-	} else if deep {
-		t.wcValid = false
-	}
-	return nil
+	return leafID, appendedLast, deep, nil
 }
 
 // splitLeaf distributes the leaf's entries plus e across the page and a
@@ -427,6 +453,23 @@ func (t *Tree) widenPathBounds(path []level, key []byte) {
 // that the insertion went past the immediate parent (a branch split or
 // root growth) — the rightmost write cache's path is stale then.
 func (t *Tree) pushSep(path []level, li int, s node.Sep) (deep bool, err error) {
+	defer func() {
+		if deep {
+			t.structGen++
+		}
+	}()
+	if t.bb != nil && li >= 0 && t.bb.BufferCount(&t.cfg, path[li].buf) > 0 {
+		// Structural-check: invariant=separator splices reach only
+		// empty-buffered branches (the drain discipline);
+		// illegal-state=a splice or rebuild of a message-carrying page,
+		// which would relocate or discard buffered writes;
+		// representable-because=irreducible (the buffer and the
+		// separator region share the page by design);
+		// decision=runtime check — reaching here is a bug upstream,
+		// kept loud instead of silently losing writes.
+		return false, fmt.Errorf("%w: separator push into a branch holding %d buffered messages",
+			ErrCorrupt, t.bb.BufferCount(&t.cfg, path[li].buf))
+	}
 	if li < 0 {
 		id, buf := t.w.AllocRun(1)
 		if t.branch.Build(&t.cfg, buf, []node.Sep{s}, t.root) != 1 {
@@ -568,6 +611,13 @@ func (t *Tree) Delete(key []byte) (bool, error) {
 }
 
 func (t *Tree) del(key []byte) (bool, error) {
+	if t.bb != nil {
+		return t.delBuffered(key)
+	}
+	return t.delPlain(key)
+}
+
+func (t *Tree) delPlain(key []byte) (bool, error) {
 	if t.root == 0 {
 		return false, nil
 	}
@@ -630,6 +680,7 @@ func (t *Tree) contains(key []byte) (bool, error) {
 // were individually retired before this point; only separator key
 // extents freed here are retired.
 func (t *Tree) removeEmpty(path []level, emptyID node.PageID) error {
+	t.structGen++
 	t.w.Retire(emptyID)
 	li := len(path) - 1
 	if li < 0 {
@@ -637,6 +688,15 @@ func (t *Tree) removeEmpty(path []level, emptyID node.PageID) error {
 		return nil
 	}
 	lv := &path[li]
+	if t.bb != nil && t.bb.BufferCount(&t.cfg, lv.buf) > 0 {
+		// The twin of pushSep's guard (same Structural-check): the
+		// rebuild below resets buffer state, so reaching a
+		// message-carrying page here would silently discard writes.
+		// The drain discipline keeps active-path buffers empty; a
+		// violation is a bug upstream, kept loud.
+		return fmt.Errorf("%w: branch collapse over a page holding %d buffered messages",
+			ErrCorrupt, t.bb.BufferCount(&t.cfg, lv.buf))
+	}
 	seps := node.MergedSeps(&t.cfg, t.branch, lv.buf, &t.sc, nil, t.tc)
 	if err := t.checkTC(); err != nil {
 		return err

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"sync"
 	"testing"
 
@@ -918,6 +919,100 @@ func TestAnchoredMode(t *testing.T) {
 		}
 		return nil
 	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestBufferedTreePublic: a buffered tree through the public surface —
+// writes, buffered reads, merged scans, deletes, reopen durability,
+// and DropTree — against a map oracle.
+func TestBufferedTreePublic(t *testing.T) {
+	db, path := openTemp(t, Options{})
+	oracle := map[string]string{}
+	if err := db.Update(func(tx *Tx) error {
+		tr, err := tx.CreateTree("buf", TreeConfig{Branch: BranchBuffered})
+		if err != nil {
+			return err
+		}
+		for i := 0; i < 3000; i++ {
+			k, v := fmt.Sprintf("k/%06d", (i*7919)%20000), fmt.Sprintf("v%d", i)
+			if err := tr.Put([]byte(k), []byte(v)); err != nil {
+				return err
+			}
+			oracle[k] = v
+		}
+		for i := 0; i < 200; i++ {
+			k := fmt.Sprintf("k/%06d", (i*7919)%20000)
+			if _, err := tr.Delete([]byte(k)); err != nil {
+				return err
+			}
+			delete(oracle, k)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	verify := func(d *DB) {
+		t.Helper()
+		if err := d.View(func(tx *Tx) error {
+			tr, err := tx.Tree("buf")
+			if err != nil {
+				return err
+			}
+			for k, want := range oracle {
+				v, ok, err := tr.Get([]byte(k))
+				if err != nil || !ok || string(v) != want {
+					return fmt.Errorf("%q = %q,%v,%v want %q", k, v, ok, err, want)
+				}
+			}
+			// Merged scan agrees with the sorted oracle.
+			keys := make([]string, 0, len(oracle))
+			for k := range oracle {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			c := tr.Cursor()
+			i := 0
+			for ok := c.First(); ok; ok = c.Next() {
+				if i >= len(keys) || string(c.Key()) != keys[i] {
+					return fmt.Errorf("scan diverges at %d: %q", i, c.Key())
+				}
+				if v, err := c.Value(); err != nil || string(v) != oracle[keys[i]] {
+					return fmt.Errorf("scan value at %q: %q %v", c.Key(), v, err)
+				}
+				i++
+			}
+			if c.Err() != nil || i != len(keys) {
+				return fmt.Errorf("scan ended %d/%d: %v", i, len(keys), c.Err())
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	verify(db)
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db2, err := Open(path, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	verify(db2)
+	if err := db2.Update(func(tx *Tx) error {
+		return tx.DropTree("buf")
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db2.View(func(tx *Tx) error {
+		if _, err := tx.Tree("buf"); !errors.Is(err, ErrTreeNotFound) {
+			return fmt.Errorf("dropped buffered tree still resolves: %v", err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db2.Close(); err != nil {
 		t.Fatal(err)
 	}
 }

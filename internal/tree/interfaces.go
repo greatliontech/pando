@@ -98,6 +98,34 @@ type Branch interface {
 	DeleteSep(c *node.Config, page []byte, key []byte, tc node.TailCompare) (freed []node.ExtentRef, ok bool)
 }
 
+// BufferedBranch is the optional message-buffer capability a Branch
+// layout may carry: pages buffer writes as messages awaiting
+// application further down the tree. The tree detects the capability by
+// type assertion at reset and dispatches its write and read paths on
+// it; the message Op vocabulary belongs to the tree. The read-only
+// accessors (BufferCount/BufferAt/BufferRead/Sidecar) never mutate the
+// page; AppendMessage and ResetBuffer mutate and are legal only on
+// writable pages.
+type BufferedBranch interface {
+	Branch
+	// AppendMessage buffers m; false means it does not fit (the tree
+	// drains, then retries).
+	AppendMessage(c *node.Config, page []byte, m node.Msg) bool
+	// BufferCount is the buffered message count.
+	BufferCount(c *node.Config, page []byte) int
+	// BufferAt returns message i in key order, arrival-stable within a
+	// key — read-only.
+	BufferAt(c *node.Config, page []byte, i int) node.Msg
+	// BufferRead returns the newest in-page message for key.
+	BufferRead(c *node.Config, page []byte, key []byte) (node.Msg, bool)
+	// Sidecar reports a linked sidecar overflow page, holding a run
+	// strictly older than the in-page one.
+	Sidecar(c *node.Config, page []byte) (node.PageID, bool)
+	// ResetBuffer empties the buffer bookkeeping and unlinks any
+	// sidecar, returning its id for the caller to retire.
+	ResetBuffer(c *node.Config, page []byte) (node.PageID, bool)
+}
+
 // PageReader is the tree's read seam: page bytes by id. A nil return
 // means the id is not readable in this view — beyond the allocation
 // frontier, the meta head, or past the file extent — and the tree turns

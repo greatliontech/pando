@@ -1,0 +1,674 @@
+package tree
+
+import (
+	"bytes"
+	"fmt"
+	"math/rand/v2"
+	"testing"
+
+	"github.com/greatliontech/pando/internal/node"
+)
+
+// bufferedMsgTotal walks the tree counting buffered messages — the
+// vacuity guard's witness that a workload actually exercised the
+// buffers (and, inverted, that a drain actually empties them).
+func bufferedMsgTotal(t *testing.T, tr *Tree) int {
+	t.Helper()
+	if tr.root == 0 {
+		return 0
+	}
+	total := 0
+	var rec func(id node.PageID, depth int)
+	rec = func(id node.PageID, depth int) {
+		if depth > maxDepth {
+			t.Fatal("depth")
+		}
+		b := tr.r.Page(id)
+		if b == nil {
+			t.Fatalf("unreadable page %d", id)
+		}
+		if node.TypeOf(b) == tr.leaf.Type() {
+			return
+		}
+		total += tr.bb.BufferCount(&tr.cfg, b)
+		if sid, has := tr.bb.Sidecar(&tr.cfg, b); has {
+			side := tr.r.Page(sid)
+			if side == nil {
+				t.Fatalf("unreadable sidecar %d", sid)
+			}
+			total += node.SidecarCount(&tr.cfg, side)
+		}
+		kids := []node.PageID{tr.branch.Ptr0(&tr.cfg, b)}
+		var kb []byte
+		tr.branch.DecodeAll(&tr.cfg, b, &kb, func(s node.Sep) { kids = append(kids, s.Ptr) })
+		for _, kid := range kids {
+			rec(kid, depth+1)
+		}
+	}
+	rec(tr.root, 0)
+	return total
+}
+
+// treeDepth walks the leftmost spine.
+func treeDepth(t *testing.T, tr *Tree) int {
+	t.Helper()
+	if tr.root == 0 {
+		return 0
+	}
+	d, id := 0, tr.root
+	for {
+		d++
+		b := tr.r.Page(id)
+		if b == nil {
+			t.Fatalf("unreadable page %d", id)
+		}
+		if node.TypeOf(b) == tr.leaf.Type() {
+			return d
+		}
+		id = tr.branch.Ptr0(&tr.cfg, b)
+	}
+}
+
+// diffShape is one workload shape for the differential harness.
+type diffShape struct {
+	name string
+	cfg  func() node.Config
+	key  func(rng *rand.Rand, i int) []byte
+	val  func(rng *rand.Rand, i int) []byte
+	dels bool
+}
+
+func diffShapes() []diffShape {
+	base := func() node.Config { return node.Config{PageSize: 4096, GroupTarget: 16, BufferFence: true} }
+	return []diffShape{
+		{
+			name: "scattered", // the shape buffering exists for
+			cfg:  base,
+			key: func(rng *rand.Rand, i int) []byte {
+				return []byte(fmt.Sprintf("post/%08x", rng.Uint32()))
+			},
+			val:  func(rng *rand.Rand, i int) []byte { return []byte(fmt.Sprintf("v%d", i)) },
+			dels: true,
+		},
+		{
+			name: "hotspot", // updates concentrate on a hot band inside a
+			// keyspace wide enough to grow branches — newest-wins through
+			// levels is the property under test
+			cfg: base,
+			key: func(rng *rand.Rand, i int) []byte {
+				if i < 1500 {
+					// Seed phase: distinct keys guarantee the tree grows
+					// branches; the hot band then updates through them.
+					return []byte(fmt.Sprintf("hot/wide/%06d", i))
+				}
+				if rng.IntN(6) == 0 {
+					return []byte(fmt.Sprintf("hot/wide/%06d", rng.IntN(30000)))
+				}
+				return []byte(fmt.Sprintf("hot/band/%03d", rng.IntN(48)))
+			},
+			val:  func(rng *rand.Rand, i int) []byte { return []byte(fmt.Sprintf("gen-%d", i)) },
+			dels: true,
+		},
+		{
+			name: "ascending",
+			cfg:  base,
+			key: func(rng *rand.Rand, i int) []byte {
+				return []byte(fmt.Sprintf("chg/%012d", i))
+			},
+			val:  func(rng *rand.Rand, i int) []byte { return []byte(fmt.Sprintf("payload-%d", i)) },
+			dels: false,
+		},
+		{
+			name: "oversized", // values past any buffer window: the direct path
+			cfg: func() node.Config {
+				return node.Config{PageSize: 4096, GroupTarget: 16, BufferFence: true, InlineT: 64}
+			},
+			key: func(rng *rand.Rand, i int) []byte {
+				return []byte(fmt.Sprintf("big/%06d", rng.IntN(2000)))
+			},
+			val: func(rng *rand.Rand, i int) []byte {
+				n := 300 + rng.IntN(6000)
+				b := make([]byte, n)
+				for j := range b {
+					b[j] = byte(j ^ i)
+				}
+				return b
+			},
+			dels: true,
+		},
+		{
+			name: "deep", // enough distinct wide keys for depth >= 3:
+			// root drains deliver into CHILD branch buffers, not leaves
+			cfg: base,
+			key: func(rng *rand.Rand, i int) []byte {
+				return []byte(fmt.Sprintf("deep/%024d/%08x", i%40000, rng.Uint32()&0xff))
+			},
+			val:  func(rng *rand.Rand, i int) []byte { return []byte(fmt.Sprintf("v%d", i)) },
+			dels: true,
+		},
+		{
+			name: "suffixed", // version suffix: bounds must cover messages
+			cfg: func() node.Config {
+				return node.Config{PageSize: 4096, GroupTarget: 16, BufferFence: true, SuffixWidth: 12}
+			},
+			key: func(rng *rand.Rand, i int) []byte {
+				// Deterministic prefix-diverse seed phase: 251 distinct
+				// sub-prefixes defeat separator prefix-sharing, so the
+				// tree provably reaches depth 3 regardless of rng
+				// drift — drains then deliver into mid-branch buffers,
+				// making ancestor bounds widening load-bearing (a
+				// message at the root has no ancestor above to widen).
+				if i < 15000 {
+					return hlcKey(fmt.Sprintf("row/%02x/%012d", i%251, i), uint64(i)<<20, 12)
+				}
+				return hlcKey(fmt.Sprintf("row/%02x/%012d", rng.IntN(251), rng.IntN(15000)), rng.Uint64(), 12)
+			},
+			val:  func(rng *rand.Rand, i int) []byte { return []byte("v") },
+			dels: true,
+		},
+	}
+}
+
+// TestBufferedDifferential is the buffered tree's correctness harness:
+// the unbuffered tree is the oracle. Identical operation sequences run
+// against a buffered tree, its plain twin, and a map; after every
+// batch, every live key and a band of absent probes answer identically
+// on both trees, across commit boundaries and fresh read views.
+func TestBufferedDifferential(t *testing.T) {
+	for _, sh := range diffShapes() {
+		t.Run(sh.name, func(t *testing.T) {
+			rng := rand.New(rand.NewPCG(0xBEEF, 42))
+			cfg := sh.cfg()
+			mb := newMemPager(cfg.PageSize)
+			mp := newMemPager(cfg.PageSize)
+			buffered := NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, 0, mb)
+			plain := NewWriter(cfg, node.LeafInterleaved{}, node.BranchSegregated{}, 0, mp)
+			oracle := map[string]string{}
+			sawBuffered := false
+			var rootB, rootP node.PageID
+			batchOps := 1200
+			if sh.name == "deep" || sh.name == "suffixed" {
+				batchOps = 7000
+			}
+			for batch := 0; batch < 5; batch++ {
+				for i := 0; i < batchOps; i++ {
+					n := batch*batchOps + i
+					if sh.dels && rng.IntN(8) == 0 && len(oracle) > 0 {
+						for dk := range oracle {
+							okB, errB := buffered.Delete([]byte(dk))
+							okP, errP := plain.Delete([]byte(dk))
+							if errB != nil || errP != nil {
+								t.Fatalf("delete %q: %v / %v", dk, errB, errP)
+							}
+							if okB != okP {
+								t.Fatalf("delete %q: existed %v vs %v", dk, okB, okP)
+							}
+							delete(oracle, dk)
+							// The deleted key must be gone THROUGH the
+							// buffers — a buffered delete message is only
+							// ever observable here.
+							if _, ok, err := buffered.Get([]byte(dk)); ok || err != nil {
+								t.Fatalf("deleted %q still readable: %v %v", dk, ok, err)
+							}
+							break
+						}
+						continue
+					}
+					k, v := sh.key(rng, n), sh.val(rng, n)
+					if err := buffered.Put(k, v); err != nil {
+						t.Fatalf("buffered put: %v", err)
+					}
+					if err := plain.Put(k, v); err != nil {
+						t.Fatalf("plain put: %v", err)
+					}
+					oracle[string(k)] = string(v)
+				}
+				if bufferedMsgTotal(t, buffered) > 0 {
+					sawBuffered = true
+				}
+				diffCheck(t, buffered, plain, oracle, rng)
+				if cfg.SuffixWidth > 0 {
+					checkBounds(t, buffered, cfg.SuffixWidth)
+				}
+				// Commit boundary: fresh read views over committed roots.
+				rootB, rootP = buffered.Root(), plain.Root()
+				mb.commitAll()
+				mp.commitAll()
+				rb := NewReader(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, rootB, mb)
+				rp := NewReader(cfg, node.LeafInterleaved{}, node.BranchSegregated{}, rootP, mp)
+				diffCheck(t, rb, rp, oracle, rng)
+				mergeScanCheck(t, rb, rp, rng)
+				buffered = NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, rootB, mb)
+				plain = NewWriter(cfg, node.LeafInterleaved{}, node.BranchSegregated{}, rootP, mp)
+			}
+			if !sawBuffered {
+				t.Fatal("workload never left a message buffered; the harness exercised nothing")
+			}
+			// Final full verification, unsampled: a single lost write
+			// (the stale-routing failure class) must not hide behind
+			// the per-batch sampling floor.
+			for k, want := range oracle {
+				v, ok, err := buffered.Get([]byte(k))
+				if err != nil || !ok || string(v) != want {
+					t.Fatalf("final: %q = %q,%v,%v want %q", k, v, ok, err, want)
+				}
+			}
+			if sh.name == "deep" || sh.name == "suffixed" {
+				if d := treeDepth(t, buffered); d < 3 {
+					t.Fatalf("%s shape only reached depth %d; the branch-to-branch delivery path went unexercised", sh.name, d)
+				}
+			}
+		})
+	}
+}
+
+// diffCheck compares the two trees against the oracle: every live key,
+// then absent probes derived from live keys.
+func diffCheck(t *testing.T, buffered, plain *Tree, oracle map[string]string, rng *rand.Rand) {
+	t.Helper()
+	checked := 0
+	for k, want := range oracle {
+		vb, okB, errB := buffered.Get([]byte(k))
+		if errB != nil {
+			t.Fatalf("buffered get %q: %v", k, errB)
+		}
+		vp, okP, errP := plain.Get([]byte(k))
+		if errP != nil {
+			t.Fatalf("plain get %q: %v", k, errP)
+		}
+		if !okB || !okP || string(vb) != want || string(vp) != want {
+			t.Fatalf("get %q: buffered %q,%v plain %q,%v want %q", k, vb, okB, vp, okP, want)
+		}
+		if checked++; checked >= 400 && rng.IntN(4) != 0 {
+			break // sampling past a floor keeps the harness fast
+		}
+	}
+	probes := 0
+	for k := range oracle {
+		probe := append([]byte(k), '~')
+		if _, exists := oracle[string(probe)]; exists {
+			continue
+		}
+		_, okB, errB := buffered.Get(probe)
+		_, okP, errP := plain.Get(probe)
+		if errB != nil || errP != nil {
+			t.Fatalf("absent probe %q: %v / %v", probe, errB, errP)
+		}
+		if okB || okP {
+			t.Fatalf("absent probe %q: buffered %v plain %v", probe, okB, okP)
+		}
+		if probes++; probes >= 60 {
+			break
+		}
+	}
+}
+
+// TestBufferedDrainSplitResidue drives the drain's rarest path: a
+// branch split landing DURING a drain's delivery (raised through the
+// oversized cascade of a saturated child), which forces the remaining
+// undelivered messages to re-enter at the root. The geometry is tuned —
+// a dense one-band fill keeps shortened separators short, so branch
+// buffer windows stay alive right up to separator capacity and splits
+// can co-occur with deliveries. A dropped residue is silent write loss;
+// the full-content check is the net.
+func TestBufferedDrainSplitResidue(t *testing.T) {
+	cfg := node.Config{PageSize: 4096, GroupTarget: 16, BufferFence: true}
+	m := newMemPager(cfg.PageSize)
+	tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, 0, m)
+	oracle := map[string]bool{}
+	sawRounds := 0
+	put := func(k string) {
+		t.Helper()
+		if err := tr.Put([]byte(k), []byte("val-pad-pad-pad")); err != nil {
+			t.Fatal(err)
+		}
+		if tr.reinjects > 0 {
+			sawRounds++
+		}
+		oracle[k] = true
+	}
+	for i := 0; i < 30000; i++ {
+		put(fmt.Sprintf("band/%08d", i*4))
+	}
+	for i := 0; i < 60000; i++ {
+		put(fmt.Sprintf("band/%08d.%03d", (i*37)%120000, i%997))
+	}
+	if d := treeDepth(t, tr); d < 3 {
+		t.Fatalf("fixture depth %d; the cascade shape needs 3", d)
+	}
+	if sawRounds == 0 {
+		t.Fatal("no operation ever took a reinjection round; the fixture exercised nothing")
+	}
+	for k := range oracle {
+		if _, ok, err := tr.Get([]byte(k)); !ok || err != nil {
+			t.Fatalf("lost %s: %v %v", k, ok, err)
+		}
+	}
+	// Routing audit: a delivery through a stale (split) branch would
+	// insert into an out-of-range leaf; the in-order walk surfaces it
+	// as a key-order violation even when point gets still answer.
+	var prev []byte
+	walk(t, tr, func(k, v []byte) {
+		if prev != nil && bytes.Compare(prev, k) >= 0 {
+			t.Fatalf("leaf walk out of order: %q then %q", prev, k)
+		}
+		prev = append(prev[:0], k...)
+	})
+}
+
+// TestBufferedNestedSplitResidue is the hand-assembled fixture for the
+// one stale-routing shape organic workloads cannot reach at test
+// scale: the page an outer drain frame is delivering from SPLITS
+// through a nested cascade (child leaf split -> child branch split ->
+// separator push overflows this page), while the frame still holds
+// residue routing right of the new pivot. An outer frame blind to the
+// nested structural change (a consumed-flag signal instead of the
+// per-frame counter snapshot) delivers that residue through the left
+// half's stale routing — a silently lost write.
+//
+// The geometry exploits the one gap the append/split exclusion leaves
+// open: with FAT separators (60B, no shared prefix) and TINY messages
+// (14B), a ~50-byte gap fails the separator rebuild (50 < 60) while
+// the buffer window still holds two messages (4+2·(14+2) <= 50-4). The
+// root is built to that gap; its first child is a full fat-separator
+// branch over a full fat-key leaf, so one delivered message cascades:
+// leaf split -> child split -> root split, all nested inside the
+// root's delivery of message one, with messages two-plus as residue
+// routing right of any pivot.
+func TestBufferedNestedSplitResidue(t *testing.T) {
+	cfg := node.Config{PageSize: 4096, GroupTarget: 16}
+	m := newMemPager(cfg.PageSize)
+	bb := node.BranchBuffered{}
+	leafL := node.LeafInterleaved{}
+	oracle := map[string]string{}
+	mkLeaf := func(keys []string, val string) node.PageID {
+		id, buf := m.AllocRun(1)
+		ents := make([]node.Entry, len(keys))
+		for i, k := range keys {
+			ents[i] = node.Entry{Key: []byte(k), Val: []byte(val)}
+			oracle[k] = val
+		}
+		if leafL.Build(&cfg, buf, ents) != len(ents) {
+			t.Fatalf("leaf build refused %d entries", len(ents))
+		}
+		return id
+	}
+	// Divergence must be in the LEADING bytes: shared prefixes would be
+	// compressed away by restart groups and separator heaps, deflating
+	// the "fat" into a few stored bytes per key.
+	fat := func(base byte, i int) string {
+		return fmt.Sprintf("%c%c%046d", base+byte(i/26), 'a'+byte(i%26), i)
+	}
+	fatWide := func(base byte, i int) string {
+		return fmt.Sprintf("%c%c%0598d", base+byte(i/26), 'a'+byte(i%26), i)
+	}
+
+	// The full leaf under B: keys sharing a LONG prefix, so the
+	// separator a split pushes up (shortened to the minimal
+	// distinguishing prefix) stays ~99 bytes — above B's packed slack.
+	lshared := "A/" + string(bytes.Repeat([]byte{'q'}, 96))
+	var lkeys []string
+	for i := 0; i < 400; i++ {
+		lkeys = append(lkeys, fmt.Sprintf("%s%04d", lshared, i*2))
+	}
+	// Build with as many as fit EXACTLY (probe, then rebuild full).
+	probeID, probeBuf := m.AllocRun(1)
+	ents := make([]node.Entry, len(lkeys))
+	for i, k := range lkeys {
+		ents[i] = node.Entry{Key: []byte(k), Val: []byte("lv")}
+	}
+	nfit := leafL.Build(&cfg, probeBuf, ents)
+	if nfit < 10 || nfit >= len(lkeys) {
+		t.Fatalf("leaf probe fit %d", nfit)
+	}
+	_ = probeID
+	Lid := mkLeaf(lkeys[:nfit], "lv")
+
+	// B: wide separators first ('F' leading), then narrow ones ('K')
+	// packing the tail — ONE Build, so the fit is full-encode-tight
+	// (a splice-filled page compacts on rebuild and absorbs the pushed
+	// separator instead of splitting). The byte-balanced split pivot
+	// lands among the wides, so B's promoted separator is ~600B — above
+	// R's gap, failing R's rebuild too.
+	var bseps []node.Sep
+	for i := 0; i < 4; i++ {
+		k := fatWide('F', i)
+		sib := mkLeaf([]string{k + "/x"}, "sv")
+		bseps = append(bseps, node.Sep{Key: []byte(k), Ptr: sib})
+	}
+	for i := 0; i < 120; i++ {
+		k := fat('K', i)
+		sib := mkLeaf([]string{k + "/y"}, "fv")
+		bseps = append(bseps, node.Sep{Key: []byte(k), Ptr: sib})
+	}
+	Bid, Bbuf := m.AllocRun(1)
+	bn := bb.Build(&cfg, Bbuf, bseps, Lid)
+	if bn < 20 || bn >= len(bseps) {
+		t.Fatalf("B build fit %d", bn)
+	}
+	for _, sp := range bseps[bn:] {
+		delete(oracle, string(sp.Key)+"/x")
+		delete(oracle, string(sp.Key)+"/y")
+	}
+
+	// R: fat separators until the gap is just under one separator's
+	// rebuild size but still holds two tiny messages. Children beyond B
+	// are single-key leaves.
+	Rid, Rbuf := m.AllocRun(1)
+	var rseps []node.Sep
+	for i := 0; i < 120; i++ {
+		k := fat('M', i) // 'M'..'Q' leading — above B's whole range
+		sib := mkLeaf([]string{k + "/x"}, "rv")
+		rseps = append(rseps, node.Sep{Key: []byte(k), Ptr: sib})
+	}
+	rn := bb.Build(&cfg, Rbuf, rseps, Bid)
+	if rn < 5 || rn >= len(rseps) {
+		t.Fatalf("R build fit %d", rn)
+	}
+	// One separator short of capacity: the gap then holds a couple of
+	// tiny messages (window alive) while a wide incoming separator
+	// still fails the rebuild — the exact coexistence the exclusion
+	// argument says organic pages cannot reach.
+	rn -= 9
+	if rn < 3 {
+		t.Fatalf("R capacity too small: %d", rn+9)
+	}
+	if bb.Build(&cfg, Rbuf, rseps[:rn], Bid) != rn {
+		t.Fatal("R rebuild at rn-9 refused")
+	}
+	for _, s := range rseps[rn:] {
+		delete(oracle, string(s.Key)+"/x")
+	}
+	// B's window must be dead for m1's size, or it absorbs the message
+	// instead of cascading: probe destructively on a page copy.
+	probe := bytes.Clone(Bbuf)
+	if bb.AppendMessage(&cfg, probe, node.Msg{Op: 1, Key: []byte(fmt.Sprintf("%s%04d", lshared, 241)), Val: bytes.Repeat([]byte{'x'}, 400)}) {
+		t.Fatal("fixture drift: B's window absorbed an m1-sized message")
+	}
+	// Stage two messages: m1 cascades into B; m2 is the residue
+	// routing right of every possible pivot.
+	// m1 must be FAT: a tiny entry would fit the "full" leaf without
+	// splitting and the cascade would fizzle.
+	m1k, m2k := fmt.Sprintf("%s%04d", lshared, 241), "zz/m2"
+	// A fat value makes m1's entry unfittable in the full leaf: the
+	// apply MUST split.
+	m1v := string(bytes.Repeat([]byte{'x'}, 400))
+	if !bb.AppendMessage(&cfg, Rbuf, node.Msg{Op: 1, Key: []byte(m1k), Val: []byte(m1v)}) {
+		t.Fatal("fixture drift: R window cannot hold message one — retune, never retire (this is the lost-write regression net)")
+	}
+	oracle[m1k] = m1v
+	if !bb.AppendMessage(&cfg, Rbuf, node.Msg{Op: 1, Key: []byte(m2k), Val: []byte("y")}) {
+		t.Fatal("fixture drift: R window cannot hold message two — retune, never retire")
+	}
+	oracle[m2k] = "y"
+
+	tr := NewWriter(cfg, leafL, bb, Rid, m)
+	before := tr.structGen
+	// The trigger: another tiny message that no longer fits forces the
+	// drain whose first delivery cascades.
+	trig := "zz/trigger-" + string(bytes.Repeat([]byte{'t'}, 200))
+	if err := tr.Put([]byte(trig), []byte("t")); err != nil {
+		t.Fatal(err)
+	}
+	oracle[trig] = "t"
+	if tr.structGen == before {
+		t.Fatal("fixture drift: the trigger did not cascade — retune, never retire")
+	}
+	for k, want := range oracle {
+		v, ok, err := tr.Get([]byte(k))
+		if err != nil || !ok || string(v) != want {
+			t.Fatalf("lost %q: %q,%v,%v", k[:10], v, ok, err)
+		}
+	}
+	var prev []byte
+	walk(t, tr, func(k, v []byte) {
+		if prev != nil && bytes.Compare(prev, k) >= 0 {
+			t.Fatalf("leaf walk out of order: %q then %q", prev, k)
+		}
+		prev = append(prev[:0], k...)
+	})
+}
+
+// mergeScanCheck locks the buffered tree's merge cursor step-for-step
+// against the plain twin's cursor: full forward scan, backward scan,
+// sampled seeks with direction flips, and NextLogical under a suffix.
+func mergeScanCheck(t *testing.T, buffered, plain *Tree, rng *rand.Rand) {
+	t.Helper()
+	cb, cp := buffered.Cursor(), plain.Cursor()
+	step := func(ok1, ok2 bool, tag string) bool {
+		t.Helper()
+		if ok1 != ok2 {
+			t.Fatalf("%s: buffered %v plain %v (errs %v / %v)", tag, ok1, ok2, cb.Err(), cp.Err())
+		}
+		if !ok1 {
+			return false
+		}
+		if !bytes.Equal(cb.Key(), cp.Key()) {
+			t.Fatalf("%s: key %q vs %q", tag, cb.Key(), cp.Key())
+		}
+		vb, e1 := cb.Value()
+		vp, e2 := cp.Value()
+		if e1 != nil || e2 != nil {
+			t.Fatalf("%s: value errs %v / %v", tag, e1, e2)
+		}
+		if !bytes.Equal(vb, vp) {
+			t.Fatalf("%s at %q: value %q vs %q", tag, cb.Key(), vb, vp)
+		}
+		return true
+	}
+	// Forward, collecting sample keys for the seek phase.
+	var samples [][]byte
+	n := 0
+	for ok := step(cb.First(), cp.First(), "First"); ok; ok = step(cb.Next(), cp.Next(), "Next") {
+		if n%37 == 0 && len(samples) < 40 {
+			samples = append(samples, bytes.Clone(cb.Key()))
+		}
+		n++
+	}
+	if cb.Err() != nil || cp.Err() != nil {
+		t.Fatalf("forward errs: %v / %v", cb.Err(), cp.Err())
+	}
+	// Backward.
+	m := 0
+	for ok := step(cb.Last(), cp.Last(), "Last"); ok && m < 300; ok = step(cb.Prev(), cp.Prev(), "Prev") {
+		m++
+	}
+	// Seeks with perturbations and direction flips.
+	for _, k := range samples {
+		for _, probe := range [][]byte{k, append(bytes.Clone(k), '~'), k[:len(k)/2]} {
+			if step(cb.SeekGE(probe), cp.SeekGE(probe), "SeekGE") {
+				step(cb.Next(), cp.Next(), "SeekGE+Next")
+				step(cb.Prev(), cp.Prev(), "SeekGE+Next+Prev")
+				step(cb.Next(), cp.Next(), "flip+Next")
+			}
+			step(cb.SeekLT(probe), cp.SeekLT(probe), "SeekLT")
+		}
+	}
+	// NextLogical under a declared suffix.
+	if buffered.cfg.SuffixWidth > 0 {
+		if step(cb.First(), cp.First(), "NL-First") {
+			for i := 0; i < 60; i++ {
+				if !step(cb.NextLogical(), cp.NextLogical(), "NextLogical") {
+					break
+				}
+			}
+		}
+	}
+}
+
+// TestMergeCursorLevelPriority pins newest-wins ACROSS LEVELS in the
+// merge cursor: the same key with an older message in a mid-level
+// buffer and a newer one at the root must scan as the root's value —
+// shallower is newer, because messages only ever move down.
+func TestMergeCursorLevelPriority(t *testing.T) {
+	cfg := node.Config{PageSize: 4096, GroupTarget: 16}
+	m := newMemPager(cfg.PageSize)
+	bb := node.BranchBuffered{}
+	leafL := node.LeafInterleaved{}
+	leaf := func(keys []string) node.PageID {
+		id, buf := m.AllocRun(1)
+		ents := make([]node.Entry, len(keys))
+		for i, k := range keys {
+			ents[i] = node.Entry{Key: []byte(k), Val: []byte("leafv")}
+		}
+		if leafL.Build(&cfg, buf, ents) != len(ents) {
+			t.Fatal("leaf build")
+		}
+		return id
+	}
+	l1 := leaf([]string{"a/1"})
+	l2 := leaf([]string{"m/1"})
+	Mid, Mbuf := m.AllocRun(1)
+	if bb.Build(&cfg, Mbuf, []node.Sep{{Key: []byte("m/"), Ptr: l2}}, l1) != 1 {
+		t.Fatal("mid build")
+	}
+	// The OLDER message for the contested key sits in the mid buffer.
+	if !bb.AppendMessage(&cfg, Mbuf, node.Msg{Op: 1, Key: []byte("b/k"), Val: []byte("old")}) {
+		t.Fatal("mid append")
+	}
+	l3 := leaf([]string{"z/1"})
+	Rid, Rbuf := m.AllocRun(1)
+	if bb.Build(&cfg, Rbuf, []node.Sep{{Key: []byte("z/"), Ptr: l3}}, Mid) != 1 {
+		t.Fatal("root build")
+	}
+	// The NEWER message for the same key at the root, plus a delete of
+	// a leaf-resident key to pin cross-level delete masking too.
+	if !bb.AppendMessage(&cfg, Rbuf, node.Msg{Op: 1, Key: []byte("b/k"), Val: []byte("new")}) {
+		t.Fatal("root append")
+	}
+	if !bb.AppendMessage(&cfg, Rbuf, node.Msg{Op: 2, Key: []byte("m/1")}) {
+		t.Fatal("root del append")
+	}
+	tr := NewWriter(cfg, leafL, bb, Rid, m)
+	want := []struct{ k, v string }{
+		{"a/1", "leafv"}, {"b/k", "new"}, {"z/1", "leafv"},
+	}
+	c := tr.Cursor()
+	i := 0
+	for ok := c.First(); ok; ok = c.Next() {
+		if i >= len(want) {
+			t.Fatalf("extra entry %q", c.Key())
+		}
+		v, err := c.Value()
+		if err != nil || string(c.Key()) != want[i].k || string(v) != want[i].v {
+			t.Fatalf("entry %d: %q=%q (%v), want %q=%q", i, c.Key(), v, err, want[i].k, want[i].v)
+		}
+		i++
+	}
+	if c.Err() != nil || i != len(want) {
+		t.Fatalf("scan ended at %d/%d: %v", i, len(want), c.Err())
+	}
+	// Backward agrees.
+	c2 := tr.Cursor()
+	i = len(want) - 1
+	for ok := c2.Last(); ok; ok = c2.Prev() {
+		v, _ := c2.Value()
+		if string(c2.Key()) != want[i].k || string(v) != want[i].v {
+			t.Fatalf("backward %d: %q=%q, want %q=%q", i, c2.Key(), v, want[i].k, want[i].v)
+		}
+		i--
+	}
+	if c2.Err() != nil || i != -1 {
+		t.Fatalf("backward ended at %d: %v", i, c2.Err())
+	}
+}

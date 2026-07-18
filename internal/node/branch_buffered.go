@@ -36,6 +36,15 @@ type BranchBuffered struct {
 
 func (BranchBuffered) Type() byte { return PageBranchSegBuffer }
 
+// SetChild overrides the promoted segregated method: the shared core is
+// identical (pointer-array bytes never touch the gap), but the
+// foreign-page guard must accept THIS layout's type byte — the promoted
+// form would panic on every buffered page (found by the Branch-contract
+// conformance test the moment the layout joined).
+func (l BranchBuffered) SetChild(c *Config, page []byte, idx int, child PageID) {
+	segbSetChild(c, page, l.Type(), idx, child)
+}
+
 // flagBufferFence marks a fence-carrying buffer in the page flags byte;
 // flagBufferSidecar marks a buffer extended into a sidecar page — both
 // shift where the gap region's bookkeeping sits, so readers derive the
@@ -260,6 +269,44 @@ func (l BranchBuffered) BufferRead(c *Config, page []byte, key []byte) (Msg, boo
 		return Msg{}, false
 	}
 	return runSearch(page, lo, hi, key)
+}
+
+// BufferAt returns buffered message i (key order, arrival-stable) —
+// read-only iteration for the tree's drain collection and the cursor's
+// merge, which must not mutate committed pages the way the Drain APIs
+// do.
+func (l BranchBuffered) BufferAt(c *Config, page []byte, i int) Msg {
+	lo, hi, _ := bufWindow(c, page)
+	return runAt(page, lo, hi, i)
+}
+
+// SidecarAt returns sidecar message i — the read-only companion to
+// BufferAt for the older run.
+func SidecarAt(c *Config, side []byte, i int) Msg {
+	return runAt(side, headerSize, c.contentEnd(), i)
+}
+
+// ResetBuffer empties the buffer bookkeeping in place — run cleared,
+// fence reset, any sidecar unlinked (its id returned for the caller to
+// retire). The copy-on-write drain uses this instead of the mutating
+// Drain APIs: the sidecar page may be a committed page that must never
+// be rewritten, so the tree collects messages read-only, resets the
+// (writable) branch page here, and retires the sidecar wholesale.
+func (l BranchBuffered) ResetBuffer(c *Config, page []byte) (side PageID, hadSide bool) {
+	if pageType(page) != l.Type() {
+		return 0, false
+	}
+	if page[1]&flagBufferSidecar != 0 {
+		side, hadSide = PageID(le.Uint64(page[sidOff(c, page):])), true
+		page[1] &^= flagBufferSidecar
+	}
+	if _, hi, ok := bufWindow(c, page); ok {
+		runReset(page, hi)
+		if page[1]&flagBufferFence != 0 {
+			fenceReset(page, fenceOff(c, page))
+		}
+	}
+	return side, hadSide
 }
 
 // DrainBuffer yields every buffered message in key order, arrival-stable

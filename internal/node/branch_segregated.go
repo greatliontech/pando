@@ -221,8 +221,16 @@ func (l BranchSegregated) Ptr0(c *Config, page []byte) PageID { return ptr0(c, p
 // out-of-range idx is a caller bug and panics: a silent misdirected
 // 8-byte write would corrupt the page.
 func (l BranchSegregated) SetChild(c *Config, page []byte, idx int, child PageID) {
-	if pageType(page) != l.Type() || idx >= pageCount(page) {
-		panic(fmt.Sprintf("node: SetChild on type %#x page, idx %d of %d", pageType(page), idx, pageCount(page)))
+	segbSetChild(c, page, l.Type(), idx, child)
+}
+
+// segbSetChild is the shared core behind both segregated-family
+// SetChilds; want is the caller layout's type byte — the guard is
+// per-layout so a buffered page through the plain layout (or the
+// reverse) still panics as a wiring bug.
+func segbSetChild(c *Config, page []byte, want byte, idx int, child PageID) {
+	if pageType(page) != want || idx >= pageCount(page) {
+		panic(fmt.Sprintf("node: SetChild on type %#x page (want %#x), idx %d of %d", pageType(page), want, idx, pageCount(page)))
 	}
 	if idx < 0 {
 		putPtr0(c, page, child)

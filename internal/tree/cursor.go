@@ -43,6 +43,11 @@ type cEnt struct {
 // are valid until the next positioning call; a mutation of the tree
 // invalidates the cursor. Not safe for concurrent use.
 type Cursor struct {
+	// mc, when non-nil, is the buffered tree's merge implementation;
+	// every public method dispatches to it and the plain machinery
+	// below never runs.
+	mc *mergeCursor
+
 	t     *Tree
 	gen   uint64
 	stack []cursorLevel
@@ -68,7 +73,14 @@ type Cursor struct {
 
 // Cursor opens a cursor over the tree's current state.
 func (t *Tree) Cursor() *Cursor {
-	return &Cursor{t: t, gen: t.gen}
+	c := &Cursor{t: t, gen: t.gen}
+	if t.bb != nil {
+		// Buffered trees scan through the merge cursor: leaf stream
+		// plus every ancestor buffer, newest level wins per key. A
+		// leaf-only scan would silently miss buffered writes.
+		c.mc = &mergeCursor{t: t, gen: t.gen}
+	}
+	return c
 }
 
 // Valid reports whether the cursor stands on an entry. False means
@@ -76,14 +88,27 @@ func (t *Tree) Cursor() *Cursor {
 // accessors gate on the generation too: a write transaction's leaf
 // window is a slab buffer a later Put rewrites in place, and serving
 // bytes at stale offsets would be silent garbage).
-func (c *Cursor) Valid() bool { return c.valid && c.gen == c.t.gen }
+func (c *Cursor) Valid() bool {
+	if c.mc != nil {
+		return c.mc.Valid()
+	}
+	return c.valid && c.gen == c.t.gen
+}
 
 // Err returns the error that invalidated the cursor, if any.
-func (c *Cursor) Err() error { return c.err }
+func (c *Cursor) Err() error {
+	if c.mc != nil {
+		return c.mc.Err()
+	}
+	return c.err
+}
 
 // Key returns the current entry's full key, valid until the next
 // positioning call.
 func (c *Cursor) Key() []byte {
+	if c.mc != nil {
+		return c.mc.Key()
+	}
 	if !c.Valid() {
 		return nil
 	}
@@ -95,6 +120,9 @@ func (c *Cursor) Key() []byte {
 // view: inline values reference the page, overflow values the extent
 // run. Valid until the next positioning call.
 func (c *Cursor) Value() ([]byte, error) {
+	if c.mc != nil {
+		return c.mc.Value()
+	}
 	if !c.Valid() {
 		return nil, c.err
 	}
@@ -289,6 +317,9 @@ func (c *Cursor) reset() {
 
 // First positions at the tree's smallest key.
 func (c *Cursor) First() bool {
+	if c.mc != nil {
+		return c.mc.First()
+	}
 	if !c.live() {
 		return false
 	}
@@ -307,6 +338,9 @@ func (c *Cursor) First() bool {
 
 // Last positions at the tree's greatest key.
 func (c *Cursor) Last() bool {
+	if c.mc != nil {
+		return c.mc.Last()
+	}
 	if !c.live() {
 		return false
 	}
@@ -325,6 +359,9 @@ func (c *Cursor) Last() bool {
 
 // SeekGE positions at the first entry with key >= probe.
 func (c *Cursor) SeekGE(probe []byte) bool {
+	if c.mc != nil {
+		return c.mc.SeekGE(probe)
+	}
 	if !c.live() {
 		return false
 	}
@@ -356,6 +393,9 @@ func (c *Cursor) SeekGE(probe []byte) bool {
 // SeekLT positions at the last entry with key < probe — the strict
 // predecessor.
 func (c *Cursor) SeekLT(probe []byte) bool {
+	if c.mc != nil {
+		return c.mc.SeekLT(probe)
+	}
 	if !c.live() {
 		return false
 	}
@@ -386,6 +426,9 @@ func (c *Cursor) SeekLT(probe []byte) bool {
 
 // Next advances to the following entry.
 func (c *Cursor) Next() bool {
+	if c.mc != nil {
+		return c.mc.Next()
+	}
 	if !c.live() || !c.valid {
 		return false
 	}
@@ -394,6 +437,9 @@ func (c *Cursor) Next() bool {
 
 // Prev steps to the preceding entry.
 func (c *Cursor) Prev() bool {
+	if c.mc != nil {
+		return c.mc.Prev()
+	}
 	if !c.live() || !c.valid {
 		return false
 	}
@@ -482,6 +528,9 @@ func (c *Cursor) prevLeaf() bool {
 // longer key can share bytes past another's logical prefix. Without a
 // declared suffix this is Next.
 func (c *Cursor) NextLogical() bool {
+	if c.mc != nil {
+		return c.mc.NextLogical()
+	}
 	if !c.live() || !c.valid {
 		return false
 	}

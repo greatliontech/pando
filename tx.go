@@ -38,6 +38,13 @@ const (
 	// BranchSegregated shares the separators' prefix — fanout for large
 	// trees.
 	BranchSegregated
+	// BranchBuffered is the segregated branch with a message buffer
+	// (B-epsilon): writes enter interior buffers and cascade down in
+	// batches, absorbing scattered small-write fan-out; reads and
+	// scans merge the buffers transparently. Burst-local workloads
+	// measured net-negative under buffering — prefer BranchSegregated
+	// there; an unbuffered tree pays nothing for this option existing.
+	BranchBuffered
 )
 
 // TreeConfig is a tree's per-creation configuration; the zero value is
@@ -177,6 +184,8 @@ func layoutBytes(cfg TreeConfig) (byte, byte, error) {
 		bt = node.PageBranchPlain
 	case BranchSegregated:
 		bt = node.PageBranchSegBase
+	case BranchBuffered:
+		bt = node.PageBranchSegBuffer
 	default:
 		return 0, 0, fmt.Errorf("pando: unknown branch layout %d", cfg.Branch)
 	}
@@ -199,6 +208,8 @@ func layoutsOf(rec tree.RegRecord) (tree.Leaf, tree.Branch, error) {
 		b = node.BranchPlain{}
 	case node.PageBranchSegBase:
 		b = node.BranchSegregated{}
+	case node.PageBranchSegBuffer:
+		b = node.BranchBuffered{}
 	default:
 		return nil, nil, fmt.Errorf("%w: registry names unknown branch layout %#x", tree.ErrCorrupt, rec.BranchType)
 	}
@@ -344,7 +355,9 @@ func (tx *Tx) DropTree(name string) error {
 }
 
 // Get returns the value under key, borrowed: valid until the
-// transaction's closure returns. ok is false when absent.
+// transaction's closure returns or, in a write transaction, until the
+// tree is next mutated — batch pages are rewritten in place. ok is
+// false when absent.
 func (t *Tree) Get(key []byte) (val []byte, ok bool, err error) {
 	return t.t.Get(key)
 }

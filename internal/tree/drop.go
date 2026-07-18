@@ -57,6 +57,15 @@ func (t *Tree) dropSubtree(id node.PageID, depth int) error {
 		t.w.Retire(id)
 		return nil
 	}
+	if t.bb != nil {
+		if sid, has := t.bb.Sidecar(&t.cfg, b); has {
+			// No producer arms sidecars in this lineage; refusing keeps
+			// the drop from silently leaking the sidecar page (or the
+			// messages inside it) on a foreign or future file.
+			_ = sid
+			return errSidecarUnconsumed(id)
+		}
+	}
 	kids := []node.PageID{t.branch.Ptr0(&t.cfg, b)}
 	t.kb = t.kb[:0]
 	t.branch.DecodeAll(&t.cfg, b, &t.kb, func(s node.Sep) {

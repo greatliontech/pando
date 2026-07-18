@@ -260,3 +260,154 @@ func BenchmarkAbsentCorrelated(b *testing.B) {
 		}
 	}
 }
+
+// Buffered-vs-plain shape benchmarks: the write shapes the epsilon dial
+// is decided on. Scattered small writes are buffering's target;
+// burst-local writes measured net-negative under buffering in the
+// spike — both twins run so the per-tree guidance carries numbers.
+// Small commit batches over a deep tree are the shape buffering exists
+// for (the raft-apply profile: a few ops per fsync): plain shadowing
+// pays a root-to-leaf path per touched leaf per commit, buffered pays
+// the root page until drains amortize the rest. Commit boundaries
+// approximate pages WRITTEN via the allocation counter — ns/op alone
+// would misprice buffering, whose message handling costs CPU while
+// saving I/O. Measured at depth 3 with 8-op commits.
+func benchWritePair(b *testing.B, name string, key func(i int) []byte) {
+	for _, v := range []struct {
+		name   string
+		branch Branch
+	}{
+		{"plain", node.BranchSegregated{}},
+		{"buffered", node.BranchBuffered{}},
+	} {
+		b.Run(name+"/"+v.name, func(b *testing.B) {
+			cfg := node.Config{PageSize: 4096, GroupTarget: 16}
+			var m *memPager
+			var tr *Tree
+			seed := func() {
+				m = newMemPager(cfg.PageSize)
+				tr = NewWriter(cfg, node.LeafInterleaved{}, v.branch, 0, m)
+				for i := 0; i < 30000; i++ {
+					if err := tr.Put(key(i), []byte("seed-value-0000")); err != nil {
+						b.Fatal(err)
+					}
+				}
+				m.commitAll()
+				tr = NewWriter(cfg, node.LeafInterleaved{}, v.branch, tr.Root(), m)
+			}
+			seed()
+			pages, ops := 0, 0
+			start := m.next
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if err := tr.Put(key(30000+i), []byte("bench-value-000")); err != nil {
+					b.Fatal(err)
+				}
+				ops++
+				if i%8 == 7 {
+					m.commitAll()
+					tr = NewWriter(cfg, node.LeafInterleaved{}, v.branch, tr.Root(), m)
+				}
+				if m.next > 50000 {
+					// The arena pager never reclaims; reseed outside
+					// the timer before it exhausts.
+					b.StopTimer()
+					pages += int(m.next - start)
+					seed()
+					start = m.next
+					b.StartTimer()
+				}
+			}
+			pages += int(m.next - start)
+			b.ReportMetric(float64(pages)/float64(ops), "pages/op")
+		})
+	}
+}
+
+func BenchmarkWriteScattered(b *testing.B) {
+	benchWritePair(b, "scattered", func(i int) []byte {
+		return []byte(fmt.Sprintf("post/%016x/%016x", uint64(i)*2654435761, uint64(i)*0x9E3779B9))
+	})
+}
+
+func BenchmarkWriteBurstLocal(b *testing.B) {
+	benchWritePair(b, "burstlocal", func(i int) []byte {
+		return []byte(fmt.Sprintf("burst/%05d/%04d", i/512, i%512))
+	})
+}
+
+func BenchmarkWriteHotspot(b *testing.B) {
+	benchWritePair(b, "hotspot", func(i int) []byte {
+		if i < 30000 {
+			return []byte(fmt.Sprintf("hot/wide/%08d", i))
+		}
+		return []byte(fmt.Sprintf("hot/band/%03d", i%192))
+	})
+}
+
+// BenchmarkBufferedGet prices the read tax of consulting buffers along
+// the descent (plain twin = the zero-tax baseline).
+func BenchmarkBufferedGet(b *testing.B) {
+	for _, v := range []struct {
+		name   string
+		branch Branch
+	}{
+		{"plain", node.BranchSegregated{}},
+		{"buffered", node.BranchBuffered{}},
+	} {
+		b.Run(v.name, func(b *testing.B) {
+			cfg := node.Config{PageSize: 4096, GroupTarget: 16}
+			m := newMemPager(cfg.PageSize)
+			tr := NewWriter(cfg, node.LeafInterleaved{}, v.branch, 0, m)
+			keys := make([][]byte, 30000)
+			for i := range keys {
+				keys[i] = []byte(fmt.Sprintf("post/%08x", uint32(i*2654435761)))
+				if err := tr.Put(keys[i], []byte("value-00000000")); err != nil {
+					b.Fatal(err)
+				}
+			}
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if _, ok, err := tr.Get(keys[i%len(keys)]); !ok || err != nil {
+					b.Fatal(ok, err)
+				}
+			}
+		})
+	}
+}
+
+// BenchmarkBufferedScan prices the merge cursor against the plain
+// cursor on identical content.
+func BenchmarkBufferedScan(b *testing.B) {
+	for _, v := range []struct {
+		name   string
+		branch Branch
+	}{
+		{"plain", node.BranchSegregated{}},
+		{"buffered", node.BranchBuffered{}},
+	} {
+		b.Run(v.name, func(b *testing.B) {
+			cfg := node.Config{PageSize: 4096, GroupTarget: 16}
+			m := newMemPager(cfg.PageSize)
+			tr := NewWriter(cfg, node.LeafInterleaved{}, v.branch, 0, m)
+			for i := 0; i < 30000; i++ {
+				k := []byte(fmt.Sprintf("post/%08x", uint32(i*2654435761)))
+				if err := tr.Put(k, []byte("value-00000000")); err != nil {
+					b.Fatal(err)
+				}
+			}
+			b.ResetTimer()
+			ents := 0
+			for i := 0; i < b.N; i++ {
+				c := tr.Cursor()
+				for ok := c.First(); ok; ok = c.Next() {
+					ents++
+				}
+				if c.Err() != nil {
+					b.Fatal(c.Err())
+				}
+			}
+			b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(ents), "ns/entry")
+		})
+	}
+}

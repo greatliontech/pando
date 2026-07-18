@@ -8,14 +8,14 @@ import (
 
 // The tree tier declares the interfaces it consumes; the node layouts
 // and the pager satisfy them implicitly. This is the one place
-// conformance is pinned — the packages below never import tree. The
-// buffered branch layout joins when the buffered tree is built.
+// conformance is pinned — the packages below never import tree.
 var (
 	_ tree.Leaf = node.LeafInterleaved{}
 	_ tree.Leaf = node.LeafSegregated{}
 
 	_ tree.Branch = node.BranchPlain{}
 	_ tree.Branch = node.BranchSegregated{}
+	_ tree.Branch = node.BranchBuffered{}
 
 	_ tree.PageWriter = (*pager.Pager)(nil)
 	_ tree.PageReader = (*pager.Snap)(nil)
