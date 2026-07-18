@@ -38,10 +38,17 @@ type memVFS struct {
 	ops      int // effectful operations performed
 	crashAt  int // crash before performing op #crashAt (-1 = never)
 	tearAt   int // byte offset within the crashing Pwrite that persists (volatile)
+	failOps  int // transient: fail this many effectful ops without crashing
 	crashed  bool
 	maxSize  int64
 	unsynced bool
 }
+
+// failNext makes the next n effectful operations fail transiently —
+// the error path without the crash (Commit retry tests).
+func (v *memVFS) failNext(n int) { v.failOps = n }
+
+var errTransient = errors.New("memVFS: transient failure")
 
 func init() { poisonRecycled = true }
 
@@ -82,6 +89,10 @@ func (v *memVFS) step() bool {
 func (v *memVFS) Pwrite(b []byte, off int64) error {
 	if v.crashed {
 		return errCrashed
+	}
+	if v.failOps > 0 {
+		v.failOps--
+		return errTransient
 	}
 	if v.ops == v.crashAt {
 		// The crashing write tears: an arbitrary prefix reaches the

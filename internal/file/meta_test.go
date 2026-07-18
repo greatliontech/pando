@@ -8,7 +8,7 @@ import (
 // TestMetaRoundTrip pins the slot wire form and its self-check.
 func TestMetaRoundTrip(t *testing.T) {
 	m := Meta{Version: 1, PageSize: 8192, Seq: 42, HighWater: 7,
-		Root: 5, Registry: 9, Anchor: 3, Flags: FlagChecksums}
+		Root: 5, RPLHead: 9, RPLTail: 11, RPLHeadSkip: 3, Flags: FlagChecksums}
 	buf := make([]byte, SlotSize)
 	EncodeMeta(buf, m)
 	got, ok := DecodeMeta(buf)
@@ -32,26 +32,27 @@ func TestMetaRoundTrip(t *testing.T) {
 	}
 }
 
-// TestRecoverSelection: newest valid slot wins; single-valid falls
-// through; none is ErrNoValidMeta.
+// TestRecoverSelection: newest valid slot wins and its index is
+// reported (the last-written slot — the next write targets the other);
+// single-valid falls through; none is ErrNoValidMeta.
 func TestRecoverSelection(t *testing.T) {
 	mk := func(seq uint64) []byte {
 		b := make([]byte, SlotSize)
 		EncodeMeta(b, Meta{Version: 1, PageSize: 4096, Seq: seq})
 		return b
 	}
-	if m, err := Recover(mk(3), mk(4)); err != nil || m.Seq != 4 {
-		t.Fatalf("got %v %v", m.Seq, err)
+	if m, slot, err := Recover(mk(3), mk(4)); err != nil || m.Seq != 4 || slot != 1 {
+		t.Fatalf("got %v slot=%d %v", m.Seq, slot, err)
 	}
-	if m, err := Recover(mk(5), mk(4)); err != nil || m.Seq != 5 {
-		t.Fatalf("got %v %v", m.Seq, err)
+	if m, slot, err := Recover(mk(5), mk(4)); err != nil || m.Seq != 5 || slot != 0 {
+		t.Fatalf("got %v slot=%d %v", m.Seq, slot, err)
 	}
 	torn := mk(9)
 	torn[20] ^= 1
-	if m, err := Recover(torn, mk(4)); err != nil || m.Seq != 4 {
-		t.Fatalf("torn A: got %v %v", m.Seq, err)
+	if m, slot, err := Recover(torn, mk(4)); err != nil || m.Seq != 4 || slot != 1 {
+		t.Fatalf("torn A: got %v slot=%d %v", m.Seq, slot, err)
 	}
-	if _, err := Recover(torn, make([]byte, SlotSize)); err == nil {
+	if _, _, err := Recover(torn, make([]byte, SlotSize)); err == nil {
 		t.Fatal("no valid slot must error")
 	}
 }

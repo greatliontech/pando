@@ -1,0 +1,492 @@
+package pager
+
+import (
+	"fmt"
+	"sort"
+
+	"github.com/zeebo/xxh3"
+
+	"github.com/greatliontech/pando/internal/node"
+)
+
+// The retired-page log: the durable FIFO of retired page runs, chained
+// tail-to-head between the meta slot's RPLTail and RPLHead. Sealed
+// segments are immutable; the open tail is extended by copy-on-write
+// replacement, so a torn tail write can only damage the segment the
+// failed commit introduced, never the chain the fallback slot
+// references. Consumption is strictly FIFO from (RPLHead, RPLHeadSkip),
+// and every entry pulled by a batch is fully accounted at its commit:
+// pages the batch did not reallocate are re-retired under the
+// committing seq — which is what keeps the durable cursor two meta
+// fields, with no consumed-set to persist.
+
+// PageRPLSegment is the retired-page-log segment page type byte, from
+// the file-format type namespace.
+const PageRPLSegment = 0x08
+
+const (
+	rplHeaderSize = 16 // type, reserved, count u16 at 2:4, reserved, prev u64 at 8:16
+	rplEntrySize  = 20 // RetireSeq u64, First u64, Count u32
+)
+
+// rplEntry is one retired run.
+type rplEntry struct {
+	seq   uint64
+	first node.PageID
+	count uint32
+}
+
+// rplSeg is one decoded chain segment. entries always holds the full
+// on-disk array; the durable consumed prefix of the head segment lives
+// in Pager.headSkip so cursor indexes stay absolute against the disk
+// encoding.
+type rplSeg struct {
+	id      node.PageID
+	prev    node.PageID
+	entries []rplEntry
+}
+
+// rplCap is the entry capacity of one segment page.
+func (p *Pager) rplCap() int {
+	body := p.pageSize - rplHeaderSize
+	if p.checksums {
+		body -= 8
+	}
+	return body / rplEntrySize
+}
+
+// decodeRPLSeg parses a segment page. Malformed pages (wrong type,
+// impossible count, out-of-order or zero-count entries) return an
+// error: the caller quarantines.
+func (p *Pager) decodeRPLSeg(id node.PageID, b []byte) (rplSeg, error) {
+	if b == nil {
+		return rplSeg{}, fmt.Errorf("pager: rpl segment %d unreadable", id)
+	}
+	if b[0] != PageRPLSegment {
+		return rplSeg{}, fmt.Errorf("pager: rpl segment %d has foreign type %#x", id, b[0])
+	}
+	if p.checksums {
+		if xxh3.Hash(b[:p.pageSize-8]) != le.Uint64(b[p.pageSize-8:]) {
+			return rplSeg{}, fmt.Errorf("%w: rpl segment %d", ErrPageDigest, id)
+		}
+	}
+	cnt := int(le.Uint16(b[2:]))
+	if cnt > p.rplCap() {
+		return rplSeg{}, fmt.Errorf("pager: rpl segment %d count %d exceeds capacity", id, cnt)
+	}
+	s := rplSeg{id: id, prev: node.PageID(le.Uint64(b[8:])), entries: make([]rplEntry, cnt)}
+	off := rplHeaderSize
+	var lastSeq uint64
+	for i := 0; i < cnt; i++ {
+		e := rplEntry{
+			seq:   le.Uint64(b[off:]),
+			first: node.PageID(le.Uint64(b[off+8:])),
+			count: le.Uint32(b[off+16:]),
+		}
+		if e.count == 0 || e.seq < lastSeq {
+			return rplSeg{}, fmt.Errorf("pager: rpl segment %d entry %d malformed", id, i)
+		}
+		lastSeq = e.seq
+		s.entries[i] = e
+		off += rplEntrySize
+	}
+	return s, nil
+}
+
+// encodeRPLSeg writes a segment into a page buffer. The digest trailer
+// is stamped by Commit like every non-follower page.
+func encodeRPLSeg(buf []byte, prev node.PageID, entries []rplEntry) {
+	// Deterministic files: recycled buffers carry undefined contents,
+	// and residue past the encoded entries would leak into the digest.
+	clear(buf)
+	buf[0] = PageRPLSegment
+	le.PutUint16(buf[2:], uint16(len(entries)))
+	le.PutUint64(buf[8:], uint64(prev))
+	off := rplHeaderSize
+	for _, e := range entries {
+		le.PutUint64(buf[off:], e.seq)
+		le.PutUint64(buf[off+8:], uint64(e.first))
+		le.PutUint32(buf[off+16:], e.count)
+		off += rplEntrySize
+	}
+}
+
+// loadRPL walks the durable chain tail-to-head into memory at open.
+// The walk is bounded by the meta's two endpoints; a malformed segment
+// quarantines that segment and everything older (toward the head): the
+// chain truncates there, the truncation is counted, and the open
+// proceeds — RPL corruption never bricks a database.
+func (p *Pager) loadRPL() {
+	p.rpl = nil
+	p.headSkip = 0
+	p.quarantined = 0
+	tail := node.PageID(p.meta.RPLTail)
+	if tail == 0 {
+		return
+	}
+	head := node.PageID(p.meta.RPLHead)
+	var chain []rplSeg // tail-first while walking
+	seen := map[node.PageID]bool{}
+	id := tail
+	for {
+		if seen[id] {
+			// A cycle is corruption; the chain past it is unreachable.
+			p.quarantined++
+			break
+		}
+		seen[id] = true
+		seg, err := p.decodeRPLSeg(id, p.Page(id))
+		if err != nil {
+			p.quarantined++
+			break
+		}
+		// Chain-wide RetireSeq order: this segment (older, toward the
+		// head) must not exceed the one walked before it. The pull
+		// paths' early stop at the first over-floor entry relies on
+		// order across the whole chain, not just within segments.
+		if len(chain) > 0 && len(seg.entries) > 0 && len(chain[len(chain)-1].entries) > 0 &&
+			seg.entries[len(seg.entries)-1].seq > chain[len(chain)-1].entries[0].seq {
+			p.quarantined++
+			break
+		}
+		chain = append(chain, seg)
+		if id == head {
+			// The meta is the sole authority on the chain's extent: the
+			// walk stops here regardless of Prev. A stale nonzero Prev
+			// on the head is the normal residue of head advancement —
+			// sealed segments are immutable, so a consumed predecessor's
+			// link can never be rewritten.
+			break
+		}
+		if seg.prev == 0 {
+			// Ran out before reaching the declared head: the remainder
+			// is unreachable.
+			p.quarantined++
+			break
+		}
+		id = seg.prev
+	}
+	// Reverse to head-first order.
+	for i, j := 0, len(chain)-1; i < j; i, j = i+1, j-1 {
+		chain[i], chain[j] = chain[j], chain[i]
+	}
+	p.rpl = chain
+	if len(p.rpl) > 0 {
+		// The durable consumed prefix applies to the true head only; a
+		// quarantine that truncated the head away starts the surviving
+		// chain unconsumed.
+		if p.rpl[0].id == head {
+			p.headSkip = int(p.meta.RPLHeadSkip)
+			if p.headSkip > len(p.rpl[0].entries) {
+				p.headSkip = len(p.rpl[0].entries)
+			}
+		}
+	}
+	p.resetCursor()
+}
+
+// Quarantined reports RPL chain truncations this open (corrupt or
+// unreachable segments discovered by the recovery walk).
+func (p *Pager) Quarantined() uint64 { return p.quarantined }
+
+// resetCursor rewinds the batch-local consumption overlay to the
+// durable cursor.
+func (p *Pager) resetCursor() {
+	p.cursorSeg, p.cursorEnt = 0, p.headSkip
+}
+
+// pullFree pulls eligible entries from the chain cursor into the batch
+// free pool until it holds a run of at least n pages or eligibility
+// runs out. Eligibility is per entry: retireSeq at or below the floor,
+// computed only when an entry is actually up for consideration — the
+// common no-log case costs one length check per allocation.
+func (p *Pager) pullFree(n int) {
+	floor, haveFloor := uint64(0), false
+	for !p.poolHas(n) {
+		si, ei := p.cursorSeg, p.cursorEnt
+		if si >= len(p.rpl) {
+			return
+		}
+		if ei >= len(p.rpl[si].entries) {
+			p.cursorSeg, p.cursorEnt = si+1, 0
+			continue
+		}
+		e := p.rpl[si].entries[ei]
+		if !haveFloor {
+			floor, haveFloor = p.ReclaimFloor(), true
+		}
+		if e.seq > floor {
+			return
+		}
+		p.freePool = append(p.freePool, freeRun{first: e.first, n: int(e.count)})
+		p.cursorEnt++
+	}
+}
+
+// pullOne pulls the next eligible entry into the pool; false when
+// eligibility or the log runs out.
+func (p *Pager) pullOne() bool {
+	floor, haveFloor := uint64(0), false
+	for {
+		si, ei := p.cursorSeg, p.cursorEnt
+		if si >= len(p.rpl) {
+			return false
+		}
+		if ei >= len(p.rpl[si].entries) {
+			p.cursorSeg, p.cursorEnt = si+1, 0
+			continue
+		}
+		e := p.rpl[si].entries[ei]
+		if !haveFloor {
+			floor, haveFloor = p.ReclaimFloor(), true
+		}
+		if e.seq > floor {
+			return false
+		}
+		p.freePool = append(p.freePool, freeRun{first: e.first, n: int(e.count)})
+		p.cursorEnt++
+		return true
+	}
+}
+
+// poolHas reports whether the free pool holds a run of at least n
+// consecutive pages.
+func (p *Pager) poolHas(n int) bool {
+	for _, r := range p.freePool {
+		if r.n >= n {
+			return true
+		}
+	}
+	return false
+}
+
+// poolTake removes a run of exactly n pages from the pool (splitting a
+// larger run), or reports failure.
+func (p *Pager) poolTake(n int) (node.PageID, bool) {
+	for i, r := range p.freePool {
+		if r.n >= n {
+			id := r.first
+			if r.n == n {
+				p.freePool[i] = p.freePool[len(p.freePool)-1]
+				p.freePool = p.freePool[:len(p.freePool)-1]
+			} else {
+				p.freePool[i].first += node.PageID(n)
+				p.freePool[i].n -= n
+			}
+			return id, true
+		}
+	}
+	return 0, false
+}
+
+// poolReturn gives a run back to the pool (savepoint rollback of a
+// reused allocation).
+func (p *Pager) poolReturn(first node.PageID, n int) {
+	p.freePool = append(p.freePool, freeRun{first: first, n: n})
+}
+
+// freeRun is a batch-local run of reusable pages pulled from the RPL.
+type freeRun struct {
+	first node.PageID
+	n     int
+}
+
+// rplUpdate is the composed retired-page-log state a commit publishes:
+// the meta fields and the in-memory chain to adopt on success.
+type rplUpdate struct {
+	head, tail uint64
+	headSkip   uint32
+	chain      []rplSeg
+}
+
+// composeRPL builds the batch's retired-page-log update. Called by
+// Commit before any page is written.
+//
+// The batch's full accounting happens here: pool pages not reallocated
+// are re-retired under seq, fully consumed segments' pages are retired,
+// and a replaced tail's page is retired — all listed in the new tail
+// before the meta names it.
+//
+// Segment pages prefer the pool — a fresh-only rule would grow the
+// file one page per retiring commit forever, since the segment churn
+// itself can never be pool-served. The log-consumes-its-own-storage
+// fixed point is broken by peeling candidates BEFORE the remainder is
+// computed: the peel only removes pages from the remainder, and peeled
+// pages that end up unused are re-retired like any other pulled page.
+func (p *Pager) composeRPL(seq uint64) rplUpdate {
+	// Pull for the peel before freezing the consumption overlay: the
+	// data path's demand-driven pulls leave nothing in the pool at
+	// compose time, and fresh-only segments would grow the file one
+	// page per retiring commit forever. Each round recomputes the
+	// segment upper bound from the current cursor (a pull can consume
+	// a whole segment, adding its page to the retire set) and pulls
+	// until the pool can cover it or eligibility runs out; the bound
+	// is monotone in the pulls, so the loop terminates with the log.
+	carryMax := 0
+	if p.cursorSeg < len(p.rpl) {
+		carryMax = len(p.rpl[len(p.rpl)-1].entries)
+	}
+	segsUpper := 0
+	for {
+		consumedNow := min(p.cursorSeg, len(p.rpl))
+		poolNow := 0
+		for _, r := range p.freePool {
+			poolNow += r.n
+		}
+		upper := len(p.retired) + consumedNow + poolNow + carryMax + 1
+		segsUpper = (upper + p.rplCap() - 1) / p.rplCap()
+		if poolNow >= segsUpper {
+			break
+		}
+		if !p.pullOne() {
+			break // eligibility exhausted
+		}
+	}
+	// Freeze the overlay: consumed segments (everything before the
+	// cursor's segment) free their pages this commit.
+	consumed := min(p.cursorSeg, len(p.rpl))
+	chain := append([]rplSeg(nil), p.rpl[consumed:]...)
+	skip := 0
+	if p.cursorSeg < len(p.rpl) {
+		skip = p.cursorEnt
+	}
+	retire := make([]node.PageID, 0, len(p.retired)+8)
+	retire = append(retire, p.retired...)
+	for i := 0; i < consumed; i++ {
+		retire = append(retire, p.rpl[i].id)
+	}
+	poolPages := 0
+	for _, r := range p.freePool {
+		poolPages += r.n
+	}
+	if len(retire) == 0 && poolPages == 0 {
+		// Nothing retired, nothing to re-retire: the chain persists
+		// with only its cursor advanced.
+		if len(chain) == 0 {
+			return rplUpdate{}
+		}
+		return rplUpdate{head: uint64(chain[0].id), tail: uint64(chain[len(chain)-1].id), headSkip: uint32(skip), chain: chain}
+	}
+	var peeled []node.PageID
+	for len(peeled) < segsUpper {
+		id, ok := p.poolTake(1)
+		if !ok {
+			break
+		}
+		peeled = append(peeled, id)
+	}
+	// Unallocated pool remainder: re-retired under this seq.
+	for _, r := range p.freePool {
+		for i := 0; i < r.n; i++ {
+			retire = append(retire, r.first+node.PageID(i))
+		}
+	}
+	// Replace-or-seal the open tail. Replacing carries the tail's
+	// unconsumed entries into the new tail and retires its page; the
+	// margin reserves the tail's own retirement plus the worst-case
+	// unused peel (each may add one run). Conservative sealing is
+	// harmless; overflowing a segment is not.
+	var carry []rplEntry
+	var prev node.PageID
+	batch := coalesce(retire, seq)
+	if len(chain) > 0 {
+		last := chain[len(chain)-1]
+		tailIsHead := len(chain) == 1
+		rest := last.entries
+		if tailIsHead {
+			rest = rest[skip:]
+		}
+		if len(rest)+len(batch)+1+len(peeled) <= p.rplCap() {
+			carry = rest
+			prev = last.prev
+			retire = append(retire, last.id)
+			batch = coalesce(retire, seq)
+			chain = chain[:len(chain)-1]
+			if tailIsHead {
+				// The consumed prefix was dropped from the carry, so
+				// the new tail starts unconsumed. Replacing a tail
+				// BEHIND the head must leave the head's skip alone —
+				// resetting it would resurrect consumed entries.
+				skip = 0
+			}
+		} else {
+			prev = last.id
+		}
+	}
+	entries := append(append([]rplEntry(nil), carry...), batch...)
+	// Emit segments — peeled pages as storage first, fresh past them;
+	// all but the last are full and sealed at birth. Accounting is
+	// exact by construction: every peeled page is either consumed as a
+	// segment's storage (used) or converted back into re-retirement
+	// entries covering it in full. Both moves are strictly monotone, so
+	// the loop terminates; a fixed segment budget computed up front
+	// cannot be made consistent with the peel it consumes (the coupled
+	// equation oscillates at capacity boundaries).
+	cap_ := p.rplCap()
+	used := 0
+	for {
+		if len(entries) == 0 {
+			if used >= len(peeled) {
+				break
+			}
+			// Unused peel with no segment left to ride in: re-list it
+			// and keep emitting.
+			entries = append(entries, coalesce(peeled[used:], seq)...)
+			peeled = peeled[:used]
+			continue
+		}
+		n := min(len(entries), cap_)
+		var id node.PageID
+		var buf []byte
+		if used < len(peeled) {
+			id = peeled[used]
+			used++
+			buf = p.register(id, 1, true)
+		} else {
+			id, buf = p.allocFresh(1)
+		}
+		if n == len(entries) && used < len(peeled) {
+			// This segment drains the entries: fold the remaining
+			// unused peel in now if it fits, rather than paying an
+			// extra segment for it.
+			if extra := coalesce(peeled[used:], seq); n+len(extra) <= cap_ {
+				entries = append(entries, extra...)
+				peeled = peeled[:used]
+				n = len(entries)
+			}
+		}
+		encodeRPLSeg(buf, prev, entries[:n])
+		chain = append(chain, rplSeg{id: id, prev: prev, entries: append([]rplEntry(nil), entries[:n]...)})
+		prev = id
+		entries = entries[n:]
+	}
+	return rplUpdate{head: uint64(chain[0].id), tail: uint64(chain[len(chain)-1].id), headSkip: uint32(skip), chain: chain}
+}
+
+// adoptRPL installs the composed chain after a successful commit.
+func (p *Pager) adoptRPL(u rplUpdate) {
+	p.rpl = u.chain
+	p.headSkip = int(u.headSkip)
+	p.freePool = nil
+	p.resetCursor()
+}
+
+// coalesce sorts retired ids and merges adjacent ones into runs under
+// one seq.
+func coalesce(ids []node.PageID, seq uint64) []rplEntry {
+	if len(ids) == 0 {
+		return nil
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	var out []rplEntry
+	first, count := ids[0], uint32(1)
+	for _, id := range ids[1:] {
+		if id == first+node.PageID(count) {
+			count++
+			continue
+		}
+		out = append(out, rplEntry{seq: seq, first: first, count: count})
+		first, count = id, 1
+	}
+	return append(out, rplEntry{seq: seq, first: first, count: count})
+}

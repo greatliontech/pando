@@ -62,6 +62,9 @@ type dbStats struct {
 	commits, batches, updates, updateErrors atomic.Uint64
 	applyNanos, syncNanos                   atomic.Uint64
 	retiredPages                            atomic.Uint64
+	// reusedPages mirrors the pager's counter: written by the committer
+	// after each batch (the pager itself is single-goroutine state).
+	reusedPages atomic.Uint64
 }
 
 // Stats is a snapshot of the engine's counters. ApplyNanos and
@@ -76,6 +79,8 @@ type Stats struct {
 	ApplyNanos   uint64 // time applying closures
 	SyncNanos    uint64 // time in commit I/O (write + fsync + meta)
 	RetiredPages uint64 // pages handed to reclamation by committed batches
+	ReusedPages  uint64 // allocations served from the retired-page log this open
+	Quarantined  uint64 // retired-page-log truncations found at open (leaked segments)
 }
 
 // update is one queued Update closure and its reply channel.
@@ -215,6 +220,8 @@ func (db *DB) Stats() Stats {
 		ApplyNanos:   db.stats.applyNanos.Load(),
 		SyncNanos:    db.stats.syncNanos.Load(),
 		RetiredPages: db.stats.retiredPages.Load(),
+		ReusedPages:  db.stats.reusedPages.Load(),
+		Quarantined:  db.p.Quarantined(),
 	}
 }
 
@@ -310,6 +317,7 @@ func (db *DB) runBatch(batch []*update) {
 		} else {
 			db.stats.commits.Add(1)
 			db.stats.retiredPages.Add(retired)
+			db.stats.reusedPages.Store(db.p.ReusedPages())
 			db.committed.Store(db.p.Snapshot())
 		}
 	} else {

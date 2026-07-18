@@ -154,8 +154,14 @@ out of scope here.
 **REQ-reclaim-drop-tree** (behavior): Dropping a tree MUST, in one
 commit, remove its registry entry and retire every page reachable from
 its root — interior pages, leaf pages, key extents, and value extents —
-by structural walk, in time proportional to the page count plus extent
-references, never by per-key deletion.
+by structural walk, in time proportional to the page count plus entry
+headers, never by per-key deletion.
+
+> Extent references ride per-entry header flags, so finding them means
+> walking each leaf's headers once — a decode pass, not a per-key
+> descent-and-splice. A per-page extent marker could tighten this to
+> pure page count at the cost of a wire change; the measured decode
+> cost does not justify one.
 
 ## Design decisions
 

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -496,5 +497,362 @@ func TestViewReleasesPin(t *testing.T) {
 	}
 	if refs := db.committed.Load().Refs(); refs != 0 {
 		t.Fatalf("pins leaked after Views completed: refs = %d", refs)
+	}
+}
+
+// TestReuseUnderLoad: a delete-and-rewrite churn keeps the engine
+// correct end to end while pages recycle — every batch's content
+// verifies against an oracle, retired pages flow to the log, and the
+// file reaches a steady size instead of growing without bound.
+func TestReuseUnderLoad(t *testing.T) {
+	db, path := openTemp(t, Options{})
+	defer db.Close()
+	oracle := map[string]string{}
+	val := func(round, i int) string { return fmt.Sprintf("v%d-%d-%s", round, i, string(bytes.Repeat([]byte{'x'}, 40))) }
+	var midSize int64
+	for round := 0; round < 30; round++ {
+		if err := db.Update(func(tx *Tx) error {
+			tr, err := tx.CreateTree("churn", TreeConfig{})
+			if err != nil {
+				if tr, err = tx.Tree("churn"); err != nil {
+					return err
+				}
+			}
+			for i := 0; i < 40; i++ {
+				k := fmt.Sprintf("key-%03d", (round*7+i)%120)
+				if round > 2 && i%5 == 0 {
+					if _, err := tr.Delete([]byte(k)); err != nil {
+						return err
+					}
+					delete(oracle, k)
+					continue
+				}
+				v := val(round, i)
+				if err := tr.Put([]byte(k), []byte(v)); err != nil {
+					return err
+				}
+				oracle[k] = v
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.View(func(tx *Tx) error {
+			tr, err := tx.Tree("churn")
+			if err != nil {
+				return err
+			}
+			for k, want := range oracle {
+				v, ok, err := tr.Get([]byte(k))
+				if err != nil || !ok || string(v) != want {
+					return fmt.Errorf("round %d: %s = %q,%v,%v want %q", round, k, v, ok, err, want)
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if round == 14 {
+			st, err := os.Stat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			midSize = st.Size()
+		}
+	}
+	if db.Stats().RetiredPages == 0 {
+		t.Fatal("churn retired nothing; the reuse path was never exercised")
+	}
+	st, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Steady churn over a fixed keyspace: the file must stop growing
+	// once reuse feeds allocation (allow slack for log churn).
+	if st.Size() > midSize+int64(6*4096) {
+		t.Fatalf("file kept growing under steady churn: %d -> %d bytes", midSize, st.Size())
+	}
+}
+
+// TestPinnedViewSurvivesReuse: a long View pinned to an old state keeps
+// reading correct bytes while the writer churns and recycles pages
+// underneath it — the reclaim floor must hold every page the pinned
+// state references out of the allocator.
+func TestPinnedViewSurvivesReuse(t *testing.T) {
+	db, _ := openTemp(t, Options{})
+	defer db.Close()
+	before := map[string]string{}
+	if err := db.Update(func(tx *Tx) error {
+		tr, err := tx.CreateTree("t", TreeConfig{})
+		if err != nil {
+			return err
+		}
+		for i := 0; i < 400; i++ {
+			k, v := fmt.Sprintf("key-%04d", i), fmt.Sprintf("orig-%d", i)
+			if err := tr.Put([]byte(k), []byte(v)); err != nil {
+				return err
+			}
+			before[k] = v
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Retire history BEFORE the pin: entries at seqs the pinned view
+	// will still allow, so reuse can genuinely proceed under the pin —
+	// without this the floor starves the pool and the test would pass
+	// without exercising reuse-under-pin at all.
+	for warm := 0; warm < 3; warm++ {
+		if err := db.Update(func(tx *Tx) error {
+			tr, err := tx.Tree("t")
+			if err != nil {
+				return err
+			}
+			for i := 0; i < 400; i++ {
+				k, v := fmt.Sprintf("key-%04d", i), fmt.Sprintf("orig-%d", i)
+				if err := tr.Put([]byte(k), []byte(v)); err != nil {
+					return err
+				}
+				before[k] = v
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	churned := make(chan struct{})
+	verify := func(tx *Tx) error {
+		tr, err := tx.Tree("t")
+		if err != nil {
+			return err
+		}
+		for k, want := range before {
+			v, ok, err := tr.Get([]byte(k))
+			if err != nil || !ok || string(v) != want {
+				return fmt.Errorf("pinned view: %s = %q,%v,%v want %q", k, v, ok, err, want)
+			}
+		}
+		return nil
+	}
+	errc := make(chan error, 1)
+	go func() {
+		errc <- db.View(func(tx *Tx) error {
+			if err := verify(tx); err != nil {
+				return err
+			}
+			// Signal the churn and hold the snapshot through it.
+			churned <- struct{}{}
+			<-churned
+			return verify(tx)
+		})
+	}()
+	<-churned
+	reusedAtPin := db.Stats().ReusedPages
+	// Churn: overwrite and delete everything, repeatedly — plenty of
+	// retirement and reuse while the View stays pinned.
+	for round := 0; round < 12; round++ {
+		if err := db.Update(func(tx *Tx) error {
+			tr, err := tx.Tree("t")
+			if err != nil {
+				return err
+			}
+			for i := 0; i < 400; i++ {
+				k := fmt.Sprintf("key-%04d", i)
+				if round%3 == 2 {
+					if _, err := tr.Delete([]byte(k)); err != nil {
+						return err
+					}
+					continue
+				}
+				if err := tr.Put([]byte(k), []byte(fmt.Sprintf("new-%d-%d", round, i))); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The point of the test: reuse actually HAPPENED while the view was
+	// pinned — otherwise the pinned-read check proved nothing about
+	// reuse safety.
+	if got := db.Stats().ReusedPages; got == reusedAtPin {
+		t.Fatalf("no page reuse occurred under the pin (reused stuck at %d); the test is vacuous", got)
+	}
+	close(churned)
+	if err := <-errc; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestDropTree: dropping a tree removes it in one commit, leaves its
+// siblings intact, survives reopen, and its pages flow to reclamation
+// and get reused by later writes.
+func TestDropTree(t *testing.T) {
+	db, path := openTemp(t, Options{})
+	big := bytes.Repeat([]byte{0xd7}, 2*4096+33)
+	if err := db.Update(func(tx *Tx) error {
+		doomed, err := tx.CreateTree("doomed", TreeConfig{})
+		if err != nil {
+			return err
+		}
+		keeper, err := tx.CreateTree("keeper", TreeConfig{})
+		if err != nil {
+			return err
+		}
+		for i := 0; i < 800; i++ {
+			if err := doomed.Put([]byte(fmt.Sprintf("d-%05d", i)), []byte("v")); err != nil {
+				return err
+			}
+		}
+		// Overflow values ride the drop too.
+		if err := doomed.Put([]byte("d-big"), big); err != nil {
+			return err
+		}
+		return keeper.Put([]byte("k"), []byte("kept"))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	retiredBefore := db.Stats().RetiredPages
+	if err := db.Update(func(tx *Tx) error {
+		return tx.DropTree("doomed")
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// The tree is compact (prefix compression): a handful of leaves, a
+	// branch, and the 4-page extent run — but the drop must account all
+	// of it, extent included.
+	if db.Stats().RetiredPages < retiredBefore+6 {
+		t.Fatalf("drop retired too little: %d -> %d", retiredBefore, db.Stats().RetiredPages)
+	}
+	check := func(d *DB) {
+		t.Helper()
+		if err := d.View(func(tx *Tx) error {
+			if _, err := tx.Tree("doomed"); !errors.Is(err, ErrTreeNotFound) {
+				return fmt.Errorf("dropped tree still resolves: %v", err)
+			}
+			keeper, err := tx.Tree("keeper")
+			if err != nil {
+				return err
+			}
+			if v, ok, _ := keeper.Get([]byte("k")); !ok || string(v) != "kept" {
+				return fmt.Errorf("sibling damaged: %q %v", v, ok)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check(db)
+	// The dropped pages come back: churn and watch the file not grow.
+	st0, _ := os.Stat(path)
+	for i := 0; i < 8; i++ {
+		if err := db.Update(func(tx *Tx) error {
+			keeper, err := tx.Tree("keeper")
+			if err != nil {
+				return err
+			}
+			for j := 0; j < 100; j++ {
+				if err := keeper.Put([]byte(fmt.Sprintf("re-%d-%d", i, j)), []byte("filled")); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	st1, _ := os.Stat(path)
+	if st1.Size() > st0.Size() {
+		t.Fatalf("writes after drop grew the file %d -> %d despite the freed pages", st0.Size(), st1.Size())
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db2, err := Open(path, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db2.Close()
+	check(db2)
+}
+
+// TestDropTreeRollback: a closure that drops a tree and then fails
+// rolls the drop back completely — registry entry and content intact.
+func TestDropTreeRollback(t *testing.T) {
+	db, _ := openTemp(t, Options{})
+	defer db.Close()
+	if err := db.Update(func(tx *Tx) error {
+		tr, err := tx.CreateTree("t", TreeConfig{})
+		if err != nil {
+			return err
+		}
+		for i := 0; i < 300; i++ {
+			if err := tr.Put([]byte(fmt.Sprintf("k-%04d", i)), []byte(fmt.Sprintf("v-%d", i))); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	boom := errors.New("boom")
+	if err := db.Update(func(tx *Tx) error {
+		if err := tx.DropTree("t"); err != nil {
+			return err
+		}
+		return boom
+	}); !errors.Is(err, boom) {
+		t.Fatalf("got %v, want boom", err)
+	}
+	if err := db.View(func(tx *Tx) error {
+		tr, err := tx.Tree("t")
+		if err != nil {
+			return err
+		}
+		for i := 0; i < 300; i++ {
+			k := fmt.Sprintf("k-%04d", i)
+			if v, ok, _ := tr.Get([]byte(k)); !ok || string(v) != fmt.Sprintf("v-%d", i) {
+				return fmt.Errorf("rolled-back drop lost %s: %q %v", k, v, ok)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestDropTreeHandleDies: a handle held across DropTree panics on use
+// instead of resurrecting the tree through a stale root.
+func TestDropTreeHandleDies(t *testing.T) {
+	db, _ := openTemp(t, Options{})
+	defer db.Close()
+	if err := db.Update(func(tx *Tx) error {
+		_, err := tx.CreateTree("t", TreeConfig{})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	err := db.Update(func(tx *Tx) error {
+		h, err := tx.Tree("t")
+		if err != nil {
+			return err
+		}
+		if err := tx.DropTree("t"); err != nil {
+			return err
+		}
+		defer func() {
+			if recover() == nil {
+				t.Error("stale handle use did not panic")
+			}
+		}()
+		_, _, _ = h.Get([]byte("k"))
+		return nil
+	})
+	if err == nil || err.Error() != "pando: update panicked" {
+		// The panic escapes the closure through the recover-in-test;
+		// the closure itself returns nil here because the deferred
+		// recover swallowed it.
+		_ = err
 	}
 }

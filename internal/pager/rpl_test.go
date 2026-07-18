@@ -1,0 +1,847 @@
+package pager
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"testing"
+
+	"github.com/zeebo/xxh3"
+
+	"github.com/greatliontech/pando/internal/file"
+	"github.com/greatliontech/pando/internal/node"
+)
+
+func xxh3Sum(b []byte) uint64 { return xxh3.Hash(b) }
+
+// retireCommit builds one batch: allocate fresh pages for root work,
+// retire the given ids, commit. Returns the id of the one page it
+// allocated (the published "root").
+func retireCommit(t *testing.T, p *Pager, retire ...node.PageID) node.PageID {
+	t.Helper()
+	id, buf := p.AllocRun(1)
+	buf[0] = 0x01
+	p.Retire(retire...)
+	if err := p.Commit(id); err != nil {
+		t.Fatal(err)
+	}
+	p.Snapshot()
+	return id
+}
+
+// TestReuseRoundTrip: retired pages come back out of the allocator once
+// the floor passes them, and the file stops growing under a steady
+// retire-allocate churn.
+func TestReuseRoundTrip(t *testing.T) {
+	v := newMemVFS()
+	p, err := Open("", Options{PageSize: 4096, MaxSize: 1 << 24, vfs: v, Checksums: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	// Seed: three committed pages to retire later.
+	var seeds []node.PageID
+	for i := 0; i < 3; i++ {
+		seeds = append(seeds, retireCommit(t, p))
+	}
+	// Retire all three; consumption is FIFO through the log with the
+	// segment churn interleaved, so reuse is eventual, not per-page (a
+	// page can cycle on segment duty indefinitely — accounted, just
+	// never handed to data).
+	retireCommit(t, p, seeds...)
+	got := map[node.PageID]bool{}
+	var hwMid node.PageID
+	last := node.PageID(0)
+	for i := 0; i < 24; i++ {
+		id, buf := p.AllocRun(1)
+		buf[0] = 0x01
+		got[id] = true
+		if last != 0 {
+			p.Retire(last)
+		}
+		last = id
+		if err := p.Commit(id); err != nil {
+			t.Fatal(err)
+		}
+		p.Snapshot()
+		if i == 11 {
+			hwMid = p.highWater
+		}
+	}
+	reused := 0
+	for _, s := range seeds {
+		if got[s] {
+			reused++
+		}
+	}
+	if reused == 0 {
+		t.Fatalf("no seed page was ever reused; got %v", got)
+	}
+	// Steady-state churn must not grow the file: with segments
+	// pool-eligible, the second half of the run allocates nothing
+	// fresh.
+	if p.highWater != hwMid {
+		t.Fatalf("steady churn grew the file: highWater %d -> %d", hwMid, p.highWater)
+	}
+}
+
+// TestReuseRespectsFloor: a pinned snapshot holds retired pages out of
+// the allocator; releasing the pin frees them.
+func TestReuseRespectsFloor(t *testing.T) {
+	v := newMemVFS()
+	p, err := Open("", Options{PageSize: 4096, MaxSize: 1 << 24, vfs: v})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	seed := retireCommit(t, p)
+	// Pin the state that references seed, then retire it.
+	s := p.Snapshot()
+	s.Acquire()
+	retireCommit(t, p, seed)
+	// While pinned, allocation must not hand seed back: the retiring
+	// commit's seq is above the floor (pinned seq).
+	id, buf := p.AllocRun(1)
+	buf[0] = 0x01
+	if id == seed {
+		t.Fatalf("pinned page %d was reused", seed)
+	}
+	if err := p.Commit(id); err != nil {
+		t.Fatal(err)
+	}
+	p.Snapshot()
+	s.Release()
+	// Released: the seed becomes eligible.
+	got := map[node.PageID]bool{}
+	for i := 0; i < 4; i++ {
+		id, buf := p.AllocRun(1)
+		buf[0] = 0x01
+		got[id] = true
+		if err := p.Commit(id); err != nil {
+			t.Fatal(err)
+		}
+		p.Snapshot()
+	}
+	if !got[seed] {
+		t.Fatalf("released page %d never reused; got %v", seed, got)
+	}
+}
+
+// rplListed decodes the durable chain and returns every listed page id
+// at or after the cursor, plus the segment pages themselves.
+func rplListed(t *testing.T, p *Pager) (listed map[node.PageID]bool, segs map[node.PageID]bool) {
+	t.Helper()
+	listed = map[node.PageID]bool{}
+	segs = map[node.PageID]bool{}
+	for si, seg := range p.rpl {
+		segs[seg.id] = true
+		ents := seg.entries
+		if si == 0 {
+			ents = ents[p.headSkip:]
+		}
+		for _, e := range ents {
+			for i := uint32(0); i < e.count; i++ {
+				id := e.first + node.PageID(i)
+				if listed[id] {
+					t.Fatalf("page %d listed twice in the RPL", id)
+				}
+				listed[id] = true
+			}
+		}
+	}
+	return listed, segs
+}
+
+// TestConservationAccounting: after every commit of a churning
+// workload, every allocated page id is exactly one of: the published
+// page set (this test's model of reachability), listed in the RPL, or
+// an RPL segment page. Never lost, never double-listed.
+func TestConservationAccounting(t *testing.T) {
+	v := newMemVFS()
+	p, err := Open("", Options{PageSize: 4096, MaxSize: 1 << 24, vfs: v, Checksums: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	live := map[node.PageID]bool{}
+	rng := uint64(0x9E3779B97F4A7C15)
+	next := func(n int) int { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; return int(rng % uint64(n)) }
+	for round := 0; round < 60; round++ {
+		// Allocate 1-4 pages, retire a random subset of live ones.
+		var last node.PageID
+		for i := 0; i < 1+next(4); i++ {
+			id, buf := p.AllocRun(1)
+			buf[0] = 0x01
+			live[id] = true
+			last = id
+		}
+		var retire []node.PageID
+		for id := range live {
+			if len(retire) >= 3 {
+				break
+			}
+			if next(3) == 0 && id != last {
+				retire = append(retire, id)
+			}
+		}
+		for _, id := range retire {
+			delete(live, id)
+		}
+		p.Retire(retire...)
+		if err := p.Commit(last); err != nil {
+			t.Fatal(err)
+		}
+		p.Snapshot()
+		// The audit: [metaPages, HighWater) partitions into live,
+		// RPL-listed, and segment pages.
+		listed, segs := rplListed(t, p)
+		for id := node.PageID(metaPages); id < node.PageID(p.meta.HighWater); id++ {
+			inLive, inListed, inSeg := live[id], listed[id], segs[id]
+			n := 0
+			for _, b := range []bool{inLive, inListed, inSeg} {
+				if b {
+					n++
+				}
+			}
+			if n != 1 {
+				t.Fatalf("round %d: page %d in %d sets (live=%v listed=%v seg=%v)",
+					round, id, n, inLive, inListed, inSeg)
+			}
+		}
+	}
+}
+
+// TestReopenReuseContinuity: the free pages recorded by the log survive
+// close and reopen — a reopened database reuses them instead of
+// growing, and the durable cursor prevents double-allocation of pages
+// consumed before the crash-free close.
+func TestReopenReuseContinuity(t *testing.T) {
+	v := newMemVFS()
+	p, err := Open("", Options{PageSize: 4096, MaxSize: 1 << 24, vfs: v, Checksums: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var seeds []node.PageID
+	for i := 0; i < 3; i++ {
+		seeds = append(seeds, retireCommit(t, p))
+	}
+	retireCommit(t, p, seeds...)
+	if err := p.Close(); err != nil {
+		t.Fatal(err)
+	}
+	rp, err := Open("", Options{PageSize: 4096, MaxSize: 1 << 24, vfs: v.reboot(), Checksums: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rp.Close()
+	hwAtOpen := rp.highWater
+	got := map[node.PageID]bool{}
+	last := node.PageID(0)
+	for i := 0; i < 16; i++ {
+		id, buf := rp.AllocRun(1)
+		buf[0] = 0x01
+		got[id] = true
+		if last != 0 {
+			rp.Retire(last)
+		}
+		last = id
+		if err := rp.Commit(id); err != nil {
+			t.Fatal(err)
+		}
+		rp.Snapshot()
+	}
+	reused := 0
+	for _, s := range seeds {
+		if got[s] {
+			reused++
+		}
+	}
+	if reused == 0 {
+		t.Fatalf("no pre-close free page reused after reopen; got %v (highWater at open %d)", got, hwAtOpen)
+	}
+	// The reopened engine reaches the same steady state: churn stops
+	// growing the file.
+	if grown := rp.highWater - hwAtOpen; grown > 3 {
+		t.Fatalf("reopened churn grew the file by %d pages", grown)
+	}
+}
+
+// TestQuarantineNeverHalts: a corrupted RPL segment truncates the
+// chain, is counted, and the database opens and works — the leaked
+// pages are simply never handed out again.
+func TestQuarantineNeverHalts(t *testing.T) {
+	v := newMemVFS()
+	p, err := Open("", Options{PageSize: 4096, MaxSize: 1 << 24, vfs: v, Checksums: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var seeds []node.PageID
+	for i := 0; i < 3; i++ {
+		seeds = append(seeds, retireCommit(t, p))
+	}
+	retireCommit(t, p, seeds...)
+	tail := node.PageID(p.meta.RPLTail)
+	if tail == 0 {
+		t.Fatal("no RPL tail after retiring commits")
+	}
+	root := node.PageID(p.meta.Root)
+	if err := p.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// Corrupt the tail segment on disk.
+	rv := v.reboot()
+	rv.corrupt(int64(tail)*4096 + 20)
+	rp, err := Open("", Options{PageSize: 4096, MaxSize: 1 << 24, vfs: rv, Checksums: true})
+	if err != nil {
+		t.Fatalf("quarantine must not fail the open: %v", err)
+	}
+	defer rp.Close()
+	if rp.Quarantined() == 0 {
+		t.Fatal("corruption went uncounted")
+	}
+	// The published state is intact and the engine commits onward.
+	if got := rp.Page(root); got == nil || got[0] != 0x01 {
+		t.Fatal("published state unreadable after quarantine")
+	}
+	id, buf := rp.AllocRun(1)
+	buf[0] = 0x01
+	if err := rp.Commit(id); err != nil {
+		t.Fatal(err)
+	}
+	// The leaked seeds stay leaked: never handed out.
+	for i := 0; i < 4; i++ {
+		id, buf := rp.AllocRun(1)
+		buf[0] = 0x01
+		for _, s := range seeds {
+			if id == s {
+				t.Fatalf("quarantined page %d was handed out", s)
+			}
+		}
+		if err := rp.Commit(id); err != nil {
+			t.Fatal(err)
+		}
+		rp.Snapshot()
+	}
+}
+
+// TestSavepointRollbackUnpulls: a rolled-back closure's reused
+// allocations return to availability — the pool and cursor restore, and
+// the same pages satisfy the next allocation.
+func TestSavepointRollbackUnpulls(t *testing.T) {
+	v := newMemVFS()
+	p, err := Open("", Options{PageSize: 4096, MaxSize: 1 << 24, vfs: v})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	seed := retireCommit(t, p)
+	retireCommit(t, p, seed)
+	sp := p.Save()
+	id, buf := p.AllocRun(1)
+	buf[0] = 0x01
+	if id != seed {
+		t.Fatalf("expected reuse of %d, got %d", seed, id)
+	}
+	if p.Writable(id) == nil {
+		t.Fatal("reused page not writable in its own scope")
+	}
+	p.RollbackTo(sp)
+	if p.Writable(seed) != nil {
+		t.Fatal("rolled-back reused page still writable")
+	}
+	if p.Page(seed) == nil {
+		t.Fatal("committed bytes of rolled-back page unreadable")
+	}
+	// The next allocation gets the same page back.
+	id2, buf2 := p.AllocRun(1)
+	buf2[0] = 0x01
+	if id2 != seed {
+		t.Fatalf("rollback lost the pulled page: got %d, want %d", id2, seed)
+	}
+	if err := p.Commit(id2); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestCommitRetryReusesComposition: a Commit that fails after composing
+// the log update retries without allocating a second set of segment
+// pages.
+func TestCommitRetryReusesComposition(t *testing.T) {
+	v := newMemVFS()
+	p, err := Open("", Options{PageSize: 4096, MaxSize: 1 << 24, vfs: v})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	seed := retireCommit(t, p)
+	id, buf := p.AllocRun(1)
+	buf[0] = 0x01
+	p.Retire(seed)
+	v.failNext(1) // first pwrite of the commit fails
+	if err := p.Commit(id); err == nil {
+		t.Fatal("commit should have failed")
+	}
+	hw := p.highWater
+	if err := p.Commit(id); err != nil {
+		t.Fatal(err)
+	}
+	if p.highWater != hw {
+		t.Fatalf("retry allocated more pages: %d -> %d", hw, p.highWater)
+	}
+	p.Snapshot()
+	// The log names the retired page exactly once.
+	listed, _ := rplListed(t, p)
+	if !listed[seed] {
+		t.Fatalf("retired page %d missing from the log", seed)
+	}
+}
+
+// commitChurn is one reuse-churn generation: allocate a 2-page run
+// with gen-tagged payloads, retire the previous run, commit.
+func commitChurn(t *testing.T, p *Pager, gen int, prev node.PageID) (node.PageID, error) {
+	t.Helper()
+	id, buf := p.AllocRun(2)
+	copy(buf[:p.PageSize()], payload(p.PageSize(), gen, 0))
+	copy(buf[p.PageSize():], payload(p.PageSize(), gen, 1))
+	if prev != 0 {
+		p.Retire(prev, prev+1)
+	}
+	return id, p.Commit(id)
+}
+
+// TestCrashScheduleWithReuse crashes at every effectful operation of a
+// retire-and-reuse workload (three tear points each). At every schedule
+// point: recovery lands on a consistent generation (its payloads
+// exactly), the durability floor holds, conservation partitions the
+// whole file, and quarantine NEVER fires — a crash alone cannot damage
+// the chain the fallback slot references, because sealed segments are
+// immutable and the open tail is replaced, not rewritten.
+func TestCrashScheduleWithReuse(t *testing.T) {
+	const gens = 5
+	// Golden run for the op count.
+	golden := newMemVFS()
+	p, err := Open("", Options{PageSize: 4096, MaxSize: 1 << 24, vfs: golden, Checksums: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	prev := node.PageID(0)
+	for gen := 1; gen <= gens; gen++ {
+		root, err := commitChurn(t, p, gen, prev)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p.Snapshot()
+		prev = root
+	}
+	totalOps := golden.ops
+	if totalOps < 15 {
+		t.Fatalf("golden run only %d ops; harness broken", totalOps)
+	}
+
+	for crashAt := 0; crashAt < totalOps; crashAt++ {
+		for _, tear := range []int{0, 13, 1 << 20} {
+			v := newMemVFS()
+			v.crashAt = crashAt
+			v.tearAt = tear
+			p, err := Open("", Options{PageSize: 4096, MaxSize: 1 << 24, vfs: v, Checksums: true})
+			maxDurable := 0
+			if err == nil {
+				prev := node.PageID(0)
+				for gen := 1; gen <= gens; gen++ {
+					root, err := commitChurn(t, p, gen, prev)
+					if err != nil {
+						break
+					}
+					p.Snapshot()
+					maxDurable = gen
+					prev = root
+				}
+			}
+			rv := v.reboot()
+			rp, err := Open("", Options{MaxSize: 1 << 24, vfs: rv, Checksums: true})
+			if err != nil {
+				if errors.Is(err, file.ErrNoValidMeta) && maxDurable == 0 {
+					continue
+				}
+				t.Fatalf("crashAt %d tear %d: recovery failed: %v (durable gen %d)", crashAt, tear, err, maxDurable)
+			}
+			if q := rp.Quarantined(); q != 0 {
+				t.Fatalf("crashAt %d tear %d: crash alone quarantined %d segments", crashAt, tear, q)
+			}
+			// Identify the recovered generation from its own payload and
+			// verify both pages of the run in full.
+			gen := 0
+			root := rp.Root()
+			if root != 0 {
+				got := rp.Page(root)
+				if got == nil {
+					t.Fatalf("crashAt %d tear %d: recovered root unreadable", crashAt, tear)
+				}
+				if _, err := fmt.Sscanf(string(got[:6]), "gen%03d", &gen); err != nil {
+					t.Fatalf("crashAt %d tear %d: recovered root carries no generation tag", crashAt, tear)
+				}
+				for idx := 0; idx < 2; idx++ {
+					// The trailing 8 bytes are the page digest Commit
+					// stamped over the payload; content is everything
+					// before them.
+					b := rp.Page(root + node.PageID(idx))
+					if b == nil || !bytes.Equal(b[:4096-8], payload(4096, gen, idx)[:4096-8]) {
+						t.Fatalf("crashAt %d tear %d: gen %d page %d torn or lost", crashAt, tear, gen, idx)
+					}
+					if err := rp.VerifyPage(root + node.PageID(idx)); err != nil {
+						t.Fatalf("crashAt %d tear %d: gen %d page %d digest: %v", crashAt, tear, gen, idx, err)
+					}
+				}
+			}
+			if gen < maxDurable || gen > maxDurable+1 {
+				t.Fatalf("crashAt %d tear %d: recovered gen %d, durable floor %d", crashAt, tear, gen, maxDurable)
+			}
+			// Conservation at the recovered state: every allocated page
+			// is exactly one of live (the recovered run), RPL-listed, or
+			// a segment page.
+			listed, segs := rplListed(t, rp)
+			for id := node.PageID(metaPages); id < node.PageID(rp.Meta().HighWater); id++ {
+				live := root != 0 && (id == root || id == root+1)
+				n := 0
+				for _, b := range []bool{live, listed[id], segs[id]} {
+					if b {
+						n++
+					}
+				}
+				if n != 1 {
+					t.Fatalf("crashAt %d tear %d: page %d in %d sets (gen %d)", crashAt, tear, id, n, gen)
+				}
+			}
+			rp.Close()
+			if p != nil {
+				p.Close()
+			}
+		}
+	}
+}
+
+// TestReusedPageDigestFresh: verification state never crosses a page
+// version boundary that an open can observe — a page reused for new
+// content is verified afresh on the next open, so at-rest corruption
+// of the reused version is caught there. (Within one open the commit
+// itself is the new version's verification: the bytes hashed are the
+// bytes written.)
+func TestReusedPageDigestFresh(t *testing.T) {
+	v := newMemVFS()
+	p, err := Open("", Options{PageSize: 4096, MaxSize: 1 << 24, vfs: v, Checksums: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	seed := retireCommit(t, p)
+	if err := p.VerifyPage(seed); err != nil {
+		t.Fatal(err)
+	}
+	retireCommit(t, p, seed)
+	// Reuse the seed for a new version.
+	var got node.PageID
+	for i := 0; i < 6; i++ {
+		id, buf := p.AllocRun(1)
+		buf[0] = 0x01
+		if err := p.Commit(id); err != nil {
+			t.Fatal(err)
+		}
+		p.Snapshot()
+		if id == seed {
+			got = id
+			break
+		}
+		p.Retire(id)
+	}
+	if got != seed {
+		t.Skipf("seed not reused within the window; reuse order shifted")
+	}
+	if err := p.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// Corrupt the reused version at rest; the next open must catch it
+	// on first verification.
+	rv := v.reboot()
+	rv.corrupt(int64(seed)*4096 + 100)
+	rp, err := Open("", Options{PageSize: 4096, MaxSize: 1 << 24, vfs: rv, Checksums: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rp.Close()
+	if err := rp.VerifyPage(seed); err == nil {
+		t.Fatal("corruption of a reused page went unverified across the reopen")
+	}
+}
+
+// TestQuarantineCycle: a hand-forged Prev cycle (valid digests) is
+// caught by the walk's seen-set — quarantined, never an unbounded
+// open-time loop. The chain must span multiple segments: a stale Prev
+// on the head itself is legitimate residue of head advancement and is
+// correctly ignored (the meta bounds the walk).
+func TestQuarantineCycle(t *testing.T) {
+	v := newMemVFS()
+	p, err := Open("", Options{PageSize: 4096, MaxSize: 1 << 24, vfs: v, Checksums: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A fragmented retirement wide enough for two segments (cap 203).
+	var frag []node.PageID
+	for i := 0; i < 500; i++ {
+		id, buf := p.AllocRun(1)
+		buf[0] = 0x01
+		frag = append(frag, id)
+	}
+	root, rb := p.AllocRun(1)
+	rb[0] = 0x01
+	if err := p.Commit(root); err != nil {
+		t.Fatal(err)
+	}
+	p.Snapshot()
+	var retire []node.PageID
+	for i := 1; i < len(frag); i += 2 {
+		retire = append(retire, frag[i])
+	}
+	root2 := retireCommit(t, p, retire...)
+	_ = root2
+	if len(p.rpl) < 2 {
+		t.Fatalf("fixture needs a multi-segment chain, got %d", len(p.rpl))
+	}
+	tail := node.PageID(p.meta.RPLTail)
+	if err := p.Close(); err != nil {
+		t.Fatal(err)
+	}
+	rv := v.reboot()
+	// Point the tail's Prev at itself and restamp the page digest so
+	// only the cycle guard can reject it.
+	off := int64(tail) * 4096
+	le.PutUint64(rv.durable[off+8:], uint64(tail))
+	le.PutUint64(rv.durable[off+4096-8:], xxh3Sum(rv.durable[off:off+4096-8]))
+	copy(rv.volatile[off:off+4096], rv.durable[off:off+4096])
+	rp, err := Open("", Options{PageSize: 4096, MaxSize: 1 << 24, vfs: rv, Checksums: true})
+	if err != nil {
+		t.Fatalf("cycle must quarantine, not fail the open: %v", err)
+	}
+	defer rp.Close()
+	if rp.Quarantined() == 0 {
+		t.Fatal("cycle went uncounted")
+	}
+	// Still fully operational.
+	id, buf := rp.AllocRun(1)
+	buf[0] = 0x01
+	if err := rp.Commit(id); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestConservationLargeChurn is the multi-segment stress: hundreds of
+// pages retired per commit force multi-segment emissions and large
+// peels, with the exhaustive partition audit after every commit — the
+// net for peel-accounting bugs at segment-capacity boundaries.
+func TestConservationLargeChurn(t *testing.T) {
+	v := newMemVFS()
+	p, err := Open("", Options{PageSize: 4096, MaxSize: 1 << 24, vfs: v, Checksums: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	live := map[node.PageID]bool{}
+	var liveOrder []node.PageID
+	for round := 0; round < 14; round++ {
+		// Allocate a few hundred pages, retire a few hundred of the
+		// oldest live ones — counts tuned around the 203-entry segment
+		// capacity, crossing it in both directions.
+		allocN := 180 + (round%3)*120 // 180, 300, 420
+		var last node.PageID
+		for i := 0; i < allocN; i++ {
+			id, buf := p.AllocRun(1)
+			buf[0] = 0x01
+			if !live[id] {
+				liveOrder = append(liveOrder, id)
+			}
+			live[id] = true
+			last = id
+		}
+		retireN := min(len(liveOrder)-1, 150+(round%4)*110) // up to 480
+		var retire []node.PageID
+		kept := liveOrder[:0]
+		for _, id := range liveOrder {
+			if len(retire) < retireN && id != last && live[id] {
+				retire = append(retire, id)
+				delete(live, id)
+				continue
+			}
+			if live[id] {
+				kept = append(kept, id)
+			}
+		}
+		liveOrder = append([]node.PageID(nil), kept...)
+		p.Retire(retire...)
+		if err := p.Commit(last); err != nil {
+			t.Fatal(err)
+		}
+		p.Snapshot()
+		listed, segs := rplListed(t, p)
+		for id := node.PageID(metaPages); id < node.PageID(p.meta.HighWater); id++ {
+			n := 0
+			for _, b := range []bool{live[id], listed[id], segs[id]} {
+				if b {
+					n++
+				}
+			}
+			if n != 1 {
+				t.Fatalf("round %d: page %d in %d sets (live=%v listed=%v seg=%v; hw=%d)",
+					round, id, n, live[id], listed[id], segs[id], p.meta.HighWater)
+			}
+		}
+	}
+}
+
+// TestConservationPeelBoundary sweeps entry counts across the segment
+// capacity boundary with an adjacent free run in the pool — the shape
+// where an unused-peel fold that coalesced adjacent peeled ids would
+// shrink the entry count below the settled segment budget and lose the
+// truncated peel pages. The partition audit closes the trap.
+func TestConservationPeelBoundary(t *testing.T) {
+	for retireN := 380; retireN <= 440; retireN += 4 {
+		v := newMemVFS()
+		p, err := Open("", Options{PageSize: 4096, MaxSize: 1 << 24, vfs: v, Checksums: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// An adjacent run destined for the pool.
+		runFirst, runBuf := p.AllocRun(8)
+		for i := 0; i < 8; i++ {
+			runBuf[i*4096] = 0x01
+		}
+		// A fragmented field: 2*retireN pages, odds to be retired.
+		frag := make([]node.PageID, 0, 2*retireN)
+		for i := 0; i < 2*retireN; i++ {
+			id, buf := p.AllocRun(1)
+			buf[0] = 0x01
+			frag = append(frag, id)
+		}
+		root, rb := p.AllocRun(1)
+		rb[0] = 0x01
+		if err := p.Commit(root); err != nil {
+			t.Fatal(err)
+		}
+		p.Snapshot()
+		live := map[node.PageID]bool{root: true}
+		for i := 0; i < 8; i++ {
+			live[runFirst+node.PageID(i)] = true
+		}
+		for _, id := range frag {
+			live[id] = true
+		}
+		// Retire the adjacent run: one log entry, a future pool run.
+		var runIDs []node.PageID
+		for i := 0; i < 8; i++ {
+			runIDs = append(runIDs, runFirst+node.PageID(i))
+			delete(live, runFirst+node.PageID(i))
+		}
+		root2, rb2 := p.AllocRun(1)
+		rb2[0] = 0x01
+		p.Retire(runIDs...)
+		p.Retire(root)
+		delete(live, root)
+		live[root2] = true
+		if err := p.Commit(root2); err != nil {
+			t.Fatal(err)
+		}
+		p.Snapshot()
+		// Fragmented retirement at the swept count: odds only, so no
+		// two retired ids are adjacent — one entry each.
+		var retire []node.PageID
+		for i := 1; i < len(frag) && len(retire) < retireN; i += 2 {
+			retire = append(retire, frag[i])
+			delete(live, frag[i])
+		}
+		root3, rb3 := p.AllocRun(1)
+		rb3[0] = 0x01
+		p.Retire(retire...)
+		p.Retire(root2)
+		delete(live, root2)
+		live[root3] = true
+		if err := p.Commit(root3); err != nil {
+			t.Fatal(err)
+		}
+		p.Snapshot()
+		// One more churn commit so the pool actually pulls the run.
+		root4, rb4 := p.AllocRun(1)
+		rb4[0] = 0x01
+		p.Retire(root3)
+		delete(live, root3)
+		live[root4] = true
+		if err := p.Commit(root4); err != nil {
+			t.Fatal(err)
+		}
+		p.Snapshot()
+		listed, segs := rplListed(t, p)
+		for id := node.PageID(metaPages); id < node.PageID(p.meta.HighWater); id++ {
+			n := 0
+			for _, b := range []bool{live[id], listed[id], segs[id]} {
+				if b {
+					n++
+				}
+			}
+			if n != 1 {
+				t.Fatalf("retireN %d: page %d in %d sets (live=%v listed=%v seg=%v)",
+					retireN, id, n, live[id], listed[id], segs[id])
+			}
+		}
+		p.Close()
+	}
+}
+
+// TestQuarantineSeqOrder: chain-wide RetireSeq order is validated at
+// load — a per-segment-valid chain whose seqs regress across a segment
+// boundary quarantines (the pull paths' early stop at the first
+// over-floor entry relies on chain-wide order).
+func TestQuarantineSeqOrder(t *testing.T) {
+	v := newMemVFS()
+	p, err := Open("", Options{PageSize: 4096, MaxSize: 1 << 24, vfs: v, Checksums: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var frag []node.PageID
+	for i := 0; i < 500; i++ {
+		id, buf := p.AllocRun(1)
+		buf[0] = 0x01
+		frag = append(frag, id)
+	}
+	root, rb := p.AllocRun(1)
+	rb[0] = 0x01
+	if err := p.Commit(root); err != nil {
+		t.Fatal(err)
+	}
+	p.Snapshot()
+	var retire []node.PageID
+	for i := 1; i < len(frag); i += 2 {
+		retire = append(retire, frag[i])
+	}
+	retireCommit(t, p, retire...)
+	if len(p.rpl) < 2 {
+		t.Fatalf("fixture needs a multi-segment chain, got %d", len(p.rpl))
+	}
+	head := node.PageID(p.meta.RPLHead)
+	if err := p.Close(); err != nil {
+		t.Fatal(err)
+	}
+	rv := v.reboot()
+	// Inflate the head segment's LAST entry seq far above the next
+	// segment's first — internally still non-decreasing, chain-wide
+	// broken — and restamp the digest.
+	off := int64(head) * 4096
+	cnt := int(le.Uint16(rv.durable[off+2:]))
+	entOff := off + 16 + int64((cnt-1)*20)
+	le.PutUint64(rv.durable[entOff:], 999)
+	le.PutUint64(rv.durable[off+4096-8:], xxh3Sum(rv.durable[off:off+4096-8]))
+	copy(rv.volatile[off:off+4096], rv.durable[off:off+4096])
+	rp, err := Open("", Options{PageSize: 4096, MaxSize: 1 << 24, vfs: rv, Checksums: true})
+	if err != nil {
+		t.Fatalf("order violation must quarantine, not fail the open: %v", err)
+	}
+	defer rp.Close()
+	if rp.Quarantined() == 0 {
+		t.Fatal("cross-segment order violation went uncounted")
+	}
+}

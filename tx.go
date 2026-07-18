@@ -314,6 +314,35 @@ func (tx *Tx) CreateTree(name string, cfg TreeConfig) (*Tree, error) {
 	return h, nil
 }
 
+// DropTree removes the named tree in this transaction: its registry
+// entry is deleted and every page it reaches — interior, leaves, key
+// and value extents — is retired in the same commit, by structural
+// walk rather than per-key deletion. Open handles on the tree become
+// invalid; the drop commits with the batch or rolls back with the
+// closure.
+func (tx *Tx) DropTree(name string) error {
+	if tx.w == nil {
+		return ErrReadOnly
+	}
+	h, err := tx.Tree(name)
+	if err != nil {
+		return err
+	}
+	if err := h.t.Drop(); err != nil {
+		return tx.poison(err)
+	}
+	if _, err := tx.reg.Delete([]byte(name)); err != nil {
+		return tx.poison(err)
+	}
+	// The handle is dead: retained pointers panic deterministically
+	// instead of resurrecting the tree through a stale root.
+	tx.freeT = append(tx.freeT, h.t)
+	h.t, h.tx = nil, nil
+	tx.freeH = append(tx.freeH, h)
+	delete(tx.open, name)
+	return nil
+}
+
 // Get returns the value under key, borrowed: valid until the
 // transaction's closure returns. ok is false when absent.
 func (t *Tree) Get(key []byte) (val []byte, ok bool, err error) {

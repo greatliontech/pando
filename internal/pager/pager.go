@@ -10,11 +10,13 @@
 // the high-water mark. One VMA per database; a page's address is base
 // plus id times page size, no indirection.
 //
-// Allocation is a high-water mark handing out contiguous page ranges
-// (bulk builders and parallel apply both need runs, so single-page
-// allocation is just a run of one). Free-page reuse arrives with epochs
-// and the retired-page log; until then the file is append-allocated and
-// every committed state stays intact by construction.
+// Allocation hands out contiguous page ranges (bulk builders and
+// parallel apply both need runs, so single-page allocation is just a
+// run of one), reusing retired pages first: the free pool pulls
+// eligible runs from the retired-page log, gated by the reclaim floor
+// — min(anchor, oldest pinned snapshot) — so no page still reachable
+// from a pinned or recoverable state is ever rewritten. High-water
+// allocation covers the rest.
 //
 // Commit ordering is the whole durability story: grow the file to cover
 // the allocation frontier first (space failures surface before any byte
@@ -29,6 +31,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"sort"
 
 	"github.com/zeebo/xxh3"
 
@@ -80,14 +83,37 @@ type Pager struct {
 	checksums bool
 
 	highWater node.PageID // first unallocated page id
-	frozen    node.PageID // savepoint frontier: batch pages below it shadow, not mutate
+	frozen    node.PageID // savepoint frontier for fresh pages: below it shadows, not mutates
 	dirty     map[node.PageID][]byte
 	slab      [][]byte                 // dirty buffers of the open batch
 	runs      map[node.PageID][]byte   // whole-run buffers by first id (batch-local Run lookup)
 	exempt    map[node.PageID]struct{} // overflow followers: no trailing page digest
 	extHeads  []node.PageID            // overflow heads of the open batch
-	retired   []node.PageID            // pages the batch unreferenced (future retired-page log)
+	retired   []node.PageID            // pages the batch unreferenced (feeds the retired-page log)
 	pool      [][]byte                 // recycled single-page buffers (contents undefined)
+
+	// batchAllocs records every allocation of the open batch in order —
+	// the only allocation record valid under reuse, where allocated ids
+	// are no longer one contiguous range above a watermark. Savepoint
+	// rollback walks its suffix. sinceReused holds the reused page ids
+	// allocated since the last savepoint: the frozen watermark cannot
+	// answer Writable for them (their ids sit below it).
+	batchAllocs []batchAlloc
+	sinceReused map[node.PageID]struct{}
+
+	// The retired-page log: the durable chain head-first in memory, the
+	// durable consumed prefix of its head segment, the batch-local
+	// consumption overlay cursor, the batch-local free pool of pulled
+	// runs, the memoized commit composition (Commit retry must not
+	// re-allocate segments), and the quarantine count of this open.
+	rpl         []rplSeg
+	headSkip    int
+	cursorSeg   int
+	cursorEnt   int
+	freePool    []freeRun
+	pendingRPL  *rplUpdate
+	quarantined uint64
+	reusedPages uint64
 
 	pageVerified verifiedSet // trailing page digests checked this open
 	runVerified  verifiedSet // extent run digests checked this open, by head id
@@ -105,6 +131,10 @@ type Pager struct {
 	// to meta.Seq while every commit syncs; the anchored sync mode makes
 	// it lag.
 	anchor uint64
+
+	// lastSlot is the meta slot (0 or 1) holding the newest durable
+	// state; the next slot write targets the other one.
+	lastSlot int
 }
 
 // poisonRecycled, set by the test harness, fills pool-hit buffers with
@@ -137,14 +167,15 @@ func Open(path string, opt Options) (*Pager, error) {
 		return nil, err
 	}
 	p := &Pager{
-		f:         v,
-		pageSize:  opt.PageSize,
-		maxSize:   opt.MaxSize,
-		fileSize:  size,
-		checksums: opt.Checksums,
-		dirty:     map[node.PageID][]byte{},
-		runs:      map[node.PageID][]byte{},
-		exempt:    map[node.PageID]struct{}{},
+		f:           v,
+		pageSize:    opt.PageSize,
+		maxSize:     opt.MaxSize,
+		fileSize:    size,
+		checksums:   opt.Checksums,
+		dirty:       map[node.PageID][]byte{},
+		runs:        map[node.PageID][]byte{},
+		exempt:      map[node.PageID]struct{}{},
+		sinceReused: map[node.PageID]struct{}{},
 	}
 	if size == 0 {
 		if err := p.initFresh(); err != nil {
@@ -160,6 +191,8 @@ func Open(path string, opt Options) (*Pager, error) {
 	// The recovered (or freshly initialized) meta is durable by
 	// construction: it is the anchor until a commit advances it.
 	p.anchor = p.meta.Seq
+	// The retired-page log loads through the mapping, so only now.
+	p.loadRPL()
 	return p, nil
 }
 
@@ -192,6 +225,9 @@ func (p *Pager) initFresh() error {
 		return err
 	}
 	p.meta = m
+	// Both slots hold seq 0; recovery selects slot 0 on the tie, so the
+	// first commit targets slot 1 — the same answer a reopen derives.
+	p.lastSlot = 0
 	p.fileSize = int64(metaPages) * int64(p.pageSize)
 	p.highWater = node.PageID(m.HighWater)
 	return nil
@@ -246,7 +282,7 @@ func (p *Pager) recover() error {
 			clear(b)
 		}
 	}
-	m, err := file.Recover(a, b)
+	m, slot, err := file.Recover(a, b)
 	if err != nil {
 		// No slot verifies under the current version. If a slot
 		// CLASSIFIES as another version (magic + version fields alone —
@@ -278,6 +314,7 @@ func (p *Pager) recover() error {
 		p.pageSize = int(m.PageSize)
 	}
 	p.meta = m
+	p.lastSlot = slot
 	p.highWater = node.PageID(m.HighWater)
 	p.checksums = m.Flags&file.FlagChecksums != 0
 	return nil
@@ -348,11 +385,13 @@ func (p *Pager) RunVerified(head node.PageID) bool { return p.runVerified.has(he
 func (p *Pager) MarkRunVerified(head node.PageID) { p.runVerified.set(head) }
 
 // Page returns page id's bytes. Committed pages are borrowed slices of
-// the mapping, valid until the pager closes (reclamation tightens this
-// to snapshot lifetimes); pages allocated in the open write batch return
-// their slab buffers, so the writer reads its own uncommitted pages.
-// Out-of-range ids — beyond the allocation frontier, or the meta head —
-// return nil: corrupt references yield an error path, never a fault.
+// the mapping, valid while the state referencing them stays pinned or
+// current — a page retired below the reclaim floor may be rewritten,
+// so readers hold a pinned Snap for as long as they dereference.
+// Pages allocated in the open write batch return their slab buffers,
+// so the writer reads its own uncommitted pages. Out-of-range ids —
+// beyond the allocation frontier, or the meta head — return nil:
+// corrupt references yield an error path, never a fault.
 func (p *Pager) Page(id node.PageID) []byte {
 	if b, ok := p.dirty[id]; ok {
 		return b
@@ -367,11 +406,51 @@ func (p *Pager) Page(id node.PageID) []byte {
 	return p.m[off : off+int64(p.pageSize)]
 }
 
+// batchAlloc is one allocation of the open batch: a run of n pages at
+// first, either fresh (high-water) or reused (pulled from the
+// retired-page log through the free pool).
+type batchAlloc struct {
+	first  node.PageID
+	n      int
+	reused bool
+}
+
 // AllocRun allocates n physically consecutive pages and returns the
 // first id with one contiguous writable buffer for the whole run. The
 // buffer is slab memory until commit; the mapping serves it afterwards.
+// Reuse comes first: the free pool (pulling eligible retired runs from
+// the log on demand) satisfies the run when it can, high-water
+// allocation otherwise.
 func (p *Pager) AllocRun(n int) (node.PageID, []byte) {
+	p.pullFree(n)
+	if id, ok := p.poolTake(n); ok {
+		buf := p.register(id, n, true)
+		for i := 0; i < n; i++ {
+			p.sinceReused[id+node.PageID(i)] = struct{}{}
+		}
+		p.reusedPages += uint64(n)
+		return id, buf
+	}
+	return p.allocFresh(n)
+}
+
+// ReusedPages counts pages served from the retired-page log across
+// this open (an over-approximation of durable reuse: rolled-back
+// batches count too).
+func (p *Pager) ReusedPages() uint64 { return p.reusedPages }
+
+// allocFresh allocates n consecutive pages at the high-water mark,
+// never touching the free pool. The retired-page log's own segments
+// allocate here: no fixed point between the log and its storage.
+func (p *Pager) allocFresh(n int) (node.PageID, []byte) {
 	id := p.highWater
+	p.highWater += node.PageID(n)
+	return id, p.register(id, n, false)
+}
+
+// register enters an allocated run into the batch state and hands back
+// its buffer.
+func (p *Pager) register(id node.PageID, n int, reused bool) []byte {
 	var buf []byte
 	if n == 1 && len(p.pool) > 0 {
 		// Recycled buffer, contents undefined — every page initializer
@@ -391,15 +470,16 @@ func (p *Pager) AllocRun(n int) (node.PageID, []byte) {
 	for i := 0; i < n; i++ {
 		p.dirty[id+node.PageID(i)] = buf[i*p.pageSize : (i+1)*p.pageSize]
 		// A reallocated id is a new page version: its verified state
-		// must not carry over (append-only today; load-bearing once
-		// reclamation reuses ids).
+		// must not carry over. Commit re-marks every batch page it
+		// writes (bytes hashed are bytes written), so these clears are
+		// defense in depth for abort paths, not the primary guard.
 		p.pageVerified.clear(id + node.PageID(i))
 		p.runVerified.clear(id + node.PageID(i))
 	}
 	p.slab = append(p.slab, buf)
 	p.runs[id] = buf
-	p.highWater += node.PageID(n)
-	return id, buf
+	p.batchAllocs = append(p.batchAllocs, batchAlloc{first: id, n: n, reused: reused})
+	return buf
 }
 
 // AllocPage allocates one page: a run of one.
@@ -453,18 +533,25 @@ func (p *Pager) Run(first node.PageID, n int) []byte {
 // place: allocated in the open batch after the last savepoint.
 // Committed pages and savepoint-frozen pages return nil — they are
 // shadowed instead, which is what makes savepoint rollback purely
-// structural (drop pages above the frontier; nothing below it changed).
+// structural (drop the allocations after the savepoint; nothing before
+// it changed). Fresh pages answer through the frozen watermark; reused
+// pages sit below it, so their eligibility rides sinceReused.
 func (p *Pager) Writable(id node.PageID) []byte {
-	if id < p.frozen {
+	b, ok := p.dirty[id]
+	if !ok {
 		return nil
 	}
-	return p.dirty[id]
+	if id >= p.frozen {
+		return b
+	}
+	if _, ok := p.sinceReused[id]; ok {
+		return b
+	}
+	return nil
 }
 
-// Retire hands over pages the new state no longer references. Until the
-// retired-page log lands with reclamation this is an accumulator: the
-// file is append-allocated and nothing is reused, so every committed
-// state stays intact by construction.
+// Retire hands over pages the new state no longer references; the
+// commit lists them in the retired-page log under its seq.
 func (p *Pager) Retire(ids ...node.PageID) {
 	p.retired = append(p.retired, ids...)
 }
@@ -473,41 +560,65 @@ func (p *Pager) Retire(ids ...node.PageID) {
 // later, the reclamation feed).
 func (p *Pager) Retired() []node.PageID { return p.retired }
 
-// Savepoint marks a rollback point inside the open batch.
+// Savepoint marks a rollback point inside the open batch. Savepoints
+// are LIFO: RollbackTo restores the most recent unrolled savepoint.
 type Savepoint struct {
-	hw      node.PageID
-	slabLen int
-	retLen  int
-	extLen  int
-	frozen  node.PageID
+	hw       node.PageID
+	slabLen  int
+	retLen   int
+	extLen   int
+	allocLen int
+	curSeg   int
+	curEnt   int
+	pool     []freeRun
+	frozen   node.PageID
 }
 
 // Save opens a savepoint: pages allocated before it freeze (mutating
-// them now shadows), so rolling back is dropping every page allocated
-// after it.
+// them now shadows), so rolling back is dropping every allocation after
+// it. The free pool and the log-consumption cursor are captured by
+// value: a rollback un-pulls what the rolled-back work pulled.
 func (p *Pager) Save() Savepoint {
-	sp := Savepoint{hw: p.highWater, slabLen: len(p.slab), retLen: len(p.retired), extLen: len(p.extHeads), frozen: p.frozen}
+	sp := Savepoint{
+		hw: p.highWater, slabLen: len(p.slab), retLen: len(p.retired),
+		extLen: len(p.extHeads), allocLen: len(p.batchAllocs),
+		curSeg: p.cursorSeg, curEnt: p.cursorEnt,
+		pool:   append([]freeRun(nil), p.freePool...),
+		frozen: p.frozen,
+	}
 	p.frozen = p.highWater
+	clear(p.sinceReused)
 	return sp
 }
 
 // RollbackTo discards everything allocated after sp: dirty pages, runs,
-// digest exemptions, and retire records. State below the savepoint is
-// untouched — the freeze guaranteed no in-place mutation crossed it.
+// digest exemptions, retire records, and log pulls. State before the
+// savepoint is untouched — the freeze guaranteed no in-place mutation
+// crossed it. Reused pages return to availability through the restored
+// pool and cursor, not through explicit returns: every run they came
+// from was either in the pool at Save time or is un-pulled by the
+// cursor restore.
 func (p *Pager) RollbackTo(sp Savepoint) {
-	for id := sp.hw; id < p.highWater; id++ {
-		delete(p.dirty, id)
-		delete(p.exempt, id)
-		delete(p.runs, id)
+	for _, a := range p.batchAllocs[sp.allocLen:] {
+		for i := 0; i < a.n; i++ {
+			id := a.first + node.PageID(i)
+			delete(p.dirty, id)
+			delete(p.exempt, id)
+			delete(p.sinceReused, id)
+		}
+		delete(p.runs, a.first)
 	}
 	for _, b := range p.slab[sp.slabLen:] {
 		if len(b) == p.pageSize {
 			p.pool = append(p.pool, b)
 		}
 	}
+	p.batchAllocs = p.batchAllocs[:sp.allocLen]
 	p.slab = p.slab[:sp.slabLen]
 	p.retired = p.retired[:sp.retLen]
 	p.extHeads = p.extHeads[:sp.extLen]
+	p.cursorSeg, p.cursorEnt = sp.curSeg, sp.curEnt
+	p.freePool = sp.pool
 	p.highWater = sp.hw
 	p.frozen = sp.frozen
 }
@@ -540,6 +651,14 @@ func (p *Pager) Shadow(id node.PageID) (node.PageID, []byte, error) {
 // are pager-owned again after Commit or Abort returns: the mapping
 // serves committed pages, and reused buffers carry undefined contents.
 func (p *Pager) Commit(root node.PageID) error {
+	if p.pendingRPL == nil {
+		// Composed once per batch, before the grow (segments raise the
+		// frontier) and memoized: a retried Commit must reuse the same
+		// segments, not allocate another set. The memo assumes retry
+		// without further mutation — the caller's contract.
+		u := p.composeRPL(p.meta.Seq + 1)
+		p.pendingRPL = &u
+	}
 	need := int64(p.highWater) * int64(p.pageSize)
 	if need > p.maxSize {
 		return fmt.Errorf("pager: allocation frontier %d exceeds MaxSize %d", need, p.maxSize)
@@ -552,7 +671,16 @@ func (p *Pager) Commit(root node.PageID) error {
 		}
 		p.fileSize = need
 	}
-	for id, b := range p.dirty {
+	// Ordered writeback: deterministic I/O schedules make crash-sweep
+	// failures replayable (map iteration order would vary the torn page
+	// per schedule index run to run).
+	ids := make([]node.PageID, 0, len(p.dirty))
+	for id := range p.dirty {
+		ids = append(ids, id)
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	for _, id := range ids {
+		b := p.dirty[id]
 		if p.checksums {
 			if _, follower := p.exempt[id]; !follower {
 				// The trailing 8 bytes are the page digest over
@@ -575,20 +703,31 @@ func (p *Pager) Commit(root node.PageID) error {
 	m.Seq++
 	m.HighWater = uint64(p.highWater)
 	m.Root = uint64(root)
+	u := p.pendingRPL
+	m.RPLHead = u.head
+	m.RPLTail = u.tail
+	m.RPLHeadSkip = u.headSkip
 	buf := make([]byte, file.SlotSize)
 	file.EncodeMeta(buf, m)
-	slotOff := int64(m.Seq%metaPages) * int64(p.pageSize)
+	// Alternation is by last-written slot, never Seq parity: the target
+	// is the slot holding the older durable state, so a torn write can
+	// only damage that one. A retried Commit after a failed slot write
+	// re-targets the same (already sacrificed) slot — lastSlot advances
+	// only on success.
+	slotOff := int64(1-p.lastSlot) * int64(p.pageSize)
 	if err := p.f.Pwrite(buf, slotOff); err != nil {
 		return err
 	}
 	if err := p.f.Sync(); err != nil {
 		return err
 	}
+	p.lastSlot = 1 - p.lastSlot
 	p.meta = m
 	// Both barriers returned: this commit's meta is the anchor — the
 	// reclaim floor's durable term (the anchored sync mode will advance
 	// this only at checkpoints).
 	p.anchor = m.Seq
+	p.adoptRPL(*u)
 	if p.checksums {
 		// The batch's pages were hashed from the very buffers just
 		// written, and its extent runs were stamped at build: verified
@@ -620,13 +759,20 @@ func (p *Pager) recycle() {
 	p.extHeads = nil
 	p.retired = nil
 	p.slab = nil
+	p.batchAllocs = nil
+	clear(p.sinceReused)
+	p.pendingRPL = nil
 	p.frozen = p.highWater
 }
 
 // Abort discards the open batch: allocation rolls back to the committed
-// frontier and every slab buffer is dropped. Nothing durable changed.
+// frontier, every slab buffer is dropped, and the batch's log pulls are
+// un-pulled (the free pool empties, the cursor rewinds to the durable
+// one). Nothing durable changed.
 func (p *Pager) Abort() {
 	p.highWater = node.PageID(p.meta.HighWater)
+	p.freePool = nil
+	p.resetCursor()
 	p.recycle()
 }
 
