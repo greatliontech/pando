@@ -411,3 +411,62 @@ func BenchmarkBufferedScan(b *testing.B) {
 		})
 	}
 }
+
+// BenchmarkDeleteRange: purging one prefix (a tenth of the tree) via
+// the structural range delete versus the same purge as per-key
+// deletes. The range form's work is boundary + retired pages; the
+// per-key form descends once per key.
+func BenchmarkDeleteRange(b *testing.B) {
+	const n = 100000
+	build := func() (*memPager, *Tree) {
+		cfg := node.Config{PageSize: 4096, GroupTarget: 16}
+		m := newMemPager(cfg.PageSize)
+		tr := NewWriter(cfg, node.LeafSegregated{}, node.BranchSegregated{}, 0, m)
+		for i := 0; i < n; i++ {
+			if err := tr.Put([]byte(fmt.Sprintf("z%02d/%06d", i%10, i)), []byte("v")); err != nil {
+				b.Fatal(err)
+			}
+		}
+		return m, tr
+	}
+	b.Run("range", func(b *testing.B) {
+		for i := 0; i < b.N; i++ {
+			b.StopTimer()
+			_, tr := build()
+			b.StartTimer()
+			if err := tr.DeleteRange([]byte("z04/"), []byte("z05/")); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("perkey", func(b *testing.B) {
+		for i := 0; i < b.N; i++ {
+			b.StopTimer()
+			_, tr := build()
+			keys := make([][]byte, 0, n/10)
+			for j := 0; j < n; j++ {
+				if j%10 == 4 {
+					keys = append(keys, []byte(fmt.Sprintf("z%02d/%06d", 4, j)))
+				}
+			}
+			b.StartTimer()
+			for _, k := range keys {
+				if _, err := tr.Delete(k); err != nil {
+					b.Fatal(err)
+				}
+			}
+		}
+	})
+	// The small-window form: boundary work only.
+	b.Run("window64", func(b *testing.B) {
+		_, tr := build()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			lo := []byte(fmt.Sprintf("z%02d/%06d", i%10, (i*640)%n))
+			hi := append(append([]byte(nil), lo...), 0xFF)
+			if err := tr.DeleteRange(lo, hi); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+}
