@@ -113,6 +113,11 @@ type Tree struct {
 	reinjects int
 	structGen uint64
 
+	// splitEscalations counts leaf splits that had to raise the rebuild
+	// group cadence above the configured target (see splitLeaf) — a
+	// coverage witness for tests and a future stats-surface candidate.
+	splitEscalations uint64
+
 	dirty bool // root changed by this transaction
 }
 

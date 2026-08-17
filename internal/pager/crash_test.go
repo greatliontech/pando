@@ -35,13 +35,40 @@ type memVFS struct {
 	size     int64
 	hi       int64 // highest byte ever written; bounds Sync/reboot copies
 
-	ops      int // effectful operations performed
-	crashAt  int // crash before performing op #crashAt (-1 = never)
-	tearAt   int // byte offset within the crashing Pwrite that persists (volatile)
-	failOps  int // transient: fail this many effectful ops without crashing
-	crashed  bool
-	maxSize  int64
-	unsynced bool
+	ops       int // effectful operations performed
+	crashAt   int // crash before performing op #crashAt (-1 = never)
+	tearAt    int // byte offset within the crashing Pwrite that persists (volatile)
+	failOps   int // transient: fail this many effectful ops without crashing
+	crashed   bool
+	maxSize   int64
+	unsynced  bool
+	noWindows bool  // refuse WindowOpen: exercises the slab fallback
+	osPage    int64 // OSPageSize override (0 = 4096)
+	failClose int   // fail this many WindowClose calls (window stays open)
+
+	// Window witnesses. openWins counts open windows; syncedOpenWindows
+	// records a Sync that ran while one was open (a commit's data
+	// barrier must never — a mid-batch Checkpoint legitimately may, so
+	// tests assert per scenario). closed holds a snapshot of every
+	// range protected back; Sync compares the live bytes against it —
+	// Go slices trap nothing, so this is how memVFS notices a write
+	// into a window after its close (a SIGSEGV on the real vfs). The
+	// check runs only at barriers: asserting wroteAfterClose proves
+	// nothing unless a Sync ran after the suspect write.
+	openWins          int
+	syncedOpenWindows bool
+	closed            []closedWin
+	wroteAfterClose   bool
+	// openRanges records every open window by exact (off, length); a
+	// WindowClose that names a range not opened is a protection bug the
+	// real mprotect would silently misapply, so the model panics.
+	openRanges map[[2]int64]bool
+	failSize   bool // Size returns an error once
+}
+
+type closedWin struct {
+	off  int64
+	snap []byte
 }
 
 // failNext makes the next n effectful operations fail transiently —
@@ -110,6 +137,7 @@ func (v *memVFS) Pwrite(b []byte, off int64) error {
 	v.ops++
 	v.grow(off + int64(len(b)))
 	copy(v.volatile[off:], b)
+	v.forgetClosed(off, int64(len(b)))
 	v.unsynced = true
 	return nil
 }
@@ -118,12 +146,20 @@ func (v *memVFS) Sync() error {
 	if v.step() {
 		return errCrashed
 	}
+	if v.openWins > 0 {
+		v.syncedOpenWindows = true
+	}
+	v.checkClosed()
 	copy(v.durable[:v.hi], v.volatile[:v.hi])
 	v.unsynced = false
 	return nil
 }
 
 func (v *memVFS) Truncate(size int64) error {
+	if v.failOps > 0 {
+		v.failOps--
+		return errTransient
+	}
 	if v.step() {
 		return errCrashed
 	}
@@ -132,6 +168,7 @@ func (v *memVFS) Truncate(size int64) error {
 		for i := size; i < v.size; i++ {
 			v.volatile[i] = 0
 		}
+		v.forgetClosed(size, v.size-size)
 	}
 	v.size = size
 	return nil
@@ -149,7 +186,93 @@ func (v *memVFS) Map(maxSize int64) ([]byte, error) {
 
 func (v *memVFS) Unmap(m []byte) error { return nil }
 
-func (v *memVFS) Size() (int64, error) { return v.size, nil }
+// OSPageSize is 4096 in the model — the smallest real granularity, so
+// every pager page size is window-eligible; the alignment guard's own
+// test drives a larger value through memVFSBigPage.
+func (v *memVFS) OSPageSize() int64 {
+	if v.osPage != 0 {
+		return v.osPage
+	}
+	return 4096
+}
+
+// WindowOpen models the map-write window over the live volatile alias:
+// the mapping IS the page-cache view, so window writes land unsynced
+// exactly like real map writes — lost at a crash unless a Sync flushed
+// them. The fallocate is one effectful op that extends the size like
+// the real thing; a re-opened range drops its closed snapshot.
+func (v *memVFS) WindowOpen(m []byte, off, length int64) error {
+	if v.noWindows {
+		return errTransient
+	}
+	if v.step() {
+		return errCrashed
+	}
+	v.grow(off + length)
+	if off+length > v.size {
+		v.size = off + length
+	}
+	v.unsynced = true
+	v.openWins++
+	if v.openRanges == nil {
+		v.openRanges = map[[2]int64]bool{}
+	}
+	v.openRanges[[2]int64{off, length}] = true
+	v.forgetClosed(off, length)
+	return nil
+}
+
+// forgetClosed drops closed-window snapshots overlapping [off, off+n):
+// pwrite bypasses mapping protection (a reused page is legitimately
+// rewritten by a later batch's slab path), a re-opened window is
+// writable again, and a truncate-shrink zeroes the tail.
+func (v *memVFS) forgetClosed(off, n int64) {
+	for i := 0; i < len(v.closed); {
+		c := v.closed[i]
+		if c.off < off+n && off < c.off+int64(len(c.snap)) {
+			v.closed = append(v.closed[:i], v.closed[i+1:]...)
+			continue
+		}
+		i++
+	}
+}
+
+// WindowClose is protection-only in the real vfs; the model snapshots
+// the range so a later Sync can notice a write after close.
+func (v *memVFS) WindowClose(m []byte, off, length int64) error {
+	if v.failClose > 0 {
+		v.failClose--
+		return errTransient
+	}
+	if !v.openRanges[[2]int64{off, length}] {
+		panic(fmt.Sprintf("memVFS: WindowClose [%d,+%d) names no open window", off, length))
+	}
+	delete(v.openRanges, [2]int64{off, length})
+	v.openWins--
+	if v.crashed {
+		return errCrashed
+	}
+	v.closed = append(v.closed, closedWin{off: off, snap: append([]byte(nil), v.volatile[off:off+length]...)})
+	return nil
+}
+
+// checkClosed flags any closed window whose bytes changed since its
+// close — the protection violation the real mapping would fault on.
+func (v *memVFS) checkClosed() {
+	for _, c := range v.closed {
+		if !bytes.Equal(c.snap, v.volatile[c.off:c.off+int64(len(c.snap))]) {
+			v.wroteAfterClose = true
+		}
+	}
+}
+
+func (v *memVFS) Size() (int64, error) {
+	if v.failSize {
+		v.failSize = false
+		return 0, errTransient
+	}
+	return v.size, nil
+}
 
 func (v *memVFS) Close() error { return nil }
 

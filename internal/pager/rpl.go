@@ -441,7 +441,10 @@ func (p *Pager) composeRPL(seq uint64) rplUpdate {
 		if used < len(peeled) {
 			id = peeled[used]
 			used++
-			buf = p.register(id, 1, true)
+			// Commit-time segment storage: not a batch reuse for
+			// Writable's purposes and not counted in ReusedPages
+			// (which reports the batch's own allocations).
+			buf = p.register(id, 1, false, nil)
 		} else {
 			id, buf = p.allocFresh(1)
 		}

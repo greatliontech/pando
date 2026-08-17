@@ -327,3 +327,143 @@ func TestDSTReadersUnderChurn(t *testing.T) {
 		})
 	}
 }
+
+// TestDSTBulkLoadUnderCrash: repeated bulk loads (each replacing the
+// tree with generation g's contents, plus a "gen" marker put in the
+// same commit) under crash schedules. Recovery lands on a whole
+// generation — every key of gen g present with gen g's values, no key
+// of any other generation visible — never a torn build: an in-flight
+// load is unreferenced until its commit's root swap. Under the dst
+// build the window path is disabled, so this exercises the slab
+// fallback of the same builder; the window path's crash behavior
+// rides the pager's memVFS sweeps.
+func TestDSTBulkLoadUnderCrash(t *testing.T) {
+	const perGen = 3000
+	gen := func(g int64) ([]string, func(string) string) {
+		keys := make([]string, 0, perGen)
+		for i := 0; i < perGen; i++ {
+			keys = append(keys, fmt.Sprintf("g%03d/%06d", g, i))
+		}
+		return keys, func(k string) string { return fmt.Sprintf("v/%d/%s", g, k) }
+	}
+	// Vacuity witness: the schedules must reach committed generations,
+	// or the sweep proves nothing about torn builds.
+	var maxGen atomic.Int64
+	for _, seed := range dstSeeds {
+		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
+			simulation.Test(t, seed, func(t *testing.T) {
+				var committed atomic.Int64
+				simulation.Host("db", simulation.HostConfig{}, func() {
+					go func() {
+						db, err := pando.Open(dstPath, pando.Options{MaxSize: 1 << 26})
+						if err != nil {
+							return
+						}
+						if err := db.Update(func(tx *pando.Tx) error {
+							_, err := tx.CreateTree("t", pando.TreeConfig{})
+							return err
+						}); err != nil {
+							return
+						}
+						for g := int64(1); g <= 40; g++ {
+							keys, val := gen(g)
+							i := 0
+							var kb, vb []byte
+							src := func() ([]byte, []byte, bool, error) {
+								if i == len(keys) {
+									return nil, nil, false, nil
+								}
+								kb = append(kb[:0], keys[i]...)
+								vb = append(vb[:0], val(keys[i])...)
+								i++
+								return kb, vb, true, nil
+							}
+							if err := db.Update(func(tx *pando.Tx) error {
+								tr, err := tx.Tree("t")
+								if err != nil {
+									return err
+								}
+								if err := tr.Load(src); err != nil {
+									return err
+								}
+								return tr.Put([]byte("gen"), []byte(fmt.Sprintf("%d", g)))
+							}); err != nil {
+								return
+							}
+							committed.Store(g)
+						}
+					}()
+				})
+				time.Sleep(50 * time.Millisecond)
+				simulation.CrashHost("db")
+				simulation.Host("db", simulation.HostConfig{}, func() {
+					db, err := pando.Open(dstPath, pando.Options{MaxSize: 1 << 26})
+					if err != nil {
+						t.Fatalf("recovery failed: %v", err)
+					}
+					defer db.Close()
+					floor := committed.Load()
+					if err := db.View(func(tx *pando.Tx) error {
+						tr, err := tx.Tree("t")
+						if err != nil {
+							if errors.Is(err, pando.ErrTreeNotFound) && floor == 0 {
+								return nil
+							}
+							return err
+						}
+						v, ok, err := tr.Get([]byte("gen"))
+						if err != nil {
+							return err
+						}
+						var g int64
+						if ok {
+							if _, err := fmt.Sscanf(string(v), "%d", &g); err != nil {
+								return fmt.Errorf("gen marker corrupt: %q", v)
+							}
+						}
+						if g < floor {
+							return fmt.Errorf("recovered gen %d below the durability floor %d", g, floor)
+						}
+						if g > maxGen.Load() {
+							maxGen.Store(g)
+						}
+						// The tree holds exactly gen g's keys with gen g's
+						// values (plus the marker); a scan proves no other
+						// generation leaks.
+						keys, val := gen(g)
+						c := tr.Cursor()
+						i := 0
+						for ok := c.First(); ok; ok = c.Next() {
+							if string(c.Key()) == "gen" {
+								continue
+							}
+							if g == 0 {
+								return fmt.Errorf("key %q visible with no generation committed", c.Key())
+							}
+							if i >= len(keys) || string(c.Key()) != keys[i] {
+								return fmt.Errorf("gen %d: scan diverges at %d: %q", g, i, c.Key())
+							}
+							cv, err := c.Value()
+							if err != nil || string(cv) != val(keys[i]) {
+								return fmt.Errorf("gen %d: value at %q: %q %v", g, c.Key(), cv, err)
+							}
+							i++
+						}
+						if c.Err() != nil {
+							return c.Err()
+						}
+						if g > 0 && i != len(keys) {
+							return fmt.Errorf("gen %d: %d of %d keys recovered", g, i, len(keys))
+						}
+						return nil
+					}); err != nil {
+						t.Fatal(err)
+					}
+				})
+			})
+		})
+	}
+	if maxGen.Load() < 2 {
+		t.Fatalf("vacuous sweep: highest recovered generation %d", maxGen.Load())
+	}
+}

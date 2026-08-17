@@ -204,6 +204,15 @@ func (t *Tree) putPlain(key, val []byte) error {
 	if err != nil {
 		return err
 	}
+	// The cache is a proof about the cached leaf's state at arming —
+	// rightmost, with wcLastKey its maximum. Any write into that leaf
+	// through the descent path (a non-append put: this key is not
+	// above the maximum, or the cache would have taken it) may split
+	// it and move the maximum to a new sibling while the parent still
+	// routes keys above the pivot elsewhere; an append through the
+	// stale cache would then land in the wrong leaf. Void the proof
+	// unless this write re-arms it below.
+	touchedCached := t.wcValid && leafID == t.wcLeafID
 	leafID, appendedLast, deep, err := t.upsertLeaf(path, leafBuf, leafID, rightmost, e, key)
 	if err != nil {
 		return err
@@ -217,7 +226,7 @@ func (t *Tree) putPlain(key, val []byte) error {
 		t.wcValid, t.wcRoot, t.wcLeafID = true, t.root, leafID
 		t.wcLastKey = append(t.wcLastKey[:0], key...)
 		t.wcPath = append(t.wcPath[:0], path...)
-	} else if deep {
+	} else if deep || touchedCached {
 		t.wcValid = false
 	}
 	return nil
@@ -292,40 +301,62 @@ func (t *Tree) splitLeaf(page []byte, e node.Entry, rightEdge bool) (up *node.Se
 		copy(page[:cfg.PageSize], stage)
 		return nil, appendedLast, nil
 	}
-	kmax = min(kmax, n-1)
-	// Smallest k whose suffix fits one page; fitting is monotone in k on
-	// both sides (a prefix of a fitting prefix fits, a suffix of a
-	// fitting suffix fits), so the feasible pivots form [kmin, kmax].
-	lo, hi, kmin := 1, n-1, -1
-	for lo <= hi {
-		m := (lo + hi) / 2
-		if t.leaf.Build(cfg, stage, ents[m:]) == n-m {
-			kmin = m
-			hi = m - 1
-		} else {
-			lo = m + 1
+	// The pivot search runs under the configured group target and, if
+	// that finds no feasible pivot, under geometrically larger targets
+	// up to the in-place growth cap. In-place inserts grow a group past
+	// the target (up to the cap) without adding a restart, so a page's
+	// entry set can be denser than a target-cadence rebuild reproduces
+	// — restarts carry full keys, and with long shared-prefix keys the
+	// gap is large enough that neither half of any split fits under the
+	// target while the whole set fit in place. On-disk group counts are
+	// explicit, so pages built with larger groups are ordinary pages.
+	var k int
+	bcfg := *cfg
+	for {
+		kmax = min(kmax, n-1)
+		// Smallest k whose suffix fits one page; fitting is monotone in
+		// k on both sides (a prefix of a fitting prefix fits, a suffix
+		// of a fitting suffix fits), so the feasible pivots form
+		// [kmin, kmax].
+		lo, hi, kmin := 1, n-1, -1
+		for lo <= hi {
+			m := (lo + hi) / 2
+			if t.leaf.Build(&bcfg, stage, ents[m:]) == n-m {
+				kmin = m
+				hi = m - 1
+			} else {
+				lo = m + 1
+			}
+		}
+		if kmin >= 0 && kmin <= kmax {
+			if rightEdge {
+				k = kmax
+			} else {
+				k = t.balancedPivot(ents, kmin, kmax)
+			}
+			break
+		}
+		if bcfg.GroupTarget >= node.GroupCap(cfg) {
+			// Beyond the cap the in-place path could not have produced
+			// the set either: loud, not silent, if analysis is wrong.
+			return nil, false, fmt.Errorf("%w: leaf split found no feasible pivot (%d entries, kmin %d, kmax %d)",
+				ErrCorrupt, n, kmin, kmax)
+		}
+		bcfg.GroupTarget = min(bcfg.GroupTarget*2, node.GroupCap(cfg))
+		t.splitEscalations++
+		kmax = t.leaf.Build(&bcfg, stage, ents)
+		if kmax == n {
+			// The whole set fits one page at the escalated cadence: no
+			// split at all — the rebuild absorbs the insert.
+			copy(page[:cfg.PageSize], stage)
+			return nil, appendedLast, nil
 		}
 	}
-	if kmin < 0 || kmin > kmax {
-		// Unreachable by construction: the set fit one page before the
-		// one added entry, and any entry is bounded by half a page (the
-		// two-worst-case-entries guarantee behind the inline threshold —
-		// which is why Config.Validate caps InlineT at the derived
-		// maximum). Loud, not silent, if analysis is ever wrong.
-		return nil, false, fmt.Errorf("%w: leaf split found no feasible pivot (%d entries, kmin %d, kmax %d)",
-			ErrCorrupt, n, kmin, kmax)
-	}
-	var k int
-	if rightEdge {
-		k = kmax
-	} else {
-		k = t.balancedPivot(ents, kmin, kmax)
-	}
 	rid, rbuf := t.w.AllocRun(1)
-	if t.leaf.Build(cfg, page, ents[:k]) != k {
+	if t.leaf.Build(&bcfg, page, ents[:k]) != k {
 		return nil, false, fmt.Errorf("%w: feasible left pivot failed to build", ErrCorrupt)
 	}
-	if t.leaf.Build(cfg, rbuf, ents[k:]) != n-k {
+	if t.leaf.Build(&bcfg, rbuf, ents[k:]) != n-k {
 		return nil, false, fmt.Errorf("%w: feasible right pivot failed to build", ErrCorrupt)
 	}
 	sep, err := t.separator(ents[k-1], ents[k])
@@ -387,10 +418,14 @@ func (t *Tree) separator(a, b node.Entry) (node.Sep, error) {
 	return node.Sep{Key: sep}, nil
 }
 
-// materialize returns an entry's full key: resident bytes plus the
-// extent tail, copied.
+// materialize returns an entry's full key. An overflow entry arrives
+// in one of two forms — resident bytes only (decoded from a page) or
+// the full key (built from caller bytes, e.g. the incoming entry of a
+// merge) — and KeyExt.Len is the one authority on which: a Key already
+// Len bytes long is complete, anything shorter is the resident prefix
+// and gets its extent tail appended, copied.
 func (t *Tree) materialize(e node.Entry) ([]byte, error) {
-	if e.KeyExt == nil {
+	if e.KeyExt == nil || len(e.Key) >= int(e.KeyExt.Len) {
 		return e.Key, nil
 	}
 	tail, err := t.keyTail(*e.KeyExt)
@@ -560,11 +595,27 @@ func (t *Tree) splitBranch(page []byte, s node.Sep) (node.Sep, error) {
 	if t.branch.Build(cfg, rbuf, seps[m+1:], seps[m].Ptr) != n-m-1 {
 		return node.Sep{}, fmt.Errorf("%w: feasible right pivot failed to build", ErrCorrupt)
 	}
-	up := node.Sep{Key: append([]byte(nil), seps[m].Key...), Ptr: rid}
+	// The promoted separator must carry its FULL key: decoded overflow
+	// separators hold only the resident prefix, and every insertion
+	// comparison above (Insert, MergedSeps via cmpOvf) treats the
+	// incoming key as complete — a resident-only key of exactly T bytes
+	// reads as a short key that every stored overflow separator
+	// exceeds, misplacing the separator and misrouting the keys behind
+	// it. materialize is the one authority on which form seps[m] is in:
+	// a decoded median is resident, but the merge's INCOMING separator
+	// is already full, and appending its tail again would manufacture a
+	// garbage key that routes above every real one. One extent read per
+	// resident-form overflow median.
+	up := node.Sep{Ptr: rid}
 	if seps[m].KeyExt != nil {
 		ke := *seps[m].KeyExt
 		up.KeyExt = &ke
 	}
+	full, err := t.materialize(node.Entry{Key: seps[m].Key, KeyExt: up.KeyExt})
+	if err != nil {
+		return node.Sep{}, err
+	}
+	up.Key = append([]byte(nil), full...)
 	if t.branch.Build(cfg, page, seps[:m], p0) != m {
 		return node.Sep{}, fmt.Errorf("%w: feasible left pivot failed to build", ErrCorrupt)
 	}

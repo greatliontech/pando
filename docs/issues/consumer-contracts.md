@@ -3,9 +3,9 @@
 Lands: 15 — the digest informs the comparison and integration work;
 the engine-side operation sets landed (commit/write shape with the
 engine surface; the read-path set with the cursor tier), and the
-remaining engine items are scheduled chunks (bulk load at 8, range
-delete at 9, the maintenance loop at 12, the health signal with 14's
-composed pass).
+remaining engine items are scheduled chunks (range delete at 9, the
+maintenance loop at 12, the health signal with 14's composed pass);
+bulk load landed.
 
 Condensed from full walks of both consumers (sources: protodb
 docs/specs/engine-interface.md, mvcc.md, pitr.md, watch.md and its
@@ -118,8 +118,8 @@ tier is a mini-LSM regardless of substrate (immutable multi-megabyte row
 groups, its own compactor, delete bitmaps, retention by range-delete) —
 it stays a separate append-only sidecar store beside the hot engine, not
 an engine requirement; its row-group values flow through overflow runs
-(or its already-specced external-file escape hatch), ideally via
-map-write windows.
+(or its already-specced external-file escape hatch); large values
+already take the engine's map-write window path.
 
 ## mindns (the DNS layer above the engine)
 

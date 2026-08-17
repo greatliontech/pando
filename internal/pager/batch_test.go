@@ -198,3 +198,466 @@ func TestVerifyOncePerVersion(t *testing.T) {
 		t.Fatal("reallocation did not clear the verified bit")
 	}
 }
+
+// TestBatchStateResetsAtCommit: every piece of batch state — retire
+// list, log composition memo, in-place eligibility, exemptions,
+// run index, savepoint frontier — is reset at commit; stale carry-over
+// would double-list retires, reuse a stale log composition, let a
+// committed page mutate in place, leave a reused follower id
+// digest-exempt, or serve a stale run buffer.
+func TestBatchStateResetsAtCommit(t *testing.T) {
+	p, v := openMem(t, Options{Checksums: true})
+	// Batch 1: a 4-page run and an extent; commit.
+	run, rb := p.AllocRun(4)
+	copy(rb, payload(p.PageSize(), 1, 0))
+	head, hb, content := p.AllocExtent(uint64(2*p.PageSize() + 5))
+	clear(hb)
+	hb[0] = 0x06
+	for i := range content {
+		content[i] = 0xEE
+	}
+	if err := p.Commit(run); err != nil {
+		t.Fatal(err)
+	}
+	if !p.RunVerified(head) {
+		t.Fatal("committed extent head not marked run-verified")
+	}
+	// Committed pages: neither writable (frozen watermark advanced) nor
+	// served as batch runs.
+	for _, id := range []node.PageID{run, run + 3, head + 1} {
+		if p.Writable(id) != nil {
+			t.Fatalf("committed page %d writable after commit", id)
+		}
+	}
+	// Batch 2: retire the run and the extent, commit. Batch 3: no
+	// retires — the log must list each retired page exactly once (a
+	// carried retire list or a stale composition would double-list).
+	x, err := commitGen(t, p, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.Retire(run, run+1, run+2, run+3, head, head+1, head+2, head+3)
+	if err := p.Commit(x); err != nil {
+		t.Fatal(err)
+	}
+	// Batch 3 allocates fresh only (bypassing reuse) so every retired
+	// page must still be listed — exactly once (rplListed fails on a
+	// double listing).
+	y, yb := p.allocFresh(2)
+	copy(yb, payload(p.PageSize(), 3, 0))
+	if err := p.Commit(y); err != nil {
+		t.Fatal(err)
+	}
+	listed, segs := rplListed(t, p)
+	for _, id := range []node.PageID{run, run + 3, head, head + 3} {
+		// The composition may peel an eligible retired page for its own
+		// segment storage; every other retired page is still listed.
+		if !listed[id] && !segs[id] {
+			t.Fatalf("retired page %d neither listed nor a segment", id)
+		}
+	}
+	// Batch 4: reuse. The old run's second page comes back as a single
+	// slab page: Run() must serve the NEW buffer (a stale run index
+	// would return batch 1's recycled buffer), and a former extent
+	// follower reallocated as a node page must be digest-stamped (a
+	// stale exemption would leave it unverifiable).
+	var nodeAtFollower node.PageID
+	ids := map[node.PageID][]byte{}
+	for i := 0; i < 8; i++ {
+		id, b := p.AllocPage()
+		ids[id] = b
+		copy(b, payload(p.PageSize(), 4, i))
+		if id > head && id <= head+3 {
+			nodeAtFollower = id
+		}
+	}
+	if nodeAtFollower == 0 {
+		t.Fatal("harness: no allocation landed on a former follower id")
+	}
+	// Repeated: a stale run index would answer from whichever entry
+	// the map iteration meets first.
+	for round := 0; round < 32; round++ {
+		for id, b := range ids {
+			if got := p.Run(id, 1); got == nil || &got[0] != &b[0] {
+				t.Fatalf("Run(%d) served a buffer other than the batch's own", id)
+			}
+		}
+	}
+	root := node.PageID(0)
+	for id := range ids {
+		root = id
+	}
+	if err := p.Commit(root); err != nil {
+		t.Fatal(err)
+	}
+	rp, err := Open("mem", Options{MaxSize: 1 << 24, vfs: v.reboot()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rp.VerifyPage(nodeAtFollower); err != nil {
+		t.Fatalf("node page at a former follower id: %v", err)
+	}
+	if p.Writable(nodeAtFollower) != nil {
+		t.Fatal("reused page writable after its batch committed")
+	}
+}
+
+// TestSavepointRollbackRestoresEverything: rollback restores the
+// retire list, extent heads, allocation frontier, log cursor and pool,
+// and drops in-place eligibility for rolled-back reused ids — and a
+// rolled-back run adjacent to a kept run never disturbs the kept one.
+func TestSavepointRollbackRestoresEverything(t *testing.T) {
+	p, _ := openMem(t, Options{Checksums: true})
+	// Manufacture 4 adjacent reusable pages.
+	old, err := commitGen(t, p, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old2, _ := p.AllocRun(2)
+	if err := p.Commit(old2); err != nil {
+		t.Fatal(err)
+	}
+	x, err := commitGen(t, p, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.Retire(old, old+1, old2, old2+1)
+	if err := p.Commit(x); err != nil {
+		t.Fatal(err)
+	}
+	// Kept: the first two reused pages. Then a savepoint; rolled back:
+	// the adjacent next two, a retire, and an extent.
+	keep, kb := p.AllocRun(2)
+	if keep != old {
+		t.Fatalf("expected reuse of %d, got %d", old, keep)
+	}
+	copy(kb, payload(p.PageSize(), 7, 0))
+	sp := p.Save()
+	hw, retLen, extLen := p.highWater, len(p.retired), len(p.extHeads)
+	gone, gb := p.AllocRun(2)
+	if gone != keep+2 {
+		t.Fatalf("expected the adjacent run %d, got %d", keep+2, gone)
+	}
+	gb[0] = 0xEE
+	p.Retire(x)
+	eh, _, _ := p.AllocExtent(uint64(p.PageSize()))
+	p.RollbackTo(sp)
+	if p.highWater != hw || len(p.retired) != retLen || len(p.extHeads) != extLen {
+		t.Fatalf("rollback left frontier/retire/extent state: hw %d (want %d), retired %d (want %d), extents %d (want %d)",
+			p.highWater, hw, len(p.retired), retLen, len(p.extHeads), extLen)
+	}
+	if _, dirty := p.dirty[gone]; dirty || p.Writable(gone) != nil || p.Page(eh) != nil {
+		t.Fatal("rolled-back pages still in the batch")
+	}
+	if got := p.Page(keep); got == nil || !bytes.Equal(got, payload(p.PageSize(), 7, 0)) {
+		t.Fatal("kept run disturbed by rolling back its adjacent neighbour")
+	}
+	// The rolled-back reused run is available again, in order.
+	again, _ := p.AllocRun(2)
+	if again != gone {
+		t.Fatalf("rolled-back reuse not un-pulled: got %d want %d", again, gone)
+	}
+	if err := p.Commit(keep); err != nil {
+		t.Fatal(err)
+	}
+	listed, _ := rplListed(t, p)
+	if listed[x] {
+		t.Fatal("a rolled-back retire reached the log")
+	}
+}
+
+// TestAbortRewindsLogCursor: an aborted batch's log pulls are undone —
+// the next batch pulls the same entries again.
+func TestAbortRewindsLogCursor(t *testing.T) {
+	p, _ := openMem(t, Options{})
+	old, err := commitGen(t, p, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	x, err := commitGen(t, p, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.Retire(old, old+1)
+	if err := p.Commit(x); err != nil {
+		t.Fatal(err)
+	}
+	if id, _ := p.AllocRun(2); id != old {
+		t.Fatalf("expected reuse of %d, got %d", old, id)
+	}
+	p.Abort()
+	if id, _ := p.AllocRun(2); id != old {
+		t.Fatalf("abort did not rewind the log cursor: got %d want %d", id, old)
+	}
+	p.Abort()
+}
+
+// TestCommitFailurePaths: growth failure and the MaxSize frontier check
+// surface as errors before any page write; a transient growth failure
+// leaves the batch retryable; a Size failure fails Open cleanly.
+func TestCommitFailurePaths(t *testing.T) {
+	p, v := openMem(t, Options{})
+	id, buf := p.AllocRun(3)
+	copy(buf, payload(p.PageSize(), 1, 0))
+	v.failNext(1) // the growth Truncate
+	if err := p.Commit(id); err == nil {
+		t.Fatal("commit succeeded through a failed growth")
+	}
+	if v.ops != 0 && v.unsynced {
+		t.Fatal("pages written before the growth error")
+	}
+	if err := p.Commit(id); err != nil {
+		t.Fatalf("retry after growth failure: %v", err)
+	}
+	// Frontier past MaxSize.
+	small, err := Open("mem", Options{MaxSize: 8 * 4096, vfs: newMemVFS()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sid, _ := small.AllocRun(7) // 2 meta + 7 > 8 pages
+	if err := small.Commit(sid); err == nil {
+		t.Fatal("commit past MaxSize succeeded")
+	}
+	// Open with a failing Size.
+	fv := newMemVFS()
+	fv.failSize = true
+	if _, err := Open("mem", Options{MaxSize: 1 << 24, vfs: fv}); err == nil {
+		t.Fatal("Open succeeded through a failed Size")
+	}
+}
+
+// TestOpenDefaults: zero options mean the default page size and a
+// generous MaxSize.
+func TestOpenDefaults(t *testing.T) {
+	p, _ := openMem(t, Options{})
+	if p.PageSize() != defaultPageSize {
+		t.Fatalf("default page size %d", p.PageSize())
+	}
+	if p.maxSize != 1<<24 { // openMem's own MaxSize
+		t.Fatalf("MaxSize %d", p.maxSize)
+	}
+	q, err := Open("mem", Options{vfs: slabOnlyVFS{newMemVFS()}})
+	if err == nil {
+		// memVFS refuses to map the 1 TiB default; a nil error here
+		// would mean the default was not applied.
+		q.Close()
+		t.Fatal("default MaxSize not applied (memVFS cannot map 1 TiB)")
+	}
+}
+
+// TestAllocExtentGeometry: an extent run is exactly one head plus
+// ceil(content/pageSize) followers, every follower digest-exempt and
+// nothing past the run.
+func TestAllocExtentGeometry(t *testing.T) {
+	p, _ := openMem(t, Options{Checksums: true})
+	ps := uint64(p.PageSize())
+	for _, n := range []uint64{1, ps - 1, ps, ps + 1, 3*ps - 1, 3 * ps} {
+		head, hb, content := p.AllocExtent(n)
+		want := int((n + ps - 1) / ps)
+		if len(hb) != int(ps) || len(content) != want*int(ps) {
+			t.Fatalf("n=%d: head %d content %d (want %d pages)", n, len(hb), len(content), want)
+		}
+		for i := 1; i <= want; i++ {
+			if _, ok := p.exempt[head+node.PageID(i)]; !ok {
+				t.Fatalf("n=%d: follower %d not exempt", n, i)
+			}
+		}
+		if _, ok := p.exempt[head+node.PageID(want+1)]; ok {
+			t.Fatalf("n=%d: page past the run exempt", n)
+		}
+		if _, ok := p.exempt[head]; ok {
+			t.Fatalf("n=%d: head exempt", n)
+		}
+	}
+	p.Abort()
+}
+
+// TestOpenFailurePaths: an unopenable path and a failed initialization
+// surface as errors from Open.
+func TestOpenFailurePaths(t *testing.T) {
+	if _, err := Open("/nonexistent-dir-for-pando/x.db", Options{}); err == nil {
+		t.Fatal("Open succeeded on an unopenable path")
+	}
+	v := newMemVFS()
+	v.failNext(1) // initFresh's first effectful op
+	if _, err := Open("mem", Options{MaxSize: 1 << 24, vfs: v}); err == nil {
+		t.Fatal("Open succeeded through a failed initialization")
+	}
+}
+
+// TestReopenAnchorsRecoveredState: the recovered meta is the anchor, so
+// pages retired below it are reusable in the very first batch after
+// reopen (a zero anchor would refuse every reuse until a commit).
+func TestReopenAnchorsRecoveredState(t *testing.T) {
+	v := newMemVFS()
+	p, err := Open("mem", Options{MaxSize: 1 << 24, vfs: v})
+	if err != nil {
+		t.Fatal(err)
+	}
+	old, err := commitGen(t, p, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	x, err := commitGen(t, p, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.Retire(old, old+1)
+	if err := p.Commit(x); err != nil {
+		t.Fatal(err)
+	}
+	p.Close()
+	rp, err := Open("mem", Options{MaxSize: 1 << 24, vfs: v.reboot()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if id, _ := rp.AllocRun(2); id != old {
+		t.Fatalf("first batch after reopen did not reuse %d (got %d): the recovered state is not the anchor", old, id)
+	}
+	rp.Abort()
+}
+
+// TestCommitAtMaxSize: a frontier exactly at MaxSize commits (the
+// bound is inclusive), a window run ending exactly at MaxSize opens,
+// and a page-write failure inside the writeback loop fails the commit.
+func TestCommitAtMaxSize(t *testing.T) {
+	const pages = 16
+	v := newMemVFS()
+	p, err := Open("mem", Options{MaxSize: pages * 4096, vfs: v})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, buf, ok := p.AllocWindowRun(pages - metaPages) // fills to MaxSize exactly
+	if !ok {
+		t.Fatal("window ending exactly at MaxSize refused")
+	}
+	copy(buf, payload(4096, 1, 0))
+	if err := p.Commit(id); err != nil {
+		t.Fatalf("commit exactly at MaxSize: %v", err)
+	}
+	// Writeback failure.
+	q, qv := openMem(t, Options{})
+	qid, qb := q.AllocRun(2)
+	copy(qb, payload(4096, 2, 0))
+	if err := q.Commit(qid); err != nil { // grows the file
+		t.Fatal(err)
+	}
+	qid2, qb2 := q.AllocRun(1)
+	copy(qb2, payload(4096, 2, 1))
+	q.Retire(qid)  // no growth needed: reuse
+	qv.failNext(1) // the page pwrite
+	if err := q.Commit(qid2); err == nil {
+		t.Fatal("commit succeeded through a failed page write")
+	}
+	if err := q.Commit(qid2); err != nil {
+		t.Fatalf("retry: %v", err)
+	}
+}
+
+// TestHeadSkipSurvivesReopen: the consumed prefix of the head segment
+// is meta state — a reopen must not re-list (and re-reuse) entries the
+// previous open already consumed.
+func TestHeadSkipSurvivesReopen(t *testing.T) {
+	v := newMemVFS()
+	p, err := Open("mem", Options{MaxSize: 1 << 24, vfs: v})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Two retired runs in one segment; consume the first, commit, reopen.
+	a, err := commitGen(t, p, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := commitGen(t, p, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	x, err := commitGen(t, p, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.Retire(a, a+1)
+	if err := p.Commit(x); err != nil {
+		t.Fatal(err)
+	}
+	p.Retire(b, b+1)
+	if err := p.Commit(x); err != nil {
+		t.Fatal(err)
+	}
+	// Consume a reused run (whichever the log serves first) and commit
+	// it as live content.
+	ra, rb := p.AllocRun(2)
+	if p.ReusedPages() != 2 {
+		t.Fatalf("expected a reused run, got %d (reused %d)", ra, p.ReusedPages())
+	}
+	copy(rb, payload(4096, 4, 0))
+	if err := p.Commit(ra); err != nil {
+		t.Fatal(err)
+	}
+	p.Close()
+	rp, err := Open("mem", Options{MaxSize: 1 << 24, vfs: v.reboot()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	listed, _ := rplListed(t, rp)
+	if listed[ra] || listed[ra+1] {
+		t.Fatal("consumed head entries re-listed after reopen (head skip not persisted)")
+	}
+	for i := 0; i < 4; i++ {
+		if id, _ := rp.AllocRun(1); id == ra || id == ra+1 {
+			t.Fatal("reopen re-served pages that are live content")
+		}
+	}
+	rp.Abort()
+}
+
+// TestSavepointRollbackStateIsGone: after a rollback the discarded
+// allocations leave no trace that a later rollback or commit could act
+// on — re-allocated ids survive a later savepoint's rollback, no
+// buffer is pooled twice (two later allocations never alias), and a
+// rolled-back extent's follower ids reallocated as node pages are
+// digest-stamped.
+func TestSavepointRollbackStateIsGone(t *testing.T) {
+	p, v := openMem(t, Options{Checksums: true})
+	sp1 := p.Save()
+	eh, _, _ := p.AllocExtent(uint64(2 * p.PageSize()))
+	_, _ = p.AllocPage()
+	p.RollbackTo(sp1)
+	// The same ids come back: as node pages this time.
+	n1, b1 := p.AllocPage()
+	n2, b2 := p.AllocPage()
+	n3, b3 := p.AllocPage()
+	if n1 != eh || &b1[0] == &b2[0] || &b2[0] == &b3[0] || &b1[0] == &b3[0] {
+		t.Fatalf("re-allocation aliasing or wrong ids: %d %d %d (extent head was %d)", n1, n2, n3, eh)
+	}
+	copy(b1, payload(4096, 1, 0))
+	copy(b2, payload(4096, 1, 1))
+	copy(b3, payload(4096, 1, 2))
+	sp2 := p.Save()
+	_, _ = p.AllocPage()
+	p.RollbackTo(sp2) // must not touch n1..n3 (a stale record of the sp1 rollback would)
+	for i, id := range []node.PageID{n1, n2, n3} {
+		if got := p.Page(id); got == nil || !bytes.Equal(got, payload(4096, 1, i)) {
+			t.Fatalf("page %d lost by a later rollback", id)
+		}
+	}
+	if err := p.Commit(n1); err != nil {
+		t.Fatal(err)
+	}
+	// Next batch: two fresh single-page allocations must not alias.
+	x, xb := p.AllocPage()
+	y, yb := p.AllocPage()
+	if &xb[0] == &yb[0] {
+		t.Fatalf("pages %d and %d share a buffer (double-pooled)", x, y)
+	}
+	p.Abort()
+	rp, err := Open("mem", Options{MaxSize: 1 << 24, vfs: v.reboot()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []node.PageID{n1, n2, n3} {
+		if err := rp.VerifyPage(id); err != nil {
+			t.Fatalf("node page %d at a rolled-back extent's id: %v", id, err)
+		}
+	}
+}

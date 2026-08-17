@@ -6,15 +6,17 @@ mindns (authoritative DNS; read-dominated, wire-format values) and protodb
 (protobuf database; layered MVCC over HLC-suffixed keys). Reference
 engines: grove (`../grove`, the single-process PoC this replaces) and gmdb
 (`../gmdb`, the multi-process sibling — knowledge flows both ways, code
-does not). Built through the plan's buffering chunk: page tier, pager,
+does not). Built through the plan's fresh-region chunk: page tier, pager,
 COW tree, cursors, registry, the public DB surface (group commit),
 reclamation (pinned snapshots, retired-page log, free reuse, DropTree,
-anchored sync, the DST tier), and epsilon buffering (full-drain
-B-epsilon with the merge cursor) are live. What remains, in plan
-order: map-write windows + bulk load, engine-tier range delete,
-parallel apply (rung 2), the flush-policy surface, the maintenance
-loop, the snapshot surface (epoch sharding, open-snapshot stats),
-then the composed-engine pass, the Pebble comparison, plan close-out.
+anchored sync, the DST tier), epsilon buffering (full-drain
+B-epsilon with the merge cursor), and fresh-region writes (mprotect
+map-write windows; the bottom-up bulk loader and the windowed
+overflow-run writer on top) are live. What remains, in plan order:
+engine-tier range delete, parallel apply (rung 2), the flush-policy
+surface, the maintenance loop, the snapshot surface (epoch sharding,
+open-snapshot stats), then the composed-engine pass, the Pebble
+comparison, plan close-out.
 
 ## Repo map
 

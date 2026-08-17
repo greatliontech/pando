@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/greatliontech/pando/internal/node"
@@ -34,7 +35,7 @@ func TestCorruptionBounds(t *testing.T) {
 		m.commitAll()
 		rd := NewReader(cfg, lc.leaf, lc.branch, tr.Root(), m)
 		// Stomp the root's type byte.
-		m.arena[m.off(tr.Root())] = 0x7f
+		m.arenaAt(tr.Root())[0] = 0x7f
 		_, _, err := rd.Get([]byte("key-000100"))
 		if !errors.Is(err, ErrCorrupt) {
 			t.Fatalf("got %v, want ErrCorrupt", err)
@@ -45,7 +46,7 @@ func TestCorruptionBounds(t *testing.T) {
 		m, tr := buildSmallTree(t, cfg, lc, 2000)
 		m.commitAll()
 		// A page of a type the FILE knows but this TREE does not declare.
-		m.arena[m.off(tr.Root())] = node.PageLeafSegregated
+		m.arenaAt(tr.Root())[0] = node.PageLeafSegregated
 		rd := NewReader(cfg, lc.leaf, lc.branch, tr.Root(), m)
 		_, _, err := rd.Get([]byte("key-000100"))
 		if !errors.Is(err, ErrCorrupt) {
@@ -136,7 +137,7 @@ func TestExtentCorruption(t *testing.T) {
 
 	t.Run("length-mismatch", func(t *testing.T) {
 		m, tr, bigKey, head := build(t)
-		hb := m.arena[m.off(head):]
+		hb := m.arenaAt(head)
 		le.PutUint64(hb[extLenOff:], 12345)
 		rd := NewReader(cfg, lc.leaf, lc.branch, tr.Root(), m)
 		_, _, err := rd.Get(bigKey)
@@ -147,7 +148,7 @@ func TestExtentCorruption(t *testing.T) {
 
 	t.Run("foreign-head-type", func(t *testing.T) {
 		m, tr, bigKey, head := build(t)
-		m.arena[m.off(head)] = node.PageLeafInterleaved
+		m.arenaAt(head)[0] = node.PageLeafInterleaved
 		rd := NewReader(cfg, lc.leaf, lc.branch, tr.Root(), m)
 		_, _, err := rd.Get(bigKey)
 		if !errors.Is(err, ErrCorrupt) {
@@ -158,7 +159,7 @@ func TestExtentCorruption(t *testing.T) {
 	t.Run("run-digest-mismatch", func(t *testing.T) {
 		m, tr, bigKey, head := build(t)
 		// Flip one content byte in the second follower page.
-		m.arena[m.off(head+2)+7] ^= 0xff
+		m.arenaAt(head + 2)[7] ^= 0xff
 		rd := NewReader(cfg, lc.leaf, lc.branch, tr.Root(), m)
 		_, _, err := rd.Get(bigKey)
 		if !errors.Is(err, ErrCorrupt) {
@@ -182,7 +183,7 @@ func TestExtentCorruption(t *testing.T) {
 		if keyHead == 0 {
 			t.Fatal("no key extent found")
 		}
-		m.arena[m.off(keyHead)] = 0x7f
+		m.arenaAt(keyHead)[0] = 0x7f
 		rd := NewReader(cfg, lc.leaf, lc.branch, tr.Root(), m)
 		probe := append(bytes.Clone(bigKey[:cfg.InlineT]), []byte("-different-tail")...)
 		_, _, err := rd.Get(probe)
@@ -252,7 +253,7 @@ func TestPoisonedAbortOnly(t *testing.T) {
 			keyHead = ke.Page
 		}
 	})
-	m.arena[m.off(keyHead)] = 0x7f
+	m.arenaAt(keyHead)[0] = 0x7f
 	probe := append(bytes.Clone(bigKey[:cfg.InlineT]), []byte("-other")...)
 	if err := tr.Put(probe, []byte("x")); !errors.Is(err, ErrCorrupt) {
 		t.Fatalf("Put over corrupt extent: %v, want ErrCorrupt", err)
@@ -291,5 +292,118 @@ func TestParkedErrorScopedToOp(t *testing.T) {
 	tr.tcErr = fmt.Errorf("stale parked error")
 	if err := tr.Put([]byte("fresh"), []byte("v")); err != nil {
 		t.Fatalf("Put under stale parked error: %v", err)
+	}
+}
+
+// TestOverflowExtentFailureSurfaces: extent-read failures inside the
+// write and merge paths surface as errors, never as silent wrong
+// results — the tied-split materialize, the branch-split median, and
+// the merge cursor's separator lows all read extents.
+func TestOverflowExtentFailureSurfaces(t *testing.T) {
+	pad := strings.Repeat("Q", 80)
+	cfg := node.Config{PageSize: 4096, GroupTarget: 16, InlineT: 64}
+
+	// Merge cursor: corrupt an overflow separator's extent head on a
+	// buffered tree; every positioning op must fail loudly.
+	mb := newMemPager(cfg.PageSize)
+	tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, 0, mb)
+	for i := 0; i < 3000; i++ {
+		if err := tr.Put([]byte(pad+fmt.Sprintf("/%06d", i)), []byte("v")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if treeDepth(t, tr) < 2 {
+		t.Fatal("harness: too shallow")
+	}
+	// Find an overflow separator extent by walking the root's children.
+	var extHead node.PageID
+	var kb []byte
+	rb := tr.r.Page(tr.root)
+	tr.branch.DecodeAll(&tr.cfg, rb, &kb, func(s node.Sep) {
+		if s.KeyExt != nil && extHead == 0 {
+			extHead = s.KeyExt.Page
+		}
+	})
+	if extHead == 0 {
+		// Separators may sit a level down.
+		kid := tr.branch.Ptr0(&tr.cfg, rb)
+		kb = kb[:0]
+		tr.branch.DecodeAll(&tr.cfg, tr.r.Page(kid), &kb, func(s node.Sep) {
+			if s.KeyExt != nil && extHead == 0 {
+				extHead = s.KeyExt.Page
+			}
+		})
+	}
+	if extHead == 0 {
+		t.Fatal("harness: no overflow separator found")
+	}
+	mb.arenaAt(extHead)[0] = 0x7f // foreign type byte: extent read fails
+	c := tr.Cursor()
+	if c.First() && c.Err() == nil {
+		// First may succeed if the corrupted separator sits outside the
+		// leftmost path; a full scan must hit it.
+		for c.Next() {
+		}
+	}
+	if c.Err() == nil {
+		t.Fatal("scan over a corrupt separator extent: no error")
+	}
+	c2 := tr.Cursor()
+	if c2.Last() && c2.Err() == nil {
+		for c2.Prev() {
+		}
+	}
+	if c2.Err() == nil {
+		t.Fatal("backward walk over a corrupt separator extent: no error")
+	}
+
+	// Write path: a tied overflow split whose materialize must read a
+	// corrupt extent errors and poisons.
+	mp := newMemPager(cfg.PageSize)
+	wr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchPlain{}, 0, mp)
+	long := strings.Repeat("W", 200)
+	for i := 0; i < 40; i++ {
+		if err := wr.Put([]byte(long+fmt.Sprintf("%03da", i)), bytes.Repeat([]byte{'v'}, 60)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Corrupt every key extent head in the tree, then force splits with
+	// further tied inserts until an error surfaces.
+	var heads []node.PageID
+	walkExt := func() {
+		heads = heads[:0]
+		var rec func(id node.PageID)
+		rec = func(id node.PageID) {
+			b := wr.r.Page(id)
+			var kb2 []byte
+			if node.TypeOf(b) == wr.leaf.Type() {
+				wr.leaf.DecodeAll(&wr.cfg, b, &kb2, func(k, v []byte, ke *node.KeyExtentRef, ve *node.ExtentRef) {
+					if ke != nil {
+						heads = append(heads, ke.Page)
+					}
+				})
+				return
+			}
+			rec(wr.branch.Ptr0(&wr.cfg, b))
+			wr.branch.DecodeAll(&wr.cfg, b, &kb2, func(s node.Sep) { rec(s.Ptr) })
+		}
+		rec(wr.root)
+	}
+	walkExt()
+	if len(heads) == 0 {
+		t.Fatal("harness: no key extents")
+	}
+	for _, h := range heads {
+		mp.arenaAt(h)[0] = 0x7f
+	}
+	var gotErr error
+	for i := 0; i < 40 && gotErr == nil; i++ {
+		gotErr = wr.Put([]byte(long+fmt.Sprintf("%03db", i)), bytes.Repeat([]byte{'v'}, 60))
+	}
+	if gotErr == nil {
+		t.Fatal("puts over corrupt key extents: no error")
+	}
+	if wr.Poisoned() == nil {
+		t.Fatal("tree not poisoned after an extent failure mid-write")
 	}
 }

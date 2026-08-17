@@ -672,3 +672,91 @@ func TestMergeCursorLevelPriority(t *testing.T) {
 		t.Fatalf("backward ended at %d: %v", i, c2.Err())
 	}
 }
+
+// TestMergeBackwardSources pins the backward walk's candidate sources
+// individually: the true predecessor living only in leaves (all
+// messages below it), only in a buffer (a put above every drained
+// key), and the empty-tree edge — plus loud sidecar refusal on the
+// backward path.
+func TestMergeBackwardSources(t *testing.T) {
+	cfg := node.Config{PageSize: 4096, GroupTarget: 16}
+	mb := newMemPager(cfg.PageSize)
+	tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, 0, mb)
+
+	// Empty tree: backward queries answer invalid, no error.
+	c := tr.Cursor()
+	if c.Last() || c.Err() != nil {
+		t.Fatalf("empty Last: valid=%v err=%v", c.Valid(), c.Err())
+	}
+	if c.SeekLT([]byte("zzz")) || c.Err() != nil {
+		t.Fatalf("empty SeekLT: valid=%v err=%v", c.Valid(), c.Err())
+	}
+
+	// Fill until the tree has interior buffers, then force a full drain
+	// by reading everything (drains happen on puts; instead: enough
+	// puts that leaves hold the bulk, buffers the recent tail).
+	oracle := map[string]string{}
+	for i := 0; i < 4000; i++ {
+		k := fmt.Sprintf("k%06d", i)
+		if err := tr.Put([]byte(k), []byte("v")); err != nil {
+			t.Fatal(err)
+		}
+		oracle[k] = "v"
+	}
+	if treeDepth(t, tr) < 2 {
+		t.Fatal("harness: tree too shallow for buffered levels")
+	}
+	// Case A: maximum lives in the leaves (the last puts drained or
+	// not, Last must find the true max either way — pin by oracle).
+	c = tr.Cursor()
+	if !c.Last() {
+		t.Fatalf("Last: %v", c.Err())
+	}
+	if got, want := string(c.Key()), "k003999"; got != want {
+		t.Fatalf("Last = %q want %q", got, want)
+	}
+	// Case B: maximum lives only in a root buffer: one put above all.
+	if err := tr.Put([]byte("zzz-top"), []byte("v")); err != nil {
+		t.Fatal(err)
+	}
+	oracle["zzz-top"] = "v"
+	c = tr.Cursor()
+	if !c.Last() || string(c.Key()) != "zzz-top" {
+		t.Fatalf("Last after buffered put = %q (%v)", c.Key(), c.Err())
+	}
+	// And SeekLT bounds from both sides of it.
+	if !c.SeekLT([]byte("zzz-top")) || string(c.Key()) != "k003999" {
+		t.Fatalf("SeekLT(zzz-top) = %q (%v)", c.Key(), c.Err())
+	}
+	if !c.SeekLT([]byte("zzz-top\x00")) || string(c.Key()) != "zzz-top" {
+		t.Fatalf("SeekLT(above) = %q (%v)", c.Key(), c.Err())
+	}
+
+	// Sidecar refusal, backward: link a sidecar on the root's buffer
+	// (requires an empty buffer — drain first by seeking through, then
+	// use the node API directly on the root page).
+	rootBuf := mb.arenaAt(tr.root)
+	if node.TypeOf(rootBuf) != (node.BranchBuffered{}).Type() {
+		t.Fatal("harness: root not a buffered branch")
+	}
+	bb := node.BranchBuffered{}
+	if bb.BufferCount(&tr.cfg, rootBuf) != 0 {
+		// SetSidecar binds only on an empty buffer; the put path drains
+		// on pressure, so empty it directly through the node API.
+		bb.ResetBuffer(&tr.cfg, rootBuf)
+	}
+	sideID, sideBuf := mb.AllocRun(1)
+	clear(sideBuf)
+	node.InitSidecar(&tr.cfg, sideBuf)
+	if !bb.SetSidecar(&tr.cfg, rootBuf, sideBuf, sideID) {
+		t.Fatal("harness: SetSidecar refused")
+	}
+	tr.gen++ // invalidate cursors; open a fresh one
+	c = tr.Cursor()
+	if c.Last() {
+		t.Fatal("Last succeeded over a sidecar-extended buffer")
+	}
+	if c.Err() == nil {
+		t.Fatal("backward walk over a sidecar-extended buffer: no error")
+	}
+}

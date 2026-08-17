@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"fmt"
 	"math/rand/v2"
+	"sort"
+	"strings"
 	"testing"
 
 	"github.com/greatliontech/pando/internal/node"
@@ -15,18 +17,39 @@ import (
 // multiset the conservation checks audit.
 type memPager struct {
 	ps        int
-	arena     []byte
+	chunks    []memChunk // ascending by first id; borrowed slices never move
 	next      node.PageID
 	committed node.PageID // ids below are not writable (simulated durable state)
 	retired   map[node.PageID]int
 	runOK     map[node.PageID]bool  // extent-run digest dedup
 	verifyErr map[node.PageID]error // injected digest failures
+
+	noWindows  bool // AllocWindowRun refuses: exercises the slab fallback
+	windowRuns int  // AllocWindowRun grants
 }
+
+// memChunk is one lazily allocated stretch of the page arena covering
+// ids [first, first+pages). Runs never span chunks: a run that does
+// not fit the newest chunk's remainder opens a fresh chunk at the
+// current frontier — the old chunk's tail bytes go unused, and lookups
+// resolve overlapping ranges to the newest chunk. A run larger than a
+// chunk gets a chunk of its own size. Chunks are never reallocated, so
+// every slice handed out stays valid for the pager's lifetime — the
+// property the real mapping's map-once reservation gives.
+type memChunk struct {
+	first node.PageID
+	buf   []byte
+}
+
+// memChunkPages is the default chunk size in pages (8 MiB at 4 KiB):
+// small suites touch a few chunks, large ones grow on demand, and a
+// suite of parallel test processes no longer pre-reserves hundreds of
+// megabytes each.
+const memChunkPages = 2048
 
 func newMemPager(ps int) *memPager {
 	return &memPager{
 		ps:        ps,
-		arena:     make([]byte, 256<<20),
 		next:      1, // id 0 is never valid
 		committed: 1,
 		retired:   map[node.PageID]int{},
@@ -35,20 +58,48 @@ func newMemPager(ps int) *memPager {
 	}
 }
 
-func (m *memPager) off(id node.PageID) int { return int(id) * m.ps }
+// chunkOf returns the chunk holding id, nil when none does.
+func (m *memPager) chunkOf(id node.PageID) *memChunk {
+	i := sort.Search(len(m.chunks), func(i int) bool { return m.chunks[i].first > id })
+	if i == 0 {
+		return nil
+	}
+	c := &m.chunks[i-1]
+	if int(id-c.first)*m.ps >= len(c.buf) {
+		return nil
+	}
+	return c
+}
+
+// slice returns the bytes of the n pages at first, which must lie in
+// one chunk.
+func (m *memPager) slice(first node.PageID, n int) []byte {
+	c := m.chunkOf(first)
+	if c == nil {
+		return nil
+	}
+	off := int(first-c.first) * m.ps
+	if off+n*m.ps > len(c.buf) {
+		return nil
+	}
+	return c.buf[off : off+n*m.ps]
+}
+
+// arenaAt returns the page bytes for tests that poke at raw pages.
+func (m *memPager) arenaAt(id node.PageID) []byte { return m.slice(id, 1) }
 
 func (m *memPager) Page(id node.PageID) []byte {
 	if id == 0 || id >= m.next {
 		return nil
 	}
-	return m.arena[m.off(id) : m.off(id)+m.ps]
+	return m.slice(id, 1)
 }
 
 func (m *memPager) Run(first node.PageID, n int) []byte {
 	if first == 0 || first+node.PageID(n) > m.next {
 		return nil
 	}
-	return m.arena[m.off(first) : m.off(first)+n*m.ps]
+	return m.slice(first, n)
 }
 
 func (m *memPager) VerifyPage(id node.PageID) error { return m.verifyErr[id] }
@@ -57,7 +108,7 @@ func (m *memPager) Writable(id node.PageID) []byte {
 	if id < m.committed || id >= m.next {
 		return nil
 	}
-	return m.arena[m.off(id) : m.off(id)+m.ps]
+	return m.slice(id, 1)
 }
 
 func (m *memPager) Shadow(id node.PageID) (node.PageID, []byte, error) {
@@ -71,13 +122,39 @@ func (m *memPager) Shadow(id node.PageID) (node.PageID, []byte, error) {
 }
 
 func (m *memPager) AllocRun(n int) (node.PageID, []byte) {
+	// Place the run in the last chunk if it fits, else open a chunk at
+	// the current frontier sized to hold it.
+	var c *memChunk
+	if len(m.chunks) > 0 {
+		last := &m.chunks[len(m.chunks)-1]
+		if int(m.next-last.first+node.PageID(n))*m.ps <= len(last.buf) {
+			c = last
+		}
+	}
+	if c == nil {
+		pages := max(n, memChunkPages)
+		m.chunks = append(m.chunks, memChunk{first: m.next, buf: make([]byte, pages*m.ps)})
+		c = &m.chunks[len(m.chunks)-1]
+	}
 	id := m.next
 	m.next += node.PageID(n)
-	buf := m.arena[m.off(id) : m.off(id)+n*m.ps]
+	off := int(id-c.first) * m.ps
+	buf := c.buf[off : off+n*m.ps]
 	for i := range buf {
 		buf[i] = 0xAA // recycled-buffer poison: initializers must overwrite
 	}
 	return id, buf
+}
+
+// AllocWindowRun serves the run from the arena like AllocRun (the tree
+// tier cannot tell the two apart) unless noWindows forces the fallback.
+func (m *memPager) AllocWindowRun(n int) (node.PageID, []byte, bool) {
+	if m.noWindows {
+		return 0, nil, false
+	}
+	id, buf := m.AllocRun(n)
+	m.windowRuns++
+	return id, buf, true
 }
 
 func (m *memPager) AllocExtent(contentLen uint64) (node.PageID, []byte, []byte) {
@@ -177,6 +254,7 @@ func walk(t *testing.T, tr *Tree, sink func(k, v []byte)) {
 // Get plus a batch of absent probes.
 func checkAgainst(t *testing.T, tr *Tree, oracle map[string]string, rng *rand.Rand) {
 	t.Helper()
+	assertUniformDepth(t, tr)
 	var prev []byte
 	got := 0
 	walk(t, tr, func(k, v []byte) {
@@ -219,6 +297,9 @@ type opShape struct {
 	cfg  func() node.Config
 	key  func(rng *rand.Rand, i int) []byte
 	val  func(rng *rand.Rand, i int) []byte
+	// ops overrides the oracle's per-batch operation count (0 = the
+	// default); shapes whose structural pressure needs volume set it.
+	ops int
 }
 
 func shapes() []opShape {
@@ -228,7 +309,37 @@ func shapes() []opShape {
 	small := func() node.Config {
 		return node.Config{PageSize: 4096, GroupTarget: 16, InlineT: 64}
 	}
+	heavy := opShape{
+		// Keys heavy enough that branch pages hold a handful of
+		// separators: the oracle's churn then drives branch splits and
+		// their promotions through every batch — with the drain audit
+		// owning allocation conservation across them.
+		name: "heavykeys",
+		cfg:  base,
+		key: func(rng *rand.Rand, i int) []byte {
+			return []byte(fmt.Sprintf("%s%04d%s/%08d", strings.Repeat("m", 200), rng.IntN(50), strings.Repeat("x", 300), rng.IntN(30000)))
+		},
+		val: func(rng *rand.Rand, i int) []byte { return []byte("v") },
+	}
+	heavyOvf := opShape{
+		// Overflow keys (past the shape's inline threshold) with fat
+		// values: branch pages hold overflow separators and split under
+		// the oracle's churn — the promotion path that must carry each
+		// separator's extent reference exactly once.
+		name: "heavyovf",
+		cfg:  small,
+		key: func(rng *rand.Rand, i int) []byte {
+			return []byte(fmt.Sprintf("%s/%06d", strings.Repeat("o", 100), rng.IntN(30000)))
+		},
+		val: func(rng *rand.Rand, i int) []byte { return bytes.Repeat([]byte{byte(i)}, 400) },
+		// Overflow separators are resident-capped (compact), so a
+		// branch split needs ~50 leaves: volume the default ops never
+		// reach.
+		ops: 900,
+	}
 	return []opShape{
+		heavy,
+		heavyOvf,
 		{
 			name: "random",
 			cfg:  base,
@@ -298,6 +409,9 @@ func TestTreeOracle(t *testing.T) {
 				for batch := 0; batch < 6; batch++ {
 					tr := NewWriter(cfg, lc.leaf, lc.branch, root, m)
 					ops := 300
+					if sh.ops > 0 {
+						ops = sh.ops
+					}
 					for i := 0; i < ops; i++ {
 						seq++
 						if rng.IntN(100) < 25 && len(oracle) > 0 {
@@ -360,7 +474,7 @@ func TestTreeOracle(t *testing.T) {
 // inserts must leave leaves near-full instead of stranding half-full
 // pages behind balanced splits.
 func TestAscendingDensity(t *testing.T) {
-	for _, lc := range layoutCases()[:2] {
+	for _, lc := range layoutCases() {
 		t.Run(lc.name, func(t *testing.T) {
 			cfg := node.Config{PageSize: 4096, GroupTarget: 16}
 			m := newMemPager(cfg.PageSize)
@@ -393,12 +507,15 @@ func TestAscendingDensity(t *testing.T) {
 			if entries != n {
 				t.Fatalf("tree holds %d entries, want %d", entries, n)
 			}
-			// A balanced-split tree under ascending inserts settles near
-			// half fill (~50 entries/leaf at this geometry); the
-			// right-edge policy must stay well above that baseline.
+			// The right-edge policy leaves every settled leaf full:
+			// ~149-160 entries/leaf at this geometry, against ~80 for
+			// balanced splits. The floor sits just under the measured
+			// full fill so ANY dilution — a lost right-edge bias, a
+			// split where a rebuild would absorb — fails, not only a
+			// collapse to balanced.
 			perLeaf := float64(entries) / float64(leaves)
-			if perLeaf < 70 {
-				t.Fatalf("ascending fill %.1f entries/leaf — right-edge split policy not engaged", perLeaf)
+			if perLeaf < 140 {
+				t.Fatalf("ascending fill %.1f entries/leaf — right-edge split policy diluted", perLeaf)
 			}
 		})
 	}
@@ -408,3 +525,246 @@ func testRNG() *rand.Rand { return rand.New(rand.NewPCG(7, 11)) }
 
 func (m *memPager) RunVerified(head node.PageID) bool { return m.runOK[head] }
 func (m *memPager) MarkRunVerified(head node.PageID)  { m.runOK[head] = true }
+
+// TestBranchSplitPromotesFullOverflowKey pins the branch split's
+// promoted separator carrying its full key when it is an overflow
+// separator: a decoded overflow separator holds only its resident
+// prefix, and promoting that prefix as if it were the whole key
+// misplaces it in the parent (every stored overflow separator compares
+// above a T-byte probe), misrouting the keys behind it — the tree
+// then holds duplicates and walks out of order. Reproduces at depth 3
+// on the overflow shape, which the randomized oracle's smaller
+// workloads never reach.
+func TestBranchSplitPromotesFullOverflowKey(t *testing.T) {
+	sh := shapes()[3]
+	for _, lc := range layoutCases() {
+		t.Run(lc.name, func(t *testing.T) {
+			rng := rand.New(rand.NewPCG(6000, 7))
+			cfg := sh.cfg()
+			mp := newMemPager(cfg.PageSize)
+			tr := NewWriter(cfg, lc.leaf, lc.branch, 0, mp)
+			// The plain branch reaches a third level near 4000 keys;
+			// the segregated branch's shared prefix packs the same
+			// separators far denser and needs the larger workload.
+			n := 4000
+			if lc.branch.Type() != (node.BranchPlain{}).Type() {
+				n = 20000
+			}
+			oracle := map[string]string{}
+			for i := 0; i < n; i++ {
+				k, v := sh.key(rng, i), sh.val(rng, i)
+				oracle[string(k)] = string(v)
+				if err := tr.Put(k, v); err != nil {
+					t.Fatal(err)
+				}
+			}
+			checkAgainst(t, tr, oracle, rng)
+		})
+	}
+}
+
+// assertUniformDepth requires every leaf at the same depth — the B+tree
+// shape invariant every build path (puts, splits, removals, bulk load)
+// must preserve.
+func assertUniformDepth(t *testing.T, tr *Tree) {
+	t.Helper()
+	if tr.root == 0 {
+		return
+	}
+	depth := -1
+	var rec func(id node.PageID, d int)
+	rec = func(id node.PageID, d int) {
+		b := tr.r.Page(id)
+		if b == nil {
+			t.Fatalf("depth walk: unreadable page %d", id)
+		}
+		if node.TypeOf(b) == tr.leaf.Type() {
+			if depth == -1 {
+				depth = d
+			} else if depth != d {
+				t.Fatalf("leaf %d at depth %d, another at %d: tree not uniform", id, d, depth)
+			}
+			return
+		}
+		var kb []byte
+		kids := []node.PageID{tr.branch.Ptr0(&tr.cfg, b)}
+		tr.branch.DecodeAll(&tr.cfg, b, &kb, func(s node.Sep) { kids = append(kids, s.Ptr) })
+		for _, k := range kids {
+			rec(k, d+1)
+		}
+	}
+	rec(tr.root, 0)
+}
+
+// TestLeafSplitOverflowPrefixTie pins the leaf split's separator when
+// the incoming overflow entry (full-form key) sits directly left of
+// the pivot and is a byte-prefix of its right neighbour: materialize
+// must recognise the full form by KeyExt.Len instead of appending the
+// extent tail a second time — which yields a separator above the right
+// key ("split boundary keys out of order", poisoning the tree) or a
+// silently misrouting one. Sweeps leaf fills so the pivot lands on the
+// tie for every layout.
+func TestLeafSplitOverflowPrefixTie(t *testing.T) {
+	R := strings.Repeat("R", 64)
+	for _, lc := range layoutCases() {
+		t.Run(lc.name, func(t *testing.T) {
+			hit := 0
+			for fill := 1; fill < 60; fill++ {
+				cfg := node.Config{PageSize: 4096, GroupTarget: 16, InlineT: 64}
+				mp := newMemPager(cfg.PageSize)
+				tr := NewWriter(cfg, lc.leaf, lc.branch, 0, mp)
+				oracle := map[string]string{}
+				put := func(k string) {
+					if err := tr.Put([]byte(k), []byte("v")); err != nil {
+						t.Fatalf("fill %d: put %q: %v", fill, k[64:], err)
+					}
+					oracle[k] = "v"
+				}
+				for i := 0; i < fill; i++ {
+					put(fmt.Sprintf("%s0%03d", R, i))
+				}
+				put(R + "ab")
+				for i := 0; i < 60-fill; i++ {
+					put(fmt.Sprintf("%s b%03d", R, i))
+				}
+				// The incoming key is a strict prefix of R+"ab"... no:
+				// R+"a" is a prefix of R+"ab"; on the split it must
+				// separate cleanly.
+				put(R + "a")
+				if mp.next > 3 {
+					hit++
+				}
+				checkAgainst(t, tr, oracle, rand.New(rand.NewPCG(uint64(fill), 1)))
+			}
+			if hit == 0 {
+				t.Fatal("no fill produced a split; the sweep is vacuous")
+			}
+		})
+	}
+}
+
+// TestAppendCacheVoidedByRightmostSplit pins the rightmost write cache
+// against a split of its leaf by a non-append put: the cache proves
+// "this leaf is rightmost and wcLastKey is its maximum" only until the
+// leaf changes underneath it; a split moves the maximum to a new
+// sibling while the parent routes keys above the pivot there, so an
+// append through the stale cache lands in the wrong leaf — present in
+// the walk out of order, missed by Get. Values are large so leaves hold
+// a handful of entries and the sweep over m hits the split.
+func TestAppendCacheVoidedByRightmostSplit(t *testing.T) {
+	val := bytes.Repeat([]byte{'v'}, 900)
+	for _, lc := range layoutCases() {
+		t.Run(lc.name, func(t *testing.T) {
+			splits := 0
+			for m := 2; m < 40; m++ {
+				// A declared suffix rides along: every arm of the cache
+				// (kept, re-armed, voided) must leave interior suffix
+				// bounds covering — an under-covered branch is a false
+				// skip for changed-since consumers.
+				cfg := node.Config{PageSize: 4096, GroupTarget: 16, SuffixWidth: 8}
+				mp := newMemPager(cfg.PageSize)
+				tr := NewWriter(cfg, lc.leaf, lc.branch, 0, mp)
+				oracle := map[string]string{}
+				put := func(k string) {
+					if err := tr.Put([]byte(k), val); err != nil {
+						t.Fatalf("m=%d put %q: %v", m, k, err)
+					}
+					oracle[k] = string(val)
+				}
+				for i := 0; i <= m; i++ {
+					put(fmt.Sprintf("%016d", i)) // appends: the cache arms
+				}
+				before := mp.next
+				put(fmt.Sprintf("%016dx", m-1)) // into the rightmost leaf, not an append
+				if mp.next > before+1 {
+					splits++
+				}
+				put(fmt.Sprintf("%016d", m+1)) // an append: must not use a voided cache
+				checkBounds(t, tr, 8)
+				checkAgainst(t, tr, oracle, rand.New(rand.NewPCG(uint64(m), 3)))
+			}
+			if splits == 0 {
+				t.Fatal("no m split the rightmost leaf; the sweep is vacuous")
+			}
+		})
+	}
+}
+
+// TestLeafSplitDenserThanRebuild pins the split pivot search against a
+// page denser than the configured group cadence rebuilds: in-place
+// inserts grow groups up to the cap without new restarts, and with long
+// shared-prefix keys (each restart repeats ~700 bytes) a page can hold
+// a set no target-cadence split can halve — the search must escalate
+// the group target instead of failing an in-spec put.
+func TestLeafSplitDenserThanRebuild(t *testing.T) {
+	// Two prefix lengths: the density gap opens where a split half needs
+	// more restarts at the target cadence than the page affords —
+	// segregated leaves hit it around 700 shared bytes, interleaved ones
+	// only near the inline threshold (~1900 of T=2003), where a single
+	// escalated group is the only feasible encoding.
+	for _, plen := range []int{700, 1900} {
+		prefix := strings.Repeat("k", plen)
+		for _, lc := range layoutCases() {
+			t.Run(fmt.Sprintf("%s/p%d", lc.name, plen), func(t *testing.T) {
+				cfg := node.Config{PageSize: 4096, GroupTarget: 16}
+				mp := newMemPager(cfg.PageSize)
+				tr := NewWriter(cfg, lc.leaf, lc.branch, 0, mp)
+				rng := rand.New(rand.NewPCG(1, 1))
+				oracle := map[string]string{}
+				n := 3000
+				if plen == 1900 {
+					n = 800 // a handful of entries per page suffices
+				}
+				for _, j := range rng.Perm(n) {
+					k := prefix + fmt.Sprintf("/%08d", j)
+					if err := tr.Put([]byte(k), []byte("v")); err != nil {
+						t.Fatalf("put %d: %v", j, err)
+					}
+					oracle[k] = "v"
+				}
+				escalated[lc.name] = escalated[lc.name] || tr.splitEscalations > 0
+				checkAgainst(t, tr, oracle, rng)
+			})
+		}
+	}
+	for _, lc := range layoutCases() {
+		if !escalated[lc.name] {
+			t.Fatalf("%s: no workload escalated its split cadence; the sweep is vacuous for that layout", lc.name)
+		}
+	}
+}
+
+// escalated records, per layout, whether TestLeafSplitDenserThanRebuild
+// saw a cadence escalation in any of its workloads.
+var escalated = map[string]bool{}
+
+// TestBranchSplitFullFormMedian pins the branch split whose median is
+// the merge's INCOMING separator — already full-form — where decoded
+// medians are resident-form: the promotion must not append the extent
+// tail a second time, which manufactures a separator above every real
+// key and misroutes whole subtrees. The fixture is a minimized put
+// order over overflow keys (shared 2003-byte resident prefix) whose
+// last put splits two branches, the second promoting the first's
+// freshly inserted full-form separator as its median.
+func TestBranchSplitFullFormMedian(t *testing.T) {
+	pad := func(i int) int { return 2100 + (i*131)%256 }
+	key := func(i int) string {
+		return strings.Repeat("H", pad(i)) + fmt.Sprintf("/%08d", i)
+	}
+	for _, lc := range layoutCases() {
+		t.Run(lc.name, func(t *testing.T) {
+			cfg := node.Config{PageSize: 4096, GroupTarget: 16}
+			mp := newMemPager(cfg.PageSize)
+			tr := NewWriter(cfg, lc.leaf, lc.branch, 0, mp)
+			oracle := map[string]string{}
+			for _, i := range []int{163, 249, 152, 189, 251, 172, 171, 134, 218, 5, 3} {
+				k := key(i)
+				if err := tr.Put([]byte(k), []byte("v")); err != nil {
+					t.Fatal(err)
+				}
+				oracle[k] = "v"
+			}
+			checkAgainst(t, tr, oracle, rand.New(rand.NewPCG(11, 1)))
+		})
+	}
+}

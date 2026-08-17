@@ -509,7 +509,9 @@ func TestReuseUnderLoad(t *testing.T) {
 	db, path := openTemp(t, Options{})
 	defer db.Close()
 	oracle := map[string]string{}
-	val := func(round, i int) string { return fmt.Sprintf("v%d-%d-%s", round, i, string(bytes.Repeat([]byte{'x'}, 40))) }
+	val := func(round, i int) string {
+		return fmt.Sprintf("v%d-%d-%s", round, i, string(bytes.Repeat([]byte{'x'}, 40)))
+	}
 	var midSize int64
 	for round := 0; round < 30; round++ {
 		if err := db.Update(func(tx *Tx) error {
@@ -1015,4 +1017,210 @@ func TestBufferedTreePublic(t *testing.T) {
 	if err := db2.Close(); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// loadSource turns a sorted key slice and a value function into a Load
+// source with the reuse-between-calls contract.
+func loadSource(keys []string, val func(string) string) func() ([]byte, []byte, bool, error) {
+	i := 0
+	var kb, vb []byte
+	return func() ([]byte, []byte, bool, error) {
+		if i == len(keys) {
+			return nil, nil, false, nil
+		}
+		kb = append(kb[:0], keys[i]...)
+		vb = append(vb[:0], val(keys[i])...)
+		i++
+		return kb, vb, true, nil
+	}
+}
+
+// TestLoadPublic: the bulk-load path end to end on the real pager —
+// window-written pages commit, survive reopen with digests verified,
+// coexist with put-built trees under one root swap, and a load over a
+// populated tree replaces it. Large values ride extents through the
+// window path too.
+func TestLoadPublic(t *testing.T) {
+	db, path := openTemp(t, Options{}) // checksums on by default
+	keys := make([]string, 0, 20000)
+	for i := 0; i < 20000; i++ {
+		keys = append(keys, fmt.Sprintf("zone/%08d/A", i*3))
+	}
+	val := func(k string) string {
+		if k == "zone/00000300/A" {
+			return string(bytes.Repeat([]byte{0x5a}, 200<<10)) // a windowed extent
+		}
+		return "rdata-" + k
+	}
+	if err := db.Update(func(tx *Tx) error {
+		zone, err := tx.CreateTree("zone", TreeConfig{})
+		if err != nil {
+			return err
+		}
+		if err := zone.Load(loadSource(keys, val)); err != nil {
+			return err
+		}
+		other, err := tx.CreateTree("other", TreeConfig{})
+		if err != nil {
+			return err
+		}
+		return other.Put([]byte("k"), []byte("v"))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	verify := func(d *DB, keys []string, val func(string) string) {
+		t.Helper()
+		if err := d.View(func(tx *Tx) error {
+			zone, err := tx.Tree("zone")
+			if err != nil {
+				return err
+			}
+			c := zone.Cursor()
+			i := 0
+			for ok := c.First(); ok; ok = c.Next() {
+				if i >= len(keys) || string(c.Key()) != keys[i] {
+					return fmt.Errorf("scan diverges at %d: %q", i, c.Key())
+				}
+				v, err := c.Value()
+				if err != nil || string(v) != val(keys[i]) {
+					return fmt.Errorf("value at %q: len %d err %v", c.Key(), len(v), err)
+				}
+				i++
+			}
+			if c.Err() != nil || i != len(keys) {
+				return fmt.Errorf("scan ended %d/%d: %v", i, len(keys), c.Err())
+			}
+			for _, k := range []string{keys[0], keys[len(keys)/2], keys[len(keys)-1]} {
+				if v, ok, err := zone.Get([]byte(k)); err != nil || !ok || string(v) != val(k) {
+					return fmt.Errorf("Get(%q): ok=%v err=%v", k, ok, err)
+				}
+			}
+			if _, ok, err := zone.Get([]byte("zone/00000001/A")); err != nil || ok {
+				return fmt.Errorf("absent probe: ok=%v err=%v", ok, err)
+			}
+			other, err := tx.Tree("other")
+			if err != nil {
+				return err
+			}
+			if v, ok, _ := other.Get([]byte("k")); !ok || string(v) != "v" {
+				return fmt.Errorf("sibling tree lost")
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	verify(db, keys, val)
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db2, err := Open(path, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	verify(db2, keys, val)
+
+	// Replace wholesale: a smaller load over the populated tree.
+	keys2 := keys[:5000]
+	val2 := func(k string) string { return "v2-" + k }
+	if err := db2.Update(func(tx *Tx) error {
+		zone, err := tx.Tree("zone")
+		if err != nil {
+			return err
+		}
+		return zone.Load(loadSource(keys2, val2))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	verify(db2, keys2, val2)
+	if db2.Stats().RetiredPages == 0 {
+		t.Fatal("replacing load retired nothing")
+	}
+	// The old pages come back through reuse: a further load must serve
+	// some of its runs from the retired-page log.
+	reusedBefore := db2.Stats().ReusedPages
+	if err := db2.Update(func(tx *Tx) error {
+		zone, err := tx.Tree("zone")
+		if err != nil {
+			return err
+		}
+		return zone.Load(loadSource(keys2, val2))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := db2.Stats().ReusedPages - reusedBefore; got < 32 {
+		t.Fatalf("re-load reused %d pages, want at least one run", got)
+	}
+	verify(db2, keys2, val2)
+	db2.Close()
+}
+
+// TestLoadReadOnlyPublic: Load through a read transaction is refused
+// with ErrReadOnly and the transaction stays usable.
+func TestLoadReadOnlyPublic(t *testing.T) {
+	db, _ := openTemp(t, Options{})
+	if err := db.Update(func(tx *Tx) error {
+		tr, err := tx.CreateTree("t", TreeConfig{})
+		if err != nil {
+			return err
+		}
+		return tr.Put([]byte("a"), []byte("1"))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.View(func(tx *Tx) error {
+		tr, err := tx.Tree("t")
+		if err != nil {
+			return err
+		}
+		if err := tr.Load(loadSource([]string{"x"}, func(string) string { return "v" })); !errors.Is(err, ErrReadOnly) {
+			return fmt.Errorf("read-view Load: %v, want ErrReadOnly", err)
+		}
+		// The refusal must not poison the view.
+		if v, ok, err := tr.Get([]byte("a")); err != nil || !ok || string(v) != "1" {
+			return fmt.Errorf("view unusable after refused Load: %q %v %v", v, ok, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+}
+
+// TestLoadUnsortedRollsBack: an unsorted source fails the transaction
+// and leaves the prior state intact.
+func TestLoadUnsortedRollsBack(t *testing.T) {
+	db, _ := openTemp(t, Options{})
+	if err := db.Update(func(tx *Tx) error {
+		tr, err := tx.CreateTree("t", TreeConfig{})
+		if err != nil {
+			return err
+		}
+		return tr.Put([]byte("a"), []byte("1"))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	err := db.Update(func(tx *Tx) error {
+		tr, err := tx.Tree("t")
+		if err != nil {
+			return err
+		}
+		return tr.Load(loadSource([]string{"b", "a"}, func(string) string { return "x" }))
+	})
+	if !errors.Is(err, ErrUnsorted) {
+		t.Fatalf("err %v, want ErrUnsorted", err)
+	}
+	if err := db.View(func(tx *Tx) error {
+		tr, err := tx.Tree("t")
+		if err != nil {
+			return err
+		}
+		if v, ok, _ := tr.Get([]byte("a")); !ok || string(v) != "1" {
+			return fmt.Errorf("prior state lost after failed load")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
 }

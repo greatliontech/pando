@@ -108,6 +108,12 @@ type Pager struct {
 	batchAllocs []batchAlloc
 	sinceReused map[node.PageID]struct{}
 
+	// winPages (window.go) indexes the batch's window pages — in dirty
+	// like any batch page, but backed by the mapping, so the pwrite loop
+	// skips them and no buffer recycling ever touches them. Which
+	// windows are still open rides batchAllocs.
+	winPages map[node.PageID]struct{}
+
 	// The retired-page log: the durable chain head-first in memory, the
 	// durable consumed prefix of its head segment, the batch-local
 	// consumption overlay cursor, the batch-local free pool of pulled
@@ -190,6 +196,7 @@ func Open(path string, opt Options) (*Pager, error) {
 		runs:        map[node.PageID][]byte{},
 		exempt:      map[node.PageID]struct{}{},
 		sinceReused: map[node.PageID]struct{}{},
+		winPages:    map[node.PageID]struct{}{},
 	}
 	if size == 0 {
 		if err := p.initFresh(); err != nil {
@@ -421,12 +428,13 @@ func (p *Pager) Page(id node.PageID) []byte {
 }
 
 // batchAlloc is one allocation of the open batch: a run of n pages at
-// first, either fresh (high-water) or reused (pulled from the
-// retired-page log through the free pool).
+// first — fresh (high-water) or reused (pulled from the retired-page
+// log through the free pool), slab-backed or under a write window.
 type batchAlloc struct {
 	first  node.PageID
 	n      int
-	reused bool
+	window bool // buffer is mapping memory under a write window
+	open   bool // window still writable (closeWindows clears)
 }
 
 // AllocRun allocates n physically consecutive pages and returns the
@@ -438,19 +446,15 @@ type batchAlloc struct {
 func (p *Pager) AllocRun(n int) (node.PageID, []byte) {
 	p.pullFree(n)
 	if id, ok := p.poolTake(n); ok {
-		buf := p.register(id, n, true)
-		for i := 0; i < n; i++ {
-			p.sinceReused[id+node.PageID(i)] = struct{}{}
-		}
-		p.reusedPages += uint64(n)
-		return id, buf
+		return id, p.register(id, n, true, nil)
 	}
 	return p.allocFresh(n)
 }
 
-// ReusedPages counts pages served from the retired-page log across
-// this open (an over-approximation of durable reuse: rolled-back
-// batches count too).
+// ReusedPages counts pages the batch allocators served from the
+// retired-page log across this open — an over-approximation of durable
+// reuse (rolled-back batches count too); the log's own segment-page
+// peeling is not counted.
 func (p *Pager) ReusedPages() uint64 { return p.reusedPages }
 
 // allocFresh allocates n consecutive pages at the high-water mark,
@@ -459,14 +463,21 @@ func (p *Pager) ReusedPages() uint64 { return p.reusedPages }
 func (p *Pager) allocFresh(n int) (node.PageID, []byte) {
 	id := p.highWater
 	p.highWater += node.PageID(n)
-	return id, p.register(id, n, false)
+	return id, p.register(id, n, false, nil)
 }
 
 // register enters an allocated run into the batch state and hands back
-// its buffer.
-func (p *Pager) register(id node.PageID, n int, reused bool) []byte {
-	var buf []byte
-	if n == 1 && len(p.pool) > 0 {
+// its buffer. A nil buf means slab memory (recycled or fresh); a
+// non-nil buf is a mapping slice under an open write window — never
+// appended to the slab, never recycled into the buffer pool, skipped by
+// commit's pwrite loop (its bytes are already in the page cache), and
+// its window recorded open. Reused window pages carry prior on-disk
+// content; the page-initializer contract (every initializer overwrites
+// the full page) covers them exactly as it covers recycled slab
+// buffers.
+func (p *Pager) register(id node.PageID, n int, reused bool, buf []byte) []byte {
+	window := buf != nil // mapping memory: nothing to allocate or recycle
+	if !window && n == 1 && len(p.pool) > 0 {
 		// Recycled buffer, contents undefined — every page initializer
 		// (Build, Shadow's copy) overwrites the full page.
 		buf = p.pool[len(p.pool)-1]
@@ -478,21 +489,33 @@ func (p *Pager) register(id node.PageID, n int, reused bool) []byte {
 				buf[i] = 0xAA
 			}
 		}
-	} else {
+	} else if !window {
 		buf = make([]byte, n*p.pageSize)
 	}
 	for i := 0; i < n; i++ {
-		p.dirty[id+node.PageID(i)] = buf[i*p.pageSize : (i+1)*p.pageSize]
+		pid := id + node.PageID(i)
+		p.dirty[pid] = buf[i*p.pageSize : (i+1)*p.pageSize]
 		// A reallocated id is a new page version: its verified state
 		// must not carry over. Commit re-marks every batch page it
 		// writes (bytes hashed are bytes written), so these clears are
 		// defense in depth for abort paths, not the primary guard.
-		p.pageVerified.clear(id + node.PageID(i))
-		p.runVerified.clear(id + node.PageID(i))
+		p.pageVerified.clear(pid)
+		p.runVerified.clear(pid)
+		if window {
+			p.winPages[pid] = struct{}{}
+		}
+		if reused {
+			p.sinceReused[pid] = struct{}{}
+		}
 	}
-	p.slab = append(p.slab, buf)
+	if !window {
+		p.slab = append(p.slab, buf)
+	}
+	if reused {
+		p.reusedPages += uint64(n)
+	}
 	p.runs[id] = buf
-	p.batchAllocs = append(p.batchAllocs, batchAlloc{first: id, n: n, reused: reused})
+	p.batchAllocs = append(p.batchAllocs, batchAlloc{first: id, n: n, window: window, open: window})
 	return buf
 }
 
@@ -505,10 +528,19 @@ func (p *Pager) AllocPage() (node.PageID, []byte) {
 // AllocExtent allocates an overflow run for contentLen extent bytes: a
 // head page plus enough followers, the followers exempted from trailing
 // page digests — they are raw content end to end, which is what keeps a
-// value of any size one contiguous byte range.
+// value of any size one contiguous byte range. Runs at or above
+// windowExtentMin write through a map window when the platform offers
+// one — the caller's copy into the returned buffer is then the only
+// copy — and fall back to slab buffers identically otherwise.
 func (p *Pager) AllocExtent(contentLen uint64) (node.PageID, []byte, []byte) {
 	pages := 1 + int((contentLen+uint64(p.pageSize)-1)/uint64(p.pageSize))
-	id, buf := p.AllocRun(pages)
+	id, buf, windowed := node.PageID(0), []byte(nil), false
+	if contentLen >= windowExtentMinVar {
+		id, buf, windowed = p.AllocWindowRun(pages)
+	}
+	if !windowed {
+		id, buf = p.AllocRun(pages)
+	}
 	for i := 1; i < pages; i++ {
 		p.exempt[id+node.PageID(i)] = struct{}{}
 	}
@@ -613,12 +645,20 @@ func (p *Pager) Save() Savepoint {
 // from was either in the pool at Save time or is un-pulled by the
 // cursor restore.
 func (p *Pager) RollbackTo(sp Savepoint) {
+	// Windows opened after the savepoint protect back without stamping —
+	// their content is discarded garbage in unreferenced pages. Reused
+	// window runs return through the restored pool and cursor like any
+	// reused allocation.
+	p.closeWindows(sp.allocLen, false)
 	for _, a := range p.batchAllocs[sp.allocLen:] {
 		for i := 0; i < a.n; i++ {
 			id := a.first + node.PageID(i)
 			delete(p.dirty, id)
 			delete(p.exempt, id)
 			delete(p.sinceReused, id)
+			if a.window {
+				delete(p.winPages, id)
+			}
 		}
 		delete(p.runs, a.first)
 	}
@@ -696,19 +736,29 @@ func (p *Pager) Commit(root node.PageID) error {
 	}
 	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
 	for _, id := range ids {
+		if _, w := p.winPages[id]; w {
+			// Window pages are already in the page cache through the
+			// mapping, and closeWindows stamps their digests while the
+			// window is writable; stamping here on a retried commit
+			// would write into protected memory.
+			continue
+		}
 		b := p.dirty[id]
 		if p.checksums {
 			if _, follower := p.exempt[id]; !follower {
-				// The trailing 8 bytes are the page digest over
-				// everything before them; the node layouts reserve them.
-				// Overflow followers are exempt: their trailing bytes
-				// are extent content.
-				le.PutUint64(b[p.pageSize-8:], xxh3.Hash(b[:p.pageSize-8]))
+				p.stampDigest(b)
 			}
 		}
 		if err := p.f.Pwrite(b, int64(id)*int64(p.pageSize)); err != nil {
 			return err
 		}
+	}
+	// Windows close — digests stamped, protection back to read-only —
+	// before the data barrier and before either publication path below:
+	// the barrier must cover final bytes, and nothing publishable stays
+	// writable through the map.
+	if err := p.closeWindows(0, true); err != nil {
+		return err
 	}
 	m := p.meta
 	m.Seq++
@@ -745,6 +795,14 @@ func (p *Pager) Commit(root node.PageID) error {
 	p.adoptRPL(*u)
 	p.finishPublish()
 	return nil
+}
+
+// stampDigest writes a page's trailing digest: the last 8 bytes hold
+// XXH3-64 over everything before them; the node layouts reserve them.
+// Overflow followers are exempt — their trailing bytes are extent
+// content — and callers skip them.
+func (p *Pager) stampDigest(b []byte) {
+	le.PutUint64(b[p.pageSize-8:], xxh3.Hash(b[:p.pageSize-8]))
 }
 
 // finishPublish closes out a successful publication: verified marks
@@ -789,8 +847,10 @@ func (p *Pager) writeSlot(m file.Meta) error {
 // one data barrier covering every page written since, then the meta
 // slot for the newest committed state, then the slot barrier — the
 // anchor advances to the committed seq. A no-op when the anchor is
-// current. Safe mid-batch: open-batch pages are unwritten and the meta
-// names only committed state.
+// current. Safe mid-batch: the meta names only committed state, and
+// open-batch pages are either unwritten (slab) or unreferenced
+// in-flight bytes under an open window that the barrier flushes
+// harmlessly.
 func (p *Pager) Checkpoint() error {
 	if p.anchor == p.meta.Seq {
 		return nil
@@ -821,6 +881,7 @@ func (p *Pager) recycle() {
 	p.slab = nil
 	p.batchAllocs = nil
 	clear(p.sinceReused)
+	clear(p.winPages)
 	p.pendingRPL = nil
 	p.frozen = p.highWater
 }
@@ -830,6 +891,10 @@ func (p *Pager) recycle() {
 // un-pulled (the free pool empties, the cursor rewinds to the durable
 // one). Nothing durable changed.
 func (p *Pager) Abort() {
+	// Best-effort: a failed protect-back leaves an unreferenced window
+	// writable until the next commit's close; the abort itself cannot
+	// fail for it.
+	p.closeWindows(0, false)
 	p.highWater = node.PageID(p.meta.HighWater)
 	p.freePool = nil
 	p.resetCursor()

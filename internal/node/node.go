@@ -308,6 +308,12 @@ func groupCap(c *Config) int {
 	return min(255, 4*c.GroupTarget)
 }
 
+// GroupCap is the largest group an in-place insert may grow: on-disk
+// group counts are explicit, so a rebuild may legitimately encode
+// groups up to this size when the configured target cannot reproduce
+// the density in-place growth reached.
+func GroupCap(c *Config) int { return groupCap(c) }
+
 // MergedEntries decodes page's entries into Scratch-backed storage,
 // merging e (when non-nil) into sorted position, and returns the entry
 // views. The views and their backing are valid until the next operation

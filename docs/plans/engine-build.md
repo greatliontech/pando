@@ -19,7 +19,7 @@ Derived from docs/specs/overview.md and docs/specs/file-format.md.
       retired-page log, free-page reuse.
 - [x] 7. Epsilon buffering with the plain tree as its differential
       oracle.
-- [ ] 8. Map-write windows and bulk load: the mprotect fresh-region
+- [x] 8. Map-write windows and bulk load: the mprotect fresh-region
       write path (four soundness conditions, spec-amend for the
       overview design-table weakening), the bottom-up bulk-load
       builder as its first customer (zone-transfer receive, backfill/

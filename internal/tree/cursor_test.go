@@ -232,7 +232,7 @@ func TestCursorMaterializationChokePoint(t *testing.T) {
 		}
 	})
 	m.commitAll()
-	m.arena[m.off(keyHead)] = 0x7f
+	m.arenaAt(keyHead)[0] = 0x7f
 	rd := NewReader(cfg, lc.leaf, lc.branch, tr.Root(), m)
 	cur := rd.Cursor()
 	if cur.First() {

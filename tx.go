@@ -17,6 +17,10 @@ var ErrTreeExists = errors.New("pando: tree already exists")
 // ErrReadOnly reports a mutation through a read-only transaction.
 var ErrReadOnly = errors.New("pando: read-only transaction")
 
+// ErrUnsorted reports a bulk-load source that yielded a key not
+// strictly above its predecessor.
+var ErrUnsorted = tree.ErrUnsorted
+
 // LeafLayout selects a tree's leaf encoding.
 type LeafLayout uint8
 
@@ -368,6 +372,23 @@ func (t *Tree) Put(key, val []byte) error {
 		return ErrReadOnly
 	}
 	return t.tx.poison(t.t.Put(key, val))
+}
+
+// Load replaces the tree's contents with the pairs next yields, in
+// strictly ascending key order — the bulk-load path for zone-transfer
+// receive, backfill, and snapshot install: the tree is built bottom-up
+// into fresh pages (through map-write windows where the platform
+// offers them), denser and far cheaper than the same pairs put one by
+// one, and any prior contents are dropped. key and val are valid only
+// until the following call; ok=false ends the stream. An out-of-order
+// key fails with ErrUnsorted, a source error is returned as is, and
+// either leaves the transaction abort-only. Like every write, nothing
+// is visible until the transaction commits.
+func (t *Tree) Load(next func() (key, val []byte, ok bool, err error)) error {
+	if t.tx.w == nil {
+		return ErrReadOnly
+	}
+	return t.tx.poison(t.t.Load(next))
 }
 
 // Delete removes key's entry; ok reports whether it existed.

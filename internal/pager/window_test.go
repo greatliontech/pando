@@ -1,0 +1,728 @@
+package pager
+
+import (
+	"bytes"
+	"errors"
+	"testing"
+
+	"github.com/greatliontech/pando/internal/file"
+	"github.com/greatliontech/pando/internal/node"
+)
+
+// openWindows counts the batch's still-open windows.
+func (p *Pager) openWindows() int {
+	n := 0
+	for _, a := range p.batchAllocs {
+		if a.window && a.open {
+			n++
+		}
+	}
+	return n
+}
+
+// commitGenWindowed mirrors commitGen through the window path: two
+// pages written in place through the mapping, committed as the root.
+func commitGenWindowed(t *testing.T, p *Pager, gen int) (node.PageID, error) {
+	t.Helper()
+	id, buf, ok := p.AllocWindowRun(2)
+	if !ok {
+		// A crashed vfs refuses WindowOpen; the caller's contractual
+		// fallback keeps the op sequence going so the sweep's commit
+		// fails at its own schedule point rather than here.
+		id, buf = p.AllocRun(2)
+	}
+	copy(buf[:p.PageSize()], payload(p.PageSize(), gen, 0))
+	copy(buf[p.PageSize():], payload(p.PageSize(), gen, 1))
+	return id, p.Commit(id)
+}
+
+// TestWindowCommitAndRecover: window-written pages survive commit and
+// reopen byte-for-byte, the ordering witness stays clean (no Sync ran
+// with a window open), and no window state leaks past the commit.
+func TestWindowCommitAndRecover(t *testing.T) {
+	v := newMemVFS()
+	p, err := Open("", Options{MaxSize: 1 << 24, vfs: v})
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err := commitGenWindowed(t, p, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.openWindows() != 0 || len(p.winPages) != 0 {
+		t.Fatalf("window state leaked past commit: %d open, %d pages", p.openWindows(), len(p.winPages))
+	}
+	if v.syncedOpenWindows {
+		t.Fatal("a data barrier ran while a window was open")
+	}
+	if v.wroteAfterClose {
+		t.Fatal("a closed window was written")
+	}
+	rp, err := Open("", Options{MaxSize: 1 << 24, vfs: v.reboot()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for idx := 0; idx < 2; idx++ {
+		got := rp.Page(root + node.PageID(idx))
+		if got == nil || !bytes.Equal(got, payload(rp.PageSize(), 1, idx)) {
+			t.Fatalf("window page %d wrong after recovery", idx)
+		}
+	}
+}
+
+// TestWindowDigestsStamped: with checksums enabled, closeWindows stamps
+// the trailing page digest into window pages while they are writable —
+// VerifyPage on the recovered file proves the stamped bytes are the
+// durable bytes.
+func TestWindowDigestsStamped(t *testing.T) {
+	v := newMemVFS()
+	p, err := Open("", Options{MaxSize: 1 << 24, Checksums: true, vfs: v})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, buf, ok := p.AllocWindowRun(2)
+	if !ok {
+		t.Fatal("window refused on a supporting vfs")
+	}
+	for i := range buf {
+		buf[i] = byte(i * 7)
+	}
+	if err := p.Commit(id); err != nil {
+		t.Fatal(err)
+	}
+	rp, err := Open("", Options{MaxSize: 1 << 24, vfs: v.reboot()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		if err := rp.VerifyPage(id + node.PageID(i)); err != nil {
+			t.Fatalf("window page %d digest: %v", i, err)
+		}
+	}
+}
+
+// TestWindowExtentRouting: AllocExtent takes the window path at and
+// above windowExtentMin and the slab path below it.
+func TestWindowExtentRouting(t *testing.T) {
+	p, err := Open("", Options{MaxSize: 1 << 24, vfs: newMemVFS()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	small, _, _ := p.AllocExtent(windowExtentMin - 1)
+	if _, w := p.winPages[small]; w {
+		t.Fatal("sub-threshold extent took the window path")
+	}
+	big, hb, content := p.AllocExtent(windowExtentMin)
+	if _, w := p.winPages[big]; !w {
+		t.Fatal("threshold extent did not take the window path")
+	}
+	if len(hb) != p.pageSize || len(content) < int(windowExtentMin) {
+		t.Fatalf("window extent buffers misshaped: head %d content %d", len(hb), len(content))
+	}
+	// The extent's followers must be digest-exempt exactly like the
+	// slab path's.
+	for i := 1; i <= extPages(p.pageSize, windowExtentMin)-1; i++ {
+		if _, ok := p.exempt[big+node.PageID(i)]; !ok {
+			t.Fatalf("window extent follower %d not digest-exempt", i)
+		}
+	}
+	p.Abort()
+}
+
+// extPages is the page count of an extent run for n content bytes.
+func extPages(pageSize int, n uint64) int {
+	return 1 + int((n+uint64(pageSize)-1)/uint64(pageSize))
+}
+
+// TestWindowFallback: a vfs without window support serves the same
+// allocation through the slab path — identical results, no window
+// state — and a refused open returns its pool pull to the free pool
+// (a dropped pull would violate reclamation's conservation: consumed
+// from the log, neither reallocated nor re-listed).
+func TestWindowFallback(t *testing.T) {
+	v := newMemVFS()
+	p, err := Open("", Options{MaxSize: 1 << 24, vfs: v})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Manufacture reusable pages: gen 1's run retired by a later commit,
+	// floor passes at that commit's publication.
+	old, err := commitGen(t, p, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next, err := commitGen(t, p, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.Retire(old, old+1)
+	if err := p.Commit(next); err != nil {
+		t.Fatal(err)
+	}
+	v.noWindows = true
+	if _, _, ok := p.AllocWindowRun(2); ok {
+		t.Fatal("window opened on a refusing vfs")
+	}
+	// The refused open pulled the retired run from the log; the slab
+	// path must still be able to reuse it.
+	// Two single-page pulls: the reuse counter accumulates (not
+	// resets) and the second pull is the run's second page.
+	before := p.ReusedPages()
+	id, buf := p.AllocRun(1)
+	id2, buf2 := p.AllocRun(1)
+	if p.ReusedPages() != before+2 || id2 != id+1 {
+		t.Fatalf("refused window lost its pool pull: reused %d -> %d (ids %d, %d)", before, p.ReusedPages(), id, id2)
+	}
+	copy(buf, payload(p.PageSize(), 3, 0))
+	copy(buf2, payload(p.PageSize(), 3, 1))
+	eid, _, _ := p.AllocExtent(windowExtentMin)
+	if _, w := p.winPages[eid]; w {
+		t.Fatal("extent took the window path on a refusing vfs")
+	}
+	if err := p.Commit(id); err != nil {
+		t.Fatal(err)
+	}
+	rp, err := Open("", Options{MaxSize: 1 << 24, vfs: v.reboot()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := rp.Page(id); got == nil || !bytes.Equal(got, payload(rp.PageSize(), 3, 0)) {
+		t.Fatal("fallback content wrong after recovery")
+	}
+}
+
+// TestWindowSavepointRollback: a window opened after a savepoint closes
+// on rollback; one opened before it survives, stays writable, and
+// commits — the rollback boundary is the savepoint, not the batch.
+func TestWindowSavepointRollback(t *testing.T) {
+	v := newMemVFS()
+	p, err := Open("", Options{MaxSize: 1 << 24, vfs: v})
+	if err != nil {
+		t.Fatal(err)
+	}
+	keep, kb, ok := p.AllocWindowRun(1)
+	if !ok {
+		t.Fatal("window refused")
+	}
+	copy(kb, payload(p.PageSize(), 7, 0))
+	sp := p.Save()
+	_, wb, ok := p.AllocWindowRun(3)
+	if !ok {
+		t.Fatal("window refused")
+	}
+	wb[0] = 0xEE
+	p.RollbackTo(sp)
+	if p.openWindows() != 1 || len(p.winPages) != 1 {
+		t.Fatalf("rollback boundary wrong: %d open, %d pages", p.openWindows(), len(p.winPages))
+	}
+	if v.openWins != 1 {
+		t.Fatalf("vfs sees %d open windows after rollback, want the pre-savepoint one", v.openWins)
+	}
+	// The surviving window is still writable; its final bytes are what
+	// commit publishes.
+	kb[8] ^= 0xFF
+	want := payload(p.PageSize(), 7, 0)
+	want[8] ^= 0xFF
+	if err := p.Commit(keep); err != nil {
+		t.Fatal(err)
+	}
+	rp, err := Open("", Options{MaxSize: 1 << 24, vfs: v.reboot()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := rp.Page(keep); got == nil || !bytes.Equal(got, want) {
+		t.Fatal("pre-savepoint window page wrong after rollback commit")
+	}
+}
+
+// TestWindowAbortCloses: Abort protects every window back and drops the
+// batch.
+func TestWindowAbortCloses(t *testing.T) {
+	v := newMemVFS()
+	p, err := Open("", Options{MaxSize: 1 << 24, vfs: v})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, ok := p.AllocWindowRun(2); !ok {
+		t.Fatal("window refused")
+	}
+	p.Abort()
+	if v.openWins != 0 {
+		t.Fatalf("abort left %d windows open", v.openWins)
+	}
+	if p.openWindows() != 0 || len(p.winPages) != 0 {
+		t.Fatal("abort left window state")
+	}
+}
+
+// TestWindowReuse: a window run can be served from the retired-page
+// log once the floor allows — reused pages are below every committed
+// state's reach, which is exactly what makes them window-safe.
+func TestWindowReuse(t *testing.T) {
+	v := newMemVFS()
+	p, err := Open("", Options{MaxSize: 1 << 24, vfs: v})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Gen 1 allocates two pages; gen 2 retires them.
+	old, err := commitGen(t, p, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next, err := commitGen(t, p, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.Retire(old, old+1)
+	if err := p.Commit(next); err != nil {
+		t.Fatal(err)
+	}
+	before := p.ReusedPages()
+	id, buf, ok := p.AllocWindowRun(2)
+	if !ok {
+		t.Fatal("window refused")
+	}
+	if p.ReusedPages() != before+2 || id != old {
+		t.Fatalf("window run not served from the log: reused %d -> %d (id %d, retired run %d)", before, p.ReusedPages(), id, old)
+	}
+	if p.Writable(id) == nil || p.Writable(id+1) == nil {
+		t.Fatal("reused window pages not writable in their batch")
+	}
+	copy(buf[:p.PageSize()], payload(p.PageSize(), 3, 0))
+	copy(buf[p.PageSize():], payload(p.PageSize(), 3, 1))
+	if err := p.Commit(id); err != nil {
+		t.Fatal(err)
+	}
+	rp, err := Open("", Options{MaxSize: 1 << 24, vfs: v.reboot()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := rp.Page(id); got == nil || !bytes.Equal(got, payload(rp.PageSize(), 3, 0)) {
+		t.Fatal("reused window page wrong after recovery")
+	}
+}
+
+// TestWindowCommitRetry: a transient failure after windows closed (the
+// meta slot pwrite) leaves a retryable commit; the retry must not
+// re-stamp or re-close (the window list is empty) and must publish.
+func TestWindowCommitRetry(t *testing.T) {
+	v := newMemVFS()
+	p, err := Open("", Options{MaxSize: 1 << 24, Checksums: true, vfs: v})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, buf, ok := p.AllocWindowRun(1)
+	if !ok {
+		t.Fatal("window refused")
+	}
+	for i := range buf {
+		buf[i] = 0x5C
+	}
+	v.failNext(1) // the batch has no slab pages: the slot pwrite fails
+	if err := p.Commit(id); err == nil {
+		t.Fatal("commit succeeded through an injected failure")
+	}
+	if err := p.Commit(id); err != nil {
+		t.Fatalf("retry: %v", err)
+	}
+	if v.openWins != 0 {
+		t.Fatalf("vfs sees %d open windows after the retried commit (a double close or a missed one)", v.openWins)
+	}
+	// Window buffers are mapping memory: the next batch's slab pool must
+	// not have adopted the committed window page's slice (poisonRecycled
+	// would stomp the committed bytes right here).
+	id2, b2 := p.AllocPage()
+	for i := range b2 {
+		b2[i] = 0xFF
+	}
+	if got := p.Page(id); got == nil || got[0] != 0x5C {
+		t.Fatalf("slab pool aliased a committed window page (id %d stomped via id2 %d)", id, id2)
+	}
+	p.Abort()
+	if v.wroteAfterClose {
+		t.Fatal("retry or the following batch wrote into a closed window")
+	}
+	rp, err := Open("", Options{MaxSize: 1 << 24, vfs: v.reboot()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rp.VerifyPage(id); err != nil {
+		t.Fatalf("digest after retried commit: %v", err)
+	}
+}
+
+// TestWindowAlignmentGuard: on an OS whose page exceeds the pager page,
+// a run that is not OS-page-aligned in offset or length is refused
+// (slab fallback), never opened over neighbours; an aligned run opens.
+func TestWindowAlignmentGuard(t *testing.T) {
+	v := newMemVFS()
+	v.osPage = 16384
+	p, err := Open("", Options{MaxSize: 1 << 24, vfs: v})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// highWater is 2 (the meta pages): offset 8192 is misaligned to
+	// 16K, and a 3-page run is misaligned in length.
+	if _, _, ok := p.AllocWindowRun(3); ok {
+		t.Fatal("misaligned-length window opened")
+	}
+	if _, _, ok := p.AllocWindowRun(4); ok {
+		t.Fatal("misaligned-offset window opened")
+	}
+	// Advance the frontier to an aligned offset with a slab run: now a
+	// 3-page run is aligned in offset but not length — refused by the
+	// length guard alone — and a 4-page (16K) window is aligned in both.
+	p.AllocRun(2) // frontier now 4 -> offset 16384
+	if _, _, ok := p.AllocWindowRun(3); ok {
+		t.Fatal("aligned-offset misaligned-length window opened")
+	}
+	id, _, ok := p.AllocWindowRun(4)
+	if !ok || id != 4 {
+		t.Fatalf("aligned window refused (ok=%v id=%d)", ok, id)
+	}
+	if v.openWins != 1 {
+		t.Fatalf("vfs sees %d open windows", v.openWins)
+	}
+	p.Abort()
+}
+
+// TestWindowCloseFailureRetried: a failed protect-back keeps the window
+// recorded open, the commit reports the error, and the retry closes it
+// — a writable page is never published.
+func TestWindowCloseFailureRetried(t *testing.T) {
+	v := newMemVFS()
+	p, err := Open("", Options{MaxSize: 1 << 24, vfs: v})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, buf, ok := p.AllocWindowRun(1)
+	if !ok {
+		t.Fatal("window refused")
+	}
+	copy(buf, payload(p.PageSize(), 1, 0))
+	v.failClose = 1
+	if err := p.Commit(id); err == nil {
+		t.Fatal("commit succeeded through a failed window close")
+	}
+	if p.openWindows() != 1 || v.openWins != 1 {
+		t.Fatalf("failed close forgot the window: %d recorded, %d at vfs", p.openWindows(), v.openWins)
+	}
+	if err := p.Commit(id); err != nil {
+		t.Fatalf("retry: %v", err)
+	}
+	if p.openWindows() != 0 || v.openWins != 0 {
+		t.Fatalf("retry left windows open: %d recorded, %d at vfs", p.openWindows(), v.openWins)
+	}
+	rp, err := Open("", Options{MaxSize: 1 << 24, vfs: v.reboot()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := rp.Page(id); got == nil || !bytes.Equal(got, payload(rp.PageSize(), 1, 0)) {
+		t.Fatal("window page wrong after retried close")
+	}
+}
+
+// TestWindowCheckpointMidBatch: an anchored-mode Checkpoint while the
+// next batch holds an open window is legal — the barrier flushes
+// unreferenced in-flight bytes, the slot names only committed state —
+// and the window stays writable and commits afterwards.
+func TestWindowCheckpointMidBatch(t *testing.T) {
+	v := newMemVFS()
+	p, err := Open("", Options{MaxSize: 1 << 24, Anchored: true, vfs: v})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := commitGenWindowed(t, p, 1); err != nil {
+		t.Fatal(err)
+	}
+	id, buf, ok := p.AllocWindowRun(2)
+	if !ok {
+		t.Fatal("window refused")
+	}
+	copy(buf[:p.PageSize()], payload(p.PageSize(), 2, 0))
+	if err := p.Checkpoint(); err != nil {
+		t.Fatal(err)
+	}
+	if !v.syncedOpenWindows {
+		t.Fatal("harness: the mid-batch checkpoint did not run with the window open")
+	}
+	if p.openWindows() != 1 {
+		t.Fatal("checkpoint closed the open batch's window")
+	}
+	// Recovery at this point sees gen 1 only.
+	rp, err := Open("", Options{MaxSize: 1 << 24, vfs: v.reboot()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := rp.Page(id); got != nil {
+		t.Fatal("in-flight window page visible after a mid-batch checkpoint")
+	}
+	// The window is still writable: finish and commit.
+	copy(buf[p.PageSize():], payload(p.PageSize(), 2, 1))
+	if err := p.Commit(id); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Checkpoint(); err != nil {
+		t.Fatal(err)
+	}
+	if v.wroteAfterClose {
+		t.Fatal("a closed window was written")
+	}
+	rp2, err := Open("", Options{MaxSize: 1 << 24, vfs: v.reboot()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := rp2.Page(id + 1); got == nil || !bytes.Equal(got, payload(rp2.PageSize(), 2, 1)) {
+		t.Fatal("window commit after mid-batch checkpoint wrong")
+	}
+}
+
+// TestWindowAnchored: anchored-mode commits close their windows at
+// commit (in-memory publication is publication), and the checkpoint
+// barrier covers the window bytes.
+func TestWindowAnchored(t *testing.T) {
+	v := newMemVFS()
+	p, err := Open("", Options{MaxSize: 1 << 24, Anchored: true, vfs: v})
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err := commitGenWindowed(t, p, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.openWindows() != 0 {
+		t.Fatal("anchored commit left windows open")
+	}
+	// Before the checkpoint the commit is volatile: a reboot recovers
+	// the empty database.
+	rp, err := Open("", Options{MaxSize: 1 << 24, vfs: v.reboot()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rp.Root() != 0 {
+		t.Fatalf("unanchored window commit visible after crash: root %d", rp.Root())
+	}
+	if err := p.Checkpoint(); err != nil {
+		t.Fatal(err)
+	}
+	if v.syncedOpenWindows {
+		t.Fatal("checkpoint barrier ran with a window open")
+	}
+	rp2, err := Open("", Options{MaxSize: 1 << 24, vfs: v.reboot()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := rp2.Page(root); got == nil || !bytes.Equal(got, payload(rp2.PageSize(), 1, 0)) {
+		t.Fatal("anchored window commit wrong after checkpoint recovery")
+	}
+}
+
+// TestWindowCrashScheduleEveryPoint is the crash sweep over windowed
+// commits: at every schedule point, with three tear shapes, recovery
+// lands exactly on the newest durable generation — window writes that
+// never reached a barrier are invisible, ones covered by a returned
+// commit survive.
+func TestWindowCrashScheduleEveryPoint(t *testing.T) {
+	golden := newMemVFS()
+	p, err := Open("", Options{MaxSize: 1 << 24, vfs: golden})
+	if err != nil {
+		t.Fatal(err)
+	}
+	genRoots := map[node.PageID]int{}
+	for gen := 1; gen <= 3; gen++ {
+		root, err := commitGenWindowed(t, p, gen)
+		if err != nil {
+			t.Fatal(err)
+		}
+		genRoots[root] = gen
+	}
+	if golden.syncedOpenWindows {
+		t.Fatal("golden run: a barrier ran with a window open")
+	}
+	totalOps := golden.ops
+	if totalOps < 10 {
+		t.Fatalf("golden run only %d ops; harness broken", totalOps)
+	}
+	for crashAt := 0; crashAt < totalOps; crashAt++ {
+		for _, tear := range []int{0, 13, 1 << 20} {
+			v := newMemVFS()
+			v.crashAt = crashAt
+			v.tearAt = tear
+			p, err := Open("", Options{MaxSize: 1 << 24, vfs: v})
+			maxDurableGen := -1
+			if err == nil {
+				for gen := 1; gen <= 3; gen++ {
+					if _, err := commitGenWindowed(t, p, gen); err != nil {
+						break
+					}
+					maxDurableGen = gen
+				}
+			}
+			rv := v.reboot()
+			rp, err := Open("", Options{MaxSize: 1 << 24, vfs: rv})
+			if err != nil {
+				if errors.Is(err, file.ErrNoValidMeta) && maxDurableGen == -1 {
+					continue
+				}
+				t.Fatalf("crashAt %d tear %d: recovery failed: %v (max durable gen %d)",
+					crashAt, tear, err, maxDurableGen)
+			}
+			gen := checkState(t, rp, genRoots)
+			if gen < maxDurableGen {
+				t.Fatalf("crashAt %d tear %d: recovered gen %d below durable gen %d",
+					crashAt, tear, gen, maxDurableGen)
+			}
+			if gen > maxDurableGen {
+				t.Fatalf("crashAt %d tear %d: recovered gen %d beyond durable gen %d",
+					crashAt, tear, gen, maxDurableGen)
+			}
+		}
+	}
+}
+
+// slabOnlyVFS hides memVFS's window capability: the provider must fall
+// back to slab allocation without a window ever being requested.
+type slabOnlyVFS struct{ vfs }
+
+// TestWindowRefusalPaths: every refusal path of AllocWindowRun — the
+// build/bench switch, a vfs without the capability, a run past MaxSize
+// — reports ok=false with nothing allocated (frontier, pool, and
+// vfs state untouched), and the batch proceeds on the slab path.
+func TestWindowRefusalPaths(t *testing.T) {
+	v := newMemVFS()
+	p, err := Open("", Options{MaxSize: 1 << 24, vfs: v})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hw := p.highWater
+	forceSlab = true
+	defer func() { forceSlab = false }()
+	if _, _, ok := p.AllocWindowRun(2); ok {
+		t.Fatal("window opened under forceSlab")
+	}
+	forceSlab = false
+	if p.highWater != hw || v.openWins != 0 || len(p.batchAllocs) != 0 {
+		t.Fatal("refused window left allocation state behind")
+	}
+	// Past MaxSize: MaxSize/pageSize pages minus the meta head, plus one.
+	if _, _, ok := p.AllocWindowRun(int(p.maxSize/int64(p.pageSize)) - metaPages + 1); ok {
+		t.Fatal("window opened past MaxSize")
+	}
+	if p.highWater != hw || v.openWins != 0 {
+		t.Fatal("MaxSize refusal left allocation state behind")
+	}
+	// A vfs without the capability.
+	sp, err := Open("", Options{MaxSize: 1 << 24, vfs: slabOnlyVFS{newMemVFS()}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, ok := sp.AllocWindowRun(2); ok {
+		t.Fatal("window opened on a vfs without the capability")
+	}
+	id, buf := sp.AllocRun(2)
+	copy(buf, payload(sp.PageSize(), 1, 0))
+	if err := sp.Commit(id); err != nil {
+		t.Fatal(err)
+	}
+	if got := sp.Page(id); !bytes.Equal(got, payload(sp.PageSize(), 1, 0)) {
+		t.Fatal("slab-only commit content wrong")
+	}
+}
+
+// TestWindowBatchMixed: a batch mixing a window run, a slab page above
+// it, and a slab page below it commits every page, closes exactly the
+// window (never a slab range), and counts no reuse for fresh runs.
+func TestWindowBatchMixed(t *testing.T) {
+	v := newMemVFS()
+	p, err := Open("", Options{MaxSize: 1 << 24, vfs: v})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lo, lb := p.AllocPage()
+	copy(lb, payload(p.PageSize(), 3, 0))
+	wid, wb, ok := p.AllocWindowRun(2)
+	if !ok {
+		t.Fatal("window refused")
+	}
+	copy(wb[:p.PageSize()], payload(p.PageSize(), 3, 1))
+	copy(wb[p.PageSize():], payload(p.PageSize(), 3, 2))
+	hi, hb := p.AllocPage()
+	copy(hb, payload(p.PageSize(), 3, 3))
+	if p.ReusedPages() != 0 {
+		t.Fatalf("fresh allocations counted as reused: %d", p.ReusedPages())
+	}
+	if err := p.Commit(wid); err != nil {
+		t.Fatal(err)
+	}
+	if v.openWins != 0 {
+		t.Fatalf("vfs sees %d open windows after commit", v.openWins)
+	}
+	rp, err := Open("", Options{MaxSize: 1 << 24, vfs: v.reboot()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, id := range []node.PageID{lo, wid, wid + 1, hi} {
+		if got := rp.Page(id); got == nil || !bytes.Equal(got, payload(rp.PageSize(), 3, i)) {
+			t.Fatalf("page %d (index %d) wrong after recovery", id, i)
+		}
+	}
+}
+
+// TestWindowStateDoesNotOutliveBatch: window bookkeeping is batch
+// state — a page id that was a window page in one batch and is a slab
+// page in a later one is written by the later commit, and a reused
+// page's in-place eligibility does not survive its batch.
+func TestWindowStateDoesNotOutliveBatch(t *testing.T) {
+	v := newMemVFS()
+	p, err := Open("", Options{MaxSize: 1 << 24, vfs: v})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Batch 1: a window run, committed.
+	wid, wb, ok := p.AllocWindowRun(2)
+	if !ok {
+		t.Fatal("window refused")
+	}
+	copy(wb, payload(p.PageSize(), 1, 0))
+	if err := p.Commit(wid); err != nil {
+		t.Fatal(err)
+	}
+	if p.Writable(wid) != nil {
+		t.Fatal("committed window page still writable")
+	}
+	// Batch 2: retire it and commit; batch 3: the same ids come back
+	// through the log as a SLAB run.
+	next, err := commitGen(t, p, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.Retire(wid, wid+1)
+	if err := p.Commit(next); err != nil {
+		t.Fatal(err)
+	}
+	id, buf := p.AllocRun(2)
+	if id != wid {
+		t.Fatalf("expected the retired window run %d back, got %d", wid, id)
+	}
+	if p.Writable(id) == nil {
+		t.Fatal("reused slab page not writable in its own batch")
+	}
+	copy(buf[:p.PageSize()], payload(p.PageSize(), 4, 0))
+	copy(buf[p.PageSize():], payload(p.PageSize(), 4, 1))
+	if err := p.Commit(id); err != nil {
+		t.Fatal(err)
+	}
+	if p.Writable(id) != nil {
+		t.Fatal("reused page writable after its batch committed")
+	}
+	rp, err := Open("", Options{MaxSize: 1 << 24, vfs: v.reboot()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := rp.Page(id); got == nil || !bytes.Equal(got, payload(rp.PageSize(), 4, 0)) {
+		t.Fatal("slab page at a former window id not written")
+	}
+	if got := rp.Page(id + 1); got == nil || !bytes.Equal(got, payload(rp.PageSize(), 4, 1)) {
+		t.Fatal("slab page at a former window id not written (second page)")
+	}
+}

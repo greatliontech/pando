@@ -20,8 +20,10 @@ Under construction, most tiers live: pages, pager, copy-on-write tree,
 cursors, the registry and public DB surface (group commit),
 reclamation — pinned snapshots, the retired-page log, free-page reuse,
 DropTree, the anchored sync mode (in-memory commits with durable
-checkpoints) — and epsilon buffering (per-tree B-epsilon interior
-buffers with merged scans; an unbuffered tree pays nothing). Crash
+checkpoints) — epsilon buffering (per-tree B-epsilon interior
+buffers with merged scans; an unbuffered tree pays nothing), and
+bulk load (a bottom-up builder writing through map-write windows,
+with large values taking the same path). Crash
 safety is exercised three ways: a fault-injecting vfs sweep, mutation
 testing, and a deterministic-simulation tier (`scripts/test-dst.sh`)
 running the real engine under seed-swept crash schedules. The

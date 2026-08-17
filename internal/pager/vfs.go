@@ -36,6 +36,29 @@ type vfs interface {
 	Close() error
 }
 
+// windowedVFS is the optional fresh-region write capability: making a
+// range of the read-only mapping writable so a builder writes its pages
+// in place instead of through slab buffers and pwrite. Soundness rides
+// on the caller's discipline — a window covers only in-flight pages,
+// never anything a committed meta reaches — and on WindowOpen ensuring
+// backing storage exists before the first map write: a write fault on
+// an unallocatable hole is SIGBUS, an unrecoverable crash in Go, where
+// the slab path's pwrite would return ENOSPC as an error. A vfs that
+// does not implement this (or a build that disables it) falls back to
+// the slab path with identical semantics.
+type windowedVFS interface {
+	// OSPageSize is the protection granularity: a window's offset and
+	// length must be multiples of it, or mprotect would round the range
+	// outward over neighbouring pages that may be live.
+	OSPageSize() int64
+	// WindowOpen makes m[off:off+length] writable with backing storage
+	// allocated. On error nothing is writable and the caller falls back.
+	WindowOpen(m []byte, off, length int64) error
+	// WindowClose protects the range back to read-only. Called before
+	// the commit's data barrier, so nothing publishable is writable.
+	WindowClose(m []byte, off, length int64) error
+}
+
 // osVFS is the production implementation over one *os.File. It speaks
 // the std syscall package, not x/sys: the deterministic-simulation
 // toolchain models mmap/munmap only through syscall's managed entry
@@ -92,6 +115,27 @@ func (v *osVFS) Map(maxSize int64) ([]byte, error) {
 }
 
 func (v *osVFS) Unmap(m []byte) error { return syscall.Munmap(m) }
+
+func (v *osVFS) OSPageSize() int64 { return int64(os.Getpagesize()) }
+
+// WindowOpen allocates backing blocks for the range (mode 0: real
+// allocation, extending the file if needed — the SIGBUS guard), then
+// opens the write window over the shared mapping. Both syscalls are
+// linux-first like Fdatasync above.
+func (v *osVFS) WindowOpen(m []byte, off, length int64) error {
+	if err := syscall.Fallocate(int(v.f.Fd()), 0, off, length); err != nil {
+		return fmt.Errorf("pager: fallocate window [%d,+%d): %w", off, length, err)
+	}
+	if err := syscall.Mprotect(m[off:off+length], syscall.PROT_READ|syscall.PROT_WRITE); err != nil {
+		return fmt.Errorf("pager: mprotect window [%d,+%d): %w", off, length, err)
+	}
+	return nil
+}
+
+// WindowClose protects the range back to read-only.
+func (v *osVFS) WindowClose(m []byte, off, length int64) error {
+	return syscall.Mprotect(m[off:off+length], syscall.PROT_READ)
+}
 
 func (v *osVFS) Size() (int64, error) {
 	st, err := v.f.Stat()

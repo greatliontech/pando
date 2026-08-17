@@ -115,3 +115,51 @@ func BenchmarkUpdateGroupCommit(b *testing.B) {
 	st := db.Stats()
 	b.ReportMetric(float64(st.Updates)/float64(max(1, st.Commits)), "updates/commit")
 }
+
+// BenchmarkBulkLoad: one commit installing N sorted pairs — the
+// zone-transfer / snapshot-install shape — through Load versus the
+// same pairs put one by one in one transaction. Reports ns per pair.
+func BenchmarkBulkLoad(b *testing.B) {
+	const n = 100000
+	keys := make([]string, n)
+	for i := range keys {
+		keys[i] = fmt.Sprintf("example.com/host-%07d/A", i)
+	}
+	val := func(k string) string { return "rdata-" + k[len(k)-9:] }
+	run := func(b *testing.B, load bool) {
+		for i := 0; i < b.N; i++ {
+			b.StopTimer()
+			path := b.TempDir() + "/bl.pando"
+			db, err := Open(path, Options{})
+			if err != nil {
+				b.Fatal(err)
+			}
+			b.StartTimer()
+			err = db.Update(func(tx *Tx) error {
+				tr, err := tx.CreateTree("z", TreeConfig{})
+				if err != nil {
+					return err
+				}
+				if load {
+					return tr.Load(loadSource(keys, val))
+				}
+				for _, k := range keys {
+					if err := tr.Put([]byte(k), []byte(val(k))); err != nil {
+						return err
+					}
+				}
+				return nil
+			})
+			b.StopTimer()
+			if err != nil {
+				b.Fatal(err)
+			}
+			db.Close()
+			os.Remove(path)
+			b.StartTimer()
+		}
+		b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N)/n, "ns/pair")
+	}
+	b.Run("load", func(b *testing.B) { run(b, true) })
+	b.Run("put", func(b *testing.B) { run(b, false) })
+}

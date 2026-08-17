@@ -57,10 +57,10 @@ type mergeCursor struct {
 	t   *Tree
 	gen uint64
 
-	lv    []mLevel
-	ents  []mEnt
+	lv     []mLevel
+	ents   []mEnt
 	earena []byte // key arena for ents, reset per leaf landing
-	li    int
+	li     int
 
 	key     []byte // current key, owned
 	val     []byte // borrowed value (nil when ve != nil)
@@ -120,21 +120,48 @@ func (m *mergeCursor) pageOf(id node.PageID) ([]byte, bool) {
 }
 
 // pushLevel decodes a branch page into a level: children and their low
-// boundaries (separator keys, copied — overflow separators use their
-// resident bytes, which order correctly up to the tie the comparator
-// resolves during descent).
+// boundaries — full separator keys, copied. An overflow separator's
+// resident bytes are NOT enough here: the lows are compared against
+// full keys with plain byte order everywhere the walk uses them
+// (frontier bounds, child search, predecessor candidates), and resident
+// prefixes tie among themselves — a chain of keys sharing a resident-
+// length prefix would collapse every boundary to one value and the
+// walk would skip subtrees. The tail is read from the extent once per
+// level push. A read failure fails the cursor.
 func (m *mergeCursor) pushLevel(id node.PageID, b []byte) *mLevel {
 	m.lv = append(m.lv, mLevel{id: id, page: b, curAt: -1})
 	lv := &m.lv[len(m.lv)-1]
-	lv.kids = append(lv.kids, m.t.branch.Ptr0(&m.t.cfg, b))
-	lv.lows = append(lv.lows, nil)
-	var kb []byte
-	m.t.branch.DecodeAll(&m.t.cfg, b, &kb, func(s node.Sep) {
-		lv.kids = append(lv.kids, s.Ptr)
-		lv.lows = append(lv.lows, bytes.Clone(s.Key))
-	})
+	lv.kids, lv.lows = m.branchChildren(b, lv.kids, lv.lows)
 	lv.mcnt = m.t.bb.BufferCount(&m.t.cfg, b)
 	return lv
+}
+
+// branchChildren appends a branch page's children and their full low
+// keys (nil for the below-first child) to kids/lows. Overflow
+// separators are materialized through their extent; a read failure
+// fails the cursor and the returned lows are not to be trusted.
+func (m *mergeCursor) branchChildren(b []byte, kids []node.PageID, lows [][]byte) ([]node.PageID, [][]byte) {
+	kids = append(kids, m.t.branch.Ptr0(&m.t.cfg, b))
+	lows = append(lows, nil)
+	var kb []byte
+	var extErr error
+	m.t.branch.DecodeAll(&m.t.cfg, b, &kb, func(s node.Sep) {
+		kids = append(kids, s.Ptr)
+		low := bytes.Clone(s.Key)
+		if s.KeyExt != nil && extErr == nil {
+			tail, err := m.t.keyTail(*s.KeyExt)
+			if err != nil {
+				extErr = err
+			} else {
+				low = append(low, tail...)
+			}
+		}
+		lows = append(lows, low)
+	})
+	if extErr != nil {
+		m.fail(extErr)
+	}
+	return kids, lows
 }
 
 // msgAt returns level lv's message i.
@@ -253,8 +280,6 @@ func (m *mergeCursor) descendFrom(id node.PageID, bound []byte) bool {
 		}
 	}
 }
-
-
 
 // frontier returns the low boundary of the nearest unexplored sibling
 // subtree, walking from the deepest level up; nil means none (the walk
@@ -530,15 +555,10 @@ func (m *mergeCursor) predCandidate(bound []byte) ([]byte, bool) {
 			m.fail(errSidecarUnconsumed(id))
 			return false
 		}
-		var kids []node.PageID
-		var lows [][]byte
-		kids = append(kids, m.t.branch.Ptr0(&m.t.cfg, b))
-		lows = append(lows, nil)
-		var kb []byte
-		m.t.branch.DecodeAll(&m.t.cfg, b, &kb, func(s node.Sep) {
-			kids = append(kids, s.Ptr)
-			lows = append(lows, bytes.Clone(s.Key))
-		})
+		kids, lows := m.branchChildren(b, nil, nil)
+		if m.err != nil {
+			return false
+		}
 		// Walk children right-to-left starting at the one covering
 		// bound; once a scanned child's low is at or below the best
 		// candidate, no earlier child can improve on it.

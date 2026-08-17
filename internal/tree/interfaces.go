@@ -170,6 +170,14 @@ type PageWriter interface {
 	// AllocRun allocates n physically consecutive pages, returning the
 	// first id and one contiguous writable buffer for the whole run.
 	AllocRun(n int) (node.PageID, []byte)
+	// AllocWindowRun is AllocRun whose buffer is the file mapping under
+	// a write window — the fresh-region path for builders producing
+	// whole pages (bulk load), saving the slab copy. ok=false means the
+	// provider cannot (platform, build, alignment) and nothing was
+	// allocated; the caller falls back to AllocRun with identical
+	// semantics. The buffer is writable only until the batch commits,
+	// aborts, or rolls back past the allocation.
+	AllocWindowRun(n int) (node.PageID, []byte, bool)
 	// AllocExtent allocates an overflow run for contentLen extent bytes:
 	// a head page plus enough follower pages, returning the head id, the
 	// head's page buffer, and the content buffer spanning exactly the

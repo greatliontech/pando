@@ -17,13 +17,6 @@ be pulled in; a bare number names a chunk of the active plan
   apply-batch pattern and space amplification under a long-lived pin,
   pando vs Pebble on identical traces; further comparisons and the swap
   acceptance parked alongside. *Lands: 15.*
-- **[map-write-windows](map-write-windows.md)** — fresh-region builders
-  (bulk load, large overflow runs, compaction relocation) write through
-  an mprotect window instead of the slab; four mandatory soundness
-  conditions, two contract touchpoints. Bulk load (bottom-up,
-  slab-bypassing, with the indexed merge-sort variant as consumer-side
-  reference) and the overflow-run writer land with the window
-  mechanism; relocation rides chunk 12. *Lands: 8.*
 - **[mmap-reservation-model](mmap-reservation-model.md)** — one contiguous
   mapping at MaxSize, ftruncate growth, remap forbidden by the borrowed-
   slice contract; segments retired to platform fallback; PROT_NONE
@@ -40,6 +33,11 @@ be pulled in; a bare number names a chunk of the active plan
   write-amplification numbers); what remains is the flush-policy
   surface: sidecar arming, the buffer fence plumb, drain-variant
   selection, right-edge bias under drains. *Lands: 11.*
+- **[merge-cursor-backward-cost](merge-cursor-backward-cost.md)** — the
+  buffered tree's backward cursor steps (Prev, Last, SeekLT) re-run a
+  predecessor search from the root each step: ~1.4 ms/step measured on
+  a depth-3 tree vs ~25 ns forward; unbuffered trees unaffected.
+  *Lands: 14.*
 - **[subset-persistence-crash-model](subset-persistence-crash-model.md)**
   — both crash harnesses (memVFS, simulation host) model unsynced writes
   as all-lost; real power loss persists arbitrary subsets. The engine's
