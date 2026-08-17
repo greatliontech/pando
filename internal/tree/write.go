@@ -344,13 +344,11 @@ func (t *Tree) splitLeaf(page []byte, e node.Entry, rightEdge bool) (up *node.Se
 		}
 		bcfg.GroupTarget = min(bcfg.GroupTarget*2, node.GroupCap(cfg))
 		t.splitEscalations++
+		// A set that would fit ONE page at the escalated cadence still
+		// splits: absorbing it here would be an untested silent rewrite
+		// of the hot path for a state no measured workload reaches —
+		// the cost is one legal half-full sibling.
 		kmax = t.leaf.Build(&bcfg, stage, ents)
-		if kmax == n {
-			// The whole set fits one page at the escalated cadence: no
-			// split at all — the rebuild absorbs the insert.
-			copy(page[:cfg.PageSize], stage)
-			return nil, appendedLast, nil
-		}
 	}
 	rid, rbuf := t.w.AllocRun(1)
 	if t.leaf.Build(&bcfg, page, ents[:k]) != k {

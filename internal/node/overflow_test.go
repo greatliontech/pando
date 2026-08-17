@@ -292,7 +292,24 @@ func TestLeafOverflowGolden(t *testing.T) {
 // every page type at the derived T, and Validate rejects above it.
 func TestInlineThresholdDerivation(t *testing.T) {
 	for _, ps := range []int{4096, 65536} {
-		cfg := &Config{PageSize: ps, GroupTarget: 6, Checksums: true}
+		for _, sw := range []int{0, 8} {
+			for _, cks := range []bool{true, false} {
+				testInlineThresholdDerivation(t, ps, sw, cks)
+			}
+		}
+	}
+}
+
+// testInlineThresholdDerivation pins the two-worst-case-entries
+// guarantee for one config across every leaf and branch layout — the
+// derivation must account for the suffix-bounds pair and the checksum
+// reserve, and the buffered branch's empty buffer must cost nothing
+// against it. The bulk loader's termination leans on the branch half:
+// a level whose page could hold only one separator would strand a lone
+// child.
+func testInlineThresholdDerivation(t *testing.T, ps, sw int, cks bool) {
+	{
+		cfg := &Config{PageSize: ps, GroupTarget: 6, SuffixWidth: sw, Checksums: cks}
 		T := DeriveInlineT(cfg)
 		if T < 200 {
 			t.Fatalf("derived T=%d implausibly small at page size %d", T, ps)
@@ -323,7 +340,16 @@ func TestInlineThresholdDerivation(t *testing.T) {
 		for _, b := range branchLayouts() {
 			page := make([]byte, cfg.PageSize)
 			if got := b.Build(cfg, page, seps, 9); got != 2 {
-				t.Fatalf("%s@%d: %d of 2 worst-case separators fit at T=%d", branchName(b), ps, got, T)
+				t.Fatalf("%s@%d/sw%d/cks%v: %d of 2 worst-case separators fit at T=%d", branchName(b), ps, sw, cks, got, T)
+			}
+		}
+		{
+			// The buffered branch: bit-valid segregated with an empty
+			// buffer — same two-separator floor.
+			bb := BranchBuffered{}
+			page := make([]byte, cfg.PageSize)
+			if got := bb.Build(cfg, page, seps, 9); got != 2 {
+				t.Fatalf("buffered@%d/sw%d/cks%v: %d of 2 worst-case separators fit at T=%d", ps, sw, cks, got, T)
 			}
 		}
 		cfg.InlineT = T + 1

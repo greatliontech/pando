@@ -106,12 +106,8 @@ type loadLevel struct {
 
 	// Levels >= 1: seps[0] is the page's below-first child, its Key the
 	// separator the page promotes to the parent (nil for the level's
-	// first page); seps[1:] are the page's separators. built counts
-	// the level's finalized pages: a lone remaining child on a level
-	// that built nothing IS the level (it collapses away); on a level
-	// that built pages it needs a page of its own.
-	seps  []node.Sep
-	built int
+	// first page); seps[1:] are the page's separators.
+	seps []node.Sep
 }
 
 func (ld *loader) run(next func() (key, val []byte, ok bool, err error)) (node.PageID, error) {
@@ -324,9 +320,10 @@ func (ld *loader) addSep(lv int, s node.Sep) error {
 
 // finalizeBranch closes level lv's page holding seps[0] as ptr0 and
 // seps[1:n+1] as separators; seps[n+1] heads the next page. A page is
-// never closed leaving exactly one separator behind when it can spare
-// one: a lone remainder at stream end would otherwise become a
-// zero-separator page.
+// never closed leaving exactly one separator behind: it spares one
+// instead — combined with every page fitting at least two separators
+// (the inline threshold's guarantee), no level can end with a lone
+// child, which is what lets finish treat that state as corruption.
 func (ld *loader) finalizeBranch(lv, n int) error {
 	l := ld.levels[lv]
 	if len(l.seps)-(n+1) == 1 && n > 1 {
@@ -335,7 +332,6 @@ func (ld *loader) finalizeBranch(lv, n int) error {
 			return fmt.Errorf("%w: branch subset failed to rebuild", ErrCorrupt)
 		}
 	}
-	l.built++
 	if err := ld.t.recomputeBranchBounds(l.page); err != nil {
 		return err
 	}
@@ -386,10 +382,10 @@ func (ld *loader) finish() (node.PageID, error) {
 			return 0, err
 		}
 	}
-	// Levels above: each flushes its remainder; a level whose remainder
-	// is exactly one child (a lone below-first pointer) collapses —
-	// that child is the level's whole content, and if nothing sits
-	// above, it is the root.
+	// Levels above: each flushes its remainder — a full build of what
+	// is pending returns the root at the top level and promotes one
+	// separator otherwise; a level can never end with a lone child (see
+	// the loud check below), so those are the only endings.
 	for lv := 1; lv < len(ld.levels); lv++ {
 		l := ld.levels[lv]
 		for len(l.seps) > 1 {
@@ -421,37 +417,15 @@ func (ld *loader) finish() (node.PageID, error) {
 				return 0, err
 			}
 		}
-		if len(l.seps) == 1 {
-			if l.built == 0 {
-				// The level's only child: the level collapses to it.
-				if lv == len(ld.levels)-1 {
-					return l.seps[0].Ptr, nil
-				}
-				if err := ld.addSep(lv+1, l.seps[0]); err != nil {
-					return 0, err
-				}
-				l.seps = nil
-				continue
-			}
-			// A lone remainder beside finalized pages (finalizeBranch
-			// spares one when it can; a page that fit only one
-			// separator cannot): a page of its own — below-first
-			// pointer, no separators — keeps every leaf at one depth.
-			if l.page == nil {
-				id, page, err := ld.nextPage()
-				if err != nil {
-					return 0, err
-				}
-				l.pageID, l.page = id, page
-			}
-			ld.t.branch.Build(&ld.t.cfg, l.page, nil, l.seps[0].Ptr)
-			if err := ld.t.recomputeBranchBounds(l.page); err != nil {
-				return 0, err
-			}
-			if err := ld.promote(lv, node.Entry{Key: l.seps[0].Key, KeyExt: l.seps[0].KeyExt}, l.pageID); err != nil {
-				return 0, err
-			}
-			l.seps = nil
+		// A level cannot end holding a lone child: every page fits two
+		// worst-case separators (the inline threshold is derived to
+		// guarantee it), so finalizeBranch's spare-one adjustment always
+		// applies where a remainder of one could otherwise arise, and
+		// the level loop's endings are the full-build returns above.
+		// Falling through with residue is therefore corruption-grade —
+		// loud, not silently handled.
+		if len(l.seps) != 0 {
+			return 0, fmt.Errorf("%w: bulk load level %d ended with %d separators", ErrCorrupt, lv, len(l.seps))
 		}
 	}
 	return 0, fmt.Errorf("%w: bulk load finished without a root", ErrCorrupt)

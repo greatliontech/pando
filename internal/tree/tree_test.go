@@ -702,6 +702,7 @@ func TestLeafSplitDenserThanRebuild(t *testing.T) {
 	// segregated leaves hit it around 700 shared bytes, interleaved ones
 	// only near the inline threshold (~1900 of T=2003), where a single
 	// escalated group is the only feasible encoding.
+	escalated := map[string]bool{}
 	for _, plen := range []int{700, 1900} {
 		prefix := strings.Repeat("k", plen)
 		for _, lc := range layoutCases() {
@@ -734,10 +735,6 @@ func TestLeafSplitDenserThanRebuild(t *testing.T) {
 	}
 }
 
-// escalated records, per layout, whether TestLeafSplitDenserThanRebuild
-// saw a cadence escalation in any of its workloads.
-var escalated = map[string]bool{}
-
 // TestBranchSplitFullFormMedian pins the branch split whose median is
 // the merge's INCOMING separator — already full-form — where decoded
 // medians are resident-form: the promotion must not append the extent
@@ -763,6 +760,15 @@ func TestBranchSplitFullFormMedian(t *testing.T) {
 					t.Fatal(err)
 				}
 				oracle[k] = "v"
+			}
+			// Vacuity witness: under the plain branch (no prefix
+			// compression) the fixture's puts must split branches or
+			// the median path never ran. The segregated branch
+			// compresses the shared prefix away and stays shallow here;
+			// its median coverage rides the churn oracle's overflow
+			// shape.
+			if d := treeDepth(t, tr); d < 4 && lc.branch.Type() == (node.BranchPlain{}).Type() {
+				t.Fatalf("fixture built depth %d; the branch-split median path was not reached", d)
 			}
 			checkAgainst(t, tr, oracle, rand.New(rand.NewPCG(11, 1)))
 		})

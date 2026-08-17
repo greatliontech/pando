@@ -73,12 +73,17 @@ func loadShapes() []opShape {
 	}
 	// Heavy separators: keys past the inline threshold, so separators
 	// are overflow forms whose resident portion nearly fills a branch
-	// page — one separator per page, fanout two. Levels then end with
-	// forced lone remainders and single-child collapses: the builder's
-	// endgame paths run instead of the full-build fast paths.
+	// page. The derived threshold guarantees exactly two such
+	// separators fit (never one — the loader's termination leans on
+	// it), so fanout is the guaranteed minimum: three children per
+	// branch, mid-stream branch finalizes at every level, and the
+	// deepest trees per entry count. Suffix bounds and checksums are
+	// on so their reserves participate in that arithmetic.
 	heavy := opShape{
 		name: "heavysep",
-		cfg:  func() node.Config { return node.Config{PageSize: 4096, GroupTarget: 16} },
+		cfg: func() node.Config {
+			return node.Config{PageSize: 4096, GroupTarget: 16, SuffixWidth: 8, Checksums: true}
+		},
 		key: func(rng *rand.Rand, i int) []byte {
 			pad := 2100 + (i*131)%256
 			return []byte(strings.Repeat("H", pad) + fmt.Sprintf("/%08d", i))
