@@ -48,7 +48,7 @@ func (t *Tree) dropSubtree(id node.PageID, depth int) error {
 		t.kb = t.kb[:0]
 		t.leaf.DecodeAll(&t.cfg, b, &t.kb, func(k, v []byte, ke *node.KeyExtentRef, ve *node.ExtentRef) {
 			if ke != nil {
-				t.retireExtent(node.ExtentRef{Page: ke.Page, Len: uint64(ke.Len) - uint64(t.inlineT)})
+				t.retireKeyExtent(ke)
 			}
 			if ve != nil {
 				t.retireExtent(*ve)
@@ -70,7 +70,7 @@ func (t *Tree) dropSubtree(id node.PageID, depth int) error {
 	t.kb = t.kb[:0]
 	t.branch.DecodeAll(&t.cfg, b, &t.kb, func(s node.Sep) {
 		if s.KeyExt != nil {
-			t.retireExtent(node.ExtentRef{Page: s.KeyExt.Page, Len: uint64(s.KeyExt.Len) - uint64(t.inlineT)})
+			t.retireKeyExtent(s.KeyExt)
 		}
 		kids = append(kids, s.Ptr)
 	})

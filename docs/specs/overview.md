@@ -96,9 +96,12 @@ durable structure the meta names.
 
 **REQ-core-tree-structure** (invariant): Every tree MUST be a
 single-rooted B+tree in which byte-lexicographic descent routes each
-stored key to exactly one leaf, every leaf lies at the same depth, and
-each branch separator bounds the keys of the subtrees it divides — for
-every build path: incremental writes, deletes, and bulk load alike.
+leaf-resident key to exactly one leaf, every leaf lies at the same
+depth, and each branch separator bounds the keys of the subtrees it
+divides — for every build path: incremental writes, deletes, and bulk
+load alike. A buffered tree's undelivered messages reside in interior
+buffers along their keys' descent paths, above the leaf the same
+routing will deliver them to.
 
 > This is the invariant the commit and snapshot rules cannot see: a
 > misrouted separator or an uneven collapse satisfies every durability

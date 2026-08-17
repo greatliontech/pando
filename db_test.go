@@ -1224,3 +1224,83 @@ func TestLoadUnsortedRollsBack(t *testing.T) {
 	}
 	db.Close()
 }
+
+// TestDeleteRangePublic: the range delete end to end on the real
+// pager — a prefix purge retires pages that come back through reuse,
+// the surviving contents match after reopen, and a read view refuses.
+func TestDeleteRangePublic(t *testing.T) {
+	db, path := openTemp(t, Options{})
+	keys := make([]string, 0, 30000)
+	for i := 0; i < 30000; i++ {
+		keys = append(keys, fmt.Sprintf("zone%02d/%06d", i%10, i))
+	}
+	sort.Strings(keys)
+	if err := db.Update(func(tx *Tx) error {
+		tr, err := tx.CreateTree("z", TreeConfig{})
+		if err != nil {
+			return err
+		}
+		return tr.Load(loadSource(keys, func(k string) string { return "v-" + k }))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	retiredBefore := db.Stats().RetiredPages
+	if err := db.Update(func(tx *Tx) error {
+		tr, err := tx.Tree("z")
+		if err != nil {
+			return err
+		}
+		return tr.DeleteRange([]byte("zone03/"), []byte("zone04/"))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if db.Stats().RetiredPages == retiredBefore {
+		t.Fatal("prefix purge retired nothing")
+	}
+	if err := db.View(func(tx *Tx) error {
+		tr, err := tx.Tree("z")
+		if err != nil {
+			return err
+		}
+		if _, ok, _ := tr.Get([]byte("zone03/000003")); ok {
+			return fmt.Errorf("purged key visible")
+		}
+		if err := tr.DeleteRange(nil, nil); !errors.Is(err, ErrReadOnly) {
+			return fmt.Errorf("read-view DeleteRange: %v", err)
+		}
+		if v, ok, _ := tr.Get([]byte("zone04/000004")); !ok || string(v) != "v-zone04/000004" {
+			return fmt.Errorf("survivor wrong: %q %v", v, ok)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db2, err := Open(path, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db2.Close()
+	if err := db2.View(func(tx *Tx) error {
+		tr, err := tx.Tree("z")
+		if err != nil {
+			return err
+		}
+		c := tr.Cursor()
+		n := 0
+		for ok := c.SeekGE([]byte("zone03/")); ok; ok = c.Next() {
+			if !bytes.HasPrefix(c.Key(), []byte("zone03/")) {
+				break
+			}
+			n++
+		}
+		if n != 0 || c.Err() != nil {
+			return fmt.Errorf("%d purged keys visible after reopen (%v)", n, c.Err())
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}

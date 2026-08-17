@@ -1,0 +1,47 @@
+# proto-file: proto/stipulator/v1/records.proto
+# proto-message: stipulator.v1.BindingSet
+
+bindings {
+  requirement_id: "REQ-reclaim-range-delete"
+  content_hash: "d5f2ff9933d58239049e0e9bdce2df88ed27b5787e5b82b75022ba2ef4580830"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/tree.TestDeleteRangeDifferential"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "b94a923173a8737944456b78d67a943f64447cf6f03d22c8bcd69151a5af6403"
+}
+
+bindings {
+  requirement_id: "REQ-reclaim-range-delete"
+  content_hash: "d5f2ff9933d58239049e0e9bdce2df88ed27b5787e5b82b75022ba2ef4580830"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/tree.TestDeleteRangeShapes"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "4c1e45f04d9463d6e566ce662b108ee18d96ecc43c6e0834fed23d093a3ccb04"
+}
+
+bindings {
+  requirement_id: "REQ-reclaim-range-delete"
+  content_hash: "d5f2ff9933d58239049e0e9bdce2df88ed27b5787e5b82b75022ba2ef4580830"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/tree.TestDeleteRangeBuffered"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "f405fd429c225d612cee1be51ac35358eedd94745ce8a602376eb8de74971d64"
+}
+
+bindings {
+  requirement_id: "REQ-reclaim-range-delete"
+  content_hash: "d5f2ff9933d58239049e0e9bdce2df88ed27b5787e5b82b75022ba2ef4580830"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestDeleteRangePublic"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "7843974800e11db8386121a43650636a3b34ee4e666349f5fa9b09b392045170"
+}
+
+bindings {
+  requirement_id: "REQ-reclaim-range-delete"
+  content_hash: "d5f2ff9933d58239049e0e9bdce2df88ed27b5787e5b82b75022ba2ef4580830"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/tree.Tree.DeleteRange"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "3debb79bb80f86cb07d0075e10bf029e001944240eb915993569f2bb910c9cf1"
+}

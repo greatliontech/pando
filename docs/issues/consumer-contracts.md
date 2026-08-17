@@ -3,9 +3,9 @@
 Lands: 15 — the digest informs the comparison and integration work;
 the engine-side operation sets landed (commit/write shape with the
 engine surface; the read-path set with the cursor tier), and the
-remaining engine items are scheduled chunks (range delete at 9, the
-maintenance loop at 12, the health signal with 14's composed pass);
-bulk load landed.
+remaining engine items are scheduled chunks (the maintenance loop at
+12, the health signal with 14's composed pass); bulk load and range
+delete landed.
 
 Condensed from full walks of both consumers (sources: protodb
 docs/specs/engine-interface.md, mvcc.md, pitr.md, watch.md and its
@@ -75,10 +75,11 @@ byte-lex-smaller than any suffixed key. What the engine must supply:
   (per-touched-tree O(log n)), so tens of thousands of trees is the
   sizing target, not a pathology — the predecessor's linear registry
   scan does not recur
-- range-delete subtree retirement (interior ranges within one tree,
-  O(boundary + depth^2) with extent retirement) lands at chunk 9 —
-  mindns changelog pruning and zone purge name the prefix form;
-  protodb's ranged tombstones live above the engine
+- range-delete subtree retirement landed (DeleteRange: interior
+  ranges within one tree, boundary-path rebuilds with wholesale
+  subtree retirement and extent conservation) — mindns changelog
+  pruning and zone purge use the prefix form; protodb's ranged
+  tombstones live above the engine
 - background maintenance loop (leak-reclaim sweep for quarantined
   retired-page-log residue, checksum scrub, incremental compaction)
   lands at chunk 12; which signals drive it in each consumer is still

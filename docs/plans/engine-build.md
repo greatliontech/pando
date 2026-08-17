@@ -27,7 +27,7 @@ Derived from docs/specs/overview.md and docs/specs/file-format.md.
       its second (multi-MB values bypass the slab and its budget —
       the transactions accounting touchpoint); relocation batches
       ride chunk 12.
-- [ ] 9. Engine-tier range delete: subtree/range retirement within one
+- [x] 9. Engine-tier range delete: subtree/range retirement within one
       tree (prefix form for zone purge and changelog pruning),
       O(boundary + depth^2) with extent retirement.
 - [ ] 10. Parallel apply inside group commit (concurrency rung 2):

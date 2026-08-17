@@ -9,8 +9,8 @@ be pulled in; a bare number names a chunk of the active plan
   needs (inverted-HLC version suffix, range-tombstone support, GC/lease
   machinery as layer logic, change feed), mindns's operation set with
   its latency targets, and tree-mapping guidance (wholesale drops map to
-  trees); the once-parked decisions are now scheduled chunks (range
-  delete at 9, maintenance loop at 12). *Lands: 15.*
+  trees); range delete landed, the maintenance loop is scheduled at
+  chunk 12. *Lands: 15.*
 - **[pebble-comparison](pebble-comparison.md)** — the protodb-shaped
   comparison suite, run after build-out and optimization to inform the
   swap decision (not a build gate): write amplification under the raft

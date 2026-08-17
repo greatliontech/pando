@@ -391,6 +391,20 @@ func (t *Tree) Load(next func() (key, val []byte, ok bool, err error)) error {
 	return t.tx.poison(t.t.Load(next))
 }
 
+// DeleteRange removes every key k with lo <= k < hi — the structural
+// range delete: subtrees strictly inside the range retire wholesale
+// (zone purge, changelog pruning), only the boundary paths are
+// rewritten, and work is proportional to the retired pages plus the
+// boundary entries. nil lo means from the start, nil hi through the
+// end; an empty range is a no-op. Like every write, nothing is
+// visible until the transaction commits.
+func (t *Tree) DeleteRange(lo, hi []byte) error {
+	if t.tx.w == nil {
+		return ErrReadOnly
+	}
+	return t.tx.poison(t.t.DeleteRange(lo, hi))
+}
+
 // Delete removes key's entry; ok reports whether it existed.
 func (t *Tree) Delete(key []byte) (bool, error) {
 	if t.tx.w == nil {

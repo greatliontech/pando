@@ -365,6 +365,28 @@ func (t *Tree) splitLeaf(page []byte, e node.Entry, rightEdge bool) (up *node.Se
 	return &sep, appendedLast, nil
 }
 
+// buildLeafDense encodes ents into page, escalating the rebuild group
+// cadence geometrically to the cap when the configured target cannot
+// reproduce a density in-place growth reached (the same gap the split
+// pivot search escalates over: restarts repeat shared prefixes). Loud
+// beyond the cap — the in-place path could not have produced the set
+// either.
+func (t *Tree) buildLeafDense(page []byte, ents []node.Entry) error {
+	bcfg := t.cfg
+	stage := node.StagingPage(&t.cfg, &t.sc)
+	for {
+		if t.leaf.Build(&bcfg, stage, ents) == len(ents) {
+			copy(page[:t.cfg.PageSize], stage)
+			return nil
+		}
+		if bcfg.GroupTarget >= node.GroupCap(&t.cfg) {
+			return fmt.Errorf("%w: %d-entry leaf subset failed to rebuild at any cadence", ErrCorrupt, len(ents))
+		}
+		bcfg.GroupTarget = min(bcfg.GroupTarget*2, node.GroupCap(&t.cfg))
+		t.splitEscalations++
+	}
+}
+
 // balancedPivot picks the pivot that halves the full-byte weight,
 // clamped to the feasible interval.
 func (t *Tree) balancedPivot(ents []node.Entry, kmin, kmax int) int {
@@ -758,7 +780,7 @@ func (t *Tree) removeEmpty(path []level, emptyID node.PageID) error {
 		// The first separator's child becomes the below-first child; its
 		// key is no longer stored anywhere.
 		if seps[0].KeyExt != nil {
-			t.retireExtent(node.ExtentRef{Page: seps[0].KeyExt.Page, Len: uint64(seps[0].KeyExt.Len) - uint64(t.inlineT)})
+			t.retireKeyExtent(seps[0].KeyExt)
 		}
 		p0 := seps[0].Ptr
 		if t.branch.Build(&t.cfg, lv.buf, seps[1:], p0) != len(seps)-1 {
@@ -770,7 +792,7 @@ func (t *Tree) removeEmpty(path []level, emptyID node.PageID) error {
 	} else {
 		s := seps[lv.idx]
 		if s.KeyExt != nil {
-			t.retireExtent(node.ExtentRef{Page: s.KeyExt.Page, Len: uint64(s.KeyExt.Len) - uint64(t.inlineT)})
+			t.retireKeyExtent(s.KeyExt)
 		}
 		rest := append(seps[:lv.idx:lv.idx], seps[lv.idx+1:]...)
 		if t.branch.Build(&t.cfg, lv.buf, rest, t.branch.Ptr0(&t.cfg, lv.buf)) != len(rest) {
@@ -780,16 +802,22 @@ func (t *Tree) removeEmpty(path []level, emptyID node.PageID) error {
 			return err
 		}
 	}
-	if node.Count(lv.buf) == 0 {
-		// One child left: the branch is a unary hop — collapse it.
-		child := t.branch.Ptr0(&t.cfg, lv.buf)
+	if node.Count(lv.buf) == 0 && li == 0 {
+		// A zero-separator ROOT is a unary hop the whole tree shares:
+		// collapsing it shrinks every leaf's depth together. A non-root
+		// zero-separator branch stays — collapsing one slot would leave
+		// its leaves shallower than their cousins, violating the
+		// uniform-depth invariant; the pass-through page is legal and
+		// costs one hop until a wider retirement removes it.
 		t.w.Retire(lv.id)
-		if li == 0 {
-			t.root = child
-		} else {
-			parent := &path[li-1]
-			t.branch.SetChild(&t.cfg, parent.buf, parent.idx, child)
-		}
+		t.root = t.branch.Ptr0(&t.cfg, lv.buf)
 	}
 	return nil
+}
+
+// retireKeyExtent retires a key extent's run given its reference — the
+// stored Len is the full key length; the extent holds the bytes past
+// the resident cut.
+func (t *Tree) retireKeyExtent(ke *node.KeyExtentRef) {
+	t.retireExtent(node.ExtentRef{Page: ke.Page, Len: uint64(ke.Len) - uint64(t.inlineT)})
 }

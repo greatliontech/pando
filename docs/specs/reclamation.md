@@ -157,6 +157,16 @@ its root — interior pages, leaf pages, key extents, and value extents —
 by structural walk, in time proportional to the page count plus entry
 headers, never by per-key deletion.
 
+**REQ-reclaim-range-delete** (behavior): Deleting a key range MUST
+remove every stored key in the half-open range and retire everything
+the removal unreferences — whole subtrees strictly inside the range as
+in drop-tree, plus the displaced entries, separators, and their
+extents on the two boundary paths — with work proportional to the
+retired pages plus the boundary paths' entries, never per-key
+deletion of interior content; buffered writes addressed into the
+range are discarded with it, and the surviving tree satisfies every
+structural and bounds invariant.
+
 > Extent references ride per-entry header flags, so finding them means
 > walking each leaf's headers once — a decode pass, not a per-key
 > descent-and-splice. A per-page extent marker could tighten this to
