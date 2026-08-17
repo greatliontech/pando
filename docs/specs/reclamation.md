@@ -139,8 +139,9 @@ tail, and the fields name it.
 **REQ-reclaim-conservation** (invariant): At every durable state, every
 page ever retired MUST be exactly one of: listed in the RPL at or after
 the cursor, reallocated (reachable from the state's root or re-listed
-after a later retirement), or quarantined. Never lost, never listed
-twice.
+after a later retirement), quarantined, or released (the allocation
+frontier lowered past it at a commit point — REQ-maint-release). Never
+lost, never listed twice.
 
 **REQ-reclaim-quarantine** (behavior): RPL corruption MUST NOT fail an
 open or halt the engine. The recovery walk validates each segment (type
@@ -148,8 +149,8 @@ byte, digest when enabled, entry-order sanity); at the first invalid
 segment the chain is truncated: that segment and everything older is
 quarantined, the leaked segment count is surfaced through the engine's
 stats, and the next commit publishes the truncated chain. Quarantined
-pages stay unreferenced — reclaiming them is an offline sweep's job,
-out of scope here.
+pages stay unreferenced until a leak-reclaim sweep (REQ-maint-sweep)
+re-enters them.
 
 **REQ-reclaim-drop-tree** (behavior): Dropping a tree MUST, in one
 commit, remove its registry entry and retire every page reachable from
@@ -173,6 +174,53 @@ structural and bounds invariant.
 > pure page count at the cost of a wire change; the measured decode
 > cost does not justify one.
 
+## Maintenance
+
+The three maintenance operations. Mutating maintenance (sweep,
+compaction) rides the serialized write path and publishes through
+ordinary commits — every reclamation invariant above applies to a
+maintenance commit exactly as to any other. The scrub is read-only
+over a pinned snapshot and rides nothing.
+
+**REQ-maint-sweep** (behavior): A leak-reclaim sweep MUST re-enter
+into reclamation exactly the allocated pages that are unreachable
+from every acquirable state — not reachable from the current
+committed roots, the anchor state's roots, or any pinned snapshot's
+roots; not an RPL chain page; not listed in the RPL at or after the
+cursor; not a meta page — and no others. The surfaced quarantine
+count resets when a sweep completes — and never a page reachable
+from any state a reader could still acquire.
+
+> Copy-on-write makes the sweep sound: a state, once unreachable,
+> never becomes reachable again — pins are acquired only against the
+> newest published state, and recovery lands only on the anchor, so
+> the union above is exactly the acquirable universe. The sweep runs
+> on the write path, serialized against commits; pins taken while it
+> walks land on the current state, whose reachable set it includes.
+
+**REQ-maint-scrub** (behavior): A scrub MUST re-verify the stored
+digest of every page and extent run reachable from the state it
+pins — verification caches notwithstanding — mutate nothing, and
+surface every mismatch without halting the engine.
+
+**REQ-maint-compact** (behavior): A compaction step MUST relocate
+live content off the file's tail — bounded by a caller budget — by
+rewriting node pages through the ordinary copy-on-write path and
+copying extent runs whole, updating every referent, retiring every
+vacated page, preserving every structural, bounds, and reclamation
+invariant, publishing as a normal commit, and never allocating at or
+above the step's target boundary — reclaimed entries drawn there
+re-enter the log unconsumed, exactly the FIFO remainder rule of
+REQ-reclaim-consume.
+
+**REQ-maint-release** (behavior): When every page at and above a
+boundary is free — reclaimed and held unallocated — a commit MAY
+lower the allocation frontier to that boundary and shrink the file to
+it. A released page leaves the reclamation ledger (its terminal
+disposition under REQ-reclaim-conservation) and is thereafter beyond
+the allocation frontier; readers never dereference at or above the
+frontier, so the shrink invalidates nothing.
+
 ## Design decisions
 
 | Decision | Choice | Rationale |
@@ -184,3 +232,5 @@ structural and bounds invariant.
 | Entry width | fixed 20 bytes | `RPLHeadSkip` indexes by multiplication; runs already compress retirement clusters, so varint density is not worth losing random access |
 | Anchor persistence | none — no meta field | meta slots are written only at anchor points, so a stored anchor would equal `Seq` in every slot |
 | Allocation bitmap | none | high-water allocation plus the RPL covers the allocation state; a durable bitmap was the pre-spike sketch and is fully superseded |
+| Maintenance scheduling | explicit per-operation calls; an optional engine-owned background loop composes them | the engine cannot rank consumer latency budgets; the loop is a thin scheduler over the same operations, and consumer-signal wiring is a composition concern |
+| Release mechanism | frontier lowering over pool-held tail pages at commit points | releasing only pages already pulled from the log reuses the FIFO remainder rule — no chain surgery, and conservation stays a per-commit local argument |
