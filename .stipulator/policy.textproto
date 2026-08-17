@@ -1,0 +1,14 @@
+# proto-file: proto/stipulator/v1/policy.proto
+# proto-message: stipulator.v1.TestPolicy
+
+invocations {
+  name: "suite"
+  timeout {
+    seconds: 7200
+  }
+  go {
+    packages: "./..."
+    args: "-test.timeout=30m"
+    plain_witness: true
+  }
+}

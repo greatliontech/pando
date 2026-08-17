@@ -1,0 +1,47 @@
+# proto-file: proto/stipulator/v1/records.proto
+# proto-message: stipulator.v1.BindingSet
+
+bindings {
+  requirement_id: "REQ-core-tree-structure"
+  content_hash: "edb3e79bbd93c477e70dc026bda6fd718f1bd26e9cb89c2c9a5fa5553347c678"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/tree.TestTreeOracle"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "8db5aef4c3f8f82a70ade2ae101aa9f2979618ca8cbc7f282b3e9f66d8c154c6"
+}
+
+bindings {
+  requirement_id: "REQ-core-tree-structure"
+  content_hash: "edb3e79bbd93c477e70dc026bda6fd718f1bd26e9cb89c2c9a5fa5553347c678"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/tree.TestLoadDifferential"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "e97fe9982d24fbb072503ce1d55541c0b70985901cb4427c4a42aaa2fec7bdfb"
+}
+
+bindings {
+  requirement_id: "REQ-core-tree-structure"
+  content_hash: "edb3e79bbd93c477e70dc026bda6fd718f1bd26e9cb89c2c9a5fa5553347c678"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/tree.TestBranchSplitPromotesFullOverflowKey"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "e8d464abc547ea3d1c11b3da06e289cdb512e63e2682693dd7de546459820e4a"
+}
+
+bindings {
+  requirement_id: "REQ-core-tree-structure"
+  content_hash: "edb3e79bbd93c477e70dc026bda6fd718f1bd26e9cb89c2c9a5fa5553347c678"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/tree.TestBranchSplitFullFormMedian"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "2f665ebef4b2fe8f353378f846b9c255888df2093135a4d502e92afd25ea1ee3"
+}
+
+bindings {
+  requirement_id: "REQ-core-tree-structure"
+  content_hash: "edb3e79bbd93c477e70dc026bda6fd718f1bd26e9cb89c2c9a5fa5553347c678"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/tree.TestAppendCacheVoidedByRightmostSplit"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "3f6a771a89a30be55496df90be448e18246a731dd5abfea36fd8d8651a5796b6"
+}

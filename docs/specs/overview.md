@@ -94,6 +94,18 @@ durable structure the meta names.
 > root; a crash recovers to that older state, so the pages it references
 > stay off-limits even when no live snapshot pins them.
 
+**REQ-core-tree-structure** (invariant): Every tree MUST be a
+single-rooted B+tree in which byte-lexicographic descent routes each
+stored key to exactly one leaf, every leaf lies at the same depth, and
+each branch separator bounds the keys of the subtrees it divides — for
+every build path: incremental writes, deletes, and bulk load alike.
+
+> This is the invariant the commit and snapshot rules cannot see: a
+> misrouted separator or an uneven collapse satisfies every durability
+> clause while reads silently miss live keys. Uniform depth is also
+> load-bearing for cost claims stated elsewhere (whole-tree walks and
+> subtree retirement are proportional to pages, not to worst paths).
+
 **REQ-core-key-neutrality** (structural): The engine MUST NOT interpret
 key bytes beyond byte-lexicographic order and the tree's declared version
 suffix width; clocks, retention, version semantics, and key encodings
