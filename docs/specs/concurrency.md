@@ -23,7 +23,10 @@ the batch's closures — the serial order every execution must be
 equivalent to.
 
 **write scope** (term): the set of trees an update closure may write.
-An undeclared scope is the whole database.
+An undeclared scope is the whole database. A declared empty scope is
+the empty set — a valid write-nothing declaration, not shorthand for
+undeclared: such a closure may read anything and write nothing, and it
+intersects no other scope.
 
 ## Requirements
 
@@ -50,10 +53,17 @@ rollback.
 > closure of the batch — acceptance is reported per closure only
 > after its batch's outcome is known.
 
-**REQ-batch-read-your-batch** (behavior): Under serial-equivalent
-scheduling, a closure MUST observe the effects of every closure
-ordered before it in its batch's arrival order, and none of a later
-one's.
+**REQ-batch-read-your-batch** (behavior): A closure MUST observe
+exactly: the effects of every closure ordered before it by the scope
+ordering, none of any closure ordered after it, and — for each tree
+whose writers are unordered relative to it — a state of that tree
+that some prefix of the batch's arrival order produces. The prefix is
+per tree: two unordered-writer trees need not show the same prefix.
+
+> Unscoped closures are ordered against everything, so they read all
+> prior effects, as before scopes existed. A scoped closure reading a
+> tree a concurrent group writes sees that tree's start-of-batch
+> state: the empty prefix, never a torn page.
 
 **REQ-batch-scope-write** (structural): A closure declaring a write
 scope MUST NOT write a tree outside it; the engine refuses such a

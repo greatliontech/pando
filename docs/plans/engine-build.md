@@ -30,7 +30,7 @@ Derived from docs/specs/overview.md and docs/specs/file-format.md.
 - [x] 9. Engine-tier range delete: subtree/range retirement within one
       tree (prefix form for zone purge and changelog pruning),
       O(boundary + depth^2) with extent retirement.
-- [ ] 10. Parallel apply inside group commit (concurrency rung 2):
+- [x] 10. Parallel apply inside group commit (concurrency rung 2):
       Batch contract specced first (exactly-once closures, failure
       isolation), leader fans independent closures over workers, one
       root swap + one fsync; sequential engine as the differential

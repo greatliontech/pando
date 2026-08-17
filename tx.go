@@ -105,12 +105,39 @@ type Tx struct {
 	// rolls the closure back even if it swallowed the error — committing
 	// the residue is never an option.
 	poisoned error
+
+	// scope is the declared write scope (nil = unscoped: the whole
+	// database). A scoped transaction may read anything; writes to
+	// trees outside the scope are refused with ErrOutOfScope, and its
+	// registry is a reader over the committed root — creates and drops
+	// are recorded as intents the batch leader replays serially.
+	scope   map[string]bool
+	dropped []string
+	created []string
+	// deferRegistry marks a worker-group transaction whose registry is
+	// a reader: creates and drops become intents the leader replays.
+	// Scope CHECKS apply wherever scope is set — serial scheduling
+	// included; only the registry mode differs.
+	deferRegistry bool
+}
+
+// ErrOutOfScope reports a write to a tree outside the update's
+// declared scope.
+var ErrOutOfScope = errors.New("pando: tree outside the update's declared write scope")
+
+// inScope reports whether name is writable under this transaction.
+func (tx *Tx) inScope(name string) bool {
+	return tx.scope == nil || tx.scope[name]
 }
 
 // reset re-points the pooled transaction at a view or the write state.
 func (tx *Tx) reset(db *DB, r tree.PageReader, w tree.PageWriter, regRoot node.PageID, seq uint64) {
 	tx.db, tx.r, tx.w, tx.regRoot, tx.seq = db, r, w, regRoot, seq
 	tx.poisoned = nil
+	tx.scope = nil
+	tx.deferRegistry = false
+	tx.dropped = tx.dropped[:0]
+	tx.created = tx.created[:0]
 	if tx.open == nil {
 		tx.open = map[string]*Tree{}
 	}
@@ -123,6 +150,25 @@ func (tx *Tx) reset(db *DB, r tree.PageReader, w tree.PageWriter, regRoot node.P
 	}
 }
 
+// resetScoped re-points the transaction at a worker group's shard with
+// a declared write scope: trees write through the shard, the registry
+// is a reader over the committed root, and registry mutations become
+// intents for the leader.
+func (tx *Tx) resetScoped(db *DB, rw tree.PageWriter, regRoot node.PageID, seq uint64, scope map[string]bool) {
+	tx.db, tx.r, tx.w, tx.regRoot, tx.seq = db, rw, rw, regRoot, seq
+	tx.poisoned = nil
+	tx.scope = scope
+	tx.deferRegistry = true
+	tx.dropped = tx.dropped[:0]
+	tx.created = tx.created[:0]
+	if tx.open == nil {
+		tx.open = map[string]*Tree{}
+	}
+	regLeaf, regBranch := tree.RegistryLayouts()
+	cfg := tree.RegistryConfig(db.p.PageSize(), db.p.Checksums())
+	tx.reg.ResetReader(cfg, regLeaf, regBranch, regRoot, rw)
+}
+
 // release returns the transaction's handles to the freelists and
 // poisons the seams, so a retained *Tx panics deterministically on its
 // next use instead of silently aliasing a later transaction's state
@@ -130,12 +176,19 @@ func (tx *Tx) reset(db *DB, r tree.PageReader, w tree.PageWriter, regRoot node.P
 // and borrowed slices must not be retained past the closure.
 func (tx *Tx) release() {
 	tx.db, tx.r, tx.w = nil, nil, nil
-	for name, h := range tx.open {
-		tx.freeT = append(tx.freeT, h.t)
-		h.t, h.tx = nil, nil
-		tx.freeH = append(tx.freeH, h)
-		delete(tx.open, name)
+	for name := range tx.open {
+		tx.discard(name)
 	}
+}
+
+// discard pools an open handle and nils its pointers, so retained
+// references panic deterministically instead of aliasing later state.
+func (tx *Tx) discard(name string) {
+	h := tx.open[name]
+	tx.freeT = append(tx.freeT, h.t)
+	h.t, h.tx = nil, nil
+	tx.freeH = append(tx.freeH, h)
+	delete(tx.open, name)
 }
 
 func (tx *Tx) allocTree() *tree.Tree {
@@ -260,6 +313,9 @@ func (tx *Tx) resolve(name string) (catEntry, error) {
 
 // Tree opens an existing named tree.
 func (tx *Tx) Tree(name string) (*Tree, error) {
+	if _, ok := tx.open[name]; !ok && tx.wasDropped(name) {
+		return nil, fmt.Errorf("%w: %q", ErrTreeNotFound, name)
+	}
 	if h, ok := tx.open[name]; ok {
 		return h, nil
 	}
@@ -286,9 +342,15 @@ func (tx *Tx) CreateTree(name string, cfg TreeConfig) (*Tree, error) {
 	if tx.w == nil {
 		return nil, ErrReadOnly
 	}
+	if !tx.inScope(name) {
+		return nil, fmt.Errorf("%w: create %q", ErrOutOfScope, name)
+	}
+	if _, open := tx.open[name]; open {
+		return nil, fmt.Errorf("%w: %q", ErrTreeExists, name)
+	}
 	if _, ok, err := tx.reg.Get([]byte(name)); err != nil {
 		return nil, err
-	} else if ok {
+	} else if ok && !tx.wasDropped(name) {
 		return nil, fmt.Errorf("%w: %q", ErrTreeExists, name)
 	}
 	if cfg.GroupTarget == 0 {
@@ -314,8 +376,17 @@ func (tx *Tx) CreateTree(name string, cfg TreeConfig) (*Tree, error) {
 	if err := nc.Validate(); err != nil {
 		return nil, err
 	}
-	if err := tx.reg.Put([]byte(name), tree.EncodeRegRecord(rec)); err != nil {
-		return nil, tx.poison(err)
+	if !tx.deferRegistry {
+		if err := tx.reg.Put([]byte(name), tree.EncodeRegRecord(rec)); err != nil {
+			return nil, tx.poison(err)
+		}
+	} else {
+		// The entry lands when the leader replays the intent (the open
+		// handle carries the record; created is the unconditional list
+		// — an empty created tree still registers). A same-batch
+		// conflict on the name is impossible: closures naming one tree
+		// share a group.
+		tx.created = append(tx.created, name)
 	}
 	l, b, err := layoutsOf(rec)
 	if err != nil {
@@ -339,6 +410,9 @@ func (tx *Tx) DropTree(name string) error {
 	if tx.w == nil {
 		return ErrReadOnly
 	}
+	if !tx.inScope(name) {
+		return fmt.Errorf("%w: drop %q", ErrOutOfScope, name)
+	}
 	h, err := tx.Tree(name)
 	if err != nil {
 		return err
@@ -346,15 +420,18 @@ func (tx *Tx) DropTree(name string) error {
 	if err := h.t.Drop(); err != nil {
 		return tx.poison(err)
 	}
-	if _, err := tx.reg.Delete([]byte(name)); err != nil {
-		return tx.poison(err)
+	if !tx.deferRegistry {
+		if _, err := tx.reg.Delete([]byte(name)); err != nil {
+			return tx.poison(err)
+		}
 	}
+	// Recorded in both modes: the catalog cache is keyed by the
+	// committed seq, so a same-transaction re-open by name must be
+	// refused here, not answered from the cache.
+	tx.dropped = append(tx.dropped, name)
 	// The handle is dead: retained pointers panic deterministically
 	// instead of resurrecting the tree through a stale root.
-	tx.freeT = append(tx.freeT, h.t)
-	h.t, h.tx = nil, nil
-	tx.freeH = append(tx.freeH, h)
-	delete(tx.open, name)
+	tx.discard(name)
 	return nil
 }
 
@@ -370,6 +447,9 @@ func (t *Tree) Get(key []byte) (val []byte, ok bool, err error) {
 func (t *Tree) Put(key, val []byte) error {
 	if t.tx.w == nil {
 		return ErrReadOnly
+	}
+	if !t.tx.inScope(t.name) {
+		return fmt.Errorf("%w: write %q", ErrOutOfScope, t.name)
 	}
 	return t.tx.poison(t.t.Put(key, val))
 }
@@ -388,6 +468,9 @@ func (t *Tree) Load(next func() (key, val []byte, ok bool, err error)) error {
 	if t.tx.w == nil {
 		return ErrReadOnly
 	}
+	if !t.tx.inScope(t.name) {
+		return fmt.Errorf("%w: write %q", ErrOutOfScope, t.name)
+	}
 	return t.tx.poison(t.t.Load(next))
 }
 
@@ -402,6 +485,9 @@ func (t *Tree) DeleteRange(lo, hi []byte) error {
 	if t.tx.w == nil {
 		return ErrReadOnly
 	}
+	if !t.tx.inScope(t.name) {
+		return fmt.Errorf("%w: write %q", ErrOutOfScope, t.name)
+	}
 	return t.tx.poison(t.t.DeleteRange(lo, hi))
 }
 
@@ -409,6 +495,9 @@ func (t *Tree) DeleteRange(lo, hi []byte) error {
 func (t *Tree) Delete(key []byte) (bool, error) {
 	if t.tx.w == nil {
 		return false, ErrReadOnly
+	}
+	if !t.tx.inScope(t.name) {
+		return false, fmt.Errorf("%w: write %q", ErrOutOfScope, t.name)
 	}
 	ok, err := t.t.Delete(key)
 	return ok, t.tx.poison(err)
@@ -423,14 +512,22 @@ type txSnap struct {
 	names    []string
 	roots    []node.PageID
 	dirty    []bool
+	recs     []tree.RegRecord
+	// The registry intent lists are closure-scoped state too: a failed
+	// closure's drop or create must not survive its rollback into the
+	// leader's replay.
+	droppedLen int
+	createdLen int
 }
 
 func (tx *Tx) snap() txSnap {
-	s := txSnap{regRoot: tx.reg.Root(), regDirty: tx.reg.Dirty()}
+	s := txSnap{regRoot: tx.reg.Root(), regDirty: tx.reg.Dirty(),
+		droppedLen: len(tx.dropped), createdLen: len(tx.created)}
 	for name, h := range tx.open {
 		s.names = append(s.names, name)
 		s.roots = append(s.roots, h.t.Root())
 		s.dirty = append(s.dirty, h.t.Dirty())
+		s.recs = append(s.recs, h.rec)
 	}
 	return s
 }
@@ -438,20 +535,54 @@ func (tx *Tx) snap() txSnap {
 func (tx *Tx) restore(s txSnap) {
 	tx.poisoned = nil // the poisoned state is being discarded
 	tx.reg.SetRoot(s.regRoot, s.regDirty)
+	tx.created = tx.created[:s.createdLen]
+	// Names the failed closure dropped: DropTree destroyed their
+	// handles at drop time (and a recreate may have replaced them with
+	// a different-layout tree), so rolling the drop back means
+	// rebuilding the handle from the snapshot's record — pointer
+	// identity is unreliable under pooling, name membership is not.
+	var reDropped map[string]struct{}
+	if len(tx.dropped) > s.droppedLen {
+		reDropped = map[string]struct{}{}
+		for _, name := range tx.dropped[s.droppedLen:] {
+			reDropped[name] = struct{}{}
+		}
+	}
+	tx.dropped = tx.dropped[:s.droppedLen]
 	kept := map[string]struct{}{}
 	for i, name := range s.names {
 		kept[name] = struct{}{}
-		if h, ok := tx.open[name]; ok {
+		_, rd := reDropped[name]
+		if h, ok := tx.open[name]; ok && !rd {
 			h.t.SetRoot(s.roots[i], s.dirty[i])
+			continue
+		} else if ok {
+			// Drop-then-recreate by the failed closure: the current
+			// handle is a different tree; discard it.
+			tx.discard(name)
 		}
+		if !rd {
+			continue // only DropTree removes an open handle; recorded above
+		}
+		rec := s.recs[i]
+		l, b, err := layoutsOf(rec)
+		if err != nil {
+			// Unreachable: the record decoded when the handle was first
+			// opened. Failing silently here would reproduce the exact
+			// lost-write fault this rebuild exists to prevent.
+			panic(fmt.Sprintf("pando: rollback cannot rebuild %q: %v", name, err))
+		}
+		t := tx.allocTree()
+		t.ResetWriter(tx.nodeConfig(rec), l, b, s.roots[i], tx.w)
+		t.SetRoot(s.roots[i], s.dirty[i])
+		h := tx.allocHandle()
+		*h = Tree{tx: tx, name: name, rec: rec, t: t}
+		tx.open[name] = h
 	}
-	for name, h := range tx.open {
+	for name := range tx.open {
 		if _, ok := kept[name]; !ok {
 			// Opened or created by the failed closure.
-			tx.freeT = append(tx.freeT, h.t)
-			h.t, h.tx = nil, nil
-			tx.freeH = append(tx.freeH, h)
-			delete(tx.open, name)
+			tx.discard(name)
 		}
 	}
 }
@@ -473,15 +604,54 @@ func (tx *Tx) anyDirty() bool {
 // step that makes the batch's root swap cover all its trees. An error
 // fails the whole batch: publishing a root swap that misses a tree
 // would break commit atomicity.
+// wasDropped reports a scoped drop intent for name in this
+// transaction.
+func (tx *Tx) wasDropped(name string) bool {
+	for _, d := range tx.dropped {
+		if d == name {
+			return true
+		}
+	}
+	return false
+}
+
+// foldInto replays a scoped group's registry intents into the batch
+// leader's transaction: drops first, then every created or dirty
+// tree's record. Names across groups are disjoint by the partition,
+// so replay order across groups is immaterial.
+func (tx *Tx) foldInto(leader *Tx) error {
+	for _, name := range tx.dropped {
+		if _, err := leader.reg.Delete([]byte(name)); err != nil {
+			return fmt.Errorf("pando: registry fold: %w", err)
+		}
+	}
+	for _, name := range tx.created {
+		if h, ok := tx.open[name]; ok && !h.t.Dirty() {
+			rec := h.rec
+			rec.Root = h.t.Root()
+			if err := leader.reg.Put([]byte(name), tree.EncodeRegRecord(rec)); err != nil {
+				return fmt.Errorf("pando: registry fold: %w", err)
+			}
+		}
+	}
+	return tx.writeRoots(&leader.reg, "fold")
+}
+
 func (tx *Tx) flushRegistry() error {
+	return tx.writeRoots(&tx.reg, "flush")
+}
+
+// writeRoots stamps every dirty open tree's root into reg — the one
+// mechanism behind the serial flush and the parallel fold.
+func (tx *Tx) writeRoots(reg *tree.Tree, what string) error {
 	for name, h := range tx.open {
 		if !h.t.Dirty() {
 			continue
 		}
 		rec := h.rec
 		rec.Root = h.t.Root()
-		if err := tx.reg.Put([]byte(name), tree.EncodeRegRecord(rec)); err != nil {
-			return fmt.Errorf("pando: registry flush: %w", err)
+		if err := reg.Put([]byte(name), tree.EncodeRegRecord(rec)); err != nil {
+			return fmt.Errorf("pando: registry %s: %w", what, err)
 		}
 	}
 	return nil

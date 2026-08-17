@@ -1,6 +1,0 @@
-# proto-file: proto/stipulator/v1/records.proto
-# proto-message: stipulator.v1.Gap
-
-requirement_id: "REQ-batch-checkpoint-rider"
-reason: "The batch contract is specced ahead of the parallel-apply mechanism it governs; today's fully serial committer satisfies these by construction, and the enforcing witnesses (the serial-vs-parallel differential, the scope refusal and ordering tests, the checkpoint-rider pin) land with the parallel apply."
-lands { covered: "REQ-batch-checkpoint-rider" }

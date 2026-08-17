@@ -5,6 +5,7 @@ package pando_test
 import (
 	"errors"
 	"fmt"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/simulation"
@@ -105,45 +106,55 @@ func dstVerify(t *testing.T, floor int64, anchored bool) int64 {
 	}
 	var s int64
 	if err := db.View(func(tx *pando.Tx) error {
-		tr, err := tx.Tree("t")
-		if err != nil {
-			if errors.Is(err, pando.ErrTreeNotFound) && floor == 0 {
-				return nil // crashed before the setup commit anchored
-			}
-			return err
-		}
-		v, ok, err := tr.Get([]byte("latest"))
-		if err != nil {
-			return err
-		}
-		if !ok {
-			if floor > 0 {
-				return fmt.Errorf("latest missing with durability floor %d", floor)
-			}
-			return nil
-		}
-		if _, err := fmt.Sscanf(string(v), "%d", &s); err != nil {
-			return fmt.Errorf("latest corrupt: %q", v)
-		}
-		if s < floor {
-			return fmt.Errorf("recovered state %d below the durability floor %d", s, floor)
-		}
-		for j := int64(1); j <= s; j++ {
-			k := []byte(fmt.Sprintf("k/%06d", j))
-			v, ok, err := tr.Get(k)
-			if err != nil || !ok || string(v) != fmt.Sprintf("v/%d", j) {
-				return fmt.Errorf("recovered state %d: %s = %q,%v,%v", s, k, v, ok, err)
-			}
-		}
-		// Nothing beyond the recovered state leaks through.
-		if _, ok, _ := tr.Get([]byte(fmt.Sprintf("k/%06d", s+1))); ok && s+1 <= 400 {
-			return fmt.Errorf("key beyond recovered state %d is visible", s)
-		}
-		return nil
+		var err error
+		s, err = dstVerifyTree(tx, "t", floor, 400)
+		return err
 	}); err != nil {
 		t.Fatal(err)
 	}
 	return s
+}
+
+// dstVerifyTree audits one recovered tree against its durability
+// floor: latest >= floor, every key up to latest intact, nothing past
+// the recovered state visible (bounded by cap, the workload's width).
+func dstVerifyTree(tx *pando.Tx, name string, floor int64, cap int64) (int64, error) {
+	tr, err := tx.Tree(name)
+	if err != nil {
+		if errors.Is(err, pando.ErrTreeNotFound) && floor == 0 {
+			return 0, nil // crashed before the setup commit anchored
+		}
+		return 0, err
+	}
+	v, ok, err := tr.Get([]byte("latest"))
+	if err != nil {
+		return 0, err
+	}
+	if !ok {
+		if floor > 0 {
+			return 0, fmt.Errorf("%s: latest missing with durability floor %d", name, floor)
+		}
+		return 0, nil
+	}
+	var s int64
+	if _, err := fmt.Sscanf(string(v), "%d", &s); err != nil {
+		return 0, fmt.Errorf("%s: latest corrupt: %q", name, v)
+	}
+	if s < floor {
+		return 0, fmt.Errorf("%s: recovered state %d below the durability floor %d", name, s, floor)
+	}
+	for j := int64(1); j <= s; j++ {
+		k := []byte(fmt.Sprintf("k/%06d", j))
+		v, ok, err := tr.Get(k)
+		if err != nil || !ok || string(v) != fmt.Sprintf("v/%d", j) {
+			return 0, fmt.Errorf("%s: recovered state %d: %s = %q,%v,%v", name, s, k, v, ok, err)
+		}
+	}
+	// Nothing beyond the recovered state leaks through.
+	if _, ok, _ := tr.Get([]byte(fmt.Sprintf("k/%06d", s+1))); ok && s+1 <= cap {
+		return 0, fmt.Errorf("%s: key beyond recovered state %d is visible", name, s)
+	}
+	return s, nil
 }
 
 // TestDSTCrashRecoveryEveryCommit: in every-commit sync a returned
@@ -465,5 +476,159 @@ func TestDSTBulkLoadUnderCrash(t *testing.T) {
 	}
 	if maxGen.Load() < 2 {
 		t.Fatalf("vacuous sweep: highest recovered generation %d", maxGen.Load())
+	}
+}
+
+// dstScopedProgress: per-tree accepted and checkpoint-covered floors
+// for the scoped-parallel workload.
+type dstScopedProgress struct {
+	committed  [2]atomic.Int64
+	checkpoint [2]atomic.Int64
+}
+
+// dstScopedWorkload runs rounds that CONSTRUCT the shape under test: a
+// stall update holds the committer while two disjoint scoped writers
+// and a Checkpoint enqueue together, so they land in one partitioned
+// batch with the checkpoint riding it. The checkpoint floor advances
+// only on rounds whose partitioning is confirmed by the stats delta —
+// a split checkpoint still anchors, but the floor stays conservative
+// so the recovery bound witnesses exactly the partitioned rider.
+func dstScopedWorkload(db *pando.DB, p *dstScopedProgress, rounds int) {
+	names := [2]string{"a", "b"}
+	for i := int64(1); i <= int64(rounds); i++ {
+		st := db.Stats()
+		slowStarted := make(chan struct{})
+		var wg sync.WaitGroup
+		var errs [4]error
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs[0] = db.Update(func(tx *pando.Tx) error {
+				close(slowStarted)
+				time.Sleep(2 * time.Millisecond)
+				return nil
+			})
+		}()
+		select {
+		case <-slowStarted:
+		case <-time.After(time.Second):
+			return // crashed before the stall ran
+		}
+		for w := 0; w < 2; w++ {
+			wg.Add(1)
+			go func(w int) {
+				defer wg.Done()
+				errs[1+w] = db.UpdateScoped([]string{names[w]}, func(tx *pando.Tx) error {
+					tr, err := tx.Tree(names[w])
+					if err != nil {
+						return err
+					}
+					if err := tr.Put([]byte(fmt.Sprintf("k/%06d", i)), []byte(fmt.Sprintf("v/%d", i))); err != nil {
+						return err
+					}
+					return tr.Put([]byte("latest"), []byte(fmt.Sprintf("%d", i)))
+				})
+			}(w)
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs[3] = db.Checkpoint()
+		}()
+		wg.Wait()
+		for _, err := range errs {
+			if err != nil {
+				return // crash mid-flight
+			}
+		}
+		for w := 0; w < 2; w++ {
+			p.committed[w].Store(i)
+		}
+		// The floor advances only when the round's shape is proven:
+		// exactly two batches (the solo stall, then one combined batch)
+		// of which one partitioned — so a, b, AND the checkpoint shared
+		// the partitioned batch and the rider anchored round i. A
+		// ParallelBatches delta alone would also count a split like
+		// {ckpt} then {a,b}, whose anchor covers only round i-1 —
+		// advancing the floor there fails recovery with no engine bug.
+		st2 := db.Stats()
+		if st2.Batches-st.Batches == 2 && st2.ParallelBatches > st.ParallelBatches {
+			for w := 0; w < 2; w++ {
+				p.checkpoint[w].Store(i)
+			}
+		}
+	}
+}
+
+// TestDSTScopedAnchoredBound: the checkpoint rider through PARTITIONED
+// batches — in anchored sync, a Checkpoint that returned from a batch
+// whose scoped updates applied in parallel bounds the crash: each tree
+// recovers to a state at or past the confirmed per-tree floor. A rider
+// dropped on the partitioned path (or a fold that loses a group's
+// writes) recovers below the floor.
+func TestDSTScopedAnchoredBound(t *testing.T) {
+	for _, seed := range dstSeeds {
+		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
+			simulation.Test(t, seed, func(t *testing.T) {
+				var p dstScopedProgress
+				simulation.Host("db", simulation.HostConfig{}, func() {
+					go func() {
+						db, err := pando.Open(dstPath, pando.Options{Anchored: true, MaxSize: 1 << 26})
+						if err != nil {
+							return
+						}
+						if err := db.Update(func(tx *pando.Tx) error {
+							for _, n := range []string{"a", "b"} {
+								if _, err := tx.CreateTree(n, pando.TreeConfig{}); err != nil {
+									return err
+								}
+							}
+							return nil
+						}); err != nil {
+							return
+						}
+						dstScopedWorkload(db, &p, 200)
+					}()
+				})
+				time.Sleep(50 * time.Millisecond)
+				simulation.CrashHost("db")
+				simulation.Host("db", simulation.HostConfig{}, func() {
+					db, err := pando.Open(dstPath, pando.Options{Anchored: true, MaxSize: 1 << 26})
+					if err != nil {
+						t.Fatalf("recovery failed: %v", err)
+					}
+					defer db.Close()
+					if q := db.Stats().Quarantined; q != 0 {
+						t.Fatalf("crash alone quarantined %d segments", q)
+					}
+					// Vacuity guard: every observed schedule confirms
+					// every completed round, so a zero floor means the
+					// gate (or the workload) broke and the rider
+					// witness is silently disabled — fail loudly
+					// rather than pass vacuously.
+					if p.committed[0].Load() > 0 && p.checkpoint[0].Load() == 0 {
+						t.Fatal("no round confirmed a partitioned checkpoint batch: the rider witness is vacuous")
+					}
+					if err := db.View(func(tx *pando.Tx) error {
+						for w, name := range [2]string{"a", "b"} {
+							s, err := dstVerifyTree(tx, name, p.checkpoint[w].Load(), 200)
+							if err != nil {
+								return err
+							}
+							// Upper bound: nothing beyond the accepted
+							// rounds (plus at most the in-flight round
+							// published before its acceptance returned)
+							// can be durable.
+							if c := p.committed[w].Load(); s > c+1 {
+								return fmt.Errorf("%s: recovered state %d beyond accepted %d", name, s, c)
+							}
+						}
+						return nil
+					}); err != nil {
+						t.Fatal(err)
+					}
+				})
+			})
+		})
 	}
 }

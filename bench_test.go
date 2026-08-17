@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"os"
+	"sync"
 	"sync/atomic"
 	"testing"
 )
@@ -162,4 +163,67 @@ func BenchmarkBulkLoad(b *testing.B) {
 	}
 	b.Run("load", func(b *testing.B) { run(b, true) })
 	b.Run("put", func(b *testing.B) { run(b, false) })
+}
+
+// BenchmarkScopedParallelApply: N updates with real apply cost (200
+// puts each) across 6 disjoint trees, submitted concurrently — scoped
+// (parallel apply within batches) versus unscoped (serial apply).
+// Wall time per round is the metric; the win is bounded by apply's
+// share against commit I/O.
+func BenchmarkScopedParallelApply(b *testing.B) {
+	run := func(b *testing.B, scoped bool) {
+		const trees, updates, puts = 6, 24, 200
+		path := b.TempDir() + "/sp.pando"
+		db, err := Open(path, Options{})
+		if err != nil {
+			b.Fatal(err)
+		}
+		defer db.Close()
+		if err := db.Update(func(tx *Tx) error {
+			for i := 0; i < trees; i++ {
+				if _, err := tx.CreateTree(fmt.Sprintf("t%d", i), TreeConfig{}); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			b.Fatal(err)
+		}
+		b.ResetTimer()
+		for r := 0; r < b.N; r++ {
+			var wg sync.WaitGroup
+			for u := 0; u < updates; u++ {
+				wg.Add(1)
+				go func(r, u int) {
+					defer wg.Done()
+					name := fmt.Sprintf("t%d", u%trees)
+					fn := func(tx *Tx) error {
+						tr, err := tx.Tree(name)
+						if err != nil {
+							return err
+						}
+						for k := 0; k < puts; k++ {
+							key := fmt.Sprintf("r%04d/u%02d/k%03d", r, u, k)
+							if err := tr.Put([]byte(key), []byte("value-payload-0123456789")); err != nil {
+								return err
+							}
+						}
+						return nil
+					}
+					var err error
+					if scoped {
+						err = db.UpdateScoped([]string{name}, fn)
+					} else {
+						err = db.Update(fn)
+					}
+					if err != nil {
+						panic(err)
+					}
+				}(r, u)
+			}
+			wg.Wait()
+		}
+	}
+	b.Run("scoped", func(b *testing.B) { run(b, true) })
+	b.Run("serial", func(b *testing.B) { run(b, false) })
 }

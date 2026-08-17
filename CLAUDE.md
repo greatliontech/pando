@@ -12,8 +12,9 @@ reclamation (pinned snapshots, retired-page log, free reuse, DropTree,
 anchored sync, the DST tier), epsilon buffering (full-drain
 B-epsilon with the merge cursor), and fresh-region writes (mprotect
 map-write windows; the bottom-up bulk loader and the windowed
-overflow-run writer on top), and the engine-tier range delete are
-live. What remains, in plan order: parallel apply (rung 2), the
+overflow-run writer on top), the engine-tier range delete, and
+parallel apply (scoped batches partitioned over worker shards under
+one root swap) are live. What remains, in plan order: the
 flush-policy surface, the maintenance loop, the snapshot surface
 (epoch sharding, open-snapshot stats), then the composed-engine pass,
 the Pebble comparison, plan close-out.

@@ -22,12 +22,6 @@ be pulled in; a bare number names a chunk of the active plan
   slice contract; segments retired to platform fallback; PROT_NONE
   reserve-and-fix-in as the escape hatch; the madvise strategy
   (POPULATE_READ/HUGEPAGE/COLD/WILLNEED, opt-in Linux-gated). *Lands: 14.*
-- **[write-concurrency-ladder](write-concurrency-ladder.md)** — rung 1
-  (single writer + group commit + its five obligations) is complete and
-  measured; rung 2 is parallel apply inside group commit, sequential
-  engine as its differential oracle; publication never relaxed. The
-  adjacent epoch-sharding item lands with chunk 13's snapshot surface.
-  *Lands: 10.*
 - **[bepsilon-branch-format](bepsilon-branch-format.md)** — the buffered
   tree landed (full-drain, differential-oracle-verified, with measured
   write-amplification numbers); what remains is the flush-policy

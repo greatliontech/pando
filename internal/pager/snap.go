@@ -83,7 +83,10 @@ func (p *Pager) drainSnaps() {
 }
 
 // ReclaimFloor is the largest seq whose retired pages are reusable:
-// min(anchor, oldest pinned snapshot's seq). Write-path goroutine only.
+// min(anchor, oldest pinned snapshot's seq). Reached from the write
+// path directly and from parallel-apply workers via allocSpan's
+// pullFree — the latter under allocMu, which serializes every reclaim
+// pull while the committer goroutine is parked at the fan-out barrier.
 func (p *Pager) ReclaimFloor() uint64 {
 	p.drainSnaps()
 	floor := p.anchor

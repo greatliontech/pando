@@ -8,7 +8,9 @@ import (
 	"path/filepath"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/greatliontech/pando/internal/pager"
 )
@@ -1303,4 +1305,1126 @@ func TestDeleteRangePublic(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// TestScopedParallelDifferential: the same closure population applied
+// through blocking serial Updates and through concurrently submitted
+// scoped updates (which batch and apply in parallel) produces
+// identical tree contents — the serial engine as the parallel apply's
+// differential oracle. Closures write disjoint key sets so every
+// arrival order is equivalent.
+func TestScopedParallelDifferential(t *testing.T) {
+	const trees, closures, keysPer = 6, 120, 25
+	type op struct {
+		tree string
+		keys []string
+	}
+	ops := make([]op, closures)
+	for i := range ops {
+		tr := fmt.Sprintf("t%02d", i%trees)
+		o := op{tree: tr}
+		for k := 0; k < keysPer; k++ {
+			o.keys = append(o.keys, fmt.Sprintf("c%03d/k%03d", i, k))
+		}
+		ops[i] = o
+	}
+	apply := func(tx *Tx, o op) error {
+		tr, err := tx.Tree(o.tree)
+		if err != nil {
+			return err
+		}
+		for _, k := range o.keys {
+			if err := tr.Put([]byte(k), []byte("v-"+k)); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	setup := func(db *DB) {
+		if err := db.Update(func(tx *Tx) error {
+			for i := 0; i < trees; i++ {
+				if _, err := tx.CreateTree(fmt.Sprintf("t%02d", i), TreeConfig{}); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Serial reference.
+	ref, _ := openTemp(t, Options{})
+	setup(ref)
+	for _, o := range ops {
+		o := o
+		if err := ref.Update(func(tx *Tx) error { return apply(tx, o) }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Parallel: concurrent scoped submissions batch arbitrarily.
+	par, _ := openTemp(t, Options{})
+	setup(par)
+	var wg sync.WaitGroup
+	errs := make([]error, len(ops))
+	for i, o := range ops {
+		wg.Add(1)
+		go func(i int, o op) {
+			defer wg.Done()
+			errs[i] = par.UpdateScoped([]string{o.tree}, func(tx *Tx) error { return apply(tx, o) })
+		}(i, o)
+	}
+	wg.Wait()
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("scoped update %d: %v", i, err)
+		}
+	}
+	// Content equality per tree.
+	for i := 0; i < trees; i++ {
+		name := fmt.Sprintf("t%02d", i)
+		var want, got []string
+		collect := func(db *DB, out *[]string) error {
+			return db.View(func(tx *Tx) error {
+				tr, err := tx.Tree(name)
+				if err != nil {
+					return err
+				}
+				c := tr.Cursor()
+				for ok := c.First(); ok; ok = c.Next() {
+					v, err := c.Value()
+					if err != nil {
+						return err
+					}
+					*out = append(*out, string(c.Key())+"="+string(v))
+				}
+				return c.Err()
+			})
+		}
+		if err := collect(ref, &want); err != nil {
+			t.Fatal(err)
+		}
+		if err := collect(par, &got); err != nil {
+			t.Fatal(err)
+		}
+		if len(want) != len(got) {
+			t.Fatalf("tree %s: %d entries parallel vs %d serial", name, len(got), len(want))
+		}
+		for j := range want {
+			if want[j] != got[j] {
+				t.Fatalf("tree %s diverges at %d: %q vs %q", name, j, got[j], want[j])
+			}
+		}
+	}
+	ref.Close()
+	par.Close()
+}
+
+// incrCounter returns a closure incrementing the "n" key of the named
+// counter tree — the RMW shape the order-witness tests share.
+func incrCounter(name string) func(*Tx) error {
+	return func(tx *Tx) error {
+		tr, err := tx.Tree(name)
+		if err != nil {
+			return err
+		}
+		v, _, err := tr.Get([]byte("n"))
+		if err != nil {
+			return err
+		}
+		var n int
+		fmt.Sscanf(string(v), "%d", &n)
+		return tr.Put([]byte("n"), []byte(fmt.Sprintf("%d", n+1)))
+	}
+}
+
+// TestScopedOrderWitness: closures with INTERSECTING scopes keep their
+// arrival order — a read-modify-write counter incremented by many
+// concurrent scoped updates never loses an increment, which only
+// holds if same-scope closures serialize.
+func TestScopedOrderWitness(t *testing.T) {
+	db, _ := openTemp(t, Options{})
+	if err := db.Update(func(tx *Tx) error {
+		tr, err := tx.CreateTree("ctr", TreeConfig{})
+		if err != nil {
+			return err
+		}
+		return tr.Put([]byte("n"), []byte("0"))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	const workers = 40
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := db.UpdateScoped([]string{"ctr"}, incrCounter("ctr")); err != nil {
+				t.Error(err)
+			}
+		}()
+	}
+	wg.Wait()
+	if err := db.View(func(tx *Tx) error {
+		tr, err := tx.Tree("ctr")
+		if err != nil {
+			return err
+		}
+		v, _, err := tr.Get([]byte("n"))
+		if err != nil {
+			return err
+		}
+		if string(v) != fmt.Sprintf("%d", workers) {
+			return fmt.Errorf("counter %s after %d ordered increments", v, workers)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+}
+
+// TestScopedRefusalAndIsolation: an out-of-scope write is refused with
+// ErrOutOfScope and does not poison the closure's other work; a
+// failing closure in one group leaves sibling groups' effects
+// untouched; a panicking scoped closure resurfaces at its caller with
+// its effects rolled back while the concurrent group publishes.
+func TestScopedRefusalAndIsolation(t *testing.T) {
+	db, _ := openTemp(t, Options{})
+	if err := db.Update(func(tx *Tx) error {
+		for _, n := range []string{"a", "b"} {
+			if _, err := tx.CreateTree(n, TreeConfig{}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Refusal without poison.
+	if err := db.UpdateScoped([]string{"a"}, func(tx *Tx) error {
+		ta, err := tx.Tree("a")
+		if err != nil {
+			return err
+		}
+		tb, err := tx.Tree("b") // reading is fine
+		if err != nil {
+			return err
+		}
+		if err := tb.Put([]byte("x"), []byte("v")); !errors.Is(err, ErrOutOfScope) {
+			return fmt.Errorf("out-of-scope write: %v", err)
+		}
+		if _, err := tx.CreateTree("c", TreeConfig{}); !errors.Is(err, ErrOutOfScope) {
+			return fmt.Errorf("out-of-scope create: %v", err)
+		}
+		if err := tx.DropTree("b"); !errors.Is(err, ErrOutOfScope) {
+			return fmt.Errorf("out-of-scope drop: %v", err)
+		}
+		return ta.Put([]byte("ok"), []byte("1"))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Concurrent groups: one fails, one panics, one succeeds.
+	var wg sync.WaitGroup
+	var failErr, okErr error
+	panicked := make(chan any, 1)
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		failErr = db.UpdateScoped([]string{"a"}, func(tx *Tx) error {
+			tr, _ := tx.Tree("a")
+			_ = tr.Put([]byte("doomed"), []byte("x"))
+			return fmt.Errorf("boom")
+		})
+	}()
+	go func() {
+		defer wg.Done()
+		defer func() { panicked <- recover() }()
+		_ = db.UpdateScoped([]string{"b"}, func(tx *Tx) error {
+			tr, _ := tx.Tree("b")
+			_ = tr.Put([]byte("doomed2"), []byte("x"))
+			panic("kaboom")
+		})
+	}()
+	go func() {
+		defer wg.Done()
+		okErr = db.UpdateScoped([]string{"a"}, func(tx *Tx) error {
+			tr, err := tx.Tree("a")
+			if err != nil {
+				return err
+			}
+			return tr.Put([]byte("kept"), []byte("v"))
+		})
+	}()
+	wg.Wait()
+	if failErr == nil || okErr != nil {
+		t.Fatalf("failErr=%v okErr=%v", failErr, okErr)
+	}
+	if p := <-panicked; p == nil {
+		t.Fatal("panic did not resurface")
+	}
+	if err := db.View(func(tx *Tx) error {
+		ta, _ := tx.Tree("a")
+		tb, _ := tx.Tree("b")
+		if _, ok, _ := ta.Get([]byte("doomed")); ok {
+			return fmt.Errorf("failed closure's write visible")
+		}
+		if _, ok, _ := tb.Get([]byte("doomed2")); ok {
+			return fmt.Errorf("panicked closure's write visible")
+		}
+		if _, ok, _ := ta.Get([]byte("kept")); !ok {
+			return fmt.Errorf("sibling's write lost")
+		}
+		if _, ok, _ := ta.Get([]byte("ok")); !ok {
+			return fmt.Errorf("refusal poisoned the closure's own work")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+}
+
+// TestScopedCreateDropIntents: trees created and dropped inside scoped
+// closures register through the leader's replay — visible after the
+// batch, durable after reopen, and an empty created tree registers
+// too.
+func TestScopedCreateDropIntents(t *testing.T) {
+	db, path := openTemp(t, Options{})
+	var wg sync.WaitGroup
+	errs := make([]error, 3)
+	for i := 0; i < 3; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			name := fmt.Sprintf("zone%d", i)
+			errs[i] = db.UpdateScoped([]string{name}, func(tx *Tx) error {
+				tr, err := tx.CreateTree(name, TreeConfig{})
+				if err != nil {
+					return err
+				}
+				if i == 2 {
+					return nil // created empty: must still register
+				}
+				return tr.Put([]byte("k"), []byte(fmt.Sprintf("v%d", i)))
+			})
+		}(i)
+	}
+	wg.Wait()
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("create %d: %v", i, err)
+		}
+	}
+	if err := db.UpdateScoped([]string{"zone1"}, func(tx *Tx) error {
+		if err := tx.DropTree("zone1"); err != nil {
+			return err
+		}
+		if _, err := tx.Tree("zone1"); !errors.Is(err, ErrTreeNotFound) {
+			return fmt.Errorf("dropped tree still resolvable: %v", err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+	db2, err := Open(path, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db2.Close()
+	if err := db2.View(func(tx *Tx) error {
+		if tr, err := tx.Tree("zone0"); err != nil {
+			return err
+		} else if v, ok, _ := tr.Get([]byte("k")); !ok || string(v) != "v0" {
+			return fmt.Errorf("zone0 content wrong")
+		}
+		if _, err := tx.Tree("zone2"); err != nil {
+			return fmt.Errorf("empty created tree lost: %v", err)
+		}
+		if _, err := tx.Tree("zone1"); !errors.Is(err, ErrTreeNotFound) {
+			return fmt.Errorf("dropped tree survived reopen: %v", err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestScopedMixedWithUnscoped: a batch holding any unscoped update
+// runs fully serial — the unscoped closure is ordered against
+// everything, so a shared counter incremented by a mix of scoped and
+// unscoped closures never loses an increment.
+func TestScopedMixedWithUnscoped(t *testing.T) {
+	db, _ := openTemp(t, Options{})
+	if err := db.Update(func(tx *Tx) error {
+		tr, err := tx.CreateTree("ctr", TreeConfig{})
+		if err != nil {
+			return err
+		}
+		return tr.Put([]byte("n"), []byte("0"))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	incr := incrCounter("ctr")
+	// A second counter tree so scoped closures CAN partition into two
+	// groups — the unscoped closures write both trees, so a batch
+	// holding one must serialize whole or lose increments.
+	if err := db.Update(func(tx *Tx) error {
+		tr, err := tx.CreateTree("ctr2", TreeConfig{})
+		if err != nil {
+			return err
+		}
+		return tr.Put([]byte("n"), []byte("0"))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	incr2 := incrCounter("ctr2")
+	const workers = 30
+	var wg sync.WaitGroup
+	want1, want2 := 0, 0
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		switch i % 3 {
+		case 0: // unscoped, writes BOTH counters
+			want1++
+			want2++
+			go func() {
+				defer wg.Done()
+				if err := db.Update(func(tx *Tx) error {
+					if err := incr(tx); err != nil {
+						return err
+					}
+					return incr2(tx)
+				}); err != nil {
+					t.Error(err)
+				}
+			}()
+		case 1:
+			want1++
+			go func() {
+				defer wg.Done()
+				if err := db.UpdateScoped([]string{"ctr"}, incr); err != nil {
+					t.Error(err)
+				}
+			}()
+		case 2:
+			want2++
+			go func() {
+				defer wg.Done()
+				if err := db.UpdateScoped([]string{"ctr2"}, incr2); err != nil {
+					t.Error(err)
+				}
+			}()
+		}
+	}
+	wg.Wait()
+	if err := db.View(func(tx *Tx) error {
+		t1, _ := tx.Tree("ctr")
+		v1, _, _ := t1.Get([]byte("n"))
+		t2, _ := tx.Tree("ctr2")
+		v2, _, _ := t2.Get([]byte("n"))
+		if string(v1) != fmt.Sprintf("%d", want1) || string(v2) != fmt.Sprintf("%d", want2) {
+			return fmt.Errorf("counters %s/%s after %d/%d mixed increments", v1, v2, want1, want2)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+}
+
+// TestScopedFailureRetiresShardPages: a failed scoped closure's shard
+// allocations retire (published with the surviving sibling's commit),
+// never leak. Retries until the batch actually partitions — the
+// witness is only meaningful on the parallel path.
+func TestScopedFailureRetiresShardPages(t *testing.T) {
+	db, _ := openTemp(t, Options{})
+	defer db.Close()
+	if err := db.Update(func(tx *Tx) error {
+		for _, n := range []string{"a", "b"} {
+			if _, err := tx.CreateTree(n, TreeConfig{}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for attempt := 0; attempt < 20; attempt++ {
+		before := db.Stats().RetiredPages
+		ok := runCoScoped(t, db, []func() error{
+			func() error {
+				err := db.UpdateScoped([]string{"a"}, func(tx *Tx) error {
+					tr, err := tx.Tree("a")
+					if err != nil {
+						return err
+					}
+					big := bytes.Repeat([]byte{0xAB}, 4096*20) // ~20 extent pages
+					for i := 0; i < 5; i++ {
+						if err := tr.Put([]byte(fmt.Sprintf("k%d", i)), big); err != nil {
+							return err
+						}
+					}
+					return fmt.Errorf("deliberate failure after allocating")
+				})
+				if err == nil {
+					return fmt.Errorf("the failing closure succeeded")
+				}
+				return nil
+			},
+			func() error {
+				return db.UpdateScoped([]string{"b"}, func(tx *Tx) error {
+					tr, err := tx.Tree("b")
+					if err != nil {
+						return err
+					}
+					return tr.Put([]byte("x"), []byte("v"))
+				})
+			},
+		})
+		if !ok {
+			continue
+		}
+		// The failed closure allocated >=100 pages; rollback converts
+		// them to retires, published with the sibling's commit.
+		if got := db.Stats().RetiredPages - before; got < 100 {
+			t.Fatalf("failed scoped closure retired %d pages, want >= 100 (rolled-back shard allocations must retire, not leak)", got)
+		}
+		return
+	}
+	t.Fatal("scoped updates never co-batched in 20 attempts")
+}
+
+// runCoScoped queues the given scoped updates so they land in one
+// batch: a solo stall update occupies the committer while the scoped
+// ones queue together. Returns true when the batch actually
+// partitioned (the parallel-apply path ran).
+func runCoScoped(t *testing.T, db *DB, fns []func() error) bool {
+	t.Helper()
+	pb := db.Stats().ParallelBatches
+	slowStarted := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1 + len(fns))
+	go func() {
+		defer wg.Done()
+		_ = db.Update(func(tx *Tx) error {
+			close(slowStarted)
+			time.Sleep(100 * time.Millisecond)
+			return nil
+		})
+	}()
+	<-slowStarted
+	for _, fn := range fns {
+		go func(fn func() error) {
+			defer wg.Done()
+			if err := fn(); err != nil {
+				t.Error(err)
+			}
+		}(fn)
+	}
+	wg.Wait()
+	return db.Stats().ParallelBatches > pb
+}
+
+// TestScopedFailedDropRollsBack: a scoped closure that drops a tree
+// and then fails must leave no trace — the drop intent is closure
+// state and dies with the rollback. Parallel shape: the failed drop
+// must not reach the leader's registry replay (committed tree loss).
+// Serial shape: a later update in the same batch must still see the
+// tree (no false not-found from a stale drop record).
+func TestScopedFailedDropRollsBack(t *testing.T) {
+	t.Run("parallel", func(t *testing.T) {
+		db, _ := openTemp(t, Options{})
+		defer db.Close()
+		if err := db.Update(func(tx *Tx) error {
+			for _, n := range []string{"a", "b"} {
+				tr, err := tx.CreateTree(n, TreeConfig{})
+				if err != nil {
+					return err
+				}
+				if err := tr.Put([]byte("k"), []byte(n)); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		for attempt := 0; attempt < 20; attempt++ {
+			ok := runCoScoped(t, db, []func() error{
+				func() error {
+					err := db.UpdateScoped([]string{"a"}, func(tx *Tx) error {
+						if err := tx.DropTree("a"); err != nil {
+							return err
+						}
+						return fmt.Errorf("deliberate failure after drop")
+					})
+					if err == nil {
+						return fmt.Errorf("failing closure succeeded")
+					}
+					return nil
+				},
+				func() error {
+					return db.UpdateScoped([]string{"b"}, func(tx *Tx) error {
+						tr, err := tx.Tree("b")
+						if err != nil {
+							return err
+						}
+						return tr.Put([]byte("k2"), []byte("v2"))
+					})
+				},
+			})
+			if !ok {
+				continue
+			}
+			if err := db.View(func(tx *Tx) error {
+				tr, err := tx.Tree("a")
+				if err != nil {
+					return fmt.Errorf("tree lost to a rolled-back drop: %w", err)
+				}
+				v, ok, err := tr.Get([]byte("k"))
+				if err != nil || !ok || string(v) != "a" {
+					return fmt.Errorf("tree content lost: %v %v %q", err, ok, v)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			return
+		}
+		t.Fatal("scoped updates never co-batched in 20 attempts")
+	})
+	t.Run("serial", func(t *testing.T) {
+		db, _ := openTemp(t, Options{})
+		defer db.Close()
+		if err := db.Update(func(tx *Tx) error {
+			_, err := tx.CreateTree("a", TreeConfig{})
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		for attempt := 0; attempt < 20; attempt++ {
+			batches := db.Stats().Batches
+			slowStarted := make(chan struct{})
+			var wg sync.WaitGroup
+			wg.Add(3)
+			go func() {
+				defer wg.Done()
+				_ = db.Update(func(tx *Tx) error {
+					close(slowStarted)
+					time.Sleep(100 * time.Millisecond)
+					return nil
+				})
+			}()
+			<-slowStarted
+			var readErr error
+			go func() {
+				defer wg.Done()
+				err := db.UpdateScoped([]string{"a"}, func(tx *Tx) error {
+					if err := tx.DropTree("a"); err != nil {
+						return err
+					}
+					return fmt.Errorf("deliberate failure after drop")
+				})
+				if err == nil {
+					t.Error("failing closure succeeded")
+				}
+			}()
+			time.Sleep(20 * time.Millisecond) // pin arrival: dropper before reader
+			go func() {
+				defer wg.Done()
+				// Unscoped: forces the whole batch serial.
+				readErr = db.Update(func(tx *Tx) error {
+					_, err := tx.Tree("a")
+					return err
+				})
+			}()
+			wg.Wait()
+			if db.Stats().Batches-batches > 2 {
+				continue // the two updates split into separate batches; retry
+			}
+			if readErr != nil {
+				t.Fatalf("stale drop record poisoned a later update in the batch: %v", readErr)
+			}
+			return
+		}
+		t.Fatal("updates never co-batched in 20 attempts")
+	})
+}
+
+// TestScopedEmptyScope: a declared empty scope is write-nothing, not
+// unscoped — reads work, every mutation refuses, and the batch may
+// still partition around it.
+func TestScopedEmptyScope(t *testing.T) {
+	db, _ := openTemp(t, Options{})
+	defer db.Close()
+	if err := db.Update(func(tx *Tx) error {
+		tr, err := tx.CreateTree("a", TreeConfig{})
+		if err != nil {
+			return err
+		}
+		return tr.Put([]byte("k"), []byte("v"))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	err := db.UpdateScoped(nil, func(tx *Tx) error {
+		tr, err := tx.Tree("a")
+		if err != nil {
+			return err
+		}
+		if v, ok, err := tr.Get([]byte("k")); err != nil || !ok || string(v) != "v" {
+			return fmt.Errorf("read through empty scope: %v %v %q", err, ok, v)
+		}
+		if err := tr.Put([]byte("x"), []byte("y")); !errors.Is(err, ErrOutOfScope) {
+			return fmt.Errorf("put under empty scope: %v, want ErrOutOfScope", err)
+		}
+		if _, err := tx.CreateTree("new", TreeConfig{}); !errors.Is(err, ErrOutOfScope) {
+			return fmt.Errorf("create under empty scope: %v, want ErrOutOfScope", err)
+		}
+		if err := tx.DropTree("a"); !errors.Is(err, ErrOutOfScope) {
+			return fmt.Errorf("drop under empty scope: %v, want ErrOutOfScope", err)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestScopedDropRecreate: drop-then-recreate of the same tree inside
+// one scoped closure — Tree must resolve the fresh handle after the
+// recreate, and the fold's registry replay (delete then put) must
+// publish the new tree's content.
+func TestScopedDropRecreate(t *testing.T) {
+	db, _ := openTemp(t, Options{})
+	defer db.Close()
+	if err := db.Update(func(tx *Tx) error {
+		for _, n := range []string{"a", "b"} {
+			tr, err := tx.CreateTree(n, TreeConfig{})
+			if err != nil {
+				return err
+			}
+			if err := tr.Put([]byte("old"), []byte("stale")); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	recreate := func(tx *Tx) error {
+		if err := tx.DropTree("a"); err != nil {
+			return err
+		}
+		if _, err := tx.CreateTree("a", TreeConfig{}); err != nil {
+			return err
+		}
+		tr, err := tx.Tree("a") // must resolve the NEW handle
+		if err != nil {
+			return fmt.Errorf("recreated tree unresolvable: %w", err)
+		}
+		return tr.Put([]byte("new"), []byte("fresh"))
+	}
+	check := func() error {
+		return db.View(func(tx *Tx) error {
+			tr, err := tx.Tree("a")
+			if err != nil {
+				return err
+			}
+			if _, ok, _ := tr.Get([]byte("old")); ok {
+				return fmt.Errorf("stale content survived the recreate")
+			}
+			v, ok, err := tr.Get([]byte("new"))
+			if err != nil || !ok || string(v) != "fresh" {
+				return fmt.Errorf("recreated content missing: %v %v %q", err, ok, v)
+			}
+			return nil
+		})
+	}
+	// Serial shape.
+	if err := db.Update(recreate); err != nil {
+		t.Fatal(err)
+	}
+	if err := check(); err != nil {
+		t.Fatalf("serial: %v", err)
+	}
+	// Parallel shape: the fold replays the registry intents.
+	for attempt := 0; attempt < 20; attempt++ {
+		ok := runCoScoped(t, db, []func() error{
+			func() error { return db.UpdateScoped([]string{"a"}, recreate) },
+			func() error {
+				return db.UpdateScoped([]string{"b"}, func(tx *Tx) error {
+					tr, err := tx.Tree("b")
+					if err != nil {
+						return err
+					}
+					return tr.Put([]byte("k"), []byte("v"))
+				})
+			},
+		})
+		if !ok {
+			continue
+		}
+		if err := check(); err != nil {
+			t.Fatalf("parallel: %v", err)
+		}
+		return
+	}
+	t.Fatal("scoped updates never co-batched in 20 attempts")
+}
+
+// TestScopedConcurrentReadIsolation: a scoped closure reading a tree
+// another group is writing mid-batch sees the start-of-batch state —
+// never the sibling's uncommitted writes.
+func TestScopedConcurrentReadIsolation(t *testing.T) {
+	db, _ := openTemp(t, Options{})
+	defer db.Close()
+	if err := db.Update(func(tx *Tx) error {
+		for _, n := range []string{"a", "b"} {
+			tr, err := tx.CreateTree(n, TreeConfig{})
+			if err != nil {
+				return err
+			}
+			if err := tr.Put([]byte("k"), []byte("start")); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for attempt := 0; attempt < 20; attempt++ {
+		// Capture the committed start-of-batch value and write a value
+		// unique to this attempt, so a prior attempt's committed write
+		// can never be mistaken for a mid-batch leak (or vice versa).
+		var start string
+		if err := db.View(func(tx *Tx) error {
+			tr, err := tx.Tree("b")
+			if err != nil {
+				return err
+			}
+			v, _, err := tr.Get([]byte("k"))
+			start = string(v)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		midBatch := fmt.Sprintf("mid-batch-%d", attempt)
+		wrote := make(chan struct{})
+		var got string
+		var sawSignal atomic.Bool
+		// The verdict is decided OUTSIDE the closures: if the pair
+		// straddles a batch boundary, the writer's batch commits and a
+		// later read of midBatch is legitimate — only a co-batched
+		// attempt (ok below) may judge the value it saw.
+		ok := runCoScoped(t, db, []func() error{
+			func() error {
+				return db.UpdateScoped([]string{"b"}, func(tx *Tx) error {
+					tr, err := tx.Tree("b")
+					if err != nil {
+						return err
+					}
+					if err := tr.Put([]byte("k"), []byte(midBatch)); err != nil {
+						return err
+					}
+					close(wrote)
+					return nil
+				})
+			},
+			func() error {
+				return db.UpdateScoped([]string{"a"}, func(tx *Tx) error {
+					select {
+					case <-wrote:
+						sawSignal.Store(true)
+					case <-time.After(500 * time.Millisecond):
+						// Not co-batched: the read below proves nothing;
+						// the attempt doesn't count as a witness.
+					}
+					tr, err := tx.Tree("b") // read-only: out of scope for writes only
+					if err != nil {
+						return err
+					}
+					v, found, err := tr.Get([]byte("k"))
+					if err != nil || !found {
+						return fmt.Errorf("cross-group read failed: %v %v", err, found)
+					}
+					got = string(v)
+					return nil
+				})
+			},
+		})
+		if !ok {
+			continue
+		}
+		// Co-batched: the two updates were the batch's only groups, so
+		// the read ran concurrently with the write.
+		if got == midBatch {
+			t.Fatalf("scoped read observed a sibling group's uncommitted write %q", got)
+		}
+		if sawSignal.Load() {
+			if got != start {
+				t.Fatalf("scoped read saw %q, want the start-of-batch %q", got, start)
+			}
+			return // witnessed: signal received mid-batch, start value read
+		}
+	}
+	t.Fatal("the cross-group read was never witnessed mid-batch in 20 attempts")
+}
+
+// TestBatchPriorWriteSurvivesFailedDrop: a closure that drops a tree
+// and fails must not erase a PRIOR successful closure's writes to it
+// in the same batch — the rolled-back drop rebuilds the handle it
+// destroyed, restoring the earlier closure's root. Both scheduling
+// shapes, plus the drop-then-recreate-then-fail sub-shape where the
+// destroyed handle was replaced by a different tree.
+func TestBatchPriorWriteSurvivesFailedDrop(t *testing.T) {
+	setup := func(t *testing.T) *DB {
+		t.Helper()
+		db, _ := openTemp(t, Options{})
+		if err := db.Update(func(tx *Tx) error {
+			for _, n := range []string{"x", "other"} {
+				tr, err := tx.CreateTree(n, TreeConfig{})
+				if err != nil {
+					return err
+				}
+				if err := tr.Put([]byte("k"), []byte("committed")); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return db
+	}
+	check := func(db *DB) error {
+		return db.View(func(tx *Tx) error {
+			tr, err := tx.Tree("x")
+			if err != nil {
+				return fmt.Errorf("tree lost: %w", err)
+			}
+			v, ok, err := tr.Get([]byte("k2"))
+			if err != nil || !ok || string(v) != "prior" {
+				return fmt.Errorf("prior closure's write lost: %v %v %q", err, ok, v)
+			}
+			return nil
+		})
+	}
+	shapes := []struct {
+		name string
+		fail func(tx *Tx) error
+	}{
+		{"drop", func(tx *Tx) error {
+			if err := tx.DropTree("x"); err != nil {
+				return err
+			}
+			return fmt.Errorf("deliberate failure after drop")
+		}},
+		{"drop-recreate", func(tx *Tx) error {
+			if err := tx.DropTree("x"); err != nil {
+				return err
+			}
+			if _, err := tx.CreateTree("x", TreeConfig{Leaf: LeafSegregated}); err != nil {
+				return err
+			}
+			return fmt.Errorf("deliberate failure after recreate")
+		}},
+	}
+	for _, shape := range shapes {
+		t.Run("serial/"+shape.name, func(t *testing.T) {
+			db := setup(t)
+			defer db.Close()
+			for attempt := 0; attempt < 20; attempt++ {
+				batches := db.Stats().Batches
+				slowStarted := make(chan struct{})
+				var wg sync.WaitGroup
+				wg.Add(3)
+				go func() {
+					defer wg.Done()
+					_ = db.Update(func(tx *Tx) error {
+						close(slowStarted)
+						time.Sleep(100 * time.Millisecond)
+						return nil
+					})
+				}()
+				<-slowStarted
+				go func() { // arrives first: the successful writer
+					defer wg.Done()
+					if err := db.Update(func(tx *Tx) error {
+						tr, err := tx.Tree("x")
+						if err != nil {
+							return err
+						}
+						return tr.Put([]byte("k2"), []byte("prior"))
+					}); err != nil {
+						t.Error(err)
+					}
+				}()
+				time.Sleep(20 * time.Millisecond) // pin arrival order
+				go func() {                       // arrives second: the failing dropper
+					defer wg.Done()
+					if err := db.Update(shape.fail); err == nil {
+						t.Error("failing closure succeeded")
+					}
+				}()
+				wg.Wait()
+				if db.Stats().Batches-batches > 2 {
+					continue // writer and dropper split into separate batches
+				}
+				if err := check(db); err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+			t.Fatal("updates never co-batched in 20 attempts")
+		})
+		t.Run("parallel/"+shape.name, func(t *testing.T) {
+			db := setup(t)
+			defer db.Close()
+			for attempt := 0; attempt < 20; attempt++ {
+				ok := runCoScoped(t, db, []func() error{
+					func() error { // same group, enqueued first
+						return db.UpdateScoped([]string{"x"}, func(tx *Tx) error {
+							tr, err := tx.Tree("x")
+							if err != nil {
+								return err
+							}
+							return tr.Put([]byte("k2"), []byte("prior"))
+						})
+					},
+					func() error { // same group, enqueued second (staggered
+						// under the stall so both land in one batch with
+						// the writer ahead in arrival order)
+						time.Sleep(20 * time.Millisecond)
+						if err := db.UpdateScoped([]string{"x"}, shape.fail); err == nil {
+							return fmt.Errorf("failing closure succeeded")
+						}
+						return nil
+					},
+					func() error { // disjoint group: forces partitioning
+						return db.UpdateScoped([]string{"other"}, func(tx *Tx) error {
+							tr, err := tx.Tree("other")
+							if err != nil {
+								return err
+							}
+							return tr.Put([]byte("k2"), []byte("v"))
+						})
+					},
+				})
+				if !ok {
+					continue
+				}
+				if err := check(db); err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+			t.Fatal("scoped updates never co-batched in 20 attempts")
+		})
+	}
+}
+
+// TestScopedNoUnionLeak: a closure's writable set is exactly its own
+// declaration — never the union of its worker group's scopes. u1
+// declares {a,b}, u2 declares {a}; they share a group (intersect on
+// a), yet u2 writing b must refuse.
+func TestScopedNoUnionLeak(t *testing.T) {
+	db, _ := openTemp(t, Options{})
+	defer db.Close()
+	if err := db.Update(func(tx *Tx) error {
+		for _, n := range []string{"a", "b", "c"} {
+			if _, err := tx.CreateTree(n, TreeConfig{}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for attempt := 0; attempt < 20; attempt++ {
+		var leak error
+		ok := runCoScoped(t, db, []func() error{
+			func() error {
+				return db.UpdateScoped([]string{"a", "b"}, func(tx *Tx) error {
+					tr, err := tx.Tree("a")
+					if err != nil {
+						return err
+					}
+					return tr.Put([]byte("k"), []byte("v"))
+				})
+			},
+			func() error {
+				// Staggered so the {a,b} group-mate is enqueued first and
+				// this closure lands in the same group behind it.
+				time.Sleep(20 * time.Millisecond)
+				err := db.UpdateScoped([]string{"a"}, func(tx *Tx) error {
+					tr, err := tx.Tree("b")
+					if err != nil {
+						return err
+					}
+					return tr.Put([]byte("k"), []byte("leak"))
+				})
+				if !errors.Is(err, ErrOutOfScope) {
+					leak = fmt.Errorf("write outside own scope: err=%v, want ErrOutOfScope", err)
+				}
+				return nil
+			},
+			func() error { // disjoint group: forces partitioning
+				return db.UpdateScoped([]string{"c"}, func(tx *Tx) error {
+					tr, err := tx.Tree("c")
+					if err != nil {
+						return err
+					}
+					return tr.Put([]byte("k"), []byte("v"))
+				})
+			},
+		})
+		if !ok {
+			continue
+		}
+		if leak != nil {
+			t.Fatal(leak)
+		}
+		return
+	}
+	t.Fatal("scoped updates never co-batched in 20 attempts")
+}
+
+// TestScopedCheckpointRider: a checkpoint co-batched with a
+// partitioned batch rides its publication.
+func TestScopedCheckpointRider(t *testing.T) {
+	db, _ := openTemp(t, Options{})
+	defer db.Close()
+	if err := db.Update(func(tx *Tx) error {
+		for _, n := range []string{"a", "b"} {
+			if _, err := tx.CreateTree(n, TreeConfig{}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	put := func(name string) func() error {
+		return func() error {
+			return db.UpdateScoped([]string{name}, func(tx *Tx) error {
+				tr, err := tx.Tree(name)
+				if err != nil {
+					return err
+				}
+				return tr.Put([]byte("k"), []byte("v"))
+			})
+		}
+	}
+	for attempt := 0; attempt < 20; attempt++ {
+		ok := runCoScoped(t, db, []func() error{
+			put("a"), put("b"),
+			func() error { return db.Checkpoint() },
+		})
+		if !ok {
+			continue
+		}
+		return // checkpoint returned nil inside a partitioned batch
+	}
+	t.Fatal("checkpoint never rode a partitioned batch in 20 attempts")
 }

@@ -32,6 +32,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"sync"
 
 	"github.com/zeebo/xxh3"
 
@@ -135,8 +136,11 @@ type Pager struct {
 	// drained from the head as pins release. The tail is the newest
 	// published state and is never drained — a pin can land on it at any
 	// moment without failing revalidation, so only its successor's
-	// publication makes it drainable. Owned by the write path's
-	// goroutine; readers touch only the Snaps' atomics.
+	// publication makes it drainable. Mutated by the write path's
+	// goroutine and, under allocMu, by parallel-apply workers draining
+	// through allocSpan -> pullFree -> ReclaimFloor while the committer
+	// is parked at the fan-out barrier; snapshot readers touch only the
+	// Snaps' atomics.
 	snaps []*Snap
 
 	// anchor is the seq of the newest meta slot whose data and slot
@@ -151,6 +155,10 @@ type Pager struct {
 	// lastSlot is the meta slot (0 or 1) holding the newest durable
 	// state; the next slot write targets the other one.
 	lastSlot int
+
+	// allocMu guards the allocation state shards share (shard.go); the
+	// serial write path never takes it.
+	allocMu sync.Mutex
 }
 
 // poisonRecycled, set by the test harness, fills pool-hit buffers with
@@ -443,12 +451,26 @@ type batchAlloc struct {
 // Reuse comes first: the free pool (pulling eligible retired runs from
 // the log on demand) satisfies the run when it can, high-water
 // allocation otherwise.
-func (p *Pager) AllocRun(n int) (node.PageID, []byte) {
+// place picks n consecutive page ids: reuse first (pulling eligible
+// runs from the log on demand), high water otherwise. The one
+// placement policy serves the serial path, the window path, and the
+// shard path.
+func (p *Pager) place(n int) (node.PageID, bool) {
 	p.pullFree(n)
 	if id, ok := p.poolTake(n); ok {
+		return id, true
+	}
+	id := p.highWater
+	p.highWater += node.PageID(n)
+	return id, false
+}
+
+func (p *Pager) AllocRun(n int) (node.PageID, []byte) {
+	id, reused := p.place(n)
+	if reused {
 		return id, p.register(id, n, true, nil)
 	}
-	return p.allocFresh(n)
+	return id, p.register(id, n, false, nil)
 }
 
 // ReusedPages counts pages the batch allocators served from the
@@ -677,6 +699,11 @@ func (p *Pager) RollbackTo(sp Savepoint) {
 	p.frozen = sp.frozen
 }
 
+// errShadowUnreadable names an unreadable shadow source.
+func errShadowUnreadable(id node.PageID) error {
+	return fmt.Errorf("pager: shadow of unreadable page %d", id)
+}
+
 // Shadow allocates a fresh page and copies id's current bytes into its
 // writable buffer: the copy-on-write primitive — a mutation writes its
 // result into freshly allocated pages and every committed state remains
@@ -686,7 +713,7 @@ func (p *Pager) RollbackTo(sp Savepoint) {
 func (p *Pager) Shadow(id node.PageID) (node.PageID, []byte, error) {
 	src := p.Page(id)
 	if src == nil {
-		return 0, nil, fmt.Errorf("pager: shadow of unreadable page %d", id)
+		return 0, nil, errShadowUnreadable(id)
 	}
 	nid, buf := p.AllocPage()
 	copy(buf, src)
