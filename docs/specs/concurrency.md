@@ -1,0 +1,87 @@
+# Write concurrency and the batch contract
+
+This spec pins the write path's observable semantics: what an Update
+closure may assume, what a batch guarantees, and the freedom the
+engine reserves below the publication point. Publication itself —
+the single root swap, total commit order, snapshot isolation — is
+pinned by the overview's root requirements; nothing here relaxes
+them.
+
+## Terminology
+
+**update closure** (term): the function a consumer passes to Update:
+one transaction's worth of reads and writes, applied and published by
+the engine's write path.
+
+**batch** (term): the set of queued update closures one publication
+collects: every closure in a batch applies before the batch's single
+root swap, and a batch publishes all of its successful closures'
+effects together.
+
+**arrival order** (term): the order in which the write queue accepted
+the batch's closures — the serial order every execution must be
+equivalent to.
+
+**write scope** (term): the set of trees an update closure may write.
+An undeclared scope is the whole database.
+
+## Requirements
+
+**REQ-batch-serial-equivalence** (invariant): The state a batch
+publishes MUST equal the state produced by applying its successful
+closures one at a time in arrival order — regardless of how the
+engine schedules the applies.
+
+> This is what makes apply-side concurrency an implementation freedom
+> (the overview's concurrency row) rather than an API: consumers
+> observe a serial history, always.
+
+**REQ-batch-exactly-once** (invariant): Each update closure MUST be
+invoked exactly once, whether its batch publishes or fails.
+
+**REQ-batch-failure-isolation** (invariant): A closure that returns an
+error, panics, or leaves a mutation half-applied MUST have no effect
+on the published state, on other closures in its batch, or on later
+batches; the panic resurfaces to the closure's caller after the
+rollback.
+
+> Sibling closures in the batch still publish; only the failing
+> closure's effects roll back. A publication failure fails every
+> closure of the batch — acceptance is reported per closure only
+> after its batch's outcome is known.
+
+**REQ-batch-read-your-batch** (behavior): Under serial-equivalent
+scheduling, a closure MUST observe the effects of every closure
+ordered before it in its batch's arrival order, and none of a later
+one's.
+
+**REQ-batch-scope-write** (structural): A closure declaring a write
+scope MUST NOT write a tree outside it; the engine refuses such a
+write with an error the closure sees.
+
+**REQ-batch-scope-order** (invariant): Closures whose write scopes
+intersect — any undeclared scope intersecting everything — MUST apply
+in arrival order relative to each other.
+
+> Disjoint declared scopes are the parallelism grain: such closures
+> commute, so the engine may apply them concurrently and the
+> serial-equivalence requirement stays byte-checkable. Reads are not
+> scoped: a scoped closure may read any tree, and read-vs-write
+> overlap between concurrent closures of one batch is therefore
+> observable only through values a serial order would also permit —
+> a scoped closure reading a tree another closure writes sees that
+> tree's state from some prefix of the batch's arrival order, never
+> a torn page.
+
+**REQ-batch-checkpoint-rider** (behavior): A checkpoint request rides
+the queue like a closure: it MUST cover every commit accepted before
+it returned, including its own batch's publication.
+
+## Design decisions
+
+| Decision | Choice | Rationale |
+|---|---|---|
+| Parallelism grain | declared write scopes at tree granularity | trees are the natural unit both consumers already partition by (zones; keyspaces); scope declaration is a promise the engine can enforce cheaply, not a concurrency API |
+| Undeclared scope | whole database | unscoped closures stay fully serial — the pre-scope behavior is the default, and consumers opt in per call site |
+| Scheduling | leader partitions a batch by scope intersection; groups apply concurrently, closures within a group serially in arrival order | commuting groups cannot violate serial equivalence by construction; everything else never overlaps |
+| Verification | the sequential engine is the differential oracle | the same batch applied serially and in parallel must produce byte-identical trees — checked continuously in tests, not argued |

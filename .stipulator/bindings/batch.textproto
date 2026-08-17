@@ -1,0 +1,38 @@
+# proto-file: proto/stipulator/v1/records.proto
+# proto-message: stipulator.v1.BindingSet
+
+bindings {
+  requirement_id: "REQ-batch-exactly-once"
+  content_hash: "d1cd127f6f72b9ea495b1819bacedfbe2a8614cbe5851b6c60cc0d28038e9935"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestGroupCommitConcurrency"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "6b9d6570e854a6403996a7711db886cd583c436557a2ea5c0910eb4637139440"
+}
+
+bindings {
+  requirement_id: "REQ-batch-failure-isolation"
+  content_hash: "a47e13b9b6bbb86d7371aaf4ec23166f4be7850a58cb5e97757f3d0e2c4ac493"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestFailureIsolation"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "bec682db70285bdf2cee271f3e6c4eb6bd82e751149a20683adaf8ef6a897301"
+}
+
+bindings {
+  requirement_id: "REQ-batch-failure-isolation"
+  content_hash: "a47e13b9b6bbb86d7371aaf4ec23166f4be7850a58cb5e97757f3d0e2c4ac493"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestUpdatePanicRollsBack"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "fdcb6c5047e2ca2ef038e45e4b7208df270a64523fabed02356a23dba8beeb85"
+}
+
+bindings {
+  requirement_id: "REQ-batch-failure-isolation"
+  content_hash: "a47e13b9b6bbb86d7371aaf4ec23166f4be7850a58cb5e97757f3d0e2c4ac493"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.DB.applyOne"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "1e92c37f3c89e5b57da0931f8745a58151d19a0c4d0515f0c5f9bf396a4df95f"
+}
