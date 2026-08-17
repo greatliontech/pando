@@ -116,7 +116,16 @@ the tree's name and its value the 16-byte record (little-endian):
 | 10 | `GroupTarget` u8 | restart-group size target |
 | 11 | `LeafType` u8 | leaf layout's page type byte |
 | 12 | `BranchType` u8 | branch layout's page type byte |
-| 13:16 | reserved | zero |
+| 13 | `Policy` u8 | flush-policy bits, below |
+| 14:16 | reserved | zero |
+
+`Policy` bits (zero is the default behavior): bit 0 — buffered pages
+carry the fence band; bit 1 — full in-page runs spill to a sidecar
+before a drain is forced; bit 2 — drains deliver only the fullest
+child band (with a sidecar linked the forced drain is always full).
+Bits 3-7 are reserved-zero. A reader rejects unknown bits (the
+reserved bytes included) and rejects a non-zero `Policy` on a
+non-buffered `BranchType`.
 
 The registry tree itself is fixed: interleaved leaves, plain branches,
 no version suffix, group target 16.

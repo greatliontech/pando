@@ -1,6 +1,0 @@
-# proto-file: proto/stipulator/v1/records.proto
-# proto-message: stipulator.v1.Gap
-
-requirement_id: "REQ-format-buffer-sidecar"
-reason: "pure-design stage: the engine is not yet implemented"
-lands { covered: "REQ-format-buffer-sidecar" }

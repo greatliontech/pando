@@ -59,11 +59,9 @@ func (t *Tree) dropSubtree(id node.PageID, depth int) error {
 	}
 	if t.bb != nil {
 		if sid, has := t.bb.Sidecar(&t.cfg, b); has {
-			// No producer arms sidecars in this lineage; refusing keeps
-			// the drop from silently leaking the sidecar page (or the
-			// messages inside it) on a foreign or future file.
-			_ = sid
-			return errSidecarUnconsumed(id)
+			// The sidecar page dies with its branch: its messages are
+			// addressed into the subtree being dropped.
+			t.w.Retire(sid)
 		}
 	}
 	kids := []node.PageID{t.branch.Ptr0(&t.cfg, b)}

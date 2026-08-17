@@ -314,6 +314,12 @@ func (l BranchBuffered) ResetBuffer(c *Config, page []byte) (side PageID, hadSid
 // sidecar linked it is a no-op: draining the newer in-page run alone
 // would apply writes below out of order against the older sidecar run —
 // DrainSpilled is the only legal drain then.
+//
+// DrainBuffer, DrainSpilled, and ClearSidecar are the node tier's
+// self-contained drain capability, exercised by its own tests; the
+// tree drains through read-only collection plus ResetBuffer instead
+// (its delivery splices separators into the page mid-drain, which
+// in-place mutating drains cannot survive).
 func (l BranchBuffered) DrainBuffer(c *Config, page []byte, sink func(Msg)) {
 	if pageType(page) != l.Type() || page[1]&flagBufferSidecar != 0 {
 		return
@@ -374,6 +380,25 @@ func (l BranchBuffered) SetSidecar(c *Config, page []byte, side []byte, id PageI
 	}
 	le.PutUint64(page[sidOff(c, page):], uint64(id))
 	l.initBuffer(c, page)
+	return true
+}
+
+// FenceCarrying reports whether a buffered branch page carries the
+// fence block — the wire flag, exported so consumers and tests never
+// hard-code the bit.
+func FenceCarrying(page []byte) bool {
+	return pageType(page) == PageBranchSegBuffer && page[1]&flagBufferFence != 0
+}
+
+// RelinkSidecar updates the linked sidecar's page id in place — the
+// copy-on-write shadow of a sidecar page changes its id while the run
+// contents (and so the buffer window) stay untouched. False when the
+// page carries no sidecar link.
+func (l BranchBuffered) RelinkSidecar(c *Config, page []byte, id PageID) bool {
+	if pageType(page) != l.Type() || page[1]&flagBufferSidecar == 0 {
+		return false
+	}
+	le.PutUint64(page[sidOff(c, page):], uint64(id))
 	return true
 }
 

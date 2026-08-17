@@ -43,6 +43,11 @@ func reachable(t *testing.T, tr *Tree) map[node.PageID]int {
 				}
 			})
 		case tr.branch.Type():
+			if tr.bb != nil {
+				if sid, has := tr.bb.Sidecar(&tr.cfg, b); has {
+					got[sid]++ // the sidecar page is part of the reachable set
+				}
+			}
 			kids := []node.PageID{tr.branch.Ptr0(&tr.cfg, b)}
 			tr.branch.DecodeAll(&tr.cfg, b, &kb, func(s node.Sep) {
 				if s.KeyExt != nil {
@@ -131,4 +136,49 @@ func TestDropEmptyAndReadOnly(t *testing.T) {
 		t.Fatal("read-only drop must refuse")
 	}
 	_ = fmt.Sprint()
+}
+
+// TestDropConservationSidecar: dropping a buffered tree whose pages
+// carry sidecar-extended buffers retires the sidecar pages too —
+// exactly once, alongside the branches that link them.
+func TestDropConservationSidecar(t *testing.T) {
+	cfg := node.Config{PageSize: 4096, GroupTarget: 16, Sidecar: true}
+	m := newMemPager(cfg.PageSize)
+	tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, 0, m)
+	rng := rand.New(rand.NewPCG(0x51DE, 3))
+	for i := 0; i < 9000; i++ {
+		k := []byte(fmt.Sprintf("post/%016x", rng.Uint64()))
+		if err := tr.Put(k, []byte("sidecar-drop-value")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m.commitAll()
+	tr2 := NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, tr.Root(), m)
+	want := reachable(t, tr2)
+	sidecars := 0
+	for id := range want {
+		if b := m.Page(id); b != nil && node.TypeOf(b) == node.PageBufferSidecar {
+			sidecars++
+		}
+	}
+	if sidecars == 0 {
+		t.Fatal("workload armed no sidecars; the fixture exercises nothing")
+	}
+	before := map[node.PageID]int{}
+	for id, n := range m.retired {
+		before[id] = n
+	}
+	if err := tr2.Drop(); err != nil {
+		t.Fatal(err)
+	}
+	for id := range want {
+		if got := m.retired[id] - before[id]; got != 1 {
+			t.Errorf("reachable page %d retired %d times, want 1", id, got)
+		}
+	}
+	for id, n := range m.retired {
+		if n-before[id] > 0 && want[id] == 0 {
+			t.Errorf("drop retired unreachable page %d", id)
+		}
+	}
 }

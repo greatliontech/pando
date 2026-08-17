@@ -22,11 +22,6 @@ be pulled in; a bare number names a chunk of the active plan
   slice contract; segments retired to platform fallback; PROT_NONE
   reserve-and-fix-in as the escape hatch; the madvise strategy
   (POPULATE_READ/HUGEPAGE/COLD/WILLNEED, opt-in Linux-gated). *Lands: 14.*
-- **[bepsilon-branch-format](bepsilon-branch-format.md)** — the buffered
-  tree landed (full-drain, differential-oracle-verified, with measured
-  write-amplification numbers); what remains is the flush-policy
-  surface: sidecar arming, the buffer fence plumb, drain-variant
-  selection, right-edge bias under drains. *Lands: 11.*
 - **[merge-cursor-backward-cost](merge-cursor-backward-cost.md)** — the
   buffered tree's backward cursor steps (Prev, Last, SeekLT) re-run a
   predecessor search from the root each step: ~1.4 ms/step measured on

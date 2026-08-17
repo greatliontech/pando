@@ -274,14 +274,20 @@ func BenchmarkAbsentCorrelated(b *testing.B) {
 // saving I/O. Measured at depth 3 with 8-op commits.
 func benchWritePair(b *testing.B, name string, key func(i int) []byte) {
 	for _, v := range []struct {
-		name   string
-		branch Branch
+		name                    string
+		branch                  Branch
+		sidecar, fullest, fence bool
 	}{
-		{"plain", node.BranchSegregated{}},
-		{"buffered", node.BranchBuffered{}},
+		{"plain", node.BranchSegregated{}, false, false, false},
+		{"buffered", node.BranchBuffered{}, false, false, false},
+		{"buffered-fence", node.BranchBuffered{}, false, false, true},
+		{"buffered-sidecar", node.BranchBuffered{}, true, false, false},
+		{"buffered-fullest", node.BranchBuffered{}, false, true, false},
+		{"buffered-all", node.BranchBuffered{}, true, true, true},
 	} {
 		b.Run(name+"/"+v.name, func(b *testing.B) {
-			cfg := node.Config{PageSize: 4096, GroupTarget: 16}
+			cfg := node.Config{PageSize: 4096, GroupTarget: 16,
+				Sidecar: v.sidecar, DrainFullest: v.fullest, BufferFence: v.fence}
 			var m *memPager
 			var tr *Tree
 			seed := func() {
@@ -469,4 +475,56 @@ func BenchmarkDeleteRange(b *testing.B) {
 			}
 		}
 	})
+}
+
+// BenchmarkBufferedGetPolicy prices point reads through message
+// buffers across the flush-policy matrix: in-band hits pay the run
+// search, out-of-band misses are what the fence exists to skip, and a
+// linked sidecar adds a second run to consult.
+func BenchmarkBufferedGetPolicy(b *testing.B) {
+	for _, v := range []struct {
+		name                    string
+		sidecar, fullest, fence bool
+	}{
+		{"base", false, false, false},
+		{"fence", false, false, true},
+		{"sidecar", true, false, false},
+		{"all", true, true, true},
+	} {
+		cfg := node.Config{PageSize: 4096, GroupTarget: 16,
+			Sidecar: v.sidecar, DrainFullest: v.fullest, BufferFence: v.fence}
+		m := newMemPager(cfg.PageSize)
+		tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, 0, m)
+		for i := 0; i < 30000; i++ {
+			k := []byte(fmt.Sprintf("post/%016x", uint64(i)*2654435761))
+			if err := tr.Put(k, []byte("seed-value-0000")); err != nil {
+				b.Fatal(err)
+			}
+		}
+		// A band of buffered (undrained) writes clustered under one
+		// prefix: reads inside the band are in-band for the fence,
+		// reads of seeded keys elsewhere are out-of-band.
+		for i := 0; i < 200; i++ {
+			k := []byte(fmt.Sprintf("hot/%08d", i))
+			if err := tr.Put(k, []byte("hot-value")); err != nil {
+				b.Fatal(err)
+			}
+		}
+		b.Run("outofband/"+v.name, func(b *testing.B) {
+			for i := 0; i < b.N; i++ {
+				k := []byte(fmt.Sprintf("post/%016x", uint64(i%30000)*2654435761))
+				if _, _, err := tr.Get(k); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+		b.Run("inband/"+v.name, func(b *testing.B) {
+			for i := 0; i < b.N; i++ {
+				k := []byte(fmt.Sprintf("hot/%08d", i%200))
+				if _, _, err := tr.Get(k); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
 }

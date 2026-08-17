@@ -78,8 +78,14 @@ func (t *Tree) getBuffered(key []byte) (val []byte, ok bool, err error) {
 		if m, found := t.bb.BufferRead(&t.cfg, b, key); found {
 			return resolveMsg(m)
 		}
-		if _, has := t.bb.Sidecar(&t.cfg, b); has {
-			return nil, false, errSidecarUnconsumed(id)
+		if sid, has := t.bb.Sidecar(&t.cfg, b); has {
+			sb, err := t.sidecarPage(sid)
+			if err != nil {
+				return nil, false, err
+			}
+			if m, found := node.SidecarRead(&t.cfg, sb, key); found {
+				return resolveMsg(m)
+			}
 		}
 		id = t.branch.Descend(&t.cfg, b, key, t.tc)
 		if err := t.checkTC(); err != nil {
@@ -88,13 +94,16 @@ func (t *Tree) getBuffered(key []byte) (val []byte, ok bool, err error) {
 	}
 }
 
-// errSidecarUnconsumed refuses a sidecar-extended buffer: this build
-// never arms sidecars (arming is a workload-gated flush policy; the
-// wire capability stays complete and tested at the node tier), so an
-// armed one is foreign or corrupt state, refused loudly rather than
-// consumed half (the in-page run alone) or silently discarded.
-func errSidecarUnconsumed(id node.PageID) error {
-	return fmt.Errorf("%w: branch %d carries a sidecar-extended buffer, which this build does not consume", ErrCorrupt, id)
+// sidecarPage fetches and type-checks a linked sidecar page.
+func (t *Tree) sidecarPage(id node.PageID) ([]byte, error) {
+	b, err := t.page(id)
+	if err != nil {
+		return nil, err
+	}
+	if node.TypeOf(b) != node.PageBufferSidecar {
+		return nil, fmt.Errorf("%w: page %d type %#x is not a buffer sidecar", ErrCorrupt, id, node.TypeOf(b))
+	}
+	return b, nil
 }
 
 // resolveMsg turns the newest message for a key into Get's answer.
@@ -185,6 +194,37 @@ func (t *Tree) enqueue(path []level, id node.PageID, buf []byte, m node.Msg) err
 		// only over empty buffers by the drain discipline).
 		return nil
 	}
+	if t.cfg.Sidecar {
+		if ok, err := t.spill(id, buf, m); err != nil || ok {
+			return err
+		}
+		// The sidecar cannot absorb more: a drain is forced.
+	}
+	if t.cfg.DrainFullest {
+		// The fullest-band variant runs only sidecar-free: a
+		// sidecar-extended buffer holds up to two windows of content,
+		// and parking a kept remainder anywhere but this page (the
+		// root, say) would position old messages as newest — with a
+		// sidecar linked the forced drain is full. Sidecar-free, the
+		// kept run usually re-fits the freed window; when in-place
+		// separator splices shrank it, drainFullest delivers the kept
+		// run down instead (see its fallback).
+		if _, has := t.bb.Sidecar(&t.cfg, buf); !has {
+			deep, err := t.drainFullest(path, id, buf)
+			if err != nil {
+				return err
+			}
+			if deep {
+				t.reinjects++
+				return t.reinject(m)
+			}
+			if t.bb.AppendMessage(&t.cfg, buf, m) {
+				return nil
+			}
+			// The fullest band alone freed too little; fall through
+			// to a full drain of the kept remainder.
+		}
+	}
 	deep, err := t.drain(path, id, buf)
 	if err != nil {
 		return err
@@ -201,6 +241,102 @@ func (t *Tree) enqueue(path []level, id node.PageID, buf []byte, m node.Msg) err
 	// The message alone does not fit an empty buffer: apply it directly
 	// below this (just-drained) branch, draining the rest of its path.
 	return t.applyOversized(path, id, buf, m)
+}
+
+// spill absorbs m through the sidecar: an armed sidecar takes the
+// current in-page run (SpillMessage merges it older-side) and m lands
+// in the emptied window; an unarmed page arms one first — the run is
+// collected, the buffer reset (SetSidecar binds empty-to-empty), the
+// run replayed, and the append/spill retried. ok=false with the
+// buffer's CONTENT preserved (possibly redistributed across the two
+// runs) means the sidecar is full too: the caller must drain.
+func (t *Tree) spill(id node.PageID, buf []byte, m node.Msg) (ok bool, err error) {
+	if sid, has := t.bb.Sidecar(&t.cfg, buf); has {
+		side, _, err := t.writableSidecar(buf, sid)
+		if err != nil {
+			return false, err
+		}
+		return t.bb.SpillMessage(&t.cfg, buf, side, &t.sc, m), nil
+	}
+	// Arm: the buffer must be empty for the id field to take its slot,
+	// so collect, reset, bind, replay.
+	msgs := t.collectMsgs(buf)
+	sid, side, err := t.newSidecar()
+	if err != nil {
+		return false, err
+	}
+	t.bb.ResetBuffer(&t.cfg, buf)
+	if !t.bb.SetSidecar(&t.cfg, buf, side, sid) {
+		// The gap cannot hold the id field (REQ-format-buffer-window
+		// bounds bookkeeping to the gap): put the run back and report
+		// unspillable. The replay cannot fail — the window is exactly
+		// the one the run occupied.
+		t.w.Retire(sid)
+		for _, r := range msgs {
+			if !t.bb.AppendMessage(&t.cfg, buf, r) {
+				return false, fmt.Errorf("%w: buffered run replay overflowed its own window", ErrCorrupt)
+			}
+		}
+		return false, nil
+	}
+	for _, r := range msgs {
+		if t.bb.AppendMessage(&t.cfg, buf, r) {
+			continue
+		}
+		if t.bb.SpillMessage(&t.cfg, buf, side, &t.sc, r) {
+			continue
+		}
+		// The sidecar cannot hold this run's shape (an oversized
+		// message, or the merged spill overflowing the sidecar
+		// window): revert to the plain full buffer — the replay into
+		// the original window cannot fail — and let the caller drain.
+		if sid2, had := t.bb.ResetBuffer(&t.cfg, buf); had {
+			t.w.Retire(sid2)
+		}
+		for _, r2 := range msgs {
+			if !t.bb.AppendMessage(&t.cfg, buf, r2) {
+				return false, fmt.Errorf("%w: buffered run replay overflowed its own window", ErrCorrupt)
+			}
+		}
+		return false, nil
+	}
+	if t.bb.AppendMessage(&t.cfg, buf, m) {
+		return true, nil
+	}
+	// m itself cannot be placed (the sidecar is full, or m alone
+	// exceeds the window): the buffer's content is preserved across
+	// the two runs; the caller drains the merged view.
+	return t.bb.SpillMessage(&t.cfg, buf, side, &t.sc, m), nil
+}
+
+// writableSidecar shadows the linked sidecar page for this batch and
+// relinks the branch to the shadow.
+func (t *Tree) writableSidecar(buf []byte, sid node.PageID) ([]byte, node.PageID, error) {
+	if b := t.w.Writable(sid); b != nil {
+		return b, sid, nil
+	}
+	if _, err := t.sidecarPage(sid); err != nil {
+		return nil, 0, err
+	}
+	nid, nb, err := t.w.Shadow(sid)
+	if err != nil {
+		return nil, 0, fmt.Errorf("%w: %v", ErrCorrupt, err)
+	}
+	t.w.Retire(sid)
+	if !t.bb.RelinkSidecar(&t.cfg, buf, nid) {
+		return nil, 0, fmt.Errorf("%w: relink of sidecar %d on an unlinked page", ErrCorrupt, sid)
+	}
+	return nb, nid, nil
+}
+
+// newSidecar allocates and stamps a fresh sidecar page.
+func (t *Tree) newSidecar() (node.PageID, []byte, error) {
+	id, b := t.w.AllocRun(1)
+	if b == nil {
+		return 0, nil, fmt.Errorf("%w: sidecar allocation failed", ErrCorrupt)
+	}
+	node.InitSidecar(&t.cfg, b)
+	return id, b, nil
 }
 
 // reinject re-enters a message from the root after a structural change
@@ -221,16 +357,110 @@ func (t *Tree) reinject(m node.Msg) error {
 // root growth, branch collapse) that invalidates routing through held
 // pages — the caller re-enters undelivered residue at the root.
 func (t *Tree) drain(path []level, id node.PageID, buf []byte) (deep bool, err error) {
-	if _, has := t.bb.Sidecar(&t.cfg, buf); has {
-		// Draining a sidecar-extended buffer would have to consume the
-		// older run too; losing it silently is corruption-grade. This
-		// build never arms sidecars, so an armed one IS foreign state.
-		return false, errSidecarUnconsumed(id)
+	msgs, err := t.collectAllMsgs(buf)
+	if err != nil {
+		return false, err
 	}
-	msgs := t.collectMsgs(buf)
 	if sid, had := t.bb.ResetBuffer(&t.cfg, buf); had {
 		t.w.Retire(sid)
 	}
+	return t.deliver(path, id, buf, msgs, nil)
+}
+
+// drainFullest empties only the fullest child band (callers invoke it
+// only sidecar-free — see enqueue): the run is
+// partitioned by routing (equal keys route identically, so bands are
+// contiguous and key-disjoint), the band with the most bytes delivers,
+// and the rest re-appends — the buffer stays warm and the write burst
+// stays one child wide. The kept run usually re-fits the freed window;
+// in-place separator splices during band delivery can shrink it, and
+// the fallback then delivers the whole kept run one level down. On a
+// structural change during delivery the keepers re-enter at the root
+// with the undelivered tail (their keys are disjoint from the
+// delivered band's, so per-key order is untouched).
+func (t *Tree) drainFullest(path []level, id node.PageID, buf []byte) (deep bool, err error) {
+	msgs, err := t.collectAllMsgs(buf)
+	if err != nil {
+		return false, err
+	}
+	// Band selection routes against the pre-delivery page; delivery
+	// re-routes per message, so a stale pick costs only optimality.
+	lo, hi := 0, len(msgs)
+	if len(msgs) > 1 {
+		var bandLo, bandBytes, curLo, curBytes, curIdx int
+		curIdx = -1
+		for i, m := range msgs {
+			idx, _ := t.branch.DescendIdx(&t.cfg, buf, m.Key, t.tc)
+			if err := t.checkTC(); err != nil {
+				return false, err
+			}
+			if idx != curIdx {
+				curIdx, curLo, curBytes = idx, i, 0
+			}
+			curBytes += 5 + len(m.Key) + len(m.Val)
+			if curBytes > bandBytes {
+				bandLo, bandBytes = curLo, curBytes
+				hi = i + 1
+			}
+		}
+		lo = bandLo
+		// hi extends through the band's tail (same routing).
+		bidx, _ := t.branch.DescendIdx(&t.cfg, buf, msgs[lo].Key, t.tc)
+		if err := t.checkTC(); err != nil {
+			return false, err
+		}
+		for hi < len(msgs) {
+			idx, _ := t.branch.DescendIdx(&t.cfg, buf, msgs[hi].Key, t.tc)
+			if err := t.checkTC(); err != nil {
+				return false, err
+			}
+			if idx != bidx {
+				break
+			}
+			hi++
+		}
+	}
+	if sid, had := t.bb.ResetBuffer(&t.cfg, buf); had {
+		t.w.Retire(sid)
+	}
+	keep := make([]node.Msg, 0, len(msgs)-(hi-lo))
+	keep = append(keep, msgs[:lo]...)
+	keep = append(keep, msgs[hi:]...)
+	deep, err = t.deliver(path, id, buf, msgs[lo:hi], keep)
+	if err != nil || deep {
+		return deep, err
+	}
+	for _, k := range keep {
+		if t.bb.AppendMessage(&t.cfg, buf, k) {
+			continue
+		}
+		// Band delivery can splice a separator into THIS page in place
+		// (a leaf split below that stays non-deep), and the splice
+		// shrinks the buffer window — the kept run is not guaranteed
+		// to re-fit. Reinjecting at the root would position old
+		// messages as newest (ancestors may hold newer same-key
+		// residue), and delivering only the unappended tail would
+		// split a same-key group across the append/deliver boundary —
+		// so the whole kept run goes DOWN instead: reset (discarding
+		// the appended prefix; keep still holds every message in run
+		// order) and deliver it all one level, exactly a full drain of
+		// the remainder. Downward motion preserves position-is-age.
+		// Still sidecar-free: non-deep band delivery cannot have
+		// enqueued into this page (arming happens only via enqueue,
+		// and re-entry into this page implies a deep return earlier).
+		t.bb.ResetBuffer(&t.cfg, buf)
+		d2, err := t.deliver(path, id, buf, keep, nil)
+		return deep || d2, err
+	}
+	return deep, nil
+}
+
+// deliver routes msgs one level down from the branch at (id, buf).
+// keepers are undelivered messages the CALLER still owns; on a
+// structural change they re-enter at the root along with the
+// undelivered tail, because the caller's held page can no longer
+// re-append them safely.
+func (t *Tree) deliver(path []level, id node.PageID, buf []byte, msgs, keepers []node.Msg) (deep bool, err error) {
 	for i := 0; i < len(msgs); i++ {
 		snap := t.structGen
 		m := msgs[i]
@@ -274,10 +504,90 @@ func (t *Tree) drain(path []level, id node.PageID, buf []byte) (deep bool, err e
 					return deep, err
 				}
 			}
+			for _, rem := range keepers {
+				if err := t.reinject(rem); err != nil {
+					return deep, err
+				}
+			}
 			return deep, nil
 		}
 	}
 	return deep, nil
+}
+
+// mergedRunView returns the borrowed merged view of a sidecar-extended
+// buffer: key order, sidecar's older entries first on equal keys —
+// per-key arrival order across both runs. nil with no error when the
+// page carries no sidecar (callers use the in-page run directly).
+// Borrowed: the Msg slices point into the two pages.
+func (t *Tree) mergedRunView(buf []byte) ([]node.Msg, error) {
+	sid, has := t.bb.Sidecar(&t.cfg, buf)
+	if !has {
+		return nil, nil
+	}
+	sb, err := t.sidecarPage(sid)
+	if err != nil {
+		return nil, err
+	}
+	sn := node.SidecarCount(&t.cfg, sb)
+	n := t.bb.BufferCount(&t.cfg, buf)
+	out := make([]node.Msg, 0, sn+n)
+	si, ni := 0, 0
+	for si < sn || ni < n {
+		switch {
+		case si >= sn:
+			out = append(out, t.bb.BufferAt(&t.cfg, buf, ni))
+			ni++
+		case ni >= n:
+			out = append(out, node.SidecarAt(&t.cfg, sb, si))
+			si++
+		default:
+			sm := node.SidecarAt(&t.cfg, sb, si)
+			nm := t.bb.BufferAt(&t.cfg, buf, ni)
+			if bytes.Compare(sm.Key, nm.Key) <= 0 {
+				out = append(out, sm)
+				si++
+			} else {
+				out = append(out, nm)
+				ni++
+			}
+		}
+	}
+	return out, nil
+}
+
+// bufferedRun resolves a branch page's buffered run for read-only
+// iteration: (nil, count) for a plain in-page run — callers index
+// BufferAt directly, zero-copy — or the materialized merged view and
+// its length when a sidecar is linked.
+func (t *Tree) bufferedRun(b []byte) ([]node.Msg, int, error) {
+	view, err := t.mergedRunView(b)
+	if err != nil {
+		return nil, 0, err
+	}
+	if view != nil {
+		return view, len(view), nil
+	}
+	return nil, t.bb.BufferCount(&t.cfg, b), nil
+}
+
+// collectAllMsgs deep-copies the buffered run — merged with the
+// sidecar run when one is linked. Deep copies because delivery
+// splices separators into this very page, relocating the gap the
+// messages live in.
+func (t *Tree) collectAllMsgs(buf []byte) ([]node.Msg, error) {
+	view, err := t.mergedRunView(buf)
+	if err != nil {
+		return nil, err
+	}
+	if view == nil {
+		return t.collectMsgs(buf), nil
+	}
+	out := make([]node.Msg, len(view))
+	for i, m := range view {
+		out[i] = node.Msg{Op: m.Op, Key: bytes.Clone(m.Key), Val: bytes.Clone(m.Val)}
+	}
+	return out, nil
 }
 
 // collectMsgs deep-copies the in-page run: delivery splices separators
@@ -303,7 +613,17 @@ func (t *Tree) applyMsgAtLeaf(path []level, leafID node.PageID, leafBuf []byte, 
 		if err != nil {
 			return err
 		}
-		_, _, _, err = t.upsertLeaf(path, leafBuf, leafID, false, e, m.Key)
+		// Right-edge bias: a delivery path that took the rightmost
+		// pointer at every level is an append-shaped landing — the
+		// same split-pivot policy the plain descent applies.
+		rightmost := true
+		for i := range path {
+			if path[i].idx != node.Count(path[i].buf)-1 {
+				rightmost = false
+				break
+			}
+		}
+		_, _, _, err = t.upsertLeaf(path, leafBuf, leafID, rightmost, e, m.Key)
 		return err
 	case opDel:
 		freed, ok := t.leaf.Delete(&t.cfg, leafBuf, &t.sc, m.Key, t.tc)
@@ -351,7 +671,9 @@ func (t *Tree) applyOversized(path []level, id node.PageID, buf []byte, m node.M
 		if node.TypeOf(cbuf) == t.leaf.Type() {
 			return t.applyMsgAtLeaf(path, cid, cbuf, m)
 		}
-		if t.bb.BufferCount(&t.cfg, cbuf) > 0 {
+		if _, has := t.bb.Sidecar(&t.cfg, cbuf); has || t.bb.BufferCount(&t.cfg, cbuf) > 0 {
+			// Message-free means BOTH runs: sidecar residency is
+			// buffered content exactly like the in-page run.
 			deep, err := t.drain(path, cid, cbuf)
 			if err != nil {
 				return err

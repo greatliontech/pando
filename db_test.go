@@ -12,7 +12,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/greatliontech/pando/internal/node"
 	"github.com/greatliontech/pando/internal/pager"
+	"github.com/greatliontech/pando/internal/tree"
 )
 
 func openTemp(t *testing.T, opt Options) (*DB, string) {
@@ -2427,4 +2429,119 @@ func TestScopedCheckpointRider(t *testing.T) {
 		return // checkpoint returned nil inside a partitioned batch
 	}
 	t.Fatal("checkpoint never rode a partitioned batch in 20 attempts")
+}
+
+// TestFlushPolicyPublic: flush-policy knobs persist per tree through
+// the registry record — a reopened database honors the created
+// policy — and non-buffered branch layouts refuse them.
+func TestFlushPolicyPublic(t *testing.T) {
+	db, path := openTemp(t, Options{})
+	if err := db.Update(func(tx *Tx) error {
+		tr, err := tx.CreateTree("pol", TreeConfig{
+			Branch:      BranchBuffered,
+			BufferFence: true,
+			Sidecar:     true,
+			Drain:       DrainFullest,
+		})
+		if err != nil {
+			return err
+		}
+		for i := 0; i < 5000; i++ {
+			if err := tr.Put([]byte(fmt.Sprintf("k/%08d", i%1500)), []byte(fmt.Sprintf("v%d", i))); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Refusals: policy without the buffered branch layout.
+	for _, cfg := range []TreeConfig{
+		{BufferFence: true},
+		{Sidecar: true},
+		{Drain: DrainFullest},
+		{Branch: BranchBuffered, Drain: DrainPolicy(9)},
+	} {
+		if err := db.Update(func(tx *Tx) error {
+			_, err := tx.CreateTree("bad", cfg)
+			return err
+		}); err == nil {
+			t.Fatalf("config %+v accepted, want refusal", cfg)
+		}
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db2, err := Open(path, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db2.Close()
+	// The reopened tree reads its content back and keeps buffering
+	// under the persisted policy (writes + reads still correct).
+	if err := db2.Update(func(tx *Tx) error {
+		tr, err := tx.Tree("pol")
+		if err != nil {
+			return err
+		}
+		for i := 0; i < 3000; i++ {
+			if err := tr.Put([]byte(fmt.Sprintf("k/%08d", i%700)), []byte(fmt.Sprintf("w%d", i))); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db2.View(func(tx *Tx) error {
+		tr, err := tx.Tree("pol")
+		if err != nil {
+			return err
+		}
+		// The record→runtime seam, pinned directly: the persisted
+		// policy byte carries all three bits and nodeConfig activates
+		// them — value correctness alone would hold under ANY policy,
+		// so it cannot witness the plumbing.
+		wantPol := tree.PolicyFence | tree.PolicySidecar | tree.PolicyDrainFullest
+		if tr.rec.Policy != wantPol {
+			return fmt.Errorf("reopened record policy %#x, want %#x", tr.rec.Policy, wantPol)
+		}
+		nc := tx.nodeConfig(tr.rec)
+		if !nc.BufferFence || !nc.Sidecar || !nc.DrainFullest {
+			return fmt.Errorf("nodeConfig dropped policy bits: %+v", nc)
+		}
+		for _, probe := range []struct{ k, want string }{
+			{"k/00000699", "w2799"}, // rewritten after reopen
+			{"k/00000900", "v3900"}, // untouched since the first open
+		} {
+			v, ok, err := tr.Get([]byte(probe.k))
+			if err != nil || !ok || string(v) != probe.want {
+				return fmt.Errorf("%s = %q,%v,%v want %q", probe.k, v, ok, err, probe.want)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Observable activation in the committed file: the post-reopen
+	// churn must have armed at least one sidecar page and stamped the
+	// fence flag on at least one buffered branch.
+	sidecars, fenced := 0, 0
+	for id := node.PageID(2); ; id++ {
+		b := db2.p.Page(id)
+		if b == nil {
+			break
+		}
+		switch node.TypeOf(b) {
+		case node.PageBufferSidecar:
+			sidecars++
+		case node.PageBranchSegBuffer:
+			if node.FenceCarrying(b) {
+				fenced++
+			}
+		}
+	}
+	if sidecars == 0 || fenced == 0 {
+		t.Fatalf("policy inactive in the committed file: %d sidecar pages, %d fenced branches", sidecars, fenced)
+	}
 }

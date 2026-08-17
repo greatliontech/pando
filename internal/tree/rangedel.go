@@ -57,7 +57,10 @@ func (t *Tree) DeleteRange(lo, hi []byte) error {
 		}
 		if t.bb != nil {
 			if _, has := t.bb.Sidecar(&t.cfg, b); has {
-				return t.poison(errSidecarUnconsumed(t.root))
+				// A linked sidecar means buffer state this collapse
+				// would have to consume; a zero-separator root is
+				// legal — stop here.
+				break
 			}
 			if t.bb.BufferCount(&t.cfg, b) > 0 {
 				// A promoted pass-through may carry buffered messages
@@ -258,19 +261,23 @@ func (t *Tree) rangeDeleteBranch(rd *rangeWalk, id node.PageID, b []byte, lo, hi
 	// whole target subtree may empty, so re-homing them here is not
 	// generally possible.
 	if t.bb != nil {
-		if _, has := t.bb.Sidecar(&t.cfg, b); has {
-			return 0, false, errSidecarUnconsumed(id)
+		all, err := t.collectAllMsgs(b)
+		if err != nil {
+			return 0, false, err
+		}
+		if sid, has := t.bb.Sidecar(&t.cfg, b); has {
+			// The page rebuilds without buffer state; the sidecar's
+			// surviving messages ride the replay, the page retires.
+			t.w.Retire(sid)
 		}
 		var keep []node.Msg
-		n := t.bb.BufferCount(&t.cfg, b)
-		for i := 0; i < n; i++ {
-			m := t.bb.BufferAt(&t.cfg, b, i)
+		for _, m := range all {
 			in, err := t.storedInRange(m.Key, nil, lo, hi)
 			if err != nil {
 				return 0, false, err
 			}
 			if !in {
-				keep = append(keep, node.Msg{Op: m.Op, Key: bytes.Clone(m.Key), Val: bytes.Clone(m.Val)})
+				keep = append(keep, m)
 			}
 		}
 		if len(keep) > 0 {

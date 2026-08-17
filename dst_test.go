@@ -204,7 +204,18 @@ func TestDSTCrashRecoveryEveryCommit(t *testing.T) {
 // pager's mutation partner), reuse overwrites pages the anchor state
 // still references and recovery lands on corruption.
 func TestDSTAnchoredBound(t *testing.T) {
-	for _, seed := range dstSeeds {
+	for si, seed := range dstSeeds {
+		// Rotate the flush policy by seed: sidecar spills intercept
+		// fills before the fullest-band check, so each variant needs
+		// its own crash-schedule coverage — the zero-policy default,
+		// sidecar spills with full drains, and fullest-band drains.
+		cfg := pando.TreeConfig{Branch: pando.BranchBuffered}
+		switch si % 3 {
+		case 1:
+			cfg = pando.TreeConfig{Branch: pando.BranchBuffered, BufferFence: true, Sidecar: true}
+		case 2:
+			cfg = pando.TreeConfig{Branch: pando.BranchBuffered, BufferFence: true, Drain: pando.DrainFullest}
+		}
 		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
 			simulation.Test(t, seed, func(t *testing.T) {
 				var p dstProgress
@@ -215,9 +226,11 @@ func TestDSTAnchoredBound(t *testing.T) {
 							return
 						}
 						if err := db.Update(func(tx *pando.Tx) error {
-							// Buffered: drain cascades ride the same
-							// crash schedules as everything else.
-							_, err := tx.CreateTree("t", pando.TreeConfig{Branch: pando.BranchBuffered})
+							// Buffered with a flush policy: drain
+							// cascades, spills, and fullest-band
+							// drains ride the same crash schedules as
+							// everything else.
+							_, err := tx.CreateTree("t", cfg)
 							return err
 						}); err != nil {
 							return

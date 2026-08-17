@@ -18,4 +18,7 @@ unaffected; unbuffered trees are unaffected.
 Direction when it lands: an incremental backward form of the level
 stack (predecessor frontier + per-level message cursors stepping
 down), or at minimum a per-descent cache of decoded branch children
-so consecutive backward steps inside one leaf reuse the path.
+so consecutive backward steps inside one leaf reuse the path. On
+sidecar-extended buffers the stateless walk additionally
+re-materializes the merged two-run view per branch per step — the
+same fix (incremental stack or per-descent cache) covers it.

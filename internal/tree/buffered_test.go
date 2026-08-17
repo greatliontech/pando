@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"math/rand/v2"
+	"strings"
 	"testing"
 
 	"github.com/greatliontech/pando/internal/node"
@@ -147,6 +148,22 @@ func diffShapes() []diffShape {
 			dels: true,
 		},
 		{
+			name: "fatsep", // fat shared-prefix pivots: band delivery
+			// splices large separators into the draining page in place,
+			// shrinking the buffer window mid-drain (the kept-run
+			// re-fit class), while tiny churn keys keep drains frequent
+			cfg: base,
+			key: func(rng *rand.Rand, i int) []byte {
+				g := i % 60
+				if rng.IntN(3) == 0 {
+					return []byte(fmt.Sprintf("%03d/%s%06d", g, strings.Repeat("x", 300), rng.IntN(400)))
+				}
+				return []byte(fmt.Sprintf("%03d/y%05d", g, rng.IntN(4000)))
+			},
+			val:  func(rng *rand.Rand, i int) []byte { return []byte(fmt.Sprintf("v%d", i)) },
+			dels: true,
+		},
+		{
 			name: "suffixed", // version suffix: bounds must cover messages
 			cfg: func() node.Config {
 				return node.Config{PageSize: 4096, GroupTarget: 16, BufferFence: true, SuffixWidth: 12}
@@ -177,88 +194,129 @@ func diffShapes() []diffShape {
 func TestBufferedDifferential(t *testing.T) {
 	for _, sh := range diffShapes() {
 		t.Run(sh.name, func(t *testing.T) {
-			rng := rand.New(rand.NewPCG(0xBEEF, 42))
-			cfg := sh.cfg()
-			mb := newMemPager(cfg.PageSize)
-			mp := newMemPager(cfg.PageSize)
-			buffered := NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, 0, mb)
-			plain := NewWriter(cfg, node.LeafInterleaved{}, node.BranchSegregated{}, 0, mp)
-			oracle := map[string]string{}
-			sawBuffered := false
-			var rootB, rootP node.PageID
-			batchOps := 1200
-			if sh.name == "deep" || sh.name == "suffixed" {
-				batchOps = 7000
-			}
-			for batch := 0; batch < 5; batch++ {
-				for i := 0; i < batchOps; i++ {
-					n := batch*batchOps + i
-					if sh.dels && rng.IntN(8) == 0 && len(oracle) > 0 {
-						for dk := range oracle {
-							okB, errB := buffered.Delete([]byte(dk))
-							okP, errP := plain.Delete([]byte(dk))
-							if errB != nil || errP != nil {
-								t.Fatalf("delete %q: %v / %v", dk, errB, errP)
-							}
-							if okB != okP {
-								t.Fatalf("delete %q: existed %v vs %v", dk, okB, okP)
-							}
-							delete(oracle, dk)
-							// The deleted key must be gone THROUGH the
-							// buffers — a buffered delete message is only
-							// ever observable here.
-							if _, ok, err := buffered.Get([]byte(dk)); ok || err != nil {
-								t.Fatalf("deleted %q still readable: %v %v", dk, ok, err)
-							}
-							break
-						}
-						continue
-					}
-					k, v := sh.key(rng, n), sh.val(rng, n)
-					if err := buffered.Put(k, v); err != nil {
-						t.Fatalf("buffered put: %v", err)
-					}
-					if err := plain.Put(k, v); err != nil {
-						t.Fatalf("plain put: %v", err)
-					}
-					oracle[string(k)] = string(v)
-				}
-				if bufferedMsgTotal(t, buffered) > 0 {
-					sawBuffered = true
-				}
-				diffCheck(t, buffered, plain, oracle, rng)
-				if cfg.SuffixWidth > 0 {
-					checkBounds(t, buffered, cfg.SuffixWidth)
-				}
-				// Commit boundary: fresh read views over committed roots.
-				rootB, rootP = buffered.Root(), plain.Root()
-				mb.commitAll()
-				mp.commitAll()
-				rb := NewReader(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, rootB, mb)
-				rp := NewReader(cfg, node.LeafInterleaved{}, node.BranchSegregated{}, rootP, mp)
-				diffCheck(t, rb, rp, oracle, rng)
-				mergeScanCheck(t, rb, rp, rng)
-				buffered = NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, rootB, mb)
-				plain = NewWriter(cfg, node.LeafInterleaved{}, node.BranchSegregated{}, rootP, mp)
-			}
-			if !sawBuffered {
-				t.Fatal("workload never left a message buffered; the harness exercised nothing")
-			}
-			// Final full verification, unsampled: a single lost write
-			// (the stale-routing failure class) must not hide behind
-			// the per-batch sampling floor.
-			for k, want := range oracle {
-				v, ok, err := buffered.Get([]byte(k))
-				if err != nil || !ok || string(v) != want {
-					t.Fatalf("final: %q = %q,%v,%v want %q", k, v, ok, err, want)
-				}
-			}
-			if sh.name == "deep" || sh.name == "suffixed" {
-				if d := treeDepth(t, buffered); d < 3 {
-					t.Fatalf("%s shape only reached depth %d; the branch-to-branch delivery path went unexercised", sh.name, d)
-				}
-			}
+			runBufferedDifferential(t, sh)
 		})
+	}
+}
+
+// TestBufferedPolicyDifferential runs the same oracle harness across
+// the flush-policy matrix: every combination of sidecar spilling,
+// fullest-band drains, and the fence must answer identically to the
+// unbuffered twin — policy moves messages, never meaning.
+func TestBufferedPolicyDifferential(t *testing.T) {
+	policies := []struct {
+		name                    string
+		sidecar, fullest, fence bool
+	}{
+		{"sidecar", true, false, false},
+		{"fullest", false, true, false},
+		{"sidecar+fullest", true, true, false},
+		{"all", true, true, true},
+	}
+	for _, sh := range diffShapes() {
+		switch sh.name {
+		case "scattered", "deep", "oversized", "suffixed", "fatsep":
+		default:
+			continue // the policy matrix targets the drain-heavy shapes
+		}
+		for _, pol := range policies {
+			sh := sh
+			base := sh.cfg
+			sh.cfg = func() node.Config {
+				c := base()
+				c.Sidecar = pol.sidecar
+				c.DrainFullest = pol.fullest
+				c.BufferFence = pol.fence
+				return c
+			}
+			t.Run(sh.name+"/"+pol.name, func(t *testing.T) {
+				runBufferedDifferential(t, sh)
+			})
+		}
+	}
+}
+
+func runBufferedDifferential(t *testing.T, sh diffShape) {
+	rng := rand.New(rand.NewPCG(0xBEEF, 42))
+	cfg := sh.cfg()
+	mb := newMemPager(cfg.PageSize)
+	mp := newMemPager(cfg.PageSize)
+	buffered := NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, 0, mb)
+	plain := NewWriter(cfg, node.LeafInterleaved{}, node.BranchSegregated{}, 0, mp)
+	oracle := map[string]string{}
+	sawBuffered := false
+	var rootB, rootP node.PageID
+	batchOps := 1200
+	if sh.name == "deep" || sh.name == "suffixed" {
+		batchOps = 11000 // right-edge-biased drains pack denser; depth 3 needs more keys
+	}
+	for batch := 0; batch < 5; batch++ {
+		for i := 0; i < batchOps; i++ {
+			n := batch*batchOps + i
+			if sh.dels && rng.IntN(8) == 0 && len(oracle) > 0 {
+				for dk := range oracle {
+					okB, errB := buffered.Delete([]byte(dk))
+					okP, errP := plain.Delete([]byte(dk))
+					if errB != nil || errP != nil {
+						t.Fatalf("delete %q: %v / %v", dk, errB, errP)
+					}
+					if okB != okP {
+						t.Fatalf("delete %q: existed %v vs %v", dk, okB, okP)
+					}
+					delete(oracle, dk)
+					// The deleted key must be gone THROUGH the
+					// buffers — a buffered delete message is only
+					// ever observable here.
+					if _, ok, err := buffered.Get([]byte(dk)); ok || err != nil {
+						t.Fatalf("deleted %q still readable: %v %v", dk, ok, err)
+					}
+					break
+				}
+				continue
+			}
+			k, v := sh.key(rng, n), sh.val(rng, n)
+			if err := buffered.Put(k, v); err != nil {
+				t.Fatalf("buffered put: %v", err)
+			}
+			if err := plain.Put(k, v); err != nil {
+				t.Fatalf("plain put: %v", err)
+			}
+			oracle[string(k)] = string(v)
+		}
+		if bufferedMsgTotal(t, buffered) > 0 {
+			sawBuffered = true
+		}
+		diffCheck(t, buffered, plain, oracle, rng)
+		if cfg.SuffixWidth > 0 {
+			checkBounds(t, buffered, cfg.SuffixWidth)
+		}
+		// Commit boundary: fresh read views over committed roots.
+		rootB, rootP = buffered.Root(), plain.Root()
+		mb.commitAll()
+		mp.commitAll()
+		rb := NewReader(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, rootB, mb)
+		rp := NewReader(cfg, node.LeafInterleaved{}, node.BranchSegregated{}, rootP, mp)
+		diffCheck(t, rb, rp, oracle, rng)
+		mergeScanCheck(t, rb, rp, rng)
+		buffered = NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, rootB, mb)
+		plain = NewWriter(cfg, node.LeafInterleaved{}, node.BranchSegregated{}, rootP, mp)
+	}
+	if !sawBuffered {
+		t.Fatal("workload never left a message buffered; the harness exercised nothing")
+	}
+	// Final full verification, unsampled: a single lost write
+	// (the stale-routing failure class) must not hide behind
+	// the per-batch sampling floor.
+	for k, want := range oracle {
+		v, ok, err := buffered.Get([]byte(k))
+		if err != nil || !ok || string(v) != want {
+			t.Fatalf("final: %q = %q,%v,%v want %q", k, v, ok, err, want)
+		}
+	}
+	if sh.name == "deep" || sh.name == "suffixed" {
+		if d := treeDepth(t, buffered); d < 3 {
+			t.Fatalf("%s shape only reached depth %d; the branch-to-branch delivery path went unexercised", sh.name, d)
+		}
 	}
 }
 
@@ -732,9 +790,10 @@ func TestMergeBackwardSources(t *testing.T) {
 		t.Fatalf("SeekLT(above) = %q (%v)", c.Key(), c.Err())
 	}
 
-	// Sidecar refusal, backward: link a sidecar on the root's buffer
-	// (requires an empty buffer — drain first by seeking through, then
-	// use the node API directly on the root page).
+	// Sidecar consumption, backward: link a sidecar on the root's
+	// buffer holding a message NEWER-positioned than every leaf entry
+	// for its key band; backward walks must read through the merged
+	// view (both runs), never half the file.
 	rootBuf := mb.arenaAt(tr.root)
 	if node.TypeOf(rootBuf) != (node.BranchBuffered{}).Type() {
 		t.Fatal("harness: root not a buffered branch")
@@ -751,12 +810,124 @@ func TestMergeBackwardSources(t *testing.T) {
 	if !bb.SetSidecar(&tr.cfg, rootBuf, sideBuf, sideID) {
 		t.Fatal("harness: SetSidecar refused")
 	}
+	// One message in-page, then spill it to the sidecar with a newer
+	// one: the backward walk must surface the sidecar-resident key.
+	var sc node.Scratch
+	if !bb.AppendMessage(&tr.cfg, rootBuf, node.Msg{Op: 1, Key: []byte("zzz-via-sidecar"), Val: []byte("sv")}) {
+		t.Fatal("harness: append refused")
+	}
+	if !bb.SpillMessage(&tr.cfg, rootBuf, sideBuf, &sc, node.Msg{Op: 1, Key: []byte("zzz-top"), Val: []byte("newer")}) {
+		t.Fatal("harness: spill refused")
+	}
 	tr.gen++ // invalidate cursors; open a fresh one
 	c = tr.Cursor()
-	if c.Last() {
-		t.Fatal("Last succeeded over a sidecar-extended buffer")
+	if !c.Last() {
+		t.Fatalf("Last over a sidecar-extended buffer failed: %v", c.Err())
 	}
-	if c.Err() == nil {
-		t.Fatal("backward walk over a sidecar-extended buffer: no error")
+	if string(c.Key()) != "zzz-via-sidecar" {
+		t.Fatalf("Last over merged runs = %q, want the sidecar-resident key", c.Key())
+	}
+	if !c.Prev() || string(c.Key()) != "zzz-top" {
+		t.Fatalf("Prev = %q (%v), want zzz-top", c.Key(), c.Err())
+	}
+	if v, err := c.Value(); err != nil || string(v) != "newer" {
+		t.Fatalf("in-page message must shadow the leaf entry: %q, %v", v, err)
+	}
+}
+
+// countLeaves walks the tree counting leaf pages.
+func countLeaves(t *testing.T, tr *Tree) int {
+	t.Helper()
+	var walk func(id node.PageID) int
+	walk = func(id node.PageID) int {
+		b, isLeaf, err := tr.nodePage(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if isLeaf {
+			return 1
+		}
+		n := 0
+		kids := []node.PageID{tr.branch.Ptr0(&tr.cfg, b)}
+		tr.branch.DecodeAll(&tr.cfg, b, new([]byte), func(s node.Sep) {
+			kids = append(kids, s.Ptr)
+		})
+		for _, k := range kids {
+			n += walk(k)
+		}
+		return n
+	}
+	if tr.root == 0 {
+		return 0
+	}
+	return walk(tr.root)
+}
+
+// TestBufferedRightEdgeDensity: drains delivering along an all-rightmost
+// path split with the append-shaped pivot, so a purely ascending
+// buffered workload packs leaves near-full — within a small factor of
+// the plain tree's ascending build, never the ~2x of half-split leaves.
+func TestBufferedRightEdgeDensity(t *testing.T) {
+	cfg := node.Config{PageSize: 4096, GroupTarget: 16}
+	mb := newMemPager(cfg.PageSize)
+	mp := newMemPager(cfg.PageSize)
+	buffered := NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, 0, mb)
+	plain := NewWriter(cfg, node.LeafInterleaved{}, node.BranchSegregated{}, 0, mp)
+	for i := 0; i < 30000; i++ {
+		k := []byte(fmt.Sprintf("asc/%012d", i))
+		v := []byte(fmt.Sprintf("value-%d", i))
+		if err := buffered.Put(k, v); err != nil {
+			t.Fatal(err)
+		}
+		if err := plain.Put(k, v); err != nil {
+			t.Fatal(err)
+		}
+	}
+	lb, lp := countLeaves(t, buffered), countLeaves(t, plain)
+	if lb > lp*13/10 {
+		t.Fatalf("ascending buffered build used %d leaves vs plain %d: right-edge bias lost under drains", lb, lp)
+	}
+}
+
+// TestFullestKeptRunRefit: fat shared-prefix separators make band
+// delivery splice large pivots into the draining page IN PLACE
+// (non-deep), shrinking the buffer window past the kept run — the
+// fallback must deliver the whole kept run down, never fail or lose a
+// message. Content equality against the plain oracle proves it.
+func TestFullestKeptRunRefit(t *testing.T) {
+	cfg := node.Config{PageSize: 4096, GroupTarget: 16, DrainFullest: true}
+	mb := newMemPager(cfg.PageSize)
+	mp := newMemPager(cfg.PageSize)
+	buffered := NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, 0, mb)
+	plain := NewWriter(cfg, node.LeafInterleaved{}, node.BranchSegregated{}, 0, mp)
+	long := strings.Repeat("x", 300)
+	oracle := map[string]string{}
+	put := func(k, v string) {
+		t.Helper()
+		if err := buffered.Put([]byte(k), []byte(v)); err != nil {
+			t.Fatalf("buffered put %q: %v", k, err)
+		}
+		if err := plain.Put([]byte(k), []byte(v)); err != nil {
+			t.Fatalf("plain put %q: %v", k, err)
+		}
+		oracle[k] = v
+	}
+	for g := 0; g < 60; g++ {
+		for i := 0; i < 10; i++ {
+			put(fmt.Sprintf("%03d/%s%06d", g, long, i), "v")
+		}
+	}
+	n := 0
+	for r := 0; r < 200; r++ {
+		for g := 0; g < 60; g++ {
+			n++
+			put(fmt.Sprintf("%03d/y%05d", g, n), fmt.Sprintf("w%d", n))
+		}
+	}
+	for k, want := range oracle {
+		v, ok, err := buffered.Get([]byte(k))
+		if err != nil || !ok || string(v) != want {
+			t.Fatalf("%q = %q,%v,%v want %q", k, v, ok, err, want)
+		}
 	}
 }

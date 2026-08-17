@@ -59,6 +59,13 @@ type Config struct {
 	InlineT     int  // inline threshold T; 0 = DeriveInlineT's maximum
 	Checksums   bool // page digests enabled: the last 8 page bytes are reserved
 	BufferFence bool // buffered branches carry the key-prefix fence band
+
+	// Flush-policy carriers: per-tree runtime policy rides the shared
+	// config so one path (the registry record) configures every tier.
+	// The node tier consults only BufferFence; the tree tier owns the
+	// rest.
+	Sidecar      bool // full in-page runs spill to a sidecar before draining
+	DrainFullest bool // drains deliver only the fullest child band
 }
 
 // inlineT resolves the effective threshold.

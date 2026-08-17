@@ -61,7 +61,38 @@ type TreeConfig struct {
 	GroupTarget int
 	Leaf        LeafLayout
 	Branch      BranchLayout
+
+	// Flush policy — meaningful only with Branch: BranchBuffered (any
+	// other branch layout refuses these at CreateTree). The zero
+	// values are the original behavior: unfenced buffers, no sidecar,
+	// full drains.
+
+	// BufferFence puts the key-prefix fence band on buffered pages:
+	// out-of-band point reads skip the message run (~8x cheaper miss)
+	// for a small per-append cost.
+	BufferFence bool
+	// Sidecar lets a full in-page message run spill into one sidecar
+	// overflow page before a drain is forced — deeper buffering per
+	// node at the cost of one extra page read on buffered lookups.
+	Sidecar bool
+	// Drain selects the drain variant. With Sidecar also set, a
+	// buffer whose sidecar is exhausted always drains in full — the
+	// collected content spans up to two windows and a kept remainder
+	// has one window to re-fit into — so DrainFullest then applies
+	// only while a page is sidecar-free.
+	Drain DrainPolicy
 }
+
+// DrainPolicy selects how a full message buffer empties.
+type DrainPolicy uint8
+
+const (
+	// DrainFull delivers the whole buffer to its children.
+	DrainFull DrainPolicy = iota
+	// DrainFullest delivers only the fullest child band, keeping the
+	// rest buffered — smaller write bursts per drain, more drains.
+	DrainFullest
+)
 
 // catEntry is one resolved registry entry: the record plus its bound
 // layouts and node configuration, valid for one registry root.
@@ -275,11 +306,37 @@ func layoutsOf(rec tree.RegRecord) (tree.Leaf, tree.Branch, error) {
 
 func (tx *Tx) nodeConfig(rec tree.RegRecord) node.Config {
 	return node.Config{
-		PageSize:    tx.db.p.PageSize(),
-		GroupTarget: int(rec.GroupTarget),
-		SuffixWidth: int(rec.SuffixWidth),
-		Checksums:   tx.db.p.Checksums(),
+		PageSize:     tx.db.p.PageSize(),
+		GroupTarget:  int(rec.GroupTarget),
+		SuffixWidth:  int(rec.SuffixWidth),
+		Checksums:    tx.db.p.Checksums(),
+		BufferFence:  rec.Policy&tree.PolicyFence != 0,
+		Sidecar:      rec.Policy&tree.PolicySidecar != 0,
+		DrainFullest: rec.Policy&tree.PolicyDrainFullest != 0,
 	}
+}
+
+// policyByte renders the flush-policy knobs into the registry record's
+// policy bits, refusing them on non-buffered branch layouts.
+func policyByte(cfg TreeConfig) (byte, error) {
+	var p byte
+	if cfg.BufferFence {
+		p |= tree.PolicyFence
+	}
+	if cfg.Sidecar {
+		p |= tree.PolicySidecar
+	}
+	switch cfg.Drain {
+	case DrainFull:
+	case DrainFullest:
+		p |= tree.PolicyDrainFullest
+	default:
+		return 0, fmt.Errorf("pando: unknown drain policy %d", cfg.Drain)
+	}
+	if p != 0 && cfg.Branch != BranchBuffered {
+		return 0, fmt.Errorf("pando: flush policy requires the buffered branch layout")
+	}
+	return p, nil
 }
 
 // resolve looks a tree's registry entry up: catalog hit for this
@@ -366,11 +423,16 @@ func (tx *Tx) CreateTree(name string, cfg TreeConfig) (*Tree, error) {
 	if cfg.GroupTarget < 1 || cfg.GroupTarget > 255 {
 		return nil, fmt.Errorf("pando: group target %d outside [1, 255]", cfg.GroupTarget)
 	}
+	pol, err := policyByte(cfg)
+	if err != nil {
+		return nil, err
+	}
 	rec := tree.RegRecord{
 		SuffixWidth: uint16(cfg.SuffixWidth),
 		GroupTarget: uint8(cfg.GroupTarget),
 		LeafType:    lt,
 		BranchType:  bt,
+		Policy:      pol,
 	}
 	nc := tx.nodeConfig(rec)
 	if err := nc.Validate(); err != nil {

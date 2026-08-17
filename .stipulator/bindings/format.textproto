@@ -1,0 +1,47 @@
+# proto-file: proto/stipulator/v1/records.proto
+# proto-message: stipulator.v1.BindingSet
+
+bindings {
+  requirement_id: "REQ-format-registry-record"
+  content_hash: "e464d62bd014f421de92e899fdf6a66fc1a7a1b70e06e94d0e2c52863f03fa93"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/tree.TestRegRecordRoundTrip"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "aee2cb316241b581cdf0ed648d246a0598685c4f8808131fee79e1893acba5d3"
+}
+
+bindings {
+  requirement_id: "REQ-format-registry-record"
+  content_hash: "e464d62bd014f421de92e899fdf6a66fc1a7a1b70e06e94d0e2c52863f03fa93"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/tree.TestRegRecordRejectsUnknownBits"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "b325ca21d06c8ba183ffca0d6b8bc98c4378a9dd5850dccf5a68122669806493"
+}
+
+bindings {
+  requirement_id: "REQ-format-registry-record"
+  content_hash: "e464d62bd014f421de92e899fdf6a66fc1a7a1b70e06e94d0e2c52863f03fa93"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/tree.EncodeRegRecord"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "6bede0c6af101cb4fbecdf757919d7e04c871e76919b0b04f6c4b4746d1543ad"
+}
+
+bindings {
+  requirement_id: "REQ-format-buffer-sidecar"
+  content_hash: "6870c94427d64334be3136be58438c5693c5d1f8b87d4dc6325e09fc16ad1bc6"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/tree.TestBufferedPolicyDifferential"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "b388902ec5745999a0a68ba5a18ebeb955e86e83ce2238a7fe1386c92cce92ed"
+}
+
+bindings {
+  requirement_id: "REQ-format-buffer-fence"
+  content_hash: "ade57b1c05fdc611cb95b462da5984cdf56ae18f1da21b479ce9173eeec8b8de"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/tree.TestBufferedPolicyDifferential"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "b388902ec5745999a0a68ba5a18ebeb955e86e83ce2238a7fe1386c92cce92ed"
+}

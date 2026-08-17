@@ -513,6 +513,16 @@ func (t *Tree) pushSep(path []level, li int, s node.Sep) (deep bool, err error) 
 			t.structGen++
 		}
 	}()
+	if t.bb != nil && li >= 0 {
+		if _, has := t.bb.Sidecar(&t.cfg, path[li].buf); has {
+			// Same invariant as below: a sidecar link IS buffer state;
+			// the rebuild fallback's Build would silently drop the
+			// link (page leak + message loss). No reachable path
+			// leaves a sidecar linked with an empty in-page run today
+			// — this is the last line of defense, kept loud.
+			return false, fmt.Errorf("%w: separator push into a sidecar-linked branch", ErrCorrupt)
+		}
+	}
 	if t.bb != nil && li >= 0 && t.bb.BufferCount(&t.cfg, path[li].buf) > 0 {
 		// Structural-check: invariant=separator splices reach only
 		// empty-buffered branches (the drain discipline);
@@ -759,6 +769,13 @@ func (t *Tree) removeEmpty(path []level, emptyID node.PageID) error {
 		return nil
 	}
 	lv := &path[li]
+	if t.bb != nil {
+		if _, has := t.bb.Sidecar(&t.cfg, lv.buf); has {
+			// Same last-line defense as pushSep's: a sidecar link is
+			// buffer state the rebuild below would silently drop.
+			return fmt.Errorf("%w: branch collapse over a sidecar-linked page", ErrCorrupt)
+		}
+	}
 	if t.bb != nil && t.bb.BufferCount(&t.cfg, lv.buf) > 0 {
 		// The twin of pushSep's guard (same Structural-check): the
 		// rebuild below resets buffer state, so reaching a

@@ -32,7 +32,17 @@ type RegRecord struct {
 	GroupTarget uint8
 	LeafType    byte
 	BranchType  byte
+	Policy      byte // flush-policy bits (PolicyFence, PolicySidecar, PolicyDrainFullest)
 }
+
+// Flush-policy bits of a registry record's Policy byte. Zero means the
+// original behavior: unfenced buffers, no sidecar, full drains.
+const (
+	PolicyFence        byte = 0x01 // buffered pages carry the key-prefix fence band
+	PolicySidecar      byte = 0x02 // full in-page runs spill to a sidecar before draining
+	PolicyDrainFullest byte = 0x04 // drains deliver only the fullest child band
+	policyKnown             = PolicyFence | PolicySidecar | PolicyDrainFullest
+)
 
 // EncodeRegRecord renders r into its 16-byte wire form.
 func EncodeRegRecord(r RegRecord) []byte {
@@ -42,6 +52,7 @@ func EncodeRegRecord(r RegRecord) []byte {
 	b[10] = r.GroupTarget
 	b[11] = r.LeafType
 	b[12] = r.BranchType
+	b[13] = r.Policy
 	return b
 }
 
@@ -50,12 +61,21 @@ func DecodeRegRecord(b []byte) (RegRecord, error) {
 	if len(b) != regRecordSize {
 		return RegRecord{}, fmt.Errorf("%w: registry record of %d bytes, want %d", ErrCorrupt, len(b), regRecordSize)
 	}
+	if b[13]&^policyKnown != 0 || b[14] != 0 || b[15] != 0 {
+		return RegRecord{}, fmt.Errorf("%w: registry record carries unknown policy/reserved bits %x", ErrCorrupt, b[13:16])
+	}
+	if b[13] != 0 && b[12] != node.PageBranchSegBuffer {
+		// The writer refuses this shape; a record carrying it is
+		// foreign or corrupt — same posture as unknown bits.
+		return RegRecord{}, fmt.Errorf("%w: registry record carries flush policy %#x on non-buffered branch type %#x", ErrCorrupt, b[13], b[12])
+	}
 	return RegRecord{
 		Root:        node.PageID(le.Uint64(b[0:])),
 		SuffixWidth: le.Uint16(b[8:]),
 		GroupTarget: b[10],
 		LeafType:    b[11],
 		BranchType:  b[12],
+		Policy:      b[13],
 	}, nil
 }
 

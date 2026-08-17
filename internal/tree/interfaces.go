@@ -124,6 +124,17 @@ type BufferedBranch interface {
 	// ResetBuffer empties the buffer bookkeeping and unlinks any
 	// sidecar, returning its id for the caller to retire.
 	ResetBuffer(c *node.Config, page []byte) (node.PageID, bool)
+	// SetSidecar links an empty typed sidecar page to a page with an
+	// empty buffer; false leaves both unchanged.
+	SetSidecar(c *node.Config, page []byte, side []byte, id node.PageID) bool
+	// RelinkSidecar updates the linked sidecar's id in place — the
+	// COW shadow of a sidecar changes its id, not its contents.
+	RelinkSidecar(c *node.Config, page []byte, id node.PageID) bool
+	// SpillMessage merges the full in-page run into the sidecar run
+	// (older side first on equal keys) and lands m in the emptied
+	// window; false — nothing mutated — when the sidecar cannot absorb
+	// the spill: the tree must drain.
+	SpillMessage(c *node.Config, page []byte, side []byte, sc *node.Scratch, m node.Msg) bool
 }
 
 // PageReader is the tree's read seam: page bytes by id. A nil return

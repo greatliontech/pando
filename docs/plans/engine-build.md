@@ -35,7 +35,7 @@ Derived from docs/specs/overview.md and docs/specs/file-format.md.
       isolation), leader fans independent closures over workers, one
       root swap + one fsync; sequential engine as the differential
       oracle.
-- [ ] 11. Flush-policy surface: sidecar arming (completes the format
+- [x] 11. Flush-policy surface: sidecar arming (completes the format
       reader), buffer-fence plumb, drain variants beyond full-drain,
       right-edge bias under drains; defaults picked at the composed
       pass, mechanisms complete here.

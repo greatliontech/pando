@@ -46,6 +46,10 @@ type mLevel struct {
 	ci   int      // current child
 	mi   int      // next unconsumed message (forward order)
 	mcnt int
+	// msgs is the materialized merged view of a sidecar-extended
+	// buffer (borrowed from the two pages); nil = read the in-page run
+	// directly, zero-copy.
+	msgs []node.Msg
 	// cur caches the decoded message at mi: the candidate fold probes
 	// every level once per emission, and re-decoding the header each
 	// probe was the scan's largest per-entry cost after the escapes.
@@ -132,7 +136,12 @@ func (m *mergeCursor) pushLevel(id node.PageID, b []byte) *mLevel {
 	m.lv = append(m.lv, mLevel{id: id, page: b, curAt: -1})
 	lv := &m.lv[len(m.lv)-1]
 	lv.kids, lv.lows = m.branchChildren(b, lv.kids, lv.lows)
-	lv.mcnt = m.t.bb.BufferCount(&m.t.cfg, b)
+	msgs, cnt, err := m.t.bufferedRun(b)
+	if err != nil {
+		m.fail(err)
+		return lv
+	}
+	lv.msgs, lv.mcnt = msgs, cnt
 	return lv
 }
 
@@ -166,13 +175,16 @@ func (m *mergeCursor) branchChildren(b []byte, kids []node.PageID, lows [][]byte
 
 // msgAt returns level lv's message i.
 func (m *mergeCursor) msgAt(lv *mLevel, i int) node.Msg {
+	if lv.msgs != nil {
+		return lv.msgs[i]
+	}
 	return m.t.bb.BufferAt(&m.t.cfg, lv.page, i)
 }
 
 // curMsg returns the decoded message at lv.mi, cached until mi moves.
 func (m *mergeCursor) curMsg(lv *mLevel) node.Msg {
 	if lv.curAt != lv.mi {
-		lv.cur = m.t.bb.BufferAt(&m.t.cfg, lv.page, lv.mi)
+		lv.cur = m.msgAt(lv, lv.mi)
 		lv.curAt = lv.mi
 	}
 	return lv.cur
@@ -257,15 +269,10 @@ func (m *mergeCursor) descendFrom(id node.PageID, bound []byte) bool {
 			}
 			return true
 		case m.t.branch.Type():
-			if _, has := m.t.bb.Sidecar(&m.t.cfg, b); has {
-				// The loud refusal must be direction-uniform: the
-				// backward path and every other consumer refuse a
-				// sidecar-extended buffer; silently merging only the
-				// in-page run here would read half the file.
-				m.fail(errSidecarUnconsumed(id))
+			lv := m.pushLevel(id, b)
+			if m.err != nil {
 				return false
 			}
-			lv := m.pushLevel(id, b)
 			m.seekMsgs(lv, bound)
 			lv.ci = 0
 			if bound != nil {
@@ -540,20 +547,28 @@ func (m *mergeCursor) predCandidate(bound []byte) ([]byte, bool) {
 		}
 		// Branch: messages below bound, then the child covering the
 		// bound's predecessor range (and, if its subtree yields
-		// nothing, earlier children).
-		mcnt := m.t.bb.BufferCount(&m.t.cfg, b)
+		// nothing, earlier children). A sidecar-extended buffer scans
+		// through its merged view — both runs are key-sorted, so the
+		// first key below the bound is the greatest either run holds.
+		view, mcnt, verr := m.t.bufferedRun(b)
+		if verr != nil {
+			m.fail(verr)
+			return false
+		}
+		msgKey := func(i int) []byte {
+			if view != nil {
+				return view[i].Key
+			}
+			return m.t.bb.BufferAt(&m.t.cfg, b, i).Key
+		}
 		for i := mcnt - 1; i >= 0; i-- {
-			k := m.t.bb.BufferAt(&m.t.cfg, b, i).Key
+			k := msgKey(i)
 			if bound == nil || bytes.Compare(k, bound) < 0 {
 				if best == nil || bytes.Compare(k, best) > 0 {
 					best = bytes.Clone(k)
 				}
 				break // run is sorted: the first below bound is the greatest
 			}
-		}
-		if _, has := m.t.bb.Sidecar(&m.t.cfg, b); has {
-			m.fail(errSidecarUnconsumed(id))
-			return false
 		}
 		kids, lows := m.branchChildren(b, nil, nil)
 		if m.err != nil {
