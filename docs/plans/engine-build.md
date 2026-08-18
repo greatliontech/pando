@@ -44,7 +44,7 @@ Derived from docs/specs/overview.md and docs/specs/file-format.md.
       map-write windows).
 - [x] 13. Snapshot surface: epoch per-P sharding, open-snapshot
       accounting in Stats, drain-gate close.
-- [ ] 14. Composed-engine pass: profiling and benchmarks under the
+- [x] 14. Composed-engine pass: profiling and benchmarks under the
       Hetzner protocol on consumer-shaped corpora (full mindns query
       traces, protodb apply batches) — cross-tier interactions only;
       per-tier performance lands with its tier, never parked here.
