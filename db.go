@@ -52,6 +52,10 @@ type DB struct {
 	viewPool sync.Pool
 	writeTx  *Tx
 	maint    *maintLoop
+	// snapGate counts open public Snapshots; Close drains it before
+	// unmapping (REQ-reclaim-close-drain) — a leaked snapshot
+	// surfaces as a hang there, never a torn read.
+	snapGate sync.WaitGroup
 
 	writeq  chan *update
 	closing chan struct{}
@@ -96,6 +100,11 @@ type Stats struct {
 	RetiredPages    uint64 // pages handed to reclamation by committed batches
 	ReusedPages     uint64 // allocations served from the retired-page log this open
 	Quarantined     uint64 // retired-page-log truncations found at open (leaked segments)
+
+	// Open-snapshot accounting (instantaneous).
+	OpenPins        uint64 // live pins: public Snapshots plus in-flight Views
+	PinnedStates    uint64 // distinct committed states those pins hold
+	OldestPinnedSeq uint64 // oldest pinned commit seq; 0 = nothing pinned
 
 	// Maintenance counters (this open).
 	SweptPages     uint64 // leaked pages a sweep re-entered into reclamation
@@ -175,6 +184,10 @@ func (db *DB) Close() error {
 	// resolved (ErrClosed at worst); only the winning Close reaches
 	// here, so the stop is single-shot.
 	db.stopMaintenance()
+	// Drain-gate: every open public Snapshot must release before the
+	// mapping goes away — borrowed slices stay valid to the last
+	// Close (REQ-reclaim-close-drain).
+	db.snapGate.Wait()
 	return db.p.Close()
 }
 
@@ -189,12 +202,21 @@ func (db *DB) View(fn func(*Tx) error) error {
 	if db.closed {
 		return ErrClosed
 	}
-	s := pinSnap(db.committed.Load)
+	s, stripe := pinSnap(db.committed.Load)
+	err := db.runView(s, fn)
+	s.Release(stripe)
+	return err
+}
+
+// runView is the shared read-closure lifecycle: pooled transaction
+// over a pinned state. The CALLER owns the pin and whatever gate
+// keeps it held across fn (closeMu for transient Views, the
+// snapshot's own mutex for long-lived ones).
+func (db *DB) runView(s *pager.Snap, fn func(*Tx) error) error {
 	tx := db.viewPool.Get().(*Tx)
 	tx.reset(db, s, nil, s.Root(), s.Meta().Seq)
 	err := fn(tx)
 	tx.release()
-	s.Release()
 	db.viewPool.Put(tx)
 	return err
 }
@@ -206,15 +228,15 @@ func (db *DB) View(fn func(*Tx) error) error {
 // later publication observes the pin — a pin that failed revalidation
 // is released before any page access, so pages it might have
 // referenced are never read.
-func pinSnap(load func() *pager.Snap) *pager.Snap {
+func pinSnap(load func() *pager.Snap) (*pager.Snap, int) {
 	s := load()
 	for {
-		s.Acquire()
+		stripe := s.Acquire()
 		s2 := load()
 		if s2 == s {
-			return s
+			return s, stripe
 		}
-		s.Release()
+		s.Release(stripe)
 		s = s2
 	}
 }
@@ -281,7 +303,11 @@ func (db *DB) Checkpoint() error {
 
 // Stats returns a snapshot of the engine's counters.
 func (db *DB) Stats() Stats {
+	pins, states, oldest := db.p.PinStats()
 	return Stats{
+		OpenPins:        pins,
+		PinnedStates:    states,
+		OldestPinnedSeq: oldest,
 		Commits:         db.stats.commits.Load(),
 		Batches:         db.stats.batches.Load(),
 		ParallelBatches: db.stats.parallelBatches.Load(),

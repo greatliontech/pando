@@ -97,7 +97,7 @@ func TestReuseRespectsFloor(t *testing.T) {
 	seed := retireCommit(t, p)
 	// Pin the state that references seed, then retire it.
 	s := p.Snapshot()
-	s.Acquire()
+	stp := s.Acquire()
 	retireCommit(t, p, seed)
 	// While pinned, allocation must not hand seed back: the retiring
 	// commit's seq is above the floor (pinned seq).
@@ -110,7 +110,7 @@ func TestReuseRespectsFloor(t *testing.T) {
 		t.Fatal(err)
 	}
 	p.Snapshot()
-	s.Release()
+	s.Release(stp)
 	// Released: the seed becomes eligible.
 	got := map[node.PageID]bool{}
 	for i := 0; i < 4; i++ {

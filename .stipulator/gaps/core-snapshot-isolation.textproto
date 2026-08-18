@@ -2,5 +2,5 @@
 # proto-message: stipulator.v1.Gap
 
 requirement_id: "REQ-core-snapshot-isolation"
-reason: "pure-design stage: the engine is not yet implemented"
+reason: "Example pins landed with the public snapshot surface (stability + View/Close race witnesses); the invariant tier's property witness lands with the corpus-wide witness pass."
 lands { covered: "REQ-core-snapshot-isolation" }

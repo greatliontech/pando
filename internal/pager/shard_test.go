@@ -491,7 +491,7 @@ func TestReleaseShrinkDefersForPins(t *testing.T) {
 		round(2, r, false) // cycle only: no release yet
 	}
 	pin := p.Snapshot()
-	pin.Acquire()
+	pinStr := pin.Acquire()
 	sizeBefore := fileSizeOf(t, p)
 	hwBefore := p.HighWater()
 	for r := 0; r < 6 && p.HighWater() >= hwBefore; r++ {
@@ -504,15 +504,15 @@ func TestReleaseShrinkDefersForPins(t *testing.T) {
 		t.Fatalf("file shrank %d -> %d while a pre-release snapshot was pinned", sizeBefore, got)
 	}
 	peak := fileSizeOf(t, p)
-	pin.Release()
+	pin.Release(pinStr)
 	// The gate's liveness half: a POST-release pin — whose window
 	// already reflects the lowered frontier the owed shrink targets —
 	// must NOT defer it. (Deeper FUTURE releases under a live pin do
 	// defer, exactly as pins freeze the reclaim floor itself, so the
 	// rounds below stop arming: only the already-owed shrink lands.)
 	postPin := p.Snapshot()
-	postPin.Acquire()
-	defer postPin.Release()
+	postStr := postPin.Acquire()
+	defer postPin.Release(postStr)
 	for r := 0; r < 10 && fileSizeOf(t, p) >= peak; r++ {
 		round(4, r, false)
 	}

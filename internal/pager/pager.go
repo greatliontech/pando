@@ -162,6 +162,12 @@ type Pager struct {
 	pageVerified verifiedSet // trailing page digests checked this open
 	runVerified  verifiedSet // extent run digests checked this open, by head id
 
+	// snapsMu guards the epoch list's STRUCTURE (append, drain) so
+	// off-write-path observers (Stats) can walk it; pin counters stay
+	// lock-free atomics. Innermost lock: taken after allocMu on the
+	// worker pull path, never around I/O.
+	snapsMu sync.Mutex
+
 	// snaps is the epoch list: every published snapshot, seq-ascending,
 	// drained from the head as pins release. The tail is the newest
 	// published state and is never drained — a pin can land on it at any
@@ -973,11 +979,18 @@ func (p *Pager) applyShrink() {
 	// contract is an error, never a fault). Defer the owed truncation
 	// until no such pin remains — retried at every slot-writing
 	// moment; the live-size clamp in Snap reads stays as the belt.
-	p.drainSnaps()
+	p.snapsMu.Lock()
+	p.drainSnapsLocked()
+	deferShrink := false
 	for _, sn := range p.snaps {
-		if sn.refs.Load() > 0 && sn.fileSize > p.pendingShrink {
-			return
+		if sn.Refs() > 0 && sn.fileSize > p.pendingShrink {
+			deferShrink = true
+			break
 		}
+	}
+	p.snapsMu.Unlock()
+	if deferShrink {
+		return
 	}
 	if err := p.f.Truncate(p.pendingShrink); err == nil {
 		p.fileSize = p.pendingShrink
@@ -1036,7 +1049,9 @@ func (p *Pager) ReleasedPages() uint64 { return p.releasedPages.Load() }
 // pinned snapshot — the sweep's reachability sources. Write-path
 // callers only.
 func (p *Pager) MaintStates() []file.Meta {
-	p.drainSnaps()
+	p.snapsMu.Lock()
+	defer p.snapsMu.Unlock()
+	p.drainSnapsLocked()
 	out := make([]file.Meta, 0, 2+len(p.snaps))
 	out = append(out, p.meta, p.anchorMeta)
 	for _, s := range p.snaps {

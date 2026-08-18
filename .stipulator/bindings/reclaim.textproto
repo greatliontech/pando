@@ -45,3 +45,39 @@ bindings {
   role: BINDING_ROLE_IMPLEMENTS
   shape_hash: "3debb79bb80f86cb07d0075e10bf029e001944240eb915993569f2bb910c9cf1"
 }
+
+bindings {
+  requirement_id: "REQ-reclaim-close-drain"
+  content_hash: "84cd11179bd399152306e150b1be6e2dfc1fc0758378eaa0c1d07d89611ea181"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.DB.Close"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "054c8a645f556c725069ac6eb254a7ede11018437a0936b21191d6acc06031f4"
+}
+
+bindings {
+  requirement_id: "REQ-reclaim-close-drain"
+  content_hash: "84cd11179bd399152306e150b1be6e2dfc1fc0758378eaa0c1d07d89611ea181"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestSnapshotDrainGatesClose"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "d13463c8868f9e0e3af52b42cf32c8462f1f44881e2da07454471051a3875c48"
+}
+
+bindings {
+  requirement_id: "REQ-reclaim-pin"
+  content_hash: "59f8a85454d70cf49eb16c1358e26706c9de3d6afaa0eb1bd9f849b3f85414ac"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestSnapshotHoldsFloor"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "124660fc282d4e8fd17e33dd6844610392b65d1e5ea6c86bb493587652a90fc0"
+}
+
+bindings {
+  requirement_id: "REQ-reclaim-pin"
+  content_hash: "59f8a85454d70cf49eb16c1358e26706c9de3d6afaa0eb1bd9f849b3f85414ac"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestSnapshotStability"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "d2eb8fcab2377956d629e3baabfcc2062a699d87eb2fd1b6162897187725f2f9"
+}

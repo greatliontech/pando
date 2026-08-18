@@ -42,7 +42,7 @@ Derived from docs/specs/overview.md and docs/specs/file-format.md.
 - [x] 12. Maintenance loop: quarantine leak-reclaim sweep, checksum
       scrub, incremental compaction (relocation batches through
       map-write windows).
-- [ ] 13. Snapshot surface: epoch per-P sharding, open-snapshot
+- [x] 13. Snapshot surface: epoch per-P sharding, open-snapshot
       accounting in Stats, drain-gate close.
 - [ ] 14. Composed-engine pass: profiling and benchmarks under the
       Hetzner protocol on consumer-shaped corpora (full mindns query

@@ -335,3 +335,25 @@ func BenchmarkMaintenance(b *testing.B) {
 		b.ReportMetric(float64(db.Stats().ReleasedPages)/float64(b.N), "released/op")
 	})
 }
+
+// BenchmarkViewParallel hammers concurrent Views — one pin per read,
+// the DNS query shape. The striped pin counters exist for exactly
+// this profile: a single counter is a shared cache line here.
+func BenchmarkViewParallel(b *testing.B) {
+	db := benchDB(b)
+	key := []byte("host-000500")
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			if err := db.View(func(tx *Tx) error {
+				tr, err := tx.Tree("t")
+				if err != nil {
+					return err
+				}
+				_, _, err = tr.Get(key)
+				return err
+			}); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+}

@@ -674,6 +674,11 @@ func TestDSTMaintenanceCrash(t *testing.T) {
 						}); err != nil {
 							return
 						}
+						// A long-lived snapshot pinned early must
+						// stay stable through churn, compaction, and
+						// releases until it closes mid-run.
+						var pinned *pando.Snapshot
+						var pinnedAt int64
 						// Maintenance interleaves with the churn
 						// explicitly (simulated time advances only at
 						// sleeps, so a timer goroutine would never
@@ -706,6 +711,13 @@ func TestDSTMaintenanceCrash(t *testing.T) {
 							if !anchored {
 								p.committed.Store(i)
 							}
+							if i == 200 {
+								pinned, err = db.Snapshot()
+								if err != nil {
+									return
+								}
+								pinnedAt = i
+							}
 							if i%20 == 0 {
 								if _, err := db.CompactStep(64); err != nil {
 									return
@@ -717,6 +729,28 @@ func TestDSTMaintenanceCrash(t *testing.T) {
 									// CompactStep's tail checkpointed:
 									// everything up to i is durable now.
 									p.committed.Store(i)
+								}
+								if pinned != nil {
+									// The pinned state answers with its
+									// own latest, regardless of churn.
+									err := pinned.View(func(tx *pando.Tx) error {
+										tr, err := tx.Tree("t")
+										if err != nil {
+											return err
+										}
+										v, ok, err := tr.Get([]byte("latest"))
+										if err != nil || !ok || string(v) != fmt.Sprintf("%d", pinnedAt) {
+											return fmt.Errorf("pinned latest = %q,%v,%v want %d", v, ok, err, pinnedAt)
+										}
+										return nil
+									})
+									if err != nil {
+										panic(err) // fails the seed loudly inside the bubble
+									}
+									if i >= 2000 {
+										_ = pinned.Close()
+										pinned = nil
+									}
 								}
 								time.Sleep(time.Millisecond)
 							}

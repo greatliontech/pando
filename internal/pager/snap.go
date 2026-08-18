@@ -2,6 +2,7 @@ package pager
 
 import (
 	"fmt"
+	"math/rand/v2"
 	"sync/atomic"
 
 	"github.com/zeebo/xxh3"
@@ -33,13 +34,16 @@ type Snap struct {
 	meta      file.Meta
 	checksums bool
 
-	// refs counts live pins. Pinning follows pin-then-revalidate: after
-	// Acquire, the reader re-loads the newest published Snap and, if it
-	// moved, releases and retries on the newer one — the total order
-	// over these atomics guarantees any floor scan that runs after a
-	// later publication observes the pin (see the reclamation spec's
-	// pin requirement).
-	refs atomic.Int64
+	// refs counts live pins across pinStripes cache-line-padded
+	// stripes: one pin per read (the DNS shape) makes a single
+	// counter a shared line at high QPS. Pinning follows
+	// pin-then-revalidate: after Acquire, the reader re-loads the
+	// newest published Snap and, if it moved, releases and retries on
+	// the newer one — every stripe operation is sequentially
+	// consistent and every floor scan reads every stripe, so the
+	// total order REQ-reclaim-pin demands is preserved verbatim.
+	_    [64]byte // pad: stripe 0 must not share a line with the hot fields above
+	refs [pinStripes]pinStripe
 
 	// The verified sets are the pager's, shared: the once-per-version
 	// cadence spans every view of this open, and their internals are
@@ -47,23 +51,46 @@ type Snap struct {
 	pv, rv *verifiedSet
 }
 
-// Acquire pins the snapshot. Safe for any goroutine.
-func (s *Snap) Acquire() { s.refs.Add(1) }
+// pinStripes is the pin-counter stripe count; a power of two so the
+// stripe pick is a mask.
+const pinStripes = 16
 
-// Release drops a pin taken by Acquire.
-func (s *Snap) Release() { s.refs.Add(-1) }
+type pinStripe struct {
+	v atomic.Int64
+	_ [56]byte // pad to a cache line: stripes must not share one
+}
+
+// Acquire pins the snapshot and returns the stripe the pin landed on;
+// Release must receive the same stripe. Safe for any goroutine.
+func (s *Snap) Acquire() int {
+	i := int(rand.Uint64() & (pinStripes - 1))
+	s.refs[i].v.Add(1)
+	return i
+}
+
+// Release drops a pin taken by Acquire, on the stripe it returned.
+func (s *Snap) Release(stripe int) { s.refs[stripe].v.Add(-1) }
 
 // Seq is the commit seq this snapshot pins.
 func (s *Snap) Seq() uint64 { return s.meta.Seq }
 
-// Refs reports the live pin count (test observability).
-func (s *Snap) Refs() int64 { return s.refs.Load() }
+// Refs sums the live pin count over every stripe. Reading all stripes
+// is what keeps a floor scan inside the pin total order.
+func (s *Snap) Refs() int64 {
+	var n int64
+	for i := range s.refs {
+		n += s.refs[i].v.Load()
+	}
+	return n
+}
 
 // Snapshot captures the current committed state as an immutable read
 // view and enters it into the epoch list. Must be called from the write
 // path's goroutine (it reads pager state); the returned Snap itself is
 // safe for any goroutine.
 func (p *Pager) Snapshot() *Snap {
+	p.snapsMu.Lock()
+	defer p.snapsMu.Unlock()
 	s := &Snap{
 		m:         p.m,
 		pageSize:  p.pageSize,
@@ -75,7 +102,7 @@ func (p *Pager) Snapshot() *Snap {
 		pv:        &p.pageVerified,
 		rv:        &p.runVerified,
 	}
-	p.drainSnaps()
+	p.drainSnapsLocked()
 	p.snaps = append(p.snaps, s)
 	return s
 }
@@ -85,10 +112,34 @@ func (p *Pager) Snapshot() *Snap {
 // land there at any moment — harmless for the floor (its seq is never
 // below the anchor) but wrong to forget.
 func (p *Pager) drainSnaps() {
-	for len(p.snaps) > 1 && p.snaps[0].refs.Load() == 0 {
+	p.snapsMu.Lock()
+	defer p.snapsMu.Unlock()
+	p.drainSnapsLocked()
+}
+
+func (p *Pager) drainSnapsLocked() {
+	for len(p.snaps) > 1 && p.snaps[0].Refs() == 0 {
 		p.snaps[0] = nil
 		p.snaps = p.snaps[1:]
 	}
+}
+
+// PinStats reports the open-snapshot picture: live pins summed over
+// the epoch list, the distinct pinned states, and the oldest pinned
+// seq (0 when nothing is pinned). Safe off the write path.
+func (p *Pager) PinStats() (pins uint64, states uint64, oldest uint64) {
+	p.snapsMu.Lock()
+	defer p.snapsMu.Unlock()
+	for _, sn := range p.snaps {
+		if n := sn.Refs(); n > 0 {
+			pins += uint64(n)
+			states++
+			if oldest == 0 || sn.meta.Seq < oldest {
+				oldest = sn.meta.Seq
+			}
+		}
+	}
+	return pins, states, oldest
 }
 
 // ReclaimFloor is the largest seq whose retired pages are reusable:
@@ -97,7 +148,9 @@ func (p *Pager) drainSnaps() {
 // pullFree — the latter under allocMu, which serializes every reclaim
 // pull while the committer goroutine is parked at the fan-out barrier.
 func (p *Pager) ReclaimFloor() uint64 {
-	p.drainSnaps()
+	p.snapsMu.Lock()
+	defer p.snapsMu.Unlock()
+	p.drainSnapsLocked()
 	floor := p.anchor
 	if len(p.snaps) > 0 && p.snaps[0].meta.Seq < floor {
 		floor = p.snaps[0].meta.Seq

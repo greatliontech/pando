@@ -63,3 +63,21 @@ bindings {
   role: BINDING_ROLE_TESTS
   shape_hash: "b94a923173a8737944456b78d67a943f64447cf6f03d22c8bcd69151a5af6403"
 }
+
+bindings {
+  requirement_id: "REQ-core-snapshot-isolation"
+  content_hash: "1de95a5d3776df4ff506ffbef9835ebb9bfee9c79d966b75eb2b05645c2464cd"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestSnapshotStability"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "d2eb8fcab2377956d629e3baabfcc2062a699d87eb2fd1b6162897187725f2f9"
+}
+
+bindings {
+  requirement_id: "REQ-core-snapshot-isolation"
+  content_hash: "1de95a5d3776df4ff506ffbef9835ebb9bfee9c79d966b75eb2b05645c2464cd"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestSnapshotViewCloseRace"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "4bf7131fa4987d16911897889ebab557cce20f829049b3898021f0db554ba576"
+}

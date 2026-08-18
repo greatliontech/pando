@@ -453,16 +453,16 @@ func TestPinSnapRevalidates(t *testing.T) {
 	s1, s2 := new(pager.Snap), new(pager.Snap)
 	// Stable state: one load, pin sticks.
 	calls := 0
-	got := pinSnap(func() *pager.Snap { calls++; return s1 })
+	got, gotStripe := pinSnap(func() *pager.Snap { calls++; return s1 })
 	if got != s1 {
 		t.Fatal("stable pin returned wrong snap")
 	}
-	s1.Release()
+	s1.Release(gotStripe)
 	// A publication between pin and revalidation: the protocol must
 	// drop the stale pin and land on the newer state.
 	seq := []*pager.Snap{s1, s2, s2}
 	i := 0
-	got = pinSnap(func() *pager.Snap { s := seq[i]; i++; return s })
+	got, _ = pinSnap(func() *pager.Snap { s := seq[i]; i++; return s })
 	if got != s2 {
 		t.Fatal("revalidation did not move to the newer snap")
 	}
