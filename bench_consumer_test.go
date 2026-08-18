@@ -309,17 +309,20 @@ func BenchmarkDNS(b *testing.B) {
 // the bitwise complement so plain byte order reads newest-first on a
 // forward seek (protodb's pando adapter shape; its Pebble adapter
 // gets the same order from a reversed suffix comparer instead).
-// The framed on-disk form is K ∥ 0x00 ∥ suffix ∥ 0x0d (mvcc.md's
-// framing convention); the declared suffix covers the 12-byte
-// inverted HLC plus the constant terminator.
+// The pando-adapter key form is K ∥ bare 12-byte inverted HLC
+// (complemented wall, complemented logical): under the engine's
+// declared per-tree suffix width, protodb's 0x00-sentinel +
+// 0x0d-length framing is Pebble-specific dead structure and drops
+// (its substrate audit's own finding — the framing exists solely so
+// Pebble's Split can recover the suffix boundary from key bytes).
+// A bare prefix sorts before any suffixed key, so SeekGE(K) lands on
+// K's newest version with no separator byte.
 func pdbKey(buf []byte, logical uint32, hlc uint64) []byte {
 	buf = fmt.Appendf(buf[:0], "acct/%08x/doc", logical)
-	buf = append(buf, 0)
 	var s [12]byte
 	binary.BigEndian.PutUint64(s[:8], ^hlc)
 	binary.BigEndian.PutUint32(s[8:], ^uint32(0))
-	buf = append(buf, s[:]...)
-	return append(buf, 0x0d)
+	return append(buf, s[:]...)
 }
 
 // pdbConfigs is the flush-policy matrix the defaults determination
@@ -328,10 +331,10 @@ var pdbConfigs = []struct {
 	name string
 	cfg  TreeConfig
 }{
-	{"plain", TreeConfig{SuffixWidth: 13}},
-	{"buffered", TreeConfig{SuffixWidth: 13, Branch: BranchBuffered}},
-	{"buffered-fence", TreeConfig{SuffixWidth: 13, Branch: BranchBuffered, BufferFence: true}},
-	{"buffered-sidecar", TreeConfig{SuffixWidth: 13, Branch: BranchBuffered, Sidecar: true, BufferFence: true}},
+	{"plain", TreeConfig{SuffixWidth: 12}},
+	{"buffered", TreeConfig{SuffixWidth: 12, Branch: BranchBuffered}},
+	{"buffered-fence", TreeConfig{SuffixWidth: 12, Branch: BranchBuffered, BufferFence: true}},
+	{"buffered-sidecar", TreeConfig{SuffixWidth: 12, Branch: BranchBuffered, Sidecar: true, BufferFence: true}},
 }
 
 // BenchmarkProtodbApply: the raft apply-batch write shape — one
@@ -468,8 +471,7 @@ func BenchmarkProtodbRead(b *testing.B) {
 			rng := rand.New(rand.NewPCG(17, 19))
 			probes := make([][]byte, 4096)
 			for i := range probes {
-				p := fmt.Appendf(nil, "acct/%08x/doc", rng.Uint32N(keySpace))
-				probes[i] = append(p, 0)
+				probes[i] = fmt.Appendf(nil, "acct/%08x/doc", rng.Uint32N(keySpace))
 			}
 			b.ResetTimer()
 			b.ReportAllocs()
@@ -539,7 +541,11 @@ func BenchmarkProtodbReverse(b *testing.B) {
 			probes := make([][]byte, 512)
 			for i := range probes {
 				p := fmt.Appendf(nil, "acct/%08x/doc", rng.Uint32N(keySpace))
-				probes[i] = append(p, 0xff)
+				// 0xff x 12 is the complement of hlc==0, which no stored
+				// version carries: strictly above the whole version run.
+				// (A single 0xff would sort BELOW it — the complemented
+				// suffixes themselves begin 0xff 0xff.)
+				probes[i] = append(p, bytes.Repeat([]byte{0xff}, 12)...)
 			}
 			b.ResetTimer()
 			b.ReportAllocs()
