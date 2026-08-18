@@ -14,9 +14,10 @@ B-epsilon with the merge cursor), and fresh-region writes (mprotect
 map-write windows; the bottom-up bulk loader and the windowed
 overflow-run writer on top), the engine-tier range delete, parallel
 apply (scoped batches partitioned over worker shards under one root
-swap), and the flush-policy surface (per-tree fence/sidecar/drain
-knobs persisted in the registry record) are live. What remains, in
-plan order: the maintenance loop, the snapshot surface (epoch
+swap), the flush-policy surface (per-tree fence/sidecar/drain knobs
+persisted in the registry record), and the maintenance loop (leak
+sweep, scrub, incremental compaction with frontier release) are
+live. What remains, in plan order: the snapshot surface (epoch
 sharding, open-snapshot stats), then the composed-engine pass, the
 Pebble comparison, plan close-out.
 

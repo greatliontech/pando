@@ -18,9 +18,17 @@ import (
 // borrowed slices: the reclaim floor never passes a pinned seq, so the
 // pages the pinned state references are never rewritten underneath it.
 type Snap struct {
-	m         []byte
-	pageSize  int
-	fileSize  int64
+	m        []byte
+	pageSize int
+	fileSize int64
+	// live mirrors the pager's current file length: a release after
+	// this snapshot was pinned can shrink the file below fileSize,
+	// and a CORRUPT page reference into the shrunk gap must fail the
+	// nil-guard rather than dereference the mapping past EOF. Every
+	// page this snapshot legitimately references sits below the
+	// shrunk size by the reclaim-floor argument, so the clamp never
+	// rejects a valid read.
+	live      *atomic.Int64
 	highWater node.PageID
 	meta      file.Meta
 	checksums bool
@@ -60,6 +68,7 @@ func (p *Pager) Snapshot() *Snap {
 		m:         p.m,
 		pageSize:  p.pageSize,
 		fileSize:  int64(p.meta.HighWater) * int64(p.pageSize),
+		live:      &p.liveFileSize,
 		highWater: node.PageID(p.meta.HighWater),
 		meta:      p.meta,
 		checksums: p.checksums,
@@ -108,7 +117,7 @@ func (s *Snap) Page(id node.PageID) []byte {
 		return nil
 	}
 	off := int64(id) * int64(s.pageSize)
-	if off+int64(s.pageSize) > s.fileSize {
+	if end := off + int64(s.pageSize); end > s.fileSize || end > s.live.Load() {
 		return nil
 	}
 	return s.m[off : off+int64(s.pageSize)]
@@ -121,10 +130,57 @@ func (s *Snap) Run(first node.PageID, n int) []byte {
 	}
 	off := int64(first) * int64(s.pageSize)
 	end := off + int64(n)*int64(s.pageSize)
-	if end > s.fileSize {
+	if end > s.fileSize || end > s.live.Load() {
 		return nil
 	}
 	return s.m[off:end]
+}
+
+// ScrubPage re-verifies one committed page's trailing digest
+// unconditionally — no dedup cache consulted or updated
+// (REQ-maint-scrub's caches-notwithstanding clause). Reads only the
+// snapshot's pinned mapping view, so it is safe beside a live write
+// path; digest-exempt pages (overflow followers) are the caller's to
+// skip.
+func (s *Snap) ScrubPage(id node.PageID) error {
+	if !s.checksums {
+		return nil
+	}
+	b := s.Page(id)
+	if b == nil {
+		return fmt.Errorf("pager: scrub of unreadable page %d", id)
+	}
+	if xxh3.Hash(b[:s.pageSize-8]) != le.Uint64(b[s.pageSize-8:]) {
+		return fmt.Errorf("%w: page %d", ErrPageDigest, id)
+	}
+	return nil
+}
+
+// ScrubRun re-verifies an extent run's digest unconditionally through
+// the snapshot's mapping view. pages is the page count the
+// referencing entry implies; the head's type byte and stored content
+// length must agree with it, and the run digest covers exactly those
+// bytes.
+func (s *Snap) ScrubRun(head node.PageID, pages int) error {
+	b := s.Run(head, pages)
+	if b == nil {
+		return fmt.Errorf("pager: scrub of unreadable run %d+%d", head, pages)
+	}
+	if b[0] != node.PageOverflowHead {
+		return fmt.Errorf("pager: scrub of run %d: head type %#x is not an overflow head", head, b[0])
+	}
+	content := le.Uint64(b[16:24])
+	if want := node.ExtentRunPages(s.pageSize, content); want != pages {
+		return fmt.Errorf("pager: run %d stores %d bytes (%d pages), entry implies %d pages", head, content, want, pages)
+	}
+	if !s.checksums {
+		return nil
+	}
+	data := b[s.pageSize : uint64(s.pageSize)+content]
+	if xxh3.Hash(data) != le.Uint64(b[8:16]) {
+		return fmt.Errorf("%w: extent run %d", ErrPageDigest, head)
+	}
+	return nil
 }
 
 // VerifyPage checks a committed page's trailing digest, once per

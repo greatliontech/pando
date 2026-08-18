@@ -26,9 +26,13 @@ import (
 // persistence is just an early commit, and a durably-torn slot falls to
 // the CRC). Under subset-persistence the crash property weakens to
 // gen >= maxDurableGen bounded by attempted gens; remember that at the
-// godst port. Truncate SHRINK durability is likewise unmodeled (hi
-// never decreases and reboot sizes from it) — shrink is unused by the
-// pager; model it before it ever is.
+// godst port. Truncate SHRINK follows the same rule: the shrink is
+// volatile until the next Sync (a crash before it reboots with the
+// pre-shrink size and the old tail bytes — the conservative
+// real-world outcome), and the barrier makes it durable (reboot sizes
+// small). The engine's release design is safe under both: the slot
+// naming the lowered frontier is durable before any truncation, and a
+// longer-than-needed file is harmless residue.
 type memVFS struct {
 	durable  []byte // survives a crash (fixed capacity, [:hi] meaningful)
 	volatile []byte // the page-cache view; mappings alias it live
@@ -151,6 +155,11 @@ func (v *memVFS) Sync() error {
 	}
 	v.checkClosed()
 	copy(v.durable[:v.hi], v.volatile[:v.hi])
+	if v.size < v.hi {
+		// The barrier makes an earlier shrink durable: reboot sizes
+		// from hi, so hi tracks the synced size downward too.
+		v.hi = v.size
+	}
 	v.unsynced = false
 	return nil
 }
@@ -869,3 +878,104 @@ func TestVersionGate(t *testing.T) {
 }
 
 func magicBytes() []byte { return []byte{'p', 'a', 'n', 'd', 'o', 0, 'd', 'b'} }
+
+// releaseWorkload is the schedule-swept releasing sequence: seed a
+// generation, retire a fat contiguous tail, drain+arm+commit (the
+// release rides this commit's slot in every-commit sync), then one
+// more ordinary commit. Returns the last successfully committed gen.
+func releaseWorkload(t *testing.T, p *Pager) int {
+	t.Helper()
+	last := -1
+	root1, err := commitGen(t, p, 1)
+	if err != nil {
+		return last
+	}
+	last = 1
+	tail := make([]node.PageID, 0, 40)
+	first, _ := p.AllocRun(40)
+	for i := 0; i < 40; i++ {
+		tail = append(tail, first+node.PageID(i))
+	}
+	// The run is dirty batch state; commit it referenced-by-nothing,
+	// then retire it so a real free tail exists.
+	if err := p.Commit(root1); err != nil {
+		return last
+	}
+	last = 2
+	p.Retire(tail...)
+	if err := p.Commit(root1); err != nil {
+		return last
+	}
+	last = 3
+	// Release rounds: the retire commit's own log segments pin the
+	// file top at first; lowest-first reuse migrates them down within
+	// a couple of arm+commit cycles until the tail frees.
+	for r := 0; r < 4; r++ {
+		p.MaintDrainLog()
+		p.ArmRelease()
+		if _, err := commitGen(t, p, 4); err != nil {
+			return last
+		}
+		last = 4
+	}
+	if _, err := commitGen(t, p, 5); err != nil {
+		return last
+	}
+	return 5
+}
+
+// TestReleaseCrashSchedule: power loss at EVERY operation across a
+// frontier-lowering sequence — recovery must always land on a
+// consistent state: a readable root, no quarantine (the unsynced-lost
+// model plus commit ordering never tears the chain), and a working
+// engine afterward (a further commit and, when armed, a further
+// release both succeed).
+func TestReleaseCrashSchedule(t *testing.T) {
+	golden := newMemVFS()
+	p, err := Open("", Options{MaxSize: 1 << 24, vfs: golden})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := releaseWorkload(t, p); got != 5 {
+		t.Fatalf("golden run stopped at gen %d", got)
+	}
+	if p.ReleasedPages() == 0 {
+		t.Fatal("golden run released nothing; the schedule exercises no release")
+	}
+	totalOps := golden.ops
+	for crashAt := 0; crashAt < totalOps; crashAt++ {
+		for _, tear := range []int{0, 13, 1 << 20} {
+			v := newMemVFS()
+			v.crashAt = crashAt
+			v.tearAt = tear
+			p, err := Open("", Options{MaxSize: 1 << 24, vfs: v})
+			if err == nil {
+				releaseWorkload(t, p)
+			}
+			rv := v.reboot()
+			rp, err := Open("", Options{MaxSize: 1 << 24, vfs: rv})
+			if err != nil {
+				if errors.Is(err, file.ErrNoValidMeta) {
+					continue // crashed before the first slot barrier
+				}
+				t.Fatalf("crashAt=%d tear=%d: recovery failed: %v", crashAt, tear, err)
+			}
+			if q := rp.Quarantined(); q != 0 {
+				t.Fatalf("crashAt=%d tear=%d: crash quarantined %d segments", crashAt, tear, q)
+			}
+			if root := rp.Root(); root != 0 {
+				b := rp.Page(root)
+				if b == nil {
+					t.Fatalf("crashAt=%d tear=%d: recovered root %d unreadable", crashAt, tear, root)
+				}
+			}
+			// The recovered engine still works, releases included.
+			rp.MaintDrainLog()
+			rp.ArmRelease()
+			if _, err := commitGen(t, rp, 9); err != nil {
+				t.Fatalf("crashAt=%d tear=%d: post-recovery commit: %v", crashAt, tear, err)
+			}
+			rp.Abort()
+		}
+	}
+}

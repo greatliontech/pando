@@ -135,6 +135,11 @@ func NewWriter(cfg node.Config, leaf Leaf, branch Branch, root node.PageID, w Pa
 	return t
 }
 
+// Touch marks the tree dirty without changing it — a maintenance
+// batch whose only effect is retirement still needs its commit to
+// publish (the retired-page log rides the commit).
+func (t *Tree) Touch() { t.dirty = true }
+
 // ResetReader re-points t at a read view, keeping its buffers — the
 // pooled-transaction path; equivalent to a fresh NewReader.
 func (t *Tree) ResetReader(cfg node.Config, leaf Leaf, branch Branch, root node.PageID, r PageReader) {

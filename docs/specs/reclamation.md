@@ -208,10 +208,11 @@ live content off the file's tail — bounded by a caller budget — by
 rewriting node pages through the ordinary copy-on-write path and
 copying extent runs whole, updating every referent, retiring every
 vacated page, preserving every structural, bounds, and reclamation
-invariant, publishing as a normal commit, and never allocating at or
-above the step's target boundary — reclaimed entries drawn there
-re-enter the log unconsumed, exactly the FIFO remainder rule of
-REQ-reclaim-consume.
+invariant, publishing as a normal commit, and never placing relocated
+content at or above the step's target boundary — reclaimed entries
+drawn there re-enter the log unconsumed, exactly the FIFO remainder
+rule of REQ-reclaim-consume, while the step's commit machinery
+(retired-page-log segments, the registry flush) allocates normally.
 
 **REQ-maint-release** (behavior): When every page at and above a
 boundary is free — reclaimed and held unallocated — a commit MAY
@@ -219,7 +220,10 @@ lower the allocation frontier to that boundary and shrink the file to
 it. A released page leaves the reclamation ledger (its terminal
 disposition under REQ-reclaim-conservation) and is thereafter beyond
 the allocation frontier; readers never dereference at or above the
-frontier, so the shrink invalidates nothing.
+frontier, so the shrink invalidates nothing. The physical truncation
+applies once a meta slot naming the lowered frontier is durable — the
+commit's own slot in every-commit sync, the next checkpoint's in
+anchored sync.
 
 ## Design decisions
 

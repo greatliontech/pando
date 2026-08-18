@@ -248,3 +248,288 @@ func TestShardVerifyCommittedUnderChurn(t *testing.T) {
 	}
 	p.Abort()
 }
+
+// TestReleaseAbortRollsBack: a release COMPUTED by a failing batch is
+// batch state — the abort discards it whole (frontier restored, no
+// owed shrink), while a release a successful publish promoted
+// survives unrelated aborts. Conservation: the discarded release's
+// runs are re-pulled from the log afterward.
+func TestReleaseAbortRollsBack(t *testing.T) {
+	p, v := openMem(t, Options{})
+	ids := make([]node.PageID, 64)
+	for i := range ids {
+		id, b := p.AllocPage()
+		copy(b, payload(p.PageSize(), 3, i))
+		ids[i] = id
+	}
+	if err := p.Commit(ids[0]); err != nil {
+		t.Fatal(err)
+	}
+	// Retire the tail half and commit so the entries are floor-eligible.
+	p.Retire(ids[32:]...)
+	if err := p.Commit(ids[0]); err != nil {
+		t.Fatal(err)
+	}
+	hw := p.HighWater()
+	// A batch that arms a release and then fails its commit: the
+	// staged release must roll back with it.
+	p.MaintDrainLog()
+	p.ArmRelease()
+	_, b := p.AllocPage()
+	copy(b, payload(p.PageSize(), 4, 0))
+	v.failNext(1) // first effectful commit op fails
+	if err := p.Commit(ids[0]); err == nil {
+		t.Fatal("commit succeeded through an injected failure")
+	}
+	p.Abort()
+	if got := p.HighWater(); got != hw {
+		t.Fatalf("abort left the frontier at %d, want %d", got, hw)
+	}
+	if got := p.ReleasedPages(); got != 0 {
+		t.Fatalf("aborted release counted %d pages", got)
+	}
+	// The next successful commit must not shrink from stale state.
+	id2, b2 := p.AllocPage()
+	copy(b2, payload(p.PageSize(), 5, 0))
+	if err := p.Commit(id2); err != nil {
+		t.Fatal(err)
+	}
+	// The live half stays readable and intact: a stale staged release
+	// applied by the later commit would have chopped or released live
+	// pages. (A FRESH legitimate release by that commit only ever
+	// takes pool-held dead tail — the arm surviving the abort is by
+	// design.)
+	for i := 0; i < 32; i++ {
+		b := p.Page(ids[i])
+		if b == nil {
+			t.Fatalf("live page %d unreadable after abort+commit", ids[i])
+		}
+	}
+	p.Abort()
+}
+
+// TestReleaseShrinkForfeitOnGrowth: an owed shrink whose file has
+// since grown past it is forfeited, never applied — truncating to the
+// stale target would chop committed pages.
+func TestReleaseShrinkForfeitOnGrowth(t *testing.T) {
+	p, _ := openMem(t, Options{Anchored: true})
+	ids := make([]node.PageID, 64)
+	for i := range ids {
+		id, b := p.AllocPage()
+		copy(b, payload(p.PageSize(), 6, i))
+		ids[i] = id
+	}
+	if err := p.Commit(ids[0]); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Checkpoint(); err != nil { // anchor so retires are eligible
+		t.Fatal(err)
+	}
+	p.Retire(ids[32:]...)
+	if err := p.Commit(ids[0]); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Checkpoint(); err != nil {
+		t.Fatal(err)
+	}
+	// Release cycles (anchored: owed shrink promoted at the commit,
+	// slot written by the checkpoint): the log's own live segments pin
+	// the file top at first — lowest-first reuse migrates them down
+	// across rounds until the tail frees and the frontier drops.
+	hwBefore := p.HighWater()
+	for r := 0; r < 6 && p.HighWater() >= hwBefore; r++ {
+		p.MaintDrainLog()
+		p.ArmRelease()
+		_, b := p.AllocPage()
+		copy(b, payload(p.PageSize(), 7, r))
+		if err := p.Commit(ids[0]); err != nil {
+			t.Fatal(err)
+		}
+		if err := p.Checkpoint(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	released := p.HighWater()
+	if released >= hwBefore {
+		t.Fatalf("no release fired: frontier %d never dropped below %d", released, hwBefore)
+	}
+	// An owed shrink whose consuming checkpoint is outrun by growth:
+	// injected directly (constructing the exact interleaving through
+	// the public surface would need the tail free at just the right
+	// commit — the guard under test is applyShrink's own, so the
+	// white-box injection tests precisely it).
+	p.pendingShrink = int64(released) * int64(p.PageSize())
+	var last node.PageID
+	for i := 0; i < 128; i++ {
+		id, bb := p.AllocPage()
+		copy(bb, payload(p.PageSize(), 8, i))
+		last = id
+	}
+	if err := p.Commit(last); err != nil {
+		t.Fatal(err)
+	}
+	if p.HighWater() <= released {
+		t.Fatal("fixture: growth did not pass the released frontier")
+	}
+	// The checkpoint applies owed shrinks — this one must be
+	// forfeited, and every committed page must stay readable.
+	if err := p.Checkpoint(); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 128; i++ {
+		id := last - node.PageID(127-i)
+		if p.Page(id) == nil {
+			t.Fatalf("committed page %d unreadable after checkpoint: a stale shrink applied", id)
+		}
+	}
+	p.Abort()
+}
+
+// TestReleaseStraddleSplit: a release whose segment reserve lands
+// mid-run must SPLIT the straddling free run — pool pages at or above
+// the lowered frontier alias fresh growth (double allocation, two
+// live pages on one id). The audit: after every releasing commit, no
+// pool run reaches the frontier, and a subsequent batch's allocations
+// are id-disjoint from each other and stay below it or at fresh ids.
+func TestReleaseStraddleSplit(t *testing.T) {
+	p, _ := openMem(t, Options{})
+	ids := make([]node.PageID, 48)
+	for i := range ids {
+		id, b := p.AllocPage()
+		copy(b, payload(p.PageSize(), 1, i))
+		ids[i] = id
+	}
+	if err := p.Commit(ids[0]); err != nil {
+		t.Fatal(err)
+	}
+	// One CONTIGUOUS tail retirement well past 2x the segment
+	// reserve: the covering run will straddle w = start + reserve.
+	p.Retire(ids[16:]...)
+	if err := p.Commit(ids[0]); err != nil {
+		t.Fatal(err)
+	}
+	for r := 0; r < 4; r++ {
+		p.Snapshot() // per-commit epoch advance, as the engine does
+		p.MaintDrainLog()
+		// The audit runs while the pool is POPULATED (post-drain,
+		// pre-commit — adoptRPL nils it at every commit): nothing the
+		// log serves may reach past the frontier a prior round
+		// lowered. A kept-whole straddler would re-enter the log and
+		// surface exactly here.
+		for _, fr := range p.freePool {
+			if fr.first+node.PageID(fr.n) > p.HighWater() {
+				t.Fatalf("round %d: pool run [%d+%d) reaches past the frontier %d", r, fr.first, fr.n, p.HighWater())
+			}
+		}
+		p.ArmRelease()
+		_, b := p.AllocPage()
+		copy(b, payload(p.PageSize(), 2, r))
+		if err := p.Commit(ids[0]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Allocation storm: every id handed out exactly once.
+	seen := map[node.PageID]struct{}{}
+	for i := 0; i < 64; i++ {
+		id, b := p.AllocPage()
+		if _, dup := seen[id]; dup {
+			t.Fatalf("page id %d allocated twice", id)
+		}
+		seen[id] = struct{}{}
+		copy(b, payload(p.PageSize(), 3, i))
+	}
+	if err := p.Commit(ids[0]); err != nil {
+		t.Fatal(err)
+	}
+	p.Abort()
+}
+
+// TestReleaseShrinkDefersForPins: an owed truncation waits for pinned
+// snapshots whose window predates the release — their corrupt-reference
+// guard must stay an error path, never a mapping fault — and applies
+// once the pin releases.
+func TestReleaseShrinkDefersForPins(t *testing.T) {
+	p, _ := openMem(t, Options{})
+	ids := make([]node.PageID, 48)
+	for i := range ids {
+		id, b := p.AllocPage()
+		copy(b, payload(p.PageSize(), 1, i))
+		ids[i] = id
+	}
+	if err := p.Commit(ids[0]); err != nil {
+		t.Fatal(err)
+	}
+	// Free the tail BEFORE pinning, and cycle the log until the top
+	// region is wholly free and eligible (segments migrate low under
+	// lowest-first reuse). Only then pin: releases can now STAGE
+	// under the live pin — the pinned state does not reference the
+	// freed tail, but its file-size window still spans it, which is
+	// exactly the shape the truncation gate exists for.
+	p.Retire(ids[16:]...)
+	if err := p.Commit(ids[0]); err != nil {
+		t.Fatal(err)
+	}
+	var prev node.PageID
+	round := func(gen, r int, arm bool) {
+		t.Helper()
+		p.MaintDrainLog()
+		if arm {
+			p.ArmRelease()
+		}
+		id, b := p.AllocPage()
+		copy(b, payload(p.PageSize(), gen, r))
+		if prev != 0 {
+			p.Retire(prev) // the harness must not leak its own tail pages
+		}
+		prev = id
+		if err := p.Commit(ids[0]); err != nil {
+			t.Fatal(err)
+		}
+		p.Snapshot() // per-commit epoch advance, as the engine does
+	}
+	for r := 0; r < 4; r++ {
+		round(2, r, false) // cycle only: no release yet
+	}
+	pin := p.Snapshot()
+	pin.Acquire()
+	sizeBefore := fileSizeOf(t, p)
+	hwBefore := p.HighWater()
+	for r := 0; r < 6 && p.HighWater() >= hwBefore; r++ {
+		round(3, r, true)
+	}
+	if p.HighWater() >= hwBefore {
+		t.Fatal("no release staged under the pin; the gate is unexercised")
+	}
+	if got := fileSizeOf(t, p); got < sizeBefore {
+		t.Fatalf("file shrank %d -> %d while a pre-release snapshot was pinned", sizeBefore, got)
+	}
+	peak := fileSizeOf(t, p)
+	pin.Release()
+	// The gate's liveness half: a POST-release pin — whose window
+	// already reflects the lowered frontier the owed shrink targets —
+	// must NOT defer it. (Deeper FUTURE releases under a live pin do
+	// defer, exactly as pins freeze the reclaim floor itself, so the
+	// rounds below stop arming: only the already-owed shrink lands.)
+	postPin := p.Snapshot()
+	postPin.Acquire()
+	defer postPin.Release()
+	for r := 0; r < 10 && fileSizeOf(t, p) >= peak; r++ {
+		round(4, r, false)
+	}
+	if err := p.Checkpoint(); err != nil {
+		t.Fatal(err)
+	}
+	if got := fileSizeOf(t, p); got >= peak {
+		t.Fatalf("owed shrink never applied under a post-release pin: peak %d, now %d", peak, got)
+	}
+	p.Abort()
+}
+
+func fileSizeOf(t *testing.T, p *Pager) int64 {
+	t.Helper()
+	n, err := p.f.Size()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return n
+}

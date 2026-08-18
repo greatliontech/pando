@@ -645,3 +645,121 @@ func TestDSTScopedAnchoredBound(t *testing.T) {
 		})
 	}
 }
+
+// TestDSTMaintenanceCrash: maintenance under power loss — a workload
+// churns while compaction steps (relocation + frontier release) and
+// sweeps run between batches; the crash tears the schedule anywhere,
+// including mid-release (ftruncate) and mid-relocation. Recovery must
+// land on a consistent state at or past the durability floor, with
+// zero quarantined residue introduced by maintenance itself.
+func TestDSTMaintenanceCrash(t *testing.T) {
+	for si, seed := range dstSeeds {
+		// Odd seeds run ANCHORED: releases and frontier shrinks become
+		// durable only at checkpoint slots, and the crash must never
+		// recover a state whose ledger and frontier disagree (a
+		// released page reachable, or an allocation beyond the file).
+		anchored := si%2 == 1
+		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
+			simulation.Test(t, seed, func(t *testing.T) {
+				var p dstProgress
+				simulation.Host("db", simulation.HostConfig{}, func() {
+					go func() {
+						db, err := pando.Open(dstPath, pando.Options{Anchored: anchored, MaxSize: 1 << 26})
+						if err != nil {
+							return
+						}
+						if err := db.Update(func(tx *pando.Tx) error {
+							_, err := tx.CreateTree("t", pando.TreeConfig{})
+							return err
+						}); err != nil {
+							return
+						}
+						// Maintenance interleaves with the churn
+						// explicitly (simulated time advances only at
+						// sleeps, so a timer goroutine would never
+						// overlap the sleepless workload): every 20
+						// commits, a compaction step and a sweep run,
+						// and a short sleep hands the scheduler a
+						// crash window inside the maintenance era.
+						for i := int64(1); i <= 4000; i++ {
+							err := db.Update(func(tx *pando.Tx) error {
+								tr, err := tx.Tree("t")
+								if err != nil {
+									return err
+								}
+								if err := tr.Put([]byte(fmt.Sprintf("k/%06d", i)), []byte(fmt.Sprintf("v/%d", i))); err != nil {
+									return err
+								}
+								if i > 20 {
+									if _, err := tr.Delete([]byte(fmt.Sprintf("k/%06d", i-20))); err != nil {
+										return err
+									}
+									if err := tr.Put([]byte(fmt.Sprintf("k/%06d", i-20)), []byte(fmt.Sprintf("v/%d", i-20))); err != nil {
+										return err
+									}
+								}
+								return tr.Put([]byte("latest"), []byte(fmt.Sprintf("%d", i)))
+							})
+							if err != nil {
+								return // crash mid-flight
+							}
+							if !anchored {
+								p.committed.Store(i)
+							}
+							if i%20 == 0 {
+								if _, err := db.CompactStep(64); err != nil {
+									return
+								}
+								if _, err := db.SweepLeaked(); err != nil {
+									return
+								}
+								if anchored {
+									// CompactStep's tail checkpointed:
+									// everything up to i is durable now.
+									p.committed.Store(i)
+								}
+								time.Sleep(time.Millisecond)
+							}
+						}
+					}()
+				})
+				time.Sleep(50 * time.Millisecond)
+				simulation.CrashHost("db")
+				simulation.Host("db", simulation.HostConfig{}, func() {
+					db, err := pando.Open(dstPath, pando.Options{Anchored: anchored, MaxSize: 1 << 26})
+					if err != nil {
+						t.Fatalf("recovery failed: %v", err)
+					}
+					defer db.Close()
+					if q := db.Stats().Quarantined; q != 0 {
+						t.Fatalf("maintenance-era crash quarantined %d segments", q)
+					}
+					if err := db.View(func(tx *pando.Tx) error {
+						_, err := dstVerifyTree(tx, "t", p.committed.Load(), 4000)
+						return err
+					}); err != nil {
+						t.Fatal(err)
+					}
+					// The recovered engine still sweeps clean: nothing
+					// the crash orphaned escapes the reachability
+					// argument (a stale relocation target is exactly a
+					// leaked page the sweep must re-enter).
+					swept, err := db.SweepLeaked()
+					if err != nil {
+						t.Fatal(err)
+					}
+					_ = swept // any count is legal; the sweep itself must succeed
+					if _, err := db.CompactStep(64); err != nil {
+						t.Fatal(err)
+					}
+					if err := db.View(func(tx *pando.Tx) error {
+						_, err := dstVerifyTree(tx, "t", p.committed.Load(), 4000)
+						return err
+					}); err != nil {
+						t.Fatal(err)
+					}
+				})
+			})
+		})
+	}
+}

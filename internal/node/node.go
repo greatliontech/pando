@@ -125,6 +125,14 @@ const (
 	entryKeyExt  = 0x04 // key overflows: resident first T bytes + 12-byte reference
 )
 
+// ExtentRunPages is an extent run's total page count — the head plus
+// content followers — for content bytes of payload. The one canonical
+// copy of the run geometry: reachability accounting, scrub
+// cross-checks, and relocation budgets all divide by it.
+func ExtentRunPages(pageSize int, content uint64) int {
+	return 1 + int((content+uint64(pageSize)-1)/uint64(pageSize))
+}
+
 // ExtentRef names a value extent: 16 bytes on the wire, ExtPage u64 and
 // TotalLen u64 — value refs never sit in a search path, so the width is
 // free and no cap is forced on value size.

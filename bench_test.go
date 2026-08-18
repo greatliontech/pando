@@ -227,3 +227,111 @@ func BenchmarkScopedParallelApply(b *testing.B) {
 	b.Run("scoped", func(b *testing.B) { run(b, true) })
 	b.Run("serial", func(b *testing.B) { run(b, false) })
 }
+
+// Maintenance-op costs: the sweep's full reachability walk on a
+// healthy database, the scrub's re-hash throughput, the converged
+// compaction step (pure walk, no movement), and a steady-state
+// write+maintain mix where every iteration both fragments and
+// compacts — the amortized cost consumers would see from a
+// maintenance loop running beside churn.
+func BenchmarkMaintenance(b *testing.B) {
+	seed := func(b *testing.B) *DB {
+		b.Helper()
+		db, err := Open(b.TempDir()+"/maint.pando", Options{})
+		if err != nil {
+			b.Fatal(err)
+		}
+		if err := db.Update(func(tx *Tx) error {
+			tr, err := tx.CreateTree("t", TreeConfig{})
+			if err != nil {
+				return err
+			}
+			for i := 0; i < 20000; i++ {
+				v := fmt.Sprintf("value-%d", i)
+				if i%17 == 0 {
+					v += string(make([]byte, 2000))
+				}
+				if err := tr.Put([]byte(fmt.Sprintf("k/%08d", i)), []byte(v)); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			b.Fatal(err)
+		}
+		return db
+	}
+	b.Run("sweep-healthy", func(b *testing.B) {
+		db := seed(b)
+		defer db.Close()
+		pages := float64(db.p.HighWater())
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if _, err := db.SweepLeaked(); err != nil {
+				b.Fatal(err)
+			}
+		}
+		b.ReportMetric(pages, "file-pages")
+	})
+	b.Run("scrub", func(b *testing.B) {
+		db := seed(b)
+		defer db.Close()
+		b.ResetTimer()
+		var pages int
+		for i := 0; i < b.N; i++ {
+			rep, err := db.Scrub()
+			if err != nil {
+				b.Fatal(err)
+			}
+			pages = rep.Pages
+		}
+		b.ReportMetric(float64(pages), "pages")
+	})
+	b.Run("compact-converged", func(b *testing.B) {
+		db := seed(b)
+		defer db.Close()
+		for i := 0; i < 30; i++ {
+			if _, err := db.CompactStep(256); err != nil {
+				b.Fatal(err)
+			}
+		}
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if _, err := db.CompactStep(256); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("steady-churn", func(b *testing.B) {
+		db := seed(b)
+		defer db.Close()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if err := db.Update(func(tx *Tx) error {
+				tr, err := tx.Tree("t")
+				if err != nil {
+					return err
+				}
+				lo := (i * 37) % 19000
+				if err := tr.DeleteRange(
+					[]byte(fmt.Sprintf("k/%08d", lo)),
+					[]byte(fmt.Sprintf("k/%08d", lo+40))); err != nil {
+					return err
+				}
+				for j := 0; j < 40; j++ {
+					if err := tr.Put([]byte(fmt.Sprintf("k/%08d", lo+j)), []byte(fmt.Sprintf("re-%d-%d", i, j))); err != nil {
+						return err
+					}
+				}
+				return nil
+			}); err != nil {
+				b.Fatal(err)
+			}
+			if _, err := db.CompactStep(64); err != nil {
+				b.Fatal(err)
+			}
+		}
+		b.ReportMetric(float64(db.Stats().RelocatedPages)/float64(b.N), "relocated/op")
+		b.ReportMetric(float64(db.Stats().ReleasedPages)/float64(b.N), "released/op")
+	})
+}

@@ -52,6 +52,10 @@ type Leaf interface {
 	// whole group is. Conservative at overflow restarts (not-a-version);
 	// the caller decodes the landing group and re-checks.
 	VersionRunEnd(c *node.Config, page []byte, j int, prefix []byte, curLen int) (idx int, all bool)
+	// RemapExtents rewrites every remapped extent head id in place on
+	// a writable page — geometry untouched; the maintenance tier's
+	// relocation primitive.
+	RemapExtents(c *node.Config, page []byte, remap func(node.PageID) (node.PageID, bool)) int
 }
 
 // Branch is the branch half of the node algebra. Every operation works
@@ -96,6 +100,9 @@ type Branch interface {
 	// Retire. ok is false when absent or when the layout refuses the
 	// splice (the tree rebuilds instead).
 	DeleteSep(c *node.Config, page []byte, key []byte, tc node.TailCompare) (freed []node.ExtentRef, ok bool)
+	// RemapSepExtents rewrites every remapped separator key-extent
+	// head id in place on a writable page.
+	RemapSepExtents(c *node.Config, page []byte, remap func(node.PageID) (node.PageID, bool)) int
 }
 
 // BufferedBranch is the optional message-buffer capability a Branch

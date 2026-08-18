@@ -39,7 +39,7 @@ Derived from docs/specs/overview.md and docs/specs/file-format.md.
       reader), buffer-fence plumb, drain variants beyond full-drain,
       right-edge bias under drains; defaults picked at the composed
       pass, mechanisms complete here.
-- [ ] 12. Maintenance loop: quarantine leak-reclaim sweep, checksum
+- [x] 12. Maintenance loop: quarantine leak-reclaim sweep, checksum
       scrub, incremental compaction (relocation batches through
       map-write windows).
 - [ ] 13. Snapshot surface: epoch per-P sharding, open-snapshot

@@ -1,0 +1,162 @@
+package node
+
+import (
+	"bytes"
+	"fmt"
+	"math/rand/v2"
+	"testing"
+)
+
+// TestRemapExtentsProperty pins the remap walks to the decode walks:
+// remapping every ref by a fixed shift must be visible to DecodeAll
+// exactly, and remapping back must restore the page byte-identically —
+// the walks touch nothing but ref Page fields.
+func TestRemapExtentsProperty(t *testing.T) {
+	c := &Config{PageSize: 4096, GroupTarget: 4, InlineT: 32}
+	if err := c.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	rng := rand.New(rand.NewPCG(0xE87, 11))
+	const shift = 100000
+
+	entries := func(n int) []Entry {
+		es := make([]Entry, 0, n)
+		for i := 0; i < n; i++ {
+			k := []byte(fmt.Sprintf("key/%06d/%08x", i, rng.Uint32()))
+			e := Entry{Key: k}
+			switch i % 3 {
+			case 0: // inline value
+				e.Val = []byte(fmt.Sprintf("val-%d", i))
+			case 1: // value extent
+				e.ValExt = &ExtentRef{Page: PageID(1000 + i), Len: uint64(200 + i)}
+			case 2: // key extent + value extent
+				long := append(k, bytes.Repeat([]byte{byte(i)}, 60)...)
+				e.Key = long
+				e.KeyExt = &KeyExtentRef{Page: PageID(5000 + i), Len: uint32(len(long))}
+				e.ValExt = &ExtentRef{Page: PageID(9000 + i), Len: uint64(100 + i)}
+			}
+			es = append(es, e)
+		}
+		return es
+	}
+
+	t.Run("leaves", func(t *testing.T) {
+		for _, l := range []interface {
+			Build(*Config, []byte, []Entry) int
+			DecodeAll(*Config, []byte, *[]byte, func(k, v []byte, ke *KeyExtentRef, ve *ExtentRef))
+			RemapExtents(*Config, []byte, func(PageID) (PageID, bool)) int
+		}{LeafInterleaved{}, LeafSegregated{}} {
+			page := make([]byte, c.PageSize)
+			es := entries(24)
+			n := l.Build(c, page, es)
+			if n == 0 {
+				t.Fatal("build placed nothing")
+			}
+			orig := append([]byte(nil), page...)
+			fwd := func(id PageID) (PageID, bool) { return id + shift, true }
+			var want int
+			for _, e := range es[:n] {
+				if e.KeyExt != nil {
+					want++
+				}
+				if e.ValExt != nil {
+					want++
+				}
+			}
+			if got := l.RemapExtents(c, page, fwd); got != want {
+				t.Fatalf("%T: remapped %d refs, want %d", l, got, want)
+			}
+			// Every decoded ref shifted; content identical.
+			var kb []byte
+			i := 0
+			l.DecodeAll(c, page, &kb, func(k, v []byte, ke *KeyExtentRef, ve *ExtentRef) {
+				e := es[i]
+				wantK := e.Key
+				if e.KeyExt != nil {
+					wantK = e.Key[:32] // resident prefix (InlineT)
+				}
+				if !bytes.Equal(k, wantK) {
+					t.Fatalf("%T entry %d: key changed", l, i)
+				}
+				if (ke != nil) != (e.KeyExt != nil) || (ve != nil) != (e.ValExt != nil) {
+					t.Fatalf("%T entry %d: ref shape changed", l, i)
+				}
+				if ke != nil && (ke.Page != e.KeyExt.Page+shift || ke.Len != e.KeyExt.Len) {
+					t.Fatalf("%T entry %d: keyExt %+v", l, i, ke)
+				}
+				if ve != nil && (ve.Page != e.ValExt.Page+shift || ve.Len != e.ValExt.Len) {
+					t.Fatalf("%T entry %d: valExt %+v", l, i, ve)
+				}
+				i++
+			})
+			if i != n {
+				t.Fatalf("%T: decoded %d entries, want %d", l, i, n)
+			}
+			// Involution: shifting back restores the exact bytes.
+			back := func(id PageID) (PageID, bool) { return id - shift, true }
+			l.RemapExtents(c, page, back)
+			if !bytes.Equal(page, orig) {
+				t.Fatalf("%T: remap is not an involution", l)
+			}
+		}
+	})
+
+	t.Run("branches", func(t *testing.T) {
+		for _, br := range []interface {
+			Build(*Config, []byte, []Sep, PageID) int
+			DecodeAll(*Config, []byte, *[]byte, func(s Sep))
+			RemapSepExtents(*Config, []byte, func(PageID) (PageID, bool)) int
+		}{BranchPlain{}, BranchSegregated{}, BranchBuffered{}} {
+			page := make([]byte, c.PageSize)
+			seps := make([]Sep, 0, 12)
+			for i := 0; i < 12; i++ {
+				k := []byte(fmt.Sprintf("sep/%06d", i*7))
+				s := Sep{Key: k, Ptr: PageID(50 + i)}
+				if i%2 == 1 {
+					long := append(k, bytes.Repeat([]byte{0xAA}, 50)...)
+					s.Key = long
+					s.KeyExt = &KeyExtentRef{Page: PageID(7000 + i), Len: uint32(len(long))}
+				}
+				seps = append(seps, s)
+			}
+			n := br.Build(c, page, seps, PageID(49))
+			if n == 0 {
+				t.Fatal("build placed nothing")
+			}
+			orig := append([]byte(nil), page...)
+			fwd := func(id PageID) (PageID, bool) { return id + shift, true }
+			var want int
+			for _, s := range seps[:n] {
+				if s.KeyExt != nil {
+					want++
+				}
+			}
+			if got := br.RemapSepExtents(c, page, fwd); got != want {
+				t.Fatalf("%T: remapped %d refs, want %d", br, got, want)
+			}
+			var kb []byte
+			i := 0
+			br.DecodeAll(c, page, &kb, func(s Sep) {
+				e := seps[i]
+				if (s.KeyExt != nil) != (e.KeyExt != nil) {
+					t.Fatalf("%T sep %d: ref shape changed", br, i)
+				}
+				if s.KeyExt != nil && (s.KeyExt.Page != e.KeyExt.Page+shift || s.KeyExt.Len != e.KeyExt.Len) {
+					t.Fatalf("%T sep %d: keyExt %+v", br, i, s.KeyExt)
+				}
+				if s.Ptr != e.Ptr {
+					t.Fatalf("%T sep %d: ptr changed", br, i)
+				}
+				i++
+			})
+			if i != n {
+				t.Fatalf("%T: decoded %d seps, want %d", br, i, n)
+			}
+			back := func(id PageID) (PageID, bool) { return id - shift, true }
+			br.RemapSepExtents(c, page, back)
+			if !bytes.Equal(page, orig) {
+				t.Fatalf("%T: remap is not an involution", br)
+			}
+		}
+	})
+}

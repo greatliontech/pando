@@ -119,7 +119,7 @@ func encodeRPLSeg(buf []byte, prev node.PageID, entries []rplEntry) {
 func (p *Pager) loadRPL() {
 	p.rpl = nil
 	p.headSkip = 0
-	p.quarantined = 0
+	p.quarantined.Store(0)
 	tail := node.PageID(p.meta.RPLTail)
 	if tail == 0 {
 		return
@@ -131,13 +131,13 @@ func (p *Pager) loadRPL() {
 	for {
 		if seen[id] {
 			// A cycle is corruption; the chain past it is unreachable.
-			p.quarantined++
+			p.quarantined.Add(1)
 			break
 		}
 		seen[id] = true
 		seg, err := p.decodeRPLSeg(id, p.Page(id))
 		if err != nil {
-			p.quarantined++
+			p.quarantined.Add(1)
 			break
 		}
 		// Chain-wide RetireSeq order: this segment (older, toward the
@@ -146,7 +146,7 @@ func (p *Pager) loadRPL() {
 		// order across the whole chain, not just within segments.
 		if len(chain) > 0 && len(seg.entries) > 0 && len(chain[len(chain)-1].entries) > 0 &&
 			seg.entries[len(seg.entries)-1].seq > chain[len(chain)-1].entries[0].seq {
-			p.quarantined++
+			p.quarantined.Add(1)
 			break
 		}
 		chain = append(chain, seg)
@@ -161,7 +161,7 @@ func (p *Pager) loadRPL() {
 		if seg.prev == 0 {
 			// Ran out before reaching the declared head: the remainder
 			// is unreachable.
-			p.quarantined++
+			p.quarantined.Add(1)
 			break
 		}
 		id = seg.prev
@@ -187,7 +187,7 @@ func (p *Pager) loadRPL() {
 
 // Quarantined reports RPL chain truncations this open (corrupt or
 // unreachable segments discovered by the recovery walk).
-func (p *Pager) Quarantined() uint64 { return p.quarantined }
+func (p *Pager) Quarantined() uint64 { return p.quarantined.Load() }
 
 // resetCursor rewinds the batch-local consumption overlay to the
 // durable cursor.
@@ -260,23 +260,59 @@ func (p *Pager) poolHas(n int) bool {
 	return false
 }
 
-// poolTake removes a run of exactly n pages from the pool (splitting a
-// larger run), or reports failure.
+// MaintDrainLog pulls every floor-eligible entry into the free pool —
+// the compaction step's pre-commit drain, so the release sees the
+// whole reclaimable tail pool-resident. Unused runs re-enter the log
+// as the commit's re-retired remainder (the FIFO cycling the release
+// design leans on).
+func (p *Pager) MaintDrainLog() {
+	for p.pullOne() {
+	}
+}
+
+// poolTake serves n contiguous pages from the LOWEST eligible run —
+// a placement heuristic, not an invariant: address-ordered reuse
+// drifts every rewrite (data, registry, log segments) toward the
+// file's head, shortening compaction's path to a wholly free tail;
+// correctness of the release rests on the pool-coverage check alone.
+// (The FIFO rule of REQ-reclaim-consume orders log-entry consumption,
+// not pool-side placement.) With a maintenance bound set, only each
+// run's below-bound prefix is servable; the remainder stays pooled
+// (release candidate or re-retired remainder — never handed out).
 func (p *Pager) poolTake(n int) (node.PageID, bool) {
+	best := -1
 	for i, r := range p.freePool {
-		if r.n >= n {
-			id := r.first
-			if r.n == n {
-				p.freePool[i] = p.freePool[len(p.freePool)-1]
-				p.freePool = p.freePool[:len(p.freePool)-1]
-			} else {
-				p.freePool[i].first += node.PageID(n)
-				p.freePool[i].n -= n
-			}
-			return id, true
+		hi := r.first + node.PageID(r.n)
+		// Belt for the frontier invariant: the pool must never serve
+		// an id at or above highWater (a released straddler would
+		// alias fresh growth — the enforced fix is doRelease's run
+		// split; this clips defensively).
+		if hi > p.highWater {
+			hi = p.highWater
+		}
+		if p.maintBound != 0 && hi > p.maintBound {
+			hi = p.maintBound
+		}
+		if r.first >= hi || int(hi-r.first) < n {
+			continue
+		}
+		if best < 0 || r.first < p.freePool[best].first {
+			best = i
 		}
 	}
-	return 0, false
+	if best < 0 {
+		return 0, false
+	}
+	r := p.freePool[best]
+	id := r.first
+	if r.n == n {
+		p.freePool[best] = p.freePool[len(p.freePool)-1]
+		p.freePool = p.freePool[:len(p.freePool)-1]
+	} else {
+		p.freePool[best].first += node.PageID(n)
+		p.freePool[best].n -= n
+	}
+	return id, true
 }
 
 // poolReturn gives a run back to the pool (savepoint rollback of a

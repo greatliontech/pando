@@ -31,6 +31,11 @@ type Options struct {
 	// since the last anchor, never consistency. Default: every commit
 	// syncs.
 	Anchored bool
+	// Maintenance enables the engine-owned background maintenance
+	// loop (sweep on surfaced leaks, compaction steps, periodic
+	// scrubs). Nil = no loop; the per-operation calls remain
+	// available either way.
+	Maintenance *MaintenanceOptions
 }
 
 // DB is one open database: many concurrent snapshot readers, one
@@ -46,6 +51,7 @@ type DB struct {
 	cat      atomic.Pointer[catalog]
 	viewPool sync.Pool
 	writeTx  *Tx
+	maint    *maintLoop
 
 	writeq  chan *update
 	closing chan struct{}
@@ -69,6 +75,7 @@ type dbStats struct {
 	commits, batches, parallelBatches, updates, updateErrors atomic.Uint64
 	applyNanos, syncNanos                                    atomic.Uint64
 	retiredPages                                             atomic.Uint64
+	sweptPages, scrubbedPages, scrubFaults, relocatedPages   atomic.Uint64
 	// reusedPages mirrors the pager's counter: written by the committer
 	// after each batch (the pager itself is single-goroutine state).
 	reusedPages atomic.Uint64
@@ -89,6 +96,13 @@ type Stats struct {
 	RetiredPages    uint64 // pages handed to reclamation by committed batches
 	ReusedPages     uint64 // allocations served from the retired-page log this open
 	Quarantined     uint64 // retired-page-log truncations found at open (leaked segments)
+
+	// Maintenance counters (this open).
+	SweptPages     uint64 // leaked pages a sweep re-entered into reclamation
+	ScrubbedPages  uint64 // node pages a scrub re-verified
+	ScrubFaults    uint64 // digest mismatches scrubs surfaced
+	RelocatedPages uint64 // pages compaction steps vacated off the tail
+	ReleasedPages  uint64 // pages released by frontier lowering
 }
 
 // update is one queued Update closure and its reply channel; a
@@ -123,6 +137,9 @@ func Open(path string, opt Options) (*DB, error) {
 	db.committed.Store(p.Snapshot())
 	db.wg.Add(1)
 	go db.committer()
+	if opt.Maintenance != nil {
+		db.startMaintenance(*opt.Maintenance)
+	}
 	return db, nil
 }
 
@@ -154,6 +171,10 @@ func (db *DB) Close() error {
 	db.closeMu.Unlock()
 	close(db.closing)
 	db.wg.Wait()
+	// After the committer drained, a loop operation in flight has
+	// resolved (ErrClosed at worst); only the winning Close reaches
+	// here, so the stop is single-shot.
+	db.stopMaintenance()
 	return db.p.Close()
 }
 
@@ -271,6 +292,12 @@ func (db *DB) Stats() Stats {
 		RetiredPages:    db.stats.retiredPages.Load(),
 		ReusedPages:     db.stats.reusedPages.Load(),
 		Quarantined:     db.p.Quarantined(),
+
+		SweptPages:     db.stats.sweptPages.Load(),
+		ScrubbedPages:  db.stats.scrubbedPages.Load(),
+		ScrubFaults:    db.stats.scrubFaults.Load(),
+		RelocatedPages: db.stats.relocatedPages.Load(),
+		ReleasedPages:  db.p.ReleasedPages(),
 	}
 }
 

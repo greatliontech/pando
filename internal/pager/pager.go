@@ -33,6 +33,7 @@ import (
 	"fmt"
 	"sort"
 	"sync"
+	"sync/atomic"
 
 	"github.com/zeebo/xxh3"
 
@@ -85,6 +86,11 @@ type Pager struct {
 	pageSize int
 	maxSize  int64
 	fileSize int64 // current file length (covers committed pages)
+	// liveFileSize mirrors fileSize atomically for snapshot readers:
+	// a pinned Snap's own bound predates any later shrink, and a
+	// CORRUPT page reference inside the shrunk-away gap must fail the
+	// nil-guard, never dereference the mapping past EOF (SIGBUS).
+	liveFileSize atomic.Int64
 
 	meta file.Meta // the last durable commit's meta
 
@@ -126,8 +132,32 @@ type Pager struct {
 	cursorEnt   int
 	freePool    []freeRun
 	pendingRPL  *rplUpdate
-	quarantined uint64
+	quarantined atomic.Uint64 // read and reset off the write path
 	reusedPages uint64
+
+	// Maintenance state. maintBound, when nonzero, bars reuse
+	// allocation from handing back ids at or above it (a compaction
+	// step's target boundary — REQ-maint-compact); releaseArmed asks
+	// the next slot-writing moment to lower the frontier over a
+	// pool-held tail (REQ-maint-release); pendingShrink is a file
+	// truncation owed after the slot naming the lowered frontier is
+	// durable.
+	maintBound   node.PageID
+	releaseArmed bool
+	// A release computed by an open batch stages here; a successful
+	// publish promotes it to the pending (owed) fields, which only a
+	// slot-writing moment consumes — an unrelated batch's Abort (a
+	// checkpoint-only batch aborts by design) must not discard a
+	// committed release, and a failed batch must not leave its own.
+	stagedShrink    int64
+	stagedReleased  uint64
+	pendingShrink   int64         // 0 = none; owed once a publish promoted it
+	pendingReleased uint64        // pages the owed release freed
+	releasedPages   atomic.Uint64 // read off the write path
+	// anchorMeta is the anchor state's full meta — the recovery
+	// target's roots, retained for the sweep's acquirable-state walk
+	// (the anchor seq alone cannot name the state's registry root).
+	anchorMeta file.Meta
 
 	pageVerified verifiedSet // trailing page digests checked this open
 	runVerified  verifiedSet // extent run digests checked this open, by head id
@@ -206,6 +236,7 @@ func Open(path string, opt Options) (*Pager, error) {
 		sinceReused: map[node.PageID]struct{}{},
 		winPages:    map[node.PageID]struct{}{},
 	}
+	p.liveFileSize.Store(size)
 	if size == 0 {
 		if err := p.initFresh(); err != nil {
 			return nil, err
@@ -220,6 +251,7 @@ func Open(path string, opt Options) (*Pager, error) {
 	// The recovered (or freshly initialized) meta is durable by
 	// construction: it is the anchor until a commit advances it.
 	p.anchor = p.meta.Seq
+	p.anchorMeta = p.meta
 	// The retired-page log loads through the mapping, so only now.
 	p.loadRPL()
 	return p, nil
@@ -258,6 +290,7 @@ func (p *Pager) initFresh() error {
 	// first commit targets slot 1 — the same answer a reopen derives.
 	p.lastSlot = 0
 	p.fileSize = int64(metaPages) * int64(p.pageSize)
+	p.liveFileSize.Store(p.fileSize)
 	p.highWater = node.PageID(m.HighWater)
 	return nil
 }
@@ -734,6 +767,19 @@ func (p *Pager) Shadow(id node.PageID) (node.PageID, []byte, error) {
 // are pager-owned again after Commit or Abort returns: the mapping
 // serves committed pages, and reused buffers carry undefined contents.
 func (p *Pager) Commit(root node.PageID) error {
+	if p.releaseArmed {
+		// One release mechanism, both sync modes: the commit's meta
+		// carries the lowered frontier and the advanced RPL cursor
+		// TOGETHER, so whichever slot eventually names this state —
+		// this commit's own in every-commit sync, the next
+		// checkpoint's in anchored sync — recovery sees frontier and
+		// ledger move atomically. The file shrinks only after that
+		// slot's barrier returns (applyShrink). In anchored sync the
+		// pool is floor-gated at the last anchor, so a release lags
+		// one checkpoint cycle — the step driver's checkpoint-per-step
+		// keeps it converging.
+		p.doRelease()
+	}
 	if p.pendingRPL == nil {
 		// Composed once per batch, before the grow (segments raise the
 		// frontier) and memoized: a retried Commit must reuse the same
@@ -753,6 +799,7 @@ func (p *Pager) Commit(root node.PageID) error {
 			return err
 		}
 		p.fileSize = need
+		p.liveFileSize.Store(need)
 	}
 	// Ordered writeback: deterministic I/O schedules make crash-sweep
 	// failures replayable (map iteration order would vary the torn page
@@ -819,10 +866,231 @@ func (p *Pager) Commit(root node.PageID) error {
 	// Both barriers returned: this commit's meta is the anchor — the
 	// reclaim floor's durable term.
 	p.anchor = m.Seq
+	p.anchorMeta = m
 	p.adoptRPL(*u)
 	p.finishPublish()
+	p.applyShrink()
 	return nil
 }
+
+// doRelease lowers the allocation frontier over the pool-held tail:
+// the largest W such that every page in [W, highWater) sits in the
+// free pool. Those runs leave the pool (their terminal disposition is
+// "released", not re-retirement), and the file truncation is owed
+// once a meta slot names the lowered frontier. A tail touched by
+// anything not pool-held — live pages, this batch's writes, log
+// segments — bounds W above it, so nothing referenced is ever
+// released.
+func (p *Pager) doRelease() {
+	p.releaseArmed = false
+	if len(p.freePool) == 0 {
+		return
+	}
+	runs := append([]freeRun(nil), p.freePool...)
+	sort.Slice(runs, func(i, j int) bool { return runs[i].first < runs[j].first })
+	w := p.highWater
+	for i := len(runs) - 1; i >= 0; i-- {
+		if runs[i].first+node.PageID(runs[i].n) < w {
+			break // gap: something not pool-held sits below w
+		}
+		if runs[i].first < w {
+			w = runs[i].first
+		}
+	}
+	// The releasing commit still needs pool pages for its own RPL
+	// segments (composeRPL runs after this): releasing the entire
+	// covered tail would force fresh growth at the very boundary just
+	// lowered — an oscillation that forfeits every shrink. Hold back a
+	// small segment reserve at the bottom of the released range, and
+	// skip releases smaller than it.
+	// segReserve is sized for the common per-commit segment appetite;
+	// composeRPL's segsUpper can exceed it under a co-batched huge
+	// retirement, in which case fresh growth above the released
+	// frontier simply forfeits that shrink (applyShrink's self-guard)
+	// and a later step retries — bounded, never unsafe.
+	const segReserve = 8
+	if w+segReserve >= p.highWater {
+		return
+	}
+	w += segReserve
+	// w now sits segReserve pages above a run start — usually mid-run.
+	// The straddling run SPLITS at w: its below-w prefix stays pooled
+	// (the segment reserve), its at-or-above-w tail releases. Keeping
+	// the run whole would leave pool pages above the lowered frontier,
+	// and the pool serving one while fresh growth re-allocates the
+	// same id is a double allocation — two live pages aliased.
+	kept := p.freePool[:0]
+	for _, r := range p.freePool {
+		lo, hi := r.first, r.first+node.PageID(r.n)
+		if hi <= w {
+			kept = append(kept, r)
+			continue
+		}
+		if lo < w {
+			kept = append(kept, freeRun{first: lo, n: int(w - lo)})
+		}
+		// [max(lo,w), hi) releases with the tail.
+	}
+	p.freePool = kept
+	p.stagedReleased = uint64(p.highWater - w)
+	p.highWater = w
+	if p.frozen > w {
+		p.frozen = w
+	}
+	p.stagedShrink = int64(w) * int64(p.pageSize)
+}
+
+// applyShrink truncates the file to a released frontier once the slot
+// naming it is durable. A failure leaves a longer-than-needed file —
+// harmless residue the next release retries. The after-the-slot
+// ordering is robustness, not a correctness dependency: released
+// pages were pool-held, hence RPL-listed in every prior durable
+// state, so a recovery landing on an older slot re-pulls them and
+// rewrites before any read — a shrink racing the crash either way
+// never strands a readable reference past the file end.
+func (p *Pager) applyShrink() {
+	// Reached only after a slot naming the lowered frontier is
+	// durable — the release is real from here even if the truncation
+	// itself fails (a longer-than-needed file is harmless residue).
+	// Self-guarding: a stale target below the CURRENT frontier is
+	// never applied — if the file grew past an owed shrink before a
+	// slot-writing moment consumed it, truncating to the stale target
+	// would chop committed pages; the shrink is simply forfeited (the
+	// release itself was already durable with its slot).
+	p.releasedPages.Add(p.pendingReleased)
+	p.pendingReleased = 0
+	if p.pendingShrink == 0 {
+		return
+	}
+	if p.pendingShrink >= p.fileSize || p.pendingShrink < int64(p.highWater)*int64(p.pageSize) {
+		p.pendingShrink = 0
+		return
+	}
+	// Snapshot gate: a pinned snapshot whose window predates the
+	// release could turn a CORRUPT reference into the gap into a
+	// mapping fault mid-read (its valid references all sit below the
+	// target by the reclaim-floor argument, but the corrupt-reference
+	// contract is an error, never a fault). Defer the owed truncation
+	// until no such pin remains — retried at every slot-writing
+	// moment; the live-size clamp in Snap reads stays as the belt.
+	p.drainSnaps()
+	for _, sn := range p.snaps {
+		if sn.refs.Load() > 0 && sn.fileSize > p.pendingShrink {
+			return
+		}
+	}
+	if err := p.f.Truncate(p.pendingShrink); err == nil {
+		p.fileSize = p.pendingShrink
+		p.liveFileSize.Store(p.pendingShrink)
+	}
+	p.pendingShrink = 0
+}
+
+// SetMaintBound bars reuse allocation from ids at or above bound for
+// the current maintenance step; ClearMaintBound lifts it (before the
+// step's commit — the bound governs relocation placement, not the
+// commit machinery). MaintCanAlloc reports whether a contiguous run
+// of n pages plus extra further single pages can be served below the
+// bound, pulling eligible log entries as needed — the step's
+// pre-flight check before each relocation item (extra carries the
+// walk's ancestor-shadow reservation).
+func (p *Pager) SetMaintBound(bound node.PageID) { p.maintBound = bound }
+func (p *Pager) ClearMaintBound()                { p.maintBound = 0 }
+
+func (p *Pager) MaintCanAlloc(n, extra int) bool {
+	// Demand-driven pull only: a starved below-bound pool at worst
+	// stalls THIS step — its own pre-commit MaintDrainLog surfaces
+	// the whole eligible log, and although full accounting re-retires
+	// the unused remainder at commit, the re-listed runs are
+	// floor-eligible again by the NEXT step's pulls, so convergence
+	// holds without draining on every pre-flight.
+	p.pullFree(n + extra)
+	run, total := false, 0
+	for _, r := range p.freePool {
+		lo, hi := r.first, r.first+node.PageID(r.n)
+		if p.maintBound != 0 && hi > p.maintBound {
+			hi = p.maintBound
+		}
+		if lo >= hi {
+			continue
+		}
+		w := int(hi - lo)
+		total += w
+		if w >= n {
+			run = true
+		}
+	}
+	return run && total >= n+extra
+}
+
+// ArmRelease asks the next slot-writing moment (this commit in
+// every-commit sync; the next checkpoint in anchored sync) to lower
+// the frontier over the pool-held tail and shrink the file.
+func (p *Pager) ArmRelease() { p.releaseArmed = true }
+
+// ReleasedPages reports pages released by frontier lowering this open.
+func (p *Pager) ReleasedPages() uint64 { return p.releasedPages.Load() }
+
+// MaintStates returns the metas of every acquirable state: the
+// current published state, the anchor (recovery's landing), and every
+// pinned snapshot — the sweep's reachability sources. Write-path
+// callers only.
+func (p *Pager) MaintStates() []file.Meta {
+	p.drainSnaps()
+	out := make([]file.Meta, 0, 2+len(p.snaps))
+	out = append(out, p.meta, p.anchorMeta)
+	for _, s := range p.snaps {
+		out = append(out, s.meta)
+	}
+	return out
+}
+
+// RPLReach visits the retired-page log's own footprint: every chain
+// segment page, and every listed run at or after the consumption
+// cursor, plus the batch-local free pool (pulled, unallocated —
+// accounted pages, not leaks). Write-path callers only.
+func (p *Pager) RPLReach(page func(node.PageID), listed func(first node.PageID, count int)) {
+	for _, seg := range p.rpl {
+		page(seg.id)
+	}
+	for si := p.cursorSeg; si < len(p.rpl); si++ {
+		start := 0
+		if si == p.cursorSeg {
+			start = p.cursorEnt
+		}
+		for _, e := range p.rpl[si].entries[start:] {
+			listed(e.first, int(e.count))
+		}
+	}
+	for _, r := range p.freePool {
+		listed(r.first, r.n)
+	}
+}
+
+// BatchReach visits the open batch's own footprint: every page the
+// batch has allocated and every page it has marked retired so far.
+// The sweep's accounting needs both — a shared group-commit batch may
+// hold earlier updates' work, published or properly listed by the
+// very commit the sweep rides, and neither class is a leak.
+// Write-path callers only.
+func (p *Pager) BatchReach(listed func(first node.PageID, count int)) {
+	for _, a := range p.batchAllocs {
+		listed(a.first, a.n)
+	}
+	for _, id := range p.retired {
+		listed(id, 1)
+	}
+}
+
+// HighWater is the allocation frontier (first unallocated page id).
+func (p *Pager) HighWater() node.PageID { return p.highWater }
+
+// MetaPageCount is the reserved meta region's page count.
+func (p *Pager) MetaPageCount() node.PageID { return metaPages }
+
+// ResetQuarantined clears the surfaced quarantine count — the sweep's
+// completion, having re-entered the leaked pages.
+func (p *Pager) ResetQuarantined() { p.quarantined.Store(0) }
 
 // stampDigest writes a page's trailing digest: the last 8 bytes hold
 // XXH3-64 over everything before them; the node layouts reserve them.
@@ -837,6 +1105,11 @@ func (p *Pager) stampDigest(b []byte) {
 // verification is about content, not durability) and batch-state
 // recycling.
 func (p *Pager) finishPublish() {
+	if p.stagedShrink != 0 {
+		p.pendingShrink = p.stagedShrink
+		p.pendingReleased += p.stagedReleased
+		p.stagedShrink, p.stagedReleased = 0, 0
+	}
 	if p.checksums {
 		// Exempt followers get marked too — harmless (nothing calls
 		// VerifyPage on a follower; the mark only rides that
@@ -880,6 +1153,9 @@ func (p *Pager) writeSlot(m file.Meta) error {
 // harmlessly.
 func (p *Pager) Checkpoint() error {
 	if p.anchor == p.meta.Seq {
+		// Nothing new to anchor — but an owed shrink (a release whose
+		// naming slot is already durable) still applies.
+		p.applyShrink()
 		return nil
 	}
 	if err := p.f.Sync(); err != nil {
@@ -889,6 +1165,8 @@ func (p *Pager) Checkpoint() error {
 		return err
 	}
 	p.anchor = p.meta.Seq
+	p.anchorMeta = p.meta
+	p.applyShrink()
 	return nil
 }
 
@@ -924,6 +1202,11 @@ func (p *Pager) Abort() {
 	p.closeWindows(0, false)
 	p.highWater = node.PageID(p.meta.HighWater)
 	p.freePool = nil
+	// Only the failed batch's own staged release rolls back; an owed
+	// (published) release survives — a checkpoint-only batch aborts
+	// by design on its way to the pager checkpoint that applies it.
+	// The ARM survives too: arming is caller intent, not batch state.
+	p.stagedShrink, p.stagedReleased = 0, 0
 	p.resetCursor()
 	p.recycle()
 }

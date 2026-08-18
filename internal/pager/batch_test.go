@@ -2,6 +2,7 @@ package pager
 
 import (
 	"bytes"
+	"path/filepath"
 	"testing"
 
 	"github.com/greatliontech/pando/internal/node"
@@ -473,9 +474,13 @@ func TestAllocExtentGeometry(t *testing.T) {
 }
 
 // TestOpenFailurePaths: an unopenable path and a failed initialization
-// surface as errors from Open.
+// surface as errors from Open. The unopenable path derives from the
+// test's own temp dir so runtime-input observation (mutation and
+// witness caching) sees a bracket-covered input, not a bare absolute
+// path outside every root.
 func TestOpenFailurePaths(t *testing.T) {
-	if _, err := Open("/nonexistent-dir-for-pando/x.db", Options{}); err == nil {
+	unopenable := filepath.Join(t.TempDir(), "missing-dir", "sub", "x.db")
+	if _, err := Open(unopenable, Options{}); err == nil {
 		t.Fatal("Open succeeded on an unopenable path")
 	}
 	v := newMemVFS()

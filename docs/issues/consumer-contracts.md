@@ -81,9 +81,9 @@ byte-lex-smaller than any suffixed key. What the engine must supply:
   pruning and zone purge use the prefix form; protodb's ranged
   tombstones live above the engine
 - background maintenance loop (leak-reclaim sweep for quarantined
-  retired-page-log residue, checksum scrub, incremental compaction)
-  lands at chunk 12; which signals drive it in each consumer is still
-  informed by this digest
+  retired-page-log residue, checksum scrub, incremental compaction
+  with frontier release) — landed; which signals drive it in each
+  consumer is still informed by this digest
 - bulk ingest at caller-supplied HLC (backfill, replication snapshot
   recovery, PITR rebuild — all bottom-up bulk loads; replaces SST ingest)
 - drain-gate close; open-snapshot accounting in the stats surface

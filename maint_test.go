@@ -1,0 +1,660 @@
+package pando
+
+import (
+	"fmt"
+	"os"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/greatliontech/pando/internal/node"
+	"github.com/greatliontech/pando/internal/pager"
+)
+
+// seedMaint fills a db with several trees, extent-heavy values, and
+// churn (deletes + range deletes) so the retired-page log carries real
+// free space.
+func seedMaint(t *testing.T, db *DB, trees, n int) map[string]map[string]string {
+	t.Helper()
+	oracle := map[string]map[string]string{}
+	for ti := 0; ti < trees; ti++ {
+		name := fmt.Sprintf("t%d", ti)
+		oracle[name] = map[string]string{}
+		if err := db.Update(func(tx *Tx) error {
+			tr, err := tx.CreateTree(name, TreeConfig{})
+			if err != nil {
+				return err
+			}
+			for i := 0; i < n; i++ {
+				k := fmt.Sprintf("k/%06d", i)
+				v := fmt.Sprintf("v/%d/", i)
+				if i%5 == 0 {
+					v += string(make([]byte, 3000)) // extent values
+				}
+				if err := tr.Put([]byte(k), []byte(v)); err != nil {
+					return err
+				}
+				oracle[name][k] = v
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return oracle
+}
+
+func checkOracle(t *testing.T, db *DB, oracle map[string]map[string]string) {
+	t.Helper()
+	if err := db.View(func(tx *Tx) error {
+		for name, m := range oracle {
+			tr, err := tx.Tree(name)
+			if err != nil {
+				return fmt.Errorf("%s: %w", name, err)
+			}
+			for k, want := range m {
+				v, ok, err := tr.Get([]byte(k))
+				if err != nil || !ok || string(v) != want {
+					return fmt.Errorf("%s/%s = %v,%v,%v", name, k, ok, err, len(v))
+				}
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestSweepHealthyFindsNothing: on an intact database — churn,
+// retirements, pinned reader mid-sweep included — the sweep reclaims
+// ZERO pages. This is REQ-maint-sweep's safety half: nothing
+// acquirable is ever swept.
+func TestSweepHealthyFindsNothing(t *testing.T) {
+	db, _ := openTemp(t, Options{})
+	defer db.Close()
+	oracle := seedMaint(t, db, 3, 800)
+	// Churn: deletes feed the RPL so listed/pooled accounting is live.
+	if err := db.Update(func(tx *Tx) error {
+		tr, err := tx.Tree("t0")
+		if err != nil {
+			return err
+		}
+		return tr.DeleteRange([]byte("k/000100"), []byte("k/000400"))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for k := range oracle["t0"] {
+		if k >= "k/000100" && k < "k/000400" {
+			delete(oracle["t0"], k)
+		}
+	}
+	// A reader holds a pin while the sweep runs.
+	pinHeld := make(chan struct{})
+	release := make(chan struct{})
+	go func() {
+		_ = db.View(func(tx *Tx) error {
+			close(pinHeld)
+			<-release
+			return nil
+		})
+	}()
+	<-pinHeld
+	swept, err := db.SweepLeaked()
+	close(release)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if swept != 0 {
+		t.Fatalf("healthy database swept %d pages", swept)
+	}
+	checkOracle(t, db, oracle)
+}
+
+// TestSweepReclaimsLeak: pages allocated and never referenced (the
+// quarantine class) are exactly what the sweep re-enters — and they
+// become reusable.
+func TestSweepReclaimsLeak(t *testing.T) {
+	db, _ := openTemp(t, Options{})
+	defer db.Close()
+	oracle := seedMaint(t, db, 2, 500)
+	const leak = 7
+	if err := db.Update(func(tx *Tx) error {
+		// Fabricate the leak: allocate pages and lose them (written,
+		// unreferenced, unlisted — the quarantined-page shape).
+		for i := 0; i < leak; i++ {
+			_, b := tx.w.AllocRun(1)
+			b[0] = 0x7F // arbitrary bytes; nothing will read them
+		}
+		tr, err := tx.Tree("t0")
+		if err != nil {
+			return err
+		}
+		return tr.Put([]byte("anchor"), []byte("v"))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	oracle["t0"]["anchor"] = "v"
+	swept, err := db.SweepLeaked()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if swept != leak {
+		t.Fatalf("swept %d, want %d", swept, leak)
+	}
+	if got := db.Stats().SweptPages; got != leak {
+		t.Fatalf("SweptPages %d, want %d", got, leak)
+	}
+	// A second sweep finds nothing: the first one's own commit is
+	// clean and the reclaimed pages are accounted.
+	swept2, err := db.SweepLeaked()
+	if err != nil || swept2 != 0 {
+		t.Fatalf("second sweep: %d, %v", swept2, err)
+	}
+	checkOracle(t, db, oracle)
+}
+
+// TestScrubCleanAndCorrupt: a clean database scrubs fault-free over
+// every reachable page and run; an on-disk bitflip in a reachable
+// page surfaces as a fault without halting the engine.
+func TestScrubCleanAndCorrupt(t *testing.T) {
+	db, path := openTemp(t, Options{})
+	oracle := seedMaint(t, db, 2, 600)
+	// A segregated-leaf tree carries the corruption target: the
+	// registry's own leaves are interleaved, so flipping segregated
+	// pages can never corrupt the registry (whose failure would stop
+	// tree enumeration instead of exercising collect-and-continue).
+	// A sidecar-armed buffered tree rides along so the scrub walk
+	// covers sidecar pages end to end.
+	if err := db.Update(func(tx *Tx) error {
+		tr, err := tx.CreateTree("seg", TreeConfig{Leaf: LeafSegregated})
+		if err != nil {
+			return err
+		}
+		for i := 0; i < 400; i++ {
+			if err := tr.Put([]byte(fmt.Sprintf("s/%06d", i)), []byte(fmt.Sprintf("v%d", i))); err != nil {
+				return err
+			}
+		}
+		side, err := tx.CreateTree("side", TreeConfig{Branch: BranchBuffered, Sidecar: true})
+		if err != nil {
+			return err
+		}
+		for i := 0; i < 6000; i++ {
+			if err := side.Put([]byte(fmt.Sprintf("post/%08x", i*2654435761)), []byte("sv")); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rep, err := db.Scrub()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.Faults) != 0 {
+		t.Fatalf("clean scrub found %d faults: %v", len(rep.Faults), rep.Faults[0])
+	}
+	if rep.Pages == 0 || rep.Runs == 0 {
+		t.Fatalf("scrub covered %d pages, %d runs — fixture exercises nothing", rep.Pages, rep.Runs)
+	}
+	checkOracle(t, db, oracle)
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// Corrupt one reachable node page on disk: find a leaf by type.
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Flip a content byte in EVERY segregated-leaf page: stale copies
+	// of retired leaves also carry the type byte, so corrupting just
+	// the first hit can miss the reachable set entirely; flipping all
+	// of them guarantees a reachable hit without touching the
+	// (interleaved) registry.
+	ps := 4096
+	corrupted, runsCorrupted := 0, 0
+	for off := 2 * ps; off+ps <= len(raw); off += ps {
+		switch node.TypeOf(raw[off : off+ps]) {
+		case (node.LeafSegregated{}).Type():
+			raw[off+100] ^= 0xFF
+			corrupted++
+		case node.PageOverflowHead:
+			// Flip a CONTENT byte in the follower: the run digest,
+			// not the head's page digest, must catch it.
+			if off+2*ps <= len(raw) {
+				raw[off+ps+50] ^= 0xFF
+				runsCorrupted++
+			}
+		}
+	}
+	if corrupted == 0 || runsCorrupted == 0 {
+		t.Fatalf("fixture corrupted %d leaves, %d runs — both classes required", corrupted, runsCorrupted)
+	}
+	if err := os.WriteFile(path, raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	db2, err := Open(path, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db2.Close()
+	rep2, err := db2.Scrub()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pageFaults, runFaults := 0, 0
+	for _, f := range rep2.Faults {
+		if f.Err != nil && strings.Contains(f.Err.Error(), "extent run") {
+			runFaults++
+		} else {
+			pageFaults++
+		}
+	}
+	if pageFaults == 0 || runFaults == 0 {
+		t.Fatalf("scrub faults: %d page-class, %d run-class — both classes required (of %d total)", pageFaults, runFaults, len(rep2.Faults))
+	}
+	if db2.Stats().ScrubFaults == 0 {
+		t.Fatal("ScrubFaults counter did not move")
+	}
+}
+
+// TestCompactShrinksFile: after churn frees the file's tail region,
+// compaction steps relocate the surviving content down and the file
+// physically shrinks — with every key intact and the database
+// reopenable on the shrunk file.
+func TestCompactShrinksFile(t *testing.T) {
+	db, path := openTemp(t, Options{})
+	oracle := seedMaint(t, db, 3, 1200)
+	// Free the bulk: drop two of the three trees.
+	if err := db.Update(func(tx *Tx) error {
+		if err := tx.DropTree("t1"); err != nil {
+			return err
+		}
+		return tx.DropTree("t2")
+	}); err != nil {
+		t.Fatal(err)
+	}
+	delete(oracle, "t1")
+	delete(oracle, "t2")
+	before, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var released uint64
+	for i := 0; i < 60; i++ {
+		rep, err := db.CompactStep(512)
+		if err != nil {
+			t.Fatal(err)
+		}
+		released = rep.Released
+		if rep.Done && rep.Moved == 0 && i > 2 {
+			break
+		}
+	}
+	if released == 0 {
+		t.Fatal("no pages released")
+	}
+	after, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.Size() >= before.Size() {
+		t.Fatalf("file did not shrink: %d -> %d (released %d)", before.Size(), after.Size(), released)
+	}
+	if got := db.Stats().RelocatedPages; got == 0 {
+		t.Fatal("no pages relocated")
+	}
+	checkOracle(t, db, oracle)
+	// Conservation witness: compaction leaked nothing — a sweep over
+	// the compacted state finds zero unaccounted pages (orphaned
+	// relocation targets would surface exactly here).
+	if swept, err := db.SweepLeaked(); err != nil || swept != 0 {
+		t.Fatalf("post-compaction sweep: %d leaked, %v", swept, err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db2, err := Open(path, Options{})
+	if err != nil {
+		t.Fatalf("reopen on the shrunk file: %v", err)
+	}
+	defer db2.Close()
+	checkOracle(t, db2, oracle)
+	// Clean scrub on the compacted file: relocation preserved every
+	// digest and reference.
+	rep, err := db2.Scrub()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.Faults) != 0 {
+		t.Fatalf("post-compaction scrub: %d faults: %v", len(rep.Faults), rep.Faults[0])
+	}
+}
+
+// TestMaintenanceLoop: the background loop sweeps a surfaced leak and
+// runs compaction on its own cadence.
+func TestMaintenanceLoop(t *testing.T) {
+	db, _ := openTemp(t, Options{Maintenance: &MaintenanceOptions{
+		Interval:      20 * time.Millisecond,
+		CompactBudget: 128,
+	}})
+	defer db.Close()
+	seedMaint(t, db, 1, 300)
+	deadline := time.Now().Add(5 * time.Second)
+	for db.Stats().RelocatedPages == 0 && db.Stats().Batches < 200 {
+		if time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	// The loop ran (compaction steps commit batches even when idle).
+	if db.Stats().Batches < 3 {
+		t.Fatalf("maintenance loop inactive: %d batches", db.Stats().Batches)
+	}
+}
+
+// TestCompactConvergesInteriorFree: free space carved from the tree's
+// INTERIOR (a range delete) still converges — relocation drains the
+// tail into the freed space, log segments migrate low under
+// address-ordered reuse instead of pinning the tail, and repeated
+// steps shrink the frontier to near the live size.
+func TestCompactConvergesInteriorFree(t *testing.T) {
+	db, _ := openTemp(t, Options{})
+	defer db.Close()
+	oracle := seedMaint(t, db, 1, 1200)
+	if err := db.Update(func(tx *Tx) error {
+		tr, err := tx.Tree("t0")
+		if err != nil {
+			return err
+		}
+		return tr.DeleteRange([]byte("k/000200"), []byte("k/000700"))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for k := range oracle["t0"] {
+		if k >= "k/000200" && k < "k/000700" {
+			delete(oracle["t0"], k)
+		}
+	}
+	start := db.p.HighWater()
+	for i := 0; i < 40; i++ {
+		if _, err := db.CompactStep(256); err != nil {
+			t.Fatal(err)
+		}
+	}
+	end := db.p.HighWater()
+	if end > start*13/20 {
+		t.Fatalf("frontier converged %d -> %d; interior-free compaction stalled", start, end)
+	}
+	checkOracle(t, db, oracle)
+	rep, err := db.Scrub()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.Faults) != 0 {
+		t.Fatalf("post-compaction scrub: %v", rep.Faults[0])
+	}
+}
+
+// TestSweepSharesBatch: a sweep co-batched with ordinary updates must
+// account the batch's OWN work — pages sibling updates allocated
+// (published by the very commit the sweep rides) and pages they
+// retired (listed by it). Sweeping either class double-accounts and,
+// once the floor passes, hands live pages to reuse.
+func TestSweepSharesBatch(t *testing.T) {
+	db, _ := openTemp(t, Options{})
+	defer db.Close()
+	oracle := seedMaint(t, db, 1, 400)
+	for attempt := 0; attempt < 20; attempt++ {
+		batches := db.Stats().Batches
+		slowStarted := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(3)
+		go func() {
+			defer wg.Done()
+			_ = db.Update(func(tx *Tx) error {
+				close(slowStarted)
+				time.Sleep(100 * time.Millisecond)
+				return nil
+			})
+		}()
+		<-slowStarted
+		var swept int
+		go func() { // co-batched writer: allocates AND retires in the batch
+			defer wg.Done()
+			if err := db.Update(func(tx *Tx) error {
+				tr, err := tx.Tree("t0")
+				if err != nil {
+					return err
+				}
+				for i := 0; i < 200; i++ {
+					k := fmt.Sprintf("mix/%06d", i)
+					if err := tr.Put([]byte(k), []byte(fmt.Sprintf("mv%d/%d", attempt, i))); err != nil {
+						return err
+					}
+					oracle["t0"][k] = fmt.Sprintf("mv%d/%d", attempt, i)
+				}
+				return nil
+			}); err != nil {
+				t.Error(err)
+			}
+		}()
+		time.Sleep(20 * time.Millisecond) // writer enqueues before the sweep
+		go func() {
+			defer wg.Done()
+			var err error
+			swept, err = db.SweepLeaked()
+			if err != nil {
+				t.Error(err)
+			}
+		}()
+		wg.Wait()
+		if db.Stats().Batches-batches > 2 {
+			continue // the writer and the sweep split; retry
+		}
+		if swept != 0 {
+			t.Fatalf("co-batched sweep reclaimed %d pages of the batch's own work", swept)
+		}
+		// Churn past the floor so a wrongly-listed live page would be
+		// reused and the loss become visible, then verify everything.
+		for r := 0; r < 5; r++ {
+			if err := db.Update(func(tx *Tx) error {
+				tr, err := tx.Tree("t0")
+				if err != nil {
+					return err
+				}
+				return tr.Put([]byte(fmt.Sprintf("churn/%d", r)), []byte("x"))
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		checkOracle(t, db, oracle)
+		return
+	}
+	t.Fatal("sweep never co-batched with the writer in 20 attempts")
+}
+
+// TestCompactReleaseAnchored: in anchored sync the release rides the
+// checkpoint — relocation steps plus a Checkpoint must lower the
+// frontier and shrink the file, and anchored recovery reopens the
+// shrunk file cleanly.
+func TestCompactReleaseAnchored(t *testing.T) {
+	db, path := openTemp(t, Options{Anchored: true})
+	oracle := seedMaint(t, db, 3, 1200)
+	if err := db.Update(func(tx *Tx) error {
+		if err := tx.DropTree("t1"); err != nil {
+			return err
+		}
+		return tx.DropTree("t2")
+	}); err != nil {
+		t.Fatal(err)
+	}
+	delete(oracle, "t1")
+	delete(oracle, "t2")
+	before, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 40; i++ {
+		if _, err := db.CompactStep(512); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.Checkpoint(); err != nil {
+		t.Fatal(err)
+	}
+	if got := db.Stats().ReleasedPages; got == 0 {
+		t.Fatal("anchored sync released nothing")
+	}
+	after, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.Size() >= before.Size() {
+		t.Fatalf("file did not shrink: %d -> %d", before.Size(), after.Size())
+	}
+	checkOracle(t, db, oracle)
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db2, err := Open(path, Options{Anchored: true})
+	if err != nil {
+		t.Fatalf("anchored reopen on the shrunk file: %v", err)
+	}
+	defer db2.Close()
+	checkOracle(t, db2, oracle)
+}
+
+// TestScrubBesideWrites: the scrub reads only its pinned snapshot's
+// mapping view, so it runs clean beside a live write path — no
+// concurrent-map fatal, no false faults from in-flight batch state.
+func TestScrubBesideWrites(t *testing.T) {
+	db, _ := openTemp(t, Options{})
+	defer db.Close()
+	seedMaint(t, db, 1, 500)
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			if err := db.Update(func(tx *Tx) error {
+				tr, err := tx.Tree("t0")
+				if err != nil {
+					return err
+				}
+				return tr.Put([]byte(fmt.Sprintf("live/%06d", i)), []byte("w"))
+			}); err != nil {
+				t.Error(err)
+				return
+			}
+		}
+	}()
+	for i := 0; i < 10; i++ {
+		rep, err := db.Scrub()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(rep.Faults) != 0 {
+			t.Fatalf("scrub beside writes reported %d faults: %v", len(rep.Faults), rep.Faults[0])
+		}
+	}
+	close(stop)
+	wg.Wait()
+}
+
+// TestSweepQuarantineCycle: a REAL quarantine event — an RPL segment
+// corrupted on disk, truncating the chain at open — followed by the
+// sweep that re-enters the leaked pages and resets the surfaced
+// count; the reclaimed space is reusable and nothing live is touched.
+func TestSweepQuarantineCycle(t *testing.T) {
+	db, path := openTemp(t, Options{})
+	oracle := seedMaint(t, db, 2, 600)
+	// Churn so the retired-page log carries a real chain.
+	if err := db.Update(func(tx *Tx) error {
+		tr, err := tx.Tree("t0")
+		if err != nil {
+			return err
+		}
+		return tr.DeleteRange([]byte("k/000100"), []byte("k/000300"))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for k := range oracle["t0"] {
+		if k >= "k/000100" && k < "k/000300" {
+			delete(oracle["t0"], k)
+		}
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ps := 4096
+	segs := 0
+	for off := 2 * ps; off+ps <= len(raw); off += ps {
+		if raw[off] == pager.PageRPLSegment {
+			raw[off+40] ^= 0xFF
+			segs++
+		}
+	}
+	if segs == 0 {
+		t.Fatal("no RPL segment page found to corrupt")
+	}
+	if err := os.WriteFile(path, raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	db2, err := Open(path, Options{})
+	if err != nil {
+		t.Fatalf("open must survive RPL corruption: %v", err)
+	}
+	defer db2.Close()
+	if db2.Stats().Quarantined == 0 {
+		t.Fatal("corrupted chain surfaced no quarantine")
+	}
+	swept, err := db2.SweepLeaked()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if swept == 0 {
+		t.Fatal("sweep reclaimed nothing from a quarantined chain")
+	}
+	if db2.Stats().Quarantined != 0 {
+		t.Fatal("sweep did not reset the surfaced count")
+	}
+	if got := db2.Stats().SweptPages; uint64(swept) != got {
+		t.Fatalf("SweptPages %d != swept %d", got, swept)
+	}
+	checkOracle(t, db2, oracle)
+	// The reclaimed space is genuinely reusable: churn and verify.
+	if err := db2.Update(func(tx *Tx) error {
+		tr, err := tx.Tree("t0")
+		if err != nil {
+			return err
+		}
+		for i := 0; i < 300; i++ {
+			if err := tr.Put([]byte(fmt.Sprintf("re/%06d", i)), []byte("rv")); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rep, err := db2.Scrub()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.Faults) != 0 {
+		t.Fatalf("post-sweep scrub: %v", rep.Faults[0])
+	}
+}

@@ -1,6 +1,0 @@
-# proto-file: proto/stipulator/v1/records.proto
-# proto-message: stipulator.v1.Gap
-
-requirement_id: "REQ-maint-compact"
-reason: "Design-stage declaration: the maintenance mechanism lands in the same chunk; behavior witnesses bind as the operations land."
-lands { covered: "REQ-maint-compact" }
