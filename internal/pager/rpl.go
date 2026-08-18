@@ -609,3 +609,28 @@ func coalesce(ids []node.PageID, seq uint64) []rplEntry {
 	}
 	return append(out, rplEntry{seq: seq, first: first, count: count})
 }
+
+// walkListed visits every chain entry at or after the cursor
+// (fromSeg, fromEnt) — the one place the "listed at or after the
+// cursor" rule is spelled out. sumListed walks from the durable
+// cursor (headSkip); RPLReach from the batch overlay.
+func (p *Pager) walkListed(fromSeg, fromEnt int, f func(rplEntry)) {
+	for si := fromSeg; si < len(p.rpl); si++ {
+		start := 0
+		if si == fromSeg {
+			start = fromEnt
+		}
+		for _, e := range p.rpl[si].entries[start:] {
+			f(e)
+		}
+	}
+}
+
+// sumListed sums the chain's unconsumed listed pages from the DURABLE
+// cursor — the log-backed reclaim backlog at a published state.
+// Called only at publish points on the write path.
+func (p *Pager) sumListed() uint64 {
+	var n uint64
+	p.walkListed(0, p.headSkip, func(e rplEntry) { n += uint64(e.count) })
+	return n
+}

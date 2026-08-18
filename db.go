@@ -96,6 +96,10 @@ type dbStats struct {
 	// reusedPages mirrors the pager's counter: written by the committer
 	// after each batch (the pager itself is single-goroutine state).
 	reusedPages atomic.Uint64
+	// applying is the size of the batch the committer currently holds
+	// (collected off the queue, not yet published) — the in-flight
+	// half of the write backlog.
+	applying atomic.Uint64
 }
 
 // Stats is a snapshot of the engine's counters. ApplyNanos and
@@ -118,6 +122,16 @@ type Stats struct {
 	OpenPins        uint64 // live pins: public Snapshots plus in-flight Views
 	PinnedStates    uint64 // distinct committed states those pins hold
 	OldestPinnedSeq uint64 // oldest pinned commit seq; 0 = nothing pinned
+
+	// Write-pressure signals (instantaneous). WriteBacklog counts
+	// updates the engine holds but has not published — queued plus
+	// the batch being applied. ReclaimBacklogPages counts the
+	// retired-page log's listed pages awaiting reuse or release at
+	// the last published state; it grows when churn outruns
+	// reclamation. (What a consumer keys on them is the consumer's
+	// contract to state.)
+	WriteBacklog        uint64 // updates queued or in the applying batch
+	ReclaimBacklogPages uint64 // log-listed pages awaiting reuse or release
 
 	// Maintenance counters (this open).
 	SweptPages     uint64 // leaked pages a sweep re-entered into reclamation
@@ -319,19 +333,21 @@ func (db *DB) Checkpoint() error {
 func (db *DB) Stats() Stats {
 	pins, states, oldest := db.p.PinStats()
 	return Stats{
-		OpenPins:        pins,
-		PinnedStates:    states,
-		OldestPinnedSeq: oldest,
-		Commits:         db.stats.commits.Load(),
-		Batches:         db.stats.batches.Load(),
-		ParallelBatches: db.stats.parallelBatches.Load(),
-		Updates:         db.stats.updates.Load(),
-		UpdateErrors:    db.stats.updateErrors.Load(),
-		ApplyNanos:      db.stats.applyNanos.Load(),
-		SyncNanos:       db.stats.syncNanos.Load(),
-		RetiredPages:    db.stats.retiredPages.Load(),
-		ReusedPages:     db.stats.reusedPages.Load(),
-		Quarantined:     db.p.Quarantined(),
+		OpenPins:            pins,
+		WriteBacklog:        uint64(len(db.writeq)) + db.stats.applying.Load(),
+		ReclaimBacklogPages: db.p.ListedPages(),
+		PinnedStates:        states,
+		OldestPinnedSeq:     oldest,
+		Commits:             db.stats.commits.Load(),
+		Batches:             db.stats.batches.Load(),
+		ParallelBatches:     db.stats.parallelBatches.Load(),
+		Updates:             db.stats.updates.Load(),
+		UpdateErrors:        db.stats.updateErrors.Load(),
+		ApplyNanos:          db.stats.applyNanos.Load(),
+		SyncNanos:           db.stats.syncNanos.Load(),
+		RetiredPages:        db.stats.retiredPages.Load(),
+		ReusedPages:         db.stats.reusedPages.Load(),
+		Quarantined:         db.p.Quarantined(),
 
 		SweptPages:     db.stats.sweptPages.Load(),
 		ScrubbedPages:  db.stats.scrubbedPages.Load(),
@@ -368,10 +384,16 @@ func (db *DB) committer() {
 			return
 		case u = <-db.writeq:
 		}
+		// applying counts each update the moment it leaves the
+		// channel, so the queued-plus-applying sum never dips while
+		// the engine holds work — cleared only after the batch
+		// publishes.
+		db.stats.applying.Add(1)
 		batch := []*update{u}
 		for len(batch) < cap(db.writeq) {
 			select {
 			case u2 := <-db.writeq:
+				db.stats.applying.Add(1)
 				batch = append(batch, u2)
 			default:
 				goto collected
@@ -379,6 +401,7 @@ func (db *DB) committer() {
 		}
 	collected:
 		db.runBatch(batch)
+		db.stats.applying.Store(0)
 	}
 }
 

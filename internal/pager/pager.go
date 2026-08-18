@@ -170,6 +170,12 @@ type Pager struct {
 	pendingShrink   int64         // 0 = none; owed once a publish promoted it
 	pendingReleased uint64        // pages the owed release freed
 	releasedPages   atomic.Uint64 // read off the write path
+	// listedPages mirrors the durable chain's unconsumed page count
+	// for off-write-path readers (the health surface): recomputed
+	// from the single source (the chain) at every publish and at
+	// open — a published snapshot, never incrementally maintained,
+	// so it cannot drift.
+	listedPages atomic.Uint64
 	// anchorMeta is the anchor state's full meta — the recovery
 	// target's roots, retained for the sweep's acquirable-state walk
 	// (the anchor seq alone cannot name the state's registry root).
@@ -289,6 +295,7 @@ func Open(path string, opt Options) (*Pager, error) {
 	p.anchorMeta = p.meta
 	// The retired-page log loads through the mapping, so only now.
 	p.loadRPL()
+	p.listedPages.Store(p.sumListed())
 	return p, nil
 }
 
@@ -1076,6 +1083,12 @@ func (p *Pager) maintWindow(n int) (run bool, total int) {
 	return run, total
 }
 
+// ListedPages reports the durable reclaim backlog: pages listed in
+// the retired-page log awaiting reuse or release. One of the health
+// surface's two write-pressure classes (the other is the write-queue
+// backlog, reported at the engine tier).
+func (p *Pager) ListedPages() uint64 { return p.listedPages.Load() }
+
 // ReleaseOwed reports release state awaiting a slot-writing moment —
 // an owed shrink, or staged state an in-flight commit would promote.
 func (p *Pager) ReleaseOwed() bool {
@@ -1114,15 +1127,9 @@ func (p *Pager) RPLReach(page func(node.PageID), listed func(first node.PageID, 
 	for _, seg := range p.rpl {
 		page(seg.id)
 	}
-	for si := p.cursorSeg; si < len(p.rpl); si++ {
-		start := 0
-		if si == p.cursorSeg {
-			start = p.cursorEnt
-		}
-		for _, e := range p.rpl[si].entries[start:] {
-			listed(e.first, int(e.count))
-		}
-	}
+	p.walkListed(p.cursorSeg, p.cursorEnt, func(e rplEntry) {
+		listed(e.first, int(e.count))
+	})
 	for _, r := range p.freePool {
 		listed(r.first, r.n)
 	}
@@ -1182,6 +1189,7 @@ func (p *Pager) finishPublish() {
 			p.runVerified.set(h)
 		}
 	}
+	p.listedPages.Store(p.sumListed())
 	p.recycle()
 }
 

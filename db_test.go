@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -2585,5 +2586,100 @@ func TestOpenWithMapHints(t *testing.T) {
 		return nil
 	}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// TestWriteBacklogCountsApplying: the write-pressure signal counts
+// the batch the committer currently holds, not only the channel — a
+// backlog that dropped to zero the moment updates were collected
+// would under-report exactly at saturation.
+func TestWriteBacklogCountsApplying(t *testing.T) {
+	db, _ := openTemp(t, Options{})
+	defer db.Close()
+	saw := uint64(0)
+	if err := db.Update(func(tx *Tx) error {
+		saw = db.Stats().WriteBacklog
+		tr, err := tx.CreateTree("t", TreeConfig{})
+		if err != nil {
+			return err
+		}
+		return tr.Put([]byte("k"), []byte("v"))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if saw == 0 {
+		t.Fatal("an applying update was invisible to WriteBacklog")
+	}
+	// The clear after publish: an idle engine must not report a
+	// phantom backlog from the last batch. The committer clears
+	// applying after Update returns, so poll bounded.
+	for i := 0; i < 100000 && db.Stats().WriteBacklog != 0; i++ {
+		runtime.Gosched()
+	}
+	if got := db.Stats().WriteBacklog; got != 0 {
+		t.Fatalf("idle engine reports WriteBacklog %d", got)
+	}
+}
+
+// TestWriteBacklogCountsCollectedBatch: the collect loop's own
+// accounting — a batch of N collected in one round must be visible as
+// N for the whole apply, not as 1 (the first receive) with the rest
+// silently in hand. Deterministic: a pinned first update lets N more
+// queue, so the next collect necessarily takes all N in one batch;
+// the closures run inside that batch and sample the signal.
+func TestWriteBacklogCountsCollectedBatch(t *testing.T) {
+	db, _ := openTemp(t, Options{})
+	defer db.Close()
+	if err := db.Update(func(tx *Tx) error {
+		_, err := tx.CreateTree("t", TreeConfig{})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	const n = 4
+	gate := make(chan struct{})
+	pinned := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_ = db.Update(func(tx *Tx) error {
+			close(pinned)
+			<-gate
+			return nil
+		})
+	}()
+	<-pinned
+	var maxSeen atomic.Uint64
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			_ = db.Update(func(tx *Tx) error {
+				b := db.Stats().WriteBacklog
+				for {
+					cur := maxSeen.Load()
+					if b <= cur || maxSeen.CompareAndSwap(cur, b) {
+						break
+					}
+				}
+				tr, err := tx.Tree("t")
+				if err != nil {
+					return err
+				}
+				return tr.Put([]byte{byte(i)}, []byte("v"))
+			})
+		}(i)
+	}
+	for i := 0; i < 1000000 && len(db.writeq) < n; i++ {
+		runtime.Gosched()
+	}
+	if len(db.writeq) < n {
+		t.Fatal("updates never queued behind the pinned batch")
+	}
+	close(gate)
+	wg.Wait()
+	if maxSeen.Load() < 2 {
+		t.Fatalf("collected batch invisible: max WriteBacklog seen %d", maxSeen.Load())
 	}
 }

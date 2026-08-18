@@ -195,6 +195,11 @@ func TestConservationAccounting(t *testing.T) {
 		// The audit: [metaPages, HighWater) partitions into live,
 		// RPL-listed, and segment pages.
 		listed, segs := rplListed(t, p)
+		// The health surface's backlog mirror equals the walked chain:
+		// recomputed-at-publish, so equality here is the no-drift proof.
+		if got, want := p.ListedPages(), uint64(len(listed)); got != want {
+			t.Fatalf("round %d: ListedPages %d, walked chain lists %d", round, got, want)
+		}
 		for id := node.PageID(metaPages); id < node.PageID(p.meta.HighWater); id++ {
 			inLive, inListed, inSeg := live[id], listed[id], segs[id]
 			n := 0
@@ -1171,5 +1176,152 @@ func TestPrefetchHintRuns(t *testing.T) {
 	}
 	if len(off.prefetched) != 0 {
 		t.Fatalf("zero-value hints advised: %v", off.prefetched)
+	}
+}
+
+// TestListedPagesSurface: the reclaim-backlog mirror across its three
+// stated limbs. (a) Reopen: a database whose log carries a real
+// backlog reports it BEFORE any commit — the recovery-time
+// admission-control read. (b) A published state with a PARTIALLY
+// consumed head segment (headSkip > 0) sums correctly — the
+// large-log regime the signal exists for; the test asserts the
+// regime is actually reached so the coverage cannot silently lapse.
+func TestListedPagesSurface(t *testing.T) {
+	v := newMemVFS()
+	p, err := Open("", Options{PageSize: 4096, MaxSize: 1 << 24, vfs: v})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Enough separate entries to span MULTIPLE segments (~203 entries
+	// per 4KiB segment): the partial-consumption limb below needs the
+	// head to not be the open tail, whose replacement carries entries
+	// and resets the skip.
+	// Non-adjacent pages so the runs cannot coalesce: every other
+	// allocated page is retired.
+	var seeds []node.PageID
+	for i := 0; i < 480; i++ {
+		id := retireCommit(t, p)
+		if i%2 == 0 {
+			seeds = append(seeds, id)
+		}
+	}
+	retireCommit(t, p, seeds...)
+	if len(p.rpl) < 2 {
+		t.Fatalf("fixture: %d segments, want multi-segment chain", len(p.rpl))
+	}
+	if p.ListedPages() == 0 {
+		t.Fatal("fixture: no backlog listed")
+	}
+	wantListed, _ := rplListed(t, p)
+	if got := p.ListedPages(); got != uint64(len(wantListed)) {
+		t.Fatalf("ListedPages %d, walked chain lists %d", got, len(wantListed))
+	}
+	// (a) reopen: the backlog survives and reports before any commit.
+	if err := p.Close(); err != nil {
+		t.Fatal(err)
+	}
+	rp, err := Open("", Options{PageSize: 4096, MaxSize: 1 << 24, vfs: v.reboot()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rp.Close()
+	reListed, _ := rplListed(t, rp)
+	if len(reListed) == 0 {
+		t.Fatal("fixture: reopened chain empty")
+	}
+	if got := rp.ListedPages(); got != uint64(len(reListed)) {
+		t.Fatalf("reopened ListedPages %d, walked chain lists %d", got, len(reListed))
+	}
+	// (b) partial head consumption at a published state: pull a few
+	// entries (small allocations) and commit; drive until the durable
+	// skip is nonzero, then re-check the sum.
+	sawSkip := false
+	for i := 0; i < 20 && !sawSkip; i++ {
+		id, buf := rp.AllocRun(1)
+		buf[0] = 0x01
+		rp.Retire(id - 1)
+		if err := rp.Commit(id); err != nil {
+			t.Fatal(err)
+		}
+		rp.Snapshot()
+		if rp.headSkip > 0 {
+			sawSkip = true
+			l, _ := rplListed(t, rp)
+			if got := rp.ListedPages(); got != uint64(len(l)) {
+				t.Fatalf("headSkip=%d: ListedPages %d, walked chain lists %d", rp.headSkip, got, len(l))
+			}
+		}
+	}
+	if !sawSkip {
+		t.Fatal("fixture never reached a published headSkip > 0 — the partial-head limb is unexercised")
+	}
+}
+
+// TestRPLReachBatchCursor: the sweep's accounting walk from the BATCH
+// cursor, with a whole head segment consumed mid-batch (cursorSeg >
+// 0) — the regime where the walk's cursor origin differs from the
+// durable one. The listed set must equal the chain walked from the
+// batch cursor plus the pool.
+func TestRPLReachBatchCursor(t *testing.T) {
+	v := newMemVFS()
+	p, err := Open("", Options{PageSize: 4096, MaxSize: 1 << 24, vfs: v})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	var seeds []node.PageID
+	for i := 0; i < 480; i++ {
+		id := retireCommit(t, p)
+		if i%2 == 0 {
+			seeds = append(seeds, id)
+		}
+	}
+	retireCommit(t, p, seeds...)
+	if len(p.rpl) < 2 {
+		t.Fatalf("fixture: %d segments", len(p.rpl))
+	}
+	headEntries := len(p.rpl[0].entries) - p.headSkip
+	// Consume past the whole head segment inside one batch.
+	for i := 0; i < headEntries+3; i++ {
+		id, buf := p.AllocRun(1)
+		buf[0] = 0x01
+		_ = id
+	}
+	if p.cursorSeg == 0 {
+		t.Fatalf("fixture: batch cursor still in the head segment (ent %d of %d)", p.cursorEnt, len(p.rpl[0].entries))
+	}
+	got := map[node.PageID]int{}
+	p.RPLReach(func(node.PageID) {}, func(first node.PageID, count int) {
+		for i := 0; i < count; i++ {
+			got[first+node.PageID(i)]++
+		}
+	})
+	want := map[node.PageID]int{}
+	for si := p.cursorSeg; si < len(p.rpl); si++ {
+		start := 0
+		if si == p.cursorSeg {
+			start = p.cursorEnt
+		}
+		for _, e := range p.rpl[si].entries[start:] {
+			for i := uint32(0); i < e.count; i++ {
+				want[e.first+node.PageID(i)]++
+			}
+		}
+	}
+	for _, r := range p.freePool {
+		for i := 0; i < r.n; i++ {
+			want[r.first+node.PageID(i)]++
+		}
+	}
+	if len(got) != len(want) {
+		t.Fatalf("RPLReach listed %d pages, walk says %d", len(got), len(want))
+	}
+	for id, n := range want {
+		if got[id] != n {
+			t.Fatalf("page %d: RPLReach %d, walk %d", id, got[id], n)
+		}
+	}
+	if err := p.Commit(node.PageID(2)); err != nil { // publish to keep accounting whole
+		t.Fatal(err)
 	}
 }
