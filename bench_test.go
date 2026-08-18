@@ -363,6 +363,38 @@ func BenchmarkMaintenance(b *testing.B) {
 		b.ReportMetric(float64(db.stats.maintSkips.Load())/float64(b.N), "skips/op")
 		b.ReportMetric(float64(db.stats.maintTailFree.Load())/float64(b.N), "tailfree/op")
 	})
+	b.Run("drop", func(b *testing.B) {
+		// The drop walk: enumerate-and-retire over a whole subtree.
+		// Tree creation is untimed; only DropTree is measured.
+		db := seed(b)
+		defer db.Close()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			b.StopTimer()
+			if err := db.Update(func(tx *Tx) error {
+				tr, err := tx.CreateTree("d", TreeConfig{})
+				if err != nil {
+					return err
+				}
+				for j := 0; j < 2000; j++ {
+					v := fmt.Sprintf("value-%d", j)
+					if j%17 == 0 {
+						v += string(make([]byte, 2000))
+					}
+					if err := tr.Put([]byte(fmt.Sprintf("d/%08d", j)), []byte(v)); err != nil {
+						return err
+					}
+				}
+				return nil
+			}); err != nil {
+				b.Fatal(err)
+			}
+			b.StartTimer()
+			if err := db.Update(func(tx *Tx) error { return tx.DropTree("d") }); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
 }
 
 // BenchmarkViewParallel hammers concurrent Views — one pin per read,

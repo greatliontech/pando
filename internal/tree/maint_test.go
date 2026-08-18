@@ -1,6 +1,7 @@
 package tree
 
 import (
+	"errors"
 	"fmt"
 	"math/rand/v2"
 	"testing"
@@ -19,7 +20,7 @@ func maintShape(t *testing.T, cfg node.Config, lc layoutCase, n int) (*Tree, *me
 	rng := rand.New(rand.NewPCG(0xA1B7, 5))
 	for i := 0; i < n; i++ {
 		var k, v string
-		switch i % 4 {
+		switch i % 5 {
 		case 0:
 			k = fmt.Sprintf("plain/%06d", i)
 			v = fmt.Sprintf("v%d", i)
@@ -32,6 +33,13 @@ func maintShape(t *testing.T, cfg node.Config, lc layoutCase, n int) (*Tree, *me
 		case 3:
 			k = fmt.Sprintf("mix/%08x", rng.Uint32())
 			v = fmt.Sprintf("m%d", i)
+		case 4:
+			// A long SHARED prefix diverging late: suffix truncation
+			// cannot shorten these separators below the prefix, so
+			// branches carry extent-backed separator keys — the branch
+			// remap path's only trigger.
+			k = "deep/" + string(bytesOf(100, 0x5A)) + fmt.Sprintf("/%06d", i)
+			v = fmt.Sprintf("d%d", i)
 		}
 		if err := tr.Put([]byte(k), []byte(v)); err != nil {
 			t.Fatal(err)
@@ -117,6 +125,9 @@ func TestRelocateContent(t *testing.T) {
 				cfg.Sidecar = true
 			}
 			tr, m, oracle := maintShape(t, cfg, lc, 3000)
+			if sepExtentCount(t, tr) == 0 {
+				t.Fatal("fixture: no extent-backed separators — the branch remap path is unexercised")
+			}
 			before := reachable(t, tr)
 			var maxID node.PageID
 			for id := range before {
@@ -278,5 +289,33 @@ func TestRelocatePartialSteps(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestVisitDepthGuard: a corrupt tree whose branch points back into
+// itself must surface ErrCorrupt through every walk — never hang or
+// overflow the stack. (No legal tree reaches maxDepth; the guard
+// exists exactly for cycles a corrupt pointer creates.)
+func TestVisitDepthGuard(t *testing.T) {
+	lc := layoutCases()[0]
+	cfg := node.Config{PageSize: 4096, GroupTarget: 16, InlineT: 64}
+	tr, m, _ := maintShape(t, cfg, lc, 200)
+	// Find a branch and repoint its first child at the ROOT: the walk
+	// now cycles root -> ... -> branch -> root.
+	root := tr.Root()
+	b := m.Page(root)
+	if node.TypeOf(b) == tr.leaf.Type() {
+		t.Fatal("fixture: root is a leaf — grow the tree")
+	}
+	tr.branch.SetChild(&tr.cfg, b, -1, root)
+	if err := tr.Reach(func(node.PageID) {}, func(node.PageID, int) {}); err == nil {
+		t.Fatal("Reach walked a cyclic tree without error")
+	} else if !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("Reach cycle error = %v, want ErrCorrupt", err)
+	}
+	if err := tr.Drop(); err == nil {
+		t.Fatal("Drop walked a cyclic tree without error")
+	} else if !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("Drop cycle error = %v, want ErrCorrupt", err)
 	}
 }

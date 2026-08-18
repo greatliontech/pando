@@ -8,10 +8,10 @@ import (
 
 // Maintenance walks: the reachable set (the sweep's mark phase and
 // the scrub's itinerary) and budget-bounded relocation off the file
-// tail (compaction). Both are plain structural walks — the same
-// traversal the drop path uses, kept separate because these must not
-// mutate (Reach) or must mutate copy-on-write with placement bounds
-// (Relocate).
+// tail (compaction). Reach rides the shared visit enumeration
+// (visit.go) read-only; the relocation walk keeps its own frame
+// discipline here — it alone mutates, shadowing copy-on-write under
+// placement bounds — and consumes only nodeRefs.
 
 // Reach visits every page reachable from the tree's root: node pages
 // through page, extent runs (key and value) through run as (head,
@@ -21,54 +21,16 @@ func (t *Tree) Reach(page func(node.PageID), run func(head node.PageID, pages in
 	if t.root == 0 {
 		return nil
 	}
-	return t.reach(t.root, 0, page, run)
-}
-
-// extRunPages is an extent run's page count: head plus followers.
-func extRunPages(pageSize int, contentLen uint64) int {
-	return node.ExtentRunPages(pageSize, contentLen)
-}
-
-func (t *Tree) reach(id node.PageID, depth int, page func(node.PageID), run func(node.PageID, int)) error {
-	if depth > maxDepth {
-		return fmt.Errorf("%w: reach walk exceeded depth %d", ErrCorrupt, maxDepth)
-	}
-	b, isLeaf, err := t.nodePage(id)
-	if err != nil {
-		return err
-	}
-	page(id)
-	if isLeaf {
-		t.kb = t.kb[:0]
-		t.leaf.DecodeAll(&t.cfg, b, &t.kb, func(k, v []byte, ke *node.KeyExtentRef, ve *node.ExtentRef) {
-			if ke != nil {
-				run(ke.Page, extRunPages(t.cfg.PageSize, uint64(ke.Len)-uint64(t.inlineT)))
-			}
-			if ve != nil {
-				run(ve.Page, extRunPages(t.cfg.PageSize, ve.Len))
-			}
-		})
-		return nil
-	}
-	if t.bb != nil {
-		if sid, has := t.bb.Sidecar(&t.cfg, b); has {
-			page(sid)
-		}
-	}
-	kids := []node.PageID{t.branch.Ptr0(&t.cfg, b)}
-	t.kb = t.kb[:0]
-	t.branch.DecodeAll(&t.cfg, b, &t.kb, func(s node.Sep) {
-		if s.KeyExt != nil {
-			run(s.KeyExt.Page, extRunPages(t.cfg.PageSize, uint64(s.KeyExt.Len)-uint64(t.inlineT)))
-		}
-		kids = append(kids, s.Ptr)
+	return t.visit(t.root, 0, &visitFuncs{
+		node:    page,
+		sidecar: page,
+		keyExt: func(ke *node.KeyExtentRef) {
+			run(ke.Page, node.ExtentRunPages(t.cfg.PageSize, uint64(ke.Len)-uint64(t.inlineT)))
+		},
+		valExt: func(ve node.ExtentRef) {
+			run(ve.Page, node.ExtentRunPages(t.cfg.PageSize, ve.Len))
+		},
 	})
-	for _, kid := range kids {
-		if err := t.reach(kid, depth+1, page, run); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 // errMaintSpace is the internal stop signal for exhausted below-bound
@@ -189,7 +151,7 @@ func (rw *reloWalk) node(id node.PageID, depth int) (node.PageID, bool, error) {
 		rw.moved++
 	}
 	if isLeaf {
-		if err := rw.remapLeafExtents(shadowSelf, func() []byte { return wbuf }); err != nil {
+		if err := rw.remapExtents(true, shadowSelf, func() []byte { return wbuf }); err != nil {
 			return nid, nid != id, err
 		}
 		return nid, nid != id, nil
@@ -220,14 +182,13 @@ func (rw *reloWalk) node(id node.PageID, depth int) (node.PageID, bool, error) {
 		}
 	}
 	// Separator key extents above the bound.
-	if err := rw.remapBranchExtents(shadowSelf, func() []byte { return wbuf }); err != nil {
+	if err := rw.remapExtents(false, shadowSelf, func() []byte { return wbuf }); err != nil {
 		return nid, nid != id, err
 	}
 	// Children: recurse, repointing on change.
-	kids := []node.PageID{t.branch.Ptr0(&t.cfg, wbuf)}
-	t.kb = t.kb[:0]
-	t.branch.DecodeAll(&t.cfg, wbuf, &t.kb, func(s node.Sep) {
-		kids = append(kids, s.Ptr)
+	var kids []node.PageID
+	t.nodeRefs(wbuf, false, nil, nil, func(kid node.PageID) {
+		kids = append(kids, kid)
 	})
 	for i, kid := range kids {
 		if rw.stopped {
@@ -269,10 +230,10 @@ func (t *Tree) bset(buf []byte, i int, id node.PageID) {
 	t.branch.SetChild(&t.cfg, buf, i-1, id)
 }
 
-// remapLeafExtents relocates a leaf's above-bound extent runs and
-// rewrites the refs in place. The content read happens before the old
-// run retires.
-func (rw *reloWalk) remapLeafExtents(shadow func() error, cur func() []byte) error {
+// remapExtents relocates a node page's above-bound extent runs (leaf
+// entry key/value extents, or separator key extents) and rewrites the
+// refs in place. The content read happens before the old run retires.
+func (rw *reloWalk) remapExtents(isLeaf bool, shadow func() error, cur func() []byte) error {
 	t := rw.t
 	// Collect the refs first: the remap pass must not allocate while
 	// walking page bytes (writeExtent may recycle buffers).
@@ -286,22 +247,17 @@ func (rw *reloWalk) remapLeafExtents(shadow func() error, cur func() []byte) err
 		// Any overlap with [bound, ...) relocates the whole run — a
 		// straddling run's followers sit above the bound even when
 		// its head does not.
-		if page+node.PageID(extRunPages(t.cfg.PageSize, content)) > rw.bound {
+		if page+node.PageID(node.ExtentRunPages(t.cfg.PageSize, content)) > rw.bound {
 			if _, ok := seen[page]; !ok {
 				seen[page] = struct{}{}
 				items = append(items, item{page, content})
 			}
 		}
 	}
-	t.kb = t.kb[:0]
-	t.leaf.DecodeAll(&t.cfg, cur(), &t.kb, func(k, v []byte, ke *node.KeyExtentRef, ve *node.ExtentRef) {
-		if ke != nil {
-			collect(ke.Page, uint64(ke.Len)-uint64(t.inlineT))
-		}
-		if ve != nil {
-			collect(ve.Page, ve.Len)
-		}
-	})
+	t.nodeRefs(cur(), isLeaf,
+		func(ke *node.KeyExtentRef) { collect(ke.Page, uint64(ke.Len)-uint64(t.inlineT)) },
+		func(ve node.ExtentRef) { collect(ve.Page, ve.Len) },
+		nil)
 	if len(items) == 0 {
 		return nil
 	}
@@ -320,56 +276,15 @@ func (rw *reloWalk) remapLeafExtents(shadow func() error, cur func() []byte) err
 	if err != nil || len(remap) == 0 {
 		return err
 	}
-	t.leaf.RemapExtents(&t.cfg, cur(), func(id node.PageID) (node.PageID, bool) {
+	lookup := func(id node.PageID) (node.PageID, bool) {
 		nid, ok := remap[id]
 		return nid, ok
-	})
-	return nil
-}
-
-// remapBranchExtents is the separator twin of remapLeafExtents.
-func (rw *reloWalk) remapBranchExtents(shadow func() error, cur func() []byte) error {
-	t := rw.t
-	type item struct {
-		page    node.PageID
-		content uint64
 	}
-	var items []item
-	seen := map[node.PageID]struct{}{}
-	t.kb = t.kb[:0]
-	t.branch.DecodeAll(&t.cfg, cur(), &t.kb, func(s node.Sep) {
-		if s.KeyExt == nil {
-			return
-		}
-		content := uint64(s.KeyExt.Len) - uint64(t.inlineT)
-		if s.KeyExt.Page+node.PageID(extRunPages(t.cfg.PageSize, content)) <= rw.bound {
-			return
-		}
-		if _, ok := seen[s.KeyExt.Page]; !ok {
-			seen[s.KeyExt.Page] = struct{}{}
-			items = append(items, item{s.KeyExt.Page, content})
-		}
-	})
-	if len(items) == 0 {
-		return nil
+	if isLeaf {
+		t.leaf.RemapExtents(&t.cfg, cur(), lookup)
+	} else {
+		t.branch.RemapSepExtents(&t.cfg, cur(), lookup)
 	}
-	// Shadow before copying — same orphan/dangling argument as the
-	// leaf twin.
-	if err := shadow(); err != nil {
-		return err
-	}
-	remap, err := rw.copyRuns(func(f func(node.PageID, uint64)) {
-		for _, it := range items {
-			f(it.page, it.content)
-		}
-	})
-	if err != nil || len(remap) == 0 {
-		return err
-	}
-	t.branch.RemapSepExtents(&t.cfg, cur(), func(id node.PageID) (node.PageID, bool) {
-		nid, ok := remap[id]
-		return nid, ok
-	})
 	return nil
 }
 
@@ -385,7 +300,7 @@ func (rw *reloWalk) copyRuns(each func(func(page node.PageID, content uint64))) 
 		if failed != nil || rw.stopped {
 			return
 		}
-		n := extRunPages(t.cfg.PageSize, content)
+		n := node.ExtentRunPages(t.cfg.PageSize, content)
 		if !rw.spend(n) {
 			return
 		}

@@ -7,12 +7,13 @@ import (
 )
 
 // Drop retires every page reachable from the tree's root — interior
-// pages, leaf pages, key extents, and value extents — by structural
-// walk, leaving the tree empty. Time is proportional to the page count
-// plus extent references, never per-key work: leaves are decoded only
-// for their extent references, branches only for their children and
-// separator extents. A failure mid-walk poisons the tree: the retire
-// set is half-recorded and only the batch rollback makes it whole.
+// pages, leaf pages, key extents, value extents, and sidecar pages of
+// buffered branches — by structural walk, leaving the tree empty.
+// Time is proportional to the page count plus extent references,
+// never per-key work: leaves are decoded only for their extent
+// references, branches only for their children and separator extents.
+// A failure mid-walk poisons the tree: the retire set is half-recorded
+// and only the batch rollback makes it whole.
 func (t *Tree) Drop() error {
 	if err := t.gate(); err != nil {
 		return err
@@ -35,48 +36,16 @@ func (t *Tree) Drop() error {
 	return nil
 }
 
-// dropSubtree retires the subtree under id, extents included.
+// dropSubtree retires the subtree under id, extents included — the
+// whole-tree Drop and the range delete's fully-covered subtrees both
+// land here. depth continues the caller's walk depth. The sidecar page
+// dies with its branch: its messages are addressed into the subtree
+// being dropped.
 func (t *Tree) dropSubtree(id node.PageID, depth int) error {
-	if depth > maxDepth {
-		return fmt.Errorf("%w: drop walk exceeded depth %d", ErrCorrupt, maxDepth)
-	}
-	b, isLeaf, err := t.nodePage(id)
-	if err != nil {
-		return err
-	}
-	if isLeaf {
-		t.kb = t.kb[:0]
-		t.leaf.DecodeAll(&t.cfg, b, &t.kb, func(k, v []byte, ke *node.KeyExtentRef, ve *node.ExtentRef) {
-			if ke != nil {
-				t.retireKeyExtent(ke)
-			}
-			if ve != nil {
-				t.retireExtent(*ve)
-			}
-		})
-		t.w.Retire(id)
-		return nil
-	}
-	if t.bb != nil {
-		if sid, has := t.bb.Sidecar(&t.cfg, b); has {
-			// The sidecar page dies with its branch: its messages are
-			// addressed into the subtree being dropped.
-			t.w.Retire(sid)
-		}
-	}
-	kids := []node.PageID{t.branch.Ptr0(&t.cfg, b)}
-	t.kb = t.kb[:0]
-	t.branch.DecodeAll(&t.cfg, b, &t.kb, func(s node.Sep) {
-		if s.KeyExt != nil {
-			t.retireKeyExtent(s.KeyExt)
-		}
-		kids = append(kids, s.Ptr)
+	return t.visit(id, depth, &visitFuncs{
+		keyExt:  t.retireKeyExtent,
+		valExt:  t.retireExtent,
+		sidecar: func(sid node.PageID) { t.w.Retire(sid) },
+		leave:   func(id node.PageID) { t.w.Retire(id) },
 	})
-	for _, kid := range kids {
-		if err := t.dropSubtree(kid, depth+1); err != nil {
-			return err
-		}
-	}
-	t.w.Retire(id)
-	return nil
 }

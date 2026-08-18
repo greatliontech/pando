@@ -4,11 +4,6 @@ Deferred follow-ups. Each carries a `Lands:` trigger saying when it should
 be pulled in; a bare number names a chunk of the active plan
 (docs/plans/engine-build.md).
 
-- **[maintenance-walk-unification](maintenance-walk-unification.md)** —
-  three parallel structural walks (the drop path, the sweep/scrub
-  Reach, the relocation walk) enumerate pages, extents, and sidecars
-  independently; one visitor primitive could serve all three. *Lands:
-  14.*
 - **[consumer-contracts](consumer-contracts.md)** — condensed digests of
   what both consumers require of the engine API: protodb's MVCC-layer
   needs (inverted-HLC version suffix, range-tombstone support, GC/lease

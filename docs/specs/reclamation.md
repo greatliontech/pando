@@ -161,9 +161,10 @@ defect surfaced, never a torn read.
 
 **REQ-reclaim-drop-tree** (behavior): Dropping a tree MUST, in one
 commit, remove its registry entry and retire every page reachable from
-its root — interior pages, leaf pages, key extents, and value extents —
-by structural walk, in time proportional to the page count plus entry
-headers, never by per-key deletion.
+its root — interior pages, leaf pages, key extents, value extents, and
+sidecar pages of buffered branches — by structural walk, in time
+proportional to the page count plus entry headers, never by per-key
+deletion.
 
 **REQ-reclaim-range-delete** (behavior): Deleting a key range MUST
 remove every stored key in the half-open range and retire everything

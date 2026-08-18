@@ -275,48 +275,14 @@ func reachablePages(t *testing.T, tr *Tree) int { return len(reachableSet(t, tr)
 
 func reachableSet(t *testing.T, tr *Tree) map[node.PageID]bool {
 	t.Helper()
+	// One audit-side walk serves every helper: reachable (drop_test)
+	// is the canonical copy, deliberately independent of the
+	// production visit — a shared enumerator would let a production
+	// gap hide in its own oracle.
 	set := map[node.PageID]bool{}
-	if tr.root == 0 {
-		return set
-	}
-	extent := func(head node.PageID, n uint64) {
-		for i := 0; i <= extFollowers(tr.cfg.PageSize, n); i++ {
-			set[head+node.PageID(i)] = true
-		}
-	}
-	var rec func(id node.PageID)
-	rec = func(id node.PageID) {
+	for id := range reachable(t, tr) {
 		set[id] = true
-		b := tr.r.Page(id)
-		if b == nil {
-			t.Fatalf("unreadable page %d", id)
-		}
-		var kb []byte
-		switch node.TypeOf(b) {
-		case tr.leaf.Type():
-			tr.leaf.DecodeAll(&tr.cfg, b, &kb, func(k, v []byte, ke *node.KeyExtentRef, ve *node.ExtentRef) {
-				if ke != nil {
-					extent(ke.Page, uint64(ke.Len)-uint64(tr.inlineT))
-				}
-				if ve != nil {
-					extent(ve.Page, ve.Len)
-				}
-			})
-		default:
-			var kids []node.PageID
-			kids = append(kids, tr.branch.Ptr0(&tr.cfg, b))
-			tr.branch.DecodeAll(&tr.cfg, b, &kb, func(s node.Sep) {
-				kids = append(kids, s.Ptr)
-				if s.KeyExt != nil {
-					extent(s.KeyExt.Page, uint64(s.KeyExt.Len)-uint64(tr.inlineT))
-				}
-			})
-			for _, k := range kids {
-				rec(k)
-			}
-		}
 	}
-	rec(tr.root)
 	return set
 }
 

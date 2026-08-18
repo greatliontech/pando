@@ -13,6 +13,26 @@ import (
 // Drop must retire.
 func reachable(t *testing.T, tr *Tree) map[node.PageID]int {
 	t.Helper()
+	got, _ := auditWalk(t, tr)
+	return got
+}
+
+// sepExtentCount counts extent-backed separator keys — the fixture
+// vacuity check for the branch remap path.
+func sepExtentCount(t *testing.T, tr *Tree) int {
+	t.Helper()
+	_, seps := auditWalk(t, tr)
+	return seps
+}
+
+// auditWalk is the canonical audit-side enumeration: TypeOf-dispatch
+// over raw pages, deliberately independent of the production visit —
+// a shared enumerator would let a production gap hide in its own
+// oracle. Returns per-page visit counts and the extent-backed
+// separator tally.
+func auditWalk(t *testing.T, tr *Tree) (map[node.PageID]int, int) {
+	t.Helper()
+	seps := 0
 	got := map[node.PageID]int{}
 	var addExtent func(head node.PageID, contentLen uint64)
 	addExtent = func(head node.PageID, contentLen uint64) {
@@ -51,6 +71,7 @@ func reachable(t *testing.T, tr *Tree) map[node.PageID]int {
 			kids := []node.PageID{tr.branch.Ptr0(&tr.cfg, b)}
 			tr.branch.DecodeAll(&tr.cfg, b, &kb, func(s node.Sep) {
 				if s.KeyExt != nil {
+					seps++
 					addExtent(s.KeyExt.Page, uint64(s.KeyExt.Len)-uint64(tr.inlineT))
 				}
 				kids = append(kids, s.Ptr)
@@ -65,7 +86,7 @@ func reachable(t *testing.T, tr *Tree) map[node.PageID]int {
 	if tr.root != 0 {
 		rec(tr.root, 0)
 	}
-	return got
+	return got, seps
 }
 
 // TestDropConservation: Drop retires exactly the reachable set — every
