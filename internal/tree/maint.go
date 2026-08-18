@@ -56,6 +56,12 @@ func (t *Tree) Relocate(bound node.PageID, budget int, canAlloc func(n, extra in
 		// report their true state so no completed shadow is dropped.
 		t.root = nid
 		t.dirty = true
+		// Relocation is a mutation like any other for open cursors:
+		// the cache-soundness rule "every mutating path bumps gen"
+		// must hold literally. Defensive today — relocation runs on
+		// tx-scoped trees no cursor outlives — so nothing enforces
+		// this line; it exists to keep the rule unconditional.
+		t.gen++
 	}
 	if err == errMaintSpace {
 		err = nil // clean early stop: everything moved so far is intact

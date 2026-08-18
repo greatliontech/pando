@@ -365,32 +365,53 @@ func BenchmarkMaintenance(b *testing.B) {
 	})
 	b.Run("drop", func(b *testing.B) {
 		// The drop walk: enumerate-and-retire over a whole subtree.
-		// Tree creation is untimed; only DropTree is measured.
+		// Fixture trees build in BULK batches outside the timer: with
+		// per-iteration setup the untimed work dominates the process
+		// ~200:1, so profiles see no drop samples at all and each
+		// timed section starts in setup's heap/cache shadow. (Rule of
+		// thumb this file follows: per-iteration StopTimer setup is
+		// acceptable only when the timed section dominates it, as in
+		// BenchmarkBulkLoad; otherwise amortize in bulk.)
 		db := seed(b)
 		defer db.Close()
-		b.ResetTimer()
-		for i := 0; i < b.N; i++ {
-			b.StopTimer()
-			if err := db.Update(func(tx *Tx) error {
-				tr, err := tx.CreateTree("d", TreeConfig{})
-				if err != nil {
-					return err
-				}
-				for j := 0; j < 2000; j++ {
-					v := fmt.Sprintf("value-%d", j)
-					if j%17 == 0 {
-						v += string(make([]byte, 2000))
-					}
-					if err := tr.Put([]byte(fmt.Sprintf("d/%08d", j)), []byte(v)); err != nil {
+		const pool = 16
+		build := func() error {
+			return db.Update(func(tx *Tx) error {
+				for p := 0; p < pool; p++ {
+					tr, err := tx.CreateTree(fmt.Sprintf("d%d", p), TreeConfig{})
+					if err != nil {
 						return err
+					}
+					for j := 0; j < 2000; j++ {
+						v := fmt.Sprintf("value-%d", j)
+						if j%17 == 0 {
+							v += string(make([]byte, 2000))
+						}
+						if err := tr.Put([]byte(fmt.Sprintf("d/%08d", j)), []byte(v)); err != nil {
+							return err
+						}
 					}
 				}
 				return nil
-			}); err != nil {
-				b.Fatal(err)
+			})
+		}
+		if err := build(); err != nil {
+			b.Fatal(err)
+		}
+		b.ResetTimer()
+		next := 0
+		for i := 0; i < b.N; i++ {
+			if next == pool {
+				b.StopTimer()
+				if err := build(); err != nil {
+					b.Fatal(err)
+				}
+				next = 0
+				b.StartTimer()
 			}
-			b.StartTimer()
-			if err := db.Update(func(tx *Tx) error { return tx.DropTree("d") }); err != nil {
+			name := fmt.Sprintf("d%d", next)
+			next++
+			if err := db.Update(func(tx *Tx) error { return tx.DropTree(name) }); err != nil {
 				b.Fatal(err)
 			}
 		}

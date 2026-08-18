@@ -388,3 +388,35 @@ func segbDeleteSepBody(c *Config, page []byte, key []byte, tc TailCompare) bool 
 	}
 	return true
 }
+
+// SepCount is the separator count (children = SepCount + 1).
+func (BranchSegregated) SepCount(c *Config, page []byte) int { return pageCount(page) }
+
+// SepAt returns separator i without decoding its neighbours: the key
+// materializes into kb when the page carries a shared prefix (the
+// stored cell is the suffix), otherwise borrows the page; overflow
+// separators surface resident bytes plus the reference — DecodeAll's
+// contract for the same index.
+func (l BranchSegregated) SepAt(c *Config, page []byte, i int, kb *[]byte) Sep {
+	ce := c.contentEnd()
+	n := pageCount(page)
+	p := pagePrefix(page)
+	hb := segbHeapBase(c, n)
+	off, ovf := segbSlot(c, page, i)
+	end, _ := segbSlot(c, page, i+1)
+	span := page[hb+off : hb+end]
+	s := Sep{Ptr: PageID(le.Uint64(page[ce-p-8*(n-i):]))}
+	if ovf {
+		ke := getKeyExt(span[len(span)-keyExtSize:])
+		s.KeyExt = &ke
+		span = span[:len(span)-keyExtSize]
+	}
+	if p > 0 {
+		*kb = append((*kb)[:0], page[ce-p:ce]...)
+		*kb = append(*kb, span...)
+		s.Key = *kb
+	} else {
+		s.Key = span
+	}
+	return s
+}

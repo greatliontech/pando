@@ -166,3 +166,8 @@ func (v *osVFS) Populate(region []byte) error {
 func (v *osVFS) Cold(region []byte) error {
 	return syscall.Madvise(region, madvCold)
 }
+
+// Prefetch advises an imminent read of the region (MADV_WILLNEED).
+func (v *osVFS) Prefetch(region []byte) error {
+	return syscall.Madvise(region, syscall.MADV_WILLNEED)
+}

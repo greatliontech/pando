@@ -33,6 +33,9 @@ type Snap struct {
 	highWater node.PageID
 	meta      file.Meta
 	checksums bool
+	// prefetch, when non-nil, advises an imminent read of a
+	// multi-page run region (Options.Hints.Prefetch).
+	prefetch func([]byte)
 
 	// refs counts live pins across pinStripes cache-line-padded
 	// stripes: one pin per read (the DNS shape) makes a single
@@ -101,6 +104,7 @@ func (p *Pager) Snapshot() *Snap {
 		checksums: p.checksums,
 		pv:        &p.pageVerified,
 		rv:        &p.runVerified,
+		prefetch:  p.prefetchFunc(),
 	}
 	p.drainSnapsLocked()
 	p.snaps = append(p.snaps, s)
@@ -185,6 +189,13 @@ func (s *Snap) Run(first node.PageID, n int) []byte {
 	end := off + int64(n)*int64(s.pageSize)
 	if end > s.fileSize || end > s.live.Load() {
 		return nil
+	}
+	// Floor at prefetchMinPages: the measured win is cold random
+	// LARGE runs; small multi-page runs (short overflow values, key
+	// tails) and warm sequential scans are unmeasured territory where
+	// the per-read syscall could only cost.
+	if s.prefetch != nil && n >= prefetchMinPages {
+		s.prefetch(s.m[off:end])
 	}
 	return s.m[off:end]
 }

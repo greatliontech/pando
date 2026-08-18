@@ -991,8 +991,9 @@ func TestMaintCanAllocBoundAware(t *testing.T) {
 // mapping would attempt to fault far past EOF).
 type hintRecorder struct {
 	vfs
-	populated []int64
-	colded    []int64
+	populated  []int64
+	colded     []int64
+	prefetched []int64
 }
 
 func (h *hintRecorder) Populate(region []byte) error {
@@ -1001,6 +1002,10 @@ func (h *hintRecorder) Populate(region []byte) error {
 }
 func (h *hintRecorder) Cold(region []byte) error {
 	h.colded = append(h.colded, int64(len(region)))
+	return nil
+}
+func (h *hintRecorder) Prefetch(region []byte) error {
+	h.prefetched = append(h.prefetched, int64(len(region)))
 	return nil
 }
 
@@ -1099,5 +1104,72 @@ func TestOpenRejectsMaxSizeBelowFrontier(t *testing.T) {
 	// One byte short: refused cleanly.
 	if _, err := Open("", Options{PageSize: 4096, MaxSize: exact - 1, vfs: v.reboot()}); err == nil {
 		t.Fatal("Open accepted a MaxSize below the recovered frontier")
+	}
+}
+
+// TestPrefetchHintRuns: with the Prefetch hint on, a run at or above
+// the advising floor advises exactly its region; runs below the floor
+// (small values, key tails) never pay the syscall, and the zero-value
+// hint set advises nothing.
+func TestPrefetchHintRuns(t *testing.T) {
+	if !vfsHintsEnabled {
+		t.Skip("hints compiled out in this build")
+	}
+	v := newMemVFS()
+	p, err := Open("", Options{PageSize: 4096, MaxSize: 1 << 24, vfs: v})
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, _ := p.AllocRun(prefetchMinPages)
+	small, _ := p.AllocRun(prefetchMinPages - 1)
+	single, _ := p.AllocRun(1)
+	if err := p.Commit(single); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Close(); err != nil {
+		t.Fatal(err)
+	}
+	rec := &hintRecorder{vfs: v.reboot()}
+	rp, err := Open("", Options{PageSize: 4096, MaxSize: 1 << 24, vfs: rec,
+		Hints: MapHints{Prefetch: true}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := rp.Snapshot()
+	if b := s.Run(first, prefetchMinPages); b == nil {
+		t.Fatal("run read failed")
+	}
+	want := int64(prefetchMinPages) * 4096
+	if len(rec.prefetched) != 1 || rec.prefetched[0] != want {
+		t.Fatalf("prefetch calls %v, want one of %d", rec.prefetched, want)
+	}
+	if b := s.Run(small, prefetchMinPages-1); b == nil {
+		t.Fatal("below-floor run read failed")
+	}
+	if b := s.Page(single); b == nil {
+		t.Fatal("page read failed")
+	}
+	if b := s.Run(single, 1); b == nil {
+		t.Fatal("single run read failed")
+	}
+	if len(rec.prefetched) != 1 {
+		t.Fatalf("below-floor or single-page run advised: %v", rec.prefetched)
+	}
+	// Opt-in is load-bearing: the zero-value hint set advises nothing
+	// even when the vfs has the capability.
+	if err := rp.Close(); err != nil {
+		t.Fatal(err)
+	}
+	off := &hintRecorder{vfs: v.reboot()}
+	op, err := Open("", Options{PageSize: 4096, MaxSize: 1 << 24, vfs: off})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer op.Close()
+	if b := op.Snapshot().Run(first, prefetchMinPages); b == nil {
+		t.Fatal("run read failed")
+	}
+	if len(off.prefetched) != 0 {
+		t.Fatalf("zero-value hints advised: %v", off.prefetched)
 	}
 }

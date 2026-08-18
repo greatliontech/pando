@@ -59,6 +59,8 @@ func branchName(b branch) string {
 	switch b.(type) {
 	case BranchPlain:
 		return "plain"
+	case BranchBuffered:
+		return "segbuf"
 	case BranchSegregated:
 		return "segb"
 	}

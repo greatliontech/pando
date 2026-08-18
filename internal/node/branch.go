@@ -49,6 +49,8 @@ type branch interface {
 	Descend(c *Config, page []byte, key []byte, tc TailCompare) PageID
 	DescendIdx(c *Config, page []byte, key []byte, tc TailCompare) (int, PageID)
 	Ptr0(c *Config, page []byte) PageID
+	SepCount(c *Config, page []byte) int
+	SepAt(c *Config, page []byte, i int, kb *[]byte) Sep
 	SetChild(c *Config, page []byte, idx int, child PageID)
 	DecodeAll(c *Config, page []byte, kb *[]byte, sink func(s Sep))
 	InsertSep(c *Config, page []byte, s Sep, tc TailCompare) bool

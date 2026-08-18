@@ -48,11 +48,20 @@ const (
 	// scans merge the buffers transparently. Burst-local workloads
 	// measured net-negative under buffering — prefer BranchSegregated
 	// there; an unbuffered tree pays nothing for this option existing.
+	// Reads pay the merge over the buffers: seeks and reverse steps
+	// measured moderately more expensive than the plain tree even
+	// with the cursor's lazy descent — buffering earns its keep on
+	// write-heavy keyspaces whose read path tolerates that premium.
 	BranchBuffered
 )
 
 // TreeConfig is a tree's per-creation configuration; the zero value is
-// a plain byte-ordered tree with derived defaults.
+// a plain byte-ordered tree with derived defaults. It is also the
+// engine's default recommendation: measured cheapest for the
+// version-suffixed MVCC profile (apply and newest-first reads), and
+// the design default for read-dominated DNS serving, whose burst-local
+// writes measured net-negative under buffering — the buffered variants
+// are per-keyspace opt-ins.
 type TreeConfig struct {
 	// SuffixWidth declares a fixed-width trailing version suffix; byte
 	// order over the whole key is version order. 0 = no suffix.

@@ -25,17 +25,6 @@ type cursorLevel struct {
 	idx      int
 }
 
-// cEnt is one decoded leaf entry: the key span in the cursor's key
-// buffer (full key — extent tails materialized at decode) and the value
-// as either a borrowed inline slice or an extent reference resolved at
-// Value.
-type cEnt struct {
-	ko, kl int
-	val    []byte
-	ve     node.ExtentRef
-	hasVE  bool
-}
-
 // Cursor iterates a tree in key order. Positioning decodes one leaf at
 // a time; full keys — extent tails included — materialize at exactly
 // one point, and a materialization failure invalidates the cursor with
@@ -47,10 +36,12 @@ type Cursor struct {
 	gen   uint64
 	stack []cursorLevel
 
-	// The leaf window: one decoded restart group of the current leaf.
-	// A whole-leaf decode priced single seeks at the full page; the
-	// group is the natural window, and the choke point moves with it —
-	// full keys still materialize at exactly one place, per group.
+	// The leaf window: decoded restart groups of the current leaf,
+	// materialized through the shared decodeLeafGroups choke point
+	// (leaf_window.go). A whole-leaf decode priced single seeks at the
+	// full page; the group is the natural window. Fields stay owned by
+	// the cursor: embedding a shared window struct measured +7% on the
+	// seek floor through layout effects alone.
 	leafID   node.PageID
 	leafPage []byte
 	grp      int // first group of the decoded window
@@ -58,7 +49,7 @@ type Cursor struct {
 	nGrps    int
 	fwdRun   int // consecutive forward window-advances (widens the window)
 
-	ents   []cEnt
+	ents   []wEnt
 	kbuf   []byte
 	idx    int
 	valid  bool
@@ -87,7 +78,7 @@ func (c *Cursor) syncMC(ok bool) bool {
 	}
 	c.kbuf = m.key
 	c.ents = c.ents[:0]
-	e := cEnt{ko: 0, kl: len(m.key), val: m.val}
+	e := wEnt{ko: 0, kl: len(m.key), val: m.val}
 	if m.ve != nil {
 		e.ve, e.hasVE = *m.ve, true
 	}
@@ -182,7 +173,12 @@ func (c *Cursor) enterLeaf(id node.PageID) bool {
 // choke point where full keys assemble. A failed extent read poisons
 // the whole positioning — no partial entry ever presents as valid.
 // Out-of-range groups leave the window empty (the settle loops walk
-// on); n clamps to the leaf's end.
+// on); n clamps to the leaf's end. The merge cursor's decodeLeafGroup
+// is this body's SINGLE-GROUP twin over its own fields — a shared
+// extraction measured +3-7% on the seek floor (closure and
+// indirection costs), so the two stay separate with
+// TestLeafDecodePathsAgree pinning the shared body against drift
+// (the multi-group accumulation here is plain-only).
 func (c *Cursor) decodeGrpN(g, n int) bool {
 	c.ents = c.ents[:0]
 	c.kbuf = c.kbuf[:0]
@@ -195,7 +191,7 @@ func (c *Cursor) decodeGrpN(g, n int) bool {
 		if failed {
 			return
 		}
-		e := cEnt{ko: len(c.kbuf), kl: len(k)}
+		e := wEnt{ko: len(c.kbuf), kl: len(k)}
 		c.kbuf = append(c.kbuf, k...)
 		if ke != nil {
 			tail, err := c.t.keyTail(*ke)

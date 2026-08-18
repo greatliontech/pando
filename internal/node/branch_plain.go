@@ -282,3 +282,21 @@ func (l BranchPlain) DeleteSep(c *Config, page []byte, key []byte, tc TailCompar
 	}
 	return freed, true
 }
+
+// SepCount is the separator count (children = SepCount + 1).
+func (BranchPlain) SepCount(c *Config, page []byte) int { return pageCount(page) }
+
+// SepAt returns separator i without touching its neighbours: the key
+// view borrows the page (kb unused here — plain cells store full
+// resident bytes contiguously), overflow separators surface their
+// resident bytes plus the reference, exactly DecodeAll's contract for
+// the same index.
+func (l BranchPlain) SepAt(c *Config, page []byte, i int, kb *[]byte) Sep {
+	off, kl, ovf := plainRecord(c, page, i)
+	s := Sep{Key: page[off : off+kl], Ptr: plainPtrAt(c, page, i)}
+	if ovf {
+		ke := getKeyExt(page[off+kl:])
+		s.KeyExt = &ke
+	}
+	return s
+}

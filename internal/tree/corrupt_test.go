@@ -407,3 +407,151 @@ func TestOverflowExtentFailureSurfaces(t *testing.T) {
 		t.Fatal("tree not poisoned after an extent failure mid-write")
 	}
 }
+
+// TestOverflowDescendTieFailureSurfaces: the descend compare itself
+// (DescendIdx/SeekGroup through TailCompare) can tie through an
+// overflow separator's extent. A failed tail read parks the
+// conservative equal; the merge cursor must surface it — a silent
+// mis-route would land on a CLEAN plain separator and return a wrong
+// result without any error. The fixture mixes plain separators (short
+// keys) with overflow ones (a long-shared-prefix cluster), corrupts
+// only the overflow separators' extents, and probes with a tying key.
+func TestOverflowDescendTieFailureSurfaces(t *testing.T) {
+	cfg := node.Config{PageSize: 4096, GroupTarget: 16, InlineT: 64}
+	longPrefix := "L" + strings.Repeat("Q", 70)
+	mb := newMemPager(cfg.PageSize)
+	tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, 0, mb)
+	for i := 0; i < 1500; i++ {
+		if err := tr.Put([]byte(fmt.Sprintf("A%04d", i)), []byte("v")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := 0; i < 800; i++ {
+		if err := tr.Put([]byte(longPrefix+fmt.Sprintf("%04d", i)), []byte("v")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if treeDepth(t, tr) < 2 {
+		t.Fatal("harness: too shallow")
+	}
+	// Corrupt exactly ONE overflow separator's extent — the first at
+	// the root. The tie on it mis-routes PAST it, and everything on
+	// the mis-routed landing path (the neighbouring separators'
+	// boundaries, the leaf extents) stays clean: without the descend
+	// guard the wrong result returns with no error at all. Corrupting
+	// more would make every landing loud through sepLow and mask the
+	// guard under audit.
+	corrupted := false
+	var kb []byte
+	rb := tr.r.Page(tr.root)
+	tr.branch.DecodeAll(&tr.cfg, rb, &kb, func(s node.Sep) {
+		if s.KeyExt != nil && !corrupted {
+			mb.arenaAt(s.KeyExt.Page)[0] = 0x7f
+			corrupted = true
+		}
+	})
+	if !corrupted {
+		t.Fatal("harness: no overflow separator at the root to corrupt")
+	}
+	// Harness self-check: the probe's resident prefix must equal the
+	// corrupted separator's — otherwise the descend never ties and a
+	// "no error" failure below would read as a guard regression when
+	// it is fixture drift.
+	kb = kb[:0]
+	tied := false
+	tr.branch.DecodeAll(&tr.cfg, rb, &kb, func(s node.Sep) {
+		if s.KeyExt != nil && bytes.HasPrefix(s.Key, []byte(longPrefix[:64])) {
+			tied = true
+		}
+	})
+	if !tied {
+		t.Fatal("harness drift: no root separator shares the probe's resident prefix")
+	}
+	// A probe tying through the corrupted separators' resident prefix
+	// where the tie DECIDES the route: the bare prefix sorts below
+	// every long key (their strict prefix), so the true route is the
+	// leftmost long-cluster child — but a parked conservative equal
+	// routes to the LAST child, whose landing resolves without any
+	// further corrupt read (no sepLow at the right edge, clean leaf
+	// extents): silently wrong unless the descend guard surfaces it.
+	probe := []byte(longPrefix)
+	c := tr.Cursor()
+	c.SeekGE(probe)
+	if c.Err() == nil {
+		t.Fatal("SeekGE tying through a corrupt separator extent: no error")
+	}
+	// The backward arm surfaces loudly through fullSepLow regardless
+	// of the tc guards (see TestOverflowBackwardTieFailureSurfaces for
+	// the backward pin); asserted here only for the error contract.
+	c2 := tr.Cursor()
+	c2.SeekLT(probe)
+	if c2.Err() == nil {
+		t.Fatal("SeekLT tying through a corrupt separator extent: no error")
+	}
+}
+
+// TestOverflowBackwardTieFailureSurfaces: the backward path's descend
+// compares (predCandidate's DescendIdx, leafPred's SeekGroup) also tie
+// through overflow extents. The walk must surface an error, never a
+// silent wrong or missing predecessor. Probed evidence: removing BOTH
+// backward tc guards still passes this test — conservative ties only
+// overshoot (equal keeps restarts eligible), and every overshot
+// group's decode hits the corrupt restart entry loudly in the scan
+// sink — so the guards are early surfacing, not the only barrier;
+// this test pins the barrier itself.
+func TestOverflowBackwardTieFailureSurfaces(t *testing.T) {
+	cfg := node.Config{PageSize: 4096, GroupTarget: 4, InlineT: 64}
+	longPrefix := "L" + strings.Repeat("Q", 70)
+	mb := newMemPager(cfg.PageSize)
+	tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, 0, mb)
+	for i := 0; i < 400; i++ {
+		if err := tr.Put([]byte(longPrefix+fmt.Sprintf("%04d", i)), []byte("v")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Corrupt EVERY long key's extent in the leaves: any group decode
+	// or restart tie over them must then fail.
+	corrupted := 0
+	var walk func(id node.PageID)
+	var kb []byte
+	walk = func(id node.PageID) {
+		b := tr.r.Page(id)
+		if b == nil {
+			return
+		}
+		if node.TypeOf(b) == tr.leaf.Type() {
+			tr.leaf.DecodeAll(&tr.cfg, b, &kb, func(k, v []byte, ke *node.KeyExtentRef, ve *node.ExtentRef) {
+				if ke != nil {
+					mb.arenaAt(ke.Page)[0] = 0x7f
+					corrupted++
+				}
+			})
+			return
+		}
+		var kids []node.PageID
+		kids = append(kids, tr.branch.Ptr0(&tr.cfg, b))
+		kb = kb[:0]
+		tr.branch.DecodeAll(&tr.cfg, b, &kb, func(s node.Sep) {
+			kids = append(kids, s.Ptr)
+		})
+		for _, kid := range kids {
+			walk(kid)
+		}
+	}
+	walk(tr.root)
+	if corrupted < 2 {
+		t.Fatalf("harness: %d corrupt leaf key extents, want adjacent overflow restarts", corrupted)
+	}
+	c := tr.Cursor()
+	if c.SeekLT([]byte(longPrefix + "0200")) {
+		_ = c.Key()
+	}
+	if c.Err() == nil {
+		t.Fatal("SeekLT over corrupt overflow restarts: no error")
+	}
+	c2 := tr.Cursor()
+	c2.Last()
+	if c2.Err() == nil {
+		t.Fatal("Last over corrupt overflow restarts: no error")
+	}
+}

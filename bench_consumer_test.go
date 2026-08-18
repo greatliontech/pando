@@ -1,0 +1,573 @@
+package pando
+
+import (
+	"bytes"
+	"encoding/binary"
+	"fmt"
+	"math/rand/v2"
+	"os"
+	"sort"
+	"testing"
+)
+
+// Consumer-shaped corpora: the two real consumers' key/value shapes
+// and operation traces, composed over the public engine surface. The
+// corpus derivations are the conclusions of the consumer contracts —
+// mindns docs/storage-design.md (reversed-label keys, the query
+// resolution trace) and protodb docs/specs/engine-interface.md +
+// mvcc.md (version-suffixed keys, newest-first reads, the raft
+// apply-batch write shape; the suffix stores the inverted HLC so
+// plain byte order yields newest-first on a forward seek).
+
+// --- mindns corpus -----------------------------------------------------
+//
+// Key form (storage-design.md): reversed_labels | 0x00 | class(2) |
+// type(2) — labels TLD-first with 0xFF separators, numeric type codes.
+// Fixed seeds throughout and bounded probe sets (4096 query
+// descriptors over the corpus) make these warm-cache floors — the
+// numbers price the engine's steady serving path, not cold starts.
+
+var dnsTypeCode = map[string]uint16{
+	"A": 1, "NS": 2, "CNAME": 5, "SOA": 6, "MX": 15, "TXT": 16,
+	"AAAA": 28, "DNAME": 39, "RRSIG": 46,
+}
+
+// dnsRecTypes carries the per-host record mix with realistic value
+// sizes; query-selection weights match grove's harness (values are
+// written for every type per host — the weights shape the QUERY mix,
+// not the stored sizes).
+var dnsRecTypes = []struct {
+	rtype  string
+	size   int
+	weight int
+}{
+	{"A", 4, 40},
+	{"AAAA", 16, 25},
+	{"MX", 20, 5},
+	{"TXT", 200, 10},
+	{"CNAME", 30, 15},
+	{"RRSIG", 500, 5},
+}
+
+func dnsPickType(rng *rand.Rand) string {
+	total := 0
+	for _, r := range dnsRecTypes {
+		total += r.weight
+	}
+	n := rng.IntN(total)
+	for _, r := range dnsRecTypes {
+		if n < r.weight {
+			return r.rtype
+		}
+		n -= r.weight
+	}
+	return "A"
+}
+
+// dnsSubLabels are the name shapes as PARENT-FIRST label lists under
+// the zone (flat hosts through DKIM-deep), so ancestor derivation is
+// prefix truncation.
+var dnsSubLabels = [][]string{
+	{"host%07d"},
+	{"srv%07d"},
+	{"mail%07d"},
+	{"cdn", "web%07d"},
+	{"prod", "k8s", "node%07d"},
+	{"mail", "_domainkey", "_dmarc%07d"},
+}
+
+var dnsZoneLabels = []string{"com", "example"}
+
+// dnsNameKey encodes reversed labels: each label followed by 0xFF.
+func dnsNameKey(labels []string) []byte {
+	var b []byte
+	for _, l := range labels {
+		b = append(b, l...)
+		b = append(b, 0xff)
+	}
+	return b
+}
+
+// dnsRecordKey is name | 0x00 | class IN | type.
+func dnsRecordKey(name []byte, rtype string) []byte {
+	k := append([]byte(nil), name...)
+	k = append(k, 0, 0, 1)
+	code := dnsTypeCode[rtype]
+	return append(k, byte(code>>8), byte(code))
+}
+
+// dnsHostLabels is host i's parent-first label list under the zone.
+func dnsHostLabels(hostIdx int) []string {
+	tmpl := dnsSubLabels[hostIdx%len(dnsSubLabels)]
+	labels := make([]string, len(tmpl))
+	copy(labels, tmpl[:len(tmpl)-1])
+	labels[len(tmpl)-1] = fmt.Sprintf(tmpl[len(tmpl)-1], hostIdx)
+	return labels
+}
+
+// dnsZoneDB loads one zone of nHosts (apex SOA/NS plus every record
+// type per host) through the bulk loader — the AXFR-receive install
+// shape.
+func dnsZoneDB(b *testing.B, nHosts int) (*DB, string) {
+	b.Helper()
+	dir, err := os.MkdirTemp(".", "bench-dns-*")
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(func() { os.RemoveAll(dir) })
+	db, err := Open(dir+"/dns.pando", Options{})
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(func() { db.Close() })
+	const zone = "com.example."
+	if err := db.Update(func(tx *Tx) error {
+		tr, err := tx.CreateTree(zone, TreeConfig{})
+		if err != nil {
+			return err
+		}
+		type kv struct{ k, v []byte }
+		apex := dnsNameKey(dnsZoneLabels)
+		pairs := []kv{
+			{dnsRecordKey(apex, "SOA"), make([]byte, 60)},
+			{dnsRecordKey(apex, "NS"), make([]byte, 40)},
+		}
+		for h := 0; h < nHosts; h++ {
+			name := dnsNameKey(append(append([]string(nil), dnsZoneLabels...), dnsHostLabels(h)...))
+			for _, rt := range dnsRecTypes {
+				v := make([]byte, rt.size)
+				for i := range v {
+					v[i] = byte(h + i)
+				}
+				pairs = append(pairs, kv{dnsRecordKey(name, rt.rtype), v})
+			}
+		}
+		sort.Slice(pairs, func(i, j int) bool { return bytes.Compare(pairs[i].k, pairs[j].k) < 0 })
+		i := 0
+		return tr.Load(func() ([]byte, []byte, bool, error) {
+			if i >= len(pairs) {
+				return nil, nil, false, nil
+			}
+			p := pairs[i]
+			i++
+			return p.k, p.v, true, nil
+		})
+	}); err != nil {
+		b.Fatal(err)
+	}
+	return db, zone
+}
+
+// dnsQuery is one precomputed query descriptor: every key the
+// resolution trace touches, built outside the timed loop.
+type dnsQuery struct {
+	direct    []byte
+	existence []byte
+	ancestors [][]byte
+	wildcards [][]byte
+	miss      bool
+	dnssec    bool
+}
+
+func dnsBuildQueries(rng *rand.Rand, nHosts, n int) []dnsQuery {
+	qs := make([]dnsQuery, n)
+	for i := range qs {
+		hostIdx := rng.IntN(nHosts)
+		q := &qs[i]
+		q.miss = rng.IntN(10) == 0
+		q.dnssec = rng.IntN(10) < 3
+		if q.miss {
+			hostIdx = nHosts + rng.IntN(nHosts) // nonexistent host
+		}
+		labels := append(append([]string(nil), dnsZoneLabels...), dnsHostLabels(hostIdx)...)
+		name := dnsNameKey(labels)
+		q.direct = dnsRecordKey(name, dnsPickType(rng))
+		q.existence = append(append([]byte(nil), name...), 0)
+		// Ancestor walk: every ancestor of qname from the apex down
+		// (exclusive of qname itself), two checks each.
+		for l := len(dnsZoneLabels); l < len(labels); l++ {
+			anc := dnsNameKey(labels[:l])
+			q.ancestors = append(q.ancestors, dnsRecordKey(anc, "NS"), dnsRecordKey(anc, "DNAME"))
+		}
+		if q.miss {
+			// Wildcard walk on NXDOMAIN: *.parent, walking up to the apex.
+			for l := len(labels) - 1; l >= len(dnsZoneLabels); l-- {
+				wc := dnsNameKey(append(append([]string(nil), labels[:l]...), "*"))
+				q.wildcards = append(q.wildcards, dnsRecordKey(wc, "A"))
+			}
+		}
+	}
+	return qs
+}
+
+// BenchmarkDNS: the mindns operation set on its corpus.
+//   - query: the FULL resolution trace per op (storage-design.md
+//     §Query Resolution): the ancestor walk's delegation/DNAME checks
+//     per ancestor, the direct lookup, the miss path's existence check
+//     and wildcard walk, and the DNSSEC fraction's adjacent-name
+//     cursor steps — all inside one snapshot, the per-query pin shape.
+//   - get: the weighted point lookup alone (the cache-hit floor).
+//   - axfr: the full-zone forward scan (zone transfer serve).
+func BenchmarkDNS(b *testing.B) {
+	const nHosts = 20000
+	b.Run("query", func(b *testing.B) {
+		db, zone := dnsZoneDB(b, nHosts)
+		qs := dnsBuildQueries(rand.New(rand.NewPCG(7, 9)), nHosts, 4096)
+		b.ResetTimer()
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			q := &qs[i&4095]
+			if err := db.View(func(tx *Tx) error {
+				tr, err := tx.Tree(zone)
+				if err != nil {
+					return err
+				}
+				c := tr.Cursor()
+				for _, ak := range q.ancestors {
+					c.SeekGE(ak)
+				}
+				_, ok, err := tr.Get(q.direct)
+				if err != nil {
+					return err
+				}
+				if !ok {
+					c.SeekGE(q.existence)
+					for _, wk := range q.wildcards {
+						if _, _, err := tr.Get(wk); err != nil {
+							return err
+						}
+					}
+				}
+				if q.dnssec {
+					if c.SeekLT(q.existence) {
+						c.Next()
+					}
+				}
+				return nil
+			}); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("get", func(b *testing.B) {
+		db, zone := dnsZoneDB(b, nHosts)
+		rng := rand.New(rand.NewPCG(7, 9))
+		keys := make([][]byte, 4096)
+		for i := range keys {
+			hostIdx := rng.IntN(nHosts)
+			labels := append(append([]string(nil), dnsZoneLabels...), dnsHostLabels(hostIdx)...)
+			keys[i] = dnsRecordKey(dnsNameKey(labels), dnsPickType(rng))
+		}
+		b.ResetTimer()
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			if err := db.View(func(tx *Tx) error {
+				tr, err := tx.Tree(zone)
+				if err != nil {
+					return err
+				}
+				_, ok, err := tr.Get(keys[i&4095])
+				if !ok && err == nil {
+					return fmt.Errorf("corpus key missing")
+				}
+				return err
+			}); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("axfr", func(b *testing.B) {
+		db, zone := dnsZoneDB(b, nHosts)
+		b.ResetTimer()
+		var entries int
+		for i := 0; i < b.N; i++ {
+			entries = 0
+			if err := db.View(func(tx *Tx) error {
+				tr, err := tx.Tree(zone)
+				if err != nil {
+					return err
+				}
+				c := tr.Cursor()
+				for ok := c.First(); ok; ok = c.Next() {
+					if _, err := c.Value(); err != nil {
+						return err
+					}
+					entries++
+				}
+				return c.Err()
+			}); err != nil {
+				b.Fatal(err)
+			}
+		}
+		b.ReportMetric(float64(entries), "entries")
+	})
+}
+
+// --- protodb corpus ----------------------------------------------------
+
+// pdbKey is K ∥ 0x00 ∥ inverted-HLC(12): the version suffix stores
+// the bitwise complement so plain byte order reads newest-first on a
+// forward seek (protodb's pando adapter shape; its Pebble adapter
+// gets the same order from a reversed suffix comparer instead).
+// The framed on-disk form is K ∥ 0x00 ∥ suffix ∥ 0x0d (mvcc.md's
+// framing convention); the declared suffix covers the 12-byte
+// inverted HLC plus the constant terminator.
+func pdbKey(buf []byte, logical uint32, hlc uint64) []byte {
+	buf = fmt.Appendf(buf[:0], "acct/%08x/doc", logical)
+	buf = append(buf, 0)
+	var s [12]byte
+	binary.BigEndian.PutUint64(s[:8], ^hlc)
+	binary.BigEndian.PutUint32(s[8:], ^uint32(0))
+	buf = append(buf, s[:]...)
+	return append(buf, 0x0d)
+}
+
+// pdbConfigs is the flush-policy matrix the defaults determination
+// measures: the plain tree against the buffered variants.
+var pdbConfigs = []struct {
+	name string
+	cfg  TreeConfig
+}{
+	{"plain", TreeConfig{SuffixWidth: 13}},
+	{"buffered", TreeConfig{SuffixWidth: 13, Branch: BranchBuffered}},
+	{"buffered-fence", TreeConfig{SuffixWidth: 13, Branch: BranchBuffered, BufferFence: true}},
+	{"buffered-sidecar", TreeConfig{SuffixWidth: 13, Branch: BranchBuffered, Sidecar: true, BufferFence: true}},
+}
+
+// BenchmarkProtodbApply: the raft apply-batch write shape — one
+// Update per committed batch, each writing entries new versions of
+// scattered logical keys with a serialized-message payload. Reports
+// per-entry cost; the flush-policy matrix is the per-tree defaults
+// determination for write-heavy MVCC keyspaces.
+func BenchmarkProtodbApply(b *testing.B) {
+	const entriesPerBatch = 32
+	const keySpace = 100000
+	for _, mode := range []struct {
+		name     string
+		anchored bool
+	}{
+		// Every-commit sync prices standalone durability; anchored is
+		// the raft-upstream shape (the raft log is the WAL, the engine
+		// checkpoints on its own cadence) and exposes the apply cost
+		// the fsync otherwise masks.
+		{"sync", false},
+		{"anchored", true},
+	} {
+		for _, pc := range pdbConfigs {
+			b.Run(mode.name+"/"+pc.name, func(b *testing.B) {
+				dir, err := os.MkdirTemp(".", "bench-pdb-*")
+				if err != nil {
+					b.Fatal(err)
+				}
+				b.Cleanup(func() { os.RemoveAll(dir) })
+				db, err := Open(dir+"/pdb.pando", Options{Anchored: mode.anchored})
+				if err != nil {
+					b.Fatal(err)
+				}
+				b.Cleanup(func() { db.Close() })
+				// A fixed seeded base keeps per-op tree depth stable:
+				// without it the tree's size scales with b.N, coupling
+				// a config's speed to the tree it is then measured on.
+				if err := db.Update(func(tx *Tx) error {
+					tr, err := tx.CreateTree("kv", pc.cfg)
+					if err != nil {
+						return err
+					}
+					seedRng := rand.New(rand.NewPCG(41, 43))
+					seedPayload := make([]byte, 220)
+					var kb []byte
+					h := uint64(1) << 39
+					for i := 0; i < 200000; i++ {
+						h++
+						kb = pdbKey(kb, seedRng.Uint32N(keySpace), h)
+						if err := tr.Put(kb, seedPayload); err != nil {
+							return err
+						}
+					}
+					return nil
+				}); err != nil {
+					b.Fatal(err)
+				}
+				rng := rand.New(rand.NewPCG(11, 13))
+				payload := make([]byte, 220)
+				for i := range payload {
+					payload[i] = byte(i)
+				}
+				hlc := uint64(1) << 40
+				var keyBuf []byte
+				b.ResetTimer()
+				b.ReportAllocs()
+				for i := 0; i < b.N; i++ {
+					if err := db.Update(func(tx *Tx) error {
+						tr, err := tx.Tree("kv")
+						if err != nil {
+							return err
+						}
+						for e := 0; e < entriesPerBatch; e++ {
+							hlc++
+							keyBuf = pdbKey(keyBuf, rng.Uint32N(keySpace), hlc)
+							if err := tr.Put(keyBuf, payload); err != nil {
+								return err
+							}
+						}
+						return nil
+					}); err != nil {
+						b.Fatal(err)
+					}
+				}
+				b.StopTimer()
+				b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N)/entriesPerBatch, "ns/entry")
+			})
+		}
+	}
+}
+
+// BenchmarkProtodbRead: the newest-version point read — a forward
+// SeekGE on the logical-key prefix lands on the newest version
+// (inverted-HLC suffix), mvcc.md's single-visit read. Measured over a
+// version-churned tree in the same flush-policy matrix (buffered
+// lookups pay the message-run probe; the fence variant prices its
+// discount).
+func BenchmarkProtodbRead(b *testing.B) {
+	const keySpace = 20000
+	const versions = 6
+	for _, pc := range pdbConfigs {
+		b.Run(pc.name, func(b *testing.B) {
+			dir, err := os.MkdirTemp(".", "bench-pdbr-*")
+			if err != nil {
+				b.Fatal(err)
+			}
+			b.Cleanup(func() { os.RemoveAll(dir) })
+			db, err := Open(dir+"/pdbr.pando", Options{})
+			if err != nil {
+				b.Fatal(err)
+			}
+			b.Cleanup(func() { db.Close() })
+			if err := db.Update(func(tx *Tx) error {
+				tr, err := tx.CreateTree("kv", pc.cfg)
+				if err != nil {
+					return err
+				}
+				payload := make([]byte, 220)
+				hlc := uint64(1) << 40
+				var keyBuf []byte
+				rng := rand.New(rand.NewPCG(3, 5))
+				for v := 0; v < versions; v++ {
+					for k := 0; k < keySpace; k++ {
+						hlc++
+						keyBuf = pdbKey(keyBuf, rng.Uint32N(keySpace), hlc)
+						if err := tr.Put(keyBuf, payload); err != nil {
+							return err
+						}
+					}
+				}
+				return nil
+			}); err != nil {
+				b.Fatal(err)
+			}
+			rng := rand.New(rand.NewPCG(17, 19))
+			probes := make([][]byte, 4096)
+			for i := range probes {
+				p := fmt.Appendf(nil, "acct/%08x/doc", rng.Uint32N(keySpace))
+				probes[i] = append(p, 0)
+			}
+			b.ResetTimer()
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				if err := db.View(func(tx *Tx) error {
+					tr, err := tx.Tree("kv")
+					if err != nil {
+						return err
+					}
+					c := tr.Cursor()
+					if c.SeekGE(probes[i&4095]) {
+						_, err = c.Value()
+					}
+					return err
+				}); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+// BenchmarkProtodbReverse: the WithReverse scan shape — one SeekLT
+// then a descending run of Prev steps per op, over the same
+// version-churned matrix as BenchmarkProtodbRead. The buffered
+// backward step is the merge cursor's stateless form; this bench
+// prices it against the plain tree.
+func BenchmarkProtodbReverse(b *testing.B) {
+	const keySpace = 20000
+	const versions = 6
+	const steps = 16
+	for _, pc := range pdbConfigs {
+		b.Run(pc.name, func(b *testing.B) {
+			dir, err := os.MkdirTemp(".", "bench-pdbv-*")
+			if err != nil {
+				b.Fatal(err)
+			}
+			b.Cleanup(func() { os.RemoveAll(dir) })
+			db, err := Open(dir+"/pdbv.pando", Options{})
+			if err != nil {
+				b.Fatal(err)
+			}
+			b.Cleanup(func() { db.Close() })
+			if err := db.Update(func(tx *Tx) error {
+				tr, err := tx.CreateTree("kv", pc.cfg)
+				if err != nil {
+					return err
+				}
+				payload := make([]byte, 220)
+				hlc := uint64(1) << 40
+				var keyBuf []byte
+				rng := rand.New(rand.NewPCG(3, 5))
+				for v := 0; v < versions; v++ {
+					for k := 0; k < keySpace; k++ {
+						hlc++
+						keyBuf = pdbKey(keyBuf, rng.Uint32N(keySpace), hlc)
+						if err := tr.Put(keyBuf, payload); err != nil {
+							return err
+						}
+					}
+				}
+				return nil
+			}); err != nil {
+				b.Fatal(err)
+			}
+			rng := rand.New(rand.NewPCG(23, 29))
+			probes := make([][]byte, 512)
+			for i := range probes {
+				p := fmt.Appendf(nil, "acct/%08x/doc", rng.Uint32N(keySpace))
+				probes[i] = append(p, 0xff)
+			}
+			b.ResetTimer()
+			b.ReportAllocs()
+			total := 0
+			for i := 0; i < b.N; i++ {
+				if err := db.View(func(tx *Tx) error {
+					tr, err := tx.Tree("kv")
+					if err != nil {
+						return err
+					}
+					c := tr.Cursor()
+					n := 0
+					for ok := c.SeekLT(probes[i&511]); ok && n < steps; ok = c.Prev() {
+						if _, err := c.Value(); err != nil {
+							return err
+						}
+						n++
+					}
+					total += n
+					return c.Err()
+				}); err != nil {
+					b.Fatal(err)
+				}
+			}
+			b.StopTimer()
+			if total > 0 {
+				b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(total), "ns/step")
+			}
+		})
+	}
+}

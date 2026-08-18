@@ -78,6 +78,13 @@ type Branch interface {
 	DescendIdx(c *node.Config, page []byte, key []byte, tc node.TailCompare) (idx int, child node.PageID)
 	// Ptr0 is the below-first-separator child pointer.
 	Ptr0(c *node.Config, page []byte) node.PageID
+	// SepCount is the separator count (children = SepCount + 1).
+	SepCount(c *node.Config, page []byte) int
+	// SepAt returns separator i without decoding its neighbours —
+	// DecodeAll's per-index contract (borrowed views, kb assembly for
+	// prefix-shared layouts, resident bytes plus reference for
+	// overflow separators), random access.
+	SepAt(c *node.Config, page []byte, i int, kb *[]byte) node.Sep
 	// SetChild overwrites the pointer of separator idx in place; idx -1
 	// names the below-first-separator pointer. Pointer bytes are
 	// position-independent in every layout, so this never moves content.

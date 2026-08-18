@@ -350,3 +350,63 @@ func TestGroupOps(t *testing.T) {
 		})
 	}
 }
+
+// TestSepAtMatchesDecodeAll: random access equals the sequential
+// walk's per-index output — key bytes (prefix assembly included),
+// pointer, and overflow reference (resident bytes + KeyExt, exercised
+// by a dedicated overflow corpus) — across every layout (the buffered
+// branch included) and corpus, and SepCount equals the walked count.
+func TestSepAtMatchesDecodeAll(t *testing.T) {
+	const p0 = PageID(0x0fff)
+	layouts := append(branchLayouts(), BranchBuffered{})
+	for _, b := range layouts {
+		corpora := sepCorpora()
+		// Overflow corpus: worst-case long separators carrying key
+		// extents — sepCorpora's minimized separators never overflow,
+		// leaving SepAt's overflow arm otherwise unexercised.
+		{
+			cfg := testConfig(0)
+			cfg.InlineT = 64
+			tt := cfg.inlineT()
+			long := bytes.Repeat([]byte{0x42}, tt+30)
+			ovf := sepCorpus{Name: "ovf"}
+			ovf.Seps = append(ovf.Seps, Sep{Key: []byte("aaa"), Ptr: 0x1fff})
+			for i := 0; i < 4; i++ {
+				full := append(bytes.Clone(long), byte(i))
+				ovf.Seps = append(ovf.Seps, Sep{Key: full, Ptr: PageID(0x1000 + i),
+					KeyExt: &KeyExtentRef{Page: PageID(0x900 + i), Len: uint32(len(full))}})
+			}
+			corpora = append(corpora, ovf)
+		}
+		for _, c := range corpora {
+			cfg := testConfig(0)
+			if c.Name == "ovf" {
+				cfg.InlineT = 64
+			}
+			t.Run(branchName(b)+"/"+c.Name, func(t *testing.T) {
+				page := make([]byte, cfg.PageSize)
+				b.Build(cfg, page, c.Seps, p0)
+				want := collectSeps(cfg, b, page)
+				if got := b.SepCount(cfg, page); got != len(want) {
+					t.Fatalf("SepCount %d, DecodeAll walked %d", got, len(want))
+				}
+				var kb []byte
+				for i, w := range want {
+					s := b.SepAt(cfg, page, i, &kb)
+					if !bytes.Equal(s.Key, w.Key) {
+						t.Fatalf("sep %d key %x want %x", i, s.Key, w.Key)
+					}
+					if s.Ptr != w.Ptr {
+						t.Fatalf("sep %d ptr %#x want %#x", i, s.Ptr, w.Ptr)
+					}
+					if (s.KeyExt == nil) != (w.KeyExt == nil) {
+						t.Fatalf("sep %d overflow mismatch", i)
+					}
+					if s.KeyExt != nil && *s.KeyExt != *w.KeyExt {
+						t.Fatalf("sep %d ref %+v want %+v", i, *s.KeyExt, *w.KeyExt)
+					}
+				}
+			})
+		}
+	}
+}
