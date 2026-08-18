@@ -152,6 +152,13 @@ stats, and the next commit publishes the truncated chain. Quarantined
 pages stay unreferenced until a leak-reclaim sweep (REQ-maint-sweep)
 re-enters them.
 
+**REQ-reclaim-close-drain** (behavior): Closing the engine MUST NOT
+invalidate a live snapshot's borrowed slices: close completes only
+after every pin releases — new acquisitions refuse once closing
+begins, and the file is unmapped only after the last release. A
+close that would otherwise hang on a leaked pin is the caller's
+defect surfaced, never a torn read.
+
 **REQ-reclaim-drop-tree** (behavior): Dropping a tree MUST, in one
 commit, remove its registry entry and retire every page reachable from
 its root — interior pages, leaf pages, key extents, and value extents —
@@ -237,4 +244,5 @@ anchored sync.
 | Anchor persistence | none — no meta field | meta slots are written only at anchor points, so a stored anchor would equal `Seq` in every slot |
 | Allocation bitmap | none | high-water allocation plus the RPL covers the allocation state; a durable bitmap was the pre-spike sketch and is fully superseded |
 | Maintenance scheduling | explicit per-operation calls; an optional engine-owned background loop composes them | the engine cannot rank consumer latency budgets; the loop is a thin scheduler over the same operations, and consumer-signal wiring is a composition concern |
+| Pin counters | striped sequentially consistent counters, stripe chosen per acquisition, summed by every floor scan | one pin per read (the DNS shape) makes a single counter a shared cache line at high QPS; striping preserves REQ-reclaim-pin's total order verbatim — every stripe op is in it, and a scan reads every stripe |
 | Release mechanism | frontier lowering over pool-held tail pages at commit points | releasing only pages already pulled from the log reuses the FIFO remainder rule — no chain surgery, and conservation stays a per-commit local argument |

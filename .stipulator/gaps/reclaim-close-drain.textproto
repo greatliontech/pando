@@ -1,0 +1,6 @@
+# proto-file: proto/stipulator/v1/records.proto
+# proto-message: stipulator.v1.Gap
+
+requirement_id: "REQ-reclaim-close-drain"
+reason: "Design-stage declaration: the drain-gate mechanism lands in the same chunk; the behavior witness binds as it lands."
+lands { covered: "REQ-reclaim-close-drain" }
