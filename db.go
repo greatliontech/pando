@@ -36,7 +36,17 @@ type Options struct {
 	// scrubs). Nil = no loop; the per-operation calls remain
 	// available either way.
 	Maintenance *MaintenanceOptions
+	// Hints are opt-in platform hints on the read mapping — advisory,
+	// silently ignored where the platform, kernel, or build lacks
+	// support; correctness never depends on one landing.
+	Hints MapHints
 }
+
+// MapHints are opt-in, advisory memory-mapping hints: Populate trades
+// open latency for fault-free first reads (the cold-start scan shape);
+// Cold releases page-cache pressure early at close. Silently ignored
+// where the platform, kernel, or build lacks support.
+type MapHints = pager.MapHints
 
 // DB is one open database: many concurrent snapshot readers, one
 // serialized write path with group commit.
@@ -135,6 +145,7 @@ func Open(path string, opt Options) (*DB, error) {
 		MaxSize:   opt.MaxSize,
 		Checksums: !opt.NoChecksums,
 		Anchored:  opt.Anchored,
+		Hints:     opt.Hints,
 	})
 	if err != nil {
 		return nil, err

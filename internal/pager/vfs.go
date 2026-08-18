@@ -146,3 +146,23 @@ func (v *osVFS) Size() (int64, error) {
 }
 
 func (v *osVFS) Close() error { return v.f.Close() }
+
+// Madvise advice values missing from the std syscall constants: COLD
+// (5.4+) and POPULATE_READ (5.14+). An older kernel returns EINVAL,
+// which the advisory hint path ignores.
+const (
+	madvCold         = 20
+	madvPopulateRead = 22
+)
+
+// Populate pages the region in ahead of first access
+// (MADV_POPULATE_READ; faults the range read-only without touching it
+// from userspace).
+func (v *osVFS) Populate(region []byte) error {
+	return syscall.Madvise(region, madvPopulateRead)
+}
+
+// Cold advises the region unlikely to be accessed again soon.
+func (v *osVFS) Cold(region []byte) error {
+	return syscall.Madvise(region, madvCold)
+}

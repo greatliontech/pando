@@ -8,7 +8,20 @@
 // snapshots mean there is no safe remap moment. Mapping beyond EOF is
 // legal; growth and shrink are pure ftruncate, and readers are gated by
 // the high-water mark. One VMA per database; a page's address is base
-// plus id times page size, no indirection.
+// plus id times page size, no indirection. MaxSize is immutable and
+// generous by default — virtual address space is the only cost (shared
+// file-backed read mappings do not count toward overcommit); a
+// virtual-address rlimit below MaxSize prevents opening — an
+// environment to fix, not engineer around. If immutability ever binds,
+// the escape hatch is a PROT_NONE anonymous reservation larger than
+// MaxSize with MAP_FIXED file mappings placed inside it as MaxSize
+// grows — adjacent same-file same-protection mappings merge, so even
+// that path stays O(1) VMAs. Segmented mappings (the predecessor
+// engine's approach) are retired for the primary platform: a dependent
+// load on every access, vm.max_map_count pressure, and broken virtual
+// contiguity at segment boundaries; they remain the correct fallback
+// for 32-bit or Windows ports, where beyond-EOF mappings behave
+// differently.
 //
 // Allocation hands out contiguous page ranges (bulk builders and
 // parallel apply both need runs, so single-page allocation is just a
@@ -63,6 +76,9 @@ type Options struct {
 	// anchor — bounded loss, never an inconsistent state. Default is
 	// every-commit sync.
 	Anchored bool
+	// Hints are opt-in platform hints on the read mapping (advisory;
+	// ignored where the platform or build lacks support).
+	Hints MapHints
 	// vfs overrides the OS implementation (tests inject faults).
 	vfs vfs
 }
@@ -187,6 +203,7 @@ type Pager struct {
 	// durable or not.
 	anchor   uint64
 	anchored bool
+	hints    MapHints
 
 	// lastSlot is the meta slot (0 or 1) holding the newest durable
 	// state; the next slot write targets the other one.
@@ -236,6 +253,7 @@ func Open(path string, opt Options) (*Pager, error) {
 		fileSize:    size,
 		checksums:   opt.Checksums,
 		anchored:    opt.Anchored,
+		hints:       opt.Hints,
 		dirty:       map[node.PageID][]byte{},
 		runs:        map[node.PageID][]byte{},
 		exempt:      map[node.PageID]struct{}{},
@@ -250,9 +268,20 @@ func Open(path string, opt Options) (*Pager, error) {
 	} else if err := p.recover(); err != nil {
 		return nil, err
 	}
+	// The mapping must cover the recovered state: a MaxSize below the
+	// durable frontier could neither serve reads (a page dereference
+	// would run past the mapping) nor hints — REQ-core-recovery's
+	// yield-or-fail means this misconfiguration fails Open cleanly.
+	// On a fresh file initFresh has already written a valid empty
+	// database by this point; the refusal leaves it intact for a
+	// reopen with a sane MaxSize.
+	if need := int64(p.highWater) * int64(p.pageSize); need > p.maxSize {
+		return nil, fmt.Errorf("pager: recovered frontier %d pages needs %d bytes, exceeds MaxSize %d", p.highWater, need, p.maxSize)
+	}
 	if p.m, err = v.Map(p.maxSize); err != nil {
 		return nil, err
 	}
+	p.applyOpenHints()
 	p.frozen = p.highWater
 	// The recovered (or freshly initialized) meta is durable by
 	// construction: it is the anchor until a commit advances it.
@@ -1254,6 +1283,7 @@ func (p *Pager) Close() error {
 		firstErr = p.Checkpoint()
 	}
 	if p.m != nil {
+		p.applyCloseHints()
 		if err := p.f.Unmap(p.m); err != nil && firstErr == nil {
 			firstErr = err
 		}

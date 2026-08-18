@@ -82,8 +82,11 @@ snapshot is released.
 > per-cursor buffer; the borrowed-reference contract covers values.
 
 **REQ-core-recovery** (behavior): Opening a database after a crash MUST
-yield the state of the most recent durable commit, with no log replay —
-the last durable meta root already denotes a complete, consistent state.
+either yield the state of the most recent durable commit, with no log
+replay — the last durable meta root already denotes a complete,
+consistent state — or, when the configuration cannot serve that state
+(for instance, a mapping bound below the recovered allocation
+frontier), fail with an error: never open partially or fault later.
 
 **REQ-core-reclaim-safety** (invariant): A page MUST NOT be reallocated
 while it is reachable from a live snapshot's meta or from the most

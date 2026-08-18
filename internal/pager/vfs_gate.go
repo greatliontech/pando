@@ -10,3 +10,10 @@ package pager
 // covered by the memVFS sweeps, whose mapping aliases its page-cache
 // layer exactly like the real thing.
 const vfsWindowsEnabled = true
+
+// vfsHintsEnabled gates the madvise hint path per build. The
+// deterministic-simulation toolchain models mmap only through its
+// managed entry points; madvise over the simulated mapping is not
+// modeled, so dst builds compile the hints out — they are advisory,
+// so absence changes no semantics.
+const vfsHintsEnabled = true

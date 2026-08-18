@@ -983,3 +983,121 @@ func TestMaintCanAllocBoundAware(t *testing.T) {
 		t.Fatal("missing extra pages served anyway")
 	}
 }
+
+// hintRecorder wraps a vfs with the hint capability, recording calls —
+// the hints are advisory so no behavior can pin them; what MUST hold
+// is the bound: Populate covers exactly the recovered high-water
+// pages, never the whole MaxSize reservation (populating a 1 TiB
+// mapping would attempt to fault far past EOF).
+type hintRecorder struct {
+	vfs
+	populated []int64
+	colded    []int64
+}
+
+func (h *hintRecorder) Populate(region []byte) error {
+	h.populated = append(h.populated, int64(len(region)))
+	return nil
+}
+func (h *hintRecorder) Cold(region []byte) error {
+	h.colded = append(h.colded, int64(len(region)))
+	return nil
+}
+
+func TestMapHintsBounds(t *testing.T) {
+	if !vfsHintsEnabled {
+		t.Skip("hints compiled out in this build")
+	}
+	v := newMemVFS()
+	p, err := Open("", Options{PageSize: 4096, MaxSize: 1 << 24, vfs: v})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Grow the file a little past the fresh state.
+	var last node.PageID
+	for i := 0; i < 20; i++ {
+		id, buf := p.AllocRun(1)
+		buf[0] = 0x02
+		last = id
+	}
+	if err := p.Commit(last); err != nil {
+		t.Fatal(err)
+	}
+	hw := p.highWater
+	if err := p.Close(); err != nil {
+		t.Fatal(err)
+	}
+	rec := &hintRecorder{vfs: v.reboot()}
+	rp, err := Open("", Options{PageSize: 4096, MaxSize: 1 << 24, vfs: rec,
+		Hints: MapHints{Populate: true, Cold: true}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rec.populated) != 1 {
+		t.Fatalf("populate called %d times, want 1", len(rec.populated))
+	}
+	want := int64(hw) * 4096
+	if rec.populated[0] != want {
+		t.Fatalf("populate size %d, want high-water bound %d", rec.populated[0], want)
+	}
+	if err := rp.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if len(rec.colded) != 1 || rec.colded[0] != want {
+		t.Fatalf("cold calls %v, want one at %d", rec.colded, want)
+	}
+	// Opt-in is load-bearing: the zero-value MapHints must hint
+	// nothing (Populate costs a whole-file read at open).
+	off := &hintRecorder{vfs: v.reboot()}
+	op, err := Open("", Options{PageSize: 4096, MaxSize: 1 << 24, vfs: off})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := op.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if len(off.populated) != 0 || len(off.colded) != 0 {
+		t.Fatalf("zero-value hints made calls: populate %v cold %v", off.populated, off.colded)
+	}
+}
+
+// TestOpenRejectsMaxSizeBelowFrontier: REQ-core-recovery's
+// yield-or-fail — a MaxSize that cannot cover the recovered frontier
+// fails Open with an error, while a MaxSize exactly at the frontier
+// reopens fine (the write side pins the same boundary in
+// TestCommitAtMaxSize). The refusal forecloses the "fault later"
+// shape: without it, the first dereference of a page past the
+// mapping bound — a hint's madvise slice or a reader's p.m[off:] —
+// panicked instead of erroring.
+func TestOpenRejectsMaxSizeBelowFrontier(t *testing.T) {
+	v := newMemVFS()
+	p, err := Open("", Options{PageSize: 4096, MaxSize: 1 << 24, vfs: v})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var last node.PageID
+	for i := 0; i < 20; i++ {
+		id, buf := p.AllocRun(1)
+		buf[0] = 0x02
+		last = id
+	}
+	if err := p.Commit(last); err != nil {
+		t.Fatal(err)
+	}
+	exact := int64(p.highWater) * 4096
+	if err := p.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// Exactly at the frontier: supported, must reopen.
+	rp, err := Open("", Options{PageSize: 4096, MaxSize: exact, vfs: v.reboot()})
+	if err != nil {
+		t.Fatalf("Open at exact frontier MaxSize %d: %v", exact, err)
+	}
+	if err := rp.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// One byte short: refused cleanly.
+	if _, err := Open("", Options{PageSize: 4096, MaxSize: exact - 1, vfs: v.reboot()}); err == nil {
+		t.Fatal("Open accepted a MaxSize below the recovered frontier")
+	}
+}

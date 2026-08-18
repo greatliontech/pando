@@ -2545,3 +2545,45 @@ func TestFlushPolicyPublic(t *testing.T) {
 		t.Fatalf("policy inactive in the committed file: %d sidecar pages, %d fenced branches", sidecars, fenced)
 	}
 }
+
+// TestOpenWithMapHints: the advisory hint path must not disturb
+// anything observable — open with every hint on (real filesystem, so
+// the madvise calls actually run on Linux), write, read, reopen.
+func TestOpenWithMapHints(t *testing.T) {
+	path := t.TempDir() + "/hints.pando"
+	hints := MapHints{Populate: true, Cold: true}
+	db, err := Open(path, Options{Hints: hints})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Update(func(tx *Tx) error {
+		tr, err := tx.CreateTree("t", TreeConfig{})
+		if err != nil {
+			return err
+		}
+		return tr.Put([]byte("k"), []byte("v"))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db2, err := Open(path, Options{Hints: hints})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db2.Close()
+	if err := db2.View(func(tx *Tx) error {
+		tr, err := tx.Tree("t")
+		if err != nil {
+			return err
+		}
+		v, ok, err := tr.Get([]byte("k"))
+		if err != nil || !ok || string(v) != "v" {
+			return fmt.Errorf("get after hinted reopen: %q %v %v", v, ok, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}

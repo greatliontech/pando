@@ -17,16 +17,20 @@ be pulled in; a bare number names a chunk of the active plan
   apply-batch pattern and space amplification under a long-lived pin,
   pando vs Pebble on identical traces; further comparisons and the swap
   acceptance parked alongside. *Lands: 15.*
-- **[mmap-reservation-model](mmap-reservation-model.md)** — one contiguous
-  mapping at MaxSize, ftruncate growth, remap forbidden by the borrowed-
-  slice contract; segments retired to platform fallback; PROT_NONE
-  reserve-and-fix-in as the escape hatch; the madvise strategy
-  (POPULATE_READ/HUGEPAGE/COLD/WILLNEED, opt-in Linux-gated). *Lands: 14.*
+- **[madvise-willneed-prefetch](madvise-willneed-prefetch.md)** — the
+  per-read MADV_WILLNEED companion to the landed MapHints set: prefetch
+  on overflow runs and scan-ahead, worthwhile only where reads are
+  random over a partially resident file. *Lands: when a consumer-shaped
+  read benchmark shows fault-bound multi-page reads under partial cache
+  residency.*
 - **[merge-cursor-backward-cost](merge-cursor-backward-cost.md)** — the
   buffered tree's backward cursor steps (Prev, Last, SeekLT) re-run a
   predecessor search from the root each step: ~1.4 ms/step measured on
   a depth-3 tree vs ~25 ns forward; unbuffered trees unaffected.
-  *Lands: 14.*
+  *Lands: when a consumer contract requires backward iteration over a
+  buffered tree — re-check when the per-keyspace default flush policy
+  is settled (protodb specifies WithReverse; the deciding fact is
+  whether a reverse-scanned keyspace defaults buffered).*
 - **[subset-persistence-crash-model](subset-persistence-crash-model.md)**
   — both crash harnesses (memVFS, simulation host) model unsynced writes
   as all-lost; real power loss persists arbitrary subsets. The engine's

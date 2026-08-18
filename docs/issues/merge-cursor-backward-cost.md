@@ -1,8 +1,19 @@
 # Merge cursor: backward steps re-derive the predecessor per step
 
-Lands: 14 — measured against the consumer read shapes at the composed
-pass (mindns strict-predecessor seeks, protodb reverse scans) and fixed
-there if any consumer shape reaches a buffered tree.
+Lands: when a consumer contract requires backward iteration over a
+buffered tree — re-check when the composed engine's per-keyspace
+default flush policy is settled (that determination decides which
+keyspaces default buffered). The
+chunk-14 composed pass walked both consumer contracts: protodb's hot
+paths are forward (newest-first MVCC reads and HLC-descending GC scans
+are forward seeks under the reversed suffix comparer —
+engine-interface.md §Comparer.Split; mvcc.md §version ordering), but
+its engine interface DOES specify a reverse scan option
+(engine-interface.md WithReverse() ScanOpt), so the deciding fact is
+whether any keyspace protodb scans in reverse is configured buffered.
+mindns's one backward shape (NSEC adjacent-name prev) runs on its
+read-dominated, bulk-loaded trees, which are unbuffered (epsilon=1;
+buffering measured net-negative for DNS burst-local workloads).
 
 The buffered tree's merge cursor walks forward incrementally (a level
 stack with a frontier bound) but backward statelessly: every Prev,
