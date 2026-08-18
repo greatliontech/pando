@@ -4,6 +4,11 @@ Deferred follow-ups. Each carries a `Lands:` trigger saying when it should
 be pulled in; a bare number names a chunk of the active plan
 (docs/plans/engine-build.md).
 
+- **[compact-step-drain-cost](compact-step-drain-cost.md)** — the
+  release design's per-step whole-log drain prices steady churn at
+  1.32ms/op on the quiet box (5.4x the pre-rework figure recorded in
+  the chunk-12 message; this doc is the correction of record); the
+  composed pass picks a drain-bounding direction. *Lands: 14.*
 - **[maintenance-walk-unification](maintenance-walk-unification.md)** —
   three parallel structural walks (the drop path, the sweep/scrub
   Reach, the relocation walk) enumerate pages, extents, and sidecars
