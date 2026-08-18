@@ -266,6 +266,13 @@ type CompactReport struct {
 	Released uint64 // pages released by frontier lowering, lifetime
 }
 
+// maintFullPassEvery is the adaptive cadence of CompactStep: after an
+// idle step, the full candidate-hunting pass (and the whole-log drain
+// bootstrapping segment migration) runs only every this-many steps.
+// Numerically equal to the pager's segment reserve by coincidence —
+// the two are unrelated knobs.
+const maintFullPassEvery = 8
+
 // CompactStep relocates up to budget live pages off the file's tail
 // (the region above highWater-budget) to reclaimed low space, then
 // arms a release: a wholly free tail lowers the allocation frontier
@@ -276,7 +283,26 @@ func (db *DB) CompactStep(budget int) (CompactReport, error) {
 	if budget <= 0 {
 		return rep, fmt.Errorf("pando: compaction budget %d", budget)
 	}
+	relBefore := db.p.ReleasedPages()
 	err := db.Update(func(tx *Tx) error {
+		// Adaptive cadence: after an idle step (nothing moved,
+		// nothing released), the full pass — a whole-tree decode walk
+		// hunting relocation candidates, ~ms on a warm tree — drops
+		// to the maintFullPassEvery cadence; a free tail (release
+		// ready) or fresh progress restores full speed immediately.
+		// Idle probing every step was the steady-churn cost: 62% of
+		// the step in leaf decode finding nothing. A skipped step
+		// verified nothing and must not claim completion: Done stays
+		// false (the next full pass renders the real verdict).
+		step := db.stats.maintSteps.Add(1)
+		tailFree := db.p.MaintTailFree()
+		if tailFree {
+			db.stats.maintTailFree.Add(1)
+		}
+		if db.stats.maintIdle.Load() && !tailFree && step%maintFullPassEvery != 0 {
+			db.stats.maintSkips.Add(1)
+			return nil
+		}
 		// Arm before this step's own commit: prior steps' retirements
 		// may already sit pooled at the tail, releasable now.
 		db.p.ArmRelease()
@@ -345,15 +371,33 @@ func (db *DB) CompactStep(budget int) (CompactReport, error) {
 				break // progress, completion, or budget spent
 			}
 		}
-		// Drain the whole eligible log into the pool before this
-		// step's commit: the release computes its boundary over
-		// pool-held pages, and demand-driven pulls alone never
-		// surface the tail. Unused runs re-enter the log as the
-		// commit's re-retired remainder.
-		db.p.MaintDrainLog()
-		// A step that relocated nothing still publishes: the armed
-		// release and the drained pool ride commits only.
-		tx.reg.Touch()
+		// Drain the whole eligible log before this step's commit ONLY
+		// when the frontier's top page is reclaimable at all: the
+		// release computes its boundary over pool-held pages and
+		// demand pulls never surface the tail, but when live content
+		// pins the frontier no drain can help, and the drain's
+		// full-accounting cycle is pure cost.
+		// The migration cadence: log segments sit at the tip after
+		// fresh growth and only the drain-and-re-retire cycle (with
+		// lowest-first placement) moves them down, so a pinned tip is
+		// not always final — the maintFullPassEvery cadence drains
+		// regardless, bootstrapping the migration at a fraction of its
+		// cost. The tail-free probe catches the ready-to-release case
+		// exactly.
+		drained := false
+		if tailFree || step%maintFullPassEvery == 0 {
+			db.p.MaintDrainLog()
+			drained = true
+		}
+		// Publish only when there is something to publish: moved
+		// content, a drained pool for the armed release, or owed
+		// release state. A genuinely idle step (frontier pinned,
+		// nothing moved) skips the commit entirely — the fsync is the
+		// step's dominant cost, and paying it to publish nothing is
+		// pure per-step overhead under steady churn.
+		if rep.Moved > 0 || drained || db.p.ReleaseOwed() {
+			tx.reg.Touch()
+		}
 		rep.Done = done
 		return nil
 	})
@@ -367,6 +411,13 @@ func (db *DB) CompactStep(budget int) (CompactReport, error) {
 		if cerr := db.Checkpoint(); cerr != nil {
 			err = cerr
 		}
+	}
+	if err == nil {
+		// After the checkpoint: in anchored sync the release applies
+		// inside it, and storing earlier would record every releasing
+		// anchored step as idle. An errored step never records idle —
+		// the retry runs at full cadence.
+		db.stats.maintIdle.Store(rep.Moved == 0 && db.p.ReleasedPages() == relBefore)
 	}
 	db.stats.relocatedPages.Add(uint64(rep.Moved))
 	rep.Released = db.p.ReleasedPages()

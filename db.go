@@ -80,6 +80,9 @@ type dbStats struct {
 	applyNanos, syncNanos                                    atomic.Uint64
 	retiredPages                                             atomic.Uint64
 	sweptPages, scrubbedPages, scrubFaults, relocatedPages   atomic.Uint64
+	maintSteps                                               atomic.Uint64
+	maintIdle                                                atomic.Bool // last step made no progress
+	maintSkips, maintTailFree                                atomic.Uint64
 	// reusedPages mirrors the pager's counter: written by the committer
 	// after each batch (the pager itself is single-goroutine state).
 	reusedPages atomic.Uint64

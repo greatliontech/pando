@@ -845,3 +845,141 @@ func TestQuarantineSeqOrder(t *testing.T) {
 		t.Fatal("cross-segment order violation went uncounted")
 	}
 }
+
+// maintProbePager opens a pager and installs a synthetic reclamation
+// geometry for probe tests: a fixed high water, a fixed reclaim floor
+// (via the anchor; no snapshots pinned), and caller-chosen pool/log
+// state. MaintTailFree and MaintCanAlloc read only this in-memory
+// state, so the shapes need no I/O to construct.
+func maintProbePager(t *testing.T) *Pager {
+	t.Helper()
+	p, err := Open("", Options{PageSize: 4096, MaxSize: 1 << 24, vfs: newMemVFS()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { p.Close() })
+	p.highWater = 100
+	p.meta.Seq = 100
+	p.anchor = 50
+	return p
+}
+
+// resetMaintProbe clears pool, log, and cursor between shapes.
+func resetMaintProbe(p *Pager) {
+	p.freePool = nil
+	p.rpl = nil
+	p.cursorSeg, p.cursorEnt = 0, 0
+	p.headSkip = 0
+}
+
+// TestMaintTailFree: the release-feasibility probe answers the
+// question doRelease asks — the top segment-reserve-plus-one pages
+// must ALL be reclaimable — across the shapes that distinguish it
+// from weaker probes (a lone free tip; an above-floor listing; a
+// listing older than the bounded scan window).
+func TestMaintTailFree(t *testing.T) {
+	p := maintProbePager(t)
+	const floor = 50 // == p.anchor
+
+	// A lone pooled tip page: churn frees one constantly; it can
+	// never clear the reserve and must not report a free tail.
+	resetMaintProbe(p)
+	p.freePool = []freeRun{{first: 99, n: 1}}
+	if p.MaintTailFree() {
+		t.Fatal("lone pooled tip reported a free tail")
+	}
+
+	// The whole top reserve+1 pool-held: releasable.
+	resetMaintProbe(p)
+	p.freePool = []freeRun{{first: 91, n: 9}}
+	if !p.MaintTailFree() {
+		t.Fatal("pool-held tail not reported free")
+	}
+
+	// Split between the pool and a floor-eligible listing: still
+	// releasable after a drain.
+	resetMaintProbe(p)
+	p.freePool = []freeRun{{first: 95, n: 5}}
+	p.rpl = []rplSeg{{entries: []rplEntry{{seq: floor - 1, first: 91, count: 4}}}}
+	if !p.MaintTailFree() {
+		t.Fatal("pool+listing tail not reported free")
+	}
+
+	// The tail listed ABOVE the floor: not yet reclaimable — a drain
+	// could not pull it and must be skipped.
+	resetMaintProbe(p)
+	p.rpl = []rplSeg{{entries: []rplEntry{{seq: floor + 10, first: 91, count: 9}}}}
+	if p.MaintTailFree() {
+		t.Fatal("above-floor listing reported reclaimable")
+	}
+
+	// The tail listed floor-eligible but older than the bounded scan
+	// window: conservatively pinned (the periodic full drain, not the
+	// probe, bootstraps that migration).
+	resetMaintProbe(p)
+	old := rplSeg{entries: []rplEntry{{seq: floor - 10, first: 91, count: 9}}}
+	p.rpl = []rplSeg{
+		old,
+		{entries: []rplEntry{{seq: floor - 8, first: 10, count: 1}}},
+		{entries: []rplEntry{{seq: floor - 7, first: 11, count: 1}}},
+		{entries: []rplEntry{{seq: floor - 6, first: 12, count: 1}}},
+		{entries: []rplEntry{{seq: floor - 5, first: 13, count: 1}}},
+	}
+	if p.MaintTailFree() {
+		t.Fatal("listing beyond the scan window reported reclaimable")
+	}
+
+	// A file too small to hold the reserve never reports free,
+	// whatever the pool holds.
+	resetMaintProbe(p)
+	p.highWater = metaPages + maintSegReserve // one short of need
+	if p.MaintTailFree() {
+		t.Fatal("undersized file reported a free tail")
+	}
+	p.highWater = 100
+}
+
+// TestMaintCanAllocBoundAware: the pre-flight's demand pull judges
+// eligibility on the below-bound window, so an above-bound run pulled
+// first must not satisfy the pull target and stall the item — the
+// loop keeps pulling until the window serves or eligibility runs out.
+func TestMaintCanAllocBoundAware(t *testing.T) {
+	p := maintProbePager(t)
+	const floor = 50
+	p.maintBound = 20
+	defer p.ClearMaintBound()
+
+	// Above-bound run listed first, below-bound run deeper in the log:
+	// both floor-eligible. A pull that stops at "a run of n anywhere"
+	// never reaches the second entry and reports a false cannot.
+	resetMaintProbe(p)
+	p.rpl = []rplSeg{{entries: []rplEntry{
+		{seq: floor - 2, first: 80, count: 4},
+		{seq: floor - 1, first: 10, count: 4},
+	}}}
+	if !p.MaintCanAlloc(4, 0) {
+		t.Fatal("below-bound run deeper in the log not surfaced")
+	}
+
+	// Exhaustion terminates: only an above-floor entry listed.
+	resetMaintProbe(p)
+	p.rpl = []rplSeg{{entries: []rplEntry{{seq: floor + 5, first: 10, count: 4}}}}
+	if p.MaintCanAlloc(4, 0) {
+		t.Fatal("ineligible log served an allocation")
+	}
+
+	// extra is scattered-total on top of the contiguous run.
+	resetMaintProbe(p)
+	p.rpl = []rplSeg{{entries: []rplEntry{
+		{seq: floor - 3, first: 10, count: 4},
+		{seq: floor - 2, first: 16, count: 2},
+	}}}
+	if !p.MaintCanAlloc(4, 2) {
+		t.Fatal("run plus scattered extra not served")
+	}
+	resetMaintProbe(p)
+	p.rpl = []rplSeg{{entries: []rplEntry{{seq: floor - 3, first: 10, count: 4}}}}
+	if p.MaintCanAlloc(4, 2) {
+		t.Fatal("missing extra pages served anyway")
+	}
+}

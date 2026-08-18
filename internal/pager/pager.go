@@ -909,12 +909,7 @@ func (p *Pager) doRelease() {
 	// lowered — an oscillation that forfeits every shrink. Hold back a
 	// small segment reserve at the bottom of the released range, and
 	// skip releases smaller than it.
-	// segReserve is sized for the common per-commit segment appetite;
-	// composeRPL's segsUpper can exceed it under a co-batched huge
-	// retirement, in which case fresh growth above the released
-	// frontier simply forfeits that shrink (applyShrink's self-guard)
-	// and a later step retries — bounded, never unsafe.
-	const segReserve = 8
+	const segReserve = maintSegReserve
 	if w+segReserve >= p.highWater {
 		return
 	}
@@ -1011,14 +1006,30 @@ func (p *Pager) SetMaintBound(bound node.PageID) { p.maintBound = bound }
 func (p *Pager) ClearMaintBound()                { p.maintBound = 0 }
 
 func (p *Pager) MaintCanAlloc(n, extra int) bool {
-	// Demand-driven pull only: a starved below-bound pool at worst
-	// stalls THIS step — its own pre-commit MaintDrainLog surfaces
-	// the whole eligible log, and although full accounting re-retires
-	// the unused remainder at commit, the re-listed runs are
-	// floor-eligible again by the NEXT step's pulls, so convergence
-	// holds without draining on every pre-flight.
-	p.pullFree(n + extra)
-	run, total := false, 0
+	// Bound-aware demand pull: eligibility is judged on the
+	// below-bound window, so pulling must be too — a pull target
+	// satisfied by an above-bound run while below-bound space sits
+	// deeper in the log would report a false "cannot" and stall the
+	// item. Pulled-but-unused runs re-enter the log as the commit's
+	// re-retired remainder, floor-eligible again by the next step —
+	// and when a starved step ends up publishing nothing, its abort
+	// un-pulls everything, so the worst-case whole-log pull costs no
+	// re-retirement, no segment rewrite, and no fsync.
+	for {
+		run, total := p.maintWindow(n)
+		if run && total >= n+extra {
+			return true
+		}
+		if !p.pullOne() {
+			return false
+		}
+	}
+}
+
+// maintWindow reports the pool's below-bound servable window: whether
+// a contiguous below-bound run of at least n pages exists, and the
+// total below-bound page count.
+func (p *Pager) maintWindow(n int) (run bool, total int) {
 	for _, r := range p.freePool {
 		lo, hi := r.first, r.first+node.PageID(r.n)
 		if p.maintBound != 0 && hi > p.maintBound {
@@ -1033,7 +1044,13 @@ func (p *Pager) MaintCanAlloc(n, extra int) bool {
 			run = true
 		}
 	}
-	return run && total >= n+extra
+	return run, total
+}
+
+// ReleaseOwed reports release state awaiting a slot-writing moment —
+// an owed shrink, or staged state an in-flight commit would promote.
+func (p *Pager) ReleaseOwed() bool {
+	return p.pendingShrink != 0 || p.stagedShrink != 0
 }
 
 // ArmRelease asks the next slot-writing moment (this commit in

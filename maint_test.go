@@ -349,7 +349,8 @@ func TestMaintenanceLoop(t *testing.T) {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	// The loop ran (compaction steps commit batches even when idle).
+	// The loop ran (each tick's step attempts a batch; the seeded tree
+	// gives the first full passes real relocation work to commit).
 	if db.Stats().Batches < 3 {
 		t.Fatalf("maintenance loop inactive: %d batches", db.Stats().Batches)
 	}
@@ -656,5 +657,63 @@ func TestSweepQuarantineCycle(t *testing.T) {
 	}
 	if len(rep.Faults) != 0 {
 		t.Fatalf("post-sweep scrub: %v", rep.Faults[0])
+	}
+}
+
+// TestCompactSkipReportsUnfinished: the adaptive cadence's skipped
+// steps verified nothing and must not claim completion — Done stays
+// false on a skip, and the cadence's next full pass renders the real
+// verdict. The skip's very occurrence also pins the release-feasibility
+// probe: a probe answering "free" on a churn-pinned tail would never
+// let the cadence engage.
+func TestCompactSkipReportsUnfinished(t *testing.T) {
+	db, _ := openTemp(t, Options{})
+	defer db.Close()
+	seedMaint(t, db, 1, 400)
+	// Drive to convergence. The first skip proves the engine judged
+	// itself idle (the idle flag is set only by a full pass that found
+	// nothing to move and nothing released).
+	sawSkip := false
+	for i := 0; i < 400 && !sawSkip; i++ {
+		before := db.stats.maintSkips.Load()
+		rep, err := db.CompactStep(64)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if db.stats.maintSkips.Load() > before {
+			sawSkip = true
+			if rep.Done {
+				t.Fatal("skipped step claimed Done")
+			}
+			if rep.Moved != 0 {
+				t.Fatalf("skipped step reported %d moved", rep.Moved)
+			}
+		}
+	}
+	if !sawSkip {
+		t.Fatal("cadence never engaged: no step skipped after convergence")
+	}
+	// The cadence never wedges: within one full interval a real pass
+	// runs (the %-cadence escape), and no skipped step ever claims
+	// completion. (A converged-but-dense pass may honestly report
+	// Done=false — relocation is space-starved — so only the skip
+	// side of the verdict is asserted.)
+	sawFull := false
+	for i := 0; i < maintFullPassEvery+1; i++ {
+		before := db.stats.maintSkips.Load()
+		rep, err := db.CompactStep(64)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if db.stats.maintSkips.Load() > before {
+			if rep.Done {
+				t.Fatal("skipped step claimed Done")
+			}
+		} else {
+			sawFull = true
+		}
+	}
+	if !sawFull {
+		t.Fatal("no full pass ran within the cadence interval")
 	}
 }

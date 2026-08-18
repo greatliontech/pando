@@ -260,6 +260,86 @@ func (p *Pager) poolHas(n int) bool {
 	return false
 }
 
+// maintSegReserve is sized for the common per-commit segment
+// appetite; composeRPL's segsUpper can exceed it under a co-batched
+// huge retirement, in which case fresh growth above the released
+// frontier simply forfeits that shrink (applyShrink's self-guard) and
+// a later step retries — bounded, never unsafe. Shared with the
+// release-feasibility probe: a release must clear this reserve.
+const maintSegReserve = 8
+
+// MaintTailFree reports whether the page just below the allocation
+// frontier is reclaimable — pool-held already, or listed at or after
+// the cursor under a floor-eligible seq. When it is not, the frontier
+// is pinned by live content and no amount of log draining can produce
+// a releasable tail: the caller skips the whole-log drain (a read
+// scan here costs no pulls, no re-retirement, no segment churn). The
+// scan walks the newest entries first — the tail page, if free at
+// all, was freed recently.
+func (p *Pager) MaintTailFree() bool {
+	// The question doRelease answers: a release must clear the
+	// segment reserve, so the top reserve+1 pages must ALL be
+	// reclaimable — a lone free tip page (churn constantly frees one)
+	// can never release and must not trigger the drain.
+	const need = maintSegReserve + 1
+	if p.highWater <= metaPages+need {
+		return false
+	}
+	// One floor computation serves the whole probe (it drains the
+	// snapshot list under its lock); still lazy — the common
+	// pinned-tip case exits on the first page without ever needing it.
+	floor, haveFloor := uint64(0), false
+	getFloor := func() uint64 {
+		if !haveFloor {
+			floor, haveFloor = p.ReclaimFloor(), true
+		}
+		return floor
+	}
+	for tip := p.highWater - 1; tip >= p.highWater-need; tip-- {
+		if !p.maintPageReclaimable(tip, getFloor) {
+			return false
+		}
+	}
+	return true
+}
+
+// maintPageReclaimable reports whether one page is pool-held or
+// listed floor-eligible in the newest few segments.
+func (p *Pager) maintPageReclaimable(tip node.PageID, getFloor func() uint64) bool {
+	for _, r := range p.freePool {
+		if tip >= r.first && tip < r.first+node.PageID(r.n) {
+			return true
+		}
+	}
+
+	// Bounded scan: a free tip was freed recently, so it lives in the
+	// newest few segments if anywhere — scanning the whole log to
+	// conclude "pinned" would itself cost O(log) per step (the
+	// steady-churn regression's second face). Missing an OLD listing
+	// of the tip is conservative: the periodic drain cadence still
+	// bootstraps the migration.
+	const tailScanSegs = 4
+	stop := len(p.rpl) - tailScanSegs
+	if stop < p.cursorSeg {
+		stop = p.cursorSeg
+	}
+	for si := len(p.rpl) - 1; si >= stop && si >= 0; si-- {
+		ents := p.rpl[si].entries
+		lo := 0
+		if si == p.cursorSeg {
+			lo = p.cursorEnt
+		}
+		for ei := len(ents) - 1; ei >= lo; ei-- {
+			e := ents[ei]
+			if tip < e.first || tip >= e.first+node.PageID(e.count) {
+				continue
+			}
+			return e.seq <= getFloor()
+		}
+	}
+	return false
+}
+
 // MaintDrainLog pulls every floor-eligible entry into the free pool —
 // the compaction step's pre-commit drain, so the release sees the
 // whole reclaimable tail pool-resident. Unused runs re-enter the log

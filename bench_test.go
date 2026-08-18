@@ -302,6 +302,33 @@ func BenchmarkMaintenance(b *testing.B) {
 			}
 		}
 	})
+	b.Run("churn-only", func(b *testing.B) {
+		db := seed(b)
+		defer db.Close()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if err := db.Update(func(tx *Tx) error {
+				tr, err := tx.Tree("t")
+				if err != nil {
+					return err
+				}
+				lo := (i * 37) % 19000
+				if err := tr.DeleteRange(
+					[]byte(fmt.Sprintf("k/%08d", lo)),
+					[]byte(fmt.Sprintf("k/%08d", lo+40))); err != nil {
+					return err
+				}
+				for j := 0; j < 40; j++ {
+					if err := tr.Put([]byte(fmt.Sprintf("k/%08d", lo+j)), []byte(fmt.Sprintf("re-%d-%d", i, j))); err != nil {
+						return err
+					}
+				}
+				return nil
+			}); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
 	b.Run("steady-churn", func(b *testing.B) {
 		db := seed(b)
 		defer db.Close()
@@ -333,6 +360,8 @@ func BenchmarkMaintenance(b *testing.B) {
 		}
 		b.ReportMetric(float64(db.Stats().RelocatedPages)/float64(b.N), "relocated/op")
 		b.ReportMetric(float64(db.Stats().ReleasedPages)/float64(b.N), "released/op")
+		b.ReportMetric(float64(db.stats.maintSkips.Load())/float64(b.N), "skips/op")
+		b.ReportMetric(float64(db.stats.maintTailFree.Load())/float64(b.N), "tailfree/op")
 	})
 }
 
