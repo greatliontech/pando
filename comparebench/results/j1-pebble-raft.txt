@@ -1,0 +1,26 @@
+arm=pebble
+  batch-ops=16
+  batches=30000
+  checkpoint-every=64
+  doc-bytes=256-2048
+  efos=false
+  index-per-doc=2
+  layout-note=one merged keyspace (prefix-disjoint); pando uses four separate trees — each engine's native idiom
+  logical-keys=50000
+  pebble-options=defaults: memtable=4194304 l0-compaction-threshold=4 lbase-max=67108864 cache=8388608 compaction-concurrency=1-1; default compression (corpus is rng-incompressible by design)
+  pebble-version=v2.1.6
+  pin=0s
+  read-phase=false
+  sample-every=150
+  sync=raft (NoSync + cadence)
+  trace-seed=48879
+  with-chg=false
+logical=613286571 phys=4256601305 writeamp=6.94 file=618255443
+latency p50=27.751µs p99=3.991968ms throughput=2084 batches/s
+stack-view: phys-with-wal=4256601305 (amp 6.94) | phys-no-wal=3637527742 (amp 5.93) | wal=619073563 flush=592610429 compact=3044917313 ingest=0
+repeat-write-fraction=0.896 (version-append share of doc writes)
+sync-commits=468 sync-p50=3.013011ms sync-p99=15.719454ms (cost also inside the triggering batch's sample)
+compact-debt-at-end=503500764 bytes (deferred LSM work not yet in the compacted column; under the default single compactor a fast writer holds a NONZERO plateau — steady state means stable across runs, not zero)
+note: the headline latency line is the PRE-PIN window (whole run when no pin); Physical/writeamp above use the WITH-WAL column — the stack view line carries both; file= includes Pebble's WAL and unreclaimed obsolete files (pando has neither)
+note: Pebble defers flush+compaction to background threads — that work appears in NO latency sample here, while pando pays its page writes inline at commit/checkpoint; weigh the latency columns with the phys columns, not alone
+growth-slope bytes/batch (least-squares): overall=20276
