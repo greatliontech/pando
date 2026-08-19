@@ -11,11 +11,14 @@
 // batch per apply. The corpus is rng-filled (incompressible) by
 // design; Pebble keeps its default compression and the config echoes
 // every non-default.
-// Durability postures: -sync=true commits every batch with
-// pebble.Sync (the fsync-per-commit posture); -sync=false commits
-// NoSync with a Sync commit every -checkpoint-every batches — the
-// durable floor on the log-truncation cadence, cost attributed to
-// the triggering batch exactly like the pando arm's checkpoint.
+// Durability postures (charter §Durability postures): -sync=true
+// commits every batch with pebble.Sync (standalone embedded);
+// otherwise -wal-mode brackets the consensus-substrate shapes —
+// nosync (WAL on, NoSync batches, cadence Sync barrier: today's
+// protodb shape) and disabled (DisableWAL, cadence Flush barrier:
+// the D1-exploiting shape — tugboat's log replays the un-flushed
+// window on crash). Barrier cost is attributed to the triggering
+// batch exactly like the pando arm's checkpoint.
 // Bulk mode (-bulk N) is the snapshot-install rival: build external
 // sstables from the shared sorted corpus and Ingest them — Pebble's
 // native bulk path, vs the pando arm's fresh-region Load.
@@ -43,8 +46,9 @@ import (
 func main() {
 	path := flag.String("path", "compare.pebble", "db dir")
 	batches := flag.Int("batches", 20000, "apply batches to run (> 0)")
-	sync := flag.Bool("sync", false, "WAL fsync per batch (false = raft posture: NoSync + cadence sync)")
-	ckptEvery := flag.Int("checkpoint-every", 64, "raft posture: Sync-commit cadence in batches (the durable floor; 0 = never sync in-run — explicit opt-out, the closing floor still syncs)")
+	sync := flag.Bool("sync", false, "WAL fsync per batch (the standalone embedded posture; requires -wal-mode=nosync)")
+	walMode := flag.String("wal-mode", "nosync", "consensus-substrate durability bracket (charter §Durability postures): nosync = today's protodb shape (WAL on, NoSync batches, barrier = cadence Sync commit); disabled = the D1-exploiting shape (DisableWAL — crash replays tugboat's log above the durable lastApplied; barrier = cadence Flush)")
+	ckptEvery := flag.Int("checkpoint-every", 64, "durable-floor cadence in batches (Sync commit or Flush per -wal-mode; 0 = never in-run — explicit opt-out, the closing floor still runs)")
 	pin := flag.Duration("pin", 0, "hold a snapshot for this long mid-run (measurement 2)")
 	efos := flag.Bool("efos", false, "use an EventuallyFileOnlySnapshot for the pin (Pebble's best case; default = the plain snapshot protodb takes)")
 	sampleEvery := flag.Int("sample-every", 0, "sample disk usage every N batches (0 = batches/200)")
@@ -73,12 +77,11 @@ func main() {
 		// Bulk mode is one sorted install; the batch-run knobs do not
 		// apply, and silently ignoring an EXPLICITLY SET one would
 		// accept configs batch mode refuses (defaults are fine —
-		// RejectFlags walks only flags the user passed).
-		harness.RejectFlags(map[string]bool{
-			"batches": true, "sync": true, "checkpoint-every": true,
-			"pin": true, "efos": true, "sample-every": true,
-			"series-out": true, "with-chg": true, "read-phase": true,
-			"scan-count": true, "scan-span": true, "chg-horizon-frac": true, "txn-frac": true, "txn-writes": true,
+		// AllowFlags walks only flags the user passed, and refuses
+		// any outside the allow list by construction).
+		harness.AllowFlags(map[string]bool{
+			"path": true, "bulk": true, "bulk-payload": true,
+			"bulk-sst-mb": true, "bulk-format": true,
 		}, "bulk mode takes only -path, -bulk, -bulk-payload, -bulk-sst-mb, -bulk-format")
 		if *bulkPayload < 8 {
 			panic("bulk-payload must be >= 8 (the per-pair uniqueness stamp is 8 bytes)")
@@ -114,10 +117,22 @@ func main() {
 	if *efos && *pin == 0 {
 		panic("-efos needs -pin")
 	}
+	walDisabled := false
+	switch *walMode {
+	case "nosync":
+	case "disabled":
+		walDisabled = true
+		if *sync {
+			panic("-sync needs the WAL (-wal-mode=nosync): a per-batch durable commit with DisableWAL would be a Flush per batch, which is not a real posture")
+		}
+	default:
+		panic("wal-mode: nosync|disabled")
+	}
 	must(os.RemoveAll(*path))
 	// The production MVCC configuration (mvcc.go): split comparer,
 	// prefix bloom, HLC block-property collector, FormatNewest.
 	opts := mvccOptions()
+	opts.DisableWAL = walDisabled
 	db, err := pebble.Open(*path, opts)
 	must(err)
 	// Baseline metrics: OPTIONS/MANIFEST/initial-WAL bytes from Open
@@ -125,12 +140,7 @@ func main() {
 	// physStart the same way).
 	ccLo, ccHi := opts.CompactionConcurrencyRange()
 	m0 := db.Metrics()
-	var flushed0, compacted0, ingested0 uint64
-	for i := range m0.Levels {
-		flushed0 += m0.Levels[i].TableBytesFlushed + m0.Levels[i].BlobBytesFlushed
-		compacted0 += m0.Levels[i].TableBytesCompacted + m0.Levels[i].BlobBytesCompacted
-		ingested0 += m0.Levels[i].TableBytesIngested
-	}
+	flushed0, compacted0, ingested0 := lsmColumns(m0)
 	wal0 := m0.WAL.BytesWritten
 
 	tcfg := trace.Default()
@@ -226,15 +236,24 @@ func main() {
 			}
 			must(wb.Set(keys[j], op.Val, nil))
 		}
-		doSync := *sync || (*ckptEvery > 0 && (i+1)%*ckptEvery == 0)
-		if doSync {
+		// The durable floor: a Sync commit (WAL on) or a synchronous
+		// Flush (WAL disabled — Commit(Sync) errors under DisableWAL)
+		// on the cadence, cost attributed to the triggering batch.
+		barrier := *ckptEvery > 0 && (i+1)%*ckptEvery == 0
+		switch {
+		case *sync:
+			must(wb.Commit(pebble.Sync))
+		case barrier && !walDisabled:
 			c0 := time.Now()
 			must(wb.Commit(pebble.Sync))
-			if !*sync {
+			ckptLat.Add(time.Since(c0))
+		default:
+			must(wb.Commit(pebble.NoSync))
+			if barrier {
+				c0 := time.Now()
+				must(db.Flush())
 				ckptLat.Add(time.Since(c0))
 			}
-		} else {
-			must(wb.Commit(pebble.NoSync))
 		}
 		// Commit does not release the batch; Close returns it to the
 		// pool — without it every batch is fresh garbage charged to
@@ -254,10 +273,16 @@ func main() {
 		release(*batches)
 	}
 	// The final durable floor, symmetric with the pando arm's closing
-	// checkpoint: a real WAL record + fsync (an EMPTY batch commit is
-	// a documented no-op — Batch.Empty short-circuits before the WAL),
-	// making every NoSync batch since the last cadence sync durable.
-	must(db.LogData([]byte("floor"), pebble.Sync))
+	// checkpoint: with the WAL on, a real WAL record + fsync (an
+	// EMPTY batch commit is a documented no-op — Batch.Empty
+	// short-circuits before the WAL); with the WAL disabled, a
+	// synchronous Flush — either way every batch since the last
+	// cadence barrier is durable.
+	if walDisabled {
+		must(db.Flush())
+	} else {
+		must(db.LogData([]byte("floor"), pebble.Sync))
+	}
 	elapsed := time.Since(start)
 
 	var readLines []string
@@ -382,16 +407,21 @@ func main() {
 	// runs long and checks this line).
 	m := db.Metrics()
 	compactDebt := m.Compact.EstimatedDebt
-	var flushed, compacted, ingested uint64
-	for i := range m.Levels {
-		flushed += m.Levels[i].TableBytesFlushed + m.Levels[i].BlobBytesFlushed
-		compacted += m.Levels[i].TableBytesCompacted + m.Levels[i].BlobBytesCompacted
-		ingested += m.Levels[i].TableBytesIngested
-	}
+	flushed, compacted, ingested := lsmColumns(m)
 	flushed -= flushed0
 	compacted -= compacted0
 	ingested -= ingested0
 	wal := m.WAL.BytesWritten - wal0
+	if walDisabled {
+		// Metrics.WAL.BytesWritten is DERIVED (db.go: Levels[0].
+		// TableBytesIn + WAL.Size), so it reports flush input even
+		// when no WAL exists — with DisableWAL the physical WAL
+		// bytes are zero by construction, not by measurement. (The
+		// derived value is also not monotone in general: WAL.Size
+		// drops as logs go obsolete while TableBytesIn rises — the
+		// uint64 delta above is safe only because wal0 ~ 0 at Open.)
+		wal = 0
+	}
 	physWithWAL := wal + flushed + compacted + ingested
 	physNoWAL := flushed + compacted + ingested
 	fileSize := diskUsage()
@@ -406,29 +436,32 @@ func main() {
 	}
 	must(db.Close())
 
-	syncMode := "raft (NoSync + cadence)"
+	syncMode := "wal-nosync + cadence Sync (today's protodb shape; the WAL duplicates tugboat's log — see the no-wal column)"
+	if walDisabled {
+		syncMode = "wal-disabled + cadence Flush (the D1-exploiting shape; wal column zeroed by construction — Pebble derives WAL.BytesWritten from L0 bytes-in)"
+	}
 	if *sync {
-		syncMode = "sync-per-batch"
+		syncMode = "sync-per-batch (standalone embedded)"
 	}
 	rep := &harness.Report{
 		Arm: "pebble",
 		Config: map[string]any{
 			"batches": *batches, "sync": syncMode, "checkpoint-every": *ckptEvery,
 			"pin": pin.String(), "efos": *efos, "sample-every": se,
-			"read-phase":     *readPhase,
+			"read-phase": *readPhase, "wal-mode": *walMode,
 			"pebble-version": "v2.1.6",
-			"pebble-options": fmt.Sprintf("mvcc config at format=%s (split comparer, prefix bloom 10 bits/key, HLC block-property collector — mvcc.go): memtable=%d l0-compaction-threshold=%d lbase-max=%d cache=%d compaction-concurrency=%d-%d; default compression (corpus is rng-incompressible by design)",
-				opts.FormatMajorVersion, opts.MemTableSize, opts.L0CompactionThreshold, opts.LBaseMaxBytes, opts.CacheSize, ccLo, ccHi),
+			"pebble-options": fmt.Sprintf("mvcc config at format=%s (split comparer, prefix bloom 10 bits/key, HLC block-property collector — mvcc.go): memtable=%d l0-compaction-threshold=%d lbase-max=%d cache=%d compaction-concurrency=%d-%d disable-wal=%v; default compression (corpus is rng-incompressible by design)",
+				opts.FormatMajorVersion, opts.MemTableSize, opts.L0CompactionThreshold, opts.LBaseMaxBytes, opts.CacheSize, ccLo, ccHi, opts.DisableWAL),
 			"layout-note": "one merged keyspace (prefix-disjoint); pando uses per-class trees — each engine's native idiom",
 		},
 		Logical: logicalBytes, Physical: physWithWAL, FileSize: int64(fileSize),
 		Elapsed: elapsed, Batches: *batches, Lat: preLat,
 		Extra: append(harness.TraceLines(gen, tcfg, logicalBytes, contentBytes, physWithWAL),
-			fmt.Sprintf("stack-view: phys-with-wal=%d (amp %.2f) | phys-no-wal=%d (amp %.2f) | wal=%d flush=%d compact=%d ingest=%d",
+			fmt.Sprintf("stack-view: phys-with-wal=%d (amp %.2f) | phys-no-wal=%d (amp %.2f) | wal=%d flush=%d compact=%d ingest=%d%s",
 				physWithWAL, float64(physWithWAL)/float64(logicalBytes),
 				physNoWAL, float64(physNoWAL)/float64(logicalBytes),
-				wal, flushed, compacted, ingested),
-			fmt.Sprintf("sync-commits=%d sync-p50=%s sync-p99=%s (cost also inside the triggering batch's sample)", ckptLat.N(), ckptLat.PercentileStr(0.50), ckptLat.PercentileStr(0.99)),
+				wal, flushed, compacted, ingested, walColumnNote(walDisabled)),
+			fmt.Sprintf("durable-floor barriers=%d p50=%s p99=%s (%s; cost also inside the triggering batch's sample)", ckptLat.N(), ckptLat.PercentileStr(0.50), ckptLat.PercentileStr(0.99), barrierSemantics(walDisabled)),
 			fmt.Sprintf("compact-debt-at-end=%d bytes (deferred LSM work not yet in the compacted column; under the default single compactor a fast writer holds a NONZERO plateau — steady state means stable across runs, not zero)", compactDebt),
 			"note: the headline latency line is the PRE-PIN window (whole run when no pin); Physical/writeamp above use the WITH-WAL column — the stack view line carries both; file= includes Pebble's WAL and unreclaimed obsolete files (pando has neither)",
 			"note: Pebble defers flush+compaction to background threads — that work appears in NO latency sample here, while pando pays its page writes inline at commit/checkpoint; weigh the latency columns with the phys columns, not alone",
@@ -492,12 +525,7 @@ func runBulk(path string, n, payload, sstMB int, format pebble.FormatMajorVersio
 	db, err := pebble.Open(path, opts)
 	must(err)
 	m0 := db.Metrics()
-	var flushed0, compacted0, ingested0 uint64
-	for i := range m0.Levels {
-		flushed0 += m0.Levels[i].TableBytesFlushed + m0.Levels[i].BlobBytesFlushed
-		compacted0 += m0.Levels[i].TableBytesCompacted + m0.Levels[i].BlobBytesCompacted
-		ingested0 += m0.Levels[i].TableBytesIngested
-	}
+	flushed0, compacted0, ingested0 := lsmColumns(m0)
 	ingested0L6 := m0.Levels[6].TableBytesIngested
 	wal0 := m0.WAL.BytesWritten
 
@@ -625,12 +653,7 @@ func runBulk(path string, n, payload, sstMB int, format pebble.FormatMajorVersio
 	}
 
 	m := db.Metrics()
-	var flushed, compacted, ingested uint64
-	for i := range m.Levels {
-		flushed += m.Levels[i].TableBytesFlushed + m.Levels[i].BlobBytesFlushed
-		compacted += m.Levels[i].TableBytesCompacted + m.Levels[i].BlobBytesCompacted
-		ingested += m.Levels[i].TableBytesIngested
-	}
+	flushed, compacted, ingested := lsmColumns(m)
 	flushed -= flushed0
 	compacted -= compacted0
 	ingested -= ingested0
@@ -648,9 +671,9 @@ func runBulk(path string, n, payload, sstMB int, format pebble.FormatMajorVersio
 	if wOpts.FilterPolicy != nil {
 		filterName = wOpts.FilterPolicy.Name()
 	}
-	walLine := fmt.Sprintf("wal=%d (0 expected: Ingest edits the MANIFEST, not the WAL)", wal)
+	walLine := fmt.Sprintf("wal=%d (0 expected: the metric derives from L0 bytes-in + WAL size, and a pure ingest neither flushes nor writes the WAL)", wal)
 	if wal != 0 {
-		walLine = fmt.Sprintf("wal=%d — UNEXPECTED: nonzero WAL bytes mean part of the install rode the write path; this run is not a pure ingest measurement", wal)
+		walLine = fmt.Sprintf("wal=%d — UNEXPECTED: this metric is derived from L0 bytes-in, so nonzero means a flush happened (e.g. an ingest falling back to the flushable path); this run is not a pure ingest measurement", wal)
 	}
 	rep := &harness.Report{
 		Arm: "pebble",
@@ -678,6 +701,38 @@ func runBulk(path string, n, payload, sstMB int, format pebble.FormatMajorVersio
 		),
 	}
 	fmt.Print(rep.String())
+}
+
+// lsmColumns sums the per-level flush/compact/ingest byte columns of
+// a metrics snapshot — one summing rule for every accounting site.
+func lsmColumns(m *pebble.Metrics) (flushed, compacted, ingested uint64) {
+	for i := range m.Levels {
+		flushed += m.Levels[i].TableBytesFlushed + m.Levels[i].BlobBytesFlushed
+		compacted += m.Levels[i].TableBytesCompacted + m.Levels[i].BlobBytesCompacted
+		ingested += m.Levels[i].TableBytesIngested
+	}
+	return
+}
+
+// barrierSemantics names what ckptLat actually timed per posture —
+// the two shapes are NOT directly comparable under one label: the
+// nosync barrier is a full Sync commit (batch apply + WAL append +
+// fsync in one call), while the disabled barrier times only the
+// Flush after a separate NoSync commit (barrier-pure, like the pando
+// arm's checkpoint).
+func barrierSemantics(walDisabled bool) string {
+	if walDisabled {
+		return "Flush only, barrier-pure — comparable to pando's checkpoint column"
+	}
+	return "full Sync commit incl. batch apply — NOT directly comparable to pando's barrier-pure checkpoint column"
+}
+
+// walColumnNote marks the wal column's provenance in the stack view.
+func walColumnNote(walDisabled bool) string {
+	if walDisabled {
+		return " | wal-mode=disabled: with/no-wal columns are INTENTIONALLY equal; wal zeroed by construction"
+	}
+	return " | wal is Pebble's derived estimate (L0 bytes-in + live WAL size), not measured device bytes"
 }
 
 func must(err error) {

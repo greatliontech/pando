@@ -56,14 +56,10 @@ func main() {
 		// Bulk mode is one sorted install; the batch-run knobs do not
 		// apply, and silently ignoring an EXPLICITLY SET one would
 		// accept configs batch mode refuses (defaults are fine —
-		// RejectFlags walks only flags the user passed).
-		harness.RejectFlags(map[string]bool{
-			"batches": true, "epsilon": true, "anchored": true,
-			"checkpoint-every": true, "pin": true, "maintenance": true,
-			"maint-interval": true, "maint-budget": true,
-			"sample-every": true, "series-out": true,
-			"with-chg": true, "read-phase": true, "scan-count": true,
-			"scan-span": true, "chg-horizon-frac": true, "txn-frac": true, "txn-writes": true,
+		// AllowFlags walks only flags the user passed, and refuses
+		// any outside the allow list by construction).
+		harness.AllowFlags(map[string]bool{
+			"path": true, "bulk": true, "bulk-payload": true, "pagesize": true,
 		}, "bulk mode takes only -path, -bulk, -bulk-payload, -pagesize")
 		if *bulkPayload < 8 {
 			panic("bulk-payload must be >= 8 (the per-pair uniqueness stamp is 8 bytes)")

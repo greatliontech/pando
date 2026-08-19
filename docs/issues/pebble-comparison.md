@@ -61,13 +61,33 @@ crash-durable — invoked before tugboat truncates its log. The
   already runs on that cadence.
 - Pebble, two contract-licensed configurations (both measured):
   - `wal-mode=nosync` — today's protodb shape: Pebble WAL on, NoSync
-    batches, barrier = SyncWAL on the cadence. The stack view reports
-    write amp with and without the WAL column (under tugboat the
-    engine WAL duplicates work the log already did).
+    batches, barrier = Sync commit on the cadence. The stack view
+    reports write amp with and without the WAL column (under tugboat
+    the engine WAL duplicates work the log already did).
   - `wal-mode=disabled` — the D1-exploiting shape: DisableWAL, crash
     loses the memtable and recovery replays tugboat's log above the
     recovered durable lastApplied; barrier = Flush on the cadence.
-    Measures directly what the no-WAL column estimates.
+    Measures directly what the no-WAL column estimates — and the two
+    are NOT interchangeable: review measured the disabled amp above
+    the estimate even at cadence 0, from at least two interacting
+    drivers (the cadence Flush reshaping the LSM into small L0
+    tables, and the WAL-less path's higher write rate driving more
+    background compaction per batch); no single mechanism explains
+    the gap, so neither column substitutes for the other.
+    `-checkpoint-every` is a BRACKET axis for this mode, never a
+    constant: the disabled amp is a function of the cadence×memtable
+    interplay (review measured a ~5.6x amp swing across cadences
+    16→1024 on one collection, flush column constant — the whole
+    swing is compaction), while nosync is cadence-invariant. Caveats
+    carried per run: with DisableWAL, Pebble's
+    Metrics.WAL.BytesWritten is a DERIVED number (flush input + WAL
+    size) and would report nonzero — the arm zeroes the column by
+    construction and marks the with/no-wal columns intentionally
+    equal; under nosync the wal column is likewise Pebble's derived
+    estimate, not measured device bytes. Barrier-latency columns are
+    posture-labeled: the nosync barrier is a full Sync commit (batch
+    apply included), the disabled and pando barriers are
+    barrier-pure — the report names which.
 - Secondary: fsync-per-commit (`-sync`) for the standalone embedded
   (non-consensus) mode, both engines.
 
@@ -147,8 +167,6 @@ encoding-fidelity numbers until the re-encode lands.
 
 ## Unbuilt (the reframe's remaining change sets — tracked here)
 
-- Pebble `wal-mode=disabled` (DisableWAL + Flush barrier) — the
-  D1-exploiting posture; today only NoSync + cadence sync exists.
 - Measurement 3 point reads (SeekPrefixGE / K5 — the bloom's consumer)
   and the read-at-past-ts axis; today only collapse scans and
   changed-since-T exist.

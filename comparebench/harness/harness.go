@@ -257,6 +257,23 @@ func RejectFlags(reject map[string]bool, modeMsg string) {
 	}
 }
 
+// AllowFlags panics if any explicitly set flag is NOT in allowed —
+// the structural form of RejectFlags for modes with a short allow
+// list: a newly added mode-foreign flag is refused without anyone
+// remembering to extend a deny map (exactly how a new flag once
+// slipped past a bulk-mode deny list).
+func AllowFlags(allowed map[string]bool, modeMsg string) {
+	var bad []string
+	flag.Visit(func(f *flag.Flag) {
+		if !allowed[f.Name] {
+			bad = append(bad, "-"+f.Name)
+		}
+	})
+	if len(bad) > 0 {
+		panic(fmt.Sprintf("%s; flags set: %v", modeMsg, bad))
+	}
+}
+
 // WriteSeries dumps the series as CSV.
 func WriteSeries(path string, sizes []Sample) error {
 	f, err := os.Create(path)
