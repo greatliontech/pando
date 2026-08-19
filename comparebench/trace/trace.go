@@ -178,3 +178,64 @@ func ChgKeyAt(hlc uint64) []byte {
 	binary.BigEndian.PutUint64(ck[2:], hlc)
 	return append([]byte(nil), ck[:]...)
 }
+
+// BulkGen streams the bulk-build corpus: strictly ascending keys
+// (fixed-width hex logical, one inverted-HLC version each) with
+// pooled rng payloads made per-pair-unique by an 8-byte counter
+// stamp — generation must cost noise next to the build being
+// measured, and repeated payload blocks would hand a compressing
+// rival dictionary matches (the 1024-payload pool's repeat period,
+// in pairs, exceeds any plausible compression block for every legal
+// payload size). Both arms consume this same source. Payload must be
+// at least 8 bytes for the stamp; callers enforce it up front.
+type BulkGen struct {
+	N       int
+	Payload int
+	Seed    uint64
+
+	i    int
+	hlc  uint64
+	key  []byte
+	pool [][]byte
+}
+
+// NewBulk returns the shared bulk corpus source.
+func NewBulk(n, payload int, seed uint64) *BulkGen {
+	rng := rand.New(rand.NewPCG(seed, seed^0xB01D))
+	const poolN = 1024
+	pool := make([][]byte, poolN)
+	for i := range pool {
+		p := make([]byte, payload)
+		for j := 0; j+8 <= len(p); j += 8 {
+			binary.LittleEndian.PutUint64(p[j:], rng.Uint64())
+		}
+		pool[i] = p
+	}
+	return &BulkGen{N: n, Payload: payload, Seed: seed, hlc: uint64(1) << 40, pool: pool}
+}
+
+// Next yields the next sorted pair; ok=false at the end. Returned
+// slices are valid until the following call (Load's contract).
+func (b *BulkGen) Next() (k, v []byte, ok bool) {
+	if b.i >= b.N {
+		return nil, nil, false
+	}
+	b.i++
+	b.hlc++
+	b.key = append(b.key[:0], "doc/"...)
+	var hx [16]byte
+	const digits = "0123456789abcdef"
+	n := uint64(b.i)
+	for d := 15; d >= 0; d-- {
+		hx[d] = digits[n&0xf]
+		n >>= 4
+	}
+	b.key = append(b.key, hx[:]...)
+	var sfx [12]byte
+	binary.BigEndian.PutUint64(sfx[:8], ^b.hlc)
+	binary.BigEndian.PutUint32(sfx[8:], ^uint32(0))
+	b.key = append(b.key, sfx[:]...)
+	v = b.pool[b.i&1023]
+	binary.LittleEndian.PutUint64(v, uint64(b.i)) // per-pair uniqueness stamp
+	return b.key, v, true
+}

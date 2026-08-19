@@ -77,7 +77,37 @@ func main() {
 	scanCount := flag.Int("scan-count", 2000, "read phase: number of logical-range scans")
 	scanSpan := flag.Int("scan-span", 50, "read phase: logical keys per scan (the LSM merge-overhead axis)")
 	chgHorizonFrac := flag.Float64("chg-horizon-frac", 0.10, "read phase: changed-since horizon as a trailing fraction of the run (the catch-up-depth axis)")
+	bulk := flag.Int("bulk", 0, "bulk-build mode: Load this many sorted pairs through the fresh-region builder and exit (the snapshot-install shape; rival: Pebble SST ingest)")
+	bulkPayload := flag.Int("bulk-payload", 512, "bulk mode: payload bytes per pair")
 	flag.Parse()
+	if *bulk > 0 {
+		// Bulk mode is one sorted install; the batch-run knobs do not
+		// apply, and silently ignoring an EXPLICITLY SET one would
+		// accept configs batch mode refuses (defaults are fine —
+		// flag.Visit walks only flags the user passed).
+		batchOnly := map[string]bool{
+			"batches": true, "epsilon": true, "anchored": true,
+			"checkpoint-every": true, "pin": true, "maintenance": true,
+			"maint-interval": true, "maint-budget": true,
+			"sample-every": true, "series-out": true,
+			"with-chg": true, "read-phase": true, "scan-count": true,
+			"scan-span": true, "chg-horizon-frac": true,
+		}
+		var bad []string
+		flag.Visit(func(f *flag.Flag) {
+			if batchOnly[f.Name] {
+				bad = append(bad, "-"+f.Name)
+			}
+		})
+		if len(bad) > 0 {
+			panic(fmt.Sprintf("bulk mode takes only -path, -bulk, -bulk-payload, -pagesize; batch-run flags set: %v", bad))
+		}
+		if *bulkPayload < 8 {
+			panic("bulk-payload must be >= 8 (the per-pair uniqueness stamp is 8 bytes)")
+		}
+		runBulk(*path, *bulk, *bulkPayload, *pageSize)
+		return
+	}
 	if *batches <= 0 {
 		panic("batches must be > 0")
 	}
@@ -412,6 +442,66 @@ func fileNote(readPhase bool) string {
 		return "note: phys excludes Close()'s tail writes; file= is the pre-read-phase size; the headline latency line is the PRE-PIN window (whole run when no pin)"
 	}
 	return "note: phys excludes Close()'s tail writes; file includes them; the headline latency line is the PRE-PIN window (whole run when no pin)"
+}
+
+// runBulk is the snapshot-install measurement: one sync-per-commit
+// durable commit installing n sorted pairs through Load (the
+// bottom-up fresh-region builder), corpus from the shared
+// trace.BulkGen so both arms ingest identical bytes.
+func runBulk(path string, n, payload, pageSize int) {
+	_ = os.Remove(path)
+	db, err := pando.Open(path, pando.Options{PageSize: pageSize})
+	must(err)
+	const seed = 0xB01DFACE
+	// Generator baseline: the corpus source's own cost, reported
+	// beside the build so the reader can subtract it (it runs inside
+	// the timed region — Load pulls lazily).
+	base := trace.NewBulk(n, payload, seed)
+	b0 := time.Now()
+	for {
+		if _, _, ok := base.Next(); !ok {
+			break
+		}
+	}
+	genOnly := time.Since(b0)
+
+	gen := trace.NewBulk(n, payload, seed)
+	var logicalBytes uint64
+	physStart := db.Stats().WrittenBytes
+	t0 := time.Now()
+	must(db.Update(func(tx *pando.Tx) error {
+		tr, err := tx.CreateTree("data", pando.TreeConfig{SuffixWidth: 12})
+		if err != nil {
+			return err
+		}
+		return tr.Load(func() ([]byte, []byte, bool, error) {
+			k, v, ok := gen.Next()
+			if !ok {
+				return nil, nil, false, nil
+			}
+			logicalBytes += uint64(len(k) + len(v))
+			return k, v, true, nil
+		})
+	}))
+	elapsed := time.Since(t0)
+	phys := db.Stats().WrittenBytes - physStart
+	must(db.Close())
+	st, _ := os.Stat(path)
+	rep := &harness.Report{
+		Arm: "pando",
+		Config: map[string]any{
+			"mode": "bulk", "pairs": n, "pagesize": pageSize,
+			"payload": payload, "seed": seed,
+		},
+		Logical: logicalBytes, Physical: phys, FileSize: st.Size(),
+		Elapsed: elapsed,
+		Extra: []string{
+			fmt.Sprintf("ns/pair=%.0f pairs/s=%.0f", float64(elapsed.Nanoseconds())/float64(n), float64(n)/elapsed.Seconds()),
+			fmt.Sprintf("generator-baseline=%s (%.0f ns/pair; runs inside the timed region — subtract for the build alone)", genOnly, float64(genOnly.Nanoseconds())/float64(n)),
+			"posture: one sync-per-commit durable commit; phys excludes Close()'s tail writes, file includes them",
+		},
+	}
+	fmt.Print(rep.String())
 }
 
 func must(err error) {
