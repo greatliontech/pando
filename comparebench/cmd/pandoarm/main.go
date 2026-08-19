@@ -72,9 +72,17 @@ func main() {
 	maintBudget := flag.Int("maint-budget", 512, "maintenance compaction budget (pages per step)")
 	sampleEvery := flag.Int("sample-every", 0, "sample file size every N batches (0 = batches/200) for the growth series")
 	seriesOut := flag.String("series-out", "", "write the (batch,size) series as CSV to this file")
+	withChg := flag.Bool("with-chg", false, "trace writes a change-feed entry per doc write (changed-since-T needs it; NOT write-amp-comparable with runs without it)")
+	readPhase := flag.Bool("read-phase", false, "after the write run: logical-range scans and (with -with-chg) a changed-since-T scan")
+	scanCount := flag.Int("scan-count", 2000, "read phase: number of logical-range scans")
+	scanSpan := flag.Int("scan-span", 50, "read phase: logical keys per scan (the LSM merge-overhead axis)")
+	chgHorizonFrac := flag.Float64("chg-horizon-frac", 0.10, "read phase: changed-since horizon as a trailing fraction of the run (the catch-up-depth axis)")
 	flag.Parse()
 	if *batches <= 0 {
 		panic("batches must be > 0")
+	}
+	if *chgHorizonFrac <= 0 || *chgHorizonFrac > 1 {
+		panic("chg-horizon-frac must be in (0, 1]")
 	}
 	if *pin > 0 && *batches < 2 {
 		panic("a pin needs at least 2 batches (one pre-pin)")
@@ -106,11 +114,17 @@ func main() {
 				return err
 			}
 		}
+		if *withChg {
+			if _, err := tx.CreateTree("chg", pando.TreeConfig{}); err != nil {
+				return err
+			}
+		}
 		_, err := tx.CreateTree("meta", pando.TreeConfig{})
 		return err
 	}))
 
 	tcfg := trace.Default()
+	tcfg.WithChg = *withChg
 	gen := trace.New(tcfg)
 	// Measurement 2(c): the latency effect of the pin is a windowed
 	// question — one series per phase.
@@ -210,8 +224,93 @@ func main() {
 	elapsed := time.Since(start)
 	stats := db.Stats()
 	phys := stats.WrittenBytes - physStart
+
+	// The read phase (the charter's gains-side quantification), over
+	// the freshly written dataset, before Close.
+	var readLines []string
+	var sizeBeforeRead int64
+	if *readPhase {
+		if fst, err := os.Stat(*path); err == nil {
+			sizeBeforeRead = fst.Size()
+		}
+		// Logical-range scans: the index-walk / FK-probe shape — land
+		// on a random logical key's newest version, walk S logical
+		// keys forward via NextLogical. WARM posture: the write run
+		// just touched this data; these are resident-read numbers,
+		// equally warm for both arms.
+		scans, span := *scanCount, *scanSpan
+		scanLat := &harness.Latencies{}
+		entries := 0
+		s0 := time.Now()
+		for r := 0; r < scans; r++ {
+			probe := fmt.Appendf(nil, "doc/%08x", uint32(r)*2654435761%uint32(tcfg.LogicalKeys))
+			t0 := time.Now()
+			must(db.View(func(tx *pando.Tx) error {
+				tr, err := tx.Tree("data")
+				if err != nil {
+					return err
+				}
+				c := tr.Cursor()
+				n := 0
+				for ok := c.SeekGE(probe); ok && n < span; ok = c.NextLogical() {
+					if _, err := c.Value(); err != nil {
+						return err
+					}
+					n++
+					entries++
+				}
+				return c.Err()
+			}))
+			scanLat.Add(time.Since(t0))
+		}
+		scanDur := time.Since(s0)
+		rate := "n/a"
+		if scanDur > 0 && entries > 0 {
+			rate = fmt.Sprintf("%.0f", float64(entries)/scanDur.Seconds())
+		}
+		readLines = append(readLines, fmt.Sprintf(
+			"logical-scan (warm): %d scans x %d keys, p50=%s p99=%s, %s logical-keys/s",
+			scans, span, scanLat.PercentileStr(0.50), scanLat.PercentileStr(0.99), rate))
+		if *withChg {
+			// changed-since-T: one forward scan of the chg tree's
+			// trailing fraction — the change-feed catch-up shape. The
+			// scan touches every value (a rival feed carries payload).
+			span := gen.HLC() - (uint64(1) << 40)
+			horizon := gen.HLC() - uint64(float64(span)**chgHorizonFrac)
+			t0 := time.Now()
+			n := 0
+			must(db.View(func(tx *pando.Tx) error {
+				tr, err := tx.Tree("chg")
+				if err != nil {
+					return err
+				}
+				c := tr.Cursor()
+				for ok := c.SeekGE(trace.ChgKeyAt(horizon)); ok; ok = c.Next() {
+					if _, err := c.Value(); err != nil {
+						return err
+					}
+					n++
+				}
+				return c.Err()
+			}))
+			d := time.Since(t0)
+			rate := "n/a"
+			if d > 0 && n > 0 {
+				rate = fmt.Sprintf("%.0f", float64(n)/d.Seconds())
+			}
+			readLines = append(readLines, fmt.Sprintf(
+				"changed-since-T (warm, trailing %.0f%%): %d entries in %s, %s entries/s",
+				*chgHorizonFrac*100, n, d, rate))
+		}
+	}
 	must(db.Close())
 	st, _ := os.Stat(*path)
+	fileSize := st.Size()
+	if *readPhase && sizeBeforeRead > 0 {
+		// file= reflects the pre-read-phase size: maintenance ticks
+		// during reads would otherwise land in file but not in phys.
+		fileSize = sizeBeforeRead
+	}
 
 	rep := &harness.Report{
 		Arm: "pando",
@@ -224,15 +323,23 @@ func main() {
 			"batch-ops": tcfg.BatchOps, "doc-bytes": fmt.Sprintf("%d-%d", tcfg.DocMin, tcfg.DocMax),
 			"index-per-doc": tcfg.IndexPerDoc,
 		},
-		Logical: gen.LogicalBytes, Physical: phys, FileSize: st.Size(),
+		Logical: gen.LogicalBytes, Physical: phys, FileSize: fileSize,
 		Elapsed: elapsed, Batches: *batches, Lat: preLat,
 		Extra: []string{
 			fmt.Sprintf("repeat-write-fraction=%.3f (version-append share of doc writes)", float64(gen.RepeatWrites)/float64(gen.Writes)),
 			fmt.Sprintf("reused-pages=%d released-pages=%d (reclaim active iff > 0)", stats.ReusedPages, stats.ReleasedPages),
 			fmt.Sprintf("checkpoints=%d checkpoint-p50=%s checkpoint-p99=%s (cost also inside the triggering batch's sample)", ckptLat.N(), ckptLat.Percentile(0.50), ckptLat.Percentile(0.99)),
-			"note: phys excludes Close()'s tail writes; file includes them; the headline latency line is the PRE-PIN window (whole run when no pin)",
+			fileNote(*readPhase),
 		},
 	}
+	rep.Config["with-chg"] = *withChg
+	rep.Config["read-phase"] = *readPhase
+	if *readPhase {
+		rep.Config["scan-count"] = *scanCount
+		rep.Config["scan-span"] = *scanSpan
+		rep.Config["chg-horizon-frac"] = *chgHorizonFrac
+	}
+	rep.Extra = append(rep.Extra, readLines...)
 	if pinBatch >= 0 && !pinAt.IsZero() {
 		rep.Extra = append(rep.Extra, fmt.Sprintf(
 			"pin: sizeAtPin=%d sizeAtRelease=%d growthDuringPin=%d heldFor=%s release-drain=%s",
@@ -297,6 +404,14 @@ func main() {
 		rep.Extra = append(rep.Extra, "series-out="+*seriesOut)
 	}
 	fmt.Print(rep.String())
+}
+
+// fileNote states what the file= number covers for this run shape.
+func fileNote(readPhase bool) string {
+	if readPhase {
+		return "note: phys excludes Close()'s tail writes; file= is the pre-read-phase size; the headline latency line is the PRE-PIN window (whole run when no pin)"
+	}
+	return "note: phys excludes Close()'s tail writes; file includes them; the headline latency line is the PRE-PIN window (whole run when no pin)"
 }
 
 func must(err error) {

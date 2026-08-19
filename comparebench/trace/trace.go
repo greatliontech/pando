@@ -5,7 +5,8 @@
 // they exist).
 //
 // Shape modeled: writes arrive as raft-apply BATCHES, one atomic
-// multi-tree batch per applied entry (data + index + meta); keys are
+// multi-tree batch per applied entry (data + index + opt-in chg +
+// meta); keys are
 // HLC-version-suffixed with the bare 12-byte inverted HLC, so a
 // logical key's versions are byte-adjacent and new versions are
 // inserts NEXT TO existing keys; values are small-to-medium documents
@@ -46,6 +47,12 @@ type Config struct {
 	DocMax      int
 	IndexPerDoc int // index entries per document write
 	IndexVal    int // index entry payload size
+	// WithChg adds one change-feed entry per document write to a chg
+	// tree, keyed by ASCENDING HLC (plain big-endian, unlike the
+	// version suffixes) so changed-since-T is a forward scan from T.
+	// Off by default: it grows per-batch logical bytes, so runs with
+	// and without it are not write-amp-comparable.
+	WithChg bool
 }
 
 // Default is the modeled distribution set. LogicalKeys is sized so a
@@ -64,7 +71,9 @@ func Default() Config {
 }
 
 // Gen streams batches deterministically. Each Next allocates fresh
-// memory; the caller owns the returned batch indefinitely.
+// memory; the caller owns the returned batch indefinitely. HLC
+// exposes the generator's clock so a read phase can pick a
+// changed-since horizon that exists in the data.
 type Gen struct {
 	cfg     Config
 	rng     *rand.Rand
@@ -119,6 +128,26 @@ func (g *Gen) Next() Batch {
 		}
 		ops = append(ops, Op{Tree: "data", Key: docKey, Val: val})
 		g.LogicalBytes += uint64(len(docKey) + len(val))
+		if g.cfg.WithChg {
+			// Key mirrors protodb's chg layout: a 12-byte commit-HLC
+			// field (8-byte wall here, 4-byte logical zeroed — the
+			// trace clock is one counter) plus a 4-byte disambiguator
+			// standing in for their seq. The value carries the
+			// {coll_id, pk, op}-class payload (~20B) — an empty value
+			// would measure a degenerate densest-page shape no rival
+			// feed can match.
+			var ck [2 + 12 + 4]byte
+			ck[0], ck[1] = 'c', '/'
+			binary.BigEndian.PutUint64(ck[2:], g.hlc)
+			binary.BigEndian.PutUint32(ck[10:], 0)
+			binary.BigEndian.PutUint32(ck[14:], logical)
+			cv := make([]byte, 20)
+			binary.LittleEndian.PutUint64(cv, g.rng.Uint64())
+			binary.LittleEndian.PutUint64(cv[8:], g.rng.Uint64())
+			binary.LittleEndian.PutUint32(cv[16:], g.rng.Uint32())
+			ops = append(ops, Op{Tree: "chg", Key: append([]byte(nil), ck[:]...), Val: cv})
+			g.LogicalBytes += uint64(len(ck) + len(cv))
+		}
 		for x := 0; x < g.cfg.IndexPerDoc; x++ {
 			// Scatter by term-hash: index locality must not mirror
 			// document locality.
@@ -136,4 +165,16 @@ func (g *Gen) Next() Batch {
 	ops = append(ops, Op{Tree: "meta", Key: []byte("lastApplied"), Val: la})
 	g.LogicalBytes += uint64(len("lastApplied") + len(la))
 	return Batch{Ops: ops}
+}
+
+// HLC is the generator's current clock value.
+func (g *Gen) HLC() uint64 { return g.hlc }
+
+// ChgKeyAt builds the chg-tree key prefix (through the 12-byte HLC
+// field) for a given horizon — the changed-since-T seek target.
+func ChgKeyAt(hlc uint64) []byte {
+	var ck [14]byte
+	ck[0], ck[1] = 'c', '/'
+	binary.BigEndian.PutUint64(ck[2:], hlc)
+	return append([]byte(nil), ck[:]...)
 }
