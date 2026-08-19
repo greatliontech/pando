@@ -12,6 +12,7 @@ package main
 import (
 	"flag"
 	"fmt"
+	"maps"
 	"os"
 	"time"
 
@@ -38,6 +39,8 @@ func main() {
 	scanCount := flag.Int("scan-count", 2000, "read phase: number of logical-range scans")
 	scanSpan := flag.Int("scan-span", 50, "read phase: logical keys per scan (the LSM merge-overhead axis)")
 	chgHorizonFrac := flag.Float64("chg-horizon-frac", 0.10, "read phase: changed-since horizon as a trailing fraction of the run (the catch-up-depth axis)")
+	txnFrac := flag.Float64("txn-frac", 0, "share of doc writes routed through the replicated intent tail (intent set -> resolve+delete+txn record; NOT write-amp-comparable across different values)")
+	txnWrites := flag.Int("txn-writes", 1, "intent writes per transaction record (the txn-record-churn bracket knob)")
 	bulk := flag.Int("bulk", 0, "bulk-build mode: Load this many sorted pairs through the fresh-region builder and exit (the snapshot-install shape; rival: Pebble SST ingest)")
 	bulkPayload := flag.Int("bulk-payload", 512, "bulk mode: payload bytes per pair")
 	flag.Parse()
@@ -60,7 +63,7 @@ func main() {
 			"maint-interval": true, "maint-budget": true,
 			"sample-every": true, "series-out": true,
 			"with-chg": true, "read-phase": true, "scan-count": true,
-			"scan-span": true, "chg-horizon-frac": true,
+			"scan-span": true, "chg-horizon-frac": true, "txn-frac": true, "txn-writes": true,
 		}, "bulk mode takes only -path, -bulk, -bulk-payload, -pagesize")
 		if *bulkPayload < 8 {
 			panic("bulk-payload must be >= 8 (the per-pair uniqueness stamp is 8 bytes)")
@@ -102,22 +105,27 @@ func main() {
 		panic("epsilon: off|mid|high")
 	}
 	must(db.Update(func(tx *pando.Tx) error {
-		for _, name := range []string{"data", "index"} {
-			if _, err := tx.CreateTree(name, cfg); err != nil {
+		// The tree set derives from the trace's own keyspace table —
+		// versioned keyspaces get the suffix/epsilon config, the rest
+		// are plain. Unused trees (chg without -with-chg) stay empty:
+		// a few registry bytes, symmetric to Pebble's prefix layout
+		// carrying every class in one keyspace.
+		for _, ks := range trace.Keyspaces() {
+			tc := pando.TreeConfig{}
+			if ks.Versioned() {
+				tc = cfg
+			}
+			if _, err := tx.CreateTree(trace.PandoTree(ks), tc); err != nil {
 				return err
 			}
 		}
-		if *withChg {
-			if _, err := tx.CreateTree("chg", pando.TreeConfig{}); err != nil {
-				return err
-			}
-		}
-		_, err := tx.CreateTree("meta", pando.TreeConfig{})
-		return err
+		return nil
 	}))
 
 	tcfg := trace.Default()
 	tcfg.WithChg = *withChg
+	tcfg.TxnFrac = *txnFrac
+	tcfg.TxnWrites = *txnWrites
 	gen := trace.New(tcfg)
 	// Measurement 2(c): the latency effect of the pin is a windowed
 	// question — one series per phase.
@@ -205,8 +213,16 @@ func main() {
 					return err
 				}
 				if op.Delete {
-					if _, err := tr.Delete(keys[j]); err != nil {
+					found, err := tr.Delete(keys[j])
+					if err != nil {
 						return err
+					}
+					// The trace only deletes live keys (the intent
+					// refcount defers the delete to the last pending
+					// resolve), so a miss is a key-encoding or engine
+					// delete fault, never workload noise.
+					if !found {
+						panic("delete of missing key — encoder/engine delete fault")
 					}
 					continue
 				}
@@ -377,6 +393,36 @@ func main() {
 		}
 		readLines = append(readLines, harness.FingerprintLine(scanFP, chgFP, scanRecords, chgRecords))
 	}
+	// End-of-run intent/txn residue, untimed: the delete path's only
+	// oracle (the read phase never scans these keyspaces).
+	resIntent, resTxn := harness.NewFingerprint(), harness.NewFingerprint()
+	intentN, txnN := 0, 0
+	must(db.View(func(tx *pando.Tx) error {
+		for _, sc := range []struct {
+			name string
+			fp   *harness.Fingerprint
+			n    *int
+		}{{"intent", resIntent, &intentN}, {"txn", resTxn, &txnN}} {
+			tr, err := tx.Tree(sc.name)
+			if err != nil {
+				return err
+			}
+			c := tr.Cursor()
+			for ok := c.First(); ok; ok = c.Next() {
+				v, err := c.Value()
+				if err != nil {
+					return err
+				}
+				sc.fp.AddRecord(c.Key(), v)
+				*sc.n++
+			}
+			if err := c.Err(); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
+	readLines = append(readLines, harness.ResidueLine(intentN, txnN, resIntent, resTxn))
 	must(db.Close())
 	st, _ := os.Stat(*path)
 	fileSize := st.Size()
@@ -393,22 +439,16 @@ func main() {
 			"anchored": *anchored, "checkpoint-every": *ckptEvery, "pin": pin.String(),
 			"maintenance": *maint, "maint-interval": maintInterval.String(),
 			"maint-budget": *maintBudget, "sample-every": se,
-			"trace-seed": tcfg.Seed, "logical-keys": tcfg.LogicalKeys,
-			"batch-ops": tcfg.BatchOps, "doc-bytes": fmt.Sprintf("%d-%d", tcfg.DocMin, tcfg.DocMax),
-			"index-per-doc": tcfg.IndexPerDoc,
 		},
 		Logical: logicalBytes, Physical: phys, FileSize: fileSize,
 		Elapsed: elapsed, Batches: *batches, Lat: preLat,
-		Extra: []string{
-			fmt.Sprintf("logical-denominators: encoded=%d (per-arm encoding — the writeamp= headline; arms' encodings differ, so cross-arm writeamp= compares different denominators) | content=%d writeamp-content=%.2f (encoding-free cross-arm denominator: class-local key + value)",
-				logicalBytes, contentBytes, float64(phys)/float64(contentBytes)),
-			fmt.Sprintf("repeat-write-fraction=%.3f (version-append share of doc writes)", float64(gen.RepeatWrites)/float64(gen.Writes)),
+		Extra: append(harness.TraceLines(gen, tcfg, logicalBytes, contentBytes, phys),
 			fmt.Sprintf("reused-pages=%d released-pages=%d (reclaim active iff > 0)", stats.ReusedPages, stats.ReleasedPages),
 			fmt.Sprintf("checkpoints=%d checkpoint-p50=%s checkpoint-p99=%s (cost also inside the triggering batch's sample)", ckptLat.N(), ckptLat.PercentileStr(0.50), ckptLat.PercentileStr(0.99)),
 			fileNote(*readPhase),
-		},
+		),
 	}
-	rep.Config["with-chg"] = *withChg
+	maps.Copy(rep.Config, harness.TraceConfig(tcfg))
 	rep.Config["read-phase"] = *readPhase
 	if *readPhase {
 		rep.Config["scan-count"] = *scanCount

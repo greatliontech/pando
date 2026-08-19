@@ -25,6 +25,7 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"sync/atomic"
@@ -53,6 +54,8 @@ func main() {
 	scanCount := flag.Int("scan-count", 2000, "read phase: number of logical-range scans")
 	scanSpan := flag.Int("scan-span", 50, "read phase: logical keys per scan")
 	chgHorizonFrac := flag.Float64("chg-horizon-frac", 0.10, "read phase: changed-since horizon fraction")
+	txnFrac := flag.Float64("txn-frac", 0, "share of doc writes routed through the replicated intent tail (intent set -> resolve+delete+txn record; NOT write-amp-comparable across different values)")
+	txnWrites := flag.Int("txn-writes", 1, "intent writes per transaction record (the txn-record-churn bracket knob)")
 	bulk := flag.Int("bulk", 0, "bulk-build mode: write this many sorted pairs as external sstables and Ingest them, then exit (the snapshot-install shape; rival: pando's fresh-region Load)")
 	bulkPayload := flag.Int("bulk-payload", 512, "bulk mode: payload bytes per pair")
 	bulkSSTMB := flag.Int("bulk-sst-mb", 64, "bulk mode: target sstable size in MiB (files roll at this estimate)")
@@ -75,7 +78,7 @@ func main() {
 			"batches": true, "sync": true, "checkpoint-every": true,
 			"pin": true, "efos": true, "sample-every": true,
 			"series-out": true, "with-chg": true, "read-phase": true,
-			"scan-count": true, "scan-span": true, "chg-horizon-frac": true,
+			"scan-count": true, "scan-span": true, "chg-horizon-frac": true, "txn-frac": true, "txn-writes": true,
 		}, "bulk mode takes only -path, -bulk, -bulk-payload, -bulk-sst-mb, -bulk-format")
 		if *bulkPayload < 8 {
 			panic("bulk-payload must be >= 8 (the per-pair uniqueness stamp is 8 bytes)")
@@ -132,6 +135,8 @@ func main() {
 
 	tcfg := trace.Default()
 	tcfg.WithChg = *withChg
+	tcfg.TxnFrac = *txnFrac
+	tcfg.TxnWrites = *txnWrites
 	gen := trace.New(tcfg)
 	preLat, pinLat, postLat := &harness.Latencies{}, &harness.Latencies{}, &harness.Latencies{}
 	ckptLat := &harness.Latencies{}
@@ -351,6 +356,25 @@ func main() {
 		}
 		readLines = append(readLines, harness.FingerprintLine(scanFP, chgFP, scanRecords, chgRecords))
 	}
+	// End-of-run intent/txn residue, untimed: the delete path's only
+	// oracle (the read phase never scans these keyspaces).
+	resIntent, resTxn := harness.NewFingerprint(), harness.NewFingerprint()
+	intentN, txnN := 0, 0
+	for _, sc := range []struct {
+		ks trace.Keyspace
+		fp *harness.Fingerprint
+		n  *int
+	}{{trace.KSIntent, resIntent, &intentN}, {trace.KSTxn, resTxn, &txnN}} {
+		pfx := trace.PebblePrefix(sc.ks)
+		it, err := db.NewIter(&pebble.IterOptions{LowerBound: []byte(pfx), UpperBound: trace.PebblePrefixEnd(sc.ks)})
+		must(err)
+		for ok := it.First(); ok; ok = it.Next() {
+			sc.fp.AddRecord(it.Key()[len(pfx):], it.Value())
+			*sc.n++
+		}
+		must(it.Close())
+	}
+	readLines = append(readLines, harness.ResidueLine(intentN, txnN, resIntent, resTxn))
 
 	// LSM write amp is a steady-state number: work deferred into
 	// compaction debt at run end would deflate it. Report the debt so
@@ -391,31 +415,26 @@ func main() {
 		Config: map[string]any{
 			"batches": *batches, "sync": syncMode, "checkpoint-every": *ckptEvery,
 			"pin": pin.String(), "efos": *efos, "sample-every": se,
-			"with-chg": *withChg, "read-phase": *readPhase,
+			"read-phase":     *readPhase,
 			"pebble-version": "v2.1.6",
 			"pebble-options": fmt.Sprintf("mvcc config at format=%s (split comparer, prefix bloom 10 bits/key, HLC block-property collector — mvcc.go): memtable=%d l0-compaction-threshold=%d lbase-max=%d cache=%d compaction-concurrency=%d-%d; default compression (corpus is rng-incompressible by design)",
 				opts.FormatMajorVersion, opts.MemTableSize, opts.L0CompactionThreshold, opts.LBaseMaxBytes, opts.CacheSize, ccLo, ccHi),
-			"layout-note": "one merged keyspace (prefix-disjoint); pando uses four separate trees — each engine's native idiom",
-			"trace-seed":  tcfg.Seed, "logical-keys": tcfg.LogicalKeys,
-			"batch-ops": tcfg.BatchOps, "doc-bytes": fmt.Sprintf("%d-%d", tcfg.DocMin, tcfg.DocMax),
-			"index-per-doc": tcfg.IndexPerDoc,
+			"layout-note": "one merged keyspace (prefix-disjoint); pando uses per-class trees — each engine's native idiom",
 		},
 		Logical: logicalBytes, Physical: physWithWAL, FileSize: int64(fileSize),
 		Elapsed: elapsed, Batches: *batches, Lat: preLat,
-		Extra: []string{
+		Extra: append(harness.TraceLines(gen, tcfg, logicalBytes, contentBytes, physWithWAL),
 			fmt.Sprintf("stack-view: phys-with-wal=%d (amp %.2f) | phys-no-wal=%d (amp %.2f) | wal=%d flush=%d compact=%d ingest=%d",
 				physWithWAL, float64(physWithWAL)/float64(logicalBytes),
 				physNoWAL, float64(physNoWAL)/float64(logicalBytes),
 				wal, flushed, compacted, ingested),
-			fmt.Sprintf("logical-denominators: encoded=%d (per-arm encoding — the writeamp= headline; arms' encodings differ, so cross-arm writeamp= compares different denominators) | content=%d writeamp-content=%.2f (encoding-free cross-arm denominator: class-local key + value)",
-				logicalBytes, contentBytes, float64(physWithWAL)/float64(contentBytes)),
-			fmt.Sprintf("repeat-write-fraction=%.3f (version-append share of doc writes)", float64(gen.RepeatWrites)/float64(gen.Writes)),
 			fmt.Sprintf("sync-commits=%d sync-p50=%s sync-p99=%s (cost also inside the triggering batch's sample)", ckptLat.N(), ckptLat.PercentileStr(0.50), ckptLat.PercentileStr(0.99)),
 			fmt.Sprintf("compact-debt-at-end=%d bytes (deferred LSM work not yet in the compacted column; under the default single compactor a fast writer holds a NONZERO plateau — steady state means stable across runs, not zero)", compactDebt),
 			"note: the headline latency line is the PRE-PIN window (whole run when no pin); Physical/writeamp above use the WITH-WAL column — the stack view line carries both; file= includes Pebble's WAL and unreclaimed obsolete files (pando has neither)",
 			"note: Pebble defers flush+compaction to background threads — that work appears in NO latency sample here, while pando pays its page writes inline at commit/checkpoint; weigh the latency columns with the phys columns, not alone",
-		},
+		),
 	}
+	maps.Copy(rep.Config, harness.TraceConfig(tcfg))
 	if *readPhase {
 		rep.Config["scan-count"] = *scanCount
 		rep.Config["scan-span"] = *scanSpan

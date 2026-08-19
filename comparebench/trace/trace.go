@@ -83,6 +83,27 @@ type Config struct {
 	// grows per-batch logical bytes, so runs with and without it are
 	// not write-amp-comparable.
 	WithChg bool
+	// TxnFrac routes this share of doc writes through the replicated
+	// intent tail (mvcc.md §Intents; charter §The write stream): the
+	// write's batch carries an intent-set (plain intent/ key, value =
+	// envelope header + doc payload); ResolveDelay batches later the
+	// commit resolves it — version write + index entries (+ chg) at
+	// the RESOLVE batch's commit TS, intent delete (deferred while a
+	// newer intent on the same logical key is still pending), and,
+	// at a txn's LAST write, its txn-record set — cleaned another
+	// ResolveDelay later. 0 = every write is the direct tail. Runs
+	// with different TxnFrac are not write-amp-comparable.
+	TxnFrac float64
+	// ResolveDelay is the batch distance from intent-set to resolve
+	// (and resolve to txn-record cleanup). Default() carries 1.
+	ResolveDelay int
+	// TxnWrites groups this many consecutive intent writes into one
+	// transaction (one txn record per group, set at the last write's
+	// resolve). 1 = one txn per write, the maximal txn-record churn;
+	// protodb transactions span many writes, so this knob brackets a
+	// modeling choice the txn-record churn is sensitive to.
+	// Default() carries 1.
+	TxnWrites int
 }
 
 // Default is the modeled distribution set. LogicalKeys is sized so a
@@ -90,13 +111,15 @@ type Config struct {
 // charter's discriminating premise — is exercised, not just insert.
 func Default() Config {
 	return Config{
-		Seed:        0xBEEF,
-		LogicalKeys: 50000,
-		BatchOps:    16,
-		DocMin:      256,
-		DocMax:      2048,
-		IndexPerDoc: 2,
-		IndexVal:    24,
+		Seed:         0xBEEF,
+		LogicalKeys:  50000,
+		BatchOps:     16,
+		DocMin:       256,
+		DocMax:       2048,
+		IndexPerDoc:  2,
+		IndexVal:     24,
+		ResolveDelay: 1,
+		TxnWrites:    1,
 	}
 }
 
@@ -112,10 +135,43 @@ type Gen struct {
 	rng     *rand.Rand
 	hlc     uint64
 	touched []bool
+	pending []pendingTxn
+	// liveIntents counts pending (unresolved) intents per logical
+	// key: a resolve emits the intent point-delete only when it is
+	// the LAST pending intent on that key — an earlier resolve must
+	// not destroy a newer txn's live envelope (reachable whenever
+	// two in-flight intents overlap: same batch, or any
+	// ResolveDelay > 1 window).
+	liveIntents map[uint32]int
+	// curTxnID/curTxnLeft group consecutive intent writes into
+	// TxnWrites-sized transactions.
+	curTxnID   []byte
+	curTxnLeft int
 
 	Batches      uint64
 	Writes       uint64
 	RepeatWrites uint64
+	// DocWrites counts doc writes INITIATED (direct or intent-set);
+	// Writes counts committed versions (direct + resolves), so an
+	// intent write appears in Writes only once its resolve lands.
+	DocWrites uint64
+	// IntentWrites counts doc writes routed through the intent tail.
+	IntentWrites uint64
+	// TxnRecords counts txn-record sets (one per completed group).
+	TxnRecords uint64
+}
+
+// pendingTxn is an intent awaiting its resolve batch (stage
+// resolve), then a txn record awaiting cleanup (stage txnGC).
+type pendingTxn struct {
+	due     uint64
+	stage   uint8 // 0 = resolve, 1 = txnGC
+	logical uint32
+	val     []byte // doc payload (stage resolve)
+	txnID   []byte
+	// lastOfTxn marks the group's final write: its resolve carries
+	// the txn-record set and queues the record's cleanup.
+	lastOfTxn bool
 }
 
 // New returns a generator over cfg.
@@ -123,32 +179,51 @@ func New(cfg Config) *Gen {
 	if cfg.LogicalKeys <= 0 || cfg.DocMax < cfg.DocMin {
 		panic("trace: invalid config")
 	}
+	if cfg.TxnFrac < 0 || cfg.TxnFrac > 1 {
+		panic("trace: TxnFrac must be in [0, 1]")
+	}
+	// No silent defaulting: a zero or negative value would run a
+	// wrong workload under a config echo that looks valid (negative
+	// TxnWrites never completes a group — zero txn records; negative
+	// ResolveDelay wraps due past uint64 — every envelope leaks).
+	// Default() carries the 1s; New refuses anything below.
+	if cfg.ResolveDelay < 1 {
+		panic("trace: ResolveDelay must be >= 1 (Default carries 1)")
+	}
+	if cfg.TxnWrites < 1 {
+		panic("trace: TxnWrites must be >= 1 (Default carries 1)")
+	}
 	return &Gen{
-		cfg:     cfg,
-		rng:     rand.New(rand.NewPCG(cfg.Seed, cfg.Seed^0x9E37)),
-		hlc:     uint64(1) << 40,
-		touched: make([]bool, cfg.LogicalKeys),
+		cfg:         cfg,
+		rng:         rand.New(rand.NewPCG(cfg.Seed, cfg.Seed^0x9E37)),
+		hlc:         uint64(1) << 40,
+		touched:     make([]bool, cfg.LogicalKeys),
+		liveIntents: make(map[uint32]int),
 	}
 }
 
 // Next produces the next apply batch. One hlc tick per batch: every
-// versioned op in the batch carries the batch's commit TS.
+// versioned op in the batch carries the batch's commit TS. A batch
+// carries, in order: the txn stages that fall due this batch
+// (resolves — committed doc form + intent delete + txn record — then
+// txn-record cleanups), then the batch's new doc writes (direct, or
+// intent-set with the resolve queued), then lastApplied.
 func (g *Gen) Next() Batch {
 	g.Batches++
 	g.hlc++
 	ts := g.hlc
-	ops := make([]Op, 0, g.cfg.BatchOps*(2+g.cfg.IndexPerDoc)+1)
-	for i := 0; i < g.cfg.BatchOps; i++ {
-		logical := g.rng.Uint32N(uint32(g.cfg.LogicalKeys))
+	ops := make([]Op, 0, g.cfg.BatchOps*(6+g.cfg.IndexPerDoc)+1)
+
+	// emitDoc appends the COMMITTED form of one doc write at this
+	// batch's TS: the data version, the chg entry, the index entries.
+	// Both the direct tail and a resolve go through it, so the
+	// version-write counters mean the same thing on every path.
+	emitDoc := func(logical uint32, val []byte) {
 		g.Writes++
 		if g.touched[logical] {
 			g.RepeatWrites++
 		}
 		g.touched[logical] = true
-		val := make([]byte, g.cfg.DocMin+g.rng.IntN(g.cfg.DocMax-g.cfg.DocMin+1))
-		for j := 0; j+8 <= len(val); j += 8 {
-			binary.LittleEndian.PutUint64(val[j:], g.rng.Uint64())
-		}
 		ops = append(ops, Op{KS: KSData, Logical: fmt.Appendf(nil, "%08x", logical), TS: ts, Val: val})
 		if g.cfg.WithChg {
 			// Key body mirrors protodb's chg layout: a 12-byte
@@ -156,9 +231,12 @@ func (g *Gen) Next() Batch {
 			// zeroed — the trace clock is one counter) plus a 4-byte
 			// disambiguator standing in for their seq (the doc id:
 			// entries within one batch share the commit TS, so they
-			// order by doc id rather than write order, and a doc
-			// written twice in one batch collapses its entry —
-			// ~0.24% of batches at the default shape). The value
+			// order by doc id rather than write order, and two
+			// commits of one key in one batch collapse their entry —
+			// a direct write can also share a batch and TS with an
+			// intent's resolve of the same key, so the collision
+			// window grows with TxnFrac; rare either way at the
+			// default shape). The value
 			// carries the {coll_id, pk, op}-class payload (~20B) — an
 			// empty value would measure a degenerate densest-page
 			// shape no rival feed can match.
@@ -184,6 +262,86 @@ func (g *Gen) Next() Batch {
 			ops = append(ops, Op{KS: KSIndex, Logical: fmt.Appendf(nil, "%010x", h), TS: ts, Val: iv})
 		}
 	}
+
+	// Due txn stages. The in-place filter is safe: each scanned entry
+	// appends at most one entry to rest (keep, or resolve→txnGC), so
+	// the write index never passes the read index. Two in-flight
+	// intents on one logical key model as intent overwrite at set
+	// time; the DELETE is deferred to the last pending resolve
+	// (liveIntents) — an earlier resolve must not destroy a newer
+	// txn's live envelope. protodb's write-write conflict would
+	// serialize the txns; the byte cost here is the same.
+	rest := g.pending[:0]
+	for _, p := range g.pending {
+		if p.due != g.Batches {
+			rest = append(rest, p)
+			continue
+		}
+		switch p.stage {
+		case 0: // resolve: committed form + (last) intent delete + txn record at group end
+			emitDoc(p.logical, p.val)
+			if g.liveIntents[p.logical]--; g.liveIntents[p.logical] == 0 {
+				delete(g.liveIntents, p.logical)
+				ops = append(ops, Op{KS: KSIntent, Logical: fmt.Appendf(nil, "%08x", p.logical), Delete: true})
+			}
+			if p.lastOfTxn {
+				g.TxnRecords++
+				tv := make([]byte, 48)
+				binary.LittleEndian.PutUint64(tv, g.rng.Uint64())
+				binary.LittleEndian.PutUint64(tv[8:], g.rng.Uint64())
+				ops = append(ops, Op{KS: KSTxn, Logical: p.txnID, Val: tv})
+				rest = append(rest, pendingTxn{due: g.Batches + uint64(g.cfg.ResolveDelay), stage: 1, txnID: p.txnID})
+			}
+		case 1: // txn-record cleanup
+			ops = append(ops, Op{KS: KSTxn, Logical: p.txnID, Delete: true})
+		}
+	}
+	g.pending = rest
+
+	// New doc writes.
+	for i := 0; i < g.cfg.BatchOps; i++ {
+		g.DocWrites++
+		logical := g.rng.Uint32N(uint32(g.cfg.LogicalKeys))
+		val := make([]byte, g.cfg.DocMin+g.rng.IntN(g.cfg.DocMax-g.cfg.DocMin+1))
+		for j := 0; j+8 <= len(val); j += 8 {
+			binary.LittleEndian.PutUint64(val[j:], g.rng.Uint64())
+		}
+		if g.cfg.TxnFrac > 0 && g.rng.Float64() < g.cfg.TxnFrac {
+			// The intent tail: an envelope modeling IntentValue's
+			// byte cost — txn_id(16) ∥ seq(4) ∥ anchor_key (the
+			// logical, per "every emitted intent carries it") ∥ 12B
+			// standing in for the proto field/oneof framing — then
+			// the doc payload. The real IntentValue nests a
+			// DocumentFieldOp; this flat stand-in matches its size
+			// class, not its structure. The commit resolves
+			// ResolveDelay batches later.
+			g.IntentWrites++
+			if g.curTxnLeft == 0 {
+				g.curTxnID = make([]byte, 16)
+				binary.LittleEndian.PutUint64(g.curTxnID, g.rng.Uint64())
+				binary.LittleEndian.PutUint64(g.curTxnID[8:], g.rng.Uint64())
+				g.curTxnLeft = g.cfg.TxnWrites
+			}
+			g.curTxnLeft--
+			logicalKey := fmt.Appendf(nil, "%08x", logical)
+			env := make([]byte, 0, 32+len(logicalKey)+len(val))
+			env = append(env, g.curTxnID...)
+			env = binary.BigEndian.AppendUint32(env, uint32(g.cfg.TxnWrites-g.curTxnLeft))
+			env = append(env, logicalKey...)
+			env = append(env, make([]byte, 12)...)
+			env = append(env, val...)
+			ops = append(ops, Op{KS: KSIntent, Logical: logicalKey, Val: env})
+			g.liveIntents[logical]++
+			g.pending = append(g.pending, pendingTxn{
+				due: g.Batches + uint64(g.cfg.ResolveDelay), stage: 0,
+				logical: logical, val: val, txnID: g.curTxnID,
+				lastOfTxn: g.curTxnLeft == 0,
+			})
+		} else {
+			emitDoc(logical, val)
+		}
+	}
+
 	// lastApplied rides every batch (protodb: one kv batch per applied
 	// entry, lastApplied included) — an overwrite-hot fixed key.
 	la := fmt.Appendf(nil, "%016x", g.Batches)

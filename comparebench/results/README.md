@@ -1,5 +1,13 @@
 # Comparison-suite results
 
+EVERY run below is SUPERSEDED by the MVCC reframe (charter
+§Superseded runs): they predate the encoding-fidelity arms (default
+comparer, unframed keys, minimum-format store, WAL-on-only) and the
+logical-op trace (per-op HLC, shared denominator, collapsed index
+hash), and all ran the direct tail only (txn-frac 0 — the intent
+lifecycle did not exist). They remain as committed history with
+their configs echoed in-file; the reframed matrix replaces them.
+
 Raw arm outputs, one file per run; every knob that shaped a run is
 echoed inside its file (self-describing per the harness contract).
 Collected on the quiet box (Hetzner AMD Ryzen 5 3600, /root/pando-git

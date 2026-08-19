@@ -198,6 +198,50 @@ func FingerprintLine(scan, chg *Fingerprint, scanRecords, chgRecords int) string
 	return fmt.Sprintf("read-fingerprint: scan=%s chg=%s (cross-arm oracle over logical key + value records: both arms must print identical fingerprints on the identical trace — a divergence is a read-correctness fault, not a perf difference; computed in an untimed verification pass)", s, c)
 }
 
+// TraceConfig returns the shared trace-shape config entries — one
+// home, so the two arms' echoes cannot drift apart and every
+// comparability warning appears where a results reader looks.
+func TraceConfig(cfg trace.Config) map[string]any {
+	return map[string]any{
+		"trace-seed":    cfg.Seed,
+		"logical-keys":  cfg.LogicalKeys,
+		"batch-ops":     cfg.BatchOps,
+		"doc-bytes":     fmt.Sprintf("%d-%d", cfg.DocMin, cfg.DocMax),
+		"index-per-doc": cfg.IndexPerDoc,
+		"with-chg":      fmt.Sprintf("%v (runs differing here are NOT write-amp-comparable)", cfg.WithChg),
+		"txn-frac":      fmt.Sprintf("%.2f (txn-writes=%d per record, resolve-delay=%d; runs differing on any of these are NOT write-amp-comparable)", cfg.TxnFrac, cfg.TxnWrites, cfg.ResolveDelay),
+	}
+}
+
+// TraceLines returns the shared trace-derived report lines — the
+// denominators, the version-append fraction, and the intent-tail
+// accounting with its modeling disclosure.
+func TraceLines(g *trace.Gen, cfg trace.Config, logicalBytes, contentBytes, phys uint64) []string {
+	lines := []string{
+		fmt.Sprintf("logical-denominators: encoded=%d (per-arm encoding — the writeamp= headline; arms' encodings differ, so cross-arm writeamp= compares different denominators) | content=%d writeamp-content=%.2f (encoding-free cross-arm denominator: class-local key + value)",
+			logicalBytes, contentBytes, float64(phys)/float64(contentBytes)),
+		fmt.Sprintf("repeat-write-fraction=%.3f (version-append share of doc writes)", float64(g.RepeatWrites)/float64(g.Writes)),
+	}
+	if cfg.TxnFrac > 0 {
+		lines = append(lines,
+			fmt.Sprintf("intent-writes=%d of %d initiated doc writes, txn-records=%d (the intent tail: set + resolve-delete per write, record set/delete per txn; committed versions=%d — intents unresolved at run end never commit)",
+				g.IntentWrites, g.DocWrites, g.TxnRecords, g.Writes),
+			fmt.Sprintf("txn-model: one txn record per %d intent writes (a MODELING choice, not a protodb constant — real transactions span many writes), and resolves stay PER-WRITE, spread over batches — the 1PC all-intents-in-one-commit-entry burst shape is a tracked unbuilt axis; the intent/tombstone churn axis moved the two arms' write-amps in OPPOSITE directions when measured, so bracket -txn-frac/-txn-writes rather than reading one setting as the verdict", cfg.TxnWrites))
+	}
+	return lines
+}
+
+// ResidueLine renders the end-of-run intent/txn residue oracle — the
+// delete path's only witness: the read phase never touches intent/
+// or txn/, so a silently no-oping delete would otherwise surface
+// only as "this engine is worse on the intent tail". The trace is
+// deterministic, so the residue (unresolved intents, uncleaned txn
+// records) is identical across arms by construction.
+func ResidueLine(intentN, txnN int, intentFP, txnFP *Fingerprint) string {
+	return fmt.Sprintf("txn-residue: intent=%d fp=%016x txn=%d fp=%016x (cross-arm oracle: deterministic trace ⇒ identical residue on both arms; a divergence is a delete-path fault)",
+		intentN, intentFP.Sum(), txnN, txnFP.Sum())
+}
+
 // RejectFlags panics if any flag named in reject was explicitly set
 // on the command line: a mode that would ignore a knob must refuse
 // it, not silently accept a config the other mode rejects.

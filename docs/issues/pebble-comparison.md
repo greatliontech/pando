@@ -77,11 +77,19 @@ Apply batches: one atomic multi-keyspace batch per applied entry —
 data versions + index entries + change-feed entries (+ lastApplied),
 exactly B1's unit. The replicated tail's intent lifecycle is part of
 the stream: a txn-fraction of logical writes go through intent-set
-(plain `intent/` key) in one batch and resolve in a later batch
-(version write + intent delete + txn record) — the set-then-delete
-churn is a real engine differentiator (LSM tombstones + compaction
-vs in-place tree deletes). Version-append share, batch sizes, doc
-sizes as echoed per run.
+(plain `intent/` key, an IntentValue-sized envelope) in one batch
+and resolve `resolve-delay` batches later — version write + index
+entries (+ chg) at the RESOLVE batch's commit TS, intent delete
+(deferred while a newer intent on the same key is pending), and at a
+txn's last write its txn-record set, cleaned another delay later.
+The set-then-delete churn is a real engine differentiator (LSM
+tombstones + compaction vs in-place tree deletes) and it moved the
+two arms' write-amps in OPPOSITE directions when measured — so
+txn-frac and txn-writes (writes per txn record) are BRACKET knobs,
+never constants: read cross-arm amp only across the bracket. The
+end-of-run intent/txn residue is a cross-arm oracle (deterministic
+trace ⇒ identical residue; both arms print it). Version-append
+share, batch sizes, doc sizes as echoed per run.
 
 ## Measurement 1 — write amplification under the apply-batch pattern
 
@@ -139,9 +147,6 @@ encoding-fidelity numbers until the re-encode lands.
 
 ## Unbuilt (the reframe's remaining change sets — tracked here)
 
-- Intent lifecycle in the write stream (trace KSIntent/KSTxn emission
-  + Delete ops; the arms' delete branches and the intent/txn trees
-  land with it).
 - Pebble `wal-mode=disabled` (DisableWAL + Flush barrier) — the
   D1-exploiting posture; today only NoSync + cadence sync exists.
 - Measurement 3 point reads (SeekPrefixGE / K5 — the bloom's consumer)
@@ -150,6 +155,15 @@ encoding-fidelity numbers until the re-encode lands.
 - Bulk-corpus re-encode: BulkGen emits logical pairs, per-arm
   encoders apply, the Pebble bulk arm adopts the mvcc engine
   configuration.
+- Late/backstop intent resolution (mvcc.md's periodic backstop for
+  cold/abandoned intents): a resolve landing a version BELOW newer
+  existing versions of its key — the out-of-order insert shape that
+  most separates a COW B+tree from an LSM; the current model's
+  resolves are always newest (TS monotone with apply order).
+- Grouped 1PC resolve burst: protodb's commit entry resolves ALL of
+  a txn's intents in one batch (an N-delete + N-version burst); the
+  current model resolves per-write, spread over batches — txn-writes
+  amortizes the record only.
 
 ## Superseded runs
 
