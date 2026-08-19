@@ -170,6 +170,12 @@ type Pager struct {
 	pendingShrink   int64         // 0 = none; owed once a publish promoted it
 	pendingReleased uint64        // pages the owed release freed
 	releasedPages   atomic.Uint64 // read off the write path
+	// writtenBytes counts physical bytes the engine wrote — page
+	// writes (map-window pages included: their bytes hit the file
+	// through the mapping) and meta-slot writes — the
+	// write-amplification numerator. Fsync-only barriers write
+	// nothing and add nothing.
+	writtenBytes atomic.Uint64
 	// listedPages mirrors the durable chain's unconsumed page count
 	// for off-write-path readers (the health surface): recomputed
 	// from the single source (the chain) at every publish and at
@@ -318,6 +324,7 @@ func (p *Pager) initFresh() error {
 	buf := make([]byte, file.SlotSize)
 	file.EncodeMeta(buf, m)
 	// Both slots start identical: recovery finds seq 0 in either.
+	p.writtenBytes.Add(uint64(2 * len(buf)))
 	if err := p.f.Pwrite(buf, 0); err != nil {
 		return err
 	}
@@ -856,7 +863,9 @@ func (p *Pager) Commit(root node.PageID) error {
 			// Window pages are already in the page cache through the
 			// mapping, and closeWindows stamps their digests while the
 			// window is writable; stamping here on a retried commit
-			// would write into protected memory.
+			// would write into protected memory. (The bytes still hit
+			// the file through the mapping — counted once per publish
+			// in finishPublish, so a commit retry cannot double-count.)
 			continue
 		}
 		b := p.dirty[id]
@@ -868,6 +877,7 @@ func (p *Pager) Commit(root node.PageID) error {
 		if err := p.f.Pwrite(b, int64(id)*int64(p.pageSize)); err != nil {
 			return err
 		}
+		p.writtenBytes.Add(uint64(len(b)))
 	}
 	// Windows close — digests stamped, protection back to read-only —
 	// before the data barrier and before either publication path below:
@@ -1083,6 +1093,11 @@ func (p *Pager) maintWindow(n int) (run bool, total int) {
 	return run, total
 }
 
+// WrittenBytes reports physical bytes written this open — page and
+// meta-slot writes, map-window pages included. The write-amplification
+// numerator against a workload's logical bytes.
+func (p *Pager) WrittenBytes() uint64 { return p.writtenBytes.Load() }
+
 // ListedPages reports the durable reclaim backlog: pages listed in
 // the retired-page log awaiting reuse or release. One of the health
 // surface's two write-pressure classes (the other is the write-queue
@@ -1189,6 +1204,9 @@ func (p *Pager) finishPublish() {
 			p.runVerified.set(h)
 		}
 	}
+	// Window pages' bytes hit the file through the mapping, not
+	// Pwrite: counted here, once per successful publish.
+	p.writtenBytes.Add(uint64(len(p.winPages)) * uint64(p.pageSize))
 	p.listedPages.Store(p.sumListed())
 	p.recycle()
 }
@@ -1205,6 +1223,7 @@ func (p *Pager) writeSlot(m file.Meta) error {
 	if err := p.f.Pwrite(buf, slotOff); err != nil {
 		return err
 	}
+	p.writtenBytes.Add(uint64(len(buf)))
 	if err := p.f.Sync(); err != nil {
 		return err
 	}

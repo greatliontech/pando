@@ -40,6 +40,7 @@ type memVFS struct {
 	hi       int64 // highest byte ever written; bounds Sync/reboot copies
 
 	ops       int // effectful operations performed
+	pwrote    int // total bytes accepted by Pwrite (write-amp oracle)
 	crashAt   int // crash before performing op #crashAt (-1 = never)
 	tearAt    int // byte offset within the crashing Pwrite that persists (volatile)
 	failOps   int // transient: fail this many effectful ops without crashing
@@ -125,6 +126,7 @@ func (v *memVFS) Pwrite(b []byte, off int64) error {
 		v.failOps--
 		return errTransient
 	}
+	v.pwrote += len(b)
 	if v.ops == v.crashAt {
 		// The crashing write tears: an arbitrary prefix reaches the
 		// volatile layer (and is then lost unless something synced it —

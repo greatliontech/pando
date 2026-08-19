@@ -132,6 +132,7 @@ type Stats struct {
 	// contract to state.)
 	WriteBacklog        uint64 // updates queued or in the applying batch
 	ReclaimBacklogPages uint64 // log-listed pages awaiting reuse or release
+	WrittenBytes        uint64 // physical bytes written this open (pages + meta slots)
 
 	// Maintenance counters (this open).
 	SweptPages     uint64 // leaked pages a sweep re-entered into reclamation
@@ -336,6 +337,7 @@ func (db *DB) Stats() Stats {
 		OpenPins:            pins,
 		WriteBacklog:        uint64(len(db.writeq)) + db.stats.applying.Load(),
 		ReclaimBacklogPages: db.p.ListedPages(),
+		WrittenBytes:        db.p.WrittenBytes(),
 		PinnedStates:        states,
 		OldestPinnedSeq:     oldest,
 		Commits:             db.stats.commits.Load(),

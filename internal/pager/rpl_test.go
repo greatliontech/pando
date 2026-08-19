@@ -1325,3 +1325,55 @@ func TestRPLReachBatchCursor(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// TestWrittenBytesAccounting: the write-amplification numerator is
+// EXACT — it equals memVFS's own byte tally of every Pwrite plus the
+// window pages' mapped bytes. Plain (slab) and windowed variants; an
+// over- or under-count of any write class fails the equality.
+func TestWrittenBytesAccounting(t *testing.T) {
+	for _, noWin := range []bool{true, false} {
+		name := "windowed"
+		if noWin {
+			name = "slab"
+		}
+		t.Run(name, func(t *testing.T) {
+			v := newMemVFS()
+			v.noWindows = noWin
+			p, err := Open("", Options{PageSize: 4096, MaxSize: 1 << 24, vfs: v})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer p.Close()
+			winPages := 0
+			for round := 0; round < 6; round++ {
+				var last node.PageID
+				for i := 0; i < 4+round; i++ {
+					id, buf := p.AllocRun(1)
+					buf[0] = 0x01
+					last = id
+				}
+				if !noWin {
+					// A windowed run: bytes land through the mapping.
+					if first, wbuf, ok := p.AllocWindowRun(3); ok {
+						for i := range wbuf {
+							wbuf[i] = 0x02
+						}
+						winPages += 3
+						last = first
+					}
+				}
+				if err := p.Commit(last); err != nil {
+					t.Fatal(err)
+				}
+				p.Snapshot()
+			}
+			want := uint64(v.pwrote) + uint64(winPages)*4096
+			if got := p.WrittenBytes(); got != want {
+				t.Fatalf("WrittenBytes %d, oracle %d (pwrote %d + %d window pages)", got, want, v.pwrote, winPages)
+			}
+			if winPages == 0 && !noWin {
+				t.Fatal("windowed variant opened no windows")
+			}
+		})
+	}
+}
