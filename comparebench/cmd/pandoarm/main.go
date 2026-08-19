@@ -20,45 +20,6 @@ import (
 	"github.com/greatliontech/pando/comparebench/trace"
 )
 
-type sample struct {
-	batch int
-	size  int64
-}
-
-// fitSlope least-squares-fits bytes/batch over the window's samples
-// (inclusive bounds); ok=false with fewer than two samples — the
-// caller prints n/a, never a fake zero.
-func fitSlope(sizes []sample, lo, hi int) (float64, bool) {
-	var n float64
-	var sx, sy, sxx, sxy float64
-	for _, sm := range sizes {
-		if sm.batch < lo || sm.batch > hi {
-			continue
-		}
-		x, y := float64(sm.batch), float64(sm.size)
-		n++
-		sx += x
-		sy += y
-		sxx += x * x
-		sxy += x * y
-	}
-	if n < 2 {
-		return 0, false
-	}
-	den := n*sxx - sx*sx
-	if den == 0 {
-		return 0, false
-	}
-	return (n*sxy - sx*sy) / den, true
-}
-
-func slopeStr(sizes []sample, lo, hi int) string {
-	if s, ok := fitSlope(sizes, lo, hi); ok {
-		return fmt.Sprintf("%.0f", s)
-	}
-	return "n/a"
-}
-
 func main() {
 	path := flag.String("path", "compare.pando", "db path")
 	batches := flag.Int("batches", 20000, "apply batches to run (> 0)")
@@ -187,7 +148,7 @@ func main() {
 	if se <= 0 {
 		se = max(*batches/200, 1)
 	}
-	var sizes []sample
+	var sizes []harness.Sample
 	for i := 0; i < *batches; i++ {
 		// The sample at i is PRE-batch (like sizeAtPin/sizeAtRelease),
 		// so the sample at pinBatch belongs to the during-pin window.
@@ -195,7 +156,7 @@ func main() {
 		// falls in no window — the fit windows are conservative.
 		if i%se == 0 {
 			st, _ := os.Stat(*path)
-			sizes = append(sizes, sample{i, st.Size()})
+			sizes = append(sizes, harness.Sample{Batch: i, Size: st.Size()})
 		}
 		if i == pinBatch {
 			s, err := db.Snapshot()
@@ -358,7 +319,7 @@ func main() {
 		Extra: []string{
 			fmt.Sprintf("repeat-write-fraction=%.3f (version-append share of doc writes)", float64(gen.RepeatWrites)/float64(gen.Writes)),
 			fmt.Sprintf("reused-pages=%d released-pages=%d (reclaim active iff > 0)", stats.ReusedPages, stats.ReleasedPages),
-			fmt.Sprintf("checkpoints=%d checkpoint-p50=%s checkpoint-p99=%s (cost also inside the triggering batch's sample)", ckptLat.N(), ckptLat.Percentile(0.50), ckptLat.Percentile(0.99)),
+			fmt.Sprintf("checkpoints=%d checkpoint-p50=%s checkpoint-p99=%s (cost also inside the triggering batch's sample)", ckptLat.N(), ckptLat.PercentileStr(0.50), ckptLat.PercentileStr(0.99)),
 			fileNote(*readPhase),
 		},
 	}
@@ -383,7 +344,7 @@ func main() {
 		// absolute pinned size — the dataset legitimately grows, so
 		// "back to sizeAtPin" is unreachable for any append workload;
 		// excess-over-trend is what the pin actually cost.
-		preSlope, preOK := fitSlope(sizes, 0, pinBatch-1)
+		preSlope, preOK := harness.FitSlope(sizes, 0, pinBatch-1)
 		switch {
 		case sizeAtRelease <= sizeAtPin:
 			rep.Extra = append(rep.Extra, "reclaim-to-trend: already at or below baseline at release")
@@ -392,18 +353,18 @@ func main() {
 		case !preOK:
 			rep.Extra = append(rep.Extra, "reclaim-to-trend: n/a (pre-pin window has too few samples for a trend)")
 		default:
-			excess := func(sm sample) float64 {
-				return float64(sm.size) - (float64(sizeAtPin) + preSlope*float64(sm.batch-pinBatch))
+			excess := func(sm harness.Sample) float64 {
+				return float64(sm.Size) - (float64(sizeAtPin) + preSlope*float64(sm.Batch-pinBatch))
 			}
 			reclaimed := -1
 			sawPost := false
 			var residual float64
 			for _, sm := range sizes {
-				if sm.batch > releaseBatch {
+				if sm.Batch > releaseBatch {
 					sawPost = true
 					residual = excess(sm)
 					if residual <= 0 {
-						reclaimed = sm.batch
+						reclaimed = sm.Batch
 						break
 					}
 				}
@@ -419,18 +380,12 @@ func main() {
 		}
 		rep.Extra = append(rep.Extra, fmt.Sprintf(
 			"growth-slope bytes/batch (least-squares): pre-pin=%s during-pin=%s post-release=%s",
-			slopeStr(sizes, 0, pinBatch-1), slopeStr(sizes, pinBatch, min(releaseBatch, *batches-1)), slopeStr(sizes, releaseBatch+1, *batches-1)))
-	} else if s, ok := fitSlope(sizes, 0, *batches-1); ok {
+			harness.SlopeStr(sizes, 0, pinBatch-1), harness.SlopeStr(sizes, pinBatch, min(releaseBatch, *batches-1)), harness.SlopeStr(sizes, releaseBatch+1, *batches-1)))
+	} else if s, ok := harness.FitSlope(sizes, 0, *batches-1); ok {
 		rep.Extra = append(rep.Extra, fmt.Sprintf("growth-slope bytes/batch (least-squares): overall=%.0f", s))
 	}
 	if *seriesOut != "" {
-		f, err := os.Create(*seriesOut)
-		must(err)
-		fmt.Fprintln(f, "batch,size")
-		for _, sm := range sizes {
-			fmt.Fprintf(f, "%d,%d\n", sm.batch, sm.size)
-		}
-		must(f.Close())
+		must(harness.WriteSeries(*seriesOut, sizes))
 		rep.Extra = append(rep.Extra, "series-out="+*seriesOut)
 	}
 	fmt.Print(rep.String())
