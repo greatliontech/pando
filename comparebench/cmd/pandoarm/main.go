@@ -20,6 +20,45 @@ import (
 	"github.com/greatliontech/pando/comparebench/trace"
 )
 
+type sample struct {
+	batch int
+	size  int64
+}
+
+// fitSlope least-squares-fits bytes/batch over the window's samples
+// (inclusive bounds); ok=false with fewer than two samples — the
+// caller prints n/a, never a fake zero.
+func fitSlope(sizes []sample, lo, hi int) (float64, bool) {
+	var n float64
+	var sx, sy, sxx, sxy float64
+	for _, sm := range sizes {
+		if sm.batch < lo || sm.batch > hi {
+			continue
+		}
+		x, y := float64(sm.batch), float64(sm.size)
+		n++
+		sx += x
+		sy += y
+		sxx += x * x
+		sxy += x * y
+	}
+	if n < 2 {
+		return 0, false
+	}
+	den := n*sxx - sx*sx
+	if den == 0 {
+		return 0, false
+	}
+	return (n*sxy - sx*sy) / den, true
+}
+
+func slopeStr(sizes []sample, lo, hi int) string {
+	if s, ok := fitSlope(sizes, lo, hi); ok {
+		return fmt.Sprintf("%.0f", s)
+	}
+	return "n/a"
+}
+
 func main() {
 	path := flag.String("path", "compare.pando", "db path")
 	batches := flag.Int("batches", 20000, "apply batches to run (> 0)")
@@ -28,13 +67,25 @@ func main() {
 	anchored := flag.Bool("anchored", true, "anchored sync (the raft posture)")
 	ckptEvery := flag.Int("checkpoint-every", 64, "anchored mode: checkpoint cadence in batches (advances the reclaim floor; without it no page is ever reused)")
 	pin := flag.Duration("pin", 0, "hold a snapshot for this long mid-run (measurement 2)")
+	maint := flag.Bool("maintenance", false, "run the engine's background maintenance loop (measurement 2 needs active compaction/release)")
+	maintInterval := flag.Duration("maint-interval", 50*time.Millisecond, "maintenance tick interval")
+	maintBudget := flag.Int("maint-budget", 512, "maintenance compaction budget (pages per step)")
+	sampleEvery := flag.Int("sample-every", 0, "sample file size every N batches (0 = batches/200) for the growth series")
+	seriesOut := flag.String("series-out", "", "write the (batch,size) series as CSV to this file")
 	flag.Parse()
 	if *batches <= 0 {
 		panic("batches must be > 0")
 	}
+	if *pin > 0 && *batches < 2 {
+		panic("a pin needs at least 2 batches (one pre-pin)")
+	}
 
 	_ = os.Remove(*path)
-	db, err := pando.Open(*path, pando.Options{Anchored: *anchored, PageSize: *pageSize})
+	opt := pando.Options{Anchored: *anchored, PageSize: *pageSize}
+	if *maint {
+		opt.Maintenance = &pando.MaintenanceOptions{Interval: *maintInterval, CompactBudget: *maintBudget}
+	}
+	db, err := pando.Open(*path, opt)
 	must(err)
 	cfg := pando.TreeConfig{SuffixWidth: 12}
 	switch *epsilon {
@@ -61,25 +112,47 @@ func main() {
 
 	tcfg := trace.Default()
 	gen := trace.New(tcfg)
-	lat := &harness.Latencies{}
+	// Measurement 2(c): the latency effect of the pin is a windowed
+	// question — one series per phase.
+	preLat, pinLat, postLat := &harness.Latencies{}, &harness.Latencies{}, &harness.Latencies{}
 	ckptLat := &harness.Latencies{}
 	physStart := db.Stats().WrittenBytes
 	start := time.Now()
 	var snap *pando.Snapshot
 	var pinAt, pinReleased time.Time
 	var sizeAtPin, sizeAtRelease int64
+	var releaseDrain time.Duration
 	pinBatch := -1
 	if *pin > 0 {
-		pinBatch = *batches / 4
+		// At least one pre-pin batch: the headline latency line is the
+		// pre-pin window and must never be empty when a pin ran.
+		pinBatch = max(*batches/4, 1)
 	}
-	release := func() {
+	releaseBatch := -1
+	release := func(atBatch int) {
+		c0 := time.Now()
 		must(snap.Close())
+		releaseDrain = time.Since(c0)
 		snap = nil
 		pinReleased = time.Now()
+		releaseBatch = atBatch
 		st, _ := os.Stat(*path)
 		sizeAtRelease = st.Size()
 	}
+	se := *sampleEvery
+	if se <= 0 {
+		se = max(*batches/200, 1)
+	}
+	var sizes []sample
 	for i := 0; i < *batches; i++ {
+		// The sample at i is PRE-batch (like sizeAtPin/sizeAtRelease),
+		// so the sample at pinBatch belongs to the during-pin window.
+		// Growth inside the <= 2*se batches straddling the release
+		// falls in no window — the fit windows are conservative.
+		if i%se == 0 {
+			st, _ := os.Stat(*path)
+			sizes = append(sizes, sample{i, st.Size()})
+		}
 		if i == pinBatch {
 			s, err := db.Snapshot()
 			must(err)
@@ -89,7 +162,7 @@ func main() {
 			sizeAtPin = st.Size()
 		}
 		if snap != nil && time.Since(pinAt) > *pin {
-			release()
+			release(i)
 		}
 		b := gen.Next()
 		t0 := time.Now()
@@ -117,12 +190,21 @@ func main() {
 			must(db.Checkpoint())
 			ckptLat.Add(time.Since(c0))
 		}
-		lat.Add(time.Since(t0))
+		d := time.Since(t0)
+		switch {
+		case pinBatch < 0 || i < pinBatch:
+			preLat.Add(d)
+		case snap != nil:
+			pinLat.Add(d)
+		default:
+			postLat.Add(d)
+		}
 	}
 	if snap != nil {
 		// A pin outliving the run releases here, so the release fields
-		// are always set when a pin ran.
-		release()
+		// are always set when a pin ran (releaseBatch = the run's end:
+		// no post-release window exists in-run, and the report says so).
+		release(*batches)
 	}
 	must(db.Checkpoint())
 	elapsed := time.Since(start)
@@ -136,23 +218,83 @@ func main() {
 		Config: map[string]any{
 			"batches": *batches, "epsilon": *epsilon, "pagesize": *pageSize,
 			"anchored": *anchored, "checkpoint-every": *ckptEvery, "pin": pin.String(),
+			"maintenance": *maint, "maint-interval": maintInterval.String(),
+			"maint-budget": *maintBudget, "sample-every": se,
 			"trace-seed": tcfg.Seed, "logical-keys": tcfg.LogicalKeys,
 			"batch-ops": tcfg.BatchOps, "doc-bytes": fmt.Sprintf("%d-%d", tcfg.DocMin, tcfg.DocMax),
 			"index-per-doc": tcfg.IndexPerDoc,
 		},
 		Logical: gen.LogicalBytes, Physical: phys, FileSize: st.Size(),
-		Elapsed: elapsed, Batches: *batches, Lat: lat,
+		Elapsed: elapsed, Batches: *batches, Lat: preLat,
 		Extra: []string{
 			fmt.Sprintf("repeat-write-fraction=%.3f (version-append share of doc writes)", float64(gen.RepeatWrites)/float64(gen.Writes)),
 			fmt.Sprintf("reused-pages=%d released-pages=%d (reclaim active iff > 0)", stats.ReusedPages, stats.ReleasedPages),
 			fmt.Sprintf("checkpoints=%d checkpoint-p50=%s checkpoint-p99=%s (cost also inside the triggering batch's sample)", ckptLat.N(), ckptLat.Percentile(0.50), ckptLat.Percentile(0.99)),
-			"note: phys excludes Close()'s tail writes; file includes them",
+			"note: phys excludes Close()'s tail writes; file includes them; the headline latency line is the PRE-PIN window (whole run when no pin)",
 		},
 	}
-	if pinBatch >= 0 {
+	if pinBatch >= 0 && !pinAt.IsZero() {
 		rep.Extra = append(rep.Extra, fmt.Sprintf(
-			"pin: sizeAtPin=%d sizeAtRelease=%d growthDuringPin=%d heldFor=%s",
-			sizeAtPin, sizeAtRelease, sizeAtRelease-sizeAtPin, pinReleased.Sub(pinAt)))
+			"pin: sizeAtPin=%d sizeAtRelease=%d growthDuringPin=%d heldFor=%s release-drain=%s",
+			sizeAtPin, sizeAtRelease, sizeAtRelease-sizeAtPin, pinReleased.Sub(pinAt), releaseDrain))
+		rep.Extra = append(rep.Extra, fmt.Sprintf(
+			"latency-by-window: pre p50=%s p99=%s | during-pin p50=%s p99=%s | post-release p50=%s p99=%s",
+			preLat.PercentileStr(0.50), preLat.PercentileStr(0.99),
+			pinLat.PercentileStr(0.50), pinLat.PercentileStr(0.99),
+			postLat.PercentileStr(0.50), postLat.PercentileStr(0.99)))
+		// Measurement 2(b): baseline is the PRE-PIN TREND, not the
+		// absolute pinned size — the dataset legitimately grows, so
+		// "back to sizeAtPin" is unreachable for any append workload;
+		// excess-over-trend is what the pin actually cost.
+		preSlope, preOK := fitSlope(sizes, 0, pinBatch-1)
+		switch {
+		case sizeAtRelease <= sizeAtPin:
+			rep.Extra = append(rep.Extra, "reclaim-to-trend: already at or below baseline at release")
+		case releaseBatch >= *batches:
+			rep.Extra = append(rep.Extra, "reclaim-to-trend: pin outlived the run — no post-release window")
+		case !preOK:
+			rep.Extra = append(rep.Extra, "reclaim-to-trend: n/a (pre-pin window has too few samples for a trend)")
+		default:
+			excess := func(sm sample) float64 {
+				return float64(sm.size) - (float64(sizeAtPin) + preSlope*float64(sm.batch-pinBatch))
+			}
+			reclaimed := -1
+			sawPost := false
+			var residual float64
+			for _, sm := range sizes {
+				if sm.batch > releaseBatch {
+					sawPost = true
+					residual = excess(sm)
+					if residual <= 0 {
+						reclaimed = sm.batch
+						break
+					}
+				}
+			}
+			switch {
+			case reclaimed >= 0:
+				rep.Extra = append(rep.Extra, fmt.Sprintf("reclaim-to-trend: batch %d (released at batch %d)", reclaimed, releaseBatch))
+			case !sawPost:
+				rep.Extra = append(rep.Extra, "reclaim-to-trend: n/a (no post-release sample — release fell inside the final sampling gap)")
+			default:
+				rep.Extra = append(rep.Extra, fmt.Sprintf("reclaim-to-trend: not reached in-run; residual-overhead-at-end=%.0f bytes over trend", residual))
+			}
+		}
+		rep.Extra = append(rep.Extra, fmt.Sprintf(
+			"growth-slope bytes/batch (least-squares): pre-pin=%s during-pin=%s post-release=%s",
+			slopeStr(sizes, 0, pinBatch-1), slopeStr(sizes, pinBatch, min(releaseBatch, *batches-1)), slopeStr(sizes, releaseBatch+1, *batches-1)))
+	} else if s, ok := fitSlope(sizes, 0, *batches-1); ok {
+		rep.Extra = append(rep.Extra, fmt.Sprintf("growth-slope bytes/batch (least-squares): overall=%.0f", s))
+	}
+	if *seriesOut != "" {
+		f, err := os.Create(*seriesOut)
+		must(err)
+		fmt.Fprintln(f, "batch,size")
+		for _, sm := range sizes {
+			fmt.Fprintf(f, "%d,%d\n", sm.batch, sm.size)
+		}
+		must(f.Close())
+		rep.Extra = append(rep.Extra, "series-out="+*seriesOut)
 	}
 	fmt.Print(rep.String())
 }

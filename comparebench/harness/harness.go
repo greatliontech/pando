@@ -29,6 +29,15 @@ func (l *Latencies) Percentile(q float64) time.Duration {
 	return l.v[int(q*float64(len(l.v)-1))]
 }
 
+// PercentileStr is Percentile for reports: "n/a" for an empty series,
+// never a fake zero.
+func (l *Latencies) PercentileStr(q float64) string {
+	if len(l.v) == 0 {
+		return "n/a"
+	}
+	return l.Percentile(q).String()
+}
+
 // Report is one run's self-describing result: every knob echoed, the
 // numbers labeled. Print with String.
 type Report struct {
