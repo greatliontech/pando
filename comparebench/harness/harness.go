@@ -6,10 +6,13 @@
 package harness
 
 import (
+	"flag"
 	"fmt"
 	"os"
 	"sort"
 	"time"
+
+	"github.com/greatliontech/pando/comparebench/trace"
 )
 
 // Latencies collects per-batch commit latencies.
@@ -116,6 +119,50 @@ func SlopeStr(sizes []Sample, lo, hi int) string {
 		return fmt.Sprintf("%.0f", s)
 	}
 	return "n/a"
+}
+
+// BulkSeed is the shared bulk-corpus seed. One constant, one home:
+// the two arms' corpus identity must not be able to drift apart on a
+// copied literal.
+const BulkSeed = 0xB01DFACE
+
+// BulkCorpus returns an arm's bulk corpus source plus the generator's
+// own timed cost (a full pre-walk of an identical twin) — the
+// baseline a reader subtracts from a build time, since the generator
+// runs inside the timed region on both arms.
+func BulkCorpus(n, payload int) (*trace.BulkGen, time.Duration) {
+	base := trace.NewBulk(n, payload, BulkSeed)
+	t0 := time.Now()
+	for {
+		if _, _, ok := base.Next(); !ok {
+			break
+		}
+	}
+	return trace.NewBulk(n, payload, BulkSeed), time.Since(t0)
+}
+
+// BulkExtras renders the two report lines every bulk arm shares, so
+// the formats cannot drift between arms.
+func BulkExtras(n int, elapsed, genOnly time.Duration) []string {
+	return []string{
+		fmt.Sprintf("ns/pair=%.0f pairs/s=%.0f", float64(elapsed.Nanoseconds())/float64(n), float64(n)/elapsed.Seconds()),
+		fmt.Sprintf("generator-baseline=%s (%.0f ns/pair; runs inside the timed region — subtract for the build alone)", genOnly, float64(genOnly.Nanoseconds())/float64(n)),
+	}
+}
+
+// RejectFlags panics if any flag named in reject was explicitly set
+// on the command line: a mode that would ignore a knob must refuse
+// it, not silently accept a config the other mode rejects.
+func RejectFlags(reject map[string]bool, modeMsg string) {
+	var bad []string
+	flag.Visit(func(f *flag.Flag) {
+		if reject[f.Name] {
+			bad = append(bad, "-"+f.Name)
+		}
+	})
+	if len(bad) > 0 {
+		panic(fmt.Sprintf("%s; flags set: %v", modeMsg, bad))
+	}
 }
 
 // WriteSeries dumps the series as CSV.

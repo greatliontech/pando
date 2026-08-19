@@ -41,34 +41,36 @@ func main() {
 	bulk := flag.Int("bulk", 0, "bulk-build mode: Load this many sorted pairs through the fresh-region builder and exit (the snapshot-install shape; rival: Pebble SST ingest)")
 	bulkPayload := flag.Int("bulk-payload", 512, "bulk mode: payload bytes per pair")
 	flag.Parse()
+	// An explicitly set -bulk <= 0 must not silently fall through to a
+	// full batch run (a scripted "-bulk 0" reading as "run the batch
+	// benchmark" is a footgun, not a mode switch).
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == "bulk" && *bulk <= 0 {
+			panic("-bulk must be > 0 when set")
+		}
+	})
 	if *bulk > 0 {
 		// Bulk mode is one sorted install; the batch-run knobs do not
 		// apply, and silently ignoring an EXPLICITLY SET one would
 		// accept configs batch mode refuses (defaults are fine —
-		// flag.Visit walks only flags the user passed).
-		batchOnly := map[string]bool{
+		// RejectFlags walks only flags the user passed).
+		harness.RejectFlags(map[string]bool{
 			"batches": true, "epsilon": true, "anchored": true,
 			"checkpoint-every": true, "pin": true, "maintenance": true,
 			"maint-interval": true, "maint-budget": true,
 			"sample-every": true, "series-out": true,
 			"with-chg": true, "read-phase": true, "scan-count": true,
 			"scan-span": true, "chg-horizon-frac": true,
-		}
-		var bad []string
-		flag.Visit(func(f *flag.Flag) {
-			if batchOnly[f.Name] {
-				bad = append(bad, "-"+f.Name)
-			}
-		})
-		if len(bad) > 0 {
-			panic(fmt.Sprintf("bulk mode takes only -path, -bulk, -bulk-payload, -pagesize; batch-run flags set: %v", bad))
-		}
+		}, "bulk mode takes only -path, -bulk, -bulk-payload, -pagesize")
 		if *bulkPayload < 8 {
 			panic("bulk-payload must be >= 8 (the per-pair uniqueness stamp is 8 bytes)")
 		}
 		runBulk(*path, *bulk, *bulkPayload, *pageSize)
 		return
 	}
+	harness.RejectFlags(map[string]bool{
+		"bulk-payload": true,
+	}, "batch mode does not take bulk-mode flags")
 	if *batches <= 0 {
 		panic("batches must be > 0")
 	}
@@ -407,20 +409,7 @@ func runBulk(path string, n, payload, pageSize int) {
 	_ = os.Remove(path)
 	db, err := pando.Open(path, pando.Options{PageSize: pageSize})
 	must(err)
-	const seed = 0xB01DFACE
-	// Generator baseline: the corpus source's own cost, reported
-	// beside the build so the reader can subtract it (it runs inside
-	// the timed region — Load pulls lazily).
-	base := trace.NewBulk(n, payload, seed)
-	b0 := time.Now()
-	for {
-		if _, _, ok := base.Next(); !ok {
-			break
-		}
-	}
-	genOnly := time.Since(b0)
-
-	gen := trace.NewBulk(n, payload, seed)
+	gen, genOnly := harness.BulkCorpus(n, payload)
 	var logicalBytes uint64
 	physStart := db.Stats().WrittenBytes
 	t0 := time.Now()
@@ -446,15 +435,13 @@ func runBulk(path string, n, payload, pageSize int) {
 		Arm: "pando",
 		Config: map[string]any{
 			"mode": "bulk", "pairs": n, "pagesize": pageSize,
-			"payload": payload, "seed": seed,
+			"payload": payload, "seed": uint64(harness.BulkSeed),
 		},
 		Logical: logicalBytes, Physical: phys, FileSize: st.Size(),
 		Elapsed: elapsed,
-		Extra: []string{
-			fmt.Sprintf("ns/pair=%.0f pairs/s=%.0f", float64(elapsed.Nanoseconds())/float64(n), float64(n)/elapsed.Seconds()),
-			fmt.Sprintf("generator-baseline=%s (%.0f ns/pair; runs inside the timed region — subtract for the build alone)", genOnly, float64(genOnly.Nanoseconds())/float64(n)),
+		Extra: append(harness.BulkExtras(n, elapsed, genOnly),
 			"posture: one sync-per-commit durable commit; phys excludes Close()'s tail writes, file includes them",
-		},
+		),
 	}
 	fmt.Print(rep.String())
 }

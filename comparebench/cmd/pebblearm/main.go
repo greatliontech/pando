@@ -13,6 +13,9 @@
 // NoSync with a Sync commit every -checkpoint-every batches — the
 // raft posture's durable floor, cost attributed to the triggering
 // batch exactly like the pando arm's checkpoint.
+// Bulk mode (-bulk N) is the snapshot-install rival: build external
+// sstables from the shared sorted corpus and Ingest them — Pebble's
+// native bulk path, vs the pando arm's fresh-region Load.
 package main
 
 import (
@@ -20,10 +23,15 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/cockroachdb/pebble/v2"
+	"github.com/cockroachdb/pebble/v2/objstorage/objstorageprovider"
+	"github.com/cockroachdb/pebble/v2/sstable"
+	"github.com/cockroachdb/pebble/v2/vfs"
 	"github.com/greatliontech/pando/comparebench/harness"
 	"github.com/greatliontech/pando/comparebench/trace"
 )
@@ -45,7 +53,51 @@ func main() {
 	scanCount := flag.Int("scan-count", 2000, "read phase: number of logical-range scans")
 	scanSpan := flag.Int("scan-span", 50, "read phase: logical keys per scan")
 	chgHorizonFrac := flag.Float64("chg-horizon-frac", 0.10, "read phase: changed-since horizon fraction")
+	bulk := flag.Int("bulk", 0, "bulk-build mode: write this many sorted pairs as external sstables and Ingest them, then exit (the snapshot-install shape; rival: pando's fresh-region Load)")
+	bulkPayload := flag.Int("bulk-payload", 512, "bulk mode: payload bytes per pair")
+	bulkSSTMB := flag.Int("bulk-sst-mb", 64, "bulk mode: target sstable size in MiB (files roll at this estimate)")
+	bulkFormat := flag.String("bulk-format", "newest", "bulk mode: store format bracket — newest (v7 columnar tables, production default) or min (v3 row blocks); the build-throughput headline is highly sensitive to this knob")
 	flag.Parse()
+	// An explicitly set -bulk <= 0 must not silently fall through to a
+	// full batch run (a scripted "-bulk 0" reading as "run the batch
+	// benchmark" is a footgun, not a mode switch).
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == "bulk" && *bulk <= 0 {
+			panic("-bulk must be > 0 when set")
+		}
+	})
+	if *bulk > 0 {
+		// Bulk mode is one sorted install; the batch-run knobs do not
+		// apply, and silently ignoring an EXPLICITLY SET one would
+		// accept configs batch mode refuses (defaults are fine —
+		// RejectFlags walks only flags the user passed).
+		harness.RejectFlags(map[string]bool{
+			"batches": true, "sync": true, "checkpoint-every": true,
+			"pin": true, "efos": true, "sample-every": true,
+			"series-out": true, "with-chg": true, "read-phase": true,
+			"scan-count": true, "scan-span": true, "chg-horizon-frac": true,
+		}, "bulk mode takes only -path, -bulk, -bulk-payload, -bulk-sst-mb, -bulk-format")
+		if *bulkPayload < 8 {
+			panic("bulk-payload must be >= 8 (the per-pair uniqueness stamp is 8 bytes)")
+		}
+		if *bulkSSTMB <= 0 {
+			panic("bulk-sst-mb must be > 0")
+		}
+		var format pebble.FormatMajorVersion
+		switch *bulkFormat {
+		case "newest":
+			format = pebble.FormatNewest
+		case "min":
+			format = pebble.FormatMinSupported
+		default:
+			panic("bulk-format: newest|min")
+		}
+		runBulk(*path, *bulk, *bulkPayload, *bulkSSTMB, format)
+		return
+	}
+	harness.RejectFlags(map[string]bool{
+		"bulk-payload": true, "bulk-sst-mb": true, "bulk-format": true,
+	}, "batch mode does not take bulk-mode flags")
 	if *batches <= 0 {
 		panic("batches must be > 0")
 	}
@@ -61,6 +113,11 @@ func main() {
 	}
 	must(os.RemoveAll(*path))
 	opts := &pebble.Options{}
+	// EnsureDefaults pins FormatMajorVersion to the MINIMUM supported
+	// (v3 tables — columnar blocks and every later table improvement
+	// disabled); a real deployment creates stores at FormatNewest, so
+	// the arm must too or the rival is a hobbled Pebble.
+	opts.FormatMajorVersion = pebble.FormatNewest
 	opts.EnsureDefaults()
 	db, err := pebble.Open(*path, opts)
 	must(err)
@@ -297,8 +354,8 @@ func main() {
 			"pin": pin.String(), "efos": *efos, "sample-every": se,
 			"with-chg": *withChg, "read-phase": *readPhase,
 			"pebble-version": "v2.1.6",
-			"pebble-options": fmt.Sprintf("defaults: memtable=%d l0-compaction-threshold=%d lbase-max=%d cache=%d compaction-concurrency=%d-%d; default compression (corpus is rng-incompressible by design)",
-				opts.MemTableSize, opts.L0CompactionThreshold, opts.LBaseMaxBytes, opts.CacheSize, ccLo, ccHi),
+			"pebble-options": fmt.Sprintf("defaults at format=%s: memtable=%d l0-compaction-threshold=%d lbase-max=%d cache=%d compaction-concurrency=%d-%d; default compression (corpus is rng-incompressible by design)",
+				opts.FormatMajorVersion, opts.MemTableSize, opts.L0CompactionThreshold, opts.LBaseMaxBytes, opts.CacheSize, ccLo, ccHi),
 			"layout-note": "one merged keyspace (prefix-disjoint); pando uses four separate trees — each engine's native idiom",
 			"trace-seed":  tcfg.Seed, "logical-keys": tcfg.LogicalKeys,
 			"batch-ops": tcfg.BatchOps, "doc-bytes": fmt.Sprintf("%d-%d", tcfg.DocMin, tcfg.DocMax),
@@ -349,6 +406,217 @@ func main() {
 		rep.Extra = append(rep.Extra, "series-out="+*seriesOut)
 	}
 	rep.Extra = append(rep.Extra, readLines...)
+	fmt.Print(rep.String())
+}
+
+// runBulk is the snapshot-install measurement: build external
+// sstables from the shared sorted corpus (trace.BulkGen — identical
+// bytes to the pando arm's Load) and Ingest them. Physical bytes are
+// the sstable build writes plus any flush/compact/WAL work the
+// ingestion triggers, plus the bytes of any source file the
+// (dev,ino) oracle proves was byte-copied into the DB rather than
+// hard-linked — those hit the disk twice. The ingest metric column
+// is never added to phys: it counts file size link or copy alike
+// (no oracle value), so it is reported for transparency only.
+func runBulk(path string, n, payload, sstMB int, format pebble.FormatMajorVersion) {
+	must(os.RemoveAll(path))
+	opts := &pebble.Options{}
+	// The caller picks the store format (EnsureDefaults alone would
+	// pin the minimum supported): the format is the build's most
+	// sensitive knob — v7 columnar writing is materially slower than
+	// v3 row blocks on the rng corpus for ~0.2% size delta (magnitude
+	// varies run to run; decision numbers come from the quiet box) —
+	// so the suite brackets it instead of baking one answer in.
+	opts.FormatMajorVersion = format
+	opts.EnsureDefaults()
+	db, err := pebble.Open(path, opts)
+	must(err)
+	m0 := db.Metrics()
+	var flushed0, compacted0, ingested0 uint64
+	for i := range m0.Levels {
+		flushed0 += m0.Levels[i].TableBytesFlushed + m0.Levels[i].BlobBytesFlushed
+		compacted0 += m0.Levels[i].TableBytesCompacted + m0.Levels[i].BlobBytesCompacted
+		ingested0 += m0.Levels[i].TableBytesIngested
+	}
+	ingested0L6 := m0.Levels[6].TableBytesIngested
+	wal0 := m0.WAL.BytesWritten
+
+	gen, genOnly := harness.BulkCorpus(n, payload)
+
+	sstDir := path + "-sst"
+	must(os.RemoveAll(sstDir))
+	must(os.MkdirAll(sstDir, 0o755))
+	defer os.RemoveAll(sstDir)
+	// Level 6 writer options: bulk-installed files land in the bottom
+	// level (sorted, non-overlapping, empty LSM), so build them with
+	// the bottom level's block/compression settings. storeFormat is
+	// the one source for every format echo below (the live store's
+	// answer, not the requested option).
+	storeFormat := db.FormatMajorVersion()
+	wOpts := opts.MakeWriterOptions(6, storeFormat.MaxTableFormat())
+	target := uint64(sstMB) << 20
+
+	var logicalBytes, sstBytes uint64
+	var paths []string
+	var sizes []uint64
+	var w *sstable.Writer
+	newSST := func() {
+		fp := filepath.Join(sstDir, fmt.Sprintf("bulk-%06d.sst", len(paths)))
+		f, err := vfs.Default.Create(fp, vfs.WriteCategoryUnspecified)
+		must(err)
+		w = sstable.NewWriter(objstorageprovider.NewFileWritable(f), wOpts)
+		paths = append(paths, fp)
+	}
+	closeSST := func() {
+		must(w.Close())
+		st, err := os.Stat(paths[len(paths)-1])
+		must(err)
+		sstBytes += uint64(st.Size())
+		sizes = append(sizes, uint64(st.Size()))
+	}
+	t0 := time.Now()
+	newSST()
+	for {
+		k, v, ok := gen.Next()
+		if !ok {
+			break
+		}
+		logicalBytes += uint64(len(k) + len(v))
+		if w.Raw().EstimatedSize() >= target {
+			closeSST()
+			newSST()
+		}
+		must(w.Set(k, v))
+	}
+	closeSST()
+	// Link-or-copy oracle: vfs.LinkOrCopy falls back to a full byte
+	// copy on most link errors (cross-device included) with no visible
+	// metric difference — the ingest column counts file SIZE either
+	// way. Record the source identities now (device AND inode: inode
+	// numbers are unique only within one filesystem, and the copy
+	// fallback's canonical trigger is exactly the cross-device case);
+	// after ingest, a source absent from the DB dir's tables was
+	// copied, and its bytes hit the disk a second time — added to
+	// phys below. Sources are stat'd before Ingest because Ingest
+	// removes them on success.
+	type devIno struct{ dev, ino uint64 }
+	srcID := make(map[devIno]uint64, len(paths))
+	for i, p := range paths {
+		var st syscall.Stat_t
+		must(syscall.Stat(p, &st))
+		srcID[devIno{uint64(st.Dev), st.Ino}] = sizes[i]
+	}
+	stats, err := db.IngestWithStats(context.Background(), paths)
+	must(err)
+	elapsed := time.Since(t0)
+	dbID := make(map[devIno]bool)
+	ents, err := os.ReadDir(path)
+	must(err)
+	for _, e := range ents {
+		if filepath.Ext(e.Name()) != ".sst" {
+			continue
+		}
+		var st syscall.Stat_t
+		must(syscall.Stat(filepath.Join(path, e.Name()), &st))
+		dbID[devIno{uint64(st.Dev), st.Ino}] = true
+	}
+	linked := 0
+	var copiedBytes uint64
+	for id, sz := range srcID {
+		if dbID[id] {
+			linked++
+		} else {
+			copiedBytes += sz
+		}
+	}
+
+	// Validity check, outside the timed region: the numbers are
+	// meaningless if the install silently dropped or corrupted pairs.
+	// Exact key count via full scan; value equality on a stride of
+	// re-generated pairs (the corpus is deterministic per seed).
+	it, err := db.NewIter(nil)
+	must(err)
+	count := 0
+	for ok := it.First(); ok; ok = it.Next() {
+		count++
+	}
+	must(it.Close())
+	if count != n {
+		panic(fmt.Sprintf("readback: %d keys in LSM, want %d", count, n))
+	}
+	chk := trace.NewBulk(n, payload, harness.BulkSeed)
+	stride := max(n/64, 1)
+	probed := 0
+	for i := 0; ; i++ {
+		k, v, ok := chk.Next()
+		if !ok {
+			break
+		}
+		if i%stride != 0 {
+			continue
+		}
+		got, closer, err := db.Get(k)
+		must(err)
+		if string(got) != string(v) {
+			panic(fmt.Sprintf("readback: value mismatch at pair %d", i))
+		}
+		must(closer.Close())
+		probed++
+	}
+
+	m := db.Metrics()
+	var flushed, compacted, ingested uint64
+	for i := range m.Levels {
+		flushed += m.Levels[i].TableBytesFlushed + m.Levels[i].BlobBytesFlushed
+		compacted += m.Levels[i].TableBytesCompacted + m.Levels[i].BlobBytesCompacted
+		ingested += m.Levels[i].TableBytesIngested
+	}
+	flushed -= flushed0
+	compacted -= compacted0
+	ingested -= ingested0
+	ingestedL6 := m.Levels[6].TableBytesIngested - ingested0L6
+	wal := m.WAL.BytesWritten - wal0
+	// copiedBytes is any sst the link oracle proved was byte-copied
+	// into the DB instead of hard-linked — those bytes hit the disk
+	// twice and belong in phys.
+	phys := sstBytes + copiedBytes + flushed + compacted + wal
+	compactDebt := m.Compact.EstimatedDebt
+	fileSize := m.DiskSpaceUsage()
+	must(db.Close())
+
+	filterName := "none"
+	if wOpts.FilterPolicy != nil {
+		filterName = wOpts.FilterPolicy.Name()
+	}
+	walLine := fmt.Sprintf("wal=%d (0 expected: Ingest edits the MANIFEST, not the WAL)", wal)
+	if wal != 0 {
+		walLine = fmt.Sprintf("wal=%d — UNEXPECTED: nonzero WAL bytes mean part of the install rode the write path; this run is not a pure ingest measurement", wal)
+	}
+	rep := &harness.Report{
+		Arm: "pebble",
+		Config: map[string]any{
+			"mode": "bulk", "pairs": n, "payload": payload,
+			"sst-target-mb": sstMB, "seed": uint64(harness.BulkSeed),
+			"pebble-version": "v2.1.6",
+			"sst-writer": fmt.Sprintf("format=%s table=%s block=%d index-block=%d restart=%d compression=%s filter=%s (the knobs that shape the built tables; memtable/L0/cache knobs are inert for an empty-LSM L6 ingest)",
+				storeFormat, wOpts.TableFormat, wOpts.BlockSize, wOpts.IndexBlockSize, wOpts.BlockRestartInterval, wOpts.Compression.Name, filterName),
+		},
+		Logical: logicalBytes, Physical: phys, FileSize: int64(fileSize),
+		Elapsed: elapsed,
+		Extra: append(harness.BulkExtras(n, elapsed, genOnly),
+			fmt.Sprintf("stack-view: sst-build=%d (%d files) | link-ingest=%d (metric column, counts file size link or copy — in phys only the %d copied bytes) | flush=%d compact=%d %s",
+				sstBytes, len(paths), ingested, copiedBytes, flushed, compacted, walLine),
+			fmt.Sprintf("ingest-link-check: %d/%d files hard-linked ((dev,ino) match, the real link-vs-copy oracle; trustworthy alongside compact=0 — a compaction between ingest and this check could evict a table and read as copied); copied-bytes=%d", linked, len(paths), copiedBytes),
+			fmt.Sprintf("ingest-by-level: L6=%d of %d total (equal = the clean bottom-level install); memtable-overlap: into-L0=%d bytes, files=%d",
+				ingestedL6, ingested, stats.ApproxIngestedIntoL0Bytes, stats.MemtableOverlappingFiles),
+			fmt.Sprintf("compact-debt-at-end=%d bytes", compactDebt),
+			fmt.Sprintf("readback: count=%d exact, %d value probes ok (outside the timed region)", count, probed),
+			"posture: Ingest is durable on return (each sst fsynced at writer Close, MANIFEST synced by the version edit) — the analogue of the pando arm's one sync-per-commit Load",
+			"note: default Snappy compression runs over the rng-incompressible corpus — CPU spent for ~0% size return, a Pebble-side ns/pair handicap that is an artifact of the stand-in corpus; writeamp is unaffected",
+			"note: the build-throughput headline is highly format-sensitive (v7 columnar writing costs materially more build time than v3 row blocks on this corpus for ~0.2% size delta) — run both -bulk-format arms and compare within one collection; at v7 the store's value-separation feature is NOT exercised here (a standalone sstable writer has no blob writer wired), so this path pays v7's write cost without v7's bulk-path benefit",
+			"note: phys excludes Pebble's MANIFEST/OPTIONS catalog writes while the pando arm's phys includes its registry/meta pages — per-engine catalog conventions differ by a few KB; file= includes both engines' catalogs",
+		),
+	}
 	fmt.Print(rep.String())
 }
 
