@@ -35,6 +35,45 @@ full write rate in growth (~400KB/batch vs ~45KB trend) and slows the
 write path 3-7x while held; post-release the engine returns to trend
 with sub-GB residual still being trimmed.
 
+## r1-* — the reframed collection (charter as of 3d81645)
+
+Both arms under production fidelity: per-arm encoders, Pebble split
+comparer + bloom + HLC collector at FormatNewest, intent lifecycle
+(tf09 = -txn-frac 0.9), wal-mode bracket, MVCC read funnel, logical
+bulk corpus. Every cross-arm oracle (read fingerprints, intent/txn
+residue) verified identical between arms in-file.
+
+Headline (r1, content-denominator write amp — the cross-arm one):
+
+| run (30k, with-chg) | amp | batches/s | p50 |
+|---|---|---|---|
+| pando tf0 | 22.40 | 610 | — |
+| pebble nosync tf0 | 9.17 | 354 | — |
+| pebble disabled tf0 | 8.16 | 454 | — |
+| pando tf09 | 13.68 | 511 | 575µs |
+| pebble nosync tf09 | 6.41 | 614 | 121µs |
+| pebble disabled tf09 | 6.77 | 483 | 105µs |
+| steady 120k: pando tf09 | 15.37 | 475 | — |
+| steady 120k: pebble nosync tf09 | 12.98 (+1.5GB debt) | 490 | — |
+| steady 120k: pebble disabled tf09 | 7.40 (+1.5GB debt) | 997 | — |
+
+The intent tail moves the arms' amps in opposite directions (pando
+22.4→13.7, pebble 9.2→6.4 at 30k) — bracket knobs, per the charter.
+Pebble's write throughput under its production config (comparer +
+bloom + v7 + chg) is far below the superseded strawman numbers
+(354-614 b/s vs 2084). Barrier columns are posture-labeled: the
+disabled-mode Flush barrier ran p50 78ms / p99 793ms at cadence 64.
+
+Reads (r1-m3, tf09, span 50): point hits pando 2.2µs vs pebble
+23.3µs p50 (10.6x); collapse scans now 457k vs 197k keys/s (2.3x),
+past-ts 222k vs 45k (4.9x); changed-since 33.6M vs 6.5M entries/s
+(5.2x); bloom evidenced (2880 filter hits). Bulk (r1-m4, 5M pairs):
+pando 997ns/pair amp 1.04 (4K pages) vs pebble 1802ns v7 / 1891ns
+v3 amp 1.04 — the v3-faster laptop result flipped on the box, why
+the format bracket exists.
+
+## Superseded collections (pre-reframe)
+
 Headline (joint M1, identical 30k-batch trace, ~90% version-append):
 
 | | amp (with WAL) | amp (no WAL) | p50 | p99 | batches/s | file |

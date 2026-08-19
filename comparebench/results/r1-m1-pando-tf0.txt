@@ -1,0 +1,28 @@
+arm=pando
+  anchored=true
+  batch-ops=16
+  batches=30000
+  checkpoint-every=64
+  doc-bytes=256-2048
+  epsilon=off
+  index-per-doc=2
+  logical-keys=50000
+  maint-budget=512
+  maint-interval=50ms
+  maintenance=false
+  pagesize=4096
+  pin=0s
+  read-phase=false
+  sample-every=150
+  trace-seed=48879
+  txn-frac=0.00 (txn-writes=1 per record, resolve-delay=1; runs differing on any of these are NOT write-amp-comparable)
+  with-chg=true (runs differing here are NOT write-amp-comparable)
+logical=624837155 phys=13611844240 writeamp=21.78 file=1361924096
+latency p50=456.515µs p99=64.127765ms throughput=610 batches/s
+logical-denominators: encoded=624837155 (per-arm encoding — the writeamp= headline; arms' encodings differ, so cross-arm writeamp= compares different denominators) | content=607557155 writeamp-content=22.40 (encoding-free cross-arm denominator: class-local key + value)
+repeat-write-fraction=0.896 (version-append share of doc writes)
+reused-pages=2952948 released-pages=0 (reclaim active iff > 0)
+checkpoints=468 checkpoint-p50=71.809137ms checkpoint-p99=125.922786ms (cost also inside the triggering batch's sample)
+note: phys excludes Close()'s tail writes; file includes them; the headline latency line is the PRE-PIN window (whole run when no pin)
+txn-residue: intent=0 fp=14650fb0739d0383 txn=0 fp=14650fb0739d0383 (cross-arm oracle: deterministic trace ⇒ identical residue on both arms; a divergence is a delete-path fault)
+growth-slope bytes/batch (least-squares): overall=45022

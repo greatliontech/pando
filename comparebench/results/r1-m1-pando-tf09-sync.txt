@@ -1,0 +1,30 @@
+arm=pando
+  anchored=false
+  batch-ops=16
+  batches=30000
+  checkpoint-every=64
+  doc-bytes=256-2048
+  epsilon=off
+  index-per-doc=2
+  logical-keys=50000
+  maint-budget=512
+  maint-interval=50ms
+  maintenance=false
+  pagesize=4096
+  pin=0s
+  read-phase=false
+  sample-every=150
+  trace-seed=48879
+  txn-frac=0.90 (txn-writes=1 per record, resolve-delay=1; runs differing on any of these are NOT write-amp-comparable)
+  with-chg=true (runs differing here are NOT write-amp-comparable)
+logical=1181421249 phys=15839874816 writeamp=13.41 file=1307402240
+latency p50=10.60705ms p99=15.240131ms throughput=98 batches/s
+logical-denominators: encoded=1181421249 (per-arm encoding — the writeamp= headline; arms' encodings differ, so cross-arm writeamp= compares different denominators) | content=1164141753 writeamp-content=13.61 (encoding-free cross-arm denominator: class-local key + value)
+repeat-write-fraction=0.896 (version-append share of doc writes)
+intent-writes=432135 of 480000 initiated doc writes, txn-records=432121 (the intent tail: set + resolve-delete per write, record set/delete per txn; committed versions=479986 — intents unresolved at run end never commit)
+txn-model: one txn record per 1 intent writes (a MODELING choice, not a protodb constant — real transactions span many writes), and resolves stay PER-WRITE, spread over batches — the 1PC all-intents-in-one-commit-entry burst shape is a tracked unbuilt axis; the intent/tombstone churn axis moved the two arms' write-amps in OPPOSITE directions when measured, so bracket -txn-frac/-txn-writes rather than reading one setting as the verdict
+reused-pages=3537998 released-pages=0 (reclaim active iff > 0)
+checkpoints=0 checkpoint-p50=n/a checkpoint-p99=n/a (cost also inside the triggering batch's sample)
+note: phys excludes Close()'s tail writes; file includes them; the headline latency line is the PRE-PIN window (whole run when no pin)
+txn-residue: intent=14 fp=b429d33940a7d9fe txn=14 fp=22e9ca35e8181278 (cross-arm oracle: deterministic trace ⇒ identical residue on both arms; a divergence is a delete-path fault)
+growth-slope bytes/batch (least-squares): overall=43836

@@ -1,0 +1,12 @@
+arm=pando
+  mode=bulk
+  pagesize=4096
+  pairs=5000000
+  payload=512
+  seed=2954754766
+logical=2700000000 phys=2945982544 writeamp=1.09 file=2945990656
+ns/pair=1309 pairs/s=763843
+generator-baseline=91.896765ms (18 ns/pair; generation + the arm's key encoding, both inside the timed region — subtract for the build alone)
+logical-denominators: encoded=2700000000 (per-arm encoding — the writeamp= headline; arms' encodings differ, so cross-arm writeamp= compares different denominators) | content=2640000000 writeamp-content=1.12 (encoding-free cross-arm denominator: class-local key + value)
+readback: count=5000000 exact, 64 value probes ok (outside the timed region)
+posture: one sync-per-commit durable commit; phys excludes Close()'s tail writes, file includes them
