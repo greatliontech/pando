@@ -10,6 +10,7 @@
 package main
 
 import (
+	"bytes"
 	"flag"
 	"fmt"
 	"maps"
@@ -39,6 +40,8 @@ func main() {
 	scanCount := flag.Int("scan-count", 2000, "read phase: number of logical-range scans")
 	scanSpan := flag.Int("scan-span", 50, "read phase: logical keys per scan (the LSM merge-overhead axis)")
 	chgHorizonFrac := flag.Float64("chg-horizon-frac", 0.10, "read phase: changed-since horizon as a trailing fraction of the run (the catch-up-depth axis)")
+	pointCount := flag.Int("point-count", 2000, "read phase: number of point reads per read_ts variant (probes are hash-scattered and may repeat a key)")
+	pastFrac := flag.Float64("past-frac", 0.5, "read phase: the past read_ts as a fraction of the HLC span (the version-depth / time-travel axis)")
 	txnFrac := flag.Float64("txn-frac", 0, "share of doc writes routed through the replicated intent tail (intent set -> resolve+delete+txn record; NOT write-amp-comparable across different values)")
 	txnWrites := flag.Int("txn-writes", 1, "intent writes per transaction record (the txn-record-churn bracket knob)")
 	bulk := flag.Int("bulk", 0, "bulk-build mode: Load this many sorted pairs through the fresh-region builder and exit (the snapshot-install shape; rival: Pebble SST ingest)")
@@ -75,6 +78,12 @@ func main() {
 	}
 	if *chgHorizonFrac <= 0 || *chgHorizonFrac > 1 {
 		panic("chg-horizon-frac must be in (0, 1]")
+	}
+	if *pastFrac <= 0 || *pastFrac > 1 {
+		panic("past-frac must be in (0, 1]")
+	}
+	if *pointCount <= 0 {
+		panic("point-count must be > 0")
 	}
 	if *pin > 0 && *batches < 2 {
 		panic("a pin needs at least 2 batches (one pre-pin)")
@@ -269,125 +278,250 @@ func main() {
 		if fst, err := os.Stat(*path); err == nil {
 			sizeBeforeRead = fst.Size()
 		}
-		// Logical-range scans: the index-walk / FK-probe shape — land
-		// on a random logical key's newest version, walk S logical
-		// keys forward via NextLogical. WARM posture: the write run
-		// just touched this data; these are resident-read numbers,
-		// equally warm for both arms.
-		scans, span := *scanCount, *scanSpan
-		scanLat := &harness.Latencies{}
-		scanFP, chgFP := harness.NewFingerprint(), harness.NewFingerprint()
-		entries := 0
-		probeAt := func(r int) []byte {
+		hz := harness.ReadHorizons(gen, *pastFrac, *chgHorizonFrac)
+		scanProbe := func(r int) []byte {
 			return fmt.Appendf(nil, "%08x", uint32(r)*2654435761%uint32(tcfg.LogicalKeys))
 		}
-		s0 := time.Now()
-		for r := 0; r < scans; r++ {
-			probe := probeAt(r)
-			t0 := time.Now()
-			must(db.View(func(tx *pando.Tx) error {
-				tr, err := tx.Tree("data")
-				if err != nil {
-					return err
-				}
-				c := tr.Cursor()
+		pointProbe := func(r int) []byte {
+			return fmt.Appendf(nil, "%08x", uint32(r)*2246822519%uint32(tcfg.LogicalKeys))
+		}
+
+		// The MVCC collapse scan at read_ts (mvcc.md §Scan reads):
+		// land on a logical key's newest version <= read_ts, then
+		// advance to the next logical key's newest version; when the
+		// landed version is newer than read_ts, re-seek within that
+		// logical at read_ts (the funnel's clamp — a no-op at
+		// read_ts=now). WARM posture: the write run just touched
+		// this data; resident-read numbers, equally warm both arms.
+		scanWalk := func(readTs uint64, visit func(k, v []byte)) func(c *pando.Cursor, probe []byte) (int, error) {
+			return func(c *pando.Cursor, probe []byte) (int, error) {
 				n := 0
-				for ok := c.SeekGE(probe); ok && n < span; ok = c.NextLogical() {
-					if _, err := c.Value(); err != nil {
-						return err
+				ok := c.SeekGE(trace.PandoKey(nil, trace.Op{KS: trace.KSData, Logical: probe, TS: readTs}))
+				for ok && n < *scanSpan {
+					k := c.Key()
+					logical, ts := trace.PandoDecodeVersioned(k)
+					if ts > readTs {
+						// Newer than the read horizon: clamp to this
+						// logical's first visible version (strictly
+						// forward: invert(ts) < invert(readTs)).
+						ok = c.SeekGE(trace.PandoKey(nil, trace.Op{KS: trace.KSData, Logical: append([]byte(nil), logical...), TS: readTs}))
+						continue
+					}
+					v, err := c.Value()
+					if err != nil {
+						return n, err
+					}
+					if visit != nil {
+						visit(k, v)
 					}
 					n++
-					entries++
+					ok = c.NextLogical()
 				}
-				return c.Err()
-			}))
-			scanLat.Add(time.Since(t0))
+				return n, c.Err()
+			}
 		}
-		scanDur := time.Since(s0)
-		rate := "n/a"
-		if scanDur > 0 && entries > 0 {
-			rate = fmt.Sprintf("%.0f", float64(entries)/scanDur.Seconds())
-		}
-		readLines = append(readLines, fmt.Sprintf(
-			"logical-scan (warm): %d scans x %d keys, p50=%s p99=%s, %s logical-keys/s",
-			scans, span, scanLat.PercentileStr(0.50), scanLat.PercentileStr(0.99), rate))
-		// Untimed verification pass, same probes: the cross-arm
-		// fingerprint (hashing inside the timed loop measurably
-		// inflates per-key latency — ~1µs per KB-class value — and
-		// would fold FNV throughput into the read measurement).
-		scanRecords := 0
-		for r := 0; r < scans; r++ {
-			probe := probeAt(r)
-			must(db.View(func(tx *pando.Tx) error {
-				tr, err := tx.Tree("data")
-				if err != nil {
-					return err
-				}
-				c := tr.Cursor()
-				n := 0
-				for ok := c.SeekGE(probe); ok && n < span; ok = c.NextLogical() {
-					v, err := c.Value()
+		runScan := func(label string, readTs uint64) int {
+			lat := &harness.Latencies{}
+			entries := 0
+			walk := scanWalk(readTs, nil)
+			s0 := time.Now()
+			for r := 0; r < *scanCount; r++ {
+				probe := scanProbe(r)
+				t0 := time.Now()
+				must(db.View(func(tx *pando.Tx) error {
+					tr, err := tx.Tree("data")
 					if err != nil {
 						return err
 					}
-					k := c.Key()
-					scanFP.AddRecord(k[:len(k)-12], v)
-					n++
-					scanRecords++
-				}
-				return c.Err()
-			}))
+					n, err := walk(tr.Cursor(), probe)
+					entries += n
+					return err
+				}))
+				lat.Add(time.Since(t0))
+			}
+			readLines = append(readLines, harness.ScanLine(label, *scanCount, *scanSpan, entries, lat, time.Since(s0)))
+			return entries
 		}
-		chgRecords := 0
+		scanEntries := runScan("read_ts=now", hz.Now)
+		scanPastEntries := runScan(fmt.Sprintf("read_ts=past %.0f%%", *pastFrac*100), hz.Past)
+
+		// Point reads at read_ts (mvcc.md §Snapshot reads): a
+		// per-read View + tree lookup + cursor + seek-key build —
+		// what a protodb-on-pando Get would pay per call (protodb's
+		// Pebble Get likewise opens and closes an iterator per call;
+		// neither arm pools). Hit test is EQUALITY on the logical
+		// part — sound because the doc keyspace is fixed-width 8-hex
+		// (a variable-width logical that prefixes another would need
+		// a separator, as protodb's real keyspaces have). Misses are
+		// real at past read_ts; their count is a cross-arm oracle.
+		pointOnce := func(c *pando.Cursor, logical []byte, readTs uint64) (v []byte, hit bool, err error) {
+			ok := c.SeekGE(trace.PandoKey(nil, trace.Op{KS: trace.KSData, Logical: logical, TS: readTs}))
+			if !ok {
+				return nil, false, c.Err()
+			}
+			kl, _ := trace.PandoDecodeVersioned(c.Key())
+			if !bytes.Equal(kl, logical) {
+				return nil, false, c.Err()
+			}
+			v, err = c.Value()
+			return v, true, err
+		}
+		runPoint := func(label string, readTs uint64) {
+			hitLat, missLat := &harness.Latencies{}, &harness.Latencies{}
+			hits, misses := 0, 0
+			s0 := time.Now()
+			for r := 0; r < *pointCount; r++ {
+				probe := pointProbe(r)
+				t0 := time.Now()
+				var hit bool
+				must(db.View(func(tx *pando.Tx) error {
+					tr, err := tx.Tree("data")
+					if err != nil {
+						return err
+					}
+					_, h, err := pointOnce(tr.Cursor(), probe, readTs)
+					hit = h
+					return err
+				}))
+				d := time.Since(t0)
+				if hit {
+					hits++
+					hitLat.Add(d)
+				} else {
+					misses++
+					missLat.Add(d)
+				}
+			}
+			readLines = append(readLines, harness.PointLine(label, hits, misses, hitLat, missLat, time.Since(s0)))
+		}
+		runPoint("read_ts=now", hz.Now)
+		runPoint(fmt.Sprintf("read_ts=past %.0f%%", *pastFrac*100), hz.Past)
+		readLines = append(readLines, "point-read posture: per-read View+Tree+Cursor with the seek key built inside the timed window — the production per-call Get shape; no cursor or txn reuse across reads")
+
+		chgN := 0
 		if *withChg {
 			// changed-since-T: one forward scan of the chg tree's
 			// trailing fraction — the change-feed catch-up shape. The
 			// scan touches every value (a rival feed carries payload).
-			span := gen.HLC() - (uint64(1) << 40)
-			horizon := gen.HLC() - uint64(float64(span)**chgHorizonFrac)
 			t0 := time.Now()
-			n := 0
 			must(db.View(func(tx *pando.Tx) error {
 				tr, err := tx.Tree("chg")
 				if err != nil {
 					return err
 				}
 				c := tr.Cursor()
-				for ok := c.SeekGE(trace.ChgHorizon(horizon)); ok; ok = c.Next() {
+				for ok := c.SeekGE(trace.ChgHorizon(hz.Chg)); ok; ok = c.Next() {
 					if _, err := c.Value(); err != nil {
 						return err
 					}
-					n++
+					chgN++
 				}
 				return c.Err()
 			}))
 			d := time.Since(t0)
 			rate := "n/a"
-			if d > 0 && n > 0 {
-				rate = fmt.Sprintf("%.0f", float64(n)/d.Seconds())
+			if d > 0 && chgN > 0 {
+				rate = fmt.Sprintf("%.0f", float64(chgN)/d.Seconds())
 			}
 			readLines = append(readLines, fmt.Sprintf(
 				"changed-since-T (warm, trailing %.0f%%): %d entries in %s, %s entries/s",
-				*chgHorizonFrac*100, n, d, rate))
-			// Untimed verification pass over the same horizon.
+				*chgHorizonFrac*100, chgN, d, rate))
+		}
+
+		// Untimed verification pass, same probes, all read classes:
+		// the cross-arm fingerprints (hashing inside the timed loops
+		// measurably inflates per-key latency). Each class's record
+		// count must equal its timed pass's count — the two passes
+		// walk the same probes over an unchanged store, so a mismatch
+		// is a walk fault, not noise.
+		scanFP, scanPastFP := harness.NewFingerprint(), harness.NewFingerprint()
+		pointFP, pointPastFP := harness.NewFingerprint(), harness.NewFingerprint()
+		chgFP := harness.NewFingerprint()
+		scanN, scanPastN, pointN, pointPastN, chgVN := 0, 0, 0, 0, 0
+		verifyScan := func(readTs uint64, fp *harness.Fingerprint, n *int) {
+			walk := scanWalk(readTs, func(k, v []byte) {
+				kl, _ := trace.PandoDecodeVersioned(k)
+				fp.AddRecord(kl, v)
+				*n++
+			})
+			for r := 0; r < *scanCount; r++ {
+				probe := scanProbe(r)
+				must(db.View(func(tx *pando.Tx) error {
+					tr, err := tx.Tree("data")
+					if err != nil {
+						return err
+					}
+					_, err = walk(tr.Cursor(), probe)
+					return err
+				}))
+			}
+		}
+		verifyScan(hz.Now, scanFP, &scanN)
+		verifyScan(hz.Past, scanPastFP, &scanPastN)
+		if scanN != scanEntries || scanPastN != scanPastEntries {
+			panic(fmt.Sprintf("read verification mismatch: scan %d!=%d or scan-past %d!=%d", scanN, scanEntries, scanPastN, scanPastEntries))
+		}
+		// A miss folds as (probe, 1-byte marker): doc values are
+		// >= DocMin bytes, so the marker cannot collide with a real
+		// value and a spurious empty-value hit on one arm cannot
+		// fingerprint like a miss on the other.
+		missMark := []byte{0x00}
+		verifyPoint := func(readTs uint64, fp *harness.Fingerprint, n *int) {
+			for r := 0; r < *pointCount; r++ {
+				probe := pointProbe(r)
+				must(db.View(func(tx *pando.Tx) error {
+					tr, err := tx.Tree("data")
+					if err != nil {
+						return err
+					}
+					v, hit, err := pointOnce(tr.Cursor(), probe, readTs)
+					if err != nil {
+						return err
+					}
+					if hit {
+						fp.AddRecord(probe, v)
+					} else {
+						fp.AddRecord(probe, missMark)
+					}
+					*n++
+					return nil
+				}))
+			}
+		}
+		verifyPoint(hz.Now, pointFP, &pointN)
+		verifyPoint(hz.Past, pointPastFP, &pointPastN)
+		if *withChg {
 			must(db.View(func(tx *pando.Tx) error {
 				tr, err := tx.Tree("chg")
 				if err != nil {
 					return err
 				}
 				c := tr.Cursor()
-				for ok := c.SeekGE(trace.ChgHorizon(horizon)); ok; ok = c.Next() {
+				for ok := c.SeekGE(trace.ChgHorizon(hz.Chg)); ok; ok = c.Next() {
 					v, err := c.Value()
 					if err != nil {
 						return err
 					}
 					chgFP.AddRecord(c.Key(), v)
-					chgRecords++
+					chgVN++
 				}
 				return c.Err()
 			}))
+			if chgVN != chgN {
+				panic(fmt.Sprintf("read verification mismatch: chg %d != %d", chgVN, chgN))
+			}
 		}
-		readLines = append(readLines, harness.FingerprintLine(scanFP, chgFP, scanRecords, chgRecords))
+		chgCol := harness.FPCol{Label: "chg", FP: chgFP, Records: chgVN}
+		if !*withChg {
+			chgCol.FP = nil
+		}
+		readLines = append(readLines, harness.FingerprintLine(
+			harness.FPCol{Label: "scan", FP: scanFP, Records: scanN},
+			harness.FPCol{Label: "scan-past", FP: scanPastFP, Records: scanPastN},
+			harness.FPCol{Label: "point", FP: pointFP, Records: pointN},
+			harness.FPCol{Label: "point-past", FP: pointPastFP, Records: pointPastN},
+			chgCol,
+		))
 	}
 	// End-of-run intent/txn residue, untimed: the delete path's only
 	// oracle (the read phase never scans these keyspaces).
@@ -450,6 +584,8 @@ func main() {
 		rep.Config["scan-count"] = *scanCount
 		rep.Config["scan-span"] = *scanSpan
 		rep.Config["chg-horizon-frac"] = *chgHorizonFrac
+		rep.Config["point-count"] = *pointCount
+		rep.Config["past-frac"] = *pastFrac
 	}
 	rep.Extra = append(rep.Extra, readLines...)
 	if pinBatch >= 0 && !pinAt.IsZero() {

@@ -166,8 +166,12 @@ var mvccComparer = &pebble.Comparer{
 // (replicating pebblekv/blockprops.go): each versioned key maps to
 // its wall's half-open interval [w, w+1); plain keys map to the
 // empty interval and are ignored. Registered on every store the arm
-// opens, matching production write-path cost; the read-side filter
-// serves the time-bounded scan measurements.
+// opens, matching production WRITE-path cost. No read attaches the
+// corresponding block-property FILTER — faithful to protodb today,
+// whose read paths do not wire newHLCBlockPropertyFilter either
+// (PR1's read side is a tracked unbuilt axis in the charter): the
+// past-ts numbers are today's-protodb numbers, not Pebble's
+// pruning ceiling.
 type hlcIntervalMapper struct{}
 
 func (hlcIntervalMapper) MapPointKey(key sstable.InternalKey, _ []byte) (sstable.BlockInterval, error) {

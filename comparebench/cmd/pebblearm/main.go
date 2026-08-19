@@ -25,6 +25,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"flag"
 	"fmt"
@@ -58,6 +59,8 @@ func main() {
 	scanCount := flag.Int("scan-count", 2000, "read phase: number of logical-range scans")
 	scanSpan := flag.Int("scan-span", 50, "read phase: logical keys per scan")
 	chgHorizonFrac := flag.Float64("chg-horizon-frac", 0.10, "read phase: changed-since horizon fraction")
+	pointCount := flag.Int("point-count", 2000, "read phase: number of point reads per read_ts variant (probes are hash-scattered and may repeat a key)")
+	pastFrac := flag.Float64("past-frac", 0.5, "read phase: the past read_ts as a fraction of the HLC span (the version-depth / time-travel axis)")
 	txnFrac := flag.Float64("txn-frac", 0, "share of doc writes routed through the replicated intent tail (intent set -> resolve+delete+txn record; NOT write-amp-comparable across different values)")
 	txnWrites := flag.Int("txn-writes", 1, "intent writes per transaction record (the txn-record-churn bracket knob)")
 	bulk := flag.Int("bulk", 0, "bulk-build mode: write this many sorted pairs as external sstables and Ingest them, then exit (the snapshot-install shape; rival: pando's fresh-region Load)")
@@ -109,6 +112,12 @@ func main() {
 	}
 	if *chgHorizonFrac <= 0 || *chgHorizonFrac > 1 {
 		panic("chg-horizon-frac must be in (0, 1]")
+	}
+	if *pastFrac <= 0 || *pastFrac > 1 {
+		panic("past-frac must be in (0, 1]")
+	}
+	if *pointCount <= 0 {
+		panic("point-count must be > 0")
 	}
 	if *pin > 0 && *batches < 2 {
 		panic("a pin needs at least 2 batches (one pre-pin)")
@@ -289,97 +298,223 @@ func main() {
 	var sizeBeforeRead uint64
 	if *readPhase {
 		sizeBeforeRead = diskUsage()
-		scans, span := *scanCount, *scanSpan
-		scanLat := &harness.Latencies{}
-		scanFP, chgFP := harness.NewFingerprint(), harness.NewFingerprint()
-		entries := 0
+		hz := harness.ReadHorizons(gen, *pastFrac, *chgHorizonFrac)
 		docBound := trace.PebblePrefixEnd(trace.KSData)
-		probeAt := func(r int) []byte {
-			logical := fmt.Appendf(nil, "%08x", uint32(r)*2654435761%uint32(tcfg.LogicalKeys))
-			return trace.PebbleBarePrefix(nil, trace.KSData, logical)
+		scanProbe := func(r int) []byte {
+			return fmt.Appendf(nil, "%08x", uint32(r)*2654435761%uint32(tcfg.LogicalKeys))
 		}
-		s0 := time.Now()
-		for r := 0; r < scans; r++ {
-			probe := probeAt(r)
-			t0 := time.Now()
-			// The production version-collapse walk under the split
-			// comparer (kv-contract K4): seek the bare logical prefix
-			// (sorts before every version), land on the newest
-			// version, then NextPrefix past the rest of the version
-			// run. Bounded to the doc keyspace like pando's per-tree
-			// cursor (the bound is a bare class prefix — Split-safe).
-			it, err := db.NewIter(&pebble.IterOptions{UpperBound: docBound})
-			must(err)
-			n := 0
-			for ok := it.SeekGE(probe); ok && n < span; ok = it.NextPrefix() {
-				n++
-				entries++
-				_ = it.Value()
+		pointProbe := func(r int) []byte {
+			return fmt.Appendf(nil, "%08x", uint32(r)*2246822519%uint32(tcfg.LogicalKeys))
+		}
+		// Scan iterator options replicate protodb's version-collapse
+		// posture (pebblekv applyRangeKeyMasking): KeyTypes promoted
+		// to PointsAndRanges and RangeKeyMasking.Suffix set to the
+		// read_ts's 13-byte Split-suffix. The arm's store holds no
+		// range keys, so this is fidelity of cost shape, not
+		// function.
+		scanOpts := func(readTs uint64) *pebble.IterOptions {
+			return &pebble.IterOptions{
+				UpperBound:      docBound,
+				KeyTypes:        pebble.IterKeyTypePointsAndRanges,
+				RangeKeyMasking: pebble.RangeKeyMasking{Suffix: trace.PebbleRangeSuffix(readTs)},
 			}
-			must(it.Close())
-			scanLat.Add(time.Since(t0))
 		}
-		scanDur := time.Since(s0)
-		rate := "n/a"
-		if scanDur > 0 && entries > 0 {
-			rate = fmt.Sprintf("%.0f", float64(entries)/scanDur.Seconds())
-		}
-		readLines = append(readLines, fmt.Sprintf(
-			"logical-scan (warm): %d scans x %d keys, p50=%s p99=%s, %s logical-keys/s",
-			scans, span, scanLat.PercentileStr(0.50), scanLat.PercentileStr(0.99), rate))
-		// Untimed verification pass, same probes: the cross-arm
-		// fingerprint (hashing inside the timed loop measurably
-		// inflates per-key latency — ~1µs per KB-class value — and
-		// would fold FNV throughput into the read measurement).
-		scanRecords := 0
-		for r := 0; r < scans; r++ {
-			probe := probeAt(r)
-			it, err := db.NewIter(&pebble.IterOptions{UpperBound: docBound})
-			must(err)
+
+		// The MVCC collapse scan at read_ts (mvcc.md §Scan reads,
+		// K4): SeekGE(logical ∥ frame(read_ts)) lands the newest
+		// version <= read_ts; NextPrefix advances to the next logical
+		// key's newest version; when that version is newer than
+		// read_ts, re-seek within its logical at read_ts (the
+		// funnel's clamp — a no-op at read_ts=now).
+		scanWalk := func(readTs uint64, it *pebble.Iterator, probe []byte, visit func(k, v []byte)) int {
 			n := 0
-			for ok := it.SeekGE(probe); ok && n < span; ok = it.NextPrefix() {
+			ok := it.SeekGE(trace.PebbleVersionedSeek(nil, trace.KSData, probe, readTs))
+			for ok && n < *scanSpan {
 				k := it.Key()
-				logical := k[len(trace.PebblePrefix(trace.KSData)) : len(k)-14]
-				scanFP.AddRecord(logical, it.Value())
+				logical, ts := trace.PebbleDecodeVersioned(trace.KSData, k)
+				if ts > readTs {
+					// Newer than the read horizon: clamp (strictly
+					// forward — newer versions sort before older).
+					ok = it.SeekGE(trace.PebbleVersionedSeek(nil, trace.KSData, append([]byte(nil), logical...), readTs))
+					continue
+				}
+				if visit != nil {
+					visit(k, it.Value())
+				} else {
+					_ = it.Value()
+				}
 				n++
-				scanRecords++
+				ok = it.NextPrefix()
 			}
-			must(it.Close())
+			return n
 		}
-		chgRecords := 0
+		runScan := func(label string, readTs uint64) int {
+			lat := &harness.Latencies{}
+			entries := 0
+			s0 := time.Now()
+			for r := 0; r < *scanCount; r++ {
+				probe := scanProbe(r)
+				t0 := time.Now()
+				it, err := db.NewIter(scanOpts(readTs))
+				must(err)
+				entries += scanWalk(readTs, it, probe, nil)
+				must(it.Close())
+				lat.Add(time.Since(t0))
+			}
+			readLines = append(readLines, harness.ScanLine(label, *scanCount, *scanSpan, entries, lat, time.Since(s0)))
+			return entries
+		}
+		scanEntries := runScan("read_ts=now", hz.Now)
+		scanPastEntries := runScan(fmt.Sprintf("read_ts=past %.0f%%", *pastFrac*100), hz.Past)
+
+		// Point reads at read_ts, protodb's production Get shape
+		// (pebblekv mvccReader.Get): PER CALL, open an iterator with
+		// prefix bounds, SeekPrefixGE (the prefix bloom's consumer —
+		// K5), validate length + prefix, copy the value, close.
+		// Nothing is reused across reads (the earlier whole-pass
+		// iterator was both cheaper than production and a de facto
+		// pin the read path must not hold, P3). Misses are real at
+		// past read_ts; their count is a cross-arm oracle.
+		pointBounds := func(logical []byte) (lo, hi []byte) {
+			lo = trace.PebbleBarePrefix(nil, trace.KSData, logical)
+			hi = append(append([]byte(trace.PebblePrefix(trace.KSData)), logical...), 0x01)
+			return lo, hi
+		}
+		pointOnce := func(logical []byte, readTs uint64) (v []byte, hit bool) {
+			lo, hi := pointBounds(logical)
+			it, err := db.NewIter(&pebble.IterOptions{LowerBound: lo, UpperBound: hi})
+			must(err)
+			defer func() { must(it.Close()) }()
+			if !it.SeekPrefixGE(trace.PebbleVersionedSeek(nil, trace.KSData, logical, readTs)) {
+				return nil, false
+			}
+			k := it.Key()
+			if len(k) != len(lo)+13 || !bytes.Equal(k[:len(lo)], lo) {
+				return nil, false
+			}
+			return append([]byte(nil), it.Value()...), true
+		}
+		runPoint := func(label string, readTs uint64) {
+			hitLat, missLat := &harness.Latencies{}, &harness.Latencies{}
+			hits, misses := 0, 0
+			s0 := time.Now()
+			for r := 0; r < *pointCount; r++ {
+				probe := pointProbe(r)
+				t0 := time.Now()
+				_, hit := pointOnce(probe, readTs)
+				d := time.Since(t0)
+				if hit {
+					hits++
+					hitLat.Add(d)
+				} else {
+					misses++
+					missLat.Add(d)
+				}
+			}
+			readLines = append(readLines, harness.PointLine(label, hits, misses, hitLat, missLat, time.Since(s0)))
+		}
+		runPoint("read_ts=now", hz.Now)
+		runPoint(fmt.Sprintf("read_ts=past %.0f%%", *pastFrac*100), hz.Past)
+		readLines = append(readLines, "point-read posture: per-read NewIter(prefix bounds)+SeekPrefixGE+value copy+Close with the seek key built inside the timed window — protodb's production per-call Get shape; no iterator reuse across reads")
+
+		chgN := 0
+		chgBound := trace.PebblePrefixEnd(trace.KSChg)
+		var chgSeek []byte
 		if *withChg {
-			span := gen.HLC() - (uint64(1) << 40)
-			horizon := gen.HLC() - uint64(float64(span)**chgHorizonFrac)
-			chgBound := trace.PebblePrefixEnd(trace.KSChg)
-			chgSeek := append([]byte(trace.PebblePrefix(trace.KSChg)), trace.ChgHorizon(horizon)...)
+			chgSeek = append([]byte(trace.PebblePrefix(trace.KSChg)), trace.ChgHorizon(hz.Chg)...)
 			t0 := time.Now()
-			n := 0
 			it, err := db.NewIter(&pebble.IterOptions{UpperBound: chgBound})
 			must(err)
 			for ok := it.SeekGE(chgSeek); ok; ok = it.Next() {
 				_ = it.Value()
-				n++
+				chgN++
 			}
 			must(it.Close())
 			d := time.Since(t0)
 			rate := "n/a"
-			if d > 0 && n > 0 {
-				rate = fmt.Sprintf("%.0f", float64(n)/d.Seconds())
+			if d > 0 && chgN > 0 {
+				rate = fmt.Sprintf("%.0f", float64(chgN)/d.Seconds())
 			}
 			readLines = append(readLines, fmt.Sprintf(
 				"changed-since-T (warm, trailing %.0f%%): %d entries in %s, %s entries/s",
-				*chgHorizonFrac*100, n, d, rate))
-			// Untimed verification pass over the same horizon.
-			it, err = db.NewIter(&pebble.IterOptions{UpperBound: chgBound})
+				*chgHorizonFrac*100, chgN, d, rate))
+		}
+
+		// Untimed verification pass, same probes, all read classes:
+		// the cross-arm fingerprints (hashing inside the timed loops
+		// measurably inflates per-key latency). Each class's record
+		// count must equal its timed pass's count — same probes,
+		// unchanged store; a mismatch is a walk fault, not noise.
+		scanFP, scanPastFP := harness.NewFingerprint(), harness.NewFingerprint()
+		pointFP, pointPastFP := harness.NewFingerprint(), harness.NewFingerprint()
+		chgFP := harness.NewFingerprint()
+		scanN, scanPastN, pointN, pointPastN, chgVN := 0, 0, 0, 0, 0
+		verifyScan := func(readTs uint64, fp *harness.Fingerprint, n *int) {
+			for r := 0; r < *scanCount; r++ {
+				probe := scanProbe(r)
+				it, err := db.NewIter(scanOpts(readTs))
+				must(err)
+				scanWalk(readTs, it, probe, func(k, v []byte) {
+					kl, _ := trace.PebbleDecodeVersioned(trace.KSData, k)
+					fp.AddRecord(kl, v)
+					*n++
+				})
+				must(it.Close())
+			}
+		}
+		verifyScan(hz.Now, scanFP, &scanN)
+		verifyScan(hz.Past, scanPastFP, &scanPastN)
+		if scanN != scanEntries || scanPastN != scanPastEntries {
+			panic(fmt.Sprintf("read verification mismatch: scan %d!=%d or scan-past %d!=%d", scanN, scanEntries, scanPastN, scanPastEntries))
+		}
+		// A miss folds as (probe, 1-byte marker): doc values are
+		// >= DocMin bytes, so the marker cannot collide with a real
+		// value and a spurious empty-value hit on one arm cannot
+		// fingerprint like a miss on the other.
+		missMark := []byte{0x00}
+		verifyPoint := func(readTs uint64, fp *harness.Fingerprint, n *int) {
+			for r := 0; r < *pointCount; r++ {
+				probe := pointProbe(r)
+				if v, hit := pointOnce(probe, readTs); hit {
+					fp.AddRecord(probe, v)
+				} else {
+					fp.AddRecord(probe, missMark)
+				}
+				*n++
+			}
+		}
+		verifyPoint(hz.Now, pointFP, &pointN)
+		verifyPoint(hz.Past, pointPastFP, &pointPastN)
+		if *withChg {
+			it, err := db.NewIter(&pebble.IterOptions{UpperBound: chgBound})
 			must(err)
 			for ok := it.SeekGE(chgSeek); ok; ok = it.Next() {
-				body := it.Key()[len(trace.PebblePrefix(trace.KSChg)):]
-				chgFP.AddRecord(body, it.Value())
-				chgRecords++
+				chgFP.AddRecord(it.Key()[len(trace.PebblePrefix(trace.KSChg)):], it.Value())
+				chgVN++
 			}
 			must(it.Close())
+			if chgVN != chgN {
+				panic(fmt.Sprintf("read verification mismatch: chg %d != %d", chgVN, chgN))
+			}
 		}
-		readLines = append(readLines, harness.FingerprintLine(scanFP, chgFP, scanRecords, chgRecords))
+		chgCol := harness.FPCol{Label: "chg", FP: chgFP, Records: chgVN}
+		if !*withChg {
+			chgCol.FP = nil
+		}
+		readLines = append(readLines, harness.FingerprintLine(
+			harness.FPCol{Label: "scan", FP: scanFP, Records: scanN},
+			harness.FPCol{Label: "scan-past", FP: scanPastFP, Records: scanPastN},
+			harness.FPCol{Label: "point", FP: pointFP, Records: pointN},
+			harness.FPCol{Label: "point-past", FP: pointPastFP, Records: pointPastN},
+			chgCol,
+		))
+		// K5 evidence: the table-filter counters prove the prefix
+		// bloom was consulted at run time (mvccAssertInstalled proves
+		// only that the policy is installed).
+		fm := db.Metrics().Filter
+		readLines = append(readLines, fmt.Sprintf(
+			"bloom-filter: hits=%d misses=%d (nonzero hits = SeekPrefixGE pruned sstables via the prefix bloom — K5 evidenced at run time)",
+			fm.Hits, fm.Misses))
 	}
 	// End-of-run intent/txn residue, untimed: the delete path's only
 	// oracle (the read phase never scans these keyspaces).
@@ -472,6 +607,8 @@ func main() {
 		rep.Config["scan-count"] = *scanCount
 		rep.Config["scan-span"] = *scanSpan
 		rep.Config["chg-horizon-frac"] = *chgHorizonFrac
+		rep.Config["point-count"] = *pointCount
+		rep.Config["past-frac"] = *pastFrac
 	}
 	if pinBatch >= 0 && !pinAt.IsZero() {
 		rep.Extra = append(rep.Extra, fmt.Sprintf(

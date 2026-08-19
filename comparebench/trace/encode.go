@@ -136,6 +136,32 @@ func PebbleBarePrefix(dst []byte, ks Keyspace, logical []byte) []byte {
 	return append(dst, PebbleVersionSentinel)
 }
 
+// PandoDecodeVersioned splits a pando versioned key into its logical
+// part and timestamp — the inverse of PandoKey for versioned
+// keyspaces, kept beside the encoder so a frame change cannot leave
+// a hand-inlined slice in an arm silently mis-slicing.
+func PandoDecodeVersioned(k []byte) (logical []byte, ts uint64) {
+	return k[:len(k)-12], ^binary.BigEndian.Uint64(k[len(k)-12 : len(k)-4])
+}
+
+// PebbleDecodeVersioned splits a framed Pebble versioned key into
+// its class-local logical part and timestamp — the inverse of
+// PebbleKey for versioned keyspaces.
+func PebbleDecodeVersioned(ks Keyspace, k []byte) (logical []byte, ts uint64) {
+	p := len(PebblePrefix(ks))
+	return k[p : len(k)-14], binary.BigEndian.Uint64(k[len(k)-13 : len(k)-5])
+}
+
+// PebbleRangeSuffix returns the 13-byte Split-suffix (HLC ∥ length
+// byte, no sentinel) for ts — the encoding RangeKeyMasking.Suffix
+// and every point key's Split-suffix share.
+func PebbleRangeSuffix(ts uint64) []byte {
+	var s [13]byte
+	binary.BigEndian.PutUint64(s[:8], ts)
+	s[12] = PebbleVersionLenByte
+	return append([]byte(nil), s[:]...)
+}
+
 // PebbleVersionedSeek builds the Pebble seek key for "newest version
 // with ts' <= ts of logical": prefix ∥ logical ∥ frame(ts) — the
 // reversed suffix comparator sorts versions newest-first, so a

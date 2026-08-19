@@ -183,19 +183,32 @@ func (f *Fingerprint) AddRecord(k, v []byte) {
 // Sum is the current digest.
 func (f *Fingerprint) Sum() uint64 { return f.h }
 
+// FPCol is one read class's column in the cross-arm fingerprint
+// line: a label, the digest, and how many records fed it.
+type FPCol struct {
+	Label   string
+	FP      *Fingerprint
+	Records int
+}
+
 // FingerprintLine renders the cross-arm oracle line — one format,
-// one home, so the two arms' lines stay byte-comparable. A read
-// phase that visited nothing must say so rather than print the
-// bases as a vacuous "match".
-func FingerprintLine(scan, chg *Fingerprint, scanRecords, chgRecords int) string {
-	s, c := fmt.Sprintf("%016x", scan.Sum()), fmt.Sprintf("%016x", chg.Sum())
-	if scanRecords == 0 {
-		s = "EMPTY (0 records — not evidence of agreement)"
+// one home, so the two arms' lines stay byte-comparable. A column
+// that visited nothing says so rather than printing the basis as a
+// vacuous "match"; a column for a phase that did not run says n/a.
+func FingerprintLine(cols ...FPCol) string {
+	out := "read-fingerprint:"
+	for _, c := range cols {
+		v := "n/a (phase not run)"
+		switch {
+		case c.FP == nil:
+		case c.Records == 0:
+			v = "EMPTY (0 records — not evidence of agreement)"
+		default:
+			v = fmt.Sprintf("%016x(n=%d)", c.FP.Sum(), c.Records)
+		}
+		out += fmt.Sprintf(" %s=%s", c.Label, v)
 	}
-	if chgRecords == 0 {
-		c = "n/a (no chg phase)"
-	}
-	return fmt.Sprintf("read-fingerprint: scan=%s chg=%s (cross-arm oracle over logical key + value records: both arms must print identical fingerprints on the identical trace — a divergence is a read-correctness fault, not a perf difference; computed in an untimed verification pass)", s, c)
+	return out + " (cross-arm oracle over logical key + value records: both arms must print identical columns on the identical trace — a divergence is a read-correctness fault, not a perf difference; computed in an untimed verification pass)"
 }
 
 // TraceConfig returns the shared trace-shape config entries — one
@@ -229,6 +242,55 @@ func TraceLines(g *trace.Gen, cfg trace.Config, logicalBytes, contentBytes, phys
 			fmt.Sprintf("txn-model: one txn record per %d intent writes (a MODELING choice, not a protodb constant — real transactions span many writes), and resolves stay PER-WRITE, spread over batches — the 1PC all-intents-in-one-commit-entry burst shape is a tracked unbuilt axis; the intent/tombstone churn axis moved the two arms' write-amps in OPPOSITE directions when measured, so bracket -txn-frac/-txn-writes rather than reading one setting as the verdict", cfg.TxnWrites))
 	}
 	return lines
+}
+
+// Horizons carries the read phase's derived timestamps — one
+// derivation for both arms.
+type Horizons struct {
+	Now  uint64
+	Past uint64
+	Chg  uint64
+}
+
+// ReadHorizons derives the read phase's now/past/chg timestamps from
+// the generator's clock. pastFrac positions the past read_ts inside
+// the HLC span; chgFrac is the changed-since trailing fraction.
+func ReadHorizons(g *trace.Gen, pastFrac, chgFrac float64) Horizons {
+	base := uint64(1) << 40
+	span := g.HLC() - base
+	return Horizons{
+		Now:  g.HLC(),
+		Past: base + uint64(float64(span)*pastFrac),
+		Chg:  g.HLC() - uint64(float64(span)*chgFrac),
+	}
+}
+
+// ScanLine renders one collapse-scan result line — one format for
+// both arms; entries is the ACTUAL visible-key count (a past
+// read_ts legitimately returns fewer than scans x span).
+func ScanLine(label string, scans, span, entries int, lat *Latencies, dur time.Duration) string {
+	rate := "n/a"
+	if dur > 0 && entries > 0 {
+		rate = fmt.Sprintf("%.0f", float64(entries)/dur.Seconds())
+	}
+	return fmt.Sprintf("logical-scan (%s): %d scans x %d keys -> %d visible entries, p50=%s p99=%s, %s logical-keys/s",
+		label, scans, span, entries, lat.PercentileStr(0.50), lat.PercentileStr(0.99), rate)
+}
+
+// PointLine renders one point-read result line with PER-OUTCOME
+// percentiles: a miss (bloom-pruned on an LSM) and a hit (a real
+// block read) are different operations, and the hit rate is a
+// function of run length (keyspace coverage grows with -batches) —
+// one blended p50 over the bimodal population is uninterpretable,
+// and point columns are NOT comparable across different -batches.
+func PointLine(label string, hits, misses int, hitLat, missLat *Latencies, dur time.Duration) string {
+	rate := "n/a"
+	if dur > 0 && hits+misses > 0 {
+		rate = fmt.Sprintf("%.0f", float64(hits+misses)/dur.Seconds())
+	}
+	return fmt.Sprintf("point-read (%s): hits=%d (p50=%s p99=%s) misses=%d (p50=%s p99=%s), %s reads/s (hit rate depends on -batches; not comparable across run lengths)",
+		label, hits, hitLat.PercentileStr(0.50), hitLat.PercentileStr(0.99),
+		misses, missLat.PercentileStr(0.50), missLat.PercentileStr(0.99), rate)
 }
 
 // ResidueLine renders the end-of-run intent/txn residue oracle — the

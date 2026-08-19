@@ -151,7 +151,17 @@ warm store after the write phase:
 - changed-since-T over chg/ (K3: byte order = time order, no engine
   help).
 
-Measure: p50/p99 per op class, keys/s, entries/s.
+Measure: p50/p99 per op class (point reads per OUTCOME — a
+bloom-pruned miss and a block-read hit are different operations, and
+the hit rate is a function of run length, so point columns are not
+comparable across different -batches), keys/s, entries/s. Point-read
+postures are each engine's production per-call Get shape (protodb's
+Pebble Get opens and closes a bounded iterator per call — nothing is
+pooled), stated in the report. PR1's read-side pruning (the HLC
+block-property FILTER on past-ts reads) is exercised by NEITHER arm —
+faithful to protodb today, whose read paths do not wire the filter;
+the past-ts numbers are today's-protodb numbers, not Pebble's
+pruning ceiling (the filter is a named unbuilt axis below).
 
 ## Measurement 4 — bulk build vs ingest (S2/S7 — snapshot install)
 
@@ -167,9 +177,6 @@ encoding-fidelity numbers until the re-encode lands.
 
 ## Unbuilt (the reframe's remaining change sets — tracked here)
 
-- Measurement 3 point reads (SeekPrefixGE / K5 — the bloom's consumer)
-  and the read-at-past-ts axis; today only collapse scans and
-  changed-since-T exist.
 - Bulk-corpus re-encode: BulkGen emits logical pairs, per-arm
   encoders apply, the Pebble bulk arm adopts the mvcc engine
   configuration.
@@ -182,6 +189,10 @@ encoding-fidelity numbers until the re-encode lands.
   a txn's intents in one batch (an N-delete + N-version burst); the
   current model resolves per-write, spread over batches — txn-writes
   amortizes the record only.
+- PR1 read-side pruning: the HLC block-property FILTER on past-ts
+  reads — unwired in protodb production today, so both arms honestly
+  omit it; wiring it would measure Pebble's time-travel pruning
+  ceiling rather than today's shape.
 
 ## Superseded runs
 
