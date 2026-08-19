@@ -150,6 +150,54 @@ func BulkExtras(n int, elapsed, genOnly time.Duration) []string {
 	}
 }
 
+// Fingerprint is an order-sensitive FNV-1a over the value bytes a
+// read path visits — the cross-arm read-correctness oracle: both
+// arms consume the identical logical trace, so a read phase walking
+// the same probes must fingerprint identically on both engines; a
+// divergence means one arm's reads are wrong (ordering, version
+// choice, or a lost write), not merely slow.
+type Fingerprint struct{ h uint64 }
+
+// NewFingerprint returns the FNV-1a offset basis.
+func NewFingerprint() *Fingerprint { return &Fingerprint{h: 1469598103934665603} }
+
+// AddRecord folds one (class-local key, value) record in,
+// length-delimited so record boundaries are part of the digest. The
+// key is the ENGINE-NEUTRAL part (logical key / chg body) — encoded
+// keys differ between arms by construction, but the logical identity
+// must match, so a walk returning right values under wrong keys
+// diverges.
+func (f *Fingerprint) AddRecord(k, v []byte) {
+	h := f.h
+	h = (h ^ uint64(len(k))) * 1099511628211
+	for _, c := range k {
+		h = (h ^ uint64(c)) * 1099511628211
+	}
+	h = (h ^ uint64(len(v))) * 1099511628211
+	for _, c := range v {
+		h = (h ^ uint64(c)) * 1099511628211
+	}
+	f.h = h
+}
+
+// Sum is the current digest.
+func (f *Fingerprint) Sum() uint64 { return f.h }
+
+// FingerprintLine renders the cross-arm oracle line — one format,
+// one home, so the two arms' lines stay byte-comparable. A read
+// phase that visited nothing must say so rather than print the
+// bases as a vacuous "match".
+func FingerprintLine(scan, chg *Fingerprint, scanRecords, chgRecords int) string {
+	s, c := fmt.Sprintf("%016x", scan.Sum()), fmt.Sprintf("%016x", chg.Sum())
+	if scanRecords == 0 {
+		s = "EMPTY (0 records — not evidence of agreement)"
+	}
+	if chgRecords == 0 {
+		c = "n/a (no chg phase)"
+	}
+	return fmt.Sprintf("read-fingerprint: scan=%s chg=%s (cross-arm oracle over logical key + value records: both arms must print identical fingerprints on the identical trace — a divergence is a read-correctness fault, not a perf difference; computed in an untimed verification pass)", s, c)
+}
+
 // RejectFlags panics if any flag named in reject was explicitly set
 // on the command line: a mode that would ignore a knob must refuse
 // it, not silently accept a config the other mode rejects.

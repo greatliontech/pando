@@ -123,6 +123,7 @@ func main() {
 	// question — one series per phase.
 	preLat, pinLat, postLat := &harness.Latencies{}, &harness.Latencies{}, &harness.Latencies{}
 	ckptLat := &harness.Latencies{}
+	var logicalBytes, contentBytes uint64
 	physStart := db.Stats().WrittenBytes
 	start := time.Now()
 	var snap *pando.Snapshot
@@ -172,14 +173,44 @@ func main() {
 			release(i)
 		}
 		b := gen.Next()
+		// Encode outside the timed region (key generation sat outside
+		// it before the logical-op model too). The arm accumulates its
+		// own logical bytes: per-arm encoding, per-arm denominator
+		// (charter §Encoding fidelity). A delete contributes its key
+		// bytes only (Val nil).
+		keys := make([][]byte, len(b.Ops))
+		for j, op := range b.Ops {
+			keys[j] = trace.PandoKey(nil, op)
+			logicalBytes += uint64(len(keys[j]) + len(op.Val))
+			contentBytes += uint64(len(op.Logical) + len(op.Val))
+		}
 		t0 := time.Now()
 		must(db.Update(func(tx *pando.Tx) error {
-			for _, op := range b.Ops {
-				tr, err := tx.Tree(op.Tree)
+			// One tree lookup per keyspace per tx, not per op (the
+			// Pebble arm has no per-op routing cost to mirror).
+			var trees [trace.KSTxn + 1]*pando.Tree
+			lookup := func(ks trace.Keyspace) (*pando.Tree, error) {
+				if trees[ks] != nil {
+					return trees[ks], nil
+				}
+				tr, err := tx.Tree(trace.PandoTree(ks))
+				if err == nil {
+					trees[ks] = tr
+				}
+				return tr, err
+			}
+			for j, op := range b.Ops {
+				tr, err := lookup(op.KS)
 				if err != nil {
 					return err
 				}
-				if err := tr.Put(op.Key, op.Val); err != nil {
+				if op.Delete {
+					if _, err := tr.Delete(keys[j]); err != nil {
+						return err
+					}
+					continue
+				}
+				if err := tr.Put(keys[j], op.Val); err != nil {
 					return err
 				}
 			}
@@ -233,10 +264,14 @@ func main() {
 		// equally warm for both arms.
 		scans, span := *scanCount, *scanSpan
 		scanLat := &harness.Latencies{}
+		scanFP, chgFP := harness.NewFingerprint(), harness.NewFingerprint()
 		entries := 0
+		probeAt := func(r int) []byte {
+			return fmt.Appendf(nil, "%08x", uint32(r)*2654435761%uint32(tcfg.LogicalKeys))
+		}
 		s0 := time.Now()
 		for r := 0; r < scans; r++ {
-			probe := fmt.Appendf(nil, "doc/%08x", uint32(r)*2654435761%uint32(tcfg.LogicalKeys))
+			probe := probeAt(r)
 			t0 := time.Now()
 			must(db.View(func(tx *pando.Tx) error {
 				tr, err := tx.Tree("data")
@@ -264,6 +299,34 @@ func main() {
 		readLines = append(readLines, fmt.Sprintf(
 			"logical-scan (warm): %d scans x %d keys, p50=%s p99=%s, %s logical-keys/s",
 			scans, span, scanLat.PercentileStr(0.50), scanLat.PercentileStr(0.99), rate))
+		// Untimed verification pass, same probes: the cross-arm
+		// fingerprint (hashing inside the timed loop measurably
+		// inflates per-key latency — ~1µs per KB-class value — and
+		// would fold FNV throughput into the read measurement).
+		scanRecords := 0
+		for r := 0; r < scans; r++ {
+			probe := probeAt(r)
+			must(db.View(func(tx *pando.Tx) error {
+				tr, err := tx.Tree("data")
+				if err != nil {
+					return err
+				}
+				c := tr.Cursor()
+				n := 0
+				for ok := c.SeekGE(probe); ok && n < span; ok = c.NextLogical() {
+					v, err := c.Value()
+					if err != nil {
+						return err
+					}
+					k := c.Key()
+					scanFP.AddRecord(k[:len(k)-12], v)
+					n++
+					scanRecords++
+				}
+				return c.Err()
+			}))
+		}
+		chgRecords := 0
 		if *withChg {
 			// changed-since-T: one forward scan of the chg tree's
 			// trailing fraction — the change-feed catch-up shape. The
@@ -278,7 +341,7 @@ func main() {
 					return err
 				}
 				c := tr.Cursor()
-				for ok := c.SeekGE(trace.ChgKeyAt(horizon)); ok; ok = c.Next() {
+				for ok := c.SeekGE(trace.ChgHorizon(horizon)); ok; ok = c.Next() {
 					if _, err := c.Value(); err != nil {
 						return err
 					}
@@ -294,7 +357,25 @@ func main() {
 			readLines = append(readLines, fmt.Sprintf(
 				"changed-since-T (warm, trailing %.0f%%): %d entries in %s, %s entries/s",
 				*chgHorizonFrac*100, n, d, rate))
+			// Untimed verification pass over the same horizon.
+			must(db.View(func(tx *pando.Tx) error {
+				tr, err := tx.Tree("chg")
+				if err != nil {
+					return err
+				}
+				c := tr.Cursor()
+				for ok := c.SeekGE(trace.ChgHorizon(horizon)); ok; ok = c.Next() {
+					v, err := c.Value()
+					if err != nil {
+						return err
+					}
+					chgFP.AddRecord(c.Key(), v)
+					chgRecords++
+				}
+				return c.Err()
+			}))
 		}
+		readLines = append(readLines, harness.FingerprintLine(scanFP, chgFP, scanRecords, chgRecords))
 	}
 	must(db.Close())
 	st, _ := os.Stat(*path)
@@ -316,9 +397,11 @@ func main() {
 			"batch-ops": tcfg.BatchOps, "doc-bytes": fmt.Sprintf("%d-%d", tcfg.DocMin, tcfg.DocMax),
 			"index-per-doc": tcfg.IndexPerDoc,
 		},
-		Logical: gen.LogicalBytes, Physical: phys, FileSize: fileSize,
+		Logical: logicalBytes, Physical: phys, FileSize: fileSize,
 		Elapsed: elapsed, Batches: *batches, Lat: preLat,
 		Extra: []string{
+			fmt.Sprintf("logical-denominators: encoded=%d (per-arm encoding — the writeamp= headline; arms' encodings differ, so cross-arm writeamp= compares different denominators) | content=%d writeamp-content=%.2f (encoding-free cross-arm denominator: class-local key + value)",
+				logicalBytes, contentBytes, float64(phys)/float64(contentBytes)),
 			fmt.Sprintf("repeat-write-fraction=%.3f (version-append share of doc writes)", float64(gen.RepeatWrites)/float64(gen.Writes)),
 			fmt.Sprintf("reused-pages=%d released-pages=%d (reclaim active iff > 0)", stats.ReusedPages, stats.ReleasedPages),
 			fmt.Sprintf("checkpoints=%d checkpoint-p50=%s checkpoint-p99=%s (cost also inside the triggering batch's sample)", ckptLat.N(), ckptLat.PercentileStr(0.50), ckptLat.PercentileStr(0.99)),

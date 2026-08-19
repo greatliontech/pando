@@ -1,18 +1,21 @@
 // pebblearm runs the Pebble side of the comparison suite over the
-// identical trace the pando arm consumes. Physical bytes come from
-// Pebble's own Metrics (WAL + flush + compaction + blob bytes), reported
-// WITH AND WITHOUT the WAL column — under raft the WAL duplicates
-// work the raft log already does (the charter's stack-view guard).
-// Key mapping: the trace's keyspaces are prefix-disjoint (doc/, idx/,
-// lastApplied, c/), so batches carry the raw bytes — one atomic
-// Pebble batch per apply, exactly protodb's keyspace-prefix usage.
-// The corpus is rng-filled (incompressible) by design; Pebble keeps
-// its default compression and the config echoes every non-default.
+// identical logical trace the pando arm consumes, encoded with
+// protodb's production Pebble layout (trace.PebbleKey: one merged
+// keyspace, class prefixes, framed plain-HLC version suffixes) under
+// the replicated production engine configuration (mvcc.go: split
+// comparer, prefix bloom, HLC block-property collector). Physical
+// bytes come from Pebble's own Metrics (WAL + flush + compaction +
+// blob bytes), reported WITH AND WITHOUT the WAL column — under the
+// consensus substrate the engine WAL duplicates work tugboat's log
+// already did (the charter's stack-view guard). One atomic Pebble
+// batch per apply. The corpus is rng-filled (incompressible) by
+// design; Pebble keeps its default compression and the config echoes
+// every non-default.
 // Durability postures: -sync=true commits every batch with
 // pebble.Sync (the fsync-per-commit posture); -sync=false commits
 // NoSync with a Sync commit every -checkpoint-every batches — the
-// raft posture's durable floor, cost attributed to the triggering
-// batch exactly like the pando arm's checkpoint.
+// durable floor on the log-truncation cadence, cost attributed to
+// the triggering batch exactly like the pando arm's checkpoint.
 // Bulk mode (-bulk N) is the snapshot-install rival: build external
 // sstables from the shared sorted corpus and Ingest them — Pebble's
 // native bulk path, vs the pando arm's fresh-region Load.
@@ -35,9 +38,6 @@ import (
 	"github.com/greatliontech/pando/comparebench/harness"
 	"github.com/greatliontech/pando/comparebench/trace"
 )
-
-// sfxMax is above every real version suffix (the complement of HLC 0).
-var sfxMax = []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}
 
 func main() {
 	path := flag.String("path", "compare.pebble", "db dir")
@@ -112,13 +112,9 @@ func main() {
 		panic("-efos needs -pin")
 	}
 	must(os.RemoveAll(*path))
-	opts := &pebble.Options{}
-	// EnsureDefaults pins FormatMajorVersion to the MINIMUM supported
-	// (v3 tables — columnar blocks and every later table improvement
-	// disabled); a real deployment creates stores at FormatNewest, so
-	// the arm must too or the rival is a hobbled Pebble.
-	opts.FormatMajorVersion = pebble.FormatNewest
-	opts.EnsureDefaults()
+	// The production MVCC configuration (mvcc.go): split comparer,
+	// prefix bloom, HLC block-property collector, FormatNewest.
+	opts := mvccOptions()
 	db, err := pebble.Open(*path, opts)
 	must(err)
 	// Baseline metrics: OPTIONS/MANIFEST/initial-WAL bytes from Open
@@ -139,6 +135,7 @@ func main() {
 	gen := trace.New(tcfg)
 	preLat, pinLat, postLat := &harness.Latencies{}, &harness.Latencies{}, &harness.Latencies{}
 	ckptLat := &harness.Latencies{}
+	var logicalBytes, contentBytes uint64
 	start := time.Now()
 
 	var snap *pebble.Snapshot
@@ -204,10 +201,25 @@ func main() {
 			release(i)
 		}
 		b := gen.Next()
+		// Encode outside the timed region (key generation sat outside
+		// it before the logical-op model too). The arm accumulates its
+		// own logical bytes: per-arm encoding, per-arm denominator
+		// (charter §Encoding fidelity). A delete contributes its key
+		// bytes only (Val nil).
+		keys := make([][]byte, len(b.Ops))
+		for j, op := range b.Ops {
+			keys[j] = trace.PebbleKey(nil, op)
+			logicalBytes += uint64(len(keys[j]) + len(op.Val))
+			contentBytes += uint64(len(op.Logical) + len(op.Val))
+		}
 		t0 := time.Now()
 		wb := db.NewBatch()
-		for _, op := range b.Ops {
-			must(wb.Set(op.Key, op.Val, nil))
+		for j, op := range b.Ops {
+			if op.Delete {
+				must(wb.Delete(keys[j], nil))
+				continue
+			}
+			must(wb.Set(keys[j], op.Val, nil))
 		}
 		doSync := *sync || (*ckptEvery > 0 && (i+1)%*ckptEvery == 0)
 		if doSync {
@@ -249,35 +261,30 @@ func main() {
 		sizeBeforeRead = diskUsage()
 		scans, span := *scanCount, *scanSpan
 		scanLat := &harness.Latencies{}
+		scanFP, chgFP := harness.NewFingerprint(), harness.NewFingerprint()
 		entries := 0
+		docBound := trace.PebblePrefixEnd(trace.KSData)
+		probeAt := func(r int) []byte {
+			logical := fmt.Appendf(nil, "%08x", uint32(r)*2654435761%uint32(tcfg.LogicalKeys))
+			return trace.PebbleBarePrefix(nil, trace.KSData, logical)
+		}
 		s0 := time.Now()
 		for r := 0; r < scans; r++ {
-			probe := fmt.Appendf(nil, "doc/%08x", uint32(r)*2654435761%uint32(tcfg.LogicalKeys))
+			probe := probeAt(r)
 			t0 := time.Now()
-			// NextLogical's Pebble mirror under the default comparer:
-			// after counting a logical key's newest version, seek past
-			// its whole version run (logical + 0xff x 12 is above every
-			// real suffix — the complement of hlc 0). Step-through
-			// (Next over every version) would charge Pebble ~1/repeat
-			// -fraction iterator+merge steps per counted key — a
-			// harness artifact, not an engine property. Bounded to the
-			// doc keyspace like pando's per-tree cursor.
-			it, err := db.NewIter(&pebble.IterOptions{UpperBound: []byte("doc0")})
+			// The production version-collapse walk under the split
+			// comparer (kv-contract K4): seek the bare logical prefix
+			// (sorts before every version), land on the newest
+			// version, then NextPrefix past the rest of the version
+			// run. Bounded to the doc keyspace like pando's per-tree
+			// cursor (the bound is a bare class prefix — Split-safe).
+			it, err := db.NewIter(&pebble.IterOptions{UpperBound: docBound})
 			must(err)
 			n := 0
-			var skip []byte
-			ok := it.SeekGE(probe)
-			for ok && n < span {
-				k := it.Key()
-				if len(k) < 12 {
-					break
-				}
-				logical := k[:len(k)-12]
+			for ok := it.SeekGE(probe); ok && n < span; ok = it.NextPrefix() {
 				n++
 				entries++
 				_ = it.Value()
-				skip = append(append(skip[:0], logical...), sfxMax...)
-				ok = it.SeekGE(skip)
 			}
 			must(it.Close())
 			scanLat.Add(time.Since(t0))
@@ -290,14 +297,36 @@ func main() {
 		readLines = append(readLines, fmt.Sprintf(
 			"logical-scan (warm): %d scans x %d keys, p50=%s p99=%s, %s logical-keys/s",
 			scans, span, scanLat.PercentileStr(0.50), scanLat.PercentileStr(0.99), rate))
+		// Untimed verification pass, same probes: the cross-arm
+		// fingerprint (hashing inside the timed loop measurably
+		// inflates per-key latency — ~1µs per KB-class value — and
+		// would fold FNV throughput into the read measurement).
+		scanRecords := 0
+		for r := 0; r < scans; r++ {
+			probe := probeAt(r)
+			it, err := db.NewIter(&pebble.IterOptions{UpperBound: docBound})
+			must(err)
+			n := 0
+			for ok := it.SeekGE(probe); ok && n < span; ok = it.NextPrefix() {
+				k := it.Key()
+				logical := k[len(trace.PebblePrefix(trace.KSData)) : len(k)-14]
+				scanFP.AddRecord(logical, it.Value())
+				n++
+				scanRecords++
+			}
+			must(it.Close())
+		}
+		chgRecords := 0
 		if *withChg {
 			span := gen.HLC() - (uint64(1) << 40)
 			horizon := gen.HLC() - uint64(float64(span)**chgHorizonFrac)
+			chgBound := trace.PebblePrefixEnd(trace.KSChg)
+			chgSeek := append([]byte(trace.PebblePrefix(trace.KSChg)), trace.ChgHorizon(horizon)...)
 			t0 := time.Now()
 			n := 0
-			it, err := db.NewIter(&pebble.IterOptions{UpperBound: []byte("c0")})
+			it, err := db.NewIter(&pebble.IterOptions{UpperBound: chgBound})
 			must(err)
-			for ok := it.SeekGE(trace.ChgKeyAt(horizon)); ok; ok = it.Next() {
+			for ok := it.SeekGE(chgSeek); ok; ok = it.Next() {
 				_ = it.Value()
 				n++
 			}
@@ -310,7 +339,17 @@ func main() {
 			readLines = append(readLines, fmt.Sprintf(
 				"changed-since-T (warm, trailing %.0f%%): %d entries in %s, %s entries/s",
 				*chgHorizonFrac*100, n, d, rate))
+			// Untimed verification pass over the same horizon.
+			it, err = db.NewIter(&pebble.IterOptions{UpperBound: chgBound})
+			must(err)
+			for ok := it.SeekGE(chgSeek); ok; ok = it.Next() {
+				body := it.Key()[len(trace.PebblePrefix(trace.KSChg)):]
+				chgFP.AddRecord(body, it.Value())
+				chgRecords++
+			}
+			must(it.Close())
 		}
+		readLines = append(readLines, harness.FingerprintLine(scanFP, chgFP, scanRecords, chgRecords))
 	}
 
 	// LSM write amp is a steady-state number: work deferred into
@@ -354,20 +393,22 @@ func main() {
 			"pin": pin.String(), "efos": *efos, "sample-every": se,
 			"with-chg": *withChg, "read-phase": *readPhase,
 			"pebble-version": "v2.1.6",
-			"pebble-options": fmt.Sprintf("defaults at format=%s: memtable=%d l0-compaction-threshold=%d lbase-max=%d cache=%d compaction-concurrency=%d-%d; default compression (corpus is rng-incompressible by design)",
+			"pebble-options": fmt.Sprintf("mvcc config at format=%s (split comparer, prefix bloom 10 bits/key, HLC block-property collector — mvcc.go): memtable=%d l0-compaction-threshold=%d lbase-max=%d cache=%d compaction-concurrency=%d-%d; default compression (corpus is rng-incompressible by design)",
 				opts.FormatMajorVersion, opts.MemTableSize, opts.L0CompactionThreshold, opts.LBaseMaxBytes, opts.CacheSize, ccLo, ccHi),
 			"layout-note": "one merged keyspace (prefix-disjoint); pando uses four separate trees — each engine's native idiom",
 			"trace-seed":  tcfg.Seed, "logical-keys": tcfg.LogicalKeys,
 			"batch-ops": tcfg.BatchOps, "doc-bytes": fmt.Sprintf("%d-%d", tcfg.DocMin, tcfg.DocMax),
 			"index-per-doc": tcfg.IndexPerDoc,
 		},
-		Logical: gen.LogicalBytes, Physical: physWithWAL, FileSize: int64(fileSize),
+		Logical: logicalBytes, Physical: physWithWAL, FileSize: int64(fileSize),
 		Elapsed: elapsed, Batches: *batches, Lat: preLat,
 		Extra: []string{
 			fmt.Sprintf("stack-view: phys-with-wal=%d (amp %.2f) | phys-no-wal=%d (amp %.2f) | wal=%d flush=%d compact=%d ingest=%d",
-				physWithWAL, float64(physWithWAL)/float64(gen.LogicalBytes),
-				physNoWAL, float64(physNoWAL)/float64(gen.LogicalBytes),
+				physWithWAL, float64(physWithWAL)/float64(logicalBytes),
+				physNoWAL, float64(physNoWAL)/float64(logicalBytes),
 				wal, flushed, compacted, ingested),
+			fmt.Sprintf("logical-denominators: encoded=%d (per-arm encoding — the writeamp= headline; arms' encodings differ, so cross-arm writeamp= compares different denominators) | content=%d writeamp-content=%.2f (encoding-free cross-arm denominator: class-local key + value)",
+				logicalBytes, contentBytes, float64(physWithWAL)/float64(contentBytes)),
 			fmt.Sprintf("repeat-write-fraction=%.3f (version-append share of doc writes)", float64(gen.RepeatWrites)/float64(gen.Writes)),
 			fmt.Sprintf("sync-commits=%d sync-p50=%s sync-p99=%s (cost also inside the triggering batch's sample)", ckptLat.N(), ckptLat.PercentileStr(0.50), ckptLat.PercentileStr(0.99)),
 			fmt.Sprintf("compact-debt-at-end=%d bytes (deferred LSM work not yet in the compacted column; under the default single compactor a fast writer holds a NONZERO plateau — steady state means stable across runs, not zero)", compactDebt),

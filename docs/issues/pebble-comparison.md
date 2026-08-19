@@ -8,79 +8,164 @@ and optimized first (benchmarks, profiling, gmdb as reference); these
 measurements then put pando and Pebble on identical traces so the swap
 decision rests on numbers rather than architecture priors.
 
-The shared input is the protodb workload trace produced by protodb's
-kv-seam recording wrapper (their plan chunk 1.5); until that lands, a
-synthetic generator matched to the distributions below stands in, with
-a re-run against the real trace when it exists.
+## Workload authority
 
-## The workload shape being modeled (from protodb's structure)
+The workload is derived from protodb's kept-current substrate
+contracts, not from priors:
 
-- Writes arrive as raft-apply BATCHES: one atomic multi-tree batch per
-  Update, touching data + index + meta trees (protodb: one kv batch per
-  applied entry, lastApplied included).
-- Keys are HLC-version-suffixed: a logical key's versions are
-  byte-adjacent; new versions are inserts NEXT TO existing keys (high
-  key locality — B-epsilon's best case, LSM's least-advantaged case).
-- Reads: point-gets at a version floor, ordered scans (index walks, FK
-  probes), and changed-since-T scans over the chg tree. The read path
-  takes no snapshots (HLC filtering plus readhorizon leases) — pins come
-  only from the maintenance-class consumers below.
-- Long-lived pinned snapshots: backups/exports/movement cuts, full
-  version-GC passes, and consensus snapshot streams to slow followers
-  hold a consistent view for minutes while writes continue.
-- Value sizes: small-to-medium documents plus tiny index entries (real
-  distributions come from the trace).
+- `~/repos/github.com/greatliontech/protodb/docs/substrate/kv-contract.md`
+  — what any storage engine backing protodb must provide (the seam
+  both arms fill). Keyed requirements cited below as K/B/D/P/S/T/PR/G/H.
+- `~/repos/github.com/greatliontech/protodb/docs/substrate/consensus-contract.md`
+  — what the consensus layer provides above it. The consensus
+  substrate is tugboat (`../tugboat`), whose custom raft store — the
+  tugboat WAL (`tugboat/docs/specs/wal.md`) — is the system's durable
+  log. C2 (batched applies, lastApplied atomic with batch effects),
+  C7/C8 (durability barrier before snapshot/compaction floor).
+- protodb's `docs/specs/mvcc.md` (§Snapshot reads, §Scan reads,
+  §Intents) for the exact read-funnel and intent-lifecycle shapes.
+
+The shared input is a synthetic trace matched to those contracts; a
+re-run against protodb's real recorded trace replaces it when their
+recording wrapper lands.
+
+## Encoding fidelity (K2 — protodb owns the encoding per engine)
+
+Each arm runs protodb's production encoding for that engine class —
+anything else measures a strawman:
+
+- Pebble arm: the split comparer (replicating
+  `protodb/internal/storage/kv/pebblekv/comparer.go`,
+  `protodb.mvcc-comparer.v1` semantics): versioned keys framed
+  `logical ∥ 0x00 ∥ HLC(12B, plain) ∥ 0x0d`, Split-aware compare with
+  reversed suffix ordering (newest first), prefix bloom filters
+  (10 bits/key), the HLC block-property collector, store created at
+  FormatNewest. Plain keyspaces (meta/txn/intent/chg) unframed.
+- pando arm: bare bit-inverted fixed-width 12-byte HLC suffix
+  (SuffixWidth 12 — the byte-lex route K2 licenses), per-keyspace
+  trees (data/index/meta/chg/intent — pando's native idiom).
+
+Same logical ops, per-arm key encoders; logical-byte accounting uses
+each arm's own encoded lengths (each engine is charged the bytes its
+production encoding makes it carry).
+
+## Durability postures (D1/D2 under tugboat)
+
+The tugboat WAL is the system's log: engine durability may lag
+applied batches (D1); the one hard requirement is the durability
+barrier (D2) — one call after which every applied batch is
+crash-durable — invoked before tugboat truncates its log. The
+`-checkpoint-every` cadence stands in for the truncation cadence.
+
+- pando: anchored commits; barrier = the anchored root sync it
+  already runs on that cadence.
+- Pebble, two contract-licensed configurations (both measured):
+  - `wal-mode=nosync` — today's protodb shape: Pebble WAL on, NoSync
+    batches, barrier = SyncWAL on the cadence. The stack view reports
+    write amp with and without the WAL column (under tugboat the
+    engine WAL duplicates work the log already did).
+  - `wal-mode=disabled` — the D1-exploiting shape: DisableWAL, crash
+    loses the memtable and recovery replays tugboat's log above the
+    recovered durable lastApplied; barrier = Flush on the cadence.
+    Measures directly what the no-WAL column estimates.
+- Secondary: fsync-per-commit (`-sync`) for the standalone embedded
+  (non-consensus) mode, both engines.
+
+## The write stream (B1/B2, mvcc.md §Intents)
+
+Apply batches: one atomic multi-keyspace batch per applied entry —
+data versions + index entries + change-feed entries (+ lastApplied),
+exactly B1's unit. The replicated tail's intent lifecycle is part of
+the stream: a txn-fraction of logical writes go through intent-set
+(plain `intent/` key) in one batch and resolve in a later batch
+(version write + intent delete + txn record) — the set-then-delete
+churn is a real engine differentiator (LSM tombstones + compaction
+vs in-place tree deletes). Version-append share, batch sizes, doc
+sizes as echoed per run.
 
 ## Measurement 1 — write amplification under the apply-batch pattern
 
-Question: where does COW + B-epsilon buffering + batch commit land on
-physical-bytes-per-logical-byte and commit latency on protodb's write
-shape, vs Pebble on the identical trace?
+Question: physical-bytes-per-logical-byte, durable-floor latency, and
+steady-state throughput on the contract write stream, per posture
+above, epsilon dial {off, mid, high} on the pando side.
 
-Setup: the engine accepting the trace's batch stream; epsilon dial at
-{off, mid, high}; page sizes {4K, 16K}. Rival: Pebble with a WAL, same
-trace, same box.
+Measure, per config: (a) write amp (per-engine physical accounting:
+pando WrittenBytes; Pebble WAL/flush/compact/ingest metric columns,
+stack view); (b) batch latency p50/p99 plus the barrier cost
+attributed to its triggering batch; (c) steady-state throughput over
+a run long enough for the LSM to hold a stable compaction-debt
+plateau (report debt-at-end; a short run's amp is deflated by
+deferred work).
 
-Measure, per config: (a) write amp = physical bytes written / logical
-bytes committed (count root-path copies, buffer flushes, meta swaps;
-Pebble side: WAL bytes + flush + compaction bytes from its metrics);
-(b) commit latency p50/p99 at trace batch sizes; (c) steady-state
-throughput over a long run (LSM compaction debt vs COW steady behavior —
-run long enough for Pebble to reach compaction steady state).
+## Measurement 2 — space amplification under a long-lived pin (P1/P2)
 
-Interpretation guard: report the STACK view too — Pebble's WAL bytes are
-work the raft log already does in protodb (protodb's needs analysis
-already fixes the no-double-WAL posture: under raft, engine durability
-may lag committed applies, recovery replays entries strictly above the
-durable lastApplied, and the truncation floor is the durable applied
-root); show write amp with and without the WAL column so the
-double-durability elimination is visible, not asserted.
+Question: what does a pinned consistent view cost while writes
+continue? (P1 consumers: version-GC pass, movement/backup cut,
+consensus snapshot sender. P3: the read path itself takes no pins.)
 
-## Measurement 2 — space amplification under a long-lived pin
+Setup: the contract write stream; pin at t0, hold {1, 5, 15} minutes,
+release. Rival: Pebble plain seqnum snapshots (what protodb takes
+today) plus an EFOS arm as Pebble's best case. Measure: growth slope
+during pin vs trend, post-release reclaim to baseline, write-path
+latency while pinned.
 
-Question: what does a pinned snapshot cost while writes continue?
-(Epoch reclamation cannot reclaim pages reachable from a live root;
-protodb pins for backups/exports/movement cuts and GC passes.)
+## Measurement 3 — the MVCC read funnel (K4/K5, P3, mvcc.md reads)
 
-Setup: steady overwrite/version-append at trace rates; pin a snapshot
-at t0, hold for {1, 5, 15} minutes, release; measure file growth during
-the pin and reclaim behavior after release. Rival: Pebble under the
-identical schedule using the plain seqnum snapshots protodb actually
-takes — its substrate audit (@ 10b0ea09) found EFOS wired nowhere,
-parked as a pure optimization — with an EFOS arm added as Pebble's best
-case so the comparison brackets both.
+Reads are version-filtering at a read_ts, no snapshots. Both arms,
+warm store after the write phase:
 
-Measure: (a) bytes-on-disk over time (growth slope during pin);
-(b) post-release reclaim time-to-baseline; (c) any write-path latency
-effect while pinned. A bad slope feeds a design response (e.g.,
-pin-aware reclamation) and the swap decision's loss budget either way.
+- Point reads at read_ts = now and at a past read_ts (version-depth
+  sensitivity): seek `K ∥ suffix(read_ts)`, newest version ≤ read_ts.
+  Pebble: SeekPrefixGE (prefix bloom, K5). pando: tree seek.
+- Version-collapse scans at read_ts over logical spans: one version
+  per logical key, skip the version run (K4 — Pebble NextPrefix;
+  pando cursor seek-skip). Span sizes {50, 500}.
+- changed-since-T over chg/ (K3: byte order = time order, no engine
+  help).
 
-## Further comparisons, same posture
+Measure: p50/p99 per op class, keys/s, entries/s.
 
-Scan/changed-since-T quantification (the gains side), bulk fresh-region
-build vs Pebble ingest at snapshot-install sizes, fsync-per-commit vs
-group commit for the embedded (non-raft) mode. The eventual swap
-acceptance: pando adapter passes protodb's kv conformance + full bench
-suite at the seam vs the frozen Pebble baseline + DST green, judged
-against acceptance criteria settled once the numbers exist
-(regression budgets + accepted losses, stack-view).
+## Measurement 4 — bulk build vs ingest (S2/S7 — snapshot install)
+
+pando fresh-region Load vs Pebble external-sstable build + Ingest on
+the identical sorted corpus; both durable on return. Write amp,
+ns/pair, install placement (clean bottom-level or not), readback
+validity. CURRENT DIVERGENCE, resolved by the bulk re-encode item
+below: the Pebble bulk arm still consumes the pando-shaped bulk
+corpus raw under plain options (default comparer, format bracketed
+by -bulk-format, no bloom/collector) — a different engine
+configuration than Measurements 1–3; its numbers are not
+encoding-fidelity numbers until the re-encode lands.
+
+## Unbuilt (the reframe's remaining change sets — tracked here)
+
+- Intent lifecycle in the write stream (trace KSIntent/KSTxn emission
+  + Delete ops; the arms' delete branches and the intent/txn trees
+  land with it).
+- Pebble `wal-mode=disabled` (DisableWAL + Flush barrier) — the
+  D1-exploiting posture; today only NoSync + cadence sync exists.
+- Measurement 3 point reads (SeekPrefixGE / K5 — the bloom's consumer)
+  and the read-at-past-ts axis; today only collapse scans and
+  changed-since-T exist.
+- Bulk-corpus re-encode: BulkGen emits logical pairs, per-arm
+  encoders apply, the Pebble bulk arm adopts the mvcc engine
+  configuration.
+
+## Superseded runs
+
+results/ runs collected before the encoding-fidelity and wal-mode
+sections above (m1/m2/m3/j1: default comparer, unframed keys,
+minimum-format store, WAL-on-only) are superseded by the re-run under
+the corrected arms; they remain committed history with their configs
+echoed in-file. The supersession also covers the trace's semantic
+changes in the reframe: one commit HLC per apply batch (was one per
+op), per-arm encoded logical-byte denominators (was one shared
+column), and the joint (logical, entry) index-term hash — the old
+runs' logical= columns are not comparable with the new ones.
+
+## The eventual swap acceptance
+
+pando adapter passes protodb's kv conformance + full bench suite at
+the seam vs the frozen Pebble baseline + DST green, judged against
+acceptance criteria settled once the numbers exist (regression
+budgets + accepted losses, stack-view).
