@@ -94,6 +94,28 @@ WORSE on space here (it pins files, retaining obsolete sstables) —
 the best-case bracket inverted. The charter's named design response
 (pin-aware reclamation) is now backed by decision-grade numbers.
 
+### eps-* — the attribution-guided epsilon-scoping experiment
+
+Interleaved on the box, tf09 30k, two reps (amps rep-identical —
+the engine is deterministic on the fixed trace):
+
+| config | content amp | index pages | p50 | b/s |
+|---|---|---|---|---|
+| off | 13.68 | 1,653,524 | 603µs | 516-529 |
+| mid all-trees | 12.69 | 1,447,709 | 650µs | 526-553 |
+| mid index-only | 12.95 | 1,447,709 | 630µs | 530 |
+| high index-only | **12.23** | **1,244,717** | **461µs** | 534-561 |
+
+high index-only wins every axis (amp -10.6%, index pages -25%, p50
+-24%, throughput +5%): the r1 finding that "high" regressed was an
+artifact of paying sidecar costs on ALL trees — scoped to the
+hash-scattered index tree, sidecars pay. Read funnel under the
+winning config: unchanged vs baseline with byte-identical
+fingerprints (eps-highidx-reads.txt) — but note the read phase never
+scans the INDEX tree, so index buffering's read tax is unmeasured
+(named M3 gap in the charter). Index amp after buffering is still
+~95x — remaining headroom for the optimization pass.
+
 ## Superseded collections (pre-reframe)
 
 Headline (joint M1, identical 30k-batch trace, ~90% version-append):

@@ -185,6 +185,11 @@ validity.
   a txn's intents in one batch (an N-delete + N-version burst); the
   current model resolves per-write, spread over batches — txn-writes
   amortizes the record only.
+- Index-read classes in Measurement 3: the workload model names
+  "index walks" but the read phase scans only doc logicals — the
+  read tax of index-tree buffering (the attribution-guided epsilon
+  scoping experiment's winning config) is unmeasured until an
+  index-scan class exists.
 - PR1 read-side pruning: the HLC block-property FILTER on past-ts
   reads — unwired in protodb production today, so both arms honestly
   omit it; wiring it would measure Pebble's time-travel pruning
