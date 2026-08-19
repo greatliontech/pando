@@ -650,15 +650,15 @@ func main() {
 // (no oracle value), so it is reported for transparency only.
 func runBulk(path string, n, payload, sstMB int, format pebble.FormatMajorVersion) {
 	must(os.RemoveAll(path))
-	opts := &pebble.Options{}
-	// The caller picks the store format (EnsureDefaults alone would
-	// pin the minimum supported): the format is the build's most
-	// sensitive knob — v7 columnar writing is materially slower than
-	// v3 row blocks on the rng corpus for ~0.2% size delta (magnitude
-	// varies run to run; decision numbers come from the quiet box) —
-	// so the suite brackets it instead of baking one answer in.
+	// The production MVCC configuration (mvcc.go: split comparer,
+	// prefix bloom, HLC collector), with the store format overridden
+	// by the caller — the format is the build's most sensitive knob
+	// (v7 columnar writing is materially slower than v3 row blocks
+	// on the rng corpus for ~0.2% size delta; magnitude varies run
+	// to run — decision numbers come from the quiet box), so the
+	// suite brackets it instead of baking one answer in.
+	opts := mvccOptions()
 	opts.FormatMajorVersion = format
-	opts.EnsureDefaults()
 	db, err := pebble.Open(path, opts)
 	must(err)
 	m0 := db.Metrics()
@@ -666,7 +666,11 @@ func runBulk(path string, n, payload, sstMB int, format pebble.FormatMajorVersio
 	ingested0L6 := m0.Levels[6].TableBytesIngested
 	wal0 := m0.WAL.BytesWritten
 
-	gen, genOnly := harness.BulkCorpus(n, payload)
+	pebbleEnc := func(dst, logical []byte, ts uint64) []byte {
+		return trace.PebbleKey(dst, trace.Op{KS: trace.KSData, Logical: logical, TS: ts})
+	}
+	gen, genOnly := harness.BulkCorpus(n, payload, pebbleEnc)
+	var keyBuf []byte
 
 	sstDir := path + "-sst"
 	must(os.RemoveAll(sstDir))
@@ -681,7 +685,7 @@ func runBulk(path string, n, payload, sstMB int, format pebble.FormatMajorVersio
 	wOpts := opts.MakeWriterOptions(6, storeFormat.MaxTableFormat())
 	target := uint64(sstMB) << 20
 
-	var logicalBytes, sstBytes uint64
+	var logicalBytes, contentBytes, sstBytes uint64
 	var paths []string
 	var sizes []uint64
 	var w *sstable.Writer
@@ -702,16 +706,23 @@ func runBulk(path string, n, payload, sstMB int, format pebble.FormatMajorVersio
 	t0 := time.Now()
 	newSST()
 	for {
-		k, v, ok := gen.Next()
+		logical, ts, v, ok := gen.Next()
 		if !ok {
 			break
 		}
-		logicalBytes += uint64(len(k) + len(v))
+		// The arm's production encoding (framed plain-HLC keys under
+		// the split comparer the writer options carry), timed but
+		// covered by the generator baseline (BulkCorpus pre-walks
+		// through the same encoder); the buffer is reused — the
+		// sstable writer copies key and value.
+		keyBuf = pebbleEnc(keyBuf[:0], logical, ts)
+		logicalBytes += uint64(len(keyBuf) + len(v))
+		contentBytes += uint64(len(logical) + len(v))
 		if w.Raw().EstimatedSize() >= target {
 			closeSST()
 			newSST()
 		}
-		must(w.Set(k, v))
+		must(w.Set(keyBuf, v))
 	}
 	closeSST()
 	// Link-or-copy oracle: vfs.LinkOrCopy falls back to a full byte
@@ -773,13 +784,14 @@ func runBulk(path string, n, payload, sstMB int, format pebble.FormatMajorVersio
 	stride := max(n/64, 1)
 	probed := 0
 	for i := 0; ; i++ {
-		k, v, ok := chk.Next()
+		logical, ts, v, ok := chk.Next()
 		if !ok {
 			break
 		}
 		if i%stride != 0 {
 			continue
 		}
+		k := pebbleEnc(nil, logical, ts)
 		got, closer, err := db.Get(k)
 		must(err)
 		if string(got) != string(v) {
@@ -824,6 +836,7 @@ func runBulk(path string, n, payload, sstMB int, format pebble.FormatMajorVersio
 		Logical: logicalBytes, Physical: phys, FileSize: int64(fileSize),
 		Elapsed: elapsed,
 		Extra: append(harness.BulkExtras(n, elapsed, genOnly),
+			harness.DenominatorsLine(logicalBytes, contentBytes, phys),
 			fmt.Sprintf("stack-view: sst-build=%d (%d files) | link-ingest=%d (metric column, counts file size link or copy — in phys only the %d copied bytes) | flush=%d compact=%d %s",
 				sstBytes, len(paths), ingested, copiedBytes, flushed, compacted, walLine),
 			fmt.Sprintf("ingest-link-check: %d/%d files hard-linked ((dev,ino) match, the real link-vs-copy oracle; trustworthy alongside compact=0 — a compaction between ingest and this check could evict a table and read as copied); copied-bytes=%d", linked, len(paths), copiedBytes),

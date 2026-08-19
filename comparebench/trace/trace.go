@@ -361,24 +361,26 @@ func ChgHorizon(hlc uint64) []byte {
 	return append([]byte(nil), ck[:]...)
 }
 
-// BulkGen streams the bulk-build corpus: strictly ascending keys
-// (fixed-width hex logical, one inverted-HLC version each) with
-// pooled rng payloads made per-pair-unique by an 8-byte counter
-// stamp — generation must cost noise next to the build being
-// measured, and repeated payload blocks would hand a compressing
-// rival dictionary matches (the 1024-payload pool's repeat period,
-// in pairs, exceeds any plausible compression block for every legal
-// payload size). Both arms consume this same source. Payload must be
-// at least 8 bytes for the stamp; callers enforce it up front.
+// BulkGen streams the bulk-build corpus as LOGICAL pairs — strictly
+// ascending fixed-width hex logicals, one commit TS each — that each
+// arm encodes with its engine's production encoding (kv-contract K2,
+// exactly like the batch trace). Payloads are pooled rng bytes made
+// per-pair-unique by an 8-byte counter stamp: generation must cost
+// noise next to the build being measured, and repeated payload
+// blocks would hand a compressing rival dictionary matches (the
+// 1024-payload pool's repeat period, in pairs, exceeds any plausible
+// compression block for every legal payload size). Both arms consume
+// this same source. Payload must be at least 8 bytes for the stamp;
+// callers enforce it up front.
 type BulkGen struct {
 	N       int
 	Payload int
 	Seed    uint64
 
-	i    int
-	hlc  uint64
-	key  []byte
-	pool [][]byte
+	i       int
+	hlc     uint64
+	logical []byte
+	pool    [][]byte
 }
 
 // NewBulk returns the shared bulk corpus source.
@@ -396,15 +398,16 @@ func NewBulk(n, payload int, seed uint64) *BulkGen {
 	return &BulkGen{N: n, Payload: payload, Seed: seed, hlc: uint64(1) << 40, pool: pool}
 }
 
-// Next yields the next sorted pair; ok=false at the end. Returned
-// slices are valid until the following call (Load's contract).
-func (b *BulkGen) Next() (k, v []byte, ok bool) {
+// Next yields the next logical pair; ok=false at the end. The
+// returned slices are valid until the following call (the loader
+// contract on both arms); the caller encodes with its arm's encoder
+// (PandoKey/PebbleKey over a KSData op at ts).
+func (b *BulkGen) Next() (logical []byte, ts uint64, v []byte, ok bool) {
 	if b.i >= b.N {
-		return nil, nil, false
+		return nil, 0, nil, false
 	}
 	b.i++
 	b.hlc++
-	b.key = append(b.key[:0], "doc/"...)
 	var hx [16]byte
 	const digits = "0123456789abcdef"
 	n := uint64(b.i)
@@ -412,12 +415,8 @@ func (b *BulkGen) Next() (k, v []byte, ok bool) {
 		hx[d] = digits[n&0xf]
 		n >>= 4
 	}
-	b.key = append(b.key, hx[:]...)
-	var sfx [12]byte
-	binary.BigEndian.PutUint64(sfx[:8], ^b.hlc)
-	binary.BigEndian.PutUint32(sfx[8:], ^uint32(0))
-	b.key = append(b.key, sfx[:]...)
+	b.logical = append(b.logical[:0], hx[:]...)
 	v = b.pool[b.i&1023]
 	binary.LittleEndian.PutUint64(v, uint64(b.i)) // per-pair uniqueness stamp
-	return b.key, v, true
+	return b.logical, b.hlc, v, true
 }

@@ -126,17 +126,21 @@ func SlopeStr(sizes []Sample, lo, hi int) string {
 // copied literal.
 const BulkSeed = 0xB01DFACE
 
-// BulkCorpus returns an arm's bulk corpus source plus the generator's
-// own timed cost (a full pre-walk of an identical twin) — the
-// baseline a reader subtracts from a build time, since the generator
-// runs inside the timed region on both arms.
-func BulkCorpus(n, payload int) (*trace.BulkGen, time.Duration) {
+// BulkCorpus returns an arm's bulk corpus source plus the timed cost
+// of generation AND the arm's own key encoding (a full pre-walk of
+// an identical twin through enc, with a reused buffer — the same
+// shape the arm's loop runs) — the baseline a reader subtracts from
+// a build time, since both run inside the timed region.
+func BulkCorpus(n, payload int, enc func(dst, logical []byte, ts uint64) []byte) (*trace.BulkGen, time.Duration) {
 	base := trace.NewBulk(n, payload, BulkSeed)
+	var buf []byte
 	t0 := time.Now()
 	for {
-		if _, _, ok := base.Next(); !ok {
+		logical, ts, _, ok := base.Next()
+		if !ok {
 			break
 		}
+		buf = enc(buf[:0], logical, ts)
 	}
 	return trace.NewBulk(n, payload, BulkSeed), time.Since(t0)
 }
@@ -146,7 +150,7 @@ func BulkCorpus(n, payload int) (*trace.BulkGen, time.Duration) {
 func BulkExtras(n int, elapsed, genOnly time.Duration) []string {
 	return []string{
 		fmt.Sprintf("ns/pair=%.0f pairs/s=%.0f", float64(elapsed.Nanoseconds())/float64(n), float64(n)/elapsed.Seconds()),
-		fmt.Sprintf("generator-baseline=%s (%.0f ns/pair; runs inside the timed region — subtract for the build alone)", genOnly, float64(genOnly.Nanoseconds())/float64(n)),
+		fmt.Sprintf("generator-baseline=%s (%.0f ns/pair; generation + the arm's key encoding, both inside the timed region — subtract for the build alone)", genOnly, float64(genOnly.Nanoseconds())/float64(n)),
 	}
 }
 
@@ -231,8 +235,7 @@ func TraceConfig(cfg trace.Config) map[string]any {
 // accounting with its modeling disclosure.
 func TraceLines(g *trace.Gen, cfg trace.Config, logicalBytes, contentBytes, phys uint64) []string {
 	lines := []string{
-		fmt.Sprintf("logical-denominators: encoded=%d (per-arm encoding — the writeamp= headline; arms' encodings differ, so cross-arm writeamp= compares different denominators) | content=%d writeamp-content=%.2f (encoding-free cross-arm denominator: class-local key + value)",
-			logicalBytes, contentBytes, float64(phys)/float64(contentBytes)),
+		DenominatorsLine(logicalBytes, contentBytes, phys),
 		fmt.Sprintf("repeat-write-fraction=%.3f (version-append share of doc writes)", float64(g.RepeatWrites)/float64(g.Writes)),
 	}
 	if cfg.TxnFrac > 0 {
@@ -291,6 +294,16 @@ func PointLine(label string, hits, misses int, hitLat, missLat *Latencies, dur t
 	return fmt.Sprintf("point-read (%s): hits=%d (p50=%s p99=%s) misses=%d (p50=%s p99=%s), %s reads/s (hit rate depends on -batches; not comparable across run lengths)",
 		label, hits, hitLat.PercentileStr(0.50), hitLat.PercentileStr(0.99),
 		misses, missLat.PercentileStr(0.50), missLat.PercentileStr(0.99), rate)
+}
+
+// DenominatorsLine renders the two write-amp denominators — the
+// per-arm encoded bytes (the writeamp= headline; arms' encodings
+// differ, so cross-arm writeamp= compares different denominators)
+// and the encoding-free content bytes (class-local key + value, the
+// cross-arm-comparable denominator).
+func DenominatorsLine(encoded, content, phys uint64) string {
+	return fmt.Sprintf("logical-denominators: encoded=%d (per-arm encoding — the writeamp= headline; arms' encodings differ, so cross-arm writeamp= compares different denominators) | content=%d writeamp-content=%.2f (encoding-free cross-arm denominator: class-local key + value)",
+		encoded, content, float64(phys)/float64(content))
 }
 
 // ResidueLine renders the end-of-run intent/txn residue oracle — the

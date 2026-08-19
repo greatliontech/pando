@@ -166,20 +166,16 @@ pruning ceiling (the filter is a named unbuilt axis below).
 ## Measurement 4 — bulk build vs ingest (S2/S7 — snapshot install)
 
 pando fresh-region Load vs Pebble external-sstable build + Ingest on
-the identical sorted corpus; both durable on return. Write amp,
+the identical LOGICAL sorted corpus, each arm encoding with its
+production encoding (the same K2 rule as the batch trace); the
+Pebble bulk arm runs the mvcc engine configuration (split comparer,
+bloom, HLC collector) with the store format bracketed by
+-bulk-format. Both durable on return. Write amp (both denominators),
 ns/pair, install placement (clean bottom-level or not), readback
-validity. CURRENT DIVERGENCE, resolved by the bulk re-encode item
-below: the Pebble bulk arm still consumes the pando-shaped bulk
-corpus raw under plain options (default comparer, format bracketed
-by -bulk-format, no bloom/collector) — a different engine
-configuration than Measurements 1–3; its numbers are not
-encoding-fidelity numbers until the re-encode lands.
+validity.
 
-## Unbuilt (the reframe's remaining change sets — tracked here)
+## Unbuilt (named unmodeled axes — tracked here)
 
-- Bulk-corpus re-encode: BulkGen emits logical pairs, per-arm
-  encoders apply, the Pebble bulk arm adopts the mvcc engine
-  configuration.
 - Late/backstop intent resolution (mvcc.md's periodic backstop for
   cold/abandoned intents): a resolve landing a version BELOW newer
   existing versions of its key — the out-of-order insert shape that
@@ -197,8 +193,10 @@ encoding-fidelity numbers until the re-encode lands.
 ## Superseded runs
 
 results/ runs collected before the encoding-fidelity and wal-mode
-sections above (m1/m2/m3/j1: default comparer, unframed keys,
-minimum-format store, WAL-on-only) are superseded by the re-run under
+sections above (m1/m2/m3/m4/j1: default comparer, unframed keys,
+minimum-format store, WAL-on-only; m4 additionally predates the
+logical bulk corpus — its logical= column carries the old encoded
+key widths) are superseded by the re-run under
 the corrected arms; they remain committed history with their configs
 echoed in-file. The supersession also covers the trace's semantic
 changes in the reframe: one commit HLC per apply batch (was one per

@@ -182,11 +182,9 @@ func (hlcIntervalMapper) MapPointKey(key sstable.InternalKey, _ []byte) (sstable
 	n := mvccSplit(uk)
 	if n == len(uk) {
 		// A versioned-keyspace key without a frame cannot occur for a
-		// stored point key; if one ever reaches here, make its block
-		// never-prunable rather than silently droppable. (The bulk
-		// corpus's inverted-suffix doc/ keys would land here on every
-		// key — bulk mode must not adopt these options until its
-		// re-encode, per the charter's unbuilt list.)
+		// stored point key (batch and bulk both encode framed keys);
+		// if one ever reaches here, make its block never-prunable
+		// rather than silently droppable.
 		return sstable.BlockInterval{Lower: 0, Upper: math.MaxUint64}, nil
 	}
 	w := binary.BigEndian.Uint64(uk[n : n+8])

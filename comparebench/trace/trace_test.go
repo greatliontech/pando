@@ -5,17 +5,51 @@ import (
 	"testing"
 )
 
-// TestTxnLifecycleConservation replays the generator's intent/ and
-// txn/ ops against a map store and pins the lifecycle's conservation
-// properties for all reachable knob shapes: every intent-set is
-// eventually resolved-or-pending, no delete ever targets a missing
-// key (the liveIntents deferral — an earlier resolve must not
-// destroy a newer txn's envelope), txn records are set once per
-// completed group and cleaned exactly once, committed versions equal
-// initiated writes minus pending resolves, and every versioned op in
-// a batch carries the batch's one commit TS. Small key spaces force
-// heavy same-key intent overlap; ResolveDelay > 1 forces
-// cross-batch overlap.
+// TestBulkGenContract pins the bulk corpus's logical-pair contract:
+// two same-seed generators yield identical sequences; logicals are
+// strictly ascending in byte order (so per-arm encoded keys ascend
+// under both engines' orderings — one version per logical means the
+// suffix never decides); timestamps strictly increase; the pooled
+// payload carries a distinct stamp per pair.
+func TestBulkGenContract(t *testing.T) {
+	const n = 4096
+	a, b := NewBulk(n, 64, 7), NewBulk(n, 64, 7)
+	var prevLogical []byte
+	var prevTS uint64
+	for i := 0; i < n; i++ {
+		al, ats, av, aok := a.Next()
+		bl, bts, bv, bok := b.Next()
+		if !aok || !bok {
+			t.Fatal("generator ended early")
+		}
+		if string(al) != string(bl) || ats != bts || string(av) != string(bv) {
+			t.Fatalf("same-seed generators diverge at pair %d", i)
+		}
+		if prevLogical != nil && string(al) <= string(prevLogical) {
+			t.Fatalf("logicals not strictly ascending at pair %d", i)
+		}
+		if ats <= prevTS && prevTS != 0 {
+			t.Fatalf("timestamps not strictly increasing at pair %d", i)
+		}
+		prevLogical = append(prevLogical[:0], al...)
+		prevTS = ats
+		if got := int(uint64FromLE(av[:8])); got != i+1 {
+			t.Fatalf("payload stamp %d != pair index %d", got, i+1)
+		}
+	}
+	if _, _, _, ok := a.Next(); ok {
+		t.Fatal("generator did not end at N")
+	}
+}
+
+func uint64FromLE(b []byte) uint64 {
+	var v uint64
+	for i := 7; i >= 0; i-- {
+		v = v<<8 | uint64(b[i])
+	}
+	return v
+}
+
 // TestNewRefusesInvalidTxnKnobs pins the no-silent-defaulting guard:
 // a zero or negative ResolveDelay/TxnWrites would run a wrong
 // workload under a valid-looking echo (no txn records ever, or
@@ -41,6 +75,17 @@ func TestNewRefusesInvalidTxnKnobs(t *testing.T) {
 	}
 }
 
+// TestTxnLifecycleConservation replays the generator's intent/ and
+// txn/ ops against a map store and pins the lifecycle's conservation
+// properties for all reachable knob shapes: every intent-set is
+// eventually resolved-or-pending, no delete ever targets a missing
+// key (the liveIntents deferral — an earlier resolve must not
+// destroy a newer txn's envelope), txn records are set once per
+// completed group and cleaned exactly once, committed versions equal
+// initiated writes minus pending resolves, and every versioned op in
+// a batch carries the batch's one commit TS. Small key spaces force
+// heavy same-key intent overlap; ResolveDelay > 1 forces
+// cross-batch overlap.
 func TestTxnLifecycleConservation(t *testing.T) {
 	cases := []struct {
 		frac  float64

@@ -664,26 +664,81 @@ func runBulk(path string, n, payload, pageSize int) {
 	_ = os.Remove(path)
 	db, err := pando.Open(path, pando.Options{PageSize: pageSize})
 	must(err)
-	gen, genOnly := harness.BulkCorpus(n, payload)
-	var logicalBytes uint64
+	pandoEnc := func(dst, logical []byte, ts uint64) []byte {
+		return trace.PandoKey(dst, trace.Op{KS: trace.KSData, Logical: logical, TS: ts})
+	}
+	gen, genOnly := harness.BulkCorpus(n, payload, pandoEnc)
+	var logicalBytes, contentBytes uint64
+	var keyBuf []byte
 	physStart := db.Stats().WrittenBytes
 	t0 := time.Now()
 	must(db.Update(func(tx *pando.Tx) error {
-		tr, err := tx.CreateTree("data", pando.TreeConfig{SuffixWidth: 12})
+		tr, err := tx.CreateTree(trace.PandoTree(trace.KSData), pando.TreeConfig{SuffixWidth: 12})
 		if err != nil {
 			return err
 		}
 		return tr.Load(func() ([]byte, []byte, bool, error) {
-			k, v, ok := gen.Next()
+			logical, ts, v, ok := gen.Next()
 			if !ok {
 				return nil, nil, false, nil
 			}
-			logicalBytes += uint64(len(k) + len(v))
-			return k, v, true, nil
+			// The arm's production encoding, timed but covered by the
+			// generator baseline (BulkCorpus pre-walks through the
+			// same encoder); the buffer is reused — Load's contract
+			// keeps the slices valid only until the next pull.
+			keyBuf = pandoEnc(keyBuf[:0], logical, ts)
+			logicalBytes += uint64(len(keyBuf) + len(v))
+			contentBytes += uint64(len(logical) + len(v))
+			return keyBuf, v, true, nil
 		})
 	}))
 	elapsed := time.Since(t0)
 	phys := db.Stats().WrittenBytes - physStart
+	// Validity check, outside the timed region — symmetric with the
+	// Pebble arm's readback: exact key count via a full cursor walk;
+	// value equality on a stride of re-generated pairs.
+	count, probed := 0, 0
+	must(db.View(func(tx *pando.Tx) error {
+		tr, err := tx.Tree(trace.PandoTree(trace.KSData))
+		if err != nil {
+			return err
+		}
+		c := tr.Cursor()
+		for ok := c.First(); ok; ok = c.Next() {
+			count++
+		}
+		if err := c.Err(); err != nil {
+			return err
+		}
+		if count != n {
+			panic(fmt.Sprintf("readback: %d keys in tree, want %d", count, n))
+		}
+		chk := trace.NewBulk(n, payload, harness.BulkSeed)
+		stride := max(n/64, 1)
+		var kb []byte
+		for i := 0; ; i++ {
+			logical, ts, v, ok := chk.Next()
+			if !ok {
+				break
+			}
+			if i%stride != 0 {
+				continue
+			}
+			kb = pandoEnc(kb[:0], logical, ts)
+			if !c.SeekGE(kb) || !bytes.Equal(c.Key(), kb) {
+				panic(fmt.Sprintf("readback: pair %d missing", i))
+			}
+			got, err := c.Value()
+			if err != nil {
+				return err
+			}
+			if !bytes.Equal(got, v) {
+				panic(fmt.Sprintf("readback: value mismatch at pair %d", i))
+			}
+			probed++
+		}
+		return c.Err()
+	}))
 	must(db.Close())
 	st, _ := os.Stat(path)
 	rep := &harness.Report{
@@ -695,6 +750,8 @@ func runBulk(path string, n, payload, pageSize int) {
 		Logical: logicalBytes, Physical: phys, FileSize: st.Size(),
 		Elapsed: elapsed,
 		Extra: append(harness.BulkExtras(n, elapsed, genOnly),
+			harness.DenominatorsLine(logicalBytes, contentBytes, phys),
+			fmt.Sprintf("readback: count=%d exact, %d value probes ok (outside the timed region)", count, probed),
 			"posture: one sync-per-commit durable commit; phys excludes Close()'s tail writes, file includes them",
 		),
 	}
