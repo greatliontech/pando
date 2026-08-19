@@ -1,0 +1,10 @@
+arm=pando
+  mode=bulk
+  pagesize=16384
+  pairs=5000000
+  payload=512
+  seed=2954754766
+logical=2720000000 phys=2736291920 writeamp=1.01 file=2736324608
+ns/pair=920 pairs/s=1087409
+generator-baseline=75.229537ms (15 ns/pair; runs inside the timed region — subtract for the build alone)
+posture: one sync-per-commit durable commit; phys excludes Close()'s tail writes, file includes them
