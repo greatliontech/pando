@@ -1,0 +1,23 @@
+arm=pando
+  anchored=true
+  batch-ops=16
+  batches=30000
+  checkpoint-every=64
+  doc-bytes=256-2048
+  epsilon=mid
+  index-per-doc=2
+  logical-keys=50000
+  maint-budget=512
+  maint-interval=50ms
+  maintenance=false
+  pagesize=4096
+  pin=0s
+  sample-every=150
+  trace-seed=48879
+logical=613286571 phys=9798714000 writeamp=15.98 file=1316941824
+latency p50=414.551µs p99=47.879855ms throughput=821 batches/s
+repeat-write-fraction=0.896 (version-append share of doc writes)
+reused-pages=2035445 released-pages=0 (reclaim active iff > 0)
+checkpoints=468 checkpoint-p50=49.343105ms checkpoint-p99=64.234305ms (cost also inside the triggering batch's sample)
+note: phys excludes Close()'s tail writes; file includes them; the headline latency line is the PRE-PIN window (whole run when no pin)
+growth-slope bytes/batch (least-squares): overall=43591
