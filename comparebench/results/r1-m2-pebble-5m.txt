@@ -1,0 +1,34 @@
+arm=pebble
+  batch-ops=16
+  batches=480000
+  checkpoint-every=64
+  doc-bytes=256-2048
+  efos=false
+  index-per-doc=2
+  layout-note=one merged keyspace (prefix-disjoint); pando uses per-class trees — each engine's native idiom
+  logical-keys=50000
+  pebble-options=mvcc config at format=024 (split comparer, prefix bloom 10 bits/key, HLC block-property collector — mvcc.go): memtable=4194304 l0-compaction-threshold=4 lbase-max=67108864 cache=8388608 compaction-concurrency=1-1 disable-wal=false; default compression (corpus is rng-incompressible by design)
+  pebble-version=v2.1.6
+  pin=5m0s
+  read-phase=false
+  sample-every=2400
+  sync=wal-nosync + cadence Sync (today's protodb shape; the WAL duplicates tugboat's log — see the no-wal column)
+  trace-seed=48879
+  txn-frac=0.90 (txn-writes=1 per record, resolve-delay=1; runs differing on any of these are NOT write-amp-comparable)
+  wal-mode=nosync
+  with-chg=true (runs differing here are NOT write-amp-comparable)
+logical=19205620988 phys=183536358569 writeamp=9.56 file=9769902486
+latency p50=120.174µs p99=51.642995ms throughput=304 batches/s
+logical-denominators: encoded=19205620988 (per-arm encoding — the writeamp= headline; arms' encodings differ, so cross-arm writeamp= compares different denominators) | content=18621081372 writeamp-content=9.86 (encoding-free cross-arm denominator: class-local key + value)
+repeat-write-fraction=0.993 (version-append share of doc writes)
+intent-writes=6912153 of 7680000 initiated doc writes, txn-records=6912137 (the intent tail: set + resolve-delete per write, record set/delete per txn; committed versions=7679984 — intents unresolved at run end never commit)
+txn-model: one txn record per 1 intent writes (a MODELING choice, not a protodb constant — real transactions span many writes), and resolves stay PER-WRITE, spread over batches — the 1PC all-intents-in-one-commit-entry burst shape is a tracked unbuilt axis; the intent/tombstone churn axis moved the two arms' write-amps in OPPOSITE directions when measured, so bracket -txn-frac/-txn-writes rather than reading one setting as the verdict
+stack-view: phys-with-wal=183536358569 (amp 9.56) | phys-no-wal=164127346225 (amp 8.55) | wal=19409012344 flush=10657113422 compact=153470232803 ingest=0 | wal is Pebble's derived estimate (L0 bytes-in + live WAL size), not measured device bytes
+durable-floor barriers=7500 p50=17.010043ms p99=95.438377ms (full Sync commit incl. batch apply — NOT directly comparable to pando's barrier-pure checkpoint column; cost also inside the triggering batch's sample)
+compact-debt-at-end=5566312533 bytes (deferred LSM work not yet in the compacted column; under the default single compactor a fast writer holds a NONZERO plateau — steady state means stable across runs, not zero)
+note: the headline latency line is the PRE-PIN window (whole run when no pin); Physical/writeamp above use the WITH-WAL column — the stack view line carries both; file= includes Pebble's WAL and unreclaimed obsolete files (pando has neither)
+note: Pebble defers flush+compaction to background threads — that work appears in NO latency sample here, while pando pays its page writes inline at commit/checkpoint; weigh the latency columns with the phys columns, not alone
+pin: sizeAtPin=2467222312 sizeAtRelease=4556075249 growthDuringPin=2088852937 heldFor=5m1.398447062s release-drain=4.18µs released-at-batch=211647
+growth-slope bytes/batch (least-squares): pre-pin=20340 during-pin=20696 post-release=20288
+latency-by-window: pre p50=120.174µs p99=51.642995ms | during-pin p50=120.163µs p99=65.976254ms | post-release p50=119.964µs p99=72.153569ms
+txn-residue: intent=16 fp=ce3ef952a1234575 txn=12 fp=97efed2ca50fb216 (cross-arm oracle: deterministic trace ⇒ identical residue on both arms; a divergence is a delete-path fault)

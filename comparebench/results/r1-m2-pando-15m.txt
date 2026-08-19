@@ -1,0 +1,33 @@
+arm=pando
+  anchored=true
+  batch-ops=16
+  batches=400000
+  checkpoint-every=64
+  doc-bytes=256-2048
+  epsilon=off
+  index-per-doc=2
+  logical-keys=50000
+  maint-budget=512
+  maint-interval=50ms
+  maintenance=true
+  pagesize=4096
+  pin=15m0s
+  read-phase=false
+  sample-every=2000
+  trace-seed=48879
+  txn-frac=0.90 (txn-writes=1 per record, resolve-delay=1; runs differing on any of these are NOT write-amp-comparable)
+  with-chg=true (runs differing here are NOT write-amp-comparable)
+logical=15750156939 phys=266791623216 writeamp=16.94 file=19489234944
+latency p50=598.316µs p99=351.738794ms throughput=21 batches/s
+logical-denominators: encoded=15750156939 (per-arm encoding — the writeamp= headline; arms' encodings differ, so cross-arm writeamp= compares different denominators) | content=15519757479 writeamp-content=17.19 (encoding-free cross-arm denominator: class-local key + value)
+repeat-write-fraction=0.992 (version-append share of doc writes)
+intent-writes=5760041 of 6400000 initiated doc writes, txn-records=5760026 (the intent tail: set + resolve-delete per write, record set/delete per txn; committed versions=6399985 — intents unresolved at run end never commit)
+txn-model: one txn record per 1 intent writes (a MODELING choice, not a protodb constant — real transactions span many writes), and resolves stay PER-WRITE, spread over batches — the 1PC all-intents-in-one-commit-entry burst shape is a tracked unbuilt axis; the intent/tombstone churn axis moved the two arms' write-amps in OPPOSITE directions when measured, so bracket -txn-frac/-txn-writes rather than reading one setting as the verdict
+reused-pages=58493610 released-pages=11713 (reclaim active iff > 0)
+checkpoints=6250 checkpoint-p50=18.867409ms checkpoint-p99=2.534669128s (cost also inside the triggering batch's sample)
+note: phys excludes Close()'s tail writes; file includes them; the headline latency line is the PRE-PIN window (whole run when no pin)
+txn-residue: intent=15 fp=cb69faf83c0cc73f txn=13 fp=12fb7976b0c3a0a5 (cross-arm oracle: deterministic trace ⇒ identical residue on both arms; a divergence is a delete-path fault)
+pin: sizeAtPin=4781764608 sizeAtRelease=15969099776 growthDuringPin=11187335168 heldFor=15m2.018562288s release-drain=830ns
+latency-by-window: pre p50=598.316µs p99=351.738794ms | during-pin p50=3.408711ms p99=3.265820715s | post-release p50=718.589µs p99=2.555828474s
+reclaim-to-trend: not reached in-run; residual-overhead-at-end=230061761 bytes over trend
+growth-slope bytes/batch (least-squares): pre-pin=48261 during-pin=625615 post-release=8715

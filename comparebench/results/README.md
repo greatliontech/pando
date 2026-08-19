@@ -72,6 +72,28 @@ pando 997ns/pair amp 1.04 (4K pages) vs pebble 1802ns v7 / 1891ns
 v3 amp 1.04 — the v3-faster laptop result flipped on the box, why
 the format bracket exists.
 
+### r1-m2 — pins (tf09, maintenance on for pando)
+
+The axis with the starkest structural contrast in the whole suite:
+
+| pin | pando slope during/trend | pebble plain | pebble EFOS |
+|---|---|---|---|
+| 1m | 582KB/b vs 45KB (13x) | 21.2 vs 21.1KB (1.0x) | 27.9 vs 20.5KB |
+| 5m | 609KB/b vs 47KB (13x) | 20.7 vs 20.3KB (1.0x) | — |
+| 15m | 626KB/b vs 48KB (13x) | 20.9 vs 20.2KB (1.0x) | 35.9 vs 20.3KB |
+
+pando: a pin retains every COW'd page — full write rate in growth,
+during-pin p50 2.5-5.7x, p99 up to 3.3s, whole-run throughput
+21-93 b/s; post-release maintenance reclaims below trend (frontier
+releases fire; the 15m run's 11.2GB bulge trimmed to 230MB residual)
+but reclaim-to-trend was not reached in-run in any of the three.
+Pebble: a plain seqnum snapshot is nearly FREE under the MVCC
+encoding — every version is a distinct key, so the snapshot retains
+almost nothing, slopes stay at trend and p50 is unmoved; EFOS is
+WORSE on space here (it pins files, retaining obsolete sstables) —
+the best-case bracket inverted. The charter's named design response
+(pin-aware reclamation) is now backed by decision-grade numbers.
+
 ## Superseded collections (pre-reframe)
 
 Headline (joint M1, identical 30k-batch trace, ~90% version-append):
