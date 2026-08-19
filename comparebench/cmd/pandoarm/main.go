@@ -28,6 +28,7 @@ func main() {
 	path := flag.String("path", "compare.pando", "db path")
 	batches := flag.Int("batches", 20000, "apply batches to run (> 0)")
 	epsilon := flag.String("epsilon", "off", "off|mid|high buffering dial")
+	epsilonTrees := flag.String("epsilon-trees", "all", "which versioned trees the epsilon dial applies to: all|index|data (per-tree buffering is a load-bearing engine feature; index-only is the attribution-guided experiment). index|data scope the dial to that ONE tree — other versioned trees keep versioned encoding but no dial. Needs -epsilon != off")
 	pageSize := flag.Int("pagesize", 4096, "page size")
 	anchored := flag.Bool("anchored", true, "anchored sync (the raft posture)")
 	ckptEvery := flag.Int("checkpoint-every", 64, "anchored mode: checkpoint cadence in batches (advances the reclaim floor; without it no page is ever reused)")
@@ -87,6 +88,35 @@ func main() {
 	if *pointCount <= 0 {
 		panic("point-count must be > 0")
 	}
+	switch *epsilon {
+	case "off", "mid", "high":
+	default:
+		// Validated before os.Remove: a typo'd dial must not destroy
+		// the prior file (the buffered-config switch below re-checks
+		// only as belt).
+		panic("epsilon: off|mid|high")
+	}
+	switch *epsilonTrees {
+	case "all", "index", "data":
+	default:
+		panic("epsilon-trees: all|index|data")
+	}
+	// A scoping knob that cannot act must be refused, not echoed.
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == "epsilon-trees" && *epsilon == "off" {
+			panic("-epsilon-trees needs -epsilon mid|high (with the dial off it scopes nothing)")
+		}
+	})
+	if *epsilonTrees != "all" {
+		// The scoping enum hard-codes the versioned pair; a NEW
+		// versioned keyspace must force a decision here rather than
+		// silently receiving no dial.
+		for _, ks := range trace.Keyspaces() {
+			if ks.Versioned() && ks != trace.KSData && ks != trace.KSIndex {
+				panic("epsilon-trees scoping predates a new versioned keyspace — extend the enum")
+			}
+		}
+	}
 	if *pin > 0 && *batches < 2 {
 		panic("a pin needs at least 2 batches (one pre-pin)")
 	}
@@ -98,18 +128,32 @@ func main() {
 	}
 	db, err := pando.Open(*path, opt)
 	must(err)
-	cfg := pando.TreeConfig{SuffixWidth: 12}
+	buffered := pando.TreeConfig{SuffixWidth: 12}
 	switch *epsilon {
 	case "off":
 	case "mid":
-		cfg.Branch = pando.BranchBuffered
-		cfg.BufferFence = true
+		buffered.Branch = pando.BranchBuffered
+		buffered.BufferFence = true
 	case "high":
-		cfg.Branch = pando.BranchBuffered
-		cfg.BufferFence = true
-		cfg.Sidecar = true
+		buffered.Branch = pando.BranchBuffered
+		buffered.BufferFence = true
+		buffered.Sidecar = true
 	default:
 		panic("epsilon: off|mid|high")
+	}
+	plain := pando.TreeConfig{SuffixWidth: 12}
+	cfgFor := func(ks trace.Keyspace) pando.TreeConfig {
+		switch *epsilonTrees {
+		case "index":
+			if ks != trace.KSIndex {
+				return plain
+			}
+		case "data":
+			if ks != trace.KSData {
+				return plain
+			}
+		}
+		return buffered
 	}
 	must(db.Update(func(tx *pando.Tx) error {
 		// The tree set derives from the trace's own keyspace table —
@@ -120,7 +164,7 @@ func main() {
 		for _, ks := range trace.Keyspaces() {
 			tc := pando.TreeConfig{}
 			if ks.Versioned() {
-				tc = cfg
+				tc = cfgFor(ks)
 			}
 			if _, err := tx.CreateTree(trace.PandoTree(ks), tc); err != nil {
 				return err
@@ -580,6 +624,9 @@ func main() {
 			fmt.Sprintf("checkpoints=%d checkpoint-p50=%s checkpoint-p99=%s (cost also inside the triggering batch's sample)", ckptLat.N(), ckptLat.PercentileStr(0.50), ckptLat.PercentileStr(0.99)),
 			fileNote(*readPhase),
 		),
+	}
+	if *epsilon != "off" {
+		rep.Config["epsilon-trees"] = *epsilonTrees
 	}
 	maps.Copy(rep.Config, harness.TraceConfig(tcfg))
 	rep.Config["read-phase"] = *readPhase
