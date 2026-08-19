@@ -157,6 +157,12 @@ func (m *memPager) AllocWindowRun(n int) (node.PageID, []byte, bool) {
 	return id, buf, true
 }
 
+// AllocExtent's page arithmetic is a DELIBERATE independent
+// derivation — do not "tidy" it to call node.ExtentRunPages: the
+// exact attribution oracle (TestPageAttributionExact) compares the
+// tree's counted pages against this frontier, and folding both onto
+// one shared formula would make a mutation of that formula
+// self-consistent and invisible.
 func (m *memPager) AllocExtent(contentLen uint64) (node.PageID, []byte, []byte) {
 	pages := 1 + int((contentLen+uint64(m.ps)-1)/uint64(m.ps))
 	id, buf := m.AllocRun(pages)
@@ -407,7 +413,7 @@ func TestTreeOracle(t *testing.T) {
 				root := node.PageID(0)
 				seq := 0
 				for batch := 0; batch < 6; batch++ {
-					tr := NewWriter(cfg, lc.leaf, lc.branch, root, m)
+					tr := NewWriter(cfg, lc.leaf, lc.branch, root, m, nil)
 					ops := 300
 					if sh.ops > 0 {
 						ops = sh.ops
@@ -441,7 +447,7 @@ func TestTreeOracle(t *testing.T) {
 				}
 
 				// Drain: delete everything, then audit page conservation.
-				tr := NewWriter(cfg, lc.leaf, lc.branch, root, m)
+				tr := NewWriter(cfg, lc.leaf, lc.branch, root, m, nil)
 				for k := range oracle {
 					ok, err := tr.Delete([]byte(k))
 					if err != nil || !ok {
@@ -478,7 +484,7 @@ func TestAscendingDensity(t *testing.T) {
 		t.Run(lc.name, func(t *testing.T) {
 			cfg := node.Config{PageSize: 4096, GroupTarget: 16}
 			m := newMemPager(cfg.PageSize)
-			tr := NewWriter(cfg, lc.leaf, lc.branch, 0, m)
+			tr := NewWriter(cfg, lc.leaf, lc.branch, 0, m, nil)
 			const n = 20000
 			for i := 0; i < n; i++ {
 				k := []byte(fmt.Sprintf("chg/%012d", i))
@@ -542,7 +548,7 @@ func TestBranchSplitPromotesFullOverflowKey(t *testing.T) {
 			rng := rand.New(rand.NewPCG(6000, 7))
 			cfg := sh.cfg()
 			mp := newMemPager(cfg.PageSize)
-			tr := NewWriter(cfg, lc.leaf, lc.branch, 0, mp)
+			tr := NewWriter(cfg, lc.leaf, lc.branch, 0, mp, nil)
 			// The plain branch reaches a third level near 4000 keys;
 			// the segregated branch's shared prefix packs the same
 			// separators far denser and needs the larger workload.
@@ -612,7 +618,7 @@ func TestLeafSplitOverflowPrefixTie(t *testing.T) {
 			for fill := 1; fill < 60; fill++ {
 				cfg := node.Config{PageSize: 4096, GroupTarget: 16, InlineT: 64}
 				mp := newMemPager(cfg.PageSize)
-				tr := NewWriter(cfg, lc.leaf, lc.branch, 0, mp)
+				tr := NewWriter(cfg, lc.leaf, lc.branch, 0, mp, nil)
 				oracle := map[string]string{}
 				put := func(k string) {
 					if err := tr.Put([]byte(k), []byte("v")); err != nil {
@@ -663,7 +669,7 @@ func TestAppendCacheVoidedByRightmostSplit(t *testing.T) {
 				// skip for changed-since consumers.
 				cfg := node.Config{PageSize: 4096, GroupTarget: 16, SuffixWidth: 8}
 				mp := newMemPager(cfg.PageSize)
-				tr := NewWriter(cfg, lc.leaf, lc.branch, 0, mp)
+				tr := NewWriter(cfg, lc.leaf, lc.branch, 0, mp, nil)
 				oracle := map[string]string{}
 				put := func(k string) {
 					if err := tr.Put([]byte(k), val); err != nil {
@@ -709,7 +715,7 @@ func TestLeafSplitDenserThanRebuild(t *testing.T) {
 			t.Run(fmt.Sprintf("%s/p%d", lc.name, plen), func(t *testing.T) {
 				cfg := node.Config{PageSize: 4096, GroupTarget: 16}
 				mp := newMemPager(cfg.PageSize)
-				tr := NewWriter(cfg, lc.leaf, lc.branch, 0, mp)
+				tr := NewWriter(cfg, lc.leaf, lc.branch, 0, mp, nil)
 				rng := rand.New(rand.NewPCG(1, 1))
 				oracle := map[string]string{}
 				n := 3000
@@ -752,7 +758,7 @@ func TestBranchSplitFullFormMedian(t *testing.T) {
 		t.Run(lc.name, func(t *testing.T) {
 			cfg := node.Config{PageSize: 4096, GroupTarget: 16}
 			mp := newMemPager(cfg.PageSize)
-			tr := NewWriter(cfg, lc.leaf, lc.branch, 0, mp)
+			tr := NewWriter(cfg, lc.leaf, lc.branch, 0, mp, nil)
 			oracle := map[string]string{}
 			for _, i := range []int{163, 249, 152, 189, 251, 172, 171, 134, 218, 5, 3} {
 				k := key(i)

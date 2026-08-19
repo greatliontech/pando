@@ -104,7 +104,7 @@ func TestSuffixBoundsCover(t *testing.T) {
 			oracle := map[string]string{}
 			root := node.PageID(0)
 			for batch := 0; batch < 4; batch++ {
-				tr := NewWriter(cfg, lc.leaf, lc.branch, root, m)
+				tr := NewWriter(cfg, lc.leaf, lc.branch, root, m, nil)
 				for i := 0; i < 900; i++ {
 					logical := fmt.Sprintf("row/%05d", rng.IntN(500))
 					k := hlcKey(logical, rng.Uint64(), w)
@@ -166,7 +166,7 @@ func TestDescentHint(t *testing.T) {
 	}
 	// Writer: a mutation invalidates the hint; the next get answers from
 	// the new state.
-	wt := NewWriter(cfg, lc.leaf, lc.branch, tr.Root(), m)
+	wt := NewWriter(cfg, lc.leaf, lc.branch, tr.Root(), m, nil)
 	if _, _, err := wt.Get([]byte("key-002000")); err != nil {
 		t.Fatal(err)
 	}
@@ -222,7 +222,7 @@ func TestWriteCacheUpsertOfMax(t *testing.T) {
 	lc := layoutCases()[0]
 	cfg := node.Config{PageSize: 4096, GroupTarget: 16}
 	m := newMemPager(cfg.PageSize)
-	tr := NewWriter(cfg, lc.leaf, lc.branch, 0, m)
+	tr := NewWriter(cfg, lc.leaf, lc.branch, 0, m, nil)
 	oracle := map[string]string{}
 	rng := testRNG()
 	// Deep enough that the rightmost BRANCH splits under the appends —

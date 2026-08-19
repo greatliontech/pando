@@ -15,6 +15,8 @@ import (
 	"fmt"
 	"maps"
 	"os"
+	"slices"
+	"strings"
 	"time"
 
 	pando "github.com/greatliontech/pando"
@@ -574,6 +576,7 @@ func main() {
 		Elapsed: elapsed, Batches: *batches, Lat: preLat,
 		Extra: append(harness.TraceLines(gen, tcfg, logicalBytes, contentBytes, phys),
 			fmt.Sprintf("reused-pages=%d released-pages=%d (reclaim active iff > 0)", stats.ReusedPages, stats.ReleasedPages),
+			treePagesLine(stats, *pageSize),
 			fmt.Sprintf("checkpoints=%d checkpoint-p50=%s checkpoint-p99=%s (cost also inside the triggering batch's sample)", ckptLat.N(), ckptLat.PercentileStr(0.50), ckptLat.PercentileStr(0.99)),
 			fileNote(*readPhase),
 		),
@@ -649,6 +652,26 @@ func main() {
 }
 
 // fileNote states what the file= number covers for this run shape.
+// treePagesLine renders the engine's per-tree write attribution —
+// which tree the physical pages belong to, plus the non-tree columns
+// (registry, retired-page-log segments), the residual being meta
+// slots and checkpoint republication.
+func treePagesLine(st pando.Stats, pageSize int) string {
+	names := slices.Sorted(maps.Keys(st.TreePages))
+	var b strings.Builder
+	b.WriteString("tree-pages:")
+	var sum uint64
+	for _, n := range names {
+		p := st.TreePages[n]
+		sum += p
+		fmt.Fprintf(&b, " %s=%d", n, p)
+	}
+	sum += st.RegistryPages + st.RPLPages
+	fmt.Fprintf(&b, " registry=%d rpl=%d | attributed=%d bytes of %d whole-open written (residual = meta slots + checkpoint republication; tree counts are alloc-time upper bounds, whole-open — not windowable to the pin phases)",
+		st.RegistryPages, st.RPLPages, sum*uint64(pageSize), st.WrittenBytes)
+	return b.String()
+}
+
 func fileNote(readPhase bool) string {
 	if readPhase {
 		return "note: phys excludes Close()'s tail writes; file= is the pre-read-phase size; the headline latency line is the PRE-PIN window (whole run when no pin)"

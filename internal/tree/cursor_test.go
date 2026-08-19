@@ -137,7 +137,7 @@ func TestCursorOracle(t *testing.T) {
 				cfg := sh.cfg()
 				m := newMemPager(cfg.PageSize)
 				oracle := map[string]string{}
-				tr := NewWriter(cfg, lc.leaf, lc.branch, 0, m)
+				tr := NewWriter(cfg, lc.leaf, lc.branch, 0, m, nil)
 				for i := 0; i < 1200; i++ {
 					k, v := sh.key(rng, i), sh.val(rng, i)
 					if err := tr.Put(k, v); err != nil {
@@ -216,7 +216,7 @@ func TestCursorMaterializationChokePoint(t *testing.T) {
 	lc := layoutCases()[0]
 	cfg := node.Config{PageSize: 4096, GroupTarget: 16, InlineT: 64, Checksums: true}
 	m := newMemPager(cfg.PageSize)
-	tr := NewWriter(cfg, lc.leaf, lc.branch, 0, m)
+	tr := NewWriter(cfg, lc.leaf, lc.branch, 0, m, nil)
 	bigKey := append(bytes.Repeat([]byte{'K'}, 200), []byte("-tail")...)
 	if err := tr.Put(bigKey, []byte("v")); err != nil {
 		t.Fatal(err)
@@ -265,7 +265,7 @@ func TestNextLogical(t *testing.T) {
 			// never trusted as a version; the decoded re-check decides).
 			cfg := node.Config{PageSize: 4096, GroupTarget: 16, SuffixWidth: w, InlineT: 64}
 			m := newMemPager(cfg.PageSize)
-			tr := NewWriter(cfg, lc.leaf, lc.branch, 0, m)
+			tr := NewWriter(cfg, lc.leaf, lc.branch, 0, m, nil)
 			var all []string
 			suffix := func(v uint64) []byte {
 				s := make([]byte, w)
@@ -413,7 +413,7 @@ func TestNextLogicalSpansLeaves(t *testing.T) {
 	lc := layoutCases()[0]
 	cfg := node.Config{PageSize: 4096, GroupTarget: 16, SuffixWidth: w}
 	m := newMemPager(cfg.PageSize)
-	tr := NewWriter(cfg, lc.leaf, lc.branch, 0, m)
+	tr := NewWriter(cfg, lc.leaf, lc.branch, 0, m, nil)
 	if err := tr.Put(hlcKey("aaa-before/", 1, w), []byte("v")); err != nil {
 		t.Fatal(err)
 	}

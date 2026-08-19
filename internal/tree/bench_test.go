@@ -16,7 +16,7 @@ func benchTree(b *testing.B, lc layoutCase, n int) (*memPager, *Tree, [][]byte) 
 	b.Helper()
 	cfg := node.Config{PageSize: 4096, GroupTarget: 16}
 	m := newMemPager(cfg.PageSize)
-	tr := NewWriter(cfg, lc.leaf, lc.branch, 0, m)
+	tr := NewWriter(cfg, lc.leaf, lc.branch, 0, m, nil)
 	keys := make([][]byte, n)
 	for i := 0; i < n; i++ {
 		keys[i] = []byte(fmt.Sprintf("zone%02d.example.com/host-%06d/A", i%8, i))
@@ -56,7 +56,7 @@ func BenchmarkTreePut(b *testing.B) {
 		b.Run(lc.name, func(b *testing.B) {
 			cfg := node.Config{PageSize: 4096, GroupTarget: 16}
 			m, rd, _ := benchTree(b, lc, 100_000)
-			tr := NewWriter(cfg, lc.leaf, lc.branch, rd.Root(), m)
+			tr := NewWriter(cfg, lc.leaf, lc.branch, rd.Root(), m, nil)
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
 				k := []byte(fmt.Sprintf("zone%02d.example.com/host-%06d/TXT", i%8, i))
@@ -75,7 +75,7 @@ func BenchmarkTreeAscendingPut(b *testing.B) {
 		b.Run(lc.name, func(b *testing.B) {
 			cfg := node.Config{PageSize: 4096, GroupTarget: 16}
 			m := newMemPager(cfg.PageSize)
-			tr := NewWriter(cfg, lc.leaf, lc.branch, 0, m)
+			tr := NewWriter(cfg, lc.leaf, lc.branch, 0, m, nil)
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
 				k := []byte(fmt.Sprintf("chg/%016d", i))
@@ -166,7 +166,7 @@ func BenchmarkNextLogicalCollapse(b *testing.B) {
 	cfg := node.Config{PageSize: 4096, GroupTarget: 16, SuffixWidth: w}
 	lc := layoutCases()[0]
 	m := newMemPager(cfg.PageSize)
-	tr := NewWriter(cfg, lc.leaf, lc.branch, 0, m)
+	tr := NewWriter(cfg, lc.leaf, lc.branch, 0, m, nil)
 	for k := 0; k < 2000; k++ {
 		for v := 0; v < 50; v++ {
 			key := append([]byte(fmt.Sprintf("row/%06d/", k)), make([]byte, w)...)
@@ -226,7 +226,7 @@ func BenchmarkSuffixWritePath(b *testing.B) {
 			cfg := node.Config{PageSize: 4096, GroupTarget: 16, SuffixWidth: width}
 			lc := layoutCases()[0]
 			m := newMemPager(cfg.PageSize)
-			tr := NewWriter(cfg, lc.leaf, lc.branch, 0, m)
+			tr := NewWriter(cfg, lc.leaf, lc.branch, 0, m, nil)
 			rng := rand.New(rand.NewPCG(11, 12))
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
@@ -292,14 +292,14 @@ func benchWritePair(b *testing.B, name string, key func(i int) []byte) {
 			var tr *Tree
 			seed := func() {
 				m = newMemPager(cfg.PageSize)
-				tr = NewWriter(cfg, node.LeafInterleaved{}, v.branch, 0, m)
+				tr = NewWriter(cfg, node.LeafInterleaved{}, v.branch, 0, m, nil)
 				for i := 0; i < 30000; i++ {
 					if err := tr.Put(key(i), []byte("seed-value-0000")); err != nil {
 						b.Fatal(err)
 					}
 				}
 				m.commitAll()
-				tr = NewWriter(cfg, node.LeafInterleaved{}, v.branch, tr.Root(), m)
+				tr = NewWriter(cfg, node.LeafInterleaved{}, v.branch, tr.Root(), m, nil)
 			}
 			seed()
 			pages, ops := 0, 0
@@ -312,7 +312,7 @@ func benchWritePair(b *testing.B, name string, key func(i int) []byte) {
 				ops++
 				if i%8 == 7 {
 					m.commitAll()
-					tr = NewWriter(cfg, node.LeafInterleaved{}, v.branch, tr.Root(), m)
+					tr = NewWriter(cfg, node.LeafInterleaved{}, v.branch, tr.Root(), m, nil)
 				}
 				if m.next > 50000 {
 					// The arena pager never reclaims; reseed outside
@@ -364,7 +364,7 @@ func BenchmarkBufferedGet(b *testing.B) {
 		b.Run(v.name, func(b *testing.B) {
 			cfg := node.Config{PageSize: 4096, GroupTarget: 16}
 			m := newMemPager(cfg.PageSize)
-			tr := NewWriter(cfg, node.LeafInterleaved{}, v.branch, 0, m)
+			tr := NewWriter(cfg, node.LeafInterleaved{}, v.branch, 0, m, nil)
 			keys := make([][]byte, 30000)
 			for i := range keys {
 				keys[i] = []byte(fmt.Sprintf("post/%08x", uint32(i*2654435761)))
@@ -395,7 +395,7 @@ func BenchmarkBufferedScan(b *testing.B) {
 		b.Run(v.name, func(b *testing.B) {
 			cfg := node.Config{PageSize: 4096, GroupTarget: 16}
 			m := newMemPager(cfg.PageSize)
-			tr := NewWriter(cfg, node.LeafInterleaved{}, v.branch, 0, m)
+			tr := NewWriter(cfg, node.LeafInterleaved{}, v.branch, 0, m, nil)
 			for i := 0; i < 30000; i++ {
 				k := []byte(fmt.Sprintf("post/%08x", uint32(i*2654435761)))
 				if err := tr.Put(k, []byte("value-00000000")); err != nil {
@@ -427,7 +427,7 @@ func BenchmarkDeleteRange(b *testing.B) {
 	build := func() (*memPager, *Tree) {
 		cfg := node.Config{PageSize: 4096, GroupTarget: 16}
 		m := newMemPager(cfg.PageSize)
-		tr := NewWriter(cfg, node.LeafSegregated{}, node.BranchSegregated{}, 0, m)
+		tr := NewWriter(cfg, node.LeafSegregated{}, node.BranchSegregated{}, 0, m, nil)
 		for i := 0; i < n; i++ {
 			if err := tr.Put([]byte(fmt.Sprintf("z%02d/%06d", i%10, i)), []byte("v")); err != nil {
 				b.Fatal(err)
@@ -494,7 +494,7 @@ func BenchmarkBufferedGetPolicy(b *testing.B) {
 		cfg := node.Config{PageSize: 4096, GroupTarget: 16,
 			Sidecar: v.sidecar, DrainFullest: v.fullest, BufferFence: v.fence}
 		m := newMemPager(cfg.PageSize)
-		tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, 0, m)
+		tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, 0, m, nil)
 		for i := 0; i < 30000; i++ {
 			k := []byte(fmt.Sprintf("post/%016x", uint64(i)*2654435761))
 			if err := tr.Put(k, []byte("seed-value-0000")); err != nil {

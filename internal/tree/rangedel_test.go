@@ -90,7 +90,7 @@ func TestDeleteRangeDifferential(t *testing.T) {
 					ops = sh.ops
 				}
 				for batch := 0; batch < 5; batch++ {
-					tr := NewWriter(cfg, lc.leaf, lc.branch, root, m)
+					tr := NewWriter(cfg, lc.leaf, lc.branch, root, m, nil)
 					for i := 0; i < ops; i++ {
 						seq++
 						r := rng.IntN(100)
@@ -157,7 +157,7 @@ func TestDeleteRangeDifferential(t *testing.T) {
 				}
 				// Drain by ranges: successive DeleteRange calls over key
 				// quarters, then conservation.
-				tr := NewWriter(cfg, lc.leaf, lc.branch, root, m)
+				tr := NewWriter(cfg, lc.leaf, lc.branch, root, m, nil)
 				keys := make([]string, 0, len(oracle))
 				for k := range oracle {
 					keys = append(keys, k)
@@ -202,7 +202,7 @@ func TestDeleteRangeShapes(t *testing.T) {
 	cfg := node.Config{PageSize: 4096, GroupTarget: 16}
 	build := func() (*memPager, *Tree, map[string]string) {
 		m := newMemPager(cfg.PageSize)
-		tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchPlain{}, 0, m)
+		tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchPlain{}, 0, m, nil)
 		oracle := map[string]string{}
 		for i := 0; i < 5000; i++ {
 			k := fmt.Sprintf("z%02d/%06d", i%20, i)
@@ -265,7 +265,7 @@ func TestDeleteRangeShapes(t *testing.T) {
 func TestDeleteRangeBuffered(t *testing.T) {
 	cfg := node.Config{PageSize: 4096, GroupTarget: 16}
 	m := newMemPager(cfg.PageSize)
-	tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, 0, m)
+	tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, 0, m, nil)
 	oracle := map[string]string{}
 	for i := 0; i < 4000; i++ {
 		k := fmt.Sprintf("k%06d", i)
@@ -301,7 +301,7 @@ func TestDeleteRangeBuffered(t *testing.T) {
 func TestDeleteRangeInvalidatesCursors(t *testing.T) {
 	cfg := node.Config{PageSize: 4096, GroupTarget: 16}
 	m := newMemPager(cfg.PageSize)
-	tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchPlain{}, 0, m)
+	tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchPlain{}, 0, m, nil)
 	for i := 0; i < 1000; i++ {
 		if err := tr.Put([]byte(fmt.Sprintf("k%06d", i)), []byte("v")); err != nil {
 			t.Fatal(err)
@@ -341,7 +341,7 @@ func TestDeleteRangeReadOnlyAndPoisoned(t *testing.T) {
 func TestDeleteRangeSuffixBounds(t *testing.T) {
 	cfg := node.Config{PageSize: 4096, GroupTarget: 16, SuffixWidth: 8}
 	m := newMemPager(cfg.PageSize)
-	tr := NewWriter(cfg, node.LeafSegregated{}, node.BranchPlain{}, 0, m)
+	tr := NewWriter(cfg, node.LeafSegregated{}, node.BranchPlain{}, 0, m, nil)
 	rng := rand.New(rand.NewPCG(88, 8))
 	oracle := map[string]string{}
 	for i := 0; i < 6000; i++ {
@@ -388,7 +388,7 @@ func TestDeleteRangeSuffixBounds(t *testing.T) {
 func TestDeleteRangeReplayOrder(t *testing.T) {
 	cfg := node.Config{PageSize: 4096, GroupTarget: 16}
 	m := newMemPager(cfg.PageSize)
-	tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, 0, m)
+	tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, 0, m, nil)
 	for i := 0; i < 500; i++ {
 		if err := tr.Put([]byte(fmt.Sprintf("k%06d", i)), []byte("v")); err != nil {
 			t.Fatal(err)
@@ -428,7 +428,7 @@ func TestDeleteRangeReplayOrder(t *testing.T) {
 func TestDeleteRangeResidentCutBound(t *testing.T) {
 	cfg := node.Config{PageSize: 4096, GroupTarget: 16, InlineT: 64}
 	m := newMemPager(cfg.PageSize)
-	tr := NewWriter(cfg, node.LeafSegregated{}, node.BranchSegregated{}, 0, m)
+	tr := NewWriter(cfg, node.LeafSegregated{}, node.BranchSegregated{}, 0, m, nil)
 	p := strings.Repeat("R", 64) // exactly the inline threshold
 	oracle := map[string]string{}
 	for i := 0; i < 2000; i++ {
@@ -475,7 +475,7 @@ func TestDeleteRangeResidentCutBound(t *testing.T) {
 func TestDeleteRangeKeepsPassThroughMessages(t *testing.T) {
 	cfg := node.Config{PageSize: 4096, GroupTarget: 16}
 	m := newMemPager(cfg.PageSize)
-	tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, 0, m)
+	tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, 0, m, nil)
 	pad := strings.Repeat("B", 300)
 	key := func(i int) []byte { return []byte(fmt.Sprintf("%03d%s/%06d", i%80, pad, i)) }
 	oracle := map[string]string{}
@@ -593,7 +593,7 @@ func TestUniformDepthUnderDeletes(t *testing.T) {
 		t.Run(lc.name+"/plain-deletes", func(t *testing.T) {
 			cfg := node.Config{PageSize: 4096, GroupTarget: 4}
 			m := newMemPager(cfg.PageSize)
-			tr := NewWriter(cfg, lc.leaf, lc.branch, 0, m)
+			tr := NewWriter(cfg, lc.leaf, lc.branch, 0, m, nil)
 			oracle := map[string]string{}
 			for i := 0; i < 3000; i++ {
 				if err := tr.Put(key(i), []byte("v")); err != nil {
@@ -636,7 +636,7 @@ func TestUniformDepthUnderDeletes(t *testing.T) {
 		t.Run(lc.name+"/range-delete", func(t *testing.T) {
 			cfg := node.Config{PageSize: 4096, GroupTarget: 4}
 			m := newMemPager(cfg.PageSize)
-			tr := NewWriter(cfg, lc.leaf, lc.branch, 0, m)
+			tr := NewWriter(cfg, lc.leaf, lc.branch, 0, m, nil)
 			oracle := map[string]string{}
 			for i := 0; i < 3000; i++ {
 				if err := tr.Put(key(i), []byte("v")); err != nil {

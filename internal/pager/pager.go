@@ -176,6 +176,7 @@ type Pager struct {
 	// write-amplification numerator. Fsync-only barriers write
 	// nothing and add nothing.
 	writtenBytes atomic.Uint64
+	rplPages     atomic.Uint64
 	// listedPages mirrors the durable chain's unconsumed page count
 	// for off-write-path readers (the health surface): recomputed
 	// from the single source (the chain) at every publish and at
@@ -637,7 +638,7 @@ func (p *Pager) AllocPage() (node.PageID, []byte) {
 // one — the caller's copy into the returned buffer is then the only
 // copy — and fall back to slab buffers identically otherwise.
 func (p *Pager) AllocExtent(contentLen uint64) (node.PageID, []byte, []byte) {
-	pages := 1 + int((contentLen+uint64(p.pageSize)-1)/uint64(p.pageSize))
+	pages := node.ExtentRunPages(p.pageSize, contentLen)
 	id, buf, windowed := node.PageID(0), []byte(nil), false
 	if contentLen >= windowExtentMinVar {
 		id, buf, windowed = p.AllocWindowRun(pages)
@@ -1092,6 +1093,12 @@ func (p *Pager) maintWindow(n int) (run bool, total int) {
 	}
 	return run, total
 }
+
+// RPLPages reports retired-page-log segment pages composed this open
+// — physical page writes attributed to no tree (the dominant
+// non-tree term of the write-attribution residual; scales with
+// retirement churn).
+func (p *Pager) RPLPages() uint64 { return p.rplPages.Load() }
 
 // WrittenBytes reports physical bytes written this open — page and
 // meta-slot writes, map-window pages included. The write-amplification

@@ -152,6 +152,7 @@ func (ld *loader) nextPage() (node.PageID, []byte, error) {
 		if !ok {
 			id, buf = ld.t.w.AllocRun(loadRun)
 		}
+		ld.t.countPages(loadRun)
 		if len(buf) != loadRun*ps {
 			return 0, nil, fmt.Errorf("%w: run buffer %d bytes for %d pages", ErrCorrupt, len(buf), loadRun)
 		}

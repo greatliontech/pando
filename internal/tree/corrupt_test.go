@@ -15,7 +15,7 @@ import (
 func buildSmallTree(t *testing.T, cfg node.Config, lc layoutCase, n int) (*memPager, *Tree) {
 	t.Helper()
 	m := newMemPager(cfg.PageSize)
-	tr := NewWriter(cfg, lc.leaf, lc.branch, 0, m)
+	tr := NewWriter(cfg, lc.leaf, lc.branch, 0, m, nil)
 	for i := 0; i < n; i++ {
 		if err := tr.Put([]byte(fmt.Sprintf("key-%06d", i)), []byte(fmt.Sprintf("val-%d", i))); err != nil {
 			t.Fatal(err)
@@ -110,7 +110,7 @@ func TestExtentCorruption(t *testing.T) {
 
 	build := func(t *testing.T) (*memPager, *Tree, []byte, node.PageID) {
 		m := newMemPager(cfg.PageSize)
-		tr := NewWriter(cfg, lc.leaf, lc.branch, 0, m)
+		tr := NewWriter(cfg, lc.leaf, lc.branch, 0, m, nil)
 		bigKey := append(bytes.Repeat([]byte{'K'}, 200), []byte("-tail")...)
 		bigVal := bytes.Repeat([]byte{0x5a}, 6000)
 		if err := tr.Put(bigKey, bigVal); err != nil {
@@ -202,7 +202,7 @@ func TestByteBalancedSplit(t *testing.T) {
 		t.Run(lc.name, func(t *testing.T) {
 			cfg := node.Config{PageSize: 4096, GroupTarget: 16}
 			m := newMemPager(cfg.PageSize)
-			tr := NewWriter(cfg, lc.leaf, lc.branch, 0, m)
+			tr := NewWriter(cfg, lc.leaf, lc.branch, 0, m, nil)
 			oracle := map[string]string{}
 			// Alternate tiny and near-threshold entries; interleave the
 			// insert order so heavy entries cluster at page boundaries.
@@ -236,7 +236,7 @@ func TestPoisonedAbortOnly(t *testing.T) {
 	lc := layoutCases()[0]
 	cfg := node.Config{PageSize: 4096, GroupTarget: 16, InlineT: 64, Checksums: true}
 	m := newMemPager(cfg.PageSize)
-	tr := NewWriter(cfg, lc.leaf, lc.branch, 0, m)
+	tr := NewWriter(cfg, lc.leaf, lc.branch, 0, m, nil)
 	bigKey := append(bytes.Repeat([]byte{'K'}, 200), []byte("-tail")...)
 	if err := tr.Put(bigKey, []byte("v")); err != nil {
 		t.Fatal(err)
@@ -244,7 +244,7 @@ func TestPoisonedAbortOnly(t *testing.T) {
 	m.commitAll()
 	root := tr.Root()
 
-	tr = NewWriter(cfg, lc.leaf, lc.branch, root, m)
+	tr = NewWriter(cfg, lc.leaf, lc.branch, root, m, nil)
 	// Corrupt the key extent so the next tying operation fails.
 	var keyHead node.PageID
 	var kb []byte
@@ -306,7 +306,7 @@ func TestOverflowExtentFailureSurfaces(t *testing.T) {
 	// Merge cursor: corrupt an overflow separator's extent head on a
 	// buffered tree; every positioning op must fail loudly.
 	mb := newMemPager(cfg.PageSize)
-	tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, 0, mb)
+	tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, 0, mb, nil)
 	for i := 0; i < 3000; i++ {
 		if err := tr.Put([]byte(pad+fmt.Sprintf("/%06d", i)), []byte("v")); err != nil {
 			t.Fatal(err)
@@ -360,7 +360,7 @@ func TestOverflowExtentFailureSurfaces(t *testing.T) {
 	// Write path: a tied overflow split whose materialize must read a
 	// corrupt extent errors and poisons.
 	mp := newMemPager(cfg.PageSize)
-	wr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchPlain{}, 0, mp)
+	wr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchPlain{}, 0, mp, nil)
 	long := strings.Repeat("W", 200)
 	for i := 0; i < 40; i++ {
 		if err := wr.Put([]byte(long+fmt.Sprintf("%03da", i)), bytes.Repeat([]byte{'v'}, 60)); err != nil {
@@ -420,7 +420,7 @@ func TestOverflowDescendTieFailureSurfaces(t *testing.T) {
 	cfg := node.Config{PageSize: 4096, GroupTarget: 16, InlineT: 64}
 	longPrefix := "L" + strings.Repeat("Q", 70)
 	mb := newMemPager(cfg.PageSize)
-	tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, 0, mb)
+	tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, 0, mb, nil)
 	for i := 0; i < 1500; i++ {
 		if err := tr.Put([]byte(fmt.Sprintf("A%04d", i)), []byte("v")); err != nil {
 			t.Fatal(err)
@@ -503,7 +503,7 @@ func TestOverflowBackwardTieFailureSurfaces(t *testing.T) {
 	cfg := node.Config{PageSize: 4096, GroupTarget: 4, InlineT: 64}
 	longPrefix := "L" + strings.Repeat("Q", 70)
 	mb := newMemPager(cfg.PageSize)
-	tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, 0, mb)
+	tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, 0, mb, nil)
 	for i := 0; i < 400; i++ {
 		if err := tr.Put([]byte(longPrefix+fmt.Sprintf("%04d", i)), []byte("v")); err != nil {
 			t.Fatal(err)

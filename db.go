@@ -71,6 +71,14 @@ type DB struct {
 	closing chan struct{}
 	wg      sync.WaitGroup
 
+	// treePages holds the per-tree write-attribution counters
+	// (Stats.TreePages); counters live for the open, keyed by tree
+	// name, attached to tree handles at Tx wiring. regPages is the
+	// registry tree's counter.
+	treePagesMu sync.Mutex
+	treePages   map[string]*atomic.Uint64
+	regPages    atomic.Uint64
+
 	// closeMu orders Update senders and live Views against Close: both
 	// hold the read side (Update for the send, View for the whole
 	// closure — borrowed slices reference the mapping, and Close unmaps
@@ -133,6 +141,27 @@ type Stats struct {
 	WriteBacklog        uint64 // updates queued or in the applying batch
 	ReclaimBacklogPages uint64 // log-listed pages awaiting reuse or release
 	WrittenBytes        uint64 // physical bytes written this open (pages + meta slots)
+
+	// Per-tree write attribution (this open). TreePages maps tree
+	// name to pages the tree produced — shadow copies, fresh
+	// allocations, extent runs — counted at allocation, so each
+	// count is an upper bound on durably written pages (a savepoint
+	// rollback or abort discards allocations already counted; exact
+	// when no batch aborts or rolls back). RegistryPages is the same
+	// counter for the registry tree; RPLPages the retired-page-log
+	// segment pages (no tree's pages — they scale with retirement
+	// churn and dominate the non-tree writes). The residual
+	// WrittenBytes - pageSize*(sum(TreePages)+RegistryPages+RPLPages)
+	// is meta slots plus checkpoint republication. The upper-bound
+	// caveat above applies to all three counter kinds — TreePages/
+	// RegistryPages on the SERIAL write path (savepoint rollback
+	// discards counted allocations; parallel-apply shards retire
+	// rolled-back pages instead, so shard-applied batches count
+	// exactly), and RPLPages when a batch composes its segments and
+	// the commit then aborts.
+	TreePages     map[string]uint64
+	RegistryPages uint64
+	RPLPages      uint64
 
 	// Maintenance counters (this open).
 	SweptPages     uint64 // leaked pages a sweep re-entered into reclamation
@@ -330,10 +359,40 @@ func (db *DB) Checkpoint() error {
 	return db.enqueue(&update{checkpoint: true, done: make(chan struct{})})
 }
 
+// treePageCounter returns the per-tree write-attribution counter for
+// name, creating it on first use. Counters live for the open: a
+// dropped and re-created tree keeps accumulating under its name, and
+// the map holds one entry per distinct name ever written this open —
+// it never shrinks, and Stats copies it whole per call. Acceptable
+// for the stable-keyspace consumers this engine targets; a workload
+// cycling generated tree names grows it without bound.
+func (db *DB) treePageCounter(name string) *atomic.Uint64 {
+	db.treePagesMu.Lock()
+	defer db.treePagesMu.Unlock()
+	if db.treePages == nil {
+		db.treePages = make(map[string]*atomic.Uint64)
+	}
+	c := db.treePages[name]
+	if c == nil {
+		c = new(atomic.Uint64)
+		db.treePages[name] = c
+	}
+	return c
+}
+
 // Stats returns a snapshot of the engine's counters.
 func (db *DB) Stats() Stats {
 	pins, states, oldest := db.p.PinStats()
+	db.treePagesMu.Lock()
+	perTree := make(map[string]uint64, len(db.treePages))
+	for name, c := range db.treePages {
+		perTree[name] = c.Load()
+	}
+	db.treePagesMu.Unlock()
 	return Stats{
+		TreePages:           perTree,
+		RegistryPages:       db.regPages.Load(),
+		RPLPages:            db.p.RPLPages(),
 		OpenPins:            pins,
 		WriteBacklog:        uint64(len(db.writeq)) + db.stats.applying.Load(),
 		ReclaimBacklogPages: db.p.ListedPages(),

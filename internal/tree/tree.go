@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"sync/atomic"
 
 	"github.com/greatliontech/pando/internal/node"
 )
@@ -37,6 +38,14 @@ type Tree struct {
 	root   node.PageID
 	r      PageReader
 	w      PageWriter // nil in a read view
+	// pages, when set, accumulates the pages this tree produces
+	// (shadow copies, fresh allocations, extent runs) — the per-tree
+	// write-attribution counter. Counted at allocation, so it is an
+	// upper bound on durably written pages: a savepoint rollback or
+	// abort discards allocations already counted. Reset clears it —
+	// tree objects are pooled, and a stale counter would attribute
+	// one tree's pages to another.
+	pages *atomic.Uint64
 
 	inlineT int // effective inline threshold T
 
@@ -128,10 +137,11 @@ func NewReader(cfg node.Config, leaf Leaf, branch Branch, root node.PageID, r Pa
 	return t
 }
 
-// NewWriter opens a writable view of a tree.
-func NewWriter(cfg node.Config, leaf Leaf, branch Branch, root node.PageID, w PageWriter) *Tree {
+// NewWriter opens a writable view of a tree. pages is the write-
+// attribution counter (nil = unattributed).
+func NewWriter(cfg node.Config, leaf Leaf, branch Branch, root node.PageID, w PageWriter, pages *atomic.Uint64) *Tree {
 	t := &Tree{}
-	t.ResetWriter(cfg, leaf, branch, root, w)
+	t.ResetWriter(cfg, leaf, branch, root, w, pages)
 	return t
 }
 
@@ -149,13 +159,28 @@ func (t *Tree) ResetReader(cfg node.Config, leaf Leaf, branch Branch, root node.
 	t.inlineT = cfg.InlineThreshold()
 	t.poisoned, t.tcErr, t.dirty = nil, nil, false
 	t.wcValid, t.hintBounds = false, false
+	t.pages = nil
 	t.gen++ // outstanding cursors on the previous state die
 }
 
+// countPages records n pages produced for this tree. The counting
+// sites are exactly the PageWriter allocation calls — the read path
+// never pays for attribution.
+func (t *Tree) countPages(n int) {
+	if t.pages != nil {
+		t.pages.Add(uint64(n))
+	}
+}
+
 // ResetWriter re-points t at a writable view, keeping its buffers.
-func (t *Tree) ResetWriter(cfg node.Config, leaf Leaf, branch Branch, root node.PageID, w PageWriter) {
+// pages is the write-attribution counter (nil = deliberately
+// unattributed) — a parameter rather than a follow-on setter so a
+// writer with no attribution decision is unrepresentable: every
+// wiring site states its choice.
+func (t *Tree) ResetWriter(cfg node.Config, leaf Leaf, branch Branch, root node.PageID, w PageWriter, pages *atomic.Uint64) {
 	t.ResetReader(cfg, leaf, branch, root, w)
 	t.w = w
+	t.pages = pages
 }
 
 // Root is the tree's current root page (0 = empty tree).

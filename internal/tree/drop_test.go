@@ -99,7 +99,7 @@ func TestDropConservation(t *testing.T) {
 				rng := rand.New(rand.NewPCG(0xD09, 7))
 				cfg := sh.cfg()
 				m := newMemPager(cfg.PageSize)
-				tr := NewWriter(cfg, lc.leaf, lc.branch, 0, m)
+				tr := NewWriter(cfg, lc.leaf, lc.branch, 0, m, nil)
 				for i := 0; i < 900; i++ {
 					if err := tr.Put(sh.key(rng, i), sh.val(rng, i)); err != nil {
 						t.Fatal(err)
@@ -108,7 +108,7 @@ func TestDropConservation(t *testing.T) {
 				m.commitAll()
 				// Fresh writer over the committed root: the pre-drop
 				// retire set is empty, so afterwards retired == reachable.
-				tr2 := NewWriter(cfg, lc.leaf, lc.branch, tr.Root(), m)
+				tr2 := NewWriter(cfg, lc.leaf, lc.branch, tr.Root(), m, nil)
 				want := reachable(t, tr2)
 				before := map[node.PageID]int{}
 				for id, n := range m.retired {
@@ -141,7 +141,7 @@ func TestDropEmptyAndReadOnly(t *testing.T) {
 	lc := layoutCases()[0]
 	cfg := node.Config{PageSize: 4096, GroupTarget: 16}
 	m := newMemPager(cfg.PageSize)
-	tr := NewWriter(cfg, lc.leaf, lc.branch, 0, m)
+	tr := NewWriter(cfg, lc.leaf, lc.branch, 0, m, nil)
 	if err := tr.Drop(); err != nil {
 		t.Fatal(err)
 	}
@@ -165,7 +165,7 @@ func TestDropEmptyAndReadOnly(t *testing.T) {
 func TestDropConservationSidecar(t *testing.T) {
 	cfg := node.Config{PageSize: 4096, GroupTarget: 16, Sidecar: true}
 	m := newMemPager(cfg.PageSize)
-	tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, 0, m)
+	tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, 0, m, nil)
 	rng := rand.New(rand.NewPCG(0x51DE, 3))
 	for i := 0; i < 9000; i++ {
 		k := []byte(fmt.Sprintf("post/%016x", rng.Uint64()))
@@ -174,7 +174,7 @@ func TestDropConservationSidecar(t *testing.T) {
 		}
 	}
 	m.commitAll()
-	tr2 := NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, tr.Root(), m)
+	tr2 := NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, tr.Root(), m, nil)
 	want := reachable(t, tr2)
 	sidecars := 0
 	for id := range want {

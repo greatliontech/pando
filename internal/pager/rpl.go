@@ -564,6 +564,11 @@ func (p *Pager) composeRPL(seq uint64) rplUpdate {
 		} else {
 			id, buf = p.allocFresh(1)
 		}
+		// Segment pages are written like any dirty page but belong to
+		// no tree — the write-attribution surface reports them so the
+		// residual identity closes (they scale with churn, the very
+		// thing per-tree attribution explains).
+		p.rplPages.Add(1)
 		if n == len(entries) && used < len(peeled) {
 			// This segment drains the entries: fold the remaining
 			// unused peel in now if it fits, rather than paying an

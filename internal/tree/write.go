@@ -32,6 +32,7 @@ func (t *Tree) writableNode(id node.PageID) (node.PageID, []byte, error) {
 	if err != nil {
 		return 0, nil, fmt.Errorf("%w: %v", ErrCorrupt, err)
 	}
+	t.countPages(1)
 	t.w.Retire(id)
 	return nid, buf, nil
 }
@@ -193,6 +194,7 @@ func (t *Tree) putPlain(key, val []byte) error {
 	}
 	if t.root == 0 {
 		id, buf := t.w.AllocRun(1)
+		t.countPages(1)
 		if t.leaf.Build(&t.cfg, buf, []node.Entry{e}) != 1 {
 			return fmt.Errorf("%w: single entry does not fit an empty leaf", ErrCorrupt)
 		}
@@ -351,6 +353,7 @@ func (t *Tree) splitLeaf(page []byte, e node.Entry, rightEdge bool) (up *node.Se
 		kmax = t.leaf.Build(&bcfg, stage, ents)
 	}
 	rid, rbuf := t.w.AllocRun(1)
+	t.countPages(1)
 	if t.leaf.Build(&bcfg, page, ents[:k]) != k {
 		return nil, false, fmt.Errorf("%w: feasible left pivot failed to build", ErrCorrupt)
 	}
@@ -537,6 +540,7 @@ func (t *Tree) pushSep(path []level, li int, s node.Sep) (deep bool, err error) 
 	}
 	if li < 0 {
 		id, buf := t.w.AllocRun(1)
+		t.countPages(1)
 		if t.branch.Build(&t.cfg, buf, []node.Sep{s}, t.root) != 1 {
 			return true, fmt.Errorf("%w: single separator does not fit an empty branch", ErrCorrupt)
 		}
@@ -622,6 +626,7 @@ func (t *Tree) splitBranch(page []byte, s node.Sep) (node.Sep, error) {
 	}
 	m := t.balancedSepPivot(seps, mmin, mmax)
 	rid, rbuf := t.w.AllocRun(1)
+	t.countPages(1)
 	if t.branch.Build(cfg, rbuf, seps[m+1:], seps[m].Ptr) != n-m-1 {
 		return node.Sep{}, fmt.Errorf("%w: feasible right pivot failed to build", ErrCorrupt)
 	}

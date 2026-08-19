@@ -241,8 +241,8 @@ func runBufferedDifferential(t *testing.T, sh diffShape) {
 	cfg := sh.cfg()
 	mb := newMemPager(cfg.PageSize)
 	mp := newMemPager(cfg.PageSize)
-	buffered := NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, 0, mb)
-	plain := NewWriter(cfg, node.LeafInterleaved{}, node.BranchSegregated{}, 0, mp)
+	buffered := NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, 0, mb, nil)
+	plain := NewWriter(cfg, node.LeafInterleaved{}, node.BranchSegregated{}, 0, mp, nil)
 	oracle := map[string]string{}
 	sawBuffered := false
 	var rootB, rootP node.PageID
@@ -298,8 +298,8 @@ func runBufferedDifferential(t *testing.T, sh diffShape) {
 		rp := NewReader(cfg, node.LeafInterleaved{}, node.BranchSegregated{}, rootP, mp)
 		diffCheck(t, rb, rp, oracle, rng)
 		mergeScanCheck(t, rb, rp, rng)
-		buffered = NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, rootB, mb)
-		plain = NewWriter(cfg, node.LeafInterleaved{}, node.BranchSegregated{}, rootP, mp)
+		buffered = NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, rootB, mb, nil)
+		plain = NewWriter(cfg, node.LeafInterleaved{}, node.BranchSegregated{}, rootP, mp, nil)
 	}
 	if !sawBuffered {
 		t.Fatal("workload never left a message buffered; the harness exercised nothing")
@@ -372,7 +372,7 @@ func diffCheck(t *testing.T, buffered, plain *Tree, oracle map[string]string, rn
 func TestBufferedDrainSplitResidue(t *testing.T) {
 	cfg := node.Config{PageSize: 4096, GroupTarget: 16, BufferFence: true}
 	m := newMemPager(cfg.PageSize)
-	tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, 0, m)
+	tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, 0, m, nil)
 	oracle := map[string]bool{}
 	sawRounds := 0
 	put := func(k string) {
@@ -560,7 +560,7 @@ func TestBufferedNestedSplitResidue(t *testing.T) {
 	}
 	oracle[m2k] = "y"
 
-	tr := NewWriter(cfg, leafL, bb, Rid, m)
+	tr := NewWriter(cfg, leafL, bb, Rid, m, nil)
 	before := tr.structGen
 	// The trigger: another tiny message that no longer fits forces the
 	// drain whose first delivery cascades.
@@ -697,7 +697,7 @@ func TestMergeCursorLevelPriority(t *testing.T) {
 	if !bb.AppendMessage(&cfg, Rbuf, node.Msg{Op: 2, Key: []byte("m/1")}) {
 		t.Fatal("root del append")
 	}
-	tr := NewWriter(cfg, leafL, bb, Rid, m)
+	tr := NewWriter(cfg, leafL, bb, Rid, m, nil)
 	want := []struct{ k, v string }{
 		{"a/1", "leafv"}, {"b/k", "new"}, {"z/1", "leafv"},
 	}
@@ -739,7 +739,7 @@ func TestMergeCursorLevelPriority(t *testing.T) {
 func TestMergeBackwardSources(t *testing.T) {
 	cfg := node.Config{PageSize: 4096, GroupTarget: 16}
 	mb := newMemPager(cfg.PageSize)
-	tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, 0, mb)
+	tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, 0, mb, nil)
 
 	// Empty tree: backward queries answer invalid, no error.
 	c := tr.Cursor()
@@ -871,8 +871,8 @@ func TestBufferedRightEdgeDensity(t *testing.T) {
 	cfg := node.Config{PageSize: 4096, GroupTarget: 16}
 	mb := newMemPager(cfg.PageSize)
 	mp := newMemPager(cfg.PageSize)
-	buffered := NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, 0, mb)
-	plain := NewWriter(cfg, node.LeafInterleaved{}, node.BranchSegregated{}, 0, mp)
+	buffered := NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, 0, mb, nil)
+	plain := NewWriter(cfg, node.LeafInterleaved{}, node.BranchSegregated{}, 0, mp, nil)
 	for i := 0; i < 30000; i++ {
 		k := []byte(fmt.Sprintf("asc/%012d", i))
 		v := []byte(fmt.Sprintf("value-%d", i))
@@ -898,8 +898,8 @@ func TestFullestKeptRunRefit(t *testing.T) {
 	cfg := node.Config{PageSize: 4096, GroupTarget: 16, DrainFullest: true}
 	mb := newMemPager(cfg.PageSize)
 	mp := newMemPager(cfg.PageSize)
-	buffered := NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, 0, mb)
-	plain := NewWriter(cfg, node.LeafInterleaved{}, node.BranchSegregated{}, 0, mp)
+	buffered := NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, 0, mb, nil)
+	plain := NewWriter(cfg, node.LeafInterleaved{}, node.BranchSegregated{}, 0, mp, nil)
 	long := strings.Repeat("x", 300)
 	oracle := map[string]string{}
 	put := func(k, v string) {

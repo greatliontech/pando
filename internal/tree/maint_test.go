@@ -15,7 +15,7 @@ import (
 func maintShape(t *testing.T, cfg node.Config, lc layoutCase, n int) (*Tree, *memPager, map[string]string) {
 	t.Helper()
 	m := newMemPager(cfg.PageSize)
-	tr := NewWriter(cfg, lc.leaf, lc.branch, 0, m)
+	tr := NewWriter(cfg, lc.leaf, lc.branch, 0, m, nil)
 	oracle := map[string]string{}
 	rng := rand.New(rand.NewPCG(0xA1B7, 5))
 	for i := 0; i < n; i++ {
@@ -60,7 +60,7 @@ func maintShape(t *testing.T, cfg node.Config, lc layoutCase, n int) (*Tree, *me
 		}
 	}
 	m.commitAll()
-	return NewWriter(cfg, lc.leaf, lc.branch, tr.Root(), m), m, oracle
+	return NewWriter(cfg, lc.leaf, lc.branch, tr.Root(), m, nil), m, oracle
 }
 
 // maintLayouts is layoutCases plus the buffered branch (with sidecar
@@ -244,7 +244,7 @@ func TestRelocatePartialSteps(t *testing.T) {
 				}
 			}
 			lw := &licensedWriter{memPager: m}
-			tr = NewWriter(cfg, lc.leaf, lc.branch, tr.Root(), lw)
+			tr = NewWriter(cfg, lc.leaf, lc.branch, tr.Root(), lw, nil)
 			rng := rand.New(rand.NewPCG(0x9A57, 13))
 			// A finite simulated pool is the faithful hostile model:
 			// grants consume it (so exhaustion strikes at arbitrary

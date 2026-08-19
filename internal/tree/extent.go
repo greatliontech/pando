@@ -44,6 +44,9 @@ func extFollowers(pageSize int, n uint64) int {
 // digest is the pager's, stamped at commit like any node page.
 func (t *Tree) writeExtent(content []byte) node.PageID {
 	head, hb, buf := t.w.AllocExtent(uint64(len(content)))
+	// The run's page count has ONE home — the same derivation the
+	// pager and maintenance use.
+	t.countPages(node.ExtentRunPages(t.cfg.PageSize, uint64(len(content))))
 	clear(hb) // recycled buffers carry undefined contents
 	hb[0] = node.PageOverflowHead
 	le.PutUint64(hb[extLenOff:], uint64(len(content)))

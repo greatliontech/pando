@@ -195,7 +195,7 @@ func (s *Shard) AllocWindowRun(n int) (node.PageID, []byte, bool) {
 
 // AllocExtent mirrors Pager.AllocExtent, shard-local, slab only.
 func (s *Shard) AllocExtent(contentLen uint64) (node.PageID, []byte, []byte) {
-	pages := 1 + int((contentLen+uint64(s.p.pageSize)-1)/uint64(s.p.pageSize))
+	pages := node.ExtentRunPages(s.p.pageSize, contentLen)
 	id, buf := s.AllocRun(pages)
 	for i := 1; i < pages; i++ {
 		s.exempt[id+node.PageID(i)] = struct{}{}

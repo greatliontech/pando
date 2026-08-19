@@ -19,7 +19,7 @@ func TestLeafDecodePathsAgree(t *testing.T) {
 		t.Run(lc.name, func(t *testing.T) {
 			cfg := node.Config{PageSize: 4096, GroupTarget: 16, InlineT: 64}
 			m := newMemPager(cfg.PageSize)
-			tr := NewWriter(cfg, lc.leaf, lc.branch, 0, m)
+			tr := NewWriter(cfg, lc.leaf, lc.branch, 0, m, nil)
 			for i := 0; i < 800; i++ {
 				var k, v string
 				switch i % 4 {
@@ -42,7 +42,7 @@ func TestLeafDecodePathsAgree(t *testing.T) {
 				}
 			}
 			m.commitAll()
-			rd := NewWriter(cfg, lc.leaf, lc.branch, tr.Root(), m)
+			rd := NewWriter(cfg, lc.leaf, lc.branch, tr.Root(), m, nil)
 			leaves := 0
 			bothExtents := 0
 			var walkErr error

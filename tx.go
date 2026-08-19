@@ -184,7 +184,7 @@ func (tx *Tx) reset(db *DB, r tree.PageReader, w tree.PageWriter, regRoot node.P
 	regLeaf, regBranch := tree.RegistryLayouts()
 	cfg := tree.RegistryConfig(db.p.PageSize(), db.p.Checksums())
 	if w != nil {
-		tx.reg.ResetWriter(cfg, regLeaf, regBranch, regRoot, w)
+		tx.reg.ResetWriter(cfg, regLeaf, regBranch, regRoot, w, &db.regPages)
 	} else {
 		tx.reg.ResetReader(cfg, regLeaf, regBranch, regRoot, r)
 	}
@@ -391,7 +391,7 @@ func (tx *Tx) Tree(name string) (*Tree, error) {
 	}
 	t := tx.allocTree()
 	if tx.w != nil {
-		t.ResetWriter(ent.cfg, ent.leaf, ent.branch, ent.rec.Root, tx.w)
+		t.ResetWriter(ent.cfg, ent.leaf, ent.branch, ent.rec.Root, tx.w, tx.db.treePageCounter(name))
 	} else {
 		t.ResetReader(ent.cfg, ent.leaf, ent.branch, ent.rec.Root, tx.r)
 	}
@@ -464,7 +464,7 @@ func (tx *Tx) CreateTree(name string, cfg TreeConfig) (*Tree, error) {
 		return nil, err
 	}
 	t := tx.allocTree()
-	t.ResetWriter(nc, l, b, 0, tx.w)
+	t.ResetWriter(nc, l, b, 0, tx.w, tx.db.treePageCounter(name))
 	h := tx.allocHandle()
 	*h = Tree{tx: tx, name: name, rec: rec, t: t}
 	tx.open[name] = h
@@ -644,7 +644,7 @@ func (tx *Tx) restore(s txSnap) {
 			panic(fmt.Sprintf("pando: rollback cannot rebuild %q: %v", name, err))
 		}
 		t := tx.allocTree()
-		t.ResetWriter(tx.nodeConfig(rec), l, b, s.roots[i], tx.w)
+		t.ResetWriter(tx.nodeConfig(rec), l, b, s.roots[i], tx.w, tx.db.treePageCounter(name))
 		t.SetRoot(s.roots[i], s.dirty[i])
 		h := tx.allocHandle()
 		*h = Tree{tx: tx, name: name, rec: rec, t: t}
