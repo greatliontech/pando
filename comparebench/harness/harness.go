@@ -269,15 +269,16 @@ func ReadHorizons(g *trace.Gen, pastFrac, chgFrac float64) Horizons {
 }
 
 // ScanLine renders one collapse-scan result line — one format for
-// both arms; entries is the ACTUAL visible-key count (a past
-// read_ts legitimately returns fewer than scans x span).
-func ScanLine(label string, scans, span, entries int, lat *Latencies, dur time.Duration) string {
+// both arms; class names the scan class;
+// entries is the ACTUAL visible-key count (a past read_ts
+// legitimately returns fewer than scans x span).
+func ScanLine(class, label string, scans, span, entries int, lat *Latencies, dur time.Duration) string {
 	rate := "n/a"
 	if dur > 0 && entries > 0 {
 		rate = fmt.Sprintf("%.0f", float64(entries)/dur.Seconds())
 	}
-	return fmt.Sprintf("logical-scan (%s): %d scans x %d keys -> %d visible entries, p50=%s p99=%s, %s logical-keys/s",
-		label, scans, span, entries, lat.PercentileStr(0.50), lat.PercentileStr(0.99), rate)
+	return fmt.Sprintf("%s (%s): %d scans x %d keys -> %d visible entries, p50=%s p99=%s, %s logical-keys/s",
+		class, label, scans, span, entries, lat.PercentileStr(0.50), lat.PercentileStr(0.99), rate)
 }
 
 // PointLine renders one point-read result line with PER-OUTCOME

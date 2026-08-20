@@ -325,8 +325,11 @@ func main() {
 			sizeBeforeRead = fst.Size()
 		}
 		hz := harness.ReadHorizons(gen, *pastFrac, *chgHorizonFrac)
+		scanDoc := func(r int) uint32 {
+			return uint32(r) * 2654435761 % uint32(tcfg.LogicalKeys)
+		}
 		scanProbe := func(r int) []byte {
-			return fmt.Appendf(nil, "%08x", uint32(r)*2654435761%uint32(tcfg.LogicalKeys))
+			return fmt.Appendf(nil, "%08x", scanDoc(r))
 		}
 		pointProbe := func(r int) []byte {
 			return fmt.Appendf(nil, "%08x", uint32(r)*2246822519%uint32(tcfg.LogicalKeys))
@@ -339,10 +342,10 @@ func main() {
 		// logical at read_ts (the funnel's clamp — a no-op at
 		// read_ts=now). WARM posture: the write run just touched
 		// this data; resident-read numbers, equally warm both arms.
-		scanWalk := func(readTs uint64, visit func(k, v []byte)) func(c *pando.Cursor, probe []byte) (int, error) {
+		scanWalk := func(ks trace.Keyspace, readTs uint64, visit func(k, v []byte)) func(c *pando.Cursor, probe []byte) (int, error) {
 			return func(c *pando.Cursor, probe []byte) (int, error) {
 				n := 0
-				ok := c.SeekGE(trace.PandoKey(nil, trace.Op{KS: trace.KSData, Logical: probe, TS: readTs}))
+				ok := c.SeekGE(trace.PandoKey(nil, trace.Op{KS: ks, Logical: probe, TS: readTs}))
 				for ok && n < *scanSpan {
 					k := c.Key()
 					logical, ts := trace.PandoDecodeVersioned(k)
@@ -350,7 +353,7 @@ func main() {
 						// Newer than the read horizon: clamp to this
 						// logical's first visible version (strictly
 						// forward: invert(ts) < invert(readTs)).
-						ok = c.SeekGE(trace.PandoKey(nil, trace.Op{KS: trace.KSData, Logical: append([]byte(nil), logical...), TS: readTs}))
+						ok = c.SeekGE(trace.PandoKey(nil, trace.Op{KS: ks, Logical: append([]byte(nil), logical...), TS: readTs}))
 						continue
 					}
 					v, err := c.Value()
@@ -366,16 +369,17 @@ func main() {
 				return n, c.Err()
 			}
 		}
-		runScan := func(label string, readTs uint64) int {
+		runScan := func(class string, ks trace.Keyspace, probeAt func(int) []byte, label string, readTs uint64) int {
 			lat := &harness.Latencies{}
 			entries := 0
-			walk := scanWalk(readTs, nil)
+			walk := scanWalk(ks, readTs, nil)
+			tree := trace.PandoTree(ks)
 			s0 := time.Now()
 			for r := 0; r < *scanCount; r++ {
-				probe := scanProbe(r)
+				probe := probeAt(r)
 				t0 := time.Now()
 				must(db.View(func(tx *pando.Tx) error {
-					tr, err := tx.Tree("data")
+					tr, err := tx.Tree(tree)
 					if err != nil {
 						return err
 					}
@@ -385,11 +389,20 @@ func main() {
 				}))
 				lat.Add(time.Since(t0))
 			}
-			readLines = append(readLines, harness.ScanLine(label, *scanCount, *scanSpan, entries, lat, time.Since(s0)))
+			readLines = append(readLines, harness.ScanLine(class, label, *scanCount, *scanSpan, entries, lat, time.Since(s0)))
 			return entries
 		}
-		scanEntries := runScan("read_ts=now", hz.Now)
-		scanPastEntries := runScan(fmt.Sprintf("read_ts=past %.0f%%", *pastFrac*100), hz.Past)
+		pastLabel := fmt.Sprintf("read_ts=past %.0f%%", *pastFrac*100)
+		scanEntries := runScan("logical-scan", trace.KSData, scanProbe, "read_ts=now", hz.Now)
+		scanPastEntries := runScan("logical-scan", trace.KSData, scanProbe, pastLabel, hz.Past)
+		// The index-read class (charter M3): collapse scans over the
+		// INDEX tree — the read path index buffering taxes. Probes
+		// derive term hashes the same way the trace writes them.
+		idxProbe := func(r int) []byte {
+			return trace.IndexLogical(scanDoc(r), 0)
+		}
+		idxEntries := runScan("index-scan", trace.KSIndex, idxProbe, "read_ts=now", hz.Now)
+		idxPastEntries := runScan("index-scan", trace.KSIndex, idxProbe, pastLabel, hz.Past)
 
 		// Point reads at read_ts (mvcc.md §Snapshot reads): a
 		// per-read View + tree lookup + cursor + seek-key build —
@@ -481,19 +494,21 @@ func main() {
 		// walk the same probes over an unchanged store, so a mismatch
 		// is a walk fault, not noise.
 		scanFP, scanPastFP := harness.NewFingerprint(), harness.NewFingerprint()
+		idxFP, idxPastFP := harness.NewFingerprint(), harness.NewFingerprint()
 		pointFP, pointPastFP := harness.NewFingerprint(), harness.NewFingerprint()
 		chgFP := harness.NewFingerprint()
-		scanN, scanPastN, pointN, pointPastN, chgVN := 0, 0, 0, 0, 0
-		verifyScan := func(readTs uint64, fp *harness.Fingerprint, n *int) {
-			walk := scanWalk(readTs, func(k, v []byte) {
+		scanN, scanPastN, idxN, idxPastN, pointN, pointPastN, chgVN := 0, 0, 0, 0, 0, 0, 0
+		verifyScan := func(ks trace.Keyspace, probeAt func(int) []byte, readTs uint64, fp *harness.Fingerprint, n *int) {
+			walk := scanWalk(ks, readTs, func(k, v []byte) {
 				kl, _ := trace.PandoDecodeVersioned(k)
 				fp.AddRecord(kl, v)
 				*n++
 			})
+			tree := trace.PandoTree(ks)
 			for r := 0; r < *scanCount; r++ {
-				probe := scanProbe(r)
+				probe := probeAt(r)
 				must(db.View(func(tx *pando.Tx) error {
-					tr, err := tx.Tree("data")
+					tr, err := tx.Tree(tree)
 					if err != nil {
 						return err
 					}
@@ -502,10 +517,13 @@ func main() {
 				}))
 			}
 		}
-		verifyScan(hz.Now, scanFP, &scanN)
-		verifyScan(hz.Past, scanPastFP, &scanPastN)
-		if scanN != scanEntries || scanPastN != scanPastEntries {
-			panic(fmt.Sprintf("read verification mismatch: scan %d!=%d or scan-past %d!=%d", scanN, scanEntries, scanPastN, scanPastEntries))
+		verifyScan(trace.KSData, scanProbe, hz.Now, scanFP, &scanN)
+		verifyScan(trace.KSData, scanProbe, hz.Past, scanPastFP, &scanPastN)
+		verifyScan(trace.KSIndex, idxProbe, hz.Now, idxFP, &idxN)
+		verifyScan(trace.KSIndex, idxProbe, hz.Past, idxPastFP, &idxPastN)
+		if scanN != scanEntries || scanPastN != scanPastEntries || idxN != idxEntries || idxPastN != idxPastEntries {
+			panic(fmt.Sprintf("read verification mismatch: scan %d!=%d scan-past %d!=%d idx %d!=%d idx-past %d!=%d",
+				scanN, scanEntries, scanPastN, scanPastEntries, idxN, idxEntries, idxPastN, idxPastEntries))
 		}
 		// A miss folds as (probe, 1-byte marker): doc values are
 		// >= DocMin bytes, so the marker cannot collide with a real
@@ -564,6 +582,8 @@ func main() {
 		readLines = append(readLines, harness.FingerprintLine(
 			harness.FPCol{Label: "scan", FP: scanFP, Records: scanN},
 			harness.FPCol{Label: "scan-past", FP: scanPastFP, Records: scanPastN},
+			harness.FPCol{Label: "idx-scan", FP: idxFP, Records: idxN},
+			harness.FPCol{Label: "idx-scan-past", FP: idxPastFP, Records: idxPastN},
 			harness.FPCol{Label: "point", FP: pointFP, Records: pointN},
 			harness.FPCol{Label: "point-past", FP: pointPastFP, Records: pointPastN},
 			chgCol,

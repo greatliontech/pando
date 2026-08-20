@@ -147,7 +147,15 @@ warm store after the write phase:
   Pebble: SeekPrefixGE (prefix bloom, K5). pando: tree seek.
 - Version-collapse scans at read_ts over logical spans: one version
   per logical key, skip the version run (K4 — Pebble NextPrefix;
-  pando cursor seek-skip). Span sizes {50, 500}.
+  pando cursor seek-skip). Span sizes {50, 500}. Two scan classes:
+  logical-scan over the doc keyspace and index-scan over the index
+  keyspace (probes derive term hashes through the trace's own
+  IndexLogical — one home, so probes cannot drift from the corpus).
+  The index class prices index-tree buffering's read tax — a
+  pando-vs-pando question (cross-arm index columns are dominated by
+  the 24B values); note its keyspace coverage per probe count
+  differs from the doc class's. Point reads remain doc-keyspace
+  only.
 - changed-since-T over chg/ (K3: byte order = time order, no engine
   help).
 
@@ -185,11 +193,6 @@ validity.
   a txn's intents in one batch (an N-delete + N-version burst); the
   current model resolves per-write, spread over batches — txn-writes
   amortizes the record only.
-- Index-read classes in Measurement 3: the workload model names
-  "index walks" but the read phase scans only doc logicals — the
-  read tax of index-tree buffering (the attribution-guided epsilon
-  scoping experiment's winning config) is unmeasured until an
-  index-scan class exists.
 - PR1 read-side pruning: the HLC block-property FILTER on past-ts
   reads — unwired in protodb production today, so both arms honestly
   omit it; wiring it would measure Pebble's time-travel pruning

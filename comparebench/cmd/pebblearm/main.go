@@ -299,9 +299,11 @@ func main() {
 	if *readPhase {
 		sizeBeforeRead = diskUsage()
 		hz := harness.ReadHorizons(gen, *pastFrac, *chgHorizonFrac)
-		docBound := trace.PebblePrefixEnd(trace.KSData)
+		scanDoc := func(r int) uint32 {
+			return uint32(r) * 2654435761 % uint32(tcfg.LogicalKeys)
+		}
 		scanProbe := func(r int) []byte {
-			return fmt.Appendf(nil, "%08x", uint32(r)*2654435761%uint32(tcfg.LogicalKeys))
+			return fmt.Appendf(nil, "%08x", scanDoc(r))
 		}
 		pointProbe := func(r int) []byte {
 			return fmt.Appendf(nil, "%08x", uint32(r)*2246822519%uint32(tcfg.LogicalKeys))
@@ -312,9 +314,10 @@ func main() {
 		// read_ts's 13-byte Split-suffix. The arm's store holds no
 		// range keys, so this is fidelity of cost shape, not
 		// function.
-		scanOpts := func(readTs uint64) *pebble.IterOptions {
+		scanOpts := func(ks trace.Keyspace, readTs uint64) *pebble.IterOptions {
 			return &pebble.IterOptions{
-				UpperBound:      docBound,
+				LowerBound:      []byte(trace.PebblePrefix(ks)),
+				UpperBound:      trace.PebblePrefixEnd(ks),
 				KeyTypes:        pebble.IterKeyTypePointsAndRanges,
 				RangeKeyMasking: pebble.RangeKeyMasking{Suffix: trace.PebbleRangeSuffix(readTs)},
 			}
@@ -326,16 +329,16 @@ func main() {
 		// key's newest version; when that version is newer than
 		// read_ts, re-seek within its logical at read_ts (the
 		// funnel's clamp — a no-op at read_ts=now).
-		scanWalk := func(readTs uint64, it *pebble.Iterator, probe []byte, visit func(k, v []byte)) int {
+		scanWalk := func(ks trace.Keyspace, readTs uint64, it *pebble.Iterator, probe []byte, visit func(k, v []byte)) int {
 			n := 0
-			ok := it.SeekGE(trace.PebbleVersionedSeek(nil, trace.KSData, probe, readTs))
+			ok := it.SeekGE(trace.PebbleVersionedSeek(nil, ks, probe, readTs))
 			for ok && n < *scanSpan {
 				k := it.Key()
-				logical, ts := trace.PebbleDecodeVersioned(trace.KSData, k)
+				logical, ts := trace.PebbleDecodeVersioned(ks, k)
 				if ts > readTs {
 					// Newer than the read horizon: clamp (strictly
 					// forward — newer versions sort before older).
-					ok = it.SeekGE(trace.PebbleVersionedSeek(nil, trace.KSData, append([]byte(nil), logical...), readTs))
+					ok = it.SeekGE(trace.PebbleVersionedSeek(nil, ks, append([]byte(nil), logical...), readTs))
 					continue
 				}
 				if visit != nil {
@@ -348,24 +351,33 @@ func main() {
 			}
 			return n
 		}
-		runScan := func(label string, readTs uint64) int {
+		runScan := func(class string, ks trace.Keyspace, probeAt func(int) []byte, label string, readTs uint64) int {
 			lat := &harness.Latencies{}
 			entries := 0
 			s0 := time.Now()
 			for r := 0; r < *scanCount; r++ {
-				probe := scanProbe(r)
+				probe := probeAt(r)
 				t0 := time.Now()
-				it, err := db.NewIter(scanOpts(readTs))
+				it, err := db.NewIter(scanOpts(ks, readTs))
 				must(err)
-				entries += scanWalk(readTs, it, probe, nil)
+				entries += scanWalk(ks, readTs, it, probe, nil)
 				must(it.Close())
 				lat.Add(time.Since(t0))
 			}
-			readLines = append(readLines, harness.ScanLine(label, *scanCount, *scanSpan, entries, lat, time.Since(s0)))
+			readLines = append(readLines, harness.ScanLine(class, label, *scanCount, *scanSpan, entries, lat, time.Since(s0)))
 			return entries
 		}
-		scanEntries := runScan("read_ts=now", hz.Now)
-		scanPastEntries := runScan(fmt.Sprintf("read_ts=past %.0f%%", *pastFrac*100), hz.Past)
+		pastLabel := fmt.Sprintf("read_ts=past %.0f%%", *pastFrac*100)
+		scanEntries := runScan("logical-scan", trace.KSData, scanProbe, "read_ts=now", hz.Now)
+		scanPastEntries := runScan("logical-scan", trace.KSData, scanProbe, pastLabel, hz.Past)
+		// The index-read class (charter M3): collapse scans over the
+		// idx/ keyspace — probes derive term hashes the same way the
+		// trace writes them.
+		idxProbe := func(r int) []byte {
+			return trace.IndexLogical(scanDoc(r), 0)
+		}
+		idxEntries := runScan("index-scan", trace.KSIndex, idxProbe, "read_ts=now", hz.Now)
+		idxPastEntries := runScan("index-scan", trace.KSIndex, idxProbe, pastLabel, hz.Past)
 
 		// Point reads at read_ts, protodb's production Get shape
 		// (pebblekv mvccReader.Get): PER CALL, open an iterator with
@@ -446,26 +458,30 @@ func main() {
 		// count must equal its timed pass's count — same probes,
 		// unchanged store; a mismatch is a walk fault, not noise.
 		scanFP, scanPastFP := harness.NewFingerprint(), harness.NewFingerprint()
+		idxFP, idxPastFP := harness.NewFingerprint(), harness.NewFingerprint()
 		pointFP, pointPastFP := harness.NewFingerprint(), harness.NewFingerprint()
 		chgFP := harness.NewFingerprint()
-		scanN, scanPastN, pointN, pointPastN, chgVN := 0, 0, 0, 0, 0
-		verifyScan := func(readTs uint64, fp *harness.Fingerprint, n *int) {
+		scanN, scanPastN, idxN, idxPastN, pointN, pointPastN, chgVN := 0, 0, 0, 0, 0, 0, 0
+		verifyScan := func(ks trace.Keyspace, probeAt func(int) []byte, readTs uint64, fp *harness.Fingerprint, n *int) {
 			for r := 0; r < *scanCount; r++ {
-				probe := scanProbe(r)
-				it, err := db.NewIter(scanOpts(readTs))
+				probe := probeAt(r)
+				it, err := db.NewIter(scanOpts(ks, readTs))
 				must(err)
-				scanWalk(readTs, it, probe, func(k, v []byte) {
-					kl, _ := trace.PebbleDecodeVersioned(trace.KSData, k)
+				scanWalk(ks, readTs, it, probe, func(k, v []byte) {
+					kl, _ := trace.PebbleDecodeVersioned(ks, k)
 					fp.AddRecord(kl, v)
 					*n++
 				})
 				must(it.Close())
 			}
 		}
-		verifyScan(hz.Now, scanFP, &scanN)
-		verifyScan(hz.Past, scanPastFP, &scanPastN)
-		if scanN != scanEntries || scanPastN != scanPastEntries {
-			panic(fmt.Sprintf("read verification mismatch: scan %d!=%d or scan-past %d!=%d", scanN, scanEntries, scanPastN, scanPastEntries))
+		verifyScan(trace.KSData, scanProbe, hz.Now, scanFP, &scanN)
+		verifyScan(trace.KSData, scanProbe, hz.Past, scanPastFP, &scanPastN)
+		verifyScan(trace.KSIndex, idxProbe, hz.Now, idxFP, &idxN)
+		verifyScan(trace.KSIndex, idxProbe, hz.Past, idxPastFP, &idxPastN)
+		if scanN != scanEntries || scanPastN != scanPastEntries || idxN != idxEntries || idxPastN != idxPastEntries {
+			panic(fmt.Sprintf("read verification mismatch: scan %d!=%d scan-past %d!=%d idx %d!=%d idx-past %d!=%d",
+				scanN, scanEntries, scanPastN, scanPastEntries, idxN, idxEntries, idxPastN, idxPastEntries))
 		}
 		// A miss folds as (probe, 1-byte marker): doc values are
 		// >= DocMin bytes, so the marker cannot collide with a real
@@ -504,6 +520,8 @@ func main() {
 		readLines = append(readLines, harness.FingerprintLine(
 			harness.FPCol{Label: "scan", FP: scanFP, Records: scanN},
 			harness.FPCol{Label: "scan-past", FP: scanPastFP, Records: scanPastN},
+			harness.FPCol{Label: "idx-scan", FP: idxFP, Records: idxN},
+			harness.FPCol{Label: "idx-scan-past", FP: idxPastFP, Records: idxPastN},
 			harness.FPCol{Label: "point", FP: pointFP, Records: pointN},
 			harness.FPCol{Label: "point-past", FP: pointPastFP, Records: pointPastN},
 			chgCol,

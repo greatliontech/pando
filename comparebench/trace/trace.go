@@ -251,15 +251,9 @@ func (g *Gen) Next() Batch {
 			ops = append(ops, Op{KS: KSChg, Logical: append([]byte(nil), ck[:]...), Val: cv})
 		}
 		for x := 0; x < g.cfg.IndexPerDoc; x++ {
-			// Scatter by term-hash: index locality must not mirror
-			// document locality. (logical, x) hash jointly — a `+x`
-			// folded before a >>24 loses x almost always, and with one
-			// commit TS per batch the entries would collapse to one
-			// key: phantom logical bytes, half the index keyspace.
-			h := (uint64(logical)*0x9E3779B97F4A7C15 ^ (uint64(x)+1)*0xBF58476D1CE4E5B9) >> 24
 			iv := make([]byte, g.cfg.IndexVal)
 			binary.LittleEndian.PutUint64(iv, g.rng.Uint64())
-			ops = append(ops, Op{KS: KSIndex, Logical: fmt.Appendf(nil, "%010x", h), TS: ts, Val: iv})
+			ops = append(ops, Op{KS: KSIndex, Logical: IndexLogical(logical, x), TS: ts, Val: iv})
 		}
 	}
 
@@ -347,6 +341,21 @@ func (g *Gen) Next() Batch {
 	la := fmt.Appendf(nil, "%016x", g.Batches)
 	ops = append(ops, Op{KS: KSMeta, Logical: []byte("lastApplied"), Val: la})
 	return Batch{Ops: ops}
+}
+
+// IndexLogical derives the index keyspace's class-local logical key
+// for a document's x-th index entry — THE single home of the
+// derivation: the generator writes through it and the arms' read
+// probes call it, so the two cannot drift (a drifted probe would be
+// common-mode across arms and invisible to the cross-arm
+// fingerprints, which compare arms, not probes-to-corpus). Scatter
+// by joint (logical, x) hash: index locality must not mirror
+// document locality, and a `+x` folded before the >>24 would lose x
+// almost always (with one commit TS per batch the entries would
+// collapse to one key).
+func IndexLogical(logical uint32, x int) []byte {
+	h := (uint64(logical)*0x9E3779B97F4A7C15 ^ (uint64(x)+1)*0xBF58476D1CE4E5B9) >> 24
+	return fmt.Appendf(nil, "%010x", h)
 }
 
 // HLC is the generator's current clock value.
