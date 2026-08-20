@@ -1,6 +1,6 @@
 # Maintenance attainability signals should collapse to one predicate
 
-Lands: user decision.
+Lands: 16i.
 
 The maintenance scheduler now approximates "is my objective
 attainable / was progress made" three separate ways:

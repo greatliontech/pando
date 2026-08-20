@@ -1,6 +1,6 @@
 # Complete the typed-scan collapse: Reach and the child walk
 
-Lands: 16g2.
+Lands: 16h.
 
 The relocation walk's ref enumeration moved to the node tier's
 header-only typed scan (ExtentRefs/SepExtentRefs); two enumeration
@@ -18,9 +18,8 @@ paths still pay full DecodeAll per node:
 
 Both collapse the same way as the landed half: a visit-offset walk
 per layout, remap/read/enumerate as consumers, refs-vs-decode
-differentials as the divergence guard. 16g2's circuit-walk redesign
-rebuilds `reloWalk.node`'s traversal anyway — the kid fast path
-belongs in that change; Reach converts mechanically once the Branch
-accessor exists. Completing the collapse also lets `nodeRefs` shrink
+differentials as the divergence guard. (16g2 rebuilt the walk's
+orchestration but not its kid enumeration — redeferred to the
+profile-driven follow-up chunk.) Completing the collapse also lets `nodeRefs` shrink
 to (or vanish into) a child enumerator, restoring visit.go's
 one-enumeration claim without the carve-out its preamble now states.

@@ -28,13 +28,13 @@ be pulled in; a bare number names a chunk of the active plan
   never absorb because demand's contiguity path (pull-until-fit)
   resets the FIFO queue on every miss, so large reclaimed runs never
   age to the cursor; the direction is a size-aware index over
-  reclaimable space, its own spec-level allocator design. *Lands:
-  user decision.*
+  reclaimable space, its own spec-level allocator design.
+  *Lands: 16f.*
 - **[typed-scan-completion](typed-scan-completion.md)** — Reach and
   the relocation walk's child enumeration still pay full DecodeAll
   per node; the same visit-offset collapse the ref scan landed
   finishes them and restores visit.go's one-enumeration claim.
-  *Lands: 16g2.*
+  *Lands: 16h.*
 - **[oversized-run-relocation](oversized-run-relocation.md)** — an
   extent run longer than the maintenance budget is refused by every
   relocation step forever (a tail holding one never releases; a

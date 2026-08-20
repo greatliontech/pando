@@ -90,9 +90,17 @@ Derived from docs/specs/overview.md and docs/specs/file-format.md.
       pull-until-fit's whole-backlog chase), implement; target: the
       pin residual absorbs, the per-miss queue reset goes, steady
       frontier bleed shrinks.
-- [ ] 16h. Index-amp follow-up iff the post-16g/16f profile still
-      shows it above the noise (~95x local amp after index-only
-      buffering; interacts with 16f).
+- [ ] 16h. Profile-driven follow-up iff the post-16f profile ranks
+      them above the noise: index amp (~95x local after index-only
+      buffering; interacts with 16f) and the typed-scan completion
+      (docs/issues/typed-scan-completion.md).
+- [ ] 16i. Maintenance objective predicate per
+      docs/issues/maintenance-objective-predicate.md: one
+      attainability surface and cadence over the maintenance
+      objectives — auto-cadence with acceleration against observed
+      stranded lumps, the defaults gap, and oversized-run budget
+      escalation (docs/issues/oversized-run-relocation.md). Before
+      16d: scheduling changes invalidate collections.
 - [ ] 16d. Final collection on the settled engine (one spend, after
       every optimization that would invalidate it) + results corpus
       rewrite (README, JOINT.md).

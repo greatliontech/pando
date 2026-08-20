@@ -1,6 +1,6 @@
 # Absorption needs a size-aware path to large reclaimed runs
 
-Lands: user decision.
+Lands: 16f.
 
 The defrag step (REQ-maint-defrag) creates contiguous runs out of a
 pin episode's stranded residual, and demand may consume them like

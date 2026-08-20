@@ -1,9 +1,7 @@
 # Extent runs longer than the maintenance budget never relocate
 
-Lands: when the maintenance objective-predicate design
-(docs/issues/maintenance-objective-predicate.md) lands — budget
-escalation for oversized runs is scheduling policy and belongs in
-that design.
+Lands: 16i (the objective-predicate chunk — budget escalation for
+oversized runs is scheduling policy and belongs in that design).
 
 The relocation walk's spend gate refuses any placement of n pages
 when `moved + n > budget`; with nothing yet moved that is
