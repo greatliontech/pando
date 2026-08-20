@@ -18,9 +18,11 @@ swap), the flush-policy surface (per-tree fence/sidecar/drain knobs
 persisted in the registry record), the maintenance loop (leak
 sweep, scrub, incremental compaction with frontier release), and the
 snapshot surface (striped pin counters, the public long-lived
-Snapshot with drain-gated close, open-snapshot stats) are live. What
-remains, in plan order: the composed-engine pass, the Pebble
-comparison, plan close-out.
+Snapshot with drain-gated close, open-snapshot stats), the
+composed-engine pass, and the Pebble comparison measurements
+(per-arm production fidelity, per-tree write attribution, the
+results corpus + JOINT.md) are live. What remains, in plan order:
+pin-aware reclamation, the swap decision, plan close-out.
 
 ## Repo map
 

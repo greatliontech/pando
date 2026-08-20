@@ -51,6 +51,13 @@ Derived from docs/specs/overview.md and docs/specs/file-format.md.
       Carries the madvise/prefetch measurement, the engine-native
       health signal, and flush-policy defaults.
 - [ ] 15. Pebble comparison per docs/issues/pebble-comparison.md; swap
-      decision reasoned from the numbers.
-- [ ] 16. Close-out gate: disposition every open item, retarget
+      decision reasoned from the numbers (measurements complete; the
+      decision clause follows chunk 16 by user ordering).
+- [ ] 16. Pin-aware reclamation: the r1-m2 pin numbers' design
+      response (during-pin retention at ~13x trend — every COW'd
+      page held while a snapshot lives; target: bounded pin cost
+      with post-release convergence to trend). Spec-first through
+      docs/specs/reclamation.md; benchmark slot = the r1-m2 pin
+      schedule re-run against the r1-m2 baseline.
+- [ ] 17. Close-out gate: disposition every open item, retarget
       `Lands:` lines, delete this plan.

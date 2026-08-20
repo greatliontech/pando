@@ -214,6 +214,15 @@ runs' logical= columns are not comparable with the new ones.
 
 ## The eventual swap acceptance
 
+Ordering (user decision, 2026-08-20): the acceptance call is
+deferred until pin-aware reclamation (the active plan's chunk 16)
+lands — the decision then reads final numbers including the pin
+axis's design response. The index-buffering dial stays a documented
+per-tree choice with both sides priced (write -10.6% amp / -24%
+batch p50 vs 3.5x index-scan tax at now); its default is settled by
+protodb's real workload mix when recorded traces exist.
+
+
 pando adapter passes protodb's kv conformance + full bench suite at
 the seam vs the frozen Pebble baseline + DST green, judged against
 acceptance criteria settled once the numbers exist (regression
