@@ -660,23 +660,23 @@ func TestSweepQuarantineCycle(t *testing.T) {
 	}
 }
 
-// TestCompactSkipReportsUnfinished: the adaptive cadence's skipped
-// steps verified nothing and must not claim completion — Done stays
+// TestCompactSkipReportsUnfinished: the loop cadence's skipped
+// ticks verified nothing and must not claim completion — Done stays
 // false on a skip, and the cadence's next full pass renders the real
 // verdict. The skip's very occurrence also pins the release-feasibility
 // probe: a probe answering "free" on a churn-pinned tail would never
-// let the cadence engage.
+// let the cadence engage. Cadence is loop-private (compactStep with
+// cadenced=true); the public CompactStep never declines.
 func TestCompactSkipReportsUnfinished(t *testing.T) {
 	db, _ := openTemp(t, Options{})
 	defer db.Close()
 	seedMaint(t, db, 1, 400)
 	// Drive to convergence. The first skip proves the engine judged
-	// itself idle (the idle flag is set only by a full pass that found
-	// nothing to move and nothing released).
+	// itself idle (a full pass that produced no frontier release).
 	sawSkip := false
 	for i := 0; i < 400 && !sawSkip; i++ {
 		before := db.stats.maintSkips.Load()
-		rep, err := db.CompactStep(64)
+		rep, err := db.compactStep(64, true)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -701,7 +701,7 @@ func TestCompactSkipReportsUnfinished(t *testing.T) {
 	sawFull := false
 	for i := 0; i < maintFullPassEvery+1; i++ {
 		before := db.stats.maintSkips.Load()
-		rep, err := db.CompactStep(64)
+		rep, err := db.compactStep(64, true)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -715,5 +715,172 @@ func TestCompactSkipReportsUnfinished(t *testing.T) {
 	}
 	if !sawFull {
 		t.Fatal("no full pass ran within the cadence interval")
+	}
+}
+
+// TestCompactIdleWithoutRelease pins the loop cadence's objective:
+// a tick that relocates pages but produces no frontier release is
+// IDLE — the immediately following tick skips its candidate walk.
+// Motion-as-progress instead runs another full walk there: the
+// relocation treadmill (under steady churn the walk finds movable
+// pages every tick and relocates without bound, a budget-sized
+// commit injected per tick; the measured cost rides the 16b bench
+// files and commit message). The public CompactStep is unconditional
+// and takes no part in the cadence.
+func TestCompactIdleWithoutRelease(t *testing.T) {
+	db, _ := openTemp(t, Options{})
+	defer db.Close()
+	seedMaint(t, db, 2, 1200)
+	// Churn overwrites: retirements enter the log and reuse pools low
+	// space, so a relocation attempt has somewhere to move pages to,
+	// while both trees stay live (no droppable bulk, no releasable
+	// tail).
+	if err := db.Update(func(tx *Tx) error {
+		for _, name := range []string{"t0", "t1"} {
+			tr, err := tx.Tree(name)
+			if err != nil {
+				return err
+			}
+			for i := 0; i < 1200; i += 2 {
+				k := fmt.Sprintf("k/%06d", i)
+				if err := tr.Put([]byte(k), []byte("rewritten")); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// A tiny budget cannot clear the live tail, so the tick moves
+	// pages and releases nothing — the treadmill's one-step shape.
+	// The shape is deterministic (fixed seed, fixed geometry): its
+	// absence is a broken net, not an environment to tolerate.
+	// (Release checks use lifetime-counter deltas — CompactReport's
+	// Released is lifetime, not per-step.)
+	relBefore := db.Stats().ReleasedPages
+	rep, err := db.compactStep(8, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Moved == 0 {
+		t.Fatal("relocation found nothing to move — the treadmill shape this net guards was not constructed")
+	}
+	if db.Stats().ReleasedPages != relBefore {
+		t.Fatal("the step released — not the fruitless shape this net guards")
+	}
+	st := db.Stats()
+	skipsBefore := st.MaintSkips
+
+	// The discriminator is the IMMEDIATE next tick: objective-based
+	// idleness marks the moved-but-releaseless step idle, so this
+	// tick skips its candidate walk; motion-as-progress runs another
+	// full walk here — the treadmill's second revolution. This is
+	// loop tick 2 of a fresh DB (the public leg below consumes no
+	// tick number), safely inside the maintFullPassEvery window, so
+	// the bootstrap pass cannot mask the verdict.
+	if _, err := db.compactStep(8, true); err != nil {
+		t.Fatal(err)
+	}
+	st = db.Stats()
+	if st.MaintSkips != skipsBefore+1 {
+		t.Fatalf("the tick after a fruitless (moved=%d, released=0) step ran its walk: skips %d -> %d, want +1", rep.Moved, skipsBefore, st.MaintSkips)
+	}
+
+	// The PUBLIC primitive is unconditional (REQ-maint-compact's
+	// MUST): with the cadence idle and mid-window — exactly where a
+	// loop tick declines — an explicit CompactStep still runs its
+	// full pass.
+	skipsBeforePublic := st.MaintSkips
+	if _, err := db.CompactStep(8); err != nil {
+		t.Fatal(err)
+	}
+	if got := db.Stats().MaintSkips; got != skipsBeforePublic {
+		t.Fatalf("explicit CompactStep declined its walk while the loop cadence was idle: skips %d -> %d", skipsBeforePublic, got)
+	}
+
+	// The restoration direction (M-tier mutant target): a tick that
+	// DOES release must clear idle, so the next tick runs its walk
+	// again. Dropping most of one tree makes tail space droppable;
+	// drive private ticks until a release fires, then assert the
+	// very next tick is not skipped.
+	if err := db.Update(func(tx *Tx) error {
+		return tx.DropTree("t1")
+	}); err != nil {
+		t.Fatal(err)
+	}
+	released := false
+	relBase := db.Stats().ReleasedPages
+	for i := 0; i < 200 && !released; i++ {
+		if _, err := db.compactStep(256, true); err != nil {
+			t.Fatal(err)
+		}
+		released = db.Stats().ReleasedPages > relBase
+	}
+	if !released {
+		t.Fatal("drop-fed compaction never released — restoration leg not exercised")
+	}
+	st = db.Stats()
+	skipsAfterRelease := st.MaintSkips
+	if _, err := db.compactStep(256, true); err != nil {
+		t.Fatal(err)
+	}
+	st = db.Stats()
+	if st.MaintSkips != skipsAfterRelease {
+		t.Fatal("the tick after a releasing step skipped its walk — release did not restore full cadence")
+	}
+}
+
+// TestCadenceWindowUnshiftable pins the loop cadence's bootstrap
+// guarantee against explicit-caller interference: the every-N full
+// pass rides a loop-private tick counter, so an application
+// compacting on its own schedule (public CompactStep interleaved
+// 1:1 with loop ticks — the parity-pinning shape) cannot shift the
+// window into a phase where idle loop ticks decline forever.
+func TestCadenceWindowUnshiftable(t *testing.T) {
+	db, _ := openTemp(t, Options{})
+	defer db.Close()
+	seedMaint(t, db, 1, 400)
+	// Reach idle: a fruitless cadenced tick under steady state.
+	for i := 0; i < 2*maintFullPassEvery; i++ {
+		if _, err := db.compactStep(64, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !db.stats.maintIdle.Load() {
+		t.Fatal("cadence not idle after convergence — the net is broken, not the environment")
+	}
+	// The phase-forcing below assumes an even window: with 1:1
+	// alternation over a SHARED counter, ticks pin to one parity, and
+	// only an even modulus makes the odd parity starve. An odd window
+	// would let the shared-counter mutant cycle through residues and
+	// survive — the net would guard nothing.
+	if maintFullPassEvery%2 != 0 {
+		t.Fatal("phase-forcing assumes an even maintFullPassEvery — rework the alignment")
+	}
+	// Force the unlucky phase: with a shared counter and 1:1
+	// alternation, ticks pin to one parity of the step numbers; odd
+	// parity never satisfies %maintFullPassEvery (even modulus). An
+	// extra public call aligns the phase so a shared-counter cadence
+	// would decline every tick — under the private tick counter the
+	// alignment is inert.
+	if db.stats.maintSteps.Load()%2 == 0 {
+		if _, err := db.CompactStep(64); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Interleave: public call, then loop tick, for a full window.
+	skipsBefore := db.Stats().MaintSkips
+	for i := 0; i < maintFullPassEvery; i++ {
+		if _, err := db.CompactStep(64); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.compactStep(64, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if skips := db.Stats().MaintSkips - skipsBefore; skips >= maintFullPassEvery {
+		t.Fatalf("every loop tick in a full window declined (%d skips) — the bootstrap window was shifted by explicit calls", skips)
 	}
 }

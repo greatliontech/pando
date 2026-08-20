@@ -266,9 +266,11 @@ type CompactReport struct {
 	Released uint64 // pages released by frontier lowering, lifetime
 }
 
-// maintFullPassEvery is the adaptive cadence of CompactStep: after an
-// idle step, the full candidate-hunting pass (and the whole-log drain
-// bootstrapping segment migration) runs only every this-many steps.
+// maintFullPassEvery is the loop cadence's bootstrap window: after an
+// idle tick, the full candidate-hunting pass (and the whole-log drain
+// bootstrapping segment migration) runs only every this-many loop
+// ticks. The window rides a loop-private tick counter — explicit
+// CompactStep calls are unconditional and must not shift it.
 // Numerically equal to the pager's segment reserve by coincidence —
 // the two are unrelated knobs.
 const maintFullPassEvery = 8
@@ -278,28 +280,45 @@ const maintFullPassEvery = 8
 // arms a release: a wholly free tail lowers the allocation frontier
 // and shrinks the file at the next slot-writing commit. Incremental —
 // repeated steps converge as the log cycles tail entries into reach.
+// Unconditional: every call runs its full pass (REQ-maint-compact);
+// the background loop's cadence policy lives in its private tick,
+// never here.
 func (db *DB) CompactStep(budget int) (CompactReport, error) {
+	return db.compactStep(budget, false)
+}
+
+// compactStep is CompactStep's body. cadenced (the background loop's
+// private mode) permits declining the candidate walk while idle: a
+// prior step that produced no frontier release marks the cadence
+// idle — motion alone is not progress; under steady churn with low
+// free space available a walk can relocate its full budget forever
+// while fresh growth re-populates the tail, injecting a budget-sized
+// commit per tick without bound — and idle ticks then skip the walk
+// (and the commit) until a release or the tail-free probe restores
+// full speed, with a full pass every maintFullPassEvery ticks as the
+// bootstrap.
+func (db *DB) compactStep(budget int, cadenced bool) (CompactReport, error) {
 	var rep CompactReport
 	if budget <= 0 {
 		return rep, fmt.Errorf("pando: compaction budget %d", budget)
 	}
 	relBefore := db.p.ReleasedPages()
 	err := db.Update(func(tx *Tx) error {
-		// Adaptive cadence: after an idle step (nothing moved,
-		// nothing released), the full pass — a whole-tree decode walk
-		// hunting relocation candidates, ~ms on a warm tree — drops
-		// to the maintFullPassEvery cadence; a free tail (release
-		// ready) or fresh progress restores full speed immediately.
-		// Idle probing every step was the steady-churn cost: 62% of
-		// the step in leaf decode finding nothing. A skipped step
-		// verified nothing and must not claim completion: Done stays
-		// false (the next full pass renders the real verdict).
-		step := db.stats.maintSteps.Add(1)
+		// A skipped tick verified nothing and must not claim
+		// completion: Done stays false (the next full pass renders
+		// the real verdict).
+		db.stats.maintSteps.Add(1)
+		var window uint64
+		if cadenced {
+			window = db.stats.maintTicks.Add(1)
+		} else {
+			window = db.stats.maintCalls.Add(1)
+		}
 		tailFree := db.p.MaintTailFree()
 		if tailFree {
 			db.stats.maintTailFree.Add(1)
 		}
-		if db.stats.maintIdle.Load() && !tailFree && step%maintFullPassEvery != 0 {
+		if cadenced && db.stats.maintIdle.Load() && !tailFree && window%maintFullPassEvery != 0 {
 			db.stats.maintSkips.Add(1)
 			return nil
 		}
@@ -385,7 +404,14 @@ func (db *DB) CompactStep(budget int) (CompactReport, error) {
 		// cost. The tail-free probe catches the ready-to-release case
 		// exactly.
 		drained := false
-		if tailFree || step%maintFullPassEvery == 0 {
+		// The drain's %-cadence rides each population's own private
+		// counter: a cadenced bootstrap tick (the same window that
+		// forces its full pass) must also carry the drain, or the two
+		// windows desync and the loop's full passes never bootstrap
+		// the segment migration; explicit calls amortize over their
+		// own counter, un-shiftable by loop ticks — and vice versa —
+		// by construction.
+		if tailFree || window%maintFullPassEvery == 0 {
 			db.p.MaintDrainLog()
 			drained = true
 		}
@@ -417,7 +443,12 @@ func (db *DB) CompactStep(budget int) (CompactReport, error) {
 		// inside it, and storing earlier would record every releasing
 		// anchored step as idle. An errored step never records idle —
 		// the retry runs at full cadence.
-		db.stats.maintIdle.Store(rep.Moved == 0 && db.p.ReleasedPages() == relBefore)
+		//
+		// Idle is measured against the step's OBJECTIVE — a frontier
+		// release — never against motion (see compactStep's doc). A
+		// genuinely converging drain releases (or trips the tail-free
+		// probe) and keeps full cadence through those signals alone.
+		db.stats.maintIdle.Store(db.p.ReleasedPages() == relBefore)
 	}
 	db.stats.relocatedPages.Add(uint64(rep.Moved))
 	rep.Released = db.p.ReleasedPages()
@@ -465,7 +496,7 @@ func (db *DB) startMaintenance(opt MaintenanceOptions) {
 				_, _ = db.SweepLeaked()
 			}
 			if opt.CompactBudget > 0 {
-				_, _ = db.CompactStep(opt.CompactBudget)
+				_, _ = db.compactStep(opt.CompactBudget, true)
 			}
 			if opt.ScrubEvery > 0 && n%opt.ScrubEvery == 0 {
 				_, _ = db.Scrub()

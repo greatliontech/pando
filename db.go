@@ -99,7 +99,9 @@ type dbStats struct {
 	retiredPages                                             atomic.Uint64
 	sweptPages, scrubbedPages, scrubFaults, relocatedPages   atomic.Uint64
 	maintSteps                                               atomic.Uint64
-	maintIdle                                                atomic.Bool // last step made no progress
+	maintTicks                                               atomic.Uint64 // loop-private: cadenced ticks only, carries the loop's bootstrap window
+	maintCalls                                               atomic.Uint64 // explicit CompactStep calls only, carries their drain amortization window
+	maintIdle                                                atomic.Bool   // last step produced no frontier release
 	maintSkips, maintTailFree                                atomic.Uint64
 	// reusedPages mirrors the pager's counter: written by the committer
 	// after each batch (the pager itself is single-goroutine state).
@@ -169,6 +171,9 @@ type Stats struct {
 	ScrubFaults    uint64 // digest mismatches scrubs surfaced
 	RelocatedPages uint64 // pages compaction steps vacated off the tail
 	ReleasedPages  uint64 // pages released by frontier lowering
+	MaintSteps     uint64 // compaction steps run — loop ticks and explicit calls
+	MaintSkips     uint64 // loop ticks the idle cadence declined (no walk, no drain, no commit)
+	MaintTailFree  uint64 // steps whose tail-free probe reported releasable
 }
 
 // update is one queued Update closure and its reply channel; a
@@ -415,6 +420,9 @@ func (db *DB) Stats() Stats {
 		ScrubFaults:    db.stats.scrubFaults.Load(),
 		RelocatedPages: db.stats.relocatedPages.Load(),
 		ReleasedPages:  db.p.ReleasedPages(),
+		MaintSteps:     db.stats.maintSteps.Load(),
+		MaintSkips:     db.stats.maintSkips.Load(),
+		MaintTailFree:  db.stats.maintTailFree.Load(),
 	}
 }
 

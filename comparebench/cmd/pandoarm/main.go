@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"maps"
 	"os"
+	"runtime/pprof"
 	"slices"
 	"strings"
 	"time"
@@ -49,7 +50,21 @@ func main() {
 	txnWrites := flag.Int("txn-writes", 1, "intent writes per transaction record (the txn-record-churn bracket knob)")
 	bulk := flag.Int("bulk", 0, "bulk-build mode: Load this many sorted pairs through the fresh-region builder and exit (the snapshot-install shape; rival: Pebble SST ingest)")
 	bulkPayload := flag.Int("bulk-payload", 512, "bulk mode: payload bytes per pair")
+	cpuProfile := flag.String("cpuprofile", "", "write a CPU profile of the run to this file (the whole process: batch loop, maintenance ticks, checkpoints)")
 	flag.Parse()
+	if *cpuProfile != "" {
+		f, err := os.Create(*cpuProfile)
+		if err != nil {
+			panic(err)
+		}
+		if err := pprof.StartCPUProfile(f); err != nil {
+			panic(err)
+		}
+		defer func() {
+			pprof.StopCPUProfile()
+			f.Close()
+		}()
+	}
 	// An explicitly set -bulk <= 0 must not silently fall through to a
 	// full batch run (a scripted "-bulk 0" reading as "run the batch
 	// benchmark" is a footgun, not a mode switch).
@@ -640,6 +655,7 @@ func main() {
 		Elapsed: elapsed, Batches: *batches, Lat: preLat,
 		Extra: append(harness.TraceLines(gen, tcfg, logicalBytes, contentBytes, phys),
 			fmt.Sprintf("reused-pages=%d released-pages=%d (reclaim active iff > 0)", stats.ReusedPages, stats.ReleasedPages),
+			fmt.Sprintf("maint: steps=%d skips=%d tail-free=%d relocated=%d (full walks = steps - skips)", stats.MaintSteps, stats.MaintSkips, stats.MaintTailFree, stats.RelocatedPages),
 			treePagesLine(stats, *pageSize),
 			fmt.Sprintf("checkpoints=%d checkpoint-p50=%s checkpoint-p99=%s (cost also inside the triggering batch's sample)", ckptLat.N(), ckptLat.PercentileStr(0.50), ckptLat.PercentileStr(0.99)),
 			fileNote(*readPhase),

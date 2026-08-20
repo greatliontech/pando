@@ -53,11 +53,26 @@ Derived from docs/specs/overview.md and docs/specs/file-format.md.
 - [ ] 15. Pebble comparison per docs/issues/pebble-comparison.md; swap
       decision reasoned from the numbers (measurements complete; the
       decision clause follows chunk 16 by user ordering).
-- [ ] 16. Pin-aware reclamation: the r1-m2 pin numbers' design
+- [x] 16. Pin-aware reclamation: the r1-m2 pin numbers' design
       response (during-pin retention at ~13x trend — every COW'd
       page held while a snapshot lives; target: bounded pin cost
       with post-release convergence to trend). Spec-first through
-      docs/specs/reclamation.md; benchmark slot = the r1-m2 pin
-      schedule re-run against the r1-m2 baseline.
+      docs/specs/reclamation.md; benchmark slot = the paired
+      pre/post A/B on the box (landed the space/median wins; the
+      slot surfaced the residue chunks 16b/16c carry).
+- [x] 16b. Pin-path performance residue: diagnose and fix the
+      measured always-on −10% pin0 throughput regression and the
+      during-pin p99 inflation (~200ms vs 38ms) from the chunk-16
+      A/B pairs; profiling-driven (tmpfs discriminator + pprof),
+      fix at the located cause.
+- [ ] 16c. Defragmenting maintenance step per
+      docs/issues/pin-era-fragmentation.md: spec the run-packing
+      relocation (interval-rule-safe), implement under the
+      maintenance budget; target: post-release convergence to trend
+      and no cross-episode accumulation.
+- [ ] 16d. Final pin-schedule collection on the fixed engine (one
+      spend, after 16b+16c render interim numbers obsolete) +
+      results corpus rewrite (README, JOINT.md).
 - [ ] 17. Close-out gate: disposition every open item, retarget
-      `Lands:` lines, delete this plan.
+      `Lands:` lines, delete this plan. Chunk 15's swap-decision
+      clause reads the 16d numbers (user ordering).
