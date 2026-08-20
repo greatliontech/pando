@@ -111,10 +111,24 @@ high index-only wins every axis (amp -10.6%, index pages -25%, p50
 artifact of paying sidecar costs on ALL trees — scoped to the
 hash-scattered index tree, sidecars pay. Read funnel under the
 winning config: unchanged vs baseline with byte-identical
-fingerprints (eps-highidx-reads.txt) — but note the read phase never
-scans the INDEX tree, so index buffering's read tax is unmeasured
-(named M3 gap in the charter). Index amp after buffering is still
-~95x — remaining headroom for the optimization pass.
+fingerprints (eps-highidx-reads.txt). Index amp after buffering is
+still ~95x — remaining headroom for the optimization pass.
+
+The rt-* set closes the trade study with the index-scan read class:
+high index-only buffering costs 3.5x on index-scans at read_ts=now
+(20.9 -> 72.9µs p50, rep-consistent) and 1.19x at past-ts (76 ->
+90µs) — but even taxed, pando beats Pebble on every index-read
+cell (Pebble: 94.9µs now, 953µs past). The full trade per config:
+
+| | write amp | batch p50 | idx-scan now | idx-scan past |
+|---|---|---|---|---|
+| pando eps off | 13.68 | 603µs | 20.9µs | 76µs |
+| pando high index-only | 12.23 | 461µs | 72.9µs | 90µs |
+| pebble nosync | 6.41-6.60 | 121µs | 94.9µs | 953µs |
+
+Whether the 3.5x index-read tax buys the -10.6% amp / -24% batch
+p50 is a workload-mix question — both sides of the trade are now
+measured.
 
 ## Superseded collections (pre-reframe)
 
