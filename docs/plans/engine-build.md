@@ -85,25 +85,29 @@ Derived from docs/specs/overview.md and docs/specs/file-format.md.
       — one traversal amortized across many packs; circuit
       completion semantics specced (verification per window, bar for
       the circuit's duration, abandonment).
-- [ ] 16f. Reclaim size-index per docs/issues/reclaim-size-index.md:
-      spec the size-aware path to large reclaimed runs (replaces
+- [ ] 16f. Reclaim size-index (folds reclaim-size-index.md): spec
+      the size-aware path to large reclaimed runs (replaces
       pull-until-fit's whole-backlog chase), implement; target: the
       pin residual absorbs, the per-miss queue reset goes, steady
       frontier bleed shrinks.
-- [ ] 16h. Profile-driven follow-up iff the post-16f profile ranks
-      them above the noise: index amp (~95x local after index-only
-      buffering; interacts with 16f) and the typed-scan completion
-      (docs/issues/typed-scan-completion.md).
-- [ ] 16i. Maintenance objective predicate per
-      docs/issues/maintenance-objective-predicate.md: one
-      attainability surface and cadence over the maintenance
-      objectives — auto-cadence with acceleration against observed
-      stranded lumps, the defaults gap, and oversized-run budget
-      escalation (docs/issues/oversized-run-relocation.md). Before
-      16d: scheduling changes invalidate collections.
+- [ ] 16h. Typed-scan completion (folds typed-scan-completion.md):
+      the header-only kid walk (Branch per-separator accessor) and
+      Reach's conversion — CPU-only, no amp effect, so it cannot
+      invalidate anything after it.
+- [ ] 16i. Maintenance objective predicate (folds
+      maintenance-objective-predicate.md and
+      oversized-run-relocation.md): one attainability surface and
+      cadence over the maintenance objectives — auto-cadence with
+      acceleration against observed stranded lumps, the defaults
+      gap, and oversized-run budget escalation. After 16f: its
+      attainability signals include the size-index's state.
+- [ ] 16j. Post-program profile re-rank: one instrumented pass on
+      the settled engine; index amp (~95x local) proceeds here iff
+      still ranked — decided by the profile, not deferred by filing.
 - [ ] 16d. Final collection on the settled engine (one spend, after
-      every optimization that would invalidate it) + results corpus
-      rewrite (README, JOINT.md).
+      EVERY engine-changing chunk above) + results corpus rewrite
+      (README, JOINT.md). Per-chunk bench gates remain regression
+      gates only, never collections.
 - [ ] 17. Close-out gate: disposition every open item, retarget
       `Lands:` lines, delete this plan. Chunk 15's swap-decision
       clause reads the 16d numbers (user ordering: swap after all
