@@ -40,8 +40,19 @@ type pageRange struct{ lo, hi node.PageID }
 // fully vacate through tree relocation). Pin-blocked entries count
 // as unavailable, not reclaimable. Write-path callers only.
 func (p *Pager) DefragTarget(window int) (lo node.PageID, free int, ok bool) {
-	if window <= 0 || p.highWater <= node.PageID(metaPages) {
+	ws := p.DefragTargets(window, 1)
+	if len(ws) == 0 {
 		return 0, 0, false
+	}
+	counts, _ := p.defragScan(window)
+	return ws[0].Lo, counts[ws[0].Lo/node.PageID(window)], true
+}
+
+// defragScan builds the per-window reclaimable histogram and the
+// total in ONE pass over the pool and the eligible listed entries.
+func (p *Pager) defragScan(window int) (map[node.PageID]int, int) {
+	if window <= 0 || p.highWater <= node.PageID(metaPages) {
+		return nil, 0
 	}
 	w := node.PageID(window)
 	counts := map[node.PageID]int{}
@@ -73,24 +84,72 @@ func (p *Pager) DefragTarget(window int) (lo node.PageID, free int, ok bool) {
 			counts[win] = -1 << 30 // packed ledger: off the candidate list
 		}
 	}
-	// Deterministic selection: highest count, lowest window on ties.
-	// Map iteration order must never pick the target — the engine is
-	// deterministic under the DST tier, and an arbitrary tie-break
-	// would also unmoor the lowest-first placement drift the pool's
-	// heuristic maintains.
-	bestW, bestN := node.PageID(0), 0
-	for win, n := range counts {
-		if n >= window || (win+1)*w > p.highWater {
-			continue
-		}
-		if n > bestN || (n == bestN && n >= 2 && win < bestW) {
-			bestW, bestN = win, n
+	total := 0
+	for _, n := range counts {
+		if n > 0 {
+			total += n
 		}
 	}
-	if bestN < (window+1)/2 {
-		return 0, 0, false
+	return counts, total
+}
+
+// Window is an exported half-open [Lo, Hi) page window — the defrag
+// circuit's currency between the pager and its driver.
+type Window struct{ Lo, Hi node.PageID }
+
+// SetCircuitExclusions installs the defrag circuit's chosen windows
+// as a cross-batch allocation bar (REQ-maint-defrag); nil clears.
+// Circuit-driver-owned; survives batches, never batch state.
+func (p *Pager) SetCircuitExclusions(ws []Window) {
+	p.circuitExcl = p.circuitExcl[:0]
+	for _, w := range ws {
+		p.circuitExcl = append(p.circuitExcl, pageRange{lo: w.Lo, hi: w.Hi})
 	}
-	return bestW * w, bestN, true
+}
+
+// DefragTargets returns up to m pack-worthy aligned windows, best
+// (most reclaimable) first, deterministic: counts descending, lowest
+// window on ties. Same qualification rules as DefragTarget.
+// CircuitExclusionCount reports the installed circuit-bar windows —
+// observability for the circuit driver's tests.
+func (p *Pager) CircuitExclusionCount() int { return len(p.circuitExcl) }
+
+// DefragTargets also enforces placement headroom: each chosen
+// window's LIVE pages must relocate into reclaimable space OUTSIDE
+// every chosen window, so the running external-capacity balance
+// (total reclaimable minus the chosen windows' frees minus their
+// lives) must stay non-negative — a circuit that chose every
+// fragmented window would have nowhere to put the lives and wedge
+// on space.
+func (p *Pager) DefragTargets(window, m int) []Window {
+	counts, total := p.defragScan(window)
+	w := node.PageID(window)
+	var out []Window
+	external := total
+	for len(out) < m {
+		// Deterministic selection over the ONE scan: highest count,
+		// lowest window on ties (map iteration must never pick).
+		bestW, bestN := node.PageID(0), 0
+		for win, n := range counts {
+			if n < (window+1)/2 || n >= window || (win+1)*w > p.highWater {
+				continue
+			}
+			if n > bestN || (n == bestN && win < bestW) {
+				bestW, bestN = win, n
+			}
+		}
+		if bestN == 0 {
+			break
+		}
+		live := window - bestN
+		if external-bestN-live < 0 {
+			break
+		}
+		external -= bestN + live
+		out = append(out, Window{Lo: bestW * w, Hi: bestW*w + w})
+		delete(counts, bestW)
+	}
+	return out
 }
 
 // PoolDrainRegion removes every pool-held page inside [lo, hi) and
@@ -159,6 +218,21 @@ func (p *Pager) inPacked(first, hi node.PageID) bool {
 	// p.packed[i-1].lo < hi (all entries before i start below hi);
 	// overlap iff that entry extends past first.
 	return i > 0 && p.packed[i-1].hi > first
+}
+
+// RetiredInRange counts the open batch's retired ids inside
+// [lo, hi) — at a circuit's completion these are the completing
+// slice's own vacated pages, already in the retire set (they unify
+// with the drained frees at compose) but invisible to the pool
+// drain, and the completion check must count them.
+func (p *Pager) RetiredInRange(lo, hi node.PageID) int {
+	n := 0
+	for _, id := range p.retired {
+		if id >= lo && id < hi {
+			n++
+		}
+	}
+	return n
 }
 
 // strikePacked TRIMS ledger entries by the consumed range [lo, hi):

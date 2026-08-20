@@ -58,10 +58,30 @@ func (t *Tree) Relocate(bound node.PageID, budget int, canAlloc func(n, extra in
 // the window). Same machinery, budget, and early-stop contract as
 // Relocate — which is the open-ended [bound, top) special case.
 func (t *Tree) RelocateRange(lo, hi node.PageID, budget int, canAlloc func(n, extra int) bool) (moved int, done bool, err error) {
+	m, _, _, done, err := t.RelocateCircuitSlice([]RelocWindow{{Lo: lo, Hi: hi}}, budget, 0, nil, canAlloc)
+	return m, done, err
+}
+
+// RelocWindow is one half-open relocation target [Lo, Hi).
+type RelocWindow struct{ Lo, Hi node.PageID }
+
+// RelocateCircuitSlice runs one bounded slice of a relocation
+// circuit over this tree: live content inside ANY window relocates
+// out, bounded by budget in vacated pages and — when visitBudget is
+// positive — by visitBudget in visited nodes. resume, when non-nil,
+// is the child-index path a prior slice paused at: the walk descends
+// it and continues from there. A pause (either bound, or a space
+// stop) returns the resume path; done=true means the tree's
+// traversal completed this slice. A resume path staled by
+// intervening splits or merges degrades coverage only
+// (REQ-maint-defrag: the completion check — not the walk — admits a
+// window to the packed state).
+func (t *Tree) RelocateCircuitSlice(wins []RelocWindow, budget, visitBudget int, resume []int, canAlloc func(n, extra int) bool) (moved, visited int, pausedAt []int, done bool, err error) {
 	if t.root == 0 {
-		return 0, true, nil
+		return 0, 0, nil, true, nil
 	}
-	rw := reloWalk{t: t, lo: lo, hi: hi, budget: budget, canAlloc: canAlloc}
+	rw := reloWalk{t: t, wins: wins, budget: budget, canAlloc: canAlloc,
+		visitBudget: visitBudget, resume: resume, seeking: len(resume) > 0}
 	nid, changed, err := rw.node(t.root, 0)
 	if changed {
 		// Root updates apply even on an early-stop unwind: frames
@@ -79,9 +99,12 @@ func (t *Tree) RelocateRange(lo, hi node.PageID, budget int, canAlloc func(n, ex
 		err = nil // clean early stop: everything moved so far is intact
 	}
 	if err != nil {
-		return rw.moved, false, err
+		return rw.moved, rw.visited, nil, false, err
 	}
-	return rw.moved, !rw.stopped, nil
+	if rw.stopped {
+		return rw.moved, rw.visited, rw.stopPath, false, nil
+	}
+	return rw.moved, rw.visited, nil, true, nil
 }
 
 // relocItem is one collected extent-run candidate.
@@ -91,16 +114,29 @@ type relocItem struct {
 }
 
 type reloWalk struct {
-	t      *Tree
-	lo, hi node.PageID // the target window [lo, hi): pages inside relocate out
+	t    *Tree
+	wins []RelocWindow // sorted, disjoint targets: pages inside relocate out
 	// items/seen are the collection scratch, reused across every node
 	// the walk visits (cleared per node).
-	items    []relocItem
-	seen     map[node.PageID]struct{}
-	budget   int
-	canAlloc func(n, extra int) bool
-	moved    int
-	stopped  bool
+	items []relocItem
+	seen  map[node.PageID]struct{}
+	// The slice bounds and circuit resume state: visited counts
+	// processed nodes against visitBudget (0 = unbounded); path is
+	// the live child-index path; stopPath records where a pause
+	// happened; seeking replays a prior slice's stopPath — path
+	// nodes' own processing is skipped (done last slice), and the
+	// node AT the path's end is processed fresh (its visit was the
+	// one refused).
+	visitBudget int
+	visited     int
+	resume      []int
+	path        []int
+	stopPath    []int
+	seeking     bool
+	budget      int
+	canAlloc    func(n, extra int) bool
+	moved       int
+	stopped     bool
 	// reserve counts not-yet-writable ancestors on the current path.
 	// Each will need one below-bound page at unwind (the repoint
 	// shadow), and a repoint that cannot allocate would leave the
@@ -108,6 +144,33 @@ type reloWalk struct {
 	// so every allocation on the path proves reserve MORE single
 	// pages beyond the contiguous run it takes.
 	reserve int
+}
+
+// recordPause snapshots the live path as the resume position —
+// ALWAYS non-nil, so an empty path (a pause at the root frame) is
+// distinguishable from a lost position (the nil a recording bug
+// would leave, restoring the whole-tree re-walk).
+func (rw *reloWalk) recordPause() {
+	rw.stopPath = append(make([]int, 0, len(rw.path)), rw.path...)
+}
+
+// inWin reports whether id lies inside any target window; winOverlap
+// whether the run [start, end) overlaps one. wins are sorted and
+// disjoint, so the last window starting at or before the probe is
+// the only candidate.
+func (rw *reloWalk) inWin(id node.PageID) bool { return rw.winOverlap(id, id+1) }
+
+func (rw *reloWalk) winOverlap(start, end node.PageID) bool {
+	lo, hi := 0, len(rw.wins)
+	for lo < hi {
+		mid := (lo + hi) / 2
+		if rw.wins[mid].Lo < end {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	return lo > 0 && rw.wins[lo-1].Hi > start
 }
 
 // budgetOK reports whether n more vacated pages fit the step budget.
@@ -124,10 +187,14 @@ func (rw *reloWalk) budgetOK(n int) bool {
 	return true
 }
 
-// spend licenses and counts an n-page extent-run placement.
+// spend licenses and counts an n-page extent-run placement. A
+// refusal records the pause position: losing it restores the
+// whole-tree re-walk the circuit design exists to remove (the next
+// slice would restart this tree at its root).
 func (rw *reloWalk) spend(n int) bool {
 	if rw.stopped || rw.moved+n > rw.budget || !rw.canAlloc(n, rw.reserve) {
 		rw.stopped = true
+		rw.recordPause()
 		return false
 	}
 	rw.moved += n
@@ -160,6 +227,9 @@ func (rw *reloWalk) node(id node.PageID, depth int) (node.PageID, bool, error) {
 		}
 		if t.w.Writable(nid) == nil && !rw.canAlloc(1, rw.reserve) {
 			rw.stopped = true
+			// A space stop is resumable at this same position — the
+			// space may exist by the next slice.
+			rw.recordPause()
 			return errMaintSpace
 		}
 		wid, wb, err := t.writableNode(nid)
@@ -169,8 +239,25 @@ func (rw *reloWalk) node(id node.PageID, depth int) (node.PageID, bool, error) {
 		nid, wbuf, writable = wid, wb, true
 		return nil
 	}
-	if id >= rw.lo && id < rw.hi {
+	// Visit accounting and circuit seek. A node on the seek path's
+	// interior was processed last slice — skip its own work and
+	// descend; the node AT the path's end is the one whose visit was
+	// refused, processed fresh now.
+	onSeekInterior := rw.seeking && depth < len(rw.resume)
+	if rw.seeking && depth >= len(rw.resume) {
+		rw.seeking = false
+	}
+	if !onSeekInterior {
+		if rw.visitBudget > 0 && rw.visited >= rw.visitBudget {
+			rw.recordPause()
+			rw.stopped = true
+			return id, false, nil
+		}
+		rw.visited++
+	}
+	if !onSeekInterior && rw.inWin(id) {
 		if !rw.budgetOK(1) {
+			rw.recordPause()
 			return id, false, nil
 		}
 		if err := shadowSelf(); err != nil {
@@ -187,19 +274,22 @@ func (rw *reloWalk) node(id node.PageID, depth int) (node.PageID, bool, error) {
 	// Sidecar page above the bound: shadow and relink (needs the
 	// branch writable for the id field rewrite).
 	if t.bb != nil {
-		if sid, has := t.bb.Sidecar(&t.cfg, wbuf); has && sid >= rw.lo && sid < rw.hi {
+		if sid, has := t.bb.Sidecar(&t.cfg, wbuf); has && !onSeekInterior && rw.inWin(sid) {
 			// TWO placements may happen here — the branch's collateral
 			// shadow (licensed inside shadowSelf) and the sidecar's own
 			// shadow, licensed separately just before it: an unproven
 			// second allocation would either fall through to frontier
 			// growth (an at-or-above-boundary placement) or eat a page
 			// the ancestor reservation promised to an unwind repoint.
-			if rw.budgetOK(1) {
+			if !rw.budgetOK(1) {
+				rw.recordPause()
+			} else {
 				if err := shadowSelf(); err != nil {
 					return nid, nid != id, err
 				}
 				if !rw.canAlloc(1, rw.reserve) {
 					rw.stopped = true
+					rw.recordPause()
 				} else {
 					if _, _, err := t.writableSidecar(wbuf, sid); err != nil {
 						return nid, nid != id, err
@@ -213,19 +303,36 @@ func (rw *reloWalk) node(id node.PageID, depth int) (node.PageID, bool, error) {
 	if err := rw.remapExtents(false, shadowSelf, func() []byte { return wbuf }); err != nil {
 		return nid, nid != id, err
 	}
-	// Children: recurse, repointing on change.
+	// Children: recurse, repointing on change. A seek-interior frame
+	// starts at its recorded child index (earlier children completed
+	// last slice); everyone else starts at 0.
 	var kids []node.PageID
 	t.nodeRefs(wbuf, false, nil, nil, func(kid node.PageID) {
 		kids = append(kids, kid)
 	})
-	for i, kid := range kids {
+	start := 0
+	if onSeekInterior {
+		if rw.resume[depth] < len(kids) {
+			start = rw.resume[depth]
+		} else {
+			// The recorded child index is out of range — a merge
+			// staled the path. Re-walk this subtree from its first
+			// child, and STOP seeking below: deeper frames treated
+			// as interior would silently skip their own processing.
+			rw.seeking = false
+		}
+	}
+	for i := start; i < len(kids); i++ {
+		kid := kids[i]
 		if rw.stopped {
 			break
 		}
+		rw.path = append(rw.path, i)
 		if !writable {
 			rw.reserve++
 		}
 		cnid, changed, cerr := rw.node(kid, depth+1)
+		rw.path = rw.path[:len(rw.path)-1]
 		if !writable {
 			rw.reserve--
 		}
@@ -283,10 +390,10 @@ func (rw *reloWalk) remapExtents(isLeaf bool, shadow func() error, cur func() []
 	rw.items = rw.items[:0]
 	clear(rw.seen)
 	collect := func(page node.PageID, content uint64) {
-		// Any overlap with the window relocates the whole run — a
+		// Any overlap with a window relocates the whole run — a
 		// straddling run's followers sit inside even when its head
 		// does not.
-		if end := page + node.PageID(node.ExtentRunPages(t.cfg.PageSize, content)); end > rw.lo && page < rw.hi {
+		if end := page + node.PageID(node.ExtentRunPages(t.cfg.PageSize, content)); rw.winOverlap(page, end) {
 			if _, ok := rw.seen[page]; !ok {
 				rw.seen[page] = struct{}{}
 				rw.items = append(rw.items, relocItem{page, content})

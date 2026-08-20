@@ -80,11 +80,11 @@ Derived from docs/specs/overview.md and docs/specs/file-format.md.
       enumerating page references from entry headers without full
       DecodeAll (oracle: identical refs, property-tested) +
       allocation reuse in remapExtents.
-- [ ] 16g2. Circuit walks: visit-bounded resumable relocation slices
+- [x] 16g2. Circuit walks: visit-bounded resumable relocation slices
       over the tree, packing the chooser's top-M windows per circuit
-      — one traversal amortized across many packs (volume / M); spec
-      the completion semantics (Done/MarkPacked per circuit, not per
-      pass).
+      — one traversal amortized across many packs; circuit
+      completion semantics specced (verification per window, bar for
+      the circuit's duration, abandonment).
 - [ ] 16f. Reclaim size-index per docs/issues/reclaim-size-index.md:
       spec the size-aware path to large reclaimed runs (replaces
       pull-until-fit's whole-backlog chase), implement; target: the

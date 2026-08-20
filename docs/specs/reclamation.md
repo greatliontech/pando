@@ -274,22 +274,39 @@ drawn there re-enter the log unconsumed, exactly the FIFO remainder
 rule of REQ-reclaim-consume, while the step's commit machinery
 (retired-page-log segments, the registry flush) allocates normally.
 
-**REQ-maint-defrag** (behavior): A defragmentation step MUST convert
-stranded fragmented free space into contiguous reusable runs: over a
-bounded window of the page-id space it relocates the window's live
-content out — through exactly REQ-maint-compact's machinery
-(ordinary copy-on-write rewrites, extent runs copied whole, referents
-updated, vacated pages retired, nothing allocated INTO the window) —
-and re-enters the window's already-reclaimable pages into the log
-under the consuming commit's seq unified with the vacated ones, so
-that adjacent pages coalesce into single entries (merged entries
-carry the OLDEST member's alloc seq — the conservative widening
-REQ-reclaim-log already mandates; an established-safe free page
-re-entered this way trades immediate eligibility for contiguity,
-never soundness). After a completed pass over a window whose live
-content fits the step's budget, the window's pages are listed as
-contiguous runs — servable to multi-page demand once eligible under
-REQ-reclaim-interval. A step's own placement preserves earlier
+**REQ-maint-defrag** (behavior): Defragmentation MUST convert
+stranded fragmented free space into contiguous reusable runs, as an
+incremental CIRCUIT: a circuit chooses a bounded set of target
+windows of the page-id space, bars allocation into them for the
+circuit's duration, and advances over the tree set in slices — each
+slice bounded by the caller budget in relocated pages and in visited
+nodes, publishing as a normal commit — relocating every chosen
+window's live content out through exactly REQ-maint-compact's
+machinery (ordinary copy-on-write rewrites, extent runs copied
+whole, referents updated, vacated pages retired). At circuit
+completion, each window verified wholly reclaimable is re-entered
+into the log under the completing commit's seq unified — its pages
+in one entry class, so adjacency coalesces into single entries
+(merged entries carry the OLDEST member's alloc seq — the
+conservative widening REQ-reclaim-log already mandates; an
+established-safe free page re-entered this way trades immediate
+eligibility for contiguity, never soundness) — and a window not
+wholly reclaimable at completion is released unmarked and
+re-qualifies. The circuit's allocation bar binds ordinary demand,
+the walk's own placement, and the slices' commit machinery (a
+segment page landing in a window would hole its pack);
+REQ-maint-compact's placement alone is exempt — a window compaction
+allocates into fails verification and re-qualifies, where barring
+compaction would starve its releases self-lockingly. A slice
+interrupted anywhere (crash, abort, concurrent mutation staling its
+resume position) degrades only the circuit's coverage, never any
+reclamation invariant: the walk relocates and never lists, and the
+completion check is what admits a window to the packed state. A
+circuit may be ABANDONED whole — a pin's arrival, the maintenance
+loop stopping, a wedge or duration bound — dropping the bar with
+the same guarantee. At circuit completion a verified window's
+pages are listed as contiguous runs — servable to multi-page demand
+once eligible under REQ-reclaim-interval. A step's own placement preserves earlier
 packs: relocation destinations fill the smallest fitting free runs,
 never breaking a larger run while a smaller one serves, so
 contiguity once created survives later steps and repeated steps over

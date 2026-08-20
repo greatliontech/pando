@@ -62,6 +62,10 @@ type DB struct {
 	viewPool sync.Pool
 	writeTx  *Tx
 	maint    *maintLoop
+	// defrag is the maintenance loop's in-flight defrag circuit
+	// (nil = none); committer-confined like the pager state it
+	// steers.
+	defrag *defragCircuit
 	// snapGate counts open public Snapshots; Close drains it before
 	// unmapping (REQ-reclaim-close-drain) — a leaked snapshot
 	// surfaces as a hang there, never a torn read.
@@ -102,7 +106,7 @@ type dbStats struct {
 	maintTicks                                               atomic.Uint64 // loop-private: cadenced ticks only, carries the loop's bootstrap window
 	maintCalls                                               atomic.Uint64 // explicit CompactStep calls only, carries their drain amortization window
 	defragTicks                                              atomic.Uint64 // loop-private: cadenced defrag ticks, carries its bootstrap window
-	defragPacked                                             atomic.Uint64 // pages made contiguous by completed packs (vacated + re-entered)
+	defragPacked                                             atomic.Uint64 // pages re-entered contiguous by completed circuits (vacated pages count in relocatedPages per slice)
 	maintIdle                                                atomic.Bool   // last step produced no frontier release
 	maintSkips, maintTailFree                                atomic.Uint64
 	// reusedPages mirrors the pager's counter: written by the committer
@@ -176,7 +180,7 @@ type Stats struct {
 	MaintSteps     uint64 // compaction/defrag steps run — loop ticks and explicit calls
 	MaintSkips     uint64 // loop ticks the idle cadences declined (no walk, no drain, no commit)
 	MaintTailFree  uint64 // steps whose tail-free probe reported releasable
-	DefragPacked   uint64 // pages made contiguous by completed defrag packs
+	DefragPacked   uint64 // pages re-entered contiguous by completed defrag circuits
 }
 
 // update is one queued Update closure and its reply channel; a

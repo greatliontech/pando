@@ -35,6 +35,12 @@ be pulled in; a bare number names a chunk of the active plan
   per node; the same visit-offset collapse the ref scan landed
   finishes them and restores visit.go's one-enumeration claim.
   *Lands: 16g2.*
+- **[oversized-run-relocation](oversized-run-relocation.md)** — an
+  extent run longer than the maintenance budget is refused by every
+  relocation step forever (a tail holding one never releases; a
+  straddled defrag window wedges); the fix is budget escalation, a
+  scheduling-policy call. *Lands: with the objective-predicate
+  design.*
 - **[subset-persistence-crash-model](subset-persistence-crash-model.md)**
   — both crash harnesses (memVFS, simulation host) model unsynced writes
   as all-lost; real power loss persists arbitrary subsets. The engine's

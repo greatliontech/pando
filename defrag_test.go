@@ -3,6 +3,7 @@ package pando
 import (
 	"fmt"
 	"testing"
+	"time"
 )
 
 // TestDefragPacksStrandedFragmentation pins REQ-maint-defrag end to
@@ -87,21 +88,32 @@ func TestDefragPacksStrandedFragmentation(t *testing.T) {
 	// the pool, so the cure below cannot be served by them — only a
 	// packed window can supply a contiguous run this large.
 
-	// The cure: pack a window. 64 pages of window against ~100
-	// stranded singles alternating with lives — the chooser finds a
-	// window with ~32 frees, relocates ~32 lives out, packs.
-	rep, err := db.DefragStep(64)
-	if err != nil {
-		t.Fatal(err)
+	// The cure: drive a full defrag circuit (bounded slices until
+	// CircuitDone). 64-page windows against ~100 stranded singles —
+	// the chooser finds pack-worthy windows; the completing slice
+	// verifies and re-enters them.
+	var last DefragReport
+	for i := 0; ; i++ {
+		if i > 200 {
+			t.Fatal("200 slices without completing a circuit")
+		}
+		rep, err := db.DefragStep(64)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rep.Windows == 0 {
+			t.Fatal("no pack-worthy window found over ~100 stranded singles")
+		}
+		if rep.CircuitDone {
+			last = rep
+			break
+		}
 	}
-	if rep.Size == 0 {
-		t.Fatal("no pack-worthy window found over ~100 stranded singles")
+	if last.Packed == 0 {
+		t.Fatal("a completed circuit packed nothing — the unified re-entry did not run")
 	}
-	if !rep.Done {
-		t.Fatalf("the pass did not complete its window (moved=%d packed=%d)", rep.Moved, rep.Packed)
-	}
-	if rep.Packed == 0 {
-		t.Fatal("a completed pass packed nothing — the unified re-entry did not run")
+	if last.Marked == 0 {
+		t.Fatal("a completed circuit marked no window — every completion check failed")
 	}
 	// Eligibility: the re-retired window needs the anchor past its
 	// seq — one settling commit.
@@ -244,36 +256,49 @@ func testDefragConvergesQuiescent(t *testing.T, keys int) {
 	}
 
 	// No other writes from here: the pack population is finite, so
-	// the step sequence must terminate. 40 steps is far beyond what
-	// ~100 singles can justify; the ping-pong ran forever.
+	// the circuit sequence must terminate at no-pack-worthy-window.
+	// A window whose circuit MARKED it (completion verified) may
+	// never be chosen by a later circuit on a quiescent database —
+	// only defrag itself writes, so re-choice means a later slice's
+	// placement dismantled a pack (self-undo). Windows chosen but
+	// NOT marked (short pack) may legitimately re-qualify.
 	converged := false
-	completed := map[uint64]bool{}
-	for i := 0; i < 80; i++ {
+	marked := map[uint64]bool{}
+	var chosenThisCircuit []uint64
+	for i := 0; i < 400; i++ {
 		rep, err := db.DefragStep(64)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if rep.Moved > 64 {
-			t.Fatalf("step %d exceeded its budget: moved %d > 64", i, rep.Moved)
+			t.Fatalf("slice %d exceeded its budget: moved %d > 64", i, rep.Moved)
 		}
-		if rep.Size == 0 {
+		for _, lo := range rep.Chosen {
+			if marked[uint64(lo)] {
+				t.Fatalf("slice %d: circuit re-chose window %d after a completed pack marked it — packs are being dismantled", i, lo)
+			}
+			chosenThisCircuit = append(chosenThisCircuit, uint64(lo))
+		}
+		if rep.CircuitDone {
+			// Conservative attribution: when every chosen window was
+			// marked, record them all; a partial mark can't be
+			// attributed per-window from the report, so record none
+			// (the invariant stays sound, merely weaker on partial
+			// circuits).
+			if rep.Marked == rep.Windows {
+				for _, lo := range chosenThisCircuit {
+					marked[lo] = true
+				}
+			}
+			chosenThisCircuit = chosenThisCircuit[:0]
+		}
+		if rep.Windows == 0 {
 			converged = true
 			break
 		}
-		// A COMPLETED pack permanently retires its window from
-		// candidacy on a quiescent database — nothing but defrag
-		// itself writes, so a re-choice means a later step's
-		// placement dismantled the pack (the self-undo defect).
-		// Partial packs (budget stop) may legitimately continue.
-		if completed[uint64(rep.Window)] {
-			t.Fatalf("step %d re-chose window %d after its pack completed — the step is undoing its own packs", i, rep.Window)
-		}
-		if rep.Done {
-			completed[uint64(rep.Window)] = true
-		}
 	}
 	if !converged {
-		t.Fatal("80 quiescent DefragSteps never ran out of pack-worthy windows — the step is undoing its own packs")
+		t.Fatal("400 quiescent DefragStep slices never ran out of pack-worthy windows — the step is undoing its own packs")
 	}
 	// And stays converged: the terminal state is stable.
 	packedAt := db.Stats().DefragPacked
@@ -282,8 +307,8 @@ func testDefragConvergesQuiescent(t *testing.T, keys int) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if rep.Size != 0 {
-			t.Fatalf("post-convergence step found a window again (size=%d) — packs are being dismantled", rep.Size)
+		if rep.Windows != 0 {
+			t.Fatalf("post-convergence slice started a circuit (windows=%d) — packs are being dismantled", rep.Windows)
 		}
 	}
 	if got := db.Stats().DefragPacked; got != packedAt {
@@ -365,8 +390,8 @@ func TestDefragCadenceDefersUnderPin(t *testing.T) {
 	if got := db.Stats().MaintSkips; got != skipsBefore {
 		t.Fatalf("post-release bootstrap tick still deferred (skips +%d)", got-skipsBefore)
 	}
-	if rep.Size == 0 {
-		t.Fatal("post-release pass found no window over the pinned-era fragmentation")
+	if rep.Windows == 0 {
+		t.Fatal("post-release slice started no circuit over the pinned-era fragmentation")
 	}
 }
 
@@ -431,6 +456,30 @@ func TestDefragCoexistsWithCompaction(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// Steady state, not mid-circuit: an in-flight circuit's
+	// allocation bar withholds its windows and its packs are not yet
+	// listed — finish it, then let compaction settle, before
+	// comparing end states.
+	for i := 0; i < 200; i++ {
+		rep, err := dbB.DefragStep(64)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rep.Windows == 0 {
+			break
+		}
+	}
+	for i := 0; i < 20; i++ {
+		if _, err := dbB.CompactStep(64); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The control gets the same extra compaction allowance.
+	for i := 0; i < 20; i++ {
+		if _, err := dbA.CompactStep(64); err != nil {
+			t.Fatal(err)
+		}
+	}
 
 	relA, relB := dbA.Stats().ReleasedPages, dbB.Stats().ReleasedPages
 	hwA, hwB := dbA.p.HighWater(), dbB.p.HighWater()
@@ -443,5 +492,240 @@ func TestDefragCoexistsWithCompaction(t *testing.T) {
 	}
 	if hwB*10 > hwA*12 {
 		t.Fatalf("the pair's file is %d pages vs compaction-alone %d — over 20%% larger, compaction is starved", hwB, hwA)
+	}
+}
+
+// TestDefragCompletionVerifiesWholly pins the completion check
+// against the one reachable short-drain shape: REQ-maint-compact's
+// placement is EXEMPT from the circuit bar, so a mid-circuit
+// compaction step may place live pages into chosen windows — the
+// completing drain then cannot pool the whole window, and marking
+// it anyway would strand it permanently (unchoosable, unpackable,
+// holding live pages). Short windows must go unmarked and
+// re-qualify.
+func TestDefragCompletionVerifiesWholly(t *testing.T) {
+	db, _ := openTemp(t, Options{})
+	defer db.Close()
+	big := make([]byte, 3000)
+	if err := db.Update(func(tx *Tx) error {
+		tr, err := tx.CreateTree("t", TreeConfig{})
+		if err != nil {
+			return err
+		}
+		for i := 0; i < 300; i++ {
+			if err := tr.Put([]byte(fmt.Sprintf("k/%06d", i)), big); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Update(func(tx *Tx) error {
+		tr, err := tx.Tree("t")
+		if err != nil {
+			return err
+		}
+		for i := 0; i < 300; i += 2 {
+			if err := tr.Put([]byte(fmt.Sprintf("k/%06d", i)), []byte("tiny")); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Start a circuit, then interleave compaction (exempt from the
+	// bar; its lowest-first placement lands in the chosen windows —
+	// the lowest free space) while driving the circuit to done.
+	rep, err := db.DefragStep(64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Windows == 0 || rep.CircuitDone {
+		t.Fatalf("no multi-slice circuit constructed (windows=%d done=%v)", rep.Windows, rep.CircuitDone)
+	}
+	windows := rep.Windows
+	var final DefragReport
+	for i := 0; i < 200; i++ {
+		if _, err := db.CompactStep(64); err != nil {
+			t.Fatal(err)
+		}
+		rep, err := db.DefragStep(64)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rep.CircuitDone {
+			final = rep
+			break
+		}
+	}
+	if !final.CircuitDone {
+		t.Fatal("200 interleaved slices never completed the circuit")
+	}
+	// The arithmetic pin: a marked window contributed EXACTLY winSize
+	// drained pages, so Marked x 64 can never exceed Packed. Marking
+	// a short window (the stranding defect: unchoosable, unpackable,
+	// live pages inside "packed" space) violates it whenever any
+	// short exists — which the compaction interference constructs.
+	if final.Marked*64 > final.Packed {
+		t.Fatalf("completing slice marked %d windows but drained only %d pages (%d marked-claimed) — short packs were ledgered", final.Marked, final.Packed, final.Marked*64)
+	}
+	if final.Marked == windows && final.Packed == windows*64 {
+		t.Skipf("compaction placed outside every chosen window — the short-window shape was not constructed this run")
+	}
+}
+
+// TestDefragPinAbandonsCircuit pins the pin-arrival rule: a live pin
+// makes the next cadenced tick ABANDON an active circuit — dropping
+// its allocation bar — rather than freezing it (a frozen circuit
+// held the lowest free windows for the pin's whole life).
+func TestDefragPinAbandonsCircuit(t *testing.T) {
+	db, _ := openTemp(t, Options{})
+	defer db.Close()
+	big := make([]byte, 3000)
+	if err := db.Update(func(tx *Tx) error {
+		tr, err := tx.CreateTree("t", TreeConfig{})
+		if err != nil {
+			return err
+		}
+		for i := 0; i < 300; i++ {
+			if err := tr.Put([]byte(fmt.Sprintf("k/%06d", i)), big); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Update(func(tx *Tx) error {
+		tr, err := tx.Tree("t")
+		if err != nil {
+			return err
+		}
+		for i := 0; i < 300; i += 2 {
+			if err := tr.Put([]byte(fmt.Sprintf("k/%06d", i)), []byte("tiny")); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Start a circuit (explicit slice) — the bar is installed.
+	rep, err := db.DefragStep(64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Windows == 0 || rep.CircuitDone {
+		t.Skipf("no multi-slice circuit constructed (windows=%d done=%v)", rep.Windows, rep.CircuitDone)
+	}
+	if db.p.CircuitExclusionCount() == 0 {
+		t.Fatal("active circuit installed no allocation bar")
+	}
+
+	// A pin arrives; the next cadenced tick must abandon: bar gone.
+	snap, err := db.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer snap.Close()
+	if _, err := db.defragStep(64, true); err != nil {
+		t.Fatal(err)
+	}
+	if got := db.p.CircuitExclusionCount(); got != 0 {
+		t.Fatalf("cadenced tick under a live pin left the circuit's bar installed (%d windows)", got)
+	}
+}
+
+// TestDefragCircuitTeardownOnStop pins the exclusion-leak fix: an
+// in-flight circuit's allocation bar must not survive the
+// maintenance surface shutting down — a leaked bar would hold the
+// most-reclaimable windows off every allocation for the process
+// lifetime.
+func TestDefragCircuitTeardownOnStop(t *testing.T) {
+	db, _ := openTemp(t, Options{})
+	defer db.Close()
+	big := make([]byte, 3000)
+	if err := db.Update(func(tx *Tx) error {
+		tr, err := tx.CreateTree("t", TreeConfig{})
+		if err != nil {
+			return err
+		}
+		for i := 0; i < 300; i++ {
+			if err := tr.Put([]byte(fmt.Sprintf("k/%06d", i)), big); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Update(func(tx *Tx) error {
+		tr, err := tx.Tree("t")
+		if err != nil {
+			return err
+		}
+		for i := 0; i < 300; i += 2 {
+			if err := tr.Put([]byte(fmt.Sprintf("k/%06d", i)), []byte("tiny")); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rep, err := db.DefragStep(64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Windows == 0 || rep.CircuitDone {
+		t.Fatalf("no multi-slice circuit constructed (windows=%d done=%v)", rep.Windows, rep.CircuitDone)
+	}
+	if db.p.CircuitExclusionCount() == 0 {
+		t.Fatal("active circuit installed no bar")
+	}
+	db.startMaintenance(MaintenanceOptions{Interval: time.Hour})
+	db.stopMaintenance()
+	if got := db.p.CircuitExclusionCount(); got != 0 {
+		t.Fatalf("stopMaintenance left the circuit's bar installed (%d windows)", got)
+	}
+}
+
+// TestWedgeAdvanceTable pins the wedge hysteresis in isolation: only
+// maintWedgeSlices CONSECUTIVE no-progress pauses at the SAME
+// position force-complete; progress or a moved position resets.
+func TestWedgeAdvanceTable(t *testing.T) {
+	c := &defragCircuit{resume: []int{2, 5}}
+	same := []int{2, 5}
+	other := []int{3}
+	// Two same-position no-progress slices: not yet.
+	if c.wedgeAdvance(0, same) || c.wedgeAdvance(0, same) {
+		t.Fatal("wedge fired before the hysteresis threshold")
+	}
+	// Progress resets.
+	if c.wedgeAdvance(4, same) {
+		t.Fatal("a productive slice fired the wedge")
+	}
+	if c.wedged != 0 {
+		t.Fatalf("progress did not reset the counter (%d)", c.wedged)
+	}
+	// A moved pause position resets too.
+	c.wedgeAdvance(0, same)
+	if c.wedgeAdvance(0, other) {
+		t.Fatal("a moved pause position fired the wedge")
+	}
+	c.resume = other
+	// Three consecutive: fires exactly at the threshold.
+	if c.wedgeAdvance(0, other) {
+		t.Fatal("fired at 1")
+	}
+	if c.wedgeAdvance(0, other) {
+		t.Fatal("fired at 2")
+	}
+	if !c.wedgeAdvance(0, other) {
+		t.Fatal("did not fire at the threshold")
 	}
 }

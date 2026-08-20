@@ -102,7 +102,7 @@ bindings {
 
 bindings {
   requirement_id: "REQ-maint-defrag"
-  content_hash: "bab65f293942175bca6a733037428485e144af727676cda9ed97ad133f7aad23"
+  content_hash: "9de84662334e58eee8007cf3b1ae6147199502e3ed55cb7007124e9122ea15f2"
   backend: "go"
   symbol: "github.com/greatliontech/pando.TestDefragPacksStrandedFragmentation"
   role: BINDING_ROLE_TESTS
@@ -111,7 +111,7 @@ bindings {
 
 bindings {
   requirement_id: "REQ-maint-defrag"
-  content_hash: "bab65f293942175bca6a733037428485e144af727676cda9ed97ad133f7aad23"
+  content_hash: "9de84662334e58eee8007cf3b1ae6147199502e3ed55cb7007124e9122ea15f2"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/pager.TestMaintExcludeClipsPool"
   role: BINDING_ROLE_TESTS
@@ -120,7 +120,7 @@ bindings {
 
 bindings {
   requirement_id: "REQ-maint-defrag"
-  content_hash: "bab65f293942175bca6a733037428485e144af727676cda9ed97ad133f7aad23"
+  content_hash: "9de84662334e58eee8007cf3b1ae6147199502e3ed55cb7007124e9122ea15f2"
   backend: "go"
   symbol: "github.com/greatliontech/pando.DB.DefragStep"
   role: BINDING_ROLE_IMPLEMENTS
@@ -129,7 +129,7 @@ bindings {
 
 bindings {
   requirement_id: "REQ-maint-defrag"
-  content_hash: "bab65f293942175bca6a733037428485e144af727676cda9ed97ad133f7aad23"
+  content_hash: "9de84662334e58eee8007cf3b1ae6147199502e3ed55cb7007124e9122ea15f2"
   backend: "go"
   symbol: "github.com/greatliontech/pando.TestDefragCadenceBootstrapOnly"
   role: BINDING_ROLE_TESTS
@@ -138,7 +138,7 @@ bindings {
 
 bindings {
   requirement_id: "REQ-maint-defrag"
-  content_hash: "bab65f293942175bca6a733037428485e144af727676cda9ed97ad133f7aad23"
+  content_hash: "9de84662334e58eee8007cf3b1ae6147199502e3ed55cb7007124e9122ea15f2"
   backend: "go"
   symbol: "github.com/greatliontech/pando.TestDefragConvergesQuiescent"
   role: BINDING_ROLE_TESTS
@@ -147,7 +147,7 @@ bindings {
 
 bindings {
   requirement_id: "REQ-maint-defrag"
-  content_hash: "bab65f293942175bca6a733037428485e144af727676cda9ed97ad133f7aad23"
+  content_hash: "9de84662334e58eee8007cf3b1ae6147199502e3ed55cb7007124e9122ea15f2"
   backend: "go"
   symbol: "github.com/greatliontech/pando.TestDefragCoexistsWithCompaction"
   role: BINDING_ROLE_TESTS
@@ -156,7 +156,7 @@ bindings {
 
 bindings {
   requirement_id: "REQ-maint-defrag"
-  content_hash: "bab65f293942175bca6a733037428485e144af727676cda9ed97ad133f7aad23"
+  content_hash: "9de84662334e58eee8007cf3b1ae6147199502e3ed55cb7007124e9122ea15f2"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/pager.TestPoolTakeLedgerTrimsOnConsumption"
   role: BINDING_ROLE_TESTS

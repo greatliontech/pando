@@ -639,3 +639,42 @@ func TestPackedLedgerRestoresAcrossRollback(t *testing.T) {
 	p.Abort()
 	assertLedger("after Abort")
 }
+
+// TestCircuitExclusionCompactionExempt pins the arbitration between
+// the circuit's allocation bar and REQ-maint-compact: ordinary
+// demand (no maintenance bound) is barred from circuit windows;
+// compaction placement (bound set) is exempt — barring it starved
+// releases self-lockingly, and a window compaction allocates into
+// merely fails its completion verification.
+func TestCircuitExclusionCompactionExempt(t *testing.T) {
+	v := newMemVFS()
+	p, err := Open("", Options{PageSize: 4096, MaxSize: 1 << 24, vfs: v})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	id, buf := p.AllocRun(120)
+	buf[0] = 0x01
+	if err := p.Commit(id); err != nil {
+		t.Fatal(err)
+	}
+	p.Snapshot()
+
+	p.SetCircuitExclusions([]Window{{Lo: 20, Hi: 60}})
+	defer p.SetCircuitExclusions(nil)
+	p.freePool = []freeRun{{first: 24, n: 8}}
+
+	// Ordinary demand: barred.
+	if id, ok := p.poolTake(4); ok {
+		t.Fatalf("ordinary demand served %d from a circuit window", id)
+	}
+	// Compaction placement (bound set): exempt.
+	p.SetMaintBound(100)
+	if id, ok := p.poolTake(4); !ok || id != 24 {
+		t.Fatalf("compaction placement = %d,%v, want the circuit-window run at 24", id, ok)
+	}
+	p.ClearMaintBound()
+	if _, ok := p.poolTake(4); ok {
+		t.Fatal("bar did not re-engage after the compaction bound cleared")
+	}
+}

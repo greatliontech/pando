@@ -175,13 +175,18 @@ type Pager struct {
 	// Maintenance state. The exclusion [exclLo, exclHi), when set
 	// (exclHi != 0), bars reuse allocation from handing back ids
 	// inside it — a compaction step's target boundary
-	// (REQ-maint-compact, exclusion open-ended to the top) or a
-	// defrag step's window (REQ-maint-defrag); releaseArmed asks
-	// the next slot-writing moment to lower the frontier over a
-	// pool-held tail (REQ-maint-release); pendingShrink is a file
-	// truncation owed after the slot naming the lowered frontier is
-	// durable.
+	// (REQ-maint-compact; open-ended to the top via SetMaintBound);
+	// STEP-scoped, cleared with the step. circuitExcl is the defrag
+	// CIRCUIT's window set
+	// (REQ-maint-defrag: allocation into a chosen window is barred
+	// for the circuit's whole duration, across every batch between
+	// its slices) — set and cleared only by the circuit driver.
+	// releaseArmed asks the next slot-writing moment to lower the
+	// frontier over a pool-held tail (REQ-maint-release);
+	// pendingShrink is a file truncation owed after the slot naming
+	// the lowered frontier is durable.
 	exclLo, exclHi node.PageID
+	circuitExcl    []pageRange
 	// maintBestFit, while set (a defrag step), makes poolTake prefer
 	// the SMALLEST fitting run instead of the lowest: relocation
 	// destinations fill stranded singles first and never break a
@@ -1123,10 +1128,18 @@ func (p *Pager) applyShrink() {
 func (p *Pager) SetMaintBound(bound node.PageID) { p.exclLo, p.exclHi = bound, ^node.PageID(0) }
 func (p *Pager) ClearMaintBound()                { p.exclLo, p.exclHi, p.maintBestFit = 0, 0, false }
 
+// SetBestFitPlacement engages the defrag slice's placement mode:
+// best-fit over the pool with packed-ledger runs barred (maintClip)
+// — never lowest-first, which would break packs. Cleared by
+// ClearMaintBound with the rest of the step's placement state.
+func (p *Pager) SetBestFitPlacement() { p.maintBestFit = true }
+
 // SetMaintExclude bars reuse allocation from the half-open window
-// [lo, hi) — a defrag step's target (REQ-maint-defrag: nothing is
-// allocated INTO the window being vacated). Cleared by
-// ClearMaintBound like the open-ended compaction bound.
+// [lo, hi) and engages best-fit placement — the ranged exclusion
+// form, kept for maintClip's direct tests; production maintenance
+// uses SetMaintBound (compaction) or SetBestFitPlacement (defrag
+// slices; the circuit's cross-batch window bar is
+// SetCircuitExclusions).
 func (p *Pager) SetMaintExclude(lo, hi node.PageID) {
 	p.exclLo, p.exclHi = lo, hi
 	p.maintBestFit = true
@@ -1138,7 +1151,7 @@ func (p *Pager) SetMaintExclude(lo, hi node.PageID) {
 // (prefix semantics — the pool serves from a run's first page); one
 // starting at or past the exclusion's end serves fully.
 func (p *Pager) maintClip(first, hi node.PageID) node.PageID {
-	if p.exclHi == 0 {
+	if p.exclHi == 0 && len(p.circuitExcl) == 0 {
 		return hi
 	}
 	clip := func(lo, xhi node.PageID) {
@@ -1148,7 +1161,23 @@ func (p *Pager) maintClip(first, hi node.PageID) node.PageID {
 			hi = lo
 		}
 	}
-	clip(p.exclLo, p.exclHi)
+	if p.exclHi != 0 {
+		clip(p.exclLo, p.exclHi)
+	}
+	// The circuit's chosen windows bar ordinary demand and defrag's
+	// own placement for the circuit's duration — mid-circuit
+	// consumption would leave a window non-reclaimable at the
+	// completion check for no gain. COMPACTION is exempt (its bound
+	// is set: exclHi != 0): its placement pool is exactly the low
+	// free space circuits choose, and barring it starves releases
+	// self-lockingly (the reviewed H2, which the arbitration clause
+	// now covers) — a window compaction allocates into merely fails
+	// its completion check and re-qualifies.
+	if p.exclHi == 0 {
+		for _, r := range p.circuitExcl {
+			clip(r.lo, r.hi)
+		}
+	}
 	// The ledger bar is DEFRAG'S alone: only the step that created a
 	// pack is barred from drawing on it (once the stranded singles
 	// are gone, the smallest fitting run is a packed run, and serving

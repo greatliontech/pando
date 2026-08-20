@@ -319,3 +319,212 @@ func TestVisitDepthGuard(t *testing.T) {
 		t.Fatalf("Drop cycle error = %v, want ErrCorrupt", err)
 	}
 }
+
+// TestRelocateCircuitSlices pins the resumable walk's machinery: the
+// visit-bounded slices, threaded through their resume paths, must
+// together perform EXACTLY the single unbounded walk — every node
+// visited once (interior seek frames recount nothing; a refused
+// pause node counts on resume, not at refusal), the vacated set
+// fully moved, content intact after every slice — and a hand-staled
+// resume path degrades to re-walking a subtree without error or
+// corruption. Space refusals must pause WITH a position (losing it
+// restores the whole-tree re-walk the circuit design removes).
+func slicesEq(a, b []int) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func TestRelocateCircuitSlices(t *testing.T) {
+	for _, lc := range maintLayouts() {
+		t.Run(lc.name, func(t *testing.T) {
+			cfg := node.Config{PageSize: 4096, GroupTarget: 16, InlineT: 64}
+			if lc.name == "ivl-buffered" {
+				cfg.Sidecar = true
+			}
+			// The single-walk comparator on an identical fixture:
+			// visited-node total of one unbounded pass.
+			trS, mS, _ := maintShape(t, cfg, lc, 3000)
+			var maxS node.PageID
+			for id := range reachable(t, trS) {
+				if id > maxS {
+					maxS = id
+				}
+			}
+			lwS := &licensedWriter{memPager: mS}
+			trS = NewWriter(cfg, lc.leaf, lc.branch, trS.Root(), lwS, nil)
+			wins := []RelocWindow{{Lo: maxS / 2, Hi: ^node.PageID(0)}}
+			_, singleVisited, _, doneS, err := trS.RelocateCircuitSlice(wins, 1<<30, 1<<30,
+				nil, func(n, _ int) bool { lwS.licensed += n; return true })
+			if err != nil || !doneS {
+				t.Fatalf("comparator walk: done=%v err=%v", doneS, err)
+			}
+
+			// The sliced run on a fresh identical fixture.
+			tr, m, oracle := maintShape(t, cfg, lc, 3000)
+			var maxID node.PageID
+			for id := range reachable(t, tr) {
+				if id > maxID {
+					maxID = id
+				}
+			}
+			if maxID != maxS {
+				t.Fatalf("fixtures diverged: maxID %d vs %d", maxID, maxS)
+			}
+			lw := &licensedWriter{memPager: m}
+			tr = NewWriter(cfg, lc.leaf, lc.branch, tr.Root(), lw, nil)
+			grant := func(n, _ int) bool { lw.licensed += n; return true }
+
+			var resume []int
+			sumVisited, slices := 0, 0
+			for {
+				slices++
+				if slices > 500 {
+					t.Fatal("500 slices without completing — the resume machinery is not progressing")
+				}
+				_, visited, paused, done, err := tr.RelocateCircuitSlice(wins, 1<<30, 25, resume, grant)
+				if err != nil {
+					t.Fatalf("slice %d: %v", slices, err)
+				}
+				sumVisited += visited
+				// Content audit after EVERY slice.
+				for k, want := range oracle {
+					v, ok, err := tr.Get([]byte(k))
+					if err != nil || !ok || string(v) != want {
+						t.Fatalf("slice %d: %q = %q,%v,%v want %q", slices, k, v, ok, err, want)
+					}
+				}
+				if done {
+					break
+				}
+				if paused == nil {
+					t.Fatalf("slice %d paused without a position — the next slice re-walks the whole tree", slices)
+				}
+				resume = paused
+			}
+			if sumVisited != singleVisited {
+				t.Fatalf("slices visited %d nodes across %d slices; the single walk visits %d — seek frames recount or skip", sumVisited, slices, singleVisited)
+			}
+			after := reachable(t, tr)
+			for id := range after {
+				if id >= maxID/2 && id < m.next && id <= maxID {
+					t.Errorf("old above-bound page %d still reachable", id)
+				}
+			}
+
+			// The budget-pause leg: pauses driven by the RELOCATION
+			// budget (spend refusals inside extent copies included)
+			// must also carry a resume position — losing one restores
+			// the whole-tree re-walk. Small budget, large visit
+			// allowance; every pause must resume until done.
+			tr2, m2, _ := maintShape(t, cfg, lc, 3000)
+			lw2 := &licensedWriter{memPager: m2}
+			tr2 = NewWriter(cfg, lc.leaf, lc.branch, tr2.Root(), lw2, nil)
+			grant2 := func(n, _ int) bool { lw2.licensed += n; return true }
+			// A BOUNDED window: this harness places at its frontier
+			// (no pager exclusion), so an open-ended window would let
+			// the walk chase its own placements forever.
+			wins2 := []RelocWindow{{Lo: maxS / 2, Hi: maxS + 1}}
+			var res2 []int
+			for i := 0; ; i++ {
+				if i > 500 {
+					t.Fatal("500 budget-bounded slices without completing")
+				}
+				_, _, p2, d2, err := tr2.RelocateCircuitSlice(wins2, 24, 1<<30, res2, grant2)
+				if err != nil {
+					t.Fatalf("budget slice %d: %v", i, err)
+				}
+				if d2 {
+					break
+				}
+				if p2 == nil {
+					t.Fatalf("budget slice %d paused without a position — a spend refusal lost the resume path", i)
+				}
+				res2 = p2
+			}
+
+			// The stable-pause leg, creep-immune: an extent run
+			// LONGER than the slice budget refuses in spend
+			// (moved+n > budget with moved 0 is n > budget) — warmth
+			// cannot change a run's length, so the pause position is
+			// byte-stable slice after slice: the exact walk-side
+			// predicate the driver's wedge hysteresis consumes.
+			mW := newMemPager(cfg.PageSize)
+			trW := NewWriter(cfg, lc.leaf, lc.branch, 0, mW, nil)
+			bigVal := make([]byte, 30000) // an ~8-page extent run
+			if err := trW.Put([]byte("wedge/key"), bigVal); err != nil {
+				t.Fatal(err)
+			}
+			var runLo node.PageID
+			runLen := 0
+			if err := trW.Reach(func(node.PageID) {}, func(head node.PageID, pages int) {
+				if pages > runLen {
+					runLo, runLen = head, pages
+				}
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if runLen < 2 {
+				t.Fatalf("no multi-page run built (len %d)", runLen)
+			}
+			winsW := []RelocWindow{{Lo: runLo, Hi: runLo + node.PageID(runLen)}}
+			grantAll := func(n, _ int) bool { return true }
+			var pw []int
+			for i := 0; i < 3; i++ {
+				mv, _, p2, d2, err := trW.RelocateCircuitSlice(winsW, runLen-1, 1<<30, pw, grantAll)
+				if err != nil || d2 {
+					t.Fatalf("wedge slice %d: done=%v err=%v", i, d2, err)
+				}
+				if mv != 0 {
+					t.Fatalf("wedge slice %d moved %d — the oversized run was split?", i, mv)
+				}
+				if p2 == nil {
+					t.Fatalf("wedge slice %d lost its position", i)
+				}
+				if i > 0 && !slicesEq(p2, pw) {
+					t.Fatalf("wedge slice %d paused at %v, prior %v — position drifts", i, p2, pw)
+				}
+				pw = p2
+			}
+
+			// The staled-path leg: a fresh fixture, one bounded slice,
+			// then a corrupted resume — the walk must clamp, re-walk
+			// the subtree, and finish clean.
+			tr3, m3, oracle3 := maintShape(t, cfg, lc, 3000)
+			lw3 := &licensedWriter{memPager: m3}
+			tr3 = NewWriter(cfg, lc.leaf, lc.branch, tr3.Root(), lw3, nil)
+			grant3 := func(n, _ int) bool { lw3.licensed += n; return true }
+			_, _, paused, done, err := tr3.RelocateCircuitSlice(wins, 1<<30, 25, nil, grant3)
+			if err != nil || done || paused == nil {
+				t.Fatalf("staled-path setup: done=%v paused=%v err=%v", done, paused, err)
+			}
+			stale := []int{999, 999, 999}
+			for i := 0; i < 500; i++ {
+				_, _, p2, d2, err := tr3.RelocateCircuitSlice(wins, 1<<30, 25, stale, grant3)
+				if err != nil {
+					t.Fatalf("staled slice: %v", err)
+				}
+				if d2 {
+					done = true
+					break
+				}
+				stale = p2
+			}
+			if !done {
+				t.Fatal("the staled-path run never completed")
+			}
+			for k, want := range oracle3 {
+				v, ok, err := tr3.Get([]byte(k))
+				if err != nil || !ok || string(v) != want {
+					t.Fatalf("post-stale: %q = %q,%v,%v want %q", k, v, ok, err, want)
+				}
+			}
+		})
+	}
+}

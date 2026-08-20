@@ -2,6 +2,7 @@ package pando
 
 import (
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -534,27 +535,100 @@ func (db *DB) stopMaintenance() {
 	close(db.maint.stop)
 	db.maint.wg.Wait()
 	db.maint = nil
+	// An in-flight defrag circuit must not outlive its driver: its
+	// allocation bar would hold the most-reclaimable windows off
+	// every future allocation for the process lifetime. Abandonment
+	// through the write path (an Update closure) keeps the pager
+	// state committer-confined; the circuit's partial work is safe
+	// by construction (the walk only relocates; unmarked windows
+	// re-qualify).
+	if db.defrag != nil || db.p.CircuitExclusionCount() > 0 {
+		// Gate on the BAR too, not ownership alone: a failed
+		// completion follow-up leaves exclusions installed with
+		// db.defrag already cleared.
+		_ = db.Update(func(tx *Tx) error {
+			db.p.SetCircuitExclusions(nil)
+			db.defrag = nil
+			return nil
+		})
+	}
 }
 
-// DefragReport is one defragmentation step's outcome.
+// DefragReport is one defragmentation slice's outcome.
 type DefragReport struct {
-	Window node.PageID // chosen window's first page (meaningless when Size is 0)
-	Size   int         // window size in pages; 0 = no pack-worthy window existed
-	Free   int         // reclaimable pages the chooser saw in the window (the pack's payoff bound)
-	Moved  int         // live pages vacated out of the window
-	Packed int         // already-free pages re-entered unified with the vacated ones
-	Done   bool        // relocation finished under budget; pin-BLOCKED in-window pages (neither live nor poolable) can still hole the pack until release
+	Windows     int           // windows the ACTIVE circuit targets; 0 = no circuit and no pack-worthy window
+	Moved       int           // live pages vacated by this slice
+	Packed      int           // pages re-entered unified at circuit completion (this slice only when CircuitDone)
+	Marked      int           // windows verified wholly reclaimable and ledgered at completion
+	Chosen      []node.PageID // window start pages, set on the circuit-STARTING slice only
+	CircuitDone bool          // this slice completed the circuit (completion check ran)
 }
 
-// DefragStep converts stranded fragmented free space into contiguous
-// reusable runs (REQ-maint-defrag): it drains the eligible log, picks
-// the aligned budget-sized window with the most reclaimable pages,
-// relocates the window's live content out (never allocating into the
-// window), and — when the window fully vacates — re-retires its
-// pooled frees in the same commit so batch coalescing lists the
-// window as contiguous runs. Unconditional: every call runs its full
-// pass; the background loop's cadence policy lives in its private
-// tick, never here.
+// defragCircuit is the maintenance loop's in-flight circuit
+// (REQ-maint-defrag): the chosen windows (allocation-barred for the
+// circuit's duration via the pager's circuit exclusions), a sorted
+// snapshot of the tree names, and the resume cursor. In-memory only;
+// a reopen simply starts fresh.
+type defragCircuit struct {
+	windows []tree.RelocWindow
+	winSize int
+	names   []string
+	treeIdx int   // index into names; len(names) = the registry's turn
+	resume  []int // current tree's paused child-index path
+	slices  int   // slices this circuit has run (the duration cap)
+	wedged  int   // consecutive no-progress same-position slices
+}
+
+// maintCircuitSliceCap bounds a circuit's lifetime in slices: the
+// allocation bar over its windows, and the per-tick commit+fsync an
+// active circuit costs, must not persist unbounded on a tree too
+// large for the visit budget to circle — a capped circuit
+// force-completes, verification marks whatever it covered, and the
+// remainder re-qualifies. (A rotating cross-circuit cursor for
+// huge-tree coverage is the objective-predicate design's to add.)
+const maintCircuitSliceCap = 64
+
+// maintWedgeSlices is the consecutive no-progress-same-position
+// slice count that declares a circuit wedged (typically placement
+// space) and force-completes it; transient same-position pauses
+// (observed in compaction interleavings) recover on their own.
+const maintWedgeSlices = 3
+
+// wedgeAdvance folds one slice outcome into the wedge hysteresis and
+// reports whether the circuit should force-complete: only
+// maintWedgeSlices CONSECUTIVE no-progress pauses at the same
+// position count; any progress resets.
+func (c *defragCircuit) wedgeAdvance(moved int, paused []int) bool {
+	if moved == 0 && slices.Equal(paused, c.resume) {
+		c.wedged++
+		return c.wedged >= maintWedgeSlices
+	}
+	c.wedged = 0
+	return false
+}
+
+// maintVisitsPerBudget scales a slice's visit bound off the caller's
+// relocation budget: header-only visits are ~two orders cheaper than
+// relocations, so a slice may inspect this many nodes per budgeted
+// page without the walk dominating the tick.
+const maintVisitsPerBudget = 16
+
+// defragWindowsPerCircuit bounds a circuit's target set — and with
+// it the free space the circuit's allocation bar withholds from
+// demand while it runs.
+const defragWindowsPerCircuit = 8
+
+// DefragStep advances defragmentation by ONE bounded slice
+// (REQ-maint-defrag): with no circuit in flight it chooses a window
+// set — barring allocation into it until the circuit ends — and
+// every call advances the walk under the visit budget until the
+// completing slice verifies and re-enters each window
+// (rep.CircuitDone). STATEFUL between calls: a caller that starts a
+// circuit drives it to completion (loop until CircuitDone or
+// Windows == 0); an abandoned mid-flight circuit holds its
+// allocation bar until the maintenance loop stops or a pin arrives.
+// Unconditional: every call advances; the background loop's cadence
+// policy lives in its private tick, never here.
 func (db *DB) DefragStep(budget int) (DefragReport, error) {
 	return db.defragStep(budget, false)
 }
@@ -600,72 +674,186 @@ func (db *DB) defragStep(budget int, cadenced bool) (DefragReport, error) {
 			// consume its bootstrap slot: release is followed by a
 			// bootstrap tick within one window, not two.
 			if db.p.LivePins() {
+				// A live pin also ABANDONS any active circuit rather
+				// than freezing it: a deferred circuit would hold its
+				// allocation bar — the lowest free windows — for the
+				// pin's whole life, starving placement into frontier
+				// growth (measured 2.4x the during-pin slope).
+				// Abandonment is safe by construction: the walk only
+				// relocates, nothing is mid-listed, and unmarked
+				// windows re-qualify after release.
+				if db.defrag != nil {
+					db.p.SetCircuitExclusions(nil)
+					db.defrag = nil
+				}
 				db.stats.maintSkips.Add(1)
 				skipped, owed = true, db.p.ReleaseOwed()
 				return nil
 			}
-			tick := db.stats.defragTicks.Add(1)
-			if tick%maintFullPassEvery != 0 {
-				db.stats.maintSkips.Add(1)
-				skipped, owed = true, db.p.ReleaseOwed()
-				return nil
+			// Only circuit STARTS are bootstrap-gated: an active
+			// circuit advances a cheap bounded slice every tick, and
+			// stretching it across bootstrap windows would multiply
+			// the time its allocation bar withholds the chosen
+			// windows from demand.
+			if db.defrag == nil {
+				tick := db.stats.defragTicks.Add(1)
+				if tick%maintFullPassEvery != 0 {
+					db.stats.maintSkips.Add(1)
+					skipped, owed = true, db.p.ReleaseOwed()
+					return nil
+				}
 			}
 		}
-		// Choose FIRST, from the listed walk and whatever is pooled:
-		// a pass with no target must not drain — the whole-log drain
-		// re-lists the entire backlog under the current seq, and
-		// paying that for a no-op scan is pure churn against the
-		// anchored eligibility window.
-		lo, free, ok := db.p.DefragTarget(budget)
-		if !ok {
-			return nil
+		if db.defrag == nil {
+			// No circuit in flight: choose one. The chooser runs
+			// over the listed walk and whatever is pooled — no
+			// drain; a pass with no target must stay a no-op (the
+			// whole-log drain re-lists the entire backlog under the
+			// current seq, pure churn against the anchored
+			// eligibility window when nothing proceeds).
+			wins := db.p.DefragTargets(budget, defragWindowsPerCircuit)
+			if len(wins) == 0 {
+				return nil
+			}
+			names, err := treeNames(tx)
+			if err != nil {
+				return err
+			}
+			c := &defragCircuit{winSize: budget, names: names}
+			for _, w := range wins {
+				c.windows = append(c.windows, tree.RelocWindow{Lo: w.Lo, Hi: w.Hi})
+			}
+			// The circuit's allocation bar spans every batch until
+			// completion: mid-circuit consumption of a chosen window
+			// would fail its completion check for no gain.
+			db.p.SetCircuitExclusions(wins)
+			db.defrag = c
+			for _, w := range wins {
+				rep.Chosen = append(rep.Chosen, w.Lo)
+			}
 		}
-		// With a target chosen, drain: the window's frees must be
-		// pool-held for the unified re-entry, and the relocation's
-		// allocation pulls want the eligible landscape visible.
-		db.p.MaintDrainLog()
-		hi := lo + node.PageID(budget)
-		rep.Window, rep.Size, rep.Free = lo, budget, free
-		db.p.SetMaintExclude(lo, hi)
-		// Deferred so a panicking closure cannot leave the exclusion
-		// clipping every later batch's reuse.
+		c := db.defrag
+		rep.Windows = len(c.windows)
+		// One bounded slice: advance the walk under the visit budget,
+		// spanning tree boundaries while it lasts. Placement inside
+		// the slice is best-fit with the ledger barred (slice-scoped;
+		// workload batches never see it).
+		db.p.SetBestFitPlacement()
 		defer db.p.ClearMaintBound()
-		names, err := treeNames(tx)
-		if err != nil {
-			return err
-		}
-		moved, done, err := relocateAll(tx, names, lo, hi, budget, db.p.MaintCanAlloc)
-		if err != nil {
-			return err
-		}
-		rep.Moved = moved
-		rep.Done = done
-		if done {
-			// The unified re-entry: the window's pooled frees retire
-			// in this same commit, one entry class with the vacated
-			// pages, so the created adjacency coalesces into
-			// contiguous listed runs (REQ-maint-defrag).
-			ids := db.p.PoolDrainRegion(lo, hi)
-			db.p.Retire(ids...)
-			rep.Packed = len(ids)
-			db.stats.defragPacked.Add(uint64(len(ids) + rep.Moved))
-			// Onto the ledger ONLY when the pack actually landed:
-			// Packed == Free is exact — choice, drain, and capture
-			// share this batch and relocation never allocates
-			// in-window — and falls short precisely when the drain's
-			// blocked budget left eligible in-window entries listed
-			// (reachable via explicit DefragStep under live pins). A
-			// short pack ledgered anyway would strand the window:
-			// unchoosable, unpackable, its pages still fragmented.
-			if rep.Packed == free {
-				db.p.MarkPacked(lo, hi)
+		visits := budget * maintVisitsPerBudget
+		relocBudget := budget
+		for c.treeIdx <= len(c.names) && visits > 0 && relocBudget > 0 {
+			var tr *tree.Tree
+			if c.treeIdx == len(c.names) {
+				tr = &tx.reg
+			} else {
+				h, err := tx.Tree(c.names[c.treeIdx])
+				if err != nil {
+					// A dropped tree leaves the snapshot: skip it.
+					c.treeIdx++
+					c.resume = nil
+					continue
+				}
+				tr = h.t
 			}
+			moved, visited, paused, done, err := tr.RelocateCircuitSlice(c.windows, relocBudget, visits, c.resume, db.p.MaintCanAlloc)
+			rep.Moved += moved
+			relocBudget -= moved
+			visits -= visited
+			if err != nil {
+				return err
+			}
+			if done {
+				c.treeIdx++
+				c.resume = nil
+				continue
+			}
+			// No relocation progress at the same pause position: a
+			// wedge candidate (typically placement space — the
+			// headroom check counts pages, not contiguity, and not
+			// the repoint reserve, so space stalls are reachable).
+			// Hysteresis distinguishes the persistent wedge from the
+			// transient same-position pauses compaction
+			// interleavings produce: after maintWedgeSlices
+			// consecutive ones, force the completion check —
+			// unmarked windows re-qualify when space returns.
+			if c.wedgeAdvance(moved, paused) {
+				c.treeIdx = len(c.names) + 1
+				c.resume = nil
+				break
+			}
+			c.resume = paused
+			break
+		}
+		// The duration cap: a circuit that cannot circle its trees
+		// within the slice budget force-completes rather than holding
+		// its allocation bar (and paying a commit per tick) unbounded.
+		c.slices++
+		if c.slices >= maintCircuitSliceCap && c.treeIdx <= len(c.names) {
+			c.treeIdx = len(c.names) + 1
+			c.resume = nil
+		}
+		// Completion: every tree (registry included) traversed.
+		if c.treeIdx > len(c.names) {
+			// Drain once, then verify and re-enter each window: the
+			// unified re-entry — the window's pooled frees retire in
+			// THIS commit, one entry class with the vacated pages, so
+			// adjacency coalesces into contiguous listed runs. A
+			// window short of wholly reclaimable (pin-blocked holes,
+			// drain budget truncation, coverage lost to a staled
+			// resume) is released unmarked and re-qualifies.
+			db.p.MaintDrainLog()
+			for _, w := range c.windows {
+				// The window's reclaimable population at completion
+				// has TWO parts: pool-drained frees, and the
+				// completing slice's own vacated pages — already in
+				// the batch's retire set (they unify with the drained
+				// frees at compose) but invisible to the pool drain.
+				// Counting only the pool shorted every window by its
+				// final-slice lives.
+				already := db.p.RetiredInRange(node.PageID(w.Lo), node.PageID(w.Hi))
+				ids := db.p.PoolDrainRegion(node.PageID(w.Lo), node.PageID(w.Hi))
+				db.p.Retire(ids...)
+				rep.Packed += len(ids) + already
+				if len(ids)+already > c.winSize {
+					// More pool pages than the window holds: a page
+					// is double-listed somewhere — surface the
+					// conservation violation instead of silently
+					// never marking.
+					return fmt.Errorf("pando: window [%d,%d) accounted %d pages of %d — double-listed pages", w.Lo, w.Hi, len(ids)+already, c.winSize)
+				}
+				if len(ids)+already == c.winSize {
+					db.p.MarkPacked(node.PageID(w.Lo), node.PageID(w.Hi))
+					rep.Marked++
+				}
+			}
+			db.stats.defragPacked.Add(uint64(rep.Packed))
+			rep.CircuitDone = true
 		}
 		if rep.Moved > 0 || rep.Packed > 0 {
 			tx.reg.Touch()
 		}
 		return nil
 	})
+	if err == nil && rep.CircuitDone {
+		// The bar clears AFTER the completing commit: its own
+		// machinery (RPL segments, the registry flush) allocates
+		// under the bar per REQ-maint-defrag — clearing inside the
+		// closure let the machinery nibble a window marked moments
+		// earlier. A follow-up committer-confined closure drops it;
+		// the one-batch overhang on marked windows is harmless
+		// (poolTake trims the ledger when demand reaches them).
+		err = db.Update(func(tx *Tx) error {
+			// db.defrag clears INSIDE the closure with the bar: the
+			// field is committer-confined like every other access,
+			// and clearing it on the caller goroutine after a FAILED
+			// follow-up would orphan the bar (no owner, teardown
+			// gated on ownership) — the round-1 leak reborn.
+			db.p.SetCircuitExclusions(nil)
+			db.defrag = nil
+			return nil
+		})
+	}
 	if err == nil && (!skipped || owed) {
 		// A skipped tick committed nothing; the fsync is spent only
 		// when a release is owed (a slot-writing moment applies it).
