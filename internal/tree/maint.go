@@ -41,15 +41,24 @@ var errMaintSpace = fmt.Errorf("maintenance placement space exhausted")
 // below-bound placements: node pages shadow through the ordinary COW
 // path, extent runs copy whole (old runs retire), sidecar pages
 // shadow and relink. canAlloc pre-flights each item against the
-// below-bound free space; budget caps the vacated pages. done=false
+// allocatable free space; budget caps the vacated pages. done=false
 // means the walk stopped early (budget or space) with everything
 // moved so far intact — the next step resumes where content still
 // sits high. moved counts vacated pages.
 func (t *Tree) Relocate(bound node.PageID, budget int, canAlloc func(n, extra int) bool) (moved int, done bool, err error) {
+	return t.RelocateRange(bound, ^node.PageID(0), budget, canAlloc)
+}
+
+// RelocateRange is Relocate over a half-open target window [lo, hi):
+// live content whose pages sit inside the window relocates out of it
+// (REQ-maint-defrag's vacate half; the caller bars allocation into
+// the window). Same machinery, budget, and early-stop contract as
+// Relocate — which is the open-ended [bound, top) special case.
+func (t *Tree) RelocateRange(lo, hi node.PageID, budget int, canAlloc func(n, extra int) bool) (moved int, done bool, err error) {
 	if t.root == 0 {
 		return 0, true, nil
 	}
-	rw := reloWalk{t: t, bound: bound, budget: budget, canAlloc: canAlloc}
+	rw := reloWalk{t: t, lo: lo, hi: hi, budget: budget, canAlloc: canAlloc}
 	nid, changed, err := rw.node(t.root, 0)
 	if changed {
 		// Root updates apply even on an early-stop unwind: frames
@@ -74,7 +83,7 @@ func (t *Tree) Relocate(bound node.PageID, budget int, canAlloc func(n, extra in
 
 type reloWalk struct {
 	t        *Tree
-	bound    node.PageID
+	lo, hi   node.PageID // the target window [lo, hi): pages inside relocate out
 	budget   int
 	canAlloc func(n, extra int) bool
 	moved    int
@@ -147,7 +156,7 @@ func (rw *reloWalk) node(id node.PageID, depth int) (node.PageID, bool, error) {
 		nid, wbuf, writable = wid, wb, true
 		return nil
 	}
-	if id >= rw.bound {
+	if id >= rw.lo && id < rw.hi {
 		if !rw.budgetOK(1) {
 			return id, false, nil
 		}
@@ -165,7 +174,7 @@ func (rw *reloWalk) node(id node.PageID, depth int) (node.PageID, bool, error) {
 	// Sidecar page above the bound: shadow and relink (needs the
 	// branch writable for the id field rewrite).
 	if t.bb != nil {
-		if sid, has := t.bb.Sidecar(&t.cfg, wbuf); has && sid >= rw.bound {
+		if sid, has := t.bb.Sidecar(&t.cfg, wbuf); has && sid >= rw.lo && sid < rw.hi {
 			// TWO placements may happen here — the branch's collateral
 			// shadow (licensed inside shadowSelf) and the sidecar's own
 			// shadow, licensed separately just before it: an unproven
@@ -250,10 +259,10 @@ func (rw *reloWalk) remapExtents(isLeaf bool, shadow func() error, cur func() []
 	var items []item
 	seen := map[node.PageID]struct{}{}
 	collect := func(page node.PageID, content uint64) {
-		// Any overlap with [bound, ...) relocates the whole run — a
-		// straddling run's followers sit above the bound even when
-		// its head does not.
-		if page+node.PageID(node.ExtentRunPages(t.cfg.PageSize, content)) > rw.bound {
+		// Any overlap with the window relocates the whole run — a
+		// straddling run's followers sit inside even when its head
+		// does not.
+		if end := page + node.PageID(node.ExtentRunPages(t.cfg.PageSize, content)); end > rw.lo && page < rw.hi {
 			if _, ok := seen[page]; !ok {
 				seen[page] = struct{}{}
 				items = append(items, item{page, content})

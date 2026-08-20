@@ -414,3 +414,228 @@ func TestReclaimIntervalProperty(t *testing.T) {
 		t.Fatal("no seed exercised the pin-free drain leg — the recycling property went unchecked")
 	}
 }
+
+// TestMaintExcludeClipsPool pins the defrag window's placement bar
+// (REQ-maint-defrag: nothing is allocated into the window being
+// vacated): pool runs inside the exclusion serve nothing, straddlers
+// serve only their prefix below it, and runs past its end serve
+// fully.
+func TestMaintExcludeClipsPool(t *testing.T) {
+	v := newMemVFS()
+	p, err := Open("", Options{PageSize: 4096, MaxSize: 1 << 24, vfs: v})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+
+	// Real frontier above the crafted runs (the pool never serves at
+	// or past highWater).
+	id, buf := p.AllocRun(60)
+	buf[0] = 0x01
+	if err := p.Commit(id); err != nil {
+		t.Fatal(err)
+	}
+	p.Snapshot()
+
+	p.SetMaintExclude(28, 36)
+	defer p.ClearMaintBound()
+	p.freePool = []freeRun{{first: 30, n: 4}, {first: 40, n: 4}, {first: 26, n: 8}}
+
+	// The in-window run must never serve; the run past the window's
+	// end serves; lowest-first would otherwise pick 30.
+	if id, ok := p.poolTake(4); !ok || id == 30 {
+		t.Fatalf("poolTake(4) = %d,%v — an in-window run served (want 40)", id, ok)
+	}
+	// The straddler serves only its below-window prefix (26..28).
+	if id, ok := p.poolTake(2); !ok || id != 26 {
+		t.Fatalf("poolTake(2) = %d,%v, want the straddler's prefix at 26", id, ok)
+	}
+	if _, ok := p.poolTake(3); ok {
+		t.Fatal("poolTake(3) served — only in-window space (or a 2-page prefix remnant) remains")
+	}
+	// Clearing the exclusion restores in-window space: the lowest
+	// remaining run is the straddler's remnant at 28, previously
+	// unservable.
+	p.ClearMaintBound()
+	if id, ok := p.poolTake(4); !ok || id != 28 {
+		t.Fatalf("post-clear poolTake(4) = %d,%v, want the previously excluded 28", id, ok)
+	}
+}
+
+// TestPoolDrainRegionSplitsStraddlers pins PoolDrainRegion's
+// conservation contract directly: a run straddling BOTH ends of the
+// region splits into two kept parts plus the drained middle, with
+// every other run intact — one input producing two outputs must not
+// displace an unread neighbor (the in-place-filter defect dropped
+// the neighbor and kept a part twice: a leak and an alias).
+func TestPoolDrainRegionSplitsStraddlers(t *testing.T) {
+	v := newMemVFS()
+	p, err := Open("", Options{PageSize: 4096, MaxSize: 1 << 24, vfs: v})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	p.freePool = []freeRun{{first: 10, n: 100}, {first: 200, n: 5}}
+	ids := p.PoolDrainRegion(20, 30)
+	if len(ids) != 10 || ids[0] != 20 || ids[9] != 29 {
+		t.Fatalf("drained %v, want exactly [20..29]", ids)
+	}
+	want := []freeRun{{first: 10, n: 10}, {first: 30, n: 80}, {first: 200, n: 5}}
+	if len(p.freePool) != len(want) {
+		t.Fatalf("pool = %v, want %v", p.freePool, want)
+	}
+	for i, r := range want {
+		if p.freePool[i] != r {
+			t.Fatalf("pool[%d] = %v, want %v (full pool %v)", i, p.freePool[i], r, p.freePool)
+		}
+	}
+}
+
+// TestDefragTargetDeterministicTieBreak pins the chooser's selection
+// rule: equal reclaimable counts resolve to the LOWEST window,
+// deterministically — the engine's behavior must be a pure function
+// of its inputs (the DST tier's ground rule), and map-iteration
+// order picking the target was a caught defect. Also pins the
+// exclusions: a wholly-reclaimable window and the meta window are
+// never targets.
+func TestDefragTargetDeterministicTieBreak(t *testing.T) {
+	v := newMemVFS()
+	p, err := Open("", Options{PageSize: 4096, MaxSize: 1 << 24, vfs: v})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	id, buf := p.AllocRun(300)
+	buf[0] = 0x01
+	if err := p.Commit(id); err != nil {
+		t.Fatal(err)
+	}
+	p.Snapshot()
+
+	// Two windows of 8 with EQUAL free counts (4 each), a wholly
+	// free window (8/8), and meta-window frees.
+	p.freePool = []freeRun{
+		{first: 80, n: 4},  // window 10
+		{first: 160, n: 4}, // window 20
+		{first: 240, n: 8}, // window 30 — wholly reclaimable, excluded
+		{first: 1, n: 1},   // window 0 — meta window, excluded
+	}
+	for i := 0; i < 32; i++ {
+		lo, free, ok := p.DefragTarget(8)
+		if !ok || lo != 80 || free != 4 {
+			t.Fatalf("iteration %d: DefragTarget = (%d, %d, %v), want the LOWEST tied window (80, 4, true)", i, lo, free, ok)
+		}
+	}
+}
+
+// TestPoolTakeLedgerTrimsOnConsumption pins the arbitration's final
+// shape: ordinary demand serves lowest-first over every run — packs
+// included, since absorption IS consumption (a class that deferred
+// packs behind transient churn starved the pin residual forever) —
+// and consuming part of a pack TRIMS its ledger entry: the consumed
+// range re-opens, the contiguous remainder stays ledgered (never
+// re-chosen, still barred to defrag placement).
+func TestPoolTakeLedgerTrimsOnConsumption(t *testing.T) {
+	v := newMemVFS()
+	p, err := Open("", Options{PageSize: 4096, MaxSize: 1 << 24, vfs: v})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	id, buf := p.AllocRun(120)
+	buf[0] = 0x01
+	if err := p.Commit(id); err != nil {
+		t.Fatal(err)
+	}
+	p.Snapshot()
+
+	p.MarkPacked(20, 60)
+	p.freePool = []freeRun{{first: 20, n: 40}, {first: 80, n: 4}}
+
+	// Lowest-first, pack included: the pack's prefix serves.
+	if got, ok := p.poolTake(4); !ok || got != 20 {
+		t.Fatalf("poolTake(4) = %d,%v, want the pack's prefix at 20", got, ok)
+	}
+	// The consumed prefix left the ledger; the remainder is still on
+	// it — trimmed, not dropped.
+	if p.inPacked(20, 24) {
+		t.Fatal("the consumed prefix is still ledgered")
+	}
+	if !p.inPacked(24, 60) {
+		t.Fatal("the pack's remainder fell off the ledger — a nibble dropped the whole entry")
+	}
+	// An interior consumption splits the entry (fresh-slice, not
+	// in-place: one input, two outputs).
+	p.strikePacked(30, 40)
+	if p.inPacked(30, 40) {
+		t.Fatal("interior strike left the consumed range ledgered")
+	}
+	if !p.inPacked(24, 30) || !p.inPacked(40, 60) {
+		t.Fatal("interior strike lost a flank")
+	}
+	// Defrag placement still never draws from ledgered space.
+	p.SetMaintExclude(200, 208)
+	defer p.ClearMaintBound()
+	if got, ok := p.poolTake(4); ok && got >= 40 && got < 60 {
+		t.Fatalf("defrag placement drew from a ledgered run at %d", got)
+	}
+}
+
+// TestPackedLedgerRestoresAcrossRollback pins the ledger's batch
+// scoping (both by-value copies): a strike inside a savepoint or an
+// uncommitted batch rolls back WITH the batch — an aliased snapshot
+// would compact through the shared array and restore a stale tail
+// (the struck entry lost, a survivor duplicated).
+func TestPackedLedgerRestoresAcrossRollback(t *testing.T) {
+	v := newMemVFS()
+	p, err := Open("", Options{PageSize: 4096, MaxSize: 1 << 24, vfs: v})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	id, buf := p.AllocRun(120)
+	buf[0] = 0x01
+	if err := p.Commit(id); err != nil {
+		t.Fatal(err)
+	}
+	p.Snapshot()
+
+	strike := func() {
+		p.freePool = []freeRun{{first: 20, n: 8}}
+		if got, ok := p.poolTake(8); !ok || got != 20 {
+			t.Fatalf("poolTake = %d,%v, want the in-ledger run at 20", got, ok)
+		}
+		if p.inPacked(20, 28) {
+			t.Fatal("take did not strike")
+		}
+	}
+	assertLedger := func(when string) {
+		t.Helper()
+		if !p.inPacked(20, 60) || !p.inPacked(70, 100) {
+			t.Fatalf("%s: ledger not restored (packed=%v)", when, p.packed)
+		}
+		if len(p.packed) != 2 {
+			t.Fatalf("%s: ledger holds %d entries, want the 2 originals (%v)", when, len(p.packed), p.packed)
+		}
+	}
+
+	// Savepoint leg: mark, save, strike, roll back.
+	p.MarkPacked(20, 60)
+	p.MarkPacked(70, 100)
+	sp := p.Save()
+	strike()
+	p.RollbackTo(sp)
+	assertLedger("after RollbackTo")
+
+	// Abort leg: the two marks become stable at a publish; a later
+	// batch's strike aborts away.
+	id2, buf2 := p.AllocRun(1)
+	buf2[0] = 0x01
+	if err := p.Commit(id2); err != nil {
+		t.Fatal(err)
+	}
+	p.Snapshot()
+	strike()
+	p.Abort()
+	assertLedger("after Abort")
+}

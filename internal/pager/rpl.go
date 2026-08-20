@@ -401,7 +401,16 @@ func (p *Pager) MaintDrainLog() {
 // run's below-bound prefix is servable; the remainder stays pooled
 // (release candidate or re-retired remainder — never handed out).
 func (p *Pager) poolTake(n int) (node.PageID, bool) {
-	best := -1
+	// Ordinary demand serves lowest-first over EVERY run, packs
+	// included: absorption of a packed residual IS its consumption,
+	// and a class that deferred packs behind transient churn starved
+	// absorption entirely (churn always supplies a preferred run).
+	// Nibbles are harmless — prefix consumption leaves the remainder
+	// contiguous and the ledger TRIMS rather than drops, so the
+	// window is never re-chosen for re-packing. Defrag placement
+	// (maintBestFit) picks the SMALLEST fitting run instead, with
+	// ledger runs barred outright by maintClip.
+	best, bestLen := -1, 0
 	for i, r := range p.freePool {
 		hi := r.first + node.PageID(r.n)
 		// Belt for the frontier invariant: the pool must never serve
@@ -411,14 +420,20 @@ func (p *Pager) poolTake(n int) (node.PageID, bool) {
 		if hi > p.highWater {
 			hi = p.highWater
 		}
-		if p.maintBound != 0 && hi > p.maintBound {
-			hi = p.maintBound
-		}
+		hi = p.maintClip(r.first, hi)
 		if r.first >= hi || int(hi-r.first) < n {
 			continue
 		}
-		if best < 0 || r.first < p.freePool[best].first {
-			best = i
+		if best < 0 {
+			best, bestLen = i, int(hi-r.first)
+			continue
+		}
+		if p.maintBestFit {
+			if l := int(hi - r.first); l < bestLen || (l == bestLen && r.first < p.freePool[best].first) {
+				best, bestLen = i, l
+			}
+		} else if r.first < p.freePool[best].first {
+			best, bestLen = i, int(hi-r.first)
 		}
 	}
 	if best < 0 {
@@ -426,6 +441,17 @@ func (p *Pager) poolTake(n int) (node.PageID, bool) {
 	}
 	r := p.freePool[best]
 	id := r.first
+	// Normal demand consuming pages inside a packed window TRIMS its
+	// ledger entry: the consumed range re-opens while the remainder
+	// run — still contiguous — stays ledgered; only full consumption
+	// re-opens the window to packing. (Defrag's own placement never
+	// reaches here for a ledger window — maintClip bars it while
+	// maintBestFit is set.) The inPacked guard keeps the common
+	// no-overlap take at a binary search, no rebuild — this is the
+	// hot allocation path the round-7 collapse lived on.
+	if !p.maintBestFit && p.inPacked(id, id+node.PageID(n)) {
+		p.strikePacked(id, id+node.PageID(n))
+	}
 	if r.n == n {
 		p.freePool[best] = p.freePool[len(p.freePool)-1]
 		p.freePool = p.freePool[:len(p.freePool)-1]

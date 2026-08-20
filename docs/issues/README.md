@@ -17,13 +17,19 @@ be pulled in; a bare number names a chunk of the active plan
   apply-batch pattern and space amplification under a long-lived pin,
   pando vs Pebble on identical traces; further comparisons and the swap
   acceptance parked alongside. *Lands: 15.*
-- **[pin-era-fragmentation](pin-era-fragmentation.md)** — the pinned
-  working set's churn frees as scattered singles the allocator's
-  contiguous-run demand cannot use, stranding a working-set-sized
-  lump per pin episode (accumulates across episodes; ~374-398MB at
-  a 1m pin in the committed A/B runs); the direction is a defragmenting
-  maintenance step (run-packing relocation), its own spec-level
-  design. *Lands: 16c.*
+- **[maintenance-objective-predicate](maintenance-objective-predicate.md)**
+  — the scheduler approximates "objective attainable / progress
+  made" five ways across two cadences (tail-free probe,
+  release-delta idle, defrag target existence, completed-pack idle,
+  pin deferral); the collapse is one attainability surface with one
+  cadence over it. Scheduling structure only. *Lands: user
+  decision.*
+- **[reclaim-size-index](reclaim-size-index.md)** — packed residuals
+  never absorb because demand's contiguity path (pull-until-fit)
+  resets the FIFO queue on every miss, so large reclaimed runs never
+  age to the cursor; the direction is a size-aware index over
+  reclaimable space, its own spec-level allocator design. *Lands:
+  user decision.*
 - **[subset-persistence-crash-model](subset-persistence-crash-model.md)**
   — both crash harnesses (memVFS, simulation host) model unsynced writes
   as all-lost; real power loss persists arbitrary subsets. The engine's

@@ -101,6 +101,8 @@ type dbStats struct {
 	maintSteps                                               atomic.Uint64
 	maintTicks                                               atomic.Uint64 // loop-private: cadenced ticks only, carries the loop's bootstrap window
 	maintCalls                                               atomic.Uint64 // explicit CompactStep calls only, carries their drain amortization window
+	defragTicks                                              atomic.Uint64 // loop-private: cadenced defrag ticks, carries its bootstrap window
+	defragPacked                                             atomic.Uint64 // pages made contiguous by completed packs (vacated + re-entered)
 	maintIdle                                                atomic.Bool   // last step produced no frontier release
 	maintSkips, maintTailFree                                atomic.Uint64
 	// reusedPages mirrors the pager's counter: written by the committer
@@ -169,11 +171,12 @@ type Stats struct {
 	SweptPages     uint64 // leaked pages a sweep re-entered into reclamation
 	ScrubbedPages  uint64 // node pages a scrub re-verified
 	ScrubFaults    uint64 // digest mismatches scrubs surfaced
-	RelocatedPages uint64 // pages compaction steps vacated off the tail
+	RelocatedPages uint64 // pages maintenance relocation vacated (compaction off the tail, defrag out of its window)
 	ReleasedPages  uint64 // pages released by frontier lowering
-	MaintSteps     uint64 // compaction steps run — loop ticks and explicit calls
-	MaintSkips     uint64 // loop ticks the idle cadence declined (no walk, no drain, no commit)
+	MaintSteps     uint64 // compaction/defrag steps run — loop ticks and explicit calls
+	MaintSkips     uint64 // loop ticks the idle cadences declined (no walk, no drain, no commit)
 	MaintTailFree  uint64 // steps whose tail-free probe reported releasable
+	DefragPacked   uint64 // pages made contiguous by completed defrag packs
 }
 
 // update is one queued Update closure and its reply channel; a
@@ -423,6 +426,7 @@ func (db *DB) Stats() Stats {
 		MaintSteps:     db.stats.maintSteps.Load(),
 		MaintSkips:     db.stats.maintSkips.Load(),
 		MaintTailFree:  db.stats.maintTailFree.Load(),
+		DefragPacked:   db.stats.defragPacked.Load(),
 	}
 }
 

@@ -195,6 +195,16 @@ func (p *Pager) PinStats() (pins uint64, states uint64, oldest uint64) {
 	return pins, states, oldest
 }
 
+// LivePins reports whether any snapshot pin is live, exposed for
+// maintenance scheduling: a defrag pack's re-entered runs carry
+// conservative alloc seqs that EVERY pin at or below the commit seq
+// blocks — head pins included, which the alloc-tracking flag
+// (lagging pins only) misses at exactly the boundary that matters.
+func (p *Pager) LivePins() bool {
+	_, states, _ := p.PinStats()
+	return states > 0
+}
+
 // anchorSeq reads the anchor under the same lock as every floor scan.
 func (p *Pager) anchorSeq() uint64 {
 	p.snapsMu.Lock()

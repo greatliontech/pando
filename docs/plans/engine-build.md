@@ -65,11 +65,14 @@ Derived from docs/specs/overview.md and docs/specs/file-format.md.
       during-pin p99 inflation (~200ms vs 38ms) from the chunk-16
       A/B pairs; profiling-driven (tmpfs discriminator + pprof),
       fix at the located cause.
-- [ ] 16c. Defragmenting maintenance step per
-      docs/issues/pin-era-fragmentation.md: spec the run-packing
-      relocation (interval-rule-safe), implement under the
-      maintenance budget; target: post-release convergence to trend
-      and no cross-episode accumulation.
+- [x] 16c. Defragmenting maintenance step (REQ-maint-defrag): spec
+      the run-packing relocation (interval-rule-safe), implement
+      under the maintenance budget. The convergence-to-trend target
+      was falsified at scale — absorption is blocked by the
+      allocator's pull-until-fit queue resets, not by packing — and
+      routes to docs/issues/reclaim-size-index.md; what landed:
+      packs at zero steady-state cost (pin=0 parity), pin=1m
+      throughput +36%, and the diagnosis.
 - [ ] 16d. Final pin-schedule collection on the fixed engine (one
       spend, after 16b+16c render interim numbers obsolete) +
       results corpus rewrite (README, JOINT.md).

@@ -172,14 +172,34 @@ type Pager struct {
 	quarantined atomic.Uint64 // read and reset off the write path
 	reusedPages uint64
 
-	// Maintenance state. maintBound, when nonzero, bars reuse
-	// allocation from handing back ids at or above it (a compaction
-	// step's target boundary — REQ-maint-compact); releaseArmed asks
+	// Maintenance state. The exclusion [exclLo, exclHi), when set
+	// (exclHi != 0), bars reuse allocation from handing back ids
+	// inside it — a compaction step's target boundary
+	// (REQ-maint-compact, exclusion open-ended to the top) or a
+	// defrag step's window (REQ-maint-defrag); releaseArmed asks
 	// the next slot-writing moment to lower the frontier over a
 	// pool-held tail (REQ-maint-release); pendingShrink is a file
 	// truncation owed after the slot naming the lowered frontier is
 	// durable.
-	maintBound   node.PageID
+	exclLo, exclHi node.PageID
+	// maintBestFit, while set (a defrag step), makes poolTake prefer
+	// the SMALLEST fitting run instead of the lowest: relocation
+	// destinations fill stranded singles first and never break a
+	// contiguous run while a smaller one fits — the non-undo clause
+	// of REQ-maint-defrag (a step's placement must not dismantle the
+	// contiguity earlier packs created).
+	maintBestFit bool
+	// packed is the completed-pack ledger (REQ-maint-defrag's
+	// non-undo clause): windows the chooser skips and defrag
+	// placement never draws from, struck when normal demand starts
+	// consuming them. Sorted insertion is not required — entries are
+	// few and every scan is linear and order-independent.
+	packed []pageRange
+	// packedStable is the ledger AS OF the last successful publish,
+	// by value: Abort restores it wholesale (a failed batch's marks
+	// and strikes both roll back; a length-based truncation would
+	// resurrect duplicates once a strike had shrunk the live slice).
+	packedStable []pageRange
 	releaseArmed bool
 	// A release computed by an open batch stages here; a successful
 	// publish promotes it to the pending (owed) fields, which only a
@@ -756,6 +776,7 @@ type Savepoint struct {
 	frozen     node.PageID
 	blockedLen int
 	blockedUse int
+	packed     []pageRange
 }
 
 // Save opens a savepoint: pages allocated before it freeze (mutating
@@ -770,6 +791,11 @@ func (p *Pager) Save() Savepoint {
 		pool:       append([]freeRun(nil), p.freePool...),
 		frozen:     p.frozen,
 		blockedLen: len(p.blocked), blockedUse: p.blockedUsed,
+		// By value, like pool: strikes only DROP entries, so within a
+		// batch len(p.packed) can fall below any recorded watermark —
+		// a length-based truncation would re-extend over the
+		// compacted array, resurrecting stale duplicates.
+		packed: append([]pageRange(nil), p.packed...),
 	}
 	p.frozen = p.highWater
 	clear(p.sinceReused)
@@ -817,6 +843,7 @@ func (p *Pager) RollbackTo(sp Savepoint) {
 	// batch from starving its own later pulls.
 	p.blocked = p.blocked[:sp.blockedLen]
 	p.blockedUsed = sp.blockedUse
+	p.packed = sp.packed
 	p.highWater = sp.hw
 	p.frozen = sp.frozen
 }
@@ -1000,6 +1027,11 @@ func (p *Pager) doRelease() {
 		return
 	}
 	w += segReserve
+	// Released pages leave the ledger too: past the lowered frontier
+	// their ids can be re-handed out by fresh growth, which never
+	// strikes — a stale entry would name live pages (harm bounded to
+	// chooser/placement skips, but nothing else could ever clear it).
+	p.strikePacked(w, ^node.PageID(0))
 	// w now sits segReserve pages above a run start — usually mid-run.
 	// The straddling run SPLITS at w: its below-w prefix stays pooled
 	// (the segment reserve), its at-or-above-w tail releases. Keeping
@@ -1088,8 +1120,52 @@ func (p *Pager) applyShrink() {
 // bound, pulling eligible log entries as needed — the step's
 // pre-flight check before each relocation item (extra carries the
 // walk's ancestor-shadow reservation).
-func (p *Pager) SetMaintBound(bound node.PageID) { p.maintBound = bound }
-func (p *Pager) ClearMaintBound()                { p.maintBound = 0 }
+func (p *Pager) SetMaintBound(bound node.PageID) { p.exclLo, p.exclHi = bound, ^node.PageID(0) }
+func (p *Pager) ClearMaintBound()                { p.exclLo, p.exclHi, p.maintBestFit = 0, 0, false }
+
+// SetMaintExclude bars reuse allocation from the half-open window
+// [lo, hi) — a defrag step's target (REQ-maint-defrag: nothing is
+// allocated INTO the window being vacated). Cleared by
+// ClearMaintBound like the open-ended compaction bound.
+func (p *Pager) SetMaintExclude(lo, hi node.PageID) {
+	p.exclLo, p.exclHi = lo, hi
+	p.maintBestFit = true
+}
+
+// maintClip returns the servable prefix end for a pool run
+// [first, hi) under the maintenance exclusion: a run starting below
+// the exclusion serves up to it; one starting inside serves nothing
+// (prefix semantics — the pool serves from a run's first page); one
+// starting at or past the exclusion's end serves fully.
+func (p *Pager) maintClip(first, hi node.PageID) node.PageID {
+	if p.exclHi == 0 {
+		return hi
+	}
+	clip := func(lo, xhi node.PageID) {
+		if first >= lo && first < xhi {
+			hi = first
+		} else if first < lo && hi > lo {
+			hi = lo
+		}
+	}
+	clip(p.exclLo, p.exclHi)
+	// The ledger bar is DEFRAG'S alone: only the step that created a
+	// pack is barred from drawing on it (once the stranded singles
+	// are gone, the smallest fitting run is a packed run, and serving
+	// it would hand the chooser its next target forever). Every other
+	// placement — compaction's below-bound pool included — joins
+	// normal demand in poolTake's prefer-then-last-resort class, and
+	// consuming a pack strikes it. Applying the bar to compaction
+	// wedged it self-lockingly: its placement pool IS the packed low
+	// space, and with candidates clipped before selection no strike
+	// could ever fire to clear the ledger.
+	if p.maintBestFit {
+		for _, r := range p.packed {
+			clip(r.lo, r.hi)
+		}
+	}
+	return hi
+}
 
 func (p *Pager) MaintCanAlloc(n, extra int) bool {
 	// Bound-aware demand pull: eligibility is judged on the
@@ -1118,9 +1194,7 @@ func (p *Pager) MaintCanAlloc(n, extra int) bool {
 func (p *Pager) maintWindow(n int) (run bool, total int) {
 	for _, r := range p.freePool {
 		lo, hi := r.first, r.first+node.PageID(r.n)
-		if p.maintBound != 0 && hi > p.maintBound {
-			hi = p.maintBound
-		}
+		hi = p.maintClip(lo, hi)
 		if lo >= hi {
 			continue
 		}
@@ -1247,6 +1321,9 @@ func (p *Pager) stampDigest(b []byte) {
 // verification is about content, not durability) and batch-state
 // recycling.
 func (p *Pager) finishPublish() {
+	// The ledger's batch boundary: this (now successful) batch's
+	// marks and strikes become the stable set Abort restores.
+	p.packedStable = append(p.packedStable[:0], p.packed...)
 	if p.stagedShrink != 0 {
 		p.pendingShrink = p.stagedShrink
 		p.pendingReleased += p.stagedReleased
@@ -1351,6 +1428,9 @@ func (p *Pager) Abort() {
 	p.freePool = nil
 	p.blocked = nil
 	p.blockedUsed = 0
+	// The ledger is batch-scoped like every other maintenance intent:
+	// a failed batch's marks and strikes both roll back.
+	p.packed = append(p.packed[:0:0], p.packedStable...)
 	// Only the failed batch's own staged release rolls back; an owed
 	// (published) release survives — a checkpoint-only batch aborts
 	// by design on its way to the pager checkpoint that applies it.

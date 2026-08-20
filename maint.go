@@ -303,6 +303,7 @@ func (db *DB) compactStep(budget int, cadenced bool) (CompactReport, error) {
 		return rep, fmt.Errorf("pando: compaction budget %d", budget)
 	}
 	relBefore := db.p.ReleasedPages()
+	skipped, owed := false, false
 	err := db.Update(func(tx *Tx) error {
 		// A skipped tick verified nothing and must not claim
 		// completion: Done stays false (the next full pass renders
@@ -320,6 +321,7 @@ func (db *DB) compactStep(budget int, cadenced bool) (CompactReport, error) {
 		}
 		if cadenced && db.stats.maintIdle.Load() && !tailFree && window%maintFullPassEvery != 0 {
 			db.stats.maintSkips.Add(1)
+			skipped, owed = true, db.p.ReleaseOwed()
 			return nil
 		}
 		// Arm before this step's own commit: prior steps' retirements
@@ -355,32 +357,11 @@ func (db *DB) compactStep(budget int, cadenced bool) (CompactReport, error) {
 				// Deferred so a panicking closure cannot leave the
 				// bound clipping every later batch's reuse.
 				defer db.p.ClearMaintBound()
-				relocate := func(t *tree.Tree) error {
-					if remaining <= 0 {
-						attemptDone = false
-						return nil
-					}
-					moved, d, err := t.Relocate(bound, remaining, db.p.MaintCanAlloc)
-					rep.Moved += moved
-					remaining -= moved
-					if !d {
-						attemptDone = false
-					}
-					return err
-				}
-				// Every named tree through its transaction handle
-				// (roots flow into the registry flush), then the
-				// registry itself.
-				for _, name := range names {
-					h, err := tx.Tree(name)
-					if err != nil {
-						return err
-					}
-					if err := relocate(h.t); err != nil {
-						return err
-					}
-				}
-				return relocate(&tx.reg)
+				moved, d, err := relocateAll(tx, names, bound, ^node.PageID(0), remaining, db.p.MaintCanAlloc)
+				rep.Moved += moved
+				remaining -= moved
+				attemptDone = d
+				return err
 			}
 			if err := attempt(); err != nil {
 				return err
@@ -427,13 +408,16 @@ func (db *DB) compactStep(budget int, cadenced bool) (CompactReport, error) {
 		rep.Done = done
 		return nil
 	})
-	if err == nil {
+	if err == nil && (!skipped || owed) {
 		// The checkpoint advances the anchor (and so the reclaim
 		// floor) past this step's retirements, letting the NEXT
 		// step's commit pull and release them; it also applies any
 		// shrink whose naming slot just became durable. The arm
 		// itself is set only inside the step's closure — pager
-		// maintenance state is the write path's.
+		// maintenance state is the write path's. A skipped tick
+		// committed nothing and skips the fsync too — unless a
+		// release is owed, which only a slot-writing moment can
+		// apply.
 		if cerr := db.Checkpoint(); cerr != nil {
 			err = cerr
 		}
@@ -456,6 +440,43 @@ func (db *DB) compactStep(budget int, cadenced bool) (CompactReport, error) {
 }
 
 // treeNames lists every registry entry name in the transaction's view.
+// relocateAll runs one budgeted relocation pass over every named
+// tree (through its transaction handle, so roots flow into the
+// registry flush) and then the registry itself, targeting the window
+// [lo, hi). done=false when any tree stopped early on budget or
+// space. The ONE per-tree relocation loop both maintenance steps
+// share (compaction is the open-ended window special case).
+func relocateAll(tx *Tx, names []string, lo, hi node.PageID, budget int, canAlloc func(n, extra int) bool) (moved int, done bool, err error) {
+	remaining := budget
+	done = true
+	relocate := func(t *tree.Tree) error {
+		if remaining <= 0 {
+			done = false
+			return nil
+		}
+		m, d, err := t.RelocateRange(lo, hi, remaining, canAlloc)
+		moved += m
+		remaining -= m
+		if !d {
+			done = false
+		}
+		return err
+	}
+	for _, name := range names {
+		h, err := tx.Tree(name)
+		if err != nil {
+			return moved, false, err
+		}
+		if err := relocate(h.t); err != nil {
+			return moved, false, err
+		}
+	}
+	if err := relocate(&tx.reg); err != nil {
+		return moved, false, err
+	}
+	return moved, done, nil
+}
+
 func treeNames(tx *Tx) ([]string, error) {
 	c := tx.reg.Cursor()
 	var names []string
@@ -497,6 +518,7 @@ func (db *DB) startMaintenance(opt MaintenanceOptions) {
 			}
 			if opt.CompactBudget > 0 {
 				_, _ = db.compactStep(opt.CompactBudget, true)
+				_, _ = db.defragStep(opt.CompactBudget, true)
 			}
 			if opt.ScrubEvery > 0 && n%opt.ScrubEvery == 0 {
 				_, _ = db.Scrub()
@@ -512,4 +534,145 @@ func (db *DB) stopMaintenance() {
 	close(db.maint.stop)
 	db.maint.wg.Wait()
 	db.maint = nil
+}
+
+// DefragReport is one defragmentation step's outcome.
+type DefragReport struct {
+	Window node.PageID // chosen window's first page (meaningless when Size is 0)
+	Size   int         // window size in pages; 0 = no pack-worthy window existed
+	Free   int         // reclaimable pages the chooser saw in the window (the pack's payoff bound)
+	Moved  int         // live pages vacated out of the window
+	Packed int         // already-free pages re-entered unified with the vacated ones
+	Done   bool        // relocation finished under budget; pin-BLOCKED in-window pages (neither live nor poolable) can still hole the pack until release
+}
+
+// DefragStep converts stranded fragmented free space into contiguous
+// reusable runs (REQ-maint-defrag): it drains the eligible log, picks
+// the aligned budget-sized window with the most reclaimable pages,
+// relocates the window's live content out (never allocating into the
+// window), and — when the window fully vacates — re-retires its
+// pooled frees in the same commit so batch coalescing lists the
+// window as contiguous runs. Unconditional: every call runs its full
+// pass; the background loop's cadence policy lives in its private
+// tick, never here.
+func (db *DB) DefragStep(budget int) (DefragReport, error) {
+	return db.defragStep(budget, false)
+}
+
+// defragStep is DefragStep's body. cadenced (the background loop's
+// private mode) runs the pass at the BOOTSTRAP cadence only — every
+// maintFullPassEvery-th tick — never per-tick: packing is a repair
+// job over STRANDED fragmentation (a pin episode's residue), and a
+// per-tick cadence turned transient churn fragmentation into
+// make-work whose whole-log drain and scans measured a 40x
+// throughput collapse at scale (the pass drains the entire eligible
+// backlog into the pool and walks it; churn re-fragments faster than
+// packing pays off, and demand would have consumed the transient
+// frees anyway). A pin defers the pass without consuming the
+// bootstrap slot. The fixed cadence's drain rate is
+// CompactBudget / (maintFullPassEvery x MaintenanceOptions.Interval)
+// — both terms the consumer's (defaults in startMaintenance), so
+// whether a pin episode's stranded residual drains before the next
+// episode arrives depends entirely on that configuration; the
+// cadence that instead accelerates against an observed stranded
+// lump (without re-arming the per-tick collapse) is the
+// attainability-predicate design
+// docs/issues/maintenance-objective-predicate.md carries, with the
+// worked rates for the known configurations.
+func (db *DB) defragStep(budget int, cadenced bool) (DefragReport, error) {
+	var rep DefragReport
+	if budget <= 0 {
+		return rep, fmt.Errorf("pando: defrag budget %d", budget)
+	}
+	skipped, owed := false, false
+	err := db.Update(func(tx *Tx) error {
+		db.stats.maintSteps.Add(1)
+		if cadenced {
+			// ANY live pin blocks every entry a pack would emit:
+			// the pack's merged runs carry conservative alloc seqs
+			// (drained frees are absent from the tracking map, so
+			// alloc 0 — the interval then covers every pin at or
+			// below the commit seq, head pins included). The pack is
+			// pure cost until release, so the loop defers — without
+			// consuming the bootstrap window or touching the idle
+			// flag. Explicit calls remain the caller's choice.
+			// The pin check runs FIRST so a deferred tick does not
+			// consume its bootstrap slot: release is followed by a
+			// bootstrap tick within one window, not two.
+			if db.p.LivePins() {
+				db.stats.maintSkips.Add(1)
+				skipped, owed = true, db.p.ReleaseOwed()
+				return nil
+			}
+			tick := db.stats.defragTicks.Add(1)
+			if tick%maintFullPassEvery != 0 {
+				db.stats.maintSkips.Add(1)
+				skipped, owed = true, db.p.ReleaseOwed()
+				return nil
+			}
+		}
+		// Choose FIRST, from the listed walk and whatever is pooled:
+		// a pass with no target must not drain — the whole-log drain
+		// re-lists the entire backlog under the current seq, and
+		// paying that for a no-op scan is pure churn against the
+		// anchored eligibility window.
+		lo, free, ok := db.p.DefragTarget(budget)
+		if !ok {
+			return nil
+		}
+		// With a target chosen, drain: the window's frees must be
+		// pool-held for the unified re-entry, and the relocation's
+		// allocation pulls want the eligible landscape visible.
+		db.p.MaintDrainLog()
+		hi := lo + node.PageID(budget)
+		rep.Window, rep.Size, rep.Free = lo, budget, free
+		db.p.SetMaintExclude(lo, hi)
+		// Deferred so a panicking closure cannot leave the exclusion
+		// clipping every later batch's reuse.
+		defer db.p.ClearMaintBound()
+		names, err := treeNames(tx)
+		if err != nil {
+			return err
+		}
+		moved, done, err := relocateAll(tx, names, lo, hi, budget, db.p.MaintCanAlloc)
+		if err != nil {
+			return err
+		}
+		rep.Moved = moved
+		rep.Done = done
+		if done {
+			// The unified re-entry: the window's pooled frees retire
+			// in this same commit, one entry class with the vacated
+			// pages, so the created adjacency coalesces into
+			// contiguous listed runs (REQ-maint-defrag).
+			ids := db.p.PoolDrainRegion(lo, hi)
+			db.p.Retire(ids...)
+			rep.Packed = len(ids)
+			db.stats.defragPacked.Add(uint64(len(ids) + rep.Moved))
+			// Onto the ledger ONLY when the pack actually landed:
+			// Packed == Free is exact — choice, drain, and capture
+			// share this batch and relocation never allocates
+			// in-window — and falls short precisely when the drain's
+			// blocked budget left eligible in-window entries listed
+			// (reachable via explicit DefragStep under live pins). A
+			// short pack ledgered anyway would strand the window:
+			// unchoosable, unpackable, its pages still fragmented.
+			if rep.Packed == free {
+				db.p.MarkPacked(lo, hi)
+			}
+		}
+		if rep.Moved > 0 || rep.Packed > 0 {
+			tx.reg.Touch()
+		}
+		return nil
+	})
+	if err == nil && (!skipped || owed) {
+		// A skipped tick committed nothing; the fsync is spent only
+		// when a release is owed (a slot-writing moment applies it).
+		if cerr := db.Checkpoint(); cerr != nil {
+			err = cerr
+		}
+	}
+	db.stats.relocatedPages.Add(uint64(rep.Moved))
+	return rep, err
 }

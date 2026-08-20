@@ -274,6 +274,51 @@ drawn there re-enter the log unconsumed, exactly the FIFO remainder
 rule of REQ-reclaim-consume, while the step's commit machinery
 (retired-page-log segments, the registry flush) allocates normally.
 
+**REQ-maint-defrag** (behavior): A defragmentation step MUST convert
+stranded fragmented free space into contiguous reusable runs: over a
+bounded window of the page-id space it relocates the window's live
+content out — through exactly REQ-maint-compact's machinery
+(ordinary copy-on-write rewrites, extent runs copied whole, referents
+updated, vacated pages retired, nothing allocated INTO the window) —
+and re-enters the window's already-reclaimable pages into the log
+under the consuming commit's seq unified with the vacated ones, so
+that adjacent pages coalesce into single entries (merged entries
+carry the OLDEST member's alloc seq — the conservative widening
+REQ-reclaim-log already mandates; an established-safe free page
+re-entered this way trades immediate eligibility for contiguity,
+never soundness). After a completed pass over a window whose live
+content fits the step's budget, the window's pages are listed as
+contiguous runs — servable to multi-page demand once eligible under
+REQ-reclaim-interval. A step's own placement preserves earlier
+packs: relocation destinations fill the smallest fitting free runs,
+never breaking a larger run while a smaller one serves, so
+contiguity once created survives later steps and repeated steps over
+a quiescent database terminate at no-pack-worthy-window — completed
+packs are progress the cadence can trust. The preservation binds the
+defrag step ALONE: to every other consumer — demand allocation and
+REQ-maint-compact's below-bound placement alike — a pack is ordinary
+reclaimable space, served exactly like any run; its ABSORPTION is
+its consumption, and any preference deferring packs behind other
+free sources starves that absorption (transient churn always
+supplies a competitor). Partial consumption re-opens only the
+consumed range — the remainder run is still contiguous and still a
+pack. An absolute bar would starve compaction, whose placement pool
+is exactly the packed low space. The step's commit
+machinery (retired-page-log segments, the registry flush) allocates
+normally, as in REQ-maint-compact. Bounded by the caller budget;
+publishes as a normal commit; every reclamation invariant applies.
+
+> Fragmentation is the one thing FIFO re-listing cannot heal:
+> batch-side coalescing merges only ids adjacent in page-id space,
+> and stranded singles (pin-era churn's residue) have no adjacency
+> to merge. Relocation is what CREATES adjacency; the unified
+> re-entry is what keeps the vacated and already-free pages in one
+> entry class so the created adjacency survives into the log. This
+> is also what restores a reachable objective to maintenance
+> scheduling: with contiguous runs re-entering service, multi-page
+> demand stops falling through to the allocation frontier, and a
+> quiescent tail becomes releasable again.
+
 **REQ-maint-release** (behavior): When every page at and above a
 boundary is free — reclaimed and held unallocated — a commit MAY
 lower the allocation frontier to that boundary and shrink the file to

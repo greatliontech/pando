@@ -951,7 +951,7 @@ func TestMaintTailFree(t *testing.T) {
 func TestMaintCanAllocBoundAware(t *testing.T) {
 	p := maintProbePager(t)
 	const floor = 50
-	p.maintBound = 20
+	p.SetMaintBound(20)
 	defer p.ClearMaintBound()
 
 	// Above-bound run listed first, below-bound run deeper in the log:
