@@ -73,21 +73,26 @@ Derived from docs/specs/overview.md and docs/specs/file-format.md.
       routes to docs/issues/reclaim-size-index.md; what landed:
       packs at zero steady-state cost (pin=0 parity), pin=1m
       throughput +36%, and the diagnosis.
-- [ ] 16e. Fresh composed-engine profile/attribution pass on the
-      current engine (the last full pass predates 16/16b/16c's
-      reclaim changes): re-rank the optimization targets, settle the
-      during-pin p99 delta (88 vs 63ms, unexplained).
+- [x] 16e. Fresh composed-engine profile/attribution pass on the
+      current engine; re-rank the optimization targets and settle
+      the during-pin p99 question.
+- [x] 16g. Maintenance-walk reference scan: a node-tier fast path
+      enumerating page references from entry headers without full
+      DecodeAll (oracle: identical refs, property-tested) +
+      allocation reuse in remapExtents.
+- [ ] 16g2. Circuit walks: visit-bounded resumable relocation slices
+      over the tree, packing the chooser's top-M windows per circuit
+      — one traversal amortized across many packs (volume / M); spec
+      the completion semantics (Done/MarkPacked per circuit, not per
+      pass).
 - [ ] 16f. Reclaim size-index per docs/issues/reclaim-size-index.md:
       spec the size-aware path to large reclaimed runs (replaces
       pull-until-fit's whole-backlog chase), implement; target: the
       pin residual absorbs, the per-miss queue reset goes, steady
       frontier bleed shrinks.
-- [ ] 16g. Decode-path optimization pass: ivlDecodeGroup + TypeOf
-      hold ~48% of CPU on every profile this campaign; profile-
-      guided work in the interleaved-leaf reader.
-- [ ] 16h. Index-amp follow-up iff the 16e/16f re-ranked profile
-      still shows it above the noise (~95x local amp after
-      index-only buffering; interacts with 16f).
+- [ ] 16h. Index-amp follow-up iff the post-16g/16f profile still
+      shows it above the noise (~95x local amp after index-only
+      buffering; interacts with 16f).
 - [ ] 16d. Final collection on the settled engine (one spend, after
       every optimization that would invalidate it) + results corpus
       rewrite (README, JOINT.md).

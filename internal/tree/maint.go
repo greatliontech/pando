@@ -7,11 +7,14 @@ import (
 )
 
 // Maintenance walks: the reachable set (the sweep's mark phase and
-// the scrub's itinerary) and budget-bounded relocation off the file
-// tail (compaction). Reach rides the shared visit enumeration
-// (visit.go) read-only; the relocation walk keeps its own frame
-// discipline here — it alone mutates, shadowing copy-on-write under
-// placement bounds — and consumes only nodeRefs.
+// the scrub's itinerary) and budget-bounded relocation over a target
+// window (compaction off the tail, defrag packing). Reach rides the
+// shared visit enumeration (visit.go) read-only; the relocation walk
+// keeps its own frame discipline here — it alone mutates, shadowing
+// copy-on-write under placement bounds — and enumerates refs through
+// the node tier's header-only typed scan, children through nodeRefs
+// (the split and its divergence guard are stated in visit.go's
+// preamble).
 
 // Reach visits every page reachable from the tree's root: node pages
 // through page, extent runs (key and value) through run as (head,
@@ -81,9 +84,19 @@ func (t *Tree) RelocateRange(lo, hi node.PageID, budget int, canAlloc func(n, ex
 	return rw.moved, !rw.stopped, nil
 }
 
+// relocItem is one collected extent-run candidate.
+type relocItem struct {
+	page    node.PageID
+	content uint64 // content byte length
+}
+
 type reloWalk struct {
-	t        *Tree
-	lo, hi   node.PageID // the target window [lo, hi): pages inside relocate out
+	t      *Tree
+	lo, hi node.PageID // the target window [lo, hi): pages inside relocate out
+	// items/seen are the collection scratch, reused across every node
+	// the walk visits (cleared per node).
+	items    []relocItem
+	seen     map[node.PageID]struct{}
 	budget   int
 	canAlloc func(n, extra int) bool
 	moved    int
@@ -251,29 +264,44 @@ func (t *Tree) bset(buf []byte, i int, id node.PageID) {
 func (rw *reloWalk) remapExtents(isLeaf bool, shadow func() error, cur func() []byte) error {
 	t := rw.t
 	// Collect the refs first: the remap pass must not allocate while
-	// walking page bytes (writeExtent may recycle buffers).
-	type item struct {
-		page    node.PageID
-		content uint64 // content byte length
+	// walking page bytes (writeExtent may recycle buffers). The
+	// collection reuses walk-scoped scratch (items/seen), cleared per
+	// node — fresh maps per node dominated allocation. SOUND ONLY
+	// because this function completes before rw.node recurses: a call
+	// under the recursion would clear a parent frame's collection
+	// mid-use (the kids slice below cannot be hoisted for the same
+	// reason, inverted). The per-node dedup itself is defensive: the
+	// writer mints a fresh extent per overflow value and the loader
+	// promotes rather than re-encodes, so no legal page repeats a
+	// head (the overflow SEPARATOR KEY's extent is the minted case
+	// the argument covers) — a dedup-removal mutant survives on that
+	// uniqueness (attested), and the clear preserves the per-node
+	// contract regardless.
+	if rw.seen == nil {
+		rw.seen = map[node.PageID]struct{}{}
 	}
-	var items []item
-	seen := map[node.PageID]struct{}{}
+	rw.items = rw.items[:0]
+	clear(rw.seen)
 	collect := func(page node.PageID, content uint64) {
 		// Any overlap with the window relocates the whole run — a
 		// straddling run's followers sit inside even when its head
 		// does not.
 		if end := page + node.PageID(node.ExtentRunPages(t.cfg.PageSize, content)); end > rw.lo && page < rw.hi {
-			if _, ok := seen[page]; !ok {
-				seen[page] = struct{}{}
-				items = append(items, item{page, content})
+			if _, ok := rw.seen[page]; !ok {
+				rw.seen[page] = struct{}{}
+				rw.items = append(rw.items, relocItem{page, content})
 			}
 		}
 	}
-	t.nodeRefs(cur(), isLeaf,
-		func(ke *node.KeyExtentRef) { collect(ke.Page, uint64(ke.Len)-uint64(t.inlineT)) },
-		func(ve node.ExtentRef) { collect(ve.Page, ve.Len) },
-		nil)
-	if len(items) == 0 {
+	if isLeaf {
+		t.leaf.ExtentRefs(&t.cfg, cur(),
+			func(ke node.KeyExtentRef) { collect(ke.Page, uint64(ke.Len)-uint64(t.inlineT)) },
+			func(ve node.ExtentRef) { collect(ve.Page, ve.Len) })
+	} else {
+		t.branch.SepExtentRefs(&t.cfg, cur(),
+			func(ke node.KeyExtentRef) { collect(ke.Page, uint64(ke.Len)-uint64(t.inlineT)) })
+	}
+	if len(rw.items) == 0 {
 		return nil
 	}
 	// Shadow BEFORE copying: a copied run whose ref rewrite then
@@ -284,7 +312,7 @@ func (rw *reloWalk) remapExtents(isLeaf bool, shadow func() error, cur func() []
 		return err
 	}
 	remap, err := rw.copyRuns(func(f func(node.PageID, uint64)) {
-		for _, it := range items {
+		for _, it := range rw.items {
 			f(it.page, it.content)
 		}
 	})

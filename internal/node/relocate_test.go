@@ -160,3 +160,142 @@ func TestRemapExtentsProperty(t *testing.T) {
 		}
 	})
 }
+
+// TestExtentRefsProperty pins the read-only reference scan to the
+// decode walks: over generated pages of every layout, ExtentRefs /
+// SepExtentRefs must enumerate exactly the references DecodeAll
+// surfaces — same pages, same lengths, same multiset — while never
+// touching the page (byte-identical before and after). The scan
+// shares its traversal with RemapExtents, so the remap property test
+// and this one pin the shared walk from both sides.
+func TestExtentRefsProperty(t *testing.T) {
+	c := &Config{PageSize: 4096, GroupTarget: 4, InlineT: 32}
+	if err := c.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	rng := rand.New(rand.NewPCG(0x5EF5, 7))
+
+	entries := func(n int) []Entry {
+		es := make([]Entry, 0, n)
+		for i := 0; i < n; i++ {
+			k := []byte(fmt.Sprintf("key/%06d/%08x", i, rng.Uint32()))
+			e := Entry{Key: k}
+			switch i % 4 {
+			case 0:
+				e.Val = []byte(fmt.Sprintf("val-%d", i))
+			case 1:
+				e.ValExt = &ExtentRef{Page: PageID(1000 + i), Len: uint64(200 + i)}
+			case 2:
+				long := append(k, bytes.Repeat([]byte{byte(i)}, 60)...)
+				e.Key = long
+				e.KeyExt = &KeyExtentRef{Page: PageID(5000 + i), Len: uint32(len(long))}
+				e.ValExt = &ExtentRef{Page: PageID(9000 + i), Len: uint64(100 + i)}
+			case 3:
+				e.Val = bytes.Repeat([]byte{0xAB}, 40+i%17)
+			}
+			es = append(es, e)
+		}
+		return es
+	}
+	type ref struct {
+		page PageID
+		l    uint64
+		key  bool
+	}
+
+	t.Run("leaves", func(t *testing.T) {
+		for _, l := range []interface {
+			Build(*Config, []byte, []Entry) int
+			DecodeAll(*Config, []byte, *[]byte, func(k, v []byte, ke *KeyExtentRef, ve *ExtentRef))
+			ExtentRefs(*Config, []byte, func(KeyExtentRef), func(ExtentRef))
+		}{LeafInterleaved{}, LeafSegregated{}} {
+			for trial := 0; trial < 8; trial++ {
+				page := make([]byte, c.PageSize)
+				n := l.Build(c, page, entries(6+trial*4))
+				if n == 0 {
+					t.Fatal("build placed nothing")
+				}
+				orig := append([]byte(nil), page...)
+				var kb []byte
+				want := map[ref]int{}
+				l.DecodeAll(c, page, &kb, func(_, _ []byte, ke *KeyExtentRef, ve *ExtentRef) {
+					if ke != nil {
+						want[ref{ke.Page, uint64(ke.Len), true}]++
+					}
+					if ve != nil {
+						want[ref{ve.Page, ve.Len, false}]++
+					}
+				})
+				got := map[ref]int{}
+				l.ExtentRefs(c, page,
+					func(ke KeyExtentRef) { got[ref{ke.Page, uint64(ke.Len), true}]++ },
+					func(ve ExtentRef) { got[ref{ve.Page, ve.Len, false}]++ })
+				if len(got) != len(want) {
+					t.Fatalf("%T trial %d: %d distinct refs scanned, decode surfaces %d", l, trial, len(got), len(want))
+				}
+				for r, n := range want {
+					if got[r] != n {
+						t.Fatalf("%T trial %d: ref %+v scanned %d times, decode surfaces %d", l, trial, r, got[r], n)
+					}
+				}
+				if !bytes.Equal(page, orig) {
+					t.Fatalf("%T trial %d: the scan mutated the page", l, trial)
+				}
+			}
+		}
+	})
+
+	t.Run("branches", func(t *testing.T) {
+		seps := func(n int) []Sep {
+			ss := make([]Sep, 0, n)
+			for i := 0; i < n; i++ {
+				k := []byte(fmt.Sprintf("sep/%06d", i*7))
+				s := Sep{Key: k, Ptr: PageID(100 + i)}
+				if i%3 == 2 {
+					long := append(k, bytes.Repeat([]byte{byte(i)}, 50)...)
+					s.Key = long
+					s.KeyExt = &KeyExtentRef{Page: PageID(7000 + i), Len: uint32(len(long))}
+				}
+				ss = append(ss, s)
+			}
+			return ss
+		}
+		for _, b := range []interface {
+			Build(*Config, []byte, []Sep, PageID) int
+			DecodeAll(*Config, []byte, *[]byte, func(Sep))
+			SepExtentRefs(*Config, []byte, func(KeyExtentRef))
+		}{BranchPlain{}, BranchSegregated{}, BranchBuffered{}} {
+			for trial := 0; trial < 8; trial++ {
+				page := make([]byte, c.PageSize)
+				// n ≡ 0 mod 3 puts an overflow separator at the LAST
+				// slot (i%3==2 at i=n-1), covering the sentinel
+				// arithmetic segbSlot(c, page, i+1) at the boundary.
+				n := b.Build(c, page, seps(6+trial*3), 1)
+				if n == 0 {
+					t.Fatal("build placed nothing")
+				}
+				orig := append([]byte(nil), page...)
+				var kb []byte
+				want := map[ref]int{}
+				b.DecodeAll(c, page, &kb, func(s Sep) {
+					if s.KeyExt != nil {
+						want[ref{s.KeyExt.Page, uint64(s.KeyExt.Len), true}]++
+					}
+				})
+				got := map[ref]int{}
+				b.SepExtentRefs(c, page, func(ke KeyExtentRef) { got[ref{ke.Page, uint64(ke.Len), true}]++ })
+				if len(got) != len(want) {
+					t.Fatalf("%T trial %d: %d distinct refs scanned, decode surfaces %d", b, trial, len(got), len(want))
+				}
+				for r, n := range want {
+					if got[r] != n {
+						t.Fatalf("%T trial %d: ref %+v scanned %d times, decode surfaces %d", b, trial, r, got[r], n)
+					}
+				}
+				if !bytes.Equal(page, orig) {
+					t.Fatalf("%T trial %d: the scan mutated the page", b, trial)
+				}
+			}
+		}
+	})
+}

@@ -30,6 +30,11 @@ be pulled in; a bare number names a chunk of the active plan
   age to the cursor; the direction is a size-aware index over
   reclaimable space, its own spec-level allocator design. *Lands:
   user decision.*
+- **[typed-scan-completion](typed-scan-completion.md)** — Reach and
+  the relocation walk's child enumeration still pay full DecodeAll
+  per node; the same visit-offset collapse the ref scan landed
+  finishes them and restores visit.go's one-enumeration claim.
+  *Lands: 16g2.*
 - **[subset-persistence-crash-model](subset-persistence-crash-model.md)**
   — both crash harnesses (memVFS, simulation host) model unsynced writes
   as all-lost; real power loss persists arbitrary subsets. The engine's

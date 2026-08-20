@@ -6,16 +6,21 @@ import (
 	"github.com/greatliontech/pando/internal/node"
 )
 
-// One structural enumeration serves every walk over a tree's physical
-// footprint: the drop walk (visit to retire), the reach walk (visit to
-// mark — the sweep's reachability, the scrub's itinerary), and the
-// relocation walk's per-node ref and child collection. The traversal
+// One structural enumeration serves the whole-footprint walks: the
+// drop walk (visit to retire) and the reach walk (visit to mark —
+// the sweep's reachability, the scrub's itinerary). The traversal
 // shape — branch children via Ptr0 plus DecodeAll, separator key
 // extents, leaf entry key/value extents, sidecar pages on buffered
-// branches — is written once here; a walk that re-implemented it could
-// silently diverge on one element class (a sidecar, a straddling run)
-// and leak or miss pages. Relocation alone mutates, so it keeps its
-// own frame discipline in maint.go and consumes only nodeRefs.
+// branches — is written once here; a walk that re-implemented it
+// could silently diverge on one element class (a sidecar, a
+// straddling run) and leak or miss pages. The relocation walk is the
+// deliberate exception: it enumerates REFS through the node tier's
+// header-only typed scan (ExtentRefs/SepExtentRefs — full DecodeAll
+// per node per pass measured ~30% of steady-state CPU) and takes
+// only CHILDREN from nodeRefs; divergence between the scan and the
+// decode is pinned per layout by the refs-vs-decode differential
+// (node.TestExtentRefsProperty), which is the guard this split
+// stands on.
 
 // visitFuncs receives a subtree's elements in deterministic DFS order:
 // the node page, its sidecar (buffered branches), its extent refs in

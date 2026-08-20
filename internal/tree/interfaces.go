@@ -56,6 +56,10 @@ type Leaf interface {
 	// a writable page — geometry untouched; the maintenance tier's
 	// relocation primitive.
 	RemapExtents(c *node.Config, page []byte, remap func(node.PageID) (node.PageID, bool)) int
+	// ExtentRefs enumerates every extent reference read-only over the
+	// same walk RemapExtents rewrites through — the maintenance
+	// reference scan (no key reconstruction, no allocation).
+	ExtentRefs(c *node.Config, page []byte, keyExt func(node.KeyExtentRef), valExt func(node.ExtentRef))
 }
 
 // Branch is the branch half of the node algebra. Every operation works
@@ -110,6 +114,9 @@ type Branch interface {
 	// RemapSepExtents rewrites every remapped separator key-extent
 	// head id in place on a writable page.
 	RemapSepExtents(c *node.Config, page []byte, remap func(node.PageID) (node.PageID, bool)) int
+	// SepExtentRefs enumerates separator key-extent references
+	// read-only over RemapSepExtents' walk.
+	SepExtentRefs(c *node.Config, page []byte, keyExt func(node.KeyExtentRef))
 }
 
 // BufferedBranch is the optional message-buffer capability a Branch
