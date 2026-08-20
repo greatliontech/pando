@@ -282,6 +282,12 @@ func (p *Pager) Fold(s *Shard) {
 			pid := a.first + node.PageID(j)
 			p.pageVerified.clear(pid)
 			p.runVerified.clear(pid)
+			if p.trackAllocs {
+				// Shard allocations belong to the same publishing
+				// batch (REQ-reclaim-alloc-tracking); recorded here on
+				// the leader — shards never touch the shared map.
+				p.allocSeqs[pid] = p.meta.Seq + 1
+			}
 		}
 		p.batchAllocs = append(p.batchAllocs, a)
 	}

@@ -81,3 +81,57 @@ bindings {
   role: BINDING_ROLE_TESTS
   shape_hash: "d2eb8fcab2377956d629e3baabfcc2062a699d87eb2fd1b6162897187725f2f9"
 }
+
+bindings {
+  requirement_id: "REQ-reclaim-interval"
+  content_hash: "521d60b891d04beaea33d9851fc84636bf890ac10cd97447060a13cea349896d"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/pager.TestPinAwareReuse"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "a32beaa8451d8839b078dc1f3cb693452c86d9d5db9008872f65b5b231c61d08"
+}
+
+bindings {
+  requirement_id: "REQ-reclaim-interval"
+  content_hash: "521d60b891d04beaea33d9851fc84636bf890ac10cd97447060a13cea349896d"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/pager.TestPinnedReadsSurviveChurnReuse"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "c0c6087fcda7fe9382534d024342bdddf51f7e2f27195ed5b5f7787be04416db"
+}
+
+bindings {
+  requirement_id: "REQ-reclaim-interval"
+  content_hash: "521d60b891d04beaea33d9851fc84636bf890ac10cd97447060a13cea349896d"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/pager.pinBlocked"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "c0484be88ea13d7c8e3f648833158a41edf2eb63e47f3d3676cf680bdc991060"
+}
+
+bindings {
+  requirement_id: "REQ-reclaim-alloc-tracking"
+  content_hash: "23a208d490e70853ff19b38a3c2c124fae642bd79c635e659e51a1cff8dde4ac"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/pager.TestAllocTrackingToggle"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "55fedf71af8a9e05b3d3ff68b1da5ccd3699d9a823542665a92c493b7a6eab0b"
+}
+
+bindings {
+  requirement_id: "REQ-reclaim-alloc-tracking"
+  content_hash: "23a208d490e70853ff19b38a3c2c124fae642bd79c635e659e51a1cff8dde4ac"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/pager.Pager.evalAllocTracking"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "0ec219dad83e43484a9fc53668076a807407986f2febe1263913445e3ee5a0b5"
+}
+
+bindings {
+  requirement_id: "REQ-reclaim-consume"
+  content_hash: "c9a31c60a8196a05330f18f30793371daa19a5673fd0c289c669c7e2cffda6f7"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/pager.TestBlockedRelistPreservesAlloc"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "9172bf1078fa049d7f98ce89a2b3d879ca085e4a01678903c8f8eac6904a6b79"
+}

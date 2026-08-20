@@ -91,7 +91,27 @@ func (s *Snap) Refs() int64 {
 // view and enters it into the epoch list. Must be called from the write
 // path's goroutine (it reads pager state); the returned Snap itself is
 // safe for any goroutine.
-func (p *Pager) Snapshot() *Snap {
+func (p *Pager) Snapshot() *Snap { return p.SnapshotPublish(nil) }
+
+// SnapshotPublish is Snapshot with an atomic publication step: store,
+// when non-nil, runs inside the same critical section that enters the
+// snap into the epoch list. Must be called from the write path's
+// goroutine (it reads pager state). The store must be non-blocking
+// and must not re-enter the pager or take allocMu: it runs under
+// snapsMu (not reentrant; every floor scan and Stats call needs it),
+// and the established lock order is allocMu before snapsMu — an
+// atomic-pointer store is the intended shape. Entry and publication
+// being one atomic step is what makes the drain's transient-pin
+// argument complete: a
+// drain from another goroutine (a Stats caller, the maintenance loop)
+// either runs before entry — the predecessor is still the list's
+// newest and survives — or after publication, when revalidation
+// against the new snap catches any reader still holding the
+// predecessor. Split in two, the predecessor is interior and unpinned
+// inside the window, a concurrent drain drops it, and a validated pin
+// can then settle on a dropped snap — invisible to every floor scan,
+// the exact failure REQ-reclaim-pin exists to prevent.
+func (p *Pager) SnapshotPublish(store func(*Snap)) *Snap {
 	p.snapsMu.Lock()
 	defer p.snapsMu.Unlock()
 	s := &Snap{
@@ -108,6 +128,9 @@ func (p *Pager) Snapshot() *Snap {
 	}
 	p.drainSnapsLocked()
 	p.snaps = append(p.snaps, s)
+	if store != nil {
+		store(s)
+	}
 	return s
 }
 
@@ -122,10 +145,36 @@ func (p *Pager) drainSnaps() {
 }
 
 func (p *Pager) drainSnapsLocked() {
-	for len(p.snaps) > 1 && p.snaps[0].Refs() == 0 {
-		p.snaps[0] = nil
-		p.snaps = p.snaps[1:]
+	// Every unpinned entry except the newest is dropped — interior
+	// ones included. Under the validated-pin protocol
+	// (REQ-reclaim-pin) a pin can only SETTLE on the newest published
+	// state: an Acquire on any older entry fails revalidation and
+	// retries, so a dropped entry can never be read through. (A
+	// mid-protocol reader may transiently pin a dropped entry; its
+	// revalidation then fails and the pin is released unread — the
+	// same argument that lets this drain drop head entries. The
+	// argument needs publication to be atomic with epoch-list entry:
+	// SnapshotPublish runs the store in this same critical section,
+	// so no drain can run between the two.) This is
+	// what keeps the epoch list O(live pinned states + 1) instead of
+	// O(commits) behind a long-lived pin.
+	if len(p.snaps) < 2 {
+		return
 	}
+	// In-place filter over the same backing array: the write index
+	// never passes the read index, so no live entry is overwritten
+	// before it is visited.
+	kept := p.snaps[:0]
+	last := len(p.snaps) - 1
+	for i, sn := range p.snaps {
+		if i == last || sn.Refs() > 0 {
+			kept = append(kept, sn)
+		}
+	}
+	for i := len(kept); i < len(p.snaps); i++ {
+		p.snaps[i] = nil
+	}
+	p.snaps = kept
 }
 
 // PinStats reports the open-snapshot picture: live pins summed over
@@ -144,6 +193,32 @@ func (p *Pager) PinStats() (pins uint64, states uint64, oldest uint64) {
 		}
 	}
 	return pins, states, oldest
+}
+
+// anchorSeq reads the anchor under the same lock as every floor scan.
+func (p *Pager) anchorSeq() uint64 {
+	p.snapsMu.Lock()
+	defer p.snapsMu.Unlock()
+	return p.anchor
+}
+
+// reclaimGate reads the anchor and the live pinned seqs in ONE lock
+// pass — the eligibility inputs for a batch's pulls. The committer
+// memoizes it per batch (invalidated at compose): a pin acquired
+// after the read lands on the newest published state, which no
+// consumable entry's interval can contain, and a release missed by
+// the memo only keeps an entry conservatively blocked one batch
+// longer.
+func (p *Pager) reclaimGate() (anchor uint64, pins []uint64) {
+	p.snapsMu.Lock()
+	defer p.snapsMu.Unlock()
+	p.drainSnapsLocked()
+	for _, sn := range p.snaps {
+		if sn.Refs() > 0 {
+			pins = append(pins, sn.meta.Seq)
+		}
+	}
+	return p.anchor, pins
 }
 
 // ReclaimFloor is the largest seq whose retired pages are reusable:

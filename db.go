@@ -201,7 +201,7 @@ func Open(path string, opt Options) (*DB, error) {
 	}
 	db.viewPool.New = func() any { return &Tx{} }
 	db.writeTx = &Tx{}
-	db.committed.Store(p.Snapshot())
+	p.SnapshotPublish(db.committed.Store)
 	db.wg.Add(1)
 	go db.committer()
 	if opt.Maintenance != nil {
@@ -690,7 +690,11 @@ func (db *DB) runBatch(batch []*update) {
 			db.stats.commits.Add(1)
 			db.stats.retiredPages.Add(retired)
 			db.stats.reusedPages.Store(db.p.ReusedPages())
-			db.committed.Store(db.p.Snapshot())
+			// Atomic with epoch-list entry: a two-step publication
+			// opens a window where a concurrent drain drops the
+			// predecessor while readers can still revalidate onto it
+			// (see SnapshotPublish).
+			db.p.SnapshotPublish(db.committed.Store)
 		}
 	} else {
 		db.p.Abort()

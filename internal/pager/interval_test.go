@@ -1,0 +1,416 @@
+package pager
+
+import (
+	"fmt"
+	"math/rand"
+	"testing"
+
+	"github.com/greatliontech/pando/internal/node"
+)
+
+// churn runs one allocate-retire commit: allocates a fresh root page,
+// retires the given ids, commits, publishes. Returns the new page.
+func churn(t *testing.T, p *Pager, retire ...node.PageID) node.PageID {
+	t.Helper()
+	id, buf := p.AllocRun(1)
+	buf[0] = 0x01
+	p.Retire(retire...)
+	if err := p.Commit(id); err != nil {
+		t.Fatal(err)
+	}
+	p.Snapshot()
+	return id
+}
+
+// TestPinAwareReuse pins the interval rule's payoff
+// (REQ-reclaim-interval): pages born AFTER a live pin are invisible
+// to it and must be reused while the pin is held — the allocation
+// frontier stops growing under churn — while a page the pinned state
+// references is never handed out until release.
+func TestPinAwareReuse(t *testing.T) {
+	v := newMemVFS()
+	p, err := Open("", Options{PageSize: 4096, MaxSize: 1 << 24, vfs: v})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+
+	seed := churn(t, p)
+	s := p.Snapshot()
+	stp := s.Acquire()
+	pinnedSeq := s.Seq()
+	defer func() {
+		if stp >= 0 {
+			s.Release(stp)
+		}
+	}()
+
+	// Retire the pinned state's page: its interval covers the pin, so
+	// it must stay off-limits for the pin's whole life.
+	prev := churn(t, p, seed)
+
+	// Warmup: the pin lags once the anchor passes it (every-commit
+	// mode anchors per commit), and alloc tracking engages at the
+	// following compose — churn pages born from here carry real
+	// alloc seqs.
+	for i := 0; i < 4; i++ {
+		prev = churn(t, p, prev)
+	}
+	if !p.trackAllocs {
+		t.Fatalf("alloc tracking did not engage under a lagging pin (pinned seq %d, anchor %d)", pinnedSeq, p.anchorSeq())
+	}
+
+	// Steady churn while the pin is HELD: born-after pages must
+	// recycle, so the frontier stops growing. (Under the old floor
+	// rule every one of these rounds grew the file — the 13x pin
+	// slope the r1-m2 collection measured.)
+	hwBefore := p.highWater
+	for i := 0; i < 40; i++ {
+		next := churn(t, p, prev)
+		if next == seed {
+			t.Fatalf("pinned-state page %d handed out while pinned", seed)
+		}
+		prev = next
+	}
+	grown := int(p.highWater - hwBefore)
+	if grown > 8 {
+		t.Fatalf("frontier grew %d pages across 40 churn rounds under a pin — born-after pages are not being reused", grown)
+	}
+
+	// Release: the pinned state's page becomes eligible again.
+	s.Release(stp)
+	stp = -1
+	seen := map[node.PageID]bool{}
+	for i := 0; i < 8; i++ {
+		next := churn(t, p, prev)
+		seen[next] = true
+		prev = next
+	}
+	if !seen[seed] {
+		t.Fatalf("released page %d never came back out of the allocator (allocated %v)", seed, seen)
+	}
+}
+
+// TestPinnedReadsSurviveChurnReuse is the safety half: while churn
+// recycles born-after pages under a live pin, the pinned state's
+// bytes must stay intact — reuse must never touch a page whose
+// interval covers the pin.
+func TestPinnedReadsSurviveChurnReuse(t *testing.T) {
+	v := newMemVFS()
+	p, err := Open("", Options{PageSize: 4096, MaxSize: 1 << 24, vfs: v})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+
+	// A recognizable pinned page.
+	id, buf := p.AllocRun(1)
+	buf[0] = 0x01
+	for i := 16; i < len(buf); i++ {
+		buf[i] = 0x5A
+	}
+	if err := p.Commit(id); err != nil {
+		t.Fatal(err)
+	}
+	p.Snapshot()
+	s := p.Snapshot()
+	stp := s.Acquire()
+	defer s.Release(stp)
+
+	prev := churn(t, p, id) // retire the pinned page under the pin
+	reuseBefore := p.ReusedPages()
+	for i := 0; i < 60; i++ {
+		prev = churn(t, p, prev)
+		got := s.Page(id)
+		if got == nil || got[0] != 0x01 || got[len(got)-1] != 0x5A {
+			t.Fatalf("pinned page %d bytes changed under churn at round %d", id, i)
+		}
+	}
+	if p.ReusedPages() == reuseBefore {
+		t.Fatal("no reuse happened under the pin — the safety property was not exercised")
+	}
+}
+
+// TestBlockedRelistPreservesAlloc pins REQ-reclaim-consume's blocked
+// path: an entry whose interval covers the pin is re-listed at the
+// tail with its ORIGINAL alloc seq — never reused while pinned, and
+// eligible again after release because the preserved interval clears.
+func TestBlockedRelistPreservesAlloc(t *testing.T) {
+	v := newMemVFS()
+	p, err := Open("", Options{PageSize: 4096, MaxSize: 1 << 24, vfs: v})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+
+	// Track from the start: a first pin makes the engine record alloc
+	// seqs, so the victim's entry carries a REAL alloc seq (the
+	// preserved-interval claim is vacuous over alloc 0).
+	warm := p.Snapshot()
+	wstp := warm.Acquire()
+	prev := churn(t, p)
+	prev = churn(t, p, prev)
+	if !p.trackAllocs {
+		t.Fatal("tracking did not engage")
+	}
+	victim := churn(t, p, prev) // victim has a recorded alloc seq
+	warm.Release(wstp)
+
+	// Pin the state that references victim, then retire victim: its
+	// entry's interval covers the pin.
+	s := p.Snapshot()
+	stp := s.Acquire()
+	released := false
+	defer func() {
+		if !released {
+			s.Release(stp)
+		}
+	}()
+	prev = churn(t, p, victim)
+
+	// Churn forces pulls past the blocked entry; it must cycle to the
+	// tail with alloc preserved, never surface as an allocation.
+	for i := 0; i < 30; i++ {
+		next := churn(t, p, prev)
+		if next == victim {
+			t.Fatalf("blocked page %d reused while its interval covers the pin", victim)
+		}
+		prev = next
+	}
+	// The victim's run must still be listed somewhere with its alloc
+	// seq intact (nonzero and below the retire seq).
+	found := false
+	p.walkListed(p.cursorSeg, p.cursorEnt, func(e rplEntry) {
+		if e.first <= victim && victim < e.first+node.PageID(e.count) {
+			found = true
+			if e.alloc == 0 || e.alloc >= e.seq {
+				t.Fatalf("blocked entry lost its interval: alloc=%d seq=%d", e.alloc, e.seq)
+			}
+		}
+	})
+	if !found {
+		t.Fatalf("blocked page %d fell out of the log (conservation)", victim)
+	}
+
+	// The re-listed chain must survive a reboot: re-stamping blocked
+	// entries under the consuming seq is what keeps the segment's
+	// non-decreasing RetireSeq order — an entry carried forward under
+	// its old seq quarantines the segment at open.
+	s.Release(stp)
+	released = true
+	if err := p.Close(); err != nil {
+		t.Fatal(err)
+	}
+	rp, err := Open("", Options{PageSize: 4096, MaxSize: 1 << 24, vfs: v.reboot()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rp.Close()
+	if q := rp.Quarantined(); q != 0 {
+		t.Fatalf("reboot quarantined %d segments — the re-listed chain is malformed on disk", q)
+	}
+}
+
+// TestAllocTrackingToggle pins REQ-reclaim-alloc-tracking's gating:
+// recording engages only under a lagging pin and the map clears when
+// the last one goes.
+func TestAllocTrackingToggle(t *testing.T) {
+	v := newMemVFS()
+	p, err := Open("", Options{PageSize: 4096, MaxSize: 1 << 24, vfs: v})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+
+	prev := churn(t, p)
+	prev = churn(t, p, prev)
+	if p.trackAllocs {
+		t.Fatal("tracking on with no pins")
+	}
+	s := p.Snapshot()
+	stp := s.Acquire()
+	prev = churn(t, p, prev) // pin lags; compose flips tracking on...
+	prev = churn(t, p, prev)
+	if !p.trackAllocs {
+		t.Fatal("tracking did not engage under a lagging pin")
+	}
+	prev = churn(t, p, prev) // ...and recording starts the NEXT batch
+	if len(p.allocSeqs) == 0 {
+		t.Fatal("tracking on but nothing recorded")
+	}
+	s.Release(stp)
+	prev = churn(t, p, prev)
+	churn(t, p, prev)
+	if p.trackAllocs || len(p.allocSeqs) != 0 {
+		t.Fatalf("tracking did not disengage after release: on=%v map=%d", p.trackAllocs, len(p.allocSeqs))
+	}
+}
+
+// TestCoalesceMergesOldestAlloc pins the merge rule for retired runs:
+// adjacent pages born in DIFFERENT batches coalesce into one entry
+// carrying the OLDEST member's alloc seq. Taking the newest instead
+// narrows the run's live interval — a pin taken between the two
+// births would stop covering the older page and its bytes could be
+// handed out while still referenced.
+func TestCoalesceMergesOldestAlloc(t *testing.T) {
+	v := newMemVFS()
+	p, err := Open("", Options{PageSize: 4096, MaxSize: 1 << 24, vfs: v})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+
+	churn(t, p)
+	s := p.Snapshot()
+	stp := s.Acquire()
+	defer s.Release(stp)
+	// No-retire batches: nothing enters the free pool, so successive
+	// allocations stay on the frontier (adjacent ids), and composeRPL
+	// early-returns (no blocked churn to disturb the chain).
+	churn(t, p)
+	churn(t, p)
+	if !p.trackAllocs {
+		t.Fatal("tracking did not engage under the lagging pin")
+	}
+
+	a := churn(t, p) // born batch i
+	b := churn(t, p) // born batch i+1
+	if b != a+1 {
+		t.Fatalf("frontier allocations not adjacent: a=%d b=%d", a, b)
+	}
+	allocA, allocB := p.allocSeqs[a], p.allocSeqs[b]
+	if allocA == 0 || allocB == 0 || allocA >= allocB {
+		t.Fatalf("births not in distinct recorded batches: allocA=%d allocB=%d", allocA, allocB)
+	}
+
+	churn(t, p, a, b) // retire together: one merged run
+	found := false
+	p.walkListed(p.cursorSeg, p.cursorEnt, func(e rplEntry) {
+		if e.first == a && e.count == 2 {
+			found = true
+			if e.alloc != allocA {
+				t.Fatalf("merged run alloc=%d, want oldest member's %d (newest is %d)", e.alloc, allocA, allocB)
+			}
+		}
+	})
+	if !found {
+		t.Fatalf("retired run [%d,%d] not listed as one merged entry", a, b)
+	}
+}
+
+// TestReclaimIntervalProperty is the for-all witness for the interval
+// rule (REQ-reclaim-interval) and blocked re-listing
+// (REQ-reclaim-consume): under a randomized schedule of churn,
+// retirement, pin acquisition, and release, a page handed back out by
+// the allocator never has a live pin inside its true [alloc, retire)
+// interval (the model tracks every page's real birth and retirement
+// seqs — a lost or narrowed interval anywhere in the coalesce /
+// re-list / consume path surfaces here as an unsafe hand-out), no
+// live page is ever double-allocated, and once every pin is released
+// the backlog recycles (the frontier stops growing under drain).
+func TestReclaimIntervalProperty(t *testing.T) {
+	drained := 0
+	for seed := int64(1); seed <= 6; seed++ {
+		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
+			rng := rand.New(rand.NewSource(seed))
+			v := newMemVFS()
+			p, err := Open("", Options{PageSize: 4096, MaxSize: 1 << 24, vfs: v})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer p.Close()
+
+			born := map[node.PageID]uint64{}       // live pages -> birth seq
+			retired := map[node.PageID][2]uint64{} // retired, not yet reused -> [alloc, retire)
+			type pin struct {
+				s   *Snap
+				stp int
+				seq uint64
+			}
+			var pins []pin
+
+			step := func(retire ...node.PageID) {
+				id, buf := p.AllocRun(1)
+				buf[0] = 0x01
+				if _, live := born[id]; live {
+					t.Fatalf("live page %d handed out again", id)
+				}
+				if iv, was := retired[id]; was {
+					for _, pn := range pins {
+						if iv[0] <= pn.seq && pn.seq < iv[1] {
+							t.Fatalf("page %d reused with live pin %d inside its interval [%d,%d)", id, pn.seq, iv[0], iv[1])
+						}
+					}
+					delete(retired, id)
+				}
+				p.Retire(retire...)
+				if err := p.Commit(id); err != nil {
+					t.Fatal(err)
+				}
+				seq := p.Snapshot().Seq()
+				born[id] = seq
+				for _, r := range retire {
+					retired[r] = [2]uint64{born[r], seq}
+					delete(born, r)
+				}
+			}
+
+			step() // seed
+			for i := 0; i < 300; i++ {
+				switch op := rng.Intn(10); {
+				case op < 2 && len(pins) < 4: // acquire
+					s := p.Snapshot()
+					pins = append(pins, pin{s: s, stp: s.Acquire(), seq: s.Seq()})
+				case op == 2 && len(pins) > 0: // release
+					j := rng.Intn(len(pins))
+					pins[j].s.Release(pins[j].stp)
+					pins = append(pins[:j], pins[j+1:]...)
+				default: // churn, retiring a random subset of live pages
+					var rt []node.PageID
+					for id := range born {
+						if rng.Intn(3) == 0 {
+							rt = append(rt, id)
+						}
+						if len(rt) == 6 {
+							break
+						}
+					}
+					step(rt...)
+				}
+			}
+
+			for _, pn := range pins {
+				pn.s.Release(pn.stp)
+			}
+			pins = nil
+			if len(retired) < 40 {
+				return // not enough backlog for a meaningful drain check
+			}
+			drained++
+			// Drain: with no pins, the backlog must recycle — churn is
+			// served from reclaimed pages, not the frontier.
+			var last node.PageID
+			for id := range born {
+				last = id
+				break
+			}
+			step(last) // flush the release into a commit
+			hw := p.highWater
+			for i := 0; i < 30; i++ {
+				for id := range born {
+					last = id
+					break
+				}
+				step(last)
+			}
+			if grown := int(p.highWater - hw); grown > 8 {
+				t.Fatalf("frontier grew %d pages during pin-free drain — backlog not recycling", grown)
+			}
+		})
+	}
+	// The drain leg is schedule-dependent (backlog size varies by
+	// seed); it must not be silently skipped across the whole sweep.
+	if drained == 0 {
+		t.Fatal("no seed exercised the pin-free drain leg — the recycling property went unchecked")
+	}
+}

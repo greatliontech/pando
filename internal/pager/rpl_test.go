@@ -588,7 +588,7 @@ func TestQuarantineCycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// A fragmented retirement wide enough for two segments (cap 203).
+	// A fragmented retirement wide enough for two segments (cap 145).
 	var frag []node.PageID
 	for i := 0; i < 500; i++ {
 		id, buf := p.AllocRun(1)
@@ -652,7 +652,7 @@ func TestConservationLargeChurn(t *testing.T) {
 	var liveOrder []node.PageID
 	for round := 0; round < 14; round++ {
 		// Allocate a few hundred pages, retire a few hundred of the
-		// oldest live ones — counts tuned around the 203-entry segment
+		// oldest live ones — counts tuned around the 145-entry segment
 		// capacity, crossing it in both directions.
 		allocN := 180 + (round%3)*120 // 180, 300, 420
 		var last node.PageID
@@ -1192,7 +1192,7 @@ func TestListedPagesSurface(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Enough separate entries to span MULTIPLE segments (~203 entries
+	// Enough separate entries to span MULTIPLE segments (~145 entries
 	// per 4KiB segment): the partial-consumption limb below needs the
 	// head to not be the open tail, whose replacement carries entries
 	// and resets the skip.

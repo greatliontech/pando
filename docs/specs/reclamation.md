@@ -25,7 +25,12 @@ the completion of its acquisition until its release.
 
 **reclaim floor** (term): `min(anchor, min over live snapshots' seqs)`;
 the empty-snapshot minimum is `+∞`, so with no live snapshots the floor
-is the anchor.
+is the anchor. The floor is the interval rule's degenerate form (an
+entry with `AllocSeq` 0 is reusable iff `RetireSeq ≤` floor) and the
+fast path when nothing is pinned.
+
+**live interval** (term): a retired page's `[alloc seq, retire seq)` —
+the exact set of seqs whose states reference it under copy-on-write.
 
 **retired-page log (RPL)** (term): the durable record of retired page
 runs, ordered by retire seq — a chain of segment pages between the meta
@@ -43,14 +48,22 @@ are counted as leaked, and the database stays open.
 
 ## Requirements
 
-**REQ-reclaim-floor** (invariant): A retired page MUST NOT be
-reallocated — its slot bytes rewritten — until its retire seq is at or
-below the reclaim floor.
+**REQ-reclaim-interval** (invariant): A retired page MUST NOT be
+reallocated — its slot bytes rewritten — while its live interval
+`[alloc seq, retire seq)` contains the anchor or any live snapshot's
+seq. A page whose alloc seq is unknown carries alloc seq 0: the
+interval then contains every seq at or below its retire seq, which is
+exactly the conservative floor rule (`retire seq ≤ reclaim floor`).
 
-> This is the operational collapse of REQ-core-reclaim-safety
-> (overview): a snapshot at seq `s` references no page with retire seq
-> ≤ `s`, and the anchor term keeps every page the recovery state
-> references off-limits even when no snapshot pins it.
+> This is the exact operational collapse of REQ-core-reclaim-safety
+> (overview): under copy-on-write, a state at seq `s` references a
+> retired page iff the page was alive at `s` — allocated at or before
+> and retired after — so interval disjointness from the anchor and
+> every pinned seq IS unreachability from every acquirable state. The
+> floor rule is the degenerate case at alloc seq 0; pages born AFTER a
+> pin (the churn while it lives) are invisible to that pin and
+> reusable, which bounds a pin's retention cost by the pinned state's
+> size rather than by churn x duration.
 
 **REQ-reclaim-pin** (invariant): A snapshot acquisition MUST be ordered
 — within a single total order over the pin, publication, and floor-scan
@@ -99,10 +112,15 @@ seq. A segment page (type `0x08`, little-endian):
 | 2:4 | `Count` u16 | entries in this segment |
 | 4:8 | reserved | zero |
 | 8:16 | `Prev` u64 | next segment toward the head; 0 = oldest |
-| 16:16+20·`Count` | entries | fixed 20-byte records, append-ordered |
+| 16:16+28·`Count` | entries | fixed 28-byte records, append-ordered |
 
-Entry: `RetireSeq` u64, `First` u64, `Count` u32 — one run of `Count`
-consecutive pages retired at `RetireSeq`. Entries are non-decreasing in
+Entry: `RetireSeq` u64 at 0, `First` u64 at 8, `Count` u32 at 16,
+`AllocSeq` u64 at 20 — one
+run of `Count` consecutive pages retired at `RetireSeq`, every page of
+the run allocated at `AllocSeq` (0 = unknown: the run is treated as
+allocated before every seq — REQ-reclaim-interval's conservative
+case; a run whose pages were born at different seqs records the
+OLDEST, which only widens the interval). Entries are non-decreasing in
 `RetireSeq` along the chain from head to tail. Segments carry the
 trailing page digest when checksums are enabled. The meta slot is the
 sole authority on the chain's extent: `RPLHead` and `RPLTail` bound the
@@ -122,10 +140,23 @@ the old tail is full, seals it in place and links a fresh tail to it.
 
 **REQ-reclaim-consume** (invariant): Reuse MUST consume RPL entries in
 log order from the cursor (`RPLHead`, `RPLHeadSkip` — entries of the
-head segment already consumed), never an entry whose `RetireSeq`
-exceeds the reclaim floor, and with every consumed entry fully
-accounted at the consuming commit: pages not reallocated by that commit
-are re-retired under its seq. A fully consumed head segment's page is
+head segment already consumed), never REUSING an entry whose interval
+`[AllocSeq, RetireSeq)` contains the anchor or a live snapshot's seq
+(REQ-reclaim-interval), and with every consumed entry fully accounted
+at the consuming commit: pages not reallocated by that commit are
+re-retired under its seq. A BLOCKED entry — one the interval rule
+refuses — is consumed by re-listing alone: its pages are re-retired
+under the consuming commit's seq WITH THEIR ORIGINAL `AllocSeq`
+preserved, so the interval survives the cycle and the entry becomes
+reusable when the covering pin releases. Consumption remains strictly
+FIFO; blocked entries cycle to the tail rather than being skipped in
+place, so no consumed-set exists and the cursor stays two meta
+fields. A fixed per-commit budget on relocated blocked entries is
+in-contract: exhausting it stops that commit's consumption early,
+leaving the remainder listed at the cursor, so FIFO and conservation
+are unaffected and the re-listed bytes a commit adds to its fresh
+segment are bounded by budget x entry size. A fully consumed head
+segment's page is
 retired and `RPLHead` advances. A fully consumed chain resets both
 fields to 0 only when the consuming commit reallocates the final
 segment's page itself; otherwise re-retiring that page opens a new
@@ -135,6 +166,27 @@ tail, and the fields name it.
 > state, a consumed entry's pages are each reachable or re-listed, so
 > recovery needs no consumed-set — everything at or after the cursor is
 > free once the floor passes it, everything before it is accounted.
+
+**REQ-reclaim-alloc-tracking** (behavior): The engine MUST record the
+alloc seq of pages allocated while any LAGGING pin is live — a pin
+whose seq is below the reclaim anchor, the only kind the interval
+rule can unblock — including rebirth through reuse — and write it
+into their retirement entries; pages whose allocation predates the
+tracking window, and allocations a rollback discards before
+publication (retired by their own batch, never referenced by any
+state), record 0 (the conservative unknown). Tracking state
+is in-memory only: after a crash every recovered entry keeps whatever
+`AllocSeq` it persisted, and pages allocated before tracking began
+degrade to the conservative floor rule, never to unsoundness.
+
+> Gating on lagging pins rather than pin existence keeps pure read
+> load (hot Views pin the newest published state, whose seq no
+> consumable entry's interval contains) from paying for a map it can
+> never use; the map's memory is O(live pages born since tracking
+> engaged) — entries leave it only at retirement, so a long window
+> accumulates the working set born inside it. With no lagging pins
+> the interval rule degenerates to the floor rule and needs no alloc
+> data.
 
 **REQ-reclaim-conservation** (invariant): At every durable state, every
 page ever retired MUST be exactly one of: listed in the RPL at or after
@@ -246,4 +298,6 @@ anchored sync.
 | Allocation bitmap | none | high-water allocation plus the RPL covers the allocation state; a durable bitmap was the pre-spike sketch and is fully superseded |
 | Maintenance scheduling | explicit per-operation calls; an optional engine-owned background loop composes them | the engine cannot rank consumer latency budgets; the loop is a thin scheduler over the same operations, and consumer-signal wiring is a composition concern |
 | Pin counters | striped sequentially consistent counters, stripe chosen per acquisition, summed by every floor scan | one pin per read (the DNS shape) makes a single counter a shared cache line at high QPS; striping preserves REQ-reclaim-pin's total order verbatim — every stripe op is in it, and a scan reads every stripe |
+| Pin-aware reuse | interval rule over per-entry `AllocSeq`, blocked entries re-listed FIFO | the exact collapse of reachability under COW; re-listing reuses the full-accounting primitive, so no consumed-set and the cursor stays 12 bytes; the blocked set is bounded by the pinned state's size plus retirements with unknown alloc (recorded 0 — anything born before tracking engaged), not churn x duration |
+| Alloc-seq provenance | in-memory map, recorded only while a lagging pin lives, 0 = conservative | always-on tracking would cost frontier-sized memory for a benefit that exists only under pins; unknown degrades to the floor rule, never to unsoundness |
 | Release mechanism | frontier lowering over pool-held tail pages at commit points | releasing only pages already pulled from the log reuses the FIFO remainder rule — no chain surgery, and conservation stays a per-commit local argument |

@@ -142,11 +142,32 @@ type Pager struct {
 	// consumption overlay cursor, the batch-local free pool of pulled
 	// runs, the memoized commit composition (Commit retry must not
 	// re-allocate segments), and the quarantine count of this open.
-	rpl         []rplSeg
-	headSkip    int
-	cursorSeg   int
-	cursorEnt   int
-	freePool    []freeRun
+	rpl       []rplSeg
+	headSkip  int
+	cursorSeg int
+	cursorEnt int
+	freePool  []freeRun
+	// blocked holds pin-blocked entries the batch's pulls relocated
+	// off the cursor; composeRPL re-lists them under the committing
+	// seq with their alloc seq preserved (REQ-reclaim-consume).
+	// blockedUsed is the batch's spent relocation budget.
+	blocked     []rplEntry
+	blockedUsed int
+	// allocSeqs records the allocation seq of pages allocated while
+	// any LAGGING pin is live (REQ-reclaim-alloc-tracking);
+	// trackAllocs gates recording, re-evaluated per batch at compose
+	// (evalAllocTracking) from a reclaimGate pass under snapsMu. The
+	// map is in-memory only: unknown pages retire with alloc 0, the
+	// conservative interval. Written from the committer (serial
+	// register, shard Fold); read at composeRPL.
+	allocSeqs   map[node.PageID]uint64
+	trackAllocs bool
+	// gateAnchor/gatePins memoize reclaimGate per batch (gateValid;
+	// invalidated at compose): one epoch-list scan per batch instead
+	// of one per considered entry per allocation.
+	gateValid   bool
+	gateAnchor  uint64
+	gatePins    []uint64
 	pendingRPL  *rplUpdate
 	quarantined atomic.Uint64 // read and reset off the write path
 	reusedPages uint64
@@ -272,6 +293,7 @@ func Open(path string, opt Options) (*Pager, error) {
 		exempt:      map[node.PageID]struct{}{},
 		sinceReused: map[node.PageID]struct{}{},
 		winPages:    map[node.PageID]struct{}{},
+		allocSeqs:   map[node.PageID]uint64{},
 	}
 	p.liveFileSize.Store(size)
 	if size == 0 {
@@ -619,6 +641,15 @@ func (p *Pager) register(id node.PageID, n int, reused bool, buf []byte) []byte 
 	if reused {
 		p.reusedPages += uint64(n)
 	}
+	if p.trackAllocs {
+		// The batch publishes at meta.Seq+1; reuse is rebirth, so the
+		// recorded interval starts here either way
+		// (REQ-reclaim-alloc-tracking).
+		seq := p.meta.Seq + 1
+		for i := 0; i < n; i++ {
+			p.allocSeqs[id+node.PageID(i)] = seq
+		}
+	}
 	p.runs[id] = buf
 	p.batchAllocs = append(p.batchAllocs, batchAlloc{first: id, n: n, window: window, open: window})
 	return buf
@@ -714,15 +745,17 @@ func (p *Pager) Retired() []node.PageID { return p.retired }
 // Savepoint marks a rollback point inside the open batch. Savepoints
 // are LIFO: RollbackTo restores the most recent unrolled savepoint.
 type Savepoint struct {
-	hw       node.PageID
-	slabLen  int
-	retLen   int
-	extLen   int
-	allocLen int
-	curSeg   int
-	curEnt   int
-	pool     []freeRun
-	frozen   node.PageID
+	hw         node.PageID
+	slabLen    int
+	retLen     int
+	extLen     int
+	allocLen   int
+	curSeg     int
+	curEnt     int
+	pool       []freeRun
+	frozen     node.PageID
+	blockedLen int
+	blockedUse int
 }
 
 // Save opens a savepoint: pages allocated before it freeze (mutating
@@ -734,8 +767,9 @@ func (p *Pager) Save() Savepoint {
 		hw: p.highWater, slabLen: len(p.slab), retLen: len(p.retired),
 		extLen: len(p.extHeads), allocLen: len(p.batchAllocs),
 		curSeg: p.cursorSeg, curEnt: p.cursorEnt,
-		pool:   append([]freeRun(nil), p.freePool...),
-		frozen: p.frozen,
+		pool:       append([]freeRun(nil), p.freePool...),
+		frozen:     p.frozen,
+		blockedLen: len(p.blocked), blockedUse: p.blockedUsed,
 	}
 	p.frozen = p.highWater
 	clear(p.sinceReused)
@@ -778,6 +812,11 @@ func (p *Pager) RollbackTo(sp Savepoint) {
 	p.extHeads = p.extHeads[:sp.extLen]
 	p.cursorSeg, p.cursorEnt = sp.curSeg, sp.curEnt
 	p.freePool = sp.pool
+	// The cursor restore un-pulls the rolled-back work's blocked
+	// relocations too; the budget refund keeps a savepoint-heavy
+	// batch from starving its own later pulls.
+	p.blocked = p.blocked[:sp.blockedLen]
+	p.blockedUsed = sp.blockedUse
 	p.highWater = sp.hw
 	p.frozen = sp.frozen
 }
@@ -1141,10 +1180,25 @@ func (p *Pager) MaintStates() []file.Meta {
 	return out
 }
 
+// accountedRuns visits every batch-local run pulled off the log but
+// not yet re-listed: the free pool and the pin-blocked set. The ONE
+// enumerator of the pulled state — an accounting pass that walks the
+// pool but forgets the blocked set classifies blocked pages leaked,
+// re-retires them, and double-lists the run (two future allocations
+// of one page).
+func (p *Pager) accountedRuns(f func(first node.PageID, n int)) {
+	for _, r := range p.freePool {
+		f(r.first, r.n)
+	}
+	for _, e := range p.blocked {
+		f(e.first, int(e.count))
+	}
+}
+
 // RPLReach visits the retired-page log's own footprint: every chain
-// segment page, and every listed run at or after the consumption
-// cursor, plus the batch-local free pool (pulled, unallocated —
-// accounted pages, not leaks). Write-path callers only.
+// segment page, every listed run at or after the consumption cursor,
+// and the batch-local pulled state (accounted pages, not leaks).
+// Write-path callers only.
 func (p *Pager) RPLReach(page func(node.PageID), listed func(first node.PageID, count int)) {
 	for _, seg := range p.rpl {
 		page(seg.id)
@@ -1152,9 +1206,7 @@ func (p *Pager) RPLReach(page func(node.PageID), listed func(first node.PageID, 
 	p.walkListed(p.cursorSeg, p.cursorEnt, func(e rplEntry) {
 		listed(e.first, int(e.count))
 	})
-	for _, r := range p.freePool {
-		listed(r.first, r.n)
-	}
+	p.accountedRuns(func(first node.PageID, n int) { listed(first, n) })
 }
 
 // BatchReach visits the open batch's own footprint: every page the
@@ -1297,6 +1349,8 @@ func (p *Pager) Abort() {
 	p.closeWindows(0, false)
 	p.highWater = node.PageID(p.meta.HighWater)
 	p.freePool = nil
+	p.blocked = nil
+	p.blockedUsed = 0
 	// Only the failed batch's own staged release rolls back; an owed
 	// (published) release survives — a checkpoint-only batch aborts
 	// by design on its way to the pager checkpoint that applies it.

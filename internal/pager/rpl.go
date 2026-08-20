@@ -26,14 +26,23 @@ const PageRPLSegment = 0x08
 
 const (
 	rplHeaderSize = 16 // type, reserved, count u16 at 2:4, reserved, prev u64 at 8:16
-	rplEntrySize  = 20 // RetireSeq u64, First u64, Count u32
+	rplEntrySize  = 28 // RetireSeq u64, First u64, Count u32, AllocSeq u64
 )
 
-// rplEntry is one retired run.
+// rplEntry is one retired run. alloc is the run's allocation seq (the
+// oldest across its pages when they differ): the live interval
+// [alloc, seq) is exactly the set of states referencing the run's
+// pages, so reuse is gated on the interval avoiding every live pin
+// (REQ-reclaim-interval). alloc 0 means unknown — the interval then
+// covers everything at or below seq, the conservative floor rule.
+// alloc == seq encodes the EMPTY interval: free pages re-listed by a
+// consuming commit were already established safe, so they re-enter
+// immediately eligible.
 type rplEntry struct {
 	seq   uint64
 	first node.PageID
 	count uint32
+	alloc uint64
 }
 
 // rplSeg is one decoded chain segment. entries always holds the full
@@ -82,8 +91,9 @@ func (p *Pager) decodeRPLSeg(id node.PageID, b []byte) (rplSeg, error) {
 			seq:   le.Uint64(b[off:]),
 			first: node.PageID(le.Uint64(b[off+8:])),
 			count: le.Uint32(b[off+16:]),
+			alloc: le.Uint64(b[off+20:]),
 		}
-		if e.count == 0 || e.seq < lastSeq {
+		if e.count == 0 || e.seq < lastSeq || e.alloc > e.seq {
 			return rplSeg{}, fmt.Errorf("pager: rpl segment %d entry %d malformed", id, i)
 		}
 		lastSeq = e.seq
@@ -107,6 +117,7 @@ func encodeRPLSeg(buf []byte, prev node.PageID, entries []rplEntry) {
 		le.PutUint64(buf[off:], e.seq)
 		le.PutUint64(buf[off+8:], uint64(e.first))
 		le.PutUint32(buf[off+16:], e.count)
+		le.PutUint64(buf[off+20:], e.alloc)
 		off += rplEntrySize
 	}
 }
@@ -195,38 +206,52 @@ func (p *Pager) resetCursor() {
 	p.cursorSeg, p.cursorEnt = 0, p.headSkip
 }
 
+// pinBlocked reports whether the entry's live interval [alloc, seq)
+// contains a pinned seq — the pin still references the run's pages
+// (REQ-reclaim-interval). alloc >= seq is the empty interval (a
+// free-page re-listing), never blocked.
+func pinBlocked(e rplEntry, pins []uint64) bool {
+	if e.alloc >= e.seq {
+		return false
+	}
+	for _, s := range pins {
+		if e.alloc <= s && s < e.seq {
+			return true
+		}
+	}
+	return false
+}
+
+// rplBlockedBudget bounds the pin-blocked entries one batch relocates
+// tailward: each costs a scan step plus a re-listed entry, so the
+// budget caps both per-commit reclaim work and the re-list bytes a
+// commit can add to its fresh RPL segment (budget x entry size —
+// 512 x 28B = 14KB, under four 4K pages) while a long pin cycles its
+// blocked set at checkpoint cadence. Exhausting it just stops the
+// batch's pulls early; the remaining blocked entries stay listed at
+// the cursor for later batches (FIFO preserved).
+const rplBlockedBudget = 512
+
 // pullFree pulls eligible entries from the chain cursor into the batch
 // free pool until it holds a run of at least n pages or eligibility
-// runs out. Eligibility is per entry: retireSeq at or below the floor,
-// computed only when an entry is actually up for consideration — the
-// common no-log case costs one length check per allocation.
+// runs out. The anchor is the monotone stop: entries retired above it
+// are never considered (identical to the no-pin floor rule, so the
+// common case costs exactly what it always did). Under live pins each
+// considered entry additionally passes the interval rule; a
+// pin-blocked entry is moved to the blocked list — re-listed at the
+// consuming commit with its alloc seq preserved — and the cursor
+// advances, budget-bounded (REQ-reclaim-consume).
 func (p *Pager) pullFree(n int) {
-	floor, haveFloor := uint64(0), false
 	for !p.poolHas(n) {
-		si, ei := p.cursorSeg, p.cursorEnt
-		if si >= len(p.rpl) {
+		if !p.pullOne() {
 			return
 		}
-		if ei >= len(p.rpl[si].entries) {
-			p.cursorSeg, p.cursorEnt = si+1, 0
-			continue
-		}
-		e := p.rpl[si].entries[ei]
-		if !haveFloor {
-			floor, haveFloor = p.ReclaimFloor(), true
-		}
-		if e.seq > floor {
-			return
-		}
-		p.freePool = append(p.freePool, freeRun{first: e.first, n: int(e.count)})
-		p.cursorEnt++
 	}
 }
 
 // pullOne pulls the next eligible entry into the pool; false when
-// eligibility or the log runs out.
+// eligibility, the budget, or the log runs out.
 func (p *Pager) pullOne() bool {
-	floor, haveFloor := uint64(0), false
 	for {
 		si, ei := p.cursorSeg, p.cursorEnt
 		if si >= len(p.rpl) {
@@ -237,11 +262,22 @@ func (p *Pager) pullOne() bool {
 			continue
 		}
 		e := p.rpl[si].entries[ei]
-		if !haveFloor {
-			floor, haveFloor = p.ReclaimFloor(), true
+		if !p.gateValid {
+			p.gateAnchor, p.gatePins = p.reclaimGate()
+			p.gateValid = true
 		}
-		if e.seq > floor {
+		anchor, pins := p.gateAnchor, p.gatePins
+		if e.seq > anchor {
 			return false
+		}
+		if pinBlocked(e, pins) {
+			if p.blockedUsed >= rplBlockedBudget {
+				return false
+			}
+			p.blockedUsed++
+			p.blocked = append(p.blocked, e)
+			p.cursorEnt++
+			continue
 		}
 		p.freePool = append(p.freePool, freeRun{first: e.first, n: int(e.count)})
 		p.cursorEnt++
@@ -270,7 +306,12 @@ const maintSegReserve = 8
 
 // MaintTailFree reports whether the page just below the allocation
 // frontier is reclaimable — pool-held already, or listed at or after
-// the cursor under a floor-eligible seq. When it is not, the frontier
+// the cursor under a floor-eligible seq. Floor eligibility here is
+// deliberately conservative: reuse runs the interval rule, but a
+// frontier release physically truncates, so it stays gated on the
+// oldest pin — the simplest bound that keeps every pinned state's
+// address space intact. A pin therefore defers releases (not reuse)
+// until it goes. When it is not, the frontier
 // is pinned by live content and no amount of log draining can produce
 // a releasable tail: the caller skips the whole-log drain (a read
 // scan here costs no pulls, no re-retirement, no segment churn). The
@@ -415,6 +456,37 @@ type rplUpdate struct {
 	chain      []rplSeg
 }
 
+// evalAllocTracking flips the alloc-seq recording for the NEXT batch
+// (REQ-reclaim-alloc-tracking): on while a LAGGING pin lives — one
+// with seq below the anchor, the only kind the interval rule can
+// unblock (hot read Views pin the newest published state, which no
+// consumable entry's interval contains, so pure read load keeps the
+// map empty). Committer-only, so the flag and map need no locks; the
+// map clears when the last lagging pin is gone. Runs at compose end
+// and invalidates the batch's gate memo rather than seeding the next
+// one: this read is pre-publish, so a seeded memo would carry an
+// anchor one commit low and miss releases, delaying every reuse by a
+// full batch (four public-surface tests catch exactly that). The
+// second scan it would have saved is O(live pins + 1) since the
+// epoch list compacts interior entries.
+func (p *Pager) evalAllocTracking() {
+	p.gateValid = false
+	anchor, pins := p.reclaimGate()
+	lagging := false
+	for _, s := range pins {
+		if s < anchor {
+			lagging = true
+			break
+		}
+	}
+	if lagging != p.trackAllocs {
+		p.trackAllocs = lagging
+		if !lagging {
+			clear(p.allocSeqs)
+		}
+	}
+}
+
 // composeRPL builds the batch's retired-page-log update. Called by
 // Commit before any page is written.
 //
@@ -430,6 +502,7 @@ type rplUpdate struct {
 // computed: the peel only removes pages from the remainder, and peeled
 // pages that end up unused are re-retired like any other pulled page.
 func (p *Pager) composeRPL(seq uint64) rplUpdate {
+	defer p.evalAllocTracking()
 	// Pull for the peel before freezing the consumption overlay: the
 	// data path's demand-driven pulls leave nothing in the pool at
 	// compose time, and fresh-only segments would grow the file one
@@ -449,7 +522,7 @@ func (p *Pager) composeRPL(seq uint64) rplUpdate {
 		for _, r := range p.freePool {
 			poolNow += r.n
 		}
-		upper := len(p.retired) + consumedNow + poolNow + carryMax + 1
+		upper := len(p.retired) + consumedNow + poolNow + carryMax + len(p.blocked) + 1
 		segsUpper = (upper + p.rplCap() - 1) / p.rplCap()
 		if poolNow >= segsUpper {
 			break
@@ -475,9 +548,10 @@ func (p *Pager) composeRPL(seq uint64) rplUpdate {
 	for _, r := range p.freePool {
 		poolPages += r.n
 	}
-	if len(retire) == 0 && poolPages == 0 {
-		// Nothing retired, nothing to re-retire: the chain persists
-		// with only its cursor advanced.
+	if len(retire) == 0 && poolPages == 0 && len(p.blocked) == 0 {
+		// Nothing retired, nothing to re-retire, nothing blocked to
+		// re-list: the chain persists with only its cursor advanced.
+		p.blockedUsed = 0
 		if len(chain) == 0 {
 			return rplUpdate{}
 		}
@@ -491,10 +565,13 @@ func (p *Pager) composeRPL(seq uint64) rplUpdate {
 		}
 		peeled = append(peeled, id)
 	}
-	// Unallocated pool remainder: re-retired under this seq.
+	// Unallocated pool remainder: re-listed under this seq as FREE
+	// pages — alloc == seq, the empty interval, since their reuse
+	// safety was established when they were consumed.
+	var freeIDs []node.PageID
 	for _, r := range p.freePool {
 		for i := 0; i < r.n; i++ {
-			retire = append(retire, r.first+node.PageID(i))
+			freeIDs = append(freeIDs, r.first+node.PageID(i))
 		}
 	}
 	// Replace-or-seal the open tail. Replacing carries the tail's
@@ -504,7 +581,21 @@ func (p *Pager) composeRPL(seq uint64) rplUpdate {
 	// harmless; overflowing a segment is not.
 	var carry []rplEntry
 	var prev node.PageID
-	batch := coalesce(retire, seq)
+	mkBatch := func() []rplEntry {
+		b := p.coalesceRetired(retire, seq)
+		b = append(b, coalesceFree(freeIDs, seq)...)
+		// Blocked entries re-list UNDER THE CONSUMING SEQ with their
+		// original alloc preserved (REQ-reclaim-consume): the chain's
+		// non-decreasing RetireSeq order is a decode invariant — an
+		// entry carried forward under its old seq would quarantine
+		// the segment at the next open.
+		for _, be := range p.blocked {
+			be.seq = seq
+			b = append(b, be)
+		}
+		return b
+	}
+	batch := mkBatch()
 	if len(chain) > 0 {
 		last := chain[len(chain)-1]
 		tailIsHead := len(chain) == 1
@@ -516,7 +607,7 @@ func (p *Pager) composeRPL(seq uint64) rplUpdate {
 			carry = rest
 			prev = last.prev
 			retire = append(retire, last.id)
-			batch = coalesce(retire, seq)
+			batch = mkBatch()
 			chain = chain[:len(chain)-1]
 			if tailIsHead {
 				// The consumed prefix was dropped from the carry, so
@@ -530,6 +621,14 @@ func (p *Pager) composeRPL(seq uint64) rplUpdate {
 		}
 	}
 	entries := append(append([]rplEntry(nil), carry...), batch...)
+	// The blocked entries now live in the batch; the budget is the
+	// next batch's. Listed pages' provenance lives in their entries
+	// from here, so their tracking-map records go.
+	p.blocked = p.blocked[:0]
+	p.blockedUsed = 0
+	for _, id := range retire {
+		delete(p.allocSeqs, id)
+	}
 	// Emit segments — peeled pages as storage first, fresh past them;
 	// all but the last are full and sealed at birth. Accounting is
 	// exact by construction: every peeled page is either consumed as a
@@ -546,8 +645,8 @@ func (p *Pager) composeRPL(seq uint64) rplUpdate {
 				break
 			}
 			// Unused peel with no segment left to ride in: re-list it
-			// and keep emitting.
-			entries = append(entries, coalesce(peeled[used:], seq)...)
+			// as free pages and keep emitting.
+			entries = append(entries, coalesceFree(peeled[used:], seq)...)
 			peeled = peeled[:used]
 			continue
 		}
@@ -573,7 +672,7 @@ func (p *Pager) composeRPL(seq uint64) rplUpdate {
 			// This segment drains the entries: fold the remaining
 			// unused peel in now if it fits, rather than paying an
 			// extra segment for it.
-			if extra := coalesce(peeled[used:], seq); n+len(extra) <= cap_ {
+			if extra := coalesceFree(peeled[used:], seq); n+len(extra) <= cap_ {
 				entries = append(entries, extra...)
 				peeled = peeled[:used]
 				n = len(entries)
@@ -595,24 +694,46 @@ func (p *Pager) adoptRPL(u rplUpdate) {
 	p.resetCursor()
 }
 
-// coalesce sorts retired ids and merges adjacent ones into runs under
-// one seq.
-func coalesce(ids []node.PageID, seq uint64) []rplEntry {
+// coalesce sorts ids, merges adjacent ones into runs, and stamps
+// each run with the OLDEST member's alloc seq per allocOf — merging
+// only ever widens an interval (REQ-reclaim-interval's safe
+// direction).
+func coalesce(ids []node.PageID, seq uint64, allocOf func(node.PageID) uint64) []rplEntry {
 	if len(ids) == 0 {
 		return nil
 	}
 	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
 	var out []rplEntry
-	first, count := ids[0], uint32(1)
+	first, count, alloc := ids[0], uint32(1), allocOf(ids[0])
 	for _, id := range ids[1:] {
 		if id == first+node.PageID(count) {
+			if a := allocOf(id); a < alloc {
+				alloc = a
+			}
 			count++
 			continue
 		}
-		out = append(out, rplEntry{seq: seq, first: first, count: count})
-		first, count = id, 1
+		out = append(out, rplEntry{seq: seq, first: first, count: count, alloc: alloc})
+		first, count, alloc = id, 1, allocOf(id)
 	}
-	return append(out, rplEntry{seq: seq, first: first, count: count})
+	return append(out, rplEntry{seq: seq, first: first, count: count, alloc: alloc})
+}
+
+// coalesceFree lists already-free ids re-listed by the consuming
+// commit under alloc == seq — the empty interval: their reuse safety
+// was already established (REQ-reclaim-consume).
+func coalesceFree(ids []node.PageID, seq uint64) []rplEntry {
+	return coalesce(ids, seq, func(node.PageID) uint64 { return seq })
+}
+
+// coalesceRetired lists freshly retired ids with each run's alloc
+// seq drawn from the tracking map — 0 when a page is unknown, which
+// only widens the interval (REQ-reclaim-log). The lookup is PURE:
+// composeRPL may build the batch twice (tail replacement), so map
+// entries are deleted once, after the final assembly — a destructive
+// lookup here zeroed every alloc on the second pass.
+func (p *Pager) coalesceRetired(ids []node.PageID, seq uint64) []rplEntry {
+	return coalesce(ids, seq, func(id node.PageID) uint64 { return p.allocSeqs[id] })
 }
 
 // walkListed visits every chain entry at or after the cursor

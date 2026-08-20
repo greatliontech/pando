@@ -1,0 +1,6 @@
+# proto-file: proto/stipulator/v1/records.proto
+# proto-message: stipulator.v1.Gap
+
+requirement_id: "REQ-reclaim-interval"
+reason: "pin-aware reclamation (active plan chunk 16) is in implementation; the interval rule's property tests land with it"
+lands { covered: "REQ-reclaim-interval" }

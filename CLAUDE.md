@@ -46,7 +46,10 @@ pin-aware reclamation, the swap decision, plan close-out.
 
 - **stipulator** (spec compiler/verifier): `stipulator compile` and
   `stipulator gate` from the repo root; the MCP server roots by cwd, so a
-  session started in this repo needs nothing. Design-stage idiom: every
+  session started in this repo needs nothing. The CLI is the
+  verification of record: the MCP server has served a stale compile
+  and reported a pass the CLI rejected — a gate claim entering review
+  comes from the CLI. Design-stage idiom: every
   requirement carries a gap with `covered(<itself>)` — declare per
   requirement (the bulk `--req` form shares ONE landing condition; 22
   gaps were once mis-targeted that way).

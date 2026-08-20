@@ -33,15 +33,17 @@ func TestReclaimFloorAccounting(t *testing.T) {
 	if got := p.ReclaimFloor(); got != 1 {
 		t.Fatalf("floor after commit 1 = %d, want anchor 1", got)
 	}
-	// Pin seq 1, advance twice: the floor must hold at 1.
+	// Pin seq 1 while it is the newest published state (the only
+	// moment the validated-pin protocol can settle a pin), advance
+	// twice: the floor must hold at 1.
 	st1 := s1.Acquire()
 	s2 := commitOne(t, p)
+	st2 := s2.Acquire() // pinned at its own publication, held across advances
 	s3 := commitOne(t, p)
 	if got := p.ReclaimFloor(); got != 1 {
 		t.Fatalf("floor with seq-1 pinned = %d, want 1", got)
 	}
-	// A pin on a mid-list snapshot: releasing the older one exposes it.
-	st2 := s2.Acquire()
+	// Releasing the older pin exposes the held seq-2 pin.
 	s1.Release(st1)
 	if got := p.ReclaimFloor(); got != 2 {
 		t.Fatalf("floor after seq-1 release = %d, want 2 (seq-2 pinned)", got)
@@ -102,5 +104,72 @@ func TestReclaimFloorReleaseOrder(t *testing.T) {
 	snaps[4].Release(stripes[4])
 	if got := p.ReclaimFloor(); got != 5 {
 		t.Fatalf("floor with no pins = %d, want anchor 5", got)
+	}
+}
+
+// TestEpochListCompaction pins the drain's interior compaction: the
+// epoch list stays O(live pinned states + 1) behind a long-lived pin
+// instead of growing one entry per commit, and floor accounting is
+// unaffected by the dropped interior entries.
+func TestEpochListCompaction(t *testing.T) {
+	v := newMemVFS()
+	p, err := Open("", Options{PageSize: 4096, MaxSize: 1 << 24, vfs: v})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	s1 := commitOne(t, p)
+	st1 := s1.Acquire()
+	for i := 0; i < 100; i++ {
+		commitOne(t, p)
+	}
+	if got := p.ReclaimFloor(); got != 1 {
+		t.Fatalf("floor behind the pin = %d, want 1", got)
+	}
+	p.snapsMu.Lock()
+	n := len(p.snaps)
+	p.snapsMu.Unlock()
+	if n != 2 {
+		t.Fatalf("epoch list holds %d entries behind one pin, want exactly 2 (pinned + newest)", n)
+	}
+	s1.Release(st1)
+	commitOne(t, p)
+	if got := p.ReclaimFloor(); got != 102 {
+		t.Fatalf("floor after release = %d, want anchor 102", got)
+	}
+}
+
+// TestSnapshotPublishAtomicity pins the publication contract: the
+// store step runs inside the epoch-list critical section, after the
+// snap is listed. Run outside the lock (or before entry), a
+// concurrent drain can drop the predecessor mid-publication and a
+// validated pin can settle on a snap no floor scan sees.
+func TestSnapshotPublishAtomicity(t *testing.T) {
+	v := newMemVFS()
+	p, err := Open("", Options{PageSize: 4096, MaxSize: 1 << 24, vfs: v})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	// A predecessor on the list: publication with history is the
+	// interesting shape, and it keeps a store-moved-before-append
+	// mutant failing on the assert below instead of an index panic.
+	commitOne(t, p)
+	var published *Snap
+	s := p.SnapshotPublish(func(sn *Snap) {
+		published = sn
+		// Single goroutine by construction (no committer, no
+		// maintenance loop): TryLock failing identifies THIS critical
+		// section as the holder only because nothing else can hold it.
+		if p.snapsMu.TryLock() {
+			p.snapsMu.Unlock()
+			t.Error("store ran outside the epoch-list critical section")
+		}
+		if p.snaps[len(p.snaps)-1] != sn {
+			t.Error("store ran before the snap entered the epoch list")
+		}
+	})
+	if published != s {
+		t.Fatalf("store saw %p, Snapshot returned %p", published, s)
 	}
 }

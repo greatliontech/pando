@@ -13,9 +13,11 @@ var ErrSnapshotClosed = errors.New("pando: snapshot closed")
 // Snapshot is a long-lived pinned read view of one committed state:
 // reads through it observe that state regardless of later commits,
 // and every borrowed slice stays valid until Close. An open snapshot
-// holds the reclaim floor at its seq — space behind it is not reused,
-// compaction does not shrink past its window — so hold snapshots for
-// as long as needed and no longer. Safe for concurrent use by any
+// keeps every page its state references off-limits to reuse and
+// compaction; churn born after the pin recycles normally, so the
+// space cost of holding one is bounded by the pinned state plus its
+// unreclaimed history, not by ongoing writes — still, hold snapshots
+// for as long as needed and no longer. Safe for concurrent use by any
 // number of goroutines, Close included: a View that began before a
 // concurrent Close completes under the pin; Close is idempotent. A
 // View closure must not call this snapshot's Close (the view gate is
@@ -28,8 +30,8 @@ type Snapshot struct {
 	stripe int
 	// mu mirrors the DB's close gate at snapshot scope: Views hold it
 	// shared for their whole closure so a concurrent Close cannot
-	// drop the pin mid-read (the pin is what keeps the reclaim floor
-	// from passing this state while borrowed slices are live).
+	// drop the pin mid-read (the pin is what keeps reuse away from
+	// this state's pages while borrowed slices are live).
 	mu     sync.RWMutex
 	closed bool
 }
