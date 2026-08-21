@@ -134,15 +134,19 @@ Derived from docs/specs/overview.md and docs/specs/file-format.md.
       new). (Landed with the lazy serving invariant and the shared
       servable-subrange walk; gate: pin0 +73%, pin1m +122% at
       write-amp parity, the pool scan gone from the profile tops.)
-- [ ] 16l. Index-leaf wire redesign (folds
-      index-write-amplification.md): the residual past buffering —
-      index trees at 43% of physical bytes, ~95x per-tree amp with
-      index-only high epsilon live. Spike-first per the wire-tier
-      method: candidate leaf encodings incl. the naive control,
-      oracle + property tests first, corpus derived from the
-      consumer-contract index shape, box benchmarks, adversarial
-      review per round; then the file-format spec amendment, then
-      the engine implementation through the full loop.
+- [ ] 16l. Index write-amp structural redesign (folds
+      index-write-amplification.md): deep index-tree buffering —
+      multi-page sidecar chains / subtree write-staging (the spec
+      today caps spill at one sidecar page). Scope rationale: leaf
+      density cannot reduce leaf-COW count — the write volume
+      follows buffer capacity over fanout, and encoding cannot
+      raise capacity past the gap the fanout leaves in a shared
+      page. Sequenced inside the chunk: the trace's index model
+      gains the contract's update tombstones (delete-old +
+      insert-new; the insert-only trace understates index write
+      volume) before the design is evaluated; then the chain design
+      is specced (file-format §Message buffers), implemented, and
+      gated on the re-measured decomposition.
 - [ ] 16d. Final collection on the settled engine (one spend, after
       EVERY engine-changing chunk above, 16l included) + results
       corpus rewrite (README, JOINT.md). Per-chunk bench gates

@@ -264,7 +264,10 @@ buffer state at all.
 > heap — corrupting separators while the descend identity silently breaks.
 
 **REQ-format-message-encoding** (wire): Buffered messages MUST be encoded
-as a sorted run in key order, arrival-stable within a key:
+as a sorted run in key order, arrival-stable within a key — the order
+established by the offset table: table slots are maintained in key
+order while message bytes append in arrival order, so a table walk IS
+the sorted run and an append never moves stored message bytes:
 
 | field | encoding |
 |---|---|
