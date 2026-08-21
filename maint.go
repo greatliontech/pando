@@ -640,7 +640,7 @@ type defragCircuit struct {
 	windows []tree.RelocWindow
 	winSize int
 	names   []string
-	base    int // rotation offset the names were built with
+	base    int   // rotation offset the names were built with
 	treeIdx int   // index into names; len(names) = the registry's turn
 	resume  []int // current tree's paused child-index path
 	slices  int   // slices this circuit has run (the duration cap)

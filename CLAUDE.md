@@ -31,8 +31,9 @@ budget escalation, the post-program profile re-rank, and the pool
 structure — the sorted coalescing free pool with the lazy serving
 invariant and the one servable-subrange walk every judge and placer
 shares)
-are live. What remains, in plan order: the final collection, the
-swap decision, plan close-out.
+are live. What remains, in plan order: the index-leaf wire
+redesign (spike-first), the final collection, the swap decision,
+plan close-out.
 
 ## Repo map
 

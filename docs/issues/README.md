@@ -21,7 +21,7 @@ be pulled in; a bare number names a chunk of the active plan
   index trees are 43% of physical bytes and ~95x amplified even
   with the built index-high buffering remedy; the residual needs
   new wire design (delta-encoded index leaves or similar).
-  *Lands: user decision.*
+  *Lands: 16l.*
 - **[wedge-starvation-fixture](wedge-starvation-fixture.md)** — the
   defrag wedge path's rotation recording (+1 past the stuck tree)
   has no enforcing fixture; needs a deterministic

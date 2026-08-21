@@ -752,6 +752,14 @@ func treePagesLine(st pando.Stats, pageSize int) string {
 	sum += st.RegistryPages + st.RPLPages
 	fmt.Fprintf(&b, " registry=%d rpl=%d | attributed=%d bytes of %d whole-open written (residual = meta slots + checkpoint republication; tree counts are alloc-time upper bounds, whole-open — not windowable to the pin phases)",
 		st.RegistryPages, st.RPLPages, sum*uint64(pageSize), st.WrittenBytes)
+	b.WriteString("\ntree-page-kinds:")
+	for _, n := range names {
+		k := st.TreePageKinds[n]
+		fmt.Fprintf(&b, " %s=leaf:%d,branch:%d,sidecar:%d,ovf:%d,bulk:%d", n, k.Leaf, k.Branch, k.Sidecar, k.Overflow, k.Bulk)
+	}
+	rk := st.RegistryPageKinds
+	fmt.Fprintf(&b, " registry=leaf:%d,branch:%d,sidecar:%d,ovf:%d,bulk:%d", rk.Leaf, rk.Branch, rk.Sidecar, rk.Overflow, rk.Bulk)
+	b.WriteString(" (kinds sum to each tree's count; a buffered tree's branch column is its buffer churn; page PRODUCTION, not write-path writes — under -maintenance, relocation copies land in the same columns, so bracket against a maintenance-off run to separate them)")
 	return b.String()
 }
 

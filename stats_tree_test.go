@@ -113,6 +113,18 @@ func TestStatsTreePages(t *testing.T) {
 	if st.TreePages["big"] == 0 || st.TreePages["small"] == 0 {
 		t.Fatalf("expected both trees attributed, got %v", st.TreePages)
 	}
+	// The surface identity: every tree's total IS its decomposition's
+	// Total() — both must come from one snapshot, and any later edit
+	// re-splitting the read (or dropping the registry's columns)
+	// breaks this here.
+	for n, total := range st.TreePages {
+		if got := st.TreePageKinds[n].Total(); got != total {
+			t.Fatalf("tree %s: TreePages=%d but TreePageKinds.Total()=%d", n, total, got)
+		}
+	}
+	if st.RegistryPageKinds.Total() == 0 || st.RegistryPages != st.RegistryPageKinds.Total() {
+		t.Fatalf("registry decomposition: RegistryPages=%d, RegistryPageKinds=%+v", st.RegistryPages, st.RegistryPageKinds)
+	}
 	if st.TreePages["big"] <= st.TreePages["small"] {
 		t.Fatalf("2000 puts attributed %d pages, 1 put %d — attribution not tracking work", st.TreePages["big"], st.TreePages["small"])
 	}
@@ -129,6 +141,19 @@ func TestStatsTreePages(t *testing.T) {
 	}
 	if st.TreePages["loaded"] == 0 {
 		t.Fatal("bulk-loaded tree attributed nothing")
+	}
+	// Column semantics at the public surface: the extent tree's
+	// volume must land in Overflow and the loaded tree's in Bulk — a
+	// column swap in the Stats copy preserves the sums and only these
+	// per-kind expectations catch it.
+	if k := st.TreePageKinds["ext"]; k.Overflow < 128 {
+		t.Fatalf("ext tree kinds %+v: 512KB of extent runs not in the Overflow column", k)
+	}
+	if k := st.TreePageKinds["loaded"]; k.Bulk == 0 || k.Leaf != 0 {
+		t.Fatalf("loaded tree kinds %+v: bulk runs not in the Bulk column", k)
+	}
+	if k := st.TreePageKinds["buf"]; k.Sidecar == 0 {
+		t.Fatalf("buf tree kinds %+v: scattered buffered puts produced no Sidecar pages", k)
 	}
 	// Shadowing dominates the overwrite workload: 25 batches
 	// re-writing the same 80 keys shadow the touched pages every

@@ -40,12 +40,12 @@ type Tree struct {
 	w      PageWriter // nil in a read view
 	// pages, when set, accumulates the pages this tree produces
 	// (shadow copies, fresh allocations, extent runs) — the per-tree
-	// write-attribution counter. Counted at allocation, so it is an
-	// upper bound on durably written pages: a savepoint rollback or
-	// abort discards allocations already counted. Reset clears it —
+	// write-attribution counter set. Counted at allocation, so it is
+	// an upper bound on durably written pages: a savepoint rollback
+	// or abort discards allocations already counted. Reset clears it —
 	// tree objects are pooled, and a stale counter would attribute
 	// one tree's pages to another.
-	pages *atomic.Uint64
+	pages *PageCounters
 
 	inlineT int // effective inline threshold T
 
@@ -138,8 +138,8 @@ func NewReader(cfg node.Config, leaf Leaf, branch Branch, root node.PageID, r Pa
 }
 
 // NewWriter opens a writable view of a tree. pages is the write-
-// attribution counter (nil = unattributed).
-func NewWriter(cfg node.Config, leaf Leaf, branch Branch, root node.PageID, w PageWriter, pages *atomic.Uint64) *Tree {
+// attribution counter set (nil = unattributed).
+func NewWriter(cfg node.Config, leaf Leaf, branch Branch, root node.PageID, w PageWriter, pages *PageCounters) *Tree {
 	t := &Tree{}
 	t.ResetWriter(cfg, leaf, branch, root, w, pages)
 	return t
@@ -163,21 +163,120 @@ func (t *Tree) ResetReader(cfg node.Config, leaf Leaf, branch Branch, root node.
 	t.gen++ // outstanding cursors on the previous state die
 }
 
-// countPages records n pages produced for this tree. The counting
-// sites are exactly the PageWriter allocation calls — the read path
-// never pays for attribution.
-func (t *Tree) countPages(n int) {
-	if t.pages != nil {
-		t.pages.Add(uint64(n))
+// PageCounters is a tree's write-attribution counter set: the
+// alloc-time upper bound on durably written pages, decomposed by what
+// each counting site produced. There is no stored total — Total
+// derives from the columns, so a total diverging from its
+// decomposition is unrepresentable. The decomposition is what
+// write-amplification design work reads: which page class a tree's
+// physical volume actually is (leaf rewrites, interior/buffer churn,
+// sidecars, overflow extents, bulk runs).
+type PageCounters struct {
+	Leaf     atomic.Uint64
+	Branch   atomic.Uint64 // all branch layouts — a buffered tree's interior churn lands here
+	Sidecar  atomic.Uint64
+	Overflow atomic.Uint64
+	Bulk     atomic.Uint64 // bulk-load runs (mixed content, leaf-dominated)
+}
+
+// PageKindCounts is one coherent reading of a PageCounters — the
+// plain-value form surfaces hand to readers. All deriving (Total)
+// happens on a single snapshot, so a total can never disagree with
+// the columns it was derived from.
+type PageKindCounts struct {
+	Leaf     uint64
+	Branch   uint64 // all branch layouts; a buffered tree's buffer churn lands here
+	Sidecar  uint64
+	Overflow uint64
+	Bulk     uint64
+}
+
+// Total is the whole attribution count — the sum of the kind columns.
+func (k PageKindCounts) Total() uint64 {
+	return k.Leaf + k.Branch + k.Sidecar + k.Overflow + k.Bulk
+}
+
+// Snapshot reads the counter set once into its plain-value form. The
+// columns are loaded individually while a writer may be advancing
+// them, so a snapshot is a monotone-consistent reading, not an
+// instantaneous one — fine for counters that only grow.
+func (c *PageCounters) Snapshot() PageKindCounts {
+	return PageKindCounts{
+		Leaf:     c.Leaf.Load(),
+		Branch:   c.Branch.Load(),
+		Sidecar:  c.Sidecar.Load(),
+		Overflow: c.Overflow.Load(),
+		Bulk:     c.Bulk.Load(),
+	}
+}
+
+// Total is the tree's whole attribution count. For a total that must
+// agree with a kinds reading, take ONE Snapshot and derive both from
+// it — two separate reads of a live counter set may disagree.
+func (c *PageCounters) Total() uint64 {
+	return c.Snapshot().Total()
+}
+
+// pageKind names what a counting site produced.
+type pageKind uint8
+
+const (
+	kindLeaf pageKind = iota
+	kindBranch
+	kindSidecar
+	kindOverflow
+	kindBulk
+)
+
+// kindOfType classifies a page's wire type byte for the shadow site,
+// the one counting site that handles every node kind. The map is
+// total over today's page types ON PURPOSE: a NEW wire type MUST be
+// added here when it lands. The branch enumeration is documentation —
+// the default IS the unknown-type policy (unlisted types count as
+// Branch), and the by-type census tests are the alarm: they fail the
+// moment a fixture builds a type this switch does not name.
+func kindOfType(t byte) pageKind {
+	switch t {
+	case node.PageLeafInterleaved, node.PageLeafSegregated:
+		return kindLeaf
+	case node.PageBufferSidecar:
+		return kindSidecar
+	case node.PageOverflowHead:
+		return kindOverflow
+	case node.PageBranchPlain, node.PageBranchSegBase, node.PageBranchSegBuffer:
+		return kindBranch
+	default:
+		return kindBranch
+	}
+}
+
+// countPages records n pages of one kind produced for this tree. The
+// counting sites are exactly the PageWriter allocation calls — the
+// read path never pays for attribution.
+func (t *Tree) countPages(n int, k pageKind) {
+	if t.pages == nil {
+		return
+	}
+	switch k {
+	case kindLeaf:
+		t.pages.Leaf.Add(uint64(n))
+	case kindBranch:
+		t.pages.Branch.Add(uint64(n))
+	case kindSidecar:
+		t.pages.Sidecar.Add(uint64(n))
+	case kindOverflow:
+		t.pages.Overflow.Add(uint64(n))
+	case kindBulk:
+		t.pages.Bulk.Add(uint64(n))
 	}
 }
 
 // ResetWriter re-points t at a writable view, keeping its buffers.
-// pages is the write-attribution counter (nil = deliberately
+// pages is the write-attribution counter set (nil = deliberately
 // unattributed) — a parameter rather than a follow-on setter so a
 // writer with no attribution decision is unrepresentable: every
 // wiring site states its choice.
-func (t *Tree) ResetWriter(cfg node.Config, leaf Leaf, branch Branch, root node.PageID, w PageWriter, pages *atomic.Uint64) {
+func (t *Tree) ResetWriter(cfg node.Config, leaf Leaf, branch Branch, root node.PageID, w PageWriter, pages *PageCounters) {
 	t.ResetReader(cfg, leaf, branch, root, w)
 	t.w = w
 	t.pages = pages

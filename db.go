@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/greatliontech/pando/internal/pager"
+	"github.com/greatliontech/pando/internal/tree"
 )
 
 // ErrClosed reports an operation on a closed database.
@@ -86,13 +87,13 @@ type DB struct {
 	closing chan struct{}
 	wg      sync.WaitGroup
 
-	// treePages holds the per-tree write-attribution counters
-	// (Stats.TreePages); counters live for the open, keyed by tree
-	// name, attached to tree handles at Tx wiring. regPages is the
-	// registry tree's counter.
+	// treePages holds the per-tree write-attribution counter sets
+	// (Stats.TreePages / Stats.TreePageKinds); counters live for the
+	// open, keyed by tree name, attached to tree handles at Tx
+	// wiring. regPages is the registry tree's counter set.
 	treePagesMu sync.Mutex
-	treePages   map[string]*atomic.Uint64
-	regPages    atomic.Uint64
+	treePages   map[string]*tree.PageCounters
+	regPages    tree.PageCounters
 
 	// closeMu orders Update senders and live Views against Close: both
 	// hold the read side (Update for the send, View for the whole
@@ -181,6 +182,21 @@ type Stats struct {
 	TreePages     map[string]uint64
 	RegistryPages uint64
 	RPLPages      uint64
+
+	// TreePageKinds decomposes each tree's TreePages count by the
+	// page kind produced (kinds sum to the tree's TreePages entry by
+	// construction — both come from one snapshot; the same
+	// upper-bound caveat applies). The decomposition names where a
+	// tree's physical page production lives: leaf rewrites, interior
+	// churn (message-buffer pages included — a buffered tree's branch
+	// column IS its buffer traffic), sidecars, overflow extents,
+	// bulk-load runs. Production, not write-path writes: maintenance
+	// relocation copies (compaction, defrag) land in the same columns
+	// as mutation COW — bracket a maintenance-on run against a
+	// maintenance-off run to separate them. RegistryPageKinds is the
+	// registry tree's decomposition, whose Total() is RegistryPages.
+	TreePageKinds     map[string]PageKinds
+	RegistryPageKinds PageKinds
 
 	// Maintenance counters (this open).
 	SweptPages     uint64 // leaked pages a sweep re-entered into reclamation
@@ -389,32 +405,46 @@ func (db *DB) Checkpoint() error {
 // it never shrinks, and Stats copies it whole per call. Acceptable
 // for the stable-keyspace consumers this engine targets; a workload
 // cycling generated tree names grows it without bound.
-func (db *DB) treePageCounter(name string) *atomic.Uint64 {
+func (db *DB) treePageCounter(name string) *tree.PageCounters {
 	db.treePagesMu.Lock()
 	defer db.treePagesMu.Unlock()
 	if db.treePages == nil {
-		db.treePages = make(map[string]*atomic.Uint64)
+		db.treePages = make(map[string]*tree.PageCounters)
 	}
 	c := db.treePages[name]
 	if c == nil {
-		c = new(atomic.Uint64)
+		c = new(tree.PageCounters)
 		db.treePages[name] = c
 	}
 	return c
 }
+
+// PageKinds is one tree's write-attribution decomposition
+// (Stats.TreePageKinds): pages by the kind produced, with Total()
+// deriving the whole count from the same reading.
+type PageKinds = tree.PageKindCounts
 
 // Stats returns a snapshot of the engine's counters.
 func (db *DB) Stats() Stats {
 	pins, states, oldest := db.p.PinStats()
 	db.treePagesMu.Lock()
 	perTree := make(map[string]uint64, len(db.treePages))
+	perKind := make(map[string]PageKinds, len(db.treePages))
 	for name, c := range db.treePages {
-		perTree[name] = c.Load()
+		// ONE snapshot per tree feeds both maps, so the total always
+		// equals its decomposition's sum even while a batch is
+		// advancing the counters mid-call.
+		k := c.Snapshot()
+		perTree[name] = k.Total()
+		perKind[name] = k
 	}
+	regKinds := db.regPages.Snapshot()
 	db.treePagesMu.Unlock()
 	return Stats{
 		TreePages:           perTree,
-		RegistryPages:       db.regPages.Load(),
+		TreePageKinds:       perKind,
+		RegistryPageKinds:   regKinds,
+		RegistryPages:       regKinds.Total(),
 		RPLPages:            db.p.RPLPages(),
 		OpenPins:            pins,
 		WriteBacklog:        uint64(len(db.writeq)) + db.stats.applying.Load(),

@@ -146,7 +146,7 @@ type Pager struct {
 	headSkip  int
 	cursorSeg int
 	cursorEnt int
-	freePool []freeRun
+	freePool  []freeRun
 	// The pool's canonical invariant (poolNorm): sorted by first,
 	// adjacent runs merged, tombstones dropped. Serving needs only
 	// SORTEDNESS, which in-place shrinks preserve — full

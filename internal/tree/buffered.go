@@ -322,7 +322,7 @@ func (t *Tree) writableSidecar(buf []byte, sid node.PageID) ([]byte, node.PageID
 	if err != nil {
 		return nil, 0, fmt.Errorf("%w: %v", ErrCorrupt, err)
 	}
-	t.countPages(1)
+	t.countPages(1, kindSidecar)
 	t.w.Retire(sid)
 	if !t.bb.RelinkSidecar(&t.cfg, buf, nid) {
 		return nil, 0, fmt.Errorf("%w: relink of sidecar %d on an unlinked page", ErrCorrupt, sid)
@@ -336,7 +336,7 @@ func (t *Tree) newSidecar() (node.PageID, []byte, error) {
 	if b == nil {
 		return 0, nil, fmt.Errorf("%w: sidecar allocation failed", ErrCorrupt)
 	}
-	t.countPages(1)
+	t.countPages(1, kindSidecar)
 	node.InitSidecar(&t.cfg, b)
 	return id, b, nil
 }
