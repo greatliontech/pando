@@ -357,7 +357,7 @@ func BenchmarkMaintenance(b *testing.B) {
 			// The loop's cadenced mode — the path production runs
 			// every tick; the unconditional public path is the
 			// explicit-caller shape and carries no skip dynamics.
-			if _, err := db.compactStep(64, true); err != nil {
+			if _, err := db.compactStep(64, true, false); err != nil {
 				b.Fatal(err)
 			}
 		}

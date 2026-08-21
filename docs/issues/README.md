@@ -17,19 +17,11 @@ be pulled in; a bare number names a chunk of the active plan
   apply-batch pattern and space amplification under a long-lived pin,
   pando vs Pebble on identical traces; further comparisons and the swap
   acceptance parked alongside. *Lands: 15.*
-- **[maintenance-objective-predicate](maintenance-objective-predicate.md)**
-  — the scheduler approximates "objective attainable / progress
-  made" five ways across two cadences (tail-free probe,
-  release-delta idle, defrag target existence, completed-pack idle,
-  pin deferral); the collapse is one attainability surface with one
-  cadence over it. Scheduling structure only. *Lands: user
-  decision.*
-- **[oversized-run-relocation](oversized-run-relocation.md)** — an
-  extent run longer than the maintenance budget is refused by every
-  relocation step forever (a tail holding one never releases; a
-  straddled defrag window wedges); the fix is budget escalation, a
-  scheduling-policy call. *Lands: with the objective-predicate
-  design.*
+- **[wedge-starvation-fixture](wedge-starvation-fixture.md)** — the
+  defrag wedge path's rotation recording (+1 past the stuck tree)
+  has no enforcing fixture; needs a deterministic
+  placement-starvation harness. *Lands: with the first such harness
+  (checkable at triage).*
 - **[subset-persistence-crash-model](subset-persistence-crash-model.md)**
   — both crash harnesses (memVFS, simulation host) model unsynced writes
   as all-lost; real power loss persists arbitrary subsets. The engine's

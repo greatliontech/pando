@@ -267,14 +267,32 @@ type CompactReport struct {
 	Released uint64 // pages released by frontier lowering, lifetime
 }
 
-// maintFullPassEvery is the loop cadence's bootstrap window: after an
-// idle tick, the full candidate-hunting pass (and the whole-log drain
-// bootstrapping segment migration) runs only every this-many loop
-// ticks. The window rides a loop-private tick counter — explicit
-// CompactStep calls are unconditional and must not shift it.
-// Numerically equal to the pager's segment reserve by coincidence —
-// the two are unrelated knobs.
-const maintFullPassEvery = 8
+// The bootstrap windows: after an idle tick, the full
+// candidate-hunting pass, the whole-log drain bootstrapping segment
+// migration, and defrag circuit starts each run only every
+// this-many ticks of their own population's private counter —
+// explicit calls are unconditional and must not shift the loop's
+// windows, and vice versa. One constant per population, deliberately
+// separate (REQ-maint-loop schedules each objective by its own
+// signals; a shared constant re-couples them silently). All equal
+// today; numerically equal to the pager's segment reserve by
+// coincidence — unrelated knobs.
+const (
+	maintCompactPassEvery = 8
+	maintDrainEvery       = 8
+	maintDefragStartEvery = 8
+)
+
+// maintAccelFactor is acceleration's batching bound: at most this
+// many EXTRA ordinary step-pairs per tick, each its own commit —
+// never a tick-rate change (REQ-maint-loop's bootstrap-window
+// factor). maintAccelQuota bounds the accelerated extra pairs per
+// ARMING: the per-arming work expiry that keeps the costly mode
+// finite even against a wrong edge; re-armed only by a new edge.
+const (
+	maintAccelFactor = maintCompactPassEvery // the spec binds batching to the bootstrap-window factor
+	maintAccelQuota  = 64
+)
 
 // CompactStep relocates up to budget live pages off the file's tail
 // (the region above highWater-budget) to reclaimed low space, then
@@ -285,7 +303,7 @@ const maintFullPassEvery = 8
 // the background loop's cadence policy lives in its private tick,
 // never here.
 func (db *DB) CompactStep(budget int) (CompactReport, error) {
-	return db.compactStep(budget, false)
+	return db.compactStep(budget, false, false)
 }
 
 // compactStep is CompactStep's body. cadenced (the background loop's
@@ -298,7 +316,7 @@ func (db *DB) CompactStep(budget int) (CompactReport, error) {
 // (and the commit) until a release or the tail-free probe restores
 // full speed, with a full pass every maintFullPassEvery ticks as the
 // bootstrap.
-func (db *DB) compactStep(budget int, cadenced bool) (CompactReport, error) {
+func (db *DB) compactStep(budget int, cadenced, accelerated bool) (CompactReport, error) {
 	var rep CompactReport
 	if budget <= 0 {
 		return rep, fmt.Errorf("pando: compaction budget %d", budget)
@@ -310,6 +328,15 @@ func (db *DB) compactStep(budget int, cadenced bool) (CompactReport, error) {
 		// completion: Done stays false (the next full pass renders
 		// the real verdict).
 		db.stats.maintSteps.Add(1)
+		if cadenced && db.p.TakeLaggingReleased() {
+			// The acceleration edge (REQ-maint-loop): the last LAGGING
+			// pin released — the only pin kind that strands a residue.
+			// Read at the tick's top, before any objective gating, so
+			// an edge latched while another gate would skip is armed,
+			// not lost; the arming persists as loop state until
+			// progress or the per-arming expiry retires it.
+			db.sched.accelQuota = maintAccelQuota
+		}
 		var window uint64
 		if cadenced {
 			window = db.stats.maintTicks.Add(1)
@@ -320,7 +347,7 @@ func (db *DB) compactStep(budget int, cadenced bool) (CompactReport, error) {
 		if tailFree {
 			db.stats.maintTailFree.Add(1)
 		}
-		if cadenced && db.stats.maintIdle.Load() && !tailFree && window%maintFullPassEvery != 0 {
+		if cadenced && !accelerated && db.stats.maintIdle.Load() && !tailFree && window%maintCompactPassEvery != 0 {
 			db.stats.maintSkips.Add(1)
 			skipped, owed = true, db.p.ReleaseOwed()
 			return nil
@@ -340,6 +367,10 @@ func (db *DB) compactStep(budget int, cadenced bool) (CompactReport, error) {
 		hw := db.p.HighWater()
 		remaining := budget
 		done := true
+		// The step's over-budget escalation slot (REQ-maint-compact):
+		// at most one admission across every attempt and tree of THIS
+		// step, placement pre-checked against already-pooled space.
+		esc := &tree.RelocEscalation{CanPlace: db.p.MaintCanAllocPooled}
 		for span := node.PageID(budget); span >= 1; span /= 2 {
 			bound := node.PageID(0)
 			if span < hw {
@@ -358,7 +389,7 @@ func (db *DB) compactStep(budget int, cadenced bool) (CompactReport, error) {
 				// Deferred so a panicking closure cannot leave the
 				// bound clipping every later batch's reuse.
 				defer db.p.ClearMaintBound()
-				moved, d, err := relocateAll(tx, names, bound, ^node.PageID(0), remaining, db.p.MaintCanAlloc)
+				moved, d, err := relocateAll(tx, names, bound, ^node.PageID(0), remaining, db.p.MaintCanAlloc, esc)
 				rep.Moved += moved
 				remaining -= moved
 				attemptDone = d
@@ -393,7 +424,12 @@ func (db *DB) compactStep(budget int, cadenced bool) (CompactReport, error) {
 		// the segment migration; explicit calls amortize over their
 		// own counter, un-shiftable by loop ticks — and vice versa —
 		// by construction.
-		if tailFree || window%maintFullPassEvery == 0 {
+		// Accelerated steps drain unconditionally — up to the batching
+		// factor of whole-log drains per tick while armed. That IS the
+		// mechanism (each drain-and-checkpoint round advances the
+		// anchor past the last step's retirements), and the per-arming
+		// quota bounds it.
+		if tailFree || accelerated || window%maintDrainEvery == 0 {
 			db.p.MaintDrainLog()
 			drained = true
 		}
@@ -447,7 +483,7 @@ func (db *DB) compactStep(budget int, cadenced bool) (CompactReport, error) {
 // [lo, hi). done=false when any tree stopped early on budget or
 // space. The ONE per-tree relocation loop both maintenance steps
 // share (compaction is the open-ended window special case).
-func relocateAll(tx *Tx, names []string, lo, hi node.PageID, budget int, canAlloc func(n, extra int) bool) (moved int, done bool, err error) {
+func relocateAll(tx *Tx, names []string, lo, hi node.PageID, budget int, canAlloc func(n, extra int) bool, esc *tree.RelocEscalation) (moved int, done bool, err error) {
 	remaining := budget
 	done = true
 	relocate := func(t *tree.Tree) error {
@@ -455,7 +491,7 @@ func relocateAll(tx *Tx, names []string, lo, hi node.PageID, budget int, canAllo
 			done = false
 			return nil
 		}
-		m, d, err := t.RelocateRange(lo, hi, remaining, canAlloc)
+		m, d, err := t.RelocateRange(lo, hi, remaining, canAlloc, esc)
 		moved += m
 		remaining -= m
 		if !d {
@@ -500,6 +536,11 @@ func (db *DB) startMaintenance(opt MaintenanceOptions) {
 	if opt.CompactBudget == 0 {
 		opt.CompactBudget = 256
 	}
+	// Arm acceleration once at open (REQ-maint-loop): a residue
+	// stranded by a prior process lifetime has no release edge to
+	// observe; the progress stand-down retires the arming immediately
+	// on a clean file.
+	db.sched.accelQuota = maintAccelQuota
 	db.maint = &maintLoop{stop: make(chan struct{})}
 	db.maint.wg.Add(1)
 	go func() {
@@ -514,18 +555,44 @@ func (db *DB) startMaintenance(opt MaintenanceOptions) {
 			case <-tick.C:
 			}
 			n++
-			if db.Stats().Quarantined > 0 {
-				_, _ = db.SweepLeaked()
-			}
-			if opt.CompactBudget > 0 {
-				_, _ = db.compactStep(opt.CompactBudget, true)
-				_, _ = db.defragStep(opt.CompactBudget, true)
-			}
-			if opt.ScrubEvery > 0 && n%opt.ScrubEvery == 0 {
-				_, _ = db.Scrub()
-			}
+			db.maintTick(opt, n)
 		}
 	}()
+}
+
+// maintTick is one loop tick's dispatch — extracted from the loop
+// goroutine so the batching semantics are unit-testable; called only
+// from that goroutine (sched is its confined state).
+func (db *DB) maintTick(opt MaintenanceOptions, n int) {
+	if db.Stats().Quarantined > 0 {
+		_, _ = db.SweepLeaked()
+	}
+	if opt.CompactBudget > 0 {
+		// The base pair, accelerated while an arming is live; then
+		// acceleration's batching: up to maintAccelFactor-1 EXTRA
+		// ordinary step-pairs, each its own commit, the per-arming
+		// quota decrementing per extra pair (REQ-maint-loop: bounded
+		// batching, never a tick-rate change; every other duty's
+		// schedule untouched — scrub cadence counts ticks, not
+		// steps).
+		acc := db.sched.accelQuota > 0
+		if acc {
+			// The base pair spends quota like every accelerated pair:
+			// the per-arming expiry must hold even at a batching
+			// factor of 1.
+			db.sched.accelQuota--
+		}
+		_, _ = db.compactStep(opt.CompactBudget, true, acc)
+		_, _ = db.defragStep(opt.CompactBudget, true, acc)
+		for i := 1; i < maintAccelFactor && db.sched.accelQuota > 0; i++ {
+			db.sched.accelQuota--
+			_, _ = db.compactStep(opt.CompactBudget, true, true)
+			_, _ = db.defragStep(opt.CompactBudget, true, true)
+		}
+	}
+	if opt.ScrubEvery > 0 && n%opt.ScrubEvery == 0 {
+		_, _ = db.Scrub()
+	}
 }
 
 func (db *DB) stopMaintenance() {
@@ -573,6 +640,7 @@ type defragCircuit struct {
 	windows []tree.RelocWindow
 	winSize int
 	names   []string
+	base    int // rotation offset the names were built with
 	treeIdx int   // index into names; len(names) = the registry's turn
 	resume  []int // current tree's paused child-index path
 	slices  int   // slices this circuit has run (the duration cap)
@@ -630,30 +698,26 @@ const defragWindowsPerCircuit = 8
 // Unconditional: every call advances; the background loop's cadence
 // policy lives in its private tick, never here.
 func (db *DB) DefragStep(budget int) (DefragReport, error) {
-	return db.defragStep(budget, false)
+	return db.defragStep(budget, false, false)
 }
 
 // defragStep is DefragStep's body. cadenced (the background loop's
-// private mode) runs the pass at the BOOTSTRAP cadence only — every
-// maintFullPassEvery-th tick — never per-tick: packing is a repair
-// job over STRANDED fragmentation (a pin episode's residue), and a
-// per-tick cadence turned transient churn fragmentation into
-// make-work whose whole-log drain and scans measured a 40x
-// throughput collapse at scale (the pass drains the entire eligible
-// backlog into the pool and walks it; churn re-fragments faster than
-// packing pays off, and demand would have consumed the transient
-// frees anyway). A pin defers the pass without consuming the
-// bootstrap slot. The fixed cadence's drain rate is
-// CompactBudget / (maintFullPassEvery x MaintenanceOptions.Interval)
-// — both terms the consumer's (defaults in startMaintenance), so
-// whether a pin episode's stranded residual drains before the next
-// episode arrives depends entirely on that configuration; the
-// cadence that instead accelerates against an observed stranded
-// lump (without re-arming the per-tick collapse) is the
-// attainability-predicate design
-// docs/issues/maintenance-objective-predicate.md carries, with the
-// worked rates for the known configurations.
-func (db *DB) defragStep(budget int, cadenced bool) (DefragReport, error) {
+// private mode) gates circuit STARTS at the bootstrap cadence —
+// never per-tick (REQ-maint-loop): packing is a repair job over
+// STRANDED fragmentation (a pin episode's residue), and a per-tick
+// cadence turned transient churn fragmentation into make-work whose
+// whole-log drain and scans measured a 40x throughput collapse at
+// scale (churn re-fragments faster than packing pays off, and
+// demand would have consumed the transient frees anyway). A pin
+// defers the pass without consuming the bootstrap slot. The
+// bootstrap drain rate is
+// CompactBudget / (maintDefragStartEvery x Interval) — both terms
+// the consumer's — and the ARMED accelerated mode (accelerated:
+// circuit starts skip the bootstrap gate; the loop batches whole
+// step-pairs) multiplies it by the batching factor while a
+// lagging-pin release's residue is in flight, bounded by the
+// per-arming quota and the progress stand-downs.
+func (db *DB) defragStep(budget int, cadenced, accelerated bool) (DefragReport, error) {
 	var rep DefragReport
 	if budget <= 0 {
 		return rep, fmt.Errorf("pando: defrag budget %d", budget)
@@ -695,9 +759,9 @@ func (db *DB) defragStep(budget int, cadenced bool) (DefragReport, error) {
 			// stretching it across bootstrap windows would multiply
 			// the time its allocation bar withholds the chosen
 			// windows from demand.
-			if db.defrag == nil {
+			if db.defrag == nil && !accelerated {
 				tick := db.stats.defragTicks.Add(1)
-				if tick%maintFullPassEvery != 0 {
+				if tick%maintDefragStartEvery != 0 {
 					db.stats.maintSkips.Add(1)
 					skipped, owed = true, db.p.ReleaseOwed()
 					return nil
@@ -713,13 +777,26 @@ func (db *DB) defragStep(budget int, cadenced bool) (DefragReport, error) {
 			// eligibility window when nothing proceeds).
 			wins := db.p.DefragTargets(budget, defragWindowsPerCircuit)
 			if len(wins) == 0 {
+				if cadenced {
+					// A chooser with no target stands acceleration
+					// down (REQ-maint-loop's conservative stand-down).
+					db.sched.accelQuota = 0
+				}
 				return nil
 			}
 			names, err := treeNames(tx)
 			if err != nil {
 				return err
 			}
-			c := &defragCircuit{winSize: budget, names: names}
+			// Cross-circuit rotation: a force-completed circuit's next
+			// sibling starts where coverage stopped instead of
+			// re-walking from the first tree — huge-tree coverage under
+			// the slice cap (the registry stays last regardless).
+			if n := len(names); n > 0 {
+				rot := db.defragRot % n
+				names = append(append([]string(nil), names[rot:]...), names[:rot]...)
+			}
+			c := &defragCircuit{winSize: budget, names: names, base: db.defragRot}
 			for _, w := range wins {
 				c.windows = append(c.windows, tree.RelocWindow{Lo: w.Lo, Hi: w.Hi})
 			}
@@ -742,6 +819,10 @@ func (db *DB) defragStep(budget int, cadenced bool) (DefragReport, error) {
 		defer db.p.ClearMaintBound()
 		visits := budget * maintVisitsPerBudget
 		relocBudget := budget
+		// The slice's escalation slot (REQ-maint-compact binds every
+		// consumer of the relocation machinery): one over-budget
+		// admission per slice, pool-only placement check.
+		esc := &tree.RelocEscalation{CanPlace: db.p.MaintCanAllocPooled}
 		for c.treeIdx <= len(c.names) && visits > 0 && relocBudget > 0 {
 			var tr *tree.Tree
 			if c.treeIdx == len(c.names) {
@@ -756,7 +837,7 @@ func (db *DB) defragStep(budget int, cadenced bool) (DefragReport, error) {
 				}
 				tr = h.t
 			}
-			moved, visited, paused, done, err := tr.RelocateCircuitSlice(c.windows, relocBudget, visits, c.resume, db.p.MaintCanAlloc)
+			moved, visited, paused, done, err := tr.RelocateCircuitSlice(c.windows, relocBudget, visits, c.resume, db.p.MaintCanAlloc, esc)
 			rep.Moved += moved
 			relocBudget -= moved
 			visits -= visited
@@ -778,6 +859,12 @@ func (db *DB) defragStep(budget int, cadenced bool) (DefragReport, error) {
 			// consecutive ones, force the completion check —
 			// unmarked windows re-qualify when space returns.
 			if c.wedgeAdvance(moved, paused) {
+				// Rotation records PAST the wedged tree: a wedge is
+				// persistent placement starvation, and resuming AT it
+				// would spend every future circuit's life on the same
+				// stuck tree (the slice-cap path below resumes at its
+				// tree instead — it ran out of slices, nothing stuck).
+				db.defragRot = c.base + c.treeIdx + 1
 				c.treeIdx = len(c.names) + 1
 				c.resume = nil
 				break
@@ -790,6 +877,7 @@ func (db *DB) defragStep(budget int, cadenced bool) (DefragReport, error) {
 		// its allocation bar (and paying a commit per tick) unbounded.
 		c.slices++
 		if c.slices >= maintCircuitSliceCap && c.treeIdx <= len(c.names) {
+			db.defragRot = c.base + c.treeIdx
 			c.treeIdx = len(c.names) + 1
 			c.resume = nil
 		}
@@ -829,6 +917,11 @@ func (db *DB) defragStep(budget int, cadenced bool) (DefragReport, error) {
 			}
 			db.stats.defragPacked.Add(uint64(rep.Packed))
 			rep.CircuitDone = true
+			if cadenced && rep.Marked == 0 {
+				// A completed circuit that marked nothing: acceleration
+				// stands down (REQ-maint-loop's progress sustain).
+				db.sched.accelQuota = 0
+			}
 		}
 		if rep.Moved > 0 || rep.Packed > 0 {
 			tx.reg.Touch()

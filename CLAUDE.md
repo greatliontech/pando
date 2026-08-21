@@ -25,10 +25,11 @@ results corpus + JOINT.md), and the reclamation optimization
 program (pin-aware interval reuse with alloc tracking, the
 maintenance objective fix, defrag circuits over the packed-window
 ledger, bounded-chase demand with marker-recorded targeted reclaim, the
-typed-scan completion of every structural walk)
-are live. What remains, in plan order: the maintenance objective
-predicate, the profile re-rank, the final collection, the swap
-decision, plan close-out.
+typed-scan completion of every structural walk, the maintenance
+objective predicate with edge-armed acceleration and the oversized
+budget escalation)
+are live. What remains, in plan order: the profile re-rank, the
+final collection, the swap decision, plan close-out.
 
 ## Repo map
 

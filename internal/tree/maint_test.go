@@ -361,7 +361,7 @@ func TestRelocateCircuitSlices(t *testing.T) {
 			trS = NewWriter(cfg, lc.leaf, lc.branch, trS.Root(), lwS, nil)
 			wins := []RelocWindow{{Lo: maxS / 2, Hi: ^node.PageID(0)}}
 			_, singleVisited, _, doneS, err := trS.RelocateCircuitSlice(wins, 1<<30, 1<<30,
-				nil, func(n, _ int) bool { lwS.licensed += n; return true })
+				nil, func(n, _ int) bool { lwS.licensed += n; return true }, nil)
 			if err != nil || !doneS {
 				t.Fatalf("comparator walk: done=%v err=%v", doneS, err)
 			}
@@ -388,7 +388,7 @@ func TestRelocateCircuitSlices(t *testing.T) {
 				if slices > 500 {
 					t.Fatal("500 slices without completing — the resume machinery is not progressing")
 				}
-				_, visited, paused, done, err := tr.RelocateCircuitSlice(wins, 1<<30, 25, resume, grant)
+				_, visited, paused, done, err := tr.RelocateCircuitSlice(wins, 1<<30, 25, resume, grant, nil)
 				if err != nil {
 					t.Fatalf("slice %d: %v", slices, err)
 				}
@@ -436,7 +436,7 @@ func TestRelocateCircuitSlices(t *testing.T) {
 				if i > 500 {
 					t.Fatal("500 budget-bounded slices without completing")
 				}
-				_, _, p2, d2, err := tr2.RelocateCircuitSlice(wins2, 24, 1<<30, res2, grant2)
+				_, _, p2, d2, err := tr2.RelocateCircuitSlice(wins2, 24, 1<<30, res2, grant2, nil)
 				if err != nil {
 					t.Fatalf("budget slice %d: %v", i, err)
 				}
@@ -477,7 +477,7 @@ func TestRelocateCircuitSlices(t *testing.T) {
 			grantAll := func(n, _ int) bool { return true }
 			var pw []int
 			for i := 0; i < 3; i++ {
-				mv, _, p2, d2, err := trW.RelocateCircuitSlice(winsW, runLen-1, 1<<30, pw, grantAll)
+				mv, _, p2, d2, err := trW.RelocateCircuitSlice(winsW, runLen-1, 1<<30, pw, grantAll, nil)
 				if err != nil || d2 {
 					t.Fatalf("wedge slice %d: done=%v err=%v", i, d2, err)
 				}
@@ -500,13 +500,13 @@ func TestRelocateCircuitSlices(t *testing.T) {
 			lw3 := &licensedWriter{memPager: m3}
 			tr3 = NewWriter(cfg, lc.leaf, lc.branch, tr3.Root(), lw3, nil)
 			grant3 := func(n, _ int) bool { lw3.licensed += n; return true }
-			_, _, paused, done, err := tr3.RelocateCircuitSlice(wins, 1<<30, 25, nil, grant3)
+			_, _, paused, done, err := tr3.RelocateCircuitSlice(wins, 1<<30, 25, nil, grant3, nil)
 			if err != nil || done || paused == nil {
 				t.Fatalf("staled-path setup: done=%v paused=%v err=%v", done, paused, err)
 			}
 			stale := []int{999, 999, 999}
 			for i := 0; i < 500; i++ {
-				_, _, p2, d2, err := tr3.RelocateCircuitSlice(wins, 1<<30, 25, stale, grant3)
+				_, _, p2, d2, err := tr3.RelocateCircuitSlice(wins, 1<<30, 25, stale, grant3, nil)
 				if err != nil {
 					t.Fatalf("staled slice: %v", err)
 				}
@@ -526,5 +526,129 @@ func TestRelocateCircuitSlices(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestRelocateEscalationAdmitsOneOversizedItem pins the budget
+// escalation (REQ-maint-compact): with the step slot armed, a walk
+// that has relocated nothing admits ONE extent run larger than the
+// whole budget — pool-only placement pre-checked — and refuses the
+// second such run in the same step; without the slot the strict
+// refusal stands (the stable-pause leg above).
+func TestRelocateEscalationAdmitsOneOversizedItem(t *testing.T) {
+	for _, lc := range layoutCases()[:2] {
+		t.Run(lc.name, func(t *testing.T) {
+			cfg := node.Config{PageSize: 4096, GroupTarget: 8, InlineT: 32}
+			m := newMemPager(cfg.PageSize)
+			tr := NewWriter(cfg, lc.leaf, lc.branch, 0, m, nil)
+			bigVal := make([]byte, 30000) // ~8-page extent runs
+			if err := tr.Put([]byte("esc/a"), bigVal); err != nil {
+				t.Fatal(err)
+			}
+			if err := tr.Put([]byte("esc/b"), bigVal); err != nil {
+				t.Fatal(err)
+			}
+			var runs []struct {
+				lo node.PageID
+				n  int
+			}
+			if err := tr.Reach(func(node.PageID) {}, func(head node.PageID, pages int) {
+				if pages > 1 {
+					runs = append(runs, struct {
+						lo node.PageID
+						n  int
+					}{head, pages})
+				}
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if len(runs) < 2 {
+				t.Fatalf("fixture built %d multi-page runs, want 2", len(runs))
+			}
+			// Both runs inside the target windows; budget below either.
+			var wins []RelocWindow
+			minRun := runs[0].n
+			for _, r := range runs {
+				wins = append(wins, RelocWindow{Lo: r.lo, Hi: r.lo + node.PageID(r.n)})
+				if r.n < minRun {
+					minRun = r.n
+				}
+			}
+			sortWindows(wins)
+			grantAll := func(n, _ int) bool { return true }
+			esc := &RelocEscalation{CanPlace: grantAll}
+			moved, _, paused, done, err := tr.RelocateCircuitSlice(wins, minRun-1, 1<<30, nil, grantAll, esc)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !esc.used {
+				t.Fatal("the escalation slot was never used")
+			}
+			if moved < minRun {
+				t.Fatalf("escalated walk moved %d pages, want at least one whole run (%d)", moved, minRun)
+			}
+			if done {
+				t.Fatal("walk claims completion with a second oversized run still refused")
+			}
+			if paused == nil {
+				t.Fatal("the second refusal lost its pause position")
+			}
+		})
+	}
+}
+
+// sortWindows orders windows by Lo — the walk requires sorted,
+// disjoint targets.
+func sortWindows(ws []RelocWindow) {
+	for i := 1; i < len(ws); i++ {
+		for j := i; j > 0 && ws[j].Lo < ws[j-1].Lo; j-- {
+			ws[j], ws[j-1] = ws[j-1], ws[j]
+		}
+	}
+}
+
+// TestEscalationConsultsPooledCheckOnly pins the escalation's cost
+// contract (REQ-maint-compact): the over-budget item's placement is
+// pre-checked by the pool-only CanPlace EXACTLY once and never by
+// the ordinary canAlloc — whose production form pulls the whole log,
+// the per-step recurrence the pool-only check exists to avoid.
+func TestEscalationConsultsPooledCheckOnly(t *testing.T) {
+	lc := layoutCases()[0]
+	cfg := node.Config{PageSize: 4096, GroupTarget: 8, InlineT: 32}
+	m := newMemPager(cfg.PageSize)
+	tr := NewWriter(cfg, lc.leaf, lc.branch, 0, m, nil)
+	if err := tr.Put([]byte("esc/one"), make([]byte, 30000)); err != nil {
+		t.Fatal(err)
+	}
+	var runLo node.PageID
+	runLen := 0
+	if err := tr.Reach(func(node.PageID) {}, func(head node.PageID, pages int) {
+		if pages > runLen {
+			runLo, runLen = head, pages
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if runLen < 2 {
+		t.Fatal("no multi-page run built")
+	}
+	wins := []RelocWindow{{Lo: runLo, Hi: runLo + node.PageID(runLen)}}
+	canAllocOversized := 0
+	canAlloc := func(n, _ int) bool {
+		if n > runLen-1 {
+			canAllocOversized++
+		}
+		return true
+	}
+	placeCalls := 0
+	esc := &RelocEscalation{CanPlace: func(n, _ int) bool { placeCalls++; return true }}
+	if _, _, _, _, err := tr.RelocateCircuitSlice(wins, runLen-1, 1<<30, nil, canAlloc, esc); err != nil {
+		t.Fatal(err)
+	}
+	if placeCalls != 1 {
+		t.Fatalf("the over-budget item consulted CanPlace %d times, want exactly 1", placeCalls)
+	}
+	if canAllocOversized != 0 {
+		t.Fatalf("the over-budget item reached the ordinary canAlloc %d times — the pulling probe the pool-only check must replace", canAllocOversized)
 	}
 }

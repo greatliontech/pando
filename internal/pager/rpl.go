@@ -774,8 +774,23 @@ func (p *Pager) evalAllocTracking() {
 		p.trackAllocs = lagging
 		if !lagging {
 			clear(p.allocSeqs)
+			// The false-going transition IS the last lagging pin's
+			// release — a lagging pin can never stop lagging while it
+			// lives (the anchor only advances, its seq is fixed) — and
+			// it is the maintenance loop's acceleration edge
+			// (REQ-maint-loop): sticky until the loop consumes it.
+			p.laggingReleased = true
 		}
 	}
+}
+
+// TakeLaggingReleased reports and clears the lagging-pin-release
+// latch. Committer-confined like the tracking state it derives from:
+// call only inside the write path (the loop's step closures).
+func (p *Pager) TakeLaggingReleased() bool {
+	v := p.laggingReleased
+	p.laggingReleased = false
+	return v
 }
 
 // composeRPL builds the batch's retired-page-log update. Called by

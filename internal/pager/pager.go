@@ -179,6 +179,11 @@ type Pager struct {
 	// register, shard Fold); read at composeRPL.
 	allocSeqs   map[node.PageID]uint64
 	trackAllocs bool
+	// laggingReleased latches the tracking flag's false-going
+	// transition — the last lagging pin's release, the maintenance
+	// loop's acceleration edge (REQ-maint-loop). Committer-only,
+	// consumed by TakeLaggingReleased inside the loop's step closures.
+	laggingReleased bool
 	// gateAnchor/gatePins memoize reclaimGate per batch (gateValid;
 	// invalidated at compose): one epoch-list scan per batch instead
 	// of one per considered entry per allocation.
@@ -1275,6 +1280,17 @@ func (p *Pager) MaintCanAlloc(n, extra int) bool {
 			return false
 		}
 	}
+}
+
+// MaintCanAllocPooled is MaintCanAlloc against ALREADY-POOLED space
+// only — it never pulls the log. The escalated over-budget item's
+// placement check (REQ-maint-compact): a per-step log-draining probe
+// for a permanently unplaceable item would re-list the whole backlog
+// every step forever; the ordinary drain cadence is what surfaces
+// the log into the pool.
+func (p *Pager) MaintCanAllocPooled(n, extra int) bool {
+	run, total := p.maintWindow(n)
+	return run && total >= n+extra
 }
 
 // maintWindow reports the pool's below-bound servable window: whether

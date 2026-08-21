@@ -393,7 +393,13 @@ pins — verification caches notwithstanding — mutate nothing, and
 surface every mismatch without halting the engine.
 
 **REQ-maint-compact** (behavior): A compaction step MUST relocate
-live content off the file's tail — bounded by a caller budget — by
+live content off the file's tail — bounded by a caller budget, save
+that the budget alone never keeps a step from relocating an item
+larger than the whole budget: AT MOST ONE such item per step is
+admitted whole, exactly where the strict budget would otherwise
+refuse it (refusing it at every step forever would pin the frontier
+above it; the step's cost bound is then the budget plus that one
+item, and every other case keeps the budget strict) — by
 rewriting node pages through the ordinary copy-on-write path and
 copying extent runs whole, updating every referent, retiring every
 vacated page, preserving every structural, bounds, and reclamation
@@ -402,6 +408,22 @@ content at or above the step's target boundary — reclaimed entries
 drawn there re-enter the log unconsumed, exactly the FIFO remainder
 rule of REQ-reclaim-consume, while the step's commit machinery
 (retired-page-log segments, the registry flush) allocates normally.
+
+> The escalation binds every consumer of the relocation machinery —
+> the defrag circuit's slices included (a window straddled by an
+> oversized run otherwise wedges its circuit) — and an item the
+> free space cannot host is still refused by space, never by the
+> budget alone. The escalated item's placement check consults
+> ALREADY-POOLED space only — it never pulls the log (a per-step
+> log-draining probe for a permanently unplaceable item would
+> re-list the whole backlog every step forever; the ordinary drain
+> cadence is what surfaces the log into the pool, and the
+> escalation gets its shot each bootstrap window). An item larger
+> than every contiguous free region below the step's bound is
+> refused by space at every step: the file's compaction floor under
+> a given bound is its largest run unplaceable below that bound —
+> an allocator-inherent limit, unlocked only when churn frees a
+> larger gap.
 
 **REQ-maint-defrag** (behavior): Defragmentation MUST convert
 stranded fragmented free space into contiguous reusable runs, as an
@@ -464,6 +486,58 @@ publishes as a normal commit; every reclamation invariant applies.
 > scheduling: with contiguous runs re-entering service, multi-page
 > demand stops falling through to the allocation frontier, and a
 > quiescent tail becomes releasable again.
+
+**REQ-maint-loop** (behavior): The engine-owned background loop MUST
+schedule each maintenance objective by that objective's own
+attainability and progress — a frontier RELEASE (progressed by
+released pages; probed by tail reclaimability, a conservative probe
+whose false negatives cost cadence, never correctness) and a PACK
+(probed by pack-worthy-window existence; progressed by marked
+windows; deferred while a live pin would block the pack's
+re-entry) — running the RELEASE at full cadence while it progresses
+or its probe holds and declining it to a bootstrap cadence
+otherwise; gating the pack's circuit STARTS at bootstrap cadence
+always, acceleration alone excepted (a start per tick whenever a
+fragmented window exists is the measured per-tick-packing collapse;
+an in-flight circuit's slices advance every tick regardless, since
+stretching them multiplies its allocation bar's tenure) — and
+ACCELERATING the pack and release
+duties alone: whole ordinary steps batched within a tick, each its
+own commit, never a tick-rate change and at most the
+bootstrap-window factor above the configured cadence, with every
+other duty's schedule untouched. Acceleration arms on the release
+of a LAGGING pin — one whose life actually blocked entries, the
+same distinction alloc tracking gates on — or at open (a prior
+lifetime's residue), is sustained only by progress (a completed
+circuit that marked nothing, or a chooser with no target, stands it
+down), and expires after a bounded quantity of accelerated work per
+arming regardless — re-armed only by a new edge. Idle is always
+measured against the objective, never against motion; explicit
+per-operation calls stay unconditional, amortizing their own drain
+cadence over their own counters, un-shiftable by loop ticks.
+
+> The bounds this pins were each measured: motion-as-progress
+> re-arms a relocation treadmill under steady churn, and per-tick
+> packing of transient fragmentation collapsed throughput at scale
+> — which is why acceleration is EDGE-ARMED on lagging-pin release
+> and PROGRESS-SUSTAINED with a per-arming expiry. Pin-per-read
+> consumers release NON-lagging pins at read rate, so an any-pin
+> edge would arm continuously and churn fragmentation packs well
+> enough that progress alone would never stand it down; the lagging
+> distinction — a pin that actually blocked entries is the only
+> kind that strands a residue — makes the trigger unfireable under
+> pure read-plus-churn load, and the expiry bounds the costly mode
+> per arming even against a wrong edge. Acceleration is never
+> ARMED from chooser output — chooser persistence INVERTS under
+> successful packing (marked windows leave the candidate set, so
+> success empties the intersection and failure sustains it);
+> chooser emptiness serves only the conservative stand-down. The
+> fixed bootstrap cadence drains a pin episode's residue at
+> CompactBudget / (bootstrap-window x Interval) — days per episode
+> at the engine defaults; accelerated batching multiplies the rate
+> by the bootstrap window, landing the measured residue under an
+> hour at those defaults. Consumers with tighter episode cadences
+> size Interval and CompactBudget to their gap.
 
 **REQ-maint-release** (behavior): When every page at and above a
 boundary is free — reclaimed and held unallocated — a commit MAY

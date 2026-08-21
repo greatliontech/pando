@@ -154,7 +154,7 @@ func TestDefragPacksStrandedFragmentation(t *testing.T) {
 
 // TestDefragCadenceBootstrapOnly pins the loop cadence's contract:
 // cadenced defrag ticks run only at the bootstrap cadence (every
-// maintFullPassEvery-th tick) — packing is a repair job over
+// maintDefragStartEvery-th tick) — packing is a repair job over
 // stranded fragmentation, and a per-tick cadence measured a 40x
 // throughput collapse under churn at scale (whole-log drain and
 // backlog scans per 50ms tick over transient fragmentation demand
@@ -171,9 +171,9 @@ func TestDefragCadenceBootstrapOnly(t *testing.T) {
 	}
 
 	// Ticks 1..N-1 skip regardless of state; tick N runs its pass.
-	for i := 1; i < maintFullPassEvery; i++ {
+	for i := 1; i < maintDefragStartEvery; i++ {
 		skipsBefore := db.Stats().MaintSkips
-		if _, err := db.defragStep(64, true); err != nil {
+		if _, err := db.defragStep(64, true, false); err != nil {
 			t.Fatal(err)
 		}
 		if got := db.Stats().MaintSkips; got != skipsBefore+1 {
@@ -181,7 +181,7 @@ func TestDefragCadenceBootstrapOnly(t *testing.T) {
 		}
 	}
 	skipsBefore := db.Stats().MaintSkips
-	if _, err := db.defragStep(64, true); err != nil {
+	if _, err := db.defragStep(64, true, false); err != nil {
 		t.Fatal(err)
 	}
 	if got := db.Stats().MaintSkips; got != skipsBefore {
@@ -189,7 +189,7 @@ func TestDefragCadenceBootstrapOnly(t *testing.T) {
 	}
 
 	// An explicit call stays unconditional mid-window.
-	if _, err := db.defragStep(64, true); err != nil { // tick N+1: skips
+	if _, err := db.defragStep(64, true, false); err != nil { // tick N+1: skips
 		t.Fatal(err)
 	}
 	skipsBefore = db.Stats().MaintSkips
@@ -361,13 +361,13 @@ func TestDefragCadenceDefersUnderPin(t *testing.T) {
 	}
 
 	// Advance to the bootstrap tick under the pin: it must defer.
-	for i := 1; i < maintFullPassEvery; i++ {
-		if _, err := db.defragStep(64, true); err != nil {
+	for i := 1; i < maintDefragStartEvery; i++ {
+		if _, err := db.defragStep(64, true, false); err != nil {
 			t.Fatal(err)
 		}
 	}
 	skipsBefore := db.Stats().MaintSkips
-	if _, err := db.defragStep(64, true); err != nil {
+	if _, err := db.defragStep(64, true, false); err != nil {
 		t.Fatal(err)
 	}
 	if got := db.Stats().MaintSkips; got != skipsBefore+1 {
@@ -377,13 +377,13 @@ func TestDefragCadenceDefersUnderPin(t *testing.T) {
 	// Release; the next bootstrap tick runs and finds the pinned-era
 	// fragmentation.
 	snap.Close()
-	for i := 1; i < maintFullPassEvery; i++ {
-		if _, err := db.defragStep(64, true); err != nil {
+	for i := 1; i < maintDefragStartEvery; i++ {
+		if _, err := db.defragStep(64, true, false); err != nil {
 			t.Fatal(err)
 		}
 	}
 	skipsBefore = db.Stats().MaintSkips
-	rep, err := db.defragStep(64, true)
+	rep, err := db.defragStep(64, true, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -632,7 +632,7 @@ func TestDefragPinAbandonsCircuit(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer snap.Close()
-	if _, err := db.defragStep(64, true); err != nil {
+	if _, err := db.defragStep(64, true, false); err != nil {
 		t.Fatal(err)
 	}
 	if got := db.p.CircuitExclusionCount(); got != 0 {

@@ -723,3 +723,50 @@ func TestCircuitExclusionCompactionExempt(t *testing.T) {
 		t.Fatal("bar did not re-engage after the compaction bound cleared")
 	}
 }
+
+// TestLaggingReleaseLatch pins the acceleration edge
+// (REQ-maint-loop): the tracking flag's false-going transition — the
+// last LAGGING pin's release, exact because a lagging pin can never
+// stop lagging while it lives — latches sticky until taken; a
+// non-lagging pin's churn never sets it.
+func TestLaggingReleaseLatch(t *testing.T) {
+	v := newMemVFS()
+	p, err := Open("", Options{PageSize: 4096, MaxSize: 1 << 24, vfs: v})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+
+	// Non-lagging pin: acquired on the newest state and released
+	// before it ever lags — no edge.
+	prev := churn(t, p)
+	s := p.Snapshot()
+	stp := s.Acquire()
+	s.Release(stp)
+	prev = churn(t, p, prev)
+	if p.TakeLaggingReleased() {
+		t.Fatal("a non-lagging pin's release latched the acceleration edge")
+	}
+
+	// Lagging pin: hold it while the anchor passes, then release —
+	// the next compose observes the false-going transition.
+	s = p.Snapshot()
+	stp = s.Acquire()
+	prev = churn(t, p, prev)
+	prev = churn(t, p, prev)
+	if !p.trackAllocs {
+		t.Fatal("fixture: tracking did not engage")
+	}
+	if p.TakeLaggingReleased() {
+		t.Fatal("latched while the lagging pin still lives")
+	}
+	s.Release(stp)
+	prev = churn(t, p, prev)
+	if !p.TakeLaggingReleased() {
+		t.Fatal("the lagging pin's release did not latch")
+	}
+	if p.TakeLaggingReleased() {
+		t.Fatal("the latch did not clear on take")
+	}
+	churn(t, p, prev)
+}

@@ -48,7 +48,7 @@ var errMaintSpace = fmt.Errorf("maintenance placement space exhausted")
 // moved so far intact — the next step resumes where content still
 // sits high. moved counts vacated pages.
 func (t *Tree) Relocate(bound node.PageID, budget int, canAlloc func(n, extra int) bool) (moved int, done bool, err error) {
-	return t.RelocateRange(bound, ^node.PageID(0), budget, canAlloc)
+	return t.RelocateRange(bound, ^node.PageID(0), budget, canAlloc, nil)
 }
 
 // RelocateRange is Relocate over a half-open target window [lo, hi):
@@ -56,13 +56,26 @@ func (t *Tree) Relocate(bound node.PageID, budget int, canAlloc func(n, extra in
 // (REQ-maint-defrag's vacate half; the caller bars allocation into
 // the window). Same machinery, budget, and early-stop contract as
 // Relocate — which is the open-ended [bound, top) special case.
-func (t *Tree) RelocateRange(lo, hi node.PageID, budget int, canAlloc func(n, extra int) bool) (moved int, done bool, err error) {
-	m, _, _, done, err := t.RelocateCircuitSlice([]RelocWindow{{Lo: lo, Hi: hi}}, budget, 0, nil, canAlloc)
+func (t *Tree) RelocateRange(lo, hi node.PageID, budget int, canAlloc func(n, extra int) bool, esc *RelocEscalation) (moved int, done bool, err error) {
+	m, _, _, done, err := t.RelocateCircuitSlice([]RelocWindow{{Lo: lo, Hi: hi}}, budget, 0, nil, canAlloc, esc)
 	return m, done, err
 }
 
 // RelocWindow is one half-open relocation target [Lo, Hi).
 type RelocWindow struct{ Lo, Hi node.PageID }
+
+// RelocEscalation is the step-scoped over-budget admission slot
+// (REQ-maint-compact): a walk that has relocated nothing may admit
+// ONE item larger than the whole step budget — at most once per
+// STEP, the slot shared by pointer across the step's per-tree walks
+// — with placement pre-checked against already-pooled space only
+// (CanPlace never pulls the log; the ordinary drain cadence is what
+// surfaces the log into the pool). nil disables escalation: the
+// walk keeps the strict budget.
+type RelocEscalation struct {
+	CanPlace func(n, extra int) bool
+	used     bool
+}
 
 // RelocateCircuitSlice runs one bounded slice of a relocation
 // circuit over this tree: live content inside ANY window relocates
@@ -75,11 +88,11 @@ type RelocWindow struct{ Lo, Hi node.PageID }
 // intervening splits or merges degrades coverage only
 // (REQ-maint-defrag: the completion check — not the walk — admits a
 // window to the packed state).
-func (t *Tree) RelocateCircuitSlice(wins []RelocWindow, budget, visitBudget int, resume []int, canAlloc func(n, extra int) bool) (moved, visited int, pausedAt []int, done bool, err error) {
+func (t *Tree) RelocateCircuitSlice(wins []RelocWindow, budget, visitBudget int, resume []int, canAlloc func(n, extra int) bool, esc *RelocEscalation) (moved, visited int, pausedAt []int, done bool, err error) {
 	if t.root == 0 {
 		return 0, 0, nil, true, nil
 	}
-	rw := reloWalk{t: t, wins: wins, budget: budget, canAlloc: canAlloc,
+	rw := reloWalk{t: t, wins: wins, budget: budget, canAlloc: canAlloc, esc: esc,
 		visitBudget: visitBudget, resume: resume, seeking: len(resume) > 0}
 	nid, changed, err := rw.node(t.root, 0)
 	if changed {
@@ -134,6 +147,7 @@ type reloWalk struct {
 	seeking     bool
 	budget      int
 	canAlloc    func(n, extra int) bool
+	esc         *RelocEscalation
 	moved       int
 	stopped     bool
 	// reserve counts not-yet-writable ancestors on the current path.
@@ -191,7 +205,25 @@ func (rw *reloWalk) budgetOK(n int) bool {
 // whole-tree re-walk the circuit design exists to remove (the next
 // slice would restart this tree at its root).
 func (rw *reloWalk) spend(n int) bool {
-	if rw.stopped || rw.moved+n > rw.budget || !rw.canAlloc(n, rw.reserve) {
+	if rw.stopped {
+		rw.recordPause()
+		return false
+	}
+	if rw.moved+n > rw.budget {
+		// The one escalation (REQ-maint-compact): nothing relocated
+		// yet, the item alone exceeds the whole budget, the step's
+		// slot is unused, and ALREADY-POOLED space can host it — the
+		// pool-only check because a log-pulling probe here would
+		// re-list the whole backlog every step for a permanently
+		// unplaceable item. budgetOK needs no twin arm: its n is
+		// always 1, which can never exceed a whole positive budget.
+		if rw.esc == nil || rw.esc.used || rw.moved != 0 || n <= rw.budget || !rw.esc.CanPlace(n, rw.reserve) {
+			rw.stopped = true
+			rw.recordPause()
+			return false
+		}
+		rw.esc.used = true
+	} else if !rw.canAlloc(n, rw.reserve) {
 		rw.stopped = true
 		rw.recordPause()
 		return false

@@ -40,11 +40,10 @@ type pageRange struct{ lo, hi node.PageID }
 // fully vacate through tree relocation). Pin-blocked entries count
 // as unavailable, not reclaimable. Write-path callers only.
 func (p *Pager) DefragTarget(window int) (lo node.PageID, free int, ok bool) {
-	ws := p.DefragTargets(window, 1)
+	ws, counts := p.defragTargets(window, 1)
 	if len(ws) == 0 {
 		return 0, 0, false
 	}
-	counts, _ := p.defragScan(window)
 	return ws[0].Lo, counts[ws[0].Lo/node.PageID(window)], true
 }
 
@@ -125,7 +124,16 @@ func (p *Pager) CircuitExclusionCount() int { return len(p.circuitExcl) }
 // fragmented window would have nowhere to put the lives and wedge
 // on space.
 func (p *Pager) DefragTargets(window, m int) []Window {
+	ws, _ := p.defragTargets(window, m)
+	return ws
+}
+
+// defragTargets is the shared single-scan body: the chosen windows
+// plus the histogram they were chosen from (DefragTarget's count
+// answer rides the same scan).
+func (p *Pager) defragTargets(window, m int) ([]Window, map[node.PageID]int) {
 	counts, total := p.defragScan(window)
+	chosen := map[node.PageID]int{}
 	w := node.PageID(window)
 	var out []Window
 	external := total
@@ -150,9 +158,10 @@ func (p *Pager) DefragTargets(window, m int) []Window {
 		}
 		external -= bestN + live
 		out = append(out, Window{Lo: bestW * w, Hi: bestW*w + w})
+		chosen[bestW] = bestN
 		delete(counts, bestW)
 	}
-	return out
+	return out, chosen
 }
 
 // PoolDrainRegion removes every pool-held page inside [lo, hi) and

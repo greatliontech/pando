@@ -94,14 +94,14 @@ Derived from docs/specs/overview.md and docs/specs/file-format.md.
       the header-only kid walk (Branch per-separator accessor) and
       Reach's conversion — CPU-only, no amp effect, so it cannot
       invalidate anything after it.
-- [ ] 16i. Maintenance objective predicate (folds
+- [x] 16i. Maintenance objective predicate (folded
       maintenance-objective-predicate.md and
-      oversized-run-relocation.md): one attainability surface and
-      cadence over the maintenance objectives — auto-cadence with
-      acceleration against observed stranded lumps, the defaults
-      gap, and oversized-run budget escalation. After 16f: its
-      attainability signals include the targeted-reclaim surface
-      (blocked-backlog depth, candidate availability).
+      oversized-run-relocation.md): REQ-maint-loop — per-objective
+      attainability/progress scheduling, lagging-pin-release-armed
+      progress-sustained expiry-bounded acceleration (the defaults
+      gap: days to under an hour), and REQ-maint-compact's
+      once-per-step budget escalation with the pool-only placement
+      pre-flight; cross-circuit rotation.
 - [ ] 16j. Post-program profile re-rank: one instrumented pass on
       the settled engine; index amp (~95x local) proceeds here iff
       still ranked — decided by the profile, not deferred by filing.

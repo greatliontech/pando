@@ -64,8 +64,19 @@ type DB struct {
 	maint    *maintLoop
 	// defrag is the maintenance loop's in-flight defrag circuit
 	// (nil = none); committer-confined like the pager state it
-	// steers.
-	defrag *defragCircuit
+	// steers. defragRot rotates each circuit's tree-start position to
+	// where a force-completed predecessor stopped (huge-tree coverage
+	// under the slice cap); committer-confined with it.
+	defrag    *defragCircuit
+	defragRot int
+	// sched is the maintenance loop's objective-predicate state
+	// (REQ-maint-loop): the acceleration arming's remaining work
+	// quota. Touched only from the loop goroutine (maintTick) and
+	// from cadenced step closures on the COMMITTER goroutine; the
+	// loop's blocking Update handshake totally orders every touch.
+	// No access may be added outside that handshake — a non-blocking
+	// reader or an async step would be a real race.
+	sched struct{ accelQuota int }
 	// snapGate counts open public Snapshots; Close drains it before
 	// unmapping (REQ-reclaim-close-drain) — a leaked snapshot
 	// surfaces as a hang there, never a torn read.

@@ -48,7 +48,7 @@ bindings {
 
 bindings {
   requirement_id: "REQ-maint-compact"
-  content_hash: "a42ec2c46b222a0e7fd0a87aab4a5bf10f587ae0aaefb7d5c5c9617f8d7b6081"
+  content_hash: "2400e4d4e6e9ee271196a09a5fb3be606ffccce3533927c94b3fd2f2ddae168f"
   backend: "go"
   symbol: "github.com/greatliontech/pando.DB.CompactStep"
   role: BINDING_ROLE_IMPLEMENTS
@@ -57,7 +57,7 @@ bindings {
 
 bindings {
   requirement_id: "REQ-maint-compact"
-  content_hash: "a42ec2c46b222a0e7fd0a87aab4a5bf10f587ae0aaefb7d5c5c9617f8d7b6081"
+  content_hash: "2400e4d4e6e9ee271196a09a5fb3be606ffccce3533927c94b3fd2f2ddae168f"
   backend: "go"
   symbol: "github.com/greatliontech/pando.TestCompactShrinksFile"
   role: BINDING_ROLE_TESTS
@@ -66,7 +66,7 @@ bindings {
 
 bindings {
   requirement_id: "REQ-maint-compact"
-  content_hash: "a42ec2c46b222a0e7fd0a87aab4a5bf10f587ae0aaefb7d5c5c9617f8d7b6081"
+  content_hash: "2400e4d4e6e9ee271196a09a5fb3be606ffccce3533927c94b3fd2f2ddae168f"
   backend: "go"
   symbol: "github.com/greatliontech/pando.TestCompactConvergesInteriorFree"
   role: BINDING_ROLE_TESTS
@@ -75,7 +75,7 @@ bindings {
 
 bindings {
   requirement_id: "REQ-maint-compact"
-  content_hash: "a42ec2c46b222a0e7fd0a87aab4a5bf10f587ae0aaefb7d5c5c9617f8d7b6081"
+  content_hash: "2400e4d4e6e9ee271196a09a5fb3be606ffccce3533927c94b3fd2f2ddae168f"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/tree.TestRelocateContent"
   role: BINDING_ROLE_TESTS
@@ -161,4 +161,49 @@ bindings {
   symbol: "github.com/greatliontech/pando/internal/pager.TestPoolTakeLedgerTrimsOnConsumption"
   role: BINDING_ROLE_TESTS
   shape_hash: "09e07b712803825fd5f99bb8ae5fccf35f08bb8612b3d0c0144b94f6dcf860b5"
+}
+
+bindings {
+  requirement_id: "REQ-maint-loop"
+  content_hash: "535a27cf68e4afcb7abe7076b82ed16b73852be2fc7374d35f200b30b11c008c"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestAccelerationSchedule"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "2cbffcd9e04c567b9620b4b8c5a224fbd1670c71ad47c1774d08aa18459c4933"
+}
+
+bindings {
+  requirement_id: "REQ-maint-loop"
+  content_hash: "535a27cf68e4afcb7abe7076b82ed16b73852be2fc7374d35f200b30b11c008c"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestDefragRotationStartsWhereRecorded"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "a5271718a18872e6fea9d5d2b8cfea4874f4c20a6eb6bc911ce0e0a564f09a5e"
+}
+
+bindings {
+  requirement_id: "REQ-maint-loop"
+  content_hash: "535a27cf68e4afcb7abe7076b82ed16b73852be2fc7374d35f200b30b11c008c"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/pager.TestLaggingReleaseLatch"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "e3f940c670d72dede798941b0ce49d42b329699a82f7c15149fc523c1e327ee7"
+}
+
+bindings {
+  requirement_id: "REQ-maint-compact"
+  content_hash: "2400e4d4e6e9ee271196a09a5fb3be606ffccce3533927c94b3fd2f2ddae168f"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestCompactEscalatesOversizedRun"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "6286eb267a27a0280b839cb87ba856ab17ca265ddd6474dd86d000f688c440f1"
+}
+
+bindings {
+  requirement_id: "REQ-maint-compact"
+  content_hash: "2400e4d4e6e9ee271196a09a5fb3be606ffccce3533927c94b3fd2f2ddae168f"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/tree.TestRelocateEscalationAdmitsOneOversizedItem"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "08c1662d14522ddb13c42569791b810a7591f28701268bac4118491503b49169"
 }

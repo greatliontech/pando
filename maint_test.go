@@ -676,7 +676,7 @@ func TestCompactSkipReportsUnfinished(t *testing.T) {
 	sawSkip := false
 	for i := 0; i < 400 && !sawSkip; i++ {
 		before := db.stats.maintSkips.Load()
-		rep, err := db.compactStep(64, true)
+		rep, err := db.compactStep(64, true, false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -699,9 +699,9 @@ func TestCompactSkipReportsUnfinished(t *testing.T) {
 	// Done=false — relocation is space-starved — so only the skip
 	// side of the verdict is asserted.)
 	sawFull := false
-	for i := 0; i < maintFullPassEvery+1; i++ {
+	for i := 0; i < maintCompactPassEvery+1; i++ {
 		before := db.stats.maintSkips.Load()
-		rep, err := db.compactStep(64, true)
+		rep, err := db.compactStep(64, true, false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -760,7 +760,7 @@ func TestCompactIdleWithoutRelease(t *testing.T) {
 	// (Release checks use lifetime-counter deltas — CompactReport's
 	// Released is lifetime, not per-step.)
 	relBefore := db.Stats().ReleasedPages
-	rep, err := db.compactStep(8, true)
+	rep, err := db.compactStep(8, true, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -778,9 +778,9 @@ func TestCompactIdleWithoutRelease(t *testing.T) {
 	// tick skips its candidate walk; motion-as-progress runs another
 	// full walk here — the treadmill's second revolution. This is
 	// loop tick 2 of a fresh DB (the public leg below consumes no
-	// tick number), safely inside the maintFullPassEvery window, so
+	// tick number), safely inside the maintCompactPassEvery window, so
 	// the bootstrap pass cannot mask the verdict.
-	if _, err := db.compactStep(8, true); err != nil {
+	if _, err := db.compactStep(8, true, false); err != nil {
 		t.Fatal(err)
 	}
 	st = db.Stats()
@@ -813,7 +813,7 @@ func TestCompactIdleWithoutRelease(t *testing.T) {
 	released := false
 	relBase := db.Stats().ReleasedPages
 	for i := 0; i < 200 && !released; i++ {
-		if _, err := db.compactStep(256, true); err != nil {
+		if _, err := db.compactStep(256, true, false); err != nil {
 			t.Fatal(err)
 		}
 		released = db.Stats().ReleasedPages > relBase
@@ -823,7 +823,7 @@ func TestCompactIdleWithoutRelease(t *testing.T) {
 	}
 	st = db.Stats()
 	skipsAfterRelease := st.MaintSkips
-	if _, err := db.compactStep(256, true); err != nil {
+	if _, err := db.compactStep(256, true, false); err != nil {
 		t.Fatal(err)
 	}
 	st = db.Stats()
@@ -843,8 +843,8 @@ func TestCadenceWindowUnshiftable(t *testing.T) {
 	defer db.Close()
 	seedMaint(t, db, 1, 400)
 	// Reach idle: a fruitless cadenced tick under steady state.
-	for i := 0; i < 2*maintFullPassEvery; i++ {
-		if _, err := db.compactStep(64, true); err != nil {
+	for i := 0; i < 2*maintCompactPassEvery; i++ {
+		if _, err := db.compactStep(64, true, false); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -856,12 +856,12 @@ func TestCadenceWindowUnshiftable(t *testing.T) {
 	// only an even modulus makes the odd parity starve. An odd window
 	// would let the shared-counter mutant cycle through residues and
 	// survive — the net would guard nothing.
-	if maintFullPassEvery%2 != 0 {
-		t.Fatal("phase-forcing assumes an even maintFullPassEvery — rework the alignment")
+	if maintCompactPassEvery%2 != 0 {
+		t.Fatal("phase-forcing assumes an even maintCompactPassEvery — rework the alignment")
 	}
 	// Force the unlucky phase: with a shared counter and 1:1
 	// alternation, ticks pin to one parity of the step numbers; odd
-	// parity never satisfies %maintFullPassEvery (even modulus). An
+	// parity never satisfies %maintCompactPassEvery (even modulus). An
 	// extra public call aligns the phase so a shared-counter cadence
 	// would decline every tick — under the private tick counter the
 	// alignment is inert.
@@ -872,15 +872,15 @@ func TestCadenceWindowUnshiftable(t *testing.T) {
 	}
 	// Interleave: public call, then loop tick, for a full window.
 	skipsBefore := db.Stats().MaintSkips
-	for i := 0; i < maintFullPassEvery; i++ {
+	for i := 0; i < maintCompactPassEvery; i++ {
 		if _, err := db.CompactStep(64); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := db.compactStep(64, true); err != nil {
+		if _, err := db.compactStep(64, true, false); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if skips := db.Stats().MaintSkips - skipsBefore; skips >= maintFullPassEvery {
+	if skips := db.Stats().MaintSkips - skipsBefore; skips >= maintCompactPassEvery {
 		t.Fatalf("every loop tick in a full window declined (%d skips) — the bootstrap window was shifted by explicit calls", skips)
 	}
 }
