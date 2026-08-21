@@ -76,7 +76,7 @@ type Config struct {
 	DocMin      int // document payload bounds (inclusive)
 	DocMax      int
 	IndexPerDoc int // index entries per document write
-	IndexVal    int // index entry payload size
+	IndexVal    int // index entry payload size (a COVERING index's blob; the contract default is EMPTY — bracket {0, 24} when gating on index volume, indexes.md "Value: empty by default; for covering indexes, value = concatenated covered fields")
 	// WithChg adds one change-feed entry per document write, keyed by
 	// ASCENDING HLC (plain big-endian, unlike the version suffixes)
 	// so changed-since-T is a forward scan from T. Off by default: it
@@ -104,6 +104,19 @@ type Config struct {
 	// modeling choice the txn-record churn is sensitive to.
 	// Default() carries 1.
 	TxnWrites int
+	// IndexChurn is the per-index-slot probability that a REPEAT doc
+	// write changed that indexed value. protodb's index maintenance
+	// is diff-based (indexes.md: update [a,b,c]->[a,b,d] deletes c's
+	// entry, inserts d's, keeps a and b): an unchanged entry writes
+	// NOTHING, a changed one writes an MVCC tombstone version under
+	// the old index key plus an insert under the new one. Churn is
+	// workload-dependent with no contract constant, so this is a
+	// BRACKET knob like TxnFrac — runs with different IndexChurn are
+	// not index-volume-comparable. Default() carries 0.5 (matches the
+	// retired same-key-re-insert stream's op COUNT in expectation
+	// while carrying the honest tombstone+new-key shape). A doc's first
+	// write always inserts all its slots at generation 0.
+	IndexChurn float64
 }
 
 // Default is the modeled distribution set. LogicalKeys is sized so a
@@ -120,6 +133,7 @@ func Default() Config {
 		IndexVal:     24,
 		ResolveDelay: 1,
 		TxnWrites:    1,
+		IndexChurn:   0.5,
 	}
 }
 
@@ -135,6 +149,10 @@ type Gen struct {
 	rng     *rand.Rand
 	hlc     uint64
 	touched []bool
+	// idxGen is each (logical, slot)'s current value generation: the
+	// diff-based index model's state — churn tombstones the old
+	// generation's key and inserts under the next.
+	idxGen  []uint32
 	pending []pendingTxn
 	// liveIntents counts pending (unresolved) intents per logical
 	// key: a resolve emits the intent point-delete only when it is
@@ -182,6 +200,12 @@ func New(cfg Config) *Gen {
 	if cfg.TxnFrac < 0 || cfg.TxnFrac > 1 {
 		panic("trace: TxnFrac must be in [0, 1]")
 	}
+	if cfg.IndexChurn < 0 || cfg.IndexChurn > 1 {
+		panic("trace: IndexChurn out of [0, 1]: a wrong probability runs a wrong workload under a config echo that looks valid")
+	}
+	if cfg.IndexVal != 0 && cfg.IndexVal < 8 {
+		panic("trace: IndexVal must be 0 (the contract's empty non-covering value) or >= 8 (the uniqueness stamp needs 8 bytes; 1..7 would additionally make live entries collide with the tombstone sentinel)")
+	}
 	// No silent defaulting: a zero or negative value would run a
 	// wrong workload under a config echo that looks valid (negative
 	// TxnWrites never completes a group — zero txn records; negative
@@ -198,6 +222,7 @@ func New(cfg Config) *Gen {
 		rng:         rand.New(rand.NewPCG(cfg.Seed, cfg.Seed^0x9E37)),
 		hlc:         uint64(1) << 40,
 		touched:     make([]bool, cfg.LogicalKeys),
+		idxGen:      make([]uint32, cfg.LogicalKeys*cfg.IndexPerDoc),
 		liveIntents: make(map[uint32]int),
 	}
 }
@@ -220,7 +245,8 @@ func (g *Gen) Next() Batch {
 	// version-write counters mean the same thing on every path.
 	emitDoc := func(logical uint32, val []byte) {
 		g.Writes++
-		if g.touched[logical] {
+		repeat := g.touched[logical]
+		if repeat {
 			g.RepeatWrites++
 		}
 		g.touched[logical] = true
@@ -250,10 +276,37 @@ func (g *Gen) Next() Batch {
 			binary.LittleEndian.PutUint32(cv[16:], g.rng.Uint32())
 			ops = append(ops, Op{KS: KSChg, Logical: append([]byte(nil), ck[:]...), Val: cv})
 		}
+		// Diff-based index maintenance (indexes.md): a first write
+		// inserts every slot at generation 0; a repeat write churns
+		// each slot with probability IndexChurn — an MVCC tombstone
+		// version (the sentinel envelope) under the OLD live key,
+		// then an insert under the next generation's key — and writes
+		// nothing for unchanged slots. Two writes to one logical in
+		// one batch can churn a slot twice at one commit TS — a
+		// born-dead entry, the same same-key/same-batch collapse
+		// class the chg comment above flags; ~4e-4 of index ops at
+		// the default shape.
 		for x := 0; x < g.cfg.IndexPerDoc; x++ {
-			iv := make([]byte, g.cfg.IndexVal)
-			binary.LittleEndian.PutUint64(iv, g.rng.Uint64())
-			ops = append(ops, Op{KS: KSIndex, Logical: IndexLogical(logical, x), TS: ts, Val: iv})
+			slot := int(logical)*g.cfg.IndexPerDoc + x
+			if repeat {
+				if g.rng.Float64() >= g.cfg.IndexChurn {
+					continue // entry unchanged: diff maintenance writes nothing
+				}
+				old := IndexLogicalGen(logical, x, int(g.idxGen[slot]))
+				ops = append(ops, Op{KS: KSIndex, Logical: old, TS: ts, Val: IndexTombstoneMarker})
+				g.idxGen[slot]++
+			}
+			// The rng draw is consumed regardless of IndexVal: the
+			// {0, 24} gate bracket isolates the value-byte term, and a
+			// skipped draw at IndexVal=0 would fork the whole
+			// downstream stream between the bracket's legs.
+			stamp := g.rng.Uint64()
+			var iv []byte
+			if g.cfg.IndexVal > 0 {
+				iv = make([]byte, g.cfg.IndexVal)
+				binary.LittleEndian.PutUint64(iv, stamp)
+			}
+			ops = append(ops, Op{KS: KSIndex, Logical: IndexLogicalGen(logical, x, int(g.idxGen[slot])), TS: ts, Val: iv})
 		}
 	}
 
@@ -343,19 +396,77 @@ func (g *Gen) Next() Batch {
 	return Batch{Ops: ops}
 }
 
-// IndexLogical derives the index keyspace's class-local logical key
-// for a document's x-th index entry — THE single home of the
-// derivation: the generator writes through it and the arms' read
-// probes call it, so the two cannot drift (a drifted probe would be
-// common-mode across arms and invisible to the cross-arm
-// fingerprints, which compare arms, not probes-to-corpus). Scatter
-// by joint (logical, x) hash: index locality must not mirror
-// document locality, and a `+x` folded before the >>24 would lose x
-// almost always (with one commit TS per batch the entries would
-// collapse to one key).
-func IndexLogical(logical uint32, x int) []byte {
-	h := (uint64(logical)*0x9E3779B97F4A7C15 ^ (uint64(x)+1)*0xBF58476D1CE4E5B9) >> 24
+// IndexTombstoneMarker is the MVCC index tombstone envelope — one
+// reserved sentinel byte, exactly protodb's (encoding.md: "tombstone
+// value = single reserved sentinel byte"; engine-interface.md: MVCC
+// deletes are tombstone-flagged Puts, never Batch.Delete). The ONE
+// home for the predicate: the generator emits through it and the
+// arms' read funnels filter through IsIndexTombstone, so the two
+// cannot drift.
+var IndexTombstoneMarker = []byte{0x00}
+
+// IsIndexTombstone reports whether an index version's value is the
+// tombstone envelope.
+func IsIndexTombstone(v []byte) bool { return len(v) == 1 && v[0] == 0x00 }
+
+// VisibleEntry is the read funnels' visibility rule — the ONE home:
+// protodb's reader skips index tombstones (indexes.md "skipping
+// tombstones"); every other keyspace's newest version is visible.
+// Both arms count scan entries through this predicate.
+func VisibleEntry(ks Keyspace, v []byte) bool {
+	return !(ks == KSIndex && IsIndexTombstone(v))
+}
+
+// IndexLogicalGen derives the index keyspace's class-local logical
+// key for a document's x-th index entry at value-generation gen —
+// THE single home of the derivation: the generator writes through it
+// and the arms' read probes reach it via LiveIndexKey, so the two
+// cannot drift (a drifted probe would be common-mode across arms and
+// invisible to the cross-arm fingerprints, which compare arms, not
+// probes-to-corpus). Scatter by joint (logical, x, gen) hash: index
+// locality must not mirror document locality, gen models the indexed
+// VALUE changing on churn (the new value lands elsewhere in the
+// keyspace), and folding the terms before the >>24 would lose them
+// almost always.
+func IndexLogicalGen(logical uint32, x, gen int) []byte {
+	h := (uint64(logical)*0x9E3779B97F4A7C15 ^ (uint64(x)+1)*0xBF58476D1CE4E5B9 ^ (uint64(gen)+1)*0x94D049BB133111EB) >> 24
 	return fmt.Appendf(nil, "%010x", h)
+}
+
+// Read-probe derivations — THE single home (the two arms call these,
+// so their probe streams cannot drift apart; a drifted probe would be
+// common-mode across arms and invisible to the cross-arm
+// fingerprints). ScanDoc picks the r-th probed document; ScanProbe
+// and PointProbe render the doc-keyspace logical keys the scan and
+// point classes target.
+func (g *Gen) ScanDoc(r int) uint32 {
+	return uint32(r) * 2654435761 % uint32(g.cfg.LogicalKeys)
+}
+
+func (g *Gen) ScanProbe(r int) []byte {
+	return fmt.Appendf(nil, "%08x", g.ScanDoc(r))
+}
+
+func (g *Gen) PointProbe(r int) []byte {
+	return fmt.Appendf(nil, "%08x", uint32(r)*2246822519%uint32(g.cfg.LogicalKeys))
+}
+
+// IndexProbe is the index-scan class's probe: the CURRENT index key
+// of the r-th probed document's first slot. read_ts=past callers
+// note: churn mints keys through the run, so a live key may have no
+// version at an old horizon — the past index-scan measures a
+// skip-heavy walk over a partially-unborn keyspace (a stated
+// property of the class, common-mode across arms).
+func (g *Gen) IndexProbe(r int) []byte {
+	return g.LiveIndexKey(g.ScanDoc(r), 0)
+}
+
+// LiveIndexKey is the CURRENT index key for a document's x-th slot —
+// what a read probe must target after churn has moved the entry
+// through generations. Valid once the write phase is done (the read
+// phases run after it).
+func (g *Gen) LiveIndexKey(logical uint32, x int) []byte {
+	return IndexLogicalGen(logical, x, int(g.idxGen[int(logical)*g.cfg.IndexPerDoc+x]))
 }
 
 // HLC is the generator's current clock value.

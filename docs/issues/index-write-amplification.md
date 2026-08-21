@@ -9,6 +9,10 @@ per-index-tree amplification measured ~95x even WITH index-only
 high epsilon buffering (the scoping experiment, commit a1d7512 —
 "high index-only wins every axis"; the buffering configuration is
 the built remedy the final collection adopts as measured fidelity).
+Figures are pre-index-churn-era (the trace then modeled index
+maintenance as same-key version re-insert); the tombstone-faithful
+re-baseline is comparebench/results/16l-* and the chunk gate
+re-measures under it.
 
 The residual headroom past buffering needs new wire design —
 delta-encoded index leaves, key-group encodings, or similar — a

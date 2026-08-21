@@ -18,10 +18,11 @@ be pulled in; a bare number names a chunk of the active plan
   pando vs Pebble on identical traces; further comparisons and the swap
   acceptance parked alongside. *Lands: 15.*
 - **[index-write-amplification](index-write-amplification.md)** —
-  index trees are 43% of physical bytes and ~95x amplified even
-  with the built index-high buffering remedy; the residual needs
-  new wire design (delta-encoded index leaves or similar).
-  *Lands: 16l.*
+  index trees are the largest physical write class (43%/~95x in
+  pre-index-churn-era figures; re-baselined under the
+  tombstone-faithful trace) even with the built index-high
+  buffering remedy; the residual needs structural wire design
+  (deep buffering — chunk 16l's scope). *Lands: 16l.*
 - **[wedge-starvation-fixture](wedge-starvation-fixture.md)** — the
   defrag wedge path's rotation recording (+1 past the stuck tree)
   has no enforcing fixture; needs a deterministic

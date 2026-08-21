@@ -114,8 +114,9 @@ Derived from docs/specs/overview.md and docs/specs/file-format.md.
       the release duty when unattainable (poolTake sits on the
       DEMAND path too; a duty decline cuts only the maintenance
       share). Acceleration's own KPI read from the pin1m arm:
-      reclaim-to-trend ~104s after release. Index amp stays the
-      write-volume #1 (43% of physical bytes) with its built remedy
+      reclaim-to-trend ~104s after release. Index amp stayed the
+      write-volume #1 (43% of physical bytes — pre-index-churn-era
+      figures, superseded) with its built remedy
       (index-only high epsilon, commit a1d7512) adopted by 16d —
       which measures the shipped DEFAULT alongside it, the
       corpus-bias guard — and the residual wire-design headroom
@@ -142,9 +143,11 @@ Derived from docs/specs/overview.md and docs/specs/file-format.md.
       follows buffer capacity over fanout, and encoding cannot
       raise capacity past the gap the fanout leaves in a shared
       page. Sequenced inside the chunk: the trace's index model
-      gains the contract's update tombstones (delete-old +
-      insert-new; the insert-only trace understates index write
-      volume) before the design is evaluated; then the chain design
+      gains the contract's diff-based update maintenance (nothing
+      for unchanged entries; tombstone + new-key insert for churned
+      ones — converting same-key version re-insert into scattered
+      inserts over a growing key population) before the design is
+      evaluated; then the chain design
       is specced (file-format §Message buffers), implemented, and
       gated on the re-measured decomposition.
 - [ ] 16d. Final collection on the settled engine (one spend, after

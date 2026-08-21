@@ -15,4 +15,8 @@ if [ ! -x "$GODST" ]; then
   exit 1
 fi
 cd "$(dirname "$0")/.."
-CGO_ENABLED=0 exec "$GODST" test -tags dst -count=1 -timeout 600s -run 'TestDST' "$@" .
+# GOTOOLCHAIN=local: the fork binary IS the wanted toolchain — an
+# environment- or user-level toolchain pin (e.g. a pinned release in
+# ~/.config/go/env) would otherwise switch it to a standard release
+# GOROOT that lacks testing/simulation.
+CGO_ENABLED=0 GOTOOLCHAIN=local exec "$GODST" test -tags dst -count=1 -timeout 600s -run 'TestDST' "$@" .

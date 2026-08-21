@@ -61,6 +61,10 @@ func TestNewRefusesInvalidTxnKnobs(t *testing.T) {
 		func(c *Config) { c.TxnWrites = 0 },
 		func(c *Config) { c.TxnWrites = -1 },
 		func(c *Config) { c.TxnFrac = 1.5 },
+		func(c *Config) { c.IndexChurn = -0.1 },
+		func(c *Config) { c.IndexChurn = 1.1 },
+		func(c *Config) { c.IndexVal = 1 },
+		func(c *Config) { c.IndexVal = 7 },
 	} {
 		cfg := Default()
 		mut(&cfg)
@@ -194,5 +198,133 @@ func TestTxnLifecycleConservation(t *testing.T) {
 				t.Fatal("direct-tail run emitted intent/txn ops")
 			}
 		})
+	}
+}
+
+// TestIndexMaintenanceModel pins the diff-based index model
+// (IndexChurn): a doc's first write inserts every slot at generation
+// 0 with no tombstone; at churn=0 repeat writes emit NO index ops
+// (unchanged entries write nothing); at churn=1 every repeat slot
+// emits exactly a tombstone version (1-byte envelope) under the
+// previously-live key immediately followed by the next generation's
+// insert; LiveIndexKey always names the newest insert's key; and
+// same-seed generators stay identical across the new draws.
+func TestIndexMaintenanceModel(t *testing.T) {
+	// TxnFrac 0.5: the resolve path calls emitDoc too — the model's
+	// invariants must hold across both callers.
+	mk := func(churn float64) Config {
+		cfg := Default()
+		cfg.LogicalKeys = 4
+		cfg.BatchOps = 4
+		cfg.WithChg = false
+		cfg.TxnFrac = 0.5
+		cfg.IndexChurn = churn
+		return cfg
+	}
+	idxOps := func(b Batch) []Op {
+		var out []Op
+		for _, op := range b.Ops {
+			if op.KS == KSIndex {
+				out = append(out, op)
+			}
+		}
+		return out
+	}
+	isTomb := func(op Op) bool { return IsIndexTombstone(op.Val) }
+
+	// Determinism across the new draw structure.
+	a, b := New(mk(0.5)), New(mk(0.5))
+	for i := 0; i < 50; i++ {
+		ab, bb := a.Next(), b.Next()
+		if len(ab.Ops) != len(bb.Ops) {
+			t.Fatalf("same-seed generators diverge at batch %d", i)
+		}
+		for j := range ab.Ops {
+			x, y := ab.Ops[j], bb.Ops[j]
+			if x.KS != y.KS || x.TS != y.TS || x.Delete != y.Delete || string(x.Logical) != string(y.Logical) || string(x.Val) != string(y.Val) {
+				t.Fatalf("same-seed generators diverge at batch %d op %d", i, j)
+			}
+		}
+	}
+
+	for _, churn := range []float64{0, 0.05, 0.5, 0.9, 1} {
+		g := New(mk(churn))
+		live := map[string]bool{} // currently-live index keys
+		tombs, inserts := 0, 0
+		for i := 0; i < 200; i++ {
+			batch := g.Next()
+			ops := idxOps(batch)
+			for j := 0; j < len(ops); j++ {
+				op := ops[j]
+				if isTomb(op) {
+					tombs++
+					if churn == 0 {
+						t.Fatalf("churn=0 emitted a tombstone at batch %d", i)
+					}
+					// A tombstone must consume a LIVE key and be
+					// immediately followed by an insert (the
+					// replacement pair).
+					if !live[string(op.Logical)] {
+						t.Fatalf("tombstone at batch %d targets a key that is not live", i)
+					}
+					delete(live, string(op.Logical))
+					if j+1 >= len(ops) || isTomb(ops[j+1]) {
+						t.Fatalf("tombstone at batch %d not followed by its replacement insert", i)
+					}
+					if string(ops[j+1].Logical) == string(op.Logical) {
+						t.Fatalf("batch %d: replacement insert reuses the tombstoned key — the value generation did not advance", i)
+					}
+					continue
+				}
+				inserts++
+				// An insert must mint a NEW key: re-inserting a live
+				// key means a churned slot skipped its tombstone.
+				if live[string(op.Logical)] {
+					t.Fatalf("batch %d re-inserts a live index key without a tombstone", i)
+				}
+				live[string(op.Logical)] = true
+			}
+		}
+		// Conservation: with 4 docs x 2 slots, first writes insert
+		// exactly 8 untombstoned keys; every later insert consumes
+		// one tombstone (churn=1) or never happens (churn=0). The
+		// live set always holds exactly 8 keys.
+		if inserts-tombs != 8 || len(live) != 8 {
+			t.Fatalf("churn=%v: inserts=%d tombs=%d live=%d — the tombstone/insert pairing does not conserve (want inserts-tombs=8, live=8)", churn, inserts, tombs, len(live))
+		}
+		if churn == 0 && inserts != 8 {
+			t.Fatalf("churn=0: %d inserts, want exactly the 8 first-write inserts", inserts)
+		}
+		if churn == 1 && tombs == 0 {
+			t.Fatalf("churn=1 produced no tombstones over 200 batches")
+		}
+		// LiveIndexKey agreement: the generator's own derivation must
+		// name exactly the live keys the op stream produced.
+		for logical := uint32(0); logical < 4; logical++ {
+			for x := 0; x < 2; x++ {
+				if k := string(g.LiveIndexKey(logical, x)); !live[k] {
+					t.Fatalf("churn=%v: LiveIndexKey(%d,%d) names a key the op stream did not leave live", churn, logical, x)
+				}
+			}
+		}
+	}
+}
+
+// TestVisibleEntry pins the read funnels' visibility rule at its one
+// home: index tombstones are invisible, every other newest version —
+// including a zero-byte non-covering index value and tombstone-shaped
+// bytes in OTHER keyspaces — is visible.
+func TestVisibleEntry(t *testing.T) {
+	if VisibleEntry(KSIndex, IndexTombstoneMarker) {
+		t.Fatal("an index tombstone is visible")
+	}
+	if !VisibleEntry(KSIndex, nil) {
+		t.Fatal("a zero-byte non-covering index value is invisible")
+	}
+	if !VisibleEntry(KSIndex, []byte{0x01}) {
+		t.Fatal("a covering-format marker is invisible")
+	}
+	if !VisibleEntry(KSData, []byte{0x00}) {
+		t.Fatal("a tombstone-shaped DATA value is invisible — the skip must be index-scoped")
 	}
 }

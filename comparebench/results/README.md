@@ -96,6 +96,12 @@ the best-case bracket inverted. The charter's named design response
 
 ### eps-* — the attribution-guided epsilon-scoping experiment
 
+(Pre-index-churn era: index columns superseded for index reading —
+the faithful diff-based stream changes the index shape. Era is
+machine-detectable: post-axis runs echo index-churn in-file; every
+run below predates it. The rt-* index-read figures below share the
+era: their key population is ~5x smaller than the faithful one.)
+
 Interleaved on the box, tf09 30k, two reps (amps rep-identical —
 the engine is deterministic on the fixed trace):
 

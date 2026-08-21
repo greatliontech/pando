@@ -48,6 +48,8 @@ func main() {
 	pastFrac := flag.Float64("past-frac", 0.5, "read phase: the past read_ts as a fraction of the HLC span (the version-depth / time-travel axis)")
 	txnFrac := flag.Float64("txn-frac", 0, "share of doc writes routed through the replicated intent tail (intent set -> resolve+delete+txn record; NOT write-amp-comparable across different values)")
 	txnWrites := flag.Int("txn-writes", 1, "intent writes per transaction record (the txn-record-churn bracket knob)")
+	indexChurn := flag.Float64("index-churn", 0.5, "per-slot probability a repeat doc write changed that indexed value (diff-based maintenance: churn = tombstone version + new-key insert, unchanged = nothing; a bracket knob — runs with different values are NOT index-volume-comparable)")
+	indexVal := flag.Int("index-val", 24, "index entry value bytes: 0 = the contract's empty non-covering value, >= 8 = a covering blob (default 24 — the covering model); bracket {0, 24} when gating on index volume; runs differing here are NOT index-volume-comparable")
 	bulk := flag.Int("bulk", 0, "bulk-build mode: Load this many sorted pairs through the fresh-region builder and exit (the snapshot-install shape; rival: Pebble SST ingest)")
 	bulkPayload := flag.Int("bulk-payload", 512, "bulk mode: payload bytes per pair")
 	cpuProfile := flag.String("cpuprofile", "", "write a CPU profile of the run to this file (the whole process: batch loop, maintenance ticks, checkpoints)")
@@ -192,6 +194,8 @@ func main() {
 	tcfg.WithChg = *withChg
 	tcfg.TxnFrac = *txnFrac
 	tcfg.TxnWrites = *txnWrites
+	tcfg.IndexChurn = *indexChurn
+	tcfg.IndexVal = *indexVal
 	gen := trace.New(tcfg)
 	// Measurement 2(c): the latency effect of the pin is a windowed
 	// question — one series per phase.
@@ -340,15 +344,9 @@ func main() {
 			sizeBeforeRead = fst.Size()
 		}
 		hz := harness.ReadHorizons(gen, *pastFrac, *chgHorizonFrac)
-		scanDoc := func(r int) uint32 {
-			return uint32(r) * 2654435761 % uint32(tcfg.LogicalKeys)
-		}
-		scanProbe := func(r int) []byte {
-			return fmt.Appendf(nil, "%08x", scanDoc(r))
-		}
-		pointProbe := func(r int) []byte {
-			return fmt.Appendf(nil, "%08x", uint32(r)*2246822519%uint32(tcfg.LogicalKeys))
-		}
+		// Probe derivations live in the trace package — one home, so
+		// the two arms' probe streams cannot drift.
+		scanProbe, pointProbe := gen.ScanProbe, gen.PointProbe
 
 		// The MVCC collapse scan at read_ts (mvcc.md §Scan reads):
 		// land on a logical key's newest version <= read_ts, then
@@ -359,7 +357,7 @@ func main() {
 		// this data; resident-read numbers, equally warm both arms.
 		scanWalk := func(ks trace.Keyspace, readTs uint64, visit func(k, v []byte)) func(c *pando.Cursor, probe []byte) (int, error) {
 			return func(c *pando.Cursor, probe []byte) (int, error) {
-				n := 0
+				n, live := 0, 0
 				ok := c.SeekGE(trace.PandoKey(nil, trace.Op{KS: ks, Logical: probe, TS: readTs}))
 				for ok && n < *scanSpan {
 					k := c.Key()
@@ -373,15 +371,23 @@ func main() {
 					}
 					v, err := c.Value()
 					if err != nil {
-						return n, err
+						return live, err
 					}
 					if visit != nil {
+						// The fingerprint oracle sees the RAW walk,
+						// tombstones included (cross-arm identical).
 						visit(k, v)
+					}
+					// A dead logical consumes span but is not a
+					// visible entry (trace.VisibleEntry — the one home
+					// for the contract's tombstone skip).
+					if trace.VisibleEntry(ks, v) {
+						live++
 					}
 					n++
 					ok = c.NextLogical()
 				}
-				return n, c.Err()
+				return live, c.Err()
 			}
 		}
 		runScan := func(class string, ks trace.Keyspace, probeAt func(int) []byte, label string, readTs uint64) int {
@@ -413,9 +419,7 @@ func main() {
 		// The index-read class (charter M3): collapse scans over the
 		// INDEX tree — the read path index buffering taxes. Probes
 		// derive term hashes the same way the trace writes them.
-		idxProbe := func(r int) []byte {
-			return trace.IndexLogical(scanDoc(r), 0)
-		}
+		idxProbe := gen.IndexProbe
 		idxEntries := runScan("index-scan", trace.KSIndex, idxProbe, "read_ts=now", hz.Now)
 		idxPastEntries := runScan("index-scan", trace.KSIndex, idxProbe, pastLabel, hz.Past)
 
@@ -514,10 +518,12 @@ func main() {
 		chgFP := harness.NewFingerprint()
 		scanN, scanPastN, idxN, idxPastN, pointN, pointPastN, chgVN := 0, 0, 0, 0, 0, 0, 0
 		verifyScan := func(ks trace.Keyspace, probeAt func(int) []byte, readTs uint64, fp *harness.Fingerprint, n *int) {
+			// The fingerprint records the RAW walk (tombstones
+			// included — cross-arm identical); the count mirrors the
+			// timed pass's VISIBLE entries via the walk's return.
 			walk := scanWalk(ks, readTs, func(k, v []byte) {
 				kl, _ := trace.PandoDecodeVersioned(k)
 				fp.AddRecord(kl, v)
-				*n++
 			})
 			tree := trace.PandoTree(ks)
 			for r := 0; r < *scanCount; r++ {
@@ -527,7 +533,8 @@ func main() {
 					if err != nil {
 						return err
 					}
-					_, err = walk(tr.Cursor(), probe)
+					got, err := walk(tr.Cursor(), probe)
+					*n += got
 					return err
 				}))
 			}

@@ -225,8 +225,10 @@ func TraceConfig(cfg trace.Config) map[string]any {
 		"batch-ops":     cfg.BatchOps,
 		"doc-bytes":     fmt.Sprintf("%d-%d", cfg.DocMin, cfg.DocMax),
 		"index-per-doc": cfg.IndexPerDoc,
+		"index-val":     fmt.Sprintf("%d (0 = contract empty value, >=8 = covering blob; runs differing here are NOT index-volume-comparable)", cfg.IndexVal),
 		"with-chg":      fmt.Sprintf("%v (runs differing here are NOT write-amp-comparable)", cfg.WithChg),
 		"txn-frac":      fmt.Sprintf("%.2f (txn-writes=%d per record, resolve-delay=%d; runs differing on any of these are NOT write-amp-comparable)", cfg.TxnFrac, cfg.TxnWrites, cfg.ResolveDelay),
+		"index-churn":   fmt.Sprintf("%.2f (diff-based index maintenance: churned slot = tombstone version + new-key insert, unchanged slot writes nothing; a bracket knob — runs differing here are NOT index-volume-comparable, and every run before this axis modeled index maintenance as same-key version re-insert)", cfg.IndexChurn),
 	}
 }
 
@@ -269,15 +271,18 @@ func ReadHorizons(g *trace.Gen, pastFrac, chgFrac float64) Horizons {
 }
 
 // ScanLine renders one collapse-scan result line — one format for
-// both arms; class names the scan class;
-// entries is the ACTUAL visible-key count (a past read_ts
-// legitimately returns fewer than scans x span).
+// both arms; class names the scan class; entries is the VISIBLE
+// count (index tombstones are skipped per the contract, so the index
+// class returns fewer than scans x span even at read_ts=now — the
+// walk still consumes the full span, so the rate is visible-entry
+// throughput, not walk throughput, and is not unit-comparable to
+// pre-index-churn-era rows).
 func ScanLine(class, label string, scans, span, entries int, lat *Latencies, dur time.Duration) string {
 	rate := "n/a"
 	if dur > 0 && entries > 0 {
 		rate = fmt.Sprintf("%.0f", float64(entries)/dur.Seconds())
 	}
-	return fmt.Sprintf("%s (%s): %d scans x %d keys -> %d visible entries, p50=%s p99=%s, %s logical-keys/s",
+	return fmt.Sprintf("%s (%s): %d scans x %d keys -> %d visible entries, p50=%s p99=%s, %s visible-entries/s",
 		class, label, scans, span, entries, lat.PercentileStr(0.50), lat.PercentileStr(0.99), rate)
 }
 

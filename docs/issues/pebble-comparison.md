@@ -106,7 +106,24 @@ The set-then-delete churn is a real engine differentiator (LSM
 tombstones + compaction vs in-place tree deletes) and it moved the
 two arms' write-amps in OPPOSITE directions when measured — so
 txn-frac and txn-writes (writes per txn record) are BRACKET knobs,
-never constants: read cross-arm amp only across the bracket. The
+never constants: read cross-arm amp only across the bracket.
+Index maintenance is diff-based per indexes.md (an update that
+changes an indexed value tombstones the stale entry's key —
+a one-byte sentinel version, protodb's own marker — and inserts
+under the new value's key; unchanged entries write nothing),
+modeled by index-churn: the per-slot probability a repeat write
+changed that value, a bracket knob with no contract constant
+(default 0.5). Runs differing on index-churn are not
+index-volume-comparable. Every run collected before this axis
+modeled index maintenance as SAME-KEY version re-insert on a fixed
+key population — precisely the version-append adjacency shape a
+suffix-ordered tree is tuned for; the faithful stream converts
+that into scattered inserts over a growing key population (~5.3x
+keys at default churn, ~43% fewer index value bytes, no setting
+reproduces the retired stream). Prior index columns (the 42-43% /
+~95x-~125x attribution figures, the eps-*/rt-* index tables) are
+superseded for index reading — the shape changed, not merely the
+level. Era is machine-detectable: post-axis runs echo index-churn. The
 end-of-run intent/txn residue is a cross-arm oracle (deterministic
 trace ⇒ identical residue; both arms print it). Version-append
 share, batch sizes, doc sizes as echoed per run.
@@ -219,7 +236,9 @@ deferred until pin-aware reclamation (the active plan's chunk 16)
 lands — the decision then reads final numbers including the pin
 axis's design response. The index-buffering dial stays a documented
 per-tree choice with both sides priced (write -10.6% amp / -24%
-batch p50 vs 3.5x index-scan tax at now); its default is settled by
+batch p50 vs 3.5x index-scan tax at now — pre-index-churn-era
+figures, superseded per §The write stream; the final collection
+re-prices both sides); its default is settled by
 protodb's real workload mix when recorded traces exist.
 
 

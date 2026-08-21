@@ -79,6 +79,11 @@ format bracket exists).
 
 ## Where the write gap lives (per-tree attribution, tf09 30k)
 
+SUPERSEDED for index reading (pre-index-churn era: the trace then
+modeled index maintenance as same-key version re-insert; the faithful
+diff-based stream — charter §The write stream — changes the index
+shape, not just the level):
+
 index 42.5% of physical bytes (~2.3% of logical — local amp ~125x,
 hash-scattered 24B entries on 4K COW pages) | data 38% | intent
 12.6% | chg 2.5% | meta+registry exactly 1+1 pages per batch (the
