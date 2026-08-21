@@ -17,6 +17,11 @@ be pulled in; a bare number names a chunk of the active plan
   apply-batch pattern and space amplification under a long-lived pin,
   pando vs Pebble on identical traces; further comparisons and the swap
   acceptance parked alongside. *Lands: 15.*
+- **[index-write-amplification](index-write-amplification.md)** —
+  index trees are 43% of physical bytes and ~95x amplified even
+  with the built index-high buffering remedy; the residual needs
+  new wire design (delta-encoded index leaves or similar).
+  *Lands: user decision.*
 - **[wedge-starvation-fixture](wedge-starvation-fixture.md)** — the
   defrag wedge path's rotation recording (+1 past the stuck tree)
   has no enforcing fixture; needs a deterministic

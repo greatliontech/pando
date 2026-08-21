@@ -1,0 +1,35 @@
+arm=pando
+  anchored=true
+  batch-ops=16
+  batches=120000
+  checkpoint-every=64
+  doc-bytes=256-2048
+  epsilon=off
+  index-per-doc=2
+  logical-keys=50000
+  maint-budget=512
+  maint-interval=50ms
+  maintenance=true
+  pagesize=4096
+  pin=1m0s
+  read-phase=false
+  sample-every=600
+  trace-seed=48879
+  txn-frac=0.90 (txn-writes=1 per record, resolve-delay=1; runs differing on any of these are NOT write-amp-comparable)
+  with-chg=true (runs differing here are NOT write-amp-comparable)
+logical=4725566523 phys=73549218480 writeamp=15.56 file=6515449856
+latency p50=626.846µs p99=65.894375ms throughput=101 batches/s
+logical-denominators: encoded=4725566523 (per-arm encoding — the writeamp= headline; arms' encodings differ, so cross-arm writeamp= compares different denominators) | content=4656447099 writeamp-content=15.80 (encoding-free cross-arm denominator: class-local key + value)
+repeat-write-fraction=0.974 (version-append share of doc writes)
+intent-writes=1728410 of 1920000 initiated doc writes, txn-records=1728394 (the intent tail: set + resolve-delete per write, record set/delete per txn; committed versions=1919984 — intents unresolved at run end never commit)
+txn-model: one txn record per 1 intent writes (a MODELING choice, not a protodb constant — real transactions span many writes), and resolves stay PER-WRITE, spread over batches — the 1PC all-intents-in-one-commit-entry burst shape is a tracked unbuilt axis; the intent/tombstone churn axis moved the two arms' write-amps in OPPOSITE directions when measured, so bracket -txn-frac/-txn-writes rather than reading one setting as the verdict
+reused-pages=15938424 released-pages=167 (reclaim active iff > 0)
+maint: steps=11900 skips=6788 tail-free=0 relocated=174792 (full walks = steps - skips)
+tree-pages: chg=460562 data=6857070 index=7747670 intent=1955733 meta=120027 txn=240013 registry=122657 rpl=452504 | attributed=73548742656 bytes of 73549222736 whole-open written (residual = meta slots + checkpoint republication; tree counts are alloc-time upper bounds, whole-open — not windowable to the pin phases)
+checkpoints=1875 checkpoint-p50=29.969156ms checkpoint-p99=136.927153ms (cost also inside the triggering batch's sample)
+note: phys excludes Close()'s tail writes; file includes them; the headline latency line is the PRE-PIN window (whole run when no pin)
+txn-residue: intent=16 fp=0793968c79a82d56 txn=14 fp=6d99417f155876eb (cross-arm oracle: deterministic trace ⇒ identical residue on both arms; a divergence is a delete-path fault)
+pin: sizeAtPin=1888911360 sizeAtRelease=2410151936 growthDuringPin=521240576 heldFor=1m0.120828299s release-drain=380ns
+latency-by-window: pre p50=626.846µs p99=65.894375ms | during-pin p50=3.561286ms p99=151.923609ms | post-release p50=761.251µs p99=214.734342ms
+reclaim-to-trend: batch 49200 (released at batch 38721)
+growth-slope bytes/batch (least-squares): pre-pin=67629 during-pin=64849 post-release=46856

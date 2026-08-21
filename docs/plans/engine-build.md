@@ -102,9 +102,35 @@ Derived from docs/specs/overview.md and docs/specs/file-format.md.
       gap: days to under an hour), and REQ-maint-compact's
       once-per-step budget escalation with the pool-only placement
       pre-flight; cross-circuit rotation.
-- [ ] 16j. Post-program profile re-rank: one instrumented pass on
-      the settled engine; index amp (~95x local) proceeds here iff
-      still ranked — decided by the profile, not deferred by filing.
+- [x] 16j. Post-program profile re-rank: one instrumented pass on
+      the settled engine (pin0/pin1m/read arms + CPU tops, all in
+      comparebench/results/16j-*). Verdict: the pool scan is the
+      CPU #1 on every arm — poolTake's clip-independent residual is
+      a stable ~15 points cum across arms; the maintClip share on
+      top of it (up to 34 points at pin1m) is cadence-dependent
+      (defrag circuits in flight at the bench's 50ms interval, a
+      start every 400ms vs every 8min at defaults) — proceeds as
+      16k, which also beats the same-axis alternative of declining
+      the release duty when unattainable (poolTake sits on the
+      DEMAND path too; a duty decline cuts only the maintenance
+      share). Acceleration's own KPI read from the pin1m arm:
+      reclaim-to-trend ~104s after release. Index amp stays the
+      write-volume #1 (43% of physical bytes) with its built remedy
+      (index-only high epsilon, commit a1d7512) adopted by 16d —
+      which measures the shipped DEFAULT alongside it, the
+      corpus-bias guard — and the residual wire-design headroom
+      filed (index-write-amplification.md, Lands: user decision).
+- [ ] 16k. Pool structure: the batch free pool becomes sorted with
+      in-pool coalescing (adjacent pulled runs merge immediately,
+      not at re-list), ordinary demand served front-to-back with
+      early exit — kills the O(pool) scan-with-clip per allocation
+      AND stops chases sooner (merged contiguity satisfies poolHas
+      earlier). EXCEPTION: the maintBestFit path keeps
+      smallest-fit (REQ-maint-defrag pins it — never break a larger
+      run while a smaller serves) via full scan or a size index.
+      Conservation and the interval rule untouched (pooled runs
+      cleared the gate at pull; merging eligible runs frees nothing
+      new).
 - [ ] 16d. Final collection on the settled engine (one spend, after
       EVERY engine-changing chunk above) + results corpus rewrite
       (README, JOINT.md). Per-chunk bench gates remain regression
