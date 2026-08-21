@@ -120,7 +120,7 @@ Derived from docs/specs/overview.md and docs/specs/file-format.md.
       which measures the shipped DEFAULT alongside it, the
       corpus-bias guard — and the residual wire-design headroom
       filed (index-write-amplification.md, Lands: user decision).
-- [ ] 16k. Pool structure: the batch free pool becomes sorted with
+- [x] 16k. Pool structure: the batch free pool becomes sorted with
       in-pool coalescing (adjacent pulled runs merge immediately,
       not at re-list), ordinary demand served front-to-back with
       early exit — kills the O(pool) scan-with-clip per allocation
@@ -130,7 +130,9 @@ Derived from docs/specs/overview.md and docs/specs/file-format.md.
       run while a smaller serves) via full scan or a size index.
       Conservation and the interval rule untouched (pooled runs
       cleared the gate at pull; merging eligible runs frees nothing
-      new).
+      new). (Landed with the lazy serving invariant and the shared
+      servable-subrange walk; gate: pin0 +73%, pin1m +122% at
+      write-amp parity, the pool scan gone from the profile tops.)
 - [ ] 16d. Final collection on the settled engine (one spend, after
       EVERY engine-changing chunk above) + results corpus rewrite
       (README, JOINT.md). Per-chunk bench gates remain regression

@@ -99,7 +99,7 @@ func TestReplacedHeadPrefixDropsMarkerKeys(t *testing.T) {
 	p.headSkip = 0
 	p.cursorSeg, p.cursorEnt = 0, 3
 	p.consumedMk = map[markerKey]struct{}{dead: {}}
-	p.freePool = []freeRun{{first: 300, n: 1}, {first: 400, n: 1}}
+	setPool(p, []freeRun{{first: 300, n: 1}, {first: 400, n: 1}})
 
 	// The composing seq sits above every fabricated entry, as any real
 	// consuming commit's would (chain order is non-decreasing).
@@ -144,7 +144,7 @@ func TestPoolHasJudgesServability(t *testing.T) {
 	}
 	p.Snapshot()
 
-	p.freePool = []freeRun{{first: x, n: 4}}
+	setPool(p, []freeRun{{first: x, n: 4}})
 	if !p.poolHas(4) {
 		t.Fatal("unclipped 4-run not reported servable")
 	}
@@ -154,7 +154,7 @@ func TestPoolHasJudgesServability(t *testing.T) {
 	}
 	p.ClearMaintBound()
 
-	p.freePool = []freeRun{{first: p.highWater - 2, n: 4}}
+	setPool(p, []freeRun{{first: p.highWater - 2, n: 4}})
 	if p.poolHas(4) {
 		t.Fatal("beyond-frontier pages reported servable")
 	}
@@ -589,5 +589,565 @@ func TestTargetedTakeRespectsCircuitBar(t *testing.T) {
 	}
 	p.ClearMaintBound()
 	p.SetCircuitExclusions(nil)
+	p.Abort()
+}
+
+// TestPoolNormInvariant pins normalization: sorted by first, adjacent
+// runs merged, tombstones dropped, the consumed head compacted, and
+// poolMaxRun exact after the pass.
+func TestPoolNormInvariant(t *testing.T) {
+	v := newMemVFS()
+	p, err := Open("", Options{PageSize: 4096, MaxSize: 1 << 24, vfs: v})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	setPool(p, []freeRun{{first: 40, n: 2}, {first: 10, n: 3}, {first: 13, n: 4}, {first: 30, n: 0}, {first: 42, n: 1}})
+	p.poolNorm()
+	want := []freeRun{{first: 10, n: 7}, {first: 40, n: 3}}
+	if len(p.freePool) != len(want) {
+		t.Fatalf("normalized to %v, want %v", p.freePool, want)
+	}
+	for i, r := range want {
+		if p.freePool[i] != r {
+			t.Fatalf("normalized to %v, want %v", p.freePool, want)
+		}
+	}
+	if p.poolMaxRun != 7 {
+		t.Fatalf("poolMaxRun %d, want 7", p.poolMaxRun)
+	}
+	if p.poolLo != 0 || !p.poolSorted {
+		t.Fatalf("invariant metadata wrong: lo=%d sorted=%v", p.poolLo, p.poolSorted)
+	}
+	p.Abort()
+}
+
+// TestPoolCoalescingStopsChase pins the chunk's payoff: a contiguity
+// chase over a backlog of ADJACENT singles stops as soon as in-pool
+// coalescing assembles the demanded run — before 16k the adjacency
+// merged only at re-list, so the chase drained the ENTIRE backlog on
+// every such miss.
+func TestPoolCoalescingStopsChase(t *testing.T) {
+	v := newMemVFS()
+	p, err := Open("", Options{PageSize: 4096, MaxSize: 1 << 24, vfs: v})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+
+	root, buf := p.AllocRun(1)
+	buf[0] = 0x01
+	var ids []node.PageID
+	for i := 0; i < 200; i++ {
+		id, b := p.AllocRun(1)
+		b[0] = 0x01
+		ids = append(ids, id)
+	}
+	if err := p.Commit(root); err != nil {
+		t.Fatal(err)
+	}
+	p.Snapshot()
+	// Evens then odds in separate commits: every page lists as its
+	// own single entry, yet the ids are adjacent ACROSS the two
+	// commits — contiguity only normalization can see.
+	var evens, odds []node.PageID
+	for i, id := range ids {
+		if i%2 == 0 {
+			evens = append(evens, id)
+		} else {
+			odds = append(odds, id)
+		}
+	}
+	churn(t, p, evens...)
+	churn(t, p, odds...)
+
+	hw := p.highWater
+	id, b := p.AllocRun(4)
+	b[0] = 0x01
+	if id >= hw {
+		t.Fatalf("4-page demand went to the frontier at %d with 200 adjacent pages listed", id)
+	}
+	if id < ids[0] || id > ids[len(ids)-1] {
+		t.Fatalf("served %d outside the freed range [%d,%d]", id, ids[0], ids[len(ids)-1])
+	}
+	pooled := 0
+	for _, r := range p.poolRuns() {
+		pooled += r.n
+	}
+	// The chase must NOT have drained the whole backlog: coalescing
+	// stopped it at the first normalization that assembled a 4-run.
+	if pooled+4 >= 200 {
+		t.Fatalf("chase pooled %d pages of a 200-page backlog — coalescing never stopped it", pooled+4)
+	}
+	p.Abort()
+}
+
+// TestPoolInvariantMetadata pins the two payoff invariants the
+// normalization tests cannot see: poolAdd grows the conservative
+// max-run at the append (a fresh run must be servable through the
+// fast path before any normalization), and a front full-consume
+// advances the consumed head (the front-biased O(1) repeat-take).
+func TestPoolInvariantMetadata(t *testing.T) {
+	v := newMemVFS()
+	p, err := Open("", Options{PageSize: 4096, MaxSize: 1 << 24, vfs: v})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	// Real pages so the frontier clamp does not clip the fixture.
+	root, buf := p.AllocRun(1)
+	buf[0] = 0x01
+	base, bb := p.AllocRun(32)
+	bb[0] = 0x01
+	if err := p.Commit(root); err != nil {
+		t.Fatal(err)
+	}
+	p.Snapshot()
+
+	p.poolReset()
+	p.poolAdd(base, 8)
+	if !p.poolHas(8) {
+		t.Fatal("a freshly added 8-run is not servable — poolMaxRun did not grow at the append")
+	}
+
+	p.poolReset()
+	p.poolAdd(base, 4)
+	p.poolAdd(base+8, 4)
+	p.poolNorm()
+	if id, ok := p.poolTake(4); !ok || id != base {
+		t.Fatalf("front take = (%d, %v), want (%d, true)", id, ok, base)
+	}
+	if p.poolLo != 1 {
+		t.Fatalf("front full-consume left poolLo at %d — the consumed head did not advance", p.poolLo)
+	}
+	p.Abort()
+}
+
+// TestServableSubrangeAcrossBar pins the H2 fix: a pooled run that
+// STARTS inside an interior bar (a circuit window) serves its
+// unbarred tail — prefix-only clipping refused it wholly, turning
+// in-pool merges across a bar's edge into annihilated space and the
+// chase back into a whole-log drain.
+func TestServableSubrangeAcrossBar(t *testing.T) {
+	v := newMemVFS()
+	p, err := Open("", Options{PageSize: 4096, MaxSize: 1 << 24, vfs: v})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	root, buf := p.AllocRun(1)
+	buf[0] = 0x01
+	base, bb := p.AllocRun(32)
+	bb[0] = 0x01
+	if err := p.Commit(root); err != nil {
+		t.Fatal(err)
+	}
+	p.Snapshot()
+
+	// One merged run straddling OUT of the barred window: pages
+	// [base, base+10) inside the bar, [base+10, base+18) beyond it.
+	p.SetCircuitExclusions([]Window{{Lo: base - 2, Hi: base + 10}})
+	p.poolReset()
+	p.poolAdd(base, 18)
+	p.poolNorm()
+	if !p.poolHas(4) {
+		t.Fatal("the unbarred tail is not reported servable")
+	}
+	id, ok := p.poolTake(4)
+	if !ok || id != base+10 {
+		t.Fatalf("take = (%d, %v), want the first unbarred page (%d, true)", id, ok, base+10)
+	}
+	// The barred head stays pooled whole; the taken range is gone.
+	pooled := 0
+	for _, r := range p.poolRuns() {
+		if r.n > 0 && r.first < base+10 && r.first+node.PageID(r.n) > base+10 {
+			t.Fatalf("run %v still spans the served boundary", r)
+		}
+		pooled += r.n
+	}
+	if pooled != 14 {
+		t.Fatalf("pool holds %d pages after the take, want 14 (18 - 4, nothing lost)", pooled)
+	}
+	p.SetCircuitExclusions(nil)
+	p.Abort()
+}
+
+// TestPoolDrainRegionStaleHeadConservation pins the drain against the
+// stale-consumed-head leak class: draining a range that holds only a
+// tombstone, with poolLo advanced past a consumed head, must return
+// no ids and lose no live page. A hand-rolled rebuild once dropped
+// the tombstone and shifted a LIVE run below the stale poolLo —
+// invisible to every walker: never re-listed, drained, or released.
+// poolExcise forecloses the class structurally (it walks from poolLo
+// and resets it); this is the regression net over that guarantee.
+func TestPoolDrainRegionStaleHeadConservation(t *testing.T) {
+	v := newMemVFS()
+	p, err := Open("", Options{PageSize: 4096, MaxSize: 1 << 24, vfs: v})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	root, buf := p.AllocRun(1)
+	buf[0] = 0x01
+	base, bb := p.AllocRun(32)
+	bb[0] = 0x01
+	if err := p.Commit(root); err != nil {
+		t.Fatal(err)
+	}
+	p.Snapshot()
+
+	// Both tombstone kinds live in the input: a consumed head (poolLo
+	// advanced past it) and a COUNTED interior tombstone outside the
+	// drained range — the drain must drop both (it resets poolLo and
+	// poolDeadN, which is exact only if no zero-length run survives).
+	p.poolReset()
+	p.poolAdd(base, 4)
+	p.poolAdd(base+8, 3)
+	p.poolAdd(base+20, 5)
+	p.poolAdd(base+30, 3)
+	p.poolNorm()
+	if id, ok := p.poolTake(5); !ok || id != base+20 {
+		t.Fatalf("interior take = (%d, %v), want (%d, true)", id, ok, base+20)
+	}
+	if p.poolDeadN != 1 {
+		t.Fatalf("fixture: deadN %d, want the interior tombstone counted", p.poolDeadN)
+	}
+	if id, ok := p.poolTake(4); !ok || id != base {
+		t.Fatalf("head take = (%d, %v), want (%d, true)", id, ok, base)
+	}
+	if p.poolLo != 1 {
+		t.Fatalf("fixture: poolLo %d, want the tombstoned head consumed", p.poolLo)
+	}
+	// The drained range straddles the head tombstone from below:
+	// nothing live is inside it, so the drain must return no ids and
+	// every live page must stay visible.
+	ids := p.PoolDrainRegion(base-1, base+4)
+	if len(ids) != 0 {
+		t.Fatalf("drained %d ids from a range holding only a tombstone", len(ids))
+	}
+	pooled := 0
+	for _, r := range p.poolRuns() {
+		pooled += r.n
+	}
+	if pooled != 6 {
+		t.Fatalf("pool shows %d pages after the drain, want 6 — a live run fell below the consumed head", pooled)
+	}
+	for _, r := range p.freePool {
+		if r.n == 0 {
+			t.Fatalf("drain left a zero-length run in the pool: %v — poolDeadN's reset is no longer exact", p.freePool)
+		}
+	}
+	p.Abort()
+}
+
+// TestBestFitPicksSmallestSubrange pins REQ-maint-defrag's
+// preservation at SUBRANGE granularity: under best-fit placement a
+// run split by interior bars offers several servable subranges, and
+// the walk must keep looking past the first fit for the smallest —
+// breaking on first-fit would split a large subrange (or a whole
+// other run) while a perfect fit sits later in the same run.
+func TestBestFitPicksSmallestSubrange(t *testing.T) {
+	v := newMemVFS()
+	p, err := Open("", Options{PageSize: 4096, MaxSize: 1 << 24, vfs: v})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	root, buf := p.AllocRun(1)
+	buf[0] = 0x01
+	base, bb := p.AllocRun(128)
+	bb[0] = 0x01
+	if err := p.Commit(root); err != nil {
+		t.Fatal(err)
+	}
+	p.Snapshot()
+
+	// Run A [base, base+80) split by two circuit windows into
+	// subranges of 30, 10, and 0-tail; run B [base+85, base+100) is
+	// an unbroken 15. The perfect fit for n=10 is A's middle
+	// subrange.
+	p.SetCircuitExclusions([]Window{
+		{Lo: base + 30, Hi: base + 40},
+		{Lo: base + 50, Hi: base + 80},
+	})
+	p.SetBestFitPlacement()
+	p.poolReset()
+	p.poolAdd(base, 80)
+	p.poolAdd(base+85, 15)
+	id, ok := p.poolTake(10)
+	if !ok || id != base+40 {
+		t.Fatalf("best-fit take = (%d, %v), want the perfect 10-page subrange at %d (breaking the 15 at %d violates the preservation)", id, ok, base+40, base+85)
+	}
+	p.ClearMaintBound()
+	p.SetCircuitExclusions(nil)
+	p.Abort()
+}
+
+// TestServeKeepsPoolServingInvariant pins the serve paths as
+// invariant-preserving: a take edits its run in place (order kept, no
+// renormalization at the next take), a full interior consume leaves a
+// COUNTED tombstone, and only the canonical-form path (poolNormed)
+// compacts. The observable is the invariant metadata itself — a serve
+// path regressed to append-and-resort, or a take that renormalizes
+// per call, flips it.
+func TestServeKeepsPoolServingInvariant(t *testing.T) {
+	v := newMemVFS()
+	p, err := Open("", Options{PageSize: 4096, MaxSize: 1 << 24, vfs: v})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	root, buf := p.AllocRun(1)
+	buf[0] = 0x01
+	base, bb := p.AllocRun(64)
+	bb[0] = 0x01
+	if err := p.Commit(root); err != nil {
+		t.Fatal(err)
+	}
+	p.Snapshot()
+
+	p.poolReset()
+	p.poolAdd(base, 2)
+	p.poolAdd(base+10, 6)
+	p.poolAdd(base+20, 4)
+	p.poolAdd(base+30, 8)
+	p.poolNorm()
+
+	// Interior exact fit: the run tombstones in place and is counted.
+	if id, ok := p.poolTake(6); !ok || id != base+10 {
+		t.Fatalf("take(6) = (%d, %v), want (%d, true)", id, ok, base+10)
+	}
+	if p.poolDeadN != 1 || !p.poolSorted || len(p.freePool) != 4 || p.freePool[1].n != 0 {
+		t.Fatalf("interior exact fit left deadN=%d sorted=%v pool=%v — want a counted in-place tombstone",
+			p.poolDeadN, p.poolSorted, p.freePool)
+	}
+
+	// Front-biased partial take: the remainder replaces the run in
+	// place — sorted stays true and NO normalization ran (a per-take
+	// renorm would have compacted the tombstone and reset deadN).
+	if id, ok := p.poolTake(3); !ok || id != base+20 {
+		t.Fatalf("take(3) = (%d, %v), want (%d, true)", id, ok, base+20)
+	}
+	if p.poolDeadN != 1 || !p.poolSorted || len(p.freePool) != 4 {
+		t.Fatalf("partial take renormalized or appended: deadN=%d sorted=%v pool=%v",
+			p.poolDeadN, p.poolSorted, p.freePool)
+	}
+	if p.freePool[2] != (freeRun{first: base + 23, n: 1}) {
+		t.Fatalf("remainder not edited in place: %v", p.freePool)
+	}
+
+	// Head full consume: the consumed head advances past the serve's
+	// tombstone AND the interior one now adjacent to it.
+	if id, ok := p.poolTake(2); !ok || id != base {
+		t.Fatalf("take(2) = (%d, %v), want (%d, true)", id, ok, base)
+	}
+	if p.poolLo != 2 {
+		t.Fatalf("head full-consume left poolLo=%d, want 2", p.poolLo)
+	}
+
+	// The canonical-form path compacts: no tombstones, metadata reset,
+	// exactly the surviving pages.
+	got := p.poolNormed()
+	want := []freeRun{{first: base + 23, n: 1}, {first: base + 30, n: 8}}
+	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
+		t.Fatalf("canonical form = %v, want %v", got, want)
+	}
+	if p.poolDeadN != 0 || p.poolLo != 0 || !p.poolSorted {
+		t.Fatalf("canonical form left deadN=%d lo=%d sorted=%v", p.poolDeadN, p.poolLo, p.poolSorted)
+	}
+	p.Abort()
+}
+
+// TestTombstoneBoundForcesCompaction pins the accumulation bound:
+// interior tombstones ride until poolNormEvery of them exist, and the
+// take that would exceed the bound compacts first — un-counted
+// tombstones (or an early-return that ignores the count) let the
+// serve scan degrade without limit.
+func TestTombstoneBoundForcesCompaction(t *testing.T) {
+	v := newMemVFS()
+	p, err := Open("", Options{PageSize: 4096, MaxSize: 1 << 24, vfs: v})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	root, buf := p.AllocRun(1)
+	buf[0] = 0x01
+	base, bb := p.AllocRun(256)
+	bb[0] = 0x01
+	if err := p.Commit(root); err != nil {
+		t.Fatal(err)
+	}
+	p.Snapshot()
+
+	// A 1-page head run every take skips, then poolNormEvery+1
+	// interior 2-runs spaced so normalization cannot merge them.
+	p.poolReset()
+	p.poolAdd(base, 1)
+	for i := 0; i <= poolNormEvery; i++ {
+		p.poolAdd(base+node.PageID(2+3*i), 2)
+	}
+	p.poolNorm()
+
+	for i := 0; i < poolNormEvery; i++ {
+		if _, ok := p.poolTake(2); !ok {
+			t.Fatalf("take %d failed with runs still pooled", i)
+		}
+	}
+	if p.poolDeadN != poolNormEvery {
+		t.Fatalf("deadN=%d after %d interior exact fits, want %d", p.poolDeadN, poolNormEvery, poolNormEvery)
+	}
+	lenBefore := len(p.freePool)
+	if _, ok := p.poolTake(2); !ok {
+		t.Fatal("bound-crossing take failed")
+	}
+	if len(p.freePool) >= lenBefore {
+		t.Fatalf("bound-crossing take did not compact: len %d -> %d", lenBefore, len(p.freePool))
+	}
+	if p.poolDeadN != 1 {
+		t.Fatalf("deadN=%d after the post-compaction serve, want 1", p.poolDeadN)
+	}
+	p.Abort()
+}
+
+// TestBarredHeadStaysPooledOnExactTailServe pins the serve arm where
+// the servable subrange runs exactly to the run's end: the barred
+// head must survive in place — dropping the run wholesale leaks the
+// head's pages from every walker (conservation).
+func TestBarredHeadStaysPooledOnExactTailServe(t *testing.T) {
+	v := newMemVFS()
+	p, err := Open("", Options{PageSize: 4096, MaxSize: 1 << 24, vfs: v})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	root, buf := p.AllocRun(1)
+	buf[0] = 0x01
+	base, bb := p.AllocRun(32)
+	bb[0] = 0x01
+	if err := p.Commit(root); err != nil {
+		t.Fatal(err)
+	}
+	p.Snapshot()
+
+	p.SetCircuitExclusions([]Window{{Lo: base, Hi: base + 10}})
+	p.poolReset()
+	p.poolAdd(base, 14)
+	p.poolNorm()
+	if id, ok := p.poolTake(4); !ok || id != base+10 {
+		t.Fatalf("take(4) = (%d, %v), want the unbarred tail (%d, true)", id, ok, base+10)
+	}
+	if len(p.freePool) != 1 || p.freePool[0] != (freeRun{first: base, n: 10}) {
+		t.Fatalf("barred head not preserved in place: %v", p.freePool)
+	}
+	if !p.poolSorted || p.poolDeadN != 0 {
+		t.Fatalf("exact-tail serve dirtied the invariant: sorted=%v deadN=%d", p.poolSorted, p.poolDeadN)
+	}
+	p.SetCircuitExclusions(nil)
+	p.Abort()
+}
+
+// TestTargetedTakeAcceptsLaterSubrange pins the judge/place agreement
+// for targeted consumption: a candidate whose FIRST servable subrange
+// is too small but whose later subrange fits must be taken — judging
+// only the first subrange refused targets poolTake would place, and
+// the demand grew the frontier past an eligible listed entry.
+func TestTargetedTakeAcceptsLaterSubrange(t *testing.T) {
+	v := newMemVFS()
+	p, err := Open("", Options{PageSize: 4096, MaxSize: 1 << 24, vfs: v})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	big, _, s, stp := seedBlockedRun(t, p)
+	defer s.Release(stp)
+
+	// An interior bar splits the 16-page target into a 2-page head
+	// subrange and an 8-page tail subrange; the 8-page demand fits
+	// only the tail (the sibling bar test proves no other 8-run is
+	// reachable: under a full bar the same demand grows the frontier).
+	p.SetCircuitExclusions([]Window{{Lo: big + 2, Hi: big + 8}})
+	hw := p.highWater
+	id, buf := p.AllocRun(8)
+	buf[0] = 0x01
+	if id >= hw {
+		t.Fatalf("demand grew the frontier at %d — the eligible target's fitting tail subrange was refused", id)
+	}
+	if id != big+8 {
+		t.Fatalf("served %d, want the target's unbarred tail at %d", id, big+8)
+	}
+	if len(p.pendingMk) != 1 {
+		t.Fatalf("targeted take recorded %d markers, want 1", len(p.pendingMk))
+	}
+	p.SetCircuitExclusions(nil)
+	p.Abort()
+}
+
+// TestRollbackRestoresPoolVerbatim pins the raw savepoint capture:
+// Save copies the pool WITH its invariant metadata and RollbackTo
+// restores both verbatim — normalizing at capture re-ran the full
+// O(pool) pass once per update, and restoring canonical flags over a
+// non-canonical copy would break the metadata's meaning.
+func TestRollbackRestoresPoolVerbatim(t *testing.T) {
+	v := newMemVFS()
+	p, err := Open("", Options{PageSize: 4096, MaxSize: 1 << 24, vfs: v})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	root, buf := p.AllocRun(1)
+	buf[0] = 0x01
+	base, bb := p.AllocRun(32)
+	bb[0] = 0x01
+	if err := p.Commit(root); err != nil {
+		t.Fatal(err)
+	}
+	p.Snapshot()
+
+	// A non-canonical live state on ALL three axes: an advanced
+	// consumed head (the capture must copy the WHOLE slice so the
+	// captured poolLo stays index-aligned — a live-runs-only capture
+	// silently drops everything below it on restore), a counted
+	// interior tombstone, and an out-of-order append.
+	p.poolReset()
+	p.poolAdd(base, 2)
+	p.poolAdd(base+4, 2)
+	p.poolAdd(base+10, 4)
+	p.poolAdd(base+16, 2)
+	p.poolNorm()
+	if id, ok := p.poolTake(2); !ok || id != base {
+		t.Fatalf("head take = (%d, %v), want (%d, true)", id, ok, base)
+	}
+	if id, ok := p.poolTake(4); !ok || id != base+10 {
+		t.Fatalf("interior take = (%d, %v), want (%d, true)", id, ok, base+10)
+	}
+	p.poolAdd(base+20, 3) // out of order: poolSorted drops
+	wantPool := append([]freeRun(nil), p.freePool...)
+	wantLo, wantSorted, wantDead, wantMax := p.poolLo, p.poolSorted, p.poolDeadN, p.poolMaxRun
+	if wantLo == 0 || wantDead == 0 || wantSorted {
+		t.Fatalf("fixture not non-canonical: lo=%d deadN=%d sorted=%v", wantLo, wantDead, wantSorted)
+	}
+
+	sp := p.Save()
+	// Capture must NOT have normalized the live pool.
+	if p.poolSorted != wantSorted || p.poolDeadN != wantDead || len(p.freePool) != len(wantPool) {
+		t.Fatalf("Save normalized the live pool: sorted=%v deadN=%d len=%d", p.poolSorted, p.poolDeadN, len(p.freePool))
+	}
+	if _, ok := p.poolTake(3); !ok {
+		t.Fatal("post-save take failed")
+	}
+	p.RollbackTo(sp)
+
+	if p.poolLo != wantLo || p.poolSorted != wantSorted || p.poolDeadN != wantDead || p.poolMaxRun != wantMax {
+		t.Fatalf("metadata not restored verbatim: lo=%d sorted=%v deadN=%d maxRun=%d, want %d/%v/%d/%d",
+			p.poolLo, p.poolSorted, p.poolDeadN, p.poolMaxRun, wantLo, wantSorted, wantDead, wantMax)
+	}
+	if len(p.freePool) != len(wantPool) {
+		t.Fatalf("pool not restored: %v, want %v", p.freePool, wantPool)
+	}
+	for i, r := range wantPool {
+		if p.freePool[i] != r {
+			t.Fatalf("pool not restored: %v, want %v", p.freePool, wantPool)
+		}
+	}
 	p.Abort()
 }

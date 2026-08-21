@@ -484,12 +484,13 @@ func TestMaintExcludeClipsPool(t *testing.T) {
 
 	p.SetMaintExclude(28, 36)
 	defer p.ClearMaintBound()
-	p.freePool = []freeRun{{first: 30, n: 4}, {first: 40, n: 4}, {first: 26, n: 8}}
+	setPool(p, []freeRun{{first: 40, n: 4}, {first: 26, n: 8}})
 
-	// The in-window run must never serve; the run past the window's
-	// end serves; lowest-first would otherwise pick 30.
-	if id, ok := p.poolTake(4); !ok || id == 30 {
-		t.Fatalf("poolTake(4) = %d,%v — an in-window run served (want 40)", id, ok)
+	// In-window space must never serve: the straddler's in-window
+	// tail (28..34) cannot satisfy the demand, so the run past the
+	// window's end serves — lowest-first would otherwise place at 28.
+	if id, ok := p.poolTake(4); !ok || id != 40 {
+		t.Fatalf("poolTake(4) = %d,%v — in-window space served (want 40)", id, ok)
 	}
 	// The straddler serves only its below-window prefix (26..28).
 	if id, ok := p.poolTake(2); !ok || id != 26 {
@@ -520,7 +521,7 @@ func TestPoolDrainRegionSplitsStraddlers(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer p.Close()
-	p.freePool = []freeRun{{first: 10, n: 100}, {first: 200, n: 5}}
+	setPool(p, []freeRun{{first: 10, n: 100}, {first: 200, n: 5}})
 	ids := p.PoolDrainRegion(20, 30)
 	if len(ids) != 10 || ids[0] != 20 || ids[9] != 29 {
 		t.Fatalf("drained %v, want exactly [20..29]", ids)
@@ -559,12 +560,12 @@ func TestDefragTargetDeterministicTieBreak(t *testing.T) {
 
 	// Two windows of 8 with EQUAL free counts (4 each), a wholly
 	// free window (8/8), and meta-window frees.
-	p.freePool = []freeRun{
+	setPool(p, []freeRun{
 		{first: 80, n: 4},  // window 10
 		{first: 160, n: 4}, // window 20
 		{first: 240, n: 8}, // window 30 — wholly reclaimable, excluded
 		{first: 1, n: 1},   // window 0 — meta window, excluded
-	}
+	})
 	for i := 0; i < 32; i++ {
 		lo, free, ok := p.DefragTarget(8)
 		if !ok || lo != 80 || free != 4 {
@@ -595,7 +596,7 @@ func TestPoolTakeLedgerTrimsOnConsumption(t *testing.T) {
 	p.Snapshot()
 
 	p.MarkPacked(20, 60)
-	p.freePool = []freeRun{{first: 20, n: 40}, {first: 80, n: 4}}
+	setPool(p, []freeRun{{first: 20, n: 40}, {first: 80, n: 4}})
 
 	// Lowest-first, pack included: the pack's prefix serves.
 	if got, ok := p.poolTake(4); !ok || got != 20 {
@@ -646,7 +647,7 @@ func TestPackedLedgerRestoresAcrossRollback(t *testing.T) {
 	p.Snapshot()
 
 	strike := func() {
-		p.freePool = []freeRun{{first: 20, n: 8}}
+		setPool(p, []freeRun{{first: 20, n: 8}})
 		if got, ok := p.poolTake(8); !ok || got != 20 {
 			t.Fatalf("poolTake = %d,%v, want the in-ledger run at 20", got, ok)
 		}
@@ -707,7 +708,7 @@ func TestCircuitExclusionCompactionExempt(t *testing.T) {
 
 	p.SetCircuitExclusions([]Window{{Lo: 20, Hi: 60}})
 	defer p.SetCircuitExclusions(nil)
-	p.freePool = []freeRun{{first: 24, n: 8}}
+	setPool(p, []freeRun{{first: 24, n: 8}})
 
 	// Ordinary demand: barred.
 	if id, ok := p.poolTake(4); ok {

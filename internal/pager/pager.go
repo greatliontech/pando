@@ -146,7 +146,22 @@ type Pager struct {
 	headSkip  int
 	cursorSeg int
 	cursorEnt int
-	freePool  []freeRun
+	freePool []freeRun
+	// The pool's canonical invariant (poolNorm): sorted by first,
+	// adjacent runs merged, tombstones dropped. Serving needs only
+	// SORTEDNESS, which in-place shrinks preserve — full
+	// canonicalization runs when order is lost (poolSorted), when
+	// tombstones accumulate to the bound (poolDeadN), or when a
+	// canonical-form consumer (savepoint capture, frontier release,
+	// region drain) demands it. poolLo is the consumed head
+	// (front-biased serving advances it); poolDirtyN drives the
+	// amortized chase-side normalization; poolMaxRun is the
+	// conservative-high longest run — poolHas' O(1) miss fast path.
+	poolLo     int
+	poolSorted bool
+	poolDirtyN int
+	poolDeadN  int
+	poolMaxRun int
 	// blocked holds pin-blocked entries the batch's pulls relocated
 	// off the cursor; composeRPL re-lists them under the committing
 	// seq with their alloc seq preserved (REQ-reclaim-consume).
@@ -817,6 +832,11 @@ type Savepoint struct {
 	curSeg     int
 	curEnt     int
 	pool       []freeRun
+	poolLo     int
+	poolSorted bool
+	poolDirtyN int
+	poolDeadN  int
+	poolMaxRun int
 	frozen     node.PageID
 	blockedLen int
 	blockedUse int
@@ -833,7 +853,16 @@ func (p *Pager) Save() Savepoint {
 		hw: p.highWater, slabLen: len(p.slab), retLen: len(p.retired),
 		extLen: len(p.extHeads), allocLen: len(p.batchAllocs),
 		curSeg: p.cursorSeg, curEnt: p.cursorEnt,
-		pool:       append([]freeRun(nil), p.freePool...),
+		// The pool is captured RAW — slice plus invariant metadata,
+		// restored verbatim. Normalizing here re-ran the full O(pool)
+		// pass once per update (the serial group-commit loop Saves per
+		// update, and each intervening serve re-dirties), the very
+		// cost the lazy serving invariant exists to kill; a raw copy
+		// is exact because the metadata travels with it.
+		pool:   append([]freeRun(nil), p.freePool...),
+		poolLo: p.poolLo, poolSorted: p.poolSorted,
+		poolDirtyN: p.poolDirtyN, poolDeadN: p.poolDeadN,
+		poolMaxRun: p.poolMaxRun,
 		frozen:     p.frozen,
 		blockedLen: len(p.blocked), blockedUse: p.blockedUsed,
 		// pendingMk is append-only within a batch, so a length capture
@@ -885,7 +914,15 @@ func (p *Pager) RollbackTo(sp Savepoint) {
 	p.retired = p.retired[:sp.retLen]
 	p.extHeads = p.extHeads[:sp.extLen]
 	p.cursorSeg, p.cursorEnt = sp.curSeg, sp.curEnt
-	p.freePool = sp.pool
+	// Restore by COPY: the serve path mutates runs in place and
+	// poolNorm compacts through p.freePool[:0], so aliasing the
+	// savepoint's own slice would let post-restore activity corrupt a
+	// capture. The capture is the raw pool with its invariant
+	// metadata; restoring both verbatim reproduces the Save-time
+	// state exactly.
+	p.freePool = append(p.freePool[:0:0], sp.pool...)
+	p.poolLo, p.poolSorted, p.poolDirtyN, p.poolDeadN = sp.poolLo, sp.poolSorted, sp.poolDirtyN, sp.poolDeadN
+	p.poolMaxRun = sp.poolMaxRun
 	// The cursor restore un-pulls the rolled-back work's blocked
 	// relocations too; the budget refund keeps a savepoint-heavy
 	// batch from starving its own later pulls.
@@ -1062,11 +1099,11 @@ func (p *Pager) Commit(root node.PageID) error {
 // released.
 func (p *Pager) doRelease() {
 	p.releaseArmed = false
+	p.poolNorm()
 	if len(p.freePool) == 0 {
 		return
 	}
-	runs := append([]freeRun(nil), p.freePool...)
-	sort.Slice(runs, func(i, j int) bool { return runs[i].first < runs[j].first })
+	runs := p.freePool
 	w := p.highWater
 	for i := len(runs) - 1; i >= 0; i-- {
 		if runs[i].first+node.PageID(runs[i].n) < w {
@@ -1098,19 +1135,7 @@ func (p *Pager) doRelease() {
 	// the run whole would leave pool pages above the lowered frontier,
 	// and the pool serving one while fresh growth re-allocates the
 	// same id is a double allocation — two live pages aliased.
-	kept := p.freePool[:0]
-	for _, r := range p.freePool {
-		lo, hi := r.first, r.first+node.PageID(r.n)
-		if hi <= w {
-			kept = append(kept, r)
-			continue
-		}
-		if lo < w {
-			kept = append(kept, freeRun{first: lo, n: int(w - lo)})
-		}
-		// [max(lo,w), hi) releases with the tail.
-	}
-	p.freePool = kept
+	p.poolExcise(w, ^node.PageID(0), nil)
 	p.stagedReleased = uint64(p.highWater - w)
 	p.highWater = w
 	if p.frozen > w {
@@ -1193,14 +1218,14 @@ func (p *Pager) ClearMaintBound() {
 }
 
 // SetBestFitPlacement engages the defrag slice's placement mode:
-// best-fit over the pool with packed-ledger runs barred (maintClip)
+// best-fit over the pool with packed-ledger runs excluded (the servable model)
 // — never lowest-first, which would break packs. Cleared by
 // ClearMaintBound with the rest of the step's placement state.
 func (p *Pager) SetBestFitPlacement() { p.maintBestFit = true; p.scanValid = false }
 
 // SetMaintExclude bars reuse allocation from the half-open window
 // [lo, hi) and engages best-fit placement — the ranged exclusion
-// form, kept for maintClip's direct tests; production maintenance
+// form, kept for the servable-model's direct tests; production maintenance
 // uses SetMaintBound (compaction) or SetBestFitPlacement (defrag
 // slices; the circuit's cross-batch window bar is
 // SetCircuitExclusions).
@@ -1210,55 +1235,112 @@ func (p *Pager) SetMaintExclude(lo, hi node.PageID) {
 	p.scanValid = false
 }
 
-// maintClip returns the servable prefix end for a pool run
-// [first, hi) under the maintenance exclusion: a run starting below
-// the exclusion serves up to it; one starting inside serves nothing
-// (prefix semantics — the pool serves from a run's first page); one
-// starting at or past the exclusion's end serves fully.
-func (p *Pager) maintClip(first, hi node.PageID) node.PageID {
-	if p.exclHi == 0 && len(p.circuitExcl) == 0 {
-		return hi
+// maintServable returns the FIRST servable subrange [s, e) of the
+// candidate range [first, hi) under the bars binding this allocation
+// — the compaction exemption and the best-fit-only ledger bar (which
+// applies here even without circuit windows, the direction
+// REQ-maint-defrag requires; the retired prefix model skipped it in
+// that shape) — and a run that STARTS
+// inside an interior bar serves its unbarred remainder instead of
+// nothing: prefix-only clipping annihilated exactly the space
+// in-pool coalescing manufactures when a merge crosses a bar's
+// edge, re-creating the whole-log chase over free space the spec
+// never barred. s == e means nothing servable.
+func (p *Pager) maintServable(first, hi node.PageID) (node.PageID, node.PageID) {
+	if p.exclHi == 0 && len(p.circuitExcl) == 0 && !(p.maintBestFit && len(p.packed) > 0) {
+		return first, hi
 	}
-	clip := func(lo, xhi node.PageID) {
-		if first >= lo && first < xhi {
-			hi = first
-		} else if first < lo && hi > lo {
-			hi = lo
+	// Advance s past every bar containing it (repeat until stable —
+	// bars may abut), then cap e at the first bar start past s. Bar
+	// counts are small: one bound, a handful of circuit windows and
+	// packs.
+	s := first
+	for changed := true; changed; {
+		changed = false
+		advance := func(lo, xhi node.PageID) {
+			if s >= lo && s < xhi {
+				s = xhi
+				changed = true
+			}
+		}
+		if p.exclHi != 0 {
+			advance(p.exclLo, p.exclHi)
+		} else {
+			for _, r := range p.circuitExcl {
+				advance(r.lo, r.hi)
+			}
+		}
+		if p.maintBestFit {
+			for _, r := range p.packed {
+				advance(r.lo, r.hi)
+			}
+		}
+	}
+	if s >= hi {
+		return hi, hi
+	}
+	e := hi
+	capAt := func(lo node.PageID) {
+		if lo > s && lo < e {
+			e = lo
 		}
 	}
 	if p.exclHi != 0 {
-		clip(p.exclLo, p.exclHi)
-	}
-	// The circuit's chosen windows bar ordinary demand and defrag's
-	// own placement for the circuit's duration — mid-circuit
-	// consumption would leave a window non-reclaimable at the
-	// completion check for no gain. COMPACTION is exempt (its bound
-	// is set: exclHi != 0): its placement pool is exactly the low
-	// free space circuits choose, and barring it starves releases
-	// self-lockingly (the reviewed H2, which the arbitration clause
-	// now covers) — a window compaction allocates into merely fails
-	// its completion check and re-qualifies.
-	if p.exclHi == 0 {
+		capAt(p.exclLo)
+	} else {
 		for _, r := range p.circuitExcl {
-			clip(r.lo, r.hi)
+			capAt(r.lo)
 		}
 	}
-	// The ledger bar is DEFRAG'S alone: only the step that created a
-	// pack is barred from drawing on it (once the stranded singles
-	// are gone, the smallest fitting run is a packed run, and serving
-	// it would hand the chooser its next target forever). Every other
-	// placement — compaction's below-bound pool included — joins
-	// normal demand in poolTake's prefer-then-last-resort class, and
-	// consuming a pack strikes it. Applying the bar to compaction
-	// wedged it self-lockingly: its placement pool IS the packed low
-	// space, and with candidates clipped before selection no strike
-	// could ever fire to clear the ledger.
 	if p.maintBestFit {
 		for _, r := range p.packed {
-			clip(r.lo, r.hi)
+			capAt(r.lo)
 		}
 	}
-	return hi
+	return s, e
+}
+
+// servableSubranges visits every servable subrange of [first, hi) in
+// address order — the ONE walk everything that judges or places
+// against the pool's servable space shares (poolHas, poolTake,
+// targetedTake, maintWindow). A judge and a placer walking different
+// copies of this loop is a divergence bug class: the judge claims
+// space the placer refuses (chase stall) or refuses space the placer
+// would serve (frontier growth past an eligible target). Stops early
+// when f returns false.
+func (p *Pager) servableSubranges(first, hi node.PageID, f func(s, e node.PageID) bool) {
+	for lo := first; lo < hi; {
+		s, e := p.maintServable(lo, hi)
+		if s >= e {
+			return
+		}
+		if !f(s, e) {
+			return
+		}
+		lo = e
+	}
+}
+
+// servableFit reports a placement for n pages inside [first, hi): the
+// first fitting servable subrange in address order, or under bestFit
+// the SMALLEST fitting one (REQ-maint-defrag binds the preservation
+// to servable subranges as much as to runs). fitLen == 0 means no
+// fit; for pure existence the first-fit form is exact under either
+// placement mode (the bar model itself always reads live state).
+func (p *Pager) servableFit(first, hi node.PageID, n int, bestFit bool) (start node.PageID, fitLen int) {
+	p.servableSubranges(first, hi, func(s, e node.PageID) bool {
+		if w := int(e - s); w >= n {
+			if !bestFit {
+				start, fitLen = s, w
+				return false
+			}
+			if fitLen == 0 || w < fitLen {
+				start, fitLen = s, w
+			}
+		}
+		return true
+	})
+	return start, fitLen
 }
 
 func (p *Pager) MaintCanAlloc(n, extra int) bool {
@@ -1297,17 +1379,21 @@ func (p *Pager) MaintCanAllocPooled(n, extra int) bool {
 // a contiguous below-bound run of at least n pages exists, and the
 // total below-bound page count.
 func (p *Pager) maintWindow(n int) (run bool, total int) {
-	for _, r := range p.freePool {
-		lo, hi := r.first, r.first+node.PageID(r.n)
-		hi = p.maintClip(lo, hi)
-		if lo >= hi {
+	for _, r := range p.poolRuns() {
+		if r.n == 0 {
 			continue
 		}
-		w := int(hi - lo)
-		total += w
-		if w >= n {
-			run = true
-		}
+		// The shared servable-subrange walk, so the pre-flight agrees
+		// with the take: a run starting inside an interior bar still
+		// counts its unbarred remainder.
+		p.servableSubranges(r.first, r.first+node.PageID(r.n), func(s, e node.PageID) bool {
+			w := int(e - s)
+			total += w
+			if w >= n {
+				run = true
+			}
+			return true
+		})
 	}
 	return run, total
 }
@@ -1366,7 +1452,7 @@ func (p *Pager) MaintStates() []file.Meta {
 // re-retires them, and double-lists the run (two future allocations
 // of one page).
 func (p *Pager) accountedRuns(f func(first node.PageID, n int)) {
-	for _, r := range p.freePool {
+	for _, r := range p.poolRuns() {
 		f(r.first, r.n)
 	}
 	for _, e := range p.blocked {
@@ -1530,7 +1616,7 @@ func (p *Pager) Abort() {
 	// fail for it.
 	p.closeWindows(0, false)
 	p.highWater = node.PageID(p.meta.HighWater)
-	p.freePool = nil
+	p.poolReset()
 	p.blocked = nil
 	p.blockedUsed = 0
 	// The batch's takes retract whole: the chain is unchanged, the

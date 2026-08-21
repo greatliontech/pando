@@ -1,0 +1,34 @@
+File: pandoarm-16k-r10
+Build ID: 2ee4143b03195847700a325baa24624c16eb6fde
+Type: cpu
+Time: 2026-08-21 14:25:50 CEST
+Duration: 574.53s, Total samples = 414.73s (72.19%)
+Showing nodes accounting for 339.04s, 81.75% of 414.73s total
+Dropped 651 nodes (cum <= 2.07s)
+Showing top 25 nodes out of 112
+      flat  flat%   sum%        cum   cum%
+    93.56s 22.56% 22.56%     95.60s 23.05%  github.com/greatliontech/pando/internal/node.ivlVisitExtRefs
+    80.77s 19.48% 42.03%     81.04s 19.54%  github.com/greatliontech/pando/internal/node.TypeOf (inline)
+    66.90s 16.13% 58.17%     66.90s 16.13%  internal/runtime/syscall/linux.Syscall6
+    11.98s  2.89% 61.05%     11.98s  2.89%  runtime.memmove
+     8.54s  2.06% 63.11%     30.20s  7.28%  runtime.mallocgcSmallScanNoHeader
+     8.06s  1.94% 65.06%     28.83s  6.95%  github.com/greatliontech/pando/internal/pager.(*Pager).consumedEntry (inline)
+     7.54s  1.82% 66.87%      7.54s  1.82%  aeshashbody
+     6.55s  1.58% 68.45%     37.44s  9.03%  github.com/greatliontech/pando/internal/pager.(*Pager).walkListed
+     6.39s  1.54% 69.99%      6.39s  1.54%  internal/runtime/maps.ctrlGroup.matchH2 (inline)
+     6.31s  1.52% 71.52%      6.31s  1.52%  runtime.nextFreeFast (inline)
+     5.92s  1.43% 72.94%     20.59s  4.96%  runtime.mapaccess2
+     4.73s  1.14% 74.08%      5.25s  1.27%  runtime.(*mspan).writeHeapBitsSmall
+     4.70s  1.13% 75.22%      4.70s  1.13%  runtime.memclrNoHeapPointers
+     4.28s  1.03% 76.25%    139.29s 33.59%  github.com/greatliontech/pando/internal/tree.(*reloWalk).remapExtents
+     3.66s  0.88% 77.13%      4.46s  1.08%  github.com/greatliontech/pando/internal/node.plainPtrAt
+     2.89s   0.7% 77.83%    244.05s 58.85%  github.com/greatliontech/pando/internal/tree.(*reloWalk).node
+     2.62s  0.63% 78.46%      7.19s  1.73%  runtime.mapaccess2_fast64
+     2.54s  0.61% 79.07%      2.54s  0.61%  runtime.memhash64
+     2.38s  0.57% 79.65%     39.73s  9.58%  runtime.mallocgc
+     1.90s  0.46% 80.11%      2.63s  0.63%  github.com/greatliontech/pando/internal/node.(*ivlCursor).next
+     1.59s  0.38% 80.49%        92s 22.18%  github.com/greatliontech/pando/internal/tree.(*Tree).nodePage
+     1.43s  0.34% 80.83%      2.45s  0.59%  github.com/greatliontech/pando/internal/node.plainRecord (inline)
+     1.43s  0.34% 81.18%     34.76s  8.38%  runtime.newobject
+     1.33s  0.32% 81.50%      5.45s  1.31%  github.com/greatliontech/pando/internal/node.LeafInterleaved.Build
+     1.04s  0.25% 81.75%      2.23s  0.54%  github.com/greatliontech/pando/internal/pager.(*Pager).maintServable

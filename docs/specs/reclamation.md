@@ -164,12 +164,15 @@ is at most one pass over that region per miss — the cost class of
 the failed chase itself; a memoized outcome may stand in for the
 pass — choosing the lowest-first sufficient VALID
 candidate: listed at or after the consuming commit's cursor
-position, unsuppressed, count at least the demand, the demanded
-prefix placeable under the allocation bars binding THIS allocation
+position, unsuppressed, count at least the demand, the demand
+placeable in some servable SUBRANGE of the candidate under the
+allocation bars binding THIS allocation — a bar interior to a run
+splits it into servable subranges; validity requires only that
+some subrange fits the demand
 — judged by the same rule that will place the pages, so a
 placement exempt from a circuit's bar (REQ-maint-defrag's
 compaction exemption) is judged exempt here too; a candidate whose
-raw count suffices but whose servable prefix is clipped below the
+raw count suffices but none of whose servable subranges fits the
 demand would consume an entry and absorb nothing — and eligible
 under REQ-reclaim-interval exactly as any reuse. Lowest-first is
 the pool's own demand order, a heuristic rather than an invariant
@@ -458,8 +461,10 @@ loop stopping, a wedge or duration bound — dropping the bar with
 the same guarantee. At circuit completion a verified window's
 pages are listed as contiguous runs — servable to multi-page demand
 once eligible under REQ-reclaim-interval. A step's own placement preserves earlier
-packs: relocation destinations fill the smallest fitting free runs,
-never breaking a larger run while a smaller one serves, so
+packs: relocation destinations fill the smallest fitting servable
+subranges (an allocation bar interior to a free run splits it into
+several; the preservation binds those subranges exactly as it binds
+whole runs), never breaking a larger one while a smaller serves, so
 contiguity once created survives later steps and repeated steps over
 a quiescent database terminate at no-pack-worthy-window — completed
 packs are progress the cadence can trust. The preservation binds the

@@ -27,9 +27,12 @@ maintenance objective fix, defrag circuits over the packed-window
 ledger, bounded-chase demand with marker-recorded targeted reclaim, the
 typed-scan completion of every structural walk, the maintenance
 objective predicate with edge-armed acceleration and the oversized
-budget escalation)
-are live. What remains, in plan order: the profile re-rank, the
-final collection, the swap decision, plan close-out.
+budget escalation, the post-program profile re-rank, and the pool
+structure — the sorted coalescing free pool with the lazy serving
+invariant and the one servable-subrange walk every judge and placer
+shares)
+are live. What remains, in plan order: the final collection, the
+swap decision, plan close-out.
 
 ## Repo map
 

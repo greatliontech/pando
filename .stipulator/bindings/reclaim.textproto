@@ -138,7 +138,7 @@ bindings {
 
 bindings {
   requirement_id: "REQ-reclaim-targeted"
-  content_hash: "9ce9f6c441eca10f2c7066200942cbf9c1c5c8f8a306326b8d6bda5605a38074"
+  content_hash: "1487fc71a7e8dfc934a846cf5df7d7f05f3a337e78105c81de394c7c9d8a6db1"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/pager.TestTargetedTakeServesBlockedShadowedRun"
   role: BINDING_ROLE_TESTS
@@ -147,7 +147,7 @@ bindings {
 
 bindings {
   requirement_id: "REQ-reclaim-targeted"
-  content_hash: "9ce9f6c441eca10f2c7066200942cbf9c1c5c8f8a306326b8d6bda5605a38074"
+  content_hash: "1487fc71a7e8dfc934a846cf5df7d7f05f3a337e78105c81de394c7c9d8a6db1"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/pager.TestTargetedTakeRollbackRetracts"
   role: BINDING_ROLE_TESTS
@@ -156,7 +156,7 @@ bindings {
 
 bindings {
   requirement_id: "REQ-reclaim-targeted"
-  content_hash: "9ce9f6c441eca10f2c7066200942cbf9c1c5c8f8a306326b8d6bda5605a38074"
+  content_hash: "1487fc71a7e8dfc934a846cf5df7d7f05f3a337e78105c81de394c7c9d8a6db1"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/pager.TestTargetedSuppressionInBatch"
   role: BINDING_ROLE_TESTS
@@ -165,7 +165,7 @@ bindings {
 
 bindings {
   requirement_id: "REQ-reclaim-targeted"
-  content_hash: "9ce9f6c441eca10f2c7066200942cbf9c1c5c8f8a306326b8d6bda5605a38074"
+  content_hash: "1487fc71a7e8dfc934a846cf5df7d7f05f3a337e78105c81de394c7c9d8a6db1"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/pager.TestMissDrainsEligibleBacklog"
   role: BINDING_ROLE_TESTS
@@ -174,7 +174,7 @@ bindings {
 
 bindings {
   requirement_id: "REQ-reclaim-targeted"
-  content_hash: "9ce9f6c441eca10f2c7066200942cbf9c1c5c8f8a306326b8d6bda5605a38074"
+  content_hash: "1487fc71a7e8dfc934a846cf5df7d7f05f3a337e78105c81de394c7c9d8a6db1"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/pager.TestTargetedTakeRespectsCircuitBar"
   role: BINDING_ROLE_TESTS
@@ -183,7 +183,7 @@ bindings {
 
 bindings {
   requirement_id: "REQ-reclaim-targeted"
-  content_hash: "9ce9f6c441eca10f2c7066200942cbf9c1c5c8f8a306326b8d6bda5605a38074"
+  content_hash: "1487fc71a7e8dfc934a846cf5df7d7f05f3a337e78105c81de394c7c9d8a6db1"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/pager.TestReplacedHeadPrefixDropsMarkerKeys"
   role: BINDING_ROLE_TESTS
@@ -192,9 +192,27 @@ bindings {
 
 bindings {
   requirement_id: "REQ-reclaim-targeted"
-  content_hash: "9ce9f6c441eca10f2c7066200942cbf9c1c5c8f8a306326b8d6bda5605a38074"
+  content_hash: "1487fc71a7e8dfc934a846cf5df7d7f05f3a337e78105c81de394c7c9d8a6db1"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/pager.TestMarkerWireRoundTrip"
   role: BINDING_ROLE_TESTS
   shape_hash: "074d6e5cd9da3821f915bb53f4b70d210ab0ab0f9c161f7a2a2f8ad488967767"
+}
+
+bindings {
+  requirement_id: "REQ-reclaim-targeted"
+  content_hash: "1487fc71a7e8dfc934a846cf5df7d7f05f3a337e78105c81de394c7c9d8a6db1"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/pager.TestTargetedTakeAcceptsLaterSubrange"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "92bfe3225639c54b4c81e8147a8b4fc68153cfdb0b847191ee01f66dd0cdbf54"
+}
+
+bindings {
+  requirement_id: "REQ-reclaim-targeted"
+  content_hash: "1487fc71a7e8dfc934a846cf5df7d7f05f3a337e78105c81de394c7c9d8a6db1"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/pager.TestServableSubrangeAcrossBar"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "b8bffb7537341d557d7ea89965d4ba406976fdd8722674cd3b991cbd8c6fdbf6"
 }

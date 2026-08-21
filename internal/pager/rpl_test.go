@@ -871,7 +871,7 @@ func maintProbePager(t *testing.T) *Pager {
 
 // resetMaintProbe clears pool, log, and cursor between shapes.
 func resetMaintProbe(p *Pager) {
-	p.freePool = nil
+	p.poolReset()
 	p.rpl = nil
 	p.cursorSeg, p.cursorEnt = 0, 0
 	p.headSkip = 0
@@ -889,14 +889,14 @@ func TestMaintTailFree(t *testing.T) {
 	// A lone pooled tip page: churn frees one constantly; it can
 	// never clear the reserve and must not report a free tail.
 	resetMaintProbe(p)
-	p.freePool = []freeRun{{first: 99, n: 1}}
+	setPool(p, []freeRun{{first: 99, n: 1}})
 	if p.MaintTailFree() {
 		t.Fatal("lone pooled tip reported a free tail")
 	}
 
 	// The whole top reserve+1 pool-held: releasable.
 	resetMaintProbe(p)
-	p.freePool = []freeRun{{first: 91, n: 9}}
+	setPool(p, []freeRun{{first: 91, n: 9}})
 	if !p.MaintTailFree() {
 		t.Fatal("pool-held tail not reported free")
 	}
@@ -904,7 +904,7 @@ func TestMaintTailFree(t *testing.T) {
 	// Split between the pool and a floor-eligible listing: still
 	// releasable after a drain.
 	resetMaintProbe(p)
-	p.freePool = []freeRun{{first: 95, n: 5}}
+	setPool(p, []freeRun{{first: 95, n: 5}})
 	p.rpl = []rplSeg{{entries: []rplEntry{{seq: floor - 1, first: 91, count: 4}}}}
 	if !p.MaintTailFree() {
 		t.Fatal("pool+listing tail not reported free")
@@ -1375,5 +1375,19 @@ func TestWrittenBytesAccounting(t *testing.T) {
 				t.Fatal("windowed variant opened no windows")
 			}
 		})
+	}
+}
+
+// setPool installs a fabricated free pool the way production code
+// would: through the maintained invariant metadata (unsorted until
+// the next normalization, conservative max-run).
+func setPool(p *Pager, runs []freeRun) {
+	p.freePool = append(p.freePool[:0:0], runs...)
+	p.poolLo, p.poolSorted, p.poolDirtyN, p.poolDeadN = 0, false, 1, 0
+	p.poolMaxRun = 0
+	for _, r := range runs {
+		if r.n > p.poolMaxRun {
+			p.poolMaxRun = r.n
+		}
 	}
 }

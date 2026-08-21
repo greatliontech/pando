@@ -1,7 +1,9 @@
 package pager
 
 import (
+	"cmp"
 	"fmt"
+	"slices"
 	"sort"
 
 	"github.com/zeebo/xxh3"
@@ -390,7 +392,7 @@ func (p *Pager) pullOne() pullResult {
 			p.cursorEnt++
 			continue
 		}
-		p.freePool = append(p.freePool, freeRun{first: e.first, n: int(e.count)})
+		p.poolAdd(e.first, int(e.count))
 		p.cursorEnt++
 		return pulled
 	}
@@ -398,18 +400,40 @@ func (p *Pager) pullOne() pullResult {
 
 // poolHas reports whether the free pool holds a SERVABLE run of at
 // least n consecutive pages — judged by the same frontier clamp and
-// maintenance clip poolTake serves through. A raw-length answer let
-// the chase stop on a run the take then refused (a bar-clipped run,
-// a released straddler), sending the demand to the frontier with
-// eligible entries still listed and targeting disarmed. The clip
-// fast-path keeps the no-maintenance case a length compare.
+// servable-subrange walk poolTake serves through (a raw-length answer
+// let the chase stop on a run the take then refused). The max-run
+// fast path makes chase MISSES O(1) against the pool AS LAST
+// NORMALIZED: appends and merges grow the tracked maximum and serving
+// never shrinks it, but adjacency assembled by un-normalized appends
+// is invisible to it until the next merge — so a fast-path miss can
+// over-pull, bounded by poolNormEvery appends before the forced
+// normalization below surfaces the contiguity and stops the chase.
 func (p *Pager) poolHas(n int) bool {
-	for _, r := range p.freePool {
+	// Amortized normalization: every poolNormEvery appends the pool
+	// sorts and MERGES, so in-pool coalescing can assemble the run a
+	// chase is pulling toward and raise poolMaxRun to stop it.
+	if p.poolDirtyN >= poolNormEvery {
+		p.poolNorm()
+	}
+	if n > p.poolMaxRun {
+		// Conservative-high: appends and merges grow it, serving
+		// never shrinks it — a certain miss, O(1).
+		return false
+	}
+	// Exact servability needs no order: scan whatever shape the pool
+	// is in, judging each run by the same servable-subrange walk the
+	// take places through (a run may START inside an interior bar and
+	// still serve its unbarred tail — prefix-only clipping annihilated
+	// exactly the space merging manufactures across a bar's edge).
+	for _, r := range p.poolRuns() {
+		if r.n < n {
+			continue
+		}
 		hi := r.first + node.PageID(r.n)
 		if hi > p.highWater {
 			hi = p.highWater
 		}
-		if int(p.maintClip(r.first, hi)-r.first) >= n {
+		if _, fitLen := p.servableFit(r.first, hi, n, false); fitLen > 0 {
 			return true
 		}
 	}
@@ -467,8 +491,8 @@ func (p *Pager) MaintTailFree() bool {
 // maintPageReclaimable reports whether one page is pool-held or
 // listed floor-eligible in the newest few segments.
 func (p *Pager) maintPageReclaimable(tip node.PageID, getFloor func() uint64) bool {
-	for _, r := range p.freePool {
-		if tip >= r.first && tip < r.first+node.PageID(r.n) {
+	for _, r := range p.poolRuns() {
+		if r.n > 0 && tip >= r.first && tip < r.first+node.PageID(r.n) {
 			return true
 		}
 	}
@@ -527,11 +551,11 @@ func (p *Pager) MaintDrainLog() {
 // (REQ-reclaim-targeted). walkListed applies the suppression set, so
 // selection and validation are one act against the live chain: no
 // index, no staleness. Validity per candidate: unsuppressed (the
-// walk), big enough, demanded prefix placeable under the bars
-// binding THIS allocation — the same clip poolTake will place
-// through, so a caller whose placement is exempt from a circuit's
-// bar is exempt here too — and interval-eligible exactly as any
-// reuse. The take pools the entry WHOLE — the demanded prefix is
+// walk), big enough, the demand placeable in some servable subrange
+// under the bars binding THIS allocation — the same walk poolTake
+// places through, so a caller whose placement is exempt from a
+// circuit's bar is exempt here too — and interval-eligible exactly as
+// any reuse. The take pools the entry WHOLE — the demand is
 // served by the ordinary poolTake, the remainder re-lists at compose
 // as an established-safe free run, exactly REQ-reclaim-consume's
 // full accounting — and suppression is immediate for the batch: the
@@ -588,12 +612,17 @@ func (p *Pager) targetedTake(n int) bool {
 		if hi > p.highWater {
 			hi = p.highWater
 		}
-		if int(p.maintClip(c.ent.first, hi)-c.ent.first) < n {
+		// The shared servable-subrange walk, so the judge and the
+		// placer agree: a candidate whose fitting subrange sits past
+		// an interior bar must be accepted — judging only the first
+		// subrange refused targets poolTake would place, growing the
+		// frontier past an eligible listed entry.
+		if _, fitLen := p.servableFit(c.ent.first, hi, n, false); fitLen == 0 {
 			continue
 		}
 		best := c.ent
 		p.scanCands = append(p.scanCands[:i], p.scanCands[i+1:]...)
-		p.freePool = append(p.freePool, freeRun{first: best.first, n: int(best.count)})
+		p.poolAdd(best.first, int(best.count))
 		k := best.key()
 		p.consumedMk[k] = struct{}{}
 		p.pendingMk = append(p.pendingMk, k)
@@ -608,7 +637,7 @@ func (p *Pager) targetedTake(n int) bool {
 // (ordinary demand's order — REQ-maint-defrag forbids deferring
 // packs). Placeability is deliberately NOT baked in: bars are
 // caller-scoped and bar changes invalidate the cache, so each take
-// judges its own clip.
+// judges its own bars.
 func (p *Pager) buildScanCands() {
 	p.scanCands = p.scanCands[:0]
 	for si := p.cursorSeg; si < len(p.rpl); si++ {
@@ -658,9 +687,9 @@ func (p *Pager) rebuildSuppression() {
 // file's head, shortening compaction's path to a wholly free tail;
 // correctness of the release rests on the pool-coverage check alone.
 // (The FIFO rule of REQ-reclaim-consume orders log-entry consumption,
-// not pool-side placement.) With a maintenance bound set, only each
-// run's below-bound prefix is servable; the remainder stays pooled
-// (release candidate or re-retired remainder — never handed out).
+// not pool-side placement.) With bars set, only each run's servable
+// subranges are placeable; the barred remainder stays pooled (release
+// candidate or re-retired remainder — never handed out).
 func (p *Pager) poolTake(n int) (node.PageID, bool) {
 	// Ordinary demand serves lowest-first over EVERY run, packs
 	// included: absorption of a packed residual IS its consumption,
@@ -668,11 +697,33 @@ func (p *Pager) poolTake(n int) (node.PageID, bool) {
 	// absorption entirely (churn always supplies a preferred run).
 	// Nibbles are harmless — prefix consumption leaves the remainder
 	// contiguous and the ledger TRIMS rather than drops, so the
-	// window is never re-chosen for re-packing. Defrag placement
-	// (maintBestFit) picks the SMALLEST fitting run instead, with
-	// ledger runs barred outright by maintClip.
+	// window is never re-chosen for re-packing. Over the NORMALIZED
+	// pool (sorted, coalesced) lowest-first is the first servable
+	// run in address order — an early-exit scan whose front-biased
+	// consumption keeps the common repeat-take O(1). Defrag
+	// placement (maintBestFit) picks the SMALLEST fitting subrange
+	// instead (REQ-maint-defrag pins the preservation), with ledger
+	// runs excluded by the servable model — that path keeps the full
+	// scan.
+	//
+	// Serving needs SORTEDNESS, not the full canonical form: the
+	// serve paths below shrink runs in place (order-preserving), so
+	// renormalizing per take would re-run the O(pool) pass this
+	// structure exists to kill — normalize only when order was
+	// actually lost (an append since the last pass) or interior
+	// tombstones have accumulated to the skip-cost bound. Sorted
+	// implies merged: only appends break order, every pass merges,
+	// and in-place shrinks cannot create adjacency.
+	if !p.poolSorted || p.poolDeadN >= poolNormEvery {
+		p.poolNorm()
+	}
 	best, bestLen := -1, 0
-	for i, r := range p.freePool {
+	var bestStart node.PageID
+	for i := p.poolLo; i < len(p.freePool); i++ {
+		r := p.freePool[i]
+		if r.n < n {
+			continue // cheaper than the clip: servable never exceeds raw
+		}
 		hi := r.first + node.PageID(r.n)
 		// Belt for the frontier invariant: the pool must never serve
 		// an id at or above highWater (a released straddler would
@@ -681,44 +732,75 @@ func (p *Pager) poolTake(n int) (node.PageID, bool) {
 		if hi > p.highWater {
 			hi = p.highWater
 		}
-		hi = p.maintClip(r.first, hi)
-		if r.first >= hi || int(hi-r.first) < n {
+		// The shared servable-subrange walk (skipping later subranges
+		// made poolHas/maintWindow claim space the take refused,
+		// stalling the chase with eligible entries still listed): the
+		// ordinary path takes the first fitting subrange in address
+		// order; best-fit takes the smallest fitting one.
+		start, fitLen := p.servableFit(r.first, hi, n, p.maintBestFit)
+		if fitLen == 0 {
 			continue
 		}
-		if best < 0 {
-			best, bestLen = i, int(hi-r.first)
-			continue
+		if !p.maintBestFit {
+			// Sorted order: the first fitting subrange IS the lowest.
+			best, bestStart = i, start
+			break
 		}
-		if p.maintBestFit {
-			if l := int(hi - r.first); l < bestLen || (l == bestLen && r.first < p.freePool[best].first) {
-				best, bestLen = i, l
-			}
-		} else if r.first < p.freePool[best].first {
-			best, bestLen = i, int(hi-r.first)
+		if best < 0 || fitLen < bestLen {
+			best, bestLen, bestStart = i, fitLen, start
 		}
 	}
 	if best < 0 {
 		return 0, false
 	}
-	r := p.freePool[best]
-	id := r.first
+	id := bestStart
 	// Normal demand consuming pages inside a packed window TRIMS its
 	// ledger entry: the consumed range re-opens while the remainder
 	// run — still contiguous — stays ledgered; only full consumption
 	// re-opens the window to packing. (Defrag's own placement never
-	// reaches here for a ledger window — maintClip bars it while
-	// maintBestFit is set.) The inPacked guard keeps the common
-	// no-overlap take at a binary search, no rebuild — this is the
-	// hot allocation path the round-7 collapse lived on.
+	// reaches here for a ledger window — the servable model excludes
+	// packed ranges while maintBestFit is set.) The inPacked guard keeps the common
+	// no-overlap take at a binary search, no rebuild.
 	if !p.maintBestFit && p.inPacked(id, id+node.PageID(n)) {
 		p.strikePacked(id, id+node.PageID(n))
 	}
-	if r.n == n {
-		p.freePool[best] = p.freePool[len(p.freePool)-1]
-		p.freePool = p.freePool[:len(p.freePool)-1]
-	} else {
-		p.freePool[best].first += node.PageID(n)
-		p.freePool[best].n -= n
+	// Serve [id, id+n) out of the run, invariant-preservingly: every
+	// path but the rare three-way split edits the run in place, which
+	// keeps the pool sorted (the remainder stays inside the run's old
+	// bounds, and shrinking cannot create adjacency) — so the next
+	// take skips renormalization entirely.
+	r := p.freePool[best]
+	headLen := int(id - r.first)
+	tailLen := r.n - headLen - n
+	switch {
+	case headLen == 0 && tailLen > 0:
+		// Front-biased common case: the tail remainder replaces the
+		// run in place.
+		p.freePool[best] = freeRun{first: id + node.PageID(n), n: tailLen}
+	case headLen == 0:
+		// Full consumption: a tombstone. At the consumed head it
+		// compacts by advancing poolLo; interior it is counted so the
+		// tombstone-skip cost stays bounded (poolNormEvery) and the
+		// canonical-form consumers (doRelease's backwards tail walk
+		// reads a tombstone as a false gap) force the full pass.
+		p.freePool[best].n = 0
+		if best == p.poolLo {
+			for p.poolLo < len(p.freePool) && p.freePool[p.poolLo].n == 0 {
+				p.poolLo++
+			}
+		} else {
+			p.poolDeadN++
+		}
+	case tailLen == 0:
+		// Servable subrange ends the run (frontier clamp or run end):
+		// the barred head stays pooled, shrunk in place.
+		p.freePool[best].n = headLen
+	default:
+		// Three-way split (interior bar or best-fit mid-run): head
+		// shrinks in place; the tail re-pools and re-sorts at the
+		// next normalization.
+		p.freePool[best].n = headLen
+		p.poolAdd(id+node.PageID(n), tailLen)
 	}
 	return id, true
 }
@@ -726,7 +808,137 @@ func (p *Pager) poolTake(n int) (node.PageID, bool) {
 // poolReturn gives a run back to the pool (savepoint rollback of a
 // reused allocation).
 func (p *Pager) poolReturn(first node.PageID, n int) {
+	p.poolAdd(first, n)
+}
+
+// poolNormEvery bounds how many appends the pool may accumulate
+// before a potential-hit probe forces normalization: chases pull
+// adjacency one entry at a time, and only a normalization's merge
+// can raise poolMaxRun to stop them — every K appends the sort+merge
+// runs, amortizing to O(log) per pulled entry.
+const poolNormEvery = 64
+
+// poolAdd appends a run to the batch free pool, deferring order and
+// coalescing to the next normalization. poolMaxRun grows here (and
+// at merges) and never shrinks on serve: conservative-high, so the
+// poolHas fast path can only under-skip, never miss a servable run.
+func (p *Pager) poolAdd(first node.PageID, n int) {
 	p.freePool = append(p.freePool, freeRun{first: first, n: n})
+	p.poolSorted = false
+	p.poolDirtyN++
+	if n > p.poolMaxRun {
+		p.poolMaxRun = n
+	}
+}
+
+// poolNorm establishes the pool's canonical form — the full invariant
+// the canonical-form consumers (savepoint capture, doRelease's
+// backwards tail walk, region drains) rely on; the serving scans need
+// only its sortedness:
+// runs sorted by first, adjacent runs MERGED (in-pool coalescing —
+// contiguity becomes servable the moment it is pooled, not at
+// re-list), zero-length tombstones dropped, the consumed head
+// compacted away, and poolMaxRun exact. Pooled runs all cleared the
+// interval gate at pull time, so merging eligible neighbours frees
+// nothing new; identity and count are preserved run for run.
+func (p *Pager) poolNorm() {
+	if p.poolSorted && p.poolLo == 0 && p.poolDeadN == 0 {
+		return
+	}
+	live := p.freePool[:0]
+	for _, r := range p.freePool[p.poolLo:] {
+		if r.n > 0 {
+			live = append(live, r)
+		}
+	}
+	p.freePool = live
+	p.poolLo = 0
+	if !p.poolSorted {
+		slices.SortFunc(p.freePool, func(a, b freeRun) int { return cmp.Compare(a.first, b.first) })
+	}
+	merged := p.freePool[:0]
+	maxRun := 0
+	for _, r := range p.freePool {
+		if k := len(merged) - 1; k >= 0 && merged[k].first+node.PageID(merged[k].n) == r.first {
+			merged[k].n += r.n
+			if merged[k].n > maxRun {
+				maxRun = merged[k].n
+			}
+			continue
+		}
+		merged = append(merged, r)
+		if r.n > maxRun {
+			maxRun = r.n
+		}
+	}
+	p.freePool = merged
+	p.poolMaxRun = maxRun
+	p.poolDirtyN = 0
+	p.poolDeadN = 0
+	p.poolSorted = true
+}
+
+// poolRuns is the live pool for walkers: at or past the consumed
+// head, zero-length tombstones skipped by the callers.
+func (p *Pager) poolRuns() []freeRun { return p.freePool[p.poolLo:] }
+
+// poolExcise removes every pool-held page inside [lo, hi), splitting
+// straddling runs — the parts outside stay pooled; removed, if
+// non-nil, receives each removed subrange. The ONE range-cut over the
+// pool (frontier release, region drain): the rebuild walks from the
+// consumed head (equivalent to walking from 0 — everything below
+// poolLo is zero-length by construction), drops tombstones, and
+// resets poolLo and poolDeadN — the reset pair is exact only because
+// the zero-length guard drops every tombstone, and it forecloses the
+// live-run-below-a-stale-consumed-head conservation leak a
+// hand-rolled rebuild once had. Order is
+// preserved run for run and removal cannot create adjacency, so
+// sortedness — and with it sorted⇒merged — survives; poolMaxRun stays
+// conservative-high.
+func (p *Pager) poolExcise(lo, hi node.PageID, removed func(first node.PageID, n int)) {
+	// A fresh slice, not an in-place filter: a run straddling BOTH
+	// ends splits into two kept parts — one input, two outputs — and
+	// an in-place filter would overwrite the next unread element
+	// (dropping a run leaks its pages; keeping one twice aliases them
+	// to two future allocations).
+	kept := make([]freeRun, 0, len(p.freePool)-p.poolLo+1)
+	for _, r := range p.freePool[p.poolLo:] {
+		if r.n == 0 {
+			continue
+		}
+		rHi := r.first + node.PageID(r.n)
+		if rHi <= lo || r.first >= hi {
+			kept = append(kept, r)
+			continue
+		}
+		if r.first < lo {
+			kept = append(kept, freeRun{first: r.first, n: int(lo - r.first)})
+		}
+		if removed != nil {
+			s := max(r.first, lo)
+			removed(s, int(min(rHi, hi)-s))
+		}
+		if rHi > hi {
+			kept = append(kept, freeRun{first: hi, n: int(rHi - hi)})
+		}
+	}
+	p.freePool = kept
+	p.poolLo, p.poolDeadN = 0, 0
+}
+
+// poolNormed normalizes and returns the whole pool — the savepoint
+// capture, so a restore re-establishes the invariant by copy.
+func (p *Pager) poolNormed() []freeRun {
+	p.poolNorm()
+	return p.freePool
+}
+
+// poolReset empties the pool and its invariant metadata — batch
+// adoption, abort, and test resets share it (hand-spelled variants
+// of this once diverged).
+func (p *Pager) poolReset() {
+	p.freePool = nil
+	p.poolLo, p.poolSorted, p.poolDirtyN, p.poolDeadN, p.poolMaxRun = 0, true, 0, 0, 0
 }
 
 // freeRun is a batch-local run of reusable pages pulled from the RPL.
@@ -825,7 +1037,7 @@ func (p *Pager) composeRPL(seq uint64) rplUpdate {
 	for {
 		consumedNow := min(p.cursorSeg, len(p.rpl))
 		poolNow := 0
-		for _, r := range p.freePool {
+		for _, r := range p.poolRuns() {
 			poolNow += r.n
 		}
 		upper := len(p.retired) + consumedNow + poolNow + carryMax + len(p.blocked) + len(p.pendingMk) + 1
@@ -862,7 +1074,7 @@ func (p *Pager) composeRPL(seq uint64) rplUpdate {
 		retire = append(retire, p.rpl[i].id)
 	}
 	poolPages := 0
-	for _, r := range p.freePool {
+	for _, r := range p.poolRuns() {
 		poolPages += r.n
 	}
 	if len(retire) == 0 && poolPages == 0 && len(p.blocked) == 0 && len(p.pendingMk) == 0 {
@@ -887,7 +1099,7 @@ func (p *Pager) composeRPL(seq uint64) rplUpdate {
 	// pages — alloc == seq, the empty interval, since their reuse
 	// safety was established when they were consumed.
 	var freeIDs []node.PageID
-	for _, r := range p.freePool {
+	for _, r := range p.poolRuns() {
 		for i := 0; i < r.n; i++ {
 			freeIDs = append(freeIDs, r.first+node.PageID(i))
 		}
@@ -1032,7 +1244,7 @@ func (p *Pager) composeRPL(seq uint64) rplUpdate {
 func (p *Pager) adoptRPL(u rplUpdate) {
 	p.rpl = u.chain
 	p.headSkip = int(u.headSkip)
-	p.freePool = nil
+	p.poolReset()
 	for _, k := range u.dropMk {
 		delete(p.consumedMk, k)
 	}

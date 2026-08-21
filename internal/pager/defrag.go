@@ -60,8 +60,10 @@ func (p *Pager) defragScan(window int) (map[node.PageID]int, int) {
 			counts[id/w] += 1
 		}
 	}
-	for _, r := range p.freePool {
-		add(r.first, r.n)
+	for _, r := range p.poolRuns() {
+		if r.n > 0 {
+			add(r.first, r.n)
+		}
 	}
 	if !p.gateValid {
 		p.gateAnchor, p.gatePins = p.reclaimGate()
@@ -170,30 +172,17 @@ func (p *Pager) defragTargets(window, m int) ([]Window, map[node.PageID]int) {
 // batch (REQ-maint-defrag's unified re-entry) — removal here is what
 // keeps each page listed exactly once (REQ-reclaim-conservation).
 func (p *Pager) PoolDrainRegion(lo, hi node.PageID) []node.PageID {
+	// No normalization needed: the excise conserves per run in any
+	// pool shape (stale-head-safe, tombstone-dropping), and the
+	// drained ids' durable listing is canonicalized downstream —
+	// re-retirement routes through coalesce, which sorts and
+	// maximally coalesces regardless of pool order.
 	var ids []node.PageID
-	// A fresh slice, not an in-place filter: a run straddling BOTH
-	// ends splits into two kept parts — one input, two outputs — and
-	// an in-place filter would overwrite the next unread element
-	// (dropping a run leaks its pages; keeping one twice aliases
-	// them to two future allocations).
-	kept := make([]freeRun, 0, len(p.freePool)+1)
-	for _, r := range p.freePool {
-		rHi := r.first + node.PageID(r.n)
-		if rHi <= lo || r.first >= hi {
-			kept = append(kept, r)
-			continue
-		}
-		if r.first < lo {
-			kept = append(kept, freeRun{first: r.first, n: int(lo - r.first)})
-		}
-		for id := max(r.first, lo); id < min(rHi, hi); id++ {
+	p.poolExcise(lo, hi, func(first node.PageID, n int) {
+		for id := first; id < first+node.PageID(n); id++ {
 			ids = append(ids, id)
 		}
-		if rHi > hi {
-			kept = append(kept, freeRun{first: hi, n: int(rHi - hi)})
-		}
-	}
-	p.freePool = kept
+	})
 	return ids
 }
 
