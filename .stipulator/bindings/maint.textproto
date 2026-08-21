@@ -3,7 +3,7 @@
 
 bindings {
   requirement_id: "REQ-maint-sweep"
-  content_hash: "da54e380330efea05132b6352339c3b730ec8c5bef51f8ab2ea76986e973c30b"
+  content_hash: "d8f20f8226116bee4520229ca3ffc45213b9cdb26ab32a804ba89cce71a6af27"
   backend: "go"
   symbol: "github.com/greatliontech/pando.DB.SweepLeaked"
   role: BINDING_ROLE_IMPLEMENTS
@@ -12,7 +12,7 @@ bindings {
 
 bindings {
   requirement_id: "REQ-maint-sweep"
-  content_hash: "da54e380330efea05132b6352339c3b730ec8c5bef51f8ab2ea76986e973c30b"
+  content_hash: "d8f20f8226116bee4520229ca3ffc45213b9cdb26ab32a804ba89cce71a6af27"
   backend: "go"
   symbol: "github.com/greatliontech/pando.TestSweepHealthyFindsNothing"
   role: BINDING_ROLE_TESTS
@@ -21,7 +21,7 @@ bindings {
 
 bindings {
   requirement_id: "REQ-maint-sweep"
-  content_hash: "da54e380330efea05132b6352339c3b730ec8c5bef51f8ab2ea76986e973c30b"
+  content_hash: "d8f20f8226116bee4520229ca3ffc45213b9cdb26ab32a804ba89cce71a6af27"
   backend: "go"
   symbol: "github.com/greatliontech/pando.TestSweepReclaimsLeak"
   role: BINDING_ROLE_TESTS

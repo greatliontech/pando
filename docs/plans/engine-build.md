@@ -68,9 +68,9 @@ Derived from docs/specs/overview.md and docs/specs/file-format.md.
 - [x] 16c. Defragmenting maintenance step (REQ-maint-defrag): spec
       the run-packing relocation (interval-rule-safe), implement
       under the maintenance budget. The convergence-to-trend target
-      was falsified at scale — absorption is blocked by the
-      allocator's pull-until-fit queue resets, not by packing — and
-      routes to docs/issues/reclaim-size-index.md; what landed:
+      was falsified at scale — absorption is blocked at the
+      allocator, not by packing — and routed to chunk 16f (landed:
+      marker-recorded targeted reclaim); what landed here:
       packs at zero steady-state cost (pin=0 parity), pin=1m
       throughput +36%, and the diagnosis.
 - [x] 16e. Fresh composed-engine profile/attribution pass on the
@@ -85,11 +85,11 @@ Derived from docs/specs/overview.md and docs/specs/file-format.md.
       — one traversal amortized across many packs; circuit
       completion semantics specced (verification per window, bar for
       the circuit's duration, abandonment).
-- [ ] 16f. Reclaim size-index (folds reclaim-size-index.md): spec
-      the size-aware path to large reclaimed runs (replaces
-      pull-until-fit's whole-backlog chase), implement; target: the
-      pin residual absorbs, the per-miss queue reset goes, steady
-      frontier bleed shrinks.
+- [x] 16f. Targeted reclaim (folded reclaim-size-index.md): spec and
+      implement the marker-recorded targeted consumption of runs the
+      FIFO chase cannot reach (the blocked-budget shadow), keeping
+      the unbounded chase as the no-pin coalescer; target: the pin
+      residual absorbs during and after the pin at no pin=0 cost.
 - [ ] 16h. Typed-scan completion (folds typed-scan-completion.md):
       the header-only kid walk (Branch per-separator accessor) and
       Reach's conversion — CPU-only, no amp effect, so it cannot
@@ -100,7 +100,8 @@ Derived from docs/specs/overview.md and docs/specs/file-format.md.
       cadence over the maintenance objectives — auto-cadence with
       acceleration against observed stranded lumps, the defaults
       gap, and oversized-run budget escalation. After 16f: its
-      attainability signals include the size-index's state.
+      attainability signals include the targeted-reclaim surface
+      (blocked-backlog depth, candidate availability).
 - [ ] 16j. Post-program profile re-rank: one instrumented pass on
       the settled engine; index amp (~95x local) proceeds here iff
       still ranked — decided by the profile, not deferred by filing.

@@ -79,8 +79,7 @@ func (p *Pager) AllocWindowRun(n int) (node.PageID, []byte, bool) {
 	if (int64(n)*int64(p.pageSize))%wv.OSPageSize() != 0 {
 		return 0, nil, false
 	}
-	p.pullFree(n)
-	if id, ok := p.poolTake(n); ok {
+	if id, ok := p.reclaimServe(n); ok {
 		buf, err := p.openWindow(id, n)
 		if err != nil {
 			p.poolReturn(id, n)

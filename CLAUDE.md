@@ -19,10 +19,15 @@ persisted in the registry record), the maintenance loop (leak
 sweep, scrub, incremental compaction with frontier release), and the
 snapshot surface (striped pin counters, the public long-lived
 Snapshot with drain-gated close, open-snapshot stats), the
-composed-engine pass, and the Pebble comparison measurements
+composed-engine pass, the Pebble comparison measurements
 (per-arm production fidelity, per-tree write attribution, the
-results corpus + JOINT.md) are live. What remains, in plan order:
-pin-aware reclamation, the swap decision, plan close-out.
+results corpus + JOINT.md), and the reclamation optimization
+program (pin-aware interval reuse with alloc tracking, the
+maintenance objective fix, defrag circuits over the packed-window
+ledger, bounded-chase demand with marker-recorded targeted reclaim)
+are live. What remains, in plan order: typed-scan completion, the
+maintenance objective predicate, the profile re-rank, the final
+collection, the swap decision, plan close-out.
 
 ## Repo map
 

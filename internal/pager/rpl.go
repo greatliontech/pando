@@ -14,11 +14,14 @@ import (
 // segments are immutable; the open tail is extended by copy-on-write
 // replacement, so a torn tail write can only damage the segment the
 // failed commit introduced, never the chain the fallback slot
-// references. Consumption is strictly FIFO from (RPLHead, RPLHeadSkip),
-// and every entry pulled by a batch is fully accounted at its commit:
-// pages the batch did not reallocate are re-retired under the
-// committing seq — which is what keeps the durable cursor two meta
-// fields, with no consumed-set to persist.
+// references. Consumption is FIFO from (RPLHead, RPLHeadSkip) save
+// one exception — marker-recorded targeted takes
+// (REQ-reclaim-targeted) — and every entry pulled by a batch is fully
+// accounted at its commit: pages the batch did not reallocate are
+// re-retired under the committing seq. The durable cursor stays two
+// meta fields; the only consumed-state outside it rides the chain
+// itself as CONSUMED markers, entries that name a targeted take's
+// victim and list no pages of their own.
 
 // PageRPLSegment is the retired-page-log segment page type byte, from
 // the file-format type namespace.
@@ -38,11 +41,72 @@ const (
 // alloc == seq encodes the EMPTY interval: free pages re-listed by a
 // consuming commit were already established safe, so they re-enter
 // immediately eligible.
+//
+// count bit 31 is the CONSUMED-marker discriminator
+// (REQ-reclaim-targeted): set, the entry is a marker recording a
+// targeted take — seq is the CONSUMING commit's (chain order holds),
+// first and the masked count name the target's run, and the alloc
+// field carries the target's RETIRE seq, completing the identifying
+// triple. A marker lists no pages; a marker-named entry is consumed.
+// No ordinary entry can carry the bit: counts are built by coalesce
+// over batch-held page ids (memory-bounded far below 2^31 — 8TB of
+// pages at 4K) or come from decode, which validates the marker form.
 type rplEntry struct {
 	seq   uint64
 	first node.PageID
 	count uint32
 	alloc uint64
+}
+
+// rplMarkerBit discriminates CONSUMED markers in the count field. A
+// real run of 2^31 pages is 8TB at 4K pages; the bit is reserved zero
+// in ordinary entries (REQ-reclaim-log).
+const rplMarkerBit uint32 = 1 << 31
+
+// isMarker reports the CONSUMED-marker discriminator.
+func (e rplEntry) isMarker() bool { return e.count&rplMarkerBit != 0 }
+
+// runCount is the entry's page count with the discriminator masked
+// off — for a marker, the TARGET's count.
+func (e rplEntry) runCount() uint32 { return e.count &^ rplMarkerBit }
+
+// markerKey is a consumed target's identity: the full (retire seq,
+// first, count) triple, precisely so a rebirth of the same run at a
+// later seq cannot collide (REQ-reclaim-targeted).
+type markerKey struct {
+	seq   uint64
+	first node.PageID
+	count uint32
+}
+
+// key derives the suppression-set key. For a marker it names the
+// TARGET (seq rides the alloc field); for an ordinary entry, itself.
+func (e rplEntry) key() markerKey {
+	if e.isMarker() {
+		return markerKey{seq: e.alloc, first: e.first, count: e.runCount()}
+	}
+	return markerKey{seq: e.seq, first: e.first, count: e.count}
+}
+
+// consumedEntry is the marker-aware consumption test, in one place
+// (REQ-reclaim-targeted): a marker lists no pages, and a marker-named
+// entry — the batch's pending takes included — is consumed. No listed
+// walk or consumption path treats either as listed. The isMarker arm
+// is the spec's direct statement; it is also entailed by the set (a
+// chain marker's key IS its target's key, and rebuild/drop keep key
+// and marker together), so both arms answer identically for markers.
+func (p *Pager) consumedEntry(e rplEntry) bool {
+	if e.isMarker() {
+		return true
+	}
+	// The empty-set fast path keeps the no-take steady state free of
+	// per-entry map hashing — sumListed and the pull path walk every
+	// listed entry per publish.
+	if len(p.consumedMk) == 0 {
+		return false
+	}
+	_, ok := p.consumedMk[e.key()]
+	return ok
 }
 
 // rplSeg is one decoded chain segment. entries always holds the full
@@ -93,7 +157,16 @@ func (p *Pager) decodeRPLSeg(id node.PageID, b []byte) (rplSeg, error) {
 			count: le.Uint32(b[off+16:]),
 			alloc: le.Uint64(b[off+20:]),
 		}
-		if e.count == 0 || e.seq < lastSeq || e.alloc > e.seq {
+		// Marker entries carry the target's retire seq in the alloc
+		// field; a real take's target is durably listed by an EARLIER
+		// commit, so target seq >= own seq is malformed. Ordinary
+		// entries keep alloc <= seq (alloc == seq is the meaningful
+		// empty interval, never rejected).
+		if e.isMarker() {
+			if e.runCount() == 0 || e.seq < lastSeq || e.alloc >= e.seq {
+				return rplSeg{}, fmt.Errorf("pager: rpl segment %d marker %d malformed", id, i)
+			}
+		} else if e.count == 0 || e.seq < lastSeq || e.alloc > e.seq {
 			return rplSeg{}, fmt.Errorf("pager: rpl segment %d entry %d malformed", id, i)
 		}
 		lastSeq = e.seq
@@ -133,6 +206,7 @@ func (p *Pager) loadRPL() {
 	p.quarantined.Store(0)
 	tail := node.PageID(p.meta.RPLTail)
 	if tail == 0 {
+		p.rebuildSuppression()
 		return
 	}
 	head := node.PageID(p.meta.RPLHead)
@@ -194,6 +268,7 @@ func (p *Pager) loadRPL() {
 		}
 	}
 	p.resetCursor()
+	p.rebuildSuppression()
 }
 
 // Quarantined reports RPL chain truncations this open (corrupt or
@@ -232,30 +307,58 @@ func pinBlocked(e rplEntry, pins []uint64) bool {
 // the cursor for later batches (FIFO preserved).
 const rplBlockedBudget = 512
 
+// pullResult is one pullOne outcome. The distinction pullEnd vs
+// pullBudget is load-bearing (REQ-reclaim-targeted): a budget stop
+// leaves reachable listed entries unexamined — targeting's whole
+// domain — while the anchor stop and eligibility exhaustion leave
+// nothing valid beyond (non-decreasing chain order puts every entry
+// past an anchor stop above the anchor too).
+type pullResult int
+
+const (
+	pulled     pullResult = iota
+	pullEnd               // chain exhausted or anchor stop: nothing valid remains
+	pullBudget            // blocked budget spent: reachable entries remain beyond
+)
+
 // pullFree pulls eligible entries from the chain cursor into the batch
-// free pool until it holds a run of at least n pages or eligibility
-// runs out. The anchor is the monotone stop: entries retired above it
-// are never considered (identical to the no-pin floor rule, so the
-// common case costs exactly what it always did). Under live pins each
-// considered entry additionally passes the interval rule; a
-// pin-blocked entry is moved to the blocked list — re-listed at the
-// consuming commit with its alloc seq preserved — and the cursor
-// advances, budget-bounded (REQ-reclaim-consume).
-func (p *Pager) pullFree(n int) {
+// free pool until it holds a run of at least n pages or the pull stops;
+// it reports whether the stop was the blocked-entry budget — the one
+// stop that arms a targeted take (REQ-reclaim-targeted). The chase is
+// deliberately UNBOUNDED in entries: at no-pin steady state its drain
+// is also the free-space coalescer (pulled singles re-list sorted and
+// adjacency merges) and the backlog's governor — a pull-count bound
+// displaced both, and its replacement machinery dominated the no-pin
+// per-batch profile (the measurement rides the landing commit). The anchor is the
+// monotone stop: entries retired above it are never considered
+// (identical to the no-pin floor rule, so the common case costs
+// exactly what it always did). Under live pins each considered entry
+// additionally passes the interval rule; a pin-blocked entry is moved
+// to the blocked list — re-listed at the consuming commit with its
+// alloc seq preserved — and the cursor advances, budget-bounded
+// (REQ-reclaim-consume).
+func (p *Pager) pullFree(n int) bool {
 	for !p.poolHas(n) {
-		if !p.pullOne() {
-			return
+		switch p.pullOne() {
+		case pulled:
+		case pullBudget:
+			return true
+		default:
+			return false
 		}
 	}
+	return false
 }
 
-// pullOne pulls the next eligible entry into the pool; false when
-// eligibility, the budget, or the log runs out.
-func (p *Pager) pullOne() bool {
+// pullOne pulls the next eligible entry into the pool; pullEnd when
+// eligibility or the log runs out, pullBudget when the blocked budget
+// stops it with reachable entries still listed beyond.
+func (p *Pager) pullOne() pullResult {
+
 	for {
 		si, ei := p.cursorSeg, p.cursorEnt
 		if si >= len(p.rpl) {
-			return false
+			return pullEnd
 		}
 		if ei >= len(p.rpl[si].entries) {
 			p.cursorSeg, p.cursorEnt = si+1, 0
@@ -268,11 +371,19 @@ func (p *Pager) pullOne() bool {
 		}
 		anchor, pins := p.gateAnchor, p.gatePins
 		if e.seq > anchor {
-			return false
+			return pullEnd
+		}
+		// The marker test precedes the interval test
+		// (REQ-reclaim-targeted): a marker lists no pages and a
+		// marker-named entry is already consumed — the cursor advances
+		// past both, pooling nothing and charging no blocked budget.
+		if p.consumedEntry(e) {
+			p.cursorEnt++
+			continue
 		}
 		if pinBlocked(e, pins) {
 			if p.blockedUsed >= rplBlockedBudget {
-				return false
+				return pullBudget
 			}
 			p.blockedUsed++
 			p.blocked = append(p.blocked, e)
@@ -281,15 +392,24 @@ func (p *Pager) pullOne() bool {
 		}
 		p.freePool = append(p.freePool, freeRun{first: e.first, n: int(e.count)})
 		p.cursorEnt++
-		return true
+		return pulled
 	}
 }
 
-// poolHas reports whether the free pool holds a run of at least n
-// consecutive pages.
+// poolHas reports whether the free pool holds a SERVABLE run of at
+// least n consecutive pages — judged by the same frontier clamp and
+// maintenance clip poolTake serves through. A raw-length answer let
+// the chase stop on a run the take then refused (a bar-clipped run,
+// a released straddler), sending the demand to the frontier with
+// eligible entries still listed and targeting disarmed. The clip
+// fast-path keeps the no-maintenance case a length compare.
 func (p *Pager) poolHas(n int) bool {
 	for _, r := range p.freePool {
-		if r.n >= n {
+		hi := r.first + node.PageID(r.n)
+		if hi > p.highWater {
+			hi = p.highWater
+		}
+		if int(p.maintClip(r.first, hi)-r.first) >= n {
 			return true
 		}
 	}
@@ -372,6 +492,15 @@ func (p *Pager) maintPageReclaimable(tip node.PageID, getFloor func() uint64) bo
 		}
 		for ei := len(ents) - 1; ei >= lo; ei-- {
 			e := ents[ei]
+			// A consumed entry's prefix may be reallocated, so
+			// reporting it reclaimable would green-light a release over
+			// live pages (REQ-reclaim-targeted). Skipping it is exact,
+			// not conservative: conservation lists a page at most once
+			// among unconsumed entries, so any surviving containing
+			// entry is THE listing.
+			if p.consumedEntry(e) {
+				continue
+			}
 			if tip < e.first || tip >= e.first+node.PageID(e.count) {
 				continue
 			}
@@ -387,7 +516,139 @@ func (p *Pager) maintPageReclaimable(tip node.PageID, getFloor func() uint64) bo
 // as the commit's re-retired remainder (the FIFO cycling the release
 // design leans on).
 func (p *Pager) MaintDrainLog() {
-	for p.pullOne() {
+	for p.pullOne() == pulled {
+	}
+}
+
+// targetedTake serves a multi-page contiguity miss whose chase ended
+// at the blocked-entry budget by consuming one listed entry of at
+// least n pages from the region the chase could not reach — one pass
+// over [cursor, end), the lowest-first sufficient valid candidate
+// (REQ-reclaim-targeted). walkListed applies the suppression set, so
+// selection and validation are one act against the live chain: no
+// index, no staleness. Validity per candidate: unsuppressed (the
+// walk), big enough, demanded prefix placeable under the bars
+// binding THIS allocation — the same clip poolTake will place
+// through, so a caller whose placement is exempt from a circuit's
+// bar is exempt here too — and interval-eligible exactly as any
+// reuse. The take pools the entry WHOLE — the demanded prefix is
+// served by the ordinary poolTake, the remainder re-lists at compose
+// as an established-safe free run, exactly REQ-reclaim-consume's
+// full accounting — and suppression is immediate for the batch: the
+// pending key joins the set every listed-page walk consults, and
+// composeRPL persists it as a durable CONSUMED marker among the
+// commit's own entries. Lowest-first is ordinary demand's order; an
+// order deferring packs behind other sufficient candidates would
+// starve their absorption (REQ-maint-defrag).
+// scanCand is one cached targeted candidate: a chain position — the
+// chain is immutable within a batch, only the cursor moves — plus the
+// entry. Every take re-judges validity against live batch state; the
+// cache only spares the walk.
+type scanCand struct {
+	si, ei int
+	ent    rplEntry
+}
+
+func (p *Pager) targetedTake(n int) bool {
+	if n <= 1 {
+		return false
+	}
+	if !p.gateValid {
+		p.gateAnchor, p.gatePins = p.reclaimGate()
+		p.gateValid = true
+	}
+	// The memoized pass stands in for the walk: one region scan per
+	// batch collects every candidate, and each miss consumes from the
+	// cache — the domain only shrinks within a batch (suppression,
+	// cursor advance), so a cached pass stays complete until an event
+	// that can grow it invalidates the cache (publish, abort,
+	// rollback, a bar change).
+	if !p.scanValid {
+		p.buildScanCands()
+	}
+	for i, c := range p.scanCands {
+		if int(c.ent.count) < n {
+			continue
+		}
+		// Passed by the cursor since caching means pooled or blocked
+		// — no longer listed at or after the cursor. Within an armed
+		// batch the frozen blocked wall keeps eligible candidates out
+		// of the cursor's reach, so this is defense in depth, not the
+		// primary guard.
+		if c.si < p.cursorSeg || (c.si == p.cursorSeg && c.ei < p.cursorEnt) {
+			continue
+		}
+		if p.consumedEntry(c.ent) {
+			continue
+		}
+		if c.ent.seq > p.gateAnchor || pinBlocked(c.ent, p.gatePins) {
+			continue
+		}
+		hi := c.ent.first + node.PageID(c.ent.count)
+		if hi > p.highWater {
+			hi = p.highWater
+		}
+		if int(p.maintClip(c.ent.first, hi)-c.ent.first) < n {
+			continue
+		}
+		best := c.ent
+		p.scanCands = append(p.scanCands[:i], p.scanCands[i+1:]...)
+		p.freePool = append(p.freePool, freeRun{first: best.first, n: int(best.count)})
+		k := best.key()
+		p.consumedMk[k] = struct{}{}
+		p.pendingMk = append(p.pendingMk, k)
+		return true
+	}
+	return false
+}
+
+// buildScanCands is the at-most-one pass per miss the contract
+// allows, amortized to one per batch: every unsuppressed, eligible
+// multi-page entry at or after the cursor, sorted lowest-first
+// (ordinary demand's order — REQ-maint-defrag forbids deferring
+// packs). Placeability is deliberately NOT baked in: bars are
+// caller-scoped and bar changes invalidate the cache, so each take
+// judges its own clip.
+func (p *Pager) buildScanCands() {
+	p.scanCands = p.scanCands[:0]
+	for si := p.cursorSeg; si < len(p.rpl); si++ {
+		start := 0
+		if si == p.cursorSeg {
+			start = p.cursorEnt
+		}
+		for ei := start; ei < len(p.rpl[si].entries); ei++ {
+			e := p.rpl[si].entries[ei]
+			if e.isMarker() || e.count < 2 {
+				continue
+			}
+			if p.consumedEntry(e) {
+				continue
+			}
+			if e.seq > p.gateAnchor || pinBlocked(e, p.gatePins) {
+				continue
+			}
+			p.scanCands = append(p.scanCands, scanCand{si: si, ei: ei, ent: e})
+		}
+	}
+	sort.Slice(p.scanCands, func(i, j int) bool { return p.scanCands[i].ent.first < p.scanCands[j].ent.first })
+	p.scanValid = true
+}
+
+// rebuildSuppression derives the marker suppression set from the
+// chain — at open, after every quarantine truncation. Recovery walks
+// tail-to-head, so markers are met before their targets and one pass
+// over the finished chain builds the exact set; a dangling marker
+// (its target quarantined away) is inert.
+func (p *Pager) rebuildSuppression() {
+	p.consumedMk = map[markerKey]struct{}{}
+	p.pendingMk = nil
+	p.scanValid = false
+	for _, seg := range p.rpl {
+		for _, e := range seg.entries {
+			if e.isMarker() {
+				p.consumedMk[e.key()] = struct{}{}
+			}
+		}
 	}
 }
 
@@ -475,11 +736,15 @@ type freeRun struct {
 }
 
 // rplUpdate is the composed retired-page-log state a commit publishes:
-// the meta fields and the in-memory chain to adopt on success.
+// the meta fields, the in-memory chain to adopt on success, and the
+// marker keys whose segments the commit consumed — their suppression
+// entries leave the set at adoption, never during compose (a failed
+// commit recomposes or aborts against unchanged state).
 type rplUpdate struct {
 	head, tail uint64
 	headSkip   uint32
 	chain      []rplSeg
+	dropMk     []markerKey
 }
 
 // evalAllocTracking flips the alloc-seq recording for the NEXT batch
@@ -548,18 +813,29 @@ func (p *Pager) composeRPL(seq uint64) rplUpdate {
 		for _, r := range p.freePool {
 			poolNow += r.n
 		}
-		upper := len(p.retired) + consumedNow + poolNow + carryMax + len(p.blocked) + 1
+		upper := len(p.retired) + consumedNow + poolNow + carryMax + len(p.blocked) + len(p.pendingMk) + 1
 		segsUpper = (upper + p.rplCap() - 1) / p.rplCap()
 		if poolNow >= segsUpper {
 			break
 		}
-		if !p.pullOne() {
-			break // eligibility exhausted
+		if p.pullOne() != pulled {
+			break // eligibility, or the blocked budget, exhausted
 		}
 	}
 	// Freeze the overlay: consumed segments (everything before the
-	// cursor's segment) free their pages this commit.
+	// cursor's segment) free their pages this commit. Their markers
+	// die with them — the drop-at-cursor is sound because chain order
+	// puts every marker after its target, so the cursor has always
+	// passed the target first (REQ-reclaim-targeted).
 	consumed := min(p.cursorSeg, len(p.rpl))
+	var dropMk []markerKey
+	for i := 0; i < consumed; i++ {
+		for _, e := range p.rpl[i].entries {
+			if e.isMarker() {
+				dropMk = append(dropMk, e.key())
+			}
+		}
+	}
 	chain := append([]rplSeg(nil), p.rpl[consumed:]...)
 	skip := 0
 	if p.cursorSeg < len(p.rpl) {
@@ -574,9 +850,10 @@ func (p *Pager) composeRPL(seq uint64) rplUpdate {
 	for _, r := range p.freePool {
 		poolPages += r.n
 	}
-	if len(retire) == 0 && poolPages == 0 && len(p.blocked) == 0 {
+	if len(retire) == 0 && poolPages == 0 && len(p.blocked) == 0 && len(p.pendingMk) == 0 {
 		// Nothing retired, nothing to re-retire, nothing blocked to
-		// re-list: the chain persists with only its cursor advanced.
+		// re-list, no takes to mark: the chain persists with only its
+		// cursor advanced.
 		p.blockedUsed = 0
 		if len(chain) == 0 {
 			return rplUpdate{}
@@ -619,6 +896,15 @@ func (p *Pager) composeRPL(seq uint64) rplUpdate {
 			be.seq = seq
 			b = append(b, be)
 		}
+		// The batch's targeted takes persist as CONSUMED markers among
+		// the commit's own entries (REQ-reclaim-targeted): the
+		// consuming seq keeps chain order, the target's retire seq
+		// rides the alloc field, and the discriminator bit rides the
+		// count. pendingMk is read, not consumed — adoption promotes
+		// it, abort retracts it.
+		for _, k := range p.pendingMk {
+			b = append(b, rplEntry{seq: seq, first: k.first, count: k.count | rplMarkerBit, alloc: k.seq})
+		}
 		return b
 	}
 	batch := mkBatch()
@@ -633,6 +919,17 @@ func (p *Pager) composeRPL(seq uint64) rplUpdate {
 			carry = rest
 			prev = last.prev
 			retire = append(retire, last.id)
+			// The replaced head's consumed prefix leaves the chain with
+			// this replacement; its markers die with it (their targets
+			// were always passed first — the drop-at-cursor argument),
+			// so their keys leave the suppression set at adoption.
+			if tailIsHead {
+				for _, e := range last.entries[:skip] {
+					if e.isMarker() {
+						dropMk = append(dropMk, e.key())
+					}
+				}
+			}
 			batch = mkBatch()
 			chain = chain[:len(chain)-1]
 			if tailIsHead {
@@ -709,14 +1006,23 @@ func (p *Pager) composeRPL(seq uint64) rplUpdate {
 		prev = id
 		entries = entries[n:]
 	}
-	return rplUpdate{head: uint64(chain[0].id), tail: uint64(chain[len(chain)-1].id), headSkip: uint32(skip), chain: chain}
+	return rplUpdate{head: uint64(chain[0].id), tail: uint64(chain[len(chain)-1].id), headSkip: uint32(skip), chain: chain, dropMk: dropMk}
 }
 
-// adoptRPL installs the composed chain after a successful commit.
+// adoptRPL installs the composed chain after a successful commit. The
+// batch's pending takes promote — their markers are durable in the
+// adopted chain, so the keys simply stay in the suppression set —
+// consumed segments' marker keys leave it, and the memoized
+// targeted pass is invalidated against the new chain.
 func (p *Pager) adoptRPL(u rplUpdate) {
 	p.rpl = u.chain
 	p.headSkip = int(u.headSkip)
 	p.freePool = nil
+	for _, k := range u.dropMk {
+		delete(p.consumedMk, k)
+	}
+	p.pendingMk = p.pendingMk[:0]
+	p.scanValid = false
 	p.resetCursor()
 }
 
@@ -762,9 +1068,11 @@ func (p *Pager) coalesceRetired(ids []node.PageID, seq uint64) []rplEntry {
 	return coalesce(ids, seq, func(id node.PageID) uint64 { return p.allocSeqs[id] })
 }
 
-// walkListed visits every chain entry at or after the cursor
-// (fromSeg, fromEnt) — the one place the "listed at or after the
-// cursor" rule is spelled out. sumListed walks from the durable
+// walkListed visits every LISTED chain entry at or after the cursor
+// (fromSeg, fromEnt) — the one place the marker-aware "listed at or
+// after the cursor" rule (REQ-reclaim-conservation) is spelled out:
+// markers list no pages, and a marker-named entry is consumed, the
+// batch's pending takes included. sumListed walks from the durable
 // cursor (headSkip); RPLReach from the batch overlay.
 func (p *Pager) walkListed(fromSeg, fromEnt int, f func(rplEntry)) {
 	for si := fromSeg; si < len(p.rpl); si++ {
@@ -773,6 +1081,9 @@ func (p *Pager) walkListed(fromSeg, fromEnt int, f func(rplEntry)) {
 			start = fromEnt
 		}
 		for _, e := range p.rpl[si].entries[start:] {
+			if p.consumedEntry(e) {
+				continue
+			}
 			f(e)
 		}
 	}

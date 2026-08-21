@@ -153,6 +153,23 @@ type Pager struct {
 	// blockedUsed is the batch's spent relocation budget.
 	blocked     []rplEntry
 	blockedUsed int
+	// consumedMk is the marker suppression set (REQ-reclaim-targeted):
+	// every durable CONSUMED marker's target plus the batch's pending
+	// takes — the ONE set every listed-page walk and the targeted
+	// scan consult, so a take suppresses its target immediately for
+	// the consuming batch. pendingMk orders the batch's takes for
+	// compose (marker emission), savepoint capture, and retraction;
+	// it is append-only within a batch, so a savepoint captures a
+	// length and rollback retracts the suffix's keys together with
+	// the cursor/pool restore that un-pulls the pages. scanCands is
+	// the batch's memoized targeted pass — every candidate one region
+	// walk found, consumed take by take — invalidated (scanValid)
+	// whenever the candidate domain can grow: publish, abort,
+	// rollback, or a bar change.
+	consumedMk map[markerKey]struct{}
+	pendingMk  []markerKey
+	scanCands  []scanCand
+	scanValid  bool
 	// allocSeqs records the allocation seq of pages allocated while
 	// any LAGGING pin is live (REQ-reclaim-alloc-tracking);
 	// trackAllocs gates recording, re-evaluated per batch at compose
@@ -586,13 +603,30 @@ type batchAlloc struct {
 // placement policy serves the serial path, the window path, and the
 // shard path.
 func (p *Pager) place(n int) (node.PageID, bool) {
-	p.pullFree(n)
-	if id, ok := p.poolTake(n); ok {
+	if id, ok := p.reclaimServe(n); ok {
 		return id, true
 	}
 	id := p.highWater
 	p.highWater += node.PageID(n)
 	return id, false
+}
+
+// reclaimServe drives reuse for an n-page demand: the unbounded FIFO
+// chase fills the pool, the pool serves, and a contiguity miss whose
+// chase stopped at the blocked-entry budget — the one stop that
+// leaves reachable listed entries unexamined — turns to a targeted
+// take (REQ-reclaim-targeted): one listed entry big enough, consumed
+// whole, its demanded prefix served through the same poolTake as any
+// run. False means the demand goes to the frontier.
+func (p *Pager) reclaimServe(n int) (node.PageID, bool) {
+	budgetStop := p.pullFree(n)
+	if id, ok := p.poolTake(n); ok {
+		return id, true
+	}
+	if budgetStop && p.targetedTake(n) {
+		return p.poolTake(n)
+	}
+	return 0, false
 }
 
 func (p *Pager) AllocRun(n int) (node.PageID, []byte) {
@@ -781,6 +815,7 @@ type Savepoint struct {
 	frozen     node.PageID
 	blockedLen int
 	blockedUse int
+	mkLen      int
 	packed     []pageRange
 }
 
@@ -796,6 +831,9 @@ func (p *Pager) Save() Savepoint {
 		pool:       append([]freeRun(nil), p.freePool...),
 		frozen:     p.frozen,
 		blockedLen: len(p.blocked), blockedUse: p.blockedUsed,
+		// pendingMk is append-only within a batch, so a length capture
+		// is exact — no by-value copy needed (contrast packed below).
+		mkLen: len(p.pendingMk),
 		// By value, like pool: strikes only DROP entries, so within a
 		// batch len(p.packed) can fall below any recorded watermark —
 		// a length-based truncation would re-extend over the
@@ -848,6 +886,18 @@ func (p *Pager) RollbackTo(sp Savepoint) {
 	// batch from starving its own later pulls.
 	p.blocked = p.blocked[:sp.blockedLen]
 	p.blockedUsed = sp.blockedUse
+	// Rolled-back targeted takes retract their suppression with the
+	// pull the pool restore un-pulled (REQ-reclaim-targeted): a
+	// surviving key with no consumption behind it would emit a durable
+	// marker for a take that never happened — the target's pages
+	// neither listed nor reachable.
+	for _, k := range p.pendingMk[sp.mkLen:] {
+		delete(p.consumedMk, k)
+	}
+	p.pendingMk = p.pendingMk[:sp.mkLen]
+	// Un-suppression restores candidates and the cursor rewinds, so
+	// the memoized pass no longer covers the domain.
+	p.scanValid = false
 	p.packed = sp.packed
 	p.highWater = sp.hw
 	p.frozen = sp.frozen
@@ -1125,14 +1175,23 @@ func (p *Pager) applyShrink() {
 // bound, pulling eligible log entries as needed — the step's
 // pre-flight check before each relocation item (extra carries the
 // walk's ancestor-shadow reservation).
-func (p *Pager) SetMaintBound(bound node.PageID) { p.exclLo, p.exclHi = bound, ^node.PageID(0) }
-func (p *Pager) ClearMaintBound()                { p.exclLo, p.exclHi, p.maintBestFit = 0, 0, false }
+// Every bar change also resets the targeted scan's memo — the
+// placeability it cached was judged under the old bars.
+func (p *Pager) SetMaintBound(bound node.PageID) {
+	p.exclLo, p.exclHi = bound, ^node.PageID(0)
+	p.scanValid = false
+}
+
+func (p *Pager) ClearMaintBound() {
+	p.exclLo, p.exclHi, p.maintBestFit = 0, 0, false
+	p.scanValid = false
+}
 
 // SetBestFitPlacement engages the defrag slice's placement mode:
 // best-fit over the pool with packed-ledger runs barred (maintClip)
 // — never lowest-first, which would break packs. Cleared by
 // ClearMaintBound with the rest of the step's placement state.
-func (p *Pager) SetBestFitPlacement() { p.maintBestFit = true }
+func (p *Pager) SetBestFitPlacement() { p.maintBestFit = true; p.scanValid = false }
 
 // SetMaintExclude bars reuse allocation from the half-open window
 // [lo, hi) and engages best-fit placement — the ranged exclusion
@@ -1143,6 +1202,7 @@ func (p *Pager) SetBestFitPlacement() { p.maintBestFit = true }
 func (p *Pager) SetMaintExclude(lo, hi node.PageID) {
 	p.exclLo, p.exclHi = lo, hi
 	p.maintBestFit = true
+	p.scanValid = false
 }
 
 // maintClip returns the servable prefix end for a pool run
@@ -1211,7 +1271,7 @@ func (p *Pager) MaintCanAlloc(n, extra int) bool {
 		if run && total >= n+extra {
 			return true
 		}
-		if !p.pullOne() {
+		if p.pullOne() != pulled {
 			return false
 		}
 	}
@@ -1457,6 +1517,14 @@ func (p *Pager) Abort() {
 	p.freePool = nil
 	p.blocked = nil
 	p.blockedUsed = 0
+	// The batch's takes retract whole: the chain is unchanged, the
+	// targets are still listed, and their durable markers were never
+	// adopted (REQ-reclaim-targeted's batch-abort discard).
+	for _, k := range p.pendingMk {
+		delete(p.consumedMk, k)
+	}
+	p.pendingMk = p.pendingMk[:0]
+	p.scanValid = false
 	// The ledger is batch-scoped like every other maintenance intent:
 	// a failed batch's marks and strikes both roll back.
 	p.packed = append(p.packed[:0:0], p.packedStable...)

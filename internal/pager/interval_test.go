@@ -3,6 +3,7 @@ package pager
 import (
 	"fmt"
 	"math/rand"
+	"sort"
 	"testing"
 
 	"github.com/greatliontech/pando/internal/node"
@@ -299,15 +300,20 @@ func TestCoalesceMergesOldestAlloc(t *testing.T) {
 }
 
 // TestReclaimIntervalProperty is the for-all witness for the interval
-// rule (REQ-reclaim-interval) and blocked re-listing
-// (REQ-reclaim-consume): under a randomized schedule of churn,
-// retirement, pin acquisition, and release, a page handed back out by
-// the allocator never has a live pin inside its true [alloc, retire)
-// interval (the model tracks every page's real birth and retirement
-// seqs — a lost or narrowed interval anywhere in the coalesce /
-// re-list / consume path surfaces here as an unsafe hand-out), no
-// live page is ever double-allocated, and once every pin is released
-// the backlog recycles (the frontier stops growing under drain).
+// rule (REQ-reclaim-interval), blocked re-listing
+// (REQ-reclaim-consume), and targeted consumption
+// (REQ-reclaim-targeted): under a randomized schedule of single- and
+// multi-page churn, whole-run retirement, pin acquisition, and
+// release, a page handed back out by the allocator never has a live
+// pin inside its true [alloc, retire) interval (the model tracks
+// every page's real birth and retirement seqs — a lost or narrowed
+// interval anywhere in the coalesce / re-list / consume / targeted
+// path surfaces here as an unsafe hand-out), no live page is ever
+// double-allocated (a marker failing to suppress its consumed target
+// surfaces exactly here), and once every pin is released the backlog
+// recycles (the frontier stops growing under drain). Multi-page
+// demand is what drives the bounded chase and marker-recorded takes
+// under the oracle.
 func TestReclaimIntervalProperty(t *testing.T) {
 	drained := 0
 	for seed := int64(1); seed <= 6; seed++ {
@@ -329,35 +335,57 @@ func TestReclaimIntervalProperty(t *testing.T) {
 			}
 			var pins []pin
 
-			step := func(retire ...node.PageID) {
-				id, buf := p.AllocRun(1)
+			step := func(n int, retire ...node.PageID) node.PageID {
+				id, buf := p.AllocRun(n)
 				buf[0] = 0x01
-				if _, live := born[id]; live {
-					t.Fatalf("live page %d handed out again", id)
-				}
-				if iv, was := retired[id]; was {
-					for _, pn := range pins {
-						if iv[0] <= pn.seq && pn.seq < iv[1] {
-							t.Fatalf("page %d reused with live pin %d inside its interval [%d,%d)", id, pn.seq, iv[0], iv[1])
-						}
+				for j := 0; j < n; j++ {
+					pid := id + node.PageID(j)
+					if _, live := born[pid]; live {
+						t.Fatalf("live page %d handed out again", pid)
 					}
-					delete(retired, id)
+					if iv, was := retired[pid]; was {
+						for _, pn := range pins {
+							if iv[0] <= pn.seq && pn.seq < iv[1] {
+								t.Fatalf("page %d reused with live pin %d inside its interval [%d,%d)", pid, pn.seq, iv[0], iv[1])
+							}
+						}
+						delete(retired, pid)
+					}
 				}
 				p.Retire(retire...)
 				if err := p.Commit(id); err != nil {
 					t.Fatal(err)
 				}
 				seq := p.Snapshot().Seq()
-				born[id] = seq
+				for j := 0; j < n; j++ {
+					born[id+node.PageID(j)] = seq
+				}
 				for _, r := range retire {
 					retired[r] = [2]uint64{born[r], seq}
 					delete(born, r)
 				}
+				return id
 			}
 
-			step() // seed
+			// Live multi-page runs: retired whole so the log lists big
+			// contiguous entries — the candidates targeted takes serve.
+			runs := map[node.PageID]int{}
+			member := map[node.PageID]node.PageID{}
+			// Every random pick draws from a SORTED key list: map
+			// iteration order would make the seeded schedule
+			// unreproducible — a failing seed must replay.
+			sortedKeys := func(m map[node.PageID]uint64) []node.PageID {
+				ks := make([]node.PageID, 0, len(m))
+				for k := range m {
+					ks = append(ks, k)
+				}
+				sort.Slice(ks, func(i, j int) bool { return ks[i] < ks[j] })
+				return ks
+			}
+
+			step(1) // seed
 			for i := 0; i < 300; i++ {
-				switch op := rng.Intn(10); {
+				switch op := rng.Intn(12); {
 				case op < 2 && len(pins) < 4: // acquire
 					s := p.Snapshot()
 					pins = append(pins, pin{s: s, stp: s.Acquire(), seq: s.Seq()})
@@ -365,9 +393,33 @@ func TestReclaimIntervalProperty(t *testing.T) {
 					j := rng.Intn(len(pins))
 					pins[j].s.Release(pins[j].stp)
 					pins = append(pins[:j], pins[j+1:]...)
-				default: // churn, retiring a random subset of live pages
+				case op == 3: // multi-page churn (chase + targeted demand)
+					n := 2 + rng.Intn(7)
+					id := step(n)
+					runs[id] = n
+					for j := 0; j < n; j++ {
+						member[id+node.PageID(j)] = id
+					}
+				case op == 4 && len(runs) > 0: // retire one whole run
+					firsts := make([]node.PageID, 0, len(runs))
+					for f := range runs {
+						firsts = append(firsts, f)
+					}
+					sort.Slice(firsts, func(i, j int) bool { return firsts[i] < firsts[j] })
+					first := firsts[rng.Intn(len(firsts))]
+					rt := make([]node.PageID, runs[first])
+					for j := range rt {
+						rt[j] = first + node.PageID(j)
+						delete(member, first+node.PageID(j))
+					}
+					delete(runs, first)
+					step(1, rt...)
+				default: // churn, retiring a random subset of live singles
 					var rt []node.PageID
-					for id := range born {
+					for _, id := range sortedKeys(born) {
+						if _, inRun := member[id]; inRun {
+							continue
+						}
 						if rng.Intn(3) == 0 {
 							rt = append(rt, id)
 						}
@@ -375,7 +427,7 @@ func TestReclaimIntervalProperty(t *testing.T) {
 							break
 						}
 					}
-					step(rt...)
+					step(1, rt...)
 				}
 			}
 
@@ -389,19 +441,12 @@ func TestReclaimIntervalProperty(t *testing.T) {
 			drained++
 			// Drain: with no pins, the backlog must recycle — churn is
 			// served from reclaimed pages, not the frontier.
-			var last node.PageID
-			for id := range born {
-				last = id
-				break
-			}
-			step(last) // flush the release into a commit
+			last := sortedKeys(born)[0]
+			step(1, last) // flush the release into a commit
 			hw := p.highWater
 			for i := 0; i < 30; i++ {
-				for id := range born {
-					last = id
-					break
-				}
-				step(last)
+				last = sortedKeys(born)[0]
+				step(1, last)
 			}
 			if grown := int(p.highWater - hw); grown > 8 {
 				t.Fatalf("frontier grew %d pages during pin-free drain — backlog not recycling", grown)

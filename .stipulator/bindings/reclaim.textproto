@@ -129,9 +129,72 @@ bindings {
 
 bindings {
   requirement_id: "REQ-reclaim-consume"
-  content_hash: "c9a31c60a8196a05330f18f30793371daa19a5673fd0c289c669c7e2cffda6f7"
+  content_hash: "e73f71590a7c3fc634b7402dbe9429eaa4aecdf6d362dff7376abd3c2bb7b1f6"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/pager.TestBlockedRelistPreservesAlloc"
   role: BINDING_ROLE_TESTS
   shape_hash: "9172bf1078fa049d7f98ce89a2b3d879ca085e4a01678903c8f8eac6904a6b79"
+}
+
+bindings {
+  requirement_id: "REQ-reclaim-targeted"
+  content_hash: "9ce9f6c441eca10f2c7066200942cbf9c1c5c8f8a306326b8d6bda5605a38074"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/pager.TestTargetedTakeServesBlockedShadowedRun"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "487e480cc50f806252075010b9448104022dd9ae62502b3a31ffe503f4cdf1f6"
+}
+
+bindings {
+  requirement_id: "REQ-reclaim-targeted"
+  content_hash: "9ce9f6c441eca10f2c7066200942cbf9c1c5c8f8a306326b8d6bda5605a38074"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/pager.TestTargetedTakeRollbackRetracts"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "bb8958a97580ec54fbd50185ca04fed5cdd9d187ac6905db3a19f35fd04bd67e"
+}
+
+bindings {
+  requirement_id: "REQ-reclaim-targeted"
+  content_hash: "9ce9f6c441eca10f2c7066200942cbf9c1c5c8f8a306326b8d6bda5605a38074"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/pager.TestTargetedSuppressionInBatch"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "73bfc9f0c3903b1d6cb635bce1e60de2bd7284003f8bbf726e4af4e55c54abf0"
+}
+
+bindings {
+  requirement_id: "REQ-reclaim-targeted"
+  content_hash: "9ce9f6c441eca10f2c7066200942cbf9c1c5c8f8a306326b8d6bda5605a38074"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/pager.TestMissDrainsEligibleBacklog"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "08ec3aa8b3d1d72f959cf2737c55e6a81df3c5ab7d08a3802348b90886b5a83b"
+}
+
+bindings {
+  requirement_id: "REQ-reclaim-targeted"
+  content_hash: "9ce9f6c441eca10f2c7066200942cbf9c1c5c8f8a306326b8d6bda5605a38074"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/pager.TestTargetedTakeRespectsCircuitBar"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "0089dea75128bddf94998c3a6b3afaea960f3ec6c9b464c71c834770e77d636e"
+}
+
+bindings {
+  requirement_id: "REQ-reclaim-targeted"
+  content_hash: "9ce9f6c441eca10f2c7066200942cbf9c1c5c8f8a306326b8d6bda5605a38074"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/pager.TestReplacedHeadPrefixDropsMarkerKeys"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "c4dbf12a7f4fee1000559170c3b9df25d4d9d7b5883a1e4e211be728e77f291f"
+}
+
+bindings {
+  requirement_id: "REQ-reclaim-targeted"
+  content_hash: "9ce9f6c441eca10f2c7066200942cbf9c1c5c8f8a306326b8d6bda5605a38074"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/pager.TestMarkerWireRoundTrip"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "074d6e5cd9da3821f915bb53f4b70d210ab0ab0f9c161f7a2a2f8ad488967767"
 }

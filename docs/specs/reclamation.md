@@ -120,8 +120,18 @@ run of `Count` consecutive pages retired at `RetireSeq`, every page of
 the run allocated at `AllocSeq` (0 = unknown: the run is treated as
 allocated before every seq — REQ-reclaim-interval's conservative
 case; a run whose pages were born at different seqs records the
-OLDEST, which only widens the interval). Entries are non-decreasing in
-`RetireSeq` along the chain from head to tail. Segments carry the
+OLDEST, which only widens the interval). `Count` bit 31 is the
+CONSUMED-marker discriminator (REQ-reclaim-targeted): set, the entry
+is a marker — its low 31 bits carry the target's count and its
+`AllocSeq` field carries the target's retire seq; clear in every
+ordinary entry. A count of 0 — the masked count, for markers — is
+malformed, as is a marker whose target retire seq is not strictly
+below its own `RetireSeq` (a real take's target is durably listed
+by an earlier commit; `AllocSeq == RetireSeq` stays meaningful for
+ordinary entries as the established-safe empty interval). Entries
+are non-decreasing in
+`RetireSeq` along the chain from head to tail — markers carry the
+consuming commit's seq, so they order like any entry. Segments carry the
 trailing page digest when checksums are enabled. The meta slot is the
 sole authority on the chain's extent: `RPLHead` and `RPLTail` bound the
 walk (tail to head via `Prev`), and no terminator or byte-scan is ever
@@ -138,9 +148,118 @@ the old tail is full, seals it in place and links a fresh tail to it.
 > end-to-end: a replaced tail's page cannot be reused until the meta
 > that stopped referencing it is itself the anchor.
 
+**REQ-reclaim-targeted** (invariant): Demand for a contiguous run
+that FIFO consumption cannot serve — the chase from the cursor
+ended without contiguity at the blocked-entry budget, the ONE early
+stop that leaves reachable listed entries unexamined (chain order
+makes the anchor stop's remainder uniformly ineligible, and
+eligibility exhaustion leaves none); the chase itself is UNBOUNDED
+in entries, because at no-pin steady state the drain serving a miss
+is also the free-space coalescer (pulled singles re-list sorted,
+and adjacency merges) and the backlog's governor — MAY be served by
+TARGETED consumption: taking one LISTED entry
+(REQ-reclaim-conservation's marker-aware sense) of at least the
+demanded size from the region the chase could not reach. Selection
+is at most one pass over that region per miss — the cost class of
+the failed chase itself; a memoized outcome may stand in for the
+pass — choosing the lowest-first sufficient VALID
+candidate: listed at or after the consuming commit's cursor
+position, unsuppressed, count at least the demand, the demanded
+prefix placeable under the allocation bars binding THIS allocation
+— judged by the same rule that will place the pages, so a
+placement exempt from a circuit's bar (REQ-maint-defrag's
+compaction exemption) is judged exempt here too; a candidate whose
+raw count suffices but whose servable prefix is clipped below the
+demand would consume an entry and absorb nothing — and eligible
+under REQ-reclaim-interval exactly as any reuse. Lowest-first is
+the pool's own demand order, a heuristic rather than an invariant
+(any listed eligible entry is a lawful target) and deliberately
+NOT a size preference: an order deferring packs behind other
+sufficient candidates would starve their absorption exactly as
+REQ-maint-defrag forbids, and partial consumption leaves the
+remainder contiguous and still a pack. A demand no candidate
+satisfies falls through to the allocation frontier. A targeted take consumes its entry WHOLE through the
+ordinary consumption machinery: its pages enter the free pool and
+are placed by the ordinary placement path — targeted consumption
+changes WHICH entry is consumed, never how consumed pages are
+placed or accounted, so every allocation bar and pack-ledger rule
+applies — and the unallocated remainder is re-listed under the
+consuming commit's seq as an established-safe free run, exactly
+REQ-reclaim-consume's full accounting. The take is recorded
+durably by a CONSUMED MARKER: an entry appended among the consuming
+commit's own entries in its tail segment — a sealed segment is
+NEVER rewritten — carrying the consuming commit's seq as
+`RetireSeq` (chain order is preserved), the target's `First`, the
+target's count with the CONSUMED bit set (`Count` bit 31,
+REQ-reclaim-log), and the target's retire seq in the `AllocSeq`
+field: the marker names its target by the full triple (retire seq,
+first, count), so a rebirth of the same run at a later seq cannot
+collide. A marker LISTS NO PAGES: it is invisible to every
+listed-page walk — backlog accounting, tail-reclaimability probes,
+the sweep's universe — and the cursor reaching a marker advances
+past it consuming nothing and charging no budget. The marker test
+precedes the interval test: a marker-named entry is never
+reallocated, never blocked-cycled, never re-listed. A take's
+suppression is effective IMMEDIATELY for the consuming batch: a
+pending marker joins the marker set every walk the durable marker
+binds and every revalidation consults — the durable marker is that same fact
+persisted at compose — so neither the batch's own cursor walks
+(demand, a maintenance drain, the segment-storage peel) nor a
+second targeted take can consume a taken target. The pending set
+is batch-local consumption state at savepoint granularity exactly
+as the pool and the cursor: a savepoint captures it, a rollback
+restores the captured set — un-suppressing the target together
+with the un-pulling of the pages the take pooled — and a batch
+abort discards it whole; suppression holds from the take until the
+take is published (its marker durable) or rolled back with the
+pull it recorded. A marker persists until the cursor consumes past it
+(the no-op advance above); the open-tail rebuild is free to omit a
+carried marker whose target the durable cursor has passed — sealed segments
+are never rewritten, so a sealed marker's slot is reclaimed only
+with its segment — and the live marker population is therefore
+bounded by the targeted takes of one cursor lap, each occupying one
+entry slot.
+
+> Marker soundness leans on REQ-reclaim-quarantine's direction: a
+> marker is strictly newer than its target, and quarantine truncates
+> the invalid segment AND EVERYTHING OLDER, so no reachable recovery
+> keeps a target while losing its marker (the double-allocation
+> direction); a dangling marker — target quarantined away — is
+> inert, a leak at worst. A quarantine refinement that skipped an
+> invalid segment in place would silently break this. Dropping a
+> marker at cursor arrival is sound by the same chain-order
+> structure: the marker's consuming seq exceeds its target's retire
+> seq and entries are non-decreasing, so the target sits
+> positionally before the marker and the cursor has always passed
+> (skipped) the target first — a dropped marker can never resurrect
+> one. Ordering markers by target seq, or carrying one ahead of its
+> target, would break both arguments silently.
+>
+> Bounding the chase was tried and measured out: the bound's
+> replacement machinery dominated the no-pin per-batch profile (the
+> measurement rides the landing commit) while the unbounded drain it
+> displaced was already the free-space coalescer and the backlog's
+> governor — and the bound bought nothing, because aging is
+> irrelevant to targeting, which serves a pack the commit after it
+> lists regardless of queue position. What FIFO genuinely
+> cannot reach is the blocked-budget stop's remainder — a pin era's
+> blocked backlog shadowing everything listed beyond it — and that
+> region is targeting's whole domain; the other early stops leave
+> nothing valid (non-decreasing chain order puts every entry beyond
+> an anchor stop above the anchor too), which is why they do not
+> trigger. An in-memory size INDEX over that
+> region is a legal pure accelerator of the selection pass — never
+> trusted without validation against the chain — and the degenerate
+> accelerator is the direct scan itself: index loss or staleness
+> changes performance, never soundness. The zero-wire-change
+> alternative — splitting a target inside the open tail at compose —
+> was rejected on coverage: under churn the tail seals within a few
+> commits, putting most of the backlog out of reach.
+
 **REQ-reclaim-consume** (invariant): Reuse MUST consume RPL entries in
 log order from the cursor (`RPLHead`, `RPLHeadSkip` — entries of the
-head segment already consumed), never REUSING an entry whose interval
+head segment already consumed) — marker-recorded targeted takes
+(REQ-reclaim-targeted) alone excepted — never REUSING an entry whose interval
 `[AllocSeq, RetireSeq)` contains the anchor or a live snapshot's seq
 (REQ-reclaim-interval), and with every consumed entry fully accounted
 at the consuming commit: pages not reallocated by that commit are
@@ -148,14 +267,19 @@ re-retired under its seq. A BLOCKED entry — one the interval rule
 refuses — is consumed by re-listing alone: its pages are re-retired
 under the consuming commit's seq WITH THEIR ORIGINAL `AllocSeq`
 preserved, so the interval survives the cycle and the entry becomes
-reusable when the covering pin releases. Consumption remains strictly
-FIFO; blocked entries cycle to the tail rather than being skipped in
-place, so no consumed-set exists and the cursor stays two meta
+reusable when the covering pin releases. Consumption remains FIFO
+save the targeted exception; blocked entries cycle to the tail rather
+than being skipped in place, so the only consumed-state outside the
+cursor rides the chain itself as markers and the cursor stays two meta
 fields. A fixed per-commit budget on relocated blocked entries is
 in-contract: exhausting it stops that commit's consumption early,
 leaving the remainder listed at the cursor, so FIFO and conservation
 are unaffected and the re-listed bytes a commit adds to its fresh
-segment are bounded by budget x entry size. A fully consumed head
+segment are bounded by budget x entry size. The contiguity chase
+itself is unbounded in entries — its drain doubles as the
+free-space coalescer and the backlog's governor
+(REQ-reclaim-targeted records the measurement) — so only the
+blocked budget and the anchor stop end consumption early. A fully consumed head
 segment's page is
 retired and `RPLHead` advances. A fully consumed chain resets both
 fields to 0 only when the consuming commit reallocates the final
@@ -164,8 +288,9 @@ tail, and the fields name it.
 
 > Full accounting is what keeps the cursor 12 bytes: at every durable
 > state, a consumed entry's pages are each reachable or re-listed, so
-> recovery needs no consumed-set — everything at or after the cursor is
-> free once the floor passes it, everything before it is accounted.
+> recovery needs no consumed-set beyond the markers riding the chain —
+> everything at or after the cursor that no marker names is free once
+> the floor passes it, everything before it is accounted.
 
 **REQ-reclaim-alloc-tracking** (behavior): The engine MUST record the
 alloc seq of pages allocated while any LAGGING pin is live — a pin
@@ -189,11 +314,14 @@ degrade to the conservative floor rule, never to unsoundness.
 > data.
 
 **REQ-reclaim-conservation** (invariant): At every durable state, every
-page ever retired MUST be exactly one of: listed in the RPL at or after
-the cursor, reallocated (reachable from the state's root or re-listed
+page ever retired MUST be exactly one of: LISTED in the RPL — named by
+an entry at or after the cursor that no marker in the chain
+(REQ-reclaim-targeted) names — reallocated (reachable from the state's
+root or re-listed
 after a later retirement), quarantined, or released (the allocation
 frontier lowered past it at a commit point — REQ-maint-release). Never
-lost, never listed twice.
+lost, never listed twice. Every "listed at or after the cursor" in
+this spec means this marker-aware sense.
 
 **REQ-reclaim-quarantine** (behavior): RPL corruption MUST NOT fail an
 open or halt the engine. The recovery walk validates each segment (type
@@ -247,7 +375,8 @@ into reclamation exactly the allocated pages that are unreachable
 from every acquirable state — not reachable from the current
 committed roots, the anchor state's roots, or any pinned snapshot's
 roots; not an RPL chain page; not listed in the RPL at or after the
-cursor; not a meta page — and no others. The surfaced quarantine
+cursor (REQ-reclaim-conservation's marker-aware sense); not a meta
+page — and no others. The surfaced quarantine
 count resets when a sweep completes — and never a page reachable
 from any state a reader could still acquire.
 
@@ -354,8 +483,9 @@ anchored sync.
 | Epoch identity | the commit `Seq` is the epoch; no separate counter | one total order already exists (REQ-core-commit-order); a second counter would be a redundant copy of it |
 | Chain direction | backward links (`Prev`), meta-held head and tail | the walk is bounded by meta authority at both ends; a forward chain would need a terminator scan, fragile once reclaimed segment pages are reused |
 | Tail growth | copy-on-write replacement of the open tail | in-place append could tear the durable chain's newest entries; replacement confines a torn write to the failed commit's own segment |
-| Consumption | strict FIFO with re-retirement of unallocated remainders | the durable cursor stays two meta fields; no consumed-bitmap, no fixed point between the free structure and its own mutation |
-| Entry width | fixed 20 bytes | `RPLHeadSkip` indexes by multiplication; runs already compress retirement clusters, so varint density is not worth losing random access |
+| Consumption | FIFO with re-retirement of unallocated remainders; marker-recorded targeted takes as the exception | the durable cursor stays two meta fields; no consumed-bitmap, no fixed point between the free structure and its own mutation |
+| Entry width | fixed 28 bytes | `RPLHeadSkip` indexes by multiplication; runs already compress retirement clusters, so varint density is not worth losing random access |
+| Targeted consumption | append-only consumed markers in the consuming tail; selection by direct scan of the blocked-stop remainder, an in-memory index as optional accelerator | sealed immutability plus backward links make any interior rewrite cascade tailward; a durable consumed-set or index would unbound the 12-byte cursor; a marker dies as the cursor passes it — one cursor lap at most |
 | Anchor persistence | none — no meta field | meta slots are written only at anchor points, so a stored anchor would equal `Seq` in every slot |
 | Allocation bitmap | none | high-water allocation plus the RPL covers the allocation state; a durable bitmap was the pre-spike sketch and is fully superseded |
 | Maintenance scheduling | explicit per-operation calls; an optional engine-owned background loop composes them | the engine cannot rank consumer latency budgets; the loop is a thin scheduler over the same operations, and consumer-signal wiring is a composition concern |
