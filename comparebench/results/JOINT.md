@@ -122,8 +122,8 @@ cuts it to 412,212 (~15% of a 2.68M total; whole-arm amp -31%).
 The residual gap to Pebble is the remaining index share plus the
 COW page floor on data versions — the shape classes the
 storage-strategy research program targets (per-tree geometry,
-leaf encodings, the log-structured index shape), each gated by its
-ledger kill criterion against this baseline.
+leaf encodings, the log-structured index shape), each gated by a
+pre-stated kill criterion against this baseline.
 
 ## Standing caveats (carried in every results file)
 
@@ -134,5 +134,6 @@ outstanding debt (reported per run). The trace is a contract-derived
 stand-in until protodb's recording wrapper produces real traces;
 index-churn, index-val, txn-frac, and txn-writes are bracket knobs —
 runs differing on any are not comparable on the affected axes. The
-unbuilt axes (backstop resolve, grouped 1PC burst, PR1 read filter)
-are named in the charter's Unbuilt list.
+unmodeled axes (backstop resolve, grouped 1PC burst, PR1 read
+filter) are named in comparebench/results/README.md's "Unmodeled
+axes" section.

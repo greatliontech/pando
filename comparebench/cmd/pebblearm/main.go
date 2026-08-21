@@ -5,13 +5,15 @@
 // the replicated production engine configuration (mvcc.go: split
 // comparer, prefix bloom, HLC block-property collector). Physical
 // bytes come from Pebble's own Metrics (WAL + flush + compaction +
-// blob bytes), reported WITH AND WITHOUT the WAL column — under the
+// ingest bytes), reported WITH AND WITHOUT the WAL column — under the
 // consensus substrate the engine WAL duplicates work tugboat's log
-// already did (the charter's stack-view guard). One atomic Pebble
+// already did (the stack-view guard of the suite's method contract,
+// comparebench/results/README.md §Method). One atomic Pebble
 // batch per apply. The corpus is rng-filled (incompressible) by
 // design; Pebble keeps its default compression and the config echoes
 // every non-default.
-// Durability postures (charter §Durability postures): -sync=true
+// Durability postures (comparebench/results/README.md §Durability
+// postures): -sync=true
 // commits every batch with pebble.Sync (standalone embedded);
 // otherwise -wal-mode brackets the consensus-substrate shapes —
 // nosync (WAL on, NoSync batches, cadence Sync barrier: today's
@@ -48,7 +50,7 @@ func main() {
 	path := flag.String("path", "compare.pebble", "db dir")
 	batches := flag.Int("batches", 20000, "apply batches to run (> 0)")
 	sync := flag.Bool("sync", false, "WAL fsync per batch (the standalone embedded posture; requires -wal-mode=nosync)")
-	walMode := flag.String("wal-mode", "nosync", "consensus-substrate durability bracket (charter §Durability postures): nosync = today's protodb shape (WAL on, NoSync batches, barrier = cadence Sync commit); disabled = the D1-exploiting shape (DisableWAL — crash replays tugboat's log above the durable lastApplied; barrier = cadence Flush)")
+	walMode := flag.String("wal-mode", "nosync", "consensus-substrate durability bracket (comparebench/results/README.md §Durability postures): nosync = today's protodb shape (WAL on, NoSync batches, barrier = cadence Sync commit); disabled = the D1-exploiting shape (DisableWAL — crash replays tugboat's log above the durable lastApplied; barrier = cadence Flush)")
 	ckptEvery := flag.Int("checkpoint-every", 64, "durable-floor cadence in batches (Sync commit or Flush per -wal-mode; 0 = never in-run — explicit opt-out, the closing floor still runs)")
 	pin := flag.Duration("pin", 0, "hold a snapshot for this long mid-run (measurement 2)")
 	efos := flag.Bool("efos", false, "use an EventuallyFileOnlySnapshot for the pin (Pebble's best case; default = the plain snapshot protodb takes)")
@@ -232,8 +234,8 @@ func main() {
 		// Encode outside the timed region (key generation sat outside
 		// it before the logical-op model too). The arm accumulates its
 		// own logical bytes: per-arm encoding, per-arm denominator
-		// (charter §Encoding fidelity). A delete contributes its key
-		// bytes only (Val nil).
+		// (comparebench/results/README.md §Encoding fidelity). A
+		// delete contributes its key bytes only (Val nil).
 		keys := make([][]byte, len(b.Ops))
 		for j, op := range b.Ops {
 			keys[j] = trace.PebbleKey(nil, op)
@@ -375,7 +377,7 @@ func main() {
 		pastLabel := fmt.Sprintf("read_ts=past %.0f%%", *pastFrac*100)
 		scanEntries := runScan("logical-scan", trace.KSData, scanProbe, "read_ts=now", hz.Now)
 		scanPastEntries := runScan("logical-scan", trace.KSData, scanProbe, pastLabel, hz.Past)
-		// The index-read class (charter M3): collapse scans over the
+		// The index-read class (Measurement 3): collapse scans over the
 		// idx/ keyspace — probes derive term hashes the same way the
 		// trace writes them.
 		idxProbe := gen.IndexProbe

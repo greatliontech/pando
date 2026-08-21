@@ -2,8 +2,9 @@
 // (write amplification under the apply-batch pattern) and Measurement 2
 // (space amplification under a long-lived pin) over the synthetic
 // protodb trace. Physical bytes come from the engine's own accounting
-// (Stats.WrittenBytes — pages incl. map windows, meta slots), the
-// method the charter prescribes; the Pebble arm reports its own
+// (Stats.WrittenBytes — pages incl. map windows, meta slots), per the
+// suite's method contract (comparebench/results/README.md §Method);
+// the Pebble arm reports its own
 // Metrics (WAL + flush + compaction bytes) symmetrically. pando does
 // not compress; the trace's payloads are rng-filled so a compressing
 // rival is not handed artificially compressible bytes.
@@ -261,8 +262,8 @@ func main() {
 		// Encode outside the timed region (key generation sat outside
 		// it before the logical-op model too). The arm accumulates its
 		// own logical bytes: per-arm encoding, per-arm denominator
-		// (charter §Encoding fidelity). A delete contributes its key
-		// bytes only (Val nil).
+		// (comparebench/results/README.md §Encoding fidelity). A
+		// delete contributes its key bytes only (Val nil).
 		keys := make([][]byte, len(b.Ops))
 		for j, op := range b.Ops {
 			keys[j] = trace.PandoKey(nil, op)
@@ -314,8 +315,8 @@ func main() {
 			// batches since the last anchor: attributed to the batch
 			// that triggered it, so the reported distribution carries
 			// durable semantics — directly comparable to a rival whose
-			// sync cost sits inside its commit call (the charter's
-			// stack-view guard). The checkpoint series is also
+			// sync cost sits inside its commit call (the method
+			// contract's stack-view guard). The checkpoint series is also
 			// reported separately.
 			c0 := time.Now()
 			must(db.Checkpoint())
@@ -342,7 +343,8 @@ func main() {
 	stats := db.Stats()
 	phys := stats.WrittenBytes - physStart
 
-	// The read phase (the charter's gains-side quantification), over
+	// The read phase (Measurement 3, the MVCC read funnel —
+	// comparebench/results/README.md §The measurements), over
 	// the freshly written dataset, before Close.
 	var readLines []string
 	var sizeBeforeRead int64
@@ -423,7 +425,7 @@ func main() {
 		pastLabel := fmt.Sprintf("read_ts=past %.0f%%", *pastFrac*100)
 		scanEntries := runScan("logical-scan", trace.KSData, scanProbe, "read_ts=now", hz.Now)
 		scanPastEntries := runScan("logical-scan", trace.KSData, scanProbe, pastLabel, hz.Past)
-		// The index-read class (charter M3): collapse scans over the
+		// The index-read class (Measurement 3): collapse scans over the
 		// INDEX tree — the read path index buffering taxes. Probes
 		// derive term hashes the same way the trace writes them.
 		idxProbe := gen.IndexProbe

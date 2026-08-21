@@ -1,8 +1,9 @@
 // Package harness carries the pieces both comparison arms share —
 // latency collection, percentiles, and self-describing run reports —
 // so the pando and Pebble arms stay symmetric by construction (the
-// charter's core requirement: identical traces, identical
-// methodology, per-engine physical-byte accounting).
+// suite's core requirement — comparebench/results/README.md §Method:
+// identical traces, identical methodology, per-engine physical-byte
+// accounting).
 package harness
 
 import (

@@ -4,9 +4,10 @@
 // (protodb/internal/storage/kv/pebblekv/comparer.go — the
 // split-aware comparer, cockroachkvs shape; blockprops.go — the HLC
 // block-property collector; pebble.go — prefix bloom). Replicating
-// rather than approximating is the charter's encoding-fidelity
-// requirement: without the split comparer Pebble loses prefix-bloom
-// point reads and NextPrefix version-collapse — a strawman rival.
+// rather than approximating is the suite's encoding-fidelity
+// requirement (comparebench/results/README.md §Encoding fidelity):
+// without the split comparer Pebble loses prefix-bloom point reads
+// and NextPrefix version-collapse — a strawman rival.
 // Specialized to the arm's closed key universe (trace/encode.go):
 // versioned keyspaces are exactly "doc/" and "idx/", framed
 // `logical ∥ 0x00 ∥ HLC(12B plain BE) ∥ 0x0d`; every other keyspace
@@ -169,7 +170,8 @@ var mvccComparer = &pebble.Comparer{
 // opens, matching production WRITE-path cost. No read attaches the
 // corresponding block-property FILTER — faithful to protodb today,
 // whose read paths do not wire newHLCBlockPropertyFilter either
-// (PR1's read side is a tracked unbuilt axis in the charter): the
+// (PR1's read side is a named unmodeled axis —
+// comparebench/results/README.md §Unmodeled axes): the
 // past-ts numbers are today's-protodb numbers, not Pebble's
 // pruning ceiling.
 type hlcIntervalMapper struct{}

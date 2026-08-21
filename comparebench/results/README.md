@@ -7,6 +7,96 @@ at the engine commit named in each collection's commit message).
 JOINT.md carries the synthesis; the swap decision is decided (pando
 is protodb's sole engine), and the corpus is the reference baseline.
 
+## Method (the comparison contract)
+
+Both arms run the identical logical trace under identical
+methodology with per-engine physical-byte accounting: pando reports
+its own Stats.WrittenBytes (pages incl. map windows, meta slots),
+Pebble its own Metrics columns (WAL + flush + compaction + ingest),
+reported WITH AND WITHOUT the WAL column — the stack-view guard:
+under the consensus substrate the engine WAL duplicates work
+tugboat's log already did. txn-frac, txn-writes, index-churn, and
+index-val are BRACKET knobs, never constants — read cross-arm
+numbers only across matching brackets.
+
+### Workload authority
+
+The trace derives from protodb's kept-current substrate contracts,
+not priors: kv-contract.md (the seam both arms fill; the K/B/D/P/S/
+PR requirement keys cited below), consensus-contract.md (the
+consensus substrate is tugboat, whose WAL is the system's durable
+log — C2 batched applies, C7/C8 durability barrier before log
+truncation), and mvcc.md (§Snapshot reads, §Scan reads, §Intents —
+the exact read-funnel and intent-lifecycle shapes). The synthetic
+trace is the stand-in until protodb's recording wrapper produces
+real traces; its named gaps are the "Unmodeled axes" section below.
+
+### Encoding fidelity
+
+kv-contract K2: protodb owns the encoding per engine, so each arm
+runs protodb's production encoding for its engine class — anything
+else measures a strawman. Pebble arm: the replicated split comparer
+(`protodb.mvcc-comparer.v1`: versioned keys framed
+`logical ∥ 0x00 ∥ HLC(12B, plain) ∥ 0x0d`, Split-aware compare with
+reversed suffix ordering), prefix bloom filters (10 bits/key), the
+HLC block-property collector, store created at FormatNewest; plain
+keyspaces unframed. pando arm: bare bit-inverted fixed-width
+12-byte HLC suffix (the byte-lex route K2 licenses), per-keyspace
+trees. Logical-byte accounting is PER-ARM: each engine is charged
+the bytes its own production encoding makes it carry; a delete
+contributes its key bytes only.
+
+### Durability postures
+
+kv-contract D1/D2 under tugboat: engine durability may lag applied
+batches (D1); the one hard requirement is the durability barrier
+(D2) — one call after which every applied batch is crash-durable —
+run on the -checkpoint-every cadence (standing in for tugboat's
+log-truncation cadence). pando: anchored commits; barrier = the
+anchored root sync. Pebble, both contract-licensed modes measured:
+wal-mode=nosync (today's protodb shape — WAL on, NoSync batches,
+barrier = cadence Sync commit; cadence-invariant amp) and
+wal-mode=disabled (the D1-exploiting shape — DisableWAL, barrier =
+cadence Flush; crash loses the memtable and recovery replays
+tugboat's log above the recovered durable lastApplied). The two are
+NOT interchangeable: the disabled amp is a function of the
+cadence×memtable interplay (a measured ~5.6x amp swing across
+cadences 16→1024 with the flush column constant — the whole swing
+is compaction), so -checkpoint-every is a bracket axis for that
+mode, never a constant. Caveats carried per run: under DisableWAL
+Pebble's Metrics.WAL.BytesWritten is a DERIVED number, so the arm
+zeroes the column by construction; under nosync the wal column is
+likewise Pebble's derived estimate, not measured device bytes.
+Barrier-latency columns are posture-labeled (the nosync barrier is
+a full Sync commit, batch apply included; the disabled and pando
+barriers are barrier-pure). -sync (fsync per commit) is the
+standalone embedded posture, both engines.
+
+### The measurements
+
+- Measurement 1 — write amplification under the apply-batch
+  pattern: amp per accounting above, batch p50/p99 with barrier
+  cost attributed to its triggering batch, steady-state throughput
+  with compaction debt-at-end reported (a short LSM run's amp is
+  deflated by deferred work).
+- Measurement 2 — space amplification under a long-lived pin (P1's
+  consumers: version-GC pass, backup cut, snapshot sender): pin at
+  t0, hold {1, 5, 15} minutes, release; growth slope during the pin
+  vs trend, post-release reclaim, write-path latency while pinned.
+  Rival: Pebble plain seqnum snapshots (what protodb takes today)
+  plus an EFOS arm as the best-case bracket.
+- Measurement 3 — the MVCC read funnel: version-filtering reads at
+  a read_ts under each engine's production per-call shape, warm
+  store. Point reads at now and a past read_ts, per OUTCOME (a
+  bloom-pruned miss and a block-read hit are different operations);
+  version-collapse scans in two classes — logical-scan over doc/
+  and index-scan over idx/ (the class that prices index buffering's
+  read tax); changed-since over chg/.
+- Measurement 4 — bulk build vs ingest: pando fresh-region Load vs
+  Pebble external-sstable build + Ingest on the identical LOGICAL
+  sorted corpus, per-arm production encodings, both durable on
+  return, write amp on both denominators, readback verified.
+
 ## r2-* — THE REFERENCE BASELINE (final collection, engine decided)
 
 The final collection on the settled engine (41 legs, both arms,
@@ -29,14 +119,33 @@ Era marks: every r2 BATCH-trace leg echoes index-churn/index-val
 (bulk-mode legs run no batch trace and carry neither knob); batch
 runs without those echoes predate the axes.
 
+## Unmodeled axes (the trace's named gaps)
+
+These bound what the synthetic trace models, until protodb's
+recording wrapper produces real traces:
+
+- Late/backstop intent resolution (mvcc.md's periodic backstop for
+  cold/abandoned intents): a resolve landing a version BELOW newer
+  existing versions of its key — the out-of-order insert shape that
+  most separates a COW B+tree from an LSM; the current model's
+  resolves are always newest (TS monotone with apply order).
+- Grouped 1PC resolve burst: protodb's commit entry resolves ALL of
+  a txn's intents in one batch (an N-delete + N-version burst); the
+  current model resolves per-write, spread over batches — txn-writes
+  amortizes the record only.
+- PR1 read-side pruning: the HLC block-property FILTER on past-ts
+  reads — unwired in protodb production today, so both arms honestly
+  omit it; wiring it would measure Pebble's time-travel pruning
+  ceiling rather than today's shape.
+
 ## Pre-reframe collections (m*/j1 — superseded, twice over)
 
 (Everything in this section predates BOTH the MVCC reframe and the
 index-churn era; its headline numbers describe a retired trace and a
 pre-reclamation engine — nothing here reads as r2.)
 
-EVERY run in this section is SUPERSEDED by the MVCC reframe (charter
-§Superseded runs): they predate the encoding-fidelity arms (default
+EVERY run in this section is SUPERSEDED by the MVCC reframe: they
+predate the encoding-fidelity arms (default
 comparer, unframed keys, minimum-format store, WAL-on-only) and the
 logical-op trace (per-op HLC, shared denominator, collapsed index
 hash), and all ran the direct tail only (txn-frac 0 — the intent
@@ -48,11 +157,13 @@ their configs echoed in-file; the reframed matrix replaces them.
   durable-semantics commit latency, throughput) across the epsilon
   dial and the sync posture.
 - m2-*: pando alone, Measurement 2 (space amplification under a
-  long-lived pin) at the charter's 1/5/15-minute schedule,
-  maintenance active.
+  long-lived pin) at the 1/5/15-minute pin schedule (§The
+  measurements), maintenance active.
 - m3-*: pando alone, read phase (point/scan/chg-horizon) after the
   write trace.
-- m4-*: pando alone, bulk build (fresh-region loader).
+- m4-*: pando alone, bulk build (fresh-region loader); additionally
+  predates the logical bulk corpus — its logical= column carries
+  the old encoded key widths.
 - j1-*: the first joint matrix — both arms, identical traces
   (seed 0xBEEF, 30k batches), both durability postures, plus the
   120k-batch Pebble steady-state run.
@@ -118,7 +229,8 @@ Headline (r1, content-denominator write amp — the cross-arm one):
 | steady 120k: pebble disabled tf09 | 7.40 (+1.5GB debt) | 997 | — |
 
 The intent tail moves the arms' amps in opposite directions (pando
-22.4→13.7, pebble 9.2→6.4 at 30k) — bracket knobs, per the charter.
+22.4→13.7, pebble 9.2→6.4 at 30k) — bracket knobs, never constants
+(§Method).
 Pebble's write throughput under its production config (comparer +
 bloom + v7 + chg) is far below the superseded strawman numbers
 (354-614 b/s vs 2084). Barrier columns are posture-labeled: the
@@ -151,8 +263,9 @@ Pebble: a plain seqnum snapshot is nearly FREE under the MVCC
 encoding — every version is a distinct key, so the snapshot retains
 almost nothing, slopes stay at trend and p50 is unmoved; EFOS is
 WORSE on space here (it pins files, retaining obsolete sstables) —
-the best-case bracket inverted. The charter's named design response
-(pin-aware reclamation) is now backed by decision-grade numbers.
+the best-case bracket inverted. The design response these numbers
+demanded — pin-aware reclamation — landed in the reclamation
+program; the r2-m2 tables measure the result.
 
 ### eps-* — the attribution-guided epsilon-scoping experiment
 

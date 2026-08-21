@@ -1,6 +1,7 @@
-// Package idxleaf is the chunk-16l spike: candidate wire encodings
-// for the index write-amplification residual, measured against the
-// shipped layouts on contract-derived corpora, before anything is
+// Package idxleaf is the index-leaf encoding spike: candidate wire
+// encodings for the index write-amplification residual, measured
+// against the shipped layouts on contract-derived corpora, before
+// anything is
 // specced. The decomposition that scopes it
 // (comparebench/results/16l-decomp-*): under index-only high epsilon
 // the index tree's pages split ~58% leaf COWs / ~32% buffer churn /
@@ -11,8 +12,9 @@
 // amortization (buffer capacity, msgrun.go) while leaf encoding
 // moves space and read locality only.
 //
-// Corpus authority (charter §Workload authority): protodb's index
-// contract. Keys are idx/<coll>/<idx_id>/<encoded_key_fields>/<pk>
+// Corpus authority: protodb's index contract (protodb's
+// docs/specs/indexes.md). Keys are
+// idx/<coll>/<idx_id>/<encoded_key_fields>/<pk>
 // with a 12-byte bit-inverted HLC suffix (kv-contract K2's byte-lex
 // route); values are covering blobs — 1 byte (format marker, no
 // covered fields, the common case) to tens of bytes. The trace's

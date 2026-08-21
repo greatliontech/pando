@@ -1,9 +1,10 @@
 // Package trace generates the synthetic protodb-shaped workload the
 // comparison suite consumes — a stand-in matched to protodb's
 // substrate contracts (kv-contract.md, consensus-contract.md,
-// mvcc.md; coordinates in docs/issues/pebble-comparison.md) until
-// protodb's kv-seam recording wrapper produces real traces (re-run
-// against those when they exist).
+// mvcc.md; the corpus's unmodeled axes are named in
+// comparebench/results/README.md) until protodb's kv-seam recording
+// wrapper produces real traces (re-run against those when they
+// exist).
 //
 // Shape modeled: writes arrive as raft-apply BATCHES, one atomic
 // multi-keyspace batch per applied entry (data + index + opt-in chg +
@@ -84,7 +85,7 @@ type Config struct {
 	// not write-amp-comparable.
 	WithChg bool
 	// TxnFrac routes this share of doc writes through the replicated
-	// intent tail (mvcc.md §Intents; charter §The write stream): the
+	// intent tail (mvcc.md §Intents): the
 	// write's batch carries an intent-set (plain intent/ key, value =
 	// envelope header + doc payload); ResolveDelay batches later the
 	// commit resolves it — version write + index entries (+ chg) at
@@ -121,7 +122,8 @@ type Config struct {
 
 // Default is the modeled distribution set. LogicalKeys is sized so a
 // standard run revisits keys heavily: version-append adjacency — the
-// charter's discriminating premise — is exercised, not just insert.
+// write shape that most discriminates the arms — is exercised, not
+// just insert.
 func Default() Config {
 	return Config{
 		Seed:         0xBEEF,

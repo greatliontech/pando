@@ -2,32 +2,15 @@
 
 Deferred follow-ups. Each carries a `Lands:` trigger saying when it should
 be pulled in; a bare number names a chunk of the active plan
-(docs/plans/engine-build.md).
+(docs/plans/storage-strategies.md).
 
-- **[consumer-contracts](consumer-contracts.md)** — condensed digests of
-  what both consumers require of the engine API: protodb's MVCC-layer
-  needs (inverted-HLC version suffix, range-tombstone support, GC/lease
-  machinery as layer logic, change feed), mindns's operation set with
-  its latency targets, and tree-mapping guidance (wholesale drops map to
-  trees); range delete landed, the maintenance loop is scheduled at
-  chunk 12. *Lands: 17 (consumed at the corpus rewrite / plan
-  close-out).*
-- **[pebble-comparison](pebble-comparison.md)** — the protodb-shaped
-  comparison suite, run after build-out and optimization to inform the
-  swap decision (not a build gate): write amplification under the raft
-  apply-batch pattern and space amplification under a long-lived pin,
-  pando vs Pebble on identical traces. The swap decision is DECIDED
-  (pando, sole engine); the charter's measurement definitions feed
-  the corpus rewrite, then the doc closes. *Lands: 17 (consumed at
-  the corpus rewrite / plan close-out).*
 - **Storage-strategy research program** (user direction, 2026-08-21:
   per-tree strategies under one commit/snapshot/reclamation plane,
   under the first-principles charter — pando maximally optimal per
   declared tree shape, consumers declare shapes and comply; the swap
   decision is DECIDED, pando is protodb's sole engine; every
   direction runs the spike-first method with pre-stated kill
-  criteria; all sequenced behind the final collection and plan
-  close-out):
+  criteria):
   - **[storage-strategy-seam](storage-strategy-seam.md)** — the one
     specced contract any per-tree strategy implements (COW, walk
     completeness, conservation, isolation, registry config, DST) plus

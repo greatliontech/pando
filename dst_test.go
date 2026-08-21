@@ -217,7 +217,7 @@ func TestDSTAnchoredBound(t *testing.T) {
 			cfg = pando.TreeConfig{Branch: pando.BranchBuffered, BufferFence: true, Drain: pando.DrainFullest}
 		case 3:
 			// The sidecar-chain shape: crash schedules over spill
-			// chains (16l's deep-buffering mechanism).
+			// chains (deep per-tree buffering).
 			cfg = pando.TreeConfig{Branch: pando.BranchBuffered, BufferFence: true, SidecarDepth: 4}
 		}
 		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {

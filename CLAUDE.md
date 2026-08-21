@@ -7,7 +7,7 @@ mindns (authoritative DNS; read-dominated, wire-format values) and protodb
 protodb's storage engine and the ONLY one, by decision). Reference
 engines: grove (`../grove`, the single-process PoC this replaces) and gmdb
 (`../gmdb`, the multi-process sibling — knowledge flows both ways, code
-does not). Built through the plan's fresh-region chunk: page tier, pager,
+does not). Built: page tier, pager,
 COW tree, cursors, registry, the public DB surface (group commit),
 reclamation (pinned snapshots, retired-page log, free reuse, DropTree,
 anchored sync, the DST tier), epsilon buffering (full-drain
@@ -36,12 +36,13 @@ are live, and the index write-amp structural redesign (per-kind
 write attribution, the tombstone-faithful trace with the
 index-churn and index-val brackets, and sidecar chains — deep
 per-tree buffering under a registry-persisted depth bound; depth 8
-is the measured knee) is landed, and the swap decision is DECIDED (pando is protodb's
-sole engine). What remains, in plan order: the final collection
-(running as the reference baseline), the corpus rewrite, plan
-close-out — then the successor plan under the first-principles
-charter (storage-strategy seam spec first; the research program
-lives in the issues ledger).
+is the measured knee) is landed, the swap decision is DECIDED (pando is protodb's sole
+engine), and the engine build is complete — the r2 reference
+baseline and its synthesis live in comparebench/results/ (JOINT.md).
+The active plan is docs/plans/storage-strategies.md under the
+first-principles charter: the storage-strategy seam spec first,
+then research directions scheduled from the issues ledger by user
+decision.
 
 ## Repo map
 
@@ -57,7 +58,9 @@ lives in the issues ledger).
   pager (durability: mapping, allocation, commit I/O, snapshots), file
   (meta slots). The root package is the only public surface and the one
   wiring point. The measurement spikes that decided the wire tier are
-  deleted; recovery: `git log --all -- spike/`.
+  deleted (recovery: `git log --all -- spike/`); `spike/idxleaf` —
+  the index-leaf encoding spike behind the sidecar-chain design — is
+  live.
 - Measured numbers and losing candidates live in **commit messages** —
   `git log` is the lab notebook.
 
