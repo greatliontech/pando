@@ -229,7 +229,11 @@ op), per-arm encoded logical-byte denominators (was one shared
 column), and the joint (logical, entry) index-term hash — the old
 runs' logical= columns are not comparable with the new ones.
 
-## The eventual swap acceptance
+## The swap acceptance (DECIDED)
+
+Decided by the user, 2026-08-21: pando is protodb's storage engine
+and the only one. The remainder of this section is the historical
+ordering record; the corpus's role is now the reference baseline.
 
 Ordering (user decision, 2026-08-20): the acceptance call is
 deferred until pin-aware reclamation (the active plan's chunk 16)

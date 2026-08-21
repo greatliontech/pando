@@ -3,7 +3,8 @@
 Single-process embedded storage engine for Go: copy-on-write B+/B-epsilon
 trees over mmap, zero-copy reads, shadow paging, no WAL. Two consumers:
 mindns (authoritative DNS; read-dominated, wire-format values) and protodb
-(protobuf database; layered MVCC over HLC-suffixed keys). Reference
+(protobuf database; layered MVCC over HLC-suffixed keys — pando is
+protodb's storage engine and the ONLY one, by decision). Reference
 engines: grove (`../grove`, the single-process PoC this replaces) and gmdb
 (`../gmdb`, the multi-process sibling — knowledge flows both ways, code
 does not). Built through the plan's fresh-region chunk: page tier, pager,
@@ -35,8 +36,12 @@ are live, and the index write-amp structural redesign (per-kind
 write attribution, the tombstone-faithful trace with the
 index-churn and index-val brackets, and sidecar chains — deep
 per-tree buffering under a registry-persisted depth bound; depth 8
-is the measured knee) is landed. What remains, in plan order: the
-final collection, the swap decision, plan close-out.
+is the measured knee) is landed, and the swap decision is DECIDED (pando is protodb's
+sole engine). What remains, in plan order: the final collection
+(running as the reference baseline), the corpus rewrite, plan
+close-out — then the successor plan under the first-principles
+charter (storage-strategy seam spec first; the research program
+lives in the issues ledger).
 
 ## Repo map
 
@@ -116,11 +121,21 @@ final collection, the swap decision, plan close-out.
 - Per-tree configuration is load-bearing, not a nicety: buffering
   measured net-negative for burst-local workloads, so epsilon=1 must
   stay free (the descend-identity invariant in the file-format spec).
+- **First-principles discipline** (user directive): pando is
+  maximally optimal from first principles
+  PER DECLARED TREE SHAPE; consumers declare shapes and comply —
+  never the reverse. A tree is a workload-shape contract; the engine
+  owns what optimal means for each shape (floor analyses set
+  targets, the spike method's measurements keep them honest — derive
+  the floor, measure the distance, spike the gap). Shape contracts
+  are absolute: every trade (zero-copy, read tax, space) is opt-in
+  per tree and priced; "consumers comply" never means consumers
+  absorb regressions.
 
 ## Sibling repos (context sources)
 
-`../protodb` (its docs/specs/engine-interface.md + mvcc.md define what
-the MVCC layer needs), `../mindns` (docs/storage-design.md +
+`../protodb` (its docs/specs/engine-interface.md + mvcc.md carry its
+shape declarations — what it asks pando's shape vocabulary to cover), `../mindns` (docs/storage-design.md +
 docs/perf/query-path-benchmarks.md carry the DNS requirements and the
 latency targets), `../grove` (bench_dns_test.go has the query shapes;
 its docs/issues are known gaps pando resolves), `../gmdb` (the

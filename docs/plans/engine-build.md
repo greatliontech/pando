@@ -50,9 +50,15 @@ Derived from docs/specs/overview.md and docs/specs/file-format.md.
       per-tier performance lands with its tier, never parked here.
       Carries the madvise/prefetch measurement, the engine-native
       health signal, and flush-policy defaults.
-- [ ] 15. Pebble comparison per docs/issues/pebble-comparison.md; swap
-      decision reasoned from the numbers (measurements complete; the
-      decision clause follows chunk 16 by user ordering).
+- [x] 15. Pebble comparison per docs/issues/pebble-comparison.md; swap
+      decision. DECIDED (user, 2026-08-21): pando is protodb's
+      storage engine and the ONLY one. The comparison corpus's role
+      shifts from decision evidence to the reference baseline —
+      Pebble's numbers remain the external sanity check for
+      shape-optimal work (a shape-optimal tree losing to a
+      general-purpose LSM on that shape's home turf means the
+      reasoning is wrong somewhere). The charter and consumer-contract
+      issue docs close at the corpus rewrite / plan close-out.
 - [x] 16. Pin-aware reclamation: the r1-m2 pin numbers' design
       response (during-pin retention at ~13x trend — every COW'd
       page held while a snapshot lives; target: bounded pin cost
@@ -169,6 +175,8 @@ Derived from docs/specs/overview.md and docs/specs/file-format.md.
       picked). Per-chunk bench gates remain regression gates only,
       never collections.
 - [ ] 17. Close-out gate: disposition every open item, retarget
-      `Lands:` lines, delete this plan. Chunk 15's swap-decision
-      clause reads the 16d numbers (user ordering: swap after all
-      fixes and optimizations).
+      `Lands:` lines, delete this plan. The successor plan opens
+      under the first-principles charter: the storage-strategy seam
+      spec (shape vocabulary, per-shape floor analyses, composition
+      rules) as its first chunk, the research-program ledger entries
+      as its candidate chunks.
