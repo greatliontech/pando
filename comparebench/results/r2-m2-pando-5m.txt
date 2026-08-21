@@ -1,0 +1,38 @@
+arm=pando
+  anchored=true
+  batch-ops=16
+  batches=200000
+  checkpoint-every=64
+  doc-bytes=256-2048
+  epsilon=off
+  index-churn=0.50 (diff-based index maintenance: churned slot = tombstone version + new-key insert, unchanged slot writes nothing; a bracket knob — runs differing here are NOT index-volume-comparable, and every run before this axis modeled index maintenance as same-key version re-insert)
+  index-per-doc=2
+  index-val=24 (0 = contract empty value, >=8 = covering blob; runs differing here are NOT index-volume-comparable)
+  logical-keys=50000
+  maint-budget=512
+  maint-interval=50ms
+  maintenance=true
+  pagesize=4096
+  pin=5m0s
+  read-phase=false
+  sample-every=1000
+  trace-seed=48879
+  txn-frac=0.90 (txn-writes=1 per record, resolve-delay=1; runs differing on any of these are NOT write-amp-comparable)
+  with-chg=true (runs differing here are NOT write-amp-comparable)
+logical=7804171947 phys=124729468608 writeamp=15.98 file=9815363584
+latency p50=660.508µs p99=74.112464ms throughput=147 batches/s
+logical-denominators: encoded=7804171947 (per-arm encoding — the writeamp= headline; arms' encodings differ, so cross-arm writeamp= compares different denominators) | content=7688969367 writeamp-content=16.22 (encoding-free cross-arm denominator: class-local key + value)
+repeat-write-fraction=0.984 (version-append share of doc writes)
+intent-writes=2880984 of 3200000 initiated doc writes, txn-records=2880969 (the intent tail: set + resolve-delete per write, record set/delete per txn; committed versions=3199985 — intents unresolved at run end never commit)
+txn-model: one txn record per 1 intent writes (a MODELING choice, not a protodb constant — real transactions span many writes), and resolves stay PER-WRITE, spread over batches — the 1PC all-intents-in-one-commit-entry burst shape is a tracked unbuilt axis; the intent/tombstone churn axis moved the two arms' write-amps in OPPOSITE directions when measured, so bracket -txn-frac/-txn-writes rather than reading one setting as the verdict
+reused-pages=27270405 released-pages=50 (reclaim active iff > 0)
+maint: steps=22578 skips=14325 tail-free=0 relocated=295952 (full walks = steps - skips)
+tree-pages: chg=801470 data=11728802 index=13018521 intent=3260400 meta=200062 txn=400015 registry=203546 rpl=838528 | attributed=124728705024 bytes of 124729472864 whole-open written (residual = meta slots + checkpoint republication; tree counts are alloc-time upper bounds, whole-open — not windowable to the pin phases)
+tree-page-kinds: chg=leaf:249188,branch:552282,sidecar:0,ovf:0,bulk:0 data=leaf:5295704,branch:6224938,sidecar:0,ovf:208160,bulk:0 index=leaf:6584665,branch:6433856,sidecar:0,ovf:0,bulk:0 intent=leaf:2573871,branch:400067,sidecar:0,ovf:286462,bulk:0 meta=leaf:200062,branch:0,sidecar:0,ovf:0,bulk:0 txn=leaf:400015,branch:0,sidecar:0,ovf:0,bulk:0 registry=leaf:203546,branch:0,sidecar:0,ovf:0,bulk:0 (kinds sum to each tree's count; a buffered tree's branch column is its buffer churn; page PRODUCTION, not write-path writes — under -maintenance, relocation copies land in the same columns, so bracket against a maintenance-off run to separate them)
+checkpoints=3125 checkpoint-p50=32.2732ms checkpoint-p99=154.663499ms (cost also inside the triggering batch's sample)
+note: phys excludes Close()'s tail writes; file includes them; the headline latency line is the PRE-PIN window (whole run when no pin)
+txn-residue: intent=15 fp=28f2ba21d4e06b72 txn=16 fp=a205e87ca06a49ea (cross-arm oracle: deterministic trace ⇒ identical residue on both arms; a divergence is a delete-path fault)
+pin: sizeAtPin=3012562944 sizeAtRelease=4232450048 growthDuringPin=1219887104 heldFor=5m0.238259335s release-drain=6.501µs
+latency-by-window: pre p50=660.508µs p99=74.112464ms | during-pin p50=4.283498ms p99=286.266694ms | post-release p50=787.532µs p99=71.324939ms
+reclaim-to-trend: batch 79000 (released at batch 78593)
+growth-slope bytes/batch (least-squares): pre-pin=62646 during-pin=40629 post-release=43343

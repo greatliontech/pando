@@ -1,6 +1,41 @@
 # Comparison-suite results
 
-EVERY run below is SUPERSEDED by the MVCC reframe (charter
+Raw arm outputs, one file per run; every knob that shaped a run is
+echoed inside its file (self-describing per the harness contract).
+Collected on the quiet box (Hetzner AMD Ryzen 5 3600, /root/pando-git
+at the engine commit named in each collection's commit message).
+JOINT.md carries the synthesis; the swap decision is decided (pando
+is protodb's sole engine), and the corpus is the reference baseline.
+
+## r2-* — THE REFERENCE BASELINE (final collection, engine decided)
+
+The final collection on the settled engine (41 legs, both arms,
+zero failures). The swap decision is DECIDED — pando is protodb's
+storage engine, the only one — so this corpus's role is the
+reference baseline: the numbers the storage-strategy research
+program measures against, with Pebble as the external sanity check
+for shape-optimal work. JOINT.md carries the synthesis. New axes vs
+r1: the diff-based index-maintenance model (index-churn), the
+covering-value bracket (index-val), contract-faithful tombstone
+skipping in the read funnels, pando maintenance ON in every batch
+leg, and the three pando index arms (shipped default / index-high
+depth 1 / index-high depth 8 — the sidecar-chain dial's measured
+knee). Headlines: pando d8 amp-content 9.49 @508 b/s vs pebble
+nosync 6.53 @481 (the gap ~1.5x, was ~2x); during-pin growth at
+0.65-0.81x trend at 5m/15m and 1.1-1.9x at 1m (was 13x at r1) with
+reclaim-to-trend at release for the long pins; point reads up to
+10x pando; bulk ~parity.
+Era marks: every r2 BATCH-trace leg echoes index-churn/index-val
+(bulk-mode legs run no batch trace and carry neither knob); batch
+runs without those echoes predate the axes.
+
+## Pre-reframe collections (m*/j1 — superseded, twice over)
+
+(Everything in this section predates BOTH the MVCC reframe and the
+index-churn era; its headline numbers describe a retired trace and a
+pre-reclamation engine — nothing here reads as r2.)
+
+EVERY run in this section is SUPERSEDED by the MVCC reframe (charter
 §Superseded runs): they predate the encoding-fidelity arms (default
 comparer, unframed keys, minimum-format store, WAL-on-only) and the
 logical-op trace (per-op HLC, shared denominator, collapsed index
@@ -8,12 +43,6 @@ hash), and all ran the direct tail only (txn-frac 0 — the intent
 lifecycle did not exist). They remain as committed history with
 their configs echoed in-file; the reframed matrix replaces them.
 
-Raw arm outputs, one file per run; every knob that shaped a run is
-echoed inside its file (self-describing per the harness contract).
-Collected on the quiet box (Hetzner AMD Ryzen 5 3600, /root/pando-git
-at the engine commit named in each collection's commit message). The
-swap decision is reasoned from the joint table per
-docs/issues/pebble-comparison.md.
 
 - m1-*: pando alone, Measurement 1 (write amplification,
   durable-semantics commit latency, throughput) across the epsilon
@@ -35,7 +64,38 @@ full write rate in growth (~400KB/batch vs ~45KB trend) and slows the
 write path 3-7x while held; post-release the engine returns to trend
 with sub-GB residual still being trimmed.
 
-## r1-* — the reframed collection (charter as of 3d81645)
+### The superseded joint headline (pre-reframe)
+
+Headline (joint M1, identical 30k-batch trace, ~90% version-append):
+
+| | amp (with WAL) | amp (no WAL) | p50 | p99 | batches/s | file |
+|---|---|---|---|---|---|---|
+| pebble raft | 6.94 | 5.93 | 27.8µs | 4.0ms | 2084 | 618MB |
+| pando raft | 16.86 | — | 355µs | 50.6ms | 813 | 1.33GB |
+| pebble sync | 12.70 | 11.69 | 2.81ms | 11.3ms | 245 | 623MB |
+| pando sync | 16.79 | — | 10.4ms | 14.9ms | 94 | 1.28GB |
+| pebble 120k | 9.53 | 8.52 | 27.6µs | 13.3ms | 975 | 2.39GB |
+
+Read the table with its own caveats (each carried inside the files):
+Pebble's latency columns exclude ALL flush/compaction work (background
+threads) while pando pays every page write inline — the 30k Pebble
+raft run also ends with 503MB of compaction debt outstanding, and the
+120k run with 1.76GB, i.e. the debt does NOT plateau at this write
+rate under the default single compactor: amp climbs (6.94 → 9.53 and
+rising as debt converts) and throughput halves (2084 → 975) as the
+LSM deepens, while pando's numbers are already steady-state (its
+growth slope is flat and reclaim is live). pando's p99 in the raft
+row is the checkpoint (~51ms every 64 batches) landing inside the
+triggering batch; Pebble's equivalent cost is invisible to sampling.
+The durable-commit comparison is the sync rows: 2.8ms vs 10.4ms p50.
+
+## r1-* — the reframed collection (superseded as baseline by r2)
+
+(Pre-index-churn era: the trace then modeled index maintenance as
+same-key version re-insert, and pando's m1 AND m3 legs ran
+maintenance-off — index columns, read numbers, and
+cross-collection deltas are not comparable with r2. Retained as
+committed history.)
 
 Both arms under production fidelity: per-arm encoders, Pebble split
 comparer + bloom + HLC collector at FormatNewest, intent lifecycle
@@ -135,28 +195,3 @@ cell (Pebble: 94.9µs now, 953µs past). The full trade per config:
 Whether the 3.5x index-read tax buys the -10.6% amp / -24% batch
 p50 is a workload-mix question — both sides of the trade are now
 measured.
-
-## Superseded collections (pre-reframe)
-
-Headline (joint M1, identical 30k-batch trace, ~90% version-append):
-
-| | amp (with WAL) | amp (no WAL) | p50 | p99 | batches/s | file |
-|---|---|---|---|---|---|---|
-| pebble raft | 6.94 | 5.93 | 27.8µs | 4.0ms | 2084 | 618MB |
-| pando raft | 16.86 | — | 355µs | 50.6ms | 813 | 1.33GB |
-| pebble sync | 12.70 | 11.69 | 2.81ms | 11.3ms | 245 | 623MB |
-| pando sync | 16.79 | — | 10.4ms | 14.9ms | 94 | 1.28GB |
-| pebble 120k | 9.53 | 8.52 | 27.6µs | 13.3ms | 975 | 2.39GB |
-
-Read the table with its own caveats (each carried inside the files):
-Pebble's latency columns exclude ALL flush/compaction work (background
-threads) while pando pays every page write inline — the 30k Pebble
-raft run also ends with 503MB of compaction debt outstanding, and the
-120k run with 1.76GB, i.e. the debt does NOT plateau at this write
-rate under the default single compactor: amp climbs (6.94 → 9.53 and
-rising as debt converts) and throughput halves (2084 → 975) as the
-LSM deepens, while pando's numbers are already steady-state (its
-growth slope is flat and reclaim is live). pando's p99 in the raft
-row is the checkpoint (~51ms every 64 batches) landing inside the
-triggering batch; Pebble's equivalent cost is invisible to sampling.
-The durable-commit comparison is the sync rows: 2.8ms vs 10.4ms p50.

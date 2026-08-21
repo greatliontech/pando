@@ -166,14 +166,18 @@ Derived from docs/specs/overview.md and docs/specs/file-format.md.
       knee and the tuned arm. The depth dial is per-tree,
       registry-persisted, default 0; both sides priced, the default
       settled by consumer workload mix like the epsilon dial.)
-- [ ] 16d. Final collection on the settled engine (one spend, after
+- [x] 16d. Final collection on the settled engine (one spend, after
       EVERY engine-changing chunk above, 16l included) + results
       corpus rewrite (README, JOINT.md). Pando index arms: the
       shipped DEFAULT (epsilon off — the corpus-bias guard),
       index-high depth 1 (the pre-chain remedy, the chain's marginal
       contribution), index-high depth 8 (the tuned arm the 16l gate
       picked). Per-chunk bench gates remain regression gates only,
-      never collections.
+      never collections. (Landed: 41 legs, zero failures; the r2
+      corpus is the reference baseline — tuned-arm amp 9.49 vs
+      pebble 6.53, during-pin growth at 0.65-0.81x trend at 5m/15m
+      with reclaim-to-trend at release, point reads up to 10x, bulk
+      parity; JOINT.md carries the synthesis.)
 - [ ] 17. Close-out gate: disposition every open item, retarget
       `Lands:` lines, delete this plan. The successor plan opens
       under the first-principles charter: the storage-strategy seam

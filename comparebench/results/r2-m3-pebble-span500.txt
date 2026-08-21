@@ -1,0 +1,50 @@
+2026/08/21 22:58:03 Found 0 WALs
+arm=pebble
+  batch-ops=16
+  batches=30000
+  checkpoint-every=64
+  chg-horizon-frac=0.1
+  doc-bytes=256-2048
+  efos=false
+  index-churn=0.50 (diff-based index maintenance: churned slot = tombstone version + new-key insert, unchanged slot writes nothing; a bracket knob — runs differing here are NOT index-volume-comparable, and every run before this axis modeled index maintenance as same-key version re-insert)
+  index-per-doc=2
+  index-val=24 (0 = contract empty value, >=8 = covering blob; runs differing here are NOT index-volume-comparable)
+  layout-note=one merged keyspace (prefix-disjoint); pando uses per-class trees — each engine's native idiom
+  logical-keys=50000
+  past-frac=0.5
+  pebble-options=mvcc config at format=024 (split comparer, prefix bloom 10 bits/key, HLC block-property collector — mvcc.go): memtable=4194304 l0-compaction-threshold=4 lbase-max=67108864 cache=8388608 compaction-concurrency=1-1 disable-wal=false; default compression (corpus is rng-incompressible by design)
+  pebble-version=v2.1.6
+  pin=0s
+  point-count=2000
+  read-phase=true
+  sample-every=150
+  scan-count=2000
+  scan-span=500
+  sync=wal-nosync + cadence Sync (today's protodb shape; the WAL duplicates tugboat's log — see the no-wal column)
+  trace-seed=48879
+  txn-frac=0.90 (txn-writes=1 per record, resolve-delay=1; runs differing on any of these are NOT write-amp-comparable)
+  wal-mode=nosync
+  with-chg=true (runs differing here are NOT write-amp-comparable)
+logical=1191078637 phys=7833073206 writeamp=6.58 file=642754618
+latency p50=112.864µs p99=39.035714ms throughput=562 batches/s
+logical-denominators: encoded=1191078637 (per-arm encoding — the writeamp= headline; arms' encodings differ, so cross-arm writeamp= compares different denominators) | content=1154518686 writeamp-content=6.78 (encoding-free cross-arm denominator: class-local key + value)
+repeat-write-fraction=0.896 (version-append share of doc writes)
+intent-writes=432208 of 480000 initiated doc writes, txn-records=432193 (the intent tail: set + resolve-delete per write, record set/delete per txn; committed versions=479985 — intents unresolved at run end never commit)
+txn-model: one txn record per 1 intent writes (a MODELING choice, not a protodb constant — real transactions span many writes), and resolves stay PER-WRITE, spread over batches — the 1PC all-intents-in-one-commit-entry burst shape is a tracked unbuilt axis; the intent/tombstone churn axis moved the two arms' write-amps in OPPOSITE directions when measured, so bracket -txn-frac/-txn-writes rather than reading one setting as the verdict
+stack-view: phys-with-wal=7833073206 (amp 6.58) | phys-no-wal=6629282432 (amp 5.57) | wal=1203790774 flush=657333076 compact=5971949356 ingest=0 | wal is Pebble's derived estimate (L0 bytes-in + live WAL size), not measured device bytes
+durable-floor barriers=468 p50=16.230066ms p99=85.572795ms (full Sync commit incl. batch apply — NOT directly comparable to pando's barrier-pure checkpoint column; cost also inside the triggering batch's sample)
+compact-debt-at-end=0 bytes (deferred LSM work not yet in the compacted column; under the default single compactor a fast writer holds a NONZERO plateau — steady state means stable across runs, not zero)
+note: the headline latency line is the PRE-PIN window (whole run when no pin); Physical/writeamp above use the WITH-WAL column — the stack view line carries both; file= includes Pebble's WAL and unreclaimed obsolete files (pando has neither)
+note: Pebble defers flush+compaction to background threads — that work appears in NO latency sample here, while pando pays its page writes inline at commit/checkpoint; weigh the latency columns with the phys columns, not alone
+growth-slope bytes/batch (least-squares): overall=21248
+logical-scan (read_ts=now): 2000 scans x 500 keys -> 994605 visible entries, p50=1.044629ms p99=29.241775ms, 230596 visible-entries/s
+logical-scan (read_ts=past 50%): 2000 scans x 500 keys -> 994576 visible entries, p50=7.944449ms p99=10.608332ms, 64026 visible-entries/s
+index-scan (read_ts=now): 2000 scans x 500 keys -> 189782 visible entries, p50=188.466µs p99=238.066µs, 486349 visible-entries/s
+index-scan (read_ts=past 50%): 2000 scans x 500 keys -> 342705 visible entries, p50=3.349032ms p99=6.091308ms, 46580 visible-entries/s
+point-read (read_ts=now): hits=2000 (p50=21.241µs p99=35.931µs) misses=0 (p50=n/a p99=n/a), 48735 reads/s (hit rate depends on -batches; not comparable across run lengths)
+point-read (read_ts=past 50%): hits=1990 (p50=26.031µs p99=44.851µs) misses=10 (p50=15.94µs p99=23.181µs), 38459 reads/s (hit rate depends on -batches; not comparable across run lengths)
+point-read posture: per-read NewIter(prefix bounds)+SeekPrefixGE+value copy+Close with the seek key built inside the timed window — protodb's production per-call Get shape; no iterator reuse across reads
+changed-since-T (warm, trailing 10%): 48006 entries in 7.389584ms, 6496441 entries/s
+read-fingerprint: scan=137b3c7242e8d815(n=994605) scan-past=91b87fcba9f2e4e7(n=994576) idx-scan=040628650e38d357(n=189782) idx-scan-past=94d4f10d7b70f666(n=342705) point=881c0f9ff3e6e755(n=2000) point-past=df53174705f9d5b1(n=2000) chg=3ad1ea1350fbc974(n=48006) (cross-arm oracle over logical key + value records: both arms must print identical columns on the identical trace — a divergence is a read-correctness fault, not a perf difference; computed in an untimed verification pass)
+bloom-filter: hits=2736 misses=3172 (nonzero hits = SeekPrefixGE pruned sstables via the prefix bloom — K5 evidenced at run time)
+txn-residue: intent=15 fp=5fbe704a13272903 txn=14 fp=0c803b890d81ec50 (cross-arm oracle: deterministic trace ⇒ identical residue on both arms; a divergence is a delete-path fault)

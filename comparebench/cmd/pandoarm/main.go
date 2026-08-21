@@ -49,7 +49,7 @@ func main() {
 	txnFrac := flag.Float64("txn-frac", 0, "share of doc writes routed through the replicated intent tail (intent set -> resolve+delete+txn record; NOT write-amp-comparable across different values)")
 	txnWrites := flag.Int("txn-writes", 1, "intent writes per transaction record (the txn-record-churn bracket knob)")
 	indexChurn := flag.Float64("index-churn", 0.5, "per-slot probability a repeat doc write changed that indexed value (diff-based maintenance: churn = tombstone version + new-key insert, unchanged = nothing; a bracket knob — runs with different values are NOT index-volume-comparable)")
-	sidecarDepth := flag.Int("sidecar-depth", 1, "sidecar chain bound under -epsilon high (1 = the single-sidecar shape; k = spill chains of up to k pages — the 16l deep-buffering axis)")
+	sidecarDepth := flag.Int("sidecar-depth", 1, "sidecar chain bound under -epsilon high (1 = the single-sidecar shape; k = spill chains of up to k pages — the deep-buffering axis)")
 	indexVal := flag.Int("index-val", 24, "index entry value bytes: 0 = the contract's empty non-covering value, >= 8 = a covering blob (default 24 — the covering model); bracket {0, 24} when gating on index volume; runs differing here are NOT index-volume-comparable")
 	bulk := flag.Int("bulk", 0, "bulk-build mode: Load this many sorted pairs through the fresh-region builder and exit (the snapshot-install shape; rival: Pebble SST ingest)")
 	bulkPayload := flag.Int("bulk-payload", 512, "bulk mode: payload bytes per pair")
@@ -679,7 +679,7 @@ func main() {
 		rep.Config["epsilon-trees"] = *epsilonTrees
 	}
 	if *epsilon == "high" {
-		rep.Config["sidecar-depth"] = fmt.Sprintf("%d (spill chain bound — the 16l deep-buffering axis; runs differing here are NOT write-amp-comparable)", *sidecarDepth)
+		rep.Config["sidecar-depth"] = fmt.Sprintf("%d (spill chain bound — the deep-buffering axis; runs differing here are NOT write-amp-comparable)", *sidecarDepth)
 	}
 	maps.Copy(rep.Config, harness.TraceConfig(tcfg))
 	rep.Config["read-phase"] = *readPhase

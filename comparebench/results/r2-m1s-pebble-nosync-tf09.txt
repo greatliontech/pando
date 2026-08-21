@@ -1,0 +1,35 @@
+2026/08/21 19:17:34 Found 0 WALs
+arm=pebble
+  batch-ops=16
+  batches=120000
+  checkpoint-every=64
+  doc-bytes=256-2048
+  efos=false
+  index-churn=0.50 (diff-based index maintenance: churned slot = tombstone version + new-key insert, unchanged slot writes nothing; a bracket knob — runs differing here are NOT index-volume-comparable, and every run before this axis modeled index maintenance as same-key version re-insert)
+  index-per-doc=2
+  index-val=24 (0 = contract empty value, >=8 = covering blob; runs differing here are NOT index-volume-comparable)
+  layout-note=one merged keyspace (prefix-disjoint); pando uses per-class trees — each engine's native idiom
+  logical-keys=50000
+  pebble-options=mvcc config at format=024 (split comparer, prefix bloom 10 bits/key, HLC block-property collector — mvcc.go): memtable=4194304 l0-compaction-threshold=4 lbase-max=67108864 cache=8388608 compaction-concurrency=1-1 disable-wal=false; default compression (corpus is rng-incompressible by design)
+  pebble-version=v2.1.6
+  pin=0s
+  read-phase=false
+  sample-every=600
+  sync=wal-nosync + cadence Sync (today's protodb shape; the WAL duplicates tugboat's log — see the no-wal column)
+  trace-seed=48879
+  txn-frac=0.90 (txn-writes=1 per record, resolve-delay=1; runs differing on any of these are NOT write-amp-comparable)
+  wal-mode=nosync
+  with-chg=true (runs differing here are NOT write-amp-comparable)
+logical=4759769010 phys=39151356358 writeamp=8.23 file=2453890086
+latency p50=112.373µs p99=52.080957ms throughput=362 batches/s
+logical-denominators: encoded=4759769010 (per-arm encoding — the writeamp= headline; arms' encodings differ, so cross-arm writeamp= compares different denominators) | content=4613602138 writeamp-content=8.49 (encoding-free cross-arm denominator: class-local key + value)
+repeat-write-fraction=0.974 (version-append share of doc writes)
+intent-writes=1728000 of 1920000 initiated doc writes, txn-records=1727984 (the intent tail: set + resolve-delete per write, record set/delete per txn; committed versions=1919984 — intents unresolved at run end never commit)
+txn-model: one txn record per 1 intent writes (a MODELING choice, not a protodb constant — real transactions span many writes), and resolves stay PER-WRITE, spread over batches — the 1PC all-intents-in-one-commit-entry burst shape is a tracked unbuilt axis; the intent/tombstone churn axis moved the two arms' write-amps in OPPOSITE directions when measured, so bracket -txn-frac/-txn-writes rather than reading one setting as the verdict
+stack-view: phys-with-wal=39151356358 (amp 8.23) | phys-no-wal=34340758704 (amp 7.21) | wal=4810597654 flush=2627613590 compact=31713145114 ingest=0 | wal is Pebble's derived estimate (L0 bytes-in + live WAL size), not measured device bytes
+durable-floor barriers=1875 p50=23.121746ms p99=79.774446ms (full Sync commit incl. batch apply — NOT directly comparable to pando's barrier-pure checkpoint column; cost also inside the triggering batch's sample)
+compact-debt-at-end=1609552698 bytes (deferred LSM work not yet in the compacted column; under the default single compactor a fast writer holds a NONZERO plateau — steady state means stable across runs, not zero)
+note: the headline latency line is the PRE-PIN window (whole run when no pin); Physical/writeamp above use the WITH-WAL column — the stack view line carries both; file= includes Pebble's WAL and unreclaimed obsolete files (pando has neither)
+note: Pebble defers flush+compaction to background threads — that work appears in NO latency sample here, while pando pays its page writes inline at commit/checkpoint; weigh the latency columns with the phys columns, not alone
+growth-slope bytes/batch (least-squares): overall=20372
+txn-residue: intent=16 fp=3d0243da2faca298 txn=14 fp=9df9bd19fd6ce046 (cross-arm oracle: deterministic trace ⇒ identical residue on both arms; a divergence is a delete-path fault)

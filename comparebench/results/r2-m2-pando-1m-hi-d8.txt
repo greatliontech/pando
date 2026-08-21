@@ -1,0 +1,40 @@
+arm=pando
+  anchored=true
+  batch-ops=16
+  batches=120000
+  checkpoint-every=64
+  doc-bytes=256-2048
+  epsilon=high
+  epsilon-trees=index
+  index-churn=0.50 (diff-based index maintenance: churned slot = tombstone version + new-key insert, unchanged slot writes nothing; a bracket knob — runs differing here are NOT index-volume-comparable, and every run before this axis modeled index maintenance as same-key version re-insert)
+  index-per-doc=2
+  index-val=24 (0 = contract empty value, >=8 = covering blob; runs differing here are NOT index-volume-comparable)
+  logical-keys=50000
+  maint-budget=512
+  maint-interval=50ms
+  maintenance=true
+  pagesize=4096
+  pin=1m0s
+  read-phase=false
+  sample-every=600
+  sidecar-depth=8 (spill chain bound — the 16l deep-buffering axis; runs differing here are NOT write-amp-comparable)
+  trace-seed=48879
+  txn-frac=0.90 (txn-writes=1 per record, resolve-delay=1; runs differing on any of these are NOT write-amp-comparable)
+  with-chg=true (runs differing here are NOT write-amp-comparable)
+logical=4682744002 phys=49765429088 writeamp=10.63 file=5706158080
+latency p50=395.091µs p99=56.350155ms throughput=258 batches/s
+logical-denominators: encoded=4682744002 (per-arm encoding — the writeamp= headline; arms' encodings differ, so cross-arm writeamp= compares different denominators) | content=4613602138 writeamp-content=10.79 (encoding-free cross-arm denominator: class-local key + value)
+repeat-write-fraction=0.974 (version-append share of doc writes)
+intent-writes=1728000 of 1920000 initiated doc writes, txn-records=1727984 (the intent tail: set + resolve-delete per write, record set/delete per txn; committed versions=1919984 — intents unresolved at run end never commit)
+txn-model: one txn record per 1 intent writes (a MODELING choice, not a protodb constant — real transactions span many writes), and resolves stay PER-WRITE, spread over batches — the 1PC all-intents-in-one-commit-entry burst shape is a tracked unbuilt axis; the intent/tombstone churn axis moved the two arms' write-amps in OPPOSITE directions when measured, so bracket -txn-frac/-txn-writes rather than reading one setting as the verdict
+reused-pages=10516774 released-pages=197 (reclaim active iff > 0)
+maint: steps=9448 skips=6878 tail-free=5 relocated=173459 (full walks = steps - skips)
+tree-pages: chg=460916 data=6864961 index=2115362 intent=1956679 meta=120077 txn=240061 registry=121368 rpl=270265 | attributed=49765126144 bytes of 49765433344 whole-open written (residual = meta slots + checkpoint republication; tree counts are alloc-time upper bounds, whole-open — not windowable to the pin phases)
+tree-page-kinds: chg=leaf:149823,branch:311093,sidecar:0,ovf:0,bulk:0 data=leaf:3177013,branch:3561734,sidecar:0,ovf:126214,bulk:0 index=leaf:954817,branch:765931,sidecar:394614,ovf:0,bulk:0 intent=leaf:1544517,branch:240090,sidecar:0,ovf:172072,bulk:0 meta=leaf:120077,branch:0,sidecar:0,ovf:0,bulk:0 txn=leaf:240061,branch:0,sidecar:0,ovf:0,bulk:0 registry=leaf:121368,branch:0,sidecar:0,ovf:0,bulk:0 (kinds sum to each tree's count; a buffered tree's branch column is its buffer churn; page PRODUCTION, not write-path writes — under -maintenance, relocation copies land in the same columns, so bracket against a maintenance-off run to separate them)
+checkpoints=1875 checkpoint-p50=44.371094ms checkpoint-p99=110.674691ms (cost also inside the triggering batch's sample)
+note: phys excludes Close()'s tail writes; file includes them; the headline latency line is the PRE-PIN window (whole run when no pin)
+txn-residue: intent=16 fp=3d0243da2faca298 txn=14 fp=9df9bd19fd6ce046 (cross-arm oracle: deterministic trace ⇒ identical residue on both arms; a divergence is a delete-path fault)
+pin: sizeAtPin=1340190720 sizeAtRelease=2325319680 growthDuringPin=985128960 heldFor=1m0.003643971s release-drain=420ns
+latency-by-window: pre p50=395.091µs p99=56.350155ms | during-pin p50=2.445849ms p99=80.067705ms | post-release p50=475.143µs p99=58.545127ms
+reclaim-to-trend: not reached in-run; residual-overhead-at-end=386018607 bytes over trend
+growth-slope bytes/batch (least-squares): pre-pin=44208 during-pin=83879 post-release=41009
