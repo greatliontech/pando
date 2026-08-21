@@ -17,6 +17,36 @@ be pulled in; a bare number names a chunk of the active plan
   apply-batch pattern and space amplification under a long-lived pin,
   pando vs Pebble on identical traces; further comparisons and the swap
   acceptance parked alongside. *Lands: 15.*
+- **Storage-strategy research program** (user direction, 2026-08-21:
+  per-tree strategies under one commit/snapshot/reclamation plane;
+  every direction runs the spike-first method with pre-stated kill
+  criteria; all sequenced behind the final collection and the swap
+  decision):
+  - **[storage-strategy-seam](storage-strategy-seam.md)** — the one
+    specced contract any per-tree strategy implements (COW, walk
+    completeness, conservation, isolation, registry config, DST) plus
+    the composition rules; the prerequisite chunk of any strategy
+    plan. *Lands: user decision.*
+  - **[per-tree-page-geometry](per-tree-page-geometry.md)** — small/
+    variable pages against COW granularity itself; measurement-first
+    spike, kill vs the depth-8 chain baseline. *Lands: user decision.*
+  - **[index-leaf-encodings](index-leaf-encodings.md)** — trie and
+    posting-run leaf layouts for space and scan locality (not
+    COW-count). *Lands: user decision.*
+  - **[leaf-delta-consolidation](leaf-delta-consolidation.md)** —
+    durable leaf-attached delta runs with a consolidation-length
+    dial; competes with deep chains for the same budget. *Lands:
+    user decision.*
+  - **[log-structured-index-tree](log-structured-index-tree.md)** —
+    the LSM shape adopted per-tree for the keyspace class it wins;
+    the largest lift, the decisive-number bar. *Lands: user
+    decision.*
+  - **[page-transforms](page-transforms.md)** — per-tree compression
+    and encrypt-at-rest at one transform seam; the opt-in axis that
+    trades zero-copy for owned-bytes reads. *Lands: user decision.*
+  - **[history-store-split](history-store-split.md)** — cold version
+    migration out of hot trees; retires without a prototype if the
+    measured hot-leaf cold fraction is small. *Lands: user decision.*
 - **[wedge-starvation-fixture](wedge-starvation-fixture.md)** — the
   defrag wedge path's rotation recording (+1 past the stuck tree)
   has no enforcing fixture; needs a deterministic
