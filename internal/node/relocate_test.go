@@ -164,8 +164,9 @@ func TestRemapExtentsProperty(t *testing.T) {
 // TestExtentRefsProperty pins the read-only reference scan to the
 // decode walks: over generated pages of every layout, ExtentRefs /
 // SepExtentRefs must enumerate exactly the references DecodeAll
-// surfaces — same pages, same lengths, same multiset — while never
-// touching the page (byte-identical before and after). The scan
+// surfaces — same pages, same lengths, same SEQUENCE (visit promises
+// entry order) — while never touching the page (byte-identical
+// before and after). The scan
 // shares its traversal with RemapExtents, so the remap property test
 // and this one pin the shared walk from both sides.
 func TestExtentRefsProperty(t *testing.T) {
@@ -180,18 +181,21 @@ func TestExtentRefsProperty(t *testing.T) {
 		for i := 0; i < n; i++ {
 			k := []byte(fmt.Sprintf("key/%06d/%08x", i, rng.Uint32()))
 			e := Entry{Key: k}
-			switch i % 4 {
-			case 0:
-				e.Val = []byte(fmt.Sprintf("val-%d", i))
-			case 1:
-				e.ValExt = &ExtentRef{Page: PageID(1000 + i), Len: uint64(200 + i)}
-			case 2:
+			// Overflow keys force restarts, so they are SPACED (every
+			// 8th) wider than GroupTarget and most other entries carry
+			// value extents: plain restart groups then hold RUNS of
+			// delta refs, and the sequence pin covers intra-group
+			// order, not just group order.
+			switch {
+			case i%8 == 5:
 				long := append(k, bytes.Repeat([]byte{byte(i)}, 60)...)
 				e.Key = long
 				e.KeyExt = &KeyExtentRef{Page: PageID(5000 + i), Len: uint32(len(long))}
 				e.ValExt = &ExtentRef{Page: PageID(9000 + i), Len: uint64(100 + i)}
-			case 3:
-				e.Val = bytes.Repeat([]byte{0xAB}, 40+i%17)
+			case i%8 == 0:
+				e.Val = []byte(fmt.Sprintf("val-%d", i))
+			default:
+				e.ValExt = &ExtentRef{Page: PageID(1000 + i), Len: uint64(200 + i)}
 			}
 			es = append(es, e)
 		}
@@ -217,25 +221,28 @@ func TestExtentRefsProperty(t *testing.T) {
 				}
 				orig := append([]byte(nil), page...)
 				var kb []byte
-				want := map[ref]int{}
+				// SEQUENCE equality, not multiset: visit promises refs
+				// in entry order, and the scan must deliver exactly
+				// the decode's order.
+				var want []ref
 				l.DecodeAll(c, page, &kb, func(_, _ []byte, ke *KeyExtentRef, ve *ExtentRef) {
 					if ke != nil {
-						want[ref{ke.Page, uint64(ke.Len), true}]++
+						want = append(want, ref{ke.Page, uint64(ke.Len), true})
 					}
 					if ve != nil {
-						want[ref{ve.Page, ve.Len, false}]++
+						want = append(want, ref{ve.Page, ve.Len, false})
 					}
 				})
-				got := map[ref]int{}
+				var got []ref
 				l.ExtentRefs(c, page,
-					func(ke KeyExtentRef) { got[ref{ke.Page, uint64(ke.Len), true}]++ },
-					func(ve ExtentRef) { got[ref{ve.Page, ve.Len, false}]++ })
+					func(ke KeyExtentRef) { got = append(got, ref{ke.Page, uint64(ke.Len), true}) },
+					func(ve ExtentRef) { got = append(got, ref{ve.Page, ve.Len, false}) })
 				if len(got) != len(want) {
-					t.Fatalf("%T trial %d: %d distinct refs scanned, decode surfaces %d", l, trial, len(got), len(want))
+					t.Fatalf("%T trial %d: %d refs scanned, decode surfaces %d", l, trial, len(got), len(want))
 				}
-				for r, n := range want {
-					if got[r] != n {
-						t.Fatalf("%T trial %d: ref %+v scanned %d times, decode surfaces %d", l, trial, r, got[r], n)
+				for i := range want {
+					if got[i] != want[i] {
+						t.Fatalf("%T trial %d: ref %d scanned as %+v, decode surfaces %+v", l, trial, i, got[i], want[i])
 					}
 				}
 				if !bytes.Equal(page, orig) {
@@ -270,26 +277,27 @@ func TestExtentRefsProperty(t *testing.T) {
 				// n ≡ 0 mod 3 puts an overflow separator at the LAST
 				// slot (i%3==2 at i=n-1), covering the sentinel
 				// arithmetic segbSlot(c, page, i+1) at the boundary.
-				n := b.Build(c, page, seps(6+trial*3), 1)
-				if n == 0 {
-					t.Fatal("build placed nothing")
+				ss := seps(6 + trial*3)
+				n := b.Build(c, page, ss, 1)
+				if n != len(ss) {
+					t.Fatalf("build placed %d of %d — the last-slot overflow coverage claim is void", n, len(ss))
 				}
 				orig := append([]byte(nil), page...)
 				var kb []byte
-				want := map[ref]int{}
+				var want []ref
 				b.DecodeAll(c, page, &kb, func(s Sep) {
 					if s.KeyExt != nil {
-						want[ref{s.KeyExt.Page, uint64(s.KeyExt.Len), true}]++
+						want = append(want, ref{s.KeyExt.Page, uint64(s.KeyExt.Len), true})
 					}
 				})
-				got := map[ref]int{}
-				b.SepExtentRefs(c, page, func(ke KeyExtentRef) { got[ref{ke.Page, uint64(ke.Len), true}]++ })
+				var got []ref
+				b.SepExtentRefs(c, page, func(ke KeyExtentRef) { got = append(got, ref{ke.Page, uint64(ke.Len), true}) })
 				if len(got) != len(want) {
-					t.Fatalf("%T trial %d: %d distinct refs scanned, decode surfaces %d", b, trial, len(got), len(want))
+					t.Fatalf("%T trial %d: %d refs scanned, decode surfaces %d", b, trial, len(got), len(want))
 				}
-				for r, n := range want {
-					if got[r] != n {
-						t.Fatalf("%T trial %d: ref %+v scanned %d times, decode surfaces %d", b, trial, r, got[r], n)
+				for i := range want {
+					if got[i] != want[i] {
+						t.Fatalf("%T trial %d: ref %d scanned as %+v, decode surfaces %+v", b, trial, i, got[i], want[i])
 					}
 				}
 				if !bytes.Equal(page, orig) {
@@ -298,4 +306,67 @@ func TestExtentRefsProperty(t *testing.T) {
 			}
 		}
 	})
+}
+
+// TestChildrenProperty is the children-vs-decode differential: for
+// every branch layout, the header-only child walk yields exactly the
+// pointer SEQUENCE the full decode surfaces — Ptr0 first, then each
+// separator's pointer in order. Order is load-bearing (the relocation
+// walk's resume indices address children positionally), so the pin is
+// sequence equality, not multiset equality; the walk must also leave
+// the page bytes untouched.
+func TestChildrenProperty(t *testing.T) {
+	c := &Config{PageSize: 4096, GroupTarget: 4, InlineT: 32}
+	if err := c.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	seps := func(n int) []Sep {
+		ss := make([]Sep, 0, n)
+		for i := 0; i < n; i++ {
+			k := []byte(fmt.Sprintf("sep/%06d", i*7))
+			s := Sep{Key: k, Ptr: PageID(100 + i)}
+			if i%3 == 2 {
+				long := append(k, bytes.Repeat([]byte{byte(i)}, 50)...)
+				s.Key = long
+				s.KeyExt = &KeyExtentRef{Page: PageID(7000 + i), Len: uint32(len(long))}
+			}
+			ss = append(ss, s)
+		}
+		return ss
+	}
+	for _, b := range []interface {
+		Build(*Config, []byte, []Sep, PageID) int
+		Ptr0(*Config, []byte) PageID
+		DecodeAll(*Config, []byte, *[]byte, func(Sep))
+		Children(*Config, []byte, func(PageID))
+	}{BranchPlain{}, BranchSegregated{}, BranchBuffered{}} {
+		for trial := 0; trial < 8; trial++ {
+			page := make([]byte, c.PageSize)
+			// n ≡ 0 mod 3 puts an overflow separator at the LAST slot,
+			// covering the pointer offset past a trailing key-extent
+			// record (plain) and the sentinel boundary (segregated).
+			ss := seps(6 + trial*3)
+			n := b.Build(c, page, ss, PageID(42+trial))
+			if n != len(ss) {
+				t.Fatalf("build placed %d of %d — the last-slot overflow coverage claim is void", n, len(ss))
+			}
+			orig := append([]byte(nil), page...)
+			var kb []byte
+			want := []PageID{b.Ptr0(c, page)}
+			b.DecodeAll(c, page, &kb, func(s Sep) { want = append(want, s.Ptr) })
+			var got []PageID
+			b.Children(c, page, func(kid PageID) { got = append(got, kid) })
+			if len(got) != len(want) {
+				t.Fatalf("%T trial %d: %d children walked, decode surfaces %d", b, trial, len(got), len(want))
+			}
+			for i := range want {
+				if got[i] != want[i] {
+					t.Fatalf("%T trial %d: child %d walked as %d, decode surfaces %d", b, trial, i, got[i], want[i])
+				}
+			}
+			if !bytes.Equal(page, orig) {
+				t.Fatalf("%T trial %d: the child walk mutated the page", b, trial)
+			}
+		}
+	}
 }

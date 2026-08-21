@@ -24,11 +24,6 @@ be pulled in; a bare number names a chunk of the active plan
   pin deferral); the collapse is one attainability surface with one
   cadence over it. Scheduling structure only. *Lands: user
   decision.*
-- **[typed-scan-completion](typed-scan-completion.md)** — Reach and
-  the relocation walk's child enumeration still pay full DecodeAll
-  per node; the same visit-offset collapse the ref scan landed
-  finishes them and restores visit.go's one-enumeration claim.
-  *Lands: 16h.*
 - **[oversized-run-relocation](oversized-run-relocation.md)** — an
   extent run longer than the maintenance budget is refused by every
   relocation step forever (a tail holding one never releases; a

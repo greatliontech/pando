@@ -7,19 +7,17 @@ import (
 )
 
 // One structural enumeration serves the whole-footprint walks: the
-// drop walk (visit to retire) and the reach walk (visit to mark —
-// the sweep's reachability, the scrub's itinerary). The traversal
-// shape — branch children via Ptr0 plus DecodeAll, separator key
-// extents, leaf entry key/value extents, sidecar pages on buffered
-// branches — is written once here; a walk that re-implemented it
-// could silently diverge on one element class (a sidecar, a
-// straddling run) and leak or miss pages. The relocation walk is the
-// deliberate exception: it enumerates REFS through the node tier's
-// header-only typed scan (ExtentRefs/SepExtentRefs — full DecodeAll
-// per node per pass measured ~30% of steady-state CPU) and takes
-// only CHILDREN from nodeRefs; divergence between the scan and the
-// decode is pinned per layout by the refs-vs-decode differential
-// (node.TestExtentRefsProperty), which is the guard this split
+// drop walk (visit to retire), the reach walk (visit to mark — the
+// sweep's reachability, the scrub's itinerary), and the relocation
+// walk's descent. Every element class rides the node tier's
+// header-only typed scans — ExtentRefs/SepExtentRefs for extent
+// references, Children for branch descent — so no walk pays key
+// reconstruction for structure, and no walk re-implements a traversal
+// that could silently diverge on one element class (a sidecar, a
+// straddling run) and leak or miss pages. The scans mirror the decode
+// bodies; the per-layout refs-vs-decode and children-vs-decode
+// differentials (node.TestExtentRefsProperty,
+// node.TestChildrenProperty) are the guard the whole arrangement
 // stands on.
 
 // visitFuncs receives a subtree's elements in deterministic DFS order:
@@ -29,17 +27,32 @@ import (
 // insensitive to that timing (retirement only accumulates in the
 // batch), and post-order is chosen because a pre-order leave could
 // never serve a consumer needing completed-subtree semantics — node is
-// the pre-order hook. Nil callbacks are skipped.
+// the pre-order hook. Nil node/sidecar/leave callbacks are skipped;
+// nil keyExt/valExt are replaced by no-ops at the walk root.
 type visitFuncs struct {
-	node    func(id node.PageID)         // pre-order, every node page
-	keyExt  func(ref *node.KeyExtentRef) // leaf entry and separator key extents
-	valExt  func(ref node.ExtentRef)     // leaf entry value extents
-	sidecar func(sid node.PageID)        // once per linking branch
-	leave   func(id node.PageID)         // post-order, every node page
+	node    func(id node.PageID)        // pre-order, every node page
+	keyExt  func(ref node.KeyExtentRef) // leaf entry and separator key extents
+	valExt  func(ref node.ExtentRef)    // leaf entry value extents
+	sidecar func(sid node.PageID)       // once per linking branch
+	leave   func(id node.PageID)        // post-order, every node page
 }
 
-// visit walks the subtree at id, dispatching every element to f.
+// visit walks the subtree at id, dispatching every element to f. The
+// nil-callback defaults install ONCE here — writing through the
+// caller's *visitFuncs, which every caller builds fresh — so the
+// recursion passes f's fields straight into the node-tier scans and
+// a walk costs no per-node adapter allocations.
 func (t *Tree) visit(id node.PageID, depth int, f *visitFuncs) error {
+	if f.keyExt == nil {
+		f.keyExt = func(node.KeyExtentRef) {}
+	}
+	if f.valExt == nil {
+		f.valExt = func(node.ExtentRef) {}
+	}
+	return t.visitRec(id, depth, f)
+}
+
+func (t *Tree) visitRec(id node.PageID, depth int, f *visitFuncs) error {
 	if depth > maxDepth {
 		return fmt.Errorf("%w: tree walk exceeded depth %d", ErrCorrupt, maxDepth)
 	}
@@ -51,7 +64,7 @@ func (t *Tree) visit(id node.PageID, depth int, f *visitFuncs) error {
 		f.node(id)
 	}
 	if isLeaf {
-		t.nodeRefs(b, true, f.keyExt, f.valExt, nil)
+		t.leaf.ExtentRefs(&t.cfg, b, f.keyExt, f.valExt)
 		if f.leave != nil {
 			f.leave(id)
 		}
@@ -62,12 +75,13 @@ func (t *Tree) visit(id node.PageID, depth int, f *visitFuncs) error {
 			f.sidecar(sid)
 		}
 	}
+	t.branch.SepExtentRefs(&t.cfg, b, f.keyExt)
 	var kids []node.PageID
-	t.nodeRefs(b, false, f.keyExt, f.valExt, func(kid node.PageID) {
+	t.branch.Children(&t.cfg, b, func(kid node.PageID) {
 		kids = append(kids, kid)
 	})
 	for _, kid := range kids {
-		if err := t.visit(kid, depth+1, f); err != nil {
+		if err := t.visitRec(kid, depth+1, f); err != nil {
 			return err
 		}
 	}
@@ -75,33 +89,4 @@ func (t *Tree) visit(id node.PageID, depth int, f *visitFuncs) error {
 		f.leave(id)
 	}
 	return nil
-}
-
-// nodeRefs enumerates one node page's extent refs and (for branches)
-// children in a single decode pass. Nil callbacks are skipped; kid
-// receives Ptr0 first, then each separator's pointer in order.
-func (t *Tree) nodeRefs(b []byte, isLeaf bool, keyExt func(*node.KeyExtentRef), valExt func(node.ExtentRef), kid func(node.PageID)) {
-	t.kb = t.kb[:0]
-	if isLeaf {
-		t.leaf.DecodeAll(&t.cfg, b, &t.kb, func(k, v []byte, ke *node.KeyExtentRef, ve *node.ExtentRef) {
-			if ke != nil && keyExt != nil {
-				keyExt(ke)
-			}
-			if ve != nil && valExt != nil {
-				valExt(*ve)
-			}
-		})
-		return
-	}
-	if kid != nil {
-		kid(t.branch.Ptr0(&t.cfg, b))
-	}
-	t.branch.DecodeAll(&t.cfg, b, &t.kb, func(s node.Sep) {
-		if s.KeyExt != nil && keyExt != nil {
-			keyExt(s.KeyExt)
-		}
-		if kid != nil {
-			kid(s.Ptr)
-		}
-	})
 }

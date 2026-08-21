@@ -802,7 +802,7 @@ func (t *Tree) removeEmpty(path []level, emptyID node.PageID) error {
 		// The first separator's child becomes the below-first child; its
 		// key is no longer stored anywhere.
 		if seps[0].KeyExt != nil {
-			t.retireKeyExtent(seps[0].KeyExt)
+			t.retireKeyExtent(*seps[0].KeyExt)
 		}
 		p0 := seps[0].Ptr
 		if t.branch.Build(&t.cfg, lv.buf, seps[1:], p0) != len(seps)-1 {
@@ -814,7 +814,7 @@ func (t *Tree) removeEmpty(path []level, emptyID node.PageID) error {
 	} else {
 		s := seps[lv.idx]
 		if s.KeyExt != nil {
-			t.retireKeyExtent(s.KeyExt)
+			t.retireKeyExtent(*s.KeyExt)
 		}
 		rest := append(seps[:lv.idx:lv.idx], seps[lv.idx+1:]...)
 		if t.branch.Build(&t.cfg, lv.buf, rest, t.branch.Ptr0(&t.cfg, lv.buf)) != len(rest) {
@@ -840,6 +840,6 @@ func (t *Tree) removeEmpty(path []level, emptyID node.PageID) error {
 // retireKeyExtent retires a key extent's run given its reference — the
 // stored Len is the full key length; the extent holds the bytes past
 // the resident cut.
-func (t *Tree) retireKeyExtent(ke *node.KeyExtentRef) {
+func (t *Tree) retireKeyExtent(ke node.KeyExtentRef) {
 	t.retireExtent(node.ExtentRef{Page: ke.Page, Len: uint64(ke.Len) - uint64(t.inlineT)})
 }

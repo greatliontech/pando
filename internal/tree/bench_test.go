@@ -11,8 +11,9 @@ import (
 )
 
 // benchTree builds an n-entry tree over the arena pager and returns a
-// committed reader plus the key set.
-func benchTree(b *testing.B, lc layoutCase, n int) (*memPager, *Tree, [][]byte) {
+// committed reader plus the key set. val shapes each entry's value
+// (nil = the default small inline rdata).
+func benchTree(b *testing.B, lc layoutCase, n int, val func(i int) []byte) (*memPager, *Tree, [][]byte) {
 	b.Helper()
 	cfg := node.Config{PageSize: 4096, GroupTarget: 16}
 	m := newMemPager(cfg.PageSize)
@@ -20,7 +21,11 @@ func benchTree(b *testing.B, lc layoutCase, n int) (*memPager, *Tree, [][]byte) 
 	keys := make([][]byte, n)
 	for i := 0; i < n; i++ {
 		keys[i] = []byte(fmt.Sprintf("zone%02d.example.com/host-%06d/A", i%8, i))
-		if err := tr.Put(keys[i], []byte(fmt.Sprintf("rdata-%032d", i))); err != nil {
+		v := []byte(fmt.Sprintf("rdata-%032d", i))
+		if val != nil {
+			v = val(i)
+		}
+		if err := tr.Put(keys[i], v); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -34,7 +39,7 @@ func benchTree(b *testing.B, lc layoutCase, n int) (*memPager, *Tree, [][]byte) 
 func BenchmarkTreeGet(b *testing.B) {
 	for _, lc := range layoutCases()[:2] {
 		b.Run(lc.name, func(b *testing.B) {
-			_, rd, keys := benchTree(b, lc, 100_000)
+			_, rd, keys := benchTree(b, lc, 100_000, nil)
 			rng := rand.New(rand.NewPCG(1, 2))
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
@@ -55,7 +60,7 @@ func BenchmarkTreePut(b *testing.B) {
 	for _, lc := range layoutCases()[:2] {
 		b.Run(lc.name, func(b *testing.B) {
 			cfg := node.Config{PageSize: 4096, GroupTarget: 16}
-			m, rd, _ := benchTree(b, lc, 100_000)
+			m, rd, _ := benchTree(b, lc, 100_000, nil)
 			tr := NewWriter(cfg, lc.leaf, lc.branch, rd.Root(), m, nil)
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
@@ -91,7 +96,7 @@ func BenchmarkTreeAscendingPut(b *testing.B) {
 func BenchmarkCursorScan(b *testing.B) {
 	for _, lc := range layoutCases()[:2] {
 		b.Run(lc.name, func(b *testing.B) {
-			_, rd, keys := benchTree(b, lc, 100_000)
+			_, rd, keys := benchTree(b, lc, 100_000, nil)
 			b.ResetTimer()
 			n := 0
 			cur := rd.Cursor()
@@ -115,7 +120,7 @@ func BenchmarkCursorScan(b *testing.B) {
 func BenchmarkSeekGE(b *testing.B) {
 	for _, lc := range layoutCases()[:2] {
 		b.Run(lc.name, func(b *testing.B) {
-			_, rd, keys := benchTree(b, lc, 100_000)
+			_, rd, keys := benchTree(b, lc, 100_000, nil)
 			rng := rand.New(rand.NewPCG(5, 6))
 			cur := rd.Cursor()
 			b.ResetTimer()
@@ -133,7 +138,7 @@ func BenchmarkSeekGE(b *testing.B) {
 // is its adversary: uncorrelated probes where the hint mostly misses and
 // only costs.
 func BenchmarkCorrelatedGets(b *testing.B) {
-	_, rd, keys := benchTree(b, layoutCases()[0], 100_000)
+	_, rd, keys := benchTree(b, layoutCases()[0], 100_000, nil)
 	sort.Slice(keys, func(i, j int) bool { return bytes.Compare(keys[i], keys[j]) < 0 })
 	rng := rand.New(rand.NewPCG(7, 8))
 	b.ResetTimer()
@@ -148,7 +153,7 @@ func BenchmarkCorrelatedGets(b *testing.B) {
 }
 
 func BenchmarkScatteredGets(b *testing.B) {
-	_, rd, keys := benchTree(b, layoutCases()[0], 100_000)
+	_, rd, keys := benchTree(b, layoutCases()[0], 100_000, nil)
 	rng := rand.New(rand.NewPCG(9, 10))
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
@@ -246,7 +251,7 @@ func BenchmarkSuffixWritePath(b *testing.B) {
 // BenchmarkAbsentCorrelated is the NXDOMAIN shape: clusters of absent
 // probes falling in one leaf's range — the containment bounds' target.
 func BenchmarkAbsentCorrelated(b *testing.B) {
-	_, rd, keys := benchTree(b, layoutCases()[0], 100_000)
+	_, rd, keys := benchTree(b, layoutCases()[0], 100_000, nil)
 	sort.Slice(keys, func(i, j int) bool { return bytes.Compare(keys[i], keys[j]) < 0 })
 	rng := rand.New(rand.NewPCG(13, 14))
 	b.ResetTimer()
@@ -523,6 +528,33 @@ func BenchmarkBufferedGetPolicy(b *testing.B) {
 				k := []byte(fmt.Sprintf("hot/%08d", i%200))
 				if _, _, err := tr.Get(k); err != nil {
 					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+// BenchmarkReach is the structural walk over a committed tree —
+// the sweep's mark phase and the scrub's itinerary ride it. Values
+// alternate inline and extent-backed so the walk pays both the child
+// descent and the extent-reference scan; the header-only typed scans
+// are what keep this off the decode path.
+func BenchmarkReach(b *testing.B) {
+	for _, lc := range layoutCases()[:2] {
+		b.Run(lc.name, func(b *testing.B) {
+			big := bytes.Repeat([]byte{0x5C}, 2048)
+			_, rd, _ := benchTree(b, lc, 50_000, func(i int) []byte {
+				if i%4 == 0 {
+					return big
+				}
+				return []byte(fmt.Sprintf("rdata-%032d", i))
+			})
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				pages, runs := 0, 0
+				err := rd.Reach(func(node.PageID) { pages++ }, func(node.PageID, int) { runs++ })
+				if err != nil || pages == 0 || runs == 0 {
+					b.Fatalf("reach: %v pages=%d runs=%d", err, pages, runs)
 				}
 			}
 		})

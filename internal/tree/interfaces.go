@@ -117,6 +117,10 @@ type Branch interface {
 	// SepExtentRefs enumerates separator key-extent references
 	// read-only over RemapSepExtents' walk.
 	SepExtentRefs(c *node.Config, page []byte, keyExt func(node.KeyExtentRef))
+	// Children walks the child pointers header-only — Ptr0 first,
+	// then each separator's pointer in order — with no key
+	// reconstruction and no allocation; the structural walks' descent.
+	Children(c *node.Config, page []byte, f func(node.PageID))
 }
 
 // BufferedBranch is the optional message-buffer capability a Branch

@@ -1,14 +1,17 @@
 package node
 
-// Extent-reference walks: ONE header-only traversal per layout
-// enumerates every extent-reference offset without reconstructing
-// keys or copying values, and serves two consumers — the in-place
-// remapper (relocation rewrites the 8-byte Page field of each moved
-// reference; geometry untouched) and the read-only enumerator
-// (ExtentRefs/SepExtentRefs, the maintenance tier's reference scan;
-// full DecodeAll here measured ~30% of steady-state CPU). The walks
-// mirror the decode bodies exactly; the remap-vs-decode and
-// refs-vs-decode property tests pin all three together.
+// Header-only typed scans: ONE traversal per layout enumerates every
+// extent-reference offset — and, for branches, every child pointer —
+// without reconstructing keys or copying values. Three consumers:
+// the in-place remapper (relocation rewrites the 8-byte Page field
+// of each moved reference; geometry untouched), the read-only
+// reference enumerator (ExtentRefs/SepExtentRefs, the maintenance
+// reference scan; full DecodeAll here measured ~30% of steady-state
+// CPU), and the child enumerator (Children — the structural walks'
+// descent, which paid full separator decode purely for the
+// pointers). The walks mirror the decode bodies exactly; the
+// remap-vs-decode, refs-vs-decode, and children-vs-decode property
+// tests pin them together.
 
 // remapAt rewrites the Page field (the leading u64 of both ref
 // encodings) at off when remap moves it, returning 1 for a rewrite.
@@ -201,6 +204,38 @@ func (l BranchBuffered) SepExtentRefs(c *Config, page []byte, keyExt func(KeyExt
 	segbSepExtentRefs(c, page, keyExt)
 }
 
+// segbChildren is the shared segregated-family child walk: Ptr0
+// first, then the pointer array below the prefix in separator order
+// (REQ-format-segregated-branch; the buffered branch is bit-valid
+// segregated and its buffer never occupies the array).
+func segbChildren(c *Config, page []byte, f func(PageID)) {
+	f(ptr0(c, page))
+	ce := c.contentEnd()
+	n := pageCount(page)
+	p := pagePrefix(page)
+	for i := 0; i < n; i++ {
+		f(PageID(le.Uint64(page[ce-p-8*(n-i):])))
+	}
+}
+
+// Children walks the child pointers header-only, Ptr0 first then each
+// separator's pointer in order.
+func (l BranchSegregated) Children(c *Config, page []byte, f func(PageID)) {
+	if pageType(page) != l.Type() {
+		return
+	}
+	segbChildren(c, page, f)
+}
+
+// Children walks the child pointers header-only; buffer state is
+// untouched — the walk never enters the gap.
+func (l BranchBuffered) Children(c *Config, page []byte, f func(PageID)) {
+	if pageType(page) != l.Type() {
+		return
+	}
+	segbChildren(c, page, f)
+}
+
 // plainVisitSepRefs walks the plain branch's separator ref offsets.
 func plainVisitSepRefs(c *Config, page []byte, f func(off int)) {
 	for i := 0; i < pageCount(page); i++ {
@@ -208,6 +243,20 @@ func plainVisitSepRefs(c *Config, page []byte, f func(off int)) {
 		if ovf {
 			f(off + kl)
 		}
+	}
+}
+
+// Children walks the child pointers header-only, Ptr0 first then each
+// separator's pointer in order (REQ-format-plain-branch: the pointer
+// trails each cell's separator bytes).
+func (l BranchPlain) Children(c *Config, page []byte, f func(PageID)) {
+	if pageType(page) != l.Type() {
+		return
+	}
+	f(ptr0(c, page))
+	n := pageCount(page)
+	for i := 0; i < n; i++ {
+		f(plainPtrAt(c, page, i))
 	}
 }
 

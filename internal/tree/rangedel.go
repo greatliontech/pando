@@ -209,7 +209,7 @@ func (t *Tree) rangeDeleteLeaf(id node.PageID, b []byte, lo, hi []byte) (node.Pa
 		if in {
 			removedAny = true
 			if ke != nil {
-				t.retireKeyExtent(ke)
+				t.retireKeyExtent(*ke)
 			}
 			if ve != nil {
 				t.retireExtent(*ve)
@@ -374,7 +374,7 @@ func (t *Tree) rangeDeleteBranch(rd *rangeWalk, id node.PageID, b []byte, lo, hi
 				return 0, false, err
 			}
 			if f.ke != nil {
-				t.retireKeyExtent(f.ke)
+				t.retireKeyExtent(*f.ke)
 			}
 			continue
 		}
@@ -385,7 +385,7 @@ func (t *Tree) rangeDeleteBranch(rd *rangeWalk, id node.PageID, b []byte, lo, hi
 			}
 			if emptied {
 				if f.ke != nil {
-					t.retireKeyExtent(f.ke)
+					t.retireKeyExtent(*f.ke)
 				}
 				continue
 			}
@@ -403,7 +403,7 @@ func (t *Tree) rangeDeleteBranch(rd *rangeWalk, id node.PageID, b []byte, lo, hi
 	// collapsing it here would sink this slot's leaves a level below
 	// their cousins (only the root may collapse, uniformly).
 	if surv[0].ke != nil {
-		t.retireKeyExtent(surv[0].ke)
+		t.retireKeyExtent(*surv[0].ke)
 		surv[0].ke = nil
 	}
 	seps := make([]node.Sep, 0, len(surv)-1)

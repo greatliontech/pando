@@ -11,10 +11,9 @@ import (
 // window (compaction off the tail, defrag packing). Reach rides the
 // shared visit enumeration (visit.go) read-only; the relocation walk
 // keeps its own frame discipline here — it alone mutates, shadowing
-// copy-on-write under placement bounds — and enumerates refs through
-// the node tier's header-only typed scan, children through nodeRefs
-// (the split and its divergence guard are stated in visit.go's
-// preamble).
+// copy-on-write under placement bounds — and enumerates refs and
+// children through the same node-tier header-only typed scans visit
+// rides (the divergence guards are stated in visit.go's preamble).
 
 // Reach visits every page reachable from the tree's root: node pages
 // through page, extent runs (key and value) through run as (head,
@@ -27,7 +26,7 @@ func (t *Tree) Reach(page func(node.PageID), run func(head node.PageID, pages in
 	return t.visit(t.root, 0, &visitFuncs{
 		node:    page,
 		sidecar: page,
-		keyExt: func(ke *node.KeyExtentRef) {
+		keyExt: func(ke node.KeyExtentRef) {
 			run(ke.Page, node.ExtentRunPages(t.cfg.PageSize, uint64(ke.Len)-uint64(t.inlineT)))
 		},
 		valExt: func(ve node.ExtentRef) {
@@ -307,7 +306,7 @@ func (rw *reloWalk) node(id node.PageID, depth int) (node.PageID, bool, error) {
 	// starts at its recorded child index (earlier children completed
 	// last slice); everyone else starts at 0.
 	var kids []node.PageID
-	t.nodeRefs(wbuf, false, nil, nil, func(kid node.PageID) {
+	t.branch.Children(&t.cfg, wbuf, func(kid node.PageID) {
 		kids = append(kids, kid)
 	})
 	start := 0

@@ -55,6 +55,9 @@ type branch interface {
 	DecodeAll(c *Config, page []byte, kb *[]byte, sink func(s Sep))
 	InsertSep(c *Config, page []byte, s Sep, tc TailCompare) bool
 	DeleteSep(c *Config, page []byte, key []byte, tc TailCompare) (freed []ExtentRef, ok bool)
+	RemapSepExtents(c *Config, page []byte, remap func(PageID) (PageID, bool)) int
+	SepExtentRefs(c *Config, page []byte, keyExt func(KeyExtentRef))
+	Children(c *Config, page []byte, f func(PageID))
 }
 
 // Branch header slots (see the header comment in node.go for the common

@@ -90,7 +90,7 @@ Derived from docs/specs/overview.md and docs/specs/file-format.md.
       FIFO chase cannot reach (the blocked-budget shadow), keeping
       the unbounded chase as the no-pin coalescer; target: the pin
       residual absorbs during and after the pin at no pin=0 cost.
-- [ ] 16h. Typed-scan completion (folds typed-scan-completion.md):
+- [x] 16h. Typed-scan completion (folded typed-scan-completion.md):
       the header-only kid walk (Branch per-separator accessor) and
       Reach's conversion — CPU-only, no amp effect, so it cannot
       invalidate anything after it.

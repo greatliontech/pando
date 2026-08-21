@@ -24,10 +24,11 @@ composed-engine pass, the Pebble comparison measurements
 results corpus + JOINT.md), and the reclamation optimization
 program (pin-aware interval reuse with alloc tracking, the
 maintenance objective fix, defrag circuits over the packed-window
-ledger, bounded-chase demand with marker-recorded targeted reclaim)
-are live. What remains, in plan order: typed-scan completion, the
-maintenance objective predicate, the profile re-rank, the final
-collection, the swap decision, plan close-out.
+ledger, bounded-chase demand with marker-recorded targeted reclaim, the
+typed-scan completion of every structural walk)
+are live. What remains, in plan order: the maintenance objective
+predicate, the profile re-rank, the final collection, the swap
+decision, plan close-out.
 
 ## Repo map
 
