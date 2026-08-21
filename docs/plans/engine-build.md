@@ -120,8 +120,8 @@ Derived from docs/specs/overview.md and docs/specs/file-format.md.
       (index-only high epsilon, commit a1d7512) adopted by 16d —
       which measures the shipped DEFAULT alongside it, the
       corpus-bias guard — and the residual wire-design headroom
-      filed (index-write-amplification.md; since resequenced into
-      chunk 16l by user decision).
+      routed into chunk 16l (the structural buffering response;
+      resolved there).
 - [x] 16k. Pool structure: the batch free pool becomes sorted with
       in-pool coalescing (adjacent pulled runs merge immediately,
       not at re-list), ordinary demand served front-to-back with
@@ -135,8 +135,8 @@ Derived from docs/specs/overview.md and docs/specs/file-format.md.
       new). (Landed with the lazy serving invariant and the shared
       servable-subrange walk; gate: pin0 +73%, pin1m +122% at
       write-amp parity, the pool scan gone from the profile tops.)
-- [ ] 16l. Index write-amp structural redesign (folds
-      index-write-amplification.md): deep index-tree buffering —
+- [x] 16l. Index write-amp structural redesign (folds the index
+      write-amp residual; resolved here): deep index-tree buffering —
       multi-page sidecar chains / subtree write-staging (the spec
       today caps spill at one sidecar page). Scope rationale: leaf
       density cannot reduce leaf-COW count — the write volume
@@ -149,11 +149,25 @@ Derived from docs/specs/overview.md and docs/specs/file-format.md.
       inserts over a growing key population) before the design is
       evaluated; then the chain design
       is specced (file-format §Message buffers), implemented, and
-      gated on the re-measured decomposition.
+      gated on the re-measured decomposition. (Gate, faithful trace,
+      churn 0.5: index write volume divides with depth — leaf COWs
+      723k/426k/252k at depths 1/4/8, whole-arm amp-content
+      11.85/10.33/9.49, write p50 improving monotonically and
+      throughput within the box's jitter band — while
+      the index-scan read tax steps ~5x at any depth above 1 and
+      collapses past 8 (d16: p50 649µs, p99 21ms — the scan path
+      materializes every run per touched branch); depth 8 is the
+      knee and the tuned arm. The depth dial is per-tree,
+      registry-persisted, default 0; both sides priced, the default
+      settled by consumer workload mix like the epsilon dial.)
 - [ ] 16d. Final collection on the settled engine (one spend, after
       EVERY engine-changing chunk above, 16l included) + results
-      corpus rewrite (README, JOINT.md). Per-chunk bench gates
-      remain regression gates only, never collections.
+      corpus rewrite (README, JOINT.md). Pando index arms: the
+      shipped DEFAULT (epsilon off — the corpus-bias guard),
+      index-high depth 1 (the pre-chain remedy, the chain's marginal
+      contribution), index-high depth 8 (the tuned arm the 16l gate
+      picked). Per-chunk bench gates remain regression gates only,
+      never collections.
 - [ ] 17. Close-out gate: disposition every open item, retarget
       `Lands:` lines, delete this plan. Chunk 15's swap-decision
       clause reads the 16d numbers (user ordering: swap after all

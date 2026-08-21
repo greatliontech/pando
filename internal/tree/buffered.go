@@ -364,6 +364,15 @@ func (t *Tree) writableSidecar(buf []byte, sid node.PageID) ([]byte, node.PageID
 	return nb, nid, nil
 }
 
+// Why chains rather than denser leaves: leaf density cannot
+// materially reduce leaf-COW count under scattered small writes — at
+// thousands of leaves a batch touches ~one leaf per entry at any
+// plausible density — so the write volume follows buffer capacity
+// over fanout (each drain delivers capacity/fanout entries per leaf
+// visit), and capacity is what a spill chain multiplies. Encoding
+// alone cannot raise capacity past the gap the fanout leaves in a
+// shared page; extra spill pages can.
+
 // maxSidecarWalk bounds every chain walk, derived from THE bound
 // (node.MaxSpillDepth): a legal chain always passes; exceeding it is
 // a corrupt cycle, never a long chain.
