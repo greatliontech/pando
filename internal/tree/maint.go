@@ -302,31 +302,68 @@ func (rw *reloWalk) node(id node.PageID, depth int) (node.PageID, bool, error) {
 		}
 		return nid, nid != id, nil
 	}
-	// Sidecar page above the bound: shadow and relink (needs the
-	// branch writable for the id field rewrite).
+	// Sidecar chain pages above the bound: relocate the chain PREFIX
+	// down to the deepest in-window page, head-first — moving a page
+	// makes it writable, so it can hold the rewritten link to its
+	// successor's shadow, and the branch holds the head's (needs the
+	// branch writable for the id field rewrite). A prefix stop at any
+	// point leaves a consistent chain: every written link names a live
+	// page.
 	if t.bb != nil {
-		if sid, has := t.bb.Sidecar(&t.cfg, wbuf); has && !onSeekInterior && rw.inWin(sid) {
-			// TWO placements may happen here — the branch's collateral
-			// shadow (licensed inside shadowSelf) and the sidecar's own
-			// shadow, licensed separately just before it: an unproven
-			// second allocation would either fall through to frontier
-			// growth (an at-or-above-boundary placement) or eat a page
-			// the ancestor reservation promised to an unwind repoint.
-			if !rw.budgetOK(1) {
-				rw.recordPause()
-			} else {
+		if head, has := t.bb.Sidecar(&t.cfg, wbuf); has && !onSeekInterior {
+			pages, err := t.chain(head)
+			if err != nil {
+				return nid, nid != id, err
+			}
+			deepest := -1
+			for i, p := range pages {
+				if rw.inWin(p.id) {
+					deepest = i
+				}
+			}
+			var prev []byte // the moved predecessor's shadow (nil = the branch holds the link)
+			for i := 0; deepest >= 0 && i <= deepest; i++ {
+				if b := t.w.Writable(pages[i].id); b != nil {
+					// Already this batch's page: nothing to move; it
+					// can hold its successor's link.
+					prev = b
+					continue
+				}
+				// TWO placements may happen per moved page — the
+				// branch's collateral shadow (licensed inside
+				// shadowSelf, first page only) and the chain page's own
+				// shadow, licensed separately just before it: an
+				// unproven second allocation would either fall through
+				// to frontier growth (an at-or-above-boundary
+				// placement) or eat a page the ancestor reservation
+				// promised to an unwind repoint.
+				if !rw.budgetOK(1) {
+					rw.recordPause()
+					break
+				}
 				if err := shadowSelf(); err != nil {
 					return nid, nid != id, err
 				}
 				if !rw.canAlloc(1, rw.reserve) {
 					rw.stopped = true
 					rw.recordPause()
-				} else {
-					if _, _, err := t.writableSidecar(wbuf, sid); err != nil {
-						return nid, nid != id, err
-					}
-					rw.moved++
+					break
 				}
+				sid2, sb2, err := t.w.Shadow(pages[i].id)
+				if err != nil {
+					return nid, nid != id, fmt.Errorf("%w: %v", ErrCorrupt, err)
+				}
+				t.countPages(1, kindSidecar)
+				t.w.Retire(pages[i].id)
+				if prev == nil {
+					if !t.bb.RelinkSidecar(&t.cfg, wbuf, sid2) {
+						return nid, nid != id, fmt.Errorf("%w: relink of chain head on an unlinked page", ErrCorrupt)
+					}
+				} else if !node.SetSidecarNext(prev, sid2) {
+					return nid, nid != id, fmt.Errorf("%w: chain link rewrite on a non-sidecar page", ErrCorrupt)
+				}
+				prev = sb2
+				rw.moved++
 			}
 		}
 	}

@@ -22,7 +22,9 @@ import (
 //	[10]    GroupTarget u8  restart-group size target
 //	[11]    LeafType u8     leaf layout's page type byte
 //	[12]    BranchType u8   branch layout's page type byte
-//	[13:16] reserved        zero
+//	[13]    Policy u8       flush-policy bits
+//	[14]    SpillDepth u8   sidecar chain bound (0 = no sidecar)
+//	[15]    reserved        zero
 const regRecordSize = 16
 
 // RegRecord is one registry entry: a tree's root and configuration.
@@ -32,16 +34,19 @@ type RegRecord struct {
 	GroupTarget uint8
 	LeafType    byte
 	BranchType  byte
-	Policy      byte // flush-policy bits (PolicyFence, PolicySidecar, PolicyDrainFullest)
+	Policy      byte  // flush-policy bits (PolicyFence, PolicyDrainFullest)
+	SpillDepth  uint8 // sidecar chain bound: 0 = no sidecar
 }
 
 // Flush-policy bits of a registry record's Policy byte. Zero means the
 // original behavior: unfenced buffers, no sidecar, full drains.
 const (
 	PolicyFence        byte = 0x01 // buffered pages carry the key-prefix fence band
-	PolicySidecar      byte = 0x02 // full in-page runs spill to a sidecar before draining
 	PolicyDrainFullest byte = 0x04 // drains deliver only the fullest child band
-	policyKnown             = PolicyFence | PolicySidecar | PolicyDrainFullest
+	policyKnown             = PolicyFence | PolicyDrainFullest
+	// Bit 0x02 once carried the single-sidecar toggle; the SpillDepth
+	// byte is its sole successor (one field, no agreement to
+	// maintain), and readers reject the bit as unknown.
 )
 
 // EncodeRegRecord renders r into its 16-byte wire form.
@@ -53,6 +58,7 @@ func EncodeRegRecord(r RegRecord) []byte {
 	b[11] = r.LeafType
 	b[12] = r.BranchType
 	b[13] = r.Policy
+	b[14] = r.SpillDepth
 	return b
 }
 
@@ -61,8 +67,11 @@ func DecodeRegRecord(b []byte) (RegRecord, error) {
 	if len(b) != regRecordSize {
 		return RegRecord{}, fmt.Errorf("%w: registry record of %d bytes, want %d", ErrCorrupt, len(b), regRecordSize)
 	}
-	if b[13]&^policyKnown != 0 || b[14] != 0 || b[15] != 0 {
+	if b[13]&^policyKnown != 0 || b[15] != 0 {
 		return RegRecord{}, fmt.Errorf("%w: registry record carries unknown policy/reserved bits %x", ErrCorrupt, b[13:16])
+	}
+	if b[14] != 0 && b[12] != node.PageBranchSegBuffer {
+		return RegRecord{}, fmt.Errorf("%w: registry record carries spill depth %d on non-buffered branch type %#x", ErrCorrupt, b[14], b[12])
 	}
 	if b[13] != 0 && b[12] != node.PageBranchSegBuffer {
 		// The writer refuses this shape; a record carrying it is
@@ -76,6 +85,7 @@ func DecodeRegRecord(b []byte) (RegRecord, error) {
 		LeafType:    b[11],
 		BranchType:  b[12],
 		Policy:      b[13],
+		SpillDepth:  b[14],
 	}, nil
 }
 

@@ -8,16 +8,18 @@ import (
 // TestRegRecordRoundTrip: every field — the flush-policy byte
 // included — survives the 16-byte wire form.
 func TestRegRecordRoundTrip(t *testing.T) {
-	for _, pol := range []byte{0, PolicyFence, PolicySidecar, PolicyDrainFullest,
-		PolicyFence | PolicySidecar | PolicyDrainFullest} {
-		r := RegRecord{Root: 42, SuffixWidth: 12, GroupTarget: 16,
-			LeafType: 0x02, BranchType: 0x05, Policy: pol}
-		got, err := DecodeRegRecord(EncodeRegRecord(r))
-		if err != nil {
-			t.Fatalf("policy %#x: %v", pol, err)
-		}
-		if got != r {
-			t.Fatalf("round trip: %+v != %+v", got, r)
+	for _, pol := range []byte{0, PolicyFence, PolicyDrainFullest,
+		PolicyFence | PolicyDrainFullest} {
+		for _, depth := range []uint8{0, 1, 4, 255} {
+			r := RegRecord{Root: 42, SuffixWidth: 12, GroupTarget: 16,
+				LeafType: 0x02, BranchType: 0x05, Policy: pol, SpillDepth: depth}
+			got, err := DecodeRegRecord(EncodeRegRecord(r))
+			if err != nil {
+				t.Fatalf("policy %#x depth %d: %v", pol, depth, err)
+			}
+			if got != r {
+				t.Fatalf("round trip: %+v != %+v", got, r)
+			}
 		}
 	}
 }
@@ -32,8 +34,9 @@ func TestRegRecordRejectsUnknownBits(t *testing.T) {
 		val  byte
 	}{
 		{"unknown policy bit", 13, 0x08},
+		{"retired sidecar bit", 13, 0x02},
 		{"high policy bit", 13, 0x80},
-		{"reserved 14", 14, 1},
+		{"spill depth on non-buffered branch", 14, 1},
 		{"reserved 15", 15, 0xff},
 		{"policy on non-buffered branch", 13, 0x01},
 	} {

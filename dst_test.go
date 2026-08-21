@@ -210,11 +210,15 @@ func TestDSTAnchoredBound(t *testing.T) {
 		// its own crash-schedule coverage — the zero-policy default,
 		// sidecar spills with full drains, and fullest-band drains.
 		cfg := pando.TreeConfig{Branch: pando.BranchBuffered}
-		switch si % 3 {
+		switch si % 4 {
 		case 1:
-			cfg = pando.TreeConfig{Branch: pando.BranchBuffered, BufferFence: true, Sidecar: true}
+			cfg = pando.TreeConfig{Branch: pando.BranchBuffered, BufferFence: true, SidecarDepth: 1}
 		case 2:
 			cfg = pando.TreeConfig{Branch: pando.BranchBuffered, BufferFence: true, Drain: pando.DrainFullest}
+		case 3:
+			// The sidecar-chain shape: crash schedules over spill
+			// chains (16l's deep-buffering mechanism).
+			cfg = pando.TreeConfig{Branch: pando.BranchBuffered, BufferFence: true, SidecarDepth: 4}
 		}
 		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
 			simulation.Test(t, seed, func(t *testing.T) {

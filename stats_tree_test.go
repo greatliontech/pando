@@ -28,7 +28,7 @@ func TestStatsTreePages(t *testing.T) {
 		// A buffered tree with sidecars exercises the buffered
 		// allocation sites (fresh sidecars and sidecar shadows); the
 		// ext tree's large values exercise the extent run site.
-		_, err := tx.CreateTree("buf", TreeConfig{Branch: BranchBuffered, BufferFence: true, Sidecar: true})
+		_, err := tx.CreateTree("buf", TreeConfig{Branch: BranchBuffered, BufferFence: true, SidecarDepth: 1})
 		return err
 	}); err != nil {
 		t.Fatal(err)

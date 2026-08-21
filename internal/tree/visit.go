@@ -33,7 +33,7 @@ type visitFuncs struct {
 	node    func(id node.PageID)        // pre-order, every node page
 	keyExt  func(ref node.KeyExtentRef) // leaf entry and separator key extents
 	valExt  func(ref node.ExtentRef)    // leaf entry value extents
-	sidecar func(sid node.PageID)       // once per linking branch
+	sidecar func(sid node.PageID)       // once per chain page, newest-first
 	leave   func(id node.PageID)        // post-order, every node page
 }
 
@@ -71,8 +71,22 @@ func (t *Tree) visitRec(id node.PageID, depth int, f *visitFuncs) error {
 		return nil
 	}
 	if t.bb != nil && f.sidecar != nil {
-		if sid, has := t.bb.Sidecar(&t.cfg, b); has {
+		// The whole chain, newest-first: a walk that reported only the
+		// head would hide chain pages from reachability, scrub, and
+		// retirement — pointer-reachable durable structure must be
+		// visited completely (REQ-core-reclaim-safety).
+		sid, has := t.bb.Sidecar(&t.cfg, b)
+		for walked := 0; has; walked++ {
+			if walked > maxSidecarWalk {
+				return fmt.Errorf("%w: sidecar chain exceeds %d pages", ErrCorrupt, maxSidecarWalk)
+			}
 			f.sidecar(sid)
+			sb, err := t.sidecarPage(sid)
+			if err != nil {
+				return err
+			}
+			sid = node.SidecarNext(sb)
+			has = sid != 0
 		}
 	}
 	t.branch.SepExtentRefs(&t.cfg, b, f.keyExt)

@@ -205,17 +205,24 @@ func TestBufferedDifferential(t *testing.T) {
 // unbuffered twin — policy moves messages, never meaning.
 func TestBufferedPolicyDifferential(t *testing.T) {
 	policies := []struct {
-		name                    string
-		sidecar, fullest, fence bool
+		name           string
+		depth          int
+		fullest, fence bool
 	}{
-		{"sidecar", true, false, false},
-		{"fullest", false, true, false},
-		{"sidecar+fullest", true, true, false},
-		{"all", true, true, true},
+		{"sidecar", 1, false, false},
+		{"fullest", 0, true, false},
+		{"sidecar+fullest", 1, true, false},
+		{"all", 1, true, true},
+		// The chain depths: the deep-buffering mechanism must answer
+		// identically to the unbuffered twin at every depth — spill
+		// chains move messages, never meaning.
+		{"chain2", 2, false, false},
+		{"chain4", 4, false, false},
+		{"chain4+all", 4, true, true},
 	}
 	for _, sh := range diffShapes() {
 		switch sh.name {
-		case "scattered", "deep", "oversized", "suffixed", "fatsep":
+		case "scattered", "deep", "oversized", "suffixed", "fatsep", "hotspot":
 		default:
 			continue // the policy matrix targets the drain-heavy shapes
 		}
@@ -224,7 +231,7 @@ func TestBufferedPolicyDifferential(t *testing.T) {
 			base := sh.cfg
 			sh.cfg = func() node.Config {
 				c := base()
-				c.Sidecar = pol.sidecar
+				c.SpillDepth = pol.depth
 				c.DrainFullest = pol.fullest
 				c.BufferFence = pol.fence
 				return c

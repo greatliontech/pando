@@ -266,9 +266,13 @@ func (t *Tree) rangeDeleteBranch(rd *rangeWalk, id node.PageID, b []byte, lo, hi
 			return 0, false, err
 		}
 		if sid, has := t.bb.Sidecar(&t.cfg, b); has {
-			// The page rebuilds without buffer state; the sidecar's
-			// surviving messages ride the replay, the page retires.
-			t.w.Retire(sid)
+			// The page rebuilds without buffer state; the chain's
+			// surviving messages ride the replay, and EVERY chain
+			// page retires — a head-only retire leaks the tail
+			// (REQ-reclaim-range-delete's full unreference).
+			if err := t.retireChain(sid); err != nil {
+				return 0, false, err
+			}
 		}
 		var keep []node.Msg
 		for _, m := range all {

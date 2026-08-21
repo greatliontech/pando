@@ -78,7 +78,13 @@ func (t *Tree) getBuffered(key []byte) (val []byte, ok bool, err error) {
 		if m, found := t.bb.BufferRead(&t.cfg, b, key); found {
 			return resolveMsg(m)
 		}
-		if sid, has := t.bb.Sidecar(&t.cfg, b); has {
+		// The chain is newest-first from the head: the first hit is
+		// the newest buffered version below the in-page run.
+		sid, has := t.bb.Sidecar(&t.cfg, b)
+		for walked := 0; has; walked++ {
+			if walked > maxSidecarWalk {
+				return nil, false, fmt.Errorf("%w: sidecar chain exceeds %d pages", ErrCorrupt, maxSidecarWalk)
+			}
 			sb, err := t.sidecarPage(sid)
 			if err != nil {
 				return nil, false, err
@@ -86,6 +92,8 @@ func (t *Tree) getBuffered(key []byte) (val []byte, ok bool, err error) {
 			if m, found := node.SidecarRead(&t.cfg, sb, key); found {
 				return resolveMsg(m)
 			}
+			sid = node.SidecarNext(sb)
+			has = sid != 0
 		}
 		id = t.branch.Descend(&t.cfg, b, key, t.tc)
 		if err := t.checkTC(); err != nil {
@@ -194,7 +202,7 @@ func (t *Tree) enqueue(path []level, id node.PageID, buf []byte, m node.Msg) err
 		// only over empty buffers by the drain discipline).
 		return nil
 	}
-	if t.cfg.Sidecar {
+	if t.cfg.SpillDepth > 0 {
 		if ok, err := t.spill(id, buf, m); err != nil || ok {
 			return err
 		}
@@ -252,11 +260,35 @@ func (t *Tree) enqueue(path []level, id node.PageID, buf []byte, m node.Msg) err
 // runs) means the sidecar is full too: the caller must drain.
 func (t *Tree) spill(id node.PageID, buf []byte, m node.Msg) (ok bool, err error) {
 	if sid, has := t.bb.Sidecar(&t.cfg, buf); has {
-		side, _, err := t.writableSidecar(buf, sid)
+		side, hid, err := t.writableSidecar(buf, sid)
 		if err != nil {
 			return false, err
 		}
-		return t.bb.SpillMessage(&t.cfg, buf, side, &t.sc, m), nil
+		if t.bb.SpillMessage(&t.cfg, buf, side, &t.sc, m) {
+			return true, nil
+		}
+		// The head cannot absorb the spill. Below the declared bound
+		// the chain extends — a fresh empty head whose next is the
+		// former head; at the bound the caller drains
+		// (REQ-format-buffer-sidecar: the chain never grows past it).
+		pages, err := t.chain(hid)
+		if err != nil {
+			return false, err
+		}
+		if len(pages) >= t.cfg.SpillDepth {
+			return false, nil
+		}
+		nsid, nside, err := t.newSidecar()
+		if err != nil {
+			return false, err
+		}
+		if !node.SetSidecarNext(nside, hid) {
+			return false, fmt.Errorf("%w: fresh sidecar refused its chain link", ErrCorrupt)
+		}
+		if !t.bb.RelinkSidecar(&t.cfg, buf, nsid) {
+			return false, fmt.Errorf("%w: relink of chain head on an unlinked page", ErrCorrupt)
+		}
+		return t.bb.SpillMessage(&t.cfg, buf, nside, &t.sc, m), nil
 	}
 	// Arm: the buffer must be empty for the id field to take its slot,
 	// so collect, reset, bind, replay.
@@ -291,7 +323,9 @@ func (t *Tree) spill(id node.PageID, buf []byte, m node.Msg) (ok bool, err error
 		// window): revert to the plain full buffer — the replay into
 		// the original window cannot fail — and let the caller drain.
 		if sid2, had := t.bb.ResetBuffer(&t.cfg, buf); had {
-			t.w.Retire(sid2)
+			if err := t.retireChain(sid2); err != nil {
+				return false, err
+			}
 		}
 		for _, r2 := range msgs {
 			if !t.bb.AppendMessage(&t.cfg, buf, r2) {
@@ -330,6 +364,48 @@ func (t *Tree) writableSidecar(buf []byte, sid node.PageID) ([]byte, node.PageID
 	return nb, nid, nil
 }
 
+// maxSidecarWalk bounds every chain walk, derived from THE bound
+// (node.MaxSpillDepth): a legal chain always passes; exceeding it is
+// a corrupt cycle, never a long chain.
+const maxSidecarWalk = node.MaxSpillDepth + 1
+
+// chainPage is one resolved sidecar chain element, newest-first.
+type chainPage struct {
+	id  node.PageID
+	buf []byte
+}
+
+// chain resolves the sidecar chain from its head id, newest-first.
+func (t *Tree) chain(head node.PageID) ([]chainPage, error) {
+	var out []chainPage
+	for sid := head; sid != 0; {
+		if len(out) > maxSidecarWalk {
+			return nil, fmt.Errorf("%w: sidecar chain exceeds %d pages", ErrCorrupt, maxSidecarWalk)
+		}
+		sb, err := t.sidecarPage(sid)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, chainPage{id: sid, buf: sb})
+		sid = node.SidecarNext(sb)
+	}
+	return out, nil
+}
+
+// retireChain retires every page of the sidecar chain at head — the
+// drain's disposal: a drain that retires only the head leaks the tail
+// from reclamation (REQ-core-reclaim-safety's walk completeness).
+func (t *Tree) retireChain(head node.PageID) error {
+	pages, err := t.chain(head)
+	if err != nil {
+		return err
+	}
+	for _, p := range pages {
+		t.w.Retire(p.id)
+	}
+	return nil
+}
+
 // newSidecar allocates and stamps a fresh sidecar page.
 func (t *Tree) newSidecar() (node.PageID, []byte, error) {
 	id, b := t.w.AllocRun(1)
@@ -364,7 +440,9 @@ func (t *Tree) drain(path []level, id node.PageID, buf []byte) (deep bool, err e
 		return false, err
 	}
 	if sid, had := t.bb.ResetBuffer(&t.cfg, buf); had {
-		t.w.Retire(sid)
+		if err := t.retireChain(sid); err != nil {
+			return false, err
+		}
 	}
 	return t.deliver(path, id, buf, msgs, nil)
 }
@@ -423,7 +501,9 @@ func (t *Tree) drainFullest(path []level, id node.PageID, buf []byte) (deep bool
 		}
 	}
 	if sid, had := t.bb.ResetBuffer(&t.cfg, buf); had {
-		t.w.Retire(sid)
+		if err := t.retireChain(sid); err != nil {
+			return false, err
+		}
 	}
 	keep := make([]node.Msg, 0, len(msgs)-(hi-lo))
 	keep = append(keep, msgs[:lo]...)
@@ -450,7 +530,14 @@ func (t *Tree) drainFullest(path []level, id node.PageID, buf []byte) (deep bool
 		// Still sidecar-free: non-deep band delivery cannot have
 		// enqueued into this page (arming happens only via enqueue,
 		// and re-entry into this page implies a deep return earlier).
-		t.bb.ResetBuffer(&t.cfg, buf)
+		if sid, had := t.bb.ResetBuffer(&t.cfg, buf); had {
+			// Sidecar-free by the argument above; uniform chain
+			// disposal as belt (a silent discard would leak if the
+			// argument ever weakens).
+			if err := t.retireChain(sid); err != nil {
+				return false, err
+			}
+		}
 		d2, err := t.deliver(path, id, buf, keep, nil)
 		return deep || d2, err
 	}
@@ -518,42 +605,57 @@ func (t *Tree) deliver(path []level, id node.PageID, buf []byte, msgs, keepers [
 }
 
 // mergedRunView returns the borrowed merged view of a sidecar-extended
-// buffer: key order, sidecar's older entries first on equal keys —
-// per-key arrival order across both runs. nil with no error when the
-// page carries no sidecar (callers use the in-page run directly).
-// Borrowed: the Msg slices point into the two pages.
+// buffer: key order, older runs' entries first on equal keys — per-key
+// arrival order across the in-page run and every chain run (run age is
+// chain position: the in-page run is newest, each chain page's run is
+// newer than its next's). nil with no error when the page carries no
+// sidecar (callers use the in-page run directly). Borrowed: the Msg
+// slices point into the pages.
 func (t *Tree) mergedRunView(buf []byte) ([]node.Msg, error) {
 	sid, has := t.bb.Sidecar(&t.cfg, buf)
 	if !has {
 		return nil, nil
 	}
-	sb, err := t.sidecarPage(sid)
+	pages, err := t.chain(sid)
 	if err != nil {
 		return nil, err
 	}
-	sn := node.SidecarCount(&t.cfg, sb)
+	// runs oldest-first: chain tail .. chain head, then the in-page
+	// run — so an equal-key tie always resolves to the LOWEST index
+	// with the smallest key, which is the oldest holder.
+	type run struct {
+		at  func(i int) node.Msg
+		n   int
+		cur int
+	}
+	runs := make([]run, 0, len(pages)+1)
+	total := 0
+	for i := len(pages) - 1; i >= 0; i-- {
+		sb := pages[i].buf
+		n := node.SidecarCount(&t.cfg, sb)
+		runs = append(runs, run{at: func(j int) node.Msg { return node.SidecarAt(&t.cfg, sb, j) }, n: n})
+		total += n
+	}
 	n := t.bb.BufferCount(&t.cfg, buf)
-	out := make([]node.Msg, 0, sn+n)
-	si, ni := 0, 0
-	for si < sn || ni < n {
-		switch {
-		case si >= sn:
-			out = append(out, t.bb.BufferAt(&t.cfg, buf, ni))
-			ni++
-		case ni >= n:
-			out = append(out, node.SidecarAt(&t.cfg, sb, si))
-			si++
-		default:
-			sm := node.SidecarAt(&t.cfg, sb, si)
-			nm := t.bb.BufferAt(&t.cfg, buf, ni)
-			if bytes.Compare(sm.Key, nm.Key) <= 0 {
-				out = append(out, sm)
-				si++
-			} else {
-				out = append(out, nm)
-				ni++
+	runs = append(runs, run{at: func(j int) node.Msg { return t.bb.BufferAt(&t.cfg, buf, j) }, n: n})
+	total += n
+	out := make([]node.Msg, 0, total)
+	for len(out) < total {
+		best := -1
+		var bestMsg node.Msg
+		for i := range runs {
+			r := &runs[i]
+			if r.cur >= r.n {
+				continue
+			}
+			m := r.at(r.cur)
+			// Strict < : on equal keys the earliest (oldest) run wins.
+			if best < 0 || bytes.Compare(m.Key, bestMsg.Key) < 0 {
+				best, bestMsg = i, m
 			}
 		}
+		runs[best].cur++
+		out = append(out, bestMsg)
 	}
 	return out, nil
 }

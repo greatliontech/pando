@@ -2439,10 +2439,10 @@ func TestFlushPolicyPublic(t *testing.T) {
 	db, path := openTemp(t, Options{})
 	if err := db.Update(func(tx *Tx) error {
 		tr, err := tx.CreateTree("pol", TreeConfig{
-			Branch:      BranchBuffered,
-			BufferFence: true,
-			Sidecar:     true,
-			Drain:       DrainFullest,
+			Branch:       BranchBuffered,
+			BufferFence:  true,
+			SidecarDepth: 1,
+			Drain:        DrainFullest,
 		})
 		if err != nil {
 			return err
@@ -2459,7 +2459,7 @@ func TestFlushPolicyPublic(t *testing.T) {
 	// Refusals: policy without the buffered branch layout.
 	for _, cfg := range []TreeConfig{
 		{BufferFence: true},
-		{Sidecar: true},
+		{SidecarDepth: 1},
 		{Drain: DrainFullest},
 		{Branch: BranchBuffered, Drain: DrainPolicy(9)},
 	} {
@@ -2503,13 +2503,13 @@ func TestFlushPolicyPublic(t *testing.T) {
 		// policy byte carries all three bits and nodeConfig activates
 		// them — value correctness alone would hold under ANY policy,
 		// so it cannot witness the plumbing.
-		wantPol := tree.PolicyFence | tree.PolicySidecar | tree.PolicyDrainFullest
-		if tr.rec.Policy != wantPol {
-			return fmt.Errorf("reopened record policy %#x, want %#x", tr.rec.Policy, wantPol)
+		wantPol := tree.PolicyFence | tree.PolicyDrainFullest
+		if tr.rec.Policy != wantPol || tr.rec.SpillDepth != 1 {
+			return fmt.Errorf("reopened record policy %#x depth %d, want %#x depth 1", tr.rec.Policy, tr.rec.SpillDepth, wantPol)
 		}
 		nc := tx.nodeConfig(tr.rec)
-		if !nc.BufferFence || !nc.Sidecar || !nc.DrainFullest {
-			return fmt.Errorf("nodeConfig dropped policy bits: %+v", nc)
+		if !nc.BufferFence || nc.SpillDepth != 1 || !nc.DrainFullest {
+			return fmt.Errorf("nodeConfig dropped policy knobs: %+v", nc)
 		}
 		for _, probe := range []struct{ k, want string }{
 			{"k/00000699", "w2799"}, // rewritten after reopen

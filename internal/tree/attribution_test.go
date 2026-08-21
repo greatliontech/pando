@@ -169,7 +169,7 @@ func TestPageAttributionExact(t *testing.T) {
 	})
 
 	t.Run("buffered-sidecars", func(t *testing.T) {
-		cfg := node.Config{PageSize: 4096, GroupTarget: 16, InlineT: 64, BufferFence: true, Sidecar: true}
+		cfg := node.Config{PageSize: 4096, GroupTarget: 16, InlineT: 64, BufferFence: true, SpillDepth: 1}
 		m := newMemPager(cfg.PageSize)
 		var ctr PageCounters
 		tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, 0, m, &ctr)

@@ -292,7 +292,7 @@ func benchWritePair(b *testing.B, name string, key func(i int) []byte) {
 	} {
 		b.Run(name+"/"+v.name, func(b *testing.B) {
 			cfg := node.Config{PageSize: 4096, GroupTarget: 16,
-				Sidecar: v.sidecar, DrainFullest: v.fullest, BufferFence: v.fence}
+				SpillDepth: boolDepth(v.sidecar), DrainFullest: v.fullest, BufferFence: v.fence}
 			var m *memPager
 			var tr *Tree
 			seed := func() {
@@ -497,7 +497,7 @@ func BenchmarkBufferedGetPolicy(b *testing.B) {
 		{"all", true, true, true},
 	} {
 		cfg := node.Config{PageSize: 4096, GroupTarget: 16,
-			Sidecar: v.sidecar, DrainFullest: v.fullest, BufferFence: v.fence}
+			SpillDepth: boolDepth(v.sidecar), DrainFullest: v.fullest, BufferFence: v.fence}
 		m := newMemPager(cfg.PageSize)
 		tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, 0, m, nil)
 		for i := 0; i < 30000; i++ {
@@ -559,4 +559,13 @@ func BenchmarkReach(b *testing.B) {
 			}
 		})
 	}
+}
+
+// boolDepth maps the bench variant's sidecar toggle onto the
+// chain-depth config (true = the single-sidecar shape).
+func boolDepth(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
 }

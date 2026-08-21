@@ -46,7 +46,7 @@ func maintShape(t *testing.T, cfg node.Config, lc layoutCase, n int) (*Tree, *me
 		}
 		oracle[k] = v
 	}
-	if cfg.Sidecar {
+	if cfg.SpillDepth > 0 {
 		// Scattered churn arms sidecars (clustered writes drain before
 		// spilling); without it the sidecar relocation paths go
 		// unexercised — the vacuity checks below demand them.
@@ -85,7 +85,7 @@ func TestReachMatchesAudit(t *testing.T) {
 		t.Run(lc.name, func(t *testing.T) {
 			cfg := node.Config{PageSize: 4096, GroupTarget: 16, InlineT: 64}
 			if lc.name == "ivl-buffered" {
-				cfg.Sidecar = true
+				cfg.SpillDepth = 3
 			}
 			tr, _, _ := maintShape(t, cfg, lc, 3000)
 			want := reachable(t, tr)
@@ -122,7 +122,7 @@ func TestRelocateContent(t *testing.T) {
 		t.Run(lc.name, func(t *testing.T) {
 			cfg := node.Config{PageSize: 4096, GroupTarget: 16, InlineT: 64}
 			if lc.name == "ivl-buffered" {
-				cfg.Sidecar = true
+				cfg.SpillDepth = 3
 			}
 			tr, m, oracle := maintShape(t, cfg, lc, 3000)
 			if sepExtentCount(t, tr) == 0 {
@@ -222,7 +222,7 @@ func TestRelocatePartialSteps(t *testing.T) {
 		t.Run(lc.name, func(t *testing.T) {
 			cfg := node.Config{PageSize: 4096, GroupTarget: 16, InlineT: 64}
 			if lc.name == "ivl-buffered" {
-				cfg.Sidecar = true
+				cfg.SpillDepth = 3
 			}
 			tr, m, oracle := maintShape(t, cfg, lc, 3000)
 			var maxID node.PageID
@@ -232,7 +232,7 @@ func TestRelocatePartialSteps(t *testing.T) {
 				}
 			}
 			bound := maxID / 2
-			if cfg.Sidecar {
+			if cfg.SpillDepth > 0 {
 				sideAbove := 0
 				for id := range reachable(t, tr) {
 					if b := tr.r.Page(id); b != nil && id >= bound && node.TypeOf(b) == node.PageBufferSidecar {
@@ -346,7 +346,7 @@ func TestRelocateCircuitSlices(t *testing.T) {
 		t.Run(lc.name, func(t *testing.T) {
 			cfg := node.Config{PageSize: 4096, GroupTarget: 16, InlineT: 64}
 			if lc.name == "ivl-buffered" {
-				cfg.Sidecar = true
+				cfg.SpillDepth = 3
 			}
 			// The single-walk comparator on an identical fixture:
 			// visited-node total of one unbounded pass.

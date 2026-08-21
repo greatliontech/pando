@@ -1,6 +1,7 @@
 package tree
 
 import (
+	"encoding/binary"
 	"fmt"
 	"math/rand/v2"
 	"testing"
@@ -65,7 +66,21 @@ func auditWalk(t *testing.T, tr *Tree) (map[node.PageID]int, int) {
 		case tr.branch.Type():
 			if tr.bb != nil {
 				if sid, has := tr.bb.Sidecar(&tr.cfg, b); has {
-					got[sid]++ // the sidecar page is part of the reachable set
+					// The whole chain is reachable. The next link is
+					// read RAW (8 bytes past the 12-byte header) —
+					// this walk stays independent of the production
+					// accessors on purpose.
+					for hops := 0; sid != 0; hops++ {
+						if hops > maxDepth {
+							t.Fatal("sidecar chain depth")
+						}
+						got[sid]++
+						sb := tr.r.Page(sid)
+						if sb == nil {
+							t.Fatalf("chain page %d unreadable", sid)
+						}
+						sid = node.PageID(binary.LittleEndian.Uint64(sb[12:20]))
+					}
 				}
 			}
 			kids := []node.PageID{tr.branch.Ptr0(&tr.cfg, b)}
@@ -161,9 +176,18 @@ func TestDropEmptyAndReadOnly(t *testing.T) {
 
 // TestDropConservationSidecar: dropping a buffered tree whose pages
 // carry sidecar-extended buffers retires the sidecar pages too —
-// exactly once, alongside the branches that link them.
+// exactly once, alongside the branches that link them, at every
+// chain depth (a drop that retires only chain heads leaks tails).
 func TestDropConservationSidecar(t *testing.T) {
-	cfg := node.Config{PageSize: 4096, GroupTarget: 16, Sidecar: true}
+	for _, depth := range []int{1, 4} {
+		t.Run(fmt.Sprintf("depth=%d", depth), func(t *testing.T) {
+			dropConservationSidecar(t, depth)
+		})
+	}
+}
+
+func dropConservationSidecar(t *testing.T, depth int) {
+	cfg := node.Config{PageSize: 4096, GroupTarget: 16, SpillDepth: depth}
 	m := newMemPager(cfg.PageSize)
 	tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, 0, m, nil)
 	rng := rand.New(rand.NewPCG(0x51DE, 3))

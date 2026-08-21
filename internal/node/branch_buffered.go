@@ -283,7 +283,7 @@ func (l BranchBuffered) BufferAt(c *Config, page []byte, i int) Msg {
 // SidecarAt returns sidecar message i — the read-only companion to
 // BufferAt for the older run.
 func SidecarAt(c *Config, side []byte, i int) Msg {
-	return runAt(side, headerSize, c.contentEnd(), i)
+	return runAt(side, sidecarRunLo, c.contentEnd(), i)
 }
 
 // ResetBuffer empties the buffer bookkeeping in place — run cleared,
@@ -367,7 +367,7 @@ func (l BranchBuffered) SetSidecar(c *Config, page []byte, side []byte, id PageI
 	if pageType(page) != l.Type() || page[1]&flagBufferSidecar != 0 {
 		return false
 	}
-	if pageType(side) != PageBufferSidecar || SidecarCount(c, side) != 0 {
+	if pageType(side) != PageBufferSidecar || SidecarCount(c, side) != 0 || SidecarNext(side) != 0 {
 		return false
 	}
 	if l.BufferCount(c, page) != 0 {
@@ -408,6 +408,9 @@ func (l BranchBuffered) ClearSidecar(c *Config, page []byte, side []byte) bool {
 	if pageType(page) != l.Type() || page[1]&flagBufferSidecar == 0 {
 		return false
 	}
+	if SidecarNext(side) != 0 {
+		return false // chain-blind: unlinking the head would orphan the tail
+	}
 	if l.BufferCount(c, page) != 0 || SidecarCount(c, side) != 0 {
 		return false
 	}
@@ -416,13 +419,39 @@ func (l BranchBuffered) ClearSidecar(c *Config, page []byte, side []byte) bool {
 	return true
 }
 
-// InitSidecar stamps a fresh sidecar page: its run occupies the content
-// region past the fixed header (sidecar pages carry no suffix-bounds
-// pair — their messages are covered by the branch page's bounds).
+// sidecarRunLo is where a sidecar page's run begins: past the fixed
+// header and the 8-byte next-sidecar id (REQ-format-buffer-sidecar's
+// chain link; 0 = chain end).
+const sidecarRunLo = headerSize + 8
+
+// InitSidecar stamps a fresh sidecar page: the chain link zeroed
+// (chain end) and its run occupying the content region past the link
+// (sidecar pages carry no suffix-bounds pair — their messages are
+// covered by the branch page's bounds).
 func InitSidecar(c *Config, side []byte) {
 	clear(side[:c.PageSize])
 	putPageType(side, PageBufferSidecar)
 	runReset(side, c.contentEnd())
+}
+
+// SidecarNext returns the chain link — the next-older sidecar's page
+// id, 0 at the chain end.
+func SidecarNext(side []byte) PageID {
+	if pageType(side) != PageBufferSidecar {
+		return 0
+	}
+	return PageID(le.Uint64(side[headerSize:]))
+}
+
+// SetSidecarNext writes the chain link. Legal only on a typed sidecar
+// page; the caller owns chain-order correctness (the linked page's
+// run must be strictly older).
+func SetSidecarNext(side []byte, id PageID) bool {
+	if pageType(side) != PageBufferSidecar {
+		return false
+	}
+	le.PutUint64(side[headerSize:], uint64(id))
+	return true
 }
 
 // SidecarCount returns the sidecar run's message count.
@@ -439,7 +468,7 @@ func SidecarRead(c *Config, side []byte, key []byte) (Msg, bool) {
 	if pageType(side) != PageBufferSidecar {
 		return Msg{}, false
 	}
-	return runSearch(side, headerSize, c.contentEnd(), key)
+	return runSearch(side, sidecarRunLo, c.contentEnd(), key)
 }
 
 // SpillMessage is the append fallback when the in-page run is full: the
@@ -457,7 +486,7 @@ func (l BranchBuffered) SpillMessage(c *Config, page []byte, side []byte, sc *Sc
 	if !ok {
 		return false
 	}
-	sideLo, sideHi := headerSize, c.contentEnd()
+	sideLo, sideHi := sidecarRunLo, c.contentEnd()
 	// The retry after the merge appends into an EMPTY in-page run; if
 	// even that cannot hold m, refuse before mutating anything.
 	if lo+msgSize(m) > hi-4-2 {
@@ -522,17 +551,24 @@ func (l BranchBuffered) SpillMessage(c *Config, page []byte, side []byte, sc *Sc
 // DrainSpilled yields both runs merged in key order — the sidecar's
 // entries first on equal keys (they are strictly older), arrival-stable
 // overall — then empties both and resets the fence. The sidecar stays
-// linked; ClearSidecar unlinks it.
+// linked and its chain is depth 1 (both refuse chains — the tree
+// tier owns chain drains); ClearSidecar unlinks it.
 func (l BranchBuffered) DrainSpilled(c *Config, page []byte, side []byte, sink func(Msg)) {
 	if pageType(page) != l.Type() || page[1]&flagBufferSidecar == 0 ||
 		pageType(side) != PageBufferSidecar {
+		return
+	}
+	if SidecarNext(side) != 0 {
+		// Chain-blind by construction: draining through this API at
+		// depth >= 2 would silently lose the tail. The tree tier
+		// drains chains via its own merged collection.
 		return
 	}
 	lo, hi, ok := bufWindow(c, page)
 	if !ok {
 		return
 	}
-	sideLo, sideHi := headerSize, c.contentEnd()
+	sideLo, sideHi := sidecarRunLo, c.contentEnd()
 	inCnt := runCount(page, hi)
 	sideCnt := runCount(side, sideHi)
 	i, j := 0, 0

@@ -176,7 +176,7 @@ func TestScrubCleanAndCorrupt(t *testing.T) {
 				return err
 			}
 		}
-		side, err := tx.CreateTree("side", TreeConfig{Branch: BranchBuffered, Sidecar: true})
+		side, err := tx.CreateTree("side", TreeConfig{Branch: BranchBuffered, SidecarDepth: 1})
 		if err != nil {
 			return err
 		}

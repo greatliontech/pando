@@ -671,3 +671,47 @@ func TestUniformDepthUnderDeletes(t *testing.T) {
 		})
 	}
 }
+
+// TestRangeDeleteChainConservation pins the range delete's chain
+// disposal: a buffered branch's WHOLE sidecar chain retires when the
+// removal rebuilds it — a head-only retire leaks the tail
+// (REQ-reclaim-range-delete's full unreference). Depth >= 2 is the
+// discriminating shape: at depth 1 head-only and whole-chain
+// coincide.
+func TestRangeDeleteChainConservation(t *testing.T) {
+	cfg := node.Config{PageSize: 4096, GroupTarget: 16, SpillDepth: 4}
+	m := newMemPager(cfg.PageSize)
+	tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, 0, m, nil)
+	rng := rand.New(rand.NewPCG(0xDE1E, 7))
+	for i := 0; i < 9000; i++ {
+		k := fmt.Appendf(nil, "post/%016x", rng.Uint64())
+		if err := tr.Put(k, bytesOf(48, 0xC3)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m.commitAll()
+	// Vacuity: a chain of depth >= 2 must exist somewhere.
+	deepest := 0
+	for _, chain := range branchChains(t, tr) {
+		if len(chain) > deepest {
+			deepest = len(chain)
+		}
+	}
+	if deepest < 2 {
+		t.Fatalf("no chain formed (deepest %d) — the fixture exercises nothing", deepest)
+	}
+	if err := tr.DeleteRange([]byte("post/1"), []byte("post/9")); err != nil {
+		t.Fatal(err)
+	}
+	if err := tr.DeleteRange(nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if tr.Root() != 0 {
+		t.Fatalf("root %d after full-range delete", tr.Root())
+	}
+	for id := node.PageID(1); id < m.next; id++ {
+		if n := m.retired[id]; n != 1 {
+			t.Fatalf("page %d (type %#x) retired %d times after full-range delete — a leaked chain page", id, node.TypeOf(m.Page(id)), n)
+		}
+	}
+}

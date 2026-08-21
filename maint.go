@@ -190,7 +190,7 @@ func (db *DB) maintNodeConfig(rec tree.RegRecord) node.Config {
 		SuffixWidth:  int(rec.SuffixWidth),
 		Checksums:    db.p.Checksums(),
 		BufferFence:  rec.Policy&tree.PolicyFence != 0,
-		Sidecar:      rec.Policy&tree.PolicySidecar != 0,
+		SpillDepth:   int(rec.SpillDepth),
 		DrainFullest: rec.Policy&tree.PolicyDrainFullest != 0,
 	}
 }

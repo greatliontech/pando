@@ -580,3 +580,62 @@ func TestBufferedBranchContract(t *testing.T) {
 		}
 	}
 }
+
+// TestChainBlindAPIsRefuseChains pins the depth-1-only contract of the
+// node-tier drain surface: with a two-page chain linked, DrainSpilled
+// sinks nothing (draining through it would silently lose the tail)
+// and ClearSidecar refuses (unlinking the head would orphan the
+// tail). The tree tier owns chain drains.
+func TestChainBlindAPIsRefuseChains(t *testing.T) {
+	cfg := &Config{PageSize: 4096, GroupTarget: 16, SpillDepth: 2}
+	l := BranchBuffered{}
+	page := make([]byte, cfg.PageSize)
+	if l.Build(cfg, page, []Sep{{Key: []byte("m"), Ptr: 7}}, 3) != 1 {
+		t.Fatal("branch build")
+	}
+	head := make([]byte, cfg.PageSize)
+	InitSidecar(cfg, head)
+	tail := make([]byte, cfg.PageSize)
+	InitSidecar(cfg, tail)
+	if !l.SetSidecar(cfg, page, head, 42) {
+		t.Fatal("arming failed")
+	}
+	if !SetSidecarNext(head, 43) {
+		t.Fatal("chain link refused")
+	}
+	// A real message in the in-page run makes the drain assertion
+	// discriminating: over an empty buffer, sank == 0 holds with or
+	// without the guard.
+	if !l.AppendMessage(cfg, page, Msg{Op: 1, Key: []byte("k-aaa"), Val: []byte("v")}) {
+		t.Fatal("append refused")
+	}
+	sank := 0
+	l.DrainSpilled(cfg, page, head, func(Msg) { sank++ })
+	if sank != 0 {
+		t.Fatalf("DrainSpilled sank %d messages through a chained head", sank)
+	}
+	// Depth 1 (link cleared): the drain sinks the message — the guard
+	// is the chain, not the API — and empties both runs.
+	if !SetSidecarNext(head, 0) {
+		t.Fatal("link clear refused")
+	}
+	l.DrainSpilled(cfg, page, head, func(Msg) { sank++ })
+	if sank != 1 {
+		t.Fatalf("depth-1 DrainSpilled sank %d messages, want 1", sank)
+	}
+	// Re-link over the now-empty runs so the ClearSidecar refusal can
+	// refuse for ONE reason only (a resident message would explain it
+	// too, leaving the chain guard unenforced).
+	if !SetSidecarNext(head, 43) {
+		t.Fatal("re-link refused")
+	}
+	if l.ClearSidecar(cfg, page, head) {
+		t.Fatal("ClearSidecar accepted a chained head — the tail would orphan")
+	}
+	if !SetSidecarNext(head, 0) {
+		t.Fatal("link clear refused")
+	}
+	if !l.ClearSidecar(cfg, page, head) {
+		t.Fatal("ClearSidecar refused a depth-1 sidecar")
+	}
+}

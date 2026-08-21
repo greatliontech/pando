@@ -80,13 +80,18 @@ type TreeConfig struct {
 	// out-of-band point reads skip the message run (~8x cheaper miss)
 	// for a small per-append cost.
 	BufferFence bool
-	// Sidecar lets a full in-page message run spill into one sidecar
-	// overflow page before a drain is forced — deeper buffering per
-	// node at the cost of one extra page read on buffered lookups.
-	Sidecar bool
-	// Drain selects the drain variant. With Sidecar also set, a
-	// buffer whose sidecar is exhausted always drains in full — the
-	// collected content spans up to two windows and a kept remainder
+	// SidecarDepth lets full in-page message runs spill into a CHAIN
+	// of up to this many sidecar overflow pages before a drain is
+	// forced — deeper buffering per node (each chain page multiplies
+	// the node's capacity) at the cost of up to depth extra page
+	// reads on buffered lookups. 0 = no sidecar; 1 = the single
+	// sidecar. The type IS the bound: the registry record stores one
+	// byte, so an out-of-range depth is unrepresentable rather than
+	// checked.
+	SidecarDepth uint8
+	// Drain selects the drain variant. With SidecarDepth set, a
+	// buffer whose chain is exhausted always drains in full — the
+	// collected content spans many windows and a kept remainder
 	// has one window to re-fit into — so DrainFullest then applies
 	// only while a page is sidecar-free.
 	Drain DrainPolicy
@@ -320,7 +325,7 @@ func (tx *Tx) nodeConfig(rec tree.RegRecord) node.Config {
 		SuffixWidth:  int(rec.SuffixWidth),
 		Checksums:    tx.db.p.Checksums(),
 		BufferFence:  rec.Policy&tree.PolicyFence != 0,
-		Sidecar:      rec.Policy&tree.PolicySidecar != 0,
+		SpillDepth:   int(rec.SpillDepth),
 		DrainFullest: rec.Policy&tree.PolicyDrainFullest != 0,
 	}
 }
@@ -332,9 +337,6 @@ func policyByte(cfg TreeConfig) (byte, error) {
 	if cfg.BufferFence {
 		p |= tree.PolicyFence
 	}
-	if cfg.Sidecar {
-		p |= tree.PolicySidecar
-	}
 	switch cfg.Drain {
 	case DrainFull:
 	case DrainFullest:
@@ -342,7 +344,7 @@ func policyByte(cfg TreeConfig) (byte, error) {
 	default:
 		return 0, fmt.Errorf("pando: unknown drain policy %d", cfg.Drain)
 	}
-	if p != 0 && cfg.Branch != BranchBuffered {
+	if (p != 0 || cfg.SidecarDepth != 0) && cfg.Branch != BranchBuffered {
 		return 0, fmt.Errorf("pando: flush policy requires the buffered branch layout")
 	}
 	return p, nil
@@ -442,6 +444,7 @@ func (tx *Tx) CreateTree(name string, cfg TreeConfig) (*Tree, error) {
 		LeafType:    lt,
 		BranchType:  bt,
 		Policy:      pol,
+		SpillDepth:  cfg.SidecarDepth,
 	}
 	nc := tx.nodeConfig(rec)
 	if err := nc.Validate(); err != nil {

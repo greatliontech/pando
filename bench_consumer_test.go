@@ -334,7 +334,7 @@ var pdbConfigs = []struct {
 	{"plain", TreeConfig{SuffixWidth: 12}},
 	{"buffered", TreeConfig{SuffixWidth: 12, Branch: BranchBuffered}},
 	{"buffered-fence", TreeConfig{SuffixWidth: 12, Branch: BranchBuffered, BufferFence: true}},
-	{"buffered-sidecar", TreeConfig{SuffixWidth: 12, Branch: BranchBuffered, Sidecar: true, BufferFence: true}},
+	{"buffered-sidecar", TreeConfig{SuffixWidth: 12, Branch: BranchBuffered, SidecarDepth: 1, BufferFence: true}},
 }
 
 // BenchmarkProtodbApply: the raft apply-batch write shape — one

@@ -117,14 +117,17 @@ the tree's name and its value the 16-byte record (little-endian):
 | 11 | `LeafType` u8 | leaf layout's page type byte |
 | 12 | `BranchType` u8 | branch layout's page type byte |
 | 13 | `Policy` u8 | flush-policy bits, below |
-| 14:16 | reserved | zero |
+| 14 | `SpillDepth` u8 | sidecar chain bound: 0 = no sidecar, k = full in-page runs spill into a chain of at most k sidecar pages before a drain is forced |
+| 15 | reserved | zero |
 
 `Policy` bits (zero is the default behavior): bit 0 — buffered pages
-carry the fence band; bit 1 — full in-page runs spill to a sidecar
-before a drain is forced; bit 2 — drains deliver only the fullest
-child band (with a sidecar linked the forced drain is always full).
-Bits 3-7 are reserved-zero. A reader rejects unknown bits (the
-reserved bytes included) and rejects a non-zero `Policy` on a
+carry the fence band; bit 2 — drains deliver only the fullest
+child band (with a sidecar chain linked the forced drain is always
+full). Bit 1 and bits 3-7 are reserved-zero (bit 1 once carried the
+single-sidecar toggle; the `SpillDepth` byte is its sole successor —
+one field, no agreement to maintain). A reader rejects unknown bits
+(the reserved byte included), rejects a non-zero `Policy` on a
+non-buffered `BranchType`, and rejects a non-zero `SpillDepth` on a
 non-buffered `BranchType`.
 
 The registry tree itself is fixed: interleaved leaves, plain branches,
@@ -288,22 +291,38 @@ sits directly below the pointer array.
 > stay distinguishable from a never-widened one — re-seeding over it
 > could false-skip a buffered empty-key read.
 
-**REQ-format-buffer-sidecar** (wire): A message buffer MAY extend into one
-sidecar overflow page holding a second sorted run of older messages; the
-in-page run holds strictly newer messages than the sidecar run, and a
-drain merges the two with the sidecar's entries first on equal keys.
-The branch records the extension in bit 1 of its flags byte and stores
-the sidecar's page id as an 8-byte field at the top of the buffer
-region, below the fence block when one is present. The sidecar page
-carries its own type byte and no suffix-bounds pair — its messages are
-covered by the branch page's bounds, widened as messages arrive — and
-its run occupies the bytes between the fixed header and the content
-end.
+**REQ-format-buffer-sidecar** (wire): A message buffer MAY extend into a
+CHAIN of sidecar overflow pages, newest-first from the head id the
+branch stores: each sidecar page holds one sorted run of messages,
+carries its own type byte, an 8-byte next-sidecar id directly after
+the fixed header (0 = chain end), and no suffix-bounds pair — its
+messages are covered by the branch page's bounds, widened as messages
+arrive — with its run occupying the bytes between the id field and
+the content end. Run age is chain position: the in-page run holds
+strictly newer messages than the head sidecar's, and each chain
+page's run holds strictly newer messages than its next's; a drain
+merges every run with the older run's entries first on equal keys.
+The branch records the extension in bit 1 of its flags byte and
+stores the chain head's page id as an 8-byte field at the top of the
+buffer region, below the fence block when one is present. The head
+sidecar absorbs spills (the in-page run merges into it) until it
+cannot; a further spill then links a fresh empty head whose next is
+the former head, and a spill that would exceed the tree's declared
+`SpillDepth` forces a drain instead — the chain never grows past the
+bound.
 
 > Both flag bits change how the gap region parses (the run-meta position
 > shifts by the fence block and the id field), so the page is
 > self-describing: a reader derives the buffer window from the flags,
-> count, prefix length, and data end alone.
+> count, prefix length, and data end alone. (The flags byte here is
+> the BRANCH page's — its bit 1 marks the extension and is unrelated
+> to the registry Policy byte's retired bit 1.) No chain page ever
+> receives new MESSAGES except the head, and link fields are
+> rewritten only on pages the writing batch owns (fresh allocations
+> and shadows), never in place on a committed page — a spill epoch
+> costs one head rewrite, not a chain rewrite, and buffered reads
+> consult the in-page run and then the chain newest-first, so the
+> first hit is the newest version.
 
 ## Page suffix bounds
 

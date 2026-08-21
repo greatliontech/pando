@@ -64,7 +64,7 @@ type Config struct {
 	// config so one path (the registry record) configures every tier.
 	// The node tier consults only BufferFence; the tree tier owns the
 	// rest.
-	Sidecar      bool // full in-page runs spill to a sidecar before draining
+	SpillDepth   int  // sidecar chain bound in [0, MaxSpillDepth]: 0 = no sidecar; k = full in-page runs spill into a chain of at most k pages before a drain is forced
 	DrainFullest bool // drains deliver only the fullest child band
 }
 
@@ -92,6 +92,9 @@ func (c *Config) Validate() error {
 	}
 	if c.SuffixWidth < 0 {
 		return fmt.Errorf("node: negative suffix width %d", c.SuffixWidth)
+	}
+	if c.SpillDepth < 0 || c.SpillDepth > MaxSpillDepth {
+		return fmt.Errorf("node: spill depth %d outside [0, %d]", c.SpillDepth, MaxSpillDepth)
 	}
 	if max := DeriveInlineT(c); c.InlineT > max {
 		return fmt.Errorf("node: inline threshold %d exceeds the geometry's maximum %d", c.InlineT, max)
@@ -453,6 +456,12 @@ func rebuildWithInsert(c *Config, l leaf, page []byte, sc *Scratch, e Entry, tc 
 	copy(page[:c.PageSize], stage)
 	return true
 }
+
+// MaxSpillDepth is THE sidecar chain bound (the registry record's
+// byte): every other limit — config validation, walk guards, the
+// public TreeConfig type — derives from it, so a second bound cannot
+// drift.
+const MaxSpillDepth = 255
 
 // TypeOf is page p's type byte — the dispatch discriminator. The tree
 // tier rejects a page whose type byte is not the one its descent
