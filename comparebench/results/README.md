@@ -119,6 +119,46 @@ Era marks: every r2 BATCH-trace leg echoes index-churn/index-val
 (bulk-mode legs run no batch trace and carry neither knob); batch
 runs without those echoes predate the axes.
 
+## geomtax-* — the page-size scan-tax legs (post-r2)
+
+The engine-tier read-tax measurement for the page-geometry
+direction: the r2 d8 index-high arm re-run at supported page sizes
+{4096, 8192, 16384}, two reps each, identical trace (tf09 30k,
+read phase), in TWO regimes — maintenance on (geomtax-ps*) and the
+maintenance-off CONTROL (geomtax-nomaint-ps*), because the
+maintenance loop's page-budgeted ticks do byte-work ∝ page size
+through the read phase. Every leg pair carries byte-identical
+read fingerprints; configs differ on pagesize (and maintenance)
+alone.
+
+The taxed class (index-scan, now) p50 is MONOTONE INCREASING in
+page size and maintenance-invariant — controls ~125/~157/~973µs at
+4K/8K/16K vs ~128/~154/~974 with maintenance on — so the p50 trend
+is geometry, not background load. The ~20ms p99 stalls in the
+maintenance-on 8K/16K legs collapse to sub-1.3ms in the controls:
+those stalls were maintenance interference, recorded here, not
+geometry. Mechanism, stated as bounded rather than resolved: the
+cost grows with the buffered window (∝ page size) and the
+leaf-boundary term is bounded above by the 4K→8K step (halving the
+leaves a span touches while cost RISES 26% caps the per-page
+term); the 16K
+point is super-linear (a chain-capacity regime — its
+released-pages column also jumps ~2 orders, a reclamation-regime
+change recorded alongside). The unbuffered logical-scan moves the
+opposite way (~110/89/78µs), the split between merge-bearing and
+boundary-bearing scans.
+
+Write side: content amp 9.49/13.9/22.9 on (9.38/13.33/22.06 off) —
+the 4K cells reproduce r2's tuned arm byte-for-byte on amp
+(a determinism observation), and bigger pages worsen the amp with
+index bytes x1.47-1.48 at 8K maintenance-on (x1.435 in the
+controls, null x1.420; 16K controls x2.452) — inside the drain
+model's 8K projection band (1.34-2.01, interleaved row), stated as
+NOT CONTRADICTED rather than validated: the null model lands at
+the same place. At 16K the model overpredicts (band 2.66-4.00 vs
+measured ~2.45-2.47), which admits both a favorable-quantization
+and a model-oversensitivity reading — undecided by one point.
+
 ## Unmodeled axes (the trace's named gaps)
 
 These bound what the synthetic trace models, until protodb's

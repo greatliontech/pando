@@ -12,10 +12,11 @@ be pulled in; a bare number names a chunk of the active plan
   direction runs the spike-first method with pre-stated kill
   criteria):
   - **[per-tree-page-geometry](per-tree-page-geometry.md)** — small/
-    variable pages against COW granularity itself; the spike RAN:
-    byte clause met at 2K on the scattered arms, tax clause bounded
-    but engine-tier-unmeasured — not retired, the tax measurement
-    decides. *Lands: user decision.*
+    variable pages against COW granularity itself; KILL CRITERION
+    CLEARED at 2K (byte clause by the spike; tax clause bounded to
+    [0.87, 1.24]x by the controlled page-size legs); 1K fails to
+    clear by projection — adoption measurement decides it;
+    remaining: the mechanism choice. *Lands: user decision.*
   - **[index-leaf-encodings](index-leaf-encodings.md)** — trie and
     posting-run leaf layouts for space and scan locality (not
     COW-count). *Lands: user decision.*

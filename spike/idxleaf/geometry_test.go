@@ -13,8 +13,11 @@ import (
 // the codecs are size-agnostic byte algebra, so the spike measures
 // the geometry effect directly and the adoption mechanism (true
 // small pages vs slotting) stays a later design choice. 4096 is the
-// control (today's geometry).
-var pageSizes = []int{1024, 2048, 4096}
+// control (today's geometry). 8192/16384 are IN the engine's
+// supported domain: their projections are checked against real
+// engine runs at the same sizes (the upward direction the engine
+// can measure today).
+var pageSizes = []int{1024, 2048, 4096, 8192, 16384}
 
 // geomCfg is the spike's node config at one logical page size.
 // InlineT is pinned small enough that every corpus entry stays
@@ -67,6 +70,17 @@ func branchFanout(t *testing.T, cfg *node.Config, seps []node.Sep) float64 {
 	}
 	br := node.BranchSegregated{}
 	total, pages := 0, 0
+	defer func() {
+		// Exhaustion guard: with the whole separator stream inside
+		// ONE branch page, seps/pages reports the corpus size, not
+		// the page's fanout — a fabricated number that once fed the
+		// model silently. The corpus must overfill the level.
+		// (t.Failed() keeps a prior Fatalf's message from being
+		// shadowed by this deferred one.)
+		if !t.Failed() && pages < 2 {
+			t.Fatalf("separator level fits %d branch page(s) — corpus too small for this geometry, raise n", pages)
+		}
+	}()
 	for i := 0; i < len(seps); {
 		page := make([]byte, cfg.PageSize)
 		k := br.Build(cfg, page, seps[i:], node.PageID(1))
@@ -143,7 +157,21 @@ type row struct {
 // so model edits cannot silently move a decision that sits points
 // from the bar. The empirical numbers go to the commit message.
 func TestGeometryModel(t *testing.T) {
-	const n = 50_000
+	// The corpus must overfill every geometry's separator level (the
+	// branchFanout guard enforces it). The upward arms need
+	// QUADRATICALLY more entries: leaves = n/C with C ∝ P, and the
+	// level splits only when leaves exceed the fanout F ∝ P — so
+	// n must grow ∝ P² to keep the separator level multi-page.
+	// The per-size corpora are therefore different realizations of
+	// one distribution (same seed, different n); densities differ
+	// sub-percent across realizations.
+	nFor := func(ps int) int {
+		if ps > 4096 {
+			k := ps / 4096
+			return 50_000 * k * k
+		}
+		return 50_000
+	}
 	// Tree-size sweep: h is integer-quantized (ceil log_F L), so one
 	// hardcoded size can sit in a quantization band that flatters or
 	// punishes an arm; the sweep shows the band structure and the
@@ -153,14 +181,15 @@ func TestGeometryModel(t *testing.T) {
 	for _, la := range controls {
 		for _, arm := range Arms {
 			for _, vs := range ValSizes {
-				ents := arm.Gen(n, vs, 0xDECAF)
-				nents := make([]node.Entry, len(ents))
-				for i, e := range ents {
-					nents[i] = node.Entry{Key: e.Key, Val: e.Val}
-				}
-				msg := node.Msg{Op: 0x01, Key: ents[0].Key, Val: ents[0].Val}
 				rows := map[int]row{}
 				for _, ps := range pageSizes {
+					n := nFor(ps)
+					ents := arm.Gen(n, vs, 0xDECAF)
+					nents := make([]node.Entry, len(ents))
+					for i, e := range ents {
+						nents[i] = node.Entry{Key: e.Key, Val: e.Val}
+					}
+					msg := node.Msg{Op: 0x01, Key: ents[0].Key, Val: ents[0].Val}
 					cfg := geomCfg(ps)
 					pages := packPages(t, la.leaf, &cfg, nents)
 					C := float64(n) / float64(len(pages))
@@ -194,7 +223,7 @@ func TestGeometryModel(t *testing.T) {
 				// wrong-bracket edit cannot silently move a verdict
 				// that sits points from the bar.
 				worstAt := map[int]float64{}
-				for _, ps := range []int{1024, 2048} {
+				for _, ps := range []int{1024, 2048, 8192, 16384} {
 					r, base := rows[ps], rows[4096]
 					worst := 0.0
 					for _, treeN := range treeSizes {

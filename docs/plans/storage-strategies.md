@@ -29,3 +29,14 @@ when the user schedules a direction from the ledger.
       the projected hot-tree page reduction; disposition by the
       ledger kill criterion (> 40% non-newest AND >= 25% projected
       reduction, or retire without a prototype).
+- [x] 4. Triage gate; the geometry engine-tier scan-tax measurement:
+      the real index-scan class at supported page sizes
+      {4K, 8K, 16K} on the box (d8 index-high arm, identical
+      trace), the per-page cost coefficient from the slope,
+      extrapolated to the 2K/1K projections — closing the geometry
+      kill criterion's tax clause either way; write-amp per size
+      rides along as an opposite-direction model check.
+- [ ] 5. Triage gate; the leaf-delta-consolidation model
+      (docs/issues/leaf-delta-consolidation.md): drain-model-style
+      per-update/read/consolidation arithmetic against the depth-8
+      baseline; disposition by its ledger kill criterion.

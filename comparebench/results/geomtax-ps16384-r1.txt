@@ -1,0 +1,51 @@
+arm=pando
+  anchored=true
+  batch-ops=16
+  batches=30000
+  checkpoint-every=64
+  chg-horizon-frac=0.1
+  doc-bytes=256-2048
+  epsilon=high
+  epsilon-trees=index
+  index-churn=0.50 (diff-based index maintenance: churned slot = tombstone version + new-key insert, unchanged slot writes nothing; a bracket knob — runs differing here are NOT index-volume-comparable, and every run before this axis modeled index maintenance as same-key version re-insert)
+  index-per-doc=2
+  index-val=24 (0 = contract empty value, >=8 = covering blob; runs differing here are NOT index-volume-comparable)
+  logical-keys=50000
+  maint-budget=512
+  maint-interval=50ms
+  maintenance=true
+  pagesize=16384
+  past-frac=0.5
+  pin=0s
+  point-count=2000
+  read-phase=true
+  sample-every=150
+  scan-count=2000
+  scan-span=50
+  sidecar-depth=8 (spill chain bound — the deep-buffering axis; runs differing here are NOT write-amp-comparable)
+  trace-seed=48879
+  txn-frac=0.90 (txn-writes=1 per record, resolve-delay=1; runs differing on any of these are NOT write-amp-comparable)
+  with-chg=true (runs differing here are NOT write-amp-comparable)
+logical=1171813386 phys=26431650160 writeamp=22.56 file=2012250112
+latency p50=386.51µs p99=82.277285ms throughput=320 batches/s
+logical-denominators: encoded=1171813386 (per-arm encoding — the writeamp= headline; arms' encodings differ, so cross-arm writeamp= compares different denominators) | content=1154518686 writeamp-content=22.89 (encoding-free cross-arm denominator: class-local key + value)
+repeat-write-fraction=0.896 (version-append share of doc writes)
+intent-writes=432208 of 480000 initiated doc writes, txn-records=432193 (the intent tail: set + resolve-delete per write, record set/delete per txn; committed versions=479985 — intents unresolved at run end never commit)
+txn-model: one txn record per 1 intent writes (a MODELING choice, not a protodb constant — real transactions span many writes), and resolves stay PER-WRITE, spread over batches — the 1PC all-intents-in-one-commit-entry burst shape is a tracked unbuilt axis; the intent/tombstone churn axis moved the two arms' write-amps in OPPOSITE directions when measured, so bracket -txn-frac/-txn-writes rather than reading one setting as the verdict
+reused-pages=1456561 released-pages=2609 (reclaim active iff > 0)
+maint: steps=2383 skips=1793 tail-free=14 relocated=44181 (full walks = steps - skips)
+tree-pages: chg=81706 data=983344 index=252792 intent=140994 meta=30013 txn=60015 registry=30498 rpl=33897 | attributed=26431635456 bytes of 26431666704 whole-open written (residual = meta slots + checkpoint republication; tree counts are alloc-time upper bounds, whole-open — not windowable to the pin phases)
+tree-page-kinds: chg=leaf:32026,branch:49680,sidecar:0,ovf:0,bulk:0 data=leaf:568015,branch:415329,sidecar:0,ovf:0,bulk:0 index=leaf:212511,branch:30740,sidecar:9541,ovf:0,bulk:0 intent=leaf:101337,branch:39657,sidecar:0,ovf:0,bulk:0 meta=leaf:30013,branch:0,sidecar:0,ovf:0,bulk:0 txn=leaf:60015,branch:0,sidecar:0,ovf:0,bulk:0 registry=leaf:30498,branch:0,sidecar:0,ovf:0,bulk:0 (kinds sum to each tree's count; a buffered tree's branch column is its buffer churn; page PRODUCTION, not write-path writes — under -maintenance, relocation copies land in the same columns, so bracket against a maintenance-off run to separate them)
+checkpoints=468 checkpoint-p50=88.682617ms checkpoint-p99=197.019398ms (cost also inside the triggering batch's sample)
+note: phys excludes Close()'s tail writes; file= is the pre-read-phase size; the headline latency line is the PRE-PIN window (whole run when no pin)
+logical-scan (read_ts=now): 2000 scans x 50 keys -> 99981 visible entries, p50=79.012µs p99=107.363µs, 418315 visible-entries/s
+logical-scan (read_ts=past 50%): 2000 scans x 50 keys -> 99981 visible entries, p50=333.679µs p99=20.463866ms, 85794 visible-entries/s
+index-scan (read_ts=now): 2000 scans x 50 keys -> 20337 visible entries, p50=974.295µs p99=21.206425ms, 5200 visible-entries/s
+index-scan (read_ts=past 50%): 2000 scans x 50 keys -> 33998 visible entries, p50=1.017586ms p99=21.276217ms, 8842 visible-entries/s
+point-read (read_ts=now): hits=2000 (p50=3.21µs p99=7.22µs) misses=0 (p50=n/a p99=n/a), 72455 reads/s (hit rate depends on -batches; not comparable across run lengths)
+point-read (read_ts=past 50%): hits=1990 (p50=2.66µs p99=10.07µs) misses=10 (p50=7.86µs p99=11.861µs), 294990 reads/s (hit rate depends on -batches; not comparable across run lengths)
+point-read posture: per-read View+Tree+Cursor with the seek key built inside the timed window — the production per-call Get shape; no cursor or txn reuse across reads
+changed-since-T (warm, trailing 10%): 48006 entries in 1.252142ms, 38339102 entries/s
+read-fingerprint: scan=88c6d4669c7e6a70(n=99981) scan-past=635e6e97f76956eb(n=99981) idx-scan=352e42582784ab72(n=20337) idx-scan-past=5e6db2812d0ee936(n=33998) point=881c0f9ff3e6e755(n=2000) point-past=df53174705f9d5b1(n=2000) chg=3ad1ea1350fbc974(n=48006) (cross-arm oracle over logical key + value records: both arms must print identical columns on the identical trace — a divergence is a read-correctness fault, not a perf difference; computed in an untimed verification pass)
+txn-residue: intent=15 fp=5fbe704a13272903 txn=14 fp=0c803b890d81ec50 (cross-arm oracle: deterministic trace ⇒ identical residue on both arms; a divergence is a delete-path fault)
+growth-slope bytes/batch (least-squares): overall=66877
