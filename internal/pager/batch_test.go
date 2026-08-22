@@ -160,7 +160,7 @@ func TestRunBatchAndCommitted(t *testing.T) {
 // reallocating an id clears its verified state.
 func TestVerifyOncePerVersion(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("", Options{PageSize: 4096, MaxSize: 1 << 24, Checksums: true, vfs: v})
+	p, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, Checksums: true, vfs: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -176,7 +176,7 @@ func TestVerifyOncePerVersion(t *testing.T) {
 		t.Fatalf("verified-by-construction page re-hashed: %v", err)
 	}
 	// A fresh open has fresh verified state and must catch it.
-	rp, err := Open("", Options{PageSize: 4096, MaxSize: 1 << 24, vfs: v.reboot()})
+	rp, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, vfs: v.reboot()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -431,7 +431,7 @@ func TestCommitFailurePaths(t *testing.T) {
 // generous MaxSize.
 func TestOpenDefaults(t *testing.T) {
 	p, _ := openMem(t, Options{})
-	if p.PageSize() != defaultPageSize {
+	if p.PageSize() != defaultUnitSize {
 		t.Fatalf("default page size %d", p.PageSize())
 	}
 	if p.maxSize != 1<<24 { // openMem's own MaxSize
@@ -532,7 +532,7 @@ func TestCommitAtMaxSize(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	id, buf, ok := p.AllocWindowRun(pages - metaPages) // fills to MaxSize exactly
+	id, buf, ok := p.AllocWindowRun(pages - int(p.metaUnits())) // fills to MaxSize exactly
 	if !ok {
 		t.Fatal("window ending exactly at MaxSize refused")
 	}

@@ -76,7 +76,15 @@ func (p *Pager) AllocWindowRun(n int) (node.PageID, []byte, bool) {
 	if !ok {
 		return 0, nil, false
 	}
-	if (int64(n)*int64(p.pageSize))%wv.OSPageSize() != 0 {
+	if (int64(n)*int64(p.unitSize))%wv.OSPageSize() != 0 {
+		return 0, nil, false
+	}
+	if n%p.blockUnits() != 0 {
+		// Explicit, not incidental: window runs are whole blocks. The
+		// OS-page check above implies it whenever OSPageSize >=
+		// blockSize (every supported platform), but the alignment
+		// argument for the frontier and the cohort rule must not hang
+		// on that coupling.
 		return 0, nil, false
 	}
 	if id, ok := p.reclaimServe(n); ok {
@@ -106,8 +114,8 @@ func (p *Pager) AllocWindowRun(n int) (node.PageID, []byte, bool) {
 // consults it for these pages before then (they answer from the dirty
 // map).
 func (p *Pager) openWindow(id node.PageID, n int) ([]byte, error) {
-	off := int64(id) * int64(p.pageSize)
-	end := off + int64(n)*int64(p.pageSize)
+	off := int64(id) * int64(p.unitSize)
+	end := off + int64(n)*int64(p.unitSize)
 	if end > p.maxSize {
 		return nil, errWindowBeyondMax
 	}
@@ -157,8 +165,8 @@ func (p *Pager) closeWindows(from int, stamp bool) error {
 				}
 			}
 		}
-		off := int64(a.first) * int64(p.pageSize)
-		if err := wv.WindowClose(p.m, off, int64(a.n)*int64(p.pageSize)); err != nil {
+		off := int64(a.first) * int64(p.unitSize)
+		if err := wv.WindowClose(p.m, off, int64(a.n)*int64(p.unitSize)); err != nil {
 			if firstErr == nil {
 				firstErr = err
 			}

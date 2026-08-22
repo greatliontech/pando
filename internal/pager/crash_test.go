@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"testing"
 
 	"github.com/greatliontech/pando/internal/file"
@@ -16,17 +17,22 @@ import (
 // the in-flight Pwrite at an arbitrary byte boundary. Sync barriers
 // model volatile-vs-durable: unsynced writes may be lost at a crash.
 //
-// Two deliberate optimisms, safe for the current commit ordering and
-// pointed at the godst tier for the general treatment: truncate growth
+// Crash policies: the default reboot() loses every unsynced write
+// (the durable-image restore — one legal outcome and the simplest);
+// rebootSubset() models SUBSET PERSISTENCE — each dirty 4 KiB page
+// independently persists, is lost, or tears at a byte boundary,
+// deterministically per seed — under which the crash property is
+// gen in [maxDurableGen, attempted gens] with full consistency
+// (early data persistence is harmless: copy-on-write pages are
+// unreferenced until their meta lands; early meta persistence is an
+// early commit — the slot is written only after its data's barrier;
+// a torn slot falls to the digest). The godst tier models the same
+// policy pair via Options.CrashTear. One remaining deliberate
+// optimism: truncate growth
 // is modeled as immediately durable (real filesystems may revert the
 // size — harmless here because a durable meta naming grown state
-// implies a completed barrier, whose contract covers size), and
-// unsynced writes are always lost at a crash (real crashes may durably
-// persist any subset — early data persistence is harmless, early meta
-// persistence is just an early commit, and a durably-torn slot falls to
-// the CRC). Under subset-persistence the crash property weakens to
-// gen >= maxDurableGen bounded by attempted gens; remember that at the
-// godst port. Truncate SHRINK follows the same rule: the shrink is
+// implies a completed barrier, whose contract covers size).
+// Truncate SHRINK follows the volatile rule: the shrink is
 // volatile until the next Sync (a crash before it reboots with the
 // pre-shrink size and the old tail bytes — the conservative
 // real-world outcome), and the barrier makes it durable (reboot sizes
@@ -39,8 +45,15 @@ type memVFS struct {
 	size     int64
 	hi       int64 // highest byte ever written; bounds Sync/reboot copies
 
-	ops       int // effectful operations performed
-	pwrote    int // total bytes accepted by Pwrite (write-amp oracle)
+	ops    int // effectful operations performed
+	pwrote int // total bytes accepted by Pwrite (write-amp oracle)
+	// dirty tracks the 4 KiB pages written since the last Sync — the
+	// writeback units whose persistence is undecided at a crash. The
+	// default reboot() loses them all (the durable-image policy);
+	// rebootSubset() draws each page's fate independently (persist,
+	// lose, or tear at a byte boundary), the memVFS mirror of the
+	// godst tier's CrashTear model.
+	dirty     map[int64]struct{}
 	crashAt   int // crash before performing op #crashAt (-1 = never)
 	tearAt    int // byte offset within the crashing Pwrite that persists (volatile)
 	failOps   int // transient: fail this many effectful ops without crashing
@@ -93,6 +106,7 @@ func newMemVFS() *memVFS {
 		maxSize:  capacity,
 		durable:  make([]byte, capacity),
 		volatile: make([]byte, capacity),
+		dirty:    map[int64]struct{}{},
 	}
 }
 
@@ -138,14 +152,27 @@ func (v *memVFS) Pwrite(b []byte, off int64) error {
 		}
 		v.grow(off + int64(n))
 		copy(v.volatile[off:], b[:n])
+		v.markDirty(off, int64(n))
 		return errCrashed
 	}
 	v.ops++
 	v.grow(off + int64(len(b)))
 	copy(v.volatile[off:], b)
+	v.markDirty(off, int64(len(b)))
 	v.forgetClosed(off, int64(len(b)))
 	v.unsynced = true
 	return nil
+}
+
+// markDirty records the written range's 4 KiB pages as
+// writeback-undecided until the next Sync.
+func (v *memVFS) markDirty(off, n int64) {
+	if n <= 0 {
+		return
+	}
+	for pg := off / 4096; pg <= (off+n-1)/4096; pg++ {
+		v.dirty[pg] = struct{}{}
+	}
 }
 
 func (v *memVFS) Sync() error {
@@ -157,6 +184,7 @@ func (v *memVFS) Sync() error {
 	}
 	v.checkClosed()
 	copy(v.durable[:v.hi], v.volatile[:v.hi])
+	clear(v.dirty)
 	if v.size < v.hi {
 		// The barrier makes an earlier shrink durable: reboot sizes
 		// from hi, so hi tracks the synced size downward too.
@@ -224,6 +252,16 @@ func (v *memVFS) WindowOpen(m []byte, off, length int64) error {
 		v.size = off + length
 	}
 	v.unsynced = true
+	// Window writes bypass Pwrite — they land through the mapping
+	// alias — so the dirty ledger marks the WHOLE range at open: any
+	// open-window byte may be written at any moment. Conservative, not
+	// lossy: an untouched page's volatile bytes equal its durable ones
+	// (or it was already dirty), so its subset draw is a no-op. The
+	// property this line carries: the subset draws can DIVERGE from
+	// the all-lost image for window bytes — a subset model that can
+	// never diverge is silently degenerate (pinned per channel by
+	// TestSubsetModelCoversWindowWrites).
+	v.markDirty(off, length)
 	v.openWins++
 	if v.openRanges == nil {
 		v.openRanges = map[[2]int64]bool{}
@@ -313,13 +351,71 @@ func (v *memVFS) reboot() *memVFS {
 	return nv
 }
 
+// rebootSubset reboots under SUBSET PERSISTENCE: each dirty page
+// independently persisted whole, lost, or torn at a byte boundary —
+// drawn deterministically from subsetSeed — before the durable image
+// is adopted. The synced portion of the image is untouched (only
+// DIRTY pages have undecided fates), so every durability floor the
+// all-lost reboot guarantees still holds; what varies is how much
+// MORE persisted. Mapped writes share the same page-cache model:
+// their bytes live in volatile like any Pwrite's, and their pages
+// enter the dirty ledger when their window opens (WindowOpen).
+// Harness cap: each sweep samples a handful of seeds out of up to
+// 3^|dirty| persistence subsets per crash point.
+func (v *memVFS) rebootSubset(subsetSeed uint64) *memVFS {
+	nv := newMemVFS()
+	copy(nv.durable[:v.hi], v.durable[:v.hi])
+	// Deterministic per (seed, page): a small xorshift chain, drawn in
+	// sorted page order so the outcome is a pure function of the seed
+	// and the dirty set.
+	pages := make([]int64, 0, len(v.dirty))
+	for pg := range v.dirty {
+		pages = append(pages, pg)
+	}
+	slices.Sort(pages)
+	rng := subsetSeed*2654435761 + 0x9E3779B97F4A7C15
+	if rng == 0 {
+		// xorshift's absorbing state: an unlucky seed would silently
+		// degenerate every draw to "lost" (the all-lost policy).
+		rng = 1
+	}
+	draw := func(n int64) int64 {
+		rng ^= rng << 13
+		rng ^= rng >> 7
+		rng ^= rng << 17
+		return int64(rng % uint64(n))
+	}
+	for _, pg := range pages {
+		lo, hi := pg*4096, (pg+1)*4096
+		if lo >= v.hi {
+			continue
+		}
+		if hi > v.hi {
+			hi = v.hi
+		}
+		switch draw(3) {
+		case 0:
+			// lost: the durable image stands
+		case 1:
+			copy(nv.durable[lo:hi], v.volatile[lo:hi]) // persisted whole
+		case 2:
+			k := draw(hi - lo + 1) // torn at a byte boundary
+			copy(nv.durable[lo:lo+k], v.volatile[lo:lo+k])
+		}
+	}
+	copy(nv.volatile[:v.hi], nv.durable[:v.hi])
+	nv.hi = v.hi
+	nv.size = v.hi
+	return nv
+}
+
 // liveVFS returns a pass-through (never crashing) memVFS view sharing
 // state — but memVFS is single-owner; tests construct fresh pagers per
 // phase instead.
 
 // writePage builds a recognizable single-page payload.
-func payload(pageSize int, gen, idx int) []byte {
-	b := make([]byte, pageSize)
+func payload(unitSize int, gen, idx int) []byte {
+	b := make([]byte, unitSize)
 	for i := range b {
 		b[i] = byte(gen*31 + idx*7 + i)
 	}
@@ -388,16 +484,16 @@ func checkState(t *testing.T, p *Pager, genRoots map[node.PageID]int) int {
 // consistent committed state — the newest fully durable generation or an
 // older one, never a mix, never a loss of an older durable generation.
 func TestCrashScheduleEveryPoint(t *testing.T) {
-	for _, ps := range []int{4096, 8192} {
-		t.Run(fmt.Sprintf("ps%d", ps), func(t *testing.T) { crashScheduleLap(t, ps) })
+	for _, us := range []int{1024, 2048, 4096} {
+		t.Run(fmt.Sprintf("unit%d", us), func(t *testing.T) { crashScheduleLap(t, us) })
 	}
 }
 
-func crashScheduleLap(t *testing.T, pageSize int) {
+func crashScheduleLap(t *testing.T, unitSize int) {
 	// First, a golden run to count operations and record generation
 	// roots.
 	golden := newMemVFS()
-	p, err := Open("", Options{PageSize: pageSize, MaxSize: 1 << 24, vfs: golden})
+	p, err := Open("", Options{UnitSize: unitSize, MaxSize: 1 << 24, vfs: golden})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -421,7 +517,7 @@ func crashScheduleLap(t *testing.T, pageSize int) {
 			v := newMemVFS()
 			v.crashAt = crashAt
 			v.tearAt = tear
-			p, err := Open("", Options{PageSize: pageSize, MaxSize: 1 << 24, vfs: v})
+			p, err := Open("", Options{UnitSize: unitSize, MaxSize: 1 << 24, vfs: v})
 			maxDurableGen := -1
 			if err == nil {
 				for gen := 1; gen <= 3; gen++ {
@@ -462,7 +558,7 @@ func crashScheduleLap(t *testing.T, pageSize int) {
 // newer wins; a torn newer slot falls back to the older.
 func TestRecoveryPicksNewestSlot(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("", Options{PageSize: 4096, MaxSize: 1 << 24, vfs: v})
+	p, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, vfs: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -478,7 +574,7 @@ func TestRecoveryPicksNewestSlot(t *testing.T) {
 		t.Fatal("roots must differ")
 	}
 	// Clean reboot: newest (gen 2) wins.
-	rp, err := Open("", Options{PageSize: 4096, MaxSize: 1 << 24, vfs: v.reboot()})
+	rp, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, vfs: v.reboot()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -487,9 +583,9 @@ func TestRecoveryPicksNewestSlot(t *testing.T) {
 	}
 	// Corrupt the newest slot in the durable image: fall back to gen 1.
 	rv := v.reboot()
-	slotOff := int64(rp.Meta().Seq%metaPages) * 4096
+	slotOff := int64(rp.Meta().Seq%2) * file.SlotBOffset
 	rv.corrupt(slotOff + 20)
-	rp2, err := Open("", Options{PageSize: 4096, MaxSize: 1 << 24, vfs: rv})
+	rp2, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, vfs: rv})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -502,7 +598,7 @@ func TestRecoveryPicksNewestSlot(t *testing.T) {
 // the committed frontier; reads of the aborted pages fail.
 func TestAbortRollsBack(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("", Options{PageSize: 4096, MaxSize: 1 << 24, vfs: v})
+	p, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, vfs: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -532,7 +628,7 @@ func TestAbortRollsBack(t *testing.T) {
 // frontier, and beyond-file ids all return nil.
 func TestPageBounds(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("", Options{PageSize: 4096, MaxSize: 1 << 24, vfs: v})
+	p, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, vfs: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -562,7 +658,7 @@ func TestPageBounds(t *testing.T) {
 // creation property adopted at reopen.
 func TestPageDigests(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("", Options{PageSize: 4096, MaxSize: 1 << 24, Checksums: true, vfs: v})
+	p, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, Checksums: true, vfs: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -602,13 +698,13 @@ func TestPageDigests(t *testing.T) {
 // database created at 8 KiB whose newest commit sits in slot B must
 // recover that commit when reopened with PageSize 0 — slot B's offset
 // is file state, learned from slot A, never assumed from the options.
-func TestRecoveryNonDefaultPageSize(t *testing.T) {
+func TestRecoveryNonDefaultUnitSize(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("", Options{PageSize: 8192, MaxSize: 1 << 24, vfs: v})
+	p, err := Open("", Options{UnitSize: 2048, MaxSize: 1 << 24, vfs: v})
 	if err != nil {
 		t.Fatal(err)
 	}
-	root, err := commitGen(t, p, 1) // seq 1 -> slot B at offset 8192
+	root, err := commitGen(t, p, 1) // seq 1 -> slot B at its fixed offset
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -616,14 +712,14 @@ func TestRecoveryNonDefaultPageSize(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rp.PageSize() != 8192 {
-		t.Fatalf("recovered page size %d, want 8192", rp.PageSize())
+	if rp.PageSize() != 2048 {
+		t.Fatalf("recovered unit size %d, want 2048", rp.PageSize())
 	}
 	if rp.Root() != root {
 		t.Fatalf("recovered root %d, want %d — the slot-B commit vanished", rp.Root(), root)
 	}
-	// The torn-slot-A corner: damage A durably; the probe must still
-	// find slot B at 8192.
+	// The torn-slot-A corner: damage A durably; slot B at its FIXED
+	// offset (block-disjoint from A at every unit size) must recover.
 	rv := v.reboot()
 	rv.corrupt(9)
 	rp2, err := Open("", Options{MaxSize: 1 << 24, vfs: rv})
@@ -633,15 +729,24 @@ func TestRecoveryNonDefaultPageSize(t *testing.T) {
 	if rp2.Root() != root {
 		t.Fatalf("with slot A torn, recovered root %d, want %d", rp2.Root(), root)
 	}
+	// An out-of-domain unit size refuses at creation.
+	if _, err := Open("", Options{UnitSize: 8192, MaxSize: 1 << 24, vfs: newMemVFS()}); err == nil {
+		t.Fatal("unit size 8192 accepted; the domain is [1 KiB, 4 KiB]")
+	}
+	// And a mismatched explicit unit size refuses at reopen.
+	if _, err := Open("", Options{UnitSize: 1024, MaxSize: 1 << 24, vfs: v.reboot()}); err == nil {
+		t.Fatal("reopen with unit 1024 accepted over a 2048-unit file")
+	}
 }
 
-// TestForgedSlotCannotOutrankValidA: with slot A valid and the true
-// slot B torn, planted fake-slot bytes inside a committed page (an
-// overflow-follower shape: headerless consumer content) must NOT be
-// taken as slot B — recovery lands on A.
+// TestForgedSlotCannotOutrankValidA: recovery reads the two FIXED
+// slot offsets and nothing else, so planted fake-slot bytes inside a
+// committed page (an overflow-follower shape: headerless consumer
+// content) are never read — with the true slot B torn, recovery
+// lands on A; with both torn, it refuses.
 func TestForgedSlotCannotOutrankValidA(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("", Options{PageSize: 4096, MaxSize: 1 << 24, vfs: v})
+	p, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, vfs: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -660,7 +765,7 @@ func TestForgedSlotCannotOutrankValidA(t *testing.T) {
 	// offset 8192 (page id 2 — consumer-writable bytes in real files).
 	forged := make([]byte, file.SlotSize)
 	file.EncodeMeta(forged, file.Meta{Version: file.FormatVersion,
-		PageSize: 8192, Seq: 999, HighWater: 4, Root: 2})
+		UnitSize: 8192, Seq: 999, HighWater: 4, Root: 2})
 	copy(rv.durable[8192:], forged)
 	copy(rv.volatile[8192:], forged)
 	rp, err := Open("", Options{MaxSize: 1 << 24, vfs: rv})
@@ -673,23 +778,18 @@ func TestForgedSlotCannotOutrankValidA(t *testing.T) {
 	if rp.Root() != rootA {
 		t.Fatalf("recovered root %d, want slot A's %d", rp.Root(), rootA)
 	}
-	// And in the A-invalid probe case, a forged slot whose PageSize does
-	// not match its offset is rejected too.
+	// With BOTH fixed slots torn, planted forgeries anywhere else are
+	// INERT: recovery reads exactly two fixed offsets and nothing
+	// else, so the old probe-era residue (a forgery adoptable in a
+	// both-slots-torn file) is gone entirely — refusal is the only
+	// outcome.
 	rv2 := v.reboot()
 	rv2.corrupt(9)                   // slot A torn
 	rv2.corrupt(4096 + 9)            // true B torn
-	copy(rv2.durable[8192:], forged) // forged claims PageSize 8192 at offset 8192!
+	copy(rv2.durable[8192:], forged) // planted forgery: never read
 	copy(rv2.volatile[8192:], forged)
-	// PageSize==offset holds for the forgery here, so it CAN be adopted —
-	// this is the documented both-slots-torn residue. Assert only that a
-	// mismatched forgery is rejected: re-plant claiming 4096.
-	forged2 := make([]byte, file.SlotSize)
-	file.EncodeMeta(forged2, file.Meta{Version: file.FormatVersion,
-		PageSize: 4096, Seq: 999, HighWater: 4, Root: 2})
-	copy(rv2.durable[8192:], forged2)
-	copy(rv2.volatile[8192:], forged2)
 	if _, err := Open("", Options{MaxSize: 1 << 24, vfs: rv2}); err == nil {
-		t.Fatal("both-slots-torn with only a mismatched forgery must fail recovery, not adopt it")
+		t.Fatal("both-slots-torn must fail recovery; the planted forgery is never read")
 	}
 }
 
@@ -698,7 +798,7 @@ func TestForgedSlotCannotOutrankValidA(t *testing.T) {
 // bytes survive the shadow's commit.
 func TestShadowCoW(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("", Options{PageSize: 4096, MaxSize: 1 << 24, vfs: v})
+	p, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, vfs: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -763,7 +863,7 @@ func BenchmarkCommitOS(b *testing.B) {
 				b.Fatal(err)
 			}
 			defer os.RemoveAll(dir)
-			p, err := Open(dir+"/bench.pando", Options{PageSize: 4096, MaxSize: 1 << 32})
+			p, err := Open(dir+"/bench.pando", Options{UnitSize: 4096, MaxSize: 1 << 32})
 			if err != nil {
 				b.Fatal(err)
 			}
@@ -783,7 +883,7 @@ func BenchmarkCommitOS(b *testing.B) {
 // arithmetic — the per-descent-step pager cost).
 func BenchmarkPageRead(b *testing.B) {
 	v := newMemVFS()
-	p, err := Open("", Options{PageSize: 4096, MaxSize: 1 << 24, vfs: v})
+	p, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, vfs: v})
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -803,7 +903,7 @@ func BenchmarkPageRead(b *testing.B) {
 // BenchmarkShadow: the CoW copy cost per page.
 func BenchmarkShadow(b *testing.B) {
 	v := newMemVFS()
-	p, err := Open("", Options{PageSize: 4096, MaxSize: 1 << 24, vfs: v})
+	p, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, vfs: v})
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -817,7 +917,7 @@ func BenchmarkShadow(b *testing.B) {
 		if i++; i%256 == 0 {
 			b.StopTimer()
 			v.reset()
-			if p, err = Open("", Options{PageSize: 4096, MaxSize: 1 << 24, vfs: v}); err != nil {
+			if p, err = Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, vfs: v}); err != nil {
 				b.Fatal(err)
 			}
 			id, buf = p.AllocRun(1)
@@ -837,7 +937,7 @@ func BenchmarkShadow(b *testing.B) {
 // slot torn in its version bytes must NOT mask a valid sibling.
 func TestVersionGate(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("", Options{PageSize: 4096, MaxSize: 1 << 24, vfs: v})
+	p, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, vfs: v})
 	if err != nil {
 		t.Fatal(err)
 	}

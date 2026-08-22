@@ -125,6 +125,11 @@ are scheduled from the issues ledger by user decision.
 - Per-tree configuration is load-bearing, not a nicety: buffering
   measured net-negative for burst-local workloads, so epsilon=1 must
   stay free (the descend-identity invariant in the file-format spec).
+- **DST is always correct** (user directive): defects or model
+  deficiencies in the DST/crash harnesses THEMSELVES are
+  stop-everything work, folded on the spot — never parked in the
+  ledger; and every chunk's DST run gates its commit. Commits
+  always push (both remotes).
 - **Mechanism designs run the enumeration discipline** (user
   directive): a mechanism choice (allocator, addressing, amortizer,
   walk shape) names its candidate designs — the general forms

@@ -40,7 +40,7 @@ when the user schedules a direction from the ledger.
       (spike/idxleaf/deltamodel_test.go): drain-model-style
       per-update/read/consolidation arithmetic against the depth-8
       baseline; dispositioned by its kill criterion — RETIRED.
-- [ ] 6. Triage gate; the geometry mechanism design: candidates
+- [x] 6. Triage gate; the geometry mechanism design: candidates
       enumerated (sub-page slotting, buddy/variable pages,
       unit-denominated allocation) and scored on the four metrics;
       unit denomination chosen and SPECCED (file-format allocation
@@ -55,8 +55,10 @@ when the user schedules a direction from the ledger.
       unit incl. run-atomic retire; the contiguity-demand hot path
       re-measured (servable-fit/targeted/defrag under every-
       allocation run demands); the public Options/stats/budget
-      surface renamed to units (flagged breaking); format version
-      2; DST re-run.
+      surface renamed to units (flagged breaking); the format
+      version STAYS 1 (user decision: clean break on a lib with no
+      installed base — the old v1 meaning is dead history); DST
+      re-run.
 - [ ] 8. Triage gate; per-tree node size: node/tree tiers at the
       declared node size, registry NodeSizeExp plumbed (the byte-15
       witnesses retitled from reserved-byte to the exponent cap),

@@ -7,7 +7,7 @@ import (
 
 // TestMetaRoundTrip pins the slot wire form and its self-check.
 func TestMetaRoundTrip(t *testing.T) {
-	m := Meta{Version: 1, PageSize: 8192, Seq: 42, HighWater: 7,
+	m := Meta{Version: 1, UnitSize: 8192, Seq: 42, HighWater: 7,
 		Root: 5, RPLHead: 9, RPLTail: 11, RPLHeadSkip: 3, Flags: FlagChecksums}
 	buf := make([]byte, SlotSize)
 	EncodeMeta(buf, m)
@@ -38,7 +38,7 @@ func TestMetaRoundTrip(t *testing.T) {
 func TestRecoverSelection(t *testing.T) {
 	mk := func(seq uint64) []byte {
 		b := make([]byte, SlotSize)
-		EncodeMeta(b, Meta{Version: 1, PageSize: 4096, Seq: seq})
+		EncodeMeta(b, Meta{Version: 1, UnitSize: 4096, Seq: seq})
 		return b
 	}
 	if m, slot, err := Recover(mk(3), mk(4)); err != nil || m.Seq != 4 || slot != 1 {

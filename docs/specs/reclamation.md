@@ -108,8 +108,14 @@ seq — runs of consecutive allocation UNITS (file-format.md
 whole unit run as one entry, and every count and id in this spec's
 accounting is unit-denominated. A segment occupies one 4 KiB run of
 units regardless of the database's unit size — segment capacity is
-a durability-plane constant, not a per-tree property. A segment
-page (type `0x08`, little-endian):
+a durability-plane constant, not a per-tree property — and every
+segment-count quantity around the log (the release hold-back
+reserve, peel targets, tail-free probes) is denominated in
+SEGMENTS, each costing a whole run of units: a finer unit must
+never silently shrink a reserve sized in segments. Reporting
+surfaces that count log storage report UNITS (one segment = one
+whole run), the same denomination as every other storage stat. A
+segment page (type `0x08`, little-endian):
 
 | offset | field | meaning |
 |---|---|---|

@@ -58,9 +58,12 @@ var le = binary.LittleEndian
 
 // Options configures Open.
 type Options struct {
-	// PageSize is fixed at creation and immutable for the database's
-	// lifetime; on an existing file it must match or be zero.
-	PageSize int
+	// UnitSize is the allocation unit — the denomination of every id,
+	// interval, and reference — fixed at creation and immutable for
+	// the database's lifetime; on an existing file it must match or be
+	// zero. A power of two in [1024, 4096]; node sizes above the unit
+	// are per-tree runs over it.
+	UnitSize int
 	// MaxSize bounds the mapping (virtual address space is the only
 	// cost). Immutable and generous by default: 1 TiB.
 	MaxSize int64
@@ -84,13 +87,30 @@ type Options struct {
 }
 
 const (
-	defaultPageSize = 4096
+	defaultUnitSize = 4096
 	defaultMaxSize  = 1 << 40
 
-	// metaPages is the file's fixed head: two alternating meta slots,
-	// one page each (slot bytes at each page's start).
-	metaPages = 2
+	// blockSize is the write and serving granule
+	// (REQ-format-block-cohort): every write the engine issues covers
+	// only whole blocks composed of the issuing batch's bytes, and
+	// free space serves in whole blocks — the assumed device/FS
+	// atomicity granule of the primary platform. At UnitSize ==
+	// blockSize the rule is vacuous.
+	blockSize = 4096
+
+	// metaBytes is the file's fixed head: two meta slots in DISTINCT
+	// blocks (byte 0 and file.SlotBOffset), block-disjoint at every
+	// unit size; unit ids below metaBytes/UnitSize are never
+	// allocated.
+	metaBytes = 2 * blockSize
 )
+
+// metaUnits is the reserved meta region's extent in unit ids.
+func (p *Pager) metaUnits() node.PageID { return node.PageID(metaBytes / p.unitSize) }
+
+// blockUnits is the block's extent in units — the serving alignment
+// when the unit is finer than the block (1 when they coincide).
+func (p *Pager) blockUnits() int { return blockSize / p.unitSize }
 
 // Pager is one open database file. The zero value is not usable; Open
 // constructs it. Not safe for concurrent mutation: the engine's write
@@ -99,7 +119,7 @@ const (
 type Pager struct {
 	f        vfs
 	m        []byte // the read-only mapping, [0, MaxSize)
-	pageSize int
+	unitSize int
 	maxSize  int64
 	fileSize int64 // current file length (covers committed pages)
 	// liveFileSize mirrors fileSize atomically for snapshot readers:
@@ -114,13 +134,26 @@ type Pager struct {
 
 	highWater node.PageID // first unallocated page id
 	frozen    node.PageID // savepoint frontier for fresh pages: below it shadows, not mutates
-	dirty     map[node.PageID][]byte
-	slab      [][]byte                 // dirty buffers of the open batch
-	runs      map[node.PageID][]byte   // whole-run buffers by first id (batch-local Run lookup)
-	exempt    map[node.PageID]struct{} // overflow followers: no trailing page digest
-	extHeads  []node.PageID            // overflow heads of the open batch
-	retired   []node.PageID            // pages the batch unreferenced (feeds the retired-page log)
-	pool      [][]byte                 // recycled single-page buffers (contents undefined)
+	// The batch's open block tail (REQ-format-block-cohort, unit <
+	// block only): whole-block acquisitions leave their last block's
+	// unused units here; sub-block demands bump-allocate from it, and
+	// flushBump retires any remainder so every acquired unit either
+	// carries content or re-lists at commit.
+	bumpFirst  node.PageID
+	bumpLeft   int
+	bumpReused bool
+	// flushedTail records the batch's own-acquisition retires (the
+	// tails flushBump re-listed): with batchAllocs and the open tail
+	// it completes the batch-owned unit set — the record the
+	// block-cohort witness checks writes against.
+	flushedTail []node.PageID
+	dirty       map[node.PageID][]byte
+	slab        [][]byte                 // dirty buffers of the open batch
+	runs        map[node.PageID][]byte   // whole-run buffers by first id (batch-local Run lookup)
+	exempt      map[node.PageID]struct{} // overflow followers: no trailing page digest
+	extHeads    []node.PageID            // overflow heads of the open batch
+	retired     []node.PageID            // pages the batch unreferenced (feeds the retired-page log)
+	pool        [][]byte                 // recycled single-page buffers (contents undefined)
 
 	// batchAllocs records every allocation of the open batch in order —
 	// the only allocation record valid under reuse, where allocated ids
@@ -324,8 +357,11 @@ var ErrPageDigest = errors.New("pager: page digest mismatch")
 // and reports no valid meta slot — nothing was ever accepted, so
 // delete and recreate.
 func Open(path string, opt Options) (*Pager, error) {
-	if opt.PageSize == 0 {
-		opt.PageSize = defaultPageSize
+	if opt.UnitSize == 0 {
+		opt.UnitSize = defaultUnitSize
+	}
+	if opt.UnitSize < 1024 || opt.UnitSize > 4096 || opt.UnitSize&(opt.UnitSize-1) != 0 {
+		return nil, fmt.Errorf("pager: unit size %d not a power of two in [1 KiB, 4 KiB]", opt.UnitSize)
 	}
 	if opt.MaxSize == 0 {
 		opt.MaxSize = defaultMaxSize
@@ -344,7 +380,7 @@ func Open(path string, opt Options) (*Pager, error) {
 	}
 	p := &Pager{
 		f:           v,
-		pageSize:    opt.PageSize,
+		unitSize:    opt.UnitSize,
 		maxSize:     opt.MaxSize,
 		fileSize:    size,
 		checksums:   opt.Checksums,
@@ -372,7 +408,7 @@ func Open(path string, opt Options) (*Pager, error) {
 	// On a fresh file initFresh has already written a valid empty
 	// database by this point; the refusal leaves it intact for a
 	// reopen with a sane MaxSize.
-	if need := int64(p.highWater) * int64(p.pageSize); need > p.maxSize {
+	if need := int64(p.highWater) * int64(p.unitSize); need > p.maxSize {
 		return nil, fmt.Errorf("pager: recovered frontier %d pages needs %d bytes, exceeds MaxSize %d", p.highWater, need, p.maxSize)
 	}
 	if p.m, err = v.Map(p.maxSize); err != nil {
@@ -395,15 +431,15 @@ func Open(path string, opt Options) (*Pager, error) {
 func (p *Pager) initFresh() error {
 	m := file.Meta{
 		Version:   file.FormatVersion,
-		PageSize:  uint32(p.pageSize),
+		UnitSize:  uint32(p.unitSize),
 		Seq:       0,
-		HighWater: metaPages,
+		HighWater: uint64(metaBytes / p.unitSize),
 		Root:      0,
 	}
 	if p.checksums {
 		m.Flags |= file.FlagChecksums
 	}
-	if err := p.f.Truncate(int64(metaPages) * int64(p.pageSize)); err != nil {
+	if err := p.f.Truncate(metaBytes); err != nil {
 		return err
 	}
 	buf := make([]byte, file.SlotSize)
@@ -413,7 +449,7 @@ func (p *Pager) initFresh() error {
 	if err := p.f.Pwrite(buf, 0); err != nil {
 		return err
 	}
-	if err := p.f.Pwrite(buf, int64(p.pageSize)); err != nil {
+	if err := p.f.Pwrite(buf, file.SlotBOffset); err != nil {
 		return err
 	}
 	if err := p.f.Sync(); err != nil {
@@ -423,60 +459,28 @@ func (p *Pager) initFresh() error {
 	// Both slots hold seq 0; recovery selects slot 0 on the tie, so the
 	// first commit targets slot 1 — the same answer a reopen derives.
 	p.lastSlot = 0
-	p.fileSize = int64(metaPages) * int64(p.pageSize)
+	p.fileSize = metaBytes
 	p.liveFileSize.Store(p.fileSize)
 	p.highWater = node.PageID(m.HighWater)
 	return nil
 }
 
 // recover selects the newest valid meta slot and adopts its state.
-// Slot B lives at the file's page size — file state the caller may not
-// know. Two cases keep a torn slot from ever letting foreign bytes
-// outrank a valid one:
-//
-// A valid: B's offset is exactly A.PageSize — read only there, never
-// probe. Probing past a torn B would reach offsets holding node pages
-// (unforgeable: their type byte is never the magic's first byte) but
-// also headerless overflow follower bytes, which are consumer content
-// and could carry a fabricated slot that outranks A by seq.
-//
-// A invalid (torn while being replaced): probe the legal power-of-two
-// offsets ascending, first valid slot wins, requiring the slot's own
-// PageSize to equal its offset. Every offset below the true page size
-// falls in meta page 0's zero tail (only SlotSize bytes are ever
-// written at offset 0) and cannot decode valid, so an intact true B is
-// reached before any forge-capable offset; the PageSize==offset check
-// confines the residue to deliberate forgery in a both-slots-torn file
-// — the corruption-detection posture, tightening further when digests
-// land.
+// Both slot offsets are FIXED — slot A at byte 0, slot B at
+// file.SlotBOffset — independent of the unit size, so recovery is two
+// reads with no probe: nothing about the file must be known to find
+// its slots, no data byte can ever be read as one (the meta region's
+// first 8 KiB is never allocated), and the two slots are
+// block-disjoint so a torn writeback of one block cannot reach the
+// other.
 func (p *Pager) recover() error {
 	a := make([]byte, file.SlotSize)
 	if err := p.readAt(a, 0); err != nil {
 		return err
 	}
 	b := make([]byte, file.SlotSize)
-	sawOtherVersion := uint32(0)
-	if ma, okA := file.DecodeMeta(a); okA &&
-		ma.PageSize >= 4096 && ma.PageSize <= 65536 {
-		if err := p.readAt(b, int64(ma.PageSize)); err != nil {
-			return err
-		}
-	} else {
-		for ps := int64(4096); ps <= 65536; ps <<= 1 {
-			if err := p.readAt(b, ps); err != nil {
-				return err
-			}
-			if m, ok := file.DecodeMeta(b); ok && int64(m.PageSize) == ps {
-				break
-			}
-			// Version evidence must survive the clear: a fully-torn slot
-			// A beside a future-version slot B should refuse by name,
-			// not misdiagnose as torn.
-			if isMeta, ver := file.ClassifyMeta(b); isMeta && ver != file.FormatVersion {
-				sawOtherVersion = ver
-			}
-			clear(b)
-		}
+	if err := p.readAt(b, file.SlotBOffset); err != nil {
+		return err
 	}
 	m, slot, err := file.Recover(a, b)
 	if err != nil {
@@ -492,9 +496,6 @@ func (p *Pager) recover() error {
 				return fmt.Errorf("pager: unrecognized format version %d", ver)
 			}
 		}
-		if sawOtherVersion != 0 {
-			return fmt.Errorf("pager: unrecognized format version %d", sawOtherVersion)
-		}
 		return err
 	}
 	// Deliberate: when a valid current-version slot exists, an
@@ -502,12 +503,14 @@ func (p *Pager) recover() error {
 	// crashed-upgrade territory, owned by the upgrade protocol when one
 	// is specced; recovery here answers only for whole current-version
 	// files.
-	_ = sawOtherVersion
-	if int(m.PageSize) != p.pageSize {
-		if p.pageSize != defaultPageSize {
-			return fmt.Errorf("pager: page size %d does not match the file's %d", p.pageSize, m.PageSize)
+	if m.UnitSize < 1024 || m.UnitSize > 4096 || m.UnitSize&(m.UnitSize-1) != 0 {
+		return fmt.Errorf("pager: file's unit size %d not a power of two in [1 KiB, 4 KiB]", m.UnitSize)
+	}
+	if int(m.UnitSize) != p.unitSize {
+		if p.unitSize != defaultUnitSize {
+			return fmt.Errorf("pager: unit size %d does not match the file's %d", p.unitSize, m.UnitSize)
 		}
-		p.pageSize = int(m.PageSize)
+		p.unitSize = int(m.UnitSize)
 	}
 	p.meta = m
 	p.lastSlot = slot
@@ -537,7 +540,7 @@ func (p *Pager) readAt(b []byte, off int64) error {
 }
 
 // PageSize reports the database's page size.
-func (p *Pager) PageSize() int { return p.pageSize }
+func (p *Pager) PageSize() int { return p.unitSize }
 
 // Meta returns the last durable commit's meta.
 func (p *Pager) Meta() file.Meta { return p.meta }
@@ -564,7 +567,7 @@ func (p *Pager) VerifyPage(id node.PageID) error {
 	if b == nil {
 		return fmt.Errorf("pager: verify of unreadable page %d", id)
 	}
-	if xxh3.Hash(b[:p.pageSize-8]) != le.Uint64(b[p.pageSize-8:]) {
+	if xxh3.Hash(b[:p.unitSize-8]) != le.Uint64(b[p.unitSize-8:]) {
 		return fmt.Errorf("%w: page %d", ErrPageDigest, id)
 	}
 	p.pageVerified.set(id)
@@ -592,14 +595,14 @@ func (p *Pager) Page(id node.PageID) []byte {
 	if b, ok := p.dirty[id]; ok {
 		return b
 	}
-	if id < metaPages || id >= p.highWater {
+	if id < p.metaUnits() || id >= p.highWater {
 		return nil
 	}
-	off := int64(id) * int64(p.pageSize)
-	if off+int64(p.pageSize) > p.fileSize {
+	off := int64(id) * int64(p.unitSize)
+	if off+int64(p.unitSize) > p.fileSize {
 		return nil
 	}
-	return p.m[off : off+int64(p.pageSize)]
+	return p.m[off : off+int64(p.unitSize)]
 }
 
 // batchAlloc is one allocation of the open batch: a run of n pages at
@@ -631,6 +634,69 @@ func (p *Pager) place(n int) (node.PageID, bool) {
 	return id, false
 }
 
+// roundUpBlocks rounds an n-unit demand up to whole blocks — the
+// acquisition granule under the block-cohort rule (identity at
+// unit == block).
+func (p *Pager) roundUpBlocks(n int) int {
+	bu := p.blockUnits()
+	return (n + bu - 1) / bu * bu
+}
+
+// alignUpID rounds a unit id up to the next block boundary — the
+// serving/release alignment under the block-cohort rule (identity at
+// unit == block).
+func (p *Pager) alignUpID(id node.PageID) node.PageID {
+	bu := node.PageID(p.blockUnits())
+	return (id + bu - 1) / bu * bu
+}
+
+// allocUnits reserves an n-unit run under the block-cohort rule: at
+// unit == block it is a direct placement; below it, sub-block runs
+// pack into the batch's open block tail, acquisitions round up to
+// whole blocks, and the last block's remainder becomes the new tail.
+// The result's alignment: every acquisition starts on a block
+// boundary (aligned serving plus the block-aligned frontier), and
+// bump-served runs sit inside a block the batch owns whole.
+func (p *Pager) allocUnits(n int) (node.PageID, bool) {
+	bu := p.blockUnits()
+	if bu == 1 {
+		return p.place(n)
+	}
+	if n <= p.bumpLeft {
+		id := p.bumpFirst
+		p.bumpFirst += node.PageID(n)
+		p.bumpLeft -= n
+		return id, p.bumpReused
+	}
+	// A fresh acquisition abandons the old tail (one contiguous run
+	// cannot span two regions); the tail re-lists as a batch-scoped
+	// retire, exactly like an unused remainder at commit.
+	p.flushBump()
+	whole := p.roundUpBlocks(n)
+	id, reused := p.place(whole)
+	if p.trackAllocs {
+		seq := p.meta.Seq + 1
+		for i := 0; i < whole; i++ {
+			p.allocSeqs[id+node.PageID(i)] = seq
+		}
+	}
+	if rem := whole - n; rem > 0 {
+		p.bumpFirst, p.bumpLeft, p.bumpReused = id+node.PageID(n), rem, reused
+	}
+	return id, reused
+}
+
+// flushBump retires the batch's open block tail: acquired from free
+// space, unused by any run. Batch-scoped like any retire — the units
+// re-list at commit and roll back with the batch.
+func (p *Pager) flushBump() {
+	for i := 0; i < p.bumpLeft; i++ {
+		p.retired = append(p.retired, p.bumpFirst+node.PageID(i))
+		p.flushedTail = append(p.flushedTail, p.bumpFirst+node.PageID(i))
+	}
+	p.bumpLeft = 0
+}
+
 // reclaimServe drives reuse for an n-page demand: the unbounded FIFO
 // chase fills the pool, the pool serves, and a contiguity miss whose
 // chase stopped at the blocked-entry budget — the one stop that
@@ -650,7 +716,7 @@ func (p *Pager) reclaimServe(n int) (node.PageID, bool) {
 }
 
 func (p *Pager) AllocRun(n int) (node.PageID, []byte) {
-	id, reused := p.place(n)
+	id, reused := p.allocUnits(n)
 	if reused {
 		return id, p.register(id, n, true, nil)
 	}
@@ -696,11 +762,11 @@ func (p *Pager) register(id node.PageID, n int, reused bool, buf []byte) []byte 
 			}
 		}
 	} else if !window {
-		buf = make([]byte, n*p.pageSize)
+		buf = make([]byte, n*p.unitSize)
 	}
 	for i := 0; i < n; i++ {
 		pid := id + node.PageID(i)
-		p.dirty[pid] = buf[i*p.pageSize : (i+1)*p.pageSize]
+		p.dirty[pid] = buf[i*p.unitSize : (i+1)*p.unitSize]
 		// A reallocated id is a new page version: its verified state
 		// must not carry over. Commit re-marks every batch page it
 		// writes (bytes hashed are bytes written), so these clears are
@@ -748,7 +814,7 @@ func (p *Pager) AllocPage() (node.PageID, []byte) {
 // one — the caller's copy into the returned buffer is then the only
 // copy — and fall back to slab buffers identically otherwise.
 func (p *Pager) AllocExtent(contentLen uint64) (node.PageID, []byte, []byte) {
-	pages := node.ExtentRunPages(p.pageSize, contentLen)
+	pages := node.ExtentRunPages(p.unitSize, contentLen)
 	id, buf, windowed := node.PageID(0), []byte(nil), false
 	if contentLen >= windowExtentMinVar {
 		id, buf, windowed = p.AllocWindowRun(pages)
@@ -760,7 +826,7 @@ func (p *Pager) AllocExtent(contentLen uint64) (node.PageID, []byte, []byte) {
 		p.exempt[id+node.PageID(i)] = struct{}{}
 	}
 	p.extHeads = append(p.extHeads, id)
-	return id, buf[:p.pageSize], buf[p.pageSize:]
+	return id, buf[:p.unitSize], buf[p.unitSize:]
 }
 
 // Run returns n consecutive pages starting at first as one contiguous
@@ -772,18 +838,18 @@ func (p *Pager) Run(first node.PageID, n int) []byte {
 		// Linear in the batch's run count; an interval index replaces
 		// this if extent-heavy batches ever surface it in a profile.
 		for start, buf := range p.runs {
-			if first >= start && int(first-start)+n <= len(buf)/p.pageSize {
-				off := int(first-start) * p.pageSize
-				return buf[off : off+n*p.pageSize]
+			if first >= start && int(first-start)+n <= len(buf)/p.unitSize {
+				off := int(first-start) * p.unitSize
+				return buf[off : off+n*p.unitSize]
 			}
 		}
 		return nil
 	}
-	if first < metaPages || first+node.PageID(n) > p.highWater {
+	if first < p.metaUnits() || first+node.PageID(n) > p.highWater {
 		return nil
 	}
-	off := int64(first) * int64(p.pageSize)
-	end := off + int64(n)*int64(p.pageSize)
+	off := int64(first) * int64(p.unitSize)
+	end := off + int64(n)*int64(p.unitSize)
 	if end > p.fileSize {
 		return nil
 	}
@@ -842,6 +908,10 @@ type Savepoint struct {
 	blockedUse int
 	mkLen      int
 	packed     []pageRange
+	bumpFirst  node.PageID
+	bumpLeft   int
+	bumpReused bool
+	flushedLen int
 }
 
 // Save opens a savepoint: pages allocated before it freeze (mutating
@@ -873,6 +943,11 @@ func (p *Pager) Save() Savepoint {
 		// a length-based truncation would re-extend over the
 		// compacted array, resurrecting stale duplicates.
 		packed: append([]pageRange(nil), p.packed...),
+		// The open block tail rolls back with the batch: its units came
+		// from the captured pool/cursor/frontier state, which the
+		// rollback restores.
+		bumpFirst: p.bumpFirst, bumpLeft: p.bumpLeft, bumpReused: p.bumpReused,
+		flushedLen: len(p.flushedTail),
 	}
 	p.frozen = p.highWater
 	clear(p.sinceReused)
@@ -905,7 +980,7 @@ func (p *Pager) RollbackTo(sp Savepoint) {
 		delete(p.runs, a.first)
 	}
 	for _, b := range p.slab[sp.slabLen:] {
-		if len(b) == p.pageSize {
+		if len(b) == p.unitSize {
 			p.pool = append(p.pool, b)
 		}
 	}
@@ -943,6 +1018,8 @@ func (p *Pager) RollbackTo(sp Savepoint) {
 	p.packed = sp.packed
 	p.highWater = sp.hw
 	p.frozen = sp.frozen
+	p.bumpFirst, p.bumpLeft, p.bumpReused = sp.bumpFirst, sp.bumpLeft, sp.bumpReused
+	p.flushedTail = p.flushedTail[:sp.flushedLen]
 }
 
 // errShadowUnreadable names an unreadable shadow source.
@@ -980,6 +1057,9 @@ func (p *Pager) Shadow(id node.PageID) (node.PageID, []byte, error) {
 // are pager-owned again after Commit or Abort returns: the mapping
 // serves committed pages, and reused buffers carry undefined contents.
 func (p *Pager) Commit(root node.PageID) error {
+	// The open block tail re-lists before the RPL composes: every
+	// acquired unit either carries content or retires in this commit.
+	p.flushBump()
 	if p.releaseArmed {
 		// One release mechanism, both sync modes: the commit's meta
 		// carries the lowered frontier and the advanced RPL cursor
@@ -1001,7 +1081,7 @@ func (p *Pager) Commit(root node.PageID) error {
 		u := p.composeRPL(p.meta.Seq + 1)
 		p.pendingRPL = &u
 	}
-	need := int64(p.highWater) * int64(p.pageSize)
+	need := int64(p.highWater) * int64(p.unitSize)
 	if need > p.maxSize {
 		return fmt.Errorf("pager: allocation frontier %d exceeds MaxSize %d", need, p.maxSize)
 	}
@@ -1022,26 +1102,62 @@ func (p *Pager) Commit(root node.PageID) error {
 		ids = append(ids, id)
 	}
 	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
-	for _, id := range ids {
-		if _, w := p.winPages[id]; w {
-			// Window pages are already in the page cache through the
-			// mapping, and closeWindows stamps their digests while the
-			// window is writable; stamping here on a retried commit
-			// would write into protected memory. (The bytes still hit
-			// the file through the mapping — counted once per publish
-			// in finishPublish, so a commit retry cannot double-count.)
-			continue
-		}
-		b := p.dirty[id]
-		if p.checksums {
-			if _, follower := p.exempt[id]; !follower {
-				p.stampDigest(b)
+	if bu := p.blockUnits(); bu > 1 {
+		// Sub-block units: each block is written ONCE, composed
+		// (REQ-format-block-cohort) — the batch owns every byte of a
+		// written block, so absent units (flushed tails) fill as
+		// zeros, and the physical numerator counts whole blocks.
+		// Window units never share a block with slab units (window
+		// runs are whole OS-page-aligned blocks), so a window block
+		// skips wholesale exactly as its units did before.
+		block := make([]byte, blockSize)
+		for i := 0; i < len(ids); {
+			blk := ids[i] / node.PageID(bu)
+			if _, w := p.winPages[ids[i]]; w {
+				for i < len(ids) && ids[i]/node.PageID(bu) == blk {
+					i++
+				}
+				continue
 			}
+			clear(block)
+			for i < len(ids) && ids[i]/node.PageID(bu) == blk {
+				id := ids[i]
+				b := p.dirty[id]
+				if p.checksums {
+					if _, follower := p.exempt[id]; !follower {
+						p.stampDigest(b)
+					}
+				}
+				copy(block[int(id%node.PageID(bu))*p.unitSize:], b)
+				i++
+			}
+			if err := p.f.Pwrite(block, int64(blk)*blockSize); err != nil {
+				return err
+			}
+			p.writtenBytes.Add(blockSize)
 		}
-		if err := p.f.Pwrite(b, int64(id)*int64(p.pageSize)); err != nil {
-			return err
+	} else {
+		for _, id := range ids {
+			if _, w := p.winPages[id]; w {
+				// Window pages are already in the page cache through the
+				// mapping, and closeWindows stamps their digests while the
+				// window is writable; stamping here on a retried commit
+				// would write into protected memory. (The bytes still hit
+				// the file through the mapping — counted once per publish
+				// in finishPublish, so a commit retry cannot double-count.)
+				continue
+			}
+			b := p.dirty[id]
+			if p.checksums {
+				if _, follower := p.exempt[id]; !follower {
+					p.stampDigest(b)
+				}
+			}
+			if err := p.f.Pwrite(b, int64(id)*int64(p.unitSize)); err != nil {
+				return err
+			}
+			p.writtenBytes.Add(uint64(len(b)))
 		}
-		p.writtenBytes.Add(uint64(len(b)))
 	}
 	// Windows close — digests stamped, protection back to read-only —
 	// before the data barrier and before either publication path below:
@@ -1119,11 +1235,18 @@ func (p *Pager) doRelease() {
 	// lowered — an oscillation that forfeits every shrink. Hold back a
 	// small segment reserve at the bottom of the released range, and
 	// skip releases smaller than it.
-	const segReserve = maintSegReserve
+	segReserve := p.segReserveUnits()
 	if w+segReserve >= p.highWater {
 		return
 	}
 	w += segReserve
+	// The frontier stays block-aligned (REQ-format-block-cohort):
+	// releasing less is always safe. Identity at unit == block; the
+	// re-check below fires only when alignment consumed the release.
+	w = p.alignUpID(w)
+	if w >= p.highWater {
+		return
+	}
 	// Released pages leave the ledger too: past the lowered frontier
 	// their ids can be re-handed out by fresh growth, which never
 	// strikes — a stale entry would name live pages (harm bounded to
@@ -1141,7 +1264,7 @@ func (p *Pager) doRelease() {
 	if p.frozen > w {
 		p.frozen = w
 	}
-	p.stagedShrink = int64(w) * int64(p.pageSize)
+	p.stagedShrink = int64(w) * int64(p.unitSize)
 }
 
 // applyShrink truncates the file to a released frontier once the slot
@@ -1166,7 +1289,7 @@ func (p *Pager) applyShrink() {
 	if p.pendingShrink == 0 {
 		return
 	}
-	if p.pendingShrink >= p.fileSize || p.pendingShrink < int64(p.highWater)*int64(p.pageSize) {
+	if p.pendingShrink >= p.fileSize || p.pendingShrink < int64(p.highWater)*int64(p.unitSize) {
 		p.pendingShrink = 0
 		return
 	}
@@ -1314,10 +1437,18 @@ func (p *Pager) servableSubranges(first, hi node.PageID, f func(s, e node.PageID
 		if s >= e {
 			return
 		}
-		if !f(s, e) {
-			return
+		next := e
+		// Block-cohort serving: only block-aligned starts are
+		// servable (REQ-format-block-cohort), judged here so every
+		// consumer — fit, capacity window, targeted judge — agrees
+		// with the placement. Identity at unit == block.
+		s = p.alignUpID(s)
+		if s < e {
+			if !f(s, e) {
+				return
+			}
 		}
-		lo = e
+		lo = next
 	}
 }
 
@@ -1328,6 +1459,10 @@ func (p *Pager) servableSubranges(first, hi node.PageID, f func(s, e node.PageID
 // fit; for pure existence the first-fit form is exact under either
 // placement mode (the bar model itself always reads live state).
 func (p *Pager) servableFit(first, hi node.PageID, n int, bestFit bool) (start node.PageID, fitLen int) {
+	// Every caller's demand is already whole blocks: allocUnits
+	// rounds placements, maintNeed rounds the maintenance judges, and
+	// the window guard admits only block multiples — the rounding is
+	// single-homed there, never re-done here.
 	p.servableSubranges(first, hi, func(s, e node.PageID) bool {
 		if w := int(e - s); w >= n {
 			if !bestFit {
@@ -1355,13 +1490,22 @@ func (p *Pager) MaintCanAlloc(n, extra int) bool {
 	// re-retirement, no segment rewrite, and no fsync.
 	for {
 		run, total := p.maintWindow(n)
-		if run && total >= n+extra {
+		if run && total >= p.maintNeed(n, extra) {
 			return true
 		}
 		if p.pullOne() != pulled {
 			return false
 		}
 	}
+}
+
+// maintNeed converts an (item, extra) demand to the block-honest unit
+// need: the item's run rounds to whole blocks like every placement,
+// and each extra unit is an INDEPENDENT allocation (an ancestor
+// shadow) that worst-cases to its own block. Identity at unit ==
+// block — the judge and the placer share one arithmetic.
+func (p *Pager) maintNeed(n, extra int) int {
+	return p.roundUpBlocks(n) + extra*p.blockUnits()
 }
 
 // MaintCanAllocPooled is MaintCanAlloc against ALREADY-POOLED space
@@ -1372,7 +1516,7 @@ func (p *Pager) MaintCanAlloc(n, extra int) bool {
 // the log into the pool.
 func (p *Pager) MaintCanAllocPooled(n, extra int) bool {
 	run, total := p.maintWindow(n)
-	return run && total >= n+extra
+	return run && total >= p.maintNeed(n, extra)
 }
 
 // maintWindow reports the pool's below-bound servable window: whether
@@ -1387,9 +1531,15 @@ func (p *Pager) maintWindow(n int) (run bool, total int) {
 		// with the take: a run starting inside an interior bar still
 		// counts its unbarred remainder.
 		p.servableSubranges(r.first, r.first+node.PageID(r.n), func(s, e node.PageID) bool {
-			w := int(e - s)
+			// Placement-honest capacity: at sub-block units only whole
+			// blocks serve (the enumerator already aligned s up), so
+			// the countable width is the aligned interior's whole
+			// blocks and the run test uses the ROUNDED demand — the
+			// judge agrees with allocUnits, the placer.
+			bu := p.blockUnits()
+			w := int(e-s) / bu * bu
 			total += w
-			if w >= n {
+			if w >= p.roundUpBlocks(n) {
 				run = true
 			}
 			return true
@@ -1398,7 +1548,8 @@ func (p *Pager) maintWindow(n int) (run bool, total int) {
 	return run, total
 }
 
-// RPLPages reports retired-page-log segment pages composed this open
+// RPLPages reports retired-page-log storage composed this open, in
+// UNITS (a segment costs one whole 4 KiB run: blockUnits per segment)
 // — physical page writes attributed to no tree (the dominant
 // non-tree term of the write-attribution residual; scales with
 // retirement churn).
@@ -1492,8 +1643,8 @@ func (p *Pager) BatchReach(listed func(first node.PageID, count int)) {
 // HighWater is the allocation frontier (first unallocated page id).
 func (p *Pager) HighWater() node.PageID { return p.highWater }
 
-// MetaPageCount is the reserved meta region's page count.
-func (p *Pager) MetaPageCount() node.PageID { return metaPages }
+// MetaPageCount is the reserved meta region's extent in unit ids.
+func (p *Pager) MetaPageCount() node.PageID { return p.metaUnits() }
 
 // ResetQuarantined clears the surfaced quarantine count — the sweep's
 // completion, having re-entered the leaked pages.
@@ -1504,7 +1655,7 @@ func (p *Pager) ResetQuarantined() { p.quarantined.Store(0) }
 // Overflow followers are exempt — their trailing bytes are extent
 // content — and callers skip them.
 func (p *Pager) stampDigest(b []byte) {
-	le.PutUint64(b[p.pageSize-8:], xxh3.Hash(b[:p.pageSize-8]))
+	le.PutUint64(b[p.unitSize-8:], xxh3.Hash(b[:p.unitSize-8]))
 }
 
 // finishPublish closes out a successful publication: verified marks
@@ -1515,6 +1666,7 @@ func (p *Pager) finishPublish() {
 	// The ledger's batch boundary: this (now successful) batch's
 	// marks and strikes become the stable set Abort restores.
 	p.packedStable = append(p.packedStable[:0], p.packed...)
+	p.flushedTail = p.flushedTail[:0]
 	if p.stagedShrink != 0 {
 		p.pendingShrink = p.stagedShrink
 		p.pendingReleased += p.stagedReleased
@@ -1533,7 +1685,7 @@ func (p *Pager) finishPublish() {
 	}
 	// Window pages' bytes hit the file through the mapping, not
 	// Pwrite: counted here, once per successful publish.
-	p.writtenBytes.Add(uint64(len(p.winPages)) * uint64(p.pageSize))
+	p.writtenBytes.Add(uint64(len(p.winPages)) * uint64(p.unitSize))
 	p.listedPages.Store(p.sumListed())
 	p.recycle()
 }
@@ -1546,7 +1698,7 @@ func (p *Pager) finishPublish() {
 func (p *Pager) writeSlot(m file.Meta) error {
 	buf := make([]byte, file.SlotSize)
 	file.EncodeMeta(buf, m)
-	slotOff := int64(1-p.lastSlot) * int64(p.pageSize)
+	slotOff := int64(1-p.lastSlot) * file.SlotBOffset
 	if err := p.f.Pwrite(buf, slotOff); err != nil {
 		return err
 	}
@@ -1589,7 +1741,7 @@ func (p *Pager) Checkpoint() error {
 // the batch state.
 func (p *Pager) recycle() {
 	for _, b := range p.slab {
-		if len(b) == p.pageSize {
+		if len(b) == p.unitSize {
 			p.pool = append(p.pool, b)
 		}
 	}
@@ -1617,6 +1769,8 @@ func (p *Pager) Abort() {
 	p.closeWindows(0, false)
 	p.highWater = node.PageID(p.meta.HighWater)
 	p.poolReset()
+	p.bumpLeft = 0
+	p.flushedTail = p.flushedTail[:0]
 	p.blocked = nil
 	p.blockedUsed = 0
 	// The batch's takes retract whole: the chain is unchanged, the

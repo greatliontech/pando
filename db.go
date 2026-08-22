@@ -223,8 +223,14 @@ type update struct {
 
 // Open opens or creates the database at path.
 func Open(path string, opt Options) (*DB, error) {
+	if opt.PageSize != 0 && opt.PageSize != 4096 {
+		// The pager is unit-general below 4 KiB, but the tree tier
+		// still allocates one unit per node: engine-level sub-4K units
+		// require the per-tree node-geometry plumb.
+		return nil, fmt.Errorf("pando: unit size %d requires per-tree node geometry, which the engine tier does not implement", opt.PageSize)
+	}
 	p, err := pager.Open(path, pager.Options{
-		PageSize:  opt.PageSize,
+		UnitSize:  opt.PageSize,
 		MaxSize:   opt.MaxSize,
 		Checksums: !opt.NoChecksums,
 		Anchored:  opt.Anchored,

@@ -30,7 +30,7 @@ func churn(t *testing.T, p *Pager, retire ...node.PageID) node.PageID {
 // references is never handed out until release.
 func TestPinAwareReuse(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("", Options{PageSize: 4096, MaxSize: 1 << 24, vfs: v})
+	p, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, vfs: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -98,7 +98,7 @@ func TestPinAwareReuse(t *testing.T) {
 // interval covers the pin.
 func TestPinnedReadsSurviveChurnReuse(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("", Options{PageSize: 4096, MaxSize: 1 << 24, vfs: v})
+	p, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, vfs: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -138,7 +138,7 @@ func TestPinnedReadsSurviveChurnReuse(t *testing.T) {
 // eligible again after release because the preserved interval clears.
 func TestBlockedRelistPreservesAlloc(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("", Options{PageSize: 4096, MaxSize: 1 << 24, vfs: v})
+	p, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, vfs: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -202,7 +202,7 @@ func TestBlockedRelistPreservesAlloc(t *testing.T) {
 	if err := p.Close(); err != nil {
 		t.Fatal(err)
 	}
-	rp, err := Open("", Options{PageSize: 4096, MaxSize: 1 << 24, vfs: v.reboot()})
+	rp, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, vfs: v.reboot()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -217,7 +217,7 @@ func TestBlockedRelistPreservesAlloc(t *testing.T) {
 // the last one goes.
 func TestAllocTrackingToggle(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("", Options{PageSize: 4096, MaxSize: 1 << 24, vfs: v})
+	p, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, vfs: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -255,7 +255,7 @@ func TestAllocTrackingToggle(t *testing.T) {
 // handed out while still referenced.
 func TestCoalesceMergesOldestAlloc(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("", Options{PageSize: 4096, MaxSize: 1 << 24, vfs: v})
+	p, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, vfs: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -320,7 +320,7 @@ func TestReclaimIntervalProperty(t *testing.T) {
 		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
 			rng := rand.New(rand.NewSource(seed))
 			v := newMemVFS()
-			p, err := Open("", Options{PageSize: 4096, MaxSize: 1 << 24, vfs: v})
+			p, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, vfs: v})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -467,7 +467,7 @@ func TestReclaimIntervalProperty(t *testing.T) {
 // fully.
 func TestMaintExcludeClipsPool(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("", Options{PageSize: 4096, MaxSize: 1 << 24, vfs: v})
+	p, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, vfs: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -516,7 +516,7 @@ func TestMaintExcludeClipsPool(t *testing.T) {
 // the neighbor and kept a part twice: a leak and an alias).
 func TestPoolDrainRegionSplitsStraddlers(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("", Options{PageSize: 4096, MaxSize: 1 << 24, vfs: v})
+	p, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, vfs: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -546,7 +546,7 @@ func TestPoolDrainRegionSplitsStraddlers(t *testing.T) {
 // never targets.
 func TestDefragTargetDeterministicTieBreak(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("", Options{PageSize: 4096, MaxSize: 1 << 24, vfs: v})
+	p, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, vfs: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -583,7 +583,7 @@ func TestDefragTargetDeterministicTieBreak(t *testing.T) {
 // re-chosen, still barred to defrag placement).
 func TestPoolTakeLedgerTrimsOnConsumption(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("", Options{PageSize: 4096, MaxSize: 1 << 24, vfs: v})
+	p, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, vfs: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -634,7 +634,7 @@ func TestPoolTakeLedgerTrimsOnConsumption(t *testing.T) {
 // (the struck entry lost, a survivor duplicated).
 func TestPackedLedgerRestoresAcrossRollback(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("", Options{PageSize: 4096, MaxSize: 1 << 24, vfs: v})
+	p, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, vfs: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -694,7 +694,7 @@ func TestPackedLedgerRestoresAcrossRollback(t *testing.T) {
 // merely fails its completion verification.
 func TestCircuitExclusionCompactionExempt(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("", Options{PageSize: 4096, MaxSize: 1 << 24, vfs: v})
+	p, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, vfs: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -732,7 +732,7 @@ func TestCircuitExclusionCompactionExempt(t *testing.T) {
 // non-lagging pin's churn never sets it.
 func TestLaggingReleaseLatch(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("", Options{PageSize: 4096, MaxSize: 1 << 24, vfs: v})
+	p, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, vfs: v})
 	if err != nil {
 		t.Fatal(err)
 	}

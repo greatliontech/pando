@@ -49,8 +49,14 @@ func (p *Pager) DefragTarget(window int) (lo node.PageID, free int, ok bool) {
 
 // defragScan builds the per-window reclaimable histogram and the
 // total in ONE pass over the pool and the eligible listed entries.
+// defragScan's counts are a reclaimable-DENSITY heuristic for target
+// choice: at sub-block units some counted fragments are unservable
+// until coalescing promotes them, which only mis-ranks candidate
+// windows — every actual placement is judged by MaintCanAlloc's
+// block-honest arithmetic, so a poorly-ranked window wastes a
+// circuit, never correctness.
 func (p *Pager) defragScan(window int) (map[node.PageID]int, int) {
-	if window <= 0 || p.highWater <= node.PageID(metaPages) {
+	if window <= 0 || p.highWater <= p.metaUnits() {
 		return nil, 0
 	}
 	w := node.PageID(window)

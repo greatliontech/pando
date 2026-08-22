@@ -20,7 +20,7 @@ import (
 // pages the pinned state references are never rewritten underneath it.
 type Snap struct {
 	m        []byte
-	pageSize int
+	unitSize int
 	fileSize int64
 	// live mirrors the pager's current file length: a release after
 	// this snapshot was pinned can shrink the file below fileSize,
@@ -116,8 +116,8 @@ func (p *Pager) SnapshotPublish(store func(*Snap)) *Snap {
 	defer p.snapsMu.Unlock()
 	s := &Snap{
 		m:         p.m,
-		pageSize:  p.pageSize,
-		fileSize:  int64(p.meta.HighWater) * int64(p.pageSize),
+		unitSize:  p.unitSize,
+		fileSize:  int64(p.meta.HighWater) * int64(p.unitSize),
 		live:      &p.liveFileSize,
 		highWater: node.PageID(p.meta.HighWater),
 		meta:      p.meta,
@@ -253,25 +253,28 @@ func (s *Snap) Root() node.PageID { return node.PageID(s.meta.Root) }
 // Meta returns the pinned commit's meta.
 func (s *Snap) Meta() file.Meta { return s.meta }
 
+// metaUnits is the reserved meta region's extent in unit ids.
+func (s *Snap) metaUnits() node.PageID { return node.PageID(metaBytes / s.unitSize) }
+
 // Page returns page id's bytes from the pinned committed state.
 func (s *Snap) Page(id node.PageID) []byte {
-	if id < metaPages || id >= s.highWater {
+	if id < s.metaUnits() || id >= s.highWater {
 		return nil
 	}
-	off := int64(id) * int64(s.pageSize)
-	if end := off + int64(s.pageSize); end > s.fileSize || end > s.live.Load() {
+	off := int64(id) * int64(s.unitSize)
+	if end := off + int64(s.unitSize); end > s.fileSize || end > s.live.Load() {
 		return nil
 	}
-	return s.m[off : off+int64(s.pageSize)]
+	return s.m[off : off+int64(s.unitSize)]
 }
 
 // Run returns n consecutive committed pages as one contiguous slice.
 func (s *Snap) Run(first node.PageID, n int) []byte {
-	if first < metaPages || first+node.PageID(n) > s.highWater {
+	if first < s.metaUnits() || first+node.PageID(n) > s.highWater {
 		return nil
 	}
-	off := int64(first) * int64(s.pageSize)
-	end := off + int64(n)*int64(s.pageSize)
+	off := int64(first) * int64(s.unitSize)
+	end := off + int64(n)*int64(s.unitSize)
 	if end > s.fileSize || end > s.live.Load() {
 		return nil
 	}
@@ -299,7 +302,7 @@ func (s *Snap) ScrubPage(id node.PageID) error {
 	if b == nil {
 		return fmt.Errorf("pager: scrub of unreadable page %d", id)
 	}
-	if xxh3.Hash(b[:s.pageSize-8]) != le.Uint64(b[s.pageSize-8:]) {
+	if xxh3.Hash(b[:s.unitSize-8]) != le.Uint64(b[s.unitSize-8:]) {
 		return fmt.Errorf("%w: page %d", ErrPageDigest, id)
 	}
 	return nil
@@ -319,13 +322,13 @@ func (s *Snap) ScrubRun(head node.PageID, pages int) error {
 		return fmt.Errorf("pager: scrub of run %d: head type %#x is not an overflow head", head, b[0])
 	}
 	content := le.Uint64(b[16:24])
-	if want := node.ExtentRunPages(s.pageSize, content); want != pages {
+	if want := node.ExtentRunPages(s.unitSize, content); want != pages {
 		return fmt.Errorf("pager: run %d stores %d bytes (%d pages), entry implies %d pages", head, content, want, pages)
 	}
 	if !s.checksums {
 		return nil
 	}
-	data := b[s.pageSize : uint64(s.pageSize)+content]
+	data := b[s.unitSize : uint64(s.unitSize)+content]
 	if xxh3.Hash(data) != le.Uint64(b[8:16]) {
 		return fmt.Errorf("%w: extent run %d", ErrPageDigest, head)
 	}
@@ -343,7 +346,7 @@ func (s *Snap) VerifyPage(id node.PageID) error {
 	if b == nil {
 		return fmt.Errorf("pager: verify of unreadable page %d", id)
 	}
-	if xxh3.Hash(b[:s.pageSize-8]) != le.Uint64(b[s.pageSize-8:]) {
+	if xxh3.Hash(b[:s.unitSize-8]) != le.Uint64(b[s.unitSize-8:]) {
 		return fmt.Errorf("%w: page %d", ErrPageDigest, id)
 	}
 	s.pv.set(id)

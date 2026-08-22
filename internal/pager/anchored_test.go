@@ -10,7 +10,7 @@ import (
 // anchoredOpen opens an anchored-sync pager over v.
 func anchoredOpen(t *testing.T, v *memVFS) *Pager {
 	t.Helper()
-	p, err := Open("", Options{PageSize: 4096, MaxSize: 1 << 24, vfs: v, Checksums: true, Anchored: true})
+	p, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, vfs: v, Checksums: true, Anchored: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -147,7 +147,7 @@ func TestAnchoredCrashSafety(t *testing.T) {
 			v := newMemVFS()
 			v.crashAt = crashAt
 			v.tearAt = tear
-			p, err := Open("", Options{PageSize: 4096, MaxSize: 1 << 24, vfs: v, Checksums: true, Anchored: true})
+			p, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, vfs: v, Checksums: true, Anchored: true})
 			var aRoot node.PageID
 			checkpointed := false
 			if err != nil {

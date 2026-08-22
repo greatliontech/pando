@@ -69,11 +69,16 @@ func (p *Pager) NewShard() *Shard {
 }
 
 // allocSpan reserves n consecutive page ids from the shared state
-// under the allocation lock. Registration is the caller's.
+// under the allocation lock. Registration is the caller's. The
+// block-cohort path (allocUnits) is shared with the serial
+// allocator: shards belong to ONE batch, so packing several shards'
+// sub-block spans into one block keeps the block batch-owned, and
+// the shared open tail is lock-protected here exactly like the
+// frontier it fronts.
 func (p *Pager) allocSpan(n int) (node.PageID, bool) {
 	p.allocMu.Lock()
 	defer p.allocMu.Unlock()
-	id, reused := p.place(n)
+	id, reused := p.allocUnits(n)
 	if reused {
 		p.reusedPages += uint64(n)
 	}
@@ -87,32 +92,32 @@ func (s *Shard) Page(id node.PageID) []byte {
 	if b, ok := s.dirty[id]; ok {
 		return b
 	}
-	if id < metaPages || id >= s.committedHW {
+	if id < s.p.metaUnits() || id >= s.committedHW {
 		return nil
 	}
-	off := int64(id) * int64(s.p.pageSize)
-	if off+int64(s.p.pageSize) > s.fsize {
+	off := int64(id) * int64(s.p.unitSize)
+	if off+int64(s.p.unitSize) > s.fsize {
 		return nil
 	}
-	return s.p.m[off : off+int64(s.p.pageSize)]
+	return s.p.m[off : off+int64(s.p.unitSize)]
 }
 
 // Run mirrors Pager.Run over shard state.
 func (s *Shard) Run(first node.PageID, n int) []byte {
 	if _, ok := s.dirty[first]; ok {
 		for start, buf := range s.runs {
-			if first >= start && int(first-start)+n <= len(buf)/s.p.pageSize {
-				off := int(first-start) * s.p.pageSize
-				return buf[off : off+n*s.p.pageSize]
+			if first >= start && int(first-start)+n <= len(buf)/s.p.unitSize {
+				off := int(first-start) * s.p.unitSize
+				return buf[off : off+n*s.p.unitSize]
 			}
 		}
 		return nil
 	}
-	if first < metaPages || first+node.PageID(n) > s.committedHW {
+	if first < s.p.metaUnits() || first+node.PageID(n) > s.committedHW {
 		return nil
 	}
-	off := int64(first) * int64(s.p.pageSize)
-	end := off + int64(n)*int64(s.p.pageSize)
+	off := int64(first) * int64(s.p.unitSize)
+	end := off + int64(n)*int64(s.p.unitSize)
 	if end > s.fsize {
 		return nil
 	}
@@ -134,7 +139,7 @@ func (s *Shard) VerifyPage(id node.PageID) error {
 	if b == nil {
 		return fmt.Errorf("pager: verify of unreadable page %d", id)
 	}
-	if xxh3.Hash(b[:s.p.pageSize-8]) != le.Uint64(b[s.p.pageSize-8:]) {
+	if xxh3.Hash(b[:s.p.unitSize-8]) != le.Uint64(b[s.p.unitSize-8:]) {
 		return fmt.Errorf("%w: page %d", ErrPageDigest, id)
 	}
 	s.p.pageVerified.set(id)
@@ -170,7 +175,7 @@ func (s *Shard) Writable(id node.PageID) []byte {
 func (s *Shard) register(id node.PageID, n int, buf []byte) []byte {
 	for i := 0; i < n; i++ {
 		pid := id + node.PageID(i)
-		s.dirty[pid] = buf[i*s.p.pageSize : (i+1)*s.p.pageSize]
+		s.dirty[pid] = buf[i*s.p.unitSize : (i+1)*s.p.unitSize]
 		s.allocAt[pid] = len(s.allocs)
 	}
 	s.runs[id] = buf
@@ -182,7 +187,7 @@ func (s *Shard) register(id node.PageID, n int, buf []byte) []byte {
 // AllocRun allocates n consecutive pages into shard state.
 func (s *Shard) AllocRun(n int) (node.PageID, []byte) {
 	id, _ := s.p.allocSpan(n)
-	return id, s.register(id, n, make([]byte, n*s.p.pageSize))
+	return id, s.register(id, n, make([]byte, n*s.p.unitSize))
 }
 
 // AllocPage is a run of one.
@@ -195,13 +200,13 @@ func (s *Shard) AllocWindowRun(n int) (node.PageID, []byte, bool) {
 
 // AllocExtent mirrors Pager.AllocExtent, shard-local, slab only.
 func (s *Shard) AllocExtent(contentLen uint64) (node.PageID, []byte, []byte) {
-	pages := node.ExtentRunPages(s.p.pageSize, contentLen)
+	pages := node.ExtentRunPages(s.p.unitSize, contentLen)
 	id, buf := s.AllocRun(pages)
 	for i := 1; i < pages; i++ {
 		s.exempt[id+node.PageID(i)] = struct{}{}
 	}
 	s.extHeads = append(s.extHeads, id)
-	return id, buf[:s.p.pageSize], buf[s.p.pageSize:]
+	return id, buf[:s.p.unitSize], buf[s.p.unitSize:]
 }
 
 // Shadow copies id into a fresh shard page.
@@ -284,8 +289,10 @@ func (p *Pager) Fold(s *Shard) {
 			p.runVerified.clear(pid)
 			if p.trackAllocs {
 				// Shard allocations belong to the same publishing
-				// batch (REQ-reclaim-alloc-tracking); recorded here on
-				// the leader — shards never touch the shared map.
+				// batch (REQ-reclaim-alloc-tracking). allocUnits also
+				// records whole acquisitions under allocMu; this fold
+				// write is the same value on the leader — idempotent,
+				// never divergent.
 				p.allocSeqs[pid] = p.meta.Seq + 1
 			}
 		}

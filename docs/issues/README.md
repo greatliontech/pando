@@ -43,7 +43,6 @@ be pulled in; a bare number names a chunk of the active plan
   has no enforcing fixture; needs a deterministic
   placement-starvation harness. *Lands: with the first such harness
   (checkable at triage).*
-- **[subset-persistence-crash-model](subset-persistence-crash-model.md)**
   — both crash harnesses (memVFS, simulation host) model unsynced writes
   as all-lost; real power loss persists arbitrary subsets. The engine's
   safety under subset persistence is analytic, tested nowhere. *Lands:

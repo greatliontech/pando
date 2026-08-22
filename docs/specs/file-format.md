@@ -67,7 +67,7 @@ Slot layout (little-endian):
 | offset | field | meaning |
 |---|---|---|
 | 0:8 | `Magic` | `pando\0db` |
-| 8:12 | `Version` u32 | format version — 2 under this contract (the unit-denominated format; version 1 was the page-denominated form) |
+| 8:12 | `Version` u32 | format version — 1 (this contract; the prior page-denominated meaning of version 1 is dead history with no installed base, per the pre-v1 clean-break rule) |
 | 12:16 | `UnitSize` u32 | allocation unit, fixed at creation (REQ-format-units) |
 | 16:24 | `Seq` u64 | commit sequence, monotone |
 | 24:32 | `HighWater` u64 | first unallocated unit id |
@@ -78,6 +78,27 @@ Slot layout (little-endian):
 | 60:64 | reserved | zero |
 | 64:72 | `Flags` u64 | bit 0: page digests enabled |
 | 72:80 | `Digest` u64 | XXH3-64 over bytes 0:72 |
+
+**REQ-format-crash-model** (behavior): Recovery MUST land on a
+consistent committed state under the general crash model: at a crash,
+each unsynced writeback unit (4 KiB page-cache page) is independently
+persisted whole, lost entirely, or torn at an arbitrary byte boundary.
+The recovered state is the newest fully durable committed state or an
+older committed one — never a mix, never a loss of an older durable
+state — and subset persistence of unsynced writes may only move
+recovery FORWARD past the durable floor, never into inconsistency.
+Bytes written through a map-write window are unsynced writes under
+this model exactly like pwritten bytes; synced bytes are outside it
+(a returned barrier is durable).
+
+> This is the crash model REQ-core-recovery's selection contract is
+> proven against, and the model both crash harnesses drive: the
+> engine's safety under it rests on copy-on-write (early persistence
+> of data pages is harmless — they are unreferenced until their meta
+> lands), commit ordering (a meta slot is written only after its
+> state's data barrier, so early meta persistence is an early
+> commit), and the slot digest (a torn slot is self-evident and
+> recovery falls back).
 
 > The three `RPL` fields are the retired-page log's chain authority;
 > their contract lives in `reclamation.md`. Slots are written only at

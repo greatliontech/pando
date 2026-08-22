@@ -12,8 +12,11 @@ import (
 )
 
 // Meta is one decoded meta slot: the durable naming of a committed
-// state. Two slots alternate at the file's head (pages 0 and 1); a slot
-// write targets the slot NOT holding the newest valid state, so the two
+// state. Two slots alternate at the file's head — slot A at byte 0,
+// slot B at byte SlotBOffset, in DISTINCT 4 KiB blocks at every unit
+// size, so a torn writeback of one slot's block can never reach the
+// other. A slot write targets the slot NOT holding the newest valid
+// state, so the two
 // slots always hold the two most recent durable states and a torn write
 // can only damage the slot being replaced. Alternation is by
 // last-written slot, not Seq parity: under anchored sync consecutive
@@ -24,9 +27,9 @@ import (
 //
 //	[0:8]   Magic       "pando\0db"
 //	[8:12]  Version     u32 format version
-//	[12:16] PageSize    u32
+//	[12:16] UnitSize    u32 allocation unit
 //	[16:24] Seq         u64 commit sequence, monotone
-//	[24:32] HighWater   u64 first unallocated page id
+//	[24:32] HighWater   u64 first unallocated unit id
 //	[32:40] Root        u64 registry-tree root page (0 = empty database)
 //	[40:48] RPLHead     u64 oldest retired-page-log segment (0 = empty log)
 //	[48:56] RPLTail     u64 newest retired-page-log segment (0 = empty log)
@@ -40,7 +43,7 @@ import (
 // family serves the whole file: XXH3-64 here and in the page digests.
 type Meta struct {
 	Version     uint32
-	PageSize    uint32
+	UnitSize    uint32
 	Seq         uint64
 	HighWater   uint64
 	Root        uint64
@@ -53,6 +56,11 @@ type Meta struct {
 const (
 	// SlotSize is one encoded meta slot.
 	SlotSize = 80
+
+	// SlotBOffset is slot B's fixed byte offset: one 4 KiB block past
+	// slot A regardless of the unit size, keeping the two slots
+	// block-disjoint (the dual-slot torn-write guarantee rests on it).
+	SlotBOffset = 4096
 
 	// FormatVersion is the current file format.
 	FormatVersion = 1
@@ -71,7 +79,7 @@ func EncodeMeta(dst []byte, m Meta) {
 	copy(dst[0:8], magic[:])
 	le := binary.LittleEndian
 	le.PutUint32(dst[8:], m.Version)
-	le.PutUint32(dst[12:], m.PageSize)
+	le.PutUint32(dst[12:], m.UnitSize)
 	le.PutUint64(dst[16:], m.Seq)
 	le.PutUint64(dst[24:], m.HighWater)
 	le.PutUint64(dst[32:], m.Root)
@@ -109,7 +117,7 @@ func DecodeMeta(src []byte) (Meta, bool) {
 	}
 	return Meta{
 		Version:     le.Uint32(src[8:]),
-		PageSize:    le.Uint32(src[12:]),
+		UnitSize:    le.Uint32(src[12:]),
 		Seq:         le.Uint64(src[16:]),
 		HighWater:   le.Uint64(src[24:]),
 		Root:        le.Uint64(src[32:]),

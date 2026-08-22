@@ -1,0 +1,729 @@
+package pager
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"testing"
+
+	"github.com/greatliontech/pando/internal/file"
+	"github.com/greatliontech/pando/internal/node"
+)
+
+// cohortVFS wraps memVFS and asserts REQ-format-block-cohort on every
+// data write: the written range's blocks hold only bytes the issuing
+// batch owns — judged live against the pager's own batch allocation
+// records (plus the open block tail), with the two meta-slot blocks
+// the requirement's stated exemption.
+type cohortVFS struct {
+	*memVFS
+	t         *testing.T
+	p         **Pager // set after Open; nil-pager writes (initFresh) are exempt
+	dataBytes uint64  // bytes of non-meta data writes observed
+	metaBytes uint64  // bytes of meta-slot writes observed (initFresh included)
+}
+
+func (c *cohortVFS) Pwrite(b []byte, off int64) error {
+	if off == 0 || off == file.SlotBOffset {
+		c.metaBytes += uint64(len(b))
+	}
+	p := *c.p
+	if p != nil && len(b) > 0 {
+		loBlock := off / blockSize
+		hiBlock := (off + int64(len(b)) - 1) / blockSize
+		if loBlock != 0 && loBlock != file.SlotBOffset/blockSize {
+			c.dataBytes += uint64(len(b))
+			if p.blockUnits() > 1 && (off%blockSize != 0 || int64(len(b))%blockSize != 0) {
+				// Below-block units: every data write is a composed
+				// whole block — a sub-block or misaligned write IS a
+				// cohort violation regardless of ownership.
+				c.t.Errorf("non-composed data write [%d,%d) at sub-block units", off, off+int64(len(b)))
+			}
+		}
+		for blk := loBlock; blk <= hiBlock; blk++ {
+			if blk == 0 || blk == file.SlotBOffset/blockSize {
+				continue // the meta-slot exemption
+			}
+			if !c.batchOwnsBlock(p, blk) {
+				c.t.Errorf("cohort violation: write [%d,%d) touches block %d not owned by the batch", off, off+int64(len(b)), blk)
+			}
+		}
+	}
+	return c.memVFS.Pwrite(b, off)
+}
+
+// batchOwnsBlock reports whether every unit of block blk was acquired
+// by the open batch: recorded in batchAllocs, the open bump tail, or
+// (identically at unit == block) a single allocation covering it.
+func (c *cohortVFS) batchOwnsBlock(p *Pager, blk int64) bool {
+	bu := node.PageID(p.blockUnits())
+	lo, hi := node.PageID(blk)*bu, node.PageID(blk+1)*bu
+	owned := make([]bool, bu)
+	mark := func(first node.PageID, n int) {
+		for i := 0; i < n; i++ {
+			id := first + node.PageID(i)
+			if id >= lo && id < hi {
+				owned[id-lo] = true
+			}
+		}
+	}
+	for _, a := range p.batchAllocs {
+		mark(a.first, a.n)
+	}
+	mark(p.bumpFirst, p.bumpLeft)
+	// The batch's own-acquisition retires (the flushed tails) are
+	// batch-owned; ORDINARY retires of prior batches' units are not —
+	// their blocks still hold committed content — so the precise
+	// flushedTail record is checked, never p.retired wholesale.
+	for _, id := range p.flushedTail {
+		if id >= lo && id < hi {
+			owned[id-lo] = true
+		}
+	}
+	for _, ok := range owned {
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// TestBlockCohortWrites drives mixed-size allocation, retirement, and
+// reuse at a 1 KiB unit under the cohort-asserting VFS: every data
+// write must land wholly in batch-owned blocks, across fresh growth,
+// pool reuse, RPL segment storage, and release.
+func TestBlockCohortWrites(t *testing.T) {
+	var pp *Pager
+	cv := &cohortVFS{memVFS: newMemVFS(), t: t, p: &pp}
+	p, err := Open("", Options{UnitSize: 1024, MaxSize: 1 << 24, vfs: cv})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pp = p
+	var last node.PageID
+	// Several commits of mixed-size runs, with retires to feed reuse.
+	var prev []node.PageID
+	for gen := 0; gen < 12; gen++ {
+		var ids []node.PageID
+		for _, n := range []int{1, 3, 4, 2, 7} {
+			id, buf := p.AllocRun(n)
+			for i := range buf {
+				buf[i] = byte(gen)
+			}
+			buf[0] = 0x05 // an innocuous type byte
+			ids = append(ids, id)
+			last = id
+		}
+		// Retire the previous generation's runs (sizes as allocated).
+		if len(prev) > 0 {
+			for i, id := range prev {
+				n := []int{1, 3, 4, 2, 7}[i]
+				runIDs := make([]node.PageID, n)
+				for u := 0; u < n; u++ {
+					runIDs[u] = id + node.PageID(u)
+				}
+				p.Retire(runIDs...)
+			}
+		}
+		prev = ids
+		if err := p.Commit(last); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if t.Failed() {
+		t.Fatal("cohort violations above")
+	}
+	// The frontier stays block-aligned throughout.
+	if bu := node.PageID(p.blockUnits()); p.highWater%bu != 0 {
+		t.Fatalf("frontier %d not block-aligned (blockUnits %d)", p.highWater, bu)
+	}
+	// The physical numerator, pinned EXACTLY: WrittenBytes equals the
+	// vfs-observed data bytes (whole composed blocks) plus the
+	// observed meta-slot bytes — the write-amp numerator this tier is
+	// measured on tolerates neither under- nor over-counting. Holds
+	// because this test drives no window traffic: window bytes bypass
+	// Pwrite and are counted at publish, outside the vfs's view.
+	if cv.dataBytes == 0 {
+		t.Fatal("no data writes observed")
+	}
+	if got, want := p.WrittenBytes(), cv.dataBytes+cv.metaBytes; got != want {
+		t.Fatalf("WrittenBytes %d, want %d (data %d + meta %d)", got, want, cv.dataBytes, cv.metaBytes)
+	}
+}
+
+// TestUnitBumpPacking pins the batch-local packing semantics at a
+// 1 KiB unit: sub-block runs pack into one acquired block, a
+// non-multiple acquisition leaves its tail in the bump, and the
+// flushed tail re-lists as this commit's retire.
+func TestUnitBumpPacking(t *testing.T) {
+	v := newMemVFS()
+	p, err := Open("", Options{UnitSize: 1024, MaxSize: 1 << 24, vfs: v})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bu := p.blockUnits()
+	if bu != 4 {
+		t.Fatalf("blockUnits %d, want 4 at 1 KiB units", bu)
+	}
+	// Deterministic 0xAA fills: composed blocks must show absent units
+	// as ZEROS, and only a fixture the batch never writes as zero can
+	// tell "cleared" from "coincidentally blank".
+	fill := func(buf []byte) {
+		for i := range buf {
+			buf[i] = 0xAA
+		}
+	}
+	a, ab := p.AllocRun(1)
+	b, bb := p.AllocRun(1)
+	c, cb := p.AllocRun(2)
+	fill(ab)
+	fill(bb)
+	fill(cb)
+	if b != a+1 || c != a+2 {
+		t.Fatalf("sub-block runs did not pack: %d, %d, %d", a, b, c)
+	}
+	if a%node.PageID(bu) != 0 {
+		t.Fatalf("acquisition start %d not block-aligned", a)
+	}
+	// A 5-unit run: rounds to 2 blocks, leaves 3 units in the bump.
+	d, db := p.AllocRun(5)
+	fill(db)
+	if d%node.PageID(bu) != 0 {
+		t.Fatalf("multi-block acquisition start %d not block-aligned", d)
+	}
+	if p.bumpLeft != 3 {
+		t.Fatalf("bump tail %d units, want 3", p.bumpLeft)
+	}
+	e, eb := p.AllocRun(2)
+	fill(eb)
+	if e != d+5 {
+		t.Fatalf("bump serve at %d, want %d", e, d+5)
+	}
+	// Commit flushes the 1-unit tail as a retire.
+	if err := p.Commit(a); err != nil {
+		t.Fatal(err)
+	}
+	if p.bumpLeft != 0 {
+		t.Fatalf("bump tail survived commit: %d", p.bumpLeft)
+	}
+	listed := p.listedPages.Load()
+	if listed == 0 {
+		t.Fatal("flushed bump tail not listed in the RPL")
+	}
+	// The flushed-tail unit (d+7) was never written by the batch; its
+	// composed block must carry it as zeros on file — a reused block
+	// buffer without the clear would leak the previous block's 0xAA.
+	tail := int64(d+7) * 1024
+	for i, got := range v.volatile[tail : tail+1024] {
+		if got != 0 {
+			t.Fatalf("flushed-tail unit byte %d is %#x on file, want 0", i, got)
+		}
+	}
+}
+
+// TestUnitRollbackRestoresBump pins the savepoint capture: a rollback
+// discards the tail the rolled-back work opened and restores the one
+// before it.
+func TestUnitRollbackRestoresBump(t *testing.T) {
+	p, err := Open("", Options{UnitSize: 1024, MaxSize: 1 << 24, vfs: newMemVFS()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.AllocRun(3) // bump holds 1
+	if p.bumpLeft != 1 {
+		t.Fatalf("bump %d, want 1", p.bumpLeft)
+	}
+	sp := p.Save()
+	p.AllocRun(1) // consumes the tail
+	p.AllocRun(3) // new acquisition, new tail
+	p.RollbackTo(sp)
+	if p.bumpLeft != 1 {
+		t.Fatalf("rollback restored bump %d, want 1", p.bumpLeft)
+	}
+}
+
+// TestUnitCrashSchedule runs the crash/tear sweep at a 1 KiB unit:
+// recovery lands on a durable generation with RPL conservation
+// intact, exactly as the 4 KiB schedule pins.
+func TestUnitCrashSchedule(t *testing.T) {
+	for crashAt := 1; crashAt <= 24; crashAt++ {
+		for _, tear := range []int{0, 13} {
+			v := newMemVFS()
+			v.crashAt = crashAt
+			v.tearAt = tear
+			p, err := Open("", Options{UnitSize: 1024, MaxSize: 1 << 24, vfs: v})
+			created := err == nil
+			gens := 0
+			if created {
+				for gen := 1; gen <= 3; gen++ {
+					if _, err := commitGen(t, p, gen); err != nil {
+						break
+					}
+					gens++
+				}
+			}
+			rp, err := Open("", Options{MaxSize: 1 << 24, vfs: v.reboot()})
+			if err != nil {
+				if !created && errors.Is(err, file.ErrNoValidMeta) {
+					continue // crashed during creation: no database exists
+				}
+				t.Fatalf("crashAt %d tear %d: recovery failed: %v", crashAt, tear, err)
+			}
+			if rp.PageSize() != 1024 {
+				t.Fatalf("crashAt %d: recovered unit %d", crashAt, rp.PageSize())
+			}
+			if got := int(rp.Meta().Seq); got > gens {
+				t.Fatalf("crashAt %d tear %d: recovered seq %d beyond durable %d", crashAt, tear, got, gens)
+			}
+		}
+	}
+}
+
+// TestCrashSubsetSweep is the subset-persistence crash sweep: at every
+// crash point, a seeded draw persists each dirty 4 KiB page whole,
+// loses it, or tears it — and recovery must land on a CONSISTENT
+// committed generation bounded by [the durable floor, the attempted
+// gens]: subset persistence may only move recovery forward, never
+// into inconsistency. Runs at every unit size; the durable floor
+// holds because synced bytes are never subject to the draws.
+func TestCrashSubsetSweep(t *testing.T) {
+	for _, unitSize := range []int{1024, 2048, 4096} {
+		t.Run(fmt.Sprintf("unit%d", unitSize), func(t *testing.T) {
+			golden := newMemVFS()
+			p, err := Open("", Options{UnitSize: unitSize, MaxSize: 1 << 24, vfs: golden})
+			if err != nil {
+				t.Fatal(err)
+			}
+			genRoots := map[node.PageID]int{}
+			for gen := 1; gen <= 3; gen++ {
+				root, err := commitGen(t, p, gen)
+				if err != nil {
+					t.Fatal(err)
+				}
+				genRoots[root] = gen
+			}
+			totalOps := golden.ops
+			for crashAt := 0; crashAt < totalOps; crashAt++ {
+				for subsetSeed := uint64(1); subsetSeed <= 3; subsetSeed++ {
+					v := newMemVFS()
+					v.crashAt = crashAt
+					v.tearAt = 13
+					p, err := Open("", Options{UnitSize: unitSize, MaxSize: 1 << 24, vfs: v})
+					created := err == nil
+					maxDurableGen := -1
+					if created {
+						maxDurableGen = 0
+						for gen := 1; gen <= 3; gen++ {
+							if _, err := commitGen(t, p, gen); err != nil {
+								break
+							}
+							maxDurableGen = gen
+						}
+					}
+					rv := v.rebootSubset(subsetSeed)
+					rp, err := Open("", Options{MaxSize: 1 << 24, vfs: rv})
+					if err != nil {
+						if !created && errors.Is(err, file.ErrNoValidMeta) {
+							continue // creation itself crashed; no durable database need exist
+						}
+						t.Fatalf("unit %d crashAt %d subset %d: recovery failed: %v", unitSize, crashAt, subsetSeed, err)
+					}
+					gen := checkState(t, rp, genRoots)
+					// gen -1 is the EMPTY database (root 0, seq 0):
+					// legitimate when creation's own slots subset-
+					// persisted before any commit anchored.
+					if gen == -1 && maxDurableGen <= 0 {
+						continue
+					}
+					if gen < maxDurableGen || gen > 3 {
+						t.Fatalf("unit %d crashAt %d subset %d: recovered gen %d outside [%d, 3]",
+							unitSize, crashAt, subsetSeed, gen, maxDurableGen)
+					}
+				}
+			}
+		})
+	}
+}
+
+// TestWindowCrashSubsetSweep drives the subset-persistence sweep over
+// WINDOW traffic — runs written through the map-write alias, the one
+// write channel that bypasses Pwrite. Pins that window bytes are
+// subject to the persistence draws like any unsynced write (the
+// harness marks a window's range dirty at open) and that recovery
+// stays consistent: every recovered generation's windowed run reads
+// back exactly, at unit == block and below it.
+func TestWindowCrashSubsetSweep(t *testing.T) {
+	for _, unitSize := range []int{1024, 4096} {
+		t.Run(fmt.Sprintf("unit%d", unitSize), func(t *testing.T) {
+			pages := (128 << 10) / unitSize // 128 KiB: whole blocks at every unit
+			commitWin := func(p *Pager, gen int) (node.PageID, bool, error) {
+				id, buf, ok := p.AllocWindowRun(pages)
+				if !ok {
+					return 0, false, nil
+				}
+				for u := 0; u < pages; u++ {
+					copy(buf[u*unitSize:], payload(unitSize, gen, u))
+				}
+				return id, true, p.Commit(id)
+			}
+			golden := newMemVFS()
+			p, err := Open("", Options{UnitSize: unitSize, MaxSize: 1 << 24, vfs: golden})
+			if err != nil {
+				t.Fatal(err)
+			}
+			genRoots := map[node.PageID]int{}
+			for gen := 1; gen <= 3; gen++ {
+				root, ok, err := commitWin(p, gen)
+				if !ok {
+					if vfsWindowsEnabled && !forceSlab {
+						t.Fatalf("window path refused (pages %d, unit %d) with windows enabled", pages, unitSize)
+					}
+					// Windows are compiled out (the dst build): the
+					// window arm of the crash model is memVFS-only.
+					t.Skipf("window path disabled in this build; sweep not run")
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				genRoots[root] = gen
+			}
+			totalOps := golden.ops
+			for crashAt := 0; crashAt < totalOps; crashAt++ {
+				for subsetSeed := uint64(1); subsetSeed <= 3; subsetSeed++ {
+					v := newMemVFS()
+					v.crashAt = crashAt
+					v.tearAt = 13
+					p, err := Open("", Options{UnitSize: unitSize, MaxSize: 1 << 24, vfs: v})
+					created := err == nil
+					maxDurableGen := -1
+					if created {
+						maxDurableGen = 0
+						for gen := 1; gen <= 3; gen++ {
+							// A refused window post-crash counts as the
+							// failed commit it is; nothing was allocated.
+							if _, ok, err := commitWin(p, gen); !ok || err != nil {
+								break
+							}
+							maxDurableGen = gen
+						}
+					}
+					rv := v.rebootSubset(subsetSeed)
+					rp, err := Open("", Options{MaxSize: 1 << 24, vfs: rv})
+					if err != nil {
+						if !created && errors.Is(err, file.ErrNoValidMeta) {
+							continue // creation itself crashed
+						}
+						t.Fatalf("crashAt %d subset %d: recovery failed: %v", crashAt, subsetSeed, err)
+					}
+					root := rp.Root()
+					if root == 0 {
+						if maxDurableGen > 0 {
+							t.Fatalf("crashAt %d subset %d: empty root below durable floor %d", crashAt, subsetSeed, maxDurableGen)
+						}
+						continue
+					}
+					gen, known := genRoots[root]
+					if !known {
+						t.Fatalf("crashAt %d subset %d: recovered root %d matches no committed generation", crashAt, subsetSeed, root)
+					}
+					if gen < maxDurableGen || gen > 3 {
+						t.Fatalf("crashAt %d subset %d: recovered gen %d outside [%d, 3]", crashAt, subsetSeed, gen, maxDurableGen)
+					}
+					for r, g := range genRoots {
+						if g > gen {
+							continue
+						}
+						run := rp.Run(r, pages)
+						if run == nil {
+							t.Fatalf("crashAt %d subset %d: gen %d windowed run unreadable after recovery", crashAt, subsetSeed, g)
+						}
+						for u := 0; u < pages; u++ {
+							if !bytes.Equal(run[u*unitSize:(u+1)*unitSize], payload(unitSize, g, u)) {
+								t.Fatalf("crashAt %d subset %d: gen %d unit %d content mismatch after recovery", crashAt, subsetSeed, g, u)
+							}
+						}
+					}
+				}
+			}
+		})
+	}
+}
+
+// TestSubsetModelCoversWindowWrites pins the harness model itself: the
+// subset-persistence draws must be able to diverge from the all-lost
+// image for BOTH write channels — pwrites and map-window writes. A
+// subset model whose draws can never differ from the all-lost reboot
+// is silently degenerate (it re-tests the default policy under
+// another name); window bytes reach the draws only because WindowOpen
+// marks its range dirty.
+func TestSubsetModelCoversWindowWrites(t *testing.T) {
+	if !vfsWindowsEnabled || forceSlab {
+		t.Skipf("window path disabled in this build; the window arm is memVFS-only")
+	}
+	divergent := func(v *memVFS) bool {
+		base := v.reboot()
+		for seed := uint64(1); seed <= 8; seed++ {
+			if !bytes.Equal(v.rebootSubset(seed).durable[:v.hi], base.durable[:v.hi]) {
+				return true
+			}
+		}
+		return false
+	}
+	// The window channel: bytes written through the mapping alias
+	// only, never synced.
+	v := newMemVFS()
+	p, err := Open("", Options{UnitSize: 1024, MaxSize: 1 << 24, vfs: v})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, wbuf, ok := p.AllocWindowRun(128)
+	if !ok {
+		t.Fatal("window allocation refused with windows enabled")
+	}
+	for i := range wbuf {
+		wbuf[i] = 0x5A
+	}
+	if !divergent(v) {
+		t.Fatal("subset model never persists window bytes: map-window writes are outside the dirty ledger")
+	}
+	// The pwrite channel, same property.
+	v2 := newMemVFS()
+	if _, err := Open("", Options{UnitSize: 1024, MaxSize: 1 << 24, vfs: v2}); err != nil {
+		t.Fatal(err)
+	}
+	blk := make([]byte, 4096)
+	for i := range blk {
+		blk[i] = 0x5A
+	}
+	if err := v2.Pwrite(blk, v2.hi); err != nil {
+		t.Fatal(err)
+	}
+	if !divergent(v2) {
+		t.Fatal("subset model never persists pwritten bytes")
+	}
+}
+
+// TestUnitAlignedFitJudge pins the judge/placer rule through the
+// REAL serving path: at a 1 KiB unit a pooled misaligned 3-unit
+// fragment cannot serve a 3-unit demand (placement acquires whole
+// aligned blocks — the demand falls to the frontier), while a whole
+// pooled block serves it.
+func TestUnitAlignedFitJudge(t *testing.T) {
+	p, err := Open("", Options{UnitSize: 1024, MaxSize: 1 << 24, vfs: newMemVFS()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bu := node.PageID(p.blockUnits())
+	base := p.highWater
+	p.highWater += 4 * bu // pretend-allocated region to pool from
+	// A 3-unit fragment starting one unit into a block: unservable.
+	p.poolAdd(base+1, 3)
+	hwBefore := p.highWater
+	id, _ := p.AllocRun(3)
+	if id < hwBefore {
+		t.Fatalf("misaligned pool fragment served a 3-unit demand at %d", id)
+	}
+	// A whole aligned block serves the same demand from the pool.
+	p.flushBump()
+	p.poolAdd(base+bu, int(bu))
+	hwBefore = p.highWater
+	id2, _ := p.AllocRun(3)
+	if id2 >= hwBefore {
+		t.Fatal("whole pooled block not served; demand fell to the frontier")
+	}
+	if id2 != base+bu {
+		t.Fatalf("served at %d, want the pooled block %d", id2, base+bu)
+	}
+}
+
+// TestUnitMaintJudge pins the maintenance judge's block-honest
+// arithmetic: capacity that exists only as misaligned fragments must
+// not admit an item whose placement would fall past the judge.
+func TestUnitMaintJudge(t *testing.T) {
+	p, err := Open("", Options{UnitSize: 1024, MaxSize: 1 << 24, vfs: newMemVFS()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bu := node.PageID(p.blockUnits())
+	base := p.highWater
+	p.highWater += 12 * bu
+	p.poolAdd(base+1, 3) // misaligned fragment: judge must refuse
+	if p.MaintCanAllocPooled(3, 0) {
+		t.Fatal("misaligned 3-unit fragment admitted a 3-unit item")
+	}
+	// The sharper case: an ALIGNED fragment shorter than a block —
+	// the enumerator's start alignment cannot catch it; only the
+	// whole-block width floor and the rounded demand do. (Asserted
+	// BEFORE any whole block enters the pool, or that block's
+	// capacity would satisfy the judge legitimately.)
+	p.poolAdd(base+8*bu, 3)  // block-aligned, 3 of 4 units
+	p.poolAdd(base+10*bu, 3) // and a second — raw total 6 > 4, yet NO whole block
+	if p.MaintCanAllocPooled(3, 0) {
+		t.Fatal("aligned sub-block fragments admitted a 3-unit item (placement acquires a whole block; raw width/total counting would lie here)")
+	}
+	p.poolAdd(base+bu, int(bu)) // a whole block: admissible
+	if !p.MaintCanAllocPooled(3, 0) {
+		t.Fatal("whole pooled block refused a 3-unit item")
+	}
+	// extra is per-independent-allocation: one whole block cannot
+	// cover the item AND one extra ancestor unit (each worst-cases to
+	// its own block).
+	if p.MaintCanAllocPooled(3, 1) {
+		t.Fatal("one block admitted item+ancestor; each needs its own block")
+	}
+}
+
+// TestUnitReleaseBlockAligned pins doRelease's rounding: a release at
+// a 1 KiB unit lowers the frontier to a BLOCK boundary, never into a
+// block's interior.
+func TestUnitReleaseBlockAligned(t *testing.T) {
+	p, err := Open("", Options{UnitSize: 1024, MaxSize: 1 << 24, vfs: newMemVFS()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Several committed generations, then retire everything but the
+	// last root so the tail pools.
+	var roots []node.PageID
+	for gen := 1; gen <= 6; gen++ {
+		root, err := commitGen(t, p, gen)
+		if err != nil {
+			t.Fatal(err)
+		}
+		roots = append(roots, root)
+	}
+	for _, r := range roots[:len(roots)-1] {
+		p.Retire(r, r+1)
+	}
+	if _, err := commitGen(t, p, 7); err != nil {
+		t.Fatal(err)
+	}
+	p.MaintDrainLog()
+	p.ArmRelease()
+	before := p.highWater
+	if _, err := commitGen(t, p, 8); err != nil {
+		t.Fatal(err)
+	}
+	bu := node.PageID(p.blockUnits())
+	if p.highWater%bu != 0 {
+		t.Fatalf("released frontier %d not block-aligned", p.highWater)
+	}
+	_ = before
+}
+
+// TestUnitBumpReused pins the reused flag's propagation through the
+// bump: an acquisition served from the pool marks BOTH its direct run
+// and later bump-served runs as reused-since allocations.
+func TestUnitBumpReused(t *testing.T) {
+	p, err := Open("", Options{UnitSize: 1024, MaxSize: 1 << 24, vfs: newMemVFS()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bu := p.blockUnits()
+	id, _ := p.AllocRun(bu) // one whole fresh block
+	if err := p.Commit(id); err != nil {
+		t.Fatal(err)
+	}
+	runIDs := make([]node.PageID, bu)
+	for i := range runIDs {
+		runIDs[i] = id + node.PageID(i)
+	}
+	p.Retire(runIDs...)
+	if _, err := commitGen(t, p, 1); err != nil {
+		t.Fatal(err)
+	}
+	p.MaintDrainLog()
+	a, _ := p.AllocRun(1) // acquisition: pool-served block
+	b, _ := p.AllocRun(1) // bump-served from the same acquisition
+	if _, ok := p.sinceReused[a]; !ok {
+		t.Fatalf("pool-served acquisition %d not marked reused", a)
+	}
+	if _, ok := p.sinceReused[b]; !ok {
+		t.Fatalf("bump-served run %d lost the acquisition's reused flag", b)
+	}
+}
+
+// TestUnitShardBlockShare pins cross-shard packing at a 1 KiB unit:
+// two shards of ONE batch may share a block (batch-owned either way),
+// their ids stay disjoint, and the folded commit writes composed
+// blocks that recovery reads back intact.
+func TestUnitShardBlockShare(t *testing.T) {
+	v := newMemVFS()
+	p, err := Open("", Options{UnitSize: 1024, MaxSize: 1 << 24, vfs: v})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s1, s2 := p.NewShard(), p.NewShard()
+	a, ab := s1.AllocRun(1)
+	b, bb := s2.AllocRun(1)
+	if a == b {
+		t.Fatal("shards allocated the same id")
+	}
+	for i := range ab {
+		ab[i] = 0xA1
+	}
+	for i := range bb {
+		bb[i] = 0xB2
+	}
+	p.Fold(s1)
+	p.Fold(s2)
+	if err := p.Commit(a); err != nil {
+		t.Fatal(err)
+	}
+	if bu := node.PageID(p.blockUnits()); p.highWater%bu != 0 {
+		t.Fatalf("frontier %d misaligned after shard allocations", p.highWater)
+	}
+	rp, err := Open("", Options{MaxSize: 1 << 24, vfs: v.reboot()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := rp.Page(a)
+	if got == nil || got[0] != 0xA1 {
+		t.Fatalf("shard 1's unit lost: %v", got != nil)
+	}
+	got = rp.Page(b)
+	if got == nil || got[0] != 0xB2 {
+		t.Fatalf("shard 2's unit lost: %v", got != nil)
+	}
+}
+
+// TestUnitChecksumsReopen exercises the checksums surface at a 1 KiB
+// unit: per-unit page digests, the RPL segment's whole-run digest
+// (stamped at compose, verified by the reopen's loadRPL), and
+// VerifyPage over recovered pages.
+func TestUnitChecksumsReopen(t *testing.T) {
+	v := newMemVFS()
+	p, err := Open("", Options{UnitSize: 1024, MaxSize: 1 << 24, vfs: v, Checksums: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var last node.PageID
+	var prev []node.PageID
+	for gen := 1; gen <= 6; gen++ {
+		id, buf := p.AllocRun(2)
+		for i := range buf {
+			buf[i] = byte(gen)
+		}
+		buf[0] = 0x05
+		if len(prev) > 0 {
+			p.Retire(prev...)
+		}
+		prev = []node.PageID{id, id + 1}
+		last = id
+		if err := p.Commit(id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rp, err := Open("", Options{MaxSize: 1 << 24, vfs: v.reboot()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if q := rp.Quarantined(); q != 0 {
+		t.Fatalf("clean reopen quarantined %d segments (segment digest broken?)", q)
+	}
+	if rp.Root() != last {
+		t.Fatalf("recovered root %d, want %d", rp.Root(), last)
+	}
+	if err := rp.VerifyPage(last); err != nil {
+		t.Fatalf("recovered page digest: %v", err)
+	}
+}

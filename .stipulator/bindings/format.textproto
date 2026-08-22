@@ -45,3 +45,39 @@ bindings {
   role: BINDING_ROLE_TESTS
   shape_hash: "b388902ec5745999a0a68ba5a18ebeb955e86e83ce2238a7fe1386c92cce92ed"
 }
+
+bindings {
+  requirement_id: "REQ-format-crash-model"
+  content_hash: "58fd341cd36a08e63c02a9f836703ac51c7c4f91e2270ff08819d16a951e539b"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/pager.TestCrashSubsetSweep"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "4b0f83f0c4051bee2d825c755c52579cf5d1ad85c37a9c527887867faa4cdb21"
+}
+
+bindings {
+  requirement_id: "REQ-format-crash-model"
+  content_hash: "58fd341cd36a08e63c02a9f836703ac51c7c4f91e2270ff08819d16a951e539b"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/pager.TestWindowCrashSubsetSweep"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "5b055340e12ce25f329a8ef3a07f2b715b5d00e4064f0fc958a6c673ce253886"
+}
+
+bindings {
+  requirement_id: "REQ-format-crash-model"
+  content_hash: "58fd341cd36a08e63c02a9f836703ac51c7c4f91e2270ff08819d16a951e539b"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/pager.TestCrashScheduleEveryPoint"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "434d927b7d384533d92d7357a21e5bca580e9d92aab88f16c12b0c8248dcba0f"
+}
+
+bindings {
+  requirement_id: "REQ-format-crash-model"
+  content_hash: "58fd341cd36a08e63c02a9f836703ac51c7c4f91e2270ff08819d16a951e539b"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/pager.TestSubsetModelCoversWindowWrites"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "cf74d5a23f1f41cafb2c0343ee52e7225131dcf021da0425cba73e0eb1937975"
+}

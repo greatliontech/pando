@@ -132,7 +132,10 @@ func TestDefragPacksStrandedFragmentation(t *testing.T) {
 	// it). Sized window minus the segment reserve: the pack's run
 	// can be nibbled by up to maintSegReserve pages of the step's
 	// own commit machinery before the wide value allocates, so the
-	// demand is what the pack is GUARANTEED to still hold.
+	// demand is what the pack is GUARANTEED to still hold. The 8 IS
+	// maintSegReserve, exact only because the engine tier runs at
+	// the 4096 unit, where a segment costs one unit; a finer engine
+	// unit makes the reserve cost blockUnits units per segment.
 	wide2 := make([]byte, (64-8)*4096)
 	for i := range wide2 {
 		wide2[i] = 0x22

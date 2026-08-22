@@ -16,20 +16,46 @@ import (
 
 // The deterministic-simulation tier: the real engine — mmap, pwrite,
 // fsync, flock-free single-process recovery — runs unmodified inside a
-// godst simulation bubble on a simulated host filesystem. CrashHost
-// tears that filesystem back to its durable image (fsync-committed
-// bytes survive byte-exactly, everything else is lost, like power
-// loss losing the page cache), and a fresh Host declaration is the
-// reboot. Seeds vary the goroutine schedule, so a seed sweep varies
-// where inside the engine's write path the power fails.
+// godst simulation bubble on a simulated host filesystem, under BOTH
+// crash policies. With CrashTear off, CrashHost tears the filesystem
+// back to its durable image (fsync-committed bytes survive
+// byte-exactly, everything else is lost). With CrashTear on, power
+// loss persists a SUBSET: each dirty page independently reaches the
+// platter, does not, or tears at a byte boundary — drawn from the
+// run's fault RNG, deterministic per seed. Every recovery invariant
+// here is a lower-bound floor plus consistency, so the same
+// verifiers must hold under both policies (subset persistence only
+// ADDS durability; it must never add inconsistency). A fresh Host
+// declaration is the reboot. Seeds vary the goroutine schedule, so a
+// seed sweep varies where inside the engine's write path the power
+// fails — and, under tear, which bytes it leaves behind.
 //
 // Run under the godst fork toolchain: scripts/test-dst.sh
 // (CGO_ENABLED=0, -tags dst).
 
 const dstPath = "/db.pando"
 
+// dstSim runs f under both crash policies at one seed — the all-lost
+// restore and page-granular subset persistence. Every crash test's
+// recovery contract is a lower-bound floor plus consistency, so one
+// verifier serves both arms; the tear arm's extra persisted bytes may
+// only ever move recovery FORWARD, never into inconsistency.
+func dstSim(t *testing.T, seed uint64, f func(*testing.T)) {
+	for _, tear := range dstTears {
+		// Named on the OUTER t (the bubble's t forbids subtests) so a
+		// failure says which policy arm it fell in.
+		t.Run(fmt.Sprintf("tear=%v", tear), func(t *testing.T) {
+			simulation.TestWith(t, seed, simulation.Options{CrashTear: tear}, f)
+		})
+	}
+}
+
 // dstSeeds is the bring-up sweep width; the soak pattern widens it.
 var dstSeeds = []uint64{1, 2, 3, 5, 8, 13, 21, 34, 55, 89, 144, 233}
+
+// dstTears is the crash-policy axis: the all-lost durable-image
+// restore and page-granular subset persistence (Options.CrashTear).
+var dstTears = []bool{false, true}
 
 // workload state shared with the crashing root: the engine's
 // goroutines publish progress through atomics (bubble memory is one
@@ -163,7 +189,7 @@ func dstVerifyTree(tx *pando.Tx, name string, floor int64, cap int64) (int64, er
 func TestDSTCrashRecoveryEveryCommit(t *testing.T) {
 	for _, seed := range dstSeeds {
 		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
-			simulation.Test(t, seed, func(t *testing.T) {
+			dstSim(t, seed, func(t *testing.T) {
 				var p dstProgress
 				simulation.Host("db", simulation.HostConfig{}, func() {
 					go func() {
@@ -221,7 +247,7 @@ func TestDSTAnchoredBound(t *testing.T) {
 			cfg = pando.TreeConfig{Branch: pando.BranchBuffered, BufferFence: true, SidecarDepth: 4}
 		}
 		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
-			simulation.Test(t, seed, func(t *testing.T) {
+			dstSim(t, seed, func(t *testing.T) {
 				var p dstProgress
 				simulation.Host("db", simulation.HostConfig{}, func() {
 					go func() {
@@ -379,7 +405,7 @@ func TestDSTBulkLoadUnderCrash(t *testing.T) {
 	var maxGen atomic.Int64
 	for _, seed := range dstSeeds {
 		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
-			simulation.Test(t, seed, func(t *testing.T) {
+			dstSim(t, seed, func(t *testing.T) {
 				var committed atomic.Int64
 				simulation.Host("db", simulation.HostConfig{}, func() {
 					go func() {
@@ -586,7 +612,7 @@ func dstScopedWorkload(db *pando.DB, p *dstScopedProgress, rounds int) {
 func TestDSTScopedAnchoredBound(t *testing.T) {
 	for _, seed := range dstSeeds {
 		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
-			simulation.Test(t, seed, func(t *testing.T) {
+			dstSim(t, seed, func(t *testing.T) {
 				var p dstScopedProgress
 				simulation.Host("db", simulation.HostConfig{}, func() {
 					go func() {
@@ -664,7 +690,7 @@ func TestDSTMaintenanceCrash(t *testing.T) {
 		// released page reachable, or an allocation beyond the file).
 		anchored := si%2 == 1
 		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
-			simulation.Test(t, seed, func(t *testing.T) {
+			dstSim(t, seed, func(t *testing.T) {
 				var p dstProgress
 				simulation.Host("db", simulation.HostConfig{}, func() {
 					go func() {

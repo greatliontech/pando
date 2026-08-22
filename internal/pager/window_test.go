@@ -116,12 +116,12 @@ func TestWindowExtentRouting(t *testing.T) {
 	if _, w := p.winPages[big]; !w {
 		t.Fatal("threshold extent did not take the window path")
 	}
-	if len(hb) != p.pageSize || len(content) < int(windowExtentMin) {
+	if len(hb) != p.unitSize || len(content) < int(windowExtentMin) {
 		t.Fatalf("window extent buffers misshaped: head %d content %d", len(hb), len(content))
 	}
 	// The extent's followers must be digest-exempt exactly like the
 	// slab path's.
-	for i := 1; i <= extPages(p.pageSize, windowExtentMin)-1; i++ {
+	for i := 1; i <= extPages(p.unitSize, windowExtentMin)-1; i++ {
 		if _, ok := p.exempt[big+node.PageID(i)]; !ok {
 			t.Fatalf("window extent follower %d not digest-exempt", i)
 		}
@@ -130,8 +130,8 @@ func TestWindowExtentRouting(t *testing.T) {
 }
 
 // extPages is the page count of an extent run for n content bytes.
-func extPages(pageSize int, n uint64) int {
-	return 1 + int((n+uint64(pageSize)-1)/uint64(pageSize))
+func extPages(unitSize int, n uint64) int {
+	return 1 + int((n+uint64(unitSize)-1)/uint64(unitSize))
 }
 
 // TestWindowFallback: a vfs without window support serves the same
@@ -605,7 +605,7 @@ func TestWindowRefusalPaths(t *testing.T) {
 		t.Fatal("refused window left allocation state behind")
 	}
 	// Past MaxSize: MaxSize/pageSize pages minus the meta head, plus one.
-	if _, _, ok := p.AllocWindowRun(int(p.maxSize/int64(p.pageSize)) - metaPages + 1); ok {
+	if _, _, ok := p.AllocWindowRun(int(p.maxSize/int64(p.unitSize)) - int(p.metaUnits()) + 1); ok {
 		t.Fatal("window opened past MaxSize")
 	}
 	if p.highWater != hw || v.openWins != 0 {
