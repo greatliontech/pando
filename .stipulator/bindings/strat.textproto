@@ -1,0 +1,74 @@
+# proto-file: proto/stipulator/v1/records.proto
+# proto-message: stipulator.v1.BindingSet
+
+bindings {
+  requirement_id: "REQ-strat-registry-config"
+  content_hash: "e3641c7702d26a0b66fa4fef08cfd4633d762a6a36e2095488ac0277b8785d0d"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/tree.TestRegRecordRoundTrip"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "aee2cb316241b581cdf0ed648d246a0598685c4f8808131fee79e1893acba5d3"
+}
+
+bindings {
+  requirement_id: "REQ-strat-registry-config"
+  content_hash: "e3641c7702d26a0b66fa4fef08cfd4633d762a6a36e2095488ac0277b8785d0d"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/tree.TestRegRecordRejectsUnknownBits"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "b325ca21d06c8ba183ffca0d6b8bc98c4378a9dd5850dccf5a68122669806493"
+}
+
+bindings {
+  requirement_id: "REQ-strat-walk-complete"
+  content_hash: "933b6b851ab595fe6f8115fd650a421d69cbc1497d6c28c2529067324dcf69f1"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/tree.TestDropConservationSidecar"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "2d64e861c98c885d0bd2867768fcc161b19c5802ee8f80644613f1f94a9852cf"
+}
+
+bindings {
+  requirement_id: "REQ-strat-walk-complete"
+  content_hash: "933b6b851ab595fe6f8115fd650a421d69cbc1497d6c28c2529067324dcf69f1"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/tree.TestRangeDeleteChainConservation"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "640434c94a4dc30fd1a4db41af1a27701f8366bf7a1e2b6adefebe8c3ac967e4"
+}
+
+bindings {
+  requirement_id: "REQ-strat-walk-complete"
+  content_hash: "933b6b851ab595fe6f8115fd650a421d69cbc1497d6c28c2529067324dcf69f1"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/tree.TestDrainRetiresWholeChain"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "859a7a712009eea1dba60f514a3c5920cde2ece06c78c55433d7a2272523f896"
+}
+
+bindings {
+  requirement_id: "REQ-strat-walk-complete"
+  content_hash: "933b6b851ab595fe6f8115fd650a421d69cbc1497d6c28c2529067324dcf69f1"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/tree.TestRelocateContent"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "8ff37824d3304c45f04e9938f7592467593774667cdecae8a459ab3aebb1bf9b"
+}
+
+bindings {
+  requirement_id: "REQ-strat-walk-complete"
+  content_hash: "933b6b851ab595fe6f8115fd650a421d69cbc1497d6c28c2529067324dcf69f1"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestSweepHealthyFindsNothing"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "7df1e811a730c0893eef26afb733df27767bb9c44a7c8841b5f55433012d33ca"
+}
+
+bindings {
+  requirement_id: "REQ-strat-walk-complete"
+  content_hash: "933b6b851ab595fe6f8115fd650a421d69cbc1497d6c28c2529067324dcf69f1"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestScrubCleanAndCorrupt"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "70477beb6d4a1eea9a4735b2f6cd91f3ec4a3dcfa00d6b714b9dc70e652da146"
+}

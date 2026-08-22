@@ -7,8 +7,8 @@ the r2 reference baseline (comparebench/results/JOINT.md) with their
 ledger-stated kill criteria. Chunks beyond the first are appended
 when the user schedules a direction from the ledger.
 
-- [ ] 1. Triage gate; the storage-strategy seam spec
-      (docs/issues/storage-strategy-seam.md): the contract any
+- [x] 1. Triage gate; the storage-strategy seam spec
+      (docs/specs/storage-strategies.md): the contract any
       per-tree strategy implements (COW discipline, structural-walk
       completeness, retirement conservation, snapshot isolation,
       registry-persisted config, DST survival), the composition

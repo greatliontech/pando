@@ -1,0 +1,6 @@
+# proto-file: proto/stipulator/v1/records.proto
+# proto-message: stipulator.v1.Gap
+
+requirement_id: "REQ-strat-structure-replace"
+reason: "design-stage: the strategy seam contract precedes any strategy implementation; binds when its first enforcing witness lands"
+lands { covered: "REQ-strat-structure-replace" }

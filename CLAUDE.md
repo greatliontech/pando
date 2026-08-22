@@ -40,9 +40,10 @@ is the measured knee) is landed, the swap decision is DECIDED (pando is protodb'
 engine), and the engine build is complete — the r2 reference
 baseline and its synthesis live in comparebench/results/ (JOINT.md).
 The active plan is docs/plans/storage-strategies.md under the
-first-principles charter: the storage-strategy seam spec first,
-then research directions scheduled from the issues ledger by user
-decision.
+first-principles charter; the strategy-seam spec is landed
+(docs/specs/storage-strategies.md — the seam contract, the shape
+vocabulary, the per-shape floor analyses), and research directions
+are scheduled from the issues ledger by user decision.
 
 ## Repo map
 

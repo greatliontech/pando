@@ -17,13 +17,14 @@ measured leaf-COW baseline), then a prototype delta-page codec with
 property oracles, then an engine prototype only if the model clears
 the bar. Kill criterion: at a consolidation length whose modeled
 index-scan p50 stays within 25% of the depth-8 chain arm's measured
-127us, modeled index physical bytes must undercut the depth-8 chain
+131us (r2, JOINT.md), modeled index physical bytes must undercut the depth-8 chain
 baseline by >= 25%, or the direction retires (chains already
 amortize; leaf deltas must win on the same axis to justify a second
 mechanism).
 
-Composition: per the seam contract's amortizer-exclusivity clause —
-one write-path amortizer per tree, so this competes with (never
+Composition: per REQ-strat-amortizer-exclusive
+(docs/specs/storage-strategies.md) — one write-path amortizer per
+tree, so this competes with (never
 composes with) deep chains, and the log-structured shape subsumes it
 for any tree that adopts that shape; composes with geometry and
 encodings.

@@ -11,11 +11,6 @@ be pulled in; a bare number names a chunk of the active plan
   decision is DECIDED, pando is protodb's sole engine; every
   direction runs the spike-first method with pre-stated kill
   criteria):
-  - **[storage-strategy-seam](storage-strategy-seam.md)** — the one
-    specced contract any per-tree strategy implements (COW, walk
-    completeness, conservation, isolation, registry config, DST) plus
-    the composition rules; the prerequisite chunk of any strategy
-    plan. *Lands: user decision.*
   - **[per-tree-page-geometry](per-tree-page-geometry.md)** — small/
     variable pages against COW granularity itself; measurement-first
     spike, kill vs the depth-8 chain baseline. *Lands: user decision.*
@@ -36,6 +31,11 @@ be pulled in; a bare number names a chunk of the active plan
   - **[history-store-split](history-store-split.md)** — cold version
     migration out of hot trees; retires without a prototype if the
     measured hot-leaf cold fraction is small. *Lands: user decision.*
+- **[linkage-enumeration-home](linkage-enumeration-home.md)** — four
+  requirements across two specs each re-enumerate the page-linkage
+  kinds the structural walks cover; collapse to one defined term the
+  four cite. *Lands: when a change set adds a new page-linkage kind
+  (checkable at triage).*
 - **[wedge-starvation-fixture](wedge-starvation-fixture.md)** — the
   defrag wedge path's rotation recording (+1 past the stuck tree)
   has no enforcing fixture; needs a deterministic

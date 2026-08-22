@@ -18,8 +18,9 @@ exceed 40% of hot leaf bytes at the faithful trace's steady state
 AND the projected hot-tree page reduction is >= 25% — at the
 measured repeat-write fraction ~0.9 bare presence of old versions
 is near-certain, so the projection is the gate that actually
-filters. Above both, a paper design against the seam contract
-precedes any code.
+filters. Above both, a paper design against the strategy-seam
+contract (docs/specs/storage-strategies.md) precedes any code.
 
-Composition: two trees under one logical config (the seam spec's
-composition clause); transforms apply per side.
+Composition: two trees under one logical config
+(docs/specs/storage-strategies.md's composition rules); transforms
+apply per side.

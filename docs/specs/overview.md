@@ -76,10 +76,15 @@ of later commits.
 
 **REQ-core-zero-copy** (behavior): Values returned by reads MUST be
 borrowed slices referencing the memory-mapped file, valid until the owning
-snapshot is released.
+snapshot is released, for every tree declaring no stored-byte transform in
+its storage strategy.
 
 > Keys reconstructed from prefix-compressed pages may be served from a
-> per-cursor buffer; the borrowed-reference contract covers values.
+> per-cursor buffer; the borrowed-reference contract covers values. The
+> borrow contract is the per-tree default, never silently forfeited: a
+> transform-bearing strategy declares owned-byte returns for its tree,
+> priced at adoption (docs/specs/storage-strategies.md,
+> REQ-strat-read-return).
 
 **REQ-core-recovery** (behavior): Opening a database after a crash MUST
 either yield the state of the most recent durable commit, with no log

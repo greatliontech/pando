@@ -14,15 +14,24 @@ import (
 
 // seedMaint fills a db with several trees, extent-heavy values, and
 // churn (deletes + range deletes) so the retired-page log carries real
-// free space.
+// free space. The last tree is buffered with a sidecar chain, armed by
+// scattered churn (clustered writes drain before spilling) — the
+// maintenance walks must enumerate chain pages exactly like node
+// pages, and a healthy sweep finding "leaks" on this tree is the walk
+// missing the chain.
 func seedMaint(t *testing.T, db *DB, trees, n int) map[string]map[string]string {
 	t.Helper()
 	oracle := map[string]map[string]string{}
 	for ti := 0; ti < trees; ti++ {
 		name := fmt.Sprintf("t%d", ti)
+		chained := ti == trees-1
 		oracle[name] = map[string]string{}
 		if err := db.Update(func(tx *Tx) error {
-			tr, err := tx.CreateTree(name, TreeConfig{})
+			cfg := TreeConfig{}
+			if chained {
+				cfg = TreeConfig{Branch: BranchBuffered, SidecarDepth: 3}
+			}
+			tr, err := tx.CreateTree(name, cfg)
 			if err != nil {
 				return err
 			}
@@ -36,6 +45,16 @@ func seedMaint(t *testing.T, db *DB, trees, n int) map[string]map[string]string 
 					return err
 				}
 				oracle[name][k] = v
+			}
+			if chained {
+				for i := 0; i < 6000; i++ {
+					k := fmt.Sprintf("post/%016x", uint64(i)*0x9E3779B97F4A7C15)
+					v := fmt.Sprintf("p%d", i)
+					if err := tr.Put([]byte(k), []byte(v)); err != nil {
+						return err
+					}
+					oracle[name][k] = v
+				}
 			}
 			return nil
 		}); err != nil {
@@ -215,11 +234,20 @@ func TestScrubCleanAndCorrupt(t *testing.T) {
 	// (interleaved) registry.
 	ps := 4096
 	corrupted, runsCorrupted := 0, 0
+	sidecarIDs := map[node.PageID]bool{}
 	for off := 2 * ps; off+ps <= len(raw); off += ps {
 		switch node.TypeOf(raw[off : off+ps]) {
 		case (node.LeafSegregated{}).Type():
 			raw[off+100] ^= 0xFF
 			corrupted++
+		case node.PageBufferSidecar:
+			// Sidecar chain pages are first-class scrub coverage: a
+			// walk that skips the chain would miss these faults, so
+			// the corrupt half asserts at least one surfaces (stale
+			// retired copies also carry the type byte and may not be
+			// reachable — flipping all guarantees a reachable hit).
+			raw[off+100] ^= 0xFF
+			sidecarIDs[node.PageID(off/ps)] = true
 		case node.PageOverflowHead:
 			// Flip a CONTENT byte in the follower: the run digest,
 			// not the head's page digest, must catch it.
@@ -229,8 +257,8 @@ func TestScrubCleanAndCorrupt(t *testing.T) {
 			}
 		}
 	}
-	if corrupted == 0 || runsCorrupted == 0 {
-		t.Fatalf("fixture corrupted %d leaves, %d runs — both classes required", corrupted, runsCorrupted)
+	if corrupted == 0 || runsCorrupted == 0 || len(sidecarIDs) == 0 {
+		t.Fatalf("fixture corrupted %d leaves, %d runs, %d sidecars — all three classes required", corrupted, runsCorrupted, len(sidecarIDs))
 	}
 	if err := os.WriteFile(path, raw, 0o644); err != nil {
 		t.Fatal(err)
@@ -244,16 +272,19 @@ func TestScrubCleanAndCorrupt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pageFaults, runFaults := 0, 0
+	pageFaults, runFaults, sidecarFaults := 0, 0, 0
 	for _, f := range rep2.Faults {
 		if f.Err != nil && strings.Contains(f.Err.Error(), "extent run") {
 			runFaults++
 		} else {
 			pageFaults++
 		}
+		if sidecarIDs[f.Page] {
+			sidecarFaults++
+		}
 	}
-	if pageFaults == 0 || runFaults == 0 {
-		t.Fatalf("scrub faults: %d page-class, %d run-class — both classes required (of %d total)", pageFaults, runFaults, len(rep2.Faults))
+	if pageFaults == 0 || runFaults == 0 || sidecarFaults == 0 {
+		t.Fatalf("scrub faults: %d page-class, %d run-class, %d sidecar — all classes required (of %d total)", pageFaults, runFaults, sidecarFaults, len(rep2.Faults))
 	}
 	if db2.Stats().ScrubFaults == 0 {
 		t.Fatal("ScrubFaults counter did not move")

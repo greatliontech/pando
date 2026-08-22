@@ -1,0 +1,6 @@
+# proto-file: proto/stipulator/v1/records.proto
+# proto-message: stipulator.v1.Gap
+
+requirement_id: "REQ-strat-walk-complete"
+reason: "example witnesses bound across all five walks (sweep+scrub engine-tier on a chained tree, drop/rangedel/relocate tree-tier, drain retirement); invariant-class property witness lands with the first strategy adding a linkage kind"
+lands { covered: "REQ-strat-walk-complete" }
