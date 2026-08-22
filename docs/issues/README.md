@@ -31,8 +31,11 @@ be pulled in; a bare number names a chunk of the active plan
     and encrypt-at-rest at one transform seam; the opt-in axis that
     trades zero-copy for owned-bytes reads. *Lands: user decision.*
   - **[history-store-split](history-store-split.md)** — cold version
-    migration out of hot trees; retires without a prototype if the
-    measured hot-leaf cold fraction is small. *Lands: user decision.*
+    migration out of hot trees; the density measurement RAN: the
+    gate passes at realistic retention (the deciding parameter; the
+    reduction clause is entailed by the equal-fill model) — not
+    retired, the paper design against the seam contract is next.
+    *Lands: user decision.*
 - **[linkage-enumeration-home](linkage-enumeration-home.md)** — four
   requirements across two specs each re-enumerate the page-linkage
   kinds the structural walks cover; collapse to one defined term the

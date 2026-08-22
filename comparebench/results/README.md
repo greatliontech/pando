@@ -137,6 +137,11 @@ recording wrapper produces real traces:
   reads — unwired in protodb production today, so both arms honestly
   omit it; wiring it would measure Pebble's time-travel pruning
   ceiling rather than today's shape.
+- Document deletes: the trace writes no doc-keyspace tombstone
+  versions (its deletes live in the intent/txn lifecycle only), so
+  delete-heavy document workloads — a tiny tombstone newest over
+  full-payload history — are unmodeled; version-density
+  measurements read low on that axis.
 
 ## Pre-reframe collections (m*/j1 — superseded, twice over)
 

@@ -22,7 +22,7 @@ when the user schedules a direction from the ledger.
       chain baseline; disposition by the ledger kill criterion
       (>= 20% index physical-byte win at <= 2x the d8 index-scan
       tax, or retire).
-- [ ] 3. Triage gate; the history-store-split density measurement
+- [x] 3. Triage gate; the history-store-split density measurement
       (docs/issues/history-store-split.md): the non-newest fraction
       of hot leaf bytes derived from the faithful trace's
       parameters, retention-bracketed (the trace models no GC), and
