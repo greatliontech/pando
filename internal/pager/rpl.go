@@ -404,12 +404,17 @@ func (p *Pager) pullOne() pullResult {
 // least n consecutive pages — judged by the same frontier clamp and
 // servable-subrange walk poolTake serves through (a raw-length answer
 // let the chase stop on a run the take then refused). The max-run
-// fast path makes chase MISSES O(1) against the pool AS LAST
-// NORMALIZED: appends and merges grow the tracked maximum and serving
-// never shrinks it, but adjacency assembled by un-normalized appends
-// is invisible to it until the next merge — so a fast-path miss can
-// over-pull, bounded by poolNormEvery appends before the forced
-// normalization below surfaces the contiguity and stops the chase.
+// guard — shared with poolTake — makes chase MISSES O(1) against
+// the pool AS LAST NORMALIZED: appends and merges grow the tracked
+// maximum and serving never shrinks it, but adjacency assembled by
+// un-normalized appends is invisible to it until the next merge —
+// so a fast-path miss can over-pull, bounded by poolNormEvery
+// appends before the forced normalization below surfaces the
+// contiguity and stops the chase.
+// The two guards' staleness exposure differs: the judge's cadence-
+// gated norm tolerates the bounded over-pull above, while the take
+// norms on ANY lost order and guards only AFTER — a take-side
+// refusal is exact, never stale-low.
 func (p *Pager) poolHas(n int) bool {
 	// Amortized normalization: every poolNormEvery appends the pool
 	// sorts and MERGES, so in-pool coalescing can assemble the run a
@@ -726,6 +731,14 @@ func (p *Pager) poolTake(n int) (node.PageID, bool) {
 	if !p.poolSorted || p.poolDeadN >= poolNormEvery {
 		p.poolNorm()
 	}
+	if n > p.poolMaxRun {
+		// The same conservative-high pre-check poolHas keeps
+		// (appends and merges grow poolMaxRun, serving never shrinks
+		// it): a certain miss answers O(1) instead of a full skip
+		// walk — after the norm, so coalescing can first raise the
+		// bound.
+		return 0, false
+	}
 	best, bestLen := -1, 0
 	var bestStart node.PageID
 	for i := p.poolLo; i < len(p.freePool); i++ {
@@ -830,7 +843,8 @@ const poolNormEvery = 64
 // poolAdd appends a run to the batch free pool, deferring order and
 // coalescing to the next normalization. poolMaxRun grows here (and
 // at merges) and never shrinks on serve: conservative-high, so the
-// poolHas fast path can only under-skip, never miss a servable run.
+// max-run guards (poolHas's and poolTake's alike) can only
+// under-skip, never miss a servable run.
 func (p *Pager) poolAdd(first node.PageID, n int) {
 	p.freePool = append(p.freePool, freeRun{first: first, n: n})
 	p.poolSorted = false

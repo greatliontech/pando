@@ -231,13 +231,11 @@ func BenchmarkUnitPoolCycle(b *testing.B) {
 // BenchmarkUnitPlacerMiss measures both failure shapes of the
 // placer, non-mutating (a missed take changes nothing):
 //   - guardmiss: an 8-block demand exceeds every fragment's RAW
-//     width, judged by poolHas — its O(1) conservative max-run
-//     pre-check answers without walking, the guard that keeps
-//     oversize JUDGE queries cheap.
-//   - scanmiss: the same oversize demand through poolTake, which has
-//     no max-run guard — a linear skip walk over every run (each
-//     refused by its raw width, cheaper than the aligned fit but
-//     still O(pool)).
+//     width — the O(1) conservative max-run pre-check both the judge
+//     (poolHas) and the take (poolTake) run answers without walking,
+//     the guard that keeps every certain miss cheap. Both surfaces
+//     measured — read the two rows together: divergence means one
+//     surface lost the guard.
 //   - walkmiss: the alignment-caused failure walk over the raw-8
 //     comb — every fragment's raw width covers the demand, so the
 //     per-run raw-width skip refuses nothing, aligned servable spans
@@ -246,37 +244,31 @@ func BenchmarkUnitPoolCycle(b *testing.B) {
 //     only below unit == block (at 4096 raw equals servable), so the
 //     walkmiss arms are 1024 and 2048 by construction.
 func BenchmarkUnitPlacerMiss(b *testing.B) {
-	for _, us := range []int{1024, 2048, 4096} {
-		b.Run(fmt.Sprintf("guardmiss/unit%d", us), func(b *testing.B) {
-			p := benchOpen(b, us, 1<<24)
-			defer p.Close()
-			benchFragmentedPool(p)
-			n := 8 * p.blockUnits()
-			b.ResetTimer()
-			for i := 0; i < b.N; i++ {
-				if p.poolHas(n) {
-					b.Fatal("miss demand unexpectedly judged servable")
+	for _, surface := range []string{"judge", "take"} {
+		for _, us := range []int{1024, 2048, 4096} {
+			b.Run(fmt.Sprintf("guardmiss/%s/unit%d", surface, us), func(b *testing.B) {
+				p := benchOpen(b, us, 1<<24)
+				defer p.Close()
+				benchFragmentedPool(p)
+				n := 8 * p.blockUnits()
+				b.ResetTimer()
+				if surface == "judge" {
+					for i := 0; i < b.N; i++ {
+						if p.poolHas(n) {
+							b.Fatal("miss demand unexpectedly judged servable")
+						}
+					}
+				} else {
+					for i := 0; i < b.N; i++ {
+						if _, ok := p.poolTake(n); ok {
+							b.Fatal("miss demand unexpectedly served")
+						}
+					}
 				}
-			}
-			b.StopTimer()
-			reportPool(b, p)
-		})
-	}
-	for _, us := range []int{1024, 2048, 4096} {
-		b.Run(fmt.Sprintf("scanmiss/unit%d", us), func(b *testing.B) {
-			p := benchOpen(b, us, 1<<24)
-			defer p.Close()
-			benchFragmentedPool(p)
-			n := 8 * p.blockUnits()
-			b.ResetTimer()
-			for i := 0; i < b.N; i++ {
-				if _, ok := p.poolTake(n); ok {
-					b.Fatal("miss demand unexpectedly served")
-				}
-			}
-			b.StopTimer()
-			reportPool(b, p)
-		})
+				b.StopTimer()
+				reportPool(b, p)
+			})
+		}
 	}
 	for _, us := range []int{1024, 2048} {
 		b.Run(fmt.Sprintf("walkmiss/unit%d", us), func(b *testing.B) {
@@ -284,6 +276,13 @@ func BenchmarkUnitPlacerMiss(b *testing.B) {
 			defer p.Close()
 			benchAlignMissPool(p)
 			n := 8 // units: 2 blocks at 1 KiB, 4 at 2 KiB — both rounded demands
+			// The arm's premise, asserted: the demand must pass the
+			// max-run guard (raw width covers it) or the loop would
+			// silently measure the guard instead of the walk.
+			p.poolNorm()
+			if n > p.poolMaxRun {
+				b.Fatalf("fixture no longer passes the max-run guard (n=%d maxRun=%d); arm would not measure the walk", n, p.poolMaxRun)
+			}
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
 				if _, ok := p.poolTake(n); ok {

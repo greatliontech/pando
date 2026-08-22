@@ -682,6 +682,63 @@ func TestPoolCoalescingStopsChase(t *testing.T) {
 	p.Abort()
 }
 
+// TestPoolCoalescingBelowNormCadence pins the small-backlog shape of
+// the same payoff: with FEWER adjacent singles than the amortized
+// normalization cadence, the judge's cadence-gated norm never runs
+// and the conservative max-run stays at 1 — only the take's
+// sortedness-triggered normalization can surface the assembled
+// contiguity. The take's certain-miss guard must therefore run AFTER
+// its norm: guarded before it, this demand would go to the frontier
+// with the whole adjacent backlog sitting listed.
+func TestPoolCoalescingBelowNormCadence(t *testing.T) {
+	v := newMemVFS()
+	p, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, vfs: v})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	root, buf := p.AllocRun(1)
+	buf[0] = 0x01
+	// The backlog is DERIVED from the cadence so a retune of the
+	// amortization knob cannot silently push it over and hollow this
+	// pin into a duplicate of the ≥cadence test above.
+	count := poolNormEvery / 4
+	const demand = 4
+	if count < demand {
+		t.Fatalf("fixture: cadence %d leaves a %d-single backlog that cannot hold the %d-page demand", poolNormEvery, count, demand)
+	}
+	var ids []node.PageID
+	for i := 0; i < count; i++ {
+		id, b := p.AllocRun(1)
+		b[0] = 0x01
+		ids = append(ids, id)
+	}
+	if err := p.Commit(root); err != nil {
+		t.Fatal(err)
+	}
+	p.Snapshot()
+	var evens, odds []node.PageID
+	for i, id := range ids {
+		if i%2 == 0 {
+			evens = append(evens, id)
+		} else {
+			odds = append(odds, id)
+		}
+	}
+	churn(t, p, evens...)
+	churn(t, p, odds...)
+	hw := p.highWater
+	id, b := p.AllocRun(demand)
+	b[0] = 0x01
+	if id >= hw {
+		t.Fatalf("%d-page demand went to the frontier at %d with %d adjacent pages listed", demand, id, len(ids))
+	}
+	if id < ids[0] || id > ids[len(ids)-1] {
+		t.Fatalf("served %d outside the freed range [%d,%d]", id, ids[0], ids[len(ids)-1])
+	}
+	p.Abort()
+}
+
 // TestPoolInvariantMetadata pins the two payoff invariants the
 // normalization tests cannot see: poolAdd grows the conservative
 // max-run at the append (a fresh run must be servable through the

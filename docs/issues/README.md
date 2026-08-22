@@ -43,6 +43,12 @@ be pulled in; a bare number names a chunk of the active plan
   has no enforcing fixture; needs a deterministic
   placement-starvation harness. *Lands: with the first such harness
   (checkable at triage).*
+- **[pool-find-collapse](pool-find-collapse.md)** — poolHas and
+  poolTake duplicate the norm preamble, the max-run guard, and the
+  servable-fit scan; collapse into one `poolFind(n, mutate)` with the
+  two normalization triggers as an explicit parameter. *Lands: when a
+  change set next modifies poolHas or poolTake's serve/judge logic
+  (checkable at triage).*
 - **[subblock-coalescing-starvation](subblock-coalescing-starvation.md)**
   — below-block units: a retired sub-block fragment is servable only
   when its block-mates coalesce, and staggered odd-size churn can

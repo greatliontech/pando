@@ -189,7 +189,8 @@ type Pager struct {
 	// region drain) demands it. poolLo is the consumed head
 	// (front-biased serving advances it); poolDirtyN drives the
 	// amortized chase-side normalization; poolMaxRun is the
-	// conservative-high longest run — poolHas' O(1) miss fast path.
+	// conservative-high longest run — the O(1) certain-miss guard
+	// BOTH the judge (poolHas) and the take (poolTake) run.
 	poolLo     int
 	poolSorted bool
 	poolDirtyN int
