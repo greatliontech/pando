@@ -9,7 +9,7 @@ structural walk must cover — REQ-maint-sweep and REQ-maint-scrub
 (reclamation spec), and REQ-strat-walk-complete (storage-strategies
 spec, "child pointers, sidecar chains, extent runs, delta chains,
 or any linkage a future strategy introduces"). Adding a linkage
-kind (e.g. leaf delta chains) requires touching every list;
+kind (e.g. a new chain or run kind) requires touching every list;
 missing one silently narrows that walk's contract.
 
 The collapse: one defined term — the linkage-kind enumeration —

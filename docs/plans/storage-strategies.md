@@ -36,7 +36,7 @@ when the user schedules a direction from the ledger.
       extrapolated to the 2K/1K projections — closing the geometry
       kill criterion's tax clause either way; write-amp per size
       rides along as an opposite-direction model check.
-- [ ] 5. Triage gate; the leaf-delta-consolidation model
-      (docs/issues/leaf-delta-consolidation.md): drain-model-style
+- [x] 5. Triage gate; the leaf-delta-consolidation model
+      (spike/idxleaf/deltamodel_test.go): drain-model-style
       per-update/read/consolidation arithmetic against the depth-8
-      baseline; disposition by its ledger kill criterion.
+      baseline; dispositioned by its kill criterion — RETIRED.

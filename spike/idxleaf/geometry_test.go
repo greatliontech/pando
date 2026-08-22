@@ -273,12 +273,28 @@ func TestGeometryModel(t *testing.T) {
 	}
 }
 
+// drainTerm is the drain model's absolute leaf-drain bytes per
+// entry: h·P·Fb/((1+d)·W) at the landed chain depth d=8, with
+// h = ceil(log_Fb(treeN/C)). The ONE home for the form — the
+// geometry projection consumes it as a ratio (where depth cancels)
+// and the delta model as an absolute cost, so the two cannot drift
+// on conventions.
+func drainTerm(C, Fb, W, P, treeN float64) float64 {
+	h := math.Ceil(math.Log(treeN/C) / math.Log(Fb))
+	return h * P * Fb / (9 * W)
+}
+
+// drainLeafTerm is drainTerm from a measured row's half-load state.
+func drainLeafTerm(r row, P, treeN float64) float64 {
+	return drainTerm(r.C, r.Fb, r.Wl, P, treeN)
+}
+
 // project computes the drain-model blended byte ratio of geometry r
 // (page size P) against the 4096 control, at tree size treeN, from
 // the half-loaded buffered page state (fanout Fb, window Wl; we=true
 // re-runs the optimistic single-separator window bracket). Chain
-// depth multiplies both windows equally and cancels; h is
-// ceil(log_Fb(leaves)) per geometry.
+// depth multiplies both windows equally and cancels in the ratio; h
+// is ceil(log_Fb(leaves)) per geometry.
 func project(r, base row, P, treeN float64, we bool) (blended, leafRatio, bufRatio float64) {
 	w := func(x row) float64 {
 		if we {
@@ -289,7 +305,7 @@ func project(r, base row, P, treeN float64, we bool) (blended, leafRatio, bufRat
 	h := func(x row) float64 {
 		return math.Ceil(math.Log(treeN/x.C) / math.Log(x.Fb))
 	}
-	leafRatio = (h(r) * P * r.Fb / w(r)) / (h(base) * 4096 * base.Fb / w(base))
+	leafRatio = drainTerm(r.C, r.Fb, w(r), P, treeN) / drainTerm(base.C, base.Fb, w(base), 4096, treeN)
 	bufRatio = (h(r) * P) / (h(base) * 4096)
 	blended = 0.58*leafRatio + 0.42*bufRatio
 	return blended, leafRatio, bufRatio

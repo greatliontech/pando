@@ -20,10 +20,6 @@ be pulled in; a bare number names a chunk of the active plan
   - **[index-leaf-encodings](index-leaf-encodings.md)** — trie and
     posting-run leaf layouts for space and scan locality (not
     COW-count). *Lands: user decision.*
-  - **[leaf-delta-consolidation](leaf-delta-consolidation.md)** —
-    durable leaf-attached delta runs with a consolidation-length
-    dial; competes with deep chains for the same budget. *Lands:
-    user decision.*
   - **[log-structured-index-tree](log-structured-index-tree.md)** —
     the LSM shape adopted per-tree for the keyspace class it wins;
     the largest lift, the decisive-number bar. *Lands: user

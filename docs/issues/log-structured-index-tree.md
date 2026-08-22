@@ -17,8 +17,8 @@ Spike shape: paper design against the strategy-seam contract
 then a run-format spike (corpus, oracles, density and merge-cost
 controls), then a bounded prototype measured on the index arm only.
 Kill criterion: projected index physical bytes must beat BOTH the
-depth-8 chain and the best surviving geometry/delta candidate (the
-depth-8 chain alone if both retire) by >= 30%, at an index-scan p50
+depth-8 chain and the surviving 2K geometry candidate (the
+leaf-delta amortizer retired at its model stage) by >= 30%, at an index-scan p50
 within 50% of the depth-8 chain arm's measured 131us (r2,
 JOINT.md), or the shape
 retires — a mini-LSM must pay for its complexity with a decisive

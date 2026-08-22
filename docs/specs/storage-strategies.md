@@ -35,8 +35,7 @@ chosen for it.
 **write-path amortizer** (term): a mechanism that batches a tree's
 scattered small writes into fewer page writes by buffering them
 durably inside the tree — today the buffered-branch message tier
-with its fence, drain, and sidecar-chain axes; candidates include
-durable leaf-attached delta runs.
+with its fence, drain, and sidecar-chain axes.
 
 **transform** (term): a per-tree function applied to stored bytes at
 write and inverted at read — compression, encryption — changing the
@@ -124,7 +123,7 @@ configuration that wrote them.
 **REQ-strat-amortizer-exclusive** (structural): A tree MUST carry at
 most one write-path amortizer. Two amortizers on one tree hold the
 same write in two orderings — a branch-buffered message and a
-leaf-attached delta drain in different orders than they arrived —
+second, leaf-attached drain in different orders than they arrived —
 and a read can return the older value while every commit and
 snapshot clause holds.
 
@@ -155,7 +154,7 @@ none is contract until adopted):
 | version suffix | fixed width 0..N (`SuffixWidth`) | — |
 | leaf encoding | interleaved, segregated (`LeafType`, `GroupTarget`) | trie leaf, posting-run leaf |
 | branch encoding | plain, segregated, buffered (`BranchType`) | — |
-| write amortizer | none; buffered messages with fence, drain policy, sidecar chain depth 0..255 | durable leaf deltas |
+| write amortizer | none; buffered messages with fence, drain policy, sidecar chain depth 0..255 | — |
 | geometry | database-global page size (file head) | per-tree size, sub-page slotting |
 | transform | none | compression, encryption (compose in that order) |
 
