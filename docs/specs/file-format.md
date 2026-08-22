@@ -28,7 +28,7 @@ portion, stored in an overflow run outside the node page.
 one extent — a head page followed by headerless follower pages.
 
 **inline threshold** (term): the per-tree byte count, written `T`, above
-which a key stores an extent; derived from the page size and the tree's
+which a key stores an extent; derived from the tree's node size and
 declared layouts.
 
 **segregated leaf** (term): the leaf layout that packs entry headers and
@@ -55,7 +55,9 @@ holds in its free gap, drained toward children when full.
 ## File head
 
 **REQ-format-file-head** (wire): A database file MUST open with two meta
-pages (ids 0 and 1), each holding one 80-byte slot at its start; a slot
+slots — slot A at byte offset 0, slot B at byte offset 4096, in
+DISTINCT 4 KiB blocks regardless of unit size — each an 80-byte
+record at its offset; a slot
 write targets the slot NOT holding the newest valid state — the two
 slots always hold the two most recent durable states, and recovery
 selects the valid slot with the higher `Seq` (on a seq tie, the fresh
@@ -65,10 +67,10 @@ Slot layout (little-endian):
 | offset | field | meaning |
 |---|---|---|
 | 0:8 | `Magic` | `pando\0db` |
-| 8:12 | `Version` u32 | format version |
-| 12:16 | `PageSize` u32 | fixed at creation |
+| 8:12 | `Version` u32 | format version — 2 under this contract (the unit-denominated format; version 1 was the page-denominated form) |
+| 12:16 | `UnitSize` u32 | allocation unit, fixed at creation (REQ-format-units) |
 | 16:24 | `Seq` u64 | commit sequence, monotone |
-| 24:32 | `HighWater` u64 | first unallocated page id |
+| 24:32 | `HighWater` u64 | first unallocated unit id |
 | 32:40 | `Root` u64 | registry-tree root page (0 = empty database) |
 | 40:48 | `RPLHead` u64 | oldest retired-page-log segment (0 = empty log) |
 | 48:56 | `RPLTail` u64 | newest retired-page-log segment (0 = empty log) |
@@ -91,13 +93,15 @@ Slot layout (little-endian):
 > The fallback protects against the in-flight write's crash window,
 > during which the fallback state is still the reclaim anchor and its
 > pages are untouched; bitrot of an already-durable newest slot is a
-> different posture — detected by digest, fallback best-effort. Slot B
-> sits at the file's page size — when slot
-> A is torn, it is discovered by an ascending power-of-two probe whose
-> first valid slot must claim a `PageSize` equal to its own offset
-> (offsets below the true page size are meta page 0's zero tail and
-> cannot validate; the offset check keeps foreign bytes at later offsets
-> from outranking a valid slot). One digest family — XXH3-64 — serves
+> different posture — detected by digest, fallback best-effort. The
+> fixed slot-B offset makes the two slots BLOCK-DISJOINT at every
+> unit size — a torn block-0 writeback can never reach slot B, and
+> the old ascending probe collapses to one fixed read. The meta
+> region is the file's first 8 KiB (unit ids below 8192/UnitSize
+> are never allocated), so no data byte shares a block with either
+> slot, and every unit size places its slots identically to the
+> prior 4 KiB layout. One digest
+> family — XXH3-64 — serves
 > the slots and the page digests.
 
 > `Root` names the registry tree — the tree of trees: one entry per
@@ -118,26 +122,98 @@ the tree's name and its value the 16-byte record (little-endian):
 | 12 | `BranchType` u8 | branch layout's page type byte |
 | 13 | `Policy` u8 | flush-policy bits, below |
 | 14 | `SpillDepth` u8 | sidecar chain bound: 0 = no sidecar, k = full in-page runs spill into a chain of at most k sidecar pages before a drain is forced |
-| 15 | reserved | zero |
+| 15 | `NodeSizeExp` u8 | node-size exponent: the tree's node size is UnitSize × 2^NodeSizeExp (see §"Allocation units and node geometry") |
 
 `Policy` bits (zero is the default behavior): bit 0 — buffered pages
 carry the fence band; bit 2 — drains deliver only the fullest
 child band (with a sidecar chain linked the forced drain is always
 full). Bit 1 and bits 3-7 are reserved-zero (bit 1 once carried the
 single-sidecar toggle; the `SpillDepth` byte is its sole successor —
-one field, no agreement to maintain). A reader rejects unknown bits
-(the reserved byte included), rejects a non-zero `Policy` on a
-non-buffered `BranchType`, and rejects a non-zero `SpillDepth` on a
-non-buffered `BranchType`.
+one field, no agreement to maintain). A reader rejects unknown bits,
+rejects a non-zero `Policy` on a non-buffered `BranchType`, and
+rejects a non-zero `SpillDepth` on a non-buffered `BranchType`;
+`NodeSizeExp` validity is the node-geometry requirement's
+(§"Allocation units and node geometry").
 
 The registry tree itself is fixed: interleaved leaves, plain branches,
-no version suffix, group target 16.
+no version suffix, group target 16, 4 KiB nodes.
+
+## Allocation units and node geometry
+
+Storage is accounted in one fixed quantum — the allocation unit —
+and structured in per-tree node sizes above it. The unit is the
+denomination of every reference and every reclamation interval; a
+node is a contiguous run of units whose length the owning tree's
+registry record declares. One unit everywhere keeps the whole
+durability plane — allocation, the retired-page log, the free
+pool's interval coalescing, defragmentation — single-unit interval
+algebra: a vacated node returns to the pool as an ordinary
+interval, adjacent frees coalesce into larger servable runs, and no
+size-class structure exists to corrupt.
+
+**REQ-format-units** (wire): Storage MUST be allocated, addressed,
+and retired in fixed-size units — a power of two between 1 KiB and
+4 KiB chosen at database creation and immutable for the database's
+lifetime — with every durable reference (registry root, child and
+sidecar pointers, overflow heads, high-water mark, retired-run
+entries) a unit id resolving as byte offset = id × UnitSize.
+
+**REQ-format-block-cohort** (invariant): Every write the engine
+issues MUST cover only whole 4 KiB-aligned blocks composed entirely
+of bytes the issuing batch owns — a written block never contains
+committed bytes. Equivalently: free space — pooled intervals and
+the allocation frontier alike — is servable to a batch
+only in whole blocks (a freed sub-block interval becomes servable
+when its block wholly frees — the pool's interval coalescing is
+what promotes it; the frontier advances, and REQ-maint-release
+lowers it, in whole blocks), while one batch may pack several of
+its own
+sub-block nodes into one block it writes once, composed. The ONE
+exemption is the meta-slot write: it alone overwrites committed
+bytes, and its torn-write safety is REQ-format-file-head's
+dual-slot rule, which places the slots in distinct blocks. At
+`UnitSize` = 4 KiB the rule is vacuous for data — today's
+behavior. The 4 KiB block is the assumed device/filesystem
+atomicity granule of the primary platform; a platform with a
+larger granule raises the constant, a creation-time property like
+the unit.
+
+> This preserves the engine's device-level copy-on-write exactly: a
+> torn or lost block can only damage the in-flight batch's own
+> data, which the meta barrier keeps unreachable — never a
+> committed neighbor, because committed bytes are never inside any
+> written range. Without it, a sub-block write is a read-modify-
+> write of its surrounding device block and power loss could damage
+> committed co-resident units. Node runs LARGER than a block span
+> whole blocks the batch owns and need no further alignment (the
+> mapping is one contiguous VMA), as today's larger page sizes
+> already do. Runs written through an mprotect map-write window
+> (the fresh-region bulk path) additionally start and end on
+> OS-page boundaries — on the primary platform the same 4 KiB
+> granule, one shared alignment predicate in the allocator.
+
+**REQ-format-node-geometry** (wire): A tree's node size MUST be
+`UnitSize × 2^NodeSizeExp` for the exponent its registry record
+carries (byte 15), at most 64 KiB — the u16 in-node offset domain,
+with the emptied-page caveat REQ-format-page-header records at the
+largest checksumless geometry — and a reader rejects an exponent
+exceeding it; every
+node-page requirement of this specification — the page header, the
+digest, restart tables, suffix bounds, message-buffer windows, and
+sidecar pages — applies over the node's whole unit run, each node a
+self-contained frame. A tree's sidecar pages are NODE pages of that
+tree — node-run-sized, their content end the node's, despite the
+established "sidecar overflow page" naming — while overflow VALUE
+and KEY extent runs are unit-granular for every tree (content
+rounds up to units, not to node sizes).
+
+> The exponent encoding makes a non-power-of-two node size
+> unrepresentable rather than validated, and per-tree geometry is
+> single-sourced in the registry record: a reader resolves every
+> pointer of a tree at one declared node size — never
+> part-one-size, part-another.
 
 ## Page frame
-
-**REQ-format-page-size** (wire): Pages MUST be fixed-size, a power of two
-between 4 KiB and 64 KiB chosen at database creation and immutable for the
-database's lifetime.
 
 **REQ-format-page-type** (wire): The first byte of every node and overflow
 head page MUST identify the page's type and layout variant, and a reader
@@ -391,7 +467,7 @@ bytes of the entry's heap span (excluded from resident-length arithmetic
 by the marked adjacent offsets).
 
 **REQ-format-inline-threshold** (wire): The inline threshold MUST be
-derived from the page size and the tree's declared leaf and branch
+derived from the tree's node size and declared leaf and branch
 layouts such that every page type can always hold two entries of
 worst-case overflow form.
 

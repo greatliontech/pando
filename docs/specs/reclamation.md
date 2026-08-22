@@ -1,4 +1,4 @@
-# Snapshots and page reclamation
+# Snapshots and storage reclamation
 
 This spec pins the reclamation contract: when the engine may reuse pages
 that older committed states referenced, the durable retired-page log
@@ -103,7 +103,13 @@ inconsistent state.
 
 **REQ-reclaim-log** (wire): A commit that retires pages MUST record
 them in the RPL before its meta slot is composed, as runs under its own
-seq. A segment page (type `0x08`, little-endian):
+seq — runs of consecutive allocation UNITS (file-format.md
+§"Allocation units and node geometry"): a retired node retires its
+whole unit run as one entry, and every count and id in this spec's
+accounting is unit-denominated. A segment occupies one 4 KiB run of
+units regardless of the database's unit size — segment capacity is
+a durability-plane constant, not a per-tree property. A segment
+page (type `0x08`, little-endian):
 
 | offset | field | meaning |
 |---|---|---|
@@ -139,7 +145,11 @@ consulted. Sealed segments are immutable; the open tail is extended by
 copy-on-write replacement — the commit builds a new tail holding the
 old tail's unconsumed entries plus its own, retires the old tail page
 within the new tail's entries, and publishes the new tail id — or, when
-the old tail is full, seals it in place and links a fresh tail to it.
+the old tail is full, seals it WITHOUT writing it — a full segment
+is self-describing by its `Count`, and the fresh tail's `Prev` does
+the linking, so sealing issues no write into committed bytes
+(REQ-format-block-cohort's exemption stays unique to the meta
+slot) — and links a fresh tail to it.
 
 > Tail replacement over in-place append: a torn tail write can then
 > damage only the segment the failed commit introduced, never the chain
@@ -167,7 +177,9 @@ candidate: listed at or after the consuming commit's cursor
 position, unsuppressed, count at least the demand, the demand
 placeable in some servable SUBRANGE of the candidate under the
 allocation bars binding THIS allocation — a bar interior to a run
-splits it into servable subranges; validity requires only that
+splits it into servable subranges, and the block-cohort serving
+rule (file-format.md §"Allocation units and node geometry") is one
+such bar; validity requires only that
 some subrange fits the demand
 — judged by the same rule that will place the pages, so a
 placement exempt from a circuit's bar (REQ-maint-defrag's
@@ -378,8 +390,13 @@ into reclamation exactly the allocated pages that are unreachable
 from every acquirable state — not reachable from the current
 committed roots, the anchor state's roots, or any pinned snapshot's
 roots; not an RPL chain page; not listed in the RPL at or after the
-cursor (REQ-reclaim-conservation's marker-aware sense); not a meta
-page — and no others. The surfaced quarantine
+cursor (REQ-reclaim-conservation's marker-aware sense); not in the
+meta region — and no others. Reachability marking covers EVERY unit of
+every reached run — a node marks its whole unit run, an extent run
+and an RPL segment likewise — and the leak complement is taken over
+units: a head-only marking would classify a live run's tail units
+as leaked and reclaim them under committed data. The surfaced
+quarantine
 count resets when a sweep completes — and never a page reachable
 from any state a reader could still acquire.
 
@@ -392,11 +409,14 @@ from any state a reader could still acquire.
 
 **REQ-maint-scrub** (behavior): A scrub MUST re-verify the stored
 digest of every page and extent run reachable from the state it
-pins — verification caches notwithstanding — mutate nothing, and
+pins — whole runs, per the reach-marking granularity above —
+verification caches notwithstanding — mutate nothing, and
 surface every mismatch without halting the engine.
 
 **REQ-maint-compact** (behavior): A compaction step MUST relocate
-live content off the file's tail — bounded by a caller budget, save
+live content off the file's tail — bounded by a caller budget
+denominated in UNITS (byte-proportional work; walk counts that
+count nodes say so where they appear), save
 that the budget alone never keeps a step from relocating an item
 larger than the whole budget: AT MOST ONE such item per step is
 admitted whole, exactly where the strict budget would otherwise

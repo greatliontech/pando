@@ -21,7 +21,7 @@ bindings {
 
 bindings {
   requirement_id: "REQ-strat-walk-complete"
-  content_hash: "933b6b851ab595fe6f8115fd650a421d69cbc1497d6c28c2529067324dcf69f1"
+  content_hash: "ad24618f46be71c6189b567f0bc4bcc54a7dd410d6e2a01bcdd965edd53bf5c6"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/tree.TestDropConservationSidecar"
   role: BINDING_ROLE_TESTS
@@ -30,7 +30,7 @@ bindings {
 
 bindings {
   requirement_id: "REQ-strat-walk-complete"
-  content_hash: "933b6b851ab595fe6f8115fd650a421d69cbc1497d6c28c2529067324dcf69f1"
+  content_hash: "ad24618f46be71c6189b567f0bc4bcc54a7dd410d6e2a01bcdd965edd53bf5c6"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/tree.TestRangeDeleteChainConservation"
   role: BINDING_ROLE_TESTS
@@ -39,7 +39,7 @@ bindings {
 
 bindings {
   requirement_id: "REQ-strat-walk-complete"
-  content_hash: "933b6b851ab595fe6f8115fd650a421d69cbc1497d6c28c2529067324dcf69f1"
+  content_hash: "ad24618f46be71c6189b567f0bc4bcc54a7dd410d6e2a01bcdd965edd53bf5c6"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/tree.TestDrainRetiresWholeChain"
   role: BINDING_ROLE_TESTS
@@ -48,7 +48,7 @@ bindings {
 
 bindings {
   requirement_id: "REQ-strat-walk-complete"
-  content_hash: "933b6b851ab595fe6f8115fd650a421d69cbc1497d6c28c2529067324dcf69f1"
+  content_hash: "ad24618f46be71c6189b567f0bc4bcc54a7dd410d6e2a01bcdd965edd53bf5c6"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/tree.TestRelocateContent"
   role: BINDING_ROLE_TESTS
@@ -57,7 +57,7 @@ bindings {
 
 bindings {
   requirement_id: "REQ-strat-walk-complete"
-  content_hash: "933b6b851ab595fe6f8115fd650a421d69cbc1497d6c28c2529067324dcf69f1"
+  content_hash: "ad24618f46be71c6189b567f0bc4bcc54a7dd410d6e2a01bcdd965edd53bf5c6"
   backend: "go"
   symbol: "github.com/greatliontech/pando.TestSweepHealthyFindsNothing"
   role: BINDING_ROLE_TESTS
@@ -66,7 +66,7 @@ bindings {
 
 bindings {
   requirement_id: "REQ-strat-walk-complete"
-  content_hash: "933b6b851ab595fe6f8115fd650a421d69cbc1497d6c28c2529067324dcf69f1"
+  content_hash: "ad24618f46be71c6189b567f0bc4bcc54a7dd410d6e2a01bcdd965edd53bf5c6"
   backend: "go"
   symbol: "github.com/greatliontech/pando.TestScrubCleanAndCorrupt"
   role: BINDING_ROLE_TESTS

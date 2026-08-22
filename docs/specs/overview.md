@@ -2,7 +2,8 @@
 
 pando is a single-process, embedded, ordered key-value storage engine for
 Go: copy-on-write B+trees — with buffered, B-epsilon-style interior nodes
-as a per-tree option — over memory-mapped fixed-size pages,
+as a per-tree option — over a memory-mapped file allocated in fixed
+units with per-tree node sizes,
 prefix-compressed leaves with restart groups, snapshot reads that borrow
 directly from the map, and shadow-paging durability with no log.
 
@@ -27,9 +28,17 @@ tracked work that is not requirement-shaped lives under `docs/issues/`.
 
 ## Terminology
 
-**page** (term): the fixed-size unit of storage, allocation, and
-copy-on-write; every durable byte of a database belongs to exactly one
-page.
+**unit** (term): the fixed-size quantum of storage, allocation, and
+reclamation accounting; every durable byte of a database belongs to
+exactly one unit, and every durable reference is a unit id.
+
+**page** (term): a contiguous run of units written and retired as
+one thing — the grain of structure and copy-on-write. A tree's node
+pages are node-size runs (a per-tree declaration over the unit);
+the engine's own structures declare their runs where they are
+specced — meta slots in a fixed head region, retired-log segments
+at a fixed size, overflow runs unit-granular — so every "page" in
+these specs reads as the run its owning contract sizes.
 
 **tree** (term): one named, ordered keyspace within a database — a B+tree
 of pages hanging from a per-tree root, published and versioned as part of

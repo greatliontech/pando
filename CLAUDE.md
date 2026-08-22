@@ -125,6 +125,13 @@ are scheduled from the issues ledger by user decision.
 - Per-tree configuration is load-bearing, not a nicety: buffering
   measured net-negative for burst-local workloads, so epsilon=1 must
   stay free (the descend-identity invariant in the file-format spec).
+- **Mechanism designs run the enumeration discipline** (user
+  directive): a mechanism choice (allocator, addressing, amortizer,
+  walk shape) names its candidate designs — the general forms
+  included — and scores them on correctness, robustness,
+  efficiency, and quality ONLY. Effort, rewrite scale, and
+  "smallest change" are never metrics and never tiebreakers; they
+  re-enter only as chunk decomposition after the design is chosen.
 - **First-principles discipline** (user directive): pando is
   maximally optimal from first principles
   PER DECLARED TREE SHAPE; consumers declare shapes and comply —

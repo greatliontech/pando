@@ -1,0 +1,6 @@
+# proto-file: proto/stipulator/v1/records.proto
+# proto-message: stipulator.v1.Gap
+
+requirement_id: "REQ-format-node-geometry"
+reason: "design-stage: unit-denominated allocation and per-tree node geometry specced ahead of code; binds when the first enforcing witness lands"
+lands { covered: "REQ-format-node-geometry" }

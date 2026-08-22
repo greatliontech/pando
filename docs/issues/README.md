@@ -11,12 +11,12 @@ be pulled in; a bare number names a chunk of the active plan
   decision is DECIDED, pando is protodb's sole engine; every
   direction runs the spike-first method with pre-stated kill
   criteria):
-  - **[per-tree-page-geometry](per-tree-page-geometry.md)** — small/
-    variable pages against COW granularity itself; KILL CRITERION
-    CLEARED at 2K (byte clause by the spike; tax clause bounded to
-    [0.87, 1.24]x by the controlled page-size legs); 1K fails to
-    clear by projection — adoption measurement decides it;
-    remaining: the mechanism choice. *Lands: user decision.*
+  - **[per-tree-page-geometry](per-tree-page-geometry.md)** —
+    per-tree node geometry against COW granularity; KILL CRITERION
+    CLEARED at 2K, mechanism DECIDED (unit-denominated allocation,
+    specced; buddy retired by subsumption); remaining: the
+    implementation chunks and the adoption measurement. *Lands: 9
+    (the adoption measurement).*
   - **[index-leaf-encodings](index-leaf-encodings.md)** — trie and
     posting-run leaf layouts for space and scan locality (not
     COW-count). *Lands: user decision.*

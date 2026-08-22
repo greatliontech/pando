@@ -1,0 +1,6 @@
+# proto-file: proto/stipulator/v1/records.proto
+# proto-message: stipulator.v1.Gap
+
+requirement_id: "REQ-format-block-cohort"
+reason: "design-stage: the block-cohort write rule specced ahead of code; binds when the first enforcing witness lands"
+lands { covered: "REQ-format-block-cohort" }

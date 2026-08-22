@@ -3,7 +3,7 @@
 
 bindings {
   requirement_id: "REQ-format-registry-record"
-  content_hash: "e8df6afc6ba2f7c2036d6309d3dee3561999d2a8f868831b432c4a09f2b7cf61"
+  content_hash: "d1839db8a5227f1fd71f482384614c69ba400b1e3f62a2674ff8b9bee34e66dd"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/tree.TestRegRecordRoundTrip"
   role: BINDING_ROLE_TESTS
@@ -12,7 +12,7 @@ bindings {
 
 bindings {
   requirement_id: "REQ-format-registry-record"
-  content_hash: "e8df6afc6ba2f7c2036d6309d3dee3561999d2a8f868831b432c4a09f2b7cf61"
+  content_hash: "d1839db8a5227f1fd71f482384614c69ba400b1e3f62a2674ff8b9bee34e66dd"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/tree.TestRegRecordRejectsUnknownBits"
   role: BINDING_ROLE_TESTS
@@ -21,7 +21,7 @@ bindings {
 
 bindings {
   requirement_id: "REQ-format-registry-record"
-  content_hash: "e8df6afc6ba2f7c2036d6309d3dee3561999d2a8f868831b432c4a09f2b7cf61"
+  content_hash: "d1839db8a5227f1fd71f482384614c69ba400b1e3f62a2674ff8b9bee34e66dd"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/tree.EncodeRegRecord"
   role: BINDING_ROLE_IMPLEMENTS

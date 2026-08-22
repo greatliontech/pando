@@ -22,8 +22,8 @@ with declared shapes; shapes never absorb regressions.
 how a tree's content is laid out and written — its structure, leaf
 and branch encodings, write-path amortizer, geometry, and
 transforms — bound at tree creation and persisted in the tree's
-registry record, except database-immutable file-head state (page
-size, digest enablement).
+registry record, except database-immutable file-head state (the
+allocation unit, digest enablement).
 
 **shape** (term): a named workload contract a consumer declares for
 a tree — the statistical write/read pattern (key entropy, entry
@@ -96,7 +96,10 @@ clause, the entailment is marked:
 strategy links — through child pointers, sidecar chains, extent
 runs, delta chains, or any linkage a future strategy introduces —
 MUST be enumerable by each structural walk: liveness reach (the
-sweep), scrub, tree drop, range delete, and relocation. A linked
+sweep), scrub, tree drop, range delete, and relocation — and
+enumerated as its WHOLE unit run, never a head id alone (a
+head-only enumeration classifies a live run's tail as leaked). A
+linked
 page a walk cannot enumerate fails that walk's own contract: the
 sweep reclaims it while referenced, scrub leaves it unverified,
 drop and range delete leak it, relocation strands a stale pointer
@@ -109,12 +112,13 @@ honored from the record alone at open; no such axis may live only
 in memory. A tree's pages are readable only under the exact
 configuration that wrote them.
 
-> Database-immutable configuration — the page size and digest
+> Database-immutable configuration — the allocation unit and digest
 > enablement of REQ-format-file-head and REQ-format-page-digest —
-> is file-head state, not per-tree state; a geometry strategy that
-> makes such an axis vary per tree moves it under this requirement
-> at adoption. The record (REQ-format-registry-record) has one
-> reserved byte and six reserved `Policy` bits of headroom; a
+> is file-head state, not per-tree state; the per-tree node size is
+> exactly an axis this requirement governs (the registry record's
+> NodeSizeExp, file-format.md §"Allocation units and node
+> geometry"). The record (REQ-format-registry-record) has six
+> reserved `Policy` bits of headroom; a
 > strategy whose configuration exceeds it forces a record-format
 > widening — a wire-tier decision belonging to that strategy's
 > adoption spec, gated like any format change
@@ -155,7 +159,7 @@ none is contract until adopted):
 | leaf encoding | interleaved, segregated (`LeafType`, `GroupTarget`) | trie leaf, posting-run leaf |
 | branch encoding | plain, segregated, buffered (`BranchType`) | — |
 | write amortizer | none; buffered messages with fence, drain policy, sidecar chain depth 0..255 | — |
-| geometry | database-global page size (file head) | per-tree size, sub-page slotting |
+| geometry | per-tree node size over unit-denominated allocation (file-format.md §"Allocation units and node geometry") | — |
 | transform | none | compression, encryption (compose in that order) |
 
 Composition rules: axes compose freely except as the requirements
@@ -199,7 +203,7 @@ analyzed below alongside the shapes.
 
 ## Per-shape floor analyses
 
-Parameters: `P` page size; `s` mean entry bytes (key + value +
+Parameters: `P` the tree's node size; `s` mean entry bytes (key + value +
 per-entry overhead); `C ≈ fill·P/s` entries per leaf (the symbol
 definitions here are this spec's cost vocabulary); `F` branch
 fanout; `h` tree height; `W` buffer-window message capacity; `d`
