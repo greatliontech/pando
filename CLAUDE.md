@@ -96,7 +96,11 @@ are scheduled from the issues ledger by user decision.
   remote's key rides repo-local `git config core.sshCommand "ssh -i
   ~/.ssh/id"` — per-clone config, re-set it on a fresh clone.
 - **pew** (benchmark provenance, `../pew`) is not installed yet;
-  **gomutant** is available.
+  **gomutant** is available. Long campaigns run at night; daytime
+  verification uses `gomutant ephemeral` and `--symbol`-targeted
+  runs. Long-running commands REDIRECT their output to a file (never
+  `| tail` — it buffers the log until exit, so nobody has eyes on
+  progress); read the file while the command runs.
 - **DST tier** (live): `scripts/test-dst.sh` runs the real engine in
   godst simulation bubbles (fork toolchain at
   `~/repos/github.com/thegrumpylion/go`, `dst` build tag, cgo off) —
