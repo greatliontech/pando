@@ -825,6 +825,16 @@ func TestServableSubrangeAcrossBar(t *testing.T) {
 	if pooled != 14 {
 		t.Fatalf("pool holds %d pages after the take, want 14 (18 - 4, nothing lost)", pooled)
 	}
+	// An INTERIOR bar splits one run into two fitting subranges:
+	// first-fit takes the first in address order and stops there —
+	// walking on would let a later fit overwrite it.
+	p.SetCircuitExclusions([]Window{{Lo: base + 6, Hi: base + 10}})
+	p.poolReset()
+	p.poolAdd(base, 18)
+	p.poolNorm()
+	if id, ok := p.poolTake(4); !ok || id != base {
+		t.Fatalf("first-fit across an interior bar = (%d, %v), want the first subrange at %d", id, ok, base)
+	}
 	p.SetCircuitExclusions(nil)
 	p.Abort()
 }
@@ -934,6 +944,41 @@ func TestBestFitPicksSmallestSubrange(t *testing.T) {
 	id, ok := p.poolTake(10)
 	if !ok || id != base+40 {
 		t.Fatalf("best-fit take = (%d, %v), want the perfect 10-page subrange at %d (breaking the 15 at %d violates the preservation)", id, ok, base+40, base+85)
+	}
+	// The mid-run take is a three-way split: the head stays in place,
+	// the tail re-pools at its TRUE address (just past the served
+	// range), nothing else moves.
+	p.poolNorm()
+	got := map[node.PageID]int{}
+	for _, r := range p.poolRuns() {
+		if r.n > 0 {
+			got[r.first] = r.n
+		}
+	}
+	want := map[node.PageID]int{base: 40, base + 50: 30, base + 85: 15}
+	if len(got) != len(want) {
+		t.Fatalf("pool after the split take: %v, want %v", got, want)
+	}
+	for first, n := range want {
+		if got[first] != n {
+			t.Fatalf("pool after the split take: %v, want %v", got, want)
+		}
+	}
+	// Across runs: the smallest fit lives in a LATER run, and the
+	// first run's fit must not win by order.
+	p.poolReset()
+	p.poolAdd(base, 30)
+	p.poolAdd(base+85, 10)
+	if id, ok := p.poolTake(10); !ok || id != base+85 {
+		t.Fatalf("cross-run best-fit take = (%d, %v), want the exact 10 at %d", id, ok, base+85)
+	}
+	// Tie: two equal smallest fits — the earlier in address order
+	// wins (strictly smaller replaces, equal never does).
+	p.poolReset()
+	p.poolAdd(base, 10)
+	p.poolAdd(base+85, 10)
+	if id, ok := p.poolTake(10); !ok || id != base {
+		t.Fatalf("tie-break best-fit take = (%d, %v), want the lower-address 10 at %d", id, ok, base)
 	}
 	p.ClearMaintBound()
 	p.SetCircuitExclusions(nil)

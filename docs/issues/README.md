@@ -56,6 +56,18 @@ be pulled in; a bare number names a chunk of the active plan
   accumulate linearly, the file grows with conservation intact
   (measured at UnitSize 2048). Input to the node-geometry design.
   *Lands: 8.*
+- **[flushed-tail-allocseq-reading](flushed-tail-allocseq-reading.md)**
+  — REQ-reclaim-alloc-tracking's rollback parenthetical supports two
+  readings for a batch's flushed block tail (true same-batch seq —
+  the implemented, precise shape — vs the conservative 0); both
+  sound, the choice decides interval-reusability under lagging pins.
+  *Lands: user decision.*
+- **[reused-units-single-counter](reused-units-single-counter.md)** —
+  `reusedUnits` is incremented on two disjoint paths (shard
+  `allocSpan`, serial `register`) with the which-path rule only in
+  comments; collapse to one counting point where the reuse verdict
+  is known. *Lands: when a change set next modifies the pager's
+  reuse accounting (checkable at triage).*
 - **[unit-naming-tree-seam](unit-naming-tree-seam.md)** — the unit
   re-denomination stopped at the tree seam: `tree.PageCounters`/
   `PageKindCounts` (root alias `UnitKinds`), `node.PageID`,

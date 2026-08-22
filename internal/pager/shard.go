@@ -287,15 +287,12 @@ func (p *Pager) Fold(s *Shard) {
 			pid := a.first + node.PageID(j)
 			p.pageVerified.clear(pid)
 			p.runVerified.clear(pid)
-			if p.trackAllocs {
-				// Shard allocations belong to the same publishing
-				// batch (REQ-reclaim-alloc-tracking). allocUnits also
-				// records whole acquisitions under allocMu; this fold
-				// write is the same value on the leader — idempotent,
-				// never divergent.
-				p.allocSeqs[pid] = p.meta.Seq + 1
-			}
 		}
+		// Shard allocations belong to the same publishing batch; this
+		// fold is the ONLY recorder for a shard run's units — a run a
+		// rollback discarded never folds, so its retired units carry
+		// no record (REQ-reclaim-alloc-tracking's rollback clause).
+		p.recordAlloc(a.first, a.n)
 		p.batchAllocs = append(p.batchAllocs, a)
 	}
 	// Folded pages are batch pages of the parent now; nothing in the

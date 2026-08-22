@@ -224,8 +224,11 @@ type Pager struct {
 	// trackAllocs gates recording, re-evaluated per batch at compose
 	// (evalAllocTracking) from a reclaimGate pass under snapsMu. The
 	// map is in-memory only: unknown pages retire with alloc 0, the
-	// conservative interval. Written from the committer (serial
-	// register, shard Fold); read at composeRPL.
+	// conservative interval. One writer per unit, at the point its
+	// fate is decided: the committer (serial register, shard Fold)
+	// for a run's units, flushBump for a retiring block tail — from
+	// the committer or a shard worker's acquisition under allocMu;
+	// read at composeRPL after every worker has joined.
 	allocSeqs   map[node.PageID]uint64
 	trackAllocs bool
 	// laggingReleased latches the tracking flag's false-going
@@ -368,13 +371,22 @@ func Open(path string, opt Options) (*Pager, error) {
 		opt.MaxSize = defaultMaxSize
 	}
 	v := opt.vfs
+	owned := false // an injected vfs stays the caller's to close
 	if v == nil {
 		osv, err := openOSVFS(path)
 		if err != nil {
 			return nil, err
 		}
-		v = osv
+		v, owned = osv, true
 	}
+	// A failed Open returns no object, so it must release the handle
+	// it opened itself — the caller has nothing to close.
+	opened := false
+	defer func() {
+		if owned && !opened {
+			v.Close()
+		}
+	}()
 	size, err := v.Size()
 	if err != nil {
 		return nil, err
@@ -424,6 +436,7 @@ func Open(path string, opt Options) (*Pager, error) {
 	// The retired-page log loads through the mapping, so only now.
 	p.loadRPL()
 	p.listedUnits.Store(p.sumListed())
+	opened = true
 	return p, nil
 }
 
@@ -675,12 +688,6 @@ func (p *Pager) allocUnits(n int) (node.PageID, bool) {
 	p.flushBump()
 	whole := p.roundUpBlocks(n)
 	id, reused := p.place(whole)
-	if p.trackAllocs {
-		seq := p.meta.Seq + 1
-		for i := 0; i < whole; i++ {
-			p.allocSeqs[id+node.PageID(i)] = seq
-		}
-	}
 	if rem := whole - n; rem > 0 {
 		p.bumpFirst, p.bumpLeft, p.bumpReused = id+node.PageID(n), rem, reused
 	}
@@ -691,11 +698,34 @@ func (p *Pager) allocUnits(n int) (node.PageID, bool) {
 // space, unused by any run. Batch-scoped like any retire — the units
 // re-list at commit and roll back with the batch.
 func (p *Pager) flushBump() {
+	// The flushed units' fate is decided here: retiring, allocated at
+	// this batch's publish seq (tails never outlive their batch).
+	p.recordAlloc(p.bumpFirst, p.bumpLeft)
 	for i := 0; i < p.bumpLeft; i++ {
-		p.retired = append(p.retired, p.bumpFirst+node.PageID(i))
-		p.flushedTail = append(p.flushedTail, p.bumpFirst+node.PageID(i))
+		id := p.bumpFirst + node.PageID(i)
+		p.retired = append(p.retired, id)
+		p.flushedTail = append(p.flushedTail, id)
 	}
 	p.bumpLeft = 0
+}
+
+// recordAlloc records n units' allocation at the batch's publish seq
+// for the interval rule (REQ-reclaim-alloc-tracking); reuse is
+// rebirth, so a reused unit's interval starts here too. One writer
+// per unit, at the single point its fate is decided: a run's units
+// where the run registers (serial register, shard Fold), a retiring
+// block tail at its flush. Units a rollback discards before
+// publication carry no record — a rollback or abort deletes any the
+// batch wrote — and list with AllocSeq 0, the spec's conservative
+// unknown for allocations no state ever referenced.
+func (p *Pager) recordAlloc(first node.PageID, n int) {
+	if !p.trackAllocs {
+		return
+	}
+	seq := p.meta.Seq + 1
+	for i := 0; i < n; i++ {
+		p.allocSeqs[first+node.PageID(i)] = seq
+	}
 }
 
 // reclaimServe drives reuse for an n-page demand: the unbounded FIFO
@@ -787,15 +817,7 @@ func (p *Pager) register(id node.PageID, n int, reused bool, buf []byte) []byte 
 	if reused {
 		p.reusedUnits += uint64(n)
 	}
-	if p.trackAllocs {
-		// The batch publishes at meta.Seq+1; reuse is rebirth, so the
-		// recorded interval starts here either way
-		// (REQ-reclaim-alloc-tracking).
-		seq := p.meta.Seq + 1
-		for i := 0; i < n; i++ {
-			p.allocSeqs[id+node.PageID(i)] = seq
-		}
-	}
+	p.recordAlloc(id, n)
 	p.runs[id] = buf
 	p.batchAllocs = append(p.batchAllocs, batchAlloc{first: id, n: n, window: window, open: window})
 	return buf
@@ -974,6 +996,11 @@ func (p *Pager) RollbackTo(sp Savepoint) {
 			delete(p.dirty, id)
 			delete(p.exempt, id)
 			delete(p.sinceReused, id)
+			// Discarded allocations lose their alloc record: they list
+			// with AllocSeq 0 if a shard retires them, and the map
+			// stays O(live recorded pages), never accreting rolled-back
+			// work (REQ-reclaim-alloc-tracking).
+			delete(p.allocSeqs, id)
 			if a.window {
 				delete(p.winPages, id)
 			}
@@ -1020,6 +1047,11 @@ func (p *Pager) RollbackTo(sp Savepoint) {
 	p.highWater = sp.hw
 	p.frozen = sp.frozen
 	p.bumpFirst, p.bumpLeft, p.bumpReused = sp.bumpFirst, sp.bumpLeft, sp.bumpReused
+	// Un-flushed tail units return to the open tail, whose fate is
+	// undecided again — their flush-time records go with them.
+	for _, id := range p.flushedTail[sp.flushedLen:] {
+		delete(p.allocSeqs, id)
+	}
 	p.flushedTail = p.flushedTail[:sp.flushedLen]
 }
 
@@ -1771,6 +1803,18 @@ func (p *Pager) Abort() {
 	p.closeWindows(0, false)
 	p.highWater = node.PageID(p.meta.HighWater)
 	p.poolReset()
+	// The aborted batch's alloc records go with it: nothing it
+	// allocated publishes, so nothing it recorded may outlive it
+	// (REQ-reclaim-alloc-tracking) — un-pulled listed entries keep
+	// the alloc seqs of their own prior lives.
+	for _, a := range p.batchAllocs {
+		for i := 0; i < a.n; i++ {
+			delete(p.allocSeqs, a.first+node.PageID(i))
+		}
+	}
+	for _, id := range p.flushedTail {
+		delete(p.allocSeqs, id)
+	}
 	p.bumpLeft = 0
 	p.flushedTail = p.flushedTail[:0]
 	p.blocked = nil

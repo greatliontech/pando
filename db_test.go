@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/greatliontech/pando/internal/file"
 	"github.com/greatliontech/pando/internal/node"
 	"github.com/greatliontech/pando/internal/pager"
 	"github.com/greatliontech/pando/internal/tree"
@@ -2706,4 +2707,29 @@ func TestOpenUnitSizeGate(t *testing.T) {
 		t.Fatal(err)
 	}
 	db.Close()
+}
+
+// TestOpenPropagatesPagerError pins the error path out of Open: a
+// file the pager refuses (garbage where the meta slots must be)
+// surfaces as an error, never a half-built database.
+func TestOpenPropagatesPagerError(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "garbage")
+	junk := make([]byte, 8192)
+	for i := range junk {
+		junk[i] = 0xFF
+	}
+	if err := os.WriteFile(path, junk, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	db, err := Open(path, Options{})
+	if err == nil {
+		db.Close()
+		t.Fatal("Open accepted a file with no valid meta slot")
+	}
+	if db != nil {
+		t.Fatal("Open returned a database alongside its error")
+	}
+	if !errors.Is(err, file.ErrNoValidMeta) {
+		t.Fatalf("Open error %v, want the pager's no-valid-meta sentinel", err)
+	}
 }

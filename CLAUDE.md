@@ -102,8 +102,9 @@ are scheduled from the issues ledger by user decision.
   `| tail` — it buffers the log until exit, so nobody has eyes on
   progress); read the file while the command runs.
 - **DST tier** (live): `scripts/test-dst.sh` runs the real engine in
-  godst simulation bubbles (fork toolchain at
-  `~/repos/github.com/thegrumpylion/go`, `dst` build tag, cgo off) —
+  godst simulation bubbles (the fork toolchain lives at
+  `~/repos/github.com/greatliontech/godst`, invoked through the
+  `godst` wrapper on PATH; `dst` build tag, cgo off) —
   crash schedules over the simulated host filesystem, seed-swept.
   The engine's vfs speaks std `syscall` (not x/sys) because the fork
   models mmap only through the managed entry points. Caught the

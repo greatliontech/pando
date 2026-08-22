@@ -119,6 +119,52 @@ func TestShardRollbackRetires(t *testing.T) {
 	p.Abort()
 }
 
+// TestShardRollbackRetireesRecordZero pins REQ-reclaim-alloc-tracking's
+// rollback clause at a sub-block unit: allocations a shard rollback
+// discards before publication — retired by their own batch, never
+// referenced by any state — record AllocSeq 0, the conservative
+// unknown, even while tracking is on.
+func TestShardRollbackRetireesRecordZero(t *testing.T) {
+	p, err := Open("", Options{UnitSize: 1024, MaxSize: 1 << 24, vfs: newMemVFS()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.trackAllocs = true
+	s := p.NewShard()
+	keep, kb := s.AllocPage()
+	copy(kb, payload(p.UnitSize(), 1, 0))
+	sp := s.Save()
+	gone, _ := s.AllocRun(3)
+	s.RollbackTo(sp)
+	p.Fold(s)
+	// The control, read before the commit's reclaim gate can clear a
+	// disengaging tracker: the SURVIVING shard allocation folded into
+	// the batch and records the publishing seq — the zero below is
+	// the rollback clause, not tracking being off.
+	if got := p.allocSeqs[keep]; got != p.meta.Seq+1 {
+		t.Fatalf("surviving shard page %d records alloc seq %d, want %d (the publishing batch)", keep, got, p.meta.Seq+1)
+	}
+	if err := p.Commit(keep); err != nil {
+		t.Fatal(err)
+	}
+	covered := 0
+	for _, seg := range p.rpl {
+		for _, e := range seg.entries {
+			lo, hi := e.first, e.first+node.PageID(e.count)
+			if lo < gone+3 && gone < hi {
+				covered++
+				if e.alloc != 0 {
+					t.Fatalf("rolled-back shard units [%d,%d) listed with alloc seq %d, want 0 (never referenced by any state)", lo, hi, e.alloc)
+				}
+			}
+		}
+	}
+	if covered == 0 {
+		t.Fatal("rolled-back shard units not listed in the RPL")
+	}
+	p.Abort()
+}
+
 // TestShardParallelChurn: concurrent shards allocating, retiring, and
 // rolling back under -race; the folded batch publishes and every page
 // ever allocated is accounted (reachable set unknown here, so the

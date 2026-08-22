@@ -987,8 +987,11 @@ type rplUpdate struct {
 // with seq below the anchor, the only kind the interval rule can
 // unblock (hot read Views pin the newest published state, which no
 // consumable entry's interval contains, so pure read load keeps the
-// map empty). Committer-only, so the flag and map need no locks; the
-// map clears when the last lagging pin is gone. Runs at compose end
+// map empty). The FLIP is committer-only and unlocked: workers read
+// the flag and write the map only between the leader's spawn and its
+// Fold (allocMu-serialized among themselves, joined before this
+// runs), so the flip and clear never overlap them; the map clears
+// when the last lagging pin is gone. Runs at compose end
 // and invalidates the batch's gate memo rather than seeding the next
 // one: this read is pre-publish, so a seeded memo would carry an
 // anchor one commit low and miss releases, delaying every reuse by a

@@ -6,11 +6,11 @@
 #
 #   scripts/test-dst.sh [extra go-test args]
 #
-# The fork checkout is environment-specific (the developing machine);
-# CI installs it from github.com/thegrumpylion/go.
+# The wrapper install is environment-specific (the developing
+# machine); CI installs it from github.com/greatliontech/godst.
 set -euo pipefail
-GODST="${GODST:-$HOME/repos/github.com/thegrumpylion/go/bin/go}"
-if [ ! -x "$GODST" ]; then
+GODST="${GODST:-godst}" # the fork wrapper on PATH (greatliontech/godst); override with a path
+if ! command -v "$GODST" >/dev/null 2>&1; then
   echo "godst toolchain not found at $GODST (set GODST)" >&2
   exit 1
 fi

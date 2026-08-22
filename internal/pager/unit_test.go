@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/greatliontech/pando/internal/file"
@@ -199,7 +202,34 @@ func TestUnitBumpPacking(t *testing.T) {
 	if e != d+5 {
 		t.Fatalf("bump serve at %d, want %d", e, d+5)
 	}
-	// Commit flushes the 1-unit tail as a retire.
+	if p.bumpLeft != 1 {
+		t.Fatalf("bump tail after a 2-unit serve is %d, want 1", p.bumpLeft)
+	}
+	// Exact fit: the last tail unit serves and the tail empties.
+	f, fb := p.AllocRun(1)
+	fill(fb)
+	if f != d+7 || p.bumpLeft != 0 {
+		t.Fatalf("exact-fit serve at %d (bump left %d), want %d with an empty tail", f, p.bumpLeft, d+7)
+	}
+	// A 5-unit run opens a 2-block acquisition with a 3-unit tail; a
+	// 7-unit demand cannot fit it, so the WHOLE tail flushes — every
+	// unit recorded, in order — before the new acquisition.
+	g, gb := p.AllocRun(5)
+	fill(gb)
+	h, hb := p.AllocRun(7)
+	fill(hb)
+	wantTail := []node.PageID{g + 5, g + 6, g + 7}
+	if !slices.Equal(p.flushedTail, wantTail) {
+		t.Fatalf("flushed tail %v, want %v", p.flushedTail, wantTail)
+	}
+	if p.bumpLeft != 1 {
+		t.Fatalf("bump tail after the 7-unit acquisition is %d, want 1", p.bumpLeft)
+	}
+	// Every acquisition here was fresh growth: nothing counts as reuse.
+	if got := p.ReusedUnits(); got != 0 {
+		t.Fatalf("ReusedUnits %d on an all-fresh batch, want 0", got)
+	}
+	// Commit flushes the remaining 1-unit tail as a retire.
 	if err := p.Commit(a); err != nil {
 		t.Fatal(err)
 	}
@@ -210,14 +240,255 @@ func TestUnitBumpPacking(t *testing.T) {
 	if listed == 0 {
 		t.Fatal("flushed bump tail not listed in the RPL")
 	}
-	// The flushed-tail unit (d+7) was never written by the batch; its
-	// composed block must carry it as zeros on file — a reused block
+	// Flushed-tail units were never written by the batch; their
+	// composed blocks must carry them as zeros on file — a reused block
 	// buffer without the clear would leak the previous block's 0xAA.
-	tail := int64(d+7) * 1024
-	for i, got := range v.volatile[tail : tail+1024] {
-		if got != 0 {
-			t.Fatalf("flushed-tail unit byte %d is %#x on file, want 0", i, got)
+	for _, u := range append(wantTail, h+7) {
+		off := int64(u) * 1024
+		for i, got := range v.volatile[off : off+1024] {
+			if got != 0 {
+				t.Fatalf("flushed-tail unit %d byte %d is %#x on file, want 0", u, i, got)
+			}
 		}
+	}
+}
+
+// TestUnitBumpPackingAtTwoKiB pins that packing is live at every
+// sub-block unit, not only the finest: at 2 KiB two single-unit runs
+// share one block.
+func TestUnitBumpPackingAtTwoKiB(t *testing.T) {
+	p, err := Open("", Options{UnitSize: 2048, MaxSize: 1 << 24, vfs: newMemVFS()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, _ := p.AllocRun(3) // rounds to 2 blocks: 4 units, a 1-unit tail
+	if a%2 != 0 || p.bumpLeft != 1 || p.highWater%2 != 0 {
+		t.Fatalf("2 KiB acquisition: start %d, tail %d, frontier %d — want an aligned 4-unit acquisition with a 1-unit tail", a, p.bumpLeft, p.highWater)
+	}
+	b, _ := p.AllocRun(1) // the tail serves it
+	if b != a+3 || p.bumpLeft != 0 {
+		t.Fatalf("2 KiB tail serve at %d (tail %d), want %d with an empty tail", b, p.bumpLeft, a+3)
+	}
+}
+
+// TestUnitAllocTrackingWholeAcquisition pins alloc tracking below
+// unit == block: every unit of a block-rounded acquisition records
+// the batch's alloc seq at the point its fate is decided — the
+// demanded units when their run registers, the tail when it flushes
+// as a batch retire — and nothing beyond the acquisitions. An
+// open tail carries no record: its units may yet be bump-served to
+// a run, or discarded by a rollback (which must list them 0).
+func TestUnitAllocTrackingWholeAcquisition(t *testing.T) {
+	p, err := Open("", Options{UnitSize: 1024, MaxSize: 1 << 24, vfs: newMemVFS()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.trackAllocs = true   // allocSeqs is live from Open; tracking only gates the writes
+	id, _ := p.AllocRun(5) // rounds to 8: a 3-unit open tail
+	want := p.meta.Seq + 1
+	for i := 0; i < 5; i++ {
+		got, ok := p.allocSeqs[id+node.PageID(i)]
+		if !ok || got != want {
+			t.Fatalf("demanded unit %d: alloc seq %d (recorded %v), want %d at register", i, got, ok, want)
+		}
+	}
+	for i := 5; i < 8; i++ {
+		if got, ok := p.allocSeqs[id+node.PageID(i)]; ok {
+			t.Fatalf("open-tail unit %d carries alloc seq %d before its fate is decided", i, got)
+		}
+	}
+	p.AllocRun(4) // exceeds the tail: flushes it as a batch retire
+	for i := 5; i < 8; i++ {
+		got, ok := p.allocSeqs[id+node.PageID(i)]
+		if !ok || got != want {
+			t.Fatalf("flushed-tail unit %d: alloc seq %d (recorded %v), want %d at its retire", i, got, ok, want)
+		}
+	}
+	for i := 8; i < 12; i++ { // the second acquisition, tailless
+		got, ok := p.allocSeqs[id+node.PageID(i)]
+		if !ok || got != want {
+			t.Fatalf("second acquisition's unit %d: alloc seq %d (recorded %v), want %d at register", i, got, ok, want)
+		}
+	}
+	if _, ok := p.allocSeqs[id+12]; ok {
+		t.Fatal("recorded a unit beyond the acquisitions")
+	}
+}
+
+// TestRollbackDeletesAllocRecords pins the tracking map's rollback
+// hygiene (REQ-reclaim-alloc-tracking): a serial rollback deletes
+// the records of exactly what it discards — registered runs and the
+// tails it un-flushes, restoring "recorded iff fate decided" — while
+// pre-savepoint records, a pre-savepoint FLUSHED tail's included,
+// survive untouched; an abort drops the whole batch's records.
+func TestRollbackDeletesAllocRecords(t *testing.T) {
+	p, err := Open("", Options{UnitSize: 1024, MaxSize: 1 << 24, vfs: newMemVFS()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.trackAllocs = true
+	keep, _ := p.AllocRun(5) // records [keep, keep+5); a 3-unit open tail
+	mid, _ := p.AllocRun(5)  // flushes that tail as retires (3 records), opens its own
+	sp := p.Save()
+	gone, _ := p.AllocRun(4) // flushes mid's tail as retires, places 4 fresh
+	if len(p.allocSeqs) != 20 {
+		t.Fatalf("records before rollback: %d, want 20 (5 + 3 flushed + 5 + 3 flushed + 4)", len(p.allocSeqs))
+	}
+	p.RollbackTo(sp)
+	for i := 0; i < 4; i++ {
+		if seq, ok := p.allocSeqs[gone+node.PageID(i)]; ok {
+			t.Fatalf("rolled-back unit %d keeps alloc record %d", gone+node.PageID(i), seq)
+		}
+	}
+	for i := 5; i < 8; i++ {
+		if seq, ok := p.allocSeqs[mid+node.PageID(i)]; ok {
+			t.Fatalf("un-flushed tail unit %d keeps alloc record %d (its fate is open again)", mid+node.PageID(i), seq)
+		}
+	}
+	// The pre-savepoint FLUSHED tail stays retired through the
+	// rollback and must keep its true seq — an over-broad delete
+	// would silently demote it to the conservative 0.
+	for i := 5; i < 8; i++ {
+		if seq, ok := p.allocSeqs[keep+node.PageID(i)]; !ok || seq != 1 {
+			t.Fatalf("pre-savepoint flushed-tail unit %d: record (%d, %v), want its true seq 1", keep+node.PageID(i), seq, ok)
+		}
+	}
+	for _, first := range []node.PageID{keep, mid} {
+		for i := 0; i < 5; i++ {
+			if _, ok := p.allocSeqs[first+node.PageID(i)]; !ok {
+				t.Fatalf("pre-savepoint unit %d lost its record", first+node.PageID(i))
+			}
+		}
+	}
+	p.Abort()
+	if len(p.allocSeqs) != 0 {
+		t.Fatalf("abort left %d alloc records for a batch that published nothing", len(p.allocSeqs))
+	}
+}
+
+// TestOpenClosesFileOnFailure pins Open's failure-path ownership of
+// the handle it opened itself: a refused file leaves no descriptor
+// behind — the caller gets an error and nothing to close.
+func TestOpenClosesFileOnFailure(t *testing.T) {
+	if _, err := os.Stat("/proc/self/fd"); err != nil {
+		t.Skip("needs /proc/self/fd to count descriptors")
+	}
+	path := filepath.Join(t.TempDir(), "garbage")
+	if err := os.WriteFile(path, bytes.Repeat([]byte{0xFF}, 8192), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	count := func() int {
+		ents, err := os.ReadDir("/proc/self/fd")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(ents)
+	}
+	const opens = 10
+	before := count()
+	for i := 0; i < opens; i++ {
+		if _, err := Open(path, Options{}); err == nil {
+			t.Fatal("Open accepted a file with no valid meta slot")
+		}
+	}
+	// The slack of 2 absorbs unrelated runtime descriptors appearing
+	// mid-test; even a partial leak (some failure paths closing,
+	// others not) exceeds it across 10 Opens.
+	if after := count(); after-before > 2 {
+		t.Fatalf("%d failed Opens grew the descriptor table by %d", opens, after-before)
+	}
+}
+
+// TestUnitSegReserveDenomination pins the reserve's denomination
+// (REQ-reclaim-log): maintSegReserve SEGMENTS, each a whole 4 KiB
+// run, so the unit count scales with the block's unit width.
+func TestUnitSegReserveDenomination(t *testing.T) {
+	for _, c := range []struct {
+		us   int
+		want node.PageID
+	}{{1024, 32}, {2048, 16}, {4096, 8}} {
+		p, err := Open("", Options{UnitSize: c.us, MaxSize: 1 << 24, vfs: newMemVFS()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := p.segReserveUnits(); got != c.want {
+			t.Fatalf("unit %d: segment reserve %d units, want %d", c.us, got, c.want)
+		}
+		p.Close()
+	}
+}
+
+// TestUnitMaintJudgeRunVersusTotal pins the two halves of the judge's
+// answer separately: capacity that is sufficient in TOTAL but split
+// across blocks no single run spans must be refused, and a run whose
+// fitting subrange sits past a bar must be admitted — the walk must
+// count every subrange, not stop at the first.
+func TestUnitMaintJudgeRunVersusTotal(t *testing.T) {
+	// Two separate whole blocks: total 8 >= the rounded need of a
+	// 5-unit demand, but no 8-run exists.
+	p, err := Open("", Options{UnitSize: 1024, MaxSize: 1 << 24, vfs: newMemVFS()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bu := node.PageID(p.blockUnits())
+	base := p.highWater
+	p.highWater += 8 * bu
+	p.poolAdd(base, int(bu))
+	p.poolAdd(base+4*bu, int(bu))
+	if p.MaintCanAllocPooled(5, 0) {
+		t.Fatal("two disjoint blocks admitted a 5-unit item — total capacity without a spanning run")
+	}
+	// One 16-unit run with an interior bar: subranges of 4 and 8; the
+	// 8 past the bar answers the demand.
+	p2, err := Open("", Options{UnitSize: 1024, MaxSize: 1 << 24, vfs: newMemVFS()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	base2 := p2.highWater
+	p2.highWater += 16
+	p2.poolAdd(base2, 16)
+	p2.SetMaintExclude(base2+4, base2+8)
+	if !p2.MaintCanAllocPooled(5, 0) {
+		t.Fatal("the 8-unit subrange past the bar was not admitted — the walk stopped early")
+	}
+}
+
+// TestMaintJudgeCountsSingleUnitRun pins that a one-unit pooled run
+// is capacity at unit == block: the tombstone skip must not swallow
+// live single units.
+func TestMaintJudgeCountsSingleUnitRun(t *testing.T) {
+	p, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, vfs: newMemVFS()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := p.highWater
+	p.highWater += 4
+	p.poolAdd(base, 1)
+	if !p.MaintCanAllocPooled(1, 0) {
+		t.Fatal("a pooled single unit was not judged servable")
+	}
+}
+
+// TestMaintJudgeSkipsTombstones pins the walk across a tombstoned run
+// — a fully consumed INTERIOR entry the lazy pool leaves in place,
+// counted (the head position never holds one: full consumption
+// there advances the consumed head): it is skipped, never a stop —
+// the fitting run behind it still counts.
+func TestMaintJudgeSkipsTombstones(t *testing.T) {
+	p, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, vfs: newMemVFS()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := p.highWater
+	p.highWater += 16
+	p.poolAdd(base, 2)    // too small for the demand
+	p.poolAdd(base+4, 4)  // the interior entry, tombstoned below
+	p.poolAdd(base+12, 4) // the fitting run behind it
+	p.poolNorm()
+	p.freePool[p.poolLo+1].n = 0 // the interior full-consume shape
+	p.poolDeadN++
+	if !p.MaintCanAllocPooled(4, 0) {
+		t.Fatal("an interior tombstone stopped the judge's walk before the fitting run behind it")
 	}
 }
 
