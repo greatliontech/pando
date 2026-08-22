@@ -16,9 +16,10 @@ var ErrClosed = errors.New("pando: database closed")
 
 // Options configures Open. The zero value is ready to use.
 type Options struct {
-	// PageSize is fixed at creation (default 4096); reopening adopts the
-	// file's.
-	PageSize int
+	// UnitSize is the allocation unit in bytes, fixed at creation
+	// (default 4096); reopening adopts the file's. Units below 4096
+	// await per-tree node geometry at the engine tier.
+	UnitSize int
 	// MaxSize bounds the mapping reservation (default 1 TiB; virtual
 	// address space is the only cost).
 	MaxSize int64
@@ -87,13 +88,16 @@ type DB struct {
 	closing chan struct{}
 	wg      sync.WaitGroup
 
-	// treePages holds the per-tree write-attribution counter sets
-	// (Stats.TreePages / Stats.TreePageKinds); counters live for the
+	// treeUnits holds the per-tree write-attribution counter sets
+	// (unit counts; the tree tier's PageCounters/PageKindCounts TYPE
+	// names keep their node-page framing until per-tree node geometry
+	// re-derives that seam).
+	// (Stats.TreeUnits / Stats.TreeUnitKinds); counters live for the
 	// open, keyed by tree name, attached to tree handles at Tx
-	// wiring. regPages is the registry tree's counter set.
-	treePagesMu sync.Mutex
-	treePages   map[string]*tree.PageCounters
-	regPages    tree.PageCounters
+	// wiring. regUnits is the registry tree's counter set.
+	treeUnitsMu sync.Mutex
+	treeUnits   map[string]*tree.PageCounters
+	regUnits    tree.PageCounters
 
 	// closeMu orders Update senders and live Views against Close: both
 	// hold the read side (Update for the send, View for the whole
@@ -112,18 +116,18 @@ type DB struct {
 type dbStats struct {
 	commits, batches, parallelBatches, updates, updateErrors atomic.Uint64
 	applyNanos, syncNanos                                    atomic.Uint64
-	retiredPages                                             atomic.Uint64
-	sweptPages, scrubbedPages, scrubFaults, relocatedPages   atomic.Uint64
+	retiredUnits                                             atomic.Uint64
+	sweptUnits, scrubbedUnits, scrubFaults, relocatedUnits   atomic.Uint64
 	maintSteps                                               atomic.Uint64
 	maintTicks                                               atomic.Uint64 // loop-private: cadenced ticks only, carries the loop's bootstrap window
 	maintCalls                                               atomic.Uint64 // explicit CompactStep calls only, carries their drain amortization window
 	defragTicks                                              atomic.Uint64 // loop-private: cadenced defrag ticks, carries its bootstrap window
-	defragPacked                                             atomic.Uint64 // pages re-entered contiguous by completed circuits (vacated pages count in relocatedPages per slice)
+	defragPacked                                             atomic.Uint64 // units re-entered contiguous by completed circuits (vacated units count in relocatedUnits per slice)
 	maintIdle                                                atomic.Bool   // last step produced no frontier release
 	maintSkips, maintTailFree                                atomic.Uint64
-	// reusedPages mirrors the pager's counter: written by the committer
+	// reusedUnits mirrors the pager's counter: written by the committer
 	// after each batch (the pager itself is single-goroutine state).
-	reusedPages atomic.Uint64
+	reusedUnits atomic.Uint64
 	// applying is the size of the batch the committer currently holds
 	// (collected off the queue, not yet published) — the in-flight
 	// half of the write backlog.
@@ -142,8 +146,8 @@ type Stats struct {
 	UpdateErrors    uint64 // closures that returned an error (rolled back)
 	ApplyNanos      uint64 // time applying closures
 	SyncNanos       uint64 // time in commit I/O (write + fsync + meta)
-	RetiredPages    uint64 // pages handed to reclamation by committed batches
-	ReusedPages     uint64 // allocations served from the retired-page log this open
+	RetiredUnits    uint64 // units handed to reclamation by committed batches
+	ReusedUnits     uint64 // units served from the retired-page log this open
 	Quarantined     uint64 // retired-page-log truncations found at open (leaked segments)
 
 	// Open-snapshot accounting (instantaneous).
@@ -153,61 +157,62 @@ type Stats struct {
 
 	// Write-pressure signals (instantaneous). WriteBacklog counts
 	// updates the engine holds but has not published — queued plus
-	// the batch being applied. ReclaimBacklogPages counts the
-	// retired-page log's listed pages awaiting reuse or release at
+	// the batch being applied. ReclaimBacklogUnits counts the
+	// retired-page log's listed units awaiting reuse or release at
 	// the last published state; it grows when churn outruns
 	// reclamation. (What a consumer keys on them is the consumer's
 	// contract to state.)
 	WriteBacklog        uint64 // updates queued or in the applying batch
-	ReclaimBacklogPages uint64 // log-listed pages awaiting reuse or release
-	WrittenBytes        uint64 // physical bytes written this open (pages + meta slots)
+	ReclaimBacklogUnits uint64 // log-listed units awaiting reuse or release
+	WrittenBytes        uint64 // physical bytes written this open (composed blocks + meta slots)
 
-	// Per-tree write attribution (this open). TreePages maps tree
-	// name to pages the tree produced — shadow copies, fresh
+	// Per-tree write attribution (this open). TreeUnits maps tree
+	// name to units the tree produced — shadow copies, fresh
 	// allocations, extent runs — counted at allocation, so each
-	// count is an upper bound on durably written pages (a savepoint
+	// count is an upper bound on durably written units (a savepoint
 	// rollback or abort discards allocations already counted; exact
-	// when no batch aborts or rolls back). RegistryPages is the same
-	// counter for the registry tree; RPLPages the retired-page-log
-	// segment pages (no tree's pages — they scale with retirement
-	// churn and dominate the non-tree writes). The residual
-	// WrittenBytes - pageSize*(sum(TreePages)+RegistryPages+RPLPages)
-	// is meta slots plus checkpoint republication. The upper-bound
-	// caveat above applies to all three counter kinds — TreePages/
-	// RegistryPages on the SERIAL write path (savepoint rollback
+	// when no batch aborts or rolls back). RegistryUnits is the same
+	// counter for the registry tree; RPLUnits the retired-page-log
+	// segment storage (no tree's units — segments scale with
+	// retirement churn and dominate the non-tree writes). The residual
+	// WrittenBytes - unitSize*(sum(TreeUnits)+RegistryUnits+RPLUnits)
+	// is meta slots, sub-block composition rounding, plus checkpoint
+	// republication. The upper-bound
+	// caveat above applies to all three counter kinds — TreeUnits/
+	// RegistryUnits on the SERIAL write path (savepoint rollback
 	// discards counted allocations; parallel-apply shards retire
-	// rolled-back pages instead, so shard-applied batches count
-	// exactly), and RPLPages when a batch composes its segments and
+	// rolled-back units instead, so shard-applied batches count
+	// exactly), and RPLUnits when a batch composes its segments and
 	// the commit then aborts.
-	TreePages     map[string]uint64
-	RegistryPages uint64
-	RPLPages      uint64
+	TreeUnits     map[string]uint64
+	RegistryUnits uint64
+	RPLUnits      uint64
 
-	// TreePageKinds decomposes each tree's TreePages count by the
-	// page kind produced (kinds sum to the tree's TreePages entry by
+	// TreeUnitKinds decomposes each tree's TreeUnits count by the
+	// node kind produced (kinds sum to the tree's TreeUnits entry by
 	// construction — both come from one snapshot; the same
 	// upper-bound caveat applies). The decomposition names where a
-	// tree's physical page production lives: leaf rewrites, interior
+	// tree's physical unit production lives: leaf rewrites, interior
 	// churn (message-buffer pages included — a buffered tree's branch
 	// column IS its buffer traffic), sidecars, overflow extents,
 	// bulk-load runs. Production, not write-path writes: maintenance
 	// relocation copies (compaction, defrag) land in the same columns
 	// as mutation COW — bracket a maintenance-on run against a
-	// maintenance-off run to separate them. RegistryPageKinds is the
-	// registry tree's decomposition, whose Total() is RegistryPages.
-	TreePageKinds     map[string]PageKinds
-	RegistryPageKinds PageKinds
+	// maintenance-off run to separate them. RegistryUnitKinds is the
+	// registry tree's decomposition, whose Total() is RegistryUnits.
+	TreeUnitKinds     map[string]UnitKinds
+	RegistryUnitKinds UnitKinds
 
 	// Maintenance counters (this open).
-	SweptPages     uint64 // leaked pages a sweep re-entered into reclamation
-	ScrubbedPages  uint64 // node pages a scrub re-verified
+	SweptUnits     uint64 // leaked units a sweep re-entered into reclamation
+	ScrubbedUnits  uint64 // node units a scrub re-verified
 	ScrubFaults    uint64 // digest mismatches scrubs surfaced
-	RelocatedPages uint64 // pages maintenance relocation vacated (compaction off the tail, defrag out of its window)
-	ReleasedPages  uint64 // pages released by frontier lowering
+	RelocatedUnits uint64 // units maintenance relocation vacated (compaction off the tail, defrag out of its window)
+	ReleasedUnits  uint64 // units released by frontier lowering
 	MaintSteps     uint64 // compaction/defrag steps run — loop ticks and explicit calls
 	MaintSkips     uint64 // loop ticks the idle cadences declined (no walk, no drain, no commit)
 	MaintTailFree  uint64 // steps whose tail-free probe reported releasable
-	DefragPacked   uint64 // pages re-entered contiguous by completed defrag circuits
+	DefragPacked   uint64 // units re-entered contiguous by completed defrag circuits
 }
 
 // update is one queued Update closure and its reply channel; a
@@ -223,14 +228,20 @@ type update struct {
 
 // Open opens or creates the database at path.
 func Open(path string, opt Options) (*DB, error) {
-	if opt.PageSize != 0 && opt.PageSize != 4096 {
+	switch opt.UnitSize {
+	case 0, 4096:
+	case 1024, 2048:
 		// The pager is unit-general below 4 KiB, but the tree tier
 		// still allocates one unit per node: engine-level sub-4K units
 		// require the per-tree node-geometry plumb.
-		return nil, fmt.Errorf("pando: unit size %d requires per-tree node geometry, which the engine tier does not implement", opt.PageSize)
+		return nil, fmt.Errorf("pando: unit size %d requires per-tree node geometry, which the engine tier does not implement", opt.UnitSize)
+	default:
+		// Outside the format's unit range — forbidden outright
+		// (REQ-format-units), not deferred.
+		return nil, fmt.Errorf("pando: unit size %d outside the supported units (power of two in [1024, 4096])", opt.UnitSize)
 	}
 	p, err := pager.Open(path, pager.Options{
-		UnitSize:  opt.PageSize,
+		UnitSize:  opt.UnitSize,
 		MaxSize:   opt.MaxSize,
 		Checksums: !opt.NoChecksums,
 		Anchored:  opt.Anchored,
@@ -404,39 +415,39 @@ func (db *DB) Checkpoint() error {
 	return db.enqueue(&update{checkpoint: true, done: make(chan struct{})})
 }
 
-// treePageCounter returns the per-tree write-attribution counter for
+// treeUnitCounter returns the per-tree write-attribution counter for
 // name, creating it on first use. Counters live for the open: a
 // dropped and re-created tree keeps accumulating under its name, and
 // the map holds one entry per distinct name ever written this open —
 // it never shrinks, and Stats copies it whole per call. Acceptable
 // for the stable-keyspace consumers this engine targets; a workload
 // cycling generated tree names grows it without bound.
-func (db *DB) treePageCounter(name string) *tree.PageCounters {
-	db.treePagesMu.Lock()
-	defer db.treePagesMu.Unlock()
-	if db.treePages == nil {
-		db.treePages = make(map[string]*tree.PageCounters)
+func (db *DB) treeUnitCounter(name string) *tree.PageCounters {
+	db.treeUnitsMu.Lock()
+	defer db.treeUnitsMu.Unlock()
+	if db.treeUnits == nil {
+		db.treeUnits = make(map[string]*tree.PageCounters)
 	}
-	c := db.treePages[name]
+	c := db.treeUnits[name]
 	if c == nil {
 		c = new(tree.PageCounters)
-		db.treePages[name] = c
+		db.treeUnits[name] = c
 	}
 	return c
 }
 
-// PageKinds is one tree's write-attribution decomposition
-// (Stats.TreePageKinds): pages by the kind produced, with Total()
+// UnitKinds is one tree's write-attribution decomposition
+// (Stats.TreeUnitKinds): units by the node kind produced, with Total()
 // deriving the whole count from the same reading.
-type PageKinds = tree.PageKindCounts
+type UnitKinds = tree.PageKindCounts
 
 // Stats returns a snapshot of the engine's counters.
 func (db *DB) Stats() Stats {
 	pins, states, oldest := db.p.PinStats()
-	db.treePagesMu.Lock()
-	perTree := make(map[string]uint64, len(db.treePages))
-	perKind := make(map[string]PageKinds, len(db.treePages))
-	for name, c := range db.treePages {
+	db.treeUnitsMu.Lock()
+	perTree := make(map[string]uint64, len(db.treeUnits))
+	perKind := make(map[string]UnitKinds, len(db.treeUnits))
+	for name, c := range db.treeUnits {
 		// ONE snapshot per tree feeds both maps, so the total always
 		// equals its decomposition's sum even while a batch is
 		// advancing the counters mid-call.
@@ -444,17 +455,17 @@ func (db *DB) Stats() Stats {
 		perTree[name] = k.Total()
 		perKind[name] = k
 	}
-	regKinds := db.regPages.Snapshot()
-	db.treePagesMu.Unlock()
+	regKinds := db.regUnits.Snapshot()
+	db.treeUnitsMu.Unlock()
 	return Stats{
-		TreePages:           perTree,
-		TreePageKinds:       perKind,
-		RegistryPageKinds:   regKinds,
-		RegistryPages:       regKinds.Total(),
-		RPLPages:            db.p.RPLPages(),
+		TreeUnits:           perTree,
+		TreeUnitKinds:       perKind,
+		RegistryUnitKinds:   regKinds,
+		RegistryUnits:       regKinds.Total(),
+		RPLUnits:            db.p.RPLUnits(),
 		OpenPins:            pins,
 		WriteBacklog:        uint64(len(db.writeq)) + db.stats.applying.Load(),
-		ReclaimBacklogPages: db.p.ListedPages(),
+		ReclaimBacklogUnits: db.p.ListedUnits(),
 		WrittenBytes:        db.p.WrittenBytes(),
 		PinnedStates:        states,
 		OldestPinnedSeq:     oldest,
@@ -465,15 +476,15 @@ func (db *DB) Stats() Stats {
 		UpdateErrors:        db.stats.updateErrors.Load(),
 		ApplyNanos:          db.stats.applyNanos.Load(),
 		SyncNanos:           db.stats.syncNanos.Load(),
-		RetiredPages:        db.stats.retiredPages.Load(),
-		ReusedPages:         db.stats.reusedPages.Load(),
+		RetiredUnits:        db.stats.retiredUnits.Load(),
+		ReusedUnits:         db.stats.reusedUnits.Load(),
 		Quarantined:         db.p.Quarantined(),
 
-		SweptPages:     db.stats.sweptPages.Load(),
-		ScrubbedPages:  db.stats.scrubbedPages.Load(),
+		SweptUnits:     db.stats.sweptUnits.Load(),
+		ScrubbedUnits:  db.stats.scrubbedUnits.Load(),
 		ScrubFaults:    db.stats.scrubFaults.Load(),
-		RelocatedPages: db.stats.relocatedPages.Load(),
-		ReleasedPages:  db.p.ReleasedPages(),
+		RelocatedUnits: db.stats.relocatedUnits.Load(),
+		ReleasedUnits:  db.p.ReleasedUnits(),
 		MaintSteps:     db.stats.maintSteps.Load(),
 		MaintSkips:     db.stats.maintSkips.Load(),
 		MaintTailFree:  db.stats.maintTailFree.Load(),
@@ -751,8 +762,8 @@ func (db *DB) runBatch(batch []*update) {
 			db.p.Abort()
 		} else {
 			db.stats.commits.Add(1)
-			db.stats.retiredPages.Add(retired)
-			db.stats.reusedPages.Store(db.p.ReusedPages())
+			db.stats.retiredUnits.Add(retired)
+			db.stats.reusedUnits.Store(db.p.ReusedUnits())
 			// Atomic with epoch-list entry: a two-step publication
 			// opens a window where a concurrent drain drops the
 			// predecessor while readers can still revalidate onto it

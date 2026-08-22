@@ -20,7 +20,7 @@ func benchRunCommit(b *testing.B, slab bool) {
 		b.Fatal(err)
 	}
 	defer p.Close()
-	payload := make([]byte, runPages*p.PageSize())
+	payload := make([]byte, runPages*p.UnitSize())
 	for i := range payload {
 		payload[i] = byte(i)
 	}
@@ -78,7 +78,7 @@ func benchExtentCommit(b *testing.B, slab bool, size int) {
 		content[i] = byte(i * 3)
 	}
 	b.SetBytes(int64(len(content)))
-	pages := 1 + (len(content)+p.PageSize()-1)/p.PageSize()
+	pages := 1 + (len(content)+p.UnitSize()-1)/p.UnitSize()
 	var prev node.PageID
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {

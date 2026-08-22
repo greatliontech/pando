@@ -18,7 +18,7 @@ import (
 // (a narrowed interval reusing referenced pages).
 func TestScopedChurnUnderPin(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "db")
-	db, err := Open(path, Options{PageSize: 4096})
+	db, err := Open(path, Options{UnitSize: 4096})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -165,7 +165,7 @@ func TestScopedChurnUnderPin(t *testing.T) {
 		t.Fatalf("file grew %d bytes across scoped churn under a pin — shard allocations are not recorded (conservative blocking)", grown)
 	}
 	st2 := db.Stats()
-	if st2.ReusedPages == 0 {
+	if st2.ReusedUnits == 0 {
 		t.Fatal("no reuse under the pin — reclamation was not exercised")
 	}
 	// The point of this test is the SHARD path: without fanned-out

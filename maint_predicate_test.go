@@ -343,7 +343,7 @@ func TestMarklessCircuitStandsAccelerationDown(t *testing.T) {
 	// tree cannot manufacture this: its pages RETIRE and the windows
 	// mark wholesale; and a chooser-picked set may legitimately hold
 	// fully-free windows that mark with zero relocation.)
-	liveLo := db.p.MetaPageCount() + 1
+	liveLo := db.p.MetaUnitCount() + 1
 	db.defrag.windows = []tree.RelocWindow{{Lo: liveLo, Hi: liveLo + 4}}
 	db.defrag.winSize = 4
 	db.defrag.treeIdx = len(db.defrag.names) + 1

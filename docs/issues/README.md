@@ -43,7 +43,17 @@ be pulled in; a bare number names a chunk of the active plan
   has no enforcing fixture; needs a deterministic
   placement-starvation harness. *Lands: with the first such harness
   (checkable at triage).*
-  — both crash harnesses (memVFS, simulation host) model unsynced writes
-  as all-lost; real power loss persists arbitrary subsets. The engine's
-  safety under subset persistence is analytic, tested nowhere. *Lands:
-  when the simulation host models subset persistence.*
+- **[subblock-coalescing-starvation](subblock-coalescing-starvation.md)**
+  — below-block units: a retired sub-block fragment is servable only
+  when its block-mates coalesce, and staggered odd-size churn can
+  keep the mates chronically out of pool phase — width-1 runs
+  accumulate linearly, the file grows with conservation intact
+  (measured at UnitSize 2048). Input to the node-geometry design.
+  *Lands: 8.*
+- **[unit-naming-tree-seam](unit-naming-tree-seam.md)** — the unit
+  re-denomination stopped at the tree seam: `tree.PageCounters`/
+  `PageKindCounts` (root alias `UnitKinds`), `node.PageID`,
+  `node.Config.PageSize`, and the pager's node-page serving methods
+  keep node-page names until node geometry re-derives their
+  semantics; collapse the naming then. *Lands: when per-tree node
+  geometry (registry NodeSizeExp) is plumbed.*

@@ -92,7 +92,7 @@ func TestExtentFollowersUnstamped(t *testing.T) {
 	p, _ := openMem(t, Options{Checksums: true})
 	// Content exactly two follower pages, every byte 0x5A — including
 	// the followers' trailing 8 bytes.
-	content := bytes.Repeat([]byte{0x5a}, 2*p.PageSize())
+	content := bytes.Repeat([]byte{0x5a}, 2*p.UnitSize())
 	head, headBuf, buf := p.AllocExtent(uint64(len(content)))
 	for i := range headBuf {
 		headBuf[i] = 0
@@ -110,7 +110,7 @@ func TestExtentFollowersUnstamped(t *testing.T) {
 		for i := range got {
 			if got[i] != content[i] {
 				t.Fatalf("extent content differs first at byte %d (page %d, offset %d): %#x",
-					i, int(head)+1+i/p.PageSize(), i%p.PageSize(), got[i])
+					i, int(head)+1+i/p.UnitSize(), i%p.UnitSize(), got[i])
 			}
 		}
 	}
@@ -133,7 +133,7 @@ func TestRunBatchAndCommitted(t *testing.T) {
 	if mid == nil {
 		t.Fatal("batch-local mid-run unreadable")
 	}
-	if &mid[0] != &buf[p.PageSize():][0] {
+	if &mid[0] != &buf[p.UnitSize():][0] {
 		t.Fatal("batch-local Run did not alias the slab buffer")
 	}
 	if err := p.Commit(id); err != nil {
@@ -210,8 +210,8 @@ func TestBatchStateResetsAtCommit(t *testing.T) {
 	p, v := openMem(t, Options{Checksums: true})
 	// Batch 1: a 4-page run and an extent; commit.
 	run, rb := p.AllocRun(4)
-	copy(rb, payload(p.PageSize(), 1, 0))
-	head, hb, content := p.AllocExtent(uint64(2*p.PageSize() + 5))
+	copy(rb, payload(p.UnitSize(), 1, 0))
+	head, hb, content := p.AllocExtent(uint64(2*p.UnitSize() + 5))
 	clear(hb)
 	hb[0] = 0x06
 	for i := range content {
@@ -245,7 +245,7 @@ func TestBatchStateResetsAtCommit(t *testing.T) {
 	// page must still be listed — exactly once (rplListed fails on a
 	// double listing).
 	y, yb := p.allocFresh(2)
-	copy(yb, payload(p.PageSize(), 3, 0))
+	copy(yb, payload(p.UnitSize(), 3, 0))
 	if err := p.Commit(y); err != nil {
 		t.Fatal(err)
 	}
@@ -267,7 +267,7 @@ func TestBatchStateResetsAtCommit(t *testing.T) {
 	for i := 0; i < 8; i++ {
 		id, b := p.AllocPage()
 		ids[id] = b
-		copy(b, payload(p.PageSize(), 4, i))
+		copy(b, payload(p.UnitSize(), 4, i))
 		if id > head && id <= head+3 {
 			nodeAtFollower = id
 		}
@@ -332,7 +332,7 @@ func TestSavepointRollbackRestoresEverything(t *testing.T) {
 	if keep != old {
 		t.Fatalf("expected reuse of %d, got %d", old, keep)
 	}
-	copy(kb, payload(p.PageSize(), 7, 0))
+	copy(kb, payload(p.UnitSize(), 7, 0))
 	sp := p.Save()
 	hw, retLen, extLen := p.highWater, len(p.retired), len(p.extHeads)
 	gone, gb := p.AllocRun(2)
@@ -341,7 +341,7 @@ func TestSavepointRollbackRestoresEverything(t *testing.T) {
 	}
 	gb[0] = 0xEE
 	p.Retire(x)
-	eh, _, _ := p.AllocExtent(uint64(p.PageSize()))
+	eh, _, _ := p.AllocExtent(uint64(p.UnitSize()))
 	p.RollbackTo(sp)
 	if p.highWater != hw || len(p.retired) != retLen || len(p.extHeads) != extLen {
 		t.Fatalf("rollback left frontier/retire/extent state: hw %d (want %d), retired %d (want %d), extents %d (want %d)",
@@ -350,7 +350,7 @@ func TestSavepointRollbackRestoresEverything(t *testing.T) {
 	if _, dirty := p.dirty[gone]; dirty || p.Writable(gone) != nil || p.Page(eh) != nil {
 		t.Fatal("rolled-back pages still in the batch")
 	}
-	if got := p.Page(keep); got == nil || !bytes.Equal(got, payload(p.PageSize(), 7, 0)) {
+	if got := p.Page(keep); got == nil || !bytes.Equal(got, payload(p.UnitSize(), 7, 0)) {
 		t.Fatal("kept run disturbed by rolling back its adjacent neighbour")
 	}
 	// The rolled-back reused run is available again, in order.
@@ -399,7 +399,7 @@ func TestAbortRewindsLogCursor(t *testing.T) {
 func TestCommitFailurePaths(t *testing.T) {
 	p, v := openMem(t, Options{})
 	id, buf := p.AllocRun(3)
-	copy(buf, payload(p.PageSize(), 1, 0))
+	copy(buf, payload(p.UnitSize(), 1, 0))
 	v.failNext(1) // the growth Truncate
 	if err := p.Commit(id); err == nil {
 		t.Fatal("commit succeeded through a failed growth")
@@ -431,8 +431,8 @@ func TestCommitFailurePaths(t *testing.T) {
 // generous MaxSize.
 func TestOpenDefaults(t *testing.T) {
 	p, _ := openMem(t, Options{})
-	if p.PageSize() != defaultUnitSize {
-		t.Fatalf("default page size %d", p.PageSize())
+	if p.UnitSize() != defaultUnitSize {
+		t.Fatalf("default page size %d", p.UnitSize())
 	}
 	if p.maxSize != 1<<24 { // openMem's own MaxSize
 		t.Fatalf("MaxSize %d", p.maxSize)
@@ -451,7 +451,7 @@ func TestOpenDefaults(t *testing.T) {
 // nothing past the run.
 func TestAllocExtentGeometry(t *testing.T) {
 	p, _ := openMem(t, Options{Checksums: true})
-	ps := uint64(p.PageSize())
+	ps := uint64(p.UnitSize())
 	for _, n := range []uint64{1, ps - 1, ps, ps + 1, 3*ps - 1, 3 * ps} {
 		head, hb, content := p.AllocExtent(n)
 		want := int((n + ps - 1) / ps)
@@ -592,8 +592,8 @@ func TestHeadSkipSurvivesReopen(t *testing.T) {
 	// Consume a reused run (whichever the log serves first) and commit
 	// it as live content.
 	ra, rb := p.AllocRun(2)
-	if p.ReusedPages() != 2 {
-		t.Fatalf("expected a reused run, got %d (reused %d)", ra, p.ReusedPages())
+	if p.ReusedUnits() != 2 {
+		t.Fatalf("expected a reused run, got %d (reused %d)", ra, p.ReusedUnits())
 	}
 	copy(rb, payload(4096, 4, 0))
 	if err := p.Commit(ra); err != nil {
@@ -625,7 +625,7 @@ func TestHeadSkipSurvivesReopen(t *testing.T) {
 func TestSavepointRollbackStateIsGone(t *testing.T) {
 	p, v := openMem(t, Options{Checksums: true})
 	sp1 := p.Save()
-	eh, _, _ := p.AllocExtent(uint64(2 * p.PageSize()))
+	eh, _, _ := p.AllocExtent(uint64(2 * p.UnitSize()))
 	_, _ = p.AllocPage()
 	p.RollbackTo(sp1)
 	// The same ids come back: as node pages this time.

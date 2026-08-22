@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -568,7 +569,7 @@ func TestReuseUnderLoad(t *testing.T) {
 			midSize = st.Size()
 		}
 	}
-	if db.Stats().RetiredPages == 0 {
+	if db.Stats().RetiredUnits == 0 {
 		t.Fatal("churn retired nothing; the reuse path was never exercised")
 	}
 	st, err := os.Stat(path)
@@ -655,7 +656,7 @@ func TestPinnedViewSurvivesReuse(t *testing.T) {
 		})
 	}()
 	<-churned
-	reusedAtPin := db.Stats().ReusedPages
+	reusedAtPin := db.Stats().ReusedUnits
 	// Churn: overwrite and delete everything, repeatedly — plenty of
 	// retirement and reuse while the View stays pinned.
 	for round := 0; round < 12; round++ {
@@ -684,7 +685,7 @@ func TestPinnedViewSurvivesReuse(t *testing.T) {
 	// The point of the test: reuse actually HAPPENED while the view was
 	// pinned — otherwise the pinned-read check proved nothing about
 	// reuse safety.
-	if got := db.Stats().ReusedPages; got == reusedAtPin {
+	if got := db.Stats().ReusedUnits; got == reusedAtPin {
 		t.Fatalf("no page reuse occurred under the pin (reused stuck at %d); the test is vacuous", got)
 	}
 	close(churned)
@@ -721,7 +722,7 @@ func TestDropTree(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	retiredBefore := db.Stats().RetiredPages
+	retiredBefore := db.Stats().RetiredUnits
 	if err := db.Update(func(tx *Tx) error {
 		return tx.DropTree("doomed")
 	}); err != nil {
@@ -730,8 +731,8 @@ func TestDropTree(t *testing.T) {
 	// The tree is compact (prefix compression): a handful of leaves, a
 	// branch, and the 4-page extent run — but the drop must account all
 	// of it, extent included.
-	if db.Stats().RetiredPages < retiredBefore+6 {
-		t.Fatalf("drop retired too little: %d -> %d", retiredBefore, db.Stats().RetiredPages)
+	if db.Stats().RetiredUnits < retiredBefore+6 {
+		t.Fatalf("drop retired too little: %d -> %d", retiredBefore, db.Stats().RetiredUnits)
 	}
 	check := func(d *DB) {
 		t.Helper()
@@ -1138,12 +1139,12 @@ func TestLoadPublic(t *testing.T) {
 		t.Fatal(err)
 	}
 	verify(db2, keys2, val2)
-	if db2.Stats().RetiredPages == 0 {
+	if db2.Stats().RetiredUnits == 0 {
 		t.Fatal("replacing load retired nothing")
 	}
 	// The old pages come back through reuse: a further load must serve
 	// some of its runs from the retired-page log.
-	reusedBefore := db2.Stats().ReusedPages
+	reusedBefore := db2.Stats().ReusedUnits
 	if err := db2.Update(func(tx *Tx) error {
 		zone, err := tx.Tree("zone")
 		if err != nil {
@@ -1153,7 +1154,7 @@ func TestLoadPublic(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if got := db2.Stats().ReusedPages - reusedBefore; got < 32 {
+	if got := db2.Stats().ReusedUnits - reusedBefore; got < 32 {
 		t.Fatalf("re-load reused %d pages, want at least one run", got)
 	}
 	verify(db2, keys2, val2)
@@ -1249,7 +1250,7 @@ func TestDeleteRangePublic(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	retiredBefore := db.Stats().RetiredPages
+	retiredBefore := db.Stats().RetiredUnits
 	if err := db.Update(func(tx *Tx) error {
 		tr, err := tx.Tree("z")
 		if err != nil {
@@ -1259,7 +1260,7 @@ func TestDeleteRangePublic(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if db.Stats().RetiredPages == retiredBefore {
+	if db.Stats().RetiredUnits == retiredBefore {
 		t.Fatal("prefix purge retired nothing")
 	}
 	if err := db.View(func(tx *Tx) error {
@@ -1754,7 +1755,7 @@ func TestScopedFailureRetiresShardPages(t *testing.T) {
 		t.Fatal(err)
 	}
 	for attempt := 0; attempt < 20; attempt++ {
-		before := db.Stats().RetiredPages
+		before := db.Stats().RetiredUnits
 		ok := runCoScoped(t, db, []func() error{
 			func() error {
 				err := db.UpdateScoped([]string{"a"}, func(tx *Tx) error {
@@ -1790,7 +1791,7 @@ func TestScopedFailureRetiresShardPages(t *testing.T) {
 		}
 		// The failed closure allocated >=100 pages; rollback converts
 		// them to retires, published with the sibling's commit.
-		if got := db.Stats().RetiredPages - before; got < 100 {
+		if got := db.Stats().RetiredUnits - before; got < 100 {
 			t.Fatalf("failed scoped closure retired %d pages, want >= 100 (rolled-back shard allocations must retire, not leak)", got)
 		}
 		return
@@ -2682,4 +2683,27 @@ func TestWriteBacklogCountsCollectedBatch(t *testing.T) {
 	if maxSeen.Load() < 2 {
 		t.Fatalf("collected batch invisible: max WriteBacklog seen %d", maxSeen.Load())
 	}
+}
+
+// TestOpenUnitSizeGate pins the engine tier's two refusal classes:
+// a format-valid finer unit is deferred to per-tree node geometry,
+// an out-of-range unit is forbidden outright (REQ-format-units).
+func TestOpenUnitSizeGate(t *testing.T) {
+	for _, us := range []int{1024, 2048} {
+		if _, err := Open(filepath.Join(t.TempDir(), "db"), Options{UnitSize: us}); err == nil ||
+			!strings.Contains(err.Error(), "per-tree node geometry") {
+			t.Fatalf("unit %d: want the node-geometry deferral error, got %v", us, err)
+		}
+	}
+	for _, us := range []int{512, 3000, 8192} {
+		if _, err := Open(filepath.Join(t.TempDir(), "db"), Options{UnitSize: us}); err == nil ||
+			!strings.Contains(err.Error(), "outside the supported units") {
+			t.Fatalf("unit %d: want the out-of-range refusal, got %v", us, err)
+		}
+	}
+	db, err := Open(filepath.Join(t.TempDir(), "db"), Options{UnitSize: 4096})
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
 }

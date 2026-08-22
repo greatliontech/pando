@@ -283,7 +283,7 @@ func BenchmarkMaintenance(b *testing.B) {
 			if err != nil {
 				b.Fatal(err)
 			}
-			pages = rep.Pages
+			pages = rep.Units
 		}
 		b.ReportMetric(float64(pages), "pages")
 	})
@@ -361,8 +361,8 @@ func BenchmarkMaintenance(b *testing.B) {
 				b.Fatal(err)
 			}
 		}
-		b.ReportMetric(float64(db.Stats().RelocatedPages)/float64(b.N), "relocated/op")
-		b.ReportMetric(float64(db.Stats().ReleasedPages)/float64(b.N), "released/op")
+		b.ReportMetric(float64(db.Stats().RelocatedUnits)/float64(b.N), "relocated/op")
+		b.ReportMetric(float64(db.Stats().ReleasedUnits)/float64(b.N), "released/op")
 		b.ReportMetric(float64(db.stats.maintSkips.Load())/float64(b.N), "skips/op")
 		b.ReportMetric(float64(db.stats.maintTailFree.Load())/float64(b.N), "tailfree/op")
 	})

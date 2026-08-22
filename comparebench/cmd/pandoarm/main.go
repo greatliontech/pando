@@ -31,13 +31,16 @@ func main() {
 	batches := flag.Int("batches", 20000, "apply batches to run (> 0)")
 	epsilon := flag.String("epsilon", "off", "off|mid|high buffering dial")
 	epsilonTrees := flag.String("epsilon-trees", "all", "which versioned trees the epsilon dial applies to: all|index|data (per-tree buffering is a load-bearing engine feature; index-only is the attribution-guided experiment). index|data scope the dial to that ONE tree — other versioned trees keep versioned encoding but no dial. Needs -epsilon != off")
-	pageSize := flag.Int("pagesize", 4096, "page size")
+	// Flag names and output labels (reused-pages=, tree-pages:) keep
+	// their page-era spellings so comparebench/results/* stays
+	// grep/diff-comparable across the corpus; help text says units.
+	pageSize := flag.Int("pagesize", 4096, "allocation unit size in bytes")
 	anchored := flag.Bool("anchored", true, "anchored sync (the raft posture)")
 	ckptEvery := flag.Int("checkpoint-every", 64, "anchored mode: checkpoint cadence in batches (advances the reclaim floor; without it no page is ever reused)")
 	pin := flag.Duration("pin", 0, "hold a snapshot for this long mid-run (measurement 2)")
 	maint := flag.Bool("maintenance", false, "run the engine's background maintenance loop (measurement 2 needs active compaction/release)")
 	maintInterval := flag.Duration("maint-interval", 50*time.Millisecond, "maintenance tick interval")
-	maintBudget := flag.Int("maint-budget", 512, "maintenance compaction budget (pages per step)")
+	maintBudget := flag.Int("maint-budget", 512, "maintenance compaction budget (units per step)")
 	sampleEvery := flag.Int("sample-every", 0, "sample file size every N batches (0 = batches/200) for the growth series")
 	seriesOut := flag.String("series-out", "", "write the (batch,size) series as CSV to this file")
 	withChg := flag.Bool("with-chg", false, "trace writes a change-feed entry per doc write (changed-since-T needs it; NOT write-amp-comparable with runs without it)")
@@ -147,7 +150,7 @@ func main() {
 	}
 
 	_ = os.Remove(*path)
-	opt := pando.Options{Anchored: *anchored, PageSize: *pageSize}
+	opt := pando.Options{Anchored: *anchored, UnitSize: *pageSize}
 	if *maint {
 		opt.Maintenance = &pando.MaintenanceOptions{Interval: *maintInterval, CompactBudget: *maintBudget}
 	}
@@ -670,8 +673,8 @@ func main() {
 		Logical: logicalBytes, Physical: phys, FileSize: fileSize,
 		Elapsed: elapsed, Batches: *batches, Lat: preLat,
 		Extra: append(harness.TraceLines(gen, tcfg, logicalBytes, contentBytes, phys),
-			fmt.Sprintf("reused-pages=%d released-pages=%d (reclaim active iff > 0)", stats.ReusedPages, stats.ReleasedPages),
-			fmt.Sprintf("maint: steps=%d skips=%d tail-free=%d relocated=%d (full walks = steps - skips)", stats.MaintSteps, stats.MaintSkips, stats.MaintTailFree, stats.RelocatedPages),
+			fmt.Sprintf("reused-pages=%d released-pages=%d (reclaim active iff > 0)", stats.ReusedUnits, stats.ReleasedUnits),
+			fmt.Sprintf("maint: steps=%d skips=%d tail-free=%d relocated=%d (full walks = steps - skips)", stats.MaintSteps, stats.MaintSkips, stats.MaintTailFree, stats.RelocatedUnits),
 			treePagesLine(stats, *pageSize),
 			fmt.Sprintf("checkpoints=%d checkpoint-p50=%s checkpoint-p99=%s (cost also inside the triggering batch's sample)", ckptLat.N(), ckptLat.PercentileStr(0.50), ckptLat.PercentileStr(0.99)),
 			fileNote(*readPhase),
@@ -759,24 +762,24 @@ func main() {
 // (registry, retired-page-log segments), the residual being meta
 // slots and checkpoint republication.
 func treePagesLine(st pando.Stats, pageSize int) string {
-	names := slices.Sorted(maps.Keys(st.TreePages))
+	names := slices.Sorted(maps.Keys(st.TreeUnits))
 	var b strings.Builder
 	b.WriteString("tree-pages:")
 	var sum uint64
 	for _, n := range names {
-		p := st.TreePages[n]
+		p := st.TreeUnits[n]
 		sum += p
 		fmt.Fprintf(&b, " %s=%d", n, p)
 	}
-	sum += st.RegistryPages + st.RPLPages
+	sum += st.RegistryUnits + st.RPLUnits
 	fmt.Fprintf(&b, " registry=%d rpl=%d | attributed=%d bytes of %d whole-open written (residual = meta slots + checkpoint republication; tree counts are alloc-time upper bounds, whole-open — not windowable to the pin phases)",
-		st.RegistryPages, st.RPLPages, sum*uint64(pageSize), st.WrittenBytes)
+		st.RegistryUnits, st.RPLUnits, sum*uint64(pageSize), st.WrittenBytes)
 	b.WriteString("\ntree-page-kinds:")
 	for _, n := range names {
-		k := st.TreePageKinds[n]
+		k := st.TreeUnitKinds[n]
 		fmt.Fprintf(&b, " %s=leaf:%d,branch:%d,sidecar:%d,ovf:%d,bulk:%d", n, k.Leaf, k.Branch, k.Sidecar, k.Overflow, k.Bulk)
 	}
-	rk := st.RegistryPageKinds
+	rk := st.RegistryUnitKinds
 	fmt.Fprintf(&b, " registry=leaf:%d,branch:%d,sidecar:%d,ovf:%d,bulk:%d", rk.Leaf, rk.Branch, rk.Sidecar, rk.Overflow, rk.Bulk)
 	b.WriteString(" (kinds sum to each tree's count; a buffered tree's branch column is its buffer churn; page PRODUCTION, not write-path writes — under -maintenance, relocation copies land in the same columns, so bracket against a maintenance-off run to separate them)")
 	return b.String()
@@ -795,7 +798,7 @@ func fileNote(readPhase bool) string {
 // trace.BulkGen so both arms ingest identical bytes.
 func runBulk(path string, n, payload, pageSize int) {
 	_ = os.Remove(path)
-	db, err := pando.Open(path, pando.Options{PageSize: pageSize})
+	db, err := pando.Open(path, pando.Options{UnitSize: pageSize})
 	must(err)
 	pandoEnc := func(dst, logical []byte, ts uint64) []byte {
 		return trace.PandoKey(dst, trace.Op{KS: trace.KSData, Logical: logical, TS: ts})

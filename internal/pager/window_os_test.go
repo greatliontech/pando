@@ -42,7 +42,7 @@ func TestWindowProtectionLifecycleOS(t *testing.T) {
 	if !ok {
 		t.Fatal("window refused on the real vfs")
 	}
-	winOff := int64(id) * int64(p.PageSize())
+	winOff := int64(id) * int64(p.UnitSize())
 	if !writable(buf) {
 		t.Fatal("open window not writable")
 	}
@@ -56,7 +56,7 @@ func TestWindowProtectionLifecycleOS(t *testing.T) {
 		t.Fatal("page after the window run writable")
 	}
 
-	pattern := bytes.Repeat([]byte{0xC7, 0x11}, p.PageSize())
+	pattern := bytes.Repeat([]byte{0xC7, 0x11}, p.UnitSize())
 	copy(buf, pattern)
 	if err := p.Commit(id); err != nil {
 		t.Fatal(err)
@@ -65,7 +65,7 @@ func TestWindowProtectionLifecycleOS(t *testing.T) {
 		t.Fatal("window still writable after commit")
 	}
 	got := p.Page(id)
-	if got == nil || !bytes.Equal(got, pattern[:p.PageSize()]) {
+	if got == nil || !bytes.Equal(got, pattern[:p.UnitSize()]) {
 		t.Fatal("window content wrong through the mapping after commit")
 	}
 
@@ -76,7 +76,7 @@ func TestWindowProtectionLifecycleOS(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := int64(id+2) * int64(p.PageSize()); st.Size() < want {
+	if want := int64(id+2) * int64(p.UnitSize()); st.Size() < want {
 		t.Fatalf("file size %d below the window run's end %d", st.Size(), want)
 	}
 }

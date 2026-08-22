@@ -161,8 +161,8 @@ func TestSweepReclaimsLeak(t *testing.T) {
 	if swept != leak {
 		t.Fatalf("swept %d, want %d", swept, leak)
 	}
-	if got := db.Stats().SweptPages; got != leak {
-		t.Fatalf("SweptPages %d, want %d", got, leak)
+	if got := db.Stats().SweptUnits; got != leak {
+		t.Fatalf("SweptUnits %d, want %d", got, leak)
 	}
 	// A second sweep finds nothing: the first one's own commit is
 	// clean and the reclaimed pages are accounted.
@@ -215,8 +215,8 @@ func TestScrubCleanAndCorrupt(t *testing.T) {
 	if len(rep.Faults) != 0 {
 		t.Fatalf("clean scrub found %d faults: %v", len(rep.Faults), rep.Faults[0])
 	}
-	if rep.Pages == 0 || rep.Runs == 0 {
-		t.Fatalf("scrub covered %d pages, %d runs — fixture exercises nothing", rep.Pages, rep.Runs)
+	if rep.Units == 0 || rep.Runs == 0 {
+		t.Fatalf("scrub covered %d units, %d runs — fixture exercises nothing", rep.Units, rep.Runs)
 	}
 	checkOracle(t, db, oracle)
 	if err := db.Close(); err != nil {
@@ -334,7 +334,7 @@ func TestCompactShrinksFile(t *testing.T) {
 	if after.Size() >= before.Size() {
 		t.Fatalf("file did not shrink: %d -> %d (released %d)", before.Size(), after.Size(), released)
 	}
-	if got := db.Stats().RelocatedPages; got == 0 {
+	if got := db.Stats().RelocatedUnits; got == 0 {
 		t.Fatal("no pages relocated")
 	}
 	checkOracle(t, db, oracle)
@@ -374,7 +374,7 @@ func TestMaintenanceLoop(t *testing.T) {
 	defer db.Close()
 	seedMaint(t, db, 1, 300)
 	deadline := time.Now().Add(5 * time.Second)
-	for db.Stats().RelocatedPages == 0 && db.Stats().Batches < 200 {
+	for db.Stats().RelocatedUnits == 0 && db.Stats().Batches < 200 {
 		if time.Now().After(deadline) {
 			break
 		}
@@ -537,7 +537,7 @@ func TestCompactReleaseAnchored(t *testing.T) {
 	if err := db.Checkpoint(); err != nil {
 		t.Fatal(err)
 	}
-	if got := db.Stats().ReleasedPages; got == 0 {
+	if got := db.Stats().ReleasedUnits; got == 0 {
 		t.Fatal("anchored sync released nothing")
 	}
 	after, err := os.Stat(path)
@@ -663,8 +663,8 @@ func TestSweepQuarantineCycle(t *testing.T) {
 	if db2.Stats().Quarantined != 0 {
 		t.Fatal("sweep did not reset the surfaced count")
 	}
-	if got := db2.Stats().SweptPages; uint64(swept) != got {
-		t.Fatalf("SweptPages %d != swept %d", got, swept)
+	if got := db2.Stats().SweptUnits; uint64(swept) != got {
+		t.Fatalf("SweptUnits %d != swept %d", got, swept)
 	}
 	checkOracle(t, db2, oracle)
 	// The reclaimed space is genuinely reusable: churn and verify.
@@ -790,7 +790,7 @@ func TestCompactIdleWithoutRelease(t *testing.T) {
 	// absence is a broken net, not an environment to tolerate.
 	// (Release checks use lifetime-counter deltas — CompactReport's
 	// Released is lifetime, not per-step.)
-	relBefore := db.Stats().ReleasedPages
+	relBefore := db.Stats().ReleasedUnits
 	rep, err := db.compactStep(8, true, false)
 	if err != nil {
 		t.Fatal(err)
@@ -798,7 +798,7 @@ func TestCompactIdleWithoutRelease(t *testing.T) {
 	if rep.Moved == 0 {
 		t.Fatal("relocation found nothing to move — the treadmill shape this net guards was not constructed")
 	}
-	if db.Stats().ReleasedPages != relBefore {
+	if db.Stats().ReleasedUnits != relBefore {
 		t.Fatal("the step released — not the fruitless shape this net guards")
 	}
 	st := db.Stats()
@@ -842,12 +842,12 @@ func TestCompactIdleWithoutRelease(t *testing.T) {
 		t.Fatal(err)
 	}
 	released := false
-	relBase := db.Stats().ReleasedPages
+	relBase := db.Stats().ReleasedUnits
 	for i := 0; i < 200 && !released; i++ {
 		if _, err := db.compactStep(256, true, false); err != nil {
 			t.Fatal(err)
 		}
-		released = db.Stats().ReleasedPages > relBase
+		released = db.Stats().ReleasedUnits > relBase
 	}
 	if !released {
 		t.Fatal("drop-fed compaction never released — restoration leg not exercised")

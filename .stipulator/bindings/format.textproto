@@ -81,3 +81,12 @@ bindings {
   role: BINDING_ROLE_TESTS
   shape_hash: "cf74d5a23f1f41cafb2c0343ee52e7225131dcf021da0425cba73e0eb1937975"
 }
+
+bindings {
+  requirement_id: "REQ-format-units"
+  content_hash: "edfcb6f9cdafa374e6b8c19f495fa2d9ab2437fd9d3c6f917ee19b2ab7af3f9d"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestOpenUnitSizeGate"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "11e43701903ce89ae11590b00d43afe185fa46426faae5cbd56e6732d6b576b2"
+}

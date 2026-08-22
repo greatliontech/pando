@@ -32,11 +32,11 @@ func TestShardFoldPublishes(t *testing.T) {
 			s := shards[w]
 			for i := 0; i < 50; i++ {
 				id, buf := s.AllocPage()
-				copy(buf, payload(p.PageSize(), w+1, i))
+				copy(buf, payload(p.UnitSize(), w+1, i))
 				roots[w] = id
 			}
 			// An extent per worker too.
-			head, hb, content := s.AllocExtent(uint64(p.PageSize() + 100))
+			head, hb, content := s.AllocExtent(uint64(p.UnitSize() + 100))
 			clear(hb)
 			hb[0] = 0x06
 			for j := range content {
@@ -69,8 +69,8 @@ func TestShardFoldPublishes(t *testing.T) {
 	for w := 0; w < workers; w++ {
 		// The trailing 8 bytes hold the commit-stamped digest.
 		got := rp.Page(roots[w])
-		want := payload(rp.PageSize(), w+1, 49)
-		if got == nil || !bytes.Equal(got[:rp.PageSize()-8], want[:rp.PageSize()-8]) {
+		want := payload(rp.UnitSize(), w+1, 49)
+		if got == nil || !bytes.Equal(got[:rp.UnitSize()-8], want[:rp.UnitSize()-8]) {
 			t.Fatalf("worker %d root page wrong after recovery", w)
 		}
 		if err := rp.VerifyPage(roots[w]); err != nil {
@@ -86,7 +86,7 @@ func TestShardRollbackRetires(t *testing.T) {
 	p, _ := openMem(t, Options{})
 	s := p.NewShard()
 	keep, kb := s.AllocPage()
-	copy(kb, payload(p.PageSize(), 1, 0))
+	copy(kb, payload(p.UnitSize(), 1, 0))
 	sp := s.Save()
 	if s.Writable(keep) != nil {
 		t.Fatal("pre-savepoint shard page still writable")
@@ -111,9 +111,9 @@ func TestShardRollbackRetires(t *testing.T) {
 		}
 	}
 	// Reuse: the next batch can pull them.
-	before := p.ReusedPages()
+	before := p.ReusedUnits()
 	got, _ := p.AllocRun(3)
-	if p.ReusedPages() == before {
+	if p.ReusedUnits() == before {
 		t.Fatalf("rolled-back shard pages not reusable (got %d)", got)
 	}
 	p.Abort()
@@ -145,7 +145,7 @@ func TestShardParallelChurn(t *testing.T) {
 				switch i % 5 {
 				case 0, 1, 2:
 					id, b := s.AllocPage()
-					copy(b, payload(p.PageSize(), w, i))
+					copy(b, payload(p.UnitSize(), w, i))
 					last[w] = id
 				case 3:
 					sp := s.Save()
@@ -197,7 +197,7 @@ func TestShardVerifyCommittedUnderChurn(t *testing.T) {
 	ids := make([]node.PageID, 512)
 	for i := range ids {
 		id, b := p.AllocPage()
-		copy(b, payload(p.PageSize(), 7, i))
+		copy(b, payload(p.UnitSize(), 7, i))
 		ids[i] = id
 	}
 	if err := p.Commit(ids[0]); err != nil {
@@ -233,7 +233,7 @@ func TestShardVerifyCommittedUnderChurn(t *testing.T) {
 			} else {
 				for k := 0; k < 512; k++ {
 					_, b := s.AllocPage()
-					copy(b, payload(p.PageSize(), 9, k))
+					copy(b, payload(p.UnitSize(), 9, k))
 				}
 			}
 		}(i, s)
@@ -259,7 +259,7 @@ func TestReleaseAbortRollsBack(t *testing.T) {
 	ids := make([]node.PageID, 64)
 	for i := range ids {
 		id, b := p.AllocPage()
-		copy(b, payload(p.PageSize(), 3, i))
+		copy(b, payload(p.UnitSize(), 3, i))
 		ids[i] = id
 	}
 	if err := p.Commit(ids[0]); err != nil {
@@ -276,7 +276,7 @@ func TestReleaseAbortRollsBack(t *testing.T) {
 	p.MaintDrainLog()
 	p.ArmRelease()
 	_, b := p.AllocPage()
-	copy(b, payload(p.PageSize(), 4, 0))
+	copy(b, payload(p.UnitSize(), 4, 0))
 	v.failNext(1) // first effectful commit op fails
 	if err := p.Commit(ids[0]); err == nil {
 		t.Fatal("commit succeeded through an injected failure")
@@ -285,12 +285,12 @@ func TestReleaseAbortRollsBack(t *testing.T) {
 	if got := p.HighWater(); got != hw {
 		t.Fatalf("abort left the frontier at %d, want %d", got, hw)
 	}
-	if got := p.ReleasedPages(); got != 0 {
+	if got := p.ReleasedUnits(); got != 0 {
 		t.Fatalf("aborted release counted %d pages", got)
 	}
 	// The next successful commit must not shrink from stale state.
 	id2, b2 := p.AllocPage()
-	copy(b2, payload(p.PageSize(), 5, 0))
+	copy(b2, payload(p.UnitSize(), 5, 0))
 	if err := p.Commit(id2); err != nil {
 		t.Fatal(err)
 	}
@@ -316,7 +316,7 @@ func TestReleaseShrinkForfeitOnGrowth(t *testing.T) {
 	ids := make([]node.PageID, 64)
 	for i := range ids {
 		id, b := p.AllocPage()
-		copy(b, payload(p.PageSize(), 6, i))
+		copy(b, payload(p.UnitSize(), 6, i))
 		ids[i] = id
 	}
 	if err := p.Commit(ids[0]); err != nil {
@@ -341,7 +341,7 @@ func TestReleaseShrinkForfeitOnGrowth(t *testing.T) {
 		p.MaintDrainLog()
 		p.ArmRelease()
 		_, b := p.AllocPage()
-		copy(b, payload(p.PageSize(), 7, r))
+		copy(b, payload(p.UnitSize(), 7, r))
 		if err := p.Commit(ids[0]); err != nil {
 			t.Fatal(err)
 		}
@@ -358,11 +358,11 @@ func TestReleaseShrinkForfeitOnGrowth(t *testing.T) {
 	// the public surface would need the tail free at just the right
 	// commit — the guard under test is applyShrink's own, so the
 	// white-box injection tests precisely it).
-	p.pendingShrink = int64(released) * int64(p.PageSize())
+	p.pendingShrink = int64(released) * int64(p.UnitSize())
 	var last node.PageID
 	for i := 0; i < 128; i++ {
 		id, bb := p.AllocPage()
-		copy(bb, payload(p.PageSize(), 8, i))
+		copy(bb, payload(p.UnitSize(), 8, i))
 		last = id
 	}
 	if err := p.Commit(last); err != nil {
@@ -396,7 +396,7 @@ func TestReleaseStraddleSplit(t *testing.T) {
 	ids := make([]node.PageID, 48)
 	for i := range ids {
 		id, b := p.AllocPage()
-		copy(b, payload(p.PageSize(), 1, i))
+		copy(b, payload(p.UnitSize(), 1, i))
 		ids[i] = id
 	}
 	if err := p.Commit(ids[0]); err != nil {
@@ -423,7 +423,7 @@ func TestReleaseStraddleSplit(t *testing.T) {
 		}
 		p.ArmRelease()
 		_, b := p.AllocPage()
-		copy(b, payload(p.PageSize(), 2, r))
+		copy(b, payload(p.UnitSize(), 2, r))
 		if err := p.Commit(ids[0]); err != nil {
 			t.Fatal(err)
 		}
@@ -436,7 +436,7 @@ func TestReleaseStraddleSplit(t *testing.T) {
 			t.Fatalf("page id %d allocated twice", id)
 		}
 		seen[id] = struct{}{}
-		copy(b, payload(p.PageSize(), 3, i))
+		copy(b, payload(p.UnitSize(), 3, i))
 	}
 	if err := p.Commit(ids[0]); err != nil {
 		t.Fatal(err)
@@ -453,7 +453,7 @@ func TestReleaseShrinkDefersForPins(t *testing.T) {
 	ids := make([]node.PageID, 48)
 	for i := range ids {
 		id, b := p.AllocPage()
-		copy(b, payload(p.PageSize(), 1, i))
+		copy(b, payload(p.UnitSize(), 1, i))
 		ids[i] = id
 	}
 	if err := p.Commit(ids[0]); err != nil {
@@ -477,7 +477,7 @@ func TestReleaseShrinkDefersForPins(t *testing.T) {
 			p.ArmRelease()
 		}
 		id, b := p.AllocPage()
-		copy(b, payload(p.PageSize(), gen, r))
+		copy(b, payload(p.UnitSize(), gen, r))
 		if prev != 0 {
 			p.Retire(prev) // the harness must not leak its own tail pages
 		}

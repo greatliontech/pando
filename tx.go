@@ -187,9 +187,9 @@ func (tx *Tx) reset(db *DB, r tree.PageReader, w tree.PageWriter, regRoot node.P
 		tx.open = map[string]*Tree{}
 	}
 	regLeaf, regBranch := tree.RegistryLayouts()
-	cfg := tree.RegistryConfig(db.p.PageSize(), db.p.Checksums())
+	cfg := tree.RegistryConfig(db.p.UnitSize(), db.p.Checksums())
 	if w != nil {
-		tx.reg.ResetWriter(cfg, regLeaf, regBranch, regRoot, w, &db.regPages)
+		tx.reg.ResetWriter(cfg, regLeaf, regBranch, regRoot, w, &db.regUnits)
 	} else {
 		tx.reg.ResetReader(cfg, regLeaf, regBranch, regRoot, r)
 	}
@@ -210,7 +210,7 @@ func (tx *Tx) resetScoped(db *DB, rw tree.PageWriter, regRoot node.PageID, seq u
 		tx.open = map[string]*Tree{}
 	}
 	regLeaf, regBranch := tree.RegistryLayouts()
-	cfg := tree.RegistryConfig(db.p.PageSize(), db.p.Checksums())
+	cfg := tree.RegistryConfig(db.p.UnitSize(), db.p.Checksums())
 	tx.reg.ResetReader(cfg, regLeaf, regBranch, regRoot, rw)
 }
 
@@ -320,7 +320,7 @@ func layoutsOf(rec tree.RegRecord) (tree.Leaf, tree.Branch, error) {
 
 func (tx *Tx) nodeConfig(rec tree.RegRecord) node.Config {
 	return node.Config{
-		PageSize:     tx.db.p.PageSize(),
+		PageSize:     tx.db.p.UnitSize(),
 		GroupTarget:  int(rec.GroupTarget),
 		SuffixWidth:  int(rec.SuffixWidth),
 		Checksums:    tx.db.p.Checksums(),
@@ -393,7 +393,7 @@ func (tx *Tx) Tree(name string) (*Tree, error) {
 	}
 	t := tx.allocTree()
 	if tx.w != nil {
-		t.ResetWriter(ent.cfg, ent.leaf, ent.branch, ent.rec.Root, tx.w, tx.db.treePageCounter(name))
+		t.ResetWriter(ent.cfg, ent.leaf, ent.branch, ent.rec.Root, tx.w, tx.db.treeUnitCounter(name))
 	} else {
 		t.ResetReader(ent.cfg, ent.leaf, ent.branch, ent.rec.Root, tx.r)
 	}
@@ -467,7 +467,7 @@ func (tx *Tx) CreateTree(name string, cfg TreeConfig) (*Tree, error) {
 		return nil, err
 	}
 	t := tx.allocTree()
-	t.ResetWriter(nc, l, b, 0, tx.w, tx.db.treePageCounter(name))
+	t.ResetWriter(nc, l, b, 0, tx.w, tx.db.treeUnitCounter(name))
 	h := tx.allocHandle()
 	*h = Tree{tx: tx, name: name, rec: rec, t: t}
 	tx.open[name] = h
@@ -475,7 +475,7 @@ func (tx *Tx) CreateTree(name string, cfg TreeConfig) (*Tree, error) {
 }
 
 // DropTree removes the named tree in this transaction: its registry
-// entry is deleted and every page it reaches — interior, leaves, key
+// entry is deleted and every unit it reaches — interior, leaves, key
 // and value extents — is retired in the same commit, by structural
 // walk rather than per-key deletion. Open handles on the tree become
 // invalid; the drop commits with the batch or rolls back with the
@@ -551,7 +551,7 @@ func (t *Tree) Load(next func() (key, val []byte, ok bool, err error)) error {
 // DeleteRange removes every key k with lo <= k < hi — the structural
 // range delete: subtrees strictly inside the range retire wholesale
 // (zone purge, changelog pruning), only the boundary paths are
-// rewritten, and work is proportional to the retired pages plus the
+// rewritten, and work is proportional to the retired units plus the
 // boundary entries. nil lo means from the start, nil hi through the
 // end; an empty range is a no-op. Like every write, nothing is
 // visible until the transaction commits.
@@ -647,7 +647,7 @@ func (tx *Tx) restore(s txSnap) {
 			panic(fmt.Sprintf("pando: rollback cannot rebuild %q: %v", name, err))
 		}
 		t := tx.allocTree()
-		t.ResetWriter(tx.nodeConfig(rec), l, b, s.roots[i], tx.w, tx.db.treePageCounter(name))
+		t.ResetWriter(tx.nodeConfig(rec), l, b, s.roots[i], tx.w, tx.db.treeUnitCounter(name))
 		t.SetRoot(s.roots[i], s.dirty[i])
 		h := tx.allocHandle()
 		*h = Tree{tx: tx, name: name, rec: rec, t: t}

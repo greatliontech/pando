@@ -171,7 +171,7 @@ func TestSnapshotHoldsFloor(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if got := db.Stats().ReleasedPages; got != 0 {
+	if got := db.Stats().ReleasedUnits; got != 0 {
 		t.Fatalf("released %d pages behind an open snapshot", got)
 	}
 	// The pinned state still reads t1 in full.
@@ -191,12 +191,12 @@ func TestSnapshotHoldsFloor(t *testing.T) {
 	if err := sn.Close(); err != nil {
 		t.Fatal(err)
 	}
-	for i := 0; i < 20 && db.Stats().ReleasedPages == 0; i++ {
+	for i := 0; i < 20 && db.Stats().ReleasedUnits == 0; i++ {
 		if _, err := db.CompactStep(256); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if db.Stats().ReleasedPages == 0 {
+	if db.Stats().ReleasedUnits == 0 {
 		t.Fatal("release never resumed after the snapshot closed")
 	}
 	checkOracle(t, db, oracle)

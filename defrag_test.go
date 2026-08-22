@@ -484,7 +484,7 @@ func TestDefragCoexistsWithCompaction(t *testing.T) {
 		}
 	}
 
-	relA, relB := dbA.Stats().ReleasedPages, dbB.Stats().ReleasedPages
+	relA, relB := dbA.Stats().ReleasedUnits, dbB.Stats().ReleasedUnits
 	hwA, hwB := dbA.p.HighWater(), dbB.p.HighWater()
 	// The pair may trade some release for packing, but a starved
 	// compactor collapses both numbers together (measured: released

@@ -88,6 +88,13 @@ are scheduled from the issues ledger by user decision.
   -bench <X> -benchtime=300ms -count=10`, summarize with benchstat.
   Governor is already set to performance. Cross-run absolute numbers on
   ANY machine are not comparable — only within-run.
+  **Box workflow:** pre-commit measurement runs on the WORKING TREE —
+  `rsync -az --delete --exclude .git -e "ssh -i ~/.ssh/id" ./
+  root@95.217.193.82:/root/pando-full/` — because a change set's
+  numbers ride its commit message, so they must exist before the
+  commit. Commits (post-convergence) push to both remotes; the `box`
+  remote's key rides repo-local `git config core.sshCommand "ssh -i
+  ~/.ssh/id"` — per-clone config, re-set it on a fresh clone.
 - **pew** (benchmark provenance, `../pew`) is not installed yet;
   **gomutant** is available.
 - **DST tier** (live): `scripts/test-dst.sh` runs the real engine in

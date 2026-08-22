@@ -99,8 +99,12 @@ func init() { poisonRecycled = true }
 
 var errCrashed = errors.New("memVFS: crashed")
 
-func newMemVFS() *memVFS {
-	const capacity = 1 << 24
+func newMemVFS() *memVFS { return newMemVFSSized(1 << 24) }
+
+// newMemVFSSized backs the few benchmarks whose workloads outgrow the
+// default 16 MiB bubble (a measured-divergence arm fails LOUDLY at
+// the capacity rather than silently truncating).
+func newMemVFSSized(capacity int64) *memVFS {
 	return &memVFS{
 		crashAt:  -1,
 		maxSize:  capacity,
@@ -164,6 +168,21 @@ func (v *memVFS) Pwrite(b []byte, off int64) error {
 	return nil
 }
 
+// pageRange clamps dirty page pg to the written extent — the ONE
+// home of the page/hi clamp its per-page copy sites (Sync's dirty
+// writeback, rebootSubset's draws) share; reboot copies [:hi]
+// wholesale and needs none.
+func (v *memVFS) pageRange(pg int64) (lo, hi int64, ok bool) {
+	lo, hi = pg*4096, (pg+1)*4096
+	if lo >= v.hi {
+		return 0, 0, false
+	}
+	if hi > v.hi {
+		hi = v.hi
+	}
+	return lo, hi, true
+}
+
 // markDirty records the written range's 4 KiB pages as
 // writeback-undecided until the next Sync.
 func (v *memVFS) markDirty(off, n int64) {
@@ -183,8 +202,27 @@ func (v *memVFS) Sync() error {
 		v.syncedOpenWindows = true
 	}
 	v.checkClosed()
-	copy(v.durable[:v.hi], v.volatile[:v.hi])
+	// Writeback is DIRTY-PAGE granular, like the real page cache — the
+	// dirty ledger is load-bearing here exactly as it is for the
+	// subset-persistence draws: a write channel that skipped marking
+	// would leave durable stale past this barrier and fail recovery
+	// in the crash sweeps. (A whole-file copy here once cost O(file)
+	// per barrier and drowned every benchmark over this vfs.)
+	for pg := range v.dirty {
+		if lo, hi, ok := v.pageRange(pg); ok {
+			copy(v.durable[lo:hi], v.volatile[lo:hi])
+		}
+	}
 	clear(v.dirty)
+	// Pages under a still-open window stay dirty ACROSS the barrier:
+	// the mapping can redirty them at any moment (a mid-batch
+	// checkpoint legitimately syncs with a window open), so clearing
+	// them would let a later barrier miss post-sync window writes —
+	// the whole-file copy this writeback replaced masked exactly
+	// that hole, in the subset draws too.
+	for r := range v.openRanges {
+		v.markDirty(r[0], r[1])
+	}
 	if v.size < v.hi {
 		// The barrier makes an earlier shrink durable: reboot sizes
 		// from hi, so hi tracks the synced size downward too.
@@ -207,6 +245,12 @@ func (v *memVFS) Truncate(size int64) error {
 		for i := size; i < v.size; i++ {
 			v.volatile[i] = 0
 		}
+		// The zeroed tail is a WRITE: it must reach durable at the
+		// next barrier, or a shrink-then-regrow would read
+		// pre-truncate bytes post-crash where a real filesystem
+		// serves zeros — dirty-granular Sync propagates only what
+		// the ledger names.
+		v.markDirty(size, v.size-size)
 		v.forgetClosed(size, v.size-size)
 	}
 	v.size = size
@@ -337,13 +381,16 @@ func (v *memVFS) corrupt(off int64) {
 func (v *memVFS) reset() {
 	clear(v.durable[:v.hi])
 	clear(v.volatile[:v.hi])
+	clear(v.dirty)
+	v.closed, v.openRanges = nil, nil
+	v.openWins = 0
 	v.hi, v.size, v.ops, v.crashed = 0, 0, 0, false
 }
 
 // reboot returns a fresh vfs over the durable image — what a crash and
 // restart would find. The volatile (page-cache) layer is discarded.
 func (v *memVFS) reboot() *memVFS {
-	nv := newMemVFS()
+	nv := newMemVFSSized(v.maxSize)
 	copy(nv.durable[:v.hi], v.durable[:v.hi])
 	copy(nv.volatile[:v.hi], v.durable[:v.hi])
 	nv.hi = v.hi
@@ -363,7 +410,7 @@ func (v *memVFS) reboot() *memVFS {
 // Harness cap: each sweep samples a handful of seeds out of up to
 // 3^|dirty| persistence subsets per crash point.
 func (v *memVFS) rebootSubset(subsetSeed uint64) *memVFS {
-	nv := newMemVFS()
+	nv := newMemVFSSized(v.maxSize)
 	copy(nv.durable[:v.hi], v.durable[:v.hi])
 	// Deterministic per (seed, page): a small xorshift chain, drawn in
 	// sorted page order so the outcome is a pure function of the seed
@@ -386,12 +433,9 @@ func (v *memVFS) rebootSubset(subsetSeed uint64) *memVFS {
 		return int64(rng % uint64(n))
 	}
 	for _, pg := range pages {
-		lo, hi := pg*4096, (pg+1)*4096
-		if lo >= v.hi {
+		lo, hi, ok := v.pageRange(pg)
+		if !ok {
 			continue
-		}
-		if hi > v.hi {
-			hi = v.hi
 		}
 		switch draw(3) {
 		case 0:
@@ -407,6 +451,48 @@ func (v *memVFS) rebootSubset(subsetSeed uint64) *memVFS {
 	nv.hi = v.hi
 	nv.size = v.hi
 	return nv
+}
+
+// TestMemVFSShrinkZerosDurable pins the harness model on the
+// shrink-then-regrow path: a truncate shrink's zeroed tail is a
+// WRITE, so after the barrier the durable image — and any post-crash
+// reboot — reads zeros there, exactly as a real filesystem serves a
+// re-grown hole. Dirty-granular writeback once missed this: durable
+// kept pre-truncate bytes and a post-crash read served a plausible
+// stale page instead of zeros.
+func TestMemVFSShrinkZerosDurable(t *testing.T) {
+	v := newMemVFS()
+	if err := v.Truncate(8192); err != nil {
+		t.Fatal(err)
+	}
+	blk := make([]byte, 8192)
+	for i := range blk {
+		blk[i] = 0xAA
+	}
+	if err := v.Pwrite(blk, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.Truncate(4096); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.Truncate(12288); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	if got := v.durable[4096]; got != 0 {
+		t.Fatalf("durable re-grown hole reads %#x, want 0", got)
+	}
+	if got := v.reboot().volatile[4096]; got != 0 {
+		t.Fatalf("post-crash re-grown hole reads %#x, want 0", got)
+	}
 }
 
 // liveVFS returns a pass-through (never crashing) memVFS view sharing
@@ -428,8 +514,8 @@ func payload(unitSize int, gen, idx int) []byte {
 func commitGen(t *testing.T, p *Pager, gen int) (node.PageID, error) {
 	t.Helper()
 	id, buf := p.AllocRun(2)
-	copy(buf[:p.PageSize()], payload(p.PageSize(), gen, 0))
-	copy(buf[p.PageSize():], payload(p.PageSize(), gen, 1))
+	copy(buf[:p.UnitSize()], payload(p.UnitSize(), gen, 0))
+	copy(buf[p.UnitSize():], payload(p.UnitSize(), gen, 1))
 	return id, p.Commit(id)
 }
 
@@ -457,7 +543,7 @@ func checkState(t *testing.T, p *Pager, genRoots map[node.PageID]int) int {
 		if got == nil {
 			t.Fatalf("gen %d page %d unreadable after recovery", gen, idx)
 		}
-		if !bytes.Equal(got, payload(p.PageSize(), gen, idx)) {
+		if !bytes.Equal(got, payload(p.UnitSize(), gen, idx)) {
 			t.Fatalf("gen %d page %d content mismatch after recovery", gen, idx)
 		}
 	}
@@ -470,7 +556,7 @@ func checkState(t *testing.T, p *Pager, genRoots map[node.PageID]int) int {
 		}
 		for idx := 0; idx < 2; idx++ {
 			got := p.Page(r + node.PageID(idx))
-			if got == nil || !bytes.Equal(got, payload(p.PageSize(), g, idx)) {
+			if got == nil || !bytes.Equal(got, payload(p.UnitSize(), g, idx)) {
 				t.Fatalf("older durable gen %d page %d lost or altered (recovered gen %d)", g, idx, gen)
 			}
 		}
@@ -712,8 +798,8 @@ func TestRecoveryNonDefaultUnitSize(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rp.PageSize() != 2048 {
-		t.Fatalf("recovered unit size %d, want 2048", rp.PageSize())
+	if rp.UnitSize() != 2048 {
+		t.Fatalf("recovered unit size %d, want 2048", rp.UnitSize())
 	}
 	if rp.Root() != root {
 		t.Fatalf("recovered root %d, want %d — the slot-B commit vanished", rp.Root(), root)
@@ -1041,7 +1127,7 @@ func TestReleaseCrashSchedule(t *testing.T) {
 	if got := releaseWorkload(t, p); got != 5 {
 		t.Fatalf("golden run stopped at gen %d", got)
 	}
-	if p.ReleasedPages() == 0 {
+	if p.ReleasedUnits() == 0 {
 		t.Fatal("golden run released nothing; the schedule exercises no release")
 	}
 	totalOps := golden.ops

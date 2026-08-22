@@ -13,7 +13,7 @@ var ErrSnapshotClosed = errors.New("pando: snapshot closed")
 // Snapshot is a long-lived pinned read view of one committed state:
 // reads through it observe that state regardless of later commits,
 // and every borrowed slice stays valid until Close. An open snapshot
-// keeps every page its state references off-limits to reuse and
+// keeps every unit its state references off-limits to reuse and
 // compaction; churn born after the pin recycles normally, so the
 // space cost of holding one is bounded by the pinned state plus its
 // unreclaimed history, not by ongoing writes — still, hold snapshots

@@ -240,7 +240,7 @@ type Pager struct {
 	gatePins    []uint64
 	pendingRPL  *rplUpdate
 	quarantined atomic.Uint64 // read and reset off the write path
-	reusedPages uint64
+	reusedUnits uint64
 
 	// Maintenance state. The exclusion [exclLo, exclHi), when set
 	// (exclHi != 0), bars reuse allocation from handing back ids
@@ -284,21 +284,21 @@ type Pager struct {
 	stagedShrink    int64
 	stagedReleased  uint64
 	pendingShrink   int64         // 0 = none; owed once a publish promoted it
-	pendingReleased uint64        // pages the owed release freed
-	releasedPages   atomic.Uint64 // read off the write path
+	pendingReleased uint64        // units the owed release freed
+	releasedUnits   atomic.Uint64 // read off the write path
 	// writtenBytes counts physical bytes the engine wrote — page
 	// writes (map-window pages included: their bytes hit the file
 	// through the mapping) and meta-slot writes — the
 	// write-amplification numerator. Fsync-only barriers write
 	// nothing and add nothing.
 	writtenBytes atomic.Uint64
-	rplPages     atomic.Uint64
-	// listedPages mirrors the durable chain's unconsumed page count
+	rplUnits     atomic.Uint64
+	// listedUnits mirrors the durable chain's unconsumed unit count
 	// for off-write-path readers (the health surface): recomputed
 	// from the single source (the chain) at every publish and at
 	// open — a published snapshot, never incrementally maintained,
 	// so it cannot drift.
-	listedPages atomic.Uint64
+	listedUnits atomic.Uint64
 	// anchorMeta is the anchor state's full meta — the recovery
 	// target's roots, retained for the sweep's acquirable-state walk
 	// (the anchor seq alone cannot name the state's registry root).
@@ -422,7 +422,7 @@ func Open(path string, opt Options) (*Pager, error) {
 	p.anchorMeta = p.meta
 	// The retired-page log loads through the mapping, so only now.
 	p.loadRPL()
-	p.listedPages.Store(p.sumListed())
+	p.listedUnits.Store(p.sumListed())
 	return p, nil
 }
 
@@ -539,8 +539,8 @@ func (p *Pager) readAt(b []byte, off int64) error {
 	return p.f.Unmap(m)
 }
 
-// PageSize reports the database's page size.
-func (p *Pager) PageSize() int { return p.unitSize }
+// UnitSize reports the database's allocation unit in bytes.
+func (p *Pager) UnitSize() int { return p.unitSize }
 
 // Meta returns the last durable commit's meta.
 func (p *Pager) Meta() file.Meta { return p.meta }
@@ -723,11 +723,11 @@ func (p *Pager) AllocRun(n int) (node.PageID, []byte) {
 	return id, p.register(id, n, false, nil)
 }
 
-// ReusedPages counts pages the batch allocators served from the
+// ReusedUnits counts units the batch allocators served from the
 // retired-page log across this open — an over-approximation of durable
-// reuse (rolled-back batches count too); the log's own segment-page
+// reuse (rolled-back batches count too); the log's own segment-run
 // peeling is not counted.
-func (p *Pager) ReusedPages() uint64 { return p.reusedPages }
+func (p *Pager) ReusedUnits() uint64 { return p.reusedUnits }
 
 // allocFresh allocates n consecutive pages at the high-water mark,
 // never touching the free pool. The retired-page log's own segments
@@ -784,7 +784,7 @@ func (p *Pager) register(id node.PageID, n int, reused bool, buf []byte) []byte 
 		p.slab = append(p.slab, buf)
 	}
 	if reused {
-		p.reusedPages += uint64(n)
+		p.reusedUnits += uint64(n)
 	}
 	if p.trackAllocs {
 		// The batch publishes at meta.Seq+1; reuse is rebirth, so the
@@ -1284,7 +1284,7 @@ func (p *Pager) applyShrink() {
 	// slot-writing moment consumed it, truncating to the stale target
 	// would chop committed pages; the shrink is simply forfeited (the
 	// release itself was already durable with its slot).
-	p.releasedPages.Add(p.pendingReleased)
+	p.releasedUnits.Add(p.pendingReleased)
 	p.pendingReleased = 0
 	if p.pendingShrink == 0 {
 		return
@@ -1520,9 +1520,10 @@ func (p *Pager) MaintCanAllocPooled(n, extra int) bool {
 }
 
 // maintWindow reports the pool's below-bound servable window: whether
-// a contiguous below-bound run of at least n pages exists, and the
-// total below-bound page count.
+// a contiguous below-bound run of at least n units exists, and the
+// total below-bound servable unit count.
 func (p *Pager) maintWindow(n int) (run bool, total int) {
+	bu := p.blockUnits()
 	for _, r := range p.poolRuns() {
 		if r.n == 0 {
 			continue
@@ -1530,16 +1531,16 @@ func (p *Pager) maintWindow(n int) (run bool, total int) {
 		// The shared servable-subrange walk, so the pre-flight agrees
 		// with the take: a run starting inside an interior bar still
 		// counts its unbarred remainder.
+		// Placement-honest capacity: at sub-block units only whole
+		// blocks serve (the enumerator already aligned s up), so the
+		// countable width floors to whole blocks — and a floored
+		// width answering the RAW demand is exact (w is a block
+		// multiple, so w >= n iff w >= the rounded demand); the
+		// judge agrees with allocUnits, the placer.
 		p.servableSubranges(r.first, r.first+node.PageID(r.n), func(s, e node.PageID) bool {
-			// Placement-honest capacity: at sub-block units only whole
-			// blocks serve (the enumerator already aligned s up), so
-			// the countable width is the aligned interior's whole
-			// blocks and the run test uses the ROUNDED demand — the
-			// judge agrees with allocUnits, the placer.
-			bu := p.blockUnits()
 			w := int(e-s) / bu * bu
 			total += w
-			if w >= p.roundUpBlocks(n) {
+			if w >= n {
 				run = true
 			}
 			return true
@@ -1548,23 +1549,23 @@ func (p *Pager) maintWindow(n int) (run bool, total int) {
 	return run, total
 }
 
-// RPLPages reports retired-page-log storage composed this open, in
+// RPLUnits reports retired-page-log storage composed this open, in
 // UNITS (a segment costs one whole 4 KiB run: blockUnits per segment)
 // — physical page writes attributed to no tree (the dominant
 // non-tree term of the write-attribution residual; scales with
 // retirement churn).
-func (p *Pager) RPLPages() uint64 { return p.rplPages.Load() }
+func (p *Pager) RPLUnits() uint64 { return p.rplUnits.Load() }
 
 // WrittenBytes reports physical bytes written this open — page and
 // meta-slot writes, map-window pages included. The write-amplification
 // numerator against a workload's logical bytes.
 func (p *Pager) WrittenBytes() uint64 { return p.writtenBytes.Load() }
 
-// ListedPages reports the durable reclaim backlog: pages listed in
+// ListedUnits reports the durable reclaim backlog: units listed in
 // the retired-page log awaiting reuse or release. One of the health
 // surface's two write-pressure classes (the other is the write-queue
 // backlog, reported at the engine tier).
-func (p *Pager) ListedPages() uint64 { return p.listedPages.Load() }
+func (p *Pager) ListedUnits() uint64 { return p.listedUnits.Load() }
 
 // ReleaseOwed reports release state awaiting a slot-writing moment —
 // an owed shrink, or staged state an in-flight commit would promote.
@@ -1577,8 +1578,8 @@ func (p *Pager) ReleaseOwed() bool {
 // the frontier over the pool-held tail and shrink the file.
 func (p *Pager) ArmRelease() { p.releaseArmed = true }
 
-// ReleasedPages reports pages released by frontier lowering this open.
-func (p *Pager) ReleasedPages() uint64 { return p.releasedPages.Load() }
+// ReleasedUnits reports units released by frontier lowering this open.
+func (p *Pager) ReleasedUnits() uint64 { return p.releasedUnits.Load() }
 
 // MaintStates returns the metas of every acquirable state: the
 // current published state, the anchor (recovery's landing), and every
@@ -1643,8 +1644,8 @@ func (p *Pager) BatchReach(listed func(first node.PageID, count int)) {
 // HighWater is the allocation frontier (first unallocated page id).
 func (p *Pager) HighWater() node.PageID { return p.highWater }
 
-// MetaPageCount is the reserved meta region's extent in unit ids.
-func (p *Pager) MetaPageCount() node.PageID { return p.metaUnits() }
+// MetaUnitCount is the reserved meta region's extent in unit ids.
+func (p *Pager) MetaUnitCount() node.PageID { return p.metaUnits() }
 
 // ResetQuarantined clears the surfaced quarantine count — the sweep's
 // completion, having re-entered the leaked pages.
@@ -1686,7 +1687,7 @@ func (p *Pager) finishPublish() {
 	// Window pages' bytes hit the file through the mapping, not
 	// Pwrite: counted here, once per successful publish.
 	p.writtenBytes.Add(uint64(len(p.winPages)) * uint64(p.unitSize))
-	p.listedPages.Store(p.sumListed())
+	p.listedUnits.Store(p.sumListed())
 	p.recycle()
 }
 

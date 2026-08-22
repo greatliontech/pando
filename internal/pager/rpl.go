@@ -1223,7 +1223,7 @@ func (p *Pager) composeRPL(seq uint64) rplUpdate {
 			id = peeled[used]
 			used++
 			// Commit-time segment storage: not a batch reuse for
-			// Writable's purposes and not counted in ReusedPages
+			// Writable's purposes and not counted in ReusedUnits
 			// (which reports the batch's own allocations).
 			buf = p.register(id, p.blockUnits(), false, nil)
 		} else {
@@ -1239,7 +1239,7 @@ func (p *Pager) composeRPL(seq uint64) rplUpdate {
 		// no tree — the write-attribution surface reports them so the
 		// residual identity closes (they scale with churn, the very
 		// thing per-tree attribution explains).
-		p.rplPages.Add(uint64(p.blockUnits()))
+		p.rplUnits.Add(uint64(p.blockUnits()))
 		if n == len(entries) && used < len(peeled) {
 			// This segment drains the entries: fold the remaining
 			// unused peel in now if it fits, rather than paying an

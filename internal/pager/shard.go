@@ -80,7 +80,7 @@ func (p *Pager) allocSpan(n int) (node.PageID, bool) {
 	defer p.allocMu.Unlock()
 	id, reused := p.allocUnits(n)
 	if reused {
-		p.reusedPages += uint64(n)
+		p.reusedUnits += uint64(n)
 	}
 	return id, reused
 }

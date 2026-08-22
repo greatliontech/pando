@@ -197,8 +197,8 @@ func TestConservationAccounting(t *testing.T) {
 		listed, segs := rplListed(t, p)
 		// The health surface's backlog mirror equals the walked chain:
 		// recomputed-at-publish, so equality here is the no-drift proof.
-		if got, want := p.ListedPages(), uint64(len(listed)); got != want {
-			t.Fatalf("round %d: ListedPages %d, walked chain lists %d", round, got, want)
+		if got, want := p.ListedUnits(), uint64(len(listed)); got != want {
+			t.Fatalf("round %d: ListedUnits %d, walked chain lists %d", round, got, want)
 		}
 		for id := p.metaUnits(); id < node.PageID(p.meta.HighWater); id++ {
 			inLive, inListed, inSeg := live[id], listed[id], segs[id]
@@ -406,8 +406,8 @@ func TestCommitRetryReusesComposition(t *testing.T) {
 func commitChurn(t *testing.T, p *Pager, gen int, prev node.PageID) (node.PageID, error) {
 	t.Helper()
 	id, buf := p.AllocRun(2)
-	copy(buf[:p.PageSize()], payload(p.PageSize(), gen, 0))
-	copy(buf[p.PageSize():], payload(p.PageSize(), gen, 1))
+	copy(buf[:p.UnitSize()], payload(p.UnitSize(), gen, 0))
+	copy(buf[p.UnitSize():], payload(p.UnitSize(), gen, 1))
 	if prev != 0 {
 		p.Retire(prev, prev+1)
 	}
@@ -1211,12 +1211,12 @@ func TestListedPagesSurface(t *testing.T) {
 	if len(p.rpl) < 2 {
 		t.Fatalf("fixture: %d segments, want multi-segment chain", len(p.rpl))
 	}
-	if p.ListedPages() == 0 {
+	if p.ListedUnits() == 0 {
 		t.Fatal("fixture: no backlog listed")
 	}
 	wantListed, _ := rplListed(t, p)
-	if got := p.ListedPages(); got != uint64(len(wantListed)) {
-		t.Fatalf("ListedPages %d, walked chain lists %d", got, len(wantListed))
+	if got := p.ListedUnits(); got != uint64(len(wantListed)) {
+		t.Fatalf("ListedUnits %d, walked chain lists %d", got, len(wantListed))
 	}
 	// (a) reopen: the backlog survives and reports before any commit.
 	if err := p.Close(); err != nil {
@@ -1231,8 +1231,8 @@ func TestListedPagesSurface(t *testing.T) {
 	if len(reListed) == 0 {
 		t.Fatal("fixture: reopened chain empty")
 	}
-	if got := rp.ListedPages(); got != uint64(len(reListed)) {
-		t.Fatalf("reopened ListedPages %d, walked chain lists %d", got, len(reListed))
+	if got := rp.ListedUnits(); got != uint64(len(reListed)) {
+		t.Fatalf("reopened ListedUnits %d, walked chain lists %d", got, len(reListed))
 	}
 	// (b) partial head consumption at a published state: pull a few
 	// entries (small allocations) and commit; drive until the durable
@@ -1249,8 +1249,8 @@ func TestListedPagesSurface(t *testing.T) {
 		if rp.headSkip > 0 {
 			sawSkip = true
 			l, _ := rplListed(t, rp)
-			if got := rp.ListedPages(); got != uint64(len(l)) {
-				t.Fatalf("headSkip=%d: ListedPages %d, walked chain lists %d", rp.headSkip, got, len(l))
+			if got := rp.ListedUnits(); got != uint64(len(l)) {
+				t.Fatalf("headSkip=%d: ListedUnits %d, walked chain lists %d", rp.headSkip, got, len(l))
 			}
 		}
 	}

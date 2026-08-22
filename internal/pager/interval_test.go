@@ -119,7 +119,7 @@ func TestPinnedReadsSurviveChurnReuse(t *testing.T) {
 	defer s.Release(stp)
 
 	prev := churn(t, p, id) // retire the pinned page under the pin
-	reuseBefore := p.ReusedPages()
+	reuseBefore := p.ReusedUnits()
 	for i := 0; i < 60; i++ {
 		prev = churn(t, p, prev)
 		got := s.Page(id)
@@ -127,7 +127,7 @@ func TestPinnedReadsSurviveChurnReuse(t *testing.T) {
 			t.Fatalf("pinned page %d bytes changed under churn at round %d", id, i)
 		}
 	}
-	if p.ReusedPages() == reuseBefore {
+	if p.ReusedUnits() == reuseBefore {
 		t.Fatal("no reuse happened under the pin — the safety property was not exercised")
 	}
 }

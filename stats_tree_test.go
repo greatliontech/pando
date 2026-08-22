@@ -10,10 +10,10 @@ import (
 // pages count separately, reads attribute nothing, and the counts
 // conserve against the engine's total physical bytes — every
 // attributed page is written at least once, so with no aborts or
-// savepoint rollbacks pageSize*(sum(TreePages)+RegistryPages) never
+// savepoint rollbacks pageSize*(sum(TreeUnits)+RegistryUnits) never
 // exceeds WrittenBytes.
 func TestStatsTreePages(t *testing.T) {
-	db, err := Open(filepath.Join(t.TempDir(), "db"), Options{PageSize: 4096})
+	db, err := Open(filepath.Join(t.TempDir(), "db"), Options{UnitSize: 4096})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -110,49 +110,49 @@ func TestStatsTreePages(t *testing.T) {
 	}
 
 	st := db.Stats()
-	if st.TreePages["big"] == 0 || st.TreePages["small"] == 0 {
-		t.Fatalf("expected both trees attributed, got %v", st.TreePages)
+	if st.TreeUnits["big"] == 0 || st.TreeUnits["small"] == 0 {
+		t.Fatalf("expected both trees attributed, got %v", st.TreeUnits)
 	}
 	// The surface identity: every tree's total IS its decomposition's
 	// Total() — both must come from one snapshot, and any later edit
 	// re-splitting the read (or dropping the registry's columns)
 	// breaks this here.
-	for n, total := range st.TreePages {
-		if got := st.TreePageKinds[n].Total(); got != total {
-			t.Fatalf("tree %s: TreePages=%d but TreePageKinds.Total()=%d", n, total, got)
+	for n, total := range st.TreeUnits {
+		if got := st.TreeUnitKinds[n].Total(); got != total {
+			t.Fatalf("tree %s: TreeUnits=%d but TreeUnitKinds.Total()=%d", n, total, got)
 		}
 	}
-	if st.RegistryPageKinds.Total() == 0 || st.RegistryPages != st.RegistryPageKinds.Total() {
-		t.Fatalf("registry decomposition: RegistryPages=%d, RegistryPageKinds=%+v", st.RegistryPages, st.RegistryPageKinds)
+	if st.RegistryUnitKinds.Total() == 0 || st.RegistryUnits != st.RegistryUnitKinds.Total() {
+		t.Fatalf("registry decomposition: RegistryUnits=%d, RegistryUnitKinds=%+v", st.RegistryUnits, st.RegistryUnitKinds)
 	}
-	if st.TreePages["big"] <= st.TreePages["small"] {
-		t.Fatalf("2000 puts attributed %d pages, 1 put %d — attribution not tracking work", st.TreePages["big"], st.TreePages["small"])
+	if st.TreeUnits["big"] <= st.TreeUnits["small"] {
+		t.Fatalf("2000 puts attributed %d pages, 1 put %d — attribution not tracking work", st.TreeUnits["big"], st.TreeUnits["small"])
 	}
-	if st.RegistryPages == 0 {
+	if st.RegistryUnits == 0 {
 		t.Fatal("registry writes (tree creation) attributed nothing")
 	}
 	// The ext tree wrote 8 x 64KB through extent runs: its count must
 	// reflect the runs (>= 8 * 16 pages), not just the node pages.
-	if st.TreePages["ext"] < 128 {
-		t.Fatalf("extent writes under-attributed: ext=%d pages for 512KB of extents", st.TreePages["ext"])
+	if st.TreeUnits["ext"] < 128 {
+		t.Fatalf("extent writes under-attributed: ext=%d pages for 512KB of extents", st.TreeUnits["ext"])
 	}
-	if st.TreePages["buf"] < 1000 {
-		t.Fatalf("buffered tree attributed %d pages for 20000 scattered puts — the buffered allocation paths are under-counted", st.TreePages["buf"])
+	if st.TreeUnits["buf"] < 1000 {
+		t.Fatalf("buffered tree attributed %d pages for 20000 scattered puts — the buffered allocation paths are under-counted", st.TreeUnits["buf"])
 	}
-	if st.TreePages["loaded"] == 0 {
+	if st.TreeUnits["loaded"] == 0 {
 		t.Fatal("bulk-loaded tree attributed nothing")
 	}
 	// Column semantics at the public surface: the extent tree's
 	// volume must land in Overflow and the loaded tree's in Bulk — a
 	// column swap in the Stats copy preserves the sums and only these
 	// per-kind expectations catch it.
-	if k := st.TreePageKinds["ext"]; k.Overflow < 128 {
+	if k := st.TreeUnitKinds["ext"]; k.Overflow < 128 {
 		t.Fatalf("ext tree kinds %+v: 512KB of extent runs not in the Overflow column", k)
 	}
-	if k := st.TreePageKinds["loaded"]; k.Bulk == 0 || k.Leaf != 0 {
+	if k := st.TreeUnitKinds["loaded"]; k.Bulk == 0 || k.Leaf != 0 {
 		t.Fatalf("loaded tree kinds %+v: bulk runs not in the Bulk column", k)
 	}
-	if k := st.TreePageKinds["buf"]; k.Sidecar == 0 {
+	if k := st.TreeUnitKinds["buf"]; k.Sidecar == 0 {
 		t.Fatalf("buf tree kinds %+v: scattered buffered puts produced no Sidecar pages", k)
 	}
 	// Shadowing dominates the overwrite workload: 25 batches
@@ -160,14 +160,14 @@ func TestStatsTreePages(t *testing.T) {
 	// batch, while fresh allocations stop after the first. With the
 	// shadow site dropped the count collapses to those first-batch
 	// allocations (~a dozen); healthy it is hundreds.
-	if st.TreePages["big"] < 100 {
-		t.Fatalf("big=%d pages across 25 overwrite batches — shadow copies not attributed", st.TreePages["big"])
+	if st.TreeUnits["big"] < 100 {
+		t.Fatalf("big=%d pages across 25 overwrite batches — shadow copies not attributed", st.TreeUnits["big"])
 	}
 	var sum uint64
-	for _, p := range st.TreePages {
+	for _, p := range st.TreeUnits {
 		sum += p
 	}
-	attributed := (sum + st.RegistryPages) * 4096
+	attributed := (sum + st.RegistryUnits) * 4096
 	if attributed > st.WrittenBytes {
 		t.Fatalf("attributed bytes %d exceed physical WrittenBytes %d — attribution counts pages the engine never wrote", attributed, st.WrittenBytes)
 	}
@@ -178,7 +178,7 @@ func TestStatsTreePages(t *testing.T) {
 	// EXACT per-site enforcement lives one tier down
 	// (internal/tree TestPageAttributionExact, counter == pager
 	// frontier, no floors).
-	attributed += st.RPLPages * 4096
+	attributed += st.RPLUnits * 4096
 	if attributed*100 < st.WrittenBytes*95 {
 		t.Fatalf("attributed bytes %d below 95%% of WrittenBytes %d — attribution and the residual identity have drifted", attributed, st.WrittenBytes)
 	}
@@ -188,7 +188,7 @@ func TestStatsTreePages(t *testing.T) {
 	// trees (a future scoped fast-path bypassing Tx.Tree would report
 	// zero here, silently, in the workload shape the comparison
 	// drives).
-	beforeBig, beforeSmall := st.TreePages["big"], st.TreePages["small"]
+	beforeBig, beforeSmall := st.TreeUnits["big"], st.TreeUnits["small"]
 	done := make(chan error, 2)
 	go func() {
 		done <- db.UpdateScoped([]string{"big"}, func(tx *Tx) error {
@@ -224,13 +224,13 @@ func TestStatsTreePages(t *testing.T) {
 		}
 	}
 	st = db.Stats()
-	if st.TreePages["big"] <= beforeBig || st.TreePages["small"] <= beforeSmall {
+	if st.TreeUnits["big"] <= beforeBig || st.TreeUnits["small"] <= beforeSmall {
 		t.Fatalf("scoped batches attributed nothing: big %d->%d small %d->%d",
-			beforeBig, st.TreePages["big"], beforeSmall, st.TreePages["small"])
+			beforeBig, st.TreeUnits["big"], beforeSmall, st.TreeUnits["small"])
 	}
 
 	// Reads attribute nothing.
-	beforeRead := st.TreePages["big"]
+	beforeRead := st.TreeUnits["big"]
 	if err := db.View(func(tx *Tx) error {
 		tr, err := tx.Tree("big")
 		if err != nil {
@@ -246,7 +246,7 @@ func TestStatsTreePages(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if got := db.Stats().TreePages["big"]; got != beforeRead {
+	if got := db.Stats().TreeUnits["big"]; got != beforeRead {
 		t.Fatalf("a read view moved the attribution counter: %d -> %d", beforeRead, got)
 	}
 }

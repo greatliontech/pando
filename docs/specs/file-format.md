@@ -177,7 +177,10 @@ and retired in fixed-size units — a power of two between 1 KiB and
 4 KiB chosen at database creation and immutable for the database's
 lifetime — with every durable reference (registry root, child and
 sidecar pointers, overflow heads, high-water mark, retired-run
-entries) a unit id resolving as byte offset = id × UnitSize.
+entries) a unit id resolving as byte offset = id × UnitSize. Every
+public counter reporting storage is denominated in units; a counter
+counting anything else — nodes, runs, segments, windows — says so
+in its name.
 
 **REQ-format-block-cohort** (invariant): Every write the engine
 issues MUST cover only whole 4 KiB-aligned blocks composed entirely

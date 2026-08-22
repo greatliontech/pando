@@ -294,6 +294,9 @@ func (rw *reloWalk) node(id node.PageID, depth int) (node.PageID, bool, error) {
 		if err := shadowSelf(); err != nil {
 			return nid, nid != id, err
 		}
+		// One unit per node today; a relocated node charges its WHOLE
+		// unit run (REQ-maint-compact), so multi-unit node geometry
+		// multiplies this by the run width, never leaves it at 1.
 		rw.moved++
 	}
 	if isLeaf {
@@ -363,7 +366,7 @@ func (rw *reloWalk) node(id node.PageID, depth int) (node.PageID, bool, error) {
 					return nid, nid != id, fmt.Errorf("%w: chain link rewrite on a non-sidecar page", ErrCorrupt)
 				}
 				prev = sb2
-				rw.moved++
+				rw.moved++ // whole-run charge rule as above
 			}
 		}
 	}

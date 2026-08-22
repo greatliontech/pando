@@ -25,19 +25,19 @@ import (
 type MaintenanceOptions struct {
 	// Interval between maintenance ticks.
 	Interval time.Duration
-	// CompactBudget is the per-tick relocation budget in pages
+	// CompactBudget is the per-tick relocation budget in units
 	// (default 256; negative disables compaction).
 	CompactBudget int
 	// ScrubEvery runs a full scrub every n ticks (0 = never).
 	ScrubEvery int
 }
 
-// SweepLeaked reclaims leaked pages: everything allocated but
+// SweepLeaked reclaims leaked units: everything allocated but
 // unreachable from every acquirable state (current, anchor, pinned
 // snapshots), not accounted by the retired-page log, and not meta.
-// The leaked pages re-enter reclamation through this call's own
+// The leaked units re-enter reclamation through this call's own
 // commit; the surfaced quarantine count resets. Returns the number of
-// pages reclaimed.
+// units reclaimed.
 func (db *DB) SweepLeaked() (int, error) {
 	swept := 0
 	err := db.Update(func(tx *Tx) error {
@@ -57,7 +57,7 @@ func (db *DB) SweepLeaked() (int, error) {
 		// pages.
 		db.p.BatchReach(func(first node.PageID, count int) { mark.run(first, count) })
 		var leaked []node.PageID
-		for id := db.p.MetaPageCount(); id < db.p.HighWater(); id++ {
+		for id := db.p.MetaUnitCount(); id < db.p.HighWater(); id++ {
 			if !mark.has(id) {
 				leaked = append(leaked, id)
 			}
@@ -76,7 +76,7 @@ func (db *DB) SweepLeaked() (int, error) {
 		// and clearing the surfaced count then would stop the
 		// background loop from ever retrying the sweep.
 		db.p.ResetQuarantined()
-		db.stats.sweptPages.Add(uint64(swept))
+		db.stats.sweptUnits.Add(uint64(swept))
 	}
 	return swept, err
 }
@@ -108,7 +108,7 @@ func (m *markSet) has(id node.PageID) bool {
 // state, plus the meta region.
 func (db *DB) markAcquirable(tx *Tx) (*markSet, error) {
 	mark := newMarkSet(db.p.HighWater())
-	mark.run(0, int(db.p.MetaPageCount()))
+	mark.run(0, int(db.p.MetaUnitCount()))
 	states := db.p.MaintStates()
 	seen := map[uint64]struct{}{}
 	for _, m := range states {
@@ -132,7 +132,7 @@ func (db *DB) markAcquirable(tx *Tx) (*markSet, error) {
 // and every named tree.
 func (db *DB) markState(m file.Meta, mark *markSet) error {
 	regLeaf, regBranch := tree.RegistryLayouts()
-	cfg := tree.RegistryConfig(db.p.PageSize(), db.p.Checksums())
+	cfg := tree.RegistryConfig(db.p.UnitSize(), db.p.Checksums())
 	var reg tree.Tree
 	reg.ResetReader(cfg, regLeaf, regBranch, node.PageID(m.Root), db.p)
 	if err := reg.Reach(mark.page, mark.run); err != nil {
@@ -185,7 +185,7 @@ func (db *DB) eachTree(reg *tree.Tree, r tree.PageReader, f func(name string, re
 // maintNodeConfig is nodeConfig without a transaction.
 func (db *DB) maintNodeConfig(rec tree.RegRecord) node.Config {
 	return node.Config{
-		PageSize:     db.p.PageSize(),
+		PageSize:     db.p.UnitSize(),
 		GroupTarget:  int(rec.GroupTarget),
 		SuffixWidth:  int(rec.SuffixWidth),
 		Checksums:    db.p.Checksums(),
@@ -203,12 +203,12 @@ type ScrubFault struct {
 
 // ScrubReport summarizes a scrub pass.
 type ScrubReport struct {
-	Pages  int // node pages verified
-	Runs   int // extent runs verified
+	Units  int // node units verified (one per node today; a multi-unit node counts its whole run — REQ-maint-scrub)
+	Runs   int // extent runs verified (runs, not units — their unit spans are extent-sized)
 	Faults []ScrubFault
 }
 
-// Scrub re-verifies the digest of every page and extent run reachable
+// Scrub re-verifies the digest of every node and extent run reachable
 // from the current committed state, verification caches
 // notwithstanding (ScrubPage/ScrubRun re-hash unconditionally).
 // Read-only; mismatches are collected, never fatal. A tree whose
@@ -219,7 +219,7 @@ func (db *DB) Scrub() (ScrubReport, error) {
 	var rep ScrubReport
 	err := db.View(func(tx *Tx) error {
 		regLeaf, regBranch := tree.RegistryLayouts()
-		cfg := tree.RegistryConfig(db.p.PageSize(), db.p.Checksums())
+		cfg := tree.RegistryConfig(db.p.UnitSize(), db.p.Checksums())
 		var reg tree.Tree
 		reg.ResetReader(cfg, regLeaf, regBranch, tx.regRoot, tx.r)
 		// Every read below goes through the pinned snapshot's mapping
@@ -233,7 +233,7 @@ func (db *DB) Scrub() (ScrubReport, error) {
 		scrubTree := func(t *tree.Tree) {
 			err := t.Reach(
 				func(id node.PageID) {
-					rep.Pages++
+					rep.Units++ // whole-run charge at multi-unit nodes (REQ-maint-scrub)
 					if err := snap.ScrubPage(id); err != nil {
 						rep.Faults = append(rep.Faults, ScrubFault{Page: id, Err: err})
 					}
@@ -255,16 +255,16 @@ func (db *DB) Scrub() (ScrubReport, error) {
 			return nil
 		})
 	})
-	db.stats.scrubbedPages.Add(uint64(rep.Pages))
+	db.stats.scrubbedUnits.Add(uint64(rep.Units))
 	db.stats.scrubFaults.Add(uint64(len(rep.Faults)))
 	return rep, err
 }
 
 // CompactReport summarizes one compaction step.
 type CompactReport struct {
-	Moved    int    // pages vacated off the tail this step
+	Moved    int    // units vacated off the tail this step
 	Done     bool   // every tree finished under the budget
-	Released uint64 // pages released by frontier lowering, lifetime
+	Released uint64 // units released by frontier lowering, lifetime
 }
 
 // The bootstrap windows: after an idle tick, the full
@@ -294,7 +294,7 @@ const (
 	maintAccelQuota  = 64
 )
 
-// CompactStep relocates up to budget live pages off the file's tail
+// CompactStep relocates up to budget live units off the file's tail
 // (the region above highWater-budget) to reclaimed low space, then
 // arms a release: a wholly free tail lowers the allocation frontier
 // and shrinks the file at the next slot-writing commit. Incremental —
@@ -321,7 +321,7 @@ func (db *DB) compactStep(budget int, cadenced, accelerated bool) (CompactReport
 	if budget <= 0 {
 		return rep, fmt.Errorf("pando: compaction budget %d", budget)
 	}
-	relBefore := db.p.ReleasedPages()
+	relBefore := db.p.ReleasedUnits()
 	skipped, owed := false, false
 	err := db.Update(func(tx *Tx) error {
 		// A skipped tick verified nothing and must not claim
@@ -376,8 +376,8 @@ func (db *DB) compactStep(budget int, cadenced, accelerated bool) (CompactReport
 			if span < hw {
 				bound = hw - span
 			}
-			if bound <= db.p.MetaPageCount() {
-				bound = db.p.MetaPageCount() + 1
+			if bound <= db.p.MetaUnitCount() {
+				bound = db.p.MetaUnitCount() + 1
 			}
 			if bound >= hw {
 				break
@@ -469,10 +469,10 @@ func (db *DB) compactStep(budget int, cadenced, accelerated bool) (CompactReport
 		// release — never against motion (see compactStep's doc). A
 		// genuinely converging drain releases (or trips the tail-free
 		// probe) and keeps full cadence through those signals alone.
-		db.stats.maintIdle.Store(db.p.ReleasedPages() == relBefore)
+		db.stats.maintIdle.Store(db.p.ReleasedUnits() == relBefore)
 	}
-	db.stats.relocatedPages.Add(uint64(rep.Moved))
-	rep.Released = db.p.ReleasedPages()
+	db.stats.relocatedUnits.Add(uint64(rep.Moved))
+	rep.Released = db.p.ReleasedUnits()
 	return rep, err
 }
 
@@ -624,10 +624,10 @@ func (db *DB) stopMaintenance() {
 // DefragReport is one defragmentation slice's outcome.
 type DefragReport struct {
 	Windows     int           // windows the ACTIVE circuit targets; 0 = no circuit and no pack-worthy window
-	Moved       int           // live pages vacated by this slice
-	Packed      int           // pages re-entered unified at circuit completion (this slice only when CircuitDone)
+	Moved       int           // live units vacated by this slice
+	Packed      int           // units re-entered unified at circuit completion (this slice only when CircuitDone)
 	Marked      int           // windows verified wholly reclaimable and ledgered at completion
-	Chosen      []node.PageID // window start pages, set on the circuit-STARTING slice only
+	Chosen      []node.PageID // window start unit ids, set on the circuit-STARTING slice only
 	CircuitDone bool          // this slice completed the circuit (completion check ran)
 }
 
@@ -954,6 +954,6 @@ func (db *DB) defragStep(budget int, cadenced, accelerated bool) (DefragReport, 
 			err = cerr
 		}
 	}
-	db.stats.relocatedPages.Add(uint64(rep.Moved))
+	db.stats.relocatedUnits.Add(uint64(rep.Moved))
 	return rep, err
 }

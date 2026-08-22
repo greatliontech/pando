@@ -206,7 +206,7 @@ func TestUnitBumpPacking(t *testing.T) {
 	if p.bumpLeft != 0 {
 		t.Fatalf("bump tail survived commit: %d", p.bumpLeft)
 	}
-	listed := p.listedPages.Load()
+	listed := p.listedUnits.Load()
 	if listed == 0 {
 		t.Fatal("flushed bump tail not listed in the RPL")
 	}
@@ -269,8 +269,8 @@ func TestUnitCrashSchedule(t *testing.T) {
 				}
 				t.Fatalf("crashAt %d tear %d: recovery failed: %v", crashAt, tear, err)
 			}
-			if rp.PageSize() != 1024 {
-				t.Fatalf("crashAt %d: recovered unit %d", crashAt, rp.PageSize())
+			if rp.UnitSize() != 1024 {
+				t.Fatalf("crashAt %d: recovered unit %d", crashAt, rp.UnitSize())
 			}
 			if got := int(rp.Meta().Seq); got > gens {
 				t.Fatalf("crashAt %d tear %d: recovered seq %d beyond durable %d", crashAt, tear, got, gens)

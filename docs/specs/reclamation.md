@@ -414,15 +414,19 @@ from any state a reader could still acquire.
 > walks land on the current state, whose reachable set it includes.
 
 **REQ-maint-scrub** (behavior): A scrub MUST re-verify the stored
-digest of every page and extent run reachable from the state it
-pins — whole runs, per the reach-marking granularity above —
+digest of every node and extent run reachable from the state it
+pins — whole runs, per the reach-marking granularity above, a
+multi-unit node's verification charging its WHOLE unit run to the
+scrub counters exactly as relocation charges its budget —
 verification caches notwithstanding — mutate nothing, and
 surface every mismatch without halting the engine.
 
 **REQ-maint-compact** (behavior): A compaction step MUST relocate
 live content off the file's tail — bounded by a caller budget
-denominated in UNITS (byte-proportional work; walk counts that
-count nodes say so where they appear), save
+denominated in UNITS — a relocated node charges its WHOLE unit
+run against the budget and the relocation counters, so the bound
+stays byte-proportional at every node size (walk counts that
+count nodes say so where they appear) — save
 that the budget alone never keeps a step from relocating an item
 larger than the whole budget: AT MOST ONE such item per step is
 admitted whole, exactly where the strict budget would otherwise
