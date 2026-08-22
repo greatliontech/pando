@@ -11,17 +11,35 @@ physical page — no pager change, node-tier addressing change),
 variable-size pages (Umbra-style buddy classes — the largest pager
 redesign).
 
-Spike shape (measurement-first, pager untouched): the index-spike
-density-harness style (recovery if the spike is deleted:
-git log --all -- spike/) rebuilt at 1K/2K logical pages over the contract
-corpus, plus the drain model at the reduced fanout (small pages also
-shrink F, which raises capacity-over-fanout — the two effects
-compose); then a simulated end-to-end estimate against the depth-8
-chain baseline. Kill criterion: the projected index physical-byte
-win at the winning geometry must beat the landed depth-8 chain
-configuration by >= 20% at <= 2x its index-scan read tax, or the
-direction retires (the chain already divides leaf COWs; geometry
-must beat amortization, not just match it).
+SPIKE RUN (spike/idxleaf/geometry_test.go; recovery if the spike is
+deleted: git log --all -- spike/; numbers in the spike chunk's
+commit message). The kill criterion has two clauses; the spike
+decides one and bounds the other:
+
+- Byte clause MET at 2K: the drain-model projection from a
+  consistent half-loaded buffered page state, taken at the worst
+  tree-size quantization across the sampled 1e5-1e7-entry band
+  (below ~1e5 entries the height bands make 2K a loss — under the
+  index shape's size range), clears the >= 20% bar on every value
+  bracket of both scattered corpus arms (hash and unique), both
+  leaf layouts; 1K roughly doubles the win. The clustered arm at
+  the 24B value bracket is flat (no win) at 2K though it clears at
+  1K — small-page geometry is a scattered-shape trade, per-tree
+  choice confirmed.
+- Tax clause BOUNDED, not measured: codec-level span decode is
+  geometry-neutral per entry (box, tight), so the per-page tax
+  component is small at the codec tier; the worst case is the span
+  page-count ratio (~2x at 2K, ~4x at 1K) and the true value needs
+  the engine-tier cursor/merge measurement the codec bench cannot
+  see. Until that lands the criterion is NOT cleared — the
+  direction is not retired, and the tax measurement decides it.
+
+What remains before engine work, all user-scheduled: the engine-tier
+index-scan tax measurement at small logical pages, then the
+mechanism choice among the three options above, designed against
+the strategy-seam contract (docs/specs/storage-strategies.md —
+geometry that varies per tree moves page size under
+REQ-strat-registry-config at adoption).
 
 Composition: orthogonal to encodings and transforms; subsumed by the
 log-structured shape for any tree that adopts it.

@@ -15,3 +15,17 @@ when the user schedules a direction from the ledger.
       rules, the shape vocabulary (the per-tree config axes as a
       coherent algebra), and the per-shape floor analyses that state
       every direction's target as distance-from-floor.
+- [x] 2. Triage gate; the per-tree page-geometry spike
+      (docs/issues/per-tree-page-geometry.md): 1K/2K logical-page
+      arms in the index density harness, the drain model at the
+      reduced fanout, the end-to-end projection against the depth-8
+      chain baseline; disposition by the ledger kill criterion
+      (>= 20% index physical-byte win at <= 2x the d8 index-scan
+      tax, or retire).
+- [ ] 3. Triage gate; the history-store-split density measurement
+      (docs/issues/history-store-split.md): the non-newest fraction
+      of hot leaf bytes derived from the faithful trace's
+      parameters, retention-bracketed (the trace models no GC), and
+      the projected hot-tree page reduction; disposition by the
+      ledger kill criterion (> 40% non-newest AND >= 25% projected
+      reduction, or retire without a prototype).

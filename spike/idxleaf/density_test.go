@@ -38,7 +38,7 @@ var controls = []leafCase{
 // correctness is oracle-checked by the caller: every page must decode
 // back to exactly the slice it was built from (conservation +
 // identity), so a harness bug cannot mint a density number.
-func packPages(t *testing.T, leaf leafCodec, cfg *node.Config, ents []node.Entry) [][]byte {
+func packPages(t testing.TB, leaf leafCodec, cfg *node.Config, ents []node.Entry) [][]byte {
 	t.Helper()
 	var pages [][]byte
 	for i := 0; i < len(ents); {
