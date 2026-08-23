@@ -10,7 +10,7 @@ import (
 // anchoredOpen opens an anchored-sync pager over v.
 func anchoredOpen(t *testing.T, v *memVFS) *Pager {
 	t.Helper()
-	p, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, vfs: v, Checksums: true, Anchored: true})
+	p, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, VFS: v, Checksums: true, Anchored: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -41,7 +41,7 @@ func TestAnchoredRecoversToCheckpoint(t *testing.T) {
 		t.Fatalf("committed %d anchored %d, want 5/2", p.Meta().Seq, p.anchor)
 	}
 	// Crash: reboot from durable. Recovery = the checkpoint at gen 2.
-	rp, err := Open("", Options{MaxSize: 1 << 24, vfs: v.reboot(), Checksums: true, Anchored: true})
+	rp, err := Open("", Options{MaxSize: 1 << 24, VFS: v.reboot(), Checksums: true, Anchored: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -59,7 +59,7 @@ func TestAnchoredRecoversToCheckpoint(t *testing.T) {
 	if err := p.Close(); err != nil {
 		t.Fatal(err)
 	}
-	rp2, err := Open("", Options{MaxSize: 1 << 24, vfs: v.reboot(), Checksums: true, Anchored: true})
+	rp2, err := Open("", Options{MaxSize: 1 << 24, VFS: v.reboot(), Checksums: true, Anchored: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -147,7 +147,7 @@ func TestAnchoredCrashSafety(t *testing.T) {
 			v := newMemVFS()
 			v.crashAt = crashAt
 			v.tearAt = tear
-			p, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, vfs: v, Checksums: true, Anchored: true})
+			p, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, VFS: v, Checksums: true, Anchored: true})
 			var aRoot node.PageID
 			checkpointed := false
 			if err != nil {
@@ -169,7 +169,7 @@ func TestAnchoredCrashSafety(t *testing.T) {
 				}
 			}
 			rv := v.reboot()
-			rp, err := Open("", Options{MaxSize: 1 << 24, vfs: rv, Checksums: true, Anchored: true})
+			rp, err := Open("", Options{MaxSize: 1 << 24, VFS: rv, Checksums: true, Anchored: true})
 			if err != nil {
 				if !checkpointed {
 					continue // no anchor ever became durable

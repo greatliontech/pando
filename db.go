@@ -33,6 +33,9 @@ type Options struct {
 	// since the last anchor, never consistency. Default: every commit
 	// syncs.
 	Anchored bool
+	// vfs overrides the pager's OS seam (root-tier tests inject
+	// faults); nil selects the real filesystem.
+	vfs pager.VFS
 	// Maintenance enables the engine-owned background maintenance
 	// loop (sweep on surfaced leaks, compaction steps, periodic
 	// scrubs). Nil = no loop; the per-operation calls remain
@@ -246,6 +249,7 @@ func Open(path string, opt Options) (*DB, error) {
 		Checksums: !opt.NoChecksums,
 		Anchored:  opt.Anchored,
 		Hints:     opt.Hints,
+		VFS:       opt.vfs,
 	})
 	if err != nil {
 		return nil, err

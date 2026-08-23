@@ -870,8 +870,8 @@ func TestDropTreeHandleDies(t *testing.T) {
 // TestAnchoredMode: commits publish immediately for readers, an
 // explicit Checkpoint succeeds, and a graceful close makes everything
 // durable — the anchored contract at the public surface. (Crash-shaped
-// loss bounds are pinned at the pager tier; the public Open has no
-// fault injection yet.)
+// loss bounds are pinned at the pager tier; root-tier fault paths ride
+// the unexported Options.vfs seam.)
 func TestAnchoredMode(t *testing.T) {
 	db, path := openTemp(t, Options{Anchored: true})
 	if err := db.Update(func(tx *Tx) error {
@@ -2731,5 +2731,181 @@ func TestOpenPropagatesPagerError(t *testing.T) {
 	}
 	if !errors.Is(err, file.ErrNoValidMeta) {
 		t.Fatalf("Open error %v, want the pager's no-valid-meta sentinel", err)
+	}
+}
+
+// errInjected is the root fault seam's sentinel.
+var errInjected = errors.New("injected fault")
+
+// faultVFS wraps the OS seam with a switchable sync failure; lacking
+// the optional window capability, window writes fall back to slabs.
+type faultVFS struct {
+	pager.VFS
+	failSync atomic.Bool
+}
+
+func (f *faultVFS) Sync() error {
+	if f.failSync.Load() {
+		return errInjected
+	}
+	return f.VFS.Sync()
+}
+
+// TestRunBatchStatsAndAbortPaths pins the batch loop's accounting and
+// its two non-publish exits: counters move with real work, a
+// closure that writes nothing aborts without a commit, and a failing
+// commit routes its error to the caller, publishes nothing, and
+// leaves the engine ready for the next successful commit.
+func TestRunBatchStatsAndAbortPaths(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "db")
+	osv, err := pager.OpenOSVFS(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fv := &faultVFS{VFS: osv}
+	db, err := Open(path, Options{vfs: fv})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.Update(func(tx *Tx) error {
+		tr, err := tx.CreateTree("t", TreeConfig{})
+		if err != nil {
+			return err
+		}
+		return tr.Put([]byte("k1"), []byte("v1"))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Churn a value so a batch retires pages.
+	if err := db.Update(func(tx *Tx) error {
+		tr, err := tx.Tree("t")
+		if err != nil {
+			return err
+		}
+		return tr.Put([]byte("k1"), []byte("v2"))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	st := db.Stats()
+	if st.Commits < 2 || st.Updates < 2 || st.Batches < st.Commits {
+		t.Fatalf("counters did not move: %+v", st)
+	}
+	if st.ApplyNanos == 0 || st.SyncNanos == 0 {
+		t.Fatalf("timing counters flat: apply=%d sync=%d", st.ApplyNanos, st.SyncNanos)
+	}
+	if st.RetiredUnits == 0 {
+		t.Fatal("the churned batch retired nothing")
+	}
+	// Nothing dirty: the batch aborts, no commit is minted.
+	preCommits := db.Stats().Commits
+	if err := db.Update(func(tx *Tx) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if got := db.Stats().Commits; got != preCommits {
+		t.Fatalf("a write-nothing update minted a commit (%d -> %d)", preCommits, got)
+	}
+	// A failing commit: the error reaches the caller, nothing
+	// publishes, and the batch state resets for the retry.
+	fv.failSync.Store(true)
+	preFail := db.Stats()
+	if err := db.Update(func(tx *Tx) error {
+		tr, err := tx.Tree("t")
+		if err != nil {
+			return err
+		}
+		return tr.Put([]byte("k1"), []byte("v3"))
+	}); !errors.Is(err, errInjected) {
+		t.Fatalf("commit failure surfaced as %v, want the injected fault", err)
+	}
+	postFail := db.Stats()
+	if postFail.Commits != preFail.Commits || postFail.Batches != preFail.Batches+1 {
+		t.Fatalf("failed commit's accounting: commits %d->%d batches %d->%d, want commits flat and one batch",
+			preFail.Commits, postFail.Commits, preFail.Batches, postFail.Batches)
+	}
+	if err := db.View(func(tx *Tx) error {
+		tr, err := tx.Tree("t")
+		if err != nil {
+			return err
+		}
+		v, ok, err := tr.Get([]byte("k1"))
+		if err != nil || !ok {
+			return fmt.Errorf("get: %v ok=%v", err, ok)
+		}
+		if string(v) != "v2" {
+			return fmt.Errorf("failed commit published: k1=%q", v)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	fv.failSync.Store(false)
+	if err := db.Update(func(tx *Tx) error {
+		tr, err := tx.Tree("t")
+		if err != nil {
+			return err
+		}
+		return tr.Put([]byte("k1"), []byte("v4"))
+	}); err != nil {
+		t.Fatalf("the engine did not recover from the failed commit: %v", err)
+	}
+	if err := db.View(func(tx *Tx) error {
+		tr, _ := tx.Tree("t")
+		v, ok, err := tr.Get([]byte("k1"))
+		if err != nil || !ok || string(v) != "v4" {
+			return fmt.Errorf("post-recovery read = (%q, %v, %v)", v, ok, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestLoadGuards pins Tree.Load's two refusals: a read-only
+// transaction and an out-of-scope write both refuse with their
+// sentinel errors before touching the tree.
+func TestLoadGuards(t *testing.T) {
+	db, _ := openTemp(t, Options{})
+	if err := db.Update(func(tx *Tx) error {
+		_, err := tx.CreateTree("t", TreeConfig{})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	feed := func() (key, val []byte, ok bool, err error) { return nil, nil, false, nil }
+	if err := db.View(func(tx *Tx) error {
+		tr, err := tx.Tree("t")
+		if err != nil {
+			return err
+		}
+		if err := tr.Load(feed); !errors.Is(err, ErrReadOnly) {
+			return fmt.Errorf("read-only Load = %v, want ErrReadOnly", err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpdateScoped([]string{"other"}, func(tx *Tx) error {
+		if _, err := tx.CreateTree("other", TreeConfig{}); err != nil {
+			return err
+		}
+		tr, err := tx.Tree("t")
+		if err != nil {
+			return err
+		}
+		if err := tr.Load(feed); !errors.Is(err, ErrOutOfScope) {
+			return fmt.Errorf("out-of-scope Load = %v, want ErrOutOfScope", err)
+		}
+		// The guard refusal is a clean error, not a poison: the
+		// closure handled it, and the in-scope work commits.
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.View(func(tx *Tx) error {
+		_, err := tx.Tree("other")
+		return err
+	}); err != nil {
+		t.Fatalf("the in-scope creation did not commit: %v", err)
 	}
 }

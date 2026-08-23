@@ -26,7 +26,7 @@ func commitGenWindowed(t *testing.T, p *Pager, gen int) (node.PageID, error) {
 	t.Helper()
 	id, buf, ok := p.AllocWindowRun(2)
 	if !ok {
-		// A crashed vfs refuses WindowOpen; the caller's contractual
+		// A crashed VFS refuses WindowOpen; the caller's contractual
 		// fallback keeps the op sequence going so the sweep's commit
 		// fails at its own schedule point rather than here.
 		id, buf = p.AllocRun(2)
@@ -41,7 +41,7 @@ func commitGenWindowed(t *testing.T, p *Pager, gen int) (node.PageID, error) {
 // with a window open), and no window state leaks past the commit.
 func TestWindowCommitAndRecover(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("", Options{MaxSize: 1 << 24, vfs: v})
+	p, err := Open("", Options{MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -58,7 +58,7 @@ func TestWindowCommitAndRecover(t *testing.T) {
 	if v.wroteAfterClose {
 		t.Fatal("a closed window was written")
 	}
-	rp, err := Open("", Options{MaxSize: 1 << 24, vfs: v.reboot()})
+	rp, err := Open("", Options{MaxSize: 1 << 24, VFS: v.reboot()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -76,13 +76,13 @@ func TestWindowCommitAndRecover(t *testing.T) {
 // durable bytes.
 func TestWindowDigestsStamped(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("", Options{MaxSize: 1 << 24, Checksums: true, vfs: v})
+	p, err := Open("", Options{MaxSize: 1 << 24, Checksums: true, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
 	id, buf, ok := p.AllocWindowRun(2)
 	if !ok {
-		t.Fatal("window refused on a supporting vfs")
+		t.Fatal("window refused on a supporting VFS")
 	}
 	for i := range buf {
 		buf[i] = byte(i * 7)
@@ -90,7 +90,7 @@ func TestWindowDigestsStamped(t *testing.T) {
 	if err := p.Commit(id); err != nil {
 		t.Fatal(err)
 	}
-	rp, err := Open("", Options{MaxSize: 1 << 24, vfs: v.reboot()})
+	rp, err := Open("", Options{MaxSize: 1 << 24, VFS: v.reboot()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -104,7 +104,7 @@ func TestWindowDigestsStamped(t *testing.T) {
 // TestWindowExtentRouting: AllocExtent takes the window path at and
 // above windowExtentMin and the slab path below it.
 func TestWindowExtentRouting(t *testing.T) {
-	p, err := Open("", Options{MaxSize: 1 << 24, vfs: newMemVFS()})
+	p, err := Open("", Options{MaxSize: 1 << 24, VFS: newMemVFS()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -134,14 +134,14 @@ func extPages(unitSize int, n uint64) int {
 	return 1 + int((n+uint64(unitSize)-1)/uint64(unitSize))
 }
 
-// TestWindowFallback: a vfs without window support serves the same
+// TestWindowFallback: a VFS without window support serves the same
 // allocation through the slab path — identical results, no window
 // state — and a refused open returns its pool pull to the free pool
 // (a dropped pull would violate reclamation's conservation: consumed
 // from the log, neither reallocated nor re-listed).
 func TestWindowFallback(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("", Options{MaxSize: 1 << 24, vfs: v})
+	p, err := Open("", Options{MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -161,7 +161,7 @@ func TestWindowFallback(t *testing.T) {
 	}
 	v.noWindows = true
 	if _, _, ok := p.AllocWindowRun(2); ok {
-		t.Fatal("window opened on a refusing vfs")
+		t.Fatal("window opened on a refusing VFS")
 	}
 	// The refused open pulled the retired run from the log; the slab
 	// path must still be able to reuse it.
@@ -177,12 +177,12 @@ func TestWindowFallback(t *testing.T) {
 	copy(buf2, payload(p.UnitSize(), 3, 1))
 	eid, _, _ := p.AllocExtent(windowExtentMin)
 	if _, w := p.winPages[eid]; w {
-		t.Fatal("extent took the window path on a refusing vfs")
+		t.Fatal("extent took the window path on a refusing VFS")
 	}
 	if err := p.Commit(id); err != nil {
 		t.Fatal(err)
 	}
-	rp, err := Open("", Options{MaxSize: 1 << 24, vfs: v.reboot()})
+	rp, err := Open("", Options{MaxSize: 1 << 24, VFS: v.reboot()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -196,7 +196,7 @@ func TestWindowFallback(t *testing.T) {
 // commits — the rollback boundary is the savepoint, not the batch.
 func TestWindowSavepointRollback(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("", Options{MaxSize: 1 << 24, vfs: v})
+	p, err := Open("", Options{MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -216,7 +216,7 @@ func TestWindowSavepointRollback(t *testing.T) {
 		t.Fatalf("rollback boundary wrong: %d open, %d pages", p.openWindows(), len(p.winPages))
 	}
 	if v.openWins != 1 {
-		t.Fatalf("vfs sees %d open windows after rollback, want the pre-savepoint one", v.openWins)
+		t.Fatalf("VFS sees %d open windows after rollback, want the pre-savepoint one", v.openWins)
 	}
 	// The surviving window is still writable; its final bytes are what
 	// commit publishes.
@@ -226,7 +226,7 @@ func TestWindowSavepointRollback(t *testing.T) {
 	if err := p.Commit(keep); err != nil {
 		t.Fatal(err)
 	}
-	rp, err := Open("", Options{MaxSize: 1 << 24, vfs: v.reboot()})
+	rp, err := Open("", Options{MaxSize: 1 << 24, VFS: v.reboot()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -239,7 +239,7 @@ func TestWindowSavepointRollback(t *testing.T) {
 // batch.
 func TestWindowAbortCloses(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("", Options{MaxSize: 1 << 24, vfs: v})
+	p, err := Open("", Options{MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -260,7 +260,7 @@ func TestWindowAbortCloses(t *testing.T) {
 // state's reach, which is exactly what makes them window-safe.
 func TestWindowReuse(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("", Options{MaxSize: 1 << 24, vfs: v})
+	p, err := Open("", Options{MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -293,7 +293,7 @@ func TestWindowReuse(t *testing.T) {
 	if err := p.Commit(id); err != nil {
 		t.Fatal(err)
 	}
-	rp, err := Open("", Options{MaxSize: 1 << 24, vfs: v.reboot()})
+	rp, err := Open("", Options{MaxSize: 1 << 24, VFS: v.reboot()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -307,7 +307,7 @@ func TestWindowReuse(t *testing.T) {
 // re-stamp or re-close (the window list is empty) and must publish.
 func TestWindowCommitRetry(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("", Options{MaxSize: 1 << 24, Checksums: true, vfs: v})
+	p, err := Open("", Options{MaxSize: 1 << 24, Checksums: true, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -326,7 +326,7 @@ func TestWindowCommitRetry(t *testing.T) {
 		t.Fatalf("retry: %v", err)
 	}
 	if v.openWins != 0 {
-		t.Fatalf("vfs sees %d open windows after the retried commit (a double close or a missed one)", v.openWins)
+		t.Fatalf("VFS sees %d open windows after the retried commit (a double close or a missed one)", v.openWins)
 	}
 	// Window buffers are mapping memory: the next batch's slab pool must
 	// not have adopted the committed window page's slice (poisonRecycled
@@ -342,7 +342,7 @@ func TestWindowCommitRetry(t *testing.T) {
 	if v.wroteAfterClose {
 		t.Fatal("retry or the following batch wrote into a closed window")
 	}
-	rp, err := Open("", Options{MaxSize: 1 << 24, vfs: v.reboot()})
+	rp, err := Open("", Options{MaxSize: 1 << 24, VFS: v.reboot()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -357,7 +357,7 @@ func TestWindowCommitRetry(t *testing.T) {
 func TestWindowAlignmentGuard(t *testing.T) {
 	v := newMemVFS()
 	v.osPage = 16384
-	p, err := Open("", Options{MaxSize: 1 << 24, vfs: v})
+	p, err := Open("", Options{MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -381,7 +381,7 @@ func TestWindowAlignmentGuard(t *testing.T) {
 		t.Fatalf("aligned window refused (ok=%v id=%d)", ok, id)
 	}
 	if v.openWins != 1 {
-		t.Fatalf("vfs sees %d open windows", v.openWins)
+		t.Fatalf("VFS sees %d open windows", v.openWins)
 	}
 	p.Abort()
 }
@@ -391,7 +391,7 @@ func TestWindowAlignmentGuard(t *testing.T) {
 // — a writable page is never published.
 func TestWindowCloseFailureRetried(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("", Options{MaxSize: 1 << 24, vfs: v})
+	p, err := Open("", Options{MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -405,15 +405,15 @@ func TestWindowCloseFailureRetried(t *testing.T) {
 		t.Fatal("commit succeeded through a failed window close")
 	}
 	if p.openWindows() != 1 || v.openWins != 1 {
-		t.Fatalf("failed close forgot the window: %d recorded, %d at vfs", p.openWindows(), v.openWins)
+		t.Fatalf("failed close forgot the window: %d recorded, %d at VFS", p.openWindows(), v.openWins)
 	}
 	if err := p.Commit(id); err != nil {
 		t.Fatalf("retry: %v", err)
 	}
 	if p.openWindows() != 0 || v.openWins != 0 {
-		t.Fatalf("retry left windows open: %d recorded, %d at vfs", p.openWindows(), v.openWins)
+		t.Fatalf("retry left windows open: %d recorded, %d at VFS", p.openWindows(), v.openWins)
 	}
-	rp, err := Open("", Options{MaxSize: 1 << 24, vfs: v.reboot()})
+	rp, err := Open("", Options{MaxSize: 1 << 24, VFS: v.reboot()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -428,7 +428,7 @@ func TestWindowCloseFailureRetried(t *testing.T) {
 // and the window stays writable and commits afterwards.
 func TestWindowCheckpointMidBatch(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("", Options{MaxSize: 1 << 24, Anchored: true, vfs: v})
+	p, err := Open("", Options{MaxSize: 1 << 24, Anchored: true, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -450,7 +450,7 @@ func TestWindowCheckpointMidBatch(t *testing.T) {
 		t.Fatal("checkpoint closed the open batch's window")
 	}
 	// Recovery at this point sees gen 1 only.
-	rp, err := Open("", Options{MaxSize: 1 << 24, vfs: v.reboot()})
+	rp, err := Open("", Options{MaxSize: 1 << 24, VFS: v.reboot()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -468,7 +468,7 @@ func TestWindowCheckpointMidBatch(t *testing.T) {
 	if v.wroteAfterClose {
 		t.Fatal("a closed window was written")
 	}
-	rp2, err := Open("", Options{MaxSize: 1 << 24, vfs: v.reboot()})
+	rp2, err := Open("", Options{MaxSize: 1 << 24, VFS: v.reboot()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -482,7 +482,7 @@ func TestWindowCheckpointMidBatch(t *testing.T) {
 // barrier covers the window bytes.
 func TestWindowAnchored(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("", Options{MaxSize: 1 << 24, Anchored: true, vfs: v})
+	p, err := Open("", Options{MaxSize: 1 << 24, Anchored: true, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -495,7 +495,7 @@ func TestWindowAnchored(t *testing.T) {
 	}
 	// Before the checkpoint the commit is volatile: a reboot recovers
 	// the empty database.
-	rp, err := Open("", Options{MaxSize: 1 << 24, vfs: v.reboot()})
+	rp, err := Open("", Options{MaxSize: 1 << 24, VFS: v.reboot()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -508,7 +508,7 @@ func TestWindowAnchored(t *testing.T) {
 	if v.syncedOpenWindows {
 		t.Fatal("checkpoint barrier ran with a window open")
 	}
-	rp2, err := Open("", Options{MaxSize: 1 << 24, vfs: v.reboot()})
+	rp2, err := Open("", Options{MaxSize: 1 << 24, VFS: v.reboot()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -524,7 +524,7 @@ func TestWindowAnchored(t *testing.T) {
 // commit survive.
 func TestWindowCrashScheduleEveryPoint(t *testing.T) {
 	golden := newMemVFS()
-	p, err := Open("", Options{MaxSize: 1 << 24, vfs: golden})
+	p, err := Open("", Options{MaxSize: 1 << 24, VFS: golden})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -548,7 +548,7 @@ func TestWindowCrashScheduleEveryPoint(t *testing.T) {
 			v := newMemVFS()
 			v.crashAt = crashAt
 			v.tearAt = tear
-			p, err := Open("", Options{MaxSize: 1 << 24, vfs: v})
+			p, err := Open("", Options{MaxSize: 1 << 24, VFS: v})
 			maxDurableGen := -1
 			if err == nil {
 				for gen := 1; gen <= 3; gen++ {
@@ -559,7 +559,7 @@ func TestWindowCrashScheduleEveryPoint(t *testing.T) {
 				}
 			}
 			rv := v.reboot()
-			rp, err := Open("", Options{MaxSize: 1 << 24, vfs: rv})
+			rp, err := Open("", Options{MaxSize: 1 << 24, VFS: rv})
 			if err != nil {
 				if errors.Is(err, file.ErrNoValidMeta) && maxDurableGen == -1 {
 					continue
@@ -582,15 +582,15 @@ func TestWindowCrashScheduleEveryPoint(t *testing.T) {
 
 // slabOnlyVFS hides memVFS's window capability: the provider must fall
 // back to slab allocation without a window ever being requested.
-type slabOnlyVFS struct{ vfs }
+type slabOnlyVFS struct{ VFS }
 
 // TestWindowRefusalPaths: every refusal path of AllocWindowRun — the
-// build/bench switch, a vfs without the capability, a run past MaxSize
+// build/bench switch, a VFS without the capability, a run past MaxSize
 // — reports ok=false with nothing allocated (frontier, pool, and
-// vfs state untouched), and the batch proceeds on the slab path.
+// VFS state untouched), and the batch proceeds on the slab path.
 func TestWindowRefusalPaths(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("", Options{MaxSize: 1 << 24, vfs: v})
+	p, err := Open("", Options{MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -611,13 +611,13 @@ func TestWindowRefusalPaths(t *testing.T) {
 	if p.highWater != hw || v.openWins != 0 {
 		t.Fatal("MaxSize refusal left allocation state behind")
 	}
-	// A vfs without the capability.
-	sp, err := Open("", Options{MaxSize: 1 << 24, vfs: slabOnlyVFS{newMemVFS()}})
+	// A VFS without the capability.
+	sp, err := Open("", Options{MaxSize: 1 << 24, VFS: slabOnlyVFS{newMemVFS()}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, _, ok := sp.AllocWindowRun(2); ok {
-		t.Fatal("window opened on a vfs without the capability")
+		t.Fatal("window opened on a VFS without the capability")
 	}
 	id, buf := sp.AllocRun(2)
 	copy(buf, payload(sp.UnitSize(), 1, 0))
@@ -634,7 +634,7 @@ func TestWindowRefusalPaths(t *testing.T) {
 // window (never a slab range), and counts no reuse for fresh runs.
 func TestWindowBatchMixed(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("", Options{MaxSize: 1 << 24, vfs: v})
+	p, err := Open("", Options{MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -655,9 +655,9 @@ func TestWindowBatchMixed(t *testing.T) {
 		t.Fatal(err)
 	}
 	if v.openWins != 0 {
-		t.Fatalf("vfs sees %d open windows after commit", v.openWins)
+		t.Fatalf("VFS sees %d open windows after commit", v.openWins)
 	}
-	rp, err := Open("", Options{MaxSize: 1 << 24, vfs: v.reboot()})
+	rp, err := Open("", Options{MaxSize: 1 << 24, VFS: v.reboot()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -674,7 +674,7 @@ func TestWindowBatchMixed(t *testing.T) {
 // page's in-place eligibility does not survive its batch.
 func TestWindowStateDoesNotOutliveBatch(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("", Options{MaxSize: 1 << 24, vfs: v})
+	p, err := Open("", Options{MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -715,7 +715,7 @@ func TestWindowStateDoesNotOutliveBatch(t *testing.T) {
 	if p.Writable(id) != nil {
 		t.Fatal("reused page writable after its batch committed")
 	}
-	rp, err := Open("", Options{MaxSize: 1 << 24, vfs: v.reboot()})
+	rp, err := Open("", Options{MaxSize: 1 << 24, VFS: v.reboot()})
 	if err != nil {
 		t.Fatal(err)
 	}

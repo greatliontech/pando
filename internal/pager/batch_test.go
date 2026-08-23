@@ -11,7 +11,7 @@ import (
 func openMem(t *testing.T, opt Options) (*Pager, *memVFS) {
 	t.Helper()
 	v := newMemVFS()
-	opt.vfs = v
+	opt.VFS = v
 	if opt.MaxSize == 0 {
 		opt.MaxSize = 1 << 24 // memVFS capacity
 	}
@@ -160,7 +160,7 @@ func TestRunBatchAndCommitted(t *testing.T) {
 // reallocating an id clears its verified state.
 func TestVerifyOncePerVersion(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, Checksums: true, vfs: v})
+	p, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, Checksums: true, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -176,7 +176,7 @@ func TestVerifyOncePerVersion(t *testing.T) {
 		t.Fatalf("verified-by-construction page re-hashed: %v", err)
 	}
 	// A fresh open has fresh verified state and must catch it.
-	rp, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, vfs: v.reboot()})
+	rp, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, VFS: v.reboot()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -291,7 +291,7 @@ func TestBatchStateResetsAtCommit(t *testing.T) {
 	if err := p.Commit(root); err != nil {
 		t.Fatal(err)
 	}
-	rp, err := Open("mem", Options{MaxSize: 1 << 24, vfs: v.reboot()})
+	rp, err := Open("mem", Options{MaxSize: 1 << 24, VFS: v.reboot()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -411,7 +411,7 @@ func TestCommitFailurePaths(t *testing.T) {
 		t.Fatalf("retry after growth failure: %v", err)
 	}
 	// Frontier past MaxSize.
-	small, err := Open("mem", Options{MaxSize: 8 * 4096, vfs: newMemVFS()})
+	small, err := Open("mem", Options{MaxSize: 8 * 4096, VFS: newMemVFS()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -422,7 +422,7 @@ func TestCommitFailurePaths(t *testing.T) {
 	// Open with a failing Size.
 	fv := newMemVFS()
 	fv.failSize = true
-	if _, err := Open("mem", Options{MaxSize: 1 << 24, vfs: fv}); err == nil {
+	if _, err := Open("mem", Options{MaxSize: 1 << 24, VFS: fv}); err == nil {
 		t.Fatal("Open succeeded through a failed Size")
 	}
 }
@@ -437,7 +437,7 @@ func TestOpenDefaults(t *testing.T) {
 	if p.maxSize != 1<<24 { // openMem's own MaxSize
 		t.Fatalf("MaxSize %d", p.maxSize)
 	}
-	q, err := Open("mem", Options{vfs: slabOnlyVFS{newMemVFS()}})
+	q, err := Open("mem", Options{VFS: slabOnlyVFS{newMemVFS()}})
 	if err == nil {
 		// memVFS refuses to map the 1 TiB default; a nil error here
 		// would mean the default was not applied.
@@ -485,7 +485,7 @@ func TestOpenFailurePaths(t *testing.T) {
 	}
 	v := newMemVFS()
 	v.failNext(1) // initFresh's first effectful op
-	if _, err := Open("mem", Options{MaxSize: 1 << 24, vfs: v}); err == nil {
+	if _, err := Open("mem", Options{MaxSize: 1 << 24, VFS: v}); err == nil {
 		t.Fatal("Open succeeded through a failed initialization")
 	}
 }
@@ -495,7 +495,7 @@ func TestOpenFailurePaths(t *testing.T) {
 // reopen (a zero anchor would refuse every reuse until a commit).
 func TestReopenAnchorsRecoveredState(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("mem", Options{MaxSize: 1 << 24, vfs: v})
+	p, err := Open("mem", Options{MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -512,7 +512,7 @@ func TestReopenAnchorsRecoveredState(t *testing.T) {
 		t.Fatal(err)
 	}
 	p.Close()
-	rp, err := Open("mem", Options{MaxSize: 1 << 24, vfs: v.reboot()})
+	rp, err := Open("mem", Options{MaxSize: 1 << 24, VFS: v.reboot()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -528,7 +528,7 @@ func TestReopenAnchorsRecoveredState(t *testing.T) {
 func TestCommitAtMaxSize(t *testing.T) {
 	const pages = 16
 	v := newMemVFS()
-	p, err := Open("mem", Options{MaxSize: pages * 4096, vfs: v})
+	p, err := Open("mem", Options{MaxSize: pages * 4096, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -564,7 +564,7 @@ func TestCommitAtMaxSize(t *testing.T) {
 // previous open already consumed.
 func TestHeadSkipSurvivesReopen(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("mem", Options{MaxSize: 1 << 24, vfs: v})
+	p, err := Open("mem", Options{MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -600,7 +600,7 @@ func TestHeadSkipSurvivesReopen(t *testing.T) {
 		t.Fatal(err)
 	}
 	p.Close()
-	rp, err := Open("mem", Options{MaxSize: 1 << 24, vfs: v.reboot()})
+	rp, err := Open("mem", Options{MaxSize: 1 << 24, VFS: v.reboot()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -656,7 +656,7 @@ func TestSavepointRollbackStateIsGone(t *testing.T) {
 		t.Fatalf("pages %d and %d share a buffer (double-pooled)", x, y)
 	}
 	p.Abort()
-	rp, err := Open("mem", Options{MaxSize: 1 << 24, vfs: v.reboot()})
+	rp, err := Open("mem", Options{MaxSize: 1 << 24, VFS: v.reboot()})
 	if err != nil {
 		t.Fatal(err)
 	}

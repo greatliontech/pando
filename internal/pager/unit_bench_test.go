@@ -27,7 +27,7 @@ import (
 // still outruns it fails loudly rather than silently truncating.
 func benchOpen(b *testing.B, us int, maxSize int64) *Pager {
 	b.Helper()
-	p, err := Open("", Options{UnitSize: us, MaxSize: maxSize, vfs: newMemVFSSized(maxSize)})
+	p, err := Open("", Options{UnitSize: us, MaxSize: maxSize, VFS: newMemVFSSized(maxSize)})
 	if err != nil {
 		b.Fatal(err)
 	}

@@ -14,7 +14,7 @@ import (
 // strictly below the marker's own.
 func TestMarkerWireRoundTrip(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, vfs: v})
+	p, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -63,7 +63,7 @@ func TestMarkerWireRoundTrip(t *testing.T) {
 // key leaks for the life of the open.
 func TestReplacedHeadPrefixDropsMarkerKeys(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, vfs: v})
+	p, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -129,7 +129,7 @@ func TestReplacedHeadPrefixDropsMarkerKeys(t *testing.T) {
 // disarmed.
 func TestPoolHasJudgesServability(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, vfs: v})
+	p, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -253,7 +253,7 @@ func seedBlockedRun(t *testing.T, p *Pager) (node.PageID, uint64, *Snap, int) {
 // marker, and no drain ever re-pools the reallocated prefix.
 func TestTargetedTakeServesBlockedShadowedRun(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, vfs: v})
+	p, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -365,7 +365,7 @@ func TestTargetedTakeServesBlockedShadowedRun(t *testing.T) {
 // whole, leaving no durable marker behind.
 func TestTargetedTakeRollbackRetracts(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, vfs: v})
+	p, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -434,7 +434,7 @@ func TestTargetedTakeRollbackRetracts(t *testing.T) {
 // backlog accounting excludes it.
 func TestTargetedSuppressionInBatch(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, vfs: v})
+	p, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -493,7 +493,7 @@ func TestTargetedSuppressionInBatch(t *testing.T) {
 // marker is recorded.
 func TestMissDrainsEligibleBacklog(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, vfs: v})
+	p, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -555,7 +555,7 @@ func TestMissDrainsEligibleBacklog(t *testing.T) {
 // reset.
 func TestTargetedTakeRespectsCircuitBar(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, vfs: v})
+	p, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -597,7 +597,7 @@ func TestTargetedTakeRespectsCircuitBar(t *testing.T) {
 // poolMaxRun exact after the pass.
 func TestPoolNormInvariant(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, vfs: v})
+	p, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -629,7 +629,7 @@ func TestPoolNormInvariant(t *testing.T) {
 // every such miss.
 func TestPoolCoalescingStopsChase(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, vfs: v})
+	p, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -692,7 +692,7 @@ func TestPoolCoalescingStopsChase(t *testing.T) {
 // with the whole adjacent backlog sitting listed.
 func TestPoolCoalescingBelowNormCadence(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, vfs: v})
+	p, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -746,7 +746,7 @@ func TestPoolCoalescingBelowNormCadence(t *testing.T) {
 // advances the consumed head (the front-biased O(1) repeat-take).
 func TestPoolInvariantMetadata(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, vfs: v})
+	p, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -787,7 +787,7 @@ func TestPoolInvariantMetadata(t *testing.T) {
 // chase back into a whole-log drain.
 func TestServableSubrangeAcrossBar(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, vfs: v})
+	p, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -849,7 +849,7 @@ func TestServableSubrangeAcrossBar(t *testing.T) {
 // and resets it); this is the regression net over that guarantee.
 func TestPoolDrainRegionStaleHeadConservation(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, vfs: v})
+	p, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -915,7 +915,7 @@ func TestPoolDrainRegionStaleHeadConservation(t *testing.T) {
 // other run) while a perfect fit sits later in the same run.
 func TestBestFitPicksSmallestSubrange(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, vfs: v})
+	p, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -994,7 +994,7 @@ func TestBestFitPicksSmallestSubrange(t *testing.T) {
 // per call, flips it.
 func TestServeKeepsPoolServingInvariant(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, vfs: v})
+	p, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1067,7 +1067,7 @@ func TestServeKeepsPoolServingInvariant(t *testing.T) {
 // serve scan degrade without limit.
 func TestTombstoneBoundForcesCompaction(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, vfs: v})
+	p, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1117,7 +1117,7 @@ func TestTombstoneBoundForcesCompaction(t *testing.T) {
 // head's pages from every walker (conservation).
 func TestBarredHeadStaysPooledOnExactTailServe(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, vfs: v})
+	p, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1155,7 +1155,7 @@ func TestBarredHeadStaysPooledOnExactTailServe(t *testing.T) {
 // the demand grew the frontier past an eligible listed entry.
 func TestTargetedTakeAcceptsLaterSubrange(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, vfs: v})
+	p, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1191,7 +1191,7 @@ func TestTargetedTakeAcceptsLaterSubrange(t *testing.T) {
 // non-canonical copy would break the metadata's meaning.
 func TestRollbackRestoresPoolVerbatim(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, vfs: v})
+	p, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}

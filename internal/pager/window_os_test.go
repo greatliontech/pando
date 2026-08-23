@@ -27,7 +27,7 @@ func writable(b []byte) (ok bool) {
 }
 
 // TestWindowProtectionLifecycleOS pins the protection invariant on the
-// real vfs: only the window range is ever writable, and commit protects
+// real VFS: only the window range is ever writable, and commit protects
 // it back before publication — verified by faulting probes against the
 // kernel's protection, not our own bookkeeping.
 func TestWindowProtectionLifecycleOS(t *testing.T) {
@@ -40,7 +40,7 @@ func TestWindowProtectionLifecycleOS(t *testing.T) {
 
 	id, buf, ok := p.AllocWindowRun(2)
 	if !ok {
-		t.Fatal("window refused on the real vfs")
+		t.Fatal("window refused on the real VFS")
 	}
 	winOff := int64(id) * int64(p.UnitSize())
 	if !writable(buf) {
@@ -81,7 +81,7 @@ func TestWindowProtectionLifecycleOS(t *testing.T) {
 	}
 }
 
-// failingOSVFS wraps the real vfs with injected Sync failures — the
+// failingOSVFS wraps the real VFS with injected Sync failures — the
 // commit-retry shape on real protection.
 type failingOSVFS struct {
 	*osVFS
@@ -96,26 +96,26 @@ func (f *failingOSVFS) Sync() error {
 	return f.osVFS.Sync()
 }
 
-// TestWindowCommitRetryOS: a retried commit on the real vfs must not
+// TestWindowCommitRetryOS: a retried commit on the real VFS must not
 // touch closed window pages — the memVFS cannot see a byte-identical
 // re-stamp into a protected page, the kernel can (SIGSEGV). Checksums
 // on so a stamp is attempted; the injected failure is the data barrier,
 // which runs after the windows closed.
 func TestWindowCommitRetryOS(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "retry.db")
-	osv, err := openOSVFS(path)
+	osv, err := OpenOSVFS(path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	fv := &failingOSVFS{osVFS: osv}
-	p, err := Open(path, Options{MaxSize: 1 << 26, Checksums: true, vfs: fv})
+	p, err := Open(path, Options{MaxSize: 1 << 26, Checksums: true, VFS: fv})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer p.Close()
 	id, buf, ok := p.AllocWindowRun(1)
 	if !ok {
-		t.Fatal("window refused on the real vfs")
+		t.Fatal("window refused on the real VFS")
 	}
 	for i := range buf {
 		buf[i] = 0x3C

@@ -7,12 +7,12 @@ import (
 	"syscall"
 )
 
-// vfs is the pager's seam to the operating system: every externally
+// VFS is the pager's seam to the operating system: every externally
 // effectful operation — page writes, sync barriers, growth, the mapping —
 // goes through it, so a test implementation can drive crash schedules and
 // inject faults (torn writes, a crash at every schedule point) without a
 // bespoke simulator. The real implementation is a thin syscall shim.
-type vfs interface {
+type VFS interface {
 	// Pwrite writes b at off. A torn write on crash may persist any
 	// prefix of it.
 	Pwrite(b []byte, off int64) error
@@ -71,7 +71,11 @@ type osVFS struct {
 	f *os.File
 }
 
-func openOSVFS(path string) (*osVFS, error) {
+// OpenOSVFS opens the real OS-backed VFS for path — the seam the
+// engine uses by default, exported so upper-tier tests can wrap it
+// with fault injection. The concrete return keeps a failed open's
+// nil a REAL nil (no typed-nil interface for callers to mishandle).
+func OpenOSVFS(path string) (*osVFS, error) {
 	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o644)
 	if err != nil {
 		return nil, err

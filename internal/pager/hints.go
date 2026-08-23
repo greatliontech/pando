@@ -28,7 +28,7 @@ type MapHints struct {
 	Prefetch bool
 }
 
-// hintVFS is the optional mapping-hint capability. The real vfs
+// hintVFS is the optional mapping-hint capability. The real VFS
 // implements it with madvise; the simulation toolchain does not model
 // madvise over its managed mappings, so dst builds compile the hints
 // out (vfsHintsEnabled), and test vfs implementations simply lack the

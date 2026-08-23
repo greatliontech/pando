@@ -82,8 +82,9 @@ type Options struct {
 	// Hints are opt-in platform hints on the read mapping (advisory;
 	// ignored where the platform or build lacks support).
 	Hints MapHints
-	// vfs overrides the OS implementation (tests inject faults).
-	vfs vfs
+	// VFS overrides the OS seam (tests inject faults); nil selects
+	// the real filesystem via OpenOSVFS.
+	VFS VFS
 }
 
 const (
@@ -117,7 +118,7 @@ func (p *Pager) blockUnits() int { return blockSize / p.unitSize }
 // path is single-writer by design, and read snapshots arrive with the
 // epoch machinery.
 type Pager struct {
-	f        vfs
+	f        VFS
 	m        []byte // the read-only mapping, [0, MaxSize)
 	unitSize int
 	maxSize  int64
@@ -370,10 +371,10 @@ func Open(path string, opt Options) (*Pager, error) {
 	if opt.MaxSize == 0 {
 		opt.MaxSize = defaultMaxSize
 	}
-	v := opt.vfs
-	owned := false // an injected vfs stays the caller's to close
+	v := opt.VFS
+	owned := false // a failed Open closes only the handle it opened itself
 	if v == nil {
-		osv, err := openOSVFS(path)
+		osv, err := OpenOSVFS(path)
 		if err != nil {
 			return nil, err
 		}
@@ -543,7 +544,7 @@ func (p *Pager) readAt(b []byte, off int64) error {
 		return nil
 	}
 	// Recovery-time reads go through a temporary mapping-free path: the
-	// vfs seam has no Pread — recovery happens before Map, so use a
+	// VFS seam has no Pread — recovery happens before Map, so use a
 	// short-lived map of the head.
 	m, err := p.f.Map(off + int64(len(b)))
 	if err != nil {
