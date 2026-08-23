@@ -244,7 +244,12 @@ func TestBufferTightGapNoStomp(t *testing.T) {
 			}
 			// Unfenced: the tiny window is legal; whatever happened, the
 			// 0xAA bytes outside [DataEnd, ptrBase) must be untouched and
-			// descend must match the plain page.
+			// descend must match the plain page. Drain and reset run
+			// first: their bookkeeping is bounded by the window, and on
+			// a gap too narrow for a fence block a misfired fence reset
+			// would land below lo — inside the suffix heap.
+			buf.DrainBuffer(cfg, page, func(Msg) {})
+			buf.ResetBuffer(cfg, page)
 			lo := pageDataEnd(page)
 			if !bytes.Equal(page[2:lo], plain[2:lo]) {
 				t.Fatal("bytes below the buffer window differ from plain")
@@ -637,5 +642,471 @@ func TestChainBlindAPIsRefuseChains(t *testing.T) {
 	}
 	if !l.ClearSidecar(cfg, page, head) {
 		t.Fatal("ClearSidecar refused a depth-1 sidecar")
+	}
+}
+
+// sidecarConfig derives the sidecar tests' config from the corpus
+// default (checksums on, so the shifted contentEnd runs too).
+func sidecarConfig(fence bool) *Config {
+	c := testConfig(0)
+	c.SpillDepth = 1
+	c.BufferFence = fence
+	return c
+}
+
+// newBufferedPage builds a one-separator buffered branch page with
+// nonzero-byte pointers, so a stray zeroing write stays visible.
+func newBufferedPage(t *testing.T, cfg *Config) []byte {
+	t.Helper()
+	page := make([]byte, cfg.PageSize)
+	if (BranchBuffered{}).Build(cfg, page, []Sep{{Key: []byte("m"), Ptr: 0x0102030405060708}}, 0x2122232425262728) != 1 {
+		t.Fatal("buffered build")
+	}
+	return page
+}
+
+func newEmptySidecar(cfg *Config) []byte {
+	side := make([]byte, cfg.PageSize)
+	InitSidecar(cfg, side)
+	return side
+}
+
+// poisonedSegregated builds a segregated page with dirty gap bytes
+// and nonzero pointers — the buffer APIs' bookkeeping writes are
+// zeros, and a zeroed fixture hides a stray write.
+func poisonedSegregated(t *testing.T, cfg *Config) []byte {
+	t.Helper()
+	page := make([]byte, cfg.PageSize)
+	if (BranchSegregated{}).Build(cfg, page, []Sep{{Key: []byte("m"), Ptr: 0x0102030405060708}}, 0x1112131415161718) != 1 {
+		t.Fatal("segregated build")
+	}
+	if lo, hi, ok := bufWindow(cfg, page); ok {
+		for i := lo; i < hi; i++ {
+			page[i] = 0xAA
+		}
+	}
+	return page
+}
+
+// TestResetBufferEmptiesAndUnlinks pins the copy-on-write drain's
+// reset primitive: ResetBuffer empties the run in place and unlinks a
+// sidecar, returning its id for the caller to retire; without a
+// sidecar it still empties the run and reports none; a page of the
+// wrong type is refused untouched.
+func TestResetBufferEmptiesAndUnlinks(t *testing.T) {
+	cfg := sidecarConfig(true)
+	l := BranchBuffered{}
+	page := make([]byte, cfg.PageSize)
+	if l.Build(cfg, page, []Sep{{Key: []byte("m"), Ptr: 7}}, 3) != 1 {
+		t.Fatal("branch build")
+	}
+	if !l.AppendMessage(cfg, page, Msg{Op: 1, Key: []byte("k-aaa"), Val: []byte("v")}) {
+		t.Fatal("append refused")
+	}
+	side, had := l.ResetBuffer(cfg, page)
+	if had || side != 0 {
+		t.Fatalf("reset with no sidecar reported (%d, %v), want (0, false)", side, had)
+	}
+	if n := l.BufferCount(cfg, page); n != 0 {
+		t.Fatalf("buffer holds %d messages after reset, want 0", n)
+	}
+	sideBuf := make([]byte, cfg.PageSize)
+	InitSidecar(cfg, sideBuf)
+	if !l.SetSidecar(cfg, page, sideBuf, PageID(0xC1C2C3C4C5C6C7C8)) {
+		t.Fatal("SetSidecar refused an empty buffer")
+	}
+	if !l.AppendMessage(cfg, page, Msg{Op: 1, Key: []byte("k-bbb"), Val: []byte("w")}) {
+		t.Fatal("append over a linked sidecar refused")
+	}
+	id, had := l.ResetBuffer(cfg, page)
+	if !had || id != PageID(0xC1C2C3C4C5C6C7C8) {
+		t.Fatalf("reset reported sidecar (%#x, %v), want (0xc1c2c3c4c5c6c7c8, true)", id, had)
+	}
+	if _, ok := l.Sidecar(cfg, page); ok {
+		t.Fatal("sidecar still linked after reset")
+	}
+	if n := l.BufferCount(cfg, page); n != 0 {
+		t.Fatalf("buffer holds %d messages after sidecar reset, want 0", n)
+	}
+	// The reset page is a working buffered branch again: it accepts and
+	// serves a fresh append at the no-sidecar run position.
+	if !l.AppendMessage(cfg, page, Msg{Op: 1, Key: []byte("k-ccc"), Val: []byte("x")}) {
+		t.Fatal("append refused after reset")
+	}
+	if n := l.BufferCount(cfg, page); n != 1 {
+		t.Fatalf("buffer holds %d messages after post-reset append, want 1", n)
+	}
+	raw := make([]byte, cfg.PageSize)
+	if id, had := l.ResetBuffer(cfg, raw); had || id != 0 {
+		t.Fatalf("reset accepted a non-buffered page: (%d, %v)", id, had)
+	}
+}
+
+// TestRelinkSidecarRewritesID pins the copy-on-write shadow's relink:
+// with a sidecar linked, RelinkSidecar rewrites the stored id in
+// place — buffer window and run contents untouched — and refuses a
+// page with no link or of the wrong type.
+func TestRelinkSidecarRewritesID(t *testing.T) {
+	cfg := sidecarConfig(false)
+	l := BranchBuffered{}
+	page := make([]byte, cfg.PageSize)
+	if l.Build(cfg, page, []Sep{{Key: []byte("m"), Ptr: 7}}, 3) != 1 {
+		t.Fatal("branch build")
+	}
+	if l.RelinkSidecar(cfg, page, 99) {
+		t.Fatal("relink accepted a page with no sidecar linked")
+	}
+	side := make([]byte, cfg.PageSize)
+	InitSidecar(cfg, side)
+	if !l.SetSidecar(cfg, page, side, 42) {
+		t.Fatal("SetSidecar refused an empty buffer")
+	}
+	if !l.AppendMessage(cfg, page, Msg{Op: 1, Key: []byte("k-aaa"), Val: []byte("v")}) {
+		t.Fatal("append refused")
+	}
+	if !l.RelinkSidecar(cfg, page, 77) {
+		t.Fatal("relink refused a linked page")
+	}
+	if id, ok := l.Sidecar(cfg, page); !ok || id != 77 {
+		t.Fatalf("sidecar after relink = (%d, %v), want (77, true)", id, ok)
+	}
+	if n := l.BufferCount(cfg, page); n != 1 {
+		t.Fatalf("buffer holds %d messages after relink, want 1 (window untouched)", n)
+	}
+	if m, ok := l.BufferRead(cfg, page, []byte("k-aaa")); !ok || string(m.Val) != "v" {
+		t.Fatalf("run content after relink = (%q, %v), want (\"v\", true)", m.Val, ok)
+	}
+	raw := make([]byte, cfg.PageSize)
+	if l.RelinkSidecar(cfg, raw, 5) {
+		t.Fatal("relink accepted a non-buffered page")
+	}
+}
+
+// TestBufferAPIsRefuseWrongTypeUntouched pins the type guards at the
+// byte level: ResetBuffer and RelinkSidecar on a page of another
+// branch layout refuse AND leave every byte intact — the guard's
+// point is not the return value but never stomping a page whose
+// layout only resembles the buffered one. A no-fence buffered page's
+// reset is exercised the same way: only the run region may change.
+func TestBufferAPIsRefuseWrongTypeUntouched(t *testing.T) {
+	cfg := sidecarConfig(false)
+	page := poisonedSegregated(t, cfg)
+	// The buffered layouts share the segregated byte shape, so a
+	// foreign flags byte with the sidecar bit set is representable;
+	// the type guard alone must refuse it.
+	page[1] |= flagBufferSidecar
+	snap := append([]byte(nil), page...)
+	l := BranchBuffered{}
+	if id, had := l.ResetBuffer(cfg, page); had || id != 0 {
+		t.Fatalf("ResetBuffer accepted a segregated page: (%d, %v)", id, had)
+	}
+	if !bytes.Equal(page, snap) {
+		t.Fatal("ResetBuffer mutated a segregated page it refused")
+	}
+	if l.RelinkSidecar(cfg, page, PageID(0xA1A2A3A4A5A6A7A8)) {
+		t.Fatal("RelinkSidecar accepted a segregated page")
+	}
+	if !bytes.Equal(page, snap) {
+		t.Fatal("RelinkSidecar mutated a segregated page it refused")
+	}
+	// DrainBuffer's own type guard: without it a foreign page's
+	// poison reads as run bookkeeping — garbage counts fault the
+	// walk or reset a run the page does not own. The sidecar bit
+	// stays CLEAR here so the type operand is the one deciding
+	// reason.
+	page[1] &^= flagBufferSidecar
+	snapNB := append([]byte(nil), page...)
+	sank := 0
+	l.DrainBuffer(cfg, page, func(Msg) { sank++ })
+	if sank != 0 {
+		t.Fatalf("DrainBuffer sank %d messages from a segregated page", sank)
+	}
+	if !bytes.Equal(page, snapNB) {
+		t.Fatal("DrainBuffer mutated a segregated page it refused")
+	}
+	// No-fence buffered page: reset must not write a fence block that
+	// is not there — the bytes it would land on stay intact (nonzero
+	// pointers make a stray two-byte zeroing visible; the narrow-gap
+	// arm of the tight-gap test covers the below-window landing).
+	nf := make([]byte, cfg.PageSize)
+	if l.Build(cfg, nf, []Sep{{Key: []byte("m"), Ptr: 0x2122232425262728}}, 0x3132333435363738) != 1 {
+		t.Fatal("buffered build")
+	}
+	if !l.AppendMessage(cfg, nf, Msg{Op: 1, Key: []byte("k-aaa"), Val: []byte("v")}) {
+		t.Fatal("append refused")
+	}
+	if _, had := l.ResetBuffer(cfg, nf); had {
+		t.Fatal("phantom sidecar")
+	}
+	// Reset is bookkeeping, not a scrub: stale message bytes may
+	// remain inside the buffer window, but everything OUTSIDE it —
+	// header, separators, children — must match a fresh build.
+	fresh := make([]byte, cfg.PageSize)
+	if l.Build(cfg, fresh, []Sep{{Key: []byte("m"), Ptr: 0x2122232425262728}}, 0x3132333435363738) != 1 {
+		t.Fatal("buffered rebuild")
+	}
+	lo, hi, ok := bufWindow(cfg, nf)
+	if !ok {
+		t.Fatal("no buffer window on the buffered page")
+	}
+	if !bytes.Equal(nf[:lo], fresh[:lo]) || !bytes.Equal(nf[hi:], fresh[hi:]) {
+		t.Fatal("no-fence reset touched bytes outside the buffer window")
+	}
+	// Fence-carrying page: an append arms the fence; the reset must
+	// disarm and zero it — outside the window the page returns to its
+	// freshly built image, armed-flag byte included.
+	fcfg := sidecarConfig(true)
+	fp := make([]byte, fcfg.PageSize)
+	if l.Build(fcfg, fp, []Sep{{Key: []byte("m"), Ptr: 0x4142434445464748}}, 0x5152535455565758) != 1 {
+		t.Fatal("fence build")
+	}
+	if !l.AppendMessage(fcfg, fp, Msg{Op: 1, Key: []byte("k-aaa"), Val: []byte("v")}) {
+		t.Fatal("fence append refused")
+	}
+	if _, had := l.ResetBuffer(fcfg, fp); had {
+		t.Fatal("phantom sidecar on the fence page")
+	}
+	ffresh := make([]byte, fcfg.PageSize)
+	if l.Build(fcfg, ffresh, []Sep{{Key: []byte("m"), Ptr: 0x4142434445464748}}, 0x5152535455565758) != 1 {
+		t.Fatal("fence rebuild")
+	}
+	// DrainBuffer owes the same disarm ("cleared by every reset"): a
+	// drained fence page returns to the fresh image outside its
+	// window, armed bit included.
+	dp := make([]byte, fcfg.PageSize)
+	if l.Build(fcfg, dp, []Sep{{Key: []byte("m"), Ptr: 0x4142434445464748}}, 0x5152535455565758) != 1 {
+		t.Fatal("fence build")
+	}
+	if !l.AppendMessage(fcfg, dp, Msg{Op: 1, Key: []byte("k-aaa"), Val: []byte("v")}) {
+		t.Fatal("fence append refused")
+	}
+	drained := 0
+	l.DrainBuffer(fcfg, dp, func(Msg) { drained++ })
+	if drained != 1 {
+		t.Fatalf("fence drain sank %d messages, want 1", drained)
+	}
+	flo, fhi, fok := bufWindow(fcfg, fp)
+	if !fok {
+		t.Fatal("no buffer window on the fence page")
+	}
+	// The armed bit is the fence's validity source; a reset fence's
+	// stale block bytes are bookkeeping residue like the run
+	// window's. Everything else outside the window matches a fresh
+	// build — the flags byte (armed bit cleared) included.
+	fb := fenceOff(fcfg, fp)
+	fpX := append([]byte(nil), fp...)
+	copy(fpX[fb:fb+fenceBlock], ffresh[fb:fb+fenceBlock])
+	if !bytes.Equal(fpX[:flo], ffresh[:flo]) || !bytes.Equal(fpX[fhi:], ffresh[fhi:]) {
+		t.Fatal("fence reset left bytes outside the window (fence content aside) differing from a fresh build")
+	}
+	dlo, dhi, dok := bufWindow(fcfg, dp)
+	dfb := fenceOff(fcfg, dp)
+	if !dok {
+		t.Fatal("no buffer window on the drained fence page")
+	}
+	dpX := append([]byte(nil), dp...)
+	copy(dpX[dfb:dfb+fenceBlock], ffresh[dfb:dfb+fenceBlock])
+	if !bytes.Equal(dpX[:dlo], ffresh[:dlo]) || !bytes.Equal(dpX[dhi:], ffresh[dhi:]) {
+		t.Fatal("fence drain left bytes outside the window (fence content aside) differing from a fresh build")
+	}
+}
+
+// TestSidecarLifecycleRefusals pins the sidecar link/read/unlink
+// guards at the byte level: every refusal leaves the page image
+// untouched and never half-arms the link flag, and each refusal case
+// exercises exactly one invariant — foreign layout, double link,
+// chained sidecar, strictly-newer (non-empty sidecar), undrained
+// runs, and window legality after the 8-byte shrink.
+func TestSidecarLifecycleRefusals(t *testing.T) {
+	cfg := sidecarConfig(false)
+	l := BranchBuffered{}
+
+	// Foreign layout with the sidecar bit representable: refused with
+	// nothing read and nothing written (poisoned gap, nonzero
+	// pointers — the bookkeeping writes are zeros).
+	seg := poisonedSegregated(t, cfg)
+	seg[1] |= flagBufferSidecar
+	segSnap := append([]byte(nil), seg...)
+	clean := newEmptySidecar(cfg)
+	if id, ok := l.Sidecar(cfg, seg); ok || id != 0 {
+		t.Fatalf("Sidecar read a segregated page: (%d, %v)", id, ok)
+	}
+	if l.SetSidecar(cfg, seg, clean, 5) {
+		t.Fatal("SetSidecar accepted a segregated page")
+	}
+	if l.ClearSidecar(cfg, seg, clean) {
+		t.Fatal("ClearSidecar accepted a segregated page")
+	}
+	if !bytes.Equal(seg, segSnap) {
+		t.Fatal("a refused sidecar API mutated the segregated page")
+	}
+	// The same foreign layout WITHOUT the sidecar bit: the TYPE guard
+	// alone must refuse the link — nothing else in SetSidecar's
+	// precondition chain fires on this page.
+	seg[1] &^= flagBufferSidecar
+	segSnap2 := append([]byte(nil), seg...)
+	if l.SetSidecar(cfg, seg, clean, 5) {
+		t.Fatal("SetSidecar accepted a segregated page without the sidecar bit")
+	}
+	if !bytes.Equal(seg, segSnap2) {
+		t.Fatal("the refused link mutated the segregated page")
+	}
+
+	// Unlinked buffered page: no sidecar to report or clear.
+	page := newBufferedPage(t, cfg)
+	if id, ok := l.Sidecar(cfg, page); ok || id != 0 {
+		t.Fatalf("Sidecar reported (%d, %v) on an unlinked page", id, ok)
+	}
+	if l.ClearSidecar(cfg, page, clean) {
+		t.Fatal("ClearSidecar accepted an unlinked page")
+	}
+
+	// Double link refused; the original link stays intact.
+	sideA := newEmptySidecar(cfg)
+	if !l.SetSidecar(cfg, page, sideA, PageID(0xA1A2A3A4A5A6A7A8)) {
+		t.Fatal("first link refused")
+	}
+	sideB := newEmptySidecar(cfg)
+	if l.SetSidecar(cfg, page, sideB, PageID(0xB1B2B3B4B5B6B7B8)) {
+		t.Fatal("double link accepted")
+	}
+	if id, ok := l.Sidecar(cfg, page); !ok || id != PageID(0xA1A2A3A4A5A6A7A8) {
+		t.Fatalf("original link after refused double link = (%#x, %v)", id, ok)
+	}
+
+	// A chained sidecar never links (the tail would be invisible).
+	pageC := newBufferedPage(t, cfg)
+	sideC := newEmptySidecar(cfg)
+	if !SetSidecarNext(sideC, 43) {
+		t.Fatal("chain link refused")
+	}
+	if l.SetSidecar(cfg, pageC, sideC, 7) {
+		t.Fatal("SetSidecar accepted a chained sidecar")
+	}
+	if id, ok := l.Sidecar(cfg, pageC); ok || id != 0 {
+		t.Fatalf("refused link left a sidecar visible: (%d, %v)", id, ok)
+	}
+
+	// Strictly-newer: a sidecar holding messages links nowhere, and
+	// its holder cannot unlink it either.
+	pageD := newBufferedPage(t, cfg)
+	sideD := newEmptySidecar(cfg)
+	if !l.SetSidecar(cfg, pageD, sideD, 9) {
+		t.Fatal("link refused")
+	}
+	// The spill merges the IN-PAGE run into the sidecar, so seed the
+	// in-page run first — the spill then leaves the sidecar non-empty.
+	if !l.AppendMessage(cfg, pageD, Msg{Op: 1, Key: []byte("k-aaa"), Val: []byte("v")}) {
+		t.Fatal("append refused")
+	}
+	if !l.SpillMessage(cfg, pageD, sideD, &Scratch{}, Msg{Op: 1, Key: []byte("k-ccc"), Val: []byte("u")}) {
+		t.Fatal("spill refused")
+	}
+	if SidecarCount(cfg, sideD) == 0 {
+		t.Fatal("spill left the sidecar empty — the refusal below would not be discriminating")
+	}
+	pageE := newBufferedPage(t, cfg)
+	if l.SetSidecar(cfg, pageE, sideD, 10) {
+		t.Fatal("SetSidecar accepted a non-empty sidecar (strictly-newer violated)")
+	}
+	// Both of pageD's runs are non-empty here, so this pins only the
+	// undrained-buffer refusal; the discriminating non-empty-SIDECAR
+	// unlink refusal is the pageH case below.
+	if l.ClearSidecar(cfg, pageD, sideD) {
+		t.Fatal("ClearSidecar accepted an undrained pair")
+	}
+	// The side argument is caller-supplied and never checked against
+	// the stored id: a page whose OWN state allows the unlink (buffer
+	// empty, link standing) must still refuse a non-empty run.
+	pageH := newBufferedPage(t, cfg)
+	sideH := newEmptySidecar(cfg)
+	if !l.SetSidecar(cfg, pageH, sideH, 21) {
+		t.Fatal("link refused")
+	}
+	if l.ClearSidecar(cfg, pageH, sideD) {
+		t.Fatal("ClearSidecar unlinked against a non-empty sidecar run")
+	}
+	if id, ok := l.Sidecar(cfg, pageH); !ok || id != 21 {
+		t.Fatalf("link dropped by a call that must refuse: (%d, %v)", id, ok)
+	}
+
+	// An undrained buffer blocks unlink, and the buffered message
+	// survives the refusal.
+	pageF := newBufferedPage(t, cfg)
+	sideF := newEmptySidecar(cfg)
+	if !l.SetSidecar(cfg, pageF, sideF, 11) {
+		t.Fatal("link refused")
+	}
+	if !l.AppendMessage(cfg, pageF, Msg{Op: 1, Key: []byte("k-bbb"), Val: []byte("w")}) {
+		t.Fatal("append refused")
+	}
+	if l.ClearSidecar(cfg, pageF, sideF) {
+		t.Fatal("ClearSidecar accepted an undrained buffer")
+	}
+	if m, ok := l.BufferRead(cfg, pageF, []byte("k-bbb")); !ok || string(m.Val) != "w" {
+		t.Fatalf("buffered message after refused unlink = (%q, %v), want (\"w\", true)", m.Val, ok)
+	}
+
+	// Happy-path unlink re-initializes the widened window: the stale
+	// id bytes (nonzero on purpose) sit exactly where the run meta
+	// returns, so a skipped re-init leaves garbage bookkeeping.
+	pageG := newBufferedPage(t, cfg)
+	sideG := newEmptySidecar(cfg)
+	if !l.SetSidecar(cfg, pageG, sideG, PageID(0xF1F2F3F4F5F6F7F8)) {
+		t.Fatal("link refused")
+	}
+	if !l.ClearSidecar(cfg, pageG, sideG) {
+		t.Fatal("unlink of drained runs refused")
+	}
+	if n := l.BufferCount(cfg, pageG); n != 0 {
+		t.Fatalf("buffer reports %d messages after unlink, want 0", n)
+	}
+	if !l.AppendMessage(cfg, pageG, Msg{Op: 1, Key: []byte("k-ddd"), Val: []byte("y")}) {
+		t.Fatal("append refused after unlink")
+	}
+	if m, ok := l.BufferRead(cfg, pageG, []byte("k-ddd")); !ok || string(m.Val) != "y" {
+		t.Fatalf("read after unlink+append = (%q, %v), want (\"y\", true)", m.Val, ok)
+	}
+
+	// Window legality: a page whose gap holds a run header but not
+	// the 8-byte id shrink refuses the link and un-arms cleanly.
+	var wpage []byte
+	base := []byte("k-000000")
+search:
+	for n := 1; n < 500; n++ {
+		for pad := 0; pad < 16; pad++ {
+			trial := make([]byte, cfg.PageSize)
+			ps := make([]Sep, n)
+			for i := range ps {
+				k := append([]byte(nil), base...)
+				k[3] = byte('0' + (i/1000)%10)
+				k[4] = byte('0' + (i/100)%10)
+				k[5] = byte('0' + (i/10)%10)
+				k[6] = byte('0' + i%10)
+				ps[i] = Sep{Key: k, Ptr: PageID(0x6162636465666768)}
+			}
+			ps[n-1].Key = append(ps[n-1].Key, bytes.Repeat([]byte{'x'}, pad)...)
+			if l.Build(cfg, trial, ps, PageID(0x7172737475767778)) != n {
+				continue
+			}
+			if lo, hi, ok := bufWindow(cfg, trial); ok && hi-lo < 12 {
+				wpage = trial
+				break search
+			}
+		}
+	}
+	if wpage == nil {
+		t.Fatal("no page with a [4,12) window constructible")
+	}
+	wSnap := append([]byte(nil), wpage...)
+	sideW := newEmptySidecar(cfg)
+	if l.SetSidecar(cfg, wpage, sideW, 13) {
+		t.Fatal("SetSidecar accepted a window with no room for the id shrink")
+	}
+	if id, ok := l.Sidecar(cfg, wpage); ok || id != 0 {
+		t.Fatalf("refused link left the flag armed: (%d, %v)", id, ok)
+	}
+	if !bytes.Equal(wpage, wSnap) {
+		t.Fatal("refused window-shrink link mutated the page")
 	}
 }
