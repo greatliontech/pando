@@ -291,7 +291,7 @@ func TestLeafOverflowGolden(t *testing.T) {
 // TestInlineThresholdDerivation: two worst-case overflow entries fit
 // every page type at the derived T, and Validate rejects above it.
 func TestInlineThresholdDerivation(t *testing.T) {
-	for _, ps := range []int{4096, 65536} {
+	for _, ps := range []int{1024, 2048, 4096, 65536} {
 		for _, sw := range []int{0, 8} {
 			for _, cks := range []bool{true, false} {
 				testInlineThresholdDerivation(t, ps, sw, cks)

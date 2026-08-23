@@ -49,13 +49,6 @@ be pulled in; a bare number names a chunk of the active plan
   two normalization triggers as an explicit parameter. *Lands: when a
   change set next modifies poolHas or poolTake's serve/judge logic
   (checkable at triage).*
-- **[subblock-coalescing-starvation](subblock-coalescing-starvation.md)**
-  — below-block units: a retired sub-block fragment is servable only
-  when its block-mates coalesce, and staggered odd-size churn can
-  keep the mates chronically out of pool phase — width-1 runs
-  accumulate linearly, the file grows with conservation intact
-  (measured at UnitSize 2048). Input to the node-geometry design.
-  *Lands: 8.*
 - **[gomutant-findings](gomutant-findings.md)** — every tool finding
   the mutation-triage sessions surfaced, gathered for batched
   upstream shipping (gomutant and gofresh routes marked per item):

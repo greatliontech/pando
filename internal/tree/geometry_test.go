@@ -98,12 +98,15 @@ func geometryWorkload(t *testing.T, lc layoutCase, spillDepth, unitSize, pageSiz
 				continue
 			}
 			// Mixed inline and overflow shapes; the value length sweep
-			// crosses the unit boundary so multi-unit extent runs
-			// coexist with multi-unit node frames.
+			// crosses every unit boundary so multi-unit extent runs
+			// coexist with multi-unit node frames. The distribution is
+			// geometry-INDEPENDENT (fixed bounds, fixed seed): every
+			// arm runs the identical operation sequence, so contents
+			// compare across units and exponents.
 			k := fmt.Sprintf("key/%06d", rng.IntN(4000))
 			v := fmt.Sprintf("val-%09d", seq)
 			if rng.IntN(10) == 0 {
-				pad := make([]byte, 1500+rng.IntN(2*unitSize))
+				pad := make([]byte, 1500+rng.IntN(8192))
 				for j := range pad {
 					pad[j] = byte(j)
 				}
@@ -173,14 +176,18 @@ func TestGeometryEquivalence(t *testing.T) {
 		}
 		t.Run(lc.name, func(t *testing.T) {
 			base := geometryWorkload(t, lc, spill, 4096, 4096)
-			for _, exp := range []int{1, 2} {
-				got := geometryWorkload(t, lc, spill, 4096, 4096<<exp)
+			for _, g := range []struct{ unit, page int }{
+				{4096, 8192}, {4096, 16384},
+				{2048, 2048}, {2048, 4096}, {2048, 8192},
+				{1024, 1024}, {1024, 4096},
+			} {
+				got := geometryWorkload(t, lc, spill, g.unit, g.page)
 				if len(got) != len(base) {
-					t.Fatalf("exp %d: %d entries, exp 0 has %d", exp, len(got), len(base))
+					t.Fatalf("unit %d page %d: %d entries, base has %d", g.unit, g.page, len(got), len(base))
 				}
 				for i := range got {
 					if got[i] != base[i] {
-						t.Fatalf("exp %d entry %d = %q, exp 0 has %q", exp, i, got[i], base[i])
+						t.Fatalf("unit %d page %d entry %d = %q, base has %q", g.unit, g.page, i, got[i], base[i])
 					}
 				}
 			}

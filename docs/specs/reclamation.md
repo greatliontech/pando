@@ -251,7 +251,35 @@ carried marker whose target the durable cursor has passed — sealed segments
 are never rewritten, so a sealed marker's slot is reclaimed only
 with its segment — and the live marker population is therefore
 bounded by the targeted takes of one cursor lap, each occupying one
-entry slot.
+entry slot. Below the block, the same marker machinery additionally
+serves COALESCING-PHASE closure — MATE PAIRING, permitted not
+required: a committing batch whose pool re-lists a sub-block
+fragment marker-consumes one listed entry containing units of the
+fragment's own block (the completing mates) and re-lists that entry
+among the commit's own entries in the blocked form
+(REQ-reclaim-consume: the consuming seq, the original `AllocSeq`
+preserved — pairing never advances eligibility — save that an
+established-safe entry re-lists EMPTY: carrying its old alloc under
+the new seq would fabricate a widening interval on established-free
+pages and later pins would wrongly block them), each pairing charged
+against the same per-commit blocked budget (one charge emits two
+entries — the re-list and its marker — so the budgeted re-list bytes
+double against a plain blocked cycle). Pairing changes WHICH entries move and where they
+sit, never how pages are placed, accounted, or gated: the pair
+serves exactly when the ordinary chase finds both eligible and the
+pool's coalescing merges them into a servable whole block.
+
+> Pairing exists because sub-block promotion is TEMPORAL
+> (REQ-format-block-cohort): a fragment's mates must be pooled
+> simultaneously, and staggered churn keeps them chronically out of
+> phase — the fragment cycles pool → re-list → tail while its mate
+> sits elsewhere, width-1 pool runs accumulate, and the file grows
+> with conservation fully intact (measured: the staggered odd-size
+> churn at unit 2048 diverged super-linearly; a lagging pin at unit
+> 1024 grew one head-and-remainder quartet per batch with nothing
+> pin-blocked). Co-listing the pair collapses the phase gap to the
+> pair's own eligibility: the measured transient shrinks ~17x and
+> the steady pool halves against the unpaired closure.
 
 > Marker soundness leans on REQ-reclaim-quarantine's direction: a
 > marker is strictly newer than its target, and quarantine truncates

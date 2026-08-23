@@ -19,8 +19,22 @@ import (
 // sweep live tail units), scrub clean with whole-run unit charges, and
 // a compaction step running to completion.
 func TestEngineGeometryEndToEnd(t *testing.T) {
-	db, path := openTemp(t, Options{})
-	exps := []uint8{0, 1, 2, 4}
+	for _, g := range []struct {
+		unit int
+		exps []uint8
+	}{
+		{4096, []uint8{0, 1, 2, 4}}, // exp 4 = the 64 KiB domain edge
+		{2048, []uint8{0, 1, 2, 5}}, // exp 0 = sub-block frames; exp 5 = the edge
+		{1024, []uint8{0, 2, 6}},    // exp 6 = the structural cap = the edge
+	} {
+		t.Run(fmt.Sprintf("unit%d", g.unit), func(t *testing.T) {
+			engineGeometryEndToEnd(t, g.unit, g.exps)
+		})
+	}
+}
+
+func engineGeometryEndToEnd(t *testing.T, unit int, exps []uint8) {
+	db, path := openTemp(t, Options{UnitSize: unit})
 	name := func(e uint8) string { return fmt.Sprintf("geo%d", e) }
 	oracle := map[string]map[string]string{}
 	if err := db.Update(func(tx *Tx) error {
@@ -116,7 +130,7 @@ func TestEngineGeometryEndToEnd(t *testing.T) {
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
-	db2, err := Open(path, Options{})
+	db2, err := Open(path, Options{UnitSize: unit})
 	if err != nil {
 		t.Fatal(err)
 	}

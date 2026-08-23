@@ -2686,15 +2686,19 @@ func TestWriteBacklogCountsCollectedBatch(t *testing.T) {
 	}
 }
 
-// TestOpenUnitSizeGate pins the engine tier's two refusal classes:
-// a format-valid finer unit is deferred to the sub-block serving
-// tier, an out-of-range unit is forbidden outright (REQ-format-units).
+// TestOpenUnitSizeGate pins the engine tier's unit gate: every
+// format-valid unit opens and is adopted, an out-of-range unit is
+// forbidden outright (REQ-format-units).
 func TestOpenUnitSizeGate(t *testing.T) {
-	for _, us := range []int{1024, 2048} {
-		if _, err := Open(filepath.Join(t.TempDir(), "db"), Options{UnitSize: us}); err == nil ||
-			!strings.Contains(err.Error(), "sub-block serving tier") {
-			t.Fatalf("unit %d: want the sub-block deferral error, got %v", us, err)
+	for _, us := range []int{1024, 2048, 4096} {
+		db, err := Open(filepath.Join(t.TempDir(), "db"), Options{UnitSize: us})
+		if err != nil {
+			t.Fatalf("unit %d refused: %v", us, err)
 		}
+		if got := db.p.UnitSize(); got != us {
+			t.Fatalf("unit %d: pager adopted %d", us, got)
+		}
+		db.Close()
 	}
 	for _, us := range []int{512, 3000, 8192} {
 		if _, err := Open(filepath.Join(t.TempDir(), "db"), Options{UnitSize: us}); err == nil ||

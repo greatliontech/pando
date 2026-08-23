@@ -53,7 +53,7 @@ var le = binary.LittleEndian
 // Config carries the per-tree facts every page operation needs. It is
 // plain data: one value per open tree, shared read-only across operations.
 type Config struct {
-	PageSize    int  // node frame size in bytes: UnitSize x 2^NodeSizeExp, power of two in [4096, 65536]
+	PageSize    int  // node frame size in bytes: UnitSize x 2^NodeSizeExp, power of two in [1024, 65536]
 	UnitSize    int  // allocation unit in bytes, power of two in [1024, 4096] dividing PageSize; 0 = PageSize (single-unit frames)
 	GroupTarget int  // restart-group size target; on-disk counts make it freely tunable
 	SuffixWidth int  // declared version-suffix width W; 0 = no suffix
@@ -94,8 +94,8 @@ func (c *Config) FrameUnits() int {
 
 // Validate reports the first violated constraint on c.
 func (c *Config) Validate() error {
-	if c.PageSize < 4096 || c.PageSize > 65536 || bits.OnesCount(uint(c.PageSize)) != 1 {
-		return fmt.Errorf("node: page size %d not a power of two in [4KiB, 64KiB]", c.PageSize)
+	if c.PageSize < 1024 || c.PageSize > 65536 || bits.OnesCount(uint(c.PageSize)) != 1 {
+		return fmt.Errorf("node: page size %d not a power of two in [1KiB, 64KiB]", c.PageSize)
 	}
 	if c.UnitSize != 0 {
 		if c.UnitSize < 1024 || c.UnitSize > 4096 || bits.OnesCount(uint(c.UnitSize)) != 1 {

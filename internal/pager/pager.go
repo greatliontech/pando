@@ -118,11 +118,12 @@ func (p *Pager) blockUnits() int { return blockSize / p.unitSize }
 // path is single-writer by design, and read snapshots arrive with the
 // epoch machinery.
 type Pager struct {
-	f        VFS
-	m        []byte // the read-only mapping, [0, MaxSize)
-	unitSize int
-	maxSize  int64
-	fileSize int64 // current file length (covers committed pages)
+	f            VFS
+	m            []byte // the read-only mapping, [0, MaxSize)
+	unitSize     int
+	unitExplicit bool // Options carried a nonzero UnitSize: a differing file refuses instead of being adopted
+	maxSize      int64
+	fileSize     int64 // current file length (covers committed pages)
 	// liveFileSize mirrors fileSize atomically for snapshot readers:
 	// a pinned Snap's own bound predates any later shrink, and a
 	// CORRUPT page reference inside the shrunk-away gap must fail the
@@ -361,6 +362,7 @@ var ErrPageDigest = errors.New("pager: page digest mismatch")
 // and reports no valid meta slot — nothing was ever accepted, so
 // delete and recreate.
 func Open(path string, opt Options) (*Pager, error) {
+	unitExplicit := opt.UnitSize != 0
 	if opt.UnitSize == 0 {
 		opt.UnitSize = defaultUnitSize
 	}
@@ -392,18 +394,19 @@ func Open(path string, opt Options) (*Pager, error) {
 		return nil, err
 	}
 	p := &Pager{
-		f:           v,
-		unitSize:    opt.UnitSize,
-		maxSize:     opt.MaxSize,
-		fileSize:    size,
-		checksums:   opt.Checksums,
-		anchored:    opt.Anchored,
-		hints:       opt.Hints,
-		dirty:       map[node.UnitID][]byte{},
-		exempt:      map[node.UnitID]struct{}{},
-		sinceReused: map[node.UnitID]struct{}{},
-		winPages:    map[node.UnitID]struct{}{},
-		allocSeqs:   map[node.UnitID]uint64{},
+		f:            v,
+		unitSize:     opt.UnitSize,
+		unitExplicit: unitExplicit,
+		maxSize:      opt.MaxSize,
+		fileSize:     size,
+		checksums:    opt.Checksums,
+		anchored:     opt.Anchored,
+		hints:        opt.Hints,
+		dirty:        map[node.UnitID][]byte{},
+		exempt:       map[node.UnitID]struct{}{},
+		sinceReused:  map[node.UnitID]struct{}{},
+		winPages:     map[node.UnitID]struct{}{},
+		allocSeqs:    map[node.UnitID]uint64{},
 	}
 	p.liveFileSize.Store(size)
 	if size == 0 {
@@ -520,7 +523,10 @@ func (p *Pager) recover() error {
 		return fmt.Errorf("pager: file's unit size %d not a power of two in [1 KiB, 4 KiB]", m.UnitSize)
 	}
 	if int(m.UnitSize) != p.unitSize {
-		if p.unitSize != defaultUnitSize {
+		if p.unitExplicit {
+			// An explicitly requested unit that differs from the
+			// file's is a caller error — silently adopting would hand
+			// back a database with different geometry than asked for.
 			return fmt.Errorf("pager: unit size %d does not match the file's %d", p.unitSize, m.UnitSize)
 		}
 		p.unitSize = int(m.UnitSize)

@@ -59,7 +59,7 @@ when the user schedules a direction from the ledger.
       version STAYS 1 (user decision: clean break on a lib with no
       installed base — the old v1 meaning is dead history); DST
       re-run.
-- [ ] 8. Triage gate; per-tree node size: node/tree tiers at the
+- [x] 8. Triage gate; per-tree node size: node/tree tiers at the
       declared node size, registry NodeSizeExp plumbed (the byte-15
       witnesses retitled from reserved-byte to the exponent cap),
       walks and maintenance at node-run granularity, the DST arm

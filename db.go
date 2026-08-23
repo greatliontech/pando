@@ -16,9 +16,10 @@ var ErrClosed = errors.New("pando: database closed")
 
 // Options configures Open. The zero value is ready to use.
 type Options struct {
-	// UnitSize is the allocation unit in bytes, fixed at creation
-	// (default 4096); reopening adopts the file's. Units below 4096
-	// await the sub-block serving tier — see Open's refusal.
+	// UnitSize is the allocation unit in bytes — a power of two in
+	// [1024, 4096], fixed at creation (default 4096). Leave it zero
+	// to adopt an existing file's unit; a nonzero value that differs
+	// from the file's refuses the open.
 	UnitSize int
 	// MaxSize bounds the mapping reservation (default 1 TiB; virtual
 	// address space is the only cost).
@@ -229,13 +230,7 @@ type update struct {
 // Open opens or creates the database at path.
 func Open(path string, opt Options) (*DB, error) {
 	switch opt.UnitSize {
-	case 0, 4096:
-	case 1024, 2048:
-		// The pager and the node-geometry serving are unit-general
-		// below 4 KiB; what remains is the sub-block serving tier —
-		// closing the sub-block coalescing phase gap — before nodes
-		// smaller than the 4 KiB device block are safe to churn.
-		return nil, fmt.Errorf("pando: unit size %d awaits the sub-block serving tier", opt.UnitSize)
+	case 0, 1024, 2048, 4096:
 	default:
 		// Outside the format's unit range — forbidden outright
 		// (REQ-format-units), not deferred.
