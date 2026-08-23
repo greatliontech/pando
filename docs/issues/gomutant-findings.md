@@ -7,6 +7,16 @@ land in the gomutant repo; item 7's clause strings live in gofresh
 Each item names its evidence; claims verified against the tool's
 own source during review are marked so.
 
+Refreshed 2026-08-23 against upstream HEAD a1f2e63 (installed):
+items 3, 7, and 9 are RESOLVED upstream (c49db66 ends the lock
+wedge and announces inspection stretches; gofresh 0.82.0 makes
+unverifiable refusals name their discharge channel; 47d40ae makes a
+failing oracle baseline the target's own condition, with fba0f19
+naming the failing tests) — ship nothing for them; item 8's
+substance is triaged upstream as graceful-interrupt-persistence.
+Items 2, 4, 5, 6, 10 stand. New at the end: the killer-drift
+confirm result and the open verdict-integrity cross-reference.
+
 ## 1. Kill-evidence invalidation on test addition — RESOLVED upstream; confirm
 
 Observed on the earlier installed build: adding tests invalidated
@@ -144,5 +154,27 @@ gomutant roots at the module; a nested module in the same repo
 domain, so probes touching it fell back to hand-run staged-copy
 edits. Likely by design; the batch should ask whether multi-module
 repos are in scope, and if not, get the boundary documented.
+
+## 11. Killer-drift confirm result (feeds fold-growth-into-generalized-drift)
+
+The item-1 confirm ran on installed a1f2e63: a targeted re-measure
+of eleven symbols whose staleness reason was addition-only
+("derived oracle changed (added: TestLoadGuards,
+TestRunBatchStatsAndAbortPaths)") produced a FULL measure — 0
+cached, no growth-serve decision lines. The added tests introduced
+shared package-scope test declarations (a fault-injection type and
+sentinel) in the same file as existing oracle tests, so the
+conservative explanation is compartment movement of the killers'
+closures; the alternative is a serve-scope miss. Either way the
+datum belongs to the fold-growth ledger: growth serving did not
+serve on a real repo's most common growth shape (new tests plus
+shared test-scope declarations).
+
+Also noted: this repo's flushBump false-survivor evidence chain is
+already filed upstream as growth-serve-misses-modified-oracle-bodies
+(a VERDICT-INTEGRITY defect, source-walked to three candidate
+mechanisms with a specified reproducer) — the resumption of
+campaigns here should re-run that reproducer on whatever binary
+carries the fix.
 
 Lands: user decision (shipped upstream in batches)
