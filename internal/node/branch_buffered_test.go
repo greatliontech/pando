@@ -226,7 +226,9 @@ func TestBufferTightGapNoStomp(t *testing.T) {
 			if appended := buf.AppendMessage(cfg, page, m); !ok && appended {
 				t.Fatal("append succeeded into a window that cannot exist")
 			}
-			buf.BufferRead(cfg, page, m.Key)
+			if _, found := buf.BufferRead(cfg, page, m.Key); !ok && found {
+				t.Fatal("BufferRead found a message in a window that cannot exist")
+			}
 			if cfg.BufferFence {
 				if ok {
 					t.Fatalf("fenced window reported ok with gap %d", gap)
@@ -1572,5 +1574,202 @@ func TestSpillDrainForeignRunAndNarrowWindow(t *testing.T) {
 	l.DrainSpilled(cfg, np, nside, func(Msg) {})
 	if !bytes.Equal(np[:nlo], nSnap[:nlo]) {
 		t.Fatal("drain on a narrow no-fence window wrote below the window (suffix-heap stomp)")
+	}
+}
+
+// TestBufferedAPIsForeignPageSweep pins every buffered-branch API's
+// type guard against one discriminating foreign fixture: a segregated
+// page carrying a valid-looking crafted run, an extent-backed
+// separator, and nonzero pointers. Each API returns its zero result
+// and leaves every byte in place — reads enumerate nothing, writes
+// land nothing. The buffered control page proves each callback zero
+// and the remap zero come from the guard, not the fixture.
+func TestBufferedAPIsForeignPageSweep(t *testing.T) {
+	cfg := sidecarConfig(false)
+	l := BranchBuffered{}
+	long := bytes.Repeat([]byte{0xBB}, 90)
+	seps := []Sep{
+		{Key: []byte("m-inline"), Ptr: 0x0102030405060708},
+		{Key: long[:24], Ptr: 0x1112131415161718, KeyExt: &KeyExtentRef{Page: PageID(0xE1E2E3E4E5E6E7E8), Len: uint32(len(long))}},
+	}
+	seg := make([]byte, cfg.PageSize)
+	if (BranchSegregated{}).Build(cfg, seg, seps, 0x2122232425262728) != 2 {
+		t.Fatal("segregated build")
+	}
+	lo, hi, ok := bufWindow(cfg, seg)
+	if !ok {
+		t.Fatal("no gap window on the segregated page")
+	}
+	for i := lo; i < hi; i++ {
+		seg[i] = 0xAA
+	}
+	// LOAD-BEARING: the run meta words are re-zeroed out of the
+	// poison so runAppend builds a VALID run — with 0xAAAA counts the
+	// crafted run is unreachable and every guard-drop below would go
+	// unobserved.
+	for i := hi - 4; i < hi; i++ {
+		seg[i] = 0
+	}
+	if !runAppend(seg, lo, hi, Msg{Op: 1, Key: []byte("k-foreign"), Val: []byte("f")}) {
+		t.Fatal("crafted run append failed")
+	}
+	snap := append([]byte(nil), seg...)
+
+	if l.AppendMessage(cfg, seg, Msg{Op: 1, Key: []byte("k-x"), Val: []byte("v")}) {
+		t.Fatal("AppendMessage accepted a segregated page")
+	}
+	if n := l.BufferCount(cfg, seg); n != 0 {
+		t.Fatalf("BufferCount %d on a segregated page, want 0", n)
+	}
+	if _, found := l.BufferRead(cfg, seg, []byte("k-foreign")); found {
+		t.Fatal("BufferRead served a segregated page's crafted run")
+	}
+	if _, ok := l.DeleteSep(cfg, seg, []byte("m-inline"), nil); ok {
+		t.Fatal("DeleteSep accepted a segregated page")
+	}
+	if l.InsertSep(cfg, seg, Sep{Key: []byte("q"), Ptr: 5}, nil) {
+		t.Fatal("InsertSep accepted a segregated page")
+	}
+	if n := l.RemapSepExtents(cfg, seg, func(PageID) (PageID, bool) { return 1, true }); n != 0 {
+		t.Fatalf("RemapSepExtents rewrote %d refs on a segregated page", n)
+	}
+	refs := 0
+	l.SepExtentRefs(cfg, seg, func(KeyExtentRef) { refs++ })
+	if refs != 0 {
+		t.Fatalf("SepExtentRefs enumerated %d refs on a segregated page", refs)
+	}
+	kids := 0
+	l.Children(cfg, seg, func(PageID) { kids++ })
+	if kids != 0 {
+		t.Fatalf("Children walked %d pointers on a segregated page", kids)
+	}
+	if !bytes.Equal(seg, snap) {
+		t.Fatal("a refused buffered API mutated the segregated page")
+	}
+	// A CLEAN foreign page — no poison, no extents, no shared key
+	// prefix — so the splice bodies WOULD succeed on the shared byte
+	// layout and the type operand is the one deciding reason each
+	// refusal has.
+	cseg := make([]byte, cfg.PageSize)
+	if (BranchSegregated{}).Build(cfg, cseg, []Sep{
+		{Key: []byte("a-key"), Ptr: 0x0102030405060708},
+		{Key: []byte("z-key"), Ptr: 0x1112131415161718},
+	}, 0x2122232425262728) != 2 {
+		t.Fatal("segregated build")
+	}
+	cSnap := append([]byte(nil), cseg...)
+	if l.InsertSep(cfg, cseg, Sep{Key: []byte("q-key"), Ptr: 5}, nil) {
+		t.Fatal("InsertSep accepted a clean segregated page")
+	}
+	if _, ok := l.DeleteSep(cfg, cseg, []byte("a-key"), nil); ok {
+		t.Fatal("DeleteSep accepted a clean segregated page")
+	}
+	if !bytes.Equal(cseg, cSnap) {
+		t.Fatal("a refused splice mutated the clean segregated page")
+	}
+	// The control: the same separators on a buffered page enumerate
+	// the extent ref and all three children.
+	bp := make([]byte, cfg.PageSize)
+	if l.Build(cfg, bp, seps, 0x2122232425262728) != 2 {
+		t.Fatal("buffered build")
+	}
+	refs = 0
+	l.SepExtentRefs(cfg, bp, func(KeyExtentRef) { refs++ })
+	if refs != 1 {
+		t.Fatalf("control SepExtentRefs enumerated %d refs, want 1", refs)
+	}
+	kids = 0
+	l.Children(cfg, bp, func(PageID) { kids++ })
+	if kids != 3 {
+		t.Fatalf("control Children walked %d pointers, want 3", kids)
+	}
+	if n := l.RemapSepExtents(cfg, bp, func(id PageID) (PageID, bool) { return id + 1, true }); n != 1 {
+		t.Fatalf("control RemapSepExtents rewrote %d refs, want 1", n)
+	}
+}
+
+// TestSepSpliceSidecarRefusalAndReinit pins the splice guards the
+// spliced-drain test leaves open: a LINKED page refuses both splices
+// with the link intact, and after a legal unlink-and-splice sequence
+// the buffer window re-initializes at the post-splice geometry — a
+// skipped re-init leaves stale run bookkeeping where the window
+// moved.
+func TestSepSpliceSidecarRefusalAndReinit(t *testing.T) {
+	cfg := sidecarConfig(false)
+	l := BranchBuffered{}
+	page := newBufferedPage(t, cfg)
+	side := newEmptySidecar(cfg)
+	if !l.SetSidecar(cfg, page, side, PageID(0xD1D2D3D4D5D6D7D8)) {
+		t.Fatal("link refused")
+	}
+	if l.InsertSep(cfg, page, Sep{Key: []byte("q"), Ptr: 0x3132333435363738}, nil) {
+		t.Fatal("InsertSep accepted a linked page")
+	}
+	if _, ok := l.DeleteSep(cfg, page, []byte("m"), nil); ok {
+		t.Fatal("DeleteSep accepted a linked page")
+	}
+	if id, ok := l.Sidecar(cfg, page); !ok || id != PageID(0xD1D2D3D4D5D6D7D8) {
+		t.Fatalf("link disturbed by refused splices: (%#x, %v)", id, ok)
+	}
+	if !l.ClearSidecar(cfg, page, side) {
+		t.Fatal("unlink refused")
+	}
+	// Unlinked but undrained: the buffered message alone blocks both
+	// splices and survives the refusals.
+	if !l.AppendMessage(cfg, page, Msg{Op: 1, Key: []byte("k-bbb"), Val: []byte("b")}) {
+		t.Fatal("append refused")
+	}
+	if l.InsertSep(cfg, page, Sep{Key: []byte("q"), Ptr: 0x3132333435363738}, nil) {
+		t.Fatal("InsertSep accepted an undrained buffer")
+	}
+	if _, ok := l.DeleteSep(cfg, page, []byte("m"), nil); ok {
+		t.Fatal("DeleteSep accepted an undrained buffer")
+	}
+	if m, ok := l.BufferRead(cfg, page, []byte("k-bbb")); !ok || string(m.Val) != "b" {
+		t.Fatalf("buffered message lost to a refused splice: (%q, %v)", m.Val, ok)
+	}
+	l.DrainBuffer(cfg, page, func(Msg) {})
+	// A splice moves the window: stale run bookkeeping at the old
+	// geometry would corrupt the count or the served bytes.
+	if !l.InsertSep(cfg, page, Sep{Key: []byte("q"), Ptr: 0x3132333435363738}, nil) {
+		t.Fatal("InsertSep refused a drained unlinked page")
+	}
+	if n := l.BufferCount(cfg, page); n != 0 {
+		t.Fatalf("buffer reports %d messages after a splice, want 0", n)
+	}
+	if !l.AppendMessage(cfg, page, Msg{Op: 1, Key: []byte("k-ccc"), Val: []byte("c")}) {
+		t.Fatal("append refused after insert splice")
+	}
+	if m, ok := l.BufferRead(cfg, page, []byte("k-ccc")); !ok || string(m.Val) != "c" {
+		t.Fatalf("read after insert splice = (%q, %v)", m.Val, ok)
+	}
+	l.DrainBuffer(cfg, page, func(Msg) {})
+	if _, ok := l.DeleteSep(cfg, page, []byte("zz-missing"), nil); ok {
+		t.Fatal("DeleteSep accepted a missing key")
+	}
+	if _, ok := l.DeleteSep(cfg, page, []byte("q"), nil); !ok {
+		t.Fatal("DeleteSep refused an existing key on a drained page")
+	}
+	if n := l.BufferCount(cfg, page); n != 0 {
+		t.Fatalf("buffer reports %d messages after the delete splice, want 0", n)
+	}
+	if !l.AppendMessage(cfg, page, Msg{Op: 1, Key: []byte("k-ddd"), Val: []byte("d")}) {
+		t.Fatal("append refused after delete splice")
+	}
+	if m, ok := l.BufferRead(cfg, page, []byte("k-ddd")); !ok || string(m.Val) != "d" {
+		t.Fatalf("read after delete splice = (%q, %v)", m.Val, ok)
+	}
+	// A page with no room refuses the splice through the BODY: the
+	// dense fixture's window cannot absorb another separator.
+	wp := pageWithWindow(t, cfg, func(lo, hi, _ int) bool { return hi-lo < 12 })
+	if wp == nil {
+		t.Fatal("no dense page constructible")
+	}
+	wSnap := append([]byte(nil), wp...)
+	if l.InsertSep(cfg, wp, Sep{Key: []byte("k-x"), Ptr: 5}, nil) {
+		t.Fatal("InsertSep accepted a page with no room")
+	}
+	if !bytes.Equal(wp, wSnap) {
+		t.Fatal("the refused full-page splice mutated the page")
 	}
 }

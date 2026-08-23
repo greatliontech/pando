@@ -205,7 +205,7 @@ func BenchmarkBufferAppendDrain(b *testing.B) {
 //
 //	direct        concrete method call
 //	iface         through the leaf interface, target hidden from
-//	              devirtualization behind a package var
+//	              devirtualization behind a noinline call
 //	generic       constraint-as-interface, concrete instantiation,
 //	              natural inlining
 //	generic-deep  same, but the generic body cannot inline — emulating a
@@ -214,6 +214,10 @@ func BenchmarkDispatch(b *testing.B) {
 	for _, c := range []Corpus{dnsCorpus(3000), hlcCorpus(3000), randomCorpus(3000)} {
 		concrete := LeafSegregated{}
 		f := benchBuild(concrete, c)
+		// Resolved ONCE, outside the timed loop: the noinline boundary
+		// keeps hl's concrete type opaque, so the iface arm times one
+		// interface dispatch and nothing else.
+		hl := hiddenLeaf()
 		modes := []struct {
 			name string
 			fn   func(cfg *Config, page, key []byte, kb *[]byte) ([]byte, *ExtentRef, bool)
@@ -222,7 +226,7 @@ func BenchmarkDispatch(b *testing.B) {
 				return concrete.Search(cfg, p, k, kb, nil)
 			}},
 			{"iface", func(cfg *Config, p, k []byte, kb *[]byte) ([]byte, *ExtentRef, bool) {
-				return hiddenLeaf.Search(cfg, p, k, kb, nil)
+				return hl.Search(cfg, p, k, kb, nil)
 			}},
 			{"generic", func(cfg *Config, p, k []byte, kb *[]byte) ([]byte, *ExtentRef, bool) {
 				return searchGeneric(concrete, cfg, p, k, kb)
@@ -246,16 +250,18 @@ func BenchmarkDispatch(b *testing.B) {
 	}
 }
 
-// hiddenLeaf defeats interface devirtualization: assigned through a
-// slice the compiler cannot see through.
-var hiddenLeaf leaf
-
-func init() {
+// hiddenLeaf defeats interface devirtualization behind a noinline
+// call the compiler cannot see through — a local, never a writable
+// package variable, so no mutated dynamic state escapes the call.
+//
+//go:noinline
+func hiddenLeaf() leaf {
 	for _, l := range leafLayouts() {
 		if _, ok := l.(LeafSegregated); ok {
-			hiddenLeaf = l
+			return l
 		}
 	}
+	return nil
 }
 
 func searchGeneric[L leaf](l L, cfg *Config, page, key []byte, kb *[]byte) ([]byte, *ExtentRef, bool) {
