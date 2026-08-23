@@ -2,7 +2,10 @@ package file
 
 import (
 	"bytes"
+	"encoding/binary"
 	"testing"
+
+	"github.com/zeebo/xxh3"
 )
 
 // TestMetaRoundTrip pins the slot wire form and its self-check.
@@ -37,9 +40,7 @@ func TestMetaRoundTrip(t *testing.T) {
 // single-valid falls through; none is ErrNoValidMeta.
 func TestRecoverSelection(t *testing.T) {
 	mk := func(seq uint64) []byte {
-		b := make([]byte, SlotSize)
-		EncodeMeta(b, Meta{Version: 1, UnitSize: 4096, Seq: seq})
-		return b
+		return mkSlot(Meta{Version: FormatVersion, UnitSize: 4096, Seq: seq})
 	}
 	if m, slot, err := Recover(mk(3), mk(4)); err != nil || m.Seq != 4 || slot != 1 {
 		t.Fatalf("got %v slot=%d %v", m.Seq, slot, err)
@@ -47,12 +48,139 @@ func TestRecoverSelection(t *testing.T) {
 	if m, slot, err := Recover(mk(5), mk(4)); err != nil || m.Seq != 5 || slot != 0 {
 		t.Fatalf("got %v slot=%d %v", m.Seq, slot, err)
 	}
+	// Equal seqs: slot A wins the tie (the next write targets B).
+	if m, slot, err := Recover(mk(6), mk(6)); err != nil || m.Seq != 6 || slot != 0 {
+		t.Fatalf("tie: got %v slot=%d %v, want slot 0", m.Seq, slot, err)
+	}
 	torn := mk(9)
 	torn[20] ^= 1
 	if m, slot, err := Recover(torn, mk(4)); err != nil || m.Seq != 4 || slot != 1 {
 		t.Fatalf("torn A: got %v slot=%d %v", m.Seq, slot, err)
 	}
+	if m, slot, err := Recover(mk(8), torn); err != nil || m.Seq != 8 || slot != 0 {
+		t.Fatalf("torn B: got %v slot=%d %v", m.Seq, slot, err)
+	}
 	if _, _, err := Recover(torn, make([]byte, SlotSize)); err == nil {
 		t.Fatal("no valid slot must error")
 	}
+	// The fresh-file recovery edge: both slots carry seq 0, slot A is
+	// torn — the valid B must be returned WITH ITS FIELDS, never a
+	// zero Meta smuggled through a seq tie against an invalid slot.
+	tornFresh := mk(0)
+	tornFresh[20] ^= 1
+	if m, slot, err := Recover(tornFresh, mk(0)); err != nil || slot != 1 || m.UnitSize != 4096 {
+		t.Fatalf("fresh torn-A recovery = (unit %d, slot %d, %v), want the valid B slot", m.UnitSize, slot, err)
+	}
+}
+
+// mkSlot encodes m into a fresh slot buffer.
+func mkSlot(m Meta) []byte {
+	b := make([]byte, SlotSize)
+	EncodeMeta(b, m)
+	return b
+}
+
+// TestClassifyMetaBoundaries pins the classifier's exact gate: the
+// 12-byte minimum (magic plus version), the magic comparison, and the
+// version passthrough — with no digest involvement, so a torn slot
+// still classifies (REQ-format-version-gate).
+func TestClassifyMetaBoundaries(t *testing.T) {
+	good := mkSlot(Meta{Version: 7, UnitSize: 4096, Seq: 1})
+	if is, v := ClassifyMeta(good[:11]); is || v != 0 {
+		t.Fatalf("11 bytes classified (%v, %d)", is, v)
+	}
+	if is, v := ClassifyMeta(good[:12]); !is || v != 7 {
+		t.Fatalf("exactly 12 bytes = (%v, %d), want (true, 7)", is, v)
+	}
+	bad := bytes.Clone(good)
+	bad[0] ^= 0xff
+	if is, v := ClassifyMeta(bad); is || v != 0 {
+		t.Fatalf("wrong magic classified (%v, %d)", is, v)
+	}
+	torn := bytes.Clone(good)
+	torn[70] ^= 0xff // damage inside the digest span, not the gate's fields
+	if is, v := ClassifyMeta(torn); !is || v != 7 {
+		t.Fatalf("torn slot declassified (%v, %d) — the classifier must not verify digests", is, v)
+	}
+}
+
+// TestDecodeMetaGate pins DecodeMeta's three-part gate one reason at a
+// time: a slot whose ONLY fault is a foreign magic — digest freshly
+// computed over the corrupt bytes — must refuse on classification, a
+// prior-version slot must refuse on version, and a truncated
+// current-version slot must refuse on length.
+func TestDecodeMetaGate(t *testing.T) {
+	good := mkSlot(Meta{Version: FormatVersion, UnitSize: 4096, Seq: 9})
+	// Every magic byte gates alone: a slot whose ONLY fault is one
+	// foreign magic byte — digest freshly resealed over the corrupt
+	// bytes — refuses on classification.
+	for i := 0; i < 8; i++ {
+		forged := bytes.Clone(good)
+		forged[i] ^= 0xff
+		reseal(forged)
+		if _, ok := DecodeMeta(forged); ok {
+			t.Fatalf("foreign magic byte %d with a matching digest decoded", i)
+		}
+	}
+	// Both version directions refuse: a sub-current version (no prior
+	// version was ever released — 0 stands in for
+	// REQ-format-version-gate's case) and a future one. Encode seals
+	// over the version field, so no reseal is needed.
+	for _, v := range []uint32{FormatVersion - 1, FormatVersion + 1} {
+		if _, ok := DecodeMeta(mkSlot(Meta{Version: v, UnitSize: 4096, Seq: 9})); ok {
+			t.Fatalf("version %d slot decoded", v)
+		}
+	}
+	if _, ok := DecodeMeta(good[:SlotSize-8]); ok {
+		t.Fatal("truncated slot decoded")
+	}
+	if _, ok := DecodeMeta(good); !ok {
+		t.Fatal("the control slot refused")
+	}
+}
+
+// TestEncodeMetaFieldOffsets pins every field's wire offset with
+// distinct byte values (an offset shift lands visibly), the reserved
+// pad's zeros, and the digest's exact span and home.
+func TestEncodeMetaFieldOffsets(t *testing.T) {
+	m := Meta{
+		Version: 0x01020304, UnitSize: 0x11121314,
+		Seq: 0x2122232425262728, HighWater: 0x3132333435363738,
+		Root: 0x4142434445464748, RPLHead: 0x5152535455565758,
+		RPLTail: 0x6162636465666768, RPLHeadSkip: 0x71727374,
+		Flags: 0x8182838485868788,
+	}
+	buf := slot(m)
+	le := binary.LittleEndian
+	if !bytes.Equal(buf[0:8], magic[:]) {
+		t.Fatal("the magic did not land at [0:8]")
+	}
+	if le.Uint32(buf[8:]) != m.Version || le.Uint32(buf[12:]) != m.UnitSize ||
+		le.Uint64(buf[16:]) != m.Seq || le.Uint64(buf[24:]) != m.HighWater ||
+		le.Uint64(buf[32:]) != m.Root || le.Uint64(buf[40:]) != m.RPLHead ||
+		le.Uint64(buf[48:]) != m.RPLTail || le.Uint32(buf[56:]) != m.RPLHeadSkip ||
+		le.Uint64(buf[64:]) != m.Flags {
+		t.Fatal("a field landed off its wire offset")
+	}
+	for i := 60; i < 64; i++ {
+		if buf[i] != 0 {
+			t.Fatalf("reserved pad byte %d = %#x, want 0", i, buf[i])
+		}
+	}
+	// Buffer independence covers the pad's dirty half: encode into
+	// 0xAA garbage must yield the identical slot.
+	dirty := bytes.Repeat([]byte{0xAA}, SlotSize)
+	EncodeMeta(dirty, m)
+	if !bytes.Equal(dirty, buf) {
+		t.Fatal("encode is not buffer-independent")
+	}
+	if le.Uint64(buf[72:]) != xxh3.Hash(buf[0:72]) {
+		t.Fatal("digest span or home moved")
+	}
+}
+
+// reseal recomputes a slot's digest over its current bytes, so a test
+// can isolate exactly one refusal reason.
+func reseal(b []byte) {
+	binary.LittleEndian.PutUint64(b[72:], xxh3.Hash(b[0:72]))
 }
