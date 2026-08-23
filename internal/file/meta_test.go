@@ -150,7 +150,7 @@ func TestEncodeMetaFieldOffsets(t *testing.T) {
 		RPLTail: 0x6162636465666768, RPLHeadSkip: 0x71727374,
 		Flags: 0x8182838485868788,
 	}
-	buf := slot(m)
+	buf := mkSlot(m)
 	le := binary.LittleEndian
 	if !bytes.Equal(buf[0:8], magic[:]) {
 		t.Fatal("the magic did not land at [0:8]")
