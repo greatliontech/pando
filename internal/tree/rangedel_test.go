@@ -711,7 +711,7 @@ func TestRangeDeleteChainConservation(t *testing.T) {
 	}
 	for id := node.UnitID(1); id < m.next; id++ {
 		if n := m.retired[id]; n != 1 {
-			t.Fatalf("page %d (type %#x) retired %d times after full-range delete — a leaked chain page", id, node.TypeOf(m.Page(id)), n)
+			t.Fatalf("page %d (type %#x) retired %d times after full-range delete — a leaked chain page", id, node.TypeOf(m.Unit(id)), n)
 		}
 	}
 }

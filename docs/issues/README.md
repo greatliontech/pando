@@ -81,10 +81,3 @@ be pulled in; a bare number names a chunk of the active plan
   comments; collapse to one counting point where the reuse verdict
   is known. *Lands: when a change set next modifies the pager's
   reuse accounting (checkable at triage).*
-- **[unit-naming-tree-seam](unit-naming-tree-seam.md)** — the unit
-  re-denomination stopped at the tree seam: `tree.PageCounters`/
-  `PageKindCounts` (root alias `UnitKinds`), `node.PageID`,
-  `node.Config.PageSize`, and the pager's node-page serving methods
-  keep node-page names until node geometry re-derives their
-  semantics; collapse the naming then. *Lands: when per-tree node
-  geometry (registry NodeSizeExp) is plumbed.*

@@ -14,7 +14,11 @@ import (
 // and its oracle.
 func maintShape(t *testing.T, cfg node.Config, lc layoutCase, n int) (*Tree, *memPager, map[string]string) {
 	t.Helper()
-	m := newMemPager(cfg.PageSize)
+	ps := cfg.UnitSize
+	if ps == 0 {
+		ps = cfg.PageSize
+	}
+	m := newMemPager(ps)
 	tr := NewWriter(cfg, lc.leaf, lc.branch, 0, m, nil)
 	oracle := map[string]string{}
 	rng := rand.New(rand.NewPCG(0xA1B7, 5))
@@ -196,9 +200,9 @@ type licensedWriter struct {
 	licensed, taken int
 }
 
-func (w *licensedWriter) AllocRun(n int) (node.UnitID, []byte) {
-	w.taken += n
-	return w.memPager.AllocRun(n)
+func (w *licensedWriter) AllocFrames(frames, frameUnits int) (node.UnitID, []byte) {
+	w.taken += frames * frameUnits
+	return w.memPager.AllocFrames(frames, frameUnits)
 }
 
 func (w *licensedWriter) AllocExtent(n uint64) (node.UnitID, []byte, []byte) {
@@ -206,9 +210,9 @@ func (w *licensedWriter) AllocExtent(n uint64) (node.UnitID, []byte, []byte) {
 	return w.memPager.AllocExtent(n)
 }
 
-func (w *licensedWriter) Shadow(id node.UnitID) (node.UnitID, []byte, error) {
-	w.taken++
-	return w.memPager.Shadow(id)
+func (w *licensedWriter) Shadow(id node.UnitID, n int) (node.UnitID, []byte, error) {
+	w.taken += n
+	return w.memPager.Shadow(id, n)
 }
 
 // TestRelocatePartialSteps: relocation under a hostile allocator —
@@ -235,7 +239,7 @@ func TestRelocatePartialSteps(t *testing.T) {
 			if cfg.SpillDepth > 0 {
 				sideAbove := 0
 				for id := range reachable(t, tr) {
-					if b := tr.r.Page(id); b != nil && id >= bound && node.TypeOf(b) == node.PageBufferSidecar {
+					if b := tr.r.Run(id, tr.runUnits); b != nil && id >= bound && node.TypeOf(b) == node.PageBufferSidecar {
 						sideAbove++
 					}
 				}
@@ -303,7 +307,7 @@ func TestVisitDepthGuard(t *testing.T) {
 	// Find a branch and repoint its first child at the ROOT: the walk
 	// now cycles root -> ... -> branch -> root.
 	root := tr.Root()
-	b := m.Page(root)
+	b := m.Unit(root)
 	if node.TypeOf(b) == tr.leaf.Type() {
 		t.Fatal("fixture: root is a leaf — grow the tree")
 	}

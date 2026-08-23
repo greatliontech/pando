@@ -142,7 +142,7 @@ func TestSweepReclaimsLeak(t *testing.T) {
 		// Fabricate the leak: allocate pages and lose them (written,
 		// unreferenced, unlisted — the quarantined-page shape).
 		for i := 0; i < leak; i++ {
-			_, b := tx.w.AllocRun(1)
+			_, b := tx.w.AllocFrames(1, 1)
 			b[0] = 0x7F // arbitrary bytes; nothing will read them
 		}
 		tr, err := tx.Tree("t0")

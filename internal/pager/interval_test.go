@@ -122,7 +122,7 @@ func TestPinnedReadsSurviveChurnReuse(t *testing.T) {
 	reuseBefore := p.ReusedUnits()
 	for i := 0; i < 60; i++ {
 		prev = churn(t, p, prev)
-		got := s.Page(id)
+		got := s.Unit(id)
 		if got == nil || got[0] != 0x01 || got[len(got)-1] != 0x5A {
 			t.Fatalf("pinned page %d bytes changed under churn at round %d", id, i)
 		}
@@ -265,7 +265,7 @@ func TestFlushedRemainderListsTrueSeq(t *testing.T) {
 		t.Fatal(err)
 	}
 	p.trackAllocs = true // allocSeqs is live from Open; tracking only gates the writes
-	id, buf := p.AllocPage()
+	id, buf := p.AllocRun(1)
 	buf[0] = 0x01
 	remLo, remHi := id+1, id+4
 	if p.bumpFirst != remLo || p.bumpLeft != 3 {

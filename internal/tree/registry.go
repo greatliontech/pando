@@ -112,9 +112,13 @@ func DecodeRegRecord(b []byte) (RegRecord, error) {
 
 // RegistryConfig is the registry tree's own fixed configuration:
 // interleaved leaves and plain branches (small hot tree, full keys),
-// no version suffix.
-func RegistryConfig(pageSize int, checksums bool) node.Config {
-	return node.Config{PageSize: pageSize, GroupTarget: 16, Checksums: checksums}
+// no version suffix. The registry's node size is FIXED at 4 KiB
+// (file-format.md §"Registry"): below-4K units serve it as multi-unit
+// frames. unitSize is the database's allocation unit, validated at
+// pager open (a power of two in [1 KiB, 4 KiB]) — no revalidation
+// here.
+func RegistryConfig(unitSize int, checksums bool) node.Config {
+	return node.Config{PageSize: 4096, UnitSize: unitSize, GroupTarget: 16, Checksums: checksums}
 }
 
 // RegistryLayouts are the registry tree's bound layouts.

@@ -5,7 +5,7 @@ import "testing"
 // commitOne runs one trivial committing batch and returns its snapshot.
 func commitOne(t *testing.T, p *Pager) *Snap {
 	t.Helper()
-	id, buf := p.AllocPage()
+	id, buf := p.AllocRun(1)
 	buf[0] = 0x01 // an interleaved-leaf type byte; content is irrelevant here
 	if err := p.Commit(id); err != nil {
 		t.Fatal(err)

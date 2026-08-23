@@ -38,14 +38,21 @@ type Tree struct {
 	root   node.UnitID
 	r      PageReader
 	w      PageWriter // nil in a read view
-	// pages, when set, accumulates the pages this tree produces
+	// units, when set, accumulates the units this tree produces
 	// (shadow copies, fresh allocations, extent runs) — the per-tree
 	// write-attribution counter set. Counted at allocation, so it is
-	// an upper bound on durably written pages: a savepoint rollback
+	// an upper bound on durably written units: a savepoint rollback
 	// or abort discards allocations already counted. Reset clears it —
 	// tree objects are pooled, and a stale counter would attribute
-	// one tree's pages to another.
-	pages *UnitCounters
+	// one tree's units to another.
+	units *UnitCounters
+
+	// The tree's node geometry, derived once from cfg: unitSize is the
+	// allocation unit, runUnits the node frame's length in units
+	// (PageSize / unitSize). Every node allocation, read, shadow, and
+	// retire covers a whole frame; extent runs stay unit-granular.
+	unitSize int
+	runUnits int
 
 	inlineT int // effective inline threshold T
 
@@ -157,20 +164,24 @@ func (t *Tree) ResetReader(cfg node.Config, leaf Leaf, branch Branch, root node.
 	t.bb, _ = branch.(BufferedBranch)
 	t.r, t.w = r, nil
 	t.inlineT = cfg.InlineThreshold()
+	t.unitSize, t.runUnits = cfg.PageSize, 1
+	if cfg.UnitSize != 0 {
+		t.unitSize, t.runUnits = cfg.UnitSize, cfg.PageSize/cfg.UnitSize
+	}
 	t.poisoned, t.tcErr, t.dirty = nil, nil, false
 	t.wcValid, t.hintBounds = false, false
-	t.pages = nil
+	t.units = nil
 	t.gen++ // outstanding cursors on the previous state die
 }
 
 // UnitCounters is a tree's write-attribution counter set: the
-// alloc-time upper bound on durably written pages, decomposed by what
-// each counting site produced. There is no stored total — Total
-// derives from the columns, so a total diverging from its
-// decomposition is unrepresentable. The decomposition is what
-// write-amplification design work reads: which page class a tree's
-// physical volume actually is (leaf rewrites, interior/buffer churn,
-// sidecars, overflow extents, bulk runs).
+// alloc-time upper bound on durably written units, decomposed by what
+// each counting site produced — a node charges its whole frame run.
+// There is no stored total — Total derives from the columns, so a
+// total diverging from its decomposition is unrepresentable. The
+// decomposition is what write-amplification design work reads: which
+// class a tree's physical volume actually is (leaf rewrites,
+// interior/buffer churn, sidecars, overflow extents, bulk runs).
 type UnitCounters struct {
 	Leaf     atomic.Uint64
 	Branch   atomic.Uint64 // all branch layouts — a buffered tree's interior churn lands here
@@ -217,11 +228,11 @@ func (c *UnitCounters) Total() uint64 {
 	return c.Snapshot().Total()
 }
 
-// pageKind names what a counting site produced.
-type pageKind uint8
+// unitKind names what a counting site produced its units as.
+type unitKind uint8
 
 const (
-	kindLeaf pageKind = iota
+	kindLeaf unitKind = iota
 	kindBranch
 	kindSidecar
 	kindOverflow
@@ -235,7 +246,7 @@ const (
 // the default IS the unknown-type policy (unlisted types count as
 // Branch), and the by-type census tests are the alarm: they fail the
 // moment a fixture builds a type this switch does not name.
-func kindOfType(t byte) pageKind {
+func kindOfType(t byte) unitKind {
 	switch t {
 	case node.PageLeafInterleaved, node.PageLeafSegregated:
 		return kindLeaf
@@ -250,24 +261,40 @@ func kindOfType(t byte) pageKind {
 	}
 }
 
-// countUnits records n pages of one kind produced for this tree. The
+// countUnits records n units of one kind produced for this tree. The
 // counting sites are exactly the PageWriter allocation calls — the
 // read path never pays for attribution.
-func (t *Tree) countUnits(n int, k pageKind) {
-	if t.pages == nil {
+func (t *Tree) countUnits(n int, k unitKind) {
+	if t.units == nil {
 		return
 	}
 	switch k {
 	case kindLeaf:
-		t.pages.Leaf.Add(uint64(n))
+		t.units.Leaf.Add(uint64(n))
 	case kindBranch:
-		t.pages.Branch.Add(uint64(n))
+		t.units.Branch.Add(uint64(n))
 	case kindSidecar:
-		t.pages.Sidecar.Add(uint64(n))
+		t.units.Sidecar.Add(uint64(n))
 	case kindOverflow:
-		t.pages.Overflow.Add(uint64(n))
+		t.units.Overflow.Add(uint64(n))
 	case kindBulk:
-		t.pages.Bulk.Add(uint64(n))
+		t.units.Bulk.Add(uint64(n))
+	}
+}
+
+// allocNode allocates one node frame — a runUnits-long unit run
+// carrying one trailing digest — charging attribution in units.
+func (t *Tree) allocNode(k unitKind) (node.UnitID, []byte) {
+	id, buf := t.w.AllocFrames(1, t.runUnits)
+	t.countUnits(t.runUnits, k)
+	return id, buf
+}
+
+// retireNode hands a whole node frame to Retire: a node vacates as its
+// full unit run, or the tail units leak (REQ-reclaim-conservation).
+func (t *Tree) retireNode(id node.UnitID) {
+	for i := 0; i < t.runUnits; i++ {
+		t.w.Retire(id + node.UnitID(i))
 	}
 }
 
@@ -279,7 +306,7 @@ func (t *Tree) countUnits(n int, k pageKind) {
 func (t *Tree) ResetWriter(cfg node.Config, leaf Leaf, branch Branch, root node.UnitID, w PageWriter, pages *UnitCounters) {
 	t.ResetReader(cfg, leaf, branch, root, w)
 	t.w = w
-	t.pages = pages
+	t.units = pages
 }
 
 // Root is the tree's current root page (0 = empty tree).
@@ -323,18 +350,39 @@ func (t *Tree) poison(err error) error {
 	return err
 }
 
-// page returns id's bytes, digest-verified (the provider dedups to once
-// per committed page version per open). A nil page is corruption: the
-// reference points outside the readable extent.
+// page returns node frame id's bytes — the whole runUnits run,
+// digest-verified (the provider dedups to once per committed frame
+// version per open). A nil frame is corruption: the reference points
+// outside the readable extent.
 func (t *Tree) page(id node.UnitID) ([]byte, error) {
 	if t.cfg.Checksums {
-		if err := t.r.VerifyPage(id); err != nil {
+		if err := t.r.Verify(id, t.runUnits); err != nil {
 			return nil, fmt.Errorf("%w: %v", ErrCorrupt, err)
 		}
 	}
-	b := t.r.Page(id)
+	b := t.r.Run(id, t.runUnits)
 	if b == nil {
 		return nil, fmt.Errorf("%w: unreadable page %d", ErrCorrupt, id)
+	}
+	return b, nil
+}
+
+// headPage reads an overflow extent HEAD: extent runs are
+// unit-granular for every tree (REQ-format-node-geometry), so the head
+// is one unit — never the tree's node-frame length — and verifies as a
+// one-unit frame (its digest trails the head unit).
+func (t *Tree) headPage(id node.UnitID) ([]byte, error) {
+	if t.cfg.Checksums {
+		if err := t.r.Verify(id, 1); err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrCorrupt, err)
+		}
+	}
+	b := t.r.Run(id, 1)
+	if b == nil {
+		return nil, fmt.Errorf("%w: unreadable page %d", ErrCorrupt, id)
+	}
+	if node.TypeOf(b) != node.PageOverflowHead {
+		return nil, fmt.Errorf("%w: page %d type %#x, want %#x", ErrCorrupt, id, node.TypeOf(b), node.PageOverflowHead)
 	}
 	return b, nil
 }
@@ -480,16 +528,16 @@ func (t *Tree) getPlain(key []byte) (val []byte, ok bool, err error) {
 // comparator error, plain absence — reports a miss and the caller runs
 // the full descent, which surfaces real corruption properly: a FAILED
 // verification is never marked verified, so the descent's own
-// VerifyPage of the same page repeats the check instead of dedup-
+// Verify of the same frame repeats the check instead of dedup-
 // skipping it.
 func (t *Tree) hintProbe(key []byte) (val []byte, ve *node.ExtentRef, ok, absent bool) {
-	b := t.r.Page(t.hintID)
+	b := t.r.Run(t.hintID, t.runUnits)
 	if b == nil || node.TypeOf(b) != t.leaf.Type() {
 		t.hintMiss++
 		return nil, nil, false, false
 	}
 	if t.cfg.Checksums {
-		if err := t.r.VerifyPage(t.hintID); err != nil {
+		if err := t.r.Verify(t.hintID, t.runUnits); err != nil {
 			t.hintMiss++
 			return nil, nil, false, false
 		}

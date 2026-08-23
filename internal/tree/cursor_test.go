@@ -226,7 +226,7 @@ func TestCursorMaterializationChokePoint(t *testing.T) {
 	}
 	var keyHead node.UnitID
 	var kb []byte
-	tr.leaf.DecodeAll(&cfg, m.Page(tr.Root()), &kb, func(k, v []byte, ke *node.KeyExtentRef, ve *node.ExtentRef) {
+	tr.leaf.DecodeAll(&cfg, m.Unit(tr.Root()), &kb, func(k, v []byte, ke *node.KeyExtentRef, ve *node.ExtentRef) {
 		if ke != nil {
 			keyHead = ke.Page
 		}
@@ -371,7 +371,7 @@ func TestCursorDeepTransitions(t *testing.T) {
 	// Require real depth so the test can't silently weaken.
 	depth := 0
 	for id := rd.root; ; depth++ {
-		b := m.Page(id)
+		b := m.Unit(id)
 		if node.TypeOf(b) == lc.leaf.Type() {
 			break
 		}
@@ -431,7 +431,7 @@ func TestNextLogicalSpansLeaves(t *testing.T) {
 	leaves := 0
 	var rec func(id node.UnitID)
 	rec = func(id node.UnitID) {
-		b := m.Page(id)
+		b := m.Unit(id)
 		if node.TypeOf(b) == lc.leaf.Type() {
 			leaves++
 			return

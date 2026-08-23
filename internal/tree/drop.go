@@ -45,7 +45,7 @@ func (t *Tree) dropSubtree(id node.UnitID, depth int) error {
 	return t.visit(id, depth, &visitFuncs{
 		keyExt:  t.retireKeyExtent,
 		valExt:  t.retireExtent,
-		sidecar: func(sid node.UnitID) { t.w.Retire(sid) },
-		leave:   func(id node.UnitID) { t.w.Retire(id) },
+		sidecar: func(sid node.UnitID) { t.retireNode(sid) },
+		leave:   func(id node.UnitID) { t.retireNode(id) },
 	})
 }

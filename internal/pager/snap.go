@@ -256,8 +256,8 @@ func (s *Snap) Meta() file.Meta { return s.meta }
 // metaUnits is the reserved meta region's extent in unit ids.
 func (s *Snap) metaUnits() node.UnitID { return node.UnitID(metaBytes / s.unitSize) }
 
-// Page returns page id's bytes from the pinned committed state.
-func (s *Snap) Page(id node.UnitID) []byte {
+// Unit returns unit id's bytes from the pinned committed state.
+func (s *Snap) Unit(id node.UnitID) []byte {
 	if id < s.metaUnits() || id >= s.highWater {
 		return nil
 	}
@@ -298,7 +298,7 @@ func (s *Snap) ScrubPage(id node.UnitID) error {
 	if !s.checksums {
 		return nil
 	}
-	b := s.Page(id)
+	b := s.Unit(id)
 	if b == nil {
 		return fmt.Errorf("pager: scrub of unreadable page %d", id)
 	}
@@ -335,21 +335,21 @@ func (s *Snap) ScrubRun(head node.UnitID, pages int) error {
 	return nil
 }
 
-// VerifyPage checks a committed page's trailing digest, once per
-// committed page version per open (the dedup is shared with the pager
+// Verify checks a committed n-unit frame's trailing digest, once per
+// committed frame version per open (the dedup is shared with the pager
 // and every other snapshot).
-func (s *Snap) VerifyPage(id node.UnitID) error {
-	if !s.checksums || s.pv.has(id) {
+func (s *Snap) Verify(first node.UnitID, n int) error {
+	if !s.checksums || s.pv.has(first) {
 		return nil
 	}
-	b := s.Page(id)
+	b := s.Run(first, n)
 	if b == nil {
-		return fmt.Errorf("pager: verify of unreadable page %d", id)
+		return fmt.Errorf("pager: verify of unreadable frame %d+%d", first, n)
 	}
-	if xxh3.Hash(b[:s.unitSize-8]) != le.Uint64(b[s.unitSize-8:]) {
-		return fmt.Errorf("%w: page %d", ErrPageDigest, id)
+	if xxh3.Hash(b[:len(b)-8]) != le.Uint64(b[len(b)-8:]) {
+		return fmt.Errorf("%w: frame %d", ErrPageDigest, first)
 	}
-	s.pv.set(id)
+	s.pv.set(first)
 	return nil
 }
 

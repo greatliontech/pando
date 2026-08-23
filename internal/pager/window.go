@@ -69,6 +69,14 @@ var windowExtentMinVar uint64 = windowExtentMin
 // Abort, or a RollbackTo past the allocation returns: the window is
 // then protected back and a write through a retained slice faults.
 func (p *Pager) AllocWindowRun(n int) (node.UnitID, []byte, bool) {
+	return p.AllocWindowFrames(n, 1)
+}
+
+// AllocWindowFrames is AllocFrames under a write window: frames
+// consecutive node frames of frameUnits units each, digest-stamped per
+// frame at window close. AllocWindowRun's fallback contract applies.
+func (p *Pager) AllocWindowFrames(frames, frameUnits int) (node.UnitID, []byte, bool) {
+	n := frames * frameUnits
 	if !vfsWindowsEnabled || forceSlab {
 		return 0, nil, false
 	}
@@ -93,7 +101,7 @@ func (p *Pager) AllocWindowRun(n int) (node.UnitID, []byte, bool) {
 			p.poolReturn(id, n)
 			return 0, nil, false
 		}
-		p.register(id, n, true, buf)
+		p.register(id, n, frameUnits, true, buf)
 		return id, buf, true
 	}
 	id := p.highWater
@@ -102,7 +110,7 @@ func (p *Pager) AllocWindowRun(n int) (node.UnitID, []byte, bool) {
 		return 0, nil, false
 	}
 	p.highWater += node.UnitID(n)
-	p.register(id, n, false, buf)
+	p.register(id, n, frameUnits, false, buf)
 	return id, buf, true
 }
 
@@ -158,10 +166,10 @@ func (p *Pager) closeWindows(from int, stamp bool) error {
 			continue
 		}
 		if stamp && p.checksums {
-			for j := 0; j < a.n; j++ {
-				pid := a.first + node.UnitID(j)
-				if _, follower := p.exempt[pid]; !follower {
-					p.stampDigest(p.dirty[pid])
+			for j := 0; j < a.n; j += a.frame {
+				head := a.first + node.UnitID(j)
+				if _, follower := p.exempt[head]; !follower {
+					stampFrame(p.dirty[head][:a.frame*p.unitSize])
 				}
 			}
 		}

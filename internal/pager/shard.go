@@ -34,7 +34,6 @@ type Shard struct {
 	fsize       int64
 
 	dirty    map[node.UnitID][]byte
-	runs     map[node.UnitID][]byte
 	exempt   map[node.UnitID]struct{}
 	extHeads []node.UnitID
 	retired  []node.UnitID
@@ -62,7 +61,6 @@ func (p *Pager) NewShard() *Shard {
 		committedHW: node.UnitID(p.meta.HighWater),
 		fsize:       p.fileSize,
 		dirty:       map[node.UnitID][]byte{},
-		runs:        map[node.UnitID][]byte{},
 		exempt:      map[node.UnitID]struct{}{},
 		allocAt:     map[node.UnitID]int{},
 	}
@@ -85,10 +83,10 @@ func (p *Pager) allocSpan(n int) (node.UnitID, bool) {
 	return id, reused
 }
 
-// Page resolves shard-first, then the committed mapping. Another
+// Unit resolves shard-first, then the committed mapping. Another
 // shard's uncommitted pages are unreachable by construction (disjoint
 // write scopes reference disjoint trees).
-func (s *Shard) Page(id node.UnitID) []byte {
+func (s *Shard) Unit(id node.UnitID) []byte {
 	if b, ok := s.dirty[id]; ok {
 		return b
 	}
@@ -102,14 +100,12 @@ func (s *Shard) Page(id node.UnitID) []byte {
 	return s.p.m[off : off+int64(s.p.unitSize)]
 }
 
-// Run mirrors Pager.Run over shard state.
+// Run mirrors Pager.Run over shard state: the dirty slice's clamped
+// capacity resolves batch-local runs O(1).
 func (s *Shard) Run(first node.UnitID, n int) []byte {
-	if _, ok := s.dirty[first]; ok {
-		for start, buf := range s.runs {
-			if first >= start && int(first-start)+n <= len(buf)/s.p.unitSize {
-				off := int(first-start) * s.p.unitSize
-				return buf[off : off+n*s.p.unitSize]
-			}
+	if b, ok := s.dirty[first]; ok {
+		if n*s.p.unitSize <= cap(b) {
+			return b[:n*s.p.unitSize]
 		}
 		return nil
 	}
@@ -124,25 +120,25 @@ func (s *Shard) Run(first node.UnitID, n int) []byte {
 	return s.p.m[off:end]
 }
 
-// VerifyPage checks a committed page's digest through the shard's own
+// Verify checks a committed frame's digest through the shard's own
 // stable bounds — never through the pager's live frontier, which
 // moves under concurrent sibling allocation. The verified-set dedup is
 // an atomic bitmap shared with every reader.
-func (s *Shard) VerifyPage(id node.UnitID) error {
-	if _, ok := s.dirty[id]; ok {
+func (s *Shard) Verify(first node.UnitID, n int) error {
+	if _, ok := s.dirty[first]; ok {
 		return nil
 	}
-	if !s.p.checksums || s.p.pageVerified.has(id) {
+	if !s.p.checksums || s.p.pageVerified.has(first) {
 		return nil
 	}
-	b := s.Page(id)
+	b := s.Run(first, n)
 	if b == nil {
-		return fmt.Errorf("pager: verify of unreadable page %d", id)
+		return fmt.Errorf("pager: verify of unreadable frame %d+%d", first, n)
 	}
-	if xxh3.Hash(b[:s.p.unitSize-8]) != le.Uint64(b[s.p.unitSize-8:]) {
-		return fmt.Errorf("%w: page %d", ErrPageDigest, id)
+	if xxh3.Hash(b[:len(b)-8]) != le.Uint64(b[len(b)-8:]) {
+		return fmt.Errorf("%w: frame %d", ErrPageDigest, first)
 	}
-	s.p.pageVerified.set(id)
+	s.p.pageVerified.set(first)
 	return nil
 }
 
@@ -162,39 +158,50 @@ func (s *Shard) MarkRunVerified(head node.UnitID) {
 	s.p.runVerified.set(head)
 }
 
-// Writable: allocated by THIS shard after its last savepoint.
-func (s *Shard) Writable(id node.UnitID) []byte {
+// Writable: allocated by THIS shard after its last savepoint. Frame
+// eligibility rides the head unit — a frame is allocated atomically.
+func (s *Shard) Writable(id node.UnitID, n int) []byte {
 	i, ok := s.allocAt[id]
 	if !ok || i < s.saved {
 		return nil
 	}
-	return s.dirty[id]
+	if b := s.dirty[id]; n*s.p.unitSize <= cap(b) {
+		return b[:n*s.p.unitSize]
+	}
+	return nil
 }
 
-// register enters a shard allocation.
-func (s *Shard) register(id node.UnitID, n int, buf []byte) []byte {
+// register enters a shard allocation. The three-index clamp keeps
+// the slice-cap bound uniform with the pager's register; for shard
+// slab buffers (always exactly n units) it restates what the buffer
+// length already enforces — only the pager's window path makes the
+// clamp load-bearing.
+func (s *Shard) register(id node.UnitID, n, frame int, buf []byte) []byte {
 	for i := 0; i < n; i++ {
 		pid := id + node.UnitID(i)
-		s.dirty[pid] = buf[i*s.p.unitSize : (i+1)*s.p.unitSize]
+		s.dirty[pid] = buf[i*s.p.unitSize : (i+1)*s.p.unitSize : n*s.p.unitSize]
 		s.allocAt[pid] = len(s.allocs)
 	}
-	s.runs[id] = buf
 	s.slab = append(s.slab, buf)
-	s.allocs = append(s.allocs, batchAlloc{first: id, n: n})
+	s.allocs = append(s.allocs, batchAlloc{first: id, n: n, frame: frame})
 	return buf
 }
 
 // AllocRun allocates n consecutive pages into shard state.
 func (s *Shard) AllocRun(n int) (node.UnitID, []byte) {
 	id, _ := s.p.allocSpan(n)
-	return id, s.register(id, n, make([]byte, n*s.p.unitSize))
+	return id, s.register(id, n, 1, make([]byte, n*s.p.unitSize))
 }
 
-// AllocPage is a run of one.
-func (s *Shard) AllocPage() (node.UnitID, []byte) { return s.AllocRun(1) }
+// AllocFrames mirrors Pager.AllocFrames into shard state.
+func (s *Shard) AllocFrames(frames, frameUnits int) (node.UnitID, []byte) {
+	n := frames * frameUnits
+	id, _ := s.p.allocSpan(n)
+	return id, s.register(id, n, frameUnits, make([]byte, n*s.p.unitSize))
+}
 
-// AllocWindowRun always falls back on a shard (see the note above).
-func (s *Shard) AllocWindowRun(n int) (node.UnitID, []byte, bool) {
+// AllocWindowFrames always falls back on a shard (see the note above).
+func (s *Shard) AllocWindowFrames(frames, frameUnits int) (node.UnitID, []byte, bool) {
 	return 0, nil, false
 }
 
@@ -209,13 +216,13 @@ func (s *Shard) AllocExtent(contentLen uint64) (node.UnitID, []byte, []byte) {
 	return id, buf[:s.p.unitSize], buf[s.p.unitSize:]
 }
 
-// Shadow copies id into a fresh shard page.
-func (s *Shard) Shadow(id node.UnitID) (node.UnitID, []byte, error) {
-	src := s.Page(id)
+// Shadow copies frame id into a fresh shard frame.
+func (s *Shard) Shadow(id node.UnitID, n int) (node.UnitID, []byte, error) {
+	src := s.Run(id, n)
 	if src == nil {
 		return 0, nil, errShadowUnreadable(id)
 	}
-	nid, buf := s.AllocPage()
+	nid, buf := s.AllocFrames(1, n)
 	copy(buf, src)
 	return nid, buf, nil
 }
@@ -257,7 +264,6 @@ func (s *Shard) RollbackTo(sp ShardSavepoint) {
 			delete(s.allocAt, id)
 			s.retired = append(s.retired, id)
 		}
-		delete(s.runs, a.first)
 	}
 	s.allocs = s.allocs[:sp.allocLen]
 	s.slab = s.slab[:sp.slabLen]
@@ -271,9 +277,6 @@ func (s *Shard) RollbackTo(sp ShardSavepoint) {
 func (p *Pager) Fold(s *Shard) {
 	for id, b := range s.dirty {
 		p.dirty[id] = b
-	}
-	for id, b := range s.runs {
-		p.runs[id] = b
 	}
 	for id := range s.exempt {
 		p.exempt[id] = struct{}{}
@@ -297,6 +300,6 @@ func (p *Pager) Fold(s *Shard) {
 	}
 	// Folded pages are batch pages of the parent now; nothing in the
 	// shard should be used again.
-	s.dirty, s.runs, s.exempt = nil, nil, nil
+	s.dirty, s.exempt = nil, nil
 	s.allocs, s.slab, s.extHeads, s.retired, s.allocAt = nil, nil, nil, nil, nil
 }

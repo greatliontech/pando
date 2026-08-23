@@ -69,7 +69,7 @@ func (t *Tree) DeleteRange(lo, hi []byte) error {
 				break
 			}
 		}
-		t.w.Retire(t.root)
+		t.retireNode(t.root)
 		t.root = t.branch.Ptr0(&t.cfg, b)
 	}
 	if err := t.replayCollected(&rd); err != nil {
@@ -242,7 +242,7 @@ func (t *Tree) rangeDeleteLeaf(id node.UnitID, b []byte, lo, hi []byte) (node.Un
 		return id, false, nil
 	}
 	if len(kept) == 0 {
-		t.w.Retire(id)
+		t.retireNode(id)
 		return 0, true, nil
 	}
 	if err := t.buildLeafDense(b, kept); err != nil {
@@ -398,7 +398,7 @@ func (t *Tree) rangeDeleteBranch(rd *rangeWalk, id node.UnitID, b []byte, lo, hi
 		surv = append(surv, *f)
 	}
 	if len(surv) == 0 {
-		t.w.Retire(id)
+		t.retireNode(id)
 		return 0, true, nil
 	}
 	// Rebuild: first survivor becomes ptr0 (its low, if any, is no

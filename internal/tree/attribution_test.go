@@ -7,7 +7,7 @@ import (
 	"github.com/greatliontech/pando/internal/node"
 )
 
-// TestPageAttributionExact pins the write-attribution counter set
+// TestUnitAttributionExact pins the write-attribution counter set
 // against the pager's own ground truth twice over: the kind columns'
 // sum delta must EQUAL the allocation frontier's delta after every
 // phase (in this tier EVERY page the pager hands out flows through a
@@ -25,7 +25,7 @@ import (
 // including a non-page-multiple length (the ceiling arithmetic),
 // and the bulk loader over both the window path and the slab
 // fallback.
-func TestPageAttributionExact(t *testing.T) {
+func TestUnitAttributionExact(t *testing.T) {
 	type baseline struct {
 		next node.UnitID
 		ctr  uint64
@@ -81,7 +81,7 @@ func TestPageAttributionExact(t *testing.T) {
 		t.Helper()
 		var leaf, branch, sidecar, heads, other uint64
 		for id := node.UnitID(1); id < m.next; id++ {
-			switch node.TypeOf(m.Page(id)) {
+			switch node.TypeOf(m.Unit(id)) {
 			case node.PageLeafInterleaved, node.PageLeafSegregated:
 				leaf++
 			case node.PageBranchPlain, node.PageBranchSegBase, node.PageBranchSegBuffer:

@@ -57,7 +57,7 @@ func TestCorruptionBounds(t *testing.T) {
 	t.Run("dangling-page-id", func(t *testing.T) {
 		m, tr := buildSmallTree(t, cfg, lc, 2000)
 		m.commitAll()
-		b := m.Page(tr.Root())
+		b := m.Unit(tr.Root())
 		if node.TypeOf(b) != lc.branch.Type() {
 			t.Skip("tree too shallow for a branch root")
 		}
@@ -73,7 +73,7 @@ func TestCorruptionBounds(t *testing.T) {
 	t.Run("descent-cycle", func(t *testing.T) {
 		m, tr := buildSmallTree(t, cfg, lc, 2000)
 		m.commitAll()
-		b := m.Page(tr.Root())
+		b := m.Unit(tr.Root())
 		if node.TypeOf(b) != lc.branch.Type() {
 			t.Skip("tree too shallow for a branch root")
 		}
@@ -121,7 +121,7 @@ func TestExtentCorruption(t *testing.T) {
 		}
 		// Find the value extent's head: walk the leaf.
 		var head node.UnitID
-		b := m.Page(tr.Root())
+		b := m.Unit(tr.Root())
 		var kb []byte
 		tr.leaf.DecodeAll(&cfg, b, &kb, func(k, v []byte, ke *node.KeyExtentRef, ve *node.ExtentRef) {
 			if ve != nil {
@@ -173,7 +173,7 @@ func TestExtentCorruption(t *testing.T) {
 		// then probe with a key sharing the full resident prefix so the
 		// comparison must tie through the extent.
 		var keyHead node.UnitID
-		b := m.Page(tr.Root())
+		b := m.Unit(tr.Root())
 		var kb []byte
 		tr.leaf.DecodeAll(&cfg, b, &kb, func(k, v []byte, ke *node.KeyExtentRef, ve *node.ExtentRef) {
 			if ke != nil {
@@ -248,7 +248,7 @@ func TestPoisonedAbortOnly(t *testing.T) {
 	// Corrupt the key extent so the next tying operation fails.
 	var keyHead node.UnitID
 	var kb []byte
-	tr.leaf.DecodeAll(&cfg, m.Page(root), &kb, func(k, v []byte, ke *node.KeyExtentRef, ve *node.ExtentRef) {
+	tr.leaf.DecodeAll(&cfg, m.Unit(root), &kb, func(k, v []byte, ke *node.KeyExtentRef, ve *node.ExtentRef) {
 		if ke != nil {
 			keyHead = ke.Page
 		}
@@ -318,7 +318,7 @@ func TestOverflowExtentFailureSurfaces(t *testing.T) {
 	// Find an overflow separator extent by walking the root's children.
 	var extHead node.UnitID
 	var kb []byte
-	rb := tr.r.Page(tr.root)
+	rb := tr.r.Run(tr.root, tr.runUnits)
 	tr.branch.DecodeAll(&tr.cfg, rb, &kb, func(s node.Sep) {
 		if s.KeyExt != nil && extHead == 0 {
 			extHead = s.KeyExt.Page
@@ -328,7 +328,7 @@ func TestOverflowExtentFailureSurfaces(t *testing.T) {
 		// Separators may sit a level down.
 		kid := tr.branch.Ptr0(&tr.cfg, rb)
 		kb = kb[:0]
-		tr.branch.DecodeAll(&tr.cfg, tr.r.Page(kid), &kb, func(s node.Sep) {
+		tr.branch.DecodeAll(&tr.cfg, tr.r.Run(kid, tr.runUnits), &kb, func(s node.Sep) {
 			if s.KeyExt != nil && extHead == 0 {
 				extHead = s.KeyExt.Page
 			}
@@ -374,7 +374,7 @@ func TestOverflowExtentFailureSurfaces(t *testing.T) {
 		heads = heads[:0]
 		var rec func(id node.UnitID)
 		rec = func(id node.UnitID) {
-			b := wr.r.Page(id)
+			b := wr.r.Run(id, wr.runUnits)
 			var kb2 []byte
 			if node.TypeOf(b) == wr.leaf.Type() {
 				wr.leaf.DecodeAll(&wr.cfg, b, &kb2, func(k, v []byte, ke *node.KeyExtentRef, ve *node.ExtentRef) {
@@ -443,7 +443,7 @@ func TestOverflowDescendTieFailureSurfaces(t *testing.T) {
 	// guard under audit.
 	corrupted := false
 	var kb []byte
-	rb := tr.r.Page(tr.root)
+	rb := tr.r.Run(tr.root, tr.runUnits)
 	tr.branch.DecodeAll(&tr.cfg, rb, &kb, func(s node.Sep) {
 		if s.KeyExt != nil && !corrupted {
 			mb.arenaAt(s.KeyExt.Page)[0] = 0x7f
@@ -515,7 +515,7 @@ func TestOverflowBackwardTieFailureSurfaces(t *testing.T) {
 	var walk func(id node.UnitID)
 	var kb []byte
 	walk = func(id node.UnitID) {
-		b := tr.r.Page(id)
+		b := tr.r.Run(id, tr.runUnits)
 		if b == nil {
 			return
 		}

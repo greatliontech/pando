@@ -5,14 +5,14 @@ import (
 	"testing"
 )
 
-// TestStatsTreePages pins the per-tree write-attribution surface:
+// TestStatsTreeUnits pins the per-tree write-attribution surface:
 // pages count under the tree that produced them, the registry's
 // pages count separately, reads attribute nothing, and the counts
 // conserve against the engine's total physical bytes — every
 // attributed page is written at least once, so with no aborts or
 // savepoint rollbacks pageSize*(sum(TreeUnits)+RegistryUnits) never
 // exceeds WrittenBytes.
-func TestStatsTreePages(t *testing.T) {
+func TestStatsTreeUnits(t *testing.T) {
 	db, err := Open(filepath.Join(t.TempDir(), "db"), Options{UnitSize: 4096})
 	if err != nil {
 		t.Fatal(err)
@@ -176,7 +176,7 @@ func TestStatsTreePages(t *testing.T) {
 	// meta slots + checkpoint republication; measured ~0.5% at this
 	// shape). This is the integration-tier conservation net — the
 	// EXACT per-site enforcement lives one tier down
-	// (internal/tree TestPageAttributionExact, counter == pager
+	// (internal/tree TestUnitAttributionExact, counter == pager
 	// frontier, no floors).
 	attributed += st.RPLUnits * 4096
 	if attributed*100 < st.WrittenBytes*95 {

@@ -33,9 +33,10 @@ const (
 	extLenOff       = 16
 )
 
-// extFollowers is the follower-page count for n extent bytes.
-func extFollowers(pageSize int, n uint64) int {
-	return int((n + uint64(pageSize) - 1) / uint64(pageSize))
+// extFollowers is the follower-unit count for n extent bytes: extent
+// runs are unit-granular for every tree (REQ-format-node-geometry).
+func extFollowers(unitSize int, n uint64) int {
+	return int((n + uint64(unitSize) - 1) / uint64(unitSize))
 }
 
 // writeExtent allocates an overflow run and writes content into it,
@@ -46,7 +47,7 @@ func (t *Tree) writeExtent(content []byte) node.UnitID {
 	head, hb, buf := t.w.AllocExtent(uint64(len(content)))
 	// The run's page count has ONE home — the same derivation the
 	// pager and maintenance use.
-	t.countUnits(node.ExtentRunUnits(t.cfg.PageSize, uint64(len(content))), kindOverflow)
+	t.countUnits(node.ExtentRunUnits(t.unitSize, uint64(len(content))), kindOverflow)
 	clear(hb) // recycled buffers carry undefined contents
 	hb[0] = node.PageOverflowHead
 	le.PutUint64(hb[extLenOff:], uint64(len(content)))
@@ -66,14 +67,14 @@ func (t *Tree) writeExtent(content []byte) node.UnitID {
 // the run layout lives.
 func (t *Tree) extent(head node.UnitID, length uint64) ([]byte, error) {
 	verify := t.cfg.Checksums && !t.r.RunVerified(head)
-	hb, err := t.typedPage(head, node.PageOverflowHead)
+	hb, err := t.headPage(head)
 	if err != nil {
 		return nil, err
 	}
 	if got := le.Uint64(hb[extLenOff:]); got != length {
 		return nil, fmt.Errorf("%w: extent %d length %d, reference says %d", ErrCorrupt, head, got, length)
 	}
-	content := t.r.Run(head+1, extFollowers(t.cfg.PageSize, length))
+	content := t.r.Run(head+1, extFollowers(t.unitSize, length))
 	if content == nil {
 		return nil, fmt.Errorf("%w: extent %d run unreadable", ErrCorrupt, head)
 	}
@@ -113,7 +114,7 @@ func (t *Tree) tc(ref node.KeyExtentRef, keyTail []byte) int {
 // freed carries the extent's byte length (for key extents, the bytes
 // past the resident cut — what the head's Len field holds).
 func (t *Tree) retireExtent(freed node.ExtentRef) {
-	n := 1 + extFollowers(t.cfg.PageSize, freed.Len)
+	n := 1 + extFollowers(t.unitSize, freed.Len)
 	for i := 0; i < n; i++ {
 		t.w.Retire(freed.Page + node.UnitID(i))
 	}

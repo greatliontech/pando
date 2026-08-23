@@ -21,8 +21,9 @@ type memPager struct {
 	next      node.UnitID
 	committed node.UnitID // ids below are not writable (simulated durable state)
 	retired   map[node.UnitID]int
-	runOK     map[node.UnitID]bool  // extent-run digest dedup
-	verifyErr map[node.UnitID]error // injected digest failures
+	runOK     map[node.UnitID]bool        // extent-run digest dedup
+	verifyErr map[node.UnitID]error       // injected digest failures
+	allocEnd  map[node.UnitID]node.UnitID // each unit -> its allocation's end (exclusive): the run-length bound
 
 	noWindows  bool // AllocWindowRun refuses: exercises the slab fallback
 	windowRuns int  // AllocWindowRun grants
@@ -55,6 +56,7 @@ func newMemPager(ps int) *memPager {
 		retired:   map[node.UnitID]int{},
 		runOK:     map[node.UnitID]bool{},
 		verifyErr: map[node.UnitID]error{},
+		allocEnd:  map[node.UnitID]node.UnitID{},
 	}
 }
 
@@ -88,7 +90,7 @@ func (m *memPager) slice(first node.UnitID, n int) []byte {
 // arenaAt returns the page bytes for tests that poke at raw pages.
 func (m *memPager) arenaAt(id node.UnitID) []byte { return m.slice(id, 1) }
 
-func (m *memPager) Page(id node.UnitID) []byte {
+func (m *memPager) Unit(id node.UnitID) []byte {
 	if id == 0 || id >= m.next {
 		return nil
 	}
@@ -99,26 +101,54 @@ func (m *memPager) Run(first node.UnitID, n int) []byte {
 	if first == 0 || first+node.UnitID(n) > m.next {
 		return nil
 	}
+	// The real pager's per-allocation bound (the dirty slice's clamped
+	// capacity): a run crossing its owning allocation's end is nil. A
+	// fake without this masks reads at the wrong run length — an
+	// extent head read at the node-frame length once hid exactly so.
+	if end, ok := m.allocEnd[first]; ok && first+node.UnitID(n) > end {
+		return nil
+	}
 	return m.slice(first, n)
 }
 
-func (m *memPager) VerifyPage(id node.UnitID) error { return m.verifyErr[id] }
+func (m *memPager) Verify(first node.UnitID, n int) error {
+	if end, ok := m.allocEnd[first]; ok && first+node.UnitID(n) > end {
+		return fmt.Errorf("verify of %d units at %d crosses the allocation ending at %d", n, first, end)
+	}
+	return m.verifyErr[first]
+}
 
-func (m *memPager) Writable(id node.UnitID) []byte {
+func (m *memPager) Writable(id node.UnitID, n int) []byte {
 	if id < m.committed || id >= m.next {
 		return nil
 	}
-	return m.slice(id, 1)
+	if end, ok := m.allocEnd[id]; ok && id+node.UnitID(n) > end {
+		return nil
+	}
+	return m.slice(id, n)
 }
 
-func (m *memPager) Shadow(id node.UnitID) (node.UnitID, []byte, error) {
-	src := m.Page(id)
+func (m *memPager) Shadow(id node.UnitID, n int) (node.UnitID, []byte, error) {
+	src := m.Run(id, n)
 	if src == nil {
-		return 0, nil, fmt.Errorf("shadow of unreadable page %d", id)
+		return 0, nil, fmt.Errorf("shadow of unreadable frame %d", id)
 	}
-	nid, buf := m.AllocRun(1)
+	nid, buf := m.AllocFrames(1, n)
 	copy(buf, src)
 	return nid, buf, nil
+}
+
+func (m *memPager) AllocFrames(frames, frameUnits int) (node.UnitID, []byte) {
+	return m.AllocRun(frames * frameUnits)
+}
+
+func (m *memPager) AllocWindowFrames(frames, frameUnits int) (node.UnitID, []byte, bool) {
+	if m.noWindows {
+		return 0, nil, false
+	}
+	id, buf := m.AllocRun(frames * frameUnits)
+	m.windowRuns++
+	return id, buf, true
 }
 
 func (m *memPager) AllocRun(n int) (node.UnitID, []byte) {
@@ -138,6 +168,9 @@ func (m *memPager) AllocRun(n int) (node.UnitID, []byte) {
 	}
 	id := m.next
 	m.next += node.UnitID(n)
+	for i := 0; i < n; i++ {
+		m.allocEnd[id+node.UnitID(i)] = id + node.UnitID(n)
+	}
 	off := int(id-c.first) * m.ps
 	buf := c.buf[off : off+n*m.ps]
 	for i := range buf {
@@ -146,23 +179,13 @@ func (m *memPager) AllocRun(n int) (node.UnitID, []byte) {
 	return id, buf
 }
 
-// AllocWindowRun serves the run from the arena like AllocRun (the tree
-// tier cannot tell the two apart) unless noWindows forces the fallback.
-func (m *memPager) AllocWindowRun(n int) (node.UnitID, []byte, bool) {
-	if m.noWindows {
-		return 0, nil, false
-	}
-	id, buf := m.AllocRun(n)
-	m.windowRuns++
-	return id, buf, true
-}
-
-// AllocExtent's page arithmetic is a DELIBERATE independent
+// AllocExtent's unit arithmetic is a DELIBERATE independent
 // derivation — do not "tidy" it to call node.ExtentRunUnits: the
-// exact attribution oracle (TestPageAttributionExact) compares the
-// tree's counted pages against this frontier, and folding both onto
+// exact attribution oracle (TestUnitAttributionExact) compares the
+// tree's counted units against this frontier, and folding both onto
 // one shared formula would make a mutation of that formula
-// self-consistent and invisible.
+// self-consistent and invisible. m.ps is the memPager's allocation
+// unit, so the derivation stays unit-granular at every node geometry.
 func (m *memPager) AllocExtent(contentLen uint64) (node.UnitID, []byte, []byte) {
 	pages := 1 + int((contentLen+uint64(m.ps)-1)/uint64(m.ps))
 	id, buf := m.AllocRun(pages)
@@ -207,7 +230,7 @@ func walk(t *testing.T, tr *Tree, sink func(k, v []byte)) {
 		if depth > maxDepth {
 			t.Fatalf("walk exceeded depth %d", maxDepth)
 		}
-		b := tr.r.Page(id)
+		b := tr.r.Run(id, tr.runUnits)
 		if b == nil {
 			t.Fatalf("walk: unreadable page %d", id)
 		}
@@ -495,7 +518,7 @@ func TestAscendingDensity(t *testing.T) {
 			leaves, entries := 0, 0
 			var rec func(id node.UnitID)
 			rec = func(id node.UnitID) {
-				b := tr.r.Page(id)
+				b := tr.r.Run(id, tr.runUnits)
 				if node.TypeOf(b) == tr.leaf.Type() {
 					leaves++
 					entries += node.Count(b)
@@ -580,7 +603,7 @@ func assertUniformDepth(t *testing.T, tr *Tree) {
 	depth := -1
 	var rec func(id node.UnitID, d int)
 	rec = func(id node.UnitID, d int) {
-		b := tr.r.Page(id)
+		b := tr.r.Run(id, tr.runUnits)
 		if b == nil {
 			t.Fatalf("depth walk: unreadable page %d", id)
 		}

@@ -42,7 +42,7 @@ func checkBounds(t *testing.T, tr *Tree, w int) {
 		if depth > maxDepth {
 			t.Fatal("depth")
 		}
-		b := tr.r.Page(id)
+		b := tr.r.Run(id, tr.runUnits)
 		if b == nil {
 			t.Fatalf("unreadable page %d", id)
 		}

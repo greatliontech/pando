@@ -162,25 +162,27 @@ type BufferedBranch interface {
 	SpillMessage(c *node.Config, page []byte, side []byte, sc *node.Scratch, m node.Msg) bool
 }
 
-// PageReader is the tree's read seam: page bytes by id. A nil return
-// means the id is not readable in this view — beyond the allocation
-// frontier, the meta head, or past the file extent — and the tree turns
-// it into a corruption error, never a fault.
+// PageReader is the tree's read seam: unit-run bytes by id. A nil
+// return means the range is not readable in this view — beyond the
+// allocation frontier, the meta head, or past the file extent — and the
+// tree turns it into a corruption error, never a fault. The tree reads
+// node frames as runUnits-long runs and extent content as unit runs;
+// the provider is geometry-blind — the run length always comes from
+// the caller.
 type PageReader interface {
-	// Page returns page id's bytes, borrowed: committed pages reference
-	// the file mapping, open-batch pages their write buffers.
-	Page(id node.UnitID) []byte
-	// Run returns n consecutive pages starting at first as one
-	// contiguous borrowed slice — the overflow-extent read path; run
-	// contiguity is physical and virtual by construction (one mapping,
-	// one slab buffer per run). nil when any page of the run is not
-	// readable in this view.
+	// Run returns n consecutive units starting at first as one
+	// contiguous borrowed slice: committed runs reference the file
+	// mapping, open-batch runs their write buffers; run contiguity is
+	// physical and virtual by construction (one mapping, one buffer per
+	// allocated run). nil when any unit of the run is not readable in
+	// this view.
 	Run(first node.UnitID, n int) []byte
-	// VerifyPage checks a committed page's digest when checksums are
-	// enabled; the provider owns the once-per-(page, committed version)
-	// per open dedup, so callers call unconditionally. A mismatch is a
-	// corruption error.
-	VerifyPage(id node.UnitID) error
+	// Verify checks a committed n-unit frame's trailing digest when
+	// checksums are enabled; the provider owns the once-per-(frame,
+	// committed version) per open dedup, so callers call
+	// unconditionally. A mismatch is a corruption error. Extent heads
+	// verify as one-unit frames.
+	Verify(first node.UnitID, n int) error
 	// RunVerified and MarkRunVerified are the same dedup for extent run
 	// digests, keyed by head page: the hashing lives with the extent
 	// reader (the run layout is the tree's), the bookkeeping with the
@@ -194,26 +196,28 @@ type PageReader interface {
 // handle per write transaction — no globals.
 type PageWriter interface {
 	PageReader
-	// Writable returns page id's buffer when the page may be mutated in
-	// place — allocated in the open batch after the last savepoint — and
-	// nil otherwise (committed pages and savepoint-frozen pages must be
-	// shadowed instead).
-	Writable(id node.UnitID) []byte
-	// Shadow allocates a fresh page and copies id's bytes into its
-	// writable buffer: the copy-on-write primitive. The caller re-points
-	// the parent and retires the source.
-	Shadow(id node.UnitID) (node.UnitID, []byte, error)
-	// AllocRun allocates n physically consecutive pages, returning the
-	// first id and one contiguous writable buffer for the whole run.
-	AllocRun(n int) (node.UnitID, []byte)
-	// AllocWindowRun is AllocRun whose buffer is the file mapping under
-	// a write window — the fresh-region path for builders producing
-	// whole pages (bulk load), saving the slab copy. ok=false means the
-	// provider cannot (platform, build, alignment) and nothing was
-	// allocated; the caller falls back to AllocRun with identical
-	// semantics. The buffer is writable only until the batch commits,
-	// aborts, or rolls back past the allocation.
-	AllocWindowRun(n int) (node.UnitID, []byte, bool)
+	// Writable returns frame id's buffer when the frame may be mutated
+	// in place — allocated in the open batch after the last savepoint —
+	// and nil otherwise (committed frames and savepoint-frozen frames
+	// must be shadowed instead).
+	Writable(id node.UnitID, n int) []byte
+	// Shadow allocates a fresh n-unit frame and copies frame id's bytes
+	// into its writable buffer: the copy-on-write primitive. The caller
+	// re-points the parent and retires the source run.
+	Shadow(id node.UnitID, n int) (node.UnitID, []byte, error)
+	// AllocFrames allocates frames consecutive node frames of
+	// frameUnits units each — one contiguous run — returning the first
+	// id and one writable buffer for the whole run. Each frame carries
+	// its own trailing digest, stamped at commit.
+	AllocFrames(frames, frameUnits int) (node.UnitID, []byte)
+	// AllocWindowFrames is AllocFrames whose buffer is the file mapping
+	// under a write window — the fresh-region path for builders
+	// producing whole frames (bulk load), saving the slab copy.
+	// ok=false means the provider cannot (platform, build, alignment)
+	// and nothing was allocated; the caller falls back to AllocFrames
+	// with identical semantics. The buffer is writable only until the
+	// batch commits, aborts, or rolls back past the allocation.
+	AllocWindowFrames(frames, frameUnits int) (node.UnitID, []byte, bool)
 	// AllocExtent allocates an overflow run for contentLen extent bytes:
 	// a head page plus enough follower pages, returning the head id, the
 	// head's page buffer, and the content buffer spanning exactly the

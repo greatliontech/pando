@@ -15,9 +15,13 @@ import (
 // children through the same node-tier header-only typed scans visit
 // rides (the divergence guards are stated in visit.go's preamble).
 
-// Reach visits every page reachable from the tree's root: node pages
-// through page, extent runs (key and value) through run as (head,
-// pageCount). Sidecar pages report through page. The visit order is
+// Reach visits every page reachable from the tree's root: node
+// frames through page — the id is the frame HEAD, and the frame
+// spans the tree's whole unit run, so a units-denominated consumer
+// expands each reported id by the tree's run length (the engine's
+// mark/scrub walks do exactly that when multi-unit geometry is
+// served) — extent runs (key and value) through run as (head,
+// unitCount). Sidecar frames report through page. The visit order is
 // deterministic (top-down, left-to-right).
 func (t *Tree) Reach(page func(node.UnitID), run func(head node.UnitID, pages int)) error {
 	if t.root == 0 {
@@ -27,10 +31,10 @@ func (t *Tree) Reach(page func(node.UnitID), run func(head node.UnitID, pages in
 		node:    page,
 		sidecar: page,
 		keyExt: func(ke node.KeyExtentRef) {
-			run(ke.Page, node.ExtentRunUnits(t.cfg.PageSize, uint64(ke.Len)-uint64(t.inlineT)))
+			run(ke.Page, node.ExtentRunUnits(t.unitSize, uint64(ke.Len)-uint64(t.inlineT)))
 		},
 		valExt: func(ve node.ExtentRef) {
-			run(ve.Page, node.ExtentRunUnits(t.cfg.PageSize, ve.Len))
+			run(ve.Page, node.ExtentRunUnits(t.unitSize, ve.Len))
 		},
 	})
 }
@@ -148,6 +152,8 @@ type reloWalk struct {
 	budget      int
 	canAlloc    func(n, extra int) bool
 	esc         *RelocEscalation
+	escUsed     bool // walk-local oversized slot when no esc is threaded
+	escPending  bool // an oversized admission awaiting its space proof; charge burns the slot
 	moved       int
 	stopped     bool
 	// reserve counts not-yet-writable ancestors on the current path.
@@ -186,18 +192,81 @@ func (rw *reloWalk) winOverlap(start, end node.UnitID) bool {
 	return lo > 0 && rw.wins[lo-1].Hi > start
 }
 
-// budgetOK reports whether n more vacated pages fit the step budget.
+// budgetOK reports whether n more vacated units fit the step budget.
 // Space is NOT proven here — every allocation licenses itself at its
 // own site (shadowSelf's pre-flight, spend for extent runs, the
 // sidecar pre-flight), keeping license and take in exact 1:1
 // correspondence: the partial-steps test audits precisely that, so an
 // unproven placement cannot hide behind a surplus license.
 func (rw *reloWalk) budgetOK(n int) bool {
-	if rw.stopped || rw.moved+n > rw.budget {
+	if rw.stopped {
+		return false
+	}
+	if rw.moved+n > rw.budget {
+		// The oversized-item escalation (REQ-maint-compact): the
+		// budget alone never refuses an item larger than the whole
+		// budget — at most one such item per step is admitted whole,
+		// this arm sharing the step's one slot with spend's extent
+		// arm. Space is still proven at the site (shadowSelf's
+		// canAlloc); only the budget bar lifts, and the slot burns
+		// only when the admitted item actually moves (charge) — a
+		// space-refused admission leaves the slot for a later walk's
+		// placeable item, which the budget alone must never refuse.
+		// Reachable when a node run exceeds the budget (runUnits >
+		// budget).
+		if rw.moved == 0 && n > rw.budget && !rw.escSlotUsed() {
+			rw.escPending = true
+			return true
+		}
 		rw.stopped = true
 		return false
 	}
 	return true
+}
+
+// reserveUnits converts the ancestor reserve into the unit count the
+// unwind's repoint shadows will allocate: each not-yet-writable
+// ancestor shadows one whole node run (maintNeed worst-cases each
+// unit independently, so this stays sound — over-conservative below
+// the block, never under).
+func (rw *reloWalk) reserveUnits() int {
+	return rw.reserve * rw.t.runUnits
+}
+
+// escSlotUsed reads, and markEscSlot burns, the step's ONE
+// oversized-item slot (REQ-maint-compact admits at most one
+// budget-exceeding item per step), shared by budgetOK's node arm and
+// spend's extent arm. The slot rides the caller's RelocEscalation
+// when one is threaded (its lifetime is the step, across the step's
+// per-tree walks and circuit slices); with esc nil it is walk-local —
+// callers threading no escalation state must treat one call as one
+// step (relocateAll-style per-tree loops thread an esc for exactly
+// this reason).
+func (rw *reloWalk) escSlotUsed() bool {
+	if rw.esc != nil {
+		return rw.esc.used
+	}
+	return rw.escUsed
+}
+
+func (rw *reloWalk) markEscSlot() {
+	if rw.esc != nil {
+		rw.esc.used = true
+		return
+	}
+	rw.escUsed = true
+}
+
+// charge counts n moved units, burning the escalation slot exactly
+// when the move was the oversized admission — after its space proof
+// succeeded, never before (spend keeps proof and burn coupled in its
+// own condition; this is the node/sidecar arms' coupling point).
+func (rw *reloWalk) charge(n int) {
+	rw.moved += n
+	if rw.escPending {
+		rw.markEscSlot()
+		rw.escPending = false
+	}
 }
 
 // spend licenses and counts an n-page extent-run placement. A
@@ -210,20 +279,21 @@ func (rw *reloWalk) spend(n int) bool {
 		return false
 	}
 	if rw.moved+n > rw.budget {
-		// The one escalation (REQ-maint-compact): nothing relocated
-		// yet, the item alone exceeds the whole budget, the step's
-		// slot is unused, and ALREADY-POOLED space can host it — the
-		// pool-only check because a log-pulling probe here would
-		// re-list the whole backlog every step for a permanently
-		// unplaceable item. budgetOK needs no twin arm: its n is
-		// always 1, which can never exceed a whole positive budget.
-		if rw.esc == nil || rw.esc.used || rw.moved != 0 || n <= rw.budget || !rw.esc.CanPlace(n, rw.reserve) {
+		// The oversized-item escalation (REQ-maint-compact): nothing
+		// relocated yet, the item alone exceeds the whole budget, the
+		// step's slot is unused, and ALREADY-POOLED space can host it
+		// — the pool-only check because a log-pulling probe here
+		// would re-list the whole backlog every step for a
+		// permanently unplaceable item. The slot is shared with
+		// budgetOK's node arm: one budget-exceeding item per step,
+		// whichever class claims it first.
+		if rw.esc == nil || rw.escSlotUsed() || rw.moved != 0 || n <= rw.budget || !rw.esc.CanPlace(n, rw.reserveUnits()) {
 			rw.stopped = true
 			rw.recordPause()
 			return false
 		}
-		rw.esc.used = true
-	} else if !rw.canAlloc(n, rw.reserve) {
+		rw.markEscSlot()
+	} else if !rw.canAlloc(n, rw.reserveUnits()) {
 		rw.stopped = true
 		rw.recordPause()
 		return false
@@ -256,7 +326,7 @@ func (rw *reloWalk) node(id node.UnitID, depth int) (node.UnitID, bool, error) {
 		if writable {
 			return nil
 		}
-		if t.w.Writable(nid) == nil && !rw.canAlloc(1, rw.reserve) {
+		if t.w.Writable(nid, t.runUnits) == nil && !rw.canAlloc(t.runUnits, rw.reserveUnits()) {
 			rw.stopped = true
 			// A space stop is resumable at this same position — the
 			// space may exist by the next slice.
@@ -287,17 +357,17 @@ func (rw *reloWalk) node(id node.UnitID, depth int) (node.UnitID, bool, error) {
 		rw.visited++
 	}
 	if !onSeekInterior && rw.inWin(id) {
-		if !rw.budgetOK(1) {
+		if !rw.budgetOK(rw.t.runUnits) {
 			rw.recordPause()
 			return id, false, nil
 		}
 		if err := shadowSelf(); err != nil {
 			return nid, nid != id, err
 		}
-		// One unit per node today; a relocated node charges its WHOLE
-		// unit run (REQ-maint-compact), so multi-unit node geometry
-		// multiplies this by the run width, never leaves it at 1.
-		rw.moved++
+		// A relocated node charges its WHOLE unit run against the
+		// budget and the counters (REQ-maint-compact) — the bound
+		// stays byte-proportional at every node size.
+		rw.charge(rw.t.runUnits)
 	}
 	if isLeaf {
 		if err := rw.remapExtents(true, shadowSelf, func() []byte { return wbuf }); err != nil {
@@ -326,7 +396,7 @@ func (rw *reloWalk) node(id node.UnitID, depth int) (node.UnitID, bool, error) {
 			}
 			var prev []byte // the moved predecessor's shadow (nil = the branch holds the link)
 			for i := 0; deepest >= 0 && i <= deepest; i++ {
-				if b := t.w.Writable(pages[i].id); b != nil {
+				if b := t.w.Writable(pages[i].id, t.runUnits); b != nil {
 					// Already this batch's page: nothing to move; it
 					// can hold its successor's link.
 					prev = b
@@ -340,24 +410,24 @@ func (rw *reloWalk) node(id node.UnitID, depth int) (node.UnitID, bool, error) {
 				// to frontier growth (an at-or-above-boundary
 				// placement) or eat a page the ancestor reservation
 				// promised to an unwind repoint.
-				if !rw.budgetOK(1) {
+				if !rw.budgetOK(t.runUnits) {
 					rw.recordPause()
 					break
 				}
 				if err := shadowSelf(); err != nil {
 					return nid, nid != id, err
 				}
-				if !rw.canAlloc(1, rw.reserve) {
+				if !rw.canAlloc(t.runUnits, rw.reserveUnits()) {
 					rw.stopped = true
 					rw.recordPause()
 					break
 				}
-				sid2, sb2, err := t.w.Shadow(pages[i].id)
+				sid2, sb2, err := t.w.Shadow(pages[i].id, t.runUnits)
 				if err != nil {
 					return nid, nid != id, fmt.Errorf("%w: %v", ErrCorrupt, err)
 				}
-				t.countUnits(1, kindSidecar)
-				t.w.Retire(pages[i].id)
+				t.countUnits(t.runUnits, kindSidecar)
+				t.retireNode(pages[i].id)
 				if prev == nil {
 					if !t.bb.RelinkSidecar(&t.cfg, wbuf, sid2) {
 						return nid, nid != id, fmt.Errorf("%w: relink of chain head on an unlinked page", ErrCorrupt)
@@ -366,7 +436,7 @@ func (rw *reloWalk) node(id node.UnitID, depth int) (node.UnitID, bool, error) {
 					return nid, nid != id, fmt.Errorf("%w: chain link rewrite on a non-sidecar page", ErrCorrupt)
 				}
 				prev = sb2
-				rw.moved++ // whole-run charge rule as above
+				rw.charge(rw.t.runUnits) // whole-run charge (REQ-maint-compact)
 			}
 		}
 	}
@@ -464,7 +534,7 @@ func (rw *reloWalk) remapExtents(isLeaf bool, shadow func() error, cur func() []
 		// Any overlap with a window relocates the whole run — a
 		// straddling run's followers sit inside even when its head
 		// does not.
-		if end := page + node.UnitID(node.ExtentRunUnits(t.cfg.PageSize, content)); rw.winOverlap(page, end) {
+		if end := page + node.UnitID(node.ExtentRunUnits(t.unitSize, content)); rw.winOverlap(page, end) {
 			if _, ok := rw.seen[page]; !ok {
 				rw.seen[page] = struct{}{}
 				rw.items = append(rw.items, relocItem{page, content})
@@ -521,7 +591,7 @@ func (rw *reloWalk) copyRuns(each func(func(page node.UnitID, content uint64))) 
 		if failed != nil || rw.stopped {
 			return
 		}
-		n := node.ExtentRunUnits(t.cfg.PageSize, content)
+		n := node.ExtentRunUnits(t.unitSize, content)
 		if !rw.spend(n) {
 			return
 		}

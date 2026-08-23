@@ -1240,7 +1240,7 @@ func (p *Pager) composeRPL(seq uint64) rplUpdate {
 			// Commit-time segment storage: not a batch reuse for
 			// Writable's purposes and not counted in ReusedUnits
 			// (which reports the batch's own allocations).
-			buf = p.register(id, p.blockUnits(), false, nil)
+			buf = p.register(id, p.blockUnits(), 1, false, nil)
 		} else {
 			id, buf = p.allocFresh(p.blockUnits())
 		}

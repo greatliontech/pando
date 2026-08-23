@@ -69,7 +69,7 @@ type Options struct {
 	MaxSize int64
 	// Checksums enables page digests at creation: every committed node
 	// page carries a trailing XXH3-64 over the bytes before it, written
-	// at commit and verified via VerifyPage. A creation property,
+	// at commit and verified via Verify. A creation property,
 	// recorded in the meta flags; reopening adopts the file's setting.
 	Checksums bool
 	// Anchored selects the anchored sync mode: commits write their
@@ -150,7 +150,6 @@ type Pager struct {
 	flushedTail []node.UnitID
 	dirty       map[node.UnitID][]byte
 	slab        [][]byte                 // dirty buffers of the open batch
-	runs        map[node.UnitID][]byte   // whole-run buffers by first id (batch-local Run lookup)
 	exempt      map[node.UnitID]struct{} // overflow followers: no trailing page digest
 	extHeads    []node.UnitID            // overflow heads of the open batch
 	retired     []node.UnitID            // pages the batch unreferenced (feeds the retired-page log)
@@ -401,7 +400,6 @@ func Open(path string, opt Options) (*Pager, error) {
 		anchored:    opt.Anchored,
 		hints:       opt.Hints,
 		dirty:       map[node.UnitID][]byte{},
-		runs:        map[node.UnitID][]byte{},
 		exempt:      map[node.UnitID]struct{}{},
 		sinceReused: map[node.UnitID]struct{}{},
 		winPages:    map[node.UnitID]struct{}{},
@@ -566,26 +564,26 @@ func (p *Pager) Root() node.UnitID { return node.UnitID(p.meta.Root) }
 // Checksums reports whether page digests are enabled for this file.
 func (p *Pager) Checksums() bool { return p.checksums }
 
-// VerifyPage checks a committed page's digest, once per committed page
+// Verify checks a committed frame's digest, once per committed frame
 // version per open — the provider owns the dedup; callers just call. A
 // no-op when checksums are disabled or the page is in the open batch
 // (its digest is written at commit, and commit marks it verified: the
 // bytes hashed are the bytes written).
-func (p *Pager) VerifyPage(id node.UnitID) error {
-	if !p.checksums || p.pageVerified.has(id) {
+func (p *Pager) Verify(first node.UnitID, n int) error {
+	if !p.checksums || p.pageVerified.has(first) {
 		return nil
 	}
-	if _, ok := p.dirty[id]; ok {
+	if _, ok := p.dirty[first]; ok {
 		return nil
 	}
-	b := p.Page(id)
+	b := p.Run(first, n)
 	if b == nil {
-		return fmt.Errorf("pager: verify of unreadable page %d", id)
+		return fmt.Errorf("pager: verify of unreadable frame %d+%d", first, n)
 	}
-	if xxh3.Hash(b[:p.unitSize-8]) != le.Uint64(b[p.unitSize-8:]) {
-		return fmt.Errorf("%w: page %d", ErrPageDigest, id)
+	if xxh3.Hash(b[:len(b)-8]) != le.Uint64(b[len(b)-8:]) {
+		return fmt.Errorf("%w: frame %d", ErrPageDigest, first)
 	}
-	p.pageVerified.set(id)
+	p.pageVerified.set(first)
 	return nil
 }
 
@@ -598,15 +596,15 @@ func (p *Pager) RunVerified(head node.UnitID) bool { return p.runVerified.has(he
 // MarkRunVerified records a successful extent-run digest check.
 func (p *Pager) MarkRunVerified(head node.UnitID) { p.runVerified.set(head) }
 
-// Page returns page id's bytes. Committed pages are borrowed slices of
+// Unit returns unit id's bytes. Committed units are borrowed slices of
 // the mapping, valid while the state referencing them stays pinned or
-// current — a page retired below the reclaim floor may be rewritten,
+// current — a unit retired below the reclaim floor may be rewritten,
 // so readers hold a pinned Snap for as long as they dereference.
-// Pages allocated in the open write batch return their slab buffers,
+// Units allocated in the open write batch return their slab buffers,
 // so the writer reads its own uncommitted pages. Out-of-range ids —
 // beyond the allocation frontier, or the meta head — return nil:
 // corrupt references yield an error path, never a fault.
-func (p *Pager) Page(id node.UnitID) []byte {
+func (p *Pager) Unit(id node.UnitID) []byte {
 	if b, ok := p.dirty[id]; ok {
 		return b
 	}
@@ -626,17 +624,12 @@ func (p *Pager) Page(id node.UnitID) []byte {
 type batchAlloc struct {
 	first  node.UnitID
 	n      int
+	frame  int  // units per digest frame: node runs carry one trailing digest per frame; 1 = per-unit (extents, raw runs)
 	window bool // buffer is mapping memory under a write window
 	open   bool // window still writable (closeWindows clears)
 }
 
-// AllocRun allocates n physically consecutive pages and returns the
-// first id with one contiguous writable buffer for the whole run. The
-// buffer is slab memory until commit; the mapping serves it afterwards.
-// Reuse comes first: the free pool (pulling eligible retired runs from
-// the log on demand) satisfies the run when it can, high-water
-// allocation otherwise.
-// place picks n consecutive page ids: reuse first (pulling eligible
+// place picks n consecutive unit ids: reuse first (pulling eligible
 // runs from the log on demand), high water otherwise. The one
 // placement policy serves the serial path, the window path, and the
 // shard path.
@@ -747,12 +740,26 @@ func (p *Pager) reclaimServe(n int) (node.UnitID, bool) {
 	return 0, false
 }
 
+// AllocRun allocates n physically consecutive units and returns the
+// first id with one contiguous writable buffer for the whole run. The
+// buffer is slab memory until commit; the mapping serves it
+// afterwards. Reuse comes first: the free pool (pulling eligible
+// retired runs from the log on demand) satisfies the run when it can,
+// high-water allocation otherwise. Digests are per unit (frame 1);
+// node frames allocate through AllocFrames.
 func (p *Pager) AllocRun(n int) (node.UnitID, []byte) {
 	id, reused := p.allocUnits(n)
-	if reused {
-		return id, p.register(id, n, true, nil)
-	}
-	return id, p.register(id, n, false, nil)
+	return id, p.register(id, n, 1, reused, nil)
+}
+
+// AllocFrames allocates frames consecutive node frames of frameUnits
+// units each — one contiguous run of frames*frameUnits units — and
+// returns the first id with one writable buffer for the whole run.
+// Each frame carries its own trailing digest over the frame's bytes
+// (stamped at commit); AllocRun's runs digest per unit instead.
+func (p *Pager) AllocFrames(frames, frameUnits int) (node.UnitID, []byte) {
+	id, reused := p.allocUnits(frames * frameUnits)
+	return id, p.register(id, frames*frameUnits, frameUnits, reused, nil)
 }
 
 // ReusedUnits counts units the batch allocators served from the
@@ -767,7 +774,7 @@ func (p *Pager) ReusedUnits() uint64 { return p.reusedUnits }
 func (p *Pager) allocFresh(n int) (node.UnitID, []byte) {
 	id := p.highWater
 	p.highWater += node.UnitID(n)
-	return id, p.register(id, n, false, nil)
+	return id, p.register(id, n, 1, false, nil)
 }
 
 // register enters an allocated run into the batch state and hands back
@@ -779,7 +786,7 @@ func (p *Pager) allocFresh(n int) (node.UnitID, []byte) {
 // content; the page-initializer contract (every initializer overwrites
 // the full page) covers them exactly as it covers recycled slab
 // buffers.
-func (p *Pager) register(id node.UnitID, n int, reused bool, buf []byte) []byte {
+func (p *Pager) register(id node.UnitID, n, frame int, reused bool, buf []byte) []byte {
 	window := buf != nil // mapping memory: nothing to allocate or recycle
 	if !window && n == 1 && len(p.pool) > 0 {
 		// Recycled buffer, contents undefined — every page initializer
@@ -798,7 +805,12 @@ func (p *Pager) register(id node.UnitID, n int, reused bool, buf []byte) []byte 
 	}
 	for i := 0; i < n; i++ {
 		pid := id + node.UnitID(i)
-		p.dirty[pid] = buf[i*p.unitSize : (i+1)*p.unitSize]
+		// The three-index cap clamp makes every dirty slice's capacity
+		// end exactly at its run's end: Run's O(1) batch-local read
+		// extends a unit's slice to any in-run length through cap, and
+		// the clamp is what keeps a window slice (mapping memory) from
+		// extending past the run into foreign bytes.
+		p.dirty[pid] = buf[i*p.unitSize : (i+1)*p.unitSize : n*p.unitSize]
 		// A reallocated id is a new page version: its verified state
 		// must not carry over. Commit re-marks every batch page it
 		// writes (bytes hashed are bytes written), so these clears are
@@ -819,15 +831,8 @@ func (p *Pager) register(id node.UnitID, n int, reused bool, buf []byte) []byte 
 		p.reusedUnits += uint64(n)
 	}
 	p.recordAlloc(id, n)
-	p.runs[id] = buf
-	p.batchAllocs = append(p.batchAllocs, batchAlloc{first: id, n: n, window: window, open: window})
+	p.batchAllocs = append(p.batchAllocs, batchAlloc{first: id, n: n, frame: frame, window: window, open: window})
 	return buf
-}
-
-// AllocPage allocates one page: a run of one.
-func (p *Pager) AllocPage() (node.UnitID, []byte) {
-	id, buf := p.AllocRun(1)
-	return id, buf
 }
 
 // AllocExtent allocates an overflow run for contentLen extent bytes: a
@@ -853,19 +858,17 @@ func (p *Pager) AllocExtent(contentLen uint64) (node.UnitID, []byte, []byte) {
 	return id, buf[:p.unitSize], buf[p.unitSize:]
 }
 
-// Run returns n consecutive pages starting at first as one contiguous
-// borrowed slice. Batch-local runs resolve through their slab buffer
-// (first may sit anywhere inside an allocated run); committed runs are
-// mapping slices. nil when the run is not readable.
+// Run returns n consecutive units starting at first as one contiguous
+// borrowed slice. Batch-local runs resolve through the dirty slice's
+// capacity — register clamps every unit's slice cap at its run's end,
+// so extending first's slice to n units is O(1) and cannot cross into
+// another run's buffer (first may sit anywhere inside an allocated
+// run); committed runs are mapping slices. nil when the run is not
+// readable.
 func (p *Pager) Run(first node.UnitID, n int) []byte {
-	if _, ok := p.dirty[first]; ok {
-		// Linear in the batch's run count; an interval index replaces
-		// this if extent-heavy batches ever surface it in a profile.
-		for start, buf := range p.runs {
-			if first >= start && int(first-start)+n <= len(buf)/p.unitSize {
-				off := int(first-start) * p.unitSize
-				return buf[off : off+n*p.unitSize]
-			}
+	if b, ok := p.dirty[first]; ok {
+		if n*p.unitSize <= cap(b) {
+			return b[:n*p.unitSize]
 		}
 		return nil
 	}
@@ -887,16 +890,19 @@ func (p *Pager) Run(first node.UnitID, n int) []byte {
 // structural (drop the allocations after the savepoint; nothing before
 // it changed). Fresh pages answer through the frozen watermark; reused
 // pages sit below it, so their eligibility rides sinceReused.
-func (p *Pager) Writable(id node.UnitID) []byte {
+func (p *Pager) Writable(id node.UnitID, n int) []byte {
 	b, ok := p.dirty[id]
-	if !ok {
+	if !ok || n*p.unitSize > cap(b) {
 		return nil
 	}
+	// Frame eligibility rides the head unit: a frame is allocated
+	// atomically, so its units share one position relative to every
+	// savepoint.
 	if id >= p.frozen {
-		return b
+		return b[:n*p.unitSize]
 	}
 	if _, ok := p.sinceReused[id]; ok {
-		return b
+		return b[:n*p.unitSize]
 	}
 	return nil
 }
@@ -1006,7 +1012,6 @@ func (p *Pager) RollbackTo(sp Savepoint) {
 				delete(p.winPages, id)
 			}
 		}
-		delete(p.runs, a.first)
 	}
 	for _, b := range p.slab[sp.slabLen:] {
 		if len(b) == p.unitSize {
@@ -1061,18 +1066,19 @@ func errShadowUnreadable(id node.UnitID) error {
 	return fmt.Errorf("pager: shadow of unreadable page %d", id)
 }
 
-// Shadow allocates a fresh page and copies id's current bytes into its
-// writable buffer: the copy-on-write primitive — a mutation writes its
-// result into freshly allocated pages and every committed state remains
-// intact. The source may be a committed page or an open-batch page; the
-// caller re-points its parent, and retiring the source belongs to the
-// reclamation machinery. An unreadable source errors, never faults.
-func (p *Pager) Shadow(id node.UnitID) (node.UnitID, []byte, error) {
-	src := p.Page(id)
+// Shadow allocates a fresh n-unit frame and copies frame id's current
+// bytes into its writable buffer: the copy-on-write primitive — a
+// mutation writes its result into freshly allocated frames and every
+// committed state remains intact. The source may be a committed frame
+// or an open-batch frame; the caller re-points its parent, and retiring
+// the source belongs to the reclamation machinery. An unreadable source
+// errors, never faults.
+func (p *Pager) Shadow(id node.UnitID, n int) (node.UnitID, []byte, error) {
+	src := p.Run(id, n)
 	if src == nil {
 		return 0, nil, errShadowUnreadable(id)
 	}
-	nid, buf := p.AllocPage()
+	nid, buf := p.AllocFrames(1, n)
 	copy(buf, src)
 	return nid, buf, nil
 }
@@ -1128,6 +1134,12 @@ func (p *Pager) Commit(root node.UnitID) error {
 		p.fileSize = need
 		p.liveFileSize.Store(need)
 	}
+	// Digests first, frame-granular: a node frame carries ONE trailing
+	// digest over its whole unit run (REQ-format-node-geometry), so
+	// stamping walks the batch's allocations — which know each run's
+	// frame granule — not the per-unit dirty map. Idempotent across
+	// commit retries: the hash excludes the trailer it overwrites.
+	p.stampFrames()
 	// Ordered writeback: deterministic I/O schedules make crash-sweep
 	// failures replayable (map iteration order would vary the torn page
 	// per schedule index run to run).
@@ -1156,13 +1168,7 @@ func (p *Pager) Commit(root node.UnitID) error {
 			clear(block)
 			for i < len(ids) && ids[i]/node.UnitID(bu) == blk {
 				id := ids[i]
-				b := p.dirty[id]
-				if p.checksums {
-					if _, follower := p.exempt[id]; !follower {
-						p.stampDigest(b)
-					}
-				}
-				copy(block[int(id%node.UnitID(bu))*p.unitSize:], b)
+				copy(block[int(id%node.UnitID(bu))*p.unitSize:], p.dirty[id])
 				i++
 			}
 			if err := p.f.Pwrite(block, int64(blk)*blockSize); err != nil {
@@ -1182,11 +1188,6 @@ func (p *Pager) Commit(root node.UnitID) error {
 				continue
 			}
 			b := p.dirty[id]
-			if p.checksums {
-				if _, follower := p.exempt[id]; !follower {
-					p.stampDigest(b)
-				}
-			}
 			if err := p.f.Pwrite(b, int64(id)*int64(p.unitSize)); err != nil {
 				return err
 			}
@@ -1685,12 +1686,34 @@ func (p *Pager) MetaUnitCount() node.UnitID { return p.metaUnits() }
 // completion, having re-entered the leaked pages.
 func (p *Pager) ResetQuarantined() { p.quarantined.Store(0) }
 
-// stampDigest writes a page's trailing digest: the last 8 bytes hold
-// XXH3-64 over everything before them; the node layouts reserve them.
-// Overflow followers are exempt — their trailing bytes are extent
-// content — and callers skip them.
-func (p *Pager) stampDigest(b []byte) {
-	le.PutUint64(b[p.unitSize-8:], xxh3.Hash(b[:p.unitSize-8]))
+// stampFrame writes a frame's trailing digest: the last 8 bytes hold
+// XXH3-64 over everything before them; the node layouts reserve them
+// at the frame's tail, whatever the frame's unit count.
+func stampFrame(fb []byte) {
+	le.PutUint64(fb[len(fb)-8:], xxh3.Hash(fb[:len(fb)-8]))
+}
+
+// stampFrames writes the batch's trailing digests at each allocation's
+// declared frame granule. Window allocations are skipped — closeWindows
+// stamps them while their mapping is still writable. An exempt frame
+// head (overflow followers, RPL segment units — always frame 1) carries
+// content in its trailing bytes and is skipped.
+func (p *Pager) stampFrames() {
+	if !p.checksums {
+		return
+	}
+	for _, a := range p.batchAllocs {
+		if a.window {
+			continue
+		}
+		for j := 0; j < a.n; j += a.frame {
+			head := a.first + node.UnitID(j)
+			if _, skip := p.exempt[head]; skip {
+				continue
+			}
+			stampFrame(p.dirty[head][:a.frame*p.unitSize])
+		}
+	}
 }
 
 // finishPublish closes out a successful publication: verified marks
@@ -1709,7 +1732,7 @@ func (p *Pager) finishPublish() {
 	}
 	if p.checksums {
 		// Exempt followers get marked too — harmless (nothing calls
-		// VerifyPage on a follower; the mark only rides that
+		// Verify on a follower; the mark only rides that
 		// invariant).
 		for id := range p.dirty {
 			p.pageVerified.set(id)
@@ -1781,7 +1804,7 @@ func (p *Pager) recycle() {
 		}
 	}
 	p.dirty = map[node.UnitID][]byte{}
-	p.runs = map[node.UnitID][]byte{}
+
 	p.exempt = map[node.UnitID]struct{}{}
 	p.extHeads = nil
 	p.retired = nil

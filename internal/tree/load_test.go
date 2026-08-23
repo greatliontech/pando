@@ -436,7 +436,7 @@ func testLoadSuffixBounds(t *testing.T, lc layoutCase) {
 	// Every branch's bounds must cover every child's.
 	var rec func(id node.UnitID)
 	rec = func(id node.UnitID) {
-		b := tr.r.Page(id)
+		b := tr.r.Run(id, tr.runUnits)
 		if node.TypeOf(b) == tr.leaf.Type() {
 			return
 		}
@@ -446,7 +446,7 @@ func testLoadSuffixBounds(t *testing.T, lc layoutCase) {
 		kids = append(kids, tr.branch.Ptr0(&tr.cfg, b))
 		tr.branch.DecodeAll(&tr.cfg, b, &kb, func(s node.Sep) { kids = append(kids, s.Ptr) })
 		for _, k := range kids {
-			cmn, cmx := node.SuffixBounds(&tr.cfg, tr.r.Page(k))
+			cmn, cmx := node.SuffixBounds(&tr.cfg, tr.r.Run(k, tr.runUnits))
 			if bytes.Compare(cmn[:], pmn[:]) < 0 || bytes.Compare(cmx[:], pmx[:]) > 0 {
 				t.Fatalf("branch %d bounds [%x,%x] do not cover child %d [%x,%x]", id, pmn, pmx, k, cmn, cmx)
 			}
@@ -530,7 +530,7 @@ func TestLoadDropFailurePoisons(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Corrupt an interior page's type byte: the drop walk must fail.
-	b := tr.r.Page(tr.root)
+	b := tr.r.Run(tr.root, tr.runUnits)
 	if node.TypeOf(b) == tr.leaf.Type() {
 		t.Fatal("harness: tree too small for an interior page")
 	}

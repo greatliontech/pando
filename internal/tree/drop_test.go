@@ -48,7 +48,7 @@ func auditWalk(t *testing.T, tr *Tree) (map[node.UnitID]int, int) {
 			t.Fatal("depth")
 		}
 		got[id]++
-		b := tr.r.Page(id)
+		b := tr.r.Run(id, tr.runUnits)
 		if b == nil {
 			t.Fatalf("unreadable page %d", id)
 		}
@@ -75,7 +75,7 @@ func auditWalk(t *testing.T, tr *Tree) (map[node.UnitID]int, int) {
 							t.Fatal("sidecar chain depth")
 						}
 						got[sid]++
-						sb := tr.r.Page(sid)
+						sb := tr.r.Run(sid, tr.runUnits)
 						if sb == nil {
 							t.Fatalf("chain page %d unreadable", sid)
 						}
@@ -202,7 +202,7 @@ func dropConservationSidecar(t *testing.T, depth int) {
 	want := reachable(t, tr2)
 	sidecars := 0
 	for id := range want {
-		if b := m.Page(id); b != nil && node.TypeOf(b) == node.PageBufferSidecar {
+		if b := m.Unit(id); b != nil && node.TypeOf(b) == node.PageBufferSidecar {
 			sidecars++
 		}
 	}

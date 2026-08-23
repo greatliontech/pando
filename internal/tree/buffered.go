@@ -303,7 +303,7 @@ func (t *Tree) spill(id node.UnitID, buf []byte, m node.Msg) (ok bool, err error
 		// bounds bookkeeping to the gap): put the run back and report
 		// unspillable. The replay cannot fail — the window is exactly
 		// the one the run occupied.
-		t.w.Retire(sid)
+		t.retireNode(sid)
 		for _, r := range msgs {
 			if !t.bb.AppendMessage(&t.cfg, buf, r) {
 				return false, fmt.Errorf("%w: buffered run replay overflowed its own window", ErrCorrupt)
@@ -346,18 +346,18 @@ func (t *Tree) spill(id node.UnitID, buf []byte, m node.Msg) (ok bool, err error
 // writableSidecar shadows the linked sidecar page for this batch and
 // relinks the branch to the shadow.
 func (t *Tree) writableSidecar(buf []byte, sid node.UnitID) ([]byte, node.UnitID, error) {
-	if b := t.w.Writable(sid); b != nil {
+	if b := t.w.Writable(sid, t.runUnits); b != nil {
 		return b, sid, nil
 	}
 	if _, err := t.sidecarPage(sid); err != nil {
 		return nil, 0, err
 	}
-	nid, nb, err := t.w.Shadow(sid)
+	nid, nb, err := t.w.Shadow(sid, t.runUnits)
 	if err != nil {
 		return nil, 0, fmt.Errorf("%w: %v", ErrCorrupt, err)
 	}
-	t.countUnits(1, kindSidecar)
-	t.w.Retire(sid)
+	t.countUnits(t.runUnits, kindSidecar)
+	t.retireNode(sid)
 	if !t.bb.RelinkSidecar(&t.cfg, buf, nid) {
 		return nil, 0, fmt.Errorf("%w: relink of sidecar %d on an unlinked page", ErrCorrupt, sid)
 	}
@@ -410,18 +410,17 @@ func (t *Tree) retireChain(head node.UnitID) error {
 		return err
 	}
 	for _, p := range pages {
-		t.w.Retire(p.id)
+		t.retireNode(p.id)
 	}
 	return nil
 }
 
 // newSidecar allocates and stamps a fresh sidecar page.
 func (t *Tree) newSidecar() (node.UnitID, []byte, error) {
-	id, b := t.w.AllocRun(1)
+	id, b := t.allocNode(kindSidecar)
 	if b == nil {
 		return 0, nil, fmt.Errorf("%w: sidecar allocation failed", ErrCorrupt)
 	}
-	t.countUnits(1, kindSidecar)
 	node.InitSidecar(&t.cfg, b)
 	return id, b, nil
 }

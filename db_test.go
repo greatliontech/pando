@@ -2531,7 +2531,7 @@ func TestFlushPolicyPublic(t *testing.T) {
 	// fence flag on at least one buffered branch.
 	sidecars, fenced := 0, 0
 	for id := node.UnitID(2); ; id++ {
-		b := db2.p.Page(id)
+		b := db2.p.Unit(id)
 		if b == nil {
 			break
 		}

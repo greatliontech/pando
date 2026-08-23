@@ -28,7 +28,7 @@ func openMem(t *testing.T, opt Options) (*Pager, *memVFS) {
 // references.
 func TestRetireBatchScoped(t *testing.T) {
 	p, _ := openMem(t, Options{})
-	id, _ := p.AllocPage()
+	id, _ := p.AllocRun(1)
 	p.Retire(7, 8)
 	sp := p.Save()
 	p.Retire(9)
@@ -57,29 +57,29 @@ func TestRetireBatchScoped(t *testing.T) {
 // while pre-savepoint batch pages freeze (shadow-only) and survive.
 func TestSavepointRollback(t *testing.T) {
 	p, _ := openMem(t, Options{})
-	pre, preBuf := p.AllocPage()
+	pre, preBuf := p.AllocRun(1)
 	preBuf[0] = 0x11
 	sp := p.Save()
-	if p.Writable(pre) != nil {
+	if p.Writable(pre, 1) != nil {
 		t.Fatal("pre-savepoint page still writable after Save — the freeze is what makes rollback structural")
 	}
-	post, postBuf := p.AllocPage()
+	post, postBuf := p.AllocRun(1)
 	postBuf[0] = 0x22
-	if p.Writable(post) == nil {
+	if p.Writable(post, 1) == nil {
 		t.Fatal("post-savepoint page not writable")
 	}
 	p.RollbackTo(sp)
-	if p.Page(post) != nil {
+	if p.Unit(post) != nil {
 		t.Fatalf("rolled-back page %d still readable", post)
 	}
-	if got := p.Page(pre); got == nil || got[0] != 0x11 {
+	if got := p.Unit(pre); got == nil || got[0] != 0x11 {
 		t.Fatalf("pre-savepoint page lost: %v", got)
 	}
-	if p.Writable(pre) == nil {
+	if p.Writable(pre, 1) == nil {
 		t.Fatal("pre-savepoint page not writable again after rollback restored the frontier")
 	}
 	// The next allocation reuses the rolled-back id range.
-	again, _ := p.AllocPage()
+	again, _ := p.AllocRun(1)
 	if again != post {
 		t.Fatalf("allocation frontier not rewound: got %d want %d", again, post)
 	}
@@ -115,7 +115,7 @@ func TestExtentFollowersUnstamped(t *testing.T) {
 		}
 	}
 	// The head page, by contrast, is digest-stamped and verifies.
-	if err := p.VerifyPage(head); err != nil {
+	if err := p.Verify(head, 1); err != nil {
 		t.Fatalf("head page digest: %v", err)
 	}
 }
@@ -164,7 +164,7 @@ func TestVerifyOncePerVersion(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	id, buf := p.AllocPage()
+	id, buf := p.AllocRun(1)
 	buf[0] = 0x01
 	if err := p.Commit(id); err != nil {
 		t.Fatal(err)
@@ -172,7 +172,7 @@ func TestVerifyOncePerVersion(t *testing.T) {
 	// Commit marked it verified: the first VerifyPage is the cached path
 	// even though we corrupt the durable bytes first.
 	v.corrupt(int64(id)*4096 + 100)
-	if err := p.VerifyPage(id); err != nil {
+	if err := p.Verify(id, 1); err != nil {
 		t.Fatalf("verified-by-construction page re-hashed: %v", err)
 	}
 	// A fresh open has fresh verified state and must catch it.
@@ -180,7 +180,7 @@ func TestVerifyOncePerVersion(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := rp.VerifyPage(id); err == nil {
+	if err := rp.Verify(id, 1); err == nil {
 		t.Fatal("fresh open did not verify the corrupt page")
 	}
 	// Reallocation clears verified state.
@@ -189,9 +189,9 @@ func TestVerifyOncePerVersion(t *testing.T) {
 		t.Fatal("set/has roundtrip")
 	}
 	for p.highWater < 77 {
-		p.AllocPage()
+		p.AllocRun(1)
 	}
-	id2, _ := p.AllocPage()
+	id2, _ := p.AllocRun(1)
 	if id2 != 77 {
 		t.Fatalf("expected to reallocate id 77, got %d", id2)
 	}
@@ -226,7 +226,7 @@ func TestBatchStateResetsAtCommit(t *testing.T) {
 	// Committed pages: neither writable (frozen watermark advanced) nor
 	// served as batch runs.
 	for _, id := range []node.UnitID{run, run + 3, head + 1} {
-		if p.Writable(id) != nil {
+		if p.Writable(id, 1) != nil {
 			t.Fatalf("committed page %d writable after commit", id)
 		}
 	}
@@ -265,7 +265,7 @@ func TestBatchStateResetsAtCommit(t *testing.T) {
 	var nodeAtFollower node.UnitID
 	ids := map[node.UnitID][]byte{}
 	for i := 0; i < 8; i++ {
-		id, b := p.AllocPage()
+		id, b := p.AllocRun(1)
 		ids[id] = b
 		copy(b, payload(p.UnitSize(), 4, i))
 		if id > head && id <= head+3 {
@@ -295,10 +295,10 @@ func TestBatchStateResetsAtCommit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := rp.VerifyPage(nodeAtFollower); err != nil {
+	if err := rp.Verify(nodeAtFollower, 1); err != nil {
 		t.Fatalf("node page at a former follower id: %v", err)
 	}
-	if p.Writable(nodeAtFollower) != nil {
+	if p.Writable(nodeAtFollower, 1) != nil {
 		t.Fatal("reused page writable after its batch committed")
 	}
 }
@@ -347,10 +347,10 @@ func TestSavepointRollbackRestoresEverything(t *testing.T) {
 		t.Fatalf("rollback left frontier/retire/extent state: hw %d (want %d), retired %d (want %d), extents %d (want %d)",
 			p.highWater, hw, len(p.retired), retLen, len(p.extHeads), extLen)
 	}
-	if _, dirty := p.dirty[gone]; dirty || p.Writable(gone) != nil || p.Page(eh) != nil {
+	if _, dirty := p.dirty[gone]; dirty || p.Writable(gone, 1) != nil || p.Unit(eh) != nil {
 		t.Fatal("rolled-back pages still in the batch")
 	}
-	if got := p.Page(keep); got == nil || !bytes.Equal(got, payload(p.UnitSize(), 7, 0)) {
+	if got := p.Unit(keep); got == nil || !bytes.Equal(got, payload(p.UnitSize(), 7, 0)) {
 		t.Fatal("kept run disturbed by rolling back its adjacent neighbour")
 	}
 	// The rolled-back reused run is available again, in order.
@@ -626,12 +626,12 @@ func TestSavepointRollbackStateIsGone(t *testing.T) {
 	p, v := openMem(t, Options{Checksums: true})
 	sp1 := p.Save()
 	eh, _, _ := p.AllocExtent(uint64(2 * p.UnitSize()))
-	_, _ = p.AllocPage()
+	_, _ = p.AllocRun(1)
 	p.RollbackTo(sp1)
 	// The same ids come back: as node pages this time.
-	n1, b1 := p.AllocPage()
-	n2, b2 := p.AllocPage()
-	n3, b3 := p.AllocPage()
+	n1, b1 := p.AllocRun(1)
+	n2, b2 := p.AllocRun(1)
+	n3, b3 := p.AllocRun(1)
 	if n1 != eh || &b1[0] == &b2[0] || &b2[0] == &b3[0] || &b1[0] == &b3[0] {
 		t.Fatalf("re-allocation aliasing or wrong ids: %d %d %d (extent head was %d)", n1, n2, n3, eh)
 	}
@@ -639,10 +639,10 @@ func TestSavepointRollbackStateIsGone(t *testing.T) {
 	copy(b2, payload(4096, 1, 1))
 	copy(b3, payload(4096, 1, 2))
 	sp2 := p.Save()
-	_, _ = p.AllocPage()
+	_, _ = p.AllocRun(1)
 	p.RollbackTo(sp2) // must not touch n1..n3 (a stale record of the sp1 rollback would)
 	for i, id := range []node.UnitID{n1, n2, n3} {
-		if got := p.Page(id); got == nil || !bytes.Equal(got, payload(4096, 1, i)) {
+		if got := p.Unit(id); got == nil || !bytes.Equal(got, payload(4096, 1, i)) {
 			t.Fatalf("page %d lost by a later rollback", id)
 		}
 	}
@@ -650,8 +650,8 @@ func TestSavepointRollbackStateIsGone(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Next batch: two fresh single-page allocations must not alias.
-	x, xb := p.AllocPage()
-	y, yb := p.AllocPage()
+	x, xb := p.AllocRun(1)
+	y, yb := p.AllocRun(1)
 	if &xb[0] == &yb[0] {
 		t.Fatalf("pages %d and %d share a buffer (double-pooled)", x, y)
 	}
@@ -661,7 +661,7 @@ func TestSavepointRollbackStateIsGone(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, id := range []node.UnitID{n1, n2, n3} {
-		if err := rp.VerifyPage(id); err != nil {
+		if err := rp.Verify(id, 1); err != nil {
 			t.Fatalf("node page %d at a rolled-back extent's id: %v", id, err)
 		}
 	}

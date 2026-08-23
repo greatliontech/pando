@@ -947,11 +947,11 @@ func TestUnitShardBlockShare(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got := rp.Page(a)
+	got := rp.Unit(a)
 	if got == nil || got[0] != 0xA1 {
 		t.Fatalf("shard 1's unit lost: %v", got != nil)
 	}
-	got = rp.Page(b)
+	got = rp.Unit(b)
 	if got == nil || got[0] != 0xB2 {
 		t.Fatalf("shard 2's unit lost: %v", got != nil)
 	}
@@ -994,7 +994,7 @@ func TestUnitChecksumsReopen(t *testing.T) {
 	if rp.Root() != last {
 		t.Fatalf("recovered root %d, want %d", rp.Root(), last)
 	}
-	if err := rp.VerifyPage(last); err != nil {
+	if err := rp.Verify(last, 1); err != nil {
 		t.Fatalf("recovered page digest: %v", err)
 	}
 }

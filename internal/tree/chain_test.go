@@ -42,7 +42,7 @@ func branchChains(t *testing.T, tr *Tree) map[node.UnitID][]node.UnitID {
 		if depth > maxDepth {
 			t.Fatal("depth")
 		}
-		b := tr.r.Page(id)
+		b := tr.r.Run(id, tr.runUnits)
 		if b == nil {
 			t.Fatalf("page %d unreadable", id)
 		}

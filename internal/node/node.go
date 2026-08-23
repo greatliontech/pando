@@ -53,7 +53,8 @@ var le = binary.LittleEndian
 // Config carries the per-tree facts every page operation needs. It is
 // plain data: one value per open tree, shared read-only across operations.
 type Config struct {
-	PageSize    int  // power of two in [4096, 65536]
+	PageSize    int  // node frame size in bytes: UnitSize x 2^NodeSizeExp, power of two in [4096, 65536]
+	UnitSize    int  // allocation unit in bytes, power of two in [1024, 4096] dividing PageSize; 0 = PageSize (single-unit frames)
 	GroupTarget int  // restart-group size target; on-disk counts make it freely tunable
 	SuffixWidth int  // declared version-suffix width W; 0 = no suffix
 	InlineT     int  // inline threshold T; 0 = DeriveInlineT's maximum
@@ -82,10 +83,27 @@ func (c *Config) inlineT() int {
 // here.
 func (c *Config) InlineThreshold() int { return c.inlineT() }
 
+// FrameUnits is the node frame's length in allocation units:
+// PageSize / UnitSize (1 when UnitSize is 0, the single-unit default).
+func (c *Config) FrameUnits() int {
+	if c.UnitSize == 0 {
+		return 1
+	}
+	return c.PageSize / c.UnitSize
+}
+
 // Validate reports the first violated constraint on c.
 func (c *Config) Validate() error {
 	if c.PageSize < 4096 || c.PageSize > 65536 || bits.OnesCount(uint(c.PageSize)) != 1 {
 		return fmt.Errorf("node: page size %d not a power of two in [4KiB, 64KiB]", c.PageSize)
+	}
+	if c.UnitSize != 0 {
+		if c.UnitSize < 1024 || c.UnitSize > 4096 || bits.OnesCount(uint(c.UnitSize)) != 1 {
+			return fmt.Errorf("node: unit size %d not a power of two in [1KiB, 4KiB]", c.UnitSize)
+		}
+		if c.PageSize%c.UnitSize != 0 {
+			return fmt.Errorf("node: page size %d not a multiple of unit size %d", c.PageSize, c.UnitSize)
+		}
 	}
 	if c.GroupTarget < 1 || c.GroupTarget > 255 {
 		return fmt.Errorf("node: group target %d outside [1, 255]", c.GroupTarget)
@@ -128,12 +146,13 @@ const (
 	entryKeyExt  = 0x04 // key overflows: resident first T bytes + 12-byte reference
 )
 
-// ExtentRunUnits is an extent run's total page count — the head plus
-// content followers — for content bytes of payload. The one canonical
-// copy of the run geometry: reachability accounting, scrub
-// cross-checks, and relocation budgets all divide by it.
-func ExtentRunUnits(pageSize int, content uint64) int {
-	return 1 + int((content+uint64(pageSize)-1)/uint64(pageSize))
+// ExtentRunUnits is an extent run's total unit count — the head plus
+// content followers — for content bytes of payload at the given
+// allocation unit (extent runs are unit-granular for every tree). The
+// one canonical copy of the run geometry: reachability accounting,
+// scrub cross-checks, and relocation budgets all divide by it.
+func ExtentRunUnits(unitSize int, content uint64) int {
+	return 1 + int((content+uint64(unitSize)-1)/uint64(unitSize))
 }
 
 // ExtentRef names a value extent: 16 bytes on the wire, ExtPage u64 and

@@ -148,11 +148,11 @@ func (ld *loader) nextPage() (node.UnitID, []byte, error) {
 	if ld.runBuf == nil || ld.runUsed == loadRun {
 		ld.retireTail()
 		ps := ld.t.cfg.PageSize
-		id, buf, ok := ld.t.w.AllocWindowRun(loadRun)
+		id, buf, ok := ld.t.w.AllocWindowFrames(loadRun, ld.t.runUnits)
 		if !ok {
-			id, buf = ld.t.w.AllocRun(loadRun)
+			id, buf = ld.t.w.AllocFrames(loadRun, ld.t.runUnits)
 		}
-		ld.t.countUnits(loadRun, kindBulk)
+		ld.t.countUnits(loadRun*ld.t.runUnits, kindBulk)
 		if len(buf) != loadRun*ps {
 			return 0, nil, fmt.Errorf("%w: run buffer %d bytes for %d pages", ErrCorrupt, len(buf), loadRun)
 		}
@@ -161,7 +161,7 @@ func (ld *loader) nextPage() (node.UnitID, []byte, error) {
 	ps := ld.t.cfg.PageSize
 	i := ld.runUsed
 	ld.runUsed++
-	return ld.runFirst + node.UnitID(i), ld.runBuf[i*ps : (i+1)*ps], nil
+	return ld.runFirst + node.UnitID(i*ld.t.runUnits), ld.runBuf[i*ps : (i+1)*ps], nil
 }
 
 // retireTail hands the current run's unused pages to reclamation:
@@ -171,7 +171,7 @@ func (ld *loader) retireTail() {
 		return
 	}
 	for i := ld.runUsed; i < loadRun; i++ {
-		ld.t.w.Retire(ld.runFirst + node.UnitID(i))
+		ld.t.retireNode(ld.runFirst + node.UnitID(i*ld.t.runUnits))
 	}
 	ld.runBuf, ld.runUsed = nil, 0
 }

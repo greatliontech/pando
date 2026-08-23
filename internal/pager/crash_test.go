@@ -539,7 +539,7 @@ func checkState(t *testing.T, p *Pager, genRoots map[node.UnitID]int) int {
 		t.Fatalf("recovered root %d matches no committed generation", root)
 	}
 	for idx := 0; idx < 2; idx++ {
-		got := p.Page(root + node.UnitID(idx))
+		got := p.Unit(root + node.UnitID(idx))
 		if got == nil {
 			t.Fatalf("gen %d page %d unreadable after recovery", gen, idx)
 		}
@@ -555,7 +555,7 @@ func checkState(t *testing.T, p *Pager, genRoots map[node.UnitID]int) int {
 			continue
 		}
 		for idx := 0; idx < 2; idx++ {
-			got := p.Page(r + node.UnitID(idx))
+			got := p.Unit(r + node.UnitID(idx))
 			if got == nil || !bytes.Equal(got, payload(p.UnitSize(), g, idx)) {
 				t.Fatalf("older durable gen %d page %d lost or altered (recovered gen %d)", g, idx, gen)
 			}
@@ -695,14 +695,14 @@ func TestAbortRollsBack(t *testing.T) {
 	hw := p.highWater
 	id, buf := p.AllocRun(3)
 	copy(buf, []byte("doomed"))
-	if p.Page(id) == nil {
+	if p.Unit(id) == nil {
 		t.Fatal("writer must read its own uncommitted page")
 	}
 	p.Abort()
 	if p.highWater != hw {
 		t.Fatalf("high water %d after abort, want %d", p.highWater, hw)
 	}
-	if p.Page(id) != nil {
+	if p.Unit(id) != nil {
 		t.Fatal("aborted page still readable")
 	}
 	if p.Root() != root {
@@ -718,23 +718,23 @@ func TestPageBounds(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if p.Page(0) != nil || p.Page(1) != nil {
+	if p.Unit(0) != nil || p.Unit(1) != nil {
 		t.Fatal("meta head readable as a node page")
 	}
-	if p.Page(2) != nil {
+	if p.Unit(2) != nil {
 		t.Fatal("unallocated page readable")
 	}
 	root, err := commitGen(t, p, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if p.Page(root) == nil {
+	if p.Unit(root) == nil {
 		t.Fatal("committed page unreadable")
 	}
-	if p.Page(p.highWater) != nil {
+	if p.Unit(p.highWater) != nil {
 		t.Fatal("frontier page readable")
 	}
-	if p.Page(1<<30) != nil {
+	if p.Unit(1<<30) != nil {
 		t.Fatal("wild id readable")
 	}
 }
@@ -759,7 +759,7 @@ func TestPageDigests(t *testing.T) {
 	if !rp.Checksums() {
 		t.Fatal("checksums flag not adopted at reopen")
 	}
-	if err := rp.VerifyPage(root); err != nil {
+	if err := rp.Verify(root, 1); err != nil {
 		t.Fatalf("intact page failed verification: %v", err)
 	}
 	// Flip one payload byte in the durable image: verification fails.
@@ -770,12 +770,12 @@ func TestPageDigests(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := rp2.VerifyPage(root); !errors.Is(err, ErrPageDigest) {
+	if err := rp2.Verify(root, 1); !errors.Is(err, ErrPageDigest) {
 		t.Fatalf("corrupt page verification: got %v, want ErrPageDigest", err)
 	}
 	// Open-batch pages verify as no-ops (digest written at commit).
-	id, _ := rp2.AllocPage()
-	if err := rp2.VerifyPage(id); err != nil {
+	id, _ := rp2.AllocRun(1)
+	if err := rp2.Verify(id, 1); err != nil {
 		t.Fatalf("open-batch page: %v", err)
 	}
 }
@@ -892,7 +892,7 @@ func TestShadowCoW(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	nid, buf, err := p.Shadow(root)
+	nid, buf, err := p.Shadow(root, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -900,38 +900,38 @@ func TestShadowCoW(t *testing.T) {
 		t.Fatal("shadow does not start as a byte copy")
 	}
 	copy(buf, "mutated-shadow")
-	if !bytes.Equal(p.Page(root), payload(4096, 1, 0)) {
+	if !bytes.Equal(p.Unit(root), payload(4096, 1, 0)) {
 		t.Fatal("mutating the shadow disturbed the source")
 	}
 	if err := p.Commit(nid); err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Equal(p.Page(root), payload(4096, 1, 0)) {
+	if !bytes.Equal(p.Unit(root), payload(4096, 1, 0)) {
 		t.Fatal("source page altered after the shadow committed")
 	}
-	if string(p.Page(nid)[:14]) != "mutated-shadow" {
+	if string(p.Unit(nid)[:14]) != "mutated-shadow" {
 		t.Fatal("shadowed content lost")
 	}
-	if _, _, err := p.Shadow(1 << 30); err == nil {
+	if _, _, err := p.Shadow(1<<30, 1); err == nil {
 		t.Fatal("shadow of an unreadable page must error")
 	}
 	// Shadow then Abort: the committed source survives, the shadow dies;
 	// a batch-local source and its shadow die together.
-	sid, _, err := p.Shadow(nid)
+	sid, _, err := p.Shadow(nid, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	bid, bbuf := p.AllocPage()
+	bid, bbuf := p.AllocRun(1)
 	bbuf[0] = 0x42
-	bsid, _, err := p.Shadow(bid)
+	bsid, _, err := p.Shadow(bid, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
 	p.Abort()
-	if p.Page(sid) != nil || p.Page(bid) != nil || p.Page(bsid) != nil {
+	if p.Unit(sid) != nil || p.Unit(bid) != nil || p.Unit(bsid) != nil {
 		t.Fatal("aborted shadow or batch-local pages still readable")
 	}
-	if string(p.Page(nid)[:14]) != "mutated-shadow" {
+	if string(p.Unit(nid)[:14]) != "mutated-shadow" {
 		t.Fatal("committed source disturbed by aborted shadows")
 	}
 }
@@ -980,7 +980,7 @@ func BenchmarkPageRead(b *testing.B) {
 	}
 	var sink byte
 	for i := 0; b.Loop(); i++ {
-		pg := p.Page(id + node.UnitID(i%64))
+		pg := p.Unit(id + node.UnitID(i%64))
 		sink += pg[0]
 	}
 	_ = sink
@@ -1013,7 +1013,7 @@ func BenchmarkShadow(b *testing.B) {
 			}
 			b.StartTimer()
 		}
-		if _, _, err := p.Shadow(id); err != nil {
+		if _, _, err := p.Shadow(id, 1); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -1152,7 +1152,7 @@ func TestReleaseCrashSchedule(t *testing.T) {
 				t.Fatalf("crashAt=%d tear=%d: crash quarantined %d segments", crashAt, tear, q)
 			}
 			if root := rp.Root(); root != 0 {
-				b := rp.Page(root)
+				b := rp.Unit(root)
 				if b == nil {
 					t.Fatalf("crashAt=%d tear=%d: recovered root %d unreadable", crashAt, tear, root)
 				}

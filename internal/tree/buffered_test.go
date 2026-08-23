@@ -24,7 +24,7 @@ func bufferedMsgTotal(t *testing.T, tr *Tree) int {
 		if depth > maxDepth {
 			t.Fatal("depth")
 		}
-		b := tr.r.Page(id)
+		b := tr.r.Run(id, tr.runUnits)
 		if b == nil {
 			t.Fatalf("unreadable page %d", id)
 		}
@@ -33,7 +33,7 @@ func bufferedMsgTotal(t *testing.T, tr *Tree) int {
 		}
 		total += tr.bb.BufferCount(&tr.cfg, b)
 		if sid, has := tr.bb.Sidecar(&tr.cfg, b); has {
-			side := tr.r.Page(sid)
+			side := tr.r.Run(sid, tr.runUnits)
 			if side == nil {
 				t.Fatalf("unreadable sidecar %d", sid)
 			}
@@ -59,7 +59,7 @@ func treeDepth(t *testing.T, tr *Tree) int {
 	d, id := 0, tr.root
 	for {
 		d++
-		b := tr.r.Page(id)
+		b := tr.r.Run(id, tr.runUnits)
 		if b == nil {
 			t.Fatalf("unreadable page %d", id)
 		}

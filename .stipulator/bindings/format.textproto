@@ -135,3 +135,48 @@ bindings {
   role: BINDING_ROLE_IMPLEMENTS
   shape_hash: "f2f587ff1584d1e824c4fe1bc6b383819f825e2402dc0b0b7abb25065d70bd55"
 }
+
+bindings {
+  requirement_id: "REQ-format-node-geometry"
+  content_hash: "a35603c19916060e7262a2df8263a4e4f5f73870ffd858c7a3fa893bf57ae7b2"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/tree.TestGeometryEquivalence"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "a9c04262059de6680441dcc21e57bb4d80b66520ecfb0851b6f2302a2ee6e0bc"
+}
+
+bindings {
+  requirement_id: "REQ-format-node-geometry"
+  content_hash: "a35603c19916060e7262a2df8263a4e4f5f73870ffd858c7a3fa893bf57ae7b2"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/tree.TestGeometryBulkLoad"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "43f44a547b9ee828b3b52666ae05d30e6b0dffe52d014a7f6a64d4559fba9201"
+}
+
+bindings {
+  requirement_id: "REQ-format-node-geometry"
+  content_hash: "a35603c19916060e7262a2df8263a4e4f5f73870ffd858c7a3fa893bf57ae7b2"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/pager.TestFrameDigestCoversWholeRun"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "b9d3a867718314464e34aaf8b61e2edd2f0188a9739d241d0b0f3bc214cf4286"
+}
+
+bindings {
+  requirement_id: "REQ-format-node-geometry"
+  content_hash: "a35603c19916060e7262a2df8263a4e4f5f73870ffd858c7a3fa893bf57ae7b2"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/pager.TestFrameDigestDetectsInteriorCorruption"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "50cecfe5b01ee078e5e34e1cb1bc676ecc99819fd9fee77516cc45a764f96067"
+}
+
+bindings {
+  requirement_id: "REQ-format-node-geometry"
+  content_hash: "a35603c19916060e7262a2df8263a4e4f5f73870ffd858c7a3fa893bf57ae7b2"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/node.TestConfigValidateUnitSize"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "ff6a4383e84089069fb2d88d93cea910cb5b2447c51b9222cbc1d8a287630f36"
+}

@@ -22,20 +22,21 @@ type level struct {
 // fresh page — and retired when a shadow happens: the new state no
 // longer references it.
 func (t *Tree) writableNode(id node.UnitID) (node.UnitID, []byte, error) {
-	if b := t.w.Writable(id); b != nil {
+	if b := t.w.Writable(id, t.runUnits); b != nil {
 		return id, b, nil
 	}
 	if _, err := t.page(id); err != nil {
 		return 0, nil, err
 	}
-	nid, buf, err := t.w.Shadow(id)
+	nid, buf, err := t.w.Shadow(id, t.runUnits)
 	if err != nil {
 		return 0, nil, fmt.Errorf("%w: %v", ErrCorrupt, err)
 	}
 	// The one counting site that handles every node kind: classify
-	// from the shadowed copy's own type byte.
-	t.countUnits(1, kindOfType(node.TypeOf(buf)))
-	t.w.Retire(id)
+	// from the shadowed copy's own type byte. A shadowed node charges
+	// its whole run.
+	t.countUnits(t.runUnits, kindOfType(node.TypeOf(buf)))
+	t.retireNode(id)
 	return nid, buf, nil
 }
 
@@ -109,7 +110,7 @@ func (t *Tree) appendFast(key, val []byte) (bool, error) {
 	if !t.wcValid || t.root != t.wcRoot || bytes.Compare(key, t.wcLastKey) <= 0 {
 		return false, nil
 	}
-	leafBuf := t.w.Writable(t.wcLeafID)
+	leafBuf := t.w.Writable(t.wcLeafID, t.runUnits)
 	if leafBuf == nil {
 		t.wcValid = false
 		return false, nil
@@ -195,8 +196,7 @@ func (t *Tree) putPlain(key, val []byte) error {
 		return err
 	}
 	if t.root == 0 {
-		id, buf := t.w.AllocRun(1)
-		t.countUnits(1, kindLeaf)
+		id, buf := t.allocNode(kindLeaf)
 		if t.leaf.Build(&t.cfg, buf, []node.Entry{e}) != 1 {
 			return fmt.Errorf("%w: single entry does not fit an empty leaf", ErrCorrupt)
 		}
@@ -354,8 +354,7 @@ func (t *Tree) splitLeaf(page []byte, e node.Entry, rightEdge bool) (up *node.Se
 		// the cost is one legal half-full sibling.
 		kmax = t.leaf.Build(&bcfg, stage, ents)
 	}
-	rid, rbuf := t.w.AllocRun(1)
-	t.countUnits(1, kindLeaf)
+	rid, rbuf := t.allocNode(kindLeaf)
 	if t.leaf.Build(&bcfg, page, ents[:k]) != k {
 		return nil, false, fmt.Errorf("%w: feasible left pivot failed to build", ErrCorrupt)
 	}
@@ -541,8 +540,7 @@ func (t *Tree) pushSep(path []level, li int, s node.Sep) (deep bool, err error) 
 			ErrCorrupt, t.bb.BufferCount(&t.cfg, path[li].buf))
 	}
 	if li < 0 {
-		id, buf := t.w.AllocRun(1)
-		t.countUnits(1, kindBranch)
+		id, buf := t.allocNode(kindBranch)
 		if t.branch.Build(&t.cfg, buf, []node.Sep{s}, t.root) != 1 {
 			return true, fmt.Errorf("%w: single separator does not fit an empty branch", ErrCorrupt)
 		}
@@ -627,8 +625,7 @@ func (t *Tree) splitBranch(page []byte, s node.Sep) (node.Sep, error) {
 			ErrCorrupt, n, mmin, mmax)
 	}
 	m := t.balancedSepPivot(seps, mmin, mmax)
-	rid, rbuf := t.w.AllocRun(1)
-	t.countUnits(1, kindBranch)
+	rid, rbuf := t.allocNode(kindBranch)
 	if t.branch.Build(cfg, rbuf, seps[m+1:], seps[m].Ptr) != n-m-1 {
 		return node.Sep{}, fmt.Errorf("%w: feasible right pivot failed to build", ErrCorrupt)
 	}
@@ -769,7 +766,7 @@ func (t *Tree) contains(key []byte) (bool, error) {
 // extents freed here are retired.
 func (t *Tree) removeEmpty(path []level, emptyID node.UnitID) error {
 	t.structGen++
-	t.w.Retire(emptyID)
+	t.retireNode(emptyID)
 	li := len(path) - 1
 	if li < 0 {
 		t.root = 0
@@ -833,7 +830,7 @@ func (t *Tree) removeEmpty(path []level, emptyID node.UnitID) error {
 		// its leaves shallower than their cousins, violating the
 		// uniform-depth invariant; the pass-through page is legal and
 		// costs one hop until a wider retirement removes it.
-		t.w.Retire(lv.id)
+		t.retireNode(lv.id)
 		t.root = t.branch.Ptr0(&t.cfg, lv.buf)
 	}
 	return nil

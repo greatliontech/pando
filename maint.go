@@ -228,6 +228,7 @@ func (db *DB) geometryConfig(rec tree.RegRecord) (node.Config, error) {
 func (db *DB) nodeConfig(rec tree.RegRecord) node.Config {
 	return node.Config{
 		PageSize:     db.p.UnitSize() << rec.NodeSizeExp,
+		UnitSize:     db.p.UnitSize(),
 		GroupTarget:  int(rec.GroupTarget),
 		SuffixWidth:  int(rec.SuffixWidth),
 		Checksums:    db.p.Checksums(),

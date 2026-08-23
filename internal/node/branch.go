@@ -20,7 +20,8 @@ import "bytes"
 // resets the pair to the empty interval; a consumer must not consult
 // branch bounds the tree has not yet maintained.
 
-// UnitID names a page. The zero value is never a valid page.
+// UnitID names one allocation unit; a node frame's id is its first
+// unit's. The zero value is never a valid id.
 type UnitID uint64
 
 // Sep is one separator and the child covering keys >= it (up to the next
