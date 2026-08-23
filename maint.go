@@ -138,14 +138,21 @@ func (db *DB) markState(m file.Meta, mark *markSet) error {
 	if err := reg.Reach(mark.page, mark.run); err != nil {
 		return err
 	}
-	return db.eachTree(&reg, db.p, func(name string, rec tree.RegRecord, t *tree.Tree) error {
+	// nil onUnserved: reachability marking must never skip a tree —
+	// a skipped tree's pages would read as unreachable and free.
+	return db.eachTree(&reg, db.p, nil, func(name string, rec tree.RegRecord, t *tree.Tree) error {
 		return t.Reach(mark.page, mark.run)
 	})
 }
 
 // eachTree decodes every registry entry of reg and hands a reader
-// tree per entry to f.
-func (db *DB) eachTree(reg *tree.Tree, r tree.PageReader, f func(name string, rec tree.RegRecord, t *tree.Tree) error) error {
+// tree per entry to f. A record that cannot become a servable tree
+// (decode, geometry, or layout failure) aborts the walk unless
+// onUnserved is non-nil, in which case it decides: return nil to
+// skip the tree and continue, or an error to abort. Callers whose
+// pass acts on reachability MUST abort (a skipped tree's pages look
+// unreachable); observation-only passes may record and continue.
+func (db *DB) eachTree(reg *tree.Tree, r tree.PageReader, onUnserved func(name string, err error) error, f func(name string, rec tree.RegRecord, t *tree.Tree) error) error {
 	c := reg.Cursor()
 	var recs []struct {
 		name string
@@ -169,23 +176,58 @@ func (db *DB) eachTree(reg *tree.Tree, r tree.PageReader, f func(name string, re
 		return err
 	}
 	for _, e := range recs {
-		l, b, err := layoutsOf(e.rec)
-		if err != nil {
+		cfg, err := db.geometryConfig(e.rec)
+		if err == nil {
+			var l tree.Leaf
+			var b tree.Branch
+			if l, b, err = layoutsOf(e.rec); err == nil {
+				var t tree.Tree
+				t.ResetReader(cfg, l, b, e.rec.Root, r)
+				if err := f(e.name, e.rec, &t); err != nil {
+					return err
+				}
+				continue
+			}
+		}
+		if onUnserved == nil {
 			return err
 		}
-		var t tree.Tree
-		t.ResetReader(db.maintNodeConfig(e.rec), l, b, e.rec.Root, r)
-		if err := f(e.name, e.rec, &t); err != nil {
+		if err := onUnserved(e.name, err); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// maintNodeConfig is nodeConfig without a transaction.
-func (db *DB) maintNodeConfig(rec tree.RegRecord) node.Config {
+// geometryConfig derives a tree's node configuration from its
+// registry record — the ONE site where the record's geometry becomes
+// a node size (REQ-format-node-geometry: node = unit x 2^NodeSizeExp)
+// and the reader's unit-relative rejection point: an exponent whose
+// node size leaves the 64 KiB offset domain for THIS database's unit
+// refuses as corrupt, and — until node-run serving exists end to
+// end — any multi-unit geometry refuses as unsupported rather than
+// being read mis-framed as single-unit nodes.
+func (db *DB) geometryConfig(rec tree.RegRecord) (node.Config, error) {
+	if rec.NodeSizeExp > tree.MaxNodeSizeExp {
+		// Precondition, not reachable through the wire (encode panics
+		// and decode refuses beyond the cap): keeps the shift below
+		// wrap-free for any in-memory record.
+		return node.Config{}, fmt.Errorf("%w: node-size exponent %d beyond the structural cap", tree.ErrCorrupt, rec.NodeSizeExp)
+	}
+	if size := db.p.UnitSize() << rec.NodeSizeExp; size > 65536 {
+		return node.Config{}, fmt.Errorf("%w: node size unit x 2^%d = %d exceeds the 64 KiB offset domain", tree.ErrCorrupt, rec.NodeSizeExp, size)
+	}
+	if rec.NodeSizeExp != 0 {
+		return node.Config{}, fmt.Errorf("%w: tree declares node size unit x 2^%d; this build serves single-unit nodes", ErrUnsupportedGeometry, rec.NodeSizeExp)
+	}
+	return db.nodeConfig(rec), nil
+}
+
+// nodeConfig is geometryConfig's unchecked core; every caller goes
+// through the checked form.
+func (db *DB) nodeConfig(rec tree.RegRecord) node.Config {
 	return node.Config{
-		PageSize:     db.p.UnitSize(),
+		PageSize:     db.p.UnitSize() << rec.NodeSizeExp,
 		GroupTarget:  int(rec.GroupTarget),
 		SuffixWidth:  int(rec.SuffixWidth),
 		Checksums:    db.p.Checksums(),
@@ -250,7 +292,12 @@ func (db *DB) Scrub() (ScrubReport, error) {
 			}
 		}
 		scrubTree(&reg)
-		return db.eachTree(&reg, tx.r, func(name string, rec tree.RegRecord, t *tree.Tree) error {
+		// Scrub observes: an unservable record is one recorded fault
+		// and the pass continues over the remaining trees.
+		return db.eachTree(&reg, tx.r, func(name string, err error) error {
+			rep.Faults = append(rep.Faults, ScrubFault{Err: fmt.Errorf("tree %q: %w", name, err)})
+			return nil
+		}, func(name string, rec tree.RegRecord, t *tree.Tree) error {
 			scrubTree(t)
 			return nil
 		})

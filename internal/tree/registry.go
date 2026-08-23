@@ -24,8 +24,16 @@ import (
 //	[12]    BranchType u8   branch layout's page type byte
 //	[13]    Policy u8       flush-policy bits
 //	[14]    SpillDepth u8   sidecar chain bound (0 = no sidecar)
-//	[15]    reserved        zero
+//	[15]    NodeSizeExp u8  node-size exponent (node = unit x 2^exp)
 const regRecordSize = 16
+
+// MaxNodeSizeExp is the structural exponent cap: node size is bounded
+// by the u16 in-node offset domain (64 KiB), and the smallest unit is
+// 1 KiB, so no exponent above 6 is valid for ANY database
+// (REQ-format-node-geometry). The unit-relative cap — unit x 2^exp
+// within 64 KiB for the opened database's unit — is enforced where
+// the unit is known, at the engine's geometry derivation.
+const MaxNodeSizeExp = 6
 
 // RegRecord is one registry entry: a tree's root and configuration.
 type RegRecord struct {
@@ -36,6 +44,7 @@ type RegRecord struct {
 	BranchType  byte
 	Policy      byte  // flush-policy bits (PolicyFence, PolicyDrainFullest)
 	SpillDepth  uint8 // sidecar chain bound: 0 = no sidecar
+	NodeSizeExp uint8 // node-size exponent: node = unit x 2^exp (REQ-format-node-geometry)
 }
 
 // Flush-policy bits of a registry record's Policy byte. Zero means the
@@ -49,8 +58,15 @@ const (
 	// maintain), and readers reject the bit as unknown.
 )
 
-// EncodeRegRecord renders r into its 16-byte wire form.
+// EncodeRegRecord renders r into its 16-byte wire form. An exponent
+// beyond the structural cap is a caller bug and panics: the engine
+// validates geometry before any record reaches the wire, and a
+// silently written record the decoder must refuse would strand the
+// tree.
 func EncodeRegRecord(r RegRecord) []byte {
+	if r.NodeSizeExp > MaxNodeSizeExp {
+		panic(fmt.Sprintf("tree: registry record with node-size exponent %d beyond the structural cap %d", r.NodeSizeExp, MaxNodeSizeExp))
+	}
 	b := make([]byte, regRecordSize)
 	le.PutUint64(b[0:], uint64(r.Root))
 	le.PutUint16(b[8:], r.SuffixWidth)
@@ -59,6 +75,7 @@ func EncodeRegRecord(r RegRecord) []byte {
 	b[12] = r.BranchType
 	b[13] = r.Policy
 	b[14] = r.SpillDepth
+	b[15] = r.NodeSizeExp
 	return b
 }
 
@@ -67,8 +84,11 @@ func DecodeRegRecord(b []byte) (RegRecord, error) {
 	if len(b) != regRecordSize {
 		return RegRecord{}, fmt.Errorf("%w: registry record of %d bytes, want %d", ErrCorrupt, len(b), regRecordSize)
 	}
-	if b[13]&^policyKnown != 0 || b[15] != 0 {
-		return RegRecord{}, fmt.Errorf("%w: registry record carries unknown policy/reserved bits %x", ErrCorrupt, b[13:16])
+	if b[13]&^policyKnown != 0 {
+		return RegRecord{}, fmt.Errorf("%w: registry record carries unknown policy bits %x", ErrCorrupt, b[13])
+	}
+	if b[15] > MaxNodeSizeExp {
+		return RegRecord{}, fmt.Errorf("%w: registry record carries node-size exponent %d beyond the 64 KiB domain", ErrCorrupt, b[15])
 	}
 	if b[14] != 0 && b[12] != node.PageBranchSegBuffer {
 		return RegRecord{}, fmt.Errorf("%w: registry record carries spill depth %d on non-buffered branch type %#x", ErrCorrupt, b[14], b[12])
@@ -86,6 +106,7 @@ func DecodeRegRecord(b []byte) (RegRecord, error) {
 		BranchType:  b[12],
 		Policy:      b[13],
 		SpillDepth:  b[14],
+		NodeSizeExp: b[15],
 	}, nil
 }
 

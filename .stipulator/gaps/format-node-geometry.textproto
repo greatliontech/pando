@@ -2,5 +2,6 @@
 # proto-message: stipulator.v1.Gap
 
 requirement_id: "REQ-format-node-geometry"
-reason: "design-stage: unit-denominated allocation and per-tree node geometry specced ahead of code; binds when the first enforcing witness lands"
-lands { covered: "REQ-format-node-geometry" }
+reason: "The wire clause (byte-15 exponent, structural and unit-relative caps, exponent-0 back-compat) is implemented and bound; the SERVING clause — every node-page requirement applying over the node's whole unit run, walks and maintenance at node-run granularity — is unbuilt, and multi-unit records refuse behind the staged ErrUnsupportedGeometry guard until it lands."
+lands { manual { condition: "node-run serving lands end to end and the staged geometry refusal is lifted" } }
+excuses: GAP_EXCUSE_STALE

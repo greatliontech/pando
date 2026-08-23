@@ -2509,7 +2509,7 @@ func TestFlushPolicyPublic(t *testing.T) {
 		if tr.rec.Policy != wantPol || tr.rec.SpillDepth != 1 {
 			return fmt.Errorf("reopened record policy %#x depth %d, want %#x depth 1", tr.rec.Policy, tr.rec.SpillDepth, wantPol)
 		}
-		nc := tx.nodeConfig(tr.rec)
+		nc := tx.db.nodeConfig(tr.rec)
 		if !nc.BufferFence || nc.SpillDepth != 1 || !nc.DrainFullest {
 			return fmt.Errorf("nodeConfig dropped policy knobs: %+v", nc)
 		}
@@ -2907,5 +2907,95 @@ func TestLoadGuards(t *testing.T) {
 		return err
 	}); err != nil {
 		t.Fatalf("the in-scope creation did not commit: %v", err)
+	}
+}
+
+// TestUnservedGeometryRefusals pins the staged geometry refusal END
+// TO END: a wire-valid record declaring multi-unit nodes refuses at
+// resolve with the unsupported-geometry sentinel (the database is
+// not damaged), scrub records it as one fault and continues, the
+// reachability-acting sweep aborts rather than treating the tree's
+// pages as unreachable, and the unit-relative overflow refuses as
+// corrupt at the same derivation point.
+func TestUnservedGeometryRefusals(t *testing.T) {
+	db, _ := openTemp(t, Options{})
+	if err := db.Update(func(tx *Tx) error {
+		tr, err := tx.CreateTree("ok", TreeConfig{})
+		if err != nil {
+			return err
+		}
+		return tr.Put([]byte("k"), []byte("v"))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rec := tree.RegRecord{GroupTarget: 16, LeafType: node.PageLeafInterleaved,
+		BranchType: node.PageBranchPlain, NodeSizeExp: 1}
+	if err := db.Update(func(tx *Tx) error {
+		return tx.reg.Put([]byte("geo"), tree.EncodeRegRecord(rec))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.View(func(tx *Tx) error { _, e := tx.Tree("geo"); return e }); !errors.Is(err, ErrUnsupportedGeometry) {
+		t.Fatalf("resolve of a multi-unit record = %v, want ErrUnsupportedGeometry", err)
+	}
+	rep, err := db.Scrub()
+	if err != nil {
+		t.Fatalf("scrub aborted on an unservable tree: %v", err)
+	}
+	found := false
+	for _, f := range rep.Faults {
+		if f.Err != nil && errors.Is(f.Err, ErrUnsupportedGeometry) {
+			found = true
+		}
+	}
+	if !found || rep.Units == 0 {
+		t.Fatalf("scrub did not record the unservable tree as a fault and continue: faults=%d units=%d", len(rep.Faults), rep.Units)
+	}
+	if _, err := db.SweepLeaked(); err == nil {
+		t.Fatal("the reachability-acting sweep proceeded past an unservable tree")
+	}
+	// The unit-relative overflow: exponent 5 at unit 4096 leaves the
+	// 64 KiB domain — corrupt for THIS database, not merely
+	// unsupported.
+	if _, err := db.geometryConfig(tree.RegRecord{GroupTarget: 16, NodeSizeExp: 5}); !errors.Is(err, tree.ErrCorrupt) {
+		t.Fatalf("domain overflow = %v, want ErrCorrupt", err)
+	}
+	// Exactly 64 KiB is domain-VALID ("at most 64 KiB"): exponent 4
+	// at unit 4096 refuses as unsupported (the staged guard), never
+	// as corrupt.
+	if _, err := db.geometryConfig(tree.RegRecord{GroupTarget: 16, NodeSizeExp: 4}); !errors.Is(err, ErrUnsupportedGeometry) {
+		t.Fatalf("exactly-64KiB geometry = %v, want ErrUnsupportedGeometry", err)
+	}
+	// A servable record whose STRUCTURE cannot be walked must also
+	// abort the reachability-acting sweep: a swallowed walk error
+	// would read a partially-walked tree's pages as unreachable.
+	db2, _ := openTemp(t, Options{})
+	if err := db2.Update(func(tx *Tx) error {
+		if _, err := tx.CreateTree("ok", TreeConfig{}); err != nil {
+			return err
+		}
+		broken := tree.RegRecord{GroupTarget: 16, LeafType: node.PageLeafInterleaved,
+			BranchType: node.PageBranchPlain, Root: 1 << 40}
+		return tx.reg.Put([]byte("broken"), tree.EncodeRegRecord(broken))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db2.SweepLeaked(); err == nil {
+		t.Fatal("the sweep proceeded past a tree whose walk failed")
+	}
+}
+
+// TestNodeConfigGeometryDerivation pins the ONE site where a registry
+// record's exponent becomes a node size: PageSize = UnitSize x 2^exp
+// (REQ-format-node-geometry), asserted ahead of node-run serving so
+// the rule cannot drift while the guard still refuses such records.
+func TestNodeConfigGeometryDerivation(t *testing.T) {
+	db, _ := openTemp(t, Options{})
+	unit := db.p.UnitSize()
+	for _, exp := range []uint8{0, 1, 3} {
+		cfg := db.nodeConfig(tree.RegRecord{GroupTarget: 16, NodeSizeExp: exp})
+		if cfg.PageSize != unit<<exp {
+			t.Fatalf("exponent %d derives node size %d, want %d", exp, cfg.PageSize, unit<<exp)
+		}
 	}
 }

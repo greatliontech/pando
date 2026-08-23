@@ -90,3 +90,48 @@ bindings {
   role: BINDING_ROLE_TESTS
   shape_hash: "11e43701903ce89ae11590b00d43afe185fa46426faae5cbd56e6732d6b576b2"
 }
+
+bindings {
+  requirement_id: "REQ-format-node-geometry"
+  content_hash: "a35603c19916060e7262a2df8263a4e4f5f73870ffd858c7a3fa893bf57ae7b2"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/tree.TestRegRecordExponentDomain"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "64c7493d0e2542b356e39e7fb9520f97ba0ff1513ecbc221ea04c68b145dd404"
+}
+
+bindings {
+  requirement_id: "REQ-format-node-geometry"
+  content_hash: "a35603c19916060e7262a2df8263a4e4f5f73870ffd858c7a3fa893bf57ae7b2"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/tree.TestEncodeRegRecordRefusesOversizedExponent"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "acd1807f6b2ecceddf7ce5ce61752a7769895f6c7b378902590e85484d0795c8"
+}
+
+bindings {
+  requirement_id: "REQ-format-node-geometry"
+  content_hash: "a35603c19916060e7262a2df8263a4e4f5f73870ffd858c7a3fa893bf57ae7b2"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestNodeConfigGeometryDerivation"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "e4577994cbd0df6dddb6601de16dcf6db124e3f7b4a64596d50df2e4f11a1ec5"
+}
+
+bindings {
+  requirement_id: "REQ-format-node-geometry"
+  content_hash: "a35603c19916060e7262a2df8263a4e4f5f73870ffd858c7a3fa893bf57ae7b2"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestUnservedGeometryRefusals"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "dd1aa8ce8bc52d1001743bc428711e46c4ed2e5606f62ebc0eb7795218ef81f2"
+}
+
+bindings {
+  requirement_id: "REQ-format-node-geometry"
+  content_hash: "a35603c19916060e7262a2df8263a4e4f5f73870ffd858c7a3fa893bf57ae7b2"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.DB.geometryConfig"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "f2f587ff1584d1e824c4fe1bc6b383819f825e2402dc0b0b7abb25065d70bd55"
+}

@@ -11,6 +11,11 @@ import (
 // ErrTreeNotFound reports an open of a tree the registry does not hold.
 var ErrTreeNotFound = errors.New("pando: tree not found")
 
+// ErrUnsupportedGeometry names a registry record that is valid on the
+// wire but declares a node geometry this engine build cannot serve —
+// the database is not damaged; the build is behind the file.
+var ErrUnsupportedGeometry = errors.New("pando: node geometry not supported by this engine build")
+
 // ErrTreeExists reports a create of a name the registry already holds.
 var ErrTreeExists = errors.New("pando: tree already exists")
 
@@ -318,18 +323,6 @@ func layoutsOf(rec tree.RegRecord) (tree.Leaf, tree.Branch, error) {
 	return l, b, nil
 }
 
-func (tx *Tx) nodeConfig(rec tree.RegRecord) node.Config {
-	return node.Config{
-		PageSize:     tx.db.p.UnitSize(),
-		GroupTarget:  int(rec.GroupTarget),
-		SuffixWidth:  int(rec.SuffixWidth),
-		Checksums:    tx.db.p.Checksums(),
-		BufferFence:  rec.Policy&tree.PolicyFence != 0,
-		SpillDepth:   int(rec.SpillDepth),
-		DrainFullest: rec.Policy&tree.PolicyDrainFullest != 0,
-	}
-}
-
 // policyByte renders the flush-policy knobs into the registry record's
 // policy bits, refusing them on non-buffered branch layouts.
 func policyByte(cfg TreeConfig) (byte, error) {
@@ -370,11 +363,15 @@ func (tx *Tx) resolve(name string) (catEntry, error) {
 	if err != nil {
 		return catEntry{}, err
 	}
+	cfg, err := tx.db.geometryConfig(rec)
+	if err != nil {
+		return catEntry{}, err
+	}
 	l, b, err := layoutsOf(rec)
 	if err != nil {
 		return catEntry{}, err
 	}
-	ent := catEntry{rec: rec, cfg: tx.nodeConfig(rec), leaf: l, branch: b}
+	ent := catEntry{rec: rec, cfg: cfg, leaf: l, branch: b}
 	tx.db.publishCatEntry(tx.seq, name, ent)
 	return ent, nil
 }
@@ -446,7 +443,10 @@ func (tx *Tx) CreateTree(name string, cfg TreeConfig) (*Tree, error) {
 		Policy:      pol,
 		SpillDepth:  cfg.SidecarDepth,
 	}
-	nc := tx.nodeConfig(rec)
+	nc, err := tx.db.geometryConfig(rec)
+	if err != nil {
+		return nil, err
+	}
 	if err := nc.Validate(); err != nil {
 		return nil, err
 	}
@@ -646,8 +646,13 @@ func (tx *Tx) restore(s txSnap) {
 			// lost-write fault this rebuild exists to prevent.
 			panic(fmt.Sprintf("pando: rollback cannot rebuild %q: %v", name, err))
 		}
+		nc, err := tx.db.geometryConfig(rec)
+		if err != nil {
+			// Same posture: the geometry passed the guard at open.
+			panic(fmt.Sprintf("pando: rollback cannot rebuild %q: %v", name, err))
+		}
 		t := tx.allocTree()
-		t.ResetWriter(tx.nodeConfig(rec), l, b, s.roots[i], tx.w, tx.db.treeUnitCounter(name))
+		t.ResetWriter(nc, l, b, s.roots[i], tx.w, tx.db.treeUnitCounter(name))
 		t.SetRoot(s.roots[i], s.dirty[i])
 		h := tx.allocHandle()
 		*h = Tree{tx: tx, name: name, rec: rec, t: t}
