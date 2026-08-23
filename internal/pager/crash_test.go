@@ -511,7 +511,7 @@ func payload(unitSize int, gen, idx int) []byte {
 
 // commitGen runs one commit: allocate two pages with generation-tagged
 // contents, commit with the first as root. Returns the root id.
-func commitGen(t *testing.T, p *Pager, gen int) (node.PageID, error) {
+func commitGen(t *testing.T, p *Pager, gen int) (node.UnitID, error) {
 	t.Helper()
 	id, buf := p.AllocRun(2)
 	copy(buf[:p.UnitSize()], payload(p.UnitSize(), gen, 0))
@@ -525,7 +525,7 @@ func commitGen(t *testing.T, p *Pager, gen int) (node.PageID, error) {
 // checkState also re-reads EVERY generation at or below the recovered
 // one: append-only allocation must preserve all committed states — the
 // copy-on-write witness at this tier.
-func checkState(t *testing.T, p *Pager, genRoots map[node.PageID]int) int {
+func checkState(t *testing.T, p *Pager, genRoots map[node.UnitID]int) int {
 	t.Helper()
 	root := p.Root()
 	if root == 0 {
@@ -539,7 +539,7 @@ func checkState(t *testing.T, p *Pager, genRoots map[node.PageID]int) int {
 		t.Fatalf("recovered root %d matches no committed generation", root)
 	}
 	for idx := 0; idx < 2; idx++ {
-		got := p.Page(root + node.PageID(idx))
+		got := p.Page(root + node.UnitID(idx))
 		if got == nil {
 			t.Fatalf("gen %d page %d unreadable after recovery", gen, idx)
 		}
@@ -555,7 +555,7 @@ func checkState(t *testing.T, p *Pager, genRoots map[node.PageID]int) int {
 			continue
 		}
 		for idx := 0; idx < 2; idx++ {
-			got := p.Page(r + node.PageID(idx))
+			got := p.Page(r + node.UnitID(idx))
 			if got == nil || !bytes.Equal(got, payload(p.UnitSize(), g, idx)) {
 				t.Fatalf("older durable gen %d page %d lost or altered (recovered gen %d)", g, idx, gen)
 			}
@@ -583,8 +583,8 @@ func crashScheduleLap(t *testing.T, unitSize int) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	genRoots := map[node.PageID]int{}
-	rootsInOrder := []node.PageID{}
+	genRoots := map[node.UnitID]int{}
+	rootsInOrder := []node.UnitID{}
 	for gen := 1; gen <= 3; gen++ {
 		root, err := commitGen(t, p, gen)
 		if err != nil {
@@ -980,7 +980,7 @@ func BenchmarkPageRead(b *testing.B) {
 	}
 	var sink byte
 	for i := 0; b.Loop(); i++ {
-		pg := p.Page(id + node.PageID(i%64))
+		pg := p.Page(id + node.UnitID(i%64))
 		sink += pg[0]
 	}
 	_ = sink
@@ -1079,10 +1079,10 @@ func releaseWorkload(t *testing.T, p *Pager) int {
 		return last
 	}
 	last = 1
-	tail := make([]node.PageID, 0, 40)
+	tail := make([]node.UnitID, 0, 40)
 	first, _ := p.AllocRun(40)
 	for i := 0; i < 40; i++ {
-		tail = append(tail, first+node.PageID(i))
+		tail = append(tail, first+node.UnitID(i))
 	}
 	// The run is dirty batch state; commit it referenced-by-nothing,
 	// then retire it so a real free tail exists.

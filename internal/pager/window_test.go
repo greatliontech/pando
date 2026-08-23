@@ -22,7 +22,7 @@ func (p *Pager) openWindows() int {
 
 // commitGenWindowed mirrors commitGen through the window path: two
 // pages written in place through the mapping, committed as the root.
-func commitGenWindowed(t *testing.T, p *Pager, gen int) (node.PageID, error) {
+func commitGenWindowed(t *testing.T, p *Pager, gen int) (node.UnitID, error) {
 	t.Helper()
 	id, buf, ok := p.AllocWindowRun(2)
 	if !ok {
@@ -63,7 +63,7 @@ func TestWindowCommitAndRecover(t *testing.T) {
 		t.Fatal(err)
 	}
 	for idx := 0; idx < 2; idx++ {
-		got := rp.Page(root + node.PageID(idx))
+		got := rp.Page(root + node.UnitID(idx))
 		if got == nil || !bytes.Equal(got, payload(rp.UnitSize(), 1, idx)) {
 			t.Fatalf("window page %d wrong after recovery", idx)
 		}
@@ -95,7 +95,7 @@ func TestWindowDigestsStamped(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i := 0; i < 2; i++ {
-		if err := rp.VerifyPage(id + node.PageID(i)); err != nil {
+		if err := rp.VerifyPage(id + node.UnitID(i)); err != nil {
 			t.Fatalf("window page %d digest: %v", i, err)
 		}
 	}
@@ -122,7 +122,7 @@ func TestWindowExtentRouting(t *testing.T) {
 	// The extent's followers must be digest-exempt exactly like the
 	// slab path's.
 	for i := 1; i <= extPages(p.unitSize, windowExtentMin)-1; i++ {
-		if _, ok := p.exempt[big+node.PageID(i)]; !ok {
+		if _, ok := p.exempt[big+node.UnitID(i)]; !ok {
 			t.Fatalf("window extent follower %d not digest-exempt", i)
 		}
 	}
@@ -528,7 +528,7 @@ func TestWindowCrashScheduleEveryPoint(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	genRoots := map[node.PageID]int{}
+	genRoots := map[node.UnitID]int{}
 	for gen := 1; gen <= 3; gen++ {
 		root, err := commitGenWindowed(t, p, gen)
 		if err != nil {
@@ -661,7 +661,7 @@ func TestWindowBatchMixed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for i, id := range []node.PageID{lo, wid, wid + 1, hi} {
+	for i, id := range []node.UnitID{lo, wid, wid + 1, hi} {
 		if got := rp.Page(id); got == nil || !bytes.Equal(got, payload(rp.UnitSize(), 3, i)) {
 			t.Fatalf("page %d (index %d) wrong after recovery", id, i)
 		}

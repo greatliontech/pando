@@ -47,16 +47,16 @@ func (db *DB) SweepLeaked() (int, error) {
 		}
 		// RPL footprint and the pool: accounted, not leaked.
 		db.p.RPLReach(
-			func(id node.PageID) { mark.page(id) },
-			func(first node.PageID, count int) { mark.run(first, count) },
+			func(id node.UnitID) { mark.page(id) },
+			func(first node.UnitID, count int) { mark.run(first, count) },
 		)
 		// The open batch's own footprint: a group-commit batch can
 		// hold EARLIER updates' work — pages they allocated (published
 		// by this very commit) and pages they retired (listed by it).
 		// Sweeping either class would double-account live or listed
 		// pages.
-		db.p.BatchReach(func(first node.PageID, count int) { mark.run(first, count) })
-		var leaked []node.PageID
+		db.p.BatchReach(func(first node.UnitID, count int) { mark.run(first, count) })
+		var leaked []node.UnitID
 		for id := db.p.MetaUnitCount(); id < db.p.HighWater(); id++ {
 			if !mark.has(id) {
 				leaked = append(leaked, id)
@@ -84,23 +84,23 @@ func (db *DB) SweepLeaked() (int, error) {
 // markSet is the sweep's reachability bitmap over [0, highWater).
 type markSet struct {
 	bits []uint64
-	hw   node.PageID
+	hw   node.UnitID
 }
 
-func newMarkSet(hw node.PageID) *markSet {
+func newMarkSet(hw node.UnitID) *markSet {
 	return &markSet{bits: make([]uint64, (int(hw)+63)/64), hw: hw}
 }
-func (m *markSet) page(id node.PageID) {
+func (m *markSet) page(id node.UnitID) {
 	if id < m.hw {
 		m.bits[id>>6] |= 1 << (id & 63)
 	}
 }
-func (m *markSet) run(first node.PageID, count int) {
+func (m *markSet) run(first node.UnitID, count int) {
 	for i := 0; i < count; i++ {
-		m.page(first + node.PageID(i))
+		m.page(first + node.UnitID(i))
 	}
 }
-func (m *markSet) has(id node.PageID) bool {
+func (m *markSet) has(id node.UnitID) bool {
 	return m.bits[id>>6]&(1<<(id&63)) != 0
 }
 
@@ -134,7 +134,7 @@ func (db *DB) markState(m file.Meta, mark *markSet) error {
 	regLeaf, regBranch := tree.RegistryLayouts()
 	cfg := tree.RegistryConfig(db.p.UnitSize(), db.p.Checksums())
 	var reg tree.Tree
-	reg.ResetReader(cfg, regLeaf, regBranch, node.PageID(m.Root), db.p)
+	reg.ResetReader(cfg, regLeaf, regBranch, node.UnitID(m.Root), db.p)
 	if err := reg.Reach(mark.page, mark.run); err != nil {
 		return err
 	}
@@ -239,7 +239,7 @@ func (db *DB) nodeConfig(rec tree.RegRecord) node.Config {
 
 // ScrubFault is one digest mismatch a scrub surfaced.
 type ScrubFault struct {
-	Page node.PageID // page id, or the run's head
+	Page node.UnitID // page id, or the run's head
 	Err  error
 }
 
@@ -274,13 +274,13 @@ func (db *DB) Scrub() (ScrubReport, error) {
 		}
 		scrubTree := func(t *tree.Tree) {
 			err := t.Reach(
-				func(id node.PageID) {
+				func(id node.UnitID) {
 					rep.Units++ // whole-run charge at multi-unit nodes (REQ-maint-scrub)
 					if err := snap.ScrubPage(id); err != nil {
 						rep.Faults = append(rep.Faults, ScrubFault{Page: id, Err: err})
 					}
 				},
-				func(head node.PageID, pages int) {
+				func(head node.UnitID, pages int) {
 					rep.Runs++
 					if err := snap.ScrubRun(head, pages); err != nil {
 						rep.Faults = append(rep.Faults, ScrubFault{Page: head, Err: err})
@@ -418,8 +418,8 @@ func (db *DB) compactStep(budget int, cadenced, accelerated bool) (CompactReport
 		// at most one admission across every attempt and tree of THIS
 		// step, placement pre-checked against already-pooled space.
 		esc := &tree.RelocEscalation{CanPlace: db.p.MaintCanAllocPooled}
-		for span := node.PageID(budget); span >= 1; span /= 2 {
-			bound := node.PageID(0)
+		for span := node.UnitID(budget); span >= 1; span /= 2 {
+			bound := node.UnitID(0)
 			if span < hw {
 				bound = hw - span
 			}
@@ -436,7 +436,7 @@ func (db *DB) compactStep(budget int, cadenced, accelerated bool) (CompactReport
 				// Deferred so a panicking closure cannot leave the
 				// bound clipping every later batch's reuse.
 				defer db.p.ClearMaintBound()
-				moved, d, err := relocateAll(tx, names, bound, ^node.PageID(0), remaining, db.p.MaintCanAlloc, esc)
+				moved, d, err := relocateAll(tx, names, bound, ^node.UnitID(0), remaining, db.p.MaintCanAlloc, esc)
 				rep.Moved += moved
 				remaining -= moved
 				attemptDone = d
@@ -530,7 +530,7 @@ func (db *DB) compactStep(budget int, cadenced, accelerated bool) (CompactReport
 // [lo, hi). done=false when any tree stopped early on budget or
 // space. The ONE per-tree relocation loop both maintenance steps
 // share (compaction is the open-ended window special case).
-func relocateAll(tx *Tx, names []string, lo, hi node.PageID, budget int, canAlloc func(n, extra int) bool, esc *tree.RelocEscalation) (moved int, done bool, err error) {
+func relocateAll(tx *Tx, names []string, lo, hi node.UnitID, budget int, canAlloc func(n, extra int) bool, esc *tree.RelocEscalation) (moved int, done bool, err error) {
 	remaining := budget
 	done = true
 	relocate := func(t *tree.Tree) error {
@@ -674,7 +674,7 @@ type DefragReport struct {
 	Moved       int           // live units vacated by this slice
 	Packed      int           // units re-entered unified at circuit completion (this slice only when CircuitDone)
 	Marked      int           // windows verified wholly reclaimable and ledgered at completion
-	Chosen      []node.PageID // window start unit ids, set on the circuit-STARTING slice only
+	Chosen      []node.UnitID // window start unit ids, set on the circuit-STARTING slice only
 	CircuitDone bool          // this slice completed the circuit (completion check ran)
 }
 
@@ -946,8 +946,8 @@ func (db *DB) defragStep(budget int, cadenced, accelerated bool) (DefragReport, 
 				// frees at compose) but invisible to the pool drain.
 				// Counting only the pool shorted every window by its
 				// final-slice lives.
-				already := db.p.RetiredInRange(node.PageID(w.Lo), node.PageID(w.Hi))
-				ids := db.p.PoolDrainRegion(node.PageID(w.Lo), node.PageID(w.Hi))
+				already := db.p.RetiredInRange(node.UnitID(w.Lo), node.UnitID(w.Hi))
+				ids := db.p.PoolDrainRegion(node.UnitID(w.Lo), node.UnitID(w.Hi))
 				db.p.Retire(ids...)
 				rep.Packed += len(ids) + already
 				if len(ids)+already > c.winSize {
@@ -958,7 +958,7 @@ func (db *DB) defragStep(budget int, cadenced, accelerated bool) (DefragReport, 
 					return fmt.Errorf("pando: window [%d,%d) accounted %d pages of %d — double-listed pages", w.Lo, w.Hi, len(ids)+already, c.winSize)
 				}
 				if len(ids)+already == c.winSize {
-					db.p.MarkPacked(node.PageID(w.Lo), node.PageID(w.Hi))
+					db.p.MarkPacked(node.UnitID(w.Lo), node.UnitID(w.Hi))
 					rep.Marked++
 				}
 			}

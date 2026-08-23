@@ -11,7 +11,7 @@ import (
 // level is one branch visited by a write descent: its (post-shadow) id,
 // writable buffer, and the pointer index the descent took.
 type level struct {
-	id  node.PageID
+	id  node.UnitID
 	idx int
 	buf []byte
 }
@@ -21,7 +21,7 @@ type level struct {
 // before it is copied — a shadow must not launder corruption into a
 // fresh page — and retired when a shadow happens: the new state no
 // longer references it.
-func (t *Tree) writableNode(id node.PageID) (node.PageID, []byte, error) {
+func (t *Tree) writableNode(id node.UnitID) (node.UnitID, []byte, error) {
 	if b := t.w.Writable(id); b != nil {
 		return id, b, nil
 	}
@@ -34,7 +34,7 @@ func (t *Tree) writableNode(id node.PageID) (node.PageID, []byte, error) {
 	}
 	// The one counting site that handles every node kind: classify
 	// from the shadowed copy's own type byte.
-	t.countPages(1, kindOfType(node.TypeOf(buf)))
+	t.countUnits(1, kindOfType(node.TypeOf(buf)))
 	t.w.Retire(id)
 	return nid, buf, nil
 }
@@ -44,7 +44,7 @@ func (t *Tree) writableNode(id node.PageID) (node.PageID, []byte, error) {
 // the branch path (top-down), the leaf's writable buffer, and whether
 // the descent took the rightmost pointer at every level (the
 // append-detection half of the right-edge split policy).
-func (t *Tree) descendWrite(key []byte) (path []level, leafBuf []byte, leafID node.PageID, rightmost bool, err error) {
+func (t *Tree) descendWrite(key []byte) (path []level, leafBuf []byte, leafID node.UnitID, rightmost bool, err error) {
 	t.path = t.path[:0]
 	id, buf, err := t.writableNode(t.root)
 	if err != nil {
@@ -196,7 +196,7 @@ func (t *Tree) putPlain(key, val []byte) error {
 	}
 	if t.root == 0 {
 		id, buf := t.w.AllocRun(1)
-		t.countPages(1, kindLeaf)
+		t.countUnits(1, kindLeaf)
 		if t.leaf.Build(&t.cfg, buf, []node.Entry{e}) != 1 {
 			return fmt.Errorf("%w: single entry does not fit an empty leaf", ErrCorrupt)
 		}
@@ -242,7 +242,7 @@ func (t *Tree) putPlain(key, val []byte) error {
 // false). Returns the id of the leaf now holding the entry, whether
 // the entry landed last in a split's merged set, and whether the push
 // went deep.
-func (t *Tree) upsertLeaf(path []level, leafBuf []byte, leafID node.PageID, rightEdge bool, e node.Entry, key []byte) (node.PageID, bool, bool, error) {
+func (t *Tree) upsertLeaf(path []level, leafBuf []byte, leafID node.UnitID, rightEdge bool, e node.Entry, key []byte) (node.UnitID, bool, bool, error) {
 	// Upsert: remove an existing entry first; Delete reports absence.
 	freed, replaced := t.leaf.Delete(&t.cfg, leafBuf, &t.sc, key, t.tc)
 	if err := t.checkTC(); err != nil {
@@ -355,7 +355,7 @@ func (t *Tree) splitLeaf(page []byte, e node.Entry, rightEdge bool) (up *node.Se
 		kmax = t.leaf.Build(&bcfg, stage, ents)
 	}
 	rid, rbuf := t.w.AllocRun(1)
-	t.countPages(1, kindLeaf)
+	t.countUnits(1, kindLeaf)
 	if t.leaf.Build(&bcfg, page, ents[:k]) != k {
 		return nil, false, fmt.Errorf("%w: feasible left pivot failed to build", ErrCorrupt)
 	}
@@ -542,7 +542,7 @@ func (t *Tree) pushSep(path []level, li int, s node.Sep) (deep bool, err error) 
 	}
 	if li < 0 {
 		id, buf := t.w.AllocRun(1)
-		t.countPages(1, kindBranch)
+		t.countUnits(1, kindBranch)
 		if t.branch.Build(&t.cfg, buf, []node.Sep{s}, t.root) != 1 {
 			return true, fmt.Errorf("%w: single separator does not fit an empty branch", ErrCorrupt)
 		}
@@ -628,7 +628,7 @@ func (t *Tree) splitBranch(page []byte, s node.Sep) (node.Sep, error) {
 	}
 	m := t.balancedSepPivot(seps, mmin, mmax)
 	rid, rbuf := t.w.AllocRun(1)
-	t.countPages(1, kindBranch)
+	t.countUnits(1, kindBranch)
 	if t.branch.Build(cfg, rbuf, seps[m+1:], seps[m].Ptr) != n-m-1 {
 		return node.Sep{}, fmt.Errorf("%w: feasible right pivot failed to build", ErrCorrupt)
 	}
@@ -767,7 +767,7 @@ func (t *Tree) contains(key []byte) (bool, error) {
 // tree. The retired page's extents stay live — its entries moved or
 // were individually retired before this point; only separator key
 // extents freed here are retired.
-func (t *Tree) removeEmpty(path []level, emptyID node.PageID) error {
+func (t *Tree) removeEmpty(path []level, emptyID node.UnitID) error {
 	t.structGen++
 	t.w.Retire(emptyID)
 	li := len(path) - 1

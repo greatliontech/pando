@@ -30,11 +30,11 @@ import (
 // the pre-order hook. Nil node/sidecar/leave callbacks are skipped;
 // nil keyExt/valExt are replaced by no-ops at the walk root.
 type visitFuncs struct {
-	node    func(id node.PageID)        // pre-order, every node page
+	node    func(id node.UnitID)        // pre-order, every node page
 	keyExt  func(ref node.KeyExtentRef) // leaf entry and separator key extents
 	valExt  func(ref node.ExtentRef)    // leaf entry value extents
-	sidecar func(sid node.PageID)       // once per chain page, newest-first
-	leave   func(id node.PageID)        // post-order, every node page
+	sidecar func(sid node.UnitID)       // once per chain page, newest-first
+	leave   func(id node.UnitID)        // post-order, every node page
 }
 
 // visit walks the subtree at id, dispatching every element to f. The
@@ -42,7 +42,7 @@ type visitFuncs struct {
 // caller's *visitFuncs, which every caller builds fresh — so the
 // recursion passes f's fields straight into the node-tier scans and
 // a walk costs no per-node adapter allocations.
-func (t *Tree) visit(id node.PageID, depth int, f *visitFuncs) error {
+func (t *Tree) visit(id node.UnitID, depth int, f *visitFuncs) error {
 	if f.keyExt == nil {
 		f.keyExt = func(node.KeyExtentRef) {}
 	}
@@ -52,7 +52,7 @@ func (t *Tree) visit(id node.PageID, depth int, f *visitFuncs) error {
 	return t.visitRec(id, depth, f)
 }
 
-func (t *Tree) visitRec(id node.PageID, depth int, f *visitFuncs) error {
+func (t *Tree) visitRec(id node.UnitID, depth int, f *visitFuncs) error {
 	if depth > maxDepth {
 		return fmt.Errorf("%w: tree walk exceeded depth %d", ErrCorrupt, maxDepth)
 	}
@@ -90,8 +90,8 @@ func (t *Tree) visitRec(id node.PageID, depth int, f *visitFuncs) error {
 		}
 	}
 	t.branch.SepExtentRefs(&t.cfg, b, f.keyExt)
-	var kids []node.PageID
-	t.branch.Children(&t.cfg, b, func(kid node.PageID) {
+	var kids []node.UnitID
+	t.branch.Children(&t.cfg, b, func(kid node.UnitID) {
 		kids = append(kids, kid)
 	})
 	for _, kid := range kids {

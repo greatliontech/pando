@@ -29,7 +29,7 @@ func fixtureSeps(msgs []Msg, count int) []Sep {
 	stride := len(keys) / (count + 1)
 	var seps []Sep
 	for i := stride; i < len(keys) && len(seps) < count; i += stride {
-		seps = append(seps, Sep{Key: bytes.Clone(keys[i]), Ptr: PageID(len(seps) + 1)})
+		seps = append(seps, Sep{Key: bytes.Clone(keys[i]), Ptr: UnitID(len(seps) + 1)})
 	}
 	return seps
 }
@@ -202,7 +202,7 @@ func TestBufferTightGapNoStomp(t *testing.T) {
 		for i := 0; i < count; i++ {
 			k := bytes.Repeat([]byte{0xAA}, 24)
 			k[0], k[1] = byte(i/10), byte('0'+i%10)
-			seps = append(seps, Sep{Key: k, Ptr: PageID(i + 1)})
+			seps = append(seps, Sep{Key: k, Ptr: UnitID(i + 1)})
 		}
 		plain = make([]byte, baseCfg.PageSize)
 		if seg.Build(baseCfg, plain, seps, 1) == count {
@@ -689,10 +689,10 @@ func pageWithWindow(t *testing.T, cfg *Config, pred func(lo, hi, n int) bool) []
 				k[4] = byte('0' + (i/100)%10)
 				k[5] = byte('0' + (i/10)%10)
 				k[6] = byte('0' + i%10)
-				ps[i] = Sep{Key: k, Ptr: PageID(0x6162636465666768)}
+				ps[i] = Sep{Key: k, Ptr: UnitID(0x6162636465666768)}
 			}
 			ps[n-1].Key = append(ps[n-1].Key, bytes.Repeat([]byte{'x'}, pad)...)
-			if (BranchBuffered{}).Build(cfg, trial, ps, PageID(0x7172737475767778)) != n {
+			if (BranchBuffered{}).Build(cfg, trial, ps, UnitID(0x7172737475767778)) != n {
 				continue
 			}
 			if lo, hi, ok := bufWindow(cfg, trial); ok && pred(lo, hi, n) {
@@ -744,14 +744,14 @@ func TestResetBufferEmptiesAndUnlinks(t *testing.T) {
 	}
 	sideBuf := make([]byte, cfg.PageSize)
 	InitSidecar(cfg, sideBuf)
-	if !l.SetSidecar(cfg, page, sideBuf, PageID(0xC1C2C3C4C5C6C7C8)) {
+	if !l.SetSidecar(cfg, page, sideBuf, UnitID(0xC1C2C3C4C5C6C7C8)) {
 		t.Fatal("SetSidecar refused an empty buffer")
 	}
 	if !l.AppendMessage(cfg, page, Msg{Op: 1, Key: []byte("k-bbb"), Val: []byte("w")}) {
 		t.Fatal("append over a linked sidecar refused")
 	}
 	id, had := l.ResetBuffer(cfg, page)
-	if !had || id != PageID(0xC1C2C3C4C5C6C7C8) {
+	if !had || id != UnitID(0xC1C2C3C4C5C6C7C8) {
 		t.Fatalf("reset reported sidecar (%#x, %v), want (0xc1c2c3c4c5c6c7c8, true)", id, had)
 	}
 	if _, ok := l.Sidecar(cfg, page); ok {
@@ -835,7 +835,7 @@ func TestBufferAPIsRefuseWrongTypeUntouched(t *testing.T) {
 	if !bytes.Equal(page, snap) {
 		t.Fatal("ResetBuffer mutated a segregated page it refused")
 	}
-	if l.RelinkSidecar(cfg, page, PageID(0xA1A2A3A4A5A6A7A8)) {
+	if l.RelinkSidecar(cfg, page, UnitID(0xA1A2A3A4A5A6A7A8)) {
 		t.Fatal("RelinkSidecar accepted a segregated page")
 	}
 	if !bytes.Equal(page, snap) {
@@ -995,14 +995,14 @@ func TestSidecarLifecycleRefusals(t *testing.T) {
 
 	// Double link refused; the original link stays intact.
 	sideA := newEmptySidecar(cfg)
-	if !l.SetSidecar(cfg, page, sideA, PageID(0xA1A2A3A4A5A6A7A8)) {
+	if !l.SetSidecar(cfg, page, sideA, UnitID(0xA1A2A3A4A5A6A7A8)) {
 		t.Fatal("first link refused")
 	}
 	sideB := newEmptySidecar(cfg)
-	if l.SetSidecar(cfg, page, sideB, PageID(0xB1B2B3B4B5B6B7B8)) {
+	if l.SetSidecar(cfg, page, sideB, UnitID(0xB1B2B3B4B5B6B7B8)) {
 		t.Fatal("double link accepted")
 	}
-	if id, ok := l.Sidecar(cfg, page); !ok || id != PageID(0xA1A2A3A4A5A6A7A8) {
+	if id, ok := l.Sidecar(cfg, page); !ok || id != UnitID(0xA1A2A3A4A5A6A7A8) {
 		t.Fatalf("original link after refused double link = (%#x, %v)", id, ok)
 	}
 
@@ -1084,7 +1084,7 @@ func TestSidecarLifecycleRefusals(t *testing.T) {
 	// returns, so a skipped re-init leaves garbage bookkeeping.
 	pageG := newBufferedPage(t, cfg)
 	sideG := newEmptySidecar(cfg)
-	if !l.SetSidecar(cfg, pageG, sideG, PageID(0xF1F2F3F4F5F6F7F8)) {
+	if !l.SetSidecar(cfg, pageG, sideG, UnitID(0xF1F2F3F4F5F6F7F8)) {
 		t.Fatal("link refused")
 	}
 	if !l.ClearSidecar(cfg, pageG, sideG) {
@@ -1590,7 +1590,7 @@ func TestBufferedAPIsForeignPageSweep(t *testing.T) {
 	long := bytes.Repeat([]byte{0xBB}, 90)
 	seps := []Sep{
 		{Key: []byte("m-inline"), Ptr: 0x0102030405060708},
-		{Key: long[:24], Ptr: 0x1112131415161718, KeyExt: &KeyExtentRef{Page: PageID(0xE1E2E3E4E5E6E7E8), Len: uint32(len(long))}},
+		{Key: long[:24], Ptr: 0x1112131415161718, KeyExt: &KeyExtentRef{Page: UnitID(0xE1E2E3E4E5E6E7E8), Len: uint32(len(long))}},
 	}
 	seg := make([]byte, cfg.PageSize)
 	if (BranchSegregated{}).Build(cfg, seg, seps, 0x2122232425262728) != 2 {
@@ -1630,7 +1630,7 @@ func TestBufferedAPIsForeignPageSweep(t *testing.T) {
 	if l.InsertSep(cfg, seg, Sep{Key: []byte("q"), Ptr: 5}, nil) {
 		t.Fatal("InsertSep accepted a segregated page")
 	}
-	if n := l.RemapSepExtents(cfg, seg, func(PageID) (PageID, bool) { return 1, true }); n != 0 {
+	if n := l.RemapSepExtents(cfg, seg, func(UnitID) (UnitID, bool) { return 1, true }); n != 0 {
 		t.Fatalf("RemapSepExtents rewrote %d refs on a segregated page", n)
 	}
 	refs := 0
@@ -1639,7 +1639,7 @@ func TestBufferedAPIsForeignPageSweep(t *testing.T) {
 		t.Fatalf("SepExtentRefs enumerated %d refs on a segregated page", refs)
 	}
 	kids := 0
-	l.Children(cfg, seg, func(PageID) { kids++ })
+	l.Children(cfg, seg, func(UnitID) { kids++ })
 	if kids != 0 {
 		t.Fatalf("Children walked %d pointers on a segregated page", kids)
 	}
@@ -1679,11 +1679,11 @@ func TestBufferedAPIsForeignPageSweep(t *testing.T) {
 		t.Fatalf("control SepExtentRefs enumerated %d refs, want 1", refs)
 	}
 	kids = 0
-	l.Children(cfg, bp, func(PageID) { kids++ })
+	l.Children(cfg, bp, func(UnitID) { kids++ })
 	if kids != 3 {
 		t.Fatalf("control Children walked %d pointers, want 3", kids)
 	}
-	if n := l.RemapSepExtents(cfg, bp, func(id PageID) (PageID, bool) { return id + 1, true }); n != 1 {
+	if n := l.RemapSepExtents(cfg, bp, func(id UnitID) (UnitID, bool) { return id + 1, true }); n != 1 {
 		t.Fatalf("control RemapSepExtents rewrote %d refs, want 1", n)
 	}
 }
@@ -1699,7 +1699,7 @@ func TestSepSpliceSidecarRefusalAndReinit(t *testing.T) {
 	l := BranchBuffered{}
 	page := newBufferedPage(t, cfg)
 	side := newEmptySidecar(cfg)
-	if !l.SetSidecar(cfg, page, side, PageID(0xD1D2D3D4D5D6D7D8)) {
+	if !l.SetSidecar(cfg, page, side, UnitID(0xD1D2D3D4D5D6D7D8)) {
 		t.Fatal("link refused")
 	}
 	if l.InsertSep(cfg, page, Sep{Key: []byte("q"), Ptr: 0x3132333435363738}, nil) {
@@ -1708,7 +1708,7 @@ func TestSepSpliceSidecarRefusalAndReinit(t *testing.T) {
 	if _, ok := l.DeleteSep(cfg, page, []byte("m"), nil); ok {
 		t.Fatal("DeleteSep accepted a linked page")
 	}
-	if id, ok := l.Sidecar(cfg, page); !ok || id != PageID(0xD1D2D3D4D5D6D7D8) {
+	if id, ok := l.Sidecar(cfg, page); !ok || id != UnitID(0xD1D2D3D4D5D6D7D8) {
 		t.Fatalf("link disturbed by refused splices: (%#x, %v)", id, ok)
 	}
 	if !l.ClearSidecar(cfg, page, side) {

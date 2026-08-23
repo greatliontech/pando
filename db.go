@@ -92,15 +92,12 @@ type DB struct {
 	wg      sync.WaitGroup
 
 	// treeUnits holds the per-tree write-attribution counter sets
-	// (unit counts; the tree tier's PageCounters/PageKindCounts TYPE
-	// names keep their node-page framing until per-tree node geometry
-	// re-derives that seam).
 	// (Stats.TreeUnits / Stats.TreeUnitKinds); counters live for the
 	// open, keyed by tree name, attached to tree handles at Tx
 	// wiring. regUnits is the registry tree's counter set.
 	treeUnitsMu sync.Mutex
-	treeUnits   map[string]*tree.PageCounters
-	regUnits    tree.PageCounters
+	treeUnits   map[string]*tree.UnitCounters
+	regUnits    tree.UnitCounters
 
 	// closeMu orders Update senders and live Views against Close: both
 	// hold the read side (Update for the send, View for the whole
@@ -426,15 +423,15 @@ func (db *DB) Checkpoint() error {
 // it never shrinks, and Stats copies it whole per call. Acceptable
 // for the stable-keyspace consumers this engine targets; a workload
 // cycling generated tree names grows it without bound.
-func (db *DB) treeUnitCounter(name string) *tree.PageCounters {
+func (db *DB) treeUnitCounter(name string) *tree.UnitCounters {
 	db.treeUnitsMu.Lock()
 	defer db.treeUnitsMu.Unlock()
 	if db.treeUnits == nil {
-		db.treeUnits = make(map[string]*tree.PageCounters)
+		db.treeUnits = make(map[string]*tree.UnitCounters)
 	}
 	c := db.treeUnits[name]
 	if c == nil {
-		c = new(tree.PageCounters)
+		c = new(tree.UnitCounters)
 		db.treeUnits[name] = c
 	}
 	return c
@@ -443,7 +440,7 @@ func (db *DB) treeUnitCounter(name string) *tree.PageCounters {
 // UnitKinds is one tree's write-attribution decomposition
 // (Stats.TreeUnitKinds): units by the node kind produced, with Total()
 // deriving the whole count from the same reading.
-type UnitKinds = tree.PageKindCounts
+type UnitKinds = tree.UnitKinds
 
 // Stats returns a snapshot of the engine's counters.
 func (db *DB) Stats() Stats {

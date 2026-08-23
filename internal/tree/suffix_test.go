@@ -37,8 +37,8 @@ func regionOf(key []byte, w int) (r [8]byte, ok bool) {
 // makes conservative pruning sound (a bounds miss proves absence).
 func checkBounds(t *testing.T, tr *Tree, w int) {
 	t.Helper()
-	var rec func(id node.PageID, depth int) (mn, mx [8]byte)
-	rec = func(id node.PageID, depth int) ([8]byte, [8]byte) {
+	var rec func(id node.UnitID, depth int) (mn, mx [8]byte)
+	rec = func(id node.UnitID, depth int) ([8]byte, [8]byte) {
 		if depth > maxDepth {
 			t.Fatal("depth")
 		}
@@ -68,7 +68,7 @@ func checkBounds(t *testing.T, tr *Tree, w int) {
 				}
 			})
 		case tr.branch.Type():
-			kids := []node.PageID{tr.branch.Ptr0(&tr.cfg, b)}
+			kids := []node.UnitID{tr.branch.Ptr0(&tr.cfg, b)}
 			var kb []byte
 			tr.branch.DecodeAll(&tr.cfg, b, &kb, func(s node.Sep) { kids = append(kids, s.Ptr) })
 			for _, kid := range kids {
@@ -102,7 +102,7 @@ func TestSuffixBoundsCover(t *testing.T) {
 			cfg := node.Config{PageSize: 4096, GroupTarget: 16, SuffixWidth: w}
 			m := newMemPager(cfg.PageSize)
 			oracle := map[string]string{}
-			root := node.PageID(0)
+			root := node.UnitID(0)
 			for batch := 0; batch < 4; batch++ {
 				tr := NewWriter(cfg, lc.leaf, lc.branch, root, m, nil)
 				for i := 0; i < 900; i++ {

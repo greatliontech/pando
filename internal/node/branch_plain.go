@@ -68,13 +68,13 @@ func plainCmp(c *Config, page []byte, i int, key []byte, tc TailCompare) int {
 }
 
 // plainPtrAt returns record i's child pointer.
-func plainPtrAt(c *Config, page []byte, i int) PageID {
+func plainPtrAt(c *Config, page []byte, i int) UnitID {
 	off, kl, ovf := plainRecord(c, page, i)
 	pos := off + kl
 	if ovf {
 		pos += keyExtSize
 	}
-	return PageID(le.Uint64(page[pos:]))
+	return UnitID(le.Uint64(page[pos:]))
 }
 
 // plainPutCell writes s's cell ending at top, returning the new top and
@@ -98,7 +98,7 @@ func plainPutCell(c *Config, page []byte, top int, s Sep) (newTop, kl int, raw u
 // Build fills page from sorted separators and returns how many fit.
 // Suffix bounds, when declared, reset to the empty interval — the tree
 // tier sets them from child bounds.
-func (l BranchPlain) Build(c *Config, page []byte, ps []Sep, p0 PageID) int {
+func (l BranchPlain) Build(c *Config, page []byte, ps []Sep, p0 UnitID) int {
 	clear(page[:c.PageSize])
 	if c.SuffixWidth > 0 {
 		resetSuffixBounds(page)
@@ -153,14 +153,14 @@ func (l BranchPlain) findIdx(c *Config, page []byte, key []byte, tc TailCompare)
 }
 
 // Descend returns the child covering key.
-func (l BranchPlain) Descend(c *Config, page []byte, key []byte, tc TailCompare) PageID {
+func (l BranchPlain) Descend(c *Config, page []byte, key []byte, tc TailCompare) UnitID {
 	_, child := l.DescendIdx(c, page, key, tc)
 	return child
 }
 
 // DescendIdx is Descend returning also the separator index whose pointer
 // was taken; -1 names the below-first-separator child.
-func (l BranchPlain) DescendIdx(c *Config, page []byte, key []byte, tc TailCompare) (int, PageID) {
+func (l BranchPlain) DescendIdx(c *Config, page []byte, key []byte, tc TailCompare) (int, UnitID) {
 	i, exact := l.findIdx(c, page, key, tc)
 	if !exact {
 		i-- // last separator <= key
@@ -172,7 +172,7 @@ func (l BranchPlain) DescendIdx(c *Config, page []byte, key []byte, tc TailCompa
 }
 
 // Ptr0 is the below-first-separator child pointer.
-func (l BranchPlain) Ptr0(c *Config, page []byte) PageID { return ptr0(c, page) }
+func (l BranchPlain) Ptr0(c *Config, page []byte) UnitID { return ptr0(c, page) }
 
 // SetChild overwrites separator idx's child pointer in place; idx -1
 // names the below-first-separator pointer. Legal only on a writable
@@ -180,7 +180,7 @@ func (l BranchPlain) Ptr0(c *Config, page []byte) PageID { return ptr0(c, page) 
 // violate the copy-on-write invariant. A foreign page or an
 // out-of-range idx is a caller bug and panics: a silent misdirected
 // 8-byte write would corrupt the page.
-func (l BranchPlain) SetChild(c *Config, page []byte, idx int, child PageID) {
+func (l BranchPlain) SetChild(c *Config, page []byte, idx int, child UnitID) {
 	if pageType(page) != l.Type() || idx >= pageCount(page) {
 		panic(fmt.Sprintf("node: SetChild on type %#x page, idx %d of %d", pageType(page), idx, pageCount(page)))
 	}

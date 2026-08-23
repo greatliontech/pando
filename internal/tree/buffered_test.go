@@ -19,8 +19,8 @@ func bufferedMsgTotal(t *testing.T, tr *Tree) int {
 		return 0
 	}
 	total := 0
-	var rec func(id node.PageID, depth int)
-	rec = func(id node.PageID, depth int) {
+	var rec func(id node.UnitID, depth int)
+	rec = func(id node.UnitID, depth int) {
 		if depth > maxDepth {
 			t.Fatal("depth")
 		}
@@ -39,7 +39,7 @@ func bufferedMsgTotal(t *testing.T, tr *Tree) int {
 			}
 			total += node.SidecarCount(&tr.cfg, side)
 		}
-		kids := []node.PageID{tr.branch.Ptr0(&tr.cfg, b)}
+		kids := []node.UnitID{tr.branch.Ptr0(&tr.cfg, b)}
 		var kb []byte
 		tr.branch.DecodeAll(&tr.cfg, b, &kb, func(s node.Sep) { kids = append(kids, s.Ptr) })
 		for _, kid := range kids {
@@ -252,7 +252,7 @@ func runBufferedDifferential(t *testing.T, sh diffShape) {
 	plain := NewWriter(cfg, node.LeafInterleaved{}, node.BranchSegregated{}, 0, mp, nil)
 	oracle := map[string]string{}
 	sawBuffered := false
-	var rootB, rootP node.PageID
+	var rootB, rootP node.UnitID
 	batchOps := 1200
 	if sh.name == "deep" || sh.name == "suffixed" {
 		batchOps = 11000 // right-edge-biased drains pack denser; depth 3 needs more keys
@@ -446,7 +446,7 @@ func TestBufferedNestedSplitResidue(t *testing.T) {
 	bb := node.BranchBuffered{}
 	leafL := node.LeafInterleaved{}
 	oracle := map[string]string{}
-	mkLeaf := func(keys []string, val string) node.PageID {
+	mkLeaf := func(keys []string, val string) node.UnitID {
 		id, buf := m.AllocRun(1)
 		ents := make([]node.Entry, len(keys))
 		for i, k := range keys {
@@ -670,7 +670,7 @@ func TestMergeCursorLevelPriority(t *testing.T) {
 	m := newMemPager(cfg.PageSize)
 	bb := node.BranchBuffered{}
 	leafL := node.LeafInterleaved{}
-	leaf := func(keys []string) node.PageID {
+	leaf := func(keys []string) node.UnitID {
 		id, buf := m.AllocRun(1)
 		ents := make([]node.Entry, len(keys))
 		for i, k := range keys {
@@ -845,8 +845,8 @@ func TestMergeBackwardSources(t *testing.T) {
 // countLeaves walks the tree counting leaf pages.
 func countLeaves(t *testing.T, tr *Tree) int {
 	t.Helper()
-	var walk func(id node.PageID) int
-	walk = func(id node.PageID) int {
+	var walk func(id node.UnitID) int
+	walk = func(id node.UnitID) int {
 		b, isLeaf, err := tr.nodePage(id)
 		if err != nil {
 			t.Fatal(err)
@@ -855,7 +855,7 @@ func countLeaves(t *testing.T, tr *Tree) int {
 			return 1
 		}
 		n := 0
-		kids := []node.PageID{tr.branch.Ptr0(&tr.cfg, b)}
+		kids := []node.UnitID{tr.branch.Ptr0(&tr.cfg, b)}
 		tr.branch.DecodeAll(&tr.cfg, b, new([]byte), func(s node.Sep) {
 			kids = append(kids, s.Ptr)
 		})

@@ -25,7 +25,7 @@ import (
 // pages fragment again.
 
 // pageRange is a half-open [lo, hi) window on the ledger.
-type pageRange struct{ lo, hi node.PageID }
+type pageRange struct{ lo, hi node.UnitID }
 
 // DefragTarget scans the reclaimable landscape — the free pool plus
 // every eligible listed entry at or after the cursor — and returns
@@ -39,12 +39,12 @@ type pageRange struct{ lo, hi node.PageID }
 // (chain pages belong to no tree; a window holding one can never
 // fully vacate through tree relocation). Pin-blocked entries count
 // as unavailable, not reclaimable. Write-path callers only.
-func (p *Pager) DefragTarget(window int) (lo node.PageID, free int, ok bool) {
+func (p *Pager) DefragTarget(window int) (lo node.UnitID, free int, ok bool) {
 	ws, counts := p.defragTargets(window, 1)
 	if len(ws) == 0 {
 		return 0, 0, false
 	}
-	return ws[0].Lo, counts[ws[0].Lo/node.PageID(window)], true
+	return ws[0].Lo, counts[ws[0].Lo/node.UnitID(window)], true
 }
 
 // defragScan builds the per-window reclaimable histogram and the
@@ -55,14 +55,14 @@ func (p *Pager) DefragTarget(window int) (lo node.PageID, free int, ok bool) {
 // windows — every actual placement is judged by MaintCanAlloc's
 // block-honest arithmetic, so a poorly-ranked window wastes a
 // circuit, never correctness.
-func (p *Pager) defragScan(window int) (map[node.PageID]int, int) {
+func (p *Pager) defragScan(window int) (map[node.UnitID]int, int) {
 	if window <= 0 || p.highWater <= p.metaUnits() {
 		return nil, 0
 	}
-	w := node.PageID(window)
-	counts := map[node.PageID]int{}
-	add := func(first node.PageID, n int) {
-		for id := first; id < first+node.PageID(n); id++ {
+	w := node.UnitID(window)
+	counts := map[node.UnitID]int{}
+	add := func(first node.UnitID, n int) {
+		for id := first; id < first+node.UnitID(n); id++ {
 			counts[id/w] += 1
 		}
 	}
@@ -102,7 +102,7 @@ func (p *Pager) defragScan(window int) (map[node.PageID]int, int) {
 
 // Window is an exported half-open [Lo, Hi) page window — the defrag
 // circuit's currency between the pager and its driver.
-type Window struct{ Lo, Hi node.PageID }
+type Window struct{ Lo, Hi node.UnitID }
 
 // SetCircuitExclusions installs the defrag circuit's chosen windows
 // as a cross-batch allocation bar (REQ-maint-defrag); nil clears.
@@ -139,16 +139,16 @@ func (p *Pager) DefragTargets(window, m int) []Window {
 // defragTargets is the shared single-scan body: the chosen windows
 // plus the histogram they were chosen from (DefragTarget's count
 // answer rides the same scan).
-func (p *Pager) defragTargets(window, m int) ([]Window, map[node.PageID]int) {
+func (p *Pager) defragTargets(window, m int) ([]Window, map[node.UnitID]int) {
 	counts, total := p.defragScan(window)
-	chosen := map[node.PageID]int{}
-	w := node.PageID(window)
+	chosen := map[node.UnitID]int{}
+	w := node.UnitID(window)
 	var out []Window
 	external := total
 	for len(out) < m {
 		// Deterministic selection over the ONE scan: highest count,
 		// lowest window on ties (map iteration must never pick).
-		bestW, bestN := node.PageID(0), 0
+		bestW, bestN := node.UnitID(0), 0
 		for win, n := range counts {
 			if n < (window+1)/2 || n >= window || (win+1)*w > p.highWater {
 				continue
@@ -177,15 +177,15 @@ func (p *Pager) defragTargets(window, m int) ([]Window, map[node.PageID]int) {
 // stay pooled. The caller re-retires the returned ids in the same
 // batch (REQ-maint-defrag's unified re-entry) — removal here is what
 // keeps each page listed exactly once (REQ-reclaim-conservation).
-func (p *Pager) PoolDrainRegion(lo, hi node.PageID) []node.PageID {
+func (p *Pager) PoolDrainRegion(lo, hi node.UnitID) []node.UnitID {
 	// No normalization needed: the excise conserves per run in any
 	// pool shape (stale-head-safe, tombstone-dropping), and the
 	// drained ids' durable listing is canonicalized downstream —
 	// re-retirement routes through coalesce, which sorts and
 	// maximally coalesces regardless of pool order.
-	var ids []node.PageID
-	p.poolExcise(lo, hi, func(first node.PageID, n int) {
-		for id := first; id < first+node.PageID(n); id++ {
+	var ids []node.UnitID
+	p.poolExcise(lo, hi, func(first node.UnitID, n int) {
+		for id := first; id < first+node.UnitID(n); id++ {
 			ids = append(ids, id)
 		}
 	})
@@ -198,7 +198,7 @@ func (p *Pager) PoolDrainRegion(lo, hi node.PageID) []node.PageID {
 // In-memory only: after a reboot the ledger is empty and windows
 // re-qualify at the bootstrap cadence, which is correct (their
 // contents may have any shape by then).
-func (p *Pager) MarkPacked(lo, hi node.PageID) {
+func (p *Pager) MarkPacked(lo, hi node.UnitID) {
 	// Sorted insertion. Non-overlap is guaranteed by the CHOOSER, not
 	// here: DefragTarget excludes every window overlapping a ledger
 	// entry, so a mark's range can never span a live one (being
@@ -206,7 +206,7 @@ func (p *Pager) MarkPacked(lo, hi node.PageID) {
 	// inPacked binary-searches, and the ledger is consulted on
 	// allocation paths hot enough that a linear scan measured 69% of
 	// all CPU under churn.
-	i, _ := slices.BinarySearchFunc(p.packed, lo, func(r pageRange, k node.PageID) int {
+	i, _ := slices.BinarySearchFunc(p.packed, lo, func(r pageRange, k node.UnitID) int {
 		return int(r.lo) - int(k)
 	})
 	p.packed = slices.Insert(p.packed, i, pageRange{lo: lo, hi: hi})
@@ -216,10 +216,10 @@ func (p *Pager) MarkPacked(lo, hi node.PageID) {
 // window — consulted by defrag placement (barred) and by the ledger
 // tests; ordinary demand consumes packs like any run (absorption IS
 // consumption) and TRIMS the ledger as it does.
-func (p *Pager) inPacked(first, hi node.PageID) bool {
+func (p *Pager) inPacked(first, hi node.UnitID) bool {
 	// Binary search over the sorted, non-overlapping ledger: the only
 	// candidate is the last entry starting at or before hi.
-	i, _ := slices.BinarySearchFunc(p.packed, hi, func(r pageRange, k node.PageID) int {
+	i, _ := slices.BinarySearchFunc(p.packed, hi, func(r pageRange, k node.UnitID) int {
 		return int(r.lo) - int(k)
 	})
 	// p.packed[i-1].lo < hi (all entries before i start below hi);
@@ -232,7 +232,7 @@ func (p *Pager) inPacked(first, hi node.PageID) bool {
 // slice's own vacated pages, already in the retire set (they unify
 // with the drained frees at compose) but invisible to the pool
 // drain, and the completion check must count them.
-func (p *Pager) RetiredInRange(lo, hi node.PageID) int {
+func (p *Pager) RetiredInRange(lo, hi node.UnitID) int {
 	n := 0
 	for _, id := range p.retired {
 		if id >= lo && id < hi {
@@ -253,7 +253,7 @@ func (p *Pager) RetiredInRange(lo, hi node.PageID) int {
 // into a last-resort class that then starved absorption entirely:
 // packs lost every preference contest to transient churn and the
 // pin residual never drained.
-func (p *Pager) strikePacked(lo, hi node.PageID) {
+func (p *Pager) strikePacked(lo, hi node.UnitID) {
 	kept := make([]pageRange, 0, len(p.packed)+1)
 	for _, r := range p.packed {
 		if r.hi <= lo || r.lo >= hi {

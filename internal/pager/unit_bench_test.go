@@ -60,10 +60,10 @@ func benchFragmentedPool(p *Pager) { benchComb(p, 2048, 8, 7) }
 // (frontier release would otherwise drain the fixture at the first
 // commit and the arm would measure release oscillation, not
 // serving).
-func benchComb(p *Pager, region, stride, width node.PageID) {
+func benchComb(p *Pager, region, stride, width node.UnitID) {
 	base := p.highWater
 	p.highWater += region + 8
-	for f := node.PageID(0); f+stride <= region; f += stride {
+	for f := node.UnitID(0); f+stride <= region; f += stride {
 		p.poolAdd(base+f+1, int(width))
 	}
 }
@@ -122,20 +122,20 @@ func BenchmarkUnitChurn(b *testing.B) {
 				if shape == "frag" {
 					benchFragmentedPool(p)
 				}
-				retireRun := func(id node.PageID, n int) {
+				retireRun := func(id node.UnitID, n int) {
 					for u := 0; u < n; u++ {
-						p.Retire(id + node.PageID(u))
+						p.Retire(id + node.UnitID(u))
 					}
 				}
-				var gen1, gen2 []node.PageID // one and two commits old
+				var gen1, gen2 []node.UnitID // one and two commits old
 				// sample, when non-nil, receives the pool-run count
 				// right after the alloc phase — the moment the placer
 				// actually saw the pool (it drains to the log at
 				// commit and refills by pulls, so any other sampling
 				// point reads empty).
 				iter := func(sample *int) {
-					ids := make([]node.PageID, 0, len(sizes))
-					var last node.PageID
+					ids := make([]node.UnitID, 0, len(sizes))
+					var last node.UnitID
 					for _, n := range sizes {
 						id, buf := p.AllocRun(n)
 						buf[0] = 0x05

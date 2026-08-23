@@ -40,7 +40,7 @@ func sepCorpora() []sepCorpus {
 		for i := stride; i < len(c.Entries); i += stride {
 			sc.Seps = append(sc.Seps, Sep{
 				Key: minSeparator(c.Entries[i-1].Key, c.Entries[i].Key),
-				Ptr: PageID(0x1000 + i),
+				Ptr: UnitID(0x1000 + i),
 			})
 		}
 		for _, e := range c.Entries {
@@ -68,7 +68,7 @@ func branchName(b branch) string {
 }
 
 // sepOracle returns the expected child for key over the fitted separators.
-func sepOracle(seps []Sep, p0 PageID, key []byte) PageID {
+func sepOracle(seps []Sep, p0 UnitID, key []byte) UnitID {
 	idx := sort.Search(len(seps), func(i int) bool {
 		return bytes.Compare(seps[i].Key, key) > 0
 	})
@@ -83,7 +83,7 @@ func sepOracle(seps []Sep, p0 PageID, key []byte) PageID {
 // (equality edges), and synthetic probes below, between, and above the
 // separator range.
 func TestBranchDescend(t *testing.T) {
-	const p0 = PageID(0x0fff)
+	const p0 = UnitID(0x0fff)
 	for _, b := range branchLayouts() {
 		for _, c := range sepCorpora() {
 			cfg := testConfig(0)
@@ -140,7 +140,7 @@ func TestBranchDescend(t *testing.T) {
 // set exactly like the model and that self-routing holds for every
 // resident separator.
 func TestBranchSplice(t *testing.T) {
-	const p0 = PageID(0x0fff)
+	const p0 = UnitID(0x0fff)
 	for _, b := range branchLayouts() {
 		for _, c := range sepCorpora() {
 			cfg := testConfig(0)
@@ -206,7 +206,7 @@ func TestBranchSplice(t *testing.T) {
 	}
 }
 
-func verifyBranch(t *testing.T, cfg *Config, b branch, page []byte, model []Sep, p0 PageID, probes [][]byte, op int) {
+func verifyBranch(t *testing.T, cfg *Config, b branch, page []byte, model []Sep, p0 UnitID, probes [][]byte, op int) {
 	t.Helper()
 	if pageCount(page) != len(model) {
 		t.Fatalf("op %d: page count %d, model %d", op, pageCount(page), len(model))
@@ -455,7 +455,7 @@ func TestBranchGoldenEncoding(t *testing.T) {
 			t.Fatalf("record 0: off %d kl %d key %q", off, kl, page[off:off+kl])
 		}
 		// Cell: full separator bytes then the 8-byte child pointer.
-		if got := PageID(le.Uint64(page[off+kl:])); got != 0x1111 {
+		if got := UnitID(le.Uint64(page[off+kl:])); got != 0x1111 {
 			t.Fatalf("cell 0 pointer %#x", got)
 		}
 		if pagePrefix(page) != 0 {
@@ -495,8 +495,8 @@ func TestBranchGoldenEncoding(t *testing.T) {
 		}
 		// Pointer array below the prefix: 3 children then prefix.
 		ptrBase := ce - p - 8*3
-		for i, w := range []PageID{0x1111, 0x2222, 0x3333} {
-			if got := PageID(le.Uint64(page[ptrBase+8*i:])); got != w {
+		for i, w := range []UnitID{0x1111, 0x2222, 0x3333} {
+			if got := UnitID(le.Uint64(page[ptrBase+8*i:])); got != w {
 				t.Fatalf("ptr %d = %#x, want %#x", i, got, w)
 			}
 		}
@@ -509,7 +509,7 @@ func FuzzBranchSplice(f *testing.F) {
 	f.Add([]byte{0x02, 0x41, 0x11, 0x03, 0x42, 0x22})
 	f.Add([]byte{0xaa, 0x55, 0x01, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60})
 	f.Fuzz(func(t *testing.T, data []byte) {
-		const p0 = PageID(0x0fff)
+		const p0 = UnitID(0x0fff)
 		for _, b := range branchLayouts() {
 			cfg := testConfig(0)
 			page := make([]byte, cfg.PageSize)
@@ -526,7 +526,7 @@ func FuzzBranchSplice(f *testing.F) {
 					if exact {
 						continue
 					}
-					s := Sep{Key: key, Ptr: PageID(0x100 + int(a)<<8 + int(v))}
+					s := Sep{Key: key, Ptr: UnitID(0x100 + int(a)<<8 + int(v))}
 					if b.InsertSep(cfg, page, s, nil) {
 						model = slices.Insert(model, idx, s)
 					}

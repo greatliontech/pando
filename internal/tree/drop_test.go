@@ -12,7 +12,7 @@ import (
 // reachable collects every page id the tree references: interior and
 // leaf pages plus whole extent runs (key and value), the exact set
 // Drop must retire.
-func reachable(t *testing.T, tr *Tree) map[node.PageID]int {
+func reachable(t *testing.T, tr *Tree) map[node.UnitID]int {
 	t.Helper()
 	got, _ := auditWalk(t, tr)
 	return got
@@ -31,19 +31,19 @@ func sepExtentCount(t *testing.T, tr *Tree) int {
 // a shared enumerator would let a production gap hide in its own
 // oracle. Returns per-page visit counts and the extent-backed
 // separator tally.
-func auditWalk(t *testing.T, tr *Tree) (map[node.PageID]int, int) {
+func auditWalk(t *testing.T, tr *Tree) (map[node.UnitID]int, int) {
 	t.Helper()
 	seps := 0
-	got := map[node.PageID]int{}
-	var addExtent func(head node.PageID, contentLen uint64)
-	addExtent = func(head node.PageID, contentLen uint64) {
+	got := map[node.UnitID]int{}
+	var addExtent func(head node.UnitID, contentLen uint64)
+	addExtent = func(head node.UnitID, contentLen uint64) {
 		n := 1 + extFollowers(tr.cfg.PageSize, contentLen)
 		for i := 0; i < n; i++ {
-			got[head+node.PageID(i)]++
+			got[head+node.UnitID(i)]++
 		}
 	}
-	var rec func(id node.PageID, depth int)
-	rec = func(id node.PageID, depth int) {
+	var rec func(id node.UnitID, depth int)
+	rec = func(id node.UnitID, depth int) {
 		if depth > maxDepth {
 			t.Fatal("depth")
 		}
@@ -79,11 +79,11 @@ func auditWalk(t *testing.T, tr *Tree) (map[node.PageID]int, int) {
 						if sb == nil {
 							t.Fatalf("chain page %d unreadable", sid)
 						}
-						sid = node.PageID(binary.LittleEndian.Uint64(sb[12:20]))
+						sid = node.UnitID(binary.LittleEndian.Uint64(sb[12:20]))
 					}
 				}
 			}
-			kids := []node.PageID{tr.branch.Ptr0(&tr.cfg, b)}
+			kids := []node.UnitID{tr.branch.Ptr0(&tr.cfg, b)}
 			tr.branch.DecodeAll(&tr.cfg, b, &kb, func(s node.Sep) {
 				if s.KeyExt != nil {
 					seps++
@@ -125,7 +125,7 @@ func TestDropConservation(t *testing.T) {
 				// retire set is empty, so afterwards retired == reachable.
 				tr2 := NewWriter(cfg, lc.leaf, lc.branch, tr.Root(), m, nil)
 				want := reachable(t, tr2)
-				before := map[node.PageID]int{}
+				before := map[node.UnitID]int{}
 				for id, n := range m.retired {
 					before[id] = n
 				}
@@ -209,7 +209,7 @@ func dropConservationSidecar(t *testing.T, depth int) {
 	if sidecars == 0 {
 		t.Fatal("workload armed no sidecars; the fixture exercises nothing")
 	}
-	before := map[node.PageID]int{}
+	before := map[node.UnitID]int{}
 	for id, n := range m.retired {
 		before[id] = n
 	}

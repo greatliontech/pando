@@ -41,7 +41,7 @@ func (BranchBuffered) Type() byte { return PageBranchSegBuffer }
 // foreign-page guard must accept THIS layout's type byte — the promoted
 // form would panic on every buffered page (found by the Branch-contract
 // conformance test the moment the layout joined).
-func (l BranchBuffered) SetChild(c *Config, page []byte, idx int, child PageID) {
+func (l BranchBuffered) SetChild(c *Config, page []byte, idx int, child UnitID) {
 	segbSetChild(c, page, l.Type(), idx, child)
 }
 
@@ -204,7 +204,7 @@ func fenceSkip(page []byte, fb int, key []byte) bool {
 // Build encodes the separators exactly as the segregated layout does,
 // stamps the buffered type byte, records the fence choice in the flags
 // byte, and initializes the buffer window when the gap can hold it.
-func (l BranchBuffered) Build(c *Config, page []byte, ps []Sep, p0 PageID) int {
+func (l BranchBuffered) Build(c *Config, page []byte, ps []Sep, p0 UnitID) int {
 	n := segbBuildInto(c, page, ps, p0, l.Type())
 	if c.BufferFence {
 		page[1] |= flagBufferFence
@@ -292,12 +292,12 @@ func SidecarAt(c *Config, side []byte, i int) Msg {
 // Drain APIs: the sidecar page may be a committed page that must never
 // be rewritten, so the tree collects messages read-only, resets the
 // (writable) branch page here, and retires the sidecar wholesale.
-func (l BranchBuffered) ResetBuffer(c *Config, page []byte) (side PageID, hadSide bool) {
+func (l BranchBuffered) ResetBuffer(c *Config, page []byte) (side UnitID, hadSide bool) {
 	if pageType(page) != l.Type() {
 		return 0, false
 	}
 	if page[1]&flagBufferSidecar != 0 {
-		side, hadSide = PageID(le.Uint64(page[sidOff(c, page):])), true
+		side, hadSide = UnitID(le.Uint64(page[sidOff(c, page):])), true
 		page[1] &^= flagBufferSidecar
 	}
 	if _, hi, ok := bufWindow(c, page); ok {
@@ -351,11 +351,11 @@ func sidOff(c *Config, page []byte) int {
 }
 
 // Sidecar returns the linked sidecar page id, if any.
-func (l BranchBuffered) Sidecar(c *Config, page []byte) (PageID, bool) {
+func (l BranchBuffered) Sidecar(c *Config, page []byte) (UnitID, bool) {
 	if pageType(page) != l.Type() || page[1]&flagBufferSidecar == 0 {
 		return 0, false
 	}
-	return PageID(le.Uint64(page[sidOff(c, page):])), true
+	return UnitID(le.Uint64(page[sidOff(c, page):])), true
 }
 
 // SetSidecar links a sidecar page. It requires an empty buffer (the id
@@ -363,7 +363,7 @@ func (l BranchBuffered) Sidecar(c *Config, page []byte) (PageID, bool) {
 // non-empty page would silently violate the strictly-newer invariant),
 // and a window that stays legal after the 8-byte shrink; false leaves
 // the page unchanged.
-func (l BranchBuffered) SetSidecar(c *Config, page []byte, side []byte, id PageID) bool {
+func (l BranchBuffered) SetSidecar(c *Config, page []byte, side []byte, id UnitID) bool {
 	if pageType(page) != l.Type() || page[1]&flagBufferSidecar != 0 {
 		return false
 	}
@@ -394,7 +394,7 @@ func FenceCarrying(page []byte) bool {
 // copy-on-write shadow of a sidecar page changes its id while the run
 // contents (and so the buffer window) stay untouched. False when the
 // page carries no sidecar link.
-func (l BranchBuffered) RelinkSidecar(c *Config, page []byte, id PageID) bool {
+func (l BranchBuffered) RelinkSidecar(c *Config, page []byte, id UnitID) bool {
 	if pageType(page) != l.Type() || page[1]&flagBufferSidecar == 0 {
 		return false
 	}
@@ -436,17 +436,17 @@ func InitSidecar(c *Config, side []byte) {
 
 // SidecarNext returns the chain link — the next-older sidecar's page
 // id, 0 at the chain end.
-func SidecarNext(side []byte) PageID {
+func SidecarNext(side []byte) UnitID {
 	if pageType(side) != PageBufferSidecar {
 		return 0
 	}
-	return PageID(le.Uint64(side[headerSize:]))
+	return UnitID(le.Uint64(side[headerSize:]))
 }
 
 // SetSidecarNext writes the chain link. Legal only on a typed sidecar
 // page; the caller owns chain-order correctness (the linked page's
 // run must be strictly older).
-func SetSidecarNext(side []byte, id PageID) bool {
+func SetSidecarNext(side []byte, id UnitID) bool {
 	if pageType(side) != PageBufferSidecar {
 		return false
 	}

@@ -37,7 +37,7 @@ const MaxNodeSizeExp = 6
 
 // RegRecord is one registry entry: a tree's root and configuration.
 type RegRecord struct {
-	Root        node.PageID
+	Root        node.UnitID
 	SuffixWidth uint16
 	GroupTarget uint8
 	LeafType    byte
@@ -99,7 +99,7 @@ func DecodeRegRecord(b []byte) (RegRecord, error) {
 		return RegRecord{}, fmt.Errorf("%w: registry record carries flush policy %#x on non-buffered branch type %#x", ErrCorrupt, b[13], b[12])
 	}
 	return RegRecord{
-		Root:        node.PageID(le.Uint64(b[0:])),
+		Root:        node.UnitID(le.Uint64(b[0:])),
 		SuffixWidth: le.Uint16(b[8:]),
 		GroupTarget: b[10],
 		LeafType:    b[11],

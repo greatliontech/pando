@@ -46,7 +46,7 @@ func TestLeafDecodePathsAgree(t *testing.T) {
 			leaves := 0
 			bothExtents := 0
 			var walkErr error
-			err := rd.Reach(func(id node.PageID) {
+			err := rd.Reach(func(id node.UnitID) {
 				b := rd.r.Page(id)
 				if b == nil || node.TypeOf(b) != rd.leaf.Type() || walkErr != nil {
 					return
@@ -90,7 +90,7 @@ func TestLeafDecodePathsAgree(t *testing.T) {
 						}
 					}
 				}
-			}, func(node.PageID, int) {})
+			}, func(node.UnitID, int) {})
 			if err != nil {
 				t.Fatal(err)
 			}

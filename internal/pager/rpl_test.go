@@ -17,7 +17,7 @@ func xxh3Sum(b []byte) uint64 { return xxh3.Hash(b) }
 // retireCommit builds one batch: allocate fresh pages for root work,
 // retire the given ids, commit. Returns the id of the one page it
 // allocated (the published "root").
-func retireCommit(t *testing.T, p *Pager, retire ...node.PageID) node.PageID {
+func retireCommit(t *testing.T, p *Pager, retire ...node.UnitID) node.UnitID {
 	t.Helper()
 	id, buf := p.AllocRun(1)
 	buf[0] = 0x01
@@ -40,7 +40,7 @@ func TestReuseRoundTrip(t *testing.T) {
 	}
 	defer p.Close()
 	// Seed: three committed pages to retire later.
-	var seeds []node.PageID
+	var seeds []node.UnitID
 	for i := 0; i < 3; i++ {
 		seeds = append(seeds, retireCommit(t, p))
 	}
@@ -49,9 +49,9 @@ func TestReuseRoundTrip(t *testing.T) {
 	// page can cycle on segment duty indefinitely — accounted, just
 	// never handed to data).
 	retireCommit(t, p, seeds...)
-	got := map[node.PageID]bool{}
-	var hwMid node.PageID
-	last := node.PageID(0)
+	got := map[node.UnitID]bool{}
+	var hwMid node.UnitID
+	last := node.UnitID(0)
 	for i := 0; i < 24; i++ {
 		id, buf := p.AllocRun(1)
 		buf[0] = 0x01
@@ -112,7 +112,7 @@ func TestReuseRespectsFloor(t *testing.T) {
 	p.Snapshot()
 	s.Release(stp)
 	// Released: the seed becomes eligible.
-	got := map[node.PageID]bool{}
+	got := map[node.UnitID]bool{}
 	for i := 0; i < 4; i++ {
 		id, buf := p.AllocRun(1)
 		buf[0] = 0x01
@@ -129,10 +129,10 @@ func TestReuseRespectsFloor(t *testing.T) {
 
 // rplListed decodes the durable chain and returns every listed page id
 // at or after the cursor, plus the segment pages themselves.
-func rplListed(t *testing.T, p *Pager) (listed map[node.PageID]bool, segs map[node.PageID]bool) {
+func rplListed(t *testing.T, p *Pager) (listed map[node.UnitID]bool, segs map[node.UnitID]bool) {
 	t.Helper()
-	listed = map[node.PageID]bool{}
-	segs = map[node.PageID]bool{}
+	listed = map[node.UnitID]bool{}
+	segs = map[node.UnitID]bool{}
 	for si, seg := range p.rpl {
 		segs[seg.id] = true
 		ents := seg.entries
@@ -141,7 +141,7 @@ func rplListed(t *testing.T, p *Pager) (listed map[node.PageID]bool, segs map[no
 		}
 		for _, e := range ents {
 			for i := uint32(0); i < e.count; i++ {
-				id := e.first + node.PageID(i)
+				id := e.first + node.UnitID(i)
 				if listed[id] {
 					t.Fatalf("page %d listed twice in the RPL", id)
 				}
@@ -163,19 +163,19 @@ func TestConservationAccounting(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer p.Close()
-	live := map[node.PageID]bool{}
+	live := map[node.UnitID]bool{}
 	rng := uint64(0x9E3779B97F4A7C15)
 	next := func(n int) int { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; return int(rng % uint64(n)) }
 	for round := 0; round < 60; round++ {
 		// Allocate 1-4 pages, retire a random subset of live ones.
-		var last node.PageID
+		var last node.UnitID
 		for i := 0; i < 1+next(4); i++ {
 			id, buf := p.AllocRun(1)
 			buf[0] = 0x01
 			live[id] = true
 			last = id
 		}
-		var retire []node.PageID
+		var retire []node.UnitID
 		for id := range live {
 			if len(retire) >= 3 {
 				break
@@ -200,7 +200,7 @@ func TestConservationAccounting(t *testing.T) {
 		if got, want := p.ListedUnits(), uint64(len(listed)); got != want {
 			t.Fatalf("round %d: ListedUnits %d, walked chain lists %d", round, got, want)
 		}
-		for id := p.metaUnits(); id < node.PageID(p.meta.HighWater); id++ {
+		for id := p.metaUnits(); id < node.UnitID(p.meta.HighWater); id++ {
 			inLive, inListed, inSeg := live[id], listed[id], segs[id]
 			n := 0
 			for _, b := range []bool{inLive, inListed, inSeg} {
@@ -226,7 +226,7 @@ func TestReopenReuseContinuity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var seeds []node.PageID
+	var seeds []node.UnitID
 	for i := 0; i < 3; i++ {
 		seeds = append(seeds, retireCommit(t, p))
 	}
@@ -240,8 +240,8 @@ func TestReopenReuseContinuity(t *testing.T) {
 	}
 	defer rp.Close()
 	hwAtOpen := rp.highWater
-	got := map[node.PageID]bool{}
-	last := node.PageID(0)
+	got := map[node.UnitID]bool{}
+	last := node.UnitID(0)
 	for i := 0; i < 16; i++ {
 		id, buf := rp.AllocRun(1)
 		buf[0] = 0x01
@@ -280,16 +280,16 @@ func TestQuarantineNeverHalts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var seeds []node.PageID
+	var seeds []node.UnitID
 	for i := 0; i < 3; i++ {
 		seeds = append(seeds, retireCommit(t, p))
 	}
 	retireCommit(t, p, seeds...)
-	tail := node.PageID(p.meta.RPLTail)
+	tail := node.UnitID(p.meta.RPLTail)
 	if tail == 0 {
 		t.Fatal("no RPL tail after retiring commits")
 	}
-	root := node.PageID(p.meta.Root)
+	root := node.UnitID(p.meta.Root)
 	if err := p.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -403,7 +403,7 @@ func TestCommitRetryReusesComposition(t *testing.T) {
 
 // commitChurn is one reuse-churn generation: allocate a 2-page run
 // with gen-tagged payloads, retire the previous run, commit.
-func commitChurn(t *testing.T, p *Pager, gen int, prev node.PageID) (node.PageID, error) {
+func commitChurn(t *testing.T, p *Pager, gen int, prev node.UnitID) (node.UnitID, error) {
 	t.Helper()
 	id, buf := p.AllocRun(2)
 	copy(buf[:p.UnitSize()], payload(p.UnitSize(), gen, 0))
@@ -429,7 +429,7 @@ func TestCrashScheduleWithReuse(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	prev := node.PageID(0)
+	prev := node.UnitID(0)
 	for gen := 1; gen <= gens; gen++ {
 		root, err := commitChurn(t, p, gen, prev)
 		if err != nil {
@@ -451,7 +451,7 @@ func TestCrashScheduleWithReuse(t *testing.T) {
 			p, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, VFS: v, Checksums: true})
 			maxDurable := 0
 			if err == nil {
-				prev := node.PageID(0)
+				prev := node.UnitID(0)
 				for gen := 1; gen <= gens; gen++ {
 					root, err := commitChurn(t, p, gen, prev)
 					if err != nil {
@@ -489,11 +489,11 @@ func TestCrashScheduleWithReuse(t *testing.T) {
 					// The trailing 8 bytes are the page digest Commit
 					// stamped over the payload; content is everything
 					// before them.
-					b := rp.Page(root + node.PageID(idx))
+					b := rp.Page(root + node.UnitID(idx))
 					if b == nil || !bytes.Equal(b[:4096-8], payload(4096, gen, idx)[:4096-8]) {
 						t.Fatalf("crashAt %d tear %d: gen %d page %d torn or lost", crashAt, tear, gen, idx)
 					}
-					if err := rp.VerifyPage(root + node.PageID(idx)); err != nil {
+					if err := rp.VerifyPage(root + node.UnitID(idx)); err != nil {
 						t.Fatalf("crashAt %d tear %d: gen %d page %d digest: %v", crashAt, tear, gen, idx, err)
 					}
 				}
@@ -505,7 +505,7 @@ func TestCrashScheduleWithReuse(t *testing.T) {
 			// is exactly one of live (the recovered run), RPL-listed, or
 			// a segment page.
 			listed, segs := rplListed(t, rp)
-			for id := rp.metaUnits(); id < node.PageID(rp.Meta().HighWater); id++ {
+			for id := rp.metaUnits(); id < node.UnitID(rp.Meta().HighWater); id++ {
 				live := root != 0 && (id == root || id == root+1)
 				n := 0
 				for _, b := range []bool{live, listed[id], segs[id]} {
@@ -543,7 +543,7 @@ func TestReusedPageDigestFresh(t *testing.T) {
 	}
 	retireCommit(t, p, seed)
 	// Reuse the seed for a new version.
-	var got node.PageID
+	var got node.UnitID
 	for i := 0; i < 6; i++ {
 		id, buf := p.AllocRun(1)
 		buf[0] = 0x01
@@ -589,7 +589,7 @@ func TestQuarantineCycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	// A fragmented retirement wide enough for two segments (cap 145).
-	var frag []node.PageID
+	var frag []node.UnitID
 	for i := 0; i < 500; i++ {
 		id, buf := p.AllocRun(1)
 		buf[0] = 0x01
@@ -601,7 +601,7 @@ func TestQuarantineCycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	p.Snapshot()
-	var retire []node.PageID
+	var retire []node.UnitID
 	for i := 1; i < len(frag); i += 2 {
 		retire = append(retire, frag[i])
 	}
@@ -610,7 +610,7 @@ func TestQuarantineCycle(t *testing.T) {
 	if len(p.rpl) < 2 {
 		t.Fatalf("fixture needs a multi-segment chain, got %d", len(p.rpl))
 	}
-	tail := node.PageID(p.meta.RPLTail)
+	tail := node.UnitID(p.meta.RPLTail)
 	if err := p.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -648,14 +648,14 @@ func TestConservationLargeChurn(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer p.Close()
-	live := map[node.PageID]bool{}
-	var liveOrder []node.PageID
+	live := map[node.UnitID]bool{}
+	var liveOrder []node.UnitID
 	for round := 0; round < 14; round++ {
 		// Allocate a few hundred pages, retire a few hundred of the
 		// oldest live ones — counts tuned around the 145-entry segment
 		// capacity, crossing it in both directions.
 		allocN := 180 + (round%3)*120 // 180, 300, 420
-		var last node.PageID
+		var last node.UnitID
 		for i := 0; i < allocN; i++ {
 			id, buf := p.AllocRun(1)
 			buf[0] = 0x01
@@ -666,7 +666,7 @@ func TestConservationLargeChurn(t *testing.T) {
 			last = id
 		}
 		retireN := min(len(liveOrder)-1, 150+(round%4)*110) // up to 480
-		var retire []node.PageID
+		var retire []node.UnitID
 		kept := liveOrder[:0]
 		for _, id := range liveOrder {
 			if len(retire) < retireN && id != last && live[id] {
@@ -678,14 +678,14 @@ func TestConservationLargeChurn(t *testing.T) {
 				kept = append(kept, id)
 			}
 		}
-		liveOrder = append([]node.PageID(nil), kept...)
+		liveOrder = append([]node.UnitID(nil), kept...)
 		p.Retire(retire...)
 		if err := p.Commit(last); err != nil {
 			t.Fatal(err)
 		}
 		p.Snapshot()
 		listed, segs := rplListed(t, p)
-		for id := p.metaUnits(); id < node.PageID(p.meta.HighWater); id++ {
+		for id := p.metaUnits(); id < node.UnitID(p.meta.HighWater); id++ {
 			n := 0
 			for _, b := range []bool{live[id], listed[id], segs[id]} {
 				if b {
@@ -718,7 +718,7 @@ func TestConservationPeelBoundary(t *testing.T) {
 			runBuf[i*4096] = 0x01
 		}
 		// A fragmented field: 2*retireN pages, odds to be retired.
-		frag := make([]node.PageID, 0, 2*retireN)
+		frag := make([]node.UnitID, 0, 2*retireN)
 		for i := 0; i < 2*retireN; i++ {
 			id, buf := p.AllocRun(1)
 			buf[0] = 0x01
@@ -730,18 +730,18 @@ func TestConservationPeelBoundary(t *testing.T) {
 			t.Fatal(err)
 		}
 		p.Snapshot()
-		live := map[node.PageID]bool{root: true}
+		live := map[node.UnitID]bool{root: true}
 		for i := 0; i < 8; i++ {
-			live[runFirst+node.PageID(i)] = true
+			live[runFirst+node.UnitID(i)] = true
 		}
 		for _, id := range frag {
 			live[id] = true
 		}
 		// Retire the adjacent run: one log entry, a future pool run.
-		var runIDs []node.PageID
+		var runIDs []node.UnitID
 		for i := 0; i < 8; i++ {
-			runIDs = append(runIDs, runFirst+node.PageID(i))
-			delete(live, runFirst+node.PageID(i))
+			runIDs = append(runIDs, runFirst+node.UnitID(i))
+			delete(live, runFirst+node.UnitID(i))
 		}
 		root2, rb2 := p.AllocRun(1)
 		rb2[0] = 0x01
@@ -755,7 +755,7 @@ func TestConservationPeelBoundary(t *testing.T) {
 		p.Snapshot()
 		// Fragmented retirement at the swept count: odds only, so no
 		// two retired ids are adjacent — one entry each.
-		var retire []node.PageID
+		var retire []node.UnitID
 		for i := 1; i < len(frag) && len(retire) < retireN; i += 2 {
 			retire = append(retire, frag[i])
 			delete(live, frag[i])
@@ -781,7 +781,7 @@ func TestConservationPeelBoundary(t *testing.T) {
 		}
 		p.Snapshot()
 		listed, segs := rplListed(t, p)
-		for id := p.metaUnits(); id < node.PageID(p.meta.HighWater); id++ {
+		for id := p.metaUnits(); id < node.UnitID(p.meta.HighWater); id++ {
 			n := 0
 			for _, b := range []bool{live[id], listed[id], segs[id]} {
 				if b {
@@ -807,7 +807,7 @@ func TestQuarantineSeqOrder(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var frag []node.PageID
+	var frag []node.UnitID
 	for i := 0; i < 500; i++ {
 		id, buf := p.AllocRun(1)
 		buf[0] = 0x01
@@ -819,7 +819,7 @@ func TestQuarantineSeqOrder(t *testing.T) {
 		t.Fatal(err)
 	}
 	p.Snapshot()
-	var retire []node.PageID
+	var retire []node.UnitID
 	for i := 1; i < len(frag); i += 2 {
 		retire = append(retire, frag[i])
 	}
@@ -827,7 +827,7 @@ func TestQuarantineSeqOrder(t *testing.T) {
 	if len(p.rpl) < 2 {
 		t.Fatalf("fixture needs a multi-segment chain, got %d", len(p.rpl))
 	}
-	head := node.PageID(p.meta.RPLHead)
+	head := node.UnitID(p.meta.RPLHead)
 	if err := p.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -1026,7 +1026,7 @@ func TestMapHintsBounds(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Grow the file a little past the fresh state.
-	var last node.PageID
+	var last node.UnitID
 	for i := 0; i < 20; i++ {
 		id, buf := p.AllocRun(1)
 		buf[0] = 0x02
@@ -1087,7 +1087,7 @@ func TestOpenRejectsMaxSizeBelowFrontier(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var last node.PageID
+	var last node.UnitID
 	for i := 0; i < 20; i++ {
 		id, buf := p.AllocRun(1)
 		buf[0] = 0x02
@@ -1200,7 +1200,7 @@ func TestListedPagesSurface(t *testing.T) {
 	// and resets the skip.
 	// Non-adjacent pages so the runs cannot coalesce: every other
 	// allocated page is retired.
-	var seeds []node.PageID
+	var seeds []node.UnitID
 	for i := 0; i < 480; i++ {
 		id := retireCommit(t, p)
 		if i%2 == 0 {
@@ -1271,7 +1271,7 @@ func TestRPLReachBatchCursor(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer p.Close()
-	var seeds []node.PageID
+	var seeds []node.UnitID
 	for i := 0; i < 480; i++ {
 		id := retireCommit(t, p)
 		if i%2 == 0 {
@@ -1292,13 +1292,13 @@ func TestRPLReachBatchCursor(t *testing.T) {
 	if p.cursorSeg == 0 {
 		t.Fatalf("fixture: batch cursor still in the head segment (ent %d of %d)", p.cursorEnt, len(p.rpl[0].entries))
 	}
-	got := map[node.PageID]int{}
-	p.RPLReach(func(node.PageID) {}, func(first node.PageID, count int) {
+	got := map[node.UnitID]int{}
+	p.RPLReach(func(node.UnitID) {}, func(first node.UnitID, count int) {
 		for i := 0; i < count; i++ {
-			got[first+node.PageID(i)]++
+			got[first+node.UnitID(i)]++
 		}
 	})
-	want := map[node.PageID]int{}
+	want := map[node.UnitID]int{}
 	for si := p.cursorSeg; si < len(p.rpl); si++ {
 		start := 0
 		if si == p.cursorSeg {
@@ -1306,13 +1306,13 @@ func TestRPLReachBatchCursor(t *testing.T) {
 		}
 		for _, e := range p.rpl[si].entries[start:] {
 			for i := uint32(0); i < e.count; i++ {
-				want[e.first+node.PageID(i)]++
+				want[e.first+node.UnitID(i)]++
 			}
 		}
 	}
 	for _, r := range p.freePool {
 		for i := 0; i < r.n; i++ {
-			want[r.first+node.PageID(i)]++
+			want[r.first+node.UnitID(i)]++
 		}
 	}
 	if len(got) != len(want) {
@@ -1323,7 +1323,7 @@ func TestRPLReachBatchCursor(t *testing.T) {
 			t.Fatalf("page %d: RPLReach %d, walk %d", id, got[id], n)
 		}
 	}
-	if err := p.Commit(node.PageID(2)); err != nil { // publish to keep accounting whole
+	if err := p.Commit(node.UnitID(2)); err != nil { // publish to keep accounting whole
 		t.Fatal(err)
 	}
 }
@@ -1348,7 +1348,7 @@ func TestWrittenBytesAccounting(t *testing.T) {
 			defer p.Close()
 			winPages := 0
 			for round := 0; round < 6; round++ {
-				var last node.PageID
+				var last node.UnitID
 				for i := 0; i < 4+round; i++ {
 					id, buf := p.AllocRun(1)
 					buf[0] = 0x01

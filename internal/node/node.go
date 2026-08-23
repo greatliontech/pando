@@ -128,11 +128,11 @@ const (
 	entryKeyExt  = 0x04 // key overflows: resident first T bytes + 12-byte reference
 )
 
-// ExtentRunPages is an extent run's total page count — the head plus
+// ExtentRunUnits is an extent run's total page count — the head plus
 // content followers — for content bytes of payload. The one canonical
 // copy of the run geometry: reachability accounting, scrub
 // cross-checks, and relocation budgets all divide by it.
-func ExtentRunPages(pageSize int, content uint64) int {
+func ExtentRunUnits(pageSize int, content uint64) int {
 	return 1 + int((content+uint64(pageSize)-1)/uint64(pageSize))
 }
 
@@ -140,7 +140,7 @@ func ExtentRunPages(pageSize int, content uint64) int {
 // TotalLen u64 — value refs never sit in a search path, so the width is
 // free and no cap is forced on value size.
 type ExtentRef struct {
-	Page PageID
+	Page UnitID
 	Len  uint64
 }
 
@@ -148,7 +148,7 @@ type ExtentRef struct {
 // TotalLen u32 (the full key's length) — keys beyond 4 GiB are outside
 // any consumer's space, and the narrower field matters in search paths.
 type KeyExtentRef struct {
-	Page PageID
+	Page UnitID
 	Len  uint32
 }
 
@@ -187,7 +187,7 @@ func putValExt(dst []byte, r ExtentRef) {
 }
 
 func getValExt(src []byte) ExtentRef {
-	return ExtentRef{Page: PageID(le.Uint64(src[0:])), Len: le.Uint64(src[8:])}
+	return ExtentRef{Page: UnitID(le.Uint64(src[0:])), Len: le.Uint64(src[8:])}
 }
 
 func putKeyExt(dst []byte, r KeyExtentRef) {
@@ -196,7 +196,7 @@ func putKeyExt(dst []byte, r KeyExtentRef) {
 }
 
 func getKeyExt(src []byte) KeyExtentRef {
-	return KeyExtentRef{Page: PageID(le.Uint64(src[0:])), Len: le.Uint32(src[8:])}
+	return KeyExtentRef{Page: UnitID(le.Uint64(src[0:])), Len: le.Uint32(src[8:])}
 }
 
 // DeriveInlineT computes the inline threshold from the page geometry: the
@@ -305,7 +305,7 @@ type Scratch struct {
 
 type span struct {
 	ko, kl, vo, vl int
-	ptr            PageID // branch decode: the separator's child
+	ptr            UnitID // branch decode: the separator's child
 	ke             KeyExtentRef
 	ve             ExtentRef
 	hasKE, hasVE   bool

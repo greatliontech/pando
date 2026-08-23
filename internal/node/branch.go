@@ -20,8 +20,8 @@ import "bytes"
 // resets the pair to the empty interval; a consumer must not consult
 // branch bounds the tree has not yet maintained.
 
-// PageID names a page. The zero value is never a valid page.
-type PageID uint64
+// UnitID names a page. The zero value is never a valid page.
+type UnitID uint64
 
 // Sep is one separator and the child covering keys >= it (up to the next
 // separator). A non-nil KeyExt marks an overflow separator: Key holds the
@@ -30,7 +30,7 @@ type PageID uint64
 // of the directory record.
 type Sep struct {
 	Key    []byte
-	Ptr    PageID
+	Ptr    UnitID
 	KeyExt *KeyExtentRef
 }
 
@@ -45,19 +45,19 @@ const ovfMark = 0x8000
 // the buffered one included, satisfy the full set.
 type branch interface {
 	Type() byte
-	Build(c *Config, page []byte, ps []Sep, ptr0 PageID) int
-	Descend(c *Config, page []byte, key []byte, tc TailCompare) PageID
-	DescendIdx(c *Config, page []byte, key []byte, tc TailCompare) (int, PageID)
-	Ptr0(c *Config, page []byte) PageID
+	Build(c *Config, page []byte, ps []Sep, ptr0 UnitID) int
+	Descend(c *Config, page []byte, key []byte, tc TailCompare) UnitID
+	DescendIdx(c *Config, page []byte, key []byte, tc TailCompare) (int, UnitID)
+	Ptr0(c *Config, page []byte) UnitID
 	SepCount(c *Config, page []byte) int
 	SepAt(c *Config, page []byte, i int, kb *[]byte) Sep
-	SetChild(c *Config, page []byte, idx int, child PageID)
+	SetChild(c *Config, page []byte, idx int, child UnitID)
 	DecodeAll(c *Config, page []byte, kb *[]byte, sink func(s Sep))
 	InsertSep(c *Config, page []byte, s Sep, tc TailCompare) bool
 	DeleteSep(c *Config, page []byte, key []byte, tc TailCompare) (freed []ExtentRef, ok bool)
-	RemapSepExtents(c *Config, page []byte, remap func(PageID) (PageID, bool)) int
+	RemapSepExtents(c *Config, page []byte, remap func(UnitID) (UnitID, bool)) int
 	SepExtentRefs(c *Config, page []byte, keyExt func(KeyExtentRef))
-	Children(c *Config, page []byte, f func(PageID))
+	Children(c *Config, page []byte, f func(UnitID))
 }
 
 // Branch header slots (see the header comment in node.go for the common
@@ -71,16 +71,16 @@ func putCellTop(p []byte, v int)    { le.PutUint16(p[8:], uint16(v)) }
 // ptr0Off is the byte offset of the below-first-separator child pointer.
 func ptr0Off(c *Config) int { return c.contentStart() }
 
-func ptr0(c *Config, p []byte) PageID { return PageID(le.Uint64(p[ptr0Off(c):])) }
+func ptr0(c *Config, p []byte) UnitID { return UnitID(le.Uint64(p[ptr0Off(c):])) }
 
-func putPtr0(c *Config, p []byte, v PageID) { le.PutUint64(p[ptr0Off(c):], uint64(v)) }
+func putPtr0(c *Config, p []byte, v UnitID) { le.PutUint64(p[ptr0Off(c):], uint64(v)) }
 
 // branchStart is the first content byte of a branch page: past the header,
 // the optional suffix-bounds pair, and the ptr0 field.
 func branchStart(c *Config) int { return c.contentStart() + 8 }
 
 // putBranchHeader writes the shared branch header fields.
-func putBranchHeader(c *Config, p []byte, t byte, count, dataEnd, prefixLen int, p0 PageID) {
+func putBranchHeader(c *Config, p []byte, t byte, count, dataEnd, prefixLen int, p0 UnitID) {
 	putPageType(p, t)
 	le.PutUint16(p[2:], uint16(count))
 	le.PutUint16(p[6:], uint16(dataEnd))

@@ -183,7 +183,7 @@ func TestLoadDifferential(t *testing.T) {
 					// retired page is reachable — an over-retire frees a
 					// referenced page the moment reclamation reuses it.
 					reach := reachableSet(t, ld)
-					for id := node.PageID(1); id < ml.next; id++ {
+					for id := node.UnitID(1); id < ml.next; id++ {
 						if !reach[id] && ml.retired[id] == 0 {
 							t.Fatalf("page %d allocated by the load is neither reachable nor retired", id)
 						}
@@ -273,13 +273,13 @@ func scanCompare(t *testing.T, a, b *Tree, oracle map[string]string, rng *rand.R
 // included.
 func reachablePages(t *testing.T, tr *Tree) int { return len(reachableSet(t, tr)) }
 
-func reachableSet(t *testing.T, tr *Tree) map[node.PageID]bool {
+func reachableSet(t *testing.T, tr *Tree) map[node.UnitID]bool {
 	t.Helper()
 	// One audit-side walk serves every helper: reachable (drop_test)
 	// is the canonical copy, deliberately independent of the
 	// production visit — a shared enumerator would let a production
 	// gap hide in its own oracle.
-	set := map[node.PageID]bool{}
+	set := map[node.UnitID]bool{}
 	for id := range reachable(t, tr) {
 		set[id] = true
 	}
@@ -434,15 +434,15 @@ func testLoadSuffixBounds(t *testing.T, lc layoutCase) {
 		t.Fatal(err)
 	}
 	// Every branch's bounds must cover every child's.
-	var rec func(id node.PageID)
-	rec = func(id node.PageID) {
+	var rec func(id node.UnitID)
+	rec = func(id node.UnitID) {
 		b := tr.r.Page(id)
 		if node.TypeOf(b) == tr.leaf.Type() {
 			return
 		}
 		pmn, pmx := node.SuffixBounds(&tr.cfg, b)
 		var kb []byte
-		var kids []node.PageID
+		var kids []node.UnitID
 		kids = append(kids, tr.branch.Ptr0(&tr.cfg, b))
 		tr.branch.DecodeAll(&tr.cfg, b, &kb, func(s node.Sep) { kids = append(kids, s.Ptr) })
 		for _, k := range kids {

@@ -54,7 +54,7 @@ const (
 // pages at 4K) or come from decode, which validates the marker form.
 type rplEntry struct {
 	seq   uint64
-	first node.PageID
+	first node.UnitID
 	count uint32
 	alloc uint64
 }
@@ -76,7 +76,7 @@ func (e rplEntry) runCount() uint32 { return e.count &^ rplMarkerBit }
 // later seq cannot collide (REQ-reclaim-targeted).
 type markerKey struct {
 	seq   uint64
-	first node.PageID
+	first node.UnitID
 	count uint32
 }
 
@@ -115,8 +115,8 @@ func (p *Pager) consumedEntry(e rplEntry) bool {
 // in Pager.headSkip so cursor indexes stay absolute against the disk
 // encoding.
 type rplSeg struct {
-	id      node.PageID
-	prev    node.PageID
+	id      node.UnitID
+	prev    node.UnitID
 	entries []rplEntry
 }
 
@@ -134,7 +134,7 @@ func (p *Pager) rplCap() int {
 // decodeRPLSeg parses a segment page. Malformed pages (wrong type,
 // impossible count, out-of-order or zero-count entries) return an
 // error: the caller quarantines.
-func (p *Pager) decodeRPLSeg(id node.PageID, b []byte) (rplSeg, error) {
+func (p *Pager) decodeRPLSeg(id node.UnitID, b []byte) (rplSeg, error) {
 	if b == nil {
 		return rplSeg{}, fmt.Errorf("pager: rpl segment %d unreadable", id)
 	}
@@ -150,13 +150,13 @@ func (p *Pager) decodeRPLSeg(id node.PageID, b []byte) (rplSeg, error) {
 	if cnt > p.rplCap() {
 		return rplSeg{}, fmt.Errorf("pager: rpl segment %d count %d exceeds capacity", id, cnt)
 	}
-	s := rplSeg{id: id, prev: node.PageID(le.Uint64(b[8:])), entries: make([]rplEntry, cnt)}
+	s := rplSeg{id: id, prev: node.UnitID(le.Uint64(b[8:])), entries: make([]rplEntry, cnt)}
 	off := rplHeaderSize
 	var lastSeq uint64
 	for i := 0; i < cnt; i++ {
 		e := rplEntry{
 			seq:   le.Uint64(b[off:]),
-			first: node.PageID(le.Uint64(b[off+8:])),
+			first: node.UnitID(le.Uint64(b[off+8:])),
 			count: le.Uint32(b[off+16:]),
 			alloc: le.Uint64(b[off+20:]),
 		}
@@ -181,7 +181,7 @@ func (p *Pager) decodeRPLSeg(id node.PageID, b []byte) (rplSeg, error) {
 
 // encodeRPLSeg writes a segment into a page buffer. The digest trailer
 // is stamped by Commit like every non-follower page.
-func encodeRPLSeg(buf []byte, prev node.PageID, entries []rplEntry) {
+func encodeRPLSeg(buf []byte, prev node.UnitID, entries []rplEntry) {
 	// Deterministic files: recycled buffers carry undefined contents,
 	// and residue past the encoded entries would leak into the digest.
 	clear(buf)
@@ -207,14 +207,14 @@ func (p *Pager) loadRPL() {
 	p.rpl = nil
 	p.headSkip = 0
 	p.quarantined.Store(0)
-	tail := node.PageID(p.meta.RPLTail)
+	tail := node.UnitID(p.meta.RPLTail)
 	if tail == 0 {
 		p.rebuildSuppression()
 		return
 	}
-	head := node.PageID(p.meta.RPLHead)
+	head := node.UnitID(p.meta.RPLHead)
 	var chain []rplSeg // tail-first while walking
-	seen := map[node.PageID]bool{}
+	seen := map[node.UnitID]bool{}
 	id := tail
 	for {
 		if seen[id] {
@@ -435,7 +435,7 @@ func (p *Pager) poolHas(n int) bool {
 		if r.n < n {
 			continue
 		}
-		hi := r.first + node.PageID(r.n)
+		hi := r.first + node.UnitID(r.n)
 		if hi > p.highWater {
 			hi = p.highWater
 		}
@@ -457,8 +457,8 @@ const maintSegReserve = 8
 // segReserveUnits is the reserve in units: maintSegReserve SEGMENTS,
 // each a whole 4 KiB run — the denomination REQ-reclaim-log pins, so
 // a finer unit cannot silently shrink the reserve.
-func (p *Pager) segReserveUnits() node.PageID {
-	return node.PageID(maintSegReserve * p.blockUnits())
+func (p *Pager) segReserveUnits() node.UnitID {
+	return node.UnitID(maintSegReserve * p.blockUnits())
 }
 
 // MaintTailFree reports whether the page just below the allocation
@@ -479,7 +479,7 @@ func (p *Pager) MaintTailFree() bool {
 	// segment reserve, so the top reserve+1 pages must ALL be
 	// reclaimable — a lone free tip page (churn constantly frees one)
 	// can never release and must not trigger the drain.
-	need := p.segReserveUnits() + node.PageID(p.blockUnits())
+	need := p.segReserveUnits() + node.UnitID(p.blockUnits())
 	if p.highWater <= p.metaUnits()+need {
 		return false
 	}
@@ -503,9 +503,9 @@ func (p *Pager) MaintTailFree() bool {
 
 // maintPageReclaimable reports whether one page is pool-held or
 // listed floor-eligible in the newest few segments.
-func (p *Pager) maintPageReclaimable(tip node.PageID, getFloor func() uint64) bool {
+func (p *Pager) maintPageReclaimable(tip node.UnitID, getFloor func() uint64) bool {
 	for _, r := range p.poolRuns() {
-		if r.n > 0 && tip >= r.first && tip < r.first+node.PageID(r.n) {
+		if r.n > 0 && tip >= r.first && tip < r.first+node.UnitID(r.n) {
 			return true
 		}
 	}
@@ -538,7 +538,7 @@ func (p *Pager) maintPageReclaimable(tip node.PageID, getFloor func() uint64) bo
 			if p.consumedEntry(e) {
 				continue
 			}
-			if tip < e.first || tip >= e.first+node.PageID(e.count) {
+			if tip < e.first || tip >= e.first+node.UnitID(e.count) {
 				continue
 			}
 			return e.seq <= getFloor()
@@ -621,7 +621,7 @@ func (p *Pager) targetedTake(n int) bool {
 		if c.ent.seq > p.gateAnchor || pinBlocked(c.ent, p.gatePins) {
 			continue
 		}
-		hi := c.ent.first + node.PageID(c.ent.count)
+		hi := c.ent.first + node.UnitID(c.ent.count)
 		if hi > p.highWater {
 			hi = p.highWater
 		}
@@ -703,7 +703,7 @@ func (p *Pager) rebuildSuppression() {
 // not pool-side placement.) With bars set, only each run's servable
 // subranges are placeable; the barred remainder stays pooled (release
 // candidate or re-retired remainder — never handed out).
-func (p *Pager) poolTake(n int) (node.PageID, bool) {
+func (p *Pager) poolTake(n int) (node.UnitID, bool) {
 	// Ordinary demand serves lowest-first over EVERY run, packs
 	// included: absorption of a packed residual IS its consumption,
 	// and a class that deferred packs behind transient churn starved
@@ -739,13 +739,13 @@ func (p *Pager) poolTake(n int) (node.PageID, bool) {
 		return 0, false
 	}
 	best, bestLen := -1, 0
-	var bestStart node.PageID
+	var bestStart node.UnitID
 	for i := p.poolLo; i < len(p.freePool); i++ {
 		r := p.freePool[i]
 		if r.n < n {
 			continue // cheaper than the clip: servable never exceeds raw
 		}
-		hi := r.first + node.PageID(r.n)
+		hi := r.first + node.UnitID(r.n)
 		// Belt for the frontier invariant: the pool must never serve
 		// an id at or above highWater (a released straddler would
 		// alias fresh growth — the enforced fix is doRelease's run
@@ -782,8 +782,8 @@ func (p *Pager) poolTake(n int) (node.PageID, bool) {
 	// reaches here for a ledger window — the servable model excludes
 	// packed ranges while maintBestFit is set.) The inPacked guard keeps the common
 	// no-overlap take at a binary search, no rebuild.
-	if !p.maintBestFit && p.inPacked(id, id+node.PageID(n)) {
-		p.strikePacked(id, id+node.PageID(n))
+	if !p.maintBestFit && p.inPacked(id, id+node.UnitID(n)) {
+		p.strikePacked(id, id+node.UnitID(n))
 	}
 	// Serve [id, id+n) out of the run, invariant-preservingly: every
 	// path but the rare three-way split edits the run in place, which
@@ -797,7 +797,7 @@ func (p *Pager) poolTake(n int) (node.PageID, bool) {
 	case headLen == 0 && tailLen > 0:
 		// Front-biased common case: the tail remainder replaces the
 		// run in place.
-		p.freePool[best] = freeRun{first: id + node.PageID(n), n: tailLen}
+		p.freePool[best] = freeRun{first: id + node.UnitID(n), n: tailLen}
 	case headLen == 0:
 		// Full consumption: a tombstone. At the consumed head it
 		// compacts by advancing poolLo; interior it is counted so the
@@ -821,14 +821,14 @@ func (p *Pager) poolTake(n int) (node.PageID, bool) {
 		// shrinks in place; the tail re-pools and re-sorts at the
 		// next normalization.
 		p.freePool[best].n = headLen
-		p.poolAdd(id+node.PageID(n), tailLen)
+		p.poolAdd(id+node.UnitID(n), tailLen)
 	}
 	return id, true
 }
 
 // poolReturn gives a run back to the pool (savepoint rollback of a
 // reused allocation).
-func (p *Pager) poolReturn(first node.PageID, n int) {
+func (p *Pager) poolReturn(first node.UnitID, n int) {
 	p.poolAdd(first, n)
 }
 
@@ -844,7 +844,7 @@ const poolNormEvery = 64
 // at merges) and never shrinks on serve: conservative-high, so the
 // max-run guards (poolHas's and poolTake's alike) can only
 // under-skip, never miss a servable run.
-func (p *Pager) poolAdd(first node.PageID, n int) {
+func (p *Pager) poolAdd(first node.UnitID, n int) {
 	p.freePool = append(p.freePool, freeRun{first: first, n: n})
 	p.poolSorted = false
 	p.poolDirtyN++
@@ -881,7 +881,7 @@ func (p *Pager) poolNorm() {
 	merged := p.freePool[:0]
 	maxRun := 0
 	for _, r := range p.freePool {
-		if k := len(merged) - 1; k >= 0 && merged[k].first+node.PageID(merged[k].n) == r.first {
+		if k := len(merged) - 1; k >= 0 && merged[k].first+node.UnitID(merged[k].n) == r.first {
 			merged[k].n += r.n
 			if merged[k].n > maxRun {
 				maxRun = merged[k].n
@@ -917,7 +917,7 @@ func (p *Pager) poolRuns() []freeRun { return p.freePool[p.poolLo:] }
 // preserved run for run and removal cannot create adjacency, so
 // sortedness — and with it sorted⇒merged — survives; poolMaxRun stays
 // conservative-high.
-func (p *Pager) poolExcise(lo, hi node.PageID, removed func(first node.PageID, n int)) {
+func (p *Pager) poolExcise(lo, hi node.UnitID, removed func(first node.UnitID, n int)) {
 	// A fresh slice, not an in-place filter: a run straddling BOTH
 	// ends splits into two kept parts — one input, two outputs — and
 	// an in-place filter would overwrite the next unread element
@@ -928,7 +928,7 @@ func (p *Pager) poolExcise(lo, hi node.PageID, removed func(first node.PageID, n
 		if r.n == 0 {
 			continue
 		}
-		rHi := r.first + node.PageID(r.n)
+		rHi := r.first + node.UnitID(r.n)
 		if rHi <= lo || r.first >= hi {
 			kept = append(kept, r)
 			continue
@@ -965,7 +965,7 @@ func (p *Pager) poolReset() {
 
 // freeRun is a batch-local run of reusable pages pulled from the RPL.
 type freeRun struct {
-	first node.PageID
+	first node.UnitID
 	n     int
 }
 
@@ -1096,11 +1096,11 @@ func (p *Pager) composeRPL(seq uint64) rplUpdate {
 	if p.cursorSeg < len(p.rpl) {
 		skip = p.cursorEnt
 	}
-	retire := make([]node.PageID, 0, len(p.retired)+8)
+	retire := make([]node.UnitID, 0, len(p.retired)+8)
 	retire = append(retire, p.retired...)
 	for i := 0; i < consumed; i++ {
 		for u := 0; u < p.blockUnits(); u++ {
-			retire = append(retire, p.rpl[i].id+node.PageID(u))
+			retire = append(retire, p.rpl[i].id+node.UnitID(u))
 		}
 	}
 	poolPages := 0
@@ -1117,7 +1117,7 @@ func (p *Pager) composeRPL(seq uint64) rplUpdate {
 		}
 		return rplUpdate{head: uint64(chain[0].id), tail: uint64(chain[len(chain)-1].id), headSkip: uint32(skip), chain: chain}
 	}
-	var peeled []node.PageID
+	var peeled []node.UnitID
 	for len(peeled) < segsUpper {
 		id, ok := p.poolTake(p.blockUnits())
 		if !ok {
@@ -1127,10 +1127,10 @@ func (p *Pager) composeRPL(seq uint64) rplUpdate {
 	}
 	// Unallocated pool remainder: re-listed under this seq as FREE
 	// pages — the established-safe empty interval.
-	var freeIDs []node.PageID
+	var freeIDs []node.UnitID
 	for _, r := range p.poolRuns() {
 		for i := 0; i < r.n; i++ {
-			freeIDs = append(freeIDs, r.first+node.PageID(i))
+			freeIDs = append(freeIDs, r.first+node.UnitID(i))
 		}
 	}
 	// Replace-or-seal the open tail. Replacing carries the tail's
@@ -1139,7 +1139,7 @@ func (p *Pager) composeRPL(seq uint64) rplUpdate {
 	// unused peel (each may add one run). Conservative sealing is
 	// harmless; overflowing a segment is not.
 	var carry []rplEntry
-	var prev node.PageID
+	var prev node.UnitID
 	mkBatch := func() []rplEntry {
 		b := p.coalesceRetired(retire, seq)
 		b = append(b, coalesceFree(freeIDs, seq)...)
@@ -1175,7 +1175,7 @@ func (p *Pager) composeRPL(seq uint64) rplUpdate {
 			carry = rest
 			prev = last.prev
 			for u := 0; u < p.blockUnits(); u++ {
-				retire = append(retire, last.id+node.PageID(u))
+				retire = append(retire, last.id+node.UnitID(u))
 			}
 			// The replaced head's consumed prefix leaves the chain with
 			// this replacement; its markers die with it (their targets
@@ -1232,7 +1232,7 @@ func (p *Pager) composeRPL(seq uint64) rplUpdate {
 			continue
 		}
 		n := min(len(entries), cap_)
-		var id node.PageID
+		var id node.UnitID
 		var buf []byte
 		if used < len(peeled) {
 			id = peeled[used]
@@ -1248,7 +1248,7 @@ func (p *Pager) composeRPL(seq uint64) rplUpdate {
 		// per-unit stamping must not touch it (exempt), and the bytes
 		// are final here — stamp in place once encoded below.
 		for i := 0; i < p.blockUnits(); i++ {
-			p.exempt[id+node.PageID(i)] = struct{}{}
+			p.exempt[id+node.UnitID(i)] = struct{}{}
 		}
 		// Segment pages are written like any dirty page but belong to
 		// no tree — the write-attribution surface reports them so the
@@ -1297,7 +1297,7 @@ func (p *Pager) adoptRPL(u rplUpdate) {
 // each run with the OLDEST member's alloc seq per allocOf — merging
 // only ever widens an interval (REQ-reclaim-interval's safe
 // direction).
-func coalesce(ids []node.PageID, seq uint64, allocOf func(node.PageID) uint64) []rplEntry {
+func coalesce(ids []node.UnitID, seq uint64, allocOf func(node.UnitID) uint64) []rplEntry {
 	if len(ids) == 0 {
 		return nil
 	}
@@ -1305,7 +1305,7 @@ func coalesce(ids []node.PageID, seq uint64, allocOf func(node.PageID) uint64) [
 	var out []rplEntry
 	first, count, alloc := ids[0], uint32(1), allocOf(ids[0])
 	for _, id := range ids[1:] {
-		if id == first+node.PageID(count) {
+		if id == first+node.UnitID(count) {
 			if a := allocOf(id); a < alloc {
 				alloc = a
 			}
@@ -1321,8 +1321,8 @@ func coalesce(ids []node.PageID, seq uint64, allocOf func(node.PageID) uint64) [
 // coalesceFree lists already-free ids re-listed by the consuming
 // commit under alloc == seq — the established-safe empty interval
 // (REQ-reclaim-consume).
-func coalesceFree(ids []node.PageID, seq uint64) []rplEntry {
-	return coalesce(ids, seq, func(node.PageID) uint64 { return seq })
+func coalesceFree(ids []node.UnitID, seq uint64) []rplEntry {
+	return coalesce(ids, seq, func(node.UnitID) uint64 { return seq })
 }
 
 // coalesceRetired lists freshly retired ids with each run's alloc
@@ -1331,8 +1331,8 @@ func coalesceFree(ids []node.PageID, seq uint64) []rplEntry {
 // composeRPL may build the batch twice (tail replacement), so map
 // entries are deleted once, after the final assembly — a destructive
 // lookup here zeroed every alloc on the second pass.
-func (p *Pager) coalesceRetired(ids []node.PageID, seq uint64) []rplEntry {
-	return coalesce(ids, seq, func(id node.PageID) uint64 { return p.allocSeqs[id] })
+func (p *Pager) coalesceRetired(ids []node.UnitID, seq uint64) []rplEntry {
+	return coalesce(ids, seq, func(id node.UnitID) uint64 { return p.allocSeqs[id] })
 }
 
 // walkListed visits every LISTED chain entry at or after the cursor

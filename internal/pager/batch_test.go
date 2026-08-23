@@ -149,7 +149,7 @@ func TestRunBatchAndCommitted(t *testing.T) {
 	if p.Run(0, 1) != nil {
 		t.Fatal("meta-head run must be unreadable")
 	}
-	_ = node.PageID(0)
+	_ = node.UnitID(0)
 }
 
 // TestVerifyOncePerVersion pins the digest cadence: a page verifies on
@@ -225,7 +225,7 @@ func TestBatchStateResetsAtCommit(t *testing.T) {
 	}
 	// Committed pages: neither writable (frozen watermark advanced) nor
 	// served as batch runs.
-	for _, id := range []node.PageID{run, run + 3, head + 1} {
+	for _, id := range []node.UnitID{run, run + 3, head + 1} {
 		if p.Writable(id) != nil {
 			t.Fatalf("committed page %d writable after commit", id)
 		}
@@ -250,7 +250,7 @@ func TestBatchStateResetsAtCommit(t *testing.T) {
 		t.Fatal(err)
 	}
 	listed, segs := rplListed(t, p)
-	for _, id := range []node.PageID{run, run + 3, head, head + 3} {
+	for _, id := range []node.UnitID{run, run + 3, head, head + 3} {
 		// The composition may peel an eligible retired page for its own
 		// segment storage; every other retired page is still listed.
 		if !listed[id] && !segs[id] {
@@ -262,8 +262,8 @@ func TestBatchStateResetsAtCommit(t *testing.T) {
 	// would return batch 1's recycled buffer), and a former extent
 	// follower reallocated as a node page must be digest-stamped (a
 	// stale exemption would leave it unverifiable).
-	var nodeAtFollower node.PageID
-	ids := map[node.PageID][]byte{}
+	var nodeAtFollower node.UnitID
+	ids := map[node.UnitID][]byte{}
 	for i := 0; i < 8; i++ {
 		id, b := p.AllocPage()
 		ids[id] = b
@@ -284,7 +284,7 @@ func TestBatchStateResetsAtCommit(t *testing.T) {
 			}
 		}
 	}
-	root := node.PageID(0)
+	root := node.UnitID(0)
 	for id := range ids {
 		root = id
 	}
@@ -459,11 +459,11 @@ func TestAllocExtentGeometry(t *testing.T) {
 			t.Fatalf("n=%d: head %d content %d (want %d pages)", n, len(hb), len(content), want)
 		}
 		for i := 1; i <= want; i++ {
-			if _, ok := p.exempt[head+node.PageID(i)]; !ok {
+			if _, ok := p.exempt[head+node.UnitID(i)]; !ok {
 				t.Fatalf("n=%d: follower %d not exempt", n, i)
 			}
 		}
-		if _, ok := p.exempt[head+node.PageID(want+1)]; ok {
+		if _, ok := p.exempt[head+node.UnitID(want+1)]; ok {
 			t.Fatalf("n=%d: page past the run exempt", n)
 		}
 		if _, ok := p.exempt[head]; ok {
@@ -641,7 +641,7 @@ func TestSavepointRollbackStateIsGone(t *testing.T) {
 	sp2 := p.Save()
 	_, _ = p.AllocPage()
 	p.RollbackTo(sp2) // must not touch n1..n3 (a stale record of the sp1 rollback would)
-	for i, id := range []node.PageID{n1, n2, n3} {
+	for i, id := range []node.UnitID{n1, n2, n3} {
 		if got := p.Page(id); got == nil || !bytes.Equal(got, payload(4096, 1, i)) {
 			t.Fatalf("page %d lost by a later rollback", id)
 		}
@@ -660,7 +660,7 @@ func TestSavepointRollbackStateIsGone(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, id := range []node.PageID{n1, n2, n3} {
+	for _, id := range []node.UnitID{n1, n2, n3} {
 		if err := rp.VerifyPage(id); err != nil {
 			t.Fatalf("node page %d at a rolled-back extent's id: %v", id, err)
 		}

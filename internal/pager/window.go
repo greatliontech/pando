@@ -68,7 +68,7 @@ var windowExtentMinVar uint64 = windowExtentMin
 // allocated. The buffer is writable only until the batch's Commit,
 // Abort, or a RollbackTo past the allocation returns: the window is
 // then protected back and a write through a retained slice faults.
-func (p *Pager) AllocWindowRun(n int) (node.PageID, []byte, bool) {
+func (p *Pager) AllocWindowRun(n int) (node.UnitID, []byte, bool) {
 	if !vfsWindowsEnabled || forceSlab {
 		return 0, nil, false
 	}
@@ -101,7 +101,7 @@ func (p *Pager) AllocWindowRun(n int) (node.PageID, []byte, bool) {
 	if err != nil {
 		return 0, nil, false
 	}
-	p.highWater += node.PageID(n)
+	p.highWater += node.UnitID(n)
 	p.register(id, n, false, buf)
 	return id, buf, true
 }
@@ -113,7 +113,7 @@ func (p *Pager) AllocWindowRun(n int) (node.PageID, []byte, bool) {
 // behind — commit's frontier grow reconciles it, and no mapping read
 // consults it for these pages before then (they answer from the dirty
 // map).
-func (p *Pager) openWindow(id node.PageID, n int) ([]byte, error) {
+func (p *Pager) openWindow(id node.UnitID, n int) ([]byte, error) {
 	off := int64(id) * int64(p.unitSize)
 	end := off + int64(n)*int64(p.unitSize)
 	if end > p.maxSize {
@@ -159,7 +159,7 @@ func (p *Pager) closeWindows(from int, stamp bool) error {
 		}
 		if stamp && p.checksums {
 			for j := 0; j < a.n; j++ {
-				pid := a.first + node.PageID(j)
+				pid := a.first + node.UnitID(j)
 				if _, follower := p.exempt[pid]; !follower {
 					p.stampDigest(p.dirty[pid])
 				}

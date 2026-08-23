@@ -162,7 +162,7 @@ func (t *Tree) storedInRange(k []byte, ke *node.KeyExtentRef, lo, hi []byte) (bo
 // subtree emptied — an emptied subtree is fully retired before
 // returning. Only boundary nodes recurse; interior children retire
 // through the drop walk.
-func (t *Tree) rangeDelete(rd *rangeWalk, id node.PageID, lo, hi []byte, depth int) (node.PageID, bool, error) {
+func (t *Tree) rangeDelete(rd *rangeWalk, id node.UnitID, lo, hi []byte, depth int) (node.UnitID, bool, error) {
 	if depth > maxDepth {
 		return 0, false, fmt.Errorf("%w: range walk exceeded depth %d", ErrCorrupt, maxDepth)
 	}
@@ -186,7 +186,7 @@ func (t *Tree) rangeDelete(rd *rangeWalk, id node.PageID, lo, hi []byte, depth i
 }
 
 // rangeDeleteLeaf splices [lo, hi) out of one leaf.
-func (t *Tree) rangeDeleteLeaf(id node.PageID, b []byte, lo, hi []byte) (node.PageID, bool, error) {
+func (t *Tree) rangeDeleteLeaf(id node.UnitID, b []byte, lo, hi []byte) (node.UnitID, bool, error) {
 	// Survivors copy out of the page before the rebuild overwrites it;
 	// per-item slices are taken immediately after each append, so later
 	// arena growth never invalidates earlier entries.
@@ -255,7 +255,7 @@ func (t *Tree) rangeDeleteLeaf(id node.PageID, b []byte, lo, hi []byte) (node.Pa
 // inside the range drop wholesale, at most two children recurse, the
 // page rebuilds from the survivors, and a unary or empty page
 // collapses.
-func (t *Tree) rangeDeleteBranch(rd *rangeWalk, id node.PageID, b []byte, lo, hi []byte, depth int) (node.PageID, bool, error) {
+func (t *Tree) rangeDeleteBranch(rd *rangeWalk, id node.UnitID, b []byte, lo, hi []byte, depth int) (node.UnitID, bool, error) {
 	// Buffered messages addressed into the range die with it; the rest
 	// are collected for replay after the walk — a surviving message's
 	// whole target subtree may empty, so re-homing them here is not
@@ -291,7 +291,7 @@ func (t *Tree) rangeDeleteBranch(rd *rangeWalk, id node.PageID, b []byte, lo, hi
 	// Decode children with resident-form lows; comparisons against the
 	// bounds go through cmpStored, which reads a separator's extent
 	// tail only on a resident tie — never eagerly per separator.
-	kids := []node.PageID{t.branch.Ptr0(&t.cfg, b)}
+	kids := []node.UnitID{t.branch.Ptr0(&t.cfg, b)}
 	lows := [][]byte{nil} // resident bytes; nil = -inf
 	keRefs := []*node.KeyExtentRef{nil}
 	t.kb = t.kb[:0]
@@ -309,7 +309,7 @@ func (t *Tree) rangeDeleteBranch(rd *rangeWalk, id node.PageID, b []byte, lo, hi
 	// child's high is +inf. Covered children drop wholesale; children
 	// merely overlapping the range recurse (at most two can).
 	type childFate struct {
-		id      node.PageID
+		id      node.UnitID
 		low     []byte
 		ke      *node.KeyExtentRef
 		drop    bool

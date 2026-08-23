@@ -72,7 +72,7 @@ func TestLeafDeltaModel(t *testing.T) {
 	keys := firstKeys(t, node.LeafSegregated{}, &cfg, pages)
 	seps := make([]node.Sep, len(keys))
 	for i, k := range keys {
-		seps[i] = node.Sep{Key: k, Ptr: node.PageID(i + 2)}
+		seps[i] = node.Sep{Key: k, Ptr: node.UnitID(i + 2)}
 	}
 	msg := node.Msg{Op: 0x01, Key: ents[0].Key, Val: ents[0].Val}
 	Wl, _, Fb := bufferWindow(t, &cfg, seps, msg)

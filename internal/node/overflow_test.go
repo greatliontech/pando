@@ -8,14 +8,14 @@ import (
 
 // extStore is the test extent store: page id -> the key bytes past the
 // resident cut. Its compare is the injected TailCompare.
-type extStore map[PageID][]byte
+type extStore map[UnitID][]byte
 
 func (s extStore) tc(ref KeyExtentRef, keyTail []byte) int {
 	return bytes.Compare(s[ref.Page], keyTail)
 }
 
 // addKey registers a full key and returns the overflow entry form.
-func (s extStore) addKey(c *Config, full []byte, val []byte, id PageID) Entry {
+func (s extStore) addKey(c *Config, full []byte, val []byte, id UnitID) Entry {
 	t := c.inlineT()
 	s[id] = bytes.Clone(full[t:])
 	return Entry{Key: full, Val: val,
@@ -39,8 +39,8 @@ func ovfFixture(c *Config, store extStore) []Entry {
 			// k2 is the MVCC-tombstone shape: overflow key, empty value
 			// (its content is exactly the 12 reference bytes).
 			es = append(es,
-				store.addKey(c, k1, []byte("ovf1"), PageID(0x9000+i)),
-				store.addKey(c, k2, nil, PageID(0x9100+i)))
+				store.addKey(c, k1, []byte("ovf1"), UnitID(0x9000+i)),
+				store.addKey(c, k2, nil, UnitID(0x9100+i)))
 		}
 	}
 	slices.SortFunc(es, func(a, b Entry) int { return bytes.Compare(a.Key, b.Key) })
@@ -389,7 +389,7 @@ func TestBranchOverflowMarkers(t *testing.T) {
 			// (tail tie), above all.
 			cases := []struct {
 				key  []byte
-				want PageID
+				want UnitID
 			}{
 				{[]byte("a"), 7},
 				{[]byte("aa-small"), 1},

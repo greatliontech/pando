@@ -103,7 +103,7 @@ func (t *Tree) getBuffered(key []byte) (val []byte, ok bool, err error) {
 }
 
 // sidecarPage fetches and type-checks a linked sidecar page.
-func (t *Tree) sidecarPage(id node.PageID) ([]byte, error) {
+func (t *Tree) sidecarPage(id node.UnitID) ([]byte, error) {
 	b, err := t.page(id)
 	if err != nil {
 		return nil, err
@@ -192,7 +192,7 @@ const maxReinjects = 64
 
 // enqueue places m in the buffer of the branch at (id, buf), draining
 // it first when full; path holds the branch's ancestors (top-down).
-func (t *Tree) enqueue(path []level, id node.PageID, buf []byte, m node.Msg) error {
+func (t *Tree) enqueue(path []level, id node.UnitID, buf []byte, m node.Msg) error {
 	if t.bb.AppendMessage(&t.cfg, buf, m) {
 		// No ancestor widening: the node-tier append widened THIS
 		// page's suffix bounds, and every ancestor already widened when
@@ -258,7 +258,7 @@ func (t *Tree) enqueue(path []level, id node.PageID, buf []byte, m node.Msg) err
 // run replayed, and the append/spill retried. ok=false with the
 // buffer's CONTENT preserved (possibly redistributed across the two
 // runs) means the sidecar is full too: the caller must drain.
-func (t *Tree) spill(id node.PageID, buf []byte, m node.Msg) (ok bool, err error) {
+func (t *Tree) spill(id node.UnitID, buf []byte, m node.Msg) (ok bool, err error) {
 	if sid, has := t.bb.Sidecar(&t.cfg, buf); has {
 		side, hid, err := t.writableSidecar(buf, sid)
 		if err != nil {
@@ -345,7 +345,7 @@ func (t *Tree) spill(id node.PageID, buf []byte, m node.Msg) (ok bool, err error
 
 // writableSidecar shadows the linked sidecar page for this batch and
 // relinks the branch to the shadow.
-func (t *Tree) writableSidecar(buf []byte, sid node.PageID) ([]byte, node.PageID, error) {
+func (t *Tree) writableSidecar(buf []byte, sid node.UnitID) ([]byte, node.UnitID, error) {
 	if b := t.w.Writable(sid); b != nil {
 		return b, sid, nil
 	}
@@ -356,7 +356,7 @@ func (t *Tree) writableSidecar(buf []byte, sid node.PageID) ([]byte, node.PageID
 	if err != nil {
 		return nil, 0, fmt.Errorf("%w: %v", ErrCorrupt, err)
 	}
-	t.countPages(1, kindSidecar)
+	t.countUnits(1, kindSidecar)
 	t.w.Retire(sid)
 	if !t.bb.RelinkSidecar(&t.cfg, buf, nid) {
 		return nil, 0, fmt.Errorf("%w: relink of sidecar %d on an unlinked page", ErrCorrupt, sid)
@@ -380,12 +380,12 @@ const maxSidecarWalk = node.MaxSpillDepth + 1
 
 // chainPage is one resolved sidecar chain element, newest-first.
 type chainPage struct {
-	id  node.PageID
+	id  node.UnitID
 	buf []byte
 }
 
 // chain resolves the sidecar chain from its head id, newest-first.
-func (t *Tree) chain(head node.PageID) ([]chainPage, error) {
+func (t *Tree) chain(head node.UnitID) ([]chainPage, error) {
 	var out []chainPage
 	for sid := head; sid != 0; {
 		if len(out) > maxSidecarWalk {
@@ -404,7 +404,7 @@ func (t *Tree) chain(head node.PageID) ([]chainPage, error) {
 // retireChain retires every page of the sidecar chain at head — the
 // drain's disposal: a drain that retires only the head leaks the tail
 // from reclamation (REQ-core-reclaim-safety's walk completeness).
-func (t *Tree) retireChain(head node.PageID) error {
+func (t *Tree) retireChain(head node.UnitID) error {
 	pages, err := t.chain(head)
 	if err != nil {
 		return err
@@ -416,12 +416,12 @@ func (t *Tree) retireChain(head node.PageID) error {
 }
 
 // newSidecar allocates and stamps a fresh sidecar page.
-func (t *Tree) newSidecar() (node.PageID, []byte, error) {
+func (t *Tree) newSidecar() (node.UnitID, []byte, error) {
 	id, b := t.w.AllocRun(1)
 	if b == nil {
 		return 0, nil, fmt.Errorf("%w: sidecar allocation failed", ErrCorrupt)
 	}
-	t.countPages(1, kindSidecar)
+	t.countUnits(1, kindSidecar)
 	node.InitSidecar(&t.cfg, b)
 	return id, b, nil
 }
@@ -443,7 +443,7 @@ func (t *Tree) reinject(m node.Msg) error {
 // upsert machinery. deep reports a structural change (branch split,
 // root growth, branch collapse) that invalidates routing through held
 // pages — the caller re-enters undelivered residue at the root.
-func (t *Tree) drain(path []level, id node.PageID, buf []byte) (deep bool, err error) {
+func (t *Tree) drain(path []level, id node.UnitID, buf []byte) (deep bool, err error) {
 	msgs, err := t.collectAllMsgs(buf)
 	if err != nil {
 		return false, err
@@ -467,7 +467,7 @@ func (t *Tree) drain(path []level, id node.PageID, buf []byte) (deep bool, err e
 // structural change during delivery the keepers re-enter at the root
 // with the undelivered tail (their keys are disjoint from the
 // delivered band's, so per-key order is untouched).
-func (t *Tree) drainFullest(path []level, id node.PageID, buf []byte) (deep bool, err error) {
+func (t *Tree) drainFullest(path []level, id node.UnitID, buf []byte) (deep bool, err error) {
 	msgs, err := t.collectAllMsgs(buf)
 	if err != nil {
 		return false, err
@@ -558,7 +558,7 @@ func (t *Tree) drainFullest(path []level, id node.PageID, buf []byte) (deep bool
 // structural change they re-enter at the root along with the
 // undelivered tail, because the caller's held page can no longer
 // re-append them safely.
-func (t *Tree) deliver(path []level, id node.PageID, buf []byte, msgs, keepers []node.Msg) (deep bool, err error) {
+func (t *Tree) deliver(path []level, id node.UnitID, buf []byte, msgs, keepers []node.Msg) (deep bool, err error) {
 	for i := 0; i < len(msgs); i++ {
 		snap := t.structGen
 		m := msgs[i]
@@ -719,7 +719,7 @@ func (t *Tree) collectMsgs(buf []byte) []node.Msg {
 // upsert/delete machinery; path's last element is the leaf's parent.
 // Structural changes surface through the pathChanged signal, raised by
 // pushSep and removeEmpty themselves.
-func (t *Tree) applyMsgAtLeaf(path []level, leafID node.PageID, leafBuf []byte, m node.Msg) error {
+func (t *Tree) applyMsgAtLeaf(path []level, leafID node.UnitID, leafBuf []byte, m node.Msg) error {
 	switch m.Op {
 	case opPut:
 		e, err := t.buildEntry(m.Key, m.Val)
@@ -764,7 +764,7 @@ func (t *Tree) applyMsgAtLeaf(path []level, leafID node.PageID, leafBuf []byte, 
 // direct descent below the just-drained branch, draining every buffered
 // branch it passes — the whole path must be message-free for a direct
 // leaf apply to sit at the correct age position.
-func (t *Tree) applyOversized(path []level, id node.PageID, buf []byte, m node.Msg) error {
+func (t *Tree) applyOversized(path []level, id node.UnitID, buf []byte, m node.Msg) error {
 	for depth := 0; ; depth++ {
 		if depth > maxDepth {
 			return fmt.Errorf("%w: oversized apply exceeded depth %d", ErrCorrupt, maxDepth)

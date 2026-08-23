@@ -28,16 +28,16 @@ func benchRunCommit(b *testing.B, slab bool) {
 	// Steady state: each iteration retires the previous iteration's
 	// runs, so allocation reuses them through the log (the reclaim
 	// floor passes at every commit) and the file stays bounded.
-	var prev []node.PageID
+	var prev []node.UnitID
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		for _, id := range prev {
 			for j := 0; j < runPages; j++ {
-				p.Retire(id + node.PageID(j))
+				p.Retire(id + node.UnitID(j))
 			}
 		}
 		prev = prev[:0]
-		var root node.PageID
+		var root node.UnitID
 		for r := 0; r < runs; r++ {
 			id, buf, ok := p.AllocWindowRun(runPages)
 			if !ok {
@@ -79,12 +79,12 @@ func benchExtentCommit(b *testing.B, slab bool, size int) {
 	}
 	b.SetBytes(int64(len(content)))
 	pages := 1 + (len(content)+p.UnitSize()-1)/p.UnitSize()
-	var prev node.PageID
+	var prev node.UnitID
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		if prev != 0 {
 			for j := 0; j < pages; j++ {
-				p.Retire(prev + node.PageID(j))
+				p.Retire(prev + node.UnitID(j))
 			}
 		}
 		head, hb, buf := p.AllocExtent(uint64(len(content)))

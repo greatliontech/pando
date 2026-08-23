@@ -18,11 +18,11 @@ import (
 type memPager struct {
 	ps        int
 	chunks    []memChunk // ascending by first id; borrowed slices never move
-	next      node.PageID
-	committed node.PageID // ids below are not writable (simulated durable state)
-	retired   map[node.PageID]int
-	runOK     map[node.PageID]bool  // extent-run digest dedup
-	verifyErr map[node.PageID]error // injected digest failures
+	next      node.UnitID
+	committed node.UnitID // ids below are not writable (simulated durable state)
+	retired   map[node.UnitID]int
+	runOK     map[node.UnitID]bool  // extent-run digest dedup
+	verifyErr map[node.UnitID]error // injected digest failures
 
 	noWindows  bool // AllocWindowRun refuses: exercises the slab fallback
 	windowRuns int  // AllocWindowRun grants
@@ -37,7 +37,7 @@ type memPager struct {
 // every slice handed out stays valid for the pager's lifetime — the
 // property the real mapping's map-once reservation gives.
 type memChunk struct {
-	first node.PageID
+	first node.UnitID
 	buf   []byte
 }
 
@@ -52,14 +52,14 @@ func newMemPager(ps int) *memPager {
 		ps:        ps,
 		next:      1, // id 0 is never valid
 		committed: 1,
-		retired:   map[node.PageID]int{},
-		runOK:     map[node.PageID]bool{},
-		verifyErr: map[node.PageID]error{},
+		retired:   map[node.UnitID]int{},
+		runOK:     map[node.UnitID]bool{},
+		verifyErr: map[node.UnitID]error{},
 	}
 }
 
 // chunkOf returns the chunk holding id, nil when none does.
-func (m *memPager) chunkOf(id node.PageID) *memChunk {
+func (m *memPager) chunkOf(id node.UnitID) *memChunk {
 	i := sort.Search(len(m.chunks), func(i int) bool { return m.chunks[i].first > id })
 	if i == 0 {
 		return nil
@@ -73,7 +73,7 @@ func (m *memPager) chunkOf(id node.PageID) *memChunk {
 
 // slice returns the bytes of the n pages at first, which must lie in
 // one chunk.
-func (m *memPager) slice(first node.PageID, n int) []byte {
+func (m *memPager) slice(first node.UnitID, n int) []byte {
 	c := m.chunkOf(first)
 	if c == nil {
 		return nil
@@ -86,32 +86,32 @@ func (m *memPager) slice(first node.PageID, n int) []byte {
 }
 
 // arenaAt returns the page bytes for tests that poke at raw pages.
-func (m *memPager) arenaAt(id node.PageID) []byte { return m.slice(id, 1) }
+func (m *memPager) arenaAt(id node.UnitID) []byte { return m.slice(id, 1) }
 
-func (m *memPager) Page(id node.PageID) []byte {
+func (m *memPager) Page(id node.UnitID) []byte {
 	if id == 0 || id >= m.next {
 		return nil
 	}
 	return m.slice(id, 1)
 }
 
-func (m *memPager) Run(first node.PageID, n int) []byte {
-	if first == 0 || first+node.PageID(n) > m.next {
+func (m *memPager) Run(first node.UnitID, n int) []byte {
+	if first == 0 || first+node.UnitID(n) > m.next {
 		return nil
 	}
 	return m.slice(first, n)
 }
 
-func (m *memPager) VerifyPage(id node.PageID) error { return m.verifyErr[id] }
+func (m *memPager) VerifyPage(id node.UnitID) error { return m.verifyErr[id] }
 
-func (m *memPager) Writable(id node.PageID) []byte {
+func (m *memPager) Writable(id node.UnitID) []byte {
 	if id < m.committed || id >= m.next {
 		return nil
 	}
 	return m.slice(id, 1)
 }
 
-func (m *memPager) Shadow(id node.PageID) (node.PageID, []byte, error) {
+func (m *memPager) Shadow(id node.UnitID) (node.UnitID, []byte, error) {
 	src := m.Page(id)
 	if src == nil {
 		return 0, nil, fmt.Errorf("shadow of unreadable page %d", id)
@@ -121,13 +121,13 @@ func (m *memPager) Shadow(id node.PageID) (node.PageID, []byte, error) {
 	return nid, buf, nil
 }
 
-func (m *memPager) AllocRun(n int) (node.PageID, []byte) {
+func (m *memPager) AllocRun(n int) (node.UnitID, []byte) {
 	// Place the run in the last chunk if it fits, else open a chunk at
 	// the current frontier sized to hold it.
 	var c *memChunk
 	if len(m.chunks) > 0 {
 		last := &m.chunks[len(m.chunks)-1]
-		if int(m.next-last.first+node.PageID(n))*m.ps <= len(last.buf) {
+		if int(m.next-last.first+node.UnitID(n))*m.ps <= len(last.buf) {
 			c = last
 		}
 	}
@@ -137,7 +137,7 @@ func (m *memPager) AllocRun(n int) (node.PageID, []byte) {
 		c = &m.chunks[len(m.chunks)-1]
 	}
 	id := m.next
-	m.next += node.PageID(n)
+	m.next += node.UnitID(n)
 	off := int(id-c.first) * m.ps
 	buf := c.buf[off : off+n*m.ps]
 	for i := range buf {
@@ -148,7 +148,7 @@ func (m *memPager) AllocRun(n int) (node.PageID, []byte) {
 
 // AllocWindowRun serves the run from the arena like AllocRun (the tree
 // tier cannot tell the two apart) unless noWindows forces the fallback.
-func (m *memPager) AllocWindowRun(n int) (node.PageID, []byte, bool) {
+func (m *memPager) AllocWindowRun(n int) (node.UnitID, []byte, bool) {
 	if m.noWindows {
 		return 0, nil, false
 	}
@@ -158,18 +158,18 @@ func (m *memPager) AllocWindowRun(n int) (node.PageID, []byte, bool) {
 }
 
 // AllocExtent's page arithmetic is a DELIBERATE independent
-// derivation — do not "tidy" it to call node.ExtentRunPages: the
+// derivation — do not "tidy" it to call node.ExtentRunUnits: the
 // exact attribution oracle (TestPageAttributionExact) compares the
 // tree's counted pages against this frontier, and folding both onto
 // one shared formula would make a mutation of that formula
 // self-consistent and invisible.
-func (m *memPager) AllocExtent(contentLen uint64) (node.PageID, []byte, []byte) {
+func (m *memPager) AllocExtent(contentLen uint64) (node.UnitID, []byte, []byte) {
 	pages := 1 + int((contentLen+uint64(m.ps)-1)/uint64(m.ps))
 	id, buf := m.AllocRun(pages)
 	return id, buf[:m.ps], buf[m.ps:]
 }
 
-func (m *memPager) Retire(ids ...node.PageID) {
+func (m *memPager) Retire(ids ...node.UnitID) {
 	for _, id := range ids {
 		m.retired[id]++
 	}
@@ -202,8 +202,8 @@ func walk(t *testing.T, tr *Tree, sink func(k, v []byte)) {
 	if tr.root == 0 {
 		return
 	}
-	var rec func(id node.PageID, depth int)
-	rec = func(id node.PageID, depth int) {
+	var rec func(id node.UnitID, depth int)
+	rec = func(id node.UnitID, depth int) {
 		if depth > maxDepth {
 			t.Fatalf("walk exceeded depth %d", maxDepth)
 		}
@@ -241,7 +241,7 @@ func walk(t *testing.T, tr *Tree, sink func(k, v []byte)) {
 		case tr.branch.Type():
 			rec(tr.branch.Ptr0(&tr.cfg, b), depth+1)
 			var kb []byte
-			var kids []node.PageID
+			var kids []node.UnitID
 			tr.branch.DecodeAll(&tr.cfg, b, &kb, func(s node.Sep) {
 				kids = append(kids, s.Ptr)
 			})
@@ -410,7 +410,7 @@ func TestTreeOracle(t *testing.T) {
 				cfg := sh.cfg()
 				m := newMemPager(cfg.PageSize)
 				oracle := map[string]string{}
-				root := node.PageID(0)
+				root := node.UnitID(0)
 				seq := 0
 				for batch := 0; batch < 6; batch++ {
 					tr := NewWriter(cfg, lc.leaf, lc.branch, root, m, nil)
@@ -463,7 +463,7 @@ func TestTreeOracle(t *testing.T) {
 				// page ever allocated was retired exactly once — a page
 				// neither reachable nor retired is a leak, twice-retired
 				// is a double free.
-				for id := node.PageID(1); id < m.next; id++ {
+				for id := node.UnitID(1); id < m.next; id++ {
 					if n := m.retired[id]; n != 1 {
 						t.Errorf("page %d retired %d times, want exactly 1", id, n)
 					}
@@ -493,8 +493,8 @@ func TestAscendingDensity(t *testing.T) {
 				}
 			}
 			leaves, entries := 0, 0
-			var rec func(id node.PageID)
-			rec = func(id node.PageID) {
+			var rec func(id node.UnitID)
+			rec = func(id node.UnitID) {
 				b := tr.r.Page(id)
 				if node.TypeOf(b) == tr.leaf.Type() {
 					leaves++
@@ -503,7 +503,7 @@ func TestAscendingDensity(t *testing.T) {
 				}
 				rec(tr.branch.Ptr0(&tr.cfg, b))
 				var kb []byte
-				var kids []node.PageID
+				var kids []node.UnitID
 				tr.branch.DecodeAll(&tr.cfg, b, &kb, func(s node.Sep) { kids = append(kids, s.Ptr) })
 				for _, kid := range kids {
 					rec(kid)
@@ -529,8 +529,8 @@ func TestAscendingDensity(t *testing.T) {
 
 func testRNG() *rand.Rand { return rand.New(rand.NewPCG(7, 11)) }
 
-func (m *memPager) RunVerified(head node.PageID) bool { return m.runOK[head] }
-func (m *memPager) MarkRunVerified(head node.PageID)  { m.runOK[head] = true }
+func (m *memPager) RunVerified(head node.UnitID) bool { return m.runOK[head] }
+func (m *memPager) MarkRunVerified(head node.UnitID)  { m.runOK[head] = true }
 
 // TestBranchSplitPromotesFullOverflowKey pins the branch split's
 // promoted separator carrying its full key when it is an overflow
@@ -578,8 +578,8 @@ func assertUniformDepth(t *testing.T, tr *Tree) {
 		return
 	}
 	depth := -1
-	var rec func(id node.PageID, d int)
-	rec = func(id node.PageID, d int) {
+	var rec func(id node.UnitID, d int)
+	rec = func(id node.UnitID, d int) {
 		b := tr.r.Page(id)
 		if b == nil {
 			t.Fatalf("depth walk: unreadable page %d", id)
@@ -593,7 +593,7 @@ func assertUniformDepth(t *testing.T, tr *Tree) {
 			return
 		}
 		var kb []byte
-		kids := []node.PageID{tr.branch.Ptr0(&tr.cfg, b)}
+		kids := []node.UnitID{tr.branch.Ptr0(&tr.cfg, b)}
 		tr.branch.DecodeAll(&tr.cfg, b, &kb, func(s node.Sep) { kids = append(kids, s.Ptr) })
 		for _, k := range kids {
 			rec(k, d+1)

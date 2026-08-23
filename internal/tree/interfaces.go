@@ -6,7 +6,7 @@ import "github.com/greatliontech/pando/internal/node"
 // below (Leaf, Branch — one value per layout, bound per tree at open)
 // and the page store below that (PageReader, PageWriter — the pager
 // satisfies them, the root package wires the two). The data vocabulary
-// (Config, Entry, Sep, Scratch, PageID, extent references) stays in
+// (Config, Entry, Sep, Scratch, UnitID, extent references) stays in
 // package node, the import-free base both sides share.
 
 // Leaf is the leaf half of the node algebra: the page-granular
@@ -55,7 +55,7 @@ type Leaf interface {
 	// RemapExtents rewrites every remapped extent head id in place on
 	// a writable page — geometry untouched; the maintenance tier's
 	// relocation primitive.
-	RemapExtents(c *node.Config, page []byte, remap func(node.PageID) (node.PageID, bool)) int
+	RemapExtents(c *node.Config, page []byte, remap func(node.UnitID) (node.UnitID, bool)) int
 	// ExtentRefs enumerates every extent reference read-only over the
 	// same walk RemapExtents rewrites through — the maintenance
 	// reference scan (no key reconstruction, no allocation).
@@ -70,18 +70,18 @@ type Branch interface {
 	// Build encodes as many of ps as fit and returns how many it
 	// consumed. ps is sorted and unique; ptr0 is the child for keys
 	// below the first separator.
-	Build(c *node.Config, page []byte, ps []node.Sep, ptr0 node.PageID) int
+	Build(c *node.Config, page []byte, ps []node.Sep, ptr0 node.UnitID) int
 	// Descend returns the child covering key: the pointer of the last
 	// separator <= key, or ptr0 when key precedes them all. tc resolves
 	// ties through overflow separators' resident bytes.
-	Descend(c *node.Config, page []byte, key []byte, tc node.TailCompare) node.PageID
+	Descend(c *node.Config, page []byte, key []byte, tc node.TailCompare) node.UnitID
 	// DescendIdx is Descend returning also the separator index whose
 	// pointer was taken; -1 names the below-first-separator child. The
 	// index re-points the followed child after a copy-on-write shadow,
 	// via SetChild.
-	DescendIdx(c *node.Config, page []byte, key []byte, tc node.TailCompare) (idx int, child node.PageID)
+	DescendIdx(c *node.Config, page []byte, key []byte, tc node.TailCompare) (idx int, child node.UnitID)
 	// Ptr0 is the below-first-separator child pointer.
-	Ptr0(c *node.Config, page []byte) node.PageID
+	Ptr0(c *node.Config, page []byte) node.UnitID
 	// SepCount is the separator count (children = SepCount + 1).
 	SepCount(c *node.Config, page []byte) int
 	// SepAt returns separator i without decoding its neighbours —
@@ -95,7 +95,7 @@ type Branch interface {
 	// Legal only on a writable (open-batch) page — an in-place write to
 	// a committed page would violate the copy-on-write invariant; a
 	// foreign page or out-of-range idx panics.
-	SetChild(c *node.Config, page []byte, idx int, child node.PageID)
+	SetChild(c *node.Config, page []byte, idx int, child node.UnitID)
 	// DecodeAll walks every separator in order. Key views borrow the
 	// page or kb, valid only until the next call; overflow separators
 	// surface their resident bytes (absolute key bytes up to T) plus the
@@ -113,14 +113,14 @@ type Branch interface {
 	DeleteSep(c *node.Config, page []byte, key []byte, tc node.TailCompare) (freed []node.ExtentRef, ok bool)
 	// RemapSepExtents rewrites every remapped separator key-extent
 	// head id in place on a writable page.
-	RemapSepExtents(c *node.Config, page []byte, remap func(node.PageID) (node.PageID, bool)) int
+	RemapSepExtents(c *node.Config, page []byte, remap func(node.UnitID) (node.UnitID, bool)) int
 	// SepExtentRefs enumerates separator key-extent references
 	// read-only over RemapSepExtents' walk.
 	SepExtentRefs(c *node.Config, page []byte, keyExt func(node.KeyExtentRef))
 	// Children walks the child pointers header-only — Ptr0 first,
 	// then each separator's pointer in order — with no key
 	// reconstruction and no allocation; the structural walks' descent.
-	Children(c *node.Config, page []byte, f func(node.PageID))
+	Children(c *node.Config, page []byte, f func(node.UnitID))
 }
 
 // BufferedBranch is the optional message-buffer capability a Branch
@@ -145,16 +145,16 @@ type BufferedBranch interface {
 	BufferRead(c *node.Config, page []byte, key []byte) (node.Msg, bool)
 	// Sidecar reports a linked sidecar overflow page, holding a run
 	// strictly older than the in-page one.
-	Sidecar(c *node.Config, page []byte) (node.PageID, bool)
+	Sidecar(c *node.Config, page []byte) (node.UnitID, bool)
 	// ResetBuffer empties the buffer bookkeeping and unlinks any
 	// sidecar, returning its id for the caller to retire.
-	ResetBuffer(c *node.Config, page []byte) (node.PageID, bool)
+	ResetBuffer(c *node.Config, page []byte) (node.UnitID, bool)
 	// SetSidecar links an empty typed sidecar page to a page with an
 	// empty buffer; false leaves both unchanged.
-	SetSidecar(c *node.Config, page []byte, side []byte, id node.PageID) bool
+	SetSidecar(c *node.Config, page []byte, side []byte, id node.UnitID) bool
 	// RelinkSidecar updates the linked sidecar's id in place — the
 	// COW shadow of a sidecar changes its id, not its contents.
-	RelinkSidecar(c *node.Config, page []byte, id node.PageID) bool
+	RelinkSidecar(c *node.Config, page []byte, id node.UnitID) bool
 	// SpillMessage merges the full in-page run into the sidecar run
 	// (older side first on equal keys) and lands m in the emptied
 	// window; false — nothing mutated — when the sidecar cannot absorb
@@ -169,24 +169,24 @@ type BufferedBranch interface {
 type PageReader interface {
 	// Page returns page id's bytes, borrowed: committed pages reference
 	// the file mapping, open-batch pages their write buffers.
-	Page(id node.PageID) []byte
+	Page(id node.UnitID) []byte
 	// Run returns n consecutive pages starting at first as one
 	// contiguous borrowed slice — the overflow-extent read path; run
 	// contiguity is physical and virtual by construction (one mapping,
 	// one slab buffer per run). nil when any page of the run is not
 	// readable in this view.
-	Run(first node.PageID, n int) []byte
+	Run(first node.UnitID, n int) []byte
 	// VerifyPage checks a committed page's digest when checksums are
 	// enabled; the provider owns the once-per-(page, committed version)
 	// per open dedup, so callers call unconditionally. A mismatch is a
 	// corruption error.
-	VerifyPage(id node.PageID) error
+	VerifyPage(id node.UnitID) error
 	// RunVerified and MarkRunVerified are the same dedup for extent run
 	// digests, keyed by head page: the hashing lives with the extent
 	// reader (the run layout is the tree's), the bookkeeping with the
 	// provider — one cadence across every view of one open.
-	RunVerified(head node.PageID) bool
-	MarkRunVerified(head node.PageID)
+	RunVerified(head node.UnitID) bool
+	MarkRunVerified(head node.UnitID)
 }
 
 // PageWriter is the tree's write seam: copy-on-write allocation over
@@ -198,14 +198,14 @@ type PageWriter interface {
 	// place — allocated in the open batch after the last savepoint — and
 	// nil otherwise (committed pages and savepoint-frozen pages must be
 	// shadowed instead).
-	Writable(id node.PageID) []byte
+	Writable(id node.UnitID) []byte
 	// Shadow allocates a fresh page and copies id's bytes into its
 	// writable buffer: the copy-on-write primitive. The caller re-points
 	// the parent and retires the source.
-	Shadow(id node.PageID) (node.PageID, []byte, error)
+	Shadow(id node.UnitID) (node.UnitID, []byte, error)
 	// AllocRun allocates n physically consecutive pages, returning the
 	// first id and one contiguous writable buffer for the whole run.
-	AllocRun(n int) (node.PageID, []byte)
+	AllocRun(n int) (node.UnitID, []byte)
 	// AllocWindowRun is AllocRun whose buffer is the file mapping under
 	// a write window — the fresh-region path for builders producing
 	// whole pages (bulk load), saving the slab copy. ok=false means the
@@ -213,18 +213,18 @@ type PageWriter interface {
 	// allocated; the caller falls back to AllocRun with identical
 	// semantics. The buffer is writable only until the batch commits,
 	// aborts, or rolls back past the allocation.
-	AllocWindowRun(n int) (node.PageID, []byte, bool)
+	AllocWindowRun(n int) (node.UnitID, []byte, bool)
 	// AllocExtent allocates an overflow run for contentLen extent bytes:
 	// a head page plus enough follower pages, returning the head id, the
 	// head's page buffer, and the content buffer spanning exactly the
 	// followers. The provider exempts the followers from trailing page
 	// digests — they are raw content end to end.
-	AllocExtent(contentLen uint64) (head node.PageID, headBuf, content []byte)
+	AllocExtent(contentLen uint64) (head node.UnitID, headBuf, content []byte)
 	// Retire hands over pages the new state no longer references —
 	// shadowed sources and unreferenced extent runs. Retires are
 	// batch-scoped: discarded on abort and rolled back with a savepoint,
 	// handed to reclamation's epoch accounting only when the batch
 	// commits — a sticky retire would mark pages the durable state still
 	// references. Dropping a page instead of retiring it is a leak.
-	Retire(ids ...node.PageID)
+	Retire(ids ...node.UnitID)
 }

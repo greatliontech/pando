@@ -108,7 +108,7 @@ func TestExtentCorruption(t *testing.T) {
 	lc := layoutCases()[0]
 	cfg := node.Config{PageSize: 4096, GroupTarget: 16, InlineT: 64, Checksums: true}
 
-	build := func(t *testing.T) (*memPager, *Tree, []byte, node.PageID) {
+	build := func(t *testing.T) (*memPager, *Tree, []byte, node.UnitID) {
 		m := newMemPager(cfg.PageSize)
 		tr := NewWriter(cfg, lc.leaf, lc.branch, 0, m, nil)
 		bigKey := append(bytes.Repeat([]byte{'K'}, 200), []byte("-tail")...)
@@ -120,7 +120,7 @@ func TestExtentCorruption(t *testing.T) {
 			t.Fatal(err)
 		}
 		// Find the value extent's head: walk the leaf.
-		var head node.PageID
+		var head node.UnitID
 		b := m.Page(tr.Root())
 		var kb []byte
 		tr.leaf.DecodeAll(&cfg, b, &kb, func(k, v []byte, ke *node.KeyExtentRef, ve *node.ExtentRef) {
@@ -172,7 +172,7 @@ func TestExtentCorruption(t *testing.T) {
 		// Corrupt the KEY extent: find it and stomp its head type byte,
 		// then probe with a key sharing the full resident prefix so the
 		// comparison must tie through the extent.
-		var keyHead node.PageID
+		var keyHead node.UnitID
 		b := m.Page(tr.Root())
 		var kb []byte
 		tr.leaf.DecodeAll(&cfg, b, &kb, func(k, v []byte, ke *node.KeyExtentRef, ve *node.ExtentRef) {
@@ -246,7 +246,7 @@ func TestPoisonedAbortOnly(t *testing.T) {
 
 	tr = NewWriter(cfg, lc.leaf, lc.branch, root, m, nil)
 	// Corrupt the key extent so the next tying operation fails.
-	var keyHead node.PageID
+	var keyHead node.UnitID
 	var kb []byte
 	tr.leaf.DecodeAll(&cfg, m.Page(root), &kb, func(k, v []byte, ke *node.KeyExtentRef, ve *node.ExtentRef) {
 		if ke != nil {
@@ -316,7 +316,7 @@ func TestOverflowExtentFailureSurfaces(t *testing.T) {
 		t.Fatal("harness: too shallow")
 	}
 	// Find an overflow separator extent by walking the root's children.
-	var extHead node.PageID
+	var extHead node.UnitID
 	var kb []byte
 	rb := tr.r.Page(tr.root)
 	tr.branch.DecodeAll(&tr.cfg, rb, &kb, func(s node.Sep) {
@@ -369,11 +369,11 @@ func TestOverflowExtentFailureSurfaces(t *testing.T) {
 	}
 	// Corrupt every key extent head in the tree, then force splits with
 	// further tied inserts until an error surfaces.
-	var heads []node.PageID
+	var heads []node.UnitID
 	walkExt := func() {
 		heads = heads[:0]
-		var rec func(id node.PageID)
-		rec = func(id node.PageID) {
+		var rec func(id node.UnitID)
+		rec = func(id node.UnitID) {
 			b := wr.r.Page(id)
 			var kb2 []byte
 			if node.TypeOf(b) == wr.leaf.Type() {
@@ -512,9 +512,9 @@ func TestOverflowBackwardTieFailureSurfaces(t *testing.T) {
 	// Corrupt EVERY long key's extent in the leaves: any group decode
 	// or restart tie over them must then fail.
 	corrupted := 0
-	var walk func(id node.PageID)
+	var walk func(id node.UnitID)
 	var kb []byte
-	walk = func(id node.PageID) {
+	walk = func(id node.UnitID) {
 		b := tr.r.Page(id)
 		if b == nil {
 			return
@@ -528,7 +528,7 @@ func TestOverflowBackwardTieFailureSurfaces(t *testing.T) {
 			})
 			return
 		}
-		var kids []node.PageID
+		var kids []node.UnitID
 		kids = append(kids, tr.branch.Ptr0(&tr.cfg, b))
 		kb = kb[:0]
 		tr.branch.DecodeAll(&tr.cfg, b, &kb, func(s node.Sep) {

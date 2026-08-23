@@ -83,7 +83,7 @@ func branchFanout(t *testing.T, cfg *node.Config, seps []node.Sep) float64 {
 	}()
 	for i := 0; i < len(seps); {
 		page := make([]byte, cfg.PageSize)
-		k := br.Build(cfg, page, seps[i:], node.PageID(1))
+		k := br.Build(cfg, page, seps[i:], node.UnitID(1))
 		if k <= 0 {
 			t.Fatalf("separator %d does not fit an empty branch page", i)
 		}
@@ -117,17 +117,17 @@ func bufferWindow(t *testing.T, cfg *node.Config, seps []node.Sep, msg node.Msg)
 		return float64(n)
 	}
 	full := make([]byte, cfg.PageSize)
-	kMax := bb.Build(cfg, full, seps, node.PageID(1))
+	kMax := bb.Build(cfg, full, seps, node.UnitID(1))
 	if kMax <= 0 {
 		t.Fatal("no separator fits a buffered page")
 	}
 	half := make([]byte, cfg.PageSize)
 	kHalf := max(1, kMax/2)
-	if k := bb.Build(cfg, half, seps[:kHalf], node.PageID(1)); k != kHalf {
+	if k := bb.Build(cfg, half, seps[:kHalf], node.UnitID(1)); k != kHalf {
 		t.Fatalf("half-load build consumed %d of %d", k, kHalf)
 	}
 	bare := make([]byte, cfg.PageSize)
-	if k := bb.Build(cfg, bare, seps[:1], node.PageID(1)); k != 1 {
+	if k := bb.Build(cfg, bare, seps[:1], node.UnitID(1)); k != 1 {
 		t.Fatal("single-separator buffered page build failed")
 	}
 	// The returned fanout is read off the SAME page the loaded window
@@ -196,7 +196,7 @@ func TestGeometryModel(t *testing.T) {
 					keys := firstKeys(t, la.leaf, &cfg, pages)
 					seps := make([]node.Sep, len(keys))
 					for i, k := range keys {
-						seps[i] = node.Sep{Key: k, Ptr: node.PageID(i + 2)}
+						seps[i] = node.Sep{Key: k, Ptr: node.UnitID(i + 2)}
 					}
 					Fseg := branchFanout(t, &cfg, seps)
 					Wl, We, Fb := bufferWindow(t, &cfg, seps, msg)

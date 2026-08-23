@@ -42,11 +42,11 @@ func extFollowers(pageSize int, n uint64) int {
 // returning the head page id. The run digest is stamped here — extent
 // bytes are immutable once written — while the head's trailing page
 // digest is the pager's, stamped at commit like any node page.
-func (t *Tree) writeExtent(content []byte) node.PageID {
+func (t *Tree) writeExtent(content []byte) node.UnitID {
 	head, hb, buf := t.w.AllocExtent(uint64(len(content)))
 	// The run's page count has ONE home — the same derivation the
 	// pager and maintenance use.
-	t.countPages(node.ExtentRunPages(t.cfg.PageSize, uint64(len(content))), kindOverflow)
+	t.countUnits(node.ExtentRunUnits(t.cfg.PageSize, uint64(len(content))), kindOverflow)
 	clear(hb) // recycled buffers carry undefined contents
 	hb[0] = node.PageOverflowHead
 	le.PutUint64(hb[extLenOff:], uint64(len(content)))
@@ -64,7 +64,7 @@ func (t *Tree) writeExtent(content []byte) node.PageID {
 // run digest. Run digests verify once per committed page version per
 // open; the provider carries the dedup, the hashing happens here where
 // the run layout lives.
-func (t *Tree) extent(head node.PageID, length uint64) ([]byte, error) {
+func (t *Tree) extent(head node.UnitID, length uint64) ([]byte, error) {
 	verify := t.cfg.Checksums && !t.r.RunVerified(head)
 	hb, err := t.typedPage(head, node.PageOverflowHead)
 	if err != nil {
@@ -115,7 +115,7 @@ func (t *Tree) tc(ref node.KeyExtentRef, keyTail []byte) int {
 func (t *Tree) retireExtent(freed node.ExtentRef) {
 	n := 1 + extFollowers(t.cfg.PageSize, freed.Len)
 	for i := 0; i < n; i++ {
-		t.w.Retire(freed.Page + node.PageID(i))
+		t.w.Retire(freed.Page + node.UnitID(i))
 	}
 }
 

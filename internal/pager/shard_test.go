@@ -24,7 +24,7 @@ func TestShardFoldPublishes(t *testing.T) {
 		shards[i] = p.NewShard()
 	}
 	var wg sync.WaitGroup
-	roots := make([]node.PageID, workers)
+	roots := make([]node.UnitID, workers)
 	for w := 0; w < workers; w++ {
 		wg.Add(1)
 		go func(w int) {
@@ -47,7 +47,7 @@ func TestShardFoldPublishes(t *testing.T) {
 	}
 	wg.Wait()
 	// Disjoint ids.
-	seen := map[node.PageID]bool{}
+	seen := map[node.UnitID]bool{}
 	for _, s := range shards {
 		for id := range s.dirty {
 			if seen[id] {
@@ -105,7 +105,7 @@ func TestShardRollbackRetires(t *testing.T) {
 	}
 	listed, segs := rplListed(t, p)
 	for i := 0; i < 3; i++ {
-		id := gone + node.PageID(i)
+		id := gone + node.UnitID(i)
 		if !listed[id] && !segs[id] {
 			t.Fatalf("rolled-back shard page %d neither listed nor a segment", id)
 		}
@@ -150,7 +150,7 @@ func TestShardRollbackRetireesRecordZero(t *testing.T) {
 	covered := 0
 	for _, seg := range p.rpl {
 		for _, e := range seg.entries {
-			lo, hi := e.first, e.first+node.PageID(e.count)
+			lo, hi := e.first, e.first+node.UnitID(e.count)
 			if lo < gone+3 && gone < hi {
 				covered++
 				if e.alloc != 0 {
@@ -181,7 +181,7 @@ func TestShardParallelChurn(t *testing.T) {
 		shards[i] = p.NewShard()
 	}
 	var wg sync.WaitGroup
-	last := make([]node.PageID, workers)
+	last := make([]node.UnitID, workers)
 	for w := 0; w < workers; w++ {
 		wg.Add(1)
 		go func(w int) {
@@ -240,7 +240,7 @@ func TestShardVerifyCommittedUnderChurn(t *testing.T) {
 	// verification below a real digest read through the shard's
 	// committed bounds (the verified-set dedup must not collapse the
 	// concurrency window).
-	ids := make([]node.PageID, 512)
+	ids := make([]node.UnitID, 512)
 	for i := range ids {
 		id, b := p.AllocPage()
 		copy(b, payload(p.UnitSize(), 7, i))
@@ -302,7 +302,7 @@ func TestShardVerifyCommittedUnderChurn(t *testing.T) {
 // runs are re-pulled from the log afterward.
 func TestReleaseAbortRollsBack(t *testing.T) {
 	p, v := openMem(t, Options{})
-	ids := make([]node.PageID, 64)
+	ids := make([]node.UnitID, 64)
 	for i := range ids {
 		id, b := p.AllocPage()
 		copy(b, payload(p.UnitSize(), 3, i))
@@ -359,7 +359,7 @@ func TestReleaseAbortRollsBack(t *testing.T) {
 // stale target would chop committed pages.
 func TestReleaseShrinkForfeitOnGrowth(t *testing.T) {
 	p, _ := openMem(t, Options{Anchored: true})
-	ids := make([]node.PageID, 64)
+	ids := make([]node.UnitID, 64)
 	for i := range ids {
 		id, b := p.AllocPage()
 		copy(b, payload(p.UnitSize(), 6, i))
@@ -405,7 +405,7 @@ func TestReleaseShrinkForfeitOnGrowth(t *testing.T) {
 	// commit — the guard under test is applyShrink's own, so the
 	// white-box injection tests precisely it).
 	p.pendingShrink = int64(released) * int64(p.UnitSize())
-	var last node.PageID
+	var last node.UnitID
 	for i := 0; i < 128; i++ {
 		id, bb := p.AllocPage()
 		copy(bb, payload(p.UnitSize(), 8, i))
@@ -423,7 +423,7 @@ func TestReleaseShrinkForfeitOnGrowth(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i := 0; i < 128; i++ {
-		id := last - node.PageID(127-i)
+		id := last - node.UnitID(127-i)
 		if p.Page(id) == nil {
 			t.Fatalf("committed page %d unreadable after checkpoint: a stale shrink applied", id)
 		}
@@ -439,7 +439,7 @@ func TestReleaseShrinkForfeitOnGrowth(t *testing.T) {
 // are id-disjoint from each other and stay below it or at fresh ids.
 func TestReleaseStraddleSplit(t *testing.T) {
 	p, _ := openMem(t, Options{})
-	ids := make([]node.PageID, 48)
+	ids := make([]node.UnitID, 48)
 	for i := range ids {
 		id, b := p.AllocPage()
 		copy(b, payload(p.UnitSize(), 1, i))
@@ -463,7 +463,7 @@ func TestReleaseStraddleSplit(t *testing.T) {
 		// lowered. A kept-whole straddler would re-enter the log and
 		// surface exactly here.
 		for _, fr := range p.freePool {
-			if fr.first+node.PageID(fr.n) > p.HighWater() {
+			if fr.first+node.UnitID(fr.n) > p.HighWater() {
 				t.Fatalf("round %d: pool run [%d+%d) reaches past the frontier %d", r, fr.first, fr.n, p.HighWater())
 			}
 		}
@@ -475,7 +475,7 @@ func TestReleaseStraddleSplit(t *testing.T) {
 		}
 	}
 	// Allocation storm: every id handed out exactly once.
-	seen := map[node.PageID]struct{}{}
+	seen := map[node.UnitID]struct{}{}
 	for i := 0; i < 64; i++ {
 		id, b := p.AllocPage()
 		if _, dup := seen[id]; dup {
@@ -496,7 +496,7 @@ func TestReleaseStraddleSplit(t *testing.T) {
 // once the pin releases.
 func TestReleaseShrinkDefersForPins(t *testing.T) {
 	p, _ := openMem(t, Options{})
-	ids := make([]node.PageID, 48)
+	ids := make([]node.UnitID, 48)
 	for i := range ids {
 		id, b := p.AllocPage()
 		copy(b, payload(p.UnitSize(), 1, i))
@@ -515,7 +515,7 @@ func TestReleaseShrinkDefersForPins(t *testing.T) {
 	if err := p.Commit(ids[0]); err != nil {
 		t.Fatal(err)
 	}
-	var prev node.PageID
+	var prev node.UnitID
 	round := func(gen, r int, arm bool) {
 		t.Helper()
 		p.MaintDrainLog()

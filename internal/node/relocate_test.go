@@ -28,12 +28,12 @@ func TestRemapExtentsProperty(t *testing.T) {
 			case 0: // inline value
 				e.Val = []byte(fmt.Sprintf("val-%d", i))
 			case 1: // value extent
-				e.ValExt = &ExtentRef{Page: PageID(1000 + i), Len: uint64(200 + i)}
+				e.ValExt = &ExtentRef{Page: UnitID(1000 + i), Len: uint64(200 + i)}
 			case 2: // key extent + value extent
 				long := append(k, bytes.Repeat([]byte{byte(i)}, 60)...)
 				e.Key = long
-				e.KeyExt = &KeyExtentRef{Page: PageID(5000 + i), Len: uint32(len(long))}
-				e.ValExt = &ExtentRef{Page: PageID(9000 + i), Len: uint64(100 + i)}
+				e.KeyExt = &KeyExtentRef{Page: UnitID(5000 + i), Len: uint32(len(long))}
+				e.ValExt = &ExtentRef{Page: UnitID(9000 + i), Len: uint64(100 + i)}
 			}
 			es = append(es, e)
 		}
@@ -44,7 +44,7 @@ func TestRemapExtentsProperty(t *testing.T) {
 		for _, l := range []interface {
 			Build(*Config, []byte, []Entry) int
 			DecodeAll(*Config, []byte, *[]byte, func(k, v []byte, ke *KeyExtentRef, ve *ExtentRef))
-			RemapExtents(*Config, []byte, func(PageID) (PageID, bool)) int
+			RemapExtents(*Config, []byte, func(UnitID) (UnitID, bool)) int
 		}{LeafInterleaved{}, LeafSegregated{}} {
 			page := make([]byte, c.PageSize)
 			es := entries(24)
@@ -53,7 +53,7 @@ func TestRemapExtentsProperty(t *testing.T) {
 				t.Fatal("build placed nothing")
 			}
 			orig := append([]byte(nil), page...)
-			fwd := func(id PageID) (PageID, bool) { return id + shift, true }
+			fwd := func(id UnitID) (UnitID, bool) { return id + shift, true }
 			var want int
 			for _, e := range es[:n] {
 				if e.KeyExt != nil {
@@ -93,7 +93,7 @@ func TestRemapExtentsProperty(t *testing.T) {
 				t.Fatalf("%T: decoded %d entries, want %d", l, i, n)
 			}
 			// Involution: shifting back restores the exact bytes.
-			back := func(id PageID) (PageID, bool) { return id - shift, true }
+			back := func(id UnitID) (UnitID, bool) { return id - shift, true }
 			l.RemapExtents(c, page, back)
 			if !bytes.Equal(page, orig) {
 				t.Fatalf("%T: remap is not an involution", l)
@@ -103,28 +103,28 @@ func TestRemapExtentsProperty(t *testing.T) {
 
 	t.Run("branches", func(t *testing.T) {
 		for _, br := range []interface {
-			Build(*Config, []byte, []Sep, PageID) int
+			Build(*Config, []byte, []Sep, UnitID) int
 			DecodeAll(*Config, []byte, *[]byte, func(s Sep))
-			RemapSepExtents(*Config, []byte, func(PageID) (PageID, bool)) int
+			RemapSepExtents(*Config, []byte, func(UnitID) (UnitID, bool)) int
 		}{BranchPlain{}, BranchSegregated{}, BranchBuffered{}} {
 			page := make([]byte, c.PageSize)
 			seps := make([]Sep, 0, 12)
 			for i := 0; i < 12; i++ {
 				k := []byte(fmt.Sprintf("sep/%06d", i*7))
-				s := Sep{Key: k, Ptr: PageID(50 + i)}
+				s := Sep{Key: k, Ptr: UnitID(50 + i)}
 				if i%2 == 1 {
 					long := append(k, bytes.Repeat([]byte{0xAA}, 50)...)
 					s.Key = long
-					s.KeyExt = &KeyExtentRef{Page: PageID(7000 + i), Len: uint32(len(long))}
+					s.KeyExt = &KeyExtentRef{Page: UnitID(7000 + i), Len: uint32(len(long))}
 				}
 				seps = append(seps, s)
 			}
-			n := br.Build(c, page, seps, PageID(49))
+			n := br.Build(c, page, seps, UnitID(49))
 			if n == 0 {
 				t.Fatal("build placed nothing")
 			}
 			orig := append([]byte(nil), page...)
-			fwd := func(id PageID) (PageID, bool) { return id + shift, true }
+			fwd := func(id UnitID) (UnitID, bool) { return id + shift, true }
 			var want int
 			for _, s := range seps[:n] {
 				if s.KeyExt != nil {
@@ -152,7 +152,7 @@ func TestRemapExtentsProperty(t *testing.T) {
 			if i != n {
 				t.Fatalf("%T: decoded %d seps, want %d", br, i, n)
 			}
-			back := func(id PageID) (PageID, bool) { return id - shift, true }
+			back := func(id UnitID) (UnitID, bool) { return id - shift, true }
 			br.RemapSepExtents(c, page, back)
 			if !bytes.Equal(page, orig) {
 				t.Fatalf("%T: remap is not an involution", br)
@@ -190,19 +190,19 @@ func TestExtentRefsProperty(t *testing.T) {
 			case i%8 == 5:
 				long := append(k, bytes.Repeat([]byte{byte(i)}, 60)...)
 				e.Key = long
-				e.KeyExt = &KeyExtentRef{Page: PageID(5000 + i), Len: uint32(len(long))}
-				e.ValExt = &ExtentRef{Page: PageID(9000 + i), Len: uint64(100 + i)}
+				e.KeyExt = &KeyExtentRef{Page: UnitID(5000 + i), Len: uint32(len(long))}
+				e.ValExt = &ExtentRef{Page: UnitID(9000 + i), Len: uint64(100 + i)}
 			case i%8 == 0:
 				e.Val = []byte(fmt.Sprintf("val-%d", i))
 			default:
-				e.ValExt = &ExtentRef{Page: PageID(1000 + i), Len: uint64(200 + i)}
+				e.ValExt = &ExtentRef{Page: UnitID(1000 + i), Len: uint64(200 + i)}
 			}
 			es = append(es, e)
 		}
 		return es
 	}
 	type ref struct {
-		page PageID
+		page UnitID
 		l    uint64
 		key  bool
 	}
@@ -257,18 +257,18 @@ func TestExtentRefsProperty(t *testing.T) {
 			ss := make([]Sep, 0, n)
 			for i := 0; i < n; i++ {
 				k := []byte(fmt.Sprintf("sep/%06d", i*7))
-				s := Sep{Key: k, Ptr: PageID(100 + i)}
+				s := Sep{Key: k, Ptr: UnitID(100 + i)}
 				if i%3 == 2 {
 					long := append(k, bytes.Repeat([]byte{byte(i)}, 50)...)
 					s.Key = long
-					s.KeyExt = &KeyExtentRef{Page: PageID(7000 + i), Len: uint32(len(long))}
+					s.KeyExt = &KeyExtentRef{Page: UnitID(7000 + i), Len: uint32(len(long))}
 				}
 				ss = append(ss, s)
 			}
 			return ss
 		}
 		for _, b := range []interface {
-			Build(*Config, []byte, []Sep, PageID) int
+			Build(*Config, []byte, []Sep, UnitID) int
 			DecodeAll(*Config, []byte, *[]byte, func(Sep))
 			SepExtentRefs(*Config, []byte, func(KeyExtentRef))
 		}{BranchPlain{}, BranchSegregated{}, BranchBuffered{}} {
@@ -324,21 +324,21 @@ func TestChildrenProperty(t *testing.T) {
 		ss := make([]Sep, 0, n)
 		for i := 0; i < n; i++ {
 			k := []byte(fmt.Sprintf("sep/%06d", i*7))
-			s := Sep{Key: k, Ptr: PageID(100 + i)}
+			s := Sep{Key: k, Ptr: UnitID(100 + i)}
 			if i%3 == 2 {
 				long := append(k, bytes.Repeat([]byte{byte(i)}, 50)...)
 				s.Key = long
-				s.KeyExt = &KeyExtentRef{Page: PageID(7000 + i), Len: uint32(len(long))}
+				s.KeyExt = &KeyExtentRef{Page: UnitID(7000 + i), Len: uint32(len(long))}
 			}
 			ss = append(ss, s)
 		}
 		return ss
 	}
 	for _, b := range []interface {
-		Build(*Config, []byte, []Sep, PageID) int
-		Ptr0(*Config, []byte) PageID
+		Build(*Config, []byte, []Sep, UnitID) int
+		Ptr0(*Config, []byte) UnitID
 		DecodeAll(*Config, []byte, *[]byte, func(Sep))
-		Children(*Config, []byte, func(PageID))
+		Children(*Config, []byte, func(UnitID))
 	}{BranchPlain{}, BranchSegregated{}, BranchBuffered{}} {
 		for trial := 0; trial < 8; trial++ {
 			page := make([]byte, c.PageSize)
@@ -346,16 +346,16 @@ func TestChildrenProperty(t *testing.T) {
 			// covering the pointer offset past a trailing key-extent
 			// record (plain) and the sentinel boundary (segregated).
 			ss := seps(6 + trial*3)
-			n := b.Build(c, page, ss, PageID(42+trial))
+			n := b.Build(c, page, ss, UnitID(42+trial))
 			if n != len(ss) {
 				t.Fatalf("build placed %d of %d — the last-slot overflow coverage claim is void", n, len(ss))
 			}
 			orig := append([]byte(nil), page...)
 			var kb []byte
-			want := []PageID{b.Ptr0(c, page)}
+			want := []UnitID{b.Ptr0(c, page)}
 			b.DecodeAll(c, page, &kb, func(s Sep) { want = append(want, s.Ptr) })
-			var got []PageID
-			b.Children(c, page, func(kid PageID) { got = append(got, kid) })
+			var got []UnitID
+			b.Children(c, page, func(kid UnitID) { got = append(got, kid) })
 			if len(got) != len(want) {
 				t.Fatalf("%T trial %d: %d children walked, decode surfaces %d", b, trial, len(got), len(want))
 			}

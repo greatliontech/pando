@@ -23,7 +23,7 @@ func anchoredOpen(t *testing.T, v *memVFS) *Pager {
 func TestAnchoredRecoversToCheckpoint(t *testing.T) {
 	v := newMemVFS()
 	p := anchoredOpen(t, v)
-	var roots []node.PageID
+	var roots []node.UnitID
 	for gen := 1; gen <= 5; gen++ {
 		root, err := commitGen(t, p, gen)
 		if err != nil {
@@ -49,7 +49,7 @@ func TestAnchoredRecoversToCheckpoint(t *testing.T) {
 		t.Fatalf("crash recovered seq %d root %d, want 2/%d", rp.Meta().Seq, rp.Root(), roots[1])
 	}
 	for idx := 0; idx < 2; idx++ {
-		b := rp.Page(roots[1] + node.PageID(idx))
+		b := rp.Page(roots[1] + node.UnitID(idx))
 		if b == nil || !bytes.Equal(b[:4096-8], payload(4096, 2, idx)[:4096-8]) {
 			t.Fatalf("checkpoint state page %d damaged", idx)
 		}
@@ -97,7 +97,7 @@ func TestAnchoredFloorLagsCommits(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Now eligible.
-	got := map[node.PageID]bool{}
+	got := map[node.UnitID]bool{}
 	for i := 0; i < 4; i++ {
 		id, buf := p.AllocRun(1)
 		buf[0] = 0x01
@@ -148,7 +148,7 @@ func TestAnchoredCrashSafety(t *testing.T) {
 			v.crashAt = crashAt
 			v.tearAt = tear
 			p, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, VFS: v, Checksums: true, Anchored: true})
-			var aRoot node.PageID
+			var aRoot node.UnitID
 			checkpointed := false
 			if err != nil {
 				// Crashed during Open itself; nothing durable yet.
@@ -180,7 +180,7 @@ func TestAnchoredCrashSafety(t *testing.T) {
 				// Recovery landed on the anchor: its whole state must be
 				// intact — the un-anchored bound corrupts exactly here.
 				for idx := 0; idx < 2; idx++ {
-					b := rp.Page(aRoot + node.PageID(idx))
+					b := rp.Page(aRoot + node.UnitID(idx))
 					if b == nil || !bytes.Equal(b[:4096-8], payload(4096, 1, idx)[:4096-8]) {
 						t.Fatalf("crashAt %d tear %d: anchor state page %d corrupted by post-anchor churn", crashAt, tear, idx)
 					}

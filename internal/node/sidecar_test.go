@@ -325,7 +325,7 @@ func TestBufferedBoundsWiden(t *testing.T) {
 	l := BranchBuffered{}
 	var seps []Sep
 	for i := 40; i < len(c.Entries); i += 40 {
-		seps = append(seps, Sep{Key: minSeparator(c.Entries[i-1].Key, c.Entries[i].Key), Ptr: PageID(i)})
+		seps = append(seps, Sep{Key: minSeparator(c.Entries[i-1].Key, c.Entries[i].Key), Ptr: UnitID(i)})
 	}
 	page := make([]byte, cfg.PageSize)
 	if l.Build(cfg, page, seps, 1) < 4 {

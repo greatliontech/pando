@@ -30,7 +30,7 @@ type Snap struct {
 	// shrunk size by the reclaim-floor argument, so the clamp never
 	// rejects a valid read.
 	live      *atomic.Int64
-	highWater node.PageID
+	highWater node.UnitID
 	meta      file.Meta
 	checksums bool
 	// prefetch, when non-nil, advises an imminent read of a
@@ -119,7 +119,7 @@ func (p *Pager) SnapshotPublish(store func(*Snap)) *Snap {
 		unitSize:  p.unitSize,
 		fileSize:  int64(p.meta.HighWater) * int64(p.unitSize),
 		live:      &p.liveFileSize,
-		highWater: node.PageID(p.meta.HighWater),
+		highWater: node.UnitID(p.meta.HighWater),
 		meta:      p.meta,
 		checksums: p.checksums,
 		pv:        &p.pageVerified,
@@ -248,16 +248,16 @@ func (p *Pager) ReclaimFloor() uint64 {
 }
 
 // Root is the committed root this snapshot pins (0 = empty database).
-func (s *Snap) Root() node.PageID { return node.PageID(s.meta.Root) }
+func (s *Snap) Root() node.UnitID { return node.UnitID(s.meta.Root) }
 
 // Meta returns the pinned commit's meta.
 func (s *Snap) Meta() file.Meta { return s.meta }
 
 // metaUnits is the reserved meta region's extent in unit ids.
-func (s *Snap) metaUnits() node.PageID { return node.PageID(metaBytes / s.unitSize) }
+func (s *Snap) metaUnits() node.UnitID { return node.UnitID(metaBytes / s.unitSize) }
 
 // Page returns page id's bytes from the pinned committed state.
-func (s *Snap) Page(id node.PageID) []byte {
+func (s *Snap) Page(id node.UnitID) []byte {
 	if id < s.metaUnits() || id >= s.highWater {
 		return nil
 	}
@@ -269,8 +269,8 @@ func (s *Snap) Page(id node.PageID) []byte {
 }
 
 // Run returns n consecutive committed pages as one contiguous slice.
-func (s *Snap) Run(first node.PageID, n int) []byte {
-	if first < s.metaUnits() || first+node.PageID(n) > s.highWater {
+func (s *Snap) Run(first node.UnitID, n int) []byte {
+	if first < s.metaUnits() || first+node.UnitID(n) > s.highWater {
 		return nil
 	}
 	off := int64(first) * int64(s.unitSize)
@@ -294,7 +294,7 @@ func (s *Snap) Run(first node.PageID, n int) []byte {
 // snapshot's pinned mapping view, so it is safe beside a live write
 // path; digest-exempt pages (overflow followers) are the caller's to
 // skip.
-func (s *Snap) ScrubPage(id node.PageID) error {
+func (s *Snap) ScrubPage(id node.UnitID) error {
 	if !s.checksums {
 		return nil
 	}
@@ -313,7 +313,7 @@ func (s *Snap) ScrubPage(id node.PageID) error {
 // referencing entry implies; the head's type byte and stored content
 // length must agree with it, and the run digest covers exactly those
 // bytes.
-func (s *Snap) ScrubRun(head node.PageID, pages int) error {
+func (s *Snap) ScrubRun(head node.UnitID, pages int) error {
 	b := s.Run(head, pages)
 	if b == nil {
 		return fmt.Errorf("pager: scrub of unreadable run %d+%d", head, pages)
@@ -322,7 +322,7 @@ func (s *Snap) ScrubRun(head node.PageID, pages int) error {
 		return fmt.Errorf("pager: scrub of run %d: head type %#x is not an overflow head", head, b[0])
 	}
 	content := le.Uint64(b[16:24])
-	if want := node.ExtentRunPages(s.unitSize, content); want != pages {
+	if want := node.ExtentRunUnits(s.unitSize, content); want != pages {
 		return fmt.Errorf("pager: run %d stores %d bytes (%d pages), entry implies %d pages", head, content, want, pages)
 	}
 	if !s.checksums {
@@ -338,7 +338,7 @@ func (s *Snap) ScrubRun(head node.PageID, pages int) error {
 // VerifyPage checks a committed page's trailing digest, once per
 // committed page version per open (the dedup is shared with the pager
 // and every other snapshot).
-func (s *Snap) VerifyPage(id node.PageID) error {
+func (s *Snap) VerifyPage(id node.UnitID) error {
 	if !s.checksums || s.pv.has(id) {
 		return nil
 	}
@@ -355,7 +355,7 @@ func (s *Snap) VerifyPage(id node.PageID) error {
 
 // RunVerified reports whether head's extent run digest was already
 // checked this open.
-func (s *Snap) RunVerified(head node.PageID) bool { return s.rv.has(head) }
+func (s *Snap) RunVerified(head node.UnitID) bool { return s.rv.has(head) }
 
 // MarkRunVerified records a successful extent-run digest check.
-func (s *Snap) MarkRunVerified(head node.PageID) { s.rv.set(head) }
+func (s *Snap) MarkRunVerified(head node.UnitID) { s.rv.set(head) }

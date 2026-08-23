@@ -35,7 +35,7 @@ type Tree struct {
 	cfg    node.Config
 	leaf   Leaf
 	branch Branch
-	root   node.PageID
+	root   node.UnitID
 	r      PageReader
 	w      PageWriter // nil in a read view
 	// pages, when set, accumulates the pages this tree produces
@@ -45,7 +45,7 @@ type Tree struct {
 	// or abort discards allocations already counted. Reset clears it —
 	// tree objects are pooled, and a stale counter would attribute
 	// one tree's pages to another.
-	pages *PageCounters
+	pages *UnitCounters
 
 	inlineT int // effective inline threshold T
 
@@ -60,7 +60,7 @@ type Tree struct {
 	sc      node.Scratch
 	kb      []byte        // key-reconstruction buffer for searches
 	path    []level       // write-descent scratch
-	sc2kids []node.PageID // bounds-recompute scratch
+	sc2kids []node.UnitID // bounds-recompute scratch
 	tcErr   error         // deferred extent-read error from a TailCompare
 
 	// gen counts mutations; cursors capture it at open and refuse to
@@ -74,7 +74,7 @@ type Tree struct {
 	// nothing and falls through to a full descent. Correlated point
 	// reads (a DNS query's ancestor walk) skip most descents this way;
 	// the generation guard kills the hint on any mutation.
-	hintID   node.PageID
+	hintID   node.UnitID
 	hintGen  uint64
 	hintMiss uint8 // consecutive probe misses; the probe disarms at the cap
 
@@ -97,8 +97,8 @@ type Tree struct {
 	// ends recycle it — all fail the Writable check); deletes and
 	// rollbacks clear the flag as belt.
 	wcValid   bool
-	wcRoot    node.PageID
-	wcLeafID  node.PageID
+	wcRoot    node.UnitID
+	wcLeafID  node.UnitID
 	wcLastKey []byte
 	wcPath    []level // the cache's OWN path copy: t.path is rewritten by every descent
 
@@ -131,7 +131,7 @@ type Tree struct {
 }
 
 // NewReader opens a read view of a tree.
-func NewReader(cfg node.Config, leaf Leaf, branch Branch, root node.PageID, r PageReader) *Tree {
+func NewReader(cfg node.Config, leaf Leaf, branch Branch, root node.UnitID, r PageReader) *Tree {
 	t := &Tree{}
 	t.ResetReader(cfg, leaf, branch, root, r)
 	return t
@@ -139,7 +139,7 @@ func NewReader(cfg node.Config, leaf Leaf, branch Branch, root node.PageID, r Pa
 
 // NewWriter opens a writable view of a tree. pages is the write-
 // attribution counter set (nil = unattributed).
-func NewWriter(cfg node.Config, leaf Leaf, branch Branch, root node.PageID, w PageWriter, pages *PageCounters) *Tree {
+func NewWriter(cfg node.Config, leaf Leaf, branch Branch, root node.UnitID, w PageWriter, pages *UnitCounters) *Tree {
 	t := &Tree{}
 	t.ResetWriter(cfg, leaf, branch, root, w, pages)
 	return t
@@ -152,7 +152,7 @@ func (t *Tree) Touch() { t.dirty = true }
 
 // ResetReader re-points t at a read view, keeping its buffers — the
 // pooled-transaction path; equivalent to a fresh NewReader.
-func (t *Tree) ResetReader(cfg node.Config, leaf Leaf, branch Branch, root node.PageID, r PageReader) {
+func (t *Tree) ResetReader(cfg node.Config, leaf Leaf, branch Branch, root node.UnitID, r PageReader) {
 	t.cfg, t.leaf, t.branch, t.root = cfg, leaf, branch, root
 	t.bb, _ = branch.(BufferedBranch)
 	t.r, t.w = r, nil
@@ -163,7 +163,7 @@ func (t *Tree) ResetReader(cfg node.Config, leaf Leaf, branch Branch, root node.
 	t.gen++ // outstanding cursors on the previous state die
 }
 
-// PageCounters is a tree's write-attribution counter set: the
+// UnitCounters is a tree's write-attribution counter set: the
 // alloc-time upper bound on durably written pages, decomposed by what
 // each counting site produced. There is no stored total — Total
 // derives from the columns, so a total diverging from its
@@ -171,7 +171,7 @@ func (t *Tree) ResetReader(cfg node.Config, leaf Leaf, branch Branch, root node.
 // write-amplification design work reads: which page class a tree's
 // physical volume actually is (leaf rewrites, interior/buffer churn,
 // sidecars, overflow extents, bulk runs).
-type PageCounters struct {
+type UnitCounters struct {
 	Leaf     atomic.Uint64
 	Branch   atomic.Uint64 // all branch layouts — a buffered tree's interior churn lands here
 	Sidecar  atomic.Uint64
@@ -179,11 +179,11 @@ type PageCounters struct {
 	Bulk     atomic.Uint64 // bulk-load runs (mixed content, leaf-dominated)
 }
 
-// PageKindCounts is one coherent reading of a PageCounters — the
+// UnitKinds is one coherent reading of a UnitCounters — the
 // plain-value form surfaces hand to readers. All deriving (Total)
 // happens on a single snapshot, so a total can never disagree with
 // the columns it was derived from.
-type PageKindCounts struct {
+type UnitKinds struct {
 	Leaf     uint64
 	Branch   uint64 // all branch layouts; a buffered tree's buffer churn lands here
 	Sidecar  uint64
@@ -192,7 +192,7 @@ type PageKindCounts struct {
 }
 
 // Total is the whole attribution count — the sum of the kind columns.
-func (k PageKindCounts) Total() uint64 {
+func (k UnitKinds) Total() uint64 {
 	return k.Leaf + k.Branch + k.Sidecar + k.Overflow + k.Bulk
 }
 
@@ -200,8 +200,8 @@ func (k PageKindCounts) Total() uint64 {
 // columns are loaded individually while a writer may be advancing
 // them, so a snapshot is a monotone-consistent reading, not an
 // instantaneous one — fine for counters that only grow.
-func (c *PageCounters) Snapshot() PageKindCounts {
-	return PageKindCounts{
+func (c *UnitCounters) Snapshot() UnitKinds {
+	return UnitKinds{
 		Leaf:     c.Leaf.Load(),
 		Branch:   c.Branch.Load(),
 		Sidecar:  c.Sidecar.Load(),
@@ -213,7 +213,7 @@ func (c *PageCounters) Snapshot() PageKindCounts {
 // Total is the tree's whole attribution count. For a total that must
 // agree with a kinds reading, take ONE Snapshot and derive both from
 // it — two separate reads of a live counter set may disagree.
-func (c *PageCounters) Total() uint64 {
+func (c *UnitCounters) Total() uint64 {
 	return c.Snapshot().Total()
 }
 
@@ -250,10 +250,10 @@ func kindOfType(t byte) pageKind {
 	}
 }
 
-// countPages records n pages of one kind produced for this tree. The
+// countUnits records n pages of one kind produced for this tree. The
 // counting sites are exactly the PageWriter allocation calls — the
 // read path never pays for attribution.
-func (t *Tree) countPages(n int, k pageKind) {
+func (t *Tree) countUnits(n int, k pageKind) {
 	if t.pages == nil {
 		return
 	}
@@ -276,14 +276,14 @@ func (t *Tree) countPages(n int, k pageKind) {
 // unattributed) — a parameter rather than a follow-on setter so a
 // writer with no attribution decision is unrepresentable: every
 // wiring site states its choice.
-func (t *Tree) ResetWriter(cfg node.Config, leaf Leaf, branch Branch, root node.PageID, w PageWriter, pages *PageCounters) {
+func (t *Tree) ResetWriter(cfg node.Config, leaf Leaf, branch Branch, root node.UnitID, w PageWriter, pages *UnitCounters) {
 	t.ResetReader(cfg, leaf, branch, root, w)
 	t.w = w
 	t.pages = pages
 }
 
 // Root is the tree's current root page (0 = empty tree).
-func (t *Tree) Root() node.PageID { return t.root }
+func (t *Tree) Root() node.UnitID { return t.root }
 
 // Dirty reports whether this transaction changed the tree's root.
 func (t *Tree) Dirty() bool { return t.dirty }
@@ -291,7 +291,7 @@ func (t *Tree) Dirty() bool { return t.dirty }
 // SetRoot rewinds the tree to an earlier root — the savepoint-rollback
 // path; the caller owns the validity of the target. Rewinding discards
 // whatever poisoned the state, so the tree is usable again.
-func (t *Tree) SetRoot(root node.PageID, dirty bool) {
+func (t *Tree) SetRoot(root node.UnitID, dirty bool) {
 	t.root, t.dirty = root, dirty
 	t.poisoned = nil
 	t.gen++ // outstanding cursors stand on discarded state
@@ -326,7 +326,7 @@ func (t *Tree) poison(err error) error {
 // page returns id's bytes, digest-verified (the provider dedups to once
 // per committed page version per open). A nil page is corruption: the
 // reference points outside the readable extent.
-func (t *Tree) page(id node.PageID) ([]byte, error) {
+func (t *Tree) page(id node.UnitID) ([]byte, error) {
 	if t.cfg.Checksums {
 		if err := t.r.VerifyPage(id); err != nil {
 			return nil, fmt.Errorf("%w: %v", ErrCorrupt, err)
@@ -342,7 +342,7 @@ func (t *Tree) page(id node.PageID) ([]byte, error) {
 // typedPage is page plus type-byte rejection: the reader half of the
 // page-type contract — a page whose type byte is not the expected one
 // for this position is an error, never a decode attempt.
-func (t *Tree) typedPage(id node.PageID, want byte) ([]byte, error) {
+func (t *Tree) typedPage(id node.UnitID, want byte) ([]byte, error) {
 	b, err := t.page(id)
 	if err != nil {
 		return nil, err
@@ -356,7 +356,7 @@ func (t *Tree) typedPage(id node.PageID, want byte) ([]byte, error) {
 // nodePage is page plus this tree's two legal node types: the declared
 // branch layout above the leaf level, the declared leaf layout at it.
 // It reports which one the page is.
-func (t *Tree) nodePage(id node.PageID) (b []byte, isLeaf bool, err error) {
+func (t *Tree) nodePage(id node.UnitID) (b []byte, isLeaf bool, err error) {
 	b, err = t.page(id)
 	if err != nil {
 		return nil, false, err

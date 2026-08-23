@@ -11,9 +11,9 @@ import (
 // chainOf walks a branch page's sidecar chain, returning the ids
 // newest-first (production accessors — the raw-walk independence
 // lives in drop_test's auditWalk; this helper drives fixtures).
-func chainOf(t *testing.T, tr *Tree, b []byte) []node.PageID {
+func chainOf(t *testing.T, tr *Tree, b []byte) []node.UnitID {
 	t.Helper()
-	var ids []node.PageID
+	var ids []node.UnitID
 	sid, has := tr.bb.Sidecar(&tr.cfg, b)
 	for has {
 		if len(ids) > maxSidecarWalk {
@@ -34,11 +34,11 @@ func chainOf(t *testing.T, tr *Tree, b []byte) []node.PageID {
 // are REACHABLE from the tree's root (retired predecessors keep their
 // bytes in the memPager, so a raw arena scan would report stale
 // chains) and returns each page's chain.
-func branchChains(t *testing.T, tr *Tree) map[node.PageID][]node.PageID {
+func branchChains(t *testing.T, tr *Tree) map[node.UnitID][]node.UnitID {
 	t.Helper()
-	out := map[node.PageID][]node.PageID{}
-	var rec func(id node.PageID, depth int)
-	rec = func(id node.PageID, depth int) {
+	out := map[node.UnitID][]node.UnitID{}
+	var rec func(id node.UnitID, depth int)
+	rec = func(id node.UnitID, depth int) {
 		if depth > maxDepth {
 			t.Fatal("depth")
 		}
@@ -50,7 +50,7 @@ func branchChains(t *testing.T, tr *Tree) map[node.PageID][]node.PageID {
 			return
 		}
 		out[id] = chainOf(t, tr, b)
-		kids := []node.PageID{tr.branch.Ptr0(&tr.cfg, b)}
+		kids := []node.UnitID{tr.branch.Ptr0(&tr.cfg, b)}
 		var kb []byte
 		tr.branch.DecodeAll(&tr.cfg, b, &kb, func(s node.Sep) {
 			kids = append(kids, s.Ptr)
@@ -118,13 +118,13 @@ func TestDrainRetiresWholeChain(t *testing.T) {
 	// ids, then churn until that branch's chain has turned over (a
 	// drain reset it or replaced its pages); every snapshotted page
 	// must be retired by then.
-	var watched []node.PageID
+	var watched []node.UnitID
 	for round := 0; round < 200 && watched == nil; round++ {
 		put(400)
 		m.commitAll()
 		for _, chain := range branchChains(t, tr) {
 			if len(chain) >= 3 {
-				watched = append([]node.PageID(nil), chain...)
+				watched = append([]node.UnitID(nil), chain...)
 				break
 			}
 		}
@@ -135,7 +135,7 @@ func TestDrainRetiresWholeChain(t *testing.T) {
 	for round := 0; round < 400; round++ {
 		put(400)
 		m.commitAll()
-		live := map[node.PageID]bool{}
+		live := map[node.UnitID]bool{}
 		for _, chain := range branchChains(t, tr) {
 			for _, id := range chain {
 				live[id] = true

@@ -19,7 +19,7 @@ import (
 // through page, extent runs (key and value) through run as (head,
 // pageCount). Sidecar pages report through page. The visit order is
 // deterministic (top-down, left-to-right).
-func (t *Tree) Reach(page func(node.PageID), run func(head node.PageID, pages int)) error {
+func (t *Tree) Reach(page func(node.UnitID), run func(head node.UnitID, pages int)) error {
 	if t.root == 0 {
 		return nil
 	}
@@ -27,10 +27,10 @@ func (t *Tree) Reach(page func(node.PageID), run func(head node.PageID, pages in
 		node:    page,
 		sidecar: page,
 		keyExt: func(ke node.KeyExtentRef) {
-			run(ke.Page, node.ExtentRunPages(t.cfg.PageSize, uint64(ke.Len)-uint64(t.inlineT)))
+			run(ke.Page, node.ExtentRunUnits(t.cfg.PageSize, uint64(ke.Len)-uint64(t.inlineT)))
 		},
 		valExt: func(ve node.ExtentRef) {
-			run(ve.Page, node.ExtentRunPages(t.cfg.PageSize, ve.Len))
+			run(ve.Page, node.ExtentRunUnits(t.cfg.PageSize, ve.Len))
 		},
 	})
 }
@@ -47,8 +47,8 @@ var errMaintSpace = fmt.Errorf("maintenance placement space exhausted")
 // means the walk stopped early (budget or space) with everything
 // moved so far intact — the next step resumes where content still
 // sits high. moved counts vacated pages.
-func (t *Tree) Relocate(bound node.PageID, budget int, canAlloc func(n, extra int) bool) (moved int, done bool, err error) {
-	return t.RelocateRange(bound, ^node.PageID(0), budget, canAlloc, nil)
+func (t *Tree) Relocate(bound node.UnitID, budget int, canAlloc func(n, extra int) bool) (moved int, done bool, err error) {
+	return t.RelocateRange(bound, ^node.UnitID(0), budget, canAlloc, nil)
 }
 
 // RelocateRange is Relocate over a half-open target window [lo, hi):
@@ -56,13 +56,13 @@ func (t *Tree) Relocate(bound node.PageID, budget int, canAlloc func(n, extra in
 // (REQ-maint-defrag's vacate half; the caller bars allocation into
 // the window). Same machinery, budget, and early-stop contract as
 // Relocate — which is the open-ended [bound, top) special case.
-func (t *Tree) RelocateRange(lo, hi node.PageID, budget int, canAlloc func(n, extra int) bool, esc *RelocEscalation) (moved int, done bool, err error) {
+func (t *Tree) RelocateRange(lo, hi node.UnitID, budget int, canAlloc func(n, extra int) bool, esc *RelocEscalation) (moved int, done bool, err error) {
 	m, _, _, done, err := t.RelocateCircuitSlice([]RelocWindow{{Lo: lo, Hi: hi}}, budget, 0, nil, canAlloc, esc)
 	return m, done, err
 }
 
 // RelocWindow is one half-open relocation target [Lo, Hi).
-type RelocWindow struct{ Lo, Hi node.PageID }
+type RelocWindow struct{ Lo, Hi node.UnitID }
 
 // RelocEscalation is the step-scoped over-budget admission slot
 // (REQ-maint-compact): a walk that has relocated nothing may admit
@@ -121,7 +121,7 @@ func (t *Tree) RelocateCircuitSlice(wins []RelocWindow, budget, visitBudget int,
 
 // relocItem is one collected extent-run candidate.
 type relocItem struct {
-	page    node.PageID
+	page    node.UnitID
 	content uint64 // content byte length
 }
 
@@ -131,7 +131,7 @@ type reloWalk struct {
 	// items/seen are the collection scratch, reused across every node
 	// the walk visits (cleared per node).
 	items []relocItem
-	seen  map[node.PageID]struct{}
+	seen  map[node.UnitID]struct{}
 	// The slice bounds and circuit resume state: visited counts
 	// processed nodes against visitBudget (0 = unbounded); path is
 	// the live child-index path; stopPath records where a pause
@@ -171,9 +171,9 @@ func (rw *reloWalk) recordPause() {
 // whether the run [start, end) overlaps one. wins are sorted and
 // disjoint, so the last window starting at or before the probe is
 // the only candidate.
-func (rw *reloWalk) inWin(id node.PageID) bool { return rw.winOverlap(id, id+1) }
+func (rw *reloWalk) inWin(id node.UnitID) bool { return rw.winOverlap(id, id+1) }
 
-func (rw *reloWalk) winOverlap(start, end node.PageID) bool {
+func (rw *reloWalk) winOverlap(start, end node.UnitID) bool {
 	lo, hi := 0, len(rw.wins)
 	for lo < hi {
 		mid := (lo + hi) / 2
@@ -234,7 +234,7 @@ func (rw *reloWalk) spend(n int) bool {
 
 // node relocates the subtree at id, returning the (possibly new) id
 // and whether it changed.
-func (rw *reloWalk) node(id node.PageID, depth int) (node.PageID, bool, error) {
+func (rw *reloWalk) node(id node.UnitID, depth int) (node.UnitID, bool, error) {
 	t := rw.t
 	if depth > maxDepth {
 		return 0, false, fmt.Errorf("%w: relocation walk exceeded depth %d", ErrCorrupt, maxDepth)
@@ -356,7 +356,7 @@ func (rw *reloWalk) node(id node.PageID, depth int) (node.PageID, bool, error) {
 				if err != nil {
 					return nid, nid != id, fmt.Errorf("%w: %v", ErrCorrupt, err)
 				}
-				t.countPages(1, kindSidecar)
+				t.countUnits(1, kindSidecar)
 				t.w.Retire(pages[i].id)
 				if prev == nil {
 					if !t.bb.RelinkSidecar(&t.cfg, wbuf, sid2) {
@@ -377,8 +377,8 @@ func (rw *reloWalk) node(id node.PageID, depth int) (node.PageID, bool, error) {
 	// Children: recurse, repointing on change. A seek-interior frame
 	// starts at its recorded child index (earlier children completed
 	// last slice); everyone else starts at 0.
-	var kids []node.PageID
-	t.branch.Children(&t.cfg, wbuf, func(kid node.PageID) {
+	var kids []node.UnitID
+	t.branch.Children(&t.cfg, wbuf, func(kid node.UnitID) {
 		kids = append(kids, kid)
 	})
 	start := 0
@@ -432,7 +432,7 @@ func (rw *reloWalk) node(id node.PageID, depth int) (node.PageID, bool, error) {
 
 // bset repoints child ordinal i (0 = the below-first pointer):
 // SetChild indexes separators, with -1 naming the ptr0 slot.
-func (t *Tree) bset(buf []byte, i int, id node.PageID) {
+func (t *Tree) bset(buf []byte, i int, id node.UnitID) {
 	t.branch.SetChild(&t.cfg, buf, i-1, id)
 }
 
@@ -456,15 +456,15 @@ func (rw *reloWalk) remapExtents(isLeaf bool, shadow func() error, cur func() []
 	// uniqueness (attested), and the clear preserves the per-node
 	// contract regardless.
 	if rw.seen == nil {
-		rw.seen = map[node.PageID]struct{}{}
+		rw.seen = map[node.UnitID]struct{}{}
 	}
 	rw.items = rw.items[:0]
 	clear(rw.seen)
-	collect := func(page node.PageID, content uint64) {
+	collect := func(page node.UnitID, content uint64) {
 		// Any overlap with a window relocates the whole run — a
 		// straddling run's followers sit inside even when its head
 		// does not.
-		if end := page + node.PageID(node.ExtentRunPages(t.cfg.PageSize, content)); rw.winOverlap(page, end) {
+		if end := page + node.UnitID(node.ExtentRunUnits(t.cfg.PageSize, content)); rw.winOverlap(page, end) {
 			if _, ok := rw.seen[page]; !ok {
 				rw.seen[page] = struct{}{}
 				rw.items = append(rw.items, relocItem{page, content})
@@ -489,7 +489,7 @@ func (rw *reloWalk) remapExtents(isLeaf bool, shadow func() error, cur func() []
 	if err := shadow(); err != nil {
 		return err
 	}
-	remap, err := rw.copyRuns(func(f func(node.PageID, uint64)) {
+	remap, err := rw.copyRuns(func(f func(node.UnitID, uint64)) {
 		for _, it := range rw.items {
 			f(it.page, it.content)
 		}
@@ -497,7 +497,7 @@ func (rw *reloWalk) remapExtents(isLeaf bool, shadow func() error, cur func() []
 	if err != nil || len(remap) == 0 {
 		return err
 	}
-	lookup := func(id node.PageID) (node.PageID, bool) {
+	lookup := func(id node.UnitID) (node.UnitID, bool) {
 		nid, ok := remap[id]
 		return nid, ok
 	}
@@ -513,15 +513,15 @@ func (rw *reloWalk) remapExtents(isLeaf bool, shadow func() error, cur func() []
 // the original, and returns old-head -> new-head. Budget or space
 // exhaustion stops the pass cleanly (the remaining refs stay put for
 // a later step).
-func (rw *reloWalk) copyRuns(each func(func(page node.PageID, content uint64))) (map[node.PageID]node.PageID, error) {
+func (rw *reloWalk) copyRuns(each func(func(page node.UnitID, content uint64))) (map[node.UnitID]node.UnitID, error) {
 	t := rw.t
-	remap := map[node.PageID]node.PageID{}
+	remap := map[node.UnitID]node.UnitID{}
 	var failed error
-	each(func(page node.PageID, content uint64) {
+	each(func(page node.UnitID, content uint64) {
 		if failed != nil || rw.stopped {
 			return
 		}
-		n := node.ExtentRunPages(t.cfg.PageSize, content)
+		n := node.ExtentRunUnits(t.cfg.PageSize, content)
 		if !rw.spend(n) {
 			return
 		}

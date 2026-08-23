@@ -234,7 +234,7 @@ func TestScrubCleanAndCorrupt(t *testing.T) {
 	// (interleaved) registry.
 	ps := 4096
 	corrupted, runsCorrupted := 0, 0
-	sidecarIDs := map[node.PageID]bool{}
+	sidecarIDs := map[node.UnitID]bool{}
 	for off := 2 * ps; off+ps <= len(raw); off += ps {
 		switch node.TypeOf(raw[off : off+ps]) {
 		case (node.LeafSegregated{}).Type():
@@ -247,7 +247,7 @@ func TestScrubCleanAndCorrupt(t *testing.T) {
 			// retired copies also carry the type byte and may not be
 			// reachable — flipping all guarantees a reachable hit).
 			raw[off+100] ^= 0xFF
-			sidecarIDs[node.PageID(off/ps)] = true
+			sidecarIDs[node.UnitID(off/ps)] = true
 		case node.PageOverflowHead:
 			// Flip a CONTENT byte in the follower: the run digest,
 			// not the head's page digest, must catch it.

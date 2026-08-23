@@ -59,12 +59,12 @@ func (c *cohortVFS) Pwrite(b []byte, off int64) error {
 // by the open batch: recorded in batchAllocs, the open bump tail, or
 // (identically at unit == block) a single allocation covering it.
 func (c *cohortVFS) batchOwnsBlock(p *Pager, blk int64) bool {
-	bu := node.PageID(p.blockUnits())
-	lo, hi := node.PageID(blk)*bu, node.PageID(blk+1)*bu
+	bu := node.UnitID(p.blockUnits())
+	lo, hi := node.UnitID(blk)*bu, node.UnitID(blk+1)*bu
 	owned := make([]bool, bu)
-	mark := func(first node.PageID, n int) {
+	mark := func(first node.UnitID, n int) {
 		for i := 0; i < n; i++ {
-			id := first + node.PageID(i)
+			id := first + node.UnitID(i)
 			if id >= lo && id < hi {
 				owned[id-lo] = true
 			}
@@ -103,11 +103,11 @@ func TestBlockCohortWrites(t *testing.T) {
 		t.Fatal(err)
 	}
 	pp = p
-	var last node.PageID
+	var last node.UnitID
 	// Several commits of mixed-size runs, with retires to feed reuse.
-	var prev []node.PageID
+	var prev []node.UnitID
 	for gen := 0; gen < 12; gen++ {
-		var ids []node.PageID
+		var ids []node.UnitID
 		for _, n := range []int{1, 3, 4, 2, 7} {
 			id, buf := p.AllocRun(n)
 			for i := range buf {
@@ -121,9 +121,9 @@ func TestBlockCohortWrites(t *testing.T) {
 		if len(prev) > 0 {
 			for i, id := range prev {
 				n := []int{1, 3, 4, 2, 7}[i]
-				runIDs := make([]node.PageID, n)
+				runIDs := make([]node.UnitID, n)
 				for u := 0; u < n; u++ {
-					runIDs[u] = id + node.PageID(u)
+					runIDs[u] = id + node.UnitID(u)
 				}
 				p.Retire(runIDs...)
 			}
@@ -137,7 +137,7 @@ func TestBlockCohortWrites(t *testing.T) {
 		t.Fatal("cohort violations above")
 	}
 	// The frontier stays block-aligned throughout.
-	if bu := node.PageID(p.blockUnits()); p.highWater%bu != 0 {
+	if bu := node.UnitID(p.blockUnits()); p.highWater%bu != 0 {
 		t.Fatalf("frontier %d not block-aligned (blockUnits %d)", p.highWater, bu)
 	}
 	// The physical numerator, pinned EXACTLY: WrittenBytes equals the
@@ -185,13 +185,13 @@ func TestUnitBumpPacking(t *testing.T) {
 	if b != a+1 || c != a+2 {
 		t.Fatalf("sub-block runs did not pack: %d, %d, %d", a, b, c)
 	}
-	if a%node.PageID(bu) != 0 {
+	if a%node.UnitID(bu) != 0 {
 		t.Fatalf("acquisition start %d not block-aligned", a)
 	}
 	// A 5-unit run: rounds to 2 blocks, leaves 3 units in the bump.
 	d, db := p.AllocRun(5)
 	fill(db)
-	if d%node.PageID(bu) != 0 {
+	if d%node.UnitID(bu) != 0 {
 		t.Fatalf("multi-block acquisition start %d not block-aligned", d)
 	}
 	if p.bumpLeft != 3 {
@@ -218,7 +218,7 @@ func TestUnitBumpPacking(t *testing.T) {
 	fill(gb)
 	h, hb := p.AllocRun(7)
 	fill(hb)
-	wantTail := []node.PageID{g + 5, g + 6, g + 7}
+	wantTail := []node.UnitID{g + 5, g + 6, g + 7}
 	if !slices.Equal(p.flushedTail, wantTail) {
 		t.Fatalf("flushed tail %v, want %v", p.flushedTail, wantTail)
 	}
@@ -287,25 +287,25 @@ func TestUnitAllocTrackingWholeAcquisition(t *testing.T) {
 	id, _ := p.AllocRun(5) // rounds to 8: a 3-unit open tail
 	want := p.meta.Seq + 1
 	for i := 0; i < 5; i++ {
-		got, ok := p.allocSeqs[id+node.PageID(i)]
+		got, ok := p.allocSeqs[id+node.UnitID(i)]
 		if !ok || got != want {
 			t.Fatalf("demanded unit %d: alloc seq %d (recorded %v), want %d at register", i, got, ok, want)
 		}
 	}
 	for i := 5; i < 8; i++ {
-		if got, ok := p.allocSeqs[id+node.PageID(i)]; ok {
+		if got, ok := p.allocSeqs[id+node.UnitID(i)]; ok {
 			t.Fatalf("open-tail unit %d carries alloc seq %d before its fate is decided", i, got)
 		}
 	}
 	p.AllocRun(4) // exceeds the tail: flushes it as a batch retire
 	for i := 5; i < 8; i++ {
-		got, ok := p.allocSeqs[id+node.PageID(i)]
+		got, ok := p.allocSeqs[id+node.UnitID(i)]
 		if !ok || got != want {
 			t.Fatalf("flushed-tail unit %d: alloc seq %d (recorded %v), want %d at its retire", i, got, ok, want)
 		}
 	}
 	for i := 8; i < 12; i++ { // the second acquisition, tailless
-		got, ok := p.allocSeqs[id+node.PageID(i)]
+		got, ok := p.allocSeqs[id+node.UnitID(i)]
 		if !ok || got != want {
 			t.Fatalf("second acquisition's unit %d: alloc seq %d (recorded %v), want %d at register", i, got, ok, want)
 		}
@@ -336,27 +336,27 @@ func TestRollbackDeletesAllocRecords(t *testing.T) {
 	}
 	p.RollbackTo(sp)
 	for i := 0; i < 4; i++ {
-		if seq, ok := p.allocSeqs[gone+node.PageID(i)]; ok {
-			t.Fatalf("rolled-back unit %d keeps alloc record %d", gone+node.PageID(i), seq)
+		if seq, ok := p.allocSeqs[gone+node.UnitID(i)]; ok {
+			t.Fatalf("rolled-back unit %d keeps alloc record %d", gone+node.UnitID(i), seq)
 		}
 	}
 	for i := 5; i < 8; i++ {
-		if seq, ok := p.allocSeqs[mid+node.PageID(i)]; ok {
-			t.Fatalf("un-flushed tail unit %d keeps alloc record %d (its fate is open again)", mid+node.PageID(i), seq)
+		if seq, ok := p.allocSeqs[mid+node.UnitID(i)]; ok {
+			t.Fatalf("un-flushed tail unit %d keeps alloc record %d (its fate is open again)", mid+node.UnitID(i), seq)
 		}
 	}
 	// The pre-savepoint FLUSHED tail stays retired through the
 	// rollback and must keep its true seq — an over-broad delete
 	// would silently demote it to the conservative 0.
 	for i := 5; i < 8; i++ {
-		if seq, ok := p.allocSeqs[keep+node.PageID(i)]; !ok || seq != 1 {
-			t.Fatalf("pre-savepoint flushed-tail unit %d: record (%d, %v), want its true seq 1", keep+node.PageID(i), seq, ok)
+		if seq, ok := p.allocSeqs[keep+node.UnitID(i)]; !ok || seq != 1 {
+			t.Fatalf("pre-savepoint flushed-tail unit %d: record (%d, %v), want its true seq 1", keep+node.UnitID(i), seq, ok)
 		}
 	}
-	for _, first := range []node.PageID{keep, mid} {
+	for _, first := range []node.UnitID{keep, mid} {
 		for i := 0; i < 5; i++ {
-			if _, ok := p.allocSeqs[first+node.PageID(i)]; !ok {
-				t.Fatalf("pre-savepoint unit %d lost its record", first+node.PageID(i))
+			if _, ok := p.allocSeqs[first+node.UnitID(i)]; !ok {
+				t.Fatalf("pre-savepoint unit %d lost its record", first+node.UnitID(i))
 			}
 		}
 	}
@@ -405,7 +405,7 @@ func TestOpenClosesFileOnFailure(t *testing.T) {
 func TestUnitSegReserveDenomination(t *testing.T) {
 	for _, c := range []struct {
 		us   int
-		want node.PageID
+		want node.UnitID
 	}{{1024, 32}, {2048, 16}, {4096, 8}} {
 		p, err := Open("", Options{UnitSize: c.us, MaxSize: 1 << 24, VFS: newMemVFS()})
 		if err != nil {
@@ -430,7 +430,7 @@ func TestUnitMaintJudgeRunVersusTotal(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	bu := node.PageID(p.blockUnits())
+	bu := node.UnitID(p.blockUnits())
 	base := p.highWater
 	p.highWater += 8 * bu
 	p.poolAdd(base, int(bu))
@@ -565,7 +565,7 @@ func TestCrashSubsetSweep(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			genRoots := map[node.PageID]int{}
+			genRoots := map[node.UnitID]int{}
 			for gen := 1; gen <= 3; gen++ {
 				root, err := commitGen(t, p, gen)
 				if err != nil {
@@ -627,7 +627,7 @@ func TestWindowCrashSubsetSweep(t *testing.T) {
 	for _, unitSize := range []int{1024, 4096} {
 		t.Run(fmt.Sprintf("unit%d", unitSize), func(t *testing.T) {
 			pages := (128 << 10) / unitSize // 128 KiB: whole blocks at every unit
-			commitWin := func(p *Pager, gen int) (node.PageID, bool, error) {
+			commitWin := func(p *Pager, gen int) (node.UnitID, bool, error) {
 				id, buf, ok := p.AllocWindowRun(pages)
 				if !ok {
 					return 0, false, nil
@@ -642,7 +642,7 @@ func TestWindowCrashSubsetSweep(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			genRoots := map[node.PageID]int{}
+			genRoots := map[node.UnitID]int{}
 			for gen := 1; gen <= 3; gen++ {
 				root, ok, err := commitWin(p, gen)
 				if !ok {
@@ -784,7 +784,7 @@ func TestUnitAlignedFitJudge(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	bu := node.PageID(p.blockUnits())
+	bu := node.UnitID(p.blockUnits())
 	base := p.highWater
 	p.highWater += 4 * bu // pretend-allocated region to pool from
 	// A 3-unit fragment starting one unit into a block: unservable.
@@ -815,7 +815,7 @@ func TestUnitMaintJudge(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	bu := node.PageID(p.blockUnits())
+	bu := node.UnitID(p.blockUnits())
 	base := p.highWater
 	p.highWater += 12 * bu
 	p.poolAdd(base+1, 3) // misaligned fragment: judge must refuse
@@ -854,7 +854,7 @@ func TestUnitReleaseBlockAligned(t *testing.T) {
 	}
 	// Several committed generations, then retire everything but the
 	// last root so the tail pools.
-	var roots []node.PageID
+	var roots []node.UnitID
 	for gen := 1; gen <= 6; gen++ {
 		root, err := commitGen(t, p, gen)
 		if err != nil {
@@ -874,7 +874,7 @@ func TestUnitReleaseBlockAligned(t *testing.T) {
 	if _, err := commitGen(t, p, 8); err != nil {
 		t.Fatal(err)
 	}
-	bu := node.PageID(p.blockUnits())
+	bu := node.UnitID(p.blockUnits())
 	if p.highWater%bu != 0 {
 		t.Fatalf("released frontier %d not block-aligned", p.highWater)
 	}
@@ -894,9 +894,9 @@ func TestUnitBumpReused(t *testing.T) {
 	if err := p.Commit(id); err != nil {
 		t.Fatal(err)
 	}
-	runIDs := make([]node.PageID, bu)
+	runIDs := make([]node.UnitID, bu)
 	for i := range runIDs {
-		runIDs[i] = id + node.PageID(i)
+		runIDs[i] = id + node.UnitID(i)
 	}
 	p.Retire(runIDs...)
 	if _, err := commitGen(t, p, 1); err != nil {
@@ -940,7 +940,7 @@ func TestUnitShardBlockShare(t *testing.T) {
 	if err := p.Commit(a); err != nil {
 		t.Fatal(err)
 	}
-	if bu := node.PageID(p.blockUnits()); p.highWater%bu != 0 {
+	if bu := node.UnitID(p.blockUnits()); p.highWater%bu != 0 {
 		t.Fatalf("frontier %d misaligned after shard allocations", p.highWater)
 	}
 	rp, err := Open("", Options{MaxSize: 1 << 24, VFS: v.reboot()})
@@ -967,8 +967,8 @@ func TestUnitChecksumsReopen(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var last node.PageID
-	var prev []node.PageID
+	var last node.UnitID
+	var prev []node.UnitID
 	for gen := 1; gen <= 6; gen++ {
 		id, buf := p.AllocRun(2)
 		for i := range buf {
@@ -978,7 +978,7 @@ func TestUnitChecksumsReopen(t *testing.T) {
 		if len(prev) > 0 {
 			p.Retire(prev...)
 		}
-		prev = []node.PageID{id, id + 1}
+		prev = []node.UnitID{id, id + 1}
 		last = id
 		if err := p.Commit(id); err != nil {
 			t.Fatal(err)

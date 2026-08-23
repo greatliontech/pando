@@ -27,7 +27,7 @@ func segbHeapBase(c *Config, n int) int { return branchStart(c) + 2*(n+1) }
 // them (a subset's lcp is >= the full set's, so the final prefix is always
 // valid for the final set). Suffix bounds, when declared, reset to the
 // empty interval — the tree tier sets them from child bounds.
-func (l BranchSegregated) Build(c *Config, page []byte, ps []Sep, p0 PageID) int {
+func (l BranchSegregated) Build(c *Config, page []byte, ps []Sep, p0 UnitID) int {
 	return segbBuildInto(c, page, ps, p0, l.Type())
 }
 
@@ -58,7 +58,7 @@ func segbPrefix(c *Config, ps []Sep, n int) int {
 	return p
 }
 
-func segbBuildInto(c *Config, page []byte, ps []Sep, p0 PageID, typ byte) int {
+func segbBuildInto(c *Config, page []byte, ps []Sep, p0 UnitID, typ byte) int {
 	clear(page[:c.PageSize])
 	if c.SuffixWidth > 0 {
 		resetSuffixBounds(page)
@@ -176,14 +176,14 @@ func (l BranchSegregated) findIdx(c *Config, page []byte, t []byte, tc TailCompa
 }
 
 // Descend returns the child covering key.
-func (l BranchSegregated) Descend(c *Config, page []byte, key []byte, tc TailCompare) PageID {
+func (l BranchSegregated) Descend(c *Config, page []byte, key []byte, tc TailCompare) UnitID {
 	_, child := l.DescendIdx(c, page, key, tc)
 	return child
 }
 
 // DescendIdx is Descend returning also the separator index whose pointer
 // was taken; -1 names the below-first-separator child.
-func (l BranchSegregated) DescendIdx(c *Config, page []byte, key []byte, tc TailCompare) (int, PageID) {
+func (l BranchSegregated) DescendIdx(c *Config, page []byte, key []byte, tc TailCompare) (int, UnitID) {
 	ce := c.contentEnd()
 	n := pageCount(page)
 	if n == 0 {
@@ -197,7 +197,7 @@ func (l BranchSegregated) DescendIdx(c *Config, page []byte, key []byte, tc Tail
 		case -1:
 			return -1, ptr0(c, page)
 		case 1:
-			return n - 1, PageID(le.Uint64(page[ce-p-8:]))
+			return n - 1, UnitID(le.Uint64(page[ce-p-8:]))
 		}
 		t = key[p:]
 	}
@@ -208,11 +208,11 @@ func (l BranchSegregated) DescendIdx(c *Config, page []byte, key []byte, tc Tail
 	if i < 0 {
 		return -1, ptr0(c, page)
 	}
-	return i, PageID(le.Uint64(page[ce-p-8*(n-i):]))
+	return i, UnitID(le.Uint64(page[ce-p-8*(n-i):]))
 }
 
 // Ptr0 is the below-first-separator child pointer.
-func (l BranchSegregated) Ptr0(c *Config, page []byte) PageID { return ptr0(c, page) }
+func (l BranchSegregated) Ptr0(c *Config, page []byte) UnitID { return ptr0(c, page) }
 
 // SetChild overwrites separator idx's child pointer in place; idx -1
 // names the below-first-separator pointer. Legal only on a writable
@@ -220,7 +220,7 @@ func (l BranchSegregated) Ptr0(c *Config, page []byte) PageID { return ptr0(c, p
 // violate the copy-on-write invariant. A foreign page or an
 // out-of-range idx is a caller bug and panics: a silent misdirected
 // 8-byte write would corrupt the page.
-func (l BranchSegregated) SetChild(c *Config, page []byte, idx int, child PageID) {
+func (l BranchSegregated) SetChild(c *Config, page []byte, idx int, child UnitID) {
 	segbSetChild(c, page, l.Type(), idx, child)
 }
 
@@ -228,7 +228,7 @@ func (l BranchSegregated) SetChild(c *Config, page []byte, idx int, child PageID
 // SetChilds; want is the caller layout's type byte — the guard is
 // per-layout so a buffered page through the plain layout (or the
 // reverse) still panics as a wiring bug.
-func segbSetChild(c *Config, page []byte, want byte, idx int, child PageID) {
+func segbSetChild(c *Config, page []byte, want byte, idx int, child UnitID) {
 	if pageType(page) != want || idx >= pageCount(page) {
 		panic(fmt.Sprintf("node: SetChild on type %#x page (want %#x), idx %d of %d", pageType(page), want, idx, pageCount(page)))
 	}
@@ -257,7 +257,7 @@ func (l BranchSegregated) DecodeAll(c *Config, page []byte, kb *[]byte, sink fun
 		off, ovf := segbSlot(c, page, i)
 		end, _ := segbSlot(c, page, i+1)
 		span := page[hb+off : hb+end]
-		s := Sep{Ptr: PageID(le.Uint64(page[ce-p-8*(n-i):]))}
+		s := Sep{Ptr: UnitID(le.Uint64(page[ce-p-8*(n-i):]))}
 		if ovf {
 			ke = getKeyExt(span[len(span)-keyExtSize:])
 			s.KeyExt = &ke
@@ -405,7 +405,7 @@ func (l BranchSegregated) SepAt(c *Config, page []byte, i int, kb *[]byte) Sep {
 	off, ovf := segbSlot(c, page, i)
 	end, _ := segbSlot(c, page, i+1)
 	span := page[hb+off : hb+end]
-	s := Sep{Ptr: PageID(le.Uint64(page[ce-p-8*(n-i):]))}
+	s := Sep{Ptr: UnitID(le.Uint64(page[ce-p-8*(n-i):]))}
 	if ovf {
 		ke := getKeyExt(span[len(span)-keyExtSize:])
 		s.KeyExt = &ke

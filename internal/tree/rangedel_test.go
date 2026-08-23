@@ -83,7 +83,7 @@ func TestDeleteRangeDifferential(t *testing.T) {
 				cfg := sh.cfg()
 				m := newMemPager(cfg.PageSize)
 				oracle := map[string]string{}
-				root := node.PageID(0)
+				root := node.UnitID(0)
 				seq := 0
 				ops := 300
 				if sh.ops > 0 {
@@ -182,7 +182,7 @@ func TestDeleteRangeDifferential(t *testing.T) {
 				if tr.Root() != 0 {
 					t.Fatalf("drained tree root %d, want 0", tr.Root())
 				}
-				for id := node.PageID(1); id < m.next; id++ {
+				for id := node.UnitID(1); id < m.next; id++ {
 					if n := m.retired[id]; n != 1 {
 						t.Errorf("page %d retired %d times, want exactly 1", id, n)
 					}
@@ -251,7 +251,7 @@ func TestDeleteRangeShapes(t *testing.T) {
 	if tr.Root() != 0 {
 		t.Fatalf("root %d after full-range delete", tr.Root())
 	}
-	for id := node.PageID(1); id < m.next; id++ {
+	for id := node.UnitID(1); id < m.next; id++ {
 		if n := m.retired[id]; n != 1 {
 			t.Fatalf("page %d retired %d times after full-range delete", id, n)
 		}
@@ -627,7 +627,7 @@ func TestUniformDepthUnderDeletes(t *testing.T) {
 			if tr.Root() != 0 {
 				t.Fatalf("drained tree root %d", tr.Root())
 			}
-			for id := node.PageID(1); id < m.next; id++ {
+			for id := node.UnitID(1); id < m.next; id++ {
 				if n := m.retired[id]; n != 1 {
 					t.Fatalf("page %d retired %d times, want exactly 1", id, n)
 				}
@@ -663,7 +663,7 @@ func TestUniformDepthUnderDeletes(t *testing.T) {
 			if err := tr.DeleteRange(nil, nil); err != nil {
 				t.Fatal(err)
 			}
-			for id := node.PageID(1); id < m.next; id++ {
+			for id := node.UnitID(1); id < m.next; id++ {
 				if n := m.retired[id]; n != 1 {
 					t.Fatalf("page %d retired %d times, want exactly 1", id, n)
 				}
@@ -709,7 +709,7 @@ func TestRangeDeleteChainConservation(t *testing.T) {
 	if tr.Root() != 0 {
 		t.Fatalf("root %d after full-range delete", tr.Root())
 	}
-	for id := node.PageID(1); id < m.next; id++ {
+	for id := node.UnitID(1); id < m.next; id++ {
 		if n := m.retired[id]; n != 1 {
 			t.Fatalf("page %d (type %#x) retired %d times after full-range delete — a leaked chain page", id, node.TypeOf(m.Page(id)), n)
 		}

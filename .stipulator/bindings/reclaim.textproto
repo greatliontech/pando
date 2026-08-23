@@ -277,7 +277,7 @@ bindings {
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/pager.Pager.recordAlloc"
   role: BINDING_ROLE_IMPLEMENTS
-  shape_hash: "65e880bb4dc19a157a0bd486152791b205abfeb94b7962f3eb6197d3d5e716d8"
+  shape_hash: "b36f705892e5b69b8f9b2df7f2746d454cdf968a6b9518c0677310872abacb95"
 }
 
 bindings {

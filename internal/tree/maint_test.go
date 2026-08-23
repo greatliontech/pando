@@ -89,12 +89,12 @@ func TestReachMatchesAudit(t *testing.T) {
 			}
 			tr, _, _ := maintShape(t, cfg, lc, 3000)
 			want := reachable(t, tr)
-			got := map[node.PageID]int{}
+			got := map[node.UnitID]int{}
 			if err := tr.Reach(
-				func(id node.PageID) { got[id]++ },
-				func(head node.PageID, pages int) {
+				func(id node.UnitID) { got[id]++ },
+				func(head node.UnitID, pages int) {
 					for i := 0; i < pages; i++ {
-						got[head+node.PageID(i)]++
+						got[head+node.UnitID(i)]++
 					}
 				},
 			); err != nil {
@@ -129,7 +129,7 @@ func TestRelocateContent(t *testing.T) {
 				t.Fatal("fixture: no extent-backed separators — the branch remap path is unexercised")
 			}
 			before := reachable(t, tr)
-			var maxID node.PageID
+			var maxID node.UnitID
 			for id := range before {
 				if id > maxID {
 					maxID = id
@@ -145,7 +145,7 @@ func TestRelocateContent(t *testing.T) {
 			if above == 0 {
 				t.Fatal("fixture: nothing above the bound")
 			}
-			retiredBefore := map[node.PageID]int{}
+			retiredBefore := map[node.UnitID]int{}
 			for id, n := range m.retired {
 				retiredBefore[id] = n
 			}
@@ -196,17 +196,17 @@ type licensedWriter struct {
 	licensed, taken int
 }
 
-func (w *licensedWriter) AllocRun(n int) (node.PageID, []byte) {
+func (w *licensedWriter) AllocRun(n int) (node.UnitID, []byte) {
 	w.taken += n
 	return w.memPager.AllocRun(n)
 }
 
-func (w *licensedWriter) AllocExtent(n uint64) (node.PageID, []byte, []byte) {
-	w.taken += node.ExtentRunPages(w.memPager.ps, n)
+func (w *licensedWriter) AllocExtent(n uint64) (node.UnitID, []byte, []byte) {
+	w.taken += node.ExtentRunUnits(w.memPager.ps, n)
 	return w.memPager.AllocExtent(n)
 }
 
-func (w *licensedWriter) Shadow(id node.PageID) (node.PageID, []byte, error) {
+func (w *licensedWriter) Shadow(id node.UnitID) (node.UnitID, []byte, error) {
 	w.taken++
 	return w.memPager.Shadow(id)
 }
@@ -225,7 +225,7 @@ func TestRelocatePartialSteps(t *testing.T) {
 				cfg.SpillDepth = 3
 			}
 			tr, m, oracle := maintShape(t, cfg, lc, 3000)
-			var maxID node.PageID
+			var maxID node.UnitID
 			for id := range reachable(t, tr) {
 				if id > maxID {
 					maxID = id
@@ -308,7 +308,7 @@ func TestVisitDepthGuard(t *testing.T) {
 		t.Fatal("fixture: root is a leaf — grow the tree")
 	}
 	tr.branch.SetChild(&tr.cfg, b, -1, root)
-	if err := tr.Reach(func(node.PageID) {}, func(node.PageID, int) {}); err == nil {
+	if err := tr.Reach(func(node.UnitID) {}, func(node.UnitID, int) {}); err == nil {
 		t.Fatal("Reach walked a cyclic tree without error")
 	} else if !errors.Is(err, ErrCorrupt) {
 		t.Fatalf("Reach cycle error = %v, want ErrCorrupt", err)
@@ -351,7 +351,7 @@ func TestRelocateCircuitSlices(t *testing.T) {
 			// The single-walk comparator on an identical fixture:
 			// visited-node total of one unbounded pass.
 			trS, mS, _ := maintShape(t, cfg, lc, 3000)
-			var maxS node.PageID
+			var maxS node.UnitID
 			for id := range reachable(t, trS) {
 				if id > maxS {
 					maxS = id
@@ -359,7 +359,7 @@ func TestRelocateCircuitSlices(t *testing.T) {
 			}
 			lwS := &licensedWriter{memPager: mS}
 			trS = NewWriter(cfg, lc.leaf, lc.branch, trS.Root(), lwS, nil)
-			wins := []RelocWindow{{Lo: maxS / 2, Hi: ^node.PageID(0)}}
+			wins := []RelocWindow{{Lo: maxS / 2, Hi: ^node.UnitID(0)}}
 			_, singleVisited, _, doneS, err := trS.RelocateCircuitSlice(wins, 1<<30, 1<<30,
 				nil, func(n, _ int) bool { lwS.licensed += n; return true }, nil)
 			if err != nil || !doneS {
@@ -368,7 +368,7 @@ func TestRelocateCircuitSlices(t *testing.T) {
 
 			// The sliced run on a fresh identical fixture.
 			tr, m, oracle := maintShape(t, cfg, lc, 3000)
-			var maxID node.PageID
+			var maxID node.UnitID
 			for id := range reachable(t, tr) {
 				if id > maxID {
 					maxID = id
@@ -461,9 +461,9 @@ func TestRelocateCircuitSlices(t *testing.T) {
 			if err := trW.Put([]byte("wedge/key"), bigVal); err != nil {
 				t.Fatal(err)
 			}
-			var runLo node.PageID
+			var runLo node.UnitID
 			runLen := 0
-			if err := trW.Reach(func(node.PageID) {}, func(head node.PageID, pages int) {
+			if err := trW.Reach(func(node.UnitID) {}, func(head node.UnitID, pages int) {
 				if pages > runLen {
 					runLo, runLen = head, pages
 				}
@@ -473,7 +473,7 @@ func TestRelocateCircuitSlices(t *testing.T) {
 			if runLen < 2 {
 				t.Fatalf("no multi-page run built (len %d)", runLen)
 			}
-			winsW := []RelocWindow{{Lo: runLo, Hi: runLo + node.PageID(runLen)}}
+			winsW := []RelocWindow{{Lo: runLo, Hi: runLo + node.UnitID(runLen)}}
 			grantAll := func(n, _ int) bool { return true }
 			var pw []int
 			for i := 0; i < 3; i++ {
@@ -549,13 +549,13 @@ func TestRelocateEscalationAdmitsOneOversizedItem(t *testing.T) {
 				t.Fatal(err)
 			}
 			var runs []struct {
-				lo node.PageID
+				lo node.UnitID
 				n  int
 			}
-			if err := tr.Reach(func(node.PageID) {}, func(head node.PageID, pages int) {
+			if err := tr.Reach(func(node.UnitID) {}, func(head node.UnitID, pages int) {
 				if pages > 1 {
 					runs = append(runs, struct {
-						lo node.PageID
+						lo node.UnitID
 						n  int
 					}{head, pages})
 				}
@@ -569,7 +569,7 @@ func TestRelocateEscalationAdmitsOneOversizedItem(t *testing.T) {
 			var wins []RelocWindow
 			minRun := runs[0].n
 			for _, r := range runs {
-				wins = append(wins, RelocWindow{Lo: r.lo, Hi: r.lo + node.PageID(r.n)})
+				wins = append(wins, RelocWindow{Lo: r.lo, Hi: r.lo + node.UnitID(r.n)})
 				if r.n < minRun {
 					minRun = r.n
 				}
@@ -620,9 +620,9 @@ func TestEscalationConsultsPooledCheckOnly(t *testing.T) {
 	if err := tr.Put([]byte("esc/one"), make([]byte, 30000)); err != nil {
 		t.Fatal(err)
 	}
-	var runLo node.PageID
+	var runLo node.UnitID
 	runLen := 0
-	if err := tr.Reach(func(node.PageID) {}, func(head node.PageID, pages int) {
+	if err := tr.Reach(func(node.UnitID) {}, func(head node.UnitID, pages int) {
 		if pages > runLen {
 			runLo, runLen = head, pages
 		}
@@ -632,7 +632,7 @@ func TestEscalationConsultsPooledCheckOnly(t *testing.T) {
 	if runLen < 2 {
 		t.Fatal("no multi-page run built")
 	}
-	wins := []RelocWindow{{Lo: runLo, Hi: runLo + node.PageID(runLen)}}
+	wins := []RelocWindow{{Lo: runLo, Hi: runLo + node.UnitID(runLen)}}
 	canAllocOversized := 0
 	canAlloc := func(n, _ int) bool {
 		if n > runLen-1 {

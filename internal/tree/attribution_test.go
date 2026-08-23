@@ -27,10 +27,10 @@ import (
 // fallback.
 func TestPageAttributionExact(t *testing.T) {
 	type baseline struct {
-		next node.PageID
+		next node.UnitID
 		ctr  uint64
 	}
-	check := func(t *testing.T, m *memPager, ctr *PageCounters, base baseline, phase string) baseline {
+	check := func(t *testing.T, m *memPager, ctr *UnitCounters, base baseline, phase string) baseline {
 		t.Helper()
 		handed := uint64(m.next - base.next)
 		total := ctr.Total()
@@ -42,7 +42,7 @@ func TestPageAttributionExact(t *testing.T) {
 	}
 	// kinds asserts which decomposition columns a phase produced —
 	// each mask position: leaf, branch, sidecar, overflow, bulk.
-	kinds := func(t *testing.T, ctr *PageCounters, phase string, leaf, branch, sidecar, overflow, bulk bool) {
+	kinds := func(t *testing.T, ctr *UnitCounters, phase string, leaf, branch, sidecar, overflow, bulk bool) {
 		t.Helper()
 		for _, c := range []struct {
 			name string
@@ -77,10 +77,10 @@ func TestPageAttributionExact(t *testing.T) {
 	// DUPLICATES kindOfType rather than calling it: folding them
 	// would make a classifier mutation self-consistent and invisible
 	// (the same trap memPager.AllocExtent documents).
-	census := func(t *testing.T, m *memPager, ctr *PageCounters, phase string) {
+	census := func(t *testing.T, m *memPager, ctr *UnitCounters, phase string) {
 		t.Helper()
 		var leaf, branch, sidecar, heads, other uint64
-		for id := node.PageID(1); id < m.next; id++ {
+		for id := node.UnitID(1); id < m.next; id++ {
 			switch node.TypeOf(m.Page(id)) {
 			case node.PageLeafInterleaved, node.PageLeafSegregated:
 				leaf++
@@ -107,7 +107,7 @@ func TestPageAttributionExact(t *testing.T) {
 	t.Run("plain-shadows-and-extents", func(t *testing.T) {
 		cfg := node.Config{PageSize: 4096, GroupTarget: 16, InlineT: 64}
 		m := newMemPager(cfg.PageSize)
-		var ctr PageCounters
+		var ctr UnitCounters
 		tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchPlain{}, 0, m, &ctr)
 		base := baseline{m.next, 0}
 		val := bytesOf(300, 0xAB)
@@ -148,7 +148,7 @@ func TestPageAttributionExact(t *testing.T) {
 	t.Run("segregated-leaf-shadows", func(t *testing.T) {
 		cfg := node.Config{PageSize: 4096, GroupTarget: 16, InlineT: 64}
 		m := newMemPager(cfg.PageSize)
-		var ctr PageCounters
+		var ctr UnitCounters
 		tr := NewWriter(cfg, node.LeafSegregated{}, node.BranchSegregated{}, 0, m, &ctr)
 		base := baseline{m.next, 0}
 		// Inline-sized values: this subtest pins the segregated LEAF
@@ -171,7 +171,7 @@ func TestPageAttributionExact(t *testing.T) {
 	t.Run("buffered-sidecars", func(t *testing.T) {
 		cfg := node.Config{PageSize: 4096, GroupTarget: 16, InlineT: 64, BufferFence: true, SpillDepth: 1}
 		m := newMemPager(cfg.PageSize)
-		var ctr PageCounters
+		var ctr UnitCounters
 		tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, 0, m, &ctr)
 		base := baseline{m.next, 0}
 		val := bytesOf(48, 0xEE)
@@ -194,7 +194,7 @@ func TestPageAttributionExact(t *testing.T) {
 			cfg := node.Config{PageSize: 4096, GroupTarget: 16, InlineT: 64}
 			m := newMemPager(cfg.PageSize)
 			m.noWindows = !windows
-			var ctr PageCounters
+			var ctr UnitCounters
 			tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchPlain{}, 0, m, &ctr)
 			base := baseline{m.next, 0}
 			i := 0

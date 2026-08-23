@@ -171,7 +171,7 @@ func TestPoolHasJudgesServability(t *testing.T) {
 // never reach the run, while the interval rule says the run (born
 // after the pin) is perfectly reusable. Returns the run's first page,
 // its retire seq, and the live pin (the caller releases it).
-func seedBlockedRun(t *testing.T, p *Pager) (node.PageID, uint64, *Snap, int) {
+func seedBlockedRun(t *testing.T, p *Pager) (node.UnitID, uint64, *Snap, int) {
 	t.Helper()
 
 	// A batch of pre-pin singles: their alloc seqs are unrecorded
@@ -180,7 +180,7 @@ func seedBlockedRun(t *testing.T, p *Pager) (node.PageID, uint64, *Snap, int) {
 	// under any earlier pin.
 	root, buf := p.AllocRun(1)
 	buf[0] = 0x01
-	var ids []node.PageID
+	var ids []node.UnitID
 	for i := 0; i < 3200; i++ {
 		id, b := p.AllocRun(1)
 		b[0] = 0x01
@@ -207,7 +207,7 @@ func seedBlockedRun(t *testing.T, p *Pager) (node.PageID, uint64, *Snap, int) {
 	// beyond the demand batch's relocation horizon and below the
 	// eligible target. It is the decoy a targeted scan must reject on
 	// the interval rule, not on size.
-	var evens []node.PageID
+	var evens []node.UnitID
 	for i := 0; i < len(ids)-16; i += 2 {
 		evens = append(evens, ids[i])
 	}
@@ -235,9 +235,9 @@ func seedBlockedRun(t *testing.T, p *Pager) (node.PageID, uint64, *Snap, int) {
 
 	// Retire it whole: one 16-page entry listed BEYOND the blocked
 	// backlog, eligible (its interval starts above the pin).
-	runPages := make([]node.PageID, 16)
+	runPages := make([]node.UnitID, 16)
 	for i := range runPages {
-		runPages[i] = big + node.PageID(i)
+		runPages[i] = big + node.UnitID(i)
 	}
 	churn(t, p, runPages...)
 	return big, p.meta.Seq, s, stp
@@ -306,12 +306,12 @@ func TestTargetedTakeServesBlockedShadowedRun(t *testing.T) {
 	// prefix must never surface again, drains included.
 	id2, buf2 := p.AllocRun(8)
 	buf2[0] = 0x01
-	if id2 < big+8 && id2+node.PageID(8) > big {
+	if id2 < big+8 && id2+node.UnitID(8) > big {
 		t.Fatalf("post-recovery demand re-served consumed pages at %d (prefix [%d,%d))", id2, big, big+8)
 	}
 	p.MaintDrainLog()
 	for _, r := range p.freePool {
-		lo, hi := r.first, r.first+node.PageID(r.n)
+		lo, hi := r.first, r.first+node.UnitID(r.n)
 		if lo < big+8 && hi > big {
 			t.Fatalf("drain re-pooled consumed pages: run [%d,%d) overlaps reallocated [%d,%d)", lo, hi, big, big+8)
 		}
@@ -466,10 +466,10 @@ func TestTargetedSuppressionInBatch(t *testing.T) {
 	// The same batch's whole-log drain must not re-pool the target:
 	// its remainder is pool-resident exactly once, its prefix never.
 	p.MaintDrainLog()
-	cover := func(pid node.PageID) int {
+	cover := func(pid node.UnitID) int {
 		n := 0
 		for _, r := range p.freePool {
-			if pid >= r.first && pid < r.first+node.PageID(r.n) {
+			if pid >= r.first && pid < r.first+node.UnitID(r.n) {
 				n++
 			}
 		}
@@ -502,7 +502,7 @@ func TestMissDrainsEligibleBacklog(t *testing.T) {
 	// 200 non-adjacent listed singles, no pins, no big run anywhere.
 	root, buf := p.AllocRun(1)
 	buf[0] = 0x01
-	var ids []node.PageID
+	var ids []node.UnitID
 	for i := 0; i < 400; i++ {
 		id, b := p.AllocRun(1)
 		b[0] = 0x01
@@ -512,7 +512,7 @@ func TestMissDrainsEligibleBacklog(t *testing.T) {
 		t.Fatal(err)
 	}
 	p.Snapshot()
-	var evens []node.PageID
+	var evens []node.UnitID
 	for i := 0; i < len(ids); i += 2 {
 		evens = append(evens, ids[i])
 	}
@@ -637,7 +637,7 @@ func TestPoolCoalescingStopsChase(t *testing.T) {
 
 	root, buf := p.AllocRun(1)
 	buf[0] = 0x01
-	var ids []node.PageID
+	var ids []node.UnitID
 	for i := 0; i < 200; i++ {
 		id, b := p.AllocRun(1)
 		b[0] = 0x01
@@ -650,7 +650,7 @@ func TestPoolCoalescingStopsChase(t *testing.T) {
 	// Evens then odds in separate commits: every page lists as its
 	// own single entry, yet the ids are adjacent ACROSS the two
 	// commits — contiguity only normalization can see.
-	var evens, odds []node.PageID
+	var evens, odds []node.UnitID
 	for i, id := range ids {
 		if i%2 == 0 {
 			evens = append(evens, id)
@@ -707,7 +707,7 @@ func TestPoolCoalescingBelowNormCadence(t *testing.T) {
 	if count < demand {
 		t.Fatalf("fixture: cadence %d leaves a %d-single backlog that cannot hold the %d-page demand", poolNormEvery, count, demand)
 	}
-	var ids []node.PageID
+	var ids []node.UnitID
 	for i := 0; i < count; i++ {
 		id, b := p.AllocRun(1)
 		b[0] = 0x01
@@ -717,7 +717,7 @@ func TestPoolCoalescingBelowNormCadence(t *testing.T) {
 		t.Fatal(err)
 	}
 	p.Snapshot()
-	var evens, odds []node.PageID
+	var evens, odds []node.UnitID
 	for i, id := range ids {
 		if i%2 == 0 {
 			evens = append(evens, id)
@@ -817,7 +817,7 @@ func TestServableSubrangeAcrossBar(t *testing.T) {
 	// The barred head stays pooled whole; the taken range is gone.
 	pooled := 0
 	for _, r := range p.poolRuns() {
-		if r.n > 0 && r.first < base+10 && r.first+node.PageID(r.n) > base+10 {
+		if r.n > 0 && r.first < base+10 && r.first+node.UnitID(r.n) > base+10 {
 			t.Fatalf("run %v still spans the served boundary", r)
 		}
 		pooled += r.n
@@ -949,13 +949,13 @@ func TestBestFitPicksSmallestSubrange(t *testing.T) {
 	// the tail re-pools at its TRUE address (just past the served
 	// range), nothing else moves.
 	p.poolNorm()
-	got := map[node.PageID]int{}
+	got := map[node.UnitID]int{}
 	for _, r := range p.poolRuns() {
 		if r.n > 0 {
 			got[r.first] = r.n
 		}
 	}
-	want := map[node.PageID]int{base: 40, base + 50: 30, base + 85: 15}
+	want := map[node.UnitID]int{base: 40, base + 50: 30, base + 85: 15}
 	if len(got) != len(want) {
 		t.Fatalf("pool after the split take: %v, want %v", got, want)
 	}
@@ -1086,7 +1086,7 @@ func TestTombstoneBoundForcesCompaction(t *testing.T) {
 	p.poolReset()
 	p.poolAdd(base, 1)
 	for i := 0; i <= poolNormEvery; i++ {
-		p.poolAdd(base+node.PageID(2+3*i), 2)
+		p.poolAdd(base+node.UnitID(2+3*i), 2)
 	}
 	p.poolNorm()
 

@@ -12,7 +12,7 @@ import (
 // the returned index names exactly the separator whose pointer was taken
 // (-1 for the below-first-separator child).
 func TestDescendIdx(t *testing.T) {
-	const p0 = PageID(0x0fff)
+	const p0 = UnitID(0x0fff)
 	for _, b := range branchLayouts() {
 		for _, c := range sepCorpora() {
 			cfg := testConfig(0)
@@ -50,7 +50,7 @@ func TestDescendIdx(t *testing.T) {
 // TestSetChild re-points every pointer slot in place and checks that
 // routing follows while the separator set is untouched.
 func TestSetChild(t *testing.T) {
-	const p0 = PageID(0x0fff)
+	const p0 = UnitID(0x0fff)
 	for _, b := range branchLayouts() {
 		c := sepCorpora()[0]
 		cfg := testConfig(0)
@@ -59,9 +59,9 @@ func TestSetChild(t *testing.T) {
 			n := b.Build(cfg, page, c.Seps, p0)
 			before := collectSeps(cfg, b, page)
 			for idx := -1; idx < n; idx++ {
-				repl := PageID(0xdead0000 + uint64(idx+1))
+				repl := UnitID(0xdead0000 + uint64(idx+1))
 				b.SetChild(cfg, page, idx, repl)
-				var got PageID
+				var got UnitID
 				if idx == -1 {
 					got = b.Ptr0(cfg, page)
 				} else {
@@ -79,7 +79,7 @@ func TestSetChild(t *testing.T) {
 				if !bytes.Equal(before[i].Key, after[i].Key) {
 					t.Fatalf("separator %d key changed", i)
 				}
-				if after[i].Ptr != PageID(0xdead0000+uint64(i+1)) {
+				if after[i].Ptr != UnitID(0xdead0000+uint64(i+1)) {
 					t.Fatalf("separator %d pointer %#x", i, after[i].Ptr)
 				}
 			}
@@ -106,7 +106,7 @@ func collectSeps(cfg *Config, b branch, page []byte) []Sep {
 // page byte-for-byte, and MergedSeps with an insert equals the sorted
 // splice of the decoded set.
 func TestBranchDecodeRoundTrip(t *testing.T) {
-	const p0 = PageID(0x0fff)
+	const p0 = UnitID(0x0fff)
 	for _, b := range branchLayouts() {
 		for _, c := range sepCorpora() {
 			cfg := testConfig(0)
@@ -160,7 +160,7 @@ func TestBranchDecodeRoundTrip(t *testing.T) {
 // the reference attached, and a rebuild from the decoded form routes
 // identically (extent ties included).
 func TestBranchDecodeOverflow(t *testing.T) {
-	const p0 = PageID(0x0fff)
+	const p0 = UnitID(0x0fff)
 	for _, b := range branchLayouts() {
 		cfg := testConfig(0)
 		cfg.InlineT = 64 // several worst-case overflow separators per page
@@ -171,9 +171,9 @@ func TestBranchDecodeOverflow(t *testing.T) {
 			var seps []Sep
 			for i := 0; i < 4; i++ {
 				full := append(bytes.Clone(long), byte(i)) // diverge past T
-				store[PageID(0x900+i)] = bytes.Clone(full[tt:])
-				seps = append(seps, Sep{Key: full, Ptr: PageID(0x1000 + i),
-					KeyExt: &KeyExtentRef{Page: PageID(0x900 + i), Len: uint32(len(full))}})
+				store[UnitID(0x900+i)] = bytes.Clone(full[tt:])
+				seps = append(seps, Sep{Key: full, Ptr: UnitID(0x1000 + i),
+					KeyExt: &KeyExtentRef{Page: UnitID(0x900 + i), Len: uint32(len(full))}})
 			}
 			seps = append([]Sep{{Key: []byte("aaa"), Ptr: 0x1fff}}, seps...)
 			page := make([]byte, cfg.PageSize)
@@ -357,7 +357,7 @@ func TestGroupOps(t *testing.T) {
 // by a dedicated overflow corpus) — across every layout (the buffered
 // branch included) and corpus, and SepCount equals the walked count.
 func TestSepAtMatchesDecodeAll(t *testing.T) {
-	const p0 = PageID(0x0fff)
+	const p0 = UnitID(0x0fff)
 	layouts := append(branchLayouts(), BranchBuffered{})
 	for _, b := range layouts {
 		corpora := sepCorpora()
@@ -373,8 +373,8 @@ func TestSepAtMatchesDecodeAll(t *testing.T) {
 			ovf.Seps = append(ovf.Seps, Sep{Key: []byte("aaa"), Ptr: 0x1fff})
 			for i := 0; i < 4; i++ {
 				full := append(bytes.Clone(long), byte(i))
-				ovf.Seps = append(ovf.Seps, Sep{Key: full, Ptr: PageID(0x1000 + i),
-					KeyExt: &KeyExtentRef{Page: PageID(0x900 + i), Len: uint32(len(full))}})
+				ovf.Seps = append(ovf.Seps, Sep{Key: full, Ptr: UnitID(0x1000 + i),
+					KeyExt: &KeyExtentRef{Page: UnitID(0x900 + i), Len: uint32(len(full))}})
 			}
 			corpora = append(corpora, ovf)
 		}

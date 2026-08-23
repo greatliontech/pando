@@ -11,7 +11,7 @@ import (
 
 // churn runs one allocate-retire commit: allocates a fresh root page,
 // retires the given ids, commits, publishes. Returns the new page.
-func churn(t *testing.T, p *Pager, retire ...node.PageID) node.PageID {
+func churn(t *testing.T, p *Pager, retire ...node.UnitID) node.UnitID {
 	t.Helper()
 	id, buf := p.AllocRun(1)
 	buf[0] = 0x01
@@ -81,7 +81,7 @@ func TestPinAwareReuse(t *testing.T) {
 	// Release: the pinned state's page becomes eligible again.
 	s.Release(stp)
 	stp = -1
-	seen := map[node.PageID]bool{}
+	seen := map[node.UnitID]bool{}
 	for i := 0; i < 8; i++ {
 		next := churn(t, p, prev)
 		seen[next] = true
@@ -182,7 +182,7 @@ func TestBlockedRelistPreservesAlloc(t *testing.T) {
 	// seq intact (nonzero and below the retire seq).
 	found := false
 	p.walkListed(p.cursorSeg, p.cursorEnt, func(e rplEntry) {
-		if e.first <= victim && victim < e.first+node.PageID(e.count) {
+		if e.first <= victim && victim < e.first+node.UnitID(e.count) {
 			found = true
 			if e.alloc == 0 || e.alloc >= e.seq {
 				t.Fatalf("blocked entry lost its interval: alloc=%d seq=%d", e.alloc, e.seq)
@@ -286,7 +286,7 @@ func TestFlushedRemainderListsTrueSeq(t *testing.T) {
 			if e.seq != 1 {
 				continue
 			}
-			lo, hi := e.first, e.first+node.PageID(e.count)
+			lo, hi := e.first, e.first+node.UnitID(e.count)
 			if lo < remHi && remLo < hi {
 				covered++
 			}
@@ -379,8 +379,8 @@ func TestReclaimIntervalProperty(t *testing.T) {
 			}
 			defer p.Close()
 
-			born := map[node.PageID]uint64{}       // live pages -> birth seq
-			retired := map[node.PageID][2]uint64{} // retired, not yet reused -> [alloc, retire)
+			born := map[node.UnitID]uint64{}       // live pages -> birth seq
+			retired := map[node.UnitID][2]uint64{} // retired, not yet reused -> [alloc, retire)
 			type pin struct {
 				s   *Snap
 				stp int
@@ -388,11 +388,11 @@ func TestReclaimIntervalProperty(t *testing.T) {
 			}
 			var pins []pin
 
-			step := func(n int, retire ...node.PageID) node.PageID {
+			step := func(n int, retire ...node.UnitID) node.UnitID {
 				id, buf := p.AllocRun(n)
 				buf[0] = 0x01
 				for j := 0; j < n; j++ {
-					pid := id + node.PageID(j)
+					pid := id + node.UnitID(j)
 					if _, live := born[pid]; live {
 						t.Fatalf("live page %d handed out again", pid)
 					}
@@ -411,7 +411,7 @@ func TestReclaimIntervalProperty(t *testing.T) {
 				}
 				seq := p.Snapshot().Seq()
 				for j := 0; j < n; j++ {
-					born[id+node.PageID(j)] = seq
+					born[id+node.UnitID(j)] = seq
 				}
 				for _, r := range retire {
 					retired[r] = [2]uint64{born[r], seq}
@@ -422,13 +422,13 @@ func TestReclaimIntervalProperty(t *testing.T) {
 
 			// Live multi-page runs: retired whole so the log lists big
 			// contiguous entries — the candidates targeted takes serve.
-			runs := map[node.PageID]int{}
-			member := map[node.PageID]node.PageID{}
+			runs := map[node.UnitID]int{}
+			member := map[node.UnitID]node.UnitID{}
 			// Every random pick draws from a SORTED key list: map
 			// iteration order would make the seeded schedule
 			// unreproducible — a failing seed must replay.
-			sortedKeys := func(m map[node.PageID]uint64) []node.PageID {
-				ks := make([]node.PageID, 0, len(m))
+			sortedKeys := func(m map[node.UnitID]uint64) []node.UnitID {
+				ks := make([]node.UnitID, 0, len(m))
 				for k := range m {
 					ks = append(ks, k)
 				}
@@ -451,24 +451,24 @@ func TestReclaimIntervalProperty(t *testing.T) {
 					id := step(n)
 					runs[id] = n
 					for j := 0; j < n; j++ {
-						member[id+node.PageID(j)] = id
+						member[id+node.UnitID(j)] = id
 					}
 				case op == 4 && len(runs) > 0: // retire one whole run
-					firsts := make([]node.PageID, 0, len(runs))
+					firsts := make([]node.UnitID, 0, len(runs))
 					for f := range runs {
 						firsts = append(firsts, f)
 					}
 					sort.Slice(firsts, func(i, j int) bool { return firsts[i] < firsts[j] })
 					first := firsts[rng.Intn(len(firsts))]
-					rt := make([]node.PageID, runs[first])
+					rt := make([]node.UnitID, runs[first])
 					for j := range rt {
-						rt[j] = first + node.PageID(j)
-						delete(member, first+node.PageID(j))
+						rt[j] = first + node.UnitID(j)
+						delete(member, first+node.UnitID(j))
 					}
 					delete(runs, first)
 					step(1, rt...)
 				default: // churn, retiring a random subset of live singles
-					var rt []node.PageID
+					var rt []node.UnitID
 					for _, id := range sortedKeys(born) {
 						if _, inRun := member[id]; inRun {
 							continue

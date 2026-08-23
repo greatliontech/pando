@@ -2530,7 +2530,7 @@ func TestFlushPolicyPublic(t *testing.T) {
 	// churn must have armed at least one sidecar page and stamped the
 	// fence flag on at least one buffered branch.
 	sidecars, fenced := 0, 0
-	for id := node.PageID(2); ; id++ {
+	for id := node.UnitID(2); ; id++ {
 		b := db2.p.Page(id)
 		if b == nil {
 			break

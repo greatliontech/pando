@@ -18,9 +18,9 @@ var ErrCursorInvalidated = fmt.Errorf("tree: cursor invalidated by tree mutation
 // children ids, decoded lazily — a seek that never transitions off its
 // leaf never pays a sibling walk.
 type cursorLevel struct {
-	id       node.PageID
+	id       node.UnitID
 	page     []byte
-	kids     []node.PageID
+	kids     []node.UnitID
 	haveKids bool
 	idx      int
 }
@@ -42,7 +42,7 @@ type Cursor struct {
 	// full page; the group is the natural window. Fields stay owned by
 	// the cursor: embedding a shared window struct measured +7% on the
 	// seek floor through layout effects alone.
-	leafID   node.PageID
+	leafID   node.UnitID
 	leafPage []byte
 	grp      int // first group of the decoded window
 	win      int // groups in the window
@@ -156,7 +156,7 @@ func (c *Cursor) live() bool {
 
 // enterLeaf binds the cursor to leaf id without decoding; callers pick
 // the group to open.
-func (c *Cursor) enterLeaf(id node.PageID) bool {
+func (c *Cursor) enterLeaf(id node.UnitID) bool {
 	b, err := c.t.typedPage(id, c.t.leaf.Type())
 	if err != nil {
 		c.fail(err)
@@ -237,7 +237,7 @@ func (c *Cursor) key(i int) []byte {
 }
 
 // pushBranch records a branch level without decoding its children.
-func (c *Cursor) pushBranch(id node.PageID, b []byte) *cursorLevel {
+func (c *Cursor) pushBranch(id node.UnitID, b []byte) *cursorLevel {
 	c.stack = append(c.stack, cursorLevel{})
 	lv := &c.stack[len(c.stack)-1]
 	lv.id, lv.page = id, b
@@ -263,7 +263,7 @@ func (c *Cursor) ensureKids(lv *cursorLevel) {
 // branch. pick returns the array-position child index (0 = the
 // below-first-separator child) and the child id; it may decode the
 // level's children if it needs them.
-func (c *Cursor) descend(id node.PageID, pick func(lv *cursorLevel) (int, node.PageID, bool)) bool {
+func (c *Cursor) descend(id node.UnitID, pick func(lv *cursorLevel) (int, node.UnitID, bool)) bool {
 	for depth := 0; ; depth++ {
 		if depth > maxDepth {
 			c.fail(fmt.Errorf("%w: descent exceeded depth %d", ErrCorrupt, maxDepth))
@@ -292,18 +292,18 @@ func (c *Cursor) descend(id node.PageID, pick func(lv *cursorLevel) (int, node.P
 }
 
 // pickFirst descends to the leftmost leaf; pickLast to the rightmost.
-func (c *Cursor) pickFirst(lv *cursorLevel) (int, node.PageID, bool) {
+func (c *Cursor) pickFirst(lv *cursorLevel) (int, node.UnitID, bool) {
 	return 0, c.t.branch.Ptr0(&c.t.cfg, lv.page), true
 }
 
-func (c *Cursor) pickLast(lv *cursorLevel) (int, node.PageID, bool) {
+func (c *Cursor) pickLast(lv *cursorLevel) (int, node.UnitID, bool) {
 	c.ensureKids(lv)
 	return len(lv.kids) - 1, lv.kids[len(lv.kids)-1], true
 }
 
 // pickSeek routes by probe through the branch's own descent.
-func (c *Cursor) pickSeek(probe []byte) func(lv *cursorLevel) (int, node.PageID, bool) {
-	return func(lv *cursorLevel) (int, node.PageID, bool) {
+func (c *Cursor) pickSeek(probe []byte) func(lv *cursorLevel) (int, node.UnitID, bool) {
+	return func(lv *cursorLevel) (int, node.UnitID, bool) {
 		i, child := c.t.branch.DescendIdx(&c.t.cfg, lv.page, probe, c.t.tc)
 		if err := c.t.checkTC(); err != nil {
 			c.fail(err)

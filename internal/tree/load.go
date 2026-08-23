@@ -71,7 +71,7 @@ type loader struct {
 
 	// The current run: pages handed out sequentially; the tail left
 	// unused at the end is retired.
-	runFirst node.PageID
+	runFirst node.UnitID
 	runBuf   []byte
 	runUsed  int
 
@@ -85,7 +85,7 @@ type loader struct {
 // a page is provisional while every pending item still fits and final
 // once an item does not — so pages are as full as the layout allows.
 type loadLevel struct {
-	pageID node.PageID
+	pageID node.UnitID
 	page   []byte
 	target int // raw-byte threshold that triggers a build attempt
 	// ratio is raw bytes per page byte observed on the last finalized
@@ -110,7 +110,7 @@ type loadLevel struct {
 	seps []node.Sep
 }
 
-func (ld *loader) run(next func() (key, val []byte, ok bool, err error)) (node.PageID, error) {
+func (ld *loader) run(next func() (key, val []byte, ok bool, err error)) (node.UnitID, error) {
 	t := ld.t
 	ld.levels = append(ld.levels, &loadLevel{target: t.cfg.PageSize})
 	for {
@@ -144,7 +144,7 @@ func (ld *loader) run(next func() (key, val []byte, ok bool, err error)) (node.P
 
 // nextPage hands out the next page of the current run, opening a new
 // run when the current one is exhausted.
-func (ld *loader) nextPage() (node.PageID, []byte, error) {
+func (ld *loader) nextPage() (node.UnitID, []byte, error) {
 	if ld.runBuf == nil || ld.runUsed == loadRun {
 		ld.retireTail()
 		ps := ld.t.cfg.PageSize
@@ -152,7 +152,7 @@ func (ld *loader) nextPage() (node.PageID, []byte, error) {
 		if !ok {
 			id, buf = ld.t.w.AllocRun(loadRun)
 		}
-		ld.t.countPages(loadRun, kindBulk)
+		ld.t.countUnits(loadRun, kindBulk)
 		if len(buf) != loadRun*ps {
 			return 0, nil, fmt.Errorf("%w: run buffer %d bytes for %d pages", ErrCorrupt, len(buf), loadRun)
 		}
@@ -161,7 +161,7 @@ func (ld *loader) nextPage() (node.PageID, []byte, error) {
 	ps := ld.t.cfg.PageSize
 	i := ld.runUsed
 	ld.runUsed++
-	return ld.runFirst + node.PageID(i), ld.runBuf[i*ps : (i+1)*ps], nil
+	return ld.runFirst + node.UnitID(i), ld.runBuf[i*ps : (i+1)*ps], nil
 }
 
 // retireTail hands the current run's unused pages to reclamation:
@@ -171,7 +171,7 @@ func (ld *loader) retireTail() {
 		return
 	}
 	for i := ld.runUsed; i < loadRun; i++ {
-		ld.t.w.Retire(ld.runFirst + node.PageID(i))
+		ld.t.w.Retire(ld.runFirst + node.UnitID(i))
 	}
 	ld.runBuf, ld.runUsed = nil, 0
 }
@@ -267,7 +267,7 @@ func (ld *loader) finalizeLeaf(n int) error {
 // and this page's first — for leaves via the entry pair (shortest key
 // strictly above the last, at most the first), for branches from the
 // separator the page's below-first slot carried.
-func (ld *loader) promote(lv int, first node.Entry, id node.PageID) error {
+func (ld *loader) promote(lv int, first node.Entry, id node.UnitID) error {
 	var sep node.Sep
 	if lv == 0 {
 		l := ld.levels[0]
@@ -356,7 +356,7 @@ func (ld *loader) finalizeBranch(lv, n int) error {
 
 // finish flushes every level bottom-up and returns the root: the sole
 // page of the highest level. An empty stream yields root 0.
-func (ld *loader) finish() (node.PageID, error) {
+func (ld *loader) finish() (node.UnitID, error) {
 	l0 := ld.levels[0]
 	if len(l0.ents) == 0 && len(ld.levels) == 1 {
 		return 0, nil

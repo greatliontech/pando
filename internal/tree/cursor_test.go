@@ -224,7 +224,7 @@ func TestCursorMaterializationChokePoint(t *testing.T) {
 	if err := tr.Put([]byte("aaa"), []byte("v")); err != nil {
 		t.Fatal(err)
 	}
-	var keyHead node.PageID
+	var keyHead node.UnitID
 	var kb []byte
 	tr.leaf.DecodeAll(&cfg, m.Page(tr.Root()), &kb, func(k, v []byte, ke *node.KeyExtentRef, ve *node.ExtentRef) {
 		if ke != nil {
@@ -429,8 +429,8 @@ func TestNextLogicalSpansLeaves(t *testing.T) {
 	}
 	// The run must actually straddle leaves.
 	leaves := 0
-	var rec func(id node.PageID)
-	rec = func(id node.PageID) {
+	var rec func(id node.UnitID)
+	rec = func(id node.UnitID) {
 		b := m.Page(id)
 		if node.TypeOf(b) == lc.leaf.Type() {
 			leaves++

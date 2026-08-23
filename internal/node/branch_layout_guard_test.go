@@ -41,7 +41,7 @@ func TestBranchLayoutForeignSweep(t *testing.T) {
 	long := bytes.Repeat([]byte{0xBB}, 90)
 	seps := []Sep{
 		{Key: []byte("a-key"), Ptr: 0x0102030405060708},
-		{Key: append([]byte("z-"), long[:22]...), Ptr: 0x1112131415161718, KeyExt: &KeyExtentRef{Page: PageID(0xE1E2E3E4E5E6E7E8), Len: uint32(len(long))}},
+		{Key: append([]byte("z-"), long[:22]...), Ptr: 0x1112131415161718, KeyExt: &KeyExtentRef{Page: UnitID(0xE1E2E3E4E5E6E7E8), Len: uint32(len(long))}},
 	}
 	plain := BranchPlain{}
 	segr := BranchSegregated{}
@@ -56,29 +56,29 @@ func TestBranchLayoutForeignSweep(t *testing.T) {
 
 	type layoutAPI struct {
 		name     string
-		children func(page []byte, f func(PageID))
+		children func(page []byte, f func(UnitID))
 		refs     func(page []byte, f func(KeyExtentRef))
-		remap    func(page []byte, remap func(PageID) (PageID, bool)) int
+		remap    func(page []byte, remap func(UnitID) (UnitID, bool)) int
 		delSep   func(page []byte, key []byte) bool
 		insSep   func(page []byte, s Sep) bool
-		setChild func(page []byte, idx int, child PageID)
+		setChild func(page []byte, idx int, child UnitID)
 	}
 	apis := []layoutAPI{
 		{"plain",
-			func(p []byte, f func(PageID)) { plain.Children(cfg, p, f) },
+			func(p []byte, f func(UnitID)) { plain.Children(cfg, p, f) },
 			func(p []byte, f func(KeyExtentRef)) { plain.SepExtentRefs(cfg, p, f) },
-			func(p []byte, r func(PageID) (PageID, bool)) int { return plain.RemapSepExtents(cfg, p, r) },
+			func(p []byte, r func(UnitID) (UnitID, bool)) int { return plain.RemapSepExtents(cfg, p, r) },
 			func(p []byte, k []byte) bool { _, ok := plain.DeleteSep(cfg, p, k, nil); return ok },
 			func(p []byte, sp Sep) bool { return plain.InsertSep(cfg, p, sp, nil) },
-			func(p []byte, i int, ch PageID) { plain.SetChild(cfg, p, i, ch) },
+			func(p []byte, i int, ch UnitID) { plain.SetChild(cfg, p, i, ch) },
 		},
 		{"segregated",
-			func(p []byte, f func(PageID)) { segr.Children(cfg, p, f) },
+			func(p []byte, f func(UnitID)) { segr.Children(cfg, p, f) },
 			func(p []byte, f func(KeyExtentRef)) { segr.SepExtentRefs(cfg, p, f) },
-			func(p []byte, r func(PageID) (PageID, bool)) int { return segr.RemapSepExtents(cfg, p, r) },
+			func(p []byte, r func(UnitID) (UnitID, bool)) int { return segr.RemapSepExtents(cfg, p, r) },
 			func(p []byte, k []byte) bool { _, ok := segr.DeleteSep(cfg, p, k, nil); return ok },
 			func(p []byte, sp Sep) bool { return segr.InsertSep(cfg, p, sp, nil) },
-			func(p []byte, i int, ch PageID) { segr.SetChild(cfg, p, i, ch) },
+			func(p []byte, i int, ch UnitID) { segr.SetChild(cfg, p, i, ch) },
 		},
 	}
 	// The sharpest foreign fixtures: the OTHER layout's real bytes
@@ -104,7 +104,7 @@ func TestBranchLayoutForeignSweep(t *testing.T) {
 			if owner == api.name {
 				// The control: the API's own page enumerates and remaps.
 				kids := 0
-				api.children(page, func(PageID) { kids++ })
+				api.children(page, func(UnitID) { kids++ })
 				if kids != 3 {
 					t.Fatalf("%s control Children = %d, want 3", api.name, kids)
 				}
@@ -113,17 +113,17 @@ func TestBranchLayoutForeignSweep(t *testing.T) {
 				if refs != 1 {
 					t.Fatalf("%s control SepExtentRefs = %d, want 1", api.name, refs)
 				}
-				if n := api.remap(page, func(id PageID) (PageID, bool) { return id, false }); n != 0 {
+				if n := api.remap(page, func(id UnitID) (UnitID, bool) { return id, false }); n != 0 {
 					t.Fatalf("%s control no-op remap rewrote %d", api.name, n)
 				}
-				if n := api.remap(page, func(id PageID) (PageID, bool) { return id + 1, true }); n != 1 {
+				if n := api.remap(page, func(id UnitID) (UnitID, bool) { return id + 1, true }); n != 1 {
 					t.Fatalf("%s control remap rewrote %d refs, want 1", api.name, n)
 				}
 				continue
 			}
 			snap := append([]byte(nil), page...)
 			kids := 0
-			api.children(page, func(PageID) { kids++ })
+			api.children(page, func(UnitID) { kids++ })
 			if kids != 0 {
 				t.Fatalf("%s Children walked %d pointers on a %s page", api.name, kids, owner)
 			}
@@ -132,7 +132,7 @@ func TestBranchLayoutForeignSweep(t *testing.T) {
 			if refs != 0 {
 				t.Fatalf("%s SepExtentRefs enumerated %d refs on a %s page", api.name, refs, owner)
 			}
-			if n := api.remap(page, func(id PageID) (PageID, bool) { return id + 1, true }); n != 0 {
+			if n := api.remap(page, func(id UnitID) (UnitID, bool) { return id + 1, true }); n != 0 {
 				t.Fatalf("%s RemapSepExtents rewrote %d refs on a %s page", api.name, n, owner)
 			}
 			if api.delSep(page, []byte("a-key")) {
@@ -163,7 +163,7 @@ func TestPlainBuildFitAndBounds(t *testing.T) {
 		k := []byte("key-....-pad")
 		k[4], k[5] = byte('a'+i/26%26), byte('a'+i%26)
 		k[6], k[7] = byte('a'+i/676), '0'
-		seps = append(seps, Sep{Key: append([]byte(nil), k...), Ptr: PageID(0x4142434445464700 + uint64(i))})
+		seps = append(seps, Sep{Key: append([]byte(nil), k...), Ptr: UnitID(0x4142434445464700 + uint64(i))})
 	}
 	page := dirtyPage(cfg)
 	n := plain.Build(cfg, page, seps, 0x5152535455565758)
@@ -316,7 +316,7 @@ func TestPlainSpliceRoundTrips(t *testing.T) {
 		k[6] = byte('a' + pad/26%26)
 		k[7] = byte('a' + pad%26)
 		snap = append(snap[:0], page...)
-		if !plain.InsertSep(cfg, page, Sep{Key: k, Ptr: PageID(0x6162636465460000 + uint64(pad))}, nil) {
+		if !plain.InsertSep(cfg, page, Sep{Key: k, Ptr: UnitID(0x6162636465460000 + uint64(pad))}, nil) {
 			if !bytes.Equal(page, snap) {
 				t.Fatal("refused insert mutated the page")
 			}
@@ -356,7 +356,7 @@ func TestPlainSpliceRoundTrips(t *testing.T) {
 		k := []byte("key-....-pad")
 		k[4], k[5] = byte('a'+i/26%26), byte('a'+i%26)
 		k[6] = byte('a' + i/676)
-		fill = append(fill, Sep{Key: append([]byte(nil), k...), Ptr: PageID(0x4142434445464700 + uint64(i))})
+		fill = append(fill, Sep{Key: append([]byte(nil), k...), Ptr: UnitID(0x4142434445464700 + uint64(i))})
 	}
 	probe := make([]byte, cfg.PageSize)
 	nFull := plain.Build(cfg, probe, fill, 3)
@@ -395,7 +395,7 @@ func TestPlainSpliceRoundTrips(t *testing.T) {
 	for i := 0; i < 8; i++ {
 		k := append([]byte{byte('b' + 2*i)}, []byte("-key-")...)
 		k = append(k, bytes.Repeat([]byte{byte('A' + i)}, 20+7*i)...)
-		wide = append(wide, Sep{Key: k, Ptr: PageID(0x8182838485860000 + uint64(i))})
+		wide = append(wide, Sep{Key: k, Ptr: UnitID(0x8182838485860000 + uint64(i))})
 	}
 	wp := dirtyPage(cfg)
 	if plain.Build(cfg, wp, wide, 0x9192939495969798) != 8 {
@@ -473,18 +473,18 @@ func TestPlainSpliceRoundTrips(t *testing.T) {
 	long := bytes.Repeat([]byte{0xBB}, 90)
 	eseps := []Sep{
 		{Key: []byte("a-key"), Ptr: 0x0102030405060708},
-		{Key: append([]byte("z-"), long[:22]...), Ptr: 0x1112131415161718, KeyExt: &KeyExtentRef{Page: PageID(0xE1E2E3E4E5E6E7E8), Len: uint32(len(long))}},
+		{Key: append([]byte("z-"), long[:22]...), Ptr: 0x1112131415161718, KeyExt: &KeyExtentRef{Page: UnitID(0xE1E2E3E4E5E6E7E8), Len: uint32(len(long))}},
 	}
 	epage := dirtyPage(cfg)
 	if plain.Build(cfg, epage, eseps, 0x2122232425262728) != 2 {
 		t.Fatal("extent build")
 	}
-	plain.SetChild(cfg, epage, 1, PageID(0xF1F2F3F4F5F6F7F8))
+	plain.SetChild(cfg, epage, 1, UnitID(0xF1F2F3F4F5F6F7F8))
 	var kb []byte
 	idx := 0
 	plain.DecodeAll(cfg, epage, &kb, func(s Sep) {
 		if idx == 1 {
-			if s.Ptr != PageID(0xF1F2F3F4F5F6F7F8) {
+			if s.Ptr != UnitID(0xF1F2F3F4F5F6F7F8) {
 				t.Fatalf("extent sep's child = %#x, want the rewritten id", s.Ptr)
 			}
 			if !bytes.Equal(s.Key, eseps[1].Key) || s.KeyExt == nil || s.KeyExt.Page != eseps[1].KeyExt.Page {
@@ -563,7 +563,7 @@ func TestSegregatedPrefixAndGateReturns(t *testing.T) {
 	probes := []struct {
 		key string
 		idx int
-		ptr PageID
+		ptr UnitID
 	}{
 		{"ka", -1, 0x0505050505050505},
 		{"kb", 0, 0x0101010101010101},
@@ -594,7 +594,7 @@ func TestSegregatedPrefixAndGateReturns(t *testing.T) {
 	long := bytes.Repeat([]byte{0xBB}, 90)
 	nseps := []Sep{
 		{Key: []byte("a-key"), Ptr: 0x4142434445464748},
-		{Key: append([]byte("z-"), long[:22]...), Ptr: 0x5152535455565758, KeyExt: &KeyExtentRef{Page: PageID(0xE1E2E3E4E5E6E7E8), Len: uint32(len(long))}},
+		{Key: append([]byte("z-"), long[:22]...), Ptr: 0x5152535455565758, KeyExt: &KeyExtentRef{Page: UnitID(0xE1E2E3E4E5E6E7E8), Len: uint32(len(long))}},
 	}
 	np := make([]byte, cfg.PageSize)
 	if segr.Build(cfg, np, nseps, 0x6162636465666768) != 2 {

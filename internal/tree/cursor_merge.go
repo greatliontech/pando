@@ -34,7 +34,7 @@ import (
 // dominant per-seek cost — and only the one boundary the frontier
 // logic consults (nextLow) is held.
 type mLevel struct {
-	id   node.PageID
+	id   node.UnitID
 	page []byte
 	nsep int // separator count; children = nsep + 1
 	ci   int // current child (0 = below-first); -1 = not yet routed
@@ -73,7 +73,7 @@ type mergeCursor struct {
 	// re-seek. Sound for the cursor's life: any tree mutation
 	// invalidates the cursor permanently (gen check), so cached pages
 	// are immutable.
-	leafID   node.PageID
+	leafID   node.UnitID
 	leafPage []byte
 	grp      int // decoded restart group of leafPage
 	nGrps    int
@@ -126,7 +126,7 @@ func (m *mergeCursor) Value() ([]byte, error) {
 }
 
 // pageOf reads and verifies a node page.
-func (m *mergeCursor) pageOf(id node.PageID) ([]byte, bool) {
+func (m *mergeCursor) pageOf(id node.UnitID) ([]byte, bool) {
 	b, err := m.t.page(id)
 	if err != nil {
 		m.fail(err)
@@ -138,7 +138,7 @@ func (m *mergeCursor) pageOf(id node.PageID) ([]byte, bool) {
 // pushLevel seeds a level from a branch page: the separator count and
 // the buffered message view; children route lazily. A read failure
 // fails the cursor.
-func (m *mergeCursor) pushLevel(id node.PageID, b []byte) *mLevel {
+func (m *mergeCursor) pushLevel(id node.UnitID, b []byte) *mLevel {
 	m.lv = append(m.lv, mLevel{id: id, page: b, ci: -1, curAt: -1})
 	lv := &m.lv[len(m.lv)-1]
 	lv.nsep = m.t.branch.SepCount(&m.t.cfg, b)
@@ -168,7 +168,7 @@ func (m *mergeCursor) fullSepLow(b []byte, i int) ([]byte, bool) {
 }
 
 // childPtrAt is child ci's page id on branch page b.
-func (m *mergeCursor) childPtrAt(b []byte, ci int) node.PageID {
+func (m *mergeCursor) childPtrAt(b []byte, ci int) node.UnitID {
 	if ci == 0 {
 		return m.t.branch.Ptr0(&m.t.cfg, b)
 	}
@@ -194,7 +194,7 @@ func (m *mergeCursor) setChild(lv *mLevel, ci int) bool {
 }
 
 // childPtr is the routed child's page id.
-func (m *mergeCursor) childPtr(lv *mLevel) node.PageID {
+func (m *mergeCursor) childPtr(lv *mLevel) node.UnitID {
 	return m.childPtrAt(lv.page, lv.ci)
 }
 
@@ -269,7 +269,7 @@ func (m *mergeCursor) groupFor(b []byte, bound []byte) (int, bool) {
 // covering bound (the whole-leaf decode was the seek's residual cost
 // after the branch side went lazy); stepForward extends the window
 // group by group as consumption crosses it.
-func (m *mergeCursor) landLeaf(b []byte, id node.PageID, bound []byte) bool {
+func (m *mergeCursor) landLeaf(b []byte, id node.UnitID, bound []byte) bool {
 	m.leafID = 0
 	m.leafPage = b
 	m.nGrps = node.Groups(b)
@@ -331,7 +331,7 @@ func (m *mergeCursor) decodeLeafGroup(g int) bool {
 
 // descendFrom pushes the path covering bound (leftmost when nil) from
 // page id down to a leaf, seeding message cursors and the leaf index.
-func (m *mergeCursor) descendFrom(id node.PageID, bound []byte) bool {
+func (m *mergeCursor) descendFrom(id node.UnitID, bound []byte) bool {
 	for depth := 0; ; depth++ {
 		if depth > maxDepth {
 			m.fail(errCorruptDepth)
@@ -635,8 +635,8 @@ func (m *mergeCursor) backStep(bound []byte) bool {
 // none.
 func (m *mergeCursor) predCandidate(bound []byte) ([]byte, bool) {
 	var best []byte
-	var rec func(id node.PageID, depth int) bool
-	rec = func(id node.PageID, depth int) bool {
+	var rec func(id node.UnitID, depth int) bool
+	rec = func(id node.UnitID, depth int) bool {
 		if depth > maxDepth {
 			m.fail(errCorruptDepth)
 			return false
@@ -836,7 +836,7 @@ func (m *mergeCursor) NextLogical() bool {
 var errCorruptMsgOrder = fmt.Errorf("%w: buffered messages beyond their page's child ranges", ErrCorrupt)
 var errCorruptDepth = fmt.Errorf("%w: merge descent exceeded depth %d", ErrCorrupt, maxDepth)
 
-func errForeign(id node.PageID, ty byte) error {
+func errForeign(id node.UnitID, ty byte) error {
 	return fmt.Errorf("%w: page %d type %#x on a merge descent", ErrCorrupt, id, ty)
 }
 

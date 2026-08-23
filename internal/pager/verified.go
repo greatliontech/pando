@@ -20,7 +20,7 @@ type verifiedSet struct {
 	words atomic.Pointer[[]atomic.Uint64]
 }
 
-func (s *verifiedSet) has(id node.PageID) bool {
+func (s *verifiedSet) has(id node.UnitID) bool {
 	w := s.words.Load()
 	if w == nil || int(id>>6) >= len(*w) {
 		return false
@@ -28,7 +28,7 @@ func (s *verifiedSet) has(id node.PageID) bool {
 	return (*w)[id>>6].Load()&(1<<(id&63)) != 0
 }
 
-func (s *verifiedSet) set(id node.PageID) {
+func (s *verifiedSet) set(id node.UnitID) {
 	for {
 		w := s.words.Load()
 		if w != nil && int(id>>6) < len(*w) {
@@ -39,7 +39,7 @@ func (s *verifiedSet) set(id node.PageID) {
 	}
 }
 
-func (s *verifiedSet) clear(id node.PageID) {
+func (s *verifiedSet) clear(id node.UnitID) {
 	// Under the growth lock: a lost SET is a benign re-verify, but a
 	// clear lost to a concurrent grow-copy would resurrect a stale
 	// verified mark on an id whose content is changing.
