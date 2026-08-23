@@ -671,6 +671,36 @@ func newEmptySidecar(cfg *Config) []byte {
 	return side
 }
 
+// pageWithWindow searches separator counts and a one-key pad until a
+// buffered build satisfies pred over its window and separator count;
+// the predicate owns the geometry the caller needs.
+func pageWithWindow(t *testing.T, cfg *Config, pred func(lo, hi, n int) bool) []byte {
+	t.Helper()
+	base := []byte("k-000000")
+	for n := 1; n < 500; n++ {
+		for pad := 0; pad < 16; pad++ {
+			trial := make([]byte, cfg.PageSize)
+			ps := make([]Sep, n)
+			for i := range ps {
+				k := append([]byte(nil), base...)
+				k[3] = byte('0' + (i/1000)%10)
+				k[4] = byte('0' + (i/100)%10)
+				k[5] = byte('0' + (i/10)%10)
+				k[6] = byte('0' + i%10)
+				ps[i] = Sep{Key: k, Ptr: PageID(0x6162636465666768)}
+			}
+			ps[n-1].Key = append(ps[n-1].Key, bytes.Repeat([]byte{'x'}, pad)...)
+			if (BranchBuffered{}).Build(cfg, trial, ps, PageID(0x7172737475767778)) != n {
+				continue
+			}
+			if lo, hi, ok := bufWindow(cfg, trial); ok && pred(lo, hi, n) {
+				return trial
+			}
+		}
+	}
+	return nil
+}
+
 // poisonedSegregated builds a segregated page with dirty gap bytes
 // and nonzero pointers — the buffer APIs' bookkeeping writes are
 // zeros, and a zeroed fixture hides a stray write.
@@ -1070,31 +1100,7 @@ func TestSidecarLifecycleRefusals(t *testing.T) {
 
 	// Window legality: a page whose gap holds a run header but not
 	// the 8-byte id shrink refuses the link and un-arms cleanly.
-	var wpage []byte
-	base := []byte("k-000000")
-search:
-	for n := 1; n < 500; n++ {
-		for pad := 0; pad < 16; pad++ {
-			trial := make([]byte, cfg.PageSize)
-			ps := make([]Sep, n)
-			for i := range ps {
-				k := append([]byte(nil), base...)
-				k[3] = byte('0' + (i/1000)%10)
-				k[4] = byte('0' + (i/100)%10)
-				k[5] = byte('0' + (i/10)%10)
-				k[6] = byte('0' + i%10)
-				ps[i] = Sep{Key: k, Ptr: PageID(0x6162636465666768)}
-			}
-			ps[n-1].Key = append(ps[n-1].Key, bytes.Repeat([]byte{'x'}, pad)...)
-			if l.Build(cfg, trial, ps, PageID(0x7172737475767778)) != n {
-				continue
-			}
-			if lo, hi, ok := bufWindow(cfg, trial); ok && hi-lo < 12 {
-				wpage = trial
-				break search
-			}
-		}
-	}
+	wpage := pageWithWindow(t, cfg, func(lo, hi, _ int) bool { return hi-lo < 12 })
 	if wpage == nil {
 		t.Fatal("no page with a [4,12) window constructible")
 	}
@@ -1108,5 +1114,463 @@ search:
 	}
 	if !bytes.Equal(wpage, wSnap) {
 		t.Fatal("refused window-shrink link mutated the page")
+	}
+}
+
+// TestSpillBoundaries pins SpillMessage's two refusal checks at their
+// exact boundaries: a message that exactly fills the emptied in-page
+// window spills, one byte more refuses; a sidecar that exactly
+// absorbs the merge accepts, one byte over refuses — and every
+// refusal leaves BOTH pages byte-identical.
+func TestSpillBoundaries(t *testing.T) {
+	cfg := sidecarConfig(false)
+	l := BranchBuffered{}
+	page := newBufferedPage(t, cfg)
+	side := newEmptySidecar(cfg)
+	if !l.SetSidecar(cfg, page, side, 3) {
+		t.Fatal("link refused")
+	}
+	lo, hi, ok := bufWindow(cfg, page)
+	if !ok {
+		t.Fatal("no window")
+	}
+	// The in-page fit bound: runAppend into the emptied window needs
+	// msgSize plus the 2-byte directory slot; exact fit passes.
+	fit := (hi - 4 - 2) - lo - msgSize(Msg{Op: 1, Key: []byte("k-big")})
+	big := Msg{Op: 1, Key: []byte("k-big"), Val: bytes.Repeat([]byte{0x77}, fit)}
+	over := Msg{Op: 1, Key: []byte("k-big"), Val: bytes.Repeat([]byte{0x77}, fit+1)}
+	pSnap := append([]byte(nil), page...)
+	sSnap := append([]byte(nil), side...)
+	if l.SpillMessage(cfg, page, side, &Scratch{}, over) {
+		t.Fatal("spill accepted a message one byte past the window fit")
+	}
+	if !bytes.Equal(page, pSnap) || !bytes.Equal(side, sSnap) {
+		t.Fatal("refused spill mutated a page")
+	}
+	if !l.SpillMessage(cfg, page, side, &Scratch{}, big) {
+		t.Fatal("spill refused an exactly fitting message")
+	}
+	if m, ok := l.BufferRead(cfg, page, []byte("k-big")); !ok || len(m.Val) != fit {
+		t.Fatalf("exact-fit spill readback = (%d bytes, %v), want (%d, true)", len(m.Val), ok, fit)
+	}
+	// The sidecar absorb bound: keep spilling until the sidecar run
+	// cannot absorb the merge (its region is far larger than the
+	// in-page window, so it takes several) — the refusal must leave
+	// both pages byte-identical.
+	filler := bytes.Repeat([]byte{0x55}, 400)
+	refused := false
+	for i := 0; i < 64 && !refused; i++ {
+		key := []byte("k-fill-..")
+		key[7], key[8] = byte('a'+i/26), byte('a'+i%26)
+		pSnap = append(pSnap[:0], page...)
+		sSnap = append(sSnap[:0], side...)
+		if !l.SpillMessage(cfg, page, side, &Scratch{}, Msg{Op: 1, Key: key, Val: filler}) {
+			refused = true
+			if !bytes.Equal(page, pSnap) || !bytes.Equal(side, sSnap) {
+				t.Fatal("refused absorb mutated a page")
+			}
+		}
+	}
+	if !refused {
+		t.Fatal("the sidecar never refused a merge (fixture too small to fill it)")
+	}
+}
+
+// TestSpillWidensFenceAndBounds pins the spill's two widen duties: the
+// fence band must grow to cover the landed message (a stale band
+// would make BufferRead skip a key that IS buffered — a wrong
+// result, not a slowdown), and with a suffix width configured the
+// page's suffix bounds must widen over the landed key too.
+func TestSpillWidensFenceAndBounds(t *testing.T) {
+	cfg := sidecarConfig(true)
+	l := BranchBuffered{}
+	// Two separators: the count byte's low bit is CLEAR, so a mutant
+	// reading the fence-carry flag from the wrong header byte skips
+	// the widen and the landed key goes dark.
+	page := make([]byte, cfg.PageSize)
+	if l.Build(cfg, page, []Sep{
+		{Key: []byte("m"), Ptr: 0x0102030405060708},
+		{Key: []byte("t"), Ptr: 0x1112131415161718},
+	}, 0x2122232425262728) != 2 {
+		t.Fatal("buffered build")
+	}
+	side := newEmptySidecar(cfg)
+	if !l.SetSidecar(cfg, page, side, 3) {
+		t.Fatal("link refused")
+	}
+	// Arm the band well above the key the spill will land.
+	if !l.AppendMessage(cfg, page, Msg{Op: 1, Key: []byte("k-mmm"), Val: []byte("v")}) {
+		t.Fatal("append refused")
+	}
+	if !l.SpillMessage(cfg, page, side, &Scratch{}, Msg{Op: 1, Key: []byte("k-aaa"), Val: []byte("w")}) {
+		t.Fatal("spill refused")
+	}
+	if m, ok := l.BufferRead(cfg, page, []byte("k-aaa")); !ok || string(m.Val) != "w" {
+		t.Fatalf("spilled message invisible to BufferRead: (%q, %v) — the fence band did not widen", m.Val, ok)
+	}
+	// Suffix bounds: a landed key above the current max must widen it.
+	wcfg := testConfig(8)
+	wcfg.SpillDepth = 1
+	wpage := make([]byte, wcfg.PageSize)
+	if l.Build(wcfg, wpage, []Sep{{Key: []byte("m"), Ptr: 0x0102030405060708}}, 0x2122232425262728) != 1 {
+		t.Fatal("buffered build")
+	}
+	wside := make([]byte, wcfg.PageSize)
+	InitSidecar(wcfg, wside)
+	if !l.SetSidecar(wcfg, wpage, wside, 3) {
+		t.Fatal("link refused")
+	}
+	if !l.AppendMessage(wcfg, wpage, Msg{Op: 1, Key: []byte("b-low-aaaaaaaa"), Val: []byte("v")}) {
+		t.Fatal("append refused")
+	}
+	_, mxBefore := SuffixBounds(wcfg, wpage)
+	if !l.SpillMessage(wcfg, wpage, wside, &Scratch{}, Msg{Op: 1, Key: []byte("z-high-zzzzzzzz"), Val: []byte("w")}) {
+		t.Fatal("spill refused")
+	}
+	if _, mxAfter := SuffixBounds(wcfg, wpage); mxAfter == mxBefore {
+		t.Fatal("suffix max did not widen over the spilled key")
+	}
+	// The widen is two-sided: a landed key below the current min must
+	// pull the min down too.
+	mnBefore, _ := SuffixBounds(wcfg, wpage)
+	if !l.SpillMessage(wcfg, wpage, wside, &Scratch{}, Msg{Op: 1, Key: []byte("a-low--00000000"), Val: []byte("u")}) {
+		t.Fatal("low spill refused")
+	}
+	if mnAfter, _ := SuffixBounds(wcfg, wpage); mnAfter == mnBefore {
+		t.Fatal("suffix min did not widen under the spilled key")
+	}
+}
+
+// TestSpillScratchReuseAndMergeOrder pins the scratch's cross-call
+// hygiene and the two merge tail branches: one Scratch serves
+// successive spills without stale content bleeding in, and the
+// merged drain yields the exact multiset in key order with the
+// sidecar's entries first on ties — exercising both the
+// side-exhausts-first and page-exhausts-first tails.
+func TestSpillScratchReuseAndMergeOrder(t *testing.T) {
+	cfg := sidecarConfig(false)
+	l := BranchBuffered{}
+	page := newBufferedPage(t, cfg)
+	side := newEmptySidecar(cfg)
+	if !l.SetSidecar(cfg, page, side, 3) {
+		t.Fatal("link refused")
+	}
+	sc := &Scratch{}
+	// Spill 1: in-page {k-ccc} merges to the sidecar, k-eee lands.
+	if !l.AppendMessage(cfg, page, Msg{Op: 1, Key: []byte("k-ccc"), Val: []byte("c1")}) {
+		t.Fatal("append refused")
+	}
+	if !l.SpillMessage(cfg, page, side, sc, Msg{Op: 2, Key: []byte("k-eee"), Val: []byte("e1")}) {
+		t.Fatal("spill refused")
+	}
+	// Spill 2, same scratch: {k-eee} merges after k-ccc, k-aaa lands.
+	if !l.SpillMessage(cfg, page, side, sc, Msg{Op: 3, Key: []byte("k-aaa"), Val: []byte("a1")}) {
+		t.Fatal("second spill refused")
+	}
+	// Sidecar {k-ccc, k-eee}, in-page {k-aaa}: the in-page run
+	// exhausts first (k-aaa lowest), so the side-only tail runs; the
+	// exact multiset proves no stale scratch content leaked in.
+	var got []string
+	l.DrainSpilled(cfg, page, side, func(m Msg) {
+		got = append(got, string(m.Key)+"="+string(m.Val))
+	})
+	want := []string{"k-aaa=a1", "k-ccc=c1", "k-eee=e1"}
+	if len(got) != len(want) {
+		t.Fatalf("drain yielded %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("drain yielded %v, want %v", got, want)
+		}
+	}
+	// Round 2 on the emptied pair: side {k-xxx}, page {k-ppp, k-qqq}
+	// after one spill plus appends — the side exhausts first and the
+	// page-only tail runs.
+	if !l.AppendMessage(cfg, page, Msg{Op: 1, Key: []byte("k-xxx"), Val: []byte("x1")}) {
+		t.Fatal("append refused")
+	}
+	if !l.SpillMessage(cfg, page, side, sc, Msg{Op: 1, Key: []byte("k-ppp"), Val: []byte("p1")}) {
+		t.Fatal("spill refused")
+	}
+	if !l.AppendMessage(cfg, page, Msg{Op: 1, Key: []byte("k-qqq"), Val: []byte("q1")}) {
+		t.Fatal("append refused")
+	}
+	got = got[:0]
+	l.DrainSpilled(cfg, page, side, func(m Msg) {
+		got = append(got, string(m.Key)+"="+string(m.Val))
+	})
+	want = []string{"k-ppp=p1", "k-qqq=q1", "k-xxx=x1"}
+	if len(got) != len(want) {
+		t.Fatalf("second drain yielded %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("second drain yielded %v, want %v", got, want)
+		}
+	}
+	if l.BufferCount(cfg, page) != 0 || SidecarCount(cfg, side) != 0 {
+		t.Fatal("drain left residue in a run")
+	}
+	// Round 3 exercises the SPILL merge's own tails: an in-page run
+	// outlasting the sidecar run (in-tail), a sidecar run outlasting
+	// the in-page run (side-tail), and an equal-key tie where the
+	// sidecar's strictly older entry must come first.
+	if !l.AppendMessage(cfg, page, Msg{Op: 1, Key: []byte("k-ccc"), Val: []byte("c2")}) {
+		t.Fatal("append refused")
+	}
+	if !l.SpillMessage(cfg, page, side, sc, Msg{Op: 1, Key: []byte("k-bbb"), Val: []byte("b2")}) {
+		t.Fatal("spill refused")
+	}
+	if !l.AppendMessage(cfg, page, Msg{Op: 1, Key: []byte("k-yyy"), Val: []byte("y2")}) {
+		t.Fatal("append refused")
+	}
+	// Merge {k-bbb, k-yyy} with side {k-ccc}: in-tail after the side
+	// exhausts mid-run.
+	if !l.SpillMessage(cfg, page, side, sc, Msg{Op: 1, Key: []byte("k-zzz"), Val: []byte("z2")}) {
+		t.Fatal("spill refused")
+	}
+	// Landing a LOW key leaves the in-page run {k-zzz} outlasted by
+	// the side run at the next merge: the side-tail arm runs.
+	if !l.SpillMessage(cfg, page, side, sc, Msg{Op: 2, Key: []byte("k-bbb"), Val: []byte("b3")}) {
+		t.Fatal("spill refused")
+	}
+	// The tie: k-bbb now exists in the sidecar (older, "b2") and
+	// lands again in-page ("b3"); a further spill merges them and the
+	// older side entry must precede the newer one.
+	if !l.SpillMessage(cfg, page, side, sc, Msg{Op: 1, Key: []byte("k-aaa"), Val: []byte("a3")}) {
+		t.Fatal("spill refused")
+	}
+	got = got[:0]
+	l.DrainSpilled(cfg, page, side, func(m Msg) {
+		got = append(got, string(m.Key)+"="+string(m.Val))
+	})
+	want = []string{"k-aaa=a3", "k-bbb=b2", "k-bbb=b3", "k-ccc=c2", "k-yyy=y2", "k-zzz=z2"}
+	if len(got) != len(want) {
+		t.Fatalf("round-3 drain yielded %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("round-3 drain yielded %v, want %v", got, want)
+		}
+	}
+}
+
+// TestDrainSpilledGuardAndDisarm pins DrainSpilled's type guard at
+// the byte level and its fence disarm: a foreign page sinks nothing
+// and stays untouched; a drained fence+sidecar page returns to its
+// freshly linked image outside the window, armed bit included.
+func TestDrainSpilledGuardAndDisarm(t *testing.T) {
+	cfg := sidecarConfig(false)
+	l := BranchBuffered{}
+	seg := poisonedSegregated(t, cfg)
+	segSnap := append([]byte(nil), seg...)
+	clean := newEmptySidecar(cfg)
+	sank := 0
+	l.DrainSpilled(cfg, seg, clean, func(Msg) { sank++ })
+	if sank != 0 {
+		t.Fatalf("DrainSpilled sank %d messages from a segregated page", sank)
+	}
+	if !bytes.Equal(seg, segSnap) {
+		t.Fatal("DrainSpilled mutated a segregated page it refused")
+	}
+	// Wrong SIDE type: a linked page handed a non-sidecar side page
+	// sinks nothing and mutates nothing.
+	fcfg := sidecarConfig(true)
+	fp := make([]byte, fcfg.PageSize)
+	if l.Build(fcfg, fp, []Sep{{Key: []byte("m"), Ptr: 0x4142434445464748}}, 0x5152535455565758) != 1 {
+		t.Fatal("fence build")
+	}
+	fside := make([]byte, fcfg.PageSize)
+	InitSidecar(fcfg, fside)
+	if !l.SetSidecar(fcfg, fp, fside, 5) {
+		t.Fatal("link refused")
+	}
+	if !l.AppendMessage(fcfg, fp, Msg{Op: 1, Key: []byte("k-aaa"), Val: []byte("v")}) {
+		t.Fatal("append refused")
+	}
+	raw := make([]byte, fcfg.PageSize)
+	fpSnap := append([]byte(nil), fp...)
+	rawSank := 0
+	l.DrainSpilled(fcfg, fp, raw, func(Msg) { rawSank++ })
+	if rawSank != 0 || !bytes.Equal(fp, fpSnap) {
+		t.Fatal("DrainSpilled proceeded with a non-sidecar side page")
+	}
+	// The real drain disarms the fence: outside the window (fence
+	// block carved out), the page matches a freshly built-and-linked
+	// image.
+	drainSank := 0
+	l.DrainSpilled(fcfg, fp, fside, func(Msg) { drainSank++ })
+	if drainSank != 1 {
+		t.Fatalf("fence drain sank %d messages, want 1", drainSank)
+	}
+	fresh := make([]byte, fcfg.PageSize)
+	if l.Build(fcfg, fresh, []Sep{{Key: []byte("m"), Ptr: 0x4142434445464748}}, 0x5152535455565758) != 1 {
+		t.Fatal("fence rebuild")
+	}
+	freshSide := make([]byte, fcfg.PageSize)
+	InitSidecar(fcfg, freshSide)
+	if !l.SetSidecar(fcfg, fresh, freshSide, 5) {
+		t.Fatal("fresh link refused")
+	}
+	flo, fhi, fok := bufWindow(fcfg, fp)
+	if !fok {
+		t.Fatal("no window on the drained page")
+	}
+	fb := fenceOff(fcfg, fp)
+	fpX := append([]byte(nil), fp...)
+	copy(fpX[fb:fb+fenceBlock], fresh[fb:fb+fenceBlock])
+	if !bytes.Equal(fpX[:flo], fresh[:flo]) || !bytes.Equal(fpX[fhi:], fresh[fhi:]) {
+		t.Fatal("spilled drain left bytes outside the window (fence block aside) differing from a fresh linked build")
+	}
+}
+
+// TestSpillAbsorbExactBoundary pins the sidecar absorb check at its
+// exact edge, constructed from live counter reads: a merge landing
+// exactly on the capacity line spills, and the same construction one
+// byte heavier refuses with both pages untouched.
+func TestSpillAbsorbExactBoundary(t *testing.T) {
+	cfg := sidecarConfig(false)
+	l := BranchBuffered{}
+	build := func(extra int) (page, side []byte) {
+		page = newBufferedPage(t, cfg)
+		side = newEmptySidecar(cfg)
+		if !l.SetSidecar(cfg, page, side, 3) {
+			t.Fatal("link refused")
+		}
+		filler := bytes.Repeat([]byte{0x55}, 300)
+		for i := 0; ; i++ {
+			key := []byte("k-fill-..")
+			key[7], key[8] = byte('a'+i/26), byte('a'+i%26)
+			SL, SH := sidecarRunLo, cfg.contentEnd()
+			sB := int(le.Uint16(side[SH-2:]))
+			cnt := runCount(side, SH)
+			// Stop while two more filler merges still fit comfortably.
+			if SH-4-2*(cnt+4)-SL-sB < 3*(len(filler)+16) {
+				break
+			}
+			if !l.SpillMessage(cfg, page, side, &Scratch{}, Msg{Op: 1, Key: key, Val: filler}) {
+				t.Fatal("fill spill refused early")
+			}
+		}
+		// Tune the landing so the NEXT merge (of exactly this landing)
+		// sits `extra` bytes past the exact absorb capacity; the fill
+		// loop always leaves exactly ONE in-page message, matching
+		// the cnt+1+1 directory model below. All
+		// quantities are live counter reads: the tuned spill first
+		// merges the current in-page run (iB bytes) into the side,
+		// then the landing (5+len(key)+vlen) becomes the in-page run
+		// the final merge must absorb.
+		SL, SH := sidecarRunLo, cfg.contentEnd()
+		sB := int(le.Uint16(side[SH-2:]))
+		cnt := runCount(side, SH)
+		_, hi, _ := bufWindow(cfg, page)
+		iB := int(le.Uint16(page[hi-2:]))
+		key := []byte("k-tune")
+		vlen := (SH - 4 - 2*(cnt+1+1)) - SL - sB - iB - (5 + len(key)) + extra
+		if vlen <= 0 || vlen > 2000 {
+			t.Fatalf("boundary construction off: vlen %d", vlen)
+		}
+		// The tuned landing spills in (merging the last filler first).
+		if !l.SpillMessage(cfg, page, side, &Scratch{}, Msg{Op: 1, Key: key, Val: bytes.Repeat([]byte{0x66}, vlen)}) {
+			t.Fatal("tuned spill refused")
+		}
+		return page, side
+	}
+	// extra=0: the tuned landing's merge exactly fills — accepted.
+	page, side := build(0)
+	if !l.SpillMessage(cfg, page, side, &Scratch{}, Msg{Op: 1, Key: []byte("k-last"), Val: []byte("v")}) {
+		t.Fatal("exact-capacity merge refused")
+	}
+	// extra=1: one byte over — refused, both pages untouched.
+	page, side = build(1)
+	pSnap := append([]byte(nil), page...)
+	sSnap := append([]byte(nil), side...)
+	if l.SpillMessage(cfg, page, side, &Scratch{}, Msg{Op: 1, Key: []byte("k-last"), Val: []byte("v")}) {
+		t.Fatal("over-capacity merge accepted")
+	}
+	if !bytes.Equal(page, pSnap) || !bytes.Equal(side, sSnap) {
+		t.Fatal("refused merge mutated a page")
+	}
+}
+
+// TestSpillDrainForeignRunAndNarrowWindow pins the guards with a
+// discriminating foreign fixture — a segregated page whose gap holds
+// a VALID-looking run and the sidecar flag bit — and the drain's
+// fence-guard misfire class on a narrow linked window, where a reset
+// aimed at an absent fence block lands below the window inside the
+// suffix heap.
+func TestSpillDrainForeignRunAndNarrowWindow(t *testing.T) {
+	cfg := sidecarConfig(false)
+	l := BranchBuffered{}
+	// Foreign page with a well-formed run: zero the poison off the
+	// run's meta words, append a real message into the gap, set the
+	// sidecar bit. Every guard operand now has consequences: without
+	// the type test, the spill lands here and the drain sinks from
+	// here.
+	seg := poisonedSegregated(t, cfg)
+	// The bit is set BEFORE the window derives: with it set, bufWindow
+	// shifts hi by the id field, and the crafted run must sit where a
+	// guard-less spill or drain would actually read it.
+	seg[1] |= flagBufferSidecar
+	slo, shi, sok := bufWindow(cfg, seg)
+	if !sok {
+		t.Fatal("no gap window on the segregated page")
+	}
+	for i := shi - 4; i < shi; i++ {
+		seg[i] = 0
+	}
+	if !runAppend(seg, slo, shi, Msg{Op: 1, Key: []byte("k-foreign"), Val: []byte("f")}) {
+		t.Fatal("crafted run append failed")
+	}
+	clean := newEmptySidecar(cfg)
+	segSnap := append([]byte(nil), seg...)
+	if l.SpillMessage(cfg, seg, clean, &Scratch{}, Msg{Op: 1, Key: []byte("k-x"), Val: []byte("v")}) {
+		t.Fatal("SpillMessage accepted a segregated page")
+	}
+	if !bytes.Equal(seg, segSnap) {
+		t.Fatal("refused spill mutated the segregated page")
+	}
+	segSank := 0
+	l.DrainSpilled(cfg, seg, clean, func(Msg) { segSank++ })
+	if segSank != 0 || !bytes.Equal(seg, segSnap) {
+		t.Fatalf("DrainSpilled touched a segregated page (sank %d)", segSank)
+	}
+	// An UNLINKED buffered page: the sidecar-flag operand is the one
+	// deciding reason, and the buffered message must survive.
+	up := newBufferedPage(t, cfg)
+	if !l.AppendMessage(cfg, up, Msg{Op: 1, Key: []byte("k-keep"), Val: []byte("v")}) {
+		t.Fatal("append refused")
+	}
+	upSank := 0
+	l.DrainSpilled(cfg, up, clean, func(Msg) { upSank++ })
+	if upSank != 0 {
+		t.Fatal("DrainSpilled drained an unlinked page")
+	}
+	if m, ok := l.BufferRead(cfg, up, []byte("k-keep")); !ok || string(m.Val) != "v" {
+		t.Fatalf("unlinked page's message lost: (%q, %v)", m.Val, ok)
+	}
+	// Narrow linked window: post-link width in [12, 42), so an absent
+	// fence block's offset sits BELOW the window — a misfired fence
+	// reset during the drain would stomp the suffix heap.
+	// Odd separator count: the header count byte's low bit is SET, so
+	// a mutant reading the fence flag from that byte fires the
+	// misdirected reset here. The pre-link gap cap of 49 keeps the
+	// post-link width under 41, so BOTH bytes of a misfired fence
+	// reset land below the window.
+	np := pageWithWindow(t, cfg, func(lo, hi, n int) bool {
+		return hi-lo >= 20 && hi-lo < 49 && n%2 == 1
+	})
+	if np == nil {
+		t.Fatal("no page with a [20,49) window constructible")
+	}
+	nside := newEmptySidecar(cfg)
+	if !l.SetSidecar(cfg, np, nside, 3) {
+		t.Fatal("narrow link refused")
+	}
+	nSnap := append([]byte(nil), np...)
+	nlo, _, _ := bufWindow(cfg, np)
+	l.DrainSpilled(cfg, np, nside, func(Msg) {})
+	if !bytes.Equal(np[:nlo], nSnap[:nlo]) {
+		t.Fatal("drain on a narrow no-fence window wrote below the window (suffix-heap stomp)")
 	}
 }
