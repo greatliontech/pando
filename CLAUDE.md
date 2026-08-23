@@ -118,7 +118,16 @@ are scheduled from the issues ledger by user decision.
   regressions or accidental costs are fixed while the code is fresh.
   The optimization plan chunk remains the systematic cross-tier pass
   over the composed engine, not the place where per-tier perf debt
-  accumulates.
+  accumulates. **Numbers guide every change** (user directive,
+  2026-08-23): profiling — pprof, not only benchmark comparison —
+  AND paired benchmarks run as early as possible for any
+  production-path change, at change granularity (not finer), never
+  retroactively. A/B pairs run IN ONE box session against the direct
+  parent — and even then, ±1-3% arm-level deltas are not by
+  themselves evidence of a mechanism: in-tree code-layout shifts
+  manufacture both fake regressions and fake recoveries at p<=0.001.
+  Confirm against codegen (`-gcflags=-m`, symbol sizes) before
+  believing either direction, and only then fix.
 - **Every change set runs the adversarial review loop before its
   commit** — close-out and "small" deltas included; a post-commit
   review is the exception that requires immediate remediation, never
