@@ -2687,13 +2687,13 @@ func TestWriteBacklogCountsCollectedBatch(t *testing.T) {
 }
 
 // TestOpenUnitSizeGate pins the engine tier's two refusal classes:
-// a format-valid finer unit is deferred to per-tree node geometry,
-// an out-of-range unit is forbidden outright (REQ-format-units).
+// a format-valid finer unit is deferred to the sub-block serving
+// tier, an out-of-range unit is forbidden outright (REQ-format-units).
 func TestOpenUnitSizeGate(t *testing.T) {
 	for _, us := range []int{1024, 2048} {
 		if _, err := Open(filepath.Join(t.TempDir(), "db"), Options{UnitSize: us}); err == nil ||
-			!strings.Contains(err.Error(), "per-tree node geometry") {
-			t.Fatalf("unit %d: want the node-geometry deferral error, got %v", us, err)
+			!strings.Contains(err.Error(), "sub-block serving tier") {
+			t.Fatalf("unit %d: want the sub-block deferral error, got %v", us, err)
 		}
 	}
 	for _, us := range []int{512, 3000, 8192} {
@@ -2910,13 +2910,13 @@ func TestLoadGuards(t *testing.T) {
 	}
 }
 
-// TestUnservedGeometryRefusals pins the staged geometry refusal END
-// TO END: a wire-valid record declaring multi-unit nodes refuses at
-// resolve with the unsupported-geometry sentinel (the database is
-// not damaged), scrub records it as one fault and continues, the
-// reachability-acting sweep aborts rather than treating the tree's
-// pages as unreachable, and the unit-relative overflow refuses as
-// corrupt at the same derivation point.
+// TestUnservedGeometryRefusals pins the geometry rejection point END
+// TO END: a record whose node size leaves the 64 KiB offset domain
+// for this database's unit refuses as corrupt at resolve, scrub
+// records it as one fault and continues, the reachability-acting
+// sweep aborts rather than treating the tree's pages as unreachable —
+// while a domain-valid multi-unit record (exactly 64 KiB included)
+// SERVES.
 func TestUnservedGeometryRefusals(t *testing.T) {
 	db, _ := openTemp(t, Options{})
 	if err := db.Update(func(tx *Tx) error {
@@ -2928,15 +2928,17 @@ func TestUnservedGeometryRefusals(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	// Exponent 5 at unit 4096 leaves the 64 KiB domain — corrupt for
+	// THIS database. Planted directly: CreateTree refuses it.
 	rec := tree.RegRecord{GroupTarget: 16, LeafType: node.PageLeafInterleaved,
-		BranchType: node.PageBranchPlain, NodeSizeExp: 1}
+		BranchType: node.PageBranchPlain, NodeSizeExp: 5}
 	if err := db.Update(func(tx *Tx) error {
 		return tx.reg.Put([]byte("geo"), tree.EncodeRegRecord(rec))
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.View(func(tx *Tx) error { _, e := tx.Tree("geo"); return e }); !errors.Is(err, ErrUnsupportedGeometry) {
-		t.Fatalf("resolve of a multi-unit record = %v, want ErrUnsupportedGeometry", err)
+	if err := db.View(func(tx *Tx) error { _, e := tx.Tree("geo"); return e }); !errors.Is(err, tree.ErrCorrupt) {
+		t.Fatalf("resolve of a beyond-domain record = %v, want ErrCorrupt", err)
 	}
 	rep, err := db.Scrub()
 	if err != nil {
@@ -2944,7 +2946,7 @@ func TestUnservedGeometryRefusals(t *testing.T) {
 	}
 	found := false
 	for _, f := range rep.Faults {
-		if f.Err != nil && errors.Is(f.Err, ErrUnsupportedGeometry) {
+		if f.Err != nil && errors.Is(f.Err, tree.ErrCorrupt) {
 			found = true
 		}
 	}
@@ -2954,17 +2956,10 @@ func TestUnservedGeometryRefusals(t *testing.T) {
 	if _, err := db.SweepLeaked(); err == nil {
 		t.Fatal("the reachability-acting sweep proceeded past an unservable tree")
 	}
-	// The unit-relative overflow: exponent 5 at unit 4096 leaves the
-	// 64 KiB domain — corrupt for THIS database, not merely
-	// unsupported.
-	if _, err := db.geometryConfig(tree.RegRecord{GroupTarget: 16, NodeSizeExp: 5}); !errors.Is(err, tree.ErrCorrupt) {
-		t.Fatalf("domain overflow = %v, want ErrCorrupt", err)
-	}
 	// Exactly 64 KiB is domain-VALID ("at most 64 KiB"): exponent 4
-	// at unit 4096 refuses as unsupported (the staged guard), never
-	// as corrupt.
-	if _, err := db.geometryConfig(tree.RegRecord{GroupTarget: 16, NodeSizeExp: 4}); !errors.Is(err, ErrUnsupportedGeometry) {
-		t.Fatalf("exactly-64KiB geometry = %v, want ErrUnsupportedGeometry", err)
+	// at unit 4096 serves.
+	if cfg, err := db.geometryConfig(tree.RegRecord{GroupTarget: 16, NodeSizeExp: 4}); err != nil || cfg.PageSize != 65536 {
+		t.Fatalf("exactly-64KiB geometry = %v %v, want a served 65536-byte frame", cfg.PageSize, err)
 	}
 	// A servable record whose STRUCTURE cannot be walked must also
 	// abort the reachability-acting sweep: a swallowed walk error

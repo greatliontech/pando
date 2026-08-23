@@ -366,3 +366,70 @@ func TestReserveUnits(t *testing.T) {
 		t.Fatalf("reserveUnits = %d, want 6 (3 ancestors x 2 units)", got)
 	}
 }
+
+// TestGeometryRelocationStraddlingFrame pins whole-run window
+// membership: a frame whose head sits one unit BELOW the window still
+// has live tail units inside it, and any overlap relocates the whole
+// frame — head-only membership would skip it and a defrag window
+// straddled at its low edge could never verify reclaimable.
+func TestGeometryRelocationStraddlingFrame(t *testing.T) {
+	lc := layoutCases()[0]
+	cfg := node.Config{PageSize: 8192, UnitSize: 4096, GroupTarget: 16}
+	m := newMemPager(4096)
+	tr := NewWriter(cfg, lc.leaf, lc.branch, 0, m, nil)
+	if err := tr.Put([]byte("k"), []byte("v")); err != nil {
+		t.Fatal(err)
+	}
+	m.commitAll()
+	tr = NewWriter(cfg, lc.leaf, lc.branch, tr.Root(), m, nil)
+	head := tr.Root() // single-leaf tree: the root frame [head, head+2)
+	moved, done, err := tr.RelocateRange(head+1, ^node.UnitID(0), 64, func(n, extra int) bool { return true }, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !done || moved != tr.runUnits {
+		t.Fatalf("straddling frame: moved=%d done=%v, want the whole frame (%d units) relocated", moved, done, tr.runUnits)
+	}
+}
+
+// TestGeometryRelocationStraddlingSidecar is the straddling-frame pin
+// for the sidecar-chain arm: a chain page whose head sits one unit
+// below the window still relocates whole — the chain walk's membership
+// probe is whole-run, exactly the node-frame rule.
+func TestGeometryRelocationStraddlingSidecar(t *testing.T) {
+	cfg := node.Config{PageSize: 8192, UnitSize: 4096, GroupTarget: 16, SpillDepth: 2}
+	m := newMemPager(4096)
+	tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, 0, m, nil)
+	rng := rand.New(rand.NewPCG(0x51DE, 9))
+	for i := 0; i < 4000; i++ {
+		k := fmt.Sprintf("s/%016x", rng.Uint64())
+		if err := tr.Put([]byte(k), []byte(fmt.Sprintf("v%d", i))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m.commitAll()
+	tr = NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, tr.Root(), m, nil)
+	// Find one sidecar frame via the structural walk and the type byte.
+	var side node.UnitID
+	if err := tr.Reach(func(id node.UnitID) {
+		if side == 0 {
+			if b := tr.r.Run(id, tr.runUnits); b != nil && node.TypeOf(b) == node.PageBufferSidecar {
+				side = id
+			}
+		}
+	}, func(node.UnitID, int) {}); err != nil {
+		t.Fatal(err)
+	}
+	if side == 0 {
+		t.Fatal("fixture armed no sidecar; the chain membership path is unexercised")
+	}
+	// A one-unit window inside the sidecar frame's tail: only the
+	// straddling chain page overlaps it.
+	moved, _, err := tr.RelocateRange(side+1, side+node.UnitID(tr.runUnits), 64, func(n, extra int) bool { return true }, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if moved < tr.runUnits {
+		t.Fatalf("straddling sidecar: moved=%d, want at least the chain frame (%d units)", moved, tr.runUnits)
+	}
+}

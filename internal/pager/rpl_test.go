@@ -1293,12 +1293,18 @@ func TestRPLReachBatchCursor(t *testing.T) {
 		t.Fatalf("fixture: batch cursor still in the head segment (ent %d of %d)", p.cursorEnt, len(p.rpl[0].entries))
 	}
 	got := map[node.UnitID]int{}
-	p.RPLReach(func(node.UnitID) {}, func(first node.UnitID, count int) {
+	p.RPLReach(func(first node.UnitID, count int) {
 		for i := 0; i < count; i++ {
 			got[first+node.UnitID(i)]++
 		}
 	})
 	want := map[node.UnitID]int{}
+	// Segment pages report as whole blockUnits-long runs.
+	for _, seg := range p.rpl {
+		for i := 0; i < p.blockUnits(); i++ {
+			want[seg.id+node.UnitID(i)]++
+		}
+	}
 	for si := p.cursorSeg; si < len(p.rpl); si++ {
 		start := 0
 		if si == p.cursorSeg {

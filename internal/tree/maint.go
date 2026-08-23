@@ -173,12 +173,11 @@ func (rw *reloWalk) recordPause() {
 	rw.stopPath = append(make([]int, 0, len(rw.path)), rw.path...)
 }
 
-// inWin reports whether id lies inside any target window; winOverlap
-// whether the run [start, end) overlaps one. wins are sorted and
-// disjoint, so the last window starting at or before the probe is
-// the only candidate.
-func (rw *reloWalk) inWin(id node.UnitID) bool { return rw.winOverlap(id, id+1) }
-
+// winOverlap reports whether the run [start, end) overlaps any target
+// window. wins are sorted and disjoint, so the last window starting
+// at or before the probe is the only candidate. Frame membership is
+// whole-run: callers probe [head, head+runUnits), never the head
+// alone — a straddling frame's tail units are in-window content.
 func (rw *reloWalk) winOverlap(start, end node.UnitID) bool {
 	lo, hi := 0, len(rw.wins)
 	for lo < hi {
@@ -356,7 +355,10 @@ func (rw *reloWalk) node(id node.UnitID, depth int) (node.UnitID, bool, error) {
 		}
 		rw.visited++
 	}
-	if !onSeekInterior && rw.inWin(id) {
+	// Whole-run membership: a frame straddling a window boundary has
+	// live units inside even when its head sits outside — any overlap
+	// relocates the whole frame, exactly the extent-run rule below.
+	if !onSeekInterior && rw.winOverlap(id, id+node.UnitID(rw.t.runUnits)) {
 		if !rw.budgetOK(rw.t.runUnits) {
 			rw.recordPause()
 			return id, false, nil
@@ -390,7 +392,8 @@ func (rw *reloWalk) node(id node.UnitID, depth int) (node.UnitID, bool, error) {
 			}
 			deepest := -1
 			for i, p := range pages {
-				if rw.inWin(p.id) {
+				// Whole-run membership, as for node frames above.
+				if rw.winOverlap(p.id, p.id+node.UnitID(t.runUnits)) {
 					deepest = i
 				}
 			}

@@ -18,7 +18,7 @@ var ErrClosed = errors.New("pando: database closed")
 type Options struct {
 	// UnitSize is the allocation unit in bytes, fixed at creation
 	// (default 4096); reopening adopts the file's. Units below 4096
-	// await per-tree node geometry at the engine tier.
+	// await the sub-block serving tier — see Open's refusal.
 	UnitSize int
 	// MaxSize bounds the mapping reservation (default 1 TiB; virtual
 	// address space is the only cost).
@@ -231,10 +231,11 @@ func Open(path string, opt Options) (*DB, error) {
 	switch opt.UnitSize {
 	case 0, 4096:
 	case 1024, 2048:
-		// The pager is unit-general below 4 KiB, but the tree tier
-		// still allocates one unit per node: engine-level sub-4K units
-		// require the per-tree node-geometry plumb.
-		return nil, fmt.Errorf("pando: unit size %d requires per-tree node geometry, which the engine tier does not implement", opt.UnitSize)
+		// The pager and the node-geometry serving are unit-general
+		// below 4 KiB; what remains is the sub-block serving tier —
+		// closing the sub-block coalescing phase gap — before nodes
+		// smaller than the 4 KiB device block are safe to churn.
+		return nil, fmt.Errorf("pando: unit size %d awaits the sub-block serving tier", opt.UnitSize)
 	default:
 		// Outside the format's unit range — forbidden outright
 		// (REQ-format-units), not deferred.

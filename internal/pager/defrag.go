@@ -83,7 +83,12 @@ func (p *Pager) defragScan(window int) (map[node.UnitID]int, int) {
 		add(e.first, int(e.count))
 	})
 	for _, seg := range p.rpl {
-		counts[seg.id/w] = -1 << 30 // chain page: window unusable
+		// A segment is a whole blockUnits-long run: every window it
+		// overlaps is unusable, not just its head's (identity at
+		// unit == block).
+		for win := seg.id / w; win*w < seg.id+node.UnitID(p.blockUnits()); win++ {
+			counts[win] = -1 << 30
+		}
 	}
 	counts[0] = -1 << 30 // the meta window is never a target
 	for _, r := range p.packed {

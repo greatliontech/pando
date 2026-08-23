@@ -46,10 +46,7 @@ func (db *DB) SweepLeaked() (int, error) {
 			return err
 		}
 		// RPL footprint and the pool: accounted, not leaked.
-		db.p.RPLReach(
-			func(id node.UnitID) { mark.page(id) },
-			func(first node.UnitID, count int) { mark.run(first, count) },
-		)
+		db.p.RPLReach(func(first node.UnitID, count int) { mark.run(first, count) })
 		// The open batch's own footprint: a group-commit batch can
 		// hold EARLIER updates' work — pages they allocated (published
 		// by this very commit) and pages they retired (listed by it).
@@ -129,30 +126,39 @@ func (db *DB) markAcquirable(tx *Tx) (*markSet, error) {
 }
 
 // markState marks one state's full reachable set: its registry tree
-// and every named tree.
+// and every named tree. Reach reports node FRAMES by head id; the
+// mark expands each to the tree's whole unit run (REQ-maint-scrub's
+// reach-marking granularity) — head-only marking would read a live
+// frame's tail units as unreachable and the sweep would free them.
 func (db *DB) markState(m file.Meta, mark *markSet) error {
 	regLeaf, regBranch := tree.RegistryLayouts()
 	cfg := tree.RegistryConfig(db.p.UnitSize(), db.p.Checksums())
 	var reg tree.Tree
 	reg.ResetReader(cfg, regLeaf, regBranch, node.UnitID(m.Root), db.p)
-	if err := reg.Reach(mark.page, mark.run); err != nil {
+	frames := func(runUnits int) func(node.UnitID) {
+		return func(id node.UnitID) { mark.run(id, runUnits) }
+	}
+	if err := reg.Reach(frames(cfg.FrameUnits()), mark.run); err != nil {
 		return err
 	}
 	// nil onUnserved: reachability marking must never skip a tree —
 	// a skipped tree's pages would read as unreachable and free.
-	return db.eachTree(&reg, db.p, nil, func(name string, rec tree.RegRecord, t *tree.Tree) error {
-		return t.Reach(mark.page, mark.run)
+	return db.eachTree(&reg, db.p, nil, func(name string, tcfg node.Config, t *tree.Tree) error {
+		return t.Reach(frames(tcfg.FrameUnits()), mark.run)
 	})
 }
 
 // eachTree decodes every registry entry of reg and hands a reader
-// tree per entry to f. A record that cannot become a servable tree
-// (decode, geometry, or layout failure) aborts the walk unless
-// onUnserved is non-nil, in which case it decides: return nil to
-// skip the tree and continue, or an error to abort. Callers whose
-// pass acts on reachability MUST abort (a skipped tree's pages look
-// unreachable); observation-only passes may record and continue.
-func (db *DB) eachTree(reg *tree.Tree, r tree.PageReader, onUnserved func(name string, err error) error, f func(name string, rec tree.RegRecord, t *tree.Tree) error) error {
+// tree per entry to f, with the tree's derived node configuration —
+// the ONE geometry derivation (geometryConfig), threaded through so
+// consumers never re-derive frame lengths from the record. A record
+// that cannot become a servable tree (decode, geometry, or layout
+// failure) aborts the walk unless onUnserved is non-nil, in which
+// case it decides: return nil to skip the tree and continue, or an
+// error to abort. Callers whose pass acts on reachability MUST abort
+// (a skipped tree's pages look unreachable); observation-only passes
+// may record and continue.
+func (db *DB) eachTree(reg *tree.Tree, r tree.PageReader, onUnserved func(name string, err error) error, f func(name string, cfg node.Config, t *tree.Tree) error) error {
 	c := reg.Cursor()
 	var recs []struct {
 		name string
@@ -183,7 +189,7 @@ func (db *DB) eachTree(reg *tree.Tree, r tree.PageReader, onUnserved func(name s
 			if l, b, err = layoutsOf(e.rec); err == nil {
 				var t tree.Tree
 				t.ResetReader(cfg, l, b, e.rec.Root, r)
-				if err := f(e.name, e.rec, &t); err != nil {
+				if err := f(e.name, cfg, &t); err != nil {
 					return err
 				}
 				continue
@@ -204,23 +210,27 @@ func (db *DB) eachTree(reg *tree.Tree, r tree.PageReader, onUnserved func(name s
 // a node size (REQ-format-node-geometry: node = unit x 2^NodeSizeExp)
 // and the reader's unit-relative rejection point: an exponent whose
 // node size leaves the 64 KiB offset domain for THIS database's unit
-// refuses as corrupt, and — until node-run serving exists end to
-// end — any multi-unit geometry refuses as unsupported rather than
-// being read mis-framed as single-unit nodes.
+// refuses as corrupt.
 func (db *DB) geometryConfig(rec tree.RegRecord) (node.Config, error) {
-	if rec.NodeSizeExp > tree.MaxNodeSizeExp {
-		// Precondition, not reachable through the wire (encode panics
-		// and decode refuses beyond the cap): keeps the shift below
-		// wrap-free for any in-memory record.
-		return node.Config{}, fmt.Errorf("%w: node-size exponent %d beyond the structural cap", tree.ErrCorrupt, rec.NodeSizeExp)
-	}
-	if size := db.p.UnitSize() << rec.NodeSizeExp; size > 65536 {
-		return node.Config{}, fmt.Errorf("%w: node size unit x 2^%d = %d exceeds the 64 KiB offset domain", tree.ErrCorrupt, rec.NodeSizeExp, size)
-	}
-	if rec.NodeSizeExp != 0 {
-		return node.Config{}, fmt.Errorf("%w: tree declares node size unit x 2^%d; this build serves single-unit nodes", ErrUnsupportedGeometry, rec.NodeSizeExp)
+	if err := geometryDomainCheck(db.p.UnitSize(), rec.NodeSizeExp); err != nil {
+		return node.Config{}, fmt.Errorf("%w: %v", tree.ErrCorrupt, err)
 	}
 	return db.nodeConfig(rec), nil
+}
+
+// geometryDomainCheck is the ONE derivation of the exponent's domain:
+// the structural cap first (keeping the shift wrap-free), then the
+// unit-relative 64 KiB bound. Callers wrap the plain error in their
+// own class — the reader's ErrCorrupt (geometryConfig), CreateTree's
+// input validation — so the two sites cannot drift.
+func geometryDomainCheck(unitSize int, exp uint8) error {
+	if exp > tree.MaxNodeSizeExp {
+		return fmt.Errorf("node-size exponent %d beyond the structural cap %d", exp, tree.MaxNodeSizeExp)
+	}
+	if size := unitSize << exp; size > 65536 {
+		return fmt.Errorf("node size unit x 2^%d = %d exceeds the 64 KiB offset domain", exp, size)
+	}
+	return nil
 }
 
 // nodeConfig is geometryConfig's unchecked core; every caller goes
@@ -246,14 +256,14 @@ type ScrubFault struct {
 
 // ScrubReport summarizes a scrub pass.
 type ScrubReport struct {
-	Units  int // node units verified (one per node today; a multi-unit node counts its whole run — REQ-maint-scrub)
+	Units  int // node units verified — a node counts its whole frame run (REQ-maint-scrub)
 	Runs   int // extent runs verified (runs, not units — their unit spans are extent-sized)
 	Faults []ScrubFault
 }
 
 // Scrub re-verifies the digest of every node and extent run reachable
 // from the current committed state, verification caches
-// notwithstanding (ScrubPage/ScrubRun re-hash unconditionally).
+// notwithstanding (ScrubFrame/ScrubRun re-hash unconditionally).
 // Read-only; mismatches are collected, never fatal. A tree whose
 // structure cannot even be walked (a corrupt interior page) records
 // one fault carrying the walk error and the pass continues with the
@@ -273,11 +283,13 @@ func (db *DB) Scrub() (ScrubReport, error) {
 		if !ok {
 			return fmt.Errorf("pando: scrub requires a snapshot reader")
 		}
-		scrubTree := func(t *tree.Tree) {
+		scrubTree := func(t *tree.Tree, runUnits int) {
 			err := t.Reach(
 				func(id node.UnitID) {
-					rep.Units++ // whole-run charge at multi-unit nodes (REQ-maint-scrub)
-					if err := snap.ScrubPage(id); err != nil {
+					// A multi-unit node's verification charges its
+					// WHOLE unit run (REQ-maint-scrub).
+					rep.Units += runUnits
+					if err := snap.ScrubFrame(id, runUnits); err != nil {
 						rep.Faults = append(rep.Faults, ScrubFault{Page: id, Err: err})
 					}
 				},
@@ -292,14 +304,14 @@ func (db *DB) Scrub() (ScrubReport, error) {
 				rep.Faults = append(rep.Faults, ScrubFault{Err: err})
 			}
 		}
-		scrubTree(&reg)
+		scrubTree(&reg, cfg.FrameUnits())
 		// Scrub observes: an unservable record is one recorded fault
 		// and the pass continues over the remaining trees.
 		return db.eachTree(&reg, tx.r, func(name string, err error) error {
 			rep.Faults = append(rep.Faults, ScrubFault{Err: fmt.Errorf("tree %q: %w", name, err)})
 			return nil
-		}, func(name string, rec tree.RegRecord, t *tree.Tree) error {
-			scrubTree(t)
+		}, func(name string, tcfg node.Config, t *tree.Tree) error {
+			scrubTree(t, tcfg.FrameUnits())
 			return nil
 		})
 	})

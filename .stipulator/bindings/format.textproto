@@ -180,3 +180,30 @@ bindings {
   role: BINDING_ROLE_TESTS
   shape_hash: "ff6a4383e84089069fb2d88d93cea910cb5b2447c51b9222cbc1d8a287630f36"
 }
+
+bindings {
+  requirement_id: "REQ-format-node-geometry"
+  content_hash: "a35603c19916060e7262a2df8263a4e4f5f73870ffd858c7a3fa893bf57ae7b2"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestEngineGeometryEndToEnd"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "6b9b424dd15b188d53955382bda20a3a6c0c4acf67ae6fc48138c337d153198b"
+}
+
+bindings {
+  requirement_id: "REQ-format-node-geometry"
+  content_hash: "a35603c19916060e7262a2df8263a4e4f5f73870ffd858c7a3fa893bf57ae7b2"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestEngineGeometryScrubInterior"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "a13f3a69dcfe529e35525b3e0226dbf250f6b542445fef3cefd66b7ea33717e3"
+}
+
+bindings {
+  requirement_id: "REQ-format-node-geometry"
+  content_hash: "a35603c19916060e7262a2df8263a4e4f5f73870ffd858c7a3fa893bf57ae7b2"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestCreateTreeGeometryValidation"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "74dac5cd15bbb8717b1fc30b5a029b5dd58496fba6f5dfcba9bc1e4d7b6e7935"
+}

@@ -288,22 +288,22 @@ func (s *Snap) Run(first node.UnitID, n int) []byte {
 	return s.m[off:end]
 }
 
-// ScrubPage re-verifies one committed page's trailing digest
+// ScrubFrame re-verifies one committed n-unit frame's trailing digest
 // unconditionally — no dedup cache consulted or updated
 // (REQ-maint-scrub's caches-notwithstanding clause). Reads only the
 // snapshot's pinned mapping view, so it is safe beside a live write
 // path; digest-exempt pages (overflow followers) are the caller's to
 // skip.
-func (s *Snap) ScrubPage(id node.UnitID) error {
+func (s *Snap) ScrubFrame(first node.UnitID, n int) error {
 	if !s.checksums {
 		return nil
 	}
-	b := s.Unit(id)
+	b := s.Run(first, n)
 	if b == nil {
-		return fmt.Errorf("pager: scrub of unreadable page %d", id)
+		return fmt.Errorf("pager: scrub of unreadable frame %d+%d", first, n)
 	}
-	if xxh3.Hash(b[:s.unitSize-8]) != le.Uint64(b[s.unitSize-8:]) {
-		return fmt.Errorf("%w: page %d", ErrPageDigest, id)
+	if xxh3.Hash(b[:len(b)-8]) != le.Uint64(b[len(b)-8:]) {
+		return fmt.Errorf("%w: frame %d", ErrPageDigest, first)
 	}
 	return nil
 }

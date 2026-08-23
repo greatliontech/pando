@@ -11,11 +11,6 @@ import (
 // ErrTreeNotFound reports an open of a tree the registry does not hold.
 var ErrTreeNotFound = errors.New("pando: tree not found")
 
-// ErrUnsupportedGeometry names a registry record that is valid on the
-// wire but declares a node geometry this engine build cannot serve —
-// the database is not damaged; the build is behind the file.
-var ErrUnsupportedGeometry = errors.New("pando: node geometry not supported by this engine build")
-
 // ErrTreeExists reports a create of a name the registry already holds.
 var ErrTreeExists = errors.New("pando: tree already exists")
 
@@ -100,6 +95,14 @@ type TreeConfig struct {
 	// has one window to re-fit into — so DrainFullest then applies
 	// only while a page is sidecar-free.
 	Drain DrainPolicy
+
+	// NodeSizeExp declares the tree's node size as
+	// UnitSize x 2^NodeSizeExp bytes (REQ-format-node-geometry) — the
+	// per-tree geometry axis. 0 = single-unit nodes, the default.
+	// The node size is capped at 64 KiB (the in-node offset domain),
+	// so the legal exponent range depends on the database's unit:
+	// CreateTree refuses a size beyond the domain.
+	NodeSizeExp uint8
 }
 
 // DrainPolicy selects how a full message buffer empties.
@@ -435,6 +438,9 @@ func (tx *Tx) CreateTree(name string, cfg TreeConfig) (*Tree, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := geometryDomainCheck(tx.db.p.UnitSize(), cfg.NodeSizeExp); err != nil {
+		return nil, fmt.Errorf("pando: %v", err)
+	}
 	rec := tree.RegRecord{
 		SuffixWidth: uint16(cfg.SuffixWidth),
 		GroupTarget: uint8(cfg.GroupTarget),
@@ -442,6 +448,7 @@ func (tx *Tx) CreateTree(name string, cfg TreeConfig) (*Tree, error) {
 		BranchType:  bt,
 		Policy:      pol,
 		SpillDepth:  cfg.SidecarDepth,
+		NodeSizeExp: cfg.NodeSizeExp,
 	}
 	nc, err := tx.db.geometryConfig(rec)
 	if err != nil {

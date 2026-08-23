@@ -1648,12 +1648,14 @@ func (p *Pager) accountedRuns(f func(first node.UnitID, n int)) {
 }
 
 // RPLReach visits the retired-page log's own footprint: every chain
-// segment page, every listed run at or after the consumption cursor,
-// and the batch-local pulled state (accounted pages, not leaks).
-// Write-path callers only.
-func (p *Pager) RPLReach(page func(node.UnitID), listed func(first node.UnitID, count int)) {
+// segment (a whole blockUnits-long run — head-only marking would read
+// a sub-block segment's tail units as leaked, REQ-maint-sweep's
+// RPL-segment clause), every listed run at or after the consumption
+// cursor, and the batch-local pulled state (accounted pages, not
+// leaks). Write-path callers only.
+func (p *Pager) RPLReach(listed func(first node.UnitID, count int)) {
 	for _, seg := range p.rpl {
-		page(seg.id)
+		listed(seg.id, p.blockUnits())
 	}
 	p.walkListed(p.cursorSeg, p.cursorEnt, func(e rplEntry) {
 		listed(e.first, int(e.count))

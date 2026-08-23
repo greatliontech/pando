@@ -1,0 +1,254 @@
+package pando
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"strings"
+	"testing"
+
+	"github.com/greatliontech/pando/internal/node"
+	"github.com/greatliontech/pando/internal/tree"
+)
+
+// TestEngineGeometryEndToEnd serves per-tree node geometry through the
+// whole engine: trees at exponents 0, 1, 2, and 4 (exactly the 64 KiB
+// domain edge) in one database, written with inline and overflow
+// values, surviving close and reopen, with the leak sweep finding
+// nothing to free (whole-frame reach marking — a head-only mark would
+// sweep live tail units), scrub clean with whole-run unit charges, and
+// a compaction step running to completion.
+func TestEngineGeometryEndToEnd(t *testing.T) {
+	db, path := openTemp(t, Options{})
+	exps := []uint8{0, 1, 2, 4}
+	name := func(e uint8) string { return fmt.Sprintf("geo%d", e) }
+	oracle := map[string]map[string]string{}
+	if err := db.Update(func(tx *Tx) error {
+		for _, e := range exps {
+			cfg := TreeConfig{NodeSizeExp: e}
+			if e == 1 {
+				// One buffered arm with a sidecar chain: sidecar
+				// frames are node-run-sized, and the engine walks
+				// (mark, scrub) must expand them like any frame.
+				cfg.Branch = BranchBuffered
+				cfg.SidecarDepth = 2
+			}
+			tr, err := tx.CreateTree(name(e), cfg)
+			if err != nil {
+				return err
+			}
+			m := map[string]string{}
+			for i := 0; i < 300; i++ {
+				k := fmt.Sprintf("k/%06d", i)
+				v := fmt.Sprintf("v/%d/%d", e, i)
+				if i%37 == 0 { // overflow values: extent runs stay unit-granular
+					v = v + string(make([]byte, 9000))
+				}
+				if err := tr.Put([]byte(k), []byte(v)); err != nil {
+					return err
+				}
+				m[k] = v
+			}
+			oracle[name(e)] = m
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	check := func(db *DB) {
+		t.Helper()
+		if err := db.View(func(tx *Tx) error {
+			for _, e := range exps {
+				tr, err := tx.Tree(name(e))
+				if err != nil {
+					return err
+				}
+				for k, want := range oracle[name(e)] {
+					v, ok, err := tr.Get([]byte(k))
+					if err != nil || !ok || string(v) != want {
+						return fmt.Errorf("%s: Get(%q) = %v,%v, wrong or missing", name(e), k, ok, err)
+					}
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check(db)
+
+	// The regression the whole-frame mark exists for: every unit of
+	// every multi-unit frame is reachable, so the sweep frees NOTHING
+	// — head-only marking would sweep live tails (and later reuse
+	// would stomp committed node content).
+	swept, err := db.SweepLeaked()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if swept != 0 {
+		t.Fatalf("sweep freed %d live units under multi-unit frames", swept)
+	}
+	check(db)
+
+	rep, err := db.Scrub()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.Faults) != 0 {
+		t.Fatalf("scrub faults on a clean multi-geometry database: %v", rep.Faults)
+	}
+	if rep.Units == 0 || rep.Runs == 0 {
+		t.Fatalf("scrub walked nothing: units=%d runs=%d", rep.Units, rep.Runs)
+	}
+	// The whole-run charge, exact (REQ-maint-scrub): rep.Units equals
+	// the reachable frame units summed over every tree at its own run
+	// length — a per-node ++ undercounts every multi-unit tree.
+	if want := reachableFrameUnits(t, db); rep.Units != want {
+		t.Fatalf("scrub charged %d units, reachable frames hold %d", rep.Units, want)
+	}
+
+	if _, err := db.CompactStep(256); err != nil {
+		t.Fatal(err)
+	}
+	check(db)
+
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db2, err := Open(path, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db2.Close()
+	check(db2)
+}
+
+// TestEngineGeometryScrubInterior pins engine-tier frame scrubbing: a
+// corrupted byte in the SECOND unit of a two-unit node frame is a
+// scrub fault — per-unit scrubbing would hash a mid-frame trailer that
+// does not exist and miss interior damage entirely.
+func TestEngineGeometryScrubInterior(t *testing.T) {
+	db, path := openTemp(t, Options{})
+	if err := db.Update(func(tx *Tx) error {
+		tr, err := tx.CreateTree("g", TreeConfig{NodeSizeExp: 1})
+		if err != nil {
+			return err
+		}
+		for i := 0; i < 200; i++ {
+			if err := tr.Put([]byte(fmt.Sprintf("k/%06d", i)), []byte("v")); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if rep, err := db.Scrub(); err != nil || len(rep.Faults) != 0 {
+		t.Fatalf("pre-corruption scrub: %v %v", rep.Faults, err)
+	}
+	// Find a leaf frame of tree g and corrupt a byte inside its
+	// second unit, through the file after close.
+	var frame uint64
+	if err := db.View(func(tx *Tx) error {
+		v, ok, err := tx.reg.Get([]byte("g"))
+		if err != nil || !ok {
+			return fmt.Errorf("registry read: %v %v", ok, err)
+		}
+		rec, err := tree.DecodeRegRecord(v)
+		if err != nil {
+			return err
+		}
+		frame = uint64(rec.Root)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The root frame's second unit, mid-content. 4096 is openTemp's
+	// unit (the default; Options carries no override here).
+	if _, err := f.WriteAt([]byte{0xFF}, int64(frame)*4096+4096+512); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db2, err := Open(path, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db2.Close()
+	rep, err := db2.Scrub()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.Faults) == 0 {
+		t.Fatal("scrub missed interior corruption of a multi-unit frame")
+	}
+}
+
+// TestCreateTreeGeometryValidation pins the create-time refusals: an
+// exponent beyond the structural cap, and a node size beyond the
+// 64 KiB domain for this database's unit, both refuse as INPUT
+// validation — never as corruption, which is the reader's posture for
+// a damaged record, not the answer to a caller's bad config.
+func TestCreateTreeGeometryValidation(t *testing.T) {
+	db, _ := openTemp(t, Options{})
+	defer db.Close()
+	// Exponent 51: beyond the cap AND large enough that the domain
+	// check's shift wraps (unit << 51 leaves the positive int range),
+	// so only the cap guard can refuse it — an arm the domain check
+	// could catch (e.g. 7) would test that check twice.
+	err := db.Update(func(tx *Tx) error {
+		_, err := tx.CreateTree("bad", TreeConfig{NodeSizeExp: 51})
+		return err
+	})
+	if err == nil || errors.Is(err, tree.ErrCorrupt) || !strings.Contains(err.Error(), "structural cap") {
+		t.Fatalf("beyond-cap exponent = %v, want the cap guard's validation refusal", err)
+	}
+	err = db.Update(func(tx *Tx) error {
+		_, err := tx.CreateTree("bad", TreeConfig{NodeSizeExp: 5})
+		return err
+	})
+	if err == nil || errors.Is(err, tree.ErrCorrupt) {
+		t.Fatalf("beyond-domain node size = %v, want a validation refusal (not ErrCorrupt)", err)
+	}
+	if err := db.Update(func(tx *Tx) error {
+		_, err := tx.CreateTree("edge", TreeConfig{NodeSizeExp: 4})
+		return err
+	}); err != nil {
+		t.Fatalf("CreateTree refused the exactly-64KiB edge: %v", err)
+	}
+}
+
+// reachableFrameUnits sums, over the registry tree and every named
+// tree, the unit count of every reachable node and sidecar frame at
+// that tree's own run length — the scrub charge's independent oracle.
+func reachableFrameUnits(t *testing.T, db *DB) int {
+	t.Helper()
+	total := 0
+	if err := db.View(func(tx *Tx) error {
+		regLeaf, regBranch := tree.RegistryLayouts()
+		cfg := tree.RegistryConfig(db.p.UnitSize(), db.p.Checksums())
+		var reg tree.Tree
+		reg.ResetReader(cfg, regLeaf, regBranch, tx.regRoot, tx.r)
+		count := func(runUnits int) func(node.UnitID) {
+			return func(node.UnitID) { total += runUnits }
+		}
+		if err := reg.Reach(count(cfg.FrameUnits()), func(node.UnitID, int) {}); err != nil {
+			return err
+		}
+		return db.eachTree(&reg, tx.r, nil, func(name string, tcfg node.Config, tr *tree.Tree) error {
+			return tr.Reach(count(tcfg.FrameUnits()), func(node.UnitID, int) {})
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return total
+}
