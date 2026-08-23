@@ -25,7 +25,19 @@ late, over a seeded fragmented pool), the phases never meet:
 - the same workload at UnitSize 1024 happens to converge (pool
   steady at ~259 runs) and at 4096 the rule is vacuous — the
   starvation is a phase phenomenon, not a monotone function of the
-  unit, so convergence at one shape proves nothing about another.
+  unit, so convergence at one shape proves nothing about another;
+- a LAGGING PIN exposes a second phase case at UnitSize 1024:
+  single-page churn splits every block into a head and a flushed
+  remainder that list one batch apart, and the listed set grows one
+  such quartet per batch (measured: highWater +4/batch over 60
+  batches, reuse fixed at 1/batch) even though nothing is
+  pin-blocked — the flushed remainder's empty interval
+  (REQ-reclaim-alloc-tracking) is doing its job and the growth is
+  pure coalescing phase. The serving-tier consequence test for that
+  doctrine (whole-block recycling of head+remainder under a live
+  lagging pin) is therefore deferred to whatever mechanism closes
+  the phase gap: TestFlushedRemainderListsTrueSeq pins the entry
+  tier today and should gain the serving assertion then.
 
 Today this is pager-tier only (the engine gates units at 4096). It
 becomes reachable in-spec when per-tree node geometry offers nodes

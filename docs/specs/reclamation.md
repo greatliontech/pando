@@ -317,22 +317,39 @@ tail, and the fields name it.
 alloc seq of pages allocated while any LAGGING pin is live — a pin
 whose seq is below the reclaim anchor, the only kind the interval
 rule can unblock — including rebirth through reuse — and write it
-into their retirement entries; pages whose allocation predates the
-tracking window, and allocations a rollback discards before
-publication (retired by their own batch, never referenced by any
-state), record 0 (the conservative unknown). Tracking state
-is in-memory only: after a crash every recovered entry keeps whatever
-`AllocSeq` it persisted, and pages allocated before tracking began
-degrade to the conservative floor rule, never to unsoundness.
+into their retirement entries — per UNIT; an entry carries its
+units' OLDEST recorded seq (REQ-reclaim-log), so one unrecorded unit
+makes the whole entry conservative. The unused remainder of a
+block-rounded acquisition (REQ-format-block-cohort) that the batch
+flushes as a retire records its true seq like any allocation: such a
+remainder never outlives its acquiring batch, so its interval is
+empty and no pin ever blocks its reuse. A unit's retirement entry
+records 0 (the conservative unknown) for it exactly when, at the
+retirement that first lists it, the live tracking window holds no
+record for it: allocation while tracking was off or in a window
+since closed, and allocations a rollback discards before
+publication — retired by their own batch, never referenced by any
+state, their records deleted with the rollback. A BLOCKED entry
+re-listed under REQ-reclaim-consume keeps the `AllocSeq` it was
+listed with — a window closing after the listing never degrades
+it. Tracking state is in-memory only: after a crash every recovered
+entry keeps whatever `AllocSeq` it persisted, and units the live
+window did not record at their retirement degrade to the
+conservative floor rule, never to unsoundness.
 
 > Gating on lagging pins rather than pin existence keeps pure read
 > load (hot Views pin the newest published state, whose seq no
 > consumable entry's interval contains) from paying for a map it can
-> never use; the map's memory is O(live pages born since tracking
-> engaged) — entries leave it only at retirement, so a long window
-> accumulates the working set born inside it. With no lagging pins
-> the interval rule degenerates to the floor rule and needs no alloc
-> data.
+> never use; the map's memory is O(live units the current window
+> recorded) — entries leave it at retirement, a rollback or abort
+> deletes what it discards, and the window's close clears it whole,
+> so a record exists only while a live window has recorded its unit
+> and the unit is unretired. With no lagging pins the interval rule
+> degenerates to the floor rule and needs no alloc data.
+> A same-batch retiree can never be referenced by a pinned state
+> (pins pin published states only), which is why the flushed
+> remainder's empty interval is sound and the rollback-discard's 0
+> is merely conservative, never necessary for safety.
 
 **REQ-reclaim-conservation** (invariant): At every durable state, every
 page ever retired MUST be exactly one of: LISTED in the RPL — named by
@@ -599,6 +616,6 @@ anchored sync.
 | Allocation bitmap | none | high-water allocation plus the RPL covers the allocation state; a durable bitmap was the pre-spike sketch and is fully superseded |
 | Maintenance scheduling | explicit per-operation calls; an optional engine-owned background loop composes them | the engine cannot rank consumer latency budgets; the loop is a thin scheduler over the same operations, and consumer-signal wiring is a composition concern |
 | Pin counters | striped sequentially consistent counters, stripe chosen per acquisition, summed by every floor scan | one pin per read (the DNS shape) makes a single counter a shared cache line at high QPS; striping preserves REQ-reclaim-pin's total order verbatim — every stripe op is in it, and a scan reads every stripe |
-| Pin-aware reuse | interval rule over per-entry `AllocSeq`, blocked entries re-listed FIFO | the exact collapse of reachability under COW; re-listing reuses the full-accounting primitive, so no consumed-set and the cursor stays 12 bytes; the blocked set is bounded by the pinned state's size plus retirements with unknown alloc (recorded 0 — anything born before tracking engaged), not churn x duration |
+| Pin-aware reuse | interval rule over per-entry `AllocSeq`, blocked entries re-listed FIFO | the exact collapse of reachability under COW; re-listing reuses the full-accounting primitive, so no consumed-set and the cursor stays 12 bytes; the blocked set is bounded by the pinned state's size plus retirements with unknown alloc (recorded 0 — any unit the live tracking window did not record), not churn x duration |
 | Alloc-seq provenance | in-memory map, recorded only while a lagging pin lives, 0 = conservative | always-on tracking would cost frontier-sized memory for a benefit that exists only under pins; unknown degrades to the floor rule, never to unsoundness |
 | Release mechanism | frontier lowering over pool-held tail pages at commit points | releasing only pages already pulled from the log reuses the FIFO remainder rule — no chain surgery, and conservation stays a per-commit local argument |

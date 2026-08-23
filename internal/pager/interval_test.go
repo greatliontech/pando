@@ -247,6 +247,59 @@ func TestAllocTrackingToggle(t *testing.T) {
 	}
 }
 
+// TestFlushedRemainderListsTrueSeq pins the flushed-remainder
+// doctrine (REQ-reclaim-alloc-tracking) at the entry tier: the
+// unused remainder of a block-rounded acquisition retires in its
+// acquiring batch and LISTS with its true alloc seq — alloc ==
+// retire, the empty interval no lagging pin can sit inside — never
+// the conservative 0 of the rollback clause. A fresh pager's first
+// commit retires nothing but its own flushed remainder, so every
+// same-batch entry it lists is held to the true seq. The
+// serving-tier consequence (whole-block recycling under a live pin)
+// is not asserted: sub-block fragments serve only once their
+// block-mates coalesce, so serving is capped by coalescing phase,
+// not by the interval rule this test pins.
+func TestFlushedRemainderListsTrueSeq(t *testing.T) {
+	p, err := Open("", Options{UnitSize: 1024, MaxSize: 1 << 24, vfs: newMemVFS()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.trackAllocs = true // allocSeqs is live from Open; tracking only gates the writes
+	id, buf := p.AllocPage()
+	buf[0] = 0x01
+	remLo, remHi := id+1, id+4
+	if p.bumpFirst != remLo || p.bumpLeft != 3 {
+		t.Fatalf("acquisition remainder [%d,+%d), want [%d,+3)", p.bumpFirst, p.bumpLeft, remLo)
+	}
+	if err := p.Commit(id); err != nil {
+		t.Fatal(err)
+	}
+	// The doctrine's premise: no open remainder survives its
+	// acquiring batch — the commit flushed it (and compose's own
+	// segment allocations are whole blocks, opening no new one).
+	if p.bumpLeft != 0 {
+		t.Fatalf("an open remainder of %d units outlived its acquiring batch", p.bumpLeft)
+	}
+	covered := 0
+	for _, seg := range p.rpl {
+		for _, e := range seg.entries {
+			if e.seq != 1 {
+				continue
+			}
+			lo, hi := e.first, e.first+node.PageID(e.count)
+			if lo < remHi && remLo < hi {
+				covered++
+			}
+			if e.alloc != 1 {
+				t.Fatalf("same-batch retiree [%d,%d) listed with alloc %d, want the true seq 1 (the empty interval)", lo, hi, e.alloc)
+			}
+		}
+	}
+	if covered == 0 {
+		t.Fatal("the flushed remainder is not listed")
+	}
+}
+
 // TestCoalesceMergesOldestAlloc pins the merge rule for retired runs:
 // adjacent pages born in DIFFERENT batches coalesce into one entry
 // carrying the OLDEST member's alloc seq. Taking the newest instead

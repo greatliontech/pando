@@ -56,12 +56,12 @@ be pulled in; a bare number names a chunk of the active plan
   accumulate linearly, the file grows with conservation intact
   (measured at UnitSize 2048). Input to the node-geometry design.
   *Lands: 8.*
-- **[flushed-tail-allocseq-reading](flushed-tail-allocseq-reading.md)**
-  — REQ-reclaim-alloc-tracking's rollback parenthetical supports two
-  readings for a batch's flushed block tail (true same-batch seq —
-  the implemented, precise shape — vs the conservative 0); both
-  sound, the choice decides interval-reusability under lagging pins.
-  *Lands: user decision.*
+- **[allocseq-doctrine-home](allocseq-doctrine-home.md)** — the
+  empty-interval rule and "0 = conservative unknown" are each stated
+  in several spec places plus a code comment; collapse each to one
+  canonical term the rest cite. *Lands: when a change set next
+  amends REQ-reclaim-alloc-tracking or REQ-reclaim-log (checkable at
+  triage).*
 - **[reused-units-single-counter](reused-units-single-counter.md)** —
   `reusedUnits` is incremented on two disjoint paths (shard
   `allocSpan`, serial `register`) with the which-path rule only in
