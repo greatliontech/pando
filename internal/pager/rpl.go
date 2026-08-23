@@ -38,11 +38,10 @@ const (
 // oldest across its pages when they differ): the live interval
 // [alloc, seq) is exactly the set of states referencing the run's
 // pages, so reuse is gated on the interval avoiding every live pin
-// (REQ-reclaim-interval). alloc 0 means unknown — the interval then
-// covers everything at or below seq, the conservative floor rule.
-// alloc == seq encodes the EMPTY interval: free pages re-listed by a
-// consuming commit were already established safe, so they re-enter
-// immediately eligible.
+// (REQ-reclaim-interval). alloc 0 is the spec's conservative
+// unknown; alloc == seq its established-safe empty interval — free
+// pages re-listed by a consuming commit re-enter immediately
+// eligible.
 //
 // count bit 31 is the CONSUMED-marker discriminator
 // (REQ-reclaim-targeted): set, the entry is a marker recording a
@@ -287,8 +286,8 @@ func (p *Pager) resetCursor() {
 
 // pinBlocked reports whether the entry's live interval [alloc, seq)
 // contains a pinned seq — the pin still references the run's pages
-// (REQ-reclaim-interval). alloc >= seq is the empty interval (a
-// free-page re-listing), never blocked.
+// (REQ-reclaim-interval). alloc >= seq is the established-safe
+// empty interval (a free-page re-listing), never blocked.
 func pinBlocked(e rplEntry, pins []uint64) bool {
 	if e.alloc >= e.seq {
 		return false
@@ -1127,8 +1126,7 @@ func (p *Pager) composeRPL(seq uint64) rplUpdate {
 		peeled = append(peeled, id)
 	}
 	// Unallocated pool remainder: re-listed under this seq as FREE
-	// pages — alloc == seq, the empty interval, since their reuse
-	// safety was established when they were consumed.
+	// pages — the established-safe empty interval.
 	var freeIDs []node.PageID
 	for _, r := range p.poolRuns() {
 		for i := 0; i < r.n; i++ {
@@ -1321,8 +1319,8 @@ func coalesce(ids []node.PageID, seq uint64, allocOf func(node.PageID) uint64) [
 }
 
 // coalesceFree lists already-free ids re-listed by the consuming
-// commit under alloc == seq — the empty interval: their reuse safety
-// was already established (REQ-reclaim-consume).
+// commit under alloc == seq — the established-safe empty interval
+// (REQ-reclaim-consume).
 func coalesceFree(ids []node.PageID, seq uint64) []rplEntry {
 	return coalesce(ids, seq, func(node.PageID) uint64 { return seq })
 }

@@ -84,7 +84,7 @@ bindings {
 
 bindings {
   requirement_id: "REQ-reclaim-interval"
-  content_hash: "521d60b891d04beaea33d9851fc84636bf890ac10cd97447060a13cea349896d"
+  content_hash: "f6c44243435e1b9e8b4ef38e11ab76b88314a79eb1958e009e8acf14db6424fa"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/pager.TestPinAwareReuse"
   role: BINDING_ROLE_TESTS
@@ -93,7 +93,7 @@ bindings {
 
 bindings {
   requirement_id: "REQ-reclaim-interval"
-  content_hash: "521d60b891d04beaea33d9851fc84636bf890ac10cd97447060a13cea349896d"
+  content_hash: "f6c44243435e1b9e8b4ef38e11ab76b88314a79eb1958e009e8acf14db6424fa"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/pager.TestPinnedReadsSurviveChurnReuse"
   role: BINDING_ROLE_TESTS
@@ -102,7 +102,7 @@ bindings {
 
 bindings {
   requirement_id: "REQ-reclaim-interval"
-  content_hash: "521d60b891d04beaea33d9851fc84636bf890ac10cd97447060a13cea349896d"
+  content_hash: "f6c44243435e1b9e8b4ef38e11ab76b88314a79eb1958e009e8acf14db6424fa"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/pager.pinBlocked"
   role: BINDING_ROLE_IMPLEMENTS
@@ -111,7 +111,7 @@ bindings {
 
 bindings {
   requirement_id: "REQ-reclaim-alloc-tracking"
-  content_hash: "750d6bb77f57e2941cf41f523dae22ec6f3b322c22a6841ba96a89de17400a84"
+  content_hash: "2bd0f8b095360e76b046fc7fa331dc449997b117956b92f7dbf173bc98944ae1"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/pager.TestAllocTrackingToggle"
   role: BINDING_ROLE_TESTS
@@ -120,7 +120,7 @@ bindings {
 
 bindings {
   requirement_id: "REQ-reclaim-alloc-tracking"
-  content_hash: "750d6bb77f57e2941cf41f523dae22ec6f3b322c22a6841ba96a89de17400a84"
+  content_hash: "2bd0f8b095360e76b046fc7fa331dc449997b117956b92f7dbf173bc98944ae1"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/pager.Pager.evalAllocTracking"
   role: BINDING_ROLE_IMPLEMENTS
@@ -219,7 +219,7 @@ bindings {
 
 bindings {
   requirement_id: "REQ-reclaim-alloc-tracking"
-  content_hash: "750d6bb77f57e2941cf41f523dae22ec6f3b322c22a6841ba96a89de17400a84"
+  content_hash: "2bd0f8b095360e76b046fc7fa331dc449997b117956b92f7dbf173bc98944ae1"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/pager.TestShardRollbackRetireesRecordZero"
   role: BINDING_ROLE_TESTS
@@ -228,7 +228,7 @@ bindings {
 
 bindings {
   requirement_id: "REQ-reclaim-alloc-tracking"
-  content_hash: "750d6bb77f57e2941cf41f523dae22ec6f3b322c22a6841ba96a89de17400a84"
+  content_hash: "2bd0f8b095360e76b046fc7fa331dc449997b117956b92f7dbf173bc98944ae1"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/pager.TestUnitAllocTrackingWholeAcquisition"
   role: BINDING_ROLE_TESTS
@@ -237,7 +237,7 @@ bindings {
 
 bindings {
   requirement_id: "REQ-reclaim-alloc-tracking"
-  content_hash: "750d6bb77f57e2941cf41f523dae22ec6f3b322c22a6841ba96a89de17400a84"
+  content_hash: "2bd0f8b095360e76b046fc7fa331dc449997b117956b92f7dbf173bc98944ae1"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/pager.TestRollbackDeletesAllocRecords"
   role: BINDING_ROLE_TESTS
@@ -246,7 +246,7 @@ bindings {
 
 bindings {
   requirement_id: "REQ-reclaim-alloc-tracking"
-  content_hash: "750d6bb77f57e2941cf41f523dae22ec6f3b322c22a6841ba96a89de17400a84"
+  content_hash: "2bd0f8b095360e76b046fc7fa331dc449997b117956b92f7dbf173bc98944ae1"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/pager.TestPinAwareReuse"
   role: BINDING_ROLE_TESTS
@@ -255,7 +255,7 @@ bindings {
 
 bindings {
   requirement_id: "REQ-reclaim-alloc-tracking"
-  content_hash: "750d6bb77f57e2941cf41f523dae22ec6f3b322c22a6841ba96a89de17400a84"
+  content_hash: "2bd0f8b095360e76b046fc7fa331dc449997b117956b92f7dbf173bc98944ae1"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/pager.TestCoalesceMergesOldestAlloc"
   role: BINDING_ROLE_TESTS
@@ -264,7 +264,7 @@ bindings {
 
 bindings {
   requirement_id: "REQ-reclaim-alloc-tracking"
-  content_hash: "750d6bb77f57e2941cf41f523dae22ec6f3b322c22a6841ba96a89de17400a84"
+  content_hash: "2bd0f8b095360e76b046fc7fa331dc449997b117956b92f7dbf173bc98944ae1"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/pager.TestBlockedRelistPreservesAlloc"
   role: BINDING_ROLE_TESTS
@@ -273,7 +273,7 @@ bindings {
 
 bindings {
   requirement_id: "REQ-reclaim-alloc-tracking"
-  content_hash: "750d6bb77f57e2941cf41f523dae22ec6f3b322c22a6841ba96a89de17400a84"
+  content_hash: "2bd0f8b095360e76b046fc7fa331dc449997b117956b92f7dbf173bc98944ae1"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/pager.Pager.recordAlloc"
   role: BINDING_ROLE_IMPLEMENTS
@@ -282,7 +282,7 @@ bindings {
 
 bindings {
   requirement_id: "REQ-reclaim-alloc-tracking"
-  content_hash: "750d6bb77f57e2941cf41f523dae22ec6f3b322c22a6841ba96a89de17400a84"
+  content_hash: "2bd0f8b095360e76b046fc7fa331dc449997b117956b92f7dbf173bc98944ae1"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/pager.TestFlushedRemainderListsTrueSeq"
   role: BINDING_ROLE_TESTS

@@ -1,0 +1,16 @@
+# Close-out mutation campaigns deferred
+
+The pager unit re-denomination closed with its full-tree close-out
+mutation campaign deferred by user decision (2026-08-23: campaigns
+deferred in favor of forward work with full measurement rigor). The
+targeted-run remediation that preceded the deferral left the node
+branch families, the file package, and Tree.Load at zero open with
+reviewed dispositions; DB.runBatch holds 42 deliberately-open
+survivors (the parallel, fold-failure — reachable via the root
+fault seam — and checkpoint/completion arms) and the maintenance
+loop (~366) plus the pager package's never-measured symbols await
+the campaign. When campaigns resume: carry
+`--vouch github.com/zeebo/xxh3:key`, and use the run to confirm
+upstream killer-drift serving on this repo.
+
+Lands: user decision (campaign resumption)

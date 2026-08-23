@@ -1,0 +1,41 @@
+# Consolidation collapses queued from the mutation-triage reviews
+
+Structural collapse opportunities surfaced and reviewed during the
+survivor-remediation change sets; each sketch below is
+self-contained. Every item is a production change set of its own
+(loop, perf pair, profile slot per the method).
+
+- **One `binarySearch(n, cmp) (int, bool)`** replacing the twin
+  `findIdx` bodies in the plain and segregated branch layouts (and a
+  third sibling in the node package's phase walk); also delete the
+  vestigial named-return `idx` stores both twins carry — the collapse
+  makes the dead-store attestation class unrepresentable instead of
+  attested.
+- **The buffered-branch reset body** (window check, run reset,
+  guarded fence reset) appears verbatim in `initBuffer`,
+  `ResetBuffer`, `DrainBuffer`, and as a variant in `DrainSpilled`;
+  collapse onto `initBuffer`.
+- **A guarded-splice helper** for the buffered branch's
+  `InsertSep`/`DeleteSep` (type+sidecar guard, empty-buffer check,
+  body, re-init — the identical four-step shape twice).
+- **`Tree.writable()`**: the read-only + scope guard prologue is
+  copy-pasted six times across the root Tx surface (`CreateTree`,
+  `DropTree`, `Put`, `Load`, `DeleteRange`, `Delete`) — one guard,
+  one mutation site, one spec row.
+- **`DecodeAll` looping over `SepAt`** in both branch layouts
+  (duplicated span/ovf/prefix assembly).
+- **`DecodeMeta`'s provably-dead `!isMeta` operand**: have
+  `ClassifyMeta` return an ok checked once (the operand guarantees a
+  permanent equivalent mutant as written).
+- **Three mechanisms expressing "no map-write window"** (the
+  `forceSlab` test global, capability absence, the build gate) —
+  unify or document the layering.
+- **`reusedUnits` dual counters** — already filed separately
+  (reused-units-single-counter.md); listed here for the collapse
+  pass's completeness.
+- **Test-side**: the exact-fit key search duplicated twice in the
+  branch guard tests; three near-identical config helpers; the old
+  foreign-splice test largely subsumed by the cross-layout sweep.
+
+Lands: user decision (a scheduled consolidation pass; items are
+independent and can land one at a time)

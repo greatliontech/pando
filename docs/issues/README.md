@@ -64,12 +64,17 @@ be pulled in; a bare number names a chunk of the active plan
   lock content, no attestation amendment, absent mutant text, a
   case-guard bucketing oddity, verifiability-clause guidance, and
   three timeout/scoping ergonomics. *Lands: user decision.*
-- **[allocseq-doctrine-home](allocseq-doctrine-home.md)** — the
-  empty-interval rule and "0 = conservative unknown" are each stated
-  in several spec places plus a code comment; collapse each to one
-  canonical term the rest cite. *Lands: when a change set next
-  amends REQ-reclaim-alloc-tracking or REQ-reclaim-log (checkable at
-  triage).*
+- **[consolidation-collapses](consolidation-collapses.md)** — the
+  structural collapse opportunities the mutation-triage reviews
+  surfaced (binarySearch twins, reset-body dedup, splice helper,
+  Tree.writable(), DecodeAll-over-SepAt, ClassifyMeta-ok, no-window
+  layering, test-side dedups), each an independent change set.
+  *Lands: user decision.*
+- **[deferred-close-out-campaigns](deferred-close-out-campaigns.md)**
+  — the unit re-denomination closed with its full-tree campaign
+  deferred by user decision; runBatch's 42 deliberately-open
+  survivors, the maintenance loop, and the pager package await
+  resumption (with the xxh3 vouch). *Lands: user decision.*
 - **[reused-units-single-counter](reused-units-single-counter.md)** —
   `reusedUnits` is incremented on two disjoint paths (shard
   `allocSpan`, serial `register`) with the which-path rule only in

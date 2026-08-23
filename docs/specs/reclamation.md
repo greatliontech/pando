@@ -26,8 +26,20 @@ the completion of its acquisition until its release.
 **reclaim floor** (term): `min(anchor, min over live snapshots' seqs)`;
 the empty-snapshot minimum is `+∞`, so with no live snapshots the floor
 is the anchor. The floor is the interval rule's degenerate form (an
-entry with `AllocSeq` 0 is reusable iff `RetireSeq ≤` floor) and the
-fast path when nothing is pinned.
+entry carrying the conservative unknown — defined below — is
+reusable iff `RetireSeq ≤` floor) and the fast path when nothing is
+pinned.
+
+**conservative unknown** (term): `AllocSeq` 0 — the run is treated as
+allocated before every seq, the widest interval REQ-reclaim-interval
+can hold against a pin; degradation to it is always sound, never
+precise. REQ-reclaim-alloc-tracking pins when a retirement records
+it.
+
+**established-safe empty interval** (term): `AllocSeq == RetireSeq` —
+a run of same-batch retirees that no published state ever
+referenced, so no pin can sit inside its interval and it is
+reuse-eligible under any pin.
 
 **live interval** (term): a retired page's `[alloc seq, retire seq)` —
 the exact set of seqs whose states reference it under copy-on-write.
@@ -51,9 +63,10 @@ are counted as leaked, and the database stays open.
 **REQ-reclaim-interval** (invariant): A retired page MUST NOT be
 reallocated — its slot bytes rewritten — while its live interval
 `[alloc seq, retire seq)` contains the anchor or any live snapshot's
-seq. A page whose alloc seq is unknown carries alloc seq 0: the
-interval then contains every seq at or below its retire seq, which is
-exactly the conservative floor rule (`retire seq ≤ reclaim floor`).
+seq. A page whose alloc seq is unknown carries the conservative
+unknown: the interval then contains every seq at or below its retire
+seq, which is exactly the conservative floor rule
+(`retire seq ≤ reclaim floor`).
 
 > This is the exact operational collapse of REQ-core-reclaim-safety
 > (overview): under copy-on-write, a state at seq `s` references a
@@ -129,18 +142,17 @@ segment page (type `0x08`, little-endian):
 Entry: `RetireSeq` u64 at 0, `First` u64 at 8, `Count` u32 at 16,
 `AllocSeq` u64 at 20 — one
 run of `Count` consecutive pages retired at `RetireSeq`, every page of
-the run allocated at `AllocSeq` (0 = unknown: the run is treated as
-allocated before every seq — REQ-reclaim-interval's conservative
-case; a run whose pages were born at different seqs records the
-OLDEST, which only widens the interval). `Count` bit 31 is the
+the run allocated at `AllocSeq` (0 = the conservative unknown; a run
+whose pages were born at different seqs records the OLDEST, which
+only widens the interval). `Count` bit 31 is the
 CONSUMED-marker discriminator (REQ-reclaim-targeted): set, the entry
 is a marker — its low 31 bits carry the target's count and its
 `AllocSeq` field carries the target's retire seq; clear in every
 ordinary entry. A count of 0 — the masked count, for markers — is
 malformed, as is a marker whose target retire seq is not strictly
 below its own `RetireSeq` (a real take's target is durably listed
-by an earlier commit; `AllocSeq == RetireSeq` stays meaningful for
-ordinary entries as the established-safe empty interval). Entries
+by an earlier commit; for ordinary entries `AllocSeq == RetireSeq`
+stays meaningful as the established-safe empty interval). Entries
 are non-decreasing in
 `RetireSeq` along the chain from head to tail — markers carry the
 consuming commit's seq, so they order like any entry. Segments carry the
@@ -324,7 +336,7 @@ block-rounded acquisition (REQ-format-block-cohort) that the batch
 flushes as a retire records its true seq like any allocation: such a
 remainder never outlives its acquiring batch, so its interval is
 empty and no pin ever blocks its reuse. A unit's retirement entry
-records 0 (the conservative unknown) for it exactly when, at the
+records the conservative unknown for it exactly when, at the
 retirement that first lists it, the live tracking window holds no
 record for it: allocation while tracking was off or in a window
 since closed, and allocations a rollback discards before
@@ -616,6 +628,6 @@ anchored sync.
 | Allocation bitmap | none | high-water allocation plus the RPL covers the allocation state; a durable bitmap was the pre-spike sketch and is fully superseded |
 | Maintenance scheduling | explicit per-operation calls; an optional engine-owned background loop composes them | the engine cannot rank consumer latency budgets; the loop is a thin scheduler over the same operations, and consumer-signal wiring is a composition concern |
 | Pin counters | striped sequentially consistent counters, stripe chosen per acquisition, summed by every floor scan | one pin per read (the DNS shape) makes a single counter a shared cache line at high QPS; striping preserves REQ-reclaim-pin's total order verbatim — every stripe op is in it, and a scan reads every stripe |
-| Pin-aware reuse | interval rule over per-entry `AllocSeq`, blocked entries re-listed FIFO | the exact collapse of reachability under COW; re-listing reuses the full-accounting primitive, so no consumed-set and the cursor stays 12 bytes; the blocked set is bounded by the pinned state's size plus retirements with unknown alloc (recorded 0 — any unit the live tracking window did not record), not churn x duration |
-| Alloc-seq provenance | in-memory map, recorded only while a lagging pin lives, 0 = conservative | always-on tracking would cost frontier-sized memory for a benefit that exists only under pins; unknown degrades to the floor rule, never to unsoundness |
+| Pin-aware reuse | interval rule over per-entry `AllocSeq`, blocked entries re-listed FIFO | the exact collapse of reachability under COW; re-listing reuses the full-accounting primitive, so no consumed-set and the cursor stays 12 bytes; the blocked set is bounded by the pinned state's size plus retirements carrying the conservative unknown, not churn x duration |
+| Alloc-seq provenance | in-memory map, recorded only while a lagging pin lives; absence lists the conservative unknown | always-on tracking would cost frontier-sized memory for a benefit that exists only under pins; the conservative unknown degrades to the floor rule, never to unsoundness |
 | Release mechanism | frontier lowering over pool-held tail pages at commit points | releasing only pages already pulled from the log reuses the FIFO remainder rule — no chain surgery, and conservation stays a per-commit local argument |

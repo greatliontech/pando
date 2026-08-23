@@ -48,7 +48,7 @@ when the user schedules a direction from the ledger.
       split, seam-spec axis row — design-stage gaps per
       requirement; breaking wire change, clean break); the
       implementation decomposition appended as chunks 7-9.
-- [ ] 7. Triage gate; pager unit re-denomination: ids, RPL, pool,
+- [x] 7. Triage gate; pager unit re-denomination: ids, RPL, pool,
       defrag, frontier, meta head in units; the block-cohort write
       rule and the shared alignment predicate (blocks + map-write
       windows); the reclamation invariants re-verified at the finer
