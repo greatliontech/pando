@@ -36,6 +36,13 @@ self-contained. Every item is a production change set of its own
 - **Test-side**: the exact-fit key search duplicated twice in the
   branch guard tests; three near-identical config helpers; the old
   foreign-splice test largely subsumed by the cross-layout sweep.
+- **Write-attribution five-names**: `unitKind`/`kindOfType`/
+  `countUnits`/`UnitCounters`/`UnitKinds` express one concept
+  (per-kind write attribution) across `internal/tree/tree.go`, with
+  the atomic/plain mirror pair's five columns hand-duplicated in
+  three places (the struct pair, `Snapshot`, `countUnits`'s switch) —
+  a column mutation in `Snapshot` is caught only by an exact-total
+  oracle.
 
 Lands: user decision (a scheduled consolidation pass; items are
 independent and can land one at a time)
