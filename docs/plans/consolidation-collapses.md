@@ -11,7 +11,7 @@ perf pair + profile slot for production-path chunks.
 - [x] 2. Buffered-branch reset body collapsed onto `initBuffer`
       (`ResetBuffer`, `DrainBuffer`, `DrainSpilled` variant).
 - [x] 3. Guarded-splice helper for buffered-branch `InsertSep`/`DeleteSep`.
-- [ ] 4. `DecodeAll` looping over `SepAt` in both branch layouts.
+- [x] 4. `DecodeAll` looping over `SepAt` in both branch layouts.
 - [ ] 5. `ClassifyMeta` returns ok checked once; `DecodeMeta`'s dead
       `!isMeta` operand removed.
 - [ ] 6. `Tree.writable()`: one read-only + scope guard for the six

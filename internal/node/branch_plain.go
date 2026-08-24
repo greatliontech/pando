@@ -186,6 +186,13 @@ func (l BranchPlain) SetChild(c *Config, page []byte, idx int, child UnitID) {
 // (the plain layout stores full separator bytes); the reference points
 // at per-call storage — both valid only until the next call. kb is
 // unused here; the segregated layout assembles keys into it.
+//
+// Deliberately duplicates SepAt's decode body: a shared per-separator
+// core is over the inline budget, and the extracted-call form measured
+// DecodeAll at 3-4x (one non-inlined call per separator on the
+// splice-rebuild and cursor ensureKids paths) with SepAt gaining an
+// unconditional heap alloc. TestSepAtMatchesDecodeAll pins the two
+// bodies against drift.
 func (l BranchPlain) DecodeAll(c *Config, page []byte, kb *[]byte, sink func(s Sep)) {
 	n := pageCount(page)
 	var ke KeyExtentRef

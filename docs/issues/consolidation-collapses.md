@@ -83,6 +83,12 @@ scheduling call — not slotted into the plan's chunks):
 - Chunk 12 note: `TestBufferedAPIsForeignPageSweep` is the sole
   killer of the buffered splice's type clause — the foreign-splice
   test subsumption must preserve that binding.
+- **Plain branch as a `p == 0` segregated page**: the two branch
+  decode bodies differ only by the prefix-assembly arm; modeling the
+  plain layout as segregated-with-empty-prefix would unify them
+  without the extracted-call cost that retired the DecodeAll/SepAt
+  collapse. (The buffered layout inherits segregated's decode by
+  embedding — no third copy exists.)
 
 Lands: the active consolidation-collapses plan (items are
 independent and land one chunk at a time)

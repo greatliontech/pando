@@ -175,6 +175,45 @@ func BenchmarkBranchDescend(b *testing.B) {
 	}
 }
 
+// BenchmarkBranchDecode prices the branch decode walks through the
+// interface, as the tree calls them — DecodeAll (splice rebuilds via
+// MergedSeps, the cursor's ensureKids) and per-index SepAt (the merge
+// cursor's childPtrAt/fullSepLow). This is the handle that keeps the
+// deliberately duplicated decode bodies honest: extracting them into
+// a shared non-inlinable core once measured DecodeAll at 3-4x with an
+// unconditional SepAt alloc, invisible to every other benchmark.
+// Cap: sepCorpora's minimized separators never overflow, so the at/
+// arm prices only the non-overflow decode (TestSepAtMatchesDecodeAll
+// owns the ovf corpus).
+func BenchmarkBranchDecode(b *testing.B) {
+	for _, c := range sepCorpora() {
+		for _, l := range branchLayouts() {
+			cfg := benchConfig(0)
+			page := make([]byte, cfg.PageSize)
+			n := l.Build(cfg, page, c.Seps, 1)
+			if n < 8 {
+				b.Fatalf("only %d separators fit", n)
+			}
+			var kb []byte
+			b.Run("all/"+c.Name+"/"+branchName(l), func(b *testing.B) {
+				b.ReportAllocs()
+				for b.Loop() {
+					l.DecodeAll(cfg, page, &kb, func(s Sep) {
+						Sink += uint64(s.Ptr) + uint64(len(s.Key))
+					})
+				}
+			})
+			b.Run("at/"+c.Name+"/"+branchName(l), func(b *testing.B) {
+				b.ReportAllocs()
+				for i := 0; b.Loop(); i++ {
+					s := l.SepAt(cfg, page, i%n, &kb)
+					Sink += uint64(s.Ptr) + uint64(len(s.Key))
+				}
+			})
+		}
+	}
+}
+
 // BenchmarkBufferAppendDrain: the buffered-branch message lifecycle —
 // append until full, drain, repeat.
 func BenchmarkBufferAppendDrain(b *testing.B) {

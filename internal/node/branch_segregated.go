@@ -233,6 +233,11 @@ func segbSetChild(c *Config, page []byte, want byte, idx int, child UnitID) {
 // (page prefix plus heap suffix), valid only until the next call, as is
 // the per-call reference storage; overflow separators surface their
 // resident bytes — absolute key bytes from 0 to T.
+//
+// Deliberately duplicates SepAt's decode body — same rationale as the
+// plain layout's DecodeAll: the shared-core form measured 3-4x on this
+// walk and put an unconditional alloc into SepAt.
+// TestSepAtMatchesDecodeAll pins the two bodies against drift.
 func (l BranchSegregated) DecodeAll(c *Config, page []byte, kb *[]byte, sink func(s Sep)) {
 	ce := c.contentEnd()
 	n := pageCount(page)
