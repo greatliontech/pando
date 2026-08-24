@@ -53,12 +53,10 @@ remains.)
   lock content, no attestation amendment, absent mutant text, a
   case-guard bucketing oddity, verifiability-clause guidance, and
   three timeout/scoping ergonomics. *Lands: user decision.*
-- **[consolidation-collapses](consolidation-collapses.md)** — the
-  structural collapse opportunities the mutation-triage reviews
-  surfaced (binarySearch twins, reset-body dedup, splice helper,
-  Tree.writable(), DecodeAll-over-SepAt, ClassifyMeta-ok, no-window
-  layering, test-side dedups), each an independent change set.
-  *Lands: the active consolidation-collapses plan.*
+- **[consolidation-candidates](consolidation-candidates.md)** — the
+  collapse opportunities the consolidation pass's reviews surfaced
+  and did not land, plus the pass's relayed spec-tier candidates;
+  each independent. *Lands: user decision.*
 - **[deferred-close-out-campaigns](deferred-close-out-campaigns.md)**
   — the unit re-denomination closed with its full-tree campaign
   deferred by user decision; runBatch's 42 deliberately-open

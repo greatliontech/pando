@@ -35,8 +35,8 @@ churns its full population each commit).
 
 If a consumer adopts sub-4K units: the walk costs are the
 optimization surface (an incremental listed-units account for the
-publish stat; the walkFromCursor collapse in
-consolidation-collapses.md). The capacity-parity re-judgment RAN
+publish stat; the forward chain walks already share one iterator —
+walkChain in internal/pager/rpl.go). The capacity-parity re-judgment RAN
 (d12/d16 at 2K): the byte clause passes there (-34.6%/-41.2%) but
 the scan tax fails (comparebench/results/GEOMETRY.md — the
 retirement's record). The reclaim series (-reclaim-series on the

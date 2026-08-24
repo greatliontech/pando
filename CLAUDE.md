@@ -47,7 +47,11 @@ retired by its own criterion: the byte and scan-tax clauses have an
 empty conjunction at production shape,
 comparebench/results/GEOMETRY.md). The strategy-seam spec stands
 (docs/specs/storage-strategies.md); further research directions are
-scheduled from the issues ledger by user decision.
+scheduled from the issues ledger by user decision. The consolidation
+pass is CLOSED (twelve chunks: nine collapses landed, two retired by
+measurement with the duplication documented as deliberate, the
+no-window layering documented; surviving candidates live in
+docs/issues/consolidation-candidates.md).
 
 ## Repo map
 
