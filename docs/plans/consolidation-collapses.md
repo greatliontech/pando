@@ -23,7 +23,7 @@ perf pair + profile slot for production-path chunks.
 - [x] 9. Pool serving dedup (folds docs/issues/pool-find-collapse.md):
       the frontier clamp collapsed onto inline `clipHi` at all three
       sites; the shared servable-fit scan retired by measurement.
-- [ ] 10. `reusedUnits` counted at one point where the reuse verdict is
+- [x] 10. `reusedUnits` counted at one point where the reuse verdict is
       known (folds docs/issues/reused-units-single-counter.md).
 - [ ] 11. The three "no map-write window" mechanisms: unify or document
       the layering.

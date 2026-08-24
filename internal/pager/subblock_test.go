@@ -304,3 +304,43 @@ func TestScanCandsRespectCursor(t *testing.T) {
 		}
 	}
 }
+
+// TestSubBlockReuseCountsServedUnits pins the reuse counter's
+// DENOMINATION at a sub-block unit: the counter advances by units
+// SERVED to callers, never by the whole block the acquisition pulled
+// — the flushed bump tail contributes nothing. Counting at the
+// acquisition site instead (whole blocks) would read 4 here.
+func TestSubBlockReuseCountsServedUnits(t *testing.T) {
+	p, err := Open("", Options{UnitSize: 1024, MaxSize: 1 << 24, VFS: newMemVFS()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	// List one whole block (4 units at unit 1024): allocate a block,
+	// retire it one commit later.
+	id, buf := p.AllocRun(4)
+	buf[0] = 0x09
+	keep, kb := p.AllocRun(4)
+	kb[0] = 0x09
+	if err := p.Commit(keep); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 4; i++ {
+		p.Retire(id + node.UnitID(i))
+	}
+	keep2, kb2 := p.AllocRun(4)
+	kb2[0] = 0x09
+	if err := p.Commit(keep2); err != nil {
+		t.Fatal(err)
+	}
+	before := p.ReusedUnits()
+	got, gb := p.AllocRun(1) // pulls the whole listed block, serves 1
+	gb[0] = 0x09
+	if got != id {
+		t.Fatalf("run served at %d, want the retired block %d", got, id)
+	}
+	if r := p.ReusedUnits(); r != before+1 {
+		t.Fatalf("sub-block reuse counted %d units, want exactly the 1 served (acquisition-denominated counting reads 4)", r-before)
+	}
+	p.Abort()
+}

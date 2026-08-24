@@ -76,11 +76,7 @@ func (p *Pager) NewShard() *Shard {
 func (p *Pager) allocSpan(n int) (node.UnitID, bool) {
 	p.allocMu.Lock()
 	defer p.allocMu.Unlock()
-	id, reused := p.allocUnits(n)
-	if reused {
-		p.reusedUnits += uint64(n)
-	}
-	return id, reused
+	return p.allocUnits(n)
 }
 
 // Unit resolves shard-first, then the committed mapping. Another

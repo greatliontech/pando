@@ -101,6 +101,17 @@ scheduling call — not slotted into the plan's chunks):
   pinned behaviorally by the serving-invariant tests. `maintWindow`
   remains a fourth pool walk WITHOUT the clamp (belt gap, foreclosed
   by doRelease's run split) — a `clipHi` call there would close it.
+- **The reclaim work counters' verdict-site discipline**: `place`'s
+  `mPoolServes`/`mFrontierAllocs` and `pullFree`'s counters are
+  written from both the committer and shard workers under `allocMu`
+  (ownership comment now says so) — candidate: adopt the same
+  verdict-site single-counting shape `reusedUnits` landed.
+- **Shard allocations drop the reuse verdict**: `Shard.AllocRun` and
+  `AllocFrames` discard it, so shard-allocated reused pages never
+  enter `sinceReused` — correct today (shard `Writable` rides its
+  own eligibility), but two divergent eligibility rules for one
+  concept; collapse or state at the drop site why the verdict is
+  unneeded.
 - **`kindOfType`'s default arm duplicates the branch arms**: the
   explicit `PageBranch*` cases and `default: return kindBranch` are
   the same verdict, and no fixture builds an unlisted type — a

@@ -101,6 +101,7 @@ func (p *Pager) AllocWindowFrames(frames, frameUnits int) (node.UnitID, []byte, 
 			p.poolReturn(id, n)
 			return 0, nil, false
 		}
+		p.reusedUnits += uint64(n) // the window path's own reuse verdict
 		p.register(id, n, frameUnits, true, buf)
 		return id, buf, true
 	}

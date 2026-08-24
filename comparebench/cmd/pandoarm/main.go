@@ -723,7 +723,7 @@ func main() {
 		Logical: logicalBytes, Physical: phys, FileSize: fileSize,
 		Elapsed: elapsed, Batches: *batches, Lat: preLat,
 		Extra: append(harness.TraceLines(gen, tcfg, logicalBytes, contentBytes, phys),
-			fmt.Sprintf("reused-pages=%d released-pages=%d (reclaim active iff > 0)", stats.ReusedUnits, stats.ReleasedUnits),
+			fmt.Sprintf("reused-units=%d released-pages=%d (reclaim active iff > 0)", stats.ReusedUnits, stats.ReleasedUnits),
 			fmt.Sprintf("maint: steps=%d skips=%d tail-free=%d relocated=%d (full walks = steps - skips)", stats.MaintSteps, stats.MaintSkips, stats.MaintTailFree, stats.RelocatedUnits),
 			treePagesLine(stats, *pageSize),
 			fmt.Sprintf("checkpoints=%d checkpoint-p50=%s checkpoint-p99=%s (cost also inside the triggering batch's sample)", ckptLat.N(), ckptLat.PercentileStr(0.50), ckptLat.PercentileStr(0.99)),

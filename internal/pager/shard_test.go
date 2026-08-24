@@ -579,3 +579,45 @@ func fileSizeOf(t *testing.T, p *Pager) int64 {
 	}
 	return n
 }
+
+// TestShardReuseCountsExactlyOnce pins the reuse counter's shard arm
+// in both directions: a shard allocation served from the log advances
+// ReusedUnits by exactly the run's units — an under-count means the
+// shard path stopped minting, a double count means a consuming site
+// started counting again (the seam fault the single-counter collapse
+// exists to foreclose).
+func TestShardReuseCountsExactlyOnce(t *testing.T) {
+	p, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, VFS: newMemVFS()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	// List a 3-unit run: allocate, retire it one commit later.
+	id, buf := p.AllocRun(3)
+	buf[0] = 0x09
+	keep, kb := p.AllocRun(1)
+	kb[0] = 0x09
+	if err := p.Commit(keep); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 3; i++ {
+		p.Retire(id + node.UnitID(i))
+	}
+	keep2, kb2 := p.AllocRun(1)
+	kb2[0] = 0x09
+	if err := p.Commit(keep2); err != nil {
+		t.Fatal(err)
+	}
+	before := p.ReusedUnits()
+	s := p.NewShard()
+	got, sb := s.AllocRun(3)
+	sb[0] = 0x09
+	if got != id {
+		t.Fatalf("shard run at %d, want the retired run %d", got, id)
+	}
+	if r := p.ReusedUnits(); r != before+3 {
+		t.Fatalf("shard reuse counted %d units, want exactly 3", r-before)
+	}
+	p.Fold(s)
+	p.Abort()
+}

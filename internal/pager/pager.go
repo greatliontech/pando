@@ -232,8 +232,10 @@ type Pager struct {
 	// read at composeRPL after every worker has joined.
 	allocSeqs map[node.UnitID]uint64
 
-	// Reclaim-economy work counters (Metrics; committer-owned,
-	// monotone over the open).
+	// Reclaim-economy work counters (Metrics; monotone over the
+	// open). Written from the committer or a shard worker's
+	// acquisition under allocMu — the same ownership as allocSeqs
+	// above, not committer-only.
 	mPulls, mBlockedMoves        uint64
 	mFrontierAllocs, mPoolServes uint64
 	trackAllocs                  bool
@@ -671,14 +673,29 @@ func (p *Pager) alignUpID(id node.UnitID) node.UnitID {
 	return (id + bu - 1) / bu * bu
 }
 
-// allocUnits reserves an n-unit run under the block-cohort rule: at
+// allocUnits reserves an n-unit run under the block-cohort rule and
+// is the ONE point the serial and shard paths mint (and count) a
+// reuse verdict: reusedUnits advances here, once per served run at
+// its verdict — never at the consuming sites — so a future path
+// crossing the serial/shard seam cannot double- or under-count. The
+// window path mints its own verdict (AllocWindowFrames bypasses this
+// on purpose: mapping buffers) and counts there.
+func (p *Pager) allocUnits(n int) (node.UnitID, bool) {
+	id, reused := p.cohortAlloc(n)
+	if reused {
+		p.reusedUnits += uint64(n)
+	}
+	return id, reused
+}
+
+// cohortAlloc places an n-unit run under the block-cohort rule: at
 // unit == block it is a direct placement; below it, sub-block runs
 // pack into the batch's open block tail, acquisitions round up to
 // whole blocks, and the last block's remainder becomes the new tail.
 // The result's alignment: every acquisition starts on a block
 // boundary (aligned serving plus the block-aligned frontier), and
 // bump-served runs sit inside a block the batch owns whole.
-func (p *Pager) allocUnits(n int) (node.UnitID, bool) {
+func (p *Pager) cohortAlloc(n int) (node.UnitID, bool) {
 	bu := p.blockUnits()
 	if bu == 1 {
 		return p.place(n)
@@ -778,7 +795,9 @@ func (p *Pager) AllocFrames(frames, frameUnits int) (node.UnitID, []byte) {
 // ReusedUnits counts units the batch allocators served from the
 // retired-page log across this open — an over-approximation of durable
 // reuse (rolled-back batches count too); the log's own segment-run
-// peeling is not counted.
+// peeling is not counted (segment storage never mints a reuse
+// verdict). Counting sites are exactly the verdict-minting ones:
+// allocUnits and the window path.
 func (p *Pager) ReusedUnits() uint64 { return p.reusedUnits }
 
 // allocFresh allocates n consecutive pages at the high-water mark,
@@ -839,9 +858,6 @@ func (p *Pager) register(id node.UnitID, n, frame int, reused bool, buf []byte) 
 	}
 	if !window {
 		p.slab = append(p.slab, buf)
-	}
-	if reused {
-		p.reusedUnits += uint64(n)
 	}
 	p.recordAlloc(id, n)
 	p.batchAllocs = append(p.batchAllocs, batchAlloc{first: id, n: n, frame: frame, window: window, open: window})
