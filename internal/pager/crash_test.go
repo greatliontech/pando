@@ -1063,6 +1063,35 @@ func TestVersionGate(t *testing.T) {
 	if err == nil || !bytes.Contains([]byte(err.Error()), []byte("format version 2")) {
 		t.Fatalf("torn-A + v2-B: got %v, want refusal naming version 2", err)
 	}
+	// A DIGEST-COHERENT v2 slot pair (sealed whole by EncodeMeta, so
+	// even the current family would verify it): classification must
+	// still be by magic and version alone — same named refusal.
+	rv4 := v.reboot()
+	slot := make([]byte, file.SlotSize)
+	file.EncodeMeta(slot, file.Meta{Version: 2, UnitSize: 4096, Seq: 9, HighWater: 1})
+	for _, off := range []int64{0, file.SlotBOffset} {
+		copy(rv4.durable[off:], slot)
+		copy(rv4.volatile[off:], slot)
+	}
+	_, err = Open("", Options{MaxSize: 1 << 24, VFS: rv4})
+	if err == nil || !bytes.Contains([]byte(err.Error()), []byte("format version 2")) {
+		t.Fatalf("digest-coherent v2 pair: got %v, want refusal naming version 2", err)
+	}
+	// The complementary error class: slots that do not CLASSIFY (magic
+	// destroyed in both) are damage — the refusal is the recovery
+	// error, never "unrecognized format version 0".
+	rv5 := v.reboot()
+	rv5.durable[0] ^= 0xff
+	rv5.volatile[0] ^= 0xff
+	rv5.durable[file.SlotBOffset] ^= 0xff
+	rv5.volatile[file.SlotBOffset] ^= 0xff
+	_, err = Open("", Options{MaxSize: 1 << 24, VFS: rv5})
+	if err == nil {
+		t.Fatal("a garbage-slot file opened")
+	}
+	if bytes.Contains([]byte(err.Error()), []byte("unrecognized format version")) {
+		t.Fatalf("garbage slots misdiagnosed as a version: %v", err)
+	}
 }
 
 func magicBytes() []byte { return []byte{'p', 'a', 'n', 'd', 'o', 0, 'd', 'b'} }

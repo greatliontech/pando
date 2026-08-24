@@ -513,7 +513,7 @@ func (p *Pager) recover() error {
 		// current-version recovery, never a pre-check: a slot torn in
 		// its version bytes must not mask a valid sibling slot.
 		for _, slot := range [][]byte{a, b} {
-			if isMeta, ver := file.ClassifyMeta(slot); isMeta && ver != file.FormatVersion {
+			if ver := file.ClassifyMeta(slot); ver != 0 && ver != file.FormatVersion {
 				return fmt.Errorf("pager: unrecognized format version %d", ver)
 			}
 		}

@@ -83,6 +83,10 @@ scheduling call — not slotted into the plan's chunks):
 - Chunk 12 note: `TestBufferedAPIsForeignPageSweep` is the sole
   killer of the buffered splice's type clause — the foreign-splice
   test subsumption must preserve that binding.
+- **One slot-forging idiom in the pager tests**: `crash_test.go`'s
+  `magicBytes()` hand-duplicates `internal/file`'s magic while
+  `TestVersionGate`'s digest-coherent arm forges via
+  `file.EncodeMeta` — collapse onto one forge helper.
 - **Plain branch as a `p == 0` segregated page**: the two branch
   decode bodies differ only by the prefix-assembly arm; modeling the
   plain layout as segregated-with-empty-prefix would unify them

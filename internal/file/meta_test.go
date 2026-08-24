@@ -86,21 +86,29 @@ func mkSlot(m Meta) []byte {
 // still classifies (REQ-format-version-gate).
 func TestClassifyMetaBoundaries(t *testing.T) {
 	good := mkSlot(Meta{Version: 7, UnitSize: 4096, Seq: 1})
-	if is, v := ClassifyMeta(good[:11]); is || v != 0 {
-		t.Fatalf("11 bytes classified (%v, %d)", is, v)
+	if v := ClassifyMeta(good[:11]); v != 0 {
+		t.Fatalf("11 bytes classified as version %d", v)
 	}
-	if is, v := ClassifyMeta(good[:12]); !is || v != 7 {
-		t.Fatalf("exactly 12 bytes = (%v, %d), want (true, 7)", is, v)
+	if v := ClassifyMeta(good[:12]); v != 7 {
+		t.Fatalf("exactly 12 bytes = version %d, want 7", v)
 	}
 	bad := bytes.Clone(good)
 	bad[0] ^= 0xff
-	if is, v := ClassifyMeta(bad); is || v != 0 {
-		t.Fatalf("wrong magic classified (%v, %d)", is, v)
+	if v := ClassifyMeta(bad); v != 0 {
+		t.Fatalf("wrong magic classified as version %d", v)
 	}
 	torn := bytes.Clone(good)
 	torn[70] ^= 0xff // damage inside the digest span, not the gate's fields
-	if is, v := ClassifyMeta(torn); !is || v != 7 {
-		t.Fatalf("torn slot declassified (%v, %d) — the classifier must not verify digests", is, v)
+	if v := ClassifyMeta(torn); v != 7 {
+		t.Fatalf("torn slot declassified (%d) — the classifier must not verify digests", v)
+	}
+	// A magic-bearing slot with a zeroed version field lands on the
+	// sentinel: format versions start at 1, so the reading is damage
+	// (torn diagnosis downstream), never "format version 0".
+	zeroed := bytes.Clone(good)
+	binary.LittleEndian.PutUint32(zeroed[8:], 0)
+	if v := ClassifyMeta(zeroed); v != 0 {
+		t.Fatalf("zeroed version classified as %d", v)
 	}
 }
 

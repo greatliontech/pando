@@ -70,7 +70,7 @@ Slot layout (little-endian):
 | offset | field | meaning |
 |---|---|---|
 | 0:8 | `Magic` | `pando\0db` |
-| 8:12 | `Version` u32 | format version — 1 (this contract; the prior page-denominated meaning of version 1 is dead history with no installed base, per the pre-v1 clean-break rule) |
+| 8:12 | `Version` u32 | format version — 1 (this contract; the prior page-denominated meaning of version 1 is dead history with no installed base, per the pre-v1 clean-break rule). Valid versions start at 1: zero is not a format version, and a magic-bearing slot carrying it is damage, never a version |
 | 12:16 | `UnitSize` u32 | allocation unit, fixed at creation (REQ-format-units) |
 | 16:24 | `Seq` u64 | commit sequence, monotone |
 | 24:32 | `HighWater` u64 | first unallocated unit id |
@@ -258,9 +258,9 @@ verified on the first access to that committed page version within one
 open of the database.
 
 **REQ-format-version-gate** (behavior): Opening a database whose format
-version is a recognized prior version MUST classify it by its magic and
-version fields alone, without digest verification under the current
-checksum family.
+version is any version other than the current one MUST classify it by
+its magic and version fields alone, without digest verification under
+the current checksum family, and refuse by version name.
 
 > A digest family can change between format versions; requiring the
 > current family to verify a prior-family file misdiagnoses every old

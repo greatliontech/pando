@@ -13,4 +13,10 @@ the campaign. When campaigns resume: carry
 `--vouch github.com/zeebo/xxh3:key`, and use the run to confirm
 upstream killer-drift serving on this repo.
 
+Resumption note: `Pager.recover` measures at the machine-local layer
+— `TestOpenClosesFileOnFailure` reads `/proc/self/fd` (volatile OS
+input), so its 23 banked survivors carry the unstable-oracle marker;
+the tool's guidance is to decide them against an explicit oracle
+excluding that test.
+
 Lands: user decision (campaign resumption)

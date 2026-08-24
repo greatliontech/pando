@@ -95,20 +95,23 @@ func EncodeMeta(dst []byte, m Meta) {
 // verification. A prior-version file classifies here even though its
 // slot digest family may differ from the current one; requiring the
 // current family to verify a prior-family slot would misdiagnose every
-// old file as torn (REQ-format-version-gate).
-func ClassifyMeta(src []byte) (isMeta bool, version uint32) {
+// old file as torn (REQ-format-version-gate). Version 0 means "not a
+// meta slot" (short input, or the magic is absent): format versions
+// start at 1, so slot-ness needs no second return — a magic-bearing
+// slot whose version field is zero diagnoses as damage, not as a
+// version.
+func ClassifyMeta(src []byte) (version uint32) {
 	if len(src) < 12 || [8]byte(src[0:8]) != magic {
-		return false, 0
+		return 0
 	}
-	return true, binary.LittleEndian.Uint32(src[8:])
+	return binary.LittleEndian.Uint32(src[8:])
 }
 
 // DecodeMeta parses one CURRENT-version slot; ok is false for a
 // missing, foreign, torn, or other-version slot. Verification is
 // dispatched by version — one family per version, XXH3-64 for v1.
 func DecodeMeta(src []byte) (Meta, bool) {
-	isMeta, version := ClassifyMeta(src)
-	if !isMeta || version != FormatVersion || len(src) < SlotSize {
+	if ClassifyMeta(src) != FormatVersion || len(src) < SlotSize {
 		return Meta{}, false
 	}
 	le := binary.LittleEndian
@@ -129,7 +132,9 @@ func DecodeMeta(src []byte) (Meta, bool) {
 }
 
 // Recover picks the newest valid slot of the two: the most recent
-// durable commit. Classification is by magic, version, and CRC alone.
+// durable commit. A slot qualifies by verifying whole — magic,
+// version, and digest (DecodeMeta's gate; "classify" is the weaker,
+// digest-free read ClassifyMeta owns).
 // The second result is the index (0 or 1) of the selected slot — the
 // last-written one; the next slot write targets the other.
 func Recover(slotA, slotB []byte) (Meta, int, error) {

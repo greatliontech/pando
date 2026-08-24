@@ -270,3 +270,30 @@ bindings {
   role: BINDING_ROLE_TESTS
   shape_hash: "2a5fd351821dfe0e9743eb5b47c23148b64f2d76e3bd96d0b0913871ed21049a"
 }
+
+bindings {
+  requirement_id: "REQ-format-version-gate"
+  content_hash: "098f0eff82bf9bedc539c14ec5a00b1b9734afc537558bc5f1ccf31376e993b0"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/file.TestClassifyMetaBoundaries"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "9c44ed434fc2b542b4acee350635aae17c0bcf3da66b0283aafafc66e60e1476"
+}
+
+bindings {
+  requirement_id: "REQ-format-version-gate"
+  content_hash: "098f0eff82bf9bedc539c14ec5a00b1b9734afc537558bc5f1ccf31376e993b0"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/file.ClassifyMeta"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "049a4e350bcadeb8a3adf6135aad5aa42bfa1d50b4ae50cfa30c7730cfd472f8"
+}
+
+bindings {
+  requirement_id: "REQ-format-version-gate"
+  content_hash: "098f0eff82bf9bedc539c14ec5a00b1b9734afc537558bc5f1ccf31376e993b0"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/pager.TestVersionGate"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "1011ebb270fc8b4513c9ea54952ae82fb0b00cf72b0b6ca041de00f19118cf22"
+}
