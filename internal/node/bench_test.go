@@ -198,6 +198,33 @@ func BenchmarkBufferAppendDrain(b *testing.B) {
 	}
 }
 
+// BenchmarkBufferedSplice prices one insert+delete pair of guarded
+// separator splices — the cold structural path (once per branch split
+// in the drain-split flow): guard cluster, splice body, buffer
+// re-init, twice per reported op.
+func BenchmarkBufferedSplice(b *testing.B) {
+	msgs := msgStream(600)
+	seps := fixtureSeps(msgs, 100)
+	for _, cfg := range bufferedConfigs() {
+		extra := Sep{Key: append(bytes.Clone(seps[0].Key), 0x01), Ptr: 0x7777}
+		l := BranchBuffered{}
+		page := make([]byte, cfg.PageSize)
+		if l.Build(cfg, page, seps, 1) != len(seps) {
+			b.Fatal("build failed")
+		}
+		b.Run(cfgName(cfg), func(b *testing.B) {
+			for b.Loop() {
+				if !l.InsertSep(cfg, page, extra, nil) {
+					b.Fatal("insert refused")
+				}
+				if _, ok := l.DeleteSep(cfg, page, extra.Key, nil); !ok {
+					b.Fatal("delete refused")
+				}
+			}
+		})
+	}
+}
+
 // BenchmarkDispatch: the algebra-boundary question, kept for re-running
 // against future toolchains — what does one page-granular operation cost
 // through each dispatch strategy? Same fixture, same keys, same concrete

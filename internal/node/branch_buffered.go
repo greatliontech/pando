@@ -591,36 +591,39 @@ func (l BranchBuffered) DrainSpilled(c *Config, page []byte, side []byte, sink f
 	initBuffer(c, page)
 }
 
-// InsertSep on a buffered page requires an empty buffer and no linked
-// sidecar (drain merged, unlink, splice, relink — a splice moves the
-// window and the id field with it); the buffer window re-initializes at
-// the post-splice geometry.
-func (l BranchBuffered) InsertSep(c *Config, page []byte, s Sep, tc TailCompare) bool {
+// spliceGuarded runs one separator splice under the buffered-splice
+// contract — the page is this layout's type, carries no linked sidecar
+// (drain merged, unlink, splice, relink — a splice moves the window
+// and the id field with it), and its buffer is empty — then
+// re-initializes the buffer window at the post-splice geometry.
+func (l BranchBuffered) spliceGuarded(c *Config, page []byte, body func() bool) bool {
 	if pageType(page) != l.Type() || page[1]&flagBufferSidecar != 0 {
 		return false
 	}
 	if l.BufferCount(c, page) != 0 {
 		return false
 	}
-	if !segbInsertSepBody(c, page, s, tc) {
+	if !body() {
 		return false
 	}
 	initBuffer(c, page)
 	return true
 }
 
+// InsertSep on a buffered page requires an empty buffer and no linked
+// sidecar (drain merged, unlink, splice, relink — a splice moves the
+// window and the id field with it); the buffer window re-initializes
+// at the post-splice geometry.
+func (l BranchBuffered) InsertSep(c *Config, page []byte, s Sep, tc TailCompare) bool {
+	return l.spliceGuarded(c, page, func() bool {
+		return segbInsertSepBody(c, page, s, tc)
+	})
+}
+
 // DeleteSep on a buffered page requires an empty buffer and no linked
 // sidecar; the buffer window re-initializes at the post-splice geometry.
 func (l BranchBuffered) DeleteSep(c *Config, page []byte, key []byte, tc TailCompare) ([]ExtentRef, bool) {
-	if pageType(page) != l.Type() || page[1]&flagBufferSidecar != 0 {
-		return nil, false
-	}
-	if l.BufferCount(c, page) != 0 {
-		return nil, false
-	}
-	if !segbDeleteSepBody(c, page, key, tc) {
-		return nil, false
-	}
-	initBuffer(c, page)
-	return nil, true
+	return nil, l.spliceGuarded(c, page, func() bool {
+		return segbDeleteSepBody(c, page, key, tc)
+	})
 }

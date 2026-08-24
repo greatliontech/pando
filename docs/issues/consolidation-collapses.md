@@ -66,6 +66,23 @@ scheduling call — not slotted into the plan's chunks):
   each independently derive `contentEnd - prefix - 8*count` from the
   page header — three parallel derivations of one buffer-region
   geometry.
+- **Foreign-page guard predicate**: the `pageType(page) != l.Type()`
+  clause is hand-repeated at every branch-layout entry point
+  (`branch_plain.go`, `branch_segregated.go`, `branch_buffered.go`);
+  one shared predicate would collapse them. Relatedly,
+  `BranchSegregated.InsertSep`/`DeleteSep` remain the only
+  hand-written guard-plus-delegate pairs over the same shared splice
+  bodies (`spliceGuarded` minus two clauses), and `spliceGuarded`
+  uses its receiver only for `Type`/`BufferCount`.
+- **`DeleteSep`'s `[]ExtentRef` return is vestigial surface**: zero
+  production callers repo-wide (consistent with the no-merge
+  contract — the engine never deletes separators outside tests), and
+  nil-by-construction in the segregated and buffered layouts (marked
+  pages refuse the splice). The `interfaces.go` "caller routes them
+  to Retire" sentence describes a contract nothing exercises.
+- Chunk 12 note: `TestBufferedAPIsForeignPageSweep` is the sole
+  killer of the buffered splice's type clause — the foreign-splice
+  test subsumption must preserve that binding.
 
 Lands: the active consolidation-collapses plan (items are
 independent and land one chunk at a time)

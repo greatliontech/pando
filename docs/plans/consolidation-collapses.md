@@ -10,7 +10,7 @@ perf pair + profile slot for production-path chunks.
       sibling; dead named-return `idx` stores deleted.
 - [x] 2. Buffered-branch reset body collapsed onto `initBuffer`
       (`ResetBuffer`, `DrainBuffer`, `DrainSpilled` variant).
-- [ ] 3. Guarded-splice helper for buffered-branch `InsertSep`/`DeleteSep`.
+- [x] 3. Guarded-splice helper for buffered-branch `InsertSep`/`DeleteSep`.
 - [ ] 4. `DecodeAll` looping over `SepAt` in both branch layouts.
 - [ ] 5. `ClassifyMeta` returns ok checked once; `DecodeMeta`'s dead
       `!isMeta` operand removed.
