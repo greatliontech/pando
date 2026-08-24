@@ -1500,6 +1500,19 @@ func (p *Pager) servableSubranges(first, hi node.UnitID, f func(s, e node.UnitID
 	}
 }
 
+// clipHi is the frontier clamp every pool judge and placer runs on a
+// run's window — the belt for the frontier invariant: the pool must
+// never serve an id at or above highWater (a released straddler
+// would alias fresh growth; the enforced fix is doRelease's run
+// split, this clips defensively). Small enough to inline everywhere.
+func (p *Pager) clipHi(first node.UnitID, count int) node.UnitID {
+	hi := first + node.UnitID(count)
+	if hi > p.highWater {
+		hi = p.highWater
+	}
+	return hi
+}
+
 // servableFit reports a placement for n pages inside [first, hi): the
 // first fitting servable subrange in address order, or under bestFit
 // the SMALLEST fitting one (REQ-maint-defrag binds the preservation

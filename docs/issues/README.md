@@ -39,11 +39,6 @@ remains.)
   has no enforcing fixture; needs a deterministic
   placement-starvation harness. *Lands: with the first such harness
   (checkable at triage).*
-- **[pool-find-collapse](pool-find-collapse.md)** — poolHas and
-  poolTake duplicate the norm preamble, the max-run guard, and the
-  servable-fit scan; collapse into one `poolFind(n, mutate)` with the
-  two normalization triggers as an explicit parameter. *Lands: 9
-  (consolidation-collapses plan).*
 - **[subblock-production-tax](subblock-production-tax.md)** — chunk
   9's measurement of record for sub-block serving cost: at unit 2048
   the backlog plateaus (~44k entries) with physical-byte parity but a

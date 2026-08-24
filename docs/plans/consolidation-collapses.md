@@ -20,9 +20,9 @@ perf pair + profile slot for production-path chunks.
       hand-duplicated atomic/plain column mirrors in `internal/tree/tree.go`.
 - [x] 8. `walkFromCursor(f)`: one from-the-cursor chain iteration under
       `buildScanCands`, `maintPageReclaimable`, `walkListed`, `Pager.Metrics`.
-- [ ] 9. `poolFind(n, mutate)`: poolHas/poolTake collapsed onto one
-      norm preamble + max-run guard + servable-fit scan
-      (folds docs/issues/pool-find-collapse.md).
+- [x] 9. Pool serving dedup (folds docs/issues/pool-find-collapse.md):
+      the frontier clamp collapsed onto inline `clipHi` at all three
+      sites; the shared servable-fit scan retired by measurement.
 - [ ] 10. `reusedUnits` counted at one point where the reuse verdict is
       known (folds docs/issues/reused-units-single-counter.md).
 - [ ] 11. The three "no map-write window" mechanisms: unify or document

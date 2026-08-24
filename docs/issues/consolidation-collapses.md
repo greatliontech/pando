@@ -37,9 +37,9 @@ self-contained. Every item is a production change set of its own
   `maintPageReclaimable`'s containing-entry walk, `walkListed`, and
   `Pager.Metrics`' raw-chain walk each re-implement the segment/entry
   iteration from the cursor with their own marker/cursor guards,
-  subtly different — one `walkFromCursor(f)` collapses them (pairs
-  with the filed pool-find-collapse as the reclaim-serving dedup
-  family).
+  subtly different — one `walkFromCursor(f)` collapses them (landed;
+  the pool serving scan itself measured too hot to share — see the
+  chunk-9 retirement below).
 - **Test-side**: the exact-fit key search duplicated twice in the
   branch guard tests; three near-identical config helpers; the old
   foreign-splice test largely subsumed by the cross-layout sweep.
@@ -92,10 +92,15 @@ scheduling call — not slotted into the plan's chunks):
 - **`ensureGate()`**: the `if !p.gateValid { p.gateAnchor, p.gatePins
   = p.reclaimGate(); p.gateValid = true }` cluster appears verbatim
   at three sites (`rpl.go` x2, `defrag.go`).
-- Chunk-9 note: `targetedTake`'s highWater clamp + servableFit
-  preamble is the same judge `poolTake` runs — the `poolFind`
-  collapse should absorb the targeted judge, not just
-  poolHas/poolTake.
+- The `poolFind` collapse RETIRED by measurement: sharing the
+  servable-fit scan cost +7-10% on judge-hit-dominated fragmented
+  churn (one call per early-exit hit) even with the norm triggers
+  and certain-miss guard inline — the scan stays deliberately
+  duplicated (comment at `poolHas`), the frontier clamp collapsed
+  onto the inline `clipHi` at all three sites, and scan agreement is
+  pinned behaviorally by the serving-invariant tests. `maintWindow`
+  remains a fourth pool walk WITHOUT the clamp (belt gap, foreclosed
+  by doRelease's run split) — a `clipHi` call there would close it.
 - **`kindOfType`'s default arm duplicates the branch arms**: the
   explicit `PageBranch*` cases and `default: return kindBranch` are
   the same verdict, and no fixture builds an unlisted type — a

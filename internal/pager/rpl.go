@@ -416,6 +416,15 @@ func (p *Pager) pullOne() pullResult {
 // gated norm tolerates the bounded over-pull above, while the take
 // norms on ANY lost order and guards only AFTER — a take-side
 // refusal is exact, never stale-low.
+//
+// poolHas and poolTake deliberately duplicate the servable-fit scan
+// inline: extracting it into a shared walk measured +7-10% on
+// judge-hit-dominated fragmented churn (one call per early-exit hit)
+// even with the norm triggers and certain-miss guard kept inline —
+// the judge path is too hot for a call boundary. The per-run judge
+// itself (servableFit) IS the shared body; scan agreement is pinned
+// behaviorally (a judge claiming space the take refuses stalls the
+// chase — TestPoolCoalescingStopsChase, the serving-invariant pins).
 func (p *Pager) poolHas(n int) bool {
 	// Amortized normalization: every poolNormEvery appends the pool
 	// sorts and MERGES, so in-pool coalescing can assemble the run a
@@ -437,11 +446,7 @@ func (p *Pager) poolHas(n int) bool {
 		if r.n < n {
 			continue
 		}
-		hi := r.first + node.UnitID(r.n)
-		if hi > p.highWater {
-			hi = p.highWater
-		}
-		if _, fitLen := p.servableFit(r.first, hi, n, false); fitLen > 0 {
+		if _, fitLen := p.servableFit(r.first, p.clipHi(r.first, r.n), n, false); fitLen > 0 {
 			return true
 		}
 	}
@@ -623,16 +628,12 @@ func (p *Pager) targetedTake(n int) bool {
 		if c.ent.seq > p.gateAnchor || pinBlocked(c.ent, p.gatePins) {
 			continue
 		}
-		hi := c.ent.first + node.UnitID(c.ent.count)
-		if hi > p.highWater {
-			hi = p.highWater
-		}
 		// The shared servable-subrange walk, so the judge and the
 		// placer agree: a candidate whose fitting subrange sits past
 		// an interior bar must be accepted — judging only the first
 		// subrange refused targets poolTake would place, growing the
 		// frontier past an eligible listed entry.
-		if _, fitLen := p.servableFit(c.ent.first, hi, n, false); fitLen == 0 {
+		if _, fitLen := p.servableFit(c.ent.first, p.clipHi(c.ent.first, int(c.ent.count)), n, false); fitLen == 0 {
 			continue
 		}
 		best := c.ent
@@ -740,20 +741,12 @@ func (p *Pager) poolTake(n int) (node.UnitID, bool) {
 		if r.n < n {
 			continue // cheaper than the clip: servable never exceeds raw
 		}
-		hi := r.first + node.UnitID(r.n)
-		// Belt for the frontier invariant: the pool must never serve
-		// an id at or above highWater (a released straddler would
-		// alias fresh growth — the enforced fix is doRelease's run
-		// split; this clips defensively).
-		if hi > p.highWater {
-			hi = p.highWater
-		}
 		// The shared servable-subrange walk (skipping later subranges
 		// made poolHas/maintWindow claim space the take refused,
 		// stalling the chase with eligible entries still listed): the
 		// ordinary path takes the first fitting subrange in address
 		// order; best-fit takes the smallest fitting one.
-		start, fitLen := p.servableFit(r.first, hi, n, p.maintBestFit)
+		start, fitLen := p.servableFit(r.first, p.clipHi(r.first, r.n), n, p.maintBestFit)
 		if fitLen == 0 {
 			continue
 		}
