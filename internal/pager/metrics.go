@@ -41,20 +41,14 @@ func (p *Pager) Metrics() ReclaimMetrics {
 		m.ListedEntries++
 		m.ListedUnits += int(e.count)
 	})
-	for si := p.cursorSeg; si < len(p.rpl); si++ {
-		start := 0
-		if si == p.cursorSeg {
-			start = p.cursorEnt
+	p.walkChain(p.cursorSeg, p.cursorEnt, func(_, _ int, e rplEntry) {
+		if e.isMarker() {
+			m.Markers++
+			return
 		}
-		for _, e := range p.rpl[si].entries[start:] {
-			if e.isMarker() {
-				m.Markers++
-				continue
-			}
-			m.ChainEntries++
-			m.ChainUnits += int(e.count)
-		}
-	}
+		m.ChainEntries++
+		m.ChainUnits += int(e.count)
+	})
 	for _, r := range p.poolRuns() {
 		if r.n > 0 {
 			m.PoolRuns++

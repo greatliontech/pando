@@ -83,6 +83,19 @@ scheduling call — not slotted into the plan's chunks):
 - Chunk 12 note: `TestBufferedAPIsForeignPageSweep` is the sole
   killer of the buffered splice's type clause — the foreign-splice
   test subsumption must preserve that binding.
+- **The behind-cursor refusal is double-encoded**: `buildScanCands`
+  bounds its walk at the cursor AND `targetedTake` refuses
+  behind-cursor candidates (self-described defense in depth) — one
+  spec clause (REQ-reclaim-targeted's cursor bound) in two guards,
+  neither observable while the other stands. Decide: keep the
+  documented defense-in-depth or collapse to one.
+- **`ensureGate()`**: the `if !p.gateValid { p.gateAnchor, p.gatePins
+  = p.reclaimGate(); p.gateValid = true }` cluster appears verbatim
+  at three sites (`rpl.go` x2, `defrag.go`).
+- Chunk-9 note: `targetedTake`'s highWater clamp + servableFit
+  preamble is the same judge `poolTake` runs — the `poolFind`
+  collapse should absorb the targeted judge, not just
+  poolHas/poolTake.
 - **`kindOfType`'s default arm duplicates the branch arms**: the
   explicit `PageBranch*` cases and `default: return kindBranch` are
   the same verdict, and no fixture builds an unlisted type — a

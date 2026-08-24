@@ -238,3 +238,69 @@ func sumListedNow(p *Pager) uint64 {
 	p.walkListed(p.cursorSeg, p.cursorEnt, func(e rplEntry) { n += uint64(e.count) })
 	return n
 }
+
+// TestScanCandsRespectCursor pins the defrag candidate build's cursor
+// lower bound (WHITE-BOX): entries at positions the FIFO cursor has
+// consumed past are pool-resident already. The double-serve is
+// LATENT-WITH-MECHANISM, not reachable today — targetedTake carries
+// its own behind-cursor refusal (defense in depth), so both guards
+// must fall before a take can poolAdd a pulled run a second time.
+// The fixture pulls one entry (advancing the in-segment cursor),
+// then asserts the candidate set holds exactly the entries at or
+// after the cursor — a positive pin beside the negative one, so an
+// emptied candidate set cannot pass vacuously.
+func TestScanCandsRespectCursor(t *testing.T) {
+	p, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, VFS: newMemVFS()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	// Two 2-unit runs per batch, separated by keep units so they
+	// cannot coalesce, each retired one commit AFTER its allocation
+	// (a same-batch retire nets out under batch-scoped accounting).
+	// The final commit therefore lists two multi-page entries; the
+	// compose-time reserve prefills of EARLIER commits may consume
+	// everything older.
+	var prevA, prevB node.UnitID
+	for i := 0; i < 4; i++ {
+		a, ab := p.AllocRun(2)
+		ab[0] = 0x09
+		k1, kb1 := p.AllocRun(1)
+		kb1[0] = 0x09
+		b, bb := p.AllocRun(2)
+		bb[0] = 0x09
+		if prevA != 0 {
+			p.Retire(prevA)
+			p.Retire(prevA + 1)
+			p.Retire(prevB)
+			p.Retire(prevB + 1)
+		}
+		prevA, prevB = a, b
+		if err := p.Commit(k1); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Pull one entry: the cursor advances within the segment.
+	if p.pullOne() != pulled {
+		t.Fatal("nothing pulled")
+	}
+	if p.cursorEnt == 0 && p.cursorSeg == 0 {
+		t.Fatal("fixture did not advance the cursor")
+	}
+	// Force the gate open (white-box): the test pins the cursor
+	// bound, not anchoring — a fresh retirement would otherwise sit
+	// above the anchor and vanish for the wrong reason.
+	p.gateAnchor, p.gatePins = p.meta.Seq+1, nil
+	p.buildScanCands()
+	if len(p.scanCands) == 0 {
+		t.Fatal("no candidates at all: the second multi-unit entry must be offered")
+	}
+	for _, c := range p.scanCands {
+		if c.si < p.cursorSeg || (c.si == p.cursorSeg && c.ei < p.cursorEnt) {
+			t.Fatalf("candidate at (%d,%d) lies behind the cursor (%d,%d) — its pages are already pool-resident", c.si, c.ei, p.cursorSeg, p.cursorEnt)
+		}
+		if c.ent.count < 2 {
+			t.Fatalf("candidate at (%d,%d) has count %d — the multi-page bar dropped", c.si, c.ei, c.ent.count)
+		}
+	}
+}

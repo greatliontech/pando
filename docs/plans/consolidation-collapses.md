@@ -18,7 +18,7 @@ perf pair + profile slot for production-path chunks.
       root Tx mutation entry points.
 - [x] 7. Write-attribution single source: the five-name concept and the
       hand-duplicated atomic/plain column mirrors in `internal/tree/tree.go`.
-- [ ] 8. `walkFromCursor(f)`: one from-the-cursor chain iteration under
+- [x] 8. `walkFromCursor(f)`: one from-the-cursor chain iteration under
       `buildScanCands`, `maintPageReclaimable`, `walkListed`, `Pager.Metrics`.
 - [ ] 9. `poolFind(n, mutate)`: poolHas/poolTake collapsed onto one
       norm preamble + max-run guard + servable-fit scan

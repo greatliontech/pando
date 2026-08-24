@@ -655,25 +655,18 @@ func (p *Pager) targetedTake(n int) bool {
 // judges its own bars.
 func (p *Pager) buildScanCands() {
 	p.scanCands = p.scanCands[:0]
-	for si := p.cursorSeg; si < len(p.rpl); si++ {
-		start := 0
-		if si == p.cursorSeg {
-			start = p.cursorEnt
+	p.walkChain(p.cursorSeg, p.cursorEnt, func(si, ei int, e rplEntry) {
+		if e.isMarker() || e.count < 2 {
+			return
 		}
-		for ei := start; ei < len(p.rpl[si].entries); ei++ {
-			e := p.rpl[si].entries[ei]
-			if e.isMarker() || e.count < 2 {
-				continue
-			}
-			if p.consumedEntry(e) {
-				continue
-			}
-			if e.seq > p.gateAnchor || pinBlocked(e, p.gatePins) {
-				continue
-			}
-			p.scanCands = append(p.scanCands, scanCand{si: si, ei: ei, ent: e})
+		if p.consumedEntry(e) {
+			return
 		}
-	}
+		if e.seq > p.gateAnchor || pinBlocked(e, p.gatePins) {
+			return
+		}
+		p.scanCands = append(p.scanCands, scanCand{si: si, ei: ei, ent: e})
+	})
 	sort.Slice(p.scanCands, func(i, j int) bool { return p.scanCands[i].ent.first < p.scanCands[j].ent.first })
 	p.scanValid = true
 }
@@ -1361,17 +1354,34 @@ func (p *Pager) coalesceRetired(ids []node.UnitID, seq uint64) []rplEntry {
 // markers list no pages, and a marker-named entry is consumed, the
 // batch's pending takes included. sumListed walks from the durable
 // cursor (headSkip); RPLReach from the batch overlay.
+// walkListed is the filtered form of walkChain: unconsumed listed
+// entries only — the per-commit publish-path walk (sumListed) and
+// the backlog stat share it. TestReclaimMetricsConsistency pins it
+// against the raw walk.
 func (p *Pager) walkListed(fromSeg, fromEnt int, f func(rplEntry)) {
+	p.walkChain(fromSeg, fromEnt, func(_, _ int, e rplEntry) {
+		if !p.consumedEntry(e) {
+			f(e)
+		}
+	})
+}
+
+// walkChain iterates the retired-page log raw from (fromSeg, fromEnt)
+// to the tail — markers included, nothing filtered: the one
+// segment/entry iteration every forward from-the-cursor walk shares
+// (the publish-path listed walk, candidate builds, observability).
+// It inlines at every caller — budget-checked; a shape change that
+// stops it inlining re-prices the per-commit walk. The maintenance
+// tail probe walks BACKWARD under a segment bound and is its own
+// shape by design.
+func (p *Pager) walkChain(fromSeg, fromEnt int, f func(si, ei int, e rplEntry)) {
 	for si := fromSeg; si < len(p.rpl); si++ {
 		start := 0
 		if si == fromSeg {
 			start = fromEnt
 		}
-		for _, e := range p.rpl[si].entries[start:] {
-			if p.consumedEntry(e) {
-				continue
-			}
-			f(e)
+		for ei := start; ei < len(p.rpl[si].entries); ei++ {
+			f(si, ei, p.rpl[si].entries[ei])
 		}
 	}
 }
