@@ -64,8 +64,3 @@ remains.)
   deferred by user decision; runBatch's 42 deliberately-open
   survivors, the maintenance loop, and the pager package await
   resumption (with the xxh3 vouch). *Lands: user decision.*
-- **[reused-units-single-counter](reused-units-single-counter.md)** —
-  `reusedUnits` is incremented on two disjoint paths (shard
-  `allocSpan`, serial `register`) with the which-path rule only in
-  comments; collapse to one counting point where the reuse verdict
-  is known. *Lands: 10 (consolidation-collapses plan).*

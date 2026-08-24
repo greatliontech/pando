@@ -30,9 +30,8 @@ self-contained. Every item is a production change set of its own
 - **Three mechanisms expressing "no map-write window"** (the
   `forceSlab` test global, capability absence, the build gate) —
   unify or document the layering.
-- **`reusedUnits` dual counters** — already filed separately
-  (reused-units-single-counter.md); listed here for the collapse
-  pass's completeness.
+- **`reusedUnits` dual counters** — landed: counting moved to the
+  verdict-minting sites with both denominations pinned exactly.
 - **Four copies of the from-the-cursor chain scan**: `buildScanCands`,
   `maintPageReclaimable`'s containing-entry walk, `walkListed`, and
   `Pager.Metrics`' raw-chain walk each re-implement the segment/entry
