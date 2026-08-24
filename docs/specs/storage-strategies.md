@@ -168,7 +168,8 @@ above constrain — one amortizer per tree
 structure axes (REQ-strat-structure-replace), any transform moves the
 tree to owned-byte reads (REQ-strat-read-return). A history-store
 split is not an axis: it is two trees under one logical
-configuration, each with its own strategy.
+configuration, each with its own strategy — its contract is
+history-store.md.
 
 The declared shapes — the vocabulary consumers write tree contracts
 in. Each names its statistical premise; the engine's obligation is

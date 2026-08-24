@@ -1,6 +1,7 @@
 # History-store split: cold version migration
 
-Lands: user decision.
+Lands: user decision (scheduling the build against the paper
+design — docs/specs/history-store.md).
 
 The WiredTiger direction: old MVCC versions migrate from the hot
 tree into a per-tree cold companion (append-friendly, compressible),
