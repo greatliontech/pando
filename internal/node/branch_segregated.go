@@ -153,26 +153,13 @@ func segbCmp(c *Config, page []byte, i int, t []byte, tc TailCompare) int {
 	return cmpOvf(res, getKeyExt(page[hb+end-keyExtSize:]), t, tc)
 }
 
-// findIdx returns the insertion index for the prefix-stripped key t and
-// whether an exact separator match was found.
-func (l BranchSegregated) findIdx(c *Config, page []byte, t []byte, tc TailCompare) (idx int, exact bool) {
-	n := pageCount(page)
-	lo, hi := 0, n-1
-	idx = n
-	for lo <= hi {
-		m := int(uint(lo+hi) >> 1)
-		cc := segbCmp(c, page, m, t, tc)
-		if cc == 0 {
-			return m, true
-		}
-		if cc < 0 {
-			lo = m + 1
-		} else {
-			idx = m
-			hi = m - 1
-		}
-	}
-	return lo, false
+// findIdx returns the insertion index for the prefix-stripped key t —
+// the first separator ordering >= t — and whether that separator
+// matched exactly.
+func (l BranchSegregated) findIdx(c *Config, page []byte, t []byte, tc TailCompare) (int, bool) {
+	return binarySearch(pageCount(page), func(m int) int {
+		return segbCmp(c, page, m, t, tc)
+	})
 }
 
 // Descend returns the child covering key.

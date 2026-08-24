@@ -51,5 +51,17 @@ self-contained. Every item is a production change set of its own
   a column mutation in `Snapshot` is caught only by an exact-total
   oracle.
 
-Lands: user decision (a scheduled consolidation pass; items are
-independent and can land one at a time)
+Surfaced during the pass (reviewer candidates, awaiting the user's
+scheduling call — not slotted into the plan's chunks):
+
+- **The phase-walk shape outside the collapsed family**:
+  `branch_buffered.go`'s `runAppend`/`runSearch` (`sort.Search` for
+  "first > key, step back") and `internal/tree/write.go`'s two
+  hand-rolled descending searches (~:325, ~:613) repeat the
+  last-<= walk; the hand-flattened leaf `Search` prologues stay
+  deliberate (profile-driven) duplicates of `phase1`'s loop.
+- **Region walks** at `internal/tree/maint.go` (~:182) and
+  `internal/pager/rpl.go` (~:909) — lower confidence.
+
+Lands: the active consolidation-collapses plan (items are
+independent and land one chunk at a time)

@@ -17,5 +17,4 @@ paths flow through it — after verifying the window-run path
 preserved: `ReusedUnits()` counts each reused unit exactly once at
 its allocation.
 
-Lands: when a change set next modifies the pager's reuse accounting
-(`reusedUnits`, `bumpReused`, or `ReusedUnits`) (checkable at triage)
+Lands: 10 (consolidation-collapses plan).

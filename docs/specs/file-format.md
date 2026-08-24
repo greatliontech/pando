@@ -474,6 +474,13 @@ value-region content.
 > region pure key bytes; the reference is read only when a comparison
 > ties through all resident bytes.
 
+**REQ-format-tail-compare-park** (invariant): A tail comparison that
+cannot read a key extent it requires MUST report equality, park the
+failure, and have the failure surfaced by every operation whose walk
+may have consumed the tie, before that operation's result is trusted.
+Parked ties make stored-key order non-strict within the affected
+walk; an operation never returns a silently wrong result under them.
+
 **REQ-format-key-extent-cut** (invariant): The resident/extent cut of an
 overflow key MUST fall at absolute key byte `T` regardless of the holding
 page's state, so that moving the key between pages carries the extent by

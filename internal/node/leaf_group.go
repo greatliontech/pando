@@ -13,34 +13,16 @@ func Groups(p []byte) int { return int(le.Uint16(p[4:])) }
 // when key precedes every restart (the key, if present, would then be
 // in no group; a lower-bound scan starts at group 0).
 func (l LeafInterleaved) SeekGroup(c *Config, page []byte, key []byte, tc TailCompare) int {
-	ce := c.contentEnd()
-	lo, hi, j := 0, pageRestarts(page)-1, -1
-	for lo <= hi {
-		m := int(uint(lo+hi) >> 1)
-		if ivlCmpRestart(page, int(le.Uint16(page[ce-restartSize*(m+1):])), key, tc) <= 0 {
-			j = m
-			lo = m + 1
-		} else {
-			hi = m - 1
-		}
-	}
-	return j
+	return phase1(page, func(g int) int {
+		return ivlCmpRestart(page, restartOff(c, page, g), key, tc)
+	})
 }
 
 // SeekGroup returns the last group whose restart key is <= key, or -1.
 func (l LeafSegregated) SeekGroup(c *Config, page []byte, key []byte, tc TailCompare) int {
-	ce := c.contentEnd()
-	lo, hi, j := 0, pageRestarts(page)-1, -1
-	for lo <= hi {
-		m := int(uint(lo+hi) >> 1)
-		if segCmpRestart(c, page, int(le.Uint16(page[ce-restartSize*(m+1):])), key, tc) <= 0 {
-			j = m
-			lo = m + 1
-		} else {
-			hi = m - 1
-		}
-	}
-	return j
+	return phase1(page, func(g int) int {
+		return segCmpRestart(c, page, restartOff(c, page, g), key, tc)
+	})
 }
 
 // DecodeGroup walks group j's entries in order — the same views and

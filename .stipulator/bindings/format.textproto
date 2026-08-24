@@ -207,3 +207,57 @@ bindings {
   role: BINDING_ROLE_TESTS
   shape_hash: "74dac5cd15bbb8717b1fc30b5a029b5dd58496fba6f5dfcba9bc1e4d7b6e7935"
 }
+
+bindings {
+  requirement_id: "REQ-format-tail-compare-park"
+  content_hash: "571901eefddb371666f6f89bd6ee62c723cfb126ad56d997012a814ebb8bd04d"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/tree.Tree.tc"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "78e0932fd05736e1bb6fd2a6c349e8778fcbaacc7e06e75cfdd662f71587352b"
+}
+
+bindings {
+  requirement_id: "REQ-format-tail-compare-park"
+  content_hash: "571901eefddb371666f6f89bd6ee62c723cfb126ad56d997012a814ebb8bd04d"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/tree.TestExtentCorruption"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "fca3dc73d0b10e2f9667cc98927aa64ce1cf0d0100e611fcb6f44e55a9edab35"
+}
+
+bindings {
+  requirement_id: "REQ-format-tail-compare-park"
+  content_hash: "571901eefddb371666f6f89bd6ee62c723cfb126ad56d997012a814ebb8bd04d"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/tree.TestOverflowExtentFailureSurfaces"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "6b498c3bfdacb9d0f413aa59c6bb7cd34d582eacce3f8e9c7cc6e91c38540852"
+}
+
+bindings {
+  requirement_id: "REQ-format-tail-compare-park"
+  content_hash: "571901eefddb371666f6f89bd6ee62c723cfb126ad56d997012a814ebb8bd04d"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/tree.TestOverflowBackwardTieFailureSurfaces"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "ca0fa844c724eff15fd9268193fa87add811bbed38c562365268d9cc852b6ef2"
+}
+
+bindings {
+  requirement_id: "REQ-format-tail-compare-park"
+  content_hash: "571901eefddb371666f6f89bd6ee62c723cfb126ad56d997012a814ebb8bd04d"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/node.TestBinarySearchBoundsAndTies"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "64b43f3dfe665b37493558c407d8adbd6ba4426e55e8e5cad41f58f6dd0455bc"
+}
+
+bindings {
+  requirement_id: "REQ-format-tail-compare-park"
+  content_hash: "571901eefddb371666f6f89bd6ee62c723cfb126ad56d997012a814ebb8bd04d"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/node.TestPhase1TieLandingNeverUndershoots"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "2bdb8be2b12bbefc73199f453ec7d1e1d6da53074342fa89e3f91f8d498ae60d"
+}

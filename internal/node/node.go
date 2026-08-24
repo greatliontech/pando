@@ -587,9 +587,42 @@ func compareLCP(a, b []byte) (cmp, l int) {
 	return 0, l
 }
 
+// binarySearch returns the first index in [0, n) whose element orders
+// >= the probe under cmp — the sign of element i against the probe —
+// and whether that element matched exactly. idx == n when every
+// element orders below the probe. A parked conservative tie (a tail
+// comparison that cannot read its key extent reports equality and
+// parks the failure) can make cmp zero at several indices; the exact
+// early exit then lands on an unspecified member of that tie run, and
+// callers trust the result only after checking the parked failure.
+func binarySearch(n int, cmp func(i int) int) (idx int, exact bool) {
+	lo, hi := 0, n-1
+	for lo <= hi {
+		m := int(uint(lo+hi) >> 1)
+		cc := cmp(m)
+		if cc == 0 {
+			return m, true
+		}
+		if cc < 0 {
+			lo = m + 1
+		} else {
+			hi = m - 1
+		}
+	}
+	return lo, false
+}
+
 // phase1 binary-searches the restart table for the last group whose
 // restart key is <= the probe. cmp must return the sign of group j's
-// restart key against the probe (overflow ties included).
+// restart key against the probe (overflow ties included). Not a
+// binarySearch adaptation: parked conservative ties make cmp
+// non-strict, and phase1's consumers rely on its overshoot bound —
+// the landing never undershoots the true position, because a parked
+// zero only ever stands in for a genuine sign and no group at or
+// below the true position can report > 0 (the merge cursor's
+// backward walk is reasoned from exactly that bound). Over a
+// contiguous zero run the bound concretizes to the run's last
+// member; scattered zeros may land earlier, still never below.
 func phase1(p []byte, cmp func(j int) int) int {
 	lo, hi, j := 0, pageRestarts(p)-1, -1
 	for lo <= hi {

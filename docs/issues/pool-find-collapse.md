@@ -1,7 +1,6 @@
 # Collapse the pool's judge and take into one find walk
 
-Lands: when a change set next modifies poolHas or poolTake's
-serve/judge logic (checkable at triage).
+Lands: 9 (consolidation-collapses plan).
 
 poolHas and poolTake now duplicate three mechanisms: the amortized
 normalization preamble, the conservative max-run certain-miss guard,

@@ -42,9 +42,8 @@ remains.)
 - **[pool-find-collapse](pool-find-collapse.md)** — poolHas and
   poolTake duplicate the norm preamble, the max-run guard, and the
   servable-fit scan; collapse into one `poolFind(n, mutate)` with the
-  two normalization triggers as an explicit parameter. *Lands: when a
-  change set next modifies poolHas or poolTake's serve/judge logic
-  (checkable at triage).*
+  two normalization triggers as an explicit parameter. *Lands: 9
+  (consolidation-collapses plan).*
 - **[subblock-production-tax](subblock-production-tax.md)** — chunk
   9's measurement of record for sub-block serving cost: at unit 2048
   the backlog plateaus (~44k entries) with physical-byte parity but a
@@ -64,7 +63,7 @@ remains.)
   surfaced (binarySearch twins, reset-body dedup, splice helper,
   Tree.writable(), DecodeAll-over-SepAt, ClassifyMeta-ok, no-window
   layering, test-side dedups), each an independent change set.
-  *Lands: user decision.*
+  *Lands: the active consolidation-collapses plan.*
 - **[deferred-close-out-campaigns](deferred-close-out-campaigns.md)**
   — the unit re-denomination closed with its full-tree campaign
   deferred by user decision; runBatch's 42 deliberately-open
@@ -74,5 +73,4 @@ remains.)
   `reusedUnits` is incremented on two disjoint paths (shard
   `allocSpan`, serial `register`) with the which-path rule only in
   comments; collapse to one counting point where the reuse verdict
-  is known. *Lands: when a change set next modifies the pager's
-  reuse accounting (checkable at triage).*
+  is known. *Lands: 10 (consolidation-collapses plan).*
