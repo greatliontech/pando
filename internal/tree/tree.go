@@ -182,12 +182,11 @@ func (t *Tree) ResetReader(cfg node.Config, leaf Leaf, branch Branch, root node.
 // decomposition is what write-amplification design work reads: which
 // class a tree's physical volume actually is (leaf rewrites,
 // interior/buffer churn, sidecars, overflow extents, bulk runs).
+// One column per unitKind, indexed by the kind; Snapshot's mapping
+// into the exported plain form is the only place the columns are
+// named.
 type UnitCounters struct {
-	Leaf     atomic.Uint64
-	Branch   atomic.Uint64 // all branch layouts — a buffered tree's interior churn lands here
-	Sidecar  atomic.Uint64
-	Overflow atomic.Uint64
-	Bulk     atomic.Uint64 // bulk-load runs (mixed content, leaf-dominated)
+	cols [kindCount]atomic.Uint64
 }
 
 // UnitKinds is one coherent reading of a UnitCounters — the
@@ -213,19 +212,12 @@ func (k UnitKinds) Total() uint64 {
 // instantaneous one — fine for counters that only grow.
 func (c *UnitCounters) Snapshot() UnitKinds {
 	return UnitKinds{
-		Leaf:     c.Leaf.Load(),
-		Branch:   c.Branch.Load(),
-		Sidecar:  c.Sidecar.Load(),
-		Overflow: c.Overflow.Load(),
-		Bulk:     c.Bulk.Load(),
+		Leaf:     c.cols[kindLeaf].Load(),
+		Branch:   c.cols[kindBranch].Load(),
+		Sidecar:  c.cols[kindSidecar].Load(),
+		Overflow: c.cols[kindOverflow].Load(),
+		Bulk:     c.cols[kindBulk].Load(),
 	}
-}
-
-// Total is the tree's whole attribution count. For a total that must
-// agree with a kinds reading, take ONE Snapshot and derive both from
-// it — two separate reads of a live counter set may disagree.
-func (c *UnitCounters) Total() uint64 {
-	return c.Snapshot().Total()
 }
 
 // unitKind names what a counting site produced its units as.
@@ -237,6 +229,13 @@ const (
 	kindSidecar
 	kindOverflow
 	kindBulk
+
+	// kindCount is the kind cardinality and MUST stay the trailing
+	// member: every kind above it gets a column automatically, and
+	// indexing cols is total over it (an out-of-range kind would
+	// panic on the write path). Snapshot must name a column for
+	// every kind — TestUnitKindColumnsComplete pins the identity.
+	kindCount
 )
 
 // kindOfType classifies a page's wire type byte for the shadow site,
@@ -268,18 +267,7 @@ func (t *Tree) countUnits(n int, k unitKind) {
 	if t.units == nil {
 		return
 	}
-	switch k {
-	case kindLeaf:
-		t.units.Leaf.Add(uint64(n))
-	case kindBranch:
-		t.units.Branch.Add(uint64(n))
-	case kindSidecar:
-		t.units.Sidecar.Add(uint64(n))
-	case kindOverflow:
-		t.units.Overflow.Add(uint64(n))
-	case kindBulk:
-		t.units.Bulk.Add(uint64(n))
-	}
+	t.units.cols[k].Add(uint64(n))
 }
 
 // allocNode allocates one node frame — a runUnits-long unit run

@@ -33,7 +33,7 @@ func TestUnitAttributionExact(t *testing.T) {
 	check := func(t *testing.T, m *memPager, ctr *UnitCounters, base baseline, phase string) baseline {
 		t.Helper()
 		handed := uint64(m.next - base.next)
-		total := ctr.Total()
+		total := ctr.Snapshot().Total()
 		counted := total - base.ctr
 		if counted != handed {
 			t.Fatalf("%s: kind columns advanced %d, pager handed out %d pages — a counting site is missing, names no kind, or over-counts", phase, counted, handed)
@@ -44,16 +44,17 @@ func TestUnitAttributionExact(t *testing.T) {
 	// each mask position: leaf, branch, sidecar, overflow, bulk.
 	kinds := func(t *testing.T, ctr *UnitCounters, phase string, leaf, branch, sidecar, overflow, bulk bool) {
 		t.Helper()
+		k := ctr.Snapshot()
 		for _, c := range []struct {
 			name string
 			want bool
 			got  uint64
 		}{
-			{"leaf", leaf, ctr.Leaf.Load()},
-			{"branch", branch, ctr.Branch.Load()},
-			{"sidecar", sidecar, ctr.Sidecar.Load()},
-			{"overflow", overflow, ctr.Overflow.Load()},
-			{"bulk", bulk, ctr.Bulk.Load()},
+			{"leaf", leaf, k.Leaf},
+			{"branch", branch, k.Branch},
+			{"sidecar", sidecar, k.Sidecar},
+			{"overflow", overflow, k.Overflow},
+			{"bulk", bulk, k.Bulk},
 		} {
 			if c.want && c.got == 0 {
 				t.Fatalf("%s: expected %s pages, counted none", phase, c.name)
@@ -94,11 +95,12 @@ func TestUnitAttributionExact(t *testing.T) {
 				other++
 			}
 		}
-		if ctr.Leaf.Load() != leaf || ctr.Branch.Load() != branch || ctr.Sidecar.Load() != sidecar {
+		k := ctr.Snapshot()
+		if k.Leaf != leaf || k.Branch != branch || k.Sidecar != sidecar {
 			t.Fatalf("%s: columns leaf=%d branch=%d sidecar=%d, census leaf=%d branch=%d sidecar=%d — a counting site names the wrong kind",
-				phase, ctr.Leaf.Load(), ctr.Branch.Load(), ctr.Sidecar.Load(), leaf, branch, sidecar)
+				phase, k.Leaf, k.Branch, k.Sidecar, leaf, branch, sidecar)
 		}
-		if want := ctr.Overflow.Load() - heads; other != want {
+		if want := k.Overflow - heads; other != want {
 			t.Fatalf("%s: %d unclassified pages, want %d (extent content) — a fixture byte strayed into the type range or extent accounting drifted",
 				phase, other, want)
 		}
@@ -129,8 +131,8 @@ func TestUnitAttributionExact(t *testing.T) {
 		// Magnitude, not just presence: a shallow tree's shadows are
 		// overwhelmingly leaves — a leaf/branch misclassification at
 		// the shadow site inverts this.
-		if ctr.Leaf.Load() <= ctr.Branch.Load() {
-			t.Fatalf("plain overwrites: leaf=%d <= branch=%d — shadow-site classification inverted", ctr.Leaf.Load(), ctr.Branch.Load())
+		if k := ctr.Snapshot(); k.Leaf <= k.Branch {
+			t.Fatalf("plain overwrites: leaf=%d <= branch=%d — shadow-site classification inverted", k.Leaf, k.Branch)
 		}
 		// Extents: an exact page multiple and a non-multiple (the
 		// ceiling term), plus the head pages.
@@ -212,5 +214,22 @@ func TestUnitAttributionExact(t *testing.T) {
 			check(t, m, &ctr, base, "bulk load")
 			kinds(t, &ctr, "bulk load", false, false, false, false, true)
 		})
+	}
+}
+
+// TestUnitKindColumnsComplete pins the collapse's cardinality
+// identity: every recording column below kindCount surfaces through
+// Snapshot — a kind added without a Snapshot column, or a stale
+// kindCount, breaks the sum.
+func TestUnitKindColumnsComplete(t *testing.T) {
+	var ctr UnitCounters
+	var want uint64
+	for i := 0; i < int(kindCount); i++ {
+		v := uint64(1) << (4 * i) // distinct, non-overlapping digits
+		ctr.cols[i].Add(v)
+		want += v
+	}
+	if got := ctr.Snapshot().Total(); got != want {
+		t.Fatalf("Snapshot().Total() = %#x, want %#x — a kind column is missing from Snapshot or kindCount is stale", got, want)
 	}
 }

@@ -83,6 +83,11 @@ scheduling call — not slotted into the plan's chunks):
 - Chunk 12 note: `TestBufferedAPIsForeignPageSweep` is the sole
   killer of the buffered splice's type clause — the foreign-splice
   test subsumption must preserve that binding.
+- **`kindOfType`'s default arm duplicates the branch arms**: the
+  explicit `PageBranch*` cases and `default: return kindBranch` are
+  the same verdict, and no fixture builds an unlisted type — a
+  `default → kindLeaf` mutation would survive. Decide: keep the
+  documentation-shaped enumeration or pin the unknown-type policy.
 - **Two tiers of read-only refusal**: `internal/tree` carries its own
   write guards (`write.go`, `load.go`, `rangedel.go`, `drop.go`) with
   its own `tree.ErrReadOnly` sentinel, now unreachable through the

@@ -16,7 +16,7 @@ perf pair + profile slot for production-path chunks.
       `!isMeta` operand removed.
 - [x] 6. `Tree.writable()`: one read-only + scope guard for the six
       root Tx mutation entry points.
-- [ ] 7. Write-attribution single source: the five-name concept and the
+- [x] 7. Write-attribution single source: the five-name concept and the
       hand-duplicated atomic/plain column mirrors in `internal/tree/tree.go`.
 - [ ] 8. `walkFromCursor(f)`: one from-the-cursor chain iteration under
       `buildScanCands`, `maintPageReclaimable`, `walkListed`, `Pager.Metrics`.

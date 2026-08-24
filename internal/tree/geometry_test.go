@@ -125,7 +125,7 @@ func geometryWorkload(t *testing.T, lc layoutCase, spillDepth, unitSize, pageSiz
 	// Exact attribution at this geometry: no rollbacks ran, so the
 	// alloc-time counters equal the pager frontier — a node charging
 	// fewer units than its frame run breaks the identity.
-	if got, want := counters.Total(), uint64(m.next-1); got != want {
+	if got, want := counters.Snapshot().Total(), uint64(m.next-1); got != want {
 		t.Fatalf("attributed %d units, pager served %d", got, want)
 	}
 	tr := NewReader(cfg, lc.leaf, lc.branch, root, m)
