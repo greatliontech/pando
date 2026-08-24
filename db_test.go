@@ -1515,13 +1515,25 @@ func TestScopedRefusalAndIsolation(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		if err := tb.Put([]byte("x"), []byte("v")); !errors.Is(err, ErrOutOfScope) {
+		// The rendered refusals are public API surface: each entry
+		// point hands the shared gate its verb and the tree's name —
+		// pin the exact string every one of the six sites renders.
+		if err := tb.Put([]byte("x"), []byte("v")); !errors.Is(err, ErrOutOfScope) || !strings.HasSuffix(err.Error(), `write "b"`) {
 			return fmt.Errorf("out-of-scope write: %v", err)
 		}
-		if _, err := tx.CreateTree("c", TreeConfig{}); !errors.Is(err, ErrOutOfScope) {
+		if err := tb.Load(func() ([]byte, []byte, bool, error) { return nil, nil, false, nil }); !errors.Is(err, ErrOutOfScope) || !strings.HasSuffix(err.Error(), `write "b"`) {
+			return fmt.Errorf("out-of-scope load: %v", err)
+		}
+		if err := tb.DeleteRange(nil, nil); !errors.Is(err, ErrOutOfScope) || !strings.HasSuffix(err.Error(), `write "b"`) {
+			return fmt.Errorf("out-of-scope delete-range: %v", err)
+		}
+		if _, err := tb.Delete([]byte("x")); !errors.Is(err, ErrOutOfScope) || !strings.HasSuffix(err.Error(), `write "b"`) {
+			return fmt.Errorf("out-of-scope delete: %v", err)
+		}
+		if _, err := tx.CreateTree("c", TreeConfig{}); !errors.Is(err, ErrOutOfScope) || !strings.HasSuffix(err.Error(), `create "c"`) {
 			return fmt.Errorf("out-of-scope create: %v", err)
 		}
-		if err := tx.DropTree("b"); !errors.Is(err, ErrOutOfScope) {
+		if err := tx.DropTree("b"); !errors.Is(err, ErrOutOfScope) || !strings.HasSuffix(err.Error(), `drop "b"`) {
 			return fmt.Errorf("out-of-scope drop: %v", err)
 		}
 		return ta.Put([]byte("ok"), []byte("1"))

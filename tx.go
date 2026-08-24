@@ -178,9 +178,25 @@ type Tx struct {
 // declared scope.
 var ErrOutOfScope = errors.New("pando: tree outside the update's declared write scope")
 
-// inScope reports whether name is writable under this transaction.
-func (tx *Tx) inScope(name string) bool {
-	return tx.scope == nil || tx.scope[name]
+// writable is the one write gate every mutation entry point runs: nil
+// on a writable transaction whose scope covers name (nil scope = the
+// whole database), ErrReadOnly through a view, ErrOutOfScope (wrapped
+// with the verb and name) for an out-of-scope write. The refusal
+// construction lives in its own function so the happy path stays
+// inlinable at the callers (budget-checked: the gate must not put a
+// call on the value-mutation paths).
+func (tx *Tx) writable(verb, name string) error {
+	if tx.w != nil && (tx.scope == nil || tx.scope[name]) {
+		return nil
+	}
+	return tx.writeRefusal(verb, name)
+}
+
+func (tx *Tx) writeRefusal(verb, name string) error {
+	if tx.w == nil {
+		return ErrReadOnly
+	}
+	return fmt.Errorf("%w: %s %q", ErrOutOfScope, verb, name)
 }
 
 // reset re-points the pooled transaction at a view or the write state.
@@ -407,11 +423,8 @@ func (tx *Tx) Tree(name string) (*Tree, error) {
 // transaction: it commits with the batch or rolls back with the
 // closure.
 func (tx *Tx) CreateTree(name string, cfg TreeConfig) (*Tree, error) {
-	if tx.w == nil {
-		return nil, ErrReadOnly
-	}
-	if !tx.inScope(name) {
-		return nil, fmt.Errorf("%w: create %q", ErrOutOfScope, name)
+	if err := tx.writable("create", name); err != nil {
+		return nil, err
 	}
 	if _, open := tx.open[name]; open {
 		return nil, fmt.Errorf("%w: %q", ErrTreeExists, name)
@@ -488,11 +501,8 @@ func (tx *Tx) CreateTree(name string, cfg TreeConfig) (*Tree, error) {
 // invalid; the drop commits with the batch or rolls back with the
 // closure.
 func (tx *Tx) DropTree(name string) error {
-	if tx.w == nil {
-		return ErrReadOnly
-	}
-	if !tx.inScope(name) {
-		return fmt.Errorf("%w: drop %q", ErrOutOfScope, name)
+	if err := tx.writable("drop", name); err != nil {
+		return err
 	}
 	h, err := tx.Tree(name)
 	if err != nil {
@@ -526,11 +536,8 @@ func (t *Tree) Get(key []byte) (val []byte, ok bool, err error) {
 
 // Put stores val under key, replacing any existing value.
 func (t *Tree) Put(key, val []byte) error {
-	if t.tx.w == nil {
-		return ErrReadOnly
-	}
-	if !t.tx.inScope(t.name) {
-		return fmt.Errorf("%w: write %q", ErrOutOfScope, t.name)
+	if err := t.tx.writable("write", t.name); err != nil {
+		return err
 	}
 	return t.tx.poison(t.t.Put(key, val))
 }
@@ -546,11 +553,8 @@ func (t *Tree) Put(key, val []byte) error {
 // either leaves the transaction abort-only. Like every write, nothing
 // is visible until the transaction commits.
 func (t *Tree) Load(next func() (key, val []byte, ok bool, err error)) error {
-	if t.tx.w == nil {
-		return ErrReadOnly
-	}
-	if !t.tx.inScope(t.name) {
-		return fmt.Errorf("%w: write %q", ErrOutOfScope, t.name)
+	if err := t.tx.writable("write", t.name); err != nil {
+		return err
 	}
 	return t.tx.poison(t.t.Load(next))
 }
@@ -563,22 +567,16 @@ func (t *Tree) Load(next func() (key, val []byte, ok bool, err error)) error {
 // end; an empty range is a no-op. Like every write, nothing is
 // visible until the transaction commits.
 func (t *Tree) DeleteRange(lo, hi []byte) error {
-	if t.tx.w == nil {
-		return ErrReadOnly
-	}
-	if !t.tx.inScope(t.name) {
-		return fmt.Errorf("%w: write %q", ErrOutOfScope, t.name)
+	if err := t.tx.writable("write", t.name); err != nil {
+		return err
 	}
 	return t.tx.poison(t.t.DeleteRange(lo, hi))
 }
 
 // Delete removes key's entry; ok reports whether it existed.
 func (t *Tree) Delete(key []byte) (bool, error) {
-	if t.tx.w == nil {
-		return false, ErrReadOnly
-	}
-	if !t.tx.inScope(t.name) {
-		return false, fmt.Errorf("%w: write %q", ErrOutOfScope, t.name)
+	if err := t.tx.writable("write", t.name); err != nil {
+		return false, err
 	}
 	ok, err := t.t.Delete(key)
 	return ok, t.tx.poison(err)

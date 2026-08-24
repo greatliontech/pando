@@ -83,6 +83,11 @@ scheduling call — not slotted into the plan's chunks):
 - Chunk 12 note: `TestBufferedAPIsForeignPageSweep` is the sole
   killer of the buffered splice's type clause — the foreign-splice
   test subsumption must preserve that binding.
+- **Two tiers of read-only refusal**: `internal/tree` carries its own
+  write guards (`write.go`, `load.go`, `rangedel.go`, `drop.go`) with
+  its own `tree.ErrReadOnly` sentinel, now unreachable through the
+  public surface behind the root gate — decide defense-in-depth
+  (document the layering) or collapse.
 - **One slot-forging idiom in the pager tests**: `crash_test.go`'s
   `magicBytes()` hand-duplicates `internal/file`'s magic while
   `TestVersionGate`'s digest-coherent arm forges via

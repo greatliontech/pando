@@ -14,7 +14,7 @@ perf pair + profile slot for production-path chunks.
 - [x] 4. `DecodeAll` looping over `SepAt` in both branch layouts.
 - [x] 5. `ClassifyMeta` returns ok checked once; `DecodeMeta`'s dead
       `!isMeta` operand removed.
-- [ ] 6. `Tree.writable()`: one read-only + scope guard for the six
+- [x] 6. `Tree.writable()`: one read-only + scope guard for the six
       root Tx mutation entry points.
 - [ ] 7. Write-attribution single source: the five-name concept and the
       hand-duplicated atomic/plain column mirrors in `internal/tree/tree.go`.
