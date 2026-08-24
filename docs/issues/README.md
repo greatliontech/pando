@@ -1,8 +1,10 @@
 # Issues
 
-Deferred follow-ups. Each carries a `Lands:` trigger saying when it should
-be pulled in; a bare number names a chunk of the active plan
-(docs/plans/storage-strategies.md).
+Deferred follow-ups. Each carries a `Lands:` trigger saying when it
+should be pulled in: a checkable condition a triage gate can test, or
+`user decision`. (While a plan is active, a bare number may name one
+of its chunks; no plan is active now and no bare-number trigger
+remains.)
 
 - **Storage-strategy research program** (user direction, 2026-08-21:
   per-tree strategies under one commit/snapshot/reclamation plane,
@@ -11,12 +13,6 @@ be pulled in; a bare number names a chunk of the active plan
   decision is DECIDED, pando is protodb's sole engine; every
   direction runs the spike-first method with pre-stated kill
   criteria):
-  - **[per-tree-page-geometry](per-tree-page-geometry.md)** —
-    per-tree node geometry against COW granularity; KILL CRITERION
-    CLEARED at 2K, mechanism DECIDED (unit-denominated allocation,
-    specced; buddy retired by subsumption); remaining: the
-    implementation chunks and the adoption measurement. *Lands: 9
-    (the adoption measurement).*
   - **[index-leaf-encodings](index-leaf-encodings.md)** — trie and
     posting-run leaf layouts for space and scan locality (not
     COW-count). *Lands: user decision.*

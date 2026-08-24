@@ -119,6 +119,14 @@ Era marks: every r2 BATCH-trace leg echoes index-churn/index-val
 (bulk-mode legs run no batch trace and carry neither knob); batch
 runs without those echoes predate the axes.
 
+## c9* — the r3 geometry adoption collection (GEOMETRY.md)
+
+The in-engine adoption measurement that RETIRED the small-node index
+direction: per-tree geometry arms (base 4K, 2K index at depths
+8/12/16, the pairing variants) at the canonical d8 workload, single
+run per arm, reclaim series riding the write arms. The verdict and
+its analysis: GEOMETRY.md in this directory.
+
 ## geomtax-* — the page-size scan-tax legs (post-r2)
 
 The engine-tier read-tax measurement for the page-geometry

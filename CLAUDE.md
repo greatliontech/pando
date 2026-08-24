@@ -39,11 +39,15 @@ per-tree buffering under a registry-persisted depth bound; depth 8
 is the measured knee) is landed, the swap decision is DECIDED (pando is protodb's sole
 engine), and the engine build is complete — the r2 reference
 baseline and its synthesis live in comparebench/results/ (JOINT.md).
-The active plan is docs/plans/storage-strategies.md under the
-first-principles charter; the strategy-seam spec is landed
-(docs/specs/storage-strategies.md — the seam contract, the shape
-vocabulary, the per-shape floor analyses), and research directions
-are scheduled from the issues ledger by user decision.
+The storage-strategies plan is CLOSED (chunks 1-9 landed; per-tree
+node geometry is live public capability — registry NodeSizeExp,
+node-run serving, whole-run walks, units 1024-4096 — while the
+small-node index ADOPTION — 2K measured, 1K by domination —
+retired by its own criterion: the byte and scan-tax clauses have an
+empty conjunction at production shape,
+comparebench/results/GEOMETRY.md). The strategy-seam spec stands
+(docs/specs/storage-strategies.md); further research directions are
+scheduled from the issues ledger by user decision.
 
 ## Repo map
 

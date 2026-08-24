@@ -121,9 +121,11 @@ of physical) — the scattered-tiny-entry shape. The tuned d8 arm
 cuts it to 412,212 (~15% of a 2.68M total; whole-arm amp -31%).
 The residual gap to Pebble is the remaining index share plus the
 COW page floor on data versions — the shape classes the
-storage-strategy research program targets (per-tree geometry,
-leaf encodings, the log-structured index shape), each gated by a
-pre-stated kill criterion against this baseline.
+storage-strategy research program targets (leaf encodings, the
+log-structured index shape; per-tree small-node geometry RAN its
+gate and RETIRED — the byte and scan-tax clauses have an empty
+conjunction, GEOMETRY.md), each gated by a pre-stated kill
+criterion against this baseline.
 
 ## Standing caveats (carried in every results file)
 
