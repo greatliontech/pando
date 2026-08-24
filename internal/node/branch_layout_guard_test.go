@@ -5,9 +5,39 @@ import (
 	"testing"
 )
 
-// guardCfg is the guard tests' config, derived from the corpus
-// default (checksums on, so the shifted contentEnd runs too).
-func guardCfg() *Config { return testConfig(0) }
+// The guard tests run the corpus-default testConfig (checksums on,
+// so the shifted contentEnd runs too).
+
+// exactFitKey searches for a key whose plain cell lands the fit
+// relation on EQUALITY over a BUILT page's current occupancy — nil
+// when no length in [1, 400) constructs it (always nil on an unbuilt
+// page: the empty-page CellTop convention reads 0 there).
+func exactFitKey(cfg *Config, page []byte, fill byte) []byte {
+	bs := branchStart(cfg)
+	n := pageCount(page)
+	top := cellTop(page)
+	for kl := 1; kl < 400; kl++ {
+		k := append([]byte("zzz-"), bytes.Repeat([]byte{fill}, kl)...)
+		if bs+plainDirEntry*(n+1) == top-plainCellSize(cfg, Sep{Key: k}) {
+			return k
+		}
+	}
+	return nil
+}
+
+// fillSeps builds n distinct fixed-length separators — the fixture
+// stream the fit tests saturate pages with; last is the key's final
+// varied byte.
+func fillSeps(n int, last byte) []Sep {
+	var seps []Sep
+	for i := 0; i < n; i++ {
+		k := []byte("key-....-pad")
+		k[4], k[5] = byte('a'+i/26%26), byte('a'+i%26)
+		k[6], k[7] = byte('a'+i/676), last
+		seps = append(seps, Sep{Key: append([]byte(nil), k...), Ptr: UnitID(0x4142434445464700 + uint64(i))})
+	}
+	return seps
+}
 
 // dirtyPage returns a 0xAA-filled page buffer: the layouts' zero
 // writes are invisible on zeroed fixtures.
@@ -37,7 +67,7 @@ func mustPanic(t *testing.T, what string, fn func()) {
 // pages prove each zero and each panic-free positive comes from the
 // layout, not the fixture.
 func TestBranchLayoutForeignSweep(t *testing.T) {
-	cfg := guardCfg()
+	cfg := testConfig(0)
 	long := bytes.Repeat([]byte{0xBB}, 90)
 	seps := []Sep{
 		{Key: []byte("a-key"), Ptr: 0x0102030405060708},
@@ -156,15 +186,9 @@ func TestBranchLayoutForeignSweep(t *testing.T) {
 // NEXT separator provably not fitting; and a suffix-width build
 // starts from the empty bounds interval.
 func TestPlainBuildFitAndBounds(t *testing.T) {
-	cfg := guardCfg()
+	cfg := testConfig(0)
 	plain := BranchPlain{}
-	var seps []Sep
-	for i := 0; i < 300; i++ {
-		k := []byte("key-....-pad")
-		k[4], k[5] = byte('a'+i/26%26), byte('a'+i%26)
-		k[6], k[7] = byte('a'+i/676), '0'
-		seps = append(seps, Sep{Key: append([]byte(nil), k...), Ptr: UnitID(0x4142434445464700 + uint64(i))})
-	}
+	seps := fillSeps(300, '0')
 	page := dirtyPage(cfg)
 	n := plain.Build(cfg, page, seps, 0x5152535455565758)
 	if n == 0 || n == len(seps) {
@@ -261,16 +285,7 @@ func TestPlainBuildFitAndBounds(t *testing.T) {
 	if nBase != n-1 {
 		t.Fatal("base build")
 	}
-	bs2 := branchStart(cfg)
-	topBase := cellTop(fitPage)
-	var exact []byte
-	for kl := 1; kl < 400; kl++ {
-		k := append([]byte("zzz-"), bytes.Repeat([]byte{'y'}, kl)...)
-		if bs2+plainDirEntry*(nBase+1) == topBase-plainCellSize(cfg, Sep{Key: k}) {
-			exact = k
-			break
-		}
-	}
+	exact := exactFitKey(cfg, fitPage, 'y')
 	if exact == nil {
 		t.Fatal("no exact-fit key length constructible")
 	}
@@ -288,7 +303,7 @@ func TestPlainBuildFitAndBounds(t *testing.T) {
 // SetChild rewriting the child of an extent-backed separator without
 // touching its key bytes.
 func TestPlainSpliceRoundTrips(t *testing.T) {
-	cfg := guardCfg()
+	cfg := testConfig(0)
 	plain := BranchPlain{}
 	base := []Sep{
 		{Key: []byte("b-key"), Ptr: 0x0102030405060708},
@@ -351,13 +366,7 @@ func TestPlainSpliceRoundTrips(t *testing.T) {
 	// The exact fit is accepted THROUGH InsertSep too: on a nearly
 	// full page, a key sized to land the relation on equality goes
 	// in — the same key one byte longer is refused first.
-	var fill []Sep
-	for i := 0; i < 300; i++ {
-		k := []byte("key-....-pad")
-		k[4], k[5] = byte('a'+i/26%26), byte('a'+i%26)
-		k[6] = byte('a' + i/676)
-		fill = append(fill, Sep{Key: append([]byte(nil), k...), Ptr: UnitID(0x4142434445464700 + uint64(i))})
-	}
+	fill := fillSeps(300, '.')
 	probe := make([]byte, cfg.PageSize)
 	nFull := plain.Build(cfg, probe, fill, 3)
 	if nFull == 0 || nFull == len(fill) {
@@ -367,17 +376,7 @@ func TestPlainSpliceRoundTrips(t *testing.T) {
 	if plain.Build(cfg, fresh, fill[:nFull-1], 3) != nFull-1 {
 		t.Fatal("near-full build")
 	}
-	fbs := branchStart(cfg)
-	fn := pageCount(fresh)
-	ftop := cellTop(fresh)
-	var exact []byte
-	for kl := 1; kl < 400; kl++ {
-		k := append([]byte("zzz-"), bytes.Repeat([]byte{'q'}, kl)...)
-		if fbs+plainDirEntry*(fn+1) == ftop-plainCellSize(cfg, Sep{Key: k}) {
-			exact = k
-			break
-		}
-	}
+	exact := exactFitKey(cfg, fresh, 'q')
 	if exact == nil {
 		t.Fatal("no exact-fit key length constructible")
 	}
@@ -502,7 +501,7 @@ func TestPlainSpliceRoundTrips(t *testing.T) {
 // two exits with the exact index and pointer; and prefix-carrying
 // pages decode and index full keys, extent-backed included.
 func TestSegregatedPrefixAndGateReturns(t *testing.T) {
-	cfg := guardCfg()
+	cfg := testConfig(0)
 	segr := BranchSegregated{}
 	// Empty page: below-first-child by convention.
 	ep := make([]byte, cfg.PageSize)

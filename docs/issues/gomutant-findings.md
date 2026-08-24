@@ -177,4 +177,10 @@ mechanisms with a specified reproducer) — the resumption of
 campaigns here should re-run that reproducer on whatever binary
 carries the fix.
 
+- `retarget` rewrites `oracleEvidence[].symbol` (fully qualified)
+  but not `compartmentLedger.declarations[].name` (bare test names) —
+  a rename leaves stale ledger declarations the next measure must
+  reconcile (observed on the TestBranchSpliceRefusesUnbuiltPage
+  rename; gomutant route).
+
 Lands: user decision (shipped upstream in batches)

@@ -27,7 +27,7 @@ perf pair + profile slot for production-path chunks.
       known (folds docs/issues/reused-units-single-counter.md).
 - [x] 11. The three "no map-write window" mechanisms: unify or document
       the layering.
-- [ ] 12. Test-side dedups: exact-fit key search, config helpers, the
+- [x] 12. Test-side dedups: exact-fit key search, config helpers, the
       subsumed foreign-splice test.
 - [ ] 13. Close-out: consolidation scan, ledger close-out
       (promote-then-delete for all three issue docs), plan deletion.

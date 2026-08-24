@@ -399,9 +399,12 @@ func TestBranchEmptiedCellTop64K(t *testing.T) {
 	}
 }
 
-// TestBranchSpliceRefusesForeignPage: splice on a zeroed or other-layout
-// page is refused, never fabricated.
-func TestBranchSpliceRefusesForeignPage(t *testing.T) {
+// TestBranchSpliceRefusesUnbuiltPage: splice on a zeroed, never-Built
+// page is refused, never fabricated — a distinct input class from the
+// other-layout pages TestBranchLayoutForeignSweep drives (which
+// subsumed this test's old cross-layout arms with strictly stronger
+// assertions than they carried).
+func TestBranchSpliceRefusesUnbuiltPage(t *testing.T) {
 	cfg := testConfig(0)
 	zero := make([]byte, cfg.PageSize)
 	for _, b := range branchLayouts() {
@@ -411,17 +414,6 @@ func TestBranchSpliceRefusesForeignPage(t *testing.T) {
 		if _, ok := b.DeleteSep(cfg, bytes.Clone(zero), []byte("k"), nil); ok {
 			t.Fatalf("%s: delete on zeroed page reported success", branchName(b))
 		}
-	}
-	// A plain page refused by the segregated splicer and vice versa.
-	plain := make([]byte, cfg.PageSize)
-	BranchPlain{}.Build(cfg, plain, []Sep{{Key: []byte("k"), Ptr: 1}}, 7)
-	if (BranchSegregated{}).InsertSep(cfg, plain, Sep{Key: []byte("m"), Ptr: 2}, nil) {
-		t.Fatal("segregated splicer accepted a plain page")
-	}
-	seg := make([]byte, cfg.PageSize)
-	BranchSegregated{}.Build(cfg, seg, []Sep{{Key: []byte("k"), Ptr: 1}}, 7)
-	if (BranchPlain{}).InsertSep(cfg, seg, Sep{Key: []byte("m"), Ptr: 2}, nil) {
-		t.Fatal("plain splicer accepted a segregated page")
 	}
 }
 

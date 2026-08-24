@@ -15,12 +15,6 @@ import (
 // Sink defeats dead-code elimination.
 var Sink uint64
 
-// benchConfig: 4 KiB pages with the checksum reserve, group target 16
-// (dense groups keep the group-scan paths visible in the numbers).
-func benchConfig(w int) *Config {
-	return &Config{PageSize: 4096, GroupTarget: 16, SuffixWidth: w, Checksums: true}
-}
-
 type benchFixture struct {
 	cfg  *Config
 	page []byte
@@ -29,7 +23,7 @@ type benchFixture struct {
 }
 
 func benchBuild(l leaf, c Corpus) benchFixture {
-	cfg := benchConfig(c.SuffixWidth)
+	cfg := testConfig(c.SuffixWidth)
 	page := make([]byte, cfg.PageSize)
 	n := l.Build(cfg, page, c.Entries)
 	f := benchFixture{cfg: cfg, page: page}
@@ -115,7 +109,7 @@ func BenchmarkScan(b *testing.B) {
 func BenchmarkSplice(b *testing.B) {
 	for _, c := range []Corpus{dnsCorpus(3000), hlcCorpus(3000), randomCorpus(3000)} {
 		for _, l := range leafLayouts() {
-			cfg := benchConfig(c.SuffixWidth)
+			cfg := testConfig(c.SuffixWidth)
 			probe := make([]byte, cfg.PageSize)
 			n := l.Build(cfg, probe, c.Entries)
 			var sc Scratch
@@ -156,7 +150,7 @@ func BenchmarkSplice(b *testing.B) {
 func BenchmarkBranchDescend(b *testing.B) {
 	for _, c := range sepCorpora() {
 		for _, l := range branchLayouts() {
-			cfg := benchConfig(0)
+			cfg := testConfig(0)
 			page := make([]byte, cfg.PageSize)
 			n := l.Build(cfg, page, c.Seps, 1)
 			if n < 8 {
@@ -188,7 +182,7 @@ func BenchmarkBranchDescend(b *testing.B) {
 func BenchmarkBranchDecode(b *testing.B) {
 	for _, c := range sepCorpora() {
 		for _, l := range branchLayouts() {
-			cfg := benchConfig(0)
+			cfg := testConfig(0)
 			page := make([]byte, cfg.PageSize)
 			n := l.Build(cfg, page, c.Seps, 1)
 			if n < 8 {
