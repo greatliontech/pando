@@ -62,6 +62,10 @@ scheduling call — not slotted into the plan's chunks):
   deliberate (profile-driven) duplicates of `phase1`'s loop.
 - **Region walks** at `internal/tree/maint.go` (~:182) and
   `internal/pager/rpl.go` (~:909) — lower confidence.
+- **One `bufGeom(c, page)`**: `bufWindow`, `fenceOff`, and `sidOff`
+  each independently derive `contentEnd - prefix - 8*count` from the
+  page header — three parallel derivations of one buffer-region
+  geometry.
 
 Lands: the active consolidation-collapses plan (items are
 independent and land one chunk at a time)

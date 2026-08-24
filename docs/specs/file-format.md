@@ -384,7 +384,8 @@ the sorted run and an append never moves stored message bytes:
 **REQ-format-buffer-fence** (wire): A message buffer MAY carry a fence — a
 conservative key-prefix band of `MinLen` u8, `MaxLen` u8, and two 24-byte
 prefixes — that reads consult before searching the run; the fence widens
-on append and resets only when the buffer empties. The fence's presence
+on append and resets only when the buffer — including any linked
+sidecar chain — empties. The fence's presence
 is recorded in bit 0 of the page's flags byte, its validity in bit 2 —
 armed by the first widen, cleared by every reset — and the fence block
 sits directly below the pointer array.

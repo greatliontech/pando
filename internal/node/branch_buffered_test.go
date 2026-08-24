@@ -366,6 +366,20 @@ func TestBufferGoldenEncoding(t *testing.T) {
 	if string(page[hi+2:hi+7]) != "k-mmm" || string(page[hi+2+fenceLen:hi+7+fenceLen]) != "k-mmm" {
 		t.Fatal("fence prefixes wrong")
 	}
+	// The reset wire form: emptying the buffer zeroes the band lengths,
+	// clears the armed bit, and zeroes the run meta — the appended-state
+	// assertions above would all hold under a stale fence, so the reset
+	// bytes need their own pin.
+	l.ResetBuffer(cfg, page)
+	if page[1]&flagFenceArmed != 0 {
+		t.Fatal("fence still armed after reset")
+	}
+	if page[hi] != 0 || page[hi+1] != 0 {
+		t.Fatalf("fence lengths after reset: %d/%d", page[hi], page[hi+1])
+	}
+	if le.Uint16(page[hi-4:]) != 0 || le.Uint16(page[hi-2:]) != 0 {
+		t.Fatal("run meta not reset")
+	}
 }
 
 // FuzzBufferOps drives append/read/drain/link/spill cycles against a
@@ -1772,4 +1786,74 @@ func TestSepSpliceSidecarRefusalAndReinit(t *testing.T) {
 	if !bytes.Equal(wp, wSnap) {
 		t.Fatal("the refused full-page splice mutated the page")
 	}
+}
+
+// TestFenceDisarmsOnEveryReset pins REQ-format-buffer-fence's reset
+// clause on the wire: the armed bit clears and the band lengths zero on
+// every path that empties the buffer — ResetBuffer, DrainBuffer, and
+// DrainSpilled. A stale armed fence after a drain is conservative for
+// reads (the band only over-covers) which is exactly why nothing but
+// the encoding can pin it.
+func TestFenceDisarmsOnEveryReset(t *testing.T) {
+	l := BranchBuffered{}
+	assertDisarmed := func(t *testing.T, cfg *Config, page []byte, when string) {
+		t.Helper()
+		if page[1]&flagFenceArmed != 0 {
+			t.Fatalf("%s: fence still armed", when)
+		}
+		fb := fenceOff(cfg, page)
+		if page[fb] != 0 || page[fb+1] != 0 {
+			t.Fatalf("%s: band lengths (%d, %d) not reset", when, page[fb], page[fb+1])
+		}
+		if n := l.BufferCount(cfg, page); n != 0 {
+			t.Fatalf("%s: buffer holds %d messages", when, n)
+		}
+	}
+	arm := func(t *testing.T, cfg *Config, page []byte) {
+		t.Helper()
+		if !l.AppendMessage(cfg, page, Msg{Op: 1, Key: []byte("k-fence"), Val: []byte("v")}) {
+			t.Fatal("append refused")
+		}
+		if page[1]&flagFenceArmed == 0 {
+			t.Fatal("append did not arm the fence")
+		}
+	}
+
+	t.Run("ResetBuffer", func(t *testing.T) {
+		cfg := sidecarConfig(true)
+		page := newBufferedPage(t, cfg)
+		arm(t, cfg, page)
+		l.ResetBuffer(cfg, page)
+		assertDisarmed(t, cfg, page, "after ResetBuffer")
+	})
+	t.Run("DrainBuffer", func(t *testing.T) {
+		cfg := sidecarConfig(true)
+		page := newBufferedPage(t, cfg)
+		arm(t, cfg, page)
+		drained := 0
+		l.DrainBuffer(cfg, page, func(Msg) { drained++ })
+		if drained != 1 {
+			t.Fatalf("drained %d messages, want 1", drained)
+		}
+		assertDisarmed(t, cfg, page, "after DrainBuffer")
+	})
+	t.Run("DrainSpilled", func(t *testing.T) {
+		cfg := sidecarConfig(true)
+		page := newBufferedPage(t, cfg)
+		side := newEmptySidecar(cfg)
+		if !l.SetSidecar(cfg, page, side, UnitID(0xA1)) {
+			t.Fatal("SetSidecar refused")
+		}
+		// One message in each run, so the drain walks the merged path.
+		if !runAppend(side, sidecarRunLo, cfg.contentEnd(), Msg{Op: 1, Key: []byte("k-aaa"), Val: []byte("s")}) {
+			t.Fatal("sidecar append refused")
+		}
+		arm(t, cfg, page)
+		drained := 0
+		l.DrainSpilled(cfg, page, side, func(Msg) { drained++ })
+		if drained != 2 {
+			t.Fatalf("drained %d messages, want 2", drained)
+		}
+		assertDisarmed(t, cfg, page, "after DrainSpilled")
+	})
 }

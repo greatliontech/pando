@@ -39,7 +39,7 @@ bindings {
 
 bindings {
   requirement_id: "REQ-format-buffer-fence"
-  content_hash: "ade57b1c05fdc611cb95b462da5984cdf56ae18f1da21b479ce9173eeec8b8de"
+  content_hash: "37b0824f458d8a0592f3b54cb07a4b097db53c7d73087d723818d90d582646af"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/tree.TestBufferedPolicyDifferential"
   role: BINDING_ROLE_TESTS
@@ -260,4 +260,13 @@ bindings {
   symbol: "github.com/greatliontech/pando/internal/node.TestPhase1TieLandingNeverUndershoots"
   role: BINDING_ROLE_TESTS
   shape_hash: "2bdb8be2b12bbefc73199f453ec7d1e1d6da53074342fa89e3f91f8d498ae60d"
+}
+
+bindings {
+  requirement_id: "REQ-format-buffer-fence"
+  content_hash: "37b0824f458d8a0592f3b54cb07a4b097db53c7d73087d723818d90d582646af"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/node.TestFenceDisarmsOnEveryReset"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "2a5fd351821dfe0e9743eb5b47c23148b64f2d76e3bd96d0b0913871ed21049a"
 }

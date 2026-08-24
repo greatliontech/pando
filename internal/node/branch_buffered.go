@@ -209,11 +209,14 @@ func (l BranchBuffered) Build(c *Config, page []byte, ps []Sep, p0 UnitID) int {
 	if c.BufferFence {
 		page[1] |= flagBufferFence
 	}
-	l.initBuffer(c, page)
+	initBuffer(c, page)
 	return n
 }
 
-func (l BranchBuffered) initBuffer(c *Config, page []byte) {
+// initBuffer clears the in-page buffer bookkeeping — run emptied,
+// fence reset when present — the one reset body every buffer-emptying
+// path shares. A no-op on pages carrying no buffer window.
+func initBuffer(c *Config, page []byte) {
 	if _, hi, ok := bufWindow(c, page); ok {
 		runReset(page, hi)
 		if page[1]&flagBufferFence != 0 {
@@ -300,12 +303,7 @@ func (l BranchBuffered) ResetBuffer(c *Config, page []byte) (side UnitID, hadSid
 		side, hadSide = UnitID(le.Uint64(page[sidOff(c, page):])), true
 		page[1] &^= flagBufferSidecar
 	}
-	if _, hi, ok := bufWindow(c, page); ok {
-		runReset(page, hi)
-		if page[1]&flagBufferFence != 0 {
-			fenceReset(page, fenceOff(c, page))
-		}
-	}
+	initBuffer(c, page)
 	return side, hadSide
 }
 
@@ -332,10 +330,7 @@ func (l BranchBuffered) DrainBuffer(c *Config, page []byte, sink func(Msg)) {
 	for i := 0; i < cnt; i++ {
 		sink(runAt(page, lo, hi, i))
 	}
-	runReset(page, hi)
-	if page[1]&flagBufferFence != 0 {
-		fenceReset(page, fenceOff(c, page))
-	}
+	initBuffer(c, page)
 }
 
 // sidOff is the sidecar-id field's offset: top of the buffer region,
@@ -379,7 +374,7 @@ func (l BranchBuffered) SetSidecar(c *Config, page []byte, side []byte, id UnitI
 		return false
 	}
 	le.PutUint64(page[sidOff(c, page):], uint64(id))
-	l.initBuffer(c, page)
+	initBuffer(c, page)
 	return true
 }
 
@@ -415,7 +410,7 @@ func (l BranchBuffered) ClearSidecar(c *Config, page []byte, side []byte) bool {
 		return false
 	}
 	page[1] &^= flagBufferSidecar
-	l.initBuffer(c, page)
+	initBuffer(c, page)
 	return true
 }
 
@@ -537,6 +532,10 @@ func (l BranchBuffered) SpillMessage(c *Config, page []byte, side []byte, sc *Sc
 			panic("node: spill merge overflow despite capacity check")
 		}
 	}
+	// Not initBuffer: the fence deliberately stays armed — the buffer
+	// as a whole (in-page run plus sidecar) has not emptied. Widening
+	// the surviving band over m.Key below is conservative-correct and
+	// cheaper than reset-then-rearm.
 	runReset(page, hi)
 	if !runAppend(page, lo, hi, m) {
 		panic("node: append to emptied in-page run failed despite fit check")
@@ -588,11 +587,8 @@ func (l BranchBuffered) DrainSpilled(c *Config, page []byte, side []byte, sink f
 			j++
 		}
 	}
-	runReset(page, hi)
 	runReset(side, sideHi)
-	if page[1]&flagBufferFence != 0 {
-		fenceReset(page, fenceOff(c, page))
-	}
+	initBuffer(c, page)
 }
 
 // InsertSep on a buffered page requires an empty buffer and no linked
@@ -609,7 +605,7 @@ func (l BranchBuffered) InsertSep(c *Config, page []byte, s Sep, tc TailCompare)
 	if !segbInsertSepBody(c, page, s, tc) {
 		return false
 	}
-	l.initBuffer(c, page)
+	initBuffer(c, page)
 	return true
 }
 
@@ -625,6 +621,6 @@ func (l BranchBuffered) DeleteSep(c *Config, page []byte, key []byte, tc TailCom
 	if !segbDeleteSepBody(c, page, key, tc) {
 		return nil, false
 	}
-	l.initBuffer(c, page)
+	initBuffer(c, page)
 	return nil, true
 }
