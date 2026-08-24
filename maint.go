@@ -1017,3 +1017,24 @@ func (db *DB) defragStep(budget int, cadenced, accelerated bool) (DefragReport, 
 	db.stats.relocatedUnits.Add(uint64(rep.Moved))
 	return rep, err
 }
+
+// ReclaimMetrics is one reading of the reclaim economy — chain and
+// pool shape plus monotone work counters — the observability surface
+// behind the sub-block cost analysis. Diff consecutive readings for
+// per-window rates.
+type ReclaimMetrics = pager.ReclaimMetrics
+
+// ReclaimMetricsNow reads the reclaim economy, serialized on the
+// write path (between batches, where the in-memory and durable
+// cursors coincide). Two full O(chain) walks per call: an
+// observability call for sampled series — calling it per commit
+// reintroduces exactly the per-commit whole-chain cost the reclaim
+// design avoids.
+func (db *DB) ReclaimMetricsNow() (ReclaimMetrics, error) {
+	var m ReclaimMetrics
+	err := db.Update(func(tx *Tx) error {
+		m = db.p.Metrics()
+		return nil
+	})
+	return m, err
+}

@@ -230,8 +230,13 @@ type Pager struct {
 	// for a run's units, flushBump for a retiring block tail — from
 	// the committer or a shard worker's acquisition under allocMu;
 	// read at composeRPL after every worker has joined.
-	allocSeqs   map[node.UnitID]uint64
-	trackAllocs bool
+	allocSeqs map[node.UnitID]uint64
+
+	// Reclaim-economy work counters (Metrics; committer-owned,
+	// monotone over the open).
+	mPulls, mBlockedMoves        uint64
+	mFrontierAllocs, mPoolServes uint64
+	trackAllocs                  bool
 	// laggingReleased latches the tracking flag's false-going
 	// transition — the last lagging pin's release, the maintenance
 	// loop's acceleration edge (REQ-maint-loop). Committer-only,
@@ -641,8 +646,10 @@ type batchAlloc struct {
 // shard path.
 func (p *Pager) place(n int) (node.UnitID, bool) {
 	if id, ok := p.reclaimServe(n); ok {
+		p.mPoolServes++
 		return id, true
 	}
+	p.mFrontierAllocs++
 	id := p.highWater
 	p.highWater += node.UnitID(n)
 	return id, false

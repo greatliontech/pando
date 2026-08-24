@@ -58,6 +58,9 @@ func main() {
 	bulk := flag.Int("bulk", 0, "bulk-build mode: Load this many sorted pairs through the fresh-region builder and exit (the snapshot-install shape; rival: Pebble SST ingest)")
 	bulkPayload := flag.Int("bulk-payload", 512, "bulk mode: payload bytes per pair")
 	cpuProfile := flag.String("cpuprofile", "", "write a CPU profile of the run to this file (the whole process: batch loop, maintenance ticks, checkpoints)")
+	reclaimSeries := flag.String("reclaim-series", "", "write a per-sample reclaim-economy CSV (batch, latency-window p50, chain/pool shape, work-counter deltas) to this file — the sub-block cost-analysis surface; the sampling round-trips ride inside the run's elapsed time, so throughput is NOT comparable to a run without it")
+	nodeSize := flag.Int("node-size", 0, "node size in bytes for every tree EXCEPT the index tree (0 = the unit; must be unit x 2^k, at most 64KiB) — per-tree geometry: keeps non-index trees at the baseline node size while the unit drops")
+	indexNodeSize := flag.Int("index-node-size", 0, "node size in bytes for the INDEX tree (0 = the unit) — the geometry adoption axis; runs differing here are NOT index-volume-comparable")
 	flag.Parse()
 	if *cpuProfile != "" {
 		f, err := os.Create(*cpuProfile)
@@ -183,6 +186,24 @@ func main() {
 		}
 		return buffered
 	}
+	expFor := func(size int) uint8 {
+		if size == 0 {
+			return 0
+		}
+		if size%*pageSize != 0 {
+			must(fmt.Errorf("node size %d is not a multiple of the unit %d", size, *pageSize))
+		}
+		q := size / *pageSize
+		exp := uint8(0)
+		for q > 1 {
+			if q%2 != 0 {
+				must(fmt.Errorf("node size %d over unit %d is not a power-of-two multiple", size, *pageSize))
+			}
+			q /= 2
+			exp++
+		}
+		return exp
+	}
 	must(db.Update(func(tx *pando.Tx) error {
 		// The tree set derives from the trace's own keyspace table —
 		// versioned keyspaces get the suffix/epsilon config, the rest
@@ -193,6 +214,13 @@ func main() {
 			tc := pando.TreeConfig{}
 			if ks.Versioned() {
 				tc = cfgFor(ks)
+			}
+			// Per-tree node geometry: the index tree declares its own
+			// node size; every other tree keeps the baseline size.
+			if ks == trace.KSIndex {
+				tc.NodeSizeExp = expFor(*indexNodeSize)
+			} else {
+				tc.NodeSizeExp = expFor(*nodeSize)
 			}
 			if _, err := tx.CreateTree(trace.PandoTree(ks), tc); err != nil {
 				return err
@@ -241,6 +269,13 @@ func main() {
 		se = max(*batches/200, 1)
 	}
 	var sizes []harness.Sample
+	var reclaimCSV []string
+	var lastRM pando.ReclaimMetrics
+	var winLat harness.Latencies
+	if *reclaimSeries != "" {
+		reclaimCSV = append(reclaimCSV, "# row 0's deltas are since-open (creation included), not a window; p50 is the window before the sample (row 0 has none)")
+		reclaimCSV = append(reclaimCSV, "batch,p50,segments,listed_entries,listed_units,chain_entries,chain_units,markers,pool_runs,pool_units,pulls,blocked_moves,frontier_allocs,pool_serves")
+	}
 	for i := 0; i < *batches; i++ {
 		// The sample at i is PRE-batch (like sizeAtPin/sizeAtRelease),
 		// so the sample at pinBatch belongs to the during-pin window.
@@ -249,6 +284,18 @@ func main() {
 		if i%se == 0 {
 			st, _ := os.Stat(*path)
 			sizes = append(sizes, harness.Sample{Batch: i, Size: st.Size()})
+			if *reclaimSeries != "" {
+				m, err := db.ReclaimMetricsNow()
+				must(err)
+				reclaimCSV = append(reclaimCSV, fmt.Sprintf("%d,%s,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d",
+					i, winLat.PercentileStr(0.5),
+					m.Segments, m.ListedEntries, m.ListedUnits, m.ChainEntries, m.ChainUnits, m.Markers,
+					m.PoolRuns, m.PoolUnits,
+					m.Pulls-lastRM.Pulls, m.BlockedMoves-lastRM.BlockedMoves,
+					m.FrontierAllocs-lastRM.FrontierAllocs, m.PoolServes-lastRM.PoolServes))
+				lastRM = m
+				winLat = harness.Latencies{}
+			}
 		}
 		if i == pinBatch {
 			s, err := db.Snapshot()
@@ -326,6 +373,9 @@ func main() {
 			ckptLat.Add(time.Since(c0))
 		}
 		d := time.Since(t0)
+		if *reclaimSeries != "" {
+			winLat.Add(d)
+		}
 		switch {
 		case pinBatch < 0 || i < pinBatch:
 			preLat.Add(d)
@@ -686,6 +736,10 @@ func main() {
 	if *epsilon == "high" {
 		rep.Config["sidecar-depth"] = fmt.Sprintf("%d (spill chain bound — the deep-buffering axis; runs differing here are NOT write-amp-comparable)", *sidecarDepth)
 	}
+	if *nodeSize != 0 || *indexNodeSize != 0 {
+		rep.Config["node-size"] = fmt.Sprintf("%d (0 = the unit; non-index trees' node bytes)", *nodeSize)
+		rep.Config["index-node-size"] = fmt.Sprintf("%d (0 = the unit; the geometry adoption axis — runs differing here are NOT index-volume-comparable)", *indexNodeSize)
+	}
 	maps.Copy(rep.Config, harness.TraceConfig(tcfg))
 	rep.Config["read-phase"] = *readPhase
 	if *readPhase {
@@ -748,6 +802,10 @@ func main() {
 			harness.SlopeStr(sizes, 0, pinBatch-1), harness.SlopeStr(sizes, pinBatch, min(releaseBatch, *batches-1)), harness.SlopeStr(sizes, releaseBatch+1, *batches-1)))
 	} else if s, ok := harness.FitSlope(sizes, 0, *batches-1); ok {
 		rep.Extra = append(rep.Extra, fmt.Sprintf("growth-slope bytes/batch (least-squares): overall=%.0f", s))
+	}
+	if *reclaimSeries != "" {
+		must(os.WriteFile(*reclaimSeries, []byte(strings.Join(reclaimCSV, "\n")+"\n"), 0o644))
+		rep.Extra = append(rep.Extra, "reclaim-series="+*reclaimSeries)
 	}
 	if *seriesOut != "" {
 		must(harness.WriteSeries(*seriesOut, sizes))

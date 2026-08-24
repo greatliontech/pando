@@ -35,10 +35,11 @@ self-contained. Every item is a production change set of its own
   pass's completeness.
 - **Four copies of the from-the-cursor chain scan**: `buildScanCands`,
   `maintPageReclaimable`'s containing-entry walk, `walkListed`, and
-  `pairMates` each re-implement the segment/entry iteration from the
-  cursor with their own marker/cursor guards, three subtly different —
-  one `walkFromCursor(f)` collapses them (pairs with the filed
-  pool-find-collapse as the reclaim-serving dedup family).
+  `Pager.Metrics`' raw-chain walk each re-implement the segment/entry
+  iteration from the cursor with their own marker/cursor guards,
+  subtly different — one `walkFromCursor(f)` collapses them (pairs
+  with the filed pool-find-collapse as the reclaim-serving dedup
+  family).
 - **Test-side**: the exact-fit key search duplicated twice in the
   branch guard tests; three near-identical config helpers; the old
   foreign-splice test largely subsumed by the cross-layout sweep.

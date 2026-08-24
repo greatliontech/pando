@@ -6,15 +6,15 @@ import (
 	"github.com/greatliontech/pando/internal/node"
 )
 
-// TestSubBlockPairingClosesPhaseGap pins the sub-block serving tier's
-// convergence: single-page churn at a sub-block unit under a LIVE
-// lagging pin splits every acquired block into a used head and a
+// TestSubBlockPeelReserveClosesPhaseGap pins the sub-block serving
+// tier's convergence: single-page churn at a sub-block unit under a
+// LIVE lagging pin splits every acquired block into a used head and a
 // flushed remainder that list one batch apart — the coalescing phase
 // gap that grew the file one quartet per batch unboundedly (nothing
-// pin-blocked; pure phase). With mate pairing and the peel's
-// servable-block demand, the file reaches a steady state: high water
-// is EXACTLY flat over the second half of the run.
-func TestSubBlockPairingClosesPhaseGap(t *testing.T) {
+// pin-blocked; pure phase). With the peel's servable-block demand the
+// file reaches a steady state: high water is EXACTLY flat over the
+// second half of the run.
+func TestSubBlockPeelReserveClosesPhaseGap(t *testing.T) {
 	p, err := Open("", Options{UnitSize: 1024, MaxSize: 1 << 24, VFS: newMemVFS()})
 	if err != nil {
 		t.Fatal(err)
@@ -51,14 +51,14 @@ func TestSubBlockPairingClosesPhaseGap(t *testing.T) {
 	}
 }
 
-// TestSubBlockPairingConvergesFragChurn pins mate pairing against the
-// measured staggered-churn starvation (the frag witness): mixed-size
-// runs with half a generation retired one commit late, over a seeded
-// fragmented pool at a sub-block unit. Without pairing the width-1
-// pool runs accumulate linearly and the file grows with conservation
-// intact; with it the pool reaches a steady state — high water is
-// flat over the run's second half.
-func TestSubBlockPairingConvergesFragChurn(t *testing.T) {
+// TestSubBlockFragChurnConverges pins the measured staggered-churn
+// starvation (the frag witness): mixed-size runs with half a
+// generation retired one commit late, over a seeded fragmented pool
+// at a sub-block unit. Before the peel's servable-block demand the
+// width-1 pool runs accumulated linearly and the file grew with
+// conservation intact; now the pool reaches a steady state — high
+// water is flat over the run's second half.
+func TestSubBlockFragChurnConverges(t *testing.T) {
 	p, err := Open("", Options{UnitSize: 2048, MaxSize: 1 << 26, VFS: newMemVFSSized(1 << 26)})
 	if err != nil {
 		t.Fatal(err)
@@ -73,7 +73,6 @@ func TestSubBlockPairingConvergesFragChurn(t *testing.T) {
 	}
 	var gen1, gen2 []node.UnitID
 	var hwMid node.UnitID
-	hw0 := p.HighWater()
 	const iters = 2000
 	for i := 0; i < iters; i++ {
 		ids := make([]node.UnitID, 0, len(sizes))
@@ -105,72 +104,25 @@ func TestSubBlockPairingConvergesFragChurn(t *testing.T) {
 	}
 	// The seeded comb and the phase transient absorb in the first
 	// half; a small slack covers residual settling — divergence is
-	// hundreds of units per thousand iterations.
+	// hundreds of units per thousand iterations. (The transient
+	// itself is ~2150 units: the pool's own commit-cycling coalesces
+	// mates organically — the mate-pairing mechanism that once
+	// bounded it 17x tighter measured NET-HARMFUL at production
+	// churn and was removed; its blocked re-lists churned the chain
+	// for a ~0.2% mate-hit rate.)
 	if grew := int(p.HighWater() - hwMid); grew > 32 {
 		t.Fatalf("high water grew %d units over %d steady-state iterations — sub-block coalescing is starving", grew, iters/2)
-	}
-	// Mate pairing bounds the TRANSIENT: without it the same run
-	// converges only after ~17x the growth (measured 2150 vs 124
-	// units) behind a pool twice as deep — the phase gap absorbed
-	// slowly by luck instead of being closed.
-	if total := int(p.HighWater() - hw0); total > 500 {
-		t.Fatalf("high water grew %d units total — the pairing transient bound (~124 measured) is gone", total)
-	}
-}
-
-// TestPairMatesChargesTheBlockedBudget pins pairing's per-commit
-// bound: pairings charge the SAME blocked budget as blocked-entry
-// relocation (REQ-reclaim-consume: re-listed bytes bounded by budget x
-// entry size), so a batch facing more stranded pairs than the budget
-// pairs exactly up to it and leaves the rest listed for later commits.
-func TestPairMatesChargesTheBlockedBudget(t *testing.T) {
-	p, err := Open("", Options{UnitSize: 1024, MaxSize: 1 << 26, VFS: newMemVFSSized(1 << 26)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer p.Close()
-	// List one mate unit per block across MORE blocks than the budget:
-	// each commit retires the last unit of one block.
-	const pairs = rplBlockedBudget + 40
-	base, buf := p.AllocRun(4 * pairs)
-	for i := range buf {
-		buf[i] = 0x01
-	}
-	if err := p.Commit(base); err != nil {
-		t.Fatal(err)
-	}
-	for i := 0; i < pairs; i++ {
-		p.Retire(base + node.UnitID(4*i+3))
-		id, b := p.AllocRun(1)
-		b[0] = 0x01
-		if err := p.Commit(id); err != nil {
-			t.Fatal(err)
-		}
-	}
-	// Pool the three-unit fragments so every listed mate is wanted.
-	// WHITE-BOX: these pooled pages alias LIVE committed data, and
-	// pairMates is called outside a commit — sound only because
-	// nothing commits afterwards (the pager closes without another
-	// publish); adding a commit here would serve live pages.
-	for i := 0; i < pairs; i++ {
-		p.poolAdd(base+node.UnitID(4*i), 3)
-	}
-	p.pairMates()
-	charged := p.blockedUsed
-	if p.blockedUsed > rplBlockedBudget {
-		t.Fatalf("blocked budget overrun: %d > %d", p.blockedUsed, rplBlockedBudget)
-	}
-	if charged == 0 {
-		t.Fatal("no pairings at all: the fixture stranded nothing")
 	}
 }
 
 // TestBlockedRelistPreservesEmptyInterval pins the blocked-form
-// re-list transform's two classes: a pin-blocked entry's real interval
-// survives the cycle (original alloc), while an established-safe
-// entry (the empty interval — reachable through mate pairing) re-lists
-// EMPTY — freezing its alloc would fabricate a widening interval on
-// established-free pages and later pins would wrongly block them.
+// re-list transform's two classes (REQ-reclaim-consume): a
+// pin-blocked entry's real interval survives the cycle (original
+// alloc), while an established-safe entry re-lists EMPTY — freezing
+// its alloc would fabricate a widening interval on established-free
+// pages and later pins would wrongly block them. No producer hands
+// the transform an empty interval today; the transform carries the
+// rule.
 func TestBlockedRelistPreservesEmptyInterval(t *testing.T) {
 	real := relistBlocked(rplEntry{seq: 7, first: 40, count: 3, alloc: 4}, 9)
 	if real.seq != 9 || real.alloc != 4 {
@@ -211,4 +163,78 @@ func TestOpenExplicitUnitMismatchRefuses(t *testing.T) {
 	if p2.UnitSize() != 1024 {
 		t.Fatalf("unset unit adopted %d, want the file's 1024", p2.UnitSize())
 	}
+}
+
+// TestReclaimMetricsConsistency pins the observability surface the
+// sub-block cost analysis reads: between batches the filtered backlog
+// equals the published stat (one definition of "listed"), the raw
+// chain count bounds it from above, and the work counters are
+// monotone with serving activity accounted.
+func TestReclaimMetricsConsistency(t *testing.T) {
+	p, err := Open("", Options{UnitSize: 1024, MaxSize: 1 << 24, VFS: newMemVFS()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	var prev ReclaimMetrics
+	var prevPrev node.UnitID
+	for i := 0; i < 40; i++ {
+		id, b := p.AllocRun(1)
+		b[0] = 0x01
+		if prevPrev != 0 {
+			p.Retire(prevPrev)
+		}
+		prevPrev = id
+		if err := p.Commit(id); err != nil {
+			t.Fatal(err)
+		}
+		m := p.Metrics()
+		if m.ListedUnits != int(p.ListedUnits()) {
+			t.Fatalf("batch %d: Metrics.ListedUnits %d != published backlog %d — two definitions of listed", i, m.ListedUnits, p.ListedUnits())
+		}
+		if m.ChainEntries < m.ListedEntries || m.ChainUnits < m.ListedUnits {
+			t.Fatalf("batch %d: raw chain (%d/%d) below the filtered backlog (%d/%d)", i, m.ChainEntries, m.ChainUnits, m.ListedEntries, m.ListedUnits)
+		}
+		if m.Pulls < prev.Pulls || m.BlockedMoves < prev.BlockedMoves || m.FrontierAllocs < prev.FrontierAllocs || m.PoolServes < prev.PoolServes {
+			t.Fatalf("batch %d: a work counter went backwards", i)
+		}
+		prev = m
+	}
+	if prev.PoolServes == 0 && prev.FrontierAllocs == 0 {
+		t.Fatal("no demand was served at all: the fixture exercised nothing")
+	}
+
+	// The definitional probe: suppress one listed entry (WHITE-BOX, as
+	// a targeted take would; nothing commits after) and the two
+	// definitions must DIVERGE — Listed* filters suppression, Chain*
+	// does not. Without this the walks are identical by construction
+	// and the filtered-vs-raw drift this surface once shipped would
+	// pass unseen.
+	var victim rplEntry
+	p.walkListed(p.cursorSeg, p.cursorEnt, func(e rplEntry) {
+		if victim.count == 0 {
+			victim = e
+		}
+	})
+	if victim.count == 0 {
+		t.Fatal("fixture: nothing listed to suppress")
+	}
+	p.consumedMk[victim.key()] = struct{}{}
+	m := p.Metrics()
+	if m.ChainUnits <= m.ListedUnits {
+		t.Fatalf("suppressed entry: chain %d units must strictly exceed listed %d — the raw and filtered walks are not distinct", m.ChainUnits, m.ListedUnits)
+	}
+	if want := int(sumListedNow(p)); m.ListedUnits != want {
+		t.Fatalf("filtered walk %d units, canonical filtered walk says %d", m.ListedUnits, want)
+	}
+}
+
+// sumListedNow re-derives the filtered backlog from the in-memory
+// cursor — the test-side twin of the canonical walk, for probes taken
+// after white-box suppression (the published stat refreshes only at
+// publish).
+func sumListedNow(p *Pager) uint64 {
+	var n uint64
+	p.walkListed(p.cursorSeg, p.cursorEnt, func(e rplEntry) { n += uint64(e.count) })
+	return n
 }

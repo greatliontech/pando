@@ -307,10 +307,7 @@ func pinBlocked(e rplEntry, pins []uint64) bool {
 // 512 x 28B = 14KB, under four 4K pages) while a long pin cycles its
 // blocked set at checkpoint cadence. Exhausting it just stops the
 // batch's pulls early; the remaining blocked entries stay listed at
-// the cursor for later batches (FIFO preserved). A mate pairing
-// charges ONE budget unit but emits TWO entries (the blocked re-list
-// plus its marker), so the worst-case re-list bytes are budget x
-// 2 x entry size.
+// the cursor for later batches (FIFO preserved).
 const rplBlockedBudget = 512
 
 // pullResult is one pullOne outcome. The distinction pullEnd vs
@@ -392,11 +389,13 @@ func (p *Pager) pullOne() pullResult {
 				return pullBudget
 			}
 			p.blockedUsed++
+			p.mBlockedMoves++
 			p.blocked = append(p.blocked, e)
 			p.cursorEnt++
 			continue
 		}
 		p.poolAdd(e.first, int(e.count))
+		p.mPulls++
 		p.cursorEnt++
 		return pulled
 	}
@@ -505,10 +504,7 @@ func (p *Pager) MaintTailFree() bool {
 }
 
 // maintPageReclaimable reports whether one page is pool-held or
-// listed floor-eligible in the newest few segments. A mate-paired
-// page is suppressed AND unpooled between pairMates and adoption;
-// that window lives entirely inside Commit, which is what keeps this
-// walk (running outside the commit path) exact.
+// listed floor-eligible in the newest few segments.
 func (p *Pager) maintPageReclaimable(tip node.UnitID, getFloor func() uint64) bool {
 	for _, r := range p.poolRuns() {
 		if r.n > 0 && tip >= r.first && tip < r.first+node.UnitID(r.n) {
@@ -1050,21 +1046,6 @@ func (p *Pager) TakeLaggingReleased() bool {
 // fixed point is broken by peeling candidates BEFORE the remainder is
 // computed: the peel only removes pages from the remainder, and peeled
 // pages that end up unused are re-retired like any other pulled page.
-// pairMates closes the sub-block coalescing phase gap: a pooled
-// fragment whose block is completable only by units listed elsewhere
-// in the chain never meets them by FIFO luck — the two re-list into
-// alternating commits forever (the measured starvation:
-// BenchmarkUnitChurn frag arms). Pairing marker-consumes the listed
-// mate (REQ-reclaim-targeted's mid-chain consumption) and moves it to
-// the blocked re-list (REQ-reclaim-consume's interval-preserving
-// form: original AllocSeq, the consuming seq), so the pair lands in
-// ONE tail segment — and stays co-segmented every commit after (the
-// fragment re-lists as pool remainder, the mate re-cycles blocked
-// through relistBlocked, whose established-safe carve-out keeps an
-// empty interval empty across the cycle)
-// until the first chase that finds both eligible pools and merges
-// them into a servable whole block. Each pairing charges the blocked
-// budget exactly as a blocked-entry relocation.
 // relistBlocked is the blocked-form re-list transform: the entry
 // re-lists under the consuming commit's seq with its original alloc
 // preserved (REQ-reclaim-consume — the interval survives the cycle),
@@ -1072,9 +1053,12 @@ func (p *Pager) TakeLaggingReleased() bool {
 // interval), which re-lists empty: freezing its alloc while the seq
 // advances would fabricate a widening interval on pages a committed
 // state already established as free, and any later pin would wrongly
-// block them (REQ-reclaim-interval's empty-interval doctrine). The
-// exception is reachable only through mate pairing — pin-blocked
-// entries always carry alloc < seq.
+// block them (REQ-reclaim-interval's empty-interval doctrine,
+// REQ-reclaim-consume's established-safe re-list clause). The
+// interval rule refuses no empty interval, so today's one producer
+// (the pin-blocked cycle) always hands this transform alloc < seq;
+// the transform is the single blocked-relist point and carries the
+// rule so no future producer can violate it.
 func relistBlocked(e rplEntry, seq uint64) rplEntry {
 	if e.alloc >= e.seq {
 		e.alloc = seq
@@ -1083,65 +1067,8 @@ func relistBlocked(e rplEntry, seq uint64) rplEntry {
 	return e
 }
 
-func (p *Pager) pairMates() {
-	bu := node.UnitID(p.blockUnits())
-	if bu == 1 {
-		return
-	}
-	// Normalize first: un-merged adjacent appends would read as
-	// fragment edges wanting units that are already pooled — each a
-	// full chain scan that can never hit (pooled pages sit behind
-	// the cursor).
-	p.poolNorm()
-	// wanted: the block-completing unit adjacent to each fragment
-	// edge that stops short of its block boundary.
-	var wanted []node.UnitID
-	for _, r := range p.poolRuns() {
-		if r.n == 0 {
-			continue
-		}
-		if r.first%bu != 0 {
-			wanted = append(wanted, r.first-1)
-		}
-		if end := r.first + node.UnitID(r.n); end%bu != 0 {
-			wanted = append(wanted, end)
-		}
-	}
-	if len(wanted) == 0 {
-		return
-	}
-	for si := p.cursorSeg; si < len(p.rpl) && p.blockedUsed < rplBlockedBudget; si++ {
-		start := 0
-		if si == p.cursorSeg {
-			start = p.cursorEnt
-		}
-		for ei := start; ei < len(p.rpl[si].entries) && p.blockedUsed < rplBlockedBudget; ei++ {
-			e := p.rpl[si].entries[ei]
-			if e.isMarker() || p.consumedEntry(e) {
-				continue
-			}
-			hit := false
-			for _, w := range wanted {
-				if w >= e.first && w < e.first+node.UnitID(e.count) {
-					hit = true
-					break
-				}
-			}
-			if !hit {
-				continue
-			}
-			k := e.key()
-			p.consumedMk[k] = struct{}{}
-			p.pendingMk = append(p.pendingMk, k)
-			p.blocked = append(p.blocked, e)
-			p.blockedUsed++
-		}
-	}
-}
-
 func (p *Pager) composeRPL(seq uint64) rplUpdate {
 	defer p.evalAllocTracking()
-	p.pairMates()
 	// Pull for the peel before freezing the consumption overlay: the
 	// data path's demand-driven pulls leave nothing in the pool at
 	// compose time, and fresh-only segments would grow the file one

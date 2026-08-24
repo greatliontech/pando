@@ -49,6 +49,12 @@ be pulled in; a bare number names a chunk of the active plan
   two normalization triggers as an explicit parameter. *Lands: when a
   change set next modifies poolHas or poolTake's serve/judge logic
   (checkable at triage).*
+- **[subblock-production-tax](subblock-production-tax.md)** — chunk
+  9's measurement of record for sub-block serving cost: at unit 2048
+  the backlog plateaus (~44k entries) with physical-byte parity but a
+  ~1.8x throughput tax, and the index byte win measures -10.9%
+  (below the direction's criterion); pairing alternatives measured
+  and rejected. *Lands: user decision.*
 - **[gomutant-findings](gomutant-findings.md)** — every tool finding
   the mutation-triage sessions surfaced, gathered for batched
   upstream shipping (gomutant and gofresh routes marked per item):
