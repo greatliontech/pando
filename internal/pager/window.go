@@ -45,6 +45,26 @@ import (
 // misaligned run, open failure) is the slab path with identical
 // semantics.
 
+// Three mechanisms express "no map-write window", deliberately
+// layered — each answers a different question and none subsumes
+// another:
+//
+//   - vfsWindowsEnabled (per-build const, vfs_gate*.go — the dst
+//     rationale lives there): can this BUILD run the path at all?
+//     The const lets dead-code elimination drop the branches from
+//     dst binaries.
+//   - the windowedVFS assertion (AllocWindowFrames): does this VFS
+//     carry the capability? A plain vfs falls back to the slab path
+//     with identical semantics.
+//   - forceSlab (below): should this RUN refuse windows? A
+//     measurement and refusal-path override, set only by benchmarks
+//     and the refusal tests.
+//
+// The test-side memVFS.noWindows sits one level deeper still: an
+// implementing vfs whose WindowOpen refuses, exercising a
+// VFS-returned open failure and its pool-return path — the arm none
+// of the three above reach.
+
 // forceSlab, set by benchmarks, refuses every window so the slab path
 // can be measured against the window path on the same builder.
 var forceSlab = false

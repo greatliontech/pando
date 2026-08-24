@@ -46,6 +46,7 @@ type VFS interface {
 // the slab path's pwrite would return ENOSPC as an error. A vfs that
 // does not implement this (or a build that disables it) falls back to
 // the slab path with identical semantics.
+// (Second axis of the no-window layering documented in window.go.)
 type windowedVFS interface {
 	// OSPageSize is the protection granularity: a window's offset and
 	// length must be multiples of it, or mprotect would round the range

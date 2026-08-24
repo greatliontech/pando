@@ -100,6 +100,9 @@ scheduling call — not slotted into the plan's chunks):
   pinned behaviorally by the serving-invariant tests. `maintWindow`
   remains a fourth pool walk WITHOUT the clamp (belt gap, foreclosed
   by doRelease's run split) — a `clipHi` call there would close it.
+- **`forceSlab` is a mutable package global** with defer-restore at
+  three test sites — safe only because no caller is parallel;
+  pre-existing.
 - **The reclaim work counters' verdict-site discipline**: `place`'s
   `mPoolServes`/`mFrontierAllocs` and `pullFree`'s counters are
   written from both the committer and shard workers under `allocMu`

@@ -25,7 +25,7 @@ perf pair + profile slot for production-path chunks.
       sites; the shared servable-fit scan retired by measurement.
 - [x] 10. `reusedUnits` counted at one point where the reuse verdict is
       known (folds docs/issues/reused-units-single-counter.md).
-- [ ] 11. The three "no map-write window" mechanisms: unify or document
+- [x] 11. The three "no map-write window" mechanisms: unify or document
       the layering.
 - [ ] 12. Test-side dedups: exact-fit key search, config helpers, the
       subsumed foreign-splice test.
