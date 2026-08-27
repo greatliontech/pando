@@ -65,3 +65,8 @@ remains.)
 - **[check-red-fleet-sweep](check-red-fleet-sweep.md)** — stipulator check red on
   REQ-reclaim-range-delete, REQ-reclaim-targeted, REQ-strat-registry-config
   (fleet sweep 2026-08-27); undiagnosed. *Lands: with this repo's next change set (the check gate forces the diagnosis).*
+- **[check-stale-pins-fleet-sweep](check-stale-pins-fleet-sweep.md)** — check red
+  widened to 99 rows: stale content pins across the batch bindings plus
+  batch witnesses classified example-grade (fleet sweep 2026-08-27, second
+  run); undiagnosed. *Lands: with this repo's next change set (the check gate
+  forces the re-consent and the classification diagnosis).*
