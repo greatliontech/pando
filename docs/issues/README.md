@@ -62,3 +62,6 @@ remains.)
   deferred by user decision; runBatch's 42 deliberately-open
   survivors, the maintenance loop, and the pager package await
   resumption (with the xxh3 vouch). *Lands: user decision.*
+- **[check-red-fleet-sweep](check-red-fleet-sweep.md)** — stipulator check red on
+  REQ-reclaim-range-delete, REQ-reclaim-targeted, REQ-strat-registry-config
+  (fleet sweep 2026-08-27); undiagnosed. *Lands: with this repo's next change set (the check gate forces the diagnosis).*
