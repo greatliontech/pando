@@ -75,27 +75,35 @@ func BenchmarkTreePut(b *testing.B) {
 }
 
 // BenchmarkTreeDensePut is the density-gap workload: keys sharing a
-// 700-byte prefix in random order, so in-place inserts pack pages
-// denser than a target-cadence rebuild reproduces and most splits
-// escalate the group target before a pivot is found — the split
-// path's worst case, where the pivot search's cost is the cost.
+// long prefix in random order, so in-place inserts pack pages denser
+// than a target-cadence rebuild reproduces and most splits escalate
+// the group target before a pivot is found — the split path's worst
+// case, where the pivot search's cost is the cost. Two geometries: a
+// 4 KiB page under a 700-byte prefix, and a 64 KiB page under a
+// 1500-byte prefix, where a split's merged set runs to a thousand
+// entries and the candidate scan is longest.
 func BenchmarkTreeDensePut(b *testing.B) {
-	prefix := strings.Repeat("k", 700)
-	for _, lc := range layoutCases()[:2] {
-		b.Run(lc.name, func(b *testing.B) {
-			cfg := node.Config{PageSize: 4096, GroupTarget: 16}
-			m := newMemPager(cfg.PageSize)
-			tr := NewWriter(cfg, lc.leaf, lc.branch, 0, m, nil)
-			rng := rand.New(rand.NewPCG(1, 1))
-			b.ResetTimer()
-			for i := 0; i < b.N; i++ {
-				k := []byte(prefix + fmt.Sprintf("/%08d", rng.IntN(1<<24)))
-				if err := tr.Put(k, []byte("v")); err != nil {
-					b.Fatal(err)
+	for _, g := range []struct {
+		name       string
+		page, plen int
+	}{{"p4k-700", 4096, 700}, {"p64k-1500", 65536, 1500}} {
+		prefix := strings.Repeat("k", g.plen)
+		for _, lc := range layoutCases()[:2] {
+			b.Run(g.name+"/"+lc.name, func(b *testing.B) {
+				cfg := node.Config{PageSize: g.page, GroupTarget: 16}
+				m := newMemPager(cfg.PageSize)
+				tr := NewWriter(cfg, lc.leaf, lc.branch, 0, m, nil)
+				rng := rand.New(rand.NewPCG(1, 1))
+				b.ResetTimer()
+				for i := 0; i < b.N; i++ {
+					k := []byte(prefix + fmt.Sprintf("/%08d", rng.IntN(1<<24)))
+					if err := tr.Put(k, []byte("v")); err != nil {
+						b.Fatal(err)
+					}
 				}
-			}
-			b.ReportMetric(float64(tr.splitEscalations)/float64(b.N), "escalations/op")
-		})
+				b.ReportMetric(float64(tr.splitEscalations)/float64(b.N), "escalations/op")
+			})
+		}
 	}
 }
 
