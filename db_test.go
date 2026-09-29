@@ -3198,3 +3198,158 @@ func TestViewReleasesPinOnUnwind(t *testing.T) {
 		t.Fatalf("%d pins after the snapshot closed", n)
 	}
 }
+
+// TestNestedAcquisitionUnderPendingCloseRefuses pins
+// REQ-reclaim-close-drain's refusal for an acquisition issued from
+// INSIDE a live View while a Close is pending: the inner View and the
+// inner Update return ErrClosed at once. A blocking gate take would
+// wait on the pending Close, which waits on the outer View, which is
+// the goroutine issuing the inner call — a deadlock Close never
+// returns from, which is the timeout arm below.
+func TestNestedAcquisitionUnderPendingCloseRefuses(t *testing.T) {
+	db, _ := openTemp(t, Options{})
+	if err := db.Update(func(tx *Tx) error {
+		_, err := tx.CreateTree("t", TreeConfig{})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	started, gate := make(chan struct{}), make(chan struct{})
+	var innerView, innerUpdate error
+	outerDone := make(chan error, 1)
+	go func() {
+		outerDone <- db.View(func(tx *Tx) error {
+			close(started)
+			<-gate
+			// Close is pending or about to be: loop until the refusal
+			// arrives (each nil result means the Close had not yet
+			// reached the gate); a blocking take never returns from
+			// the first call made under the pending Close.
+			deadline := time.Now().Add(5 * time.Second)
+			for innerView == nil {
+				innerView = db.View(func(*Tx) error { return nil })
+				if innerView == nil && time.Now().After(deadline) {
+					return errors.New("the Close never became pending")
+				}
+			}
+			innerUpdate = db.Update(func(*Tx) error { return nil })
+			return nil
+		})
+	}()
+	<-started
+	closeDone := make(chan error, 1)
+	go func() { closeDone <- db.Close() }()
+	// Let the Close reach the gate before the inner calls start.
+	time.Sleep(20 * time.Millisecond)
+	close(gate)
+	select {
+	case err := <-closeDone:
+		if err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("a nested acquisition deadlocked against the pending Close")
+	}
+	if err := <-outerDone; err != nil {
+		t.Fatal(err)
+	}
+	if !errors.Is(innerView, ErrClosed) {
+		t.Fatalf("nested View under a pending Close = %v, want ErrClosed", innerView)
+	}
+	if !errors.Is(innerUpdate, ErrClosed) {
+		t.Fatalf("nested Update under a pending Close = %v, want ErrClosed", innerUpdate)
+	}
+}
+
+// TestNestedSnapshotAcquisitionsUnderPendingCloseRefuse pins the same
+// refusal on the two snapshot-side gates: DB.Snapshot issued from
+// inside a live View while DB.Close is pending, and Snapshot.View
+// issued from inside a live Snapshot.View while that snapshot's Close
+// is pending. Each returns its closed error at once; the timeout arms
+// are what a blocking take fails.
+func TestNestedSnapshotAcquisitionsUnderPendingCloseRefuse(t *testing.T) {
+	// Snapshot.View nested under a pending Snapshot.Close.
+	db, _ := openTemp(t, Options{})
+	sn, err := db.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	started, gate := make(chan struct{}), make(chan struct{})
+	var inner error
+	outerDone := make(chan error, 1)
+	go func() {
+		outerDone <- sn.View(func(*Tx) error {
+			close(started)
+			<-gate
+			deadline := time.Now().Add(5 * time.Second)
+			for inner == nil {
+				inner = sn.View(func(*Tx) error { return nil })
+				if inner == nil && time.Now().After(deadline) {
+					return errors.New("the snapshot Close never became pending")
+				}
+			}
+			return nil
+		})
+	}()
+	<-started
+	closeDone := make(chan error, 1)
+	go func() { closeDone <- sn.Close() }()
+	time.Sleep(20 * time.Millisecond)
+	close(gate)
+	select {
+	case err := <-closeDone:
+		if err != nil {
+			t.Fatalf("Snapshot.Close: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("a nested Snapshot.View deadlocked against the pending Snapshot.Close")
+	}
+	if err := <-outerDone; err != nil {
+		t.Fatal(err)
+	}
+	if !errors.Is(inner, ErrSnapshotClosed) {
+		t.Fatalf("nested Snapshot.View under a pending Close = %v, want ErrSnapshotClosed", inner)
+	}
+
+	// DB.Snapshot issued from inside a View under a pending DB.Close.
+	started, gate = make(chan struct{}), make(chan struct{})
+	var acquire error
+	outerDone = make(chan error, 1)
+	go func() {
+		outerDone <- db.View(func(*Tx) error {
+			close(started)
+			<-gate
+			deadline := time.Now().Add(5 * time.Second)
+			for acquire == nil {
+				var got *Snapshot
+				got, acquire = db.Snapshot()
+				if acquire == nil {
+					got.Close() // the Close had not reached the gate yet
+					if time.Now().After(deadline) {
+						return errors.New("the Close never became pending")
+					}
+				}
+			}
+			return nil
+		})
+	}()
+	<-started
+	closeDone = make(chan error, 1)
+	go func() { closeDone <- db.Close() }()
+	time.Sleep(20 * time.Millisecond)
+	close(gate)
+	select {
+	case err := <-closeDone:
+		if err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("a nested Snapshot acquisition deadlocked against the pending Close")
+	}
+	if err := <-outerDone; err != nil {
+		t.Fatal(err)
+	}
+	if !errors.Is(acquire, ErrClosed) {
+		t.Fatalf("Snapshot() under a pending Close = %v, want ErrClosed", acquire)
+	}
+}

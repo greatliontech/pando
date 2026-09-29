@@ -2,7 +2,6 @@ package pando
 
 import (
 	"errors"
-	"sync"
 
 	"github.com/greatliontech/pando/internal/pager"
 )
@@ -28,23 +27,22 @@ type Snapshot struct {
 	db     *DB
 	s      *pager.Snap
 	stripe int
-	// mu mirrors the DB's close gate at snapshot scope: Views hold it
-	// shared for their whole closure so a concurrent Close cannot
-	// drop the pin mid-read (the pin is what keeps reuse away from
-	// this state's pages while borrowed slices are live).
-	mu     sync.RWMutex
-	closed bool
+	// gate is the engine's close gate at snapshot scope: Views enter
+	// it for their whole closure so a concurrent Close cannot drop
+	// the pin mid-read (the pin is what keeps reuse away from this
+	// state's pages while borrowed slices are live), and a View
+	// nested inside a View under a pending Close is refused at once
+	// rather than deadlocked (see closeGate).
+	gate closeGate
 }
 
 // Snapshot pins the newest committed state and returns the handle.
-// Refused once Close has begun (REQ-reclaim-close-drain: new
-// acquisitions refuse once closing begins).
+// Refused, at once, once Close has begun (REQ-reclaim-close-drain).
 func (db *DB) Snapshot() (*Snapshot, error) {
-	db.closeMu.RLock()
-	defer db.closeMu.RUnlock()
-	if db.closed {
+	if !db.gate.enter() {
 		return nil, ErrClosed
 	}
+	defer db.gate.exit()
 	s, stripe := pinSnap(db.committed.Load)
 	db.snapGate.Add(1)
 	return &Snapshot{db: db, s: s, stripe: stripe}, nil
@@ -55,13 +53,15 @@ func (sn *Snapshot) Seq() uint64 { return sn.s.Seq() }
 
 // View runs fn against the snapshot's state. Borrowed slices obey the
 // usual closure lifetime; the snapshot itself outlives any number of
-// Views until Close.
+// Views until Close. Reads nested inside fn belong on fn's own Tx; a
+// View issued from inside fn once this snapshot's Close is pending
+// returns ErrSnapshotClosed at once rather than deadlocking against
+// it.
 func (sn *Snapshot) View(fn func(*Tx) error) error {
-	sn.mu.RLock()
-	defer sn.mu.RUnlock()
-	if sn.closed {
+	if !sn.gate.enter() {
 		return ErrSnapshotClosed
 	}
+	defer sn.gate.exit()
 	return sn.db.runView(sn.s, fn)
 }
 
@@ -69,13 +69,13 @@ func (sn *Snapshot) View(fn func(*Tx) error) error {
 // after it, Views refuse and the engine's close (and reclamation past
 // this state) may proceed.
 func (sn *Snapshot) Close() error {
-	sn.mu.Lock()
-	defer sn.mu.Unlock()
-	if sn.closed {
-		return nil
-	}
-	sn.closed = true
-	sn.s.Release(sn.stripe)
-	sn.db.snapGate.Done()
+	// The release runs inside the shut: no View is inside and none can
+	// enter, and a concurrent Close that loses returns only after the
+	// pin is gone — after Close, the engine's close and reclamation
+	// past this state may proceed, whichever caller's Close it was.
+	sn.gate.shut(func() {
+		sn.s.Release(sn.stripe)
+		sn.db.snapGate.Done()
+	})
 	return nil
 }

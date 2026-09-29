@@ -399,8 +399,10 @@ re-enters them.
 
 **REQ-reclaim-close-drain** (behavior): Closing the engine MUST NOT
 invalidate a live snapshot's borrowed slices: close completes only
-after every pin releases — new acquisitions refuse once closing
-begins, and the file is unmapped only after the last release. A
+after every pin releases — new acquisitions refuse, without waiting
+on the close, once closing begins (a close still waiting on live
+closures included), and the file is unmapped only after the last
+release. A
 close that would otherwise hang on a leaked pin is the caller's
 defect surfaced, never a torn read.
 

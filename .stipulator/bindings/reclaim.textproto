@@ -53,8 +53,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-reclaim-close-drain"
-  content_hash: "84cd11179bd399152306e150b1be6e2dfc1fc0758378eaa0c1d07d89611ea181"
-  source_hash: "977e8a584f7f33f467cfd227e5c749992bbf261ec3eb439832dae1a04c6ecaa6"
+  content_hash: "a452a0a540e1eaeee1835dafc55ada4bc917520a72b1ee723907be02f3ce1fc3"
+  source_hash: "f12ad0cdd86f7d042d54e14a3cc80b7b2c097650b3950dc0110b101494d9cb10"
   backend: "go"
   symbol: "github.com/greatliontech/pando.DB.Close"
   role: BINDING_ROLE_IMPLEMENTS
@@ -63,8 +63,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-reclaim-close-drain"
-  content_hash: "84cd11179bd399152306e150b1be6e2dfc1fc0758378eaa0c1d07d89611ea181"
-  source_hash: "977e8a584f7f33f467cfd227e5c749992bbf261ec3eb439832dae1a04c6ecaa6"
+  content_hash: "a452a0a540e1eaeee1835dafc55ada4bc917520a72b1ee723907be02f3ce1fc3"
+  source_hash: "f12ad0cdd86f7d042d54e14a3cc80b7b2c097650b3950dc0110b101494d9cb10"
   backend: "go"
   symbol: "github.com/greatliontech/pando.TestSnapshotDrainGatesClose"
   role: BINDING_ROLE_TESTS
@@ -379,4 +379,24 @@ bindings {
   symbol: "github.com/greatliontech/pando.TestViewReleasesPinOnUnwind"
   role: BINDING_ROLE_TESTS
   shape_hash: "8f5627e61f62767ec2043e8d1c4cc54b96608626af27030b9d6325014689f930"
+}
+
+bindings {
+  requirement_id: "REQ-reclaim-close-drain"
+  content_hash: "a452a0a540e1eaeee1835dafc55ada4bc917520a72b1ee723907be02f3ce1fc3"
+  source_hash: "f12ad0cdd86f7d042d54e14a3cc80b7b2c097650b3950dc0110b101494d9cb10"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestNestedAcquisitionUnderPendingCloseRefuses"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "838172e1c824ac327e45f3ded906a7501897fed9026b928b4481757fcd24777e"
+}
+
+bindings {
+  requirement_id: "REQ-reclaim-close-drain"
+  content_hash: "a452a0a540e1eaeee1835dafc55ada4bc917520a72b1ee723907be02f3ce1fc3"
+  source_hash: "f12ad0cdd86f7d042d54e14a3cc80b7b2c097650b3950dc0110b101494d9cb10"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestNestedSnapshotAcquisitionsUnderPendingCloseRefuse"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "1bf20c316375f6387d2dbeb34a86b407471999ac208fc7cb9927966db8353fbe"
 }

@@ -100,16 +100,15 @@ type DB struct {
 	treeUnits   map[string]*tree.UnitCounters
 	regUnits    tree.UnitCounters
 
-	// closeMu orders Update senders and live Views against Close: both
-	// hold the read side (Update for the send, View for the whole
-	// closure — borrowed slices reference the mapping, and Close unmaps
-	// it), Close flips closed under the write side. So once Close
-	// proceeds, no send can slip in after the committer's final drain (a
-	// bare select on the closing channel could: with buffer space both
-	// cases are ready and the send may win the race), and no View still
-	// holds mapping memory when the unmap happens.
-	closeMu sync.RWMutex
-	closed  bool
+	// gate orders Update senders and live Views against Close: both
+	// enter it (Update for the send, View for the whole closure —
+	// borrowed slices reference the mapping, and Close unmaps it),
+	// Close shuts it. So once Close proceeds, no send can slip in after
+	// the committer's final drain (a bare select on the closing channel
+	// could: with buffer space both cases are ready and the send may
+	// win the race), and no View still holds mapping memory when the
+	// unmap happens.
+	gate closeGate
 
 	stats dbStats
 }
@@ -282,13 +281,9 @@ func (db *DB) publishCatEntry(seq uint64, name string, ent catEntry) {
 // Close shuts the write path down and closes the file. In-flight
 // updates finish; queued ones that lost the race fail with ErrClosed.
 func (db *DB) Close() error {
-	db.closeMu.Lock()
-	if db.closed {
-		db.closeMu.Unlock()
+	if !db.gate.shut(nil) {
 		return ErrClosed
 	}
-	db.closed = true
-	db.closeMu.Unlock()
 	close(db.closing)
 	db.wg.Wait()
 	// After the committer drained, a loop operation in flight has
@@ -304,31 +299,33 @@ func (db *DB) Close() error {
 
 // View runs fn over a read-only snapshot of the latest committed state.
 // Borrowed slices returned by reads are valid until fn returns; Close
-// waits for live Views before unmapping. fn must not call Close, and
-// nesting Update inside a View can deadlock against a concurrent Close
-// — run writes from their own goroutine instead.
+// waits for live Views before unmapping. fn must not call Close. Reads
+// nested inside fn belong on fn's own Tx, which serves any tree at the
+// same pinned state; a View or Update issued from inside fn is not
+// refused, but once a Close is pending it returns ErrClosed at once
+// (never blocking on the Close that fn's own gate is holding up), and
+// a nested View would observe a newer state than fn does.
 func (db *DB) View(fn func(*Tx) error) error {
-	db.closeMu.RLock()
-	defer db.closeMu.RUnlock()
-	if db.closed {
+	if !db.gate.enter() {
 		return ErrClosed
 	}
+	defer db.gate.exit()
 	s, stripe := pinSnap(db.committed.Load)
 	// Deferred, not sequenced after runView: a panic or runtime.Goexit
 	// escaping fn unwinds through here, and a pin released only on
 	// the return path would stay held forever — silently, since the
-	// close gate's unlock above IS deferred, so Close would not even
-	// hang on it while reclamation never passed the dead pin. The
-	// order matters: registered after the gate's unlock, this release
-	// runs before it, so Close can never unmap under a raised pin.
+	// gate exit above IS deferred, so Close would not even hang on it
+	// while reclamation never passed the dead pin. The order matters:
+	// registered after the gate exit, this release runs before it, so
+	// Close can never unmap under a raised pin.
 	defer s.Release(stripe)
 	return db.runView(s, fn)
 }
 
 // runView is the shared read-closure lifecycle: pooled transaction
 // over a pinned state. The CALLER owns the pin and whatever gate
-// keeps it held across fn (closeMu for transient Views, the
-// snapshot's own mutex for long-lived ones).
+// keeps it held across fn (the engine's close gate for transient
+// Views, the snapshot's own gate for long-lived ones).
 func (db *DB) runView(s *pager.Snap, fn func(*Tx) error) error {
 	tx := db.viewPool.Get().(*Tx)
 	tx.reset(db, s, nil, s.Root(), s.Meta().Seq)
@@ -380,15 +377,13 @@ func (db *DB) Update(fn func(*Tx) error) error {
 // enqueue submits one update to the write path and waits for its
 // batch's outcome, re-raising a closure panic in the caller.
 func (db *DB) enqueue(u *update) error {
-	db.closeMu.RLock()
-	if db.closed {
-		db.closeMu.RUnlock()
+	if !db.gate.enter() {
 		return ErrClosed
 	}
 	// The send may block on a full queue; the committer is still
-	// draining it (Close cannot pass closeMu until this send lands).
+	// draining it (Close cannot shut the gate until this send lands).
 	db.writeq <- u
-	db.closeMu.RUnlock()
+	db.gate.exit()
 	<-u.done
 	if u.panicVal != nil {
 		panic(u.panicVal)
@@ -406,7 +401,8 @@ func (db *DB) enqueue(u *update) error {
 // the batch) keep their relative order. Reads of trees a concurrent
 // closure writes see the start-of-batch state. A nil or empty scope
 // declares the empty set — the closure may read anything and write
-// nothing (use Update for the undeclared whole-database scope).
+// nothing (use Update for the undeclared whole-database scope). Like
+// Update, refused with ErrClosed at once under a pending Close.
 func (db *DB) UpdateScoped(scope []string, fn func(*Tx) error) error {
 	// The copy must stay non-nil even for an empty scope: a declared
 	// empty scope is a valid write-nothing declaration, not the
@@ -420,7 +416,8 @@ func (db *DB) UpdateScoped(scope []string, fn func(*Tx) error) error {
 // last anchor. Meaningful in anchored sync (where commits publish in
 // memory); in every-commit sync it is a no-op. Close checkpoints
 // implicitly — ErrClosed from a closing database is non-confirmation,
-// not non-durability.
+// not non-durability. Refused with ErrClosed at once under a pending
+// Close, like Update.
 func (db *DB) Checkpoint() error {
 	return db.enqueue(&update{checkpoint: true, done: make(chan struct{})})
 }
@@ -797,4 +794,53 @@ func (db *DB) runBatch(batch []*update) {
 		}
 		close(u.done)
 	}
+}
+
+// closeGate is the read-held closure gate the engine and every public
+// Snapshot close through: a closure enters on the read side for its
+// whole extent (borrowed slices reference state the close tears
+// down), the closer shuts the gate once after every closure that
+// entered has left, and an arrival under a pending or completed shut
+// is refused. Readers enter NON-BLOCKING: the RWMutex prefers a
+// pending writer, so a blocking take from inside a live closure would
+// wait on the shut that is waiting on that very closure — a deadlock;
+// refusing at once is the answer the blocked take would have received
+// after the shut anyway (REQ-reclaim-close-drain: new acquisitions
+// refuse, without waiting on the close, once closing begins).
+type closeGate struct {
+	mu     sync.RWMutex
+	closed bool
+}
+
+// enter takes the read side, refusing under a pending or completed
+// shut. A true return must be paired with exit.
+func (g *closeGate) enter() bool {
+	if !g.mu.TryRLock() {
+		return false
+	}
+	if g.closed {
+		g.mu.RUnlock()
+		return false
+	}
+	return true
+}
+
+func (g *closeGate) exit() { g.mu.RUnlock() }
+
+// shut waits for every closure that entered, then closes the gate and
+// runs onShut (nil allowed) before any later caller can return from
+// its own shut — so a losing concurrent closer returns only after the
+// winner's teardown, exactly as if it had run it. Reports whether this
+// call was the one that closed the gate.
+func (g *closeGate) shut(onShut func()) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.closed {
+		return false
+	}
+	g.closed = true
+	if onShut != nil {
+		onShut()
+	}
+	return true
 }
