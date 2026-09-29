@@ -1,0 +1,131 @@
+# protodb consumption asks — plan
+
+Source: docs/issues/single-open-enforcement.md,
+consumer-tree-enumeration.md, consumer-health-signal-contract.md,
+consumer-crash-fault-seam.md (the engine-side entries protodb's
+consumption contract filed), plus the engine-derived clone verb.
+Each chunk is one change set: Spec-first, the loop, DST gate, perf
+pair + profile slot where a production path moves. Dependency order:
+2 precedes 3 (which reuses 2.2's process-crash arm) and 7; 3–6 are
+otherwise independent.
+
+- [ ] 1. `stipulator check` green: the fleet-sweep reds diagnosed per
+      requirement (re-consent with bodies read, never blanket; the
+      example-vs-property witness classification decided per binding
+      — a property-class witness or an attested downgrade), every
+      violation row dispositioned. Folds check-red-fleet-sweep and
+      check-stale-pins-fleet-sweep by their own trigger.
+- [ ] 2. DST disk-fault axes, defect first:
+  - [ ] 2.1 triage gate.
+  - [ ] 2.2 the demonstrations, two schedules, each landing as a pin
+        whatever its verdict: (a) anchored — Updates published
+        unsynced, FailWriteback, a Checkpoint that fails,
+        HealWriteback, a Checkpoint that succeeds, CrashHost, reopen;
+        a recovered meta naming pages that never reached the platter
+        demonstrates the fault. (b) every-commit — a data barrier
+        that succeeds, a slot barrier that fails, Abort, then a
+        same-boot reopen (Close+Open, and a process-crash variant —
+        this introduces the DST tier's process-crash arm) that adopts the page-cached slot as durable, a further commit
+        over units that state frees, CrashHost, reopen; recovery on
+        an overwritten older state demonstrates the fault.
+  - [ ] 2.3 the fix, if demonstrated: Diagnosis over the schedules;
+        candidates enumerated on correctness, robustness, efficiency,
+        quality — fail closed after a failed barrier (refuse
+        Checkpoint and Update until reopen), re-dirty every unit
+        written since the last successful barrier before the next
+        one (one mechanism also covering Commit's window-page skip on
+        retry, whose documented retry contract is unsound under a
+        dropped writeback), or fail the anchor alone while
+        publication continues — under the constraint that a same-boot
+        reopen inherits the page cache and is not a clean restart
+        point; the chosen one landed through the loop with the
+        schedules as regression pins. REQ-format-crash-model's
+        rationale amended for the failed-barrier case (a meta in the
+        page cache is not an early commit).
+  - [ ] 2.4 the remaining axes: crash schedules composed with FailDisk
+        / FailFile / LimitDisk / SlowDisk / CorruptFile under both
+        sync modes and both crash policies. Harness cap stated:
+        LimitDisk charges logical bytes and never fails a write into
+        a hole, and windows are compiled out under the dst tag, so it
+        cannot reach the slab path's ENOSPC (raised upstream to godst
+        at the chunk; the edge itself is pinned in chunk 5 through
+        the vfs seam). The Commit comment claiming space failures
+        surface at the grow is corrected (the grow is sparse; the
+        disk refuses at a window's fallocate, a slab pwrite, or the
+        data barrier on delalloc filesystems); the data-barrier
+        failure arm of every-commit mode demonstrated and its verdict
+        pinned (the claim under test: no durable meta names an
+        unsynced page), a fault routing to 2.3.
+- [ ] 3. Single-open refusal: a root requirement that Open refuses,
+      with a typed error, while another open of the store file is
+      live in any process — held for the open's lifetime, released by
+      Close and by process death; the overview's non-goal reworded to
+      "no cross-process sharing; open-time exclusion only". The lock
+      kind is contract (an exclusive advisory lock of the flock kind
+      on the store file, no sidecar — observable by other tools); an
+      Open that cannot take the lock for any reason refuses. Same-
+      process and cross-process refusal tests; a schedule on 2.2's
+      process-crash arm (a crashed process's lock releases, the
+      restart reopens).
+- [ ] 4. Tree enumeration: a root requirement that a transaction can
+      enumerate, in byte order, the consumer-openable tree names in a
+      name range, from the same state its reads observe — its own
+      creates and drops included under both registry modes (serial
+      and deferred parallel-apply). Shape decided by enumeration at
+      the chunk (bounded `[lo, hi)` range over the registry cursor as
+      the candidate that serves a span walk in O(matching trees);
+      total scan; seekable cursor) on every transaction kind; the
+      maintenance loop's private walk collapses onto it. The
+      history-store spec's reserved-name clause promotes whole, since
+      enumeration is the first code resting on the namespace:
+      CreateTree refuses names carrying the `0x00` byte, Tree refuses
+      direct access to a reserved-form name, and Open fails on a
+      non-paired reserved-form record. Public-surface break flagged
+      (names containing `0x00` are refused; no consumer uses one).
+- [ ] 5. The Stats contract frozen: write pressure in concurrency.md
+      (WriteBacklog and a new WriteWaiters, both instantaneous at the
+      call, never monotonic; the saturation edge is a caller blocked
+      on queue admission, and the engine's own response to
+      saturation is to block the sender); the reclaim backlog in
+      reclamation.md (ReclaimBacklogUnits at the last published state,
+      pin-blocked included; its hard edges are the frontier's growth
+      refused by the disk (ENOSPC at a window's fallocate, a slab
+      pwrite, or the data barrier) and by MaxSize — both named, their
+      typing decided at the chunk, the disk edge pinned through the
+      vfs seam — and its engine-side response is the maintenance loop's objectives; consumer-side
+      levers are pin cadence, churn pacing, loop sizing). The other
+      comment-only contracts join the same freeze (folds three
+      spec-tier bullets of consolidation-candidates.md): the reuse
+      counter's served-not-acquired denomination, the
+      write-attribution decomposition, and the read-only refusal of
+      a View closure's writes. Stats doc restated from the spec;
+      deterministic tests per clause; box pair for the Update-path
+      counter.
+- [ ] 6. Clone — the physical backup verb: a consistent copy of a
+      LIVE store is producible only by the engine (copy-on-write
+      reuse overwrites units in place while the meta slots advance;
+      an external copy is sound only of a closed store). Root
+      requirement: from any pinned state, write a fresh store file
+      that opens to exactly that state or fails, never torn, under
+      the full commit protocol (data barrier, meta, barrier,
+      directory sync), every unit the pinned root's registry reaches
+      by the complete structural walk, per-tree config carried over.
+      The clone's persisted shape (relocated-compact versus verbatim
+      unit ids with holes; the retirement-history and frontier the
+      clone opens with) is decided by enumeration at the chunk and
+      specced where it is observable (file-format.md / reclamation.md).
+      Crash schedule on chunk 2's axes (source untouched; destination
+      unopenable or complete); scrub verifies a clone. Perf slot:
+      clone cost versus live pages, and source-side space growth
+      under the clone's lagging pin.
+- [ ] 7. The consumer simulation contract + close-out: the spec states
+      that a consumer's simulation drives the real engine through the
+      host-level machinery with no engine hooks — what it may assume
+      over the durable image (REQ-core-recovery, the anchored bound),
+      under injected faults (chunk 2's fault-response contract), over
+      a clone (chunk 6), and over an offline copy of a closed store;
+      the build-tag pattern documented for consumers. Plan
+      close-out for the plan's own residue: consolidation scan, the
+      crash-seam issue promoted then deleted (each earlier chunk's
+      close-out deletes its own issue), every chunk-numbered `Lands:`
+      retargeted, plan deleted.

@@ -6,5 +6,6 @@ REQ-strat-registry-config are red with no excusing gaps. Undiagnosed;
 the tool-phase releases (gofresh/gomutant/stipulator) are the likely
 disturbance, the reds themselves need a look.
 
-Lands: this repo's next change set — its gate runs stipulator check,
-which forces the diagnosis before anything else ships.
+Lands: 1 of docs/plans/consumer-asks.md — the chunk's gate runs
+stipulator check, which forces the diagnosis before anything else
+ships.

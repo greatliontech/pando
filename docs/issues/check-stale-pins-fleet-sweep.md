@@ -27,6 +27,6 @@ property driver or analyzer proof — either the classifier tightened
 downgrade) or the witnesses lost their driver call; the gate decides
 which.
 
-Lands: with this repo's next change set (the check gate forces the
-re-consent and the classification diagnosis; same trigger as
-check-red-fleet-sweep, which this widens rather than replaces).
+Lands: 1 of docs/plans/consumer-asks.md (the chunk's check gate
+forces the re-consent and the classification diagnosis; same trigger
+as check-red-fleet-sweep, which this widens rather than replaces).

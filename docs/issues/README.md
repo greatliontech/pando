@@ -3,8 +3,32 @@
 Deferred follow-ups. Each carries a `Lands:` trigger saying when it
 should be pulled in: a checkable condition a triage gate can test, or
 `user decision`. (While a plan is active, a bare number may name one
-of its chunks; no plan is active now and no bare-number trigger
-remains.)
+of its chunks; the active plan is docs/plans/consumer-asks.md.)
+
+- **protodb consumption asks** (the engine-side work-queue entries
+  protodb's consumption contract filed, each re-derived from the
+  layering axiom before slotting; docs/plans/consumer-asks.md):
+  - **[single-open-enforcement](single-open-enforcement.md)** — a
+    second open of one store file is two pagers over one
+    shadow-paged file; the refusal is the engine's, at Open.
+    *Lands: 3.*
+  - **[consumer-tree-enumeration](consumer-tree-enumeration.md)** —
+    the registry is the one truth of which trees exist; a
+    consumer's span walk enumerates it rather than a catalog copy.
+    *Lands: 4.*
+  - **[consumer-health-signal-contract](consumer-health-signal-contract.md)**
+    — WriteBacklog / ReclaimBacklogUnits frozen as contract with a
+    saturation edge; what a consumer keys on them stays the
+    consumer's. *Lands: 5.*
+  - **[consumer-crash-fault-seam](consumer-crash-fault-seam.md)** —
+    the host-level simulation is the seam, no engine hooks; the
+    contract statement rides the disk-fault DST axes that pin what
+    it states. *Lands: 7.*
+  - **[durable-named-snapshots](durable-named-snapshots.md)** —
+    persistent pins inside the store file, the copy-on-write-native
+    backup form beyond the clone verb (plan chunk 6); a durable term
+    in the reclamation floor. *Lands: when protodb's kv-contract EV2
+    row records its backup/PITR decision (checkable at triage).*
 
 - **Storage-strategy research program** (user direction, 2026-08-21:
   per-tree strategies under one commit/snapshot/reclamation plane,
@@ -27,8 +51,9 @@ remains.)
     migration out of hot trees; the density measurement RAN: the
     gate passes at realistic retention (the deciding parameter; the
     reduction clause is entailed by the equal-fill model) — not
-    retired, the paper design against the seam contract is next.
-    *Lands: user decision.*
+    retired; the paper design is in docs/specs/history-store.md and
+    the build against it is what awaits scheduling. *Lands: user
+    decision.*
 - **[linkage-enumeration-home](linkage-enumeration-home.md)** — four
   requirements across two specs each re-enumerate the page-linkage
   kinds the structural walks cover; collapse to one defined term the
@@ -56,7 +81,8 @@ remains.)
 - **[consolidation-candidates](consolidation-candidates.md)** — the
   collapse opportunities the consolidation pass's reviews surfaced
   and did not land, plus the pass's relayed spec-tier candidates;
-  each independent. *Lands: user decision.*
+  each independent. *Lands: user decision; three spec-tier bullets
+  slotted at 5 of docs/plans/consumer-asks.md.*
 - **[deferred-close-out-campaigns](deferred-close-out-campaigns.md)**
   — the unit re-denomination closed with its full-tree campaign
   deferred by user decision; runBatch's 42 deliberately-open
@@ -64,9 +90,9 @@ remains.)
   resumption (with the xxh3 vouch). *Lands: user decision.*
 - **[check-red-fleet-sweep](check-red-fleet-sweep.md)** — stipulator check red on
   REQ-reclaim-range-delete, REQ-reclaim-targeted, REQ-strat-registry-config
-  (fleet sweep 2026-08-27); undiagnosed. *Lands: with this repo's next change set (the check gate forces the diagnosis).*
+  (fleet sweep 2026-08-27); undiagnosed. *Lands: 1 (the check gate forces the diagnosis; docs/plans/consumer-asks.md).*
 - **[check-stale-pins-fleet-sweep](check-stale-pins-fleet-sweep.md)** — check red
   widened to 99 rows: stale content pins across the batch bindings plus
   batch witnesses classified example-grade (fleet sweep 2026-08-27, second
-  run); undiagnosed. *Lands: with this repo's next change set (the check gate
-  forces the re-consent and the classification diagnosis).*
+  run); undiagnosed. *Lands: 1 (the check gate forces the re-consent and the
+  classification diagnosis; docs/plans/consumer-asks.md).*

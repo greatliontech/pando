@@ -1,6 +1,8 @@
 # Consolidation candidates surfaced by the collapse pass
 
-Lands: user decision.
+Lands: user decision — except the three spec-tier bullets marked
+`Lands: 5`, slotted into docs/plans/consumer-asks.md (the Stats and
+read-only contracts frozen together).
 
 The structural-collapse opportunities the consolidation pass's
 reviews surfaced and did not land — each self-contained, independent,
@@ -83,15 +85,15 @@ retired is git's history.)
 
 ## Spec-tier candidates (relayed from reviews; spec wins by default)
 
-- A read-only-refusal requirement: neither `overview.md` nor
+- (`Lands: 5`) A read-only-refusal requirement: neither `overview.md` nor
   `concurrency.md` states that a View closure's writes are refused
   (six entry points and four tests pin `ErrReadOnly` with the
   contract unwritten); candidate home: a requirement alongside
   `REQ-batch-scope-write`.
-- The reuse counter's denomination: `ReusedUnits` counts units
+- (`Lands: 5`) The reuse counter's denomination: `ReusedUnits` counts units
   SERVED (flushed bump tails excluded) only per its doc comment; a
   reclamation.md clause would make served-vs-acquired contract.
-- The write-attribution decomposition contract (kind set, Snapshot
+- (`Lands: 5`) The write-attribution decomposition contract (kind set, Snapshot
   monotone-consistency, total-derives-from-columns) lives only in
   doc comments; REQ-format-units covers denomination, not
   decomposition.
