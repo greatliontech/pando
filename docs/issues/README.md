@@ -8,10 +8,6 @@ of its chunks; the active plan is docs/plans/consumer-asks.md.)
 - **protodb consumption asks** (the engine-side work-queue entries
   protodb's consumption contract filed, each re-derived from the
   layering axiom before slotting; docs/plans/consumer-asks.md):
-  - **[single-open-enforcement](single-open-enforcement.md)** — a
-    second open of one store file is two pagers over one
-    shadow-paged file; the refusal is the engine's, at Open.
-    *Lands: 3.*
   - **[consumer-tree-enumeration](consumer-tree-enumeration.md)** —
     the registry is the one truth of which trees exist; a
     consumer's span walk enumerates it rather than a catalog copy.

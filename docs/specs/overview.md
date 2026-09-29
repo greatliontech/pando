@@ -95,6 +95,20 @@ its storage strategy.
 > priced at adoption (docs/specs/storage-strategies.md,
 > REQ-strat-read-return).
 
+**REQ-core-single-open** (behavior): Opening a store file MUST refuse,
+with a typed error and before reading or writing it, while another open
+of the same file is live in any process — the exclusion an exclusive
+advisory lock of the flock kind on the store file itself, held for the
+open's lifetime and released by close and by the holding process's
+death — and an open that cannot take that lock for any reason refuses.
+
+> Two live engines over one shadow-paged file interleave root swaps
+> and recovery write-backs: corruption no consumer can see coming. The
+> engine owns its structure, so the refusal is the engine's, at open,
+> where it protects every consumer rather than only those that
+> remember to wrap. The lock kind is contract because other tools
+> observe it.
+
 **REQ-core-recovery** (behavior): Opening a database after a crash MUST
 either yield the state of the most recent durable commit, with no log
 replay — the last durable meta root already denotes a complete,
@@ -150,8 +164,8 @@ user-defined merge operators or any read-time value-combination hook.
 
 Multi-process access. gmdb is the multi-process engine in this family;
 pando trades that capability for the freedoms of a single address space —
-in-process reader accounting, no cross-process coordination, no shared
-lock file.
+in-process reader accounting, no cross-process sharing; open-time
+exclusion only (REQ-core-single-open), no shared lock file.
 
 Sustained high-rate small independent commits. Shadow paging pays a
 root-path rewrite plus fsync per commit where a log-structured engine pays

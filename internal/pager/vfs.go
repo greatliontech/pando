@@ -1,6 +1,7 @@
 package pager
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -76,10 +77,33 @@ type osVFS struct {
 // engine uses by default, exported so upper-tier tests can wrap it
 // with fault injection. The concrete return keeps a failed open's
 // nil a REAL nil (no typed-nil interface for callers to mishandle).
+//
+// It takes an exclusive, non-blocking flock on the store file before
+// anything else touches it (REQ-core-single-open): two live pagers
+// over one shadow-paged file interleave root swaps and recovery
+// write-backs, so a second open — in this process or another — is
+// refused with ErrLocked, and an open that cannot take the lock for
+// any other reason refuses too. flock, not fcntl: its lock belongs to
+// the open file description, so a refused open closing its own
+// descriptor leaves the holder's lock intact (an fcntl lock is the
+// process's and would drop on any close of the file), and it is the
+// kind other tools observe with flock(1). The kernel releases it when
+// the descriptor and the mapping are gone — Close, or process death.
+// flock is the lock call OpenOSVFS takes; a variable so the package's
+// tests can make it fail for a reason other than contention.
+var flock = syscall.Flock
+
 func OpenOSVFS(path string) (*osVFS, error) {
 	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o644)
 	if err != nil {
 		return nil, err
+	}
+	if err := flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		f.Close()
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			return nil, ErrLocked
+		}
+		return nil, fmt.Errorf("pager: lock store file: %w", err)
 	}
 	// Directory barrier: the data barriers make the file's BYTES
 	// durable, but a newly created file's NAME lives in the parent

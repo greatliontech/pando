@@ -1,6 +1,7 @@
 # protodb consumption asks — plan
 
-Source: docs/issues/single-open-enforcement.md,
+Source: docs/issues/single-open-enforcement (closed:
+`git log --all -- docs/issues/single-open-enforcement.md`),
 consumer-tree-enumeration.md, tree-config-readback.md,
 consumer-health-signal-contract.md, consumer-crash-fault-seam.md (the
 engine-side entries protodb's consumption contract filed), plus the
@@ -57,7 +58,7 @@ otherwise independent.
         failure arm of every-commit mode demonstrated and its verdict
         pinned (the claim under test: no durable meta names an
         unsynced page), a fault routing to 2.3.
-- [ ] 3. Single-open refusal: a root requirement that Open refuses,
+- [x] 3. Single-open refusal: a root requirement that Open refuses,
       with a typed error, while another open of the store file is
       live in any process — held for the open's lifetime, released by
       Close and by process death; the overview's non-goal reworded to

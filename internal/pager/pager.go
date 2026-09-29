@@ -1894,6 +1894,10 @@ func (p *Pager) Checkpoint() error {
 // served until a reopen recovers that anchor.
 var ErrFaulted = errors.New("pager: barrier failed; reopen to recover the newest durable anchor")
 
+// ErrLocked refuses an open while another open of the same store file
+// is live, in this process or any other (REQ-core-single-open).
+var ErrLocked = errors.New("pager: store file is open elsewhere")
+
 // faultRecord is the latched failure; a pointer so the latch is one
 // atomic store the admission paths read without a lock.
 type faultRecord struct{ err error }

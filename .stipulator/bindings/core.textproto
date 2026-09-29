@@ -160,3 +160,53 @@ bindings {
   role: BINDING_ROLE_TESTS
   shape_hash: "421ed02400f6b10dd6a0a8d5be9d46f88a6f7f3882a9a45246eced35850ff97c"
 }
+
+bindings {
+  requirement_id: "REQ-core-single-open"
+  content_hash: "e196f7f255220ad28cecdea86907052a08933a18c85bd04efeb92d38d1fe8d56"
+  source_hash: "d2fc3b13a1407fc3eeee4f59899a358c0dcd2cdd58aca52ee23ccde48ff6e232"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/pager.OpenOSVFS"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "5907177895fb65281d64d54430d5218bb5c1f9e02c10b292d85db7b38b80b5d2"
+}
+
+bindings {
+  requirement_id: "REQ-core-single-open"
+  content_hash: "e196f7f255220ad28cecdea86907052a08933a18c85bd04efeb92d38d1fe8d56"
+  source_hash: "d2fc3b13a1407fc3eeee4f59899a358c0dcd2cdd58aca52ee23ccde48ff6e232"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestSecondOpenRefused"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "55306984c2d3dbbfd59f1fe4f4f1e7245b64a3c3b5efc27594c3ad1d970e7511"
+}
+
+bindings {
+  requirement_id: "REQ-core-single-open"
+  content_hash: "e196f7f255220ad28cecdea86907052a08933a18c85bd04efeb92d38d1fe8d56"
+  source_hash: "d2fc3b13a1407fc3eeee4f59899a358c0dcd2cdd58aca52ee23ccde48ff6e232"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestStoreLockIsObservableFlock"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "5ade5beb482a7fcaa129130a6368276524446441cffb626ffc73124394927b8e"
+}
+
+bindings {
+  requirement_id: "REQ-core-single-open"
+  content_hash: "e196f7f255220ad28cecdea86907052a08933a18c85bd04efeb92d38d1fe8d56"
+  source_hash: "d2fc3b13a1407fc3eeee4f59899a358c0dcd2cdd58aca52ee23ccde48ff6e232"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestOpenRefusedAcrossProcesses"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "08acc74bca08d02756b8ccb1f161689853e6e04837ea6a3d0710028756124de1"
+}
+
+bindings {
+  requirement_id: "REQ-core-single-open"
+  content_hash: "e196f7f255220ad28cecdea86907052a08933a18c85bd04efeb92d38d1fe8d56"
+  source_hash: "d2fc3b13a1407fc3eeee4f59899a358c0dcd2cdd58aca52ee23ccde48ff6e232"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/pager.TestOpenRefusesWhenTheLockCannotBeTaken"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "887294dbac15fe7f4ab8c42d4280dc43c9f707f610a2f37c3b575da152c8b9ef"
+}

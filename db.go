@@ -23,6 +23,16 @@ var ErrClosed = errors.New("pando: database closed")
 // error carries the barrier's own failure.
 var ErrFaulted = pager.ErrFaulted
 
+// ErrLocked is Open's refusal while another open of the same store
+// file is live — in this process or another (REQ-core-single-open).
+// The exclusion is an exclusive advisory flock on the store file
+// itself, held for the open's lifetime and released by Close and by
+// the process's death, so other tools observe it with flock(1). A lock
+// that cannot be taken for any other reason (a filesystem without
+// flock support, ENOLCK) refuses the open too, as a wrapped error
+// rather than ErrLocked.
+var ErrLocked = pager.ErrLocked
+
 // Options configures Open. The zero value is ready to use.
 type Options struct {
 	// UnitSize is the allocation unit in bytes — a power of two in
@@ -235,7 +245,14 @@ type update struct {
 	panicVal   any
 }
 
-// Open opens or creates the database at path.
+// Open opens or creates the database at path. It refuses with
+// ErrLocked while another open of the file is live, in this process or
+// another, and with a wrapped error when the store file cannot be
+// locked at all; the refusal is taken before anything reads or writes
+// the file. The lock is released by Close — though a fork elsewhere in
+// the process, between its fork and its exec, briefly holds copies of
+// every descriptor, so a reopen racing one right after Close can see
+// ErrLocked for that instant.
 func Open(path string, opt Options) (*DB, error) {
 	switch opt.UnitSize {
 	case 0, 1024, 2048, 4096:
