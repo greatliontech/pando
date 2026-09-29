@@ -308,15 +308,24 @@ func (s *Snap) ScrubFrame(first node.UnitID, n int) error {
 	return nil
 }
 
-// ScrubRun re-verifies an extent run's digest unconditionally through
-// the snapshot's mapping view. pages is the page count the
-// referencing entry implies; the head's type byte and stored content
-// length must agree with it, and the run digest covers exactly those
-// bytes.
+// ScrubRun re-verifies an extent run's two stored digests
+// unconditionally through the snapshot's mapping view: the head page's
+// own trailing digest (the head is a digest-bearing page like any
+// node; its followers are the exempt ones) and the run digest over the
+// content. pages is the page count the referencing entry implies; the
+// head's type byte and stored content length must agree with it, and
+// the run digest covers exactly those bytes. The head's digest is
+// checked before its fields are trusted, exactly as a read does.
 func (s *Snap) ScrubRun(head node.UnitID, pages int) error {
 	b := s.Run(head, pages)
 	if b == nil {
 		return fmt.Errorf("pager: scrub of unreadable run %d+%d", head, pages)
+	}
+	if s.checksums {
+		hb := b[:s.unitSize]
+		if xxh3.Hash(hb[:len(hb)-8]) != le.Uint64(hb[len(hb)-8:]) {
+			return fmt.Errorf("%w: frame %d (overflow head)", ErrPageDigest, head)
+		}
 	}
 	if b[0] != node.PageOverflowHead {
 		return fmt.Errorf("pager: scrub of run %d: head type %#x is not an overflow head", head, b[0])

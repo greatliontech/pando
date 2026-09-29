@@ -45,9 +45,13 @@ const dstPath = "/db.pando"
 const dstDiskLatency = 50 * time.Microsecond
 
 // dstSlowHost declares the workload host with the disk latency charged.
-func dstSlowHost(f func()) {
+func dstSlowHost(f func()) { dstSlowHostAt(dstDiskLatency, f) }
+
+// dstSlowHostAt declares the workload host with a chosen per-operation
+// disk cost.
+func dstSlowHostAt(perOp time.Duration, f func()) {
 	simulation.Host("db", simulation.HostConfig{}, func() {
-		simulation.SlowDisk("db", dstDiskLatency)
+		simulation.SlowDisk("db", perOp)
 		f()
 	})
 }
@@ -115,10 +119,38 @@ type dstProgress struct {
 	checkpoint atomic.Int64 // highest i covered by a returned Checkpoint
 }
 
-// dstWorkload churns updates: each Update i writes k/i = v/i and
-// latest = i, deletes an older key (retire pressure), and every few
-// commits rewrites a range (reuse pressure). In anchored mode a
-// concurrent checkpointer runs Checkpoint between batches.
+// dstCommitStep is the churn commit body on the workload's tree "t"
+// (dstCommitStepOn), shared by the every-commit, anchored, fault,
+// maintenance-era and multi-tree schedules; the bulk-load, scoped, and
+// reader schedules build their own shapes.
+func dstCommitStep(tx *pando.Tx, i int64) error { return dstCommitStepOn(tx, "t", i) }
+
+// dstCommitStepOn is the commit body on a named tree: commit i writes
+// k/i = v/i and latest = i, and past the first twenty deletes and
+// rewrites k/(i-20) so the retired-page log stays fed and reuse stays
+// active while the fault or the cut approaches.
+func dstCommitStepOn(tx *pando.Tx, name string, i int64) error {
+	tr, err := tx.Tree(name)
+	if err != nil {
+		return err
+	}
+	if err := tr.Put([]byte(fmt.Sprintf("k/%06d", i)), []byte(fmt.Sprintf("v/%d", i))); err != nil {
+		return err
+	}
+	if i > 20 {
+		if _, err := tr.Delete([]byte(fmt.Sprintf("k/%06d", i-20))); err != nil {
+			return err
+		}
+		if err := tr.Put([]byte(fmt.Sprintf("k/%06d", i-20)), []byte(fmt.Sprintf("v/%d", i-20))); err != nil {
+			return err
+		}
+	}
+	return tr.Put([]byte("latest"), []byte(fmt.Sprintf("%d", i)))
+}
+
+// dstWorkload drives dstCommitStep for commits 1..n, publishing
+// progress as each returns; in anchored mode a concurrent
+// checkpointer runs Checkpoint between batches.
 func dstWorkload(db *pando.DB, p *dstProgress, n int, anchored bool) {
 	if anchored {
 		go func() {
@@ -139,26 +171,7 @@ func dstWorkload(db *pando.DB, p *dstProgress, n int, anchored bool) {
 		}()
 	}
 	for i := int64(1); i <= int64(n); i++ {
-		err := db.Update(func(tx *pando.Tx) error {
-			tr, err := tx.Tree("t")
-			if err != nil {
-				return err
-			}
-			if err := tr.Put([]byte(fmt.Sprintf("k/%06d", i)), []byte(fmt.Sprintf("v/%d", i))); err != nil {
-				return err
-			}
-			if i > 20 {
-				// Delete-and-rewrite churn keeps the retired-page log
-				// fed and reuse active while the crash approaches.
-				if _, err := tr.Delete([]byte(fmt.Sprintf("k/%06d", i-20))); err != nil {
-					return err
-				}
-				if err := tr.Put([]byte(fmt.Sprintf("k/%06d", i-20)), []byte(fmt.Sprintf("v/%d", i-20))); err != nil {
-					return err
-				}
-			}
-			return tr.Put([]byte("latest"), []byte(fmt.Sprintf("%d", i)))
-		})
+		err := db.Update(func(tx *pando.Tx) error { return dstCommitStep(tx, i) })
 		if err != nil {
 			return // crashed underneath us
 		}
@@ -772,24 +785,7 @@ func TestDSTMaintenanceCrash(t *testing.T) {
 						// and a short sleep hands the scheduler a
 						// crash window inside the maintenance era.
 						for i := int64(1); i <= 4000; i++ {
-							err := db.Update(func(tx *pando.Tx) error {
-								tr, err := tx.Tree("t")
-								if err != nil {
-									return err
-								}
-								if err := tr.Put([]byte(fmt.Sprintf("k/%06d", i)), []byte(fmt.Sprintf("v/%d", i))); err != nil {
-									return err
-								}
-								if i > 20 {
-									if _, err := tr.Delete([]byte(fmt.Sprintf("k/%06d", i-20))); err != nil {
-										return err
-									}
-									if err := tr.Put([]byte(fmt.Sprintf("k/%06d", i-20)), []byte(fmt.Sprintf("v/%d", i-20))); err != nil {
-										return err
-									}
-								}
-								return tr.Put([]byte("latest"), []byte(fmt.Sprintf("%d", i)))
-							})
+							err := db.Update(func(tx *pando.Tx) error { return dstCommitStep(tx, i) })
 							if err != nil {
 								return // crash mid-flight
 							}
@@ -918,22 +914,7 @@ func TestDSTMixedGeometry(t *testing.T) {
 							for i := int64(1); i <= 300; i++ {
 								err := db.Update(func(tx *pando.Tx) error {
 									for _, n := range names {
-										tr, err := tx.Tree(n)
-										if err != nil {
-											return err
-										}
-										if err := tr.Put([]byte(fmt.Sprintf("k/%06d", i)), []byte(fmt.Sprintf("v/%d", i))); err != nil {
-											return err
-										}
-										if i > 20 {
-											if _, err := tr.Delete([]byte(fmt.Sprintf("k/%06d", i-20))); err != nil {
-												return err
-											}
-											if err := tr.Put([]byte(fmt.Sprintf("k/%06d", i-20)), []byte(fmt.Sprintf("v/%d", i-20))); err != nil {
-												return err
-											}
-										}
-										if err := tr.Put([]byte("latest"), []byte(fmt.Sprintf("%d", i))); err != nil {
+										if err := dstCommitStepOn(tx, n, i); err != nil {
 											return err
 										}
 									}

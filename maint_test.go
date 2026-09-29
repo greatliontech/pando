@@ -1,6 +1,8 @@
 package pando
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -10,6 +12,7 @@ import (
 
 	"github.com/greatliontech/pando/internal/node"
 	"github.com/greatliontech/pando/internal/pager"
+	"github.com/greatliontech/pando/internal/tree"
 )
 
 // seedMaint fills a db with several trees, extent-heavy values, and
@@ -288,6 +291,91 @@ func TestScrubCleanAndCorrupt(t *testing.T) {
 	}
 	if db2.Stats().ScrubFaults == 0 {
 		t.Fatal("ScrubFaults counter did not move")
+	}
+}
+
+// TestScrubCatchesOverflowHeadRot: an overflow run's head page carries
+// a trailing page digest of its own, over its fields and reserved
+// bytes (REQ-format-overflow-head); a read of the value trips it, and
+// so must the scrub. A flip in the head's reserved bytes touches
+// neither the content the run digest covers nor the fields the length
+// cross-check reads, so only the head's digest can surface it; a flip
+// in the type byte must surface as the digest fault too — the digest
+// is checked before any field is trusted, on the read and on the
+// scrub alike.
+func TestScrubCatchesOverflowHeadRot(t *testing.T) {
+	const bigs = 4
+	big := func(k int) []byte { return bytes.Repeat([]byte{byte('a' + k)}, 32<<10) }
+	for _, flip := range []struct {
+		name string
+		off  int
+	}{{"reserved", 200}, {"type", 0}} {
+		t.Run(flip.name, func(t *testing.T) {
+			db, path := openTemp(t, Options{})
+			if err := db.Update(func(tx *Tx) error {
+				tr, err := tx.CreateTree("big", TreeConfig{})
+				if err != nil {
+					return err
+				}
+				for k := 0; k < bigs; k++ {
+					if err := tr.Put([]byte(fmt.Sprintf("big/%d", k)), big(k)); err != nil {
+						return err
+					}
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			raw, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ps := 4096
+			heads := map[node.UnitID]bool{}
+			for off := 2 * ps; off+ps <= len(raw); off += ps {
+				if node.TypeOf(raw[off:off+ps]) == node.PageOverflowHead {
+					raw[off+flip.off] ^= 0xFF
+					heads[node.UnitID(off/ps)] = true
+				}
+			}
+			if len(heads) < bigs {
+				t.Fatalf("fixture found %d overflow heads, want at least %d", len(heads), bigs)
+			}
+			if err := os.WriteFile(path, raw, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			db2, err := Open(path, Options{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db2.Close()
+			if err := db2.View(func(tx *Tx) error {
+				tr, err := tx.Tree("big")
+				if err != nil {
+					return err
+				}
+				_, _, err = tr.Get([]byte("big/0"))
+				return err
+			}); !errors.Is(err, tree.ErrCorrupt) || !strings.Contains(err.Error(), pager.ErrPageDigest.Error()) {
+				t.Fatalf("a read through the rotten head answered %v, want the head's digest fault", err)
+			}
+			rep, err := db2.Scrub()
+			if err != nil {
+				t.Fatal(err)
+			}
+			headFaults := 0
+			for _, f := range rep.Faults {
+				if heads[f.Page] && errors.Is(f.Err, pager.ErrPageDigest) {
+					headFaults++
+				}
+			}
+			if headFaults != bigs {
+				t.Fatalf("scrub reported %d head digest faults of %d rotten heads (faults %v)", headFaults, bigs, rep.Faults)
+			}
+		})
 	}
 }
 

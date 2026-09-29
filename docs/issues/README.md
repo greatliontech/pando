@@ -28,6 +28,10 @@ of its chunks; the active plan is docs/plans/consumer-asks.md.)
     the host-level simulation is the seam, no engine hooks; the
     contract statement rides the disk-fault DST axes that pin what
     it states. *Lands: 9.*
+  - **[consumer-corruption-sentinel](consumer-corruption-sentinel.md)**
+    — a digest or structure fault reaches a consumer as opaque text;
+    no public sentinel, no spec clause for the failure mode.
+    *Lands: 5.*
   - **[witness-pass](witness-pass.md)** — 61 gapped requirements,
     45 with a placeholder reason, unbound or example-grade: bind the
     built suite, settle property-versus-example per requirement,
@@ -62,6 +66,10 @@ of its chunks; the active plan is docs/plans/consumer-asks.md.)
     retired; the paper design is in docs/specs/history-store.md and
     the build against it is what awaits scheduling. *Lands: user
     decision.*
+- **[split-pivot-nonmonotone-fit](split-pivot-nonmonotone-fit.md)**
+  — a page split can choose a pivot whose half does not build; a
+  valid Put order fails loud with ErrCorrupt (deterministic
+  reproducer in the doc). *Lands: 3.*
 - **[linkage-enumeration-home](linkage-enumeration-home.md)** — four
   requirements across two specs each re-enumerate the page-linkage
   kinds the structural walks cover; collapse to one defined term the

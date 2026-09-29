@@ -43,7 +43,7 @@ otherwise independent.
         schedules as regression pins. REQ-format-crash-model's
         rationale amended for the failed-barrier case (a meta in the
         page cache is not an early commit).
-  - [ ] 2.4 the remaining axes: crash schedules composed with FailDisk
+  - [x] 2.4 the remaining axes: crash schedules composed with FailDisk
         / FailFile / LimitDisk / SlowDisk / CorruptFile under both
         sync modes and both crash policies. Harness cap stated:
         LimitDisk charges logical bytes and never fails a write into

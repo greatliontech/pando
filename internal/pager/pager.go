@@ -1198,8 +1198,11 @@ func (p *Pager) Commit(root node.UnitID) error {
 		return fmt.Errorf("pager: allocation frontier %d exceeds MaxSize %d", need, p.maxSize)
 	}
 	if need > p.fileSize {
-		// Space failures surface here, before any page write: commit
-		// never fails mid-flight for space.
+		// The grow is sparse: it allocates no blocks, so a full disk
+		// does not refuse here. Space failures surface where the
+		// filesystem allocates — a window's fallocate, a slab pwrite,
+		// or on delayed-allocation filesystems the data barrier — and
+		// the batch aborts whole (REQ-batch-failure-isolation).
 		if err := p.f.Truncate(need); err != nil {
 			return err
 		}

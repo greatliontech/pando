@@ -264,10 +264,12 @@ type ScrubReport struct {
 // Scrub re-verifies the digest of every node and extent run reachable
 // from the current committed state, verification caches
 // notwithstanding (ScrubFrame/ScrubRun re-hash unconditionally).
-// Read-only; mismatches are collected, never fatal. A tree whose
-// structure cannot even be walked (a corrupt interior page) records
-// one fault carrying the walk error and the pass continues with the
-// remaining trees.
+// Read-only; mismatches are collected, never fatal, with one
+// exception: a registry whose own pages cannot be walked leaves no
+// tree reachable, and the pass returns that error instead. A tree
+// whose structure cannot even be walked (a corrupt interior page)
+// records one fault carrying the walk error and the pass continues
+// with the remaining trees.
 func (db *DB) Scrub() (ScrubReport, error) {
 	var rep ScrubReport
 	err := db.View(func(tx *Tx) error {
