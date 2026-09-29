@@ -82,6 +82,13 @@ type memVFS struct {
 	// real mprotect would silently misapply, so the model panics.
 	openRanges map[[2]int64]bool
 	failSize   bool // Size returns an error once
+	// The fsyncgate knobs: after skipSyncs barriers pass, the next
+	// failSyncs barriers fail with a transient error AND drop every
+	// dirty page from the writeback set — the kernel's contract since
+	// Linux 4.13 — so a retried barrier succeeds over pages that never
+	// reached the durable layer unless something wrote them again.
+	skipSyncs int
+	failSyncs int
 }
 
 type closedWin struct {
@@ -197,6 +204,18 @@ func (v *memVFS) markDirty(off, n int64) {
 func (v *memVFS) Sync() error {
 	if v.step() {
 		return errCrashed
+	}
+	if v.skipSyncs > 0 {
+		v.skipSyncs--
+	} else if v.failSyncs > 0 {
+		v.failSyncs--
+		// Dropped, not deferred: the pages stay in volatile (a later
+		// read serves them) and leave the writeback set; only a fresh
+		// write puts one back. Pages under an open window stay
+		// dropped too — a store through the mapping is not a write
+		// event that dirties a dropped page, the stricter model.
+		clear(v.dirty)
+		return errTransient
 	}
 	if v.openWins > 0 {
 		v.syncedOpenWindows = true

@@ -244,6 +244,27 @@ type Pager struct {
 	// loop's acceleration edge (REQ-maint-loop). Committer-only,
 	// consumed by TakeLaggingReleased inside the loop's step closures.
 	laggingReleased bool
+	// fault latches a failed barrier (REQ-format-failed-barrier): a
+	// checkpoint's barrier in anchored sync, a slot barrier in either
+	// mode. Under the kernel's writeback-error contract (Linux since
+	// 4.13) a failed fsync DROPS the file's dirty pages from the
+	// writeback set and marks them clean: a later barrier that returns
+	// proves nothing for them, and a clean page may be evicted at any
+	// moment, after which the mapping serves the platter's old bytes.
+	// Published-but-unanchored pages then have neither a durable copy
+	// nor a reliable cached one — a rewrite from the mapping could seal
+	// stale bytes under a returned barrier — so the engine refuses
+	// every read and write until reopened, and recovery lands on the
+	// newest durable anchor. A failed SLOT barrier faults in
+	// every-commit sync too: the slot's state is durable, but the
+	// cached slot page is valid and evictable, and an aborted batch's
+	// successor reuses the same units — a same-boot reopen adopting the
+	// cached slot over overwritten pages would be the corruption. Only
+	// a failed data barrier in every-commit sync is a clean discard: no
+	// slot was written, the batch's bytes live in its own buffers, and
+	// nothing references its units. Written once by the committer,
+	// read at every admission: an atomic, never a plain field.
+	fault atomic.Pointer[faultRecord]
 	// gateAnchor/gatePins memoize reclaimGate per batch (gateValid;
 	// invalidated at compose): one epoch-list scan per batch instead
 	// of one per considered entry per allocation.
@@ -542,6 +563,22 @@ func (p *Pager) recover() error {
 	p.lastSlot = slot
 	p.highWater = node.UnitID(m.HighWater)
 	p.checksums = m.Flags&file.FlagChecksums != 0
+	// The adopted slot is written back and barriered before anything
+	// is served over it: the page cache may hold a slot the platter
+	// never received — its barrier failed and dropped it, and the
+	// process that saw the failure is gone — and a recovery point the
+	// engine has not itself made durable is no recovery point (a later
+	// commit would overwrite the sibling slot, the only durable one).
+	adopted, off := a, int64(0)
+	if slot == 1 {
+		adopted, off = b, file.SlotBOffset
+	}
+	if err := p.f.Pwrite(adopted, off); err != nil {
+		return fmt.Errorf("pager: adopted slot write-back: %w", err)
+	}
+	if err := p.f.Sync(); err != nil {
+		return fmt.Errorf("pager: adopted slot barrier: %w", err)
+	}
 	return nil
 }
 
@@ -1118,14 +1155,20 @@ func (p *Pager) Shadow(id node.UnitID, n int) (node.UnitID, []byte, error) {
 // are deferred to Checkpoint — the commit publishes in memory and its
 // durability rides the next anchor. On error the file may hold
 // unreachable garbage past the old state but the old state itself is
-// intact — recovery selects it — and the batch stays open: the caller
-// may retry Commit (idempotent recomposition from the unchanged meta;
-// digest stamping rewrites the same trailer bytes) or Abort back to the
-// committed frontier. Digests are stamped in place into the batch
+// intact — recovery selects it — and the batch stays open for Abort
+// back to the committed frontier; Commit is not retried (a failed data
+// barrier has dropped the batch's pages from writeback, so no barrier
+// after it can be trusted for them; the batch's own buffers still hold
+// the bytes and the next batch writes fresh units). A failed slot
+// barrier instead faults the engine (the fault field). Digests are
+// stamped in place into the batch
 // buffers — outside the node layouts' content region — and the buffers
 // are pager-owned again after Commit or Abort returns: the mapping
 // serves committed pages, and reused buffers carry undefined contents.
 func (p *Pager) Commit(root node.UnitID) error {
+	if err := p.Faulted(); err != nil {
+		return err
+	}
 	// The open block tail re-lists before the RPL composes: every
 	// acquired unit either carries content or retires in this commit.
 	p.flushBump()
@@ -1251,12 +1294,12 @@ func (p *Pager) Commit(root node.UnitID) error {
 		return nil
 	}
 	if err := p.f.Sync(); err != nil {
-		return err
+		return err // a clean discard: no slot names this batch
 	}
 	// The meta slot is composed only after the data barrier: it never
 	// names state that might not be durable.
 	if err := p.writeSlot(m); err != nil {
-		return err
+		return p.setFault(err)
 	}
 	p.meta = m
 	// Both barriers returned: this commit's meta is the anchor — the
@@ -1821,6 +1864,9 @@ func (p *Pager) writeSlot(m file.Meta) error {
 // in-flight bytes under an open window that the barrier flushes
 // harmlessly.
 func (p *Pager) Checkpoint() error {
+	if err := p.Faulted(); err != nil {
+		return err
+	}
 	if p.anchor == p.meta.Seq {
 		// Nothing new to anchor — but an owed shrink (a release whose
 		// naming slot is already durable) still applies.
@@ -1828,14 +1874,44 @@ func (p *Pager) Checkpoint() error {
 		return nil
 	}
 	if err := p.f.Sync(); err != nil {
-		return err
+		return p.setFault(err)
 	}
 	if err := p.writeSlot(p.meta); err != nil {
-		return err
+		return p.setFault(err)
 	}
 	p.anchor = p.meta.Seq
 	p.anchorMeta = p.meta
 	p.applyShrink()
+	return nil
+}
+
+// ErrFaulted is the engine's answer to every read and write after a
+// barrier failed (REQ-format-failed-barrier): the state it holds
+// beyond the newest durable anchor cannot be trusted, so nothing is
+// served until a reopen recovers that anchor.
+var ErrFaulted = errors.New("pager: barrier failed; reopen to recover the newest durable anchor")
+
+// faultRecord is the latched failure; a pointer so the latch is one
+// atomic store the admission paths read without a lock.
+type faultRecord struct{ err error }
+
+// setFault latches the failed barrier's error under ErrFaulted (the
+// first failure wins) and returns the latched error.
+func (p *Pager) setFault(err error) error {
+	rec := &faultRecord{err: fmt.Errorf("%w: %v", ErrFaulted, err)}
+	if !p.fault.CompareAndSwap(nil, rec) {
+		rec = p.fault.Load()
+	}
+	return rec.err
+}
+
+// Faulted reports the latched barrier failure, nil while the engine is
+// healthy. Every admission consults it: after the failure a page read
+// through the mapping may be the platter's old bytes.
+func (p *Pager) Faulted() error {
+	if rec := p.fault.Load(); rec != nil {
+		return rec.err
+	}
 	return nil
 }
 
@@ -1914,7 +1990,9 @@ func (p *Pager) Abort() {
 // the previous anchor, exactly the crash contract.
 func (p *Pager) Close() error {
 	var firstErr error
-	if p.anchored && p.m != nil && p.anchor != p.meta.Seq {
+	if err := p.Faulted(); err != nil {
+		firstErr = err
+	} else if p.anchored && p.m != nil && p.anchor != p.meta.Seq {
 		firstErr = p.Checkpoint()
 	}
 	if p.m != nil {

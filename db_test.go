@@ -2758,10 +2758,17 @@ var errInjected = errors.New("injected fault")
 type faultVFS struct {
 	pager.VFS
 	failSync atomic.Bool
+	// skipSyncs barriers pass before failSync takes effect: the way to
+	// aim a failure at a commit's slot barrier from outside the pager.
+	skipSyncs atomic.Int64
 }
 
 func (f *faultVFS) Sync() error {
 	if f.failSync.Load() {
+		if f.skipSyncs.Load() > 0 {
+			f.skipSyncs.Add(-1)
+			return f.VFS.Sync()
+		}
 		return errInjected
 	}
 	return f.VFS.Sync()
@@ -3351,5 +3358,177 @@ func TestNestedSnapshotAcquisitionsUnderPendingCloseRefuse(t *testing.T) {
 	}
 	if !errors.Is(acquire, ErrClosed) {
 		t.Fatalf("Snapshot() under a pending Close = %v, want ErrClosed", acquire)
+	}
+}
+
+// TestFailedBarrierRefusesUntilReopen pins REQ-format-failed-barrier at
+// the public surface: after a checkpoint's barrier fails in anchored
+// sync, Checkpoint, Update, View, and Snapshot refuse with ErrFaulted,
+// Close reports it, and a reopen serves the last anchor again.
+func TestFailedBarrierRefusesUntilReopen(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "db")
+	osv, err := pager.OpenOSVFS(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fv := &faultVFS{VFS: osv}
+	db, err := Open(path, Options{vfs: fv, Anchored: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Update(func(tx *Tx) error {
+		tr, err := tx.CreateTree("t", TreeConfig{})
+		if err != nil {
+			return err
+		}
+		return tr.Put([]byte("k"), []byte("anchored"))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Checkpoint(); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Update(func(tx *Tx) error {
+		tr, err := tx.Tree("t")
+		if err != nil {
+			return err
+		}
+		return tr.Put([]byte("k"), []byte("unanchored"))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	fv.failSync.Store(true)
+	if err := db.Checkpoint(); !errors.Is(err, ErrFaulted) {
+		t.Fatalf("checkpoint under the fault = %v, want ErrFaulted", err)
+	}
+	fv.failSync.Store(false)
+	for name, op := range map[string]func() error{
+		"checkpoint": db.Checkpoint,
+		"update":     func() error { return db.Update(func(*Tx) error { return nil }) },
+		"view":       func() error { return db.View(func(*Tx) error { return nil }) },
+		"snapshot":   func() error { _, err := db.Snapshot(); return err },
+	} {
+		if err := op(); !errors.Is(err, ErrFaulted) {
+			t.Fatalf("%s after the fault = %v, want ErrFaulted", name, err)
+		}
+	}
+	if err := db.Close(); !errors.Is(err, ErrFaulted) {
+		t.Fatalf("close after the fault = %v, want ErrFaulted", err)
+	}
+	db, err = Open(path, Options{Anchored: true})
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer db.Close()
+	if err := db.View(func(tx *Tx) error {
+		tr, err := tx.Tree("t")
+		if err != nil {
+			return err
+		}
+		v, ok, err := tr.Get([]byte("k"))
+		if err != nil || !ok || string(v) != "anchored" {
+			return fmt.Errorf("reopened state k = %q,%v,%v want the anchor's value", v, ok, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestFailedSlotBarrierRefusesQueuedUpdates pins REQ-format-failed-barrier
+// at the public surface in every-commit sync, and the batch-level
+// refusal: a commit's slot barrier fails while further Updates are
+// already queued behind it; the faulting commit's caller gets
+// ErrFaulted, the queued closures never run (they would read pages the
+// failed writeback dropped), every later admission refuses, and Close
+// reports the fault.
+func TestFailedSlotBarrierRefusesQueuedUpdates(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "db")
+	osv, err := pager.OpenOSVFS(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fv := &faultVFS{VFS: osv}
+	db, err := Open(path, Options{vfs: fv})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Update(func(tx *Tx) error {
+		_, err := tx.CreateTree("t", TreeConfig{})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// The faulting batch holds the committer at a gate while two more
+	// Updates queue behind it; then its data barrier passes and its
+	// slot barrier fails.
+	gateIn, gateOut := make(chan struct{}), make(chan struct{})
+	faulting := make(chan error, 1)
+	go func() {
+		faulting <- db.Update(func(tx *Tx) error {
+			tr, err := tx.Tree("t")
+			if err != nil {
+				return err
+			}
+			close(gateIn)
+			<-gateOut
+			return tr.Put([]byte("k"), []byte("faulting"))
+		})
+	}()
+	<-gateIn
+	var ran atomic.Int32
+	queued := make(chan error, 2)
+	for i := 0; i < 2; i++ {
+		go func() {
+			queued <- db.Update(func(*Tx) error { ran.Add(1); return nil })
+		}()
+	}
+	// Both are in the queue before the gate opens: the committer is
+	// inside the faulting closure, so nothing else can drain it. The
+	// backlog counts the faulting batch itself (applying), so two
+	// queued Updates read as three.
+	for db.Stats().WriteBacklog < 3 {
+		time.Sleep(time.Millisecond)
+	}
+	fv.skipSyncs.Store(1)
+	fv.failSync.Store(true)
+	close(gateOut)
+	if err := <-faulting; !errors.Is(err, ErrFaulted) {
+		t.Fatalf("the faulting commit = %v, want ErrFaulted", err)
+	}
+	for i := 0; i < 2; i++ {
+		if err := <-queued; !errors.Is(err, ErrFaulted) {
+			t.Fatalf("queued update = %v, want ErrFaulted", err)
+		}
+	}
+	if n := ran.Load(); n != 0 {
+		t.Fatalf("%d queued closures ran over the faulted engine", n)
+	}
+	fv.failSync.Store(false)
+	if err := db.View(func(*Tx) error { return nil }); !errors.Is(err, ErrFaulted) {
+		t.Fatalf("view after the fault = %v, want ErrFaulted", err)
+	}
+	if err := db.Close(); !errors.Is(err, ErrFaulted) {
+		t.Fatalf("close after the fault = %v, want ErrFaulted", err)
+	}
+	db, err = Open(path, Options{})
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer db.Close()
+	if err := db.View(func(tx *Tx) error {
+		tr, err := tx.Tree("t")
+		if err != nil {
+			return err
+		}
+		// The faulting commit's data barrier returned and the reopen
+		// made its slot durable: its state is what serves.
+		v, ok, err := tr.Get([]byte("k"))
+		if err != nil || !ok || string(v) != "faulting" {
+			return fmt.Errorf("reopened state k = %q,%v,%v", v, ok, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
 }

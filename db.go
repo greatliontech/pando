@@ -14,6 +14,15 @@ import (
 // ErrClosed reports an operation on a closed database.
 var ErrClosed = errors.New("pando: database closed")
 
+// ErrFaulted wraps every refusal after a barrier failed — a
+// checkpoint's in anchored sync, a slot barrier in either mode: the
+// engine's state beyond its newest durable anchor has no durable copy
+// and, once the kernel dropped the failed writeback's pages, no
+// reliable cached one either, so reads and writes refuse until a
+// reopen recovers that anchor (REQ-format-failed-barrier). The wrapped
+// error carries the barrier's own failure.
+var ErrFaulted = pager.ErrFaulted
+
 // Options configures Open. The zero value is ready to use.
 type Options struct {
 	// UnitSize is the allocation unit in bytes — a power of two in
@@ -310,6 +319,9 @@ func (db *DB) View(fn func(*Tx) error) error {
 		return ErrClosed
 	}
 	defer db.gate.exit()
+	if err := db.p.Faulted(); err != nil {
+		return err
+	}
 	s, stripe := pinSnap(db.committed.Load)
 	// Deferred, not sequenced after runView: a panic or runtime.Goexit
 	// escaping fn unwinds through here, and a pin released only on
@@ -379,6 +391,10 @@ func (db *DB) Update(fn func(*Tx) error) error {
 func (db *DB) enqueue(u *update) error {
 	if !db.gate.enter() {
 		return ErrClosed
+	}
+	if err := db.p.Faulted(); err != nil {
+		db.gate.exit()
+		return err
 	}
 	// The send may block on a full queue; the committer is still
 	// draining it (Close cannot shut the gate until this send lands).
@@ -713,6 +729,15 @@ func (db *DB) runBatch(batch []*update) {
 	db.stats.batches.Add(1)
 	t0 := time.Now()
 	tx := db.writeTx
+	if err := db.p.Faulted(); err != nil {
+		// Queued before the latch, admitted at the queue, refused here:
+		// a closure must not run over pages the failed barrier dropped.
+		for _, u := range batch {
+			u.err = err
+			close(u.done)
+		}
+		return
+	}
 	tx.reset(db, db.p, db.p, db.p.Root(), db.p.Meta().Seq)
 	defer tx.release()
 	ckpt := false

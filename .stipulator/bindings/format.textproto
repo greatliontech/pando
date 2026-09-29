@@ -53,8 +53,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-format-crash-model"
-  content_hash: "65d678e8c70d10a46882c978f89741078db0f9ae3eabfba1c9b2275ba1cd8650"
-  source_hash: "4b4c3a0840410b866f2e596aff68208fc0de014ee49b8be5b3a206dc8d8564c2"
+  content_hash: "45394738dfcf958e4999c311455ab59dfcc0eeecc1f05a7d2b7bc70b84096874"
+  source_hash: "5e48a513d5bca3a71c8f78f637a494a2f51519781d9c7ce39e88f2c2f53cdcad"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/pager.TestCrashSubsetSweep"
   role: BINDING_ROLE_TESTS
@@ -63,8 +63,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-format-crash-model"
-  content_hash: "65d678e8c70d10a46882c978f89741078db0f9ae3eabfba1c9b2275ba1cd8650"
-  source_hash: "4b4c3a0840410b866f2e596aff68208fc0de014ee49b8be5b3a206dc8d8564c2"
+  content_hash: "45394738dfcf958e4999c311455ab59dfcc0eeecc1f05a7d2b7bc70b84096874"
+  source_hash: "5e48a513d5bca3a71c8f78f637a494a2f51519781d9c7ce39e88f2c2f53cdcad"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/pager.TestWindowCrashSubsetSweep"
   role: BINDING_ROLE_TESTS
@@ -73,8 +73,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-format-crash-model"
-  content_hash: "65d678e8c70d10a46882c978f89741078db0f9ae3eabfba1c9b2275ba1cd8650"
-  source_hash: "4b4c3a0840410b866f2e596aff68208fc0de014ee49b8be5b3a206dc8d8564c2"
+  content_hash: "45394738dfcf958e4999c311455ab59dfcc0eeecc1f05a7d2b7bc70b84096874"
+  source_hash: "5e48a513d5bca3a71c8f78f637a494a2f51519781d9c7ce39e88f2c2f53cdcad"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/pager.TestCrashScheduleEveryPoint"
   role: BINDING_ROLE_TESTS
@@ -83,8 +83,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-format-crash-model"
-  content_hash: "65d678e8c70d10a46882c978f89741078db0f9ae3eabfba1c9b2275ba1cd8650"
-  source_hash: "4b4c3a0840410b866f2e596aff68208fc0de014ee49b8be5b3a206dc8d8564c2"
+  content_hash: "45394738dfcf958e4999c311455ab59dfcc0eeecc1f05a7d2b7bc70b84096874"
+  source_hash: "5e48a513d5bca3a71c8f78f637a494a2f51519781d9c7ce39e88f2c2f53cdcad"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/pager.TestSubsetModelCoversWindowWrites"
   role: BINDING_ROLE_TESTS
@@ -349,4 +349,54 @@ bindings {
   symbol: "github.com/greatliontech/pando/internal/tree.TestEncodeRegRecordWireOffsets"
   role: BINDING_ROLE_TESTS
   shape_hash: "f69dce7e0e098bec8b3f45cadb8b77fb40fcd911769a28d9f2f7eec6551db188"
+}
+
+bindings {
+  requirement_id: "REQ-format-failed-barrier"
+  content_hash: "84bb51feac592d2355787fbe1712decf427de2dea4c9d3d9ee0efb338f16074e"
+  source_hash: "a13610d8956430961e0447a9bad4d35c69aa81bfae0408df6b332046ee032036"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/pager.TestFailedBarrierFaultsAnchoredEngine"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "45dd014ff46d0a8ceb00847f044ac9696770917202a15786555dc015a92095de"
+}
+
+bindings {
+  requirement_id: "REQ-format-failed-barrier"
+  content_hash: "84bb51feac592d2355787fbe1712decf427de2dea4c9d3d9ee0efb338f16074e"
+  source_hash: "a13610d8956430961e0447a9bad4d35c69aa81bfae0408df6b332046ee032036"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestFailedBarrierRefusesUntilReopen"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "0386af7c255f1b9f25194c6f29c0c3bcee1a4d0870b3d8d4e199f0b4e43ba914"
+}
+
+bindings {
+  requirement_id: "REQ-format-adopted-meta"
+  content_hash: "089209e375bcbe89f320eb496120e06370c5076162efc316ac5ca905ad326c94"
+  source_hash: "035283eb53cd006d0aed8f2a218e5002daf875f015900ae4007a51828a05992f"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/pager.TestOpenWritesAdoptedSlotBack"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "a5217a2b5c399a8c000826359c5e7035b816e0f25719c01c6ab240573f5404d5"
+}
+
+bindings {
+  requirement_id: "REQ-format-failed-barrier"
+  content_hash: "84bb51feac592d2355787fbe1712decf427de2dea4c9d3d9ee0efb338f16074e"
+  source_hash: "a13610d8956430961e0447a9bad4d35c69aa81bfae0408df6b332046ee032036"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/pager.TestFailedSlotBarrierFaultsEveryCommitEngine"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "f1bdfd4d8231dcb1011cf320b02b61567823193b280a28fb8c9430c7d7726c45"
+}
+
+bindings {
+  requirement_id: "REQ-format-failed-barrier"
+  content_hash: "84bb51feac592d2355787fbe1712decf427de2dea4c9d3d9ee0efb338f16074e"
+  source_hash: "a13610d8956430961e0447a9bad4d35c69aa81bfae0408df6b332046ee032036"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestFailedSlotBarrierRefusesQueuedUpdates"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "8abe13023d403c91d4c5b0ed78aae8aaf7bba53c576c56ea3569a871765a795f"
 }

@@ -103,6 +103,50 @@ this model exactly like pwritten bytes; synced bytes are outside it
 > commit), and the slot digest (a torn slot is self-evident and
 > recovery falls back).
 
+**REQ-format-failed-barrier** (behavior): After a barrier fails — a
+checkpoint's barrier in anchored sync, a slot write or its barrier in
+either sync mode — the engine MUST refuse every read and write until
+it is reopened, and recovery lands on the newest durable anchor; a
+failed data barrier in every-commit sync discards the batch whole,
+nothing it wrote referenced.
+
+> A failed writeback leaves the file's unsynced pages neither durable
+> nor reliably cached: the kernel drops them from the writeback set
+> and marks them clean, so a later barrier covers nothing of theirs
+> and any of them may be evicted — after which the mapping serves the
+> platter's old bytes. Published-but-unanchored state therefore has no
+> copy the engine can vouch for, and a read could observe a page's
+> pre-commit content. A failed slot barrier is the same hazard in
+> every-commit sync: the slot's state is durable, but the cached slot
+> page is valid and evictable, and the aborted batch's successor
+> reuses the same units — a reopen adopting that slot over overwritten
+> pages would be the corruption. Refusal is the only honest answer;
+> the anchored contract already bounds the loss to the unanchored
+> window. The residual, stated as the bound it is: writeback can fail
+> in the background long before any barrier reports it, and the
+> engine learns of it only at its next barrier — every read admitted
+> from the failure until that barrier returns its error, and every
+> read still in flight then, may observe evicted pages' old bytes; an
+> anchored consumer bounds that window by its checkpoint interval. A
+> failing medium is outside the crash model this tier proves against.
+> Only a failed data barrier in every-commit sync is a clean discard:
+> no slot was written, the batch's bytes live in its own buffers, and
+> nothing references its units.
+
+**REQ-format-adopted-meta** (behavior): The meta the engine adopts at
+open MUST be made durable by a barrier of the engine's own before any
+commit is accepted.
+
+> The page cache may hold a slot the platter never received — its
+> barrier failed and dropped it, and the process that saw the failure
+> is gone. A recovery point the engine has not itself made durable is
+> no recovery point: the next commit overwrites the sibling slot, the
+> only durable one, and a crash then recovers an older meta over pages
+> that state had freed and the commit reused. Writing the adopted slot
+> back and barriering it makes the adopted state the platter's before
+> anything builds on it; under eviction the read returns the platter's
+> own slot and the write-back is a no-op.
+
 > The three `RPL` fields are the retired-page log's chain authority;
 > their contract lives in `reclamation.md`. Slots are written only at
 > durable anchor points, which is why no anchor field exists — see the

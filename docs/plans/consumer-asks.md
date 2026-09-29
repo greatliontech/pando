@@ -17,8 +17,8 @@ otherwise independent.
       Folds check-red-fleet-sweep and check-stale-pins-fleet-sweep by
       their own trigger.
 - [ ] 2. DST disk-fault axes, defect first:
-  - [ ] 2.1 triage gate.
-  - [ ] 2.2 the demonstrations, two schedules, each landing as a pin
+  - [x] 2.1 triage gate.
+  - [x] 2.2 the demonstrations, two schedules, each landing as a pin
         whatever its verdict: (a) anchored — Updates published
         unsynced, FailWriteback, a Checkpoint that fails,
         HealWriteback, a Checkpoint that succeeds, CrashHost, reopen;
@@ -29,7 +29,7 @@ otherwise independent.
         this introduces the DST tier's process-crash arm) that adopts the page-cached slot as durable, a further commit
         over units that state frees, CrashHost, reopen; recovery on
         an overwritten older state demonstrates the fault.
-  - [ ] 2.3 the fix, if demonstrated: Diagnosis over the schedules;
+  - [x] 2.3 the fix, if demonstrated: Diagnosis over the schedules;
         candidates enumerated on correctness, robustness, efficiency,
         quality — fail closed after a failed barrier (refuse
         Checkpoint and Update until reopen), re-dirty every unit

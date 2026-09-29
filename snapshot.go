@@ -43,6 +43,9 @@ func (db *DB) Snapshot() (*Snapshot, error) {
 		return nil, ErrClosed
 	}
 	defer db.gate.exit()
+	if err := db.p.Faulted(); err != nil {
+		return nil, err
+	}
 	s, stripe := pinSnap(db.committed.Load)
 	db.snapGate.Add(1)
 	return &Snapshot{db: db, s: s, stripe: stripe}, nil
@@ -62,6 +65,9 @@ func (sn *Snapshot) View(fn func(*Tx) error) error {
 		return ErrSnapshotClosed
 	}
 	defer sn.gate.exit()
+	if err := sn.db.p.Faulted(); err != nil {
+		return err
+	}
 	return sn.db.runView(sn.s, fn)
 }
 
