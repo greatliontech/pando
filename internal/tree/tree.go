@@ -163,6 +163,10 @@ func (t *Tree) Touch() { t.dirty = true }
 // ResetReader re-points t at a read view, keeping its buffers — the
 // pooled-transaction path; equivalent to a fresh NewReader.
 func (t *Tree) ResetReader(cfg node.Config, leaf Leaf, branch Branch, root node.UnitID, r PageReader) {
+	// The layouts the tree runs are the ones its threshold derives from
+	// (REQ-format-inline-threshold): stamped from the layout objects, so
+	// a config naming other layouts cannot skew T.
+	cfg.LeafType, cfg.BranchType = leaf.Type(), branch.Type()
 	t.cfg, t.leaf, t.branch, t.root = cfg, leaf, branch, root
 	t.bb, _ = branch.(BufferedBranch)
 	t.r, t.w = r, nil

@@ -398,6 +398,20 @@ naming the heap's extent, suffix bytes packed in key order, and an
 > Offsets are heap-relative so growing the directory by one slot moves
 > the heap base without rewriting stored offsets.
 
+**REQ-format-segregated-heap-bound** (wire): A segregated branch's
+suffix heap MUST end below 32 KiB at every node size, its directory
+records' bit 15 being the overflow marker
+(REQ-format-branch-overflow-marker).
+
+> At or below 32 KiB nodes the page bounds the heap first; above, the
+> offset domain does, and a node holds as many separators as it
+> admits. A built page stores the separators' shared prefix once, so
+> shared-prefix keys rarely approach the bound; a page grown by
+> splicing from a single separator carries no prefix and reaches it
+> sooner. The inline threshold's derivation keeps two worst-case
+> overflow separators inside the same bound for trees that declare
+> this branch.
+
 ## Message buffers
 
 **REQ-format-buffered-branch** (wire): A buffered branch page MUST be a

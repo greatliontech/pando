@@ -1,7 +1,7 @@
 # The witness pass — bind the built suite, settle property-versus-example per requirement
 
-Surfaced by the check-green chunk's review: 62 requirements sit
-behind coverage gaps, 46 of them carrying a placeholder reason, their
+Surfaced by the check-green chunk's review: 61 requirements sit
+behind coverage gaps, 45 of them carrying a placeholder reason, their
 witnesses unbound or example-grade (the other 16 keep true reasons:
 the paper-design history-store and strategy-seam gaps, and the
 "example pins bound" gaps). Two classes:

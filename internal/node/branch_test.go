@@ -2,8 +2,10 @@ package node
 
 import (
 	"bytes"
+	"fmt"
 	"slices"
 	"sort"
+	"strings"
 	"testing"
 )
 
@@ -499,17 +501,29 @@ func TestBranchGoldenEncoding(t *testing.T) {
 // model of separators, checking routing after every mutation.
 func FuzzBranchSplice(f *testing.F) {
 	f.Add([]byte{0x02, 0x41, 0x11, 0x03, 0x42, 0x22})
-	f.Add([]byte{0xaa, 0x55, 0x01, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60})
+	f.Add([]byte{0x2a, 0x55, 0x01, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60})
+	// The large-node grammar: a leading byte with bit 7 set selects a
+	// 64 KiB page and long keys, so splices drive the segregated heap
+	// to its offset-domain bound (REQ-format-segregated-heap-bound).
+	big := []byte{0x80}
+	for i := 0; i < 90; i++ {
+		big = append(big, 0x00, byte(i), byte(i*7))
+	}
+	f.Add(big)
 	f.Fuzz(func(t *testing.T, data []byte) {
 		const p0 = UnitID(0x0fff)
+		cfg, tail := testConfig(0), 0
+		if len(data) > 0 && data[0]&0x80 != 0 {
+			cfg = &Config{PageSize: 65536, GroupTarget: 16, Checksums: true}
+			tail, data = 600, data[1:]
+		}
 		for _, b := range branchLayouts() {
-			cfg := testConfig(0)
 			page := make([]byte, cfg.PageSize)
 			b.Build(cfg, page, nil, p0)
 			var model []Sep
 			for i := 0; i+2 < len(data); i += 3 {
 				op, a, v := data[i], data[i+1], data[i+2]
-				key := []byte{a & 0x1f, v & 0x3f}
+				key := append([]byte{a & 0x1f, v & 0x3f}, bytes.Repeat([]byte{v}, tail)...)
 				idx, exact := slices.BinarySearchFunc(model, Sep{Key: key}, func(x, y Sep) int {
 					return bytes.Compare(x.Key, y.Key)
 				})
@@ -550,4 +564,71 @@ func FuzzBranchSplice(f *testing.F) {
 			}
 		}
 	})
+}
+
+// TestSegregatedHeapBoundAt64K: a segregated (and buffered) branch
+// directory record spends bit 15 on the overflow marker, so its heap
+// offsets have a 15-bit domain; at a 64 KiB node, separators whose
+// suffixes would carry the heap past 32 KiB must stop the build there,
+// and every separator the page holds must route exactly as the model
+// does — a heap offset aliasing the marker would read a plain
+// separator as an overflow form from 32 KiB too low.
+func TestSegregatedHeapBoundAt64K(t *testing.T) {
+	const p0 = UnitID(0x0fff)
+	cfg := &Config{PageSize: 65536, GroupTarget: 16, Checksums: true}
+	// Two corpora: long suffixes that run the heap far past the bound,
+	// and 256-byte spans with no shared prefix, whose heap lands on
+	// 32 KiB exactly at the 128th separator — the boundary where the
+	// sentinel alone would carry bit 15.
+	var long, edge []Sep
+	for i := 0; i < 400; i++ {
+		long = append(long, Sep{
+			Key: []byte(fmt.Sprintf("%03d/%s", i, strings.Repeat("x", 250))),
+			Ptr: UnitID(0x1000 + i),
+		})
+	}
+	for i := 0; i < 160; i++ {
+		edge = append(edge, Sep{
+			Key: append([]byte{byte(0x20 + i)}, bytes.Repeat([]byte{'e'}, 255)...),
+			Ptr: UnitID(0x1000 + i),
+		})
+	}
+	for _, b := range []branch{BranchSegregated{}, BranchBuffered{}} {
+		for _, corpus := range []struct {
+			name string
+			seps []Sep
+		}{{"long", long}, {"edge", edge}} {
+			seps := corpus.seps
+			t.Run(branchName(b)+"/"+corpus.name, func(t *testing.T) {
+				page := make([]byte, cfg.PageSize)
+				n := b.Build(cfg, page, seps, p0)
+				if n < 64 {
+					t.Fatalf("only %d separators fit", n)
+				}
+				if end := le.Uint16(page[branchStart(cfg)+2*n:]); end&ovfMark != 0 {
+					t.Fatalf("heap end %d reaches the marker bit", end)
+				}
+				fitted := seps[:n]
+				for i, s := range fitted {
+					if got := b.Descend(cfg, page, s.Key, nil); got != s.Ptr {
+						t.Fatalf("separator %d self-route: got %#x want %#x", i, got, s.Ptr)
+					}
+					m := bytes.Clone(s.Key)
+					m[len(m)-1] ^= 0x77
+					if got, want := b.Descend(cfg, page, m, nil), sepOracle(fitted, p0, m); got != want {
+						t.Fatalf("mutated separator %d: got %#x want %#x", i, got, want)
+					}
+				}
+				// The splice honors the same bound: inserting past a full
+				// heap refuses rather than aliasing.
+				for i := n; i < len(seps); i++ {
+					if b.InsertSep(cfg, page, seps[i], nil) {
+						if end := le.Uint16(page[branchStart(cfg)+2*pageCount(page):]); end&ovfMark != 0 {
+							t.Fatalf("splice of separator %d carried the heap end to %d", i, end)
+						}
+					}
+				}
+			})
+		}
+	}
 }

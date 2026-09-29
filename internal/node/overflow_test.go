@@ -2,6 +2,7 @@ package node
 
 import (
 	"bytes"
+	"fmt"
 	"slices"
 	"testing"
 )
@@ -547,6 +548,58 @@ func TestSegBranchPrefixPastThreshold(t *testing.T) {
 		}
 		if got := b.Descend(cfg, page, long, store.tc); got != 7 {
 			t.Fatalf("%T resident-only probe routed to %#x, want ptr0", b, got)
+		}
+	}
+}
+
+// TestInlineThresholdFollowsDeclaredLayouts: the threshold derives from
+// the layouts a tree declares (REQ-format-inline-threshold) and is the
+// LARGEST that works. Over the whole configuration domain — every node
+// size, checksums on and off, suffix bounds on and off, every leaf and
+// branch pair — the declared pair holds two worst-case overflow entries
+// in its leaf and two worst-case separators in its branch at T, and at
+// T+1 one of the two declared page types no longer does; a declared
+// derivation is never below the undeclared (every-layout) one.
+func TestInlineThresholdFollowsDeclaredLayouts(t *testing.T) {
+	worst := func(T int) ([]Entry, []Sep) {
+		full := append(bytes.Repeat([]byte{0x41}, T), bytes.Repeat([]byte{0x42}, 10)...)
+		full2 := append(bytes.Repeat([]byte{0x43}, T), bytes.Repeat([]byte{0x44}, 10)...)
+		ke1 := KeyExtentRef{Page: 1, Len: uint32(len(full))}
+		ke2 := KeyExtentRef{Page: 2, Len: uint32(len(full2))}
+		ve := ExtentRef{Page: 3, Len: 9}
+		return []Entry{{Key: full, KeyExt: &ke1, ValExt: &ve}, {Key: full2, KeyExt: &ke2, ValExt: &ve}},
+			[]Sep{{Key: full, Ptr: 1, KeyExt: &ke1}, {Key: full2, Ptr: 2, KeyExt: &ke2}}
+	}
+	holds := func(cfg *Config, l leaf, b branch, T int) (leafOK, branchOK bool) {
+		es, seps := worst(T)
+		page := make([]byte, cfg.PageSize)
+		leafOK = l.Build(cfg, page, es) == 2
+		branchOK = b.Build(cfg, page, seps, 9) == 2
+		return
+	}
+	for ps := 1024; ps <= 65536; ps <<= 1 {
+		for _, cks := range []bool{true, false} {
+			for _, sw := range []int{0, 8} {
+				blind := DeriveInlineT(&Config{PageSize: ps, GroupTarget: 6, SuffixWidth: sw, Checksums: cks})
+				for _, l := range leafLayouts() {
+					for _, b := range []branch{BranchPlain{}, BranchSegregated{}, BranchBuffered{}} {
+						name := fmt.Sprintf("%s/%s@%d/cks%v/sw%d", leafName(l), branchName(b), ps, cks, sw)
+						cfg := &Config{PageSize: ps, GroupTarget: 6, SuffixWidth: sw, Checksums: cks, LeafType: l.Type(), BranchType: b.Type()}
+						T := DeriveInlineT(cfg)
+						if T < blind {
+							t.Fatalf("%s: declared T=%d below the undeclared %d", name, T, blind)
+						}
+						cfg.InlineT = T
+						if lo, bo := holds(cfg, l, b, T); !lo || !bo {
+							t.Fatalf("%s: at T=%d leaf holds two: %v, branch holds two: %v", name, T, lo, bo)
+						}
+						cfg.InlineT = T + 1
+						if lo, bo := holds(cfg, l, b, T+1); lo && bo {
+							t.Fatalf("%s: T=%d is not the largest — both declared page types hold two at T+1", name, T)
+						}
+					}
+				}
+			}
 		}
 	}
 }

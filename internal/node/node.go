@@ -53,11 +53,19 @@ var le = binary.LittleEndian
 // Config carries the per-tree facts every page operation needs. It is
 // plain data: one value per open tree, shared read-only across operations.
 type Config struct {
-	PageSize    int  // node frame size in bytes: UnitSize x 2^NodeSizeExp, power of two in [1024, 65536]
-	UnitSize    int  // allocation unit in bytes, power of two in [1024, 4096] dividing PageSize; 0 = PageSize (single-unit frames)
-	GroupTarget int  // restart-group size target; on-disk counts make it freely tunable
-	SuffixWidth int  // declared version-suffix width W; 0 = no suffix
-	InlineT     int  // inline threshold T; 0 = DeriveInlineT's maximum
+	PageSize    int // node frame size in bytes: UnitSize x 2^NodeSizeExp, power of two in [1024, 65536]
+	UnitSize    int // allocation unit in bytes, power of two in [1024, 4096] dividing PageSize; 0 = PageSize (single-unit frames)
+	GroupTarget int // restart-group size target; on-disk counts make it freely tunable
+	SuffixWidth int // declared version-suffix width W; 0 = no suffix
+	InlineT     int // inline threshold T; 0 = DeriveInlineT's maximum
+	// LeafType and BranchType are the tree's declared layouts' page type
+	// bytes, from which the inline threshold derives
+	// (REQ-format-inline-threshold); the tree tier stamps them from the
+	// layouts it runs. Zero, or a byte naming no layout, leaves that side
+	// undeclared, and the derivation then covers every layout of the side
+	// — the conservative threshold.
+	LeafType    byte
+	BranchType  byte
 	Checksums   bool // page digests enabled: the last 8 page bytes are reserved
 	BufferFence bool // buffered branches carry the key-prefix fence band
 
@@ -218,15 +226,21 @@ func getKeyExt(src []byte) KeyExtentRef {
 	return KeyExtentRef{Page: UnitID(le.Uint64(src[0:])), Len: le.Uint32(src[8:])}
 }
 
-// DeriveInlineT computes the inline threshold from the page geometry: the
-// largest T such that every page type can always hold two entries of
-// worst-case overflow form. Worst cases per type (content bytes for two
-// entries plus their table records):
+// DeriveInlineT computes the inline threshold from the page geometry and
+// the declared layouts: the largest T such that every page type the tree
+// declares can always hold two entries of worst-case overflow form.
+// Worst cases per type (content bytes for two entries plus their table
+// records):
 //
 //	interleaved leaf:  2 x (7 + T + 12 + 16) + 2 x 4
 //	segregated leaf:   2 x (5 + T) + 2 x (12 + 16) + 2 x 4
 //	plain branch:      2 x (T + 12 + 8) + 2 x 4
 //	segregated branch: 2 x (T + 12) + 2 x 8 + 3 x 2   (zero shared prefix)
+//
+// and the segregated (and buffered) branch's heap additionally stays
+// inside its offsets' 15-bit domain (segbHeapMax): 2 x (T + 12) <=
+// segbHeapMax, the binding term only above 32 KiB nodes. An undeclared
+// side (Config.LeafType or BranchType zero) takes every layout's term.
 func DeriveInlineT(c *Config) int {
 	t := 1 << 30
 	fit := func(usable, perEntryOverhead int) {
@@ -234,12 +248,25 @@ func DeriveInlineT(c *Config) int {
 			t = v
 		}
 	}
+	anyLeaf := c.LeafType != PageLeafInterleaved && c.LeafType != PageLeafSegregated
+	anyBranch := c.BranchType != PageBranchPlain && c.BranchType != PageBranchSegBase && c.BranchType != PageBranchSegBuffer
 	leafUsable := c.contentEnd() - c.contentStart()
-	fit(leafUsable, 7+12+16+restartSize)
-	fit(leafUsable, 5+12+16+restartSize)
+	if anyLeaf || c.LeafType == PageLeafInterleaved {
+		fit(leafUsable, 7+12+16+restartSize)
+	}
+	if anyLeaf || c.LeafType == PageLeafSegregated {
+		fit(leafUsable, 5+12+16+restartSize)
+	}
 	branchUsable := c.contentEnd() - (c.contentStart() + 8)
-	fit(branchUsable, 12+8+plainDirEntry)
-	fit(branchUsable-2, 12+8+2) // seg: n+1 offsets — one extra slot overall
+	if anyBranch || c.BranchType == PageBranchPlain {
+		fit(branchUsable, 12+8+plainDirEntry)
+	}
+	if anyBranch || c.BranchType == PageBranchSegBase || c.BranchType == PageBranchSegBuffer {
+		fit(branchUsable-2, 12+8+2) // seg: n+1 offsets — one extra slot overall
+		if v := segbHeapMax/2 - keyExtSize; v < t {
+			t = v // seg: two worst-case spans inside the heap's offset domain
+		}
+	}
 	return t
 }
 

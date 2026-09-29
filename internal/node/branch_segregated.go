@@ -58,6 +58,23 @@ func segbPrefix(c *Config, ps []Sep, n int) int {
 	return p
 }
 
+// segbHeapMax bounds the suffix heap's extent: directory records are
+// u16 heap offsets whose bit 15 is the overflow marker
+// (REQ-format-branch-overflow-marker), so every offset — the sentinel
+// naming the heap's end included — lives in 15 bits. At or below
+// 32 KiB nodes the page bounds the heap first; above, this does, and a
+// node holds as many separators as the bound admits.
+const segbHeapMax = ovfMark - 1
+
+// segbFits reports whether one more separator (span sl) fits a page
+// already holding fit separators and heap bytes under page prefix p:
+// the directory (n+1 offsets), heap, pointer array and prefix within
+// the content, and the heap within its offsets' domain. The build's
+// fixpoint passes, its final fit, and the in-place splice share it.
+func segbFits(bs, ce, p, fit, heap, sl int) bool {
+	return bs+2*(fit+2)+heap+sl+8*(fit+1)+p <= ce && heap+sl <= segbHeapMax
+}
+
 func segbBuildInto(c *Config, page []byte, ps []Sep, p0 UnitID, typ byte) int {
 	clear(page[:c.PageSize])
 	if c.SuffixWidth > 0 {
@@ -72,8 +89,7 @@ func segbBuildInto(c *Config, page []byte, ps []Sep, p0 UnitID, typ byte) int {
 		heap := 0
 		for _, s := range ps {
 			sl := segbSpanLen(c, s, p)
-			// dir (n+1 offsets) + heap + ptrs + prefix
-			if bs+2*(fit+2)+heap+sl+8*(fit+1)+p > ce {
+			if !segbFits(bs, ce, p, fit, heap, sl) {
 				break
 			}
 			heap += sl
@@ -89,7 +105,7 @@ func segbBuildInto(c *Config, page []byte, ps []Sep, p0 UnitID, typ byte) int {
 	fit, heap := 0, 0
 	for _, s := range ps[:n] {
 		sl := segbSpanLen(c, s, p)
-		if bs+2*(fit+2)+heap+sl+8*(fit+1)+p > ce {
+		if !segbFits(bs, ce, p, fit, heap, sl) {
 			break
 		}
 		heap += sl
@@ -296,8 +312,7 @@ func segbInsertSepBody(c *Config, page []byte, s Sep, tc TailCompare) bool {
 	hb := segbHeapBase(c, n)
 	ptrBase := ce - p - 8*n
 	sl := len(t)
-	// dir +2, heap +sl, ptrs +8
-	if hb+2+heapEnd+sl > ptrBase-8 {
+	if !segbFits(bs, ce, p, n, heapEnd, sl) {
 		return false
 	}
 	i, exact := (BranchSegregated{}).findIdx(c, page, t, tc)

@@ -400,3 +400,53 @@ bindings {
   role: BINDING_ROLE_TESTS
   shape_hash: "8abe13023d403c91d4c5b0ed78aae8aaf7bba53c576c56ea3569a871765a795f"
 }
+
+bindings {
+  requirement_id: "REQ-format-segregated-heap-bound"
+  content_hash: "848e197c51b99583bc41c43f4b139062c9977af22dcd4c1437dd71e443c95cb9"
+  source_hash: "03002d6b98a70c5bf624038d431a4321059c4790cf43cf44f05a2f96c90cc508"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/node.segbFits"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "2b6e37fc16b82d37f4f48a2242250b3b3f0b80ff874dca6fb1d1e29846526812"
+}
+
+bindings {
+  requirement_id: "REQ-format-segregated-heap-bound"
+  content_hash: "848e197c51b99583bc41c43f4b139062c9977af22dcd4c1437dd71e443c95cb9"
+  source_hash: "03002d6b98a70c5bf624038d431a4321059c4790cf43cf44f05a2f96c90cc508"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/node.TestSegregatedHeapBoundAt64K"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "1a1a08044be8446d8de28ec0836eed154c3eabd95e2792d050cf99003b08d1e4"
+}
+
+bindings {
+  requirement_id: "REQ-format-segregated-heap-bound"
+  content_hash: "848e197c51b99583bc41c43f4b139062c9977af22dcd4c1437dd71e443c95cb9"
+  source_hash: "03002d6b98a70c5bf624038d431a4321059c4790cf43cf44f05a2f96c90cc508"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/tree.TestSegregatedBranchAt64KNode"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "49af9c80155887e4bc111d5d88f524597d62611113b2372a2541cc47ef22881f"
+}
+
+bindings {
+  requirement_id: "REQ-format-inline-threshold"
+  content_hash: "765a908849810729374c39221f531486726c901923b63f00359cf9aa07538faa"
+  source_hash: "e69b874eef9308f536c325c0d927ee3ae89f8d387ece9a1fc50da8323af3aee0"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/node.TestInlineThresholdFollowsDeclaredLayouts"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "b55c4cb8c1b5b7acaca7628da3bf3734d745ac1c2585659f28782832034f0203"
+}
+
+bindings {
+  requirement_id: "REQ-format-inline-threshold"
+  content_hash: "765a908849810729374c39221f531486726c901923b63f00359cf9aa07538faa"
+  source_hash: "e69b874eef9308f536c325c0d927ee3ae89f8d387ece9a1fc50da8323af3aee0"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/tree.TestTreeDerivesThresholdFromItsLayouts"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "94dc3662554f582aaa5373bf2fd96ef355548514381b5cf256e15a2fc2f2f79e"
+}

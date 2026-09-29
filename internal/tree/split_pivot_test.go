@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/greatliontech/pando/internal/node"
@@ -181,4 +182,79 @@ func abs(x int) int {
 		return -x
 	}
 	return x
+}
+
+// TestSegregatedBranchAt64KNode: a tree whose branch layout is the
+// segregated or buffered one, at the largest node size the geometry
+// admits, takes long keys in random order and reads every one back.
+// Two key shapes reach the heap bound by both writers: one long shared
+// prefix, where branch pages grown by splicing from a single separator
+// carry no page prefix and full keys; and sixteen first-byte groups
+// over a long body, where built pages spanning groups have no shared
+// prefix and separators that cannot shorten past the body.
+func TestSegregatedBranchAt64KNode(t *testing.T) {
+	body := strings.Repeat("k", 1500)
+	shapes := []struct {
+		name string
+		key  func(rng *rand.Rand) string
+	}{
+		{"prefix", func(rng *rand.Rand) string { return body + fmt.Sprintf("/%08d", rng.IntN(1<<24)) }},
+		{"groups", func(rng *rand.Rand) string {
+			return string(rune('a'+rng.IntN(16))) + body + fmt.Sprintf("/%08d", rng.IntN(1<<24))
+		}},
+	}
+	for _, sh := range shapes {
+		for _, lc := range []layoutCase{
+			{"ivl-segb", node.LeafInterleaved{}, node.BranchSegregated{}},
+			{"seg-segb", node.LeafSegregated{}, node.BranchSegregated{}},
+			{"ivl-buffered", node.LeafInterleaved{}, node.BranchBuffered{}},
+		} {
+			t.Run(sh.name+"/"+lc.name, func(t *testing.T) {
+				cfg := node.Config{PageSize: 65536, GroupTarget: 16}
+				tr := NewWriter(cfg, lc.leaf, lc.branch, 0, newMemPager(cfg.PageSize), nil)
+				rng := rand.New(rand.NewPCG(1, 1))
+				oracle := map[string]string{}
+				for i := 0; i < 20000; i++ {
+					k := sh.key(rng)
+					if err := tr.Put([]byte(k), []byte("v")); err != nil {
+						t.Fatalf("put %d: %v", i, err)
+					}
+					oracle[k] = "v"
+				}
+				checkOracle(t, tr, oracle, rng) // buffered trees answer through Get and a merged scan
+			})
+		}
+	}
+}
+
+// TestTreeDerivesThresholdFromItsLayouts: a tree's inline threshold
+// derives from the layouts it runs, whatever the config it was handed
+// names (REQ-format-inline-threshold): at a 64 KiB node a plain-branch
+// tree keeps the threshold its own page types admit, a segregated- or
+// buffered-branch tree pays its heap bound, and a config naming other
+// layouts (or none) cannot skew either.
+func TestTreeDerivesThresholdFromItsLayouts(t *testing.T) {
+	derive := func(l Leaf, b Branch) int {
+		return node.DeriveInlineT(&node.Config{PageSize: 65536, GroupTarget: 16, LeafType: l.Type(), BranchType: b.Type()})
+	}
+	for _, lc := range []layoutCase{
+		{"ivl-plain", node.LeafInterleaved{}, node.BranchPlain{}},
+		{"seg-plain", node.LeafSegregated{}, node.BranchPlain{}},
+		{"ivl-segb", node.LeafInterleaved{}, node.BranchSegregated{}},
+		{"ivl-buffered", node.LeafInterleaved{}, node.BranchBuffered{}},
+	} {
+		for _, named := range []node.Config{
+			{PageSize: 65536, GroupTarget: 16},
+			{PageSize: 65536, GroupTarget: 16, LeafType: node.PageLeafSegregated, BranchType: node.PageBranchSegBase},
+			{PageSize: 65536, GroupTarget: 16, LeafType: node.PageLeafInterleaved, BranchType: node.PageBranchPlain},
+		} {
+			tr := NewReader(named, lc.leaf, lc.branch, 0, newMemPager(named.PageSize))
+			if want := derive(lc.leaf, lc.branch); tr.inlineT != want {
+				t.Fatalf("%s under config naming %#x/%#x: T=%d, its layouts derive %d", lc.name, named.LeafType, named.BranchType, tr.inlineT, want)
+			}
+		}
+	}
+	if p, s := derive(node.LeafInterleaved{}, node.BranchPlain{}), derive(node.LeafInterleaved{}, node.BranchSegregated{}); p <= s {
+		t.Fatalf("64 KiB: plain-branch T=%d not above the segregated branch's %d", p, s)
+	}
 }
