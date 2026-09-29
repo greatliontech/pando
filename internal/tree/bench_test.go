@@ -79,14 +79,14 @@ func BenchmarkTreePut(b *testing.B) {
 // than a target-cadence rebuild reproduces and most splits escalate
 // the group target before a pivot is found — the split path's worst
 // case, where the pivot search's cost is the cost. Two geometries: a
-// 4 KiB page under a 700-byte prefix, and a 64 KiB page under a
-// 1500-byte prefix, where a split's merged set runs to a thousand
-// entries and the candidate scan is longest.
+// 4 KiB page under a 700-byte prefix, and a 32 KiB page under a
+// 1500-byte prefix, where a split's merged set runs to hundreds of
+// entries and the candidate scan is long.
 func BenchmarkTreeDensePut(b *testing.B) {
 	for _, g := range []struct {
 		name       string
 		page, plen int
-	}{{"p4k-700", 4096, 700}, {"p64k-1500", 65536, 1500}} {
+	}{{"p4k-700", 4096, 700}, {"p32k-1500", 32768, 1500}} {
 		prefix := strings.Repeat("k", g.plen)
 		for _, lc := range layoutCases()[:2] {
 			b.Run(g.name+"/"+lc.name, func(b *testing.B) {
