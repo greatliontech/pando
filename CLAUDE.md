@@ -88,27 +88,27 @@ docs/issues/consolidation-candidates.md).
   pipe `go test` through `tail`/`grep` inside a `&&` chain: the pipe
   launders the exit code and the guard becomes decorative (this slipped
   through repeatedly).
-- **Benchmarks**: the local laptop (Lunar Lake) is thermally jittery —
-  it once manufactured a 400ns delta for a 1.1ns effect via run
-  ordering. Decision-grade numbers come from the Hetzner box:
-  `ssh -i ~/.ssh/id root@95.217.193.82`, repo synced to
-  `/root/pando-full`, run `taskset -c 2 go test ./<pkg>/ -run '^$'
-  -bench <X> -benchtime=300ms -count=10`, summarize with benchstat.
-  Governor is already set to performance. Cross-run absolute numbers on
-  ANY machine are not comparable — only within-run.
-  **Box workflow:** pre-commit measurement runs on the WORKING TREE —
-  `rsync -az --delete --exclude .git -e "ssh -i ~/.ssh/id" ./
-  root@95.217.193.82:/root/pando-full/` — because a change set's
-  numbers ride its commit message, so they must exist before the
-  commit. Commits (post-convergence) push to both remotes; the `box`
-  remote's key rides repo-local `git config core.sshCommand "ssh -i
-  ~/.ssh/id"` — per-clone config, re-set it on a fresh clone.
-- **pew** (benchmark provenance, `../pew`) is not installed yet;
-  **gomutant** is available. Long campaigns run at night; daytime
-  verification uses `gomutant ephemeral` and `--symbol`-targeted
-  runs. Long-running commands REDIRECT their output to a file (never
-  `| tail` — it buffers the log until exit, so nobody has eyes on
-  progress); read the file while the command runs.
+- **Benchmarks**: THIS host (Ryzen AI 9 HX 370, 24 threads) is the
+  measurement machine; it is shared with other agent sessions, so
+  every measurement runs under the machine lock — `mlock quiet
+  "<reason>" <cmd>` for anything load-sensitive, `mlock run <cmd>`
+  for heavy work — launched in the background (the wait is never a
+  foreground call). Cross-run absolute numbers are not comparable —
+  only within-run. **A/B pairs run through pew** (`pew ab --pin
+  --count 6 --bench <X> --ref HEAD ./<pkg>/`, wrapped in `mlock
+  quiet`): the working tree against its direct parent, both sides
+  built first, executions interleaved per iteration, Mann-Whitney
+  verdict — on the WORKING TREE, pre-commit, because a change set's
+  numbers ride its commit message. Commits (post-convergence) push to
+  `origin`.
+- **pew** (`~/go/bin/pew`, source in `../pew`) is adopted for `ab`
+  only; recordings (`pew run` / `pew stat` baselines) are a user
+  decision not yet taken. **gomutant** is available. Long campaigns
+  run at night; daytime verification uses `gomutant ephemeral` and
+  `--symbol`-targeted runs. Long-running commands REDIRECT their
+  output to a file (never `| tail` — it buffers the log until exit,
+  so nobody has eyes on progress); read the file while the command
+  runs.
 - **DST tier** (live): `scripts/test-dst.sh` runs the real engine in
   godst simulation bubbles (the fork toolchain lives at
   `~/repos/github.com/greatliontech/godst`, invoked through the
@@ -122,7 +122,7 @@ docs/issues/consolidation-candidates.md).
 
 - **Perf is continuous, not end-loaded** (user directive): every chunk
   carries its own benchmark and profile slot — the tier it lands gets
-  quiet-box numbers and a pprof pass before the chunk closes, and
+  quiet numbers and a pprof pass before the chunk closes, and
   regressions or accidental costs are fixed while the code is fresh.
   The optimization plan chunk remains the systematic cross-tier pass
   over the composed engine, not the place where per-tier perf debt
@@ -130,8 +130,8 @@ docs/issues/consolidation-candidates.md).
   2026-08-23): profiling — pprof, not only benchmark comparison —
   AND paired benchmarks run as early as possible for any
   production-path change, at change granularity (not finer), never
-  retroactively. A/B pairs run IN ONE box session against the direct
-  parent — and even then, ±1-3% arm-level deltas are not by
+  retroactively. A/B pairs run IN ONE `pew ab` session against the
+  direct parent — and even then, ±1-3% arm-level deltas are not by
   themselves evidence of a mechanism: in-tree code-layout shifts
   manufacture both fake regressions and fake recoveries at p<=0.001.
   Confirm against codegen (`-gcflags=-m`, symbol sizes) before
