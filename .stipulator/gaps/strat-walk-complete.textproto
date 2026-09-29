@@ -3,4 +3,6 @@
 
 requirement_id: "REQ-strat-walk-complete"
 reason: "example witnesses bound across all five walks (sweep+scrub engine-tier on a chained tree, drop/rangedel/relocate tree-tier, drain retirement); invariant-class property witness lands with the first strategy adding a linkage kind"
+content_hash: "ad24618f46be71c6189b567f0bc4bcc54a7dd410d6e2a01bcdd965edd53bf5c6"
+source_hash: "7a5b29365344b6a2f2f0523bc67928efad2c214be756bbd29235574ebc569bc9"
 lands { covered: "REQ-strat-walk-complete" }

@@ -915,3 +915,46 @@ func TestCadenceWindowUnshiftable(t *testing.T) {
 		t.Fatalf("every loop tick in a full window declined (%d skips) — the bootstrap window was shifted by explicit calls", skips)
 	}
 }
+
+// TestSweepSparesPinnedOlderState: pages reachable only from a
+// pinned OLDER state — a tree dropped after the pin was taken — are
+// acquirable, never leaked (REQ-maint-sweep's safety half over the
+// pinned class): the sweep reclaims nothing while the pin lives, and
+// the pinned view still serves the dropped tree's content after it.
+func TestSweepSparesPinnedOlderState(t *testing.T) {
+	db, _ := openTemp(t, Options{})
+	defer db.Close()
+	oracle := seedMaint(t, db, 2, 400)
+	sn, err := db.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sn.Close()
+	if err := db.Update(func(tx *Tx) error { return tx.DropTree("t0") }); err != nil {
+		t.Fatal(err)
+	}
+	swept, err := db.SweepLeaked()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if swept != 0 {
+		t.Fatalf("sweep reclaimed %d pages reachable from a pinned older state", swept)
+	}
+	if err := sn.View(func(tx *Tx) error {
+		tr, err := tx.Tree("t0")
+		if err != nil {
+			return err
+		}
+		for k, want := range oracle["t0"] {
+			v, ok, err := tr.Get([]byte(k))
+			if err != nil || !ok || string(v) != want {
+				return fmt.Errorf("pinned read of dropped tree: %s = %q,%v,%v want %q", k, v, ok, err, want)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	delete(oracle, "t0")
+	checkOracle(t, db, oracle)
+}

@@ -3,4 +3,6 @@
 
 requirement_id: "REQ-hist-composition"
 reason: "pure-design stage: the history-store split is a paper design; no mechanism is built"
+content_hash: "08aedb3a7490c5d2f2ddb47d1cb9ebfb8624b9f4984c10d5107e424ae7c8987d"
+source_hash: "dbac0ac56fec14683ff56546ad18e2caaa3d0d1d0fc9711651d1d05aff08480b"
 lands { covered: "REQ-hist-composition" }

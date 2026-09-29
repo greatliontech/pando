@@ -2,5 +2,7 @@
 # proto-message: stipulator.v1.Gap
 
 requirement_id: "REQ-core-cow"
-reason: "pure-design stage: the engine is not yet implemented"
+reason: "built; the witness pass (docs/issues/witness-pass.md) binds the suite and settles the witness class"
+content_hash: "e0204b219129007142c1d369b70c6df4d16aa876d2c93e24ac7b97bc2311f2cf"
+source_hash: "ffcbc8329b7b1e19a3313f19e78396f698137726b94f73424a98792e51f6935c"
 lands { covered: "REQ-core-cow" }

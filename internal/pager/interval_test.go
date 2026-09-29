@@ -672,11 +672,15 @@ func TestPoolTakeLedgerTrimsOnConsumption(t *testing.T) {
 	if !p.inPacked(24, 30) || !p.inPacked(40, 60) {
 		t.Fatal("interior strike lost a flank")
 	}
-	// Defrag placement still never draws from ledgered space.
+	// Defrag placement still never draws from ledgered space, and it
+	// picks the smallest fitting subrange: the struck interior 30..40
+	// is servable but larger than the exact 4-run at 80, so 80 is the
+	// one right answer — a refusal, a take out of a ledgered flank, or
+	// a first-fit landing in the interior is wrong.
 	p.SetMaintExclude(200, 208)
 	defer p.ClearMaintBound()
-	if got, ok := p.poolTake(4); ok && got >= 40 && got < 60 {
-		t.Fatalf("defrag placement drew from a ledgered run at %d", got)
+	if got, ok := p.poolTake(4); !ok || got != 80 {
+		t.Fatalf("poolTake(4) under the defrag bound = %d,%v, want the exact run at 80", got, ok)
 	}
 }
 

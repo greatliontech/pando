@@ -2,5 +2,7 @@
 # proto-message: stipulator.v1.Gap
 
 requirement_id: "REQ-core-key-neutrality"
-reason: "pure-design stage: the engine is not yet implemented"
+reason: "built; the witness pass (docs/issues/witness-pass.md) binds the suite and settles the witness class"
+content_hash: "4df0ab954a4493dd48b503fcf76219627855772ba2a437b061d95259658882e4"
+source_hash: "e5caf2574e334f8049ef0199585f7e3e791e8b2f89ed7f7c5b50d28766b39746"
 lands { covered: "REQ-core-key-neutrality" }

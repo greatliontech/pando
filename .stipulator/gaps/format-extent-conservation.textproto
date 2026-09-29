@@ -2,5 +2,7 @@
 # proto-message: stipulator.v1.Gap
 
 requirement_id: "REQ-format-extent-conservation"
-reason: "pure-design stage: the engine is not yet implemented"
+reason: "built; the witness pass (docs/issues/witness-pass.md) binds the suite and settles the witness class"
+content_hash: "7baa0dfb32b6dd725b7568a4ebb46e790eb66fb2a54e950af17b69354eeba7b1"
+source_hash: "b8557782d41e1c69e6aadd84751b48727b3261d2d3d7a13205df208958f4ebae"
 lands { covered: "REQ-format-extent-conservation" }

@@ -2,5 +2,7 @@
 # proto-message: stipulator.v1.Gap
 
 requirement_id: "REQ-format-segregated-entry"
-reason: "pure-design stage: the engine is not yet implemented"
+reason: "built; the witness pass (docs/issues/witness-pass.md) binds the suite and settles the witness class"
+content_hash: "73185dfe37de3749968c7ca4aef39590e5eb2d0a8c535ef3d4585ef10de913d3"
+source_hash: "8d9145f33fda14bc13511f3111c81c10ca8edeb68921df91c33cad5353c221f8"
 lands { covered: "REQ-format-segregated-entry" }

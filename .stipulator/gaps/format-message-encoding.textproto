@@ -2,5 +2,7 @@
 # proto-message: stipulator.v1.Gap
 
 requirement_id: "REQ-format-message-encoding"
-reason: "pure-design stage: the engine is not yet implemented"
+reason: "built; the witness pass (docs/issues/witness-pass.md) binds the suite and settles the witness class"
+content_hash: "3e68fe9ad5ead7bdb81a7520113e0b4764aea242a1ac065569fbd0c9dc6c925c"
+source_hash: "7b430881e8f10b0e69416b36358a2744b9497bad84a1d53f8403508b6d7d0225"
 lands { covered: "REQ-format-message-encoding" }

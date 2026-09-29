@@ -3,4 +3,6 @@
 
 requirement_id: "REQ-core-tree-structure"
 reason: "Enforced today by example pins (the differential oracles and split fixtures bound as witnesses assert routing, uniform depth, and separator consistency on every checked tree); the invariant tier wants a property witness over generated shapes, which lands with the corpus-wide witness pass."
+content_hash: "d6bc28489a3e460d1fe1a9abecd388d76c7eb45e1a38d57f24e84854584b4f24"
+source_hash: "804a5599689e21fc9f77b6b7f7083e6332d82dcc5d7264ab5f5df5cd7323ee9f"
 lands { covered: "REQ-core-tree-structure" }

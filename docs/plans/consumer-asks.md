@@ -6,15 +6,15 @@ consumer-crash-fault-seam.md (the engine-side entries protodb's
 consumption contract filed), plus the engine-derived clone verb.
 Each chunk is one change set: Spec-first, the loop, DST gate, perf
 pair + profile slot where a production path moves. Dependency order:
-2 precedes 3 (which reuses 2.2's process-crash arm) and 7; 3–6 are
+2 precedes 3 (which reuses 2.2's process-crash arm) and 8; 3–7 are
 otherwise independent.
 
-- [ ] 1. `stipulator check` green: the fleet-sweep reds diagnosed per
-      requirement (re-consent with bodies read, never blanket; the
-      example-vs-property witness classification decided per binding
-      — a property-class witness or an attested downgrade), every
-      violation row dispositioned. Folds check-red-fleet-sweep and
-      check-stale-pins-fleet-sweep by their own trigger.
+- [x] 1. `stipulator check` green: the fleet-sweep reds diagnosed per
+      requirement (stale pins re-consented with every bound body
+      read, never blanket), every violation row dispositioned; the
+      witness classification the sweep also flagged is chunk 7's.
+      Folds check-red-fleet-sweep and check-stale-pins-fleet-sweep by
+      their own trigger.
 - [ ] 2. DST disk-fault axes, defect first:
   - [ ] 2.1 triage gate.
   - [ ] 2.2 the demonstrations, two schedules, each landing as a pin
@@ -118,7 +118,15 @@ otherwise independent.
       unopenable or complete); scrub verifies a clone. Perf slot:
       clone cost versus live pages, and source-side space growth
       under the clone's lagging pin.
-- [ ] 7. The consumer simulation contract + close-out: the spec states
+- [ ] 7. The witness pass (docs/issues/witness-pass.md): every gapped
+      requirement walked once — the existing suite bound where it
+      witnesses the clause (bodies read), property drivers or analyzer
+      proofs landed for property-class kinds where the for-all claim
+      is checkable, attested downgrades recorded where example
+      anchors demonstrably suffice, gaps retracted or re-reasoned
+      with a checkable trigger; `stipulator check` green with no
+      false gap reason left.
+- [ ] 8. The consumer simulation contract + close-out: the spec states
       that a consumer's simulation drives the real engine through the
       host-level machinery with no engine hooks — what it may assume
       over the durable image (REQ-core-recovery, the anchored bound),

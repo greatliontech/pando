@@ -3010,3 +3010,87 @@ func TestNodeConfigGeometryDerivation(t *testing.T) {
 		}
 	}
 }
+
+// TestScopedIntersectingApplyInArrivalOrder pins the ORDER half of
+// REQ-batch-scope-order: closures whose scopes intersect apply in
+// arrival order, not merely one at a time. A counter oracle cannot
+// see order (increments commute), so each closure appends its own
+// arrival index to its scope's value, and each value must read back
+// as that scope's arrival subsequence. Two disjoint scopes interleave
+// so the batch partitions and the parallel path — where group order
+// is a separate mechanism from batch order — is the one exercised.
+// Arrival is made deterministic by feeding the write queue directly
+// while a gate closure holds the committer, so every closure lands
+// in one batch in a known order.
+func TestScopedIntersectingApplyInArrivalOrder(t *testing.T) {
+	db, _ := openTemp(t, Options{})
+	defer db.Close()
+	scopes := []string{"even", "odd"}
+	if err := db.Update(func(tx *Tx) error {
+		for _, n := range scopes {
+			if _, err := tx.CreateTree(n, TreeConfig{}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	gateIn, gateOut := make(chan struct{}), make(chan struct{})
+	go func() {
+		_ = db.Update(func(tx *Tx) error {
+			close(gateIn)
+			<-gateOut
+			return nil
+		})
+	}()
+	<-gateIn
+	const n = 16
+	ups := make([]*update, n)
+	want := map[string]string{}
+	for i := 0; i < n; i++ {
+		i := i
+		name := scopes[i%2]
+		want[name] += fmt.Sprintf("%d,", i)
+		ups[i] = &update{scope: []string{name}, done: make(chan struct{}), fn: func(tx *Tx) error {
+			tr, err := tx.Tree(name)
+			if err != nil {
+				return err
+			}
+			v, _, err := tr.Get([]byte("seq"))
+			if err != nil {
+				return err
+			}
+			return tr.Put([]byte("seq"), append(append([]byte{}, v...), fmt.Sprintf("%d,", i)...))
+		}}
+		db.writeq <- ups[i] // buffered send: arrival order is i
+	}
+	close(gateOut)
+	for _, u := range ups {
+		<-u.done
+		if u.err != nil {
+			t.Fatal(u.err)
+		}
+	}
+	if db.Stats().ParallelBatches == 0 {
+		t.Fatal("the batch did not partition; the parallel path went unexercised")
+	}
+	if err := db.View(func(tx *Tx) error {
+		for _, name := range scopes {
+			tr, err := tx.Tree(name)
+			if err != nil {
+				return err
+			}
+			v, _, err := tr.Get([]byte("seq"))
+			if err != nil {
+				return err
+			}
+			if string(v) != want[name] {
+				return fmt.Errorf("scope %s applied as %q, want arrival order %q", name, v, want[name])
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}

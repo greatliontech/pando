@@ -2,5 +2,7 @@
 # proto-message: stipulator.v1.Gap
 
 requirement_id: "REQ-batch-scope-write"
-reason: "The batch contract is specced ahead of the parallel-apply mechanism it governs; today's fully serial committer satisfies these by construction, and the enforcing witnesses (the serial-vs-parallel differential, the scope refusal and ordering tests, the checkpoint-rider pin) land with the parallel apply."
+reason: "built; the witness pass (docs/issues/witness-pass.md) binds the suite and settles the witness class"
+content_hash: "4a016e4e3b9ed652cf8d3742d457a4570db4fd2c346d69b28521cccbc4de126e"
+source_hash: "f2671bdc08219873e284b5bbe889def918a7e9efd18a367f53546189fecb47c4"
 lands { covered: "REQ-batch-scope-write" }

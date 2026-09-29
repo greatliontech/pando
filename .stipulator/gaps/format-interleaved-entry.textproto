@@ -2,5 +2,7 @@
 # proto-message: stipulator.v1.Gap
 
 requirement_id: "REQ-format-interleaved-entry"
-reason: "pure-design stage: the engine is not yet implemented"
+reason: "built; the witness pass (docs/issues/witness-pass.md) binds the suite and settles the witness class"
+content_hash: "3e5c50a8c528a205f0b34f0fbfb7d30de202d6c9d72196017c4d9ad61a2447c2"
+source_hash: "55e3e5123ba2f6ae78b2123a9e2ea62c9a82076bdeea14b3db5ce3169d4e3b8f"
 lands { covered: "REQ-format-interleaved-entry" }

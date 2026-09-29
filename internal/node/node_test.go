@@ -59,3 +59,12 @@ func TestConfigValidateUnitSize(t *testing.T) {
 		t.Fatalf("zero-unit FrameUnits = %d, want 1", got)
 	}
 }
+
+// TestConfigValidateNodeCap: a node size above the 64 KiB structural
+// cap is refused whatever the unit size.
+func TestConfigValidateNodeCap(t *testing.T) {
+	c := Config{PageSize: 131072, UnitSize: 1024, GroupTarget: 16}
+	if err := c.Validate(); err == nil {
+		t.Fatalf("Validate accepted page size %d above the 64 KiB cap", c.PageSize)
+	}
+}

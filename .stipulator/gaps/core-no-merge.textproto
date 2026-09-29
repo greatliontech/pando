@@ -2,5 +2,7 @@
 # proto-message: stipulator.v1.Gap
 
 requirement_id: "REQ-core-no-merge"
-reason: "pure-design stage: the engine is not yet implemented"
+reason: "built; the witness pass (docs/issues/witness-pass.md) binds the suite and settles the witness class"
+content_hash: "d02af8e550fa5ce440f4f7f5a9d32e1cec8fee745bcdf7733bf08e267d774b83"
+source_hash: "f69568df4c57f040ffa14c7533ea36e4eea2e7c3b441ed549d5e27879e21ee5d"
 lands { covered: "REQ-core-no-merge" }

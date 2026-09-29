@@ -3,4 +3,6 @@
 
 requirement_id: "REQ-strat-registry-config"
 reason: "example witnesses bound (record round-trip, unknown-bit rejection); the invariant-class property witness lands with the first strategy that adds a config axis"
+content_hash: "76c521f8f79f226e1769e7d026298c2863caabf90b6fb99aa6d0922a5e6f6f35"
+source_hash: "cd972d07b687e838c020096f07c9289bbe0b457704679723d9d0c95bc6c71e93"
 lands { covered: "REQ-strat-registry-config" }

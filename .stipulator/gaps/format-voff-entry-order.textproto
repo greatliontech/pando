@@ -2,5 +2,7 @@
 # proto-message: stipulator.v1.Gap
 
 requirement_id: "REQ-format-voff-entry-order"
-reason: "pure-design stage: the engine is not yet implemented"
+reason: "built; the witness pass (docs/issues/witness-pass.md) binds the suite and settles the witness class"
+content_hash: "c6a66c2e89a1519eac28f5439d92388b6faf9b6039ad3e3e724d84be4238575c"
+source_hash: "2c65f8d9b4f8b0469578a92b93e7f124fe5d01a88d3bb54faf9c72f35edb252d"
 lands { covered: "REQ-format-voff-entry-order" }

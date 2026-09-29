@@ -2,5 +2,7 @@
 # proto-message: stipulator.v1.Gap
 
 requirement_id: "REQ-reclaim-anchor"
-reason: "anchored durable bound not yet built; adjudicated in the dst tier"
+reason: "built; the witness pass (docs/issues/witness-pass.md) binds the suite and settles the witness class"
+content_hash: "76a69ec1746f894a03c5d0424c3d893666559a0a239c7d4d09aa9ef2f9518b55"
+source_hash: "c142d361053d1fbbc9f4ad1d0acb7c8e04bbdf921e461697f472b4601f45bcca"
 lands { covered: "REQ-reclaim-anchor" }

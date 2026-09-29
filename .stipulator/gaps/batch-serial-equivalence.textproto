@@ -2,5 +2,7 @@
 # proto-message: stipulator.v1.Gap
 
 requirement_id: "REQ-batch-serial-equivalence"
-reason: "The batch contract is specced ahead of the parallel-apply mechanism it governs; today's fully serial committer satisfies these by construction, and the enforcing witnesses (the serial-vs-parallel differential, the scope refusal and ordering tests, the checkpoint-rider pin) land with the parallel apply."
+reason: "built; the witness pass (docs/issues/witness-pass.md) binds the suite and settles the witness class"
+content_hash: "9f3fa0c5e87e6702315b786110cad2b95ca1631bd6361c4eff54e59aa6df2cae"
+source_hash: "457e3d7e3bd0272c0da6b2aa5888ac81d834a75b0a4f18019a10c61650a7d342"
 lands { covered: "REQ-batch-serial-equivalence" }

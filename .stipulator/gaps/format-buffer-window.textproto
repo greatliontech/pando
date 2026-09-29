@@ -2,5 +2,7 @@
 # proto-message: stipulator.v1.Gap
 
 requirement_id: "REQ-format-buffer-window"
-reason: "pure-design stage: the engine is not yet implemented"
+reason: "built; the witness pass (docs/issues/witness-pass.md) binds the suite and settles the witness class"
+content_hash: "c769b1f320370fd69f9bcecc108103428196fccbe88750c7582b947e568e9afd"
+source_hash: "d17c205d605462c99cf597ec0a6c8d238309527d062fdba34c1c2b04b45c0043"
 lands { covered: "REQ-format-buffer-window" }

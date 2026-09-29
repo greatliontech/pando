@@ -2,5 +2,7 @@
 # proto-message: stipulator.v1.Gap
 
 requirement_id: "REQ-reclaim-sync-modes"
-reason: "anchored sync mode not yet built; lands with the checkpoint slice"
+reason: "built; the witness pass (docs/issues/witness-pass.md) binds the suite and settles the witness class"
+content_hash: "26b16944e35b3e95870247e1c73650d799f61568449de2e2393a1bfb2960a8f1"
+source_hash: "198770479807386225431ea9c86215b8d427876608a367ef833d43046579df75"
 lands { covered: "REQ-reclaim-sync-modes" }

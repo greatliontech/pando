@@ -2,5 +2,7 @@
 # proto-message: stipulator.v1.Gap
 
 requirement_id: "REQ-format-inline-threshold"
-reason: "pure-design stage: the engine is not yet implemented"
+reason: "built; the witness pass (docs/issues/witness-pass.md) binds the suite and settles the witness class"
+content_hash: "765a908849810729374c39221f531486726c901923b63f00359cf9aa07538faa"
+source_hash: "e69b874eef9308f536c325c0d927ee3ae89f8d387ece9a1fc50da8323af3aee0"
 lands { covered: "REQ-format-inline-threshold" }

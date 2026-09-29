@@ -2,5 +2,7 @@
 # proto-message: stipulator.v1.Gap
 
 requirement_id: "REQ-core-commit-atomic"
-reason: "pure-design stage: the engine is not yet implemented"
+reason: "built; the witness pass (docs/issues/witness-pass.md) binds the suite and settles the witness class"
+content_hash: "5bf515578d9f97501cc4d9915dbe0227291fc10df4aef9c50516382e50fe1267"
+source_hash: "257ce51a650f9add3e8d44ffea74ffa96f1ad7dc585ec64f1bc4002403595e5c"
 lands { covered: "REQ-core-commit-atomic" }

@@ -3,4 +3,6 @@
 
 requirement_id: "REQ-strat-read-return"
 reason: "design-stage: the strategy seam contract precedes any strategy implementation; each requirement binds when its first enforcing witness lands"
+content_hash: "9a314454c54bd030f2e69fca0f10428ee39411eac4f4f141fe535d2dea78347a"
+source_hash: "03848e6a276b09c25ebbc3920f41753555baaf57aeb5c3984802f5b8f08ce0e9"
 lands { covered: "REQ-strat-read-return" }

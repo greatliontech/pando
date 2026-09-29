@@ -2,5 +2,7 @@
 # proto-message: stipulator.v1.Gap
 
 requirement_id: "REQ-core-reclaim-safety"
-reason: "pure-design stage: the engine is not yet implemented"
+reason: "built; the witness pass (docs/issues/witness-pass.md) binds the suite and settles the witness class"
+content_hash: "1a70f68d88bb2c0ace9e3098c2f2ac6edfc734528474605ab19ae3df9aec1b0e"
+source_hash: "337c25e4aafd855b3f47629a9711f06732836de09f472362b26bafd2518d7126"
 lands { covered: "REQ-core-reclaim-safety" }

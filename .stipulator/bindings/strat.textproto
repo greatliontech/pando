@@ -3,7 +3,8 @@
 
 bindings {
   requirement_id: "REQ-strat-registry-config"
-  content_hash: "e3641c7702d26a0b66fa4fef08cfd4633d762a6a36e2095488ac0277b8785d0d"
+  content_hash: "76c521f8f79f226e1769e7d026298c2863caabf90b6fb99aa6d0922a5e6f6f35"
+  source_hash: "cd972d07b687e838c020096f07c9289bbe0b457704679723d9d0c95bc6c71e93"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/tree.TestRegRecordRoundTrip"
   role: BINDING_ROLE_TESTS
@@ -12,7 +13,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-strat-registry-config"
-  content_hash: "e3641c7702d26a0b66fa4fef08cfd4633d762a6a36e2095488ac0277b8785d0d"
+  content_hash: "76c521f8f79f226e1769e7d026298c2863caabf90b6fb99aa6d0922a5e6f6f35"
+  source_hash: "cd972d07b687e838c020096f07c9289bbe0b457704679723d9d0c95bc6c71e93"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/tree.TestRegRecordRejectsUnknownBits"
   role: BINDING_ROLE_TESTS
@@ -22,6 +24,7 @@ bindings {
 bindings {
   requirement_id: "REQ-strat-walk-complete"
   content_hash: "ad24618f46be71c6189b567f0bc4bcc54a7dd410d6e2a01bcdd965edd53bf5c6"
+  source_hash: "7a5b29365344b6a2f2f0523bc67928efad2c214be756bbd29235574ebc569bc9"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/tree.TestDropConservationSidecar"
   role: BINDING_ROLE_TESTS
@@ -31,6 +34,7 @@ bindings {
 bindings {
   requirement_id: "REQ-strat-walk-complete"
   content_hash: "ad24618f46be71c6189b567f0bc4bcc54a7dd410d6e2a01bcdd965edd53bf5c6"
+  source_hash: "7a5b29365344b6a2f2f0523bc67928efad2c214be756bbd29235574ebc569bc9"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/tree.TestRangeDeleteChainConservation"
   role: BINDING_ROLE_TESTS
@@ -40,6 +44,7 @@ bindings {
 bindings {
   requirement_id: "REQ-strat-walk-complete"
   content_hash: "ad24618f46be71c6189b567f0bc4bcc54a7dd410d6e2a01bcdd965edd53bf5c6"
+  source_hash: "7a5b29365344b6a2f2f0523bc67928efad2c214be756bbd29235574ebc569bc9"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/tree.TestDrainRetiresWholeChain"
   role: BINDING_ROLE_TESTS
@@ -49,6 +54,7 @@ bindings {
 bindings {
   requirement_id: "REQ-strat-walk-complete"
   content_hash: "ad24618f46be71c6189b567f0bc4bcc54a7dd410d6e2a01bcdd965edd53bf5c6"
+  source_hash: "7a5b29365344b6a2f2f0523bc67928efad2c214be756bbd29235574ebc569bc9"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/tree.TestRelocateContent"
   role: BINDING_ROLE_TESTS
@@ -58,6 +64,7 @@ bindings {
 bindings {
   requirement_id: "REQ-strat-walk-complete"
   content_hash: "ad24618f46be71c6189b567f0bc4bcc54a7dd410d6e2a01bcdd965edd53bf5c6"
+  source_hash: "7a5b29365344b6a2f2f0523bc67928efad2c214be756bbd29235574ebc569bc9"
   backend: "go"
   symbol: "github.com/greatliontech/pando.TestSweepHealthyFindsNothing"
   role: BINDING_ROLE_TESTS
@@ -67,6 +74,7 @@ bindings {
 bindings {
   requirement_id: "REQ-strat-walk-complete"
   content_hash: "ad24618f46be71c6189b567f0bc4bcc54a7dd410d6e2a01bcdd965edd53bf5c6"
+  source_hash: "7a5b29365344b6a2f2f0523bc67928efad2c214be756bbd29235574ebc569bc9"
   backend: "go"
   symbol: "github.com/greatliontech/pando.TestScrubCleanAndCorrupt"
   role: BINDING_ROLE_TESTS

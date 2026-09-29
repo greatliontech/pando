@@ -2,5 +2,7 @@
 # proto-message: stipulator.v1.Gap
 
 requirement_id: "REQ-format-group-contiguity"
-reason: "pure-design stage: the engine is not yet implemented"
+reason: "built; the witness pass (docs/issues/witness-pass.md) binds the suite and settles the witness class"
+content_hash: "4330fdb3124d758db66fc6294d043a575f26b5d2f865cdeeb1976b7e82889a53"
+source_hash: "c7c23932737ab49c09c0c1dfe1365a03df613921cab6951fe51819f188c66a8a"
 lands { covered: "REQ-format-group-contiguity" }

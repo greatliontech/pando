@@ -3,6 +3,8 @@ package tree
 import (
 	"errors"
 	"testing"
+
+	"github.com/greatliontech/pando/internal/node"
 )
 
 // TestRegRecordRoundTrip: every field — the flush-policy byte
@@ -87,4 +89,24 @@ func TestEncodeRegRecordRefusesOversizedExponent(t *testing.T) {
 		}
 	}()
 	EncodeRegRecord(RegRecord{GroupTarget: 16, LeafType: 2, BranchType: 3, NodeSizeExp: MaxNodeSizeExp + 1})
+}
+
+// TestEncodeRegRecordWireOffsets pins REQ-format-registry-record's
+// wire table field by field at its offsets, with every field value
+// distinct so a swap or an endianness flip cannot cancel: a round
+// trip alone is symmetric and would pass with any two fields swapped
+// in both directions.
+func TestEncodeRegRecordWireOffsets(t *testing.T) {
+	r := RegRecord{Root: 0x0102030405060708, SuffixWidth: 0x1112,
+		GroupTarget: 0x21, LeafType: 0x31, BranchType: node.PageBranchSegBuffer,
+		Policy: PolicyFence, SpillDepth: 0x51, NodeSizeExp: MaxNodeSizeExp}
+	b := EncodeRegRecord(r)
+	if len(b) != regRecordSize {
+		t.Fatalf("record is %d bytes, want %d", len(b), regRecordSize)
+	}
+	if le.Uint64(b[0:]) != uint64(r.Root) || le.Uint16(b[8:]) != r.SuffixWidth ||
+		b[10] != r.GroupTarget || b[11] != r.LeafType || b[12] != r.BranchType ||
+		b[13] != r.Policy || b[14] != r.SpillDepth || b[15] != r.NodeSizeExp {
+		t.Fatalf("a field landed off its wire offset: % x", b)
+	}
 }

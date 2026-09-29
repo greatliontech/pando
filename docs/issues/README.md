@@ -23,7 +23,11 @@ of its chunks; the active plan is docs/plans/consumer-asks.md.)
   - **[consumer-crash-fault-seam](consumer-crash-fault-seam.md)** —
     the host-level simulation is the seam, no engine hooks; the
     contract statement rides the disk-fault DST axes that pin what
-    it states. *Lands: 7.*
+    it states. *Lands: 8.*
+  - **[witness-pass](witness-pass.md)** — 61 gapped requirements,
+    45 with a placeholder reason, unbound or example-grade: bind the
+    built suite, settle property-versus-example per requirement,
+    retract the gaps. *Lands: 7.*
   - **[durable-named-snapshots](durable-named-snapshots.md)** —
     persistent pins inside the store file, the copy-on-write-native
     backup form beyond the clone verb (plan chunk 6); a durable term
@@ -88,11 +92,3 @@ of its chunks; the active plan is docs/plans/consumer-asks.md.)
   deferred by user decision; runBatch's 42 deliberately-open
   survivors, the maintenance loop, and the pager package await
   resumption (with the xxh3 vouch). *Lands: user decision.*
-- **[check-red-fleet-sweep](check-red-fleet-sweep.md)** — stipulator check red on
-  REQ-reclaim-range-delete, REQ-reclaim-targeted, REQ-strat-registry-config
-  (fleet sweep 2026-08-27); undiagnosed. *Lands: 1 (the check gate forces the diagnosis; docs/plans/consumer-asks.md).*
-- **[check-stale-pins-fleet-sweep](check-stale-pins-fleet-sweep.md)** — check red
-  widened to 99 rows: stale content pins across the batch bindings plus
-  batch witnesses classified example-grade (fleet sweep 2026-08-27, second
-  run); undiagnosed. *Lands: 1 (the check gate forces the re-consent and the
-  classification diagnosis; docs/plans/consumer-asks.md).*

@@ -3,4 +3,6 @@
 
 requirement_id: "REQ-strat-amortizer-exclusive"
 reason: "design-stage: the strategy seam contract precedes any strategy implementation; each requirement binds when its first enforcing witness lands"
+content_hash: "0ba6dacc27701210d2765e518596b932ab0f5ef12fad3a8350c99f74a7731341"
+source_hash: "19374f2337a12f85a9757c3a2cb3fda5e0c810b6940bf1d1f40a90d01a994fcb"
 lands { covered: "REQ-strat-amortizer-exclusive" }

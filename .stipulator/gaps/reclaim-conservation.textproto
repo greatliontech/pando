@@ -2,5 +2,7 @@
 # proto-message: stipulator.v1.Gap
 
 requirement_id: "REQ-reclaim-conservation"
-reason: "conservation accounting test lands with the RPL persistence slice"
+reason: "built; the witness pass (docs/issues/witness-pass.md) binds the suite and settles the witness class"
+content_hash: "05ac17e712c9f170fb68e36d189c53aa467e2914264e7ae9c98df132000d744e"
+source_hash: "a26519f259d182824fee5ee26da43c4cfff1c0c1b94a0cf532b77b2877799343"
 lands { covered: "REQ-reclaim-conservation" }

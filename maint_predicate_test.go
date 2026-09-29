@@ -1,6 +1,7 @@
 package pando
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"testing"
@@ -34,7 +35,12 @@ func TestCompactEscalatesOversizedRun(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	// A patterned fill: a relocation that copied zeroed or wrong pages
+	// would still have the right LENGTH.
 	big := make([]byte, 64<<10)
+	for i := range big {
+		big[i] = byte(i*7 + i>>8)
+	}
 	if err := db.Update(func(tx *Tx) error {
 		tr, err := tx.CreateTree("t", TreeConfig{})
 		if err != nil {
@@ -77,7 +83,7 @@ func TestCompactEscalatesOversizedRun(t *testing.T) {
 			return err
 		}
 		v, ok, err := tr.Get([]byte("big"))
-		if err != nil || !ok || len(v) != len(big) {
+		if err != nil || !ok || !bytes.Equal(v, big) {
 			return fmt.Errorf("big value damaged: ok=%v err=%v len=%d", ok, err, len(v))
 		}
 		return nil

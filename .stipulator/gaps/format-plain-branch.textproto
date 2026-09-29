@@ -2,5 +2,7 @@
 # proto-message: stipulator.v1.Gap
 
 requirement_id: "REQ-format-plain-branch"
-reason: "pure-design stage: the engine is not yet implemented"
+reason: "built; the witness pass (docs/issues/witness-pass.md) binds the suite and settles the witness class"
+content_hash: "cce6d137e889412afb7d43c815f34437f94974187478cea48644a891b84f3cc7"
+source_hash: "94ed16a81b935bbb14f8bee93e6986b5dc8568fbb581bd65c281bda3ef08fe30"
 lands { covered: "REQ-format-plain-branch" }

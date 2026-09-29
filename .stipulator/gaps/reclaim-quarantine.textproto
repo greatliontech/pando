@@ -2,5 +2,7 @@
 # proto-message: stipulator.v1.Gap
 
 requirement_id: "REQ-reclaim-quarantine"
-reason: "quarantine recovery walk lands with the RPL persistence slice"
+reason: "built; the witness pass (docs/issues/witness-pass.md) binds the suite and settles the witness class"
+content_hash: "9185716cbc13ee88d4247949b3b4ba0d5174701b5999fd6105667bc2c57cf003"
+source_hash: "a7e2bb01b8f52c02c3e3eabcdee40fdfab956c3ee09528550e4a29e70d769202"
 lands { covered: "REQ-reclaim-quarantine" }

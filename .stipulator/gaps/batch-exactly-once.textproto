@@ -3,4 +3,6 @@
 
 requirement_id: "REQ-batch-exactly-once"
 reason: "Enforced today by example pins (the failure-isolation and panic-rollback tests and the group-commit concurrency test); the invariant tier's property witness lands with the corpus-wide witness pass."
+content_hash: "d1cd127f6f72b9ea495b1819bacedfbe2a8614cbe5851b6c60cc0d28038e9935"
+source_hash: "5590dcb1b0d195b62eb5114c34618717a6e4a27f72327da8cb952deb2adcb966"
 lands { covered: "REQ-batch-exactly-once" }

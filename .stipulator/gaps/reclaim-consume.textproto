@@ -2,5 +2,7 @@
 # proto-message: stipulator.v1.Gap
 
 requirement_id: "REQ-reclaim-consume"
-reason: "RPL consumption not yet built; lands with free-page reuse"
+reason: "built; the witness pass (docs/issues/witness-pass.md) binds the suite and settles the witness class"
+content_hash: "e67e057e460a720888e041a9f0fcfc302ce21a18a432a6de9b604936900738a5"
+source_hash: "6bdf3a492c5a8e339d68e4da6c1abae6876f697ed3ac7534044bd3def802270b"
 lands { covered: "REQ-reclaim-consume" }

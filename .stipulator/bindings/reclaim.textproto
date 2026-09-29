@@ -3,7 +3,8 @@
 
 bindings {
   requirement_id: "REQ-reclaim-range-delete"
-  content_hash: "d5f2ff9933d58239049e0e9bdce2df88ed27b5787e5b82b75022ba2ef4580830"
+  content_hash: "25b7b8a96f439273e6b2c1742757e064eaca7bbdab55bede6f00979cf24e245f"
+  source_hash: "d4636778e5c7b512d617f69e72fb855af0eb12d63b255dfc992fcaad6271deb5"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/tree.TestDeleteRangeDifferential"
   role: BINDING_ROLE_TESTS
@@ -12,7 +13,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-reclaim-range-delete"
-  content_hash: "d5f2ff9933d58239049e0e9bdce2df88ed27b5787e5b82b75022ba2ef4580830"
+  content_hash: "25b7b8a96f439273e6b2c1742757e064eaca7bbdab55bede6f00979cf24e245f"
+  source_hash: "d4636778e5c7b512d617f69e72fb855af0eb12d63b255dfc992fcaad6271deb5"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/tree.TestDeleteRangeShapes"
   role: BINDING_ROLE_TESTS
@@ -21,7 +23,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-reclaim-range-delete"
-  content_hash: "d5f2ff9933d58239049e0e9bdce2df88ed27b5787e5b82b75022ba2ef4580830"
+  content_hash: "25b7b8a96f439273e6b2c1742757e064eaca7bbdab55bede6f00979cf24e245f"
+  source_hash: "d4636778e5c7b512d617f69e72fb855af0eb12d63b255dfc992fcaad6271deb5"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/tree.TestDeleteRangeBuffered"
   role: BINDING_ROLE_TESTS
@@ -30,7 +33,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-reclaim-range-delete"
-  content_hash: "d5f2ff9933d58239049e0e9bdce2df88ed27b5787e5b82b75022ba2ef4580830"
+  content_hash: "25b7b8a96f439273e6b2c1742757e064eaca7bbdab55bede6f00979cf24e245f"
+  source_hash: "d4636778e5c7b512d617f69e72fb855af0eb12d63b255dfc992fcaad6271deb5"
   backend: "go"
   symbol: "github.com/greatliontech/pando.TestDeleteRangePublic"
   role: BINDING_ROLE_TESTS
@@ -39,7 +43,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-reclaim-range-delete"
-  content_hash: "d5f2ff9933d58239049e0e9bdce2df88ed27b5787e5b82b75022ba2ef4580830"
+  content_hash: "25b7b8a96f439273e6b2c1742757e064eaca7bbdab55bede6f00979cf24e245f"
+  source_hash: "d4636778e5c7b512d617f69e72fb855af0eb12d63b255dfc992fcaad6271deb5"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/tree.Tree.DeleteRange"
   role: BINDING_ROLE_IMPLEMENTS
@@ -49,6 +54,7 @@ bindings {
 bindings {
   requirement_id: "REQ-reclaim-close-drain"
   content_hash: "84cd11179bd399152306e150b1be6e2dfc1fc0758378eaa0c1d07d89611ea181"
+  source_hash: "977e8a584f7f33f467cfd227e5c749992bbf261ec3eb439832dae1a04c6ecaa6"
   backend: "go"
   symbol: "github.com/greatliontech/pando.DB.Close"
   role: BINDING_ROLE_IMPLEMENTS
@@ -58,6 +64,7 @@ bindings {
 bindings {
   requirement_id: "REQ-reclaim-close-drain"
   content_hash: "84cd11179bd399152306e150b1be6e2dfc1fc0758378eaa0c1d07d89611ea181"
+  source_hash: "977e8a584f7f33f467cfd227e5c749992bbf261ec3eb439832dae1a04c6ecaa6"
   backend: "go"
   symbol: "github.com/greatliontech/pando.TestSnapshotDrainGatesClose"
   role: BINDING_ROLE_TESTS
@@ -66,7 +73,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-reclaim-pin"
-  content_hash: "59f8a85454d70cf49eb16c1358e26706c9de3d6afaa0eb1bd9f849b3f85414ac"
+  content_hash: "b13942898d897217a4411d9983c71ce19aad26f5ccea80e0437b5bed3c2dc14a"
+  source_hash: "98e7466812974e66a916034065788c607ec55d6f948df0c218b82eba6b1e60b9"
   backend: "go"
   symbol: "github.com/greatliontech/pando.TestSnapshotHoldsFloor"
   role: BINDING_ROLE_TESTS
@@ -75,7 +83,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-reclaim-pin"
-  content_hash: "59f8a85454d70cf49eb16c1358e26706c9de3d6afaa0eb1bd9f849b3f85414ac"
+  content_hash: "b13942898d897217a4411d9983c71ce19aad26f5ccea80e0437b5bed3c2dc14a"
+  source_hash: "98e7466812974e66a916034065788c607ec55d6f948df0c218b82eba6b1e60b9"
   backend: "go"
   symbol: "github.com/greatliontech/pando.TestSnapshotStability"
   role: BINDING_ROLE_TESTS
@@ -84,7 +93,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-reclaim-interval"
-  content_hash: "f6c44243435e1b9e8b4ef38e11ab76b88314a79eb1958e009e8acf14db6424fa"
+  content_hash: "295b62735bfa3ab3c41e736a3964fbfccc43f7a1b20058278b647240fccac264"
+  source_hash: "c38fc3713fc8ceee04b002b0a522f7e91a8641a855dc375d07da519214d77d9b"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/pager.TestPinAwareReuse"
   role: BINDING_ROLE_TESTS
@@ -93,7 +103,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-reclaim-interval"
-  content_hash: "f6c44243435e1b9e8b4ef38e11ab76b88314a79eb1958e009e8acf14db6424fa"
+  content_hash: "295b62735bfa3ab3c41e736a3964fbfccc43f7a1b20058278b647240fccac264"
+  source_hash: "c38fc3713fc8ceee04b002b0a522f7e91a8641a855dc375d07da519214d77d9b"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/pager.TestPinnedReadsSurviveChurnReuse"
   role: BINDING_ROLE_TESTS
@@ -102,7 +113,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-reclaim-interval"
-  content_hash: "f6c44243435e1b9e8b4ef38e11ab76b88314a79eb1958e009e8acf14db6424fa"
+  content_hash: "295b62735bfa3ab3c41e736a3964fbfccc43f7a1b20058278b647240fccac264"
+  source_hash: "c38fc3713fc8ceee04b002b0a522f7e91a8641a855dc375d07da519214d77d9b"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/pager.pinBlocked"
   role: BINDING_ROLE_IMPLEMENTS
@@ -111,7 +123,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-reclaim-alloc-tracking"
-  content_hash: "2bd0f8b095360e76b046fc7fa331dc449997b117956b92f7dbf173bc98944ae1"
+  content_hash: "7f9db16ca655c3b7e899774c2b3c1642899871190c9eb7b2948b390a1138f82e"
+  source_hash: "544fff15b5b7e8b2c06def0b6f5b438fb622f1d5303e7c6a5cea95f4e22fc789"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/pager.TestAllocTrackingToggle"
   role: BINDING_ROLE_TESTS
@@ -120,7 +133,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-reclaim-alloc-tracking"
-  content_hash: "2bd0f8b095360e76b046fc7fa331dc449997b117956b92f7dbf173bc98944ae1"
+  content_hash: "7f9db16ca655c3b7e899774c2b3c1642899871190c9eb7b2948b390a1138f82e"
+  source_hash: "544fff15b5b7e8b2c06def0b6f5b438fb622f1d5303e7c6a5cea95f4e22fc789"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/pager.Pager.evalAllocTracking"
   role: BINDING_ROLE_IMPLEMENTS
@@ -129,7 +143,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-reclaim-consume"
-  content_hash: "25eaee208c2cc2a1e0deb8b6551e71d69fb56139ac84c8cdd1f641f757526ea2"
+  content_hash: "e67e057e460a720888e041a9f0fcfc302ce21a18a432a6de9b604936900738a5"
+  source_hash: "6bdf3a492c5a8e339d68e4da6c1abae6876f697ed3ac7534044bd3def802270b"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/pager.TestBlockedRelistPreservesAlloc"
   role: BINDING_ROLE_TESTS
@@ -138,7 +153,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-reclaim-targeted"
-  content_hash: "08eefe55a4fc999078425ce7b629784178ada91d61d1005a7dbad9cc503087d6"
+  content_hash: "7b01cf0d6c95df1b811f4364500ea81848cba0fa1f1e4d4ea5bb5d5094a83018"
+  source_hash: "5838a8b1f27eb0c0e01a8890eb54b41915f9e6d40ccc32d1dc346d18987cce55"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/pager.TestTargetedTakeServesBlockedShadowedRun"
   role: BINDING_ROLE_TESTS
@@ -147,7 +163,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-reclaim-targeted"
-  content_hash: "08eefe55a4fc999078425ce7b629784178ada91d61d1005a7dbad9cc503087d6"
+  content_hash: "7b01cf0d6c95df1b811f4364500ea81848cba0fa1f1e4d4ea5bb5d5094a83018"
+  source_hash: "5838a8b1f27eb0c0e01a8890eb54b41915f9e6d40ccc32d1dc346d18987cce55"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/pager.TestTargetedTakeRollbackRetracts"
   role: BINDING_ROLE_TESTS
@@ -156,7 +173,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-reclaim-targeted"
-  content_hash: "08eefe55a4fc999078425ce7b629784178ada91d61d1005a7dbad9cc503087d6"
+  content_hash: "7b01cf0d6c95df1b811f4364500ea81848cba0fa1f1e4d4ea5bb5d5094a83018"
+  source_hash: "5838a8b1f27eb0c0e01a8890eb54b41915f9e6d40ccc32d1dc346d18987cce55"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/pager.TestTargetedSuppressionInBatch"
   role: BINDING_ROLE_TESTS
@@ -165,7 +183,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-reclaim-targeted"
-  content_hash: "08eefe55a4fc999078425ce7b629784178ada91d61d1005a7dbad9cc503087d6"
+  content_hash: "7b01cf0d6c95df1b811f4364500ea81848cba0fa1f1e4d4ea5bb5d5094a83018"
+  source_hash: "5838a8b1f27eb0c0e01a8890eb54b41915f9e6d40ccc32d1dc346d18987cce55"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/pager.TestMissDrainsEligibleBacklog"
   role: BINDING_ROLE_TESTS
@@ -174,7 +193,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-reclaim-targeted"
-  content_hash: "08eefe55a4fc999078425ce7b629784178ada91d61d1005a7dbad9cc503087d6"
+  content_hash: "7b01cf0d6c95df1b811f4364500ea81848cba0fa1f1e4d4ea5bb5d5094a83018"
+  source_hash: "5838a8b1f27eb0c0e01a8890eb54b41915f9e6d40ccc32d1dc346d18987cce55"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/pager.TestTargetedTakeRespectsCircuitBar"
   role: BINDING_ROLE_TESTS
@@ -183,7 +203,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-reclaim-targeted"
-  content_hash: "08eefe55a4fc999078425ce7b629784178ada91d61d1005a7dbad9cc503087d6"
+  content_hash: "7b01cf0d6c95df1b811f4364500ea81848cba0fa1f1e4d4ea5bb5d5094a83018"
+  source_hash: "5838a8b1f27eb0c0e01a8890eb54b41915f9e6d40ccc32d1dc346d18987cce55"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/pager.TestReplacedHeadPrefixDropsMarkerKeys"
   role: BINDING_ROLE_TESTS
@@ -192,7 +213,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-reclaim-targeted"
-  content_hash: "08eefe55a4fc999078425ce7b629784178ada91d61d1005a7dbad9cc503087d6"
+  content_hash: "7b01cf0d6c95df1b811f4364500ea81848cba0fa1f1e4d4ea5bb5d5094a83018"
+  source_hash: "5838a8b1f27eb0c0e01a8890eb54b41915f9e6d40ccc32d1dc346d18987cce55"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/pager.TestMarkerWireRoundTrip"
   role: BINDING_ROLE_TESTS
@@ -201,7 +223,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-reclaim-targeted"
-  content_hash: "08eefe55a4fc999078425ce7b629784178ada91d61d1005a7dbad9cc503087d6"
+  content_hash: "7b01cf0d6c95df1b811f4364500ea81848cba0fa1f1e4d4ea5bb5d5094a83018"
+  source_hash: "5838a8b1f27eb0c0e01a8890eb54b41915f9e6d40ccc32d1dc346d18987cce55"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/pager.TestTargetedTakeAcceptsLaterSubrange"
   role: BINDING_ROLE_TESTS
@@ -210,7 +233,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-reclaim-targeted"
-  content_hash: "08eefe55a4fc999078425ce7b629784178ada91d61d1005a7dbad9cc503087d6"
+  content_hash: "7b01cf0d6c95df1b811f4364500ea81848cba0fa1f1e4d4ea5bb5d5094a83018"
+  source_hash: "5838a8b1f27eb0c0e01a8890eb54b41915f9e6d40ccc32d1dc346d18987cce55"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/pager.TestServableSubrangeAcrossBar"
   role: BINDING_ROLE_TESTS
@@ -219,7 +243,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-reclaim-alloc-tracking"
-  content_hash: "2bd0f8b095360e76b046fc7fa331dc449997b117956b92f7dbf173bc98944ae1"
+  content_hash: "7f9db16ca655c3b7e899774c2b3c1642899871190c9eb7b2948b390a1138f82e"
+  source_hash: "544fff15b5b7e8b2c06def0b6f5b438fb622f1d5303e7c6a5cea95f4e22fc789"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/pager.TestShardRollbackRetireesRecordZero"
   role: BINDING_ROLE_TESTS
@@ -228,7 +253,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-reclaim-alloc-tracking"
-  content_hash: "2bd0f8b095360e76b046fc7fa331dc449997b117956b92f7dbf173bc98944ae1"
+  content_hash: "7f9db16ca655c3b7e899774c2b3c1642899871190c9eb7b2948b390a1138f82e"
+  source_hash: "544fff15b5b7e8b2c06def0b6f5b438fb622f1d5303e7c6a5cea95f4e22fc789"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/pager.TestUnitAllocTrackingWholeAcquisition"
   role: BINDING_ROLE_TESTS
@@ -237,7 +263,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-reclaim-alloc-tracking"
-  content_hash: "2bd0f8b095360e76b046fc7fa331dc449997b117956b92f7dbf173bc98944ae1"
+  content_hash: "7f9db16ca655c3b7e899774c2b3c1642899871190c9eb7b2948b390a1138f82e"
+  source_hash: "544fff15b5b7e8b2c06def0b6f5b438fb622f1d5303e7c6a5cea95f4e22fc789"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/pager.TestRollbackDeletesAllocRecords"
   role: BINDING_ROLE_TESTS
@@ -246,7 +273,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-reclaim-alloc-tracking"
-  content_hash: "2bd0f8b095360e76b046fc7fa331dc449997b117956b92f7dbf173bc98944ae1"
+  content_hash: "7f9db16ca655c3b7e899774c2b3c1642899871190c9eb7b2948b390a1138f82e"
+  source_hash: "544fff15b5b7e8b2c06def0b6f5b438fb622f1d5303e7c6a5cea95f4e22fc789"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/pager.TestPinAwareReuse"
   role: BINDING_ROLE_TESTS
@@ -255,7 +283,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-reclaim-alloc-tracking"
-  content_hash: "2bd0f8b095360e76b046fc7fa331dc449997b117956b92f7dbf173bc98944ae1"
+  content_hash: "7f9db16ca655c3b7e899774c2b3c1642899871190c9eb7b2948b390a1138f82e"
+  source_hash: "544fff15b5b7e8b2c06def0b6f5b438fb622f1d5303e7c6a5cea95f4e22fc789"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/pager.TestCoalesceMergesOldestAlloc"
   role: BINDING_ROLE_TESTS
@@ -264,7 +293,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-reclaim-alloc-tracking"
-  content_hash: "2bd0f8b095360e76b046fc7fa331dc449997b117956b92f7dbf173bc98944ae1"
+  content_hash: "7f9db16ca655c3b7e899774c2b3c1642899871190c9eb7b2948b390a1138f82e"
+  source_hash: "544fff15b5b7e8b2c06def0b6f5b438fb622f1d5303e7c6a5cea95f4e22fc789"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/pager.TestBlockedRelistPreservesAlloc"
   role: BINDING_ROLE_TESTS
@@ -273,7 +303,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-reclaim-alloc-tracking"
-  content_hash: "2bd0f8b095360e76b046fc7fa331dc449997b117956b92f7dbf173bc98944ae1"
+  content_hash: "7f9db16ca655c3b7e899774c2b3c1642899871190c9eb7b2948b390a1138f82e"
+  source_hash: "544fff15b5b7e8b2c06def0b6f5b438fb622f1d5303e7c6a5cea95f4e22fc789"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/pager.Pager.recordAlloc"
   role: BINDING_ROLE_IMPLEMENTS
@@ -282,7 +313,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-reclaim-alloc-tracking"
-  content_hash: "2bd0f8b095360e76b046fc7fa331dc449997b117956b92f7dbf173bc98944ae1"
+  content_hash: "7f9db16ca655c3b7e899774c2b3c1642899871190c9eb7b2948b390a1138f82e"
+  source_hash: "544fff15b5b7e8b2c06def0b6f5b438fb622f1d5303e7c6a5cea95f4e22fc789"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/pager.TestFlushedRemainderListsTrueSeq"
   role: BINDING_ROLE_TESTS
@@ -291,7 +323,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-reclaim-log"
-  content_hash: "08315a29ef7a8ea5a8a4d055965af3dfe9f92c5940de0ebc991b2887313d6b70"
+  content_hash: "a872d06993face26277c6fc964247eeb0e4d5f286a96d421b51065b9f2a8eb15"
+  source_hash: "ba785195ad29fa3787560bc4e4246f8c9e7306bce5ba9f6cf7a29d836fbf53b3"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/pager.TestSubBlockPeelReserveClosesPhaseGap"
   role: BINDING_ROLE_TESTS
@@ -300,7 +333,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-reclaim-log"
-  content_hash: "08315a29ef7a8ea5a8a4d055965af3dfe9f92c5940de0ebc991b2887313d6b70"
+  content_hash: "a872d06993face26277c6fc964247eeb0e4d5f286a96d421b51065b9f2a8eb15"
+  source_hash: "ba785195ad29fa3787560bc4e4246f8c9e7306bce5ba9f6cf7a29d836fbf53b3"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/pager.TestSubBlockFragChurnConverges"
   role: BINDING_ROLE_TESTS
@@ -309,7 +343,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-reclaim-consume"
-  content_hash: "25eaee208c2cc2a1e0deb8b6551e71d69fb56139ac84c8cdd1f641f757526ea2"
+  content_hash: "e67e057e460a720888e041a9f0fcfc302ce21a18a432a6de9b604936900738a5"
+  source_hash: "6bdf3a492c5a8e339d68e4da6c1abae6876f697ed3ac7534044bd3def802270b"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/pager.TestBlockedRelistPreservesEmptyInterval"
   role: BINDING_ROLE_TESTS
@@ -318,9 +353,20 @@ bindings {
 
 bindings {
   requirement_id: "REQ-reclaim-consume"
-  content_hash: "25eaee208c2cc2a1e0deb8b6551e71d69fb56139ac84c8cdd1f641f757526ea2"
+  content_hash: "e67e057e460a720888e041a9f0fcfc302ce21a18a432a6de9b604936900738a5"
+  source_hash: "6bdf3a492c5a8e339d68e4da6c1abae6876f697ed3ac7534044bd3def802270b"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/pager.relistBlocked"
   role: BINDING_ROLE_IMPLEMENTS
   shape_hash: "bde8643582bfaf8fd56ac11ee8b4335250e95a68faf23e2060459dcc16e980af"
+}
+
+bindings {
+  requirement_id: "REQ-reclaim-targeted"
+  content_hash: "7b01cf0d6c95df1b811f4364500ea81848cba0fa1f1e4d4ea5bb5d5094a83018"
+  source_hash: "5838a8b1f27eb0c0e01a8890eb54b41915f9e6d40ccc32d1dc346d18987cce55"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/pager.TestScanCandsRespectCursor"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "67f56b8021cd820874e710422b4a5d0cd6d0531a1e72a84b945f3c85db98bd34"
 }

@@ -2,5 +2,7 @@
 # proto-message: stipulator.v1.Gap
 
 requirement_id: "REQ-reclaim-pin"
-reason: "snapshot pinning not yet built; lands with the epoch accounting slice"
+reason: "built; the witness pass (docs/issues/witness-pass.md) binds the suite and settles the witness class"
+content_hash: "b13942898d897217a4411d9983c71ce19aad26f5ccea80e0437b5bed3c2dc14a"
+source_hash: "98e7466812974e66a916034065788c607ec55d6f948df0c218b82eba6b1e60b9"
 lands { covered: "REQ-reclaim-pin" }

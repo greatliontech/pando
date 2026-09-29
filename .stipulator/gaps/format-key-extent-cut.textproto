@@ -2,5 +2,7 @@
 # proto-message: stipulator.v1.Gap
 
 requirement_id: "REQ-format-key-extent-cut"
-reason: "pure-design stage: the engine is not yet implemented"
+reason: "built; the witness pass (docs/issues/witness-pass.md) binds the suite and settles the witness class"
+content_hash: "fee9073416e3f3721c98d484d2ad2a88c421d0cd057d613e22ed35a8aeeb3ad6"
+source_hash: "00170087cde59cc93202b8561ec0ecc3760e5855337d8606437fe6e7225e81d7"
 lands { covered: "REQ-format-key-extent-cut" }

@@ -10,15 +10,14 @@ import (
 	"github.com/greatliontech/pando/internal/node"
 )
 
-// bufferedMsgTotal walks the tree counting buffered messages — the
-// vacuity guard's witness that a workload actually exercised the
-// buffers (and, inverted, that a drain actually empties them).
-func bufferedMsgTotal(t *testing.T, tr *Tree) int {
+// walkBuffered visits every non-leaf page of tr with its sidecar
+// chain (nil when the branch has none) — the one recursive walk the
+// buffer-side test observables fold over.
+func walkBuffered(t *testing.T, tr *Tree, visit func(branch []byte, chain []chainPage)) {
 	t.Helper()
 	if tr.root == 0 {
-		return 0
+		return
 	}
-	total := 0
 	var rec func(id node.UnitID, depth int)
 	rec = func(id node.UnitID, depth int) {
 		if depth > maxDepth {
@@ -31,14 +30,15 @@ func bufferedMsgTotal(t *testing.T, tr *Tree) int {
 		if node.TypeOf(b) == tr.leaf.Type() {
 			return
 		}
-		total += tr.bb.BufferCount(&tr.cfg, b)
+		var chain []chainPage
 		if sid, has := tr.bb.Sidecar(&tr.cfg, b); has {
-			side := tr.r.Run(sid, tr.runUnits)
-			if side == nil {
-				t.Fatalf("unreadable sidecar %d", sid)
+			pages, err := tr.chain(sid)
+			if err != nil {
+				t.Fatalf("chain walk from %d: %v", sid, err)
 			}
-			total += node.SidecarCount(&tr.cfg, side)
+			chain = pages
 		}
+		visit(b, chain)
 		kids := []node.UnitID{tr.branch.Ptr0(&tr.cfg, b)}
 		var kb []byte
 		tr.branch.DecodeAll(&tr.cfg, b, &kb, func(s node.Sep) { kids = append(kids, s.Ptr) })
@@ -47,7 +47,74 @@ func bufferedMsgTotal(t *testing.T, tr *Tree) int {
 		}
 	}
 	rec(tr.root, 0)
+}
+
+// bufferedMsgTotal counts the messages resident in every branch
+// buffer and every page of every sidecar chain: the harness's proof
+// that a workload actually left messages buffered.
+func bufferedMsgTotal(t *testing.T, tr *Tree) int {
+	t.Helper()
+	total := 0
+	walkBuffered(t, tr, func(b []byte, chain []chainPage) {
+		total += tr.bb.BufferCount(&tr.cfg, b)
+		for _, cp := range chain {
+			total += node.SidecarCount(&tr.cfg, cp.buf)
+		}
+	})
 	return total
+}
+
+// maxChainLen reports the longest sidecar chain hanging off any
+// buffered branch — the observable the declared spill depth bounds.
+func maxChainLen(t *testing.T, tr *Tree) int {
+	t.Helper()
+	longest := 0
+	walkBuffered(t, tr, func(_ []byte, chain []chainPage) {
+		longest = max(longest, len(chain))
+	})
+	return longest
+}
+
+// TestSidecarChainReachesDeclaredDepth pins the wire half of
+// REQ-format-buffer-sidecar that the differential cannot see: under
+// a spill-heavy workload a chain declared at depth k actually GROWS
+// to k pages before a drain is forced, and never past it. A tree
+// that drained at one sidecar whatever the declaration would answer
+// the differential identically while ignoring the bound.
+func TestSidecarChainReachesDeclaredDepth(t *testing.T) {
+	var deep diffShape
+	for _, sh := range diffShapes() {
+		if sh.name == "deep" {
+			deep = sh
+		}
+	}
+	if deep.name == "" {
+		t.Fatal("the deep shape is missing from the differential set")
+	}
+	for _, depth := range []int{2, 4} {
+		t.Run(fmt.Sprintf("depth=%d", depth), func(t *testing.T) {
+			rng := rand.New(rand.NewPCG(0xBEEF, uint64(depth)))
+			cfg := deep.cfg()
+			cfg.SpillDepth = depth
+			cfg.DrainFullest = false
+			cfg.BufferFence = false
+			mb := newMemPager(cfg.PageSize)
+			tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, 0, mb, nil)
+			longest := 0
+			for n := 0; n < 11000; n++ {
+				if err := tr.Put(deep.key(rng, n), deep.val(rng, n)); err != nil {
+					t.Fatalf("put: %v", err)
+				}
+				if n%50 == 0 {
+					longest = max(longest, maxChainLen(t, tr))
+				}
+			}
+			longest = max(longest, maxChainLen(t, tr))
+			if longest != depth {
+				t.Fatalf("longest sidecar chain observed = %d, want the declared depth %d", longest, depth)
+			}
+		})
+	}
 }
 
 // treeDepth walks the leftmost spine.
