@@ -102,25 +102,29 @@ func segCmpRestart(c *Config, p []byte, off int, key []byte, tc TailCompare) int
 	return bytes.Compare(rk, key)
 }
 
-// Build fills page with as many entries as fit and returns how many it
-// consumed. Content ends exactly at the restart-table base. Suffix
-// bounds, when declared, are recomputed exactly.
-func (l LeafSegregated) Build(c *Config, page []byte, es []Entry) int {
-	clear(page[:c.PageSize])
-	putPageType(page, l.Type())
-	if c.SuffixWidth > 0 {
-		resetSuffixBounds(page)
-	}
+// Fit is Build's dry run: how many of es fit one page, sized by the
+// same greedy pass, no page written. lcps is AdjacentLCPs(es) or nil.
+func (l LeafSegregated) Fit(c *Config, es []Entry, lcps []int) int {
+	count, _, _ := segFit(c, es, lcps)
+	return count
+}
+
+// segFit is the greedy fit pass behind Build and Fit: key-region bytes
+// + content bytes + table against the page. lcps, when given, supplies
+// lcp(es[i-1].Key, es[i].Key) at i (index 0 unused) so a caller
+// fitting many suffixes of one set pays the prefix comparisons once.
+func segFit(c *Config, es []Entry, lcps []int) (count, nR, valBytes int) {
 	ce := c.contentEnd()
 	cs := c.contentStart()
-	// Pass 1: greedy fit — key-region bytes + content bytes + table.
-	keyBytes, valBytes, nR, count, groupCnt := 0, 0, 0, 0, 0
+	keyBytes, groupCnt := 0, 0
 	var prev []byte
-	for _, e := range es {
+	for i, e := range es {
 		restart := groupCnt == 0 || groupCnt == c.GroupTarget || e.KeyExt != nil
 		var ksz int
 		if restart {
 			ksz = 5 + residentLen(c, e)
+		} else if lcps != nil {
+			ksz = 7 + len(e.Key) - lcps[i]
 		} else {
 			ksz = 7 + len(e.Key) - lcp(prev, e.Key)
 		}
@@ -145,12 +149,27 @@ func (l LeafSegregated) Build(c *Config, page []byte, es []Entry) int {
 		count++
 		prev = e.Key
 	}
+	return count, nR, valBytes
+}
+
+// Build fills page with as many entries as fit and returns how many it
+// consumed. Content ends exactly at the restart-table base. Suffix
+// bounds, when declared, are recomputed exactly.
+func (l LeafSegregated) Build(c *Config, page []byte, es []Entry) int {
+	clear(page[:c.PageSize])
+	putPageType(page, l.Type())
+	if c.SuffixWidth > 0 {
+		resetSuffixBounds(page)
+	}
+	ce := c.contentEnd()
+	cs := c.contentStart()
+	count, nR, valBytes := segFit(c, es, nil)
 	// Pass 2: encode.
 	de := cs
 	voff := ce - restartSize*nR - valBytes
 	vb := voff
-	nR, groupCnt = 0, 0
-	prev = nil
+	nR, groupCnt := 0, 0
+	var prev []byte
 	for _, e := range es[:count] {
 		restart := groupCnt == 0 || groupCnt == c.GroupTarget || e.KeyExt != nil
 		if restart {

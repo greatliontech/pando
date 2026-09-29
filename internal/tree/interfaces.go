@@ -22,6 +22,9 @@ type Leaf interface {
 	// with a key extent may carry either the full key or exactly the
 	// resident first T bytes.
 	Build(c *node.Config, page []byte, es []node.Entry) int
+	// Fit is Build's dry run: how many of es fit one page by the same
+	// sizing, no page written; lcps is node.AdjacentLCPs(es) or nil.
+	Fit(c *node.Config, es []node.Entry, lcps []int) int
 	// Search returns the entry stored under key: an inline value, or a
 	// value-extent reference. Slices borrow the page; kb is the caller's
 	// key-reconstruction buffer.

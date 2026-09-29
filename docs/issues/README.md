@@ -32,8 +32,8 @@ of its chunks; the active plan is docs/plans/consumer-asks.md.)
     — a digest or structure fault reaches a consumer as opaque text;
     no public sentinel, no spec clause for the failure mode.
     *Lands: 5.*
-  - **[witness-pass](witness-pass.md)** — 61 gapped requirements,
-    45 with a placeholder reason, unbound or example-grade: bind the
+  - **[witness-pass](witness-pass.md)** — 62 gapped requirements,
+    46 with a placeholder reason, unbound or example-grade: bind the
     built suite, settle property-versus-example per requirement,
     retract the gaps. *Lands: 7.*
   - **[durable-named-snapshots](durable-named-snapshots.md)** —
@@ -66,10 +66,11 @@ of its chunks; the active plan is docs/plans/consumer-asks.md.)
     retired; the paper design is in docs/specs/history-store.md and
     the build against it is what awaits scheduling. *Lands: user
     decision.*
-- **[split-pivot-nonmonotone-fit](split-pivot-nonmonotone-fit.md)**
-  — a page split can choose a pivot whose half does not build; a
-  valid Put order fails loud with ErrCorrupt (deterministic
-  reproducer in the doc). *Lands: 3.*
+- **[segregated-branch-64k-offsets](segregated-branch-64k-offsets.md)**
+  — the node geometry admits 64 KiB but the segregated branch's
+  directory spends bit 15 of its offset on the overflow marker; a
+  64 KiB segregated-branch tree misreads separators (demonstrated
+  panic). *Lands: 3.*
 - **[linkage-enumeration-home](linkage-enumeration-home.md)** — four
   requirements across two specs each re-enumerate the page-linkage
   kinds the structural walks cover; collapse to one defined term the

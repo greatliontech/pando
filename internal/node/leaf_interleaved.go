@@ -74,22 +74,42 @@ func widenSuffixBoundsEntry(c *Config, page []byte, e Entry) {
 // Build fills page with as many entries as fit and returns how many it
 // consumed. Suffix bounds, when declared, are recomputed exactly.
 func (l LeafInterleaved) Build(c *Config, page []byte, es []Entry) int {
-	clear(page[:c.PageSize])
-	putPageType(page, l.Type())
-	if c.SuffixWidth > 0 {
-		resetSuffixBounds(page)
+	return l.build(c, page, es, nil)
+}
+
+// Fit is Build's dry run: how many of es fit one page, sized by the
+// same loop, no page written. lcps is AdjacentLCPs(es) or nil.
+func (l LeafInterleaved) Fit(c *Config, es []Entry, lcps []int) int {
+	return l.build(c, nil, es, lcps)
+}
+
+// build is the one sizing loop behind Build and Fit: page nil sizes
+// only. lcps, when given, supplies lcp(es[i-1].Key, es[i].Key) at i
+// (index 0 unused) so a caller fitting many suffixes of one set pays
+// the prefix comparisons once.
+func (l LeafInterleaved) build(c *Config, page []byte, es []Entry, lcps []int) int {
+	if page != nil {
+		clear(page[:c.PageSize])
+		putPageType(page, l.Type())
+		if c.SuffixWidth > 0 {
+			resetSuffixBounds(page)
+		}
 	}
 	ce := c.contentEnd()
 	de := c.contentStart()
 	nR, count, groupCnt := 0, 0, 0
 	var prev []byte
-	for _, e := range es {
+	for i, e := range es {
 		restart := groupCnt == 0 || groupCnt == c.GroupTarget || e.KeyExt != nil
 		var s, u, sz int
 		if restart {
 			sz = ivlRestartSize(c, e)
 		} else {
-			s = lcp(prev, e.Key)
+			if lcps != nil {
+				s = lcps[i]
+			} else {
+				s = lcp(prev, e.Key)
+			}
 			u = len(e.Key) - s
 			sz = ivlDeltaSize(u, e)
 		}
@@ -101,15 +121,20 @@ func (l LeafInterleaved) Build(c *Config, page []byte, es []Entry) int {
 			break
 		}
 		if restart {
-			putRestart(c, page, nR, de, 1)
+			if page != nil {
+				putRestart(c, page, nR, de, 1)
+				ivlPutRestart(c, page[de:], e)
+			}
 			nR++
 			groupCnt = 0
-			de += ivlPutRestart(c, page[de:], e)
-		} else {
+		} else if page != nil {
 			bumpRestartCnt(c, page, nR-1, 1)
-			de += ivlPutDelta(page[de:], s, e.Key[s:], e)
+			ivlPutDelta(page[de:], s, e.Key[s:], e)
 		}
-		widenSuffixBoundsEntry(c, page, e)
+		de += sz
+		if page != nil {
+			widenSuffixBoundsEntry(c, page, e)
+		}
 		if e.KeyExt != nil {
 			groupCnt = c.GroupTarget // the singleton closes; the next entry restarts
 		} else {
@@ -118,7 +143,9 @@ func (l LeafInterleaved) Build(c *Config, page []byte, es []Entry) int {
 		count++
 		prev = e.Key
 	}
-	putHeader(page, count, nR, de)
+	if page != nil {
+		putHeader(page, count, nR, de)
+	}
 	return count
 }
 

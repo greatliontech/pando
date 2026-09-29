@@ -1,0 +1,184 @@
+package tree
+
+import (
+	"bytes"
+	"fmt"
+	"math/rand/v2"
+	"slices"
+	"testing"
+
+	"github.com/greatliontech/pando/internal/node"
+)
+
+// TestSplitPivotBuildsUnderShuffledPuts: every insertion order of a
+// valid key set is a valid write sequence, so no order may fail a
+// split. The differential loader's ivl-segb/heavykeys/6000 oracle,
+// sorted and then shuffled with a fixed seed, once drove a split to
+// choose a pivot whose right half did not build (put 2070 of 5989).
+func TestSplitPivotBuildsUnderShuffledPuts(t *testing.T) {
+	var lc layoutCase
+	for _, c := range loadLayouts() {
+		if c.name == "ivl-segb" {
+			lc = c
+		}
+	}
+	var sh opShape
+	for _, s := range loadShapes() {
+		if s.name == "heavykeys" {
+			sh = s
+		}
+	}
+	if lc.name == "" || sh.name == "" {
+		t.Fatal("layout or shape not found")
+	}
+	const n = 6000
+	rng := rand.New(rand.NewPCG(uint64(n), 7))
+	cfg := sh.cfg()
+	oracle := map[string]string{}
+	for i := 0; i < n; i++ {
+		oracle[string(sh.key(rng, i))] = string(sh.val(rng, i))
+	}
+	keys := make([]string, 0, len(oracle))
+	for k := range oracle {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	order := rand.New(rand.NewPCG(343, 343))
+	order.Shuffle(len(keys), func(i, j int) { keys[i], keys[j] = keys[j], keys[i] })
+	mp := newMemPager(cfg.PageSize)
+	tr := NewWriter(cfg, lc.leaf, lc.branch, 0, mp, nil)
+	for i, k := range keys {
+		if err := tr.Put([]byte(k), []byte(oracle[k])); err != nil {
+			t.Fatalf("put %d of %d: %v", i, len(keys), err)
+		}
+	}
+	checkAgainst(t, tr, oracle, rng)
+}
+
+// TestLeafPivotFindsAnyFeasible: the pivot chooser returns a k whose
+// right half builds whenever any such k exists, the one nearest the
+// balanced pivot (fuller left on a tie) — or the largest at the
+// right edge — and reports none only when none exists. The oracle
+// builds every candidate. Entry sets are block-structured (runs of
+// keys sharing a long segment, boundaries sharing only the page-wide
+// prefix) so suffix fit is non-monotone in the pivot on many draws.
+func TestLeafPivotFindsAnyFeasible(t *testing.T) {
+	rng := rand.New(rand.NewPCG(5, 17))
+	seen := struct{ feasible, none, below, above, keyExt int }{}
+	for iter := 0; iter < 3000; iter++ {
+		cfg := node.Config{
+			PageSize:    []int{2048, 4096}[rng.IntN(2)],
+			GroupTarget: []int{4, 8, 16}[rng.IntN(3)],
+			SuffixWidth: []int{0, 8}[rng.IntN(2)],
+		}
+		var layout Leaf = node.LeafInterleaved{}
+		if rng.IntN(2) == 0 {
+			layout = node.LeafSegregated{}
+		}
+		tr := &Tree{cfg: cfg, leaf: layout}
+		prefix := bytes.Repeat([]byte{'p'}, 50+rng.IntN(250))
+		// A third of the sets carry overflow keys: each fills a large
+		// share of the page, so they stay rare within a set.
+		overflowSet := rng.IntN(3) == 0
+		n := 8 + rng.IntN(120)
+		ents := make([]node.Entry, 0, n)
+		for block := 0; len(ents) < n; block++ {
+			seg := bytes.Repeat([]byte{byte('a' + block%26)}, 20+rng.IntN(380))
+			size := 1 + rng.IntN(40)
+			for i := 0; i < size && len(ents) < n; i++ {
+				key := slices.Concat(prefix, seg, []byte(fmt.Sprintf("%02x%02x", block, i)))
+				val := bytes.Repeat([]byte{'v'}, 1+rng.IntN(50))
+				e := node.Entry{Key: key, Val: val}
+				// Overflow forms, now and then: an overflow key — past
+				// the inline threshold, T bytes resident — forces a
+				// restart and closes its group (the cadence reset the
+				// suffix-fit argument must survive) and fills a large
+				// share of the page; a value extent is a fixed-size
+				// reference in the page. The tail extends the key past
+				// its unique suffix, so the set stays sorted.
+				if overflowSet && rng.IntN(25) == 0 {
+					if t := node.DeriveInlineT(&cfg); len(key) <= t {
+						key = append(key, bytes.Repeat([]byte{'z'}, t-len(key)+1+rng.IntN(64))...)
+						e.Key = key
+					}
+					e.KeyExt = &node.KeyExtentRef{Page: 7, Len: uint32(len(key))}
+					seen.keyExt++
+				}
+				if rng.IntN(12) == 0 {
+					e.Val, e.ValExt = nil, &node.ExtentRef{Page: 9, Len: 5000}
+				}
+				ents = append(ents, e)
+			}
+		}
+		stage := make([]byte, cfg.PageSize)
+		lcps := node.AdjacentLCPs(nil, ents)
+		kmax := min(layout.Build(&cfg, stage, ents), n-1)
+		if kmax < 1 {
+			continue
+		}
+		var feasible []int
+		for k := 0; k <= kmax; k++ {
+			// The dry run must agree with the build on every suffix,
+			// with and without the precomputed prefix lengths.
+			built := layout.Build(&cfg, stage, ents[k:])
+			if fit := layout.Fit(&cfg, ents[k:], lcps[k:]); fit != built {
+				t.Fatalf("iter %d: Fit(ents[%d:]) = %d, Build = %d", iter, k, fit, built)
+			}
+			if fit := layout.Fit(&cfg, ents[k:], nil); fit != built {
+				t.Fatalf("iter %d: Fit(ents[%d:], nil) = %d, Build = %d", iter, k, fit, built)
+			}
+			if k >= 1 && built == n-k {
+				feasible = append(feasible, k)
+			}
+		}
+		for _, rightEdge := range []bool{false, true} {
+			k, ok := tr.leafPivot(&cfg, ents, lcps, kmax, rightEdge)
+			if len(feasible) == 0 {
+				if ok {
+					t.Fatalf("iter %d: chose %d with no feasible pivot", iter, k)
+				}
+				seen.none++
+				continue
+			}
+			if !ok || !slices.Contains(feasible, k) {
+				t.Fatalf("iter %d: chose %d ok=%v, feasible %v", iter, k, ok, feasible)
+			}
+			if layout.Build(&cfg, stage, ents[:k]) != k {
+				t.Fatalf("iter %d: left half %d does not build", iter, k)
+			}
+			want := feasible[len(feasible)-1]
+			if !rightEdge {
+				kb := tr.balancedPivot(ents, 1, kmax)
+				want = feasible[0]
+				for _, f := range feasible {
+					if abs(f-kb) < abs(want-kb) || (abs(f-kb) == abs(want-kb) && f > want) {
+						want = f
+					}
+				}
+				switch {
+				case want < kb:
+					seen.below++
+				case want > kb:
+					seen.above++
+				}
+			}
+			if k != want {
+				t.Fatalf("iter %d (rightEdge %v): chose %d, want %d of feasible %v", iter, rightEdge, k, want, feasible)
+			}
+			seen.feasible++
+		}
+	}
+	// The draws must exercise every branch of the scan, or the property
+	// pins nothing: a nearest pivot below the balanced one, one above,
+	// and sets with no feasible pivot at all.
+	if seen.below == 0 || seen.above == 0 || seen.none == 0 || seen.keyExt == 0 {
+		t.Fatalf("draws exercised below=%d above=%d none=%d keyExt=%d (feasible %d)", seen.below, seen.above, seen.none, seen.keyExt, seen.feasible)
+	}
+}
+
+func abs(x int) int {
+	if x < 0 {
+		return -x
+	}
+	return x
+}

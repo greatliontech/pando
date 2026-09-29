@@ -130,3 +130,33 @@ bindings {
   role: BINDING_ROLE_TESTS
   shape_hash: "e9c500c9671bbb0755df20e977c3e501d68b83f1a653645cb85596900254072d"
 }
+
+bindings {
+  requirement_id: "REQ-core-write-completeness"
+  content_hash: "793c604e8bd6b0aed32d4690b1ed0083ee898e6b253939b30d297940c0a0c393"
+  source_hash: "a49ccd79834c79291ccb26d224e28c63d79b0a362cd2d0fbd9ed492c5c33871d"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/tree.Tree.leafPivot"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "2a72c42e287c7cf53d7d6bea6cef2e05728788df75a90f461aba65922cf5e29c"
+}
+
+bindings {
+  requirement_id: "REQ-core-write-completeness"
+  content_hash: "793c604e8bd6b0aed32d4690b1ed0083ee898e6b253939b30d297940c0a0c393"
+  source_hash: "a49ccd79834c79291ccb26d224e28c63d79b0a362cd2d0fbd9ed492c5c33871d"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/tree.TestLeafPivotFindsAnyFeasible"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "3b87147029174c65853bdb628f26b97c1dab62637d0f723618609e4b772b7cf3"
+}
+
+bindings {
+  requirement_id: "REQ-core-write-completeness"
+  content_hash: "793c604e8bd6b0aed32d4690b1ed0083ee898e6b253939b30d297940c0a0c393"
+  source_hash: "a49ccd79834c79291ccb26d224e28c63d79b0a362cd2d0fbd9ed492c5c33871d"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/tree.TestSplitPivotBuildsUnderShuffledPuts"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "421ed02400f6b10dd6a0a8d5be9d46f88a6f7f3882a9a45246eced35850ff97c"
+}

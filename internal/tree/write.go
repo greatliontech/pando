@@ -316,35 +316,19 @@ func (t *Tree) splitLeaf(page []byte, e node.Entry, rightEdge bool) (up *node.Se
 	// explicit, so pages built with larger groups are ordinary pages.
 	var k int
 	bcfg := *cfg
+	t.lcps = node.AdjacentLCPs(t.lcps, ents) // every candidate's deltas are these pairs; pay them once
+	lcps := t.lcps
 	for {
 		kmax = min(kmax, n-1)
-		// Smallest k whose suffix fits one page; fitting is monotone in
-		// k on both sides (a prefix of a fitting prefix fits, a suffix
-		// of a fitting suffix fits), so the feasible pivots form
-		// [kmin, kmax].
-		lo, hi, kmin := 1, n-1, -1
-		for lo <= hi {
-			m := (lo + hi) / 2
-			if t.leaf.Build(&bcfg, stage, ents[m:]) == n-m {
-				kmin = m
-				hi = m - 1
-			} else {
-				lo = m + 1
-			}
-		}
-		if kmin >= 0 && kmin <= kmax {
-			if rightEdge {
-				k = kmax
-			} else {
-				k = t.balancedPivot(ents, kmin, kmax)
-			}
+		if kk, ok := t.leafPivot(&bcfg, ents, lcps, kmax, rightEdge); ok {
+			k = kk
 			break
 		}
 		if bcfg.GroupTarget >= node.GroupCap(cfg) {
 			// Beyond the cap the in-place path could not have produced
 			// the set either: loud, not silent, if analysis is wrong.
-			return nil, false, fmt.Errorf("%w: leaf split found no feasible pivot (%d entries, kmin %d, kmax %d)",
-				ErrCorrupt, n, kmin, kmax)
+			return nil, false, fmt.Errorf("%w: leaf split found no feasible pivot (%d entries, kmax %d)",
+				ErrCorrupt, n, kmax)
 		}
 		bcfg.GroupTarget = min(bcfg.GroupTarget*2, node.GroupCap(cfg))
 		t.splitEscalations++
@@ -352,14 +336,14 @@ func (t *Tree) splitLeaf(page []byte, e node.Entry, rightEdge bool) (up *node.Se
 		// splits: absorbing it here would be an untested silent rewrite
 		// of the hot path for a state no measured workload reaches —
 		// the cost is one legal half-full sibling.
-		kmax = t.leaf.Build(&bcfg, stage, ents)
+		kmax = t.leaf.Fit(&bcfg, ents, lcps)
 	}
 	rid, rbuf := t.allocNode(kindLeaf)
 	if t.leaf.Build(&bcfg, page, ents[:k]) != k {
-		return nil, false, fmt.Errorf("%w: feasible left pivot failed to build", ErrCorrupt)
+		return nil, false, fmt.Errorf("%w: leaf split: feasible left pivot failed to build", ErrCorrupt)
 	}
 	if t.leaf.Build(&bcfg, rbuf, ents[k:]) != n-k {
-		return nil, false, fmt.Errorf("%w: feasible right pivot failed to build", ErrCorrupt)
+		return nil, false, fmt.Errorf("%w: leaf split: feasible right pivot failed to build", ErrCorrupt)
 	}
 	sep, err := t.separator(ents[k-1], ents[k])
 	if err != nil {
@@ -391,8 +375,50 @@ func (t *Tree) buildLeafDense(page []byte, ents []node.Entry) error {
 	}
 }
 
+// leafPivot chooses the split pivot for a merged entry set: a k in
+// [1, kmax] whose right half ents[k:] builds into one page, nearest
+// the balanced pivot (the fuller left page on a tie), or kmax scanned
+// downward at the tree's right edge. Every k <= kmax builds on the
+// left: restarts fall every GroupTarget entries from a page's first
+// entry, so every prefix shares its cadence and fitting is monotone
+// on that side. It is NOT monotone on the right: a suffix's cadence
+// starts at its own first entry, so dropping one entry shifts every
+// restart — a key that was a short delta becomes a full-key restart
+// and a restart becomes a delta — and with long shared-prefix keys
+// the shorter suffix can grow past the page while the longer one fit.
+// A bisection over the suffix side therefore has no meaning; the
+// feasible set is found by sizing candidates outward from the target
+// — the layout's dry-run Fit over the set's precomputed adjacent
+// prefix lengths, so a probe costs integer arithmetic, not a page
+// build and not the key comparisons a build repeats. The scan ends at
+// the first probe where splits are common (the balanced pivot fits)
+// and is bounded by kmax where nothing fits and the caller escalates.
+// ok is false when no k is feasible.
+func (t *Tree) leafPivot(cfg *node.Config, ents []node.Entry, lcps []int, kmax int, rightEdge bool) (int, bool) {
+	n := len(ents)
+	fits := func(k int) bool { return t.leaf.Fit(cfg, ents[k:], lcps[k:]) == n-k }
+	if rightEdge {
+		for k := kmax; k >= 1; k-- {
+			if fits(k) {
+				return k, true
+			}
+		}
+		return 0, false
+	}
+	kb := t.balancedPivot(ents, 1, kmax)
+	for d := 0; kb+d <= kmax || kb-d >= 1; d++ {
+		if kb+d <= kmax && fits(kb+d) {
+			return kb + d, true
+		}
+		if d > 0 && kb-d >= 1 && fits(kb-d) {
+			return kb - d, true
+		}
+	}
+	return 0, false
+}
+
 // balancedPivot picks the pivot that halves the full-byte weight,
-// clamped to the feasible interval.
+// clamped to [kmin, kmax].
 func (t *Tree) balancedPivot(ents []node.Entry, kmin, kmax int) int {
 	total := 0
 	for i := range ents {
@@ -627,7 +653,7 @@ func (t *Tree) splitBranch(page []byte, s node.Sep) (node.Sep, error) {
 	m := t.balancedSepPivot(seps, mmin, mmax)
 	rid, rbuf := t.allocNode(kindBranch)
 	if t.branch.Build(cfg, rbuf, seps[m+1:], seps[m].Ptr) != n-m-1 {
-		return node.Sep{}, fmt.Errorf("%w: feasible right pivot failed to build", ErrCorrupt)
+		return node.Sep{}, fmt.Errorf("%w: branch split: feasible right pivot failed to build", ErrCorrupt)
 	}
 	// The promoted separator must carry its FULL key: decoded overflow
 	// separators hold only the resident prefix, and every insertion

@@ -255,6 +255,9 @@ type leaf interface {
 	// it consumed. es is sorted and unique, keys full-length; entries
 	// with a key extent encode their resident first T bytes.
 	Build(c *Config, page []byte, es []Entry) int
+	// Fit is Build's dry run: how many of es fit one page, by the same
+	// sizing, with no page written. lcps is AdjacentLCPs(es) or nil.
+	Fit(c *Config, es []Entry, lcps []int) int
 	// Search returns the entry stored under key: an inline value, or a
 	// value-extent reference. Slices borrow the page; kb is the caller's
 	// key-reconstruction buffer.
@@ -554,6 +557,19 @@ func shiftData(c *Config, p []byte, from, dataEnd, delta, fromGroup int) {
 		base := ce - restartSize*(g+1)
 		le.PutUint16(p[base:], uint16(int(le.Uint16(p[base:]))+delta))
 	}
+}
+
+// AdjacentLCPs fills dst (reused, grown as needed) with, at each
+// i >= 1, the common prefix length of es[i-1].Key and es[i].Key
+// (index 0 is zero): the prefix comparisons a leaf build spends,
+// computed once for a caller that fits many suffixes of the same set
+// (every suffix's deltas are the set's own adjacent pairs).
+func AdjacentLCPs(dst []int, es []Entry) []int {
+	dst = append(dst[:0], make([]int, len(es))...)
+	for i := 1; i < len(es); i++ {
+		dst[i] = lcp(es[i-1].Key, es[i].Key)
+	}
+	return dst
 }
 
 func lcp(a, b []byte) int {

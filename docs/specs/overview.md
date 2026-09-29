@@ -126,6 +126,18 @@ routing will deliver them to.
 > load-bearing for cost claims stated elsewhere (whole-tree walks and
 > subtree retirement are proportional to pages, not to worst paths).
 
+**REQ-core-write-completeness** (invariant): A write of any key and
+value a tree's declared shape admits MUST NOT be refused for want of a
+division of the tree's pages, under every insertion order: a full
+leaf's merged entry set always divides into two pages the layout
+builds, at a restart-group size no larger than the layout's cap.
+
+> The B+tree contract is stated over reads; this is the write-side
+> clause it presupposes. Page encodings make fit depend on where a
+> restart group opens, so which divisions are buildable is not a
+> contiguous range of pivots — a split that assumes one can refuse a
+> valid write as corruption while every read-side clause still holds.
+
 **REQ-core-key-neutrality** (structural): The engine MUST NOT interpret
 key bytes beyond byte-lexicographic order and the tree's declared version
 suffix width; clocks, retention, version semantics, and key encodings

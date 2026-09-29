@@ -1,7 +1,7 @@
 # The witness pass — bind the built suite, settle property-versus-example per requirement
 
-Surfaced by the check-green chunk's review: 61 requirements sit
-behind coverage gaps, 45 of them carrying a placeholder reason, their
+Surfaced by the check-green chunk's review: 62 requirements sit
+behind coverage gaps, 46 of them carrying a placeholder reason, their
 witnesses unbound or example-grade (the other 16 keep true reasons:
 the paper-design history-store and strategy-seam gaps, and the
 "example pins bound" gaps). Two classes:
@@ -18,7 +18,9 @@ the paper-design history-store and strategy-seam gaps, and the
   classifies example-grade (no property driver or analyzer call in
   the bound body): the batch contract, copy-on-write, commit order and
   atomicity, snapshot isolation, reclaim safety, key neutrality, the
-  no-merge surface, and the wire-tier invariants.
+  no-merge surface, write completeness (its bound test is a
+  hand-driven randomized oracle over the split's pivot choice), and
+  the wire-tier invariants.
 
 The pass walks every gapped requirement once: bind the existing
 tests that witness it (bodies read, per clause); for a property-class

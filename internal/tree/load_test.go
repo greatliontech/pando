@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -117,12 +118,31 @@ func TestLoadDifferential(t *testing.T) {
 					for i := 0; i < n; i++ {
 						oracle[string(sh.key(rng, i))] = string(sh.val(rng, i))
 					}
-					// The put-built reference.
-					mp := newMemPager(cfg.PageSize)
-					ref := NewWriter(cfg, lc.leaf, lc.branch, 0, mp, nil)
-					for k, v := range oracle {
-						if err := ref.Put([]byte(k), []byte(v)); err != nil {
-							t.Fatal(err)
+					// The put-built reference, in seeded orders: every
+					// order is a valid write sequence, and fixed ones keep
+					// a split fault reproducible on every run — at the
+					// cost of the per-run variety Go's map order gave,
+					// which a small sweep of orders at the largest size
+					// stands in for.
+					keys := make([]string, 0, len(oracle))
+					for k := range oracle {
+						keys = append(keys, k)
+					}
+					slices.Sort(keys)
+					orders := uint64(1)
+					if n == 6000 {
+						orders = 3
+					}
+					var ref *Tree
+					for seed := uint64(0); seed < orders; seed++ {
+						order := slices.Clone(keys)
+						rand.New(rand.NewPCG(uint64(n), 11+seed)).Shuffle(len(order), func(i, j int) { order[i], order[j] = order[j], order[i] })
+						mp := newMemPager(cfg.PageSize)
+						ref = NewWriter(cfg, lc.leaf, lc.branch, 0, mp, nil)
+						for _, k := range order {
+							if err := ref.Put([]byte(k), []byte(oracle[k])); err != nil {
+								t.Fatalf("order %d: %v", seed, err)
+							}
 						}
 					}
 					// The loaded tree.
