@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"sort"
+	"strings"
 	"testing"
 
 	"github.com/greatliontech/pando/internal/node"
@@ -69,6 +70,31 @@ func BenchmarkTreePut(b *testing.B) {
 					b.Fatal(err)
 				}
 			}
+		})
+	}
+}
+
+// BenchmarkTreeDensePut is the density-gap workload: keys sharing a
+// 700-byte prefix in random order, so in-place inserts pack pages
+// denser than a target-cadence rebuild reproduces and most splits
+// escalate the group target before a pivot is found — the split
+// path's worst case, where the pivot search's cost is the cost.
+func BenchmarkTreeDensePut(b *testing.B) {
+	prefix := strings.Repeat("k", 700)
+	for _, lc := range layoutCases()[:2] {
+		b.Run(lc.name, func(b *testing.B) {
+			cfg := node.Config{PageSize: 4096, GroupTarget: 16}
+			m := newMemPager(cfg.PageSize)
+			tr := NewWriter(cfg, lc.leaf, lc.branch, 0, m, nil)
+			rng := rand.New(rand.NewPCG(1, 1))
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				k := []byte(prefix + fmt.Sprintf("/%08d", rng.IntN(1<<24)))
+				if err := tr.Put(k, []byte("v")); err != nil {
+					b.Fatal(err)
+				}
+			}
+			b.ReportMetric(float64(tr.splitEscalations)/float64(b.N), "escalations/op")
 		})
 	}
 }
