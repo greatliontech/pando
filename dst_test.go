@@ -5,6 +5,7 @@ package pando_test
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -34,6 +35,55 @@ import (
 // (CGO_ENABLED=0, -tags dst).
 
 const dstPath = "/db.pando"
+
+// dstDiskLatency is the per-operation cost the simulated disk charges
+// in every crash schedule. Without it the disk costs no virtual time:
+// a sleepless workload completes at t=0 and a crash placed by a sleep
+// lands after all of it, so the schedule cuts nothing (dstCut fails
+// on exactly that). With it every disk operation advances the clock
+// the cut is placed on.
+const dstDiskLatency = 50 * time.Microsecond
+
+// dstSlowHost declares the workload host with the disk latency charged.
+func dstSlowHost(f func()) {
+	simulation.Host("db", simulation.HostConfig{}, func() {
+		simulation.SlowDisk("db", dstDiskLatency)
+		f()
+	})
+}
+
+// dstCut places the power loss at base plus an offset that walks one
+// unit of the schedule's progress (span: what one commit, generation,
+// or round costs in disk operations at dstDiskLatency), so the seeds
+// cut at different operations of the write path rather than the same
+// one — with a single writer the clock moves only inside disk
+// operations, and a fixed cut time would land before the same
+// operation of the same unit on every seed. The offset is stratified
+// by the seed's position in the sweep (an even walk of the span, no
+// two seeds sharing a stratum) plus a seed-derived jitter inside the
+// stratum. It then asserts the cut fell inside [min, n) of the
+// schedule's progress: a cut after completion tests nothing, and a cut
+// before min misses the era the schedule exists to cover. Logs where
+// the cut fell.
+func dstCut(t *testing.T, seed uint64, base, span time.Duration, progress func() int64, min, n int64) {
+	t.Helper()
+	stratum := span / time.Duration(len(dstSeeds))
+	idx := slices.Index(dstSeeds, seed)
+	if idx < 0 {
+		t.Fatalf("seed %d is not in the sweep", seed)
+	}
+	offset := time.Duration(idx)*stratum + time.Duration(seed*37)*time.Microsecond%stratum
+	time.Sleep(base + offset)
+	simulation.CrashHost("db")
+	got := progress()
+	if got >= n {
+		t.Fatalf("the cut landed after the workload completed (%d of %d)", got, n)
+	}
+	if got < min {
+		t.Fatalf("the cut landed at %d, before the era the schedule covers (from %d)", got, min)
+	}
+	t.Logf("cut at %d of %d", got, n)
+}
 
 // dstSim runs f under both crash policies at one seed — the all-lost
 // restore and page-granular subset persistence. Every crash test's
@@ -191,7 +241,7 @@ func TestDSTCrashRecoveryEveryCommit(t *testing.T) {
 		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
 			dstSim(t, seed, func(t *testing.T) {
 				var p dstProgress
-				simulation.Host("db", simulation.HostConfig{}, func() {
+				dstSlowHost(func() {
 					go func() {
 						db, err := pando.Open(dstPath, pando.Options{MaxSize: 1 << 26})
 						if err != nil {
@@ -206,15 +256,14 @@ func TestDSTCrashRecoveryEveryCommit(t *testing.T) {
 						dstWorkload(db, &p, 400, false)
 					}()
 				})
-				// Let the schedule run the workload some seed-determined
-				// distance, then pull the plug.
-				time.Sleep(50 * time.Millisecond)
-				simulation.CrashHost("db")
+				// One every-commit commit: page writes, the data barrier, the
+				// slot write, its barrier.
+				dstCut(t, seed, 50*time.Millisecond, 6*dstDiskLatency, p.committed.Load, 0, 400)
 				simulation.Host("db", simulation.HostConfig{}, func() {
 					// Every returned Update survives: the floor is the
 					// last accepted commit.
 					s := dstVerify(t, p.committed.Load(), false)
-					_ = s
+					t.Logf("recovered %d", s)
 				})
 			})
 		})
@@ -249,7 +298,7 @@ func TestDSTAnchoredBound(t *testing.T) {
 		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
 			dstSim(t, seed, func(t *testing.T) {
 				var p dstProgress
-				simulation.Host("db", simulation.HostConfig{}, func() {
+				dstSlowHost(func() {
 					go func() {
 						db, err := pando.Open(dstPath, pando.Options{Anchored: true, MaxSize: 1 << 26})
 						if err != nil {
@@ -268,10 +317,12 @@ func TestDSTAnchoredBound(t *testing.T) {
 						dstWorkload(db, &p, 400, true)
 					}()
 				})
-				time.Sleep(50 * time.Millisecond)
-				simulation.CrashHost("db")
+				// One anchored commit: page writes only; the checkpointer's
+				// barriers interleave.
+				dstCut(t, seed, 50*time.Millisecond, 4*dstDiskLatency, p.committed.Load, 0, 400)
 				simulation.Host("db", simulation.HostConfig{}, func() {
-					dstVerify(t, p.checkpoint.Load(), true)
+					s := dstVerify(t, p.checkpoint.Load(), true)
+					t.Logf("recovered %d, checkpointed %d", s, p.checkpoint.Load())
 				})
 			})
 		})
@@ -407,7 +458,7 @@ func TestDSTBulkLoadUnderCrash(t *testing.T) {
 		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
 			dstSim(t, seed, func(t *testing.T) {
 				var committed atomic.Int64
-				simulation.Host("db", simulation.HostConfig{}, func() {
+				dstSlowHost(func() {
 					go func() {
 						db, err := pando.Open(dstPath, pando.Options{MaxSize: 1 << 26})
 						if err != nil {
@@ -448,8 +499,9 @@ func TestDSTBulkLoadUnderCrash(t *testing.T) {
 						}
 					}()
 				})
-				time.Sleep(50 * time.Millisecond)
-				simulation.CrashHost("db")
+				// One bulk-loaded generation: the slab writes of a whole tree
+				// build, then its commit.
+				dstCut(t, seed, 50*time.Millisecond, 40*dstDiskLatency, committed.Load, 0, 40)
 				simulation.Host("db", simulation.HostConfig{}, func() {
 					db, err := pando.Open(dstPath, pando.Options{MaxSize: 1 << 26})
 					if err != nil {
@@ -614,7 +666,7 @@ func TestDSTScopedAnchoredBound(t *testing.T) {
 		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
 			dstSim(t, seed, func(t *testing.T) {
 				var p dstScopedProgress
-				simulation.Host("db", simulation.HostConfig{}, func() {
+				dstSlowHost(func() {
 					go func() {
 						db, err := pando.Open(dstPath, pando.Options{Anchored: true, MaxSize: 1 << 26})
 						if err != nil {
@@ -633,8 +685,9 @@ func TestDSTScopedAnchoredBound(t *testing.T) {
 						dstScopedWorkload(db, &p, 200)
 					}()
 				})
-				time.Sleep(50 * time.Millisecond)
-				simulation.CrashHost("db")
+				// One scoped round: the stall update, two scoped writers, the
+				// checkpoint.
+				dstCut(t, seed, 50*time.Millisecond, 48*dstDiskLatency, p.committed[0].Load, 0, 200)
 				simulation.Host("db", simulation.HostConfig{}, func() {
 					db, err := pando.Open(dstPath, pando.Options{Anchored: true, MaxSize: 1 << 26})
 					if err != nil {
@@ -692,7 +745,7 @@ func TestDSTMaintenanceCrash(t *testing.T) {
 		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
 			dstSim(t, seed, func(t *testing.T) {
 				var p dstProgress
-				simulation.Host("db", simulation.HostConfig{}, func() {
+				dstSlowHost(func() {
 					go func() {
 						db, err := pando.Open(dstPath, pando.Options{Anchored: anchored, MaxSize: 1 << 26})
 						if err != nil {
@@ -706,7 +759,9 @@ func TestDSTMaintenanceCrash(t *testing.T) {
 						}
 						// A long-lived snapshot pinned early must
 						// stay stable through churn, compaction, and
-						// releases until it closes mid-run.
+						// releases until it closes mid-run; the cut
+						// lands past the close, in the era where
+						// compaction and release run unpinned again.
 						var pinned *pando.Snapshot
 						var pinnedAt int64
 						// Maintenance interleaves with the churn
@@ -777,7 +832,7 @@ func TestDSTMaintenanceCrash(t *testing.T) {
 									if err != nil {
 										panic(err) // fails the seed loudly inside the bubble
 									}
-									if i >= 2000 {
+									if i >= 400 {
 										_ = pinned.Close()
 										pinned = nil
 									}
@@ -787,8 +842,10 @@ func TestDSTMaintenanceCrash(t *testing.T) {
 						}
 					}()
 				})
-				time.Sleep(50 * time.Millisecond)
-				simulation.CrashHost("db")
+				// One maintenance batch at its slower (unanchored) cost:
+				// twenty commits, a compaction step, a sweep; the cut must
+				// fall past the snapshot's close at 400.
+				dstCut(t, seed, 200*time.Millisecond, 160*dstDiskLatency, p.committed.Load, 400, 4000)
 				simulation.Host("db", simulation.HostConfig{}, func() {
 					db, err := pando.Open(dstPath, pando.Options{Anchored: anchored, MaxSize: 1 << 26})
 					if err != nil {
@@ -842,7 +899,7 @@ func TestDSTMixedGeometry(t *testing.T) {
 			t.Run(fmt.Sprintf("unit=%d/seed=%d", unit, seed), func(t *testing.T) {
 				dstSim(t, seed, func(t *testing.T) {
 					var p dstProgress
-					simulation.Host("db", simulation.HostConfig{}, func() {
+					dstSlowHost(func() {
 						go func() {
 							db, err := pando.Open(dstPath, pando.Options{UnitSize: unit, MaxSize: 1 << 26})
 							if err != nil {
@@ -889,8 +946,9 @@ func TestDSTMixedGeometry(t *testing.T) {
 							}
 						}()
 					})
-					time.Sleep(50 * time.Millisecond)
-					simulation.CrashHost("db")
+					// One mixed-geometry commit: three trees' page writes at the
+					// unit's frame size, the barriers.
+					dstCut(t, seed, 50*time.Millisecond, 12*dstDiskLatency, p.committed.Load, 0, 300)
 					simulation.Host("db", simulation.HostConfig{}, func() {
 						db, err := pando.Open(dstPath, pando.Options{UnitSize: unit, MaxSize: 1 << 26})
 						if err != nil {
