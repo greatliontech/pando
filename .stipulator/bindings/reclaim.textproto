@@ -370,3 +370,13 @@ bindings {
   role: BINDING_ROLE_TESTS
   shape_hash: "67f56b8021cd820874e710422b4a5d0cd6d0531a1e72a84b945f3c85db98bd34"
 }
+
+bindings {
+  requirement_id: "REQ-reclaim-pin-release"
+  content_hash: "b3ad1352e6901a00c4129d9b12219b54acde5e3c9c4e439846023ee0b4656cf3"
+  source_hash: "15a8f152b3833679fec2a967e27d86dce30dbc10c58a3c206caaa132402f3fee"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestViewReleasesPinOnUnwind"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "8f5627e61f62767ec2043e8d1c4cc54b96608626af27030b9d6325014689f930"
+}

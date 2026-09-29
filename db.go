@@ -314,9 +314,15 @@ func (db *DB) View(fn func(*Tx) error) error {
 		return ErrClosed
 	}
 	s, stripe := pinSnap(db.committed.Load)
-	err := db.runView(s, fn)
-	s.Release(stripe)
-	return err
+	// Deferred, not sequenced after runView: a panic or runtime.Goexit
+	// escaping fn unwinds through here, and a pin released only on
+	// the return path would stay held forever — silently, since the
+	// close gate's unlock above IS deferred, so Close would not even
+	// hang on it while reclamation never passed the dead pin. The
+	// order matters: registered after the gate's unlock, this release
+	// runs before it, so Close can never unmap under a raised pin.
+	defer s.Release(stripe)
+	return db.runView(s, fn)
 }
 
 // runView is the shared read-closure lifecycle: pooled transaction
@@ -326,10 +332,17 @@ func (db *DB) View(fn func(*Tx) error) error {
 func (db *DB) runView(s *pager.Snap, fn func(*Tx) error) error {
 	tx := db.viewPool.Get().(*Tx)
 	tx.reset(db, s, nil, s.Root(), s.Meta().Seq)
-	err := fn(tx)
-	tx.release()
-	db.viewPool.Put(tx)
-	return err
+	// Deferred for the same reason the caller's pin release is: the
+	// release poisons every handle the closure opened, so a handle
+	// retained across a panic panics on use exactly as one retained
+	// across a return does (until the pooled object is reissued, per
+	// release) — with the pin gone, an unpoisoned one would read
+	// reused pages instead.
+	defer func() {
+		tx.release()
+		db.viewPool.Put(tx)
+	}()
+	return fn(tx)
 }
 
 // pinSnap acquires the newest published snapshot, pin-then-revalidate:

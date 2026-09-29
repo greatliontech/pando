@@ -30,6 +30,6 @@ host-level teardown against the real engine; this ask sharpens or
 dissolves on what that prototype finds — the filing is early so
 pando's ledger sees the need before the prototype forces a shape.
 
-Lands: 8 (docs/plans/consumer-asks.md — the contract statement:
+Lands: 9 (docs/plans/consumer-asks.md — the contract statement:
 the host-level simulation IS the seam, no engine hooks; chunk 2's
 disk-fault axes pin the fault-response contract it states).

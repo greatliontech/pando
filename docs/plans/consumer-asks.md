@@ -1,12 +1,13 @@
 # protodb consumption asks — plan
 
 Source: docs/issues/single-open-enforcement.md,
-consumer-tree-enumeration.md, consumer-health-signal-contract.md,
-consumer-crash-fault-seam.md (the engine-side entries protodb's
-consumption contract filed), plus the engine-derived clone verb.
+consumer-tree-enumeration.md, tree-config-readback.md,
+consumer-health-signal-contract.md, consumer-crash-fault-seam.md (the
+engine-side entries protodb's consumption contract filed), plus the
+engine-derived clone verb.
 Each chunk is one change set: Spec-first, the loop, DST gate, perf
 pair + profile slot where a production path moves. Dependency order:
-2 precedes 3 (which reuses 2.2's process-crash arm) and 8; 3–7 are
+2 precedes 3 (which reuses 2.2's process-crash arm) and 9; 3–8 are
 otherwise independent.
 
 - [x] 1. `stipulator check` green: the fleet-sweep reds diagnosed per
@@ -75,7 +76,13 @@ otherwise independent.
       the chunk (bounded `[lo, hi)` range over the registry cursor as
       the candidate that serves a span walk in O(matching trees);
       total scan; seekable cursor) on every transaction kind; the
-      maintenance loop's private walk collapses onto it. The
+      maintenance loop's private walk collapses onto it. The handle
+      reads its persisted config back (`(*Tree).Config()`, the record
+      as persisted, which is the creation-normalized form — defaults
+      filled at CreateTree, never the caller's zero values —
+      docs/issues/tree-config-readback.md), so a
+      consumer's declared width and the tree's agree by check, not by
+      discipline. The
       history-store spec's reserved-name clause promotes whole, since
       enumeration is the first code resting on the namespace:
       CreateTree refuses names carrying the `0x00` byte, Tree refuses
@@ -126,7 +133,19 @@ otherwise independent.
       anchors demonstrably suffice, gaps retracted or re-reasoned
       with a checkable trigger; `stipulator check` green with no
       false gap reason left.
-- [ ] 8. The consumer simulation contract + close-out: the spec states
+- [ ] 8. Race-build handle allocation (docs/issues/handle-reuse-
+      poisoning-window.md): under the race build tag every reuse site
+      allocates fresh — `allocHandle`, `allocTree`, runView's pool
+      take, the serial write transaction every unscoped Update
+      shares, and the parallel-apply group transaction, which today
+      stays live across a group's closures and releases only after
+      the group (per-closure allocation or per-closure release under
+      race) — so a handle retained past its closure panics on every
+      use where tests run; production keeps the pooling. A retained-handle test
+      that asserts the panic survives a later closure under race, and
+      the bounded window without it; the race-tagged root suite runs
+      in the chunk's gate.
+- [ ] 9. The consumer simulation contract + close-out: the spec states
       that a consumer's simulation drives the real engine through the
       host-level machinery with no engine hooks — what it may assume
       over the durable image (REQ-core-recovery, the anchored bound),

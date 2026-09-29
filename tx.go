@@ -239,9 +239,11 @@ func (tx *Tx) resetScoped(db *DB, rw tree.PageWriter, regRoot node.UnitID, seq u
 }
 
 // release returns the transaction's handles to the freelists and
-// poisons the seams, so a retained *Tx panics deterministically on its
-// next use instead of silently aliasing a later transaction's state
-// (retained handles already panic: their pointers are nilled). Handles
+// poisons the seams, so a retained *Tx or *Tree panics on its next use
+// instead of silently aliasing a later transaction's state — until the
+// pooled object is reissued to a later closure, which revives the
+// stale reference along with it (the handle objects are reused on
+// purpose; see docs/issues/handle-reuse-poisoning-window.md). Handles
 // and borrowed slices must not be retained past the closure.
 func (tx *Tx) release() {
 	tx.db, tx.r, tx.w = nil, nil, nil

@@ -3094,3 +3094,107 @@ func TestScopedIntersectingApplyInArrivalOrder(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// TestViewReleasesPinOnUnwind pins REQ-reclaim-pin-release over
+// every way a read closure can exit: a returned error, a panic, and
+// runtime.Goexit. A pin released only on the return path leaks the
+// snapshot on the other two — silently, since the close gate's
+// unlock IS deferred — and reclamation never passes it. The handles
+// the closure opened must be poisoned on those exits too: retained
+// past the unwind, an unpoisoned handle would read pages the released
+// pin no longer protects.
+func TestViewReleasesPinOnUnwind(t *testing.T) {
+	db, _ := openTemp(t, Options{})
+	defer db.Close()
+	if err := db.Update(func(tx *Tx) error {
+		tr, err := tx.CreateTree("t", TreeConfig{})
+		if err != nil {
+			return err
+		}
+		return tr.Put([]byte("k"), []byte("v"))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	pins := func() uint64 { return db.Stats().OpenPins }
+	mustPanic := func(what string, f func()) {
+		t.Helper()
+		defer func() {
+			if recover() == nil {
+				t.Fatalf("%s did not panic", what)
+			}
+		}()
+		f()
+	}
+	// Return path.
+	if err := db.View(func(*Tx) error { return errors.New("x") }); err == nil {
+		t.Fatal("error not returned")
+	}
+	if n := pins(); n != 0 {
+		t.Fatalf("%d pins after an erroring View", n)
+	}
+	// Panic path: the panic resurfaces at the caller, the pin is gone,
+	// and a handle kept across the unwind is dead.
+	var kept *Tree
+	mustPanic("the closure's panic", func() {
+		_ = db.View(func(tx *Tx) error {
+			var err error
+			if kept, err = tx.Tree("t"); err != nil {
+				return err
+			}
+			panic("closure")
+		})
+	})
+	if n := pins(); n != 0 {
+		t.Fatalf("%d pins after a panicking View", n)
+	}
+	mustPanic("a handle retained across the unwind", func() { _, _, _ = kept.Get([]byte("k")) })
+	// Goexit path: only deferred calls run on the unwind.
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = db.View(func(*Tx) error { runtime.Goexit(); return nil })
+	}()
+	<-done
+	if n := pins(); n != 0 {
+		t.Fatalf("%d pins after a Goexit inside View", n)
+	}
+	// Over a long-lived Snapshot: its pin is the snapshot's own, held
+	// exactly once across a panicking View (neither leaked nor
+	// double-released), the snapshot still serves afterwards, and the
+	// retained handle is dead here too.
+	sn, err := db.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustPanic("the snapshot closure's panic", func() {
+		_ = sn.View(func(tx *Tx) error {
+			var err error
+			if kept, err = tx.Tree("t"); err != nil {
+				return err
+			}
+			panic("closure")
+		})
+	})
+	if n := pins(); n != 1 {
+		t.Fatalf("%d pins with one open snapshot after its View panicked", n)
+	}
+	mustPanic("a handle retained across a snapshot View's unwind", func() { _, _, _ = kept.Get([]byte("k")) })
+	if err := sn.View(func(tx *Tx) error {
+		tr, err := tx.Tree("t")
+		if err != nil {
+			return err
+		}
+		if v, ok, err := tr.Get([]byte("k")); err != nil || !ok || string(v) != "v" {
+			return fmt.Errorf("snapshot read after the panic: %q %v %v", v, ok, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := sn.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if n := pins(); n != 0 {
+		t.Fatalf("%d pins after the snapshot closed", n)
+	}
+}

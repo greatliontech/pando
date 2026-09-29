@@ -16,6 +16,10 @@ of its chunks; the active plan is docs/plans/consumer-asks.md.)
     the registry is the one truth of which trees exist; a
     consumer's span walk enumerates it rather than a catalog copy.
     *Lands: 4.*
+  - **[tree-config-readback](tree-config-readback.md)** — a tree's
+    persisted config is not readable through its handle; the one
+    fact (the suffix width) lives in the consumer's constant and the
+    registry record with no agreement check at open. *Lands: 4.*
   - **[consumer-health-signal-contract](consumer-health-signal-contract.md)**
     — WriteBacklog / ReclaimBacklogUnits frozen as contract with a
     saturation edge; what a consumer keys on them stays the
@@ -23,7 +27,7 @@ of its chunks; the active plan is docs/plans/consumer-asks.md.)
   - **[consumer-crash-fault-seam](consumer-crash-fault-seam.md)** —
     the host-level simulation is the seam, no engine hooks; the
     contract statement rides the disk-fault DST axes that pin what
-    it states. *Lands: 8.*
+    it states. *Lands: 9.*
   - **[witness-pass](witness-pass.md)** — 61 gapped requirements,
     45 with a placeholder reason, unbound or example-grade: bind the
     built suite, settle property-versus-example per requirement,
@@ -87,6 +91,10 @@ of its chunks; the active plan is docs/plans/consumer-asks.md.)
   and did not land, plus the pass's relayed spec-tier candidates;
   each independent. *Lands: user decision; three spec-tier bullets
   slotted at 5 of docs/plans/consumer-asks.md.*
+- **[handle-reuse-poisoning-window](handle-reuse-poisoning-window.md)**
+  — a retained `*Tx`/`*Tree` panics only until its pooled object is
+  reissued; the race build allocates fresh handles so misuse surfaces
+  where tests run, production keeps the pooling. *Lands: 8.*
 - **[deferred-close-out-campaigns](deferred-close-out-campaigns.md)**
   — the unit re-denomination closed with its full-tree campaign
   deferred by user decision; runBatch's 42 deliberately-open

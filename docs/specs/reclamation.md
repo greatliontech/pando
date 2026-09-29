@@ -92,6 +92,16 @@ floor from acquisition completion to release.
 > release/acquire happens-before would not close the store-load race
 > between a pin and a scan that misses it.
 
+**REQ-reclaim-pin-release** (behavior): A live snapshot acquired for
+the extent of one read closure MUST be released on every exit of that
+closure — return, panic, and goroutine exit alike — so no pin outlives
+the closure that acquired it.
+
+> Such a pin is drained by its closure's exit, not counted by close:
+> one that outlived its closure would surface nowhere — close would
+> neither hang nor wait on it — while the reclaim floor held behind
+> it forever.
+
 **REQ-reclaim-anchor** (invariant): The anchor MUST advance only when
 both barriers of a commit's publication have returned — the data barrier
 covering every page the meta slot's state references, then the barrier
