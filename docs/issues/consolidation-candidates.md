@@ -73,10 +73,15 @@ independent. (What has landed or been retired is git's history.)
   never-published worker root; nothing tests the reader shape
   itself (a writer there measured equivalent), so the belt's
   disposition here decides whether that shape gets pinned or goes.
-- **Behind-cursor refusal double-encoded**: `buildScanCands` bounds
-  its walk at the cursor AND `targetedTake` refuses behind-cursor
-  candidates (self-described defense in depth) — neither observable
-  while the other stands.
+- **The bar-change invalidations of the targeted candidate cache
+  look vestigial**: five sites (`SetBestFitPlacement` and its
+  siblings in `internal/pager/pager.go`, the defrag circuit's bar
+  set in `defrag.go`) invalidate the cache because "its cached
+  placeability was judged under the old bars", but the build bakes
+  no placeability in and every take judges `servableFit` live under
+  the bars binding that allocation; if no other role exists, the
+  five invalidations cost a rebuild for nothing and their comments
+  are wrong — verify, then delete or correct.
 - **One slot-forging idiom in the pager tests**: `magicBytes()`
   hand-duplicates `internal/file`'s magic while `TestVersionGate`'s
   digest-coherent arm forges via `file.EncodeMeta`.

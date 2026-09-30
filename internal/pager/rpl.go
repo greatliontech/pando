@@ -601,25 +601,26 @@ func (p *Pager) targetedTake(n int) bool {
 		p.gateAnchor, p.gatePins = p.reclaimGate()
 		p.gateValid = true
 	}
-	// The memoized pass stands in for the walk: one region scan per
-	// batch collects every candidate, and each miss consumes from the
-	// cache — the domain only shrinks within a batch (suppression,
-	// cursor advance), so a cached pass stays complete until an event
-	// that can grow it invalidates the cache (publish, abort,
-	// rollback, a bar change).
-	if !p.scanValid {
+	// The memoized pass stands in for the walk: one region scan
+	// collects every candidate listed at or after the cursor, and each
+	// miss consumes from the cache — the domain only shrinks within a
+	// batch (suppression), so a cached pass stays complete until an
+	// event that can grow it invalidates the cache (publish, abort,
+	// rollback; a bar change invalidates too, on the placeability
+	// grounds its sites state). The pass is valid only at the cursor
+	// position it was walked from: a candidate behind the cursor
+	// would be one already pooled or blocked, and taking it would
+	// list its pages twice, so a cache built elsewhere is rebuilt,
+	// never consulted. Within a batch that rebuild never happens —
+	// a take is armed only by the blocked-budget stop, and every
+	// later pull meets the same spent budget, so the cursor is frozen
+	// while the cache lives — and the rebuild stays the one pass per
+	// miss the contract allows.
+	if !p.scanValid || p.scanSeg != p.cursorSeg || p.scanEnt != p.cursorEnt {
 		p.buildScanCands()
 	}
 	for i, c := range p.scanCands {
 		if int(c.ent.count) < n {
-			continue
-		}
-		// Passed by the cursor since caching means pooled or blocked
-		// — no longer listed at or after the cursor. Within an armed
-		// batch the frozen blocked wall keeps eligible candidates out
-		// of the cursor's reach, so this is defense in depth, not the
-		// primary guard.
-		if c.si < p.cursorSeg || (c.si == p.cursorSeg && c.ei < p.cursorEnt) {
 			continue
 		}
 		if p.consumedEntry(c.ent) {
@@ -670,6 +671,7 @@ func (p *Pager) buildScanCands() {
 	})
 	sort.Slice(p.scanCands, func(i, j int) bool { return p.scanCands[i].ent.first < p.scanCands[j].ent.first })
 	p.scanValid = true
+	p.scanSeg, p.scanEnt = p.cursorSeg, p.cursorEnt
 }
 
 // rebuildSuppression derives the marker suppression set from the

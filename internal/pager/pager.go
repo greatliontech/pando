@@ -213,13 +213,18 @@ type Pager struct {
 	// length and rollback retracts the suffix's keys together with
 	// the cursor/pool restore that un-pulls the pages. scanCands is
 	// the batch's memoized targeted pass — every candidate one region
-	// walk found, consumed take by take — invalidated (scanValid)
-	// whenever the candidate domain can grow: publish, abort,
-	// rollback, or a bar change.
+	// walk found from the cursor position it records (scanSeg,
+	// scanEnt), consumed take by take — valid only at that position,
+	// so a candidate behind the cursor is not representable, and
+	// invalidated (scanValid) whenever the candidate domain can grow
+	// (publish, abort, rollback) and at a bar change (on the
+	// placeability grounds its sites state).
 	consumedMk map[markerKey]struct{}
 	pendingMk  []markerKey
 	scanCands  []scanCand
 	scanValid  bool
+	scanSeg    int
+	scanEnt    int
 	// allocSeqs records the allocation seq of pages allocated while
 	// any LAGGING pin is live (REQ-reclaim-alloc-tracking);
 	// trackAllocs gates recording, re-evaluated per batch at compose
