@@ -89,7 +89,6 @@ func TestBranchLayoutForeignSweep(t *testing.T) {
 		children func(page []byte, f func(UnitID))
 		refs     func(page []byte, f func(KeyExtentRef))
 		remap    func(page []byte, remap func(UnitID) (UnitID, bool)) int
-		delSep   func(page []byte, key []byte) bool
 		insSep   func(page []byte, s Sep) bool
 		setChild func(page []byte, idx int, child UnitID)
 	}
@@ -98,7 +97,6 @@ func TestBranchLayoutForeignSweep(t *testing.T) {
 			func(p []byte, f func(UnitID)) { plain.Children(cfg, p, f) },
 			func(p []byte, f func(KeyExtentRef)) { plain.SepExtentRefs(cfg, p, f) },
 			func(p []byte, r func(UnitID) (UnitID, bool)) int { return plain.RemapSepExtents(cfg, p, r) },
-			func(p []byte, k []byte) bool { _, ok := plain.DeleteSep(cfg, p, k, nil); return ok },
 			func(p []byte, sp Sep) bool { return plain.InsertSep(cfg, p, sp, nil) },
 			func(p []byte, i int, ch UnitID) { plain.SetChild(cfg, p, i, ch) },
 		},
@@ -106,7 +104,6 @@ func TestBranchLayoutForeignSweep(t *testing.T) {
 			func(p []byte, f func(UnitID)) { segr.Children(cfg, p, f) },
 			func(p []byte, f func(KeyExtentRef)) { segr.SepExtentRefs(cfg, p, f) },
 			func(p []byte, r func(UnitID) (UnitID, bool)) int { return segr.RemapSepExtents(cfg, p, r) },
-			func(p []byte, k []byte) bool { _, ok := segr.DeleteSep(cfg, p, k, nil); return ok },
 			func(p []byte, sp Sep) bool { return segr.InsertSep(cfg, p, sp, nil) },
 			func(p []byte, i int, ch UnitID) { segr.SetChild(cfg, p, i, ch) },
 		},
@@ -164,9 +161,6 @@ func TestBranchLayoutForeignSweep(t *testing.T) {
 			}
 			if n := api.remap(page, func(id UnitID) (UnitID, bool) { return id + 1, true }); n != 0 {
 				t.Fatalf("%s RemapSepExtents rewrote %d refs on a %s page", api.name, n, owner)
-			}
-			if api.delSep(page, []byte("a-key")) {
-				t.Fatalf("%s DeleteSep accepted a %s page", api.name, owner)
 			}
 			if api.insSep(page, Sep{Key: []byte("n-key"), Ptr: 5}) {
 				t.Fatalf("%s InsertSep accepted a %s page", api.name, owner)
@@ -296,12 +290,10 @@ func TestPlainBuildFitAndBounds(t *testing.T) {
 	}
 }
 
-// TestPlainSpliceRoundTrips pins BranchPlain's insert and delete at
-// their edges: exact-fit insert accepted and one-over refused
-// byte-untouched, duplicate insert refused, deletes at the first,
-// middle, and last positions compacting to an exact decode, and
-// SetChild rewriting the child of an extent-backed separator without
-// touching its key bytes.
+// TestPlainSpliceRoundTrips pins BranchPlain's insert at its edges:
+// exact-fit insert accepted and one-over refused byte-untouched,
+// duplicate insert refused, and SetChild rewriting the child of an
+// extent-backed separator without touching its key bytes.
 func TestPlainSpliceRoundTrips(t *testing.T) {
 	cfg := testConfig(0)
 	plain := BranchPlain{}
@@ -386,86 +378,6 @@ func TestPlainSpliceRoundTrips(t *testing.T) {
 	}
 	if !plain.InsertSep(cfg, fresh, Sep{Key: exact, Ptr: 5}, nil) {
 		t.Fatal("insert refused the exactly fitting separator")
-	}
-	// Deletes at the edges and the middle of a WIDE page compact to
-	// exact decodes: the cell slide and the directory offset fixups
-	// both move real bytes here.
-	var wide []Sep
-	for i := 0; i < 8; i++ {
-		k := append([]byte{byte('b' + 2*i)}, []byte("-key-")...)
-		k = append(k, bytes.Repeat([]byte{byte('A' + i)}, 20+7*i)...)
-		wide = append(wide, Sep{Key: k, Ptr: UnitID(0x8182838485860000 + uint64(i))})
-	}
-	wp := dirtyPage(cfg)
-	if plain.Build(cfg, wp, wide, 0x9192939495969798) != 8 {
-		t.Fatal("wide build")
-	}
-	remaining := append([]Sep(nil), wide...)
-	for _, di := range []int{2, 4, 0, 4} { // middle, middle, first, last
-		key := remaining[di].Key
-		if _, ok := plain.DeleteSep(cfg, wp, key, nil); !ok {
-			t.Fatalf("wide delete of %q refused", key)
-		}
-		remaining = append(remaining[:di], remaining[di+1:]...)
-		var kbw []byte
-		i := 0
-		plain.DecodeAll(cfg, wp, &kbw, func(s Sep) {
-			if i >= len(remaining) || !bytes.Equal(s.Key, remaining[i].Key) || s.Ptr != remaining[i].Ptr {
-				t.Fatalf("wide decode diverged at %d after deleting %q", i, key)
-			}
-			i++
-		})
-		if i != len(remaining) {
-			t.Fatalf("wide decode count %d, want %d", i, len(remaining))
-		}
-	}
-	page2 := dirtyPage(cfg)
-	if plain.Build(cfg, page2, base, 0x3132333435363738) != 3 {
-		t.Fatal("rebuild")
-	}
-	for _, del := range []struct {
-		key  string
-		left []string
-	}{
-		{"b-key", []string{"m-key", "t-key"}},
-		{"t-key", []string{"m-key"}},
-		{"m-key", nil},
-	} { //nolint:staticcheck // sequential state is the point
-
-		if _, ok := plain.DeleteSep(cfg, page2, []byte(del.key), nil); !ok {
-			t.Fatalf("delete of %q refused", del.key)
-		}
-		var kb []byte
-		var got []string
-		plain.DecodeAll(cfg, page2, &kb, func(s Sep) { got = append(got, string(s.Key)) })
-		if len(got) != len(del.left) {
-			t.Fatalf("after deleting %q: decoded %v, want %v", del.key, got, del.left)
-		}
-		for i := range got {
-			if got[i] != del.left[i] {
-				t.Fatalf("after deleting %q: decoded %v, want %v", del.key, got, del.left)
-			}
-		}
-		// The wire conventions ride every delete: a one-sep page keeps
-		// a real CellTop and stays insertable; the emptied page takes
-		// the 0 convention and accepts a fresh insert.
-		if len(del.left) == 1 && cellTop(page2) == 0 {
-			t.Fatal("one-sep page took the empty CellTop convention after a delete")
-		}
-		if len(del.left) == 0 {
-			if ct := cellTop(page2); ct != 0 {
-				t.Fatalf("emptied page's CellTop = %d, want the 0 convention", ct)
-			}
-			if !plain.InsertSep(cfg, page2, Sep{Key: []byte("r-key"), Ptr: 7}, nil) {
-				t.Fatal("insert into the emptied page refused")
-			}
-			var kbe []byte
-			n := 0
-			plain.DecodeAll(cfg, page2, &kbe, func(Sep) { n++ })
-			if n != 1 {
-				t.Fatalf("emptied-then-inserted page decodes %d seps, want 1", n)
-			}
-		}
 	}
 	// SetChild through an extent-backed separator: the child moves,
 	// the key bytes and the extent ref do not.

@@ -423,18 +423,9 @@ func TestBranchOverflowMarkers(t *testing.T) {
 				if got := b.Descend(cfg, page, extraOvf.Key, store.tc); got != 5 {
 					t.Fatalf("inserted marked cell routes to %#x", got)
 				}
-				if _, ok := b.DeleteSep(cfg, page, full1, store.tc); !ok {
-					t.Fatal("plain branch refused a marked delete")
-				}
-				if got := b.Descend(cfg, page, full1, store.tc); got != 1 {
-					t.Fatalf("after delete, full1 routes to %#x, want 1", got)
-				}
 			case BranchSegregated:
 				if b.InsertSep(cfg, page, extraOvf, store.tc) {
 					t.Fatal("segregated branch spliced a marked insert; contract says rebuild")
-				}
-				if _, ok := b.DeleteSep(cfg, page, full1, store.tc); ok {
-					t.Fatal("segregated branch spliced a marked delete; contract says rebuild")
 				}
 				// The rebuild path (Build) handles the same edit.
 				var all []Sep
@@ -494,25 +485,6 @@ func TestDeleteReturnsFreedRefs(t *testing.T) {
 				t.Fatalf("inline delete freed %v", freed)
 			}
 		})
-	}
-	// Plain branch: a marked cell's key extent surfaces on delete.
-	cfg := testConfig(0)
-	cfg.InlineT = 64
-	store := extStore{}
-	full := append(bytes.Repeat([]byte{0x52}, cfg.inlineT()), []byte("sep-tail")...)
-	store[0xDD] = bytes.Clone(full[cfg.inlineT():])
-	seps := []Sep{
-		{Key: []byte{0x11, 0x11}, Ptr: 1}, // sorts below the 0x52-run key
-		{Key: full, Ptr: 2, KeyExt: &KeyExtentRef{Page: 0xDD, Len: uint32(len(full))}},
-	}
-	b := BranchPlain{}
-	page := make([]byte, cfg.PageSize)
-	if b.Build(cfg, page, seps, 9) != 2 {
-		t.Fatal("branch build failed")
-	}
-	freed, ok := b.DeleteSep(cfg, page, full, store.tc)
-	if !ok || len(freed) != 1 || freed[0] != (ExtentRef{Page: 0xDD, Len: uint64(len(full) - cfg.inlineT())}) {
-		t.Fatalf("marked-cell delete freed %v", freed)
 	}
 }
 

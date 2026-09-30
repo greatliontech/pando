@@ -291,15 +291,9 @@ func TestBufferedSpliceDrainFirst(t *testing.T) {
 			if l.InsertSep(cfg, page, extra, nil) {
 				t.Fatal("separator insert accepted with a non-empty buffer")
 			}
-			if _, ok := l.DeleteSep(cfg, page, seps[1].Key, nil); ok {
-				t.Fatal("separator delete accepted with a non-empty buffer")
-			}
 			l.DrainBuffer(cfg, page, func(Msg) {})
 			if !l.InsertSep(cfg, page, extra, nil) {
 				t.Fatal("separator insert failed after drain")
-			}
-			if _, ok := l.DeleteSep(cfg, page, seps[1].Key, nil); !ok {
-				t.Fatal("separator delete failed after drain")
 			}
 			// The re-initialized buffer at the new geometry works.
 			if !l.AppendMessage(cfg, page, msgs[0]) {
@@ -1638,9 +1632,6 @@ func TestBufferedAPIsForeignPageSweep(t *testing.T) {
 	if _, found := l.BufferRead(cfg, seg, []byte("k-foreign")); found {
 		t.Fatal("BufferRead served a segregated page's crafted run")
 	}
-	if _, ok := l.DeleteSep(cfg, seg, []byte("m-inline"), nil); ok {
-		t.Fatal("DeleteSep accepted a segregated page")
-	}
 	if l.InsertSep(cfg, seg, Sep{Key: []byte("q"), Ptr: 5}, nil) {
 		t.Fatal("InsertSep accepted a segregated page")
 	}
@@ -1674,9 +1665,6 @@ func TestBufferedAPIsForeignPageSweep(t *testing.T) {
 	cSnap := append([]byte(nil), cseg...)
 	if l.InsertSep(cfg, cseg, Sep{Key: []byte("q-key"), Ptr: 5}, nil) {
 		t.Fatal("InsertSep accepted a clean segregated page")
-	}
-	if _, ok := l.DeleteSep(cfg, cseg, []byte("a-key"), nil); ok {
-		t.Fatal("DeleteSep accepted a clean segregated page")
 	}
 	if !bytes.Equal(cseg, cSnap) {
 		t.Fatal("a refused splice mutated the clean segregated page")
@@ -1719,9 +1707,6 @@ func TestSepSpliceSidecarRefusalAndReinit(t *testing.T) {
 	if l.InsertSep(cfg, page, Sep{Key: []byte("q"), Ptr: 0x3132333435363738}, nil) {
 		t.Fatal("InsertSep accepted a linked page")
 	}
-	if _, ok := l.DeleteSep(cfg, page, []byte("m"), nil); ok {
-		t.Fatal("DeleteSep accepted a linked page")
-	}
 	if id, ok := l.Sidecar(cfg, page); !ok || id != UnitID(0xD1D2D3D4D5D6D7D8) {
 		t.Fatalf("link disturbed by refused splices: (%#x, %v)", id, ok)
 	}
@@ -1735,9 +1720,6 @@ func TestSepSpliceSidecarRefusalAndReinit(t *testing.T) {
 	}
 	if l.InsertSep(cfg, page, Sep{Key: []byte("q"), Ptr: 0x3132333435363738}, nil) {
 		t.Fatal("InsertSep accepted an undrained buffer")
-	}
-	if _, ok := l.DeleteSep(cfg, page, []byte("m"), nil); ok {
-		t.Fatal("DeleteSep accepted an undrained buffer")
 	}
 	if m, ok := l.BufferRead(cfg, page, []byte("k-bbb")); !ok || string(m.Val) != "b" {
 		t.Fatalf("buffered message lost to a refused splice: (%q, %v)", m.Val, ok)
@@ -1758,21 +1740,6 @@ func TestSepSpliceSidecarRefusalAndReinit(t *testing.T) {
 		t.Fatalf("read after insert splice = (%q, %v)", m.Val, ok)
 	}
 	l.DrainBuffer(cfg, page, func(Msg) {})
-	if _, ok := l.DeleteSep(cfg, page, []byte("zz-missing"), nil); ok {
-		t.Fatal("DeleteSep accepted a missing key")
-	}
-	if _, ok := l.DeleteSep(cfg, page, []byte("q"), nil); !ok {
-		t.Fatal("DeleteSep refused an existing key on a drained page")
-	}
-	if n := l.BufferCount(cfg, page); n != 0 {
-		t.Fatalf("buffer reports %d messages after the delete splice, want 0", n)
-	}
-	if !l.AppendMessage(cfg, page, Msg{Op: 1, Key: []byte("k-ddd"), Val: []byte("d")}) {
-		t.Fatal("append refused after delete splice")
-	}
-	if m, ok := l.BufferRead(cfg, page, []byte("k-ddd")); !ok || string(m.Val) != "d" {
-		t.Fatalf("read after delete splice = (%q, %v)", m.Val, ok)
-	}
 	// A page with no room refuses the splice through the BODY: the
 	// dense fixture's window cannot absorb another separator.
 	wp := pageWithWindow(t, cfg, func(lo, hi, _ int) bool { return hi-lo < 12 })

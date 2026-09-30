@@ -351,63 +351,6 @@ func segbInsertSepBody(c *Config, page []byte, s Sep, tc TailCompare) bool {
 	return true
 }
 
-// DeleteSep removes the separator equal to key; false when absent or when
-// key falls outside the page prefix's key space.
-func (l BranchSegregated) DeleteSep(c *Config, page []byte, key []byte, tc TailCompare) ([]ExtentRef, bool) {
-	if pageType(page) != l.Type() {
-		return nil, false
-	}
-	return nil, segbDeleteSepBody(c, page, key, tc)
-}
-
-// segbDeleteSepBody is the delete body, shared with the buffered variant.
-func segbDeleteSepBody(c *Config, page []byte, key []byte, tc TailCompare) bool {
-	if segbHasMarked(c, page) {
-		// Marked cells route through Build: the tree rebuilds the page.
-		return false
-	}
-	ce := c.contentEnd()
-	bs := branchStart(c)
-	n := pageCount(page)
-	p := pagePrefix(page)
-	if p > 0 && gatePrefix(key, page[ce-p:ce]) != 0 {
-		return false
-	}
-	t := key[p:]
-	i, exact := (BranchSegregated{}).findIdx(c, page, t, tc)
-	if !exact {
-		return false
-	}
-	hb := segbHeapBase(c, n)
-	heapEnd := int(le.Uint16(page[bs+2*n:]))
-	relOff := int(le.Uint16(page[bs+2*i:]))
-	relEnd := int(le.Uint16(page[bs+2*(i+1):]))
-	sl := relEnd - relOff
-	ptrBase := segbPtrBase(ce, p, n)
-	// Heap: close the hole (all writes at or above hb).
-	copy(page[hb+relOff:hb+heapEnd-sl], page[hb+relEnd:hb+heapEnd])
-	// Directory next, while the old sentinel slot is still intact: drop
-	// slot i, decrease offsets past it by sl.
-	copy(page[bs+2*i:bs+2*n], page[bs+2*(i+1):bs+2*(n+1)])
-	for j := i; j <= n-1; j++ {
-		o := int(le.Uint16(page[bs+2*j:]))
-		le.PutUint16(page[bs+2*j:], uint16(o-sl))
-	}
-	// Only now slide the heap left 2 over the dead sentinel slot.
-	copy(page[hb-2:hb-2+heapEnd-sl], page[hb:hb+heapEnd-sl])
-	// Pointer array: entries [0,i) slide up 8.
-	copy(page[ptrBase+8:ptrBase+8+8*i], page[ptrBase:ptrBase+8*i])
-	le.PutUint16(page[2:], uint16(n-1))
-	le.PutUint16(page[6:], uint16(segbHeapBase(c, n-1)+heapEnd-sl))
-	if n-1 == 0 {
-		// The prefix is a function of the resident separator set; with the
-		// set empty it must not survive as truth-bearing state (a stale
-		// prefix would gate Descend into a zero-length pointer array).
-		putPagePrefix(page, 0)
-	}
-	return true
-}
-
 // SepCount is the separator count (children = SepCount + 1).
 func (BranchSegregated) SepCount(c *Config, page []byte) int { return pageCount(page) }
 

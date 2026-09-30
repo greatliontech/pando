@@ -109,11 +109,6 @@ type Branch interface {
 	// cells) — the tree rebuilds the page, its ordinary fallback. s.Key
 	// must be absent.
 	InsertSep(c *node.Config, page []byte, s node.Sep, tc node.TailCompare) bool
-	// DeleteSep removes the separator equal to key, returning the extent
-	// references the removal unreferences — the caller routes them to
-	// Retire. ok is false when absent or when the layout refuses the
-	// splice (the tree rebuilds instead).
-	DeleteSep(c *node.Config, page []byte, key []byte, tc node.TailCompare) (freed []node.ExtentRef, ok bool)
 	// RemapSepExtents rewrites every remapped separator key-extent
 	// head id in place on a writable page.
 	RemapSepExtents(c *node.Config, page []byte, remap func(node.UnitID) (node.UnitID, bool)) int

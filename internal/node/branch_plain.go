@@ -47,16 +47,6 @@ func plainRecord(c *Config, page []byte, i int) (off, kl int, ovf bool) {
 	return off, raw &^ ovfMark, raw&ovfMark != 0
 }
 
-// plainCellSizeAt is the byte size of record i's cell.
-func plainCellSizeAt(c *Config, page []byte, i int) int {
-	_, kl, ovf := plainRecord(c, page, i)
-	sz := kl + 8
-	if ovf {
-		sz += keyExtSize
-	}
-	return sz
-}
-
 // plainCmp orders record i's separator against a full probe key.
 func plainCmp(c *Config, page []byte, i int, key []byte, tc TailCompare) int {
 	off, kl, ovf := plainRecord(c, page, i)
@@ -236,44 +226,6 @@ func (l BranchPlain) InsertSep(c *Config, page []byte, s Sep, tc TailCompare) bo
 	le.PutUint16(page[6:], uint16(bs+plainDirEntry*(n+1)))
 	putCellTop(page, top)
 	return true
-}
-
-// DeleteSep removes the separator equal to key, returning a marked
-// cell's key extent; false when absent.
-func (l BranchPlain) DeleteSep(c *Config, page []byte, key []byte, tc TailCompare) ([]ExtentRef, bool) {
-	if pageType(page) != l.Type() {
-		return nil, false
-	}
-	bs := branchStart(c)
-	n := pageCount(page)
-	i, exact := l.findIdx(c, page, key, tc)
-	if !exact {
-		return nil, false
-	}
-	off, kl, ovf := plainRecord(c, page, i)
-	var freed []ExtentRef
-	if ovf {
-		freed = append(freed, freedFromKeyExt(c, getKeyExt(page[off+kl:])))
-	}
-	sz := plainCellSizeAt(c, page, i)
-	top := cellTop(page)
-	// Compact the cell region: cells below the hole slide up.
-	copy(page[top+sz:off+sz], page[top:off])
-	copy(page[bs+plainDirEntry*i:bs+plainDirEntry*(n-1)], page[bs+plainDirEntry*(i+1):bs+plainDirEntry*n])
-	for j := 0; j < n-1; j++ {
-		o := int(le.Uint16(page[bs+plainDirEntry*j:]))
-		if o < off {
-			le.PutUint16(page[bs+plainDirEntry*j:], uint16(o+sz))
-		}
-	}
-	le.PutUint16(page[2:], uint16(n-1))
-	le.PutUint16(page[6:], uint16(bs+plainDirEntry*(n-1)))
-	if n-1 == 0 {
-		putCellTop(page, 0) // empty-page convention; top+sz == contentEnd
-	} else {
-		putCellTop(page, top+sz)
-	}
-	return freed, true
 }
 
 // SepCount is the separator count (children = SepCount + 1).

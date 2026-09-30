@@ -29,7 +29,7 @@ import (
 // Buffers along the ACTIVE drain path are empty by construction (a
 // node's buffer is reset before its delivery begins, and delivery never
 // appends upward), which is what makes separator splices legal
-// mid-drain: InsertSep/DeleteSep on a buffered page require an empty
+// mid-drain: InsertSep on a buffered page requires an empty
 // buffer. The rebuild fallback guards this invariant explicitly — a
 // rebuild of a message-carrying page would silently discard writes.
 //

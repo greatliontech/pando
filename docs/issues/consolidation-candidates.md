@@ -33,15 +33,26 @@ independent. (What has landed or been retired is git's history.)
   clause is hand-repeated at every branch-layout entry point
   (`branch_plain.go`, `branch_segregated.go`, `branch_buffered.go`);
   one shared predicate would collapse them. Relatedly,
-  `BranchSegregated.InsertSep`/`DeleteSep` remain the only
-  hand-written guard-plus-delegate pairs over the shared splice
-  bodies, and `spliceGuarded` uses its receiver only for
-  `Type`/`BufferCount`.
-- **`DeleteSep`'s `[]ExtentRef` return is vestigial surface**: zero
-  production callers repo-wide (consistent with the no-merge
-  contract), nil-by-construction in the segregated and buffered
-  layouts; the `interfaces.go` "caller routes them to Retire"
-  sentence describes a contract nothing exercises.
+  `BranchSegregated.InsertSep` and `BranchBuffered.InsertSep` are
+  hand-written guard-plus-delegates over the shared splice body.
+- **One subset rebuild behind every separator removal**: the tree
+  removes separators in three places by one motion — rebuild the
+  branch from a surviving separator list with a chosen ptr0,
+  recompute bounds, retire what the rebuild unreferences —
+  `removeEmpty`'s two arms (`write.go`: the leftmost child promoted
+  to ptr0, and the general index, which retires the dropped
+  separator's own key extent) and the range delete's surviving-subset
+  rebuild (`rangedel.go`: many separators dropped at once, the
+  promoted first survivor's key extent retired, staged before the
+  copy). One helper over (separators, ptr0) sized for both retire
+  shapes would serve all three.
+- **Two tree-tier guard pairs protecting `Build`-based rebuilds are
+  twins**: `removeEmpty`'s sidecar and buffer-count guards
+  (`write.go`) are self-described twins of `pushSep`'s rebuild
+  fallback guards; each is load-bearing — a rebuild of a
+  message-carrying buffered page would drop writes, and no node-tier
+  guard covers `Build` — so the collapse is one guard both rebuilds
+  call, never a deletion.
 - **Two tiers of read-only refusal**: `internal/tree`'s own write
   guards (second sentinel) are unreachable through the public
   surface behind the root gate — defense-in-depth or collapse. The
