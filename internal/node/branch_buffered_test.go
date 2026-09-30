@@ -454,7 +454,7 @@ func FuzzBufferOps(f *testing.F) {
 						drained = append(drained, Msg{Op: m.Op, Key: bytes.Clone(m.Key), Val: bytes.Clone(m.Val)})
 					}
 					if linked {
-						l.DrainSpilled(cfg, page, side, collect)
+						l.DrainSpilled(cfg, page, side, &sc, collect)
 						checkDrain(drained, mergeModel())
 						sideRun = sideRun[:0]
 					} else {
@@ -631,7 +631,7 @@ func TestChainBlindAPIsRefuseChains(t *testing.T) {
 		t.Fatal("append refused")
 	}
 	sank := 0
-	l.DrainSpilled(cfg, page, head, func(Msg) { sank++ })
+	l.DrainSpilled(cfg, page, head, &Scratch{}, func(Msg) { sank++ })
 	if sank != 0 {
 		t.Fatalf("DrainSpilled sank %d messages through a chained head", sank)
 	}
@@ -640,7 +640,7 @@ func TestChainBlindAPIsRefuseChains(t *testing.T) {
 	if !SetSidecarNext(head, 0) {
 		t.Fatal("link clear refused")
 	}
-	l.DrainSpilled(cfg, page, head, func(Msg) { sank++ })
+	l.DrainSpilled(cfg, page, head, &Scratch{}, func(Msg) { sank++ })
 	if sank != 1 {
 		t.Fatalf("depth-1 DrainSpilled sank %d messages, want 1", sank)
 	}
@@ -1287,7 +1287,7 @@ func TestSpillScratchReuseAndMergeOrder(t *testing.T) {
 	// exhausts first (k-aaa lowest), so the side-only tail runs; the
 	// exact multiset proves no stale scratch content leaked in.
 	var got []string
-	l.DrainSpilled(cfg, page, side, func(m Msg) {
+	l.DrainSpilled(cfg, page, side, sc, func(m Msg) {
 		got = append(got, string(m.Key)+"="+string(m.Val))
 	})
 	want := []string{"k-aaa=a1", "k-ccc=c1", "k-eee=e1"}
@@ -1312,7 +1312,7 @@ func TestSpillScratchReuseAndMergeOrder(t *testing.T) {
 		t.Fatal("append refused")
 	}
 	got = got[:0]
-	l.DrainSpilled(cfg, page, side, func(m Msg) {
+	l.DrainSpilled(cfg, page, side, sc, func(m Msg) {
 		got = append(got, string(m.Key)+"="+string(m.Val))
 	})
 	want = []string{"k-ppp=p1", "k-qqq=q1", "k-xxx=x1"}
@@ -1357,7 +1357,7 @@ func TestSpillScratchReuseAndMergeOrder(t *testing.T) {
 		t.Fatal("spill refused")
 	}
 	got = got[:0]
-	l.DrainSpilled(cfg, page, side, func(m Msg) {
+	l.DrainSpilled(cfg, page, side, sc, func(m Msg) {
 		got = append(got, string(m.Key)+"="+string(m.Val))
 	})
 	want = []string{"k-aaa=a3", "k-bbb=b2", "k-bbb=b3", "k-ccc=c2", "k-yyy=y2", "k-zzz=z2"}
@@ -1382,7 +1382,7 @@ func TestDrainSpilledGuardAndDisarm(t *testing.T) {
 	segSnap := append([]byte(nil), seg...)
 	clean := newEmptySidecar(cfg)
 	sank := 0
-	l.DrainSpilled(cfg, seg, clean, func(Msg) { sank++ })
+	l.DrainSpilled(cfg, seg, clean, &Scratch{}, func(Msg) { sank++ })
 	if sank != 0 {
 		t.Fatalf("DrainSpilled sank %d messages from a segregated page", sank)
 	}
@@ -1407,7 +1407,7 @@ func TestDrainSpilledGuardAndDisarm(t *testing.T) {
 	raw := make([]byte, fcfg.PageSize)
 	fpSnap := append([]byte(nil), fp...)
 	rawSank := 0
-	l.DrainSpilled(fcfg, fp, raw, func(Msg) { rawSank++ })
+	l.DrainSpilled(fcfg, fp, raw, &Scratch{}, func(Msg) { rawSank++ })
 	if rawSank != 0 || !bytes.Equal(fp, fpSnap) {
 		t.Fatal("DrainSpilled proceeded with a non-sidecar side page")
 	}
@@ -1415,7 +1415,7 @@ func TestDrainSpilledGuardAndDisarm(t *testing.T) {
 	// block carved out), the page matches a freshly built-and-linked
 	// image.
 	drainSank := 0
-	l.DrainSpilled(fcfg, fp, fside, func(Msg) { drainSank++ })
+	l.DrainSpilled(fcfg, fp, fside, &Scratch{}, func(Msg) { drainSank++ })
 	if drainSank != 1 {
 		t.Fatalf("fence drain sank %d messages, want 1", drainSank)
 	}
@@ -1547,7 +1547,7 @@ func TestSpillDrainForeignRunAndNarrowWindow(t *testing.T) {
 		t.Fatal("refused spill mutated the segregated page")
 	}
 	segSank := 0
-	l.DrainSpilled(cfg, seg, clean, func(Msg) { segSank++ })
+	l.DrainSpilled(cfg, seg, clean, &Scratch{}, func(Msg) { segSank++ })
 	if segSank != 0 || !bytes.Equal(seg, segSnap) {
 		t.Fatalf("DrainSpilled touched a segregated page (sank %d)", segSank)
 	}
@@ -1558,7 +1558,7 @@ func TestSpillDrainForeignRunAndNarrowWindow(t *testing.T) {
 		t.Fatal("append refused")
 	}
 	upSank := 0
-	l.DrainSpilled(cfg, up, clean, func(Msg) { upSank++ })
+	l.DrainSpilled(cfg, up, clean, &Scratch{}, func(Msg) { upSank++ })
 	if upSank != 0 {
 		t.Fatal("DrainSpilled drained an unlinked page")
 	}
@@ -1585,7 +1585,7 @@ func TestSpillDrainForeignRunAndNarrowWindow(t *testing.T) {
 	}
 	nSnap := append([]byte(nil), np...)
 	nlo, _, _ := bufWindow(cfg, np)
-	l.DrainSpilled(cfg, np, nside, func(Msg) {})
+	l.DrainSpilled(cfg, np, nside, &Scratch{}, func(Msg) {})
 	if !bytes.Equal(np[:nlo], nSnap[:nlo]) {
 		t.Fatal("drain on a narrow no-fence window wrote below the window (suffix-heap stomp)")
 	}
@@ -1850,10 +1850,83 @@ func TestFenceDisarmsOnEveryReset(t *testing.T) {
 		}
 		arm(t, cfg, page)
 		drained := 0
-		l.DrainSpilled(cfg, page, side, func(Msg) { drained++ })
+		l.DrainSpilled(cfg, page, side, &Scratch{}, func(Msg) { drained++ })
 		if drained != 2 {
 			t.Fatalf("drained %d messages, want 2", drained)
 		}
 		assertDisarmed(t, cfg, page, "after DrainSpilled")
 	})
+}
+
+// TestDrainSpilledNeverReadsPastARun pins the drain's exact sequence
+// over pages whose free gaps — the bytes between a run's used
+// content and its slot table — hold garbage: a drain that decoded
+// one slot past a run's table would read them (a zeroed page decodes
+// that phantom slot as a valid offset and hides the read, which is
+// why 0xAA). Each run is made to exhaust first in turn.
+func TestDrainSpilledNeverReadsPastARun(t *testing.T) {
+	cfg := sidecarConfig(false)
+	l := BranchBuffered{}
+	dirtyGaps := func(t *testing.T, page, side []byte) {
+		t.Helper()
+		lo, hi, ok := bufWindow(cfg, page)
+		if !ok {
+			t.Fatal("no buffer window")
+		}
+		for _, r := range []struct {
+			b      []byte
+			lo, hi int
+		}{{page, lo, hi}, {side, sidecarRunLo, cfg.contentEnd()}} {
+			used := int(le.Uint16(r.b[r.hi-2:]))
+			cnt := runCount(r.b, r.hi)
+			for i := r.lo + used; i < r.hi-4-2*cnt; i++ {
+				r.b[i] = 0xAA
+			}
+		}
+	}
+	for _, tc := range []struct {
+		name       string
+		side, page []string
+		want       []string
+	}{
+		{"sidecar exhausts first", []string{"k-aaa"}, []string{"k-mmm", "k-zzz"}, []string{"k-aaa", "k-mmm", "k-zzz"}},
+		{"page exhausts first", []string{"k-mmm", "k-zzz"}, []string{"k-aaa"}, []string{"k-aaa", "k-mmm", "k-zzz"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			page := newBufferedPage(t, cfg)
+			side := newEmptySidecar(cfg)
+			if !l.SetSidecar(cfg, page, side, 3) {
+				t.Fatal("link refused")
+			}
+			sc := &Scratch{}
+			// The sidecar's run arrives through a spill: its keys are
+			// appended in-page, the spill on the page's first key moves
+			// them to the sidecar and lands that key in the emptied
+			// window, and the page's remaining keys append after it.
+			for _, k := range tc.side {
+				if !l.AppendMessage(cfg, page, Msg{Op: 1, Key: []byte(k), Val: []byte("v")}) {
+					t.Fatal("append refused")
+				}
+			}
+			if !l.SpillMessage(cfg, page, side, sc, Msg{Op: 1, Key: []byte(tc.page[0]), Val: []byte("v")}) {
+				t.Fatal("spill refused")
+			}
+			for _, k := range tc.page[1:] {
+				if !l.AppendMessage(cfg, page, Msg{Op: 1, Key: []byte(k), Val: []byte("v")}) {
+					t.Fatal("append refused")
+				}
+			}
+			dirtyGaps(t, page, side)
+			var got []string
+			l.DrainSpilled(cfg, page, side, &Scratch{}, func(m Msg) { got = append(got, string(m.Key)) })
+			if len(got) != len(tc.want) {
+				t.Fatalf("drain yielded %v, want %v", got, tc.want)
+			}
+			for i := range tc.want {
+				if got[i] != tc.want[i] {
+					t.Fatalf("drain yielded %v, want %v", got, tc.want)
+				}
+			}
+		})
+	}
 }

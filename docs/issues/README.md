@@ -86,8 +86,8 @@ of its chunks; the active plan is docs/plans/consumer-asks.md.)
 - **[consolidation-candidates](consolidation-candidates.md)** — the
   collapse opportunities the consolidation pass's reviews surfaced
   and did not land, plus the pass's relayed spec-tier candidates;
-  each independent. *Lands: user decision; three spec-tier bullets
-  slotted at 5 of docs/plans/consumer-asks.md.*
+  each independent. *Lands: 10 for the code collapses; the three
+  spec-tier bullets at 5 (docs/plans/consumer-asks.md).*
 - **[branch-split-feasibility-unpinned](branch-split-feasibility-unpinned.md)**
   — the branch split's lower pivot bound (the right side builds)
   and its empty-interval refusal are belts no fixture reaches

@@ -356,7 +356,7 @@ func BenchmarkSidecarSpillDrain(b *testing.B) {
 	for b.Loop() {
 		m := msgs[j%len(msgs)]
 		if !l.AppendMessage(cfg, page, m) && !l.SpillMessage(cfg, page, side, sc, m) {
-			l.DrainSpilled(cfg, page, side, func(m Msg) { Sink += uint64(len(m.Key)) })
+			l.DrainSpilled(cfg, page, side, sc, func(m Msg) { Sink += uint64(len(m.Key)) })
 			if !l.AppendMessage(cfg, page, m) {
 				b.Fatal("append after drain refused")
 			}

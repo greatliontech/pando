@@ -164,7 +164,9 @@ otherwise independent; 10 runs ahead of 5.
       reach walk's own run length, the entry-built tree); the tree
       writer (one weighted-median pivot, the run searches and the
       branch split's feasibility bisection on the standard search,
-      the two-run merges, kindOfType's unknown-type policy, the
+      the two-run merges and the chain drain's ordered merge on one
+      primitive, the spill's tail append (measured first),
+      kindOfType's unknown-type policy, the
       behind-cursor refusal's single encoding); the branch layouts
       (the foreign-page guard predicate, DeleteSep's vestigial
       return, one bufGeom, the plain branch as a prefixless

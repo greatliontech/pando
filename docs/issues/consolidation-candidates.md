@@ -1,25 +1,32 @@
 # Consolidation candidates surfaced by the collapse pass
 
-Lands: user decision — except the three spec-tier bullets marked
-`Lands: 5`, slotted into docs/plans/consumer-asks.md (the Stats and
-read-only contracts frozen together).
+Lands: 10 for the code collapses (docs/plans/consumer-asks.md — each
+lands as its own change set, a candidate retired by measurement
+staying documented as deliberate duplication); the three spec-tier
+bullets marked `Lands: 5` land with the Stats and read-only
+contracts frozen together.
 
 The structural-collapse opportunities the consolidation pass's
-reviews surfaced and did not land — each self-contained, independent,
-and awaiting the user's scheduling call. (What the pass landed or
-retired is git's history.)
+reviews surfaced and did not land — each self-contained and
+independent. (What has landed or been retired is git's history.)
 
 ## Code collapses
 
-- **One two-run merge in the buffered branch**: `SpillMessage`'s
-  merge of the in-page run into the sidecar and `DrainSpilled`'s
-  merge of the two runs into the drain are the same older-first
-  merge on equal keys, differing only in where each message goes
-  (`runAppend` into the sidecar, the drain's sink); one
-  `mergeRuns(older, newer, emit)` would be both. Relatedly, the spill
-  feeds an already-sorted merged stream through `runAppend`, paying
-  a binary search per message where a tail append would do — a
-  measured candidate, not a finding.
+- **The spill's tail append** (PERF, measured before it lands): the
+  spill feeds an already-sorted merged stream through `runAppend`,
+  paying a binary search per message where a tail append would do.
+- **The chain drain's k-way merge and the node tier's two-run
+  merge are one ordered merge**: `mergedRunView`
+  (`internal/tree/buffered.go`) merges a sidecar chain's runs and the
+  in-page run oldest-first on equal keys — the same rule `mergeMsgs`
+  (`internal/node/branch_buffered.go`) applies to two runs as
+  slices, encoded the opposite way (strict less-than over runs
+  indexed oldest-first against at-most with the older run on the
+  left); one exported ordered-merge primitive in `node` over
+  collected slices would serve both arities. Relatedly (PERF,
+  measured before it lands), the chain drain re-decodes every live
+  run's head on every output step where the two-run path decodes
+  each message once.
 - **Region walks**: `reloWalk.winOverlap`'s window-membership
   bisection (`internal/tree/maint.go`) and `poolExcise`'s range cut
   (`internal/pager/rpl.go`) are structurally similar interval walks —
@@ -85,11 +92,13 @@ retired is git's history.)
   twins (each `DecodeAll`'s comment carries the measured reason the
   direct extraction stays out) without an extracted per-separator
   call.
-- **Two open-coded buffer-window 0xAA fills** in the buffered-branch
-  tests fill a BUILT page's buffer window region — a different
-  operation from `dirtyPage`'s whole-fresh-page fill, which is why
-  they were not folded onto it; a `dirtyWindow` helper would name
-  the distinction.
+- **Three open-coded 0xAA fills of a BUILT page's buffer region** in
+  the buffered-branch tests — two fill the whole window, the drain
+  test's `dirtyGaps` fills each run's free gap between its used bytes
+  and its slot table — a different operation from `dirtyPage`'s
+  whole-fresh-page fill, which is why they were not folded onto it;
+  a `dirtyWindow` helper (with the gap fill as its narrower form)
+  would name the distinction.
 - **`forceSlab` is a mutable package global** with defer-restore at
   three test sites — safe only because no caller is parallel.
 

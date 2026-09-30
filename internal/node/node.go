@@ -335,21 +335,22 @@ func cmpOvf(resident []byte, ref KeyExtentRef, probe []byte, tc TailCompare) int
 // one writer at a time; operations sharing a Scratch must not run
 // concurrently.
 type Scratch struct {
-	key   []byte  // full key of the entry under the cursor
-	prev  []byte  // its predecessor's full key
-	del   []byte  // saved copy of a key about to be overwritten
-	succ  []byte  // saved copy of a successor key
-	val   []byte  // saved copy of a value
-	uns   []byte  // unshared-bytes assembly
-	nb    []byte  // replacement-block assembly
-	tmp   []byte  // single-entry encode buffer
-	blob  []byte  // rebuild: flattened key/value bytes
-	spans []span  // rebuild: blob offsets per entry
-	ents  []Entry // rebuild: entry views over blob
-	seps  []Sep   // branch rebuild: separator views over blob
-	page  []byte  // rebuild: staging page
-	arena []byte  // spill merge: flattened message bytes
-	msgs  []Msg   // spill merge: message views over arena
+	key    []byte  // full key of the entry under the cursor
+	prev   []byte  // its predecessor's full key
+	del    []byte  // saved copy of a key about to be overwritten
+	succ   []byte  // saved copy of a successor key
+	val    []byte  // saved copy of a value
+	uns    []byte  // unshared-bytes assembly
+	nb     []byte  // replacement-block assembly
+	tmp    []byte  // single-entry encode buffer
+	blob   []byte  // rebuild: flattened key/value bytes
+	spans  []span  // rebuild: blob offsets per entry
+	ents   []Entry // rebuild: entry views over blob
+	seps   []Sep   // branch rebuild: separator views over blob
+	page   []byte  // rebuild: staging page
+	arena  []byte  // spill merge: flattened message bytes
+	msgs   []Msg   // spill/drain merge: the collected runs (arena views on a spill, page views on a drain)
+	merged []Msg   // spill/drain merge: the merged order
 }
 
 type span struct {

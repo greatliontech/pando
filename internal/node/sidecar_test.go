@@ -109,7 +109,7 @@ func TestSidecarSpillOracle(t *testing.T) {
 			l.DrainBuffer(cfg, page, func(Msg) { t.Fatal("DrainBuffer ran with a sidecar linked") })
 			// Merged drain: exact multiset, key order, arrival-stable.
 			var drained []Msg
-			l.DrainSpilled(cfg, page, side, func(m Msg) {
+			l.DrainSpilled(cfg, page, side, &Scratch{}, func(m Msg) {
 				drained = append(drained, Msg{Op: m.Op, Key: bytes.Clone(m.Key), Val: bytes.Clone(m.Val)})
 			})
 			if len(drained) != len(model) {
