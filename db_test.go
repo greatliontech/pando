@@ -2951,30 +2951,37 @@ func TestUnservedGeometryRefusals(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	// The units reachable with only the registry and the served tree
+	// on record, counted by the reachability walk, not the scrub: the
+	// oracle for "continued" below.
+	want := reachableFrameUnits(t, db)
 	// Exponent 5 at unit 4096 leaves the 64 KiB domain — corrupt for
-	// THIS database. Planted directly: CreateTree refuses it.
+	// THIS database. Planted directly: CreateTree refuses it. The name
+	// sorts BEFORE the served tree so the scrub's continuation past
+	// the refused record is what verifies the served tree.
 	rec := tree.RegRecord{GroupTarget: 16, LeafType: node.PageLeafInterleaved,
 		BranchType: node.PageBranchPlain, NodeSizeExp: 5}
 	if err := db.Update(func(tx *Tx) error {
-		return tx.reg.Put([]byte("geo"), tree.EncodeRegRecord(rec))
+		return tx.reg.Put([]byte("0geo"), tree.EncodeRegRecord(rec))
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.View(func(tx *Tx) error { _, e := tx.Tree("geo"); return e }); !errors.Is(err, tree.ErrCorrupt) {
+	if err := db.View(func(tx *Tx) error { _, e := tx.Tree("0geo"); return e }); !errors.Is(err, tree.ErrCorrupt) {
 		t.Fatalf("resolve of a beyond-domain record = %v, want ErrCorrupt", err)
 	}
 	rep, err := db.Scrub()
 	if err != nil {
 		t.Fatalf("scrub aborted on an unservable tree: %v", err)
 	}
-	found := false
-	for _, f := range rep.Faults {
-		if f.Err != nil && errors.Is(f.Err, tree.ErrCorrupt) {
-			found = true
-		}
+	if len(rep.Faults) != 1 || !errors.Is(rep.Faults[0].Err, tree.ErrCorrupt) {
+		t.Fatalf("scrub faults %v: want exactly one, the unservable tree's corruption class", rep.Faults)
 	}
-	if !found || rep.Units == 0 {
-		t.Fatalf("scrub did not record the unservable tree as a fault and continue: faults=%d units=%d", len(rep.Faults), rep.Units)
+	// The planted record adds no frame of its own (the registry leaf
+	// is rewritten, not grown): a scrub that continued past it
+	// verifies exactly the reachable units; one that stopped at it,
+	// or skipped the served tree, verifies the registry alone.
+	if rep.Units != want {
+		t.Fatalf("scrub verified %d units after the unservable record, want the %d reachable: the pass did not continue over the served tree", rep.Units, want)
 	}
 	if _, err := db.SweepLeaked(); err == nil {
 		t.Fatal("the reachability-acting sweep proceeded past an unservable tree")

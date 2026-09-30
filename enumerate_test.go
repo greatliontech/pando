@@ -712,9 +712,15 @@ func TestUndecodableRecordIsOneFaultNotAHalt(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		if err := tr.Put([]byte("k"), []byte("v")); err != nil {
-			return err
-		}
+		return tr.Put([]byte("k"), []byte("v"))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// The units reachable with only the registry and the served tree
+	// on record, counted by the reachability walk, not the scrub: the
+	// oracle for "continues over the other trees".
+	want := reachableFrameUnits(t, db)
+	if err := db.Update(func(tx *Tx) error {
 		bad := plantedRecord()
 		bad.Policy = tree.PolicyFence // a policy on a plain branch: undecodable
 		return tx.reg.Put([]byte("bad"), tree.EncodeRegRecord(bad))
@@ -758,7 +764,11 @@ func TestUndecodableRecordIsOneFaultNotAHalt(t *testing.T) {
 	if named != 1 || len(rep.Faults) != 1 {
 		t.Fatalf("scrub faults %v: want exactly one, naming the undecodable record", rep.Faults)
 	}
-	if rep.Units == 0 {
-		t.Fatal("the scrub did not continue over the served tree")
+	// The planted record adds no frame of its own (the registry leaf
+	// is rewritten, not grown): a scrub that continued past it
+	// verifies exactly the reachable units; one that stopped at it,
+	// or skipped the served tree, verifies the registry alone.
+	if rep.Units != want {
+		t.Fatalf("scrub verified %d units after the undecodable record, want the %d reachable: the pass did not continue over the served tree", rep.Units, want)
 	}
 }

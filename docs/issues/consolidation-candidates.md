@@ -11,12 +11,6 @@ retired is git's history.)
 
 ## Code collapses
 
-- **A one-pass record walk**: `eachTree` (`maint.go`) collects every
-  registry entry — cloning each borrowed value — and only then decodes,
-  serves and calls f; decoding, serving and calling f inside
-  `walkRegistry`'s callback would drop the clone and the entry slice,
-  provided f never repositions or mutates the registry cursor it runs
-  under (neither the leak sweep's marking nor the scrub does).
 - **The phase-walk shape outside the collapsed family**:
   `branch_buffered.go`'s `runAppend`/`runSearch` (`sort.Search` for
   "first > key, step back") and `internal/tree/write.go`'s two
