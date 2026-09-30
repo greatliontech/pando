@@ -248,28 +248,6 @@ const (
 	kindCount
 )
 
-// kindOfType classifies a page's wire type byte for the shadow site,
-// the one counting site that handles every node kind. The map is
-// total over today's page types ON PURPOSE: a NEW wire type MUST be
-// added here when it lands. The branch enumeration is documentation —
-// the default IS the unknown-type policy (unlisted types count as
-// Branch), and the by-type census tests are the alarm: they fail the
-// moment a fixture builds a type this switch does not name.
-func kindOfType(t byte) unitKind {
-	switch t {
-	case node.PageLeafInterleaved, node.PageLeafSegregated:
-		return kindLeaf
-	case node.PageBufferSidecar:
-		return kindSidecar
-	case node.PageOverflowHead:
-		return kindOverflow
-	case node.PageBranchPlain, node.PageBranchSegBase, node.PageBranchSegBuffer:
-		return kindBranch
-	default:
-		return kindBranch
-	}
-}
-
 // countUnits records n units of one kind produced for this tree. The
 // counting sites are exactly the PageWriter allocation calls — the
 // read path never pays for attribution.
@@ -407,13 +385,24 @@ func (t *Tree) nodePage(id node.UnitID) (b []byte, isLeaf bool, err error) {
 	if err != nil {
 		return nil, false, err
 	}
+	if isLeaf, err = t.nodeKind(id, b); err != nil {
+		return nil, false, err
+	}
+	return b, isLeaf, nil
+}
+
+// nodeKind types page b at id as this tree's leaf or its branch —
+// the one classification behind every typed read (nodePage) and every
+// shadow (writableNode). Any other byte, a type the file knows
+// included, is not a node of this tree and refuses as corrupt.
+func (t *Tree) nodeKind(id node.UnitID, b []byte) (isLeaf bool, err error) {
 	switch node.TypeOf(b) {
 	case t.leaf.Type():
-		return b, true, nil
+		return true, nil
 	case t.branch.Type():
-		return b, false, nil
+		return false, nil
 	}
-	return nil, false, fmt.Errorf("%w: page %d type %#x is neither the tree's leaf %#x nor branch %#x",
+	return false, fmt.Errorf("%w: page %d type %#x is neither the tree's leaf %#x nor branch %#x",
 		ErrCorrupt, id, node.TypeOf(b), t.leaf.Type(), t.branch.Type())
 }
 

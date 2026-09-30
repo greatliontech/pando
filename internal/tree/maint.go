@@ -332,7 +332,7 @@ func (rw *reloWalk) node(id node.UnitID, depth int) (node.UnitID, bool, error) {
 			rw.recordPause()
 			return errMaintSpace
 		}
-		wid, wb, err := t.writableNode(nid)
+		wid, wb, _, err := t.writableNode(nid)
 		if err != nil {
 			return err
 		}

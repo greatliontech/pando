@@ -175,11 +175,11 @@ func (t *Tree) rangeDelete(rd *rangeWalk, id node.UnitID, lo, hi []byte, depth i
 		}
 		return 0, true, nil
 	}
-	nid, b, err := t.writableNode(id)
+	nid, b, isLeaf, err := t.writableNode(id)
 	if err != nil {
 		return 0, false, err
 	}
-	if node.TypeOf(b) == t.leaf.Type() {
+	if isLeaf {
 		return t.rangeDeleteLeaf(nid, b, lo, hi)
 	}
 	return t.rangeDeleteBranch(rd, nid, b, lo, hi, depth)

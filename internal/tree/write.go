@@ -18,28 +18,36 @@ type level struct {
 	buf []byte
 }
 
-// writableNode returns a writable buffer for id, shadowing when the
-// page is committed or savepoint-frozen. The source is digest-verified
-// before it is copied — a shadow must not launder corruption into a
-// fresh page — and retired when a shadow happens: the new state no
-// longer references it.
-func (t *Tree) writableNode(id node.UnitID) (node.UnitID, []byte, error) {
+// writableNode returns a writable buffer for id, typed as this tree's
+// leaf or branch, shadowing when the page is committed or
+// savepoint-frozen. The page is typed before it is copied — a page
+// that is not a node of this tree refuses as corrupt with no shadow
+// allocated, so no caller handles a page it never typed — and the
+// source is digest-verified before the copy (a shadow must not
+// launder corruption into a fresh page) and retired when a shadow
+// happens: the new state no longer references it. The shadow charges
+// its whole run under the kind it was typed as; sidecar and extent
+// pages are shadowed and counted at their own sites.
+func (t *Tree) writableNode(id node.UnitID) (nid node.UnitID, buf []byte, isLeaf bool, err error) {
 	if b := t.w.Writable(id, t.runUnits); b != nil {
-		return id, b, nil
+		isLeaf, err = t.nodeKind(id, b)
+		return id, b, isLeaf, err
 	}
-	if _, err := t.page(id); err != nil {
-		return 0, nil, err
-	}
-	nid, buf, err := t.w.Shadow(id, t.runUnits)
+	_, isLeaf, err = t.nodePage(id)
 	if err != nil {
-		return 0, nil, fmt.Errorf("%w: %v", ErrCorrupt, err)
+		return 0, nil, false, err
 	}
-	// The one counting site that handles every node kind: classify
-	// from the shadowed copy's own type byte. A shadowed node charges
-	// its whole run.
-	t.countUnits(t.runUnits, kindOfType(node.TypeOf(buf)))
+	nid, buf, err = t.w.Shadow(id, t.runUnits)
+	if err != nil {
+		return 0, nil, false, fmt.Errorf("%w: %v", ErrCorrupt, err)
+	}
+	kind := kindBranch
+	if isLeaf {
+		kind = kindLeaf
+	}
+	t.countUnits(t.runUnits, kind)
 	t.retireNode(id)
-	return nid, buf, nil
+	return nid, buf, isLeaf, nil
 }
 
 // descendWrite walks root-to-leaf making every node on the path
@@ -49,7 +57,7 @@ func (t *Tree) writableNode(id node.UnitID) (node.UnitID, []byte, error) {
 // append-detection half of the right-edge split policy).
 func (t *Tree) descendWrite(key []byte) (path []level, leafBuf []byte, leafID node.UnitID, rightmost bool, err error) {
 	t.path = t.path[:0]
-	id, buf, err := t.writableNode(t.root)
+	id, buf, isLeaf, err := t.writableNode(t.root)
 	if err != nil {
 		return nil, nil, 0, false, err
 	}
@@ -62,20 +70,15 @@ func (t *Tree) descendWrite(key []byte) (path []level, leafBuf []byte, leafID no
 		if depth > maxDepth {
 			return nil, nil, 0, false, fmt.Errorf("%w: descent exceeded depth %d", ErrCorrupt, maxDepth)
 		}
-		switch node.TypeOf(buf) {
-		case t.leaf.Type():
+		if isLeaf {
 			return t.path, buf, id, rightmost, nil
-		case t.branch.Type():
-		default:
-			return nil, nil, 0, false, fmt.Errorf("%w: page %d type %#x is neither the tree's leaf %#x nor branch %#x",
-				ErrCorrupt, id, node.TypeOf(buf), t.leaf.Type(), t.branch.Type())
 		}
 		idx, child := t.branch.DescendIdx(&t.cfg, buf, key, t.tc)
 		if err := t.checkTC(); err != nil {
 			return nil, nil, 0, false, err
 		}
 		rightmost = rightmost && idx == node.Count(buf)-1
-		cid, cbuf, err := t.writableNode(child)
+		cid, cbuf, cleaf, err := t.writableNode(child)
 		if err != nil {
 			return nil, nil, 0, false, err
 		}
@@ -83,7 +86,7 @@ func (t *Tree) descendWrite(key []byte) (path []level, leafBuf []byte, leafID no
 			t.branch.SetChild(&t.cfg, buf, idx, cid)
 		}
 		t.path = append(t.path, level{id: id, idx: idx, buf: buf})
-		id, buf = cid, cbuf
+		id, buf, isLeaf = cid, cbuf, cleaf
 	}
 }
 

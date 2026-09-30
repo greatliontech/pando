@@ -63,10 +63,6 @@ independent. (What has landed or been retired is git's history.)
   reused pages never enter `sinceReused` — correct today (shard
   `Writable` rides its own eligibility), but two divergent
   eligibility rules for one concept.
-- **`kindOfType`'s default arm duplicates the branch arms** and no
-  fixture builds an unlisted type — a `default → kindLeaf` mutation
-  would survive; pin the unknown-type policy or keep the
-  documentation-shaped enumeration.
 - **Two tiers of read-only refusal**: `internal/tree`'s own write
   guards (second sentinel) are unreachable through the public
   surface behind the root gate — defense-in-depth or collapse. The

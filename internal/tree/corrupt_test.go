@@ -555,3 +555,56 @@ func TestOverflowBackwardTieFailureSurfaces(t *testing.T) {
 		t.Fatal("Last over corrupt overflow restarts: no error")
 	}
 }
+
+// TestShadowRefusesForeignType pins the shadow site's typing: a page
+// whose type byte is not this tree's leaf or branch — a byte the
+// file does not know, a sidecar's, the other leaf layout's — is
+// refused as corrupt BEFORE a shadow is allocated, never attributed
+// to a kind and never handed to a caller as a branch (the range
+// delete's descent, the buffered root and drain each shadow first
+// and act on the type the shadow reports).
+func TestShadowRefusesForeignType(t *testing.T) {
+	lc := layoutCases()[0]
+	cfg := node.Config{PageSize: 4096, GroupTarget: 16}
+	for _, tc := range []struct {
+		name string
+		typ  byte
+	}{
+		{"unknown byte", 0x7f},
+		{"sidecar", node.PageBufferSidecar},
+		{"other leaf layout", node.PageLeafSegregated},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, tr := buildSmallTree(t, cfg, lc, 2000)
+			m.commitAll()
+			m.arenaAt(tr.Root())[0] = tc.typ
+			next := m.next
+			err := tr.DeleteRange([]byte("key-000100"), []byte("key-000200"))
+			if !errors.Is(err, ErrCorrupt) {
+				t.Fatalf("bounded delete through a root typed %#x = %v, want ErrCorrupt", tc.typ, err)
+			}
+			if m.next != next {
+				t.Fatalf("the refused shadow allocated: next unit %d, was %d", m.next, next)
+			}
+		})
+	}
+	// The writable arm: a unit handed out earlier in the batch is
+	// writable whatever it holds — a fresh sidecar, an overflow run,
+	// another tree's page — and a committed pointer stomped to name it
+	// (checksums off) reaches it without a shadow. The arm must type it
+	// like a shadow: refuse, never route on a bare type comparison
+	// (which walks a sidecar as a branch and panics).
+	t.Run("batch-writable child of foreign type", func(t *testing.T) {
+		m, tr := buildSmallTree(t, cfg, lc, 2000)
+		m.commitAll()
+		fresh, fb := m.AllocRun(1)
+		fb[0] = node.PageBufferSidecar
+		root := m.arenaAt(tr.Root())
+		for i := -1; i < node.Count(root); i++ {
+			tr.branch.SetChild(&tr.cfg, root, i, fresh)
+		}
+		if err := tr.Put([]byte("key-000150"), []byte("x")); !errors.Is(err, ErrCorrupt) {
+			t.Fatalf("put through a batch-writable foreign-typed child = %v, want ErrCorrupt", err)
+		}
+	})
+}

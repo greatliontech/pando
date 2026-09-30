@@ -162,13 +162,13 @@ func (t *Tree) delBuffered(key []byte) (bool, error) {
 
 // enqueueRoot shadows the root and enqueues m at its buffer.
 func (t *Tree) enqueueRoot(m node.Msg) error {
-	id, buf, err := t.writableNode(t.root)
+	id, buf, isLeaf, err := t.writableNode(t.root)
 	if err != nil {
 		return err
 	}
 	t.root = id
 	t.dirty = true
-	if node.TypeOf(buf) == t.leaf.Type() {
+	if isLeaf {
 		// The tree collapsed to a lone leaf (drain-applied deletes can
 		// remove every branch); apply directly.
 		return t.applyMsgPlain(m)
@@ -571,7 +571,7 @@ func (t *Tree) deliver(path []level, id node.UnitID, buf []byte, msgs, keepers [
 		if err := t.checkTC(); err != nil {
 			return deep, err
 		}
-		cid, cbuf, err := t.writableNode(child)
+		cid, cbuf, cleaf, err := t.writableNode(child)
 		if err != nil {
 			return deep, err
 		}
@@ -579,17 +579,12 @@ func (t *Tree) deliver(path []level, id node.UnitID, buf []byte, msgs, keepers [
 			t.branch.SetChild(&t.cfg, buf, idx, cid)
 		}
 		childPath := append(path, level{id: id, idx: idx, buf: buf})
-		switch node.TypeOf(cbuf) {
-		case t.leaf.Type():
+		if cleaf {
 			if err := t.applyMsgAtLeaf(childPath, cid, cbuf, m); err != nil {
 				return deep, err
 			}
-		case t.branch.Type():
-			if err := t.enqueue(childPath, cid, cbuf, m); err != nil {
-				return deep, err
-			}
-		default:
-			return deep, fmt.Errorf("%w: page %d type %#x under a buffered drain", ErrCorrupt, cid, node.TypeOf(cbuf))
+		} else if err := t.enqueue(childPath, cid, cbuf, m); err != nil {
+			return deep, err
 		}
 		// pushSep and removeEmpty bump the structural-change counter: an
 		// in-place splice keeps this page's routing valid, but a branch
@@ -785,7 +780,7 @@ func (t *Tree) applyOversized(path []level, id node.UnitID, buf []byte, m node.M
 		if err := t.checkTC(); err != nil {
 			return err
 		}
-		cid, cbuf, err := t.writableNode(child)
+		cid, cbuf, cleaf, err := t.writableNode(child)
 		if err != nil {
 			return err
 		}
@@ -793,7 +788,7 @@ func (t *Tree) applyOversized(path []level, id node.UnitID, buf []byte, m node.M
 			t.branch.SetChild(&t.cfg, buf, idx, cid)
 		}
 		path = append(path, level{id: id, idx: idx, buf: buf})
-		if node.TypeOf(cbuf) == t.leaf.Type() {
+		if cleaf {
 			return t.applyMsgAtLeaf(path, cid, cbuf, m)
 		}
 		if _, has := t.bb.Sidecar(&t.cfg, cbuf); has || t.bb.BufferCount(&t.cfg, cbuf) > 0 {

@@ -75,9 +75,10 @@ func TestUnitAttributionExact(t *testing.T) {
 	// the identity instead of inflating the tally. Loader-built pages
 	// are typed leaf/branch but counted Bulk, so the census applies
 	// only to non-loader subtests. The type switch deliberately
-	// DUPLICATES kindOfType rather than calling it: folding them
-	// would make a classifier mutation self-consistent and invisible
-	// (the same trap memPager.AllocExtent documents).
+	// DUPLICATES the tree's own typing (nodeKind at the shadow site,
+	// the sidecar and extent counting sites) rather than calling it:
+	// folding them would make a classifier mutation self-consistent
+	// and invisible (the same trap memPager.AllocExtent documents).
 	census := func(t *testing.T, m *memPager, ctr *UnitCounters, phase string) {
 		t.Helper()
 		var leaf, branch, sidecar, heads, other uint64
