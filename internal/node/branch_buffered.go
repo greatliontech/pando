@@ -161,18 +161,50 @@ func runRank(b []byte, lo, hi, cnt int, key []byte) int {
 func runAppend(b []byte, lo, hi int, m Msg) bool {
 	cnt := runCount(b, hi)
 	used := int(le.Uint16(b[hi-2:]))
-	sz := msgSize(m)
-	if lo+used+sz > hi-4-2*(cnt+1) {
+	if !runFits(lo, hi, cnt, used, m) {
 		return false
 	}
 	rank := runRank(b, lo, hi, cnt, m.Key)
-	putMsg(b[lo+used:], m)
 	tblLo := hi - 4 - 2*(cnt+1)
 	copy(b[tblLo:hi-4-2*(rank+1)], b[tblLo+2:hi-4-2*(rank+1)+2])
+	runWrite(b, lo, hi, cnt, used, rank, m)
+	return true
+}
+
+// runAppendTail appends m as the run's newest and greatest-or-equal
+// key — the write for a stream already in run order (the spill's
+// merged stream), which needs no rank search and no table shift. The
+// run's order is still enforced at the write: a key below the current
+// last is a caller fault and panics, so an unsorted run is never
+// written. False on no fit, as runAppend.
+func runAppendTail(b []byte, lo, hi int, m Msg) bool {
+	cnt := runCount(b, hi)
+	used := int(le.Uint16(b[hi-2:]))
+	if !runFits(lo, hi, cnt, used, m) {
+		return false
+	}
+	if cnt > 0 && bytes.Compare(runAt(b, lo, hi, cnt-1).Key, m.Key) > 0 {
+		panic("node: tail append below the run's last key")
+	}
+	runWrite(b, lo, hi, cnt, used, cnt, m)
+	return true
+}
+
+// runFits reports whether m fits a run of cnt messages and used bytes
+// over [lo, hi): its bytes after the used ones, its table entry, and
+// the four trailer bytes, without the two regions meeting.
+func runFits(lo, hi, cnt, used int, m Msg) bool {
+	return lo+used+msgSize(m) <= hi-4-2*(cnt+1)
+}
+
+// runWrite lands m in a run of cnt messages and used bytes: the bytes
+// after the used ones, the table entry at slot rank (the caller has
+// opened that slot), and the trailers. Shared by both appends.
+func runWrite(b []byte, lo, hi, cnt, used, rank int, m Msg) {
+	putMsg(b[lo+used:], m)
 	le.PutUint16(b[hi-4-2*(rank+1):], uint16(used))
 	le.PutUint16(b[hi-4:], uint16(cnt+1))
-	le.PutUint16(b[hi-2:], uint16(used+sz))
-	return true
+	le.PutUint16(b[hi-2:], uint16(used+msgSize(m)))
 }
 
 // runSearch returns the newest message for key: the last equal entry.
@@ -545,7 +577,7 @@ func (l BranchBuffered) SpillMessage(c *Config, page []byte, side []byte, sc *Sc
 	}
 	sc.merged = MergeMsgs(sc.merged[:0], sc.msgs[sFirst:sFirst+sN], sc.msgs[iFirst:iFirst+iN])
 	for _, next := range sc.merged {
-		if !runAppend(side, sideLo, sideHi, next) {
+		if !runAppendTail(side, sideLo, sideHi, next) {
 			panic("node: spill merge overflow despite capacity check")
 		}
 	}

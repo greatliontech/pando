@@ -2,6 +2,7 @@ package node
 
 import (
 	"bytes"
+	"fmt"
 	"sort"
 	"testing"
 )
@@ -382,5 +383,94 @@ func TestSidecarLinkGuardsRefuseForeign(t *testing.T) {
 	side := newEmptySidecar(cfg)
 	if !SetSidecarNext(side, 0x7172737475767778) || SidecarNext(side) != 0x7172737475767778 {
 		t.Fatal("control: the link on a typed sidecar did not round-trip")
+	}
+}
+
+// TestRunAppendTailKeepsRunOrder: the tail append writes a stream in
+// run order without a rank search — and still enforces the order at
+// the write: a key below the run's last panics as a caller fault, an
+// equal key lands after its equals (arrival order), the run's bytes
+// equal the searched append's for the anchor stream and for seeded
+// random sorted streams with duplicates, and both appends refuse at
+// the same capacity edge — a message sized to the last free byte
+// lands, one byte more is refused with the run untouched.
+func TestRunAppendTailKeepsRunOrder(t *testing.T) {
+	cfg := sidecarConfig(false)
+	lo, hi := sidecarRunLo, cfg.contentEnd()
+	tail, searched := newEmptySidecar(cfg), newEmptySidecar(cfg)
+	stream := []Msg{
+		{Op: 1, Key: []byte("a"), Val: []byte("1")},
+		{Op: 1, Key: []byte("b"), Val: []byte("2")},
+		{Op: 2, Key: []byte("b"), Val: []byte("3")}, // equal key: after its equal
+		{Op: 1, Key: []byte("c"), Val: []byte("4")},
+	}
+	for _, m := range stream {
+		if !runAppendTail(tail, lo, hi, m) || !runAppend(searched, lo, hi, m) {
+			t.Fatalf("append of %q refused", m.Key)
+		}
+	}
+	if !bytes.Equal(tail, searched) {
+		t.Fatal("the tail append built a different run than the searched append")
+	}
+	if m, ok := runSearch(tail, lo, hi, []byte("b")); !ok || string(m.Val) != "3" {
+		t.Fatalf("newest for b = (%q, %v), want (3, true)", m.Val, ok)
+	}
+	mustPanic(t, "tail append below the run's last key", func() {
+		runAppendTail(tail, lo, hi, Msg{Op: 1, Key: []byte("bb"), Val: []byte("5")})
+	})
+	if runCount(tail, hi) != 4 {
+		t.Fatalf("count %d after the refused append, want 4", runCount(tail, hi))
+	}
+	// Seeded random sorted streams with duplicates: byte-equal runs.
+	for seed := uint64(1); seed <= 8; seed++ {
+		r := rnd(seed)
+		tail, searched := newEmptySidecar(cfg), newEmptySidecar(cfg)
+		key := 0
+		for i := 0; i < 200; i++ {
+			if r.IntN(3) != 0 {
+				key += 1 + r.IntN(3)
+			}
+			m := Msg{Op: byte(1 + r.IntN(2)), Key: []byte(fmt.Sprintf("k%05d", key)), Val: bytes.Repeat([]byte{byte(i)}, r.IntN(24))}
+			ta, sa := runAppendTail(tail, lo, hi, m), runAppend(searched, lo, hi, m)
+			if ta != sa {
+				t.Fatalf("seed %d, message %d: tail append %v, searched append %v", seed, i, ta, sa)
+			}
+		}
+		if !bytes.Equal(tail, searched) {
+			t.Fatalf("seed %d: the runs differ", seed)
+		}
+	}
+	// The capacity edge: fill with fixed messages until refusal, then
+	// a message sized to the last free byte lands and one byte more
+	// does not, on both appends alike, the run untouched by a refusal.
+	tail, searched = newEmptySidecar(cfg), newEmptySidecar(cfg)
+	fill := Msg{Op: 1, Key: []byte("k"), Val: bytes.Repeat([]byte{0x5a}, 40)}
+	for runAppendTail(tail, lo, hi, fill) {
+		if !runAppend(searched, lo, hi, fill) {
+			t.Fatal("the searched append refused where the tail append landed")
+		}
+	}
+	if runAppend(searched, lo, hi, fill) {
+		t.Fatal("the searched append landed where the tail append refused")
+	}
+	cnt, used := runCount(tail, hi), int(le.Uint16(tail[hi-2:]))
+	room := (hi - 4 - 2*(cnt+1)) - (lo + used)
+	if room < msgSize(Msg{Key: []byte("k")}) {
+		t.Fatalf("test premise broken: %d bytes of room cannot hold a message", room)
+	}
+	exact := Msg{Op: 1, Key: []byte("k"), Val: make([]byte, room-msgSize(Msg{Key: []byte("k")}))}
+	over := Msg{Op: 1, Key: []byte("k"), Val: append(bytes.Clone(exact.Val), 0)}
+	snap := bytes.Clone(tail)
+	if runAppendTail(tail, lo, hi, over) || runAppend(searched, lo, hi, over) {
+		t.Fatal("a message one byte past the room landed")
+	}
+	if !bytes.Equal(tail, snap) {
+		t.Fatal("the refused append touched the run")
+	}
+	if !runAppendTail(tail, lo, hi, exact) || !runAppend(searched, lo, hi, exact) {
+		t.Fatal("the message sized to the last free byte was refused")
+	}
+	if !bytes.Equal(tail, searched) {
+		t.Fatal("the runs differ at the capacity edge")
 	}
 }

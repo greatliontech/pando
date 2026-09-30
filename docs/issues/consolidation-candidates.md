@@ -12,9 +12,16 @@ independent. (What has landed or been retired is git's history.)
 
 ## Code collapses
 
-- **The spill's tail append** (PERF, measured before it lands): the
-  spill feeds an already-sorted merged stream through `runAppend`,
-  paying a binary search per message where a tail append would do.
+- **Three collections of buffered runs into a scratch**: the spill's
+  `collect` closure and `DrainSpilled`'s gathering
+  (`internal/node/branch_buffered.go`) and the tree tier's
+  `mergedRunView` (`internal/tree/buffered.go`) each walk a sidecar
+  run (the tree's: every chain run, oldest first) and the in-page
+  run into the scratch's message slice ahead of a merge — the
+  spill's copies key and value bytes into the arena (it rewrites the
+  sidecar it reads from) where the drain's and the tree's borrow the
+  pages; one collection with the copy as an option would serve all
+  three.
 - **Region walks**: `reloWalk.winOverlap`'s window-membership
   bisection (`internal/tree/maint.go`) and `poolExcise`'s range cut
   (`internal/pager/rpl.go`) are structurally similar interval walks —
