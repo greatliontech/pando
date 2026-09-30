@@ -225,27 +225,15 @@ func (tx *Tx) reset(db *DB, r tree.PageReader, w tree.PageWriter, regRoot node.U
 	db.resetRegistry(&tx.reg, regRoot, r, w)
 }
 
-// registryConfig is the ONE derivation of the registry tree's node
-// configuration from this database's pager: every registry tree —
-// a transaction's, the maintenance passes' — is built on it.
-func (db *DB) registryConfig() node.Config {
-	return tree.RegistryConfig(db.p.UnitSize(), db.p.Checksums())
-}
-
-// registryFrameUnits is the registry tree's node frame length in
-// units — what a whole-run walk over the registry charges per node.
-func (db *DB) registryFrameUnits() int {
-	cfg := db.registryConfig()
-	return cfg.FrameUnits()
-}
-
 // resetRegistry points t at the registry tree rooted at root: a
 // writer through w when w is non-nil (charging the registry's own
 // unit counters), else a reader over r. The one site that composes
-// the registry's layouts, configuration and counters into a tree.
+// the registry's layouts, its node configuration from this
+// database's pager, and its counters into a tree — every registry
+// tree, a transaction's or the maintenance passes', is built here.
 func (db *DB) resetRegistry(t *tree.Tree, root node.UnitID, r tree.PageReader, w tree.PageWriter) {
 	regLeaf, regBranch := tree.RegistryLayouts()
-	cfg := db.registryConfig()
+	cfg := tree.RegistryConfig(db.p.UnitSize(), db.p.Checksums())
 	if w != nil {
 		t.ResetWriter(cfg, regLeaf, regBranch, root, w, &db.regUnits)
 		return

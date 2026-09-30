@@ -16,20 +16,20 @@ import (
 // rides (the divergence guards are stated in visit.go's preamble).
 
 // Reach visits every page reachable from the tree's root: node
-// frames through page — the id is the frame HEAD, and the frame
-// spans the tree's whole unit run, so a units-denominated consumer
-// expands each reported id by the tree's run length (the engine's
-// mark/scrub walks do exactly that when multi-unit geometry is
-// served) — extent runs (key and value) through run as (head,
-// unitCount). Sidecar frames report through page. The visit order is
+// frames through page as (head, units) — the frame spans the tree's
+// whole unit run, and the run length is the tree's own, reported
+// with the head so a units-denominated consumer never derives it
+// elsewhere — extent runs (key and value) through run as (head,
+// units). Sidecar frames report through page. The visit order is
 // deterministic (top-down, left-to-right).
-func (t *Tree) Reach(page func(node.UnitID), run func(head node.UnitID, pages int)) error {
+func (t *Tree) Reach(page func(head node.UnitID, units int), run func(head node.UnitID, units int)) error {
 	if t.root == 0 {
 		return nil
 	}
+	frame := func(id node.UnitID) { page(id, t.runUnits) }
 	return t.visit(t.root, 0, &visitFuncs{
-		node:    page,
-		sidecar: page,
+		node:    frame,
+		sidecar: frame,
 		keyExt: func(ke node.KeyExtentRef) {
 			run(ke.Page, node.ExtentRunUnits(t.unitSize, uint64(ke.Len)-uint64(t.inlineT)))
 		},

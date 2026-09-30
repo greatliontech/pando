@@ -132,34 +132,29 @@ func (db *DB) markAcquirable() (*markSet, error) {
 func (db *DB) markState(m file.Meta, mark *markSet) error {
 	var reg tree.Tree
 	db.resetRegistry(&reg, node.UnitID(m.Root), db.p, nil)
-	frames := func(runUnits int) func(node.UnitID) {
-		return func(id node.UnitID) { mark.run(id, runUnits) }
-	}
-	if err := reg.Reach(frames(db.registryFrameUnits()), mark.run); err != nil {
+	if err := reg.Reach(mark.run, mark.run); err != nil {
 		return err
 	}
 	// nil onUnserved: reachability marking must never skip a tree —
 	// a skipped tree's pages would read as unreachable and free.
-	return db.eachTree(&reg, db.p, nil, func(name string, tcfg node.Config, t *tree.Tree) error {
-		return t.Reach(frames(tcfg.FrameUnits()), mark.run)
+	return db.eachTree(&reg, db.p, nil, func(name string, t *tree.Tree) error {
+		return t.Reach(mark.run, mark.run)
 	})
 }
 
 // eachTree walks every registry entry of reg in one pass — decoding
-// the record, serving it and handing f a reader tree under the
-// registry cursor, with the tree's derived node configuration (the
-// ONE geometry derivation, geometryConfig, threaded through so
-// consumers never re-derive frame lengths from the record). f must
-// not mutate reg — a registry write invalidates the cursor the walk
-// runs under; the record is decoded from the cursor's borrowed
-// value, so no copy of the registry is taken. A record that cannot
-// become a servable tree (decode, geometry, or layout failure)
-// aborts the walk unless onUnserved is non-nil, in which case the
-// record is handed to it and the walk skips the tree and continues.
-// Callers whose pass acts on reachability MUST abort (a skipped
-// tree's pages look unreachable); observation-only passes record
-// and continue.
-func (db *DB) eachTree(reg *tree.Tree, r tree.PageReader, onUnserved func(name string, err error), f func(name string, cfg node.Config, t *tree.Tree) error) error {
+// the record, serving it (the ONE geometry derivation,
+// geometryConfig) and handing f a reader tree under the registry
+// cursor. f must not mutate reg — a registry write invalidates the
+// cursor the walk runs under; the record is decoded from the
+// cursor's borrowed value, so no copy of the registry is taken. A
+// record that cannot become a servable tree (decode, geometry, or
+// layout failure) aborts the walk unless onUnserved is non-nil, in
+// which case the record is handed to it and the walk skips the tree
+// and continues. Callers whose pass acts on reachability MUST abort
+// (a skipped tree's pages look unreachable); observation-only
+// passes record and continue.
+func (db *DB) eachTree(reg *tree.Tree, r tree.PageReader, onUnserved func(name string, err error), f func(name string, t *tree.Tree) error) error {
 	return walkRegistry(reg, nil, nil, func(name string, raw []byte) error {
 		rec, err := tree.DecodeRegRecord(raw)
 		if err == nil {
@@ -167,7 +162,7 @@ func (db *DB) eachTree(reg *tree.Tree, r tree.PageReader, onUnserved func(name s
 			if ent, err = db.serve(rec); err == nil {
 				var t tree.Tree
 				t.ResetReader(ent.cfg, ent.leaf.impl, ent.branch.impl, rec.Root, r)
-				return f(name, ent.cfg, &t)
+				return f(name, &t)
 			}
 		}
 		if onUnserved == nil {
@@ -257,19 +252,19 @@ func (db *DB) Scrub() (ScrubReport, error) {
 		if !ok {
 			return fmt.Errorf("pando: scrub requires a snapshot reader")
 		}
-		scrubTree := func(t *tree.Tree, runUnits int) {
+		scrubTree := func(t *tree.Tree) {
 			err := t.Reach(
-				func(id node.UnitID) {
+				func(id node.UnitID, units int) {
 					// A multi-unit node's verification charges its
 					// WHOLE unit run (REQ-maint-scrub).
-					rep.Units += runUnits
-					if err := snap.ScrubFrame(id, runUnits); err != nil {
+					rep.Units += units
+					if err := snap.ScrubFrame(id, units); err != nil {
 						rep.Faults = append(rep.Faults, ScrubFault{Page: id, Err: err})
 					}
 				},
-				func(head node.UnitID, pages int) {
+				func(head node.UnitID, units int) {
 					rep.Runs++
-					if err := snap.ScrubRun(head, pages); err != nil {
+					if err := snap.ScrubRun(head, units); err != nil {
 						rep.Faults = append(rep.Faults, ScrubFault{Page: head, Err: err})
 					}
 				},
@@ -278,13 +273,13 @@ func (db *DB) Scrub() (ScrubReport, error) {
 				rep.Faults = append(rep.Faults, ScrubFault{Err: err})
 			}
 		}
-		scrubTree(reg, db.registryFrameUnits())
+		scrubTree(reg)
 		// Scrub observes: an unservable record is one recorded fault
 		// and the pass continues over the remaining trees.
 		return db.eachTree(reg, tx.r, func(name string, err error) {
 			rep.Faults = append(rep.Faults, ScrubFault{Err: fmt.Errorf("tree %q: %w", name, err)})
-		}, func(name string, tcfg node.Config, t *tree.Tree) error {
-			scrubTree(t, tcfg.FrameUnits())
+		}, func(name string, t *tree.Tree) error {
+			scrubTree(t)
 			return nil
 		})
 	})

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 
@@ -68,6 +69,37 @@ func engineGeometryEndToEnd(t *testing.T, unit int, exps []uint8) {
 		return nil
 	}); err != nil {
 		t.Fatal(err)
+	}
+	// The buffered arm, where the table has one, must REACH a sidecar
+	// chain from the committed state, or the walks' sidecar expansion
+	// below is exercised by nothing (a chain that drained before the
+	// commit, or never formed, would let a head-only sidecar mark
+	// pass). Whether a chain is live at a commit depends on where the
+	// churn stops, so the arm churns a scattered keyspace in rounds
+	// until one is.
+	if slices.Contains(exps, 1) {
+		for round := 0; reachableSidecars(t, db) == 0; round++ {
+			if round == 32 {
+				t.Fatal("the buffered arm reached no live sidecar chain")
+			}
+			if err := db.Update(func(tx *Tx) error {
+				tr, err := tx.Tree(name(1))
+				if err != nil {
+					return err
+				}
+				for i := round * 1000; i < (round+1)*1000; i++ {
+					k := fmt.Sprintf("k/%08x", i*2654435761)
+					v := fmt.Sprintf("v/1/%d", i)
+					if err := tr.Put([]byte(k), []byte(v)); err != nil {
+						return err
+					}
+					oracle[name(1)][k] = v
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
 	}
 
 	check := func(db *DB) {
@@ -241,21 +273,43 @@ func TestCreateTreeGeometryValidation(t *testing.T) {
 	}
 }
 
+// reachableSidecars counts the sidecar frames reachable from the
+// committed state across every named tree — by the walk and the
+// frame's type byte, so a retired chain's stale pages never count.
+func reachableSidecars(t *testing.T, db *DB) int {
+	t.Helper()
+	n := 0
+	if err := db.View(func(tx *Tx) error {
+		return db.eachTree(&tx.reg, tx.r, nil, func(name string, tr *tree.Tree) error {
+			return tr.Reach(func(id node.UnitID, units int) {
+				if b := tx.r.Run(id, units); b != nil && node.TypeOf(b) == node.PageBufferSidecar {
+					n++
+				}
+			}, func(node.UnitID, int) {})
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
 // reachableFrameUnits sums, over the registry tree and every named
-// tree, the unit count of every reachable node and sidecar frame at
-// that tree's own run length — the scrub charge's independent oracle.
+// tree, the unit count of every reachable node and sidecar frame as
+// the walk reports it — the scrub charge's oracle for CHARGING the
+// reported length (a per-frame ++ undercounts it), not for the
+// length itself: the walk reports the tree's own run length, whose
+// correctness the tree package's conservation audit and the sweep
+// assertion above pin.
 func reachableFrameUnits(t *testing.T, db *DB) int {
 	t.Helper()
 	total := 0
 	if err := db.View(func(tx *Tx) error {
-		count := func(runUnits int) func(node.UnitID) {
-			return func(node.UnitID) { total += runUnits }
-		}
-		if err := tx.reg.Reach(count(db.registryFrameUnits()), func(node.UnitID, int) {}); err != nil {
+		count := func(_ node.UnitID, units int) { total += units }
+		if err := tx.reg.Reach(count, func(node.UnitID, int) {}); err != nil {
 			return err
 		}
-		return db.eachTree(&tx.reg, tx.r, nil, func(name string, tcfg node.Config, tr *tree.Tree) error {
-			return tr.Reach(count(tcfg.FrameUnits()), func(node.UnitID, int) {})
+		return db.eachTree(&tx.reg, tx.r, nil, func(name string, tr *tree.Tree) error {
+			return tr.Reach(count, func(node.UnitID, int) {})
 		})
 	}); err != nil {
 		t.Fatal(err)

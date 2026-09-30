@@ -19,8 +19,8 @@ func auditConservation(t *testing.T, tr *Tree, m *memPager) {
 	t.Helper()
 	reach := map[node.UnitID]bool{}
 	err := tr.Reach(
-		func(id node.UnitID) {
-			for i := 0; i < tr.runUnits; i++ {
+		func(id node.UnitID, units int) {
+			for i := 0; i < units; i++ {
 				reach[id+node.UnitID(i)] = true
 			}
 		},
@@ -418,9 +418,9 @@ func TestGeometryRelocationStraddlingSidecar(t *testing.T) {
 	tr = NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, tr.Root(), m, nil)
 	// Find one sidecar frame via the structural walk and the type byte.
 	var side node.UnitID
-	if err := tr.Reach(func(id node.UnitID) {
+	if err := tr.Reach(func(id node.UnitID, units int) {
 		if side == 0 {
-			if b := tr.r.Run(id, tr.runUnits); b != nil && node.TypeOf(b) == node.PageBufferSidecar {
+			if b := tr.r.Run(id, units); b != nil && node.TypeOf(b) == node.PageBufferSidecar {
 				side = id
 			}
 		}

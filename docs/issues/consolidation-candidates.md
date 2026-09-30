@@ -11,19 +11,6 @@ retired is git's history.)
 
 ## Code collapses
 
-- **The reach walk reports its own run length**: a node frame's unit
-  run has three sources that must agree — the tree's own `runUnits`,
-  the `node.Config` `eachTree` hands each callback for
-  `FrameUnits()` (its callbacks' only use of it), and
-  `registryFrameUnits` for the registry's walk — and every engine
-  consumer of `Reach` expands each frame head by the length the tree
-  already holds (the tree package's tests count heads or runs and
-  can ignore the reported length). `Reach` reporting
-  `(head, runUnits)` from the tree deletes `registryFrameUnits`, the
-  callback's config parameter and the `frames(runUnits)` closure
-  factories, and makes a run-length/geometry mismatch
-  (REQ-maint-sweep's data-loss class: a live run's tail units marked
-  unreachable) unrepresentable.
 - **A tree built from a catalog entry at one site**: `tx.tree`
   repeats the writer-if-`tx.w`-else-reader choice `resetRegistry`
   owns for the registry; the rollback rebuild composes a writer

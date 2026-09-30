@@ -586,7 +586,7 @@ func BenchmarkReach(b *testing.B) {
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
 				pages, runs := 0, 0
-				err := rd.Reach(func(node.UnitID) { pages++ }, func(node.UnitID, int) { runs++ })
+				err := rd.Reach(func(node.UnitID, int) { pages++ }, func(node.UnitID, int) { runs++ })
 				if err != nil || pages == 0 || runs == 0 {
 					b.Fatalf("reach: %v pages=%d runs=%d", err, pages, runs)
 				}

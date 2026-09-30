@@ -95,7 +95,7 @@ func TestReachMatchesAudit(t *testing.T) {
 			want := reachable(t, tr)
 			got := map[node.UnitID]int{}
 			if err := tr.Reach(
-				func(id node.UnitID) { got[id]++ },
+				func(id node.UnitID, _ int) { got[id]++ },
 				func(head node.UnitID, pages int) {
 					for i := 0; i < pages; i++ {
 						got[head+node.UnitID(i)]++
@@ -312,7 +312,7 @@ func TestVisitDepthGuard(t *testing.T) {
 		t.Fatal("fixture: root is a leaf — grow the tree")
 	}
 	tr.branch.SetChild(&tr.cfg, b, -1, root)
-	if err := tr.Reach(func(node.UnitID) {}, func(node.UnitID, int) {}); err == nil {
+	if err := tr.Reach(func(node.UnitID, int) {}, func(node.UnitID, int) {}); err == nil {
 		t.Fatal("Reach walked a cyclic tree without error")
 	} else if !errors.Is(err, ErrCorrupt) {
 		t.Fatalf("Reach cycle error = %v, want ErrCorrupt", err)
@@ -467,7 +467,7 @@ func TestRelocateCircuitSlices(t *testing.T) {
 			}
 			var runLo node.UnitID
 			runLen := 0
-			if err := trW.Reach(func(node.UnitID) {}, func(head node.UnitID, pages int) {
+			if err := trW.Reach(func(node.UnitID, int) {}, func(head node.UnitID, pages int) {
 				if pages > runLen {
 					runLo, runLen = head, pages
 				}
@@ -556,7 +556,7 @@ func TestRelocateEscalationAdmitsOneOversizedItem(t *testing.T) {
 				lo node.UnitID
 				n  int
 			}
-			if err := tr.Reach(func(node.UnitID) {}, func(head node.UnitID, pages int) {
+			if err := tr.Reach(func(node.UnitID, int) {}, func(head node.UnitID, pages int) {
 				if pages > 1 {
 					runs = append(runs, struct {
 						lo node.UnitID
@@ -626,7 +626,7 @@ func TestEscalationConsultsPooledCheckOnly(t *testing.T) {
 	}
 	var runLo node.UnitID
 	runLen := 0
-	if err := tr.Reach(func(node.UnitID) {}, func(head node.UnitID, pages int) {
+	if err := tr.Reach(func(node.UnitID, int) {}, func(head node.UnitID, pages int) {
 		if pages > runLen {
 			runLo, runLen = head, pages
 		}

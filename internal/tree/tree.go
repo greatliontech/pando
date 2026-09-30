@@ -174,9 +174,9 @@ func (t *Tree) ResetReader(cfg node.Config, leaf Leaf, branch Branch, root node.
 	t.bb, _ = branch.(BufferedBranch)
 	t.r, t.w = r, nil
 	t.inlineT = cfg.InlineThreshold()
-	t.unitSize, t.runUnits = cfg.PageSize, 1
+	t.unitSize, t.runUnits = cfg.PageSize, cfg.FrameUnits()
 	if cfg.UnitSize != 0 {
-		t.unitSize, t.runUnits = cfg.UnitSize, cfg.PageSize/cfg.UnitSize
+		t.unitSize = cfg.UnitSize
 	}
 	t.poisoned, t.tcErr, t.dirty = nil, nil, false
 	t.wcValid, t.hintBounds = false, false
