@@ -161,7 +161,7 @@ func (db *DB) eachTree(reg *tree.Tree, r tree.PageReader, onUnserved func(name s
 			var ent catEntry
 			if ent, err = db.serve(rec); err == nil {
 				var t tree.Tree
-				t.ResetReader(ent.cfg, ent.leaf.impl, ent.branch.impl, rec.Root, r)
+				ent.reader(&t, rec.Root, r)
 				return f(name, &t)
 			}
 		}

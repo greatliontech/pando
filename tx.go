@@ -137,6 +137,36 @@ type catEntry struct {
 	branch branchRow
 }
 
+// reader points t at the entry's tree rooted at root, read through r;
+// writer at the same tree written through w, its allocations charged
+// to units. The two sites that compose an entry's configuration and
+// layouts into a tree.
+func (ent *catEntry) reader(t *tree.Tree, root node.UnitID, r tree.PageReader) {
+	t.ResetReader(ent.cfg, ent.leaf.impl, ent.branch.impl, root, r)
+}
+
+func (ent *catEntry) writer(t *tree.Tree, root node.UnitID, w tree.PageWriter, units *tree.UnitCounters) {
+	t.ResetWriter(ent.cfg, ent.leaf.impl, ent.branch.impl, root, w, units)
+}
+
+// openHandle opens the transaction's handle on the entry's tree
+// rooted at root and registers it under name: a writer charging the
+// tree's own unit counters under an update, a reader over the view
+// otherwise. The one site a handle is built at — the create, the
+// resolve and the rollback rebuild all open through it.
+func (tx *Tx) openHandle(name string, ent catEntry, root node.UnitID) *Tree {
+	t := tx.allocTree()
+	if tx.w != nil {
+		ent.writer(t, root, tx.w, tx.db.treeUnitCounter(name))
+	} else {
+		ent.reader(t, root, tx.r)
+	}
+	h := tx.allocHandle()
+	*h = Tree{tx: tx, name: name, rec: ent.rec, leaf: ent.leaf, branch: ent.branch, t: t}
+	tx.open[name] = h
+	return h
+}
+
 // catalog caches resolved registry entries for one committed state,
 // keyed by the commit sequence — monotone and never reused, where a
 // registry-root page id recurs now that reclamation reuses ids.
@@ -539,16 +569,7 @@ func (tx *Tx) tree(name string) (*Tree, error) {
 	if err != nil {
 		return nil, err
 	}
-	t := tx.allocTree()
-	if tx.w != nil {
-		t.ResetWriter(ent.cfg, ent.leaf.impl, ent.branch.impl, ent.rec.Root, tx.w, tx.db.treeUnitCounter(name))
-	} else {
-		t.ResetReader(ent.cfg, ent.leaf.impl, ent.branch.impl, ent.rec.Root, tx.r)
-	}
-	h := tx.allocHandle()
-	*h = Tree{tx: tx, name: name, rec: ent.rec, leaf: ent.leaf, branch: ent.branch, t: t}
-	tx.open[name] = h
-	return h, nil
+	return tx.openHandle(name, ent, ent.rec.Root), nil
 }
 
 // CreateTree creates a named tree with cfg. The creation is part of the
@@ -617,12 +638,7 @@ func (tx *Tx) CreateTree(name string, cfg TreeConfig) (*Tree, error) {
 		// share a group.
 		tx.created = append(tx.created, name)
 	}
-	t := tx.allocTree()
-	t.ResetWriter(nc, lrow.impl, brow.impl, 0, tx.w, tx.db.treeUnitCounter(name))
-	h := tx.allocHandle()
-	*h = Tree{tx: tx, name: name, rec: rec, leaf: lrow, branch: brow, t: t}
-	tx.open[name] = h
-	return h, nil
+	return tx.openHandle(name, catEntry{rec: rec, cfg: nc, leaf: lrow, branch: brow}, 0), nil
 }
 
 // DropTree removes the named tree in this transaction: its registry
@@ -804,12 +820,7 @@ func (tx *Tx) restore(s txSnap) {
 			// exact lost-write fault this rebuild exists to prevent.
 			panic(fmt.Sprintf("pando: rollback cannot rebuild %q: %v", name, err))
 		}
-		t := tx.allocTree()
-		t.ResetWriter(ent.cfg, ent.leaf.impl, ent.branch.impl, s.roots[i], tx.w, tx.db.treeUnitCounter(name))
-		t.SetRoot(s.roots[i], s.dirty[i])
-		h := tx.allocHandle()
-		*h = Tree{tx: tx, name: name, rec: rec, leaf: ent.leaf, branch: ent.branch, t: t}
-		tx.open[name] = h
+		tx.openHandle(name, ent, s.roots[i]).t.SetRoot(s.roots[i], s.dirty[i])
 	}
 	for name := range tx.open {
 		if _, ok := kept[name]; !ok {

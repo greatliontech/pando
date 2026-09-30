@@ -11,14 +11,6 @@ retired is git's history.)
 
 ## Code collapses
 
-- **A tree built from a catalog entry at one site**: `tx.tree`
-  repeats the writer-if-`tx.w`-else-reader choice `resetRegistry`
-  owns for the registry; the rollback rebuild composes a writer
-  from an entry by hand (always a writer, with the per-tree counter
-  set), and `eachTree` a reader (never a counter); one per-entry
-  constructor carrying the attribution each site wants — the
-  per-tree counter set for the handle and the rollback, none for
-  the walk — would cover the three.
 - **The phase-walk shape outside the collapsed family**:
   `branch_buffered.go`'s `runAppend`/`runSearch` (`sort.Search` for
   "first > key, step back") and `internal/tree/write.go`'s two

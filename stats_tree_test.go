@@ -250,3 +250,46 @@ func TestStatsTreeUnits(t *testing.T) {
 		t.Fatalf("a read view moved the attribution counter: %d -> %d", beforeRead, got)
 	}
 }
+
+// TestStatsReadOnlyOpenAttributesNothing pins the attribution's
+// reader side: a tree opened only through a read-only view has no
+// entry in TreeUnits at all — the counter set exists for a tree once
+// a writer opens it, never for a read (an entry with zero units would
+// be an observable claim that the tree produced pages this open).
+func TestStatsReadOnlyOpenAttributesNothing(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "db")
+	db, err := Open(path, Options{UnitSize: 4096})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Update(func(tx *Tx) error {
+		tr, err := tx.CreateTree("t", TreeConfig{})
+		if err != nil {
+			return err
+		}
+		return tr.Put([]byte("k"), []byte("v"))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err = Open(path, Options{UnitSize: 4096})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.View(func(tx *Tx) error {
+		tr, err := tx.Tree("t")
+		if err != nil {
+			return err
+		}
+		_, _, err = tr.Get([]byte("k"))
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if units, ok := db.Stats().TreeUnits["t"]; ok {
+		t.Fatalf("a read-only open attributed %d units under %q: want no entry", units, "t")
+	}
+}
