@@ -134,8 +134,11 @@ type Tree struct {
 	// coverage witness for tests and a future stats-surface candidate.
 	splitEscalations uint64
 	// lcps is the leaf split's reused buffer of the merged set's
-	// adjacent common-prefix lengths (node.AdjacentLCPs).
-	lcps []int
+	// adjacent common-prefix lengths (node.AdjacentLCPs); weights is
+	// the split pivots' reused buffer of per-item weights
+	// (weightedMedian).
+	lcps    []int
+	weights []int
 
 	dirty bool // root changed by this transaction
 }

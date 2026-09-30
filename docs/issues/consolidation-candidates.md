@@ -17,13 +17,6 @@ retired is git's history.)
   `walkRegistry`'s callback would drop the clone and the entry slice,
   provided f never repositions or mutates the registry cursor it runs
   under (neither the leak sweep's marking nor the scrub does).
-- **One weighted-median pivot**: `balancedPivot` and
-  `balancedSepPivot` (`internal/tree/write.go`) are the same
-  halve-the-byte-weight loop with different per-item weights (+24 for
-  entries, +10 for separators) and different pivot conventions (the
-  entry pivot is the count of the left half, the separator pivot is
-  the promoted median's index); one helper over a weight function and
-  an index offset would serve both.
 - **The phase-walk shape outside the collapsed family**:
   `branch_buffered.go`'s `runAppend`/`runSearch` (`sort.Search` for
   "first > key, step back") and `internal/tree/write.go`'s two

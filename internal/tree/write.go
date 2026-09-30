@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"math"
+	"slices"
 
 	"github.com/greatliontech/pando/internal/node"
 )
@@ -417,20 +418,37 @@ func (t *Tree) leafPivot(cfg *node.Config, ents []node.Entry, lcps []int, kmax i
 	return 0, false
 }
 
-// balancedPivot picks the pivot that halves the full-byte weight,
-// clamped to [kmin, kmax].
-func (t *Tree) balancedPivot(ents []node.Entry, kmin, kmax int) int {
-	total := 0
-	for i := range ents {
-		total += len(ents[i].Key) + len(ents[i].Val) + 24
+// weightedMedian is the one halving walk behind both split pivots: the
+// first i in [0, len(ws)-2] at which the cumulative weight of items
+// [0, i] reaches half the total, or -1 when none does — fewer than two
+// items, or the last item outweighing all the others together. It takes
+// the weights as a slice so it stays under the inliner's budget: each
+// pivot fills the tree's scratch with its own per-item weight and the
+// walk inlines into it with no indirect call.
+func weightedMedian(ws []int) int {
+	total, acc := 0, 0
+	for _, w := range ws {
+		total += w
 	}
-	acc, k := 0, kmax
-	for i := 0; i < len(ents)-1; i++ {
-		acc += len(ents[i].Key) + len(ents[i].Val) + 24
-		if 2*acc >= total {
-			k = i + 1
-			break
+	for i := 0; i < len(ws)-1; i++ {
+		if acc += ws[i]; 2*acc >= total {
+			return i
 		}
+	}
+	return -1
+}
+
+// balancedPivot picks the pivot that halves the full-byte weight —
+// the count of the left half — clamped to [kmin, kmax].
+func (t *Tree) balancedPivot(ents []node.Entry, kmin, kmax int) int {
+	ws := slices.Grow(t.weights[:0], len(ents)) // one allocation per tree, like lcps
+	for i := range ents {
+		ws = append(ws, len(ents[i].Key)+len(ents[i].Val)+24)
+	}
+	t.weights = ws
+	k := kmax
+	if i := weightedMedian(ws); i >= 0 {
+		k = i + 1
 	}
 	return max(kmin, min(k, kmax))
 }
@@ -688,20 +706,17 @@ func (t *Tree) splitBranch(page []byte, s node.Sep) (node.Sep, error) {
 	return up, nil
 }
 
-// balancedSepPivot halves the separator key weight within the feasible
-// interval.
+// balancedSepPivot halves the separator key weight — the promoted
+// median's index — within the feasible interval [mmin, mmax].
 func (t *Tree) balancedSepPivot(seps []node.Sep, mmin, mmax int) int {
-	total := 0
+	ws := slices.Grow(t.weights[:0], len(seps))
 	for i := range seps {
-		total += len(seps[i].Key) + 10
+		ws = append(ws, len(seps[i].Key)+10)
 	}
-	acc, m := 0, mmax
-	for i := 0; i < len(seps)-1; i++ {
-		acc += len(seps[i].Key) + 10
-		if 2*acc >= total {
-			m = i
-			break
-		}
+	t.weights = ws
+	m := mmax
+	if i := weightedMedian(ws); i >= 0 {
+		m = i
 	}
 	return max(mmin, min(m, mmax))
 }

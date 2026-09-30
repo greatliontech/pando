@@ -258,3 +258,84 @@ func TestTreeDerivesThresholdFromItsLayouts(t *testing.T) {
 		t.Fatalf("64 KiB: plain-branch T=%d not above the segregated branch's %d", p, s)
 	}
 }
+
+// TestWeightedMedianPinsBothPivots: the one halving walk behind the
+// leaf and branch pivots — the first prefix whose weight reaches half
+// the total, none for fewer than two items or when the last item
+// outweighs the rest — and each
+// pivot's convention over it: the leaf pivot is the left half's count,
+// the separator pivot the promoted median's index, both clamped.
+func TestWeightedMedianPinsBothPivots(t *testing.T) {
+	for _, c := range []struct {
+		ws   []int
+		want int
+	}{
+		{[]int{1, 1, 1, 1}, 1},   // 2 of 4 at index 1
+		{[]int{1, 1, 1}, 1},      // 2 of 3 reaches half at index 1
+		{[]int{5, 1, 1, 1}, 0},   // the first item alone is half
+		{[]int{1, 1}, 0},         // two items: the first holds half
+		{[]int{1, 2}, -1},        // two items: the second outweighs the first
+		{[]int{1, 1, 1, 10}, -1}, // the last outweighs the rest
+		{[]int{7}, -1},           // one item: no prefix short of the whole
+		{nil, -1},
+	} {
+		if i := weightedMedian(c.ws); i != c.want {
+			t.Fatalf("weightedMedian(%v) = %d want %d", c.ws, i, c.want)
+		}
+	}
+	tr := &Tree{}
+	ents := []node.Entry{{Key: []byte("a"), Val: make([]byte, 100)}, {Key: []byte("b")}, {Key: []byte("c")}, {Key: []byte("d")}}
+	if k := tr.balancedPivot(ents, 1, 3); k != 1 {
+		t.Fatalf("leaf pivot over a heavy first entry: %d, want 1 (the left half's count)", k)
+	}
+	if k := tr.balancedPivot(ents, 2, 3); k != 2 {
+		t.Fatalf("leaf pivot clamped to kmin: %d, want 2", k)
+	}
+	even := []node.Entry{{Key: []byte("a")}, {Key: []byte("b")}, {Key: []byte("c")}, {Key: []byte("d")}}
+	if k := tr.balancedPivot(even, 1, 3); k != 2 {
+		t.Fatalf("leaf pivot over equal weights: %d, want 2 (two entries left, the median's index plus one)", k)
+	}
+	heavyLast := []node.Entry{{Key: []byte("a")}, {Key: []byte("b")}, {Key: []byte("c"), Val: make([]byte, 100)}}
+	if k := tr.balancedPivot(heavyLast, 1, 2); k != 2 {
+		t.Fatalf("leaf pivot with the last entry outweighing the rest: %d, want kmax 2", k)
+	}
+	seps := []node.Sep{{Key: []byte("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")}, {Key: []byte("b")}, {Key: []byte("c")}, {Key: []byte("d")}}
+	if m := tr.balancedSepPivot(seps, 0, 3); m != 0 {
+		t.Fatalf("separator pivot over a heavy first separator: %d, want 0 (the median's index)", m)
+	}
+	sepHeavyLast := []node.Sep{{Key: []byte("a")}, {Key: []byte("b")}, {Key: []byte("cccccccccccccccccccccccccccccccccccccccc")}}
+	if m := tr.balancedSepPivot(sepHeavyLast, 0, 2); m != 2 {
+		t.Fatalf("separator pivot with the last outweighing the rest: %d, want mmax 2", m)
+	}
+}
+
+// TestPivotScratchAllocatesOnce: a tree's first split sizes its weight
+// scratch once; the pivots allocate nothing after that, and the first
+// pivot on a fresh tree allocates at most once.
+func TestPivotScratchAllocatesOnce(t *testing.T) {
+	ents := make([]node.Entry, 200)
+	for i := range ents {
+		ents[i] = node.Entry{Key: []byte(fmt.Sprintf("k%03d", i)), Val: []byte("v")}
+	}
+	// AllocsPerRun warms up with one unmeasured call, so the fresh
+	// tree is made inside the measured function: its own allocation
+	// plus at most one for the scratch.
+	if n := testing.AllocsPerRun(5, func() { (&Tree{}).balancedPivot(ents, 1, 199) }); n > 2 {
+		t.Fatalf("a fresh tree's first pivot allocated %v times (the tree included), want at most 2", n)
+	}
+	tr := &Tree{}
+	tr.balancedPivot(ents, 1, 199)
+	if n := testing.AllocsPerRun(20, func() { tr.balancedPivot(ents, 1, 199) }); n != 0 {
+		t.Fatalf("a warm tree's pivot allocated %v times, want 0", n)
+	}
+	seps := make([]node.Sep, 200)
+	for i := range seps {
+		seps[i] = node.Sep{Key: []byte(fmt.Sprintf("s%03d", i)), Ptr: node.UnitID(i + 1)}
+	}
+	if n := testing.AllocsPerRun(5, func() { (&Tree{}).balancedSepPivot(seps, 0, 198) }); n > 2 {
+		t.Fatalf("a fresh tree's first separator pivot allocated %v times (the tree included), want at most 2", n)
+	}
+	if n := testing.AllocsPerRun(20, func() { tr.balancedSepPivot(seps, 0, 198) }); n != 0 {
+		t.Fatalf("a warm tree's separator pivot allocated %v times, want 0", n)
+	}
+}
