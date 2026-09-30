@@ -67,9 +67,6 @@ independent. (What has landed or been retired is git's history.)
   step sets and clears as a unit; one step-placement value would
   collapse them, and `SetMaintExclude`, exported production API
   whose every caller is a pager test, would become a test helper.
-- **One slot-forging idiom in the pager tests**: `magicBytes()`
-  hand-duplicates `internal/file`'s magic while `TestVersionGate`'s
-  digest-coherent arm forges via `file.EncodeMeta`.
 - **Plain branch as a `p == 0` segregated page**: the two branch
   decode bodies differ only by the prefix-assembly arm; the
   unification would collapse the deliberately duplicated decode

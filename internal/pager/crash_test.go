@@ -1057,11 +1057,8 @@ func TestVersionGate(t *testing.T) {
 	}
 	// Both slots claim version 2 with intact magic: refuse by name.
 	rv2 := v.reboot()
-	for _, off := range []int64{0, 4096} {
-		copy(rv2.durable[off:], magicBytes())
-		copy(rv2.volatile[off:], magicBytes())
-		rv2.durable[off+8] = 2
-		rv2.volatile[off+8] = 2
+	for _, off := range []int64{0, file.SlotBOffset} {
+		forgeVersion(t, rv2, off, 2)
 	}
 	_, err = Open("", Options{MaxSize: 1 << 24, VFS: rv2})
 	if err == nil || !bytes.Contains([]byte(err.Error()), []byte("format version 2")) {
@@ -1074,10 +1071,12 @@ func TestVersionGate(t *testing.T) {
 	for i := int64(0); i < 8; i++ {
 		rv3.corrupt(i) // slot A's magic
 	}
-	copy(rv3.durable[4096:], magicBytes())
-	copy(rv3.volatile[4096:], magicBytes())
-	rv3.durable[4096+8] = 2
-	rv3.volatile[4096+8] = 2
+	for _, view := range rv3.views() {
+		if file.ClassifyMeta(view.b[:file.SlotSize]) != 0 {
+			t.Fatalf("test premise broken: slot A still classifies as a slot in the %s view", view.name)
+		}
+	}
+	forgeVersion(t, rv3, file.SlotBOffset, 2)
 	_, err = Open("", Options{MaxSize: 1 << 24, VFS: rv3})
 	if err == nil || !bytes.Contains([]byte(err.Error()), []byte("format version 2")) {
 		t.Fatalf("torn-A + v2-B: got %v, want refusal naming version 2", err)
@@ -1113,7 +1112,34 @@ func TestVersionGate(t *testing.T) {
 	}
 }
 
-func magicBytes() []byte { return []byte{'p', 'a', 'n', 'd', 'o', 0, 'd', 'b'} }
+// forgeVersion rewrites the version field of the committed slot at
+// off, in the durable and the volatile views alike, so the slot keeps
+// its magic and classifies as version ver while its digest no longer
+// seals it — a slot the classifier admits and the verifier refuses.
+// The premise that it classifies so is checked here, not inferred
+// from the refusal it later provokes.
+func forgeVersion(t *testing.T, v *memVFS, off int64, ver byte) {
+	t.Helper()
+	for _, view := range v.views() {
+		view.b[off+8] = ver
+		if got := file.ClassifyMeta(view.b[off : off+file.SlotSize]); got != uint32(ver) {
+			t.Fatalf("forged slot at %d classifies as version %d in the %s view, want %d", off, got, view.name, ver)
+		}
+	}
+}
+
+// views names the memory VFS's two byte views for a check that must
+// hold in each — the durable bytes a crash keeps and the volatile
+// bytes the engine maps.
+func (v *memVFS) views() []struct {
+	name string
+	b    []byte
+} {
+	return []struct {
+		name string
+		b    []byte
+	}{{"durable", v.durable}, {"volatile", v.volatile}}
+}
 
 // releaseWorkload is the schedule-swept releasing sequence: seed a
 // generation, retire a fat contiguous tail, drain+arm+commit (the
