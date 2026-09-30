@@ -29,10 +29,6 @@ independent. (What has landed or been retired is git's history.)
   bisection (`internal/tree/maint.go`) and `poolExcise`'s range cut
   (`internal/pager/rpl.go`) are structurally similar interval walks —
   lower confidence.
-- **One `bufGeom(c, page)`**: `bufWindow`, `fenceOff`, and `sidOff`
-  each independently derive `contentEnd - prefix - 8*count` from the
-  page header — three parallel derivations of one buffer-region
-  geometry.
 - **Foreign-page guard predicate**: the `pageType(page) != l.Type()`
   clause is hand-repeated at every branch-layout entry point
   (`branch_plain.go`, `branch_segregated.go`, `branch_buffered.go`);

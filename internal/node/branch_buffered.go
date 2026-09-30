@@ -86,16 +86,22 @@ func getMsg(src []byte) (Msg, int) {
 	return Msg{Op: src[0], Key: src[5 : 5+kl], Val: src[5+kl : 5+kl+vl]}, 5 + kl + vl
 }
 
+// bufBase is the buffered page's trailer base: the pointer array's
+// low edge (segbPtrBase over the page's own count and prefix) — the
+// one derivation the fence block, the sidecar-id field and the buffer
+// window are all laid out downward from (fence highest, id below it,
+// the window's run meta below that).
+func bufBase(c *Config, page []byte) int {
+	return segbPtrBase(c.contentEnd(), pagePrefix(page), pageCount(page))
+}
+
 // bufWindow returns the buffer-usable window on the page: heap end
-// (DataEnd) up to the pointer array, minus the fence block and the
-// sidecar-id field when the page carries them (fence highest, id below
-// it, run meta below that). ok=false means the gap cannot hold even the
-// bookkeeping: the page has no buffer state.
+// (DataEnd) up to the trailer base, minus the fence block and the
+// sidecar-id field when the page carries them. ok=false means the gap
+// cannot hold even the bookkeeping: the page has no buffer state.
 func bufWindow(c *Config, page []byte) (lo, hi int, ok bool) {
-	n := pageCount(page)
-	p := pagePrefix(page)
 	lo = pageDataEnd(page)
-	hi = c.contentEnd() - p - 8*n
+	hi = bufBase(c, page)
 	if page[1]&flagBufferFence != 0 {
 		hi -= fenceBlock
 	}
@@ -108,9 +114,7 @@ func bufWindow(c *Config, page []byte) (lo, hi int, ok bool) {
 // fenceOff is the fence block's offset — directly below the pointer
 // array, above the sidecar-id field.
 func fenceOff(c *Config, page []byte) int {
-	n := pageCount(page)
-	p := pagePrefix(page)
-	return c.contentEnd() - p - 8*n - fenceBlock
+	return bufBase(c, page) - fenceBlock
 }
 
 // Sorted-run primitives over an arbitrary window [lo, hi) of b.
@@ -342,9 +346,7 @@ func (l BranchBuffered) DrainBuffer(c *Config, page []byte, sink func(Msg)) {
 // sidOff is the sidecar-id field's offset: top of the buffer region,
 // below the fence block when one is present.
 func sidOff(c *Config, page []byte) int {
-	n := pageCount(page)
-	p := pagePrefix(page)
-	off := c.contentEnd() - p - 8*n - 8
+	off := bufBase(c, page) - 8
 	if page[1]&flagBufferFence != 0 {
 		off -= fenceBlock
 	}

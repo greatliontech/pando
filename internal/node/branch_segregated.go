@@ -77,6 +77,16 @@ func segbFits(bs, ce, p, fit, heap, sl int) bool {
 	return bs+2*(fit+2)+heap+sl+8*(fit+1)+p <= ce && heap+sl <= segbHeapMax
 }
 
+// segbPtrBase is the pointer array's low edge on a segregated page
+// holding n separators under page prefix p: the array sits directly
+// below the prefix at the content end, one 8-byte right-child pointer
+// per separator (the leftmost child rides the header). The build, the
+// in-place splices and the buffered page's trailer derive the edge
+// here; the per-child indexing addresses the array from its high end.
+func segbPtrBase(ce, p, n int) int {
+	return ce - p - 8*n
+}
+
 func segbBuildInto(c *Config, page []byte, ps []Sep, p0 UnitID, typ byte) int {
 	clear(page[:c.PageSize])
 	if c.SuffixWidth > 0 {
@@ -115,7 +125,7 @@ func segbBuildInto(c *Config, page []byte, ps []Sep, p0 UnitID, typ byte) int {
 	}
 	dirEnd := bs + 2*(fit+1)
 	ho := 0
-	ptrBase := ce - p - 8*fit
+	ptrBase := segbPtrBase(ce, p, fit)
 	for i, s := range ps[:fit] {
 		raw := uint16(ho)
 		if s.KeyExt != nil {
@@ -312,7 +322,7 @@ func segbInsertSepBody(c *Config, page []byte, s Sep, tc TailCompare) bool {
 	t := s.Key[p:]
 	heapEnd := int(le.Uint16(page[bs+2*n:])) // relative
 	hb := segbHeapBase(c, n)
-	ptrBase := ce - p - 8*n
+	ptrBase := segbPtrBase(ce, p, n)
 	sl := len(t)
 	if !segbFits(bs, ce, p, n, heapEnd, sl) {
 		return false
@@ -373,7 +383,7 @@ func segbDeleteSepBody(c *Config, page []byte, key []byte, tc TailCompare) bool 
 	relOff := int(le.Uint16(page[bs+2*i:]))
 	relEnd := int(le.Uint16(page[bs+2*(i+1):]))
 	sl := relEnd - relOff
-	ptrBase := ce - p - 8*n
+	ptrBase := segbPtrBase(ce, p, n)
 	// Heap: close the hole (all writes at or above hb).
 	copy(page[hb+relOff:hb+heapEnd-sl], page[hb+relEnd:hb+heapEnd])
 	// Directory next, while the old sentinel slot is still intact: drop
