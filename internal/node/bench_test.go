@@ -332,3 +332,35 @@ func searchGeneric[L leaf](l L, cfg *Config, page, key []byte, kb *[]byte) ([]by
 func searchGenericDeep[L leaf](l L, cfg *Config, page, key []byte, kb *[]byte) ([]byte, *ExtentRef, bool) {
 	return l.Search(cfg, page, key, kb, nil)
 }
+
+// BenchmarkSidecarSpillDrain: the sidecar lifecycle — append until the
+// window is full, spill the run into the sidecar, and when the sidecar
+// cannot absorb a spill, drain both runs — the path the two-run merge
+// runs on, twice per cycle (the spill's merge into the sidecar, the
+// drain's to the sink).
+func BenchmarkSidecarSpillDrain(b *testing.B) {
+	msgs := msgStream(600)
+	seps := fixtureSeps(msgs, 100)
+	cfg := sidecarConfig(false)
+	l := BranchBuffered{}
+	page := make([]byte, cfg.PageSize)
+	if l.Build(cfg, page, seps, 1) != len(seps) {
+		b.Fatal("build failed")
+	}
+	side := newEmptySidecar(cfg)
+	if !l.SetSidecar(cfg, page, side, 3) {
+		b.Fatal("link refused")
+	}
+	sc := &Scratch{}
+	j := 0
+	for b.Loop() {
+		m := msgs[j%len(msgs)]
+		if !l.AppendMessage(cfg, page, m) && !l.SpillMessage(cfg, page, side, sc, m) {
+			l.DrainSpilled(cfg, page, side, func(m Msg) { Sink += uint64(len(m.Key)) })
+			if !l.AppendMessage(cfg, page, m) {
+				b.Fatal("append after drain refused")
+			}
+		}
+		j++
+	}
+}
