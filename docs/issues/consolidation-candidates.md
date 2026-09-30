@@ -46,14 +46,6 @@ independent. (What has landed or been retired is git's history.)
   contract), nil-by-construction in the segregated and buffered
   layouts; the `interfaces.go` "caller routes them to Retire"
   sentence describes a contract nothing exercises.
-- **The reclaim work counters' verdict-site discipline**: `place`'s
-  and `pullFree`'s counters are written from both the committer and
-  shard workers under `allocMu`; candidate: the verdict-site
-  single-counting shape `reusedUnits` landed.
-- **Shard allocations drop the reuse verdict**: shard-allocated
-  reused pages never enter `sinceReused` — correct today (shard
-  `Writable` rides its own eligibility), but two divergent
-  eligibility rules for one concept.
 - **Two tiers of read-only refusal**: `internal/tree`'s own write
   guards (second sentinel) are unreachable through the public
   surface behind the root gate — defense-in-depth or collapse. The

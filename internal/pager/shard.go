@@ -156,6 +156,11 @@ func (s *Shard) MarkRunVerified(head node.UnitID) {
 
 // Writable: allocated by THIS shard after its last savepoint. Frame
 // eligibility rides the head unit — a frame is allocated atomically.
+// One rule over the allocation index, fresh and reused alike: shard
+// ids interleave with other shards' and never form a range, so the
+// serial path's watermark cannot express them; the serial path keeps
+// its watermark because that is the floor for fresh units (the
+// pager's Writable records the measurement).
 func (s *Shard) Writable(id node.UnitID, n int) []byte {
 	i, ok := s.allocAt[id]
 	if !ok || i < s.saved {
@@ -269,7 +274,12 @@ func (s *Shard) RollbackTo(sp ShardSavepoint) {
 
 // Fold merges the shard into the pager's open batch. Leader-only,
 // after every worker of the batch has joined; ids are disjoint across
-// shards, so the merges cannot conflict.
+// shards, so the merges cannot conflict. Folded units then answer the
+// parent's Writable by the serial path's encodings: a fresh one (at
+// or above the watermark) is writable, a reused one is not recorded
+// among the parent's reused ids and shadows instead — conservative,
+// and never reached, since no writer touches a folded page after the
+// fold (the leader writes only its own registry pages).
 func (p *Pager) Fold(s *Shard) {
 	for id, b := range s.dirty {
 		p.dirty[id] = b

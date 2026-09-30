@@ -960,7 +960,18 @@ func (p *Pager) Run(first node.UnitID, n int) []byte {
 // shadowed instead, which is what makes savepoint rollback purely
 // structural (drop the allocations after the savepoint; nothing before
 // it changed). Fresh pages answer through the frozen watermark; reused
-// pages sit below it, so their eligibility rides sinceReused.
+// pages sit below it, so their eligibility rides sinceReused. Two
+// encodings of one rule, kept on purpose: the shard answers the same
+// question with one rule — each unit's allocation position against
+// the savepoint's (its ids interleave with other shards' and never
+// form a range) — and the serial path measured that rule as a cost
+// with no reachable difference: carrying the position in every dirty
+// record (a 32-byte value for a 24-byte one) priced the first-fit
+// allocation cycle at +4% to +5% with the tree's write family flat,
+// a second index map on top of it at +4.6% to +12.9% across the
+// pager's paths with seven to sixteen more allocations per op. The
+// watermark is the floor for fresh units — nothing per unit — and
+// this map the cost of reuse alone.
 func (p *Pager) Writable(id node.UnitID, n int) []byte {
 	b, ok := p.dirty[id]
 	if !ok || n*p.unitSize > cap(b) {
