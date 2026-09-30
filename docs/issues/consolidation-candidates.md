@@ -46,13 +46,6 @@ independent. (What has landed or been retired is git's history.)
   contract), nil-by-construction in the segregated and buffered
   layouts; the `interfaces.go` "caller routes them to Retire"
   sentence describes a contract nothing exercises.
-- **`maintWindow` lacks the frontier clamp** every other pool judge
-  runs (`clipHi`) — a belt gap foreclosed by doRelease's run split;
-  one call closes it. (Sibling probe gap, PERF-ONLY: over-normalizing
-  poolHas's cadence trigger to exact changes no verdict — the
-  lazy-serving invariant is deliberately pinned only in the
-  under-normalizing direction, so that mutant class is equivalent-
-  for-correctness.)
 - **The reclaim work counters' verdict-site discipline**: `place`'s
   and `pullFree`'s counters are written from both the committer and
   shard workers under `allocMu`; candidate: the verdict-site

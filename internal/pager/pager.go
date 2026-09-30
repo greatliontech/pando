@@ -1656,16 +1656,17 @@ func (p *Pager) maintWindow(n int) (run bool, total int) {
 		if r.n == 0 {
 			continue
 		}
-		// The shared servable-subrange walk, so the pre-flight agrees
-		// with the take: a run starting inside an interior bar still
-		// counts its unbarred remainder.
-		// Placement-honest capacity: at sub-block units only whole
-		// blocks serve (the enumerator already aligned s up), so the
-		// countable width floors to whole blocks — and a floored
-		// width answering the RAW demand is exact (w is a block
-		// multiple, so w >= n iff w >= the rounded demand); the
-		// judge agrees with allocUnits, the placer.
-		p.servableSubranges(r.first, r.first+node.UnitID(r.n), func(s, e node.UnitID) bool {
+		// The shared servable-subrange walk under the frontier clamp
+		// every judge and placer runs, so the pre-flight agrees with
+		// the take: a run starting inside an interior bar still counts
+		// its unbarred remainder, nothing at or above the frontier
+		// counts, and the capacity is placement-honest — at sub-block
+		// units only whole blocks serve (the enumerator already
+		// aligned s up), so the countable width floors to whole
+		// blocks, and a floored width answering the RAW demand is
+		// exact (w is a block multiple, so w >= n iff w >= the rounded
+		// demand); the judge agrees with allocUnits, the placer.
+		p.servableSubranges(r.first, p.clipHi(r.first, r.n), func(s, e node.UnitID) bool {
 			w := int(e-s) / bu * bu
 			total += w
 			if w >= n {
