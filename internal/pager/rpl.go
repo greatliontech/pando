@@ -607,8 +607,8 @@ func (p *Pager) targetedTake(n int) bool {
 	// miss consumes from the cache — the domain only shrinks within a
 	// batch (suppression), so a cached pass stays complete until an
 	// event that can grow it invalidates the cache (publish, abort,
-	// rollback; a bar change invalidates too, on the placeability
-	// grounds its sites state). The pass is valid only at the cursor
+	// rollback, the chain's adoption and the suppression rebuild at
+	// open). The pass is valid only at the cursor
 	// position it was walked from: a candidate behind the cursor
 	// would be one already pooled or blocked, and taking it would
 	// list its pages twice, so a cache built elsewhere is rebuilt,
@@ -654,8 +654,8 @@ func (p *Pager) targetedTake(n int) bool {
 // multi-page entry at or after the cursor, sorted lowest-first
 // (ordinary demand's order — REQ-maint-defrag forbids deferring
 // packs). Placeability is deliberately NOT baked in: bars are
-// caller-scoped and bar changes invalidate the cache, so each take
-// judges its own bars.
+// caller-scoped, so each take judges the bars binding it, and a bar
+// change leaves the cache standing.
 func (p *Pager) buildScanCands() {
 	anchor, pins := p.gate()
 	p.scanCands = p.scanCands[:0]

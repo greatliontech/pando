@@ -217,8 +217,10 @@ type Pager struct {
 	// scanEnt), consumed take by take — valid only at that position,
 	// so a candidate behind the cursor is not representable, and
 	// invalidated (scanValid) whenever the candidate domain can grow
-	// (publish, abort, rollback) and at a bar change (on the
-	// placeability grounds its sites state).
+	// (publish, abort, rollback, the chain's adoption and the
+	// suppression rebuild at open). Bars never touch it: a candidate is
+	// listed by the gate alone and every take judges the bars binding
+	// that allocation live.
 	consumedMk map[markerKey]struct{}
 	pendingMk  []markerKey
 	scanCands  []scanCand
@@ -1454,23 +1456,19 @@ func (p *Pager) applyShrink() {
 // bound, pulling eligible log entries as needed — the step's
 // pre-flight check before each relocation item (extra carries the
 // walk's ancestor-shadow reservation).
-// Every bar change also resets the targeted scan's memo — the
-// placeability it cached was judged under the old bars.
 func (p *Pager) SetMaintBound(bound node.UnitID) {
 	p.exclLo, p.exclHi = bound, ^node.UnitID(0)
-	p.scanValid = false
 }
 
 func (p *Pager) ClearMaintBound() {
 	p.exclLo, p.exclHi, p.maintBestFit = 0, 0, false
-	p.scanValid = false
 }
 
 // SetBestFitPlacement engages the defrag slice's placement mode:
 // best-fit over the pool with packed-ledger runs excluded (the servable model)
 // — never lowest-first, which would break packs. Cleared by
 // ClearMaintBound with the rest of the step's placement state.
-func (p *Pager) SetBestFitPlacement() { p.maintBestFit = true; p.scanValid = false }
+func (p *Pager) SetBestFitPlacement() { p.maintBestFit = true }
 
 // SetMaintExclude bars reuse allocation from the half-open window
 // [lo, hi) and engages best-fit placement — the ranged exclusion
@@ -1481,7 +1479,6 @@ func (p *Pager) SetBestFitPlacement() { p.maintBestFit = true; p.scanValid = fal
 func (p *Pager) SetMaintExclude(lo, hi node.UnitID) {
 	p.exclLo, p.exclHi = lo, hi
 	p.maintBestFit = true
-	p.scanValid = false
 }
 
 // maintServable returns the FIRST servable subrange [s, e) of the

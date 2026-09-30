@@ -400,3 +400,13 @@ bindings {
   role: BINDING_ROLE_TESTS
   shape_hash: "1bf20c316375f6387d2dbeb34a86b407471999ac208fc7cb9927966db8353fbe"
 }
+
+bindings {
+  requirement_id: "REQ-reclaim-targeted"
+  content_hash: "7b01cf0d6c95df1b811f4364500ea81848cba0fa1f1e4d4ea5bb5d5094a83018"
+  source_hash: "5838a8b1f27eb0c0e01a8890eb54b41915f9e6d40ccc32d1dc346d18987cce55"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/pager.TestScanCandsSurviveBarChange"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "2c87278bfaca27d12d9d4af4a581fbe1cfe2287f32daef0d06e449b1c5e1413c"
+}

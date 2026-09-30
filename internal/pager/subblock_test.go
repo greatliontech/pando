@@ -387,3 +387,100 @@ func TestSubBlockReuseCountsServedUnits(t *testing.T) {
 	}
 	p.Abort()
 }
+
+// TestScanCandsSurviveBarChange: the memoized targeted pass lists
+// candidates by the gate alone, so a bar change leaves it standing —
+// every placement setter keeps the cache valid and whole — while each
+// take judges the bars binding it live: under a bound, or a circuit
+// window, that bars every candidate the take refuses and consumes
+// nothing; with the bar lifted the same cache serves the take, lowest
+// candidate first.
+func TestScanCandsSurviveBarChange(t *testing.T) {
+	p, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, VFS: newMemVFS()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	var prevA, prevB node.UnitID
+	for i := 0; i < 4; i++ {
+		a, ab := p.AllocRun(2)
+		ab[0] = 0x09
+		k1, kb1 := p.AllocRun(1)
+		kb1[0] = 0x09
+		b, bb := p.AllocRun(2)
+		bb[0] = 0x09
+		if prevA != 0 {
+			p.Retire(prevA)
+			p.Retire(prevA + 1)
+			p.Retire(prevB)
+			p.Retire(prevB + 1)
+		}
+		prevA, prevB = a, b
+		if err := p.Commit(k1); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Force the gate open (white-box), as the cursor test does: the
+	// pin here is the bars' relation to the cache, not anchoring.
+	p.gateAnchor, p.gatePins, p.gateValid = p.meta.Seq+1, nil, true
+	p.buildScanCands()
+	n := len(p.scanCands)
+	if n == 0 {
+		t.Fatal("no candidates at all: the multi-unit entries must be offered")
+	}
+	lowest, past := p.scanCands[0].ent.first, node.UnitID(0)
+	for _, c := range p.scanCands {
+		lowest = min(lowest, c.ent.first)
+		past = max(past, c.ent.first+node.UnitID(c.ent.count))
+	}
+	type arm struct {
+		name string
+		set  func()
+	}
+	// Every arm runs from clean bars: the exclusion and the circuit
+	// window compose by precedence in the servable walk, so leftover
+	// state would decide which bar a later arm exercises.
+	clean := func() { p.ClearMaintBound(); p.SetCircuitExclusions(nil) }
+	for _, a := range []arm{
+		{"SetMaintBound", func() { p.SetMaintBound(lowest) }},
+		{"SetBestFitPlacement", func() { p.SetBestFitPlacement() }},
+		{"SetMaintExclude", func() { p.SetMaintExclude(lowest, lowest+2) }},
+		{"SetCircuitExclusions", func() { p.SetCircuitExclusions([]Window{{Lo: lowest, Hi: lowest + 2}}) }},
+		{"ClearMaintBound", func() { p.SetMaintBound(lowest); p.ClearMaintBound() }},
+		{"ClearCircuitExclusion", func() { p.SetCircuitExclusions([]Window{{Lo: lowest, Hi: past}}); p.SetCircuitExclusions(nil) }},
+	} {
+		clean()
+		a.set()
+		if !p.scanValid || len(p.scanCands) != n {
+			t.Fatalf("%s: cache valid=%v with %d candidates, want valid with %d", a.name, p.scanValid, len(p.scanCands), n)
+		}
+	}
+	// Barred everywhere — by the bound, then by a circuit window over
+	// every candidate: the take judges live, refuses, consumes nothing.
+	for _, a := range []arm{
+		{"bound", func() { p.SetMaintBound(lowest) }},
+		{"circuit", func() { p.SetCircuitExclusions([]Window{{Lo: lowest, Hi: past}}) }},
+	} {
+		clean()
+		a.set()
+		if p.targetedTake(2) {
+			t.Fatalf("%s: a take under a bar over every candidate succeeded", a.name)
+		}
+		if !p.scanValid || len(p.scanCands) != n {
+			t.Fatalf("%s: the refused take left the cache valid=%v with %d candidates, want valid with %d", a.name, p.scanValid, len(p.scanCands), n)
+		}
+	}
+	clean()
+	// Lifted: the same cache serves, lowest first.
+	if !p.targetedTake(2) {
+		t.Fatal("a take with the bars lifted refused")
+	}
+	if len(p.scanCands) != n-1 {
+		t.Fatalf("the take consumed %d candidates, want 1", n-len(p.scanCands))
+	}
+	for _, c := range p.scanCands {
+		if c.ent.first == lowest {
+			t.Fatal("the take served a candidate other than the lowest")
+		}
+	}
+}

@@ -110,9 +110,6 @@ type Window struct{ Lo, Hi node.UnitID }
 // Circuit-driver-owned; survives batches, never batch state.
 func (p *Pager) SetCircuitExclusions(ws []Window) {
 	p.circuitExcl = p.circuitExcl[:0]
-	// A bar change invalidates the targeted scan's memo (its cached
-	// placeability was judged under the old bars).
-	p.scanValid = false
 	for _, w := range ws {
 		p.circuitExcl = append(p.circuitExcl, pageRange{lo: w.Lo, hi: w.Hi})
 	}

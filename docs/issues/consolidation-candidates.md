@@ -60,15 +60,13 @@ independent. (What has landed or been retired is git's history.)
   never-published worker root; nothing tests the reader shape
   itself (a writer there measured equivalent), so the belt's
   disposition here decides whether that shape gets pinned or goes.
-- **The bar-change invalidations of the targeted candidate cache
-  look vestigial**: five sites (`SetBestFitPlacement` and its
-  siblings in `internal/pager/pager.go`, the defrag circuit's bar
-  set in `defrag.go`) invalidate the cache because "its cached
-  placeability was judged under the old bars", but the build bakes
-  no placeability in and every take judges `servableFit` live under
-  the bars binding that allocation; if no other role exists, the
-  five invalidations cost a rebuild for nothing and their comments
-  are wrong — verify, then delete or correct.
+- **The maintenance step's placement state is written piecemeal**:
+  `SetMaintBound`, `SetMaintExclude`, `SetBestFitPlacement` and
+  `ClearMaintBound` (`internal/pager/pager.go`) each write parts of
+  one state — the exclusion window and the best-fit flag — that a
+  step sets and clears as a unit; one step-placement value would
+  collapse them, and `SetMaintExclude`, exported production API
+  whose every caller is a pager test, would become a test helper.
 - **One slot-forging idiom in the pager tests**: `magicBytes()`
   hand-duplicates `internal/file`'s magic while `TestVersionGate`'s
   digest-coherent arm forges via `file.EncodeMeta`.
