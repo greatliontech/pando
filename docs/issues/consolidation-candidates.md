@@ -73,13 +73,6 @@ independent. (What has landed or been retired is git's history.)
   twins (each `DecodeAll`'s comment carries the measured reason the
   direct extraction stays out) without an extracted per-separator
   call.
-- **Three open-coded 0xAA fills of a BUILT page's buffer region** in
-  the buffered-branch tests — two fill the whole window, the drain
-  test's `dirtyGaps` fills each run's free gap between its used bytes
-  and its slot table — a different operation from `dirtyPage`'s
-  whole-fresh-page fill, which is why they were not folded onto it;
-  a `dirtyWindow` helper (with the gap fill as its narrower form)
-  would name the distinction.
 
 - **Two more package-level mutable test seams in the pager**:
   `poisonRecycled` (`internal/pager/pager.go`), set process-wide by

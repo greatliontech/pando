@@ -711,6 +711,38 @@ func pageWithWindow(t *testing.T, cfg *Config, pred func(lo, hi, n int) bool) []
 	return nil
 }
 
+// dirtyWindow fills a BUILT page's whole buffer window with 0xAA and
+// returns the window — the fixture for a page whose buffer region
+// must show any stray or phantom write (the buffer APIs' bookkeeping
+// writes are zeros, and a zeroed window hides them). Distinct from
+// dirtyPage, which fills a fresh page before any build. ok is
+// bufWindow's: false when the page has no buffer state, nothing
+// filled.
+func dirtyWindow(c *Config, page []byte) (lo, hi int, ok bool) {
+	lo, hi, ok = bufWindow(c, page)
+	if ok {
+		for i := lo; i < hi; i++ {
+			page[i] = 0xAA
+		}
+	}
+	return lo, hi, ok
+}
+
+// dirtyRunGap fills a run's free gap — the bytes between its used
+// content and its slot table over [lo, hi) — with 0xAA: the narrower
+// fill, for a run whose messages and table must stay intact while a
+// read one slot past the table meets a garbage offset — out of
+// bounds on a page shorter than 0xAAAA bytes past lo, garbage bytes
+// otherwise — rather than a zeroed phantom slot that decodes as
+// message 0 again.
+func dirtyRunGap(b []byte, lo, hi int) {
+	used := int(le.Uint16(b[hi-2:]))
+	cnt := runCount(b, hi)
+	for i := lo + used; i < hi-4-2*cnt; i++ {
+		b[i] = 0xAA
+	}
+}
+
 // poisonedSegregated builds a segregated page with dirty gap bytes
 // and nonzero pointers — the buffer APIs' bookkeeping writes are
 // zeros, and a zeroed fixture hides a stray write.
@@ -720,11 +752,7 @@ func poisonedSegregated(t *testing.T, cfg *Config) []byte {
 	if (BranchSegregated{}).Build(cfg, page, []Sep{{Key: []byte("m"), Ptr: 0x0102030405060708}}, 0x1112131415161718) != 1 {
 		t.Fatal("segregated build")
 	}
-	if lo, hi, ok := bufWindow(cfg, page); ok {
-		for i := lo; i < hi; i++ {
-			page[i] = 0xAA
-		}
-	}
+	dirtyWindow(cfg, page)
 	return page
 }
 
@@ -1604,12 +1632,9 @@ func TestBufferedAPIsForeignPageSweep(t *testing.T) {
 	if (BranchSegregated{}).Build(cfg, seg, seps, 0x2122232425262728) != 2 {
 		t.Fatal("segregated build")
 	}
-	lo, hi, ok := bufWindow(cfg, seg)
+	lo, hi, ok := dirtyWindow(cfg, seg)
 	if !ok {
 		t.Fatal("no gap window on the segregated page")
-	}
-	for i := lo; i < hi; i++ {
-		seg[i] = 0xAA
 	}
 	// LOAD-BEARING: the run meta words are re-zeroed out of the
 	// poison so runAppend builds a VALID run — with 0xAAAA counts the
@@ -1828,9 +1853,11 @@ func TestFenceDisarmsOnEveryReset(t *testing.T) {
 // TestDrainSpilledNeverReadsPastARun pins the drain's exact sequence
 // over pages whose free gaps — the bytes between a run's used
 // content and its slot table — hold garbage: a drain that decoded
-// one slot past a run's table would read them (a zeroed page decodes
-// that phantom slot as a valid offset and hides the read, which is
-// why 0xAA). Each run is made to exhaust first in turn.
+// one slot past a run's table meets them. On a zeroed gap the
+// phantom slot decodes as offset 0 and message 0 comes out twice —
+// the sequence check catches that; on the poisoned gap the phantom
+// offset is out of bounds and the over-read crashes instead, the
+// louder failure. Each run is made to exhaust first in turn.
 func TestDrainSpilledNeverReadsPastARun(t *testing.T) {
 	cfg := sidecarConfig(false)
 	l := BranchBuffered{}
@@ -1840,16 +1867,8 @@ func TestDrainSpilledNeverReadsPastARun(t *testing.T) {
 		if !ok {
 			t.Fatal("no buffer window")
 		}
-		for _, r := range []struct {
-			b      []byte
-			lo, hi int
-		}{{page, lo, hi}, {side, sidecarRunLo, cfg.contentEnd()}} {
-			used := int(le.Uint16(r.b[r.hi-2:]))
-			cnt := runCount(r.b, r.hi)
-			for i := r.lo + used; i < r.hi-4-2*cnt; i++ {
-				r.b[i] = 0xAA
-			}
-		}
+		dirtyRunGap(page, lo, hi)
+		dirtyRunGap(side, sidecarRunLo, cfg.contentEnd())
 	}
 	for _, tc := range []struct {
 		name       string
