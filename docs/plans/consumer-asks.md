@@ -1,11 +1,11 @@
 # protodb consumption asks — plan
 
-Source: docs/issues/single-open-enforcement (closed:
-`git log --all -- docs/issues/single-open-enforcement.md`),
-consumer-tree-enumeration.md, tree-config-readback.md,
-consumer-health-signal-contract.md, consumer-crash-fault-seam.md (the
-engine-side entries protodb's consumption contract filed), plus the
-engine-derived clone verb.
+Source: the closed docs/issues entries single-open-enforcement,
+consumer-tree-enumeration and tree-config-readback (recovery:
+`git log --all -- docs/issues/<name>.md`) and the open ones,
+consumer-health-signal-contract.md and consumer-crash-fault-seam.md
+(the engine-side entries protodb's consumption contract filed), plus
+the engine-derived clone verb.
 Each chunk is one change set: Spec-first, the loop, DST gate, perf
 pair + profile slot where a production path moves. Dependency order:
 2 precedes 3 (which reuses 2.2's process-crash arm) and 9; 3–8 are
@@ -69,7 +69,7 @@ otherwise independent.
       process and cross-process refusal tests; a schedule on 2.2's
       process-crash arm (a crashed process's lock releases, the
       restart reopens).
-- [ ] 4. Tree enumeration: a root requirement that a transaction can
+- [x] 4. Tree enumeration: a root requirement that a transaction can
       enumerate, in byte order, the consumer-openable tree names in a
       name range, from the same state its reads observe — its own
       creates and drops included under both registry modes (serial
@@ -80,8 +80,7 @@ otherwise independent.
       maintenance loop's private walk collapses onto it. The handle
       reads its persisted config back (`(*Tree).Config()`, the record
       as persisted, which is the creation-normalized form — defaults
-      filled at CreateTree, never the caller's zero values —
-      docs/issues/tree-config-readback.md), so a
+      filled at CreateTree, never the caller's zero values), so a
       consumer's declared width and the tree's agree by check, not by
       discipline. The
       history-store spec's reserved-name clause promotes whole, since

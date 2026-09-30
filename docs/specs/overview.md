@@ -152,6 +152,39 @@ builds, at a restart-group size no larger than the layout's cap.
 > contiguous range of pivots — a split that assumes one can refuse a
 > valid write as corruption while every read-side clause still holds.
 
+**REQ-core-tree-enumeration** (behavior): A transaction MUST enumerate,
+in byte order, the consumer-openable tree names within a name range,
+from the same state its reads observe — the committed state it started
+from with its own creates and drops applied — on every transaction
+kind: a read view, a write transaction, a snapshot's view, and a
+scoped write transaction of a parallel apply, whichever registry mode
+carries its creates and drops.
+
+> The registry is the one truth of which trees exist. A consumer that
+> keeps its own catalog and walks it instead carries a second source of
+> truth and a consistency obligation the engine cannot see; a span
+> walk that cuts across many trees enumerates the engine's own truth
+> in the cost of the trees it meets.
+
+**REQ-core-reserved-names** (behavior): Tree names carrying the byte
+`0x00` are the engine's, and the engine MUST keep them out of a
+consumer's reach: creating one is refused, opening one directly is
+refused, enumeration omits them, and opening a database whose
+registry holds a reserved-form record that is not a logical name
+followed by the history suffix, with that logical tree present, fails
+whole rather than opening partially.
+
+> The reserved form is the whole pairing mechanism of a logical tree's
+> split into hot and history trees (history-store.md): no record
+> widening, no link field, no manifest. The namespace rule is a root
+> clause because enumeration is the first code that rests on it.
+> Reserving `0x00` in consumer names is a public-surface break, taken
+> pre-v1 with no installed base (no consumer names a tree with it), and
+> the open-time validation is what protects a database written before
+> the rule or by a foreign writer. The engine's own walks — the
+> maintenance loop's — serve reserved-form trees like any other; only
+> a consumer's reach is refused.
+
 **REQ-core-key-neutrality** (structural): The engine MUST NOT interpret
 key bytes beyond byte-lexicographic order and the tree's declared version
 suffix width; clocks, retention, version semantics, and key encodings

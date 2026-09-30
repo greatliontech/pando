@@ -11,6 +11,18 @@ retired is git's history.)
 
 ## Code collapses
 
+- **One layout mapping**: `layoutBytes` (public enum → record byte),
+  `layoutsOf` (record byte → layout implementation) and
+  `treeConfigOf` (record byte → public enum) in `tx.go` are three
+  hand-written views of one mapping; a single table would make a
+  forward/inverse mismatch unwritable.
+- **One registry walk**: `eachTree` (`maint.go`, walking and
+  decoding registry records for the leak sweep's reachability marking
+  and the scrub) and
+  `(*Tx).trees` (the name walk every transaction kind enumerates
+  through) are two registry walks at different altitudes; `eachTree`
+  could be built on `trees` plus `resolve`, or both on one record
+  cursor.
 - **One weighted-median pivot**: `balancedPivot` and
   `balancedSepPivot` (`internal/tree/write.go`) are the same
   halve-the-byte-weight loop with different per-item weights (+24 for

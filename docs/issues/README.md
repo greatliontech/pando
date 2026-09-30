@@ -8,14 +8,6 @@ of its chunks; the active plan is docs/plans/consumer-asks.md.)
 - **protodb consumption asks** (the engine-side work-queue entries
   protodb's consumption contract filed, each re-derived from the
   layering axiom before slotting; docs/plans/consumer-asks.md):
-  - **[consumer-tree-enumeration](consumer-tree-enumeration.md)** —
-    the registry is the one truth of which trees exist; a
-    consumer's span walk enumerates it rather than a catalog copy.
-    *Lands: 4.*
-  - **[tree-config-readback](tree-config-readback.md)** — a tree's
-    persisted config is not readable through its handle; the one
-    fact (the suffix width) lives in the consumer's constant and the
-    registry record with no agreement check at open. *Lands: 4.*
   - **[consumer-health-signal-contract](consumer-health-signal-contract.md)**
     — WriteBacklog / ReclaimBacklogUnits frozen as contract with a
     saturation edge; what a consumer keys on them stays the

@@ -80,3 +80,13 @@ bindings {
   role: BINDING_ROLE_TESTS
   shape_hash: "70477beb6d4a1eea9a4735b2f6cd91f3ec4a3dcfa00d6b714b9dc70e652da146"
 }
+
+bindings {
+  requirement_id: "REQ-strat-registry-config"
+  content_hash: "76c521f8f79f226e1769e7d026298c2863caabf90b6fb99aa6d0922a5e6f6f35"
+  source_hash: "cd972d07b687e838c020096f07c9289bbe0b457704679723d9d0c95bc6c71e93"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestTreeConfigReadsBackPersistedRecord"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "bb2242f73313f8e2cafaec15872d99312f88f18d65a8ee84318fc60a43c8f7c2"
+}

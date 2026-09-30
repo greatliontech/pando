@@ -943,6 +943,18 @@ func TestDSTMixedGeometry(t *testing.T) {
 									return err
 								}
 							}
+							// The recovered registry enumerates exactly the
+							// trees the crashed run created — the same
+							// state the reads above observed.
+							got, err := tx.Trees(nil, nil)
+							if err != nil {
+								return err
+							}
+							// The creating commit is atomic: the recovered
+							// registry names all of them or none.
+							if !slices.Equal(got, names) && (floor > 0 || len(got) != 0) {
+								return fmt.Errorf("recovered enumeration %q, want %q or none", got, names)
+							}
 							return nil
 						}); err != nil {
 							t.Fatal(err)

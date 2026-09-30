@@ -3,6 +3,7 @@ package pando
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -280,12 +281,52 @@ func Open(path string, opt Options) (*DB, error) {
 	db.viewPool.New = func() any { return &Tx{} }
 	db.writeTx = &Tx{}
 	p.SnapshotPublish(db.committed.Store)
+	// The registry's reserved-form records must pair before anything is
+	// served (REQ-core-reserved-names): a reserved name without its
+	// logical tree is a foreign or half-written registry, and the open
+	// fails whole rather than serving a namespace the consumer cannot
+	// reason about.
+	if err := db.validateReservedNames(); err != nil {
+		p.Close()
+		return nil, err
+	}
 	db.wg.Add(1)
 	go db.committer()
 	if opt.Maintenance != nil {
 		db.startMaintenance(*opt.Maintenance)
 	}
 	return db, nil
+}
+
+// historySuffix is the one reserved form the registry admits: a history
+// tree's name is its logical tree's name followed by this suffix
+// (REQ-hist-composition).
+const historySuffix = "\x00history"
+
+// validateReservedNames walks the registry once at open: every name in
+// the reserved form must be a logical name — one carrying no 0x00 —
+// followed by the history suffix, with that logical tree present.
+func (db *DB) validateReservedNames() error {
+	return db.View(func(tx *Tx) error {
+		names, err := tx.trees(nil, nil, true)
+		if err != nil {
+			return err
+		}
+		present := make(map[string]bool, len(names))
+		for _, n := range names {
+			present[n] = true
+		}
+		for _, n := range names {
+			if !reservedName(n) {
+				continue
+			}
+			logical, ok := strings.CutSuffix(n, historySuffix)
+			if !ok || reservedName(logical) || !present[logical] {
+				return fmt.Errorf("%w: registry record %q is in the reserved form without its logical tree", tree.ErrCorrupt, n)
+			}
+		}
+		return nil
+	})
 }
 
 // publishCatEntry adds a resolved registry entry to the catalog for

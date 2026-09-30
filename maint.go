@@ -417,7 +417,7 @@ func (db *DB) compactStep(budget int, cadenced, accelerated bool) (CompactReport
 		// Arm before this step's own commit: prior steps' retirements
 		// may already sit pooled at the tail, releasable now.
 		db.p.ArmRelease()
-		names, err := treeNames(tx)
+		names, err := tx.trees(nil, nil, true)
 		if err != nil {
 			return err
 		}
@@ -538,7 +538,6 @@ func (db *DB) compactStep(budget int, cadenced, accelerated bool) (CompactReport
 	return rep, err
 }
 
-// treeNames lists every registry entry name in the transaction's view.
 // relocateAll runs one budgeted relocation pass over every named
 // tree (through its transaction handle, so roots flow into the
 // registry flush) and then the registry itself, targeting the window
@@ -562,7 +561,7 @@ func relocateAll(tx *Tx, names []string, lo, hi node.UnitID, budget int, canAllo
 		return err
 	}
 	for _, name := range names {
-		h, err := tx.Tree(name)
+		h, err := tx.tree(name)
 		if err != nil {
 			return moved, false, err
 		}
@@ -574,15 +573,6 @@ func relocateAll(tx *Tx, names []string, lo, hi node.UnitID, budget int, canAllo
 		return moved, false, err
 	}
 	return moved, done, nil
-}
-
-func treeNames(tx *Tx) ([]string, error) {
-	c := tx.reg.Cursor()
-	var names []string
-	for ok := c.First(); ok; ok = c.Next() {
-		names = append(names, string(c.Key()))
-	}
-	return names, c.Err()
 }
 
 // maintLoop is the background scheduler over the three operations.
@@ -846,7 +836,7 @@ func (db *DB) defragStep(budget int, cadenced, accelerated bool) (DefragReport, 
 				}
 				return nil
 			}
-			names, err := treeNames(tx)
+			names, err := tx.trees(nil, nil, true)
 			if err != nil {
 				return err
 			}
@@ -890,7 +880,7 @@ func (db *DB) defragStep(budget int, cadenced, accelerated bool) (DefragReport, 
 			if c.treeIdx == len(c.names) {
 				tr = &tx.reg
 			} else {
-				h, err := tx.Tree(c.names[c.treeIdx])
+				h, err := tx.tree(c.names[c.treeIdx])
 				if err != nil {
 					// A dropped tree leaves the snapshot: skip it.
 					c.treeIdx++

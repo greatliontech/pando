@@ -56,23 +56,19 @@ contract clause (copy-on-write, single root swap, snapshot
 isolation, recovery, retirement, structural-walk completeness,
 registry-persisted configuration). The history tree's registry name
 is the logical name followed by the reserved byte suffix
-`0x00 "history"`; tree creation refuses consumer names containing
-the `0x00` byte, open enumerates the registry and fails with an
-error — never opening partially — when a non-paired record carries
-the reserved form or a pair's version-semantics axes (the suffix
-width) disagree, and direct consumer access to a history name is
-refused. Dropping a logical tree drops
-both records in one commit.
+`0x00 "history"` — the namespace rule is the root contract's
+(overview.md REQ-core-reserved-names: creation and direct access
+refused, enumeration blind to the form, open failing whole on an
+unpaired record) — and open additionally fails when a pair's
+version-semantics axes (the suffix width) disagree. Dropping a
+logical tree drops both records in one commit.
 
 > Both trees commit under the one root swap like any two trees — a
 > split introduces no second publication boundary, no side state at
 > open, and no new linkage kind: the structural walks enumerate each
 > tree exactly as today. The reserved-suffix derivation is the whole
 > pairing mechanism — no record widening, no link field, no
-> manifest. Reserving `0x00` in consumer names is a public-surface
-> break (no byte is refused today): pre-v1 clean-break territory
-> with no installed base, flagged, and the open-time validation is
-> what protects any database that predates the rule. The
+> manifest. The
 > suffix-width equality is a runtime check by necessity — the fact
 > lives in two records because each tree must be readable under its
 > own record alone (REQ-strat-registry-config).
