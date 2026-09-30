@@ -450,7 +450,7 @@ func (p *Pager) poolHas(n int) bool {
 		if r.n < n {
 			continue
 		}
-		if _, fitLen := p.servableFit(r.first, p.clipHi(r.first, r.n), n, false); fitLen > 0 {
+		if _, fitLen := p.servableFit(r.first, r.n, n, false); fitLen > 0 {
 			return true
 		}
 	}
@@ -635,7 +635,7 @@ func (p *Pager) targetedTake(n int) bool {
 		// an interior bar must be accepted — judging only the first
 		// subrange refused targets poolTake would place, growing the
 		// frontier past an eligible listed entry.
-		if _, fitLen := p.servableFit(c.ent.first, p.clipHi(c.ent.first, int(c.ent.count)), n, false); fitLen == 0 {
+		if _, fitLen := p.servableFit(c.ent.first, int(c.ent.count), n, false); fitLen == 0 {
 			continue
 		}
 		best := c.ent
@@ -743,14 +743,14 @@ func (p *Pager) poolTake(n int) (node.UnitID, bool) {
 	for i := p.poolLo; i < len(p.freePool); i++ {
 		r := p.freePool[i]
 		if r.n < n {
-			continue // cheaper than the clip: servable never exceeds raw
+			continue // cheaper than the walk: servable never exceeds raw
 		}
 		// The shared servable-subrange walk (skipping later subranges
 		// made poolHas/maintWindow claim space the take refused,
 		// stalling the chase with eligible entries still listed): the
 		// ordinary path takes the first fitting subrange in address
 		// order; best-fit takes the smallest fitting one.
-		start, fitLen := p.servableFit(r.first, p.clipHi(r.first, r.n), n, p.maintBestFit)
+		start, fitLen := p.servableFit(r.first, r.n, n, p.maintBestFit)
 		if fitLen == 0 {
 			continue
 		}

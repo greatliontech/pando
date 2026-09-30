@@ -1538,15 +1538,24 @@ func (p *Pager) maintServable(first, hi node.UnitID) (node.UnitID, node.UnitID) 
 	return s, e
 }
 
-// servableSubranges visits every servable subrange of [first, hi) in
-// address order — the ONE walk everything that judges or places
-// against the pool's servable space shares (poolHas, poolTake,
-// targetedTake, maintWindow). A judge and a placer walking different
-// copies of this loop is a divergence bug class: the judge claims
-// space the placer refuses (chase stall) or refuses space the placer
-// would serve (frontier growth past an eligible target). Stops early
+// servableSubranges visits every servable subrange of the run
+// [first, first+count) in address order — the ONE walk everything
+// that judges or places against the pool's servable space shares
+// (poolHas, poolTake, targetedTake, maintWindow). A judge and a
+// placer walking different copies of this loop is a divergence bug
+// class: the judge claims space the placer refuses (chase stall) or
+// refuses space the placer would serve (frontier growth past an
+// eligible target). The run is clamped at the frontier here, so no
+// judge or placer can omit the clamp — the belt for the frontier
+// invariant: the pool must never serve an id at or above highWater
+// (a released straddler would alias fresh growth; the enforced fix
+// is doRelease's run split, this clips defensively). Stops early
 // when f returns false.
-func (p *Pager) servableSubranges(first, hi node.UnitID, f func(s, e node.UnitID) bool) {
+func (p *Pager) servableSubranges(first node.UnitID, count int, f func(s, e node.UnitID) bool) {
+	hi := first + node.UnitID(count)
+	if hi > p.highWater {
+		hi = p.highWater
+	}
 	for lo := first; lo < hi; {
 		s, e := p.maintServable(lo, hi)
 		if s >= e {
@@ -1567,31 +1576,23 @@ func (p *Pager) servableSubranges(first, hi node.UnitID, f func(s, e node.UnitID
 	}
 }
 
-// clipHi is the frontier clamp every pool judge and placer runs on a
-// run's window — the belt for the frontier invariant: the pool must
-// never serve an id at or above highWater (a released straddler
-// would alias fresh growth; the enforced fix is doRelease's run
-// split, this clips defensively). Small enough to inline everywhere.
-func (p *Pager) clipHi(first node.UnitID, count int) node.UnitID {
-	hi := first + node.UnitID(count)
-	if hi > p.highWater {
-		hi = p.highWater
-	}
-	return hi
-}
-
-// servableFit reports a placement for n pages inside [first, hi): the
+// servableFit reports a placement for n pages inside the run
+// [first, first+count), clamped at the frontier like every walk: the
 // first fitting servable subrange in address order, or under bestFit
 // the SMALLEST fitting one (REQ-maint-defrag binds the preservation
 // to servable subranges as much as to runs). fitLen == 0 means no
 // fit; for pure existence the first-fit form is exact under either
 // placement mode (the bar model itself always reads live state).
-func (p *Pager) servableFit(first, hi node.UnitID, n int, bestFit bool) (start node.UnitID, fitLen int) {
+// Its inlining into the judge and the placer is load-bearing (the
+// judge path refuses a call boundary, measured at poolHas) and sits
+// exactly at the compiler's budget: a node added here de-inlines it
+// at every hot site, so any change to its body pairs the judges.
+func (p *Pager) servableFit(first node.UnitID, count, n int, bestFit bool) (start node.UnitID, fitLen int) {
 	// Every caller's demand is already whole blocks: allocUnits
 	// rounds placements, maintNeed rounds the maintenance judges, and
 	// the window guard admits only block multiples — the rounding is
 	// single-homed there, never re-done here.
-	p.servableSubranges(first, hi, func(s, e node.UnitID) bool {
+	p.servableSubranges(first, count, func(s, e node.UnitID) bool {
 		if w := int(e - s); w >= n {
 			if !bestFit {
 				start, fitLen = s, w
@@ -1666,7 +1667,7 @@ func (p *Pager) maintWindow(n int) (run bool, total int) {
 		// blocks, and a floored width answering the RAW demand is
 		// exact (w is a block multiple, so w >= n iff w >= the rounded
 		// demand); the judge agrees with allocUnits, the placer.
-		p.servableSubranges(r.first, p.clipHi(r.first, r.n), func(s, e node.UnitID) bool {
+		p.servableSubranges(r.first, r.n, func(s, e node.UnitID) bool {
 			w := int(e-s) / bu * bu
 			total += w
 			if w >= n {
