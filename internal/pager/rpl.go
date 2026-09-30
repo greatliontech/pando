@@ -300,6 +300,14 @@ func pinBlocked(e rplEntry, pins []uint64) bool {
 	return false
 }
 
+// gateBlocks reports whether the gate excludes a listed entry: retired
+// above the anchor, or held by a pin — the one eligibility test the
+// listed-entry judges apply (the FIFO chase splits it, the marker
+// test standing between its halves).
+func gateBlocks(e rplEntry, anchor uint64, pins []uint64) bool {
+	return e.seq > anchor || pinBlocked(e, pins)
+}
+
 // rplBlockedBudget bounds the pin-blocked entries one batch relocates
 // tailward: each costs a scan step plus a re-listed entry, so the
 // budget caps both per-commit reclaim work and the re-list bytes a
@@ -368,11 +376,7 @@ func (p *Pager) pullOne() pullResult {
 			continue
 		}
 		e := p.rpl[si].entries[ei]
-		if !p.gateValid {
-			p.gateAnchor, p.gatePins = p.reclaimGate()
-			p.gateValid = true
-		}
-		anchor, pins := p.gateAnchor, p.gatePins
+		anchor, pins := p.gate()
 		if e.seq > anchor {
 			return pullEnd
 		}
@@ -597,10 +601,7 @@ func (p *Pager) targetedTake(n int) bool {
 	if n <= 1 {
 		return false
 	}
-	if !p.gateValid {
-		p.gateAnchor, p.gatePins = p.reclaimGate()
-		p.gateValid = true
-	}
+	anchor, pins := p.gate()
 	// The memoized pass stands in for the walk: one region scan
 	// collects every candidate listed at or after the cursor, and each
 	// miss consumes from the cache — the domain only shrinks within a
@@ -626,7 +627,7 @@ func (p *Pager) targetedTake(n int) bool {
 		if p.consumedEntry(c.ent) {
 			continue
 		}
-		if c.ent.seq > p.gateAnchor || pinBlocked(c.ent, p.gatePins) {
+		if gateBlocks(c.ent, anchor, pins) {
 			continue
 		}
 		// The shared servable-subrange walk, so the judge and the
@@ -656,6 +657,7 @@ func (p *Pager) targetedTake(n int) bool {
 // caller-scoped and bar changes invalidate the cache, so each take
 // judges its own bars.
 func (p *Pager) buildScanCands() {
+	anchor, pins := p.gate()
 	p.scanCands = p.scanCands[:0]
 	p.walkChain(p.cursorSeg, p.cursorEnt, func(si, ei int, e rplEntry) {
 		if e.isMarker() || e.count < 2 {
@@ -664,7 +666,7 @@ func (p *Pager) buildScanCands() {
 		if p.consumedEntry(e) {
 			return
 		}
-		if e.seq > p.gateAnchor || pinBlocked(e, p.gatePins) {
+		if gateBlocks(e, anchor, pins) {
 			return
 		}
 		p.scanCands = append(p.scanCands, scanCand{si: si, ei: ei, ent: e})

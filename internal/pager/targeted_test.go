@@ -170,8 +170,11 @@ func TestPoolHasJudgesServability(t *testing.T) {
 // beyond it — the chase stops on the budget every batch and FIFO can
 // never reach the run, while the interval rule says the run (born
 // after the pin) is perfectly reusable. Returns the run's first page,
-// its retire seq, and the live pin (the caller releases it).
-func seedBlockedRun(t *testing.T, p *Pager) (node.UnitID, uint64, *Snap, int) {
+// its retire seq, and the live pin (the caller releases it). settle,
+// when given, runs once after the pin's first churn: under anchored
+// sync a pin lags only once a checkpoint moves the anchor past it,
+// so an anchored fixture checkpoints there.
+func seedBlockedRun(t *testing.T, p *Pager, settle func()) (node.UnitID, uint64, *Snap, int) {
 	t.Helper()
 
 	// A batch of pre-pin singles: their alloc seqs are unrecorded
@@ -196,6 +199,9 @@ func seedBlockedRun(t *testing.T, p *Pager) (node.UnitID, uint64, *Snap, int) {
 	s := p.Snapshot()
 	stp := s.Acquire()
 	prev := churn(t, p)
+	if settle != nil {
+		settle()
+	}
 	churn(t, p, prev)
 	if !p.trackAllocs {
 		t.Fatal("fixture: alloc tracking did not engage under the lagging pin")
@@ -258,7 +264,7 @@ func TestTargetedTakeServesBlockedShadowedRun(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer p.Close()
-	big, bigSeq, s, stp := seedBlockedRun(t, p)
+	big, bigSeq, s, stp := seedBlockedRun(t, p, nil)
 	released := false
 	defer func() {
 		if !released {
@@ -370,7 +376,7 @@ func TestTargetedTakeRollbackRetracts(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer p.Close()
-	big, bigSeq, s, stp := seedBlockedRun(t, p)
+	big, bigSeq, s, stp := seedBlockedRun(t, p, nil)
 	defer s.Release(stp)
 	wantKey := markerKey{seq: bigSeq, first: big, count: 16}
 
@@ -439,7 +445,7 @@ func TestTargetedSuppressionInBatch(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer p.Close()
-	big, _, s, stp := seedBlockedRun(t, p)
+	big, _, s, stp := seedBlockedRun(t, p, nil)
 	defer s.Release(stp)
 
 	if !p.maintPageReclaimable(big, func() uint64 { return ^uint64(0) }) {
@@ -560,7 +566,7 @@ func TestTargetedTakeRespectsCircuitBar(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer p.Close()
-	big, _, s, stp := seedBlockedRun(t, p)
+	big, _, s, stp := seedBlockedRun(t, p, nil)
 	defer s.Release(stp)
 
 	p.SetCircuitExclusions([]Window{{Lo: big, Hi: big + 16}})
@@ -1160,7 +1166,7 @@ func TestTargetedTakeAcceptsLaterSubrange(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer p.Close()
-	big, _, s, stp := seedBlockedRun(t, p)
+	big, _, s, stp := seedBlockedRun(t, p, nil)
 	defer s.Release(stp)
 
 	// An interior bar splits the 16-page target into a 2-page head
@@ -1249,6 +1255,86 @@ func TestRollbackRestoresPoolVerbatim(t *testing.T) {
 	for i, r := range wantPool {
 		if p.freePool[i] != r {
 			t.Fatalf("pool not restored: %v, want %v", p.freePool, wantPool)
+		}
+	}
+	p.Abort()
+}
+
+// TestTargetedTakeRefusesAboveAnchor pins the anchor half of the
+// take's eligibility (the reclaim gate's anchor bound): under
+// anchored sync an entry retired after the last checkpoint is listed
+// beyond the cursor yet still referenced by the anchor state, and a
+// take that served it would hand out pages a crash rolled back to the
+// anchor still reads. The fixture arms the take (the blocked backlog),
+// consumes the one eligible run through it, then presents a demand
+// the above-anchor decoy could serve: the candidate pass must not
+// list the decoy and the demand must not land on it.
+func TestTargetedTakeRefusesAboveAnchor(t *testing.T) {
+	p, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, VFS: newMemVFS(), Anchored: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	big, _, s, stp := seedBlockedRun(t, p, func() {
+		if err := p.Checkpoint(); err != nil {
+			t.Fatal(err)
+		}
+	})
+	defer s.Release(stp)
+	// The eligible run's retirement is anchored, the decoy's below
+	// will not be.
+	if err := p.Checkpoint(); err != nil {
+		t.Fatal(err)
+	}
+
+	// The decoy: born under the lagging pin (so no pin blocks it),
+	// larger than the eligible run so no take serves it here,
+	// committed and anchored, then retired in a commit the anchor
+	// does not cover.
+	decoy, db := p.AllocRun(32)
+	db[0] = 0x01
+	if err := p.Commit(decoy); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Checkpoint(); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 32; i++ {
+		p.Retire(decoy + node.UnitID(i))
+	}
+	keep, kb := p.AllocRun(1)
+	kb[0] = 0x01
+	if err := p.Commit(keep); err != nil {
+		t.Fatal(err)
+	}
+	anchor := p.anchorSeq()
+	if anchor >= p.meta.Seq {
+		t.Fatal("fixture: the decoy's retirement is anchored")
+	}
+
+	// One batch: the eligible run whole through the take (its prefix,
+	// then its pooled remainder), then a demand only an above-anchor
+	// entry is large enough to serve as a candidate.
+	a, ab := p.AllocRun(8)
+	ab[0] = 0x01
+	if a > big || a+8 <= big {
+		// The listed run may be the eligible run coalesced with an
+		// adjacent retired churn page; the demand must land on it.
+		t.Fatalf("8-page demand served at %d, want a run holding the eligible run %d", a, big)
+	}
+	_, bb := p.AllocRun(8)
+	bb[0] = 0x01
+	c, cb := p.AllocRun(8)
+	cb[0] = 0x01
+	if c >= decoy && c < decoy+32 {
+		t.Fatalf("demand served the above-anchor run at %d: pages the anchor state (seq %d) still references", c, anchor)
+	}
+	if !p.scanValid {
+		t.Fatal("fixture: no targeted pass armed this batch")
+	}
+	for _, cand := range p.scanCands {
+		if cand.ent.seq > anchor {
+			t.Fatalf("candidate pass lists an entry retired at seq %d above the anchor %d", cand.ent.seq, anchor)
 		}
 	}
 	p.Abort()

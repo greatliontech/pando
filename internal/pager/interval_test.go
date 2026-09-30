@@ -828,3 +828,48 @@ func TestLaggingReleaseLatch(t *testing.T) {
 	}
 	churn(t, p, prev)
 }
+
+// TestDefragTargetExcludesAboveAnchor pins the circuit's anchor bound
+// (the reclaim gate's, shared with the chase and the take): under
+// anchored sync a run retired after the last checkpoint is listed but
+// not reclaimable — the anchor state still references it — and the
+// target's reclaimable count, public through DefragTarget, must not
+// count it. The lower window holds only such a run; the higher one
+// an anchored run; the target is the higher one.
+func TestDefragTargetExcludesAboveAnchor(t *testing.T) {
+	p, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, VFS: newMemVFS(), Anchored: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	id, buf := p.AllocRun(300)
+	buf[0] = 0x01
+	if err := p.Commit(id); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Checkpoint(); err != nil {
+		t.Fatal(err)
+	}
+	// An unanchored listed run in the lower window 10: retired in a
+	// commit the anchor does not cover, so the chase never pulls it
+	// (a listed run below the anchor would be pulled by the next
+	// commit's reserve prefill and re-listed under that commit). Five
+	// pages, one more than the anchored window holds, so a count
+	// that included it would win on count alone, not on a tie.
+	p.Retire(80, 81, 82, 83, 84)
+	if err := p.Commit(id); err != nil {
+		t.Fatal(err)
+	}
+	if p.anchorSeq() >= p.meta.Seq {
+		t.Fatal("fixture: the lower run's retirement is anchored")
+	}
+	// A reclaimable run in the higher window 20, pooled (the pool is
+	// counted as is, the listed walk is what the gate filters), and a
+	// wholly reclaimable window as placement headroom for the
+	// target's live pages (never a target itself).
+	setPool(p, []freeRun{{first: 160, n: 4}, {first: 240, n: 8}})
+	lo, free, ok := p.DefragTarget(8)
+	if !ok || lo != 160 || free != 4 {
+		t.Fatalf("DefragTarget = (%d, %d, %v), want the anchored window (160, 4, true): a run the anchor state still references was counted", lo, free, ok)
+	}
+}

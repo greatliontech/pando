@@ -291,7 +291,7 @@ func TestScanCandsRespectCursor(t *testing.T) {
 	// Force the gate open (white-box): the test pins the cursor
 	// bound, not anchoring — a fresh retirement would otherwise sit
 	// above the anchor and vanish for the wrong reason.
-	p.gateAnchor, p.gatePins = p.meta.Seq+1, nil
+	p.gateAnchor, p.gatePins, p.gateValid = p.meta.Seq+1, nil, true
 	p.buildScanCands()
 	if len(p.scanCands) == 0 {
 		t.Fatal("no candidates at all: the second multi-unit entry must be offered")

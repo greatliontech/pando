@@ -46,8 +46,6 @@ independent. (What has landed or been retired is git's history.)
   contract), nil-by-construction in the segregated and buffered
   layouts; the `interfaces.go` "caller routes them to Retire"
   sentence describes a contract nothing exercises.
-- **`ensureGate()`**: the gate-validity cluster appears verbatim at
-  three sites (`rpl.go` x2, `defrag.go`).
 - **`maintWindow` lacks the frontier clamp** every other pool judge
   runs (`clipHi`) — a belt gap foreclosed by doRelease's run split;
   one call closes it. (Sibling probe gap, PERF-ONLY: over-normalizing

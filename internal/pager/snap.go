@@ -231,6 +231,22 @@ func (p *Pager) reclaimGate() (anchor uint64, pins []uint64) {
 	return p.anchor, pins
 }
 
+// gate returns the batch's reclaim gate — the anchor and the pin set
+// the listed-entry judges read: the FIFO chase, the targeted take,
+// the defrag circuit — memoized on first use and reused for the rest
+// of the batch; compose invalidates it (evalAllocTracking). Pins move
+// at any time and nothing refreshes the memo when they do: staleness
+// within a batch is safe, per reclaimGate — a new pin lands on the
+// newest published state, which no consumable entry references, and
+// a release seen late only defers a free.
+func (p *Pager) gate() (anchor uint64, pins []uint64) {
+	if !p.gateValid {
+		p.gateAnchor, p.gatePins = p.reclaimGate()
+		p.gateValid = true
+	}
+	return p.gateAnchor, p.gatePins
+}
+
 // ReclaimFloor is the largest seq whose retired pages are reusable:
 // min(anchor, oldest pinned snapshot's seq). Reached from the write
 // path directly and from parallel-apply workers via allocSpan's

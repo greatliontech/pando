@@ -71,13 +71,9 @@ func (p *Pager) defragScan(window int) (map[node.UnitID]int, int) {
 			add(r.first, r.n)
 		}
 	}
-	if !p.gateValid {
-		p.gateAnchor, p.gatePins = p.reclaimGate()
-		p.gateValid = true
-	}
-	anchor, pins := p.gateAnchor, p.gatePins
+	anchor, pins := p.gate()
 	p.walkListed(p.cursorSeg, p.cursorEnt, func(e rplEntry) {
-		if e.seq > anchor || pinBlocked(e, pins) {
+		if gateBlocks(e, anchor, pins) {
 			return
 		}
 		add(e.first, int(e.count))
