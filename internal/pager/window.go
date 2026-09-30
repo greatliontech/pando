@@ -56,29 +56,23 @@ import (
 //   - the windowedVFS assertion (AllocWindowFrames): does this VFS
 //     carry the capability? A plain vfs falls back to the slab path
 //     with identical semantics.
-//   - forceSlab (below): should this RUN refuse windows? A
-//     measurement and refusal-path override, set only by benchmarks
-//     and the refusal tests.
+//   - the pager's forceSlab (Options): should this PAGER refuse
+//     windows? A measurement and refusal-path override, set only by
+//     benchmarks and the refusal tests, per pager.
 //
 // The test-side memVFS.noWindows sits one level deeper still: an
 // implementing vfs whose WindowOpen refuses, exercising a
 // VFS-returned open failure and its pool-return path — the arm none
 // of the three above reach.
 
-// forceSlab, set by benchmarks, refuses every window so the slab path
-// can be measured against the window path on the same builder.
-var forceSlab = false
-
 // windowExtentMin is the extent size at which AllocExtent takes the
 // window path: below it the run fits recycled slab buffers and the
 // window's two syscalls (fallocate, mprotect) outweigh the saved copy.
 // Set by quiet-box measurement of both paths on the same writes
 // (recovery: git log -S windowExtentMin -- internal/pager). The
-// variable is the read point so the size-sweep benchmark can lower it;
-// nothing else ever writes it.
+// pager's own copy is the read point so the size-sweep benchmark can
+// lower it per pager (Options); nothing else ever changes it.
 const windowExtentMin = 64 << 10
-
-var windowExtentMinVar uint64 = windowExtentMin
 
 // AllocWindowRun allocates n physically consecutive pages whose
 // writable buffer is the mapping itself, under an open write window.
@@ -97,7 +91,7 @@ func (p *Pager) AllocWindowRun(n int) (node.UnitID, []byte, bool) {
 // frame at window close. AllocWindowRun's fallback contract applies.
 func (p *Pager) AllocWindowFrames(frames, frameUnits int) (node.UnitID, []byte, bool) {
 	n := frames * frameUnits
-	if !vfsWindowsEnabled || forceSlab {
+	if !vfsWindowsEnabled || p.forceSlab {
 		return 0, nil, false
 	}
 	wv, ok := p.f.(windowedVFS)

@@ -12,10 +12,8 @@ import (
 // full through the given allocation path — the bulk-load I/O shape —
 // on the real vfs. Reports ns/op and MB/s of payload.
 func benchRunCommit(b *testing.B, slab bool) {
-	forceSlab = slab
-	defer func() { forceSlab = false }()
 	const runs, runPages = 16, 32
-	p, err := Open(filepath.Join(b.TempDir(), "w.db"), Options{MaxSize: 1 << 30})
+	p, err := Open(filepath.Join(b.TempDir(), "w.db"), Options{MaxSize: 1 << 30, forceSlab: slab})
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -63,12 +61,7 @@ func BenchmarkRunCommit(b *testing.B) {
 // locates windowExtentMin. The window threshold is bypassed here so
 // every size can take either path.
 func benchExtentCommit(b *testing.B, slab bool, size int) {
-	forceSlab = slab
-	defer func() { forceSlab = false }()
-	saved := windowExtentMinVar
-	windowExtentMinVar = 0
-	defer func() { windowExtentMinVar = saved }()
-	p, err := Open(filepath.Join(b.TempDir(), "e.db"), Options{MaxSize: 1 << 30})
+	p, err := Open(filepath.Join(b.TempDir(), "e.db"), Options{MaxSize: 1 << 30, forceSlab: slab, windowExtentMin: 1})
 	if err != nil {
 		b.Fatal(err)
 	}

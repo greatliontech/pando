@@ -80,8 +80,15 @@ independent. (What has landed or been retired is git's history.)
   whole-fresh-page fill, which is why they were not folded onto it;
   a `dirtyWindow` helper (with the gap fill as its narrower form)
   would name the distinction.
-- **`forceSlab` is a mutable package global** with defer-restore at
-  three test sites — safe only because no caller is parallel.
+
+- **Two more package-level mutable test seams in the pager**:
+  `poisonRecycled` (`internal/pager/pager.go`), set process-wide by
+  the crash harness's `init` so every pager test runs poisoned —
+  never raced, but the same shape as a per-pager knob, and moving it
+  would have each test opt in; and `flock` (`internal/pager/vfs.go`),
+  a mutable syscall seam defer-restored by the lock tests, safe only
+  while nothing runs in parallel — the injected VFS is its natural
+  home.
 
 ## Spec-tier candidates (relayed from reviews; spec wins by default)
 

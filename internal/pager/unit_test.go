@@ -646,7 +646,7 @@ func TestWindowCrashSubsetSweep(t *testing.T) {
 			for gen := 1; gen <= 3; gen++ {
 				root, ok, err := commitWin(p, gen)
 				if !ok {
-					if vfsWindowsEnabled && !forceSlab {
+					if vfsWindowsEnabled {
 						t.Fatalf("window path refused (pages %d, unit %d) with windows enabled", pages, unitSize)
 					}
 					// Windows are compiled out (the dst build): the
@@ -728,7 +728,7 @@ func TestWindowCrashSubsetSweep(t *testing.T) {
 // another name); window bytes reach the draws only because WindowOpen
 // marks its range dirty.
 func TestSubsetModelCoversWindowWrites(t *testing.T) {
-	if !vfsWindowsEnabled || forceSlab {
+	if !vfsWindowsEnabled {
 		t.Skipf("window path disabled in this build; the window arm is memVFS-only")
 	}
 	divergent := func(v *memVFS) bool {

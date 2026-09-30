@@ -85,6 +85,17 @@ type Options struct {
 	// VFS overrides the OS seam (tests inject faults); nil selects
 	// the real filesystem via OpenOSVFS.
 	VFS VFS
+
+	// forceSlab makes this pager refuse every map-write window so the
+	// slab path can be measured against the window path on the same
+	// builder, and its refusal path exercised — a benchmark and test
+	// knob, per pager, never a build or process setting.
+	forceSlab bool
+	// windowExtentMin overrides the extent size from which AllocExtent
+	// takes the window path (0 keeps the measured default): the
+	// size-sweep benchmark lowers it so every size can take either
+	// path.
+	windowExtentMin uint64
 }
 
 const (
@@ -133,6 +144,10 @@ type Pager struct {
 	meta file.Meta // the last durable commit's meta
 
 	checksums bool
+	// forceSlab and windowExtentMin are the window path's per-pager
+	// knobs (Options; window.go).
+	forceSlab       bool
+	windowExtentMin uint64
 
 	highWater node.UnitID // first unallocated page id
 	frozen    node.UnitID // savepoint frontier for fresh pages: below it shadows, not mutates
@@ -398,6 +413,9 @@ var ErrPageDigest = errors.New("pager: page digest mismatch")
 // delete and recreate.
 func Open(path string, opt Options) (*Pager, error) {
 	unitExplicit := opt.UnitSize != 0
+	if opt.windowExtentMin == 0 {
+		opt.windowExtentMin = windowExtentMin
+	}
 	if opt.UnitSize == 0 {
 		opt.UnitSize = defaultUnitSize
 	}
@@ -429,19 +447,21 @@ func Open(path string, opt Options) (*Pager, error) {
 		return nil, err
 	}
 	p := &Pager{
-		f:            v,
-		unitSize:     opt.UnitSize,
-		unitExplicit: unitExplicit,
-		maxSize:      opt.MaxSize,
-		fileSize:     size,
-		checksums:    opt.Checksums,
-		anchored:     opt.Anchored,
-		hints:        opt.Hints,
-		dirty:        map[node.UnitID][]byte{},
-		exempt:       map[node.UnitID]struct{}{},
-		sinceReused:  map[node.UnitID]struct{}{},
-		winPages:     map[node.UnitID]struct{}{},
-		allocSeqs:    map[node.UnitID]uint64{},
+		f:               v,
+		unitSize:        opt.UnitSize,
+		unitExplicit:    unitExplicit,
+		maxSize:         opt.MaxSize,
+		fileSize:        size,
+		checksums:       opt.Checksums,
+		anchored:        opt.Anchored,
+		forceSlab:       opt.forceSlab,
+		windowExtentMin: opt.windowExtentMin,
+		hints:           opt.Hints,
+		dirty:           map[node.UnitID][]byte{},
+		exempt:          map[node.UnitID]struct{}{},
+		sinceReused:     map[node.UnitID]struct{}{},
+		winPages:        map[node.UnitID]struct{}{},
+		allocSeqs:       map[node.UnitID]uint64{},
 	}
 	p.liveFileSize.Store(size)
 	if size == 0 {
@@ -918,7 +938,7 @@ func (p *Pager) register(id node.UnitID, n, frame int, reused bool, buf []byte) 
 func (p *Pager) AllocExtent(contentLen uint64) (node.UnitID, []byte, []byte) {
 	pages := node.ExtentRunUnits(p.unitSize, contentLen)
 	id, buf, windowed := node.UnitID(0), []byte(nil), false
-	if contentLen >= windowExtentMinVar {
+	if contentLen >= p.windowExtentMin {
 		id, buf, windowed = p.AllocWindowRun(pages)
 	}
 	if !windowed {

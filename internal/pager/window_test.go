@@ -127,6 +127,19 @@ func TestWindowExtentRouting(t *testing.T) {
 		}
 	}
 	p.Abort()
+	// The per-pager threshold override: a pager opened with the
+	// threshold at one byte routes the same sub-threshold extent
+	// through the window — the size sweep's premise, pinned.
+	lp, err := Open("", Options{MaxSize: 1 << 24, VFS: newMemVFS(), windowExtentMin: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lp.Close()
+	low, _, _ := lp.AllocExtent(windowExtentMin - 1)
+	if _, w := lp.winPages[low]; !w {
+		t.Fatal("the lowered threshold did not route a sub-threshold extent through the window")
+	}
+	lp.Abort()
 }
 
 // extPages is the page count of an extent run for n content bytes.
@@ -595,13 +608,19 @@ func TestWindowRefusalPaths(t *testing.T) {
 		t.Fatal(err)
 	}
 	hw := p.highWater
-	forceSlab = true
-	defer func() { forceSlab = false }()
-	if _, _, ok := p.AllocWindowRun(2); ok {
+	// The pager-level refusal: a sibling pager opened with forceSlab
+	// on its own memVFS refuses with nothing allocated.
+	fv := newMemVFS()
+	fp, err := Open("", Options{MaxSize: 1 << 24, VFS: fv, forceSlab: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fp.Close()
+	fhw := fp.highWater
+	if _, _, ok := fp.AllocWindowRun(2); ok {
 		t.Fatal("window opened under forceSlab")
 	}
-	forceSlab = false
-	if p.highWater != hw || v.openWins != 0 || len(p.batchAllocs) != 0 {
+	if fp.highWater != fhw || fv.openWins != 0 || len(fp.batchAllocs) != 0 {
 		t.Fatal("refused window left allocation state behind")
 	}
 	// Past MaxSize: MaxSize/pageSize pages minus the meta head, plus one.
