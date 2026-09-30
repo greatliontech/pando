@@ -354,3 +354,33 @@ func TestBufferedBoundsWiden(t *testing.T) {
 		t.Fatal("bounds never moved from the empty sentinel")
 	}
 }
+
+// TestSidecarLinkGuardsRefuseForeign: the chain-link accessors on a
+// page that is not a typed sidecar — zeroed, or a buffered branch page
+// — answer the chain end and refuse the write byte-untouched; the
+// control links a real sidecar.
+func TestSidecarLinkGuardsRefuseForeign(t *testing.T) {
+	cfg := sidecarConfig(false)
+	for _, f := range []struct {
+		name string
+		page []byte
+	}{
+		{"zeroed", make([]byte, cfg.PageSize)},
+		{"buffered branch", newBufferedPage(t, cfg)},
+	} {
+		snap := bytes.Clone(f.page)
+		if got := SidecarNext(f.page); got != 0 {
+			t.Fatalf("%s: SidecarNext = %#x, want 0", f.name, got)
+		}
+		if SetSidecarNext(f.page, 0x7172737475767778) {
+			t.Fatalf("%s: SetSidecarNext accepted a foreign page", f.name)
+		}
+		if !bytes.Equal(f.page, snap) {
+			t.Fatalf("%s: a refused link accessor mutated the page", f.name)
+		}
+	}
+	side := newEmptySidecar(cfg)
+	if !SetSidecarNext(side, 0x7172737475767778) || SidecarNext(side) != 0x7172737475767778 {
+		t.Fatal("control: the link on a typed sidecar did not round-trip")
+	}
+}

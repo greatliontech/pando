@@ -2,6 +2,7 @@ package tree
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"math/rand/v2"
 	"sort"
@@ -713,5 +714,54 @@ func TestRangeDeleteChainConservation(t *testing.T) {
 		if n := m.retired[id]; n != 1 {
 			t.Fatalf("page %d (type %#x) retired %d times after full-range delete — a leaked chain page", id, node.TypeOf(m.Unit(id)), n)
 		}
+	}
+}
+
+// TestDeleteRangeRootCollapseTypesPromotedChild: the zero-separator
+// root chain collapses onto the promoted child, a page the range walk
+// never typed when its subtree lay outside the range. A child whose
+// type byte is neither node kind is corrupt: the collapse must refuse
+// it — never retire it and install its ptr0 bytes as the root. The
+// corrupt child is shaped so an untyped collapse would SUCCEED: a
+// zero-separator branch under a foreign type byte whose ptr0 names a
+// page this delete itself retires, still readable under the pager's
+// count-only retire — the collapse would retire the corrupt child,
+// install that page as the root and return nil: ptr0's subtree lost
+// and the deleted keys resurrected on a released page.
+func TestDeleteRangeRootCollapseTypesPromotedChild(t *testing.T) {
+	cfg := node.Config{PageSize: 4096, GroupTarget: 16}
+	for _, lc := range layoutCases() {
+		t.Run(lc.name, func(t *testing.T) {
+			m, tr := buildSmallTree(t, cfg, lc, 2000)
+			root := m.Unit(tr.Root())
+			if node.TypeOf(root) != lc.branch.Type() || lc.branch.SepCount(&cfg, root) < 1 {
+				t.Fatal("test premise broken: the root is not a branch over several children")
+			}
+			// Delete everything from the first separator up: only
+			// ptr0's subtree survives and the root collapses onto it.
+			var kb []byte
+			sep0 := lc.branch.SepAt(&cfg, root, 0, &kb)
+			lo := bytes.Clone(sep0.Key)
+			child := lc.branch.Ptr0(&cfg, root)
+			cb := m.arenaAt(child)
+			if lc.branch.Build(&cfg, cb, nil, sep0.Ptr) != 0 {
+				t.Fatal("empty branch build")
+			}
+			cb[0] = 0x7f // neither node kind
+			snap := bytes.Clone(cb)
+			err := tr.DeleteRange(lo, nil)
+			if !errors.Is(err, ErrCorrupt) {
+				t.Fatalf("DeleteRange = %v, want ErrCorrupt", err)
+			}
+			if m.retired[child] != 0 {
+				t.Fatal("the collapse retired the corrupt child before typing it")
+			}
+			if tr.Root() == sep0.Ptr {
+				t.Fatal("the collapse installed the corrupt child's ptr0 as the root")
+			}
+			if !bytes.Equal(m.arenaAt(child), snap) {
+				t.Fatal("the corrupt child was rewritten")
+			}
+		})
 	}
 }

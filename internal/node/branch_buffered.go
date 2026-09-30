@@ -58,6 +58,20 @@ const (
 	flagFenceArmed    = 0x04
 )
 
+// linked reports whether an owned buffered page carries a sidecar link
+// (flagBufferSidecar): the sidecar-id field is present below the fence
+// block and the in-page run is the newest of a chain.
+func linked(page []byte) bool { return page[1]&flagBufferSidecar != 0 }
+
+// fenced reports whether an owned buffered page carries the fence block
+// (flagBufferFence) directly below the pointer array.
+func fenced(page []byte) bool { return page[1]&flagBufferFence != 0 }
+
+// armed reports whether a fenced page's fence band holds valid
+// bounds (flagFenceArmed): set by the first widen, cleared by a reset;
+// an unarmed fence never skips.
+func armed(page []byte) bool { return page[1]&flagFenceArmed != 0 }
+
 // Msg is one buffered write awaiting application further down the tree.
 type Msg struct {
 	Op       byte
@@ -102,10 +116,10 @@ func bufBase(c *Config, page []byte) int {
 func bufWindow(c *Config, page []byte) (lo, hi int, ok bool) {
 	lo = pageDataEnd(page)
 	hi = bufBase(c, page)
-	if page[1]&flagBufferFence != 0 {
+	if fenced(page) {
 		hi -= fenceBlock
 	}
-	if page[1]&flagBufferSidecar != 0 {
+	if linked(page) {
 		hi -= 8
 	}
 	return lo, hi, hi-4 >= lo
@@ -186,7 +200,7 @@ func fenceReset(page []byte, fb int) {
 
 func fenceWiden(page []byte, fb int, key []byte) {
 	kf := key[:min(len(key), fenceLen)]
-	first := page[1]&flagFenceArmed == 0
+	first := !armed(page)
 	page[1] |= flagFenceArmed
 	if first || bytes.Compare(kf, page[fb+2:fb+2+int(page[fb])]) < 0 {
 		page[fb] = uint8(copy(page[fb+2:fb+2+fenceLen], kf))
@@ -200,7 +214,7 @@ func fenceWiden(page []byte, fb int, key []byte) {
 // never skips. Prefix conservatism: above-max compares only the prefix
 // bytes, below-min the full forms.
 func fenceSkip(page []byte, fb int, key []byte) bool {
-	if page[1]&flagFenceArmed == 0 {
+	if !armed(page) {
 		return false
 	}
 	kf := key[:min(len(key), fenceLen)]
@@ -229,7 +243,7 @@ func (l BranchBuffered) Build(c *Config, page []byte, ps []Sep, p0 UnitID) int {
 func initBuffer(c *Config, page []byte) {
 	if _, hi, ok := bufWindow(c, page); ok {
 		runReset(page, hi)
-		if page[1]&flagBufferFence != 0 {
+		if fenced(page) {
 			fenceReset(page, fenceOff(c, page))
 		}
 	}
@@ -237,7 +251,7 @@ func initBuffer(c *Config, page []byte) {
 
 // BufferCount returns the number of buffered messages.
 func (l BranchBuffered) BufferCount(c *Config, page []byte) int {
-	if pageType(page) != l.Type() {
+	if !owns(page, l.Type()) {
 		return 0
 	}
 	_, hi, ok := bufWindow(c, page)
@@ -251,7 +265,7 @@ func (l BranchBuffered) BufferCount(c *Config, page []byte) int {
 // carries no buffer): the tree must drain. The page is unmutated on
 // false.
 func (l BranchBuffered) AppendMessage(c *Config, page []byte, m Msg) bool {
-	if pageType(page) != l.Type() {
+	if !owns(page, l.Type()) {
 		return false
 	}
 	lo, hi, ok := bufWindow(c, page)
@@ -261,7 +275,7 @@ func (l BranchBuffered) AppendMessage(c *Config, page []byte, m Msg) bool {
 	if !runAppend(page, lo, hi, m) {
 		return false
 	}
-	if page[1]&flagBufferFence != 0 {
+	if fenced(page) {
 		fenceWiden(page, fenceOff(c, page), m.Key)
 	}
 	widenSuffixBoundsKey(c, page, m.Key)
@@ -271,14 +285,14 @@ func (l BranchBuffered) AppendMessage(c *Config, page []byte, m Msg) bool {
 // BufferRead returns the newest buffered message for key, consulting the
 // fence first when present.
 func (l BranchBuffered) BufferRead(c *Config, page []byte, key []byte) (Msg, bool) {
-	if pageType(page) != l.Type() {
+	if !owns(page, l.Type()) {
 		return Msg{}, false
 	}
 	lo, hi, ok := bufWindow(c, page)
 	if !ok {
 		return Msg{}, false
 	}
-	if page[1]&flagBufferFence != 0 && fenceSkip(page, fenceOff(c, page), key) {
+	if fenced(page) && fenceSkip(page, fenceOff(c, page), key) {
 		return Msg{}, false
 	}
 	return runSearch(page, lo, hi, key)
@@ -306,10 +320,10 @@ func SidecarAt(c *Config, side []byte, i int) Msg {
 // be rewritten, so the tree collects messages read-only, resets the
 // (writable) branch page here, and retires the sidecar wholesale.
 func (l BranchBuffered) ResetBuffer(c *Config, page []byte) (side UnitID, hadSide bool) {
-	if pageType(page) != l.Type() {
+	if !owns(page, l.Type()) {
 		return 0, false
 	}
-	if page[1]&flagBufferSidecar != 0 {
+	if linked(page) {
 		side, hadSide = UnitID(le.Uint64(page[sidOff(c, page):])), true
 		page[1] &^= flagBufferSidecar
 	}
@@ -329,7 +343,7 @@ func (l BranchBuffered) ResetBuffer(c *Config, page []byte) (side UnitID, hadSid
 // (its delivery splices separators into the page mid-drain, which
 // in-place mutating drains cannot survive).
 func (l BranchBuffered) DrainBuffer(c *Config, page []byte, sink func(Msg)) {
-	if pageType(page) != l.Type() || page[1]&flagBufferSidecar != 0 {
+	if !owns(page, l.Type()) || linked(page) {
 		return
 	}
 	lo, hi, ok := bufWindow(c, page)
@@ -347,7 +361,7 @@ func (l BranchBuffered) DrainBuffer(c *Config, page []byte, sink func(Msg)) {
 // below the fence block when one is present.
 func sidOff(c *Config, page []byte) int {
 	off := bufBase(c, page) - 8
-	if page[1]&flagBufferFence != 0 {
+	if fenced(page) {
 		off -= fenceBlock
 	}
 	return off
@@ -355,7 +369,7 @@ func sidOff(c *Config, page []byte) int {
 
 // Sidecar returns the linked sidecar page id, if any.
 func (l BranchBuffered) Sidecar(c *Config, page []byte) (UnitID, bool) {
-	if pageType(page) != l.Type() || page[1]&flagBufferSidecar == 0 {
+	if !owns(page, l.Type()) || !linked(page) {
 		return 0, false
 	}
 	return UnitID(le.Uint64(page[sidOff(c, page):])), true
@@ -367,10 +381,10 @@ func (l BranchBuffered) Sidecar(c *Config, page []byte) (UnitID, bool) {
 // and a window that stays legal after the 8-byte shrink; false leaves
 // the page unchanged.
 func (l BranchBuffered) SetSidecar(c *Config, page []byte, side []byte, id UnitID) bool {
-	if pageType(page) != l.Type() || page[1]&flagBufferSidecar != 0 {
+	if !owns(page, l.Type()) || linked(page) {
 		return false
 	}
-	if pageType(side) != PageBufferSidecar || SidecarCount(c, side) != 0 || SidecarNext(side) != 0 {
+	if !owns(side, PageBufferSidecar) || SidecarCount(c, side) != 0 || SidecarNext(side) != 0 {
 		return false
 	}
 	if l.BufferCount(c, page) != 0 {
@@ -390,7 +404,7 @@ func (l BranchBuffered) SetSidecar(c *Config, page []byte, side []byte, id UnitI
 // fence block — the wire flag, exported so consumers and tests never
 // hard-code the bit.
 func FenceCarrying(page []byte) bool {
-	return pageType(page) == PageBranchSegBuffer && page[1]&flagBufferFence != 0
+	return owns(page, PageBranchSegBuffer) && fenced(page)
 }
 
 // RelinkSidecar updates the linked sidecar's page id in place — the
@@ -398,7 +412,7 @@ func FenceCarrying(page []byte) bool {
 // contents (and so the buffer window) stay untouched. False when the
 // page carries no sidecar link.
 func (l BranchBuffered) RelinkSidecar(c *Config, page []byte, id UnitID) bool {
-	if pageType(page) != l.Type() || page[1]&flagBufferSidecar == 0 {
+	if !owns(page, l.Type()) || !linked(page) {
 		return false
 	}
 	le.PutUint64(page[sidOff(c, page):], uint64(id))
@@ -408,7 +422,7 @@ func (l BranchBuffered) RelinkSidecar(c *Config, page []byte, id UnitID) bool {
 // ClearSidecar unlinks the sidecar. Both runs must be empty (drained);
 // the caller owns retiring the sidecar page.
 func (l BranchBuffered) ClearSidecar(c *Config, page []byte, side []byte) bool {
-	if pageType(page) != l.Type() || page[1]&flagBufferSidecar == 0 {
+	if !owns(page, l.Type()) || !linked(page) {
 		return false
 	}
 	if SidecarNext(side) != 0 {
@@ -440,7 +454,7 @@ func InitSidecar(c *Config, side []byte) {
 // SidecarNext returns the chain link — the next-older sidecar's page
 // id, 0 at the chain end.
 func SidecarNext(side []byte) UnitID {
-	if pageType(side) != PageBufferSidecar {
+	if !owns(side, PageBufferSidecar) {
 		return 0
 	}
 	return UnitID(le.Uint64(side[headerSize:]))
@@ -450,7 +464,7 @@ func SidecarNext(side []byte) UnitID {
 // page; the caller owns chain-order correctness (the linked page's
 // run must be strictly older).
 func SetSidecarNext(side []byte, id UnitID) bool {
-	if pageType(side) != PageBufferSidecar {
+	if !owns(side, PageBufferSidecar) {
 		return false
 	}
 	le.PutUint64(side[headerSize:], uint64(id))
@@ -459,7 +473,7 @@ func SetSidecarNext(side []byte, id UnitID) bool {
 
 // SidecarCount returns the sidecar run's message count.
 func SidecarCount(c *Config, side []byte) int {
-	if pageType(side) != PageBufferSidecar {
+	if !owns(side, PageBufferSidecar) {
 		return 0
 	}
 	return runCount(side, c.contentEnd())
@@ -468,7 +482,7 @@ func SidecarCount(c *Config, side []byte) int {
 // SidecarRead returns the newest sidecar message for key. The in-page
 // run holds strictly newer messages: callers consult BufferRead first.
 func SidecarRead(c *Config, side []byte, key []byte) (Msg, bool) {
-	if pageType(side) != PageBufferSidecar {
+	if !owns(side, PageBufferSidecar) {
 		return Msg{}, false
 	}
 	return runSearch(side, sidecarRunLo, c.contentEnd(), key)
@@ -481,8 +495,8 @@ func SidecarRead(c *Config, side []byte, key []byte) (Msg, bool) {
 // cannot absorb the spill or m alone cannot fit the empty in-page
 // window: a drain is required.
 func (l BranchBuffered) SpillMessage(c *Config, page []byte, side []byte, sc *Scratch, m Msg) bool {
-	if pageType(page) != l.Type() || page[1]&flagBufferSidecar == 0 ||
-		pageType(side) != PageBufferSidecar {
+	if !owns(page, l.Type()) || !linked(page) ||
+		!owns(side, PageBufferSidecar) {
 		return false
 	}
 	lo, hi, ok := bufWindow(c, page)
@@ -543,7 +557,7 @@ func (l BranchBuffered) SpillMessage(c *Config, page []byte, side []byte, sc *Sc
 	if !runAppend(page, lo, hi, m) {
 		panic("node: append to emptied in-page run failed despite fit check")
 	}
-	if page[1]&flagBufferFence != 0 {
+	if fenced(page) {
 		fenceWiden(page, fenceOff(c, page), m.Key)
 	}
 	widenSuffixBoundsKey(c, page, m.Key)
@@ -560,8 +574,8 @@ func (l BranchBuffered) SpillMessage(c *Config, page []byte, side []byte, sc *Sc
 // linked and its chain is depth 1 (both refuse chains — the tree
 // tier owns chain drains); ClearSidecar unlinks it.
 func (l BranchBuffered) DrainSpilled(c *Config, page []byte, side []byte, sc *Scratch, sink func(Msg)) {
-	if pageType(page) != l.Type() || page[1]&flagBufferSidecar == 0 ||
-		pageType(side) != PageBufferSidecar {
+	if !owns(page, l.Type()) || !linked(page) ||
+		!owns(side, PageBufferSidecar) {
 		return
 	}
 	if SidecarNext(side) != 0 {
@@ -622,18 +636,17 @@ func MergeMsgs(dst, older, newer []Msg) []Msg {
 }
 
 // InsertSep splices s in under the buffered-splice contract — the page
-// is this layout's type, carries no linked sidecar (drain merged,
-// unlink, splice, relink — a splice moves the window and the id field
-// with it), and its buffer is empty — then re-initializes the buffer
-// window at the post-splice geometry.
+// carries no linked sidecar (drain merged, unlink, splice, relink — a
+// splice moves the window and the id field with it) and its buffer is
+// empty — then re-initializes the buffer window at the post-splice
+// geometry. The foreign-page guard is the body's: on another layout's
+// page the flags byte and the guarded count read harmlessly and the
+// body refuses untouched.
 func (l BranchBuffered) InsertSep(c *Config, page []byte, s Sep, tc TailCompare) bool {
-	if pageType(page) != l.Type() || page[1]&flagBufferSidecar != 0 {
+	if linked(page) || l.BufferCount(c, page) != 0 {
 		return false
 	}
-	if l.BufferCount(c, page) != 0 {
-		return false
-	}
-	if !segbInsertSepBody(c, page, s, tc) {
+	if !segbInsertSepBody(c, page, l.Type(), s, tc) {
 		return false
 	}
 	initBuffer(c, page)

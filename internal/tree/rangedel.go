@@ -52,7 +52,15 @@ func (t *Tree) DeleteRange(lo, hi []byte) error {
 		if err != nil {
 			return t.poison(err)
 		}
-		if node.TypeOf(b) == t.leaf.Type() || node.Count(b) != 0 {
+		// The chain's next page is the promoted child, untyped by the
+		// walk when its subtree lay outside the range: classify it
+		// before any layout reads it — a page that is neither node
+		// kind is corrupt, never a branch to retire and unwrap.
+		isLeaf, err := t.nodeKind(t.root, b)
+		if err != nil {
+			return t.poison(err)
+		}
+		if isLeaf || node.Count(b) != 0 {
 			break
 		}
 		if t.bb != nil {

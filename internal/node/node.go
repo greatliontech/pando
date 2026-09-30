@@ -555,13 +555,27 @@ func Count(p []byte) int { return int(le.Uint16(p[2:])) }
 // Header accessors. DataEnd names the byte where the last group ends;
 // groups pack contiguously in table order from contentStart.
 
-func pageType(p []byte) byte       { return p[0] }
-func pageCount(p []byte) int       { return int(le.Uint16(p[2:])) }
-func pageRestarts(p []byte) int    { return int(le.Uint16(p[4:])) }
-func pageDataEnd(p []byte) int     { return int(le.Uint16(p[6:])) }
-func vbase(p []byte) int           { return int(le.Uint16(p[8:])) }
-func putVBase(p []byte, v int)     { le.PutUint16(p[8:], uint16(v)) }
-func putPageType(p []byte, t byte) { p[0] = t }
+func pageType(p []byte) byte { return p[0] }
+
+// owns reports whether page carries layout type t — the foreign-page
+// guard on the entry points that take a page the tree tier has not
+// already typed: the header-only walks (children, extent references
+// and remaps), the buffer and sidecar operations, the splices and
+// SetChild. On a page of another layout, or an unbuilt one, those
+// answer empty, refuse with the page untouched, or — SetChild, the
+// one write with no empty answer — panic as a wiring fault. The
+// other entry points — Descend, DescendIdx, Ptr0, SepCount, SepAt,
+// DecodeAll, BufferAt, and the leaf search, insert and delete — carry
+// no guard: the tree tier types every page it fetches before
+// dispatching to a layout, which is where REQ-format-page-type's
+// rejection lives.
+func owns(page []byte, t byte) bool { return pageType(page) == t }
+func pageCount(p []byte) int        { return int(le.Uint16(p[2:])) }
+func pageRestarts(p []byte) int     { return int(le.Uint16(p[4:])) }
+func pageDataEnd(p []byte) int      { return int(le.Uint16(p[6:])) }
+func vbase(p []byte) int            { return int(le.Uint16(p[8:])) }
+func putVBase(p []byte, v int)      { le.PutUint16(p[8:], uint16(v)) }
+func putPageType(p []byte, t byte)  { p[0] = t }
 
 func putHeader(p []byte, count, restarts, dataEnd int) {
 	le.PutUint16(p[2:], uint16(count))

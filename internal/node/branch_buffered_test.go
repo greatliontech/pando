@@ -1897,3 +1897,26 @@ func TestDrainSpilledNeverReadsPastARun(t *testing.T) {
 		})
 	}
 }
+
+// TestFenceCarryingRequiresBufferedType: the exported fence flag reads
+// only through the buffered type — a segregated page whose flags byte
+// carries the bit is not fence-carrying; a fenced buffered page is.
+func TestFenceCarryingRequiresBufferedType(t *testing.T) {
+	cfg := testConfig(0)
+	seg := make([]byte, cfg.PageSize)
+	if (BranchSegregated{}).Build(cfg, seg, []Sep{{Key: []byte("m"), Ptr: 1}}, 7) != 1 {
+		t.Fatal("segregated build")
+	}
+	seg[1] |= flagBufferFence
+	if FenceCarrying(seg) {
+		t.Fatal("a segregated page with the fence bit set reported fence-carrying")
+	}
+	fenced := testConfig(0)
+	fenced.BufferFence = true
+	if !FenceCarrying(newBufferedPage(t, fenced)) {
+		t.Fatal("control: a fenced buffered page is not fence-carrying")
+	}
+	if FenceCarrying(newBufferedPage(t, cfg)) {
+		t.Fatal("control: an unfenced buffered page reported fence-carrying")
+	}
+}

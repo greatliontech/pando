@@ -370,3 +370,52 @@ func TestChildrenProperty(t *testing.T) {
 		}
 	}
 }
+
+// TestLeafExtentWalksRefuseForeign: each leaf layout's extent walk and
+// remap on the OTHER layout's page — built with a key extent and two
+// value extents — enumerate nothing and rewrite nothing, byte-untouched;
+// the owner's walk is the control.
+func TestLeafExtentWalksRefuseForeign(t *testing.T) {
+	type leafExt interface {
+		Type() byte
+		Build(c *Config, page []byte, es []Entry) int
+		ExtentRefs(c *Config, page []byte, keyExt func(KeyExtentRef), valExt func(ExtentRef))
+		RemapExtents(c *Config, page []byte, remap func(UnitID) (UnitID, bool)) int
+	}
+	layouts := []leafExt{LeafInterleaved{}, LeafSegregated{}}
+	cfg := testConfig(0)
+	cfg.InlineT = 64
+	for _, owner := range layouts {
+		store := extStore{}
+		full := append(bytes.Repeat([]byte{0x51}, cfg.inlineT()), []byte("tail-bytes")...)
+		ovf := store.addKey(cfg, full, nil, 0xEE)
+		ovf.ValExt = &ExtentRef{Page: 0xEF, Len: 777}
+		es := []Entry{{Key: []byte("aaa"), ValExt: &ExtentRef{Page: 0xE0, Len: 42}}, ovf}
+		page := make([]byte, cfg.PageSize)
+		if owner.Build(cfg, page, es) != 2 {
+			t.Fatalf("%#x: build failed", owner.Type())
+		}
+		refs := 0
+		owner.ExtentRefs(cfg, page, func(KeyExtentRef) { refs++ }, func(ExtentRef) { refs++ })
+		if refs != 3 {
+			t.Fatalf("%#x: control enumerated %d refs, want 3", owner.Type(), refs)
+		}
+		for _, other := range layouts {
+			if other.Type() == owner.Type() {
+				continue
+			}
+			snap := bytes.Clone(page)
+			n := 0
+			other.ExtentRefs(cfg, page, func(KeyExtentRef) { n++ }, func(ExtentRef) { n++ })
+			if n != 0 {
+				t.Fatalf("%#x walked %d refs on a %#x page", other.Type(), n, owner.Type())
+			}
+			if r := other.RemapExtents(cfg, page, func(id UnitID) (UnitID, bool) { return id + 1, true }); r != 0 {
+				t.Fatalf("%#x remapped %d refs on a %#x page", other.Type(), r, owner.Type())
+			}
+			if !bytes.Equal(page, snap) {
+				t.Fatalf("%#x's refused walk mutated a %#x page", other.Type(), owner.Type())
+			}
+		}
+	}
+}

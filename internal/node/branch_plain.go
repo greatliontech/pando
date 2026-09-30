@@ -157,7 +157,7 @@ func (l BranchPlain) Ptr0(c *Config, page []byte) UnitID { return ptr0(c, page) 
 // out-of-range idx is a caller bug and panics: a silent misdirected
 // 8-byte write would corrupt the page.
 func (l BranchPlain) SetChild(c *Config, page []byte, idx int, child UnitID) {
-	if pageType(page) != l.Type() || idx >= pageCount(page) {
+	if !owns(page, l.Type()) || idx >= pageCount(page) {
 		panic(fmt.Sprintf("node: SetChild on type %#x page, idx %d of %d", pageType(page), idx, pageCount(page)))
 	}
 	if idx < 0 {
@@ -200,7 +200,7 @@ func (l BranchPlain) DecodeAll(c *Config, page []byte, kb *[]byte, sink func(s S
 // InsertSep splices s in; false when it does not fit. s.Key must be
 // absent. The page must have been initialized by Build.
 func (l BranchPlain) InsertSep(c *Config, page []byte, s Sep, tc TailCompare) bool {
-	if pageType(page) != l.Type() {
+	if !owns(page, l.Type()) {
 		return false // never Built, or another layout's page
 	}
 	bs := branchStart(c)

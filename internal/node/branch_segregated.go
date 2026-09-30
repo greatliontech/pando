@@ -244,7 +244,7 @@ func (l BranchSegregated) SetChild(c *Config, page []byte, idx int, child UnitID
 // per-layout so a buffered page through the plain layout (or the
 // reverse) still panics as a wiring bug.
 func segbSetChild(c *Config, page []byte, want byte, idx int, child UnitID) {
-	if pageType(page) != want || idx >= pageCount(page) {
+	if !owns(page, want) || idx >= pageCount(page) {
 		panic(fmt.Sprintf("node: SetChild on type %#x page (want %#x), idx %d of %d", pageType(page), want, idx, pageCount(page)))
 	}
 	if idx < 0 {
@@ -299,15 +299,17 @@ func (l BranchSegregated) DecodeAll(c *Config, page []byte, kb *[]byte, sink fun
 // established prefix — the tree rebuilds instead). s.Key must be absent.
 // The page must have been initialized by Build.
 func (l BranchSegregated) InsertSep(c *Config, page []byte, s Sep, tc TailCompare) bool {
-	if pageType(page) != l.Type() {
-		return false // never Built, or another layout's page
-	}
-	return segbInsertSepBody(c, page, s, tc)
+	return segbInsertSepBody(c, page, l.Type(), s, tc)
 }
 
-// segbInsertSepBody is the splice body, shared with the buffered variant
-// (which adds its own preconditions before delegating).
-func segbInsertSepBody(c *Config, page []byte, s Sep, tc TailCompare) bool {
+// segbInsertSepBody is the splice body shared by the segregated family;
+// want is the caller layout's type byte — the foreign-page guard is
+// per layout (the buffered variant adds its own preconditions before
+// delegating). False on a page never Built or of another layout.
+func segbInsertSepBody(c *Config, page []byte, want byte, s Sep, tc TailCompare) bool {
+	if !owns(page, want) {
+		return false
+	}
 	if s.KeyExt != nil || segbHasMarked(c, page) {
 		// Marked cells route through Build: the tree rebuilds the page.
 		return false

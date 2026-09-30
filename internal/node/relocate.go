@@ -62,7 +62,7 @@ func ivlVisitExtRefs(c *Config, page []byte, f func(off int, key bool)) {
 // RemapExtents rewrites every remapped key- and value-extent head id
 // in place, returning the rewrite count.
 func (l LeafInterleaved) RemapExtents(c *Config, page []byte, remap func(UnitID) (UnitID, bool)) int {
-	if pageType(page) != l.Type() {
+	if !owns(page, l.Type()) {
 		return 0
 	}
 	n := 0
@@ -73,7 +73,7 @@ func (l LeafInterleaved) RemapExtents(c *Config, page []byte, remap func(UnitID)
 // ExtentRefs enumerates every extent reference read-only — the
 // maintenance reference scan.
 func (l LeafInterleaved) ExtentRefs(c *Config, page []byte, keyExt func(KeyExtentRef), valExt func(ExtentRef)) {
-	if pageType(page) != l.Type() {
+	if !owns(page, l.Type()) {
 		return
 	}
 	ivlVisitExtRefs(c, page, func(off int, key bool) {
@@ -119,7 +119,7 @@ func segVisitExtRefs(c *Config, page []byte, f func(off int, key bool)) {
 
 // RemapExtents rewrites every remapped extent head id in place.
 func (l LeafSegregated) RemapExtents(c *Config, page []byte, remap func(UnitID) (UnitID, bool)) int {
-	if pageType(page) != l.Type() {
+	if !owns(page, l.Type()) {
 		return 0
 	}
 	n := 0
@@ -129,7 +129,7 @@ func (l LeafSegregated) RemapExtents(c *Config, page []byte, remap func(UnitID) 
 
 // ExtentRefs enumerates every extent reference read-only.
 func (l LeafSegregated) ExtentRefs(c *Config, page []byte, keyExt func(KeyExtentRef), valExt func(ExtentRef)) {
-	if pageType(page) != l.Type() {
+	if !owns(page, l.Type()) {
 		return
 	}
 	segVisitExtRefs(c, page, func(off int, key bool) {
@@ -158,57 +158,55 @@ func segbVisitSepRefs(c *Config, page []byte, f func(off int)) {
 
 // segbRemapSepExtents rewrites remapped separator key-extent head
 // ids over the shared walk.
-func segbRemapSepExtents(c *Config, page []byte, remap func(UnitID) (UnitID, bool)) int {
+func segbRemapSepExtents(c *Config, page []byte, want byte, remap func(UnitID) (UnitID, bool)) int {
+	if !owns(page, want) {
+		return 0
+	}
 	n := 0
 	segbVisitSepRefs(c, page, func(off int) { n += remapAt(page, off, remap) })
 	return n
 }
 
-func segbSepExtentRefs(c *Config, page []byte, keyExt func(KeyExtentRef)) {
+func segbSepExtentRefs(c *Config, page []byte, want byte, keyExt func(KeyExtentRef)) {
+	if !owns(page, want) {
+		return
+	}
 	segbVisitSepRefs(c, page, func(off int) { keyExt(getKeyExt(page[off:])) })
 }
 
 // RemapSepExtents rewrites every remapped separator key-extent head
 // id in place.
 func (l BranchSegregated) RemapSepExtents(c *Config, page []byte, remap func(UnitID) (UnitID, bool)) int {
-	if pageType(page) != l.Type() {
-		return 0
-	}
-	return segbRemapSepExtents(c, page, remap)
+	return segbRemapSepExtents(c, page, l.Type(), remap)
 }
 
 // RemapSepExtents rewrites every remapped separator key-extent head
 // id in place; buffer state (messages, fence, sidecar link) is
 // untouched — the walk never enters the gap.
 func (l BranchBuffered) RemapSepExtents(c *Config, page []byte, remap func(UnitID) (UnitID, bool)) int {
-	if pageType(page) != l.Type() {
-		return 0
-	}
-	return segbRemapSepExtents(c, page, remap)
+	return segbRemapSepExtents(c, page, l.Type(), remap)
 }
 
 // SepExtentRefs enumerates separator key-extent references read-only.
 func (l BranchSegregated) SepExtentRefs(c *Config, page []byte, keyExt func(KeyExtentRef)) {
-	if pageType(page) != l.Type() {
-		return
-	}
-	segbSepExtentRefs(c, page, keyExt)
+	segbSepExtentRefs(c, page, l.Type(), keyExt)
 }
 
 // SepExtentRefs enumerates separator key-extent references read-only;
 // buffer state is untouched — the walk never enters the gap.
 func (l BranchBuffered) SepExtentRefs(c *Config, page []byte, keyExt func(KeyExtentRef)) {
-	if pageType(page) != l.Type() {
-		return
-	}
-	segbSepExtentRefs(c, page, keyExt)
+	segbSepExtentRefs(c, page, l.Type(), keyExt)
 }
 
 // segbChildren is the shared segregated-family child walk: Ptr0
 // first, then the pointer array below the prefix in separator order
 // (REQ-format-segregated-branch; the buffered branch is bit-valid
-// segregated and its buffer never occupies the array).
-func segbChildren(c *Config, page []byte, f func(UnitID)) {
+// segregated and its buffer never occupies the array). want is the
+// caller layout's type byte — the foreign-page guard is per layout.
+func segbChildren(c *Config, page []byte, want byte, f func(UnitID)) {
+	if !owns(page, want) {
+		return
+	}
 	f(ptr0(c, page))
 	ce := c.contentEnd()
 	n := pageCount(page)
@@ -221,19 +219,13 @@ func segbChildren(c *Config, page []byte, f func(UnitID)) {
 // Children walks the child pointers header-only, Ptr0 first then each
 // separator's pointer in order.
 func (l BranchSegregated) Children(c *Config, page []byte, f func(UnitID)) {
-	if pageType(page) != l.Type() {
-		return
-	}
-	segbChildren(c, page, f)
+	segbChildren(c, page, l.Type(), f)
 }
 
 // Children walks the child pointers header-only; buffer state is
 // untouched — the walk never enters the gap.
 func (l BranchBuffered) Children(c *Config, page []byte, f func(UnitID)) {
-	if pageType(page) != l.Type() {
-		return
-	}
-	segbChildren(c, page, f)
+	segbChildren(c, page, l.Type(), f)
 }
 
 // plainVisitSepRefs walks the plain branch's separator ref offsets.
@@ -250,7 +242,7 @@ func plainVisitSepRefs(c *Config, page []byte, f func(off int)) {
 // separator's pointer in order (REQ-format-plain-branch: the pointer
 // trails each cell's separator bytes).
 func (l BranchPlain) Children(c *Config, page []byte, f func(UnitID)) {
-	if pageType(page) != l.Type() {
+	if !owns(page, l.Type()) {
 		return
 	}
 	f(ptr0(c, page))
@@ -262,7 +254,7 @@ func (l BranchPlain) Children(c *Config, page []byte, f func(UnitID)) {
 
 // SepExtentRefs enumerates separator key-extent references read-only.
 func (l BranchPlain) SepExtentRefs(c *Config, page []byte, keyExt func(KeyExtentRef)) {
-	if pageType(page) != l.Type() {
+	if !owns(page, l.Type()) {
 		return
 	}
 	plainVisitSepRefs(c, page, func(off int) { keyExt(getKeyExt(page[off:])) })
@@ -271,7 +263,7 @@ func (l BranchPlain) SepExtentRefs(c *Config, page []byte, keyExt func(KeyExtent
 // RemapSepExtents rewrites every remapped separator key-extent head
 // id in place.
 func (l BranchPlain) RemapSepExtents(c *Config, page []byte, remap func(UnitID) (UnitID, bool)) int {
-	if pageType(page) != l.Type() {
+	if !owns(page, l.Type()) {
 		return 0
 	}
 	n := 0

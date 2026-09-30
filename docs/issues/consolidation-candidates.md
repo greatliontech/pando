@@ -29,12 +29,6 @@ independent. (What has landed or been retired is git's history.)
   bisection (`internal/tree/maint.go`) and `poolExcise`'s range cut
   (`internal/pager/rpl.go`) are structurally similar interval walks —
   lower confidence.
-- **Foreign-page guard predicate**: the `pageType(page) != l.Type()`
-  clause is hand-repeated at every branch-layout entry point
-  (`branch_plain.go`, `branch_segregated.go`, `branch_buffered.go`);
-  one shared predicate would collapse them. Relatedly,
-  `BranchSegregated.InsertSep` and `BranchBuffered.InsertSep` are
-  hand-written guard-plus-delegates over the shared splice body.
 - **One subset rebuild behind every separator removal**: the tree
   removes separators in three places by one motion — rebuild the
   branch from a surviving separator list with a chosen ptr0,
@@ -53,6 +47,12 @@ independent. (What has landed or been retired is git's history.)
   message-carrying buffered page would drop writes, and no node-tier
   guard covers `Build` — so the collapse is one guard both rebuilds
   call, never a deletion.
+- **The tree tier's typed fetch is spelled at four sites**: the
+  page-type dispatch behind REQ-format-page-type — `node.TypeOf(b)`
+  against the expected layout, `ErrCorrupt` on a mismatch — is
+  written out in `tree.go` (the overflow head, the typed fetch, the
+  node-kind switch) and `cursor_merge.go`; one typed-fetch helper
+  would collapse them.
 - **Two tiers of read-only refusal**: `internal/tree`'s own write
   guards (second sentinel) are unreachable through the public
   surface behind the root gate — defense-in-depth or collapse. The
