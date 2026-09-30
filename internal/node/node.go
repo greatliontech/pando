@@ -349,8 +349,38 @@ type Scratch struct {
 	seps   []Sep   // branch rebuild: separator views over blob
 	page   []byte  // rebuild: staging page
 	arena  []byte  // spill merge: flattened message bytes
-	msgs   []Msg   // spill/drain merge: the collected runs (arena views on a spill, page views on a drain)
-	merged []Msg   // spill/drain merge: the merged order
+	msgs   []Msg   // merges: the collected runs (arena views on a spill, page views on a drain or a chain view)
+	merged []Msg   // merges: the merged order (the chain view's ping-pong buffer)
+	bounds []int   // chain view: each collected run's end
+}
+
+// Msgs hands out the scratch's collected-runs buffer emptied, with
+// room for n messages, for the tree tier's chain view. Like Merged
+// and Bounds, its contents are valid only until the scratch's next
+// use — a spill, a drain or another view.
+func (sc *Scratch) Msgs(n int) []Msg {
+	if cap(sc.msgs) < n {
+		sc.msgs = make([]Msg, 0, n)
+	}
+	return sc.msgs[:0]
+}
+
+// Merged hands out the scratch's merged-order buffer emptied, with
+// room for n messages: the chain view's ping-pong buffer.
+func (sc *Scratch) Merged(n int) []Msg {
+	if cap(sc.merged) < n {
+		sc.merged = make([]Msg, 0, n)
+	}
+	return sc.merged[:0]
+}
+
+// Bounds hands out the scratch's run-ends buffer emptied, with room
+// for n runs: where each of the chain view's collected runs ends.
+func (sc *Scratch) Bounds(n int) []int {
+	if cap(sc.bounds) < n {
+		sc.bounds = make([]int, 0, n)
+	}
+	return sc.bounds[:0]
 }
 
 type span struct {

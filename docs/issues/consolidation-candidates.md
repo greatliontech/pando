@@ -15,18 +15,16 @@ independent. (What has landed or been retired is git's history.)
 - **The spill's tail append** (PERF, measured before it lands): the
   spill feeds an already-sorted merged stream through `runAppend`,
   paying a binary search per message where a tail append would do.
-- **The chain drain's k-way merge and the node tier's two-run
-  merge are one ordered merge**: `mergedRunView`
-  (`internal/tree/buffered.go`) merges a sidecar chain's runs and the
-  in-page run oldest-first on equal keys — the same rule `mergeMsgs`
-  (`internal/node/branch_buffered.go`) applies to two runs as
-  slices, encoded the opposite way (strict less-than over runs
-  indexed oldest-first against at-most with the older run on the
-  left); one exported ordered-merge primitive in `node` over
-  collected slices would serve both arities. Relatedly (PERF,
-  measured before it lands), the chain drain re-decodes every live
-  run's head on every output step where the two-run path decodes
-  each message once.
+- **The buffered run's dual return**: `bufferedRun`
+  (`internal/tree/buffered.go`) answers `(nil, count)` for a plain
+  in-page run — callers index `BufferAt` directly — or `(view, len)`
+  for a chain's merged view, pushing a two-way accessor into every
+  caller (the merge cursor's `msgKey` closure among them); one
+  accessor returned by the view would remove that fork.
+- **Two parallel deep-copy loops over buffered messages**:
+  `collectAllMsgs` and `collectMsgs` (`internal/tree/buffered.go`)
+  copy a run's messages out of their pages by the same loop; one
+  copy over whichever run is active would serve both.
 - **Region walks**: `reloWalk.winOverlap`'s window-membership
   bisection (`internal/tree/maint.go`) and `poolExcise`'s range cut
   (`internal/pager/rpl.go`) are structurally similar interval walks —

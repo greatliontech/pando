@@ -527,7 +527,7 @@ func (l BranchBuffered) SpillMessage(c *Config, page []byte, side []byte, sc *Sc
 	if cap(sc.merged) < sN+iN {
 		sc.merged = make([]Msg, 0, sN+iN)
 	}
-	sc.merged = mergeMsgs(sc.merged[:0], sc.msgs[sFirst:sFirst+sN], sc.msgs[iFirst:iFirst+iN])
+	sc.merged = MergeMsgs(sc.merged[:0], sc.msgs[sFirst:sFirst+sN], sc.msgs[iFirst:iFirst+iN])
 	for _, next := range sc.merged {
 		if !runAppend(side, sideLo, sideHi, next) {
 			panic("node: spill merge overflow despite capacity check")
@@ -588,7 +588,7 @@ func (l BranchBuffered) DrainSpilled(c *Config, page []byte, side []byte, sc *Sc
 	for j := 0; j < inCnt; j++ {
 		sc.msgs = append(sc.msgs, runAt(page, lo, hi, j))
 	}
-	sc.merged = mergeMsgs(sc.merged[:0], sc.msgs[:sideCnt], sc.msgs[sideCnt:])
+	sc.merged = MergeMsgs(sc.merged[:0], sc.msgs[:sideCnt], sc.msgs[sideCnt:])
 	for _, m := range sc.merged {
 		sink(m)
 	}
@@ -596,14 +596,15 @@ func (l BranchBuffered) DrainSpilled(c *Config, page []byte, side []byte, sc *Sc
 	initBuffer(c, page)
 }
 
-// mergeMsgs appends to dst the two sorted runs in key order, the
+// MergeMsgs appends to dst the two sorted runs in key order, the
 // older run's message first on equal keys so arrival order survives
-// the merge — the one two-run merge behind the spill (the in-page
-// run into the sidecar) and the drain (both runs to the sink). Slice
+// the merge — the one ordered merge behind the spill (the in-page
+// run into the sidecar), the drain (both runs to the sink) and the
+// tree tier's view of a sidecar chain (folded run by run). Slice
 // form on measurement: an accessor-closure form cost the spill-and-
 // drain cycle 7% (three indirect calls per message); this one is
 // direct indexing and one pass over the merged order.
-func mergeMsgs(dst, older, newer []Msg) []Msg {
+func MergeMsgs(dst, older, newer []Msg) []Msg {
 	i, j := 0, 0
 	for i < len(older) && j < len(newer) {
 		if bytes.Compare(older[i].Key, newer[j].Key) <= 0 {

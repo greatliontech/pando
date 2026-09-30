@@ -2,6 +2,7 @@ package tree
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"math/rand/v2"
 	"strings"
@@ -1003,5 +1004,42 @@ func TestFullestKeptRunRefit(t *testing.T) {
 		if err != nil || !ok || string(v) != want {
 			t.Fatalf("%q = %q,%v,%v want %q", k, v, ok, err, want)
 		}
+	}
+}
+
+// TestLinkedSidecarAtZeroIsCorrupt: a buffered branch whose sidecar
+// flag is set with no page behind it (a stored head of 0) is
+// malformed, and the chain's readers refuse it as corrupt rather
+// than read the in-page run as the whole buffer.
+func TestLinkedSidecarAtZeroIsCorrupt(t *testing.T) {
+	cfg := node.Config{PageSize: 4096, GroupTarget: 16}
+	mb := newMemPager(cfg.PageSize)
+	tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, 0, mb, nil)
+	for i := 0; i < 4000; i++ {
+		if err := tr.Put([]byte(fmt.Sprintf("k%06d", i)), []byte("v")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rootBuf := mb.arenaAt(tr.root)
+	bb := node.BranchBuffered{}
+	if node.TypeOf(rootBuf) != bb.Type() {
+		t.Fatal("harness: root not a buffered branch")
+	}
+	if bb.BufferCount(&tr.cfg, rootBuf) != 0 {
+		bb.ResetBuffer(&tr.cfg, rootBuf)
+	}
+	_, sideBuf := mb.AllocRun(1)
+	clear(sideBuf)
+	node.InitSidecar(&tr.cfg, sideBuf)
+	if !bb.SetSidecar(&tr.cfg, rootBuf, sideBuf, 0) {
+		t.Fatal("harness: SetSidecar refused a head of 0")
+	}
+	tr.gen++
+	if _, err := tr.mergedRunView(rootBuf); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("view of a chain linked at unit 0 = %v, want ErrCorrupt", err)
+	}
+	c := tr.Cursor()
+	if c.Last() || !errors.Is(c.Err(), ErrCorrupt) {
+		t.Fatalf("Last over a chain linked at unit 0: valid=%v err=%v, want ErrCorrupt", c.Valid(), c.Err())
 	}
 }

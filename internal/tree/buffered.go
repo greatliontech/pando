@@ -386,6 +386,12 @@ type chainPage struct {
 
 // chain resolves the sidecar chain from its head id, newest-first.
 func (t *Tree) chain(head node.UnitID) ([]chainPage, error) {
+	if head == 0 {
+		// A linked chain always has a head: the sidecar flag with no
+		// page behind it is a malformed branch, refused like any other
+		// corrupt chain — never read as an empty chain.
+		return nil, fmt.Errorf("%w: sidecar chain linked at unit 0", ErrCorrupt)
+	}
 	var out []chainPage
 	for sid := head; sid != 0; {
 		if len(out) > maxSidecarWalk {
@@ -628,44 +634,51 @@ func (t *Tree) mergedRunView(buf []byte) ([]node.Msg, error) {
 	if err != nil {
 		return nil, err
 	}
-	// runs oldest-first: chain tail .. chain head, then the in-page
-	// run — so an equal-key tie always resolves to the LOWEST index
-	// with the smallest key, which is the oldest holder.
-	type run struct {
-		at  func(i int) node.Msg
-		n   int
-		cur int
+	// The runs oldest-first — chain tail .. chain head, then the
+	// in-page run — collected into the scratch and folded through the
+	// node tier's two-run merge, the accumulated older runs on the
+	// merge's older side each time, so an equal key resolves to its
+	// oldest holder. Each message is decoded once. The fold ping-pongs
+	// between the returned slice and a scratch buffer so it never
+	// writes the one it reads, phased so the last merge lands in the
+	// returned slice; the scratch buffer is touched only past two
+	// runs (a chain deeper than one). Only the returned slice
+	// allocates: the collection and the ping-pong ride the scratch,
+	// which the caller's next spill or view may reuse.
+	total := t.bb.BufferCount(&t.cfg, buf)
+	for _, p := range pages {
+		total += node.SidecarCount(&t.cfg, p.buf)
 	}
-	runs := make([]run, 0, len(pages)+1)
-	total := 0
+	all := t.sc.Msgs(total)
+	bounds := t.sc.Bounds(len(pages) + 1) // each run's end in all, oldest-first
 	for i := len(pages) - 1; i >= 0; i-- {
 		sb := pages[i].buf
-		n := node.SidecarCount(&t.cfg, sb)
-		runs = append(runs, run{at: func(j int) node.Msg { return node.SidecarAt(&t.cfg, sb, j) }, n: n})
-		total += n
-	}
-	n := t.bb.BufferCount(&t.cfg, buf)
-	runs = append(runs, run{at: func(j int) node.Msg { return t.bb.BufferAt(&t.cfg, buf, j) }, n: n})
-	total += n
-	out := make([]node.Msg, 0, total)
-	for len(out) < total {
-		best := -1
-		var bestMsg node.Msg
-		for i := range runs {
-			r := &runs[i]
-			if r.cur >= r.n {
-				continue
-			}
-			m := r.at(r.cur)
-			// Strict < : on equal keys the earliest (oldest) run wins.
-			if best < 0 || bytes.Compare(m.Key, bestMsg.Key) < 0 {
-				best, bestMsg = i, m
-			}
+		for j, n := 0, node.SidecarCount(&t.cfg, sb); j < n; j++ {
+			all = append(all, node.SidecarAt(&t.cfg, sb, j))
 		}
-		runs[best].cur++
-		out = append(out, bestMsg)
+		bounds = append(bounds, len(all))
 	}
-	return out, nil
+	for j, n := 0, t.bb.BufferCount(&t.cfg, buf); j < n; j++ {
+		all = append(all, t.bb.BufferAt(&t.cfg, buf, j))
+	}
+	bounds = append(bounds, len(all))
+	// A linked chain has at least one page, so there is at least one
+	// merge and the result never aliases the scratch.
+	out := make([]node.Msg, 0, total)
+	acc := all[:bounds[0]]
+	merges := len(bounds) - 1
+	target, other := out, []node.Msg(nil)
+	if merges > 1 {
+		other = t.sc.Merged(total)
+		if merges%2 == 0 {
+			target, other = other, target
+		}
+	}
+	for i := 1; i < len(bounds); i++ {
+		acc = node.MergeMsgs(target[:0], acc, all[bounds[i-1]:bounds[i]])
+		target, other = other, acc
+	}
+	return acc, nil
 }
 
 // bufferedRun resolves a branch page's buffered run for read-only
