@@ -160,7 +160,8 @@ otherwise independent; 10 runs ahead of 5.
       own change set through the loop (docs/issues/
       consolidation-candidates.md, Code collapses): the registry
       surface (one layout mapping, one registry walk, one served
-      record, a one-pass record walk); the tree
+      record, a one-pass record walk, one registry construction, the
+      reach walk's own run length, the entry-built tree); the tree
       writer (one weighted-median pivot, the descending searches on
       the shared last-<= walk, kindOfType's unknown-type policy, the
       behind-cursor refusal's single encoding); the branch layouts

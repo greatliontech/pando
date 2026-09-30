@@ -41,7 +41,7 @@ type MaintenanceOptions struct {
 func (db *DB) SweepLeaked() (int, error) {
 	swept := 0
 	err := db.Update(func(tx *Tx) error {
-		mark, err := db.markAcquirable(tx)
+		mark, err := db.markAcquirable()
 		if err != nil {
 			return err
 		}
@@ -103,7 +103,7 @@ func (m *markSet) has(id node.UnitID) bool {
 
 // markAcquirable marks every page reachable from every acquirable
 // state, plus the meta region.
-func (db *DB) markAcquirable(tx *Tx) (*markSet, error) {
+func (db *DB) markAcquirable() (*markSet, error) {
 	mark := newMarkSet(db.p.HighWater())
 	mark.run(0, int(db.p.MetaUnitCount()))
 	states := db.p.MaintStates()
@@ -117,11 +117,10 @@ func (db *DB) markAcquirable(tx *Tx) (*markSet, error) {
 			return nil, err
 		}
 	}
-	// The transaction's own view needs no separate walk: earlier
-	// same-batch updates' state is covered by BatchReach above (their
-	// allocations and retirements), and everything older is committed
-	// state the metas cover.
-	_ = tx
+	// The sweeping transaction's own view needs no separate walk:
+	// earlier same-batch updates' state is covered by the caller's
+	// BatchReach (their allocations and retirements), and everything
+	// older is committed state the metas cover.
 	return mark, nil
 }
 
@@ -131,14 +130,12 @@ func (db *DB) markAcquirable(tx *Tx) (*markSet, error) {
 // reach-marking granularity) — head-only marking would read a live
 // frame's tail units as unreachable and the sweep would free them.
 func (db *DB) markState(m file.Meta, mark *markSet) error {
-	regLeaf, regBranch := tree.RegistryLayouts()
-	cfg := tree.RegistryConfig(db.p.UnitSize(), db.p.Checksums())
 	var reg tree.Tree
-	reg.ResetReader(cfg, regLeaf, regBranch, node.UnitID(m.Root), db.p)
+	db.resetRegistry(&reg, node.UnitID(m.Root), db.p, nil)
 	frames := func(runUnits int) func(node.UnitID) {
 		return func(id node.UnitID) { mark.run(id, runUnits) }
 	}
-	if err := reg.Reach(frames(cfg.FrameUnits()), mark.run); err != nil {
+	if err := reg.Reach(frames(db.registryFrameUnits()), mark.run); err != nil {
 		return err
 	}
 	// nil onUnserved: reachability marking must never skip a tree —
@@ -249,10 +246,9 @@ type ScrubReport struct {
 func (db *DB) Scrub() (ScrubReport, error) {
 	var rep ScrubReport
 	err := db.View(func(tx *Tx) error {
-		regLeaf, regBranch := tree.RegistryLayouts()
-		cfg := tree.RegistryConfig(db.p.UnitSize(), db.p.Checksums())
-		var reg tree.Tree
-		reg.ResetReader(cfg, regLeaf, regBranch, tx.regRoot, tx.r)
+		// The view's own registry reader (tx.reg, over the pinned
+		// snapshot) is the registry the scrub walks.
+		reg := &tx.reg
 		// Every read below goes through the pinned snapshot's mapping
 		// view — never Pager.Page, whose dirty-map probe races the
 		// live write path (a concurrent-map fatal would halt the
@@ -282,10 +278,10 @@ func (db *DB) Scrub() (ScrubReport, error) {
 				rep.Faults = append(rep.Faults, ScrubFault{Err: err})
 			}
 		}
-		scrubTree(&reg, cfg.FrameUnits())
+		scrubTree(reg, db.registryFrameUnits())
 		// Scrub observes: an unservable record is one recorded fault
 		// and the pass continues over the remaining trees.
-		return db.eachTree(&reg, tx.r, func(name string, err error) {
+		return db.eachTree(reg, tx.r, func(name string, err error) {
 			rep.Faults = append(rep.Faults, ScrubFault{Err: fmt.Errorf("tree %q: %w", name, err)})
 		}, func(name string, tcfg node.Config, t *tree.Tree) error {
 			scrubTree(t, tcfg.FrameUnits())

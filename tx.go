@@ -222,13 +222,35 @@ func (tx *Tx) reset(db *DB, r tree.PageReader, w tree.PageWriter, regRoot node.U
 	if tx.open == nil {
 		tx.open = map[string]*Tree{}
 	}
+	db.resetRegistry(&tx.reg, regRoot, r, w)
+}
+
+// registryConfig is the ONE derivation of the registry tree's node
+// configuration from this database's pager: every registry tree —
+// a transaction's, the maintenance passes' — is built on it.
+func (db *DB) registryConfig() node.Config {
+	return tree.RegistryConfig(db.p.UnitSize(), db.p.Checksums())
+}
+
+// registryFrameUnits is the registry tree's node frame length in
+// units — what a whole-run walk over the registry charges per node.
+func (db *DB) registryFrameUnits() int {
+	cfg := db.registryConfig()
+	return cfg.FrameUnits()
+}
+
+// resetRegistry points t at the registry tree rooted at root: a
+// writer through w when w is non-nil (charging the registry's own
+// unit counters), else a reader over r. The one site that composes
+// the registry's layouts, configuration and counters into a tree.
+func (db *DB) resetRegistry(t *tree.Tree, root node.UnitID, r tree.PageReader, w tree.PageWriter) {
 	regLeaf, regBranch := tree.RegistryLayouts()
-	cfg := tree.RegistryConfig(db.p.UnitSize(), db.p.Checksums())
+	cfg := db.registryConfig()
 	if w != nil {
-		tx.reg.ResetWriter(cfg, regLeaf, regBranch, regRoot, w, &db.regUnits)
-	} else {
-		tx.reg.ResetReader(cfg, regLeaf, regBranch, regRoot, r)
+		t.ResetWriter(cfg, regLeaf, regBranch, root, w, &db.regUnits)
+		return
 	}
+	t.ResetReader(cfg, regLeaf, regBranch, root, r)
 }
 
 // resetScoped re-points the transaction at a worker group's shard with
@@ -245,9 +267,7 @@ func (tx *Tx) resetScoped(db *DB, rw tree.PageWriter, regRoot node.UnitID, seq u
 	if tx.open == nil {
 		tx.open = map[string]*Tree{}
 	}
-	regLeaf, regBranch := tree.RegistryLayouts()
-	cfg := tree.RegistryConfig(db.p.UnitSize(), db.p.Checksums())
-	tx.reg.ResetReader(cfg, regLeaf, regBranch, regRoot, rw)
+	db.resetRegistry(&tx.reg, regRoot, rw, nil)
 }
 
 // release returns the transaction's handles to the freelists and

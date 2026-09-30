@@ -11,6 +11,27 @@ retired is git's history.)
 
 ## Code collapses
 
+- **The reach walk reports its own run length**: a node frame's unit
+  run has three sources that must agree — the tree's own `runUnits`,
+  the `node.Config` `eachTree` hands each callback for
+  `FrameUnits()` (its callbacks' only use of it), and
+  `registryFrameUnits` for the registry's walk — and every engine
+  consumer of `Reach` expands each frame head by the length the tree
+  already holds (the tree package's tests count heads or runs and
+  can ignore the reported length). `Reach` reporting
+  `(head, runUnits)` from the tree deletes `registryFrameUnits`, the
+  callback's config parameter and the `frames(runUnits)` closure
+  factories, and makes a run-length/geometry mismatch
+  (REQ-maint-sweep's data-loss class: a live run's tail units marked
+  unreachable) unrepresentable.
+- **A tree built from a catalog entry at one site**: `tx.tree`
+  repeats the writer-if-`tx.w`-else-reader choice `resetRegistry`
+  owns for the registry; the rollback rebuild composes a writer
+  from an entry by hand (always a writer, with the per-tree counter
+  set), and `eachTree` a reader (never a counter); one per-entry
+  constructor carrying the attribution each site wants — the
+  per-tree counter set for the handle and the rollback, none for
+  the walk — would cover the three.
 - **The phase-walk shape outside the collapsed family**:
   `branch_buffered.go`'s `runAppend`/`runSearch` (`sort.Search` for
   "first > key, step back") and `internal/tree/write.go`'s two
@@ -61,7 +82,14 @@ retired is git's history.)
   documentation-shaped enumeration.
 - **Two tiers of read-only refusal**: `internal/tree`'s own write
   guards (second sentinel) are unreachable through the public
-  surface behind the root gate — defense-in-depth or collapse.
+  surface behind the root gate — defense-in-depth or collapse. The
+  scoped transaction's registry is one use of the belt: built as a
+  reader because a deferred-registry transaction routes every
+  registry mutation to an intent, so a dropped intent guard would
+  fail loudly as a read-only write instead of vanishing under the
+  never-published worker root; nothing tests the reader shape
+  itself (a writer there measured equivalent), so the belt's
+  disposition here decides whether that shape gets pinned or goes.
 - **Behind-cursor refusal double-encoded**: `buildScanCands` bounds
   its walk at the cursor AND `targetedTake` refuses behind-cursor
   candidates (self-described defense in depth) — neither observable

@@ -248,17 +248,13 @@ func reachableFrameUnits(t *testing.T, db *DB) int {
 	t.Helper()
 	total := 0
 	if err := db.View(func(tx *Tx) error {
-		regLeaf, regBranch := tree.RegistryLayouts()
-		cfg := tree.RegistryConfig(db.p.UnitSize(), db.p.Checksums())
-		var reg tree.Tree
-		reg.ResetReader(cfg, regLeaf, regBranch, tx.regRoot, tx.r)
 		count := func(runUnits int) func(node.UnitID) {
 			return func(node.UnitID) { total += runUnits }
 		}
-		if err := reg.Reach(count(cfg.FrameUnits()), func(node.UnitID, int) {}); err != nil {
+		if err := tx.reg.Reach(count(db.registryFrameUnits()), func(node.UnitID, int) {}); err != nil {
 			return err
 		}
-		return db.eachTree(&reg, tx.r, nil, func(name string, tcfg node.Config, tr *tree.Tree) error {
+		return db.eachTree(&tx.reg, tx.r, nil, func(name string, tcfg node.Config, tr *tree.Tree) error {
 			return tr.Reach(count(tcfg.FrameUnits()), func(node.UnitID, int) {})
 		})
 	}); err != nil {
