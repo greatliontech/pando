@@ -9,7 +9,7 @@ the engine-derived clone verb.
 Each chunk is one change set: Spec-first, the loop, DST gate, perf
 pair + profile slot where a production path moves. Dependency order:
 2 precedes 3 (which reuses 2.2's process-crash arm) and 9; 3–8 are
-otherwise independent.
+otherwise independent; 10 runs ahead of 5.
 
 - [x] 1. `stipulator check` green: the fleet-sweep reds diagnosed per
       requirement (stale pins re-consented with every bound body
@@ -156,3 +156,20 @@ otherwise independent.
       crash-seam issue promoted then deleted (each earlier chunk's
       close-out deletes its own issue), every chunk-numbered `Lands:`
       retargeted, plan deleted.
+- [ ] 10. The consolidation ledger's code collapses landed, each its
+      own change set through the loop (docs/issues/
+      consolidation-candidates.md, Code collapses): the registry
+      surface (one layout mapping, one registry walk, one served
+      record, a one-pass record walk); the tree
+      writer (one weighted-median pivot, the descending searches on
+      the shared last-<= walk, kindOfType's unknown-type policy, the
+      behind-cursor refusal's single encoding); the branch layouts
+      (the foreign-page guard predicate, DeleteSep's vestigial
+      return, one bufGeom, the plain branch as a prefixless
+      segregated page — measured before it lands); the pager
+      (ensureGate, maintWindow's frontier clamp, the reclaim
+      counters' verdict-site discipline, the shard reuse verdict, the
+      slot-forging test idiom); the test harness (dirtyWindow,
+      forceSlab); the region walks; the two tiers of read-only
+      refusal (with 5's clause). A candidate retired by measurement
+      stays documented as deliberate duplication.

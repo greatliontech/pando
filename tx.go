@@ -133,8 +133,8 @@ const (
 type catEntry struct {
 	rec    tree.RegRecord
 	cfg    node.Config
-	leaf   tree.Leaf
-	branch tree.Branch
+	leaf   leafRow
+	branch branchRow
 }
 
 // catalog caches resolved registry entries for one committed state,
@@ -303,57 +303,87 @@ func (tx *Tx) poison(err error) error {
 // Tree is a handle on one named tree within a transaction, valid only
 // until the transaction's closure returns — the state is pooled.
 type Tree struct {
-	tx   *Tx
-	name string
-	rec  tree.RegRecord
-	t    *tree.Tree
+	tx     *Tx
+	name   string
+	rec    tree.RegRecord
+	leaf   leafRow // the rows the record resolved to: what Config reads back
+	branch branchRow
+	t      *tree.Tree
 }
 
-func layoutBytes(cfg TreeConfig) (byte, byte, error) {
-	var lt, bt byte
-	switch cfg.Leaf {
-	case LeafInterleaved:
-		lt = node.PageLeafInterleaved
-	case LeafSegregated:
-		lt = node.PageLeafSegregated
-	default:
-		return 0, 0, fmt.Errorf("pando: unknown leaf layout %d", cfg.Leaf)
-	}
-	switch cfg.Branch {
-	case BranchPlain:
-		bt = node.PageBranchPlain
-	case BranchSegregated:
-		bt = node.PageBranchSegBase
-	case BranchBuffered:
-		bt = node.PageBranchSegBuffer
-	default:
-		return 0, 0, fmt.Errorf("pando: unknown branch layout %d", cfg.Branch)
-	}
-	return lt, bt, nil
+// leafLayouts and branchLayouts are the one mapping between a
+// layout's public name, the byte its registry record persists, and
+// the implementation that serves it: every direction — encoding a
+// configuration, resolving a record, reading a record back as a
+// configuration — is a lookup in the same row, so no direction can
+// disagree with another.
+type leafRow struct {
+	pub       LeafLayout
+	persisted byte
+	impl      tree.Leaf
 }
 
-func layoutsOf(rec tree.RegRecord) (tree.Leaf, tree.Branch, error) {
-	var l tree.Leaf
-	var b tree.Branch
-	switch rec.LeafType {
-	case node.PageLeafInterleaved:
-		l = node.LeafInterleaved{}
-	case node.PageLeafSegregated:
-		l = node.LeafSegregated{}
-	default:
-		return nil, nil, fmt.Errorf("%w: registry names unknown leaf layout %#x", tree.ErrCorrupt, rec.LeafType)
+type branchRow struct {
+	pub       BranchLayout
+	persisted byte
+	impl      tree.Branch
+}
+
+var leafLayouts = []leafRow{
+	{LeafInterleaved, node.PageLeafInterleaved, node.LeafInterleaved{}},
+	{LeafSegregated, node.PageLeafSegregated, node.LeafSegregated{}},
+}
+
+var branchLayouts = []branchRow{
+	{BranchPlain, node.PageBranchPlain, node.BranchPlain{}},
+	{BranchSegregated, node.PageBranchSegBase, node.BranchSegregated{}},
+	{BranchBuffered, node.PageBranchSegBuffer, node.BranchBuffered{}},
+}
+
+// rowsFor resolves a configuration's layout names to their rows — the
+// bytes the record persists and the implementations that serve them;
+// an unknown name is the caller's error.
+func rowsFor(cfg TreeConfig) (leafRow, branchRow, error) {
+	li := slices.IndexFunc(leafLayouts, func(r leafRow) bool { return r.pub == cfg.Leaf })
+	if li < 0 {
+		return leafRow{}, branchRow{}, fmt.Errorf("pando: unknown leaf layout %d", cfg.Leaf)
 	}
-	switch rec.BranchType {
-	case node.PageBranchPlain:
-		b = node.BranchPlain{}
-	case node.PageBranchSegBase:
-		b = node.BranchSegregated{}
-	case node.PageBranchSegBuffer:
-		b = node.BranchBuffered{}
-	default:
-		return nil, nil, fmt.Errorf("%w: registry names unknown branch layout %#x", tree.ErrCorrupt, rec.BranchType)
+	bi := slices.IndexFunc(branchLayouts, func(r branchRow) bool { return r.pub == cfg.Branch })
+	if bi < 0 {
+		return leafRow{}, branchRow{}, fmt.Errorf("pando: unknown branch layout %d", cfg.Branch)
 	}
-	return l, b, nil
+	return leafLayouts[li], branchLayouts[bi], nil
+}
+
+// rowsOf resolves a record's layout bytes to their rows — the
+// implementations that serve the tree and the names a handle reads
+// back; a byte naming no layout is a corrupt record.
+func rowsOf(rec tree.RegRecord) (leafRow, branchRow, error) {
+	li := slices.IndexFunc(leafLayouts, func(r leafRow) bool { return r.persisted == rec.LeafType })
+	if li < 0 {
+		return leafRow{}, branchRow{}, fmt.Errorf("%w: registry names unknown leaf layout %#x", tree.ErrCorrupt, rec.LeafType)
+	}
+	bi := slices.IndexFunc(branchLayouts, func(r branchRow) bool { return r.persisted == rec.BranchType })
+	if bi < 0 {
+		return leafRow{}, branchRow{}, fmt.Errorf("%w: registry names unknown branch layout %#x", tree.ErrCorrupt, rec.BranchType)
+	}
+	return leafLayouts[li], branchLayouts[bi], nil
+}
+
+// serve resolves a registry record into everything a tree needs to be
+// served — its node configuration (the geometry's one derivation) and
+// its layout rows — the one path the catalog, the rollback rebuild and
+// the engine's record walks share.
+func (db *DB) serve(rec tree.RegRecord) (catEntry, error) {
+	cfg, err := db.geometryConfig(rec)
+	if err != nil {
+		return catEntry{}, err
+	}
+	l, b, err := rowsOf(rec)
+	if err != nil {
+		return catEntry{}, err
+	}
+	return catEntry{rec: rec, cfg: cfg, leaf: l, branch: b}, nil
 }
 
 // policyByte renders the flush-policy knobs into the registry record's
@@ -396,15 +426,10 @@ func (tx *Tx) resolve(name string) (catEntry, error) {
 	if err != nil {
 		return catEntry{}, err
 	}
-	cfg, err := tx.db.geometryConfig(rec)
+	ent, err := tx.db.serve(rec)
 	if err != nil {
 		return catEntry{}, err
 	}
-	l, b, err := layoutsOf(rec)
-	if err != nil {
-		return catEntry{}, err
-	}
-	ent := catEntry{rec: rec, cfg: cfg, leaf: l, branch: b}
 	tx.db.publishCatEntry(tx.seq, name, ent)
 	return ent, nil
 }
@@ -418,31 +443,51 @@ func (tx *Tx) resolve(name string) (catEntry, error) {
 // copies. The cost is proportional to the trees in range.
 func (tx *Tx) Trees(lo, hi []byte) ([]string, error) { return tx.trees(lo, hi, false) }
 
-// trees is Trees with the reserved names included when all is set —
-// the maintenance loop's walk, which serves every tree the registry
-// holds.
-func (tx *Tx) trees(lo, hi []byte, all bool) ([]string, error) {
-	c := tx.reg.Cursor()
-	var names []string
+// walkRegistry is the one walk over a registry tree: every record
+// with a name in [lo, hi) — nil bounds open-ended — in byte order,
+// its name handed to f as an owned string with its encoded value
+// borrowed for the call. Every enumeration of the registry, a
+// transaction's or the engine's, goes through it; what a caller makes
+// of the value — nothing, for a name walk; a decode, routed as that
+// caller's contract says, for a record walk — is the caller's.
+func walkRegistry(reg *tree.Tree, lo, hi []byte, f func(name string, raw []byte) error) error {
+	c := reg.Cursor()
 	for ok := c.SeekGE(lo); ok; ok = c.Next() {
 		k := c.Key()
 		if hi != nil && bytes.Compare(k, hi) >= 0 {
 			break
 		}
-		name := string(k)
+		v, err := c.Value()
+		if err != nil {
+			return err
+		}
+		if err := f(string(k), v); err != nil {
+			return err
+		}
+	}
+	return c.Err()
+}
+
+// trees is Trees with the reserved names included when all is set —
+// the maintenance loop's walk, which serves every tree the registry
+// holds.
+func (tx *Tx) trees(lo, hi []byte, all bool) ([]string, error) {
+	var names []string
+	err := walkRegistry(&tx.reg, lo, hi, func(name string, _ []byte) error {
 		if !all && reservedName(name) {
-			continue
+			return nil
 		}
 		// A serial transaction's registry already reflects its drops
 		// (and a drop's re-creation puts the key back); a deferred-
 		// registry transaction reads the committed root and carries
 		// its drops and creates as intents, applied here.
 		if tx.deferRegistry && tx.wasDropped(name) {
-			continue
+			return nil
 		}
 		names = append(names, name)
-	}
-	if err := c.Err(); err != nil {
+		return nil
+	})
+	if err != nil {
 		return nil, err
 	}
 	if tx.deferRegistry {
@@ -488,12 +533,12 @@ func (tx *Tx) tree(name string) (*Tree, error) {
 	}
 	t := tx.allocTree()
 	if tx.w != nil {
-		t.ResetWriter(ent.cfg, ent.leaf, ent.branch, ent.rec.Root, tx.w, tx.db.treeUnitCounter(name))
+		t.ResetWriter(ent.cfg, ent.leaf.impl, ent.branch.impl, ent.rec.Root, tx.w, tx.db.treeUnitCounter(name))
 	} else {
-		t.ResetReader(ent.cfg, ent.leaf, ent.branch, ent.rec.Root, tx.r)
+		t.ResetReader(ent.cfg, ent.leaf.impl, ent.branch.impl, ent.rec.Root, tx.r)
 	}
 	h := tx.allocHandle()
-	*h = Tree{tx: tx, name: name, rec: ent.rec, t: t}
+	*h = Tree{tx: tx, name: name, rec: ent.rec, leaf: ent.leaf, branch: ent.branch, t: t}
 	tx.open[name] = h
 	return h, nil
 }
@@ -519,7 +564,7 @@ func (tx *Tx) CreateTree(name string, cfg TreeConfig) (*Tree, error) {
 	if cfg.GroupTarget == 0 {
 		cfg.GroupTarget = 16
 	}
-	lt, bt, err := layoutBytes(cfg)
+	lrow, brow, err := rowsFor(cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -539,8 +584,8 @@ func (tx *Tx) CreateTree(name string, cfg TreeConfig) (*Tree, error) {
 	rec := tree.RegRecord{
 		SuffixWidth: uint16(cfg.SuffixWidth),
 		GroupTarget: uint8(cfg.GroupTarget),
-		LeafType:    lt,
-		BranchType:  bt,
+		LeafType:    lrow.persisted,
+		BranchType:  brow.persisted,
 		Policy:      pol,
 		SpillDepth:  cfg.SidecarDepth,
 		NodeSizeExp: cfg.NodeSizeExp,
@@ -564,14 +609,10 @@ func (tx *Tx) CreateTree(name string, cfg TreeConfig) (*Tree, error) {
 		// share a group.
 		tx.created = append(tx.created, name)
 	}
-	l, b, err := layoutsOf(rec)
-	if err != nil {
-		return nil, err
-	}
 	t := tx.allocTree()
-	t.ResetWriter(nc, l, b, 0, tx.w, tx.db.treeUnitCounter(name))
+	t.ResetWriter(nc, lrow.impl, brow.impl, 0, tx.w, tx.db.treeUnitCounter(name))
 	h := tx.allocHandle()
-	*h = Tree{tx: tx, name: name, rec: rec, t: t}
+	*h = Tree{tx: tx, name: name, rec: rec, leaf: lrow, branch: brow, t: t}
 	tx.open[name] = h
 	return h, nil
 }
@@ -612,35 +653,20 @@ func (tx *Tx) DropTree(name string) error {
 // the creation-normalized record — defaults filled at CreateTree, never
 // a caller's zero values — so a consumer's declared shape and the
 // tree's agree by check rather than by discipline
-// (REQ-strat-registry-config).
-func (t *Tree) Config() TreeConfig { return treeConfigOf(t.rec) }
-
-// treeConfigOf is the registry record's public form, the inverse of
-// CreateTree's encoding.
-func treeConfigOf(rec tree.RegRecord) TreeConfig {
+// (REQ-strat-registry-config). The layouts come from the rows the
+// record resolved to when the handle was made.
+func (t *Tree) Config() TreeConfig {
 	cfg := TreeConfig{
-		SuffixWidth:  int(rec.SuffixWidth),
-		GroupTarget:  int(rec.GroupTarget),
-		BufferFence:  rec.Policy&tree.PolicyFence != 0,
-		SidecarDepth: rec.SpillDepth,
-		NodeSizeExp:  rec.NodeSizeExp,
+		SuffixWidth:  int(t.rec.SuffixWidth),
+		GroupTarget:  int(t.rec.GroupTarget),
+		Leaf:         t.leaf.pub,
+		Branch:       t.branch.pub,
+		BufferFence:  t.rec.Policy&tree.PolicyFence != 0,
+		SidecarDepth: t.rec.SpillDepth,
+		NodeSizeExp:  t.rec.NodeSizeExp,
 	}
-	if rec.Policy&tree.PolicyDrainFullest != 0 {
+	if t.rec.Policy&tree.PolicyDrainFullest != 0 {
 		cfg.Drain = DrainFullest
-	}
-	switch rec.LeafType {
-	case node.PageLeafSegregated:
-		cfg.Leaf = LeafSegregated
-	default:
-		cfg.Leaf = LeafInterleaved
-	}
-	switch rec.BranchType {
-	case node.PageBranchSegBase:
-		cfg.Branch = BranchSegregated
-	case node.PageBranchSegBuffer:
-		cfg.Branch = BranchBuffered
-	default:
-		cfg.Branch = BranchPlain
 	}
 	return cfg
 }
@@ -763,23 +789,18 @@ func (tx *Tx) restore(s txSnap) {
 			continue // only DropTree removes an open handle; recorded above
 		}
 		rec := s.recs[i]
-		l, b, err := layoutsOf(rec)
+		ent, err := tx.db.serve(rec)
 		if err != nil {
-			// Unreachable: the record decoded when the handle was first
-			// opened. Failing silently here would reproduce the exact
-			// lost-write fault this rebuild exists to prevent.
-			panic(fmt.Sprintf("pando: rollback cannot rebuild %q: %v", name, err))
-		}
-		nc, err := tx.db.geometryConfig(rec)
-		if err != nil {
-			// Same posture: the geometry passed the guard at open.
+			// Unreachable: the record was served when the handle was
+			// first opened. Failing silently here would reproduce the
+			// exact lost-write fault this rebuild exists to prevent.
 			panic(fmt.Sprintf("pando: rollback cannot rebuild %q: %v", name, err))
 		}
 		t := tx.allocTree()
-		t.ResetWriter(nc, l, b, s.roots[i], tx.w, tx.db.treeUnitCounter(name))
+		t.ResetWriter(ent.cfg, ent.leaf.impl, ent.branch.impl, s.roots[i], tx.w, tx.db.treeUnitCounter(name))
 		t.SetRoot(s.roots[i], s.dirty[i])
 		h := tx.allocHandle()
-		*h = Tree{tx: tx, name: name, rec: rec, t: t}
+		*h = Tree{tx: tx, name: name, rec: rec, leaf: ent.leaf, branch: ent.branch, t: t}
 		tx.open[name] = h
 	}
 	for name := range tx.open {

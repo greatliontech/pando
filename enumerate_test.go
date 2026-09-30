@@ -536,9 +536,8 @@ func TestReservedNamesRefused(t *testing.T) {
 // plantedRecord is a registry record for a tree planted behind the
 // public surface: an empty interleaved-leaf, plain-branch tree.
 func plantedRecord() tree.RegRecord {
-	rec := tree.RegRecord{GroupTarget: 16}
-	rec.LeafType, rec.BranchType, _ = layoutBytes(TreeConfig{})
-	return rec
+	l, b, _ := rowsFor(TreeConfig{})
+	return tree.RegRecord{GroupTarget: 16, LeafType: l.persisted, BranchType: b.persisted}
 }
 
 // TestReservedFormsRefusedAtOpen: every reserved-form record that is
@@ -698,5 +697,68 @@ func TestMaintenanceServesReservedTrees(t *testing.T) {
 		return nil
 	}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// TestUndecodableRecordIsOneFaultNotAHalt: a registry record the engine
+// cannot decode (planted: flush-policy bits on a plain branch) is
+// still a name to the enumeration and no bar to opening the database;
+// the scrub records it as one fault and continues over the other
+// trees (REQ-maint-scrub); resolving it by name fails alone.
+func TestUndecodableRecordIsOneFaultNotAHalt(t *testing.T) {
+	db, path := openTemp(t, Options{})
+	if err := db.Update(func(tx *Tx) error {
+		tr, err := tx.CreateTree("ok", TreeConfig{})
+		if err != nil {
+			return err
+		}
+		if err := tr.Put([]byte("k"), []byte("v")); err != nil {
+			return err
+		}
+		bad := plantedRecord()
+		bad.Policy = tree.PolicyFence // a policy on a plain branch: undecodable
+		return tx.reg.Put([]byte("bad"), tree.EncodeRegRecord(bad))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err := Open(path, Options{})
+	if err != nil {
+		t.Fatalf("an undecodable ordinary record must not bar the open: %v", err)
+	}
+	defer db.Close()
+	if err := db.View(func(tx *Tx) error {
+		names, err := tx.Trees(nil, nil)
+		if err != nil {
+			return err
+		}
+		if !slices.Equal(names, []string{"bad", "ok"}) {
+			return fmt.Errorf("enumeration %q, want [bad ok]", names)
+		}
+		if _, err := tx.Tree("bad"); err == nil || !errors.Is(err, tree.ErrCorrupt) {
+			return fmt.Errorf("resolving the undecodable record: %v, want the corruption class", err)
+		}
+		_, err = tx.Tree("ok")
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rep, err := db.Scrub()
+	if err != nil {
+		t.Fatalf("scrub halted on an undecodable record: %v", err)
+	}
+	named := 0
+	for _, f := range rep.Faults {
+		if strings.Contains(f.Err.Error(), `"bad"`) {
+			named++
+		}
+	}
+	if named != 1 || len(rep.Faults) != 1 {
+		t.Fatalf("scrub faults %v: want exactly one, naming the undecodable record", rep.Faults)
+	}
+	if rep.Units == 0 {
+		t.Fatal("the scrub did not continue over the served tree")
 	}
 }

@@ -101,9 +101,11 @@ docs/issues/consolidation-candidates.md).
   verdict — on the WORKING TREE, pre-commit, because a change set's
   numbers ride its commit message. Commits (post-convergence) push to
   `origin`.
-- **pew** (`~/go/bin/pew`, source in `../pew`) is adopted for `ab`
-  only; recordings (`pew run` / `pew stat` baselines) are a user
-  decision not yet taken. **gomutant** is available. Long campaigns
+- **pew** (`~/go/bin/pew`, source in `../pew`) is adopted in full:
+  baselines are recorded ON THIS MACHINE with `pew run` and compared
+  with `pew stat`; `pew ab` is the pre-commit pair when a recording
+  is not wanted. Recordings from any other machine are not baselines
+  here. **gomutant** is available. Long campaigns
   run at night; daytime verification uses `gomutant ephemeral` and
   `--symbol`-targeted runs. Long-running commands REDIRECT their
   output to a file (never `| tail` — it buffers the log until exit,

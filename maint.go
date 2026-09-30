@@ -154,42 +154,30 @@ func (db *DB) markState(m file.Meta, mark *markSet) error {
 // consumers never re-derive frame lengths from the record. A record
 // that cannot become a servable tree (decode, geometry, or layout
 // failure) aborts the walk unless onUnserved is non-nil, in which
-// case it decides: return nil to skip the tree and continue, or an
-// error to abort. Callers whose pass acts on reachability MUST abort
-// (a skipped tree's pages look unreachable); observation-only passes
-// may record and continue.
+// case it decides per record: return nil to skip the tree and
+// continue, or an error to abort. Callers whose pass acts on
+// reachability MUST abort (a skipped tree's pages look unreachable);
+// observation-only passes may record and continue.
 func (db *DB) eachTree(reg *tree.Tree, r tree.PageReader, onUnserved func(name string, err error) error, f func(name string, cfg node.Config, t *tree.Tree) error) error {
-	c := reg.Cursor()
-	var recs []struct {
+	type entry struct {
 		name string
-		rec  tree.RegRecord
+		raw  []byte
 	}
-	for ok := c.First(); ok; ok = c.Next() {
-		v, err := c.Value()
-		if err != nil {
-			return err
-		}
-		rec, err := tree.DecodeRegRecord(v)
-		if err != nil {
-			return err
-		}
-		recs = append(recs, struct {
-			name string
-			rec  tree.RegRecord
-		}{string(c.Key()), rec})
-	}
-	if err := c.Err(); err != nil {
+	var recs []entry
+	if err := walkRegistry(reg, nil, nil, func(name string, raw []byte) error {
+		recs = append(recs, entry{name, slices.Clone(raw)})
+		return nil
+	}); err != nil {
 		return err
 	}
 	for _, e := range recs {
-		cfg, err := db.geometryConfig(e.rec)
+		rec, err := tree.DecodeRegRecord(e.raw)
 		if err == nil {
-			var l tree.Leaf
-			var b tree.Branch
-			if l, b, err = layoutsOf(e.rec); err == nil {
+			var ent catEntry
+			if ent, err = db.serve(rec); err == nil {
 				var t tree.Tree
-				t.ResetReader(cfg, l, b, e.rec.Root, r)
-				if err := f(e.name, cfg, &t); err != nil {
+				t.ResetReader(ent.cfg, ent.leaf.impl, ent.branch.impl, rec.Root, r)
+				if err := f(e.name, ent.cfg, &t); err != nil {
 					return err
 				}
 				continue

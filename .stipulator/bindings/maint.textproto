@@ -260,3 +260,13 @@ bindings {
   role: BINDING_ROLE_TESTS
   shape_hash: "a5a87d91fbe9101a643b7cdd860d7a6bfdab3ca369a6813a2916668f8ba3bcd0"
 }
+
+bindings {
+  requirement_id: "REQ-maint-scrub"
+  content_hash: "201b04fca255f3ba590b104eeacb94e79efd00180485bf2b2c976157ce2349cd"
+  source_hash: "5ce4aa87042f2d8bf0cf1291edcd37d88028102c67e3c12bd86d25e95f9aa26c"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestUndecodableRecordIsOneFaultNotAHalt"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "0c4c3b18dac9b4389dfa865b724bfff7faaa3ec78c845e4db3f7532868f0b853"
+}
