@@ -128,8 +128,18 @@ func runAt(b []byte, lo, hi, i int) Msg {
 	return m
 }
 
-// runAppend inserts m at its sorted rank (after equal keys — arrival
-// order within a key survives the table order). False: no room.
+// runRank is the count of the run's messages whose key is <= key —
+// the run's last-<= walk: a new message's insertion rank
+// (after its equals, so arrival order within a key survives the
+// table order) and one past the newest message for key.
+func runRank(b []byte, lo, hi, cnt int, key []byte) int {
+	return sort.Search(cnt, func(i int) bool {
+		return bytes.Compare(runAt(b, lo, hi, i).Key, key) > 0
+	})
+}
+
+// runAppend inserts m at its sorted rank (after equal keys). False:
+// no room.
 func runAppend(b []byte, lo, hi int, m Msg) bool {
 	cnt := runCount(b, hi)
 	used := int(le.Uint16(b[hi-2:]))
@@ -137,9 +147,7 @@ func runAppend(b []byte, lo, hi int, m Msg) bool {
 	if lo+used+sz > hi-4-2*(cnt+1) {
 		return false
 	}
-	rank := sort.Search(cnt, func(i int) bool {
-		return bytes.Compare(runAt(b, lo, hi, i).Key, m.Key) > 0
-	})
+	rank := runRank(b, lo, hi, cnt, m.Key)
 	putMsg(b[lo+used:], m)
 	tblLo := hi - 4 - 2*(cnt+1)
 	copy(b[tblLo:hi-4-2*(rank+1)], b[tblLo+2:hi-4-2*(rank+1)+2])
@@ -152,9 +160,7 @@ func runAppend(b []byte, lo, hi int, m Msg) bool {
 // runSearch returns the newest message for key: the last equal entry.
 func runSearch(b []byte, lo, hi int, key []byte) (Msg, bool) {
 	cnt := runCount(b, hi)
-	idx := sort.Search(cnt, func(i int) bool {
-		return bytes.Compare(runAt(b, lo, hi, i).Key, key) > 0
-	})
+	idx := runRank(b, lo, hi, cnt, key)
 	if idx == 0 {
 		return Msg{}, false
 	}

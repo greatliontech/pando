@@ -24,9 +24,11 @@ func segbHeapBase(c *Config, n int) int { return branchStart(c) + 2*(n+1) }
 
 // Build fills page from sorted separators and returns how many fit. The
 // page prefix and the fitting set interdepend; two fixpoint passes settle
-// them (a subset's lcp is >= the full set's, so the final prefix is always
-// valid for the final set). Suffix bounds, when declared, reset to the
-// empty interval — the tree tier sets them from child bounds.
+// them (a subset of two or more separators shares a prefix at least as
+// long as the full set's, and a set below two stores none, so the final
+// prefix is always valid for the final set). Suffix bounds, when
+// declared, reset to the empty interval — the tree tier sets them from
+// child bounds.
 func (l BranchSegregated) Build(c *Config, page []byte, ps []Sep, p0 UnitID) int {
 	return segbBuildInto(c, page, ps, p0, l.Type())
 }

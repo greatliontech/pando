@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"sort"
 
 	"github.com/greatliontech/pando/internal/node"
 )
@@ -654,17 +655,22 @@ func (t *Tree) splitBranch(page []byte, s node.Sep) (node.Sep, error) {
 	p0 := t.branch.Ptr0(cfg, page)
 	stage := node.StagingPage(cfg, &t.sc)
 	mmax := min(t.branch.Build(cfg, stage, seps, p0), n-1)
-	lo, hi, mmin := 0, n-1, -1
-	for lo <= hi {
-		m := (lo + hi) / 2
-		if t.branch.Build(cfg, stage, seps[m+1:], seps[m].Ptr) == n-m-1 {
-			mmin = m
-			hi = m - 1
-		} else {
-			lo = m + 1
-		}
-	}
-	if mmin < 0 || mmin > mmax {
+	// The smallest pivot whose right side fits — one bisection, because
+	// a branch page's fit is monotone in the separator set it holds
+	// (unlike a leaf's, whose restart cadence shifts when an entry
+	// drops out — see leafPivot): a plain cell's size is independent
+	// of its neighbours; a segregated or buffered page has no restart
+	// cadence, and its one stored prefix grows by at most what each
+	// remaining span sheds (a set below two separators stores none;
+	// the inline clamp only lifts as overflow separators drop out), so
+	// a subset never costs more; and the below-first pointer is a
+	// fixed-width cell whichever separator supplies it. The search
+	// lands at n-1 or below (an empty right side always fits), so the
+	// interval check below refuses only an upper bound under it.
+	mmin := sort.Search(n, func(m int) bool {
+		return t.branch.Build(cfg, stage, seps[m+1:], seps[m].Ptr) == n-m-1
+	})
+	if mmin > mmax {
 		return node.Sep{}, fmt.Errorf("%w: branch split found no feasible pivot (%d separators, mmin %d, mmax %d)",
 			ErrCorrupt, n, mmin, mmax)
 	}

@@ -11,12 +11,15 @@ retired is git's history.)
 
 ## Code collapses
 
-- **The phase-walk shape outside the collapsed family**:
-  `branch_buffered.go`'s `runAppend`/`runSearch` (`sort.Search` for
-  "first > key, step back") and `internal/tree/write.go`'s two
-  hand-rolled descending searches repeat the last-<= walk; the
-  hand-flattened leaf `Search` prologues stay deliberate
-  (profile-driven) duplicates of `phase1`'s loop.
+- **One two-run merge in the buffered branch**: `SpillMessage`'s
+  merge of the in-page run into the sidecar and `DrainSpilled`'s
+  merge of the two runs into the drain are the same older-first
+  merge on equal keys, differing only in where each message goes
+  (`runAppend` into the sidecar, the drain's sink); one
+  `mergeRuns(older, newer, emit)` would be both. Relatedly, the spill
+  feeds an already-sorted merged stream through `runAppend`, paying
+  a binary search per message where a tail append would do — a
+  measured candidate, not a finding.
 - **Region walks**: `reloWalk.winOverlap`'s window-membership
   bisection (`internal/tree/maint.go`) and `poolExcise`'s range cut
   (`internal/pager/rpl.go`) are structurally similar interval walks —

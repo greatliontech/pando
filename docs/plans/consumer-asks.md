@@ -162,8 +162,9 @@ otherwise independent; 10 runs ahead of 5.
       surface (one layout mapping, one registry walk, one served
       record, a one-pass record walk, one registry construction, the
       reach walk's own run length, the entry-built tree); the tree
-      writer (one weighted-median pivot, the descending searches on
-      the shared last-<= walk, kindOfType's unknown-type policy, the
+      writer (one weighted-median pivot, the run searches and the
+      branch split's feasibility bisection on the standard search,
+      the two-run merges, kindOfType's unknown-type policy, the
       behind-cursor refusal's single encoding); the branch layouts
       (the foreign-page guard predicate, DeleteSep's vestigial
       return, one bufGeom, the plain branch as a prefixless

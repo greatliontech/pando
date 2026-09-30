@@ -88,6 +88,12 @@ of its chunks; the active plan is docs/plans/consumer-asks.md.)
   and did not land, plus the pass's relayed spec-tier candidates;
   each independent. *Lands: user decision; three spec-tier bullets
   slotted at 5 of docs/plans/consumer-asks.md.*
+- **[branch-split-feasibility-unpinned](branch-split-feasibility-unpinned.md)**
+  — the branch split's lower pivot bound (the right side builds)
+  and its empty-interval refusal are belts no fixture reaches
+  (the upper bound is pinned by the segregated byte-balanced
+  split); needs the mirror fixture, costly separators on the right.
+  *Lands: 10.*
 - **[handle-reuse-poisoning-window](handle-reuse-poisoning-window.md)**
   — a retained `*Tx`/`*Tree` panics only until its pooled object is
   reissued; the race build allocates fresh handles so misuse surfaces
