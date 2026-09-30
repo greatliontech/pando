@@ -35,7 +35,6 @@ import (
 // logic consults (nextLow) is held.
 type mLevel struct {
 	id   node.UnitID
-	page []byte
 	nsep int // separator count; children = nsep + 1
 	ci   int // current child (0 = below-first); -1 = not yet routed
 	// nextLow is child ci+1's low boundary — separator ci's FULL key
@@ -46,12 +45,8 @@ type mLevel struct {
 	// prefix would collapse boundaries and the walk would skip
 	// subtrees.
 	nextLow []byte
-	mi      int // next unconsumed message (forward order)
-	mcnt    int
-	// msgs is the materialized merged view of a sidecar-extended
-	// buffer (borrowed from the two pages); nil = read the in-page run
-	// directly, zero-copy.
-	msgs []node.Msg
+	mi      int     // next unconsumed message (forward order)
+	run     runView // the buffered run over the level's page — the page's one holder
 	// cur caches the decoded message at mi: the candidate fold probes
 	// every level once per emission, and re-decoding the header each
 	// probe was the scan's largest per-entry cost after the escapes.
@@ -139,15 +134,15 @@ func (m *mergeCursor) pageOf(id node.UnitID) ([]byte, bool) {
 // the buffered message view; children route lazily. A read failure
 // fails the cursor.
 func (m *mergeCursor) pushLevel(id node.UnitID, b []byte) *mLevel {
-	m.lv = append(m.lv, mLevel{id: id, page: b, ci: -1, curAt: -1})
+	m.lv = append(m.lv, mLevel{id: id, ci: -1, curAt: -1})
 	lv := &m.lv[len(m.lv)-1]
 	lv.nsep = m.t.branch.SepCount(&m.t.cfg, b)
-	msgs, cnt, err := m.t.bufferedRun(b)
+	run, err := m.t.bufferedRun(b)
 	if err != nil {
 		m.fail(err)
 		return lv
 	}
-	lv.msgs, lv.mcnt = msgs, cnt
+	lv.run = run
 	return lv
 }
 
@@ -184,7 +179,7 @@ func (m *mergeCursor) setChild(lv *mLevel, ci int) bool {
 	lv.ci = ci
 	lv.nextLow = nil
 	if ci < lv.nsep {
-		low, ok := m.fullSepLow(lv.page, ci)
+		low, ok := m.fullSepLow(lv.run.page, ci)
 		if !ok {
 			return false
 		}
@@ -195,7 +190,7 @@ func (m *mergeCursor) setChild(lv *mLevel, ci int) bool {
 
 // childPtr is the routed child's page id.
 func (m *mergeCursor) childPtr(lv *mLevel) node.UnitID {
-	return m.childPtrAt(lv.page, lv.ci)
+	return m.childPtrAt(lv.run.page, lv.ci)
 }
 
 // routeFor is the child index covering bound (0 when bound is nil).
@@ -206,7 +201,7 @@ func (m *mergeCursor) routeFor(lv *mLevel, bound []byte) (int, bool) {
 	if bound == nil {
 		return 0, true
 	}
-	idx, _ := m.t.branch.DescendIdx(&m.t.cfg, lv.page, bound, m.t.tc)
+	idx, _ := m.t.branch.DescendIdx(&m.t.cfg, lv.run.page, bound, m.t.tc)
 	if err := m.t.checkTC(); err != nil {
 		m.fail(err)
 		return 0, false
@@ -214,13 +209,15 @@ func (m *mergeCursor) routeFor(lv *mLevel, bound []byte) (int, bool) {
 	return idx + 1, true
 }
 
-// msgAt returns level lv's message i.
-func (m *mergeCursor) msgAt(lv *mLevel, i int) node.Msg {
-	if lv.msgs != nil {
-		return lv.msgs[i]
-	}
-	return m.t.bb.BufferAt(&m.t.cfg, lv.page, i)
-}
+// msgAt returns level lv's message i. A forward kept out of line on
+// purpose: it holds the decode, so curMsg — the cache check every
+// candidate probe runs — stays under the inliner's budget and inlines
+// into the emission loop. Calling the view directly from curMsg
+// inlines the decode there instead and pushes curMsg out of line —
+// measured, the buffered scan pays for the direct call. The margin
+// is one unit of inliner cost: a change to curMsg's body, or to what
+// it calls, re-measures.
+func (m *mergeCursor) msgAt(lv *mLevel, i int) node.Msg { return lv.run.At(i) }
 
 // curMsg returns the decoded message at lv.mi, cached until mi moves.
 func (m *mergeCursor) curMsg(lv *mLevel) node.Msg {
@@ -238,7 +235,7 @@ func (m *mergeCursor) seekMsgs(lv *mLevel, bound []byte) {
 		lv.mi = 0
 		return
 	}
-	lv.mi = sort.Search(lv.mcnt, func(i int) bool {
+	lv.mi = sort.Search(lv.run.Len(), func(i int) bool {
 		return bytes.Compare(m.msgAt(lv, i).Key, bound) >= 0
 	})
 }
@@ -387,7 +384,7 @@ func (m *mergeCursor) advanceFrontier() bool {
 			}
 			return m.descendFrom(m.childPtr(lv), nil)
 		}
-		if lv.mi < lv.mcnt {
+		if lv.mi < lv.run.Len() {
 			// Messages beyond the last child boundary cannot exist (a
 			// page's buffer covers its own range), but a level being
 			// popped with unconsumed messages would silently drop them:
@@ -424,7 +421,7 @@ func (m *mergeCursor) stepForward() bool {
 		winner := -1 // -1 = leaf; else level index (shallower = newer)
 		for i := range m.lv {
 			lv := &m.lv[i]
-			if lv.mi >= lv.mcnt {
+			if lv.mi >= lv.run.Len() {
 				continue
 			}
 			k := m.curMsg(lv).Key
@@ -459,7 +456,7 @@ func (m *mergeCursor) stepForward() bool {
 		haveMsg := false
 		for i := range m.lv {
 			lv := &m.lv[i]
-			for lv.mi < lv.mcnt && bytes.Equal(m.curMsg(lv).Key, key) {
+			for lv.mi < lv.run.Len() && bytes.Equal(m.curMsg(lv).Key, key) {
 				if i == winner {
 					win = m.curMsg(lv)
 					haveMsg = true
@@ -658,19 +655,13 @@ func (m *mergeCursor) predCandidate(bound []byte) ([]byte, bool) {
 		// nothing, earlier children). A sidecar-extended buffer scans
 		// through its merged view — both runs are key-sorted, so the
 		// first key below the bound is the greatest either run holds.
-		view, mcnt, verr := m.t.bufferedRun(b)
+		run, verr := m.t.bufferedRun(b)
 		if verr != nil {
 			m.fail(verr)
 			return false
 		}
-		msgKey := func(i int) []byte {
-			if view != nil {
-				return view[i].Key
-			}
-			return m.t.bb.BufferAt(&m.t.cfg, b, i).Key
-		}
-		for i := mcnt - 1; i >= 0; i-- {
-			k := msgKey(i)
+		for i := run.Len() - 1; i >= 0; i-- {
+			k := run.At(i).Key
 			if bound == nil || bytes.Compare(k, bound) < 0 {
 				if best == nil || bytes.Compare(k, best) > 0 {
 					best = bytes.Clone(k)

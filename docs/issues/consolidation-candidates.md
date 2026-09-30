@@ -15,16 +15,6 @@ independent. (What has landed or been retired is git's history.)
 - **The spill's tail append** (PERF, measured before it lands): the
   spill feeds an already-sorted merged stream through `runAppend`,
   paying a binary search per message where a tail append would do.
-- **The buffered run's dual return**: `bufferedRun`
-  (`internal/tree/buffered.go`) answers `(nil, count)` for a plain
-  in-page run — callers index `BufferAt` directly — or `(view, len)`
-  for a chain's merged view, pushing a two-way accessor into every
-  caller (the merge cursor's `msgKey` closure among them); one
-  accessor returned by the view would remove that fork.
-- **Two parallel deep-copy loops over buffered messages**:
-  `collectAllMsgs` and `collectMsgs` (`internal/tree/buffered.go`)
-  copy a run's messages out of their pages by the same loop; one
-  copy over whichever run is active would serve both.
 - **Region walks**: `reloWalk.winOverlap`'s window-membership
   bisection (`internal/tree/maint.go`) and `poolExcise`'s range cut
   (`internal/pager/rpl.go`) are structurally similar interval walks —

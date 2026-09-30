@@ -292,7 +292,7 @@ func (t *Tree) spill(id node.UnitID, buf []byte, m node.Msg) (ok bool, err error
 	}
 	// Arm: the buffer must be empty for the id field to take its slot,
 	// so collect, reset, bind, replay.
-	msgs := t.collectMsgs(buf)
+	msgs := copyRun(t.inPageRun(buf))
 	sid, side, err := t.newSidecar()
 	if err != nil {
 		return false, err
@@ -676,50 +676,70 @@ func (t *Tree) mergedRunView(buf []byte) ([]node.Msg, error) {
 	return acc, nil
 }
 
-// bufferedRun resolves a branch page's buffered run for read-only
-// iteration: (nil, count) for a plain in-page run — callers index
-// BufferAt directly, zero-copy — or the materialized merged view and
-// its length when a sidecar is linked.
-func (t *Tree) bufferedRun(b []byte) ([]node.Msg, int, error) {
+// runView is a branch page's buffered run for read-only iteration,
+// key-sorted, arrival-stable: the in-page run read through BufferAt —
+// zero-copy, borrowing the page — when no sidecar is linked, or the
+// merged view when one is: a freshly allocated slice whose messages
+// borrow the branch page and every chain page. Messages borrow either
+// way; a caller that outlives the pages copies (copyRun).
+type runView struct {
+	t    *Tree
+	page []byte
+	msgs []node.Msg // the merged view; nil reads the in-page run
+	n    int
+}
+
+// Len is the run's message count.
+func (v runView) Len() int { return v.n }
+
+// At returns message i of the run.
+func (v runView) At(i int) node.Msg {
+	if v.msgs != nil {
+		return v.msgs[i]
+	}
+	return v.t.bb.BufferAt(&v.t.cfg, v.page, i)
+}
+
+// inPageRun views the in-page run alone — for the paths that know no
+// sidecar is linked (the arm, which spills into a fresh one).
+func (t *Tree) inPageRun(b []byte) runView {
+	return runView{t: t, page: b, n: t.bb.BufferCount(&t.cfg, b)}
+}
+
+// bufferedRun resolves a branch page's whole buffered run: the
+// in-page run alone, or merged with the sidecar chain's when one is
+// linked.
+func (t *Tree) bufferedRun(b []byte) (runView, error) {
 	view, err := t.mergedRunView(b)
 	if err != nil {
-		return nil, 0, err
+		return runView{}, err
 	}
 	if view != nil {
-		return view, len(view), nil
+		return runView{t: t, page: b, msgs: view, n: len(view)}, nil
 	}
-	return nil, t.bb.BufferCount(&t.cfg, b), nil
+	return t.inPageRun(b), nil
 }
 
-// collectAllMsgs deep-copies the buffered run — merged with the
-// sidecar run when one is linked. Deep copies because delivery
-// splices separators into this very page, relocating the gap the
-// messages live in.
-func (t *Tree) collectAllMsgs(buf []byte) ([]node.Msg, error) {
-	view, err := t.mergedRunView(buf)
-	if err != nil {
-		return nil, err
-	}
-	if view == nil {
-		return t.collectMsgs(buf), nil
-	}
-	out := make([]node.Msg, len(view))
-	for i, m := range view {
-		out[i] = node.Msg{Op: m.Op, Key: bytes.Clone(m.Key), Val: bytes.Clone(m.Val)}
-	}
-	return out, nil
-}
-
-// collectMsgs deep-copies the in-page run: delivery splices separators
-// into this very page, which relocates the gap the messages live in.
-func (t *Tree) collectMsgs(buf []byte) []node.Msg {
-	n := t.bb.BufferCount(&t.cfg, buf)
-	out := make([]node.Msg, n)
-	for i := 0; i < n; i++ {
-		m := t.bb.BufferAt(&t.cfg, buf, i)
+// copyRun deep-copies a run: delivery splices separators into the
+// very page a run borrows from, relocating the gap the messages live
+// in, and a chain's pages retire under the drain.
+func copyRun(v runView) []node.Msg {
+	out := make([]node.Msg, v.Len())
+	for i := range out {
+		m := v.At(i)
 		out[i] = node.Msg{Op: m.Op, Key: bytes.Clone(m.Key), Val: bytes.Clone(m.Val)}
 	}
 	return out
+}
+
+// collectAllMsgs deep-copies the whole buffered run — merged with the
+// sidecar chain's when one is linked.
+func (t *Tree) collectAllMsgs(buf []byte) ([]node.Msg, error) {
+	v, err := t.bufferedRun(buf)
+	if err != nil {
+		return nil, err
+	}
+	return copyRun(v), nil
 }
 
 // applyMsgAtLeaf applies one message to a leaf through the ordinary
