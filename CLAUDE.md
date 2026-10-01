@@ -92,8 +92,8 @@ docs/issues/consolidation-candidates.md).
   measurement machine; it is shared with other agent sessions, so
   every measurement runs under the machine lock — `mlock quiet
   "<reason>" <cmd>` for anything load-sensitive, `mlock run <cmd>`
-  for heavy work — launched in the background (the wait is never a
-  foreground call). Cross-run absolute numbers are not comparable —
+  for heavy work — run in the harness's background mode (never a
+  foreground wait, never a shell detached from the harness). Cross-run absolute numbers are not comparable —
   only within-run. **A/B pairs run through pew** (`pew ab --pin
   --count 6 --bench <X> --ref HEAD ./<pkg>/`, wrapped in `mlock
   quiet`): the working tree against its direct parent, both sides
@@ -107,10 +107,11 @@ docs/issues/consolidation-candidates.md).
   is not wanted. Recordings from any other machine are not baselines
   here. **gomutant** is available. Long campaigns
   run at night; daytime verification uses `gomutant ephemeral` and
-  `--symbol`-targeted runs. Long-running commands REDIRECT their
-  output to a file (never `| tail` — it buffers the log until exit,
-  so nobody has eyes on progress); read the file while the command
-  runs.
+  `--symbol`-targeted runs. Long-running commands run in the
+  harness's background mode, which captures their output to a task
+  file readable while they run and notifies on exit — never `| tail`
+  (it buffers the log until exit, so nobody has eyes on progress),
+  never a detached shell with a log-polling loop.
 - **DST tier** (live): `scripts/test-dst.sh` runs the real engine in
   godst simulation bubbles (the fork toolchain lives at
   `~/repos/github.com/greatliontech/godst`, invoked through the
