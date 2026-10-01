@@ -16,7 +16,7 @@ import (
 // a digest slot.
 func TestFrameDigestCoversWholeRun(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("mem", Options{VFS: v, Checksums: true, MaxSize: 1 << 24})
+	p, err := Open("mem", Options{poisonRecycled: true, VFS: v, Checksums: true, MaxSize: 1 << 24})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -34,7 +34,7 @@ func TestFrameDigestCoversWholeRun(t *testing.T) {
 	// A fresh open: the verify dedup is empty, so this Verify actually
 	// hashes the frame — the committed batch's own marks would have
 	// short-circuited it.
-	p, err = Open("mem", Options{VFS: v, Checksums: true, MaxSize: 1 << 24})
+	p, err = Open("mem", Options{poisonRecycled: true, VFS: v, Checksums: true, MaxSize: 1 << 24})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -67,7 +67,7 @@ func TestFrameDigestCoversWholeRun(t *testing.T) {
 // digest.
 func TestFrameDigestDetectsInteriorCorruption(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("mem", Options{VFS: v, Checksums: true, MaxSize: 1 << 24})
+	p, err := Open("mem", Options{poisonRecycled: true, VFS: v, Checksums: true, MaxSize: 1 << 24})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -85,7 +85,7 @@ func TestFrameDigestDetectsInteriorCorruption(t *testing.T) {
 	// open's verify cache is empty, so Verify re-hashes.
 	off := int64(id)*int64(4096) + 4096 + 100
 	v.corrupt(off)
-	p2, err := Open("mem", Options{VFS: v, Checksums: true, MaxSize: 1 << 24})
+	p2, err := Open("mem", Options{poisonRecycled: true, VFS: v, Checksums: true, MaxSize: 1 << 24})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -101,7 +101,7 @@ func TestFrameDigestDetectsInteriorCorruption(t *testing.T) {
 // is the boundary, so a neighbouring allocation's buffer can never be
 // crossed into.
 func TestRunFastPathBounds(t *testing.T) {
-	p, _ := openMem(t, Options{})
+	p, _ := openMem(t, Options{poisonRecycled: true})
 	id, buf := p.AllocRun(3)
 	for i := range buf {
 		buf[i] = 0x11
@@ -128,7 +128,7 @@ func TestRunFastPathBounds(t *testing.T) {
 // TestWritableFrameBounds: Writable's run form serves the whole frame
 // and refuses a length past the allocation.
 func TestWritableFrameBounds(t *testing.T) {
-	p, _ := openMem(t, Options{})
+	p, _ := openMem(t, Options{poisonRecycled: true})
 	id, _ := p.AllocFrames(1, 2)
 	us := p.UnitSize()
 	if b := p.Writable(id, 2); b == nil || len(b) != 2*us {
@@ -142,7 +142,7 @@ func TestWritableFrameBounds(t *testing.T) {
 // TestShadowCopiesWholeFrame: the run-form Shadow copies every unit of
 // the source frame, not just its head.
 func TestShadowCopiesWholeFrame(t *testing.T) {
-	p, _ := openMem(t, Options{})
+	p, _ := openMem(t, Options{poisonRecycled: true})
 	id, buf := p.AllocFrames(1, 2)
 	for i := range buf {
 		buf[i] = byte(i % 251)
@@ -174,7 +174,7 @@ func TestShadowCopiesWholeFrame(t *testing.T) {
 // foreign mapping bytes instead of answering nil.
 func TestRunWindowCapClamp(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("", Options{MaxSize: 1 << 24, VFS: v})
+	p, err := Open("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -203,7 +203,7 @@ func TestRunWindowCapClamp(t *testing.T) {
 // covering only the first frame, or none, fails here.
 func TestMultiFrameRunDigests(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("mem", Options{VFS: v, Checksums: true, MaxSize: 1 << 24})
+	p, err := Open("mem", Options{poisonRecycled: true, VFS: v, Checksums: true, MaxSize: 1 << 24})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -217,7 +217,7 @@ func TestMultiFrameRunDigests(t *testing.T) {
 	if err := p.Close(); err != nil {
 		t.Fatal(err)
 	}
-	p2, err := Open("mem", Options{VFS: v, Checksums: true, MaxSize: 1 << 24})
+	p2, err := Open("mem", Options{poisonRecycled: true, VFS: v, Checksums: true, MaxSize: 1 << 24})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -234,7 +234,7 @@ func TestMultiFrameRunDigests(t *testing.T) {
 // writable.
 func TestMultiFrameWindowDigests(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("mem", Options{VFS: v, Checksums: true, MaxSize: 1 << 24})
+	p, err := Open("mem", Options{poisonRecycled: true, VFS: v, Checksums: true, MaxSize: 1 << 24})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -251,7 +251,7 @@ func TestMultiFrameWindowDigests(t *testing.T) {
 	if err := p.Close(); err != nil {
 		t.Fatal(err)
 	}
-	p2, err := Open("mem", Options{VFS: v, Checksums: true, MaxSize: 1 << 24})
+	p2, err := Open("mem", Options{poisonRecycled: true, VFS: v, Checksums: true, MaxSize: 1 << 24})
 	if err != nil {
 		t.Fatal(err)
 	}

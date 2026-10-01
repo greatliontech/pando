@@ -15,7 +15,7 @@ import (
 // file reaches a steady state: high water is EXACTLY flat over the
 // second half of the run.
 func TestSubBlockPeelReserveClosesPhaseGap(t *testing.T) {
-	p, err := Open("", Options{UnitSize: 1024, MaxSize: 1 << 24, VFS: newMemVFS()})
+	p, err := Open("", Options{poisonRecycled: true, UnitSize: 1024, MaxSize: 1 << 24, VFS: newMemVFS()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -59,7 +59,7 @@ func TestSubBlockPeelReserveClosesPhaseGap(t *testing.T) {
 // conservation intact; now the pool reaches a steady state — high
 // water is flat over the run's second half.
 func TestSubBlockFragChurnConverges(t *testing.T) {
-	p, err := Open("", Options{UnitSize: 2048, MaxSize: 1 << 26, VFS: newMemVFSSized(1 << 26)})
+	p, err := Open("", Options{poisonRecycled: true, UnitSize: 2048, MaxSize: 1 << 26, VFS: newMemVFSSized(1 << 26)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -140,7 +140,7 @@ func TestBlockedRelistPreservesEmptyInterval(t *testing.T) {
 // while an unset unit adopts the file's.
 func TestOpenExplicitUnitMismatchRefuses(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("", Options{UnitSize: 1024, MaxSize: 1 << 24, VFS: v})
+	p, err := Open("", Options{poisonRecycled: true, UnitSize: 1024, MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -152,10 +152,10 @@ func TestOpenExplicitUnitMismatchRefuses(t *testing.T) {
 	if err := p.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, VFS: v.reboot()}); err == nil {
+	if _, err := Open("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: v.reboot()}); err == nil {
 		t.Fatal("an explicit 4096 opened a 1024-unit file by silent adoption")
 	}
-	p2, err := Open("", Options{MaxSize: 1 << 24, VFS: v.reboot()})
+	p2, err := Open("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v.reboot()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -171,7 +171,7 @@ func TestOpenExplicitUnitMismatchRefuses(t *testing.T) {
 // chain count bounds it from above, and the work counters are
 // monotone with serving activity accounted.
 func TestReclaimMetricsConsistency(t *testing.T) {
-	p, err := Open("", Options{UnitSize: 1024, MaxSize: 1 << 24, VFS: newMemVFS()})
+	p, err := Open("", Options{poisonRecycled: true, UnitSize: 1024, MaxSize: 1 << 24, VFS: newMemVFS()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -251,7 +251,7 @@ func sumListedNow(p *Pager) uint64 {
 // a positive pin beside the negative one, so an emptied candidate
 // set cannot pass vacuously.
 func TestScanCandsRespectCursor(t *testing.T) {
-	p, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, VFS: newMemVFS()})
+	p, err := Open("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: newMemVFS()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -354,7 +354,7 @@ func TestScanCandsRespectCursor(t *testing.T) {
 // — the flushed bump tail contributes nothing. Counting at the
 // acquisition site instead (whole blocks) would read 4 here.
 func TestSubBlockReuseCountsServedUnits(t *testing.T) {
-	p, err := Open("", Options{UnitSize: 1024, MaxSize: 1 << 24, VFS: newMemVFS()})
+	p, err := Open("", Options{poisonRecycled: true, UnitSize: 1024, MaxSize: 1 << 24, VFS: newMemVFS()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -396,7 +396,7 @@ func TestSubBlockReuseCountsServedUnits(t *testing.T) {
 // nothing; with the bar lifted the same cache serves the take, lowest
 // candidate first.
 func TestScanCandsSurviveBarChange(t *testing.T) {
-	p, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, VFS: newMemVFS()})
+	p, err := Open("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: newMemVFS()})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -41,7 +41,7 @@ func commitGenWindowed(t *testing.T, p *Pager, gen int) (node.UnitID, error) {
 // with a window open), and no window state leaks past the commit.
 func TestWindowCommitAndRecover(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("", Options{MaxSize: 1 << 24, VFS: v})
+	p, err := Open("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -58,7 +58,7 @@ func TestWindowCommitAndRecover(t *testing.T) {
 	if v.wroteAfterClose {
 		t.Fatal("a closed window was written")
 	}
-	rp, err := Open("", Options{MaxSize: 1 << 24, VFS: v.reboot()})
+	rp, err := Open("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v.reboot()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -76,7 +76,7 @@ func TestWindowCommitAndRecover(t *testing.T) {
 // durable bytes.
 func TestWindowDigestsStamped(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("", Options{MaxSize: 1 << 24, Checksums: true, VFS: v})
+	p, err := Open("", Options{poisonRecycled: true, MaxSize: 1 << 24, Checksums: true, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -90,7 +90,7 @@ func TestWindowDigestsStamped(t *testing.T) {
 	if err := p.Commit(id); err != nil {
 		t.Fatal(err)
 	}
-	rp, err := Open("", Options{MaxSize: 1 << 24, VFS: v.reboot()})
+	rp, err := Open("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v.reboot()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -104,7 +104,7 @@ func TestWindowDigestsStamped(t *testing.T) {
 // TestWindowExtentRouting: AllocExtent takes the window path at and
 // above windowExtentMin and the slab path below it.
 func TestWindowExtentRouting(t *testing.T) {
-	p, err := Open("", Options{MaxSize: 1 << 24, VFS: newMemVFS()})
+	p, err := Open("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: newMemVFS()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -130,7 +130,7 @@ func TestWindowExtentRouting(t *testing.T) {
 	// The per-pager threshold override: a pager opened with the
 	// threshold at one byte routes the same sub-threshold extent
 	// through the window — the size sweep's premise, pinned.
-	lp, err := Open("", Options{MaxSize: 1 << 24, VFS: newMemVFS(), windowExtentMin: 1})
+	lp, err := Open("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: newMemVFS(), windowExtentMin: 1})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -154,7 +154,7 @@ func extPages(unitSize int, n uint64) int {
 // from the log, neither reallocated nor re-listed).
 func TestWindowFallback(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("", Options{MaxSize: 1 << 24, VFS: v})
+	p, err := Open("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -195,7 +195,7 @@ func TestWindowFallback(t *testing.T) {
 	if err := p.Commit(id); err != nil {
 		t.Fatal(err)
 	}
-	rp, err := Open("", Options{MaxSize: 1 << 24, VFS: v.reboot()})
+	rp, err := Open("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v.reboot()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -209,7 +209,7 @@ func TestWindowFallback(t *testing.T) {
 // commits — the rollback boundary is the savepoint, not the batch.
 func TestWindowSavepointRollback(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("", Options{MaxSize: 1 << 24, VFS: v})
+	p, err := Open("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -239,7 +239,7 @@ func TestWindowSavepointRollback(t *testing.T) {
 	if err := p.Commit(keep); err != nil {
 		t.Fatal(err)
 	}
-	rp, err := Open("", Options{MaxSize: 1 << 24, VFS: v.reboot()})
+	rp, err := Open("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v.reboot()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -252,7 +252,7 @@ func TestWindowSavepointRollback(t *testing.T) {
 // batch.
 func TestWindowAbortCloses(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("", Options{MaxSize: 1 << 24, VFS: v})
+	p, err := Open("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -273,7 +273,7 @@ func TestWindowAbortCloses(t *testing.T) {
 // state's reach, which is exactly what makes them window-safe.
 func TestWindowReuse(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("", Options{MaxSize: 1 << 24, VFS: v})
+	p, err := Open("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -306,7 +306,7 @@ func TestWindowReuse(t *testing.T) {
 	if err := p.Commit(id); err != nil {
 		t.Fatal(err)
 	}
-	rp, err := Open("", Options{MaxSize: 1 << 24, VFS: v.reboot()})
+	rp, err := Open("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v.reboot()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -320,7 +320,7 @@ func TestWindowReuse(t *testing.T) {
 // re-stamp or re-close (the window list is empty) and must publish.
 func TestWindowCommitRetry(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("", Options{MaxSize: 1 << 24, Checksums: true, VFS: v})
+	p, err := Open("", Options{poisonRecycled: true, MaxSize: 1 << 24, Checksums: true, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -355,7 +355,7 @@ func TestWindowCommitRetry(t *testing.T) {
 	if v.wroteAfterClose {
 		t.Fatal("retry or the following batch wrote into a closed window")
 	}
-	rp, err := Open("", Options{MaxSize: 1 << 24, VFS: v.reboot()})
+	rp, err := Open("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v.reboot()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -370,7 +370,7 @@ func TestWindowCommitRetry(t *testing.T) {
 func TestWindowAlignmentGuard(t *testing.T) {
 	v := newMemVFS()
 	v.osPage = 16384
-	p, err := Open("", Options{MaxSize: 1 << 24, VFS: v})
+	p, err := Open("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -404,7 +404,7 @@ func TestWindowAlignmentGuard(t *testing.T) {
 // — a writable page is never published.
 func TestWindowCloseFailureRetried(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("", Options{MaxSize: 1 << 24, VFS: v})
+	p, err := Open("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -426,7 +426,7 @@ func TestWindowCloseFailureRetried(t *testing.T) {
 	if p.openWindows() != 0 || v.openWins != 0 {
 		t.Fatalf("retry left windows open: %d recorded, %d at VFS", p.openWindows(), v.openWins)
 	}
-	rp, err := Open("", Options{MaxSize: 1 << 24, VFS: v.reboot()})
+	rp, err := Open("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v.reboot()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -441,7 +441,7 @@ func TestWindowCloseFailureRetried(t *testing.T) {
 // and the window stays writable and commits afterwards.
 func TestWindowCheckpointMidBatch(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("", Options{MaxSize: 1 << 24, Anchored: true, VFS: v})
+	p, err := Open("", Options{poisonRecycled: true, MaxSize: 1 << 24, Anchored: true, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -463,7 +463,7 @@ func TestWindowCheckpointMidBatch(t *testing.T) {
 		t.Fatal("checkpoint closed the open batch's window")
 	}
 	// Recovery at this point sees gen 1 only.
-	rp, err := Open("", Options{MaxSize: 1 << 24, VFS: v.reboot()})
+	rp, err := Open("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v.reboot()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -481,7 +481,7 @@ func TestWindowCheckpointMidBatch(t *testing.T) {
 	if v.wroteAfterClose {
 		t.Fatal("a closed window was written")
 	}
-	rp2, err := Open("", Options{MaxSize: 1 << 24, VFS: v.reboot()})
+	rp2, err := Open("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v.reboot()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -495,7 +495,7 @@ func TestWindowCheckpointMidBatch(t *testing.T) {
 // barrier covers the window bytes.
 func TestWindowAnchored(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("", Options{MaxSize: 1 << 24, Anchored: true, VFS: v})
+	p, err := Open("", Options{poisonRecycled: true, MaxSize: 1 << 24, Anchored: true, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -508,7 +508,7 @@ func TestWindowAnchored(t *testing.T) {
 	}
 	// Before the checkpoint the commit is volatile: a reboot recovers
 	// the empty database.
-	rp, err := Open("", Options{MaxSize: 1 << 24, VFS: v.reboot()})
+	rp, err := Open("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v.reboot()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -521,7 +521,7 @@ func TestWindowAnchored(t *testing.T) {
 	if v.syncedOpenWindows {
 		t.Fatal("checkpoint barrier ran with a window open")
 	}
-	rp2, err := Open("", Options{MaxSize: 1 << 24, VFS: v.reboot()})
+	rp2, err := Open("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v.reboot()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -537,7 +537,7 @@ func TestWindowAnchored(t *testing.T) {
 // commit survive.
 func TestWindowCrashScheduleEveryPoint(t *testing.T) {
 	golden := newMemVFS()
-	p, err := Open("", Options{MaxSize: 1 << 24, VFS: golden})
+	p, err := Open("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: golden})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -561,7 +561,7 @@ func TestWindowCrashScheduleEveryPoint(t *testing.T) {
 			v := newMemVFS()
 			v.crashAt = crashAt
 			v.tearAt = tear
-			p, err := Open("", Options{MaxSize: 1 << 24, VFS: v})
+			p, err := Open("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v})
 			maxDurableGen := -1
 			if err == nil {
 				for gen := 1; gen <= 3; gen++ {
@@ -572,7 +572,7 @@ func TestWindowCrashScheduleEveryPoint(t *testing.T) {
 				}
 			}
 			rv := v.reboot()
-			rp, err := Open("", Options{MaxSize: 1 << 24, VFS: rv})
+			rp, err := Open("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: rv})
 			if err != nil {
 				if errors.Is(err, file.ErrNoValidMeta) && maxDurableGen == -1 {
 					continue
@@ -603,7 +603,7 @@ type slabOnlyVFS struct{ VFS }
 // VFS state untouched), and the batch proceeds on the slab path.
 func TestWindowRefusalPaths(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("", Options{MaxSize: 1 << 24, VFS: v})
+	p, err := Open("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -611,7 +611,7 @@ func TestWindowRefusalPaths(t *testing.T) {
 	// The pager-level refusal: a sibling pager opened with forceSlab
 	// on its own memVFS refuses with nothing allocated.
 	fv := newMemVFS()
-	fp, err := Open("", Options{MaxSize: 1 << 24, VFS: fv, forceSlab: true})
+	fp, err := Open("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: fv, forceSlab: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -631,7 +631,7 @@ func TestWindowRefusalPaths(t *testing.T) {
 		t.Fatal("MaxSize refusal left allocation state behind")
 	}
 	// A VFS without the capability.
-	sp, err := Open("", Options{MaxSize: 1 << 24, VFS: slabOnlyVFS{newMemVFS()}})
+	sp, err := Open("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: slabOnlyVFS{newMemVFS()}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -653,7 +653,7 @@ func TestWindowRefusalPaths(t *testing.T) {
 // window (never a slab range), and counts no reuse for fresh runs.
 func TestWindowBatchMixed(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("", Options{MaxSize: 1 << 24, VFS: v})
+	p, err := Open("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -676,7 +676,7 @@ func TestWindowBatchMixed(t *testing.T) {
 	if v.openWins != 0 {
 		t.Fatalf("VFS sees %d open windows after commit", v.openWins)
 	}
-	rp, err := Open("", Options{MaxSize: 1 << 24, VFS: v.reboot()})
+	rp, err := Open("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v.reboot()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -693,7 +693,7 @@ func TestWindowBatchMixed(t *testing.T) {
 // page's in-place eligibility does not survive its batch.
 func TestWindowStateDoesNotOutliveBatch(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("", Options{MaxSize: 1 << 24, VFS: v})
+	p, err := Open("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -734,7 +734,7 @@ func TestWindowStateDoesNotOutliveBatch(t *testing.T) {
 	if p.Writable(id, 1) != nil {
 		t.Fatal("reused page writable after its batch committed")
 	}
-	rp, err := Open("", Options{MaxSize: 1 << 24, VFS: v.reboot()})
+	rp, err := Open("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v.reboot()})
 	if err != nil {
 		t.Fatal(err)
 	}

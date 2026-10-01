@@ -32,7 +32,7 @@ func writable(b []byte) (ok bool) {
 // kernel's protection, not our own bookkeeping.
 func TestWindowProtectionLifecycleOS(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "win.db")
-	p, err := Open(path, Options{MaxSize: 1 << 26})
+	p, err := Open(path, Options{poisonRecycled: true, MaxSize: 1 << 26})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -108,7 +108,7 @@ func TestWindowCommitRetryOS(t *testing.T) {
 		t.Fatal(err)
 	}
 	fv := &failingOSVFS{osVFS: osv}
-	p, err := Open(path, Options{MaxSize: 1 << 26, Checksums: true, VFS: fv})
+	p, err := Open(path, Options{poisonRecycled: true, MaxSize: 1 << 26, Checksums: true, VFS: fv})
 	if err != nil {
 		t.Fatal(err)
 	}

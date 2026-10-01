@@ -52,14 +52,6 @@ independent. (What has landed or been retired is git's history.)
   the first bar start past it, the same three-source selection
   written out in each pass; one iterator over the active bars would
   serve both.
-- **Two more package-level mutable test seams in the pager**:
-  `poisonRecycled` (`internal/pager/pager.go`), set process-wide by
-  the crash harness's `init` so every pager test runs poisoned —
-  never raced, but the same shape as a per-pager knob, and moving it
-  would have each test opt in; and `flock` (`internal/pager/vfs.go`),
-  a mutable syscall seam defer-restored by the lock tests, safe only
-  while nothing runs in parallel — the injected VFS is its natural
-  home.
 
 ## Spec-tier candidates (relayed from reviews; spec wins by default)
 

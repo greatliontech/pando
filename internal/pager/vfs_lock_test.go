@@ -13,18 +13,15 @@ import (
 // (REQ-core-single-open).
 func TestOpenRefusesWhenTheLockCannotBeTaken(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "db.pando")
-	saved := flock
-	defer func() { flock = saved }()
 	var fd int
 	var st syscall.Stat_t // the refused open's file, identified by device and inode
-	flock = func(f int, how int) error {
+	v, err := openOSVFS(path, func(f int, how int) error {
 		fd = f
 		if err := syscall.Fstat(f, &st); err != nil {
 			t.Fatal(err)
 		}
 		return syscall.ENOLCK
-	}
-	v, err := OpenOSVFS(path)
+	})
 	if err == nil {
 		v.Close()
 		t.Fatal("an open that could not take the lock succeeded")
@@ -40,7 +37,6 @@ func TestOpenRefusesWhenTheLockCannotBeTaken(t *testing.T) {
 	} else if err != nil && !errors.Is(err, syscall.EBADF) {
 		t.Fatalf("fstat of the refused descriptor: %v", err)
 	}
-	flock = saved
 	v, err = OpenOSVFS(path)
 	if err != nil {
 		t.Fatalf("open after the refused one: %v", err)

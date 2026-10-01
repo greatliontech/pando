@@ -89,11 +89,14 @@ type osVFS struct {
 // process's and would drop on any close of the file), and it is the
 // kind other tools observe with flock(1). The kernel releases it when
 // the descriptor and the mapping are gone — Close, or process death.
-// flock is the lock call OpenOSVFS takes; a variable so the package's
-// tests can make it fail for a reason other than contention.
-var flock = syscall.Flock
-
 func OpenOSVFS(path string) (*osVFS, error) {
+	return openOSVFS(path, syscall.Flock)
+}
+
+// openOSVFS is OpenOSVFS over the lock call it takes — a parameter so
+// the package's tests can make the lock fail for a reason other than
+// contention without a seam the whole package shares.
+func openOSVFS(path string, flock func(fd, how int) error) (*osVFS, error) {
 	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o644)
 	if err != nil {
 		return nil, err

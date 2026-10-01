@@ -27,7 +27,7 @@ func openMem(t *testing.T, opt Options) (*Pager, *memVFS) {
 // sticky retire would hand reclamation pages the durable state still
 // references.
 func TestRetireBatchScoped(t *testing.T) {
-	p, _ := openMem(t, Options{})
+	p, _ := openMem(t, Options{poisonRecycled: true})
 	id, _ := p.AllocRun(1)
 	p.Retire(7, 8)
 	sp := p.Save()
@@ -56,7 +56,7 @@ func TestRetireBatchScoped(t *testing.T) {
 // rollback — unreadable, not writable, allocation frontier rewound —
 // while pre-savepoint batch pages freeze (shadow-only) and survive.
 func TestSavepointRollback(t *testing.T) {
-	p, _ := openMem(t, Options{})
+	p, _ := openMem(t, Options{poisonRecycled: true})
 	pre, preBuf := p.AllocRun(1)
 	preBuf[0] = 0x11
 	sp := p.Save()
@@ -89,7 +89,7 @@ func TestSavepointRollback(t *testing.T) {
 // digests into overflow follower pages — their last 8 bytes are extent
 // content. This is the regression net for the digest-stamp loop.
 func TestExtentFollowersUnstamped(t *testing.T) {
-	p, _ := openMem(t, Options{Checksums: true})
+	p, _ := openMem(t, Options{poisonRecycled: true, Checksums: true})
 	// Content exactly two follower pages, every byte 0x5A — including
 	// the followers' trailing 8 bytes.
 	content := bytes.Repeat([]byte{0x5a}, 2*p.UnitSize())
@@ -124,7 +124,7 @@ func TestExtentFollowersUnstamped(t *testing.T) {
 // slab buffer (any starting page inside the run) and committed runs
 // through the mapping, as one contiguous slice either way.
 func TestRunBatchAndCommitted(t *testing.T) {
-	p, _ := openMem(t, Options{})
+	p, _ := openMem(t, Options{poisonRecycled: true})
 	id, buf := p.AllocRun(4)
 	for i := range buf {
 		buf[i] = byte(i)
@@ -160,7 +160,7 @@ func TestRunBatchAndCommitted(t *testing.T) {
 // reallocating an id clears its verified state.
 func TestVerifyOncePerVersion(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, Checksums: true, VFS: v})
+	p, err := Open("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, Checksums: true, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -176,7 +176,7 @@ func TestVerifyOncePerVersion(t *testing.T) {
 		t.Fatalf("verified-by-construction page re-hashed: %v", err)
 	}
 	// A fresh open has fresh verified state and must catch it.
-	rp, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, VFS: v.reboot()})
+	rp, err := Open("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: v.reboot()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -207,7 +207,7 @@ func TestVerifyOncePerVersion(t *testing.T) {
 // committed page mutate in place, leave a reused follower id
 // digest-exempt, or serve a stale run buffer.
 func TestBatchStateResetsAtCommit(t *testing.T) {
-	p, v := openMem(t, Options{Checksums: true})
+	p, v := openMem(t, Options{poisonRecycled: true, Checksums: true})
 	// Batch 1: a 4-page run and an extent; commit.
 	run, rb := p.AllocRun(4)
 	copy(rb, payload(p.UnitSize(), 1, 0))
@@ -291,7 +291,7 @@ func TestBatchStateResetsAtCommit(t *testing.T) {
 	if err := p.Commit(root); err != nil {
 		t.Fatal(err)
 	}
-	rp, err := Open("mem", Options{MaxSize: 1 << 24, VFS: v.reboot()})
+	rp, err := Open("mem", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v.reboot()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -308,7 +308,7 @@ func TestBatchStateResetsAtCommit(t *testing.T) {
 // and drops in-place eligibility for rolled-back reused ids — and a
 // rolled-back run adjacent to a kept run never disturbs the kept one.
 func TestSavepointRollbackRestoresEverything(t *testing.T) {
-	p, _ := openMem(t, Options{Checksums: true})
+	p, _ := openMem(t, Options{poisonRecycled: true, Checksums: true})
 	// Manufacture 4 adjacent reusable pages.
 	old, err := commitGen(t, p, 1)
 	if err != nil {
@@ -370,7 +370,7 @@ func TestSavepointRollbackRestoresEverything(t *testing.T) {
 // TestAbortRewindsLogCursor: an aborted batch's log pulls are undone —
 // the next batch pulls the same entries again.
 func TestAbortRewindsLogCursor(t *testing.T) {
-	p, _ := openMem(t, Options{})
+	p, _ := openMem(t, Options{poisonRecycled: true})
 	old, err := commitGen(t, p, 1)
 	if err != nil {
 		t.Fatal(err)
@@ -397,7 +397,7 @@ func TestAbortRewindsLogCursor(t *testing.T) {
 // surface as errors before any page write; a transient growth failure
 // leaves the batch retryable; a Size failure fails Open cleanly.
 func TestCommitFailurePaths(t *testing.T) {
-	p, v := openMem(t, Options{})
+	p, v := openMem(t, Options{poisonRecycled: true})
 	id, buf := p.AllocRun(3)
 	copy(buf, payload(p.UnitSize(), 1, 0))
 	v.failNext(1) // the growth Truncate
@@ -411,7 +411,7 @@ func TestCommitFailurePaths(t *testing.T) {
 		t.Fatalf("retry after growth failure: %v", err)
 	}
 	// Frontier past MaxSize.
-	small, err := Open("mem", Options{MaxSize: 8 * 4096, VFS: newMemVFS()})
+	small, err := Open("mem", Options{poisonRecycled: true, MaxSize: 8 * 4096, VFS: newMemVFS()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -422,7 +422,7 @@ func TestCommitFailurePaths(t *testing.T) {
 	// Open with a failing Size.
 	fv := newMemVFS()
 	fv.failSize = true
-	if _, err := Open("mem", Options{MaxSize: 1 << 24, VFS: fv}); err == nil {
+	if _, err := Open("mem", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: fv}); err == nil {
 		t.Fatal("Open succeeded through a failed Size")
 	}
 }
@@ -430,14 +430,14 @@ func TestCommitFailurePaths(t *testing.T) {
 // TestOpenDefaults: zero options mean the default page size and a
 // generous MaxSize.
 func TestOpenDefaults(t *testing.T) {
-	p, _ := openMem(t, Options{})
+	p, _ := openMem(t, Options{poisonRecycled: true})
 	if p.UnitSize() != defaultUnitSize {
 		t.Fatalf("default page size %d", p.UnitSize())
 	}
 	if p.maxSize != 1<<24 { // openMem's own MaxSize
 		t.Fatalf("MaxSize %d", p.maxSize)
 	}
-	q, err := Open("mem", Options{VFS: slabOnlyVFS{newMemVFS()}})
+	q, err := Open("mem", Options{poisonRecycled: true, VFS: slabOnlyVFS{newMemVFS()}})
 	if err == nil {
 		// memVFS refuses to map the 1 TiB default; a nil error here
 		// would mean the default was not applied.
@@ -450,7 +450,7 @@ func TestOpenDefaults(t *testing.T) {
 // ceil(content/pageSize) followers, every follower digest-exempt and
 // nothing past the run.
 func TestAllocExtentGeometry(t *testing.T) {
-	p, _ := openMem(t, Options{Checksums: true})
+	p, _ := openMem(t, Options{poisonRecycled: true, Checksums: true})
 	ps := uint64(p.UnitSize())
 	for _, n := range []uint64{1, ps - 1, ps, ps + 1, 3*ps - 1, 3 * ps} {
 		head, hb, content := p.AllocExtent(n)
@@ -480,12 +480,12 @@ func TestAllocExtentGeometry(t *testing.T) {
 // path outside every root.
 func TestOpenFailurePaths(t *testing.T) {
 	unopenable := filepath.Join(t.TempDir(), "missing-dir", "sub", "x.db")
-	if _, err := Open(unopenable, Options{}); err == nil {
+	if _, err := Open(unopenable, Options{poisonRecycled: true}); err == nil {
 		t.Fatal("Open succeeded on an unopenable path")
 	}
 	v := newMemVFS()
 	v.failNext(1) // initFresh's first effectful op
-	if _, err := Open("mem", Options{MaxSize: 1 << 24, VFS: v}); err == nil {
+	if _, err := Open("mem", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v}); err == nil {
 		t.Fatal("Open succeeded through a failed initialization")
 	}
 }
@@ -495,7 +495,7 @@ func TestOpenFailurePaths(t *testing.T) {
 // reopen (a zero anchor would refuse every reuse until a commit).
 func TestReopenAnchorsRecoveredState(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("mem", Options{MaxSize: 1 << 24, VFS: v})
+	p, err := Open("mem", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -512,7 +512,7 @@ func TestReopenAnchorsRecoveredState(t *testing.T) {
 		t.Fatal(err)
 	}
 	p.Close()
-	rp, err := Open("mem", Options{MaxSize: 1 << 24, VFS: v.reboot()})
+	rp, err := Open("mem", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v.reboot()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -528,7 +528,7 @@ func TestReopenAnchorsRecoveredState(t *testing.T) {
 func TestCommitAtMaxSize(t *testing.T) {
 	const pages = 16
 	v := newMemVFS()
-	p, err := Open("mem", Options{MaxSize: pages * 4096, VFS: v})
+	p, err := Open("mem", Options{poisonRecycled: true, MaxSize: pages * 4096, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -541,7 +541,7 @@ func TestCommitAtMaxSize(t *testing.T) {
 		t.Fatalf("commit exactly at MaxSize: %v", err)
 	}
 	// Writeback failure.
-	q, qv := openMem(t, Options{})
+	q, qv := openMem(t, Options{poisonRecycled: true})
 	qid, qb := q.AllocRun(2)
 	copy(qb, payload(4096, 2, 0))
 	if err := q.Commit(qid); err != nil { // grows the file
@@ -564,7 +564,7 @@ func TestCommitAtMaxSize(t *testing.T) {
 // previous open already consumed.
 func TestHeadSkipSurvivesReopen(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("mem", Options{MaxSize: 1 << 24, VFS: v})
+	p, err := Open("mem", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -600,7 +600,7 @@ func TestHeadSkipSurvivesReopen(t *testing.T) {
 		t.Fatal(err)
 	}
 	p.Close()
-	rp, err := Open("mem", Options{MaxSize: 1 << 24, VFS: v.reboot()})
+	rp, err := Open("mem", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v.reboot()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -623,7 +623,7 @@ func TestHeadSkipSurvivesReopen(t *testing.T) {
 // rolled-back extent's follower ids reallocated as node pages are
 // digest-stamped.
 func TestSavepointRollbackStateIsGone(t *testing.T) {
-	p, v := openMem(t, Options{Checksums: true})
+	p, v := openMem(t, Options{poisonRecycled: true, Checksums: true})
 	sp1 := p.Save()
 	eh, _, _ := p.AllocExtent(uint64(2 * p.UnitSize()))
 	_, _ = p.AllocRun(1)
@@ -656,7 +656,7 @@ func TestSavepointRollbackStateIsGone(t *testing.T) {
 		t.Fatalf("pages %d and %d share a buffer (double-pooled)", x, y)
 	}
 	p.Abort()
-	rp, err := Open("mem", Options{MaxSize: 1 << 24, VFS: v.reboot()})
+	rp, err := Open("mem", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v.reboot()})
 	if err != nil {
 		t.Fatal(err)
 	}

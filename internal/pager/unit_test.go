@@ -98,7 +98,7 @@ func (c *cohortVFS) batchOwnsBlock(p *Pager, blk int64) bool {
 func TestBlockCohortWrites(t *testing.T) {
 	var pp *Pager
 	cv := &cohortVFS{memVFS: newMemVFS(), t: t, p: &pp}
-	p, err := Open("", Options{UnitSize: 1024, MaxSize: 1 << 24, VFS: cv})
+	p, err := Open("", Options{poisonRecycled: true, UnitSize: 1024, MaxSize: 1 << 24, VFS: cv})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -160,7 +160,7 @@ func TestBlockCohortWrites(t *testing.T) {
 // flushed tail re-lists as this commit's retire.
 func TestUnitBumpPacking(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("", Options{UnitSize: 1024, MaxSize: 1 << 24, VFS: v})
+	p, err := Open("", Options{poisonRecycled: true, UnitSize: 1024, MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -257,7 +257,7 @@ func TestUnitBumpPacking(t *testing.T) {
 // sub-block unit, not only the finest: at 2 KiB two single-unit runs
 // share one block.
 func TestUnitBumpPackingAtTwoKiB(t *testing.T) {
-	p, err := Open("", Options{UnitSize: 2048, MaxSize: 1 << 24, VFS: newMemVFS()})
+	p, err := Open("", Options{poisonRecycled: true, UnitSize: 2048, MaxSize: 1 << 24, VFS: newMemVFS()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -279,7 +279,7 @@ func TestUnitBumpPackingAtTwoKiB(t *testing.T) {
 // open tail carries no record: its units may yet be bump-served to
 // a run, or discarded by a rollback (which must list them 0).
 func TestUnitAllocTrackingWholeAcquisition(t *testing.T) {
-	p, err := Open("", Options{UnitSize: 1024, MaxSize: 1 << 24, VFS: newMemVFS()})
+	p, err := Open("", Options{poisonRecycled: true, UnitSize: 1024, MaxSize: 1 << 24, VFS: newMemVFS()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -322,7 +322,7 @@ func TestUnitAllocTrackingWholeAcquisition(t *testing.T) {
 // pre-savepoint records, a pre-savepoint FLUSHED tail's included,
 // survive untouched; an abort drops the whole batch's records.
 func TestRollbackDeletesAllocRecords(t *testing.T) {
-	p, err := Open("", Options{UnitSize: 1024, MaxSize: 1 << 24, VFS: newMemVFS()})
+	p, err := Open("", Options{poisonRecycled: true, UnitSize: 1024, MaxSize: 1 << 24, VFS: newMemVFS()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -387,7 +387,7 @@ func TestOpenClosesFileOnFailure(t *testing.T) {
 	const opens = 10
 	before := count()
 	for i := 0; i < opens; i++ {
-		if _, err := Open(path, Options{}); err == nil {
+		if _, err := Open(path, Options{poisonRecycled: true}); err == nil {
 			t.Fatal("Open accepted a file with no valid meta slot")
 		}
 	}
@@ -407,7 +407,7 @@ func TestUnitSegReserveDenomination(t *testing.T) {
 		us   int
 		want node.UnitID
 	}{{1024, 32}, {2048, 16}, {4096, 8}} {
-		p, err := Open("", Options{UnitSize: c.us, MaxSize: 1 << 24, VFS: newMemVFS()})
+		p, err := Open("", Options{poisonRecycled: true, UnitSize: c.us, MaxSize: 1 << 24, VFS: newMemVFS()})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -426,7 +426,7 @@ func TestUnitSegReserveDenomination(t *testing.T) {
 func TestUnitMaintJudgeRunVersusTotal(t *testing.T) {
 	// Two separate whole blocks: total 8 >= the rounded need of a
 	// 5-unit demand, but no 8-run exists.
-	p, err := Open("", Options{UnitSize: 1024, MaxSize: 1 << 24, VFS: newMemVFS()})
+	p, err := Open("", Options{poisonRecycled: true, UnitSize: 1024, MaxSize: 1 << 24, VFS: newMemVFS()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -440,7 +440,7 @@ func TestUnitMaintJudgeRunVersusTotal(t *testing.T) {
 	}
 	// One 16-unit run with an interior bar: subranges of 4 and 8; the
 	// 8 past the bar answers the demand.
-	p2, err := Open("", Options{UnitSize: 1024, MaxSize: 1 << 24, VFS: newMemVFS()})
+	p2, err := Open("", Options{poisonRecycled: true, UnitSize: 1024, MaxSize: 1 << 24, VFS: newMemVFS()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -457,7 +457,7 @@ func TestUnitMaintJudgeRunVersusTotal(t *testing.T) {
 // is capacity at unit == block: the tombstone skip must not swallow
 // live single units.
 func TestMaintJudgeCountsSingleUnitRun(t *testing.T) {
-	p, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, VFS: newMemVFS()})
+	p, err := Open("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: newMemVFS()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -475,7 +475,7 @@ func TestMaintJudgeCountsSingleUnitRun(t *testing.T) {
 // there advances the consumed head): it is skipped, never a stop —
 // the fitting run behind it still counts.
 func TestMaintJudgeSkipsTombstones(t *testing.T) {
-	p, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, VFS: newMemVFS()})
+	p, err := Open("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: newMemVFS()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -496,7 +496,7 @@ func TestMaintJudgeSkipsTombstones(t *testing.T) {
 // discards the tail the rolled-back work opened and restores the one
 // before it.
 func TestUnitRollbackRestoresBump(t *testing.T) {
-	p, err := Open("", Options{UnitSize: 1024, MaxSize: 1 << 24, VFS: newMemVFS()})
+	p, err := Open("", Options{poisonRecycled: true, UnitSize: 1024, MaxSize: 1 << 24, VFS: newMemVFS()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -522,7 +522,7 @@ func TestUnitCrashSchedule(t *testing.T) {
 			v := newMemVFS()
 			v.crashAt = crashAt
 			v.tearAt = tear
-			p, err := Open("", Options{UnitSize: 1024, MaxSize: 1 << 24, VFS: v})
+			p, err := Open("", Options{poisonRecycled: true, UnitSize: 1024, MaxSize: 1 << 24, VFS: v})
 			created := err == nil
 			gens := 0
 			if created {
@@ -533,7 +533,7 @@ func TestUnitCrashSchedule(t *testing.T) {
 					gens++
 				}
 			}
-			rp, err := Open("", Options{MaxSize: 1 << 24, VFS: v.reboot()})
+			rp, err := Open("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v.reboot()})
 			if err != nil {
 				if !created && errors.Is(err, file.ErrNoValidMeta) {
 					continue // crashed during creation: no database exists
@@ -561,7 +561,7 @@ func TestCrashSubsetSweep(t *testing.T) {
 	for _, unitSize := range []int{1024, 2048, 4096} {
 		t.Run(fmt.Sprintf("unit%d", unitSize), func(t *testing.T) {
 			golden := newMemVFS()
-			p, err := Open("", Options{UnitSize: unitSize, MaxSize: 1 << 24, VFS: golden})
+			p, err := Open("", Options{poisonRecycled: true, UnitSize: unitSize, MaxSize: 1 << 24, VFS: golden})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -579,7 +579,7 @@ func TestCrashSubsetSweep(t *testing.T) {
 					v := newMemVFS()
 					v.crashAt = crashAt
 					v.tearAt = 13
-					p, err := Open("", Options{UnitSize: unitSize, MaxSize: 1 << 24, VFS: v})
+					p, err := Open("", Options{poisonRecycled: true, UnitSize: unitSize, MaxSize: 1 << 24, VFS: v})
 					created := err == nil
 					maxDurableGen := -1
 					if created {
@@ -592,7 +592,7 @@ func TestCrashSubsetSweep(t *testing.T) {
 						}
 					}
 					rv := v.rebootSubset(subsetSeed)
-					rp, err := Open("", Options{MaxSize: 1 << 24, VFS: rv})
+					rp, err := Open("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: rv})
 					if err != nil {
 						if !created && errors.Is(err, file.ErrNoValidMeta) {
 							continue // creation itself crashed; no durable database need exist
@@ -638,7 +638,7 @@ func TestWindowCrashSubsetSweep(t *testing.T) {
 				return id, true, p.Commit(id)
 			}
 			golden := newMemVFS()
-			p, err := Open("", Options{UnitSize: unitSize, MaxSize: 1 << 24, VFS: golden})
+			p, err := Open("", Options{poisonRecycled: true, UnitSize: unitSize, MaxSize: 1 << 24, VFS: golden})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -664,7 +664,7 @@ func TestWindowCrashSubsetSweep(t *testing.T) {
 					v := newMemVFS()
 					v.crashAt = crashAt
 					v.tearAt = 13
-					p, err := Open("", Options{UnitSize: unitSize, MaxSize: 1 << 24, VFS: v})
+					p, err := Open("", Options{poisonRecycled: true, UnitSize: unitSize, MaxSize: 1 << 24, VFS: v})
 					created := err == nil
 					maxDurableGen := -1
 					if created {
@@ -679,7 +679,7 @@ func TestWindowCrashSubsetSweep(t *testing.T) {
 						}
 					}
 					rv := v.rebootSubset(subsetSeed)
-					rp, err := Open("", Options{MaxSize: 1 << 24, VFS: rv})
+					rp, err := Open("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: rv})
 					if err != nil {
 						if !created && errors.Is(err, file.ErrNoValidMeta) {
 							continue // creation itself crashed
@@ -743,7 +743,7 @@ func TestSubsetModelCoversWindowWrites(t *testing.T) {
 	// The window channel: bytes written through the mapping alias
 	// only, never synced.
 	v := newMemVFS()
-	p, err := Open("", Options{UnitSize: 1024, MaxSize: 1 << 24, VFS: v})
+	p, err := Open("", Options{poisonRecycled: true, UnitSize: 1024, MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -759,7 +759,7 @@ func TestSubsetModelCoversWindowWrites(t *testing.T) {
 	}
 	// The pwrite channel, same property.
 	v2 := newMemVFS()
-	if _, err := Open("", Options{UnitSize: 1024, MaxSize: 1 << 24, VFS: v2}); err != nil {
+	if _, err := Open("", Options{poisonRecycled: true, UnitSize: 1024, MaxSize: 1 << 24, VFS: v2}); err != nil {
 		t.Fatal(err)
 	}
 	blk := make([]byte, 4096)
@@ -780,7 +780,7 @@ func TestSubsetModelCoversWindowWrites(t *testing.T) {
 // aligned blocks — the demand falls to the frontier), while a whole
 // pooled block serves it.
 func TestUnitAlignedFitJudge(t *testing.T) {
-	p, err := Open("", Options{UnitSize: 1024, MaxSize: 1 << 24, VFS: newMemVFS()})
+	p, err := Open("", Options{poisonRecycled: true, UnitSize: 1024, MaxSize: 1 << 24, VFS: newMemVFS()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -811,7 +811,7 @@ func TestUnitAlignedFitJudge(t *testing.T) {
 // arithmetic: capacity that exists only as misaligned fragments must
 // not admit an item whose placement would fall past the judge.
 func TestUnitMaintJudge(t *testing.T) {
-	p, err := Open("", Options{UnitSize: 1024, MaxSize: 1 << 24, VFS: newMemVFS()})
+	p, err := Open("", Options{poisonRecycled: true, UnitSize: 1024, MaxSize: 1 << 24, VFS: newMemVFS()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -848,7 +848,7 @@ func TestUnitMaintJudge(t *testing.T) {
 // a 1 KiB unit lowers the frontier to a BLOCK boundary, never into a
 // block's interior.
 func TestUnitReleaseBlockAligned(t *testing.T) {
-	p, err := Open("", Options{UnitSize: 1024, MaxSize: 1 << 24, VFS: newMemVFS()})
+	p, err := Open("", Options{poisonRecycled: true, UnitSize: 1024, MaxSize: 1 << 24, VFS: newMemVFS()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -885,7 +885,7 @@ func TestUnitReleaseBlockAligned(t *testing.T) {
 // bump: an acquisition served from the pool marks BOTH its direct run
 // and later bump-served runs as reused-since allocations.
 func TestUnitBumpReused(t *testing.T) {
-	p, err := Open("", Options{UnitSize: 1024, MaxSize: 1 << 24, VFS: newMemVFS()})
+	p, err := Open("", Options{poisonRecycled: true, UnitSize: 1024, MaxSize: 1 << 24, VFS: newMemVFS()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -919,7 +919,7 @@ func TestUnitBumpReused(t *testing.T) {
 // blocks that recovery reads back intact.
 func TestUnitShardBlockShare(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("", Options{UnitSize: 1024, MaxSize: 1 << 24, VFS: v})
+	p, err := Open("", Options{poisonRecycled: true, UnitSize: 1024, MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -943,7 +943,7 @@ func TestUnitShardBlockShare(t *testing.T) {
 	if bu := node.UnitID(p.blockUnits()); p.highWater%bu != 0 {
 		t.Fatalf("frontier %d misaligned after shard allocations", p.highWater)
 	}
-	rp, err := Open("", Options{MaxSize: 1 << 24, VFS: v.reboot()})
+	rp, err := Open("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v.reboot()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -963,7 +963,7 @@ func TestUnitShardBlockShare(t *testing.T) {
 // VerifyPage over recovered pages.
 func TestUnitChecksumsReopen(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("", Options{UnitSize: 1024, MaxSize: 1 << 24, VFS: v, Checksums: true})
+	p, err := Open("", Options{poisonRecycled: true, UnitSize: 1024, MaxSize: 1 << 24, VFS: v, Checksums: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -984,7 +984,7 @@ func TestUnitChecksumsReopen(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	rp, err := Open("", Options{MaxSize: 1 << 24, VFS: v.reboot()})
+	rp, err := Open("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v.reboot()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -996,5 +996,44 @@ func TestUnitChecksumsReopen(t *testing.T) {
 	}
 	if err := rp.Verify(last, 1); err != nil {
 		t.Fatalf("recovered page digest: %v", err)
+	}
+}
+
+// TestPoisonRecycledIsPerPager pins the poison knob's scope: a pager
+// opened with it fills every pool hit with 0xAA, and a sibling opened
+// without does not poison its — the knob is the pager's, never the
+// process's.
+func TestPoisonRecycledIsPerPager(t *testing.T) {
+	for _, poison := range []bool{true, false} {
+		p, err := Open("", Options{poisonRecycled: poison, MaxSize: 1 << 24, VFS: newMemVFS()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		id, b := p.AllocRun(1)
+		for i := range b {
+			b[i] = 0x11
+		}
+		if err := p.Commit(id); err != nil {
+			t.Fatal(err)
+		}
+		pooled := len(p.pool)
+		if pooled == 0 {
+			t.Fatal("premise: the committed page's buffer did not return to the pool")
+		}
+		_, b = p.AllocRun(1)
+		if len(p.pool) != pooled-1 {
+			t.Fatal("premise: the allocation did not hit the pool")
+		}
+		poisoned := true
+		for _, c := range b {
+			if c != 0xAA {
+				poisoned = false
+				break
+			}
+		}
+		if poisoned != poison {
+			t.Fatalf("poisonRecycled=%v: recycled buffer poisoned=%v", poison, poisoned)
+		}
+		p.Close()
 	}
 }

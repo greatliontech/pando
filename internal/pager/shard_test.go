@@ -14,7 +14,7 @@ import (
 // intact.
 func TestShardFoldPublishes(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("", Options{MaxSize: 1 << 24, Checksums: true, VFS: v})
+	p, err := Open("", Options{poisonRecycled: true, MaxSize: 1 << 24, Checksums: true, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -62,7 +62,7 @@ func TestShardFoldPublishes(t *testing.T) {
 	if err := p.Commit(roots[0]); err != nil {
 		t.Fatal(err)
 	}
-	rp, err := Open("", Options{MaxSize: 1 << 24, VFS: v.reboot()})
+	rp, err := Open("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v.reboot()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -83,7 +83,7 @@ func TestShardFoldPublishes(t *testing.T) {
 // discarded allocations (the frontier cannot rewind under interleaved
 // shard allocation), and they come back through reuse.
 func TestShardRollbackRetires(t *testing.T) {
-	p, _ := openMem(t, Options{})
+	p, _ := openMem(t, Options{poisonRecycled: true})
 	s := p.NewShard()
 	keep, kb := s.AllocRun(1)
 	copy(kb, payload(p.UnitSize(), 1, 0))
@@ -125,7 +125,7 @@ func TestShardRollbackRetires(t *testing.T) {
 // referenced by any state — record AllocSeq 0, the conservative
 // unknown, even while tracking is on.
 func TestShardRollbackRetireesRecordZero(t *testing.T) {
-	p, err := Open("", Options{UnitSize: 1024, MaxSize: 1 << 24, VFS: newMemVFS()})
+	p, err := Open("", Options{poisonRecycled: true, UnitSize: 1024, MaxSize: 1 << 24, VFS: newMemVFS()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -171,7 +171,7 @@ func TestShardRollbackRetireesRecordZero(t *testing.T) {
 // audit is: nothing panics, ids stay disjoint, publication verifies).
 func TestShardParallelChurn(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("", Options{MaxSize: 1 << 24, VFS: v})
+	p, err := Open("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -217,7 +217,7 @@ func TestShardParallelChurn(t *testing.T) {
 	if err := p.Commit(last[0]); err != nil {
 		t.Fatal(err)
 	}
-	rp, err := Open("", Options{MaxSize: 1 << 24, VFS: v.reboot()})
+	rp, err := Open("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v.reboot()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -234,7 +234,7 @@ func TestShardParallelChurn(t *testing.T) {
 // stable committed bounds, never the live frontier (a data race and a
 // torn bound otherwise).
 func TestShardVerifyCommittedUnderChurn(t *testing.T) {
-	p, v := openMem(t, Options{Checksums: true})
+	p, v := openMem(t, Options{poisonRecycled: true, Checksums: true})
 	// Commit many distinct pages, then REOPEN: publication marks its
 	// own pages verified, so only a fresh open makes every
 	// verification below a real digest read through the shard's
@@ -253,7 +253,7 @@ func TestShardVerifyCommittedUnderChurn(t *testing.T) {
 		t.Fatal(err)
 	}
 	var err error
-	p, err = Open("mem", Options{Checksums: true, MaxSize: 1 << 24, VFS: v})
+	p, err = Open("mem", Options{poisonRecycled: true, Checksums: true, MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -301,7 +301,7 @@ func TestShardVerifyCommittedUnderChurn(t *testing.T) {
 // survives unrelated aborts. Conservation: the discarded release's
 // runs are re-pulled from the log afterward.
 func TestReleaseAbortRollsBack(t *testing.T) {
-	p, v := openMem(t, Options{})
+	p, v := openMem(t, Options{poisonRecycled: true})
 	ids := make([]node.UnitID, 64)
 	for i := range ids {
 		id, b := p.AllocRun(1)
@@ -358,7 +358,7 @@ func TestReleaseAbortRollsBack(t *testing.T) {
 // since grown past it is forfeited, never applied — truncating to the
 // stale target would chop committed pages.
 func TestReleaseShrinkForfeitOnGrowth(t *testing.T) {
-	p, _ := openMem(t, Options{Anchored: true})
+	p, _ := openMem(t, Options{poisonRecycled: true, Anchored: true})
 	ids := make([]node.UnitID, 64)
 	for i := range ids {
 		id, b := p.AllocRun(1)
@@ -438,7 +438,7 @@ func TestReleaseShrinkForfeitOnGrowth(t *testing.T) {
 // pool run reaches the frontier, and a subsequent batch's allocations
 // are id-disjoint from each other and stay below it or at fresh ids.
 func TestReleaseStraddleSplit(t *testing.T) {
-	p, _ := openMem(t, Options{})
+	p, _ := openMem(t, Options{poisonRecycled: true})
 	ids := make([]node.UnitID, 48)
 	for i := range ids {
 		id, b := p.AllocRun(1)
@@ -495,7 +495,7 @@ func TestReleaseStraddleSplit(t *testing.T) {
 // guard must stay an error path, never a mapping fault — and applies
 // once the pin releases.
 func TestReleaseShrinkDefersForPins(t *testing.T) {
-	p, _ := openMem(t, Options{})
+	p, _ := openMem(t, Options{poisonRecycled: true})
 	ids := make([]node.UnitID, 48)
 	for i := range ids {
 		id, b := p.AllocRun(1)
@@ -587,7 +587,7 @@ func fileSizeOf(t *testing.T, p *Pager) int64 {
 // started counting again (the seam fault the single-counter collapse
 // exists to foreclose).
 func TestShardReuseCountsExactlyOnce(t *testing.T) {
-	p, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, VFS: newMemVFS()})
+	p, err := Open("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: newMemVFS()})
 	if err != nil {
 		t.Fatal(err)
 	}

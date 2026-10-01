@@ -20,7 +20,7 @@ func TestFailedBarrierFaultsAnchoredEngine(t *testing.T) {
 	for _, sameBoot := range []bool{false, true} {
 		t.Run(map[bool]string{false: "power-loss", true: "same-boot"}[sameBoot], func(t *testing.T) {
 			v := newMemVFS()
-			p, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, VFS: v, Anchored: true})
+			p, err := Open("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: v, Anchored: true})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -59,7 +59,7 @@ func TestFailedBarrierFaultsAnchoredEngine(t *testing.T) {
 			if !sameBoot {
 				nv = v.reboot()
 			}
-			p2, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, VFS: nv, Anchored: true})
+			p2, err := Open("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: nv, Anchored: true})
 			if err != nil {
 				t.Fatalf("recovery failed: %v", err)
 			}
@@ -106,7 +106,7 @@ func adoptedSlotScenario(t *testing.T, crashOffset int) int {
 	v := newMemVFS()
 	open := func(v *memVFS) *Pager {
 		t.Helper()
-		p, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, VFS: v})
+		p, err := Open("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: v})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -194,7 +194,7 @@ func TestFailedSlotBarrierFaultsEveryCommitEngine(t *testing.T) {
 	for _, sameBoot := range []bool{false, true} {
 		t.Run(map[bool]string{false: "power-loss", true: "same-boot"}[sameBoot], func(t *testing.T) {
 			v := newMemVFS()
-			p, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, VFS: v})
+			p, err := Open("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: v})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -225,7 +225,7 @@ func TestFailedSlotBarrierFaultsEveryCommitEngine(t *testing.T) {
 			if sameBoot {
 				nv, want = v, 3
 			}
-			p2, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, VFS: nv})
+			p2, err := Open("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: nv})
 			if err != nil {
 				t.Fatalf("recovery failed: %v", err)
 			}

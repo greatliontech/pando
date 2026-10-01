@@ -102,8 +102,6 @@ func (v *memVFS) failNext(n int) { v.failOps = n }
 
 var errTransient = errors.New("memVFS: transient failure")
 
-func init() { poisonRecycled = true }
-
 var errCrashed = errors.New("memVFS: crashed")
 
 func newMemVFS() *memVFS { return newMemVFSSized(1 << 24) }
@@ -598,7 +596,7 @@ func crashScheduleLap(t *testing.T, unitSize int) {
 	// First, a golden run to count operations and record generation
 	// roots.
 	golden := newMemVFS()
-	p, err := Open("", Options{UnitSize: unitSize, MaxSize: 1 << 24, VFS: golden})
+	p, err := Open("", Options{poisonRecycled: true, UnitSize: unitSize, MaxSize: 1 << 24, VFS: golden})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -622,7 +620,7 @@ func crashScheduleLap(t *testing.T, unitSize int) {
 			v := newMemVFS()
 			v.crashAt = crashAt
 			v.tearAt = tear
-			p, err := Open("", Options{UnitSize: unitSize, MaxSize: 1 << 24, VFS: v})
+			p, err := Open("", Options{poisonRecycled: true, UnitSize: unitSize, MaxSize: 1 << 24, VFS: v})
 			maxDurableGen := -1
 			if err == nil {
 				for gen := 1; gen <= 3; gen++ {
@@ -634,7 +632,7 @@ func crashScheduleLap(t *testing.T, unitSize int) {
 			}
 			// Reboot from the durable image and recover.
 			rv := v.reboot()
-			rp, err := Open("", Options{MaxSize: 1 << 24, VFS: rv})
+			rp, err := Open("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: rv})
 			if err != nil {
 				// Only a crash before the very first meta barrier may
 				// leave no valid slot.
@@ -663,7 +661,7 @@ func crashScheduleLap(t *testing.T, unitSize int) {
 // newer wins; a torn newer slot falls back to the older.
 func TestRecoveryPicksNewestSlot(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, VFS: v})
+	p, err := Open("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -679,7 +677,7 @@ func TestRecoveryPicksNewestSlot(t *testing.T) {
 		t.Fatal("roots must differ")
 	}
 	// Clean reboot: newest (gen 2) wins.
-	rp, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, VFS: v.reboot()})
+	rp, err := Open("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: v.reboot()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -690,7 +688,7 @@ func TestRecoveryPicksNewestSlot(t *testing.T) {
 	rv := v.reboot()
 	slotOff := int64(rp.Meta().Seq%2) * file.SlotBOffset
 	rv.corrupt(slotOff + 20)
-	rp2, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, VFS: rv})
+	rp2, err := Open("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: rv})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -703,7 +701,7 @@ func TestRecoveryPicksNewestSlot(t *testing.T) {
 // the committed frontier; reads of the aborted pages fail.
 func TestAbortRollsBack(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, VFS: v})
+	p, err := Open("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -733,7 +731,7 @@ func TestAbortRollsBack(t *testing.T) {
 // frontier, and beyond-file ids all return nil.
 func TestPageBounds(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, VFS: v})
+	p, err := Open("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -763,7 +761,7 @@ func TestPageBounds(t *testing.T) {
 // creation property adopted at reopen.
 func TestPageDigests(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, Checksums: true, VFS: v})
+	p, err := Open("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, Checksums: true, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -771,7 +769,7 @@ func TestPageDigests(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rp, err := Open("", Options{MaxSize: 1 << 24, VFS: v.reboot()})
+	rp, err := Open("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v.reboot()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -785,7 +783,7 @@ func TestPageDigests(t *testing.T) {
 	rv := v.reboot()
 	off := int64(root) * 4096
 	rv.corrupt(off + 100)
-	rp2, err := Open("", Options{MaxSize: 1 << 24, VFS: rv})
+	rp2, err := Open("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: rv})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -805,7 +803,7 @@ func TestPageDigests(t *testing.T) {
 // is file state, learned from slot A, never assumed from the options.
 func TestRecoveryNonDefaultUnitSize(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("", Options{UnitSize: 2048, MaxSize: 1 << 24, VFS: v})
+	p, err := Open("", Options{poisonRecycled: true, UnitSize: 2048, MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -813,7 +811,7 @@ func TestRecoveryNonDefaultUnitSize(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rp, err := Open("", Options{MaxSize: 1 << 24, VFS: v.reboot()})
+	rp, err := Open("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v.reboot()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -827,7 +825,7 @@ func TestRecoveryNonDefaultUnitSize(t *testing.T) {
 	// offset (block-disjoint from A at every unit size) must recover.
 	rv := v.reboot()
 	rv.corrupt(9)
-	rp2, err := Open("", Options{MaxSize: 1 << 24, VFS: rv})
+	rp2, err := Open("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: rv})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -835,11 +833,11 @@ func TestRecoveryNonDefaultUnitSize(t *testing.T) {
 		t.Fatalf("with slot A torn, recovered root %d, want %d", rp2.Root(), root)
 	}
 	// An out-of-domain unit size refuses at creation.
-	if _, err := Open("", Options{UnitSize: 8192, MaxSize: 1 << 24, VFS: newMemVFS()}); err == nil {
+	if _, err := Open("", Options{poisonRecycled: true, UnitSize: 8192, MaxSize: 1 << 24, VFS: newMemVFS()}); err == nil {
 		t.Fatal("unit size 8192 accepted; the domain is [1 KiB, 4 KiB]")
 	}
 	// And a mismatched explicit unit size refuses at reopen.
-	if _, err := Open("", Options{UnitSize: 1024, MaxSize: 1 << 24, VFS: v.reboot()}); err == nil {
+	if _, err := Open("", Options{poisonRecycled: true, UnitSize: 1024, MaxSize: 1 << 24, VFS: v.reboot()}); err == nil {
 		t.Fatal("reopen with unit 1024 accepted over a 2048-unit file")
 	}
 }
@@ -851,7 +849,7 @@ func TestRecoveryNonDefaultUnitSize(t *testing.T) {
 // lands on A; with both torn, it refuses.
 func TestForgedSlotCannotOutrankValidA(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, VFS: v})
+	p, err := Open("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -873,7 +871,7 @@ func TestForgedSlotCannotOutrankValidA(t *testing.T) {
 		UnitSize: 8192, Seq: 999, HighWater: 4, Root: 2})
 	copy(rv.durable[8192:], forged)
 	copy(rv.volatile[8192:], forged)
-	rp, err := Open("", Options{MaxSize: 1 << 24, VFS: rv})
+	rp, err := Open("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: rv})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -893,7 +891,7 @@ func TestForgedSlotCannotOutrankValidA(t *testing.T) {
 	rv2.corrupt(4096 + 9)            // true B torn
 	copy(rv2.durable[8192:], forged) // planted forgery: never read
 	copy(rv2.volatile[8192:], forged)
-	if _, err := Open("", Options{MaxSize: 1 << 24, VFS: rv2}); err == nil {
+	if _, err := Open("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: rv2}); err == nil {
 		t.Fatal("both-slots-torn must fail recovery; the planted forgery is never read")
 	}
 }
@@ -903,7 +901,7 @@ func TestForgedSlotCannotOutrankValidA(t *testing.T) {
 // bytes survive the shadow's commit.
 func TestShadowCoW(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, VFS: v})
+	p, err := Open("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -968,7 +966,7 @@ func BenchmarkCommitOS(b *testing.B) {
 				b.Fatal(err)
 			}
 			defer os.RemoveAll(dir)
-			p, err := Open(dir+"/bench.pando", Options{UnitSize: 4096, MaxSize: 1 << 32})
+			p, err := Open(dir+"/bench.pando", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 32})
 			if err != nil {
 				b.Fatal(err)
 			}
@@ -988,7 +986,7 @@ func BenchmarkCommitOS(b *testing.B) {
 // arithmetic — the per-descent-step pager cost).
 func BenchmarkPageRead(b *testing.B) {
 	v := newMemVFS()
-	p, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, VFS: v})
+	p, err := Open("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -1008,7 +1006,7 @@ func BenchmarkPageRead(b *testing.B) {
 // BenchmarkShadow: the CoW copy cost per page.
 func BenchmarkShadow(b *testing.B) {
 	v := newMemVFS()
-	p, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, VFS: v})
+	p, err := Open("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -1022,7 +1020,7 @@ func BenchmarkShadow(b *testing.B) {
 		if i++; i%256 == 0 {
 			b.StopTimer()
 			v.reset()
-			if p, err = Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, VFS: v}); err != nil {
+			if p, err = Open("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: v}); err != nil {
 				b.Fatal(err)
 			}
 			id, buf = p.AllocRun(1)
@@ -1042,7 +1040,7 @@ func BenchmarkShadow(b *testing.B) {
 // slot torn in its version bytes must NOT mask a valid sibling.
 func TestVersionGate(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, VFS: v})
+	p, err := Open("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1052,7 +1050,7 @@ func TestVersionGate(t *testing.T) {
 	// Torn version byte in slot A, valid slot B: recovery succeeds.
 	rv := v.reboot()
 	rv.corrupt(8) // version field
-	if _, err := Open("", Options{MaxSize: 1 << 24, VFS: rv}); err != nil {
+	if _, err := Open("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: rv}); err != nil {
 		t.Fatalf("torn version byte masked the valid sibling: %v", err)
 	}
 	// Both slots claim version 2 with intact magic: refuse by name.
@@ -1060,7 +1058,7 @@ func TestVersionGate(t *testing.T) {
 	for _, off := range []int64{0, file.SlotBOffset} {
 		forgeVersion(t, rv2, off, 2)
 	}
-	_, err = Open("", Options{MaxSize: 1 << 24, VFS: rv2})
+	_, err = Open("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: rv2})
 	if err == nil || !bytes.Contains([]byte(err.Error()), []byte("format version 2")) {
 		t.Fatalf("future-version file: got %v, want refusal naming version 2", err)
 	}
@@ -1077,7 +1075,7 @@ func TestVersionGate(t *testing.T) {
 		}
 	}
 	forgeVersion(t, rv3, file.SlotBOffset, 2)
-	_, err = Open("", Options{MaxSize: 1 << 24, VFS: rv3})
+	_, err = Open("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: rv3})
 	if err == nil || !bytes.Contains([]byte(err.Error()), []byte("format version 2")) {
 		t.Fatalf("torn-A + v2-B: got %v, want refusal naming version 2", err)
 	}
@@ -1091,7 +1089,7 @@ func TestVersionGate(t *testing.T) {
 		copy(rv4.durable[off:], slot)
 		copy(rv4.volatile[off:], slot)
 	}
-	_, err = Open("", Options{MaxSize: 1 << 24, VFS: rv4})
+	_, err = Open("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: rv4})
 	if err == nil || !bytes.Contains([]byte(err.Error()), []byte("format version 2")) {
 		t.Fatalf("digest-coherent v2 pair: got %v, want refusal naming version 2", err)
 	}
@@ -1103,7 +1101,7 @@ func TestVersionGate(t *testing.T) {
 	rv5.volatile[0] ^= 0xff
 	rv5.durable[file.SlotBOffset] ^= 0xff
 	rv5.volatile[file.SlotBOffset] ^= 0xff
-	_, err = Open("", Options{MaxSize: 1 << 24, VFS: rv5})
+	_, err = Open("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: rv5})
 	if err == nil {
 		t.Fatal("a garbage-slot file opened")
 	}
@@ -1194,7 +1192,7 @@ func releaseWorkload(t *testing.T, p *Pager) int {
 // release both succeed).
 func TestReleaseCrashSchedule(t *testing.T) {
 	golden := newMemVFS()
-	p, err := Open("", Options{MaxSize: 1 << 24, VFS: golden})
+	p, err := Open("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: golden})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1210,12 +1208,12 @@ func TestReleaseCrashSchedule(t *testing.T) {
 			v := newMemVFS()
 			v.crashAt = crashAt
 			v.tearAt = tear
-			p, err := Open("", Options{MaxSize: 1 << 24, VFS: v})
+			p, err := Open("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v})
 			if err == nil {
 				releaseWorkload(t, p)
 			}
 			rv := v.reboot()
-			rp, err := Open("", Options{MaxSize: 1 << 24, VFS: rv})
+			rp, err := Open("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: rv})
 			if err != nil {
 				if errors.Is(err, file.ErrNoValidMeta) {
 					continue // crashed before the first slot barrier

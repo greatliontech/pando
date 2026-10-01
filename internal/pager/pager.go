@@ -96,6 +96,11 @@ type Options struct {
 	// size-sweep benchmark lowers it so every size can take either
 	// path.
 	windowExtentMin uint64
+	// poisonRecycled fills every pool-hit buffer with 0xAA, so a
+	// caller assuming zeros fails deterministically instead of meeting
+	// them by scheduling luck — a test knob, per pager: the package's
+	// tests opt in, its benchmarks measure the production shape.
+	poisonRecycled bool
 }
 
 const (
@@ -148,6 +153,7 @@ type Pager struct {
 	// knobs (Options; window.go).
 	forceSlab       bool
 	windowExtentMin uint64
+	poisonRecycled  bool // Options: pool hits filled with 0xAA
 
 	highWater node.UnitID // first unallocated page id
 	frozen    node.UnitID // savepoint frontier for fresh pages: below it shadows, not mutates
@@ -388,10 +394,6 @@ type Pager struct {
 	allocMu sync.Mutex
 }
 
-// poisonRecycled, set by the test harness, fills pool-hit buffers with
-// 0xAA so a zero-assuming caller fails deterministically.
-var poisonRecycled = false
-
 // ErrPageDigest reports a page whose stored digest does not match its
 // bytes: corruption between commit and read.
 var ErrPageDigest = errors.New("pager: page digest mismatch")
@@ -446,6 +448,7 @@ func Open(path string, opt Options) (*Pager, error) {
 		anchored:        opt.Anchored,
 		forceSlab:       opt.forceSlab,
 		windowExtentMin: opt.windowExtentMin,
+		poisonRecycled:  opt.poisonRecycled,
 		hints:           opt.Hints,
 		dirty:           map[node.UnitID][]byte{},
 		exempt:          map[node.UnitID]struct{}{},
@@ -879,7 +882,7 @@ func (p *Pager) register(id node.UnitID, n, frame int, reused bool, buf []byte) 
 		// (Build, Shadow's copy) overwrites the full page.
 		buf = p.pool[len(p.pool)-1]
 		p.pool = p.pool[:len(p.pool)-1]
-		if poisonRecycled {
+		if p.poisonRecycled {
 			// Tests observe the contents-undefined contract instead of
 			// meeting zeros by scheduling luck.
 			for i := range buf {
