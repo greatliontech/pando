@@ -203,14 +203,36 @@ func BenchmarkUnitChurn(b *testing.B) {
 // alternating-workload cycle INCLUDING poolNorm, not bare placement
 // (the miss arm below is the walk without mutation).
 func BenchmarkUnitPoolCycle(b *testing.B) {
-	for _, fit := range []string{"firstfit", "bestfit"} {
+	for _, fit := range []string{"firstfit", "bestfit", "bestfit-ledger256", "bestfit-ledger-interior"} {
 		for _, us := range []int{1024, 2048, 4096} {
 			b.Run(fmt.Sprintf("%s/unit%d", fit, us), func(b *testing.B) {
 				p := benchOpen(b, us, 1<<24)
 				defer p.Close()
+				base := p.highWater
 				benchFragmentedPool(p)
-				if fit == "bestfit" {
+				if fit != "firstfit" {
 					p.SetBestFitPlacement()
+				}
+				switch fit {
+				case "bestfit-ledger256":
+					// A packed ledger of 256 windows above the pool's
+					// region: every one a bar the servable walk passes
+					// over per pool run judged or placed, none holding
+					// a cursor — the passes' miss case.
+					top := p.highWater + 1024
+					for i := node.UnitID(0); i < 256; i++ {
+						p.MarkPacked(top+i*16, top+i*16+8)
+					}
+				case "bestfit-ledger-interior":
+					// 256 one-unit packs, one inside each of the comb's
+					// fragments (its second pooled unit): the walk
+					// caps every such run at the pack, re-enters past it
+					// and advances over it — both passes' hit case, the
+					// shape pages freed inside a pack leave in the pool
+					// while the ledger still covers them.
+					for f := node.UnitID(0); f < 256*8; f += 8 {
+						p.MarkPacked(base+f+2, base+f+3)
+					}
 				}
 				bu := p.blockUnits()
 				b.ResetTimer()

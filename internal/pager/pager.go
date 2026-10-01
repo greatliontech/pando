@@ -1538,9 +1538,12 @@ func (p *Pager) maintServable(first, hi node.UnitID) (node.UnitID, node.UnitID) 
 	}
 	// Advance s past every bar containing it (repeat until stable —
 	// bars may abut), then cap e at the first bar start past s. The
-	// bound is one bar and the circuit's windows a handful; the
-	// packed ledger grows with completed packs until demand consumes
-	// them, and joins under defrag alone.
+	// bound is one bar and the circuit's windows a handful, scanned;
+	// the packed ledger grows with completed packs until demand
+	// consumes them and joins under defrag alone — sorted and
+	// disjoint, so each pass bisects it: the range containing the
+	// cursor is the last one starting at or before it, the cap the
+	// first one starting past it.
 	wins, ledger := p.windowBars(), p.ledgerBars()
 	s := first
 	for changed := true; changed; {
@@ -1551,11 +1554,9 @@ func (p *Pager) maintServable(first, hi node.UnitID) (node.UnitID, node.UnitID) 
 				changed = true
 			}
 		}
-		for _, r := range ledger {
-			if s >= r.Lo && s < r.Hi {
-				s = r.Hi
-				changed = true
-			}
+		if i := ledgerPast(ledger, s); i > 0 && ledger[i-1].Hi > s {
+			s = ledger[i-1].Hi
+			changed = true
 		}
 	}
 	if s >= hi {
@@ -1567,12 +1568,18 @@ func (p *Pager) maintServable(first, hi node.UnitID) (node.UnitID, node.UnitID) 
 			e = r.Lo
 		}
 	}
-	for _, r := range ledger {
-		if r.Lo > s && r.Lo < e {
-			e = r.Lo
-		}
+	if i := ledgerPast(ledger, s); i < len(ledger) && ledger[i].Lo < e {
+		e = ledger[i].Lo
 	}
 	return s, e
+}
+
+// ledgerPast is the index of the first ledger range starting past
+// unit u — the ranges before it start at or before u, and the ledger
+// is sorted and disjoint, so the one before the index is the only
+// range that can hold u.
+func ledgerPast(ledger []node.UnitRange, u node.UnitID) int {
+	return sort.Search(len(ledger), func(i int) bool { return ledger[i].Lo > u })
 }
 
 // barred reports whether the walk's selection holds any bar — the

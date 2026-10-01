@@ -21,15 +21,7 @@ independent. (What has landed or been retired is git's history.)
   only the guard hands out would make the check unskippable by
   construction: a new entry point could not reach the writer without
   it.
-- **The servable walk's ledger passes bisect** (PERF, measured before
-  it lands): under a defrag slice the servable walk's advance and
-  cap passes (`maintServable`, `internal/pager/pager.go`) copy the
-  packed ledger into the walk's scratch and scan it linearly, twice,
-  per pool run judged or placed, while the ledger is sorted and
-  disjoint and `node.Overlaps` already bisects it; a bisecting
-  advance (the range containing the cursor) and cap (the first range
-  starting past it) over the ledger in place would make the walk
-  logarithmic in the ledger and drop the copy.
+
 ## Spec-tier candidates (relayed from reviews; spec wins by default)
 
 - (`Lands: 8`) A read-only-refusal requirement: neither `overview.md` nor

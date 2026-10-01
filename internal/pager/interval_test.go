@@ -1034,3 +1034,73 @@ func TestBarredAgreesWithTheSelection(t *testing.T) {
 		}
 	}
 }
+
+// TestServableWalkLedgerBisectionMatchesTheScan pins the servable
+// walk's bisecting ledger passes against the scan they replaced: over
+// seeded sorted, disjoint ledgers under a defrag slice, with and
+// without circuit windows, the subrange the walk serves for a probe
+// equals the one a linear pass over every bar serves.
+func TestServableWalkLedgerBisectionMatchesTheScan(t *testing.T) {
+	p, err := Open("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: newMemVFS()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	p.SetBestFitPlacement()
+	defer p.ClearMaintPlacement()
+	linear := func(first, hi node.UnitID) (node.UnitID, node.UnitID) {
+		bars := append(append([]node.UnitRange(nil), p.circuitExcl...), p.packed...)
+		s := first
+		for changed := true; changed; {
+			changed = false
+			for _, r := range bars {
+				if s >= r.Lo && s < r.Hi {
+					s = r.Hi
+					changed = true
+				}
+			}
+		}
+		if s >= hi {
+			return hi, hi
+		}
+		e := hi
+		for _, r := range bars {
+			if r.Lo > s && r.Lo < e {
+				e = r.Lo
+			}
+		}
+		return s, e
+	}
+	rng := rand.New(rand.NewSource(0x5E12B15E))
+	for set := 0; set < 300; set++ {
+		p.packed = p.packed[:0]
+		next := node.UnitID(16 + rng.Intn(8))
+		for n := rng.Intn(24); n > 0; n-- {
+			lo := next + node.UnitID(rng.Intn(6))
+			hi := lo + 1 + node.UnitID(rng.Intn(12))
+			p.MarkPacked(lo, hi)
+			next = hi // abutting packs when the gap rolls zero
+		}
+		for i := 1; i < len(p.packed); i++ {
+			if p.packed[i].Lo < p.packed[i-1].Hi {
+				t.Fatalf("set %d: the ledger is not sorted and disjoint after in-order marks: %v", set, p.packed)
+			}
+		}
+		p.SetCircuitExclusions(nil)
+		if rng.Intn(2) == 0 {
+			wlo := node.UnitID(16 + rng.Intn(int(next)+8))
+			p.SetCircuitExclusions([]node.UnitRange{{Lo: wlo, Hi: wlo + 1 + node.UnitID(rng.Intn(20))}})
+		}
+		for probe := 0; probe < 40; probe++ {
+			first := node.UnitID(16 + rng.Intn(int(next)+16))
+			hi := first + 1 + node.UnitID(rng.Intn(40))
+			gs, ge := p.maintServable(first, hi)
+			ws, we := linear(first, hi)
+			if gs != ws || ge != we {
+				t.Fatalf("set %d probe [%d,%d): walk [%d,%d), scan [%d,%d); ledger %v windows %v", set, first, hi, gs, ge, ws, we, p.packed, p.circuitExcl)
+			}
+		}
+	}
+	p.SetCircuitExclusions(nil)
+	p.packed = nil
+}
