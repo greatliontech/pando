@@ -41,11 +41,7 @@ func TestRemapExtentsProperty(t *testing.T) {
 	}
 
 	t.Run("leaves", func(t *testing.T) {
-		for _, l := range []interface {
-			Build(*Config, []byte, []Entry) int
-			DecodeAll(*Config, []byte, *[]byte, func(k, v []byte, ke *KeyExtentRef, ve *ExtentRef))
-			RemapExtents(*Config, []byte, func(UnitID) (UnitID, bool)) int
-		}{LeafInterleaved{}, LeafSegregated{}} {
+		for _, l := range []leafWalker{LeafInterleaved{}, LeafSegregated{}} {
 			page := make([]byte, c.PageSize)
 			es := entries(24)
 			n := l.Build(c, page, es)
@@ -63,13 +59,13 @@ func TestRemapExtentsProperty(t *testing.T) {
 					want++
 				}
 			}
-			if got := l.RemapExtents(c, page, fwd); got != want {
+			if got := remapExtents(l, c, page, fwd); got != want {
 				t.Fatalf("%T: remapped %d refs, want %d", l, got, want)
 			}
 			// Every decoded ref shifted; content identical.
 			var kb []byte
 			i := 0
-			l.DecodeAll(c, page, &kb, func(k, v []byte, ke *KeyExtentRef, ve *ExtentRef) {
+			decodeAll(l, c, page, &kb, func(k, v []byte, ke *KeyExtentRef, ve *ExtentRef) {
 				e := es[i]
 				wantK := e.Key
 				if e.KeyExt != nil {
@@ -94,7 +90,7 @@ func TestRemapExtentsProperty(t *testing.T) {
 			}
 			// Involution: shifting back restores the exact bytes.
 			back := func(id UnitID) (UnitID, bool) { return id - shift, true }
-			l.RemapExtents(c, page, back)
+			remapExtents(l, c, page, back)
 			if !bytes.Equal(page, orig) {
 				t.Fatalf("%T: remap is not an involution", l)
 			}
@@ -102,11 +98,7 @@ func TestRemapExtentsProperty(t *testing.T) {
 	})
 
 	t.Run("branches", func(t *testing.T) {
-		for _, br := range []interface {
-			Build(*Config, []byte, []Sep, UnitID) int
-			DecodeAll(*Config, []byte, *[]byte, func(s Sep))
-			RemapSepExtents(*Config, []byte, func(UnitID) (UnitID, bool)) int
-		}{BranchPlain{}, BranchSegregated{}, BranchBuffered{}} {
+		for _, br := range []branch{BranchPlain{}, BranchSegregated{}, BranchBuffered{}} {
 			page := make([]byte, c.PageSize)
 			seps := make([]Sep, 0, 12)
 			for i := 0; i < 12; i++ {
@@ -131,12 +123,12 @@ func TestRemapExtentsProperty(t *testing.T) {
 					want++
 				}
 			}
-			if got := br.RemapSepExtents(c, page, fwd); got != want {
+			if got := remapSepExtents(br, c, page, fwd); got != want {
 				t.Fatalf("%T: remapped %d refs, want %d", br, got, want)
 			}
 			var kb []byte
 			i := 0
-			br.DecodeAll(c, page, &kb, func(s Sep) {
+			decodeSeps(br, c, page, &kb, func(s Sep) {
 				e := seps[i]
 				if (s.KeyExt != nil) != (e.KeyExt != nil) {
 					t.Fatalf("%T sep %d: ref shape changed", br, i)
@@ -153,7 +145,7 @@ func TestRemapExtentsProperty(t *testing.T) {
 				t.Fatalf("%T: decoded %d seps, want %d", br, i, n)
 			}
 			back := func(id UnitID) (UnitID, bool) { return id - shift, true }
-			br.RemapSepExtents(c, page, back)
+			remapSepExtents(br, c, page, back)
 			if !bytes.Equal(page, orig) {
 				t.Fatalf("%T: remap is not an involution", br)
 			}
@@ -208,11 +200,7 @@ func TestExtentRefsProperty(t *testing.T) {
 	}
 
 	t.Run("leaves", func(t *testing.T) {
-		for _, l := range []interface {
-			Build(*Config, []byte, []Entry) int
-			DecodeAll(*Config, []byte, *[]byte, func(k, v []byte, ke *KeyExtentRef, ve *ExtentRef))
-			ExtentRefs(*Config, []byte, func(KeyExtentRef), func(ExtentRef))
-		}{LeafInterleaved{}, LeafSegregated{}} {
+		for _, l := range []leafWalker{LeafInterleaved{}, LeafSegregated{}} {
 			for trial := 0; trial < 8; trial++ {
 				page := make([]byte, c.PageSize)
 				n := l.Build(c, page, entries(6+trial*4))
@@ -225,7 +213,7 @@ func TestExtentRefsProperty(t *testing.T) {
 				// in entry order, and the scan must deliver exactly
 				// the decode's order.
 				var want []ref
-				l.DecodeAll(c, page, &kb, func(_, _ []byte, ke *KeyExtentRef, ve *ExtentRef) {
+				decodeAll(l, c, page, &kb, func(_, _ []byte, ke *KeyExtentRef, ve *ExtentRef) {
 					if ke != nil {
 						want = append(want, ref{ke.Page, uint64(ke.Len), true})
 					}
@@ -234,7 +222,7 @@ func TestExtentRefsProperty(t *testing.T) {
 					}
 				})
 				var got []ref
-				l.ExtentRefs(c, page,
+				extentRefs(l, c, page,
 					func(ke KeyExtentRef) { got = append(got, ref{ke.Page, uint64(ke.Len), true}) },
 					func(ve ExtentRef) { got = append(got, ref{ve.Page, ve.Len, false}) })
 				if len(got) != len(want) {
@@ -267,11 +255,7 @@ func TestExtentRefsProperty(t *testing.T) {
 			}
 			return ss
 		}
-		for _, b := range []interface {
-			Build(*Config, []byte, []Sep, UnitID) int
-			DecodeAll(*Config, []byte, *[]byte, func(Sep))
-			SepExtentRefs(*Config, []byte, func(KeyExtentRef))
-		}{BranchPlain{}, BranchSegregated{}, BranchBuffered{}} {
+		for _, b := range []branch{BranchPlain{}, BranchSegregated{}, BranchBuffered{}} {
 			for trial := 0; trial < 8; trial++ {
 				page := make([]byte, c.PageSize)
 				// n ≡ 0 mod 3 puts an overflow separator at the LAST
@@ -285,13 +269,13 @@ func TestExtentRefsProperty(t *testing.T) {
 				orig := append([]byte(nil), page...)
 				var kb []byte
 				var want []ref
-				b.DecodeAll(c, page, &kb, func(s Sep) {
+				decodeSeps(b, c, page, &kb, func(s Sep) {
 					if s.KeyExt != nil {
 						want = append(want, ref{s.KeyExt.Page, uint64(s.KeyExt.Len), true})
 					}
 				})
 				var got []ref
-				b.SepExtentRefs(c, page, func(ke KeyExtentRef) { got = append(got, ref{ke.Page, uint64(ke.Len), true}) })
+				sepExtentRefs(b, c, page, func(ke KeyExtentRef) { got = append(got, ref{ke.Page, uint64(ke.Len), true}) })
 				if len(got) != len(want) {
 					t.Fatalf("%T trial %d: %d refs scanned, decode surfaces %d", b, trial, len(got), len(want))
 				}
@@ -334,12 +318,7 @@ func TestChildrenProperty(t *testing.T) {
 		}
 		return ss
 	}
-	for _, b := range []interface {
-		Build(*Config, []byte, []Sep, UnitID) int
-		Ptr0(*Config, []byte) UnitID
-		DecodeAll(*Config, []byte, *[]byte, func(Sep))
-		Children(*Config, []byte, func(UnitID))
-	}{BranchPlain{}, BranchSegregated{}, BranchBuffered{}} {
+	for _, b := range []branch{BranchPlain{}, BranchSegregated{}, BranchBuffered{}} {
 		for trial := 0; trial < 8; trial++ {
 			page := make([]byte, c.PageSize)
 			// n ≡ 0 mod 3 puts an overflow separator at the LAST slot,
@@ -353,9 +332,9 @@ func TestChildrenProperty(t *testing.T) {
 			orig := append([]byte(nil), page...)
 			var kb []byte
 			want := []UnitID{b.Ptr0(c, page)}
-			b.DecodeAll(c, page, &kb, func(s Sep) { want = append(want, s.Ptr) })
+			decodeSeps(b, c, page, &kb, func(s Sep) { want = append(want, s.Ptr) })
 			var got []UnitID
-			b.Children(c, page, func(kid UnitID) { got = append(got, kid) })
+			children(b, c, page, func(kid UnitID) { got = append(got, kid) })
 			if len(got) != len(want) {
 				t.Fatalf("%T trial %d: %d children walked, decode surfaces %d", b, trial, len(got), len(want))
 			}
@@ -376,12 +355,7 @@ func TestChildrenProperty(t *testing.T) {
 // value extents — enumerate nothing and rewrite nothing, byte-untouched;
 // the owner's walk is the control.
 func TestLeafExtentWalksRefuseForeign(t *testing.T) {
-	type leafExt interface {
-		Type() byte
-		Build(c *Config, page []byte, es []Entry) int
-		ExtentRefs(c *Config, page []byte, keyExt func(KeyExtentRef), valExt func(ExtentRef))
-		RemapExtents(c *Config, page []byte, remap func(UnitID) (UnitID, bool)) int
-	}
+	type leafExt = leafWalker
 	layouts := []leafExt{LeafInterleaved{}, LeafSegregated{}}
 	cfg := testConfig(0)
 	cfg.InlineT = 64
@@ -396,7 +370,7 @@ func TestLeafExtentWalksRefuseForeign(t *testing.T) {
 			t.Fatalf("%#x: build failed", owner.Type())
 		}
 		refs := 0
-		owner.ExtentRefs(cfg, page, func(KeyExtentRef) { refs++ }, func(ExtentRef) { refs++ })
+		extentRefs(owner, cfg, page, func(KeyExtentRef) { refs++ }, func(ExtentRef) { refs++ })
 		if refs != 3 {
 			t.Fatalf("%#x: control enumerated %d refs, want 3", owner.Type(), refs)
 		}
@@ -406,11 +380,11 @@ func TestLeafExtentWalksRefuseForeign(t *testing.T) {
 			}
 			snap := bytes.Clone(page)
 			n := 0
-			other.ExtentRefs(cfg, page, func(KeyExtentRef) { n++ }, func(ExtentRef) { n++ })
+			extentRefs(other, cfg, page, func(KeyExtentRef) { n++ }, func(ExtentRef) { n++ })
 			if n != 0 {
 				t.Fatalf("%#x walked %d refs on a %#x page", other.Type(), n, owner.Type())
 			}
-			if r := other.RemapExtents(cfg, page, func(id UnitID) (UnitID, bool) { return id + 1, true }); r != 0 {
+			if r := remapExtents(other, cfg, page, func(id UnitID) (UnitID, bool) { return id + 1, true }); r != 0 {
 				t.Fatalf("%#x remapped %d refs on a %#x page", other.Type(), r, owner.Type())
 			}
 			if !bytes.Equal(page, snap) {

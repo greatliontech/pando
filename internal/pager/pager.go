@@ -994,7 +994,11 @@ func (p *Pager) Run(first node.UnitID, n int) []byte {
 	if end > p.fileSize {
 		return nil
 	}
-	return p.m[off:end]
+	// Capacity-capped: a reslice past the run's end panics instead of
+	// reading the neighbouring frame — the tree's decoders bound every
+	// read to the page they hold, and the cap makes a missed bound
+	// loud rather than silent.
+	return p.m[off:end:end]
 }
 
 // Writable returns page id's buffer when the page may be mutated in

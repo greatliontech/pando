@@ -306,7 +306,7 @@ func (s *Snap) Run(first node.UnitID, n int) []byte {
 	if s.prefetch != nil && n >= prefetchMinPages {
 		s.prefetch(s.m[off:end])
 	}
-	return s.m[off:end]
+	return s.m[off:end:end] // capacity-capped, as Pager.Run
 }
 
 // ScrubFrame re-verifies one committed n-unit frame's trailing digest

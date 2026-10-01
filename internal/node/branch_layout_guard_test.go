@@ -94,17 +94,17 @@ func TestBranchLayoutForeignSweep(t *testing.T) {
 	}
 	apis := []layoutAPI{
 		{"plain",
-			func(p []byte, f func(UnitID)) { plain.Children(cfg, p, f) },
-			func(p []byte, f func(KeyExtentRef)) { plain.SepExtentRefs(cfg, p, f) },
-			func(p []byte, r func(UnitID) (UnitID, bool)) int { return plain.RemapSepExtents(cfg, p, r) },
-			func(p []byte, sp Sep) bool { return plain.InsertSep(cfg, p, sp, nil) },
+			func(p []byte, f func(UnitID)) { children(plain, cfg, p, f) },
+			func(p []byte, f func(KeyExtentRef)) { sepExtentRefs(plain, cfg, p, f) },
+			func(p []byte, r func(UnitID) (UnitID, bool)) int { return remapSepExtents(plain, cfg, p, r) },
+			func(p []byte, sp Sep) bool { return insertSep(plain, cfg, p, sp, nil) },
 			func(p []byte, i int, ch UnitID) { plain.SetChild(cfg, p, i, ch) },
 		},
 		{"segregated",
-			func(p []byte, f func(UnitID)) { segr.Children(cfg, p, f) },
-			func(p []byte, f func(KeyExtentRef)) { segr.SepExtentRefs(cfg, p, f) },
-			func(p []byte, r func(UnitID) (UnitID, bool)) int { return segr.RemapSepExtents(cfg, p, r) },
-			func(p []byte, sp Sep) bool { return segr.InsertSep(cfg, p, sp, nil) },
+			func(p []byte, f func(UnitID)) { children(segr, cfg, p, f) },
+			func(p []byte, f func(KeyExtentRef)) { sepExtentRefs(segr, cfg, p, f) },
+			func(p []byte, r func(UnitID) (UnitID, bool)) int { return remapSepExtents(segr, cfg, p, r) },
+			func(p []byte, sp Sep) bool { return insertSep(segr, cfg, p, sp, nil) },
 			func(p []byte, i int, ch UnitID) { segr.SetChild(cfg, p, i, ch) },
 		},
 	}
@@ -191,7 +191,7 @@ func TestPlainBuildFitAndBounds(t *testing.T) {
 	// Round-trip: exactly the first n separators, in order, full keys.
 	var kb []byte
 	got := 0
-	plain.DecodeAll(cfg, page, &kb, func(s Sep) {
+	decodeSeps(plain, cfg, page, &kb, func(s Sep) {
 		if got < n && (!bytes.Equal(s.Key, seps[got].Key) || s.Ptr != seps[got].Ptr) {
 			t.Fatalf("decoded sep %d = (%q,%#x), want (%q,%#x)", got, s.Key, s.Ptr, seps[got].Key, seps[got].Ptr)
 		}
@@ -229,7 +229,7 @@ func TestPlainBuildFitAndBounds(t *testing.T) {
 	}
 	var kb1 []byte
 	got1 := 0
-	plain.DecodeAll(cfg, one, &kb1, func(s Sep) { got1++ })
+	decodeSeps(plain, cfg, one, &kb1, func(s Sep) { got1++ })
 	if got1 != 1 {
 		t.Fatalf("one-sep decode yielded %d", got1)
 	}
@@ -308,7 +308,7 @@ func TestPlainSpliceRoundTrips(t *testing.T) {
 	}
 	// Duplicate refused, bytes untouched.
 	snap := append([]byte(nil), page...)
-	if plain.InsertSep(cfg, page, Sep{Key: []byte("m-key"), Ptr: 9}, nil) {
+	if insertSep(plain, cfg, page, Sep{Key: []byte("m-key"), Ptr: 9}, nil) {
 		t.Fatal("duplicate insert accepted")
 	}
 	if !bytes.Equal(page, snap) {
@@ -323,7 +323,7 @@ func TestPlainSpliceRoundTrips(t *testing.T) {
 		k[6] = byte('a' + pad/26%26)
 		k[7] = byte('a' + pad%26)
 		snap = append(snap[:0], page...)
-		if !plain.InsertSep(cfg, page, Sep{Key: k, Ptr: UnitID(0x6162636465460000 + uint64(pad))}, nil) {
+		if !insertSep(plain, cfg, page, Sep{Key: k, Ptr: UnitID(0x6162636465460000 + uint64(pad))}, nil) {
 			if !bytes.Equal(page, snap) {
 				t.Fatal("refused insert mutated the page")
 			}
@@ -345,7 +345,7 @@ func TestPlainSpliceRoundTrips(t *testing.T) {
 	var kbAll []byte
 	prev := ""
 	count := 0
-	plain.DecodeAll(cfg, page, &kbAll, func(s Sep) {
+	decodeSeps(plain, cfg, page, &kbAll, func(s Sep) {
 		if string(s.Key) <= prev {
 			t.Fatalf("decode order broke at %q after %q", s.Key, prev)
 		}
@@ -373,10 +373,10 @@ func TestPlainSpliceRoundTrips(t *testing.T) {
 		t.Fatal("no exact-fit key length constructible")
 	}
 	over := append(append([]byte(nil), exact...), 'q')
-	if plain.InsertSep(cfg, fresh, Sep{Key: over, Ptr: 5}, nil) {
+	if insertSep(plain, cfg, fresh, Sep{Key: over, Ptr: 5}, nil) {
 		t.Fatal("insert accepted one byte past the exact fit")
 	}
-	if !plain.InsertSep(cfg, fresh, Sep{Key: exact, Ptr: 5}, nil) {
+	if !insertSep(plain, cfg, fresh, Sep{Key: exact, Ptr: 5}, nil) {
 		t.Fatal("insert refused the exactly fitting separator")
 	}
 	// SetChild through an extent-backed separator: the child moves,
@@ -393,7 +393,7 @@ func TestPlainSpliceRoundTrips(t *testing.T) {
 	plain.SetChild(cfg, epage, 1, UnitID(0xF1F2F3F4F5F6F7F8))
 	var kb []byte
 	idx := 0
-	plain.DecodeAll(cfg, epage, &kb, func(s Sep) {
+	decodeSeps(plain, cfg, epage, &kb, func(s Sep) {
 		if idx == 1 {
 			if s.Ptr != UnitID(0xF1F2F3F4F5F6F7F8) {
 				t.Fatalf("extent sep's child = %#x, want the rewritten id", s.Ptr)
@@ -420,7 +420,7 @@ func TestSegregatedPrefixAndGateReturns(t *testing.T) {
 	if segr.Build(cfg, ep, nil, 0x0102030405060708) != 0 {
 		t.Fatal("empty build")
 	}
-	if i, ptr := segr.DescendIdx(cfg, ep, []byte("anything"), nil); i != -1 || ptr != 0x0102030405060708 {
+	if i, ptr := descendIdx(segr, cfg, ep, []byte("anything"), nil); i != -1 || ptr != 0x0102030405060708 {
 		t.Fatalf("empty descend = (%d, %#x), want (-1, ptr0)", i, ptr)
 	}
 	// Shared one-byte prefix: gate exits carry the exact index and
@@ -437,16 +437,16 @@ func TestSegregatedPrefixAndGateReturns(t *testing.T) {
 	if pagePrefix(pp) == 0 {
 		t.Fatal("fixture carries no shared prefix")
 	}
-	if i, ptr := segr.DescendIdx(cfg, pp, []byte("a-below"), nil); i != -1 || ptr != 0x0102030405060708 {
+	if i, ptr := descendIdx(segr, cfg, pp, []byte("a-below"), nil); i != -1 || ptr != 0x0102030405060708 {
 		t.Fatalf("below-prefix descend = (%d, %#x), want (-1, ptr0)", i, ptr)
 	}
-	if i, ptr := segr.DescendIdx(cfg, pp, []byte("z-above"), nil); i != 2 || ptr != 0x3132333435363738 {
+	if i, ptr := descendIdx(segr, cfg, pp, []byte("z-above"), nil); i != 2 || ptr != 0x3132333435363738 {
 		t.Fatalf("above-prefix descend = (%d, %#x), want (2, last child)", i, ptr)
 	}
 	// Prefix round-trips: DecodeAll and SepAt return FULL keys.
 	var kb []byte
 	got := 0
-	segr.DecodeAll(cfg, pp, &kb, func(s Sep) {
+	decodeSeps(segr, cfg, pp, &kb, func(s Sep) {
 		if !bytes.Equal(s.Key, pseps[got].Key) || s.Ptr != pseps[got].Ptr {
 			t.Fatalf("prefix decode %d = (%q,%#x), want (%q,%#x)", got, s.Key, s.Ptr, pseps[got].Key, pseps[got].Ptr)
 		}
@@ -457,7 +457,7 @@ func TestSegregatedPrefixAndGateReturns(t *testing.T) {
 	}
 	for i, want := range pseps {
 		var kb2 []byte
-		s := segr.SepAt(cfg, pp, i, &kb2)
+		s := sepAt(segr, cfg, pp, i, &kb2)
 		if !bytes.Equal(s.Key, want.Key) || s.Ptr != want.Ptr {
 			t.Fatalf("SepAt(%d) = (%q,%#x), want (%q,%#x)", i, s.Key, s.Ptr, want.Key, want.Ptr)
 		}
@@ -493,10 +493,10 @@ func TestSegregatedPrefixAndGateReturns(t *testing.T) {
 		t.Fatal("plain descend build")
 	}
 	for _, pr := range probes {
-		if i, ptr := segr.DescendIdx(cfg, dsp, []byte(pr.key), nil); i != pr.idx || ptr != pr.ptr {
+		if i, ptr := descendIdx(segr, cfg, dsp, []byte(pr.key), nil); i != pr.idx || ptr != pr.ptr {
 			t.Fatalf("segregated descend %q = (%d, %#x), want (%d, %#x)", pr.key, i, ptr, pr.idx, pr.ptr)
 		}
-		if i, ptr := (BranchPlain{}).DescendIdx(cfg, dpp, []byte(pr.key), nil); i != pr.idx || ptr != pr.ptr {
+		if i, ptr := descendIdx(BranchPlain{}, cfg, dpp, []byte(pr.key), nil); i != pr.idx || ptr != pr.ptr {
 			t.Fatalf("plain descend %q = (%d, %#x), want (%d, %#x)", pr.key, i, ptr, pr.idx, pr.ptr)
 		}
 	}
@@ -516,7 +516,7 @@ func TestSegregatedPrefixAndGateReturns(t *testing.T) {
 	}
 	for i, want := range nseps {
 		var kb3 []byte
-		s := segr.SepAt(cfg, np, i, &kb3)
+		s := sepAt(segr, cfg, np, i, &kb3)
 		if !bytes.Equal(s.Key, want.Key) || s.Ptr != want.Ptr {
 			t.Fatalf("no-prefix SepAt(%d) = (%q,%#x), want (%q,%#x)", i, s.Key, s.Ptr, want.Key, want.Ptr)
 		}

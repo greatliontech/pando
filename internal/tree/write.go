@@ -73,7 +73,10 @@ func (t *Tree) descendWrite(key []byte) (path []level, leafBuf []byte, leafID no
 		if isLeaf {
 			return t.path, buf, id, rightmost, nil
 		}
-		idx, child := t.branch.DescendIdx(&t.cfg, buf, key, t.tc)
+		idx, child, err := t.branch.DescendIdx(&t.cfg, buf, key, t.tc)
+		if err != nil {
+			return nil, nil, 0, false, t.verdict(id, err)
+		}
 		if err := t.checkTC(); err != nil {
 			return nil, nil, 0, false, err
 		}
@@ -124,7 +127,9 @@ func (t *Tree) appendFast(key, val []byte) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if t.leaf.Insert(&t.cfg, leafBuf, &t.sc, e, t.tc) {
+	if ok, err := t.leaf.Insert(&t.cfg, leafBuf, &t.sc, e, t.tc); err != nil {
+		return false, t.verdict(t.wcLeafID, err)
+	} else if ok {
 		if err := t.checkTC(); err != nil {
 			return true, err
 		}
@@ -136,7 +141,7 @@ func (t *Tree) appendFast(key, val []byte) (bool, error) {
 	if err := t.checkTC(); err != nil {
 		return true, err
 	}
-	up, _, err := t.splitLeaf(leafBuf, e, true)
+	up, _, err := t.splitLeaf(t.wcLeafID, leafBuf, e, true)
 	if err != nil {
 		return true, err
 	}
@@ -249,14 +254,19 @@ func (t *Tree) putPlain(key, val []byte) error {
 // went deep.
 func (t *Tree) upsertLeaf(path []level, leafBuf []byte, leafID node.UnitID, rightEdge bool, e node.Entry, key []byte) (node.UnitID, bool, bool, error) {
 	// Upsert: remove an existing entry first; Delete reports absence.
-	freed, replaced := t.leaf.Delete(&t.cfg, leafBuf, &t.sc, key, t.tc)
+	freed, replaced, err := t.leaf.Delete(&t.cfg, leafBuf, &t.sc, key, t.tc)
+	if err != nil {
+		return leafID, false, false, t.verdict(leafID, err)
+	}
 	if err := t.checkTC(); err != nil {
 		return leafID, false, false, err
 	}
 	if replaced {
 		t.retireFreed(freed)
 	}
-	if t.leaf.Insert(&t.cfg, leafBuf, &t.sc, e, t.tc) {
+	if ok, err := t.leaf.Insert(&t.cfg, leafBuf, &t.sc, e, t.tc); err != nil {
+		return leafID, false, false, t.verdict(leafID, err)
+	} else if ok {
 		if err := t.checkTC(); err != nil {
 			return leafID, false, false, err
 		}
@@ -272,7 +282,7 @@ func (t *Tree) upsertLeaf(path []level, leafBuf []byte, leafID node.UnitID, righ
 	if err := t.checkTC(); err != nil {
 		return leafID, false, false, err
 	}
-	up, appendedLast, err := t.splitLeaf(leafBuf, e, rightEdge)
+	up, appendedLast, err := t.splitLeaf(leafID, leafBuf, e, rightEdge)
 	if err != nil {
 		return leafID, false, false, err
 	}
@@ -295,9 +305,12 @@ func (t *Tree) upsertLeaf(path []level, leafBuf []byte, leafID node.UnitID, righ
 // biases the pivot at the tree's right edge: the page stays full and
 // the new sibling opens nearly empty, so ascending inserts do not
 // strand half-full pages.
-func (t *Tree) splitLeaf(page []byte, e node.Entry, rightEdge bool) (up *node.Sep, appendedLast bool, err error) {
+func (t *Tree) splitLeaf(leafID node.UnitID, page []byte, e node.Entry, rightEdge bool) (up *node.Sep, appendedLast bool, err error) {
 	cfg := &t.cfg
-	ents := node.MergedEntries(cfg, t.leaf, page, &t.sc, &e, t.tc)
+	ents, err := node.MergedEntries(cfg, t.leaf, page, &t.sc, &e, t.tc)
+	if err != nil {
+		return nil, false, t.verdict(leafID, err)
+	}
 	if err := t.checkTC(); err != nil {
 		return nil, false, err
 	}
@@ -522,15 +535,18 @@ func lcpLen(a, b []byte) int {
 // bounds exactly, as the union of its children's — a fresh Build resets
 // the pair to the empty interval, and an unmaintained interior page
 // would under-cover: a false skip for any consumer pruning by bounds.
-func (t *Tree) recomputeBranchBounds(page []byte) error {
+func (t *Tree) recomputeBranchBounds(id node.UnitID, page []byte) error {
 	if t.cfg.SuffixWidth == 0 {
 		return nil
 	}
 	kids := t.sc2kids[:0]
 	kids = append(kids, t.branch.Ptr0(&t.cfg, page))
-	t.branch.DecodeAll(&t.cfg, page, &t.kb, func(s node.Sep) {
+	derr := t.branch.DecodeAll(&t.cfg, page, &t.kb, func(s node.Sep) {
 		kids = append(kids, s.Ptr)
 	})
+	if derr != nil {
+		return t.verdict(id, derr)
+	}
 	t.sc2kids = kids
 	for _, kid := range kids {
 		// Typed: a child of neither node kind is corrupt, never a
@@ -564,12 +580,15 @@ func (t *Tree) widenPathBounds(path []level, key []byte) {
 // message count — the one definition of "this page is not quiescent"
 // that a separator push, a branch collapse and the range delete's
 // root collapse consult. Nothing on an unbuffered tree.
-func (t *Tree) bufferState(buf []byte) (linked bool, msgs int) {
+func (t *Tree) bufferState(buf []byte) (linked bool, msgs int, err error) {
 	if t.bb == nil {
-		return false, 0
+		return false, 0, nil
 	}
-	_, linked = t.bb.Sidecar(&t.cfg, buf)
-	return linked, t.bb.BufferCount(&t.cfg, buf)
+	if _, linked, err = t.bb.Sidecar(&t.cfg, buf); err != nil {
+		return false, 0, err
+	}
+	msgs, err = t.bb.BufferCount(&t.cfg, buf)
+	return linked, msgs, err
 }
 
 // quiescentBranch refuses a structural rewrite — a separator push's
@@ -584,7 +603,10 @@ func (t *Tree) bufferState(buf []byte) (linked bool, msgs int) {
 // decision=runtime check — reaching one is a bug upstream, kept
 // loud. what names the rewrite for the error.
 func (t *Tree) quiescentBranch(buf []byte, what string) error {
-	linked, msgs := t.bufferState(buf)
+	linked, msgs, err := t.bufferState(buf)
+	if err != nil {
+		return err
+	}
 	if linked {
 		return fmt.Errorf("%w: %s a sidecar-linked branch", ErrCorrupt, what)
 	}
@@ -614,27 +636,29 @@ func (t *Tree) pushSep(path []level, li int, s node.Sep) (deep bool, err error) 
 		if t.branch.Build(&t.cfg, buf, []node.Sep{s}, t.root) != 1 {
 			return true, fmt.Errorf("%w: single separator does not fit an empty branch", ErrCorrupt)
 		}
-		if err := t.recomputeBranchBounds(buf); err != nil {
+		if err := t.recomputeBranchBounds(id, buf); err != nil {
 			return true, err
 		}
 		t.root = id
 		return true, nil
 	}
 	lv := &path[li]
-	if t.branch.InsertSep(&t.cfg, lv.buf, s, t.tc) {
+	if ok, err := t.branch.InsertSep(&t.cfg, lv.buf, s, t.tc); err != nil {
+		return false, t.verdict(lv.id, err)
+	} else if ok {
 		return false, t.checkTC()
 	}
 	if err := t.checkTC(); err != nil {
 		return false, err
 	}
-	ok, err := t.rebuildInsertSep(lv.buf, s)
+	ok, err := t.rebuildInsertSep(lv.id, lv.buf, s)
 	if err != nil {
 		return false, err
 	}
 	if ok {
 		return false, nil
 	}
-	up, err := t.splitBranch(lv.buf, s)
+	up, err := t.splitBranch(lv.id, lv.buf, s)
 	if err != nil {
 		return true, err
 	}
@@ -648,12 +672,15 @@ func (t *Tree) pushSep(path []level, li int, s node.Sep) (deep bool, err error) 
 // fallback when a layout refuses the local splice (established prefix,
 // marked cells) or splice-level space runs out while a fresh encode
 // still fits.
-func (t *Tree) rebuildInsertSep(page []byte, s node.Sep) (bool, error) {
-	seps := node.MergedSeps(&t.cfg, t.branch, page, &t.sc, &s, t.tc)
+func (t *Tree) rebuildInsertSep(id node.UnitID, page []byte, s node.Sep) (bool, error) {
+	seps, err := node.MergedSeps(&t.cfg, t.branch, page, &t.sc, &s, t.tc)
+	if err != nil {
+		return false, t.verdict(id, err)
+	}
 	if err := t.checkTC(); err != nil {
 		return false, err
 	}
-	return t.rebuildBranch(page, seps, t.branch.Ptr0(&t.cfg, page), true)
+	return t.rebuildBranch(id, page, seps, t.branch.Ptr0(&t.cfg, page), true)
 }
 
 // rebuildBranch re-encodes a branch page from a separator list and a
@@ -669,7 +696,7 @@ func (t *Tree) rebuildInsertSep(page []byte, s node.Sep) (bool, error) {
 // page copy for a protection it cannot use; every list a caller
 // passes is scratch-backed or cloned, never the page's own bytes.
 // Retiring what the new list no longer references is the caller's.
-func (t *Tree) rebuildBranch(page []byte, seps []node.Sep, p0 node.UnitID, staged bool) (fit bool, err error) {
+func (t *Tree) rebuildBranch(id node.UnitID, page []byte, seps []node.Sep, p0 node.UnitID, staged bool) (fit bool, err error) {
 	dst := page
 	if staged {
 		dst = node.StagingPage(&t.cfg, &t.sc)
@@ -680,7 +707,7 @@ func (t *Tree) rebuildBranch(page []byte, seps []node.Sep, p0 node.UnitID, stage
 	if staged {
 		copy(page[:t.cfg.PageSize], dst)
 	}
-	if err := t.recomputeBranchBounds(page); err != nil {
+	if err := t.recomputeBranchBounds(id, page); err != nil {
 		return false, err
 	}
 	return true, nil
@@ -691,9 +718,12 @@ func (t *Tree) rebuildBranch(page []byte, seps []node.Sep, p0 node.UnitID, stage
 // (reference and all, still one referent), its child becomes the right
 // page's below-first pointer, and the returned separator routes to the
 // new sibling.
-func (t *Tree) splitBranch(page []byte, s node.Sep) (node.Sep, error) {
+func (t *Tree) splitBranch(id node.UnitID, page []byte, s node.Sep) (node.Sep, error) {
 	cfg := &t.cfg
-	seps := node.MergedSeps(cfg, t.branch, page, &t.sc, &s, t.tc)
+	seps, err := node.MergedSeps(cfg, t.branch, page, &t.sc, &s, t.tc)
+	if err != nil {
+		return node.Sep{}, t.verdict(id, err)
+	}
 	if err := t.checkTC(); err != nil {
 		return node.Sep{}, err
 	}
@@ -759,14 +789,14 @@ func (t *Tree) splitBranch(page []byte, s node.Sep) (node.Sep, error) {
 		return node.Sep{}, err
 	}
 	up.Key = append([]byte(nil), full...)
-	fit, err := t.rebuildBranch(page, seps[:m], p0, false)
+	fit, err := t.rebuildBranch(id, page, seps[:m], p0, false)
 	if err != nil {
 		return node.Sep{}, err
 	}
 	if !fit {
 		return node.Sep{}, fmt.Errorf("%w: feasible left pivot failed to build", ErrCorrupt)
 	}
-	if err := t.recomputeBranchBounds(rbuf); err != nil {
+	if err := t.recomputeBranchBounds(rid, rbuf); err != nil {
 		return node.Sep{}, err
 	}
 	return up, nil
@@ -821,7 +851,10 @@ func (t *Tree) delPlain(key []byte) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	freed, ok := t.leaf.Delete(&t.cfg, leafBuf, &t.sc, key, t.tc)
+	freed, ok, err := t.leaf.Delete(&t.cfg, leafBuf, &t.sc, key, t.tc)
+	if err != nil {
+		return false, t.verdict(leafID, err)
+	}
 	if err := t.checkTC(); err != nil {
 		return false, err
 	}
@@ -851,16 +884,23 @@ func (t *Tree) contains(key []byte) (bool, error) {
 			return false, err
 		}
 		if isLeaf {
-			_, _, ok := t.leaf.Search(&t.cfg, b, key, &t.kb, t.tc)
+			_, _, ok, err := t.leaf.Search(&t.cfg, b, key, &t.kb, t.tc)
+			if err != nil {
+				return false, t.verdict(id, err)
+			}
 			if err := t.checkTC(); err != nil {
 				return false, err
 			}
 			return ok, nil
 		}
-		id = t.branch.Descend(&t.cfg, b, key, t.tc)
+		next, err := t.branch.Descend(&t.cfg, b, key, t.tc)
+		if err != nil {
+			return false, t.verdict(id, err)
+		}
 		if err := t.checkTC(); err != nil {
 			return false, err
 		}
+		id = next
 	}
 }
 
@@ -883,7 +923,10 @@ func (t *Tree) removeEmpty(path []level, emptyID node.UnitID) error {
 	if err := t.quiescentBranch(lv.buf, "branch collapse over"); err != nil {
 		return err
 	}
-	seps := node.MergedSeps(&t.cfg, t.branch, lv.buf, &t.sc, nil, t.tc)
+	seps, err := node.MergedSeps(&t.cfg, t.branch, lv.buf, &t.sc, nil, t.tc)
+	if err != nil {
+		return t.verdict(lv.id, err)
+	}
 	if err := t.checkTC(); err != nil {
 		return err
 	}
@@ -897,7 +940,7 @@ func (t *Tree) removeEmpty(path []level, emptyID node.UnitID) error {
 		if seps[0].KeyExt != nil {
 			t.retireKeyExtent(*seps[0].KeyExt)
 		}
-		fit, err := t.rebuildBranch(lv.buf, seps[1:], seps[0].Ptr, false)
+		fit, err := t.rebuildBranch(lv.id, lv.buf, seps[1:], seps[0].Ptr, false)
 		if err != nil {
 			return err
 		}
@@ -910,7 +953,7 @@ func (t *Tree) removeEmpty(path []level, emptyID node.UnitID) error {
 			t.retireKeyExtent(*s.KeyExt)
 		}
 		rest := append(seps[:lv.idx:lv.idx], seps[lv.idx+1:]...)
-		fit, err := t.rebuildBranch(lv.buf, rest, t.branch.Ptr0(&t.cfg, lv.buf), false)
+		fit, err := t.rebuildBranch(lv.id, lv.buf, rest, t.branch.Ptr0(&t.cfg, lv.buf), false)
 		if err != nil {
 			return err
 		}

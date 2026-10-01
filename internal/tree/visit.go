@@ -102,7 +102,9 @@ func (t *Tree) visitRec(id node.UnitID, depth int, f *visitFuncs) error {
 		if f.leafPage != nil {
 			f.leafPage(id, b)
 		}
-		t.leaf.ExtentRefs(&t.cfg, b, f.keyExt, f.valExt)
+		if err := t.leaf.ExtentRefs(&t.cfg, b, f.keyExt, f.valExt); err != nil {
+			return t.verdict(id, err)
+		}
 		if f.leave != nil {
 			f.leave(id)
 		}
@@ -117,7 +119,10 @@ func (t *Tree) visitRec(id node.UnitID, depth int, f *visitFuncs) error {
 		// the page: a rejected page ends the chain, nothing past it is
 		// reached, and the walk goes on to the children, which the
 		// accepted branch itself names.
-		sid, has := t.bb.Sidecar(&t.cfg, b)
+		sid, has, err := t.bb.Sidecar(&t.cfg, b)
+		if err != nil {
+			return t.verdict(id, err)
+		}
 		for walked := 0; has; walked++ {
 			if walked > maxSidecarWalk {
 				return fmt.Errorf("%w: sidecar chain exceeds %d pages", ErrCorrupt, maxSidecarWalk)
@@ -139,11 +144,15 @@ func (t *Tree) visitRec(id node.UnitID, depth int, f *visitFuncs) error {
 			has = sid != 0
 		}
 	}
-	t.branch.SepExtentRefs(&t.cfg, b, f.keyExt)
+	if err := t.branch.SepExtentRefs(&t.cfg, b, f.keyExt); err != nil {
+		return t.verdict(id, err)
+	}
 	var kids []node.UnitID
-	t.branch.Children(&t.cfg, b, func(kid node.UnitID) {
+	if err := t.branch.Children(&t.cfg, b, func(kid node.UnitID) {
 		kids = append(kids, kid)
-	})
+	}); err != nil {
+		return t.verdict(id, err)
+	}
 	for _, kid := range kids {
 		if err := t.visitRec(kid, depth+1, f); err != nil {
 			return err

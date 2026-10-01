@@ -93,7 +93,7 @@ func TestLeafOverflowRoundTrip(t *testing.T) {
 			auditSingletons(t, cfg, l, page)
 			var kb []byte
 			for i, e := range es[:n] {
-				v, ve, ok := l.Search(cfg, page, e.Key, &kb, store.tc)
+				v, ve, ok := search(l, cfg, page, e.Key, &kb, store.tc)
 				if !ok {
 					t.Fatalf("entry %d (%x) missed", i, e.Key[:min(16, len(e.Key))])
 				}
@@ -111,17 +111,17 @@ func TestLeafOverflowRoundTrip(t *testing.T) {
 					continue
 				}
 				probe := append(bytes.Clone(e.Key), 0x7f)
-				if _, _, ok := l.Search(cfg, page, probe, &kb, store.tc); ok {
+				if _, _, ok := search(l, cfg, page, probe, &kb, store.tc); ok {
 					t.Fatalf("overflow probe %d hit an absent key", i)
 				}
 				short := e.Key[:cfg.inlineT()] // the bare resident, absent as a key
-				if _, _, ok := l.Search(cfg, page, short, &kb, store.tc); ok {
+				if _, _, ok := search(l, cfg, page, short, &kb, store.tc); ok {
 					t.Fatal("bare resident prefix hit")
 				}
 			}
 			// Decode: overflow entries surface resident bytes + ref.
 			i := 0
-			l.DecodeAll(cfg, page, &kb, func(k, v []byte, ke *KeyExtentRef, ve *ExtentRef) {
+			decodeAll(l, cfg, page, &kb, func(k, v []byte, ke *KeyExtentRef, ve *ExtentRef) {
 				want := es[i]
 				if want.KeyExt != nil {
 					if ke == nil || ke.Page != want.KeyExt.Page || ke.Len != want.KeyExt.Len {
@@ -170,7 +170,7 @@ func TestLeafOverflowSplice(t *testing.T) {
 			var sc Scratch
 			for i := 0; i < 6; i++ {
 				v := model[len(model)/2]
-				if _, ok := l.Delete(cfg, page, &sc, v.Key, store.tc); !ok {
+				if _, ok := del(l, cfg, page, &sc, v.Key, store.tc); !ok {
 					t.Fatalf("slack delete failed")
 				}
 				model = slices.DeleteFunc(model, func(e Entry) bool { return bytes.Equal(e.Key, v.Key) })
@@ -181,7 +181,7 @@ func TestLeafOverflowSplice(t *testing.T) {
 				if r.IntN(2) == 0 && len(model) > 10 {
 					i := r.IntN(len(model))
 					e := model[i]
-					if _, ok := l.Delete(cfg, page, &sc, e.Key, store.tc); !ok {
+					if _, ok := del(l, cfg, page, &sc, e.Key, store.tc); !ok {
 						t.Fatalf("op %d: delete failed", op)
 					}
 					if e.KeyExt != nil {
@@ -191,7 +191,7 @@ func TestLeafOverflowSplice(t *testing.T) {
 				} else if len(pool) > 0 {
 					e := pool[0]
 					pool = pool[1:]
-					if l.Insert(cfg, page, &sc, e, store.tc) {
+					if insert(l, cfg, page, &sc, e, store.tc) {
 						i, _ := slices.BinarySearchFunc(model, e, func(a, b Entry) int {
 							return bytes.Compare(a.Key, b.Key)
 						})
@@ -202,7 +202,7 @@ func TestLeafOverflowSplice(t *testing.T) {
 				// Full verify each op: decode against the model.
 				var kb []byte
 				i := 0
-				l.DecodeAll(cfg, page, &kb, func(k, v []byte, ke *KeyExtentRef, ve *ExtentRef) {
+				decodeAll(l, cfg, page, &kb, func(k, v []byte, ke *KeyExtentRef, ve *ExtentRef) {
 					if i >= len(model) {
 						t.Fatalf("op %d: more entries than model", op)
 					}
@@ -401,14 +401,14 @@ func TestBranchOverflowMarkers(t *testing.T) {
 				{bytes.Repeat([]byte{0xff}, 10), 4},
 			}
 			for _, tcase := range cases {
-				if got := b.Descend(cfg, page, tcase.key, store.tc); got != tcase.want {
+				if got := descend(b, cfg, page, tcase.key, store.tc); got != tcase.want {
 					t.Fatalf("key %x routed to %#x, want %#x", tcase.key[:min(12, len(tcase.key))], got, tcase.want)
 				}
 			}
 			// The resident-equal probe shorter than the full separator
 			// routes below both twins (stored keys extend it).
 			resOnly := bytes.Clone(long)
-			if got := b.Descend(cfg, page, resOnly, store.tc); got != 1 {
+			if got := descend(b, cfg, page, resOnly, store.tc); got != 1 {
 				t.Fatalf("resident-only probe routed to %#x, want 1", got)
 			}
 			// Splice behavior.
@@ -417,14 +417,14 @@ func TestBranchOverflowMarkers(t *testing.T) {
 			store[0xa3] = append(bytes.Clone(long[cfg.inlineT():]), 0x03)
 			switch b.(type) {
 			case BranchPlain:
-				if !b.InsertSep(cfg, page, extraOvf, store.tc) {
+				if !insertSep(b, cfg, page, extraOvf, store.tc) {
 					t.Fatal("plain branch refused a marked insert")
 				}
-				if got := b.Descend(cfg, page, extraOvf.Key, store.tc); got != 5 {
+				if got := descend(b, cfg, page, extraOvf.Key, store.tc); got != 5 {
 					t.Fatalf("inserted marked cell routes to %#x", got)
 				}
 			case BranchSegregated:
-				if b.InsertSep(cfg, page, extraOvf, store.tc) {
+				if insertSep(b, cfg, page, extraOvf, store.tc) {
 					t.Fatal("segregated branch spliced a marked insert; contract says rebuild")
 				}
 				// The rebuild path (Build) handles the same edit.
@@ -436,7 +436,7 @@ func TestBranchOverflowMarkers(t *testing.T) {
 				if b.Build(cfg, page2, all, 7) != 5 {
 					t.Fatal("rebuild with the extra marked separator failed")
 				}
-				if got := b.Descend(cfg, page2, extraOvf.Key, store.tc); got != 5 {
+				if got := descend(b, cfg, page2, extraOvf.Key, store.tc); got != 5 {
 					t.Fatalf("rebuilt page routes marked key to %#x", got)
 				}
 			}
@@ -468,11 +468,11 @@ func TestDeleteReturnsFreedRefs(t *testing.T) {
 				t.Fatal("build failed")
 			}
 			var sc Scratch
-			freed, ok := l.Delete(cfg, page, &sc, []byte("bbb"), store.tc)
+			freed, ok := del(l, cfg, page, &sc, []byte("bbb"), store.tc)
 			if !ok || len(freed) != 1 || freed[0] != (ExtentRef{Page: 0xE0, Len: 42}) {
 				t.Fatalf("value-extent delete freed %v", freed)
 			}
-			freed, ok = l.Delete(cfg, page, &sc, full, store.tc)
+			freed, ok = del(l, cfg, page, &sc, full, store.tc)
 			if !ok || len(freed) != 2 {
 				t.Fatalf("overflow delete freed %v", freed)
 			}
@@ -480,7 +480,7 @@ func TestDeleteReturnsFreedRefs(t *testing.T) {
 			if freed[0] != wantKey || freed[1] != (ExtentRef{Page: 0xEF, Len: 777}) {
 				t.Fatalf("overflow delete refs wrong: %v", freed)
 			}
-			freed, ok = l.Delete(cfg, page, &sc, []byte("aaa"), store.tc)
+			freed, ok = del(l, cfg, page, &sc, []byte("aaa"), store.tc)
 			if !ok || freed != nil {
 				t.Fatalf("inline delete freed %v", freed)
 			}
@@ -512,13 +512,13 @@ func TestSegBranchPrefixPastThreshold(t *testing.T) {
 		if p := pagePrefix(page); p > cfg.inlineT() {
 			t.Fatalf("%T page prefix %d exceeds T=%d", b, p, cfg.inlineT())
 		}
-		if got := b.Descend(cfg, page, k1, store.tc); got != 1 {
+		if got := descend(b, cfg, page, k1, store.tc); got != 1 {
 			t.Fatalf("%T k1 routed to %#x", b, got)
 		}
-		if got := b.Descend(cfg, page, k2, store.tc); got != 2 {
+		if got := descend(b, cfg, page, k2, store.tc); got != 2 {
 			t.Fatalf("%T k2 routed to %#x", b, got)
 		}
-		if got := b.Descend(cfg, page, long, store.tc); got != 7 {
+		if got := descend(b, cfg, page, long, store.tc); got != 7 {
 			t.Fatalf("%T resident-only probe routed to %#x, want ptr0", b, got)
 		}
 	}

@@ -111,7 +111,14 @@ func bufferWindow(t *testing.T, cfg *node.Config, seps []node.Sep, msg node.Msg)
 	bb := node.BranchBuffered{}
 	count := func(page []byte) float64 {
 		n := 0
-		for bb.AppendMessage(cfg, page, msg) {
+		for {
+			ok, err := bb.AppendMessage(cfg, page, msg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !ok {
+				break
+			}
 			n++
 		}
 		return float64(n)

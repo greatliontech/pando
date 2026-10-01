@@ -11,27 +11,76 @@ func Groups(p []byte) int { return int(le.Uint16(p[4:])) }
 
 // SeekGroup returns the last group whose restart key is <= key, or -1
 // when key precedes every restart (the key, if present, would then be
-// in no group; a lower-bound scan starts at group 0).
-func (l LeafInterleaved) SeekGroup(c *Config, page []byte, key []byte, tc TailCompare) int {
-	return phase1(page, func(g int) int {
-		return ivlCmpRestart(page, restartOff(c, page, g), key, tc)
+// in no group; a lower-bound scan starts at group 0). A restart the
+// table names outside the content is the structure's verdict.
+func (l LeafInterleaved) SeekGroup(c *Config, page []byte, key []byte, tc TailCompare) (int, error) {
+	nR, lim, ok := leafTable(c, page)
+	if !ok {
+		return 0, errIvlTable
+	}
+	cs := c.contentStart()
+	bad := false
+	j := phase1(nR, func(g int) int {
+		cc, ok := ivlCmpRestart(page, restartOff(c, page, g), cs, lim, key, tc)
+		if !ok {
+			bad = true
+		}
+		return cc
 	})
+	if bad {
+		return 0, errIvlEntry
+	}
+	return j, nil
 }
 
 // SeekGroup returns the last group whose restart key is <= key, or -1.
-func (l LeafSegregated) SeekGroup(c *Config, page []byte, key []byte, tc TailCompare) int {
-	return phase1(page, func(g int) int {
-		return segCmpRestart(c, page, restartOff(c, page, g), key, tc)
+func (l LeafSegregated) SeekGroup(c *Config, page []byte, key []byte, tc TailCompare) (int, error) {
+	nR, lim, ok := leafTable(c, page)
+	if !ok {
+		return 0, errSegTable
+	}
+	cs := c.contentStart()
+	bad := false
+	j := phase1(nR, func(g int) int {
+		cc, ok := segCmpRestart(c, page, restartOff(c, page, g), cs, lim, key, tc)
+		if !ok {
+			bad = true
+		}
+		return cc
 	})
+	if bad {
+		return 0, errSegEntry
+	}
+	return j, nil
 }
 
 // DecodeGroup walks group j's entries in order — the same views and
-// validity contract as DecodeAll, one group wide.
-func (l LeafInterleaved) DecodeGroup(c *Config, page []byte, j int, kb *[]byte, sink func(k, v []byte, ke *KeyExtentRef, ve *ExtentRef)) {
-	*kb = ivlDecodeGroup(c, page, j, (*kb)[:0], sink)
+// validity contract as DecodeAll, one group wide. j is bounded
+// against the table the page holds NOW: a caller's group count read
+// earlier may no longer be the page's.
+func (l LeafInterleaved) DecodeGroup(c *Config, page []byte, j int, kb *[]byte, sink func(k, v []byte, ke *KeyExtentRef, ve *ExtentRef)) error {
+	nR, lim, ok := leafTable(c, page)
+	if !ok {
+		return errIvlTable
+	}
+	if j < 0 || j >= nR {
+		return errIvlGroup
+	}
+	var err error
+	*kb, err = ivlDecodeGroup(c, page, j, lim, (*kb)[:0], sink)
+	return err
 }
 
 // DecodeGroup walks group j's entries in order.
-func (l LeafSegregated) DecodeGroup(c *Config, page []byte, j int, kb *[]byte, sink func(k, v []byte, ke *KeyExtentRef, ve *ExtentRef)) {
-	*kb = segDecodeGroup(c, page, j, (*kb)[:0], sink)
+func (l LeafSegregated) DecodeGroup(c *Config, page []byte, j int, kb *[]byte, sink func(k, v []byte, ke *KeyExtentRef, ve *ExtentRef)) error {
+	nR, lim, ok := leafTable(c, page)
+	if !ok {
+		return errSegTable
+	}
+	if j < 0 || j >= nR {
+		return errSegGroup
+	}
+	var err error
+	*kb, err = segDecodeGroup(c, page, j, nR, lim, (*kb)[:0], sink)
+	return err
 }

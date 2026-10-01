@@ -135,6 +135,13 @@ durable slot was changed); a consumer's errors.Is reaches all three.
 An empty file, like an absent path, is a store not yet created,
 which the open creates: it is the residue of a creation refused or
 torn before its first write, and nothing in it was ever durable.
+The verdict is the engine's only answer to bytes it cannot parse: no
+content of a page, record or file, however it rotted — before its
+verification or after it, under a reader or under a walk — makes the
+engine fault its host or read outside the page it was given; a
+reader's checks bound every read to that page, and content that
+parses but is wrong is the once-per-version verification's accepted
+exposure, never a crash.
 A configuration the file cannot serve (a unit size other than the
 file's, a mapping bound below its frontier, a format version other
 than the engine's) is a refusal of the configuration, never a

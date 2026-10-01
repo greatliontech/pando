@@ -464,7 +464,7 @@ func testLoadSuffixBounds(t *testing.T, lc layoutCase) {
 		var kb []byte
 		var kids []node.UnitID
 		kids = append(kids, tr.branch.Ptr0(&tr.cfg, b))
-		tr.branch.DecodeAll(&tr.cfg, b, &kb, func(s node.Sep) { kids = append(kids, s.Ptr) })
+		decodeSeps(tr.branch, &tr.cfg, b, &kb, func(s node.Sep) { kids = append(kids, s.Ptr) })
 		for _, k := range kids {
 			cmn, cmx := node.SuffixBounds(&tr.cfg, tr.r.Run(k, tr.runUnits))
 			if bytes.Compare(cmn[:], pmn[:]) < 0 || bytes.Compare(cmx[:], pmx[:]) > 0 {

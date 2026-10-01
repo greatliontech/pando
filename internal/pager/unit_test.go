@@ -1339,3 +1339,38 @@ func TestCreateRefusedByTheDiskIsTheSpaceEdge(t *testing.T) {
 		p.Close()
 	})
 }
+
+// TestCommittedRunsAreCapacityCapped pins the serving contract the
+// decoders' bounds rest on: a committed run's slice has no capacity
+// past its length through the pager, a snapshot and a shard alike, so
+// a reslice past the run panics instead of reading the neighbouring
+// frame.
+func TestCommittedRunsAreCapacityCapped(t *testing.T) {
+	p, err := Open("", Options{poisonRecycled: true, UnitSize: 1024, MaxSize: 1 << 24, VFS: newMemVFS()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, _ := p.AllocRun(2)
+	if err := p.Commit(id); err != nil {
+		t.Fatal(err)
+	}
+	snap := p.Snapshot()
+	stripe := snap.Acquire()
+	defer snap.Release(stripe)
+	sh := p.NewShard()
+	for _, arm := range []struct {
+		name string
+		run  []byte
+	}{
+		{"pager", p.Run(id, 2)},
+		{"snapshot", snap.Run(id, 2)},
+		{"shard", sh.Run(id, 2)},
+	} {
+		if arm.run == nil {
+			t.Fatalf("%s: the committed run is unreadable", arm.name)
+		}
+		if cap(arm.run) != len(arm.run) || len(arm.run) != 2*1024 {
+			t.Fatalf("%s: run len %d cap %d, want both %d", arm.name, len(arm.run), cap(arm.run), 2*1024)
+		}
+	}
+}

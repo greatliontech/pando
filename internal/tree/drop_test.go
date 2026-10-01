@@ -55,7 +55,7 @@ func auditWalk(t *testing.T, tr *Tree) (map[node.UnitID]int, int) {
 		var kb []byte
 		switch node.TypeOf(b) {
 		case tr.leaf.Type():
-			tr.leaf.DecodeAll(&tr.cfg, b, &kb, func(k, v []byte, ke *node.KeyExtentRef, ve *node.ExtentRef) {
+			decodeAll(tr.leaf, &tr.cfg, b, &kb, func(k, v []byte, ke *node.KeyExtentRef, ve *node.ExtentRef) {
 				if ke != nil {
 					addExtent(ke.Page, uint64(ke.Len)-uint64(tr.inlineT))
 				}
@@ -65,7 +65,7 @@ func auditWalk(t *testing.T, tr *Tree) (map[node.UnitID]int, int) {
 			})
 		case tr.branch.Type():
 			if tr.bb != nil {
-				if sid, has := tr.bb.Sidecar(&tr.cfg, b); has {
+				if sid, has := sidecar(tr.bb, &tr.cfg, b); has {
 					// The whole chain is reachable. The next link is
 					// read RAW (8 bytes past the 12-byte header) —
 					// this walk stays independent of the production
@@ -84,7 +84,7 @@ func auditWalk(t *testing.T, tr *Tree) (map[node.UnitID]int, int) {
 				}
 			}
 			kids := []node.UnitID{tr.branch.Ptr0(&tr.cfg, b)}
-			tr.branch.DecodeAll(&tr.cfg, b, &kb, func(s node.Sep) {
+			decodeSeps(tr.branch, &tr.cfg, b, &kb, func(s node.Sep) {
 				if s.KeyExt != nil {
 					seps++
 					addExtent(s.KeyExt.Page, uint64(s.KeyExt.Len)-uint64(tr.inlineT))

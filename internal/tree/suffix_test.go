@@ -50,7 +50,7 @@ func checkBounds(t *testing.T, tr *Tree, w int) {
 		switch node.TypeOf(b) {
 		case tr.leaf.Type():
 			var kb []byte
-			tr.leaf.DecodeAll(&tr.cfg, b, &kb, func(k, v []byte, ke *node.KeyExtentRef, ve *node.ExtentRef) {
+			decodeAll(tr.leaf, &tr.cfg, b, &kb, func(k, v []byte, ke *node.KeyExtentRef, ve *node.ExtentRef) {
 				full := bytes.Clone(k)
 				if ke != nil {
 					tail, err := tr.keyTail(*ke)
@@ -70,7 +70,7 @@ func checkBounds(t *testing.T, tr *Tree, w int) {
 		case tr.branch.Type():
 			kids := []node.UnitID{tr.branch.Ptr0(&tr.cfg, b)}
 			var kb []byte
-			tr.branch.DecodeAll(&tr.cfg, b, &kb, func(s node.Sep) { kids = append(kids, s.Ptr) })
+			decodeSeps(tr.branch, &tr.cfg, b, &kb, func(s node.Sep) { kids = append(kids, s.Ptr) })
 			for _, kid := range kids {
 				cmn, cmx := rec(kid, depth+1)
 				// An empty child interval contributes nothing.

@@ -211,7 +211,10 @@ func (c *Cursor) decodeGrpN(g, n int) bool {
 		c.ents = append(c.ents, e)
 	}
 	for j := g; j < min(g+n, c.nGrps) && !failed; j++ {
-		c.t.leaf.DecodeGroup(&c.t.cfg, c.leafPage, j, &c.t.kb, sink)
+		if err := c.t.leaf.DecodeGroup(&c.t.cfg, c.leafPage, j, &c.t.kb, sink); err != nil {
+			c.fail(c.t.verdict(c.leafID, err))
+			failed = true
+		}
 		c.win++
 	}
 	return !failed
@@ -247,16 +250,24 @@ func (c *Cursor) pushBranch(id node.UnitID, b []byte) *cursorLevel {
 
 // ensureKids decodes a level's children on first need — only the
 // transition paths pay the sibling walk.
-func (c *Cursor) ensureKids(lv *cursorLevel) {
+func (c *Cursor) ensureKids(lv *cursorLevel) bool {
 	if lv.haveKids {
-		return
+		return true
 	}
 	lv.kids = lv.kids[:0]
 	lv.kids = append(lv.kids, c.t.branch.Ptr0(&c.t.cfg, lv.page))
-	c.t.branch.DecodeAll(&c.t.cfg, lv.page, &c.t.kb, func(s node.Sep) {
+	if err := c.t.branch.DecodeAll(&c.t.cfg, lv.page, &c.t.kb, func(s node.Sep) {
 		lv.kids = append(lv.kids, s.Ptr)
-	})
+	}); err != nil {
+		// A verdict fails the cursor and the level keeps no kids: a
+		// prefix of them would route the walk to a wrong leaf that
+		// then reported as valid.
+		lv.kids = lv.kids[:0]
+		c.fail(c.t.verdict(lv.id, err))
+		return false
+	}
 	lv.haveKids = true
+	return true
 }
 
 // descend walks from id to a leaf, choosing the child by pick at every
@@ -297,14 +308,20 @@ func (c *Cursor) pickFirst(lv *cursorLevel) (int, node.UnitID, bool) {
 }
 
 func (c *Cursor) pickLast(lv *cursorLevel) (int, node.UnitID, bool) {
-	c.ensureKids(lv)
+	if !c.ensureKids(lv) {
+		return 0, 0, false
+	}
 	return len(lv.kids) - 1, lv.kids[len(lv.kids)-1], true
 }
 
 // pickSeek routes by probe through the branch's own descent.
 func (c *Cursor) pickSeek(probe []byte) func(lv *cursorLevel) (int, node.UnitID, bool) {
 	return func(lv *cursorLevel) (int, node.UnitID, bool) {
-		i, child := c.t.branch.DescendIdx(&c.t.cfg, lv.page, probe, c.t.tc)
+		i, child, err := c.t.branch.DescendIdx(&c.t.cfg, lv.page, probe, c.t.tc)
+		if err != nil {
+			c.fail(c.t.verdict(lv.id, err))
+			return 0, 0, false
+		}
 		if err := c.t.checkTC(); err != nil {
 			c.fail(err)
 			return 0, 0, false
@@ -378,7 +395,11 @@ func (c *Cursor) SeekGE(probe []byte) bool {
 	if !ok {
 		return false
 	}
-	g := c.t.leaf.SeekGroup(&c.t.cfg, c.leafPage, probe, c.t.tc)
+	g, err := c.t.leaf.SeekGroup(&c.t.cfg, c.leafPage, probe, c.t.tc)
+	if err != nil {
+		c.fail(c.t.verdict(c.leafID, err))
+		return false
+	}
 	if err := c.t.checkTC(); err != nil {
 		c.fail(err)
 		return false
@@ -412,7 +433,11 @@ func (c *Cursor) SeekLT(probe []byte) bool {
 	if !ok {
 		return false
 	}
-	g := c.t.leaf.SeekGroup(&c.t.cfg, c.leafPage, probe, c.t.tc)
+	g, err := c.t.leaf.SeekGroup(&c.t.cfg, c.leafPage, probe, c.t.tc)
+	if err != nil {
+		c.fail(c.t.verdict(c.leafID, err))
+		return false
+	}
 	if err := c.t.checkTC(); err != nil {
 		c.fail(err)
 		return false
@@ -492,7 +517,10 @@ func (c *Cursor) settleBackward(i int) bool {
 func (c *Cursor) advanceLeaf() bool {
 	for len(c.stack) > 0 {
 		lv := &c.stack[len(c.stack)-1]
-		c.ensureKids(lv)
+		if !c.ensureKids(lv) {
+			c.valid = false
+			return false
+		}
 		lv.idx++
 		if lv.idx < len(lv.kids) {
 			return c.descend(lv.kids[lv.idx], c.pickFirst)
@@ -513,7 +541,10 @@ func (c *Cursor) nextLeaf() bool {
 func (c *Cursor) prevLeaf() bool {
 	for len(c.stack) > 0 {
 		lv := &c.stack[len(c.stack)-1]
-		c.ensureKids(lv)
+		if !c.ensureKids(lv) {
+			c.valid = false
+			return false
+		}
 		lv.idx--
 		if lv.idx >= 0 {
 			return c.descend(lv.kids[lv.idx], c.pickLast) &&
@@ -573,7 +604,11 @@ func (c *Cursor) NextLogical() bool {
 				g = 0
 				continue
 			}
-			idx, all := c.t.leaf.VersionRunEnd(&c.t.cfg, c.leafPage, g, c.logBuf, curLen)
+			idx, all, err := c.t.leaf.VersionRunEnd(&c.t.cfg, c.leafPage, g, c.logBuf, curLen)
+			if err != nil {
+				c.fail(c.t.verdict(c.leafID, err))
+				return false
+			}
 			if all {
 				g++
 				continue

@@ -28,41 +28,41 @@ type Leaf interface {
 	// Search returns the entry stored under key: an inline value, or a
 	// value-extent reference. Slices borrow the page; kb is the caller's
 	// key-reconstruction buffer.
-	Search(c *node.Config, page []byte, key []byte, kb *[]byte, tc node.TailCompare) (val []byte, ve *node.ExtentRef, ok bool)
+	Search(c *node.Config, page []byte, key []byte, kb *[]byte, tc node.TailCompare) (val []byte, ve *node.ExtentRef, ok bool, err error)
 	// Insert splices e into sorted position; false (page unchanged) when
 	// it does not fit. e.Key must be absent and full-length.
-	Insert(c *node.Config, page []byte, sc *node.Scratch, e node.Entry, tc node.TailCompare) bool
+	Insert(c *node.Config, page []byte, sc *node.Scratch, e node.Entry, tc node.TailCompare) (bool, error)
 	// Delete splices the entry under key out, returning the extent
 	// references the removal unreferences — the caller routes them to
 	// Retire; a dropped reference is a leaked extent. ok is false when
 	// the key is absent (freed is then nil).
-	Delete(c *node.Config, page []byte, sc *node.Scratch, key []byte, tc node.TailCompare) (freed []node.ExtentRef, ok bool)
+	Delete(c *node.Config, page []byte, sc *node.Scratch, key []byte, tc node.TailCompare) (freed []node.ExtentRef, ok bool, err error)
 	// DecodeAll walks every entry in order, passing the key and value
 	// views plus the extent references (nil for inline entries). Views
 	// borrow the page, the shared key buffer, and per-call ref storage:
 	// valid only until the next call. Overflow keys surface their
 	// resident bytes plus the reference.
-	DecodeAll(c *node.Config, page []byte, kb *[]byte, sink func(k, v []byte, ke *node.KeyExtentRef, ve *node.ExtentRef))
+	DecodeAll(c *node.Config, page []byte, kb *[]byte, sink func(k, v []byte, ke *node.KeyExtentRef, ve *node.ExtentRef)) error
 	// SeekGroup returns the last restart group whose restart key is <=
 	// key, -1 when key precedes every restart. DecodeGroup walks one
 	// group with DecodeAll's contract — together the cursor's
 	// positioning tier: a seek decodes one group, not the leaf.
-	SeekGroup(c *node.Config, page []byte, key []byte, tc node.TailCompare) int
-	DecodeGroup(c *node.Config, page []byte, j int, kb *[]byte, sink func(k, v []byte, ke *node.KeyExtentRef, ve *node.ExtentRef))
+	SeekGroup(c *node.Config, page []byte, key []byte, tc node.TailCompare) (int, error)
+	DecodeGroup(c *node.Config, page []byte, j int, kb *[]byte, sink func(k, v []byte, ke *node.KeyExtentRef, ve *node.ExtentRef)) error
 	// VersionRunEnd reports how far group j continues a version run of
 	// the logical key (prefix, curLen) from headers alone: idx is the
 	// first in-group index that is not such a version, all reports the
 	// whole group is. Conservative at overflow restarts (not-a-version);
 	// the caller decodes the landing group and re-checks.
-	VersionRunEnd(c *node.Config, page []byte, j int, prefix []byte, curLen int) (idx int, all bool)
+	VersionRunEnd(c *node.Config, page []byte, j int, prefix []byte, curLen int) (idx int, all bool, err error)
 	// RemapExtents rewrites every remapped extent head id in place on
 	// a writable page — geometry untouched; the maintenance tier's
 	// relocation primitive.
-	RemapExtents(c *node.Config, page []byte, remap func(node.UnitID) (node.UnitID, bool)) int
+	RemapExtents(c *node.Config, page []byte, remap func(node.UnitID) (node.UnitID, bool)) (int, error)
 	// ExtentRefs enumerates every extent reference read-only over the
 	// same walk RemapExtents rewrites through — the maintenance
 	// reference scan (no key reconstruction, no allocation).
-	ExtentRefs(c *node.Config, page []byte, keyExt func(node.KeyExtentRef), valExt func(node.ExtentRef))
+	ExtentRefs(c *node.Config, page []byte, keyExt func(node.KeyExtentRef), valExt func(node.ExtentRef)) error
 }
 
 // Branch is the branch half of the node algebra. Every operation works
@@ -77,12 +77,12 @@ type Branch interface {
 	// Descend returns the child covering key: the pointer of the last
 	// separator <= key, or ptr0 when key precedes them all. tc resolves
 	// ties through overflow separators' resident bytes.
-	Descend(c *node.Config, page []byte, key []byte, tc node.TailCompare) node.UnitID
+	Descend(c *node.Config, page []byte, key []byte, tc node.TailCompare) (node.UnitID, error)
 	// DescendIdx is Descend returning also the separator index whose
 	// pointer was taken; -1 names the below-first-separator child. The
 	// index re-points the followed child after a copy-on-write shadow,
 	// via SetChild.
-	DescendIdx(c *node.Config, page []byte, key []byte, tc node.TailCompare) (idx int, child node.UnitID)
+	DescendIdx(c *node.Config, page []byte, key []byte, tc node.TailCompare) (idx int, child node.UnitID, err error)
 	// Ptr0 is the below-first-separator child pointer.
 	Ptr0(c *node.Config, page []byte) node.UnitID
 	// SepCount is the separator count (children = SepCount + 1).
@@ -91,7 +91,7 @@ type Branch interface {
 	// DecodeAll's per-index contract (borrowed views, kb assembly for
 	// prefix-shared layouts, resident bytes plus reference for
 	// overflow separators), random access.
-	SepAt(c *node.Config, page []byte, i int, kb *[]byte) node.Sep
+	SepAt(c *node.Config, page []byte, i int, kb *[]byte) (node.Sep, error)
 	// SetChild overwrites the pointer of separator idx in place; idx -1
 	// names the below-first-separator pointer. Pointer bytes are
 	// position-independent in every layout, so this never moves content.
@@ -103,22 +103,22 @@ type Branch interface {
 	// page or kb, valid only until the next call; overflow separators
 	// surface their resident bytes (absolute key bytes up to T) plus the
 	// reference.
-	DecodeAll(c *node.Config, page []byte, kb *[]byte, sink func(s node.Sep))
+	DecodeAll(c *node.Config, page []byte, kb *[]byte, sink func(s node.Sep)) error
 	// InsertSep splices s in; false (page unchanged) when it does not
 	// fit or the layout refuses the splice (established prefix, marked
 	// cells) — the tree rebuilds the page, its ordinary fallback. s.Key
 	// must be absent.
-	InsertSep(c *node.Config, page []byte, s node.Sep, tc node.TailCompare) bool
+	InsertSep(c *node.Config, page []byte, s node.Sep, tc node.TailCompare) (bool, error)
 	// RemapSepExtents rewrites every remapped separator key-extent
 	// head id in place on a writable page.
-	RemapSepExtents(c *node.Config, page []byte, remap func(node.UnitID) (node.UnitID, bool)) int
+	RemapSepExtents(c *node.Config, page []byte, remap func(node.UnitID) (node.UnitID, bool)) (int, error)
 	// SepExtentRefs enumerates separator key-extent references
 	// read-only over RemapSepExtents' walk.
-	SepExtentRefs(c *node.Config, page []byte, keyExt func(node.KeyExtentRef))
+	SepExtentRefs(c *node.Config, page []byte, keyExt func(node.KeyExtentRef)) error
 	// Children walks the child pointers header-only — Ptr0 first,
 	// then each separator's pointer in order — with no key
 	// reconstruction and no allocation; the structural walks' descent.
-	Children(c *node.Config, page []byte, f func(node.UnitID))
+	Children(c *node.Config, page []byte, f func(node.UnitID)) error
 }
 
 // BufferedBranch is the optional message-buffer capability a Branch
@@ -133,38 +133,38 @@ type BufferedBranch interface {
 	Branch
 	// AppendMessage buffers m; false means it does not fit (the tree
 	// drains, then retries).
-	AppendMessage(c *node.Config, page []byte, m node.Msg) bool
+	AppendMessage(c *node.Config, page []byte, m node.Msg) (bool, error)
 	// BufferCount is the buffered message count.
-	BufferCount(c *node.Config, page []byte) int
+	BufferCount(c *node.Config, page []byte) (int, error)
 	// BufferAt returns message i in key order, arrival-stable within a
 	// key — read-only.
-	BufferAt(c *node.Config, page []byte, i int) node.Msg
+	BufferAt(c *node.Config, page []byte, i int) (node.Msg, error)
 	// MergedRun returns the in-page run merged with the resolved
 	// sidecar chain's runs (chain newest-first) in key order, older
 	// runs' entries first on equal keys, as views into the pages —
 	// read-only on the pages; the collection overwrites the scratch.
 	// The result lands in dst, grown when short — never one of the
 	// scratch's own buffers.
-	MergedRun(c *node.Config, page []byte, chain []node.ChainPage, sc *node.Scratch, dst []node.Msg) []node.Msg
+	MergedRun(c *node.Config, page []byte, chain []node.ChainPage, sc *node.Scratch, dst []node.Msg) ([]node.Msg, error)
 	// BufferRead returns the newest in-page message for key.
-	BufferRead(c *node.Config, page []byte, key []byte) (node.Msg, bool)
+	BufferRead(c *node.Config, page []byte, key []byte) (node.Msg, bool, error)
 	// Sidecar reports a linked sidecar overflow page, holding a run
 	// strictly older than the in-page one.
-	Sidecar(c *node.Config, page []byte) (node.UnitID, bool)
+	Sidecar(c *node.Config, page []byte) (node.UnitID, bool, error)
 	// ResetBuffer empties the buffer bookkeeping and unlinks any
 	// sidecar, returning its id for the caller to retire.
-	ResetBuffer(c *node.Config, page []byte) (node.UnitID, bool)
+	ResetBuffer(c *node.Config, page []byte) (node.UnitID, bool, error)
 	// SetSidecar links an empty typed sidecar page to a page with an
 	// empty buffer; false leaves both unchanged.
-	SetSidecar(c *node.Config, page []byte, side []byte, id node.UnitID) bool
+	SetSidecar(c *node.Config, page []byte, side []byte, id node.UnitID) (bool, error)
 	// RelinkSidecar updates the linked sidecar's id in place — the
 	// COW shadow of a sidecar changes its id, not its contents.
-	RelinkSidecar(c *node.Config, page []byte, id node.UnitID) bool
+	RelinkSidecar(c *node.Config, page []byte, id node.UnitID) (bool, error)
 	// SpillMessage merges the full in-page run into the sidecar run
 	// (older side first on equal keys) and lands m in the emptied
 	// window; false — nothing mutated — when the sidecar cannot absorb
 	// the spill: the tree must drain.
-	SpillMessage(c *node.Config, page []byte, side []byte, sc *node.Scratch, m node.Msg) bool
+	SpillMessage(c *node.Config, page []byte, side []byte, sc *node.Scratch, m node.Msg) (bool, error)
 }
 
 // PageReader is the tree's read seam: unit-run bytes by id. A nil

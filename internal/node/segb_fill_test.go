@@ -108,7 +108,7 @@ func TestSegregatedBuildFillIsLargest(t *testing.T) {
 		}
 		i := 0
 		var kb []byte
-		l.DecodeAll(cfg, page, &kb, func(s Sep) {
+		decodeSeps(l, cfg, page, &kb, func(s Sep) {
 			want := ps[i]
 			wantKey := want.Key
 			if want.KeyExt != nil {

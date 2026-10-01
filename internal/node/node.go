@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math/bits"
+	"unsafe"
 
 	"github.com/zeebo/xxh3"
 )
@@ -341,15 +342,15 @@ type leaf interface {
 	// Search returns the entry stored under key: an inline value, or a
 	// value-extent reference. Slices borrow the page; kb is the caller's
 	// key-reconstruction buffer.
-	Search(c *Config, page []byte, key []byte, kb *[]byte, tc TailCompare) (val []byte, ve *ExtentRef, ok bool)
+	Search(c *Config, page []byte, key []byte, kb *[]byte, tc TailCompare) (val []byte, ve *ExtentRef, ok bool, err error)
 	// Insert splices e into sorted position; false (page unchanged) when
 	// it does not fit. e.Key must be absent and full-length.
-	Insert(c *Config, page []byte, sc *Scratch, e Entry, tc TailCompare) bool
+	Insert(c *Config, page []byte, sc *Scratch, e Entry, tc TailCompare) (bool, error)
 	// Delete splices the entry under key out, returning the extent
 	// references the removal unreferences — the caller routes them to
 	// Retire; a dropped reference is a leaked extent. ok is false when
 	// the key is absent (freed is then nil).
-	Delete(c *Config, page []byte, sc *Scratch, key []byte, tc TailCompare) (freed []ExtentRef, ok bool)
+	Delete(c *Config, page []byte, sc *Scratch, key []byte, tc TailCompare) (freed []ExtentRef, ok bool, err error)
 	// DecodeAll walks every entry in order, passing the key and value
 	// views plus the extent references (nil for inline entries). Views
 	// borrow the page, the shared key buffer, and per-call ref storage:
@@ -358,10 +359,10 @@ type leaf interface {
 	// the sink runs per entry on the rebuild and scan workhorse, and
 	// struct traffic through an escaping parameter measured as a parity
 	// regression against the spike.
-	DecodeAll(c *Config, page []byte, kb *[]byte, sink func(k, v []byte, ke *KeyExtentRef, ve *ExtentRef))
-	SeekGroup(c *Config, page []byte, key []byte, tc TailCompare) int
-	DecodeGroup(c *Config, page []byte, j int, kb *[]byte, sink func(k, v []byte, ke *KeyExtentRef, ve *ExtentRef))
-	VersionRunEnd(c *Config, page []byte, j int, prefix []byte, curLen int) (idx int, all bool)
+	DecodeAll(c *Config, page []byte, kb *[]byte, sink func(k, v []byte, ke *KeyExtentRef, ve *ExtentRef)) error
+	SeekGroup(c *Config, page []byte, key []byte, tc TailCompare) (int, error)
+	DecodeGroup(c *Config, page []byte, j int, kb *[]byte, sink func(k, v []byte, ke *KeyExtentRef, ve *ExtentRef)) error
+	VersionRunEnd(c *Config, page []byte, j int, prefix []byte, curLen int) (idx int, all bool, err error)
 }
 
 // cmpOvf orders a stored overflow key (resident bytes + extent ref)
@@ -473,10 +474,10 @@ func GroupCap(c *Config) int { return groupCap(c) }
 // that uses sc; e.Key must be full-length and absent from the page. This
 // is the decode half of every rebuild and split: the caller re-encodes
 // the result through Build.
-func MergedEntries(c *Config, l leaf, page []byte, sc *Scratch, e *Entry, tc TailCompare) []Entry {
+func MergedEntries(c *Config, l leaf, page []byte, sc *Scratch, e *Entry, tc TailCompare) ([]Entry, error) {
 	sc.blob = sc.blob[:0]
 	sc.spans = sc.spans[:0]
-	l.DecodeAll(c, page, &sc.prev, func(k, v []byte, ke *KeyExtentRef, ve *ExtentRef) {
+	err := l.DecodeAll(c, page, &sc.prev, func(k, v []byte, ke *KeyExtentRef, ve *ExtentRef) {
 		ko := len(sc.blob)
 		sc.blob = append(sc.blob, k...)
 		vo := len(sc.blob)
@@ -490,6 +491,9 @@ func MergedEntries(c *Config, l leaf, page []byte, sc *Scratch, e *Entry, tc Tai
 		}
 		sc.spans = append(sc.spans, sp)
 	})
+	if err != nil {
+		return nil, err
+	}
 	sc.ents = sc.ents[:0]
 	inserted := e == nil
 	for i := range sc.spans {
@@ -519,16 +523,16 @@ func MergedEntries(c *Config, l leaf, page []byte, sc *Scratch, e *Entry, tc Tai
 	if !inserted {
 		sc.ents = append(sc.ents, *e)
 	}
-	return sc.ents
+	return sc.ents, nil
 }
 
 // MergedSeps is MergedEntries for branch pages: page's separators with s
 // (when non-nil) merged into sorted position, Scratch-backed. The
 // below-first-separator pointer is the layout's Ptr0, unaffected here.
-func MergedSeps(c *Config, b branch, page []byte, sc *Scratch, s *Sep, tc TailCompare) []Sep {
+func MergedSeps(c *Config, b branch, page []byte, sc *Scratch, s *Sep, tc TailCompare) ([]Sep, error) {
 	sc.blob = sc.blob[:0]
 	sc.spans = sc.spans[:0]
-	b.DecodeAll(c, page, &sc.prev, func(d Sep) {
+	err := b.DecodeAll(c, page, &sc.prev, func(d Sep) {
 		ko := len(sc.blob)
 		sc.blob = append(sc.blob, d.Key...)
 		sp := span{ko: ko, kl: len(d.Key), ptr: d.Ptr}
@@ -537,6 +541,9 @@ func MergedSeps(c *Config, b branch, page []byte, sc *Scratch, s *Sep, tc TailCo
 		}
 		sc.spans = append(sc.spans, sp)
 	})
+	if err != nil {
+		return nil, err
+	}
 	sc.seps = sc.seps[:0]
 	inserted := s == nil
 	for i := range sc.spans {
@@ -563,7 +570,7 @@ func MergedSeps(c *Config, b branch, page []byte, sc *Scratch, s *Sep, tc TailCo
 	if !inserted {
 		sc.seps = append(sc.seps, *s)
 	}
-	return sc.seps
+	return sc.seps, nil
 }
 
 // StagingPage returns sc's page-sized staging buffer — rebuilds encode
@@ -582,14 +589,17 @@ func StagingPage(c *Config, sc *Scratch) []byte {
 // and every overflow-adjacent insert: Build re-groups at the target,
 // keeps overflow singletons, and recomputes suffix bounds exactly.
 // Returns false when the page's entries plus e no longer fit.
-func rebuildWithInsert(c *Config, l leaf, page []byte, sc *Scratch, e Entry, tc TailCompare) bool {
-	ents := MergedEntries(c, l, page, sc, &e, tc)
+func rebuildWithInsert(c *Config, l leaf, page []byte, sc *Scratch, e Entry, tc TailCompare) (bool, error) {
+	ents, err := MergedEntries(c, l, page, sc, &e, tc)
+	if err != nil {
+		return false, err
+	}
 	stage := StagingPage(c, sc)
 	if l.Build(c, stage, ents) != len(ents) {
-		return false
+		return false, nil
 	}
 	copy(page[:c.PageSize], stage)
-	return true
+	return true, nil
 }
 
 // MaxSpillDepth is THE sidecar chain bound (the registry record's
@@ -645,6 +655,42 @@ func restartOff(c *Config, p []byte, j int) int {
 	return int(le.Uint16(p[c.contentEnd()-restartSize*(j+1):]))
 }
 
+// Structure verdicts. A reader of a page the mapping serves checks
+// every page-derived offset, length and count against the page it
+// holds before indexing by it, and answers ErrStructure for bytes it
+// cannot parse as its layout — never a panic, never a read outside
+// the page. A committed page's bytes can change under a reader at
+// any instant (the medium rots and the page cache refaults it), so a
+// check is sound only when the value it checked is the value it
+// indexes by: a local, never a second read of the page. Writers run
+// only over the batch's private copies, which do not change under
+// them. The verdict names the layout; the tree names the page.
+func structErr(layout byte, what string) error {
+	return fmt.Errorf("%w: type %#x page: %s", ErrStructure, layout, what)
+}
+
+// within reports whether [off, off+n) lies inside [lo, hi).
+func within(off, n, lo, hi int) bool { return off >= lo && n >= 0 && off+n <= hi }
+
+// The bounds add u16 and u32 fields widened to int and rely on the
+// sums never wrapping: a 64-bit int. A 32-bit build fails here rather
+// than wrapping a 4 GiB length into a negative bound.
+var _ [unsafe.Sizeof(int(0)) - 8]struct{}
+
+// leafTable bounds a leaf page's restart table before anything is
+// read through it: the record count and the content limit — the
+// table's base, below which every entry and value must lie. ok=false
+// on a short page or a table reaching into the header — the layout's
+// table verdict, named by the caller so this stays inlinable; a table
+// slot j < nR is then in-page by construction.
+func leafTable(c *Config, page []byte) (nR, lim int, ok bool) {
+	if len(page) < c.PageSize {
+		return 0, 0, false
+	}
+	nR = pageRestarts(page)
+	lim = c.contentEnd() - restartSize*nR
+	return nR, lim, lim >= c.contentStart()
+}
 func restartCnt(c *Config, p []byte, j int) int {
 	return int(p[c.contentEnd()-restartSize*(j+1)+2])
 }
@@ -755,9 +801,12 @@ func binarySearch(n int, cmp func(i int) int) (idx int, exact bool) {
 	return lo, false
 }
 
-// phase1 binary-searches the restart table for the last group whose
-// restart key is <= the probe. cmp must return the sign of group j's
-// restart key against the probe (overflow ties included). Not a
+// phase1 binary-searches an nR-record restart table for the last
+// group whose restart key is <= the probe. cmp must return the sign
+// of group j's restart key against the probe (overflow ties
+// included); a restart that cannot be read is the comparator's to
+// record (it answers 0 and sets its caller's flag), which keeps
+// phase1 inlinable. Not a
 // binarySearch adaptation: parked conservative ties make cmp
 // non-strict, and phase1's consumers rely on its overshoot bound —
 // the landing never undershoots the true position, because a parked
@@ -766,8 +815,8 @@ func binarySearch(n int, cmp func(i int) int) (idx int, exact bool) {
 // backward walk is reasoned from exactly that bound). Over a
 // contiguous zero run the bound concretizes to the run's last
 // member; scattered zeros may land earlier, still never below.
-func phase1(p []byte, cmp func(j int) int) int {
-	lo, hi, j := 0, pageRestarts(p)-1, -1
+func phase1(nR int, cmp func(j int) int) int {
+	lo, hi, j := 0, nR-1, -1
 	for lo <= hi {
 		m := int(uint(lo+hi) >> 1)
 		if cmp(m) <= 0 {

@@ -59,7 +59,10 @@ func (t *Tree) getBuffered(key []byte) (val []byte, ok bool, err error) {
 			return nil, false, err
 		}
 		if isLeaf {
-			v, ve, ok := t.leaf.Search(&t.cfg, b, key, &t.kb, t.tc)
+			v, ve, ok, err := t.leaf.Search(&t.cfg, b, key, &t.kb, t.tc)
+			if err != nil {
+				return nil, false, t.verdict(id, err)
+			}
 			if err := t.checkTC(); err != nil {
 				return nil, false, err
 			}
@@ -75,12 +78,19 @@ func (t *Tree) getBuffered(key []byte) (val []byte, ok bool, err error) {
 			}
 			return v, true, nil
 		}
-		if m, found := t.bb.BufferRead(&t.cfg, b, key); found {
+		m, found, err := t.bb.BufferRead(&t.cfg, b, key)
+		if err != nil {
+			return nil, false, t.verdict(id, err)
+		}
+		if found {
 			return resolveMsg(m)
 		}
 		// The chain is newest-first from the head: the first hit is
 		// the newest buffered version below the in-page run.
-		sid, has := t.bb.Sidecar(&t.cfg, b)
+		sid, has, err := t.bb.Sidecar(&t.cfg, b)
+		if err != nil {
+			return nil, false, t.verdict(id, err)
+		}
 		for walked := 0; has; walked++ {
 			if walked > maxSidecarWalk {
 				return nil, false, fmt.Errorf("%w: sidecar chain exceeds %d pages", ErrCorrupt, maxSidecarWalk)
@@ -89,16 +99,24 @@ func (t *Tree) getBuffered(key []byte) (val []byte, ok bool, err error) {
 			if err != nil {
 				return nil, false, err
 			}
-			if m, found := node.SidecarRead(&t.cfg, sb, key); found {
+			m, found, err := node.SidecarRead(&t.cfg, sb, key)
+			if err != nil {
+				return nil, false, t.verdict(sid, err)
+			}
+			if found {
 				return resolveMsg(m)
 			}
 			sid = node.SidecarNext(sb)
 			has = sid != 0
 		}
-		id = t.branch.Descend(&t.cfg, b, key, t.tc)
+		next, err := t.branch.Descend(&t.cfg, b, key, t.tc)
+		if err != nil {
+			return nil, false, t.verdict(id, err)
+		}
 		if err := t.checkTC(); err != nil {
 			return nil, false, err
 		}
+		id = next
 	}
 }
 
@@ -186,7 +204,9 @@ const maxReinjects = 64
 // enqueue places m in the buffer of the branch at (id, buf), draining
 // it first when full; path holds the branch's ancestors (top-down).
 func (t *Tree) enqueue(path []level, id node.UnitID, buf []byte, m node.Msg) error {
-	if t.bb.AppendMessage(&t.cfg, buf, m) {
+	if ok, err := t.bb.AppendMessage(&t.cfg, buf, m); err != nil {
+		return t.verdict(id, err)
+	} else if ok {
 		// No ancestor widening: the node-tier append widened THIS
 		// page's suffix bounds, and every ancestor already widened when
 		// the message passed through it (all messages enter at the root
@@ -210,7 +230,9 @@ func (t *Tree) enqueue(path []level, id node.UnitID, buf []byte, m node.Msg) err
 		// kept run usually re-fits the freed window; when in-place
 		// separator splices shrank it, drainFullest delivers the kept
 		// run down instead (see its fallback).
-		if _, has := t.bb.Sidecar(&t.cfg, buf); !has {
+		if _, has, err := t.bb.Sidecar(&t.cfg, buf); err != nil {
+			return t.verdict(id, err)
+		} else if !has {
 			deep, err := t.drainFullest(path, id, buf)
 			if err != nil {
 				return err
@@ -219,7 +241,9 @@ func (t *Tree) enqueue(path []level, id node.UnitID, buf []byte, m node.Msg) err
 				t.reinjects++
 				return t.reinject(m)
 			}
-			if t.bb.AppendMessage(&t.cfg, buf, m) {
+			if ok, err := t.bb.AppendMessage(&t.cfg, buf, m); err != nil {
+				return t.verdict(id, err)
+			} else if ok {
 				return nil
 			}
 			// The fullest band alone freed too little; fall through
@@ -236,7 +260,9 @@ func (t *Tree) enqueue(path []level, id node.UnitID, buf []byte, m node.Msg) err
 		t.reinjects++
 		return t.reinject(m)
 	}
-	if t.bb.AppendMessage(&t.cfg, buf, m) {
+	if ok, err := t.bb.AppendMessage(&t.cfg, buf, m); err != nil {
+		return t.verdict(id, err)
+	} else if ok {
 		return nil
 	}
 	// The message alone does not fit an empty buffer: apply it directly
@@ -252,12 +278,18 @@ func (t *Tree) enqueue(path []level, id node.UnitID, buf []byte, m node.Msg) err
 // buffer's CONTENT preserved (possibly redistributed across the two
 // runs) means the sidecar is full too: the caller must drain.
 func (t *Tree) spill(id node.UnitID, buf []byte, m node.Msg) (ok bool, err error) {
-	if sid, has := t.bb.Sidecar(&t.cfg, buf); has {
-		side, hid, err := t.writableSidecar(buf, sid)
+	sid, has, err := t.bb.Sidecar(&t.cfg, buf)
+	if err != nil {
+		return false, t.verdict(id, err)
+	}
+	if has {
+		side, hid, err := t.writableSidecar(id, buf, sid)
 		if err != nil {
 			return false, err
 		}
-		if t.bb.SpillMessage(&t.cfg, buf, side, &t.sc, m) {
+		if ok, err := t.bb.SpillMessage(&t.cfg, buf, side, &t.sc, m); err != nil {
+			return false, t.verdict(id, err)
+		} else if ok {
 			return true, nil
 		}
 		// The head cannot absorb the spill. Below the declared bound
@@ -278,67 +310,108 @@ func (t *Tree) spill(id node.UnitID, buf []byte, m node.Msg) (ok bool, err error
 		if !node.SetSidecarNext(nside, hid) {
 			return false, fmt.Errorf("%w: fresh sidecar refused its chain link", ErrCorrupt)
 		}
-		if !t.bb.RelinkSidecar(&t.cfg, buf, nsid) {
+		if ok, err := t.bb.RelinkSidecar(&t.cfg, buf, nsid); err != nil {
+			return false, t.verdict(id, err)
+		} else if !ok {
 			return false, fmt.Errorf("%w: relink of chain head on an unlinked page", ErrCorrupt)
 		}
-		return t.bb.SpillMessage(&t.cfg, buf, nside, &t.sc, m), nil
+		ok, err := t.bb.SpillMessage(&t.cfg, buf, nside, &t.sc, m)
+		if err != nil {
+			return false, t.verdict(id, err)
+		}
+		return ok, nil
 	}
 	// Arm: the buffer must be empty for the id field to take its slot,
 	// so collect, reset, bind, replay.
-	msgs := copyRun(t.inPageRun(buf))
+	run, err := t.inPageRun(id, buf)
+	if err != nil {
+		return false, err
+	}
+	msgs, err := copyRun(run)
+	if err != nil {
+		return false, err
+	}
 	sid, side, err := t.newSidecar()
 	if err != nil {
 		return false, err
 	}
-	t.bb.ResetBuffer(&t.cfg, buf)
-	if !t.bb.SetSidecar(&t.cfg, buf, side, sid) {
+	if _, _, err := t.bb.ResetBuffer(&t.cfg, buf); err != nil {
+		return false, t.verdict(id, err)
+	}
+	if ok, err := t.bb.SetSidecar(&t.cfg, buf, side, sid); err != nil {
+		return false, t.verdict(id, err)
+	} else if !ok {
 		// The gap cannot hold the id field (REQ-format-buffer-window
 		// bounds bookkeeping to the gap): put the run back and report
 		// unspillable. The replay cannot fail — the window is exactly
 		// the one the run occupied.
 		t.retireNode(sid)
-		for _, r := range msgs {
-			if !t.bb.AppendMessage(&t.cfg, buf, r) {
-				return false, fmt.Errorf("%w: buffered run replay overflowed its own window", ErrCorrupt)
-			}
+		if err := t.replay(id, buf, msgs); err != nil {
+			return false, err
 		}
 		return false, nil
 	}
 	for _, r := range msgs {
-		if t.bb.AppendMessage(&t.cfg, buf, r) {
+		if ok, err := t.bb.AppendMessage(&t.cfg, buf, r); err != nil {
+			return false, t.verdict(id, err)
+		} else if ok {
 			continue
 		}
-		if t.bb.SpillMessage(&t.cfg, buf, side, &t.sc, r) {
+		if ok, err := t.bb.SpillMessage(&t.cfg, buf, side, &t.sc, r); err != nil {
+			return false, t.verdict(id, err)
+		} else if ok {
 			continue
 		}
 		// The sidecar cannot hold this run's shape (an oversized
 		// message, or the merged spill overflowing the sidecar
 		// window): revert to the plain full buffer — the replay into
 		// the original window cannot fail — and let the caller drain.
-		if sid2, had := t.bb.ResetBuffer(&t.cfg, buf); had {
+		sid2, had, err := t.bb.ResetBuffer(&t.cfg, buf)
+		if err != nil {
+			return false, t.verdict(id, err)
+		}
+		if had {
 			if err := t.retireChain(sid2); err != nil {
 				return false, err
 			}
 		}
-		for _, r2 := range msgs {
-			if !t.bb.AppendMessage(&t.cfg, buf, r2) {
-				return false, fmt.Errorf("%w: buffered run replay overflowed its own window", ErrCorrupt)
-			}
+		if err := t.replay(id, buf, msgs); err != nil {
+			return false, err
 		}
 		return false, nil
 	}
-	if t.bb.AppendMessage(&t.cfg, buf, m) {
+	if ok, err := t.bb.AppendMessage(&t.cfg, buf, m); err != nil {
+		return false, t.verdict(id, err)
+	} else if ok {
 		return true, nil
 	}
 	// m itself cannot be placed (the sidecar is full, or m alone
 	// exceeds the window): the buffer's content is preserved across
 	// the two runs; the caller drains the merged view.
-	return t.bb.SpillMessage(&t.cfg, buf, side, &t.sc, m), nil
+	ok, err = t.bb.SpillMessage(&t.cfg, buf, side, &t.sc, m)
+	if err != nil {
+		return false, t.verdict(id, err)
+	}
+	return ok, nil
+}
+
+// replay puts a collected run back into the window it came from —
+// the revert of an arming that could not complete. The window is
+// exactly the one the run occupied, so a refused append is a fault.
+func (t *Tree) replay(id node.UnitID, buf []byte, msgs []node.Msg) error {
+	for _, r := range msgs {
+		if ok, err := t.bb.AppendMessage(&t.cfg, buf, r); err != nil {
+			return t.verdict(id, err)
+		} else if !ok {
+			return fmt.Errorf("%w: buffered run replay overflowed its own window", ErrCorrupt)
+		}
+	}
+	return nil
 }
 
 // writableSidecar shadows the linked sidecar page for this batch and
 // relinks the branch to the shadow.
-func (t *Tree) writableSidecar(buf []byte, sid node.UnitID) ([]byte, node.UnitID, error) {
+func (t *Tree) writableSidecar(id node.UnitID, buf []byte, sid node.UnitID) ([]byte, node.UnitID, error) {
 	if b := t.w.Writable(sid, t.runUnits); b != nil {
 		return b, sid, nil
 	}
@@ -351,7 +424,9 @@ func (t *Tree) writableSidecar(buf []byte, sid node.UnitID) ([]byte, node.UnitID
 	}
 	t.countUnits(t.runUnits, kindSidecar)
 	t.retireNode(sid)
-	if !t.bb.RelinkSidecar(&t.cfg, buf, nid) {
+	if ok, err := t.bb.RelinkSidecar(&t.cfg, buf, nid); err != nil {
+		return nil, 0, t.verdict(id, err)
+	} else if !ok {
 		return nil, 0, fmt.Errorf("%w: relink of sidecar %d on an unlinked page", ErrCorrupt, sid)
 	}
 	return nb, nid, nil
@@ -436,16 +511,28 @@ func (t *Tree) reinject(m node.Msg) error {
 // root growth, branch collapse) that invalidates routing through held
 // pages — the caller re-enters undelivered residue at the root.
 func (t *Tree) drain(path []level, id node.UnitID, buf []byte) (deep bool, err error) {
-	msgs, err := t.collectAllMsgs(buf)
+	msgs, err := t.collectAllMsgs(id, buf)
 	if err != nil {
 		return false, err
 	}
-	if sid, had := t.bb.ResetBuffer(&t.cfg, buf); had {
-		if err := t.retireChain(sid); err != nil {
-			return false, err
-		}
+	if err := t.resetBuffer(id, buf); err != nil {
+		return false, err
 	}
 	return t.deliver(path, id, buf, msgs, nil)
+}
+
+// resetBuffer empties the branch's buffer bookkeeping and retires the
+// sidecar chain it had — the one reset every drain and every revert
+// shares.
+func (t *Tree) resetBuffer(id node.UnitID, buf []byte) error {
+	sid, had, err := t.bb.ResetBuffer(&t.cfg, buf)
+	if err != nil {
+		return t.verdict(id, err)
+	}
+	if had {
+		return t.retireChain(sid)
+	}
+	return nil
 }
 
 // drainFullest empties only the fullest child band (callers invoke it
@@ -460,7 +547,7 @@ func (t *Tree) drain(path []level, id node.UnitID, buf []byte) (deep bool, err e
 // with the undelivered tail (their keys are disjoint from the
 // delivered band's, so per-key order is untouched).
 func (t *Tree) drainFullest(path []level, id node.UnitID, buf []byte) (deep bool, err error) {
-	msgs, err := t.collectAllMsgs(buf)
+	msgs, err := t.collectAllMsgs(id, buf)
 	if err != nil {
 		return false, err
 	}
@@ -471,7 +558,10 @@ func (t *Tree) drainFullest(path []level, id node.UnitID, buf []byte) (deep bool
 		var bandLo, bandBytes, curLo, curBytes, curIdx int
 		curIdx = -1
 		for i, m := range msgs {
-			idx, _ := t.branch.DescendIdx(&t.cfg, buf, m.Key, t.tc)
+			idx, _, err := t.branch.DescendIdx(&t.cfg, buf, m.Key, t.tc)
+			if err != nil {
+				return false, t.verdict(id, err)
+			}
 			if err := t.checkTC(); err != nil {
 				return false, err
 			}
@@ -486,12 +576,18 @@ func (t *Tree) drainFullest(path []level, id node.UnitID, buf []byte) (deep bool
 		}
 		lo = bandLo
 		// hi extends through the band's tail (same routing).
-		bidx, _ := t.branch.DescendIdx(&t.cfg, buf, msgs[lo].Key, t.tc)
+		bidx, _, err := t.branch.DescendIdx(&t.cfg, buf, msgs[lo].Key, t.tc)
+		if err != nil {
+			return false, t.verdict(id, err)
+		}
 		if err := t.checkTC(); err != nil {
 			return false, err
 		}
 		for hi < len(msgs) {
-			idx, _ := t.branch.DescendIdx(&t.cfg, buf, msgs[hi].Key, t.tc)
+			idx, _, err := t.branch.DescendIdx(&t.cfg, buf, msgs[hi].Key, t.tc)
+			if err != nil {
+				return false, t.verdict(id, err)
+			}
 			if err := t.checkTC(); err != nil {
 				return false, err
 			}
@@ -501,10 +597,8 @@ func (t *Tree) drainFullest(path []level, id node.UnitID, buf []byte) (deep bool
 			hi++
 		}
 	}
-	if sid, had := t.bb.ResetBuffer(&t.cfg, buf); had {
-		if err := t.retireChain(sid); err != nil {
-			return false, err
-		}
+	if err := t.resetBuffer(id, buf); err != nil {
+		return false, err
 	}
 	keep := make([]node.Msg, 0, len(msgs)-(hi-lo))
 	keep = append(keep, msgs[:lo]...)
@@ -514,7 +608,9 @@ func (t *Tree) drainFullest(path []level, id node.UnitID, buf []byte) (deep bool
 		return deep, err
 	}
 	for _, k := range keep {
-		if t.bb.AppendMessage(&t.cfg, buf, k) {
+		if ok, err := t.bb.AppendMessage(&t.cfg, buf, k); err != nil {
+			return false, t.verdict(id, err)
+		} else if ok {
 			continue
 		}
 		// Band delivery can splice a separator into THIS page in place
@@ -531,13 +627,11 @@ func (t *Tree) drainFullest(path []level, id node.UnitID, buf []byte) (deep bool
 		// Still sidecar-free: non-deep band delivery cannot have
 		// enqueued into this page (arming happens only via enqueue,
 		// and re-entry into this page implies a deep return earlier).
-		if sid, had := t.bb.ResetBuffer(&t.cfg, buf); had {
-			// Sidecar-free by the argument above; uniform chain
-			// disposal as belt (a silent discard would leak if the
-			// argument ever weakens).
-			if err := t.retireChain(sid); err != nil {
-				return false, err
-			}
+		// Sidecar-free by the argument above; uniform chain
+		// disposal as belt (a silent discard would leak if the
+		// argument ever weakens).
+		if err := t.resetBuffer(id, buf); err != nil {
+			return false, err
 		}
 		d2, err := t.deliver(path, id, buf, keep, nil)
 		return deep || d2, err
@@ -554,7 +648,10 @@ func (t *Tree) deliver(path []level, id node.UnitID, buf []byte, msgs, keepers [
 	for i := 0; i < len(msgs); i++ {
 		snap := t.structGen
 		m := msgs[i]
-		idx, child := t.branch.DescendIdx(&t.cfg, buf, m.Key, t.tc)
+		idx, child, err := t.branch.DescendIdx(&t.cfg, buf, m.Key, t.tc)
+		if err != nil {
+			return deep, t.verdict(id, err)
+		}
 		if err := t.checkTC(); err != nil {
 			return deep, err
 		}
@@ -607,8 +704,11 @@ func (t *Tree) deliver(path []level, id node.UnitID, buf []byte, msgs, keepers [
 // when every run is. nil with no error when the page carries no
 // sidecar (callers use the in-page run directly). Borrowed: the Msg
 // slices point into the pages.
-func (t *Tree) mergedRunView(buf []byte) ([]node.Msg, error) {
-	sid, has := t.bb.Sidecar(&t.cfg, buf)
+func (t *Tree) mergedRunView(id node.UnitID, buf []byte) ([]node.Msg, error) {
+	sid, has, err := t.bb.Sidecar(&t.cfg, buf)
+	if err != nil {
+		return nil, t.verdict(id, err)
+	}
 	if !has {
 		return nil, nil
 	}
@@ -616,7 +716,11 @@ func (t *Tree) mergedRunView(buf []byte) ([]node.Msg, error) {
 	if err != nil {
 		return nil, err
 	}
-	return t.bb.MergedRun(&t.cfg, buf, pages, &t.sc, nil), nil
+	msgs, err := t.bb.MergedRun(&t.cfg, buf, pages, &t.sc, nil)
+	if err != nil {
+		return nil, t.verdict(id, err)
+	}
+	return msgs, nil
 }
 
 // runView is a branch page's buffered run for read-only iteration,
@@ -627,6 +731,7 @@ func (t *Tree) mergedRunView(buf []byte) ([]node.Msg, error) {
 // way; a caller that outlives the pages copies (copyRun).
 type runView struct {
 	t    *Tree
+	id   node.UnitID // the branch page, named in a verdict
 	page []byte
 	msgs []node.Msg // the merged view; nil reads the in-page run
 	n    int
@@ -635,54 +740,67 @@ type runView struct {
 // Len is the run's message count.
 func (v runView) Len() int { return v.n }
 
-// At returns message i of the run.
-func (v runView) At(i int) node.Msg {
+// At returns message i of the run; an in-page message outside its
+// run — the committed page rotted since the view was made — is the
+// structure's verdict, named with the page.
+func (v runView) At(i int) (node.Msg, error) {
 	if v.msgs != nil {
-		return v.msgs[i]
+		return v.msgs[i], nil
 	}
-	return v.t.bb.BufferAt(&v.t.cfg, v.page, i)
+	m, err := v.t.bb.BufferAt(&v.t.cfg, v.page, i)
+	if err != nil {
+		return node.Msg{}, v.t.verdict(v.id, err)
+	}
+	return m, nil
 }
 
 // inPageRun views the in-page run alone — for the paths that know no
 // sidecar is linked (the arm, which spills into a fresh one).
-func (t *Tree) inPageRun(b []byte) runView {
-	return runView{t: t, page: b, n: t.bb.BufferCount(&t.cfg, b)}
+func (t *Tree) inPageRun(id node.UnitID, b []byte) (runView, error) {
+	n, err := t.bb.BufferCount(&t.cfg, b)
+	if err != nil {
+		return runView{}, t.verdict(id, err)
+	}
+	return runView{t: t, id: id, page: b, n: n}, nil
 }
 
 // bufferedRun resolves a branch page's whole buffered run: the
 // in-page run alone, or merged with the sidecar chain's when one is
 // linked.
-func (t *Tree) bufferedRun(b []byte) (runView, error) {
-	view, err := t.mergedRunView(b)
+func (t *Tree) bufferedRun(id node.UnitID, b []byte) (runView, error) {
+	view, err := t.mergedRunView(id, b)
 	if err != nil {
 		return runView{}, err
 	}
 	if view != nil {
-		return runView{t: t, page: b, msgs: view, n: len(view)}, nil
+		return runView{t: t, id: id, page: b, msgs: view, n: len(view)}, nil
 	}
-	return t.inPageRun(b), nil
+	return t.inPageRun(id, b)
 }
 
 // copyRun deep-copies a run: delivery splices separators into the
 // very page a run borrows from, relocating the gap the messages live
 // in, and a chain's pages retire under the drain.
-func copyRun(v runView) []node.Msg {
+func copyRun(v runView) ([]node.Msg, error) {
 	out := make([]node.Msg, v.Len())
 	for i := range out {
-		m := v.At(i)
+		m, err := v.At(i)
+		if err != nil {
+			return nil, err
+		}
 		out[i] = node.Msg{Op: m.Op, Key: bytes.Clone(m.Key), Val: bytes.Clone(m.Val)}
 	}
-	return out
+	return out, nil
 }
 
 // collectAllMsgs deep-copies the whole buffered run — merged with the
 // sidecar chain's when one is linked.
-func (t *Tree) collectAllMsgs(buf []byte) ([]node.Msg, error) {
-	v, err := t.bufferedRun(buf)
+func (t *Tree) collectAllMsgs(id node.UnitID, buf []byte) ([]node.Msg, error) {
+	v, err := t.bufferedRun(id, buf)
 	if err != nil {
 		return nil, err
 	}
-	return copyRun(v), nil
+	return copyRun(v)
 }
 
 // applyMsgAtLeaf applies one message to a leaf through the ordinary
@@ -709,7 +827,10 @@ func (t *Tree) applyMsgAtLeaf(path []level, leafID node.UnitID, leafBuf []byte, 
 		_, _, _, err = t.upsertLeaf(path, leafBuf, leafID, rightmost, e, m.Key)
 		return err
 	case opDel:
-		freed, ok := t.leaf.Delete(&t.cfg, leafBuf, &t.sc, m.Key, t.tc)
+		freed, ok, err := t.leaf.Delete(&t.cfg, leafBuf, &t.sc, m.Key, t.tc)
+		if err != nil {
+			return t.verdict(leafID, err)
+		}
 		if err := t.checkTC(); err != nil {
 			return err
 		}
@@ -739,7 +860,10 @@ func (t *Tree) applyOversized(path []level, id node.UnitID, buf []byte, m node.M
 		if depth > maxDepth {
 			return fmt.Errorf("%w: oversized apply exceeded depth %d", ErrCorrupt, maxDepth)
 		}
-		idx, child := t.branch.DescendIdx(&t.cfg, buf, m.Key, t.tc)
+		idx, child, err := t.branch.DescendIdx(&t.cfg, buf, m.Key, t.tc)
+		if err != nil {
+			return t.verdict(id, err)
+		}
 		if err := t.checkTC(); err != nil {
 			return err
 		}
@@ -754,7 +878,15 @@ func (t *Tree) applyOversized(path []level, id node.UnitID, buf []byte, m node.M
 		if cleaf {
 			return t.applyMsgAtLeaf(path, cid, cbuf, m)
 		}
-		if _, has := t.bb.Sidecar(&t.cfg, cbuf); has || t.bb.BufferCount(&t.cfg, cbuf) > 0 {
+		_, has, err := t.bb.Sidecar(&t.cfg, cbuf)
+		if err != nil {
+			return t.verdict(cid, err)
+		}
+		n, err := t.bb.BufferCount(&t.cfg, cbuf)
+		if err != nil {
+			return t.verdict(cid, err)
+		}
+		if has || n > 0 {
 			// Message-free means BOTH runs: sidecar residency is
 			// buffered content exactly like the in-page run.
 			deep, err := t.drain(path, cid, cbuf)

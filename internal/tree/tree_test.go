@@ -239,7 +239,7 @@ func walk(t *testing.T, tr *Tree, sink func(k, v []byte)) {
 			var kb []byte
 			type ent struct{ k, v []byte }
 			var ents []ent
-			tr.leaf.DecodeAll(&tr.cfg, b, &kb, func(k, v []byte, ke *node.KeyExtentRef, ve *node.ExtentRef) {
+			decodeAll(tr.leaf, &tr.cfg, b, &kb, func(k, v []byte, ke *node.KeyExtentRef, ve *node.ExtentRef) {
 				full := bytes.Clone(k)
 				if ke != nil {
 					tail, err := tr.keyTail(*ke)
@@ -265,7 +265,7 @@ func walk(t *testing.T, tr *Tree, sink func(k, v []byte)) {
 			rec(tr.branch.Ptr0(&tr.cfg, b), depth+1)
 			var kb []byte
 			var kids []node.UnitID
-			tr.branch.DecodeAll(&tr.cfg, b, &kb, func(s node.Sep) {
+			decodeSeps(tr.branch, &tr.cfg, b, &kb, func(s node.Sep) {
 				kids = append(kids, s.Ptr)
 			})
 			for _, kid := range kids {
@@ -527,7 +527,7 @@ func TestAscendingDensity(t *testing.T) {
 				rec(tr.branch.Ptr0(&tr.cfg, b))
 				var kb []byte
 				var kids []node.UnitID
-				tr.branch.DecodeAll(&tr.cfg, b, &kb, func(s node.Sep) { kids = append(kids, s.Ptr) })
+				decodeSeps(tr.branch, &tr.cfg, b, &kb, func(s node.Sep) { kids = append(kids, s.Ptr) })
 				for _, kid := range kids {
 					rec(kid)
 				}
@@ -617,7 +617,7 @@ func assertUniformDepth(t *testing.T, tr *Tree) {
 		}
 		var kb []byte
 		kids := []node.UnitID{tr.branch.Ptr0(&tr.cfg, b)}
-		tr.branch.DecodeAll(&tr.cfg, b, &kb, func(s node.Sep) { kids = append(kids, s.Ptr) })
+		decodeSeps(tr.branch, &tr.cfg, b, &kb, func(s node.Sep) { kids = append(kids, s.Ptr) })
 		for _, k := range kids {
 			rec(k, d+1)
 		}

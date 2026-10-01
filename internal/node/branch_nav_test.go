@@ -21,8 +21,8 @@ func TestDescendIdx(t *testing.T) {
 				n := b.Build(cfg, page, c.Seps, p0)
 				fitted := c.Seps[:n]
 				for _, k := range c.Keys {
-					idx, child := b.DescendIdx(cfg, page, k, nil)
-					if want := b.Descend(cfg, page, k, nil); child != want {
+					idx, child := descendIdx(b, cfg, page, k, nil)
+					if want := descend(b, cfg, page, k, nil); child != want {
 						t.Fatalf("key %x: child %#x, Descend says %#x", k, child, want)
 					}
 					wantIdx := sort.Search(n, func(i int) bool {
@@ -65,7 +65,7 @@ func TestSetChild(t *testing.T) {
 				if idx == -1 {
 					got = b.Ptr0(cfg, page)
 				} else {
-					_, got = b.DescendIdx(cfg, page, c.Seps[idx].Key, nil)
+					_, got = descendIdx(b, cfg, page, c.Seps[idx].Key, nil)
 				}
 				if got != repl {
 					t.Fatalf("idx %d: routed to %#x want %#x", idx, got, repl)
@@ -91,7 +91,7 @@ func TestSetChild(t *testing.T) {
 func collectSeps(cfg *Config, b branch, page []byte) []Sep {
 	var out []Sep
 	var kb []byte
-	b.DecodeAll(cfg, page, &kb, func(s Sep) {
+	decodeSeps(b, cfg, page, &kb, func(s Sep) {
 		d := Sep{Key: bytes.Clone(s.Key), Ptr: s.Ptr}
 		if s.KeyExt != nil {
 			r := *s.KeyExt
@@ -124,7 +124,7 @@ func TestBranchDecodeRoundTrip(t *testing.T) {
 					}
 				}
 				var sc Scratch
-				seps := MergedSeps(cfg, b, page, &sc, nil, nil)
+				seps := mergedSeps(cfg, b, page, &sc, nil, nil)
 				page2 := make([]byte, cfg.PageSize)
 				if m := b.Build(cfg, page2, seps, b.Ptr0(cfg, page)); m != n {
 					t.Fatalf("rebuild fit %d of %d", m, n)
@@ -134,7 +134,7 @@ func TestBranchDecodeRoundTrip(t *testing.T) {
 				}
 
 				ins := Sep{Key: append(bytes.Clone(got[n/2].Key), 0x00), Ptr: 0xbeef}
-				merged := MergedSeps(cfg, b, page, &sc, &ins, nil)
+				merged := mergedSeps(cfg, b, page, &sc, &ins, nil)
 				if len(merged) != n+1 {
 					t.Fatalf("merged %d, want %d", len(merged), n+1)
 				}
@@ -193,14 +193,14 @@ func TestBranchDecodeOverflow(t *testing.T) {
 				}
 			}
 			var sc Scratch
-			dec := MergedSeps(cfg, b, page, &sc, nil, store.tc)
+			dec := mergedSeps(cfg, b, page, &sc, nil, store.tc)
 			page2 := make([]byte, cfg.PageSize)
 			if m := b.Build(cfg, page2, dec, p0); m != len(seps) {
 				t.Fatalf("rebuild fit %d of %d", m, len(seps))
 			}
 			for i, full := range seps {
 				probe := bytes.Clone(full.Key)
-				if got1, got2 := b.Descend(cfg, page, probe, store.tc), b.Descend(cfg, page2, probe, store.tc); got1 != got2 {
+				if got1, got2 := descend(b, cfg, page, probe, store.tc), descend(b, cfg, page2, probe, store.tc); got1 != got2 {
 					t.Fatalf("separator %d: original routes %#x, rebuild %#x", i, got1, got2)
 				}
 			}
@@ -218,7 +218,7 @@ func TestMergedEntriesDecodeOnly(t *testing.T) {
 				page := make([]byte, cfg.PageSize)
 				n := l.Build(cfg, page, c.Entries)
 				var sc Scratch
-				ents := MergedEntries(cfg, l, page, &sc, nil, nil)
+				ents := mergedEntries(cfg, l, page, &sc, nil, nil)
 				if len(ents) != n {
 					t.Fatalf("decoded %d, built %d", len(ents), n)
 				}
@@ -239,13 +239,8 @@ func TestMergedEntriesDecodeOnly(t *testing.T) {
 // agrees with a scan-derived oracle for every stored key plus synthetic
 // probes.
 func TestGroupOps(t *testing.T) {
-	type gleaf interface {
-		leaf
-		SeekGroup(c *Config, page []byte, key []byte, tc TailCompare) int
-		DecodeGroup(c *Config, page []byte, j int, kb *[]byte, sink func(k, v []byte, ke *KeyExtentRef, ve *ExtentRef))
-	}
 	for _, li := range leafLayouts() {
-		l := li.(gleaf)
+		l := li
 		for _, c := range corpora() {
 			cfg := testConfig(c.SuffixWidth)
 			t.Run(leafName(li)+"/"+c.Name, func(t *testing.T) {
@@ -254,7 +249,7 @@ func TestGroupOps(t *testing.T) {
 				type row struct{ k, v string }
 				var all []row
 				var kb []byte
-				l.DecodeAll(cfg, page, &kb, func(k, v []byte, ke *KeyExtentRef, ve *ExtentRef) {
+				decodeAll(l, cfg, page, &kb, func(k, v []byte, ke *KeyExtentRef, ve *ExtentRef) {
 					all = append(all, row{string(k), string(v)})
 				})
 				if len(all) != n {
@@ -263,7 +258,7 @@ func TestGroupOps(t *testing.T) {
 				var cat []row
 				groupOf := make([]int, 0, n)
 				for g := 0; g < Groups(page); g++ {
-					l.DecodeGroup(cfg, page, g, &kb, func(k, v []byte, ke *KeyExtentRef, ve *ExtentRef) {
+					decodeGroup(l, cfg, page, g, &kb, func(k, v []byte, ke *KeyExtentRef, ve *ExtentRef) {
 						cat = append(cat, row{string(k), string(v)})
 						groupOf = append(groupOf, g)
 					})
@@ -293,12 +288,12 @@ func TestGroupOps(t *testing.T) {
 				for i := 0; i < len(all); i += 7 {
 					for _, probe := range []string{all[i].k, all[i].k + "\x00"} {
 						want := oracleFor(probe)
-						if got := l.SeekGroup(cfg, page, []byte(probe), nil); got != want {
+						if got := seekGroup(l, cfg, page, []byte(probe), nil); got != want {
 							t.Fatalf("SeekGroup(%q) = %d, want %d", probe, got, want)
 						}
 					}
 				}
-				if got := l.SeekGroup(cfg, page, []byte{}, nil); got != -1 && all[0].k != "" {
+				if got := seekGroup(l, cfg, page, []byte{}, nil); got != -1 && all[0].k != "" {
 					t.Fatalf("SeekGroup(empty) = %d, want -1", got)
 				}
 			})
@@ -316,7 +311,7 @@ func TestGroupOps(t *testing.T) {
 			groupOf := []int{}
 			var kb []byte
 			for g := 0; g < Groups(page); g++ {
-				l.DecodeGroup(cfg, page, g, &kb, func(k, v []byte, ke *KeyExtentRef, ve *ExtentRef) {
+				decodeGroup(l, cfg, page, g, &kb, func(k, v []byte, ke *KeyExtentRef, ve *ExtentRef) {
 					full := string(k)
 					if ke != nil {
 						full += string(store[ke.Page])
@@ -342,7 +337,7 @@ func TestGroupOps(t *testing.T) {
 			}
 			for i := 0; i < len(rows); i++ {
 				for _, probe := range []string{rows[i], rows[i] + "\x00"} {
-					if got, want := l.SeekGroup(cfg, page, []byte(probe), store.tc), oracleFor(probe); got != want {
+					if got, want := seekGroup(l, cfg, page, []byte(probe), store.tc), oracleFor(probe); got != want {
 						t.Fatalf("SeekGroup(%.20q...) = %d, want %d", probe, got, want)
 					}
 				}
@@ -392,7 +387,7 @@ func TestSepAtMatchesDecodeAll(t *testing.T) {
 				}
 				var kb []byte
 				for i, w := range want {
-					s := b.SepAt(cfg, page, i, &kb)
+					s := sepAt(b, cfg, page, i, &kb)
 					if !bytes.Equal(s.Key, w.Key) {
 						t.Fatalf("sep %d key %x want %x", i, s.Key, w.Key)
 					}

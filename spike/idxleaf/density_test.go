@@ -17,7 +17,7 @@ import (
 // not the tree tier's full Leaf contract.
 type leafCodec interface {
 	Build(c *node.Config, page []byte, ents []node.Entry) int
-	DecodeAll(c *node.Config, page []byte, kb *[]byte, sink func(k, v []byte, ke *node.KeyExtentRef, ve *node.ExtentRef))
+	DecodeAll(c *node.Config, page []byte, kb *[]byte, sink func(k, v []byte, ke *node.KeyExtentRef, ve *node.ExtentRef)) error
 }
 
 type leafCase struct {

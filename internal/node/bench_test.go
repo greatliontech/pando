@@ -55,7 +55,7 @@ func BenchmarkSearchHit(b *testing.B) {
 	benchForAll(b, func(b *testing.B, l leaf, f benchFixture) {
 		var kb []byte
 		for i := 0; b.Loop(); i++ {
-			v, _, ok := l.Search(f.cfg, f.page, f.keys[i%len(f.keys)], &kb, nil)
+			v, _, ok, _ := l.Search(f.cfg, f.page, f.keys[i%len(f.keys)], &kb, nil)
 			if !ok {
 				b.Fatal("miss on resident key")
 			}
@@ -68,7 +68,7 @@ func BenchmarkSearchMiss(b *testing.B) {
 	benchForAll(b, func(b *testing.B, l leaf, f benchFixture) {
 		var kb []byte
 		for i := 0; b.Loop(); i++ {
-			if _, _, ok := l.Search(f.cfg, f.page, f.miss[i%len(f.miss)], &kb, nil); ok {
+			if _, _, ok, _ := l.Search(f.cfg, f.page, f.miss[i%len(f.miss)], &kb, nil); ok {
 				b.Fatal("hit on absent key")
 			}
 		}
@@ -117,7 +117,7 @@ func BenchmarkSplice(b *testing.B) {
 			rebuild := func(page []byte) []Entry {
 				l.Build(cfg, page, c.Entries)
 				for i := 0; i < 4; i++ {
-					if _, ok := l.Delete(cfg, page, &sc, c.Entries[n-1-i].Key, nil); !ok {
+					if _, ok, _ := l.Delete(cfg, page, &sc, c.Entries[n-1-i].Key, nil); !ok {
 						b.Fatal("slack delete failed")
 					}
 				}
@@ -134,10 +134,10 @@ func BenchmarkSplice(b *testing.B) {
 						b.StartTimer()
 					}
 					e := ents[perm[i%len(perm)]]
-					if _, ok := l.Delete(cfg, page, &sc, e.Key, nil); !ok {
+					if _, ok, _ := l.Delete(cfg, page, &sc, e.Key, nil); !ok {
 						b.Fatalf("delete failed for resident key %x", e.Key)
 					}
-					if !l.Insert(cfg, page, &sc, e, nil) {
+					if ok, _ := l.Insert(cfg, page, &sc, e, nil); !ok {
 						b.Fatalf("reinsert failed for %x", e.Key)
 					}
 				}
@@ -163,7 +163,8 @@ func BenchmarkBranchDescend(b *testing.B) {
 			r.Shuffle(len(keys), func(i, j int) { keys[i], keys[j] = keys[j], keys[i] })
 			b.Run(c.Name+"/"+branchName(l), func(b *testing.B) {
 				for i := 0; b.Loop(); i++ {
-					Sink += uint64(l.Descend(cfg, page, keys[i%len(keys)], nil))
+					id, _ := l.Descend(cfg, page, keys[i%len(keys)], nil)
+					Sink += uint64(id)
 				}
 			})
 		}
@@ -201,7 +202,7 @@ func BenchmarkBranchDecode(b *testing.B) {
 			b.Run("at/"+c.Name+"/"+branchName(l), func(b *testing.B) {
 				b.ReportAllocs()
 				for i := 0; b.Loop(); i++ {
-					s := l.SepAt(cfg, page, i%n, &kb)
+					s, _ := l.SepAt(cfg, page, i%n, &kb)
 					Sink += uint64(s.Ptr) + uint64(len(s.Key))
 				}
 			})
@@ -223,7 +224,7 @@ func BenchmarkBufferAppendDrain(b *testing.B) {
 		b.Run(cfgName(cfg), func(b *testing.B) {
 			j := 0
 			for b.Loop() {
-				if !l.AppendMessage(cfg, page, msgs[j%len(msgs)]) {
+				if ok, _ := l.AppendMessage(cfg, page, msgs[j%len(msgs)]); !ok {
 					l.DrainBuffer(cfg, page, func(m Msg) { Sink += uint64(len(m.Key)) })
 				}
 				j++
@@ -251,7 +252,7 @@ func BenchmarkBufferedSplice(b *testing.B) {
 		b.Run(cfgName(cfg), func(b *testing.B) {
 			for b.Loop() {
 				copy(page, tmpl)
-				if !l.InsertSep(cfg, page, extra, nil) {
+				if ok, _ := l.InsertSep(cfg, page, extra, nil); !ok {
 					b.Fatal("insert refused")
 				}
 			}
@@ -284,10 +285,12 @@ func BenchmarkDispatch(b *testing.B) {
 			fn   func(cfg *Config, page, key []byte, kb *[]byte) ([]byte, *ExtentRef, bool)
 		}{
 			{"direct", func(cfg *Config, p, k []byte, kb *[]byte) ([]byte, *ExtentRef, bool) {
-				return concrete.Search(cfg, p, k, kb, nil)
+				v, ve, ok, _ := concrete.Search(cfg, p, k, kb, nil)
+				return v, ve, ok
 			}},
 			{"iface", func(cfg *Config, p, k []byte, kb *[]byte) ([]byte, *ExtentRef, bool) {
-				return hl.Search(cfg, p, k, kb, nil)
+				v, ve, ok, _ := hl.Search(cfg, p, k, kb, nil)
+				return v, ve, ok
 			}},
 			{"generic", func(cfg *Config, p, k []byte, kb *[]byte) ([]byte, *ExtentRef, bool) {
 				return searchGeneric(concrete, cfg, p, k, kb)
@@ -326,12 +329,14 @@ func hiddenLeaf() leaf {
 }
 
 func searchGeneric[L leaf](l L, cfg *Config, page, key []byte, kb *[]byte) ([]byte, *ExtentRef, bool) {
-	return l.Search(cfg, page, key, kb, nil)
+	v, ve, ok, _ := l.Search(cfg, page, key, kb, nil)
+	return v, ve, ok
 }
 
 //go:noinline
 func searchGenericDeep[L leaf](l L, cfg *Config, page, key []byte, kb *[]byte) ([]byte, *ExtentRef, bool) {
-	return l.Search(cfg, page, key, kb, nil)
+	v, ve, ok, _ := l.Search(cfg, page, key, kb, nil)
+	return v, ve, ok
 }
 
 // BenchmarkSidecarSpillDrain: the sidecar lifecycle — append until the
@@ -349,16 +354,16 @@ func BenchmarkSidecarSpillDrain(b *testing.B) {
 		b.Fatal("build failed")
 	}
 	side := newEmptySidecar(cfg)
-	if !l.SetSidecar(cfg, page, side, 3) {
+	if !setSidecar(l, cfg, page, side, 3) {
 		b.Fatal("link refused")
 	}
 	sc := &Scratch{}
 	j := 0
 	for b.Loop() {
 		m := msgs[j%len(msgs)]
-		if !l.AppendMessage(cfg, page, m) && !l.SpillMessage(cfg, page, side, sc, m) {
+		if !appendMessage(l, cfg, page, m) && !spillMessage(l, cfg, page, side, sc, m) {
 			l.DrainSpilled(cfg, page, side, sc, func(m Msg) { Sink += uint64(len(m.Key)) })
-			if !l.AppendMessage(cfg, page, m) {
+			if !appendMessage(l, cfg, page, m) {
 				b.Fatal("append after drain refused")
 			}
 		}
@@ -381,7 +386,7 @@ func BenchmarkMergedRun(b *testing.B) {
 			b.ReportAllocs()
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
-				out = l.MergedRun(cfg, page, chain, sc, out[:0])
+				out = mergedRun(l, cfg, page, chain, sc, out[:0])
 				Sink += uint64(len(out))
 			}
 		})

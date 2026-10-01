@@ -27,7 +27,7 @@ func TestLeafGroupCapRebuild(t *testing.T) {
 			var model []Entry
 			for _, k := range keys {
 				e := Entry{Key: k, Val: nil}
-				if !l.Insert(cfg, page, &sc, e, nil) {
+				if !insert(l, cfg, page, &sc, e, nil) {
 					break
 				}
 				i, _ := slices.BinarySearchFunc(model, e, func(a, b Entry) int {
@@ -47,7 +47,7 @@ func TestLeafGroupCapRebuild(t *testing.T) {
 			verifyLeaf(t, cfg, l, page, model, -1)
 			var kb []byte
 			for _, e := range model {
-				if _, _, ok := l.Search(cfg, page, e.Key, &kb, nil); !ok {
+				if _, _, ok := search(l, cfg, page, e.Key, &kb, nil); !ok {
 					t.Fatalf("resident key %x lost", e.Key)
 				}
 			}
@@ -63,12 +63,12 @@ func TestLeafOversizedInsert(t *testing.T) {
 		t.Run(leafName(l), func(t *testing.T) {
 			page := make([]byte, cfg.PageSize)
 			var sc Scratch
-			if !l.Insert(cfg, page, &sc, Entry{Key: []byte("k"), Val: []byte("v")}, nil) {
+			if !insert(l, cfg, page, &sc, Entry{Key: []byte("k"), Val: []byte("v")}, nil) {
 				t.Fatal("seed insert failed")
 			}
 			before := bytes.Clone(page)
 			huge := Entry{Key: bytes.Repeat([]byte{0x77}, 3000), Val: bytes.Repeat([]byte{0x88}, 3000)}
-			if l.Insert(cfg, page, &sc, huge, nil) {
+			if insert(l, cfg, page, &sc, huge, nil) {
 				t.Fatal("oversized insert reported success")
 			}
 			if !bytes.Equal(page, before) {
@@ -89,7 +89,7 @@ func TestLeafEmptiedPageVBase(t *testing.T) {
 		t.Fatalf("build consumed %d", n)
 	}
 	var sc Scratch
-	if _, ok := l.Delete(cfg, page, &sc, []byte("only"), nil); !ok {
+	if _, ok := del(l, cfg, page, &sc, []byte("only"), nil); !ok {
 		t.Fatal("delete failed")
 	}
 	if pageCount(page) != 0 || pageRestarts(page) != 0 {
@@ -98,7 +98,7 @@ func TestLeafEmptiedPageVBase(t *testing.T) {
 	if vbase(page) != 0 {
 		t.Fatalf("emptied-page VBase = %d, want 0", vbase(page))
 	}
-	if !l.Insert(cfg, page, &sc, Entry{Key: []byte("again"), Val: []byte("w")}, nil) {
+	if !insert(l, cfg, page, &sc, Entry{Key: []byte("again"), Val: []byte("w")}, nil) {
 		t.Fatal("reinsert into emptied page failed")
 	}
 }

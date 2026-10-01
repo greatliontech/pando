@@ -47,17 +47,17 @@ const ovfMark = 0x8000
 type branch interface {
 	Type() byte
 	Build(c *Config, page []byte, ps []Sep, ptr0 UnitID) int
-	Descend(c *Config, page []byte, key []byte, tc TailCompare) UnitID
-	DescendIdx(c *Config, page []byte, key []byte, tc TailCompare) (int, UnitID)
+	Descend(c *Config, page []byte, key []byte, tc TailCompare) (UnitID, error)
+	DescendIdx(c *Config, page []byte, key []byte, tc TailCompare) (int, UnitID, error)
 	Ptr0(c *Config, page []byte) UnitID
 	SepCount(c *Config, page []byte) int
-	SepAt(c *Config, page []byte, i int, kb *[]byte) Sep
+	SepAt(c *Config, page []byte, i int, kb *[]byte) (Sep, error)
 	SetChild(c *Config, page []byte, idx int, child UnitID)
-	DecodeAll(c *Config, page []byte, kb *[]byte, sink func(s Sep))
-	InsertSep(c *Config, page []byte, s Sep, tc TailCompare) bool
-	RemapSepExtents(c *Config, page []byte, remap func(UnitID) (UnitID, bool)) int
-	SepExtentRefs(c *Config, page []byte, keyExt func(KeyExtentRef))
-	Children(c *Config, page []byte, f func(UnitID))
+	DecodeAll(c *Config, page []byte, kb *[]byte, sink func(s Sep)) error
+	InsertSep(c *Config, page []byte, s Sep, tc TailCompare) (bool, error)
+	RemapSepExtents(c *Config, page []byte, remap func(UnitID) (UnitID, bool)) (int, error)
+	SepExtentRefs(c *Config, page []byte, keyExt func(KeyExtentRef)) error
+	Children(c *Config, page []byte, f func(UnitID)) error
 }
 
 // Branch header slots (see the header comment in node.go for the common

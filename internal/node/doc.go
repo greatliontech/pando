@@ -32,4 +32,20 @@
 // layout and kept honest by per-layout property tests. The duplication
 // is deliberate — shared abstractions over inner loops trade a real
 // cost for a false economy here.
+//
+// # Reading under rot
+//
+// A committed page's bytes can change under a reader at any instant:
+// the medium rots and the page cache refaults the frame, long after
+// the page's one verification this open. The readers therefore trust
+// nothing they read from the page as an index until they have bounded
+// it against the page they hold — every offset, length and count is
+// checked from the local it was read into, never from a second read of
+// the page — and answer ErrStructure for bytes they cannot parse as
+// their layout. Validating a page once and indexing freely afterwards
+// would be sound only over bytes that cannot change, which is the
+// writers' situation: they run over the batch's private copies alone.
+// The pager caps every committed run's capacity at its length, so a
+// read the checks missed panics in the fuzzers instead of silently
+// reading the neighbouring frame.
 package node

@@ -333,3 +333,90 @@ func TestOpenCreatesOverAnEmptyFile(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// verdictIs asserts err carries ErrCorrupt and the given kind.
+func verdictIs(t *testing.T, what string, err error, kind error) {
+	t.Helper()
+	if !errors.Is(err, ErrCorrupt) || !errors.Is(err, kind) {
+		t.Fatalf("%s = %v, want ErrCorrupt carrying %v", what, err, kind)
+	}
+}
+
+// TestReadsOverAPageRottedAfterOpenAreAVerdict pins the reader's
+// answer to rot after verification (REQ-core-corruption-verdict): a
+// page verified once this open whose header rots afterwards — the
+// restart count past the content, the rot first observed to crash a
+// reader — is decoded by the next read as the structure's verdict,
+// ErrCorrupt with ErrStructure beneath it, never a panic. Both the
+// registry's own leaf and a tree's leaf.
+func TestReadsOverAPageRottedAfterOpenAreAVerdict(t *testing.T) {
+	regLeaf, _ := tree.RegistryLayouts()
+	t.Run("registry-leaf", func(t *testing.T) {
+		db, path := openTemp(t, Options{})
+		defer db.Close()
+		seedWideRegistry(t, db, 900)
+		leaves := registryLeaves(t, db)
+		if len(leaves) < 3 {
+			t.Fatalf("fixture: the registry spans %d leaves, want at least 3", len(leaves))
+		}
+		var name string
+		if err := db.View(func(tx *Tx) error {
+			cfg := tree.RegistryConfig(db.p.UnitSize(), db.p.Checksums())
+			var kb []byte
+			return regLeaf.DecodeAll(&cfg, tx.r.Run(leaves[1], 1), &kb, func(k, _ []byte, _ *node.KeyExtentRef, _ *node.ExtentRef) {
+				if name == "" {
+					name = string(k)
+				}
+			})
+		}); err != nil {
+			t.Fatal(err)
+		}
+		// The leaf is verified: the read above went through the cache.
+		rotAt(t, path, leaves[1], 4, []byte{0xFF, 0xFF})
+		err := db.View(func(tx *Tx) error { _, err := tx.Tree(name); return err })
+		verdictIs(t, "a tree looked up through a registry leaf rotted after its verification", err, ErrStructure)
+	})
+	t.Run("tree-leaf", func(t *testing.T) {
+		db, path := openTemp(t, Options{})
+		defer db.Close()
+		var root uint64
+		if err := db.Update(func(tx *Tx) error {
+			tr, err := tx.CreateTree("t", TreeConfig{})
+			if err != nil {
+				return err
+			}
+			return tr.Put([]byte("k"), []byte("v"))
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.View(func(tx *Tx) error {
+			raw, ok, err := tx.reg.Get([]byte("t"))
+			if err != nil || !ok {
+				return fmt.Errorf("registry read: %v %v", ok, err)
+			}
+			rec, err := tree.DecodeRegRecord(raw)
+			root = uint64(rec.Root)
+			if err != nil {
+				return err
+			}
+			tr, err := tx.Tree("t")
+			if err != nil {
+				return err
+			}
+			_, _, err = tr.Get([]byte("k")) // the leaf verified and cached
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		rotAt(t, path, node.UnitID(root), 4, []byte{0xFF, 0xFF})
+		err := db.View(func(tx *Tx) error {
+			tr, err := tx.Tree("t")
+			if err != nil {
+				return err
+			}
+			_, _, err = tr.Get([]byte("k"))
+			return err
+		})
+		verdictIs(t, "a get through a leaf rotted after its verification", err, ErrStructure)
+	})
+}

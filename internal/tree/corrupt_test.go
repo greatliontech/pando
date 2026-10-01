@@ -24,8 +24,13 @@ func buildSmallTree(t *testing.T, cfg node.Config, lc layoutCase, n int) (*memPa
 	return m, tr
 }
 
-// TestCorruptionBounds: every structural-corruption shape yields an
-// error tagged ErrCorrupt — never a panic, never a silent wrong result.
+// TestCorruptionBounds: every structural-corruption shape the tree
+// tier itself detects — a foreign type byte, a dangling id, a cycle,
+// a digest failure — yields an error tagged ErrCorrupt, never a
+// silent wrong result. In-page rot is the node tier's: its readers
+// answer any byte content with a verdict (the node package's rot
+// oracle), and the root package pins a page rotted after its
+// verification at the public surface.
 func TestCorruptionBounds(t *testing.T) {
 	lc := layoutCases()[0]
 	cfg := node.Config{PageSize: 4096, GroupTarget: 16}
@@ -123,7 +128,7 @@ func TestExtentCorruption(t *testing.T) {
 		var head node.UnitID
 		b := m.Unit(tr.Root())
 		var kb []byte
-		tr.leaf.DecodeAll(&cfg, b, &kb, func(k, v []byte, ke *node.KeyExtentRef, ve *node.ExtentRef) {
+		decodeAll(tr.leaf, &cfg, b, &kb, func(k, v []byte, ke *node.KeyExtentRef, ve *node.ExtentRef) {
 			if ve != nil {
 				head = ve.Page
 			}
@@ -175,7 +180,7 @@ func TestExtentCorruption(t *testing.T) {
 		var keyHead node.UnitID
 		b := m.Unit(tr.Root())
 		var kb []byte
-		tr.leaf.DecodeAll(&cfg, b, &kb, func(k, v []byte, ke *node.KeyExtentRef, ve *node.ExtentRef) {
+		decodeAll(tr.leaf, &cfg, b, &kb, func(k, v []byte, ke *node.KeyExtentRef, ve *node.ExtentRef) {
 			if ke != nil {
 				keyHead = ke.Page
 			}
@@ -248,7 +253,7 @@ func TestPoisonedAbortOnly(t *testing.T) {
 	// Corrupt the key extent so the next tying operation fails.
 	var keyHead node.UnitID
 	var kb []byte
-	tr.leaf.DecodeAll(&cfg, m.Unit(root), &kb, func(k, v []byte, ke *node.KeyExtentRef, ve *node.ExtentRef) {
+	decodeAll(tr.leaf, &cfg, m.Unit(root), &kb, func(k, v []byte, ke *node.KeyExtentRef, ve *node.ExtentRef) {
 		if ke != nil {
 			keyHead = ke.Page
 		}
@@ -319,7 +324,7 @@ func TestOverflowExtentFailureSurfaces(t *testing.T) {
 	var extHead node.UnitID
 	var kb []byte
 	rb := tr.r.Run(tr.root, tr.runUnits)
-	tr.branch.DecodeAll(&tr.cfg, rb, &kb, func(s node.Sep) {
+	decodeSeps(tr.branch, &tr.cfg, rb, &kb, func(s node.Sep) {
 		if s.KeyExt != nil && extHead == 0 {
 			extHead = s.KeyExt.Page
 		}
@@ -328,7 +333,7 @@ func TestOverflowExtentFailureSurfaces(t *testing.T) {
 		// Separators may sit a level down.
 		kid := tr.branch.Ptr0(&tr.cfg, rb)
 		kb = kb[:0]
-		tr.branch.DecodeAll(&tr.cfg, tr.r.Run(kid, tr.runUnits), &kb, func(s node.Sep) {
+		decodeSeps(tr.branch, &tr.cfg, tr.r.Run(kid, tr.runUnits), &kb, func(s node.Sep) {
 			if s.KeyExt != nil && extHead == 0 {
 				extHead = s.KeyExt.Page
 			}
@@ -377,7 +382,7 @@ func TestOverflowExtentFailureSurfaces(t *testing.T) {
 			b := wr.r.Run(id, wr.runUnits)
 			var kb2 []byte
 			if node.TypeOf(b) == wr.leaf.Type() {
-				wr.leaf.DecodeAll(&wr.cfg, b, &kb2, func(k, v []byte, ke *node.KeyExtentRef, ve *node.ExtentRef) {
+				decodeAll(wr.leaf, &wr.cfg, b, &kb2, func(k, v []byte, ke *node.KeyExtentRef, ve *node.ExtentRef) {
 					if ke != nil {
 						heads = append(heads, ke.Page)
 					}
@@ -385,7 +390,7 @@ func TestOverflowExtentFailureSurfaces(t *testing.T) {
 				return
 			}
 			rec(wr.branch.Ptr0(&wr.cfg, b))
-			wr.branch.DecodeAll(&wr.cfg, b, &kb2, func(s node.Sep) { rec(s.Ptr) })
+			decodeSeps(wr.branch, &wr.cfg, b, &kb2, func(s node.Sep) { rec(s.Ptr) })
 		}
 		rec(wr.root)
 	}
@@ -444,7 +449,7 @@ func TestOverflowDescendTieFailureSurfaces(t *testing.T) {
 	corrupted := false
 	var kb []byte
 	rb := tr.r.Run(tr.root, tr.runUnits)
-	tr.branch.DecodeAll(&tr.cfg, rb, &kb, func(s node.Sep) {
+	decodeSeps(tr.branch, &tr.cfg, rb, &kb, func(s node.Sep) {
 		if s.KeyExt != nil && !corrupted {
 			mb.arenaAt(s.KeyExt.Page)[0] = 0x7f
 			corrupted = true
@@ -459,7 +464,7 @@ func TestOverflowDescendTieFailureSurfaces(t *testing.T) {
 	// it is fixture drift.
 	kb = kb[:0]
 	tied := false
-	tr.branch.DecodeAll(&tr.cfg, rb, &kb, func(s node.Sep) {
+	decodeSeps(tr.branch, &tr.cfg, rb, &kb, func(s node.Sep) {
 		if s.KeyExt != nil && bytes.HasPrefix(s.Key, []byte(longPrefix[:64])) {
 			tied = true
 		}
@@ -520,7 +525,7 @@ func TestOverflowBackwardTieFailureSurfaces(t *testing.T) {
 			return
 		}
 		if node.TypeOf(b) == tr.leaf.Type() {
-			tr.leaf.DecodeAll(&tr.cfg, b, &kb, func(k, v []byte, ke *node.KeyExtentRef, ve *node.ExtentRef) {
+			decodeAll(tr.leaf, &tr.cfg, b, &kb, func(k, v []byte, ke *node.KeyExtentRef, ve *node.ExtentRef) {
 				if ke != nil {
 					mb.arenaAt(ke.Page)[0] = 0x7f
 					corrupted++
@@ -531,7 +536,7 @@ func TestOverflowBackwardTieFailureSurfaces(t *testing.T) {
 		var kids []node.UnitID
 		kids = append(kids, tr.branch.Ptr0(&tr.cfg, b))
 		kb = kb[:0]
-		tr.branch.DecodeAll(&tr.cfg, b, &kb, func(s node.Sep) {
+		decodeSeps(tr.branch, &tr.cfg, b, &kb, func(s node.Sep) {
 			kids = append(kids, s.Ptr)
 		})
 		for _, kid := range kids {
@@ -644,9 +649,9 @@ func TestMergeCursorRefusesForeignChild(t *testing.T) {
 			t.Fatal("test premise broken: the root is not a buffered branch over several children")
 		}
 		var kb []byte
-		s0 := bb.SepAt(&cfg, root, 0, &kb)
+		s0 := sepAt(bb, &cfg, root, 0, &kb)
 		sep0, next := bytes.Clone(s0.Key), s0.Ptr
-		sep1 := bytes.Clone(bb.SepAt(&cfg, root, 1, &kb).Key)
+		sep1 := bytes.Clone(sepAt(bb, &cfg, root, 1, &kb).Key)
 		return fixture{m: m, tr: tr, cfg: cfg, sep0: sep0, sep1: sep1, child: bb.Ptr0(&cfg, root), next: next}
 	}
 	named := func(t *testing.T, err error, id node.UnitID, what string) {
@@ -695,12 +700,16 @@ func TestMergeCursorRefusesForeignChild(t *testing.T) {
 		// and any linked sidecar's, as the backward step reads it —
 		// holds no message below the first separator, so the step's
 		// answer rests on the children alone.
-		run, err := f.tr.bufferedRun(root)
+		run, err := f.tr.bufferedRun(f.tr.Root(), root)
 		if err != nil {
 			t.Fatal(err)
 		}
 		for i := 0; i < run.Len(); i++ {
-			if bytes.Compare(run.At(i).Key, f.sep0) < 0 {
+			m, err := run.At(i)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if bytes.Compare(m.Key, f.sep0) < 0 {
 				t.Fatal("test premise broken: the root buffers a key below the first separator")
 			}
 		}
@@ -737,7 +746,7 @@ func TestSidecarFetchRefusesForeignPage(t *testing.T) {
 			t.Fatal(err)
 		}
 		if root := m.Unit(tr.Root()); node.TypeOf(root) == bb.Type() {
-			if id, has := bb.Sidecar(&cfg, root); has {
+			if id, has := sidecar(bb, &cfg, root); has {
 				sid = id
 				break
 			}
@@ -777,8 +786,8 @@ func TestBoundsRecomputeRefusesForeignChild(t *testing.T) {
 	// Stomp the first separator's child; delete everything from the
 	// second separator up, so the root rebuilds over ptr0's child and
 	// the stomped one and recomputes its bounds from both.
-	victim := sb.SepAt(&cfg, root, 0, &kb).Ptr
-	lo := bytes.Clone(sb.SepAt(&cfg, root, 1, &kb).Key)
+	victim := sepAt(sb, &cfg, root, 0, &kb).Ptr
+	lo := bytes.Clone(sepAt(sb, &cfg, root, 1, &kb).Key)
 	m.arenaAt(victim)[0] = 0x7f
 	err := tr.DeleteRange(lo, nil)
 	want := fmt.Sprintf("page %d type 0x7f", victim)

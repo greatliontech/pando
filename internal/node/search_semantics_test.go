@@ -48,7 +48,7 @@ func TestPhase1TieLandingNeverUndershoots(t *testing.T) {
 		{"empty table", []int{}, -1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got := phase1(phase1Page(len(tc.table)), cmpAgainst(tc.table))
+			got := phase1(len(tc.table), cmpAgainst(tc.table))
 			if got != tc.want {
 				t.Fatalf("phase1 = %d, want %d (table %v)", got, tc.want, tc.table)
 			}

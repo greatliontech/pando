@@ -333,7 +333,7 @@ func (ld *loader) finalizeBranch(lv, n int) error {
 			return fmt.Errorf("%w: branch subset failed to rebuild", ErrCorrupt)
 		}
 	}
-	if err := ld.t.recomputeBranchBounds(l.page); err != nil {
+	if err := ld.t.recomputeBranchBounds(l.pageID, l.page); err != nil {
 		return err
 	}
 	head := l.seps[0]
@@ -402,7 +402,7 @@ func (ld *loader) finish() (node.UnitID, error) {
 				return 0, fmt.Errorf("%w: separator does not fit an empty branch", ErrCorrupt)
 			}
 			if n == len(l.seps)-1 {
-				if err := ld.t.recomputeBranchBounds(l.page); err != nil {
+				if err := ld.t.recomputeBranchBounds(l.pageID, l.page); err != nil {
 					return 0, err
 				}
 				if lv == len(ld.levels)-1 {

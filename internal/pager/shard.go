@@ -113,7 +113,7 @@ func (s *Shard) Run(first node.UnitID, n int) []byte {
 	if end > s.fsize {
 		return nil
 	}
-	return s.p.m[off:end]
+	return s.p.m[off:end:end] // capacity-capped, as Pager.Run
 }
 
 // Verify checks a committed frame's digest through the shard's own

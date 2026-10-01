@@ -63,7 +63,11 @@ func (t *Tree) DeleteRange(lo, hi []byte) error {
 		if isLeaf || node.Count(b) != 0 {
 			break
 		}
-		if linked, msgs := t.bufferState(b); linked || msgs > 0 {
+		linked, msgs, err := t.bufferState(b)
+		if err != nil {
+			return err
+		}
+		if linked || msgs > 0 {
 			// Buffer state this collapse would have to consume — a
 			// linked sidecar, or messages a promoted pass-through
 			// carries from ordinary drains; retiring the page would
@@ -198,7 +202,7 @@ func (t *Tree) rangeDeleteLeaf(id node.UnitID, b []byte, lo, hi []byte) (node.Un
 	var walkErr error
 	removedAny := false
 	t.kb = t.kb[:0]
-	t.leaf.DecodeAll(&t.cfg, b, &t.kb, func(k, v []byte, ke *node.KeyExtentRef, ve *node.ExtentRef) {
+	derr := t.leaf.DecodeAll(&t.cfg, b, &t.kb, func(k, v []byte, ke *node.KeyExtentRef, ve *node.ExtentRef) {
 		if walkErr != nil {
 			return
 		}
@@ -236,6 +240,9 @@ func (t *Tree) rangeDeleteLeaf(id node.UnitID, b []byte, lo, hi []byte) (node.Un
 		}
 		kept = append(kept, e)
 	})
+	if derr != nil && walkErr == nil {
+		walkErr = t.verdict(id, derr)
+	}
 	if walkErr != nil {
 		return 0, false, walkErr
 	}
@@ -262,11 +269,15 @@ func (t *Tree) rangeDeleteBranch(rd *rangeWalk, id node.UnitID, b []byte, lo, hi
 	// whole target subtree may empty, so re-homing them here is not
 	// generally possible.
 	if t.bb != nil {
-		all, err := t.collectAllMsgs(b)
+		all, err := t.collectAllMsgs(id, b)
 		if err != nil {
 			return 0, false, err
 		}
-		if sid, has := t.bb.Sidecar(&t.cfg, b); has {
+		sid, has, err := t.bb.Sidecar(&t.cfg, b)
+		if err != nil {
+			return 0, false, err
+		}
+		if has {
 			// The page rebuilds without buffer state; the chain's
 			// surviving messages ride the replay, and EVERY chain
 			// page retires — a head-only retire leaks the tail
@@ -296,7 +307,7 @@ func (t *Tree) rangeDeleteBranch(rd *rangeWalk, id node.UnitID, b []byte, lo, hi
 	lows := [][]byte{nil} // resident bytes; nil = -inf
 	keRefs := []*node.KeyExtentRef{nil}
 	t.kb = t.kb[:0]
-	t.branch.DecodeAll(&t.cfg, b, &t.kb, func(s node.Sep) {
+	derr := t.branch.DecodeAll(&t.cfg, b, &t.kb, func(s node.Sep) {
 		var keCopy *node.KeyExtentRef
 		if s.KeyExt != nil {
 			ke := *s.KeyExt
@@ -306,6 +317,9 @@ func (t *Tree) rangeDeleteBranch(rd *rangeWalk, id node.UnitID, b []byte, lo, hi
 		lows = append(lows, bytes.Clone(s.Key))
 		keRefs = append(keRefs, keCopy)
 	})
+	if derr != nil {
+		return 0, false, t.verdict(id, derr)
+	}
 	// Child i covers [lows[i], lows[i+1]) — lows[0] is -inf, the last
 	// child's high is +inf. Covered children drop wholesale; children
 	// merely overlapping the range recurse (at most two can).
@@ -422,7 +436,7 @@ func (t *Tree) rangeDeleteBranch(rd *rangeWalk, id node.UnitID, b []byte, lo, hi
 		}
 		seps = append(seps, s)
 	}
-	fit, err := t.rebuildBranch(b, seps, surv[0].id, false)
+	fit, err := t.rebuildBranch(id, b, seps, surv[0].id, false)
 	if err != nil {
 		return 0, false, err
 	}

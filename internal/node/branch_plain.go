@@ -21,6 +21,41 @@ import (
 // child pointer.
 type BranchPlain struct{}
 
+// errPlain* are the plain branch's verdicts: a directory past the
+// content, a cell outside the content, an index past the directory.
+var (
+	errPlainDir   = structErr(PageBranchPlain, "directory overruns the content")
+	errPlainCell  = structErr(PageBranchPlain, "cell outside the content")
+	errPlainIndex = structErr(PageBranchPlain, "separator index past the directory")
+)
+
+// plainDir bounds the page's directory before anything is read
+// through it: the separator count, the directory's end (below which
+// no cell may begin) and the content end. ok=false on a short page
+// or a directory past the content — errPlainDir, named by the caller
+// so this stays inlinable.
+func plainDir(c *Config, page []byte) (n, dirEnd, ce int, ok bool) {
+	if len(page) < c.PageSize {
+		return 0, 0, 0, false
+	}
+	n = pageCount(page)
+	dirEnd = branchStart(c) + plainDirEntry*n
+	ce = c.contentEnd()
+	return n, dirEnd, ce, dirEnd <= ce
+}
+
+// plainCell is plainRecord plus the bound: the whole cell — resident
+// bytes, the reference when marked, the pointer — must lie inside
+// [dirEnd, ce).
+func plainCell(c *Config, page []byte, i, dirEnd, ce int) (off, kl int, ovf, ok bool) {
+	off, kl, ovf = plainRecord(c, page, i)
+	sz := kl + 8
+	if ovf {
+		sz += keyExtSize
+	}
+	return off, kl, ovf, within(off, sz, dirEnd, ce)
+}
+
 func (BranchPlain) Type() byte { return PageBranchPlain }
 
 const plainDirEntry = 4
@@ -51,24 +86,40 @@ func plainRecord(c *Config, page []byte, i int) (off, kl int, ovf bool) {
 	return off, raw &^ ovfMark, raw&ovfMark != 0
 }
 
-// plainCmp orders record i's separator against a full probe key.
-func plainCmp(c *Config, page []byte, i int, key []byte, tc TailCompare) int {
-	off, kl, ovf := plainRecord(c, page, i)
-	res := page[off : off+kl]
-	if ovf {
-		return cmpOvf(res, getKeyExt(page[off+kl:]), key, tc)
+// plainCmp orders record i's separator against a full probe key;
+// ok=false when the cell does not lie inside [dirEnd, ce). The
+// record and cell reads are in line — plainCell's body — because the
+// descent's binary search runs through here (the call layer measured).
+func plainCmp(c *Config, page []byte, i, dirEnd, ce int, key []byte, tc TailCompare) (int, bool) {
+	bs := branchStart(c)
+	off := int(le.Uint16(page[bs+plainDirEntry*i:]))
+	raw := int(le.Uint16(page[bs+plainDirEntry*i+2:]))
+	kl := raw &^ ovfMark
+	// Two compares bound the cell: kl is a u15, the sizes are positive.
+	if raw&ovfMark != 0 {
+		if off < dirEnd || off+kl+keyExtSize+8 > ce {
+			return 0, false
+		}
+		return cmpOvf(page[off:off+kl], getKeyExt(page[off+kl:]), key, tc), true
 	}
-	return bytes.Compare(res, key)
+	if off < dirEnd || off+kl+8 > ce {
+		return 0, false
+	}
+	return bytes.Compare(page[off:off+kl], key), true
 }
 
-// plainPtrAt returns record i's child pointer.
-func plainPtrAt(c *Config, page []byte, i int) UnitID {
-	off, kl, ovf := plainRecord(c, page, i)
+// plainPtrAt returns record i's child pointer; ok=false when the cell
+// does not lie inside [dirEnd, ce).
+func plainPtrAt(c *Config, page []byte, i, dirEnd, ce int) (UnitID, bool) {
+	off, kl, ovf, ok := plainCell(c, page, i, dirEnd, ce)
+	if !ok {
+		return 0, false
+	}
 	pos := off + kl
 	if ovf {
 		pos += keyExtSize
 	}
-	return UnitID(le.Uint64(page[pos:]))
+	return UnitID(le.Uint64(page[pos:])), true
 }
 
 // plainPutCell writes s's cell ending at top, returning the new top and
@@ -125,30 +176,52 @@ func (l BranchPlain) Build(c *Config, page []byte, ps []Sep, p0 UnitID) int {
 }
 
 // findIdx returns the insertion index for key — the first separator
-// ordering >= key — and whether that separator matched exactly.
-func (l BranchPlain) findIdx(c *Config, page []byte, key []byte, tc TailCompare) (int, bool) {
-	return binarySearch(pageCount(page), func(m int) int {
-		return plainCmp(c, page, m, key, tc)
+// ordering >= key — and whether that separator matched exactly, over
+// the directory plainDir bounded; a cell outside the content is the
+// verdict.
+func (l BranchPlain) findIdx(c *Config, page []byte, n, dirEnd, ce int, key []byte, tc TailCompare) (int, bool, error) {
+	bad := false
+	i, exact := binarySearch(n, func(m int) int {
+		cc, ok := plainCmp(c, page, m, dirEnd, ce, key, tc)
+		if !ok {
+			bad = true
+		}
+		return cc
 	})
+	if bad {
+		return 0, false, errPlainCell
+	}
+	return i, exact, nil
 }
 
 // Descend returns the child covering key.
-func (l BranchPlain) Descend(c *Config, page []byte, key []byte, tc TailCompare) UnitID {
-	_, child := l.DescendIdx(c, page, key, tc)
-	return child
+func (l BranchPlain) Descend(c *Config, page []byte, key []byte, tc TailCompare) (UnitID, error) {
+	_, child, err := l.DescendIdx(c, page, key, tc)
+	return child, err
 }
 
 // DescendIdx is Descend returning also the separator index whose pointer
 // was taken; -1 names the below-first-separator child.
-func (l BranchPlain) DescendIdx(c *Config, page []byte, key []byte, tc TailCompare) (int, UnitID) {
-	i, exact := l.findIdx(c, page, key, tc)
+func (l BranchPlain) DescendIdx(c *Config, page []byte, key []byte, tc TailCompare) (int, UnitID, error) {
+	n, dirEnd, ce, ok := plainDir(c, page)
+	if !ok {
+		return 0, 0, errPlainDir
+	}
+	i, exact, err := l.findIdx(c, page, n, dirEnd, ce, key, tc)
+	if err != nil {
+		return 0, 0, err
+	}
 	if !exact {
 		i-- // last separator <= key
 	}
 	if i < 0 {
-		return -1, ptr0(c, page)
+		return -1, ptr0(c, page), nil
 	}
-	return i, plainPtrAt(c, page, i)
+	ptr, ok := plainPtrAt(c, page, i, dirEnd, ce)
+	if !ok {
+		return 0, 0, errPlainCell
+	}
+	return i, ptr, nil
 }
 
 // Ptr0 is the below-first-separator child pointer.
@@ -187,39 +260,55 @@ func (l BranchPlain) SetChild(c *Config, page []byte, idx int, child UnitID) {
 // splice-rebuild and cursor ensureKids paths) with SepAt gaining an
 // unconditional heap alloc. TestSepAtMatchesDecodeAll pins the two
 // bodies against drift.
-func (l BranchPlain) DecodeAll(c *Config, page []byte, kb *[]byte, sink func(s Sep)) {
-	n := pageCount(page)
+func (l BranchPlain) DecodeAll(c *Config, page []byte, kb *[]byte, sink func(s Sep)) error {
+	n, dirEnd, ce, ok := plainDir(c, page)
+	if !ok {
+		return errPlainDir
+	}
 	var ke KeyExtentRef
 	for i := 0; i < n; i++ {
-		off, kl, ovf := plainRecord(c, page, i)
-		s := Sep{Key: page[off : off+kl], Ptr: plainPtrAt(c, page, i)}
-		if ovf {
-			ke = getKeyExt(page[off+kl:])
-			s.KeyExt = &ke
+		off, kl, ovf, ok := plainCell(c, page, i, dirEnd, ce)
+		if !ok {
+			return errPlainCell
 		}
+		pos := off + kl
+		s := Sep{Key: page[off:pos]}
+		if ovf {
+			ke = getKeyExt(page[pos:])
+			s.KeyExt = &ke
+			pos += keyExtSize
+		}
+		s.Ptr = UnitID(le.Uint64(page[pos:]))
 		sink(s)
 	}
+	return nil
 }
 
 // InsertSep splices s in; false when it does not fit. s.Key must be
 // absent. The page must have been initialized by Build.
-func (l BranchPlain) InsertSep(c *Config, page []byte, s Sep, tc TailCompare) bool {
+func (l BranchPlain) InsertSep(c *Config, page []byte, s Sep, tc TailCompare) (bool, error) {
 	if !owns(page, l.Type()) {
-		return false // never Built, or another layout's page
+		return false, nil // never Built, or another layout's page
+	}
+	n, dirEnd, ce, ok := plainDir(c, page)
+	if !ok {
+		return false, errPlainDir
 	}
 	bs := branchStart(c)
-	n := pageCount(page)
 	top := cellTop(page)
 	if n == 0 {
-		top = c.contentEnd() // CellTop 0 is the empty-page convention
+		top = ce // CellTop 0 is the empty-page convention
 	}
 	sz := plainCellSize(c, s)
 	if bs+plainDirEntry*(n+1) > top-sz {
-		return false
+		return false, nil
 	}
-	i, exact := l.findIdx(c, page, s.Key, tc)
+	i, exact, err := l.findIdx(c, page, n, dirEnd, ce, s.Key, tc)
+	if err != nil {
+		return false, err
+	}
 	if exact {
-		return false
+		return false, nil
 	}
 	var raw uint16
 	top, _, raw = plainPutCell(c, page, top, s)
@@ -229,7 +318,7 @@ func (l BranchPlain) InsertSep(c *Config, page []byte, s Sep, tc TailCompare) bo
 	le.PutUint16(page[2:], uint16(n+1))
 	le.PutUint16(page[6:], uint16(bs+plainDirEntry*(n+1)))
 	putCellTop(page, top)
-	return true
+	return true, nil
 }
 
 // SepCount is the separator count (children = SepCount + 1).
@@ -240,12 +329,25 @@ func (BranchPlain) SepCount(c *Config, page []byte) int { return pageCount(page)
 // resident bytes contiguously), overflow separators surface their
 // resident bytes plus the reference, exactly DecodeAll's contract for
 // the same index.
-func (l BranchPlain) SepAt(c *Config, page []byte, i int, kb *[]byte) Sep {
-	off, kl, ovf := plainRecord(c, page, i)
-	s := Sep{Key: page[off : off+kl], Ptr: plainPtrAt(c, page, i)}
-	if ovf {
-		ke := getKeyExt(page[off+kl:])
-		s.KeyExt = &ke
+func (l BranchPlain) SepAt(c *Config, page []byte, i int, kb *[]byte) (Sep, error) {
+	n, dirEnd, ce, ok := plainDir(c, page)
+	if !ok {
+		return Sep{}, errPlainDir
 	}
-	return s
+	if i < 0 || i >= n {
+		return Sep{}, errPlainIndex
+	}
+	off, kl, ovf, ok := plainCell(c, page, i, dirEnd, ce)
+	if !ok {
+		return Sep{}, errPlainCell
+	}
+	pos := off + kl
+	s := Sep{Key: page[off:pos]}
+	if ovf {
+		ke := getKeyExt(page[pos:])
+		s.KeyExt = &ke
+		pos += keyExtSize
+	}
+	s.Ptr = UnitID(le.Uint64(page[pos:]))
+	return s, nil
 }

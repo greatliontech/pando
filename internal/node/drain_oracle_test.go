@@ -18,13 +18,17 @@ func (l BranchBuffered) DrainBuffer(c *Config, page []byte, sink func(Msg)) {
 	if !owns(page, l.Type()) || linked(page) {
 		return
 	}
-	lo, hi, ok := bufWindow(c, page)
+	lo, hi, ok, _ := windowOf(c, page)
 	if !ok {
 		return
 	}
 	cnt := runCount(page, hi)
 	for i := 0; i < cnt; i++ {
-		sink(runAt(page, lo, hi, i))
+		m, ok := runAt(page, lo, hi, i)
+		if !ok {
+			panic("oracle drain: message outside its run")
+		}
+		sink(m)
 	}
 	initBuffer(c, page)
 }
@@ -46,7 +50,7 @@ func (l BranchBuffered) DrainSpilled(c *Config, page []byte, side []byte, sc *Sc
 	if !owns(page, l.Type()) || !linked(page) {
 		return
 	}
-	_, sideHi, ok := sidecarRun(c, side)
+	_, sideHi, ok, _ := sidecarRun(c, side)
 	if !ok {
 		return
 	}
@@ -55,10 +59,10 @@ func (l BranchBuffered) DrainSpilled(c *Config, page []byte, side []byte, sc *Sc
 		// depth >= 2 would silently lose the tail.
 		return
 	}
-	if _, _, ok := bufWindow(c, page); !ok {
+	if _, _, ok, _ := windowOf(c, page); !ok {
 		return
 	}
-	oracleMerged = l.MergedRun(c, page, []ChainPage{{Buf: side}}, sc, oracleMerged[:0])
+	oracleMerged = mergedRun(l, c, page, []ChainPage{{Buf: side}}, sc, oracleMerged[:0])
 	for _, m := range oracleMerged {
 		sink(m)
 	}
@@ -75,7 +79,7 @@ func (l BranchBuffered) ClearSidecar(c *Config, page []byte, side []byte) bool {
 	if SidecarNext(side) != 0 {
 		return false // chain-blind: unlinking the head would orphan the tail
 	}
-	if l.BufferCount(c, page) != 0 || SidecarCount(c, side) != 0 {
+	if bufferCount(l, c, page) != 0 || sidecarCount(c, side) != 0 {
 		return false
 	}
 	page[1] &^= flagBufferSidecar

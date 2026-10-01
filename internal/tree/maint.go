@@ -396,7 +396,7 @@ func (rw *reloWalk) node(id node.UnitID, depth int) (node.UnitID, bool, error) {
 		rw.charge(rw.t.runUnits)
 	}
 	if isLeaf {
-		if err := rw.remapExtents(true, shadowSelf, func() []byte { return wbuf }); err != nil {
+		if err := rw.remapExtents(nid, true, shadowSelf, func() []byte { return wbuf }); err != nil {
 			return nid, nid != id, err
 		}
 		return nid, nid != id, nil
@@ -409,7 +409,11 @@ func (rw *reloWalk) node(id node.UnitID, depth int) (node.UnitID, bool, error) {
 	// point leaves a consistent chain: every written link names a live
 	// page.
 	if t.bb != nil {
-		if head, has := t.bb.Sidecar(&t.cfg, wbuf); has && !onSeekInterior {
+		head, has, err := t.bb.Sidecar(&t.cfg, wbuf)
+		if err != nil {
+			return nid, nid != id, t.verdict(nid, err)
+		}
+		if has && !onSeekInterior {
 			pages, err := t.chain(head)
 			if err != nil {
 				return nid, nid != id, err
@@ -456,7 +460,9 @@ func (rw *reloWalk) node(id node.UnitID, depth int) (node.UnitID, bool, error) {
 				t.countUnits(t.runUnits, kindSidecar)
 				t.retireNode(pages[i].ID)
 				if prev == nil {
-					if !t.bb.RelinkSidecar(&t.cfg, wbuf, sid2) {
+					if ok, err := t.bb.RelinkSidecar(&t.cfg, wbuf, sid2); err != nil {
+						return nid, nid != id, t.verdict(nid, err)
+					} else if !ok {
 						return nid, nid != id, fmt.Errorf("%w: relink of chain head on an unlinked page", ErrCorrupt)
 					}
 				} else if !node.SetSidecarNext(prev, sid2) {
@@ -468,16 +474,19 @@ func (rw *reloWalk) node(id node.UnitID, depth int) (node.UnitID, bool, error) {
 		}
 	}
 	// Separator key extents above the bound.
-	if err := rw.remapExtents(false, shadowSelf, func() []byte { return wbuf }); err != nil {
+	if err := rw.remapExtents(nid, false, shadowSelf, func() []byte { return wbuf }); err != nil {
 		return nid, nid != id, err
 	}
 	// Children: recurse, repointing on change. A seek-interior frame
 	// starts at its recorded child index (earlier children completed
 	// last slice); everyone else starts at 0.
 	var kids []node.UnitID
-	t.branch.Children(&t.cfg, wbuf, func(kid node.UnitID) {
+	derr := t.branch.Children(&t.cfg, wbuf, func(kid node.UnitID) {
 		kids = append(kids, kid)
 	})
+	if derr != nil {
+		return nid, nid != id, t.verdict(nid, derr)
+	}
 	start := 0
 	if onSeekInterior {
 		if rw.resume[depth] < len(kids) {
@@ -536,7 +545,7 @@ func (t *Tree) bset(buf []byte, i int, id node.UnitID) {
 // remapExtents relocates a node page's above-bound extent runs (leaf
 // entry key/value extents, or separator key extents) and rewrites the
 // refs in place. The content read happens before the old run retires.
-func (rw *reloWalk) remapExtents(isLeaf bool, shadow func() error, cur func() []byte) error {
+func (rw *reloWalk) remapExtents(id node.UnitID, isLeaf bool, shadow func() error, cur func() []byte) error {
 	t := rw.t
 	// Collect the refs first: the remap pass must not allocate while
 	// walking page bytes (writeExtent may recycle buffers). The
@@ -568,13 +577,17 @@ func (rw *reloWalk) remapExtents(isLeaf bool, shadow func() error, cur func() []
 			}
 		}
 	}
+	var err error
 	if isLeaf {
-		t.leaf.ExtentRefs(&t.cfg, cur(),
+		err = t.leaf.ExtentRefs(&t.cfg, cur(),
 			func(ke node.KeyExtentRef) { collect(ke.Page, uint64(ke.Len)-uint64(t.inlineT)) },
 			func(ve node.ExtentRef) { collect(ve.Page, ve.Len) })
 	} else {
-		t.branch.SepExtentRefs(&t.cfg, cur(),
+		err = t.branch.SepExtentRefs(&t.cfg, cur(),
 			func(ke node.KeyExtentRef) { collect(ke.Page, uint64(ke.Len)-uint64(t.inlineT)) })
+	}
+	if err != nil {
+		return t.verdict(id, err)
 	}
 	if len(rw.items) == 0 {
 		return nil
@@ -599,9 +612,12 @@ func (rw *reloWalk) remapExtents(isLeaf bool, shadow func() error, cur func() []
 		return nid, ok
 	}
 	if isLeaf {
-		t.leaf.RemapExtents(&t.cfg, cur(), lookup)
+		_, err = t.leaf.RemapExtents(&t.cfg, cur(), lookup)
 	} else {
-		t.branch.RemapSepExtents(&t.cfg, cur(), lookup)
+		_, err = t.branch.RemapSepExtents(&t.cfg, cur(), lookup)
+	}
+	if err != nil {
+		return t.verdict(id, err)
 	}
 	return nil
 }

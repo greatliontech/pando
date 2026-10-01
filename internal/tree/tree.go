@@ -369,6 +369,13 @@ func (t *Tree) frame(id node.UnitID, units int) ([]byte, error) {
 	return b, nil
 }
 
+// verdict names the page a decoder's structure verdict was given on:
+// the node tier knows the layout, the tree knows the page. Every
+// decoder answer that is an error passes through here.
+func (t *Tree) verdict(id node.UnitID, err error) error {
+	return fmt.Errorf("page %d: %w", id, err)
+}
+
 // corruptRead classes a provider's read failure: a verdict the
 // provider already gave (a digest mismatch) is returned as it is,
 // anything else — a reference outside the readable extent — is the
@@ -520,7 +527,10 @@ func (t *Tree) getPlain(key []byte) (val []byte, ok bool, err error) {
 				t.hintBounds = false
 			}
 			t.hintID, t.hintGen = id, t.gen
-			v, ve, ok := t.leaf.Search(&t.cfg, b, key, &t.kb, t.tc)
+			v, ve, ok, err := t.leaf.Search(&t.cfg, b, key, &t.kb, t.tc)
+			if err != nil {
+				return nil, false, t.verdict(id, err)
+			}
 			if err := t.checkTC(); err != nil {
 				return nil, false, err
 			}
@@ -536,10 +546,14 @@ func (t *Tree) getPlain(key []byte) (val []byte, ok bool, err error) {
 			}
 			return v, true, nil
 		}
-		id = t.branch.Descend(&t.cfg, b, key, t.tc)
+		next, err := t.branch.Descend(&t.cfg, b, key, t.tc)
+		if err != nil {
+			return nil, false, t.verdict(id, err)
+		}
 		if err := t.checkTC(); err != nil {
 			return nil, false, err
 		}
+		id = next
 	}
 }
 
@@ -562,7 +576,14 @@ func (t *Tree) hintProbe(key []byte) (val []byte, ve *node.ExtentRef, ok, absent
 			return nil, nil, false, false
 		}
 	}
-	v, ve, found := t.leaf.Search(&t.cfg, b, key, &t.kb, t.tc)
+	v, ve, found, err := t.leaf.Search(&t.cfg, b, key, &t.kb, t.tc)
+	if err != nil {
+		// A verdict on the hinted page reports a miss like every other
+		// probe failure: the full descent re-reads the page and
+		// surfaces it.
+		t.hintMiss++
+		return nil, nil, false, false
+	}
 	if err := t.checkTC(); err != nil {
 		t.hintMiss++
 		return nil, nil, false, false
@@ -597,16 +618,22 @@ func (t *Tree) extractHintBounds(b []byte) {
 	}
 	loOK, hiOK := false, false
 	first := true
-	t.leaf.DecodeGroup(&t.cfg, b, 0, &t.kb, func(k, v []byte, ke *node.KeyExtentRef, ve *node.ExtentRef) {
+	err := t.leaf.DecodeGroup(&t.cfg, b, 0, &t.kb, func(k, v []byte, ke *node.KeyExtentRef, ve *node.ExtentRef) {
 		if first {
 			t.hintLo = append(t.hintLo[:0], k...)
 			loOK = ke == nil
 			first = false
 		}
 	})
-	t.leaf.DecodeGroup(&t.cfg, b, n-1, &t.kb, func(k, v []byte, ke *node.KeyExtentRef, ve *node.ExtentRef) {
+	if err != nil {
+		// A verdict here disarms the bounds; the descent that reads
+		// the page surfaces it.
+		t.hintBounds = false
+		return
+	}
+	err = t.leaf.DecodeGroup(&t.cfg, b, n-1, &t.kb, func(k, v []byte, ke *node.KeyExtentRef, ve *node.ExtentRef) {
 		t.hintHi = append(t.hintHi[:0], k...)
 		hiOK = ke == nil
 	})
-	t.hintBounds = loOK && hiOK
+	t.hintBounds = err == nil && loOK && hiOK
 }

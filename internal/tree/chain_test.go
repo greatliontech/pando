@@ -14,7 +14,7 @@ import (
 func chainOf(t *testing.T, tr *Tree, b []byte) []node.UnitID {
 	t.Helper()
 	var ids []node.UnitID
-	sid, has := tr.bb.Sidecar(&tr.cfg, b)
+	sid, has := sidecar(tr.bb, &tr.cfg, b)
 	for has {
 		if len(ids) > maxSidecarWalk {
 			t.Fatal("chain walk runaway")
@@ -52,7 +52,7 @@ func branchChains(t *testing.T, tr *Tree) map[node.UnitID][]node.UnitID {
 		out[id] = chainOf(t, tr, b)
 		kids := []node.UnitID{tr.branch.Ptr0(&tr.cfg, b)}
 		var kb []byte
-		tr.branch.DecodeAll(&tr.cfg, b, &kb, func(s node.Sep) {
+		decodeSeps(tr.branch, &tr.cfg, b, &kb, func(s node.Sep) {
 			kids = append(kids, s.Ptr)
 		})
 		for _, kid := range kids {

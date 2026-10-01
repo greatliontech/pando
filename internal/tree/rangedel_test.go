@@ -510,10 +510,10 @@ func TestDeleteRangeKeepsPassThroughMessages(t *testing.T) {
 			if node.TypeOf(b) != (node.BranchBuffered{}).Type() {
 				return false
 			}
-			if node.Count(b) == 0 && tr.bb.BufferCount(&tr.cfg, b) > 0 {
+			if node.Count(b) == 0 && bufferCount(tr.bb, &tr.cfg, b) > 0 {
 				return true
 			}
-			id = tr.branch.Descend(&tr.cfg, b, []byte(lowSurv[0]), tr.tc)
+			id = descend(tr.branch, &tr.cfg, b, []byte(lowSurv[0]), tr.tc)
 		}
 	}
 	gen := 0
@@ -541,9 +541,9 @@ func TestDeleteRangeKeepsPassThroughMessages(t *testing.T) {
 		if node.TypeOf(b) != (node.BranchBuffered{}).Type() {
 			return false
 		}
-		n := tr.bb.BufferCount(&tr.cfg, b)
+		n := bufferCount(tr.bb, &tr.cfg, b)
 		for j := 0; j < n; j++ {
-			k := string(tr.bb.BufferAt(&tr.cfg, b, j).Key)
+			k := string(bufferAt(tr.bb, &tr.cfg, b, j).Key)
 			for _, lk := range lowSurv {
 				if k == lk {
 					return true
@@ -740,7 +740,7 @@ func TestDeleteRangeRootCollapseTypesPromotedChild(t *testing.T) {
 			// Delete everything from the first separator up: only
 			// ptr0's subtree survives and the root collapses onto it.
 			var kb []byte
-			sep0 := lc.branch.SepAt(&cfg, root, 0, &kb)
+			sep0 := sepAt(lc.branch, &cfg, root, 0, &kb)
 			lo := bytes.Clone(sep0.Key)
 			child := lc.branch.Ptr0(&cfg, root)
 			cb := m.arenaAt(child)
@@ -788,7 +788,7 @@ func TestDeleteRangeRootCollapseStopsAtLinkedSidecar(t *testing.T) {
 		t.Fatal("test premise broken: the root is not a buffered branch over several children")
 	}
 	var kb []byte
-	lo := bytes.Clone(bb.SepAt(&cfg, root, 0, &kb).Key)
+	lo := bytes.Clone(sepAt(bb, &cfg, root, 0, &kb).Key)
 	child := bb.Ptr0(&cfg, root)
 	if node.TypeOf(m.arenaAt(child)) != (node.LeafInterleaved{}).Type() {
 		t.Fatal("test premise broken: ptr0's child is not a leaf (the fixture outgrew two levels)")
@@ -804,7 +804,7 @@ func TestDeleteRangeRootCollapseStopsAtLinkedSidecar(t *testing.T) {
 	}
 	sideID, side := m.AllocRun(1)
 	node.InitSidecar(&cfg, side)
-	if !bb.SetSidecar(&cfg, cb, side, sideID) {
+	if !setSidecar(bb, &cfg, cb, side, sideID) {
 		t.Fatal("link refused")
 	}
 	if err := tr.DeleteRange(lo, nil); err != nil {
@@ -816,7 +816,7 @@ func TestDeleteRangeRootCollapseStopsAtLinkedSidecar(t *testing.T) {
 	if m.retired[child] != 0 {
 		t.Fatal("the collapse retired the linked child")
 	}
-	if _, has := bb.Sidecar(&cfg, m.Unit(child)); !has {
+	if _, has := sidecar(bb, &cfg, m.Unit(child)); !has {
 		t.Fatal("the child's sidecar link did not survive")
 	}
 }

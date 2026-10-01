@@ -226,7 +226,7 @@ func TestCursorMaterializationChokePoint(t *testing.T) {
 	}
 	var keyHead node.UnitID
 	var kb []byte
-	tr.leaf.DecodeAll(&cfg, m.Unit(tr.Root()), &kb, func(k, v []byte, ke *node.KeyExtentRef, ve *node.ExtentRef) {
+	decodeAll(tr.leaf, &cfg, m.Unit(tr.Root()), &kb, func(k, v []byte, ke *node.KeyExtentRef, ve *node.ExtentRef) {
 		if ke != nil {
 			keyHead = ke.Page
 		}
@@ -438,7 +438,7 @@ func TestNextLogicalSpansLeaves(t *testing.T) {
 		}
 		rec(lc.branch.Ptr0(&cfg, b))
 		var kb []byte
-		lc.branch.DecodeAll(&cfg, b, &kb, func(s node.Sep) { rec(s.Ptr) })
+		decodeSeps(lc.branch, &cfg, b, &kb, func(s node.Sep) { rec(s.Ptr) })
 	}
 	rec(tr.Root())
 	if leaves < 3 {

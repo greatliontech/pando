@@ -32,7 +32,7 @@ func walkBuffered(t *testing.T, tr *Tree, visit func(branch []byte, chain []node
 			return
 		}
 		var chain []node.ChainPage
-		if sid, has := tr.bb.Sidecar(&tr.cfg, b); has {
+		if sid, has := sidecar(tr.bb, &tr.cfg, b); has {
 			pages, err := tr.chain(sid)
 			if err != nil {
 				t.Fatalf("chain walk from %d: %v", sid, err)
@@ -42,7 +42,7 @@ func walkBuffered(t *testing.T, tr *Tree, visit func(branch []byte, chain []node
 		visit(b, chain)
 		kids := []node.UnitID{tr.branch.Ptr0(&tr.cfg, b)}
 		var kb []byte
-		tr.branch.DecodeAll(&tr.cfg, b, &kb, func(s node.Sep) { kids = append(kids, s.Ptr) })
+		decodeSeps(tr.branch, &tr.cfg, b, &kb, func(s node.Sep) { kids = append(kids, s.Ptr) })
 		for _, kid := range kids {
 			rec(kid, depth+1)
 		}
@@ -57,9 +57,9 @@ func bufferedMsgTotal(t *testing.T, tr *Tree) int {
 	t.Helper()
 	total := 0
 	walkBuffered(t, tr, func(b []byte, chain []node.ChainPage) {
-		total += tr.bb.BufferCount(&tr.cfg, b)
+		total += bufferCount(tr.bb, &tr.cfg, b)
 		for _, cp := range chain {
-			total += node.SidecarCount(&tr.cfg, cp.Buf)
+			total += sidecarCount(&tr.cfg, cp.Buf)
 		}
 	})
 	return total
@@ -615,7 +615,7 @@ func TestBufferedNestedSplitResidue(t *testing.T) {
 	// B's window must be dead for m1's size, or it absorbs the message
 	// instead of cascading: probe destructively on a page copy.
 	probe := bytes.Clone(Bbuf)
-	if bb.AppendMessage(&cfg, probe, node.Msg{Op: 1, Key: []byte(fmt.Sprintf("%s%04d", lshared, 241)), Val: bytes.Repeat([]byte{'x'}, 400)}) {
+	if appendMessage(bb, &cfg, probe, node.Msg{Op: 1, Key: []byte(fmt.Sprintf("%s%04d", lshared, 241)), Val: bytes.Repeat([]byte{'x'}, 400)}) {
 		t.Fatal("fixture drift: B's window absorbed an m1-sized message")
 	}
 	// Stage two messages: m1 cascades into B; m2 is the residue
@@ -626,11 +626,11 @@ func TestBufferedNestedSplitResidue(t *testing.T) {
 	// A fat value makes m1's entry unfittable in the full leaf: the
 	// apply MUST split.
 	m1v := string(bytes.Repeat([]byte{'x'}, 400))
-	if !bb.AppendMessage(&cfg, Rbuf, node.Msg{Op: 1, Key: []byte(m1k), Val: []byte(m1v)}) {
+	if !appendMessage(bb, &cfg, Rbuf, node.Msg{Op: 1, Key: []byte(m1k), Val: []byte(m1v)}) {
 		t.Fatal("fixture drift: R window cannot hold message one — retune, never retire (this is the lost-write regression net)")
 	}
 	oracle[m1k] = m1v
-	if !bb.AppendMessage(&cfg, Rbuf, node.Msg{Op: 1, Key: []byte(m2k), Val: []byte("y")}) {
+	if !appendMessage(bb, &cfg, Rbuf, node.Msg{Op: 1, Key: []byte(m2k), Val: []byte("y")}) {
 		t.Fatal("fixture drift: R window cannot hold message two — retune, never retire")
 	}
 	oracle[m2k] = "y"
@@ -756,7 +756,7 @@ func TestMergeCursorLevelPriority(t *testing.T) {
 		t.Fatal("mid build")
 	}
 	// The OLDER message for the contested key sits in the mid buffer.
-	if !bb.AppendMessage(&cfg, Mbuf, node.Msg{Op: 1, Key: []byte("b/k"), Val: []byte("old")}) {
+	if !appendMessage(bb, &cfg, Mbuf, node.Msg{Op: 1, Key: []byte("b/k"), Val: []byte("old")}) {
 		t.Fatal("mid append")
 	}
 	l3 := leaf([]string{"z/1"})
@@ -766,10 +766,10 @@ func TestMergeCursorLevelPriority(t *testing.T) {
 	}
 	// The NEWER message for the same key at the root, plus a delete of
 	// a leaf-resident key to pin cross-level delete masking too.
-	if !bb.AppendMessage(&cfg, Rbuf, node.Msg{Op: 1, Key: []byte("b/k"), Val: []byte("new")}) {
+	if !appendMessage(bb, &cfg, Rbuf, node.Msg{Op: 1, Key: []byte("b/k"), Val: []byte("new")}) {
 		t.Fatal("root append")
 	}
-	if !bb.AppendMessage(&cfg, Rbuf, node.Msg{Op: 2, Key: []byte("m/1")}) {
+	if !appendMessage(bb, &cfg, Rbuf, node.Msg{Op: 2, Key: []byte("m/1")}) {
 		t.Fatal("root del append")
 	}
 	tr := NewWriter(cfg, leafL, bb, Rid, m, nil)
@@ -874,24 +874,24 @@ func TestMergeBackwardSources(t *testing.T) {
 		t.Fatal("harness: root not a buffered branch")
 	}
 	bb := node.BranchBuffered{}
-	if bb.BufferCount(&tr.cfg, rootBuf) != 0 {
+	if bufferCount(bb, &tr.cfg, rootBuf) != 0 {
 		// SetSidecar binds only on an empty buffer; the put path drains
 		// on pressure, so empty it directly through the node API.
-		bb.ResetBuffer(&tr.cfg, rootBuf)
+		resetBuffer(bb, &tr.cfg, rootBuf)
 	}
 	sideID, sideBuf := mb.AllocRun(1)
 	clear(sideBuf)
 	node.InitSidecar(&tr.cfg, sideBuf)
-	if !bb.SetSidecar(&tr.cfg, rootBuf, sideBuf, sideID) {
+	if !setSidecar(bb, &tr.cfg, rootBuf, sideBuf, sideID) {
 		t.Fatal("harness: SetSidecar refused")
 	}
 	// One message in-page, then spill it to the sidecar with a newer
 	// one: the backward walk must surface the sidecar-resident key.
 	var sc node.Scratch
-	if !bb.AppendMessage(&tr.cfg, rootBuf, node.Msg{Op: 1, Key: []byte("zzz-via-sidecar"), Val: []byte("sv")}) {
+	if !appendMessage(bb, &tr.cfg, rootBuf, node.Msg{Op: 1, Key: []byte("zzz-via-sidecar"), Val: []byte("sv")}) {
 		t.Fatal("harness: append refused")
 	}
-	if !bb.SpillMessage(&tr.cfg, rootBuf, sideBuf, &sc, node.Msg{Op: 1, Key: []byte("zzz-top"), Val: []byte("newer")}) {
+	if !spillMessage(bb, &tr.cfg, rootBuf, sideBuf, &sc, node.Msg{Op: 1, Key: []byte("zzz-top"), Val: []byte("newer")}) {
 		t.Fatal("harness: spill refused")
 	}
 	tr.gen++ // invalidate cursors; open a fresh one
@@ -924,7 +924,7 @@ func countLeaves(t *testing.T, tr *Tree) int {
 		}
 		n := 0
 		kids := []node.UnitID{tr.branch.Ptr0(&tr.cfg, b)}
-		tr.branch.DecodeAll(&tr.cfg, b, new([]byte), func(s node.Sep) {
+		decodeSeps(tr.branch, &tr.cfg, b, new([]byte), func(s node.Sep) {
 			kids = append(kids, s.Ptr)
 		})
 		for _, k := range kids {
@@ -1025,17 +1025,17 @@ func TestLinkedSidecarAtZeroIsCorrupt(t *testing.T) {
 	if node.TypeOf(rootBuf) != bb.Type() {
 		t.Fatal("harness: root not a buffered branch")
 	}
-	if bb.BufferCount(&tr.cfg, rootBuf) != 0 {
-		bb.ResetBuffer(&tr.cfg, rootBuf)
+	if bufferCount(bb, &tr.cfg, rootBuf) != 0 {
+		resetBuffer(bb, &tr.cfg, rootBuf)
 	}
 	_, sideBuf := mb.AllocRun(1)
 	clear(sideBuf)
 	node.InitSidecar(&tr.cfg, sideBuf)
-	if !bb.SetSidecar(&tr.cfg, rootBuf, sideBuf, 0) {
+	if !setSidecar(bb, &tr.cfg, rootBuf, sideBuf, 0) {
 		t.Fatal("harness: SetSidecar refused a head of 0")
 	}
 	tr.gen++
-	if _, err := tr.mergedRunView(rootBuf); !errors.Is(err, ErrCorrupt) {
+	if _, err := tr.mergedRunView(tr.root, rootBuf); !errors.Is(err, ErrCorrupt) {
 		t.Fatalf("view of a chain linked at unit 0 = %v, want ErrCorrupt", err)
 	}
 	c := tr.Cursor()
@@ -1064,7 +1064,7 @@ func TestQuiescentBranchRefusesBufferState(t *testing.T) {
 	if err := tr.quiescentBranch(page, "test rewrite of"); err != nil {
 		t.Fatalf("an empty, unlinked page refused: %v", err)
 	}
-	if !l.AppendMessage(&cfg, page, node.Msg{Op: 1, Key: []byte("k"), Val: []byte("v")}) {
+	if !appendMessage(l, &cfg, page, node.Msg{Op: 1, Key: []byte("k"), Val: []byte("v")}) {
 		t.Fatal("append refused")
 	}
 	err := tr.quiescentBranch(page, "test rewrite of")
@@ -1074,7 +1074,7 @@ func TestQuiescentBranchRefusesBufferState(t *testing.T) {
 	l.ResetBuffer(&cfg, page)
 	side := make([]byte, cfg.PageSize)
 	node.InitSidecar(&cfg, side)
-	if !l.SetSidecar(&cfg, page, side, 7) {
+	if !setSidecar(l, &cfg, page, side, 7) {
 		t.Fatal("link refused")
 	}
 	err = tr.quiescentBranch(page, "test rewrite of")
@@ -1087,7 +1087,7 @@ func TestQuiescentBranchRefusesBufferState(t *testing.T) {
 	}
 	// The wiring: a forged path whose branch holds a message.
 	l.ResetBuffer(&cfg, page)
-	if !l.AppendMessage(&cfg, page, node.Msg{Op: 1, Key: []byte("k"), Val: []byte("v")}) {
+	if !appendMessage(l, &cfg, page, node.Msg{Op: 1, Key: []byte("k"), Val: []byte("v")}) {
 		t.Fatal("append refused")
 	}
 	path := []level{{id: 9, idx: 0, buf: page}}
