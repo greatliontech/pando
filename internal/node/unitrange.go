@@ -2,7 +2,7 @@ package node
 
 // UnitRange is a half-open [Lo, Hi) range of units — the one shape
 // every window set shares: a relocation target, a defrag circuit's
-// window, a packed-ledger entry, a maintenance step's exclusion.
+// window, a packed-ledger entry.
 type UnitRange struct{ Lo, Hi UnitID }
 
 // Overlaps reports whether the run [lo, hi) overlaps any range of rs,

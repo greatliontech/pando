@@ -447,7 +447,7 @@ func TestUnitMaintJudgeRunVersusTotal(t *testing.T) {
 	base2 := p2.highWater
 	p2.highWater += 16
 	p2.poolAdd(base2, 16)
-	p2.setStepExclusion(base2+4, base2+8)
+	p2.SetCircuitExclusions([]node.UnitRange{{Lo: base2 + 4, Hi: base2 + 8}})
 	if !p2.MaintCanAllocPooled(5, 0) {
 		t.Fatal("the 8-unit subrange past the bar was not admitted — the walk stopped early")
 	}

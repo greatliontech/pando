@@ -19,14 +19,6 @@ independent. (What has landed or been retired is git's history.)
   the same runs to collect; one counting walk, or a collection that
   grows the scratch (the caller's buffer then grows with it), measured
   against the up-front sizing.
-- **The step placement as a sum type**: a step's exclusion is always
-  a bound in production (`SetMaintBound` places `[bound, max)`); the
-  ranged exclusion exists for four pager tests that exercise the
-  servable walk's interior-bar clipping through it, which the
-  circuit's windows exercise in production. Moving those tests onto
-  circuit windows would let the step be a bound plus the best-fit
-  flag, and the hybrid the test helper builds — a ranged exclusion
-  with best-fit — unrepresentable.
 - **Two tiers of read-only refusal**: `internal/tree`'s own write
   guards (second sentinel) are unreachable through the public
   surface behind the root gate — defense-in-depth or collapse. The
@@ -46,7 +38,7 @@ independent. (What has landed or been retired is git's history.)
 
 - **The servable walk's bar fan-out spelled twice**: the pager's
   servable walk (`maintServable`, `internal/pager/pager.go`) visits
-  the active bars — the step's exclusion, else the circuit's
+  the active bars — the compaction bound, else the circuit's
   windows, plus the packed ledger under best-fit — once to advance
   the cursor past every bar containing it and once to cap the run at
   the first bar start past it, the same three-source selection

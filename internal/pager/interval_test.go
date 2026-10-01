@@ -513,12 +513,53 @@ func TestReclaimIntervalProperty(t *testing.T) {
 	}
 }
 
-// TestMaintExcludeClipsPool pins the defrag window's placement bar
+// TestMaintBoundClipsStraddler pins the compaction bound's placement
+// bar on a straddling run (REQ-maint-compact: nothing is placed at or
+// above the target boundary): the run serves only its prefix below
+// the bound — the judge, the pooled pre-flight and the take agree —
+// and nothing past the bound ever serves.
+func TestMaintBoundClipsStraddler(t *testing.T) {
+	p, err := Open("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: newMemVFS()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	id, buf := p.AllocRun(60)
+	buf[0] = 0x01
+	if err := p.Commit(id); err != nil {
+		t.Fatal(err)
+	}
+	p.Snapshot()
+
+	p.SetMaintBound(32)
+	defer p.ClearMaintPlacement()
+	// A run straddling the bound by two units, and one wholly above.
+	setPool(p, []freeRun{{first: 26, n: 8}, {first: 40, n: 4}})
+	if p.poolHas(7) || p.MaintCanAllocPooled(7, 0) {
+		t.Fatal("seven units judged servable: the straddler's six below the bound plus one above")
+	}
+	if _, ok := p.poolTake(7); ok {
+		t.Fatal("poolTake(7) served across the bound")
+	}
+	if !p.poolHas(6) || !p.MaintCanAllocPooled(6, 0) {
+		t.Fatal("the straddler's six-unit prefix below the bound not judged servable")
+	}
+	if id, ok := p.poolTake(6); !ok || id != 26 {
+		t.Fatalf("poolTake(6) = %d,%v, want the straddler's prefix at 26", id, ok)
+	}
+	// Only barred space remains: the straddler's tail at the bound
+	// and the run above it.
+	if _, ok := p.poolTake(1); ok {
+		t.Fatal("poolTake(1) served at or above the bound")
+	}
+}
+
+// TestCircuitWindowClipsPool pins the defrag window's placement bar
 // (REQ-maint-defrag: nothing is allocated into the window being
-// vacated): pool runs inside the exclusion serve nothing, straddlers
+// vacated): pool runs inside the window serve nothing, straddlers
 // serve only their prefix below it, and runs past its end serve
 // fully.
-func TestMaintExcludeClipsPool(t *testing.T) {
+func TestCircuitWindowClipsPool(t *testing.T) {
 	v := newMemVFS()
 	p, err := Open("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: v})
 	if err != nil {
@@ -535,8 +576,8 @@ func TestMaintExcludeClipsPool(t *testing.T) {
 	}
 	p.Snapshot()
 
-	p.setStepExclusion(28, 36)
-	defer p.ClearMaintPlacement()
+	p.SetCircuitExclusions([]node.UnitRange{{Lo: 28, Hi: 36}})
+	defer p.SetCircuitExclusions(nil)
 	setPool(p, []freeRun{{first: 40, n: 4}, {first: 26, n: 8}})
 
 	// In-window space must never serve: the straddler's in-window
@@ -552,10 +593,10 @@ func TestMaintExcludeClipsPool(t *testing.T) {
 	if _, ok := p.poolTake(3); ok {
 		t.Fatal("poolTake(3) served — only in-window space (or a 2-page prefix remnant) remains")
 	}
-	// Clearing the exclusion restores in-window space: the lowest
+	// Clearing the window restores in-window space: the lowest
 	// remaining run is the straddler's remnant at 28, previously
 	// unservable.
-	p.ClearMaintPlacement()
+	p.SetCircuitExclusions(nil)
 	if id, ok := p.poolTake(4); !ok || id != 28 {
 		t.Fatalf("post-clear poolTake(4) = %d,%v, want the previously excluded 28", id, ok)
 	}

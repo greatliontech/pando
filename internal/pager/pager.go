@@ -1461,25 +1461,38 @@ func (p *Pager) applyShrink() {
 	p.pendingShrink = 0
 }
 
-// stepPlacement is one maintenance step's placement, held whole: the
-// exclusion [excl.Lo, excl.Hi), when set (excl.Hi != 0), bars reuse
-// allocation from handing back ids inside it — a compaction step's
-// target boundary (REQ-maint-compact; open-ended to the top); and
-// bestFit, while set (a defrag step), makes poolTake prefer the
-// SMALLEST fitting run instead of the lowest, so relocation
-// destinations fill stranded singles first and never break a
-// contiguous run while a smaller one fits — the non-undo clause of
-// REQ-maint-defrag (a step's placement must not dismantle the
-// contiguity earlier packs created) — and, through the servable
-// walk, bars the packed ledger from the step's own placement. The
-// two compose by precedence in that walk: a set exclusion is the
-// compaction exemption and displaces the circuit's window bar; the
-// ledger bar rides best-fit alone. A step sets its placement once
-// and clears it with the step; the zero value places nothing.
+// stepPlacement is one maintenance step's placement, held whole: a
+// sum of the step kinds, so no step composes two. A compaction step
+// bars reuse allocation from handing back ids at or above its bound
+// — its target boundary (REQ-maint-compact; open-ended to the top).
+// A defrag slice places best-fit: poolTake prefers the SMALLEST
+// fitting run instead of the lowest, so relocation destinations fill
+// stranded singles first and never break a contiguous run while a
+// smaller one fits — the non-undo clause of REQ-maint-defrag (a
+// step's placement must not dismantle the contiguity earlier packs
+// created) — and, through the servable walk, the packed ledger is
+// barred from the slice's own placement. The kinds compose with the
+// circuit's window bar by precedence in that walk: a compaction
+// bound is the compaction exemption and displaces the circuit's
+// windows; the ledger bar rides the defrag kind alone. A step sets
+// its placement once and clears it with the step; the zero value
+// places nothing.
 type stepPlacement struct {
-	excl    node.UnitRange
-	bestFit bool
+	kind  stepKind
+	bound node.UnitID // stepCompaction's boundary; unused by the other kinds
 }
+
+// stepKind names the maintenance step a placement serves.
+type stepKind uint8
+
+const (
+	stepNone       stepKind = iota // no step: nothing barred, lowest-first
+	stepCompaction                 // reuse barred at or above the bound
+	stepDefrag                     // best-fit placement, the packed ledger barred
+)
+
+// bestFit reports whether the step places best-fit — a defrag slice.
+func (s stepPlacement) bestFit() bool { return s.kind == stepDefrag }
 
 // SetMaintBound makes the step a compaction step: reuse allocation
 // is barred from ids at or above bound. ClearMaintPlacement lifts
@@ -1490,7 +1503,7 @@ type stepPlacement struct {
 // as needed — the step's pre-flight check before each relocation
 // item (extra carries the walk's ancestor-shadow reservation).
 func (p *Pager) SetMaintBound(bound node.UnitID) {
-	p.step = stepPlacement{excl: node.UnitRange{Lo: bound, Hi: ^node.UnitID(0)}}
+	p.step = stepPlacement{kind: stepCompaction, bound: bound}
 }
 
 func (p *Pager) ClearMaintPlacement() { p.step = stepPlacement{} }
@@ -1500,7 +1513,7 @@ func (p *Pager) ClearMaintPlacement() { p.step = stepPlacement{} }
 // never lowest-first, which would break packs. Cleared by
 // ClearMaintPlacement. The circuit's cross-batch window bar is
 // SetCircuitExclusions, not step state.
-func (p *Pager) SetBestFitPlacement() { p.step = stepPlacement{bestFit: true} }
+func (p *Pager) SetBestFitPlacement() { p.step = stepPlacement{kind: stepDefrag} }
 
 // maintServable returns the FIRST servable subrange [s, e) of the
 // candidate range [first, hi) under the bars binding this allocation
@@ -1514,8 +1527,8 @@ func (p *Pager) SetBestFitPlacement() { p.step = stepPlacement{bestFit: true} }
 // edge, re-creating the whole-log chase over free space the spec
 // never barred. s == e means nothing servable.
 func (p *Pager) maintServable(first, hi node.UnitID) (node.UnitID, node.UnitID) {
-	excl, bestFit := p.step.excl, p.step.bestFit
-	if excl.Hi == 0 && len(p.circuitExcl) == 0 && !(bestFit && len(p.packed) > 0) {
+	bounded, bestFit := p.step.kind == stepCompaction, p.step.bestFit()
+	if !bounded && len(p.circuitExcl) == 0 && !(bestFit && len(p.packed) > 0) {
 		return first, hi
 	}
 	// Advance s past every bar containing it (repeat until stable —
@@ -1531,8 +1544,8 @@ func (p *Pager) maintServable(first, hi node.UnitID) (node.UnitID, node.UnitID) 
 				changed = true
 			}
 		}
-		if excl.Hi != 0 {
-			advance(excl.Lo, excl.Hi)
+		if bounded {
+			advance(p.step.bound, ^node.UnitID(0))
 		} else {
 			for _, r := range p.circuitExcl {
 				advance(r.Lo, r.Hi)
@@ -1553,8 +1566,8 @@ func (p *Pager) maintServable(first, hi node.UnitID) (node.UnitID, node.UnitID) 
 			e = lo
 		}
 	}
-	if excl.Hi != 0 {
-		capAt(excl.Lo)
+	if bounded {
+		capAt(p.step.bound)
 	} else {
 		for _, r := range p.circuitExcl {
 			capAt(r.Lo)

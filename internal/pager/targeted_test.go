@@ -148,11 +148,11 @@ func TestPoolHasJudgesServability(t *testing.T) {
 	if !p.poolHas(4) {
 		t.Fatal("unclipped 4-run not reported servable")
 	}
-	p.setStepExclusion(x, x+4)
+	p.SetCircuitExclusions([]node.UnitRange{{Lo: x, Hi: x + 4}})
 	if p.poolHas(4) {
 		t.Fatal("barred run reported servable — the chase would stop on a run poolTake refuses")
 	}
-	p.ClearMaintPlacement()
+	p.SetCircuitExclusions(nil)
 
 	setPool(p, []freeRun{{first: p.highWater - 2, n: 4}})
 	if p.poolHas(4) {

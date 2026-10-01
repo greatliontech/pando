@@ -126,9 +126,9 @@ bindings {
   content_hash: "d8e4919f4f28564dc45aa15f824ff8f27b1b842860d6c8db22fe92946a06a3e0"
   source_hash: "1020358ac2a0a47b6fd4540d3e9ba447f925547841bc0b999f5b31df7bfb635f"
   backend: "go"
-  symbol: "github.com/greatliontech/pando/internal/pager.TestMaintExcludeClipsPool"
+  symbol: "github.com/greatliontech/pando/internal/pager.TestCircuitWindowClipsPool"
   role: BINDING_ROLE_TESTS
-  shape_hash: "2f4184ffcbf27a3f093cca38c3bfa11e127b9aeebc1d7280d9c5503acdb71505"
+  shape_hash: "c24d8b12dc9a1ecc2937e9b623809210df0b8da70cbbd18ce7e6b667474bed8e"
 }
 
 bindings {

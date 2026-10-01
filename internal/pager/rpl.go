@@ -750,11 +750,11 @@ func (p *Pager) poolTake(n int) (node.UnitID, bool) {
 		// stalling the chase with eligible entries still listed): the
 		// ordinary path takes the first fitting subrange in address
 		// order; best-fit takes the smallest fitting one.
-		start, fitLen := p.servableFit(r.first, r.n, n, p.step.bestFit)
+		start, fitLen := p.servableFit(r.first, r.n, n, p.step.bestFit())
 		if fitLen == 0 {
 			continue
 		}
-		if !p.step.bestFit {
+		if !p.step.bestFit() {
 			// Sorted order: the first fitting subrange IS the lowest.
 			best, bestStart = i, start
 			break
@@ -774,7 +774,7 @@ func (p *Pager) poolTake(n int) (node.UnitID, bool) {
 	// reaches here for a ledger window — the servable model excludes
 	// packed ranges while the step places best-fit.) The inPacked guard keeps the common
 	// no-overlap take at a binary search, no rebuild.
-	if !p.step.bestFit && p.inPacked(id, id+node.UnitID(n)) {
+	if !p.step.bestFit() && p.inPacked(id, id+node.UnitID(n)) {
 		p.strikePacked(id, id+node.UnitID(n))
 	}
 	// Serve [id, id+n) out of the run, invariant-preservingly: every
