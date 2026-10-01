@@ -7,7 +7,7 @@ a sentinel of its own: `pando` exports `ErrClosed`, `ErrFaulted`,
 `ErrTreeNotFound`, `ErrTreeExists`, `ErrReadOnly`, `ErrUnsorted`,
 `ErrOutOfScope`, `ErrSnapshotClosed`, and nothing for a rotten or
 malformed page. The tree wraps the pager's digest error with `%v`
-(`internal/tree/tree.go`, `page` and `headPage`), so even
+(`internal/tree/tree.go`, `frame`), so even
 `pager.ErrPageDigest` — itself internal — drops out of the chain,
 and the run-digest mismatch in `internal/tree/extent.go` is plain
 `ErrCorrupt` text. `Open` refusing a rotten registry is the same

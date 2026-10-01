@@ -326,48 +326,30 @@ func (t *Tree) poison(err error) error {
 	return err
 }
 
-// page returns node frame id's bytes — the whole runUnits run,
-// digest-verified (the provider dedups to once per committed frame
-// version per open). A nil frame is corruption: the reference points
-// outside the readable extent.
-func (t *Tree) page(id node.UnitID) ([]byte, error) {
+// frame returns the units-long frame at id — digest-verified (the
+// provider dedups to once per committed frame version per open). A
+// nil frame is corruption: the reference points outside the readable
+// extent. The one read every page fetch is built on; the unit count
+// is the frame's geometry — a node frame is runUnits long, an
+// overflow head one unit.
+func (t *Tree) frame(id node.UnitID, units int) ([]byte, error) {
 	if t.cfg.Checksums {
-		if err := t.r.Verify(id, t.runUnits); err != nil {
+		if err := t.r.Verify(id, units); err != nil {
 			return nil, fmt.Errorf("%w: %v", ErrCorrupt, err)
 		}
 	}
-	b := t.r.Run(id, t.runUnits)
+	b := t.r.Run(id, units)
 	if b == nil {
 		return nil, fmt.Errorf("%w: unreadable page %d", ErrCorrupt, id)
 	}
 	return b, nil
 }
 
-// headPage reads an overflow extent HEAD: extent runs are
-// unit-granular for every tree (REQ-format-node-geometry), so the head
-// is one unit — never the tree's node-frame length — and verifies as a
-// one-unit frame (its digest trails the head unit).
-func (t *Tree) headPage(id node.UnitID) ([]byte, error) {
-	if t.cfg.Checksums {
-		if err := t.r.Verify(id, 1); err != nil {
-			return nil, fmt.Errorf("%w: %v", ErrCorrupt, err)
-		}
-	}
-	b := t.r.Run(id, 1)
-	if b == nil {
-		return nil, fmt.Errorf("%w: unreadable page %d", ErrCorrupt, id)
-	}
-	if node.TypeOf(b) != node.PageOverflowHead {
-		return nil, fmt.Errorf("%w: page %d type %#x, want %#x", ErrCorrupt, id, node.TypeOf(b), node.PageOverflowHead)
-	}
-	return b, nil
-}
-
-// typedPage is page plus type-byte rejection: the reader half of the
-// page-type contract — a page whose type byte is not the expected one
-// for this position is an error, never a decode attempt.
-func (t *Tree) typedPage(id node.UnitID, want byte) ([]byte, error) {
-	b, err := t.page(id)
+// typedFrame is frame plus type-byte rejection: the reader half of
+// the page-type contract — a page whose type byte is not the expected
+// one for this position is an error, never a decode attempt.
+func (t *Tree) typedFrame(id node.UnitID, units int, want byte) ([]byte, error) {
+	b, err := t.frame(id, units)
 	if err != nil {
 		return nil, err
 	}
@@ -375,6 +357,22 @@ func (t *Tree) typedPage(id node.UnitID, want byte) ([]byte, error) {
 		return nil, fmt.Errorf("%w: page %d type %#x, want %#x", ErrCorrupt, id, node.TypeOf(b), want)
 	}
 	return b, nil
+}
+
+// page returns node frame id's bytes — the whole runUnits run.
+func (t *Tree) page(id node.UnitID) ([]byte, error) { return t.frame(id, t.runUnits) }
+
+// typedPage is page plus type-byte rejection.
+func (t *Tree) typedPage(id node.UnitID, want byte) ([]byte, error) {
+	return t.typedFrame(id, t.runUnits, want)
+}
+
+// headPage reads an overflow extent HEAD: extent runs are
+// unit-granular for every tree (REQ-format-node-geometry), so the head
+// is one unit — never the tree's node-frame length — and verifies as a
+// one-unit frame (its digest trails the head unit).
+func (t *Tree) headPage(id node.UnitID) ([]byte, error) {
+	return t.typedFrame(id, 1, node.PageOverflowHead)
 }
 
 // nodePage is page plus this tree's two legal node types: the declared

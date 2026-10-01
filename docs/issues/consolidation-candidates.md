@@ -27,11 +27,6 @@ independent. (What has landed or been retired is git's history.)
   over a page and its chain in the node tier, used by the tree and
   by the oracle, would have the oracle exercise the tree's own
   collection rather than a parallel copy.
-- **A unit-sized typed read**: the overflow head's fetch
-  (`internal/tree/tree.go`, `headPage`) spells the typed read over
-  one unit — verify, run, type-check — where `typedPage` does the
-  same over the node frame; a typed read taking its unit count would
-  fold the two.
 - **One sorted-range overlap query**: the relocation walk's window
   membership (`reloWalk.winOverlap`, `internal/tree/maint.go`) and
   the packed ledger's (`inPacked`, `internal/pager/defrag.go`) are

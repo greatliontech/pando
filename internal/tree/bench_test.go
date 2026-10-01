@@ -36,21 +36,32 @@ func benchTree(b *testing.B, lc layoutCase, n int, val func(i int) []byte) (*mem
 }
 
 // BenchmarkTreeGet is the point-get path over a committed tree: descent
-// dispatch, page access, leaf search, value borrow.
+// dispatch, page access, leaf search, value borrow. The extent arm
+// stores every value overflow-backed, so each get pays the head read
+// and the run borrow on top of the descent.
 func BenchmarkTreeGet(b *testing.B) {
+	big := bytes.Repeat([]byte{0x5C}, 2048)
 	for _, lc := range layoutCases()[:2] {
-		b.Run(lc.name, func(b *testing.B) {
-			_, rd, keys := benchTree(b, lc, 100_000, nil)
-			rng := rand.New(rand.NewPCG(1, 2))
-			b.ResetTimer()
-			for i := 0; i < b.N; i++ {
-				k := keys[rng.IntN(len(keys))]
-				v, ok, err := rd.Get(k)
-				if err != nil || !ok || len(v) == 0 {
-					b.Fatalf("get %s: %v %v", k, ok, err)
+		for _, arm := range []struct {
+			name string
+			val  func(i int) []byte
+		}{
+			{lc.name, nil},
+			{lc.name + "/extent", func(int) []byte { return big }},
+		} {
+			b.Run(arm.name, func(b *testing.B) {
+				_, rd, keys := benchTree(b, lc, 100_000, arm.val)
+				rng := rand.New(rand.NewPCG(1, 2))
+				b.ResetTimer()
+				for i := 0; i < b.N; i++ {
+					k := keys[rng.IntN(len(keys))]
+					v, ok, err := rd.Get(k)
+					if err != nil || !ok || len(v) == 0 {
+						b.Fatalf("get %s: %v %v", k, ok, err)
+					}
 				}
-			}
-		})
+			})
+		}
 	}
 }
 
