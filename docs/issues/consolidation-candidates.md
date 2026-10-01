@@ -12,16 +12,25 @@ independent. (What has landed or been retired is git's history.)
 
 ## Code collapses
 
-- **Three collections of buffered runs into a scratch**: the spill's
-  `collect` closure and `DrainSpilled`'s gathering
-  (`internal/node/branch_buffered.go`) and the tree tier's
-  `mergedRunView` (`internal/tree/buffered.go`) each walk a sidecar
-  run (the tree's: every chain run, oldest first) and the in-page
-  run into the scratch's message slice ahead of a merge — the
-  spill's copies key and value bytes into the arena (it rewrites the
-  sidecar it reads from) where the drain's and the tree's borrow the
-  pages; one collection with the copy as an option would serve all
-  three.
+- **A run's trailer read three ways**: the spill's capacity
+  arithmetic and the drain's sizing (`internal/node/branch_buffered.go`)
+  and three tests (`branch_buffered_test.go`'s gap fill and its
+  window-tightness check, `sidecar_test.go`'s capacity-edge arm)
+  read a run's count and used bytes from the trailer separately; one
+  `runMeta(b, hi) (cnt, used)` would serve them. Relatedly, the
+  tree's merged view counts every run (`BufferCount` plus each
+  `SidecarCount`) to size its scratch and then walks the same runs to
+  collect — a live candidate: one counting walk, or a collection that
+  grows the scratch, measured against the up-front sizing before it
+  lands.
+- **`DrainSpilled` has no production caller**: the node tier's
+  depth-1 spilled drain (`internal/node/branch_buffered.go`) is
+  exercised by its tests and the spill benchmark alone — the tree
+  drains every chain through its merged view and the reset
+  primitive. The same shape as the removed in-place separator
+  delete: an operation whose only consumer is its test, with its
+  guard tests pinning refusals nothing production reaches; either
+  the tree adopts it for the depth-1 case or it goes.
 - **Region walks**: `reloWalk.winOverlap`'s window-membership
   bisection (`internal/tree/maint.go`) and `poolExcise`'s range cut
   (`internal/pager/rpl.go`) are structurally similar interval walks —

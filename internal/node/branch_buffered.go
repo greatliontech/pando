@@ -146,6 +146,43 @@ func runAt(b []byte, lo, hi, i int) Msg {
 	return m
 }
 
+// collectRun appends the run's messages over [lo, hi) of b to dst in
+// run order, as views into b — the one collection behind the spill,
+// the spilled drain and the tree tier's merged view.
+func collectRun(dst []Msg, b []byte, lo, hi int) []Msg {
+	for i, n := 0, runCount(b, hi); i < n; i++ {
+		dst = append(dst, runAt(b, lo, hi, i))
+	}
+	return dst
+}
+
+// detachMsgs copies each message's key and value bytes into arena and
+// re-points the message at the copies — for a caller that will
+// overwrite the pages its views borrow (the spill rewrites the
+// sidecar it reads). Returns the arena.
+func detachMsgs(msgs []Msg, arena []byte) []byte {
+	for i := range msgs {
+		m := &msgs[i]
+		ks := len(arena)
+		arena = append(arena, m.Key...)
+		vs := len(arena)
+		arena = append(arena, m.Val...)
+		m.Key, m.Val = arena[ks:vs], arena[vs:]
+	}
+	return arena
+}
+
+// AppendSidecarRun appends the sidecar page's run to dst as views
+// into side — the tree tier's collection of a chain run ahead of its
+// merged view. A page that is not a sidecar appends nothing.
+func AppendSidecarRun(dst []Msg, c *Config, side []byte) []Msg {
+	lo, hi, ok := sidecarRun(c, side)
+	if !ok {
+		return dst
+	}
+	return collectRun(dst, side, lo, hi)
+}
+
 // runRank is the count of the run's messages whose key is <= key —
 // the run's last-<= walk: a new message's insertion rank
 // (after its equals, so arrival order within a key survives the
@@ -330,6 +367,20 @@ func (l BranchBuffered) BufferRead(c *Config, page []byte, key []byte) (Msg, boo
 	return runSearch(page, lo, hi, key)
 }
 
+// AppendBufferRun appends the in-page run to dst as views into page,
+// in run order — the tree tier's collection of the newest run ahead
+// of its merged view. A page without buffer state appends nothing.
+func (l BranchBuffered) AppendBufferRun(c *Config, page []byte, dst []Msg) []Msg {
+	if !owns(page, l.Type()) {
+		return dst
+	}
+	lo, hi, ok := bufWindow(c, page)
+	if !ok {
+		return dst
+	}
+	return collectRun(dst, page, lo, hi)
+}
+
 // BufferAt returns buffered message i (key order, arrival-stable) —
 // read-only iteration for the tree's drain collection and the cursor's
 // merge, which must not mutate committed pages the way the Drain APIs
@@ -337,12 +388,6 @@ func (l BranchBuffered) BufferRead(c *Config, page []byte, key []byte) (Msg, boo
 func (l BranchBuffered) BufferAt(c *Config, page []byte, i int) Msg {
 	lo, hi, _ := bufWindow(c, page)
 	return runAt(page, lo, hi, i)
-}
-
-// SidecarAt returns sidecar message i — the read-only companion to
-// BufferAt for the older run.
-func SidecarAt(c *Config, side []byte, i int) Msg {
-	return runAt(side, sidecarRunLo, c.contentEnd(), i)
 }
 
 // ResetBuffer empties the buffer bookkeeping in place — run cleared,
@@ -473,6 +518,17 @@ func (l BranchBuffered) ClearSidecar(c *Config, page []byte, side []byte) bool {
 // chain link; 0 = chain end).
 const sidecarRunLo = headerSize + 8
 
+// sidecarRun is a sidecar page's run window — the content past the
+// chain link up to the content end — with ok false on a page that is
+// not a typed sidecar: the one guard-and-window behind every sidecar
+// run read, as bufWindow is for the in-page run.
+func sidecarRun(c *Config, side []byte) (lo, hi int, ok bool) {
+	if !owns(side, PageBufferSidecar) {
+		return 0, 0, false
+	}
+	return sidecarRunLo, c.contentEnd(), true
+}
+
 // InitSidecar stamps a fresh sidecar page: the chain link zeroed
 // (chain end) and its run occupying the content region past the link
 // (sidecar pages carry no suffix-bounds pair — their messages are
@@ -505,19 +561,21 @@ func SetSidecarNext(side []byte, id UnitID) bool {
 
 // SidecarCount returns the sidecar run's message count.
 func SidecarCount(c *Config, side []byte) int {
-	if !owns(side, PageBufferSidecar) {
+	_, hi, ok := sidecarRun(c, side)
+	if !ok {
 		return 0
 	}
-	return runCount(side, c.contentEnd())
+	return runCount(side, hi)
 }
 
 // SidecarRead returns the newest sidecar message for key. The in-page
 // run holds strictly newer messages: callers consult BufferRead first.
 func SidecarRead(c *Config, side []byte, key []byte) (Msg, bool) {
-	if !owns(side, PageBufferSidecar) {
+	lo, hi, ok := sidecarRun(c, side)
+	if !ok {
 		return Msg{}, false
 	}
-	return runSearch(side, sidecarRunLo, c.contentEnd(), key)
+	return runSearch(side, lo, hi, key)
 }
 
 // SpillMessage is the append fallback when the in-page run is full: the
@@ -527,15 +585,17 @@ func SidecarRead(c *Config, side []byte, key []byte) (Msg, bool) {
 // cannot absorb the spill or m alone cannot fit the empty in-page
 // window: a drain is required.
 func (l BranchBuffered) SpillMessage(c *Config, page []byte, side []byte, sc *Scratch, m Msg) bool {
-	if !owns(page, l.Type()) || !linked(page) ||
-		!owns(side, PageBufferSidecar) {
+	if !owns(page, l.Type()) || !linked(page) {
+		return false
+	}
+	sideLo, sideHi, ok := sidecarRun(c, side)
+	if !ok {
 		return false
 	}
 	lo, hi, ok := bufWindow(c, page)
 	if !ok {
 		return false
 	}
-	sideLo, sideHi := sidecarRunLo, c.contentEnd()
 	// The retry after the merge appends into an EMPTY in-page run; if
 	// even that cannot hold m, refuse before mutating anything.
 	if lo+msgSize(m) > hi-4-2 {
@@ -548,34 +608,29 @@ func (l BranchBuffered) SpillMessage(c *Config, page []byte, side []byte, sc *Sc
 	if sideLo+sideBytes+inBytes > sideHi-4-2*(sideCnt+inCnt) {
 		return false // sidecar cannot absorb the spill: drain required
 	}
-	// Copy both runs into the arena (the sidecar rewrite would otherwise
-	// read bytes it is overwriting). Capacity is known up front, so the
-	// message views stay stable.
-	need := inBytes + sideBytes
-	if cap(sc.arena) < need {
-		sc.arena = make([]byte, 0, need)
+	// Collect both runs as views, then detach the sidecar's: its
+	// rebuild below overwrites the bytes those views borrow. The
+	// in-page run stays borrowed — the page is written only after the
+	// rebuild has consumed every view (its reset and the appended
+	// message come last), an ordering the borrow depends on. Both
+	// capacities are known up front — the sidecar's used bytes bound
+	// the arena, the counts the message slice — so a warm scratch
+	// spills without allocating.
+	if cap(sc.arena) < sideBytes {
+		sc.arena = make([]byte, 0, sideBytes)
 	}
 	sc.arena = sc.arena[:0]
-	sc.msgs = sc.msgs[:0]
-	collect := func(b []byte, lo, hi, cnt int) (first, n int) {
-		first = len(sc.msgs)
-		for i := 0; i < cnt; i++ {
-			mm := runAt(b, lo, hi, i)
-			ks := len(sc.arena)
-			sc.arena = append(sc.arena, mm.Key...)
-			vs := len(sc.arena)
-			sc.arena = append(sc.arena, mm.Val...)
-			sc.msgs = append(sc.msgs, Msg{Op: mm.Op, Key: sc.arena[ks:vs], Val: sc.arena[vs:]})
-		}
-		return first, cnt
+	if cap(sc.msgs) < sideCnt+inCnt {
+		sc.msgs = make([]Msg, 0, sideCnt+inCnt)
 	}
-	sFirst, sN := collect(side, sideLo, sideHi, sideCnt)
-	iFirst, iN := collect(page, lo, hi, inCnt)
+	sc.msgs = collectRun(sc.msgs[:0], side, sideLo, sideHi)
+	sc.msgs = collectRun(sc.msgs, page, lo, hi)
+	sc.arena = detachMsgs(sc.msgs[:sideCnt], sc.arena)
 	runReset(side, sideHi)
-	if cap(sc.merged) < sN+iN {
-		sc.merged = make([]Msg, 0, sN+iN)
+	if cap(sc.merged) < sideCnt+inCnt {
+		sc.merged = make([]Msg, 0, sideCnt+inCnt)
 	}
-	sc.merged = MergeMsgs(sc.merged[:0], sc.msgs[sFirst:sFirst+sN], sc.msgs[iFirst:iFirst+iN])
+	sc.merged = MergeMsgs(sc.merged[:0], sc.msgs[:sideCnt], sc.msgs[sideCnt:])
 	for _, next := range sc.merged {
 		if !runAppendTail(side, sideLo, sideHi, next) {
 			panic("node: spill merge overflow despite capacity check")
@@ -606,8 +661,11 @@ func (l BranchBuffered) SpillMessage(c *Config, page []byte, side []byte, sc *Sc
 // linked and its chain is depth 1 (both refuse chains — the tree
 // tier owns chain drains); ClearSidecar unlinks it.
 func (l BranchBuffered) DrainSpilled(c *Config, page []byte, side []byte, sc *Scratch, sink func(Msg)) {
-	if !owns(page, l.Type()) || !linked(page) ||
-		!owns(side, PageBufferSidecar) {
+	if !owns(page, l.Type()) || !linked(page) {
+		return
+	}
+	sideLo, sideHi, ok := sidecarRun(c, side)
+	if !ok {
 		return
 	}
 	if SidecarNext(side) != 0 {
@@ -620,7 +678,6 @@ func (l BranchBuffered) DrainSpilled(c *Config, page []byte, side []byte, sc *Sc
 	if !ok {
 		return
 	}
-	sideLo, sideHi := sidecarRunLo, c.contentEnd()
 	inCnt := runCount(page, hi)
 	sideCnt := runCount(side, sideHi)
 	if cap(sc.msgs) < sideCnt+inCnt {
@@ -629,13 +686,8 @@ func (l BranchBuffered) DrainSpilled(c *Config, page []byte, side []byte, sc *Sc
 	if cap(sc.merged) < sideCnt+inCnt {
 		sc.merged = make([]Msg, 0, sideCnt+inCnt)
 	}
-	sc.msgs = sc.msgs[:0]
-	for i := 0; i < sideCnt; i++ {
-		sc.msgs = append(sc.msgs, runAt(side, sideLo, sideHi, i))
-	}
-	for j := 0; j < inCnt; j++ {
-		sc.msgs = append(sc.msgs, runAt(page, lo, hi, j))
-	}
+	sc.msgs = collectRun(sc.msgs[:0], side, sideLo, sideHi)
+	sc.msgs = collectRun(sc.msgs, page, lo, hi)
 	sc.merged = MergeMsgs(sc.merged[:0], sc.msgs[:sideCnt], sc.msgs[sideCnt:])
 	for _, m := range sc.merged {
 		sink(m)

@@ -3,6 +3,7 @@ package node
 import (
 	"bytes"
 	"fmt"
+	"runtime"
 	"sort"
 	"testing"
 )
@@ -472,5 +473,118 @@ func TestRunAppendTailKeepsRunOrder(t *testing.T) {
 	}
 	if !bytes.Equal(tail, searched) {
 		t.Fatal("the runs differ at the capacity edge")
+	}
+}
+
+// TestAppendRunsMatchTheirWalks pins the exported run collections
+// against the per-message accessors: on a buffered page and its linked
+// sidecar each appends exactly the run its accessor walks, in order;
+// on a page of another layout, and a page that is not a sidecar, each
+// appends nothing and returns dst unchanged.
+func TestAppendRunsMatchTheirWalks(t *testing.T) {
+	cfg := sidecarConfig(false)
+	l := BranchBuffered{}
+	page := newBufferedPage(t, cfg)
+	side := newEmptySidecar(cfg)
+	if !l.SetSidecar(cfg, page, side, 3) {
+		t.Fatal("link refused")
+	}
+	sc := &Scratch{}
+	// Feed until the first spill has moved the in-page run into the
+	// sidecar and the page holds the message that spilled it.
+	for i, m := range msgStream(600) {
+		if !l.AppendMessage(cfg, page, m) && !l.SpillMessage(cfg, page, side, sc, m) {
+			t.Fatalf("message %d neither appended nor spilled", i)
+		}
+		if SidecarCount(cfg, side) > 0 && l.BufferCount(cfg, page) > 0 {
+			break
+		}
+	}
+	if SidecarCount(cfg, side) == 0 || l.BufferCount(cfg, page) == 0 {
+		t.Fatal("test premise broken: both runs must hold messages")
+	}
+	same := func(a, b Msg) bool { return a.Op == b.Op && bytes.Equal(a.Key, b.Key) && bytes.Equal(a.Val, b.Val) }
+	prefix := []Msg{{Op: 9, Key: []byte("prefix")}}
+	got := l.AppendBufferRun(cfg, page, prefix)
+	if len(got) != 1+l.BufferCount(cfg, page) || !same(got[0], prefix[0]) {
+		t.Fatalf("buffer run: %d messages after the prefix, want %d", len(got)-1, l.BufferCount(cfg, page))
+	}
+	for i, m := range got[1:] {
+		if !same(m, l.BufferAt(cfg, page, i)) {
+			t.Fatalf("buffer run message %d differs from BufferAt", i)
+		}
+	}
+	got = AppendSidecarRun(prefix, cfg, side)
+	if len(got) != 1+SidecarCount(cfg, side) {
+		t.Fatalf("sidecar run: %d messages after the prefix, want %d", len(got)-1, SidecarCount(cfg, side))
+	}
+	lo, hi, _ := sidecarRun(cfg, side)
+	for i, m := range got[1:] {
+		if !same(m, runAt(side, lo, hi, i)) {
+			t.Fatalf("sidecar run message %d differs from the run", i)
+		}
+	}
+	// Guards: a segregated page through the buffered collection, and a
+	// buffered branch page through the sidecar one, append nothing.
+	seg := poisonedSegregated(t, cfg)
+	if got := l.AppendBufferRun(cfg, seg, prefix); len(got) != 1 {
+		t.Fatalf("a segregated page appended %d messages", len(got)-1)
+	}
+	if got := AppendSidecarRun(prefix, cfg, page); len(got) != 1 {
+		t.Fatalf("a branch page appended %d sidecar messages", len(got)-1)
+	}
+}
+
+// TestSpillDrainWarmScratchAllocatesNothing pins the spill and the
+// spilled drain's steady state: with a scratch grown by two passes
+// over the stream (the page's state at a pass's end differs from its
+// start, so the second pass's spills size the arena the first did
+// not), a further pass — spills and drains included, each counted so
+// the pass provably held both — allocates no heap object at all. The
+// raw malloc counter is read across the whole pass: a per-run
+// average would round a once-per-spill allocation to zero.
+func TestSpillDrainWarmScratchAllocatesNothing(t *testing.T) {
+	cfg := sidecarConfig(false)
+	l := BranchBuffered{}
+	page := newBufferedPage(t, cfg)
+	side := newEmptySidecar(cfg)
+	if !l.SetSidecar(cfg, page, side, 3) {
+		t.Fatal("link refused")
+	}
+	sc := &Scratch{}
+	msgs := msgStream(600)
+	sink := func(Msg) {}
+	var spills, drains int
+	pass := func() {
+		for _, m := range msgs {
+			if l.AppendMessage(cfg, page, m) {
+				continue
+			}
+			if l.SpillMessage(cfg, page, side, sc, m) {
+				spills++
+				continue
+			}
+			l.DrainSpilled(cfg, page, side, sc, sink)
+			drains++
+			if !l.AppendMessage(cfg, page, m) {
+				t.Fatal("append after drain refused")
+			}
+		}
+	}
+	pass() // warm: the scratch grows to the stream's needs …
+	pass() // … and to the second pass's, whose spills differ
+	spills, drains = 0, 0
+	// One P while counting, as testing.AllocsPerRun does: the counter
+	// is process-wide, and a background allocation would be a flake.
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	pass()
+	runtime.ReadMemStats(&after)
+	if spills == 0 || drains == 0 {
+		t.Fatalf("test premise broken: the measured pass spilled %d and drained %d times", spills, drains)
+	}
+	if n := after.Mallocs - before.Mallocs; n != 0 {
+		t.Fatalf("a warm pass with %d spills and %d drains allocated %d heap objects, want 0", spills, drains, n)
 	}
 }

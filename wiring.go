@@ -16,6 +16,9 @@ var (
 	_ tree.Branch = node.BranchPlain{}
 	_ tree.Branch = node.BranchSegregated{}
 	_ tree.Branch = node.BranchBuffered{}
+	// The buffered capability is detected by assertion at reset, so a
+	// layout missing a method would silently lose it — pinned here.
+	_ tree.BufferedBranch = node.BranchBuffered{}
 
 	_ tree.PageWriter = (*pager.Pager)(nil)
 	_ tree.PageReader = (*pager.Snap)(nil)

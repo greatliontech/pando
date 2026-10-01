@@ -126,9 +126,9 @@ type Branch interface {
 // application further down the tree. The tree detects the capability by
 // type assertion at reset and dispatches its write and read paths on
 // it; the message Op vocabulary belongs to the tree. The read-only
-// accessors (BufferCount/BufferAt/BufferRead/Sidecar) never mutate the
-// page; AppendMessage and ResetBuffer mutate and are legal only on
-// writable pages.
+// accessors (BufferCount/BufferAt/AppendBufferRun/BufferRead/Sidecar)
+// never mutate the page; AppendMessage, ResetBuffer and the sidecar
+// operations mutate and are legal only on writable pages.
 type BufferedBranch interface {
 	Branch
 	// AppendMessage buffers m; false means it does not fit (the tree
@@ -139,6 +139,9 @@ type BufferedBranch interface {
 	// BufferAt returns message i in key order, arrival-stable within a
 	// key — read-only.
 	BufferAt(c *node.Config, page []byte, i int) node.Msg
+	// AppendBufferRun appends the in-page run to dst in run order as
+	// views into page — read-only; the collection ahead of a merge.
+	AppendBufferRun(c *node.Config, page []byte, dst []node.Msg) []node.Msg
 	// BufferRead returns the newest in-page message for key.
 	BufferRead(c *node.Config, page []byte, key []byte) (node.Msg, bool)
 	// Sidecar reports a linked sidecar overflow page, holding a run

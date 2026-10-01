@@ -647,15 +647,10 @@ func (t *Tree) mergedRunView(buf []byte) ([]node.Msg, error) {
 	all := t.sc.Msgs(total)
 	bounds := t.sc.Bounds(len(pages) + 1) // each run's end in all, oldest-first
 	for i := len(pages) - 1; i >= 0; i-- {
-		sb := pages[i].buf
-		for j, n := 0, node.SidecarCount(&t.cfg, sb); j < n; j++ {
-			all = append(all, node.SidecarAt(&t.cfg, sb, j))
-		}
+		all = node.AppendSidecarRun(all, &t.cfg, pages[i].buf)
 		bounds = append(bounds, len(all))
 	}
-	for j, n := 0, t.bb.BufferCount(&t.cfg, buf); j < n; j++ {
-		all = append(all, t.bb.BufferAt(&t.cfg, buf, j))
-	}
+	all = t.bb.AppendBufferRun(&t.cfg, buf, all)
 	bounds = append(bounds, len(all))
 	// A linked chain has at least one page, so there is at least one
 	// merge and the result never aliases the scratch.
