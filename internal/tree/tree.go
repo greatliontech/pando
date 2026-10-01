@@ -14,7 +14,15 @@ import (
 // Corrupt input yields an error, never a fault.
 var ErrCorrupt = errors.New("tree: corrupt structure")
 
-// ErrReadOnly reports a mutation attempted through a read view.
+// ErrReadOnly reports a mutation attempted through a read view. The
+// public surface refuses a read-only transaction's writes before any
+// tree is reached; this guard is the belt beneath that gate — a
+// handle built as a reader refuses Put, Delete, DeleteRange, Load and
+// Drop whoever calls them — and a worker group's scoped transaction
+// relies on it: its registry is built as a reader because every
+// registry mutation there becomes an intent for the leader, so a
+// mutation that escaped the intent path fails loudly here instead of
+// landing under a worker root that is never published.
 var ErrReadOnly = errors.New("tree: read-only view")
 
 // ErrPoisoned reports an operation on a tree whose write state is

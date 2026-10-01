@@ -203,9 +203,11 @@ type Tx struct {
 
 	// scope is the declared write scope (nil = unscoped: the whole
 	// database). A scoped transaction may read anything; writes to
-	// trees outside the scope are refused with ErrOutOfScope, and its
-	// registry is a reader over the committed root — creates and drops
-	// are recorded as intents the batch leader replays serially.
+	// trees outside the scope are refused with ErrOutOfScope. Applied
+	// in a worker group (deferRegistry) its registry is a reader over
+	// the committed root — creates and drops are recorded as intents
+	// the batch leader replays serially; applied serially it writes
+	// the registry as any update does.
 	scope   map[string]bool
 	dropped []string
 	created []string

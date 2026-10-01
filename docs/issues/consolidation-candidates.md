@@ -19,16 +19,6 @@ independent. (What has landed or been retired is git's history.)
   the same runs to collect; one counting walk, or a collection that
   grows the scratch (the caller's buffer then grows with it), measured
   against the up-front sizing.
-- **Two tiers of read-only refusal**: `internal/tree`'s own write
-  guards (second sentinel) are unreachable through the public
-  surface behind the root gate — defense-in-depth or collapse. The
-  scoped transaction's registry is one use of the belt: built as a
-  reader because a deferred-registry transaction routes every
-  registry mutation to an intent, so a dropped intent guard would
-  fail loudly as a read-only write instead of vanishing under the
-  never-published worker root; nothing tests the reader shape
-  itself (a writer there measured equivalent), so the belt's
-  disposition here decides whether that shape gets pinned or goes.
 - **Plain branch as a `p == 0` segregated page**: the two branch
   decode bodies differ only by the prefix-assembly arm; the
   unification would collapse the deliberately duplicated decode
@@ -36,6 +26,15 @@ independent. (What has landed or been retired is git's history.)
   direct extraction stays out) without an extracted per-separator
   call.
 
+- **One required-writer accessor behind the tree's write entry
+  points**: the read-only guard is spelled `t.w == nil` at five
+  entry points of `internal/tree` (Put, Delete, DeleteRange, Load,
+  Drop) and absent from the relocation family (Relocate,
+  RelocateRange, RelocateCircuitSlice — a reader there dereferences
+  a nil writer); Touch and SetRoot stay outside the set on purpose,
+  in-memory bookkeeping that writes no page. One accessor that hands
+  out the writer or the refusal would make the guarded set complete
+  by construction.
 - **The servable walk's bar fan-out spelled twice**: the pager's
   servable walk (`maintServable`, `internal/pager/pager.go`) visits
   the active bars — the compaction bound, else the circuit's

@@ -1488,6 +1488,79 @@ func TestScopedOrderWitness(t *testing.T) {
 	db.Close()
 }
 
+// TestScopedRegistryIsAReader pins a worker group's registry shape:
+// the group transaction's registry is a reader over the committed
+// root, so a registry mutation that escaped the intent path — a
+// dropped guard, a direct write — is refused by the tree's own
+// read-only guard instead of landing under a worker root that is
+// never published; the committed registry is untouched after the
+// attempts. Groups form only when concurrent scoped updates with
+// disjoint scopes share a batch, so the closures race in rounds
+// until one runs grouped (the serial fallback's registry is a writer
+// by design: nothing is deferred there).
+func TestScopedRegistryIsAReader(t *testing.T) {
+	db, _ := openTemp(t, Options{})
+	const trees = 8
+	if err := db.Update(func(tx *Tx) error {
+		for i := 0; i < trees; i++ {
+			if _, err := tx.CreateTree(fmt.Sprintf("t%d", i), TreeConfig{}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var grouped, refused atomic.Int64
+	var escaped atomic.Value // the first unexpected outcome of a direct write
+	for round := 0; round < 200 && grouped.Load() == 0; round++ {
+		var wg sync.WaitGroup
+		for i := 0; i < trees; i++ {
+			wg.Add(1)
+			go func(i int) {
+				defer wg.Done()
+				name := fmt.Sprintf("t%d", i)
+				err := db.UpdateScoped([]string{name}, func(tx *Tx) error {
+					if tx.deferRegistry {
+						grouped.Add(1)
+						if err := tx.reg.Put([]byte("escaped"), []byte("x")); errors.Is(err, tree.ErrReadOnly) {
+							refused.Add(1)
+						} else {
+							escaped.CompareAndSwap(nil, fmt.Sprintf("direct registry write in a grouped closure: %v", err))
+						}
+					}
+					tr, err := tx.Tree(name)
+					if err != nil {
+						return err
+					}
+					return tr.Put([]byte(fmt.Sprintf("r%d", round)), []byte("v"))
+				})
+				if err != nil {
+					escaped.CompareAndSwap(nil, fmt.Sprintf("scoped update failed: %v", err))
+				}
+			}(i)
+		}
+		wg.Wait()
+	}
+	if msg := escaped.Load(); msg != nil {
+		t.Fatal(msg)
+	}
+	if grouped.Load() == 0 {
+		t.Fatal("premise: no scoped closure ran in a worker group in 200 rounds")
+	}
+	if refused.Load() != grouped.Load() {
+		t.Fatalf("%d grouped closures, %d refused", grouped.Load(), refused.Load())
+	}
+	if err := db.View(func(tx *Tx) error {
+		if _, ok, err := tx.reg.Get([]byte("escaped")); err != nil || ok {
+			return fmt.Errorf("the escaped registry key is visible: ok=%v err=%v", ok, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // TestScopedRefusalAndIsolation: an out-of-scope write is refused with
 // ErrOutOfScope and does not poison the closure's other work; a
 // failing closure in one group leaves sibling groups' effects
