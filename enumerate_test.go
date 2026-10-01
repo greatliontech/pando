@@ -537,7 +537,7 @@ func TestReservedNamesRefused(t *testing.T) {
 // public surface: an empty interleaved-leaf, plain-branch tree.
 func plantedRecord() tree.RegRecord {
 	l, b, _ := rowsFor(TreeConfig{})
-	return tree.RegRecord{GroupTarget: 16, LeafType: l.persisted, BranchType: b.persisted}
+	return tree.RegRecord{GroupTarget: 16, LeafType: l.impl.Type(), BranchType: b.impl.Type()}
 }
 
 // TestReservedFormsRefusedAtOpen: every reserved-form record that is

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"slices"
 	"testing"
 
@@ -368,34 +369,58 @@ func TestRollbackDeletesAllocRecords(t *testing.T) {
 
 // TestOpenClosesFileOnFailure pins Open's failure-path ownership of
 // the handle it opened itself: a refused file leaves no descriptor
-// behind — the caller gets an error and nothing to close.
+// and no lock behind — the caller gets an error and nothing to close.
+// The descriptor probe is the lowest free descriptor number (POSIX
+// hands out the lowest available), read off a file this test opens
+// and closes: a leaked descriptor moves it up, and the test reads
+// nothing the host changes behind the process's back. Each failed
+// Open gets its own file: a leaked handle keeps the store lock, and
+// a second Open of the same path would then refuse at the lock —
+// before the leak — and hide it; the same-path arm pins exactly that
+// the lock is released. The collector is held off for the test's
+// duration: a leaked *os.File is unreachable once Open returns, and
+// its finalizer would close the descriptor — and release the lock —
+// at the next cycle, masking the leak the test exists to see.
 func TestOpenClosesFileOnFailure(t *testing.T) {
-	if _, err := os.Stat("/proc/self/fd"); err != nil {
-		t.Skip("needs /proc/self/fd to count descriptors")
+	defer debug.SetGCPercent(debug.SetGCPercent(-1))
+	dir := t.TempDir()
+	garbage := func(name string) string {
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, bytes.Repeat([]byte{0xFF}, 8192), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return path
 	}
-	path := filepath.Join(t.TempDir(), "garbage")
-	if err := os.WriteFile(path, bytes.Repeat([]byte{0xFF}, 8192), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	count := func() int {
-		ents, err := os.ReadDir("/proc/self/fd")
+	lowestFree := func() uintptr {
+		f, err := os.Open(dir)
 		if err != nil {
 			t.Fatal(err)
 		}
-		return len(ents)
+		defer f.Close()
+		return f.Fd()
 	}
 	const opens = 10
-	before := count()
+	before := lowestFree()
 	for i := 0; i < opens; i++ {
-		if _, err := Open(path, Options{poisonRecycled: true}); err == nil {
+		if _, err := Open(garbage(fmt.Sprintf("garbage%d", i)), Options{poisonRecycled: true}); err == nil {
 			t.Fatal("Open accepted a file with no valid meta slot")
 		}
 	}
 	// The slack of 2 absorbs unrelated runtime descriptors appearing
 	// mid-test; even a partial leak (some failure paths closing,
 	// others not) exceeds it across 10 Opens.
-	if after := count(); after-before > 2 {
-		t.Fatalf("%d failed Opens grew the descriptor table by %d", opens, after-before)
+	if after := lowestFree(); after > before+2 {
+		t.Fatalf("%d failed Opens moved the lowest free descriptor from %d to %d", opens, before, after)
+	}
+	same := garbage("same")
+	for i := 0; i < opens; i++ {
+		_, err := Open(same, Options{poisonRecycled: true})
+		if err == nil {
+			t.Fatal("Open accepted a file with no valid meta slot")
+		}
+		if errors.Is(err, ErrLocked) {
+			t.Fatalf("open %d of the same refused file = %v: the earlier failure kept the store lock", i, err)
+		}
 	}
 }
 

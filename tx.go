@@ -355,63 +355,77 @@ type Tree struct {
 	t      *tree.Tree
 }
 
-// leafLayouts and branchLayouts are the one mapping between a
-// layout's public name, the byte its registry record persists, and
-// the implementation that serves it: every direction — encoding a
-// configuration, resolving a record, reading a record back as a
-// configuration — is a lookup in the same row, so no direction can
-// disagree with another.
 type leafRow struct {
-	pub       LeafLayout
-	persisted byte
-	impl      tree.Leaf
+	pub  LeafLayout
+	impl tree.Leaf
 }
 
 type branchRow struct {
-	pub       BranchLayout
-	persisted byte
-	impl      tree.Branch
+	pub  BranchLayout
+	impl tree.Branch
 }
 
-var leafLayouts = []leafRow{
-	{LeafInterleaved, node.PageLeafInterleaved, node.LeafInterleaved{}},
-	{LeafSegregated, node.PageLeafSegregated, node.LeafSegregated{}},
+// layoutTable is the one mapping between a layout's public name and
+// the implementation that serves it; the byte a registry record
+// persists is the implementation's own page type (Type()), never a
+// second column that could disagree with it. Every direction —
+// encoding a configuration, resolving a record, reading a record
+// back as a configuration — is a lookup in the same row.
+type layoutTable struct {
+	leaf   [2]leafRow
+	branch [3]branchRow
 }
 
-var branchLayouts = []branchRow{
-	{BranchPlain, node.PageBranchPlain, node.BranchPlain{}},
-	{BranchSegregated, node.PageBranchSegBase, node.BranchSegregated{}},
-	{BranchBuffered, node.PageBranchSegBuffer, node.BranchBuffered{}},
+// layoutRows returns the table by value: a constant in all but name,
+// held by no package-level variable — a package-level slice is
+// writable state a test binary shares with every symbol it measures,
+// and a mutation campaign cannot verify a package around one. (The
+// package's error sentinels are variables too; they are never
+// written, and the tooling treats them as such.)
+func layoutRows() layoutTable {
+	return layoutTable{
+		leaf: [2]leafRow{
+			{LeafInterleaved, node.LeafInterleaved{}},
+			{LeafSegregated, node.LeafSegregated{}},
+		},
+		branch: [3]branchRow{
+			{BranchPlain, node.BranchPlain{}},
+			{BranchSegregated, node.BranchSegregated{}},
+			{BranchBuffered, node.BranchBuffered{}},
+		},
+	}
 }
 
 // rowsFor resolves a configuration's layout names to their rows — the
 // bytes the record persists and the implementations that serve them;
 // an unknown name is the caller's error.
 func rowsFor(cfg TreeConfig) (leafRow, branchRow, error) {
-	li := slices.IndexFunc(leafLayouts, func(r leafRow) bool { return r.pub == cfg.Leaf })
+	rows := layoutRows()
+	li := slices.IndexFunc(rows.leaf[:], func(r leafRow) bool { return r.pub == cfg.Leaf })
 	if li < 0 {
 		return leafRow{}, branchRow{}, fmt.Errorf("pando: unknown leaf layout %d", cfg.Leaf)
 	}
-	bi := slices.IndexFunc(branchLayouts, func(r branchRow) bool { return r.pub == cfg.Branch })
+	bi := slices.IndexFunc(rows.branch[:], func(r branchRow) bool { return r.pub == cfg.Branch })
 	if bi < 0 {
 		return leafRow{}, branchRow{}, fmt.Errorf("pando: unknown branch layout %d", cfg.Branch)
 	}
-	return leafLayouts[li], branchLayouts[bi], nil
+	return rows.leaf[li], rows.branch[bi], nil
 }
 
 // rowsOf resolves a record's layout bytes to their rows — the
 // implementations that serve the tree and the names a handle reads
 // back; a byte naming no layout is a corrupt record.
 func rowsOf(rec tree.RegRecord) (leafRow, branchRow, error) {
-	li := slices.IndexFunc(leafLayouts, func(r leafRow) bool { return r.persisted == rec.LeafType })
+	rows := layoutRows()
+	li := slices.IndexFunc(rows.leaf[:], func(r leafRow) bool { return r.impl.Type() == rec.LeafType })
 	if li < 0 {
 		return leafRow{}, branchRow{}, fmt.Errorf("%w: registry names unknown leaf layout %#x", tree.ErrCorrupt, rec.LeafType)
 	}
-	bi := slices.IndexFunc(branchLayouts, func(r branchRow) bool { return r.persisted == rec.BranchType })
+	bi := slices.IndexFunc(rows.branch[:], func(r branchRow) bool { return r.impl.Type() == rec.BranchType })
 	if bi < 0 {
 		return leafRow{}, branchRow{}, fmt.Errorf("%w: registry names unknown branch layout %#x", tree.ErrCorrupt, rec.BranchType)
 	}
-	return leafLayouts[li], branchLayouts[bi], nil
+	return rows.leaf[li], rows.branch[bi], nil
 }
 
 // serve resolves a registry record into everything a tree needs to be
@@ -619,8 +633,8 @@ func (tx *Tx) CreateTree(name string, cfg TreeConfig) (*Tree, error) {
 	rec := tree.RegRecord{
 		SuffixWidth: uint16(cfg.SuffixWidth),
 		GroupTarget: uint8(cfg.GroupTarget),
-		LeafType:    lrow.persisted,
-		BranchType:  brow.persisted,
+		LeafType:    lrow.impl.Type(),
+		BranchType:  brow.impl.Type(),
 		Policy:      pol,
 		SpillDepth:  cfg.SidecarDepth,
 		NodeSizeExp: cfg.NodeSizeExp,

@@ -7,15 +7,11 @@ import (
 )
 
 // The tree tier declares the interfaces it consumes; the node layouts
-// and the pager satisfy them implicitly. This is the one place
-// conformance is pinned — the packages below never import tree.
+// and the pager satisfy them implicitly — the packages below never
+// import tree. The five layouts' conformance is pinned by the typed
+// layout table (layoutRows); what remains here is the capability no
+// table field asks for and the pager's two roles.
 var (
-	_ tree.Leaf = node.LeafInterleaved{}
-	_ tree.Leaf = node.LeafSegregated{}
-
-	_ tree.Branch = node.BranchPlain{}
-	_ tree.Branch = node.BranchSegregated{}
-	_ tree.Branch = node.BranchBuffered{}
 	// The buffered capability is detected by assertion at reset, so a
 	// layout missing a method would silently lose it — pinned here.
 	_ tree.BufferedBranch = node.BranchBuffered{}

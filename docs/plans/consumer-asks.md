@@ -116,7 +116,7 @@ protodb's hard blocks are 8 and 9; 11 shapes a protodb decision.
       maintenance loop and runBatch's open survivors, with the xxh3
       vouch — since the method runs a campaign at every close-out
       and nothing but forward work was ever weighed against it.
-- [ ] 6. Race-build handle allocation: under the race build tag every reuse site
+- [x] 6. Race-build handle allocation: under the race build tag every reuse site
       allocates fresh — `allocHandle`, `allocTree`, runView's pool
       take, the serial write transaction every unscoped Update
       shares, and the parallel-apply group transaction, which today

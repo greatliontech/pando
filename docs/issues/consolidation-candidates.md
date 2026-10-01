@@ -1,10 +1,10 @@
 # Consolidation candidates surfaced by the collapse pass
 
-Lands: 5 for the code collapses (docs/plans/consumer-asks.md — each
-lands as its own change set, a candidate retired by measurement
-staying documented as deliberate duplication); the three spec-tier
-bullets marked `Lands: 8` land with the Stats and read-only
-contracts frozen together.
+Lands: 8 (docs/plans/consumer-asks.md) — the three spec-tier
+bullets land with the Stats and read-only contracts frozen together.
+The code collapses are closed: every one landed as its own change
+set, or retired by measurement or derivation with the duplication
+documented where it stays, or closed by a structural test.
 
 The structural-collapse opportunities the consolidation pass's
 reviews surfaced and did not land — each self-contained and
@@ -12,7 +12,17 @@ independent. (What has landed or been retired is git's history.)
 
 ## Code collapses
 
-None open: every collapse the pass surfaced landed, retired by
+- **Two enumerations of the page layouts.** The node package's
+  inline-width derivation (`DeriveInlineT`) names the leaf and
+  branch type bytes it knows in its predicates, and the root
+  package's layout table lists the layouts it offers publicly; a
+  layout added to node and not to the table is offered nowhere and
+  nothing says so. Collapse: node exports the enumeration its
+  derivation uses, the root table's test asserts the table covers
+  it. *Lands: when a change set adds a page layout to node
+  (checkable at triage).*
+
+Every other collapse the pass surfaced landed, retired by
 measurement or derivation with the duplication documented where it
 stays, or closed by a structural test.
 
