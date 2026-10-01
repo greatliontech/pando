@@ -12,13 +12,6 @@ independent. (What has landed or been retired is git's history.)
 
 ## Code collapses
 
-- **Plain branch as a `p == 0` segregated page**: the two branch
-  decode bodies differ only by the prefix-assembly arm; the
-  unification would collapse the deliberately duplicated decode
-  twins (each `DecodeAll`'s comment carries the measured reason the
-  direct extraction stays out) without an extracted per-separator
-  call.
-
 - **A writer capability the page-writing helpers hang on**: the
   tree's read-only guard is one function (`writable`,
   `internal/tree/tree.go`) every mutating entry point asks first,

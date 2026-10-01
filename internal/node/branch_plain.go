@@ -10,7 +10,11 @@ import (
 // start, and backward-packed cells of full separator bytes followed by an
 // 8-byte child pointer. Full keys are the latency floor; the layout suits
 // small hot trees where separator minimization already removed most
-// compression opportunity.
+// compression opportunity. It is its own layout, not a segregated page
+// without a prefix: the offset-and-length directory descends faster
+// than the segregated slot-and-heap indirection on every benchmarked
+// corpus, the one storing no prefix included, and the registry is
+// fixed to it.
 //
 // An overflow separator marks bit 15 of its KeyLen record; its cell holds
 // the resident first T bytes, the 12-byte key-extent reference, then the
