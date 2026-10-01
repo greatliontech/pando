@@ -64,7 +64,12 @@ type pinStripe struct {
 }
 
 // Acquire pins the snapshot and returns the stripe the pin landed on;
-// Release must receive the same stripe. Safe for any goroutine.
+// Release must receive the same stripe. A floor scan sums the stripes
+// one at a time, so a release landing on a stripe the scan has not
+// reached, for an acquire made after the scan read its stripe, can
+// count the release without the acquire and undercount a pin still
+// live on a third stripe; paired on one stripe, no stripe a scan
+// reads is ever below zero. Safe for any goroutine.
 func (s *Snap) Acquire() int {
 	i := int(rand.Uint64() & (pinStripes - 1))
 	s.refs[i].v.Add(1)

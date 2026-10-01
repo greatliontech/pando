@@ -489,3 +489,60 @@ func TestCursorAccessorsGateOnMutation(t *testing.T) {
 		t.Fatalf("Value() after mutation: %q", v)
 	}
 }
+
+// TestCursorFailureIsSticky pins the failure half of Valid/Err: a
+// cursor whose read failed stands on nothing, reports the failure
+// through Err, and refuses every later positioning call — a seek
+// into a healthy region included — until the caller opens a fresh
+// cursor. A page's digest failure past the first leaf is the fault;
+// the first leaf stays healthy so the walk fails mid-tree and the
+// later seek has somewhere good to land.
+func TestCursorFailureIsSticky(t *testing.T) {
+	lc := layoutCases()[0]
+	cfg := node.Config{PageSize: 4096, GroupTarget: 16, Checksums: true}
+	m, tr := buildSmallTree(t, cfg, lc, 2000)
+	m.commitAll()
+	var leaves []node.UnitID
+	if err := tr.Reach(func(id node.UnitID, _ int) {
+		if node.TypeOf(m.Unit(id)) == lc.leaf.Type() {
+			leaves = append(leaves, id)
+		}
+	}, func(node.UnitID, int) {}); err != nil {
+		t.Fatal(err)
+	}
+	if len(leaves) < 2 {
+		t.Fatalf("fixture: %d leaves, want several", len(leaves))
+	}
+	for _, id := range leaves[1:] {
+		m.verifyErr[id] = fmt.Errorf("digest mismatch (injected)")
+	}
+	rd := NewReader(cfg, lc.leaf, lc.branch, tr.Root(), m)
+	cur := rd.Cursor()
+	if !cur.First() {
+		t.Fatalf("First on the healthy leaf: %v", cur.Err())
+	}
+	first := append([]byte(nil), cur.Key()...)
+	n := 1
+	for cur.Next() {
+		n++
+	}
+	if cur.Valid() {
+		t.Fatal("a failed walk left the cursor standing on an entry")
+	}
+	if err := cur.Err(); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("walk into the rotten leaf: %d entries, err %v, want ErrCorrupt", n, err)
+	}
+	if n >= 2000 {
+		t.Fatalf("the walk read %d entries past the rotten leaves", n)
+	}
+	if cur.SeekGE(first) || cur.First() || cur.Valid() {
+		t.Fatal("a failed cursor positioned on a healthy page: the failure is not sticky")
+	}
+	if err := cur.Err(); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("Err after the later seeks = %v, want the sticky ErrCorrupt", err)
+	}
+	fresh := rd.Cursor()
+	if !fresh.First() || !bytes.Equal(fresh.Key(), first) {
+		t.Fatalf("a fresh cursor over the healthy leaf: %v", fresh.Err())
+	}
+}

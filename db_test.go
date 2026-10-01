@@ -460,7 +460,13 @@ func TestPinSnapRevalidates(t *testing.T) {
 	if got != s1 {
 		t.Fatal("stable pin returned wrong snap")
 	}
+	if s1.Refs() != 1 {
+		t.Fatalf("stable pin left %d refs, want 1", s1.Refs())
+	}
 	s1.Release(gotStripe)
+	if s1.Refs() != 0 {
+		t.Fatalf("releasing the returned stripe left %d refs", s1.Refs())
+	}
 	// A publication between pin and revalidation: the protocol must
 	// drop the stale pin and land on the newer state.
 	seq := []*pager.Snap{s1, s2, s2}
@@ -1892,18 +1898,10 @@ func TestScopedFailureRetiresShardPages(t *testing.T) {
 func runCoScoped(t *testing.T, db *DB, fns []func() error) bool {
 	t.Helper()
 	pb := db.Stats().ParallelBatches
-	slowStarted := make(chan struct{})
+	release, stalled := stallCommitter(db)
+	time.AfterFunc(100*time.Millisecond, release)
 	var wg sync.WaitGroup
-	wg.Add(1 + len(fns))
-	go func() {
-		defer wg.Done()
-		_ = db.Update(func(tx *Tx) error {
-			close(slowStarted)
-			time.Sleep(100 * time.Millisecond)
-			return nil
-		})
-	}()
-	<-slowStarted
+	wg.Add(len(fns))
 	for _, fn := range fns {
 		go func(fn func() error) {
 			defer wg.Done()
@@ -1913,6 +1911,7 @@ func runCoScoped(t *testing.T, db *DB, fns []func() error) bool {
 		}(fn)
 	}
 	wg.Wait()
+	<-stalled
 	return db.Stats().ParallelBatches > pb
 }
 
@@ -3611,4 +3610,62 @@ func TestFailedSlotBarrierRefusesQueuedUpdates(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// TestScopedCreatesFoldFromEveryWorker pins the group transaction's
+// registry posture: a tree created inside a scoped closure reaches
+// the registry through the leader — as a create intent when it stays
+// empty, through the root fold when it was written — from every
+// worker of a partitioned batch, never through a worker's own
+// registry.
+func TestScopedCreatesFoldFromEveryWorker(t *testing.T) {
+	db, _ := openTemp(t, Options{})
+	defer db.Close()
+	if err := db.Update(func(tx *Tx) error {
+		for _, n := range []string{"a", "b"} {
+			if _, err := tx.CreateTree(n, TreeConfig{}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for attempt := 0; attempt < 20; attempt++ {
+		na, nb := fmt.Sprintf("a%d", attempt), fmt.Sprintf("b%d", attempt)
+		// One worker writes into its new tree (registered by the root
+		// fold), the other leaves it empty (registered by the create
+		// intent alone): both paths must reach the leader.
+		create := func(scope, name string, write bool) func() error {
+			return func() error {
+				return db.UpdateScoped([]string{scope, name}, func(tx *Tx) error {
+					tr, err := tx.CreateTree(name, TreeConfig{})
+					if err != nil || !write {
+						return err
+					}
+					return tr.Put([]byte("k"), []byte(name))
+				})
+			}
+		}
+		ok := runCoScoped(t, db, []func() error{create("a", na, true), create("b", nb, false)})
+		if err := db.View(func(tx *Tx) error {
+			for _, n := range []string{na, nb} {
+				tr, err := tx.Tree(n)
+				if err != nil {
+					return fmt.Errorf("%s after its scoped create: %w", n, err)
+				}
+				v, ok, err := tr.Get([]byte("k"))
+				if err != nil || ok != (n == na) || (ok && string(v) != n) {
+					return fmt.Errorf("%s = %q,%v,%v", n, v, ok, err)
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if ok {
+			return
+		}
+	}
+	t.Fatal("scoped creates never co-batched in 20 attempts")
 }

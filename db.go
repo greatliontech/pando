@@ -759,12 +759,11 @@ func (db *DB) applyParallel(leader *Tx, groups [][]*update) error {
 	var wg sync.WaitGroup
 	for i, g := range groups {
 		sh := db.p.NewShard()
-		gtx := &Tx{}
 		// The group transaction starts write-nothing; each closure gets
 		// EXACTLY its own declared scope — never the group's union,
 		// which would let a closure ride a group-mate's declaration
 		// (and diverge from what the serial fallback refuses).
-		gtx.resetScoped(db, sh, regRoot, seq, map[string]bool{})
+		gtx := newGroupTx(db, sh, regRoot, seq)
 		shards[i], txs[i] = sh, gtx
 		wg.Add(1)
 		go func(g []*update, sh *pager.Shard, gtx *Tx) {

@@ -31,6 +31,12 @@ additional signal for the stall edge, the protodb restatement follows
 pando's shape — the presumption runs engine → consumer exactly as
 with the consensus substrate.
 
+The freeze's deterministic tests also owe the counters their
+mutation-campaign survivors showed unpinned: the applying count
+charged as each update leaves the queue and the batch bound at the
+queue's capacity (the committer's collection loop), and the updates
+count under a partitioned batch (every worker's closures).
+
 Lands: 8 (docs/plans/consumer-asks.md — the freeze is pando's half:
 the write-pressure and reclaim-backlog requirements plus the
 WriteWaiters saturation edge; protodb's admission restatement is

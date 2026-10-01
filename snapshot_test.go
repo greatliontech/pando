@@ -3,6 +3,8 @@ package pando
 import (
 	"errors"
 	"fmt"
+	"github.com/greatliontech/pando/internal/pager"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -287,5 +289,45 @@ func TestSnapshotViewCloseRace(t *testing.T) {
 	}
 	if err := sn.View(func(*Tx) error { return nil }); !errors.Is(err, ErrSnapshotClosed) {
 		t.Fatalf("post-close View: %v, want ErrSnapshotClosed", err)
+	}
+}
+
+// TestSnapshotViewRefusesAfterFault pins the snapshot's read path
+// under the fault latch: a barrier that failed after the snapshot was
+// taken refuses its Views with ErrFaulted, as it refuses every other
+// read, until reopen.
+func TestSnapshotViewRefusesAfterFault(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "db")
+	osv, err := pager.OpenOSVFS(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fv := &faultVFS{VFS: osv}
+	db, err := Open(path, Options{vfs: fv, Anchored: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.Update(func(tx *Tx) error {
+		_, err := tx.CreateTree("t", TreeConfig{})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	sn, err := db.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sn.Close()
+	if err := sn.View(func(tx *Tx) error { _, err := tx.Tree("t"); return err }); err != nil {
+		t.Fatalf("view before the fault: %v", err)
+	}
+	fv.failSync.Store(true)
+	if err := db.Checkpoint(); !errors.Is(err, ErrFaulted) {
+		t.Fatalf("checkpoint under the fault = %v, want ErrFaulted", err)
+	}
+	fv.failSync.Store(false)
+	if err := sn.View(func(*Tx) error { return nil }); !errors.Is(err, ErrFaulted) {
+		t.Fatalf("snapshot view after the fault = %v, want ErrFaulted", err)
 	}
 }

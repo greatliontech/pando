@@ -40,7 +40,11 @@ engine schedules the applies.
 > observe a serial history, always.
 
 **REQ-batch-exactly-once** (invariant): Each update closure MUST be
-invoked exactly once, whether its batch publishes or fails.
+invoked at most once, and exactly once unless the engine refuses the
+update before applying it — at shutdown (ErrClosed) or under the
+fault latch (ErrFaulted) — in which case the refusal is returned and
+the closure is never invoked; whether its batch publishes or fails
+changes nothing about this.
 
 **REQ-batch-failure-isolation** (invariant): A closure that returns an
 error, panics, or leaves a mutation half-applied MUST have no effect

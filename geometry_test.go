@@ -316,3 +316,32 @@ func reachableFrameUnits(t *testing.T, db *DB) int {
 	}
 	return total
 }
+
+// TestNodeConfigCarriesThePolicyBits pins the record-to-configuration
+// mapping of the flush-policy bits and the geometry fields: each
+// policy bit sets exactly its own knob, the node size is the unit
+// shifted by the exponent, and the counts carry over unchanged.
+func TestNodeConfigCarriesThePolicyBits(t *testing.T) {
+	db, _ := openTemp(t, Options{})
+	defer db.Close()
+	base := tree.RegRecord{GroupTarget: 16, SuffixWidth: 3, SpillDepth: 2, NodeSizeExp: 1}
+	for _, c := range []struct {
+		policy       byte
+		fence, drain bool
+	}{
+		{0, false, false},
+		{tree.PolicyFence, true, false},
+		{tree.PolicyDrainFullest, false, true},
+		{tree.PolicyFence | tree.PolicyDrainFullest, true, true},
+	} {
+		rec := base
+		rec.Policy = c.policy
+		cfg := db.nodeConfig(rec)
+		if cfg.BufferFence != c.fence || cfg.DrainFullest != c.drain {
+			t.Errorf("policy %#x: fence %v drain %v, want %v %v", c.policy, cfg.BufferFence, cfg.DrainFullest, c.fence, c.drain)
+		}
+		if cfg.PageSize != db.p.UnitSize()<<1 || cfg.UnitSize != db.p.UnitSize() || cfg.GroupTarget != 16 || cfg.SuffixWidth != 3 || cfg.SpillDepth != 2 {
+			t.Errorf("policy %#x: geometry %+v", c.policy, cfg)
+		}
+	}
+}

@@ -6,9 +6,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
-	"sync"
 	"testing"
-	"time"
 
 	"github.com/greatliontech/pando/internal/tree"
 )
@@ -95,103 +93,6 @@ func TestSwallowedErrorRollsBack(t *testing.T) {
 	}
 }
 
-// TestCloseUpdateRace: Close racing concurrent Updates never strands a
-// waiter — every Update returns (committed or ErrClosed) and Close
-// returns. Regression for the buffered-send-after-drain hang.
-func TestCloseUpdateRace(t *testing.T) {
-	for round := 0; round < 20; round++ {
-		db, _ := openTemp(t, Options{})
-		if err := db.Update(func(tx *Tx) error {
-			_, err := tx.CreateTree("t", TreeConfig{})
-			return err
-		}); err != nil {
-			t.Fatal(err)
-		}
-		var wg sync.WaitGroup
-		for w := 0; w < 4; w++ {
-			wg.Add(1)
-			go func(w int) {
-				defer wg.Done()
-				for i := 0; ; i++ {
-					err := db.Update(func(tx *Tx) error {
-						tr, err := tx.Tree("t")
-						if err != nil {
-							return err
-						}
-						return tr.Put([]byte(fmt.Sprintf("w%d-%d", w, i)), []byte("v"))
-					})
-					if errors.Is(err, ErrClosed) {
-						return
-					}
-					if err != nil {
-						t.Errorf("update: %v", err)
-						return
-					}
-				}
-			}(w)
-		}
-		if err := db.Close(); err != nil {
-			t.Fatal(err)
-		}
-		wg.Wait() // hangs here if a waiter was stranded (test timeout catches it)
-		if err := db.Close(); !errors.Is(err, ErrClosed) {
-			t.Fatalf("second close: %v", err)
-		}
-	}
-}
-
-// TestCloseWaitsForViews: Close must not unmap while a View holds
-// borrowed mapping slices — it blocks until live Views return.
-func TestCloseWaitsForViews(t *testing.T) {
-	db, _ := openTemp(t, Options{})
-	if err := db.Update(func(tx *Tx) error {
-		tr, err := tx.CreateTree("t", TreeConfig{})
-		if err != nil {
-			return err
-		}
-		return tr.Put([]byte("k"), []byte("v"))
-	}); err != nil {
-		t.Fatal(err)
-	}
-	inView := make(chan struct{})
-	release := make(chan struct{})
-	viewDone := make(chan struct{})
-	go func() {
-		defer close(viewDone)
-		_ = db.View(func(tx *Tx) error {
-			tr, err := tx.Tree("t")
-			if err != nil {
-				return err
-			}
-			v, _, _ := tr.Get([]byte("k"))
-			close(inView)
-			<-release
-			if string(v) != "v" { // borrowed slice still alive under a pending Close
-				t.Errorf("borrowed value changed under pending close: %q", v)
-			}
-			return nil
-		})
-	}()
-	<-inView
-	closed := make(chan struct{})
-	go func() { db.Close(); close(closed) }()
-	select {
-	case <-closed:
-		t.Fatal("Close returned under a live View")
-	case <-time.After(100 * time.Millisecond):
-	}
-	close(release)
-	<-viewDone
-	select {
-	case <-closed:
-	case <-time.After(2 * time.Second):
-		t.Fatal("Close did not complete after the View returned")
-	}
-	if err := db.View(func(tx *Tx) error { return nil }); !errors.Is(err, ErrClosed) {
-		t.Fatalf("View after close: %v", err)
-	}
-}
-
 // TestRunDigestCatchesFollowerCorruption: an extent follower corrupted
 // on disk between opens fails the run-digest check on the fresh open —
 // followers carry no page digest of their own, so the run digest is
@@ -245,5 +146,80 @@ func TestRunDigestCatchesFollowerCorruption(t *testing.T) {
 	})
 	if !errors.Is(err, tree.ErrCorrupt) {
 		t.Fatalf("corrupt follower read: %v, want ErrCorrupt", err)
+	}
+}
+
+// TestPoisonKeepsTheFirstFailure pins the transaction's poisoning:
+// a mutating operation's failure is returned to the caller AND
+// recorded, the record keeps the FIRST failure when a later
+// operation fails or succeeds, and an update whose closure swallows
+// the failures is refused with that first failure.
+func TestPoisonKeepsTheFirstFailure(t *testing.T) {
+	db, _ := openTemp(t, Options{})
+	defer db.Close()
+	if err := db.Update(func(tx *Tx) error {
+		for _, n := range []string{"t", "u", "w"} {
+			if _, err := tx.CreateTree(n, TreeConfig{}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	errBoom := errors.New("boom")
+	unsorted := func() func() ([]byte, []byte, bool, error) {
+		keys := [][]byte{[]byte("b"), []byte("a")}
+		i := 0
+		return func() ([]byte, []byte, bool, error) {
+			if i >= len(keys) {
+				return nil, nil, false, nil
+			}
+			k := keys[i]
+			i++
+			return k, []byte("v"), true, nil
+		}
+	}
+	failing := func() ([]byte, []byte, bool, error) { return nil, nil, false, errBoom }
+	err := db.Update(func(tx *Tx) error {
+		tr, err := tx.Tree("t")
+		if err != nil {
+			return err
+		}
+		if err := tr.Load(unsorted()); !errors.Is(err, tree.ErrUnsorted) {
+			return fmt.Errorf("the first failure returned %v to the caller, want ErrUnsorted", err)
+		}
+		// A second, different failure on another tree (the first
+		// tree's own write state is abort-only after its failure).
+		u, err := tx.Tree("u")
+		if err != nil {
+			return err
+		}
+		if err := u.Load(failing); !errors.Is(err, errBoom) {
+			return fmt.Errorf("the second failure returned %v to the caller, want boom", err)
+		}
+		w, err := tx.Tree("w")
+		if err != nil {
+			return err
+		}
+		if err := w.Put([]byte("k"), []byte("v")); err != nil {
+			return fmt.Errorf("a write on a healthy tree after the failures: %v", err)
+		}
+		return nil // swallowed
+	})
+	if !errors.Is(err, tree.ErrUnsorted) || errors.Is(err, errBoom) {
+		t.Fatalf("update with swallowed failures = %v, want the first failure (ErrUnsorted) and not the second", err)
+	}
+	if err := db.View(func(tx *Tx) error {
+		w, err := tx.Tree("w")
+		if err != nil {
+			return err
+		}
+		if _, ok, err := w.Get([]byte("k")); err != nil || ok {
+			return fmt.Errorf("the refused update's healthy write committed: %v %v", ok, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
 }

@@ -2,6 +2,7 @@ package pando
 
 import (
 	"fmt"
+	"github.com/greatliontech/pando/internal/node"
 	"testing"
 	"time"
 )
@@ -730,5 +731,37 @@ func TestWedgeAdvanceTable(t *testing.T) {
 	}
 	if !c.wedgeAdvance(0, other) {
 		t.Fatal("did not fire at the threshold")
+	}
+}
+
+// TestStopClearsABarLeftWithoutACircuit pins the stop's gate on the
+// bar itself: an allocation bar left installed after the circuit
+// that owned it was cleared (a failed completion follow-up) is torn
+// down by the stop, not kept for the process lifetime.
+func TestStopClearsABarLeftWithoutACircuit(t *testing.T) {
+	db, _ := openTemp(t, Options{})
+	defer db.Close()
+	db.p.SetCircuitExclusions([]node.UnitRange{{Lo: db.p.MetaUnitCount() + 8, Hi: db.p.MetaUnitCount() + 12}})
+	if db.defrag != nil || db.p.CircuitExclusionCount() == 0 {
+		t.Fatal("fixture: a bar without a circuit")
+	}
+	db.startMaintenance(MaintenanceOptions{Interval: time.Hour})
+	db.stopMaintenance()
+	if got := db.p.CircuitExclusionCount(); got != 0 {
+		t.Fatalf("stop left %d barred windows with no circuit owning them", got)
+	}
+}
+
+// TestStopWithoutABarIssuesNoUpdate pins the stop's other edge: with
+// no circuit and no bar there is nothing to tear down, and the stop
+// runs no update through the write path.
+func TestStopWithoutABarIssuesNoUpdate(t *testing.T) {
+	db, _ := openTemp(t, Options{})
+	defer db.Close()
+	db.startMaintenance(MaintenanceOptions{Interval: time.Hour})
+	before := db.Stats()
+	db.stopMaintenance()
+	if after := db.Stats(); after.Updates != before.Updates || after.Batches != before.Batches {
+		t.Fatalf("stop with nothing to tear down ran %d updates in %d batches", after.Updates-before.Updates, after.Batches-before.Batches)
 	}
 }

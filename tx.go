@@ -246,9 +246,11 @@ func (tx *Tx) writeRefusal(verb, name string) error {
 // reset re-points the pooled transaction at a view or the write state.
 func (tx *Tx) reset(db *DB, r tree.PageReader, w tree.PageWriter, regRoot node.UnitID, seq uint64) {
 	tx.db, tx.r, tx.w, tx.regRoot, tx.seq = db, r, w, regRoot, seq
-	tx.poisoned = nil
+	// poisoned needs no clearing here: a closure that poisoned the
+	// transaction is a failed closure, and its rollback (restore)
+	// cleared the record; deferRegistry neither: only a group
+	// transaction defers, and those are built fresh (newGroupTx).
 	tx.scope = nil
-	tx.deferRegistry = false
 	tx.dropped = tx.dropped[:0]
 	tx.created = tx.created[:0]
 	if tx.open == nil {
@@ -273,21 +275,15 @@ func (db *DB) resetRegistry(t *tree.Tree, root node.UnitID, r tree.PageReader, w
 	t.ResetReader(cfg, regLeaf, regBranch, root, r)
 }
 
-// resetScoped re-points the transaction at a worker group's shard with
-// a declared write scope: trees write through the shard, the registry
-// is a reader over the committed root, and registry mutations become
-// intents for the leader.
-func (tx *Tx) resetScoped(db *DB, rw tree.PageWriter, regRoot node.UnitID, seq uint64, scope map[string]bool) {
-	tx.db, tx.r, tx.w, tx.regRoot, tx.seq = db, rw, rw, regRoot, seq
-	tx.poisoned = nil
-	tx.scope = scope
-	tx.deferRegistry = true
-	tx.dropped = tx.dropped[:0]
-	tx.created = tx.created[:0]
-	if tx.open == nil {
-		tx.open = map[string]*Tree{}
-	}
+// newGroupTx builds a worker group's transaction over the group's
+// shard with no declared write scope yet — each closure sets exactly
+// its own: trees write through the shard, the registry is a reader
+// over the committed root, and registry mutations become intents for
+// the leader. Built fresh per group, never pooled.
+func newGroupTx(db *DB, rw tree.PageWriter, regRoot node.UnitID, seq uint64) *Tx {
+	tx := &Tx{db: db, r: rw, w: rw, regRoot: regRoot, seq: seq, deferRegistry: true, open: map[string]*Tree{}}
 	db.resetRegistry(&tx.reg, regRoot, rw, nil)
+	return tx
 }
 
 // release returns the transaction's handles to the freelists and

@@ -58,6 +58,11 @@ are reported as the leaf's fault, not served. A rotted registry
 leaf refusing the open outright is the open's walk, not the scrub,
 and stays as it is.
 
+The same fixture — rot planted in the registry after the open
+verified it — serves the sweep's reachability marking: a state whose
+registry walk fails must end the marking with the error and free
+nothing (the walk's error return is unexercised by the suite).
+
 Lands: 7 (docs/plans/consumer-asks.md — its own chunk, a defect
 landed before the contract freeze that types every corruption
 verdict a consumer sees).
