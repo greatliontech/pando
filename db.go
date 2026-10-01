@@ -397,7 +397,12 @@ func (db *DB) View(fn func(*Tx) error) error {
 // keeps it held across fn (the engine's close gate for transient
 // Views, the snapshot's own gate for long-lived ones).
 func (db *DB) runView(s *pager.Snap, fn func(*Tx) error) error {
-	tx := db.viewPool.Get().(*Tx)
+	var tx *Tx
+	if freshHandles {
+		tx = &Tx{}
+	} else {
+		tx = db.viewPool.Get().(*Tx)
+	}
 	tx.reset(db, s, nil, s.Root(), s.Meta().Seq)
 	// Deferred for the same reason the caller's pin release is: the
 	// release poisons every handle the closure opened, so a handle
@@ -407,7 +412,9 @@ func (db *DB) runView(s *pager.Snap, fn func(*Tx) error) error {
 	// reused pages instead.
 	defer func() {
 		tx.release()
-		db.viewPool.Put(tx)
+		if !freshHandles {
+			db.viewPool.Put(tx)
+		}
 	}()
 	return fn(tx)
 }
@@ -787,6 +794,9 @@ func (db *DB) runBatch(batch []*update) {
 	db.stats.batches.Add(1)
 	t0 := time.Now()
 	tx := db.writeTx
+	if freshHandles {
+		tx = &Tx{}
+	}
 	if err := db.p.Faulted(); err != nil {
 		// Queued before the latch, admitted at the queue, refused here:
 		// a closure must not run over pages the failed barrier dropped.
@@ -797,13 +807,18 @@ func (db *DB) runBatch(batch []*update) {
 		return
 	}
 	tx.reset(db, db.p, db.p, db.p.Root(), db.p.Meta().Seq)
-	defer tx.release()
+	// The transaction is released BEFORE any caller is woken: a
+	// closure's caller returning is the handle's end
+	// (REQ-batch-handle-lifetime), so a handle it kept is poisoned by
+	// the time it can use it — a release deferred past the wake-ups
+	// left a window in which the stale handle was live.
 	ckpt := false
 	if groups := partitionScoped(batch); groups != nil {
 		db.stats.parallelBatches.Add(1)
 		if err := db.applyParallel(tx, groups); err != nil {
 			// The fold failed: nothing of this batch may publish.
 			db.p.Abort()
+			tx.release()
 			for _, u := range batch {
 				if u.checkpoint {
 					u.err = err
@@ -869,6 +884,7 @@ func (db *DB) runBatch(batch []*update) {
 		// commit accepted before it, including this batch's.
 		ckptErr = db.p.Checkpoint()
 	}
+	tx.release()
 	for _, u := range batch {
 		if u.checkpoint {
 			u.err = ckptErr

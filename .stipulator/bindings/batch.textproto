@@ -220,3 +220,23 @@ bindings {
   role: BINDING_ROLE_TESTS
   shape_hash: "d2a9e912cb6e50d61981b8ec9e4165c213bb80b03ebdade868b40bbe6cc94ff3"
 }
+
+bindings {
+  requirement_id: "REQ-batch-handle-lifetime"
+  content_hash: "30ab714c03b066db8813f6c5d95ed4787519f20434c28364428c7842f15607f4"
+  source_hash: "92a4028306da972bc4f32e3276ab4eede9cb9b2d2d356fa7afbdae11bb09924b"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestRetainedHandleRefusesUntilReissued"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "64e3e445cef6f676c53be43b286df18f6e0fba119f2b229779a4cd7cbafe281c"
+}
+
+bindings {
+  requirement_id: "REQ-batch-handle-lifetime"
+  content_hash: "30ab714c03b066db8813f6c5d95ed4787519f20434c28364428c7842f15607f4"
+  source_hash: "92a4028306da972bc4f32e3276ab4eede9cb9b2d2d356fa7afbdae11bb09924b"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestUpdateHandlesAreReissued"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "db6fc058f1f25d8604b8c5250413c652a592a16b60a7236c0efbf25f5546e1cc"
+}

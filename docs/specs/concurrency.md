@@ -53,6 +53,28 @@ rollback.
 > closure of the batch — acceptance is reported per closure only
 > after its batch's outcome is known.
 
+**REQ-batch-handle-lifetime** (behavior): The transaction handle a
+closure receives — an update closure's, or a read closure's under
+View or a snapshot's View — and every tree handle it opens through
+it, MUST be valid until the closure returns and no longer: a use
+after the closure returned is outside the contract. The engine does not keep
+such a use safe; it makes it fail where it can — a handle released
+at the closure's end refuses every operation by panic until the
+engine reuses the object, and under the race build (the build every
+consumer's race-enabled test run selects) the engine reuses none,
+so the refusal holds at every later use, where tests run.
+
+> Production pools transactions and tree handles: a closure costs no
+> handle allocation, and a retained handle's
+> refusal lasts only until the pooled object is reissued to a later
+> closure, which revives the stale reference with it. The race build
+> trades the pooling for a deterministic refusal at no production
+> cost. Within one batch the closures share the batch's transaction
+> by construction, so a handle kept across sibling closures of the
+> same batch is live, not refused — unless a sibling dropped its
+> tree, which releases the handle — the contract's boundary is the
+> closure, and the batch's sharing is its own clause.
+
 **REQ-batch-read-your-batch** (behavior): A closure MUST observe
 exactly: the effects of every closure ordered before it by the scope
 ordering, none of any closure ordered after it, and — for each tree

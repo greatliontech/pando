@@ -16,6 +16,16 @@ None open: every collapse the pass surfaced landed, retired by
 measurement or derivation with the duplication documented where it
 stays, or closed by a structural test.
 
+## Performance candidates (measured before they land)
+
+- **A read closure allocates five objects**: a warm View that opens
+  one tree and reads one key allocates five small objects (77 bytes)
+  per closure in production, none of them a handle (the update
+  path's pooling is pinned; the view pool's is the runtime's); the
+  DNS shape drives this path at high QPS, so the five are worth
+  attributing and pricing. *Lands: when an allocation profile of the
+  read closure attributes the five (checkable at triage).*
+
 ## Spec-tier candidates (relayed from reviews; spec wins by default)
 
 - (`Lands: 8`) A read-only-refusal requirement: neither `overview.md` nor

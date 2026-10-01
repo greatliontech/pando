@@ -93,10 +93,6 @@ of its chunks; the active plan is docs/plans/consumer-asks.md.)
   and did not land, plus the pass's relayed spec-tier candidates;
   each independent. *Lands: 5 for the code collapses; the three
   spec-tier bullets at 8 (docs/plans/consumer-asks.md).*
-- **[handle-reuse-poisoning-window](handle-reuse-poisoning-window.md)**
-  — a retained `*Tx`/`*Tree` panics only until its pooled object is
-  reissued; the race build allocates fresh handles so misuse surfaces
-  where tests run, production keeps the pooling. *Lands: 6.*
 - **[deferred-close-out-campaigns](deferred-close-out-campaigns.md)**
   — the unit re-denomination closed with its full-tree campaign
   deferred by user decision; runBatch's 42 deliberately-open

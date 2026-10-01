@@ -292,11 +292,11 @@ func (tx *Tx) resetScoped(db *DB, rw tree.PageWriter, regRoot node.UnitID, seq u
 
 // release returns the transaction's handles to the freelists and
 // poisons the seams, so a retained *Tx or *Tree panics on its next use
-// instead of silently aliasing a later transaction's state — until the
-// pooled object is reissued to a later closure, which revives the
-// stale reference along with it (the handle objects are reused on
-// purpose; see docs/issues/handle-reuse-poisoning-window.md). Handles
-// and borrowed slices must not be retained past the closure.
+// instead of silently aliasing a later transaction's state — in
+// production until the pooled object is reissued to a later closure,
+// which revives the stale reference along with it; under the race
+// build nothing is reissued (REQ-batch-handle-lifetime). Handles and
+// borrowed slices must not be retained past the closure.
 func (tx *Tx) release() {
 	tx.db, tx.r, tx.w = nil, nil, nil
 	for name := range tx.open {
@@ -304,13 +304,17 @@ func (tx *Tx) release() {
 	}
 }
 
-// discard pools an open handle and nils its pointers, so retained
-// references panic deterministically instead of aliasing later state.
+// discard nils an open handle's pointers, so retained references panic
+// instead of aliasing later state, and pools it — the race build keeps
+// nothing, so the freelists stay empty and the allocators never reuse
+// (REQ-batch-handle-lifetime); the one place the build decides.
 func (tx *Tx) discard(name string) {
 	h := tx.open[name]
-	tx.freeT = append(tx.freeT, h.t)
+	if !freshHandles {
+		tx.freeT = append(tx.freeT, h.t)
+		tx.freeH = append(tx.freeH, h)
+	}
 	h.t, h.tx = nil, nil
-	tx.freeH = append(tx.freeH, h)
 	delete(tx.open, name)
 }
 
