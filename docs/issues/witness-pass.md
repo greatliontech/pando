@@ -35,5 +35,5 @@ Until the pass lands, the affected gap records carry the one true
 reason ("built; the witness pass binds the suite and settles the
 witness class") in place of the stale text.
 
-Lands: 7 (docs/plans/consumer-asks.md — its own chunk before the
+Lands: 11 (docs/plans/consumer-asks.md — its own chunk before the
 plan's close-out; the check gate is the acceptance).

@@ -20,4 +20,5 @@ layer — `TestOpenClosesFileOnFailure` reads `/proc/self/fd`
 unstable-oracle rows) carry that marker; the tool's guidance is to
 decide them against an explicit oracle excluding that test.
 
-Lands: user decision (campaign resumption)
+Lands: 5 (docs/plans/consumer-asks.md — the consolidation
+remainder's close-out campaign resumes these)

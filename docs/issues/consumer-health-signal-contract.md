@@ -31,7 +31,7 @@ additional signal for the stall edge, the protodb restatement follows
 pando's shape — the presumption runs engine → consumer exactly as
 with the consensus substrate.
 
-Lands: 5 (docs/plans/consumer-asks.md — the freeze is pando's half:
+Lands: 8 (docs/plans/consumer-asks.md — the freeze is pando's half:
 the write-pressure and reclaim-backlog requirements plus the
 WriteWaiters saturation edge; protodb's admission restatement is
 its own half, filed there).

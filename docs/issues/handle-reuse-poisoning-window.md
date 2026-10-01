@@ -39,6 +39,6 @@ closure is live, not even poisoned, while the group's next closure
 runs; under the race build each closure in a group gets a fresh
 transaction, or the group transaction releases per closure.
 
-Lands: 8 (docs/plans/consumer-asks.md — the race-build allocation
+Lands: 6 (docs/plans/consumer-asks.md — the race-build allocation
 chunk; the comments in tx.go and db.go retarget to the spec's
 closure-lifetime contract at close-out).

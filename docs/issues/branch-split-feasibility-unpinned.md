@@ -38,7 +38,7 @@ split lands inside the interval and both pages build; and one
 where no pivot fits, asserting the refusal. Then the two mutants
 die. Home: the split property suite (`split_pivot_test.go`).
 
-Lands: 10 (docs/plans/consumer-asks.md — the chunk's close-out
+Lands: 5 (docs/plans/consumer-asks.md — the chunk's close-out
 mutation campaign lists these survivors; the fixtures land with the
 campaign's disposition, or the survivors are attested with the
 argument above and this note promoted to the split's comment).

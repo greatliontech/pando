@@ -11,7 +11,7 @@ of its chunks; the active plan is docs/plans/consumer-asks.md.)
   - **[consumer-health-signal-contract](consumer-health-signal-contract.md)**
     — WriteBacklog / ReclaimBacklogUnits frozen as contract with a
     saturation edge; what a consumer keys on them stays the
-    consumer's. *Lands: 5.*
+    consumer's. *Lands: 8.*
   - **[consumer-crash-fault-seam](consumer-crash-fault-seam.md)** —
     the host-level simulation is the seam, no engine hooks; the
     contract statement rides the disk-fault DST axes that pin what
@@ -19,16 +19,16 @@ of its chunks; the active plan is docs/plans/consumer-asks.md.)
   - **[consumer-corruption-sentinel](consumer-corruption-sentinel.md)**
     — a digest or structure fault reaches a consumer as opaque text;
     no public sentinel, no spec clause for the failure mode.
-    *Lands: 5.*
+    *Lands: 8.*
   - **[scrub-registry-leaf-trusted](scrub-registry-leaf-trusted.md)** —
     a registry leaf rotted after the open verified it is decoded by
     the scrub's record walk past the scrub's own frame verdict: a
     decode failure ends the pass short of the trees under the later
-    leaves, anything else serves garbage records. *Lands: 5.*
+    leaves, anything else serves garbage records. *Lands: 7.*
   - **[witness-pass](witness-pass.md)** — 61 gapped requirements,
     45 with a placeholder reason, unbound or example-grade: bind the
     built suite, settle property-versus-example per requirement,
-    retract the gaps. *Lands: 7.*
+    retract the gaps. *Lands: 11.*
   - **[durable-named-snapshots](durable-named-snapshots.md)** —
     persistent pins inside the store file, the copy-on-write-native
     backup form beyond the clone verb (plan chunk 6); a durable term
@@ -86,20 +86,21 @@ of its chunks; the active plan is docs/plans/consumer-asks.md.)
 - **[consolidation-candidates](consolidation-candidates.md)** — the
   collapse opportunities the consolidation pass's reviews surfaced
   and did not land, plus the pass's relayed spec-tier candidates;
-  each independent. *Lands: 10 for the code collapses; the three
-  spec-tier bullets at 5 (docs/plans/consumer-asks.md).*
+  each independent. *Lands: 5 for the code collapses; the three
+  spec-tier bullets at 8 (docs/plans/consumer-asks.md).*
 - **[branch-split-feasibility-unpinned](branch-split-feasibility-unpinned.md)**
   — the branch split's lower pivot bound (the right side builds)
   and its empty-interval refusal are belts no fixture reaches
   (the upper bound is pinned by the segregated byte-balanced
   split); needs the mirror fixture, costly separators on the right.
-  *Lands: 10.*
+  *Lands: 5.*
 - **[handle-reuse-poisoning-window](handle-reuse-poisoning-window.md)**
   — a retained `*Tx`/`*Tree` panics only until its pooled object is
   reissued; the race build allocates fresh handles so misuse surfaces
-  where tests run, production keeps the pooling. *Lands: 8.*
+  where tests run, production keeps the pooling. *Lands: 6.*
 - **[deferred-close-out-campaigns](deferred-close-out-campaigns.md)**
   — the unit re-denomination closed with its full-tree campaign
   deferred by user decision; runBatch's 42 deliberately-open
   survivors, the maintenance loop, and the pager package await
-  resumption (with the xxh3 vouch). *Lands: user decision.*
+  resumption (with the xxh3 vouch). *Lands: 5 (the close-out
+  campaign).*

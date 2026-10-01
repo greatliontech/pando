@@ -58,7 +58,6 @@ are reported as the leaf's fault, not served. A rotted registry
 leaf refusing the open outright is the open's walk, not the scrub,
 and stays as it is.
 
-Lands: 5 (docs/plans/consumer-asks.md — the corruption-sentinel
-chunk decides how every corruption verdict reaches a consumer,
-the scrub report's faults included; the scrub's coverage after a
-registry-leaf fault is decided with it).
+Lands: 7 (docs/plans/consumer-asks.md — its own chunk, a defect
+landed before the contract freeze that types every corruption
+verdict a consumer sees).

@@ -5,19 +5,26 @@ consumer-tree-enumeration and tree-config-readback (recovery:
 `git log --all -- docs/issues/<name>.md`) and the open ones,
 consumer-health-signal-contract.md and consumer-crash-fault-seam.md
 (the engine-side entries protodb's consumption contract filed), plus
-the engine-derived clone verb.
-Each chunk is one change set: Spec-first, the loop, DST gate, perf
-pair + profile slot where a production path moves. Dependency order:
-2 precedes 3 (which reuses 2.2's process-crash arm) and 9; 3–8 are
-otherwise independent; 10 runs ahead of 5.
+the engine-derived clone verb, unified with the consolidation
+ledger's remainder and every issue whose landing derives from first
+principles. Each chunk is one change set: Spec-first, the loop, DST
+gate, perf pair + profile slot where a production path moves.
+Order, derived bottom-up: the consolidation remainder (5) and the
+race-build harness (6) are foundations the later chunks' code and
+tests rest on; the scrub's registry-leaf defect (7) precedes the
+contract freeze (8) that types every failure mode a consumer sees;
+the simulation contract (9) rests on chunk 2's landed fault axes and
+records its clone clause for 10; the witness pass (11) walks the
+specs once they stop moving; close-out (12) ends the plan. protodb's
+hard blocks are 8 and 9; 10 shapes a protodb decision.
 
 - [x] 1. `stipulator check` green: the fleet-sweep reds diagnosed per
       requirement (stale pins re-consented with every bound body
       read, never blanket), every violation row dispositioned; the
-      witness classification the sweep also flagged is chunk 7's.
+      witness classification the sweep also flagged is chunk 11's.
       Folds check-red-fleet-sweep and check-stale-pins-fleet-sweep by
       their own trigger.
-- [ ] 2. DST disk-fault axes, defect first:
+- [x] 2. DST disk-fault axes, defect first:
   - [x] 2.1 triage gate.
   - [x] 2.2 the demonstrations, two schedules, each landing as a pin
         whatever its verdict: (a) anchored — Updates published
@@ -50,7 +57,7 @@ otherwise independent; 10 runs ahead of 5.
         LimitDisk charges logical bytes and never fails a write into
         a hole, and windows are compiled out under the dst tag, so it
         cannot reach the slab path's ENOSPC (raised upstream to godst
-        at the chunk; the edge itself is pinned in chunk 5 through
+        at the chunk; the edge itself is pinned in chunk 8 through
         the vfs seam). The Commit comment claiming space failures
         surface at the grow is corrected (the grow is sparse; the
         disk refuses at a window's fallocate, a slab pwrite, or the
@@ -89,7 +96,54 @@ otherwise independent; 10 runs ahead of 5.
       direct access to a reserved-form name, and Open fails on a
       non-paired reserved-form record. Public-surface break flagged
       (names containing `0x00` are refused; no consumer uses one).
-- [ ] 5. The Stats contract frozen: write pressure in concurrency.md
+- [ ] 5. The consolidation ledger's remainder, each item its own
+      change set through the loop (docs/issues/consolidation-candidates.md,
+      Code collapses — the earlier collapses landed under this chunk's
+      first numbering): the merged run's counting walk (measured
+      against a collection that grows the scratch); the plain branch
+      as a prefixless segregated page (measured — the decode twins'
+      duplication stays deliberate if the unification loses); one
+      required-writer accessor behind the tree's write entry points
+      (the relocation family guarded by construction); the branch
+      split's feasibility fixture (docs/issues/branch-split-feasibility-
+      unpinned.md: the lower pivot bound and the empty-interval
+      refusal reached). A candidate retired by measurement stays
+      documented as deliberate duplication. Close-out: the
+      consolidation scan, and the close-out mutation campaigns the
+      unit re-denomination deferred (docs/issues/deferred-close-out-
+      campaigns.md) resumed here — the pager package, the
+      maintenance loop and runBatch's open survivors, with the xxh3
+      vouch — since the method runs a campaign at every close-out
+      and nothing but forward work was ever weighed against it.
+- [ ] 6. Race-build handle allocation (docs/issues/handle-reuse-
+      poisoning-window.md): under the race build tag every reuse site
+      allocates fresh — `allocHandle`, `allocTree`, runView's pool
+      take, the serial write transaction every unscoped Update
+      shares, and the parallel-apply group transaction, which today
+      stays live across a group's closures and releases only after
+      the group (per-closure allocation or per-closure release under
+      race) — so a handle retained past its closure panics on every
+      use where tests run; production keeps the pooling. A retained-handle test
+      that asserts the panic survives a later closure under race, and
+      the bounded window without it; the race-tagged root suite runs
+      in the chunk's gate.
+- [ ] 7. The scrub trusts no leaf its own verdict rejected
+      (docs/issues/scrub-registry-leaf-trusted.md, a defect): a
+      registry leaf rotted after the open verified it is decoded by
+      the scrub's record walk past the scrub's own frame fault — a
+      decode failure ends the pass short of the trees under the later
+      leaves, anything else serves garbage records. The record walk
+      reports the rejected leaf's records as the leaf's fault, never
+      served, and continues over the leaves after it — the cursor
+      resuming at the branch's next child on a failed leaf, or the
+      scrub walking the registry's branch structure with each leaf
+      its own verification unit; chosen by enumeration at the chunk
+      under the cursor's failure contract (sticky today, relied on by
+      every consumer). Regression: the rot planted in a non-final
+      registry leaf within the open that verified it; the later trees'
+      faults surfaced, the rotten leaf's records reported as its
+      fault. A rotted leaf refusing the open stays the open's walk.
+- [ ] 8. The Stats contract frozen: write pressure in concurrency.md
       (WriteBacklog and a new WriteWaiters, both instantaneous at the
       call, never monotonic; the saturation edge is a caller blocked
       on queue admission, and the engine's own response to
@@ -100,7 +154,14 @@ otherwise independent; 10 runs ahead of 5.
       pwrite, or the data barrier) and by MaxSize — both named, their
       typing decided at the chunk, the disk edge pinned through the
       vfs seam — and its engine-side response is the maintenance loop's objectives; consumer-side
-      levers are pin cadence, churn pacing, loop sizing). The other
+      levers are pin cadence, churn pacing, loop sizing); the
+      corruption verdict's typing decided with those edges — one
+      public sentinel every corruption verdict (read, open, scrub
+      fault) wraps, reachable by errors.Is, the digest-versus-
+      structure distinction beneath it or documented as not offered
+      (docs/issues/consumer-corruption-sentinel.md; new public
+      surface, proposed to the user at the chunk), the head-rot test
+      and the bit-rot schedule retargeted onto it. The other
       comment-only contracts join the same freeze (folds three
       spec-tier bullets of consolidation-candidates.md): the reuse
       counter's served-not-acquired denomination, the
@@ -108,7 +169,17 @@ otherwise independent; 10 runs ahead of 5.
       a View closure's writes. Stats doc restated from the spec;
       deterministic tests per clause; box pair for the Update-path
       counter.
-- [ ] 6. Clone — the physical backup verb: a consistent copy of a
+- [ ] 9. The consumer simulation contract: the spec states that a
+      consumer's simulation drives the real engine through the
+      host-level machinery with no engine hooks — what it may assume
+      over the durable image (REQ-core-recovery, the anchored bound),
+      under injected faults (chunk 2's fault-response contract), and
+      over an offline copy of a closed store; the clause over a clone
+      recorded as a spec-tier invariant landing with chunk 10; the
+      build-tag pattern documented for consumers
+      (docs/issues/consumer-crash-fault-seam.md promoted then
+      deleted at the chunk's close-out).
+- [ ] 10. Clone — the physical backup verb: a consistent copy of a
       LIVE store is producible only by the engine (copy-on-write
       reuse overwrites units in place while the meta slots advance;
       an external copy is sound only of a closed store). Root
@@ -124,8 +195,9 @@ otherwise independent; 10 runs ahead of 5.
       Crash schedule on chunk 2's axes (source untouched; destination
       unopenable or complete); scrub verifies a clone. Perf slot:
       clone cost versus live pages, and source-side space growth
-      under the clone's lagging pin.
-- [ ] 7. The witness pass (docs/issues/witness-pass.md): every gapped
+      under the clone's lagging pin. Lands chunk 9's recorded clone
+      clause.
+- [ ] 11. The witness pass (docs/issues/witness-pass.md): every gapped
       requirement walked once — the existing suite bound where it
       witnesses the clause (bodies read), property drivers or analyzer
       proofs landed for property-class kinds where the for-all claim
@@ -133,47 +205,8 @@ otherwise independent; 10 runs ahead of 5.
       anchors demonstrably suffice, gaps retracted or re-reasoned
       with a checkable trigger; `stipulator check` green with no
       false gap reason left.
-- [ ] 8. Race-build handle allocation (docs/issues/handle-reuse-
-      poisoning-window.md): under the race build tag every reuse site
-      allocates fresh — `allocHandle`, `allocTree`, runView's pool
-      take, the serial write transaction every unscoped Update
-      shares, and the parallel-apply group transaction, which today
-      stays live across a group's closures and releases only after
-      the group (per-closure allocation or per-closure release under
-      race) — so a handle retained past its closure panics on every
-      use where tests run; production keeps the pooling. A retained-handle test
-      that asserts the panic survives a later closure under race, and
-      the bounded window without it; the race-tagged root suite runs
-      in the chunk's gate.
-- [ ] 9. The consumer simulation contract + close-out: the spec states
-      that a consumer's simulation drives the real engine through the
-      host-level machinery with no engine hooks — what it may assume
-      over the durable image (REQ-core-recovery, the anchored bound),
-      under injected faults (chunk 2's fault-response contract), over
-      a clone (chunk 6), and over an offline copy of a closed store;
-      the build-tag pattern documented for consumers. Plan
-      close-out for the plan's own residue: consolidation scan, the
-      crash-seam issue promoted then deleted (each earlier chunk's
-      close-out deletes its own issue), every chunk-numbered `Lands:`
-      retargeted, plan deleted.
-- [ ] 10. The consolidation ledger's code collapses landed, each its
-      own change set through the loop (docs/issues/
-      consolidation-candidates.md, Code collapses): the registry
-      surface (one layout mapping, one registry walk, one served
-      record, a one-pass record walk, one registry construction, the
-      reach walk's own run length, the entry-built tree); the tree
-      writer (one weighted-median pivot, the run searches and the
-      branch split's feasibility bisection on the standard search,
-      the two-run merges and the chain drain's ordered merge on one
-      primitive, the spill's tail append (measured first),
-      kindOfType's unknown-type policy, the
-      behind-cursor refusal's single encoding); the branch layouts
-      (the foreign-page guard predicate, DeleteSep's vestigial
-      return, one bufGeom, the plain branch as a prefixless
-      segregated page — measured before it lands); the pager
-      (ensureGate, maintWindow's frontier clamp, the reclaim
-      counters' verdict-site discipline, the shard reuse verdict, the
-      slot-forging test idiom); the test harness (dirtyWindow,
-      forceSlab); the region walks; the two tiers of read-only
-      refusal (with 5's clause). A candidate retired by measurement
-      stays documented as deliberate duplication.
+- [ ] 12. Plan close-out for the plan's own residue: consolidation
+      scan, every chunk's issue promoted then deleted (each earlier
+      chunk's close-out deletes its own), every chunk-numbered
+      `Lands:` retargeted to a checkable condition or `user
+      decision`, plan deleted.

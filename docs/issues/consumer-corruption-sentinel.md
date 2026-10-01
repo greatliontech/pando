@@ -38,7 +38,7 @@ beneath it or documented as not offered; the spec clause stating
 it; and the head-rot test and the bit-rot schedule retargeted onto
 the public sentinel.
 
-Lands: 5 (docs/plans/consumer-asks.md — the Stats contract chunk,
+Lands: 8 (docs/plans/consumer-asks.md — the Stats contract chunk,
 which already decides the typing of the reclaim backlog's ENOSPC
 and MaxSize edges; the corruption verdict's typing is decided there
 with them, the clause proposed to the user at that chunk).
