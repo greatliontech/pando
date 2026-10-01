@@ -2696,14 +2696,24 @@ func TestWriteBacklogCountsApplying(t *testing.T) {
 	if saw == 0 {
 		t.Fatal("an applying update was invisible to WriteBacklog")
 	}
-	// The clear after publish: an idle engine must not report a
-	// phantom backlog from the last batch. The committer clears
-	// applying after Update returns, so poll bounded.
-	for i := 0; i < 100000 && db.Stats().WriteBacklog != 0; i++ {
-		runtime.Gosched()
-	}
-	if got := db.Stats().WriteBacklog; got != 0 {
-		t.Fatalf("idle engine reports WriteBacklog %d", got)
+	// The clear before the wake: the batch clears its applying count
+	// after publishing and before any caller wakes, so an update that
+	// has returned never reads itself in the backlog — asserted at
+	// once, repeatedly, so a clear that slipped after the wake would
+	// show in some iteration's race.
+	for i := 0; i < 1000; i++ {
+		if err := db.Update(func(tx *Tx) error {
+			tr, err := tx.Tree("t")
+			if err != nil {
+				return err
+			}
+			return tr.Put([]byte("k"), []byte{byte(i)})
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if got := db.Stats().WriteBacklog; got != 0 {
+			t.Fatalf("a returned update reads a backlog of %d (iteration %d)", got, i)
+		}
 	}
 }
 

@@ -450,3 +450,13 @@ bindings {
   role: BINDING_ROLE_TESTS
   shape_hash: "94dc3662554f582aaa5373bf2fd96ef355548514381b5cf256e15a2fc2f2f79e"
 }
+
+bindings {
+  requirement_id: "REQ-format-unit-attribution"
+  content_hash: "0c9f4a5a66290a9d9385d212491170d6cb63e616e313c72722560750e62e0849"
+  source_hash: "973e2c03263f9d2b27c7143c8000c940e1f55632072cba37a0f58e2292b7fb85"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestStatsTreeUnits"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "8fd4f353192d3f0501990ac23f1c108ca86eae46aeb109c7da0f4c39c1122df1"
+}

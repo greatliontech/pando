@@ -119,14 +119,24 @@ type DB struct {
 	// under the slice cap); committer-confined with it.
 	defrag    *defragCircuit
 	defragRot int
-	// sched is the maintenance loop's objective-predicate state
-	// (REQ-maint-loop): the acceleration arming's remaining work
-	// quota. Touched only from the loop goroutine (maintTick) and
-	// from cadenced step closures on the COMMITTER goroutine; the
-	// loop's blocking Update handshake totally orders every touch.
-	// No access may be added outside that handshake — a non-blocking
-	// reader or an async step would be a real race.
-	sched struct{ accelQuota int }
+	// sched is the maintenance tick's scheduling state
+	// (REQ-maint-loop, REQ-maint-loop-failure). accelQuota — the
+	// acceleration arming's remaining work quota — is touched from
+	// the loop goroutine (maintTick; a test calling the tick directly
+	// stands in for it) and from cadenced step closures on the
+	// COMMITTER goroutine, the loop's blocking Update handshake
+	// totally ordering every touch; sweepRefusedAt is the tick's
+	// alone. No access may be added outside that handshake — a
+	// non-blocking reader or an async step would be a real race.
+	sched struct {
+		accelQuota int
+		// sweepRefusedAt is the tick at which a sweep last met a
+		// corruption verdict, 0 for none: the tick re-runs the sweep
+		// at the bootstrap cadence from there, not every tick — the
+		// verdict changes only when the acquirable states do
+		// (REQ-maint-loop-failure).
+		sweepRefusedAt int
+	}
 	// snapGate counts open public Snapshots; Close drains it before
 	// unmapping (REQ-reclaim-close-drain) — a leaked snapshot
 	// surfaces as a hang there, never a torn read.
@@ -176,6 +186,12 @@ type dbStats struct {
 	// (collected off the queue, not yet published) — the in-flight
 	// half of the write backlog.
 	applying atomic.Uint64
+	// waiters counts callers blocked at admission on a full queue —
+	// the saturation edge (REQ-batch-write-pressure).
+	waiters atomic.Uint64
+	// maintErrors counts the background loop's failed operations
+	// (REQ-maint-loop-failure).
+	maintErrors atomic.Uint64
 }
 
 // Stats is a snapshot of the engine's counters. ApplyNanos and
@@ -199,14 +215,16 @@ type Stats struct {
 	PinnedStates    uint64 // distinct committed states those pins hold
 	OldestPinnedSeq uint64 // oldest pinned commit seq; 0 = nothing pinned
 
-	// Write-pressure signals (instantaneous). WriteBacklog counts
-	// updates the engine holds but has not published — queued plus
-	// the batch being applied. ReclaimBacklogUnits counts the
-	// retired-page log's listed units awaiting reuse or release at
-	// the last published state; it grows when churn outruns
-	// reclamation. (What a consumer keys on them is the consumer's
-	// contract to state.)
+	// Write pressure (REQ-batch-write-pressure) and the reclaim
+	// backlog (REQ-reclaim-backlog): instantaneous counts, never
+	// monotonic. WriteBacklog is the updates admitted and not yet
+	// published — queued plus the batch being applied; WriteWaiters
+	// the callers blocked at admission on a full queue, the
+	// saturation edge; ReclaimBacklogUnits the retired-page log's
+	// listed units awaiting reuse or release at the last published
+	// state, pin-blocked included.
 	WriteBacklog        uint64 // updates queued or in the applying batch
+	WriteWaiters        uint64 // callers blocked at admission: the saturation edge
 	ReclaimBacklogUnits uint64 // log-listed units awaiting reuse or release
 	WrittenBytes        uint64 // physical bytes written this open (composed blocks + meta slots)
 
@@ -253,6 +271,7 @@ type Stats struct {
 	ScrubFaults    uint64 // digest mismatches scrubs surfaced
 	RelocatedUnits uint64 // units maintenance relocation vacated (compaction off the tail, defrag out of its window)
 	ReleasedUnits  uint64 // units released by frontier lowering
+	MaintErrors    uint64 // background-loop operations that failed (REQ-maint-loop-failure)
 	MaintSteps     uint64 // compaction/defrag steps run — loop ticks and explicit calls
 	MaintSkips     uint64 // loop ticks the idle cadences declined (no walk, no drain, no commit)
 	MaintTailFree  uint64 // steps whose tail-free probe reported releasable
@@ -487,7 +506,15 @@ func (db *DB) enqueue(u *update) error {
 	}
 	// The send may block on a full queue; the committer is still
 	// draining it (Close cannot shut the gate until this send lands).
-	db.writeq <- u
+	// A caller the queue has no slot for is a waiter — the saturation
+	// edge the consumer reads — until its slot frees; nothing is shed.
+	select {
+	case db.writeq <- u:
+	default:
+		db.stats.waiters.Add(1)
+		db.writeq <- u
+		db.stats.waiters.Add(^uint64(0))
+	}
 	db.gate.exit()
 	<-u.done
 	if u.panicVal != nil {
@@ -577,6 +604,8 @@ func (db *DB) Stats() Stats {
 		RPLUnits:            db.p.RPLUnits(),
 		OpenPins:            pins,
 		WriteBacklog:        uint64(len(db.writeq)) + db.stats.applying.Load(),
+		WriteWaiters:        db.stats.waiters.Load(),
+		MaintErrors:         db.stats.maintErrors.Load(),
 		ReclaimBacklogUnits: db.p.ListedUnits(),
 		WrittenBytes:        db.p.WrittenBytes(),
 		PinnedStates:        states,
@@ -633,8 +662,8 @@ func (db *DB) committer() {
 		}
 		// applying counts each update the moment it leaves the
 		// channel, so the queued-plus-applying sum never dips while
-		// the engine holds work — cleared only after the batch
-		// publishes.
+		// the engine holds work — cleared by the batch itself once it
+		// has published or abandoned, before any caller wakes.
 		db.stats.applying.Add(1)
 		batch := []*update{u}
 		for len(batch) < cap(db.writeq) {
@@ -648,7 +677,6 @@ func (db *DB) committer() {
 		}
 	collected:
 		db.runBatch(batch)
-		db.stats.applying.Store(0)
 	}
 }
 
@@ -823,6 +851,7 @@ func (db *DB) runBatch(batch []*update) {
 	if err := db.p.Faulted(); err != nil {
 		// Queued before the latch, admitted at the queue, refused here:
 		// a closure must not run over pages the failed barrier dropped.
+		db.stats.applying.Store(0)
 		for _, u := range batch {
 			u.err = err
 			close(u.done)
@@ -842,6 +871,7 @@ func (db *DB) runBatch(batch []*update) {
 			// The fold failed: nothing of this batch may publish.
 			db.p.Abort()
 			tx.release()
+			db.stats.applying.Store(0)
 			for _, u := range batch {
 				if u.checkpoint {
 					u.err = err
@@ -908,6 +938,9 @@ func (db *DB) runBatch(batch []*update) {
 		ckptErr = db.p.Checkpoint()
 	}
 	tx.release()
+	// The batch is published (or abandoned): cleared before any caller
+	// wakes, so a returned update never reads itself in the backlog.
+	db.stats.applying.Store(0)
 	for _, u := range batch {
 		if u.checkpoint {
 			u.err = ckptErr

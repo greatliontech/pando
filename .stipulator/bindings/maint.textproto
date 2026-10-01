@@ -300,3 +300,13 @@ bindings {
   role: BINDING_ROLE_TESTS
   shape_hash: "5d85e3dff0de48ef7819e90965bb6e712ebf44619f9f399f4a571d49f9853004"
 }
+
+bindings {
+  requirement_id: "REQ-maint-loop-failure"
+  content_hash: "cb0b16e75f7835324e14878c50d067f2e5a49f15d0675a0eba7dcfd7efd1f5e6"
+  source_hash: "9b1b4ccae95e07745dd02157c69db30224b1b3f2a2b1096a513a10ac1a516fd5"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestLoopCountsFailuresAndRetriesARefusedSweepAtCadence"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "a85ff52657ca2806f35e875497310ae1306b2b7e5b0c8195533e33606ca081a1"
+}

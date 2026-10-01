@@ -229,6 +229,20 @@ public counter reporting storage is denominated in units; a counter
 counting anything else — nodes, runs, segments, windows — says so
 in its name.
 
+**REQ-format-unit-attribution** (behavior): The engine MUST attribute
+its physical writes per tree in units: `TreeUnits` the units each
+named tree produced this open — shadow copies, fresh allocations,
+extent runs — counted at allocation (an upper bound on durably
+written units: a serial batch's rollback or abort discards
+allocations already counted, a shard-applied batch retires them
+instead and counts exactly; the same bound holds of `RPLUnits` when
+a batch composed its segments and then aborted), `RegistryUnits`
+the registry tree's and `RPLUnits` the retired-page log's segments,
+and `TreeUnitKinds` (`RegistryUnitKinds` for the registry) each
+count decomposed by the node kind produced — Leaf, Branch, Sidecar,
+Overflow, Bulk — taken from one snapshot so the kinds sum to the
+total.
+
 **REQ-format-block-cohort** (invariant): Every write the engine
 issues MUST cover only whole 4 KiB-aligned blocks composed entirely
 of bytes the issuing batch owns — a written block never contains

@@ -86,8 +86,11 @@ of its chunks; the active plan is docs/plans/consumer-asks.md.)
 - **[consolidation-candidates](consolidation-candidates.md)** — the
   collapse opportunities the consolidation pass's reviews surfaced
   and did not land, plus the pass's relayed spec-tier candidates;
-  each independent; the code collapses closed, the three spec-tier
-  bullets open. *Lands: 8 (docs/plans/consumer-asks.md).*
+  each independent; the code collapses and the spec-tier bullets
+  closed, two measured candidates and one enumeration candidate
+  open on their own triggers. *Lands: when a change set touches the
+  interleaved leaf header, adds a page layout, or profiles the read
+  closure (each bullet's own; checkable at triage).*
 - **[deferred-close-out-campaigns](deferred-close-out-campaigns.md)**
   — the full-tree campaign over the pager and root packages, run in
   two triaged increments, the remaining targets measured after the

@@ -410,3 +410,33 @@ bindings {
   role: BINDING_ROLE_TESTS
   shape_hash: "2c87278bfaca27d12d9d4af4a581fbe1cfe2287f32daef0d06e449b1c5e1413c"
 }
+
+bindings {
+  requirement_id: "REQ-reclaim-backlog"
+  content_hash: "f70a74befda731bf7d051ca10e1a447619ed90c09f7fc0d2dab23e2d1d61ae64"
+  source_hash: "f937d2325629ab30d6869b7d71296ba38c1ac66184fa99625a524394c0f8caec"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestReclaimBacklogUnitsAreTheLogsListedUnits"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "98a11a259a5b73a0f091033508172d7aa143fd55a600ec88da62a3fd05cf8a90"
+}
+
+bindings {
+  requirement_id: "REQ-reclaim-reuse-count"
+  content_hash: "efb215d91b0016a557d1adad5a6dc117e286330336115aff3586b3ffbe637f13"
+  source_hash: "8e52d5d6b7f769a482d2e0ecaebc744180a226021eba54a3f9149eb1a6f5dd3e"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/pager.TestSubBlockReuseCountsServedUnits"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "b8ae7f395c684ccb4964bacf44c8461db1c2e39e9312bd0a04070e15dbae6ae8"
+}
+
+bindings {
+  requirement_id: "REQ-reclaim-reuse-count"
+  content_hash: "efb215d91b0016a557d1adad5a6dc117e286330336115aff3586b3ffbe637f13"
+  source_hash: "8e52d5d6b7f769a482d2e0ecaebc744180a226021eba54a3f9149eb1a6f5dd3e"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/pager.TestShardReuseCountsExactlyOnce"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "0d4fac6a05a6d94a83da481ca85f0a23c8ea42142bf0724acfaef0ce25d4cd42"
+}

@@ -678,8 +678,19 @@ func (db *DB) startMaintenance(opt MaintenanceOptions) {
 // goroutine so the batching semantics are unit-testable; called only
 // from that goroutine (sched is its confined state).
 func (db *DB) maintTick(opt MaintenanceOptions, n int) {
-	if db.Stats().Quarantined > 0 {
-		_, _ = db.SweepLeaked()
+	failed := func(err error) {
+		if err != nil {
+			db.stats.maintErrors.Add(1)
+		}
+	}
+	refused := db.sched.sweepRefusedAt
+	if db.p.Quarantined() > 0 && (refused == 0 || (n-refused)%maintDrainEvery == 0) {
+		_, err := db.SweepLeaked()
+		failed(err)
+		db.sched.sweepRefusedAt = 0
+		if errors.Is(err, node.ErrCorrupt) {
+			db.sched.sweepRefusedAt = n
+		}
 	}
 	if opt.CompactBudget > 0 {
 		// The base pair, accelerated while an arming is live; then
@@ -696,16 +707,21 @@ func (db *DB) maintTick(opt MaintenanceOptions, n int) {
 			// factor of 1.
 			db.sched.accelQuota--
 		}
-		_, _ = db.compactStep(opt.CompactBudget, true, acc)
-		_, _ = db.defragStep(opt.CompactBudget, true, acc)
+		_, err := db.compactStep(opt.CompactBudget, true, acc)
+		failed(err)
+		_, err = db.defragStep(opt.CompactBudget, true, acc)
+		failed(err)
 		for i := 1; i < maintAccelFactor && db.sched.accelQuota > 0; i++ {
 			db.sched.accelQuota--
-			_, _ = db.compactStep(opt.CompactBudget, true, true)
-			_, _ = db.defragStep(opt.CompactBudget, true, true)
+			_, err = db.compactStep(opt.CompactBudget, true, true)
+			failed(err)
+			_, err = db.defragStep(opt.CompactBudget, true, true)
+			failed(err)
 		}
 	}
 	if opt.ScrubEvery > 0 && n%opt.ScrubEvery == 0 {
-		_, _ = db.Scrub()
+		_, err := db.Scrub()
+		failed(err)
 	}
 }
 

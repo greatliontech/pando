@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -715,24 +716,7 @@ func TestSweepQuarantineCycle(t *testing.T) {
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ps := 4096
-	segs := 0
-	for off := 2 * ps; off+ps <= len(raw); off += ps {
-		if raw[off] == pager.PageRPLSegment {
-			raw[off+40] ^= 0xFF
-			segs++
-		}
-	}
-	if segs == 0 {
-		t.Fatal("no RPL segment page found to corrupt")
-	}
-	if err := os.WriteFile(path, raw, 0o644); err != nil {
-		t.Fatal(err)
-	}
+	rotRPLSegments(t, path)
 	db2, err := Open(path, Options{})
 	if err != nil {
 		t.Fatalf("open must survive RPL corruption: %v", err)
@@ -1505,5 +1489,126 @@ func TestScrubRejectsASidecarRottedAfterOpen(t *testing.T) {
 				t.Fatalf("scrub verified %d units, want %d: the chain ends at the rotten head, the branch's children are still walked", rep.Units, want)
 			}
 		})
+	}
+}
+
+// rotRPLSegments flips a byte in every retired-page-log segment page
+// of the closed store, so the next open truncates the log and
+// surfaces a quarantine.
+func rotRPLSegments(t *testing.T, path string) {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	segs := 0
+	for off := 2 * 4096; off+4096 <= len(raw); off += 4096 {
+		if raw[off] == pager.PageRPLSegment {
+			raw[off+40] ^= 0xFF
+			segs++
+		}
+	}
+	if segs == 0 {
+		t.Fatal("no RPL segment page found to corrupt")
+	}
+	if err := os.WriteFile(path, raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestLoopCountsFailuresAndRetriesARefusedSweepAtCadence pins the
+// loop's failure accounting (REQ-maint-loop-failure): a sweep the
+// quarantine count calls for, refused on a corruption verdict — the
+// registry's root rotted after the open — counts one failure and
+// re-enters nothing; the ticks that follow skip it until the
+// bootstrap cadence comes round, when it is tried again (and fails
+// again, the rot standing); a scrub the loop runs over the same rot
+// counts its own failure.
+func TestLoopCountsFailuresAndRetriesARefusedSweepAtCadence(t *testing.T) {
+	db, path := openTemp(t, Options{})
+	seedMaint(t, db, 2, 600)
+	if err := db.Update(func(tx *Tx) error {
+		tr, err := tx.Tree("t0")
+		if err != nil {
+			return err
+		}
+		return tr.DeleteRange([]byte("k/000100"), []byte("k/000300"))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	rotRPLSegments(t, path)
+	db2, err := Open(path, Options{})
+	if err != nil {
+		t.Fatalf("open must survive RPL corruption: %v", err)
+	}
+	defer db2.Close()
+	if db2.Stats().Quarantined == 0 {
+		t.Fatal("fixture: the truncated log surfaced no quarantine")
+	}
+	// The registry's root rotted under the open: the sweep's marking
+	// refuses on it.
+	rotAt(t, path, db2.committed.Load().Root(), 700, []byte{0xFF, 0xFF})
+	opt := MaintenanceOptions{Interval: time.Hour, CompactBudget: -1}
+	db2.startMaintenance(opt)
+	defer db2.stopMaintenance()
+	for n := 1; n < 1+maintDrainEvery; n++ {
+		db2.maintTick(opt, n)
+	}
+	st := db2.Stats()
+	if st.MaintErrors != 1 {
+		t.Fatalf("%d ticks over a refused sweep counted %d failures, want 1: the refusal is retried only at the bootstrap cadence", maintDrainEvery, st.MaintErrors)
+	}
+	db2.maintTick(opt, 1+maintDrainEvery)
+	if st := db2.Stats(); st.MaintErrors != 2 {
+		t.Fatalf("the cadence tick counted %d failures in all, want 2: the refused sweep is retried there", st.MaintErrors)
+	}
+	if st := db2.Stats(); st.SweptUnits != 0 || st.Quarantined == 0 {
+		t.Fatalf("the refused sweeps re-entered %d units and left quarantine %d", st.SweptUnits, st.Quarantined)
+	}
+	scrubbing := MaintenanceOptions{Interval: time.Hour, CompactBudget: -1, ScrubEvery: 1}
+	db2.maintTick(scrubbing, 2+maintDrainEvery)
+	if st := db2.Stats(); st.MaintErrors != 3 {
+		t.Fatalf("a scrub over the rotten root counted %d failures in all, want 3", st.MaintErrors)
+	}
+}
+
+// TestLoopCountsCompactionAndDefragFailures pins the loop's failure
+// accounting for the two steps that ride the write path: under the
+// fault latch (a failed barrier, until reopen) a tick's compaction
+// and defrag steps are refused at admission, and each refusal counts
+// — two for the base pair with no acceleration armed.
+func TestLoopCountsCompactionAndDefragFailures(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "db")
+	osv, err := pager.OpenOSVFS(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fv := &faultVFS{VFS: osv}
+	db, err := Open(path, Options{vfs: fv, Anchored: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.Update(func(tx *Tx) error {
+		_, err := tx.CreateTree("t", TreeConfig{})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	fv.failSync.Store(true)
+	if err := db.Checkpoint(); !errors.Is(err, ErrFaulted) {
+		t.Fatalf("checkpoint under the fault = %v, want ErrFaulted", err)
+	}
+	fv.failSync.Store(false)
+	opt := MaintenanceOptions{Interval: time.Hour, CompactBudget: 1}
+	db.startMaintenance(opt)
+	defer db.stopMaintenance()
+	db.sched.accelQuota = 0
+	db.maintTick(opt, 1)
+	if st := db.Stats(); st.MaintErrors != 2 {
+		t.Fatalf("a tick under the fault latch counted %d failures, want 2: the compaction and the defrag step each refused", st.MaintErrors)
 	}
 }

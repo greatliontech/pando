@@ -1,0 +1,8 @@
+# proto-file: proto/stipulator/v1/records.proto
+# proto-message: stipulator.v1.Gap
+
+requirement_id: "REQ-reclaim-space-edges"
+reason: "the two edges' public errors are the chunk's next change set; the clause states the contract they land under"
+content_hash: "0feb17289bc5c7c4d939278aa7057b1240688fd8b92d173cf981e3e898a0da72"
+source_hash: "cbdffcb4c41da924056fc083b184312b68f310b15c07aeb8bcd627fc336e8a4f"
+lands { covered: "REQ-reclaim-space-edges" }

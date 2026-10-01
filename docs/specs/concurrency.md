@@ -98,6 +98,11 @@ per tree: two unordered-writer trees need not show the same prefix.
 scope MUST NOT write a tree outside it; the engine refuses such a
 write with an error the closure sees.
 
+**REQ-batch-read-only** (behavior): A read closure — a View's, or a
+snapshot's View's — MUST have every write it attempts refused with
+`ErrReadOnly` and the state untouched: creating or dropping a tree,
+a put, a bulk load, a delete, a range delete.
+
 **REQ-batch-scope-order** (invariant): Closures whose write scopes
 intersect — any undeclared scope intersecting everything — MUST apply
 in arrival order relative to each other.
@@ -115,6 +120,24 @@ in arrival order relative to each other.
 **REQ-batch-checkpoint-rider** (behavior): A checkpoint request rides
 the queue like a closure: it MUST cover every commit accepted before
 it returned, including its own batch's publication.
+
+**REQ-batch-write-pressure** (behavior): The engine MUST report its
+write pressure as two instantaneous counts, never monotonic:
+`WriteBacklog`, the updates admitted to the write path and not yet
+published — queued plus the batch being applied, a checkpoint
+request riding the path as one of them — and `WriteWaiters`, the
+callers blocked at admission because the queue had no slot for
+them, counted from that moment until their slot frees; the
+saturation edge is `WriteWaiters` above zero, the
+engine's own response to it is to block the sender until a slot
+frees (nothing shed, nothing reordered), and a consumer throttling
+on them may assume exactly this — a backlog alone is batching in
+progress, a waiter is the committer's apply-and-sync not keeping
+up.
+
+> Polling is the consumer's admission shape; the two counts are
+> what it keys on and the engine's response is what it may rely on.
+> Neither count is a rate: a consumer wanting one samples.
 
 ## Design decisions
 

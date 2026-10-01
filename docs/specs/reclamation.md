@@ -340,6 +340,28 @@ tail, and the fields name it.
 > everything at or after the cursor that no marker names is free once
 > the floor passes it, everything before it is accounted.
 
+**REQ-reclaim-backlog** (behavior): The engine MUST report
+`ReclaimBacklogUnits`, the retired-page log's listed units awaiting
+reuse or release at the last published state, pin-blocked entries
+included, as an instantaneous count in units; the engine's response
+to a growing backlog is the maintenance loop's objectives, and the
+consumer's levers are its pin cadence, its churn pacing and the
+loop's sizing.
+
+**REQ-reclaim-space-edges** (behavior): The backlog's hard edges —
+the allocation frontier's growth refused by the disk (a window's
+fallocate, a slab write, or the data barrier) or by the mapping
+bound (MaxSize) — MUST each be refused as that edge's own public
+error — a refusal of the update that met it, or of the batch when
+the edge is met at the batch's commit or fold — never a corruption
+verdict and latching nothing; the barrier's failure alone latches,
+as the fault latch already states.
+
+**REQ-reclaim-reuse-count** (behavior): `ReusedUnits` MUST count the
+units served to allocations from the retired-page log this open —
+served, not acquired: a listed run pulled whole whose tail is
+flushed back contributes the served units alone.
+
 **REQ-reclaim-alloc-tracking** (behavior): The engine MUST record the
 alloc seq of pages allocated while any LAGGING pin is live — a pin
 whose seq is below the reclaim anchor, the only kind the interval
@@ -627,6 +649,14 @@ cadence over their own counters, un-shiftable by loop ticks.
 > by the bootstrap window, landing the measured residue under an
 > hour at those defaults. Consumers with tighter episode cadences
 > size Interval and CompactBudget to their gap.
+
+**REQ-maint-loop-failure** (behavior): An operation the background
+loop runs that fails MUST count in `MaintErrors`, and a sweep
+refused on a corruption verdict is re-run by the loop at its
+bootstrap cadence rather than every tick — the verdict can change
+only when the acquirable states do (a publish, a pin's release, an
+anchor's advance), and the cadence bounds what a standing fault
+costs in marking.
 
 **REQ-maint-release** (behavior): When every page at and above a
 boundary is free — reclaimed and held unallocated — a commit MAY
