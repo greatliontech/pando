@@ -608,3 +608,181 @@ func TestShadowRefusesForeignType(t *testing.T) {
 		}
 	})
 }
+
+// TestMergeCursorRefusesForeignChild: every page the merge cursor
+// reads is typed through the tree's one classification — a child
+// whose type byte is neither node kind surfaces as corrupt, named,
+// never decoded as a branch because it is not a leaf. Pinned on each
+// read: the backward step's child walk, the descent, and a seek's
+// landing on a page the hint walk reached; and pinned by outcome —
+// a child crafted so a garbage decode would succeed makes an untyped
+// walk answer "no predecessor" over every key below the bound (ptr0's
+// whole leaf), silently.
+func TestMergeCursorRefusesForeignChild(t *testing.T) {
+	type fixture struct {
+		m     *memPager
+		tr    *Tree
+		cfg   node.Config
+		sep0  []byte
+		sep1  []byte
+		child node.UnitID // ptr0's child
+		next  node.UnitID // the first separator's child
+	}
+	build := func(t *testing.T) fixture {
+		t.Helper()
+		cfg := node.Config{PageSize: 4096, GroupTarget: 16, SpillDepth: 1}
+		m := newMemPager(cfg.PageSize)
+		tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, 0, m, nil)
+		for i := 0; i < 2000; i++ {
+			if err := tr.Put([]byte(fmt.Sprintf("key-%06d", i)), []byte(fmt.Sprintf("val-%d", i))); err != nil {
+				t.Fatal(err)
+			}
+		}
+		bb := node.BranchBuffered{}
+		root := m.Unit(tr.Root())
+		if node.TypeOf(root) != bb.Type() || bb.SepCount(&cfg, root) < 2 {
+			t.Fatal("test premise broken: the root is not a buffered branch over several children")
+		}
+		var kb []byte
+		s0 := bb.SepAt(&cfg, root, 0, &kb)
+		sep0, next := bytes.Clone(s0.Key), s0.Ptr
+		sep1 := bytes.Clone(bb.SepAt(&cfg, root, 1, &kb).Key)
+		return fixture{m: m, tr: tr, cfg: cfg, sep0: sep0, sep1: sep1, child: bb.Ptr0(&cfg, root), next: next}
+	}
+	named := func(t *testing.T, err error, id node.UnitID, what string) {
+		t.Helper()
+		want := fmt.Sprintf("page %d type 0x7f", id)
+		if !errors.Is(err, ErrCorrupt) || !strings.Contains(err.Error(), want) {
+			t.Fatalf("%s: err %v, want ErrCorrupt naming %q", what, err, want)
+		}
+	}
+	t.Run("backward-step", func(t *testing.T) {
+		f := build(t)
+		// The backward step from the first separator probes child 1
+		// (no key below the bound there) and then walks into ptr0's
+		// child — stomped to a type neither node kind. The refusal
+		// must come from typing the child, not from whatever a
+		// garbage decode of it happens to dereference next.
+		f.m.arenaAt(f.child)[0] = 0x7f
+		c := f.tr.Cursor()
+		c.SeekLT(f.sep0)
+		named(t, c.Err(), f.child, "SeekLT over a foreign child")
+	})
+	t.Run("descent", func(t *testing.T) {
+		f := build(t)
+		f.m.arenaAt(f.child)[0] = 0x7f
+		c := f.tr.Cursor()
+		c.First()
+		named(t, c.Err(), f.child, "First over a foreign child")
+	})
+	t.Run("landing", func(t *testing.T) {
+		f := build(t)
+		c := f.tr.Cursor()
+		if !c.SeekGE(f.sep1) || c.Err() != nil {
+			t.Fatalf("seek into the second separator's child: valid %v err %v", c.Valid(), c.Err())
+		}
+		// A second seek from the cached path lands on the first
+		// separator's child — stomped between the seeks.
+		f.m.arenaAt(f.next)[0] = 0x7f
+		c.SeekGE(f.sep0)
+		named(t, c.Err(), f.next, "a seek landing on a foreign child")
+	})
+	t.Run("silent-wrong-answer", func(t *testing.T) {
+		f := build(t)
+		bb := node.BranchBuffered{}
+		root := f.m.Unit(f.tr.Root())
+		// Premise: the root's whole buffered run — the in-page run
+		// and any linked sidecar's, as the backward step reads it —
+		// holds no message below the first separator, so the step's
+		// answer rests on the children alone.
+		run, err := f.tr.bufferedRun(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := 0; i < run.Len(); i++ {
+			if bytes.Compare(run.At(i).Key, f.sep0) < 0 {
+				t.Fatal("test premise broken: the root buffers a key below the first separator")
+			}
+		}
+		// ptr0's child rebuilt as a zero-separator branch over the
+		// first separator's child — a page a garbage decode walks
+		// through to keys all at or above the bound — under a foreign
+		// type byte. An untyped walk answers "no predecessor" with
+		// no error, over every key below the bound: ptr0's whole leaf.
+		cb := f.m.arenaAt(f.child)
+		if bb.Build(&f.cfg, cb, nil, f.next) != 0 {
+			t.Fatal("empty branch build")
+		}
+		cb[0] = 0x7f
+		c := f.tr.Cursor()
+		if c.SeekLT(f.sep0) || c.Valid() {
+			t.Fatal("SeekLT landed on a key through a foreign child")
+		}
+		named(t, c.Err(), f.child, "SeekLT through a crafted foreign child")
+	})
+}
+
+// TestSidecarFetchRefusesForeignPage: the tree's read of a linked
+// sidecar is the typed read — a linked page whose type byte is not the
+// sidecar's surfaces as corrupt, named, before any run is decoded
+// from it.
+func TestSidecarFetchRefusesForeignPage(t *testing.T) {
+	cfg := node.Config{PageSize: 4096, GroupTarget: 16, SpillDepth: 1}
+	m := newMemPager(cfg.PageSize)
+	tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, 0, m, nil)
+	bb := node.BranchBuffered{}
+	var sid node.UnitID
+	for i := 0; i < 200000; i++ {
+		if err := tr.Put([]byte(fmt.Sprintf("key-%06d", i)), []byte(fmt.Sprintf("val-%d", i))); err != nil {
+			t.Fatal(err)
+		}
+		if root := m.Unit(tr.Root()); node.TypeOf(root) == bb.Type() {
+			if id, has := bb.Sidecar(&cfg, root); has {
+				sid = id
+				break
+			}
+		}
+	}
+	if sid == 0 {
+		t.Fatal("test premise broken: the root never linked a sidecar")
+	}
+	m.arenaAt(sid)[0] = 0x7f
+	c := tr.Cursor()
+	c.First()
+	want := fmt.Sprintf("page %d type 0x7f", sid)
+	if err := c.Err(); !errors.Is(err, ErrCorrupt) || !strings.Contains(err.Error(), want) {
+		t.Fatalf("a scan over a foreign sidecar: err %v, want ErrCorrupt naming %q", err, want)
+	}
+}
+
+// TestBoundsRecomputeRefusesForeignChild: a branch rebuild recomputes
+// its suffix bounds over its children, and a child whose type byte is
+// neither node kind is corrupt — refused, named — never a source of
+// bounds that would prune or admit the wrong subtrees silently.
+func TestBoundsRecomputeRefusesForeignChild(t *testing.T) {
+	cfg := node.Config{PageSize: 4096, GroupTarget: 16, SuffixWidth: 8}
+	m := newMemPager(cfg.PageSize)
+	tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchSegregated{}, 0, m, nil)
+	for i := 0; i < 2000; i++ {
+		if err := tr.Put([]byte(fmt.Sprintf("key-%06d", i)), []byte(fmt.Sprintf("val-%d", i))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sb := node.BranchSegregated{}
+	root := m.Unit(tr.Root())
+	if node.TypeOf(root) != sb.Type() || sb.SepCount(&cfg, root) < 2 {
+		t.Fatal("test premise broken: the root is not a branch over several children")
+	}
+	var kb []byte
+	// Stomp the first separator's child; delete everything from the
+	// second separator up, so the root rebuilds over ptr0's child and
+	// the stomped one and recomputes its bounds from both.
+	victim := sb.SepAt(&cfg, root, 0, &kb).Ptr
+	lo := bytes.Clone(sb.SepAt(&cfg, root, 1, &kb).Key)
+	m.arenaAt(victim)[0] = 0x7f
+	err := tr.DeleteRange(lo, nil)
+	want := fmt.Sprintf("page %d type 0x7f", victim)
+	if !errors.Is(err, ErrCorrupt) || !strings.Contains(err.Error(), want) {
+		t.Fatalf("a rebuild over a foreign child: err %v, want ErrCorrupt naming %q", err, want)
+	}
+}

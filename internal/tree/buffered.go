@@ -102,16 +102,9 @@ func (t *Tree) getBuffered(key []byte) (val []byte, ok bool, err error) {
 	}
 }
 
-// sidecarPage fetches and type-checks a linked sidecar page.
+// sidecarPage fetches a linked sidecar page through the typed read.
 func (t *Tree) sidecarPage(id node.UnitID) ([]byte, error) {
-	b, err := t.page(id)
-	if err != nil {
-		return nil, err
-	}
-	if node.TypeOf(b) != node.PageBufferSidecar {
-		return nil, fmt.Errorf("%w: page %d type %#x is not a buffer sidecar", ErrCorrupt, id, node.TypeOf(b))
-	}
-	return b, nil
+	return t.typedPage(id, node.PageBufferSidecar)
 }
 
 // resolveMsg turns the newest message for a key into Get's answer.

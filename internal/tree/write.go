@@ -533,7 +533,11 @@ func (t *Tree) recomputeBranchBounds(page []byte) error {
 	})
 	t.sc2kids = kids
 	for _, kid := range kids {
-		cb, err := t.page(kid)
+		// Typed: a child of neither node kind is corrupt, never a
+		// source of bounds — garbage bounds would prune or admit the
+		// wrong subtrees silently where the next read of the child
+		// would refuse it.
+		cb, _, err := t.nodePage(kid)
 		if err != nil {
 			return err
 		}

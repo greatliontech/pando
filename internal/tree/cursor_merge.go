@@ -120,14 +120,17 @@ func (m *mergeCursor) Value() ([]byte, error) {
 	return m.val, nil
 }
 
-// pageOf reads and verifies a node page.
-func (m *mergeCursor) pageOf(id node.UnitID) ([]byte, bool) {
-	b, err := m.t.page(id)
+// nodeOf reads, verifies and types a node page through the tree's one
+// classification: the page and whether it is the tree's leaf; a page
+// of neither node kind fails the cursor as corrupt before any layout
+// reads it.
+func (m *mergeCursor) nodeOf(id node.UnitID) (b []byte, isLeaf bool, ok bool) {
+	b, isLeaf, err := m.t.nodePage(id)
 	if err != nil {
 		m.fail(err)
-		return nil, false
+		return nil, false, false
 	}
-	return b, true
+	return b, isLeaf, true
 }
 
 // pushLevel seeds a level from a branch page: the separator count and
@@ -334,28 +337,23 @@ func (m *mergeCursor) descendFrom(id node.UnitID, bound []byte) bool {
 			m.fail(errCorruptDepth)
 			return false
 		}
-		b, ok := m.pageOf(id)
+		b, isLeaf, ok := m.nodeOf(id)
 		if !ok {
 			return false
 		}
-		switch node.TypeOf(b) {
-		case m.t.leaf.Type():
+		if isLeaf {
 			return m.landLeaf(b, id, bound)
-		case m.t.branch.Type():
-			lv := m.pushLevel(id, b)
-			if m.err != nil {
-				return false
-			}
-			m.seekMsgs(lv, bound)
-			ci, rok := m.routeFor(lv, bound)
-			if !rok || !m.setChild(lv, ci) {
-				return false
-			}
-			id = m.childPtr(lv)
-		default:
-			m.fail(errForeign(id, node.TypeOf(b)))
+		}
+		lv := m.pushLevel(id, b)
+		if m.err != nil {
 			return false
 		}
+		m.seekMsgs(lv, bound)
+		ci, rok := m.routeFor(lv, bound)
+		if !rok || !m.setChild(lv, ci) {
+			return false
+		}
+		id = m.childPtr(lv)
 	}
 }
 
@@ -552,16 +550,8 @@ func (m *mergeCursor) position(bound []byte) bool {
 		m.seekLeaf(bound)
 		return m.stepForward()
 	}
-	b, ok := m.pageOf(id)
-	if !ok {
-		return false
-	}
-	if node.TypeOf(b) == m.t.leaf.Type() {
-		if !m.landLeaf(b, id, bound) {
-			return false
-		}
-		return m.stepForward()
-	}
+	// A different page: the descent types it and lands — a leaf at
+	// once, a branch after its walk.
 	if !m.descendFrom(id, bound) {
 		return false
 	}
@@ -638,11 +628,11 @@ func (m *mergeCursor) predCandidate(bound []byte) ([]byte, bool) {
 			m.fail(errCorruptDepth)
 			return false
 		}
-		b, ok := m.pageOf(id)
+		b, isLeaf, ok := m.nodeOf(id)
 		if !ok {
 			return false
 		}
-		if node.TypeOf(b) == m.t.leaf.Type() {
+		if isLeaf {
 			if k, found := m.leafPred(b, bound); found {
 				if best == nil || bytes.Compare(k, best) > 0 {
 					best = k
@@ -826,10 +816,6 @@ func (m *mergeCursor) NextLogical() bool {
 // Shared error forms for the merge cursor.
 var errCorruptMsgOrder = fmt.Errorf("%w: buffered messages beyond their page's child ranges", ErrCorrupt)
 var errCorruptDepth = fmt.Errorf("%w: merge descent exceeded depth %d", ErrCorrupt, maxDepth)
-
-func errForeign(id node.UnitID, ty byte) error {
-	return fmt.Errorf("%w: page %d type %#x on a merge descent", ErrCorrupt, id, ty)
-}
 
 func errUnknownOp(op byte) error {
 	return fmt.Errorf("%w: buffered message carries unknown op %#x", ErrCorrupt, op)

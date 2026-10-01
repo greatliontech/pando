@@ -35,12 +35,11 @@ independent. (What has landed or been retired is git's history.)
   bisection (`internal/tree/maint.go`) and `poolExcise`'s range cut
   (`internal/pager/rpl.go`) are structurally similar interval walks —
   lower confidence.
-- **The tree tier's typed fetch is spelled at four sites**: the
-  page-type dispatch behind REQ-format-page-type — `node.TypeOf(b)`
-  against the expected layout, `ErrCorrupt` on a mismatch — is
-  written out in `tree.go` (the overflow head, the typed fetch, the
-  node-kind switch) and `cursor_merge.go`; one typed-fetch helper
-  would collapse them.
+- **A unit-sized typed read**: the overflow head's fetch
+  (`internal/tree/tree.go`, `headPage`) spells the typed read over
+  one unit — verify, run, type-check — where `typedPage` does the
+  same over the node frame; a typed read taking its unit count would
+  fold the two.
 - **Two tiers of read-only refusal**: `internal/tree`'s own write
   guards (second sentinel) are unreachable through the public
   surface behind the root gate — defense-in-depth or collapse. The
