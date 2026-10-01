@@ -35,20 +35,6 @@ independent. (What has landed or been retired is git's history.)
   bisection (`internal/tree/maint.go`) and `poolExcise`'s range cut
   (`internal/pager/rpl.go`) are structurally similar interval walks —
   lower confidence.
-- **One subset rebuild behind every separator removal**: the tree
-  removes separators in three places by one motion — rebuild the
-  branch from a surviving separator list with a chosen ptr0,
-  recompute bounds, retire what the rebuild unreferences —
-  `removeEmpty`'s two arms (`write.go`: the leftmost child promoted
-  to ptr0, and the general index, which retires the dropped
-  separator's own key extent) and the range delete's surviving-subset
-  rebuild (`rangedel.go`: many separators dropped at once, the
-  promoted first survivor's key extent retired, staged before the
-  copy); the separator push's rebuild fallback (`rebuildInsertSep`)
-  is a fourth instance of the build-and-recompute, differing in
-  answering false on a misfit where the three answer corrupt. One
-  helper over (separators, ptr0) sized for both retire shapes would
-  serve all four.
 - **The tree tier's typed fetch is spelled at four sites**: the
   page-type dispatch behind REQ-format-page-type — `node.TypeOf(b)`
   against the expected layout, `ErrCorrupt` on a mismatch — is

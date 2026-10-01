@@ -422,13 +422,12 @@ func (t *Tree) rangeDeleteBranch(rd *rangeWalk, id node.UnitID, b []byte, lo, hi
 		}
 		seps = append(seps, s)
 	}
-	stage := node.StagingPage(&t.cfg, &t.sc)
-	if t.branch.Build(&t.cfg, stage, seps, surv[0].id) != len(seps) {
-		return 0, false, fmt.Errorf("%w: branch subset failed to rebuild", ErrCorrupt)
-	}
-	copy(b[:t.cfg.PageSize], stage)
-	if err := t.recomputeBranchBounds(b); err != nil {
+	fit, err := t.rebuildBranch(b, seps, surv[0].id, false)
+	if err != nil {
 		return 0, false, err
+	}
+	if !fit {
+		return 0, false, fmt.Errorf("%w: branch subset failed to rebuild", ErrCorrupt)
 	}
 	return id, false, nil
 }

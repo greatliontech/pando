@@ -649,12 +649,33 @@ func (t *Tree) rebuildInsertSep(page []byte, s node.Sep) (bool, error) {
 	if err := t.checkTC(); err != nil {
 		return false, err
 	}
-	p0 := t.branch.Ptr0(&t.cfg, page)
-	stage := node.StagingPage(&t.cfg, &t.sc)
-	if t.branch.Build(&t.cfg, stage, seps, p0) != len(seps) {
+	return t.rebuildBranch(page, seps, t.branch.Ptr0(&t.cfg, page), true)
+}
+
+// rebuildBranch re-encodes a branch page from a separator list and a
+// below-first child, then recomputes its suffix bounds — the one
+// rebuild behind the separator push's fallback, the branch split's
+// left page, the empty-child collapse's two arms and the range
+// delete's surviving subset. Staged, the build lands in the staging
+// page and is copied over only once every separator fit, so a page
+// whose list does not fit is left untouched (fit false, nil): the
+// form for the one caller that recovers from a misfit, the push's
+// fallback. In place, the build writes the page directly — the form
+// for every caller whose misfit is corrupt anyway, which pays no
+// page copy for a protection it cannot use; every list a caller
+// passes is scratch-backed or cloned, never the page's own bytes.
+// Retiring what the new list no longer references is the caller's.
+func (t *Tree) rebuildBranch(page []byte, seps []node.Sep, p0 node.UnitID, staged bool) (fit bool, err error) {
+	dst := page
+	if staged {
+		dst = node.StagingPage(&t.cfg, &t.sc)
+	}
+	if t.branch.Build(&t.cfg, dst, seps, p0) != len(seps) {
 		return false, nil
 	}
-	copy(page[:t.cfg.PageSize], stage)
+	if staged {
+		copy(page[:t.cfg.PageSize], dst)
+	}
 	if err := t.recomputeBranchBounds(page); err != nil {
 		return false, err
 	}
@@ -721,13 +742,14 @@ func (t *Tree) splitBranch(page []byte, s node.Sep) (node.Sep, error) {
 		return node.Sep{}, err
 	}
 	up.Key = append([]byte(nil), full...)
-	if t.branch.Build(cfg, page, seps[:m], p0) != m {
+	fit, err := t.rebuildBranch(page, seps[:m], p0, false)
+	if err != nil {
+		return node.Sep{}, err
+	}
+	if !fit {
 		return node.Sep{}, fmt.Errorf("%w: feasible left pivot failed to build", ErrCorrupt)
 	}
 	if err := t.recomputeBranchBounds(rbuf); err != nil {
-		return node.Sep{}, err
-	}
-	if err := t.recomputeBranchBounds(page); err != nil {
 		return node.Sep{}, err
 	}
 	return up, nil
@@ -858,12 +880,12 @@ func (t *Tree) removeEmpty(path []level, emptyID node.UnitID) error {
 		if seps[0].KeyExt != nil {
 			t.retireKeyExtent(*seps[0].KeyExt)
 		}
-		p0 := seps[0].Ptr
-		if t.branch.Build(&t.cfg, lv.buf, seps[1:], p0) != len(seps)-1 {
-			return fmt.Errorf("%w: separator subset failed to rebuild", ErrCorrupt)
-		}
-		if err := t.recomputeBranchBounds(lv.buf); err != nil {
+		fit, err := t.rebuildBranch(lv.buf, seps[1:], seps[0].Ptr, false)
+		if err != nil {
 			return err
+		}
+		if !fit {
+			return fmt.Errorf("%w: separator subset failed to rebuild", ErrCorrupt)
 		}
 	} else {
 		s := seps[lv.idx]
@@ -871,11 +893,12 @@ func (t *Tree) removeEmpty(path []level, emptyID node.UnitID) error {
 			t.retireKeyExtent(*s.KeyExt)
 		}
 		rest := append(seps[:lv.idx:lv.idx], seps[lv.idx+1:]...)
-		if t.branch.Build(&t.cfg, lv.buf, rest, t.branch.Ptr0(&t.cfg, lv.buf)) != len(rest) {
-			return fmt.Errorf("%w: separator subset failed to rebuild", ErrCorrupt)
-		}
-		if err := t.recomputeBranchBounds(lv.buf); err != nil {
+		fit, err := t.rebuildBranch(lv.buf, rest, t.branch.Ptr0(&t.cfg, lv.buf), false)
+		if err != nil {
 			return err
+		}
+		if !fit {
+			return fmt.Errorf("%w: separator subset failed to rebuild", ErrCorrupt)
 		}
 	}
 	if node.Count(lv.buf) == 0 && li == 0 {
