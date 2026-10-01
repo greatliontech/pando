@@ -92,6 +92,9 @@ type RelocEscalation struct {
 // (REQ-maint-defrag: the completion check — not the walk — admits a
 // window to the packed state).
 func (t *Tree) RelocateCircuitSlice(wins []node.UnitRange, budget, visitBudget int, resume []int, canAlloc func(n, extra int) bool, esc *RelocEscalation) (moved, visited int, pausedAt []int, done bool, err error) {
+	if err := t.writable(); err != nil {
+		return 0, 0, nil, false, err
+	}
 	if t.root == 0 {
 		return 0, 0, nil, true, nil
 	}

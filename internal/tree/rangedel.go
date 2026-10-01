@@ -19,11 +19,11 @@ import (
 // it. A failure mid-walk poisons the tree: the retire set is
 // half-recorded and only the batch rollback makes it whole.
 func (t *Tree) DeleteRange(lo, hi []byte) error {
-	if err := t.gate(); err != nil {
+	if err := t.writable(); err != nil {
 		return err
 	}
-	if t.w == nil {
-		return ErrReadOnly
+	if err := t.gate(); err != nil {
+		return err
 	}
 	if lo != nil && hi != nil && bytes.Compare(lo, hi) >= 0 {
 		return nil

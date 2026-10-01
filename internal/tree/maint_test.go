@@ -694,3 +694,59 @@ func TestEscalationConsultsPooledCheckOnly(t *testing.T) {
 		t.Fatalf("the over-budget item reached the ordinary canAlloc %d times — the pulling probe the pool-only check must replace", canAllocOversized)
 	}
 }
+
+// TestReaderRefusesEveryMutation pins the one read-only guard over
+// every entry point that writes pages: on a handle built as a reader
+// each refuses with ErrReadOnly — the relocation walk included, which
+// used to dereference the absent writer — and the tree is unchanged.
+func TestReaderRefusesEveryMutation(t *testing.T) {
+	for _, lc := range layoutCases()[:2] {
+		t.Run(lc.name, func(t *testing.T) {
+			cfg := node.Config{PageSize: 4096, GroupTarget: 8, InlineT: 32}
+			m := newMemPager(cfg.PageSize)
+			tr := NewWriter(cfg, lc.leaf, lc.branch, 0, m, nil)
+			if err := tr.Put([]byte("k"), []byte("v")); err != nil {
+				t.Fatal(err)
+			}
+			root := tr.Root()
+			m.commitAll()
+			rd := NewReader(cfg, lc.leaf, lc.branch, root, m)
+			grant := func(n, _ int) bool { return true }
+			for _, op := range []struct {
+				name string
+				call func() error
+			}{
+				{"Put", func() error { return rd.Put([]byte("k2"), []byte("v")) }},
+				{"Delete", func() error { _, err := rd.Delete([]byte("k")); return err }},
+				{"DeleteRange", func() error { return rd.DeleteRange(nil, nil) }},
+				{"Load", func() error { return rd.Load(sortedSource(map[string]string{"a": "b"})) }},
+				{"Drop", rd.Drop},
+				{"Relocate", func() error { _, _, err := rd.Relocate(0, 1<<30, grant); return err }},
+				{"RelocateRange", func() error { _, _, err := rd.RelocateRange(0, ^node.UnitID(0), 1<<30, grant, nil); return err }},
+				{"RelocateCircuitSlice", func() error {
+					_, _, _, _, err := rd.RelocateCircuitSlice([]node.UnitRange{{Lo: 0, Hi: ^node.UnitID(0)}}, 1<<30, 1<<30, nil, grant, nil)
+					return err
+				}},
+			} {
+				if err := op.call(); !errors.Is(err, ErrReadOnly) {
+					t.Fatalf("%s on a reader: %v, want ErrReadOnly", op.name, err)
+				}
+			}
+			if rd.Root() != root {
+				t.Fatalf("a refused mutation moved the root: %d, was %d", rd.Root(), root)
+			}
+			v, ok, err := rd.Get([]byte("k"))
+			if err != nil || !ok || string(v) != "v" {
+				t.Fatalf("the reader's state after the refusals: %q %v %v", v, ok, err)
+			}
+			// An empty reader refuses too — the guard precedes the
+			// empty-tree early return, so a reader never answers a
+			// completed walk.
+			empty := NewReader(cfg, lc.leaf, lc.branch, 0, m)
+			_, _, _, done, err := empty.RelocateCircuitSlice([]node.UnitRange{{Lo: 0, Hi: ^node.UnitID(0)}}, 1<<30, 1<<30, nil, grant, nil)
+			if !errors.Is(err, ErrReadOnly) || done {
+				t.Fatalf("an empty reader's relocation: done=%v err=%v, want ErrReadOnly and not done", done, err)
+			}
+		})
+	}
+}

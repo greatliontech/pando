@@ -17,13 +17,29 @@ var ErrCorrupt = errors.New("tree: corrupt structure")
 // ErrReadOnly reports a mutation attempted through a read view. The
 // public surface refuses a read-only transaction's writes before any
 // tree is reached; this guard is the belt beneath that gate — a
-// handle built as a reader refuses Put, Delete, DeleteRange, Load and
-// Drop whoever calls them — and a worker group's scoped transaction
-// relies on it: its registry is built as a reader because every
-// registry mutation there becomes an intent for the leader, so a
-// mutation that escaped the intent path fails loudly here instead of
-// landing under a worker root that is never published.
+// handle built as a reader refuses every mutating entry point
+// (writable), whoever calls it — and a worker group's scoped
+// transaction relies on it: its registry is built as a reader
+// because every registry mutation there becomes an intent for the
+// leader, so a mutation that escaped the intent path fails loudly
+// here instead of landing under a worker root that is never
+// published.
 var ErrReadOnly = errors.New("tree: read-only view")
+
+// writable is the one read-only guard: nil on a handle built as a
+// writer, ErrReadOnly on a reader. Every entry point that writes
+// pages — Put, Delete, DeleteRange, Load, Drop, the relocation walk —
+// asks it first, so the guarded set is the set of callers of this
+// one function, and asks it before anything else — the poison gate
+// included, so a reader's refusal reads the same whatever state the
+// handle carries. Touch and SetRoot are in-memory bookkeeping that
+// writes no page and stay outside it on purpose.
+func (t *Tree) writable() error {
+	if t.w == nil {
+		return ErrReadOnly
+	}
+	return nil
+}
 
 // ErrPoisoned reports an operation on a tree whose write state is
 // abort-only: an earlier mutating operation failed mid-flight and the

@@ -36,11 +36,11 @@ const loadRun = 32
 // from one built by puts of the same pairs except in page fill and
 // physical placement.
 func (t *Tree) Load(next func() (key, val []byte, ok bool, err error)) error {
-	if err := t.gate(); err != nil {
+	if err := t.writable(); err != nil {
 		return err
 	}
-	if t.w == nil {
-		return ErrReadOnly
+	if err := t.gate(); err != nil {
+		return err
 	}
 	if t.root != 0 {
 		if err := t.Drop(); err != nil {

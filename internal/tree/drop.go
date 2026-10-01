@@ -1,8 +1,6 @@
 package tree
 
 import (
-	"fmt"
-
 	"github.com/greatliontech/pando/internal/node"
 )
 
@@ -15,11 +13,11 @@ import (
 // A failure mid-walk poisons the tree: the retire set is half-recorded
 // and only the batch rollback makes it whole.
 func (t *Tree) Drop() error {
-	if err := t.gate(); err != nil {
+	if err := t.writable(); err != nil {
 		return err
 	}
-	if t.w == nil {
-		return fmt.Errorf("tree: Drop on a read-only tree")
+	if err := t.gate(); err != nil {
+		return err
 	}
 	if t.root == 0 {
 		return nil

@@ -97,8 +97,8 @@ func (t *Tree) descendWrite(key []byte) (path []level, leafBuf []byte, leafID no
 // in the batch; the poison gate makes that residue abort-only rather
 // than committable.
 func (t *Tree) Put(key, val []byte) error {
-	if t.w == nil {
-		return ErrReadOnly
+	if err := t.writable(); err != nil {
+		return err
 	}
 	if err := t.gate(); err != nil {
 		return err
@@ -777,8 +777,8 @@ func (t *Tree) balancedSepPivot(seps []node.Sep, mmin, mmax int) int {
 // Delete removes key's entry, retiring the extents it unreferences.
 // ok is false when the key is absent — nothing is shadowed then.
 func (t *Tree) Delete(key []byte) (bool, error) {
-	if t.w == nil {
-		return false, ErrReadOnly
+	if err := t.writable(); err != nil {
+		return false, err
 	}
 	if err := t.gate(); err != nil {
 		return false, err

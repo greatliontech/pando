@@ -19,6 +19,15 @@ independent. (What has landed or been retired is git's history.)
   direct extraction stays out) without an extracted per-separator
   call.
 
+- **A writer capability the page-writing helpers hang on**: the
+  tree's read-only guard is one function (`writable`,
+  `internal/tree/tree.go`) every mutating entry point asks first,
+  which leaves one convention — an entry point added without asking
+  it. Moving the page-writing helpers (allocNode, retireNode, the
+  shadow, the extent allocation, the loader's frames) onto a type
+  only the guard hands out would make the check unskippable by
+  construction: a new entry point could not reach the writer without
+  it.
 - **The servable walk's ledger passes bisect** (PERF, measured before
   it lands): under a defrag slice the servable walk's advance and
   cap passes (`maintServable`, `internal/pager/pager.go`) copy the
@@ -28,15 +37,6 @@ independent. (What has landed or been retired is git's history.)
   advance (the range containing the cursor) and cap (the first range
   starting past it) over the ledger in place would make the walk
   logarithmic in the ledger and drop the copy.
-- **One required-writer accessor behind the tree's write entry
-  points**: the read-only guard is spelled `t.w == nil` at five
-  entry points of `internal/tree` (Put, Delete, DeleteRange, Load,
-  Drop) and absent from the relocation family (Relocate,
-  RelocateRange, RelocateCircuitSlice — a reader there dereferences
-  a nil writer); Touch and SetRoot stay outside the set on purpose,
-  in-memory bookkeeping that writes no page. One accessor that hands
-  out the writer or the refusal would make the guarded set complete
-  by construction.
 ## Spec-tier candidates (relayed from reviews; spec wins by default)
 
 - (`Lands: 8`) A read-only-refusal requirement: neither `overview.md` nor
