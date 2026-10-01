@@ -765,3 +765,58 @@ func TestDeleteRangeRootCollapseTypesPromotedChild(t *testing.T) {
 		})
 	}
 }
+
+// TestDeleteRangeRootCollapseStopsAtLinkedSidecar: the root chain's
+// collapse stops at a promoted child that carries buffer state the
+// collapse would have to consume — here a linked sidecar over an EMPTY
+// in-page run, the half of that state no reachable schedule leaves
+// behind (a drain consumes the chain with the run), forged onto the
+// child the range walk never visits. The child stays the root, linked
+// and unretired.
+func TestDeleteRangeRootCollapseStopsAtLinkedSidecar(t *testing.T) {
+	cfg := node.Config{PageSize: 4096, GroupTarget: 16, SpillDepth: 1}
+	m := newMemPager(cfg.PageSize)
+	tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, 0, m, nil)
+	for i := 0; i < 2000; i++ {
+		if err := tr.Put([]byte(fmt.Sprintf("key-%06d", i)), []byte(fmt.Sprintf("val-%d", i))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	bb := node.BranchBuffered{}
+	root := m.Unit(tr.Root())
+	if node.TypeOf(root) != bb.Type() || bb.SepCount(&cfg, root) < 1 {
+		t.Fatal("test premise broken: the root is not a buffered branch over several children")
+	}
+	var kb []byte
+	lo := bytes.Clone(bb.SepAt(&cfg, root, 0, &kb).Key)
+	child := bb.Ptr0(&cfg, root)
+	if node.TypeOf(m.arenaAt(child)) != (node.LeafInterleaved{}).Type() {
+		t.Fatal("test premise broken: ptr0's child is not a leaf (the fixture outgrew two levels)")
+	}
+	// Move ptr0's leaf to a fresh page and rebuild the child's page as
+	// a zero-separator buffered branch over it, with a sidecar linked
+	// and the in-page run empty.
+	leafID, leafBuf := m.AllocRun(1)
+	copy(leafBuf, m.arenaAt(child))
+	cb := m.arenaAt(child)
+	if bb.Build(&cfg, cb, nil, leafID) != 0 {
+		t.Fatal("empty branch build")
+	}
+	sideID, side := m.AllocRun(1)
+	node.InitSidecar(&cfg, side)
+	if !bb.SetSidecar(&cfg, cb, side, sideID) {
+		t.Fatal("link refused")
+	}
+	if err := tr.DeleteRange(lo, nil); err != nil {
+		t.Fatalf("DeleteRange: %v", err)
+	}
+	if tr.Root() != child {
+		t.Fatalf("the collapse walked past the linked child: root %d, want %d", tr.Root(), child)
+	}
+	if m.retired[child] != 0 {
+		t.Fatal("the collapse retired the linked child")
+	}
+	if _, has := bb.Sidecar(&cfg, m.Unit(child)); !has {
+		t.Fatal("the child's sidecar link did not survive")
+	}
+}

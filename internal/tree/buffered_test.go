@@ -1043,3 +1043,60 @@ func TestLinkedSidecarAtZeroIsCorrupt(t *testing.T) {
 		t.Fatalf("Last over a chain linked at unit 0: valid=%v err=%v, want ErrCorrupt", c.Valid(), c.Err())
 	}
 }
+
+// TestQuiescentBranchRefusesBufferState pins the guard a separator
+// push and a branch collapse run: a page holding messages, or a
+// linked sidecar, refuses as corrupt with the rewrite named; an
+// empty, unlinked page passes; an unbuffered tree has nothing to
+// refuse. The wiring is pinned white-box — no reachable path leaves
+// buffer state on an active-path page (the drain discipline), so the
+// push and the collapse are called directly over a forged path whose
+// branch holds a message, and each must refuse naming itself.
+func TestQuiescentBranchRefusesBufferState(t *testing.T) {
+	cfg := node.Config{PageSize: 4096, GroupTarget: 16, SpillDepth: 1}
+	m := newMemPager(cfg.PageSize)
+	tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, 0, m, nil)
+	l := node.BranchBuffered{}
+	page := make([]byte, cfg.PageSize)
+	if l.Build(&cfg, page, []node.Sep{{Key: []byte("m"), Ptr: 2}}, 1) != 1 {
+		t.Fatal("build")
+	}
+	if err := tr.quiescentBranch(page, "test rewrite of"); err != nil {
+		t.Fatalf("an empty, unlinked page refused: %v", err)
+	}
+	if !l.AppendMessage(&cfg, page, node.Msg{Op: 1, Key: []byte("k"), Val: []byte("v")}) {
+		t.Fatal("append refused")
+	}
+	err := tr.quiescentBranch(page, "test rewrite of")
+	if !errors.Is(err, ErrCorrupt) || !strings.Contains(err.Error(), "test rewrite of a branch holding 1 buffered") {
+		t.Fatalf("a page holding a message: %v", err)
+	}
+	l.ResetBuffer(&cfg, page)
+	side := make([]byte, cfg.PageSize)
+	node.InitSidecar(&cfg, side)
+	if !l.SetSidecar(&cfg, page, side, 7) {
+		t.Fatal("link refused")
+	}
+	err = tr.quiescentBranch(page, "test rewrite of")
+	if !errors.Is(err, ErrCorrupt) || !strings.Contains(err.Error(), "test rewrite of a sidecar-linked") {
+		t.Fatalf("a sidecar-linked page: %v", err)
+	}
+	plain := NewWriter(cfg, node.LeafInterleaved{}, node.BranchSegregated{}, 0, m, nil)
+	if err := plain.quiescentBranch(page, "test rewrite of"); err != nil {
+		t.Fatalf("an unbuffered tree refused: %v", err)
+	}
+	// The wiring: a forged path whose branch holds a message.
+	l.ClearSidecar(&cfg, page, side)
+	if !l.AppendMessage(&cfg, page, node.Msg{Op: 1, Key: []byte("k"), Val: []byte("v")}) {
+		t.Fatal("append refused")
+	}
+	path := []level{{id: 9, idx: 0, buf: page}}
+	_, err = tr.pushSep(path, 0, node.Sep{Key: []byte("q"), Ptr: 3})
+	if !errors.Is(err, ErrCorrupt) || !strings.Contains(err.Error(), "separator push into a branch holding 1") {
+		t.Fatalf("a push over a message-carrying branch: %v", err)
+	}
+	err = tr.removeEmpty(path, 2)
+	if !errors.Is(err, ErrCorrupt) || !strings.Contains(err.Error(), "branch collapse over a branch holding 1") {
+		t.Fatalf("a collapse over a message-carrying branch: %v", err)
+	}
+}

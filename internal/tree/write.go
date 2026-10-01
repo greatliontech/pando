@@ -555,6 +555,41 @@ func (t *Tree) widenPathBounds(path []level, key []byte) {
 	}
 }
 
+// bufferState reports what buffer state a branch page carries: a
+// linked sidecar (its link, its chain's messages) and the in-page
+// message count — the one definition of "this page is not quiescent"
+// that a separator push, a branch collapse and the range delete's
+// root collapse consult. Nothing on an unbuffered tree.
+func (t *Tree) bufferState(buf []byte) (linked bool, msgs int) {
+	if t.bb == nil {
+		return false, 0
+	}
+	_, linked = t.bb.Sidecar(&t.cfg, buf)
+	return linked, t.bb.BufferCount(&t.cfg, buf)
+}
+
+// quiescentBranch refuses a structural rewrite — a separator push's
+// splice, rebuild or split, a collapse's subset rebuild — of a
+// buffered branch page that still carries buffer state, either form
+// of which the rewrite would silently drop. Structural-check:
+// invariant=structural rewrites reach only empty-buffered, unlinked
+// branches (the drain discipline keeps every active-path buffer
+// empty); illegal-state=a rewrite of a page carrying buffer state,
+// which would discard writes; representable-because=irreducible (the
+// buffer and the separator region share the page by design);
+// decision=runtime check — reaching one is a bug upstream, kept
+// loud. what names the rewrite for the error.
+func (t *Tree) quiescentBranch(buf []byte, what string) error {
+	linked, msgs := t.bufferState(buf)
+	if linked {
+		return fmt.Errorf("%w: %s a sidecar-linked branch", ErrCorrupt, what)
+	}
+	if msgs > 0 {
+		return fmt.Errorf("%w: %s a branch holding %d buffered messages", ErrCorrupt, what, msgs)
+	}
+	return nil
+}
+
 // pushSep inserts s into the branch at path index li, splitting upward
 // as needed; li -1 grows a new root above the current one. deep reports
 // that the insertion went past the immediate parent (a branch split or
@@ -565,27 +600,10 @@ func (t *Tree) pushSep(path []level, li int, s node.Sep) (deep bool, err error) 
 			t.structGen++
 		}
 	}()
-	if t.bb != nil && li >= 0 {
-		if _, has := t.bb.Sidecar(&t.cfg, path[li].buf); has {
-			// Same invariant as below: a sidecar link IS buffer state;
-			// the rebuild fallback's Build would silently drop the
-			// link (page leak + message loss). No reachable path
-			// leaves a sidecar linked with an empty in-page run today
-			// — this is the last line of defense, kept loud.
-			return false, fmt.Errorf("%w: separator push into a sidecar-linked branch", ErrCorrupt)
+	if li >= 0 {
+		if err := t.quiescentBranch(path[li].buf, "separator push into"); err != nil {
+			return false, err
 		}
-	}
-	if t.bb != nil && li >= 0 && t.bb.BufferCount(&t.cfg, path[li].buf) > 0 {
-		// Structural-check: invariant=separator splices reach only
-		// empty-buffered branches (the drain discipline);
-		// illegal-state=a splice or rebuild of a message-carrying page,
-		// which would relocate or discard buffered writes;
-		// representable-because=irreducible (the buffer and the
-		// separator region share the page by design);
-		// decision=runtime check — reaching here is a bug upstream,
-		// kept loud instead of silently losing writes.
-		return false, fmt.Errorf("%w: separator push into a branch holding %d buffered messages",
-			ErrCorrupt, t.bb.BufferCount(&t.cfg, path[li].buf))
 	}
 	if li < 0 {
 		id, buf := t.allocNode(kindBranch)
@@ -823,21 +841,8 @@ func (t *Tree) removeEmpty(path []level, emptyID node.UnitID) error {
 		return nil
 	}
 	lv := &path[li]
-	if t.bb != nil {
-		if _, has := t.bb.Sidecar(&t.cfg, lv.buf); has {
-			// Same last-line defense as pushSep's: a sidecar link is
-			// buffer state the rebuild below would silently drop.
-			return fmt.Errorf("%w: branch collapse over a sidecar-linked page", ErrCorrupt)
-		}
-	}
-	if t.bb != nil && t.bb.BufferCount(&t.cfg, lv.buf) > 0 {
-		// The twin of pushSep's guard (same Structural-check): the
-		// rebuild below resets buffer state, so reaching a
-		// message-carrying page here would silently discard writes.
-		// The drain discipline keeps active-path buffers empty; a
-		// violation is a bug upstream, kept loud.
-		return fmt.Errorf("%w: branch collapse over a page holding %d buffered messages",
-			ErrCorrupt, t.bb.BufferCount(&t.cfg, lv.buf))
+	if err := t.quiescentBranch(lv.buf, "branch collapse over"); err != nil {
+		return err
 	}
 	seps := node.MergedSeps(&t.cfg, t.branch, lv.buf, &t.sc, nil, t.tc)
 	if err := t.checkTC(); err != nil {

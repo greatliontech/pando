@@ -44,15 +44,11 @@ independent. (What has landed or been retired is git's history.)
   separator's own key extent) and the range delete's surviving-subset
   rebuild (`rangedel.go`: many separators dropped at once, the
   promoted first survivor's key extent retired, staged before the
-  copy). One helper over (separators, ptr0) sized for both retire
-  shapes would serve all three.
-- **Two tree-tier guard pairs protecting `Build`-based rebuilds are
-  twins**: `removeEmpty`'s sidecar and buffer-count guards
-  (`write.go`) are self-described twins of `pushSep`'s rebuild
-  fallback guards; each is load-bearing — a rebuild of a
-  message-carrying buffered page would drop writes, and no node-tier
-  guard covers `Build` — so the collapse is one guard both rebuilds
-  call, never a deletion.
+  copy); the separator push's rebuild fallback (`rebuildInsertSep`)
+  is a fourth instance of the build-and-recompute, differing in
+  answering false on a misfit where the three answer corrupt. One
+  helper over (separators, ptr0) sized for both retire shapes would
+  serve all four.
 - **The tree tier's typed fetch is spelled at four sites**: the
   page-type dispatch behind REQ-format-page-type — `node.TypeOf(b)`
   against the expected layout, `ErrCorrupt` on a mismatch — is

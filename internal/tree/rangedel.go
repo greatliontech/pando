@@ -63,19 +63,12 @@ func (t *Tree) DeleteRange(lo, hi []byte) error {
 		if isLeaf || node.Count(b) != 0 {
 			break
 		}
-		if t.bb != nil {
-			if _, has := t.bb.Sidecar(&t.cfg, b); has {
-				// A linked sidecar means buffer state this collapse
-				// would have to consume; a zero-separator root is
-				// legal — stop here.
-				break
-			}
-			if t.bb.BufferCount(&t.cfg, b) > 0 {
-				// A promoted pass-through may carry buffered messages
-				// from ordinary drains; retiring it would discard
-				// them. A zero-separator root is legal — stop here.
-				break
-			}
+		if linked, msgs := t.bufferState(b); linked || msgs > 0 {
+			// Buffer state this collapse would have to consume — a
+			// linked sidecar, or messages a promoted pass-through
+			// carries from ordinary drains; retiring the page would
+			// discard them. A zero-separator root is legal — stop here.
+			break
 		}
 		t.retireNode(t.root)
 		t.root = t.branch.Ptr0(&t.cfg, b)
