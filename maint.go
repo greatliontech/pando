@@ -655,7 +655,7 @@ type DefragReport struct {
 // snapshot of the tree names, and the resume cursor. In-memory only;
 // a reopen simply starts fresh.
 type defragCircuit struct {
-	windows []tree.RelocWindow
+	windows []node.UnitRange
 	winSize int
 	names   []string
 	base    int   // rotation offset the names were built with
@@ -815,9 +815,7 @@ func (db *DB) defragStep(budget int, cadenced, accelerated bool) (DefragReport, 
 				names = append(append([]string(nil), names[rot:]...), names[:rot]...)
 			}
 			c := &defragCircuit{winSize: budget, names: names, base: db.defragRot}
-			for _, w := range wins {
-				c.windows = append(c.windows, tree.RelocWindow{Lo: w.Lo, Hi: w.Hi})
-			}
+			c.windows = append(c.windows, wins...)
 			// The circuit's allocation bar spans every batch until
 			// completion: mid-circuit consumption of a chosen window
 			// would fail its completion check for no gain.

@@ -19,13 +19,6 @@ independent. (What has landed or been retired is git's history.)
   the same runs to collect; one counting walk, or a collection that
   grows the scratch (the caller's buffer then grows with it), measured
   against the up-front sizing.
-- **One sorted-range overlap query**: the relocation walk's window
-  membership (`reloWalk.winOverlap`, `internal/tree/maint.go`) and
-  the packed ledger's (`inPacked`, `internal/pager/defrag.go`) are
-  the same bisection — the last range starting before the end, then
-  its high edge against the start — over three range types
-  (`tree.RelocWindow`, `pager.Window`, `pager.pageRange`); one
-  node-tier unit range with the overlap query would serve both.
 - **The step placement as a sum type**: a step's exclusion is always
   a bound in production (`SetMaintBound` places `[bound, max)`); the
   ranged exclusion exists for four pager tests that exercise the
@@ -51,6 +44,14 @@ independent. (What has landed or been retired is git's history.)
   direct extraction stays out) without an extracted per-separator
   call.
 
+- **The servable walk's bar fan-out spelled twice**: the pager's
+  servable walk (`maintServable`, `internal/pager/pager.go`) visits
+  the active bars — the step's exclusion, else the circuit's
+  windows, plus the packed ledger under best-fit — once to advance
+  the cursor past every bar containing it and once to cap the run at
+  the first bar start past it, the same three-source selection
+  written out in each pass; one iterator over the active bars would
+  serve both.
 - **Two more package-level mutable test seams in the pager**:
   `poisonRecycled` (`internal/pager/pager.go`), set process-wide by
   the crash harness's `init` so every pager test runs poisoned —

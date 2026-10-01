@@ -363,7 +363,7 @@ func TestRelocateCircuitSlices(t *testing.T) {
 			}
 			lwS := &licensedWriter{memPager: mS}
 			trS = NewWriter(cfg, lc.leaf, lc.branch, trS.Root(), lwS, nil)
-			wins := []RelocWindow{{Lo: maxS / 2, Hi: ^node.UnitID(0)}}
+			wins := []node.UnitRange{{Lo: maxS / 2, Hi: ^node.UnitID(0)}}
 			_, singleVisited, _, doneS, err := trS.RelocateCircuitSlice(wins, 1<<30, 1<<30,
 				nil, func(n, _ int) bool { lwS.licensed += n; return true }, nil)
 			if err != nil || !doneS {
@@ -434,7 +434,7 @@ func TestRelocateCircuitSlices(t *testing.T) {
 			// A BOUNDED window: this harness places at its frontier
 			// (no pager exclusion), so an open-ended window would let
 			// the walk chase its own placements forever.
-			wins2 := []RelocWindow{{Lo: maxS / 2, Hi: maxS + 1}}
+			wins2 := []node.UnitRange{{Lo: maxS / 2, Hi: maxS + 1}}
 			var res2 []int
 			for i := 0; ; i++ {
 				if i > 500 {
@@ -477,7 +477,7 @@ func TestRelocateCircuitSlices(t *testing.T) {
 			if runLen < 2 {
 				t.Fatalf("no multi-page run built (len %d)", runLen)
 			}
-			winsW := []RelocWindow{{Lo: runLo, Hi: runLo + node.UnitID(runLen)}}
+			winsW := []node.UnitRange{{Lo: runLo, Hi: runLo + node.UnitID(runLen)}}
 			grantAll := func(n, _ int) bool { return true }
 			var pw []int
 			for i := 0; i < 3; i++ {
@@ -570,15 +570,14 @@ func TestRelocateEscalationAdmitsOneOversizedItem(t *testing.T) {
 				t.Fatalf("fixture built %d multi-page runs, want 2", len(runs))
 			}
 			// Both runs inside the target windows; budget below either.
-			var wins []RelocWindow
+			var wins []node.UnitRange
 			minRun := runs[0].n
 			for _, r := range runs {
-				wins = append(wins, RelocWindow{Lo: r.lo, Hi: r.lo + node.UnitID(r.n)})
+				wins = append(wins, node.UnitRange{Lo: r.lo, Hi: r.lo + node.UnitID(r.n)})
 				if r.n < minRun {
 					minRun = r.n
 				}
 			}
-			sortWindows(wins)
 			grantAll := func(n, _ int) bool { return true }
 			esc := &RelocEscalation{CanPlace: grantAll}
 			moved, _, paused, done, err := tr.RelocateCircuitSlice(wins, minRun-1, 1<<30, nil, grantAll, esc)
@@ -601,13 +600,52 @@ func TestRelocateEscalationAdmitsOneOversizedItem(t *testing.T) {
 	}
 }
 
-// sortWindows orders windows by Lo — the walk requires sorted,
-// disjoint targets.
-func sortWindows(ws []RelocWindow) {
-	for i := 1; i < len(ws); i++ {
-		for j := i; j > 0 && ws[j].Lo < ws[j-1].Lo; j-- {
-			ws[j], ws[j-1] = ws[j-1], ws[j]
-		}
+// TestRelocateWindowsInAnyOrder pins the walk's ownership of its
+// membership precondition: the chooser hands windows ranked by what
+// they reclaim, not by address, and a walk given two windows
+// high-first must relocate both runs — the bisection over an
+// unsorted list reported the higher window's run outside it.
+func TestRelocateWindowsInAnyOrder(t *testing.T) {
+	for _, lc := range layoutCases()[:2] {
+		t.Run(lc.name, func(t *testing.T) {
+			cfg := node.Config{PageSize: 4096, GroupTarget: 8, InlineT: 32}
+			m := newMemPager(cfg.PageSize)
+			tr := NewWriter(cfg, lc.leaf, lc.branch, 0, m, nil)
+			bigVal := make([]byte, 30000) // ~8-page extent runs
+			for _, k := range []string{"order/a", "order/b"} {
+				if err := tr.Put([]byte(k), bigVal); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var wins []node.UnitRange
+			total := 0
+			if err := tr.Reach(func(node.UnitID, int) {}, func(head node.UnitID, pages int) {
+				if pages > 1 {
+					wins = append(wins, node.UnitRange{Lo: head, Hi: head + node.UnitID(pages)})
+					total += pages
+				}
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if len(wins) != 2 {
+				t.Fatalf("fixture built %d multi-page runs, want 2", len(wins))
+			}
+			// Premise: the two windows handed high-first.
+			if wins[0].Lo < wins[1].Lo {
+				wins[0], wins[1] = wins[1], wins[0]
+			}
+			grantAll := func(n, _ int) bool { return true }
+			moved, _, paused, done, err := tr.RelocateCircuitSlice(wins, 1<<30, 1<<30, nil, grantAll, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !done || paused != nil {
+				t.Fatalf("walk done=%v paused=%v under an unbounded budget", done, paused)
+			}
+			if moved < total {
+				t.Fatalf("moved %d units, want both runs (%d): a window's run was reported outside it", moved, total)
+			}
+		})
 	}
 }
 
@@ -636,7 +674,7 @@ func TestEscalationConsultsPooledCheckOnly(t *testing.T) {
 	if runLen < 2 {
 		t.Fatal("no multi-page run built")
 	}
-	wins := []RelocWindow{{Lo: runLo, Hi: runLo + node.UnitID(runLen)}}
+	wins := []node.UnitRange{{Lo: runLo, Hi: runLo + node.UnitID(runLen)}}
 	canAllocOversized := 0
 	canAlloc := func(n, _ int) bool {
 		if n > runLen-1 {

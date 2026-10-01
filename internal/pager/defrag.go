@@ -1,6 +1,7 @@
 package pager
 
 import (
+	"cmp"
 	"slices"
 
 	"github.com/greatliontech/pando/internal/node"
@@ -23,9 +24,6 @@ import (
 // run is the pack's whole point — that consumption strikes the
 // entry, and the window becomes legitimately re-packable when its
 // pages fragment again.
-
-// pageRange is a half-open [lo, hi) window on the ledger.
-type pageRange struct{ lo, hi node.UnitID }
 
 // DefragTarget scans the reclaimable landscape — the free pool plus
 // every eligible listed entry at or after the cursor — and returns
@@ -88,7 +86,7 @@ func (p *Pager) defragScan(window int) (map[node.UnitID]int, int) {
 	}
 	counts[0] = -1 << 30 // the meta window is never a target
 	for _, r := range p.packed {
-		for win := r.lo / w; win*w < r.hi; win++ {
+		for win := r.Lo / w; win*w < r.Hi; win++ {
 			counts[win] = -1 << 30 // packed ledger: off the candidate list
 		}
 	}
@@ -101,18 +99,11 @@ func (p *Pager) defragScan(window int) (map[node.UnitID]int, int) {
 	return counts, total
 }
 
-// Window is an exported half-open [Lo, Hi) page window — the defrag
-// circuit's currency between the pager and its driver.
-type Window struct{ Lo, Hi node.UnitID }
-
 // SetCircuitExclusions installs the defrag circuit's chosen windows
 // as a cross-batch allocation bar (REQ-maint-defrag); nil clears.
 // Circuit-driver-owned; survives batches, never batch state.
-func (p *Pager) SetCircuitExclusions(ws []Window) {
-	p.circuitExcl = p.circuitExcl[:0]
-	for _, w := range ws {
-		p.circuitExcl = append(p.circuitExcl, pageRange{lo: w.Lo, hi: w.Hi})
-	}
+func (p *Pager) SetCircuitExclusions(ws []node.UnitRange) {
+	p.circuitExcl = append(p.circuitExcl[:0], ws...)
 }
 
 // DefragTargets returns up to m pack-worthy aligned windows, best
@@ -129,7 +120,7 @@ func (p *Pager) CircuitExclusionCount() int { return len(p.circuitExcl) }
 // lives) must stay non-negative — a circuit that chose every
 // fragmented window would have nowhere to put the lives and wedge
 // on space.
-func (p *Pager) DefragTargets(window, m int) []Window {
+func (p *Pager) DefragTargets(window, m int) []node.UnitRange {
 	ws, _ := p.defragTargets(window, m)
 	return ws
 }
@@ -137,11 +128,11 @@ func (p *Pager) DefragTargets(window, m int) []Window {
 // defragTargets is the shared single-scan body: the chosen windows
 // plus the histogram they were chosen from (DefragTarget's count
 // answer rides the same scan).
-func (p *Pager) defragTargets(window, m int) ([]Window, map[node.UnitID]int) {
+func (p *Pager) defragTargets(window, m int) ([]node.UnitRange, map[node.UnitID]int) {
 	counts, total := p.defragScan(window)
 	chosen := map[node.UnitID]int{}
 	w := node.UnitID(window)
-	var out []Window
+	var out []node.UnitRange
 	external := total
 	for len(out) < m {
 		// Deterministic selection over the ONE scan: highest count,
@@ -163,7 +154,7 @@ func (p *Pager) defragTargets(window, m int) ([]Window, map[node.UnitID]int) {
 			break
 		}
 		external -= bestN + live
-		out = append(out, Window{Lo: bestW * w, Hi: bestW*w + w})
+		out = append(out, node.UnitRange{Lo: bestW * w, Hi: bestW*w + w})
 		chosen[bestW] = bestN
 		delete(counts, bestW)
 	}
@@ -201,13 +192,13 @@ func (p *Pager) MarkPacked(lo, hi node.UnitID) {
 	// here: DefragTarget excludes every window overlapping a ledger
 	// entry, so a mark's range can never span a live one (being
 	// wholly re-retired says nothing about pre-existing entries).
-	// inPacked binary-searches, and the ledger is consulted on
-	// allocation paths hot enough that a linear scan measured 69% of
-	// all CPU under churn.
-	i, _ := slices.BinarySearchFunc(p.packed, lo, func(r pageRange, k node.UnitID) int {
-		return int(r.lo) - int(k)
+	// inPacked bisects, and the ledger is consulted on allocation
+	// paths hot enough that a linear scan measured 69% of all CPU
+	// under churn.
+	i, _ := slices.BinarySearchFunc(p.packed, lo, func(r node.UnitRange, k node.UnitID) int {
+		return cmp.Compare(r.Lo, k)
 	})
-	p.packed = slices.Insert(p.packed, i, pageRange{lo: lo, hi: hi})
+	p.packed = slices.Insert(p.packed, i, node.UnitRange{Lo: lo, Hi: hi})
 }
 
 // inPacked reports whether the run [first, hi) overlaps a ledger
@@ -215,14 +206,7 @@ func (p *Pager) MarkPacked(lo, hi node.UnitID) {
 // tests; ordinary demand consumes packs like any run (absorption IS
 // consumption) and TRIMS the ledger as it does.
 func (p *Pager) inPacked(first, hi node.UnitID) bool {
-	// Binary search over the sorted, non-overlapping ledger: the only
-	// candidate is the last entry starting at or before hi.
-	i, _ := slices.BinarySearchFunc(p.packed, hi, func(r pageRange, k node.UnitID) int {
-		return int(r.lo) - int(k)
-	})
-	// p.packed[i-1].lo < hi (all entries before i start below hi);
-	// overlap iff that entry extends past first.
-	return i > 0 && p.packed[i-1].hi > first
+	return node.Overlaps(p.packed, first, hi)
 }
 
 // RetiredInRange counts the open batch's retired ids inside
@@ -252,17 +236,17 @@ func (p *Pager) RetiredInRange(lo, hi node.UnitID) int {
 // packs lost every preference contest to transient churn and the
 // pin residual never drained.
 func (p *Pager) strikePacked(lo, hi node.UnitID) {
-	kept := make([]pageRange, 0, len(p.packed)+1)
+	kept := make([]node.UnitRange, 0, len(p.packed)+1)
 	for _, r := range p.packed {
-		if r.hi <= lo || r.lo >= hi {
+		if r.Hi <= lo || r.Lo >= hi {
 			kept = append(kept, r)
 			continue
 		}
-		if r.lo < lo {
-			kept = append(kept, pageRange{lo: r.lo, hi: lo})
+		if r.Lo < lo {
+			kept = append(kept, node.UnitRange{Lo: r.Lo, Hi: lo})
 		}
-		if r.hi > hi {
-			kept = append(kept, pageRange{lo: hi, hi: r.hi})
+		if r.Hi > hi {
+			kept = append(kept, node.UnitRange{Lo: hi, Hi: r.Hi})
 		}
 	}
 	p.packed = kept

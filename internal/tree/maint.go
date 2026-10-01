@@ -1,7 +1,9 @@
 package tree
 
 import (
+	"cmp"
 	"fmt"
+	"slices"
 
 	"github.com/greatliontech/pando/internal/node"
 )
@@ -61,12 +63,9 @@ func (t *Tree) Relocate(bound node.UnitID, budget int, canAlloc func(n, extra in
 // the window). Same machinery, budget, and early-stop contract as
 // Relocate — which is the open-ended [bound, top) special case.
 func (t *Tree) RelocateRange(lo, hi node.UnitID, budget int, canAlloc func(n, extra int) bool, esc *RelocEscalation) (moved int, done bool, err error) {
-	m, _, _, done, err := t.RelocateCircuitSlice([]RelocWindow{{Lo: lo, Hi: hi}}, budget, 0, nil, canAlloc, esc)
+	m, _, _, done, err := t.RelocateCircuitSlice([]node.UnitRange{{Lo: lo, Hi: hi}}, budget, 0, nil, canAlloc, esc)
 	return m, done, err
 }
-
-// RelocWindow is one half-open relocation target [Lo, Hi).
-type RelocWindow struct{ Lo, Hi node.UnitID }
 
 // RelocEscalation is the step-scoped over-budget admission slot
 // (REQ-maint-compact): a walk that has relocated nothing may admit
@@ -92,9 +91,19 @@ type RelocEscalation struct {
 // intervening splits or merges degrades coverage only
 // (REQ-maint-defrag: the completion check — not the walk — admits a
 // window to the packed state).
-func (t *Tree) RelocateCircuitSlice(wins []RelocWindow, budget, visitBudget int, resume []int, canAlloc func(n, extra int) bool, esc *RelocEscalation) (moved, visited int, pausedAt []int, done bool, err error) {
+func (t *Tree) RelocateCircuitSlice(wins []node.UnitRange, budget, visitBudget int, resume []int, canAlloc func(n, extra int) bool, esc *RelocEscalation) (moved, visited int, pausedAt []int, done bool, err error) {
 	if t.root == 0 {
 		return 0, 0, nil, true, nil
+	}
+	// The walk's membership bisection needs its targets sorted by
+	// address; the chooser ranks windows by what they reclaim, so the
+	// walk orders its own copy — the precondition is the walk's to
+	// hold, never a caller's. A list already in order (every single
+	// window, the compaction bound's among them) is used as given.
+	byLo := func(a, b node.UnitRange) int { return cmp.Compare(a.Lo, b.Lo) }
+	if !slices.IsSortedFunc(wins, byLo) {
+		wins = slices.Clone(wins)
+		slices.SortFunc(wins, byLo)
 	}
 	rw := reloWalk{t: t, wins: wins, budget: budget, canAlloc: canAlloc, esc: esc,
 		visitBudget: visitBudget, resume: resume, seeking: len(resume) > 0}
@@ -131,7 +140,7 @@ type relocItem struct {
 
 type reloWalk struct {
 	t    *Tree
-	wins []RelocWindow // sorted, disjoint targets: pages inside relocate out
+	wins []node.UnitRange // disjoint targets, sorted at entry: pages inside relocate out
 	// items/seen are the collection scratch, reused across every node
 	// the walk visits (cleared per node).
 	items []relocItem
@@ -171,24 +180,6 @@ type reloWalk struct {
 // would leave, restoring the whole-tree re-walk).
 func (rw *reloWalk) recordPause() {
 	rw.stopPath = append(make([]int, 0, len(rw.path)), rw.path...)
-}
-
-// winOverlap reports whether the run [start, end) overlaps any target
-// window. wins are sorted and disjoint, so the last window starting
-// at or before the probe is the only candidate. Frame membership is
-// whole-run: callers probe [head, head+runUnits), never the head
-// alone — a straddling frame's tail units are in-window content.
-func (rw *reloWalk) winOverlap(start, end node.UnitID) bool {
-	lo, hi := 0, len(rw.wins)
-	for lo < hi {
-		mid := (lo + hi) / 2
-		if rw.wins[mid].Lo < end {
-			lo = mid + 1
-		} else {
-			hi = mid
-		}
-	}
-	return lo > 0 && rw.wins[lo-1].Hi > start
 }
 
 // budgetOK reports whether n more vacated units fit the step budget.
@@ -358,7 +349,7 @@ func (rw *reloWalk) node(id node.UnitID, depth int) (node.UnitID, bool, error) {
 	// Whole-run membership: a frame straddling a window boundary has
 	// live units inside even when its head sits outside — any overlap
 	// relocates the whole frame, exactly the extent-run rule below.
-	if !onSeekInterior && rw.winOverlap(id, id+node.UnitID(rw.t.runUnits)) {
+	if !onSeekInterior && node.Overlaps(rw.wins, id, id+node.UnitID(rw.t.runUnits)) {
 		if !rw.budgetOK(rw.t.runUnits) {
 			rw.recordPause()
 			return id, false, nil
@@ -393,7 +384,7 @@ func (rw *reloWalk) node(id node.UnitID, depth int) (node.UnitID, bool, error) {
 			deepest := -1
 			for i, p := range pages {
 				// Whole-run membership, as for node frames above.
-				if rw.winOverlap(p.ID, p.ID+node.UnitID(t.runUnits)) {
+				if node.Overlaps(rw.wins, p.ID, p.ID+node.UnitID(t.runUnits)) {
 					deepest = i
 				}
 			}
@@ -537,7 +528,7 @@ func (rw *reloWalk) remapExtents(isLeaf bool, shadow func() error, cur func() []
 		// Any overlap with a window relocates the whole run — a
 		// straddling run's followers sit inside even when its head
 		// does not.
-		if end := page + node.UnitID(node.ExtentRunUnits(t.unitSize, content)); rw.winOverlap(page, end) {
+		if end := page + node.UnitID(node.ExtentRunUnits(t.unitSize, content)); node.Overlaps(rw.wins, page, end) {
 			if _, ok := rw.seen[page]; !ok {
 				rw.seen[page] = struct{}{}
 				rw.items = append(rw.items, relocItem{page, content})

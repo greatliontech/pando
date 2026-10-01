@@ -763,7 +763,7 @@ func TestCircuitExclusionCompactionExempt(t *testing.T) {
 	}
 	p.Snapshot()
 
-	p.SetCircuitExclusions([]Window{{Lo: 20, Hi: 60}})
+	p.SetCircuitExclusions([]node.UnitRange{{Lo: 20, Hi: 60}})
 	defer p.SetCircuitExclusions(nil)
 	setPool(p, []freeRun{{first: 24, n: 8}})
 

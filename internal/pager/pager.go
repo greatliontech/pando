@@ -308,18 +308,18 @@ type Pager struct {
 	// pendingShrink is a file truncation owed after the slot naming
 	// the lowered frontier is durable.
 	step        stepPlacement
-	circuitExcl []pageRange
+	circuitExcl []node.UnitRange
 	// packed is the completed-pack ledger (REQ-maint-defrag's
 	// non-undo clause): windows the chooser skips and defrag
 	// placement never draws from, struck when normal demand starts
-	// consuming them. Sorted insertion is not required — entries are
-	// few and every scan is linear and order-independent.
-	packed []pageRange
+	// consuming them. Sorted and disjoint — the insertion bisects,
+	// the trim splits in place and the membership query bisects.
+	packed []node.UnitRange
 	// packedStable is the ledger AS OF the last successful publish,
 	// by value: Abort restores it wholesale (a failed batch's marks
 	// and strikes both roll back; a length-based truncation would
 	// resurrect duplicates once a strike had shrunk the live slice).
-	packedStable []pageRange
+	packedStable []node.UnitRange
 	releaseArmed bool
 	// A release computed by an open batch stages here; a successful
 	// publish promotes it to the pending (owed) fields, which only a
@@ -1031,7 +1031,7 @@ type Savepoint struct {
 	blockedLen int
 	blockedUse int
 	mkLen      int
-	packed     []pageRange
+	packed     []node.UnitRange
 	bumpFirst  node.UnitID
 	bumpLeft   int
 	bumpReused bool
@@ -1066,7 +1066,7 @@ func (p *Pager) Save() Savepoint {
 		// batch len(p.packed) can fall below any recorded watermark —
 		// a length-based truncation would re-extend over the
 		// compacted array, resurrecting stale duplicates.
-		packed: append([]pageRange(nil), p.packed...),
+		packed: append([]node.UnitRange(nil), p.packed...),
 		// The open block tail rolls back with the batch: its units came
 		// from the captured pool/cursor/frontier state, which the
 		// rollback restores.
@@ -1459,7 +1459,7 @@ func (p *Pager) applyShrink() {
 }
 
 // stepPlacement is one maintenance step's placement, held whole: the
-// exclusion [excl.lo, excl.hi), when set (excl.hi != 0), bars reuse
+// exclusion [excl.Lo, excl.Hi), when set (excl.Hi != 0), bars reuse
 // allocation from handing back ids inside it — a compaction step's
 // target boundary (REQ-maint-compact; open-ended to the top); and
 // bestFit, while set (a defrag step), makes poolTake prefer the
@@ -1474,7 +1474,7 @@ func (p *Pager) applyShrink() {
 // ledger bar rides best-fit alone. A step sets its placement once
 // and clears it with the step; the zero value places nothing.
 type stepPlacement struct {
-	excl    pageRange
+	excl    node.UnitRange
 	bestFit bool
 }
 
@@ -1487,7 +1487,7 @@ type stepPlacement struct {
 // as needed — the step's pre-flight check before each relocation
 // item (extra carries the walk's ancestor-shadow reservation).
 func (p *Pager) SetMaintBound(bound node.UnitID) {
-	p.step = stepPlacement{excl: pageRange{lo: bound, hi: ^node.UnitID(0)}}
+	p.step = stepPlacement{excl: node.UnitRange{Lo: bound, Hi: ^node.UnitID(0)}}
 }
 
 func (p *Pager) ClearMaintPlacement() { p.step = stepPlacement{} }
@@ -1512,7 +1512,7 @@ func (p *Pager) SetBestFitPlacement() { p.step = stepPlacement{bestFit: true} }
 // never barred. s == e means nothing servable.
 func (p *Pager) maintServable(first, hi node.UnitID) (node.UnitID, node.UnitID) {
 	excl, bestFit := p.step.excl, p.step.bestFit
-	if excl.hi == 0 && len(p.circuitExcl) == 0 && !(bestFit && len(p.packed) > 0) {
+	if excl.Hi == 0 && len(p.circuitExcl) == 0 && !(bestFit && len(p.packed) > 0) {
 		return first, hi
 	}
 	// Advance s past every bar containing it (repeat until stable —
@@ -1528,16 +1528,16 @@ func (p *Pager) maintServable(first, hi node.UnitID) (node.UnitID, node.UnitID) 
 				changed = true
 			}
 		}
-		if excl.hi != 0 {
-			advance(excl.lo, excl.hi)
+		if excl.Hi != 0 {
+			advance(excl.Lo, excl.Hi)
 		} else {
 			for _, r := range p.circuitExcl {
-				advance(r.lo, r.hi)
+				advance(r.Lo, r.Hi)
 			}
 		}
 		if bestFit {
 			for _, r := range p.packed {
-				advance(r.lo, r.hi)
+				advance(r.Lo, r.Hi)
 			}
 		}
 	}
@@ -1550,16 +1550,16 @@ func (p *Pager) maintServable(first, hi node.UnitID) (node.UnitID, node.UnitID) 
 			e = lo
 		}
 	}
-	if excl.hi != 0 {
-		capAt(excl.lo)
+	if excl.Hi != 0 {
+		capAt(excl.Lo)
 	} else {
 		for _, r := range p.circuitExcl {
-			capAt(r.lo)
+			capAt(r.Lo)
 		}
 	}
 	if bestFit {
 		for _, r := range p.packed {
-			capAt(r.lo)
+			capAt(r.Lo)
 		}
 	}
 	return s, e

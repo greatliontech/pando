@@ -6,7 +6,7 @@ import (
 	"os"
 	"testing"
 
-	"github.com/greatliontech/pando/internal/tree"
+	"github.com/greatliontech/pando/internal/node"
 )
 
 // TestCompactEscalatesOversizedRun pins the budget escalation
@@ -350,7 +350,7 @@ func TestMarklessCircuitStandsAccelerationDown(t *testing.T) {
 	// mark wholesale; and a chooser-picked set may legitimately hold
 	// fully-free windows that mark with zero relocation.)
 	liveLo := db.p.MetaUnitCount() + 1
-	db.defrag.windows = []tree.RelocWindow{{Lo: liveLo, Hi: liveLo + 4}}
+	db.defrag.windows = []node.UnitRange{{Lo: liveLo, Hi: liveLo + 4}}
 	db.defrag.winSize = 4
 	db.defrag.treeIdx = len(db.defrag.names) + 1
 	rep, err := db.defragStep(4, true, true)

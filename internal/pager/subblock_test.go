@@ -445,9 +445,9 @@ func TestScanCandsSurviveBarChange(t *testing.T) {
 		{"SetMaintBound", func() { p.SetMaintBound(lowest) }},
 		{"SetBestFitPlacement", func() { p.SetBestFitPlacement() }},
 		{"setStepExclusion", func() { p.setStepExclusion(lowest, lowest+2) }},
-		{"SetCircuitExclusions", func() { p.SetCircuitExclusions([]Window{{Lo: lowest, Hi: lowest + 2}}) }},
+		{"SetCircuitExclusions", func() { p.SetCircuitExclusions([]node.UnitRange{{Lo: lowest, Hi: lowest + 2}}) }},
 		{"ClearMaintPlacement", func() { p.SetMaintBound(lowest); p.ClearMaintPlacement() }},
-		{"ClearCircuitExclusion", func() { p.SetCircuitExclusions([]Window{{Lo: lowest, Hi: past}}); p.SetCircuitExclusions(nil) }},
+		{"ClearCircuitExclusion", func() { p.SetCircuitExclusions([]node.UnitRange{{Lo: lowest, Hi: past}}); p.SetCircuitExclusions(nil) }},
 	} {
 		clean()
 		a.set()
@@ -459,7 +459,7 @@ func TestScanCandsSurviveBarChange(t *testing.T) {
 	// every candidate: the take judges live, refuses, consumes nothing.
 	for _, a := range []arm{
 		{"bound", func() { p.SetMaintBound(lowest) }},
-		{"circuit", func() { p.SetCircuitExclusions([]Window{{Lo: lowest, Hi: past}}) }},
+		{"circuit", func() { p.SetCircuitExclusions([]node.UnitRange{{Lo: lowest, Hi: past}}) }},
 	} {
 		clean()
 		a.set()

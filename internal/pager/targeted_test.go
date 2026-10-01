@@ -569,7 +569,7 @@ func TestTargetedTakeRespectsCircuitBar(t *testing.T) {
 	big, _, s, stp := seedBlockedRun(t, p, nil)
 	defer s.Release(stp)
 
-	p.SetCircuitExclusions([]Window{{Lo: big, Hi: big + 16}})
+	p.SetCircuitExclusions([]node.UnitRange{{Lo: big, Hi: big + 16}})
 	hw := p.highWater
 	id, buf := p.AllocRun(8)
 	buf[0] = 0x01
@@ -809,7 +809,7 @@ func TestServableSubrangeAcrossBar(t *testing.T) {
 
 	// One merged run straddling OUT of the barred window: pages
 	// [base, base+10) inside the bar, [base+10, base+18) beyond it.
-	p.SetCircuitExclusions([]Window{{Lo: base - 2, Hi: base + 10}})
+	p.SetCircuitExclusions([]node.UnitRange{{Lo: base - 2, Hi: base + 10}})
 	p.poolReset()
 	p.poolAdd(base, 18)
 	p.poolNorm()
@@ -834,7 +834,7 @@ func TestServableSubrangeAcrossBar(t *testing.T) {
 	// An INTERIOR bar splits one run into two fitting subranges:
 	// first-fit takes the first in address order and stops there —
 	// walking on would let a later fit overwrite it.
-	p.SetCircuitExclusions([]Window{{Lo: base + 6, Hi: base + 10}})
+	p.SetCircuitExclusions([]node.UnitRange{{Lo: base + 6, Hi: base + 10}})
 	p.poolReset()
 	p.poolAdd(base, 18)
 	p.poolNorm()
@@ -939,7 +939,7 @@ func TestBestFitPicksSmallestSubrange(t *testing.T) {
 	// subranges of 30, 10, and 0-tail; run B [base+85, base+100) is
 	// an unbroken 15. The perfect fit for n=10 is A's middle
 	// subrange.
-	p.SetCircuitExclusions([]Window{
+	p.SetCircuitExclusions([]node.UnitRange{
 		{Lo: base + 30, Hi: base + 40},
 		{Lo: base + 50, Hi: base + 80},
 	})
@@ -1137,7 +1137,7 @@ func TestBarredHeadStaysPooledOnExactTailServe(t *testing.T) {
 	}
 	p.Snapshot()
 
-	p.SetCircuitExclusions([]Window{{Lo: base, Hi: base + 10}})
+	p.SetCircuitExclusions([]node.UnitRange{{Lo: base, Hi: base + 10}})
 	p.poolReset()
 	p.poolAdd(base, 14)
 	p.poolNorm()
@@ -1173,7 +1173,7 @@ func TestTargetedTakeAcceptsLaterSubrange(t *testing.T) {
 	// subrange and an 8-page tail subrange; the 8-page demand fits
 	// only the tail (the sibling bar test proves no other 8-run is
 	// reachable: under a full bar the same demand grows the frontier).
-	p.SetCircuitExclusions([]Window{{Lo: big + 2, Hi: big + 8}})
+	p.SetCircuitExclusions([]node.UnitRange{{Lo: big + 2, Hi: big + 8}})
 	hw := p.highWater
 	id, buf := p.AllocRun(8)
 	buf[0] = 0x01
