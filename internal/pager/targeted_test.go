@@ -148,11 +148,11 @@ func TestPoolHasJudgesServability(t *testing.T) {
 	if !p.poolHas(4) {
 		t.Fatal("unclipped 4-run not reported servable")
 	}
-	p.SetMaintExclude(x, x+4)
+	p.setStepExclusion(x, x+4)
 	if p.poolHas(4) {
 		t.Fatal("barred run reported servable — the chase would stop on a run poolTake refuses")
 	}
-	p.ClearMaintBound()
+	p.ClearMaintPlacement()
 
 	setPool(p, []freeRun{{first: p.highWater - 2, n: 4}})
 	if p.poolHas(4) {
@@ -593,7 +593,7 @@ func TestTargetedTakeRespectsCircuitBar(t *testing.T) {
 	if len(p.pendingMk) != 1 {
 		t.Fatalf("compaction-exempt take recorded %d markers, want 1", len(p.pendingMk))
 	}
-	p.ClearMaintBound()
+	p.ClearMaintPlacement()
 	p.SetCircuitExclusions(nil)
 	p.Abort()
 }
@@ -986,7 +986,7 @@ func TestBestFitPicksSmallestSubrange(t *testing.T) {
 	if id, ok := p.poolTake(10); !ok || id != base {
 		t.Fatalf("tie-break best-fit take = (%d, %v), want the lower-address 10 at %d", id, ok, base)
 	}
-	p.ClearMaintBound()
+	p.ClearMaintPlacement()
 	p.SetCircuitExclusions(nil)
 	p.Abort()
 }

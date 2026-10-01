@@ -535,8 +535,8 @@ func TestMaintExcludeClipsPool(t *testing.T) {
 	}
 	p.Snapshot()
 
-	p.SetMaintExclude(28, 36)
-	defer p.ClearMaintBound()
+	p.setStepExclusion(28, 36)
+	defer p.ClearMaintPlacement()
 	setPool(p, []freeRun{{first: 40, n: 4}, {first: 26, n: 8}})
 
 	// In-window space must never serve: the straddler's in-window
@@ -555,7 +555,7 @@ func TestMaintExcludeClipsPool(t *testing.T) {
 	// Clearing the exclusion restores in-window space: the lowest
 	// remaining run is the straddler's remnant at 28, previously
 	// unservable.
-	p.ClearMaintBound()
+	p.ClearMaintPlacement()
 	if id, ok := p.poolTake(4); !ok || id != 28 {
 		t.Fatalf("post-clear poolTake(4) = %d,%v, want the previously excluded 28", id, ok)
 	}
@@ -677,10 +677,10 @@ func TestPoolTakeLedgerTrimsOnConsumption(t *testing.T) {
 	// is servable but larger than the exact 4-run at 80, so 80 is the
 	// one right answer — a refusal, a take out of a ledgered flank, or
 	// a first-fit landing in the interior is wrong.
-	p.SetMaintExclude(200, 208)
-	defer p.ClearMaintBound()
+	p.SetBestFitPlacement()
+	defer p.ClearMaintPlacement()
 	if got, ok := p.poolTake(4); !ok || got != 80 {
-		t.Fatalf("poolTake(4) under the defrag bound = %d,%v, want the exact run at 80", got, ok)
+		t.Fatalf("poolTake(4) under the defrag slice = %d,%v, want the exact run at 80", got, ok)
 	}
 }
 
@@ -776,7 +776,7 @@ func TestCircuitExclusionCompactionExempt(t *testing.T) {
 	if id, ok := p.poolTake(4); !ok || id != 24 {
 		t.Fatalf("compaction placement = %d,%v, want the circuit-window run at 24", id, ok)
 	}
-	p.ClearMaintBound()
+	p.ClearMaintPlacement()
 	if _, ok := p.poolTake(4); ok {
 		t.Fatal("bar did not re-engage after the compaction bound cleared")
 	}
@@ -871,5 +871,85 @@ func TestDefragTargetExcludesAboveAnchor(t *testing.T) {
 	lo, free, ok := p.DefragTarget(8)
 	if !ok || lo != 160 || free != 4 {
 		t.Fatalf("DefragTarget = (%d, %d, %v), want the anchored window (160, 4, true): a run the anchor state still references was counted", lo, free, ok)
+	}
+}
+
+// TestStepPlacementBindsDefragAlone pins REQ-maint-defrag's "binds
+// the defrag step alone": the clear takes best-fit with it, so the
+// next ordinary take serves lowest-first again; and a compaction
+// bound places lowest-first too, packs included — a bound that also
+// barred the ledger and placed best-fit would starve compaction.
+func TestStepPlacementBindsDefragAlone(t *testing.T) {
+	v := newMemVFS()
+	p, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, VFS: v})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	id, buf := p.AllocRun(120)
+	buf[0] = 0x01
+	if err := p.Commit(id); err != nil {
+		t.Fatal(err)
+	}
+	p.Snapshot()
+
+	// The clear lifts best-fit: lowest-first serves the larger run
+	// at 20 over the exact fit at 40.
+	p.SetBestFitPlacement()
+	p.ClearMaintPlacement()
+	setPool(p, []freeRun{{first: 20, n: 8}, {first: 40, n: 4}})
+	if got, ok := p.poolTake(4); !ok || got != 20 {
+		t.Fatalf("poolTake(4) after the clear = %d,%v, want lowest-first at 20", got, ok)
+	}
+	// A compaction bound places lowest-first, the pack's prefix
+	// included: a bound that engaged best-fit and the ledger bar
+	// would skip the pack for the exact fit at 50.
+	p.MarkPacked(20, 40)
+	setPool(p, []freeRun{{first: 20, n: 20}, {first: 50, n: 4}})
+	p.SetMaintBound(100)
+	defer p.ClearMaintPlacement()
+	if got, ok := p.poolTake(4); !ok || got != 20 {
+		t.Fatalf("poolTake(4) under a compaction bound = %d,%v, want the pack's prefix at 20", got, ok)
+	}
+	if p.inPacked(20, 24) {
+		t.Fatal("the compaction take did not trim the ledger")
+	}
+}
+
+// TestBestFitPlacementSkipsPackedWindow pins the step placement's
+// ledger bar: a defrag slice places best-fit over the pool with
+// packed-ledger runs excluded, so the smallest fitting run — inside a
+// packed window — is passed over for the next servable one, and the
+// ledger is untouched; with the step cleared, ordinary demand serves
+// the pack's prefix lowest-first and trims the ledger.
+func TestBestFitPlacementSkipsPackedWindow(t *testing.T) {
+	v := newMemVFS()
+	p, err := Open("", Options{UnitSize: 4096, MaxSize: 1 << 24, VFS: v})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	id, buf := p.AllocRun(120)
+	buf[0] = 0x01
+	if err := p.Commit(id); err != nil {
+		t.Fatal(err)
+	}
+	p.Snapshot()
+
+	p.MarkPacked(20, 60)
+	setPool(p, []freeRun{{first: 20, n: 4}, {first: 80, n: 40}})
+	p.SetBestFitPlacement()
+	if got, ok := p.poolTake(4); !ok || got != 80 {
+		t.Fatalf("best-fit poolTake(4) = %d,%v, want the run outside the pack at 80", got, ok)
+	}
+	if !p.inPacked(20, 60) {
+		t.Fatal("a best-fit take disturbed the packed ledger")
+	}
+	p.ClearMaintPlacement()
+	if got, ok := p.poolTake(4); !ok || got != 20 {
+		t.Fatalf("ordinary poolTake(4) = %d,%v, want the pack's prefix at 20", got, ok)
+	}
+	if p.inPacked(20, 24) {
+		t.Fatal("ordinary demand did not trim the ledger")
 	}
 }

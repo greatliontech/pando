@@ -714,7 +714,7 @@ func (p *Pager) poolTake(n int) (node.UnitID, bool) {
 	// pool (sorted, coalesced) lowest-first is the first servable
 	// run in address order — an early-exit scan whose front-biased
 	// consumption keeps the common repeat-take O(1). Defrag
-	// placement (maintBestFit) picks the SMALLEST fitting subrange
+	// placement (the step's bestFit) picks the SMALLEST fitting subrange
 	// instead (REQ-maint-defrag pins the preservation), with ledger
 	// runs excluded by the servable model — that path keeps the full
 	// scan.
@@ -750,11 +750,11 @@ func (p *Pager) poolTake(n int) (node.UnitID, bool) {
 		// stalling the chase with eligible entries still listed): the
 		// ordinary path takes the first fitting subrange in address
 		// order; best-fit takes the smallest fitting one.
-		start, fitLen := p.servableFit(r.first, r.n, n, p.maintBestFit)
+		start, fitLen := p.servableFit(r.first, r.n, n, p.step.bestFit)
 		if fitLen == 0 {
 			continue
 		}
-		if !p.maintBestFit {
+		if !p.step.bestFit {
 			// Sorted order: the first fitting subrange IS the lowest.
 			best, bestStart = i, start
 			break
@@ -772,9 +772,9 @@ func (p *Pager) poolTake(n int) (node.UnitID, bool) {
 	// run — still contiguous — stays ledgered; only full consumption
 	// re-opens the window to packing. (Defrag's own placement never
 	// reaches here for a ledger window — the servable model excludes
-	// packed ranges while maintBestFit is set.) The inPacked guard keeps the common
+	// packed ranges while the step places best-fit.) The inPacked guard keeps the common
 	// no-overlap take at a binary search, no rebuild.
-	if !p.maintBestFit && p.inPacked(id, id+node.UnitID(n)) {
+	if !p.step.bestFit && p.inPacked(id, id+node.UnitID(n)) {
 		p.strikePacked(id, id+node.UnitID(n))
 	}
 	// Serve [id, id+n) out of the run, invariant-preservingly: every

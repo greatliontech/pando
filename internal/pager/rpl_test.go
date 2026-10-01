@@ -954,7 +954,7 @@ func TestMaintCanAllocBoundAware(t *testing.T) {
 	p := maintProbePager(t)
 	const floor = 50
 	p.SetMaintBound(20)
-	defer p.ClearMaintBound()
+	defer p.ClearMaintPlacement()
 
 	// Above-bound run listed first, below-bound run deeper in the log:
 	// both floor-eligible. A pull that stops at "a run of n anywhere"

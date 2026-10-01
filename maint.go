@@ -416,7 +416,7 @@ func (db *DB) compactStep(budget int, cadenced, accelerated bool) (CompactReport
 				db.p.SetMaintBound(bound)
 				// Deferred so a panicking closure cannot leave the
 				// bound clipping every later batch's reuse.
-				defer db.p.ClearMaintBound()
+				defer db.p.ClearMaintPlacement()
 				moved, d, err := relocateAll(tx, names, bound, ^node.UnitID(0), remaining, db.p.MaintCanAlloc, esc)
 				rep.Moved += moved
 				remaining -= moved
@@ -834,7 +834,7 @@ func (db *DB) defragStep(budget int, cadenced, accelerated bool) (DefragReport, 
 		// the slice is best-fit with the ledger barred (slice-scoped;
 		// workload batches never see it).
 		db.p.SetBestFitPlacement()
-		defer db.p.ClearMaintBound()
+		defer db.p.ClearMaintPlacement()
 		visits := budget * maintVisitsPerBudget
 		relocBudget := budget
 		// The slice's escalation slot (REQ-maint-compact binds every

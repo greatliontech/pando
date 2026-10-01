@@ -31,15 +31,26 @@ independent. (What has landed or been retired is git's history.)
   delete: an operation whose only consumer is its test, with its
   guard tests pinning refusals nothing production reaches; either
   the tree adopts it for the depth-1 case or it goes.
-- **Region walks**: `reloWalk.winOverlap`'s window-membership
-  bisection (`internal/tree/maint.go`) and `poolExcise`'s range cut
-  (`internal/pager/rpl.go`) are structurally similar interval walks —
-  lower confidence.
 - **A unit-sized typed read**: the overflow head's fetch
   (`internal/tree/tree.go`, `headPage`) spells the typed read over
   one unit — verify, run, type-check — where `typedPage` does the
   same over the node frame; a typed read taking its unit count would
   fold the two.
+- **One sorted-range overlap query**: the relocation walk's window
+  membership (`reloWalk.winOverlap`, `internal/tree/maint.go`) and
+  the packed ledger's (`inPacked`, `internal/pager/defrag.go`) are
+  the same bisection — the last range starting before the end, then
+  its high edge against the start — over three range types
+  (`tree.RelocWindow`, `pager.Window`, `pager.pageRange`); one
+  node-tier unit range with the overlap query would serve both.
+- **The step placement as a sum type**: a step's exclusion is always
+  a bound in production (`SetMaintBound` places `[bound, max)`); the
+  ranged exclusion exists for four pager tests that exercise the
+  servable walk's interior-bar clipping through it, which the
+  circuit's windows exercise in production. Moving those tests onto
+  circuit windows would let the step be a bound plus the best-fit
+  flag, and the hybrid the test helper builds — a ranged exclusion
+  with best-fit — unrepresentable.
 - **Two tiers of read-only refusal**: `internal/tree`'s own write
   guards (second sentinel) are unreachable through the public
   surface behind the root gate — defense-in-depth or collapse. The
@@ -50,13 +61,6 @@ independent. (What has landed or been retired is git's history.)
   never-published worker root; nothing tests the reader shape
   itself (a writer there measured equivalent), so the belt's
   disposition here decides whether that shape gets pinned or goes.
-- **The maintenance step's placement state is written piecemeal**:
-  `SetMaintBound`, `SetMaintExclude`, `SetBestFitPlacement` and
-  `ClearMaintBound` (`internal/pager/pager.go`) each write parts of
-  one state — the exclusion window and the best-fit flag — that a
-  step sets and clears as a unit; one step-placement value would
-  collapse them, and `SetMaintExclude`, exported production API
-  whose every caller is a pager test, would become a test helper.
 - **Plain branch as a `p == 0` segregated page**: the two branch
   decode bodies differ only by the prefix-assembly arm; the
   unification would collapse the deliberately duplicated decode

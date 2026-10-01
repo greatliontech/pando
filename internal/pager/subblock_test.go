@@ -440,13 +440,13 @@ func TestScanCandsSurviveBarChange(t *testing.T) {
 	// Every arm runs from clean bars: the exclusion and the circuit
 	// window compose by precedence in the servable walk, so leftover
 	// state would decide which bar a later arm exercises.
-	clean := func() { p.ClearMaintBound(); p.SetCircuitExclusions(nil) }
+	clean := func() { p.ClearMaintPlacement(); p.SetCircuitExclusions(nil) }
 	for _, a := range []arm{
 		{"SetMaintBound", func() { p.SetMaintBound(lowest) }},
 		{"SetBestFitPlacement", func() { p.SetBestFitPlacement() }},
-		{"SetMaintExclude", func() { p.SetMaintExclude(lowest, lowest+2) }},
+		{"setStepExclusion", func() { p.setStepExclusion(lowest, lowest+2) }},
 		{"SetCircuitExclusions", func() { p.SetCircuitExclusions([]Window{{Lo: lowest, Hi: lowest + 2}}) }},
-		{"ClearMaintBound", func() { p.SetMaintBound(lowest); p.ClearMaintBound() }},
+		{"ClearMaintPlacement", func() { p.SetMaintBound(lowest); p.ClearMaintPlacement() }},
 		{"ClearCircuitExclusion", func() { p.SetCircuitExclusions([]Window{{Lo: lowest, Hi: past}}); p.SetCircuitExclusions(nil) }},
 	} {
 		clean()
