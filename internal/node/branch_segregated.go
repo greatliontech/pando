@@ -22,13 +22,14 @@ func (BranchSegregated) Type() byte { return PageBranchSegBase }
 
 func segbHeapBase(c *Config, n int) int { return branchStart(c) + 2*(n+1) }
 
-// Build fills page from sorted separators and returns how many fit. The
-// page prefix and the fitting set interdepend; two fixpoint passes settle
-// them (a subset of two or more separators shares a prefix at least as
-// long as the full set's, and a set below two stores none, so the final
-// prefix is always valid for the final set). Suffix bounds, when
-// declared, reset to the empty interval — the tree tier sets them from
-// child bounds.
+// Build fills page from sorted separators and returns how many fit:
+// the largest front fill whose separators fit under their own shared
+// prefix. The page prefix and the fitting set interdepend — a longer
+// fill shares a shorter prefix, so every span grows or holds as the
+// fill grows — which makes a fill's cost monotone in its length, and
+// one pass over the separators finds the largest that fits (a set
+// below two stores no prefix). Suffix bounds, when declared, reset to
+// the empty interval — the tree tier sets them from child bounds.
 func (l BranchSegregated) Build(c *Config, page []byte, ps []Sep, p0 UnitID) int {
 	return segbBuildInto(c, page, ps, p0, l.Type())
 }
@@ -43,21 +44,6 @@ func segbSpanLen(c *Config, s Sep, p int) int {
 		return min(len(s.Key), c.inlineT()) - p + keyExtSize
 	}
 	return len(s.Key) - p
-}
-
-// segbPrefix is the page prefix for the first n separators: their full
-// keys' shared prefix, clamped to the inline threshold when any of them
-// is an overflow form — resident portions cover only prefix-end to T,
-// so a prefix past T would make residents negative (the spec's
-// "prefix's end to T" presupposes p <= T).
-func segbPrefix(c *Config, ps []Sep, n int) int {
-	p := sharedPrefix(ps, n)
-	for _, s := range ps[:n] {
-		if s.KeyExt != nil {
-			return min(p, c.inlineT())
-		}
-	}
-	return p
 }
 
 // segbHeapMax bounds the suffix heap's extent: directory records are
@@ -94,34 +80,39 @@ func segbBuildInto(c *Config, page []byte, ps []Sep, p0 UnitID, typ byte) int {
 	}
 	ce := c.contentEnd()
 	bs := branchStart(c)
-	n := len(ps)
-	for pass := 0; pass < 2; pass++ {
-		p := segbPrefix(c, ps, n)
-		fit := 0
-		heap := 0
-		for _, s := range ps {
-			sl := segbSpanLen(c, s, p)
-			if !segbFits(bs, ce, p, fit, heap, sl) {
-				break
-			}
-			heap += sl
-			fit++
+	// The fill grows one separator at a time: each step takes the
+	// fill's own prefix (the ends' common prefix of a sorted fill —
+	// never longer than the last fill's, so it is measured within it —
+	// clamped to the resident length once an overflow separator is
+	// in), charges every earlier span the bytes that prefix shed, adds
+	// the new span, and stops at the first fill that does not fit —
+	// the largest that does, by the monotonicity above. base is the
+	// fill's span bytes under an empty prefix; the heap is base less
+	// the prefix per span. A fill below two separators stores none.
+	fit, p, base, ovf := 0, 0, 0, false
+	for k := 1; k <= len(ps); k++ {
+		s := ps[k-1]
+		ovf = ovf || s.KeyExt != nil
+		np := 0
+		switch {
+		case k == 2:
+			np = lcp(ps[0].Key, s.Key)
+		case k > 2:
+			np = lcp(ps[0].Key[:p], s.Key)
 		}
-		n = fit
-	}
-	p := segbPrefix(c, ps, n)
-	if p > 0 {
-		copy(page[ce-p:], ps[0].Key[:p])
-	}
-	// Final fit with the settled prefix.
-	fit, heap := 0, 0
-	for _, s := range ps[:n] {
-		sl := segbSpanLen(c, s, p)
-		if !segbFits(bs, ce, p, fit, heap, sl) {
+		if ovf {
+			np = min(np, c.inlineT())
+		}
+		nb := base + segbSpanLen(c, s, 0)
+		sl := segbSpanLen(c, s, np)
+		heap := nb - k*np
+		if !segbFits(bs, ce, np, k-1, heap-sl, sl) {
 			break
 		}
-		heap += sl
-		fit++
+		fit, p, base = k, np, nb
+	}
+	if p > 0 {
+		copy(page[ce-p:], ps[0].Key[:p])
 	}
 	dirEnd := bs + 2*(fit+1)
 	ho := 0

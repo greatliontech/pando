@@ -387,3 +387,19 @@ func BenchmarkMergedRun(b *testing.B) {
 		})
 	}
 }
+
+// BenchmarkBranchBuild is the branch page build over each corpus's
+// separators, both layouts: the fill and the encoding, per page.
+func BenchmarkBranchBuild(b *testing.B) {
+	for _, c := range sepCorpora() {
+		for _, l := range branchLayouts() {
+			cfg := testConfig(0)
+			page := make([]byte, cfg.PageSize)
+			b.Run(c.Name+"/"+branchName(l), func(b *testing.B) {
+				for b.Loop() {
+					Sink += uint64(l.Build(cfg, page, c.Seps, 1))
+				}
+			})
+		}
+	}
+}

@@ -339,3 +339,99 @@ func TestPivotScratchAllocatesOnce(t *testing.T) {
 		t.Fatalf("a warm tree's separator pivot allocated %v times, want 0", n)
 	}
 }
+
+// TestBranchSplitSurvivesAPrefixBreak pins the branch split on the
+// write that breaks a page's shared prefix: thousands of keys under
+// one long prefix, then keys under another — above or below it,
+// ascending or descending, short or past the inline threshold. The
+// incoming separator shares nothing with the page's, so every stored
+// suffix grows back to its full key when the page's prefix falls to
+// nothing — the builder must still report the largest front fill
+// (the prefix-sharing separators under their own prefix), the
+// balanced pivot must be clamped up to the smallest whose right side
+// fits, and no in-spec write may fail as corrupt.
+func TestBranchSplitSurvivesAPrefixBreak(t *testing.T) {
+	shapes := []struct {
+		name string
+		keys func() []string
+	}{
+		{"higher-ascending", func() []string {
+			return append(prefixedKeys(strings.Repeat("A", 60), 30000, false), breakKeys("B", 2000, false)...)
+		}},
+		{"lower-ascending", func() []string {
+			return append(prefixedKeys(strings.Repeat("B", 60), 30000, false), breakKeys("A", 2000, false)...)
+		}},
+		{"lower-descending", func() []string {
+			return append(prefixedKeys(strings.Repeat("B", 60), 30000, true), breakKeys("A", 2000, true)...)
+		}},
+		{"overflow-prefix", func() []string {
+			return append(prefixedKeys(strings.Repeat("A", 400), 20000, false), breakKeys("B", 2000, false)...)
+		}},
+		{"overflow-prefix-lower", func() []string {
+			return append(prefixedKeys(strings.Repeat("B", 400), 20000, false), breakKeys("A", 2000, false)...)
+		}},
+	}
+	for _, lc := range []layoutCase{
+		{"ivl-plain", node.LeafInterleaved{}, node.BranchPlain{}},
+		{"ivl-segb", node.LeafInterleaved{}, node.BranchSegregated{}},
+		{"ivl-buffered", node.LeafInterleaved{}, node.BranchBuffered{}},
+	} {
+		for _, sh := range shapes {
+			t.Run(lc.name+"/"+sh.name, func(t *testing.T) {
+				cfg := node.Config{PageSize: 4096, GroupTarget: 16}
+				m := newMemPager(cfg.PageSize)
+				tr := NewWriter(cfg, lc.leaf, lc.branch, 0, m, nil)
+				keys := sh.keys()
+				for i, k := range keys {
+					if err := tr.Put([]byte(k), []byte("v")); err != nil {
+						t.Fatalf("put %d (%q): %v", i, k, err)
+					}
+				}
+				// The cursor, not the structural walk: a buffered branch's
+				// undelivered messages are the tree's content too, and only
+				// the cursor merges them.
+				c := tr.Cursor()
+				count := 0
+				for ok := c.First(); ok; ok = c.Next() {
+					count++
+				}
+				if err := c.Err(); err != nil || count != len(keys) {
+					t.Fatalf("cursor found %d keys (err %v), put %d", count, err, len(keys))
+				}
+				for i := 0; i < len(keys); i += 97 {
+					if _, ok, err := tr.Get([]byte(keys[i])); !ok || err != nil {
+						t.Fatalf("get %q: ok=%v err=%v", keys[i], ok, err)
+					}
+				}
+			})
+		}
+	}
+}
+
+// prefixedKeys are n keys under prefix with a hex counter, ascending
+// or descending in insertion order.
+func prefixedKeys(prefix string, n int, desc bool) []string {
+	keys := make([]string, n)
+	for i := range keys {
+		j := i
+		if desc {
+			j = n - 1 - i
+		}
+		keys[i] = fmt.Sprintf("%s%06x", prefix, j)
+	}
+	return keys
+}
+
+// breakKeys are n 64-byte keys under a one-byte prefix sharing nothing
+// with a prefixed run, ascending or descending.
+func breakKeys(lead string, n int, desc bool) []string {
+	keys := make([]string, n)
+	for i := range keys {
+		j := i
+		if desc {
+			j = n - 1 - i
+		}
+		keys[i] = fmt.Sprintf("%s%063d", lead, j)
+	}
+	return keys
+}

@@ -106,9 +106,9 @@ protodb's hard blocks are 8 and 9; 11 shapes a protodb decision.
       duplication stays deliberate if the unification loses); one
       required-writer accessor behind the tree's write entry points
       (the relocation family guarded by construction); the branch
-      split's feasibility fixture (docs/issues/branch-split-feasibility-
-      unpinned.md: the lower pivot bound and the empty-interval
-      refusal reached). A candidate retired by measurement stays
+      split's lower pivot bound reached by a fixture and its
+      empty-interval refusal shown unreachable on a sound page. A
+      candidate retired by measurement stays
       documented as deliberate duplication. Close-out: the
       consolidation scan, and the close-out mutation campaigns the
       unit re-denomination deferred (docs/issues/deferred-close-out-

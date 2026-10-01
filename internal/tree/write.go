@@ -712,7 +712,20 @@ func (t *Tree) splitBranch(page []byte, s node.Sep) (node.Sep, error) {
 	// a subset never costs more; and the below-first pointer is a
 	// fixed-width cell whichever separator supplies it. The search
 	// lands at n-1 or below (an empty right side always fits), so the
-	// interval check below refuses only an upper bound under it.
+	// interval check below refuses only an upper bound under it — and
+	// no sound page gives one, by where the incoming separator sorts.
+	// After every old one: the old set fits under its own prefix, so
+	// the fill is all of it and the right side is empty. Before every
+	// old one: the right side of the fill is a subset of the old set
+	// under a prefix at least as long, which fit before. Strictly
+	// inside: it shares the old set's prefix, so the merged set under
+	// that prefix costs the old page plus one span; the fill and its
+	// pivot, which did not fit, cost at least as much under that
+	// prefix as under their own, so the right side is what is left —
+	// one span, a header and the prefix. The lower clamp, by contrast,
+	// binds on an ordinary write: a separator breaking the page's
+	// prefix sends every span back to its full key, and the balanced
+	// pivot's right side can then exceed a page.
 	mmin := sort.Search(n, func(m int) bool {
 		return t.branch.Build(cfg, stage, seps[m+1:], seps[m].Ptr) == n-m-1
 	})
