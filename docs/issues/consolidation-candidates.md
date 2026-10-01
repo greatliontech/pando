@@ -12,13 +12,6 @@ independent. (What has landed or been retired is git's history.)
 
 ## Code collapses
 
-- **The merged view counts its runs twice** (PERF, measured before it
-  lands): the node tier's merged run (`internal/node/branch_buffered.go`,
-  `MergedRun`) counts every run — the in-page count plus each chain
-  page's — to size its scratch and the caller's buffer, then walks
-  the same runs to collect; one counting walk, or a collection that
-  grows the scratch (the caller's buffer then grows with it), measured
-  against the up-front sizing.
 - **Plain branch as a `p == 0` segregated page**: the two branch
   decode bodies differ only by the prefix-assembly arm; the
   unification would collapse the deliberately duplicated decode

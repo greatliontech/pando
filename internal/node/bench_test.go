@@ -2,6 +2,7 @@ package node
 
 import (
 	"bytes"
+	"fmt"
 	"testing"
 )
 
@@ -362,5 +363,27 @@ func BenchmarkSidecarSpillDrain(b *testing.B) {
 			}
 		}
 		j++
+	}
+}
+
+// BenchmarkMergedRun is the tree's merged view over a page and its
+// sidecar chain at depths one, four and eight: the counting walk that
+// sizes the scratch and the caller's buffer, the collection, and the
+// fold — per view, into a warm buffer.
+func BenchmarkMergedRun(b *testing.B) {
+	cfg := sidecarConfig(false)
+	l := BranchBuffered{}
+	for _, depth := range []int{1, 4, 8} {
+		b.Run(fmt.Sprintf("depth%d", depth), func(b *testing.B) {
+			sc := &Scratch{}
+			page, chain := buildMergedRunFixture(b, cfg, sc, depth, 40000, func(Msg, bool) {})
+			var out []Msg
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				out = l.MergedRun(cfg, page, chain, sc, out[:0])
+				Sink += uint64(len(out))
+			}
+		})
 	}
 }

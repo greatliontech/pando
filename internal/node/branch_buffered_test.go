@@ -607,7 +607,7 @@ func sidecarConfig(fence bool) *Config {
 
 // newBufferedPage builds a one-separator buffered branch page with
 // nonzero-byte pointers, so a stray zeroing write stays visible.
-func newBufferedPage(t *testing.T, cfg *Config) []byte {
+func newBufferedPage(t testing.TB, cfg *Config) []byte {
 	t.Helper()
 	page := make([]byte, cfg.PageSize)
 	if (BranchBuffered{}).Build(cfg, page, []Sep{{Key: []byte("m"), Ptr: 0x0102030405060708}}, 0x2122232425262728) != 1 {

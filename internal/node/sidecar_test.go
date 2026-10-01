@@ -586,6 +586,72 @@ func TestSpillDrainWarmScratchAllocatesNothing(t *testing.T) {
 	}
 }
 
+// buildMergedRunFixture builds a buffered page with a sidecar chain of
+// exactly depth pages, every run non-empty, fed from a message stream
+// of n with every thirteenth message an equal key behind a much
+// earlier arrival (in an older run once a chain holds the past);
+// added reports each message that landed and whether it was such a
+// duplicate. The chain is extended as the tree extends it: a fresh
+// head linked to the former one when the head cannot absorb a spill;
+// the spills run on sc, the scratch the caller's merged runs then
+// share with them, as the tree's one scratch does.
+func buildMergedRunFixture(tb testing.TB, cfg *Config, sc *Scratch, depth, n int, added func(m Msg, dup bool)) ([]byte, []ChainPage) {
+	tb.Helper()
+	l := BranchBuffered{}
+	page := newBufferedPage(tb, cfg)
+	var chain []ChainPage // newest-first, as the tree resolves it
+	extend := func() {
+		side := newEmptySidecar(cfg)
+		id := UnitID(100 + len(chain))
+		if len(chain) == 0 {
+			if !l.SetSidecar(cfg, page, side, id) {
+				tb.Fatal("link refused")
+			}
+		} else {
+			if !SetSidecarNext(side, chain[0].ID) || !l.RelinkSidecar(cfg, page, id) {
+				tb.Fatal("chain extension refused")
+			}
+		}
+		chain = append([]ChainPage{{ID: id, Buf: side}}, chain...)
+	}
+	if depth > 0 {
+		extend() // the first sidecar links to an empty page
+	}
+	stream := msgStream(n)
+	for i, m := range stream {
+		dup := i > 0 && i%13 == 0
+		if dup {
+			m = Msg{Op: 7, Key: stream[i/2].Key, Val: []byte{byte(i)}}
+		}
+		if l.AppendMessage(cfg, page, m) {
+			added(m, dup)
+			continue
+		}
+		if depth == 0 {
+			break // the in-page run is full: the depth-0 fixture
+		}
+		if !l.SpillMessage(cfg, page, chain[0].Buf, sc, m) {
+			if len(chain) == depth {
+				break // every run full at the target depth
+			}
+			extend()
+			if !l.SpillMessage(cfg, page, chain[0].Buf, sc, m) {
+				tb.Fatal("spill into a fresh chain head refused")
+			}
+		}
+		added(m, dup)
+	}
+	if len(chain) != depth || l.BufferCount(cfg, page) == 0 {
+		tb.Fatalf("premise: chain depth %d, in-page count %d", len(chain), l.BufferCount(cfg, page))
+	}
+	for _, p := range chain {
+		if SidecarCount(cfg, p.Buf) == 0 {
+			tb.Fatal("premise: an empty chain run")
+		}
+	}
+	return page, chain
+}
+
 // TestMergedRunOverChains pins the merged run at chain depths zero
 // through three (the fold's parity is its only depth-sensitive
 // branch): the exact multiset in key order with an older run's entry
@@ -597,71 +663,17 @@ func TestMergedRunOverChains(t *testing.T) {
 	cfg := sidecarConfig(false)
 	l := BranchBuffered{}
 	same := func(a, b Msg) bool { return a.Op == b.Op && bytes.Equal(a.Key, b.Key) && bytes.Equal(a.Val, b.Val) }
-	stream := msgStream(3000)
 	for depth := 0; depth <= 3; depth++ {
 		t.Run(fmt.Sprintf("depth%d", depth), func(t *testing.T) {
 			sc := &Scratch{}
-			page := newBufferedPage(t, cfg)
-			var chain []ChainPage // newest-first, as the tree resolves it
-			extend := func() {
-				side := newEmptySidecar(cfg)
-				id := UnitID(100 + len(chain))
-				if len(chain) == 0 {
-					if !l.SetSidecar(cfg, page, side, id) {
-						t.Fatal("link refused")
-					}
-				} else {
-					if !SetSidecarNext(side, chain[0].ID) || !l.RelinkSidecar(cfg, page, id) {
-						t.Fatal("chain extension refused")
-					}
-				}
-				chain = append([]ChainPage{{ID: id, Buf: side}}, chain...)
-			}
-			if depth > 0 {
-				extend() // the first sidecar links to an empty page
-			}
 			var model []Msg // arrival order
 			var dups [][]byte
-			for i, m := range stream {
-				dup := i > 0 && i%13 == 0
-				if dup {
-					// An equal key behind a much earlier arrival — in
-					// an older run once a chain holds the past: the
-					// older one must come first in the merged run.
-					m = Msg{Op: 7, Key: stream[i/2].Key, Val: []byte{byte(i)}}
-				}
-				if l.AppendMessage(cfg, page, m) {
-					model = append(model, m)
-					if dup {
-						dups = append(dups, m.Key)
-					}
-					continue
-				}
-				if depth == 0 {
-					break // the in-page run is full: the depth-0 fixture
-				}
-				if !l.SpillMessage(cfg, page, chain[0].Buf, sc, m) {
-					if len(chain) == depth {
-						break // every run full at the target depth
-					}
-					extend()
-					if !l.SpillMessage(cfg, page, chain[0].Buf, sc, m) {
-						t.Fatal("spill into a fresh chain head refused")
-					}
-				}
+			page, chain := buildMergedRunFixture(t, cfg, sc, depth, 3000, func(m Msg, dup bool) {
 				model = append(model, m)
 				if dup {
 					dups = append(dups, m.Key)
 				}
-			}
-			if len(chain) != depth || l.BufferCount(cfg, page) == 0 {
-				t.Fatalf("premise: chain depth %d, in-page count %d", len(chain), l.BufferCount(cfg, page))
-			}
-			for _, p := range chain {
-				if SidecarCount(cfg, p.Buf) == 0 {
-					t.Fatal("premise: an empty chain run")
-				}
-			}
+			})
 			if depth > 0 {
 				// Premise: the tie order is decided across runs only
 				// when an equal key sits in two of them.

@@ -221,6 +221,14 @@ type ChainPage struct {
 // collection and the ping-pong ride the scratch, which the next spill
 // or merged run reuses.
 func (l BranchBuffered) MergedRun(c *Config, page []byte, chain []ChainPage, sc *Scratch, dst []Msg) []Msg {
+	// The runs are counted before they are collected, on purpose: the
+	// count is a header read per run, and the exact total lets a cold
+	// scratch allocate exactly the run — a collection that grows the
+	// scratch as it goes would double past it (the buffers sized after
+	// the collection are exact either way) — while a warm scratch
+	// allocates nothing under either. Each run's window is decoded
+	// twice (the count, then the collection); caching it would save
+	// one decode per run against one per message.
 	total := l.BufferCount(c, page)
 	for _, p := range chain {
 		total += SidecarCount(c, p.Buf)
