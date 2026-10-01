@@ -321,7 +321,7 @@ func (s *Snap) ScrubFrame(first node.UnitID, n int) error {
 	}
 	b := s.Run(first, n)
 	if b == nil {
-		return fmt.Errorf("pager: scrub of unreadable frame %d+%d", first, n)
+		return errUnreadable("scrub", first, n)
 	}
 	if xxh3.Hash(b[:len(b)-8]) != le.Uint64(b[len(b)-8:]) {
 		return fmt.Errorf("%w: frame %d", ErrPageDigest, first)
@@ -340,7 +340,7 @@ func (s *Snap) ScrubFrame(first node.UnitID, n int) error {
 func (s *Snap) ScrubRun(head node.UnitID, pages int) error {
 	b := s.Run(head, pages)
 	if b == nil {
-		return fmt.Errorf("pager: scrub of unreadable run %d+%d", head, pages)
+		return errUnreadable("scrub", head, pages)
 	}
 	if s.checksums {
 		hb := b[:s.unitSize]
@@ -349,18 +349,18 @@ func (s *Snap) ScrubRun(head node.UnitID, pages int) error {
 		}
 	}
 	if b[0] != node.PageOverflowHead {
-		return fmt.Errorf("pager: scrub of run %d: head type %#x is not an overflow head", head, b[0])
+		return fmt.Errorf("%w: scrub of run %d: head type %#x is not an overflow head", node.ErrStructure, head, b[0])
 	}
-	content := le.Uint64(b[16:24])
+	content := node.ExtentLen(b)
 	if want := node.ExtentRunUnits(s.unitSize, content); want != pages {
-		return fmt.Errorf("pager: run %d stores %d bytes (%d pages), entry implies %d pages", head, content, want, pages)
+		return fmt.Errorf("%w: run %d stores %d bytes (%d pages), entry implies %d pages", node.ErrStructure, head, content, want, pages)
 	}
 	if !s.checksums {
 		return nil
 	}
 	data := b[s.unitSize : uint64(s.unitSize)+content]
-	if xxh3.Hash(data) != le.Uint64(b[8:16]) {
-		return fmt.Errorf("%w: extent run %d", ErrPageDigest, head)
+	if err := node.VerifyRunDigest(b[:s.unitSize], data); err != nil {
+		return fmt.Errorf("run %d: %w", head, err)
 	}
 	return nil
 }
@@ -374,7 +374,7 @@ func (s *Snap) Verify(first node.UnitID, n int) error {
 	}
 	b := s.Run(first, n)
 	if b == nil {
-		return fmt.Errorf("pager: verify of unreadable frame %d+%d", first, n)
+		return errUnreadable("verify", first, n)
 	}
 	if xxh3.Hash(b[:len(b)-8]) != le.Uint64(b[len(b)-8:]) {
 		return fmt.Errorf("%w: frame %d", ErrPageDigest, first)

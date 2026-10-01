@@ -37,5 +37,11 @@ chunk) writes a fresh store file under the same protocol — the
 exclusive create with an initializing first commit is the mechanism
 it rests on, so the verb lands first.
 
+REQ-core-recovery's wording — an open yields the most recent durable
+commit or fails when the configuration cannot serve it — does not
+cover a store whose creation crashed before it was durable (today
+refused as malformed, nothing lost); the verb's clause owns that
+case alongside the refusal of a path that exists.
+
 Lands: 10 (docs/plans/consumer-asks.md — its own chunk, before
 clone).

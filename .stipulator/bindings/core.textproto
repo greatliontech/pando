@@ -330,3 +330,13 @@ bindings {
   role: BINDING_ROLE_TESTS
   shape_hash: "ac615c4524d41aaea95f3bf62a06c5f8e48a18d6cccca4a93f59884fbaab3adf"
 }
+
+bindings {
+  requirement_id: "REQ-core-corruption-verdict"
+  content_hash: "a65c2ab9d903471f78c7d0fd5be1c057ab39265432e742ca2ec01ec0d6edfc51"
+  source_hash: "a74d04cbe8d1ec2b5d8c43e3fb8e266fe0209835bba49052ba4f30a5434d0303"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestCorruptionVerdictsReachThePublicSentinel"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "1b97681518e90d3e3f27e3c78080934ded3f558bcd1c2b969f187cd2ceb4ba77"
+}

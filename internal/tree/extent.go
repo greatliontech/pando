@@ -12,26 +12,8 @@ import (
 
 var le = binary.LittleEndian
 
-// Overflow-extent head page layout (wire, pinned in the file-format
-// spec's overflow requirements):
-//
-//	[0]     Type u8      0x06
-//	[1:8]   reserved     zero
-//	[8:16]  RunDigest u64  XXH3-64 over the extent bytes; zero when
-//	                       checksums are disabled
-//	[16:24] Len u64        the extent's byte length, cross-checked
-//	                       against the referencing entry
-//	rest    reserved to the trailing page digest
-//
-// The content lives entirely in the follower pages: the one-slice value
-// contract requires the extent bytes contiguous, and the head's own
-// trailing page digest would otherwise punch a hole through them. The
-// head is a normal digest-carrying page; the followers carry nothing
-// but content.
-const (
-	extRunDigestOff = 8
-	extLenOff       = 16
-)
+// The overflow head's layout is the node tier's (node.ExtentLenOff
+// and its neighbours); this file writes and reads it through there.
 
 // extFollowers is the follower-unit count for n extent bytes: extent
 // runs are unit-granular for every tree (REQ-format-node-geometry).
@@ -50,11 +32,11 @@ func (t *Tree) writeExtent(content []byte) node.UnitID {
 	t.countUnits(node.ExtentRunUnits(t.unitSize, uint64(len(content))), kindOverflow)
 	clear(hb) // recycled buffers carry undefined contents
 	hb[0] = node.PageOverflowHead
-	le.PutUint64(hb[extLenOff:], uint64(len(content)))
+	le.PutUint64(hb[node.ExtentLenOff:], uint64(len(content)))
 	n := copy(buf, content)
 	clear(buf[n:]) // deterministic files: no residue past the content
 	if t.cfg.Checksums {
-		le.PutUint64(hb[extRunDigestOff:], xxh3.Hash(buf[:len(content)]))
+		le.PutUint64(hb[node.ExtentRunDigestOff:], xxh3.Hash(buf[:len(content)]))
 	}
 	return head
 }
@@ -71,7 +53,7 @@ func (t *Tree) extent(head node.UnitID, length uint64) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if got := le.Uint64(hb[extLenOff:]); got != length {
+	if got := node.ExtentLen(hb); got != length {
 		return nil, fmt.Errorf("%w: extent %d length %d, reference says %d", ErrCorrupt, head, got, length)
 	}
 	content := t.r.Run(head+1, extFollowers(t.unitSize, length))
@@ -80,8 +62,8 @@ func (t *Tree) extent(head node.UnitID, length uint64) ([]byte, error) {
 	}
 	content = content[:length]
 	if verify {
-		if xxh3.Hash(content) != le.Uint64(hb[extRunDigestOff:]) {
-			return nil, fmt.Errorf("%w: extent %d run digest mismatch", ErrCorrupt, head)
+		if err := node.VerifyRunDigest(hb, content); err != nil {
+			return nil, fmt.Errorf("extent %d: %w", head, err)
 		}
 		t.r.MarkRunVerified(head)
 	}

@@ -39,7 +39,7 @@ func (t *Tree) writableNode(id node.UnitID) (nid node.UnitID, buf []byte, isLeaf
 	}
 	nid, buf, err = t.w.Shadow(id, t.runUnits)
 	if err != nil {
-		return 0, nil, false, fmt.Errorf("%w: %v", ErrCorrupt, err)
+		return 0, nil, false, corruptRead(err)
 	}
 	kind := kindBranch
 	if isLeaf {

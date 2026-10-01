@@ -451,7 +451,7 @@ func (rw *reloWalk) node(id node.UnitID, depth int) (node.UnitID, bool, error) {
 				}
 				sid2, sb2, err := t.w.Shadow(pages[i].ID, t.runUnits)
 				if err != nil {
-					return nid, nid != id, fmt.Errorf("%w: %v", ErrCorrupt, err)
+					return nid, nid != id, corruptRead(err)
 				}
 				t.countUnits(t.runUnits, kindSidecar)
 				t.retireNode(pages[i].ID)

@@ -165,13 +165,13 @@ func TestPublicCursorErrReportsARottenPage(t *testing.T) {
 		if cur.First() || cur.Valid() {
 			return errors.New("First positioned on a rotten root")
 		}
-		if err := cur.Err(); !errors.Is(err, tree.ErrCorrupt) {
-			return fmt.Errorf("Err after the failed read = %v, want ErrCorrupt", err)
+		if err := cur.Err(); !errors.Is(err, ErrCorrupt) || !errors.Is(err, ErrDigest) {
+			return fmt.Errorf("Err after the failed read = %v, want ErrCorrupt with the digest kind", err)
 		}
 		if cur.Last() || cur.SeekGE([]byte("k")) || cur.Valid() {
 			return errors.New("a failed cursor positioned on a later call")
 		}
-		if err := cur.Err(); !errors.Is(err, tree.ErrCorrupt) {
+		if err := cur.Err(); !errors.Is(err, ErrCorrupt) {
 			return fmt.Errorf("Err not sticky: %v", err)
 		}
 		return nil

@@ -138,7 +138,7 @@ func TestExtentCorruption(t *testing.T) {
 	t.Run("length-mismatch", func(t *testing.T) {
 		m, tr, bigKey, head := build(t)
 		hb := m.arenaAt(head)
-		le.PutUint64(hb[extLenOff:], 12345)
+		le.PutUint64(hb[node.ExtentLenOff:], 12345)
 		rd := NewReader(cfg, lc.leaf, lc.branch, tr.Root(), m)
 		_, _, err := rd.Get(bigKey)
 		if !errors.Is(err, ErrCorrupt) {
@@ -162,8 +162,8 @@ func TestExtentCorruption(t *testing.T) {
 		m.arenaAt(head + 2)[7] ^= 0xff
 		rd := NewReader(cfg, lc.leaf, lc.branch, tr.Root(), m)
 		_, _, err := rd.Get(bigKey)
-		if !errors.Is(err, ErrCorrupt) {
-			t.Fatalf("got %v, want ErrCorrupt", err)
+		if !errors.Is(err, node.ErrCorrupt) || !errors.Is(err, node.ErrDigest) {
+			t.Fatalf("got %v, want the digest verdict", err)
 		}
 	})
 

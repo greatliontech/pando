@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/greatliontech/pando/internal/node"
 	"github.com/greatliontech/pando/internal/pager"
 	"github.com/greatliontech/pando/internal/tree"
 )
@@ -23,6 +24,29 @@ var ErrClosed = errors.New("pando: database closed")
 // reopen recovers that anchor (REQ-format-failed-barrier). The wrapped
 // error carries the barrier's own failure.
 var ErrFaulted = pager.ErrFaulted
+
+// ErrCorrupt is the one verdict a consumer sees when the store cannot
+// be trusted: every read of a rotten or malformed page, an Open that
+// refuses a rotten or malformed file, every fault a scrub reports and
+// a sweep refused on a mismatch wrap it, reachable by errors.Is.
+// Beneath it, ErrDigest says a stored digest did not match the bytes
+// (the medium changed them) and ErrStructure says the bytes are not
+// a well-formed page, record or file — the format violated, or an
+// invariant the engine's own structure should have upheld failed; a
+// file in which no slot carries the store's magic is malformed, and
+// one whose slots carry it but none verifies is malformed when the
+// file is no larger than its meta region (a creation torn before it
+// was durable, or a store holding nothing: nothing durable is lost)
+// and the medium's when it is larger (a durable slot was changed).
+// Every verdict wraps one of the two. A configuration the file cannot
+// serve (another unit size, a mapping bound below its frontier, a
+// format version other than this engine's) is refused without a
+// verdict.
+var (
+	ErrCorrupt   = node.ErrCorrupt
+	ErrDigest    = node.ErrDigest
+	ErrStructure = node.ErrStructure
+)
 
 // ErrLocked is Open's refusal while another open of the same store
 // file is live — in this process or another (REQ-core-single-open).

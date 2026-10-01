@@ -3783,8 +3783,8 @@ func TestScopedReadsVerifyExtentRuns(t *testing.T) {
 	if !partitioned {
 		t.Fatal("scoped updates never co-batched in 20 attempts")
 	}
-	if !errors.Is(readErr, tree.ErrCorrupt) {
-		t.Fatalf("rotten follower through the shard: %v, want ErrCorrupt", readErr)
+	if !errors.Is(readErr, ErrCorrupt) || !errors.Is(readErr, ErrDigest) {
+		t.Fatalf("rotten follower through the shard: %v, want ErrCorrupt with the digest kind", readErr)
 	}
 }
 

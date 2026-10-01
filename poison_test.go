@@ -77,7 +77,7 @@ func TestSwallowedErrorRollsBack(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "rolled back") {
 		t.Fatalf("swallowed mutation failure did not roll the update back: %v", err)
 	}
-	if !errors.Is(err, tree.ErrCorrupt) {
+	if !errors.Is(err, ErrCorrupt) {
 		t.Fatalf("rollback error does not carry the cause: %v", err)
 	}
 	if err := db2.View(func(tx *Tx) error {
@@ -127,8 +127,8 @@ func TestRunDigestCatchesFollowerCorruption(t *testing.T) {
 		_, _, err = tr.Get([]byte("big"))
 		return err
 	})
-	if !errors.Is(err, tree.ErrCorrupt) {
-		t.Fatalf("corrupt follower read: %v, want ErrCorrupt", err)
+	if !errors.Is(err, ErrCorrupt) || !errors.Is(err, ErrDigest) {
+		t.Fatalf("corrupt follower read: %v, want ErrCorrupt with the digest kind", err)
 	}
 }
 

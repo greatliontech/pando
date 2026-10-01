@@ -15,8 +15,6 @@ import (
 	"time"
 
 	"github.com/greatliontech/pando"
-	"github.com/greatliontech/pando/internal/pager"
-	"github.com/greatliontech/pando/internal/tree"
 )
 
 // The disk-fault schedules: the real engine under godst's disk
@@ -657,7 +655,7 @@ func TestDSTBitRotSurfacesLoudly(t *testing.T) {
 		}
 	}()
 	loudErr := func(err error) bool {
-		return errors.Is(err, pager.ErrPageDigest) || errors.Is(err, tree.ErrCorrupt)
+		return errors.Is(err, pando.ErrCorrupt)
 	}
 	big := func(k int) []byte { return bytes.Repeat([]byte{byte('a' + k)}, 32<<10) }
 	for _, seed := range dstSeeds {
@@ -702,6 +700,11 @@ func TestDSTBitRotSurfacesLoudly(t *testing.T) {
 					if serr != nil && !loudErr(serr) {
 						t.Fatalf("scrub failed for a reason that is not the rot: %v", serr)
 					}
+					for _, f := range rep.Faults {
+						if !loudErr(f.Err) || !errors.Is(f.Err, pando.ErrDigest) {
+							t.Fatalf("scrub fault %v is not the planted rot's verdict (a flipped byte is the medium's)", f)
+						}
+					}
 					reads := 0       // key reads that surfaced the rot
 					walkRot := false // the walk itself (the registry, the tree root) refused loudly
 					var loud error   // the first loud error, for the log
@@ -714,6 +717,9 @@ func TestDSTBitRotSurfacesLoudly(t *testing.T) {
 							v, ok, err := tr.Get(k)
 							if err != nil {
 								if loudErr(err) {
+									if !errors.Is(err, pando.ErrDigest) {
+										return fmt.Errorf("%s: %v: the planted flip reached the read as something other than the medium's verdict", k, err)
+									}
 									if reads == 0 {
 										loud = fmt.Errorf("%s: %w", k, err)
 									}

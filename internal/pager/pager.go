@@ -396,7 +396,7 @@ type Pager struct {
 
 // ErrPageDigest reports a page whose stored digest does not match its
 // bytes: corruption between commit and read.
-var ErrPageDigest = errors.New("pager: page digest mismatch")
+var ErrPageDigest = fmt.Errorf("%w: page", node.ErrDigest)
 
 // Open maps path and recovers the most recent durable commit. A fresh
 // file is initialized with an empty database (root 0). A database that
@@ -555,12 +555,28 @@ func (p *Pager) recover() error {
 		// (REQ-format-version-gate). Refusal is the conclusion of failed
 		// current-version recovery, never a pre-check: a slot torn in
 		// its version bytes must not mask a valid sibling slot.
+		magic := false
 		for _, slot := range [][]byte{a, b} {
-			if ver := file.ClassifyMeta(slot); ver != 0 && ver != file.FormatVersion {
+			switch ver := file.ClassifyMeta(slot); {
+			case ver != 0 && ver != file.FormatVersion:
 				return fmt.Errorf("pager: unrecognized format version %d", ver)
+			case ver == file.FormatVersion:
+				magic = true
 			}
 		}
-		return err
+		// Two pieces of evidence decide the kind: no slot carrying
+		// the store's magic is a file that was never a store — the
+		// structure's, whatever its size; a slot carrying it but none
+		// verifying is a torn creation or a store holding nothing when
+		// the file is no larger than the meta region (nothing durable
+		// is lost: every page is allocated past it) — the structure's
+		// — and a durable slot changed when it is larger — the
+		// medium's.
+		kind := node.ErrStructure
+		if magic && p.fileSize > metaBytes {
+			kind = node.ErrDigest
+		}
+		return fmt.Errorf("%w: %w", kind, err)
 	}
 	// Deliberate: when a valid current-version slot exists, an
 	// other-version sibling is silently ignored — mixed-version state is
@@ -568,7 +584,7 @@ func (p *Pager) recover() error {
 	// is specced; recovery here answers only for whole current-version
 	// files.
 	if m.UnitSize < 1024 || m.UnitSize > 4096 || m.UnitSize&(m.UnitSize-1) != 0 {
-		return fmt.Errorf("pager: file's unit size %d not a power of two in [1 KiB, 4 KiB]", m.UnitSize)
+		return fmt.Errorf("%w: file's unit size %d not a power of two in [1 KiB, 4 KiB]", node.ErrStructure, m.UnitSize)
 	}
 	if int(m.UnitSize) != p.unitSize {
 		if p.unitExplicit {
@@ -648,7 +664,7 @@ func (p *Pager) Verify(first node.UnitID, n int) error {
 	}
 	b := p.Run(first, n)
 	if b == nil {
-		return fmt.Errorf("pager: verify of unreadable frame %d+%d", first, n)
+		return errUnreadable("verify", first, n)
 	}
 	if xxh3.Hash(b[:len(b)-8]) != le.Uint64(b[len(b)-8:]) {
 		return fmt.Errorf("%w: frame %d", ErrPageDigest, first)
@@ -1158,9 +1174,11 @@ func (p *Pager) RollbackTo(sp Savepoint) {
 	p.flushedTail = p.flushedTail[:sp.flushedLen]
 }
 
-// errShadowUnreadable names an unreadable shadow source.
-func errShadowUnreadable(id node.UnitID) error {
-	return fmt.Errorf("pager: shadow of unreadable page %d", id)
+// errUnreadable is every verifier's and shadower's answer to a frame
+// outside the readable extent: the reference that named it is the
+// structure's fault.
+func errUnreadable(what string, first node.UnitID, n int) error {
+	return fmt.Errorf("%w: %s of unreadable frame %d+%d", node.ErrStructure, what, first, n)
 }
 
 // Shadow allocates a fresh n-unit frame and copies frame id's current
@@ -1173,7 +1191,7 @@ func errShadowUnreadable(id node.UnitID) error {
 func (p *Pager) Shadow(id node.UnitID, n int) (node.UnitID, []byte, error) {
 	src := p.Run(id, n)
 	if src == nil {
-		return 0, nil, errShadowUnreadable(id)
+		return 0, nil, errUnreadable("shadow", id, n)
 	}
 	nid, buf := p.AllocFrames(1, n)
 	copy(buf, src)

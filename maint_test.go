@@ -359,7 +359,7 @@ func TestScrubCatchesOverflowHeadRot(t *testing.T) {
 				}
 				_, _, err = tr.Get([]byte("big/0"))
 				return err
-			}); !errors.Is(err, tree.ErrCorrupt) || !strings.Contains(err.Error(), pager.ErrPageDigest.Error()) {
+			}); !errors.Is(err, ErrCorrupt) || !errors.Is(err, ErrDigest) {
 				t.Fatalf("a read through the rotten head answered %v, want the head's digest fault", err)
 			}
 			rep, err := db2.Scrub()
@@ -1174,8 +1174,8 @@ func TestScrubRejectsARegistryLeafRottedAfterOpen(t *testing.T) {
 			if msg := byPage[rotten][0].Error(); !strings.Contains(msg, "records unverified") || !strings.Contains(msg, "none served") {
 				t.Fatalf("the rotten leaf's fault = %q, want its records reported unverified and unserved", msg)
 			}
-			if !errors.Is(byPage[laterRoot][0], pager.ErrPageDigest) {
-				t.Fatalf("the later tree's root fault = %v, want the digest fault", byPage[laterRoot][0])
+			if err := byPage[laterRoot][0]; !errors.Is(err, pager.ErrPageDigest) || !errors.Is(err, ErrCorrupt) || !errors.Is(err, ErrDigest) {
+				t.Fatalf("the later tree's root fault = %v, want the digest fault under the public verdict", err)
 			}
 			// The unreadable leaf's own unit is not verified (its frame
 			// never reached the verdict); the readable one's is. No
@@ -1289,8 +1289,8 @@ func TestSweepRefusesARegistryRottedAfterOpen(t *testing.T) {
 			if err == nil {
 				t.Fatalf("a sweep over a rotted registry completed and re-entered %d units", swept)
 			}
-			if !errors.Is(err, pager.ErrPageDigest) {
-				t.Fatalf("sweep over a rotted registry = %v, want the digest fault", err)
+			if !errors.Is(err, pager.ErrPageDigest) || !errors.Is(err, ErrCorrupt) || !errors.Is(err, ErrDigest) {
+				t.Fatalf("sweep over a rotted registry = %v, want the digest fault under the public verdict", err)
 			}
 			if swept != 0 {
 				t.Fatalf("the refused sweep re-entered %d units", swept)

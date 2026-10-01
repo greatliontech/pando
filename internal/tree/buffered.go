@@ -347,7 +347,7 @@ func (t *Tree) writableSidecar(buf []byte, sid node.UnitID) ([]byte, node.UnitID
 	}
 	nid, nb, err := t.w.Shadow(sid, t.runUnits)
 	if err != nil {
-		return nil, 0, fmt.Errorf("%w: %v", ErrCorrupt, err)
+		return nil, 0, corruptRead(err)
 	}
 	t.countUnits(t.runUnits, kindSidecar)
 	t.retireNode(sid)

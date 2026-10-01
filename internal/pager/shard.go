@@ -129,7 +129,7 @@ func (s *Shard) Verify(first node.UnitID, n int) error {
 	}
 	b := s.Run(first, n)
 	if b == nil {
-		return fmt.Errorf("pager: verify of unreadable frame %d+%d", first, n)
+		return errUnreadable("verify", first, n)
 	}
 	if xxh3.Hash(b[:len(b)-8]) != le.Uint64(b[len(b)-8:]) {
 		return fmt.Errorf("%w: frame %d", ErrPageDigest, first)
@@ -221,7 +221,7 @@ func (s *Shard) AllocExtent(contentLen uint64) (node.UnitID, []byte, []byte) {
 func (s *Shard) Shadow(id node.UnitID, n int) (node.UnitID, []byte, error) {
 	src := s.Run(id, n)
 	if src == nil {
-		return 0, nil, errShadowUnreadable(id)
+		return 0, nil, errUnreadable("shadow", id, n)
 	}
 	nid, buf := s.AllocFrames(1, n)
 	copy(buf, src)

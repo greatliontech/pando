@@ -1062,3 +1062,113 @@ func TestPoisonRecycledIsPerPager(t *testing.T) {
 		p.Close()
 	}
 }
+
+// TestOpenRefusesAMetaWithAnImpossibleUnitSize pins the open's
+// structural verdict on a meta whose unit size no store can have:
+// both slots rewritten to say 3000, with their digests restamped so
+// recovery accepts them, refuse as the structure's fault.
+func TestOpenRefusesAMetaWithAnImpossibleUnitSize(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "db")
+	p, err := Open(path, Options{poisonRecycled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Close(); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, off := range []int{0, file.SlotBOffset} {
+		m, ok := file.DecodeMeta(raw[off : off+file.SlotSize])
+		if !ok {
+			t.Fatalf("slot at %d does not decode", off)
+		}
+		m.UnitSize = 3000
+		file.EncodeMeta(raw[off:], m)
+	}
+	if err := os.WriteFile(path, raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open(path, Options{poisonRecycled: true}); !errors.Is(err, node.ErrStructure) {
+		t.Fatalf("open over an impossible unit size = %v, want the structure verdict", err)
+	}
+}
+
+// TestOpenRefusesTwoRottedSlotsByTheFilesExtent pins the open's
+// verdict on a store with no verifying meta slot: one that committed
+// grew past its meta region, so both slots failing their digests is
+// the medium's — a durable slot was changed; one no larger than its
+// meta region lost nothing durable — a creation torn before its sync
+// (the magic in one slot, the other lost) or a store that never
+// committed — and refuses as the structure's.
+func TestOpenRefusesTwoRottedSlotsByTheFilesExtent(t *testing.T) {
+	t.Run("committed", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "db")
+		p, err := Open(path, Options{poisonRecycled: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// One allocation committed: the file grows past the meta region.
+		id, b := p.AllocFrames(1, 1)
+		b[0] = 0x7f
+		if err := p.Commit(id); err != nil {
+			t.Fatal(err)
+		}
+		if err := p.Close(); err != nil {
+			t.Fatal(err)
+		}
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(raw) <= 2*4096 {
+			t.Fatalf("fixture: the committed store is %d bytes, not past its meta region", len(raw))
+		}
+		for _, off := range []int{0, file.SlotBOffset} {
+			raw[off+20] ^= 0xFF // inside the body, past magic and version
+		}
+		if err := os.WriteFile(path, raw, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_, err = Open(path, Options{poisonRecycled: true})
+		if !errors.Is(err, node.ErrCorrupt) || !errors.Is(err, node.ErrDigest) {
+			t.Fatalf("open over two rotted slots of a committed store = %v, want the digest verdict", err)
+		}
+	})
+	t.Run("torn-creation", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "db")
+		p, err := Open(path, Options{poisonRecycled: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := p.Close(); err != nil {
+			t.Fatal(err)
+		}
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(raw) != 2*4096 {
+			t.Fatalf("fixture: a fresh store is %d bytes, want exactly its meta region", len(raw))
+		}
+		// Slot A torn past its magic and version, slot B lost whole.
+		for i := 12; i < file.SlotSize; i++ {
+			raw[i] = 0
+		}
+		for i := file.SlotBOffset; i < file.SlotBOffset+file.SlotSize; i++ {
+			raw[i] = 0
+		}
+		if file.ClassifyMeta(raw[:file.SlotSize]) != file.FormatVersion {
+			t.Fatal("fixture: the torn slot should still classify as the current version")
+		}
+		if err := os.WriteFile(path, raw, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_, err = Open(path, Options{poisonRecycled: true})
+		if !errors.Is(err, node.ErrCorrupt) || !errors.Is(err, node.ErrStructure) {
+			t.Fatalf("open over a torn creation = %v, want the structure verdict", err)
+		}
+	})
+}

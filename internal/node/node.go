@@ -3,9 +3,62 @@ package node
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"math/bits"
+
+	"github.com/zeebo/xxh3"
 )
+
+// The corruption verdicts, at the format tier so every tier above
+// wraps the same values: ErrCorrupt is the one answer a reader gives
+// for a page or record it cannot trust, and beneath it ErrDigest (a
+// stored digest did not match the bytes — the medium changed them)
+// and ErrStructure (the bytes are not a well-formed page, record or
+// file: the format violated, or an invariant the engine's own
+// structure should have upheld failed) say which; every verdict
+// wraps one of the two, and errors.Is reaches all three.
+var (
+	ErrCorrupt   = errors.New("pando: corrupt")
+	ErrDigest    = fmt.Errorf("%w: stored digest mismatch", ErrCorrupt)
+	ErrStructure = fmt.Errorf("%w: malformed structure", ErrCorrupt)
+)
+
+// Overflow-extent head page layout (wire, pinned in the file-format
+// spec's overflow requirements):
+//
+//	[0]     Type u8      0x06
+//	[1:8]   reserved     zero
+//	[8:16]  RunDigest u64  XXH3-64 over the extent bytes; zero when
+//	                       checksums are disabled
+//	[16:24] Len u64        the extent's byte length, cross-checked
+//	                       against the referencing entry
+//	rest    reserved to the trailing page digest
+//
+// The content lives entirely in the follower pages: the one-slice
+// value contract requires the extent bytes contiguous, and the head's
+// own trailing page digest would otherwise punch a hole through them.
+// The head is a normal digest-carrying page; the followers carry
+// nothing but content. The two fields past the header are read by
+// the tree's extent code and the pager's scrub from here.
+const (
+	ExtentRunDigestOff = 8
+	ExtentLenOff       = 16
+)
+
+// ExtentRunDigest and ExtentLen read an overflow head's two fields.
+func ExtentRunDigest(head []byte) uint64 { return le.Uint64(head[ExtentRunDigestOff:]) }
+func ExtentLen(head []byte) uint64       { return le.Uint64(head[ExtentLenOff:]) }
+
+// VerifyRunDigest checks an extent run's content against the digest
+// its head stores: the one check the reader and the scrub share, so
+// they agree on the verdict's kind — a mismatch is the medium's.
+func VerifyRunDigest(head, content []byte) error {
+	if xxh3.Hash(content) != ExtentRunDigest(head) {
+		return fmt.Errorf("%w: extent run", ErrDigest)
+	}
+	return nil
+}
 
 // Page type bytes. The first byte of every node and overflow head page
 // identifies the page's type and layout variant; a reader rejects a page

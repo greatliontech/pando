@@ -12,7 +12,7 @@ import (
 // ErrCorrupt tags every structural-corruption error the tree surfaces:
 // unreadable page ids, foreign type bytes, extent cross-check failures.
 // Corrupt input yields an error, never a fault.
-var ErrCorrupt = errors.New("tree: corrupt structure")
+var ErrCorrupt = node.ErrStructure
 
 // ErrReadOnly reports a mutation attempted through a read view. The
 // public surface refuses a read-only transaction's writes before any
@@ -359,7 +359,7 @@ func (t *Tree) poison(err error) error {
 func (t *Tree) frame(id node.UnitID, units int) ([]byte, error) {
 	if t.cfg.Checksums {
 		if err := t.r.Verify(id, units); err != nil {
-			return nil, fmt.Errorf("%w: %v", ErrCorrupt, err)
+			return nil, corruptRead(err)
 		}
 	}
 	b := t.r.Run(id, units)
@@ -367,6 +367,17 @@ func (t *Tree) frame(id node.UnitID, units int) ([]byte, error) {
 		return nil, fmt.Errorf("%w: unreadable page %d", ErrCorrupt, id)
 	}
 	return b, nil
+}
+
+// corruptRead classes a provider's read failure: a verdict the
+// provider already gave (a digest mismatch) is returned as it is,
+// anything else — a reference outside the readable extent — is the
+// structure's fault.
+func corruptRead(err error) error {
+	if errors.Is(err, node.ErrCorrupt) {
+		return err
+	}
+	return fmt.Errorf("%w: %v", ErrCorrupt, err)
 }
 
 // typedFrame is frame plus type-byte rejection: the reader half of

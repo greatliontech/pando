@@ -116,6 +116,32 @@ consistent state — or, when the configuration cannot serve that state
 (for instance, a mapping bound below the recovered allocation
 frontier), fail with an error: never open partially or fault later.
 
+**REQ-core-corruption-verdict** (behavior): Every verdict that the
+store cannot be trusted — a read that trips a stored digest or a
+structural check, an open that refuses a rotten or malformed file,
+every fault a scrub reports, a sweep refused on a mismatch — MUST
+reach the consumer as one sentinel, `ErrCorrupt`, reachable through
+`errors.Is` at the public surface and carrying beneath it which of
+two kinds it is: `ErrDigest`, a stored digest did not match the
+bytes (the medium changed them), or `ErrStructure`, the bytes are
+not a well-formed page, record or file — the format violated, or an
+invariant the engine's own structure should have upheld failed —
+where a file in which no slot carries the store's magic is
+malformed, and one whose slots carry it but none verifies is
+malformed when the file is no larger than its meta region (a
+creation torn before it was durable, or a store holding nothing:
+nothing durable is lost) and the medium's when it is larger (a
+durable slot was changed); a consumer's errors.Is reaches all three.
+A configuration the file cannot serve (a unit size other than the
+file's, a mapping bound below its frontier, a format version other
+than the engine's) is a refusal of the configuration, never a
+corruption verdict.
+
+> A consumer decides between restoring a medium and reporting an
+> engine fault; opaque text decides nothing. The two kinds are what
+> the engine already knows at the point of refusal, so withholding
+> them would cost the consumer the decision for no saving.
+
 **REQ-core-reclaim-safety** (invariant): A page MUST NOT be reallocated
 while it is reachable from a live snapshot's meta or from the most
 recent durable meta — through the root or any other pointer-reachable
