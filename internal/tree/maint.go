@@ -393,13 +393,13 @@ func (rw *reloWalk) node(id node.UnitID, depth int) (node.UnitID, bool, error) {
 			deepest := -1
 			for i, p := range pages {
 				// Whole-run membership, as for node frames above.
-				if rw.winOverlap(p.id, p.id+node.UnitID(t.runUnits)) {
+				if rw.winOverlap(p.ID, p.ID+node.UnitID(t.runUnits)) {
 					deepest = i
 				}
 			}
 			var prev []byte // the moved predecessor's shadow (nil = the branch holds the link)
 			for i := 0; deepest >= 0 && i <= deepest; i++ {
-				if b := t.w.Writable(pages[i].id, t.runUnits); b != nil {
+				if b := t.w.Writable(pages[i].ID, t.runUnits); b != nil {
 					// Already this batch's page: nothing to move; it
 					// can hold its successor's link.
 					prev = b
@@ -425,12 +425,12 @@ func (rw *reloWalk) node(id node.UnitID, depth int) (node.UnitID, bool, error) {
 					rw.recordPause()
 					break
 				}
-				sid2, sb2, err := t.w.Shadow(pages[i].id, t.runUnits)
+				sid2, sb2, err := t.w.Shadow(pages[i].ID, t.runUnits)
 				if err != nil {
 					return nid, nid != id, fmt.Errorf("%w: %v", ErrCorrupt, err)
 				}
 				t.countUnits(t.runUnits, kindSidecar)
-				t.retireNode(pages[i].id)
+				t.retireNode(pages[i].ID)
 				if prev == nil {
 					if !t.bb.RelinkSidecar(&t.cfg, wbuf, sid2) {
 						return nid, nid != id, fmt.Errorf("%w: relink of chain head on an unlinked page", ErrCorrupt)

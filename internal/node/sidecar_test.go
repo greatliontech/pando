@@ -502,7 +502,7 @@ func TestAppendRunsMatchTheirWalks(t *testing.T) {
 	}
 	same := func(a, b Msg) bool { return a.Op == b.Op && bytes.Equal(a.Key, b.Key) && bytes.Equal(a.Val, b.Val) }
 	prefix := []Msg{{Op: 9, Key: []byte("prefix")}}
-	got := l.AppendBufferRun(cfg, page, prefix)
+	got := l.appendBufferRun(cfg, page, prefix)
 	if len(got) != 1+l.BufferCount(cfg, page) || !same(got[0], prefix[0]) {
 		t.Fatalf("buffer run: %d messages after the prefix, want %d", len(got)-1, l.BufferCount(cfg, page))
 	}
@@ -511,7 +511,7 @@ func TestAppendRunsMatchTheirWalks(t *testing.T) {
 			t.Fatalf("buffer run message %d differs from BufferAt", i)
 		}
 	}
-	got = AppendSidecarRun(prefix, cfg, side)
+	got = appendSidecarRun(prefix, cfg, side)
 	if len(got) != 1+SidecarCount(cfg, side) {
 		t.Fatalf("sidecar run: %d messages after the prefix, want %d", len(got)-1, SidecarCount(cfg, side))
 	}
@@ -524,10 +524,10 @@ func TestAppendRunsMatchTheirWalks(t *testing.T) {
 	// Guards: a segregated page through the buffered collection, and a
 	// buffered branch page through the sidecar one, append nothing.
 	seg := poisonedSegregated(t, cfg)
-	if got := l.AppendBufferRun(cfg, seg, prefix); len(got) != 1 {
+	if got := l.appendBufferRun(cfg, seg, prefix); len(got) != 1 {
 		t.Fatalf("a segregated page appended %d messages", len(got)-1)
 	}
-	if got := AppendSidecarRun(prefix, cfg, page); len(got) != 1 {
+	if got := appendSidecarRun(prefix, cfg, page); len(got) != 1 {
 		t.Fatalf("a branch page appended %d sidecar messages", len(got)-1)
 	}
 }
@@ -583,5 +583,131 @@ func TestSpillDrainWarmScratchAllocatesNothing(t *testing.T) {
 	}
 	if n := after.Mallocs - before.Mallocs; n != 0 {
 		t.Fatalf("a warm pass with %d spills and %d drains allocated %d heap objects, want 0", spills, drains, n)
+	}
+}
+
+// TestMergedRunOverChains pins the merged run at chain depths zero
+// through three (the fold's parity is its only depth-sensitive
+// branch): the exact multiset in key order with an older run's entry
+// first on an equal key (arrival order survives the fold), the
+// result landing in dst at an odd and an even merge count — a nil
+// dst allocates exactly the run once, a warm dst nothing — and never
+// aliasing the scratch, whose next use overwrites it.
+func TestMergedRunOverChains(t *testing.T) {
+	cfg := sidecarConfig(false)
+	l := BranchBuffered{}
+	same := func(a, b Msg) bool { return a.Op == b.Op && bytes.Equal(a.Key, b.Key) && bytes.Equal(a.Val, b.Val) }
+	stream := msgStream(3000)
+	for depth := 0; depth <= 3; depth++ {
+		t.Run(fmt.Sprintf("depth%d", depth), func(t *testing.T) {
+			sc := &Scratch{}
+			page := newBufferedPage(t, cfg)
+			var chain []ChainPage // newest-first, as the tree resolves it
+			extend := func() {
+				side := newEmptySidecar(cfg)
+				id := UnitID(100 + len(chain))
+				if len(chain) == 0 {
+					if !l.SetSidecar(cfg, page, side, id) {
+						t.Fatal("link refused")
+					}
+				} else {
+					if !SetSidecarNext(side, chain[0].ID) || !l.RelinkSidecar(cfg, page, id) {
+						t.Fatal("chain extension refused")
+					}
+				}
+				chain = append([]ChainPage{{ID: id, Buf: side}}, chain...)
+			}
+			if depth > 0 {
+				extend() // the first sidecar links to an empty page
+			}
+			var model []Msg // arrival order
+			var dups [][]byte
+			for i, m := range stream {
+				dup := i > 0 && i%13 == 0
+				if dup {
+					// An equal key behind a much earlier arrival — in
+					// an older run once a chain holds the past: the
+					// older one must come first in the merged run.
+					m = Msg{Op: 7, Key: stream[i/2].Key, Val: []byte{byte(i)}}
+				}
+				if l.AppendMessage(cfg, page, m) {
+					model = append(model, m)
+					if dup {
+						dups = append(dups, m.Key)
+					}
+					continue
+				}
+				if depth == 0 {
+					break // the in-page run is full: the depth-0 fixture
+				}
+				if !l.SpillMessage(cfg, page, chain[0].Buf, sc, m) {
+					if len(chain) == depth {
+						break // every run full at the target depth
+					}
+					extend()
+					if !l.SpillMessage(cfg, page, chain[0].Buf, sc, m) {
+						t.Fatal("spill into a fresh chain head refused")
+					}
+				}
+				model = append(model, m)
+				if dup {
+					dups = append(dups, m.Key)
+				}
+			}
+			if len(chain) != depth || l.BufferCount(cfg, page) == 0 {
+				t.Fatalf("premise: chain depth %d, in-page count %d", len(chain), l.BufferCount(cfg, page))
+			}
+			for _, p := range chain {
+				if SidecarCount(cfg, p.Buf) == 0 {
+					t.Fatal("premise: an empty chain run")
+				}
+			}
+			if depth > 0 {
+				// Premise: the tie order is decided across runs only
+				// when an equal key sits in two of them.
+				spanning := 0
+				for _, k := range dups {
+					runs := 0
+					if _, ok := l.BufferRead(cfg, page, k); ok {
+						runs++
+					}
+					for _, p := range chain {
+						if _, ok := SidecarRead(cfg, p.Buf, k); ok {
+							runs++
+						}
+					}
+					if runs >= 2 {
+						spanning++
+					}
+				}
+				if spanning == 0 {
+					t.Fatal("premise: no equal key spans two runs")
+				}
+			}
+			want := append([]Msg(nil), model...)
+			sort.SliceStable(want, func(i, j int) bool { return bytes.Compare(want[i].Key, want[j].Key) < 0 })
+			got := l.MergedRun(cfg, page, chain, sc, nil)
+			if len(got) != len(want) || cap(got) != len(want) {
+				t.Fatalf("merged %d messages in a buffer of %d, appended %d", len(got), cap(got), len(want))
+			}
+			if n := testing.AllocsPerRun(5, func() { l.MergedRun(cfg, page, chain, sc, nil) }); n != 1 {
+				t.Fatalf("a cold merged run allocated %v times, want the one buffer", n)
+			}
+			for i := range want {
+				if !same(got[i], want[i]) {
+					t.Fatalf("merged run differs at %d: got op %d key %x, want op %d key %x", i, got[i].Op, got[i].Key, want[i].Op, want[i].Key)
+				}
+			}
+			if cap(sc.msgs) > 0 && &got[0] == &sc.msgs[:1][0] || cap(sc.merged) > 0 && &got[0] == &sc.merged[:1][0] {
+				t.Fatal("the merged run aliases the scratch")
+			}
+			warm := l.MergedRun(cfg, page, chain, sc, got[:0])
+			if &warm[0] != &got[0] {
+				t.Fatalf("depth %d: the merged run did not land in dst", depth)
+			}
+			if n := testing.AllocsPerRun(5, func() { l.MergedRun(cfg, page, chain, sc, got[:0]) }); n != 0 {
+				t.Fatalf("a warm merged run allocated %v times", n)
+			}
+		})
 	}
 }

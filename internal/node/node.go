@@ -349,34 +349,36 @@ type Scratch struct {
 	seps   []Sep   // branch rebuild: separator views over blob
 	page   []byte  // rebuild: staging page
 	arena  []byte  // spill merge: flattened message bytes
-	msgs   []Msg   // merges: the collected runs (arena views on a spill, page views on a drain or a chain view)
-	merged []Msg   // merges: the merged order (the chain view's ping-pong buffer)
-	bounds []int   // chain view: each collected run's end
+	msgs   []Msg   // merges: the collected runs (arena views on a spill, page views on a merged run)
+	merged []Msg   // merges: the merged order (the spill's rebuild order, the merged run's ping-pong buffer)
+	bounds []int   // merged run: each collected run's end
 }
 
-// Msgs hands out the scratch's collected-runs buffer emptied, with
-// room for n messages, for the tree tier's chain view. Like Merged
-// and Bounds, its contents are valid only until the scratch's next
-// use — a spill, a drain or another view.
-func (sc *Scratch) Msgs(n int) []Msg {
+// msgBuf hands out the scratch's collected-runs buffer emptied, with
+// room for n messages — the spill's and the merged run's collection.
+// Like mergedBuf and boundsBuf, its contents are valid only until the
+// scratch's next use: a spill or another merged run.
+func (sc *Scratch) msgBuf(n int) []Msg {
 	if cap(sc.msgs) < n {
 		sc.msgs = make([]Msg, 0, n)
 	}
 	return sc.msgs[:0]
 }
 
-// Merged hands out the scratch's merged-order buffer emptied, with
-// room for n messages: the chain view's ping-pong buffer.
-func (sc *Scratch) Merged(n int) []Msg {
+// mergedBuf hands out the scratch's merged-order buffer emptied, with
+// room for n messages: the spill's rebuild order, the merged run's
+// ping-pong buffer.
+func (sc *Scratch) mergedBuf(n int) []Msg {
 	if cap(sc.merged) < n {
 		sc.merged = make([]Msg, 0, n)
 	}
 	return sc.merged[:0]
 }
 
-// Bounds hands out the scratch's run-ends buffer emptied, with room
-// for n runs: where each of the chain view's collected runs ends.
-func (sc *Scratch) Bounds(n int) []int {
+// boundsBuf hands out the scratch's run-ends buffer emptied, with
+// room for n runs: where each of the merged run's collected runs
+// ends.
+func (sc *Scratch) boundsBuf(n int) []int {
 	if cap(sc.bounds) < n {
 		sc.bounds = make([]int, 0, n)
 	}

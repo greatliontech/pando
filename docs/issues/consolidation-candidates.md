@@ -13,20 +13,12 @@ independent. (What has landed or been retired is git's history.)
 ## Code collapses
 
 - **The merged view counts its runs twice** (PERF, measured before it
-  lands): the tree's merged view (`internal/tree/buffered.go`,
-  `mergedRunView`) counts every run — the in-page count plus each
-  chain page's — to size its scratch, then walks the same runs to
-  collect; one counting walk, or a collection that grows the scratch,
-  measured against the up-front sizing.
-- **One read-only collection of a page and its sidecar**: the node
-  tests' merged read-back (the spilled-drain oracle in
-  `internal/node/drain_oracle_test.go`, depth 1) and the tree's
-  `collectAllMsgs` over its merged view (`internal/tree/buffered.go`,
-  any depth) are two collect-and-merge walks over the same primitives
-  with nothing exported between them; a read-only merged collection
-  over a page and its chain in the node tier, used by the tree and
-  by the oracle, would have the oracle exercise the tree's own
-  collection rather than a parallel copy.
+  lands): the node tier's merged run (`internal/node/branch_buffered.go`,
+  `MergedRun`) counts every run — the in-page count plus each chain
+  page's — to size its scratch and the caller's buffer, then walks
+  the same runs to collect; one counting walk, or a collection that
+  grows the scratch (the caller's buffer then grows with it), measured
+  against the up-front sizing.
 - **One sorted-range overlap query**: the relocation walk's window
   membership (`reloWalk.winOverlap`, `internal/tree/maint.go`) and
   the packed ledger's (`inPacked`, `internal/pager/defrag.go`) are

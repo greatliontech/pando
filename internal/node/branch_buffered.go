@@ -180,15 +180,80 @@ func detachMsgs(msgs []Msg, arena []byte) []byte {
 	return arena
 }
 
-// AppendSidecarRun appends the sidecar page's run to dst as views
-// into side — the tree tier's collection of a chain run ahead of its
-// merged view. A page that is not a sidecar appends nothing.
-func AppendSidecarRun(dst []Msg, c *Config, side []byte) []Msg {
+// appendSidecarRun appends the sidecar page's run to dst as views
+// into side — the merged run's collection of a chain run. A page that
+// is not a sidecar appends nothing.
+func appendSidecarRun(dst []Msg, c *Config, side []byte) []Msg {
 	lo, hi, ok := sidecarRun(c, side)
 	if !ok {
 		return dst
 	}
 	return collectRun(dst, side, lo, hi)
+}
+
+// ChainPage is one resolved page of a sidecar chain: its id and its
+// bytes. A chain resolves newest-first — the head the branch links,
+// then each page's next — so a slice of them is the chain in link
+// order.
+type ChainPage struct {
+	ID  UnitID
+	Buf []byte
+}
+
+// MergedRun returns the merged run of a sidecar-linked page: the
+// in-page run and every chain run in key order, older runs' entries
+// first on equal keys — per-key arrival order across the chain (run
+// age is chain position: the in-page run is newest, each chain page's
+// run newer than its next's — REQ-format-buffer-sidecar). chain is the
+// resolved chain, newest first; the messages are views into page and
+// the chain pages.
+//
+// The runs are collected oldest-first — chain tail .. chain head,
+// then the in-page run — into the scratch and folded through the
+// two-run merge, the accumulated older runs on the merge's older side
+// each time, so an equal key resolves to its oldest holder. Each
+// message is decoded once. The fold ping-pongs between dst and a
+// scratch buffer so it never writes the one it reads, phased so the
+// last merge lands in dst; the scratch buffer is touched only past
+// two runs (a chain deeper than one). The result is dst grown to the
+// run — a nil dst allocates exactly the run, a warm one allocates
+// nothing; dst must not be one of the scratch's own buffers. The
+// collection and the ping-pong ride the scratch, which the next spill
+// or merged run reuses.
+func (l BranchBuffered) MergedRun(c *Config, page []byte, chain []ChainPage, sc *Scratch, dst []Msg) []Msg {
+	total := l.BufferCount(c, page)
+	for _, p := range chain {
+		total += SidecarCount(c, p.Buf)
+	}
+	all := sc.msgBuf(total)
+	bounds := sc.boundsBuf(len(chain) + 1) // each run's end in all, oldest-first
+	for i := len(chain) - 1; i >= 0; i-- {
+		all = appendSidecarRun(all, c, chain[i].Buf)
+		bounds = append(bounds, len(all))
+	}
+	all = l.appendBufferRun(c, page, all)
+	bounds = append(bounds, len(all))
+	if cap(dst) < total {
+		dst = make([]Msg, 0, total)
+	}
+	acc := all[:bounds[0]]
+	merges := len(bounds) - 1
+	if merges == 0 {
+		// No chain: the one run, copied out of the scratch into dst.
+		return append(dst[:0], acc...)
+	}
+	target, other := dst[:0], []Msg(nil)
+	if merges > 1 {
+		other = sc.mergedBuf(total)
+		if merges%2 == 0 {
+			target, other = other, target
+		}
+	}
+	for i := 1; i < len(bounds); i++ {
+		acc = MergeMsgs(target[:0], acc, all[bounds[i-1]:bounds[i]])
+		target, other = other, acc
+	}
+	return acc
 }
 
 // runRank is the count of the run's messages whose key is <= key —
@@ -373,10 +438,10 @@ func (l BranchBuffered) BufferRead(c *Config, page []byte, key []byte) (Msg, boo
 	return runSearch(page, lo, hi, key)
 }
 
-// AppendBufferRun appends the in-page run to dst as views into page,
-// in run order — the tree tier's collection of the newest run ahead
-// of its merged view. A page without buffer state appends nothing.
-func (l BranchBuffered) AppendBufferRun(c *Config, page []byte, dst []Msg) []Msg {
+// appendBufferRun appends the in-page run to dst as views into page,
+// in run order — the merged run's collection of the newest run. A
+// page without buffer state appends nothing.
+func (l BranchBuffered) appendBufferRun(c *Config, page []byte, dst []Msg) []Msg {
 	if !owns(page, l.Type()) {
 		return dst
 	}
@@ -581,17 +646,11 @@ func (l BranchBuffered) SpillMessage(c *Config, page []byte, side []byte, sc *Sc
 		sc.arena = make([]byte, 0, sideBytes)
 	}
 	sc.arena = sc.arena[:0]
-	if cap(sc.msgs) < sideCnt+inCnt {
-		sc.msgs = make([]Msg, 0, sideCnt+inCnt)
-	}
-	sc.msgs = collectRun(sc.msgs[:0], side, sideLo, sideHi)
+	sc.msgs = collectRun(sc.msgBuf(sideCnt+inCnt), side, sideLo, sideHi)
 	sc.msgs = collectRun(sc.msgs, page, lo, hi)
 	sc.arena = detachMsgs(sc.msgs[:sideCnt], sc.arena)
 	runReset(side, sideHi)
-	if cap(sc.merged) < sideCnt+inCnt {
-		sc.merged = make([]Msg, 0, sideCnt+inCnt)
-	}
-	sc.merged = MergeMsgs(sc.merged[:0], sc.msgs[:sideCnt], sc.msgs[sideCnt:])
+	sc.merged = MergeMsgs(sc.mergedBuf(sideCnt+inCnt), sc.msgs[:sideCnt], sc.msgs[sideCnt:])
 	for _, next := range sc.merged {
 		if !runAppendTail(side, sideLo, sideHi, next) {
 			panic("node: spill merge overflow despite capacity check")
@@ -615,7 +674,7 @@ func (l BranchBuffered) SpillMessage(c *Config, page []byte, side []byte, sc *Sc
 // MergeMsgs appends to dst the two sorted runs in key order, the
 // older run's message first on equal keys so arrival order survives
 // the merge — the one ordered merge behind the spill (the in-page
-// run into the sidecar) and the tree tier's view of a sidecar chain
+// run into the sidecar) and the merged run over a sidecar chain
 // (folded run by run). Slice form on measurement: an accessor-closure
 // form cost the spill-and-drain cycle 7% (three indirect calls per
 // message); this one is direct indexing and one pass over the merged

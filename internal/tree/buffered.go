@@ -371,21 +371,15 @@ func (t *Tree) writableSidecar(buf []byte, sid node.UnitID) ([]byte, node.UnitID
 // a corrupt cycle, never a long chain.
 const maxSidecarWalk = node.MaxSpillDepth + 1
 
-// chainPage is one resolved sidecar chain element, newest-first.
-type chainPage struct {
-	id  node.UnitID
-	buf []byte
-}
-
 // chain resolves the sidecar chain from its head id, newest-first.
-func (t *Tree) chain(head node.UnitID) ([]chainPage, error) {
+func (t *Tree) chain(head node.UnitID) ([]node.ChainPage, error) {
 	if head == 0 {
 		// A linked chain always has a head: the sidecar flag with no
 		// page behind it is a malformed branch, refused like any other
 		// corrupt chain — never read as an empty chain.
 		return nil, fmt.Errorf("%w: sidecar chain linked at unit 0", ErrCorrupt)
 	}
-	var out []chainPage
+	var out []node.ChainPage
 	for sid := head; sid != 0; {
 		if len(out) > maxSidecarWalk {
 			return nil, fmt.Errorf("%w: sidecar chain exceeds %d pages", ErrCorrupt, maxSidecarWalk)
@@ -394,7 +388,7 @@ func (t *Tree) chain(head node.UnitID) ([]chainPage, error) {
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, chainPage{id: sid, buf: sb})
+		out = append(out, node.ChainPage{ID: sid, Buf: sb})
 		sid = node.SidecarNext(sb)
 	}
 	return out, nil
@@ -409,7 +403,7 @@ func (t *Tree) retireChain(head node.UnitID) error {
 		return err
 	}
 	for _, p := range pages {
-		t.retireNode(p.id)
+		t.retireNode(p.ID)
 	}
 	return nil
 }
@@ -606,11 +600,11 @@ func (t *Tree) deliver(path []level, id node.UnitID, buf []byte, msgs, keepers [
 	return deep, nil
 }
 
-// mergedRunView returns the borrowed merged view of a sidecar-extended
-// buffer: key order, older runs' entries first on equal keys — per-key
-// arrival order across the in-page run and every chain run (run age is
-// chain position: the in-page run is newest, each chain page's run is
-// newer than its next's). nil with no error when the page carries no
+// mergedRunView returns the merged view of a sidecar-extended buffer:
+// the node tier's merged run over the page and its resolved chain —
+// key order, older runs' entries first on equal keys — in a slice
+// allocated for it (the collection rides the tree's scratch), empty
+// when every run is. nil with no error when the page carries no
 // sidecar (callers use the in-page run directly). Borrowed: the Msg
 // slices point into the pages.
 func (t *Tree) mergedRunView(buf []byte) ([]node.Msg, error) {
@@ -622,46 +616,7 @@ func (t *Tree) mergedRunView(buf []byte) ([]node.Msg, error) {
 	if err != nil {
 		return nil, err
 	}
-	// The runs oldest-first — chain tail .. chain head, then the
-	// in-page run — collected into the scratch and folded through the
-	// node tier's two-run merge, the accumulated older runs on the
-	// merge's older side each time, so an equal key resolves to its
-	// oldest holder. Each message is decoded once. The fold ping-pongs
-	// between the returned slice and a scratch buffer so it never
-	// writes the one it reads, phased so the last merge lands in the
-	// returned slice; the scratch buffer is touched only past two
-	// runs (a chain deeper than one). Only the returned slice
-	// allocates: the collection and the ping-pong ride the scratch,
-	// which the caller's next spill or view may reuse.
-	total := t.bb.BufferCount(&t.cfg, buf)
-	for _, p := range pages {
-		total += node.SidecarCount(&t.cfg, p.buf)
-	}
-	all := t.sc.Msgs(total)
-	bounds := t.sc.Bounds(len(pages) + 1) // each run's end in all, oldest-first
-	for i := len(pages) - 1; i >= 0; i-- {
-		all = node.AppendSidecarRun(all, &t.cfg, pages[i].buf)
-		bounds = append(bounds, len(all))
-	}
-	all = t.bb.AppendBufferRun(&t.cfg, buf, all)
-	bounds = append(bounds, len(all))
-	// A linked chain has at least one page, so there is at least one
-	// merge and the result never aliases the scratch.
-	out := make([]node.Msg, 0, total)
-	acc := all[:bounds[0]]
-	merges := len(bounds) - 1
-	target, other := out, []node.Msg(nil)
-	if merges > 1 {
-		other = t.sc.Merged(total)
-		if merges%2 == 0 {
-			target, other = other, target
-		}
-	}
-	for i := 1; i < len(bounds); i++ {
-		acc = node.MergeMsgs(target[:0], acc, all[bounds[i-1]:bounds[i]])
-		target, other = other, acc
-	}
-	return acc, nil
+	return t.bb.MergedRun(&t.cfg, buf, pages, &t.sc, nil), nil
 }
 
 // runView is a branch page's buffered run for read-only iteration,

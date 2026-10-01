@@ -126,7 +126,7 @@ type Branch interface {
 // application further down the tree. The tree detects the capability by
 // type assertion at reset and dispatches its write and read paths on
 // it; the message Op vocabulary belongs to the tree. The read-only
-// accessors (BufferCount/BufferAt/AppendBufferRun/BufferRead/Sidecar)
+// accessors (BufferCount/BufferAt/MergedRun/BufferRead/Sidecar)
 // never mutate the page; AppendMessage, ResetBuffer and the sidecar
 // operations mutate and are legal only on writable pages.
 type BufferedBranch interface {
@@ -139,9 +139,13 @@ type BufferedBranch interface {
 	// BufferAt returns message i in key order, arrival-stable within a
 	// key — read-only.
 	BufferAt(c *node.Config, page []byte, i int) node.Msg
-	// AppendBufferRun appends the in-page run to dst in run order as
-	// views into page — read-only; the collection ahead of a merge.
-	AppendBufferRun(c *node.Config, page []byte, dst []node.Msg) []node.Msg
+	// MergedRun returns the in-page run merged with the resolved
+	// sidecar chain's runs (chain newest-first) in key order, older
+	// runs' entries first on equal keys, as views into the pages —
+	// read-only on the pages; the collection overwrites the scratch.
+	// The result lands in dst, grown when short — never one of the
+	// scratch's own buffers.
+	MergedRun(c *node.Config, page []byte, chain []node.ChainPage, sc *node.Scratch, dst []node.Msg) []node.Msg
 	// BufferRead returns the newest in-page message for key.
 	BufferRead(c *node.Config, page []byte, key []byte) (node.Msg, bool)
 	// Sidecar reports a linked sidecar overflow page, holding a run

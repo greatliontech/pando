@@ -5,9 +5,9 @@ package node
 // ResetBuffer (its delivery splices separators into the page
 // mid-drain, which an in-place drain cannot survive, and a committed
 // sidecar is never rewritten), so these have no production caller.
-// They read back a page's buffer — merged with a depth-1 sidecar's —
-// in the order the tree would, through the same primitives, and empty
-// the runs for the next round.
+// They read back a page's buffer — merged with a depth-1 sidecar's
+// through the production merged run, the one the tree reads — and
+// empty the runs for the next round.
 
 // DrainBuffer yields every buffered message in key order, arrival-stable
 // within a key, then empties the buffer and resets the fence. With a
@@ -29,45 +29,37 @@ func (l BranchBuffered) DrainBuffer(c *Config, page []byte, sink func(Msg)) {
 	initBuffer(c, page)
 }
 
+// oracleMerged is the buffer DrainSpilled lands the merged run in,
+// reused across drains so a warm oracle allocates nothing — the
+// package's tests never run in parallel.
+var oracleMerged []Msg
+
 // DrainSpilled yields both runs merged in key order — the sidecar's
 // entries first on equal keys (they are strictly older), arrival-stable
 // overall — then empties both and resets the fence. The sink receives
 // views into the two pages and must not write either while the
-// drain runs. The drain collects both runs' views into sc and
-// merges them there, so it allocates nothing after the first use of
-// a scratch. The sidecar stays
-// linked and its chain is depth 1 (both refuse chains — the tree
-// tier owns chain drains); ClearSidecar unlinks it.
+// drain runs. The merge is the tree's own: MergedRun over the
+// one-page chain. The sidecar stays linked and its chain is depth 1
+// (the oracle refuses chains — the tree tier drains them);
+// ClearSidecar unlinks it.
 func (l BranchBuffered) DrainSpilled(c *Config, page []byte, side []byte, sc *Scratch, sink func(Msg)) {
 	if !owns(page, l.Type()) || !linked(page) {
 		return
 	}
-	sideLo, sideHi, ok := sidecarRun(c, side)
+	_, sideHi, ok := sidecarRun(c, side)
 	if !ok {
 		return
 	}
 	if SidecarNext(side) != 0 {
 		// Chain-blind by construction: draining through this API at
-		// depth >= 2 would silently lose the tail. The tree tier
-		// drains chains via its own merged collection.
+		// depth >= 2 would silently lose the tail.
 		return
 	}
-	lo, hi, ok := bufWindow(c, page)
-	if !ok {
+	if _, _, ok := bufWindow(c, page); !ok {
 		return
 	}
-	inCnt := runCount(page, hi)
-	sideCnt := runCount(side, sideHi)
-	if cap(sc.msgs) < sideCnt+inCnt {
-		sc.msgs = make([]Msg, 0, sideCnt+inCnt)
-	}
-	if cap(sc.merged) < sideCnt+inCnt {
-		sc.merged = make([]Msg, 0, sideCnt+inCnt)
-	}
-	sc.msgs = collectRun(sc.msgs[:0], side, sideLo, sideHi)
-	sc.msgs = collectRun(sc.msgs, page, lo, hi)
-	sc.merged = MergeMsgs(sc.merged[:0], sc.msgs[:sideCnt], sc.msgs[sideCnt:])
-	for _, m := range sc.merged {
+	oracleMerged = l.MergedRun(c, page, []ChainPage{{Buf: side}}, sc, oracleMerged[:0])
+	for _, m := range oracleMerged {
 		sink(m)
 	}
 	runReset(side, sideHi)

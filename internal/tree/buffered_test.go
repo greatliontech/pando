@@ -14,7 +14,7 @@ import (
 // walkBuffered visits every non-leaf page of tr with its sidecar
 // chain (nil when the branch has none) — the one recursive walk the
 // buffer-side test observables fold over.
-func walkBuffered(t *testing.T, tr *Tree, visit func(branch []byte, chain []chainPage)) {
+func walkBuffered(t *testing.T, tr *Tree, visit func(branch []byte, chain []node.ChainPage)) {
 	t.Helper()
 	if tr.root == 0 {
 		return
@@ -31,7 +31,7 @@ func walkBuffered(t *testing.T, tr *Tree, visit func(branch []byte, chain []chai
 		if node.TypeOf(b) == tr.leaf.Type() {
 			return
 		}
-		var chain []chainPage
+		var chain []node.ChainPage
 		if sid, has := tr.bb.Sidecar(&tr.cfg, b); has {
 			pages, err := tr.chain(sid)
 			if err != nil {
@@ -56,10 +56,10 @@ func walkBuffered(t *testing.T, tr *Tree, visit func(branch []byte, chain []chai
 func bufferedMsgTotal(t *testing.T, tr *Tree) int {
 	t.Helper()
 	total := 0
-	walkBuffered(t, tr, func(b []byte, chain []chainPage) {
+	walkBuffered(t, tr, func(b []byte, chain []node.ChainPage) {
 		total += tr.bb.BufferCount(&tr.cfg, b)
 		for _, cp := range chain {
-			total += node.SidecarCount(&tr.cfg, cp.buf)
+			total += node.SidecarCount(&tr.cfg, cp.Buf)
 		}
 	})
 	return total
@@ -70,7 +70,7 @@ func bufferedMsgTotal(t *testing.T, tr *Tree) int {
 func maxChainLen(t *testing.T, tr *Tree) int {
 	t.Helper()
 	longest := 0
-	walkBuffered(t, tr, func(_ []byte, chain []chainPage) {
+	walkBuffered(t, tr, func(_ []byte, chain []node.ChainPage) {
 		longest = max(longest, len(chain))
 	})
 	return longest
