@@ -1478,8 +1478,8 @@ func (p *Pager) applyShrink() {
 // its placement once and clears it with the step; the zero value
 // places nothing.
 type stepPlacement struct {
-	kind  stepKind
-	bound node.UnitID // stepCompaction's boundary; unused by the other kinds
+	kind stepKind
+	bar  [1]node.UnitRange // stepCompaction's one bar, [bound, top); zero under the other kinds
 }
 
 // stepKind names the maintenance step a placement serves.
@@ -1491,8 +1491,14 @@ const (
 	stepDefrag                     // best-fit placement, the packed ledger barred
 )
 
-// bestFit reports whether the step places best-fit — a defrag slice.
+// bestFit reports whether the step places best-fit — a defrag slice —
+// which also bars the packed ledger from the step's placement.
 func (s stepPlacement) bestFit() bool { return s.kind == stepDefrag }
+
+// bounded reports whether the step is a compaction step: its bound
+// bars reuse at or above it and displaces the circuit's windows —
+// the compaction exemption.
+func (s stepPlacement) bounded() bool { return s.kind == stepCompaction }
 
 // SetMaintBound makes the step a compaction step: reuse allocation
 // is barred from ids at or above bound. ClearMaintPlacement lifts
@@ -1503,7 +1509,7 @@ func (s stepPlacement) bestFit() bool { return s.kind == stepDefrag }
 // as needed — the step's pre-flight check before each relocation
 // item (extra carries the walk's ancestor-shadow reservation).
 func (p *Pager) SetMaintBound(bound node.UnitID) {
-	p.step = stepPlacement{kind: stepCompaction, bound: bound}
+	p.step = stepPlacement{kind: stepCompaction, bar: [1]node.UnitRange{{Lo: bound, Hi: ^node.UnitID(0)}}}
 }
 
 func (p *Pager) ClearMaintPlacement() { p.step = stepPlacement{} }
@@ -1527,33 +1533,28 @@ func (p *Pager) SetBestFitPlacement() { p.step = stepPlacement{kind: stepDefrag}
 // edge, re-creating the whole-log chase over free space the spec
 // never barred. s == e means nothing servable.
 func (p *Pager) maintServable(first, hi node.UnitID) (node.UnitID, node.UnitID) {
-	bounded, bestFit := p.step.kind == stepCompaction, p.step.bestFit()
-	if !bounded && len(p.circuitExcl) == 0 && !(bestFit && len(p.packed) > 0) {
+	if !p.barred() {
 		return first, hi
 	}
 	// Advance s past every bar containing it (repeat until stable —
-	// bars may abut), then cap e at the first bar start past s. Bar
-	// counts are small: one bound, a handful of circuit windows and
-	// packs.
+	// bars may abut), then cap e at the first bar start past s. The
+	// bound is one bar and the circuit's windows a handful; the
+	// packed ledger grows with completed packs until demand consumes
+	// them, and joins under defrag alone.
+	wins, ledger := p.windowBars(), p.ledgerBars()
 	s := first
 	for changed := true; changed; {
 		changed = false
-		advance := func(lo, xhi node.UnitID) {
-			if s >= lo && s < xhi {
-				s = xhi
+		for _, r := range wins {
+			if s >= r.Lo && s < r.Hi {
+				s = r.Hi
 				changed = true
 			}
 		}
-		if bounded {
-			advance(p.step.bound, ^node.UnitID(0))
-		} else {
-			for _, r := range p.circuitExcl {
-				advance(r.Lo, r.Hi)
-			}
-		}
-		if bestFit {
-			for _, r := range p.packed {
-				advance(r.Lo, r.Hi)
+		for _, r := range ledger {
+			if s >= r.Lo && s < r.Hi {
+				s = r.Hi
+				changed = true
 			}
 		}
 	}
@@ -1561,24 +1562,49 @@ func (p *Pager) maintServable(first, hi node.UnitID) (node.UnitID, node.UnitID) 
 		return hi, hi
 	}
 	e := hi
-	capAt := func(lo node.UnitID) {
-		if lo > s && lo < e {
-			e = lo
+	for _, r := range wins {
+		if r.Lo > s && r.Lo < e {
+			e = r.Lo
 		}
 	}
-	if bounded {
-		capAt(p.step.bound)
-	} else {
-		for _, r := range p.circuitExcl {
-			capAt(r.Lo)
-		}
-	}
-	if bestFit {
-		for _, r := range p.packed {
-			capAt(r.Lo)
+	for _, r := range ledger {
+		if r.Lo > s && r.Lo < e {
+			e = r.Lo
 		}
 	}
 	return s, e
+}
+
+// barred reports whether the walk's selection holds any bar — the
+// servable walk's fast path, run once per pool run judged or placed,
+// so it asks the step's two predicates and two lengths rather than
+// taking the views (whose slice headers cost on that path).
+func (p *Pager) barred() bool {
+	return p.step.bounded() || len(p.circuitExcl) > 0 || (p.step.bestFit() && len(p.packed) > 0)
+}
+
+// windowBars and ledgerBars are the servable walk's one selection of
+// its bars, as half-open ranges the walk's two passes range over in
+// place: a compaction bound (one bar, open to the top) displaces the
+// circuit's windows and the packed ledger joins under a defrag slice
+// alone — the step's two predicates decide, here and in barred.
+// Views, never copies: the walk runs per pool run judged or placed,
+// and both a visitor callback and a per-call materialized list
+// measured as regressions there. The compaction bar is viewed in the
+// placement itself — one element always, so a compaction step
+// without its bar is not a state the type can hold.
+func (p *Pager) windowBars() []node.UnitRange {
+	if p.step.bounded() {
+		return p.step.bar[:]
+	}
+	return p.circuitExcl
+}
+
+func (p *Pager) ledgerBars() []node.UnitRange {
+	if p.step.bestFit() {
+		return p.packed
+	}
+	return nil
 }
 
 // servableSubranges visits every servable subrange of the run

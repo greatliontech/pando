@@ -26,6 +26,15 @@ independent. (What has landed or been retired is git's history.)
   direct extraction stays out) without an extracted per-separator
   call.
 
+- **The servable walk's ledger passes bisect** (PERF, measured before
+  it lands): under a defrag slice the servable walk's advance and
+  cap passes (`maintServable`, `internal/pager/pager.go`) copy the
+  packed ledger into the walk's scratch and scan it linearly, twice,
+  per pool run judged or placed, while the ledger is sorted and
+  disjoint and `node.Overlaps` already bisects it; a bisecting
+  advance (the range containing the cursor) and cap (the first range
+  starting past it) over the ledger in place would make the walk
+  logarithmic in the ledger and drop the copy.
 - **One required-writer accessor behind the tree's write entry
   points**: the read-only guard is spelled `t.w == nil` at five
   entry points of `internal/tree` (Put, Delete, DeleteRange, Load,
@@ -35,15 +44,6 @@ independent. (What has landed or been retired is git's history.)
   in-memory bookkeeping that writes no page. One accessor that hands
   out the writer or the refusal would make the guarded set complete
   by construction.
-- **The servable walk's bar fan-out spelled twice**: the pager's
-  servable walk (`maintServable`, `internal/pager/pager.go`) visits
-  the active bars — the compaction bound, else the circuit's
-  windows, plus the packed ledger under best-fit — once to advance
-  the cursor past every bar containing it and once to cap the run at
-  the first bar start past it, the same three-source selection
-  written out in each pass; one iterator over the active bars would
-  serve both.
-
 ## Spec-tier candidates (relayed from reviews; spec wins by default)
 
 - (`Lands: 8`) A read-only-refusal requirement: neither `overview.md` nor

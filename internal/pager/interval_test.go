@@ -994,3 +994,43 @@ func TestBestFitPlacementSkipsPackedWindow(t *testing.T) {
 		t.Fatal("ordinary demand did not trim the ledger")
 	}
 }
+
+// TestBarredAgreesWithTheSelection pins the servable walk's fast
+// path to its selection: over every step kind, with and without
+// circuit windows, with and without a packed ledger, barred answers
+// exactly "a view is non-empty" — a false no would skip a bar
+// silently, a false yes only runs the passes.
+func TestBarredAgreesWithTheSelection(t *testing.T) {
+	p, err := Open("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: newMemVFS()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	steps := []struct {
+		name string
+		set  func()
+	}{
+		{"none", p.ClearMaintPlacement},
+		{"compaction", func() { p.SetMaintBound(64) }},
+		{"defrag", p.SetBestFitPlacement},
+	}
+	for _, st := range steps {
+		for _, windows := range []bool{false, true} {
+			for _, ledger := range []bool{false, true} {
+				st.set()
+				p.SetCircuitExclusions(nil)
+				if windows {
+					p.SetCircuitExclusions([]node.UnitRange{{Lo: 16, Hi: 24}})
+				}
+				p.packed = nil
+				if ledger {
+					p.MarkPacked(32, 40)
+				}
+				want := len(p.windowBars())+len(p.ledgerBars()) > 0
+				if got := p.barred(); got != want {
+					t.Fatalf("%s windows=%v ledger=%v: barred=%v, the selection says %v", st.name, windows, ledger, got, want)
+				}
+			}
+		}
+	}
+}
