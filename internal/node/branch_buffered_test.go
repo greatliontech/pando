@@ -736,8 +736,7 @@ func dirtyWindow(c *Config, page []byte) (lo, hi int, ok bool) {
 // otherwise — rather than a zeroed phantom slot that decodes as
 // message 0 again.
 func dirtyRunGap(b []byte, lo, hi int) {
-	used := int(le.Uint16(b[hi-2:]))
-	cnt := runCount(b, hi)
+	cnt, used := runMeta(b, hi)
 	for i := lo + used; i < hi-4-2*cnt; i++ {
 		b[i] = 0xAA
 	}
@@ -1480,8 +1479,7 @@ func TestSpillAbsorbExactBoundary(t *testing.T) {
 			key := []byte("k-fill-..")
 			key[7], key[8] = byte('a'+i/26), byte('a'+i%26)
 			SL, SH := sidecarRunLo, cfg.contentEnd()
-			sB := int(le.Uint16(side[SH-2:]))
-			cnt := runCount(side, SH)
+			cnt, sB := runMeta(side, SH)
 			// Stop while two more filler merges still fit comfortably.
 			if SH-4-2*(cnt+4)-SL-sB < 3*(len(filler)+16) {
 				break
@@ -1499,10 +1497,9 @@ func TestSpillAbsorbExactBoundary(t *testing.T) {
 		// then the landing (5+len(key)+vlen) becomes the in-page run
 		// the final merge must absorb.
 		SL, SH := sidecarRunLo, cfg.contentEnd()
-		sB := int(le.Uint16(side[SH-2:]))
-		cnt := runCount(side, SH)
+		cnt, sB := runMeta(side, SH)
 		_, hi, _ := bufWindow(cfg, page)
-		iB := int(le.Uint16(page[hi-2:]))
+		_, iB := runMeta(page, hi)
 		key := []byte("k-tune")
 		vlen := (SH - 4 - 2*(cnt+1+1)) - SL - sB - iB - (5 + len(key)) + extra
 		if vlen <= 0 || vlen > 2000 {

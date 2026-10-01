@@ -454,7 +454,7 @@ func TestRunAppendTailKeepsRunOrder(t *testing.T) {
 	if runAppend(searched, lo, hi, fill) {
 		t.Fatal("the searched append landed where the tail append refused")
 	}
-	cnt, used := runCount(tail, hi), int(le.Uint16(tail[hi-2:]))
+	cnt, used := runMeta(tail, hi)
 	room := (hi - 4 - 2*(cnt+1)) - (lo + used)
 	if room < msgSize(Msg{Key: []byte("k")}) {
 		t.Fatalf("test premise broken: %d bytes of room cannot hold a message", room)

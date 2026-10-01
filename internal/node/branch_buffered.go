@@ -140,6 +140,14 @@ func runReset(b []byte, hi int) {
 
 func runCount(b []byte, hi int) int { return int(le.Uint16(b[hi-4:])) }
 
+// runMeta reads a run's trailer: its message count and its used
+// content bytes — the one read for a site that sizes bytes against
+// a run (the appends' fit, the spill's capacity); a site that needs
+// the count alone reads runCount.
+func runMeta(b []byte, hi int) (cnt, used int) {
+	return runCount(b, hi), int(le.Uint16(b[hi-2:]))
+}
+
 func runAt(b []byte, lo, hi, i int) Msg {
 	off := lo + int(le.Uint16(b[hi-4-2*(i+1):]))
 	m, _ := getMsg(b[off:])
@@ -196,8 +204,7 @@ func runRank(b []byte, lo, hi, cnt int, key []byte) int {
 // runAppend inserts m at its sorted rank (after equal keys). False:
 // no room.
 func runAppend(b []byte, lo, hi int, m Msg) bool {
-	cnt := runCount(b, hi)
-	used := int(le.Uint16(b[hi-2:]))
+	cnt, used := runMeta(b, hi)
 	if !runFits(lo, hi, cnt, used, m) {
 		return false
 	}
@@ -215,8 +222,7 @@ func runAppend(b []byte, lo, hi int, m Msg) bool {
 // last is a caller fault and panics, so an unsorted run is never
 // written. False on no fit, as runAppend.
 func runAppendTail(b []byte, lo, hi int, m Msg) bool {
-	cnt := runCount(b, hi)
-	used := int(le.Uint16(b[hi-2:]))
+	cnt, used := runMeta(b, hi)
 	if !runFits(lo, hi, cnt, used, m) {
 		return false
 	}
@@ -601,10 +607,8 @@ func (l BranchBuffered) SpillMessage(c *Config, page []byte, side []byte, sc *Sc
 	if lo+msgSize(m) > hi-4-2 {
 		return false
 	}
-	inCnt := runCount(page, hi)
-	inBytes := int(le.Uint16(page[hi-2:]))
-	sideCnt := runCount(side, sideHi)
-	sideBytes := int(le.Uint16(side[sideHi-2:]))
+	inCnt, inBytes := runMeta(page, hi)
+	sideCnt, sideBytes := runMeta(side, sideHi)
 	if sideLo+sideBytes+inBytes > sideHi-4-2*(sideCnt+inCnt) {
 		return false // sidecar cannot absorb the spill: drain required
 	}

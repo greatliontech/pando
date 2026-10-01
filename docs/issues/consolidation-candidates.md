@@ -12,17 +12,12 @@ independent. (What has landed or been retired is git's history.)
 
 ## Code collapses
 
-- **A run's trailer read three ways**: the spill's capacity
-  arithmetic and the drain's sizing (`internal/node/branch_buffered.go`)
-  and three tests (`branch_buffered_test.go`'s gap fill and its
-  window-tightness check, `sidecar_test.go`'s capacity-edge arm)
-  read a run's count and used bytes from the trailer separately; one
-  `runMeta(b, hi) (cnt, used)` would serve them. Relatedly, the
-  tree's merged view counts every run (`BufferCount` plus each
-  `SidecarCount`) to size its scratch and then walks the same runs to
-  collect — a live candidate: one counting walk, or a collection that
-  grows the scratch, measured against the up-front sizing before it
-  lands.
+- **The merged view counts its runs twice** (PERF, measured before it
+  lands): the tree's merged view (`internal/tree/buffered.go`,
+  `mergedRunView`) counts every run — the in-page count plus each
+  chain page's — to size its scratch, then walks the same runs to
+  collect; one counting walk, or a collection that grows the scratch,
+  measured against the up-front sizing.
 - **`DrainSpilled` has no production caller**: the node tier's
   depth-1 spilled drain (`internal/node/branch_buffered.go`) is
   exercised by its tests and the spill benchmark alone — the tree
