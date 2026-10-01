@@ -596,65 +596,6 @@ func TestBufferedBranchContract(t *testing.T) {
 	}
 }
 
-// TestChainBlindAPIsRefuseChains pins the depth-1-only contract of the
-// node-tier drain surface: with a two-page chain linked, DrainSpilled
-// sinks nothing (draining through it would silently lose the tail)
-// and ClearSidecar refuses (unlinking the head would orphan the
-// tail). The tree tier owns chain drains.
-func TestChainBlindAPIsRefuseChains(t *testing.T) {
-	cfg := &Config{PageSize: 4096, GroupTarget: 16, SpillDepth: 2}
-	l := BranchBuffered{}
-	page := make([]byte, cfg.PageSize)
-	if l.Build(cfg, page, []Sep{{Key: []byte("m"), Ptr: 7}}, 3) != 1 {
-		t.Fatal("branch build")
-	}
-	head := make([]byte, cfg.PageSize)
-	InitSidecar(cfg, head)
-	tail := make([]byte, cfg.PageSize)
-	InitSidecar(cfg, tail)
-	if !l.SetSidecar(cfg, page, head, 42) {
-		t.Fatal("arming failed")
-	}
-	if !SetSidecarNext(head, 43) {
-		t.Fatal("chain link refused")
-	}
-	// A real message in the in-page run makes the drain assertion
-	// discriminating: over an empty buffer, sank == 0 holds with or
-	// without the guard.
-	if !l.AppendMessage(cfg, page, Msg{Op: 1, Key: []byte("k-aaa"), Val: []byte("v")}) {
-		t.Fatal("append refused")
-	}
-	sank := 0
-	l.DrainSpilled(cfg, page, head, &Scratch{}, func(Msg) { sank++ })
-	if sank != 0 {
-		t.Fatalf("DrainSpilled sank %d messages through a chained head", sank)
-	}
-	// Depth 1 (link cleared): the drain sinks the message — the guard
-	// is the chain, not the API — and empties both runs.
-	if !SetSidecarNext(head, 0) {
-		t.Fatal("link clear refused")
-	}
-	l.DrainSpilled(cfg, page, head, &Scratch{}, func(Msg) { sank++ })
-	if sank != 1 {
-		t.Fatalf("depth-1 DrainSpilled sank %d messages, want 1", sank)
-	}
-	// Re-link over the now-empty runs so the ClearSidecar refusal can
-	// refuse for ONE reason only (a resident message would explain it
-	// too, leaving the chain guard unenforced).
-	if !SetSidecarNext(head, 43) {
-		t.Fatal("re-link refused")
-	}
-	if l.ClearSidecar(cfg, page, head) {
-		t.Fatal("ClearSidecar accepted a chained head — the tail would orphan")
-	}
-	if !SetSidecarNext(head, 0) {
-		t.Fatal("link clear refused")
-	}
-	if !l.ClearSidecar(cfg, page, head) {
-		t.Fatal("ClearSidecar refused a depth-1 sidecar")
-	}
-}
-
 // sidecarConfig derives the sidecar tests' config from the corpus
 // default (checksums on, so the shifted contentEnd runs too).
 func sidecarConfig(fence bool) *Config {
@@ -876,21 +817,7 @@ func TestBufferAPIsRefuseWrongTypeUntouched(t *testing.T) {
 	if !bytes.Equal(page, snap) {
 		t.Fatal("RelinkSidecar mutated a segregated page it refused")
 	}
-	// DrainBuffer's own type guard: without it a foreign page's
-	// poison reads as run bookkeeping — garbage counts fault the
-	// walk or reset a run the page does not own. The sidecar bit
-	// stays CLEAR here so the type operand is the one deciding
-	// reason.
 	page[1] &^= flagBufferSidecar
-	snapNB := append([]byte(nil), page...)
-	sank := 0
-	l.DrainBuffer(cfg, page, func(Msg) { sank++ })
-	if sank != 0 {
-		t.Fatalf("DrainBuffer sank %d messages from a segregated page", sank)
-	}
-	if !bytes.Equal(page, snapNB) {
-		t.Fatal("DrainBuffer mutated a segregated page it refused")
-	}
 	// No-fence buffered page: reset must not write a fence block that
 	// is not there — the bytes it would land on stay intact (nonzero
 	// pointers make a stray two-byte zeroing visible; the narrow-gap
@@ -1001,9 +928,6 @@ func TestSidecarLifecycleRefusals(t *testing.T) {
 	if l.SetSidecar(cfg, seg, clean, 5) {
 		t.Fatal("SetSidecar accepted a segregated page")
 	}
-	if l.ClearSidecar(cfg, seg, clean) {
-		t.Fatal("ClearSidecar accepted a segregated page")
-	}
 	if !bytes.Equal(seg, segSnap) {
 		t.Fatal("a refused sidecar API mutated the segregated page")
 	}
@@ -1023,9 +947,6 @@ func TestSidecarLifecycleRefusals(t *testing.T) {
 	page := newBufferedPage(t, cfg)
 	if id, ok := l.Sidecar(cfg, page); ok || id != 0 {
 		t.Fatalf("Sidecar reported (%d, %v) on an unlinked page", id, ok)
-	}
-	if l.ClearSidecar(cfg, page, clean) {
-		t.Fatal("ClearSidecar accepted an unlinked page")
 	}
 
 	// Double link refused; the original link stays intact.
@@ -1075,43 +996,6 @@ func TestSidecarLifecycleRefusals(t *testing.T) {
 	pageE := newBufferedPage(t, cfg)
 	if l.SetSidecar(cfg, pageE, sideD, 10) {
 		t.Fatal("SetSidecar accepted a non-empty sidecar (strictly-newer violated)")
-	}
-	// Both of pageD's runs are non-empty here, so this pins only the
-	// undrained-buffer refusal; the discriminating non-empty-SIDECAR
-	// unlink refusal is the pageH case below.
-	if l.ClearSidecar(cfg, pageD, sideD) {
-		t.Fatal("ClearSidecar accepted an undrained pair")
-	}
-	// The side argument is caller-supplied and never checked against
-	// the stored id: a page whose OWN state allows the unlink (buffer
-	// empty, link standing) must still refuse a non-empty run.
-	pageH := newBufferedPage(t, cfg)
-	sideH := newEmptySidecar(cfg)
-	if !l.SetSidecar(cfg, pageH, sideH, 21) {
-		t.Fatal("link refused")
-	}
-	if l.ClearSidecar(cfg, pageH, sideD) {
-		t.Fatal("ClearSidecar unlinked against a non-empty sidecar run")
-	}
-	if id, ok := l.Sidecar(cfg, pageH); !ok || id != 21 {
-		t.Fatalf("link dropped by a call that must refuse: (%d, %v)", id, ok)
-	}
-
-	// An undrained buffer blocks unlink, and the buffered message
-	// survives the refusal.
-	pageF := newBufferedPage(t, cfg)
-	sideF := newEmptySidecar(cfg)
-	if !l.SetSidecar(cfg, pageF, sideF, 11) {
-		t.Fatal("link refused")
-	}
-	if !l.AppendMessage(cfg, pageF, Msg{Op: 1, Key: []byte("k-bbb"), Val: []byte("w")}) {
-		t.Fatal("append refused")
-	}
-	if l.ClearSidecar(cfg, pageF, sideF) {
-		t.Fatal("ClearSidecar accepted an undrained buffer")
-	}
-	if m, ok := l.BufferRead(cfg, pageF, []byte("k-bbb")); !ok || string(m.Val) != "w" {
-		t.Fatalf("buffered message after refused unlink = (%q, %v), want (\"w\", true)", m.Val, ok)
 	}
 
 	// Happy-path unlink re-initializes the widened window: the stale
@@ -1392,26 +1276,12 @@ func TestSpillScratchReuseAndMergeOrder(t *testing.T) {
 	}
 }
 
-// TestDrainSpilledGuardAndDisarm pins DrainSpilled's type guard at
-// the byte level and its fence disarm: a foreign page sinks nothing
-// and stays untouched; a drained fence+sidecar page returns to its
-// freshly linked image outside the window, armed bit included.
-func TestDrainSpilledGuardAndDisarm(t *testing.T) {
-	cfg := sidecarConfig(false)
+// TestSpilledDrainRestoresLinkedImage pins the reset every emptying
+// path runs, through the spilled-drain oracle over a fenced, linked
+// pair: outside the window (fence block carved out), the drained
+// page matches a freshly built-and-linked image, armed bit included.
+func TestSpilledDrainRestoresLinkedImage(t *testing.T) {
 	l := BranchBuffered{}
-	seg := poisonedSegregated(t, cfg)
-	segSnap := append([]byte(nil), seg...)
-	clean := newEmptySidecar(cfg)
-	sank := 0
-	l.DrainSpilled(cfg, seg, clean, &Scratch{}, func(Msg) { sank++ })
-	if sank != 0 {
-		t.Fatalf("DrainSpilled sank %d messages from a segregated page", sank)
-	}
-	if !bytes.Equal(seg, segSnap) {
-		t.Fatal("DrainSpilled mutated a segregated page it refused")
-	}
-	// Wrong SIDE type: a linked page handed a non-sidecar side page
-	// sinks nothing and mutates nothing.
 	fcfg := sidecarConfig(true)
 	fp := make([]byte, fcfg.PageSize)
 	if l.Build(fcfg, fp, []Sep{{Key: []byte("m"), Ptr: 0x4142434445464748}}, 0x5152535455565758) != 1 {
@@ -1425,16 +1295,8 @@ func TestDrainSpilledGuardAndDisarm(t *testing.T) {
 	if !l.AppendMessage(fcfg, fp, Msg{Op: 1, Key: []byte("k-aaa"), Val: []byte("v")}) {
 		t.Fatal("append refused")
 	}
-	raw := make([]byte, fcfg.PageSize)
-	fpSnap := append([]byte(nil), fp...)
-	rawSank := 0
-	l.DrainSpilled(fcfg, fp, raw, &Scratch{}, func(Msg) { rawSank++ })
-	if rawSank != 0 || !bytes.Equal(fp, fpSnap) {
-		t.Fatal("DrainSpilled proceeded with a non-sidecar side page")
-	}
-	// The real drain disarms the fence: outside the window (fence
-	// block carved out), the page matches a freshly built-and-linked
-	// image.
+	// The drain disarms the fence: outside the window (fence block
+	// carved out), the page matches a freshly built-and-linked image.
 	drainSank := 0
 	l.DrainSpilled(fcfg, fp, fside, &Scratch{}, func(Msg) { drainSank++ })
 	if drainSank != 1 {
@@ -1564,25 +1426,6 @@ func TestSpillDrainForeignRunAndNarrowWindow(t *testing.T) {
 	}
 	if !bytes.Equal(seg, segSnap) {
 		t.Fatal("refused spill mutated the segregated page")
-	}
-	segSank := 0
-	l.DrainSpilled(cfg, seg, clean, &Scratch{}, func(Msg) { segSank++ })
-	if segSank != 0 || !bytes.Equal(seg, segSnap) {
-		t.Fatalf("DrainSpilled touched a segregated page (sank %d)", segSank)
-	}
-	// An UNLINKED buffered page: the sidecar-flag operand is the one
-	// deciding reason, and the buffered message must survive.
-	up := newBufferedPage(t, cfg)
-	if !l.AppendMessage(cfg, up, Msg{Op: 1, Key: []byte("k-keep"), Val: []byte("v")}) {
-		t.Fatal("append refused")
-	}
-	upSank := 0
-	l.DrainSpilled(cfg, up, clean, &Scratch{}, func(Msg) { upSank++ })
-	if upSank != 0 {
-		t.Fatal("DrainSpilled drained an unlinked page")
-	}
-	if m, ok := l.BufferRead(cfg, up, []byte("k-keep")); !ok || string(m.Val) != "v" {
-		t.Fatalf("unlinked page's message lost: (%q, %v)", m.Val, ok)
 	}
 	// Narrow linked window: post-link width in [12, 42), so an absent
 	// fence block's offset sits BELOW the window — a misfired fence
@@ -1779,8 +1622,9 @@ func TestSepSpliceSidecarRefusalAndReinit(t *testing.T) {
 
 // TestFenceDisarmsOnEveryReset pins REQ-format-buffer-fence's reset
 // clause on the wire: the armed bit clears and the band lengths zero on
-// every path that empties the buffer — ResetBuffer, DrainBuffer, and
-// DrainSpilled. A stale armed fence after a drain is conservative for
+// every path that empties the buffer — ResetBuffer, and the test
+// oracles' drains over the same reset. A stale armed fence after a
+// drain is conservative for
 // reads (the band only over-covers) which is exactly why nothing but
 // the encoding can pin it.
 func TestFenceDisarmsOnEveryReset(t *testing.T) {

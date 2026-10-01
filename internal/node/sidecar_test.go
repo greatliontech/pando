@@ -106,9 +106,6 @@ func TestSidecarSpillOracle(t *testing.T) {
 			if _, ok := SidecarRead(cfg, side, dupKey); !ok {
 				t.Fatal("premise: dup key not in the sidecar run")
 			}
-			// The in-page-only drain must refuse while the sidecar is
-			// linked (it would apply newer writes below older ones).
-			l.DrainBuffer(cfg, page, func(Msg) { t.Fatal("DrainBuffer ran with a sidecar linked") })
 			// Merged drain: exact multiset, key order, arrival-stable.
 			var drained []Msg
 			l.DrainSpilled(cfg, page, side, &Scratch{}, func(m Msg) {

@@ -18,14 +18,15 @@ independent. (What has landed or been retired is git's history.)
   chain page's — to size its scratch, then walks the same runs to
   collect; one counting walk, or a collection that grows the scratch,
   measured against the up-front sizing.
-- **`DrainSpilled` has no production caller**: the node tier's
-  depth-1 spilled drain (`internal/node/branch_buffered.go`) is
-  exercised by its tests and the spill benchmark alone — the tree
-  drains every chain through its merged view and the reset
-  primitive. The same shape as the removed in-place separator
-  delete: an operation whose only consumer is its test, with its
-  guard tests pinning refusals nothing production reaches; either
-  the tree adopts it for the depth-1 case or it goes.
+- **One read-only collection of a page and its sidecar**: the node
+  tests' merged read-back (the spilled-drain oracle in
+  `internal/node/drain_oracle_test.go`, depth 1) and the tree's
+  `collectAllMsgs` over its merged view (`internal/tree/buffered.go`,
+  any depth) are two collect-and-merge walks over the same primitives
+  with nothing exported between them; a read-only merged collection
+  over a page and its chain in the node tier, used by the tree and
+  by the oracle, would have the oracle exercise the tree's own
+  collection rather than a parallel copy.
 - **A unit-sized typed read**: the overflow head's fetch
   (`internal/tree/tree.go`, `headPage`) spells the typed read over
   one unit — verify, run, type-check — where `typedPage` does the

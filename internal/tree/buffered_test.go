@@ -1086,7 +1086,7 @@ func TestQuiescentBranchRefusesBufferState(t *testing.T) {
 		t.Fatalf("an unbuffered tree refused: %v", err)
 	}
 	// The wiring: a forged path whose branch holds a message.
-	l.ClearSidecar(&cfg, page, side)
+	l.ResetBuffer(&cfg, page)
 	if !l.AppendMessage(&cfg, page, node.Msg{Op: 1, Key: []byte("k"), Val: []byte("v")}) {
 		t.Fatal("append refused")
 	}

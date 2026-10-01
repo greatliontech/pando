@@ -155,8 +155,8 @@ func runAt(b []byte, lo, hi, i int) Msg {
 }
 
 // collectRun appends the run's messages over [lo, hi) of b to dst in
-// run order, as views into b — the one collection behind the spill,
-// the spilled drain and the tree tier's merged view.
+// run order, as views into b — the one collection behind the spill
+// and the tree tier's merged view.
 func collectRun(dst []Msg, b []byte, lo, hi int) []Msg {
 	for i, n := 0, runCount(b, hi); i < n; i++ {
 		dst = append(dst, runAt(b, lo, hi, i))
@@ -389,8 +389,7 @@ func (l BranchBuffered) AppendBufferRun(c *Config, page []byte, dst []Msg) []Msg
 
 // BufferAt returns buffered message i (key order, arrival-stable) —
 // read-only iteration for the tree's drain collection and the cursor's
-// merge, which must not mutate committed pages the way the Drain APIs
-// do.
+// merge, neither of which may mutate a committed page.
 func (l BranchBuffered) BufferAt(c *Config, page []byte, i int) Msg {
 	lo, hi, _ := bufWindow(c, page)
 	return runAt(page, lo, hi, i)
@@ -398,10 +397,11 @@ func (l BranchBuffered) BufferAt(c *Config, page []byte, i int) Msg {
 
 // ResetBuffer empties the buffer bookkeeping in place — run cleared,
 // fence reset, any sidecar unlinked (its id returned for the caller to
-// retire). The copy-on-write drain uses this instead of the mutating
-// Drain APIs: the sidecar page may be a committed page that must never
-// be rewritten, so the tree collects messages read-only, resets the
-// (writable) branch page here, and retires the sidecar wholesale.
+// retire). The tree's drain is read-only collection plus this reset:
+// the sidecar page may be a committed page that must never be
+// rewritten, so the tree collects messages without touching it,
+// resets the (writable) branch page here, and retires the sidecar
+// chain wholesale.
 func (l BranchBuffered) ResetBuffer(c *Config, page []byte) (side UnitID, hadSide bool) {
 	if !owns(page, l.Type()) {
 		return 0, false
@@ -412,32 +412,6 @@ func (l BranchBuffered) ResetBuffer(c *Config, page []byte) (side UnitID, hadSid
 	}
 	initBuffer(c, page)
 	return side, hadSide
-}
-
-// DrainBuffer yields every buffered message in key order, arrival-stable
-// within a key, then empties the buffer and resets the fence. With a
-// sidecar linked it is a no-op: draining the newer in-page run alone
-// would apply writes below out of order against the older sidecar run —
-// DrainSpilled is the only legal drain then.
-//
-// DrainBuffer, DrainSpilled, and ClearSidecar are the node tier's
-// self-contained drain capability, exercised by its own tests; the
-// tree drains through read-only collection plus ResetBuffer instead
-// (its delivery splices separators into the page mid-drain, which
-// in-place mutating drains cannot survive).
-func (l BranchBuffered) DrainBuffer(c *Config, page []byte, sink func(Msg)) {
-	if !owns(page, l.Type()) || linked(page) {
-		return
-	}
-	lo, hi, ok := bufWindow(c, page)
-	if !ok {
-		return
-	}
-	cnt := runCount(page, hi)
-	for i := 0; i < cnt; i++ {
-		sink(runAt(page, lo, hi, i))
-	}
-	initBuffer(c, page)
 }
 
 // sidOff is the sidecar-id field's offset: top of the buffer region,
@@ -499,23 +473,6 @@ func (l BranchBuffered) RelinkSidecar(c *Config, page []byte, id UnitID) bool {
 		return false
 	}
 	le.PutUint64(page[sidOff(c, page):], uint64(id))
-	return true
-}
-
-// ClearSidecar unlinks the sidecar. Both runs must be empty (drained);
-// the caller owns retiring the sidecar page.
-func (l BranchBuffered) ClearSidecar(c *Config, page []byte, side []byte) bool {
-	if !owns(page, l.Type()) || !linked(page) {
-		return false
-	}
-	if SidecarNext(side) != 0 {
-		return false // chain-blind: unlinking the head would orphan the tail
-	}
-	if l.BufferCount(c, page) != 0 || SidecarCount(c, side) != 0 {
-		return false
-	}
-	page[1] &^= flagBufferSidecar
-	initBuffer(c, page)
 	return true
 }
 
@@ -655,59 +612,14 @@ func (l BranchBuffered) SpillMessage(c *Config, page []byte, side []byte, sc *Sc
 	return true
 }
 
-// DrainSpilled yields both runs merged in key order — the sidecar's
-// entries first on equal keys (they are strictly older), arrival-stable
-// overall — then empties both and resets the fence. The sink receives
-// views into the two pages and must not write either while the
-// drain runs. The drain collects both runs' views into sc and
-// merges them there, so it allocates nothing after the first use of
-// a scratch. The sidecar stays
-// linked and its chain is depth 1 (both refuse chains — the tree
-// tier owns chain drains); ClearSidecar unlinks it.
-func (l BranchBuffered) DrainSpilled(c *Config, page []byte, side []byte, sc *Scratch, sink func(Msg)) {
-	if !owns(page, l.Type()) || !linked(page) {
-		return
-	}
-	sideLo, sideHi, ok := sidecarRun(c, side)
-	if !ok {
-		return
-	}
-	if SidecarNext(side) != 0 {
-		// Chain-blind by construction: draining through this API at
-		// depth >= 2 would silently lose the tail. The tree tier
-		// drains chains via its own merged collection.
-		return
-	}
-	lo, hi, ok := bufWindow(c, page)
-	if !ok {
-		return
-	}
-	inCnt := runCount(page, hi)
-	sideCnt := runCount(side, sideHi)
-	if cap(sc.msgs) < sideCnt+inCnt {
-		sc.msgs = make([]Msg, 0, sideCnt+inCnt)
-	}
-	if cap(sc.merged) < sideCnt+inCnt {
-		sc.merged = make([]Msg, 0, sideCnt+inCnt)
-	}
-	sc.msgs = collectRun(sc.msgs[:0], side, sideLo, sideHi)
-	sc.msgs = collectRun(sc.msgs, page, lo, hi)
-	sc.merged = MergeMsgs(sc.merged[:0], sc.msgs[:sideCnt], sc.msgs[sideCnt:])
-	for _, m := range sc.merged {
-		sink(m)
-	}
-	runReset(side, sideHi)
-	initBuffer(c, page)
-}
-
 // MergeMsgs appends to dst the two sorted runs in key order, the
 // older run's message first on equal keys so arrival order survives
 // the merge — the one ordered merge behind the spill (the in-page
-// run into the sidecar), the drain (both runs to the sink) and the
-// tree tier's view of a sidecar chain (folded run by run). Slice
-// form on measurement: an accessor-closure form cost the spill-and-
-// drain cycle 7% (three indirect calls per message); this one is
-// direct indexing and one pass over the merged order.
+// run into the sidecar) and the tree tier's view of a sidecar chain
+// (folded run by run). Slice form on measurement: an accessor-closure
+// form cost the spill-and-drain cycle 7% (three indirect calls per
+// message); this one is direct indexing and one pass over the merged
+// order.
 func MergeMsgs(dst, older, newer []Msg) []Msg {
 	i, j := 0, 0
 	for i < len(older) && j < len(newer) {
