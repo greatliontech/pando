@@ -248,11 +248,13 @@ func (tx *Tx) reset(db *DB, r tree.PageReader, w tree.PageWriter, regRoot node.U
 	tx.db, tx.r, tx.w, tx.regRoot, tx.seq = db, r, w, regRoot, seq
 	// poisoned needs no clearing here: a closure that poisoned the
 	// transaction is a failed closure, and its rollback (restore)
-	// cleared the record; deferRegistry neither: only a group
-	// transaction defers, and those are built fresh (newGroupTx).
-	tx.scope = nil
+	// cleared the record. scope neither: the serial path sets it per
+	// scoped update and clears it after the closure, and a group
+	// transaction is built fresh (newGroupTx), never pooled or reset.
+	// deferRegistry and the create intents are a group transaction's
+	// alone, so they are never set on a transaction that is reset;
+	// the drop list is appended on both paths.
 	tx.dropped = tx.dropped[:0]
-	tx.created = tx.created[:0]
 	if tx.open == nil {
 		tx.open = map[string]*Tree{}
 	}

@@ -223,8 +223,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-batch-handle-lifetime"
-  content_hash: "30ab714c03b066db8813f6c5d95ed4787519f20434c28364428c7842f15607f4"
-  source_hash: "92a4028306da972bc4f32e3276ab4eede9cb9b2d2d356fa7afbdae11bb09924b"
+  content_hash: "77791889c4afdca8f841607e9bef7c0f46f898373afb78359f39816342ef09a4"
+  source_hash: "e212293c9534690920af36c2d4c8a5c5ac60e19ceb9b76e46fcb9a62761e4ffc"
   backend: "go"
   symbol: "github.com/greatliontech/pando.TestRetainedHandleRefusesUntilReissued"
   role: BINDING_ROLE_TESTS
@@ -233,10 +233,20 @@ bindings {
 
 bindings {
   requirement_id: "REQ-batch-handle-lifetime"
-  content_hash: "30ab714c03b066db8813f6c5d95ed4787519f20434c28364428c7842f15607f4"
-  source_hash: "92a4028306da972bc4f32e3276ab4eede9cb9b2d2d356fa7afbdae11bb09924b"
+  content_hash: "77791889c4afdca8f841607e9bef7c0f46f898373afb78359f39816342ef09a4"
+  source_hash: "e212293c9534690920af36c2d4c8a5c5ac60e19ceb9b76e46fcb9a62761e4ffc"
   backend: "go"
   symbol: "github.com/greatliontech/pando.TestUpdateHandlesAreReissued"
   role: BINDING_ROLE_TESTS
   shape_hash: "db6fc058f1f25d8604b8c5250413c652a592a16b60a7236c0efbf25f5546e1cc"
+}
+
+bindings {
+  requirement_id: "REQ-batch-handle-lifetime"
+  content_hash: "77791889c4afdca8f841607e9bef7c0f46f898373afb78359f39816342ef09a4"
+  source_hash: "e212293c9534690920af36c2d4c8a5c5ac60e19ceb9b76e46fcb9a62761e4ffc"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestRetainedGroupHandleRefusesForever"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "12d830412373103c75101437a2f14d75bb492fd4b4285081894df7d7159c853f"
 }

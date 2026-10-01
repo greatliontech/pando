@@ -35,7 +35,12 @@ The freeze's deterministic tests also owe the counters their
 mutation-campaign survivors showed unpinned: the applying count
 charged as each update leaves the queue and the batch bound at the
 queue's capacity (the committer's collection loop), and the updates
-count under a partitioned batch (every worker's closures).
+count under a partitioned batch (every worker's closures); and the
+batch abort on a failed fold of a partitioned batch — the fold's
+registry writes fail when the frontier's growth is refused, so the
+MaxSize edge this chunk pins is the reachable fold failure (the
+fold error dropped, or the fold continued after a failure, survived
+the campaign unobserved).
 
 Lands: 8 (docs/plans/consumer-asks.md — the freeze is pando's half:
 the write-pressure and reclaim-backlog requirements plus the

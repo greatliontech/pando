@@ -3669,3 +3669,219 @@ func TestScopedCreatesFoldFromEveryWorker(t *testing.T) {
 	}
 	t.Fatal("scoped creates never co-batched in 20 attempts")
 }
+
+// TestScopedReadsVerifyExtentRuns pins the worker shard's overflow-run
+// verification: a scoped closure reading a value it wrote in the same
+// closure reads it back whole (the run is the shard's own, not yet
+// digested), and a scoped closure reading a committed run whose
+// follower rotted on disk gets ErrCorrupt — the shard verifies a
+// committed run once, through the pager's shared dedup, and serves
+// nothing it has not verified.
+func TestScopedReadsVerifyExtentRuns(t *testing.T) {
+	db, path := openTemp(t, Options{})
+	big := bytes.Repeat([]byte{0xd7}, 2*4096+33)
+	fresh := bytes.Repeat([]byte{0xd8}, 2*4096+33)
+	if err := db.Update(func(tx *Tx) error {
+		for _, n := range []string{"t", "u"} {
+			if _, err := tx.CreateTree(n, TreeConfig{}); err != nil {
+				return err
+			}
+		}
+		tr, err := tx.Tree("t")
+		if err != nil {
+			return err
+		}
+		return tr.Put([]byte("big"), big)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var readErr error
+	var wrote []byte
+	partitioned := false
+	for attempt := 0; attempt < 20 && !partitioned; attempt++ {
+		readErr, wrote = nil, nil
+		partitioned = runCoScoped(t, db, []func() error{
+			func() error {
+				return db.UpdateScoped([]string{"t"}, func(tx *Tx) error {
+					tr, err := tx.Tree("t")
+					if err != nil {
+						return err
+					}
+					v, ok, err := tr.Get([]byte("big"))
+					if err != nil || !ok {
+						readErr = fmt.Errorf("committed extent through the shard: %v %v", ok, err)
+						return nil
+					}
+					wrote = append([]byte(nil), v...)
+					return nil
+				})
+			},
+			func() error {
+				return db.UpdateScoped([]string{"u"}, func(tx *Tx) error {
+					tr, err := tx.Tree("u")
+					if err != nil {
+						return err
+					}
+					if err := tr.Put([]byte("fresh"), fresh); err != nil {
+						return err
+					}
+					v, ok, err := tr.Get([]byte("fresh"))
+					if err != nil || !ok || !bytes.Equal(v, fresh) {
+						readErr = fmt.Errorf("own fresh extent through the shard: %v %v", ok, err)
+					}
+					return nil
+				})
+			},
+		})
+	}
+	if !partitioned {
+		t.Fatal("scoped updates never co-batched in 20 attempts")
+	}
+	if readErr != nil || !bytes.Equal(wrote, big) {
+		t.Fatalf("scoped reads: %v (committed value read back %d bytes)", readErr, len(wrote))
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	rotOverflowFollower(t, path, 0xd7)
+	db2, err := Open(path, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db2.Close()
+	if err := db2.Update(func(tx *Tx) error {
+		_, err := tx.CreateTree("w", TreeConfig{})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	partitioned = false
+	for attempt := 0; attempt < 20 && !partitioned; attempt++ {
+		readErr = nil
+		partitioned = runCoScoped(t, db2, []func() error{
+			func() error {
+				return db2.UpdateScoped([]string{"t"}, func(tx *Tx) error {
+					tr, err := tx.Tree("t")
+					if err != nil {
+						return err
+					}
+					_, _, readErr = tr.Get([]byte("big"))
+					return nil
+				})
+			},
+			func() error {
+				return db2.UpdateScoped([]string{"w"}, func(tx *Tx) error {
+					tr, err := tx.Tree("w")
+					if err != nil {
+						return err
+					}
+					return tr.Put([]byte("k"), []byte("v"))
+				})
+			},
+		})
+	}
+	if !partitioned {
+		t.Fatal("scoped updates never co-batched in 20 attempts")
+	}
+	if !errors.Is(readErr, tree.ErrCorrupt) {
+		t.Fatalf("rotten follower through the shard: %v, want ErrCorrupt", readErr)
+	}
+}
+
+// rotOverflowFollower corrupts one byte in the second follower of the
+// closed store's overflow run whose first follower begins with fill —
+// the run holding a value of that byte — through the file, so the
+// run's digest no longer matches on the next open.
+func rotOverflowFollower(t *testing.T, path string, fill byte) {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const ps = 4096
+	for off := 2 * ps; off+3*ps <= len(raw); off += ps {
+		if node.TypeOf(raw[off:off+ps]) == node.PageOverflowHead && raw[off+ps] == fill {
+			raw[off+2*ps+70] ^= 0xff
+			if err := os.WriteFile(path, raw, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			return
+		}
+	}
+	t.Fatalf("no overflow run holding %#x found", fill)
+}
+
+// TestRetainedGroupHandleRefusesForever pins the lifetime clause's
+// never-pooled case: a tree handle kept out of a scoped closure that
+// ran in a partitioned batch is released with the group's transaction
+// when the batch folds, and refuses by panic on every later use in
+// every build — the group transaction is built fresh and never
+// reissued, so nothing ever revives the stale reference.
+func TestRetainedGroupHandleRefusesForever(t *testing.T) {
+	db, _ := openTemp(t, Options{})
+	defer db.Close()
+	if err := db.Update(func(tx *Tx) error {
+		for _, n := range []string{"a", "b"} {
+			if _, err := tx.CreateTree(n, TreeConfig{}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var kept *Tree
+	for attempt := 0; attempt < 20; attempt++ {
+		kept = nil
+		ok := runCoScoped(t, db, []func() error{
+			func() error {
+				return db.UpdateScoped([]string{"a"}, func(tx *Tx) error {
+					tr, err := tx.Tree("a")
+					if err != nil {
+						return err
+					}
+					kept = tr
+					return tr.Put([]byte("k"), []byte("v"))
+				})
+			},
+			func() error {
+				return db.UpdateScoped([]string{"b"}, func(tx *Tx) error {
+					tr, err := tx.Tree("b")
+					if err != nil {
+						return err
+					}
+					return tr.Put([]byte("k"), []byte("v"))
+				})
+			},
+		})
+		if ok {
+			break
+		}
+		kept = nil
+	}
+	if kept == nil {
+		t.Fatal("scoped updates never co-batched in 20 attempts")
+	}
+	// A later batch, so the kept handle's refusal is observed after
+	// the engine moved on, not only at the fold.
+	if err := db.Update(func(*Tx) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	for _, op := range []struct {
+		name string
+		fn   func()
+	}{
+		{"Get", func() { _, _, _ = kept.Get([]byte("k")) }},
+		{"Put", func() { _ = kept.Put([]byte("k"), []byte("w")) }},
+		{"Cursor", func() { kept.Cursor().First() }},
+	} {
+		func() {
+			defer func() {
+				if recover() == nil {
+					t.Errorf("%s on a handle kept out of a group closure did not refuse", op.name)
+				}
+			}()
+			op.fn()
+		}()
+	}
+}

@@ -97,7 +97,7 @@ protodb's hard blocks are 8 and 9; 11 shapes a protodb decision.
       direct access to a reserved-form name, and Open fails on a
       non-paired reserved-form record. Public-surface break flagged
       (names containing `0x00` are refused; no consumer uses one).
-- [ ] 5. The consolidation ledger's remainder, each item its own
+- [x] 5. The consolidation ledger's remainder, each item its own
       change set through the loop (docs/issues/consolidation-candidates.md,
       Code collapses — the earlier collapses landed under this chunk's
       first numbering): the merged run's counting walk (measured
@@ -112,10 +112,9 @@ protodb's hard blocks are 8 and 9; 11 shapes a protodb decision.
       documented as deliberate duplication. Close-out: the
       consolidation scan, and the close-out mutation campaigns the
       unit re-denomination deferred (docs/issues/deferred-close-out-
-      campaigns.md) resumed here — the pager package, the
-      maintenance loop and runBatch's open survivors, with the xxh3
-      vouch — since the method runs a campaign at every close-out
-      and nothing but forward work was ever weighed against it.
+      campaigns.md) resumed here in increments, the remainder of the
+      two packages measured at the plan's close-out (13) so the
+      consumer-blocking chunks land first.
 - [x] 6. Race-build handle allocation: under the race build tag every reuse site
       allocates fresh — `allocHandle`, `allocTree`, runView's pool
       take, the serial write transaction every unscoped Update
@@ -220,8 +219,11 @@ protodb's hard blocks are 8 and 9; 11 shapes a protodb decision.
       anchors demonstrably suffice, gaps retracted or re-reasoned
       with a checkable trigger; `stipulator check` green with no
       false gap reason left.
-- [ ] 13. Plan close-out for the plan's own residue: consolidation
-      scan, every chunk's issue promoted then deleted (each earlier
-      chunk's close-out deletes its own), every chunk-numbered
-      `Lands:` retargeted to a checkable condition or `user
-      decision`, plan deleted.
+- [ ] 13. Plan close-out for the plan's own residue: the full
+      mutation campaign over the pager and root packages under the
+      xxh3 vouch, run after the plan's last test lands and triaged
+      whole (docs/issues/deferred-close-out-campaigns.md); the
+      consolidation scan; every chunk's issue promoted then deleted
+      (each earlier chunk's close-out deletes its own); every
+      chunk-numbered `Lands:` retargeted to a checkable condition or
+      `user decision`; plan deleted.

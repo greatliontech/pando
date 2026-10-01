@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/greatliontech/pando/internal/node"
 	"github.com/greatliontech/pando/internal/tree"
 )
 
@@ -43,7 +44,7 @@ func TestSwallowedErrorRollsBack(t *testing.T) {
 	}
 	stomped := false
 	for off := 2 * 4096; off < len(raw); off += 4096 {
-		if raw[off] == 0x06 {
+		if raw[off] == node.PageOverflowHead {
 			raw[off] = 0x7f
 			stomped = true
 		}
@@ -112,25 +113,7 @@ func TestRunDigestCatchesFollowerCorruption(t *testing.T) {
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	// Find the overflow head, corrupt one byte in its second follower.
-	stomped := false
-	for off := 2 * 4096; off+3*4096 <= len(raw); off += 4096 {
-		if raw[off] == 0x06 {
-			raw[off+2*4096+70] ^= 0xff
-			stomped = true
-			break
-		}
-	}
-	if !stomped {
-		t.Fatal("no overflow head found")
-	}
-	if err := os.WriteFile(path, raw, 0o644); err != nil {
-		t.Fatal(err)
-	}
+	rotOverflowFollower(t, path, 0xd7)
 	db2, err := Open(path, Options{})
 	if err != nil {
 		t.Fatal(err)

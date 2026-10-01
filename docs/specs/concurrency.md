@@ -71,7 +71,10 @@ so the refusal holds at every later use, where tests run.
 > Production pools transactions and tree handles: a closure costs no
 > handle allocation, and a retained handle's
 > refusal lasts only until the pooled object is reissued to a later
-> closure, which revives the stale reference with it. The race build
+> closure, which revives the stale reference with it; a worker
+> group's transaction is built fresh and never pooled, so a handle
+> kept out of a scoped closure that ran in a partitioned batch
+> refuses for good once its batch folds, in every build. The race build
 > trades the pooling for a deterministic refusal at no production
 > cost. Within one batch the closures share the batch's transaction
 > by construction, so a handle kept across sibling closures of the

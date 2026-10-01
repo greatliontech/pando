@@ -201,3 +201,30 @@ func TestCloseWaitsForViews(t *testing.T) {
 		t.Fatalf("View after close: %v", err)
 	}
 }
+
+// TestCloseWaitsForTheApplyingBatch pins Close's join on the
+// committer: while a batch is still applying, Close does not return —
+// it closes nothing under a batch that is about to publish — and it
+// returns once that batch is through.
+func TestCloseWaitsForTheApplyingBatch(t *testing.T) {
+	db, _ := openTemp(t, Options{})
+	release, stalled := stallCommitter(db)
+	closed := make(chan error, 1)
+	go func() { closed <- db.Close() }()
+	<-db.closing // Close has shut the gate and signalled the committer
+	select {
+	case err := <-closed:
+		t.Fatalf("Close returned (%v) while a batch was still applying", err)
+	case <-time.After(200 * time.Millisecond):
+	}
+	release()
+	<-stalled
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Close never returned after the batch finished")
+	}
+}

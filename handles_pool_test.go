@@ -2,7 +2,11 @@
 
 package pando
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/greatliontech/pando/internal/tree"
+)
 
 // TestRetainedHandleRefusesUntilReissued pins the production
 // lifecycle's documented window (REQ-batch-handle-lifetime): a tree
@@ -68,21 +72,57 @@ func TestUpdateHandlesAreReissued(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	var txs [2]*Tx
-	var handles [2]*Tree
+	var txs [3]*Tx
+	var handles [3]*Tree
+	var trees [3]*tree.Tree
 	for i := range txs {
 		if err := db.Update(func(tx *Tx) error {
 			tr, err := tx.Tree("t")
-			txs[i], handles[i] = tx, tr
-			return err
+			if err != nil {
+				return err
+			}
+			txs[i], handles[i], trees[i] = tx, tr, tr.t
+			return nil
 		}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if txs[0] != txs[1] {
-		t.Fatal("consecutive update closures were handed different transactions")
+	for i := 1; i < 3; i++ {
+		if txs[i] != txs[0] {
+			t.Fatalf("update closure %d was handed a different transaction", i)
+		}
+		if handles[i] != handles[0] {
+			t.Fatalf("update closure %d was handed a different handle for one tree", i)
+		}
+		if trees[i] != trees[0] {
+			t.Fatalf("update closure %d was handed a different tree object for one tree", i)
+		}
 	}
-	if handles[0] != handles[1] {
-		t.Fatal("consecutive update closures were handed different handles for one tree")
+}
+
+// TestHandlePoolReusesTheLastFreed pins the pool's floor: a handle
+// and its tree object freed by one discard are the ones the next
+// allocation hands out, with one object free — an allocator that
+// reuses only above some occupancy would strand the last one and
+// allocate afresh in its place, which no closure could see while the
+// pool holds more.
+func TestHandlePoolReusesTheLastFreed(t *testing.T) {
+	tx := &Tx{open: map[string]*Tree{}}
+	h := tx.allocHandle()
+	h.t = tx.allocTree()
+	tr := h.t
+	tx.open["x"] = h
+	tx.discard("x")
+	if len(tx.freeH) != 1 || len(tx.freeT) != 1 {
+		t.Fatalf("one discard pooled %d handles and %d trees, want 1 and 1", len(tx.freeH), len(tx.freeT))
+	}
+	if got := tx.allocHandle(); got != h {
+		t.Fatal("the next handle allocation did not reuse the one freed")
+	}
+	if got := tx.allocTree(); got != tr {
+		t.Fatal("the next tree allocation did not reuse the one freed")
+	}
+	if len(tx.freeH) != 0 || len(tx.freeT) != 0 {
+		t.Fatalf("reuse left %d handles and %d trees pooled, want none", len(tx.freeH), len(tx.freeT))
 	}
 }
