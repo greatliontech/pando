@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -2840,16 +2841,52 @@ var errInjected = errors.New("injected fault")
 type faultVFS struct {
 	pager.VFS
 	failSync atomic.Bool
+	// failWrites makes every write refuse as a full disk; failSyncSpace
+	// makes the barrier refuse so (a delayed-allocation filesystem's
+	// answer), after skipSyncs barriers pass.
+	failWrites    atomic.Bool
+	failSyncSpace atomic.Bool
+	// skipWrites writes pass before failWrites takes effect: aiming
+	// a refusal at a later write. failTruncate refuses the file's
+	// resizing as a full disk.
+	skipWrites    atomic.Int64
+	failTruncate  atomic.Bool
+	skipTruncates atomic.Int64 // resizings that pass before failTruncate takes effect
 	// skipSyncs barriers pass before failSync takes effect: the way to
 	// aim a failure at a commit's slot barrier from outside the pager.
 	skipSyncs atomic.Int64
 }
 
+func (f *faultVFS) Pwrite(b []byte, off int64) error {
+	if f.failWrites.Load() {
+		if f.skipWrites.Load() > 0 {
+			f.skipWrites.Add(-1)
+			return f.VFS.Pwrite(b, off)
+		}
+		return fmt.Errorf("injected: %w", syscall.ENOSPC)
+	}
+	return f.VFS.Pwrite(b, off)
+}
+
+func (f *faultVFS) Truncate(size int64) error {
+	if f.failTruncate.Load() {
+		if f.skipTruncates.Load() > 0 {
+			f.skipTruncates.Add(-1)
+			return f.VFS.Truncate(size)
+		}
+		return fmt.Errorf("injected: %w", syscall.ENOSPC)
+	}
+	return f.VFS.Truncate(size)
+}
+
 func (f *faultVFS) Sync() error {
-	if f.failSync.Load() {
+	if f.failSync.Load() || f.failSyncSpace.Load() {
 		if f.skipSyncs.Load() > 0 {
 			f.skipSyncs.Add(-1)
 			return f.VFS.Sync()
+		}
+		if f.failSyncSpace.Load() {
+			return fmt.Errorf("injected: %w", syscall.ENOSPC)
 		}
 		return errInjected
 	}

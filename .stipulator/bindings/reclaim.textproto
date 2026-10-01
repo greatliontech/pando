@@ -440,3 +440,63 @@ bindings {
   role: BINDING_ROLE_TESTS
   shape_hash: "0d4fac6a05a6d94a83da481ca85f0a23c8ea42142bf0724acfaef0ce25d4cd42"
 }
+
+bindings {
+  requirement_id: "REQ-reclaim-space-edges"
+  content_hash: "86c4b6c573f65dfbcb048a35589d532f7e6fecddfaea549b568f68aa3704ea18"
+  source_hash: "d9284090ff4eb2c3a7e5a63bf675ecde117b0873a5bfa4d04ee22f05035a0792"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestDiskRefusalFailsTheBatchAndLatchesNothing"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "9ece5bda12b27072694628aaf1c882b0ee693ba450284bf50c9ab5bed82fe65e"
+}
+
+bindings {
+  requirement_id: "REQ-reclaim-space-edges"
+  content_hash: "86c4b6c573f65dfbcb048a35589d532f7e6fecddfaea549b568f68aa3704ea18"
+  source_hash: "d9284090ff4eb2c3a7e5a63bf675ecde117b0873a5bfa4d04ee22f05035a0792"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestMappingBoundRefusesTheBatchAndTheOpen"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "d4a6414c69159df7cda0eb45e54d29ac144dfcafb4b1bd1e7d3f5126b8cf0c76"
+}
+
+bindings {
+  requirement_id: "REQ-reclaim-space-edges"
+  content_hash: "86c4b6c573f65dfbcb048a35589d532f7e6fecddfaea549b568f68aa3704ea18"
+  source_hash: "d9284090ff4eb2c3a7e5a63bf675ecde117b0873a5bfa4d04ee22f05035a0792"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestSlotBarrierRefusalLatchesWithItsCause"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "be9cf84039b154383d90cf08b77538e2d2ecf2bf6dd2089139249e5d2d4e9bea"
+}
+
+bindings {
+  requirement_id: "REQ-reclaim-space-edges"
+  content_hash: "86c4b6c573f65dfbcb048a35589d532f7e6fecddfaea549b568f68aa3704ea18"
+  source_hash: "d9284090ff4eb2c3a7e5a63bf675ecde117b0873a5bfa4d04ee22f05035a0792"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestCreationRefusalLeavesNoResidue"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "ea1531f0ac274eb8ed27652320f691ff25b4e532909a03befc318a0df5cad55b"
+}
+
+bindings {
+  requirement_id: "REQ-reclaim-space-edges"
+  content_hash: "86c4b6c573f65dfbcb048a35589d532f7e6fecddfaea549b568f68aa3704ea18"
+  source_hash: "d9284090ff4eb2c3a7e5a63bf675ecde117b0873a5bfa4d04ee22f05035a0792"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestRecoveryRefusalFailsTheOpen"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "e26266bd2210491120d729580a452d7b43ead3486de0d79abb79e975a6783c8f"
+}
+
+bindings {
+  requirement_id: "REQ-reclaim-space-edges"
+  content_hash: "86c4b6c573f65dfbcb048a35589d532f7e6fecddfaea549b568f68aa3704ea18"
+  source_hash: "d9284090ff4eb2c3a7e5a63bf675ecde117b0873a5bfa4d04ee22f05035a0792"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/pager.TestCreateRefusedByTheDiskIsTheSpaceEdge"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "e124117a36492e1f569c0cb730edf55c50add05f7f7e2d84fd8cb578a284af9e"
+}

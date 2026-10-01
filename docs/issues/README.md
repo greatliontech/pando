@@ -9,9 +9,10 @@ of its chunks; the active plan is docs/plans/consumer-asks.md.)
   protodb's consumption contract filed, each re-derived from the
   layering axiom before slotting; docs/plans/consumer-asks.md):
   - **[consumer-health-signal-contract](consumer-health-signal-contract.md)**
-    — WriteBacklog / ReclaimBacklogUnits frozen as contract with a
-    saturation edge; what a consumer keys on them stays the
-    consumer's. *Lands: 8.*
+    — the health signals frozen as contract; what remains is the
+    fold-failure arm of a partitioned batch, reachable once the
+    decoders' bounds checks land, and protodb's own restatement.
+    *Lands: 8.*
   - **[consumer-crash-fault-seam](consumer-crash-fault-seam.md)** —
     the host-level simulation is the seam, no engine hooks; the
     contract statement rides the disk-fault DST axes that pin what
@@ -59,6 +60,10 @@ of its chunks; the active plan is docs/plans/consumer-asks.md.)
     retired; the paper design is in docs/specs/history-store.md and
     the build against it is what awaits scheduling. *Lands: user
     decision.*
+- **[window-path-cow-filesystems](window-path-cow-filesystems.md)** —
+  on a copy-on-write filesystem a reused window's write fault, not
+  its fallocate, meets a full disk, and answers with SIGBUS instead
+  of ErrNoSpace. *Lands: 9.*
 - **[linkage-enumeration-home](linkage-enumeration-home.md)** — four
   requirements across two specs each re-enumerate the page-linkage
   kinds the structural walks cover; collapse to one defined term the

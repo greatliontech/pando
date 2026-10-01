@@ -4,10 +4,15 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"os"
 	"path/filepath"
 	"runtime/debug"
 	"slices"
+	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/greatliontech/pando/internal/file"
@@ -1170,5 +1175,167 @@ func TestOpenRefusesTwoRottedSlotsByTheFilesExtent(t *testing.T) {
 		if !errors.Is(err, node.ErrCorrupt) || !errors.Is(err, node.ErrStructure) {
 			t.Fatalf("open over a torn creation = %v, want the structure verdict", err)
 		}
+	})
+}
+
+// directWritesAndBarriers lists the positions in one source file
+// where a write or a barrier is issued other than through the
+// pager's own pwrite and sync: every selector named Pwrite or Sync
+// outside the five methods that issue or wrap the OS calls (the
+// pager's two entry points, the OS vfs's Pwrite and Sync, the
+// opener's hook defaults) —
+// a call, a method value, or a selector split across lines alike.
+// The lint's input-to-report function, so its reach is testable on a
+// snippet (a source-reading check cannot be probed by a compiled
+// mutant).
+func directWritesAndBarriers(src string) []int {
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, "x.go", src, 0)
+	if err != nil {
+		return []int{-1}
+	}
+	exempt := func(fd *ast.FuncDecl) bool {
+		if fd.Recv == nil || len(fd.Recv.List) != 1 {
+			return false
+		}
+		recv := ""
+		switch r := fd.Recv.List[0].Type.(type) {
+		case *ast.Ident:
+			recv = r.Name
+		case *ast.StarExpr:
+			if id, ok := r.X.(*ast.Ident); ok {
+				recv = "*" + id.Name
+			}
+		}
+		switch recv + "." + fd.Name.Name {
+		case "*Pager.pwrite", "*Pager.sync", "*osVFS.Pwrite", "*osVFS.Sync", "osHooks.withDefaults":
+			return true
+		}
+		return false
+	}
+	var lines []int
+	for _, d := range f.Decls {
+		if fd, ok := d.(*ast.FuncDecl); ok && exempt(fd) {
+			continue
+		}
+		ast.Inspect(d, func(n ast.Node) bool {
+			sel, ok := n.(*ast.SelectorExpr)
+			if !ok {
+				return true
+			}
+			if sel.Sel.Name == "Pwrite" || sel.Sel.Name == "Sync" {
+				lines = append(lines, fset.Position(sel.Sel.Pos()).Line)
+			}
+			return true
+		})
+	}
+	return lines
+}
+
+// TestEveryWriteAndBarrierUsesTheClassingSeam is a lint over the
+// package's sources: no production code calls the vfs's Pwrite or
+// Sync directly — every write and barrier goes through the pager's
+// pwrite and sync, the one place the disk's refusal is named
+// (REQ-reclaim-space-edges), so a site cannot miss the classing.
+func TestEveryWriteAndBarrierUsesTheClassingSeam(t *testing.T) {
+	names, err := filepath.Glob("*.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range names {
+		if strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		src, err := os.ReadFile(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, line := range directWritesAndBarriers(string(src)) {
+			t.Errorf("%s:%d: a write or barrier bypasses the classing seam", name, line)
+		}
+	}
+}
+
+// TestClassingSeamLintReach pins the lint's reach on its own input:
+// a direct write, a direct barrier, an aliased receiver, a method
+// value, a selector split across lines, a package-level
+// declaration's, and another method on the OS vfs or the opener's
+// hooks are each reported; the two entry points, the OS vfs's own
+// Pwrite and Sync and the hooks' defaults, and a call through the
+// entry points are not.
+func TestClassingSeamLintReach(t *testing.T) {
+	src := `package pager
+func (p *Pager) pwrite(b []byte, off int64) error { return classSpace(p.f.Pwrite(b, off)) }
+func (p *Pager) sync() error { return classSpace(p.f.Sync()) }
+func (v *osVFS) Sync() error { return v.f.Sync() }
+func (h osHooks) withDefaults() error { return d.Sync() }
+func (p *Pager) a() error { return p.f.Pwrite(nil, 0) }
+func (p *Pager) b() error { return p.pwrite(nil, 0) }
+func (p *Pager) c() error { return p.f.Sync() }
+func (p *Pager) d() error { f := p.f; return f.Pwrite(nil, 0) }
+func (p *Pager) e() { w := p.f.Pwrite; _ = w }
+func (p *Pager) g() error {
+	return p.f.
+		Sync()
+}
+var hook = func(v VFS) error { return v.Sync() }
+func (h osHooks) x(p *Pager) error { return p.f.Pwrite(nil, 0) }
+func (v *osVFS) y() error { return v.f.Sync() }
+`
+	got := directWritesAndBarriers(src)
+	want := []int{6, 8, 9, 10, 13, 15, 16, 17}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("the lint reported lines %v, want %v", got, want)
+	}
+}
+
+// TestOpenKeepsTheVfsCapabilities pins that the pager sees the vfs
+// as it is: a store opened over the OS vfs keeps the window and hint
+// capabilities that vfs offers — a wrapper that masked an optional
+// interface would silently switch the window path and every hint
+// off.
+func TestOpenKeepsTheVfsCapabilities(t *testing.T) {
+	p, err := Open(filepath.Join(t.TempDir(), "db"), Options{poisonRecycled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	if _, ok := p.f.(windowedVFS); !ok {
+		t.Fatal("the OS vfs's window capability is not seen through the pager")
+	}
+	if _, ok := p.f.(hintVFS); !ok {
+		t.Fatal("the OS vfs's hint capability is not seen through the pager")
+	}
+}
+
+// TestCreateRefusedByTheDiskIsTheSpaceEdge pins the creation edge
+// before any pager exists: the disk refusing to create the store's
+// name, or to make the name durable at the directory barrier,
+// answers as ErrNoSpace, never a corruption verdict; a refused
+// create leaves nothing, a refused barrier an empty file the next
+// open creates over.
+func TestCreateRefusedByTheDiskIsTheSpaceEdge(t *testing.T) {
+	refused := func(what string) error { return fmt.Errorf("%s: %w", what, syscall.ENOSPC) }
+	t.Run("create", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "db")
+		_, err := openOSVFS(path, osHooks{create: func(string) (*os.File, error) { return nil, refused("open") }})
+		if !errors.Is(err, ErrNoSpace) || errors.Is(err, node.ErrCorrupt) {
+			t.Fatalf("a create the disk refused = %v, want ErrNoSpace and no verdict", err)
+		}
+		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("a refused create left %v", err)
+		}
+	})
+	t.Run("directory-barrier", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "db")
+		_, err := openOSVFS(path, osHooks{dirSync: func(string) error { return refused("fsync") }})
+		if !errors.Is(err, ErrNoSpace) || errors.Is(err, node.ErrCorrupt) {
+			t.Fatalf("a directory barrier the disk refused = %v, want ErrNoSpace and no verdict", err)
+		}
+		p, err := Open(path, Options{poisonRecycled: true})
+		if err != nil {
+			t.Fatalf("the open after the refused barrier = %v: the empty file left is a fresh store's", err)
+		}
+		p.Close()
 	})
 }

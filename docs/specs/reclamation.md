@@ -349,13 +349,20 @@ consumer's levers are its pin cadence, its churn pacing and the
 loop's sizing.
 
 **REQ-reclaim-space-edges** (behavior): The backlog's hard edges —
-the allocation frontier's growth refused by the disk (a window's
-fallocate, a slab write, or the data barrier) or by the mapping
-bound (MaxSize) — MUST each be refused as that edge's own public
-error — a refusal of the update that met it, or of the batch when
-the edge is met at the batch's commit or fold — never a corruption
-verdict and latching nothing; the barrier's failure alone latches,
-as the fault latch already states.
+the allocation frontier's growth refused by the disk or by the
+mapping bound (MaxSize) — MUST each be refused as that edge's own
+public error, never a corruption verdict: the disk's refusal
+(`ErrNoSpace`) surfaces where the filesystem allocates — at the
+batch's commit, every update of the batch failing with it, whether
+the slab write or the data barrier answers (a window whose
+allocation is refused has fallen back to slab buffers); at creation
+or recovery the open failing with it, a refused creation leaving no
+file a later open judges corrupt — and the mapping bound's
+(`ErrMaxSize`) at the batch's commit likewise, and at an open whose
+recovered frontier exceeds its bound as a configuration refusal;
+neither latches, except a refusal met by the slot write or its
+barrier, which is the fault latch's — `ErrFaulted` wrapping the
+edge's error — as the failed-barrier clause states.
 
 **REQ-reclaim-reuse-count** (behavior): `ReusedUnits` MUST count the
 units served to allocations from the retired-page log this open —

@@ -47,6 +47,7 @@ import (
 	"sort"
 	"sync"
 	"sync/atomic"
+	"syscall"
 
 	"github.com/zeebo/xxh3"
 
@@ -472,7 +473,7 @@ func Open(path string, opt Options) (*Pager, error) {
 	// database by this point; the refusal leaves it intact for a
 	// reopen with a sane MaxSize.
 	if need := int64(p.highWater) * int64(p.unitSize); need > p.maxSize {
-		return nil, fmt.Errorf("pager: recovered frontier %d pages needs %d bytes, exceeds MaxSize %d", p.highWater, need, p.maxSize)
+		return nil, fmt.Errorf("%w: the recovered frontier of %d pages needs %d bytes, MaxSize %d", ErrMaxSize, p.highWater, need, p.maxSize)
 	}
 	if p.m, err = v.Map(p.maxSize); err != nil {
 		return nil, err
@@ -508,16 +509,27 @@ func (p *Pager) initFresh() error {
 	}
 	buf := make([]byte, file.SlotSize)
 	file.EncodeMeta(buf, m)
-	// Both slots start identical: recovery finds seq 0 in either.
+	// Both slots start identical: recovery finds seq 0 in either. A
+	// refused creation — the disk refusing a slot or its barrier, the
+	// sparse grow having cost nothing — leaves no file the next open
+	// would judge corrupt: the engine is alive to take the grow back,
+	// which a crash-torn creation cannot (that one reads as malformed,
+	// per the open's extent rule).
+	undo := func(err error) error {
+		if uerr := p.f.Truncate(0); uerr != nil {
+			return errors.Join(err, fmt.Errorf("pager: undoing the refused creation: %w", uerr))
+		}
+		return err
+	}
 	p.writtenBytes.Add(uint64(2 * len(buf)))
-	if err := p.f.Pwrite(buf, 0); err != nil {
-		return err
+	if err := p.pwrite(buf, 0); err != nil {
+		return undo(err)
 	}
-	if err := p.f.Pwrite(buf, file.SlotBOffset); err != nil {
-		return err
+	if err := p.pwrite(buf, file.SlotBOffset); err != nil {
+		return undo(err)
 	}
-	if err := p.f.Sync(); err != nil {
-		return err
+	if err := p.sync(); err != nil {
+		return undo(err)
 	}
 	p.meta = m
 	// Both slots hold seq 0; recovery selects slot 0 on the tie, so the
@@ -609,10 +621,10 @@ func (p *Pager) recover() error {
 	if slot == 1 {
 		adopted, off = b, file.SlotBOffset
 	}
-	if err := p.f.Pwrite(adopted, off); err != nil {
+	if err := p.pwrite(adopted, off); err != nil {
 		return fmt.Errorf("pager: adopted slot write-back: %w", err)
 	}
-	if err := p.f.Sync(); err != nil {
+	if err := p.sync(); err != nil {
 		return fmt.Errorf("pager: adopted slot barrier: %w", err)
 	}
 	return nil
@@ -1244,14 +1256,16 @@ func (p *Pager) Commit(root node.UnitID) error {
 	}
 	need := int64(p.highWater) * int64(p.unitSize)
 	if need > p.maxSize {
-		return fmt.Errorf("pager: allocation frontier %d exceeds MaxSize %d", need, p.maxSize)
+		return fmt.Errorf("%w: the batch's frontier %d, MaxSize %d", ErrMaxSize, need, p.maxSize)
 	}
 	if need > p.fileSize {
 		// The grow is sparse: it allocates no blocks, so a full disk
 		// does not refuse here. Space failures surface where the
-		// filesystem allocates — a window's fallocate, a slab pwrite,
-		// or on delayed-allocation filesystems the data barrier — and
-		// the batch aborts whole (REQ-batch-failure-isolation).
+		// filesystem allocates — a slab write below, or on
+		// delayed-allocation filesystems the data barrier (a window
+		// whose fallocate is refused has already fallen back to slab
+		// buffers) — and the batch aborts whole as ErrNoSpace
+		// (REQ-reclaim-space-edges, REQ-batch-failure-isolation).
 		if err := p.f.Truncate(need); err != nil {
 			return err
 		}
@@ -1295,7 +1309,7 @@ func (p *Pager) Commit(root node.UnitID) error {
 				copy(block[int(id%node.UnitID(bu))*p.unitSize:], p.dirty[id])
 				i++
 			}
-			if err := p.f.Pwrite(block, int64(blk)*blockSize); err != nil {
+			if err := p.pwrite(block, int64(blk)*blockSize); err != nil {
 				return err
 			}
 			p.writtenBytes.Add(blockSize)
@@ -1312,7 +1326,7 @@ func (p *Pager) Commit(root node.UnitID) error {
 				continue
 			}
 			b := p.dirty[id]
-			if err := p.f.Pwrite(b, int64(id)*int64(p.unitSize)); err != nil {
+			if err := p.pwrite(b, int64(id)*int64(p.unitSize)); err != nil {
 				return err
 			}
 			p.writtenBytes.Add(uint64(len(b)))
@@ -1345,7 +1359,7 @@ func (p *Pager) Commit(root node.UnitID) error {
 		p.finishPublish()
 		return nil
 	}
-	if err := p.f.Sync(); err != nil {
+	if err := p.sync(); err != nil {
 		return err // a clean discard: no slot names this batch
 	}
 	// The meta slot is composed only after the data barrier: it never
@@ -1948,11 +1962,11 @@ func (p *Pager) writeSlot(m file.Meta) error {
 	buf := make([]byte, file.SlotSize)
 	file.EncodeMeta(buf, m)
 	slotOff := int64(1-p.lastSlot) * file.SlotBOffset
-	if err := p.f.Pwrite(buf, slotOff); err != nil {
+	if err := p.pwrite(buf, slotOff); err != nil {
 		return err
 	}
 	p.writtenBytes.Add(uint64(len(buf)))
-	if err := p.f.Sync(); err != nil {
+	if err := p.sync(); err != nil {
 		return err
 	}
 	p.lastSlot = 1 - p.lastSlot
@@ -1977,7 +1991,7 @@ func (p *Pager) Checkpoint() error {
 		p.applyShrink()
 		return nil
 	}
-	if err := p.f.Sync(); err != nil {
+	if err := p.sync(); err != nil {
 		return p.setFault(err)
 	}
 	if err := p.writeSlot(p.meta); err != nil {
@@ -1995,6 +2009,42 @@ func (p *Pager) Checkpoint() error {
 // served until a reopen recovers that anchor.
 var ErrFaulted = errors.New("pager: barrier failed; reopen to recover the newest durable anchor")
 
+// The space edges (REQ-reclaim-space-edges): ErrNoSpace wraps the
+// disk's refusal to allocate — surfaced where the filesystem
+// allocates, a slab write or the data barrier at the batch's commit
+// (the window path falls back to slab buffers when its allocation is
+// refused), the slots and their barrier at creation and recovery;
+// ErrMaxSize is the mapping bound's refusal, the batch's at commit
+// and the open's as a configuration refusal. Neither is a corruption
+// verdict, and neither latches, except a refusal met by the slot
+// write or its barrier, which the fault latch wraps.
+var (
+	ErrNoSpace = errors.New("pager: no space")
+	ErrMaxSize = errors.New("pager: allocation frontier beyond MaxSize")
+)
+
+// classSpace names the disk's refusal to allocate under ErrNoSpace;
+// any other write failure passes as it is, and one already named
+// passes unchanged.
+func classSpace(err error) error {
+	if err == nil || errors.Is(err, ErrNoSpace) {
+		return err
+	}
+	if errors.Is(err, syscall.ENOSPC) {
+		return fmt.Errorf("%w: %w", ErrNoSpace, err)
+	}
+	return err
+}
+
+// pwrite and sync are the pager's only write and barrier: every
+// site goes through them (a lint keeps it so), and they name the
+// disk's refusal under ErrNoSpace at this one place
+// (REQ-reclaim-space-edges). The vfs itself stays unwrapped, so the
+// optional capabilities a vfs offers — windows, hints — are seen as
+// they are.
+func (p *Pager) pwrite(b []byte, off int64) error { return classSpace(p.f.Pwrite(b, off)) }
+func (p *Pager) sync() error                      { return classSpace(p.f.Sync()) }
+
 // ErrLocked refuses an open while another open of the same store file
 // is live, in this process or any other (REQ-core-single-open).
 var ErrLocked = errors.New("pager: store file is open elsewhere")
@@ -2006,7 +2056,7 @@ type faultRecord struct{ err error }
 // setFault latches the failed barrier's error under ErrFaulted (the
 // first failure wins) and returns the latched error.
 func (p *Pager) setFault(err error) error {
-	rec := &faultRecord{err: fmt.Errorf("%w: %v", ErrFaulted, err)}
+	rec := &faultRecord{err: fmt.Errorf("%w: %w", ErrFaulted, err)}
 	if !p.fault.CompareAndSwap(nil, rec) {
 		rec = p.fault.Load()
 	}
@@ -2085,7 +2135,10 @@ func (p *Pager) Abort() {
 	// Only the failed batch's own staged release rolls back; an owed
 	// (published) release survives — a checkpoint-only batch aborts
 	// by design on its way to the pager checkpoint that applies it.
-	// The ARM survives too: arming is caller intent, not batch state.
+	// The ARM does not: the commit consumed it before it failed, so a
+	// refused commit costs the release one step — the loop re-arms
+	// every step (REQ-maint-release's probe), an explicit caller
+	// re-arms with its next step.
 	p.stagedShrink, p.stagedReleased = 0, 0
 	p.resetCursor()
 	p.recycle()

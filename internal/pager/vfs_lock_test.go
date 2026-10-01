@@ -15,13 +15,13 @@ func TestOpenRefusesWhenTheLockCannotBeTaken(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "db.pando")
 	var fd int
 	var st syscall.Stat_t // the refused open's file, identified by device and inode
-	v, err := openOSVFS(path, func(f int, how int) error {
+	v, err := openOSVFS(path, osHooks{flock: func(f int, how int) error {
 		fd = f
 		if err := syscall.Fstat(f, &st); err != nil {
 			t.Fatal(err)
 		}
 		return syscall.ENOLCK
-	})
+	}})
 	if err == nil {
 		v.Close()
 		t.Fatal("an open that could not take the lock succeeded")

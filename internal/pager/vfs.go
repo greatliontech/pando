@@ -90,18 +90,55 @@ type osVFS struct {
 // kind other tools observe with flock(1). The kernel releases it when
 // the descriptor and the mapping are gone — Close, or process death.
 func OpenOSVFS(path string) (*osVFS, error) {
-	return openOSVFS(path, syscall.Flock)
+	return openOSVFS(path, osHooks{})
 }
 
-// openOSVFS is OpenOSVFS over the lock call it takes — a parameter so
-// the package's tests can make the lock fail for a reason other than
-// contention without a seam the whole package shares.
-func openOSVFS(path string, flock func(fd, how int) error) (*osVFS, error) {
-	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o644)
-	if err != nil {
-		return nil, err
+// osHooks are the OS calls the opener makes, each replaceable by the
+// package's tests — the lock refusing for a reason other than
+// contention, the create or the directory barrier answering as a
+// full disk — without a seam the whole package shares; a nil hook
+// is the OS call.
+type osHooks struct {
+	flock   func(fd, how int) error
+	create  func(path string) (*os.File, error)
+	dirSync func(dir string) error
+}
+
+func (h osHooks) withDefaults() osHooks {
+	if h.flock == nil {
+		h.flock = syscall.Flock
 	}
-	if err := flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+	if h.create == nil {
+		h.create = func(path string) (*os.File, error) {
+			return os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o644)
+		}
+	}
+	if h.dirSync == nil {
+		h.dirSync = func(dir string) error {
+			d, err := os.Open(dir)
+			if err != nil {
+				return err
+			}
+			err = d.Sync()
+			d.Close()
+			return err
+		}
+	}
+	return h
+}
+
+// openOSVFS is OpenOSVFS over the OS hooks it takes. The disk's
+// refusal at the create — the name — or at the directory barrier
+// that makes the name durable is the creation's edge
+// (REQ-reclaim-space-edges), named here before any pager exists to
+// name it.
+func openOSVFS(path string, hooks osHooks) (*osVFS, error) {
+	h := hooks.withDefaults()
+	f, err := h.create(path)
+	if err != nil {
+		return nil, classSpace(err)
+	}
+	if err := h.flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		f.Close()
 		if errors.Is(err, syscall.EWOULDBLOCK) {
 			return nil, ErrLocked
@@ -113,16 +150,9 @@ func openOSVFS(path string, flock func(fd, how int) error) (*osVFS, error) {
 	// directory — without fsyncing it, a crash after any number of
 	// synced commits can lose the whole database (found by the
 	// simulation tier's first crash schedule). One syscall per open.
-	d, err := os.Open(filepath.Dir(path))
-	if err != nil {
+	if err := h.dirSync(filepath.Dir(path)); err != nil {
 		f.Close()
-		return nil, err
-	}
-	syncErr := d.Sync()
-	d.Close()
-	if syncErr != nil {
-		f.Close()
-		return nil, fmt.Errorf("pager: directory barrier: %w", syncErr)
+		return nil, classSpace(fmt.Errorf("pager: directory barrier: %w", err))
 	}
 	return &osVFS{f: f}, nil
 }

@@ -58,6 +58,23 @@ var (
 // rather than ErrLocked.
 var ErrLocked = pager.ErrLocked
 
+// The space edges (REQ-reclaim-space-edges). ErrNoSpace: the disk
+// refused to allocate — at a batch's commit, every update of the
+// batch fails with it, whether the slab write or the data barrier
+// answered (a window whose allocation is refused has fallen back to
+// slab buffers); at creation or recovery the open fails with it, a
+// refused creation leaving no file a later open judges. ErrMaxSize:
+// the mapping bound refused the batch's allocation frontier, every
+// update of the batch failing with it; an open whose recovered
+// frontier exceeds its MaxSize refuses with it as a configuration
+// refusal. Neither is a corruption verdict, and neither latches —
+// except a refusal met by the slot write or its barrier, which is
+// the fault latch's: ErrFaulted wrapping the edge's error.
+var (
+	ErrNoSpace = pager.ErrNoSpace
+	ErrMaxSize = pager.ErrMaxSize
+)
+
 // Options configures Open. The zero value is ready to use.
 type Options struct {
 	// UnitSize is the allocation unit in bytes — a power of two in

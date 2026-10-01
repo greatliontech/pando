@@ -126,12 +126,15 @@ two kinds it is: `ErrDigest`, a stored digest did not match the
 bytes (the medium changed them), or `ErrStructure`, the bytes are
 not a well-formed page, record or file — the format violated, or an
 invariant the engine's own structure should have upheld failed —
-where a file in which no slot carries the store's magic is
-malformed, and one whose slots carry it but none verifies is
+where a non-empty file in which no slot carries the store's magic
+is malformed, and one whose slots carry it but none verifies is
 malformed when the file is no larger than its meta region (a
 creation torn before it was durable, or a store holding nothing:
 nothing durable is lost) and the medium's when it is larger (a
 durable slot was changed); a consumer's errors.Is reaches all three.
+An empty file, like an absent path, is a store not yet created,
+which the open creates: it is the residue of a creation refused or
+torn before its first write, and nothing in it was ever durable.
 A configuration the file cannot serve (a unit size other than the
 file's, a mapping bound below its frontier, a format version other
 than the engine's) is a refusal of the configuration, never a

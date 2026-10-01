@@ -287,3 +287,49 @@ func TestCorruptionVerdictsReachThePublicSentinel(t *testing.T) {
 		both(t, "the scrub's fault on it", rep.Faults[0].Err, ErrStructure)
 	})
 }
+
+// TestOpenCreatesOverAnEmptyFile pins the empty-file rule of
+// REQ-core-corruption-verdict at the public surface: a 0-byte file —
+// the residue of a creation refused or torn before its first write —
+// is a store not yet created, which the open creates and the next
+// open recovers; the malformed verdict begins at the first byte.
+func TestOpenCreatesOverAnEmptyFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "empty")
+	if err := os.WriteFile(path, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	db, err := Open(path, Options{})
+	if err != nil {
+		t.Fatalf("the open judged an empty file: %v", err)
+	}
+	if err := db.Update(func(tx *Tx) error {
+		tr, err := tx.CreateTree("t", TreeConfig{})
+		if err != nil {
+			return err
+		}
+		return tr.Put([]byte("k"), []byte("v"))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err = Open(path, Options{})
+	if err != nil {
+		t.Fatalf("the reopen of the store created over the empty file: %v", err)
+	}
+	defer db.Close()
+	if err := db.View(func(tx *Tx) error {
+		tr, err := tx.Tree("t")
+		if err != nil {
+			return err
+		}
+		v, ok, err := tr.Get([]byte("k"))
+		if err != nil || !ok || string(v) != "v" {
+			return fmt.Errorf("get after reopen = %q, %v, %v", v, ok, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
