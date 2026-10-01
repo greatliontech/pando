@@ -16,6 +16,11 @@ of its chunks; the active plan is docs/plans/consumer-asks.md.)
     the host-level simulation is the seam, no engine hooks; the
     contract statement rides the disk-fault DST axes that pin what
     it states. *Lands: 9.*
+  - **[consumer-create-exclusive](consumer-create-exclusive.md)** —
+    a Create verb: the fresh store created exclusively, locked,
+    initialized by a first committed Update and installed by the
+    engine, so a consumer's identity stamp needs no temp name, no
+    residue class and no hard-link requirement. *Lands: 10.*
   - **[consumer-corruption-sentinel](consumer-corruption-sentinel.md)**
     — a digest or structure fault reaches a consumer as opaque text;
     no public sentinel, no spec clause for the failure mode.
@@ -28,7 +33,7 @@ of its chunks; the active plan is docs/plans/consumer-asks.md.)
   - **[witness-pass](witness-pass.md)** — 61 gapped requirements,
     45 with a placeholder reason, unbound or example-grade: bind the
     built suite, settle property-versus-example per requirement,
-    retract the gaps. *Lands: 11.*
+    retract the gaps. *Lands: 12.*
   - **[durable-named-snapshots](durable-named-snapshots.md)** —
     persistent pins inside the store file, the copy-on-write-native
     backup form beyond the clone verb (plan chunk 6); a durable term

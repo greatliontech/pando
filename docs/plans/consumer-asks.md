@@ -14,9 +14,10 @@ race-build harness (6) are foundations the later chunks' code and
 tests rest on; the scrub's registry-leaf defect (7) precedes the
 contract freeze (8) that types every failure mode a consumer sees;
 the simulation contract (9) rests on chunk 2's landed fault axes and
-records its clone clause for 10; the witness pass (11) walks the
-specs once they stop moving; close-out (12) ends the plan. protodb's
-hard blocks are 8 and 9; 10 shapes a protodb decision.
+records its clone clause for 11; the exclusive create verb (10) is
+the fresh-store mechanism clone (11) rests on; the witness pass (12)
+walks the specs once they stop moving; close-out (13) ends the plan.
+protodb's hard blocks are 8 and 9; 11 shapes a protodb decision.
 
 - [x] 1. `stipulator check` green: the fleet-sweep reds diagnosed per
       requirement (stale pins re-consented with every bound body
@@ -175,11 +176,26 @@ hard blocks are 8 and 9; 10 shapes a protodb decision.
       over the durable image (REQ-core-recovery, the anchored bound),
       under injected faults (chunk 2's fault-response contract), and
       over an offline copy of a closed store; the clause over a clone
-      recorded as a spec-tier invariant landing with chunk 10; the
+      recorded as a spec-tier invariant landing with chunk 11; the
       build-tag pattern documented for consumers
       (docs/issues/consumer-crash-fault-seam.md promoted then
       deleted at the chunk's close-out).
-- [ ] 10. Clone — the physical backup verb: a consistent copy of a
+- [ ] 10. The exclusive create verb
+      (docs/issues/consumer-create-exclusive.md): a root requirement
+      that Create makes a fresh store at a path that does not exist —
+      the file created exclusively, the store lock taken, an
+      initializing closure run as the store's first committed Update
+      under the full commit protocol, the directory synced — and
+      returns the open handle; a path that exists is refused with a
+      typed error (the caller opens it); a crash anywhere before the
+      first commit is durable leaves nothing a later Open accepts as
+      a store, pinned on chunk 2's crash schedules; REQ-core-single-
+      open's exclusion covers the create. The verb's shape decided by
+      enumeration at the chunk (Create beside Open; an Open option;
+      the initializer's contract when it fails — the file removed or
+      left unopenable). The consumer's temp-name dance has nothing
+      left to re-derive.
+- [ ] 11. Clone — the physical backup verb: a consistent copy of a
       LIVE store is producible only by the engine (copy-on-write
       reuse overwrites units in place while the meta slots advance;
       an external copy is sound only of a closed store). Root
@@ -195,9 +211,9 @@ hard blocks are 8 and 9; 10 shapes a protodb decision.
       Crash schedule on chunk 2's axes (source untouched; destination
       unopenable or complete); scrub verifies a clone. Perf slot:
       clone cost versus live pages, and source-side space growth
-      under the clone's lagging pin. Lands chunk 9's recorded clone
-      clause.
-- [ ] 11. The witness pass (docs/issues/witness-pass.md): every gapped
+      under the clone's lagging pin; the destination made by chunk
+      10's exclusive create. Lands chunk 9's recorded clone clause.
+- [ ] 12. The witness pass (docs/issues/witness-pass.md): every gapped
       requirement walked once — the existing suite bound where it
       witnesses the clause (bodies read), property drivers or analyzer
       proofs landed for property-class kinds where the for-all claim
@@ -205,7 +221,7 @@ hard blocks are 8 and 9; 10 shapes a protodb decision.
       anchors demonstrably suffice, gaps retracted or re-reasoned
       with a checkable trigger; `stipulator check` green with no
       false gap reason left.
-- [ ] 12. Plan close-out for the plan's own residue: consolidation
+- [ ] 13. Plan close-out for the plan's own residue: consolidation
       scan, every chunk's issue promoted then deleted (each earlier
       chunk's close-out deletes its own), every chunk-numbered
       `Lands:` retargeted to a checkable condition or `user
