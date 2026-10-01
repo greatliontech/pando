@@ -41,6 +41,36 @@ func (t *Tree) Reach(page func(head node.UnitID, units int), run func(head node.
 	})
 }
 
+// ReachRecords is the verifying Reach: page judges every node frame
+// before anything of it is parsed — a non-nil error rejects the
+// frame, nothing of it is read and nothing under it is reached, the
+// walk continues with the next sibling, and the root rejected ends
+// the walk with ErrRootRejected wrapping that error; an accepted
+// leaf's page bytes reach leaf before the leaf's extent runs,
+// borrowed for the call; a non-root page whose read fails is handed
+// to unreadable, which continues the walk past it (true) or fails it
+// (false). Sidecar frames are judged by page as well, before their
+// link is read: a rejected or unreadable one ends its chain and the
+// walk goes on to the children. The scrub walks every tree this way
+// and the sweep marks this way, so neither parses a frame its
+// verdict rejected.
+func (t *Tree) ReachRecords(page func(head node.UnitID, units int) error, run func(head node.UnitID, units int), leaf func(id node.UnitID, b []byte), unreadable func(id node.UnitID, err error) bool) error {
+	if t.root == 0 {
+		return nil
+	}
+	return t.visit(t.root, 0, &visitFuncs{
+		verdict: func(id node.UnitID, _ []byte) error { return page(id, t.runUnits) },
+		keyExt: func(ke node.KeyExtentRef) {
+			run(ke.Page, node.ExtentRunUnits(t.unitSize, uint64(ke.Len)-uint64(t.inlineT)))
+		},
+		valExt: func(ve node.ExtentRef) {
+			run(ve.Page, node.ExtentRunUnits(t.unitSize, ve.Len))
+		},
+		leafPage:   leaf,
+		unreadable: unreadable,
+	})
+}
+
 // errMaintSpace is the internal stop signal for exhausted below-bound
 // space; the walk unwinds cleanly and reports done=false.
 var errMaintSpace = fmt.Errorf("maintenance placement space exhausted")

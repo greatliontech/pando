@@ -1,6 +1,7 @@
 package pando
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 	"sync"
@@ -130,16 +131,50 @@ func (db *DB) markAcquirable() (*markSet, error) {
 // reach-marking granularity) — head-only marking would read a live
 // frame's tail units as unreachable and the sweep would free them.
 func (db *DB) markState(m file.Meta, mark *markSet) error {
+	// The marks derive from page content — a branch's children, a
+	// registry leaf's records — so every frame the walk reads is
+	// re-verified with the verification cache bypassed: a frame
+	// rotted after the open verified it would mispoint the marks and
+	// the sweep would re-enter live pages under committed data. A
+	// mismatch ends the marking with the fault and the sweep frees
+	// nothing; extent runs carry no structure and keep their marks
+	// unverified. Every state's pages lie in the file the committed
+	// snapshot's view maps, so one view verifies them all.
+	snap := db.committed.Load()
+	var fault error
+	frame := func(id node.UnitID, units int) error {
+		mark.run(id, units) // marked either way: a rejected frame is kept, never freed
+		if err := snap.ScrubFrame(id, units); err != nil {
+			if fault == nil {
+				fault = err
+			}
+			return err
+		}
+		return nil
+	}
 	var reg tree.Tree
 	db.resetRegistry(&reg, node.UnitID(m.Root), db.p, nil)
-	if err := reg.Reach(mark.run, mark.run); err != nil {
+	err := reg.ReachRecords(frame, mark.run, nil, nil)
+	if fault != nil {
+		return fault
+	}
+	if err != nil {
 		return err
 	}
 	// nil onUnserved: reachability marking must never skip a tree —
-	// a skipped tree's pages would read as unreachable and free.
-	return db.eachTree(&reg, db.p, nil, func(name string, t *tree.Tree) error {
-		return t.Reach(mark.run, mark.run)
+	// a skipped tree's pages would read as unreachable and free. The
+	// first fault ends the walk: the sweep is refused whatever else
+	// the marking would find.
+	err = db.eachTree(&reg, db.p, nil, func(name string, t *tree.Tree) error {
+		if err := t.ReachRecords(frame, mark.run, nil, nil); err != nil && !errors.Is(err, tree.ErrRootRejected) {
+			return err
+		}
+		return fault
 	})
+	if fault != nil {
+		return fault
+	}
+	return err
 }
 
 // eachTree walks every registry entry of reg in one pass — decoding
@@ -156,14 +191,11 @@ func (db *DB) markState(m file.Meta, mark *markSet) error {
 // passes record and continue.
 func (db *DB) eachTree(reg *tree.Tree, r tree.PageReader, onUnserved func(name string, err error), f func(name string, t *tree.Tree) error) error {
 	return walkRegistry(reg, nil, nil, func(name string, raw []byte) error {
-		rec, err := tree.DecodeRegRecord(raw)
+		ent, rec, err := db.serveRecord(raw)
 		if err == nil {
-			var ent catEntry
-			if ent, err = db.serve(rec); err == nil {
-				var t tree.Tree
-				ent.reader(&t, rec.Root, r)
-				return f(name, &t)
-			}
+			var t tree.Tree
+			ent.reader(&t, rec.Root, r)
+			return f(name, &t)
 		}
 		if onUnserved == nil {
 			return err
@@ -171,6 +203,19 @@ func (db *DB) eachTree(reg *tree.Tree, r tree.PageReader, onUnserved func(name s
 		onUnserved(name, err)
 		return nil
 	})
+}
+
+// serveRecord decodes one registry record's bytes and serves it — the
+// one classification of an unservable record (decode, geometry or
+// layout failure) every record walk shares, the cursor's and the
+// scrub's structural one.
+func (db *DB) serveRecord(raw []byte) (catEntry, tree.RegRecord, error) {
+	rec, err := tree.DecodeRegRecord(raw)
+	if err != nil {
+		return catEntry{}, tree.RegRecord{}, err
+	}
+	ent, err := db.serve(rec)
+	return ent, rec, err
 }
 
 // geometryConfig derives a tree's node configuration from its
@@ -233,11 +278,11 @@ type ScrubReport struct {
 // from the current committed state, verification caches
 // notwithstanding (ScrubFrame/ScrubRun re-hash unconditionally).
 // Read-only; mismatches are collected, never fatal, with one
-// exception: a registry whose own pages cannot be walked leaves no
-// tree reachable, and the pass returns that error instead. A tree
-// whose structure cannot even be walked (a corrupt interior page)
-// records one fault carrying the walk error and the pass continues
-// with the remaining trees.
+// exception: a registry whose root the scrub's verdict rejects, or
+// whose root cannot be read, leaves no tree reachable, and the pass
+// returns that error instead. A tree whose root is rejected, or whose
+// structure cannot be walked, records one fault and the pass
+// continues with the remaining trees.
 func (db *DB) Scrub() (ScrubReport, error) {
 	var rep ScrubReport
 	err := db.View(func(tx *Tx) error {
@@ -252,36 +297,87 @@ func (db *DB) Scrub() (ScrubReport, error) {
 		if !ok {
 			return fmt.Errorf("pando: scrub requires a snapshot reader")
 		}
-		scrubTree := func(t *tree.Tree) {
-			err := t.Reach(
-				func(id node.UnitID, units int) {
-					// A multi-unit node's verification charges its
-					// WHOLE unit run (REQ-maint-scrub).
-					rep.Units += units
-					if err := snap.ScrubFrame(id, units); err != nil {
-						rep.Faults = append(rep.Faults, ScrubFault{Page: id, Err: err})
-					}
-				},
-				func(head node.UnitID, units int) {
-					rep.Runs++
-					if err := snap.ScrubRun(head, units); err != nil {
-						rep.Faults = append(rep.Faults, ScrubFault{Page: head, Err: err})
-					}
-				},
-			)
+		// Every walk below judges each frame before parsing it (a
+		// rotten frame's bytes index nowhere): the verdict is the
+		// frame's re-verified digest, a rejected frame is one fault
+		// and nothing under it is reached, a rejected root ends that
+		// tree's walk — for a named tree one fault and the pass
+		// continues, for the registry the pass returns the error,
+		// nothing being reachable.
+		verify := func(id node.UnitID, units int) error {
+			// A multi-unit node's verification charges its WHOLE unit
+			// run (REQ-maint-scrub).
+			rep.Units += units
+			err := snap.ScrubFrame(id, units)
 			if err != nil {
+				rep.Faults = append(rep.Faults, ScrubFault{Page: id, Err: err})
+			}
+			return err
+		}
+		verifyRun := func(head node.UnitID, units int) {
+			rep.Runs++
+			if err := snap.ScrubRun(head, units); err != nil {
+				rep.Faults = append(rep.Faults, ScrubFault{Page: head, Err: err})
+			}
+		}
+		unreadable := func(id node.UnitID, err error) bool {
+			rep.Faults = append(rep.Faults, ScrubFault{Page: id, Err: err})
+			return true
+		}
+		scrubTree := func(t *tree.Tree) {
+			err := t.ReachRecords(verify, verifyRun, nil, unreadable)
+			if err != nil && !errors.Is(err, tree.ErrRootRejected) {
+				// A root the verdict rejected is already the recorded
+				// fault; any other walk failure is one fault of its own.
 				rep.Faults = append(rep.Faults, ScrubFault{Err: err})
 			}
 		}
-		scrubTree(reg)
-		// Scrub observes: an unservable record is one recorded fault
-		// and the pass continues over the remaining trees.
-		return db.eachTree(reg, tx.r, func(name string, err error) {
-			rep.Faults = append(rep.Faults, ScrubFault{Err: fmt.Errorf("tree %q: %w", name, err)})
-		}, func(name string, t *tree.Tree) error {
-			scrubTree(t)
-			return nil
-		})
+		// The registry is walked once, structurally: a leaf's records
+		// are decoded and their trees scrubbed only when the leaf's
+		// own verdict accepted it — a leaf rotted after the open
+		// verified it (the verification cache would serve it) is
+		// reported with its records unverified, none served, and the
+		// walk continues over the leaves after it, as it does past a
+		// rejected branch (nothing under it reached) or a page that
+		// cannot be read at all. Scrub observes: an unservable record
+		// is one recorded fault and the pass continues over the
+		// remaining trees.
+		regLeaf, _ := tree.RegistryLayouts()
+		regCfg := tree.RegistryConfig(db.p.UnitSize(), db.p.Checksums())
+		var kb []byte
+		return reg.ReachRecords(
+			func(id node.UnitID, units int) error {
+				if err := verify(id, units); err != nil {
+					rep.Faults[len(rep.Faults)-1] = ScrubFault{Page: id, Err: fmt.Errorf("registry page %d: its records unverified, none served, nothing under it reached: %w", id, err)}
+					return err
+				}
+				return nil
+			},
+			verifyRun,
+			func(id node.UnitID, b []byte) {
+				regLeaf.DecodeAll(&regCfg, b, &kb, func(k, v []byte, ke *node.KeyExtentRef, ve *node.ExtentRef) {
+					// A name past the inline bound shows its resident
+					// prefix; a record value is never an extent.
+					name := string(k)
+					if ve != nil {
+						rep.Faults = append(rep.Faults, ScrubFault{Err: fmt.Errorf("tree %q: %w: registry record carried as an extent", name, tree.ErrCorrupt)})
+						return
+					}
+					ent, rec, err := db.serveRecord(v)
+					if err != nil {
+						rep.Faults = append(rep.Faults, ScrubFault{Err: fmt.Errorf("tree %q: %w", name, err)})
+						return
+					}
+					var t tree.Tree
+					ent.reader(&t, rec.Root, tx.r)
+					scrubTree(&t)
+				})
+			},
+			func(id node.UnitID, err error) bool {
+				rep.Faults = append(rep.Faults, ScrubFault{Page: id, Err: fmt.Errorf("registry page %d unreadable, its records unverified, none served: %w", id, err)})
+				return true
+			},
+		)
 	})
 	db.stats.scrubbedUnits.Add(uint64(rep.Units))
 	db.stats.scrubFaults.Add(uint64(len(rep.Faults)))

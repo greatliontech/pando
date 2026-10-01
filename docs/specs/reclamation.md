@@ -447,8 +447,11 @@ meta region — and no others. Reachability marking covers EVERY unit of
 every reached run — a node marks its whole unit run, an extent run
 and an RPL segment likewise — and the leak complement is taken over
 units: a head-only marking would classify a live run's tail units
-as leaked and reclaim them under committed data. The surfaced
-quarantine
+as leaked and reclaim them under committed data. The marking
+re-verifies every node frame it reads — verification caches
+notwithstanding, since its marks derive from those frames'
+content — and a mismatch ends the sweep with the fault and nothing
+re-entered. The surfaced quarantine
 count resets when a sweep completes — and never a page reachable
 from any state a reader could still acquire.
 
@@ -465,7 +468,12 @@ pins — whole runs, per the reach-marking granularity above, a
 multi-unit node's verification charging its WHOLE unit run to the
 scrub counters exactly as relocation charges its budget —
 verification caches notwithstanding — mutate nothing, and
-surface every mismatch without halting the engine.
+surface every mismatch without halting the engine. A registry page
+the scrub's own verdict rejects reports the records it carries as
+unverified — none is served, no tree under it is reached through
+it — and the scrub continues over the registry's other pages; the
+registry's root rejected is the one exception, the pass returning
+its error with nothing reachable.
 
 **REQ-maint-compact** (behavior): A compaction step MUST relocate
 live content off the file's tail — bounded by a caller budget

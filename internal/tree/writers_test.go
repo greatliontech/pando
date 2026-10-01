@@ -17,7 +17,7 @@ import (
 // method carries fails the lint, so the list cannot go stale.
 var treeReaders = map[string]bool{
 	"Cursor": true, "Dirty": true, "Get": true, "Poisoned": true,
-	"Reach": true, "ResetReader": true, "ResetWriter": true, "Root": true,
+	"Reach": true, "ReachRecords": true, "ResetReader": true, "ResetWriter": true, "Root": true,
 	"SetRoot": true, "Touch": true,
 }
 

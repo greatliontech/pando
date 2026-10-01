@@ -38,6 +38,23 @@ beneath it or documented as not offered; the spec clause stating
 it; and the head-rot test and the bit-rot schedule retargeted onto
 the public sentinel.
 
+A reachable failure mode the typing must cover: a node page verified
+once this open — reads trust the per-open verification cache — whose
+header rots afterwards is decoded by the next read as if sound, and
+the node tier's decoders index past the page (observed: a registry
+leaf's restart count rotted, a name resolved through it, `Search`
+slicing at a negative offset); the reader's answer to rot after
+verification is today a panic, not a verdict. The drop walk
+(DropTree's retirement visit) and compaction's relocation descent
+read pages the same way, without a verdict, and compaction runs on
+the maintenance loop's goroutine; with checksums off every walk
+does, since nothing re-verifies. The decision at the freeze:
+bounds-checked decoders surfacing ErrCorrupt, or a stated contract
+that reads trust a verified page for the open's life with the scrub
+and the sweep's marking as the only detectors — a contract that
+cannot excuse the loop's walks crashing the process — either way
+the sentinel names it.
+
 Lands: 8 (docs/plans/consumer-asks.md — the Stats contract chunk,
 which already decides the typing of the reclaim backlog's ENOSPC
 and MaxSize edges; the corruption verdict's typing is decided there

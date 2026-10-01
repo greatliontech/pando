@@ -40,7 +40,13 @@ batch abort on a failed fold of a partitioned batch — the fold's
 registry writes fail when the frontier's growth is refused, so the
 MaxSize edge this chunk pins is the reachable fold failure (the
 fold error dropped, or the fold continued after a failure, survived
-the campaign unobserved).
+the campaign unobserved). The maintenance loop's own failures join
+the freeze: a sweep refused on a digest mismatch leaves the
+quarantine count standing, so every tick re-runs the marking up to
+the fault and discards the error — the refusal is visible only
+through the update-error counter; the frozen contract names how a
+maintenance operation's failure surfaces and whether the loop
+retries it each tick.
 
 Lands: 8 (docs/plans/consumer-asks.md — the freeze is pando's half:
 the write-pressure and reclaim-backlog requirements plus the

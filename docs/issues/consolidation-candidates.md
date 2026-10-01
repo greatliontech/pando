@@ -35,6 +35,15 @@ stays, or closed by a structural test.
   DNS shape drives this path at high QPS, so the five are worth
   attributing and pricing. *Lands: when an allocation profile of the
   read closure attributes the five (checkable at triage).*
+- **The sweep's marking spends most of its time scanning leaves for
+  extent references.** A healthy sweep's profile puts 55% of the
+  samples in the interleaved leaf's extent-reference scan (every
+  entry's header decoded to find the few entries carrying an
+  extent); a leaf-level count of extent-bearing entries in the
+  page header, zero on most leaves, would let the walk skip the
+  scan on leaves without extents — a format change, measured before
+  it lands. *Lands: when a change set touches the interleaved leaf
+  header (checkable at triage).*
 
 ## Spec-tier candidates (relayed from reviews; spec wins by default)
 

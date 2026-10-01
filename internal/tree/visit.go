@@ -20,6 +20,11 @@ import (
 // node.TestChildrenProperty) are the guard the whole arrangement
 // stands on.
 
+// ErrRootRejected is a verifying walk's answer to a root its verdict
+// rejected: nothing is reachable, the walk ends with it, wrapping the
+// verdict's own error.
+var ErrRootRejected = fmt.Errorf("tree: root page rejected")
+
 // visitFuncs receives a subtree's elements in deterministic DFS order:
 // the node page, its sidecar (buffered branches), its extent refs in
 // entry order, then children left to right. leave fires after a node's
@@ -35,6 +40,25 @@ type visitFuncs struct {
 	valExt  func(ref node.ExtentRef)    // leaf entry value extents
 	sidecar func(sid node.UnitID)       // once per chain page, newest-first
 	leave   func(id node.UnitID)        // post-order, every node page
+	// verdict judges every node page right after node and before
+	// anything of the page is parsed: a non-nil error rejects it — the
+	// page's extent refs, sidecar chain and children are never read
+	// (rotten bytes index nowhere), nothing under it is reached, and
+	// the walk continues with the next sibling; the root rejected ends
+	// the walk with ErrRootRejected wrapping the verdict's error, since
+	// nothing is reachable. It judges every sidecar page too, before
+	// its link is read: a rejected one ends its chain.
+	verdict func(id node.UnitID, b []byte) error
+	// leafPage receives an accepted leaf's page bytes right after its
+	// verdict, before its extent refs — borrowed for the call.
+	leafPage func(id node.UnitID, b []byte)
+	// unreadable decides a non-root page whose read failed: true skips
+	// the page and whatever it reached and the walk continues with the
+	// next sibling — for a chain page, the chain ends there and the
+	// walk goes on to the branch's children; false, or a nil hook,
+	// fails the walk as the read did. The root's failure always fails
+	// the walk — nothing is reachable.
+	unreadable func(id node.UnitID, err error) bool
 }
 
 // visit walks the subtree at id, dispatching every element to f. The
@@ -58,32 +82,58 @@ func (t *Tree) visitRec(id node.UnitID, depth int, f *visitFuncs) error {
 	}
 	b, isLeaf, err := t.nodePage(id)
 	if err != nil {
+		if depth > 0 && f.unreadable != nil && f.unreadable(id, err) {
+			return nil
+		}
 		return err
 	}
 	if f.node != nil {
 		f.node(id)
 	}
+	if f.verdict != nil {
+		if err := f.verdict(id, b); err != nil {
+			if depth == 0 {
+				return fmt.Errorf("%w: page %d: %w", ErrRootRejected, id, err)
+			}
+			return nil
+		}
+	}
 	if isLeaf {
+		if f.leafPage != nil {
+			f.leafPage(id, b)
+		}
 		t.leaf.ExtentRefs(&t.cfg, b, f.keyExt, f.valExt)
 		if f.leave != nil {
 			f.leave(id)
 		}
 		return nil
 	}
-	if t.bb != nil && f.sidecar != nil {
+	if t.bb != nil && (f.sidecar != nil || f.verdict != nil) {
 		// The whole chain, newest-first: a walk that reported only the
 		// head would hide chain pages from reachability, scrub, and
 		// retirement — pointer-reachable durable structure must be
-		// visited completely (REQ-core-reclaim-safety).
+		// visited completely (REQ-core-reclaim-safety). A judging walk
+		// reads a chain page's link only after its verdict accepted
+		// the page: a rejected page ends the chain, nothing past it is
+		// reached, and the walk goes on to the children, which the
+		// accepted branch itself names.
 		sid, has := t.bb.Sidecar(&t.cfg, b)
 		for walked := 0; has; walked++ {
 			if walked > maxSidecarWalk {
 				return fmt.Errorf("%w: sidecar chain exceeds %d pages", ErrCorrupt, maxSidecarWalk)
 			}
-			f.sidecar(sid)
+			if f.sidecar != nil {
+				f.sidecar(sid)
+			}
 			sb, err := t.sidecarPage(sid)
 			if err != nil {
+				if f.unreadable != nil && f.unreadable(sid, err) {
+					break
+				}
 				return err
+			}
+			if f.verdict != nil && f.verdict(sid, sb) != nil {
+				break
 			}
 			sid = node.SidecarNext(sb)
 			has = sid != 0

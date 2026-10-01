@@ -126,22 +126,20 @@ protodb's hard blocks are 8 and 9; 11 shapes a protodb decision.
       that asserts the panic survives a later closure under race, and
       the bounded window without it; the race-tagged root suite runs
       in the chunk's gate.
-- [ ] 7. The scrub trusts no leaf its own verdict rejected
-      (docs/issues/scrub-registry-leaf-trusted.md, a defect): a
-      registry leaf rotted after the open verified it is decoded by
-      the scrub's record walk past the scrub's own frame fault — a
-      decode failure ends the pass short of the trees under the later
-      leaves, anything else serves garbage records. The record walk
-      reports the rejected leaf's records as the leaf's fault, never
-      served, and continues over the leaves after it — the cursor
-      resuming at the branch's next child on a failed leaf, or the
-      scrub walking the registry's branch structure with each leaf
-      its own verification unit; chosen by enumeration at the chunk
-      under the cursor's failure contract (sticky today, relied on by
-      every consumer). Regression: the rot planted in a non-final
-      registry leaf within the open that verified it; the later trees'
-      faults surfaced, the rotten leaf's records reported as its
-      fault. A rotted leaf refusing the open stays the open's walk.
+- [x] 7. The scrub trusts no leaf its own verdict rejected (a
+      defect): a registry leaf rotted after the open verified it is
+      decoded by the scrub's record walk past the scrub's own frame
+      fault — a decode failure ends the pass short of the trees under
+      the later leaves, anything else serves garbage records. The
+      record walk reports the rejected leaf's records as the leaf's
+      fault, never served, and continues over the leaves after it —
+      the scrub walking the registry's branch structure with each
+      leaf its own verification unit, chosen by enumeration over the
+      cursor's failure contract (sticky, relied on by every consumer,
+      kept). Regression: the rot planted in a non-final registry leaf
+      within the open that verified it; the later trees' faults
+      surfaced, the rotten leaf's records reported as its fault. A
+      rotted leaf refusing the open stays the open's walk.
 - [ ] 8. The Stats contract frozen: write pressure in concurrency.md
       (WriteBacklog and a new WriteWaiters, both instantaneous at the
       call, never monotonic; the saturation edge is a caller blocked

@@ -1046,3 +1046,464 @@ func TestSweepSparesPinnedOlderState(t *testing.T) {
 	delete(oracle, "t0")
 	checkOracle(t, db, oracle)
 }
+
+// rotAt writes b into the closed-or-open store's unit at off through
+// the file: the mapping is shared, so an open store reads the rot too,
+// while its per-open verification cache still answers sound.
+func rotAt(t *testing.T, path string, unit node.UnitID, off int, b []byte) {
+	t.Helper()
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteAt(b, int64(unit)*4096+int64(off)); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// registryLeaves lists the registry's leaf frames in walk order.
+func registryLeaves(t *testing.T, db *DB) []node.UnitID {
+	t.Helper()
+	regLeaf, _ := tree.RegistryLayouts()
+	var leaves []node.UnitID
+	if err := db.View(func(tx *Tx) error {
+		return tx.reg.Reach(func(id node.UnitID, _ int) {
+			if node.TypeOf(tx.r.Run(id, 1)) == regLeaf.Type() {
+				leaves = append(leaves, id)
+			}
+		}, func(node.UnitID, int) {})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return leaves
+}
+
+// seedWideRegistry creates enough one-entry trees that the registry
+// spans several leaves under a branch root.
+func seedWideRegistry(t *testing.T, db *DB, trees int) {
+	t.Helper()
+	if err := db.Update(func(tx *Tx) error {
+		for i := 0; i < trees; i++ {
+			tr, err := tx.CreateTree(fmt.Sprintf("t%03d", i), TreeConfig{})
+			if err != nil {
+				return err
+			}
+			if err := tr.Put([]byte("k"), []byte(fmt.Sprintf("v%03d", i))); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestScrubRejectsARegistryLeafRottedAfterOpen pins the scrub's
+// posture toward the registry: a registry leaf rotted after the open
+// verified it — the verification cache would serve it as sound — is
+// reported by the scrub as its own fault with its records unverified
+// and none served, and the scrub continues over the leaves after it:
+// a tree under a later leaf whose root rotted too has its fault
+// surfaced. Three rots: inside the leaf's content (the frame is
+// readable, its digest fails), in its header (a restart count a
+// decoder would index past the page with — the scrub must not parse
+// it) and on its type byte (the page is unreadable). A leaf rotted
+// before the open refuses the open, which is the open's walk and
+// stays so.
+func TestScrubRejectsARegistryLeafRottedAfterOpen(t *testing.T) {
+	const trees = 900
+	regLeaf, _ := tree.RegistryLayouts()
+	for _, arm := range []struct {
+		name string
+		off  int
+	}{{"content", 1000}, {"header", 5}, {"type", 0}} {
+		t.Run(arm.name, func(t *testing.T) {
+			db, path := openTemp(t, Options{})
+			defer db.Close()
+			seedWideRegistry(t, db, trees)
+			leaves := registryLeaves(t, db)
+			if len(leaves) < 3 {
+				t.Fatalf("fixture: the registry spans %d leaves, want at least 3", len(leaves))
+			}
+			rotten := leaves[1]
+			// A tree under a later leaf: the first record of leaves[2];
+			// and the rotten leaf's own record count, which the scrub
+			// must leave out — every tree here is one leaf of one unit,
+			// so the units verified are the registry's frames plus one
+			// per tree served.
+			var laterName string
+			var laterRoot node.UnitID
+			var underRotten, regFrames int
+			if err := db.View(func(tx *Tx) error {
+				cfg := tree.RegistryConfig(db.p.UnitSize(), db.p.Checksums())
+				var kb []byte
+				regLeaf.DecodeAll(&cfg, tx.r.Run(leaves[2], 1), &kb, func(k, v []byte, _ *node.KeyExtentRef, _ *node.ExtentRef) {
+					if laterName != "" {
+						return
+					}
+					rec, err := tree.DecodeRegRecord(v)
+					if err != nil {
+						t.Fatal(err)
+					}
+					laterName, laterRoot = string(k), rec.Root
+				})
+				regLeaf.DecodeAll(&cfg, tx.r.Run(rotten, 1), &kb, func([]byte, []byte, *node.KeyExtentRef, *node.ExtentRef) { underRotten++ })
+				return tx.reg.Reach(func(_ node.UnitID, units int) { regFrames += units }, func(node.UnitID, int) {})
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if underRotten == 0 {
+				t.Fatal("fixture: the rotten leaf holds no record")
+			}
+			rotAt(t, path, rotten, arm.off, []byte{0xFF})
+			rotAt(t, path, laterRoot, 512, []byte{0xFF, 0xFF, 0xFF, 0xFF})
+			rep, err := db.Scrub()
+			if err != nil {
+				t.Fatalf("scrub returned %v: the pass did not continue past the rotten leaf", err)
+			}
+			byPage := map[node.UnitID][]error{}
+			for _, f := range rep.Faults {
+				byPage[f.Page] = append(byPage[f.Page], f.Err)
+			}
+			if len(rep.Faults) != 2 || len(byPage[rotten]) != 1 || len(byPage[laterRoot]) != 1 {
+				t.Fatalf("faults %v: want exactly the rotten leaf %d (its records unverified) and the later tree %q's root %d", rep.Faults, rotten, laterName, laterRoot)
+			}
+			if msg := byPage[rotten][0].Error(); !strings.Contains(msg, "records unverified") || !strings.Contains(msg, "none served") {
+				t.Fatalf("the rotten leaf's fault = %q, want its records reported unverified and unserved", msg)
+			}
+			if !errors.Is(byPage[laterRoot][0], pager.ErrPageDigest) {
+				t.Fatalf("the later tree's root fault = %v, want the digest fault", byPage[laterRoot][0])
+			}
+			// The unreadable leaf's own unit is not verified (its frame
+			// never reached the verdict); the readable one's is. No
+			// tree here carries an extent run.
+			want := regFrames + trees - underRotten
+			if arm.off == 0 {
+				want--
+			}
+			if rep.Units != want || rep.Runs != 0 {
+				t.Fatalf("scrub verified %d units and %d runs, want %d and 0: the registry's frames plus one per tree outside the rotten leaf", rep.Units, rep.Runs, want)
+			}
+		})
+	}
+	t.Run("root", func(t *testing.T) {
+		// The registry's root rejected: nothing is reachable, the pass
+		// returns the fault and scrubs no tree through it.
+		db, path := openTemp(t, Options{})
+		defer db.Close()
+		seedWideRegistry(t, db, trees)
+		root := db.committed.Load().Root()
+		rotAt(t, path, root, 700, []byte{0xFF, 0xFF})
+		rep, err := db.Scrub()
+		if !errors.Is(err, tree.ErrRootRejected) || !errors.Is(err, pager.ErrPageDigest) {
+			t.Fatalf("scrub over a rotted registry root = %v, want the root rejected with its digest fault", err)
+		}
+		if len(rep.Faults) != 1 || rep.Faults[0].Page != root || rep.Units != 1 {
+			t.Fatalf("faults %v, units %d: want the root's fault alone and no tree verified through it", rep.Faults, rep.Units)
+		}
+	})
+	t.Run("before-open", func(t *testing.T) {
+		db, path := openTemp(t, Options{})
+		seedWideRegistry(t, db, trees)
+		leaves := registryLeaves(t, db)
+		if len(leaves) < 3 {
+			t.Fatalf("fixture: the registry spans %d leaves, want at least 3", len(leaves))
+		}
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
+		rotAt(t, path, leaves[1], 1000, []byte{0xFF})
+		db2, err := Open(path, Options{})
+		if err == nil {
+			db2.Close()
+			t.Fatal("the open accepted a registry whose leaf rotted while it was closed")
+		}
+	})
+}
+
+// TestSweepRefusesARegistryRottedAfterOpen pins the sweep's trust in
+// the pages its marks derive from: a registry leaf rotted after the
+// open verified it — one record's root redirected at another live
+// tree's, or its header rotted so a decoder would index past the
+// page — would leave the redirected tree's pages unmarked and the
+// sweep would re-enter them into reclamation under committed data,
+// or crash the marking. The marking must verify what it reads, cache
+// notwithstanding, and a sweep that met a mismatch frees nothing and
+// returns the fault.
+func TestSweepRefusesARegistryRottedAfterOpen(t *testing.T) {
+	const trees = 900
+	regLeaf, _ := tree.RegistryLayouts()
+	for _, arm := range []string{"redirected", "header"} {
+		t.Run(arm, func(t *testing.T) {
+			db, path := openTemp(t, Options{})
+			defer db.Close()
+			seedWideRegistry(t, db, trees)
+			leaves := registryLeaves(t, db)
+			if len(leaves) < 3 {
+				t.Fatalf("fixture: the registry spans %d leaves, want at least 3", len(leaves))
+			}
+			leaf := leaves[1]
+			// The first record of the second registry leaf, its root sent
+			// to the second record's tree: the rot a stale verification
+			// cache hides from a reader.
+			var victim string
+			var patchOff int
+			var patch []byte
+			if err := db.View(func(tx *Tx) error {
+				page := tx.r.Run(leaf, 1)
+				cfg := tree.RegistryConfig(db.p.UnitSize(), db.p.Checksums())
+				var kb []byte
+				var recs []tree.RegRecord
+				var raws [][]byte
+				var names []string
+				regLeaf.DecodeAll(&cfg, page, &kb, func(k, v []byte, _ *node.KeyExtentRef, _ *node.ExtentRef) {
+					rec, err := tree.DecodeRegRecord(v)
+					if err != nil {
+						t.Fatal(err)
+					}
+					recs, raws, names = append(recs, rec), append(raws, v), append(names, string(k))
+				})
+				if len(recs) < 2 {
+					t.Fatal("fixture: the leaf holds fewer than two records")
+				}
+				victim = names[0]
+				redirected := recs[0]
+				redirected.Root = recs[1].Root
+				patch = tree.EncodeRegRecord(redirected)
+				patchOff = bytes.Index(page, raws[0])
+				if patchOff < 0 || len(patch) != len(raws[0]) {
+					t.Fatalf("fixture: record not located in its page (%d, %d vs %d)", patchOff, len(patch), len(raws[0]))
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if arm == "header" {
+				patchOff, patch = 5, []byte{0xFF}
+			}
+			rotAt(t, path, leaf, patchOff, patch)
+			swept, err := db.SweepLeaked()
+			if err == nil {
+				t.Fatalf("a sweep over a rotted registry completed and re-entered %d units", swept)
+			}
+			if !errors.Is(err, pager.ErrPageDigest) {
+				t.Fatalf("sweep over a rotted registry = %v, want the digest fault", err)
+			}
+			if swept != 0 {
+				t.Fatalf("the refused sweep re-entered %d units", swept)
+			}
+			if st := db.Stats(); st.SweptUnits != 0 {
+				t.Fatalf("the refused sweep counted %d swept units", st.SweptUnits)
+			}
+			// The redirected record's own tree is untouched: nothing of
+			// it was re-entered (its record is what rotted, not its
+			// pages). Not for the header arm: resolving a name through
+			// a leaf whose header rotted is the reader's own exposure
+			// to rot after verification, outside the sweep's contract.
+			if arm == "header" {
+				return
+			}
+			if err := db.View(func(tx *Tx) error {
+				tr, err := tx.Tree(victim)
+				if err != nil {
+					return err
+				}
+				_, _, err = tr.Get([]byte("k"))
+				return err
+			}); err != nil {
+				t.Fatalf("the redirected tree after the refused sweep: %v", err)
+			}
+		})
+	}
+}
+
+// TestSweepRefusesATreeBranchRottedAfterOpen is the sweep's other
+// structural input: a tree's branch page rotted after the open — its
+// children pointers no longer trusted — ends the marking with the
+// fault, and the sweep re-enters nothing.
+func TestSweepRefusesATreeBranchRottedAfterOpen(t *testing.T) {
+	db, path := openTemp(t, Options{})
+	defer db.Close()
+	if err := db.Update(func(tx *Tx) error {
+		tr, err := tx.CreateTree("t", TreeConfig{})
+		if err != nil {
+			return err
+		}
+		for i := 0; i < 2000; i++ {
+			if err := tr.Put([]byte(fmt.Sprintf("k%05d", i)), []byte("v")); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var root node.UnitID
+	if err := db.View(func(tx *Tx) error {
+		raw, ok, err := tx.reg.Get([]byte("t"))
+		if err != nil || !ok {
+			return fmt.Errorf("registry read: %v %v", ok, err)
+		}
+		rec, err := tree.DecodeRegRecord(raw)
+		if err != nil {
+			return err
+		}
+		root = rec.Root
+		if node.TypeOf(tx.r.Run(root, 1)) != node.PageBranchPlain {
+			t.Fatal("fixture: the tree's root is not a branch")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rotAt(t, path, root, 700, []byte{0xFF, 0xFF})
+	swept, err := db.SweepLeaked()
+	if !errors.Is(err, pager.ErrPageDigest) || swept != 0 {
+		t.Fatalf("sweep over a rotted branch = %d, %v; want nothing re-entered and the digest fault", swept, err)
+	}
+}
+
+// TestScrubRejectsAnInteriorBranchRottedAfterOpen pins the verdict on
+// a branch below the root: a tree deep enough that the root's
+// children are branches, one of them rotted after the open — its
+// header, so a decoder would index past it — is one fault, nothing
+// under it is reached, the frames outside its subtree are verified,
+// and the sweep refuses on it.
+func TestScrubRejectsAnInteriorBranchRottedAfterOpen(t *testing.T) {
+	db, path := openTemp(t, Options{})
+	defer db.Close()
+	if err := db.Update(func(tx *Tx) error {
+		tr, err := tx.CreateTree("t", TreeConfig{})
+		if err != nil {
+			return err
+		}
+		for i := 0; i < 120000; i++ {
+			if err := tr.Put([]byte(fmt.Sprintf("k%06d", i)), []byte("v")); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var interior node.UnitID
+	var treeFrames, subtreeFrames, regFrames int
+	if err := db.View(func(tx *Tx) error {
+		if err := tx.reg.Reach(func(_ node.UnitID, units int) { regFrames += units }, func(node.UnitID, int) {}); err != nil {
+			return err
+		}
+		tr, err := tx.Tree("t")
+		if err != nil {
+			return err
+		}
+		root := tr.t.Root()
+		if err := tr.t.Reach(func(id node.UnitID, units int) {
+			treeFrames += units
+			if interior == 0 && id != root && node.TypeOf(tx.r.Run(id, 1)) == node.PageBranchPlain {
+				interior = id
+			}
+		}, func(node.UnitID, int) {}); err != nil {
+			return err
+		}
+		if interior == 0 {
+			t.Fatal("fixture: the tree has no branch below its root")
+		}
+		var sub tree.Tree
+		sub.ResetReader(db.nodeConfig(tr.rec), tr.leaf.impl, tr.branch.impl, interior, tx.r)
+		return sub.Reach(func(_ node.UnitID, units int) { subtreeFrames += units }, func(node.UnitID, int) {})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rotAt(t, path, interior, 5, []byte{0xFF})
+	rep, err := db.Scrub()
+	if err != nil {
+		t.Fatalf("scrub returned %v: the pass did not continue past the rotten branch", err)
+	}
+	if len(rep.Faults) != 1 || rep.Faults[0].Page != interior || !errors.Is(rep.Faults[0].Err, pager.ErrPageDigest) {
+		t.Fatalf("faults %v: want exactly the rotten branch %d's digest fault", rep.Faults, interior)
+	}
+	// The rotten branch's own frame is counted (it reached the
+	// verdict); nothing under it is.
+	if want := regFrames + treeFrames - (subtreeFrames - 1); rep.Units != want {
+		t.Fatalf("scrub verified %d units, want %d: every frame outside the rotten branch's subtree", rep.Units, want)
+	}
+	swept, err := db.SweepLeaked()
+	if !errors.Is(err, pager.ErrPageDigest) || swept != 0 {
+		t.Fatalf("sweep over a rotted interior branch = %d, %v; want nothing re-entered and the digest fault", swept, err)
+	}
+}
+
+// TestScrubRejectsASidecarRottedAfterOpen pins the verdict on a
+// buffered branch's sidecar chain: the chain's head rotted after the
+// open — its link, so the verdict rejects it, or its type byte, so it
+// cannot be read — is one fault, the chain ends there with the pages
+// behind it unreached, and the branch's children are still verified;
+// a link read from the rejected bytes would send the walk to a
+// garbage page and leave the subtree unverified.
+func TestScrubRejectsASidecarRottedAfterOpen(t *testing.T) {
+	for _, arm := range []struct {
+		name string
+		off  int
+	}{{"link", 12}, {"type", 0}} {
+		t.Run(arm.name, func(t *testing.T) {
+			db, path := openTemp(t, Options{})
+			defer db.Close()
+			seedMaint(t, db, 1, 800) // one buffered tree with an armed sidecar chain
+			// The head of the longest chain, and the pages behind it.
+			var head node.UnitID
+			var behind, total int
+			if err := db.View(func(tx *Tx) error {
+				if err := tx.reg.Reach(func(_ node.UnitID, units int) { total += units }, func(node.UnitID, int) {}); err != nil {
+					return err
+				}
+				tr, err := tx.Tree("t0")
+				if err != nil {
+					return err
+				}
+				chained := map[node.UnitID]bool{}
+				return tr.t.Reach(func(id node.UnitID, units int) {
+					total += units
+					if chained[id] || node.TypeOf(tx.r.Run(id, 1)) != node.PageBufferSidecar {
+						return
+					}
+					n := 0
+					for next := node.SidecarNext(tx.r.Run(id, 1)); next != 0; next = node.SidecarNext(tx.r.Run(next, 1)) {
+						chained[next] = true
+						n++
+					}
+					if head == 0 || n > behind {
+						head, behind = id, n
+					}
+				}, func(node.UnitID, int) {})
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if head == 0 || behind == 0 {
+				t.Fatalf("fixture: no sidecar chain of two or more pages (head %d, behind %d)", head, behind)
+			}
+			rotAt(t, path, head, arm.off, bytes.Repeat([]byte{0xFF}, 8))
+			rep, err := db.Scrub()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(rep.Faults) != 1 || rep.Faults[0].Page != head {
+				t.Fatalf("faults %v: want exactly the rotten chain head %d's", rep.Faults, head)
+			}
+			// The rejected head is counted (it reached the verdict); the
+			// unreadable one is not; the pages behind are unreached and
+			// the branch's children verified either way.
+			want := total - behind
+			if arm.off == 0 {
+				want--
+			} else if !errors.Is(rep.Faults[0].Err, pager.ErrPageDigest) {
+				t.Fatalf("the rejected head's fault = %v, want the digest fault", rep.Faults[0].Err)
+			}
+			if rep.Units != want {
+				t.Fatalf("scrub verified %d units, want %d: the chain ends at the rotten head, the branch's children are still walked", rep.Units, want)
+			}
+		})
+	}
+}

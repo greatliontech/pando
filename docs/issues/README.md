@@ -25,11 +25,6 @@ of its chunks; the active plan is docs/plans/consumer-asks.md.)
     — a digest or structure fault reaches a consumer as opaque text;
     no public sentinel, no spec clause for the failure mode.
     *Lands: 8.*
-  - **[scrub-registry-leaf-trusted](scrub-registry-leaf-trusted.md)** —
-    a registry leaf rotted after the open verified it is decoded by
-    the scrub's record walk past the scrub's own frame verdict: a
-    decode failure ends the pass short of the trees under the later
-    leaves, anything else serves garbage records. *Lands: 7.*
   - **[witness-pass](witness-pass.md)** — 61 gapped requirements,
     45 with a placeholder reason, unbound or example-grade: bind the
     built suite, settle property-versus-example per requirement,
