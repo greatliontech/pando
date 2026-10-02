@@ -183,4 +183,5 @@ carries the fix.
   reconcile (observed on the TestBranchSpliceRefusesUnbuiltPage
   rename; gomutant route).
 
-Lands: user decision (shipped upstream in batches)
+Lands: when the next upstream batch ships (gomutant and gofresh
+routes marked per item; checkable at triage).

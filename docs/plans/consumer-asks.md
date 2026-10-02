@@ -1,10 +1,11 @@
 # protodb consumption asks — plan
 
 Source: the closed docs/issues entries single-open-enforcement,
-consumer-tree-enumeration and tree-config-readback (recovery:
-`git log --all -- docs/issues/<name>.md`) and the open ones,
-consumer-health-signal-contract.md and consumer-crash-fault-seam.md
-(the engine-side entries protodb's consumption contract filed), plus
+consumer-tree-enumeration, tree-config-readback,
+consumer-health-signal-contract and consumer-corruption-sentinel
+(recovery: `git log --all -- docs/issues/<name>.md`) and the open
+one, consumer-crash-fault-seam.md (the engine-side entries protodb's
+consumption contract filed), plus
 the engine-derived clone verb, unified with the consolidation
 ledger's remainder and every issue whose landing derives from first
 principles. Each chunk is one change set: Spec-first, the loop, DST
@@ -140,7 +141,7 @@ protodb's hard blocks are 8 and 9; 11 shapes a protodb decision.
       within the open that verified it; the later trees' faults
       surfaced, the rotten leaf's records reported as its fault. A
       rotted leaf refusing the open stays the open's walk.
-- [ ] 8. The Stats contract frozen: write pressure in concurrency.md
+- [x] 8. The Stats contract frozen: write pressure in concurrency.md
       (WriteBacklog and a new WriteWaiters, both instantaneous at the
       call, never monotonic; the saturation edge is a caller blocked
       on queue admission, and the engine's own response to
@@ -156,7 +157,7 @@ protodb's hard blocks are 8 and 9; 11 shapes a protodb decision.
       public sentinel every corruption verdict (read, open, scrub
       fault) wraps, reachable by errors.Is, the digest-versus-
       structure distinction beneath it or documented as not offered
-      (docs/issues/consumer-corruption-sentinel.md; new public
+      (the closed consumer-corruption-sentinel entry; new public
       surface, proposed to the user at the chunk), the head-rot test
       and the bit-rot schedule retargeted onto it. The other
       comment-only contracts join the same freeze (folds three

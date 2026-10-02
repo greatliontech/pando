@@ -8,11 +8,6 @@ of its chunks; the active plan is docs/plans/consumer-asks.md.)
 - **protodb consumption asks** (the engine-side work-queue entries
   protodb's consumption contract filed, each re-derived from the
   layering axiom before slotting; docs/plans/consumer-asks.md):
-  - **[consumer-health-signal-contract](consumer-health-signal-contract.md)**
-    — the health signals frozen as contract; what remains is the
-    fold-failure arm of a partitioned batch, reachable once the
-    decoders' bounds checks land, and protodb's own restatement.
-    *Lands: 8.*
   - **[consumer-crash-fault-seam](consumer-crash-fault-seam.md)** —
     the host-level simulation is the seam, no engine hooks; the
     contract statement rides the disk-fault DST axes that pin what
@@ -27,17 +22,13 @@ of its chunks; the active plan is docs/plans/consumer-asks.md.)
     lock-free write-pressure read, so a consumer can derive a
     pre-saturation level; the fork is engine-owned surface against
     a consumer-side derivation. *Lands: user decision.*
-  - **[consumer-corruption-sentinel](consumer-corruption-sentinel.md)**
-    — a digest or structure fault reaches a consumer as opaque text;
-    no public sentinel, no spec clause for the failure mode.
-    *Lands: 8.*
   - **[witness-pass](witness-pass.md)** — 61 gapped requirements,
     45 with a placeholder reason, unbound or example-grade: bind the
     built suite, settle property-versus-example per requirement,
     retract the gaps. *Lands: 12.*
   - **[durable-named-snapshots](durable-named-snapshots.md)** —
     persistent pins inside the store file, the copy-on-write-native
-    backup form beyond the clone verb (plan chunk 6); a durable term
+    backup form beyond the clone verb (plan chunk 11); a durable term
     in the reclamation floor. *Lands: when protodb's kv-contract EV2
     row records its backup/PITR decision (checkable at triage).*
 
@@ -66,9 +57,10 @@ of its chunks; the active plan is docs/plans/consumer-asks.md.)
     the build against it is what awaits scheduling. *Lands: user
     decision.*
 - **[lenient-drop-of-a-damaged-tree](lenient-drop-of-a-damaged-tree.md)**
-  — a retirement refuses a run whose reference and head disagree, so
-  a tree with one rotten extent head cannot be dropped in place;
-  refuse (as now) or a lenient drop that skips the run and reports.
+  — a retirement refuses a run past the readable extent, or (without
+  checksums) one whose reference and head disagree, so a tree with
+  one such extent cannot be dropped in place; refuse (as now) or a
+  lenient drop that skips the run and reports.
   *Lands: user decision.*
 - **[window-path-cow-filesystems](window-path-cow-filesystems.md)** —
   on a copy-on-write filesystem a reused window's write fault, not
@@ -97,7 +89,8 @@ of its chunks; the active plan is docs/plans/consumer-asks.md.)
   killer-drift (confirm), promotion re-execution, stale advisory
   lock content, no attestation amendment, absent mutant text, a
   case-guard bucketing oddity, verifiability-clause guidance, and
-  three timeout/scoping ergonomics. *Lands: user decision.*
+  three timeout/scoping ergonomics. *Lands: when the next upstream
+  batch ships (checkable at triage).*
 - **[consolidation-candidates](consolidation-candidates.md)** — the
   collapse opportunities the consolidation pass's reviews surfaced
   and did not land, plus the pass's relayed spec-tier candidates;

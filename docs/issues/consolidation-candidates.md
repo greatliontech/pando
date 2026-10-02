@@ -1,10 +1,10 @@
 # Consolidation candidates surfaced by the collapse pass
 
-Lands: 8 (docs/plans/consumer-asks.md) — the three spec-tier
-bullets land with the Stats and read-only contracts frozen together.
-The code collapses are closed: every one landed as its own change
-set, or retired by measurement or derivation with the duplication
-documented where it stays, or closed by a structural test.
+Lands: each bullet's own trigger below (checkable at triage). The
+spec-tier bullets are clauses and the code collapses are closed:
+every one landed as its own change set, or retired by measurement
+or derivation with the duplication documented where it stays, or
+closed by a structural test.
 
 The structural-collapse opportunities the consolidation pass's
 reviews surfaced and did not land — each self-contained and
@@ -21,14 +21,6 @@ independent. (What has landed or been retired is git's history.)
   derivation uses, the root table's test asserts the table covers
   it. *Lands: when a change set adds a page layout to node
   (checkable at triage).*
-
-- **Three chain walks.** The sidecar chain is followed by
-  `walkChain` (the reader's `chain` and the retiring `judgedChain`
-  over it) and again by the structural visit (`visitRec`'s chain
-  loop, with its unreadable and verdict hooks). Collapse: the visit's
-  loop over `walkChain` with the hooks it needs, one bound and one
-  link read for every chain walk. *Lands: 8 (the chunk's close-out
-  consolidation scan dispositions it).*
 
 Every other collapse the pass surfaced landed, retired by
 measurement or derivation with the duplication documented where it
