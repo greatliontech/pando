@@ -1,9 +1,12 @@
 package pando
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"reflect"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -226,5 +229,121 @@ func TestCloseWaitsForTheApplyingBatch(t *testing.T) {
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("Close never returned after the batch finished")
+	}
+}
+
+// TestStatsAfterCloseReturnsTheFinalSnapshot pins
+// REQ-batch-stats-after-close: Stats on a closed engine returns the
+// counters as Close left them — monotonic counts final, load counts
+// zero, levels as at the last published state — never faulting;
+// under anchored sync the close-time checkpoint's own bytes are in
+// them; Stats racing Close returns on every call with each count
+// whole (the race build the torn-read oracle, the monotonic counts
+// Close never moves the per-call oracle); a closed engine serves
+// Stats again after a refused second Close.
+func TestStatsAfterCloseReturnsTheFinalSnapshot(t *testing.T) {
+	for _, mode := range []struct {
+		name string
+		opt  Options
+	}{
+		{"every-commit", Options{}},
+		{"anchored", Options{Anchored: true}},
+	} {
+		t.Run(mode.name, func(t *testing.T) {
+			db, _ := openTemp(t, mode.opt)
+			for i := 0; i < 3; i++ {
+				if err := db.Update(func(tx *Tx) error {
+					tr, err := tx.CreateTree(fmt.Sprintf("t%d", i), TreeConfig{})
+					if err != nil {
+						return err
+					}
+					for k := 0; k < 300; k++ {
+						if err := tr.Put([]byte(fmt.Sprintf("k%06d", k)), bytes.Repeat([]byte{'v'}, 100)); err != nil {
+							return err
+						}
+					}
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// Churn: retired units list a reclaim backlog — a level, not
+			// a load count, that Close leaves standing.
+			if err := db.Update(func(tx *Tx) error {
+				tr, err := tx.Tree("t0")
+				if err != nil {
+					return err
+				}
+				return tr.DeleteRange([]byte("k000100"), []byte("k000250"))
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Update(func(tx *Tx) error { return fmt.Errorf("a refused closure") }); err == nil {
+				t.Fatal("the failing closure succeeded")
+			}
+			before := db.Stats()
+			if before.Commits == 0 || before.UpdateErrors != 1 || len(before.TreeUnits) != 3 || before.ReclaimBacklogUnits == 0 {
+				t.Fatalf("fixture: %+v", before)
+			}
+			// Stats racing Close: every call returns, and the monotonic
+			// counts Close never moves read whole and final on each.
+			stop := make(chan struct{})
+			var torn atomic.Int32
+			var wg sync.WaitGroup
+			for g := 0; g < 4; g++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					for {
+						select {
+						case <-stop:
+							return
+						default:
+							st := db.Stats()
+							if st.Commits != before.Commits || st.Batches != before.Batches || st.Updates != before.Updates || st.RetiredUnits != before.RetiredUnits {
+								torn.Add(1)
+							}
+						}
+					}
+				}()
+			}
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			close(stop)
+			wg.Wait()
+			if n := torn.Load(); n != 0 {
+				t.Fatalf("%d Stats calls racing Close read a monotonic count Close never moves at another value", n)
+			}
+			after := db.Stats()
+			again := db.Stats()
+			if !reflect.DeepEqual(after, again) {
+				t.Fatalf("two Stats after Close differ:\n%+v\n%+v", after, again)
+			}
+			want := before
+			if mode.opt.Anchored {
+				// Close's own checkpoint wrote a slot: its bytes are in
+				// the final count, and a release it applied in the units.
+				if after.WrittenBytes <= before.WrittenBytes {
+					t.Fatalf("WrittenBytes after an anchored Close = %d, want above the pre-Close %d: the close-time checkpoint's slot", after.WrittenBytes, before.WrittenBytes)
+				}
+				want.WrittenBytes, want.ReleasedUnits = after.WrittenBytes, after.ReleasedUnits
+			}
+			// Every other field — the monotonic counts, the levels, the
+			// load counts (zero before, an idle engine) — as Close left
+			// them.
+			if !reflect.DeepEqual(after, want) {
+				t.Fatalf("Stats after Close:\n got %+v\nwant %+v", after, want)
+			}
+			if after.WriteBacklog != 0 || after.WriteWaiters != 0 || after.OpenPins != 0 || after.PinnedStates != 0 || after.OldestPinnedSeq != 0 {
+				t.Fatalf("a load count after Close is not zero: %+v", after)
+			}
+			if err := db.Close(); !errors.Is(err, ErrClosed) {
+				t.Fatalf("a second Close = %v, want ErrClosed", err)
+			}
+			if third := db.Stats(); !reflect.DeepEqual(third, after) {
+				t.Fatalf("Stats after a refused second Close changed:\n%+v\n%+v", third, after)
+			}
+		})
 	}
 }

@@ -310,3 +310,13 @@ bindings {
   role: BINDING_ROLE_TESTS
   shape_hash: "702c979a5cdeff9c5080908049c2e99db85b89310e015d09ffc1708efc93157c"
 }
+
+bindings {
+  requirement_id: "REQ-batch-stats-after-close"
+  content_hash: "d877dddc24757c0c145071185a27c18b126f9f80f5e86c2af8855a0e81d7c829"
+  source_hash: "abb33be1ce6977a2105dfead3ded5a4a131da79fb8e870a382c2d8f69fa2171f"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestStatsAfterCloseReturnsTheFinalSnapshot"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "8977ebfbf2dca9aa2af1366969662026eea34c9f7f8d51fc230d45d60d8845cb"
+}

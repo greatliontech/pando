@@ -154,6 +154,21 @@ up.
 > what it keys on and the engine's response is what it may rely on.
 > Neither count is a rate: a consumer wanting one samples.
 
+**REQ-batch-stats-after-close** (behavior): `Stats` on a closed
+engine MUST return the counters as Close left them, its own
+close-time checkpoint included: the monotonic counts final; the
+load counts zero — `WriteBacklog`, `WriteWaiters`, `OpenPins`,
+`PinnedStates`, `OldestPinnedSeq`; the levels — `ReclaimBacklogUnits`,
+`RPLUnits`, `RegistryUnits`, `Quarantined`, the unit maps — as at the
+last published state. It never faults and never returns ErrClosed, and a call
+racing Close observes each count whole, from before or after Close's
+own work; the counts together are not one atomic cut.
+
+> A consumer's metric collector unregisters before the store closes,
+> but a collect in flight can still reach a closed handle: the
+> counters are the engine's own memory, never the file's, so the
+> read outlives the mapping and is free to serve.
+
 ## Design decisions
 
 | Decision | Choice | Rationale |
