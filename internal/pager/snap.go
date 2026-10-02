@@ -323,10 +323,7 @@ func (s *Snap) ScrubFrame(first node.UnitID, n int) error {
 	if b == nil {
 		return errUnreadable("scrub", first, n)
 	}
-	if xxh3.Hash(b[:len(b)-8]) != le.Uint64(b[len(b)-8:]) {
-		return fmt.Errorf("%w: frame %d", ErrPageDigest, first)
-	}
-	return nil
+	return digestOf(first, b)
 }
 
 // ScrubRun re-verifies an extent run's two stored digests
@@ -376,10 +373,24 @@ func (s *Snap) Verify(first node.UnitID, n int) error {
 	if b == nil {
 		return errUnreadable("verify", first, n)
 	}
-	if xxh3.Hash(b[:len(b)-8]) != le.Uint64(b[len(b)-8:]) {
-		return fmt.Errorf("%w: frame %d", ErrPageDigest, first)
+	if err := digestOf(first, b); err != nil {
+		return err
 	}
 	s.pv.set(first)
+	return nil
+}
+
+// Judge is Pager.Judge for a snapshot: every frame is committed, so
+// the digest over the bytes given decides, caches notwithstanding; a
+// match marks the frame verified as Verify's would.
+func (s *Snap) Judge(id node.UnitID, b []byte) error {
+	if !s.checksums {
+		return nil
+	}
+	if err := digestOf(id, b); err != nil {
+		return err
+	}
+	s.pv.set(id)
 	return nil
 }
 

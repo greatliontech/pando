@@ -678,8 +678,8 @@ func (p *Pager) Verify(first node.UnitID, n int) error {
 	if b == nil {
 		return errUnreadable("verify", first, n)
 	}
-	if xxh3.Hash(b[:len(b)-8]) != le.Uint64(b[len(b)-8:]) {
-		return fmt.Errorf("%w: frame %d", ErrPageDigest, first)
+	if err := digestOf(first, b); err != nil {
+		return err
 	}
 	p.pageVerified.set(first)
 	return nil
@@ -1001,6 +1001,38 @@ func (p *Pager) Run(first node.UnitID, n int) []byte {
 	// read to the page they hold, and the cap makes a missed bound
 	// loud rather than silent.
 	return p.m[off:end:end]
+}
+
+// digestOf checks a digest-bearing frame's trailing digest over the
+// bytes given — the one hash check every verifier and judge shares.
+func digestOf(first node.UnitID, b []byte) error {
+	if xxh3.Hash(b[:len(b)-8]) != le.Uint64(b[len(b)-8:]) {
+		return fmt.Errorf("%w: frame %d", ErrPageDigest, first)
+	}
+	return nil
+}
+
+// Judge checks frame id's digest over the bytes given — a batch's
+// private copy of the frame, or the frame itself — caches
+// notwithstanding: a walk whose outcome retires, relocates or shadows
+// pages trusts no page name it read from a frame it has not judged
+// since the medium could have changed it. Nil when checksums are off
+// or the batch owns the frame (its bytes are the batch's own, their
+// digest written at commit). A match marks the frame verified, as
+// Verify's would: the bytes judged were the frame's when the copy
+// was taken, so a judged path hashes a cold frame once.
+func (p *Pager) Judge(id node.UnitID, b []byte) error {
+	if !p.checksums {
+		return nil
+	}
+	if _, ok := p.dirty[id]; ok {
+		return nil
+	}
+	if err := digestOf(id, b); err != nil {
+		return err
+	}
+	p.pageVerified.set(id)
+	return nil
 }
 
 // Writable returns page id's buffer when the page may be mutated in

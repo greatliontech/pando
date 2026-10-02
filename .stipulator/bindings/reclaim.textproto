@@ -500,3 +500,43 @@ bindings {
   role: BINDING_ROLE_TESTS
   shape_hash: "e124117a36492e1f569c0cb730edf55c50add05f7f7e2d84fd8cb578a284af9e"
 }
+
+bindings {
+  requirement_id: "REQ-reclaim-drop-tree"
+  content_hash: "e0fc22f27b72279a35a491501abfa8b14206b1c555ff3208516d272dedd767c3"
+  source_hash: "7aed708043848dcf09cca90fb6e47f5881a29f095fcfe03f735959cba39f4ba6"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestRetiringWalksJudgeAFrameRottedAfterOpen"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "8d1e7edeeb478327e8c888beac132c5d91e838fa2b086a43fea5ff94249833a7"
+}
+
+bindings {
+  requirement_id: "REQ-reclaim-drop-tree"
+  content_hash: "e0fc22f27b72279a35a491501abfa8b14206b1c555ff3208516d272dedd767c3"
+  source_hash: "7aed708043848dcf09cca90fb6e47f5881a29f095fcfe03f735959cba39f4ba6"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestRetiringWalksJudgeAChainPageRottedAfterOpen"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "8665b282651f4b4d074027cd5eef60d8d63ecc2c00b0bb54071df045d0aa349a"
+}
+
+bindings {
+  requirement_id: "REQ-reclaim-range-delete"
+  content_hash: "25b7b8a96f439273e6b2c1742757e064eaca7bbdab55bede6f00979cf24e245f"
+  source_hash: "d4636778e5c7b512d617f69e72fb855af0eb12d63b255dfc992fcaad6271deb5"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestRangeDeleteRootCollapseJudgesThePromotedPage"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "23ef7cf47390b56d7b7f7c978cf5173d69ee4ea4b9a35110cb587dfaf9d02685"
+}
+
+bindings {
+  requirement_id: "REQ-reclaim-drop-tree"
+  content_hash: "e0fc22f27b72279a35a491501abfa8b14206b1c555ff3208516d272dedd767c3"
+  source_hash: "7aed708043848dcf09cca90fb6e47f5881a29f095fcfe03f735959cba39f4ba6"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestJudgedWalksOverTreesOfDifferentGeometry"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "668114a2e5f5dfa15014bd7f3e0c43fe58578e38b4f2952d1b8b22da258a824b"
+}

@@ -1612,3 +1612,39 @@ func TestLoopCountsCompactionAndDefragFailures(t *testing.T) {
 		t.Fatalf("a tick under the fault latch counted %d failures, want 2: the compaction and the defrag step each refused", st.MaintErrors)
 	}
 }
+
+// TestLoopRetriesARefusedCompactionAtCadence pins the loop's failure
+// accounting for a compaction step refused on a corruption verdict
+// (REQ-maint-loop-failure): a frame the relocation judges rotten
+// refuses the step, which counts one failure; the ticks that follow
+// hold off the refused step alone — the defragmentation step keeps
+// its schedule — until the bootstrap cadence comes round, when it is
+// tried again (and refused again, the rot standing).
+func TestLoopRetriesARefusedCompactionAtCadence(t *testing.T) {
+	db, path := openTemp(t, Options{})
+	defer db.Close()
+	branchRoot(t, db, "b", 3000)
+	root := branchRoot(t, db, "a", 3000)
+	rotAt(t, path, node.UnitID(root), 200, []byte{0xFF, 0xFF})
+	opt := MaintenanceOptions{Interval: time.Hour, CompactBudget: 64}
+	db.startMaintenance(opt)
+	defer db.stopMaintenance()
+	db.maintTick(opt, 1)
+	steps := db.Stats().MaintSteps
+	for n := 2; n < 1+maintDrainEvery; n++ {
+		db.maintTick(opt, n)
+		// The defragmentation step keeps its schedule: only the
+		// refused step is held off.
+		if st := db.Stats(); st.MaintSteps <= steps {
+			t.Fatalf("tick %d ran no step: the refusal held off the whole pair, not the refused step", n)
+		}
+		steps = db.Stats().MaintSteps
+	}
+	if st := db.Stats(); st.MaintErrors != 1 {
+		t.Fatalf("%d ticks over a refused compaction counted %d failures, want 1: the refusal is retried only at the bootstrap cadence", maintDrainEvery, st.MaintErrors)
+	}
+	db.maintTick(opt, 1+maintDrainEvery)
+	if st := db.Stats(); st.MaintErrors != 2 {
+		t.Fatalf("the cadence tick counted %d failures in all, want 2: the refused compaction is retried there", st.MaintErrors)
+	}
+}

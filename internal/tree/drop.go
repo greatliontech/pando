@@ -44,6 +44,7 @@ func (t *Tree) Drop() error {
 // being dropped.
 func (t *Tree) dropSubtree(id node.UnitID, depth int) error {
 	return t.visit(id, depth, &visitFuncs{
+		judge:   true, // every page name retired comes from a judged frame
 		keyExt:  t.retireKeyExtent,
 		valExt:  t.retireExtent,
 		sidecar: func(sid node.UnitID) { t.retireNode(sid) },

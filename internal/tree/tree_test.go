@@ -97,6 +97,10 @@ func (m *memPager) Unit(id node.UnitID) []byte {
 	return m.slice(id, 1)
 }
 
+// Judge is the pager's over this fake: no digests here, so every
+// frame passes — the judged walks are pinned over the real pager.
+func (m *memPager) Judge(node.UnitID, []byte) error { return nil }
+
 func (m *memPager) Run(first node.UnitID, n int) []byte {
 	if first == 0 || first+node.UnitID(n) > m.next {
 		return nil

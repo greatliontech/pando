@@ -59,6 +59,12 @@ type visitFuncs struct {
 	// fails the walk as the read did. The root's failure always fails
 	// the walk — nothing is reachable.
 	unreadable func(id node.UnitID, err error) bool
+	// judge makes the walk one whose outcome retires pages: every node
+	// frame — and every sidecar frame — is copied and judged before a
+	// page name is read from it (judgedPage), and a frame the judge
+	// rejects fails the walk with its verdict: the drop walk retires
+	// everything or nothing.
+	judge bool
 }
 
 // visit walks the subtree at id, dispatching every element to f. The
@@ -80,7 +86,14 @@ func (t *Tree) visitRec(id node.UnitID, depth int, f *visitFuncs) error {
 	if depth > maxDepth {
 		return fmt.Errorf("%w: tree walk exceeded depth %d", ErrCorrupt, maxDepth)
 	}
-	b, isLeaf, err := t.nodePage(id)
+	var b []byte
+	var isLeaf bool
+	var err error
+	if f.judge {
+		b, isLeaf, err = t.judgedPage(id, depth)
+	} else {
+		b, isLeaf, err = t.nodePage(id)
+	}
 	if err != nil {
 		if depth > 0 && f.unreadable != nil && f.unreadable(id, err) {
 			return nil
@@ -130,7 +143,13 @@ func (t *Tree) visitRec(id node.UnitID, depth int, f *visitFuncs) error {
 			if f.sidecar != nil {
 				f.sidecar(sid)
 			}
-			sb, err := t.sidecarPage(sid)
+			var sb []byte
+			var err error
+			if f.judge {
+				sb, err = t.judgedSidecar(sid)
+			} else {
+				sb, err = t.sidecarPage(sid)
+			}
 			if err != nil {
 				if f.unreadable != nil && f.unreadable(sid, err) {
 					break
@@ -162,4 +181,18 @@ func (t *Tree) visitRec(id node.UnitID, depth int, f *visitFuncs) error {
 		f.leave(id)
 	}
 	return nil
+}
+
+// judgedSidecar is judgedPage for a chain page under a judging walk:
+// the copy lives in the sidecar scratch, read for its link before the
+// next chain page replaces it.
+func (t *Tree) judgedSidecar(sid node.UnitID) ([]byte, error) {
+	buf, err := t.judgedCopy(&t.sbuf, sid, t.runUnits)
+	if err != nil {
+		return nil, err
+	}
+	if node.TypeOf(buf) != node.PageBufferSidecar {
+		return nil, fmt.Errorf("%w: page %d type %#x, want %#x", ErrCorrupt, sid, node.TypeOf(buf), node.PageBufferSidecar)
+	}
+	return buf, nil
 }

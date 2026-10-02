@@ -692,7 +692,41 @@ func (db *DB) maintTick(opt MaintenanceOptions, n int) {
 			db.sched.sweepRefusedAt = n
 		}
 	}
-	if opt.CompactBudget > 0 {
+	// due reports whether a step last refused on a corruption verdict
+	// at tick refusedAt is due: never refused, or the bootstrap
+	// cadence come round (REQ-maint-loop-failure). A step refused
+	// this tick is not due again this tick: the rot stands, and every
+	// further run would walk to it again.
+	due := func(refusedAt int) bool {
+		return refusedAt == 0 || (n-refusedAt)%maintDrainEvery == 0
+	}
+	runC, runD := due(db.sched.compactRefusedAt), due(db.sched.defragRefusedAt)
+	if opt.CompactBudget > 0 && (runC || runD) {
+		if runC {
+			db.sched.compactRefusedAt = 0
+		}
+		if runD {
+			db.sched.defragRefusedAt = 0
+		}
+		// pair runs one compaction-and-defragmentation pair, each
+		// step while it is due; false once neither is.
+		pair := func(accelerated bool) bool {
+			if runC && db.sched.compactRefusedAt == 0 {
+				_, err := db.compactStep(opt.CompactBudget, true, accelerated)
+				failed(err)
+				if errors.Is(err, node.ErrCorrupt) {
+					db.sched.compactRefusedAt = n
+				}
+			}
+			if runD && db.sched.defragRefusedAt == 0 {
+				_, err := db.defragStep(opt.CompactBudget, true, accelerated)
+				failed(err)
+				if errors.Is(err, node.ErrCorrupt) {
+					db.sched.defragRefusedAt = n
+				}
+			}
+			return (runC && db.sched.compactRefusedAt == 0) || (runD && db.sched.defragRefusedAt == 0)
+		}
 		// The base pair, accelerated while an arming is live; then
 		// acceleration's batching: up to maintAccelFactor-1 EXTRA
 		// ordinary step-pairs, each its own commit, the per-arming
@@ -707,16 +741,10 @@ func (db *DB) maintTick(opt MaintenanceOptions, n int) {
 			// factor of 1.
 			db.sched.accelQuota--
 		}
-		_, err := db.compactStep(opt.CompactBudget, true, acc)
-		failed(err)
-		_, err = db.defragStep(opt.CompactBudget, true, acc)
-		failed(err)
-		for i := 1; i < maintAccelFactor && db.sched.accelQuota > 0; i++ {
+		ok := pair(acc)
+		for i := 1; ok && i < maintAccelFactor && db.sched.accelQuota > 0; i++ {
 			db.sched.accelQuota--
-			_, err = db.compactStep(opt.CompactBudget, true, true)
-			failed(err)
-			_, err = db.defragStep(opt.CompactBudget, true, true)
-			failed(err)
+			ok = pair(true)
 		}
 	}
 	if opt.ScrubEvery > 0 && n%opt.ScrubEvery == 0 {

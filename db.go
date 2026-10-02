@@ -153,6 +153,15 @@ type DB struct {
 		// verdict changes only when the acquirable states do
 		// (REQ-maint-loop-failure).
 		sweepRefusedAt int
+		// compactRefusedAt and defragRefusedAt are sweepRefusedAt for
+		// the tick's compaction and defragmentation steps, each its
+		// own: a step refused on a corruption verdict (a frame its
+		// relocation judged rotten) is retried at the bootstrap
+		// cadence, never every tick — the rot stands until the frame
+		// is rewritten or its tree dropped — while the other step
+		// keeps its schedule.
+		compactRefusedAt int
+		defragRefusedAt  int
 	}
 	// snapGate counts open public Snapshots; Close drains it before
 	// unmapping (REQ-reclaim-close-drain) — a leaked snapshot

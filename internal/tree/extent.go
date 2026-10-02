@@ -138,14 +138,24 @@ func (t *Tree) retireExtent(freed node.ExtentRef) {
 		t.park(fmt.Errorf("%w: extent %d: a run of %d units is not readable", ErrCorrupt, freed.Page, n))
 		return
 	}
-	hb, err := t.headPage(freed.Page)
-	if err != nil {
-		t.park(err)
-		return
-	}
-	if got := node.ExtentLen(hb); got != freed.Len {
-		t.park(fmt.Errorf("%w: extent %d length %d, the retiring reference says %d", ErrCorrupt, freed.Page, got, freed.Len))
-		return
+	// On a checksummed store every retiring path reads its references
+	// from a judged copy of the frame (the shadow's digest, the drop
+	// walk's and the relocation's judged pages), so the reference is
+	// vouched for; without checksums only the head's agreement can
+	// vouch for it, at one head read per retired extent. The
+	// confinement rests on the tree's Checksums being the store's —
+	// the one flag the provider's Judge keys off — which every
+	// configuration derives from the pager's.
+	if !t.cfg.Checksums {
+		hb, err := t.headPage(freed.Page)
+		if err != nil {
+			t.park(err)
+			return
+		}
+		if got := node.ExtentLen(hb); got != freed.Len {
+			t.park(fmt.Errorf("%w: extent %d length %d, the retiring reference says %d", ErrCorrupt, freed.Page, got, freed.Len))
+			return
+		}
 	}
 	for i := 0; i < n; i++ {
 		t.w.Retire(freed.Page + node.UnitID(i))

@@ -201,6 +201,12 @@ type PageReader interface {
 	// provider — one cadence across every view of one open.
 	RunVerified(head node.UnitID) bool
 	MarkRunVerified(head node.UnitID)
+	// Judge checks frame id's digest over the bytes given — a private
+	// copy of the frame, or the frame — caches notwithstanding; nil
+	// when checksums are off or the view owns the frame. A walk whose
+	// outcome retires, relocates or shadows pages reads page names
+	// only from frames it has judged.
+	Judge(id node.UnitID, b []byte) error
 }
 
 // PageWriter is the tree's write seam: copy-on-write allocation over

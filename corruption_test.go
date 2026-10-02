@@ -426,11 +426,27 @@ func TestReadsOverAPageRottedAfterOpenAreAVerdict(t *testing.T) {
 // answer to rot after verification: a leaf verified this open whose
 // data end rots past the content afterwards — the readers still
 // parse it, and the delete's shift once copied past the page on it —
-// is refused when a batch takes its copy: ErrCorrupt carrying
-// ErrStructure, naming the committed page, the update refused, never
-// a panic in the splice; the store stays usable for the next batch.
+// is refused when a batch takes its copy, naming the committed page,
+// the update refused, never a panic in the splice; the store stays
+// usable for the next batch. On a checksummed store the copy's digest
+// answers first (ErrDigest); without checksums the copy's structure
+// does (ErrStructure).
 func TestWritesOverAPageRottedAfterOpenAreAVerdict(t *testing.T) {
-	db, path := openTemp(t, Options{})
+	for _, arm := range []struct {
+		name  string
+		opt   Options
+		kind  error
+		named string
+	}{
+		{"checksummed", Options{}, ErrDigest, "frame %d"},
+		{"no-checksums", Options{NoChecksums: true}, ErrStructure, "page %d:"},
+	} {
+		t.Run(arm.name, func(t *testing.T) { writesOverARottedLeaf(t, arm.opt, arm.kind, arm.named) })
+	}
+}
+
+func writesOverARottedLeaf(t *testing.T, opt Options, kind error, named string) {
+	db, path := openTemp(t, opt)
 	defer db.Close()
 	var root uint64
 	if err := db.Update(func(tx *Tx) error {
@@ -464,8 +480,8 @@ func TestWritesOverAPageRottedAfterOpenAreAVerdict(t *testing.T) {
 		_, err = tr.Delete([]byte("k"))
 		return err
 	})
-	verdictIs(t, "a delete through a leaf rotted after its verification", err, ErrStructure)
-	if !strings.Contains(err.Error(), fmt.Sprintf("page %d:", root)) {
+	verdictIs(t, "a delete through a leaf rotted after its verification", err, kind)
+	if !strings.Contains(err.Error(), fmt.Sprintf(named, root)) {
 		t.Fatalf("the verdict does not name the committed page %d: %v", root, err)
 	}
 	if err := db.Update(func(tx *Tx) error {
@@ -480,15 +496,29 @@ func TestWritesOverAPageRottedAfterOpenAreAVerdict(t *testing.T) {
 }
 
 // TestRetirementRefusesAReferenceLongerThanItsHead pins the
-// retirement's cross-check over the real pager: a value extent's
+// retirement's answer, over the real pager, to a value extent's
 // reference rotted after its verification to a longer run — still
-// readable, into the next extent's pages — is refused by the head's
-// stored length when a delete would retire it, the batch refused,
-// the neighbouring extent untouched. (The memory pager of the tree
-// tests refuses a run crossing its allocation and cannot reach this
-// check.)
+// readable, into the next extent's pages: when a delete would retire
+// it the batch is refused and the neighbouring extent is untouched.
+// On a checksummed store the shadow's judged digest refuses the leaf
+// (ErrDigest); without checksums the head's stored length disagrees
+// with the reference. (The memory pager of the tree tests refuses a
+// run crossing its allocation and cannot reach either.)
 func TestRetirementRefusesAReferenceLongerThanItsHead(t *testing.T) {
-	db, path := openTemp(t, Options{})
+	for _, arm := range []struct {
+		name string
+		opt  Options
+		want string
+	}{
+		{"checksummed", Options{}, "stored digest mismatch"},
+		{"no-checksums", Options{NoChecksums: true}, "the retiring reference says 12000"},
+	} {
+		t.Run(arm.name, func(t *testing.T) { retireALongerReference(t, arm.opt, arm.want) })
+	}
+}
+
+func retireALongerReference(t *testing.T, opt Options, want string) {
+	db, path := openTemp(t, opt)
 	defer db.Close()
 	big := bytes.Repeat([]byte{'v'}, 6000)
 	big2 := bytes.Repeat([]byte{'w'}, 6000)
@@ -553,8 +583,8 @@ func TestRetirementRefusesAReferenceLongerThanItsHead(t *testing.T) {
 		_, err = tr.Delete([]byte("k"))
 		return err
 	})
-	if !errors.Is(err, ErrCorrupt) || !strings.Contains(err.Error(), "the retiring reference says 12000") {
-		t.Fatalf("a delete retiring a reference longer than its head = %v, want ErrCorrupt from the head's disagreement", err)
+	if !errors.Is(err, ErrCorrupt) || !strings.Contains(err.Error(), want) {
+		t.Fatalf("a delete retiring a reference longer than its head = %v, want ErrCorrupt carrying %q", err, want)
 	}
 	if err := db.View(func(tx *Tx) error {
 		tr, err := tx.Tree("t")
@@ -564,6 +594,493 @@ func TestRetirementRefusesAReferenceLongerThanItsHead(t *testing.T) {
 		v, ok, err := tr.Get([]byte("k2"))
 		if err != nil || !ok || !bytes.Equal(v, big2) {
 			return fmt.Errorf("the neighbouring extent after the refused retirement: ok %v err %v", ok, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// branchRoot returns the root of tree name, which the fixture made a
+// branch by putting keys enough to split the leaf, verified and
+// cached by a read.
+func branchRoot(t *testing.T, db *DB, name string, keys int) uint64 {
+	t.Helper()
+	if err := db.Update(func(tx *Tx) error {
+		tr, err := tx.CreateTree(name, TreeConfig{})
+		if err != nil {
+			return err
+		}
+		for i := 0; i < keys; i++ {
+			if err := tr.Put([]byte(fmt.Sprintf("%s-%06d", name, i)), bytes.Repeat([]byte{'v'}, 100)); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var root uint64
+	if err := db.View(func(tx *Tx) error {
+		raw, ok, err := tx.reg.Get([]byte(name))
+		if err != nil || !ok {
+			return fmt.Errorf("registry read: %v %v", ok, err)
+		}
+		rec, err := tree.DecodeRegRecord(raw)
+		if err != nil {
+			return err
+		}
+		root = uint64(rec.Root)
+		if node.TypeOf(tx.r.Run(rec.Root, 1)) == (node.LeafInterleaved{}).Type() {
+			return fmt.Errorf("fixture: the root of %s is a leaf", name)
+		}
+		tr, err := tx.Tree(name)
+		if err != nil {
+			return err
+		}
+		_, _, err = tr.Get([]byte(fmt.Sprintf("%s-000000", name))) // the root verified and cached
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return root
+}
+
+// TestRetiringWalksJudgeAFrameRottedAfterOpen pins the judged walks
+// (REQ-reclaim-drop-tree, REQ-maint-compact, REQ-core-corruption-
+// verdict): a branch verified this open whose bytes rot afterwards —
+// any byte, a child pointer among them — is judged again before a
+// drop retires by it, a relocation follows it or a write shadows it,
+// and refused as ErrCorrupt carrying ErrDigest; the operation is
+// refused, the neighbouring tree intact.
+func TestRetiringWalksJudgeAFrameRottedAfterOpen(t *testing.T) {
+	update := func(op func(tx *Tx) error) func(db *DB) error {
+		return func(db *DB) error { return db.Update(op) }
+	}
+	for _, arm := range []struct {
+		name string
+		run  func(db *DB) error
+	}{
+		{"drop", update(func(tx *Tx) error { return tx.DropTree("a") })},
+		{"put", update(func(tx *Tx) error {
+			tr, err := tx.Tree("a")
+			if err != nil {
+				return err
+			}
+			return tr.Put([]byte("a-000001"), []byte("w"))
+		})},
+		{"delete-range", update(func(tx *Tx) error {
+			tr, err := tx.Tree("a")
+			if err != nil {
+				return err
+			}
+			return tr.DeleteRange([]byte("a-000100"), []byte("a-000900"))
+		})},
+		{"compact", func(db *DB) error { _, err := db.CompactStep(64); return err }},
+	} {
+		t.Run(arm.name, func(t *testing.T) {
+			db, path := openTemp(t, Options{})
+			defer db.Close()
+			// b first: its pages sit below a's, which end at the file's
+			// tail — where a compaction step relocates from.
+			// c's pages, dropped once a sits at the file's tail, are the
+			// space below b and a that a compaction step relocates a's
+			// tail into — repointing a's root through its shadow.
+			branchRoot(t, db, "c", 3000)
+			bRoot := node.UnitID(branchRoot(t, db, "b", 3000))
+			root := node.UnitID(branchRoot(t, db, "a", 3000))
+			if err := db.Update(func(tx *Tx) error { return tx.DropTree("c") }); err != nil {
+				t.Fatal(err)
+			}
+			// The root branch's first child pointer rotted after its
+			// verification to b's root: the cached verdict would serve
+			// the frame as sound, and the walk would retire or rewrite
+			// b's root as a's.
+			var c0 node.UnitID
+			if err := db.View(func(tx *Tx) error {
+				raw, _, err := tx.reg.Get([]byte("a"))
+				if err != nil {
+					return err
+				}
+				rec, err := tree.DecodeRegRecord(raw)
+				if err != nil {
+					return err
+				}
+				c0 = node.BranchPlain{}.Ptr0(ptrTo(db.nodeConfig(rec)), tx.r.Run(root, 1))
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			rotPointer(t, db, path, root, c0, bRoot)
+			err := arm.run(db)
+			verdictIs(t, arm.name+" through a branch whose child pointer rotted after its verification", err, ErrDigest)
+			if err := db.View(func(tx *Tx) error {
+				tr, err := tx.Tree("b")
+				if err != nil {
+					return err
+				}
+				v, ok, err := tr.Get([]byte("b-002999"))
+				if err != nil || !ok || len(v) != 100 {
+					return fmt.Errorf("the neighbouring tree after the refused %s: ok %v err %v", arm.name, ok, err)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+// chainOf builds tree name as a buffered-branch tree with a sidecar
+// chain of at least want pages under its root — keys put in small
+// committed batches until the chain is there — and returns the chain,
+// newest-first. Every page is cached as verified by its commit.
+func chainOf(t *testing.T, db *DB, name string, want int) []node.UnitID {
+	t.Helper()
+	if err := db.Update(func(tx *Tx) error {
+		_, err := tx.CreateTree(name, TreeConfig{Branch: BranchBuffered, BufferFence: true, SidecarDepth: 2})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	next := 0
+	for batch := 0; batch < 500; batch++ {
+		if err := db.Update(func(tx *Tx) error {
+			tr, err := tx.Tree(name)
+			if err != nil {
+				return err
+			}
+			for i := 0; i < 20; i++ {
+				if err := tr.Put([]byte(fmt.Sprintf("%s-%06d", name, next)), bytes.Repeat([]byte{'v'}, 100)); err != nil {
+					return err
+				}
+				next++
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		var chain []node.UnitID
+		if err := db.View(func(tx *Tx) error {
+			raw, ok, err := tx.reg.Get([]byte(name))
+			if err != nil || !ok {
+				return fmt.Errorf("registry read: %v %v", ok, err)
+			}
+			rec, err := tree.DecodeRegRecord(raw)
+			if err != nil {
+				return err
+			}
+			cfg := db.nodeConfig(rec)
+			page := tx.r.Run(rec.Root, 1)
+			if node.TypeOf(page) != (node.BranchBuffered{}).Type() {
+				return nil
+			}
+			sid, has, err := node.BranchBuffered{}.Sidecar(&cfg, page)
+			if err != nil {
+				return err
+			}
+			for ; has; has = sid != 0 {
+				chain = append(chain, sid)
+				sid = node.SidecarNext(tx.r.Run(sid, 1))
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if len(chain) >= want {
+			return chain
+		}
+	}
+	t.Fatalf("fixture: no sidecar chain of %d pages under %s after %d keys", want, name, next)
+	return nil
+}
+
+// TestRetiringWalksJudgeAChainPageRottedAfterOpen pins the judged
+// walks over a buffered branch's sidecar chain: a chain page verified
+// this open whose bytes rot afterwards is judged again before a
+// spill shadows it, a drain's disposal or a range delete retires by
+// its link, a drop retires it or a relocation follows it — refused as
+// ErrCorrupt carrying ErrDigest, the operation refused, the
+// neighbouring tree intact.
+func TestRetiringWalksJudgeAChainPageRottedAfterOpen(t *testing.T) {
+	update := func(op func(tx *Tx) error) func(db *DB) error {
+		return func(db *DB) error { return db.Update(op) }
+	}
+	// putUntil appends fresh keys until the buffer's next spill or
+	// drain touches the chain: the first error is the operation's.
+	putUntil := update(func(tx *Tx) error {
+		tr, err := tx.Tree("a")
+		if err != nil {
+			return err
+		}
+		for i := 0; i < 5000; i++ {
+			if err := tr.Put([]byte(fmt.Sprintf("z-%06d", i)), bytes.Repeat([]byte{'w'}, 100)); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	for _, arm := range []struct {
+		name   string
+		pages  int // chain length the fixture builds
+		rotted int // the chain page rotted, newest-first
+		run    func(db *DB) error
+	}{
+		{"spill", 1, 0, putUntil},
+		{"drain", 2, 1, putUntil},
+		{"delete-range", 1, 0, update(func(tx *Tx) error {
+			tr, err := tx.Tree("a")
+			if err != nil {
+				return err
+			}
+			return tr.DeleteRange([]byte("a-000010"), []byte("a-000090"))
+		})},
+		{"drop", 1, 0, update(func(tx *Tx) error { return tx.DropTree("a") })},
+		{"compact", 1, 0, func(db *DB) error { _, err := db.CompactStep(64); return err }},
+	} {
+		t.Run(arm.name, func(t *testing.T) {
+			db, path := openTemp(t, Options{})
+			defer db.Close()
+			// c's pages, dropped once a sits at the file's tail, are the
+			// space a compaction step relocates a's tail into.
+			branchRoot(t, db, "c", 3000)
+			bChain := chainOf(t, db, "b", 1)
+			chain := chainOf(t, db, "a", arm.pages)
+			if err := db.Update(func(tx *Tx) error { return tx.DropTree("c") }); err != nil {
+				t.Fatal(err)
+			}
+			// The chain page's link rotted after the page's verification
+			// to b's sidecar: the cached verdict would serve the frame
+			// as sound, and a walk retiring by the link would retire
+			// b's page. (The link sits directly after the fixed header,
+			// REQ-format-buffer-sidecar.)
+			var link [8]byte
+			binary.LittleEndian.PutUint64(link[:], uint64(bChain[0]))
+			rotAt(t, path, chain[arm.rotted], 12, link[:])
+			if err := db.View(func(tx *Tx) error {
+				if got := node.SidecarNext(tx.r.Run(chain[arm.rotted], 1)); got != bChain[0] {
+					return fmt.Errorf("fixture: the rotted link reads %d, want %d", got, bChain[0])
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			err := arm.run(db)
+			verdictIs(t, arm.name+" through a chain page rotted after its verification", err, ErrDigest)
+			if err := db.View(func(tx *Tx) error {
+				tr, err := tx.Tree("b")
+				if err != nil {
+					return err
+				}
+				v, ok, err := tr.Get([]byte("b-000000"))
+				if err != nil || !ok || len(v) != 100 {
+					return fmt.Errorf("the neighbouring tree after the refused %s: ok %v err %v", arm.name, ok, err)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+// ptrTo is &v for a value in an expression.
+func ptrTo[T any](v T) *T { return &v }
+
+// treeRoot returns the committed root of tree name.
+func treeRoot(t *testing.T, db *DB, name string) node.UnitID {
+	t.Helper()
+	var root node.UnitID
+	if err := db.View(func(tx *Tx) error {
+		raw, ok, err := tx.reg.Get([]byte(name))
+		if err != nil || !ok {
+			return fmt.Errorf("registry read: %v %v", ok, err)
+		}
+		rec, err := tree.DecodeRegRecord(raw)
+		root = rec.Root
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return root
+}
+
+// rotPointer rots the 8-byte little-endian page id `from` on page id
+// to name `to` — a child pointer or a chain link rotted to another
+// tree's live page, the harm the judged walks refuse — and asserts
+// the mapping shows the rot.
+func rotPointer(t *testing.T, db *DB, path string, id node.UnitID, from, to node.UnitID) {
+	t.Helper()
+	var at int
+	if err := db.View(func(tx *Tx) error {
+		var want [8]byte
+		binary.LittleEndian.PutUint64(want[:], uint64(from))
+		at = bytes.Index(tx.r.Run(id, 1), want[:])
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if at < 0 {
+		t.Fatalf("fixture: page %d holds no pointer to %d", id, from)
+	}
+	var b [8]byte
+	binary.LittleEndian.PutUint64(b[:], uint64(to))
+	rotAt(t, path, id, at, b[:])
+}
+
+// TestJudgedWalksOverTreesOfDifferentGeometry pins the judged
+// copies' scratch across the trees one transaction walks: a drop of
+// a single-unit tree followed by a drop of a four-unit tree, and a
+// compaction step over both, run over one reused handle — the
+// scratch grows to the larger node, never slices past its capacity.
+func TestJudgedWalksOverTreesOfDifferentGeometry(t *testing.T) {
+	db, _ := openTemp(t, Options{})
+	defer db.Close()
+	for _, tr := range []struct {
+		name string
+		exp  uint8
+	}{{"small", 0}, {"big", 2}} {
+		if err := db.Update(func(tx *Tx) error {
+			h, err := tx.CreateTree(tr.name, TreeConfig{NodeSizeExp: tr.exp})
+			if err != nil {
+				return err
+			}
+			for i := 0; i < 3000; i++ {
+				if err := h.Put([]byte(fmt.Sprintf("%s-%06d", tr.name, i)), bytes.Repeat([]byte{'v'}, 100)); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := db.CompactStep(256); err != nil {
+		t.Fatalf("a compaction step over both geometries: %v", err)
+	}
+	if err := db.Update(func(tx *Tx) error {
+		if err := tx.DropTree("small"); err != nil {
+			return err
+		}
+		return tx.DropTree("big")
+	}); err != nil {
+		t.Fatalf("a drop of both geometries in one transaction: %v", err)
+	}
+}
+
+// TestRangeDeleteRootCollapseJudgesThePromotedPage pins the range
+// delete's root collapse (REQ-reclaim-range-delete,
+// REQ-core-corruption-verdict): the zero-separator pass-through it
+// retires and whose pointer it adopts as the root is judged first —
+// a pointer rotted after the page's verification to another tree's
+// root is refused as ErrCorrupt carrying ErrDigest, the tree's root
+// unchanged, the other tree intact; unjudged, the tree would adopt
+// the other tree's root and retire it with its next write.
+func TestRangeDeleteRootCollapseJudgesThePromotedPage(t *testing.T) {
+	db, path := openTemp(t, Options{})
+	defer db.Close()
+	bRoot := node.UnitID(branchRoot(t, db, "b", 3000))
+	if err := db.Update(func(tx *Tx) error {
+		tr, err := tx.CreateTree("a", TreeConfig{})
+		if err != nil {
+			return err
+		}
+		for i := 0; i < 40000; i++ {
+			if err := tr.Put([]byte(fmt.Sprintf("a-%06d", i)), bytes.Repeat([]byte{'v'}, 100)); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var cfg node.Config
+	if err := db.View(func(tx *Tx) error {
+		raw, _, err := tx.reg.Get([]byte("a"))
+		if err != nil {
+			return err
+		}
+		rec, err := tree.DecodeRegRecord(raw)
+		if err != nil {
+			return err
+		}
+		cfg = db.nodeConfig(rec)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	plain := node.BranchPlain{}
+	// sep0 returns a branch's first separator and first child; the
+	// page must be a branch.
+	sep0 := func(id node.UnitID) (key []byte, child node.UnitID) {
+		if err := db.View(func(tx *Tx) error {
+			page := tx.r.Run(id, 1)
+			if node.TypeOf(page) != plain.Type() {
+				return fmt.Errorf("fixture: page %d is not a plain branch", id)
+			}
+			var kb []byte
+			s, err := plain.SepAt(&cfg, page, 0, &kb)
+			if err != nil {
+				return err
+			}
+			key, child = bytes.Clone(s.Key), plain.Ptr0(&cfg, page)
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return key, child
+	}
+	rootSep0, c1 := sep0(treeRoot(t, db, "a"))
+	c1Sep0, _ := sep0(c1) // c1 is a branch: the tree is three levels deep
+	// C1 loses every child but its first: a committed zero-separator
+	// pass-through below the root.
+	if err := db.Update(func(tx *Tx) error {
+		tr, err := tx.Tree("a")
+		if err != nil {
+			return err
+		}
+		return tr.DeleteRange(c1Sep0, rootSep0)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	root := treeRoot(t, db, "a")
+	rootSep0, c1 = sep0(root)
+	var c1Child node.UnitID
+	if err := db.View(func(tx *Tx) error {
+		page := tx.r.Run(c1, 1)
+		if node.TypeOf(page) != plain.Type() || node.Count(page) != 0 {
+			return fmt.Errorf("fixture: page %d is not a zero-separator branch", c1)
+		}
+		c1Child = plain.Ptr0(&cfg, page)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// The pass-through's one pointer rotted to b's root after its
+	// verification (its commit cached it as verified).
+	rotPointer(t, db, path, c1, c1Child, bRoot)
+	// Everything from the root's second child on goes: the root
+	// collapses onto the pass-through, and the pass-through's pointer
+	// would become the tree's root.
+	err := db.Update(func(tx *Tx) error {
+		tr, err := tx.Tree("a")
+		if err != nil {
+			return err
+		}
+		return tr.DeleteRange(rootSep0, nil)
+	})
+	verdictIs(t, "a root collapse onto a pass-through rotted after its verification", err, ErrDigest)
+	if got := treeRoot(t, db, "a"); got != root {
+		t.Fatalf("the refused collapse moved a's root %d -> %d", root, got)
+	}
+	if err := db.View(func(tx *Tx) error {
+		tr, err := tx.Tree("b")
+		if err != nil {
+			return err
+		}
+		v, ok, err := tr.Get([]byte("b-002999"))
+		if err != nil || !ok || len(v) != 100 {
+			return fmt.Errorf("the neighbouring tree after the refused collapse: ok %v err %v", ok, err)
 		}
 		return nil
 	}); err != nil {

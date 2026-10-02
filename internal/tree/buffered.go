@@ -410,16 +410,24 @@ func (t *Tree) replay(id node.UnitID, buf []byte, msgs []node.Msg) error {
 }
 
 // writableSidecar shadows the linked sidecar page for this batch and
-// relinks the branch to the shadow.
+// relinks the branch to the shadow — writableNode's order for a chain
+// page: typed raw before the copy, the copy judged and validated.
 func (t *Tree) writableSidecar(id node.UnitID, buf []byte, sid node.UnitID) ([]byte, node.UnitID, error) {
 	if b := t.w.Writable(sid, t.runUnits); b != nil {
 		return b, sid, nil
 	}
-	if _, err := t.sidecarPage(sid); err != nil {
+	src, err := t.rawFrame(sid, t.runUnits)
+	if err != nil {
 		return nil, 0, err
+	}
+	if node.TypeOf(src) != node.PageBufferSidecar {
+		return nil, 0, fmt.Errorf("%w: page %d type %#x, want %#x", ErrCorrupt, sid, node.TypeOf(src), node.PageBufferSidecar)
 	}
 	nid, nb, err := t.w.Shadow(sid, t.runUnits)
 	if err != nil {
+		return nil, 0, corruptRead(err)
+	}
+	if err := t.r.Judge(sid, nb); err != nil {
 		return nil, 0, corruptRead(err)
 	}
 	if err := node.ValidateSidecar(&t.cfg, nb); err != nil {
@@ -449,39 +457,71 @@ func (t *Tree) writableSidecar(id node.UnitID, buf []byte, sid node.UnitID) ([]b
 // a corrupt cycle, never a long chain.
 const maxSidecarWalk = node.MaxSpillDepth + 1
 
-// chain resolves the sidecar chain from its head id, newest-first.
+// chain resolves the sidecar chain from its head id, newest-first,
+// each page borrowed from the mapping — a reader's chain.
 func (t *Tree) chain(head node.UnitID) ([]node.ChainPage, error) {
+	var out []node.ChainPage
+	err := t.walkChain(head, false, func(sid node.UnitID, sb []byte) {
+		out = append(out, node.ChainPage{ID: sid, Buf: sb})
+	})
+	return out, err
+}
+
+// judgedChain is chain for a walk whose outcome retires by the chain's
+// page names — the drain's disposal, the relocation: every frame is
+// copied and judged (judgedSidecar) before its link is read, so a link
+// rotted after its frame's verification names no page to a
+// retirement. Only the ids come back; one scratch serves every frame.
+func (t *Tree) judgedChain(head node.UnitID) ([]node.UnitID, error) {
+	var out []node.UnitID
+	err := t.walkChain(head, true, func(sid node.UnitID, _ []byte) {
+		out = append(out, sid)
+	})
+	return out, err
+}
+
+// walkChain follows the chain from head, newest-first, handing each
+// page to f; judge copies and judges each frame before its link is
+// read, and f then sees the copy.
+func (t *Tree) walkChain(head node.UnitID, judge bool, f func(node.UnitID, []byte)) error {
 	if head == 0 {
 		// A linked chain always has a head: the sidecar flag with no
 		// page behind it is a malformed branch, refused like any other
 		// corrupt chain — never read as an empty chain.
-		return nil, fmt.Errorf("%w: sidecar chain linked at unit 0", ErrCorrupt)
+		return fmt.Errorf("%w: sidecar chain linked at unit 0", ErrCorrupt)
 	}
-	var out []node.ChainPage
-	for sid := head; sid != 0; {
-		if len(out) > maxSidecarWalk {
-			return nil, fmt.Errorf("%w: sidecar chain exceeds %d pages", ErrCorrupt, maxSidecarWalk)
+	for sid, walked := head, 0; sid != 0; walked++ {
+		if walked > maxSidecarWalk {
+			return fmt.Errorf("%w: sidecar chain exceeds %d pages", ErrCorrupt, maxSidecarWalk)
 		}
-		sb, err := t.sidecarPage(sid)
+		var sb []byte
+		var err error
+		if judge {
+			sb, err = t.judgedSidecar(sid)
+		} else {
+			sb, err = t.sidecarPage(sid)
+		}
 		if err != nil {
-			return nil, err
+			return err
 		}
-		out = append(out, node.ChainPage{ID: sid, Buf: sb})
+		f(sid, sb)
 		sid = node.SidecarNext(sb)
 	}
-	return out, nil
+	return nil
 }
 
 // retireChain retires every page of the sidecar chain at head — the
 // drain's disposal: a drain that retires only the head leaks the tail
-// from reclamation (REQ-core-reclaim-safety's walk completeness).
+// from reclamation (REQ-core-reclaim-safety's walk completeness), and
+// one that retires by a link it has not judged frees another tree's
+// page on a rotted link.
 func (t *Tree) retireChain(head node.UnitID) error {
-	pages, err := t.chain(head)
+	pages, err := t.judgedChain(head)
 	if err != nil {
 		return err
 	}
 	for _, p := range pages {
-		t.retireNode(p.ID)
+		t.retireNode(p)
 	}
 	return nil
 }

@@ -48,15 +48,13 @@ func (t *Tree) DeleteRange(lo, hi []byte) error {
 	// zero-separator branches stay as legal pass-throughs for the same
 	// reason.
 	for t.root != 0 {
-		b, err := t.page(t.root)
-		if err != nil {
-			return t.poison(err)
-		}
 		// The chain's next page is the promoted child, untyped by the
-		// walk when its subtree lay outside the range: classify it
+		// walk when its subtree lay outside the range: classified
 		// before any layout reads it — a page that is neither node
-		// kind is corrupt, never a branch to retire and unwrap.
-		isLeaf, err := t.nodeKind(t.root, b)
+		// kind is corrupt, never a branch to retire and unwrap — and
+		// judged, since the collapse retires it and adopts the page
+		// its pointer names as the root.
+		b, isLeaf, err := t.judgedPage(t.root, 0)
 		if err != nil {
 			return t.poison(err)
 		}

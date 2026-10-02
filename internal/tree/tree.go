@@ -92,6 +92,8 @@ type Tree struct {
 	kb      []byte        // key-reconstruction buffer for searches
 	path    []level       // write-descent scratch
 	sc2kids []node.UnitID // bounds-recompute scratch
+	jbufs   [][]byte      // judged-frame copies, one per walk depth (judgedPage)
+	sbuf    []byte        // the judged sidecar copy under a judging walk
 	tcErr   error         // a parked fault: a comparator's extent read, a retirement's run (park)
 
 	// gen counts mutations; cursors capture it at open and refuse to
@@ -362,6 +364,13 @@ func (t *Tree) frame(id node.UnitID, units int) ([]byte, error) {
 			return nil, corruptRead(err)
 		}
 	}
+	return t.rawFrame(id, units)
+}
+
+// rawFrame is frame without the verification: the read for a path
+// that judges a copy of the frame next (judgedCopy), so a cold frame
+// is hashed once, by the judge.
+func (t *Tree) rawFrame(id node.UnitID, units int) ([]byte, error) {
 	b := t.r.Run(id, units)
 	if b == nil {
 		return nil, fmt.Errorf("%w: unreadable page %d", ErrCorrupt, id)
@@ -374,6 +383,47 @@ func (t *Tree) frame(id node.UnitID, units int) ([]byte, error) {
 // decoder answer that is an error passes through here.
 func (t *Tree) verdict(id node.UnitID, err error) error {
 	return fmt.Errorf("page %d: %w", id, err)
+}
+
+// judgedPage is nodePage for a walk whose outcome retires, relocates
+// or shadows pages: the frame is copied into the depth's scratch and
+// the copy judged — the digest over it, caches notwithstanding — so
+// the page names the walk reads come from bytes the medium can no
+// longer change and the judge has vouched for. A frame the batch
+// owns passes the judge unhashed (its digest is written at commit).
+func (t *Tree) judgedPage(id node.UnitID, depth int) ([]byte, bool, error) {
+	for len(t.jbufs) <= depth {
+		t.jbufs = append(t.jbufs, nil)
+	}
+	buf, err := t.judgedCopy(&t.jbufs[depth], id, t.runUnits)
+	if err != nil {
+		return nil, false, err
+	}
+	isLeaf, err := t.nodeKind(id, buf)
+	if err != nil {
+		return nil, false, err
+	}
+	return buf, isLeaf, nil
+}
+
+// judgedCopy reads frame id raw, copies it into the scratch — grown
+// when a tree of a larger geometry reuses it — and judges the copy:
+// the one copy-and-judge every judged path shares. The copy is
+// returned; the scratch keeps it until the next call.
+func (t *Tree) judgedCopy(scratch *[]byte, id node.UnitID, units int) ([]byte, error) {
+	b, err := t.rawFrame(id, units)
+	if err != nil {
+		return nil, err
+	}
+	if cap(*scratch) < len(b) {
+		*scratch = make([]byte, len(b))
+	}
+	buf := (*scratch)[:len(b)]
+	copy(buf, b)
+	if err := t.r.Judge(id, buf); err != nil {
+		return nil, corruptRead(err)
+	}
+	return buf, nil
 }
 
 // corruptRead classes a provider's read failure: a verdict the

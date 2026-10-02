@@ -22,6 +22,14 @@ independent. (What has landed or been retired is git's history.)
   it. *Lands: when a change set adds a page layout to node
   (checkable at triage).*
 
+- **Three chain walks.** The sidecar chain is followed by
+  `walkChain` (the reader's `chain` and the retiring `judgedChain`
+  over it) and again by the structural visit (`visitRec`'s chain
+  loop, with its unreadable and verdict hooks). Collapse: the visit's
+  loop over `walkChain` with the hooks it needs, one bound and one
+  link read for every chain walk. *Lands: 8 (the chunk's close-out
+  consolidation scan dispositions it).*
+
 Every other collapse the pass surfaced landed, retired by
 measurement or derivation with the duplication documented where it
 stays, or closed by a structural test.

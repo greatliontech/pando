@@ -141,7 +141,13 @@ verification or after it, under a reader, a writer or a walk — makes the
 engine fault its host or read outside the page it was given; a
 reader's checks bound every read to that page, and content that
 parses but is wrong is the once-per-version verification's accepted
-exposure, never a crash.
+exposure, never a crash — for a reader. A write re-verifies every
+frame it shadows, at the copy, and every frame it reads a page name
+from and retires or adopts without shadowing it, at the read —
+caches notwithstanding, and before anything of the batch can
+commit — so no commit shadows, retires, relocates or adopts a page
+named by a frame rotted after its verification; a write's
+navigation reads stay the reader's exposure.
 A configuration the file cannot serve (a unit size other than the
 file's, a mapping bound below its frontier, a format version other
 than the engine's) is a refusal of the configuration, never a

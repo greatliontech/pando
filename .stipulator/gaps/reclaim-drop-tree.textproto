@@ -1,8 +1,0 @@
-# proto-file: proto/stipulator/v1/records.proto
-# proto-message: stipulator.v1.Gap
-
-requirement_id: "REQ-reclaim-drop-tree"
-reason: "built; the witness pass (docs/issues/witness-pass.md) binds the suite and settles the witness class"
-content_hash: "ff09ed11df59e70b5e5bf24ca2d17576c2bf2dd85016c2227135ad1d71952fb9"
-source_hash: "bc65f96b46421171151aef0300a1309a82ff55aa31d869f7117084c6a31a7ad5"
-lands { covered: "REQ-reclaim-drop-tree" }

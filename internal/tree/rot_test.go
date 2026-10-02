@@ -263,6 +263,52 @@ func TestSidecarShadowOverARottedPageIsAVerdict(t *testing.T) {
 	}
 }
 
+// TestSidecarShadowRefusesAForeignType pins the spill's shadow over a
+// chain page that is not one — the branch's link stomped to a page of
+// another type (checksums off: the type byte is the only guard) —
+// refused as corrupt before any allocation, as writableNode refuses a
+// foreign node page.
+func TestSidecarShadowRefusesAForeignType(t *testing.T) {
+	cfg := node.Config{PageSize: 4096, GroupTarget: 16, SpillDepth: 2}
+	for _, tc := range []struct {
+		name string
+		typ  byte
+	}{
+		{"unknown byte", 0x7f},
+		{"leaf", node.PageLeafInterleaved},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mb := newMemPager(cfg.PageSize)
+			tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, 0, mb, nil)
+			for i := 0; i < 4000; i++ {
+				if err := tr.Put([]byte(fmt.Sprintf("k%06d", i)), []byte("v")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			rootBuf := mb.arenaAt(tr.root)
+			bb := node.BranchBuffered{}
+			resetBuffer(bb, &tr.cfg, rootBuf)
+			sid, sideBuf := mb.AllocRun(1)
+			clear(sideBuf)
+			node.InitSidecar(&tr.cfg, sideBuf)
+			if !setSidecar(bb, &tr.cfg, rootBuf, sideBuf, sid) {
+				t.Fatal("harness: SetSidecar refused")
+			}
+			mb.commitAll()
+			sideBuf[0] = tc.typ
+			tr.gen++
+			next := mb.next
+			_, _, err := tr.writableSidecar(tr.root, rootBuf, sid)
+			if !errors.Is(err, ErrCorrupt) {
+				t.Fatalf("a spill's shadow of a page typed %#x = %v, want ErrCorrupt", tc.typ, err)
+			}
+			if mb.next != next {
+				t.Fatalf("the refused shadow allocated: next unit %d, was %d", mb.next, next)
+			}
+		})
+	}
+}
+
 // TestKeyExtentRunUnitsClampsBelowTheThreshold pins the reach walks'
 // unit count for a key reference whose length rotted to or below
 // the inline threshold: the head alone. The wrapped subtraction

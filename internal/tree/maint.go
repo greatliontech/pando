@@ -345,6 +345,12 @@ func (rw *reloWalk) node(id node.UnitID, depth int) (node.UnitID, bool, error) {
 	if depth > maxDepth {
 		return 0, false, fmt.Errorf("%w: relocation walk exceeded depth %d", ErrCorrupt, maxDepth)
 	}
+	// Read as a reader: every page this walk relocates or retires by a
+	// name read here is repointed through this page's shadow, which
+	// is judged at the copy (writableNode) before anything can
+	// commit — a rotted name is refused there and the batch rolls
+	// back, retirements included — so a frame the walk only descends
+	// through is never copied or hashed.
 	b, isLeaf, err := t.nodePage(id)
 	if err != nil {
 		return 0, false, err
@@ -427,6 +433,11 @@ func (rw *reloWalk) node(id node.UnitID, depth int) (node.UnitID, bool, error) {
 			return nid, nid != id, t.verdict(nid, err)
 		}
 		if has && !onSeekInterior {
+			// Read as a reader, like the node: a moved chain page's
+			// link is rewritten in its predecessor's shadow or the
+			// branch's, each judged at the copy, head-first — every
+			// link a move acts on is judged before the next page is
+			// touched, and a mismatch rolls the batch back.
 			pages, err := t.chain(head)
 			if err != nil {
 				return nid, nid != id, err
@@ -468,6 +479,9 @@ func (rw *reloWalk) node(id node.UnitID, depth int) (node.UnitID, bool, error) {
 				}
 				sid2, sb2, err := t.w.Shadow(pages[i].ID, t.runUnits)
 				if err != nil {
+					return nid, nid != id, corruptRead(err)
+				}
+				if err := t.r.Judge(pages[i].ID, sb2); err != nil {
 					return nid, nid != id, corruptRead(err)
 				}
 				if err := node.ValidateSidecar(&t.cfg, sb2); err != nil {

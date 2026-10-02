@@ -23,9 +23,10 @@ type level struct {
 // savepoint-frozen. The page is typed before it is copied — a page
 // that is not a node of this tree refuses as corrupt with no shadow
 // allocated, so no caller handles a page it never typed — and the
-// source is digest-verified before the copy (a shadow must not
-// launder corruption into a fresh page) and retired when a shadow
-// happens: the new state no longer references it. The shadow charges
+// copy is judged (a shadow must not launder corruption into a fresh
+// page: the digest over the copy is the source's verification) and
+// the source retired when a shadow happens: the new state no longer
+// references it. The shadow charges
 // its whole run under the kind it was typed as; sidecar and extent
 // pages are shadowed and counted at their own sites.
 func (t *Tree) writableNode(id node.UnitID) (nid node.UnitID, buf []byte, isLeaf bool, err error) {
@@ -33,17 +34,33 @@ func (t *Tree) writableNode(id node.UnitID) (nid node.UnitID, buf []byte, isLeaf
 		isLeaf, err = t.nodeKind(id, b)
 		return id, b, isLeaf, err
 	}
-	_, isLeaf, err = t.nodePage(id)
+	// Typed before the copy, so a foreign page is refused without an
+	// allocation; the source is read raw — the judge over the copy is
+	// its verification, one hash on a cold frame.
+	src, err := t.rawFrame(id, t.runUnits)
 	if err != nil {
+		return 0, nil, false, err
+	}
+	if _, err := t.nodeKind(id, src); err != nil {
 		return 0, nil, false, err
 	}
 	nid, buf, err = t.w.Shadow(id, t.runUnits)
 	if err != nil {
 		return 0, nil, false, corruptRead(err)
 	}
-	// The copy is the batch's own from here: validated once, every
-	// index a writer derives from it is sound (the readers over the
-	// mapping bound each read instead — their bytes can change).
+	// The copy is the batch's own from here: judged once — its digest,
+	// caches notwithstanding, so a frame rotted after its verification
+	// names no page this batch would shadow, retire or relocate —
+	// typed again on its own bytes (the mapping's can change under the
+	// copy), and validated once, so every index a writer derives from
+	// it is sound (the readers over the mapping bound each read
+	// instead).
+	if err := t.r.Judge(id, buf); err != nil {
+		return 0, nil, false, corruptRead(err)
+	}
+	if isLeaf, err = t.nodeKind(id, buf); err != nil {
+		return 0, nil, false, err
+	}
 	if isLeaf {
 		err = t.leaf.Validate(&t.cfg, buf)
 	} else {

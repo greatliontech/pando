@@ -1,10 +1,6 @@
 package pager
 
 import (
-	"fmt"
-
-	"github.com/zeebo/xxh3"
-
 	"github.com/greatliontech/pando/internal/node"
 )
 
@@ -116,6 +112,23 @@ func (s *Shard) Run(first node.UnitID, n int) []byte {
 	return s.p.m[off:end:end] // capacity-capped, as Pager.Run
 }
 
+// Judge is Pager.Judge for the shard's view: nil for a frame the
+// shard owns; a match marks the frame verified in the shared bitmap,
+// as Verify's would.
+func (s *Shard) Judge(id node.UnitID, b []byte) error {
+	if !s.p.checksums {
+		return nil
+	}
+	if _, ok := s.dirty[id]; ok {
+		return nil
+	}
+	if err := digestOf(id, b); err != nil {
+		return err
+	}
+	s.p.pageVerified.set(id)
+	return nil
+}
+
 // Verify checks a committed frame's digest through the shard's own
 // stable bounds — never through the pager's live frontier, which
 // moves under concurrent sibling allocation. The verified-set dedup is
@@ -131,8 +144,8 @@ func (s *Shard) Verify(first node.UnitID, n int) error {
 	if b == nil {
 		return errUnreadable("verify", first, n)
 	}
-	if xxh3.Hash(b[:len(b)-8]) != le.Uint64(b[len(b)-8:]) {
-		return fmt.Errorf("%w: frame %d", ErrPageDigest, first)
+	if err := digestOf(first, b); err != nil {
+		return err
 	}
 	s.p.pageVerified.set(first)
 	return nil

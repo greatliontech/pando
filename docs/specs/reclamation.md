@@ -440,7 +440,11 @@ commit, remove its registry entry and retire every page reachable from
 its root — interior pages, leaf pages, key extents, value extents, and
 sidecar pages of buffered branches — by structural walk, in time
 proportional to the page count plus entry headers, never by per-key
-deletion.
+deletion. The walk re-verifies every frame it reads page names from —
+verification caches notwithstanding, since the pages it retires are
+named by those frames' content — and a mismatch refuses the drop with
+the fault, nothing retired: a frame rotted after its verification
+names no page of another tree to a retirement.
 
 **REQ-reclaim-range-delete** (behavior): Deleting a key range MUST
 remove every stored key in the half-open range and retire everything
@@ -518,8 +522,12 @@ above it; the step's cost bound is then the budget plus that one
 item, and every other case keeps the budget strict) — by
 rewriting node pages through the ordinary copy-on-write path and
 copying extent runs whole, updating every referent, retiring every
-vacated page, preserving every structural, bounds, and reclamation
-invariant, publishing as a normal commit, and never placing relocated
+vacated page — every copy it takes re-verified at the copy,
+verification caches notwithstanding, so no page named by a frame
+rotted after its verification is relocated or retired by a commit, a
+mismatch ending the step with the fault — preserving every
+structural, bounds, and reclamation invariant, publishing as a
+normal commit, and never placing relocated
 content at or above the step's target boundary — reclaimed entries
 drawn there re-enter the log unconsumed, exactly the FIFO remainder
 rule of REQ-reclaim-consume, while the step's commit machinery
@@ -658,12 +666,13 @@ cadence over their own counters, un-shiftable by loop ticks.
 > size Interval and CompactBudget to their gap.
 
 **REQ-maint-loop-failure** (behavior): An operation the background
-loop runs that fails MUST count in `MaintErrors`, and a sweep
-refused on a corruption verdict is re-run by the loop at its
-bootstrap cadence rather than every tick — the verdict can change
-only when the acquirable states do (a publish, a pin's release, an
-anchor's advance), and the cadence bounds what a standing fault
-costs in marking.
+loop runs that fails MUST count in `MaintErrors`, and a sweep, or a
+compaction or defragmentation step, refused on a corruption verdict
+is re-run by the loop at its bootstrap cadence rather than every
+tick — a sweep's verdict can change only when the acquirable states
+do (a publish, a pin's release, an anchor's advance), a step's only
+when the rotten frame is rewritten or its tree dropped, and the
+cadence bounds what a standing fault costs in marking or walking.
 
 **REQ-maint-release** (behavior): When every page at and above a
 boundary is free — reclaimed and held unallocated — a commit MAY
