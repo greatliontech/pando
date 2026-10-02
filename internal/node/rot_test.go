@@ -103,10 +103,36 @@ func readEverything(c *Config, page, side []byte) {
 	}
 }
 
-// builtPages returns one well-formed page per layout and corpus
-// shape, with a populated sidecar for the buffered branch: the rot
+// builtPages returns well-formed pages of every layout — one per
+// corpus shape, one carrying overflow forms — with a populated
+// sidecar for the last buffered branch (returned as side): the rot
 // trials start from these, and they seed the fuzzer.
 func builtPages(c *Config) (pages [][]byte, side []byte) {
+	// Overflow forms: key and value extents in both leaves, marked
+	// separators in every branch.
+	for _, l := range leafLayouts() {
+		page := make([]byte, c.PageSize)
+		es := ovfFixture(c, extStore{})
+		for i := range es {
+			if i%5 == 0 { // group restarts among them
+				es[i].ValExt = &ExtentRef{Page: UnitID(i + 1), Len: uint64(len(es[i].Val) + 4096)}
+				es[i].Val = nil
+			}
+		}
+		l.Build(c, page, es)
+		pages = append(pages, page)
+	}
+	long := bytes.Repeat([]byte{'k'}, c.inlineT()+40)
+	ovfSeps := []Sep{
+		{Key: append([]byte("a"), long...), Ptr: 1, KeyExt: &KeyExtentRef{Page: 7, Len: uint32(len(long) + 1)}},
+		{Key: []byte("m"), Ptr: 2},
+		{Key: append([]byte("z"), long...), Ptr: 3, KeyExt: &KeyExtentRef{Page: 8, Len: uint32(len(long) + 1)}},
+	}
+	for _, b := range []branch{BranchPlain{}, BranchSegregated{}, BranchBuffered{}} {
+		page := make([]byte, c.PageSize)
+		b.Build(c, page, ovfSeps, 1)
+		pages = append(pages, page)
+	}
 	for _, cp := range corpora() {
 		if cp.SuffixWidth != c.SuffixWidth {
 			continue
@@ -133,7 +159,7 @@ func builtPages(c *Config) (pages [][]byte, side []byte) {
 	setSidecar(bb, c, bpage, side, 9)
 	var sc Scratch
 	sc.ensure(c)
-	for i := 0; i < 60; i++ {
+	for i := 0; i < 400; i++ { // past the window: the rest spills into the sidecar
 		m := Msg{Op: 1, Key: []byte(fmt.Sprintf("k%05d", i*2)), Val: []byte("v")}
 		if !appendMessage(bb, c, bpage, m) {
 			spillMessage(bb, c, bpage, side, &sc, m)

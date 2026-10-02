@@ -60,6 +60,13 @@ func (t *Tree) extent(head node.UnitID, length uint64) ([]byte, error) {
 	if content == nil {
 		return nil, fmt.Errorf("%w: extent %d run unreadable", ErrCorrupt, head)
 	}
+	// A length near the top of its range rounds to fewer followers
+	// than it covers; the run read must hold every byte the length
+	// names, or both the head and the reference rotted to the same
+	// impossible length.
+	if uint64(len(content)) < length {
+		return nil, fmt.Errorf("%w: extent %d: length %d past its run of %d bytes", ErrCorrupt, head, length, len(content))
+	}
 	content = content[:length]
 	if verify {
 		if err := node.VerifyRunDigest(hb, content); err != nil {
@@ -72,7 +79,32 @@ func (t *Tree) extent(head node.UnitID, length uint64) ([]byte, error) {
 
 // keyTail returns an overflow key's bytes past the resident cut.
 func (t *Tree) keyTail(ref node.KeyExtentRef) ([]byte, error) {
-	return t.extent(ref.Page, uint64(ref.Len)-uint64(t.inlineT))
+	tail, ok := t.keyExtContent(ref)
+	if !ok {
+		return nil, fmt.Errorf("%w: key extent %d: length %d at or below the inline threshold", ErrCorrupt, ref.Page, ref.Len)
+	}
+	return t.extent(ref.Page, tail)
+}
+
+// keyExtContent is a key extent's content length — the key's bytes
+// past the resident cut. A reference whose length is at or below the
+// inline threshold names no tail: it is malformed, and the
+// subtraction it would take wraps into a count no walk could finish.
+func (t *Tree) keyExtContent(ref node.KeyExtentRef) (uint64, bool) {
+	if uint64(ref.Len) <= uint64(t.inlineT) {
+		return 0, false
+	}
+	return uint64(ref.Len) - uint64(t.inlineT), true
+}
+
+// park records a fault found where no error can be returned — a
+// comparator's extent read, a retirement's run — for the operation
+// to surface (checkTC) before its result is trusted; the first
+// fault parked is the one reported.
+func (t *Tree) park(err error) {
+	if t.tcErr == nil {
+		t.tcErr = err
+	}
 }
 
 // tc is the TailCompare the tree injects into every node operation: it
@@ -84,9 +116,7 @@ func (t *Tree) keyTail(ref node.KeyExtentRef) ([]byte, error) {
 func (t *Tree) tc(ref node.KeyExtentRef, keyTail []byte) int {
 	ext, err := t.keyTail(ref)
 	if err != nil {
-		if t.tcErr == nil {
-			t.tcErr = err
-		}
+		t.park(err)
 		return 0
 	}
 	return bytes.Compare(ext, keyTail)
@@ -97,6 +127,26 @@ func (t *Tree) tc(ref node.KeyExtentRef, keyTail []byte) int {
 // past the resident cut — what the head's Len field holds).
 func (t *Tree) retireExtent(freed node.ExtentRef) {
 	n := 1 + extFollowers(t.unitSize, freed.Len)
+	// The run is retired by a length two places agree on: the
+	// reference's and the head's. A reference rotted after its
+	// verification to a longer, still readable run would otherwise
+	// retire units past the real run — another tree's live pages,
+	// freed; a run past the readable extent is a count no retirement
+	// could finish. Either is the structure's verdict, parked for the
+	// operation to surface.
+	if n <= 0 || t.r.Run(freed.Page, n) == nil {
+		t.park(fmt.Errorf("%w: extent %d: a run of %d units is not readable", ErrCorrupt, freed.Page, n))
+		return
+	}
+	hb, err := t.headPage(freed.Page)
+	if err != nil {
+		t.park(err)
+		return
+	}
+	if got := node.ExtentLen(hb); got != freed.Len {
+		t.park(fmt.Errorf("%w: extent %d length %d, the retiring reference says %d", ErrCorrupt, freed.Page, got, freed.Len))
+		return
+	}
 	for i := 0; i < n; i++ {
 		t.w.Retire(freed.Page + node.UnitID(i))
 	}

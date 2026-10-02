@@ -178,6 +178,9 @@ func (t *Tree) rangeDelete(rd *rangeWalk, id node.UnitID, lo, hi []byte, depth i
 		if err := t.dropSubtree(id, depth); err != nil {
 			return 0, false, err
 		}
+		if err := t.checkTC(); err != nil {
+			return 0, false, err // a retirement under the drop parked a verdict
+		}
 		return 0, true, nil
 	}
 	nid, b, isLeaf, err := t.writableNode(id)
@@ -242,6 +245,9 @@ func (t *Tree) rangeDeleteLeaf(id node.UnitID, b []byte, lo, hi []byte) (node.Un
 	})
 	if derr != nil && walkErr == nil {
 		walkErr = t.verdict(id, derr)
+	}
+	if walkErr == nil {
+		walkErr = t.checkTC() // a retirement parked a verdict
 	}
 	if walkErr != nil {
 		return 0, false, walkErr
@@ -392,8 +398,14 @@ func (t *Tree) rangeDeleteBranch(rd *rangeWalk, id node.UnitID, b []byte, lo, hi
 			if err := t.dropSubtree(f.id, depth+1); err != nil {
 				return 0, false, err
 			}
+			if err := t.checkTC(); err != nil {
+				return 0, false, err // a retirement under the drop parked a verdict
+			}
 			if f.ke != nil {
 				t.retireKeyExtent(*f.ke)
+				if err := t.checkTC(); err != nil {
+					return 0, false, err
+				}
 			}
 			continue
 		}
@@ -405,6 +417,9 @@ func (t *Tree) rangeDeleteBranch(rd *rangeWalk, id node.UnitID, b []byte, lo, hi
 			if emptied {
 				if f.ke != nil {
 					t.retireKeyExtent(*f.ke)
+					if err := t.checkTC(); err != nil {
+						return 0, false, err
+					}
 				}
 				continue
 			}
@@ -423,6 +438,9 @@ func (t *Tree) rangeDeleteBranch(rd *rangeWalk, id node.UnitID, b []byte, lo, hi
 	// their cousins (only the root may collapse, uniformly).
 	if surv[0].ke != nil {
 		t.retireKeyExtent(*surv[0].ke)
+		if err := t.checkTC(); err != nil {
+			return 0, false, err
+		}
 		surv[0].ke = nil
 	}
 	seps := make([]node.Sep, 0, len(surv)-1)

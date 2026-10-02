@@ -460,3 +460,63 @@ bindings {
   role: BINDING_ROLE_TESTS
   shape_hash: "8fd4f353192d3f0501990ac23f1c108ca86eae46aeb109c7da0f4c39c1122df1"
 }
+
+bindings {
+  requirement_id: "REQ-format-interleaved-entry"
+  content_hash: "00bb9c854c0f2b4ebd0055e434f89b16832b7112737b2f4ff52c5529b01b4d7f"
+  source_hash: "178e016337dd769e2739359106bb28d66b37dfa2b4de7edb273c074c8dccf336"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/node.TestValidateRejectsEachShapeRot"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "b9933c2ad75485fb5d386838555b96921a3400a508735a91709a8a757dff53b3"
+}
+
+bindings {
+  requirement_id: "REQ-format-segregated-entry"
+  content_hash: "20b94f54ec5ef3d65c1137182105b16cf1005fe31222f7b28eba1be86db6184b"
+  source_hash: "d13d2cad659c68052835869beefd7bc1b7d7a25757e6639788fb7d54c5e0e0bc"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/node.TestValidateRejectsEachShapeRot"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "b9933c2ad75485fb5d386838555b96921a3400a508735a91709a8a757dff53b3"
+}
+
+bindings {
+  requirement_id: "REQ-format-plain-branch"
+  content_hash: "5f683bb2f2e50e4d4849b0bf5c8d4dd3092a4d123d76e36227f2dc6558c7b270"
+  source_hash: "d86a69bdb57de73c3d99e3ba3b80195a14d0f9ef21539fb5bf4465b4afa2b459"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/node.TestValidateRejectsEachShapeRot"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "b9933c2ad75485fb5d386838555b96921a3400a508735a91709a8a757dff53b3"
+}
+
+bindings {
+  requirement_id: "REQ-format-segregated-branch"
+  content_hash: "b27e9b79f8133d3aabc1a68291a43b9be1c2f0290befe3530e281194fd57f69c"
+  source_hash: "a6bbf4e923411e8d4540f328a4da8050e4f5508450e719484581a646591669b8"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/node.TestValidateRejectsEachShapeRot"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "b9933c2ad75485fb5d386838555b96921a3400a508735a91709a8a757dff53b3"
+}
+
+bindings {
+  requirement_id: "REQ-format-page-header"
+  content_hash: "bc966faa767874a04812ea308f249bda8f17a61c0d65185996d37c6ddb841ffd"
+  source_hash: "f8348f252ff5897e654906fbd352d34ef549b89cfc904dd7917742f46d24ba2b"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/node.TestValidateRejectsEachShapeRot"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "b9933c2ad75485fb5d386838555b96921a3400a508735a91709a8a757dff53b3"
+}
+
+bindings {
+  requirement_id: "REQ-format-message-encoding"
+  content_hash: "3e68fe9ad5ead7bdb81a7520113e0b4764aea242a1ac065569fbd0c9dc6c925c"
+  source_hash: "7b430881e8f10b0e69416b36358a2744b9497bad84a1d53f8403508b6d7d0225"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/node.TestValidateRejectsEachShapeRot"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "b9933c2ad75485fb5d386838555b96921a3400a508735a91709a8a757dff53b3"
+}

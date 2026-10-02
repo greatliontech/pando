@@ -44,6 +44,16 @@ stays, or closed by a structural test.
   scan on leaves without extents — a format change, measured before
   it lands. *Lands: when a change set touches the interleaved leaf
   header (checkable at triage).*
+- **A validated copy is decoded through the bounded readers.** A
+  writer's rebuild (MergedEntries, MergedSeps) and its merged-run
+  collection decode the batch's own copy — validated once when the
+  batch took it — through the readers that bound every field for
+  the mapping, re-checking what the validation established; an
+  unchecked decode over a copy the batch owns would spend those
+  compares once. Measured before it lands: the rebuild paths are
+  the write path's split and spill, not its common case. *Lands:
+  when a write-path profile attributes the rebuild's decode
+  (checkable at triage).*
 
 ## Spec-tier candidates (relayed from reviews; spec wins by default)
 

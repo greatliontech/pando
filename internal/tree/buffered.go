@@ -422,6 +422,9 @@ func (t *Tree) writableSidecar(id node.UnitID, buf []byte, sid node.UnitID) ([]b
 	if err != nil {
 		return nil, 0, corruptRead(err)
 	}
+	if err := node.ValidateSidecar(&t.cfg, nb); err != nil {
+		return nil, 0, t.verdict(sid, err)
+	}
 	t.countUnits(t.runUnits, kindSidecar)
 	t.retireNode(sid)
 	if ok, err := t.bb.RelinkSidecar(&t.cfg, buf, nid); err != nil {
@@ -843,6 +846,9 @@ func (t *Tree) applyMsgAtLeaf(path []level, leafID node.UnitID, leafBuf []byte, 
 			return fmt.Errorf("%w: buffered delete of %x found no entry", ErrCorrupt, m.Key)
 		}
 		t.retireFreed(freed)
+		if err := t.checkTC(); err != nil {
+			return err // a retirement parked a verdict
+		}
 		if node.Count(leafBuf) == 0 {
 			return t.removeEmpty(path, leafID)
 		}

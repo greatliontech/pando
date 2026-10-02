@@ -614,3 +614,28 @@ func boolDepth(b bool) int {
 	}
 	return 0
 }
+
+// BenchmarkDropExtents drops a tree whose values live in extents: the
+// drop retires every run, and a retirement reads each run's head to
+// agree on its length — cold heads, one page read (and, with
+// checksums, one digest) per extent.
+func BenchmarkDropExtents(b *testing.B) {
+	cfg := node.Config{PageSize: 4096, GroupTarget: 16, Checksums: true}
+	val := bytes.Repeat([]byte{'v'}, 5000)
+	for b.Loop() {
+		b.StopTimer()
+		m := newMemPager(cfg.PageSize)
+		tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchPlain{}, 0, m, nil)
+		for i := 0; i < 2000; i++ {
+			if err := tr.Put([]byte(fmt.Sprintf("k%06d", i)), val); err != nil {
+				b.Fatal(err)
+			}
+		}
+		m.commitAll()
+		w := NewWriter(cfg, node.LeafInterleaved{}, node.BranchPlain{}, tr.Root(), m, nil)
+		b.StartTimer()
+		if err := w.Drop(); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

@@ -263,6 +263,9 @@ func (l LeafSegregated) Build(c *Config, page []byte, es []Entry) int {
 		prev = e.Key
 	}
 	putHeader(page, count, nR, de)
+	if count == 0 {
+		vb = 0 // the emptied-page convention: no value region
+	}
 	putVBase(page, vb)
 	return count
 }

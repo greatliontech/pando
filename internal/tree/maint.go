@@ -33,12 +33,25 @@ func (t *Tree) Reach(page func(head node.UnitID, units int), run func(head node.
 		node:    frame,
 		sidecar: frame,
 		keyExt: func(ke node.KeyExtentRef) {
-			run(ke.Page, node.ExtentRunUnits(t.unitSize, uint64(ke.Len)-uint64(t.inlineT)))
+			run(ke.Page, t.keyExtRunUnits(ke))
 		},
 		valExt: func(ve node.ExtentRef) {
 			run(ve.Page, node.ExtentRunUnits(t.unitSize, ve.Len))
 		},
 	})
+}
+
+// keyExtRunUnits is the unit count of a key extent's run: its tail
+// past the inline threshold, rounded to units, plus the head. A
+// reference whose length is at or below the threshold is malformed —
+// no tail exists — and names its head alone rather than wrapping the
+// subtraction into a count no walk could finish.
+func (t *Tree) keyExtRunUnits(ke node.KeyExtentRef) int {
+	tail, ok := t.keyExtContent(ke)
+	if !ok {
+		return 1
+	}
+	return node.ExtentRunUnits(t.unitSize, tail)
 }
 
 // ReachRecords is the verifying Reach: page judges every node frame
@@ -61,7 +74,7 @@ func (t *Tree) ReachRecords(page func(head node.UnitID, units int) error, run fu
 	return t.visit(t.root, 0, &visitFuncs{
 		verdict: func(id node.UnitID, _ []byte) error { return page(id, t.runUnits) },
 		keyExt: func(ke node.KeyExtentRef) {
-			run(ke.Page, node.ExtentRunUnits(t.unitSize, uint64(ke.Len)-uint64(t.inlineT)))
+			run(ke.Page, t.keyExtRunUnits(ke))
 		},
 		valExt: func(ve node.ExtentRef) {
 			run(ve.Page, node.ExtentRunUnits(t.unitSize, ve.Len))
@@ -457,6 +470,9 @@ func (rw *reloWalk) node(id node.UnitID, depth int) (node.UnitID, bool, error) {
 				if err != nil {
 					return nid, nid != id, corruptRead(err)
 				}
+				if err := node.ValidateSidecar(&t.cfg, sb2); err != nil {
+					return nid, nid != id, t.verdict(pages[i].ID, err)
+				}
 				t.countUnits(t.runUnits, kindSidecar)
 				t.retireNode(pages[i].ID)
 				if prev == nil {
@@ -577,14 +593,22 @@ func (rw *reloWalk) remapExtents(id node.UnitID, isLeaf bool, shadow func() erro
 			}
 		}
 	}
-	var err error
+	var err, refErr error
+	collectKey := func(ke node.KeyExtentRef) {
+		if tail, ok := t.keyExtContent(ke); ok {
+			collect(ke.Page, tail)
+		} else if refErr == nil {
+			refErr = fmt.Errorf("%w: key extent %d: length %d at or below the inline threshold", ErrCorrupt, ke.Page, ke.Len)
+		}
+	}
 	if isLeaf {
-		err = t.leaf.ExtentRefs(&t.cfg, cur(),
-			func(ke node.KeyExtentRef) { collect(ke.Page, uint64(ke.Len)-uint64(t.inlineT)) },
+		err = t.leaf.ExtentRefs(&t.cfg, cur(), collectKey,
 			func(ve node.ExtentRef) { collect(ve.Page, ve.Len) })
 	} else {
-		err = t.branch.SepExtentRefs(&t.cfg, cur(),
-			func(ke node.KeyExtentRef) { collect(ke.Page, uint64(ke.Len)-uint64(t.inlineT)) })
+		err = t.branch.SepExtentRefs(&t.cfg, cur(), collectKey)
+	}
+	if err == nil {
+		err = refErr
 	}
 	if err != nil {
 		return t.verdict(id, err)

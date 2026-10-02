@@ -333,8 +333,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-core-corruption-verdict"
-  content_hash: "a516fadab1f9fd053cd9f8d4bb94a99166f83e41ad5cbec94b2ba18e9bf74bbe"
-  source_hash: "940889295964e3a492d357de8b01d6dfff98d8fdb8306b0dbd87ce4e07bd88c9"
+  content_hash: "07b1c8cc15297e2b3329b46bc05638905e316bd6489995c8d8491678bc0dbae2"
+  source_hash: "7736ee0bff155a2609099339dcaffe94e4b8e1b3149c4c72620bdb1da38d095f"
   backend: "go"
   symbol: "github.com/greatliontech/pando.TestCorruptionVerdictsReachThePublicSentinel"
   role: BINDING_ROLE_TESTS
@@ -343,8 +343,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-core-corruption-verdict"
-  content_hash: "a516fadab1f9fd053cd9f8d4bb94a99166f83e41ad5cbec94b2ba18e9bf74bbe"
-  source_hash: "940889295964e3a492d357de8b01d6dfff98d8fdb8306b0dbd87ce4e07bd88c9"
+  content_hash: "07b1c8cc15297e2b3329b46bc05638905e316bd6489995c8d8491678bc0dbae2"
+  source_hash: "7736ee0bff155a2609099339dcaffe94e4b8e1b3149c4c72620bdb1da38d095f"
   backend: "go"
   symbol: "github.com/greatliontech/pando.TestOpenCreatesOverAnEmptyFile"
   role: BINDING_ROLE_TESTS
@@ -353,8 +353,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-core-corruption-verdict"
-  content_hash: "a516fadab1f9fd053cd9f8d4bb94a99166f83e41ad5cbec94b2ba18e9bf74bbe"
-  source_hash: "940889295964e3a492d357de8b01d6dfff98d8fdb8306b0dbd87ce4e07bd88c9"
+  content_hash: "07b1c8cc15297e2b3329b46bc05638905e316bd6489995c8d8491678bc0dbae2"
+  source_hash: "7736ee0bff155a2609099339dcaffe94e4b8e1b3149c4c72620bdb1da38d095f"
   backend: "go"
   symbol: "github.com/greatliontech/pando.TestReadsOverAPageRottedAfterOpenAreAVerdict"
   role: BINDING_ROLE_TESTS
@@ -363,8 +363,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-core-corruption-verdict"
-  content_hash: "a516fadab1f9fd053cd9f8d4bb94a99166f83e41ad5cbec94b2ba18e9bf74bbe"
-  source_hash: "940889295964e3a492d357de8b01d6dfff98d8fdb8306b0dbd87ce4e07bd88c9"
+  content_hash: "07b1c8cc15297e2b3329b46bc05638905e316bd6489995c8d8491678bc0dbae2"
+  source_hash: "7736ee0bff155a2609099339dcaffe94e4b8e1b3149c4c72620bdb1da38d095f"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/node.TestDecodersSurviveRot"
   role: BINDING_ROLE_TESTS
@@ -373,8 +373,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-core-corruption-verdict"
-  content_hash: "a516fadab1f9fd053cd9f8d4bb94a99166f83e41ad5cbec94b2ba18e9bf74bbe"
-  source_hash: "940889295964e3a492d357de8b01d6dfff98d8fdb8306b0dbd87ce4e07bd88c9"
+  content_hash: "07b1c8cc15297e2b3329b46bc05638905e316bd6489995c8d8491678bc0dbae2"
+  source_hash: "7736ee0bff155a2609099339dcaffe94e4b8e1b3149c4c72620bdb1da38d095f"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/node.TestSearchReboundsTheRestartItRereads"
   role: BINDING_ROLE_TESTS
@@ -383,10 +383,70 @@ bindings {
 
 bindings {
   requirement_id: "REQ-core-corruption-verdict"
-  content_hash: "a516fadab1f9fd053cd9f8d4bb94a99166f83e41ad5cbec94b2ba18e9bf74bbe"
-  source_hash: "940889295964e3a492d357de8b01d6dfff98d8fdb8306b0dbd87ce4e07bd88c9"
+  content_hash: "07b1c8cc15297e2b3329b46bc05638905e316bd6489995c8d8491678bc0dbae2"
+  source_hash: "7736ee0bff155a2609099339dcaffe94e4b8e1b3149c4c72620bdb1da38d095f"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/pager.TestCommittedRunsAreCapacityCapped"
   role: BINDING_ROLE_TESTS
   shape_hash: "03b0b9bcee71676d96ffa99aac617dc8d6b7c4d956935824c34fa4c133ce8d96"
+}
+
+bindings {
+  requirement_id: "REQ-core-corruption-verdict"
+  content_hash: "07b1c8cc15297e2b3329b46bc05638905e316bd6489995c8d8491678bc0dbae2"
+  source_hash: "7736ee0bff155a2609099339dcaffe94e4b8e1b3149c4c72620bdb1da38d095f"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestWritesOverAPageRottedAfterOpenAreAVerdict"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "9a9df2774dc0ddc222d4681f9ee7f9d6e5d00a54bf5da2b68fcd3b101bfdb120"
+}
+
+bindings {
+  requirement_id: "REQ-core-corruption-verdict"
+  content_hash: "07b1c8cc15297e2b3329b46bc05638905e316bd6489995c8d8491678bc0dbae2"
+  source_hash: "7736ee0bff155a2609099339dcaffe94e4b8e1b3149c4c72620bdb1da38d095f"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/node.TestValidatedPagesAreWriterSafe"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "a91714fb57b774acbdf1984bd2a4175e7cb074679f31988c5daaa606f5d8868e"
+}
+
+bindings {
+  requirement_id: "REQ-core-corruption-verdict"
+  content_hash: "07b1c8cc15297e2b3329b46bc05638905e316bd6489995c8d8491678bc0dbae2"
+  source_hash: "7736ee0bff155a2609099339dcaffe94e4b8e1b3149c4c72620bdb1da38d095f"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/node.TestBuiltPagesValidateAndWritersPreserveIt"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "19a9601bbed2f72085b5b42e5b10c9c130ac5c4a5068ab931146ad5940b436b2"
+}
+
+bindings {
+  requirement_id: "REQ-core-corruption-verdict"
+  content_hash: "07b1c8cc15297e2b3329b46bc05638905e316bd6489995c8d8491678bc0dbae2"
+  source_hash: "7736ee0bff155a2609099339dcaffe94e4b8e1b3149c4c72620bdb1da38d095f"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/tree.TestSidecarShadowOverARottedPageIsAVerdict"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "e2d70aff4de2ab254412778ff4b3e1fa412e7381d7bd17cadcf70b04f2c06f40"
+}
+
+bindings {
+  requirement_id: "REQ-core-corruption-verdict"
+  content_hash: "07b1c8cc15297e2b3329b46bc05638905e316bd6489995c8d8491678bc0dbae2"
+  source_hash: "7736ee0bff155a2609099339dcaffe94e4b8e1b3149c4c72620bdb1da38d095f"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/tree.TestRetirementRefusesARottedExtentLength"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "a5543c17db31d9ff70a503b0da87d69d19c1ab6858f05e05866e75d6308f7672"
+}
+
+bindings {
+  requirement_id: "REQ-core-corruption-verdict"
+  content_hash: "07b1c8cc15297e2b3329b46bc05638905e316bd6489995c8d8491678bc0dbae2"
+  source_hash: "7736ee0bff155a2609099339dcaffe94e4b8e1b3149c4c72620bdb1da38d095f"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestRetirementRefusesAReferenceLongerThanItsHead"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "11ff67028626728b7afe39633b9793da3b2c8c476dd0841698b394076f61609a"
 }

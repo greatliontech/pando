@@ -237,6 +237,12 @@ type KeyExtentRef struct {
 // form: the extent's page and its byte length (the key's bytes past the
 // resident cut).
 func freedFromKeyExt(c *Config, ke KeyExtentRef) ExtentRef {
+	if uint64(ke.Len) <= uint64(c.inlineT()) {
+		// Malformed — no tail exists. Validate refuses such a
+		// reference before any writer reaches it; this keeps the
+		// subtraction from wrapping should one ever be reached.
+		return ExtentRef{Page: ke.Page, Len: 0}
+	}
 	return ExtentRef{Page: ke.Page, Len: uint64(ke.Len) - uint64(c.inlineT())}
 }
 

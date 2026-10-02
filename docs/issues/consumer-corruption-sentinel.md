@@ -22,5 +22,20 @@ scrub and the sweep do; trusting verified content for the open's
 life stays the spec's once-per-version verification trade. Measured
 on the read path before it lands.
 
+What remains of the decoders' half: the two loop walks' verdict
+(the drop walk and the relocation descent re-judging each frame
+before parsing it, as the scrub and the sweep do) and the write
+path's shadow re-judging the frame it copies. Both carry the
+retirement's cross-check with them: a run is retired by a length
+the reference and the typed head agree on, one head read per
+retired extent (a drop of two thousand extents +33%); once a path
+re-judges the frame it reads the reference from, the leaf's digest
+vouches for the reference on a checksummed store and the head read
+confines itself to stores without checksums — on that path only.
+A Put or Delete retires through the batch's shadow, so the gate is
+sound there only if the shadow's digest is re-judged at the copy;
+a gate applied where the frame was not re-judged is the longer
+reference's retirement again.
+
 Lands: 8 (docs/plans/consumer-asks.md — the Stats contract chunk's
-change set on the decoders).
+change sets on the decoders and the walks).

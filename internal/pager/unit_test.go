@@ -1374,3 +1374,31 @@ func TestCommittedRunsAreCapacityCapped(t *testing.T) {
 		}
 	}
 }
+
+// TestDirtyRunRefusesACountThatWrapsItsBytes pins the dirty-page
+// serving branch against a unit count a rotten length names: the
+// count is bounded by the buffer before it is multiplied, so a
+// product that wraps to zero cannot hand back an empty run as
+// readable — through the pager and a shard alike.
+func TestDirtyRunRefusesACountThatWrapsItsBytes(t *testing.T) {
+	p, err := Open("", Options{poisonRecycled: true, UnitSize: 1024, MaxSize: 1 << 24, VFS: newMemVFS()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, _ := p.AllocRun(1)
+	for _, n := range []int{1 << 54, 1 << 62, -1, 0} {
+		if p.Run(id, n) != nil {
+			t.Fatalf("the pager served a dirty run of %d units", n)
+		}
+	}
+	sh := p.NewShard()
+	sid, _ := sh.AllocRun(1)
+	for _, n := range []int{1 << 54, 1 << 62, -1, 0} {
+		if sh.Run(sid, n) != nil {
+			t.Fatalf("the shard served a dirty run of %d units", n)
+		}
+	}
+	if p.Run(id, 1) == nil || sh.Run(sid, 1) == nil {
+		t.Fatal("a one-unit dirty run is unreadable")
+	}
+}

@@ -25,6 +25,9 @@ func (t *Tree) Drop() error {
 	if err := t.dropSubtree(t.root, 0); err != nil {
 		return t.poison(err)
 	}
+	if err := t.checkTC(); err != nil {
+		return t.poison(err) // a retirement parked a verdict
+	}
 	t.root = 0
 	t.dirty = true
 	// Every cached position into the old state is now meaningless.

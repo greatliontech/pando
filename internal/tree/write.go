@@ -41,6 +41,17 @@ func (t *Tree) writableNode(id node.UnitID) (nid node.UnitID, buf []byte, isLeaf
 	if err != nil {
 		return 0, nil, false, corruptRead(err)
 	}
+	// The copy is the batch's own from here: validated once, every
+	// index a writer derives from it is sound (the readers over the
+	// mapping bound each read instead — their bytes can change).
+	if isLeaf {
+		err = t.leaf.Validate(&t.cfg, buf)
+	} else {
+		err = t.branch.Validate(&t.cfg, buf)
+	}
+	if err != nil {
+		return 0, nil, false, t.verdict(id, err)
+	}
 	kind := kindBranch
 	if isLeaf {
 		kind = kindLeaf
@@ -862,6 +873,9 @@ func (t *Tree) delPlain(key []byte) (bool, error) {
 		return false, fmt.Errorf("%w: entry present on probe, absent on delete", ErrCorrupt)
 	}
 	t.retireFreed(freed)
+	if err := t.checkTC(); err != nil {
+		return false, err // a retirement parked a verdict
+	}
 	if node.Count(leafBuf) == 0 {
 		if err := t.removeEmpty(path, leafID); err != nil {
 			return false, err
@@ -939,6 +953,9 @@ func (t *Tree) removeEmpty(path []level, emptyID node.UnitID) error {
 		// key is no longer stored anywhere.
 		if seps[0].KeyExt != nil {
 			t.retireKeyExtent(*seps[0].KeyExt)
+			if err := t.checkTC(); err != nil {
+				return err
+			}
 		}
 		fit, err := t.rebuildBranch(lv.id, lv.buf, seps[1:], seps[0].Ptr, false)
 		if err != nil {
@@ -951,6 +968,9 @@ func (t *Tree) removeEmpty(path []level, emptyID node.UnitID) error {
 		s := seps[lv.idx]
 		if s.KeyExt != nil {
 			t.retireKeyExtent(*s.KeyExt)
+			if err := t.checkTC(); err != nil {
+				return err
+			}
 		}
 		rest := append(seps[:lv.idx:lv.idx], seps[lv.idx+1:]...)
 		fit, err := t.rebuildBranch(lv.id, lv.buf, rest, t.branch.Ptr0(&t.cfg, lv.buf), false)
@@ -978,5 +998,10 @@ func (t *Tree) removeEmpty(path []level, emptyID node.UnitID) error {
 // stored Len is the full key length; the extent holds the bytes past
 // the resident cut.
 func (t *Tree) retireKeyExtent(ke node.KeyExtentRef) {
-	t.retireExtent(node.ExtentRef{Page: ke.Page, Len: uint64(ke.Len) - uint64(t.inlineT)})
+	tail, ok := t.keyExtContent(ke)
+	if !ok {
+		t.park(fmt.Errorf("%w: key extent %d: length %d at or below the inline threshold", ErrCorrupt, ke.Page, ke.Len))
+		return
+	}
+	t.retireExtent(node.ExtentRef{Page: ke.Page, Len: tail})
 }

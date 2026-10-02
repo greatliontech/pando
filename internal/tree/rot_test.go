@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"runtime/debug"
+	"strings"
 	"testing"
 
 	"github.com/greatliontech/pando/internal/node"
@@ -223,4 +224,177 @@ func TestCursorStopsOnARottedKidList(t *testing.T) {
 	if c.Last() || c.Valid() || !errors.Is(c.Err(), ErrCorrupt) {
 		t.Fatalf("Last over a rotted kid list: valid=%v key=%q err=%v, want no position and ErrCorrupt", c.Valid(), c.Key(), c.Err())
 	}
+}
+
+// TestSidecarShadowOverARottedPageIsAVerdict pins validation at the
+// sidecar's shadow: a chain page whose run rotted after its
+// verification is refused when a spill takes its copy, named with
+// the page, never indexed by the spill.
+func TestSidecarShadowOverARottedPageIsAVerdict(t *testing.T) {
+	cfg := node.Config{PageSize: 4096, GroupTarget: 16, SpillDepth: 2}
+	mb := newMemPager(cfg.PageSize)
+	tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, 0, mb, nil)
+	for i := 0; i < 4000; i++ {
+		if err := tr.Put([]byte(fmt.Sprintf("k%06d", i)), []byte("v")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rootBuf := mb.arenaAt(tr.root)
+	bb := node.BranchBuffered{}
+	resetBuffer(bb, &tr.cfg, rootBuf)
+	sid, sideBuf := mb.AllocRun(1)
+	clear(sideBuf)
+	node.InitSidecar(&tr.cfg, sideBuf)
+	if !setSidecar(bb, &tr.cfg, rootBuf, sideBuf, sid) {
+		t.Fatal("harness: SetSidecar refused")
+	}
+	mb.commitAll()
+	// The chain page's used bytes rotted past its table: the readers
+	// bound each message they read, the writer's copy is refused.
+	le := uint16(0xFFF0)
+	sideBuf[4096-2], sideBuf[4096-1] = byte(le), byte(le>>8)
+	tr.gen++
+	_, _, err := tr.writableSidecar(tr.root, rootBuf, sid)
+	if !errors.Is(err, ErrCorrupt) || !errors.Is(err, node.ErrStructure) {
+		t.Fatalf("a spill's shadow of a rotted sidecar = %v, want ErrCorrupt carrying ErrStructure", err)
+	}
+	if !strings.Contains(err.Error(), fmt.Sprintf("page %d:", sid)) {
+		t.Fatalf("the verdict does not name the committed chain page %d: %v", sid, err)
+	}
+}
+
+// TestKeyExtentRunUnitsClampsBelowTheThreshold pins the reach walks'
+// unit count for a key reference whose length rotted to or below
+// the inline threshold: the head alone. The wrapped subtraction
+// cancels back to one unit only while the threshold is below the
+// unit size; at a multi-unit frame — a 4 KiB node over 1 KiB units,
+// its threshold near 2 KiB — it names a count no walk could finish.
+func TestKeyExtentRunUnitsClampsBelowTheThreshold(t *testing.T) {
+	tr := &Tree{unitSize: 1024, inlineT: 1990}
+	if raw := node.ExtentRunUnits(tr.unitSize, uint64(1)-uint64(tr.inlineT)); raw < 1<<40 {
+		t.Fatalf("fixture: the unclamped count at this geometry is %d, not the wrapped count the clamp exists for", raw)
+	}
+	for _, l := range []uint32{0, 1, 1990} {
+		if got := tr.keyExtRunUnits(node.KeyExtentRef{Page: 7, Len: l}); got != 1 {
+			t.Fatalf("Len %d: %d units, want the head alone", l, got)
+		}
+	}
+	if got := tr.keyExtRunUnits(node.KeyExtentRef{Page: 7, Len: 1990 + 1025}); got != 3 {
+		t.Fatalf("a well-formed reference: %d units, want 3", got)
+	}
+}
+
+// TestRetirementRefusesARottedExtentLength pins the retirement's
+// bound: an extent reference whose length rotted after its
+// verification — a value's to a count past the readable extent, a
+// key's to or below the inline threshold — is refused as the
+// structure's verdict by the write that would retire it, and the
+// write returns rather than enumerating the units.
+func TestRetirementRefusesARottedExtentLength(t *testing.T) {
+	cfg := node.Config{PageSize: 4096, GroupTarget: 16}
+	t.Run("value-extent-past-the-readable-extent", func(t *testing.T) {
+		m := newMemPager(cfg.PageSize)
+		tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchPlain{}, 0, m, nil)
+		big := bytes.Repeat([]byte{'v'}, 6000) // past the inline threshold: an extent
+		if err := tr.Put([]byte("k"), big); err != nil {
+			t.Fatal(err)
+		}
+		m.commitAll()
+		leaf := m.arenaAt(tr.Root())
+		var head node.UnitID
+		if err := (node.LeafInterleaved{}).ExtentRefs(&tr.cfg, leaf, func(node.KeyExtentRef) {}, func(ve node.ExtentRef) { head = ve.Page }); err != nil || head == 0 {
+			t.Fatalf("fixture: no value extent on the leaf (err %v)", err)
+		}
+		at := bytes.Index(leaf, []byte{byte(head), byte(head >> 8), byte(head >> 16), byte(head >> 24), 0, 0, 0, 0})
+		if at < 0 {
+			t.Fatal("fixture: the reference was not found on the leaf")
+		}
+		leaf[at+15] = 0x40 // Len's top byte: 2^62 bytes, a run no retirement could finish
+		tr.gen++
+		_, err := tr.Delete([]byte("k"))
+		if !errors.Is(err, ErrCorrupt) || !strings.Contains(err.Error(), "is not readable") {
+			t.Fatalf("a delete retiring a value extent of a rotted length = %v, want ErrCorrupt from the readability bound", err)
+		}
+	})
+	t.Run("value-extent-under-a-range-delete", func(t *testing.T) {
+		m := newMemPager(cfg.PageSize)
+		tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchPlain{}, 0, m, nil)
+		big := bytes.Repeat([]byte{'v'}, 6000)
+		if err := tr.Put([]byte("k"), big); err != nil {
+			t.Fatal(err)
+		}
+		m.commitAll()
+		leaf := m.arenaAt(tr.Root())
+		var head node.UnitID
+		if err := (node.LeafInterleaved{}).ExtentRefs(&tr.cfg, leaf, func(node.KeyExtentRef) {}, func(ve node.ExtentRef) { head = ve.Page }); err != nil || head == 0 {
+			t.Fatalf("fixture: no value extent on the leaf (err %v)", err)
+		}
+		at := bytes.Index(leaf, []byte{byte(head), byte(head >> 8), byte(head >> 16), byte(head >> 24), 0, 0, 0, 0})
+		if at < 0 {
+			t.Fatal("fixture: the reference was not found on the leaf")
+		}
+		leaf[at+15] = 0x40
+		tr.gen++
+		// The whole-tree drop retires through the visit's hooks, which
+		// return nothing: the verdict parked there must still refuse
+		// the range delete.
+		if err := tr.DeleteRange(nil, nil); !errors.Is(err, ErrCorrupt) || !strings.Contains(err.Error(), "is not readable") {
+			t.Fatalf("a range delete retiring a value extent of a rotted length = %v, want ErrCorrupt from the readability bound", err)
+		}
+	})
+	t.Run("value-extent-and-head-rotted-alike", func(t *testing.T) {
+		m := newMemPager(cfg.PageSize)
+		tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchPlain{}, 0, m, nil)
+		big := bytes.Repeat([]byte{'v'}, 6000)
+		if err := tr.Put([]byte("k"), big); err != nil {
+			t.Fatal(err)
+		}
+		m.commitAll()
+		leaf := m.arenaAt(tr.Root())
+		var head node.UnitID
+		if err := (node.LeafInterleaved{}).ExtentRefs(&tr.cfg, leaf, func(node.KeyExtentRef) {}, func(ve node.ExtentRef) { head = ve.Page }); err != nil || head == 0 {
+			t.Fatalf("fixture: no value extent on the leaf (err %v)", err)
+		}
+		at := bytes.Index(leaf, []byte{byte(head), byte(head >> 8), byte(head >> 16), byte(head >> 24), 0, 0, 0, 0})
+		if at < 0 {
+			t.Fatal("fixture: the reference was not found on the leaf")
+		}
+		// Both the reference and the head name the top of the length's
+		// range: rounded to units it wraps to no follower at all, and
+		// the read must refuse rather than reslice the empty run to it.
+		length := ^uint64(0)
+		for i := 0; i < 8; i++ {
+			leaf[at+8+i] = byte(length >> (8 * i))
+			m.arenaAt(head)[16+i] = byte(length >> (8 * i))
+		}
+		tr.gen++
+		rd := NewReader(cfg, node.LeafInterleaved{}, node.BranchPlain{}, tr.Root(), m)
+		if _, _, err := rd.Get([]byte("k")); !errors.Is(err, ErrCorrupt) || !strings.Contains(err.Error(), "past its run of") {
+			t.Fatalf("a get over an extent whose head and reference rotted alike = %v, want ErrCorrupt from the run's length bound", err)
+		}
+	})
+	t.Run("key-extent-below-the-threshold", func(t *testing.T) {
+		m := newMemPager(cfg.PageSize)
+		tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchPlain{}, 0, m, nil)
+		long := bytes.Repeat([]byte{'q'}, 3000)
+		if err := tr.Put(long, []byte("v")); err != nil {
+			t.Fatal(err)
+		}
+		m.commitAll()
+		leaf := m.arenaAt(tr.Root())
+		var head node.UnitID
+		if err := (node.LeafInterleaved{}).ExtentRefs(&tr.cfg, leaf, func(ke node.KeyExtentRef) { head = ke.Page }, func(node.ExtentRef) {}); err != nil || head == 0 {
+			t.Fatalf("fixture: no key extent on the leaf (err %v)", err)
+		}
+		at := bytes.Index(leaf, []byte{byte(head), byte(head >> 8), byte(head >> 16), byte(head >> 24), 0, 0, 0, 0})
+		if at < 0 {
+			t.Fatal("fixture: the reference was not found on the leaf")
+		}
+		leaf[at+8], leaf[at+9], leaf[at+10], leaf[at+11] = 1, 0, 0, 0 // Len 1: no tail
+		tr.gen++
+		_, err := tr.Delete(long)
+		if !errors.Is(err, ErrCorrupt) || !errors.Is(err, node.ErrStructure) {
+			t.Fatalf("a delete over a key extent below the threshold = %v, want ErrCorrupt carrying ErrStructure", err)
+		}
+	})
 }

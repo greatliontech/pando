@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/greatliontech/pando/internal/node"
@@ -419,4 +420,153 @@ func TestReadsOverAPageRottedAfterOpenAreAVerdict(t *testing.T) {
 		})
 		verdictIs(t, "a get through a leaf rotted after its verification", err, ErrStructure)
 	})
+}
+
+// TestWritesOverAPageRottedAfterOpenAreAVerdict pins the writer's
+// answer to rot after verification: a leaf verified this open whose
+// data end rots past the content afterwards — the readers still
+// parse it, and the delete's shift once copied past the page on it —
+// is refused when a batch takes its copy: ErrCorrupt carrying
+// ErrStructure, naming the committed page, the update refused, never
+// a panic in the splice; the store stays usable for the next batch.
+func TestWritesOverAPageRottedAfterOpenAreAVerdict(t *testing.T) {
+	db, path := openTemp(t, Options{})
+	defer db.Close()
+	var root uint64
+	if err := db.Update(func(tx *Tx) error {
+		tr, err := tx.CreateTree("t", TreeConfig{})
+		if err != nil {
+			return err
+		}
+		return tr.Put([]byte("k"), []byte("v"))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.View(func(tx *Tx) error {
+		raw, ok, err := tx.reg.Get([]byte("t"))
+		if err != nil || !ok {
+			return fmt.Errorf("registry read: %v %v", ok, err)
+		}
+		rec, err := tree.DecodeRegRecord(raw)
+		root = uint64(rec.Root)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// The leaf's data end rotted past the page: the readers parse it
+	// (the entries are intact), the writer's copy is refused.
+	rotAt(t, path, node.UnitID(root), 6, []byte{0xFF, 0xFF})
+	err := db.Update(func(tx *Tx) error {
+		tr, err := tx.Tree("t")
+		if err != nil {
+			return err
+		}
+		_, err = tr.Delete([]byte("k"))
+		return err
+	})
+	verdictIs(t, "a delete through a leaf rotted after its verification", err, ErrStructure)
+	if !strings.Contains(err.Error(), fmt.Sprintf("page %d:", root)) {
+		t.Fatalf("the verdict does not name the committed page %d: %v", root, err)
+	}
+	if err := db.Update(func(tx *Tx) error {
+		tr, err := tx.CreateTree("u", TreeConfig{})
+		if err != nil {
+			return err
+		}
+		return tr.Put([]byte("k"), []byte("v"))
+	}); err != nil {
+		t.Fatalf("the batch after the refused one: %v", err)
+	}
+}
+
+// TestRetirementRefusesAReferenceLongerThanItsHead pins the
+// retirement's cross-check over the real pager: a value extent's
+// reference rotted after its verification to a longer run — still
+// readable, into the next extent's pages — is refused by the head's
+// stored length when a delete would retire it, the batch refused,
+// the neighbouring extent untouched. (The memory pager of the tree
+// tests refuses a run crossing its allocation and cannot reach this
+// check.)
+func TestRetirementRefusesAReferenceLongerThanItsHead(t *testing.T) {
+	db, path := openTemp(t, Options{})
+	defer db.Close()
+	big := bytes.Repeat([]byte{'v'}, 6000)
+	big2 := bytes.Repeat([]byte{'w'}, 6000)
+	var root uint64
+	if err := db.Update(func(tx *Tx) error {
+		tr, err := tx.CreateTree("t", TreeConfig{})
+		if err != nil {
+			return err
+		}
+		for _, kv := range []struct{ k, v []byte }{{[]byte("a"), []byte("x")}, {[]byte("k"), big}, {[]byte("k2"), big2}} {
+			if err := tr.Put(kv.k, kv.v); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.View(func(tx *Tx) error {
+		raw, ok, err := tx.reg.Get([]byte("t"))
+		if err != nil || !ok {
+			return fmt.Errorf("registry read: %v %v", ok, err)
+		}
+		rec, err := tree.DecodeRegRecord(raw)
+		root = uint64(rec.Root)
+		if err != nil {
+			return err
+		}
+		tr, err := tx.Tree("t")
+		if err != nil {
+			return err
+		}
+		_, _, err = tr.Get([]byte("k")) // the leaf verified and cached
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// The first reference's Len field: the first 8-byte 6000 on the
+	// leaf (the references are the only 8-byte lengths there).
+	page := make([]byte, 4096)
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.ReadAt(page, int64(root)*4096); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	var lenBytes [8]byte
+	binary.LittleEndian.PutUint64(lenBytes[:], 6000)
+	at := bytes.Index(page, lenBytes[:])
+	if at < 8 {
+		t.Fatal("fixture: the reference's length was not found on the leaf")
+	}
+	binary.LittleEndian.PutUint64(lenBytes[:], 12000)
+	rotAt(t, path, node.UnitID(root), at, lenBytes[:])
+	err = db.Update(func(tx *Tx) error {
+		tr, err := tx.Tree("t")
+		if err != nil {
+			return err
+		}
+		_, err = tr.Delete([]byte("k"))
+		return err
+	})
+	if !errors.Is(err, ErrCorrupt) || !strings.Contains(err.Error(), "the retiring reference says 12000") {
+		t.Fatalf("a delete retiring a reference longer than its head = %v, want ErrCorrupt from the head's disagreement", err)
+	}
+	if err := db.View(func(tx *Tx) error {
+		tr, err := tx.Tree("t")
+		if err != nil {
+			return err
+		}
+		v, ok, err := tr.Get([]byte("k2"))
+		if err != nil || !ok || !bytes.Equal(v, big2) {
+			return fmt.Errorf("the neighbouring extent after the refused retirement: ok %v err %v", ok, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 }

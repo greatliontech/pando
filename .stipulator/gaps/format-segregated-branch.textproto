@@ -1,8 +1,0 @@
-# proto-file: proto/stipulator/v1/records.proto
-# proto-message: stipulator.v1.Gap
-
-requirement_id: "REQ-format-segregated-branch"
-reason: "built; the witness pass (docs/issues/witness-pass.md) binds the suite and settles the witness class"
-content_hash: "10fe9bb129c860a1966628f896cf1340e7aa100f34877cee30033441cfd932e7"
-source_hash: "091762c1db21c5b7b68d273a946ef517f8773e83b395f09ebec0caa671c0ad20"
-lands { covered: "REQ-format-segregated-branch" }

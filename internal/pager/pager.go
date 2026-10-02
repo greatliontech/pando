@@ -981,7 +981,9 @@ func (p *Pager) AllocExtent(contentLen uint64) (node.UnitID, []byte, []byte) {
 // readable.
 func (p *Pager) Run(first node.UnitID, n int) []byte {
 	if b, ok := p.dirty[first]; ok {
-		if n*p.unitSize <= cap(b) {
+		// n is bounded by the buffer before it is multiplied: a count
+		// a rotten length names can wrap the product to zero.
+		if n > 0 && n <= cap(b) && n*p.unitSize <= cap(b) {
 			return b[:n*p.unitSize]
 		}
 		return nil

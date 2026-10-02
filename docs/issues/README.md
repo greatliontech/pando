@@ -60,6 +60,11 @@ of its chunks; the active plan is docs/plans/consumer-asks.md.)
     retired; the paper design is in docs/specs/history-store.md and
     the build against it is what awaits scheduling. *Lands: user
     decision.*
+- **[lenient-drop-of-a-damaged-tree](lenient-drop-of-a-damaged-tree.md)**
+  — a retirement refuses a run whose reference and head disagree, so
+  a tree with one rotten extent head cannot be dropped in place;
+  refuse (as now) or a lenient drop that skips the run and reports.
+  *Lands: user decision.*
 - **[window-path-cow-filesystems](window-path-cow-filesystems.md)** —
   on a copy-on-write filesystem a reused window's write fault, not
   its fallocate, meets a full disk, and answers with SIGBUS instead
@@ -92,10 +97,11 @@ of its chunks; the active plan is docs/plans/consumer-asks.md.)
   collapse opportunities the consolidation pass's reviews surfaced
   and did not land, plus the pass's relayed spec-tier candidates;
   each independent; the code collapses and the spec-tier bullets
-  closed, two measured candidates and one enumeration candidate
+  closed, three measured candidates and one enumeration candidate
   open on their own triggers. *Lands: when a change set touches the
-  interleaved leaf header, adds a page layout, or profiles the read
-  closure (each bullet's own; checkable at triage).*
+  interleaved leaf header, adds a page layout, profiles the read
+  closure, or attributes the write path's rebuild decode (each
+  bullet's own; checkable at triage).*
 - **[deferred-close-out-campaigns](deferred-close-out-campaigns.md)**
   — the full-tree campaign over the pager and root packages, run in
   two triaged increments, the remaining targets measured after the

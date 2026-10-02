@@ -100,7 +100,7 @@ func (s *Shard) Unit(id node.UnitID) []byte {
 // capacity resolves batch-local runs O(1).
 func (s *Shard) Run(first node.UnitID, n int) []byte {
 	if b, ok := s.dirty[first]; ok {
-		if n*s.p.unitSize <= cap(b) {
+		if n > 0 && n <= cap(b) && n*s.p.unitSize <= cap(b) { // as Pager.Run
 			return b[:n*s.p.unitSize]
 		}
 		return nil

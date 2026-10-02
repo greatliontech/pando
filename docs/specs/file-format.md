@@ -333,7 +333,7 @@ the current checksum family, and refuse by version name.
 | 1 | `Flags` u8 | type-scoped bits (the buffered branch's fence/sidecar/armed bits are pinned in the message-buffer requirements) |
 | 2:4 | `Count` u16 | entries (leaf) or separators (branch) |
 | 4:6 | per-class u16 | leaf: restart-group count; branch: page-prefix length |
-| 6:8 | `DataEnd` u16 | byte where the last content group ends |
+| 6:8 | `DataEnd` u16 | leaf: byte where the last content group ends; plain branch: the directory's end; segregated branch: the heap's end |
 | 8:10 | per-class u16 | segregated leaf: value-region base; plain branch: lowest cell offset |
 | 10:12 | reserved | zero |
 
@@ -375,6 +375,10 @@ place every fixed-length field before the variable bytes:
 | restart | `Flags` u8, `KeyLen` u16, `ValueLen` u32, key bytes, value bytes |
 | delta | `Flags` u8, `Shared` u16, `Unshared` u16, `ValueLen` u32, unshared bytes, value bytes |
 
+A delta's `Shared` never exceeds its predecessor's key length, and an
+entry whose value is an extent stores the 16-byte reference as its
+value bytes with `ValueLen` 16.
+
 **REQ-format-segregated-entry** (wire): Segregated leaf entries MUST store
 headers and key bytes in the key region and locate their value by an
 absolute u16 page offset, the value's length given by the next entry's
@@ -384,6 +388,13 @@ offset in entry order, or by the value region's end for the last entry:
 |---|---|
 | restart | `Flags` u8, `KeyLen` u16, `VOff` u16, key bytes |
 | delta | `Flags` u8, `Shared` u16, `Unshared` u16, `VOff` u16, unshared bytes |
+
+The value region is packed in entry order: the first entry's `VOff`
+is the page's `VBase`, every later entry's is at or past its
+predecessor's (past the predecessor's references, when it has them),
+the last entry's content ends at the restart table, and the key
+region's `DataEnd` is at or below `VBase`; a delta's `Shared` never
+exceeds its predecessor's key length.
 
 **REQ-format-voff-entry-order** (invariant): Any maintenance of segregated
 value offsets MUST decide which entries to adjust by entry order, never by
@@ -401,13 +412,15 @@ segregated branch, or the segregated branch with a message buffer.
 **REQ-format-plain-branch** (wire): A plain branch page MUST hold a
 below-first-separator child pointer, a forward directory of
 (`Offset` u16, `KeyLen` u16) records in key order, and backward-packed
-cells of full separator bytes followed by an 8-byte child pointer.
+cells of full separator bytes followed by an 8-byte child pointer —
+every cell at or above `CellTop`, which is 0 only on an empty page.
 
 **REQ-format-segregated-branch** (wire): A segregated branch page MUST
 hold the separators' shared prefix once at the content end, an
 offsets-only directory of heap-relative u16 records with one sentinel
-naming the heap's extent, suffix bytes packed in key order, and an
-8-byte-per-child pointer array below the prefix.
+naming the heap's extent — the records non-decreasing in directory
+order and the sentinel never marked — suffix bytes packed in key
+order, and an 8-byte-per-child pointer array below the prefix.
 
 > Offsets are heap-relative so growing the directory by one slot moves
 > the heap base without rewriting stored offsets.

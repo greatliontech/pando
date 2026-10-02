@@ -63,6 +63,11 @@ type Leaf interface {
 	// same walk RemapExtents rewrites through — the maintenance
 	// reference scan (no key reconstruction, no allocation).
 	ExtentRefs(c *node.Config, page []byte, keyExt func(node.KeyExtentRef), valExt func(node.ExtentRef)) error
+	// Validate checks every structural fact the layout's writers rely
+	// on, over a page nothing changes under the caller — the batch's
+	// shadow copy; a verdict refuses the page before any writer indexes
+	// by it.
+	Validate(c *node.Config, page []byte) error
 }
 
 // Branch is the branch half of the node algebra. Every operation works
@@ -119,6 +124,8 @@ type Branch interface {
 	// then each separator's pointer in order — with no key
 	// reconstruction and no allocation; the structural walks' descent.
 	Children(c *node.Config, page []byte, f func(node.UnitID)) error
+	// Validate is the leaf's, for the branch layout.
+	Validate(c *node.Config, page []byte) error
 }
 
 // BufferedBranch is the optional message-buffer capability a Branch

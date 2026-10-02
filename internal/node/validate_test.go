@@ -1,0 +1,373 @@
+package node
+
+import (
+	"errors"
+	"fmt"
+	"runtime/debug"
+	"strings"
+	"testing"
+)
+
+// The validators' contract, both directions: a built page validates
+// and every writer preserves validity (never stricter than the
+// writers' own output); and a page Validate accepts is one every
+// writer runs over without a panic (never weaker than the writers'
+// need). The shape rots that must be refused are pinned by name.
+
+// validateAny dispatches on the page's type byte.
+func validateAny(c *Config, page []byte) error {
+	switch TypeOf(page) {
+	case PageLeafInterleaved:
+		return LeafInterleaved{}.Validate(c, page)
+	case PageLeafSegregated:
+		return LeafSegregated{}.Validate(c, page)
+	case PageBranchPlain:
+		return BranchPlain{}.Validate(c, page)
+	case PageBranchSegBase:
+		return BranchSegregated{}.Validate(c, page)
+	case PageBranchSegBuffer:
+		return BranchBuffered{}.Validate(c, page)
+	case PageBufferSidecar:
+		return ValidateSidecar(c, page)
+	}
+	return fmt.Errorf("unknown type %#x", TypeOf(page))
+}
+
+// writeEverything drives every writer of the page's layout over it
+// (and over side for a buffered branch), ignoring refusals: the
+// oracle is that each returns.
+func writeEverything(c *Config, page, side []byte) {
+	tc := func(KeyExtentRef, []byte) int { return 0 }
+	var sc Scratch
+	sc.ensure(c)
+	switch TypeOf(page) {
+	case PageLeafInterleaved, PageLeafSegregated:
+		var l leaf = LeafInterleaved{}
+		var w extentWalker = LeafInterleaved{}
+		if TypeOf(page) == PageLeafSegregated {
+			l, w = LeafSegregated{}, LeafSegregated{}
+		}
+		for _, k := range []string{"k00007", "k00008", "a", "zzz", "k01500"} {
+			l.Insert(c, page, &sc, Entry{Key: []byte(k), Val: []byte("v")}, tc)
+			l.Delete(c, page, &sc, []byte(k), tc)
+		}
+		w.RemapExtents(c, page, func(id UnitID) (UnitID, bool) { return id + 1, true })
+	case PageBranchPlain, PageBranchSegBase, PageBranchSegBuffer:
+		var b branch = BranchPlain{}
+		switch TypeOf(page) {
+		case PageBranchSegBase:
+			b = BranchSegregated{}
+		case PageBranchSegBuffer:
+			b = BranchBuffered{}
+		}
+		for i, k := range []string{"k00004", "k00000", "zzz", "k00061"} {
+			b.InsertSep(c, page, Sep{Key: []byte(k), Ptr: UnitID(100 + i)}, tc)
+		}
+		b.RemapSepExtents(c, page, func(id UnitID) (UnitID, bool) { return id + 1, true })
+		if TypeOf(page) == PageBranchSegBuffer {
+			bb := BranchBuffered{}
+			for i := 0; i < 8; i++ {
+				m := Msg{Op: 1, Key: []byte(fmt.Sprintf("k%05d", i*7)), Val: []byte("x")}
+				if ok, _ := bb.AppendMessage(c, page, m); !ok {
+					bb.SpillMessage(c, page, side, &sc, m)
+				}
+			}
+			// The spill's merge over the page's own run: the run moves
+			// whole into a fresh sidecar (the one it had is full), so a
+			// run whose order rotted meets the merge here.
+			fresh := make([]byte, c.PageSize, c.PageSize)
+			InitSidecar(c, fresh)
+			bb.ResetBuffer(c, page)
+			bb.SetSidecar(c, page, fresh, 9)
+			for i := 0; i < 400; i++ {
+				m := Msg{Op: 1, Key: []byte(fmt.Sprintf("k%05d", i*2+1)), Val: []byte("x")}
+				if ok, _ := bb.AppendMessage(c, page, m); !ok {
+					if ok, _ := bb.SpillMessage(c, page, fresh, &sc, m); !ok {
+						break
+					}
+				}
+			}
+			bb.RelinkSidecar(c, page, 11)
+			bb.ResetBuffer(c, page)
+			bb.AppendMessage(c, page, Msg{Op: 1, Key: []byte("k"), Val: []byte("y")})
+		}
+	case PageBufferSidecar:
+		SetSidecarNext(page, 5)
+	}
+}
+
+// TestBuiltPagesValidateAndWritersPreserveIt pins the never-stricter
+// direction: every built page validates, and a sequence of writer
+// operations leaves it validating.
+func TestBuiltPagesValidateAndWritersPreserveIt(t *testing.T) {
+	for _, w := range []int{0, 8} {
+		c := testConfig(w)
+		c.BufferFence = true
+		c.SpillDepth = 2
+		pages, side := builtPages(c)
+		for pi, src := range pages {
+			page := cappedPage(src)
+			if err := validateAny(c, page); err != nil {
+				t.Fatalf("width %d page %d (type %#x): a built page does not validate: %v", w, pi, src[0], err)
+			}
+			chain := cappedPage(side)
+			writeEverything(c, page, chain)
+			if err := validateAny(c, page); err != nil {
+				t.Fatalf("width %d page %d (type %#x): the writers broke validity: %v", w, pi, src[0], err)
+			}
+			if TypeOf(page) == PageBranchSegBuffer {
+				if err := ValidateSidecar(c, chain); err != nil {
+					t.Fatalf("width %d: the writers broke the sidecar's validity: %v", w, err)
+				}
+			}
+		}
+	}
+}
+
+// TestValidateRejectsEachShapeRot pins, by name, the structural
+// facts the writers rely on beyond the readers' bounds: each rot is
+// one the readers would parse, and Validate refuses.
+func TestValidateRejectsEachShapeRot(t *testing.T) {
+	c := testConfig(0)
+	c.BufferFence = true
+	c.SpillDepth = 2
+	pages, side := builtPages(c)
+	byType := map[byte][]byte{}    // the last built page of each type: the corpus shape
+	ovfByType := map[byte][]byte{} // the first: the overflow-bearing one
+	for _, p := range pages {
+		byType[p[0]] = p
+		if _, ok := ovfByType[p[0]]; !ok {
+			ovfByType[p[0]] = p
+		}
+	}
+	ce := c.contentEnd()
+	for _, arm := range []struct {
+		name string
+		typ  byte
+		rot  func(p []byte)
+	}{
+		{"ivl/data-end-off-by-one", PageLeafInterleaved, func(p []byte) { le.PutUint16(p[6:], uint16(pageDataEnd(p)+1)) }},
+		{"ivl/count-off-by-one", PageLeafInterleaved, func(p []byte) { le.PutUint16(p[2:], uint16(pageCount(p)+1)) }},
+		{"ivl/second-group-not-contiguous", PageLeafInterleaved, func(p []byte) {
+			le.PutUint16(p[ce-restartSize*2:], uint16(restartOff(c, p, 1)+1))
+		}},
+		{"ivl/delta-shares-more-than-its-predecessor", PageLeafInterleaved, func(p []byte) {
+			off := restartOff(c, p, 0)
+			kl := int(le.Uint16(p[off+1:]))
+			vl := int(le.Uint32(p[off+3:]))
+			le.PutUint16(p[off+7+kl+vl+1:], uint16(kl+1)) // the first delta's Shared
+		}},
+		{"seg/vbase-not-the-first-value", PageLeafSegregated, func(p []byte) { putVBase(p, vbase(p)+1) }},
+		{"seg/value-offsets-unordered", PageLeafSegregated, func(p []byte) {
+			off := restartOff(c, p, 1)
+			le.PutUint16(p[off+3:], uint16(vbase(p))) // group 1's restart value back at the base
+		}},
+		{"seg/data-end-past-vbase", PageLeafSegregated, func(p []byte) { le.PutUint16(p[6:], uint16(vbase(p)+1)) }},
+		{"plain/cell-top-below-the-directory", PageBranchPlain, func(p []byte) { putCellTop(p, branchStart(c)) }},
+		{"plain/data-end-not-the-directory-end", PageBranchPlain, func(p []byte) { le.PutUint16(p[6:], uint16(pageDataEnd(p)+4)) }},
+		{"segb/slots-unordered", PageBranchSegBase, func(p []byte) {
+			bs := branchStart(c)
+			off3, _ := segbSlot(c, p, 3)
+			le.PutUint16(p[bs+2:], uint16(off3)) // slot 1 starts past its own end (slot 2's start)
+		}},
+		{"segb/data-end-not-the-heap-end", PageBranchSegBase, func(p []byte) { le.PutUint16(p[6:], uint16(pageDataEnd(p)-1)) }},
+		{"buffered/run-not-packed", PageBranchSegBuffer, func(p []byte) {
+			g, _, _ := bufGeometry(c, p)
+			le.PutUint16(p[g.hi-2:], uint16(int(le.Uint16(p[g.hi-2:]))+1)) // used, one past the messages
+		}},
+		{"buffered/fence-band-too-long", PageBranchSegBuffer, func(p []byte) {
+			g, _, _ := bufGeometry(c, p)
+			p[g.fenceOff()] = fenceLen + 1
+		}},
+		{"buffered/linked-without-a-window", PageBranchSegBuffer, func(p []byte) {
+			le.PutUint16(p[6:], uint16(ce)) // the data end at the content end: no window
+		}},
+		{"segb/sentinel-marked", PageBranchSegBase, func(p []byte) {
+			n := pageCount(p)
+			le.PutUint16(p[branchStart(c)+2*n:], le.Uint16(p[branchStart(c)+2*n:])|ovfMark)
+		}},
+		{"buffered/run-out-of-key-order", PageBranchSegBuffer, func(p []byte) {
+			g, _, _ := bufGeometry(c, p)
+			off := int(le.Uint16(p[g.hi-6:])) // slot 0: the run's first message
+			p[g.lo+off+5] = 'z'               // its key's first byte, past every later key
+		}},
+		{"ivl/overflow-restart-not-a-singleton", PageLeafInterleaved, func(p []byte) {
+			j, found := ivlOverflowGroup(c, p)
+			if !found {
+				panic("fixture: the overflow page carries no overflow restart")
+			}
+			p[c.contentEnd()-restartSize*(j+1)+2] = 2 // the group's count
+		}},
+		{"ivl/extent-value-not-a-reference", PageLeafInterleaved, func(p []byte) {
+			off, found := ivlFirstValExt(c, p)
+			if !found {
+				panic("fixture: the overflow page carries no value extent")
+			}
+			le.PutUint32(p[off+3:], valExtSize+1) // the restart's ValueLen
+		}},
+		{"ivl/key-extent-below-the-threshold", PageLeafInterleaved, func(p []byte) {
+			j, found := ivlOverflowGroup(c, p)
+			if !found {
+				panic("fixture: the overflow page carries no overflow restart")
+			}
+			off := restartOff(c, p, j)
+			kl := int(le.Uint16(p[off+1:]))
+			le.PutUint32(p[off+7+kl+8:], 1) // the reference's Len: no tail
+		}},
+		{"segb/marked-span-too-short", PageBranchSegBase, func(p []byte) {
+			bs := branchStart(c)
+			if le.Uint16(p[bs:])&ovfMark == 0 {
+				panic("fixture: slot 0 is not marked on the overflow page")
+			}
+			end, _ := segbSlot(c, p, 1)
+			le.PutUint16(p[bs:], uint16(end-keyExtSize+1)|ovfMark) // 11 bytes of span
+		}},
+		{"sidecar/message-offset-past-used", PageBufferSidecar, func(p []byte) {
+			_, used := runMeta(p, ce)
+			le.PutUint16(p[ce-4-2:], uint16(used)) // slot 0 past the messages
+		}},
+	} {
+		t.Run(arm.name, func(t *testing.T) {
+			src, ok := byType[arm.typ]
+			if !ok {
+				t.Fatalf("fixture: no built page of type %#x", arm.typ)
+			}
+			if arm.typ == PageBufferSidecar {
+				src = side
+			}
+			if strings.Contains(arm.name, "overflow") || strings.Contains(arm.name, "extent") || strings.Contains(arm.name, "marked-span") || strings.Contains(arm.name, "threshold") {
+				src = ovfByType[arm.typ]
+			}
+			page := cappedPage(src)
+			if err := validateAny(c, page); err != nil {
+				t.Fatalf("fixture: the built page does not validate: %v", err)
+			}
+			if arm.typ == PageBufferSidecar {
+				if cnt, _ := runMeta(page, ce); cnt == 0 {
+					t.Fatal("fixture: the sidecar holds no message")
+				}
+			}
+			arm.rot(page)
+			if err := validateAny(c, page); !errors.Is(err, ErrStructure) {
+				t.Fatalf("Validate over the rot = %v, want ErrStructure", err)
+			}
+		})
+	}
+}
+
+// TestValidatedPagesAreWriterSafe pins the never-weaker direction:
+// a rotten page Validate accepts is one every writer runs over
+// without a panic or a read outside the page.
+func TestValidatedPagesAreWriterSafe(t *testing.T) {
+	for _, w := range []int{0, 8} {
+		c := testConfig(w)
+		c.BufferFence = true
+		c.SpillDepth = 2
+		pages, side := builtPages(c)
+		r := rnd(uint64(w) + 11)
+		accepted := map[byte]int{}
+		for pi, src := range pages {
+			for trial := 0; trial < 400; trial++ {
+				page := cappedPage(src)
+				chain := cappedPage(side)
+				if trial%3 == 0 { // the chain page rots too
+					chain[c.contentEnd()-1-r.IntN(64)] = byte(r.IntN(256))
+					chain[sidecarRunLo+r.IntN(64)] = byte(r.IntN(256))
+				}
+				for k, n := 0, 1+r.IntN(3); k < n; k++ {
+					var off int
+					switch r.IntN(3) {
+					case 0:
+						off = r.IntN(64)
+					case 1:
+						off = c.contentEnd() - 1 - r.IntN(64)
+					default:
+						off = r.IntN(c.PageSize)
+					}
+					page[off] = byte(r.IntN(256))
+				}
+				if validateAny(c, page) != nil || ValidateSidecar(c, chain) != nil {
+					continue
+				}
+				accepted[src[0]]++
+				func() {
+					defer func() {
+						if p := recover(); p != nil {
+							t.Fatalf("width %d page %d (type %#x) trial %d: a writer panicked over a validated page: %v\n%s", w, pi, src[0], trial, p, debug.Stack())
+						}
+					}()
+					writeEverything(c, page, chain)
+				}()
+			}
+		}
+		for _, typ := range []byte{PageLeafInterleaved, PageLeafSegregated, PageBranchPlain, PageBranchSegBase, PageBranchSegBuffer, PageBufferSidecar} {
+			if accepted[typ] < 20 {
+				t.Fatalf("width %d: only %d rotten pages of type %#x were accepted — the oracle barely drove its writers", w, accepted[typ], typ)
+			}
+		}
+	}
+}
+
+// FuzzValidatedPagesAreWriterSafe is the same oracle under the
+// fuzzer: any bytes typed as any layout, through Validate, then
+// through every writer when accepted.
+func FuzzValidatedPagesAreWriterSafe(f *testing.F) {
+	c := testConfig(0)
+	c.BufferFence = true
+	c.SpillDepth = 2
+	pages, side := builtPages(c)
+	for _, p := range pages {
+		f.Add(p[0], p)
+	}
+	types := []byte{PageLeafInterleaved, PageLeafSegregated, PageBranchPlain, PageBranchSegBase, PageBranchSegBuffer, PageBufferSidecar}
+	f.Fuzz(func(t *testing.T, typ byte, data []byte) {
+		page := make([]byte, c.PageSize, c.PageSize)
+		copy(page, data)
+		page[0] = types[int(typ)%len(types)]
+		if validateAny(c, page) != nil {
+			return
+		}
+		writeEverything(c, page, cappedPage(side))
+	})
+}
+
+// ivlOverflowGroup finds the first group whose restart is an overflow key.
+func ivlOverflowGroup(c *Config, p []byte) (int, bool) {
+	for j := 0; j < pageRestarts(p); j++ {
+		if p[restartOff(c, p, j)]&entryKeyExt != 0 {
+			return j, true
+		}
+	}
+	return 0, false
+}
+
+// ivlFirstValExt finds the first restart whose value is an extent.
+func ivlFirstValExt(c *Config, p []byte) (int, bool) {
+	for j := 0; j < pageRestarts(p); j++ {
+		off := restartOff(c, p, j)
+		if p[off]&entryValExt != 0 {
+			return off, true
+		}
+	}
+	return 0, false
+}
+
+// TestEmptyBuildsValidate pins the emptied-page conventions through
+// Build: a leaf or branch built from nothing validates.
+func TestEmptyBuildsValidate(t *testing.T) {
+	c := testConfig(0)
+	for _, l := range leafLayouts() {
+		page := make([]byte, c.PageSize)
+		l.Build(c, page, nil)
+		if err := validateAny(c, page); err != nil {
+			t.Fatalf("%s: an empty build does not validate: %v", leafName(l), err)
+		}
+	}
+	for _, b := range []branch{BranchPlain{}, BranchSegregated{}, BranchBuffered{}} {
+		page := make([]byte, c.PageSize)
+		b.Build(c, page, nil, 1)
+		if err := validateAny(c, page); err != nil {
+			t.Fatalf("type %#x: an empty build does not validate: %v", page[0], err)
+		}
+	}
+}

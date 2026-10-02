@@ -92,7 +92,7 @@ type Tree struct {
 	kb      []byte        // key-reconstruction buffer for searches
 	path    []level       // write-descent scratch
 	sc2kids []node.UnitID // bounds-recompute scratch
-	tcErr   error         // deferred extent-read error from a TailCompare
+	tcErr   error         // a parked fault: a comparator's extent read, a retirement's run (park)
 
 	// gen counts mutations; cursors capture it at open and refuse to
 	// run once it moves — their decoded position stands on pages a
