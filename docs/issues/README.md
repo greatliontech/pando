@@ -22,6 +22,11 @@ of its chunks; the active plan is docs/plans/consumer-asks.md.)
     initialized by a first committed Update and installed by the
     engine, so a consumer's identity stamp needs no temp name, no
     residue class and no hard-link requirement. *Lands: 10.*
+  - **[consumer-admission-level-signals](consumer-admission-level-signals.md)**
+    — capacity denominators beside WriteBacklog and MaxSize, and a
+    lock-free write-pressure read, so a consumer can derive a
+    pre-saturation level; the fork is engine-owned surface against
+    a consumer-side derivation. *Lands: user decision.*
   - **[consumer-corruption-sentinel](consumer-corruption-sentinel.md)**
     — a digest or structure fault reaches a consumer as opaque text;
     no public sentinel, no spec clause for the failure mode.

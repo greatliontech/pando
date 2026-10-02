@@ -53,9 +53,24 @@ batches; the panic resurfaces to the closure's caller after the
 rollback.
 
 > Sibling closures in the batch still publish; only the failing
-> closure's effects roll back. A publication failure fails every
-> closure of the batch — acceptance is reported per closure only
-> after its batch's outcome is known.
+> closure's effects roll back.
+
+**REQ-batch-publication-failure** (behavior): A batch whose
+publication fails — its commit, or the fold of a partitioned batch's
+groups into the leader (such as a registry page the fold writes
+refused as corrupt) — MUST fail every closure of the batch, one that
+failed on its own keeping its own failure and every other told the
+publication's, and publish nothing of it: no closure's effect, no
+registry change, no page allocated or retired. The failure latches
+nothing beyond REQ-format-failed-barrier's latch — a refused slot
+write or its barrier faults the store; any other publication
+failure leaves reads served and admits the next batch, judged on
+its own — and a checkpoint riding the batch is judged on its own,
+covering every commit accepted before it (REQ-batch-checkpoint-rider).
+
+> Acceptance is reported per closure only after its batch's outcome
+> is known: a closure whose own work succeeded is told of the
+> batch's failure, never of a success nothing published.
 
 **REQ-batch-handle-lifetime** (behavior): The transaction handle a
 closure receives — an update closure's, or a read closure's under

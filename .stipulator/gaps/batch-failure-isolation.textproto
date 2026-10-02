@@ -3,6 +3,6 @@
 
 requirement_id: "REQ-batch-failure-isolation"
 reason: "Enforced today by example pins (the failure-isolation and panic-rollback tests and the group-commit concurrency test); the invariant tier's property witness lands with the corpus-wide witness pass."
-content_hash: "978f6c86c2ea7296aa5a51fae874456130d2b386f9ad38559e04d298764ca62e"
-source_hash: "3b1f393d93a6fe83acc92ec123b8f318ca9a280c1cb7add249781295b037d403"
+content_hash: "7168658ea9bd6c33ccc4e9fa52c787a147ee32df425d8a342a19daff05a65ac6"
+source_hash: "1901606e8aca0a2b6060a34a81b26438cf44610c3ec77742cc5c81b01615004c"
 lands { covered: "REQ-batch-failure-isolation" }

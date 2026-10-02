@@ -3932,3 +3932,206 @@ func TestRetainedGroupHandleRefusesForever(t *testing.T) {
 		}()
 	}
 }
+
+// TestPublicationFailureFailsEveryClosureOfTheBatch pins
+// REQ-batch-publication-failure over the real pager: the registry
+// leaf verified this open whose data end rots past the content
+// afterwards — the registry's readers parse it, the write that
+// publishes a batch is refused when it takes the leaf's copy. The
+// serial arm: one update, refused at the registry flush. The
+// partitioned arm: two scoped closures co-batched, each successful
+// on its own shard, refused at the leader's fold — both told of the
+// failure, nothing of either published. On a checksummed store the
+// copy's digest answers (ErrDigest); without checksums its structure
+// (ErrStructure). Nothing latches: a read serves the state before
+// the batch, and the next batch is admitted and judged on its own.
+func TestPublicationFailureFailsEveryClosureOfTheBatch(t *testing.T) {
+	for _, store := range []struct {
+		name string
+		opt  Options
+		kind error
+	}{
+		{"checksummed", Options{}, ErrDigest},
+		{"no-checksums", Options{NoChecksums: true}, ErrStructure},
+	} {
+		for _, arm := range []string{"flush", "fold"} {
+			t.Run(store.name+"/"+arm, func(t *testing.T) {
+				db, path := openTemp(t, store.opt)
+				defer db.Close()
+				if err := db.Update(func(tx *Tx) error {
+					for _, n := range []string{"a", "b"} {
+						tr, err := tx.CreateTree(n, TreeConfig{})
+						if err != nil {
+							return err
+						}
+						if err := tr.Put([]byte("k"), []byte("old")); err != nil {
+							return err
+						}
+					}
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+				commits := db.Stats().Commits
+				// The registry leaf's data end rotted past the page after
+				// its commit verified it: the readers parse it, the
+				// publishing write's copy is refused.
+				regLeaf := db.committed.Load().Root()
+				var sound [2]byte
+				if err := db.View(func(tx *Tx) error {
+					copy(sound[:], tx.r.Run(regLeaf, 1)[6:8])
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+				rotAt(t, path, regLeaf, 6, []byte{0xFF, 0xFF})
+				put := func(name string) func(tx *Tx) error {
+					return func(tx *Tx) error {
+						tr, err := tx.Tree(name)
+						if err != nil {
+							return err
+						}
+						return tr.Put([]byte("k"), []byte("new"))
+					}
+				}
+				var errA, errB, errCkpt error
+				switch arm {
+				case "flush":
+					// The update and a checkpoint co-batched — the stall
+					// batch and then exactly one more, so the rider shared
+					// the refused batch — the update refused at the flush,
+					// the rider judged on its own.
+					coBatched := false
+					for attempt := 0; attempt < 20 && !coBatched; attempt++ {
+						batches := db.Stats().Batches
+						release, stalled := stallCommitter(db)
+						time.AfterFunc(100*time.Millisecond, release)
+						var wg sync.WaitGroup
+						wg.Add(2)
+						go func() { defer wg.Done(); errA = db.Update(put("a")) }()
+						go func() { defer wg.Done(); errCkpt = db.Checkpoint() }()
+						wg.Wait()
+						<-stalled
+						coBatched = db.Stats().Batches == batches+2
+					}
+					if !coBatched {
+						t.Fatal("the update and the checkpoint never co-batched in 20 attempts")
+					}
+					errB = db.Update(put("b"))
+				case "fold":
+					// The two scoped closures and a checkpoint co-batched:
+					// the batch partitioned, and it was the stall batch's
+					// one successor, so the rider shared it.
+					coBatched := false
+					for attempt := 0; attempt < 20 && !coBatched; attempt++ {
+						pb, batches := db.Stats().ParallelBatches, db.Stats().Batches
+						release, stalled := stallCommitter(db)
+						time.AfterFunc(100*time.Millisecond, release)
+						var wg sync.WaitGroup
+						wg.Add(3)
+						go func() { defer wg.Done(); errA = db.UpdateScoped([]string{"a"}, put("a")) }()
+						go func() { defer wg.Done(); errB = db.UpdateScoped([]string{"b"}, put("b")) }()
+						go func() { defer wg.Done(); errCkpt = db.Checkpoint() }()
+						wg.Wait()
+						<-stalled
+						st := db.Stats()
+						coBatched = st.ParallelBatches > pb && st.Batches == batches+2
+					}
+					if !coBatched {
+						t.Fatal("the scoped updates and the checkpoint never co-batched in 20 attempts")
+					}
+				}
+				verdictIs(t, "closure a of the refused batch", errA, store.kind)
+				verdictIs(t, "closure b of the refused batch", errB, store.kind)
+				// The riding checkpoint is judged on its own: the failed
+				// batch left it nothing to cover, nothing is latched, so
+				// it covers what was accepted before it and succeeds.
+				if errCkpt != nil {
+					t.Fatalf("the checkpoint riding the refused batch = %v, want nil: it covers every commit accepted before it", errCkpt)
+				}
+				if got := db.Stats().Commits; got != commits {
+					t.Fatalf("the refused batch published: commits %d -> %d", commits, got)
+				}
+				if err := db.p.Faulted(); err != nil {
+					t.Fatalf("the refused publication latched: %v", err)
+				}
+				if err := db.View(func(tx *Tx) error {
+					for _, n := range []string{"a", "b"} {
+						tr, err := tx.Tree(n)
+						if err != nil {
+							return err
+						}
+						v, ok, err := tr.Get([]byte("k"))
+						if err != nil || !ok || string(v) != "old" {
+							return fmt.Errorf("tree %s after the refused batch: %q %v %v", n, v, ok, err)
+						}
+					}
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+				// The medium healed: the next batch is admitted and
+				// commits over a pager the refused batch left clean — no
+				// page of the refused batch outlives it (the leak sweep
+				// over the committed state finds nothing) and no
+				// retirement of its does (the scrub finds every page
+				// sound and referenced).
+				rotAt(t, path, regLeaf, 6, sound[:])
+				if err := db.Update(put("a")); err != nil {
+					t.Fatalf("the batch after the heal: %v", err)
+				}
+				if err := db.View(func(tx *Tx) error {
+					for n, want := range map[string]string{"a": "new", "b": "old"} {
+						tr, err := tx.Tree(n)
+						if err != nil {
+							return err
+						}
+						v, ok, err := tr.Get([]byte("k"))
+						if err != nil || !ok || string(v) != want {
+							return fmt.Errorf("tree %s after the healed commit: %q %v %v, want %q", n, v, ok, err, want)
+						}
+					}
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if swept, err := db.SweepLeaked(); err != nil || swept != 0 {
+					t.Fatalf("the refused batch leaked %d units (err %v): an abandoned batch must release every page it allocated", swept, err)
+				}
+				// A retirement of the refused batch — b's leaf, retired by
+				// its closure's shadow — would be served to the churn
+				// below while b still references it; b reads through.
+				for i := 0; i < 4; i++ {
+					if err := db.Update(func(tx *Tx) error {
+						tr, err := tx.Tree("a")
+						if err != nil {
+							return err
+						}
+						return tr.Put([]byte(fmt.Sprintf("churn-%d", i)), bytes.Repeat([]byte{'c'}, 1500))
+					}); err != nil {
+						t.Fatalf("churn %d after the refused batch: %v", i, err)
+					}
+				}
+				if err := db.View(func(tx *Tx) error {
+					tr, err := tx.Tree("b")
+					if err != nil {
+						return err
+					}
+					v, ok, err := tr.Get([]byte("k"))
+					if err != nil || !ok || string(v) != "old" {
+						return fmt.Errorf("tree b after churn over the refused batch's retirements: %q %v %v", v, ok, err)
+					}
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := db.Scrub(); err != nil {
+					t.Fatalf("the scrub after the refused batch: %v", err)
+				}
+				if st := db.Stats(); st.ScrubFaults != 0 {
+					t.Fatalf("the scrub after the refused batch found %d faults", st.ScrubFaults)
+				}
+			})
+		}
+	}
+}

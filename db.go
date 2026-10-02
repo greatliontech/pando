@@ -891,32 +891,23 @@ func (db *DB) runBatch(batch []*update) {
 	// the time it can use it — a release deferred past the wake-ups
 	// left a window in which the stale handle was live.
 	ckpt := false
+	for _, u := range batch {
+		if u.checkpoint {
+			ckpt = true
+		}
+	}
+	// A publication failure — the fold of a partitioned batch's
+	// groups, the registry flush, the commit — takes ONE tail
+	// (REQ-batch-publication-failure): the pager aborted, every
+	// closure told of the failure, a riding checkpoint judged on its
+	// own; two tails once diverged on the rider.
+	var commitErr error
 	if groups := partitionScoped(batch); groups != nil {
 		db.stats.parallelBatches.Add(1)
-		if err := db.applyParallel(tx, groups); err != nil {
-			// The fold failed: nothing of this batch may publish.
-			db.p.Abort()
-			tx.release()
-			db.stats.applying.Store(0)
-			for _, u := range batch {
-				if u.checkpoint {
-					u.err = err
-				} else if u.err == nil {
-					u.err = err
-				}
-				close(u.done)
-			}
-			return
-		}
-		for _, u := range batch {
-			if u.checkpoint {
-				ckpt = true
-			}
-		}
+		commitErr = db.applyParallel(tx, groups)
 	} else {
 		for _, u := range batch {
 			if u.checkpoint {
-				ckpt = true
 				continue
 			}
 			db.stats.updates.Add(1)
@@ -932,8 +923,10 @@ func (db *DB) runBatch(batch []*update) {
 		}
 	}
 	db.stats.applyNanos.Add(uint64(time.Since(t0)))
-	var commitErr error
-	if tx.anyDirty() {
+	if commitErr != nil {
+		// The fold failed: nothing of this batch may publish.
+		db.p.Abort()
+	} else if tx.anyDirty() {
 		// (parallel groups folded their dirt into the leader tx)
 		commitErr = tx.flushRegistry()
 		retired := uint64(len(db.p.Retired()))
@@ -959,8 +952,11 @@ func (db *DB) runBatch(batch []*update) {
 	}
 	var ckptErr error
 	if ckpt {
-		// After the batch's publication: the checkpoint covers every
-		// commit accepted before it, including this batch's.
+		// After the batch's publication, or its abandonment: the
+		// checkpoint covers every commit accepted before it, this
+		// batch's included when it published — a failed batch left
+		// nothing for it to cover, and the rider is judged on its own
+		// (REQ-batch-checkpoint-rider).
 		ckptErr = db.p.Checkpoint()
 	}
 	tx.release()

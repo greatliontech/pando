@@ -13,8 +13,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-batch-failure-isolation"
-  content_hash: "978f6c86c2ea7296aa5a51fae874456130d2b386f9ad38559e04d298764ca62e"
-  source_hash: "3b1f393d93a6fe83acc92ec123b8f318ca9a280c1cb7add249781295b037d403"
+  content_hash: "7168658ea9bd6c33ccc4e9fa52c787a147ee32df425d8a342a19daff05a65ac6"
+  source_hash: "1901606e8aca0a2b6060a34a81b26438cf44610c3ec77742cc5c81b01615004c"
   backend: "go"
   symbol: "github.com/greatliontech/pando.TestFailureIsolation"
   role: BINDING_ROLE_TESTS
@@ -23,8 +23,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-batch-failure-isolation"
-  content_hash: "978f6c86c2ea7296aa5a51fae874456130d2b386f9ad38559e04d298764ca62e"
-  source_hash: "3b1f393d93a6fe83acc92ec123b8f318ca9a280c1cb7add249781295b037d403"
+  content_hash: "7168658ea9bd6c33ccc4e9fa52c787a147ee32df425d8a342a19daff05a65ac6"
+  source_hash: "1901606e8aca0a2b6060a34a81b26438cf44610c3ec77742cc5c81b01615004c"
   backend: "go"
   symbol: "github.com/greatliontech/pando.TestUpdatePanicRollsBack"
   role: BINDING_ROLE_TESTS
@@ -103,8 +103,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-batch-failure-isolation"
-  content_hash: "978f6c86c2ea7296aa5a51fae874456130d2b386f9ad38559e04d298764ca62e"
-  source_hash: "3b1f393d93a6fe83acc92ec123b8f318ca9a280c1cb7add249781295b037d403"
+  content_hash: "7168658ea9bd6c33ccc4e9fa52c787a147ee32df425d8a342a19daff05a65ac6"
+  source_hash: "1901606e8aca0a2b6060a34a81b26438cf44610c3ec77742cc5c81b01615004c"
   backend: "go"
   symbol: "github.com/greatliontech/pando.TestScopedRefusalAndIsolation"
   role: BINDING_ROLE_TESTS
@@ -113,8 +113,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-batch-failure-isolation"
-  content_hash: "978f6c86c2ea7296aa5a51fae874456130d2b386f9ad38559e04d298764ca62e"
-  source_hash: "3b1f393d93a6fe83acc92ec123b8f318ca9a280c1cb7add249781295b037d403"
+  content_hash: "7168658ea9bd6c33ccc4e9fa52c787a147ee32df425d8a342a19daff05a65ac6"
+  source_hash: "1901606e8aca0a2b6060a34a81b26438cf44610c3ec77742cc5c81b01615004c"
   backend: "go"
   symbol: "github.com/greatliontech/pando.TestScopedFailureRetiresShardPages"
   role: BINDING_ROLE_TESTS
@@ -123,8 +123,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-batch-failure-isolation"
-  content_hash: "978f6c86c2ea7296aa5a51fae874456130d2b386f9ad38559e04d298764ca62e"
-  source_hash: "3b1f393d93a6fe83acc92ec123b8f318ca9a280c1cb7add249781295b037d403"
+  content_hash: "7168658ea9bd6c33ccc4e9fa52c787a147ee32df425d8a342a19daff05a65ac6"
+  source_hash: "1901606e8aca0a2b6060a34a81b26438cf44610c3ec77742cc5c81b01615004c"
   backend: "go"
   symbol: "github.com/greatliontech/pando.DB.applyOne"
   role: BINDING_ROLE_IMPLEMENTS
@@ -133,8 +133,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-batch-failure-isolation"
-  content_hash: "978f6c86c2ea7296aa5a51fae874456130d2b386f9ad38559e04d298764ca62e"
-  source_hash: "3b1f393d93a6fe83acc92ec123b8f318ca9a280c1cb7add249781295b037d403"
+  content_hash: "7168658ea9bd6c33ccc4e9fa52c787a147ee32df425d8a342a19daff05a65ac6"
+  source_hash: "1901606e8aca0a2b6060a34a81b26438cf44610c3ec77742cc5c81b01615004c"
   backend: "go"
   symbol: "github.com/greatliontech/pando.TestScopedFailedDropRollsBack"
   role: BINDING_ROLE_TESTS
@@ -173,8 +173,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-batch-failure-isolation"
-  content_hash: "978f6c86c2ea7296aa5a51fae874456130d2b386f9ad38559e04d298764ca62e"
-  source_hash: "3b1f393d93a6fe83acc92ec123b8f318ca9a280c1cb7add249781295b037d403"
+  content_hash: "7168658ea9bd6c33ccc4e9fa52c787a147ee32df425d8a342a19daff05a65ac6"
+  source_hash: "1901606e8aca0a2b6060a34a81b26438cf44610c3ec77742cc5c81b01615004c"
   backend: "go"
   symbol: "github.com/greatliontech/pando.TestBatchPriorWriteSurvivesFailedDrop"
   role: BINDING_ROLE_TESTS
@@ -289,4 +289,24 @@ bindings {
   symbol: "github.com/greatliontech/pando.TestReadClosuresRefuseEveryWrite"
   role: BINDING_ROLE_TESTS
   shape_hash: "62e21754f80d2abe9878a9aa4c2de6e0087459f4c0e398eb96d319bd9bd6fcd0"
+}
+
+bindings {
+  requirement_id: "REQ-batch-publication-failure"
+  content_hash: "f7d428fd686dadc80b022f5a40d574eb38d11f35862ea1a575310d71d11998de"
+  source_hash: "e94b20ab1cd4fd30a1413192854f1e22b6731d1986fdb75db4c749885dfccb8c"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestPublicationFailureFailsEveryClosureOfTheBatch"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "702c979a5cdeff9c5080908049c2e99db85b89310e015d09ffc1708efc93157c"
+}
+
+bindings {
+  requirement_id: "REQ-batch-failure-isolation"
+  content_hash: "7168658ea9bd6c33ccc4e9fa52c787a147ee32df425d8a342a19daff05a65ac6"
+  source_hash: "1901606e8aca0a2b6060a34a81b26438cf44610c3ec77742cc5c81b01615004c"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestPublicationFailureFailsEveryClosureOfTheBatch"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "702c979a5cdeff9c5080908049c2e99db85b89310e015d09ffc1708efc93157c"
 }
