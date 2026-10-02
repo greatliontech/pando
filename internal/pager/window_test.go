@@ -611,7 +611,7 @@ func TestWindowRefusalPaths(t *testing.T) {
 	// The pager-level refusal: a sibling pager opened with forceSlab
 	// on its own memVFS refuses with nothing allocated.
 	fv := newMemVFS()
-	fp, err := Open("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: fv, forceSlab: true})
+	fp, err := Open("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: fv, Windows: WindowsOff})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -744,4 +744,12 @@ func TestWindowStateDoesNotOutliveBatch(t *testing.T) {
 	if got := rp.Unit(id + 1); got == nil || !bytes.Equal(got, payload(rp.UnitSize(), 4, 1)) {
 		t.Fatal("slab page at a former window id not written (second page)")
 	}
+}
+
+// slabPolicy is the window policy a benchmark's slab flag names.
+func slabPolicy(slab bool) WindowPolicy {
+	if slab {
+		return WindowsOff
+	}
+	return WindowsOn
 }

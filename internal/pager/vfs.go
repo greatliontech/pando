@@ -61,6 +61,18 @@ type windowedVFS interface {
 	WindowClose(m []byte, off, length int64) error
 }
 
+// cowVFS is the optional allocation report: a filesystem whose data
+// allocation is copy-on-write (btrfs, zfs, bcachefs) reserves space
+// at the write fault or its writeback, fallocate's extents
+// notwithstanding, so a full disk answers a map-write window with
+// SIGBUS at the fault or a failed barrier later, never the slab
+// path's ErrNoSpace — the window policy's automatic refusal keys off
+// it. A thin-provisioned block device is invisible here and is the
+// caller's to declare.
+type cowVFS interface {
+	AllocationIsCopyOnWrite() bool
+}
+
 // osVFS is the production implementation over one *os.File. It speaks
 // the std syscall package, not x/sys: the deterministic-simulation
 // toolchain models mmap/munmap only through syscall's managed entry
@@ -70,7 +82,30 @@ type windowedVFS interface {
 // The linux-first posture is load-bearing here: syscall.Fdatasync is
 // linux-only, so a darwin port needs a build-tagged vfs (F_FULLFSYNC).
 type osVFS struct {
-	f *os.File
+	f   *os.File
+	cow bool // the file's filesystem allocates copy-on-write (fstatfs at open)
+}
+
+// AllocationIsCopyOnWrite reports the filesystem type's allocation
+// (cowVFS), read once at open.
+func (v *osVFS) AllocationIsCopyOnWrite() bool { return v.cow }
+
+// Filesystem type magics whose data allocation is copy-on-write
+// (linux/magic.h; zfs and bcachefs publish theirs).
+const (
+	btrfsSuperMagic    = 0x9123683E
+	zfsSuperMagic      = 0x2FC12FC1
+	bcachefsSuperMagic = 0xCA451A4E
+)
+
+// cowFilesystem reports whether a statfs type names a filesystem
+// whose allocation is copy-on-write.
+func cowFilesystem(typ uint32) bool {
+	switch typ {
+	case btrfsSuperMagic, zfsSuperMagic, bcachefsSuperMagic:
+		return true
+	}
+	return false
 }
 
 // OpenOSVFS opens the real OS-backed VFS for path — the seam the
@@ -102,11 +137,15 @@ type osHooks struct {
 	flock   func(fd, how int) error
 	create  func(path string) (*os.File, error)
 	dirSync func(dir string) error
+	fstatfs func(fd int, st *syscall.Statfs_t) error
 }
 
 func (h osHooks) withDefaults() osHooks {
 	if h.flock == nil {
 		h.flock = syscall.Flock
+	}
+	if h.fstatfs == nil {
+		h.fstatfs = syscall.Fstatfs
 	}
 	if h.create == nil {
 		h.create = func(path string) (*os.File, error) {
@@ -154,7 +193,20 @@ func openOSVFS(path string, hooks osHooks) (*osVFS, error) {
 		f.Close()
 		return nil, classSpace(fmt.Errorf("pager: directory barrier: %w", err))
 	}
-	return &osVFS{f: f}, nil
+	v := &osVFS{f: f}
+	if vfsWindowsEnabled {
+		// The allocation report the window policy keys off; a vfs
+		// that cannot read it reports nothing (the window path then
+		// stands, as it does on every other filesystem).
+		var st syscall.Statfs_t
+		if err := h.fstatfs(int(f.Fd()), &st); err == nil {
+			// The type's low 32 bits: the field is a signed long on
+			// some architectures, and a magic with its high bit set
+			// would sign-extend out of the table.
+			v.cow = cowFilesystem(uint32(st.Type))
+		}
+	}
+	return v, nil
 }
 
 func (v *osVFS) Pwrite(b []byte, off int64) error {

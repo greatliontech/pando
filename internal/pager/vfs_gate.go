@@ -10,7 +10,7 @@ package pager
 // covered by the memVFS sweeps, whose mapping aliases its page-cache
 // layer exactly like the real thing.
 // (The full no-window layering — this const, the windowedVFS
-// capability, the forceSlab override — is documented in window.go;
+// capability, the window policy — is documented in window.go;
 // vfsHintsEnabled below and hintVFS layer identically.)
 const vfsWindowsEnabled = true
 

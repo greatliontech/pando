@@ -27,7 +27,18 @@ import (
 //     run may be live.
 //   - WindowOpen allocates backing storage before returning the buffer
 //     (fallocate), so space exhaustion surfaces as an error at open,
-//     never as SIGBUS at a write fault.
+//     never as SIGBUS at a write fault — where fallocate IS the
+//     allocation. On a filesystem whose allocation is copy-on-write
+//     the write fault or its writeback reserves data space (btrfs
+//     reserves on every first fault to a page, fallocate's extents
+//     notwithstanding; zfs at the page's writeback; bcachefs alike),
+//     so a full disk answers with SIGBUS at the fault or a failed
+//     barrier later, never the slab path's ErrNoSpace. The window
+//     policy refuses windows where the vfs reports such a filesystem
+//     (WindowsAuto), where the caller declares one the engine cannot
+//     see — thin provisioning — (WindowsOff), and takes them where
+//     the caller guarantees the space or accepts the fault
+//     (WindowsOn).
 //   - closeWindows protects everything back to read-only and stamps the
 //     trailing page digests before the barrier that publishes the pages
 //     and before any publication, in-memory or durable: nothing
@@ -56,9 +67,10 @@ import (
 //   - the windowedVFS assertion (AllocWindowFrames): does this VFS
 //     carry the capability? A plain vfs falls back to the slab path
 //     with identical semantics.
-//   - the pager's forceSlab (Options): should this PAGER refuse
-//     windows? A measurement and refusal-path override, set only by
-//     benchmarks and the refusal tests, per pager.
+//   - the pager's forceSlab (Options.Windows, resolved at open):
+//     should this PAGER refuse windows? WindowsOff by the caller, or
+//     WindowsAuto over a vfs reporting copy-on-write allocation — and
+//     the measurement and refusal-path override as well, per pager.
 //
 // The test-side memVFS.noWindows sits one level deeper still: an
 // implementing vfs whose WindowOpen refuses, exercising a

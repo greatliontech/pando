@@ -117,6 +117,21 @@ type TreeConfig struct {
 	NodeSizeExp uint8
 }
 
+// WindowPolicy selects the map-write window path (Options.Windows).
+type WindowPolicy int
+
+const (
+	// WindowsAuto takes the window path except on a filesystem
+	// detected to allocate copy-on-write.
+	WindowsAuto WindowPolicy = iota
+	// WindowsOff takes the slab path throughout.
+	WindowsOff
+	// WindowsOn takes the window path whatever the filesystem's
+	// type, the caller guaranteeing the space or accepting a full
+	// disk's fault.
+	WindowsOn
+)
+
 // DrainPolicy selects how a full message buffer empties.
 type DrainPolicy uint8
 

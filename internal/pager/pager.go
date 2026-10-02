@@ -57,6 +57,30 @@ import (
 
 var le = binary.LittleEndian
 
+// WindowPolicy selects the map-write window path per pager
+// (Options.Windows).
+type WindowPolicy int
+
+const (
+	// WindowsAuto: the window path, except over a filesystem the vfs
+	// reports as allocating copy-on-write.
+	WindowsAuto WindowPolicy = iota
+	// WindowsOff: the slab path throughout.
+	WindowsOff
+	// WindowsOn: the window path whatever the report, the caller
+	// guaranteeing the space (a reserved pool, quota headroom) or
+	// accepting a full disk's fault.
+	WindowsOn
+)
+
+// cowAllocation reports whether v's filesystem allocates copy-on-write
+// — a window's write fault there meets a full disk that no fallback
+// catches — or false for a vfs that cannot say.
+func cowAllocation(v VFS) bool {
+	c, ok := v.(cowVFS)
+	return ok && c.AllocationIsCopyOnWrite()
+}
+
 // Options configures Open.
 type Options struct {
 	// UnitSize is the allocation unit — the denomination of every id,
@@ -87,11 +111,17 @@ type Options struct {
 	// the real filesystem via OpenOSVFS.
 	VFS VFS
 
-	// forceSlab makes this pager refuse every map-write window so the
-	// slab path can be measured against the window path on the same
-	// builder, and its refusal path exercised — a benchmark and test
-	// knob, per pager, never a build or process setting.
-	forceSlab bool
+	// Windows is the map-write window policy. WindowsAuto takes the
+	// slab path where the vfs reports a filesystem whose allocation
+	// is copy-on-write — there the write fault, not fallocate, meets
+	// a full disk, and answers it with SIGBUS — and the window path
+	// elsewhere; WindowsOff refuses every window (a thin-provisioned
+	// device the engine cannot see, a measurement of the slab path
+	// against the window path on one builder, the refusal path's
+	// tests); WindowsOn takes the window path whatever the report,
+	// the caller guaranteeing the space or accepting a full disk's
+	// fault. Per pager, never persisted.
+	Windows WindowPolicy
 	// windowExtentMin overrides the extent size from which AllocExtent
 	// takes the window path (0 keeps the measured default): the
 	// size-sweep benchmark lowers it so every size can take either
@@ -150,8 +180,9 @@ type Pager struct {
 	meta file.Meta // the last durable commit's meta
 
 	checksums bool
-	// forceSlab and windowExtentMin are the window path's per-pager
-	// knobs (Options; window.go).
+	// forceSlab is the window policy resolved for this pager (Options,
+	// the vfs's allocation report; window.go); windowExtentMin the
+	// window path's size knob.
 	forceSlab       bool
 	windowExtentMin uint64
 	poisonRecycled  bool // Options: pool hits filled with 0xAA
@@ -447,7 +478,7 @@ func Open(path string, opt Options) (*Pager, error) {
 		fileSize:        size,
 		checksums:       opt.Checksums,
 		anchored:        opt.Anchored,
-		forceSlab:       opt.forceSlab,
+		forceSlab:       opt.Windows == WindowsOff || (opt.Windows == WindowsAuto && cowAllocation(v)),
 		windowExtentMin: opt.windowExtentMin,
 		poisonRecycled:  opt.poisonRecycled,
 		hints:           opt.Hints,

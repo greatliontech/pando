@@ -355,7 +355,14 @@ public error, never a corruption verdict: the disk's refusal
 (`ErrNoSpace`) surfaces where the filesystem allocates — at the
 batch's commit, every update of the batch failing with it, whether
 the slab write or the data barrier answers (a window whose
-allocation is refused has fallen back to slab buffers); at creation
+allocation is refused has fallen back to slab buffers; on a
+filesystem whose allocation is copy-on-write the write fault or its
+writeback reserves the space and meets the full disk, outside any
+error the slab path returns, so the engine takes the slab path
+where it detects such a filesystem by type and where the consumer
+declares one it cannot see — `Windows` off — and the window path
+only where a consumer guarantees the space or accepts the fault,
+any other policy value refused at open); at creation
 or recovery the open failing with it, a refused creation leaving no
 file a later open judges corrupt — and the mapping bound's
 (`ErrMaxSize`) at the batch's commit likewise, and at an open whose

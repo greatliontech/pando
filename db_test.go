@@ -4226,3 +4226,149 @@ func offlineCopyOpensToTheClosedState(t *testing.T, opt Options) {
 		t.Fatalf("the source after the copy opened to %v, want %v", got, want)
 	}
 }
+
+// windowCountingVFS forwards the OS vfs's map-write window capability
+// and counts the windows opened through it; cow makes it report a
+// copy-on-write allocation. Embedding the VFS interface hides the OS
+// vfs's advisory hint capability, which this test does not need.
+type windowCountingVFS struct {
+	pager.VFS
+	w interface {
+		OSPageSize() int64
+		WindowOpen(m []byte, off, length int64) error
+		WindowClose(m []byte, off, length int64) error
+	}
+	cow   bool
+	opens atomic.Int64
+}
+
+func (v *windowCountingVFS) OSPageSize() int64             { return v.w.OSPageSize() }
+func (v *windowCountingVFS) AllocationIsCopyOnWrite() bool { return v.cow }
+func (v *windowCountingVFS) WindowOpen(m []byte, off, length int64) error {
+	v.opens.Add(1)
+	return v.w.WindowOpen(m, off, length)
+}
+func (v *windowCountingVFS) WindowClose(m []byte, off, length int64) error {
+	return v.w.WindowClose(m, off, length)
+}
+
+// TestWindowPolicySelectsThePath pins Options.Windows
+// (REQ-reclaim-space-edges): a bulk load and a large value, which
+// write through map-write windows where the platform offers them,
+// open windows under WindowsAuto on this filesystem and under
+// WindowsOn over a vfs reporting copy-on-write allocation, and none
+// under WindowsAuto over that vfs or under WindowsOff anywhere; the
+// store reads back identical either way.
+func TestWindowPolicySelectsThePath(t *testing.T) {
+	load := func(t *testing.T, policy WindowPolicy, cow bool) (loadOpens, putOpens int64, got map[string]int) {
+		path := filepath.Join(t.TempDir(), "db.pando")
+		osv, err := pager.OpenOSVFS(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		v := &windowCountingVFS{VFS: osv, cow: cow}
+		v.w = any(osv).(interface {
+			OSPageSize() int64
+			WindowOpen(m []byte, off, length int64) error
+			WindowClose(m []byte, off, length int64) error
+		})
+		db, err := Open(path, Options{vfs: v, Windows: policy})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		if err := db.Update(func(tx *Tx) error {
+			tr, err := tx.CreateTree("bulk", TreeConfig{})
+			if err != nil {
+				return err
+			}
+			i := 0
+			if err := tr.Load(func() ([]byte, []byte, bool, error) {
+				if i == 4000 {
+					return nil, nil, false, nil
+				}
+				i++
+				return []byte(fmt.Sprintf("k%06d", i)), bytes.Repeat([]byte{'v'}, 100), true, nil
+			}); err != nil {
+				return err
+			}
+			loadOpens = v.opens.Load()
+			big, err := tx.CreateTree("big", TreeConfig{})
+			if err != nil {
+				return err
+			}
+			if err := big.Put([]byte("k"), bytes.Repeat([]byte{'b'}, 256<<10)); err != nil {
+				return err
+			}
+			putOpens = v.opens.Load() - loadOpens
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		got = map[string]int{}
+		if err := db.View(func(tx *Tx) error {
+			tr, err := tx.Tree("bulk")
+			if err != nil {
+				return err
+			}
+			c := tr.Cursor()
+			for ok := c.First(); ok; ok = c.Next() {
+				got["bulk"]++
+			}
+			big, err := tx.Tree("big")
+			if err != nil {
+				return err
+			}
+			val, ok, err := big.Get([]byte("k"))
+			if err != nil || !ok {
+				return fmt.Errorf("big: %v %v", ok, err)
+			}
+			got["big"] = len(val)
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return loadOpens, putOpens, got
+	}
+	var want map[string]int
+	for _, arm := range []struct {
+		name     string
+		policy   WindowPolicy
+		cow      bool
+		windowed bool
+	}{
+		{"auto on this filesystem", WindowsAuto, false, true},
+		{"auto over copy-on-write allocation", WindowsAuto, true, false},
+		{"off", WindowsOff, false, false},
+		{"on over copy-on-write allocation", WindowsOn, true, true},
+	} {
+		t.Run(arm.name, func(t *testing.T) {
+			loadOpens, putOpens, got := load(t, arm.policy, arm.cow)
+			if arm.windowed && (loadOpens == 0 || putOpens == 0) {
+				t.Fatalf("the windowed path opened %d windows for the bulk load and %d for the large value, want both above zero", loadOpens, putOpens)
+			}
+			if !arm.windowed && loadOpens+putOpens != 0 {
+				t.Fatalf("the slab path opened %d windows for the bulk load and %d for the large value, want none", loadOpens, putOpens)
+			}
+			if want == nil {
+				want = got
+			} else if !reflect.DeepEqual(got, want) {
+				t.Fatalf("read back %v, the first arm %v", got, want)
+			}
+		})
+	}
+}
+
+// TestOpenRefusesAnUnknownWindowPolicy pins Options.Windows' domain:
+// a value outside the three policies is refused at Open and creates
+// nothing — never defaulted to the window path, the unsafe direction
+// on the filesystems the policy exists to refuse.
+func TestOpenRefusesAnUnknownWindowPolicy(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "db.pando")
+	if _, err := Open(path, Options{Windows: WindowPolicy(3)}); err == nil || !strings.Contains(err.Error(), "unknown window policy 3") {
+		t.Fatalf("Open with an unknown window policy = %v, want a refusal naming it", err)
+	}
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the refused open left %v", err)
+	}
+}

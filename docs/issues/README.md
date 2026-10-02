@@ -62,10 +62,6 @@ of its chunks; the active plan is docs/plans/consumer-asks.md.)
   one such extent cannot be dropped in place; derived: a lenient
   drop that skips what the walk refuses and reports it, arming the
   loop's sweep, an option on Drop. *Lands: 12.*
-- **[window-path-cow-filesystems](window-path-cow-filesystems.md)** —
-  on a copy-on-write filesystem a reused window's write fault, not
-  its fallocate, meets a full disk, and answers with SIGBUS instead
-  of ErrNoSpace. *Lands: 9.*
 - **[linkage-enumeration-home](linkage-enumeration-home.md)** — four
   requirements across two specs each re-enumerate the page-linkage
   kinds the structural walks cover; collapse to one defined term the

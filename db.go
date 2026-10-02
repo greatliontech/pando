@@ -95,6 +95,24 @@ type Options struct {
 	// since the last anchor, never consistency. Default: every commit
 	// syncs.
 	Anchored bool
+	// Windows is the map-write window policy — whether a bulk load or
+	// a large value writes through a window into the mapping or takes
+	// the slab path (copy into buffers, pwrite at commit). A window
+	// reserves its blocks with fallocate before the first write, so a
+	// full disk answers there as ErrNoSpace; on a filesystem whose
+	// allocation is copy-on-write (btrfs, zfs, bcachefs) the write
+	// fault or its writeback reserves data space and a full disk
+	// answers with SIGBUS at the fault, which no process catches, or
+	// a failed barrier later. WindowsAuto (the default) detects those
+	// filesystems by type and takes the slab path there; WindowsOff
+	// takes it everywhere — the declaration for what the engine
+	// cannot see, a thin-provisioned block device; WindowsOn takes
+	// the window path whatever the type, for a caller that guarantees
+	// the space (a reserved pool, quota headroom) or accepts the
+	// fault. Any other value is refused at Open. Per open, never
+	// persisted: a store written either way reads back the same
+	// (REQ-reclaim-space-edges).
+	Windows WindowPolicy
 	// vfs overrides the pager's OS seam (root-tier tests inject
 	// faults); nil selects the real filesystem.
 	vfs pager.VFS
@@ -331,6 +349,20 @@ func Open(path string, opt Options) (*DB, error) {
 		// (REQ-format-units), not deferred.
 		return nil, fmt.Errorf("pando: unit size %d outside the supported units (power of two in [1024, 4096])", opt.UnitSize)
 	}
+	var windows pager.WindowPolicy
+	switch opt.Windows {
+	case WindowsAuto:
+		windows = pager.WindowsAuto
+	case WindowsOff:
+		windows = pager.WindowsOff
+	case WindowsOn:
+		windows = pager.WindowsOn
+	default:
+		// Refused, never defaulted: an unknown value falling to the
+		// window path would be the unsafe direction on a filesystem
+		// the policy exists to refuse.
+		return nil, fmt.Errorf("pando: unknown window policy %d", opt.Windows)
+	}
 	p, err := pager.Open(path, pager.Options{
 		UnitSize:  opt.UnitSize,
 		MaxSize:   opt.MaxSize,
@@ -338,6 +370,7 @@ func Open(path string, opt Options) (*DB, error) {
 		Anchored:  opt.Anchored,
 		Hints:     opt.Hints,
 		VFS:       opt.vfs,
+		Windows:   windows,
 	})
 	if err != nil {
 		return nil, err
