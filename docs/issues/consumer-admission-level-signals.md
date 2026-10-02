@@ -21,25 +21,16 @@ Two asks:
   call. A pressure accessor that returns the two counters alone
   (two atomic loads) keeps the edge read the cheap one.
 
-Lands: user decision — the fork is new public surface against a
-consumer-side derivation, and both are sound. (a) The engine
-exposes the denominators and the accessor: the queue capacity as a
-Stats field, the allocation frontier as one, and a pressure read of
-two atomic loads that never contends with a batch. (b) protodb
-derives the level from contract it already has: the file's size is
-an upper bound on the frontier in bytes that lags a release
-(REQ-maint-release — a commit MAY shrink the file to a lowered
-frontier once a durable slot names it, a checkpoint later in
-anchored sync, deferred under a pin, forfeited when regrowth
-overtakes it; growth is the frontier's), so the space level is a
-conservative stat of the file against MaxSize; the queue
-capacity becomes a documented constant (or an Option the consumer
-sets and therefore knows), so the queue level is WriteBacklog over
-it; and the saturated poll keeps reading Stats at its own cadence,
-whose cost is bounded and the consumer's to pace. The externally
-visible tradeoff: (a) grows the Stats contract and the public
-surface the user audits, with the engine owning both denominators'
-truth; (b) adds no surface and makes the consumer poll the
-filesystem for one denominator — a bound with the release's slack
-in it — and hold a constant for the other, each a contract stated
-here rather than a number served.
+Derived, not a fork: the engine owns the truth of its queue
+capacity and its allocation frontier, and a consumer deriving them
+— the frontier from a file size that lags a release, the capacity
+from a held constant — couples its level to engine internals that
+drift, which the first-principles rule forbids (consumers comply
+with what the engine serves; they never re-derive it). Two Stats
+fields — the queue's slots, stating the bound WriteBacklog obeys
+(queued plus the applying batch, each at most the slots), and the
+frontier in units at the last published state beside the bound in
+units — and a pressure read that takes no mutex and builds no map
+are the cost; the surface is flagged for audit when it lands.
+
+Lands: 13 (docs/plans/consumer-asks.md).

@@ -12,16 +12,19 @@ whole tree, exactly as a node frame rotted after its verification
 refuses them on a checksummed store. What the consumer loses is the
 one operation for discarding a damaged tree in place.
 
-The two defensible answers, and the tradeoff the consumer sees:
+Derived, not a fork: a drop that skips whatever its walk refuses —
+a run the retirement refuses, a node frame the judge rejects — and
+reports it loses nothing the refusal keeps (the fault still
+surfaces, as a report instead of an error), retires nothing the
+walk could not vouch for (everything under a skipped frame and
+every skipped run is left to the sweep, which reclaims by
+complement over the allocated units), and never strands the
+consumer with a tree it cannot discard without a restore; the
+refusal's one merit is that it adds no surface, which is an audit,
+not a tradeoff. The one thing the skip must carry is the sweep's
+arming: the loop sweeps on the quarantine count alone today, so the
+skipped units are a leak signal the tick reads the same way. The
+drop succeeds; the fault reaches a report, not an error; an option
+on Drop, specced as such.
 
-- **Refuse, as now.** Corruption always surfaces as the sentinel; the
-  tree stays until the medium is restored (the consumer contract's
-  restore-or-report decision). A damaged tree cannot be discarded
-  without a restore.
-- **A lenient drop.** On a refused run the drop skips it — not
-  retiring is always safe, the leak sweep reclaims unreferenced
-  units — and reports the skipped run as a scrub-style fault instead
-  of refusing. The drop succeeds; the fault reaches a report, not an
-  error; a new verb or an option on Drop, specced as such.
-
-Lands: user decision.
+Lands: 12 (docs/plans/consumer-asks.md).

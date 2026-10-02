@@ -19,5 +19,5 @@ final run follows the plan's last test and is triaged whole. Every
 chunk until then carries its own targeted gate: ephemeral probes on
 the delta in the review loop and a `--changed` run at close-out.
 
-Lands: 13 (docs/plans/consumer-asks.md — the plan close-out's
+Lands: 15 (docs/plans/consumer-asks.md — the plan close-out's
 campaign; this entry closes with that campaign's triage)

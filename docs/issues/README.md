@@ -20,12 +20,12 @@ of its chunks; the active plan is docs/plans/consumer-asks.md.)
   - **[consumer-admission-level-signals](consumer-admission-level-signals.md)**
     — capacity denominators beside WriteBacklog and MaxSize, and a
     lock-free write-pressure read, so a consumer can derive a
-    pre-saturation level; the fork is engine-owned surface against
-    a consumer-side derivation. *Lands: user decision.*
+    pre-saturation level; derived: engine-served denominators and a
+    lock-free read, new surface flagged for audit. *Lands: 13.*
   - **[witness-pass](witness-pass.md)** — 61 gapped requirements,
     45 with a placeholder reason, unbound or example-grade: bind the
     built suite, settle property-versus-example per requirement,
-    retract the gaps. *Lands: 12.*
+    retract the gaps. *Lands: 14.*
   - **[durable-named-snapshots](durable-named-snapshots.md)** —
     persistent pins inside the store file, the copy-on-write-native
     backup form beyond the clone verb (plan chunk 11); a durable term
@@ -59,9 +59,9 @@ of its chunks; the active plan is docs/plans/consumer-asks.md.)
 - **[lenient-drop-of-a-damaged-tree](lenient-drop-of-a-damaged-tree.md)**
   — a retirement refuses a run past the readable extent, or (without
   checksums) one whose reference and head disagree, so a tree with
-  one such extent cannot be dropped in place; refuse (as now) or a
-  lenient drop that skips the run and reports.
-  *Lands: user decision.*
+  one such extent cannot be dropped in place; derived: a lenient
+  drop that skips what the walk refuses and reports it, arming the
+  loop's sweep, an option on Drop. *Lands: 12.*
 - **[window-path-cow-filesystems](window-path-cow-filesystems.md)** —
   on a copy-on-write filesystem a reused window's write fault, not
   its fallocate, meets a full disk, and answers with SIGBUS instead
@@ -103,5 +103,5 @@ of its chunks; the active plan is docs/plans/consumer-asks.md.)
 - **[deferred-close-out-campaigns](deferred-close-out-campaigns.md)**
   — the full-tree campaign over the pager and root packages, run in
   two triaged increments, the remaining targets measured after the
-  plan's last test lands (with the xxh3 vouch). *Lands: 13 (the plan
+  plan's last test lands (with the xxh3 vouch). *Lands: 15 (the plan
   close-out's campaign).*

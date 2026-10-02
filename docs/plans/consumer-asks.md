@@ -16,8 +16,10 @@ tests rest on; the scrub's registry-leaf defect (7) precedes the
 contract freeze (8) that types every failure mode a consumer sees;
 the simulation contract (9) rests on chunk 2's landed fault axes and
 records its clone clause for 11; the exclusive create verb (10) is
-the fresh-store mechanism clone (11) rests on; the witness pass (12)
-walks the specs once they stop moving; close-out (13) ends the plan.
+the fresh-store mechanism clone (11) rests on; the witness pass (14)
+walks the specs once they stop moving — after the two derived
+consumer chunks (12, 13) that still add clauses; close-out (15) ends
+the plan.
 protodb's hard blocks are 8 and 9; 11 shapes a protodb decision.
 
 - [x] 1. `stipulator check` green: the fleet-sweep reds diagnosed per
@@ -114,7 +116,7 @@ protodb's hard blocks are 8 and 9; 11 shapes a protodb decision.
       consolidation scan, and the close-out mutation campaigns the
       unit re-denomination deferred (docs/issues/deferred-close-out-
       campaigns.md) resumed here in increments, the remainder of the
-      two packages measured at the plan's close-out (13) so the
+      two packages measured at the plan's close-out (15) so the
       consumer-blocking chunks land first.
 - [x] 6. Race-build handle allocation: under the race build tag every reuse site
       allocates fresh — `allocHandle`, `allocTree`, runView's pool
@@ -210,7 +212,38 @@ protodb's hard blocks are 8 and 9; 11 shapes a protodb decision.
       clone cost versus live pages, and source-side space growth
       under the clone's lagging pin; the destination made by chunk
       10's exclusive create. Lands chunk 9's recorded clone clause.
-- [ ] 12. The witness pass (docs/issues/witness-pass.md): every gapped
+- [ ] 12. The lenient drop (docs/issues/lenient-drop-of-a-damaged-tree.md):
+      a Drop option under which whatever the drop walk refuses — a
+      run the retirement refuses (past the readable extent, or
+      without checksums a head disagreeing with its reference) or a
+      node frame the walk's judge rejects — is skipped and reported
+      as a scrub-style fault instead of refusing the tree: the drop
+      succeeds, nothing is retired the walk could not vouch for,
+      everything under a skipped frame and every skipped run is left
+      to the sweep, and the skipped units arm the loop's sweep (a
+      leak signal the tick reads as it reads the quarantine count;
+      today the loop sweeps on quarantine alone, so an unarmed skip
+      would leak until an explicit SweepLeaked). Specced on
+      REQ-reclaim-drop-tree with the report's shape and the sweep's
+      arming; pinned over the real pager on a store with and without
+      checksums, the leak reclaimed by the loop. New public surface,
+      flagged for audit.
+- [ ] 13. Admission-level denominators
+      (docs/issues/consumer-admission-level-signals.md): Stats gains
+      the write queue's slots beside WriteBacklog — stating the bound
+      WriteBacklog obeys, queued plus the applying batch, each at
+      most the slots, so a level is a quotient of engine-served
+      numbers — and the allocation frontier in units at the last
+      published state beside the MaxSize bound in units (MaxSize over
+      the unit size, rounded down), matching REQ-reclaim-backlog's
+      state; and a write-pressure read of WriteBacklog and
+      WriteWaiters that takes no mutex and builds no map, for the
+      saturated poll. Specced beside REQ-batch-write-pressure and
+      REQ-reclaim-backlog; pinned (each denominator against the
+      number it bounds; the read equal to Stats' two counts at every
+      instant a test can compare). New public surface, flagged for
+      audit.
+- [ ] 14. The witness pass (docs/issues/witness-pass.md): every gapped
       requirement walked once — the existing suite bound where it
       witnesses the clause (bodies read), property drivers or analyzer
       proofs landed for property-class kinds where the for-all claim
@@ -218,7 +251,7 @@ protodb's hard blocks are 8 and 9; 11 shapes a protodb decision.
       anchors demonstrably suffice, gaps retracted or re-reasoned
       with a checkable trigger; `stipulator check` green with no
       false gap reason left.
-- [ ] 13. Plan close-out for the plan's own residue: the full
+- [ ] 15. Plan close-out for the plan's own residue: the full
       mutation campaign over the pager and root packages under the
       xxh3 vouch, run after the plan's last test lands and triaged
       whole (docs/issues/deferred-close-out-campaigns.md); the
