@@ -1087,3 +1087,155 @@ func TestRangeDeleteRootCollapseJudgesThePromotedPage(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// TestScrubContinuesPastAMalformedBranch pins the scrub's report over
+// a branch the digest accepts whose structure refuses to parse — its
+// child count rotted past its table (a store without checksums: no
+// digest to fail first): the fault is recorded against that branch
+// and the scrub goes on to the branch's siblings, so a leaf rotted
+// under a later branch is surfaced too (REQ-maint-scrub: every
+// mismatch). The sweep, with no such route, refuses as a whole.
+func TestScrubContinuesPastAMalformedBranch(t *testing.T) {
+	db, path := openTemp(t, Options{NoChecksums: true})
+	defer db.Close()
+	if err := db.Update(func(tx *Tx) error {
+		tr, err := tx.CreateTree("a", TreeConfig{})
+		if err != nil {
+			return err
+		}
+		for i := 0; i < 40000; i++ {
+			if err := tr.Put([]byte(fmt.Sprintf("a-%06d", i)), bytes.Repeat([]byte{'v'}, 100)); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var cfg node.Config
+	if err := db.View(func(tx *Tx) error {
+		raw, _, err := tx.reg.Get([]byte("a"))
+		if err != nil {
+			return err
+		}
+		rec, err := tree.DecodeRegRecord(raw)
+		if err != nil {
+			return err
+		}
+		cfg = db.nodeConfig(rec)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	plain := node.BranchPlain{}
+	root := treeRoot(t, db, "a")
+	// b1 is the root's first child, b2 its second — both branches
+	// (the tree is three levels deep) — and leaf is b2's first child.
+	var b1, b2, leaf node.UnitID
+	if err := db.View(func(tx *Tx) error {
+		page := tx.r.Run(root, 1)
+		if node.TypeOf(page) != plain.Type() || node.Count(page) < 1 {
+			return fmt.Errorf("fixture: the root is not a branch with two children")
+		}
+		var kb []byte
+		s, err := plain.SepAt(&cfg, page, 0, &kb)
+		if err != nil {
+			return err
+		}
+		b1, b2 = plain.Ptr0(&cfg, page), s.Ptr
+		if node.TypeOf(tx.r.Run(b1, 1)) != plain.Type() || node.TypeOf(tx.r.Run(b2, 1)) != plain.Type() {
+			return fmt.Errorf("fixture: the root's children are not branches")
+		}
+		leaf = plain.Ptr0(&cfg, tx.r.Run(b2, 1))
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// b1's child count rotted past its table; the leaf's type byte
+	// rotted to one no layout owns.
+	rotAt(t, path, b1, 2, []byte{0xFF, 0xFF})
+	rotAt(t, path, leaf, 0, []byte{0x7f})
+	rep, err := db.Scrub()
+	if err != nil {
+		t.Fatalf("scrub: %v", err)
+	}
+	var sawB1, sawLeaf bool
+	for _, f := range rep.Faults {
+		switch f.Page {
+		case b1:
+			sawB1 = errors.Is(f.Err, ErrCorrupt) && errors.Is(f.Err, ErrStructure)
+		case leaf:
+			sawLeaf = errors.Is(f.Err, ErrCorrupt)
+		case 0:
+			t.Fatalf("a fault naming no page: %v", f.Err)
+		}
+	}
+	if !sawB1 || !sawLeaf {
+		t.Fatalf("scrub faults %v: want the malformed branch %d (ErrStructure) and the rotted leaf %d under its sibling", rep.Faults, b1, leaf)
+	}
+	if _, err := db.SweepLeaked(); err == nil || !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("a sweep over the malformed branch = %v, want refused as ErrCorrupt", err)
+	}
+}
+
+// TestScrubServesNoRecordOfAMalformedRegistryLeaf pins the scrub's
+// registry walk over a registry leaf below the root the digest
+// accepts whose structure refuses, on a store without checksums:
+// its restart count rotted past the content, so its references
+// refuse; or an entry's length rotted past the content, which the
+// reference scan accepts and the record decode refuses part-way.
+// Either way none of its records is served — a page whose structure
+// refuses anywhere is untrusted whole — one fault against that leaf,
+// the other leaves' trees scrubbed, the pass clean of any other
+// fault.
+func TestScrubServesNoRecordOfAMalformedRegistryLeaf(t *testing.T) {
+	for _, arm := range []struct {
+		name string
+		off  int
+		rot  []byte
+		text string
+	}{
+		{"references", 4, []byte{0xFF, 0xFF}, "none served"},
+		{"decode", 40, []byte{0xFF}, "malformed, its records unverified, none served"},
+	} {
+		t.Run(arm.name, func(t *testing.T) {
+			db, path := openTemp(t, Options{NoChecksums: true})
+			defer db.Close()
+			seedWideRegistry(t, db, 900)
+			leaves := registryLeaves(t, db)
+			if len(leaves) < 3 {
+				t.Fatalf("fixture: the registry spans %d leaves, want at least 3", len(leaves))
+			}
+			// The sound scrub's unit count, and the records on the leaf
+			// about to rot: each names a one-unit tree the rotted scrub
+			// must not serve.
+			clean, err := db.Scrub()
+			if err != nil || len(clean.Faults) != 0 {
+				t.Fatalf("fixture: the sound scrub = %+v %v", clean, err)
+			}
+			var records int
+			if err := db.View(func(tx *Tx) error {
+				regLeaf, _ := tree.RegistryLayouts()
+				cfg := tree.RegistryConfig(db.p.UnitSize(), db.p.Checksums())
+				var kb []byte
+				return regLeaf.DecodeAll(&cfg, tx.r.Run(leaves[1], 1), &kb, func([]byte, []byte, *node.KeyExtentRef, *node.ExtentRef) { records++ })
+			}); err != nil || records == 0 {
+				t.Fatalf("fixture: the leaf's records: %d %v", records, err)
+			}
+			rotAt(t, path, leaves[1], arm.off, arm.rot)
+			rep, err := db.Scrub()
+			if err != nil {
+				t.Fatalf("scrub: %v", err)
+			}
+			if len(rep.Faults) != 1 || rep.Faults[0].Page != leaves[1] || !errors.Is(rep.Faults[0].Err, ErrStructure) || !strings.Contains(rep.Faults[0].Err.Error(), arm.text) {
+				t.Fatalf("scrub faults %v, want one against the registry leaf %d saying %q", rep.Faults, leaves[1], arm.text)
+			}
+			// Every other leaf's trees scrubbed, none of the malformed
+			// leaf's: the leaf's own unit still verified, its trees'
+			// units missing.
+			if want := clean.Units - records; rep.Units != want {
+				t.Fatalf("the scrub verified %d units, want %d: the sound %d less the %d trees the malformed leaf names", rep.Units, want, clean.Units, records)
+			}
+		})
+	}
+}

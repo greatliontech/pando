@@ -60,9 +60,14 @@ func (t *Tree) keyExtRunUnits(ke node.KeyExtentRef) int {
 // walk continues with the next sibling, and the root rejected ends
 // the walk with ErrRootRejected wrapping that error; an accepted
 // leaf's page bytes reach leaf before the leaf's extent runs,
-// borrowed for the call; a non-root page whose read fails is handed
-// to unreadable, which continues the walk past it (true) or fails it
-// (false). Sidecar frames are judged by page as well, before their
+// borrowed for the call; a non-root page whose read fails, or whose
+// own structure refuses to parse after its verdict accepted it (its
+// extent references, its sidecar link or chain, its child table), is
+// handed to unreadable with its id and the error, which continues
+// the walk (true) — past an unreadable page, and on with whatever of
+// a malformed page still parses, a refused child table naming no
+// child — or fails it (false); the root's own refusal always fails
+// the walk. Sidecar frames are judged by page as well, before their
 // link is read: a rejected or unreadable one ends its chain and the
 // walk goes on to the children. The scrub walks every tree this way
 // and the sweep marks this way, so neither parses a frame its

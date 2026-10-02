@@ -49,8 +49,9 @@ type visitFuncs struct {
 	// nothing is reachable. It judges every sidecar page too, before
 	// its link is read: a rejected one ends its chain.
 	verdict func(id node.UnitID, b []byte) error
-	// leafPage receives an accepted leaf's page bytes right after its
-	// verdict, before its extent refs — borrowed for the call.
+	// leafPage receives an accepted leaf's page bytes once its extent
+	// references have parsed — a malformed leaf is reported and hands
+	// out nothing — borrowed for the call.
 	leafPage func(id node.UnitID, b []byte)
 	// unreadable decides a non-root page whose read failed: true skips
 	// the page and whatever it reached and the walk continues with the
@@ -111,12 +112,29 @@ func (t *Tree) visitRec(id node.UnitID, depth int, f *visitFuncs) error {
 			return nil
 		}
 	}
-	if isLeaf {
-		if f.leafPage != nil {
-			f.leafPage(id, b)
+	// malformed is the page's own structure refusing to parse — its
+	// extent references, its sidecar link or chain, its child table —
+	// after its verdict accepted the bytes: at the root the walk fails
+	// with the verdict naming the page; below, a walk with an
+	// unreadable hook is handed the page's id with the verdict and
+	// returns nil, and the walk goes on with whatever of the page
+	// still parses (the scrub surfaces every fault it can reach); a
+	// walk without a hook fails with the verdict (the drop retires
+	// nothing, the sweep marks nothing).
+	malformed := func(err error) error {
+		v := t.verdict(id, err)
+		if depth > 0 && f.unreadable != nil && f.unreadable(id, v) {
+			return nil
 		}
+		return v
+	}
+	if isLeaf {
 		if err := t.leaf.ExtentRefs(&t.cfg, b, f.keyExt, f.valExt); err != nil {
-			return t.verdict(id, err)
+			if err := malformed(err); err != nil {
+				return err
+			}
+		} else if f.leafPage != nil {
+			f.leafPage(id, b)
 		}
 		if f.leave != nil {
 			f.leave(id)
@@ -134,43 +152,54 @@ func (t *Tree) visitRec(id node.UnitID, depth int, f *visitFuncs) error {
 		// accepted branch itself names.
 		sid, has, err := t.bb.Sidecar(&t.cfg, b)
 		if err != nil {
-			return t.verdict(id, err)
+			if err := malformed(err); err != nil {
+				return err
+			}
+			has = false
 		}
-		for walked := 0; has; walked++ {
-			if walked > maxSidecarWalk {
-				return fmt.Errorf("%w: sidecar chain exceeds %d pages", ErrCorrupt, maxSidecarWalk)
+		if has {
+			hooks := chainHooks{
+				judge: f.judge,
+				visit: f.sidecar,
+				page: func(sid node.UnitID, sb []byte) bool {
+					return f.verdict == nil || f.verdict(sid, sb) == nil
+				},
 			}
-			if f.sidecar != nil {
-				f.sidecar(sid)
+			if f.unreadable != nil {
+				hooks.unreadable = func(sid node.UnitID, err error) bool {
+					if sid == 0 {
+						// The flag set and no page named: the BRANCH's
+						// structure is what rotted, and the report names
+						// it — a fault at unit 0 names nothing.
+						return malformed(err) == nil
+					}
+					return f.unreadable(sid, err)
+				}
 			}
-			var sb []byte
-			var err error
-			if f.judge {
-				sb, err = t.judgedSidecar(sid)
-			} else {
-				sb, err = t.sidecarPage(sid)
-			}
-			if err != nil {
-				if f.unreadable != nil && f.unreadable(sid, err) {
-					break
+			if err := t.walkChain(sid, hooks); err != nil {
+				if sid == 0 {
+					// The hook, if any, already declined: the verdict
+					// names the branch.
+					return t.verdict(id, err)
 				}
 				return err
 			}
-			if f.verdict != nil && f.verdict(sid, sb) != nil {
-				break
-			}
-			sid = node.SidecarNext(sb)
-			has = sid != 0
 		}
 	}
 	if err := t.branch.SepExtentRefs(&t.cfg, b, f.keyExt); err != nil {
-		return t.verdict(id, err)
+		if err := malformed(err); err != nil {
+			return err
+		}
 	}
 	var kids []node.UnitID
 	if err := t.branch.Children(&t.cfg, b, func(kid node.UnitID) {
 		kids = append(kids, kid)
 	}); err != nil {
-		return t.verdict(id, err)
+		if err := malformed(err); err != nil {
+			return err
+		}
+		// A child table that refuses names no child trustworthy.
+		kids = nil
 	}
 	for _, kid := range kids {
 		if err := t.visitRec(kid, depth+1, f); err != nil {

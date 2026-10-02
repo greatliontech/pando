@@ -540,3 +540,13 @@ bindings {
   role: BINDING_ROLE_TESTS
   shape_hash: "668114a2e5f5dfa15014bd7f3e0c43fe58578e38b4f2952d1b8b22da258a824b"
 }
+
+bindings {
+  requirement_id: "REQ-reclaim-drop-tree"
+  content_hash: "e0fc22f27b72279a35a491501abfa8b14206b1c555ff3208516d272dedd767c3"
+  source_hash: "7aed708043848dcf09cca90fb6e47f5881a29f095fcfe03f735959cba39f4ba6"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/tree.TestAChainLinkedAtUnitZeroIsRefused"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "fa23cf00ba0d952126a2449aecf1c6b2015565b7ebbd6b96c42a50c0f19b964b"
+}

@@ -261,9 +261,14 @@ func (db *DB) nodeConfig(rec tree.RegRecord) node.Config {
 	}
 }
 
-// ScrubFault is one digest mismatch a scrub surfaced.
+// ScrubFault is one fault a scrub surfaced: a digest mismatch
+// (ErrDigest) or a structure the digest accepted that refuses to
+// parse (ErrStructure), each against the page or the run's head that
+// holds it — a tree whose walk failed as a whole against its root;
+// Page is zero when no page is named (a registry record that cannot
+// be served).
 type ScrubFault struct {
-	Page node.UnitID // page id, or the run's head
+	Page node.UnitID // page id, or the run's head; 0 = no page named
 	Err  error
 }
 
@@ -328,8 +333,10 @@ func (db *DB) Scrub() (ScrubReport, error) {
 			err := t.ReachRecords(verify, verifyRun, nil, unreadable)
 			if err != nil && !errors.Is(err, tree.ErrRootRejected) {
 				// A root the verdict rejected is already the recorded
-				// fault; any other walk failure is one fault of its own.
-				rep.Faults = append(rep.Faults, ScrubFault{Err: err})
+				// fault; any other walk failure — the root's own
+				// structure refusing, a walk past its depth bound — is
+				// one fault of its own, against the tree's root.
+				rep.Faults = append(rep.Faults, ScrubFault{Page: t.Root(), Err: err})
 			}
 		}
 		// The registry is walked once, structurally: a leaf's records
@@ -355,26 +362,47 @@ func (db *DB) Scrub() (ScrubReport, error) {
 			},
 			verifyRun,
 			func(id node.UnitID, b []byte) {
-				regLeaf.DecodeAll(&regCfg, b, &kb, func(k, v []byte, ke *node.KeyExtentRef, ve *node.ExtentRef) {
+				// The leaf's records are served only once the whole leaf
+				// has decoded: a decode that refuses part-way makes the
+				// page untrusted, its earlier records included — one
+				// rule with the leaf whose references refuse, which
+				// hands out nothing.
+				type record struct {
+					name string
+					v    []byte
+					ext  bool
+				}
+				var records []record
+				err := regLeaf.DecodeAll(&regCfg, b, &kb, func(k, v []byte, ke *node.KeyExtentRef, ve *node.ExtentRef) {
 					// A name past the inline bound shows its resident
-					// prefix; a record value is never an extent.
-					name := string(k)
-					if ve != nil {
-						rep.Faults = append(rep.Faults, ScrubFault{Err: fmt.Errorf("tree %q: %w: registry record carried as an extent", name, tree.ErrCorrupt)})
-						return
+					// prefix; a record value is never an extent. Both
+					// copied: the decoder's views last only until its
+					// next sink call.
+					records = append(records, record{name: string(k), v: append([]byte(nil), v...), ext: ve != nil})
+				})
+				if err != nil {
+					rep.Faults = append(rep.Faults, ScrubFault{Page: id, Err: fmt.Errorf("registry page %d malformed, its records unverified, none served: %w", id, err)})
+					return
+				}
+				for _, r := range records {
+					if r.ext {
+						rep.Faults = append(rep.Faults, ScrubFault{Err: fmt.Errorf("tree %q: %w: registry record carried as an extent", r.name, tree.ErrCorrupt)})
+						continue
 					}
-					ent, rec, err := db.serveRecord(v)
+					ent, rec, err := db.serveRecord(r.v)
 					if err != nil {
-						rep.Faults = append(rep.Faults, ScrubFault{Err: fmt.Errorf("tree %q: %w", name, err)})
-						return
+						rep.Faults = append(rep.Faults, ScrubFault{Err: fmt.Errorf("tree %q: %w", r.name, err)})
+						continue
 					}
 					var t tree.Tree
 					ent.reader(&t, rec.Root, tx.r)
 					scrubTree(&t)
-				})
+				}
 			},
 			func(id node.UnitID, err error) bool {
-				rep.Faults = append(rep.Faults, ScrubFault{Page: id, Err: fmt.Errorf("registry page %d unreadable, its records unverified, none served: %w", id, err)})
+				// A page whose read failed, or whose structure refused
+				// before any record was served.
+				rep.Faults = append(rep.Faults, ScrubFault{Page: id, Err: fmt.Errorf("registry page %d unreadable or malformed, its records unverified, none served: %w", id, err)})
 				return true
 			},
 		)

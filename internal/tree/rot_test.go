@@ -2,6 +2,7 @@ package tree
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"math/rand/v2"
@@ -309,6 +310,210 @@ func TestSidecarShadowRefusesAForeignType(t *testing.T) {
 	}
 }
 
+// TestAChainLinkedAtUnitZeroIsRefused pins the one chain walk's
+// answer to a branch whose sidecar flag is set with no page behind
+// it — the head id field zero: a malformed BRANCH, named as such. A
+// walk that retires by the chain (the drop) is refused with the
+// structure's verdict naming the branch and the link; a walk with an
+// unreadable hook (the scrub) is handed the branch's id with that
+// verdict — never unit 0, which names nothing — and continues past
+// the branch, except at the root, whose own structure refusing fails
+// the walk with the verdict (nothing under it is reached); and a
+// walk's visit hook sees a chain page's id before its read, the
+// read's outcome notwithstanding.
+func TestAChainLinkedAtUnitZeroIsRefused(t *testing.T) {
+	cfg := node.Config{PageSize: 4096, GroupTarget: 16, SpillDepth: 2}
+	build := func(t *testing.T) (*memPager, *Tree, int) {
+		mb := newMemPager(cfg.PageSize)
+		tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, 0, mb, nil)
+		for i := 0; i < 4000; i++ {
+			if err := tr.Put([]byte(fmt.Sprintf("k%06d", i)), []byte("v")); err != nil {
+				t.Fatal(err)
+			}
+		}
+		rootBuf := mb.arenaAt(tr.root)
+		bb := node.BranchBuffered{}
+		resetBuffer(bb, &tr.cfg, rootBuf)
+		sid, sideBuf := mb.AllocRun(1)
+		clear(sideBuf)
+		node.InitSidecar(&tr.cfg, sideBuf)
+		if !setSidecar(bb, &tr.cfg, rootBuf, sideBuf, sid) {
+			t.Fatal("harness: SetSidecar refused")
+		}
+		mb.commitAll()
+		// The head id field zeroed: the flag stands, the chain names
+		// no page.
+		var want [8]byte
+		binary.LittleEndian.PutUint64(want[:], uint64(sid))
+		at := bytes.Index(rootBuf, want[:])
+		if at < 0 {
+			t.Fatal("harness: the sidecar id field was not found")
+		}
+		clear(rootBuf[at : at+8])
+		tr.gen++
+		return mb, tr, at
+	}
+	t.Run("drop", func(t *testing.T) {
+		_, tr, _ := build(t)
+		err := tr.Drop()
+		if !errors.Is(err, ErrCorrupt) || !strings.Contains(err.Error(), "linked at unit 0") || !strings.Contains(err.Error(), fmt.Sprintf("page %d:", tr.root)) {
+			t.Fatalf("a drop over a chain linked at unit 0 = %v, want ErrCorrupt naming the branch %d and the link", err, tr.root)
+		}
+	})
+	t.Run("reach-below-root", func(t *testing.T) {
+		// A three-level tree, the zero head on the root's first child:
+		// the walk hands the hook that child's id with the verdict
+		// naming it and the link, once, and goes on — the child's own
+		// children and the root's other children are reached.
+		mb := newMemPager(cfg.PageSize)
+		tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, 0, mb, nil)
+		for i := 0; i < 60000; i++ {
+			if err := tr.Put([]byte(fmt.Sprintf("k%06d", i)), bytes.Repeat([]byte{'v'}, 100)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		bb := node.BranchBuffered{}
+		rootBuf := mb.arenaAt(tr.root)
+		child := bb.Ptr0(&tr.cfg, rootBuf)
+		childBuf := mb.arenaAt(child)
+		if node.TypeOf(childBuf) != bb.Type() {
+			t.Fatal("harness: the root's first child is not a branch; the tree is two levels deep")
+		}
+		resetBuffer(bb, &tr.cfg, childBuf)
+		sid, sideBuf := mb.AllocRun(1)
+		clear(sideBuf)
+		node.InitSidecar(&tr.cfg, sideBuf)
+		if !setSidecar(bb, &tr.cfg, childBuf, sideBuf, sid) {
+			t.Fatal("harness: SetSidecar refused")
+		}
+		mb.commitAll()
+		// The sound tree's frame count: every node frame and the one
+		// sidecar frame.
+		var sound int
+		if err := tr.ReachRecords(
+			func(node.UnitID, int) error { sound++; return nil },
+			func(node.UnitID, int) {}, func(node.UnitID, []byte) {}, nil); err != nil {
+			t.Fatal(err)
+		}
+		var want [8]byte
+		binary.LittleEndian.PutUint64(want[:], uint64(sid))
+		at := bytes.Index(childBuf, want[:])
+		if at < 0 {
+			t.Fatal("harness: the sidecar id field was not found")
+		}
+		clear(childBuf[at : at+8])
+		tr.gen++
+		var handed []node.UnitID
+		var frames int
+		err := tr.ReachRecords(
+			func(node.UnitID, int) error { frames++; return nil },
+			func(node.UnitID, int) {},
+			func(node.UnitID, []byte) {},
+			func(id node.UnitID, err error) bool {
+				if !errors.Is(err, ErrCorrupt) || !strings.Contains(err.Error(), "linked at unit 0") || !strings.Contains(err.Error(), fmt.Sprintf("page %d:", child)) {
+					t.Fatalf("the unreadable hook was handed %v, want ErrCorrupt naming the branch %d and the link", err, child)
+				}
+				handed = append(handed, id)
+				return true
+			})
+		if err != nil {
+			t.Fatalf("a reach over a child branch whose chain is linked at unit 0 = %v, want nil", err)
+		}
+		if len(handed) != 1 || handed[0] != child {
+			t.Fatalf("the hook was handed %v, want the branch %d once", handed, child)
+		}
+		// Every frame but the unreachable sidecar's is still verified:
+		// the walk went on with what parsed.
+		if frames != sound-1 {
+			t.Fatalf("the walk verified %d frames, want %d: every frame of the sound tree but the sidecar the zero head no longer names", frames, sound-1)
+		}
+	})
+	t.Run("cycle", func(t *testing.T) {
+		// The root's sidecar linked to itself: the walk bound trips, the
+		// page it trips at is handed to the hook, the walk goes on.
+		mb, tr, at := build(t)
+		rootBuf := mb.arenaAt(tr.root)
+		bb := node.BranchBuffered{}
+		if sid, has, err := bb.Sidecar(&tr.cfg, rootBuf); err != nil || !has || sid != 0 {
+			t.Fatalf("harness: the zeroed head reads %d %v %v, want flagged at 0", sid, has, err)
+		}
+		// The head re-linked to a fresh sidecar whose next is itself.
+		sid, sideBuf := mb.AllocRun(1)
+		clear(sideBuf)
+		node.InitSidecar(&tr.cfg, sideBuf)
+		if !node.SetSidecarNext(sideBuf, sid) {
+			t.Fatal("harness: the link refused")
+		}
+		binary.LittleEndian.PutUint64(rootBuf[at:], uint64(sid))
+		mb.commitAll()
+		var handed []node.UnitID
+		err := tr.ReachRecords(
+			func(node.UnitID, int) error { return nil },
+			func(node.UnitID, int) {},
+			func(node.UnitID, []byte) {},
+			func(id node.UnitID, err error) bool {
+				if !errors.Is(err, ErrCorrupt) || !strings.Contains(err.Error(), "exceeds") {
+					t.Fatalf("the unreadable hook was handed %v, want the bound's verdict", err)
+				}
+				handed = append(handed, id)
+				return true
+			})
+		if err != nil {
+			t.Fatalf("a reach over a sidecar cycle with a continuing hook = %v, want nil", err)
+		}
+		if len(handed) != 1 || handed[0] != sid {
+			t.Fatalf("the hook was handed %v, want the cycle's page %d once", handed, sid)
+		}
+	})
+	t.Run("reach-at-root", func(t *testing.T) {
+		// The malformed branch is the ROOT here: the walk fails with
+		// the verdict naming it, the hook — a non-root page's — never
+		// handed anything.
+		_, tr, _ := build(t)
+		var handed []node.UnitID
+		err := tr.ReachRecords(
+			func(node.UnitID, int) error { return nil },
+			func(node.UnitID, int) {},
+			func(node.UnitID, []byte) {},
+			func(id node.UnitID, err error) bool {
+				handed = append(handed, id)
+				return true
+			})
+		if !errors.Is(err, ErrCorrupt) || !strings.Contains(err.Error(), "linked at unit 0") || !strings.Contains(err.Error(), fmt.Sprintf("page %d:", tr.root)) {
+			t.Fatalf("a reach over a root whose chain is linked at unit 0 = %v, want ErrCorrupt naming the root %d and the link", err, tr.root)
+		}
+		if len(handed) != 0 {
+			t.Fatalf("the hook was handed %v, want nothing: the root's structure fails the walk", handed)
+		}
+	})
+	t.Run("visit-before-read", func(t *testing.T) {
+		// A chain whose second page cannot be read: the visit hook
+		// sees its id before the read fails, the unreadable hook ends
+		// the chain, the walk returns nil.
+		mb, tr, _ := build(t)
+		sid, sideBuf := mb.AllocRun(1)
+		clear(sideBuf)
+		node.InitSidecar(&tr.cfg, sideBuf)
+		const beyond = node.UnitID(1 << 40)
+		if !node.SetSidecarNext(sideBuf, beyond) {
+			t.Fatal("harness: the link refused")
+		}
+		mb.commitAll()
+		var visited []node.UnitID
+		err := tr.walkChain(sid, chainHooks{
+			visit:      func(id node.UnitID) { visited = append(visited, id) },
+			page:       func(node.UnitID, []byte) bool { return true },
+			unreadable: func(id node.UnitID, err error) bool { return id == beyond && errors.Is(err, ErrCorrupt) },
+		})
+		if err != nil {
+			t.Fatalf("a chain ending at an unreadable page with a continuing hook = %v, want nil", err)
+		}
+		if len(visited) != 2 || visited[0] != sid || visited[1] != beyond {
+			t.Fatalf("visited %v, want the head and then the unreadable page, each before its read", visited)
+		}
+	})
+}
+
 // TestKeyExtentRunUnitsClampsBelowTheThreshold pins the reach walks'
 // unit count for a key reference whose length rotted to or below
 // the inline threshold: the head alone. The wrapped subtraction
@@ -443,4 +648,55 @@ func TestRetirementRefusesARottedExtentLength(t *testing.T) {
 			t.Fatalf("a delete over a key extent below the threshold = %v, want ErrCorrupt carrying ErrStructure", err)
 		}
 	})
+}
+
+// TestAMalformedLeafHandsOutNoPage pins the reach walk's order over a
+// leaf the verdict accepted whose extent references refuse — its
+// restart count rotted past the content: the leaf is reported to the
+// unreadable hook with its id and never handed to the leaf hook, and
+// the walk goes on to its siblings.
+func TestAMalformedLeafHandsOutNoPage(t *testing.T) {
+	cfg := node.Config{PageSize: 4096, GroupTarget: 16}
+	mb := newMemPager(cfg.PageSize)
+	tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchPlain{}, 0, mb, nil)
+	for i := 0; i < 2000; i++ {
+		if err := tr.Put([]byte(fmt.Sprintf("k%06d", i)), bytes.Repeat([]byte{'v'}, 100)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mb.commitAll()
+	rootBuf := mb.arenaAt(tr.root)
+	if node.TypeOf(rootBuf) != (node.BranchPlain{}).Type() {
+		t.Fatal("harness: the root is a leaf")
+	}
+	leaf := node.BranchPlain{}.Ptr0(&tr.cfg, rootBuf)
+	leafBuf := mb.arenaAt(leaf)
+	leafBuf[4], leafBuf[5] = 0xFF, 0xFF // the restart count, past the content
+	tr.gen++
+	var served, handed []node.UnitID
+	err := tr.ReachRecords(
+		func(node.UnitID, int) error { return nil },
+		func(node.UnitID, int) {},
+		func(id node.UnitID, _ []byte) { served = append(served, id) },
+		func(id node.UnitID, err error) bool {
+			if !errors.Is(err, ErrCorrupt) || !strings.Contains(err.Error(), fmt.Sprintf("page %d:", leaf)) {
+				t.Fatalf("the unreadable hook was handed %v, want ErrCorrupt naming the leaf %d", err, leaf)
+			}
+			handed = append(handed, id)
+			return true
+		})
+	if err != nil {
+		t.Fatalf("a reach over a malformed leaf with a continuing hook = %v, want nil", err)
+	}
+	if len(handed) != 1 || handed[0] != leaf {
+		t.Fatalf("the hook was handed %v, want the leaf %d once", handed, leaf)
+	}
+	if len(served) < 2 {
+		t.Fatalf("the leaf hook saw %d leaves, want the malformed leaf's siblings", len(served))
+	}
+	for _, id := range served {
+		if id == leaf {
+			t.Fatalf("the malformed leaf %d was handed to the leaf hook", leaf)
+		}
+	}
 }

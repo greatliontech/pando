@@ -520,3 +520,13 @@ bindings {
   role: BINDING_ROLE_TESTS
   shape_hash: "b9933c2ad75485fb5d386838555b96921a3400a508735a91709a8a757dff53b3"
 }
+
+bindings {
+  requirement_id: "REQ-format-buffer-sidecar"
+  content_hash: "53eb38b05ca6c50481a3b270fec9bc88c09adfb73377829f7deb0142e50d459d"
+  source_hash: "ffb902204ddfe1c764b232667c55f128b1c2ed4299baee5ef0baf9d13780fda4"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/tree.TestAChainLinkedAtUnitZeroIsRefused"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "fa23cf00ba0d952126a2449aecf1c6b2015565b7ebbd6b96c42a50c0f19b964b"
+}

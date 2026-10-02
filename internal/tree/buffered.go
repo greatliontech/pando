@@ -461,50 +461,91 @@ const maxSidecarWalk = node.MaxSpillDepth + 1
 // each page borrowed from the mapping — a reader's chain.
 func (t *Tree) chain(head node.UnitID) ([]node.ChainPage, error) {
 	var out []node.ChainPage
-	err := t.walkChain(head, false, func(sid node.UnitID, sb []byte) {
+	err := t.walkChain(head, chainHooks{page: func(sid node.UnitID, sb []byte) bool {
 		out = append(out, node.ChainPage{ID: sid, Buf: sb})
-	})
+		return true
+	}})
 	return out, err
 }
 
 // judgedChain is chain for a walk whose outcome retires by the chain's
-// page names — the drain's disposal, the relocation: every frame is
-// copied and judged (judgedSidecar) before its link is read, so a link
-// rotted after its frame's verification names no page to a
+// page names — the drain's disposal, the range delete's: every frame
+// is copied and judged (judgedSidecar) before its link is read, so a
+// link rotted after its frame's verification names no page to a
 // retirement. Only the ids come back; one scratch serves every frame.
 func (t *Tree) judgedChain(head node.UnitID) ([]node.UnitID, error) {
 	var out []node.UnitID
-	err := t.walkChain(head, true, func(sid node.UnitID, _ []byte) {
+	err := t.walkChain(head, chainHooks{judge: true, page: func(sid node.UnitID, _ []byte) bool {
 		out = append(out, sid)
-	})
+		return true
+	}})
 	return out, err
 }
 
-// walkChain follows the chain from head, newest-first, handing each
-// page to f; judge copies and judges each frame before its link is
-// read, and f then sees the copy.
-func (t *Tree) walkChain(head node.UnitID, judge bool, f func(node.UnitID, []byte)) error {
+// chainHooks shapes one walk of a sidecar chain (walkChain): the
+// reader's, the retiring walk's and the structural visit's are the
+// one walk with different hooks.
+type chainHooks struct {
+	// judge copies and judges each frame before its link is read;
+	// page then sees the copy (judgedSidecar's scratch, valid until
+	// the next page).
+	judge bool
+	// visit sees each page id before its page is read, the read's
+	// outcome notwithstanding. Nil: no hook.
+	visit func(sid node.UnitID)
+	// page sees each page read; false ends the chain there, nothing
+	// past it reached.
+	page func(sid node.UnitID, sb []byte) bool
+	// unreadable decides a page whose read failed — the head named at
+	// unit 0 and the page the walk bound trips at included: true ends
+	// the chain there and the walk returns nil; false, or a nil hook,
+	// returns the error.
+	unreadable func(sid node.UnitID, err error) bool
+}
+
+// walkChain follows the chain from head, newest-first, bounded by
+// maxSidecarWalk (a longer chain is a corrupt cycle, never a legal
+// chain), through the hooks.
+func (t *Tree) walkChain(head node.UnitID, h chainHooks) error {
 	if head == 0 {
 		// A linked chain always has a head: the sidecar flag with no
 		// page behind it is a malformed branch, refused like any other
 		// corrupt chain — never read as an empty chain.
-		return fmt.Errorf("%w: sidecar chain linked at unit 0", ErrCorrupt)
+		err := fmt.Errorf("%w: sidecar chain linked at unit 0", ErrCorrupt)
+		if h.unreadable != nil && h.unreadable(head, err) {
+			return nil
+		}
+		return err
 	}
 	for sid, walked := head, 0; sid != 0; walked++ {
 		if walked > maxSidecarWalk {
-			return fmt.Errorf("%w: sidecar chain exceeds %d pages", ErrCorrupt, maxSidecarWalk)
+			// A corrupt cycle, never a legal chain: the page the bound
+			// tripped at is one of the cycle's, named to the hook.
+			err := fmt.Errorf("%w: sidecar chain exceeds %d pages", ErrCorrupt, maxSidecarWalk)
+			if h.unreadable != nil && h.unreadable(sid, err) {
+				return nil
+			}
+			return err
+		}
+		if h.visit != nil {
+			h.visit(sid)
 		}
 		var sb []byte
 		var err error
-		if judge {
+		if h.judge {
 			sb, err = t.judgedSidecar(sid)
 		} else {
 			sb, err = t.sidecarPage(sid)
 		}
 		if err != nil {
+			if h.unreadable != nil && h.unreadable(sid, err) {
+				return nil
+			}
 			return err
 		}
-		f(sid, sb)
+		if !h.page(sid, sb) {
+			return nil
+		}
 		sid = node.SidecarNext(sb)
 	}
 	return nil
