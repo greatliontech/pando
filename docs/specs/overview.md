@@ -116,6 +116,60 @@ consistent state — or, when the configuration cannot serve that state
 (for instance, a mapping bound below the recovered allocation
 frontier), fail with an error: never open partially or fault later.
 
+**REQ-core-simulation-seam** (behavior): A consumer's deterministic
+simulation MUST be able to drive the engine, unmodified, through the
+host's machinery alone — a simulated filesystem's crash and fault
+axes, process death, the clock — the engine exposing no crashpoint,
+injection or scheduling surface of its own; what such a simulation
+may assume is this contract and nothing finer: after a host crash,
+the state REQ-core-recovery and REQ-format-crash-model name — in
+every-commit sync every Update that returned nil, in anchored sync
+at the least the state of the last Checkpoint or Close that returned
+nil, never an inconsistent state, and more only as subset
+persistence moves recovery forward; an Update, Checkpoint or Close
+that returned the fault latch's error is in doubt — absent, or
+adopted by the next reopen (REQ-format-adopted-meta), never past its
+own commit and the commits that returned before it — and any other
+Update that returned
+an error, its closure's own or the engine's refusal, published
+nothing of its closure (REQ-batch-failure-isolation,
+REQ-batch-publication-failure); under an injected fault, the answers
+REQ-format-failed-barrier, REQ-reclaim-space-edges,
+REQ-batch-publication-failure and REQ-core-corruption-verdict name —
+an Update refused whole, the store latched until reopened, an Open
+refused with the edge's error, every verdict of untrusted bytes as
+`ErrCorrupt`, never a partial publication; and across a process's
+death, the store lock's release (REQ-core-single-open).
+
+> The host-level simulation IS the seam: a crash the consumer
+> schedules between its closure's return and its Update's return
+> lands inside the commit's own I/O, which a simulated disk's
+> latency makes a positive span of virtual time wherever the commit
+> does disk I/O (every-commit sync's barriers, either mode's page
+> writes), deterministic per seed; every point a consumer's recovery
+> pin depends on reaching is a position in that span or a crash
+> between two Updates — a point inside the consumer's own code
+> before or after an Update is the consumer's to park at, and needs
+> nothing of the engine — so no hook the engine would have to keep.
+> The engine's own simulation tier runs this way (the `dst` build
+> tag under the godst toolchain; README: Simulating the engine), and
+> is the witness of what the clause states.
+
+**REQ-core-offline-copy** (behavior): A byte-for-byte copy of a store
+file taken while no engine holds it open — after a Close that
+returned nil, before its next Open — MUST open to the state its
+source was closed at: the file is the whole store, with no sidecar
+file and no lock residue the copy carries (the lock is advisory and
+released at close). A copy of a file an engine holds open is not a
+store the engine vouches for — copy-on-write reuse overwrites units
+in place while the meta slots advance — and a consistent copy of a
+live store is producible only by the engine, through its clone verb.
+
+> Spec-tier invariant, recorded and not yet enforced: a consistent
+> copy of a live store is the engine's to produce, never a
+> filesystem copy's. Lands: with the clone verb's requirement, whose
+> pins enforce it.
+
 **REQ-core-corruption-verdict** (behavior): Every verdict that the
 store cannot be trusted — a read that trips a stored digest or a
 structural check, an open that refuses a rotten or malformed file,

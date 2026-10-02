@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"sort"
 	"strings"
@@ -4133,5 +4134,95 @@ func TestPublicationFailureFailsEveryClosureOfTheBatch(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// TestOfflineCopyOpensToTheClosedState pins REQ-core-offline-copy in
+// both sync modes: a byte-for-byte copy of a closed store file opens
+// to the state the source was closed at — the file is the whole
+// store, the lock leaves nothing in it, Close's checkpoint carries
+// the un-checkpointed commits — and the source opens unchanged
+// beside it.
+func TestOfflineCopyOpensToTheClosedState(t *testing.T) {
+	for _, mode := range []struct {
+		name string
+		opt  Options
+	}{{"every-commit", Options{}}, {"anchored", Options{Anchored: true}}} {
+		t.Run(mode.name, func(t *testing.T) { offlineCopyOpensToTheClosedState(t, mode.opt) })
+	}
+}
+
+// offlineCopyOpensToTheClosedState is the pin's body: under anchored
+// sync the last commits are never checkpointed before Close, so
+// Close's own checkpoint is what the copy must carry.
+func offlineCopyOpensToTheClosedState(t *testing.T, opt Options) {
+	db, path := openTemp(t, opt)
+	for i := 0; i < 3; i++ {
+		if err := db.Update(func(tx *Tx) error {
+			tr, err := tx.CreateTree(fmt.Sprintf("t%d", i), TreeConfig{})
+			if err != nil {
+				return err
+			}
+			for k := 0; k < 200; k++ {
+				if err := tr.Put([]byte(fmt.Sprintf("k%04d", k)), bytes.Repeat([]byte{byte('a' + i)}, 50)); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.Update(func(tx *Tx) error {
+		tr, err := tx.Tree("t1")
+		if err != nil {
+			return err
+		}
+		return tr.DeleteRange([]byte("k0050"), []byte("k0150"))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	src, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	copyPath := filepath.Join(t.TempDir(), "copy.pando")
+	if err := os.WriteFile(copyPath, src, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	read := func(t *testing.T, p string) map[string]int {
+		db, err := Open(p, Options{})
+		if err != nil {
+			t.Fatalf("open %s: %v", p, err)
+		}
+		defer db.Close()
+		out := map[string]int{}
+		if err := db.View(func(tx *Tx) error {
+			for i := 0; i < 3; i++ {
+				name := fmt.Sprintf("t%d", i)
+				tr, err := tx.Tree(name)
+				if err != nil {
+					return err
+				}
+				c := tr.Cursor()
+				for ok := c.First(); ok; ok = c.Next() {
+					out[name]++
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	want := map[string]int{"t0": 200, "t1": 100, "t2": 200}
+	if got := read(t, copyPath); !reflect.DeepEqual(got, want) {
+		t.Fatalf("the copy opened to %v, want the closed state %v", got, want)
+	}
+	if got := read(t, path); !reflect.DeepEqual(got, want) {
+		t.Fatalf("the source after the copy opened to %v, want %v", got, want)
 	}
 }

@@ -490,3 +490,13 @@ bindings {
   role: BINDING_ROLE_TESTS
   shape_hash: "2d76de2814786db02963881143196f8a307e5377fa7b84c697b0e13cc09e98c9"
 }
+
+bindings {
+  requirement_id: "REQ-core-offline-copy"
+  content_hash: "318e5ed71bb1da49cce5e07c83b876fe5438bb62b962b03bd117be58fa24e0ae"
+  source_hash: "e6777511049ad9174acedfa8c75877a2406247e419d3ae9874f4ebc2e9d0f615"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestOfflineCopyOpensToTheClosedState"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "b67277485ebcf944159ae440ff4e77ec300e39f31d00b742c8d3521449777efc"
+}
