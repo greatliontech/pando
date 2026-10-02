@@ -18,7 +18,7 @@ func benchDB(b *testing.B) *DB {
 		b.Fatal(err)
 	}
 	b.Cleanup(func() { os.RemoveAll(dir) })
-	db, err := Open(dir+"/db.pando", Options{})
+	db, err := openOrCreate(dir+"/db.pando", Options{})
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -131,7 +131,7 @@ func BenchmarkBulkLoad(b *testing.B) {
 		for i := 0; i < b.N; i++ {
 			b.StopTimer()
 			path := b.TempDir() + "/bl.pando"
-			db, err := Open(path, Options{})
+			db, err := openOrCreate(path, Options{})
 			if err != nil {
 				b.Fatal(err)
 			}
@@ -174,7 +174,7 @@ func BenchmarkScopedParallelApply(b *testing.B) {
 	run := func(b *testing.B, scoped bool) {
 		const trees, updates, puts = 6, 24, 200
 		path := b.TempDir() + "/sp.pando"
-		db, err := Open(path, Options{})
+		db, err := openOrCreate(path, Options{})
 		if err != nil {
 			b.Fatal(err)
 		}
@@ -237,7 +237,7 @@ func BenchmarkScopedParallelApply(b *testing.B) {
 func BenchmarkMaintenance(b *testing.B) {
 	seed := func(b *testing.B) *DB {
 		b.Helper()
-		db, err := Open(b.TempDir()+"/maint.pando", Options{})
+		db, err := openOrCreate(b.TempDir()+"/maint.pando", Options{})
 		if err != nil {
 			b.Fatal(err)
 		}

@@ -2,6 +2,8 @@ package pager
 
 import (
 	"bytes"
+	"errors"
+	"io/fs"
 	"path/filepath"
 	"testing"
 
@@ -15,7 +17,7 @@ func openMem(t *testing.T, opt Options) (*Pager, *memVFS) {
 	if opt.MaxSize == 0 {
 		opt.MaxSize = 1 << 24 // memVFS capacity
 	}
-	p, err := Open("mem", opt)
+	p, err := openOrCreate("mem", opt)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -160,7 +162,7 @@ func TestRunBatchAndCommitted(t *testing.T) {
 // reallocating an id clears its verified state.
 func TestVerifyOncePerVersion(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, Checksums: true, VFS: v})
+	p, err := openOrCreate("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, Checksums: true, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -176,7 +178,7 @@ func TestVerifyOncePerVersion(t *testing.T) {
 		t.Fatalf("verified-by-construction page re-hashed: %v", err)
 	}
 	// A fresh open has fresh verified state and must catch it.
-	rp, err := Open("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: v.reboot()})
+	rp, err := openOrCreate("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: v.reboot()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -291,7 +293,7 @@ func TestBatchStateResetsAtCommit(t *testing.T) {
 	if err := p.Commit(root); err != nil {
 		t.Fatal(err)
 	}
-	rp, err := Open("mem", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v.reboot()})
+	rp, err := openOrCreate("mem", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v.reboot()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -411,7 +413,7 @@ func TestCommitFailurePaths(t *testing.T) {
 		t.Fatalf("retry after growth failure: %v", err)
 	}
 	// Frontier past MaxSize.
-	small, err := Open("mem", Options{poisonRecycled: true, MaxSize: 8 * 4096, VFS: newMemVFS()})
+	small, err := openOrCreate("mem", Options{poisonRecycled: true, MaxSize: 8 * 4096, VFS: newMemVFS()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -422,7 +424,7 @@ func TestCommitFailurePaths(t *testing.T) {
 	// Open with a failing Size.
 	fv := newMemVFS()
 	fv.failSize = true
-	if _, err := Open("mem", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: fv}); err == nil {
+	if _, err := openOrCreate("mem", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: fv}); err == nil {
 		t.Fatal("Open succeeded through a failed Size")
 	}
 }
@@ -437,7 +439,7 @@ func TestOpenDefaults(t *testing.T) {
 	if p.maxSize != 1<<24 { // openMem's own MaxSize
 		t.Fatalf("MaxSize %d", p.maxSize)
 	}
-	q, err := Open("mem", Options{poisonRecycled: true, VFS: slabOnlyVFS{newMemVFS()}})
+	q, err := openOrCreate("mem", Options{poisonRecycled: true, VFS: slabOnlyVFS{newMemVFS()}})
 	if err == nil {
 		// memVFS refuses to map the 1 TiB default; a nil error here
 		// would mean the default was not applied.
@@ -473,20 +475,34 @@ func TestAllocExtentGeometry(t *testing.T) {
 	p.Abort()
 }
 
-// TestOpenFailurePaths: an unopenable path and a failed initialization
-// surface as errors from Open. The unopenable path derives from the
-// test's own temp dir so runtime-input observation (mutation and
-// witness caching) sees a bracket-covered input, not a bare absolute
-// path outside every root.
+// TestOpenFailurePaths: an unopenable path, an empty file (never a
+// store: a creation holds no slot before its first commit), and a
+// create over a file that is not empty surface as errors. The
+// unopenable path derives from the test's own temp dir so
+// runtime-input observation (mutation and witness caching) sees a
+// bracket-covered input, not a bare absolute path outside every root.
 func TestOpenFailurePaths(t *testing.T) {
 	unopenable := filepath.Join(t.TempDir(), "missing-dir", "sub", "x.db")
-	if _, err := Open(unopenable, Options{poisonRecycled: true}); err == nil {
-		t.Fatal("Open succeeded on an unopenable path")
+	if _, err := Open(unopenable, Options{poisonRecycled: true}); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("Open on an unopenable path = %v, want fs.ErrNotExist", err)
+	}
+	if _, err := Create(unopenable, Options{poisonRecycled: true}); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("Create under a missing directory = %v, want fs.ErrNotExist", err)
 	}
 	v := newMemVFS()
-	v.failNext(1) // initFresh's first effectful op
-	if _, err := Open("mem", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v}); err == nil {
-		t.Fatal("Open succeeded through a failed initialization")
+	if _, err := Open("mem", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v}); !errors.Is(err, node.ErrStructure) {
+		t.Fatalf("Open of an empty file = %v, want the structure verdict", err)
+	}
+	p, err := Create("mem", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Commit(0); err != nil {
+		t.Fatal(err)
+	}
+	p.Close()
+	if _, err := Create("mem", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v}); err == nil {
+		t.Fatal("Create over a file that is not empty succeeded")
 	}
 }
 
@@ -495,7 +511,7 @@ func TestOpenFailurePaths(t *testing.T) {
 // reopen (a zero anchor would refuse every reuse until a commit).
 func TestReopenAnchorsRecoveredState(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("mem", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v})
+	p, err := openOrCreate("mem", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -512,7 +528,7 @@ func TestReopenAnchorsRecoveredState(t *testing.T) {
 		t.Fatal(err)
 	}
 	p.Close()
-	rp, err := Open("mem", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v.reboot()})
+	rp, err := openOrCreate("mem", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v.reboot()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -528,7 +544,7 @@ func TestReopenAnchorsRecoveredState(t *testing.T) {
 func TestCommitAtMaxSize(t *testing.T) {
 	const pages = 16
 	v := newMemVFS()
-	p, err := Open("mem", Options{poisonRecycled: true, MaxSize: pages * 4096, VFS: v})
+	p, err := openOrCreate("mem", Options{poisonRecycled: true, MaxSize: pages * 4096, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -564,7 +580,7 @@ func TestCommitAtMaxSize(t *testing.T) {
 // previous open already consumed.
 func TestHeadSkipSurvivesReopen(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("mem", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v})
+	p, err := openOrCreate("mem", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -600,7 +616,7 @@ func TestHeadSkipSurvivesReopen(t *testing.T) {
 		t.Fatal(err)
 	}
 	p.Close()
-	rp, err := Open("mem", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v.reboot()})
+	rp, err := openOrCreate("mem", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v.reboot()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -656,7 +672,7 @@ func TestSavepointRollbackStateIsGone(t *testing.T) {
 		t.Fatalf("pages %d and %d share a buffer (double-pooled)", x, y)
 	}
 	p.Abort()
-	rp, err := Open("mem", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v.reboot()})
+	rp, err := openOrCreate("mem", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v.reboot()})
 	if err != nil {
 		t.Fatal(err)
 	}

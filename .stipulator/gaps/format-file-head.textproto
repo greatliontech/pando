@@ -1,8 +1,0 @@
-# proto-file: proto/stipulator/v1/records.proto
-# proto-message: stipulator.v1.Gap
-
-requirement_id: "REQ-format-file-head"
-reason: "built; the witness pass (docs/issues/witness-pass.md) binds the suite and settles the witness class"
-content_hash: "a49c7d20d46a77705c7840acf53e0189a54109364c0cfcdd58d4c575be5083b2"
-source_hash: "e20ba4d16f11055b48454c6abb4b3b4dc709e8ac9a7235b57a16b22a58c8c428"
-lands { covered: "REQ-format-file-head" }

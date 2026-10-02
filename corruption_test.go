@@ -61,7 +61,7 @@ func TestCorruptionVerdictsReachThePublicSentinel(t *testing.T) {
 			t.Fatal(err)
 		}
 		rotAt(t, path, node.UnitID(root), 512, []byte{0xFF, 0xFF, 0xFF, 0xFF})
-		db, err := Open(path, Options{})
+		db, err := openOrCreate(path, Options{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -101,7 +101,7 @@ func TestCorruptionVerdictsReachThePublicSentinel(t *testing.T) {
 			t.Fatal(err)
 		}
 		rotOverflowFollower(t, path, 0xd7)
-		db, err := Open(path, Options{})
+		db, err := openOrCreate(path, Options{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -155,7 +155,7 @@ func TestCorruptionVerdictsReachThePublicSentinel(t *testing.T) {
 		if err := os.WriteFile(path, raw, 0o644); err != nil {
 			t.Fatal(err)
 		}
-		db, err = Open(path, Options{NoChecksums: true})
+		db, err = openOrCreate(path, Options{NoChecksums: true})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -220,7 +220,7 @@ func TestCorruptionVerdictsReachThePublicSentinel(t *testing.T) {
 			if err := os.WriteFile(path, raw, 0o644); err != nil {
 				t.Fatal(err)
 			}
-			db, err = Open(path, Options{NoChecksums: true})
+			db, err = openOrCreate(path, Options{NoChecksums: true})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -245,7 +245,7 @@ func TestCorruptionVerdictsReachThePublicSentinel(t *testing.T) {
 			t.Fatal(err)
 		}
 		rotAt(t, path, root, 512, []byte{0xFF, 0xFF})
-		db2, err := Open(path, Options{})
+		db2, err := openOrCreate(path, Options{})
 		if err == nil {
 			db2.Close()
 			t.Fatal("the open accepted a rotten registry")
@@ -261,7 +261,7 @@ func TestCorruptionVerdictsReachThePublicSentinel(t *testing.T) {
 			if err := os.WriteFile(path, bytes.Repeat([]byte{0xFF}, size), 0o644); err != nil {
 				t.Fatal(err)
 			}
-			db, err := Open(path, Options{})
+			db, err := openOrCreate(path, Options{})
 			if err == nil {
 				db.Close()
 				t.Fatal("the open accepted a file that is no store")
@@ -287,52 +287,6 @@ func TestCorruptionVerdictsReachThePublicSentinel(t *testing.T) {
 		}
 		both(t, "the scrub's fault on it", rep.Faults[0].Err, ErrStructure)
 	})
-}
-
-// TestOpenCreatesOverAnEmptyFile pins the empty-file rule of
-// REQ-core-corruption-verdict at the public surface: a 0-byte file —
-// the residue of a creation refused or torn before its first write —
-// is a store not yet created, which the open creates and the next
-// open recovers; the malformed verdict begins at the first byte.
-func TestOpenCreatesOverAnEmptyFile(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "empty")
-	if err := os.WriteFile(path, nil, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	db, err := Open(path, Options{})
-	if err != nil {
-		t.Fatalf("the open judged an empty file: %v", err)
-	}
-	if err := db.Update(func(tx *Tx) error {
-		tr, err := tx.CreateTree("t", TreeConfig{})
-		if err != nil {
-			return err
-		}
-		return tr.Put([]byte("k"), []byte("v"))
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Close(); err != nil {
-		t.Fatal(err)
-	}
-	db, err = Open(path, Options{})
-	if err != nil {
-		t.Fatalf("the reopen of the store created over the empty file: %v", err)
-	}
-	defer db.Close()
-	if err := db.View(func(tx *Tx) error {
-		tr, err := tx.Tree("t")
-		if err != nil {
-			return err
-		}
-		v, ok, err := tr.Get([]byte("k"))
-		if err != nil || !ok || string(v) != "v" {
-			return fmt.Errorf("get after reopen = %q, %v, %v", v, ok, err)
-		}
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
 }
 
 // verdictIs asserts err carries ErrCorrupt and the given kind.

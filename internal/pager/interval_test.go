@@ -30,7 +30,7 @@ func churn(t *testing.T, p *Pager, retire ...node.UnitID) node.UnitID {
 // references is never handed out until release.
 func TestPinAwareReuse(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: v})
+	p, err := openOrCreate("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -98,7 +98,7 @@ func TestPinAwareReuse(t *testing.T) {
 // interval covers the pin.
 func TestPinnedReadsSurviveChurnReuse(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: v})
+	p, err := openOrCreate("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -138,7 +138,7 @@ func TestPinnedReadsSurviveChurnReuse(t *testing.T) {
 // eligible again after release because the preserved interval clears.
 func TestBlockedRelistPreservesAlloc(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: v})
+	p, err := openOrCreate("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -202,7 +202,7 @@ func TestBlockedRelistPreservesAlloc(t *testing.T) {
 	if err := p.Close(); err != nil {
 		t.Fatal(err)
 	}
-	rp, err := Open("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: v.reboot()})
+	rp, err := openOrCreate("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: v.reboot()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -217,7 +217,7 @@ func TestBlockedRelistPreservesAlloc(t *testing.T) {
 // the last one goes.
 func TestAllocTrackingToggle(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: v})
+	p, err := openOrCreate("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -260,7 +260,7 @@ func TestAllocTrackingToggle(t *testing.T) {
 // block-mates coalesce, so serving is capped by coalescing phase,
 // not by the interval rule this test pins.
 func TestFlushedRemainderListsTrueSeq(t *testing.T) {
-	p, err := Open("", Options{poisonRecycled: true, UnitSize: 1024, MaxSize: 1 << 24, VFS: newMemVFS()})
+	p, err := openOrCreate("", Options{poisonRecycled: true, UnitSize: 1024, MaxSize: 1 << 24, VFS: newMemVFS()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -308,7 +308,7 @@ func TestFlushedRemainderListsTrueSeq(t *testing.T) {
 // handed out while still referenced.
 func TestCoalesceMergesOldestAlloc(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: v})
+	p, err := openOrCreate("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -373,7 +373,7 @@ func TestReclaimIntervalProperty(t *testing.T) {
 		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
 			rng := rand.New(rand.NewSource(seed))
 			v := newMemVFS()
-			p, err := Open("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: v})
+			p, err := openOrCreate("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: v})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -519,7 +519,7 @@ func TestReclaimIntervalProperty(t *testing.T) {
 // the bound — the judge, the pooled pre-flight and the take agree —
 // and nothing past the bound ever serves.
 func TestMaintBoundClipsStraddler(t *testing.T) {
-	p, err := Open("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: newMemVFS()})
+	p, err := openOrCreate("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: newMemVFS()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -561,7 +561,7 @@ func TestMaintBoundClipsStraddler(t *testing.T) {
 // fully.
 func TestCircuitWindowClipsPool(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: v})
+	p, err := openOrCreate("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -610,7 +610,7 @@ func TestCircuitWindowClipsPool(t *testing.T) {
 // the neighbor and kept a part twice: a leak and an alias).
 func TestPoolDrainRegionSplitsStraddlers(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: v})
+	p, err := openOrCreate("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -640,7 +640,7 @@ func TestPoolDrainRegionSplitsStraddlers(t *testing.T) {
 // never targets.
 func TestDefragTargetDeterministicTieBreak(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: v})
+	p, err := openOrCreate("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -677,7 +677,7 @@ func TestDefragTargetDeterministicTieBreak(t *testing.T) {
 // re-chosen, still barred to defrag placement).
 func TestPoolTakeLedgerTrimsOnConsumption(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: v})
+	p, err := openOrCreate("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -732,7 +732,7 @@ func TestPoolTakeLedgerTrimsOnConsumption(t *testing.T) {
 // (the struck entry lost, a survivor duplicated).
 func TestPackedLedgerRestoresAcrossRollback(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: v})
+	p, err := openOrCreate("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -792,7 +792,7 @@ func TestPackedLedgerRestoresAcrossRollback(t *testing.T) {
 // merely fails its completion verification.
 func TestCircuitExclusionCompactionExempt(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: v})
+	p, err := openOrCreate("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -830,7 +830,7 @@ func TestCircuitExclusionCompactionExempt(t *testing.T) {
 // non-lagging pin's churn never sets it.
 func TestLaggingReleaseLatch(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: v})
+	p, err := openOrCreate("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -878,7 +878,7 @@ func TestLaggingReleaseLatch(t *testing.T) {
 // count it. The lower window holds only such a run; the higher one
 // an anchored run; the target is the higher one.
 func TestDefragTargetExcludesAboveAnchor(t *testing.T) {
-	p, err := Open("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: newMemVFS(), Anchored: true})
+	p, err := openOrCreate("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: newMemVFS(), Anchored: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -922,7 +922,7 @@ func TestDefragTargetExcludesAboveAnchor(t *testing.T) {
 // barred the ledger and placed best-fit would starve compaction.
 func TestStepPlacementBindsDefragAlone(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: v})
+	p, err := openOrCreate("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -965,7 +965,7 @@ func TestStepPlacementBindsDefragAlone(t *testing.T) {
 // the pack's prefix lowest-first and trims the ledger.
 func TestBestFitPlacementSkipsPackedWindow(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: v})
+	p, err := openOrCreate("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1001,7 +1001,7 @@ func TestBestFitPlacementSkipsPackedWindow(t *testing.T) {
 // exactly "a view is non-empty" — a false no would skip a bar
 // silently, a false yes only runs the passes.
 func TestBarredAgreesWithTheSelection(t *testing.T) {
-	p, err := Open("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: newMemVFS()})
+	p, err := openOrCreate("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: newMemVFS()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1041,7 +1041,7 @@ func TestBarredAgreesWithTheSelection(t *testing.T) {
 // without circuit windows, the subrange the walk serves for a probe
 // equals the one a linear pass over every bar serves.
 func TestServableWalkLedgerBisectionMatchesTheScan(t *testing.T) {
-	p, err := Open("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: newMemVFS()})
+	p, err := openOrCreate("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: newMemVFS()})
 	if err != nil {
 		t.Fatal(err)
 	}

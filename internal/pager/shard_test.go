@@ -14,7 +14,7 @@ import (
 // intact.
 func TestShardFoldPublishes(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("", Options{poisonRecycled: true, MaxSize: 1 << 24, Checksums: true, VFS: v})
+	p, err := openOrCreate("", Options{poisonRecycled: true, MaxSize: 1 << 24, Checksums: true, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -62,7 +62,7 @@ func TestShardFoldPublishes(t *testing.T) {
 	if err := p.Commit(roots[0]); err != nil {
 		t.Fatal(err)
 	}
-	rp, err := Open("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v.reboot()})
+	rp, err := openOrCreate("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v.reboot()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -125,7 +125,7 @@ func TestShardRollbackRetires(t *testing.T) {
 // referenced by any state — record AllocSeq 0, the conservative
 // unknown, even while tracking is on.
 func TestShardRollbackRetireesRecordZero(t *testing.T) {
-	p, err := Open("", Options{poisonRecycled: true, UnitSize: 1024, MaxSize: 1 << 24, VFS: newMemVFS()})
+	p, err := openOrCreate("", Options{poisonRecycled: true, UnitSize: 1024, MaxSize: 1 << 24, VFS: newMemVFS()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -171,7 +171,7 @@ func TestShardRollbackRetireesRecordZero(t *testing.T) {
 // audit is: nothing panics, ids stay disjoint, publication verifies).
 func TestShardParallelChurn(t *testing.T) {
 	v := newMemVFS()
-	p, err := Open("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v})
+	p, err := openOrCreate("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -217,7 +217,7 @@ func TestShardParallelChurn(t *testing.T) {
 	if err := p.Commit(last[0]); err != nil {
 		t.Fatal(err)
 	}
-	rp, err := Open("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v.reboot()})
+	rp, err := openOrCreate("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v.reboot()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -253,7 +253,7 @@ func TestShardVerifyCommittedUnderChurn(t *testing.T) {
 		t.Fatal(err)
 	}
 	var err error
-	p, err = Open("mem", Options{poisonRecycled: true, Checksums: true, MaxSize: 1 << 24, VFS: v})
+	p, err = openOrCreate("mem", Options{poisonRecycled: true, Checksums: true, MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -587,7 +587,7 @@ func fileSizeOf(t *testing.T, p *Pager) int64 {
 // started counting again (the seam fault the single-counter collapse
 // exists to foreclose).
 func TestShardReuseCountsExactlyOnce(t *testing.T) {
-	p, err := Open("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: newMemVFS()})
+	p, err := openOrCreate("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: newMemVFS()})
 	if err != nil {
 		t.Fatal(err)
 	}

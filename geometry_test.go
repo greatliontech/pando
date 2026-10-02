@@ -162,7 +162,7 @@ func engineGeometryEndToEnd(t *testing.T, unit int, exps []uint8) {
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
-	db2, err := Open(path, Options{UnitSize: unit})
+	db2, err := openOrCreate(path, Options{UnitSize: unit})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -225,7 +225,7 @@ func TestEngineGeometryScrubInterior(t *testing.T) {
 	if err := f.Close(); err != nil {
 		t.Fatal(err)
 	}
-	db2, err := Open(path, Options{})
+	db2, err := openOrCreate(path, Options{})
 	if err != nil {
 		t.Fatal(err)
 	}

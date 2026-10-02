@@ -115,7 +115,7 @@ func dnsZoneDB(b *testing.B, nHosts int) (*DB, string) {
 		b.Fatal(err)
 	}
 	b.Cleanup(func() { os.RemoveAll(dir) })
-	db, err := Open(dir+"/dns.pando", Options{})
+	db, err := openOrCreate(dir+"/dns.pando", Options{})
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -363,7 +363,7 @@ func BenchmarkProtodbApply(b *testing.B) {
 					b.Fatal(err)
 				}
 				b.Cleanup(func() { os.RemoveAll(dir) })
-				db, err := Open(dir+"/pdb.pando", Options{Anchored: mode.anchored})
+				db, err := openOrCreate(dir+"/pdb.pando", Options{Anchored: mode.anchored})
 				if err != nil {
 					b.Fatal(err)
 				}
@@ -441,7 +441,7 @@ func BenchmarkProtodbRead(b *testing.B) {
 				b.Fatal(err)
 			}
 			b.Cleanup(func() { os.RemoveAll(dir) })
-			db, err := Open(dir+"/pdbr.pando", Options{})
+			db, err := openOrCreate(dir+"/pdbr.pando", Options{})
 			if err != nil {
 				b.Fatal(err)
 			}
@@ -510,7 +510,7 @@ func BenchmarkProtodbReverse(b *testing.B) {
 				b.Fatal(err)
 			}
 			b.Cleanup(func() { os.RemoveAll(dir) })
-			db, err := Open(dir+"/pdbv.pando", Options{})
+			db, err := openOrCreate(dir+"/pdbv.pando", Options{})
 			if err != nil {
 				b.Fatal(err)
 			}

@@ -145,7 +145,7 @@ func TestDSTAnchoredCheckpointAfterFailedBarrier(t *testing.T) {
 				retried := make(chan struct{})
 				dstSlowHost(func() {
 					go func() {
-						db, err := pando.Open(dstPath, pando.Options{Anchored: true, MaxSize: 1 << 26})
+						db, err := pando.Create(dstPath, pando.Options{Anchored: true, MaxSize: 1 << 26}, nil)
 						if err != nil {
 							return
 						}
@@ -265,7 +265,7 @@ func TestDSTEveryCommitReopenAfterFailedBarrier(t *testing.T) {
 				reopened := make(chan struct{})
 				dstSlowHost(func() {
 					go func() {
-						db, err := pando.Open(dstPath, pando.Options{MaxSize: 1 << 26})
+						db, err := pando.Create(dstPath, pando.Options{MaxSize: 1 << 26}, nil)
 						if err != nil {
 							return
 						}
@@ -547,7 +547,7 @@ func TestDSTEveryCommitThroughWritebackPulses(t *testing.T) {
 				var p dstFaultProgress
 				dstSlowHost(func() {
 					go func() {
-						db, err := pando.Open(dstPath, pando.Options{MaxSize: 1 << 26})
+						db, err := pando.Create(dstPath, pando.Options{MaxSize: 1 << 26}, nil)
 						if err != nil {
 							return
 						}
@@ -597,7 +597,7 @@ func TestDSTDiskFailurePulses(t *testing.T) {
 				var p dstFaultProgress
 				dstSlowHost(func() {
 					go func() {
-						db, err := pando.Open(dstPath, pando.Options{Anchored: anchored, MaxSize: 1 << 26})
+						db, err := pando.Create(dstPath, pando.Options{Anchored: anchored, MaxSize: 1 << 26}, nil)
 						if err != nil {
 							return
 						}
@@ -663,7 +663,7 @@ func TestDSTBitRotSurfacesLoudly(t *testing.T) {
 			simulation.Test(t, seed, func(t *testing.T) {
 				var p dstProgress
 				dstSlowHost(func() {
-					db, err := pando.Open(dstPath, pando.Options{MaxSize: 1 << 26})
+					db, err := pando.Create(dstPath, pando.Options{MaxSize: 1 << 26}, nil)
 					if err != nil {
 						t.Fatalf("open: %v", err)
 					}
@@ -774,8 +774,8 @@ func TestDSTBitRotSurfacesLoudly(t *testing.T) {
 }
 
 // TestDSTFullDiskRefusesCreate: a store cannot be created on a full
-// disk — Open refuses with the filesystem's error and leaves nothing
-// behind. Harness cap: godst's LimitDisk charges logical bytes and
+// disk — Create refuses with the filesystem's error and leaves
+// nothing behind. Harness cap: godst's LimitDisk charges logical bytes and
 // never fails a write into a hole, and this build's writes are all
 // slab pwrites into a sparse grow, so the full-disk edge inside a
 // commit is unreachable here; that edge belongs to the pager's own vfs
@@ -784,14 +784,14 @@ func TestDSTFullDiskRefusesCreate(t *testing.T) {
 	simulation.Test(t, 1, func(t *testing.T) {
 		simulation.Host("db", simulation.HostConfig{}, func() {
 			simulation.LimitDisk("db", 0)
-			if _, err := pando.Open(dstPath, pando.Options{MaxSize: 1 << 26}); err == nil {
+			if _, err := pando.Create(dstPath, pando.Options{MaxSize: 1 << 26}, nil); err == nil {
 				t.Fatal("a store was created on a full disk")
 			}
 			if _, err := os.Stat(dstPath); !errors.Is(err, os.ErrNotExist) {
 				t.Fatalf("the refused create left %v behind", err)
 			}
 			simulation.UnlimitDisk("db")
-			db, err := pando.Open(dstPath, pando.Options{MaxSize: 1 << 26})
+			db, err := pando.Create(dstPath, pando.Options{MaxSize: 1 << 26}, nil)
 			if err != nil {
 				t.Fatalf("open after the disk freed: %v", err)
 			}
@@ -811,7 +811,7 @@ func TestDSTCrashRecoverySlowDisk(t *testing.T) {
 				var p dstProgress
 				dstSlowHostAt(perOp, func() {
 					go func() {
-						db, err := pando.Open(dstPath, pando.Options{MaxSize: 1 << 26})
+						db, err := pando.Create(dstPath, pando.Options{MaxSize: 1 << 26}, nil)
 						if err != nil {
 							return
 						}

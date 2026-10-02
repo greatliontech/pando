@@ -56,7 +56,7 @@ func TestSwallowedErrorRollsBack(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	db2, err := Open(path, Options{})
+	db2, err := openOrCreate(path, Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -114,7 +114,7 @@ func TestRunDigestCatchesFollowerCorruption(t *testing.T) {
 		t.Fatal(err)
 	}
 	rotOverflowFollower(t, path, 0xd7)
-	db2, err := Open(path, Options{})
+	db2, err := openOrCreate(path, Options{})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -298,12 +298,12 @@ func TestSnapshotViewCloseRace(t *testing.T) {
 // read, until reopen.
 func TestSnapshotViewRefusesAfterFault(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "db")
-	osv, err := pager.OpenOSVFS(path)
+	osv, err := pager.CreateOSVFS(path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	fv := &faultVFS{VFS: osv}
-	db, err := Open(path, Options{vfs: fv, Anchored: true})
+	db, err := openOrCreate(path, Options{vfs: fv, Anchored: true})
 	if err != nil {
 		t.Fatal(err)
 	}

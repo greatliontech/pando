@@ -13,7 +13,7 @@ import (
 // savepoint rollbacks pageSize*(sum(TreeUnits)+RegistryUnits) never
 // exceeds WrittenBytes.
 func TestStatsTreeUnits(t *testing.T) {
-	db, err := Open(filepath.Join(t.TempDir(), "db"), Options{UnitSize: 4096})
+	db, err := openOrCreate(filepath.Join(t.TempDir(), "db"), Options{UnitSize: 4096})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -258,7 +258,7 @@ func TestStatsTreeUnits(t *testing.T) {
 // be an observable claim that the tree produced pages this open).
 func TestStatsReadOnlyOpenAttributesNothing(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "db")
-	db, err := Open(path, Options{UnitSize: 4096})
+	db, err := openOrCreate(path, Options{UnitSize: 4096})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -274,7 +274,7 @@ func TestStatsReadOnlyOpenAttributesNothing(t *testing.T) {
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
-	db, err = Open(path, Options{UnitSize: 4096})
+	db, err = openOrCreate(path, Options{UnitSize: 4096})
 	if err != nil {
 		t.Fatal(err)
 	}

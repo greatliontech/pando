@@ -256,7 +256,7 @@ func TestDSTCrashRecoveryEveryCommit(t *testing.T) {
 				var p dstProgress
 				dstSlowHost(func() {
 					go func() {
-						db, err := pando.Open(dstPath, pando.Options{MaxSize: 1 << 26})
+						db, err := pando.Create(dstPath, pando.Options{MaxSize: 1 << 26}, nil)
 						if err != nil {
 							return
 						}
@@ -313,7 +313,7 @@ func TestDSTAnchoredBound(t *testing.T) {
 				var p dstProgress
 				dstSlowHost(func() {
 					go func() {
-						db, err := pando.Open(dstPath, pando.Options{Anchored: true, MaxSize: 1 << 26})
+						db, err := pando.Create(dstPath, pando.Options{Anchored: true, MaxSize: 1 << 26}, nil)
 						if err != nil {
 							return
 						}
@@ -353,7 +353,7 @@ func TestDSTReadersUnderChurn(t *testing.T) {
 		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
 			simulation.Test(t, seed, func(t *testing.T) {
 				simulation.Host("db", simulation.HostConfig{}, func() {
-					db, err := pando.Open(dstPath, pando.Options{MaxSize: 1 << 26})
+					db, err := pando.Create(dstPath, pando.Options{MaxSize: 1 << 26}, nil)
 					if err != nil {
 						t.Fatalf("open: %v", err)
 					}
@@ -473,7 +473,7 @@ func TestDSTBulkLoadUnderCrash(t *testing.T) {
 				var committed atomic.Int64
 				dstSlowHost(func() {
 					go func() {
-						db, err := pando.Open(dstPath, pando.Options{MaxSize: 1 << 26})
+						db, err := pando.Create(dstPath, pando.Options{MaxSize: 1 << 26}, nil)
 						if err != nil {
 							return
 						}
@@ -681,7 +681,7 @@ func TestDSTScopedAnchoredBound(t *testing.T) {
 				var p dstScopedProgress
 				dstSlowHost(func() {
 					go func() {
-						db, err := pando.Open(dstPath, pando.Options{Anchored: true, MaxSize: 1 << 26})
+						db, err := pando.Create(dstPath, pando.Options{Anchored: true, MaxSize: 1 << 26}, nil)
 						if err != nil {
 							return
 						}
@@ -760,7 +760,7 @@ func TestDSTMaintenanceCrash(t *testing.T) {
 				var p dstProgress
 				dstSlowHost(func() {
 					go func() {
-						db, err := pando.Open(dstPath, pando.Options{Anchored: anchored, MaxSize: 1 << 26})
+						db, err := pando.Create(dstPath, pando.Options{Anchored: anchored, MaxSize: 1 << 26}, nil)
 						if err != nil {
 							return
 						}
@@ -897,7 +897,7 @@ func TestDSTMixedGeometry(t *testing.T) {
 					var p dstProgress
 					dstSlowHost(func() {
 						go func() {
-							db, err := pando.Open(dstPath, pando.Options{UnitSize: unit, MaxSize: 1 << 26})
+							db, err := pando.Create(dstPath, pando.Options{UnitSize: unit, MaxSize: 1 << 26}, nil)
 							if err != nil {
 								return
 							}

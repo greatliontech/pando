@@ -157,7 +157,7 @@ func main() {
 	if *maint {
 		opt.Maintenance = &pando.MaintenanceOptions{Interval: *maintInterval, CompactBudget: *maintBudget}
 	}
-	db, err := pando.Open(*path, opt)
+	db, err := pando.Create(*path, opt, nil)
 	must(err)
 	buffered := pando.TreeConfig{SuffixWidth: 12}
 	switch *epsilon {
@@ -856,7 +856,7 @@ func fileNote(readPhase bool) string {
 // trace.BulkGen so both arms ingest identical bytes.
 func runBulk(path string, n, payload, pageSize int) {
 	_ = os.Remove(path)
-	db, err := pando.Open(path, pando.Options{UnitSize: pageSize})
+	db, err := pando.Create(path, pando.Options{UnitSize: pageSize}, nil)
 	must(err)
 	pandoEnc := func(dst, logical []byte, ts uint64) []byte {
 		return trace.PandoKey(dst, trace.Op{KS: trace.KSData, Logical: logical, TS: ts})

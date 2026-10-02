@@ -328,26 +328,122 @@ type update struct {
 	fn         func(*Tx) error
 	scope      []string // declared write scope; nil = whole database
 	checkpoint bool
-	done       chan struct{}
-	err        error
-	panicVal   any
+	// first marks a creation's initializing update: its batch
+	// publishes even when the closure wrote nothing, since the first
+	// commit is what makes the created file a store (REQ-core-create).
+	first    bool
+	done     chan struct{}
+	err      error
+	panicVal any
 }
 
-// Open opens or creates the database at path. It refuses with
-// ErrLocked while another open of the file is live, in this process or
-// another, and with a wrapped error when the store file cannot be
-// locked at all; the refusal is taken before anything reads or writes
-// the file. The lock is released by Close — though a fork elsewhere in
-// the process, between its fork and its exec, briefly holds copies of
-// every descriptor, so a reopen racing one right after Close can see
-// ErrLocked for that instant.
+// Open opens the existing store at path. A missing path is refused
+// with an error wrapping fs.ErrNotExist — Open never creates a store;
+// Create does — and a file that is not a store (never one, or a
+// creation that crashed before its first commit) with ErrCorrupt. It
+// refuses with ErrLocked while another open of the file is live, in
+// this process or another, and with a wrapped error when the store
+// file cannot be locked at all; the refusal is taken before anything
+// reads or writes the file. The lock is released by Close — though a
+// fork elsewhere in the process, between its fork and its exec,
+// briefly holds copies of every descriptor, so a reopen racing one
+// right after Close can see ErrLocked for that instant.
 func Open(path string, opt Options) (*DB, error) {
+	popt, err := pagerOptions(opt)
+	if err != nil {
+		return nil, err
+	}
+	p, err := pager.Open(path, popt)
+	if err != nil {
+		return nil, err
+	}
+	db, err := newDB(p)
+	if err != nil {
+		p.Close()
+		return nil, err
+	}
+	db.startLoop(opt)
+	return db, nil
+}
+
+// Create makes a fresh store at path and returns it open: the file
+// created exclusively — a path that exists, whatever it holds, is
+// refused with an error wrapping fs.ErrExist before anything is
+// written, and the caller opens it instead — the store lock taken
+// before any byte, the name made durable, and init run as the
+// store's first committed Update, durable when Create returns in
+// either sync mode (anchored sync checkpoints it). Nothing precedes
+// that commit: the maintenance loop starts after it. A nil init
+// creates an empty store; its first commit publishes all the same.
+//
+// Until the initializing commit is durable the file holds no valid
+// meta slot, so a crash anywhere before it leaves nothing Open
+// accepts as a store — a file Open refuses with ErrCorrupt, or no
+// file — and an init that fails or panics, or a creation refused at
+// any step, removes the file and returns the failure (the panic
+// re-raised): the path is absent again, a retry refused by nothing
+// (REQ-core-create).
+func Create(path string, opt Options, init func(*Tx) error) (_ *DB, err error) {
+	popt, err := pagerOptions(opt)
+	if err != nil {
+		return nil, err
+	}
+	p, err := pager.Create(path, popt)
+	if err != nil {
+		return nil, err
+	}
+	// Every failure past this point — the handle's wiring, init's
+	// error or panic, a publication failure, the checkpoint — undoes
+	// the creation: the file unlinked while still locked, then the
+	// handle closed, the undo's own failures joined onto the cause
+	// (a panic propagates past the undo).
+	done := false
+	var db *DB
+	defer func() {
+		if done {
+			return
+		}
+		if rerr := p.Remove(); rerr != nil {
+			err = errors.Join(err, fmt.Errorf("pando: removing the refused creation: %w", rerr))
+		}
+		var cerr error
+		if db != nil {
+			cerr = db.Close()
+		} else {
+			cerr = p.Close()
+		}
+		if cerr != nil {
+			err = errors.Join(err, cerr)
+		}
+	}()
+	if db, err = newDB(p); err != nil {
+		return nil, err
+	}
+	if init == nil {
+		init = func(*Tx) error { return nil }
+	}
+	if err = db.enqueue(&update{fn: init, first: true, done: make(chan struct{})}); err != nil {
+		return nil, err
+	}
+	if opt.Anchored {
+		if err = db.Checkpoint(); err != nil {
+			return nil, err
+		}
+	}
+	done = true
+	db.startLoop(opt)
+	return db, nil
+}
+
+// pagerOptions maps the public options onto the pager's, refusing
+// what the format or the policy does not admit.
+func pagerOptions(opt Options) (pager.Options, error) {
 	switch opt.UnitSize {
 	case 0, 1024, 2048, 4096:
 	default:
 		// Outside the format's unit range — forbidden outright
 		// (REQ-format-units), not deferred.
-		return nil, fmt.Errorf("pando: unit size %d outside the supported units (power of two in [1024, 4096])", opt.UnitSize)
+		return pager.Options{}, fmt.Errorf("pando: unit size %d outside the supported units (power of two in [1024, 4096])", opt.UnitSize)
 	}
 	var windows pager.WindowPolicy
 	switch opt.Windows {
@@ -361,9 +457,9 @@ func Open(path string, opt Options) (*DB, error) {
 		// Refused, never defaulted: an unknown value falling to the
 		// window path would be the unsafe direction on a filesystem
 		// the policy exists to refuse.
-		return nil, fmt.Errorf("pando: unknown window policy %d", opt.Windows)
+		return pager.Options{}, fmt.Errorf("pando: unknown window policy %d", opt.Windows)
 	}
-	p, err := pager.Open(path, pager.Options{
+	return pager.Options{
 		UnitSize:  opt.UnitSize,
 		MaxSize:   opt.MaxSize,
 		Checksums: !opt.NoChecksums,
@@ -371,10 +467,14 @@ func Open(path string, opt Options) (*DB, error) {
 		Hints:     opt.Hints,
 		VFS:       opt.vfs,
 		Windows:   windows,
-	})
-	if err != nil {
-		return nil, err
-	}
+	}, nil
+}
+
+// newDB wires the handle over an open pager and starts the write
+// path; a refused wiring leaves the pager the caller's to close. The
+// maintenance loop is the caller's to start (startLoop), after a
+// creation's first commit.
+func newDB(p *pager.Pager) (*DB, error) {
 	db := &DB{
 		p:       p,
 		writeq:  make(chan *update, 256),
@@ -389,15 +489,19 @@ func Open(path string, opt Options) (*DB, error) {
 	// fails whole rather than serving a namespace the consumer cannot
 	// reason about.
 	if err := db.validateReservedNames(); err != nil {
-		p.Close()
 		return nil, err
 	}
 	db.wg.Add(1)
 	go db.committer()
+	return db, nil
+}
+
+// startLoop starts the engine-owned maintenance loop when the options
+// ask for one.
+func (db *DB) startLoop(opt Options) {
 	if opt.Maintenance != nil {
 		db.startMaintenance(*opt.Maintenance)
 	}
-	return db, nil
 }
 
 // historySuffix is the one reserved form the registry admits: a history
@@ -956,10 +1060,20 @@ func (db *DB) runBatch(batch []*update) {
 		}
 	}
 	db.stats.applyNanos.Add(uint64(time.Since(t0)))
+	// A creation's initializing update publishes its batch even when
+	// it wrote nothing: the first commit is what makes the file a
+	// store. Only when it succeeded — a failed initializer's batch
+	// has nothing to publish, and the creation is undone.
+	first := false
+	for _, u := range batch {
+		if u.first && u.err == nil {
+			first = true
+		}
+	}
 	if commitErr != nil {
 		// The fold failed: nothing of this batch may publish.
 		db.p.Abort()
-	} else if tx.anyDirty() {
+	} else if tx.anyDirty() || first {
 		// (parallel groups folded their dirt into the leader tx)
 		commitErr = tx.flushRegistry()
 		retired := uint64(len(db.p.Retired()))

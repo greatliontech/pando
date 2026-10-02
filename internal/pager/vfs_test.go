@@ -44,7 +44,7 @@ func TestOSVFSReportsCopyOnWriteByType(t *testing.T) {
 		{"statfs refused", 0x9123683E, syscall.ENOSYS, false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			v, err := openOSVFS(filepath.Join(t.TempDir(), "db"), osHooks{fstatfs: func(_ int, st *syscall.Statfs_t) error {
+			v, err := openOSVFS(filepath.Join(t.TempDir(), "db"), true, osHooks{fstatfs: func(_ int, st *syscall.Statfs_t) error {
 				setStatfsType(&st.Type, c.typ)
 				return c.err
 			}})

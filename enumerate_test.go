@@ -459,7 +459,7 @@ func TestTreeConfigReadsBackPersistedRecord(t *testing.T) {
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
-	db2, err := Open(path, Options{})
+	db2, err := openOrCreate(path, Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -507,7 +507,7 @@ func TestReservedNamesRefused(t *testing.T) {
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
-	db2, err := Open(path, Options{})
+	db2, err := openOrCreate(path, Options{})
 	if err != nil {
 		t.Fatalf("a paired reserved record must open: %v", err)
 	}
@@ -522,13 +522,13 @@ func TestReservedNamesRefused(t *testing.T) {
 	if err := db2.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if db3, err := Open(path, Options{}); err == nil {
+	if db3, err := openOrCreate(path, Options{}); err == nil {
 		db3.Close()
 		t.Fatal("a database with an unpaired reserved-form record opened")
 	} else if !errors.Is(err, tree.ErrCorrupt) {
 		t.Fatalf("unpaired reserved-form record: %v, want the corruption class", err)
 	}
-	if _, err := Open(path, Options{}); !errors.Is(err, tree.ErrCorrupt) {
+	if _, err := openOrCreate(path, Options{}); !errors.Is(err, tree.ErrCorrupt) {
 		t.Fatalf("the refused open must not have altered the registry: %v", err)
 	}
 }
@@ -575,7 +575,7 @@ func TestReservedFormsRefusedAtOpen(t *testing.T) {
 			if err := db.Close(); err != nil {
 				t.Fatal(err)
 			}
-			db2, err := Open(path, Options{})
+			db2, err := openOrCreate(path, Options{})
 			if err == nil {
 				db2.Close()
 			}
@@ -633,7 +633,7 @@ func TestMaintenanceServesReservedTrees(t *testing.T) {
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
-	db, err := Open(path, Options{})
+	db, err := openOrCreate(path, Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -730,7 +730,7 @@ func TestUndecodableRecordIsOneFaultNotAHalt(t *testing.T) {
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
-	db, err := Open(path, Options{})
+	db, err := openOrCreate(path, Options{})
 	if err != nil {
 		t.Fatalf("an undecodable ordinary record must not bar the open: %v", err)
 	}

@@ -109,6 +109,39 @@ death — and an open that cannot take that lock for any reason refuses.
 > remember to wrap. The lock kind is contract because other tools
 > observe it.
 
+**REQ-core-create** (behavior): Creating a store MUST make a fresh
+store at a path that does not exist — the file created exclusively,
+the store lock taken before any byte is written, the name made
+durable by a directory barrier — run the caller's initializer as
+the store's first committed update, and return the open handle only
+once that commit is durable, in either sync mode, no commit
+preceding it; where the file holds no valid meta slot before that
+commit, so a crash anywhere before it leaves nothing an open accepts
+as a store — the path absent, or a file the open refuses with the
+corruption verdict; an initializer that fails, or a creation refused
+at any step, leaves the path absent and returns the failure; a path
+that exists, whatever it holds, is refused with a typed error before
+anything is written, the single-open exclusion covering the
+creation; and opening a store never creates one — a missing path is
+refused with a typed error.
+
+> The exclusivity, the directory barrier and the first commit under
+> the commit protocol are what only the engine can do soundly at the
+> store path; a consumer building a store at a temporary name and
+> installing it by an exclusive link re-derives them with a residue
+> class of its own (a partial temporary, a second link aliasing the
+> live store) and a hard-link requirement on the directory. The
+> creation writes no slot of its own because the first commit's
+> slot is the one fact that makes the file a store: a consumer that
+> stamps its identity in the initializer never meets a store at its
+> path it did not make. An open that created would turn a missing or
+> mistaken path into an empty store that reads as success. The
+> residue of a creation the power failed is a file the open refuses
+> by the corruption verdict; the engine cannot tell a first commit
+> torn in its slot after its pages landed from a one-commit store
+> whose slot rotted, so the file's removal is the caller's — a
+> caller never told the creation returned.
+
 **REQ-core-recovery** (behavior): Opening a database after a crash MUST
 either yield the state of the most recent durable commit, with no log
 replay — the last durable meta root already denotes a complete,
@@ -182,13 +215,16 @@ not a well-formed page, record or file — the format violated, or an
 invariant the engine's own structure should have upheld failed —
 where a non-empty file in which no slot carries the store's magic
 is malformed, and one whose slots carry it but none verifies is
-malformed when the file is no larger than its meta region (a
-creation torn before it was durable, or a store holding nothing:
-nothing durable is lost) and the medium's when it is larger (a
-durable slot was changed); a consumer's errors.Is reaches all three.
-An empty file, like an absent path, is a store not yet created,
-which the open creates: it is the residue of a creation refused or
-torn before its first write, and nothing in it was ever durable.
+malformed when the file is no larger than its meta region (a first
+commit torn in its slot: nothing durable is lost) and the medium's
+when it is larger (a durable slot was changed); a consumer's
+errors.Is reaches all three — a first commit torn in its slot after
+its pages landed reads as the medium's too, which nothing in the
+file can tell apart. An empty file is malformed like any
+file in which no slot carries the magic — a creation that crashed
+before its first commit, nothing in it ever durable
+(REQ-core-create); an absent path is refused as absent, never
+created.
 The verdict is the engine's only answer to bytes it cannot parse: no
 content of a page, record or file, however it rotted — before its
 verification or after it, under a reader, a writer or a walk — makes the

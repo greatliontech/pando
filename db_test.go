@@ -25,7 +25,7 @@ import (
 func openTemp(t *testing.T, opt Options) (*DB, string) {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "db.pando")
-	db, err := Open(path, opt)
+	db, err := Create(path, opt, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -71,7 +71,7 @@ func TestReopenDurability(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	db2, err := Open(path, Options{})
+	db2, err := openOrCreate(path, Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -787,7 +787,7 @@ func TestDropTree(t *testing.T) {
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
-	db2, err := Open(path, Options{})
+	db2, err := openOrCreate(path, Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -919,7 +919,7 @@ func TestAnchoredMode(t *testing.T) {
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
-	db2, err := Open(path, Options{Anchored: true})
+	db2, err := openOrCreate(path, Options{Anchored: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1011,7 +1011,7 @@ func TestBufferedTreePublic(t *testing.T) {
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
-	db2, err := Open(path, Options{})
+	db2, err := openOrCreate(path, Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1129,7 +1129,7 @@ func TestLoadPublic(t *testing.T) {
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
-	db2, err := Open(path, Options{})
+	db2, err := openOrCreate(path, Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1293,7 +1293,7 @@ func TestDeleteRangePublic(t *testing.T) {
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
-	db2, err := Open(path, Options{})
+	db2, err := openOrCreate(path, Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1725,7 +1725,7 @@ func TestScopedCreateDropIntents(t *testing.T) {
 		t.Fatal(err)
 	}
 	db.Close()
-	db2, err := Open(path, Options{})
+	db2, err := openOrCreate(path, Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2561,7 +2561,7 @@ func TestFlushPolicyPublic(t *testing.T) {
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
-	db2, err := Open(path, Options{})
+	db2, err := openOrCreate(path, Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2641,7 +2641,7 @@ func TestFlushPolicyPublic(t *testing.T) {
 func TestOpenWithMapHints(t *testing.T) {
 	path := t.TempDir() + "/hints.pando"
 	hints := MapHints{Populate: true, Cold: true}
-	db, err := Open(path, Options{Hints: hints})
+	db, err := openOrCreate(path, Options{Hints: hints})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2657,7 +2657,7 @@ func TestOpenWithMapHints(t *testing.T) {
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
-	db2, err := Open(path, Options{Hints: hints})
+	db2, err := openOrCreate(path, Options{Hints: hints})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2787,7 +2787,7 @@ func TestWriteBacklogCountsCollectedBatch(t *testing.T) {
 // forbidden outright (REQ-format-units).
 func TestOpenUnitSizeGate(t *testing.T) {
 	for _, us := range []int{1024, 2048, 4096} {
-		db, err := Open(filepath.Join(t.TempDir(), "db"), Options{UnitSize: us})
+		db, err := openOrCreate(filepath.Join(t.TempDir(), "db"), Options{UnitSize: us})
 		if err != nil {
 			t.Fatalf("unit %d refused: %v", us, err)
 		}
@@ -2797,12 +2797,12 @@ func TestOpenUnitSizeGate(t *testing.T) {
 		db.Close()
 	}
 	for _, us := range []int{512, 3000, 8192} {
-		if _, err := Open(filepath.Join(t.TempDir(), "db"), Options{UnitSize: us}); err == nil ||
+		if _, err := openOrCreate(filepath.Join(t.TempDir(), "db"), Options{UnitSize: us}); err == nil ||
 			!strings.Contains(err.Error(), "outside the supported units") {
 			t.Fatalf("unit %d: want the out-of-range refusal, got %v", us, err)
 		}
 	}
-	db, err := Open(filepath.Join(t.TempDir(), "db"), Options{UnitSize: 4096})
+	db, err := openOrCreate(filepath.Join(t.TempDir(), "db"), Options{UnitSize: 4096})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2821,7 +2821,7 @@ func TestOpenPropagatesPagerError(t *testing.T) {
 	if err := os.WriteFile(path, junk, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	db, err := Open(path, Options{})
+	db, err := openOrCreate(path, Options{})
 	if err == nil {
 		db.Close()
 		t.Fatal("Open accepted a file with no valid meta slot")
@@ -2856,6 +2856,15 @@ type faultVFS struct {
 	// skipSyncs barriers pass before failSync takes effect: the way to
 	// aim a failure at a commit's slot barrier from outside the pager.
 	skipSyncs atomic.Int64
+	// failRemove refuses the creation's undo — the file stays.
+	failRemove atomic.Bool
+}
+
+func (f *faultVFS) Remove() error {
+	if f.failRemove.Load() {
+		return fmt.Errorf("injected: %w", errInjected)
+	}
+	return f.VFS.Remove()
 }
 
 func (f *faultVFS) Pwrite(b []byte, off int64) error {
@@ -2901,12 +2910,12 @@ func (f *faultVFS) Sync() error {
 // leaves the engine ready for the next successful commit.
 func TestRunBatchStatsAndAbortPaths(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "db")
-	osv, err := pager.OpenOSVFS(path)
+	osv, err := pager.CreateOSVFS(path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	fv := &faultVFS{VFS: osv}
-	db, err := Open(path, Options{vfs: fv})
+	db, err := openOrCreate(path, Options{vfs: fv})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -3494,12 +3503,12 @@ func TestNestedSnapshotAcquisitionsUnderPendingCloseRefuse(t *testing.T) {
 // Close reports it, and a reopen serves the last anchor again.
 func TestFailedBarrierRefusesUntilReopen(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "db")
-	osv, err := pager.OpenOSVFS(path)
+	osv, err := pager.CreateOSVFS(path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	fv := &faultVFS{VFS: osv}
-	db, err := Open(path, Options{vfs: fv, Anchored: true})
+	db, err := openOrCreate(path, Options{vfs: fv, Anchored: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -3542,7 +3551,7 @@ func TestFailedBarrierRefusesUntilReopen(t *testing.T) {
 	if err := db.Close(); !errors.Is(err, ErrFaulted) {
 		t.Fatalf("close after the fault = %v, want ErrFaulted", err)
 	}
-	db, err = Open(path, Options{Anchored: true})
+	db, err = openOrCreate(path, Options{Anchored: true})
 	if err != nil {
 		t.Fatalf("reopen: %v", err)
 	}
@@ -3571,12 +3580,12 @@ func TestFailedBarrierRefusesUntilReopen(t *testing.T) {
 // reports the fault.
 func TestFailedSlotBarrierRefusesQueuedUpdates(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "db")
-	osv, err := pager.OpenOSVFS(path)
+	osv, err := pager.CreateOSVFS(path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	fv := &faultVFS{VFS: osv}
-	db, err := Open(path, Options{vfs: fv})
+	db, err := openOrCreate(path, Options{vfs: fv})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -3638,7 +3647,7 @@ func TestFailedSlotBarrierRefusesQueuedUpdates(t *testing.T) {
 	if err := db.Close(); !errors.Is(err, ErrFaulted) {
 		t.Fatalf("close after the fault = %v, want ErrFaulted", err)
 	}
-	db, err = Open(path, Options{})
+	db, err = openOrCreate(path, Options{})
 	if err != nil {
 		t.Fatalf("reopen: %v", err)
 	}
@@ -3792,7 +3801,7 @@ func TestScopedReadsVerifyExtentRuns(t *testing.T) {
 		t.Fatal(err)
 	}
 	rotOverflowFollower(t, path, 0xd7)
-	db2, err := Open(path, Options{})
+	db2, err := openOrCreate(path, Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -4194,7 +4203,7 @@ func offlineCopyOpensToTheClosedState(t *testing.T, opt Options) {
 		t.Fatal(err)
 	}
 	read := func(t *testing.T, p string) map[string]int {
-		db, err := Open(p, Options{})
+		db, err := openOrCreate(p, Options{})
 		if err != nil {
 			t.Fatalf("open %s: %v", p, err)
 		}
@@ -4262,7 +4271,7 @@ func (v *windowCountingVFS) WindowClose(m []byte, off, length int64) error {
 func TestWindowPolicySelectsThePath(t *testing.T) {
 	load := func(t *testing.T, policy WindowPolicy, cow bool) (loadOpens, putOpens int64, got map[string]int) {
 		path := filepath.Join(t.TempDir(), "db.pando")
-		osv, err := pager.OpenOSVFS(path)
+		osv, err := pager.CreateOSVFS(path)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -4272,7 +4281,7 @@ func TestWindowPolicySelectsThePath(t *testing.T) {
 			WindowOpen(m []byte, off, length int64) error
 			WindowClose(m []byte, off, length int64) error
 		})
-		db, err := Open(path, Options{vfs: v, Windows: policy})
+		db, err := openOrCreate(path, Options{vfs: v, Windows: policy})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -4365,7 +4374,7 @@ func TestWindowPolicySelectsThePath(t *testing.T) {
 // on the filesystems the policy exists to refuse.
 func TestOpenRefusesAnUnknownWindowPolicy(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "db.pando")
-	if _, err := Open(path, Options{Windows: WindowPolicy(3)}); err == nil || !strings.Contains(err.Error(), "unknown window policy 3") {
+	if _, err := openOrCreate(path, Options{Windows: WindowPolicy(3)}); err == nil || !strings.Contains(err.Error(), "unknown window policy 3") {
 		t.Fatalf("Open with an unknown window policy = %v, want a refusal naming it", err)
 	}
 	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {

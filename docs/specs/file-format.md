@@ -59,12 +59,14 @@ slots — slot A at byte offset 0, slot B at byte offset 4096, in
 DISTINCT 4 KiB blocks regardless of unit size — each an 80-byte
 record at its offset; a slot
 write targets the slot NOT holding the newest valid state — the two
-slots always hold the two most recent durable states, and recovery
-selects the valid slot with the higher `Seq` — and slot A on a seq
-tie (the fresh file's byte-identical twin slots): the twin contents
-make either `Meta` equivalent, but the returned slot index steers
-the write alternation, and selecting A is what lets a reopen derive
-the same next-write target the file's creation chose.
+slots hold the two most recent durable states, and recovery
+selects the valid slot with the higher `Seq`, slot A on a tie. A
+creation writes no slot: the store's first commit writes slot A,
+its second slot B, so a file holding no valid slot was never a store
+or is a creation that crashed before its first commit
+(REQ-core-create), and a sound store's slots never tie — the
+alternation gives them distinct seqs — so the tie rule is the
+selection's determinism, not a state the engine produces.
 Slot layout (little-endian):
 
 | offset | field | meaning |

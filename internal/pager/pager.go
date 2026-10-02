@@ -430,12 +430,30 @@ type Pager struct {
 // bytes: corruption between commit and read.
 var ErrPageDigest = fmt.Errorf("%w: page", node.ErrDigest)
 
-// Open maps path and recovers the most recent durable commit. A fresh
-// file is initialized with an empty database (root 0). A database that
-// crashed during its very first initialization can be left half-made
-// and reports no valid meta slot — nothing was ever accepted, so
-// delete and recreate.
+// Open maps the EXISTING store at path and recovers the most recent
+// durable commit; a missing path is refused (fs.ErrNotExist), never
+// created, and a file holding no valid meta slot — never a store, or
+// a creation that crashed before its first commit — is refused with
+// the structure verdict. Create is the creating verb.
 func Open(path string, opt Options) (*Pager, error) {
+	return open(path, opt, false)
+}
+
+// Create makes a fresh store at path: the file created exclusively (a
+// path that exists is refused with fs.ErrExist before anything is
+// written), locked as Open locks, its name made durable, and NO meta
+// slot written — the pager's first Commit writes slot A and is what
+// makes the file a store; until then an open refuses it, so a crash
+// before that commit leaves nothing an open accepts
+// (REQ-core-create). A creation refused at any step removes the file.
+// Over an injected VFS the file must be empty; Remove is the caller's
+// undo once the pager is open.
+func Create(path string, opt Options) (*Pager, error) {
+	return open(path, opt, true)
+}
+
+// open is Open (fresh false) and Create (fresh true).
+func open(path string, opt Options, fresh bool) (*Pager, error) {
 	unitExplicit := opt.UnitSize != 0
 	if opt.windowExtentMin == 0 {
 		opt.windowExtentMin = windowExtentMin
@@ -450,25 +468,40 @@ func Open(path string, opt Options) (*Pager, error) {
 		opt.MaxSize = defaultMaxSize
 	}
 	v := opt.VFS
-	owned := false // a failed Open closes only the handle it opened itself
+	owned := false // a failed open closes only the handle it opened itself
 	if v == nil {
-		osv, err := OpenOSVFS(path)
+		var osv *osVFS
+		var err error
+		if fresh {
+			osv, err = CreateOSVFS(path)
+		} else {
+			osv, err = OpenOSVFS(path)
+		}
 		if err != nil {
 			return nil, err
 		}
 		v, owned = osv, true
 	}
-	// A failed Open returns no object, so it must release the handle
-	// it opened itself — the caller has nothing to close.
+	// A failed open returns no object, so it must release the handle
+	// it opened itself — the caller has nothing to close — and a
+	// failed creation removes the file it made (nothing is left at
+	// the path for a later create to refuse). Unlinked before the
+	// close, while the lock still holds the name.
 	opened := false
 	defer func() {
 		if owned && !opened {
+			if fresh {
+				v.Remove()
+			}
 			v.Close()
 		}
 	}()
 	size, err := v.Size()
 	if err != nil {
 		return nil, err
+	}
+	if fresh && size != 0 {
+		return nil, fmt.Errorf("pager: create over a %d-byte file", size)
 	}
 	p := &Pager{
 		f:               v,
@@ -489,10 +522,8 @@ func Open(path string, opt Options) (*Pager, error) {
 		allocSeqs:       map[node.UnitID]uint64{},
 	}
 	p.liveFileSize.Store(size)
-	if size == 0 {
-		if err := p.initFresh(); err != nil {
-			return nil, err
-		}
+	if fresh {
+		p.initCreated()
 	} else if err := p.recover(); err != nil {
 		return nil, err
 	}
@@ -500,9 +531,6 @@ func Open(path string, opt Options) (*Pager, error) {
 	// durable frontier could neither serve reads (a page dereference
 	// would run past the mapping) nor hints — REQ-core-recovery's
 	// yield-or-fail means this misconfiguration fails Open cleanly.
-	// On a fresh file initFresh has already written a valid empty
-	// database by this point; the refusal leaves it intact for a
-	// reopen with a sane MaxSize.
 	if need := int64(p.highWater) * int64(p.unitSize); need > p.maxSize {
 		return nil, fmt.Errorf("%w: the recovered frontier of %d pages needs %d bytes, MaxSize %d", ErrMaxSize, p.highWater, need, p.maxSize)
 	}
@@ -511,8 +539,10 @@ func Open(path string, opt Options) (*Pager, error) {
 	}
 	p.applyOpenHints()
 	p.frozen = p.highWater
-	// The recovered (or freshly initialized) meta is durable by
-	// construction: it is the anchor until a commit advances it.
+	// The recovered meta is durable by construction: it is the anchor
+	// until a commit advances it. A created store's seq-0 state names
+	// nothing and is durable vacuously — no slot holds it, and nothing
+	// below the first commit's frontier is ever referenced.
 	p.anchor = p.meta.Seq
 	p.anchorMeta = p.meta
 	// The retired-page log loads through the mapping, so only now.
@@ -522,9 +552,14 @@ func Open(path string, opt Options) (*Pager, error) {
 	return p, nil
 }
 
-// initFresh writes the initial meta pair for an empty database and makes
-// it durable before the first mapping is taken.
-func (p *Pager) initFresh() error {
+// initCreated adopts the empty state of a just-created file without
+// writing a slot: the first Commit writes slot A (the alternation
+// starts as if slot B were the last written), and only that commit
+// makes the file a store — a creation that crashes before it holds no
+// valid slot, exactly what recover refuses. No truncation either: the
+// first commit's grow sizes the file, and a 0-byte file reads as two
+// zero slots.
+func (p *Pager) initCreated() {
 	m := file.Meta{
 		Version:   file.FormatVersion,
 		UnitSize:  uint32(p.unitSize),
@@ -535,41 +570,9 @@ func (p *Pager) initFresh() error {
 	if p.checksums {
 		m.Flags |= file.FlagChecksums
 	}
-	if err := p.f.Truncate(metaBytes); err != nil {
-		return err
-	}
-	buf := make([]byte, file.SlotSize)
-	file.EncodeMeta(buf, m)
-	// Both slots start identical: recovery finds seq 0 in either. A
-	// refused creation — the disk refusing a slot or its barrier, the
-	// sparse grow having cost nothing — leaves no file the next open
-	// would judge corrupt: the engine is alive to take the grow back,
-	// which a crash-torn creation cannot (that one reads as malformed,
-	// per the open's extent rule).
-	undo := func(err error) error {
-		if uerr := p.f.Truncate(0); uerr != nil {
-			return errors.Join(err, fmt.Errorf("pager: undoing the refused creation: %w", uerr))
-		}
-		return err
-	}
-	p.writtenBytes.Add(uint64(2 * len(buf)))
-	if err := p.pwrite(buf, 0); err != nil {
-		return undo(err)
-	}
-	if err := p.pwrite(buf, file.SlotBOffset); err != nil {
-		return undo(err)
-	}
-	if err := p.sync(); err != nil {
-		return undo(err)
-	}
 	p.meta = m
-	// Both slots hold seq 0; recovery selects slot 0 on the tie, so the
-	// first commit targets slot 1 — the same answer a reopen derives.
-	p.lastSlot = 0
-	p.fileSize = metaBytes
-	p.liveFileSize.Store(p.fileSize)
+	p.lastSlot = 1
 	p.highWater = node.UnitID(m.HighWater)
-	return nil
 }
 
 // recover selects the newest valid meta slot and adopts its state.
@@ -609,12 +612,16 @@ func (p *Pager) recover() error {
 		}
 		// Two pieces of evidence decide the kind: no slot carrying
 		// the store's magic is a file that was never a store — the
-		// structure's, whatever its size; a slot carrying it but none
-		// verifying is a torn creation or a store holding nothing when
-		// the file is no larger than the meta region (nothing durable
-		// is lost: every page is allocated past it) — the structure's
-		// — and a durable slot changed when it is larger — the
-		// medium's.
+		// structure's, whatever its size (a creation that crashed
+		// before its first commit's slot reached the platter reads
+		// so, an empty file included: every byte past the meta region
+		// is zero-filled by readAt); a slot carrying it but none
+		// verifying is a torn first commit when the file is no larger
+		// than the meta region (nothing durable is lost: every page is
+		// allocated past it) — the structure's — and a durable slot
+		// changed when it is larger — the medium's, which a first
+		// commit torn in its slot after its pages landed cannot be
+		// told from.
 		kind := node.ErrStructure
 		if magic && p.fileSize > metaBytes {
 			kind = node.ErrDigest
@@ -2212,6 +2219,12 @@ func (p *Pager) Abort() {
 	p.resetCursor()
 	p.recycle()
 }
+
+// Remove unlinks the store file by name while the pager still holds
+// it open and locked — a creation's undo, before Close: nothing the
+// pager published is kept, and no window exists in which the path
+// names an unlocked non-store.
+func (p *Pager) Remove() error { return p.f.Remove() }
 
 // Close unmaps and closes the file. Open batches are discarded; in
 // anchored sync, committed-but-unanchored state is checkpointed first —

@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io/fs"
+	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -40,12 +42,12 @@ func TestDiskRefusalFailsTheBatchAndLatchesNothing(t *testing.T) {
 func diskRefusalFailsTheBatch(t *testing.T, unit int, refuse func(fv *faultVFS, on bool)) {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "db")
-	osv, err := pager.OpenOSVFS(path)
+	osv, err := pager.CreateOSVFS(path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	fv := &faultVFS{VFS: osv}
-	db, err := Open(path, Options{vfs: fv, UnitSize: unit})
+	db, err := openOrCreate(path, Options{vfs: fv, UnitSize: unit})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -110,7 +112,7 @@ func diskRefusalFailsTheBatch(t *testing.T, unit int, refuse func(fv *faultVFS, 
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
-	db, err = Open(path, Options{UnitSize: unit})
+	db, err = openOrCreate(path, Options{UnitSize: unit})
 	if err != nil {
 		t.Fatalf("reopen after the refusal: %v", err)
 	}
@@ -133,12 +135,12 @@ func diskRefusalFailsTheBatch(t *testing.T, unit int, refuse func(fv *faultVFS, 
 // both reachable — and the store refuses until reopen.
 func TestSlotBarrierRefusalLatchesWithItsCause(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "db")
-	osv, err := pager.OpenOSVFS(path)
+	osv, err := pager.CreateOSVFS(path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	fv := &faultVFS{VFS: osv}
-	db, err := Open(path, Options{vfs: fv})
+	db, err := openOrCreate(path, Options{vfs: fv})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -168,29 +170,30 @@ func TestSlotBarrierRefusalLatchesWithItsCause(t *testing.T) {
 }
 
 // TestCreationRefusalLeavesNoResidue pins the disk's edge at
-// creation: a fresh store whose slot writes or their barrier the
-// disk refuses fails to open with ErrNoSpace and leaves nothing
-// behind — the next open, with room, creates the store; a crash-torn
-// creation is the malformed file the open's extent rule judges, this
-// is not that.
+// creation: a fresh store whose initializing commit the disk refuses
+// — its slot write, its data barrier, its slot barrier — fails to
+// create with ErrNoSpace and leaves nothing behind: the file removed,
+// so the next create, with room, is refused by nothing. A crash-torn
+// creation is the malformed file the open judges; this is not that
+// (REQ-reclaim-space-edges, REQ-core-create).
 func TestCreationRefusalLeavesNoResidue(t *testing.T) {
 	for _, arm := range []struct {
 		name   string
 		refuse func(fv *faultVFS)
 	}{
-		{"slot-a", func(fv *faultVFS) { fv.failWrites.Store(true) }},
-		{"slot-b", func(fv *faultVFS) { fv.skipWrites.Store(1); fv.failWrites.Store(true) }},
-		{"barrier", func(fv *faultVFS) { fv.failSyncSpace.Store(true) }},
+		{"slot-write", func(fv *faultVFS) { fv.failWrites.Store(true) }},
+		{"data-barrier", func(fv *faultVFS) { fv.failSyncSpace.Store(true) }},
+		{"slot-barrier", func(fv *faultVFS) { fv.skipSyncs.Store(1); fv.failSyncSpace.Store(true) }},
 	} {
 		t.Run(arm.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "db")
-			osv, err := pager.OpenOSVFS(path)
+			osv, err := pager.CreateOSVFS(path)
 			if err != nil {
 				t.Fatal(err)
 			}
 			fv := &faultVFS{VFS: osv}
 			arm.refuse(fv)
-			db, err := Open(path, Options{vfs: fv})
+			db, err := Create(path, Options{vfs: fv}, nil)
 			if err == nil {
 				db.Close()
 				t.Fatal("a creation the disk refused opened")
@@ -198,43 +201,36 @@ func TestCreationRefusalLeavesNoResidue(t *testing.T) {
 			if !errors.Is(err, ErrNoSpace) || errors.Is(err, ErrCorrupt) {
 				t.Fatalf("a creation the disk refused = %v, want ErrNoSpace and no verdict", err)
 			}
-			// The seam's handle is the test's to close (the engine
-			// owns only a handle it opened itself); the next open
-			// takes its own.
-			if err := osv.Close(); err != nil {
-				t.Fatal(err)
+			if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("a creation the disk refused left %v", err)
 			}
-			db, err = Open(path, Options{})
+			db, err = Create(path, Options{}, nil)
 			if err != nil {
-				t.Fatalf("the open after the refused creation = %v: the refusal left a file the open judges", err)
+				t.Fatalf("the create after the refused creation = %v: the refusal left something behind", err)
 			}
 			db.Close()
 		})
 	}
 	t.Run("undo-refused", func(t *testing.T) {
-		// The undo itself refused: the open's error names both the
-		// refusal and the residue it could not take back, and the
-		// next open judges that residue as a creation torn before it
-		// was durable.
+		// The undo itself refused: the creation's error names both
+		// the refusal and the residue it could not remove; the next
+		// open judges that residue malformed, the next create is
+		// refused by it.
 		path := filepath.Join(t.TempDir(), "db")
-		osv, err := pager.OpenOSVFS(path)
+		osv, err := pager.CreateOSVFS(path)
 		if err != nil {
 			t.Fatal(err)
 		}
 		fv := &faultVFS{VFS: osv}
-		fv.failWrites.Store(true) // the first slot is refused: nothing valid is ever written
-		fv.skipTruncates.Store(1) // the creation's grow passes, the undo is refused
-		fv.failTruncate.Store(true)
-		db, err := Open(path, Options{vfs: fv})
+		fv.failWrites.Store(true) // the slot write is refused: nothing valid is ever written
+		fv.failRemove.Store(true) // the undo is refused
+		db, err := Create(path, Options{vfs: fv}, nil)
 		if err == nil {
 			db.Close()
 			t.Fatal("a creation the disk refused opened")
 		}
-		if !errors.Is(err, ErrNoSpace) || !strings.Contains(err.Error(), "undoing the refused creation") {
+		if !errors.Is(err, ErrNoSpace) || !strings.Contains(err.Error(), "removing the refused creation") {
 			t.Fatalf("a creation whose undo was refused = %v, want ErrNoSpace naming the residue", err)
-		}
-		if err := osv.Close(); err != nil {
-			t.Fatal(err)
 		}
 		db, err = Open(path, Options{})
 		if err == nil {
@@ -243,6 +239,12 @@ func TestCreationRefusalLeavesNoResidue(t *testing.T) {
 		}
 		if !errors.Is(err, ErrCorrupt) || !errors.Is(err, ErrStructure) {
 			t.Fatalf("the open over the residue = %v, want the torn creation's structure verdict", err)
+		}
+		if db, err := Create(path, Options{}, nil); !errors.Is(err, fs.ErrExist) {
+			if db != nil {
+				db.Close()
+			}
+			t.Fatalf("the create over the residue = %v, want fs.ErrExist", err)
 		}
 	})
 }
@@ -261,7 +263,7 @@ func TestRecoveryRefusalFailsTheOpen(t *testing.T) {
 	} {
 		t.Run(arm.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "db")
-			db, err := Open(path, Options{})
+			db, err := openOrCreate(path, Options{})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -283,7 +285,7 @@ func TestRecoveryRefusalFailsTheOpen(t *testing.T) {
 			}
 			fv := &faultVFS{VFS: osv}
 			arm.refuse(fv)
-			db, err = Open(path, Options{vfs: fv})
+			db, err = openOrCreate(path, Options{vfs: fv})
 			if err == nil {
 				db.Close()
 				t.Fatal("a recovery the disk refused opened")
@@ -294,7 +296,7 @@ func TestRecoveryRefusalFailsTheOpen(t *testing.T) {
 			if err := osv.Close(); err != nil {
 				t.Fatal(err)
 			}
-			db, err = Open(path, Options{})
+			db, err = openOrCreate(path, Options{})
 			if err != nil {
 				t.Fatalf("the open after the refused recovery: %v", err)
 			}
@@ -324,7 +326,7 @@ func TestRecoveryRefusalFailsTheOpen(t *testing.T) {
 // configuration refusal, never a corruption verdict.
 func TestMappingBoundRefusesTheBatchAndTheOpen(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "db")
-	db, err := Open(path, Options{MaxSize: 1 << 20})
+	db, err := openOrCreate(path, Options{MaxSize: 1 << 20})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -399,7 +401,7 @@ func TestMappingBoundRefusesTheBatchAndTheOpen(t *testing.T) {
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
-	db2, err := Open(path, Options{MaxSize: 1 << 17})
+	db2, err := openOrCreate(path, Options{MaxSize: 1 << 17})
 	if err == nil {
 		db2.Close()
 		t.Fatal("an open under a bound below the recovered frontier succeeded")
@@ -407,7 +409,7 @@ func TestMappingBoundRefusesTheBatchAndTheOpen(t *testing.T) {
 	if !errors.Is(err, ErrMaxSize) || errors.Is(err, ErrCorrupt) {
 		t.Fatalf("the open under a bound below the frontier = %v, want ErrMaxSize and no corruption verdict", err)
 	}
-	db2, err = Open(path, Options{MaxSize: 1 << 20})
+	db2, err = openOrCreate(path, Options{MaxSize: 1 << 20})
 	if err != nil {
 		t.Fatalf("the reopen under the original bound: %v", err)
 	}

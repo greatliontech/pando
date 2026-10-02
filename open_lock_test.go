@@ -19,7 +19,7 @@ import (
 // opens again (REQ-core-single-open).
 func TestSecondOpenRefused(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "db.pando")
-	db, err := Open(path, Options{})
+	db, err := Create(path, Options{}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -68,7 +68,7 @@ func TestSecondOpenRefused(t *testing.T) {
 // sees it held while the store is open and free after Close.
 func TestStoreLockIsObservableFlock(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "db.pando")
-	db, err := Open(path, Options{})
+	db, err := Create(path, Options{}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -97,6 +97,11 @@ func TestStoreLockIsObservableFlock(t *testing.T) {
 // released the lock with the process.
 func TestOpenRefusedAcrossProcesses(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "db.pando")
+	if db, err := Create(path, Options{}, nil); err != nil {
+		t.Fatal(err)
+	} else if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
 	cmd := exec.Command(os.Args[0], "-test.run=^TestHelperHoldOpen$")
 	cmd.Env = append(os.Environ(), "PANDO_HOLD_OPEN="+path)
 	stdin, err := cmd.StdinPipe()

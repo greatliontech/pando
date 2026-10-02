@@ -267,7 +267,7 @@ func TestScrubCleanAndCorrupt(t *testing.T) {
 	if err := os.WriteFile(path, raw, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	db2, err := Open(path, Options{})
+	db2, err := openOrCreate(path, Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -348,7 +348,7 @@ func TestScrubCatchesOverflowHeadRot(t *testing.T) {
 			if err := os.WriteFile(path, raw, 0o644); err != nil {
 				t.Fatal(err)
 			}
-			db2, err := Open(path, Options{})
+			db2, err := openOrCreate(path, Options{})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -436,7 +436,7 @@ func TestCompactShrinksFile(t *testing.T) {
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
-	db2, err := Open(path, Options{})
+	db2, err := openOrCreate(path, Options{})
 	if err != nil {
 		t.Fatalf("reopen on the shrunk file: %v", err)
 	}
@@ -640,7 +640,7 @@ func TestCompactReleaseAnchored(t *testing.T) {
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
-	db2, err := Open(path, Options{Anchored: true})
+	db2, err := openOrCreate(path, Options{Anchored: true})
 	if err != nil {
 		t.Fatalf("anchored reopen on the shrunk file: %v", err)
 	}
@@ -717,7 +717,7 @@ func TestSweepQuarantineCycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	rotRPLSegments(t, path)
-	db2, err := Open(path, Options{})
+	db2, err := openOrCreate(path, Options{})
 	if err != nil {
 		t.Fatalf("open must survive RPL corruption: %v", err)
 	}
@@ -1200,7 +1200,7 @@ func TestScrubRejectsARegistryLeafRottedAfterOpen(t *testing.T) {
 			t.Fatal(err)
 		}
 		rotAt(t, path, leaves[1], 1000, []byte{0xFF})
-		db2, err := Open(path, Options{})
+		db2, err := openOrCreate(path, Options{})
 		if err == nil {
 			db2.Close()
 			t.Fatal("the open accepted a registry whose leaf rotted while it was closed")
@@ -1540,7 +1540,7 @@ func TestLoopCountsFailuresAndRetriesARefusedSweepAtCadence(t *testing.T) {
 		t.Fatal(err)
 	}
 	rotRPLSegments(t, path)
-	db2, err := Open(path, Options{})
+	db2, err := openOrCreate(path, Options{})
 	if err != nil {
 		t.Fatalf("open must survive RPL corruption: %v", err)
 	}
@@ -1582,12 +1582,12 @@ func TestLoopCountsFailuresAndRetriesARefusedSweepAtCadence(t *testing.T) {
 // — two for the base pair with no acceleration armed.
 func TestLoopCountsCompactionAndDefragFailures(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "db")
-	osv, err := pager.OpenOSVFS(path)
+	osv, err := pager.CreateOSVFS(path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	fv := &faultVFS{VFS: osv}
-	db, err := Open(path, Options{vfs: fv, Anchored: true})
+	db, err := openOrCreate(path, Options{vfs: fv, Anchored: true})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -2,6 +2,7 @@ package pager
 
 import (
 	"errors"
+	"os"
 	"path/filepath"
 	"syscall"
 	"testing"
@@ -9,13 +10,14 @@ import (
 
 // TestOpenRefusesWhenTheLockCannotBeTaken: an open that cannot take the
 // store lock for a reason other than contention refuses — with a wrapped
-// error that is not ErrLocked — and closes the file it opened
-// (REQ-core-single-open).
+// error that is not ErrLocked — and closes the file it opened; a
+// creation so refused removes the file it made, so the path creates
+// again (REQ-core-single-open, REQ-core-create).
 func TestOpenRefusesWhenTheLockCannotBeTaken(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "db.pando")
 	var fd int
 	var st syscall.Stat_t // the refused open's file, identified by device and inode
-	v, err := openOSVFS(path, osHooks{flock: func(f int, how int) error {
+	v, err := openOSVFS(path, true, osHooks{flock: func(f int, how int) error {
 		fd = f
 		if err := syscall.Fstat(f, &st); err != nil {
 			t.Fatal(err)
@@ -37,9 +39,12 @@ func TestOpenRefusesWhenTheLockCannotBeTaken(t *testing.T) {
 	} else if err != nil && !errors.Is(err, syscall.EBADF) {
 		t.Fatalf("fstat of the refused descriptor: %v", err)
 	}
-	v, err = OpenOSVFS(path)
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the refused creation left %v", err)
+	}
+	v, err = CreateOSVFS(path)
 	if err != nil {
-		t.Fatalf("open after the refused one: %v", err)
+		t.Fatalf("create after the refused one: %v", err)
 	}
 	v.Close()
 }

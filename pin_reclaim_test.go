@@ -18,7 +18,7 @@ import (
 // (a narrowed interval reusing referenced pages).
 func TestScopedChurnUnderPin(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "db")
-	db, err := Open(path, Options{UnitSize: 4096})
+	db, err := openOrCreate(path, Options{UnitSize: 4096})
 	if err != nil {
 		t.Fatal(err)
 	}

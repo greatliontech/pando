@@ -52,6 +52,12 @@ of its chunks; the active plan is docs/plans/consumer-asks.md.)
     retired; the paper design is in docs/specs/history-store.md and
     the build against it is what awaits scheduling. *Lands: user
     decision.*
+- **[comparebench-pebble-arm-toolchain](comparebench-pebble-arm-toolchain.md)**
+  — the comparison harness's pebble arm no longer builds on the
+  current Go release (a swiss dependency's runtime linknames); the
+  pando arm does. *Lands: when a chunk of the active plan or an open
+  issue names a comparebench measurement (checkable by grep; the
+  state's test: `cd comparebench && go build ./...`).*
 - **[lenient-drop-of-a-damaged-tree](lenient-drop-of-a-damaged-tree.md)**
   — a retirement refuses a run past the readable extent, or (without
   checksums) one whose reference and head disagree, so a tree with

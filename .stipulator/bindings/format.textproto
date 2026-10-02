@@ -530,3 +530,13 @@ bindings {
   role: BINDING_ROLE_TESTS
   shape_hash: "fa23cf00ba0d952126a2449aecf1c6b2015565b7ebbd6b96c42a50c0f19b964b"
 }
+
+bindings {
+  requirement_id: "REQ-format-file-head"
+  content_hash: "079736b6517b88dee88f14af5ad471f617f4498d153e0fadab8119ef10971655"
+  source_hash: "39aa2b3d4475e3d226bfc23d4644bb6ad6d154d8d62b4f79f0c0939dc1e851da"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/pager.TestCreatedStoreAlternatesFromSlotA"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "36b15d7d648f23f77ced828be04d6904070bc977077116198b7c42a7b5058d7f"
+}

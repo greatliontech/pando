@@ -151,7 +151,7 @@ func TestPublicCursorErrReportsARottenPage(t *testing.T) {
 	if err := f.Close(); err != nil {
 		t.Fatal(err)
 	}
-	db, err = Open(path, Options{})
+	db, err = openOrCreate(path, Options{})
 	if err != nil {
 		t.Fatal(err)
 	}

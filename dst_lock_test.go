@@ -20,13 +20,14 @@ import (
 // and reads what the holder committed.
 func TestDSTLockReleasedByCrash(t *testing.T) {
 	open := func() (*pando.DB, error) { return pando.Open(dstPath, pando.Options{MaxSize: 1 << 26}) }
+	create := func() (*pando.DB, error) { return pando.Create(dstPath, pando.Options{MaxSize: 1 << 26}, nil) }
 	for _, seed := range dstSeeds {
 		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
 			simulation.Test(t, seed, func(t *testing.T) {
 				held := make(chan error, 1)
 				simulation.Host("db", simulation.HostConfig{}, func() {
 					go simulation.Process("holder", func() {
-						db, err := open()
+						db, err := create()
 						if err == nil {
 							err = db.Update(func(tx *pando.Tx) error {
 								tr, err := tx.CreateTree("t", pando.TreeConfig{})

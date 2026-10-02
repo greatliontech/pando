@@ -13,7 +13,7 @@ import (
 // on the real vfs. Reports ns/op and MB/s of payload.
 func benchRunCommit(b *testing.B, slab bool) {
 	const runs, runPages = 16, 32
-	p, err := Open(filepath.Join(b.TempDir(), "w.db"), Options{MaxSize: 1 << 30, Windows: slabPolicy(slab)})
+	p, err := openOrCreate(filepath.Join(b.TempDir(), "w.db"), Options{MaxSize: 1 << 30, Windows: slabPolicy(slab)})
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -61,7 +61,7 @@ func BenchmarkRunCommit(b *testing.B) {
 // locates windowExtentMin. The window threshold is bypassed here so
 // every size can take either path.
 func benchExtentCommit(b *testing.B, slab bool, size int) {
-	p, err := Open(filepath.Join(b.TempDir(), "e.db"), Options{MaxSize: 1 << 30, Windows: slabPolicy(slab), windowExtentMin: 1})
+	p, err := openOrCreate(filepath.Join(b.TempDir(), "e.db"), Options{MaxSize: 1 << 30, Windows: slabPolicy(slab), windowExtentMin: 1})
 	if err != nil {
 		b.Fatal(err)
 	}

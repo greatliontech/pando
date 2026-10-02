@@ -3,6 +3,7 @@ package pager
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -35,6 +36,10 @@ type VFS interface {
 	// Size reports the current file size.
 	Size() (int64, error)
 	Close() error
+	// Remove unlinks the file by its name — a creation's undo, taken
+	// while the file is still open and locked so no window exists in
+	// which an unlocked non-store sits at the path.
+	Remove() error
 }
 
 // windowedVFS is the optional fresh-region write capability: making a
@@ -82,8 +87,10 @@ type cowVFS interface {
 // The linux-first posture is load-bearing here: syscall.Fdatasync is
 // linux-only, so a darwin port needs a build-tagged vfs (F_FULLFSYNC).
 type osVFS struct {
-	f   *os.File
-	cow bool // the file's filesystem allocates copy-on-write (fstatfs at open)
+	f       *os.File
+	path    string
+	dirSync func(dir string) error // the directory barrier (osHooks)
+	cow     bool                   // the file's filesystem allocates copy-on-write (fstatfs at open)
 }
 
 // AllocationIsCopyOnWrite reports the filesystem type's allocation
@@ -108,10 +115,12 @@ func cowFilesystem(typ uint32) bool {
 	return false
 }
 
-// OpenOSVFS opens the real OS-backed VFS for path — the seam the
-// engine uses by default, exported so upper-tier tests can wrap it
-// with fault injection. The concrete return keeps a failed open's
-// nil a REAL nil (no typed-nil interface for callers to mishandle).
+// OpenOSVFS opens the real OS-backed VFS over the EXISTING file at
+// path — the seam the engine uses by default, exported so upper-tier
+// tests can wrap it with fault injection; a missing path is refused
+// (fs.ErrNotExist), never created. CreateOSVFS is the creating twin.
+// The concrete return keeps a failed open's nil a REAL nil (no
+// typed-nil interface for callers to mishandle).
 //
 // It takes an exclusive, non-blocking flock on the store file before
 // anything else touches it (REQ-core-single-open): two live pagers
@@ -125,7 +134,18 @@ func cowFilesystem(typ uint32) bool {
 // kind other tools observe with flock(1). The kernel releases it when
 // the descriptor and the mapping are gone — Close, or process death.
 func OpenOSVFS(path string) (*osVFS, error) {
-	return openOSVFS(path, osHooks{})
+	return openOSVFS(path, false, osHooks{})
+}
+
+// CreateOSVFS creates the file at path exclusively — a path that
+// exists, whatever it holds, is refused with fs.ErrExist before
+// anything is written — and opens the OS-backed VFS over it, locked
+// as OpenOSVFS locks, the name made durable by the directory barrier.
+// A creation refused at any later step removes the file it made:
+// nothing it returns an error for is left at the path
+// (REQ-core-create).
+func CreateOSVFS(path string) (*osVFS, error) {
+	return openOSVFS(path, true, osHooks{})
 }
 
 // osHooks are the OS calls the opener makes, each replaceable by the
@@ -135,7 +155,7 @@ func OpenOSVFS(path string) (*osVFS, error) {
 // is the OS call.
 type osHooks struct {
 	flock   func(fd, how int) error
-	create  func(path string) (*os.File, error)
+	open    func(path string, excl bool) (*os.File, error)
 	dirSync func(dir string) error
 	fstatfs func(fd int, st *syscall.Statfs_t) error
 }
@@ -147,53 +167,91 @@ func (h osHooks) withDefaults() osHooks {
 	if h.fstatfs == nil {
 		h.fstatfs = syscall.Fstatfs
 	}
-	if h.create == nil {
-		h.create = func(path string) (*os.File, error) {
-			return os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o644)
+	if h.open == nil {
+		h.open = func(path string, excl bool) (*os.File, error) {
+			if excl {
+				return os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o644)
+			}
+			return os.OpenFile(path, os.O_RDWR, 0)
 		}
 	}
 	if h.dirSync == nil {
-		h.dirSync = func(dir string) error {
-			d, err := os.Open(dir)
-			if err != nil {
-				return err
-			}
-			err = d.Sync()
-			d.Close()
-			return err
-		}
+		h.dirSync = syncDir
 	}
 	return h
 }
 
-// openOSVFS is OpenOSVFS over the OS hooks it takes. The disk's
-// refusal at the create — the name — or at the directory barrier
-// that makes the name durable is the creation's edge
-// (REQ-reclaim-space-edges), named here before any pager exists to
-// name it.
-func openOSVFS(path string, hooks osHooks) (*osVFS, error) {
+// syncDir is the directory barrier: the fsync that makes a name's
+// creation or removal durable.
+func syncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	err = d.Sync()
+	d.Close()
+	return err
+}
+
+// openOSVFS is OpenOSVFS (excl false) and CreateOSVFS (excl true)
+// over the OS hooks it takes. The disk's refusal at the create — the
+// name — or at the directory barrier that makes the name durable is
+// the creation's edge (REQ-reclaim-space-edges), named here before
+// any pager exists to name it.
+func openOSVFS(path string, excl bool, hooks osHooks) (*osVFS, error) {
 	h := hooks.withDefaults()
-	f, err := h.create(path)
+	f, err := h.open(path, excl)
 	if err != nil {
 		return nil, classSpace(err)
 	}
-	if err := h.flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		f.Close()
-		if errors.Is(err, syscall.EWOULDBLOCK) {
-			return nil, ErrLocked
+	v := &osVFS{f: f, path: path, dirSync: h.dirSync}
+	// A creation refused past the create removes what it made: the
+	// exclusive create proves the file is this call's alone, and a
+	// non-store left at the path would refuse every later create
+	// (REQ-core-create). Unlinked before the descriptor closes, so
+	// the name never points at an unlocked non-store.
+	fail := func(err error) (*osVFS, error) {
+		if excl {
+			if rerr := v.Remove(); rerr != nil {
+				err = errors.Join(err, fmt.Errorf("pager: removing the refused creation: %w", rerr))
+			}
 		}
-		return nil, fmt.Errorf("pager: lock store file: %w", err)
+		f.Close()
+		return nil, err
+	}
+	if err := h.flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			return fail(ErrLocked)
+		}
+		return fail(fmt.Errorf("pager: lock store file: %w", err))
+	}
+	// The lock holds an inode, not a name: an open that reached the
+	// file before a creation's undo unlinked it would lock the
+	// orphan once the undo's holder let go, and recover whatever its
+	// page cache still holds into a store no path names. A name that
+	// is gone by the time the lock is held refuses as absent — and
+	// never removes: the path may by now name another creator's file,
+	// held and checked by its own opener. (An NFS client silly-renames
+	// an open file instead of unlinking it, so the check is a local
+	// filesystem's; flock over NFS is outside the exclusion anyway.)
+	var st syscall.Stat_t
+	if err := syscall.Fstat(int(f.Fd()), &st); err != nil {
+		return fail(fmt.Errorf("pager: stat store file: %w", err))
+	}
+	if st.Nlink == 0 {
+		f.Close()
+		return nil, fmt.Errorf("pager: store file %s: %w", path, fs.ErrNotExist)
 	}
 	// Directory barrier: the data barriers make the file's BYTES
-	// durable, but a newly created file's NAME lives in the parent
-	// directory — without fsyncing it, a crash after any number of
-	// synced commits can lose the whole database (found by the
-	// simulation tier's first crash schedule). One syscall per open.
+	// durable, but a file's NAME lives in the parent directory —
+	// without fsyncing it, a crash after any number of synced commits
+	// can lose the whole database (found by the simulation tier's
+	// first crash schedule). At every open, not only the creation: a
+	// store put in place by a copy (REQ-core-offline-copy) has a name
+	// nothing of the engine's made durable. One syscall per open.
 	if err := h.dirSync(filepath.Dir(path)); err != nil {
-		f.Close()
-		return nil, classSpace(fmt.Errorf("pager: directory barrier: %w", err))
+		return fail(classSpace(fmt.Errorf("pager: directory barrier: %w", err)))
 	}
-	v := &osVFS{f: f}
 	if vfsWindowsEnabled {
 		// The allocation report the window policy keys off; a vfs
 		// that cannot read it reports nothing (the window path then
@@ -260,6 +318,24 @@ func (v *osVFS) Size() (int64, error) {
 }
 
 func (v *osVFS) Close() error { return v.f.Close() }
+
+// Remove unlinks the store file by the name it was opened under and
+// makes the removal durable with the directory barrier: a creation
+// undone is undone past a crash too, or the residue the caller was
+// told is absent comes back at the reboot — a non-store refusing
+// every later create, or, after a refused slot barrier, a store the
+// caller was told was never made.
+func (v *osVFS) Remove() error {
+	if err := os.Remove(v.path); err != nil {
+		return err
+	}
+	if err := v.dirSync(filepath.Dir(v.path)); err != nil {
+		// The file is gone, its removal not yet durable: said so,
+		// and classed as the creation's barrier is.
+		return classSpace(fmt.Errorf("pager: the removal's directory barrier: %w", err))
+	}
+	return nil
+}
 
 // Madvise advice values missing from the std syscall constants: COLD
 // (5.4+) and POPULATE_READ (5.14+). An older kernel returns EINVAL,
