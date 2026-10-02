@@ -23,7 +23,19 @@ func openOrCreate(path string, opt Options) (*Pager, error) {
 		return Open(path, opt)
 	}
 	if _, err := os.Stat(path); errors.Is(err, fs.ErrNotExist) {
-		return Create(path, opt)
+		// Installed at once — before any commit — so the fixtures'
+		// file sits at its path from the start; the verb's own tests
+		// pin the install's place after the first commit.
+		p, err := Create(path, opt)
+		if err != nil {
+			return nil, err
+		}
+		if err := p.Install(); err != nil {
+			p.Remove()
+			p.Close()
+			return nil, err
+		}
+		return p, nil
 	}
 	return Open(path, opt)
 }

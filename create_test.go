@@ -169,7 +169,15 @@ func TestCreateRefusesAnExistingPath(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		db, err := Create(path, Options{}, putInit("t", "k", "other"))
+		ran := false
+		db, err := Create(path, Options{}, func(tx *Tx) error {
+			ran = true
+			return putInit("t", "k", "other")(tx)
+		})
+		if ran {
+			t.Fatalf("Create over %s ran the initializer: refused before anything is written", filepath.Base(path))
+		}
+		noTemporaries(t, path)
 		if !errors.Is(err, fs.ErrExist) {
 			if db != nil {
 				db.Close()
@@ -261,6 +269,7 @@ func TestCreateInitializerFailureLeavesNoFile(t *testing.T) {
 			if _, err := os.Stat(path); !errors.Is(err, fs.ErrNotExist) {
 				t.Fatalf("a failed creation left %v", err)
 			}
+			noTemporaries(t, path)
 			db, err = Create(path, Options{Anchored: anchored}, putInit("t", "k", "v"))
 			if err != nil {
 				t.Fatalf("the retry: %v", err)
@@ -317,6 +326,7 @@ func TestCreateInitializerFailureLeavesNoFile(t *testing.T) {
 		if _, err := os.Stat(path); !errors.Is(err, fs.ErrNotExist) {
 			t.Fatalf("a panicked creation left %v", err)
 		}
+		noTemporaries(t, path)
 		db, err := Create(path, Options{}, putInit("t", "k", "v"))
 		if err != nil {
 			t.Fatalf("the retry: %v", err)
@@ -357,6 +367,7 @@ func TestCreateUndoneWhenPublicationFails(t *testing.T) {
 			if _, err := os.Stat(path); !errors.Is(err, fs.ErrNotExist) {
 				t.Fatalf("a creation the disk refused left %v", err)
 			}
+			noTemporaries(t, path)
 		})
 	}
 }
@@ -424,11 +435,22 @@ func TestCreateWritesNoSlotBeforeTheInitializingCommit(t *testing.T) {
 	}
 }
 
-// TestOpenDuringCreateIsRefusedLocked: the single-open exclusion
-// covers the creation — while the initializer runs, an Open of the
-// path is refused with ErrLocked and a Create with fs.ErrExist; after
-// Create returns and the handle closes, the store opens.
-func TestOpenDuringCreateIsRefusedLocked(t *testing.T) {
+// noTemporaries fails when a creation's temporary is left beside path.
+func noTemporaries(t *testing.T, path string) {
+	t.Helper()
+	left, _ := filepath.Glob(pager.TempGlob(path))
+	if len(left) != 0 {
+		t.Fatalf("a creation left its temporary: %v", left)
+	}
+}
+
+// TestOpenDuringCreateFindsThePathAbsent: the path names nothing
+// until the created store is installed — while the initializer
+// runs, an Open of the path is refused with fs.ErrNotExist, never a
+// corruption verdict on a file not yet a store; once Create returned
+// the store is there and held, so an Open is refused with ErrLocked
+// until the handle closes, after which the store opens.
+func TestOpenDuringCreateFindsThePathAbsent(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "db.pando")
 	entered := make(chan struct{})
 	release := make(chan struct{})
@@ -446,22 +468,22 @@ func TestOpenDuringCreateIsRefusedLocked(t *testing.T) {
 		done <- result{db, err}
 	}()
 	<-entered
-	if db, err := Open(path, Options{}); !errors.Is(err, ErrLocked) {
+	if db, err := Open(path, Options{}); !errors.Is(err, fs.ErrNotExist) {
 		if db != nil {
 			db.Close()
 		}
-		t.Fatalf("Open during a creation = %v, want ErrLocked", err)
-	}
-	if db, err := Create(path, Options{}, nil); !errors.Is(err, fs.ErrExist) {
-		if db != nil {
-			db.Close()
-		}
-		t.Fatalf("Create during a creation = %v, want fs.ErrExist", err)
+		t.Fatalf("Open during a creation = %v, want fs.ErrNotExist", err)
 	}
 	close(release)
 	r := <-done
 	if r.err != nil {
 		t.Fatal(r.err)
+	}
+	if db, err := Open(path, Options{}); !errors.Is(err, ErrLocked) {
+		if db != nil {
+			db.Close()
+		}
+		t.Fatalf("Open of a held created store = %v, want ErrLocked", err)
 	}
 	if err := r.db.Close(); err != nil {
 		t.Fatal(err)
@@ -473,6 +495,57 @@ func TestOpenDuringCreateIsRefusedLocked(t *testing.T) {
 	defer db.Close()
 	if v, ok := readKey(t, db, "t", "k"); !ok || v != "v" {
 		t.Fatalf("the store after the creation reads %q %v", v, ok)
+	}
+	noTemporaries(t, path)
+}
+
+// TestOpenRacingACreationNeverSeesCorruption: an Open hammering the
+// path while a creation runs — the documented composition after
+// fs.ErrExist — sees only fs.ErrNotExist (not yet installed) or
+// ErrLocked (installed and held), never a corruption verdict, and
+// the creation always serves.
+func TestOpenRacingACreationNeverSeesCorruption(t *testing.T) {
+	for round := 0; round < 50; round++ {
+		path := filepath.Join(t.TempDir(), fmt.Sprintf("db%d", round))
+		created := make(chan struct{})
+		var opens, absent, locked atomic.Int64
+		var bad atomic.Pointer[error]
+		go func() {
+			for {
+				select {
+				case <-created:
+					return
+				default:
+				}
+				db, err := Open(path, Options{})
+				opens.Add(1)
+				switch {
+				case errors.Is(err, fs.ErrNotExist):
+					absent.Add(1)
+				case errors.Is(err, ErrLocked):
+					locked.Add(1)
+				default:
+					if db != nil {
+						db.Close()
+					}
+					e := fmt.Errorf("round %d: Open racing a creation = %v", round, err)
+					bad.CompareAndSwap(nil, &e)
+					return
+				}
+			}
+		}()
+		db, err := Create(path, Options{}, putInit("t", "k", "v"))
+		if err != nil {
+			t.Fatalf("round %d: the creation: %v", round, err)
+		}
+		close(created)
+		db.Close()
+		if e := bad.Load(); e != nil {
+			t.Fatal(*e)
+		}
+		if round == 0 {
+			t.Logf("round 0: %d opens, %d absent, %d locked", opens.Load(), absent.Load(), locked.Load())
+		}
 	}
 }
 
@@ -522,6 +595,7 @@ func TestConcurrentCreatesExactlyOneServes(t *testing.T) {
 	if v, ok := readKey(t, db, "t", "owner"); !ok || v != fmt.Sprint(winner.Load()) {
 		t.Fatalf("the store holds owner %q %v, want the winner %d", v, ok, winner.Load())
 	}
+	noTemporaries(t, path)
 }
 
 // TestCreateStartsTheLoopAfterTheFirstCommit: with the maintenance

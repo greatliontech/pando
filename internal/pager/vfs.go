@@ -1,12 +1,16 @@
 package pager
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"syscall"
+
+	"golang.org/x/sys/unix"
 )
 
 // VFS is the pager's seam to the operating system: every externally
@@ -36,9 +40,12 @@ type VFS interface {
 	// Size reports the current file size.
 	Size() (int64, error)
 	Close() error
-	// Remove unlinks the file by its name — a creation's undo, taken
-	// while the file is still open and locked so no window exists in
-	// which an unlocked non-store sits at the path.
+	// Install publishes a created file at its path once it is a store
+	// — until then the path names nothing; a no-op for a file opened
+	// under its path. Refuses with fs.ErrExist when the path exists.
+	Install() error
+	// Remove unlinks the file by its current name — a creation's undo,
+	// taken while the file is still open and locked.
 	Remove() error
 }
 
@@ -88,9 +95,11 @@ type cowVFS interface {
 // linux-only, so a darwin port needs a build-tagged vfs (F_FULLFSYNC).
 type osVFS struct {
 	f       *os.File
-	path    string
-	dirSync func(dir string) error // the directory barrier (osHooks)
-	cow     bool                   // the file's filesystem allocates copy-on-write (fstatfs at open)
+	name    string                              // the file's current name: a creation's temporary until Install, then path
+	path    string                              // the store path
+	dirSync func(dir string) error              // the directory barrier (osHooks)
+	rename  func(oldpath, newpath string) error // the exclusive rename (osHooks)
+	cow     bool                                // the file's filesystem allocates copy-on-write (fstatfs at open)
 }
 
 // AllocationIsCopyOnWrite reports the filesystem type's allocation
@@ -137,25 +146,32 @@ func OpenOSVFS(path string) (*osVFS, error) {
 	return openOSVFS(path, false, osHooks{})
 }
 
-// CreateOSVFS creates the file at path exclusively — a path that
-// exists, whatever it holds, is refused with fs.ErrExist before
-// anything is written — and opens the OS-backed VFS over it, locked
-// as OpenOSVFS locks, the name made durable by the directory barrier.
-// A creation refused at any later step removes the file it made:
-// nothing it returns an error for is left at the path
-// (REQ-core-create).
+// CreateOSVFS makes the file of a store being created at path: a
+// path that exists, whatever it holds, is refused with fs.ErrExist
+// before anything is written; otherwise the file is created
+// exclusively under a temporary name beside the path
+// (`.<name>.create-<random>`, the name's first 200 bytes) and locked
+// as OpenOSVFS locks, and the exclusive rename the install needs is
+// probed — a filesystem without it refuses here, wrapping
+// errors.ErrUnsupported. The path itself names nothing until Install
+// publishes the file there — an open racing the creation finds the
+// path absent, never a file that is not yet a store — and a creation
+// refused at any later step removes the temporary (REQ-core-create).
+// A crash leaves at most the temporary, which no open or create is
+// refused by.
 func CreateOSVFS(path string) (*osVFS, error) {
 	return openOSVFS(path, true, osHooks{})
 }
 
 // osHooks are the OS calls the opener makes, each replaceable by the
 // package's tests — the lock refusing for a reason other than
-// contention, the create or the directory barrier answering as a
-// full disk — without a seam the whole package shares; a nil hook
-// is the OS call.
+// contention, the create, the install or the directory barrier
+// answering as a full disk — without a seam the whole package
+// shares; a nil hook is the OS call.
 type osHooks struct {
 	flock   func(fd, how int) error
 	open    func(path string, excl bool) (*os.File, error)
+	rename  func(oldpath, newpath string) error // exclusive: EEXIST when newpath exists
 	dirSync func(dir string) error
 	fstatfs func(fd int, st *syscall.Statfs_t) error
 }
@@ -175,14 +191,26 @@ func (h osHooks) withDefaults() osHooks {
 			return os.OpenFile(path, os.O_RDWR, 0)
 		}
 	}
+	if h.rename == nil {
+		h.rename = renameNoReplace
+	}
 	if h.dirSync == nil {
 		h.dirSync = syncDir
 	}
 	return h
 }
 
+// renameNoReplace is the exclusive rename: renameat2 with
+// RENAME_NOREPLACE, EEXIST when newpath exists — atomic, never a
+// replacing rename, never a second link (x/sys/unix's entry point,
+// which the simulated host models; std syscall carries no renameat2
+// on every architecture).
+func renameNoReplace(oldpath, newpath string) error {
+	return unix.Renameat2(unix.AT_FDCWD, oldpath, unix.AT_FDCWD, newpath, unix.RENAME_NOREPLACE)
+}
+
 // syncDir is the directory barrier: the fsync that makes a name's
-// creation or removal durable.
+// creation, installation or removal durable.
 func syncDir(dir string) error {
 	d, err := os.Open(dir)
 	if err != nil {
@@ -193,25 +221,91 @@ func syncDir(dir string) error {
 	return err
 }
 
-// openOSVFS is OpenOSVFS (excl false) and CreateOSVFS (excl true)
+// tempBase is the longest prefix of the store's name a temporary
+// carries: the temporary adds 25 bytes to it, and a store name may
+// run to the filesystem's 255.
+const tempBase = 200
+
+// tempStem is the temporary's name without its random suffix:
+// hidden, beside the path, carrying the store's name (its first
+// tempBase bytes).
+func tempStem(path string) (dir, stem string) {
+	dir, base := filepath.Split(path)
+	if len(base) > tempBase {
+		base = base[:tempBase]
+	}
+	return dir, "." + base + ".create-"
+}
+
+// tempName is the name a creation builds its file under: the stem
+// and a random suffix, so concurrent creations of one path never
+// share it.
+func tempName(path string) (string, error) {
+	var r [8]byte
+	if _, err := rand.Read(r[:]); err != nil {
+		return "", fmt.Errorf("pager: temporary name: %w", err)
+	}
+	dir, stem := tempStem(path)
+	return filepath.Join(dir, stem+hex.EncodeToString(r[:])), nil
+}
+
+// TempGlob is the pattern every temporary of a creation of path
+// matches — the tests' and an operator's handle on what a crash may
+// leave beside the path.
+func TempGlob(path string) string {
+	dir, stem := tempStem(path)
+	return filepath.Join(dir, stem+"*")
+}
+
+// unsupportedRename reports a rename refusal that says the exclusive
+// form is unavailable — the syscall missing, or the filesystem
+// refusing its flag — as opposed to a refusal of this rename.
+func unsupportedRename(err error) bool {
+	return errors.Is(err, syscall.EINVAL) || errors.Is(err, syscall.ENOSYS) || errors.Is(err, syscall.ENOTSUP) || errors.Is(err, syscall.EOPNOTSUPP)
+}
+
+// openOSVFS is OpenOSVFS (create false) and CreateOSVFS (create true)
 // over the OS hooks it takes. The disk's refusal at the create — the
-// name — or at the directory barrier that makes the name durable is
-// the creation's edge (REQ-reclaim-space-edges), named here before
-// any pager exists to name it.
-func openOSVFS(path string, excl bool, hooks osHooks) (*osVFS, error) {
+// name — at the install or at the directory barrier that makes the
+// name durable is the creation's edge (REQ-reclaim-space-edges),
+// named here before any pager exists to name it.
+func openOSVFS(path string, create bool, hooks osHooks) (*osVFS, error) {
 	h := hooks.withDefaults()
-	f, err := h.open(path, excl)
-	if err != nil {
+	name := path
+	if create {
+		// Refused before anything is written: the install's exclusive
+		// rename is the decision, this the early answer for a path
+		// that already exists.
+		if _, err := os.Lstat(path); err == nil {
+			return nil, fmt.Errorf("pager: store file %s: %w", path, fs.ErrExist)
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return nil, fmt.Errorf("pager: stat store path: %w", err)
+		}
+	}
+	var f *os.File
+	for attempt := 0; ; attempt++ {
+		if create {
+			var err error
+			if name, err = tempName(path); err != nil {
+				return nil, err
+			}
+		}
+		var err error
+		if f, err = h.open(name, create); err == nil {
+			break
+		}
+		if create && errors.Is(err, fs.ErrExist) && attempt < 4 {
+			continue // a random suffix collided with a live creation's
+		}
 		return nil, classSpace(err)
 	}
-	v := &osVFS{f: f, path: path, dirSync: h.dirSync}
+	v := &osVFS{f: f, name: name, path: path, dirSync: h.dirSync, rename: h.rename}
 	// A creation refused past the create removes what it made: the
-	// exclusive create proves the file is this call's alone, and a
-	// non-store left at the path would refuse every later create
-	// (REQ-core-create). Unlinked before the descriptor closes, so
-	// the name never points at an unlocked non-store.
+	// temporary is this call's alone, and a leftover is space nothing
+	// reclaims (REQ-core-create). Unlinked before the descriptor
+	// closes.
 	fail := func(err error) (*osVFS, error) {
-		if excl {
+		if create {
 			if rerr := v.Remove(); rerr != nil {
 				err = errors.Join(err, fmt.Errorf("pager: removing the refused creation: %w", rerr))
 			}
@@ -226,14 +320,14 @@ func openOSVFS(path string, excl bool, hooks osHooks) (*osVFS, error) {
 		return fail(fmt.Errorf("pager: lock store file: %w", err))
 	}
 	// The lock holds an inode, not a name: an open that reached the
-	// file before a creation's undo unlinked it would lock the
-	// orphan once the undo's holder let go, and recover whatever its
-	// page cache still holds into a store no path names. A name that
-	// is gone by the time the lock is held refuses as absent — and
-	// never removes: the path may by now name another creator's file,
-	// held and checked by its own opener. (An NFS client silly-renames
-	// an open file instead of unlinking it, so the check is a local
-	// filesystem's; flock over NFS is outside the exclusion anyway.)
+	// file before its removal unlinked it would lock the orphan once
+	// the remover let go, and recover whatever its page cache still
+	// holds into a store no path names. A name that is gone by the
+	// time the lock is held refuses as absent — and never removes:
+	// the path may by now name another file, held and checked by its
+	// own opener. (An NFS client silly-renames an open file instead
+	// of unlinking it, so the check is a local filesystem's; flock
+	// over NFS is outside the exclusion anyway.)
 	var st syscall.Stat_t
 	if err := syscall.Fstat(int(f.Fd()), &st); err != nil {
 		return fail(fmt.Errorf("pager: stat store file: %w", err))
@@ -242,15 +336,42 @@ func openOSVFS(path string, excl bool, hooks osHooks) (*osVFS, error) {
 		f.Close()
 		return nil, fmt.Errorf("pager: store file %s: %w", path, fs.ErrNotExist)
 	}
-	// Directory barrier: the data barriers make the file's BYTES
-	// durable, but a file's NAME lives in the parent directory —
-	// without fsyncing it, a crash after any number of synced commits
-	// can lose the whole database (found by the simulation tier's
-	// first crash schedule). At every open, not only the creation: a
-	// store put in place by a copy (REQ-core-offline-copy) has a name
-	// nothing of the engine's made durable. One syscall per open.
-	if err := h.dirSync(filepath.Dir(path)); err != nil {
-		return fail(classSpace(fmt.Errorf("pager: directory barrier: %w", err)))
+	if create {
+		// The install's exclusive rename, probed now — the temporary
+		// renamed once onto another temporary name — so a filesystem
+		// without it refuses the creation before the caller's
+		// initializer runs, typed as unsupported, never a replacing
+		// rename later.
+		for attempt := 0; ; attempt++ {
+			probe, err := tempName(path)
+			if err != nil {
+				return fail(err)
+			}
+			err = h.rename(v.name, probe)
+			if err == nil {
+				v.name = probe
+				break
+			}
+			if errors.Is(err, syscall.EEXIST) && attempt < 4 {
+				continue // the probe's suffix collided with a live creation's
+			}
+			if unsupportedRename(err) {
+				return fail(fmt.Errorf("pager: create store file %s: the filesystem offers no exclusive rename (%v): %w", path, err, errors.ErrUnsupported))
+			}
+			return fail(classSpace(fmt.Errorf("pager: create store file %s: %w", path, err)))
+		}
+	} else {
+		// Directory barrier: the data barriers make the file's BYTES
+		// durable, but a file's NAME lives in the parent directory —
+		// without fsyncing it, a crash after any number of synced
+		// commits can lose the whole database (found by the
+		// simulation tier's first crash schedule). At every open: a
+		// store put in place by a copy (REQ-core-offline-copy) has a
+		// name nothing of the engine's made durable. A creation's
+		// barrier is the install's. One syscall per open.
+		if err := h.dirSync(filepath.Dir(path)); err != nil {
+			return fail(classSpace(fmt.Errorf("pager: directory barrier: %w", err)))
+		}
 	}
 	if vfsWindowsEnabled {
 		// The allocation report the window policy keys off; a vfs
@@ -319,17 +440,42 @@ func (v *osVFS) Size() (int64, error) {
 
 func (v *osVFS) Close() error { return v.f.Close() }
 
-// Remove unlinks the store file by the name it was opened under and
-// makes the removal durable with the directory barrier: a creation
-// undone is undone past a crash too, or the residue the caller was
-// told is absent comes back at the reboot — a non-store refusing
-// every later create, or, after a refused slot barrier, a store the
-// caller was told was never made.
+// Install publishes a created file at its path: an exclusive rename
+// of the temporary onto the path — EEXIST when the path exists by
+// now (fs.ErrExist: a concurrent creation won), never a replacing
+// rename, a filesystem without the exclusive form refused typed —
+// then the directory barrier that makes the name durable. The file
+// must already be a store: the path names it from the rename on. A
+// no-op for a file opened under its path.
+func (v *osVFS) Install() error {
+	if v.name == v.path {
+		return nil
+	}
+	if err := v.rename(v.name, v.path); err != nil {
+		switch {
+		case errors.Is(err, syscall.EEXIST):
+			return fmt.Errorf("pager: store file %s: %w", v.path, fs.ErrExist)
+		case unsupportedRename(err):
+			return fmt.Errorf("pager: install store file %s: the filesystem offers no exclusive rename (%v): %w", v.path, err, errors.ErrUnsupported)
+		}
+		return classSpace(fmt.Errorf("pager: install store file %s: %w", v.path, err))
+	}
+	v.name = v.path
+	if err := v.dirSync(filepath.Dir(v.path)); err != nil {
+		return classSpace(fmt.Errorf("pager: directory barrier: %w", err))
+	}
+	return nil
+}
+
+// Remove unlinks the file under its current name — a creation's
+// temporary, or the path once installed — and makes the removal
+// durable with the directory barrier: a creation undone is undone
+// past a crash too, not a temporary left as space nothing reclaims.
 func (v *osVFS) Remove() error {
-	if err := os.Remove(v.path); err != nil {
+	if err := os.Remove(v.name); err != nil {
 		return err
 	}
-	if err := v.dirSync(filepath.Dir(v.path)); err != nil {
+	if err := v.dirSync(filepath.Dir(v.name)); err != nil {
 		// The file is gone, its removal not yet durable: said so,
 		// and classed as the creation's barrier is.
 		return classSpace(fmt.Errorf("pager: the removal's directory barrier: %w", err))

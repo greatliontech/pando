@@ -339,8 +339,8 @@ type update struct {
 
 // Open opens the existing store at path. A missing path is refused
 // with an error wrapping fs.ErrNotExist — Open never creates a store;
-// Create does — and a file that is not a store (never one, or a
-// creation that crashed before its first commit) with ErrCorrupt. It
+// Create does, and a store being created is absent from its path
+// until installed — and a file that is not a store with ErrCorrupt. It
 // refuses with ErrLocked while another open of the file is live, in
 // this process or another, and with a wrapped error when the store
 // file cannot be locked at all; the refusal is taken before anything
@@ -366,22 +366,27 @@ func Open(path string, opt Options) (*DB, error) {
 	return db, nil
 }
 
-// Create makes a fresh store at path and returns it open: the file
-// created exclusively — a path that exists, whatever it holds, is
-// refused with an error wrapping fs.ErrExist before anything is
-// written, and the caller opens it instead — the store lock taken
-// before any byte, the name made durable, and init run as the
-// store's first committed Update, durable when Create returns in
-// either sync mode (anchored sync checkpoints it). Nothing precedes
-// that commit: the maintenance loop starts after it. A nil init
-// creates an empty store; its first commit publishes all the same.
+// Create makes a fresh store at path and returns it open: a path that
+// exists, whatever it holds, is refused with an error wrapping
+// fs.ErrExist before anything is written, and the caller opens it
+// instead; otherwise the file is built under a temporary name beside
+// the path — created exclusively, the store lock taken before any
+// byte — init run as the store's first committed Update and made
+// durable (anchored sync checkpoints it), and only then the file
+// installed at the path by an exclusive rename and the name made
+// durable. The path names nothing until that install: an Open racing
+// the creation finds it absent (fs.ErrNotExist), and ErrLocked only
+// once the store is there and held. Of concurrent creations of one
+// path exactly one installs; the others are refused with fs.ErrExist
+// and open it. Nothing precedes the initializing commit: the
+// maintenance loop starts after it. A nil init creates an empty
+// store; its first commit publishes all the same.
 //
-// Until the initializing commit is durable the file holds no valid
-// meta slot, so a crash anywhere before it leaves nothing Open
-// accepts as a store — a file Open refuses with ErrCorrupt, or no
-// file — and an init that fails or panics, or a creation refused at
-// any step, removes the file and returns the failure (the panic
-// re-raised): the path is absent again, a retry refused by nothing
+// A crash before the install leaves nothing at the path — at most
+// the temporary beside it (`.<name>.create-<random>`), which no Open
+// or Create is refused by — and an init that fails or panics, or a
+// creation refused at any step, removes the temporary and returns
+// the failure (the panic re-raised): a retry is refused by nothing
 // (REQ-core-create).
 func Create(path string, opt Options, init func(*Tx) error) (_ *DB, err error) {
 	popt, err := pagerOptions(opt)
@@ -393,10 +398,11 @@ func Create(path string, opt Options, init func(*Tx) error) (_ *DB, err error) {
 		return nil, err
 	}
 	// Every failure past this point — the handle's wiring, init's
-	// error or panic, a publication failure, the checkpoint — undoes
-	// the creation: the file unlinked while still locked, then the
-	// handle closed, the undo's own failures joined onto the cause
-	// (a panic propagates past the undo).
+	// error or panic, a publication failure, the checkpoint, the
+	// install — undoes the creation: the file unlinked under its
+	// current name while still locked, then the handle closed, the
+	// undo's own failures joined onto the cause (a panic propagates
+	// past the undo).
 	done := false
 	var db *DB
 	defer func() {
@@ -429,6 +435,11 @@ func Create(path string, opt Options, init func(*Tx) error) (_ *DB, err error) {
 		if err = db.Checkpoint(); err != nil {
 			return nil, err
 		}
+	}
+	// The store is durable under its temporary name; the path names
+	// it from here on.
+	if err = p.Install(); err != nil {
+		return nil, err
 	}
 	done = true
 	db.startLoop(opt)

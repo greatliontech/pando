@@ -1079,6 +1079,9 @@ func TestOpenRefusesAMetaWithAnImpossibleUnitSize(t *testing.T) {
 	if err := p.Commit(0); err != nil { // the first commit: slot A
 		t.Fatal(err)
 	}
+	if err := p.Install(); err != nil {
+		t.Fatal(err)
+	}
 	if err := p.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -1150,6 +1153,9 @@ func TestOpenRefusesTwoRottedSlotsByTheFilesExtent(t *testing.T) {
 		// The empty first commit: slot A written, the file exactly its
 		// meta region (a creation writes no slot of its own).
 		if err := p.Commit(0); err != nil {
+			t.Fatal(err)
+		}
+		if err := p.Install(); err != nil {
 			t.Fatal(err)
 		}
 		if err := p.Close(); err != nil {
@@ -1317,10 +1323,10 @@ func TestOpenKeepsTheVfsCapabilities(t *testing.T) {
 
 // TestCreateRefusedByTheDiskIsTheSpaceEdge pins the creation edge
 // before any pager exists: the disk refusing to create the store's
-// name, or to make the name durable at the directory barrier,
-// answers as ErrNoSpace, never a corruption verdict; a refused
-// creation leaves nothing at the path — the refused barrier's file
-// removed, so a later create is not refused by it (REQ-core-create).
+// file, to install it at its path, or to make the name durable at the
+// install's directory barrier, answers as ErrNoSpace, never a
+// corruption verdict; a refused creation leaves nothing at the path
+// and, once undone, nothing beside it (REQ-core-create).
 func TestCreateRefusedByTheDiskIsTheSpaceEdge(t *testing.T) {
 	refused := func(what string) error { return fmt.Errorf("%s: %w", what, syscall.ENOSPC) }
 	t.Run("create", func(t *testing.T) {
@@ -1332,22 +1338,52 @@ func TestCreateRefusedByTheDiskIsTheSpaceEdge(t *testing.T) {
 		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("a refused create left %v", err)
 		}
+		noTemporaries(t, path)
 	})
-	t.Run("directory-barrier", func(t *testing.T) {
-		path := filepath.Join(t.TempDir(), "db")
-		_, err := openOSVFS(path, true, osHooks{dirSync: func(string) error { return refused("fsync") }})
-		if !errors.Is(err, ErrNoSpace) || errors.Is(err, node.ErrCorrupt) {
-			t.Fatalf("a directory barrier the disk refused = %v, want ErrNoSpace and no verdict", err)
-		}
-		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("a creation refused at the directory barrier left %v", err)
-		}
-		p, err := Create(path, Options{poisonRecycled: true})
-		if err != nil {
-			t.Fatalf("the create after the refused barrier = %v: nothing was left to refuse it", err)
-		}
-		p.Close()
-	})
+	renames := 0
+	for _, arm := range []struct {
+		name  string
+		hooks osHooks
+	}{
+		// The first rename is the creation's probe; the install's is
+		// the one refused.
+		{"install", osHooks{rename: func(o, n string) error {
+			if renames++; renames == 1 {
+				return renameNoReplace(o, n)
+			}
+			return refused("rename")
+		}}},
+		{"directory-barrier", osHooks{dirSync: func(string) error { return refused("fsync") }}},
+	} {
+		t.Run(arm.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "db")
+			v, err := openOSVFS(path, true, arm.hooks)
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = v.Install()
+			if !errors.Is(err, ErrNoSpace) || errors.Is(err, node.ErrCorrupt) {
+				t.Fatalf("an install the disk refused = %v, want ErrNoSpace and no verdict", err)
+			}
+			// The caller's undo: the file removed under whatever name it
+			// holds by now — its own barrier refused by the same disk
+			// in the barrier arm, the unlink done all the same.
+			if err := v.Remove(); err != nil && !errors.Is(err, ErrNoSpace) {
+				t.Fatal(err)
+			}
+			v.Close()
+			if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("a creation refused at the %s left %v", arm.name, err)
+			}
+			noTemporaries(t, path)
+			p, err := Create(path, Options{poisonRecycled: true})
+			if err != nil {
+				t.Fatalf("the create after the refused one = %v: nothing was left to refuse it", err)
+			}
+			p.Remove()
+			p.Close()
+		})
+	}
 }
 
 // TestCommittedRunsAreCapacityCapped pins the serving contract the

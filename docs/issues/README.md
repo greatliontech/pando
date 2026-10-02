@@ -47,6 +47,12 @@ of its chunks; the active plan is docs/plans/consumer-asks.md.)
     retired; the paper design is in docs/specs/history-store.md and
     the build against it is what awaits scheduling. *Lands: user
     decision.*
+- **[corruption-verdict-size-split](corruption-verdict-size-split.md)**
+  — the verdict clause's size split (structure below the meta
+  region, the medium's above) was justified by a torn creation at the
+  path, which the create verb's install makes unreachable; retiring it
+  flips a verdict for a store that lost its one slot. *Lands: user
+  decision — retire the split, or keep it for hand-copied files.*
 - **[comparebench-pebble-arm-toolchain](comparebench-pebble-arm-toolchain.md)**
   — the comparison harness's pebble arm no longer builds on the
   current Go release (a swiss dependency's runtime linknames); the

@@ -62,9 +62,9 @@ write targets the slot NOT holding the newest valid state — the two
 slots hold the two most recent durable states, and recovery
 selects the valid slot with the higher `Seq`, slot A on a tie. A
 creation writes no slot: the store's first commit writes slot A,
-its second slot B, so a file holding no valid slot was never a store
-or is a creation that crashed before its first commit
-(REQ-core-create), and a sound store's slots never tie — the
+its second slot B, and the path names the file only once that commit
+is durable (REQ-core-create), so a file at a store path holding no
+valid slot was never a store; and a sound store's slots never tie — the
 alternation gives them distinct seqs — so the tie rule is the
 selection's determinism, not a state the engine produces.
 Slot layout (little-endian):

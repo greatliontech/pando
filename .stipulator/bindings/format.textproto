@@ -533,8 +533,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-format-file-head"
-  content_hash: "079736b6517b88dee88f14af5ad471f617f4498d153e0fadab8119ef10971655"
-  source_hash: "39aa2b3d4475e3d226bfc23d4644bb6ad6d154d8d62b4f79f0c0939dc1e851da"
+  content_hash: "4d79c5fdc5fbfd8687b8a52ea720056bd8844e60e94cac65468f50555fd0dc70"
+  source_hash: "143d1d420438c7533c725788e07f7c7f8a117b70da65ed18418d7c2c511d6f62"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/pager.TestCreatedStoreAlternatesFromSlotA"
   role: BINDING_ROLE_TESTS

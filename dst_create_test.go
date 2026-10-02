@@ -7,24 +7,26 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"testing/simulation"
 
 	"github.com/greatliontech/pando"
+	"github.com/greatliontech/pando/internal/pager"
 )
 
 // TestDSTCreateCrash: the power fails at every operation of a creation
-// — the exclusive create, the directory barrier, the initializer's
-// page writes, the data barrier, the slot write and its barrier (in
-// anchored sync, the checkpoint's) — and then inside the commits
-// after it. The contract (REQ-core-create): before Create returned,
-// the reboot finds no store — the path absent, or a file the open
-// refuses with the corruption verdict, which a create at the path is
-// refused by and a removal clears — or exactly the initializer's
-// state (its slot persisted early: an early commit, never a partial
-// one); once Create returned, the initializer's state at least, in
-// either sync mode. Under both crash policies.
+// — the temporary's create, the initializer's page writes, the data
+// barrier, the slot write and its barrier (in anchored sync, the
+// checkpoint's), the install's rename and the directory barrier —
+// and then inside the commits after it. The contract
+// (REQ-core-create): before Create returned, the reboot finds the
+// path absent — a create there serves, whatever temporary was left
+// beside it — or exactly the initializer's state (the install
+// persisted: a complete store, never a partial one, never a
+// corruption verdict); once Create returned, the initializer's state
+// at least, in either sync mode. Under both crash policies.
 func TestDSTCreateCrash(t *testing.T) {
 	const keys = 64
 	const after = 4
@@ -108,10 +110,11 @@ func TestDSTCreateCrash(t *testing.T) {
 						}()
 					})
 					// The creation's operations walked by the seeds: the
-					// create and the directory barrier, the initializer's
-					// page writes, the data barrier, the slot write and its
-					// barrier; the commits after it absorb the late cuts.
-					dstCut(t, seed, 0, 12*dstDiskLatency, progress.Load, 0, 1+after)
+					// temporary's create, the initializer's page writes, the
+					// data barrier, the slot write and its barrier, the
+					// install's rename and the directory barrier; the
+					// commits after it absorb the late cuts.
+					dstCut(t, seed, 0, 20*dstDiskLatency, progress.Load, 0, 1+after)
 					at := progress.Load()
 					runs.Add(1)
 					if at >= 1 {
@@ -138,29 +141,16 @@ func TestDSTCreateCrash(t *testing.T) {
 							if at != 0 {
 								t.Fatalf("Create returned, the reboot finds no file")
 							}
-							t.Log("the name never became durable")
-						case errors.Is(err, pando.ErrCorrupt):
-							if at != 0 {
-								t.Fatalf("Create returned, the reboot refuses the store: %v", err)
-							}
-							// The residue: a create is refused by it, a
-							// removal clears it, and the next create serves.
-							if db, err := pando.Create(dstPath, opt, nil); !errors.Is(err, fs.ErrExist) {
-								if db != nil {
-									db.Close()
-								}
-								t.Fatalf("Create over a torn creation's residue = %v, want fs.ErrExist", err)
-							}
-							if err := os.Remove(dstPath); err != nil {
-								t.Fatal(err)
-							}
+							// Nothing at the path; whatever temporary the crash
+							// left beside it refuses nothing: a create serves.
+							left, _ := filepath.Glob(pager.TempGlob(dstPath))
 							db, err := pando.Create(dstPath, opt, init)
 							if err != nil {
-								t.Fatalf("the create after the residue's removal: %v", err)
+								t.Fatalf("the create after a crashed creation (%d temporaries left): %v", len(left), err)
 							}
 							verify(t, db)
 							db.Close()
-							t.Logf("the torn creation refused: %v", err)
+							t.Logf("the install never became durable (%d temporaries left)", len(left))
 						default:
 							t.Fatalf("the reboot's open: %v", err)
 						}
@@ -173,10 +163,10 @@ func TestDSTCreateCrash(t *testing.T) {
 
 // TestDSTCreateUndoIsDurable: a creation whose initializer failed
 // has returned its error, and the power fails after — the undo's
-// unlink survives the reboot as the creation's name would have: the
-// path is absent, never a residue the caller was told is not there
-// (REQ-core-create). Before Create returned, the reboot may find the
-// residue the undo had not yet removed, but never a store: a failed
+// unlink of the temporary survives the reboot: nothing is left beside
+// the path, which named nothing throughout (REQ-core-create). Before
+// Create returned, the reboot may find the temporary the undo had not
+// yet removed — never anything at the path, never a store: a failed
 // initializer's batch publishes nothing.
 func TestDSTCreateUndoIsDurable(t *testing.T) {
 	errInit := errors.New("the initializer refused")
@@ -225,17 +215,17 @@ func TestDSTCreateUndoIsDurable(t *testing.T) {
 				}
 				simulation.Host("db", simulation.HostConfig{}, func() {
 					db, err := pando.Open(dstPath, pando.Options{MaxSize: 1 << 26})
-					switch {
-					case errors.Is(err, fs.ErrNotExist):
-						t.Logf("absent (cut at %d)", at)
-					case errors.Is(err, pando.ErrCorrupt) && at == 0:
-						t.Logf("the residue the undo had not removed: %v", err)
-					case err == nil:
-						db.Close()
-						t.Fatalf("a failed creation's file opened as a store (cut at %d)", at)
-					default:
-						t.Fatalf("the reboot's open (cut at %d): %v", at, err)
+					if !errors.Is(err, fs.ErrNotExist) {
+						if db != nil {
+							db.Close()
+						}
+						t.Fatalf("the reboot's open after a failed creation (cut at %d): %v, want fs.ErrNotExist", at, err)
 					}
+					left, _ := filepath.Glob(pager.TempGlob(dstPath))
+					if at >= 1 && len(left) != 0 {
+						t.Fatalf("Create returned its error, the reboot finds its temporary: %v", left)
+					}
+					t.Logf("absent (cut at %d, %d temporaries left)", at, len(left))
 				})
 			})
 		})

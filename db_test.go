@@ -2857,7 +2857,21 @@ type faultVFS struct {
 	// aim a failure at a commit's slot barrier from outside the pager.
 	skipSyncs atomic.Int64
 	// failRemove refuses the creation's undo — the file stays.
-	failRemove atomic.Bool
+	// failInstallBarrier refuses the install's directory barrier
+	// after its rename succeeded: the store is at its path, its name
+	// not durable.
+	failRemove         atomic.Bool
+	failInstallBarrier atomic.Bool
+}
+
+func (f *faultVFS) Install() error {
+	if err := f.VFS.Install(); err != nil {
+		return err
+	}
+	if f.failInstallBarrier.Load() {
+		return fmt.Errorf("injected: %w", syscall.ENOSPC)
+	}
+	return nil
 }
 
 func (f *faultVFS) Remove() error {

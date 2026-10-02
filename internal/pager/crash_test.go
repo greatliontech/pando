@@ -390,6 +390,9 @@ func (v *memVFS) Close() error { return nil }
 // Remove records the creation's undo; the model has no name to unlink.
 func (v *memVFS) Remove() error { v.removed = true; return nil }
 
+// Install is a no-op: the model has no path to publish under.
+func (v *memVFS) Install() error { return nil }
+
 // corrupt flips one byte in BOTH layers — the only sound way to model
 // at-rest damage now that mappings alias the volatile layer; a
 // single-layer flip would silently test nothing.
@@ -635,8 +638,10 @@ func crashScheduleLap(t *testing.T, unitSize int) {
 				}
 			}
 			// Reboot from the durable image and recover — through Open:
-			// a 0-byte image is a creation that never committed, which
-			// the reboot refuses rather than creates over.
+			// a 0-byte image (the model's crash before the first slot;
+			// at an OS path the install keeps such a file off it) is
+			// no store, which the reboot refuses rather than creates
+			// over.
 			rv := v.reboot()
 			rp, err := Open("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: rv})
 			if err != nil {

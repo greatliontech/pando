@@ -172,10 +172,9 @@ func TestSlotBarrierRefusalLatchesWithItsCause(t *testing.T) {
 // TestCreationRefusalLeavesNoResidue pins the disk's edge at
 // creation: a fresh store whose initializing commit the disk refuses
 // — its slot write, its data barrier, its slot barrier — fails to
-// create with ErrNoSpace and leaves nothing behind: the file removed,
-// so the next create, with room, is refused by nothing. A crash-torn
-// creation is the malformed file the open judges; this is not that
-// (REQ-reclaim-space-edges, REQ-core-create).
+// create with ErrNoSpace and leaves nothing behind: the temporary
+// removed, nothing ever at the path, so the next create, with room,
+// is refused by nothing (REQ-reclaim-space-edges, REQ-core-create).
 func TestCreationRefusalLeavesNoResidue(t *testing.T) {
 	for _, arm := range []struct {
 		name   string
@@ -184,6 +183,10 @@ func TestCreationRefusalLeavesNoResidue(t *testing.T) {
 		{"slot-write", func(fv *faultVFS) { fv.failWrites.Store(true) }},
 		{"data-barrier", func(fv *faultVFS) { fv.failSyncSpace.Store(true) }},
 		{"slot-barrier", func(fv *faultVFS) { fv.skipSyncs.Store(1); fv.failSyncSpace.Store(true) }},
+		// The install's directory barrier refused after its rename:
+		// the undo removes the store from the path it reached — a
+		// caller told the creation failed never meets its store.
+		{"install-barrier", func(fv *faultVFS) { fv.failInstallBarrier.Store(true) }},
 	} {
 		t.Run(arm.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "db")
@@ -204,6 +207,7 @@ func TestCreationRefusalLeavesNoResidue(t *testing.T) {
 			if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
 				t.Fatalf("a creation the disk refused left %v", err)
 			}
+			noTemporaries(t, path)
 			db, err = Create(path, Options{}, nil)
 			if err != nil {
 				t.Fatalf("the create after the refused creation = %v: the refusal left something behind", err)
@@ -213,9 +217,10 @@ func TestCreationRefusalLeavesNoResidue(t *testing.T) {
 	}
 	t.Run("undo-refused", func(t *testing.T) {
 		// The undo itself refused: the creation's error names both
-		// the refusal and the residue it could not remove; the next
-		// open judges that residue malformed, the next create is
-		// refused by it.
+		// the refusal and the temporary it could not remove; the
+		// temporary stays beside the path, which names nothing — the
+		// next open finds it absent and the next create is refused by
+		// nothing.
 		path := filepath.Join(t.TempDir(), "db")
 		osv, err := pager.CreateOSVFS(path)
 		if err != nil {
@@ -232,20 +237,20 @@ func TestCreationRefusalLeavesNoResidue(t *testing.T) {
 		if !errors.Is(err, ErrNoSpace) || !strings.Contains(err.Error(), "removing the refused creation") {
 			t.Fatalf("a creation whose undo was refused = %v, want ErrNoSpace naming the residue", err)
 		}
-		db, err = Open(path, Options{})
-		if err == nil {
-			db.Close()
-			t.Fatal("the residue of a refused undo opened")
-		}
-		if !errors.Is(err, ErrCorrupt) || !errors.Is(err, ErrStructure) {
-			t.Fatalf("the open over the residue = %v, want the torn creation's structure verdict", err)
-		}
-		if db, err := Create(path, Options{}, nil); !errors.Is(err, fs.ErrExist) {
+		if db, err := Open(path, Options{}); !errors.Is(err, fs.ErrNotExist) {
 			if db != nil {
 				db.Close()
 			}
-			t.Fatalf("the create over the residue = %v, want fs.ErrExist", err)
+			t.Fatalf("the open beside a refused undo = %v, want fs.ErrNotExist", err)
 		}
+		if left, _ := filepath.Glob(pager.TempGlob(path)); len(left) != 1 {
+			t.Fatalf("the refused undo's temporary: %v, want exactly one beside the path", left)
+		}
+		db, err = Create(path, Options{}, nil)
+		if err != nil {
+			t.Fatalf("the create beside the residue = %v: the temporary refuses nothing", err)
+		}
+		db.Close()
 	})
 }
 

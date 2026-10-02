@@ -42,9 +42,11 @@ func TestOpenRefusesWhenTheLockCannotBeTaken(t *testing.T) {
 	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("the refused creation left %v", err)
 	}
+	noTemporaries(t, path)
 	v, err = CreateOSVFS(path)
 	if err != nil {
 		t.Fatalf("create after the refused one: %v", err)
 	}
+	v.Remove()
 	v.Close()
 }

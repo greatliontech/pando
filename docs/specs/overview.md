@@ -110,37 +110,48 @@ death — and an open that cannot take that lock for any reason refuses.
 > observe it.
 
 **REQ-core-create** (behavior): Creating a store MUST make a fresh
-store at a path that does not exist — the file created exclusively,
-the store lock taken before any byte is written, the name made
-durable by a directory barrier — run the caller's initializer as
-the store's first committed update, and return the open handle only
-once that commit is durable, in either sync mode, no commit
-preceding it; where the file holds no valid meta slot before that
-commit, so a crash anywhere before it leaves nothing an open accepts
-as a store — the path absent, or a file the open refuses with the
-corruption verdict; an initializer that fails, or a creation refused
-at any step, leaves the path absent and returns the failure; a path
-that exists, whatever it holds, is refused with a typed error before
-anything is written, the single-open exclusion covering the
-creation; and opening a store never creates one — a missing path is
+store at a path that does not exist — the file created exclusively
+under a temporary name beside the path, the store lock taken before
+any byte is written — run the caller's initializer as the store's
+first committed update, make that commit durable in either sync
+mode, no commit preceding it, and only then install the file at the
+path by an exclusive rename and make the name durable by a directory
+barrier, returning the open handle; where the path names nothing
+before the install — an open racing the creation finds it absent,
+never a file that is not yet a store — so a crash before the install
+leaves nothing at the path, at most the temporary beside it, which
+no open or creation is refused by; an initializer that fails, or a
+creation refused at any step, removes the temporary and returns the
+failure; a path that exists, whatever it holds, is refused with a
+typed error before anything is written, and of concurrent creations
+of one path exactly one installs, the others refused with that
+error; and opening a store never creates one — a missing path is
 refused with a typed error.
 
-> The exclusivity, the directory barrier and the first commit under
-> the commit protocol are what only the engine can do soundly at the
-> store path; a consumer building a store at a temporary name and
-> installing it by an exclusive link re-derives them with a residue
-> class of its own (a partial temporary, a second link aliasing the
-> live store) and a hard-link requirement on the directory. The
-> creation writes no slot of its own because the first commit's
-> slot is the one fact that makes the file a store: a consumer that
-> stamps its identity in the initializer never meets a store at its
-> path it did not make. An open that created would turn a missing or
-> mistaken path into an empty store that reads as success. The
-> residue of a creation the power failed is a file the open refuses
-> by the corruption verdict; the engine cannot tell a first commit
-> torn in its slot after its pages landed from a one-commit store
-> whose slot rotted, so the file's removal is the caller's — a
-> caller never told the creation returned.
+> The exclusivity of the path, the install as one rename made
+> durable, and the first commit under the commit protocol before
+> anything is installed are what only the engine can do soundly; a
+> consumer building a store at a temporary name and installing it by
+> an exclusive link re-derives them with a second link aliasing the
+> live store until unlinked and a hard-link requirement on the
+> directory. The
+> creation writes no slot of its own because the first commit's slot
+> is the one fact that makes the file a store, and the path names
+> the file only once that slot is durable: a consumer that stamps its
+> identity in the initializer never meets a store at its path it did
+> not make, and an opener never judges a creation in flight. The
+> install is a rename with no replacement (EEXIST when the path
+> exists), never a replacing rename — which would lose an earlier
+> installer's valid store — and never a second link, so no residue
+> ever aliases the live store; a filesystem without the exclusive
+> form refuses the creation, typed as unsupported and before the
+> initializer runs (the install's rename is probed at the creation).
+> The temporary is named `.<name>.create-<random>` beside the path —
+> the name's first 200 bytes, so a store name up to the filesystem's
+> limit still creates: a crash can leave one, as space, and its
+> removal is an operator's — the engine cannot tell a leftover from
+> a creation in flight. An open that created would turn a missing or
+> mistaken path into an empty store that reads as success.
 
 **REQ-core-recovery** (behavior): Opening a database after a crash MUST
 either yield the state of the most recent durable commit, with no log
@@ -215,14 +226,12 @@ not a well-formed page, record or file — the format violated, or an
 invariant the engine's own structure should have upheld failed —
 where a non-empty file in which no slot carries the store's magic
 is malformed, and one whose slots carry it but none verifies is
-malformed when the file is no larger than its meta region (a first
-commit torn in its slot: nothing durable is lost) and the medium's
-when it is larger (a durable slot was changed); a consumer's
-errors.Is reaches all three — a first commit torn in its slot after
-its pages landed reads as the medium's too, which nothing in the
-file can tell apart. An empty file is malformed like any
-file in which no slot carries the magic — a creation that crashed
-before its first commit, nothing in it ever durable
+malformed when the file is no larger than its meta region (nothing
+durable past the meta region is lost) and the medium's when it is
+larger (a durable slot was changed); a consumer's errors.Is reaches
+all three. An empty file is malformed like any file in which no slot
+carries the magic — never a store, nothing in it ever durable; a
+store being created is absent from its path until it is one
 (REQ-core-create); an absent path is refused as absent, never
 created.
 The verdict is the engine's only answer to bytes it cannot parse: no

@@ -432,22 +432,23 @@ var ErrPageDigest = fmt.Errorf("%w: page", node.ErrDigest)
 
 // Open maps the EXISTING store at path and recovers the most recent
 // durable commit; a missing path is refused (fs.ErrNotExist), never
-// created, and a file holding no valid meta slot — never a store, or
-// a creation that crashed before its first commit — is refused with
-// the structure verdict. Create is the creating verb.
+// created, and a file holding no valid meta slot — never a store —
+// is refused with the structure verdict. Create is the creating verb.
 func Open(path string, opt Options) (*Pager, error) {
 	return open(path, opt, false)
 }
 
-// Create makes a fresh store at path: the file created exclusively (a
-// path that exists is refused with fs.ErrExist before anything is
-// written), locked as Open locks, its name made durable, and NO meta
-// slot written — the pager's first Commit writes slot A and is what
-// makes the file a store; until then an open refuses it, so a crash
-// before that commit leaves nothing an open accepts
-// (REQ-core-create). A creation refused at any step removes the file.
-// Over an injected VFS the file must be empty; Remove is the caller's
-// undo once the pager is open.
+// Create makes a fresh store for path: a path that exists is refused
+// with fs.ErrExist before anything is written; the file is created
+// exclusively under a temporary name beside the path and locked as
+// Open locks, and NO meta slot is written — the pager's first Commit
+// writes slot A and is what makes the file a store. The path names
+// nothing until the caller's Install publishes the file there, after
+// that commit is durable, so an open racing the creation finds the
+// path absent and a crash before the install leaves nothing at it
+// (REQ-core-create). A creation refused at any step removes the
+// file; Remove is the caller's undo once the pager is open. Over an
+// injected VFS the file must be empty.
 func Create(path string, opt Options) (*Pager, error) {
 	return open(path, opt, true)
 }
@@ -561,8 +562,9 @@ func open(path string, opt Options, fresh bool) (*Pager, error) {
 // initCreated adopts the empty state of a just-created file without
 // writing a slot: the first Commit writes slot A (the alternation
 // starts as if slot B were the last written), and only that commit
-// makes the file a store — a creation that crashes before it holds no
-// valid slot, exactly what recover refuses. No truncation either: the
+// makes the file a store — before it the file holds no valid slot,
+// exactly what recover refuses, and the path names it only once the
+// caller installs it. No truncation either: the
 // first commit's grow sizes the file, and a 0-byte file reads as two
 // zero slots.
 func (p *Pager) initCreated() {
@@ -618,16 +620,16 @@ func (p *Pager) recover() error {
 		}
 		// Two pieces of evidence decide the kind: no slot carrying
 		// the store's magic is a file that was never a store — the
-		// structure's, whatever its size (a creation that crashed
-		// before its first commit's slot reached the platter reads
-		// so, an empty file included: every byte past the meta region
-		// is zero-filled by readAt); a slot carrying it but none
-		// verifying is a torn first commit when the file is no larger
-		// than the meta region (nothing durable is lost: every page is
-		// allocated past it) — the structure's — and a durable slot
-		// changed when it is larger — the medium's, which a first
-		// commit torn in its slot after its pages landed cannot be
-		// told from.
+		// structure's, whatever its size (an empty file included:
+		// every byte past the file's end is zero-filled by readAt); a
+		// slot carrying it but none verifying is the structure's when
+		// the file is no larger than the meta region (nothing durable
+		// past it is lost: every page is allocated past it) and the
+		// medium's when it is larger (a durable slot was changed). An
+		// installed store always had a durable slot, so at its path
+		// the first case is bytes that were never the engine's or a
+		// store that lost its one slot; an injected file may hold a
+		// first commit torn before its slot.
 		kind := node.ErrStructure
 		if magic && p.fileSize > metaBytes {
 			kind = node.ErrDigest
@@ -2226,10 +2228,15 @@ func (p *Pager) Abort() {
 	p.recycle()
 }
 
-// Remove unlinks the store file by name while the pager still holds
-// it open and locked — a creation's undo, before Close: nothing the
-// pager published is kept, and no window exists in which the path
-// names an unlocked non-store.
+// Install publishes a created store at its path (VFS.Install): the
+// first commit must be durable, since the path names a store from
+// the install on. fs.ErrExist when a concurrent creation won; a disk
+// refusal classed as the write and barrier paths class theirs.
+func (p *Pager) Install() error { return classSpace(p.f.Install()) }
+
+// Remove unlinks the store file under its current name while the
+// pager still holds it open and locked — a creation's undo, before
+// Close: nothing the pager published is kept.
 func (p *Pager) Remove() error { return p.f.Remove() }
 
 // Close unmaps and closes the file. Open batches are discarded; in
