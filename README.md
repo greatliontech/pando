@@ -43,8 +43,8 @@ tier uses, under the godst toolchain (`testing/simulation`, the
 
 - Declare a host, give its disk a per-operation latency
   (`simulation.SlowDisk`) so every commit's I/O spans virtual
-  time, open the store inside it and run the workload on its own
-  goroutine.
+  time, create the store inside it (`Create`; `Open` opens an
+  existing store only) and run the workload on its own goroutine.
 - Place the crash from the test goroutine: sleep to the point the
   schedule wants — any point after a closure returned and before
   its Update returned lands inside that commit's I/O, wherever the

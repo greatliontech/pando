@@ -13,7 +13,9 @@ Found while switching the pando arm's fresh opens to the create verb
 (the comparebench module is outside the root `go test ./...`, so
 nothing in the gate chain builds it).
 
-Lands: when a chunk of the active plan or an open issue names a
-comparebench measurement (checkable at a triage gate by grep over
-the plan and the ledger); the gate's test of the state itself is
-`cd comparebench && go build ./...`, red until the lift lands.
+Lands: when a chunk of the active plan, or an issue being folded,
+requires a NEW pebble-arm run — a pair against pebble that the
+results corpus does not already hold (checkable at a triage gate:
+the chunk's or issue's text asks for the measurement, and
+`cd comparebench && go build ./...` is red). Past measurements that
+only cite the corpus do not fire it.

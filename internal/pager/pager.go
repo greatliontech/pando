@@ -527,12 +527,18 @@ func open(path string, opt Options, fresh bool) (*Pager, error) {
 	} else if err := p.recover(); err != nil {
 		return nil, err
 	}
-	// The mapping must cover the recovered state: a MaxSize below the
-	// durable frontier could neither serve reads (a page dereference
-	// would run past the mapping) nor hints — REQ-core-recovery's
-	// yield-or-fail means this misconfiguration fails Open cleanly.
+	// The mapping must cover the frontier — the recovered one, or a
+	// fresh file's meta region: a MaxSize below it could neither
+	// serve reads (a page dereference would run past the mapping)
+	// nor hints — REQ-core-recovery's yield-or-fail fails the open
+	// cleanly, and a creation so refused leaves no file
+	// (REQ-core-create, REQ-reclaim-space-edges).
 	if need := int64(p.highWater) * int64(p.unitSize); need > p.maxSize {
-		return nil, fmt.Errorf("%w: the recovered frontier of %d pages needs %d bytes, MaxSize %d", ErrMaxSize, p.highWater, need, p.maxSize)
+		what := "recovered frontier"
+		if fresh {
+			what = "fresh file's meta region"
+		}
+		return nil, fmt.Errorf("%w: the %s of %d pages needs %d bytes, MaxSize %d", ErrMaxSize, what, p.highWater, need, p.maxSize)
 	}
 	if p.m, err = v.Map(p.maxSize); err != nil {
 		return nil, err

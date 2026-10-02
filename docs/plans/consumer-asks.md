@@ -2,10 +2,10 @@
 
 Source: the closed docs/issues entries single-open-enforcement,
 consumer-tree-enumeration, tree-config-readback,
-consumer-health-signal-contract, consumer-corruption-sentinel and
-consumer-crash-fault-seam (recovery: `git log --all --
-docs/issues/<name>.md`; the engine-side entries protodb's
-consumption contract filed), plus
+consumer-health-signal-contract, consumer-corruption-sentinel,
+consumer-crash-fault-seam and consumer-create-exclusive (recovery:
+`git log --all -- docs/issues/<name>.md`; the engine-side entries
+protodb's consumption contract filed), plus
 the engine-derived clone verb, unified with the consolidation
 ledger's remainder and every issue whose landing derives from first
 principles. Each chunk is one change set: Spec-first, the loop, DST
@@ -177,10 +177,9 @@ protodb's hard blocks are 8 and 9; 11 shapes a protodb decision.
       over an offline copy of a closed store; the clause over a clone
       recorded as a spec-tier invariant landing with chunk 11; the
       build-tag pattern documented for consumers
-      (the closed consumer-crash-fault-seam entry, promoted then
-      deleted at the chunk's close-out).
-- [ ] 10. The exclusive create verb
-      (docs/issues/consumer-create-exclusive.md): a root requirement
+      (the closed consumer-crash-fault-seam entry).
+- [x] 10. The exclusive create verb
+      (the closed consumer-create-exclusive entry): a root requirement
       that Create makes a fresh store at a path that does not exist —
       the file created exclusively, the store lock taken, an
       initializing closure run as the store's first committed Update

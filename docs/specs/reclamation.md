@@ -363,10 +363,13 @@ where it detects such a filesystem by type and where the consumer
 declares one it cannot see — `Windows` off — and the window path
 only where a consumer guarantees the space or accepts the fault,
 any other policy value refused at open); at creation
-or recovery the open failing with it, a refused creation leaving no
-file a later open judges corrupt — and the mapping bound's
-(`ErrMaxSize`) at the batch's commit likewise, and at an open whose
-recovered frontier exceeds its bound as a configuration refusal;
+the create failing with it, the path left absent
+(REQ-core-create), and at recovery the open failing with it — and
+the mapping bound's
+(`ErrMaxSize`) at the batch's commit likewise, and at a creation or
+an open whose frontier — the fresh file's meta region, or the
+recovered one — exceeds its bound as a configuration refusal, the
+creation's path left absent;
 neither latches, except a refusal met by the slot write or its
 barrier, which is the fault latch's — `ErrFaulted` wrapping the
 edge's error — as the failed-barrier clause states.

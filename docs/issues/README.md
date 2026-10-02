@@ -8,11 +8,6 @@ of its chunks; the active plan is docs/plans/consumer-asks.md.)
 - **protodb consumption asks** (the engine-side work-queue entries
   protodb's consumption contract filed, each re-derived from the
   layering axiom before slotting; docs/plans/consumer-asks.md):
-  - **[consumer-create-exclusive](consumer-create-exclusive.md)** —
-    a Create verb: the fresh store created exclusively, locked,
-    initialized by a first committed Update and installed by the
-    engine, so a consumer's identity stamp needs no temp name, no
-    residue class and no hard-link requirement. *Lands: 10.*
   - **[consumer-admission-level-signals](consumer-admission-level-signals.md)**
     — capacity denominators beside WriteBacklog and MaxSize, and a
     lock-free write-pressure read, so a consumer can derive a
@@ -55,9 +50,10 @@ of its chunks; the active plan is docs/plans/consumer-asks.md.)
 - **[comparebench-pebble-arm-toolchain](comparebench-pebble-arm-toolchain.md)**
   — the comparison harness's pebble arm no longer builds on the
   current Go release (a swiss dependency's runtime linknames); the
-  pando arm does. *Lands: when a chunk of the active plan or an open
-  issue names a comparebench measurement (checkable by grep; the
-  state's test: `cd comparebench && go build ./...`).*
+  pando arm does. *Lands: when a chunk of the active plan, or an
+  issue being folded, requires a new pebble-arm run the results
+  corpus does not hold (checkable at triage; the state's test:
+  `cd comparebench && go build ./...`).*
 - **[lenient-drop-of-a-damaged-tree](lenient-drop-of-a-damaged-tree.md)**
   — a retirement refuses a run past the readable extent, or (without
   checksums) one whose reference and head disagree, so a tree with
