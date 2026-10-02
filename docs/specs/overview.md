@@ -225,15 +225,16 @@ bytes (the medium changed them), or `ErrStructure`, the bytes are
 not a well-formed page, record or file — the format violated, or an
 invariant the engine's own structure should have upheld failed —
 where a non-empty file in which no slot carries the store's magic
-is malformed, and one whose slots carry it but none verifies is
-malformed when the file is no larger than its meta region (nothing
-durable past the meta region is lost) and the medium's when it is
-larger (a durable slot was changed); a consumer's errors.Is reaches
-all three. An empty file is malformed like any file in which no slot
-carries the magic — never a store, nothing in it ever durable; a
-store being created is absent from its path until it is one
-(REQ-core-create); an absent path is refused as absent, never
-created.
+is malformed, and one whose slots carry it — whatever their version
+bytes — but none verifies is the medium's (a store at its path always
+holds a durable verifying slot, its first commit before the install
+and then one slot per commit with the sibling untouched, and a crash
+tears only the slot being replaced, so none verifying means a durable
+slot was changed); a consumer's errors.Is reaches all three. An empty
+file is malformed like any file in which no slot carries the magic —
+never a store, nothing in it ever durable; a store being created is
+absent from its path until it is one (REQ-core-create); an absent path
+is refused as absent, never created.
 The verdict is the engine's only answer to bytes it cannot parse: no
 content of a page, record or file, however it rotted — before its
 verification or after it, under a reader, a writer or a walk — makes the

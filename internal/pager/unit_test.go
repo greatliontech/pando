@@ -1103,14 +1103,15 @@ func TestOpenRefusesAMetaWithAnImpossibleUnitSize(t *testing.T) {
 	}
 }
 
-// TestOpenRefusesTwoRottedSlotsByTheFilesExtent pins the open's
-// verdict on a store with no verifying meta slot: one that committed
-// grew past its meta region, so both slots failing their digests is
-// the medium's — a durable slot was changed; one no larger than its
-// meta region lost nothing durable — a first commit torn in its slot
-// (the magic in slot A, slot B never written) — and refuses as the
-// structure's.
-func TestOpenRefusesTwoRottedSlotsByTheFilesExtent(t *testing.T) {
+// TestOpenRefusesTwoRottedSlotsAsTheMediums pins the open's verdict
+// on a store with no verifying meta slot: whatever its size — one
+// that committed and grew past its meta region, or one holding only
+// its empty first commit — and whatever rotted — a slot's body, or
+// its version bytes to zero — both slots failing is the medium's: a
+// store at its path always holds a durable verifying slot and a
+// crash tears only the slot being replaced, so none verifying means
+// a durable slot was changed.
+func TestOpenRefusesTwoRottedSlotsAsTheMediums(t *testing.T) {
 	t.Run("committed", func(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "db")
 		p, err := openOrCreate(path, Options{poisonRecycled: true})
@@ -1144,7 +1145,7 @@ func TestOpenRefusesTwoRottedSlotsByTheFilesExtent(t *testing.T) {
 			t.Fatalf("open over two rotted slots of a committed store = %v, want the digest verdict", err)
 		}
 	})
-	t.Run("torn-first-commit", func(t *testing.T) {
+	t.Run("one-slot-store", func(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "db")
 		p, err := Create(path, Options{poisonRecycled: true})
 		if err != nil {
@@ -1171,19 +1172,54 @@ func TestOpenRefusesTwoRottedSlotsByTheFilesExtent(t *testing.T) {
 		if _, ok := file.DecodeMeta(raw[file.SlotBOffset:]); ok {
 			t.Fatal("fixture: slot B holds a valid meta after the first commit; the creation wrote one")
 		}
-		// Slot A torn past its magic and version; slot B was never written.
-		for i := 12; i < file.SlotSize; i++ {
-			raw[i] = 0
-		}
+		// Slot A changed past its magic and version; slot B was never
+		// written.
+		raw[20] ^= 0xFF
 		if file.ClassifyMeta(raw[:file.SlotSize]) != file.FormatVersion {
-			t.Fatal("fixture: the torn slot should still classify as the current version")
+			t.Fatal("fixture: the changed slot should still classify as the current version")
 		}
 		if err := os.WriteFile(path, raw, 0o644); err != nil {
 			t.Fatal(err)
 		}
 		_, err = Open(path, Options{poisonRecycled: true})
-		if !errors.Is(err, node.ErrCorrupt) || !errors.Is(err, node.ErrStructure) {
-			t.Fatalf("open over a torn first commit = %v, want the structure verdict", err)
+		if !errors.Is(err, node.ErrCorrupt) || !errors.Is(err, node.ErrDigest) {
+			t.Fatalf("open over a one-slot store whose slot changed = %v, want the digest verdict", err)
+		}
+	})
+	t.Run("version-bytes-zeroed", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "db")
+		p, err := Create(path, Options{poisonRecycled: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := p.Commit(0); err != nil {
+			t.Fatal(err)
+		}
+		if err := p.Install(); err != nil {
+			t.Fatal(err)
+		}
+		if err := p.Close(); err != nil {
+			t.Fatal(err)
+		}
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Slot A's version field zeroed: the magic stands, the slot
+		// classifies as no version — damage, never bytes that were
+		// never a slot.
+		for i := 8; i < 12; i++ {
+			raw[i] = 0
+		}
+		if !file.HasMagic(raw) || file.ClassifyMeta(raw) != 0 {
+			t.Fatal("fixture: the slot should carry the magic and classify as no version")
+		}
+		if err := os.WriteFile(path, raw, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_, err = Open(path, Options{poisonRecycled: true})
+		if !errors.Is(err, node.ErrCorrupt) || !errors.Is(err, node.ErrDigest) {
+			t.Fatalf("open over a slot whose version bytes rotted = %v, want the digest verdict", err)
 		}
 	})
 }

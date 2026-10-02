@@ -107,6 +107,13 @@ func ClassifyMeta(src []byte) (version uint32) {
 	return binary.LittleEndian.Uint32(src[8:])
 }
 
+// HasMagic reports whether src opens with the store's magic — the
+// one fact that separates bytes that were never a slot from a slot
+// whose version field is damaged (ClassifyMeta answers 0 for both).
+func HasMagic(src []byte) bool {
+	return len(src) >= 8 && [8]byte(src[0:8]) == magic
+}
+
 // DecodeMeta parses one CURRENT-version slot; ok is false for a
 // missing, foreign, torn, or other-version slot. Verification is
 // dispatched by version — one family per version, XXH3-64 for v1.

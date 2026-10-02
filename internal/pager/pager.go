@@ -611,27 +611,30 @@ func (p *Pager) recover() error {
 		// its version bytes must not mask a valid sibling slot.
 		magic := false
 		for _, slot := range [][]byte{a, b} {
-			switch ver := file.ClassifyMeta(slot); {
-			case ver != 0 && ver != file.FormatVersion:
+			if ver := file.ClassifyMeta(slot); ver != 0 && ver != file.FormatVersion {
 				return fmt.Errorf("pager: unrecognized format version %d", ver)
-			case ver == file.FormatVersion:
+			}
+			// The magic alone, whatever the version field: a slot
+			// whose version bytes rotted to zero is damage, not bytes
+			// that were never a slot (REQ-format-file-head).
+			if file.HasMagic(slot) {
 				magic = true
 			}
 		}
-		// Two pieces of evidence decide the kind: no slot carrying
+		// One piece of evidence decides the kind: no slot carrying
 		// the store's magic is a file that was never a store — the
 		// structure's, whatever its size (an empty file included:
 		// every byte past the file's end is zero-filled by readAt); a
-		// slot carrying it but none verifying is the structure's when
-		// the file is no larger than the meta region (nothing durable
-		// past it is lost: every page is allocated past it) and the
-		// medium's when it is larger (a durable slot was changed). An
-		// installed store always had a durable slot, so at its path
-		// the first case is bytes that were never the engine's or a
-		// store that lost its one slot; an injected file may hold a
-		// first commit torn before its slot.
+		// slot carrying it but none verifying is the medium's — a
+		// store at its path always holds a durable verifying slot
+		// (its first commit before the install, then one slot per
+		// commit with the sibling untouched) and a crash tears only
+		// the slot being replaced, so no verifying slot means a
+		// durable slot was changed. (An injected file may hold a
+		// first commit torn before its slot; it reads as the medium's
+		// too, the one answer the clause gives a magic-bearing slot.)
 		kind := node.ErrStructure
-		if magic && p.fileSize > metaBytes {
+		if magic {
 			kind = node.ErrDigest
 		}
 		return fmt.Errorf("%w: %w", kind, err)

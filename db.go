@@ -34,10 +34,10 @@ var ErrFaulted = pager.ErrFaulted
 // a well-formed page, record or file — the format violated, or an
 // invariant the engine's own structure should have upheld failed; a
 // file in which no slot carries the store's magic is malformed, and
-// one whose slots carry it but none verifies is malformed when the
-// file is no larger than its meta region (a creation torn before it
-// was durable, or a store holding nothing: nothing durable is lost)
-// and the medium's when it is larger (a durable slot was changed).
+// one whose slots carry it (whatever their version bytes) but none
+// verifies is the medium's: a store at its path always holds a
+// durable verifying slot, and a crash tears only the slot being
+// replaced, so none verifying means a durable slot was changed.
 // Every verdict wraps one of the two. A configuration the file cannot
 // serve (another unit size, a mapping bound below its frontier, a
 // format version other than this engine's) is refused without a

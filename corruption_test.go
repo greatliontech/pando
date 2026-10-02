@@ -1193,3 +1193,48 @@ func TestScrubServesNoRecordOfAMalformedRegistryLeaf(t *testing.T) {
 		})
 	}
 }
+
+// TestAStoreThatLostItsOneSlotIsTheMediums pins the verdict's one
+// rule for a magic-bearing slot: a store holding only its empty first
+// commit — nothing past the meta region — whose slot A is changed on
+// the platter, in its body or in its version bytes, is refused as the
+// medium's (ErrDigest), never as malformed: a store at its path always
+// holds a durable verifying slot, and a crash tears only the slot
+// being replaced (REQ-core-corruption-verdict, REQ-core-create).
+func TestAStoreThatLostItsOneSlotIsTheMediums(t *testing.T) {
+	for _, arm := range []struct {
+		name string
+		rot  func(raw []byte)
+	}{
+		{"body", func(raw []byte) { raw[20] ^= 0xFF }},
+		{"version-bytes", func(raw []byte) { clear(raw[8:12]) }},
+	} {
+		t.Run(arm.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "db.pando")
+			db, err := Create(path, Options{}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			raw, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(raw) != 2*4096 {
+				t.Fatalf("fixture: the one-slot store is %d bytes, want exactly its meta region", len(raw))
+			}
+			arm.rot(raw)
+			if err := os.WriteFile(path, raw, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			db, err = Open(path, Options{})
+			if err == nil {
+				db.Close()
+				t.Fatal("a store whose one slot changed opened")
+			}
+			verdictIs(t, "a store that lost its one slot", err, ErrDigest)
+		})
+	}
+}
