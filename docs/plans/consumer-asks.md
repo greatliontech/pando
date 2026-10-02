@@ -2,9 +2,9 @@
 
 Source: the closed docs/issues entries single-open-enforcement,
 consumer-tree-enumeration, tree-config-readback,
-consumer-health-signal-contract and consumer-corruption-sentinel
-(recovery: `git log --all -- docs/issues/<name>.md`) and the open
-one, consumer-crash-fault-seam.md (the engine-side entries protodb's
+consumer-health-signal-contract, consumer-corruption-sentinel and
+consumer-crash-fault-seam (recovery: `git log --all --
+docs/issues/<name>.md`; the engine-side entries protodb's
 consumption contract filed), plus
 the engine-derived clone verb, unified with the consolidation
 ledger's remainder and every issue whose landing derives from first
@@ -169,7 +169,7 @@ protodb's hard blocks are 8 and 9; 11 shapes a protodb decision.
       a View closure's writes. Stats doc restated from the spec;
       deterministic tests per clause; box pair for the Update-path
       counter.
-- [ ] 9. The consumer simulation contract: the spec states that a
+- [x] 9. The consumer simulation contract: the spec states that a
       consumer's simulation drives the real engine through the
       host-level machinery with no engine hooks — what it may assume
       over the durable image (REQ-core-recovery, the anchored bound),
@@ -177,7 +177,7 @@ protodb's hard blocks are 8 and 9; 11 shapes a protodb decision.
       over an offline copy of a closed store; the clause over a clone
       recorded as a spec-tier invariant landing with chunk 11; the
       build-tag pattern documented for consumers
-      (docs/issues/consumer-crash-fault-seam.md promoted then
+      (the closed consumer-crash-fault-seam entry, promoted then
       deleted at the chunk's close-out).
 - [ ] 10. The exclusive create verb
       (docs/issues/consumer-create-exclusive.md): a root requirement

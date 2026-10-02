@@ -8,10 +8,6 @@ of its chunks; the active plan is docs/plans/consumer-asks.md.)
 - **protodb consumption asks** (the engine-side work-queue entries
   protodb's consumption contract filed, each re-derived from the
   layering axiom before slotting; docs/plans/consumer-asks.md):
-  - **[consumer-crash-fault-seam](consumer-crash-fault-seam.md)** —
-    the host-level simulation is the seam, no engine hooks; the
-    contract statement rides the disk-fault DST axes that pin what
-    it states. *Lands: 9.*
   - **[consumer-create-exclusive](consumer-create-exclusive.md)** —
     a Create verb: the fresh store created exclusively, locked,
     initialized by a first committed Update and installed by the
