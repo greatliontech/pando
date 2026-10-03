@@ -2137,14 +2137,20 @@ func classSpace(err error) error {
 	return err
 }
 
-// pwrite and sync are the pager's only write and barrier: every
-// site goes through them (a lint keeps it so), and they name the
-// disk's refusal under ErrNoSpace at this one place
+// pwrite and sync are the pager's write and barrier over its own
+// file, and pwriteTo and syncOf the classing seam beneath them: a
+// lint keeps every write and barrier in the package on the seam,
+// which names the disk's refusal under ErrNoSpace at this one place
 // (REQ-reclaim-space-edges). The vfs itself stays unwrapped, so the
 // optional capabilities a vfs offers — windows, hints — are seen as
 // they are.
-func (p *Pager) pwrite(b []byte, off int64) error { return classSpace(p.f.Pwrite(b, off)) }
-func (p *Pager) sync() error                      { return classSpace(p.f.Sync()) }
+func (p *Pager) pwrite(b []byte, off int64) error { return pwriteTo(p.f, b, off) }
+func (p *Pager) sync() error                      { return syncOf(p.f) }
+
+// pwriteTo and syncOf are the seam itself, over any file the pager
+// writes — its own, or an image it writes beside it (WriteImage).
+func pwriteTo(v VFS, b []byte, off int64) error { return classSpace(v.Pwrite(b, off)) }
+func syncOf(v VFS) error                        { return classSpace(v.Sync()) }
 
 // ErrLocked refuses an open while another open of the same store file
 // is live, in this process or any other (REQ-core-single-open).

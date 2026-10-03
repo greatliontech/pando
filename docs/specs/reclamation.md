@@ -487,9 +487,11 @@ pages beneath a skipped frame are not counted, a rotted reference
 counts as it reads), a drop with any fault is recorded against its
 commit as a leak signal — its units surfaced through the engine's
 stats — that arms the background loop's sweep as the quarantine
-count does and outlives the open (the drop's commit marks the meta,
-a settling sweep's commit clears the mark, and an open with the mark
-standing arms the sweep, its units unknown), and the record clears
+count does and outlives the open (the drop's commit marks the meta
+— a clone image carries the mark from its making, its holes being
+exactly such units, REQ-core-clone — a settling sweep's commit
+clears the mark, and an open with the mark standing arms the sweep,
+its units unknown), and the record clears
 only when a sweep completes over acquirable states none of which
 precedes the drop's commit: the
 skipped units are then the sweep's complement, while a sweep over an

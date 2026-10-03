@@ -211,10 +211,44 @@ store the engine vouches for — copy-on-write reuse overwrites units
 in place while the meta slots advance — and a consistent copy of a
 live store is producible only by the engine, through its clone verb.
 
-> Spec-tier invariant, recorded and not yet enforced: a consistent
-> copy of a live store is the engine's to produce, never a
-> filesystem copy's. Lands: with the clone verb's requirement, whose
-> pins enforce it.
+**REQ-core-clone** (behavior): A held snapshot MUST be able to
+produce, at a path that does not exist, a store file holding exactly
+the state it pins — the pinned meta as the image's one slot, with
+its seq, root, frontier and flags, and every unit the state reaches
+through the complete structural walk (the registry, every tree's
+node frames, sidecar chains and extent runs) byte-identical at the
+same unit id, each frame and run verified against its digest as it
+is read, so a rotten source refuses the clone as `ErrCorrupt` and
+leaves nothing at the path — written under the creation discipline
+(REQ-core-create: a temporary beside the path, the data barrier, the
+slot, the slot barrier, the exclusive install, the directory
+barrier), so the path names a complete store or nothing whatever
+interrupts the clone, a path that exists refused as the creation
+refuses it; where the source's writers, snapshots and maintenance
+continue throughout and the image never observes them, the pin
+holding every reached unit off reuse (REQ-reclaim-interval); the
+image's units the state does not reach are holes the clone leaves
+unwritten, its retired-page log empty and its leak mark set
+(REQ-reclaim-drop-lenient's signal), so the clone's cost is the
+reached units' and the image's first sweep returns every hole to its
+pool; any published state is cloneable in either sync mode — the
+image's durability is its own, independent of whether the source has
+anchored the state — and a clone neither advances nor requires the
+source's anchor; and opening the image yields a store whose
+registry, per-tree configuration and every tree's keys and values
+are those a reader of the snapshot observes.
+
+> The image is verbatim rather than compacted because every pointer
+> a page holds names a unit id: relocating units would rewrite every
+> frame and re-digest it, a second encoder of the whole format; the
+> holes cost no storage (the file is sparse) and the sweep already
+> owns their reclamation. The log is dropped rather than copied
+> because every unit it lists is unreachable from the pinned state,
+> exactly what the sweep re-enters, and a copied chain would carry
+> consumed-but-unused entries the source itself leaks until a sweep.
+> A filesystem copy of a live store can produce neither: reuse
+> rewrites units in place while the meta slots advance, so the copy
+> carries the live header over a mix of states.
 
 **REQ-core-corruption-verdict** (behavior): Every verdict that the
 store cannot be trusted — a read that trips a stored digest or a

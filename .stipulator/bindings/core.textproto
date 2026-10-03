@@ -483,8 +483,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-core-offline-copy"
-  content_hash: "318e5ed71bb1da49cce5e07c83b876fe5438bb62b962b03bd117be58fa24e0ae"
-  source_hash: "e6777511049ad9174acedfa8c75877a2406247e419d3ae9874f4ebc2e9d0f615"
+  content_hash: "6527ff71d6ab38967db9b4208cb0737aef14817fd055e6b8261f5929f7483e60"
+  source_hash: "2cf8bc928458efa4796682cd2610883d51d02dd92c816c603a4fc1d5d4eed13c"
   backend: "go"
   symbol: "github.com/greatliontech/pando.TestOfflineCopyOpensToTheClosedState"
   role: BINDING_ROLE_TESTS
@@ -809,4 +809,54 @@ bindings {
   symbol: "github.com/greatliontech/pando.FuzzKeyNeutrality"
   role: BINDING_ROLE_TESTS
   shape_hash: "73f2236085425b4fc2bb66044929d908cd3efdf0df92eab348db7c54a01d090a"
+}
+
+bindings {
+  requirement_id: "REQ-core-clone"
+  content_hash: "1d7ccaf9812a3e5ea9ec5574fead6c47eac3bfa9eacb596b0fcd1e0a76324251"
+  source_hash: "a241da91b2d9bc83c30ae093a51bc55388f0366e5acd43f9c4c546b1539c124d"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestCloneToIsTheSnapshotsState"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "f2c9f2b5e0199d13b4cd764faef5416690d838a4154df18774fd953c1924c0be"
+}
+
+bindings {
+  requirement_id: "REQ-core-clone"
+  content_hash: "1d7ccaf9812a3e5ea9ec5574fead6c47eac3bfa9eacb596b0fcd1e0a76324251"
+  source_hash: "a241da91b2d9bc83c30ae093a51bc55388f0366e5acd43f9c4c546b1539c124d"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestCloneToRefusesAnExistingPath"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "3879f03973dd0db32619465332673f8c0ed1432f5b3889c9e43a36bd9c63d0e7"
+}
+
+bindings {
+  requirement_id: "REQ-core-clone"
+  content_hash: "1d7ccaf9812a3e5ea9ec5574fead6c47eac3bfa9eacb596b0fcd1e0a76324251"
+  source_hash: "a241da91b2d9bc83c30ae093a51bc55388f0366e5acd43f9c4c546b1539c124d"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestCloneOfAnUnanchoredState"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "c241fce7d576b3a2494ba75db2cbd2b9c36fe3fd26f69fabd64785a0dd519498"
+}
+
+bindings {
+  requirement_id: "REQ-core-clone"
+  content_hash: "1d7ccaf9812a3e5ea9ec5574fead6c47eac3bfa9eacb596b0fcd1e0a76324251"
+  source_hash: "a241da91b2d9bc83c30ae093a51bc55388f0366e5acd43f9c4c546b1539c124d"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestCloneOfARottenSourceRefuses"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "d8c1a0ad128fb0070ac3c215d93205189b02b04386ae7d0c59666a9af289598b"
+}
+
+bindings {
+  requirement_id: "REQ-core-clone"
+  content_hash: "1d7ccaf9812a3e5ea9ec5574fead6c47eac3bfa9eacb596b0fcd1e0a76324251"
+  source_hash: "a241da91b2d9bc83c30ae093a51bc55388f0366e5acd43f9c4c546b1539c124d"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestCloneCostIsTheReachedUnits"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "25c484a8869092d96749304cfdc16c347ad47412c3adc1e25076fe428815bbfe"
 }

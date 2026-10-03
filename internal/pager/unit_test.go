@@ -1226,11 +1226,12 @@ func TestOpenRefusesTwoRottedSlotsAsTheMediums(t *testing.T) {
 
 // directWritesAndBarriers lists the positions in one source file
 // where a write or a barrier is issued other than through the
-// pager's own pwrite and sync: every selector named Pwrite or Sync
-// outside the six functions that issue or wrap the OS calls (the
-// pager's two entry points, the OS vfs's Pwrite and Sync, the
-// opener's hook defaults, the directory barrier) —
-// a call, a method value, or a selector split across lines alike.
+// classing seam: every selector named Pwrite or Sync outside the
+// eight functions that issue or wrap the OS calls (the seam's
+// pwriteTo and syncOf, the pager's pwrite and sync over its own
+// file, the OS vfs's Pwrite and Sync, the opener's hook defaults,
+// the directory barrier) — a call, a method value, or a selector
+// split across lines alike.
 // The lint's input-to-report function, so its reach is testable on a
 // snippet (a source-reading check cannot be probed by a compiled
 // mutant).
@@ -1242,7 +1243,12 @@ func directWritesAndBarriers(src string) []int {
 	}
 	exempt := func(fd *ast.FuncDecl) bool {
 		if fd.Recv == nil {
-			return fd.Name.Name == "syncDir"
+			// The seam's own functions and the directory barrier.
+			switch fd.Name.Name {
+			case "pwriteTo", "syncOf", "syncDir":
+				return true
+			}
+			return false
 		}
 		if len(fd.Recv.List) != 1 {
 			return false
@@ -1283,9 +1289,11 @@ func directWritesAndBarriers(src string) []int {
 
 // TestEveryWriteAndBarrierUsesTheClassingSeam is a lint over the
 // package's sources: no production code calls the vfs's Pwrite or
-// Sync directly — every write and barrier goes through the pager's
-// pwrite and sync, the one place the disk's refusal is named
-// (REQ-reclaim-space-edges), so a site cannot miss the classing.
+// Sync directly — every write and barrier goes through the classing
+// seam, pwriteTo and syncOf (the pager's pwrite and sync over its
+// own file, an image writer over the file it makes), the one place
+// the disk's refusal is named (REQ-reclaim-space-edges), so a site
+// cannot miss the classing.
 func TestEveryWriteAndBarrierUsesTheClassingSeam(t *testing.T) {
 	names, err := filepath.Glob("*.go")
 	if err != nil {
@@ -1309,14 +1317,17 @@ func TestEveryWriteAndBarrierUsesTheClassingSeam(t *testing.T) {
 // a direct write, a direct barrier, an aliased receiver, a method
 // value, a selector split across lines, a package-level
 // declaration's, and another method on the OS vfs or the opener's
-// hooks are each reported; the two entry points, the OS vfs's own
-// Pwrite and Sync and the hooks' defaults, and a call through the
-// entry points are not.
+// hooks are each reported; the seam's two functions, the pager's two
+// entry points over them, the OS vfs's own Pwrite and Sync and the
+// hooks' defaults, and a call through the entry points are not.
 func TestClassingSeamLintReach(t *testing.T) {
 	src := `package pager
-func (p *Pager) pwrite(b []byte, off int64) error { return classSpace(p.f.Pwrite(b, off)) }
-func (p *Pager) sync() error { return classSpace(p.f.Sync()) }
+func (p *Pager) pwrite(b []byte, off int64) error { return pwriteTo(p.f, b, off) }
+func (p *Pager) sync() error { return syncOf(p.f) }
+func pwriteTo(v VFS, b []byte, off int64) error { return classSpace(v.Pwrite(b, off)) }
+func syncOf(v VFS) error { return classSpace(v.Sync()) }
 func (v *osVFS) Sync() error { return v.f.Sync() }
+func (v *osVFS) Pwrite(b []byte, off int64) error { _, err := v.f.WriteAt(b, off); return err }
 func (h osHooks) withDefaults() error { return d.Sync() }
 func (p *Pager) a() error { return p.f.Pwrite(nil, 0) }
 func (p *Pager) b() error { return p.pwrite(nil, 0) }
@@ -1332,7 +1343,7 @@ func (h osHooks) x(p *Pager) error { return p.f.Pwrite(nil, 0) }
 func (v *osVFS) y() error { return v.f.Sync() }
 `
 	got := directWritesAndBarriers(src)
-	want := []int{6, 8, 9, 10, 13, 15, 16, 17}
+	want := []int{9, 11, 12, 13, 16, 18, 19, 20}
 	if fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Fatalf("the lint reported lines %v, want %v", got, want)
 	}

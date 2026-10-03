@@ -82,6 +82,9 @@ func (s *Snap) Release(stripe int) { s.refs[stripe].v.Add(-1) }
 // Seq is the commit seq this snapshot pins.
 func (s *Snap) Seq() uint64 { return s.meta.Seq }
 
+// HighWater is the allocation frontier of the pinned state.
+func (s *Snap) HighWater() node.UnitID { return s.highWater }
+
 // Refs sums the live pin count over every stripe. Reading all stripes
 // is what keeps a floor scan inside the pin total order.
 func (s *Snap) Refs() int64 {
