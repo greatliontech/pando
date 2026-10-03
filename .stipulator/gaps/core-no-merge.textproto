@@ -2,7 +2,7 @@
 # proto-message: stipulator.v1.Gap
 
 requirement_id: "REQ-core-no-merge"
-reason: "built; the witness pass (docs/issues/witness-pass.md) binds the suite and settles the witness class"
+reason: "a structural clause over the public surface: its proof is an exhaustive exported-surface assertion (every exported method and field of DB, Tx, Tree, Cursor, Snapshot, Options, TreeConfig and MaintenanceOptions pinned, so no merge operator or value-combination hook can appear unseen) — stipulate/structural has no such assertion today (ExportedData refuses Options' unexported field; FunctionSignature pins one function at a time, never a set), and importing it is a test-only module dependency the engine does not carry"
 content_hash: "d02af8e550fa5ce440f4f7f5a9d32e1cec8fee745bcdf7733bf08e267d774b83"
 source_hash: "f69568df4c57f040ffa14c7533ea36e4eea2e7c3b441ed549d5e27879e21ee5d"
-lands { covered: "REQ-core-no-merge" }
+lands { manual { condition: "stipulate/structural offers an exported-surface assertion AND the user admits github.com/greatliontech/stipulator/stipulate as a test dependency of pando; the fork if declined: a manifest policy override admitting attestation for the structural/MUST-NOT cell, which weakens every structural clause's minimum, not this one alone" } }

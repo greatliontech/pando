@@ -314,7 +314,7 @@ bindings {
 bindings {
   requirement_id: "REQ-batch-stats-after-close"
   content_hash: "1078263ca803a13a9b3b2f9c677b14547f38ec5a663c7f30c282b83c5289377c"
-  source_hash: "1096facdc9cf74bcf6ac05803b851f605f87bc45919806aa610ba08fca9a8909"
+  source_hash: "8e010b96a1efcc3c81ea3d17af2b554c8283faf8e5d6ed7fe59260c4d877b19f"
   backend: "go"
   symbol: "github.com/greatliontech/pando.TestStatsAfterCloseReturnsTheFinalSnapshot"
   role: BINDING_ROLE_TESTS
@@ -354,7 +354,7 @@ bindings {
 bindings {
   requirement_id: "REQ-batch-stats-after-close"
   content_hash: "1078263ca803a13a9b3b2f9c677b14547f38ec5a663c7f30c282b83c5289377c"
-  source_hash: "1096facdc9cf74bcf6ac05803b851f605f87bc45919806aa610ba08fca9a8909"
+  source_hash: "8e010b96a1efcc3c81ea3d17af2b554c8283faf8e5d6ed7fe59260c4d877b19f"
   backend: "go"
   symbol: "github.com/greatliontech/pando.TestWritePressureIsStatsWithoutTheMaps"
   role: BINDING_ROLE_TESTS

@@ -1,0 +1,321 @@
+package pando
+
+import (
+	"bytes"
+	"fmt"
+	"slices"
+	"testing"
+)
+
+// neutralityInput is a decoded fuzz input: the store's unit size, the
+// tree's shape, the keys put, and a mask naming which of them a
+// second transaction deletes.
+type neutralityInput struct {
+	unitSize int
+	cfg      TreeConfig
+	keys     [][]byte
+	delMask  byte // bit i%7 set: keys[i] is deleted after the put
+}
+
+// neutralityDecode reads a fuzz input: byte 0 selects the suffix width
+// (0, 4 or 8); byte 1 the leaf layout (bit 0), the branch layout
+// (bits 1–7 mod 3) and the group target (bits 3–7 mod 15, 2–16) — the
+// fields overlap, and every combination stays reachable because the
+// branch field varies with the low bits the target ignores; byte 2
+// the unit size (bit 0: 1024, else 4096) and the delete mask (bits
+// 1–7); then length-prefixed keys — a length byte, 255 escaping to a
+// two-byte length so keys outgrow the inline threshold (about 470
+// bytes at 1024-byte units) and their suffixes land in extents — each
+// clamped at the input's end. So every byte value, prefix chains,
+// equal-length neighbours, keys shorter than the width, version runs
+// that outgrow a group, key sets that split leaves, keys whose tails
+// live in extents, and deletes that mask entries under a buffered
+// branch all arise.
+func neutralityDecode(data []byte) (in neutralityInput) {
+	in.unitSize = 4096
+	if len(data) < 3 {
+		return in
+	}
+	in.cfg.SuffixWidth = []int{0, 4, 8}[int(data[0])%3]
+	in.cfg.Leaf = []LeafLayout{LeafSegregated, LeafInterleaved}[int(data[1]&1)]
+	in.cfg.Branch = []BranchLayout{BranchPlain, BranchSegregated, BranchBuffered}[int(data[1]>>1)%3]
+	in.cfg.GroupTarget = 2 + int(data[1]>>3)%15
+	if data[2]&1 != 0 {
+		in.unitSize = 1024
+	}
+	in.delMask = data[2] >> 1
+	seen := map[string]bool{}
+	for i := 3; i < len(data) && len(in.keys) < 64; {
+		n := int(data[i])
+		i++
+		if n == 255 && i+1 < len(data) {
+			n = int(data[i]) | int(data[i+1])<<8
+			i += 2
+			n = min(n, 2048)
+		}
+		end := min(i+n, len(data))
+		k := bytes.Clone(data[i:end])
+		i = end
+		if !seen[string(k)] {
+			seen[string(k)] = true
+			in.keys = append(in.keys, k)
+		}
+	}
+	return in
+}
+
+// neutralitySeed encodes a shape and keys as a fuzz input.
+func neutralitySeed(width, shape, unitAndMask byte, keys ...[]byte) []byte {
+	in := []byte{width, shape, unitAndMask}
+	for _, k := range keys {
+		if len(k) >= 255 {
+			in = append(in, 255, byte(len(k)), byte(len(k)>>8))
+		} else {
+			in = append(in, byte(len(k)))
+		}
+		in = append(in, k...)
+	}
+	return in
+}
+
+// neutralityValue is a key's stored value: distinct per key, so a read
+// that lands on the wrong entry is visible.
+func neutralityValue(k []byte) []byte { return append([]byte{byte(len(k)), 0xa5}, k...) }
+
+// logicalNext is the spec's logical-key rule as an oracle: entries
+// hold versions of one logical key exactly when their lengths are equal
+// and their bytes before the declared suffix agree; a key shorter than
+// the width is its own logical key.
+func logicalNext(sorted [][]byte, i, width int) int {
+	k := sorted[i]
+	pl := len(k) - width
+	if pl < 0 {
+		pl = len(k)
+	}
+	for j := i + 1; j < len(sorted); j++ {
+		if len(sorted[j]) != len(k) || !bytes.Equal(sorted[j][:pl], k[:pl]) {
+			return j
+		}
+	}
+	return len(sorted)
+}
+
+// FuzzKeyNeutrality quantifies REQ-core-key-neutrality over arbitrary
+// key bytes: whatever the bytes — zeros, 0xFF, prefix chains, bytes
+// that look like encodings or clocks — the engine orders keys by
+// byte-lexicographic comparison alone, serves every key back with its
+// value, positions SeekGE/SeekLT by that order, and groups versions
+// only by the declared suffix width's rule; nothing is dropped, merged
+// or reordered by the content of a key.
+func FuzzKeyNeutrality(f *testing.F) {
+	// Prefix chains and byte extremes, no suffix, the default shape.
+	f.Add(neutralitySeed(0, 0, 0, []byte("a"), []byte("ab"), []byte("abc"), nil, []byte{0x00}, []byte{0xff}, []byte{0xff, 0x00}))
+	// Width 8: versions of one logical key beside a longer key sharing
+	// its bytes and keys shorter than the width; interleaved leaf,
+	// plain branch, groups of two.
+	f.Add(neutralitySeed(2, 0x01|0x00<<1|0x00<<3, 0,
+		append([]byte("key"), 0, 0, 0, 0, 0, 0, 1), append([]byte("key"), 0, 0, 0, 0, 0, 0, 2),
+		append([]byte("key"), 0, 0, 0, 0, 0, 0, 0, 1), []byte("key"), []byte("ke")))
+	// Width 4: equal-length neighbours differing in the suffix only;
+	// segregated leaf, segregated branch.
+	f.Add(neutralitySeed(1, 0x00|0x01<<1|0x02<<3, 0, []byte{1, 2, 3, 4}, []byte{1, 2, 3, 5}, []byte{1, 2, 3, 4, 0}, []byte{1, 2, 3}))
+	// Width 8: a version run of 24 same-length keys sharing a logical
+	// prefix, longer than a group of two, so the walk crosses groups
+	// — under the plain branch (the leaf cursor's header walk) and
+	// under the buffered branch (the merge cursor's step), each leaf
+	// layout once; a longer key sharing the bytes and two keys
+	// shorter than the width ride along.
+	run := make([][]byte, 0, 28)
+	for i := 0; i < 24; i++ {
+		run = append(run, append([]byte("logical-key"), 0, 0, 0, 0, 0, 0, 0, byte(i)))
+	}
+	// Two longer keys sharing the run's bytes: one sorting between
+	// versions 0 and 1 (a delta slot), one between versions 1 and 2
+	// (a group's restart slot under groups of two), so a walk that
+	// takes a longer restart key for a version is caught.
+	run = append(run, append([]byte("logical-kez"), 0, 0, 0, 0, 0, 0, 0, 0),
+		append([]byte("logical-key"), 0, 0, 0, 0, 0, 0, 0, 0, 0),
+		append([]byte("logical-key"), 0, 0, 0, 0, 0, 0, 0, 1, 0),
+		[]byte("log"), []byte("lo"))
+	f.Add(neutralitySeed(2, 0x00|0x00<<1|0x00<<3, 0, run...))
+	f.Add(neutralitySeed(2, 0x01|0x00<<1|0x00<<3, 0, run...))
+	f.Add(neutralitySeed(2, 0x01|0x02<<1|0x00<<3, 0, run...))
+	f.Add(neutralitySeed(2, 0x00|0x02<<1|0x00<<3, 0, run...))
+	// The same run with every third key deleted — a lone-leaf root
+	// deletes in place, so these exercise the plain delete under the
+	// buffered shape; the masked form needs a branch root (below).
+	f.Add(neutralitySeed(2, 0x00|0x02<<1|0x00<<3, 0b0100100<<1, run...))
+	f.Add(neutralitySeed(2, 0x01|0x02<<1|0x00<<3, 0b0010010<<1, run...))
+	// 64 keys of ~200 bytes: the tree splits leaves under every layout
+	// pair; width 4, interleaved leaf, buffered branch.
+	wide := make([][]byte, 0, 64)
+	for i := 0; i < 64; i++ {
+		k := bytes.Repeat([]byte{byte(0x20 + i)}, 196)
+		wide = append(wide, append(k, byte(i), byte(i>>1), 0xaa, 0x55))
+	}
+	f.Add(neutralitySeed(1, 0x01|0x02<<1|0x03<<3, 0, wide...))
+	// The wide set under the buffered branch with a delete mask: the
+	// root is a branch, so each delete is a message masking a leaf
+	// entry, and the walks, the seeks beside the masked keys and the
+	// logical step skip them.
+	f.Add(neutralitySeed(1, 0x01|0x02<<1|0x03<<3, 0b0101010<<1, wide...))
+	f.Add(neutralitySeed(2, 0x00|0x02<<1|0x00<<3, 0b0010001<<1, wide...))
+	// The empty key alone under a buffered branch: the first
+	// exploration's counterexample (the merge cursor lost it).
+	f.Add(neutralitySeed(0, 'A', 0, []byte{}))
+	// Keys past the inline threshold at 1024-byte units: 600-byte
+	// versions of one logical key, their suffix in the extent, a
+	// longer key sharing the bytes, and a sibling differing only in
+	// the extent — comparisons resolve through key extents; one seed
+	// per branch layout, the buffered one with masked versions.
+	long := make([][]byte, 0, 8)
+	stem := bytes.Repeat([]byte{0x33}, 592)
+	for i := 0; i < 5; i++ {
+		long = append(long, append(bytes.Clone(stem), 0, 0, 0, 0, 0, 0, 0, byte(i)))
+	}
+	long = append(long, append(bytes.Clone(stem), 0, 0, 0, 0, 0, 0, 0, 0, 7), append(append(bytes.Clone(stem[:500]), 0x34), stem[501:]...))
+	f.Add(neutralitySeed(2, 0x00|0x00<<1|0x00<<3, 1, long...))
+	f.Add(neutralitySeed(2, 0x01|0x01<<1|0x00<<3, 1, long...))
+	f.Add(neutralitySeed(2, 0x00|0x02<<1|0x00<<3, 1|0b0001010<<1, long...))
+	f.Fuzz(func(t *testing.T, data []byte) {
+		in := neutralityDecode(data)
+		width := in.cfg.SuffixWidth
+		db, _ := openTemp(t, Options{UnitSize: in.unitSize})
+		defer db.Close()
+		if err := db.Update(func(tx *Tx) error {
+			tr, err := tx.CreateTree("t", in.cfg)
+			if err != nil {
+				return err
+			}
+			for _, k := range in.keys {
+				if err := tr.Put(k, neutralityValue(k)); err != nil {
+					return fmt.Errorf("put %x: %w", k, err)
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		var kept, deleted [][]byte
+		for i, k := range in.keys {
+			if in.delMask>>(i%7)&1 != 0 {
+				deleted = append(deleted, k)
+			} else {
+				kept = append(kept, k)
+			}
+		}
+		if len(deleted) > 0 {
+			if err := db.Update(func(tx *Tx) error {
+				tr, err := tx.Tree("t")
+				if err != nil {
+					return err
+				}
+				for _, k := range deleted {
+					if ok, err := tr.Delete(k); err != nil || !ok {
+						return fmt.Errorf("delete %x = %v,%v", k, ok, err)
+					}
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		sorted := slices.Clone(kept)
+		slices.SortFunc(sorted, bytes.Compare)
+		if err := db.View(func(tx *Tx) error {
+			tr, err := tx.Tree("t")
+			if err != nil {
+				return err
+			}
+			// Every deleted key reads absent, whatever its bytes.
+			for _, k := range deleted {
+				if _, ok, err := tr.Get(k); ok || err != nil {
+					return fmt.Errorf("get of deleted %x = %v,%v", k, ok, err)
+				}
+			}
+			// Every kept key reads back with its own value; a neighbour
+			// that is not a key reads absent.
+			for _, k := range sorted {
+				v, ok, err := tr.Get(k)
+				if err != nil || !ok || !bytes.Equal(v, neutralityValue(k)) {
+					return fmt.Errorf("get %x = %x,%v,%v", k, v, ok, err)
+				}
+				probe := append(bytes.Clone(k), 0)
+				if _, present := slices.BinarySearchFunc(sorted, probe, bytes.Compare); !present {
+					if _, ok, err := tr.Get(probe); ok || err != nil {
+						return fmt.Errorf("get of absent %x = %v,%v", probe, ok, err)
+					}
+				}
+			}
+			// Forward and backward iteration is the sorted order.
+			c := tr.Cursor()
+			i := 0
+			for ok := c.First(); ok; ok = c.Next() {
+				if i >= len(sorted) || !bytes.Equal(c.Key(), sorted[i]) {
+					return fmt.Errorf("forward entry %d = %x, want %x", i, c.Key(), at(sorted, i))
+				}
+				if v, err := c.Value(); err != nil || !bytes.Equal(v, neutralityValue(sorted[i])) {
+					return fmt.Errorf("forward value %d = %x,%v", i, v, err)
+				}
+				i++
+			}
+			if c.Err() != nil || i != len(sorted) {
+				return fmt.Errorf("forward walk: %d of %d entries, err %v", i, len(sorted), c.Err())
+			}
+			i = len(sorted) - 1
+			for ok := c.Last(); ok; ok = c.Prev() {
+				if i < 0 || !bytes.Equal(c.Key(), sorted[i]) {
+					return fmt.Errorf("backward entry %d = %x", i, c.Key())
+				}
+				i--
+			}
+			if c.Err() != nil || i != -1 {
+				return fmt.Errorf("backward walk stopped at %d, err %v", i, c.Err())
+			}
+			// Seeks position by the same order, from probes on, beside
+			// and off every key.
+			probes := [][]byte{{}, {0xff, 0xff, 0xff}}
+			for _, k := range sorted {
+				probes = append(probes, k, append(bytes.Clone(k), 0), k[:len(k)/2])
+			}
+			// Beside and on the deleted keys too: where a masked entry
+			// sits exactly at the landing.
+			for _, k := range deleted {
+				probes = append(probes, k, append(bytes.Clone(k), 0))
+			}
+			for _, p := range probes {
+				ge, _ := slices.BinarySearchFunc(sorted, p, bytes.Compare)
+				if ok := c.SeekGE(p); ok != (ge < len(sorted)) || (ok && !bytes.Equal(c.Key(), sorted[ge])) || c.Err() != nil {
+					return fmt.Errorf("seekGE %x = %v %x (err %v), want %x", p, ok, c.Key(), c.Err(), at(sorted, ge))
+				}
+				lt := ge - 1
+				if ok := c.SeekLT(p); ok != (lt >= 0) || (ok && !bytes.Equal(c.Key(), sorted[lt])) || c.Err() != nil {
+					return fmt.Errorf("seekLT %x = %v %x (err %v), want %x", p, ok, c.Key(), c.Err(), at(sorted, lt))
+				}
+			}
+			// Version grouping follows the declared width's rule only.
+			i = 0
+			if ok := c.First(); ok != (len(sorted) > 0) {
+				return fmt.Errorf("first = %v over %d keys", ok, len(sorted))
+			}
+			for c.Valid() {
+				j := logicalNext(sorted, i, width)
+				ok := c.NextLogical()
+				if ok != (j < len(sorted)) || (ok && !bytes.Equal(c.Key(), sorted[j])) || c.Valid() != ok {
+					return fmt.Errorf("nextLogical from %x (width %d) = %v %x (valid %v), want %x", sorted[i], width, ok, c.Key(), c.Valid(), at(sorted, j))
+				}
+				i = j
+			}
+			return c.Err()
+		}); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func at(s [][]byte, i int) []byte {
+	if i < 0 || i >= len(s) {
+		return nil
+	}
+	return s[i]
+}

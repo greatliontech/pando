@@ -57,7 +57,9 @@ read isolation and of page-reclamation accounting.
 **version suffix** (term): a per-tree, fixed-width trailing region of the
 key that orders the versions of one logical key; byte order over the whole
 key is version order, and the engine sees the suffix as structure, never
-as semantics.
+as semantics. Two keys hold versions of one logical key exactly when
+their lengths are equal and their bytes before the suffix agree; a key
+shorter than the width carries no suffix and is its own logical key.
 
 **consumer** (term): a system embedding pando and owning every semantic
 above ordered bytes — key encodings, version meaning, retention, and
@@ -327,7 +329,7 @@ whole rather than opening partially.
 > maintenance loop's — serve reserved-form trees like any other; only
 > a consumer's reach is refused.
 
-**REQ-core-key-neutrality** (structural): The engine MUST NOT interpret
+**REQ-core-key-neutrality** (invariant): The engine MUST NOT interpret
 key bytes beyond byte-lexicographic order and the tree's declared version
 suffix width; clocks, retention, version semantics, and key encodings
 belong to consumers.

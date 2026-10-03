@@ -251,13 +251,13 @@ protodb's hard blocks are 8 and 9; 11 shapes a protodb decision.
       anchors demonstrably suffice, gaps retracted or re-reasoned
       with a checkable trigger; `stipulator check` green with no
       false gap reason left.
-  - [ ] 14.1 triage gate.
-  - [ ] 14.2 the executed-witness binds: the behavior and wire
+  - [x] 14.1 triage gate.
+  - [x] 14.2 the executed-witness binds: the behavior and wire
         clauses (zero-copy, quarantine, sync modes; the thirteen
         wire-tier clauses) bound to the suite per clause, bodies
         read, their gaps retracted; the simulation-seam gap's
         condition restated as the checkable trigger it awaits.
-  - [ ] 14.3 the structural pair: analyzer proofs where the
+  - [x] 14.3 the structural pair: analyzer proofs where the
         structural library expresses the clause; a clause it cannot
         express keeps its gap with the true reason and the trigger
         that lands it, or has its kind corrected where the kind is

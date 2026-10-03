@@ -26,6 +26,14 @@ Every other collapse the pass surfaced landed, retired by
 measurement or derivation with the duplication documented where it
 stays, or closed by a structural test.
 
+- **The logical-key rule has three homes.** Whether two keys are
+  versions of one logical key (equal length, equal bytes before the
+  declared suffix; a key shorter than the width its own) is restated
+  by the leaf cursor's NextLogical, the merge cursor's NextLogical
+  and both leaf layouts' VersionRunEnd; collapse to one predicate in
+  the node package that every walk calls. *Lands: when a change set
+  touches the rule in any of its homes (checkable at triage).*
+
 ## Performance candidates (measured before they land)
 
 - **A read closure allocates five objects**: a warm View that opens
