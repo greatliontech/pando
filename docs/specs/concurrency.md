@@ -148,7 +148,13 @@ engine's own response to it is to block the sender until a slot
 frees (nothing shed, nothing reordered), and a consumer throttling
 on them may assume exactly this — a backlog alone is batching in
 progress, a waiter is the committer's apply-and-sync not keeping
-up.
+up; the queue's slots are reported beside the two counts as the
+bound each half of the backlog obeys (the queued updates at most the
+slots, the applying batch at most the slots), so a pre-saturation
+level is a quotient of engine-served numbers; and the two counts
+with the slots are readable on their own, without the mutex and the
+per-tree maps the full statistics build, equal to them at every
+instant.
 
 > Polling is the consumer's admission shape; the two counts are
 > what it keys on and the engine's response is what it may rely on.
@@ -158,9 +164,14 @@ up.
 engine MUST return the counters as Close left them, its own
 close-time checkpoint included: the monotonic counts final; the
 load counts zero — `WriteBacklog`, `WriteWaiters`, `OpenPins`,
-`PinnedStates`, `OldestPinnedSeq`; the levels — `ReclaimBacklogUnits`,
-`RPLUnits`, `RegistryUnits`, `Quarantined`, the unit maps — as at the
-last published state. It never faults and never returns ErrClosed, and a call
+`PinnedStates`, `OldestPinnedSeq`, and the pressure read's backlog
+and waiters likewise; the levels — `ReclaimBacklogUnits`,
+`FrontierUnits`, `RPLUnits`, `RegistryUnits`, `Quarantined`,
+`SkippedUnits`, the unit maps — as at the last published state (an
+anchored Close's checkpoint publishes no state: it writes the slot
+and applies an owed shrink, which moves `ReleasedUnits` alone); the
+constants — `WriteSlots`, `MaxSizeUnits` — as configured. It never
+faults and never returns ErrClosed, and a call
 racing Close observes each count whole, from before or after Close's
 own work; the counts together are not one atomic cut.
 

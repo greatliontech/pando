@@ -1980,6 +1980,11 @@ func (p *Pager) BatchReach(listed func(first node.UnitID, count int)) {
 // HighWater is the allocation frontier (first unallocated page id).
 func (p *Pager) HighWater() node.UnitID { return p.highWater }
 
+// MaxUnits is the mapping bound in units: MaxSize over the unit size,
+// rounded down — the bound the allocation frontier obeys
+// (REQ-reclaim-backlog).
+func (p *Pager) MaxUnits() uint64 { return uint64(p.maxSize / int64(p.unitSize)) }
+
 // MetaUnitCount is the reserved meta region's extent in unit ids.
 func (p *Pager) MetaUnitCount() node.UnitID { return p.metaUnits() }
 

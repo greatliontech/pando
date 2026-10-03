@@ -268,15 +268,23 @@ type Stats struct {
 
 	// Write pressure (REQ-batch-write-pressure) and the reclaim
 	// backlog (REQ-reclaim-backlog): instantaneous counts, never
-	// monotonic. WriteBacklog is the updates admitted and not yet
-	// published — queued plus the batch being applied; WriteWaiters
-	// the callers blocked at admission on a full queue, the
-	// saturation edge; ReclaimBacklogUnits the retired-page log's
-	// listed units awaiting reuse or release at the last published
-	// state, pin-blocked included.
+	// monotonic, each beside the denominator a level divides it by.
+	// WriteBacklog is the updates admitted and not yet published —
+	// queued plus the batch being applied — and WriteSlots the queue's
+	// capacity, the bound each of those halves obeys; WriteWaiters the
+	// callers blocked at admission on a full queue, the saturation
+	// edge; ReclaimBacklogUnits the retired-page log's listed units
+	// awaiting reuse or release at the last published state,
+	// pin-blocked included; FrontierUnits the allocation frontier at
+	// that same state and MaxSizeUnits the mapping bound in units it
+	// cannot pass. WritePressure reads the three admission numbers
+	// alone, without the mutex and the maps.
 	WriteBacklog        uint64 // updates queued or in the applying batch
 	WriteWaiters        uint64 // callers blocked at admission: the saturation edge
+	WriteSlots          uint64 // the write queue's slots: the bound each half of WriteBacklog obeys — queued at most the slots, the applying batch at most the slots — so a level is backlog over slots
 	ReclaimBacklogUnits uint64 // log-listed units awaiting reuse or release
+	FrontierUnits       uint64 // the allocation frontier in units at the last published state: the units below it, the meta region, the free pool and the log's listed units included
+	MaxSizeUnits        uint64 // the mapping bound in units (MaxSize over the unit size, rounded down): the frontier's ceiling, ErrMaxSize past it — so a level is frontier over bound
 	WrittenBytes        uint64 // physical bytes written this open (composed blocks + meta slots)
 
 	// Per-tree write attribution (this open). TreeUnits maps tree
@@ -768,8 +776,35 @@ func (db *DB) treeUnitCounter(name string) *tree.UnitCounters {
 // deriving the whole count from the same reading.
 type UnitKinds = tree.UnitKinds
 
+// WritePressure is the write path's admission state alone — what a
+// saturated consumer polls every few milliseconds: the two
+// instantaneous counts of REQ-batch-write-pressure and the queue's
+// slots that bound them. Read by (*DB).WritePressure without the
+// mutex and the per-tree maps Stats builds; equal to Stats'
+// WriteBacklog, WriteWaiters and WriteSlots at every instant.
+type WritePressure struct {
+	Backlog uint64 // updates queued or in the applying batch
+	Waiters uint64 // callers blocked at admission: the saturation edge
+	Slots   uint64 // the queue's slots: the bound each half of Backlog obeys
+}
+
+// WritePressure reads the write path's admission state: three loads,
+// no mutex, no allocation.
+func (db *DB) WritePressure() WritePressure {
+	return WritePressure{
+		Backlog: uint64(len(db.writeq)) + db.stats.applying.Load(),
+		Waiters: db.stats.waiters.Load(),
+		Slots:   uint64(cap(db.writeq)),
+	}
+}
+
 // Stats returns a snapshot of the engine's counters.
 func (db *DB) Stats() Stats {
+	// The admission numbers are the pressure read's, so the two agree
+	// by construction; the frontier is the published snapshot's — the
+	// atomically published state, never the pager's live field, which
+	// the committer writes.
+	pressure := db.WritePressure()
 	pins, states, oldest := db.p.PinStats()
 	db.treeUnitsMu.Lock()
 	perTree := make(map[string]uint64, len(db.treeUnits))
@@ -791,10 +826,13 @@ func (db *DB) Stats() Stats {
 		RegistryUnits:       regKinds.Total(),
 		RPLUnits:            db.p.RPLUnits(),
 		OpenPins:            pins,
-		WriteBacklog:        uint64(len(db.writeq)) + db.stats.applying.Load(),
-		WriteWaiters:        db.stats.waiters.Load(),
+		WriteBacklog:        pressure.Backlog,
+		WriteWaiters:        pressure.Waiters,
+		WriteSlots:          pressure.Slots,
 		MaintErrors:         db.stats.maintErrors.Load(),
 		ReclaimBacklogUnits: db.p.ListedUnits(),
+		FrontierUnits:       db.committed.Load().Meta().HighWater,
+		MaxSizeUnits:        db.p.MaxUnits(),
 		WrittenBytes:        db.p.WrittenBytes(),
 		PinnedStates:        states,
 		OldestPinnedSeq:     oldest,

@@ -343,10 +343,14 @@ tail, and the fields name it.
 **REQ-reclaim-backlog** (behavior): The engine MUST report
 `ReclaimBacklogUnits`, the retired-page log's listed units awaiting
 reuse or release at the last published state, pin-blocked entries
-included, as an instantaneous count in units; the engine's response
-to a growing backlog is the maintenance loop's objectives, and the
-consumer's levers are its pin cadence, its churn pacing and the
-loop's sizing.
+included, as an instantaneous count in units — and beside it the
+allocation frontier in units at that same state (`FrontierUnits`)
+and the mapping bound in units (`MaxSizeUnits`, the configured
+bound over the unit size, rounded down), the ceiling the frontier
+obeys, so a space level is a quotient of engine-served numbers; the
+engine's response to a growing backlog is the maintenance loop's
+objectives, and the consumer's levers are its pin cadence, its churn
+pacing and the loop's sizing.
 
 **REQ-reclaim-space-edges** (behavior): The backlog's hard edges —
 the allocation frontier's growth refused by the disk or by the
@@ -365,8 +369,9 @@ only where a consumer guarantees the space or accepts the fault,
 any other policy value refused at open); at creation
 the create failing with it, the path left absent
 (REQ-core-create), and at recovery the open failing with it — and
-the mapping bound's
-(`ErrMaxSize`) at the batch's commit likewise, and at a creation or
+the mapping bound's (`ErrMaxSize`; the bound in units reported as
+`MaxSizeUnits` beside the frontier, REQ-reclaim-backlog) at the
+batch's commit likewise, and at a creation or
 an open whose frontier — the fresh file's meta region, or the
 recovered one — exceeds its bound as a configuration refusal, the
 creation's path left absent;
