@@ -94,7 +94,7 @@ func (t *Tree) Cursor() *Cursor {
 		// Buffered trees scan through the merge cursor: leaf stream
 		// plus every ancestor buffer, newest level wins per key. A
 		// leaf-only scan would silently miss buffered writes.
-		c.mc = &mergeCursor{t: t, gen: t.gen}
+		c.mc = &mergeCursor{t: t, gen: t.gen, key: []byte{}} // non-nil: a valid empty key is never nil
 	}
 	return c
 }
@@ -116,8 +116,15 @@ func (c *Cursor) Key() []byte {
 		return nil
 	}
 	e := &c.ents[c.idx]
+	if e.kl == 0 {
+		return emptyKey
+	}
 	return c.kbuf[e.ko : e.ko+e.kl]
 }
+
+// emptyKey is the empty key as a valid cursor serves it: zero-length
+// and never nil, so nil keeps meaning "no entry" at every Key.
+var emptyKey = []byte{}
 
 // Value returns the current entry's value, borrowed from the underlying
 // view: inline values reference the page, overflow values the extent

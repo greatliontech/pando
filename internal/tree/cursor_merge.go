@@ -107,6 +107,9 @@ func (m *mergeCursor) Key() []byte {
 	if !m.Valid() {
 		return nil
 	}
+	if len(m.key) == 0 {
+		return emptyKey
+	}
 	return m.key
 }
 
@@ -459,8 +462,11 @@ func (m *mergeCursor) stepForward() bool {
 				return false
 			}
 		}
+		// Presence is its own fact: the empty key is a candidate
+		// like any other, and its slice may be nil.
 		var cand []byte
-		if m.li < len(m.ents) {
+		haveCand := m.li < len(m.ents)
+		if haveCand {
 			cand = m.entKey(m.li)
 		}
 		winner := -1 // -1 = leaf; else level index (shallower = newer)
@@ -475,13 +481,13 @@ func (m *mergeCursor) stepForward() bool {
 			}
 			k := cm.Key
 			switch {
-			case cand == nil || bytes.Compare(k, cand) < 0:
-				cand, winner = k, i
+			case !haveCand || bytes.Compare(k, cand) < 0:
+				cand, winner, haveCand = k, i, true
 			case bytes.Equal(k, cand) && (winner == -1 || i < winner):
 				winner = i
 			}
 		}
-		if cand == nil {
+		if !haveCand {
 			if !m.advanceFrontier() {
 				m.valid = false
 				return false
@@ -630,6 +636,9 @@ func (m *mergeCursor) SeekGE(probe []byte) bool {
 	if !m.live() {
 		return false
 	}
+	if probe == nil {
+		probe = emptyKey // a nil probe is the empty key; nil bounds mean unbounded below
+	}
 	return m.position(probe)
 }
 
@@ -683,6 +692,7 @@ func (m *mergeCursor) backStep(bound []byte) bool {
 // none.
 func (m *mergeCursor) predCandidate(bound []byte) ([]byte, bool) {
 	var best []byte
+	haveBest := false // presence, not nil-ness: the empty key is a candidate
 	var rec func(id node.UnitID, depth int) bool
 	rec = func(id node.UnitID, depth int) bool {
 		if depth > maxDepth {
@@ -695,8 +705,8 @@ func (m *mergeCursor) predCandidate(bound []byte) ([]byte, bool) {
 		}
 		if isLeaf {
 			if k, found := m.leafPred(id, b, bound); found {
-				if best == nil || bytes.Compare(k, best) > 0 {
-					best = k
+				if !haveBest || bytes.Compare(k, best) > 0 {
+					best, haveBest = k, true
 				}
 			}
 			return m.err == nil
@@ -719,8 +729,8 @@ func (m *mergeCursor) predCandidate(bound []byte) ([]byte, bool) {
 			}
 			k := msg.Key
 			if bound == nil || bytes.Compare(k, bound) < 0 {
-				if best == nil || bytes.Compare(k, best) > 0 {
-					best = bytes.Clone(k)
+				if !haveBest || bytes.Compare(k, best) > 0 {
+					best, haveBest = append([]byte{}, k...), true
 				}
 				break // run is sorted: the first below bound is the greatest
 			}
@@ -758,7 +768,7 @@ func (m *mergeCursor) predCandidate(bound []byte) ([]byte, bool) {
 			if !ok || !rec(kid, depth+1) {
 				return false
 			}
-			if best != nil {
+			if haveBest {
 				if i == 0 {
 					break
 				}
@@ -779,7 +789,7 @@ func (m *mergeCursor) predCandidate(bound []byte) ([]byte, bool) {
 	if !rec(m.t.root, 0) {
 		return nil, false
 	}
-	return best, best != nil
+	return best, haveBest
 }
 
 // leafPred returns the greatest leaf entry strictly below bound (the
@@ -816,6 +826,7 @@ func (m *mergeCursor) leafPred(id node.UnitID, b []byte, bound []byte) ([]byte, 
 	scan := func(g int) ([]byte, bool) {
 		var kb []byte
 		var best []byte
+		haveBest := false // presence, not nil-ness
 		failed := false
 		derr := m.t.leaf.DecodeGroup(&m.t.cfg, b, g, &kb, func(k, v []byte, ke *node.KeyExtentRef, ve *node.ExtentRef) {
 			if failed {
@@ -831,15 +842,19 @@ func (m *mergeCursor) leafPred(id node.UnitID, b []byte, bound []byte) ([]byte, 
 				}
 				full = append(bytes.Clone(k), tail...)
 			}
-			if (bound == nil || bytes.Compare(full, bound) < 0) && (best == nil || bytes.Compare(full, best) > 0) {
-				best = bytes.Clone(full)
+			if (bound == nil || bytes.Compare(full, bound) < 0) && (!haveBest || bytes.Compare(full, best) > 0) {
+				// A non-nil copy even of the empty key: callers feed
+				// the candidate back as a bound, where nil means
+				// unbounded. Keys decoded from pages are never nil
+				// today; the copy makes that independent of the source.
+				best, haveBest = append([]byte{}, full...), true
 			}
 		})
 		if derr != nil {
 			m.fail(m.t.verdict(id, derr))
 			return nil, false
 		}
-		return best, best != nil && !failed
+		return best, haveBest && !failed
 	}
 	if k, ok := scan(g); ok || m.err != nil {
 		return k, ok
@@ -860,6 +875,9 @@ func (m *mergeCursor) Last() bool {
 func (m *mergeCursor) SeekLT(probe []byte) bool {
 	if !m.live() {
 		return false
+	}
+	if probe == nil {
+		probe = emptyKey // a nil probe is the empty key; nil bounds mean unbounded below
 	}
 	return m.backStep(probe)
 }
