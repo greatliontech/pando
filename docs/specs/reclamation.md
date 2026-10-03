@@ -456,6 +456,50 @@ named by those frames' content — and a mismatch refuses the drop with
 the fault, nothing retired: a frame rotted after its verification
 names no page of another tree to a retirement.
 
+**REQ-reclaim-drop-lenient** (behavior): A lenient drop MUST, in one
+commit, remove the tree's registry entry and retire exactly what the
+drop's judged walk vouches for, each frame once, skipping — never
+retiring — whatever it cannot: a node or sidecar frame the judge
+rejects or the walk cannot read, with everything beneath it; an
+extent run a retirement refuses; a frame reached twice through a
+rotted pointer, neither retired again nor descended; the whole tree,
+when its root is refused; a page the walk accepted but could not
+parse is retired itself, what the failed parse named left unreached;
+where every skipped page or run is reported with its verdict and the
+units it names that went unretired (a signal, not a measure: the
+pages beneath a skipped frame are not counted, a rotted reference
+counts as it reads), a drop with any fault is recorded against its
+commit as a leak signal — its units surfaced through the engine's
+stats — that arms the background loop's sweep as the quarantine
+count does and outlives the open (the drop's commit marks the meta,
+a settling sweep's commit clears the mark, and an open with the mark
+standing arms the sweep, its units unknown), and the record clears
+only when a sweep completes over acquirable states none of which
+precedes the drop's commit: the
+skipped units are then the sweep's complement, while a sweep over an
+older state that still reaches the tree settles nothing of it,
+marking those units reachable or refusing with the fault where a
+frame rotted, and the signal stands for the loop's next sweep.
+
+> The strict drop's refusal leaves a damaged tree undroppable in
+> place; a restore is the only exit. The lenient drop loses nothing
+> the refusal keeps — the fault still surfaces, as a report instead
+> of an error — retires nothing the walk could not vouch for, and
+> hands the rest to the one mechanism that reclaims without naming
+> pages: the sweep's complement over the allocated units. The signal
+> is what makes the sweep happen: the loop sweeps on surfaced leaks
+> alone, and a skip left unsurfaced would leak until an explicit
+> sweep. The signal is settled by the states a sweep marked, not by
+> the sweep's completion alone: a state older than the drop still
+> reaches the tree, and a sweep over it marks the skipped units as
+> live (a refused run's frames are sound) or refuses where a frame
+> rotted — either way reclaiming nothing of them, so a signal
+> cleared by that sweep would leak them once the state drains. A
+> frame reached twice is a pointer rotted to a frame already walked
+> — on a store without checksums the judge cannot see it — and a
+> walk that retired or descended it again would retire frames
+> many times over.
+
 **REQ-reclaim-range-delete** (behavior): Deleting a key range MUST
 remove every stored key in the half-open range and retire everything
 the removal unreferences — whole subtrees strictly inside the range as
@@ -494,9 +538,10 @@ as leaked and reclaim them under committed data. The marking
 re-verifies every node frame it reads — verification caches
 notwithstanding, since its marks derive from those frames'
 content — and a mismatch ends the sweep with the fault and nothing
-re-entered. The surfaced quarantine
-count resets when a sweep completes — and never a page reachable
-from any state a reader could still acquire.
+re-entered. The surfaced quarantine count resets when a sweep
+completes, and a lenient drop's signal when the sweep marked no
+state older than the drop's commit (REQ-reclaim-drop-lenient) — and
+never a page reachable from any state a reader could still acquire.
 
 > Copy-on-write makes the sweep sound: a state, once unreachable,
 > never becomes reachable again — pins are acquired only against the

@@ -619,6 +619,31 @@ func boolDepth(b bool) int {
 // drop retires every run, and a retirement reads each run's head to
 // agree on its length — cold heads, one page read (and, with
 // checksums, one digest) per extent.
+// BenchmarkDropTailTree drops a small tree whose pages sit past a
+// large one — the arm that sees a retirement set sized by the file
+// rather than the tree, which BenchmarkDropExtents cannot (its tree
+// fills its file).
+func BenchmarkDropTailTree(b *testing.B) {
+	cfg := node.Config{PageSize: 4096, GroupTarget: 16, Checksums: true}
+	m := newMemPager(cfg.PageSize)
+	m.next += 1 << 26 // the tree's pages past 64 Mi units of file
+	for b.Loop() {
+		b.StopTimer()
+		tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchPlain{}, 0, m, nil)
+		for i := 0; i < 50; i++ {
+			if err := tr.Put([]byte(fmt.Sprintf("s%06d", i)), []byte("v")); err != nil {
+				b.Fatal(err)
+			}
+		}
+		m.commitAll()
+		w := NewWriter(cfg, node.LeafInterleaved{}, node.BranchPlain{}, tr.Root(), m, nil)
+		b.StartTimer()
+		if err := w.Drop(); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
 func BenchmarkDropExtents(b *testing.B) {
 	cfg := node.Config{PageSize: 4096, GroupTarget: 16, Checksums: true}
 	val := bytes.Repeat([]byte{'v'}, 5000)

@@ -81,7 +81,7 @@ Slot layout (little-endian):
 | 48:56 | `RPLTail` u64 | newest retired-page-log segment (0 = empty log) |
 | 56:60 | `RPLHeadSkip` u32 | head-segment entries already consumed |
 | 60:64 | reserved | zero |
-| 64:72 | `Flags` u64 | bit 0: page digests enabled |
+| 64:72 | `Flags` u64 | bit 0: page digests enabled; bit 1: a leak signal stands — a lenient drop left units to the leak-reclaim sweep and no sweep has settled them (REQ-reclaim-drop-lenient) |
 | 72:80 | `Digest` u64 | XXH3-64 over bytes 0:72 |
 
 **REQ-format-crash-model** (behavior): Recovery MUST land on a

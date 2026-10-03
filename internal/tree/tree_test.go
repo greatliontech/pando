@@ -23,6 +23,7 @@ type memPager struct {
 	retired   map[node.UnitID]int
 	runOK     map[node.UnitID]bool        // extent-run digest dedup
 	verifyErr map[node.UnitID]error       // injected digest failures
+	judgeErr  map[node.UnitID]error       // injected judge rejections (a frame rotted after its verification)
 	allocEnd  map[node.UnitID]node.UnitID // each unit -> its allocation's end (exclusive): the run-length bound
 
 	noWindows  bool // AllocWindowRun refuses: exercises the slab fallback
@@ -99,7 +100,7 @@ func (m *memPager) Unit(id node.UnitID) []byte {
 
 // Judge is the pager's over this fake: no digests here, so every
 // frame passes — the judged walks are pinned over the real pager.
-func (m *memPager) Judge(node.UnitID, []byte) error { return nil }
+func (m *memPager) Judge(id node.UnitID, _ []byte) error { return m.judgeErr[id] }
 
 func (m *memPager) Run(first node.UnitID, n int) []byte {
 	if first == 0 || first+node.UnitID(n) > m.next {

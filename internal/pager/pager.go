@@ -424,6 +424,8 @@ type Pager struct {
 	// allocMu guards the allocation state shards share (shard.go); the
 	// serial write path never takes it.
 	allocMu sync.Mutex
+
+	leakMark int // the next commit's leak-pending disposition (MarkLeak, SettleLeak)
 }
 
 // ErrPageDigest reports a page whose stored digest does not match its
@@ -1430,6 +1432,13 @@ func (p *Pager) Commit(root node.UnitID) error {
 	m.Seq++
 	m.HighWater = uint64(p.highWater)
 	m.Root = uint64(root)
+	switch p.leakMark {
+	case leakMarkSet:
+		m.Flags |= file.FlagLeakPending
+	case leakMarkSettle:
+		m.Flags &^= file.FlagLeakPending
+	}
+	p.leakMark = leakMarkKeep
 	u := p.pendingRPL
 	m.RPLHead = u.head
 	m.RPLTail = u.tail
@@ -2185,7 +2194,34 @@ func (p *Pager) recycle() {
 // frontier, every slab buffer is dropped, and the batch's log pulls are
 // un-pulled (the free pool empties, the cursor rewinds to the durable
 // one). Nothing durable changed.
+// leakMark is what the next commit does to the meta's leak-pending
+// flag (REQ-reclaim-drop-lenient): keep it, set it (the batch holds
+// a lenient drop with a fault), or settle it (the batch holds a
+// sweep that settled every standing signal).
+const (
+	leakMarkKeep = iota
+	leakMarkSet
+	leakMarkSettle
+)
+
+// MarkLeak makes the next commit set the meta's leak-pending flag; a
+// settle requested earlier in the batch is overridden — the new leak
+// stands.
+func (p *Pager) MarkLeak() { p.leakMark = leakMarkSet }
+
+// SettleLeak makes the next commit clear the meta's leak-pending flag
+// unless a leak is marked in the same batch.
+func (p *Pager) SettleLeak() {
+	if p.leakMark != leakMarkSet {
+		p.leakMark = leakMarkSettle
+	}
+}
+
+// LeakPending reports the committed meta's leak-pending flag.
+func (p *Pager) LeakPending() bool { return p.meta.Flags&file.FlagLeakPending != 0 }
+
 func (p *Pager) Abort() {
+	p.leakMark = leakMarkKeep
 	// Best-effort: a failed protect-back leaves an unreferenced window
 	// writable until the next commit's close; the abort itself cannot
 	// fail for it.

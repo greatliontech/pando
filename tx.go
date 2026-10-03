@@ -225,7 +225,12 @@ type Tx struct {
 	// the registry as any update does.
 	scope   map[string]bool
 	dropped []string
-	created []string
+	// skipped and skipFaults count what this transaction's lenient
+	// drops left to the sweep — the units, and the faults — recorded
+	// as the leak signal when the batch publishes, never for a
+	// rolled-back closure (the closure snapshot carries them).
+	skipped, skipFaults int
+	created             []string
 	// deferRegistry marks a worker-group transaction whose registry is
 	// a reader: creates and drops become intents the leader replays.
 	// Scope CHECKS apply wherever scope is set — serial scheduling
@@ -270,6 +275,7 @@ func (tx *Tx) reset(db *DB, r tree.PageReader, w tree.PageWriter, regRoot node.U
 	// alone, so they are never set on a transaction that is reset;
 	// the drop list is appended on both paths.
 	tx.dropped = tx.dropped[:0]
+	tx.skipped, tx.skipFaults = 0, 0
 	if tx.open == nil {
 		tx.open = map[string]*Tree{}
 	}
@@ -706,6 +712,72 @@ func (tx *Tx) DropTree(name string) error {
 	return nil
 }
 
+// DropFault is one thing a lenient drop could not vouch for: a node
+// or sidecar frame the walk's judge rejected or could not read (with
+// everything beneath it), a page the walk accepted but could not
+// parse (retired itself; what it named unreached), or an extent run
+// a retirement refused.
+type DropFault struct {
+	Page  node.UnitID // the frame, or the run's head
+	Units int         // units the fault names that went unretired: a frame's run, a run's length as its reference says it (a rotted reference counting as it reads); 0 for a parsed-but-malformed page, a frame reached twice, or a run of unknowable length
+	Err   error       // the verdict, wrapping ErrCorrupt
+}
+
+// DropReport is what a lenient drop left to the sweep.
+type DropReport struct {
+	Faults       []DropFault
+	SkippedUnits int // the sum of the faults' units — a signal, not a measure: the pages beneath a skipped frame are not counted, a rotted reference counts as it reads
+}
+
+// DropTreeLenient is DropTree for a tree the strict drop refuses: the
+// registry entry is removed and everything the drop's judged walk
+// vouches for is retired, each frame once, while whatever it cannot
+// — a frame the judge rejects or the walk cannot read, with
+// everything beneath it; an extent run a retirement refuses; a frame
+// reached twice through a rotted pointer; the whole tree, when its
+// root is refused — is skipped and reported, never retired (a page
+// the walk accepted but could not parse is retired itself, what the
+// failed parse named reported). The skipped units are left to the
+// leak-reclaim sweep, which reclaims them by complement once no
+// acquirable state reaches the tree: the drop's faults are recorded
+// against its commit as a leak signal — surfaced as
+// Stats.SkippedUnits, arming the maintenance loop's sweep as the
+// quarantine count does — once the drop's batch publishes, and the
+// record clears only when a sweep completes over states none of
+// which precedes the drop's commit (a pinned snapshot, or the anchor
+// state before the next checkpoint in anchored sync, still reaches
+// the tree; a sweep over such a state marks the skipped units
+// reachable, or refuses with the fault where a frame rotted, and
+// the signal stays armed) (REQ-reclaim-drop-lenient). A healthy tree
+// reports no fault.
+func (tx *Tx) DropTreeLenient(name string) (DropReport, error) {
+	var rep DropReport
+	if err := tx.writable("drop", name); err != nil {
+		return rep, err
+	}
+	h, err := tx.Tree(name)
+	if err != nil {
+		return rep, err
+	}
+	err = h.t.DropLenient(func(id node.UnitID, units int, err error) {
+		rep.Faults = append(rep.Faults, DropFault{Page: id, Units: units, Err: err})
+		rep.SkippedUnits += units
+	})
+	if err != nil {
+		return DropReport{}, tx.poison(err)
+	}
+	if !tx.deferRegistry {
+		if _, err := tx.reg.Delete([]byte(name)); err != nil {
+			return DropReport{}, tx.poison(err)
+		}
+	}
+	tx.skipped += rep.SkippedUnits
+	tx.skipFaults += len(rep.Faults)
+	tx.dropped = append(tx.dropped, name)
+	tx.discard(name)
+	return rep, nil
+}
+
 // Config returns the tree's configuration as the registry persists it:
 // the creation-normalized record — defaults filled at CreateTree, never
 // a caller's zero values — so a consumer's declared shape and the
@@ -799,11 +871,15 @@ type txSnap struct {
 	// leader's replay.
 	droppedLen int
 	createdLen int
+	// A failed closure's lenient drops arm nothing: the counts rewind
+	// with the closure.
+	skipped, skipFaults int
 }
 
 func (tx *Tx) snap() txSnap {
 	s := txSnap{regRoot: tx.reg.Root(), regDirty: tx.reg.Dirty(),
-		droppedLen: len(tx.dropped), createdLen: len(tx.created)}
+		droppedLen: len(tx.dropped), createdLen: len(tx.created),
+		skipped: tx.skipped, skipFaults: tx.skipFaults}
 	for name, h := range tx.open {
 		s.names = append(s.names, name)
 		s.roots = append(s.roots, h.t.Root())
@@ -817,6 +893,7 @@ func (tx *Tx) restore(s txSnap) {
 	tx.poisoned = nil // the poisoned state is being discarded
 	tx.reg.SetRoot(s.regRoot, s.regDirty)
 	tx.created = tx.created[:s.createdLen]
+	tx.skipped, tx.skipFaults = s.skipped, s.skipFaults
 	// Names the failed closure dropped: DropTree destroyed their
 	// handles at drop time (and a recreate may have replaced them with
 	// a different-layout tree), so rolling the drop back means
@@ -896,6 +973,8 @@ func (tx *Tx) wasDropped(name string) bool {
 // tree's record. Names across groups are disjoint by the partition,
 // so replay order across groups is immaterial.
 func (tx *Tx) foldInto(leader *Tx) error {
+	leader.skipped += tx.skipped
+	leader.skipFaults += tx.skipFaults
 	for _, name := range tx.dropped {
 		if _, err := leader.reg.Delete([]byte(name)); err != nil {
 			return fmt.Errorf("pando: registry fold: %w", err)

@@ -67,6 +67,11 @@ const (
 
 	// FlagChecksums marks page digests enabled at creation.
 	FlagChecksums = 1 << 0
+	// FlagLeakPending marks a leak signal standing: a lenient drop
+	// left units to the leak-reclaim sweep, and no sweep has settled
+	// them yet — an open with the mark standing arms the sweep
+	// (REQ-reclaim-drop-lenient).
+	FlagLeakPending = 1 << 1
 )
 
 var magic = [8]byte{'p', 'a', 'n', 'd', 'o', 0, 'd', 'b'}

@@ -533,10 +533,20 @@ bindings {
 
 bindings {
   requirement_id: "REQ-format-file-head"
-  content_hash: "4d79c5fdc5fbfd8687b8a52ea720056bd8844e60e94cac65468f50555fd0dc70"
-  source_hash: "143d1d420438c7533c725788e07f7c7f8a117b70da65ed18418d7c2c511d6f62"
+  content_hash: "853a5c6d60b29bb106472065ccdb73adbb3128a454c6d30d97732777ee9d70a7"
+  source_hash: "3c310df774b60f26dd96038e6646acb407a81292b2a5e33485aac4d7f6e89aeb"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/pager.TestCreatedStoreAlternatesFromSlotA"
   role: BINDING_ROLE_TESTS
   shape_hash: "36b15d7d648f23f77ced828be04d6904070bc977077116198b7c42a7b5058d7f"
+}
+
+bindings {
+  requirement_id: "REQ-format-file-head"
+  content_hash: "853a5c6d60b29bb106472065ccdb73adbb3128a454c6d30d97732777ee9d70a7"
+  source_hash: "3c310df774b60f26dd96038e6646acb407a81292b2a5e33485aac4d7f6e89aeb"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestLenientDropSignalOutlivesTheOpen"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "6ff94b43fac9454fabdf04532804556d3bdac6b01f6c94ec2da3f50948dc7167"
 }

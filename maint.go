@@ -20,9 +20,10 @@ import (
 // over a pinned snapshot.
 
 // MaintenanceOptions configures the engine-owned background loop —
-// off unless set. Each tick runs a leak-reclaim sweep when leaked
-// segments are surfaced, then a compaction step; scrubs run on their
-// own (typically much longer) cadence.
+// off unless set. Each tick runs a leak-reclaim sweep when a leak is
+// surfaced — quarantined retired-page-log segments, or units a
+// lenient drop left to the sweep — then a compaction step; scrubs
+// run on their own (typically much longer) cadence.
 type MaintenanceOptions struct {
 	// Interval between maintenance ticks.
 	Interval time.Duration
@@ -37,14 +38,29 @@ type MaintenanceOptions struct {
 // unreachable from every acquirable state (current, anchor, pinned
 // snapshots), not accounted by the retired-page log, and not meta.
 // The leaked units re-enter reclamation through this call's own
-// commit; the surfaced quarantine count resets. Returns the number of
+// commit; the surfaced quarantine count resets, and so does a lenient
+// drop's signal when every state this sweep marked is the drop's
+// commit or later — a sweep over an older state that still reaches
+// the dropped tree settles nothing of it. Returns the number of
 // units reclaimed.
 func (db *DB) SweepLeaked() (int, error) {
 	swept := 0
+	var oldestMarked uint64
 	err := db.Update(func(tx *Tx) error {
-		mark, err := db.markAcquirable()
+		mark, oldest, err := db.markAcquirable()
 		if err != nil {
 			return err
+		}
+		oldestMarked = oldest
+		// This sweep settles every standing signal when no marked
+		// state precedes the newest drop and this batch holds no new
+		// drop: its commit clears the meta's mark.
+		if newest, ok := db.newestSkip(); (!ok || newest <= oldest) && tx.skipFaults == 0 && db.p.LeakPending() {
+			// The settle rides this batch's commit: a sweep that found
+			// nothing to reclaim must still publish, or the mark would
+			// outlive every record and arm a full sweep at every open.
+			db.p.SettleLeak()
+			tx.reg.Touch()
 		}
 		// RPL footprint and the pool: accounted, not leaked.
 		db.p.RPLReach(func(first node.UnitID, count int) { mark.run(first, count) })
@@ -74,6 +90,7 @@ func (db *DB) SweepLeaked() (int, error) {
 		// and clearing the surfaced count then would stop the
 		// background loop from ever retrying the sweep.
 		db.p.ResetQuarantined()
+		db.clearSkipsThrough(oldestMarked)
 		db.stats.sweptUnits.Add(uint64(swept))
 	}
 	return swept, err
@@ -103,26 +120,31 @@ func (m *markSet) has(id node.UnitID) bool {
 }
 
 // markAcquirable marks every page reachable from every acquirable
-// state, plus the meta region.
-func (db *DB) markAcquirable() (*markSet, error) {
+// state, plus the meta region, and reports the oldest marked state's
+// commit seq — what a lenient drop's signal is settled against.
+func (db *DB) markAcquirable() (*markSet, uint64, error) {
 	mark := newMarkSet(db.p.HighWater())
 	mark.run(0, int(db.p.MetaUnitCount()))
 	states := db.p.MaintStates()
 	seen := map[uint64]struct{}{}
+	oldest := ^uint64(0)
 	for _, m := range states {
+		if m.Seq < oldest {
+			oldest = m.Seq
+		}
 		if _, ok := seen[m.Seq]; ok {
 			continue
 		}
 		seen[m.Seq] = struct{}{}
 		if err := db.markState(m, mark); err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 	}
 	// The sweeping transaction's own view needs no separate walk:
 	// earlier same-batch updates' state is covered by the caller's
 	// BatchReach (their allocations and retirements), and everything
 	// older is committed state the metas cover.
-	return mark, nil
+	return mark, oldest, nil
 }
 
 // markState marks one state's full reachable set: its registry tree
@@ -712,7 +734,8 @@ func (db *DB) maintTick(opt MaintenanceOptions, n int) {
 		}
 	}
 	refused := db.sched.sweepRefusedAt
-	if db.p.Quarantined() > 0 && (refused == 0 || (n-refused)%maintDrainEvery == 0) {
+	leak := db.p.Quarantined() > 0 || db.leakArmed()
+	if leak && (refused == 0 || (n-refused)%maintDrainEvery == 0) {
 		_, err := db.SweepLeaked()
 		failed(err)
 		db.sched.sweepRefusedAt = 0

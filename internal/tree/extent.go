@@ -135,7 +135,7 @@ func (t *Tree) retireExtent(freed node.ExtentRef) {
 	// could finish. Either is the structure's verdict, parked for the
 	// operation to surface.
 	if n <= 0 || t.r.Run(freed.Page, n) == nil {
-		t.park(fmt.Errorf("%w: extent %d: a run of %d units is not readable", ErrCorrupt, freed.Page, n))
+		t.refuseRun(freed.Page, max(n, 0), fmt.Errorf("%w: extent %d: a run of %d units is not readable", ErrCorrupt, freed.Page, n))
 		return
 	}
 	// On a checksummed store every retiring path reads its references
@@ -149,17 +149,26 @@ func (t *Tree) retireExtent(freed node.ExtentRef) {
 	if !t.cfg.Checksums {
 		hb, err := t.headPage(freed.Page)
 		if err != nil {
-			t.park(err)
+			t.refuseRun(freed.Page, n, err)
 			return
 		}
 		if got := node.ExtentLen(hb); got != freed.Len {
-			t.park(fmt.Errorf("%w: extent %d length %d, the retiring reference says %d", ErrCorrupt, freed.Page, got, freed.Len))
+			t.refuseRun(freed.Page, n, fmt.Errorf("%w: extent %d length %d, the retiring reference says %d", ErrCorrupt, freed.Page, got, freed.Len))
 			return
 		}
 	}
-	for i := 0; i < n; i++ {
-		t.w.Retire(freed.Page + node.UnitID(i))
+	t.retireRun(freed.Page, n)
+}
+
+// refuseRun is a retirement's refusal of a run: parked for the
+// operation to surface, or — under a lenient drop — handed to its
+// skip hook with the units the reference names, left to the sweep.
+func (t *Tree) refuseRun(head node.UnitID, units int, err error) {
+	if t.skip != nil {
+		t.skip(head, units, err)
+		return
 	}
+	t.park(err)
 }
 
 // retireFreed routes a mutation's unreferenced extents to Retire —

@@ -38,7 +38,7 @@ type visitFuncs struct {
 	node    func(id node.UnitID)        // pre-order, every node page
 	keyExt  func(ref node.KeyExtentRef) // leaf entry and separator key extents
 	valExt  func(ref node.ExtentRef)    // leaf entry value extents
-	sidecar func(sid node.UnitID)       // once per chain page, newest-first
+	sidecar func(sid node.UnitID)       // once per chain page, newest-first: before the page is read, or under a judging walk after its frame is judged and accepted (a retiring walk never retires a rejected frame)
 	leave   func(id node.UnitID)        // post-order, every node page
 	// verdict judges every node page right after node and before
 	// anything of the page is parsed: a non-nil error rejects it — the
@@ -60,6 +60,14 @@ type visitFuncs struct {
 	// fails the walk as the read did. The root's failure always fails
 	// the walk — nothing is reachable.
 	unreadable func(id node.UnitID, err error) bool
+	// malformed, when set, decides a non-root page the walk accepted
+	// but could not parse — its extent references, its sidecar link
+	// or its child table — in place of unreadable: the page itself
+	// was judged (a lenient drop retires it) while whatever the failed
+	// parse named is left unreached (the rest of the page — a branch's
+	// separators and children after a refused chain link — is walked
+	// on). Nil: unreadable decides, as the scrub has it.
+	malformed func(id node.UnitID, err error) bool
 	// judge makes the walk one whose outcome retires pages: every node
 	// frame — and every sidecar frame — is copied and judged before a
 	// page name is read from it (judgedPage), and a frame the judge
@@ -123,7 +131,11 @@ func (t *Tree) visitRec(id node.UnitID, depth int, f *visitFuncs) error {
 	// nothing, the sweep marks nothing).
 	malformed := func(err error) error {
 		v := t.verdict(id, err)
-		if depth > 0 && f.unreadable != nil && f.unreadable(id, v) {
+		decide := f.malformed
+		if decide == nil {
+			decide = f.unreadable
+		}
+		if depth > 0 && decide != nil && decide(id, v) {
 			return nil
 		}
 		return v
@@ -158,12 +170,25 @@ func (t *Tree) visitRec(id node.UnitID, depth int, f *visitFuncs) error {
 			has = false
 		}
 		if has {
-			hooks := chainHooks{
-				judge: f.judge,
-				visit: f.sidecar,
-				page: func(sid node.UnitID, sb []byte) bool {
+			hooks := chainHooks{judge: f.judge}
+			if f.judge {
+				// A retiring walk sees a chain page only once its
+				// frame is judged and accepted: a rejected page is
+				// never retired, and the chain ends there.
+				hooks.page = func(sid node.UnitID, sb []byte) bool {
+					if f.verdict != nil && f.verdict(sid, sb) != nil {
+						return false
+					}
+					if f.sidecar != nil {
+						f.sidecar(sid)
+					}
+					return true
+				}
+			} else {
+				hooks.visit = f.sidecar
+				hooks.page = func(sid node.UnitID, sb []byte) bool {
 					return f.verdict == nil || f.verdict(sid, sb) == nil
-				},
+				}
 			}
 			if f.unreadable != nil {
 				hooks.unreadable = func(sid node.UnitID, err error) bool {

@@ -216,13 +216,19 @@ type dbStats struct {
 	applyNanos, syncNanos                                    atomic.Uint64
 	retiredUnits                                             atomic.Uint64
 	sweptUnits, scrubbedUnits, scrubFaults, relocatedUnits   atomic.Uint64
-	maintSteps                                               atomic.Uint64
-	maintTicks                                               atomic.Uint64 // loop-private: cadenced ticks only, carries the loop's bootstrap window
-	maintCalls                                               atomic.Uint64 // explicit CompactStep calls only, carries their drain amortization window
-	defragTicks                                              atomic.Uint64 // loop-private: cadenced defrag ticks, carries its bootstrap window
-	defragPacked                                             atomic.Uint64 // units re-entered contiguous by completed circuits (vacated units count in relocatedUnits per slice)
-	maintIdle                                                atomic.Bool   // last step produced no frontier release
-	maintSkips, maintTailFree                                atomic.Uint64
+	// skips is the leak signal lenient drops arm: one record per
+	// published batch with a fault, against the batch's commit seq,
+	// cleared by a sweep that completed over states none of which
+	// precedes that seq (REQ-reclaim-drop-lenient). Under skipsMu.
+	skipsMu                   sync.Mutex
+	skips                     []leakSkip
+	maintSteps                atomic.Uint64
+	maintTicks                atomic.Uint64 // loop-private: cadenced ticks only, carries the loop's bootstrap window
+	maintCalls                atomic.Uint64 // explicit CompactStep calls only, carries their drain amortization window
+	defragTicks               atomic.Uint64 // loop-private: cadenced defrag ticks, carries its bootstrap window
+	defragPacked              atomic.Uint64 // units re-entered contiguous by completed circuits (vacated units count in relocatedUnits per slice)
+	maintIdle                 atomic.Bool   // last step produced no frontier release
+	maintSkips, maintTailFree atomic.Uint64
 	// reusedUnits mirrors the pager's counter: written by the committer
 	// after each batch (the pager itself is single-goroutine state).
 	reusedUnits atomic.Uint64
@@ -253,6 +259,7 @@ type Stats struct {
 	RetiredUnits    uint64 // units handed to reclamation by committed batches
 	ReusedUnits     uint64 // units served from the retired-page log this open
 	Quarantined     uint64 // retired-page-log truncations found at open (leaked segments)
+	SkippedUnits    uint64 // units lenient drops left to the sweep, until a sweep completed over states none of which precedes their drop — a leak signal (REQ-reclaim-drop-lenient)
 
 	// Open-snapshot accounting (instantaneous).
 	OpenPins        uint64 // live pins: public Snapshots plus in-flight Views
@@ -494,6 +501,13 @@ func newDB(p *pager.Pager) (*DB, error) {
 	db.viewPool.New = func() any { return &Tx{} }
 	db.writeTx = &Tx{}
 	p.SnapshotPublish(db.committed.Store)
+	if p.LeakPending() {
+		// A lenient drop's signal outlived its open: armed again, its
+		// units unknown (the file carries the mark alone), settled by
+		// the first sweep — nothing older than the recovered state is
+		// acquirable.
+		db.recordSkip(0, 0)
+	}
 	// The registry's reserved-form records must pair before anything is
 	// served (REQ-core-reserved-names): a reserved name without its
 	// logical tree is a foreign or half-written registry, and the open
@@ -794,6 +808,7 @@ func (db *DB) Stats() Stats {
 		RetiredUnits:        db.stats.retiredUnits.Load(),
 		ReusedUnits:         db.stats.reusedUnits.Load(),
 		Quarantined:         db.p.Quarantined(),
+		SkippedUnits:        db.skippedUnits(),
 
 		SweptUnits:     db.stats.sweptUnits.Load(),
 		ScrubbedUnits:  db.stats.scrubbedUnits.Load(),
@@ -1090,6 +1105,11 @@ func (db *DB) runBatch(batch []*update) {
 		retired := uint64(len(db.p.Retired()))
 		t1 := time.Now()
 		if commitErr == nil {
+			if tx.skipFaults > 0 {
+				// The batch's lenient drops: the leak signal stands in
+				// the meta until a sweep settles it.
+				db.p.MarkLeak()
+			}
 			commitErr = db.p.Commit(tx.reg.Root())
 		}
 		db.stats.syncNanos.Add(uint64(time.Since(t1)))
@@ -1104,6 +1124,12 @@ func (db *DB) runBatch(batch []*update) {
 			// predecessor while readers can still revalidate onto it
 			// (see SnapshotPublish).
 			db.p.SnapshotPublish(db.committed.Store)
+			// Published: the batch's lenient drops arm the sweep,
+			// against this commit — a fault with no countable units
+			// arms it too.
+			if tx.skipFaults > 0 {
+				db.recordSkip(db.p.Meta().Seq, tx.skipped)
+			}
 		}
 	} else {
 		db.p.Abort()
@@ -1178,4 +1204,68 @@ func (g *closeGate) shut(onShut func()) bool {
 		onShut()
 	}
 	return true
+}
+
+// leakSkip is one published lenient drop's leak signal: the commit it
+// published with and the units it left to the sweep.
+type leakSkip struct {
+	seq   uint64
+	units int
+}
+
+// recordSkip arms the leak signal with a published batch's lenient
+// drops.
+func (db *DB) recordSkip(seq uint64, units int) {
+	db.stats.skipsMu.Lock()
+	db.stats.skips = append(db.stats.skips, leakSkip{seq: seq, units: units})
+	db.stats.skipsMu.Unlock()
+}
+
+// leakArmed reports whether a lenient drop's signal stands.
+func (db *DB) leakArmed() bool {
+	db.stats.skipsMu.Lock()
+	defer db.stats.skipsMu.Unlock()
+	return len(db.stats.skips) > 0
+}
+
+// newestSkip reports the newest standing signal's commit seq.
+func (db *DB) newestSkip() (seq uint64, ok bool) {
+	db.stats.skipsMu.Lock()
+	defer db.stats.skipsMu.Unlock()
+	for _, s := range db.stats.skips {
+		if s.seq >= seq {
+			seq, ok = s.seq, true
+		}
+	}
+	return seq, ok
+}
+
+// skippedUnits sums the standing signals' units.
+func (db *DB) skippedUnits() uint64 {
+	db.stats.skipsMu.Lock()
+	defer db.stats.skipsMu.Unlock()
+	var n uint64
+	for _, s := range db.stats.skips {
+		n += uint64(s.units)
+	}
+	return n
+}
+
+// clearSkipsThrough drops the signals a completed sweep settled: those
+// whose drop committed at or before every state the sweep marked —
+// no marked state reaches their tree, so its complement re-entered
+// their units. A signal whose drop a marked state precedes stands.
+func (db *DB) clearSkipsThrough(oldestMarked uint64) {
+	db.stats.skipsMu.Lock()
+	defer db.stats.skipsMu.Unlock()
+	kept := db.stats.skips[:0]
+	for _, s := range db.stats.skips {
+		if s.seq > oldestMarked {
+			kept = append(kept, s)
+		}
+	}
+	for i := len(kept); i < len(db.stats.skips); i++ {
+		db.stats.skips[i] = leakSkip{}
+	}
+	db.stats.skips = kept
 }

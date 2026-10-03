@@ -1017,7 +1017,9 @@ func (t *Tree) removeEmpty(path []level, emptyID node.UnitID) error {
 func (t *Tree) retireKeyExtent(ke node.KeyExtentRef) {
 	tail, ok := t.keyExtContent(ke)
 	if !ok {
-		t.park(fmt.Errorf("%w: key extent %d: length %d at or below the inline threshold", ErrCorrupt, ke.Page, ke.Len))
+		// The run's length is unknowable from a reference the format
+		// refuses: no units named.
+		t.refuseRun(ke.Page, 0, fmt.Errorf("%w: key extent %d: length %d at or below the inline threshold", ErrCorrupt, ke.Page, ke.Len))
 		return
 	}
 	t.retireExtent(node.ExtentRef{Page: ke.Page, Len: tail})

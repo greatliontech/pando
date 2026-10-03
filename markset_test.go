@@ -32,7 +32,7 @@ func TestMarkSetBounds(t *testing.T) {
 func TestMarkAcquirableCoversTheMetaRegion(t *testing.T) {
 	db, _ := openTemp(t, Options{})
 	defer db.Close()
-	mark, err := db.markAcquirable()
+	mark, _, err := db.markAcquirable()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -69,7 +69,7 @@ func TestMarkAcquirableCoversEveryState(t *testing.T) {
 	if len(states) < 3 || states[0].Seq != states[1].Seq || states[2].Seq >= states[0].Seq {
 		t.Fatalf("fixture: states %v, want the published state twice then an older pinned one", seqsOf(states))
 	}
-	mark, err := db.markAcquirable()
+	mark, _, err := db.markAcquirable()
 	if err != nil {
 		t.Fatal(err)
 	}

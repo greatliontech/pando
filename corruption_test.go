@@ -471,12 +471,14 @@ func TestRetirementRefusesAReferenceLongerThanItsHead(t *testing.T) {
 	}
 }
 
-func retireALongerReference(t *testing.T, opt Options, want string) {
-	db, path := openTemp(t, opt)
-	defer db.Close()
+// longerReferenceFixture makes tree t with two extent values and rots
+// the first value's reference on the leaf to twice its length — a
+// reference its run's head disagrees with — returning the leaf's root
+// and the second value, which must survive every refused retirement.
+func longerReferenceFixture(t *testing.T, db *DB, path string) (root uint64, big2 []byte) {
+	t.Helper()
 	big := bytes.Repeat([]byte{'v'}, 6000)
-	big2 := bytes.Repeat([]byte{'w'}, 6000)
-	var root uint64
+	big2 = bytes.Repeat([]byte{'w'}, 6000)
 	if err := db.Update(func(tx *Tx) error {
 		tr, err := tx.CreateTree("t", TreeConfig{})
 		if err != nil {
@@ -529,7 +531,14 @@ func retireALongerReference(t *testing.T, opt Options, want string) {
 	}
 	binary.LittleEndian.PutUint64(lenBytes[:], 12000)
 	rotAt(t, path, node.UnitID(root), at, lenBytes[:])
-	err = db.Update(func(tx *Tx) error {
+	return root, big2
+}
+
+func retireALongerReference(t *testing.T, opt Options, want string) {
+	db, path := openTemp(t, opt)
+	defer db.Close()
+	_, big2 := longerReferenceFixture(t, db, path)
+	err := db.Update(func(tx *Tx) error {
 		tr, err := tx.Tree("t")
 		if err != nil {
 			return err

@@ -95,6 +95,15 @@ type Tree struct {
 	jbufs   [][]byte      // judged-frame copies, one per walk depth (judgedPage)
 	sbuf    []byte        // the judged sidecar copy under a judging walk
 	tcErr   error         // a parked fault: a comparator's extent read, a retirement's run (park)
+	// skip, while a lenient drop walks, takes what the walk cannot
+	// vouch for in place of park: the page or run head, the units it
+	// names that go unretired, and the verdict (DropLenient).
+	skip func(id node.UnitID, units int, err error)
+	// dropRetired, while a drop walks, holds every unit the walk
+	// retired: a unit named twice — a reference rotted onto a run or
+	// frame already retired, which a judge cannot see on a store
+	// without checksums — is a verdict, never a second retirement.
+	dropRetired *unitSet
 
 	// gen counts mutations; cursors capture it at open and refuse to
 	// run once it moves — their decoded position stands on pages a
@@ -295,8 +304,102 @@ func (t *Tree) allocNode(k unitKind) (node.UnitID, []byte) {
 // retireNode hands a whole node frame to Retire: a node vacates as its
 // full unit run, or the tail units leak (REQ-reclaim-conservation).
 func (t *Tree) retireNode(id node.UnitID) {
-	for i := 0; i < t.runUnits; i++ {
-		t.w.Retire(id + node.UnitID(i))
+	t.retireRun(id, t.runUnits)
+}
+
+// retireRun hands a run of n units at first to Retire — under a drop
+// walk, once: a run any unit of which the walk already retired is
+// refused whole as the structure's verdict (parked, or a lenient
+// drop's skip, named by its head), none of it retired again.
+func (t *Tree) retireRun(first node.UnitID, n int) {
+	if t.dropRetired != nil {
+		if t.dropRetired.any(first, n) {
+			t.refuseRun(first, 0, fmt.Errorf("%w: run %d named twice by the walk: a reference rotted onto units already retired", ErrCorrupt, first))
+			return
+		}
+		t.dropRetired.set(first, n)
+	}
+	for i := 0; i < n; i++ {
+		t.w.Retire(first + node.UnitID(i))
+	}
+}
+
+// unitSet is a drop walk's retirement set: a paged bitmap over unit
+// ids — one 4 KiB block of bits per region of 32 Ki units, a block
+// allocated the first time the walk retires a unit in its region —
+// so its memory is proportional to the regions the tree touches,
+// bounded by the units it retires, never by the file (a dense bitmap
+// sized by the highest id would zero one bit per unit of the file
+// below the tree, tens of megabytes for a tiny tree at a large
+// file's tail; a map per unit was measured at +90% on an
+// extent-heavy drop). The last region's block is cached: a walk
+// retires runs mostly in allocation order, so a run costs a word
+// test per unit and a map probe only when the region changes.
+type unitSet struct {
+	blocks map[node.UnitID]*unitBlock
+	region node.UnitID // the cached block's region
+	cached *unitBlock  // nil until the first set
+}
+
+// block returns the region's block, the cached one when it matches
+// — allocating when alloc is set, nil otherwise for an untouched
+// region.
+func (s *unitSet) block(r node.UnitID, alloc bool) *unitBlock {
+	if s.cached != nil && r == s.region {
+		return s.cached
+	}
+	blk := s.blocks[r]
+	if blk == nil && alloc {
+		if s.blocks == nil {
+			s.blocks = map[node.UnitID]*unitBlock{}
+		}
+		blk = new(unitBlock)
+		s.blocks[r] = blk
+	}
+	if blk != nil {
+		s.region, s.cached = r, blk
+	}
+	return blk
+}
+
+// unitBlock is one region's bits.
+type unitBlock [unitRegionBits / 64]uint64
+
+const unitRegionBits = 1 << 15 // units per block: 4 KiB of bits
+
+// any reports whether any unit of [first, first+n) is set.
+func (s *unitSet) any(first node.UnitID, n int) bool {
+	var blk *unitBlock
+	var region node.UnitID
+	for i := 0; i < n; i++ {
+		id := first + node.UnitID(i)
+		if r := id / unitRegionBits; i == 0 || r != region {
+			region = r
+			blk = s.block(r, false)
+		}
+		if blk == nil {
+			continue
+		}
+		bit := id % unitRegionBits
+		if blk[bit>>6]&(1<<(bit&63)) != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// set marks [first, first+n).
+func (s *unitSet) set(first node.UnitID, n int) {
+	var blk *unitBlock
+	var region node.UnitID
+	for i := 0; i < n; i++ {
+		id := first + node.UnitID(i)
+		if r := id / unitRegionBits; i == 0 || r != region {
+			region = r
+			blk = s.block(r, true)
+		}
+		bit := id % unitRegionBits
+		blk[bit>>6] |= 1 << (bit & 63)
 	}
 }
 

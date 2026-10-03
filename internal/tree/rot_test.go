@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"runtime"
 	"runtime/debug"
 	"strings"
 	"testing"
@@ -698,5 +699,440 @@ func TestAMalformedLeafHandsOutNoPage(t *testing.T) {
 		if id == leaf {
 			t.Fatalf("the malformed leaf %d was handed to the leaf hook", leaf)
 		}
+	}
+}
+
+// TestDropLenientRetiresAMalformedPageItself: a leaf the judge
+// accepted but the walk cannot parse is retired itself under a
+// lenient drop — its own frame is this tree's, vouched for by the
+// judge — while what it named (its extents) is left to the sweep,
+// reported with no units; its siblings and the root are retired as a
+// strict drop retires them, and the tree is left empty.
+func TestDropLenientRetiresAMalformedPageItself(t *testing.T) {
+	cfg := node.Config{PageSize: 4096, GroupTarget: 16}
+	mb := newMemPager(cfg.PageSize)
+	tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchPlain{}, 0, mb, nil)
+	for i := 0; i < 2000; i++ {
+		if err := tr.Put([]byte(fmt.Sprintf("k%06d", i)), bytes.Repeat([]byte{'v'}, 100)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mb.commitAll()
+	rootBuf := mb.arenaAt(tr.root)
+	if node.TypeOf(rootBuf) != (node.BranchPlain{}).Type() {
+		t.Fatal("harness: the root is a leaf")
+	}
+	root := tr.root
+	leaf := node.BranchPlain{}.Ptr0(&tr.cfg, rootBuf)
+	leafBuf := mb.arenaAt(leaf)
+	leafBuf[4], leafBuf[5] = 0xFF, 0xFF // the restart count, past the content
+	tr.gen++
+	before := map[node.UnitID]int{}
+	for id, n := range mb.retired {
+		before[id] = n
+	}
+	var faults []node.UnitID
+	var units int
+	if err := tr.DropLenient(func(id node.UnitID, u int, err error) {
+		if !errors.Is(err, ErrCorrupt) {
+			t.Fatalf("the skip hook was handed %v, want ErrCorrupt", err)
+		}
+		faults = append(faults, id)
+		units += u
+	}); err != nil {
+		t.Fatalf("a lenient drop over a malformed leaf = %v, want nil", err)
+	}
+	if len(faults) != 1 || faults[0] != leaf || units != 0 {
+		t.Fatalf("faults %v with %d units, want the leaf %d once with no units", faults, units, leaf)
+	}
+	if tr.root != 0 {
+		t.Fatalf("the tree's root after the lenient drop is %d, want 0", tr.root)
+	}
+	for _, id := range []node.UnitID{root, leaf} {
+		if mb.retired[id]-before[id] != 1 {
+			t.Fatalf("page %d retired %d times by the lenient drop, want once", id, mb.retired[id]-before[id])
+		}
+	}
+}
+
+// TestDropLenientSkipsWhatTheJudgeRejectsAndTheRoot: a frame the
+// judge rejects is skipped with its run's units and everything
+// beneath it, never retired, the rest of the tree retired; a root the
+// judge rejects skips the whole tree with the root's units.
+func TestDropLenientSkipsWhatTheJudgeRejectsAndTheRoot(t *testing.T) {
+	build := func(t *testing.T) (*Tree, *memPager, node.UnitID, node.UnitID) {
+		cfg := node.Config{PageSize: 4096, GroupTarget: 16}
+		mb := newMemPager(cfg.PageSize)
+		mb.judgeErr = map[node.UnitID]error{}
+		tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchPlain{}, 0, mb, nil)
+		for i := 0; i < 2000; i++ {
+			if err := tr.Put([]byte(fmt.Sprintf("k%06d", i)), bytes.Repeat([]byte{'v'}, 100)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		mb.commitAll()
+		rootBuf := mb.arenaAt(tr.root)
+		if node.TypeOf(rootBuf) != (node.BranchPlain{}).Type() {
+			t.Fatal("harness: the root is a leaf")
+		}
+		return tr, mb, tr.root, node.BranchPlain{}.Ptr0(&tr.cfg, rootBuf)
+	}
+	t.Run("leaf", func(t *testing.T) {
+		tr, mb, root, leaf := build(t)
+		mb.judgeErr[leaf] = fmt.Errorf("%w: injected", node.ErrDigest) // the leaf rotted after its verification
+		tr.gen++
+		var faults []node.UnitID
+		var units int
+		if err := tr.DropLenient(func(id node.UnitID, u int, err error) {
+			if !errors.Is(err, node.ErrDigest) {
+				t.Fatalf("the skip hook was handed %v, want the digest verdict", err)
+			}
+			faults = append(faults, id)
+			units += u
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if len(faults) != 1 || faults[0] != leaf || units != tr.runUnits {
+			t.Fatalf("faults %v with %d units, want the leaf %d once with its run of %d", faults, units, leaf, tr.runUnits)
+		}
+		if mb.retired[leaf] != 0 || mb.retired[root] != 1 {
+			t.Fatalf("retired: leaf %d times, root %d times; want the leaf never, the root once", mb.retired[leaf], mb.retired[root])
+		}
+	})
+	t.Run("root", func(t *testing.T) {
+		tr, mb, root, leaf := build(t)
+		mb.judgeErr[root] = fmt.Errorf("%w: injected", node.ErrDigest)
+		tr.gen++
+		var faults []node.UnitID
+		var units int
+		if err := tr.DropLenient(func(id node.UnitID, u int, err error) {
+			faults = append(faults, id)
+			units += u
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if len(faults) != 1 || faults[0] != root || units != tr.runUnits {
+			t.Fatalf("faults %v with %d units, want the root %d once with its run", faults, units, root)
+		}
+		if mb.retired[root] != 0 || mb.retired[leaf] != 0 || tr.root != 0 {
+			t.Fatalf("a rejected root: retired root %d leaf %d, tree root %d; want nothing retired and the tree empty", mb.retired[root], mb.retired[leaf], tr.root)
+		}
+	})
+}
+
+// TestDropLenientRetiresEachFrameOnceUnderACycle: a child pointer
+// rotted back to the root (a cycle the judge cannot see on a store
+// without checksums) is reported once as a frame reached twice, with
+// no units, and every frame is retired exactly once — never again on
+// the cycle's lap, never descended twice.
+func TestDropLenientRetiresEachFrameOnceUnderACycle(t *testing.T) {
+	cfg := node.Config{PageSize: 4096, GroupTarget: 16}
+	mb := newMemPager(cfg.PageSize)
+	tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchPlain{}, 0, mb, nil)
+	for i := 0; i < 2000; i++ {
+		if err := tr.Put([]byte(fmt.Sprintf("k%06d", i)), bytes.Repeat([]byte{'v'}, 100)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mb.commitAll()
+	root := tr.root
+	rootBuf := mb.arenaAt(root)
+	if node.TypeOf(rootBuf) != (node.BranchPlain{}).Type() {
+		t.Fatal("harness: the root is a leaf")
+	}
+	// The root's second child pointer rotted to the root itself.
+	var kids []node.UnitID
+	if err := tr.branch.Children(&tr.cfg, rootBuf, func(kid node.UnitID) { kids = append(kids, kid) }); err != nil {
+		t.Fatal(err)
+	}
+	if len(kids) < 3 {
+		t.Fatalf("harness: the root has %d children, want 3 or more", len(kids))
+	}
+	victim := kids[1]
+	var want [8]byte
+	binary.LittleEndian.PutUint64(want[:], uint64(victim))
+	at := bytes.Index(rootBuf, want[:])
+	if at < 0 {
+		t.Fatal("harness: the child pointer was not found on the root")
+	}
+	binary.LittleEndian.PutUint64(rootBuf[at:], uint64(root))
+	tr.gen++
+	var faults []node.UnitID
+	units := 0
+	if err := tr.DropLenient(func(id node.UnitID, u int, err error) {
+		if !errors.Is(err, ErrCorrupt) || !strings.Contains(err.Error(), "reached twice") {
+			t.Fatalf("the skip hook was handed %v, want a frame reached twice", err)
+		}
+		faults = append(faults, id)
+		units += u
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(faults) != 1 || faults[0] != root || units != 0 {
+		t.Fatalf("faults %v with %d units, want the root %d once as reached twice, no units", faults, units, root)
+	}
+	for id, n := range mb.retired {
+		if n != 1 {
+			t.Fatalf("page %d retired %d times, want once", id, n)
+		}
+	}
+	if mb.retired[root] != 1 || mb.retired[kids[0]] != 1 || mb.retired[kids[2]] != 1 {
+		t.Fatalf("retired: root %d, first child %d, third child %d; want each once", mb.retired[root], mb.retired[kids[0]], mb.retired[kids[2]])
+	}
+	if mb.retired[victim] != 0 {
+		t.Fatalf("the child the rotted pointer no longer names was retired %d times, want never (the sweep's)", mb.retired[victim])
+	}
+}
+
+// TestDropLenientNeverRetiresARejectedSidecar: a sidecar page the
+// judge rejects is skipped with its run and never retired (the chain
+// ends there), and a chain page linked back to itself is retired once
+// and reported once as reached twice — the branch and its children
+// retired as a strict drop retires them.
+func TestDropLenientNeverRetiresARejectedSidecar(t *testing.T) {
+	cfg := node.Config{PageSize: 4096, GroupTarget: 16, SpillDepth: 2}
+	build := func(t *testing.T) (*memPager, *Tree, node.UnitID) {
+		mb := newMemPager(cfg.PageSize)
+		mb.judgeErr = map[node.UnitID]error{}
+		tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, 0, mb, nil)
+		for i := 0; i < 4000; i++ {
+			if err := tr.Put([]byte(fmt.Sprintf("k%06d", i)), []byte("v")); err != nil {
+				t.Fatal(err)
+			}
+		}
+		rootBuf := mb.arenaAt(tr.root)
+		bb := node.BranchBuffered{}
+		resetBuffer(bb, &tr.cfg, rootBuf)
+		sid, sideBuf := mb.AllocRun(1)
+		clear(sideBuf)
+		node.InitSidecar(&tr.cfg, sideBuf)
+		if !setSidecar(bb, &tr.cfg, rootBuf, sideBuf, sid) {
+			t.Fatal("harness: SetSidecar refused")
+		}
+		mb.commitAll()
+		tr.gen++
+		return mb, tr, sid
+	}
+	t.Run("rejected", func(t *testing.T) {
+		mb, tr, sid := build(t)
+		mb.judgeErr[sid] = fmt.Errorf("%w: injected", node.ErrDigest)
+		var faults []node.UnitID
+		units := 0
+		if err := tr.DropLenient(func(id node.UnitID, u int, err error) {
+			faults = append(faults, id)
+			units += u
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if len(faults) != 1 || faults[0] != sid || units != tr.runUnits {
+			t.Fatalf("faults %v with %d units, want the sidecar %d once with its run", faults, units, sid)
+		}
+		if mb.retired[sid] != 0 {
+			t.Fatalf("the rejected sidecar was retired %d times, want never", mb.retired[sid])
+		}
+		if mb.retired[tr.Root()] != 0 && tr.root != 0 {
+			t.Fatal("the tree was not emptied")
+		}
+	})
+	t.Run("cycle", func(t *testing.T) {
+		mb, tr, sid := build(t)
+		if !node.SetSidecarNext(mb.arenaAt(sid), sid) {
+			t.Fatal("harness: the sidecar's link could not be set")
+		}
+		var faults []node.UnitID
+		units := 0
+		if err := tr.DropLenient(func(id node.UnitID, u int, err error) {
+			if !strings.Contains(err.Error(), "reached twice") {
+				t.Fatalf("the skip hook was handed %v, want a frame reached twice", err)
+			}
+			faults = append(faults, id)
+			units += u
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if len(faults) != 1 || faults[0] != sid || units != 0 {
+			t.Fatalf("faults %v with %d units, want the sidecar %d once as reached twice, no units", faults, units, sid)
+		}
+		if mb.retired[sid] != 1 {
+			t.Fatalf("the self-linked sidecar was retired %d times, want once", mb.retired[sid])
+		}
+	})
+}
+
+// TestDropLenientReportsARejectedFrameOnce: two child pointers at one
+// rejected frame — the second rotted onto it — report the frame once
+// with its run, never twice.
+func TestDropLenientReportsARejectedFrameOnce(t *testing.T) {
+	cfg := node.Config{PageSize: 4096, GroupTarget: 16}
+	mb := newMemPager(cfg.PageSize)
+	mb.judgeErr = map[node.UnitID]error{}
+	tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchPlain{}, 0, mb, nil)
+	for i := 0; i < 2000; i++ {
+		if err := tr.Put([]byte(fmt.Sprintf("k%06d", i)), bytes.Repeat([]byte{'v'}, 100)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mb.commitAll()
+	rootBuf := mb.arenaAt(tr.root)
+	var kids []node.UnitID
+	if err := tr.branch.Children(&tr.cfg, rootBuf, func(kid node.UnitID) { kids = append(kids, kid) }); err != nil {
+		t.Fatal(err)
+	}
+	if len(kids) < 3 {
+		t.Fatalf("harness: the root has %d children, want 3 or more", len(kids))
+	}
+	var want [8]byte
+	binary.LittleEndian.PutUint64(want[:], uint64(kids[2]))
+	at := bytes.Index(rootBuf, want[:])
+	if at < 0 {
+		t.Fatal("harness: the child pointer was not found on the root")
+	}
+	binary.LittleEndian.PutUint64(rootBuf[at:], uint64(kids[1]))
+	mb.judgeErr[kids[1]] = fmt.Errorf("%w: injected", node.ErrDigest)
+	tr.gen++
+	var faults []node.UnitID
+	units := 0
+	if err := tr.DropLenient(func(id node.UnitID, u int, err error) {
+		faults = append(faults, id)
+		units += u
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(faults) != 1 || faults[0] != kids[1] || units != tr.runUnits {
+		t.Fatalf("faults %v with %d units, want the rejected frame %d once with its run", faults, units, kids[1])
+	}
+}
+
+// TestDropRefusesAUnitNamedTwice: two value extent references rotted
+// onto one run (a store without checksums: the judge cannot see it)
+// name the run's units twice — the strict drop refuses with the
+// verdict and retires nothing twice; the lenient drop retires the run
+// once and reports the second naming with no units.
+func TestDropRefusesAUnitNamedTwice(t *testing.T) {
+	build := func(t *testing.T) (*memPager, *Tree, node.UnitID, node.UnitID) {
+		cfg := node.Config{PageSize: 4096, GroupTarget: 16}
+		mb := newMemPager(cfg.PageSize)
+		tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchPlain{}, 0, mb, nil)
+		big := bytes.Repeat([]byte{'v'}, 3000)
+		for _, k := range []string{"a", "b"} {
+			if err := tr.Put([]byte(k), big); err != nil {
+				t.Fatal(err)
+			}
+		}
+		mb.commitAll()
+		leafBuf := mb.arenaAt(tr.root)
+		if node.TypeOf(leafBuf) != (node.LeafInterleaved{}).Type() {
+			t.Fatal("harness: the root is not a leaf")
+		}
+		var refs []node.ExtentRef
+		if err := tr.leaf.ExtentRefs(&tr.cfg, leafBuf, func(node.KeyExtentRef) {}, func(r node.ExtentRef) { refs = append(refs, r) }); err != nil {
+			t.Fatal(err)
+		}
+		if len(refs) != 2 || refs[0].Page == refs[1].Page {
+			t.Fatalf("harness: refs %+v, want two distinct extent runs", refs)
+		}
+		// The second reference's page rotted to the first's.
+		var want [8]byte
+		binary.LittleEndian.PutUint64(want[:], uint64(refs[1].Page))
+		at := bytes.Index(leafBuf, want[:])
+		if at < 0 {
+			t.Fatal("harness: the second reference's page was not found on the leaf")
+		}
+		binary.LittleEndian.PutUint64(leafBuf[at:], uint64(refs[0].Page))
+		tr.gen++
+		return mb, tr, refs[0].Page, refs[1].Page
+	}
+	t.Run("strict", func(t *testing.T) {
+		mb, tr, shared, orphan := build(t)
+		err := tr.Drop()
+		if !errors.Is(err, ErrCorrupt) || !strings.Contains(err.Error(), "named twice") {
+			t.Fatalf("a strict drop over a run named twice = %v, want the verdict", err)
+		}
+		if mb.retired[shared] > 1 || mb.retired[orphan] != 0 {
+			t.Fatalf("retired: the shared run %d times, the orphan %d; want at most once and never", mb.retired[shared], mb.retired[orphan])
+		}
+	})
+	t.Run("lenient", func(t *testing.T) {
+		mb, tr, shared, orphan := build(t)
+		var faults []node.UnitID
+		units := 0
+		if err := tr.DropLenient(func(id node.UnitID, u int, err error) {
+			if !strings.Contains(err.Error(), "named twice") {
+				t.Fatalf("the skip hook was handed %v, want a unit named twice", err)
+			}
+			faults = append(faults, id)
+			units += u
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if len(faults) != 1 || faults[0] != shared || units != 0 {
+			t.Fatalf("faults %v with %d units, want the shared run's head %d once with no units", faults, units, shared)
+		}
+		if mb.retired[shared] != 1 || mb.retired[orphan] != 0 {
+			t.Fatalf("retired: the shared run %d times, the orphan %d; want once and never", mb.retired[shared], mb.retired[orphan])
+		}
+	})
+}
+
+// TestDropOfATailTreeAllocatesByItsOwnSize: the retirement set of a
+// drop is paged, so dropping a small tree whose pages sit at the tail
+// of a large file allocates by the tree's size, never by the file's
+// — a dense bitmap over the highest id would zero one bit per unit
+// below it (REQ-reclaim-drop-tree's cost clause).
+func TestDropOfATailTreeAllocatesByItsOwnSize(t *testing.T) {
+	cfg := node.Config{PageSize: 4096, GroupTarget: 16}
+	mb := newMemPager(cfg.PageSize)
+	// The small tree's pages sit past sixteen million units of file:
+	// the frontier advanced, the arena below never touched.
+	mb.next += 1 << 24
+	small := NewWriter(cfg, node.LeafInterleaved{}, node.BranchPlain{}, 0, mb, nil)
+	for i := 0; i < 50; i++ {
+		if err := small.Put([]byte(fmt.Sprintf("s%06d", i)), []byte("v")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mb.commitAll()
+	root := small.Root()
+	var ms0, ms1 runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&ms0)
+	w := NewWriter(cfg, node.LeafInterleaved{}, node.BranchPlain{}, root, mb, nil)
+	if err := w.Drop(); err != nil {
+		t.Fatal(err)
+	}
+	runtime.ReadMemStats(&ms1)
+	allocated := ms1.TotalAlloc - ms0.TotalAlloc
+	// A dense bitmap over sixteen million units would be 2 MiB plus
+	// its growth; the paged set holds one 4 KiB block for the tail's
+	// region beside the walk's own scratch.
+	if allocated > 128<<10 {
+		t.Fatalf("dropping a 50-key tree at the tail of a %d-unit file allocated %d bytes, want it bounded by the tree, not the file", mb.next, allocated)
+	}
+}
+
+// TestUnitSetPagesByRegion pins the drop walk's retirement set: a run
+// set across a region boundary lands in both regions' blocks, no bit
+// aliases another region's, and an untouched region reports nothing
+// — the cached block answers only for its own region.
+func TestUnitSetPagesByRegion(t *testing.T) {
+	var s unitSet
+	const edge = node.UnitID(unitRegionBits)
+	s.set(edge-8, 16) // eight units below the boundary, eight above
+	for _, c := range []struct {
+		id   node.UnitID
+		want bool
+	}{
+		{edge - 9, false}, {edge - 8, true}, {edge - 1, true}, {edge, true}, {edge + 7, true}, {edge + 8, false},
+		{0, false}, {7, false}, {2 * edge, false}, {2*edge - 1, false},
+	} {
+		if got := s.any(c.id, 1); got != c.want {
+			t.Fatalf("any(%d) = %v, want %v", c.id, got, c.want)
+		}
+	}
+	if len(s.blocks) != 2 {
+		t.Fatalf("blocks allocated: %d, want the two regions the run touched", len(s.blocks))
+	}
+	if s.any(edge-8, 16) != true || s.any(edge+8, 4) != false || s.any(edge-12, 4) != false {
+		t.Fatal("a run's answer disagrees with its units'")
 	}
 }
