@@ -25,7 +25,7 @@ protodb's hard blocks are 8 and 9; 11 shapes a protodb decision.
 - [x] 1. `stipulator check` green: the fleet-sweep reds diagnosed per
       requirement (stale pins re-consented with every bound body
       read, never blanket), every violation row dispositioned; the
-      witness classification the sweep also flagged is chunk 11's.
+      witness classification the sweep also flagged is chunk 14's.
       Folds check-red-fleet-sweep and check-stale-pins-fleet-sweep by
       their own trigger.
 - [x] 2. DST disk-fault axes, defect first:
@@ -193,7 +193,7 @@ protodb's hard blocks are 8 and 9; 11 shapes a protodb decision.
       the initializer's contract when it fails — the file removed or
       left unopenable). The consumer's temp-name dance has nothing
       left to re-derive.
-- [ ] 11. Clone — the physical backup verb: a consistent copy of a
+- [x] 11. Clone — the physical backup verb: a consistent copy of a
       LIVE store is producible only by the engine (copy-on-write
       reuse overwrites units in place while the meta slots advance;
       an external copy is sound only of a closed store). Root

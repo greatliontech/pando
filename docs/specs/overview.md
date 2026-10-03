@@ -248,7 +248,10 @@ are those a reader of the snapshot observes.
 > consumed-but-unused entries the source itself leaks until a sweep.
 > A filesystem copy of a live store can produce neither: reuse
 > rewrites units in place while the meta slots advance, so the copy
-> carries the live header over a mix of states.
+> carries the live header over a mix of states. The clone is a
+> function of a pinned state — a verb of the snapshot, not of the
+> store — so it forecloses no pin that outlives the process: a
+> durable named state would clone through the same verb.
 
 **REQ-core-corruption-verdict** (behavior): Every verdict that the
 store cannot be trusted — a read that trips a stored digest or a

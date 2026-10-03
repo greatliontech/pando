@@ -22,10 +22,6 @@ independent. (What has landed or been retired is git's history.)
   it. *Lands: when a change set adds a page layout to node
   (checkable at triage).*
 
-Every other collapse the pass surfaced landed, retired by
-measurement or derivation with the duplication documented where it
-stays, or closed by a structural test.
-
 - **The logical-key rule has three homes.** Whether two keys are
   versions of one logical key (equal length, equal bytes before the
   declared suffix; a key shorter than the width its own) is restated
@@ -49,6 +45,10 @@ stays, or closed by a structural test.
   the cause; one vfs helper carrying the shape would leave the three
   bodies alone. *Lands: when a change set touches any of the three
   (checkable at triage).*
+
+Every other collapse the pass surfaced landed, retired by
+measurement or derivation with the duplication documented where it
+stays, or closed by a structural test.
 
 ## Performance candidates (measured before they land)
 

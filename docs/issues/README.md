@@ -12,11 +12,6 @@ of its chunks; the active plan is docs/plans/consumer-asks.md.)
     45 with a placeholder reason, unbound or example-grade: bind the
     built suite, settle property-versus-example per requirement,
     retract the gaps. *Lands: 14.*
-  - **[durable-named-snapshots](durable-named-snapshots.md)** —
-    persistent pins inside the store file, the copy-on-write-native
-    backup form beyond the clone verb (plan chunk 11); a durable term
-    in the reclamation floor. *Lands: when protodb's kv-contract EV2
-    row records its backup/PITR decision (checkable at triage).*
 
 - **Storage-strategy research program** (user direction, 2026-08-21:
   per-tree strategies under one commit/snapshot/reclamation plane,
@@ -83,7 +78,9 @@ of its chunks; the active plan is docs/plans/consumer-asks.md.)
   read and the three create-then-install shapes open on their own
   triggers. *Lands: when a change set touches the
   interleaved leaf header, adds a page layout, profiles the read
-  closure, or attributes the write path's rebuild decode (each
+  closure, attributes the write path's rebuild decode, touches the
+  logical-key rule in any home, touches walkReach or the scrub's
+  walk, or touches any of the three create-then-install shapes (each
   bullet's own; checkable at triage).*
 - **[deferred-close-out-campaigns](deferred-close-out-campaigns.md)**
   — the full-tree campaign over the pager and root packages, run in

@@ -813,8 +813,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-core-clone"
-  content_hash: "1d7ccaf9812a3e5ea9ec5574fead6c47eac3bfa9eacb596b0fcd1e0a76324251"
-  source_hash: "a241da91b2d9bc83c30ae093a51bc55388f0366e5acd43f9c4c546b1539c124d"
+  content_hash: "a48ec4d868ad29bfe8034aff9f81e8f67a87a0b9af6e9e58d8ca67ea1fed8b70"
+  source_hash: "07740d0a733ddf8635118a2e3ec4ecc9926ec07bf7ba313519637813de57d02a"
   backend: "go"
   symbol: "github.com/greatliontech/pando.TestCloneToIsTheSnapshotsState"
   role: BINDING_ROLE_TESTS
@@ -823,8 +823,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-core-clone"
-  content_hash: "1d7ccaf9812a3e5ea9ec5574fead6c47eac3bfa9eacb596b0fcd1e0a76324251"
-  source_hash: "a241da91b2d9bc83c30ae093a51bc55388f0366e5acd43f9c4c546b1539c124d"
+  content_hash: "a48ec4d868ad29bfe8034aff9f81e8f67a87a0b9af6e9e58d8ca67ea1fed8b70"
+  source_hash: "07740d0a733ddf8635118a2e3ec4ecc9926ec07bf7ba313519637813de57d02a"
   backend: "go"
   symbol: "github.com/greatliontech/pando.TestCloneToRefusesAnExistingPath"
   role: BINDING_ROLE_TESTS
@@ -833,8 +833,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-core-clone"
-  content_hash: "1d7ccaf9812a3e5ea9ec5574fead6c47eac3bfa9eacb596b0fcd1e0a76324251"
-  source_hash: "a241da91b2d9bc83c30ae093a51bc55388f0366e5acd43f9c4c546b1539c124d"
+  content_hash: "a48ec4d868ad29bfe8034aff9f81e8f67a87a0b9af6e9e58d8ca67ea1fed8b70"
+  source_hash: "07740d0a733ddf8635118a2e3ec4ecc9926ec07bf7ba313519637813de57d02a"
   backend: "go"
   symbol: "github.com/greatliontech/pando.TestCloneOfAnUnanchoredState"
   role: BINDING_ROLE_TESTS
@@ -843,8 +843,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-core-clone"
-  content_hash: "1d7ccaf9812a3e5ea9ec5574fead6c47eac3bfa9eacb596b0fcd1e0a76324251"
-  source_hash: "a241da91b2d9bc83c30ae093a51bc55388f0366e5acd43f9c4c546b1539c124d"
+  content_hash: "a48ec4d868ad29bfe8034aff9f81e8f67a87a0b9af6e9e58d8ca67ea1fed8b70"
+  source_hash: "07740d0a733ddf8635118a2e3ec4ecc9926ec07bf7ba313519637813de57d02a"
   backend: "go"
   symbol: "github.com/greatliontech/pando.TestCloneOfARottenSourceRefuses"
   role: BINDING_ROLE_TESTS
@@ -853,8 +853,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-core-clone"
-  content_hash: "1d7ccaf9812a3e5ea9ec5574fead6c47eac3bfa9eacb596b0fcd1e0a76324251"
-  source_hash: "a241da91b2d9bc83c30ae093a51bc55388f0366e5acd43f9c4c546b1539c124d"
+  content_hash: "a48ec4d868ad29bfe8034aff9f81e8f67a87a0b9af6e9e58d8ca67ea1fed8b70"
+  source_hash: "07740d0a733ddf8635118a2e3ec4ecc9926ec07bf7ba313519637813de57d02a"
   backend: "go"
   symbol: "github.com/greatliontech/pando.TestCloneCostIsTheReachedUnits"
   role: BINDING_ROLE_TESTS
