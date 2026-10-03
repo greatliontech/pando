@@ -148,10 +148,7 @@ func (db *DB) markAcquirable() (*markSet, uint64, error) {
 }
 
 // markState marks one state's full reachable set: its registry tree
-// and every named tree. Reach reports node FRAMES by head id; the
-// mark expands each to the tree's whole unit run (REQ-maint-scrub's
-// reach-marking granularity) — head-only marking would read a live
-// frame's tail units as unreachable and the sweep would free them.
+// and every named tree (walkReach).
 func (db *DB) markState(m file.Meta, mark *markSet) error {
 	// The marks derive from page content — a branch's children, a
 	// registry leaf's records — so every frame the walk reads is
@@ -162,11 +159,41 @@ func (db *DB) markState(m file.Meta, mark *markSet) error {
 	// nothing; extent runs carry no structure and keep their marks
 	// unverified. Every state's pages lie in the file the committed
 	// snapshot's view maps, so one view verifies them all.
-	snap := db.committed.Load()
+	return db.walkReach(node.UnitID(m.Root), db.p, reachWalk{
+		mark:   mark,
+		verify: db.committed.Load().ScrubFrame,
+	})
+}
+
+// reachWalk parameterizes walkReach: the mark set every reached unit
+// enters; the frame verifier (a view's ScrubFrame — the walk's own
+// reads trust the open's verified set, so a frame rotted since the
+// open verified it is caught here, caches notwithstanding); and the
+// extent-run action beyond marking (nil to mark alone).
+type reachWalk struct {
+	mark   *markSet
+	verify func(id node.UnitID, units int) error
+	run    func(head node.UnitID, units int) error
+}
+
+// walkReach marks every unit the state rooted at root reaches through
+// r: the registry's frames, every named tree's frames and sidecar
+// chains, and every extent run — the one walk the sweep's marking and
+// the clone's reach share. Frames are reported by head id and marked
+// over their whole unit run (REQ-maint-scrub's reach-marking
+// granularity): head-only marking would read a live frame's tail
+// units as unreachable. The first fault ends the walk — a frame the
+// verifier refuses, a page whose structure refuses to parse, a tree
+// the registry cannot serve (nil onUnserved: a skipped tree's pages
+// would read as unreachable) — and a faulted walk's marks are never
+// consumed: the sweep refuses and the clone refuses, so whether a
+// rejected frame was marked is immaterial (it is, as defence in
+// depth).
+func (db *DB) walkReach(root node.UnitID, r tree.PageReader, w reachWalk) error {
 	var fault error
 	frame := func(id node.UnitID, units int) error {
-		mark.run(id, units) // marked either way: a rejected frame is kept, never freed
-		if err := snap.ScrubFrame(id, units); err != nil {
+		w.mark.run(id, units)
+		if err := w.verify(id, units); err != nil {
 			if fault == nil {
 				fault = err
 			}
@@ -174,21 +201,25 @@ func (db *DB) markState(m file.Meta, mark *markSet) error {
 		}
 		return nil
 	}
+	run := func(head node.UnitID, units int) {
+		w.mark.run(head, units)
+		if w.run != nil {
+			if err := w.run(head, units); err != nil && fault == nil {
+				fault = err
+			}
+		}
+	}
 	var reg tree.Tree
-	db.resetRegistry(&reg, node.UnitID(m.Root), db.p, nil)
-	err := reg.ReachRecords(frame, mark.run, nil, nil)
+	db.resetRegistry(&reg, root, r, nil)
+	err := reg.ReachRecords(frame, run, nil, nil)
 	if fault != nil {
 		return fault
 	}
 	if err != nil {
 		return err
 	}
-	// nil onUnserved: reachability marking must never skip a tree —
-	// a skipped tree's pages would read as unreachable and free. The
-	// first fault ends the walk: the sweep is refused whatever else
-	// the marking would find.
-	err = db.eachTree(&reg, db.p, nil, func(name string, t *tree.Tree) error {
-		if err := t.ReachRecords(frame, mark.run, nil, nil); err != nil && !errors.Is(err, tree.ErrRootRejected) {
+	err = db.eachTree(&reg, r, nil, func(name string, t *tree.Tree) error {
+		if err := t.ReachRecords(frame, run, nil, nil); err != nil {
 			return err
 		}
 		return fault

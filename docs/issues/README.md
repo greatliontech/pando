@@ -78,8 +78,10 @@ of its chunks; the active plan is docs/plans/consumer-asks.md.)
   collapse opportunities the consolidation pass's reviews surfaced
   and did not land, plus the pass's relayed spec-tier candidates;
   each independent; the code collapses and the spec-tier bullets
-  closed, three measured candidates, one enumeration candidate and
-  the logical-key rule's three homes open on their own triggers. *Lands: when a change set touches the
+  closed, three measured candidates, one enumeration candidate, the
+  logical-key rule's three homes, the reach walk's double registry
+  read and the three create-then-install shapes open on their own
+  triggers. *Lands: when a change set touches the
   interleaved leaf header, adds a page layout, profiles the read
   closure, or attributes the write path's rebuild decode (each
   bullet's own; checkable at triage).*

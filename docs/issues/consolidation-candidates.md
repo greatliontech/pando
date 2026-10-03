@@ -34,6 +34,22 @@ stays, or closed by a structural test.
   the node package that every walk calls. *Lands: when a change set
   touches the rule in any of its homes (checkable at triage).*
 
+- **The reach walk reads the registry twice.** walkReach (the
+  sweep's marking and the clone's reach) walks the registry's frames
+  with ReachRecords and then re-reads every registry leaf through a
+  cursor pass (eachTree) to serve the trees, while the scrub serves
+  records from its leaf hook in one structural pass; folding
+  walkReach onto the scrub's leaf-hook shape leaves one record-serving
+  walk, the fault policies (first fault ends; collect and continue)
+  as parameters. *Lands: when a change set touches walkReach or the
+  scrub's walk (checkable at triage).*
+- **Three create-then-install shapes.** db.Create, pager.Create and
+  pager.WriteImage each create a temporary beside the path, run a
+  body and install or remove it with the undo's failure joined onto
+  the cause; one vfs helper carrying the shape would leave the three
+  bodies alone. *Lands: when a change set touches any of the three
+  (checkable at triage).*
+
 ## Performance candidates (measured before they land)
 
 - **A read closure allocates five objects**: a warm View that opens

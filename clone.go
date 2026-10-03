@@ -3,7 +3,6 @@ package pando
 import (
 	"github.com/greatliontech/pando/internal/node"
 	"github.com/greatliontech/pando/internal/pager"
-	"github.com/greatliontech/pando/internal/tree"
 )
 
 // CloneTo writes a store file at path holding exactly the state this
@@ -35,50 +34,18 @@ func (sn *Snapshot) CloneTo(path string) error {
 
 // reachOf marks every unit the pinned state reaches, reading through
 // the pin: the registry's frames and every named tree's frames,
-// sidecar chains and extent runs, each re-verified against its digest
-// as it is reached with the verification cache bypassed — the walk's
-// own reads trust the open's verified set, and a frame rotted since
-// the open verified it would otherwise be copied into the image as
-// truth. The meta region is not marked: an image writes its own slot.
-// The first fault ends the walk.
+// sidecar chains and extent runs, each frame and run re-verified
+// against its digest as it is reached, caches notwithstanding — a
+// frame rotted since the open verified it would otherwise be copied
+// into the image as truth; an image carries no page the pinned state
+// cannot vouch for. The meta region is not marked: an image writes
+// its own slot.
 func (db *DB) reachOf(s *pager.Snap) (*markSet, error) {
 	mark := newMarkSet(s.HighWater())
-	var fault error
-	frame := func(id node.UnitID, units int) error {
-		mark.run(id, units)
-		if err := s.ScrubFrame(id, units); err != nil {
-			if fault == nil {
-				fault = err
-			}
-			return err
-		}
-		return nil
-	}
-	run := func(head node.UnitID, units int) {
-		mark.run(head, units)
-		if err := s.ScrubRun(head, units); err != nil && fault == nil {
-			fault = err
-		}
-	}
-	var reg tree.Tree
-	db.resetRegistry(&reg, s.Root(), s, nil)
-	err := reg.ReachRecords(frame, run, nil, nil)
-	if fault != nil {
-		return nil, fault
-	}
-	if err != nil {
+	if err := db.walkReach(s.Root(), s, reachWalk{mark: mark, verify: s.ScrubFrame, run: s.ScrubRun}); err != nil {
 		return nil, err
 	}
-	err = db.eachTree(&reg, s, nil, func(name string, t *tree.Tree) error {
-		if err := t.ReachRecords(frame, run, nil, nil); err != nil {
-			return err
-		}
-		return fault
-	})
-	if fault != nil {
-		return nil, fault
-	}
-	return mark, err
+	return mark, nil
 }
 
 // runs yields the marked units as maximal ascending runs.

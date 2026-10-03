@@ -1648,3 +1648,118 @@ func TestLoopRetriesARefusedCompactionAtCadence(t *testing.T) {
 		t.Fatalf("the cadence tick counted %d failures in all, want 2: the refused compaction is retried there", st.MaintErrors)
 	}
 }
+
+// TestSweepRefusesAStructurallyRottenRoot pins the sweep's refusal
+// where a tree's root refuses to parse while its bytes verify (a
+// checksum-free store, the root's entry count impossible): the sweep
+// ends with the fault and re-enters nothing — every unit the tree
+// reached before the rot, root and leaves, is untouched by the reuse
+// that follows — and the tree reads as corrupt rather than vanishing.
+func TestSweepRefusesAStructurallyRottenRoot(t *testing.T) {
+	db, path := openTemp(t, Options{NoChecksums: true})
+	if err := db.Update(func(tx *Tx) error {
+		for _, name := range []string{"sound", "rotten"} {
+			tr, err := tx.CreateTree(name, TreeConfig{})
+			if err != nil {
+				return err
+			}
+			for i := 0; i < 40; i++ {
+				if err := tr.Put([]byte(fmt.Sprintf("%s-%03d", name, i)), bytes.Repeat([]byte{byte(i)}, 300)); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// The tree's footprint before the rot: its root and every unit
+	// its frames and runs cover — what a sweep that swallowed the
+	// fault would re-enter.
+	var root node.UnitID
+	var footprint []node.UnitID
+	if err := db.View(func(tx *Tx) error {
+		raw, ok, err := tx.reg.Get([]byte("rotten"))
+		if err != nil || !ok {
+			return fmt.Errorf("registry read: %v %v", ok, err)
+		}
+		rec, err := tree.DecodeRegRecord(raw)
+		if err != nil {
+			return err
+		}
+		root = rec.Root
+		tr, err := tx.Tree("rotten")
+		if err != nil {
+			return err
+		}
+		add := func(first node.UnitID, units int) {
+			for i := 0; i < units; i++ {
+				footprint = append(footprint, first+node.UnitID(i))
+			}
+		}
+		return tr.t.ReachRecords(func(id node.UnitID, units int) error { add(id, units); return nil }, add, nil, nil)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(footprint) < 3 {
+		t.Fatalf("fixture: the tree covers %d units, want a root and leaves", len(footprint))
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	off := int64(root) * 4096
+	raw[off+2], raw[off+3] = 0xff, 0xff // an entry count no page can hold
+	if err := os.WriteFile(path, raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	before := map[node.UnitID][]byte{}
+	for _, id := range footprint {
+		before[id] = bytes.Clone(raw[int64(id)*4096 : int64(id+1)*4096])
+	}
+	db2, err := openOrCreate(path, Options{NoChecksums: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db2.Close()
+	readRotten := func() error {
+		return db2.View(func(tx *Tx) error {
+			tr, err := tx.Tree("rotten")
+			if err != nil {
+				return err
+			}
+			_, _, err = tr.Get([]byte("rotten-000"))
+			return err
+		})
+	}
+	if err := readRotten(); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("fixture: the rotten root reads %v, want ErrCorrupt", err)
+	}
+	if swept, err := db2.SweepLeaked(); !errors.Is(err, ErrCorrupt) || swept != 0 {
+		t.Fatalf("the sweep over a tree whose root refuses to parse = %d, %v; want ErrCorrupt and nothing re-entered", swept, err)
+	}
+	// Reuse after the refused sweep: no allocation lands on any unit
+	// the tree reached.
+	for i := 0; i < 20; i++ {
+		if err := db2.Update(func(tx *Tx) error {
+			tr, err := tx.Tree("sound")
+			if err != nil {
+				return err
+			}
+			return tr.Put([]byte(fmt.Sprintf("more-%03d", i)), bytes.Repeat([]byte{0x5a}, 3000))
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, id := range footprint {
+		if !bytes.Equal(db2.p.Unit(id), before[id]) {
+			t.Fatalf("unit %d of the rotten tree was reclaimed and rewritten", id)
+		}
+	}
+	if err := readRotten(); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("after the sweep the rotten tree reads %v, want ErrCorrupt", err)
+	}
+}
