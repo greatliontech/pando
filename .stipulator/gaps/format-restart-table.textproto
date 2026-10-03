@@ -1,8 +1,0 @@
-# proto-file: proto/stipulator/v1/records.proto
-# proto-message: stipulator.v1.Gap
-
-requirement_id: "REQ-format-restart-table"
-reason: "built; the witness pass (docs/issues/witness-pass.md) binds the suite and settles the witness class"
-content_hash: "db61418c25e51e2f0d0f65b6dbb2cb7e61e0647e5955434dbdd7079c07b422d4"
-source_hash: "0781972ed6bb2a509c61af4a1f504e8b57f47faf99cc9b27e8f04223c0b176e6"
-lands { covered: "REQ-format-restart-table" }

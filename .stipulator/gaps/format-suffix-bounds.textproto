@@ -1,8 +1,0 @@
-# proto-file: proto/stipulator/v1/records.proto
-# proto-message: stipulator.v1.Gap
-
-requirement_id: "REQ-format-suffix-bounds"
-reason: "built; the witness pass (docs/issues/witness-pass.md) binds the suite and settles the witness class"
-content_hash: "344ee2ce8d96d743aeb8fc6c48aa29a593d17d10e507925a9ca4d422640c4d1c"
-source_hash: "57e4560b04ccbdec3d448263dbc4c93a0e34f5367eaa98f768b82d11cc33f4f4"
-lands { covered: "REQ-format-suffix-bounds" }

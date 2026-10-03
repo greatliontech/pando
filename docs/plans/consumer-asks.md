@@ -251,6 +251,31 @@ protodb's hard blocks are 8 and 9; 11 shapes a protodb decision.
       anchors demonstrably suffice, gaps retracted or re-reasoned
       with a checkable trigger; `stipulator check` green with no
       false gap reason left.
+  - [ ] 14.1 triage gate.
+  - [ ] 14.2 the executed-witness binds: the behavior and wire
+        clauses (zero-copy, quarantine, sync modes; the thirteen
+        wire-tier clauses) bound to the suite per clause, bodies
+        read, their gaps retracted; the simulation-seam gap's
+        condition restated as the checkable trigger it awaits.
+  - [ ] 14.3 the structural pair: analyzer proofs where the
+        structural library expresses the clause; a clause it cannot
+        express keeps its gap with the true reason and the trigger
+        that lands it, or has its kind corrected where the kind is
+        the fault.
+  - [ ] 14.4 property witnesses, node tier: the page-layout
+        invariants (buffer window, group contiguity, key-extent cut,
+        overflow singleton, value-offset entry order, tail-compare
+        park) as fuzz targets with committed seeds.
+  - [ ] 14.5 property witnesses, tree tier: tree structure, write
+        completeness, extent conservation.
+  - [ ] 14.6 property witnesses, pager tier: block cohort, anchor,
+        conservation, consume, interval, pin.
+  - [ ] 14.7 property witnesses, engine tier: commit atomicity and
+        order, copy-on-write, reclaim safety, snapshot isolation,
+        exactly-once, failure isolation, scope order, serial
+        equivalence.
+  - [ ] 14.8 close-out gate: every gap reason true, `stipulator
+        check` green, the issue promoted and deleted.
 - [ ] 15. Plan close-out for the plan's own residue: the full
       mutation campaign over the pager and root packages under the
       xxh3 vouch, run after the plan's last test lands and triaged

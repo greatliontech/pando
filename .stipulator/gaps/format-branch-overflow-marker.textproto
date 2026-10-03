@@ -1,8 +1,0 @@
-# proto-file: proto/stipulator/v1/records.proto
-# proto-message: stipulator.v1.Gap
-
-requirement_id: "REQ-format-branch-overflow-marker"
-reason: "built; the witness pass (docs/issues/witness-pass.md) binds the suite and settles the witness class"
-content_hash: "70a6a255a6f35a0434f2965c1a1f3e1eba70e360501b7adac910251012c8db3f"
-source_hash: "3eaf4ba515136ba8fa5ee0237275a04754ee88a8d0f18009367b94ce1114fca0"
-lands { covered: "REQ-format-branch-overflow-marker" }

@@ -1,8 +1,0 @@
-# proto-file: proto/stipulator/v1/records.proto
-# proto-message: stipulator.v1.Gap
-
-requirement_id: "REQ-core-zero-copy"
-reason: "built; the witness pass (docs/issues/witness-pass.md) binds the suite and settles the witness class"
-content_hash: "13b4e7fc929e7568f7924f32ba4be7d273980d17a23bc371a881e611fef34b28"
-source_hash: "3e6b355bcc96f7fae02f115a3412e996ade2ea37cb09c1a1b25fddb4603718d4"
-lands { covered: "REQ-core-zero-copy" }

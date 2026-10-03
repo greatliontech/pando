@@ -196,3 +196,21 @@ func TestAnchoredCrashSafety(t *testing.T) {
 		}
 	}
 }
+
+// TestEveryCommitAnchorTracksCommits pins the every-commit mode's
+// anchor clause: each commit publishes durably, so between commits the
+// anchor equals the committed seq — never lagging as anchored mode's
+// does until a checkpoint.
+func TestEveryCommitAnchorTracksCommits(t *testing.T) {
+	p, _ := openMem(t, Options{poisonRecycled: true})
+	for i := 0; i < 5; i++ {
+		id, buf := p.AllocRun(1)
+		buf[0] = 0x01
+		if err := p.Commit(id); err != nil {
+			t.Fatal(err)
+		}
+		if a, s := p.anchorSeq(), p.meta.Seq; a != s {
+			t.Fatalf("after commit %d: anchor %d, committed seq %d", i+1, a, s)
+		}
+	}
+}

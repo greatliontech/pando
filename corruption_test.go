@@ -10,8 +10,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/greatliontech/pando/internal/file"
 	"github.com/greatliontech/pando/internal/node"
 	"github.com/greatliontech/pando/internal/tree"
+	"github.com/zeebo/xxh3"
 )
 
 // TestCorruptionVerdictsReachThePublicSentinel pins the public shape
@@ -1245,5 +1247,175 @@ func TestAStoreThatLostItsOneSlotIsTheMediums(t *testing.T) {
 			}
 			verdictIs(t, "a store that lost its one slot", err, ErrDigest)
 		})
+	}
+}
+
+// TestOverflowHeadGolden pins the overflow run's head page against
+// literal bytes of a real store file: Type 0x06 at offset 0, the
+// reserved bytes 1:8 zero, RunDigest at 8:16 equal to XXH3-64 over the
+// extent bytes, Len at 16:24 equal to the value's length, and the
+// extent bytes starting at the first follower — the head holding none.
+func TestOverflowHeadGolden(t *testing.T) {
+	for _, noSum := range []bool{false, true} {
+		t.Run(fmt.Sprintf("checksums=%v", !noSum), func(t *testing.T) { testOverflowHeadGolden(t, noSum) })
+	}
+}
+
+func testOverflowHeadGolden(t *testing.T, noSum bool) {
+	db, path := openTemp(t, Options{NoChecksums: noSum})
+	big := bytes.Repeat([]byte{0xe3}, 2*4096+33)
+	if err := db.Update(func(tx *Tx) error {
+		tr, err := tx.CreateTree("t", TreeConfig{})
+		if err != nil {
+			return err
+		}
+		return tr.Put([]byte("big"), big)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const ps = 4096
+	for off := 2 * ps; off+ps <= len(raw); off += ps {
+		head := raw[off : off+ps]
+		if head[0] != 0x06 {
+			continue
+		}
+		if !bytes.Equal(head[1:8], make([]byte, 7)) {
+			t.Fatalf("reserved bytes 1:8 = % x, want zero", head[1:8])
+		}
+		if got := binary.LittleEndian.Uint64(head[16:24]); got != uint64(len(big)) {
+			t.Fatalf("Len at 16:24 = %d, want %d", got, len(big))
+		}
+		content := raw[off+ps : off+ps+len(big)]
+		if !bytes.Equal(content, big) {
+			t.Fatal("the extent bytes do not start at the first follower")
+		}
+		want := xxh3.Hash(big)
+		if noSum {
+			want = 0 // zero when checksums are disabled
+		}
+		if got := binary.LittleEndian.Uint64(head[8:16]); got != want {
+			t.Fatalf("RunDigest at 8:16 = %#x, want %#x", got, want)
+		}
+		return
+	}
+	t.Fatal("no overflow head page in the file")
+}
+
+// TestMetaBytesPastTheSlotAreUnprotected pins the page-digest clause's
+// meta exemption: a meta page's slot carries its own digest and the
+// bytes past the slot are semantically empty — rotting them in both
+// meta blocks leaves the store opening to its committed state.
+func TestMetaBytesPastTheSlotAreUnprotected(t *testing.T) {
+	db, path := openTemp(t, Options{})
+	if err := db.Update(func(tx *Tx) error {
+		tr, err := tx.CreateTree("t", TreeConfig{})
+		if err != nil {
+			return err
+		}
+		return tr.Put([]byte("k"), []byte("v"))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, off := range []int{file.SlotSize, 1000, 4095, file.SlotBOffset + file.SlotSize, file.SlotBOffset + 2000, 2*4096 - 1} {
+		raw[off] ^= 0xff
+	}
+	if err := os.WriteFile(path, raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	db2, err := openOrCreate(path, Options{})
+	if err != nil {
+		t.Fatalf("rot past the meta slots refused the open: %v", err)
+	}
+	defer db2.Close()
+	if err := db2.View(func(tx *Tx) error {
+		tr, err := tx.Tree("t")
+		if err != nil {
+			return err
+		}
+		if v, ok, err := tr.Get([]byte("k")); err != nil || !ok || string(v) != "v" {
+			return fmt.Errorf("k = %q,%v,%v", v, ok, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestRunDigestVerifiedOncePerOpen pins the run-digest clause's cadence:
+// a run is verified on the first access to its committed version within
+// one open — rot that lands after that access goes unnoticed by later
+// reads of the same open, and the next open catches it.
+func TestRunDigestVerifiedOncePerOpen(t *testing.T) {
+	db, path := openTemp(t, Options{})
+	big := bytes.Repeat([]byte{0xd9}, 2*4096+33)
+	if err := db.Update(func(tx *Tx) error {
+		tr, err := tx.CreateTree("t", TreeConfig{})
+		if err != nil {
+			return err
+		}
+		return tr.Put([]byte("big"), big)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	read := func(db *DB) ([]byte, error) {
+		var got []byte
+		err := db.View(func(tx *Tx) error {
+			tr, err := tx.Tree("t")
+			if err != nil {
+				return err
+			}
+			v, _, err := tr.Get([]byte("big"))
+			got = bytes.Clone(v)
+			return err
+		})
+		return got, err
+	}
+	// A fresh open holds no verified state (the writing open marks
+	// what it commits verified by construction): the first read here
+	// is the verifying access.
+	db2, err := openOrCreate(path, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v, err := read(db2); err != nil || !bytes.Equal(v, big) {
+		t.Fatalf("first read: %v (bytes equal: %v)", err, bytes.Equal(v, big))
+	}
+	// The mapping is shared with the file: a write through another
+	// descriptor is what the engine would read next.
+	rotOverflowFollower(t, path, 0xd9)
+	v, err := read(db2)
+	if err != nil {
+		t.Fatalf("a verified run was re-verified within the open: %v", err)
+	}
+	if bytes.Equal(v, big) {
+		t.Fatal("the rot never reached the mapping: the second read is not evidence")
+	}
+	if err := db2.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db3, err := openOrCreate(path, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db3.Close()
+	if _, err := read(db3); !errors.Is(err, ErrDigest) {
+		t.Fatalf("fresh open read of the rotten run = %v, want ErrDigest", err)
 	}
 }

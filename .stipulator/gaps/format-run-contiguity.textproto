@@ -1,8 +1,0 @@
-# proto-file: proto/stipulator/v1/records.proto
-# proto-message: stipulator.v1.Gap
-
-requirement_id: "REQ-format-run-contiguity"
-reason: "built; the witness pass (docs/issues/witness-pass.md) binds the suite and settles the witness class"
-content_hash: "236f96c682f17e36c1ba2efe07237dcb0009ddc538bc3768401828ff683caa66"
-source_hash: "e963e9250825f4f30692c093ddc8aae8add97ae8eba96fd5830809fd3af40223"
-lands { covered: "REQ-format-run-contiguity" }

@@ -1,8 +1,0 @@
-# proto-file: proto/stipulator/v1/records.proto
-# proto-message: stipulator.v1.Gap
-
-requirement_id: "REQ-format-overflow-head"
-reason: "built; the witness pass (docs/issues/witness-pass.md) binds the suite and settles the witness class"
-content_hash: "7373d582072b239fd7b11fd43aa1d94392805159f4636f4e548167c8e24c1c64"
-source_hash: "c0c8b10db55771c49c4d9ef29f891d2d321bd701325a0ba862dc5dcfe2b328d9"
-lands { covered: "REQ-format-overflow-head" }

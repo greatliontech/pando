@@ -304,7 +304,20 @@ rounds up to units, not to node sizes).
 
 **REQ-format-page-type** (wire): The first byte of every node and overflow
 head page MUST identify the page's type and layout variant, and a reader
-rejects a page whose type byte it does not recognize.
+rejects a page whose type byte it does not recognize:
+
+| byte | page |
+|---|---|
+| `0x01` | interleaved leaf |
+| `0x02` | segregated leaf |
+| `0x03` | plain branch |
+| `0x04` | segregated branch |
+| `0x05` | segregated branch with a message buffer |
+| `0x06` | overflow-run head |
+| `0x07` | buffer sidecar |
+
+(`0x08`, the retired-page-log segment, is the reclamation tier's;
+docs/specs/reclamation.md.)
 
 > The type byte is what keeps layout variants per-tree and future variants
 > additive rather than format-breaking.
@@ -354,7 +367,9 @@ the interleaved leaf.
 
 **REQ-format-restart-table** (wire): A leaf page MUST encode its entries
 in restart groups described by a table of fixed-size records at the
-content end, one per group in key order:
+content end, one per group in key order, the table growing downward
+from the content end — record `j` occupies the four bytes ending `4j`
+bytes below the content end:
 
 | field | size | meaning |
 |---|---|---|

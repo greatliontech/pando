@@ -579,3 +579,127 @@ func TestSegregatedHeapBoundAt64K(t *testing.T) {
 		}
 	}
 }
+
+// TestBranchOverflowMarkerGolden pins the overflow separator's wire
+// form in both branch layouts against literal bytes: bit 15 of the
+// directory record marks it, the resident bytes cover the separator
+// from the page prefix's end to T, and the 12-byte key-extent
+// reference (ExtPage u64, TotalLen u32) follows them — between the
+// resident bytes and the child pointer in the plain branch, as the
+// trailing 12 bytes of the entry's heap span in the segregated branch.
+func TestBranchOverflowMarkerGolden(t *testing.T) {
+	cfg := testConfig(0)
+	cfg.InlineT = 64
+	tt := cfg.inlineT()
+	long := bytes.Repeat([]byte{0x42}, tt+30)
+	ref := KeyExtentRef{Page: UnitID(0x0123456789ab), Len: uint32(len(long))}
+	seps := []Sep{
+		{Key: []byte("aaa"), Ptr: 0x1fff},
+		{Key: long, Ptr: 0x2fff, KeyExt: &ref},
+	}
+	wantRef := func(t *testing.T, b []byte) {
+		t.Helper()
+		if got := UnitID(le.Uint64(b)); got != ref.Page {
+			t.Fatalf("ExtPage = %#x, want %#x", got, ref.Page)
+		}
+		if got := le.Uint32(b[8:]); got != ref.Len {
+			t.Fatalf("TotalLen = %d, want %d", got, ref.Len)
+		}
+	}
+
+	t.Run("plain", func(t *testing.T) {
+		page := make([]byte, cfg.PageSize)
+		if n := (BranchPlain{}).Build(cfg, page, seps, 0xabcd); n != 2 {
+			t.Fatalf("built %d", n)
+		}
+		bs := branchStart(cfg)
+		// Record 1: offset then KeyLen with bit 15 set; the plain
+		// branch stores no prefix, so the resident bytes are key[0:T].
+		off := int(le.Uint16(page[bs+4:]))
+		raw := le.Uint16(page[bs+6:])
+		if raw&0x8000 == 0 {
+			t.Fatalf("KeyLen %#x: overflow bit 15 clear", raw)
+		}
+		if kl := int(raw &^ 0x8000); kl != tt {
+			t.Fatalf("resident length %d, want T=%d", kl, tt)
+		}
+		if !bytes.Equal(page[off:off+tt], long[:tt]) {
+			t.Fatal("resident bytes differ from key[0:T]")
+		}
+		wantRef(t, page[off+tt:])
+		if got := UnitID(le.Uint64(page[off+tt+12:])); got != 0x2fff {
+			t.Fatalf("child pointer after the reference = %#x", got)
+		}
+		if raw0 := le.Uint16(page[bs+2:]); raw0&0x8000 != 0 {
+			t.Fatalf("inline separator's KeyLen %#x carries the overflow bit", raw0)
+		}
+	})
+
+	t.Run("segregated", func(t *testing.T) {
+		page := make([]byte, cfg.PageSize)
+		if n := (BranchSegregated{}).Build(cfg, page, seps, 0xabcd); n != 2 {
+			t.Fatalf("built %d", n)
+		}
+		bs := branchStart(cfg)
+		p := pagePrefix(page)
+		dirEnd := bs + 2*(2+1)
+		raw := le.Uint16(page[bs+2:])
+		if raw&0x8000 == 0 {
+			t.Fatalf("offset %#x: overflow bit 15 clear", raw)
+		}
+		off := int(raw &^ 0x8000)
+		end := int(le.Uint16(page[bs+4:]) &^ 0x8000) // the sentinel
+		span := page[dirEnd+off : dirEnd+end]
+		// The resident bytes cover prefix-end..T; the reference is the
+		// span's trailing 12 bytes, excluded from resident arithmetic.
+		res := tt - p
+		if len(span) != res+12 {
+			t.Fatalf("heap span %d bytes, want %d resident + 12", len(span), res)
+		}
+		if !bytes.Equal(span[:res], long[p:tt]) {
+			t.Fatal("resident bytes differ from key[prefix:T]")
+		}
+		wantRef(t, span[res:])
+		if raw0 := le.Uint16(page[bs:]); raw0&0x8000 != 0 {
+			t.Fatalf("inline separator's offset %#x carries the overflow bit", raw0)
+		}
+	})
+
+	t.Run("segregated-with-prefix", func(t *testing.T) {
+		// A shared page prefix: the resident bytes run from the
+		// prefix's end to T, so the heap span shrinks by the prefix.
+		pre := []byte("shared-")
+		longP := append(bytes.Clone(pre), long[len(pre):]...)
+		refP := KeyExtentRef{Page: 0x4242, Len: uint32(len(longP))}
+		ps := []Sep{
+			{Key: append(bytes.Clone(pre), "aaa"...), Ptr: 0x1fff},
+			{Key: longP, Ptr: 0x2fff, KeyExt: &refP},
+		}
+		page := make([]byte, cfg.PageSize)
+		if n := (BranchSegregated{}).Build(cfg, page, ps, 0xabcd); n != 2 {
+			t.Fatalf("built %d", n)
+		}
+		p := pagePrefix(page)
+		if p != len(pre) {
+			t.Fatalf("page prefix %d, want %d", p, len(pre))
+		}
+		bs := branchStart(cfg)
+		dirEnd := bs + 2*(2+1)
+		off := int(le.Uint16(page[bs+2:]) &^ 0x8000)
+		end := int(le.Uint16(page[bs+4:]) &^ 0x8000)
+		span := page[dirEnd+off : dirEnd+end]
+		res := tt - p
+		if len(span) != res+12 {
+			t.Fatalf("heap span %d bytes, want %d resident + 12", len(span), res)
+		}
+		if !bytes.Equal(span[:res], longP[p:tt]) {
+			t.Fatal("resident bytes differ from key[prefix:T]")
+		}
+		if got := UnitID(le.Uint64(span[res:])); got != refP.Page {
+			t.Fatalf("ExtPage = %#x, want %#x", got, refP.Page)
+		}
+		if got := le.Uint32(span[res+8:]); got != refP.Len {
+			t.Fatalf("TotalLen = %d, want %d", got, refP.Len)
+		}
+	})
+}

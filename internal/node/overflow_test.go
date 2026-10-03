@@ -259,6 +259,14 @@ func TestLeafOverflowGolden(t *testing.T) {
 		if got := getValExt(page[off+15+keyExtSize:]); got != ve {
 			t.Fatalf("val ref %+v (u64 length must survive)", got)
 		}
+		// The references' literal bytes: ExtPage u64 then TotalLen (u32
+		// for a key extent, u64 for a value extent), 12 and 16 bytes.
+		if le.Uint64(page[off+15:]) != 0x77 || le.Uint32(page[off+23:]) != 16 {
+			t.Fatalf("key ref bytes % x", page[off+15:off+27])
+		}
+		if le.Uint64(page[off+27:]) != 0x88 || le.Uint64(page[off+35:]) != 1<<33 {
+			t.Fatalf("val ref bytes % x", page[off+27:off+43])
+		}
 	})
 
 	t.Run("segregated", func(t *testing.T) {
@@ -282,6 +290,12 @@ func TestLeafOverflowGolden(t *testing.T) {
 		}
 		if got := getValExt(page[voff+keyExtSize:]); got != ve {
 			t.Fatalf("val ref %+v", got)
+		}
+		if le.Uint64(page[voff:]) != 0x77 || le.Uint32(page[voff+8:]) != 16 {
+			t.Fatalf("key ref bytes % x", page[voff:voff+12])
+		}
+		if le.Uint64(page[voff+12:]) != 0x88 || le.Uint64(page[voff+20:]) != 1<<33 {
+			t.Fatalf("val ref bytes % x", page[voff+12:voff+28])
 		}
 		if vbase(page) != voff {
 			t.Fatal("vbase wrong")

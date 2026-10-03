@@ -1399,3 +1399,111 @@ func setPool(p *Pager, runs []freeRun) {
 		}
 	}
 }
+
+// TestQuarantineForeignTypePublishesTruncation pins two clauses of the
+// quarantine contract: the recovery walk validates a segment's type
+// byte (a foreign type quarantines the segment and everything older,
+// never fails the open), and the next commit publishes the truncated
+// chain — a reopen after that commit finds a clean chain and
+// quarantines nothing.
+func TestQuarantineForeignTypePublishesTruncation(t *testing.T) {
+	v := newMemVFS()
+	// Checksums off: the type byte is then the sole check that can
+	// reject the relabelled segment, so the pin isolates it.
+	opts := Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: v}
+	p, err := openOrCreate("", opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var seeds []node.UnitID
+	for i := 0; i < 3; i++ {
+		seeds = append(seeds, retireCommit(t, p))
+	}
+	retireCommit(t, p, seeds...)
+	tail := node.UnitID(p.meta.RPLTail)
+	if tail == 0 {
+		t.Fatal("no RPL tail after retiring commits")
+	}
+	if err := p.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// Relabel the tail segment's type byte.
+	rv := v.reboot()
+	rv.corrupt(int64(tail) * 4096)
+	rp, err := openOrCreate("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: rv})
+	if err != nil {
+		t.Fatalf("a foreign segment type must not fail the open: %v", err)
+	}
+	if got := rp.Quarantined(); got != 1 {
+		t.Fatalf("quarantined %d truncations, want 1", got)
+	}
+	// The next commit publishes the truncated chain.
+	id, buf := rp.AllocRun(1)
+	buf[0] = 0x01
+	if err := rp.Commit(id); err != nil {
+		t.Fatal(err)
+	}
+	if err := rp.Close(); err != nil {
+		t.Fatal(err)
+	}
+	rv2 := rv.reboot()
+	rp2, err := openOrCreate("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: rv2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rp2.Close()
+	if got := rp2.Quarantined(); got != 0 {
+		t.Fatalf("the published chain still quarantines %d truncations after reopen", got)
+	}
+	if node.UnitID(rp2.meta.RPLTail) == tail {
+		t.Fatal("the published chain still names the quarantined segment as its tail")
+	}
+}
+
+// TestQuarantineEntryOrderWithinSegment pins the entry-order check
+// inside one segment: entries carry ascending retire seqs, and a
+// segment whose later entry names an earlier seq is invalid — the
+// chain truncates there and the open succeeds (checksums off, so the
+// order check is the sole detector).
+func TestQuarantineEntryOrderWithinSegment(t *testing.T) {
+	v := newMemVFS()
+	opts := Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: v}
+	p, err := openOrCreate("", opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Retire the seeds one per commit so the segment holds several
+	// entries with distinct retire seqs.
+	var seeds []node.UnitID
+	for i := 0; i < 4; i++ {
+		seeds = append(seeds, retireCommit(t, p))
+	}
+	for _, s := range seeds {
+		retireCommit(t, p, s)
+	}
+	tail := node.UnitID(p.meta.RPLTail)
+	if tail == 0 {
+		t.Fatal("no RPL tail after retiring commits")
+	}
+	seg := p.Run(tail, p.blockUnits())
+	if cnt := int(le.Uint16(seg[2:])); cnt < 2 {
+		t.Fatalf("fixture: tail segment holds %d entries, want at least 2", cnt)
+	}
+	if err := p.Close(); err != nil {
+		t.Fatal(err)
+	}
+	rv := v.reboot()
+	// Entry 1's RetireSeq set below entry 0's.
+	base := int64(tail)*4096 + rplHeaderSize
+	seq0 := le.Uint64(rv.durable[base : base+8])
+	le.PutUint64(rv.durable[base+rplEntrySize:], seq0-1)
+	le.PutUint64(rv.volatile[base+rplEntrySize:], seq0-1)
+	rp, err := openOrCreate("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: rv})
+	if err != nil {
+		t.Fatalf("an out-of-order segment must not fail the open: %v", err)
+	}
+	defer rp.Close()
+	if got := rp.Quarantined(); got != 1 {
+		t.Fatalf("quarantined %d truncations, want 1", got)
+	}
+}

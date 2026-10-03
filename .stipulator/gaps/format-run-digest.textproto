@@ -1,8 +1,0 @@
-# proto-file: proto/stipulator/v1/records.proto
-# proto-message: stipulator.v1.Gap
-
-requirement_id: "REQ-format-run-digest"
-reason: "built; the witness pass (docs/issues/witness-pass.md) binds the suite and settles the witness class"
-content_hash: "5a3851c1878c2af89e4b0ebd5df04d7b4b207df2ebff48577971206b83518040"
-source_hash: "6ebcee5c3c5ab854aa87445df45007d9c0173aa3a8cda7d5163a2aada2932637"
-lands { covered: "REQ-format-run-digest" }

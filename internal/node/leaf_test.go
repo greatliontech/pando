@@ -2,6 +2,7 @@ package node
 
 import (
 	"bytes"
+	"fmt"
 	"slices"
 	"testing"
 )
@@ -319,11 +320,16 @@ func TestSuffixBoundsConservative(t *testing.T) {
 			for op := 0; op < 300; op++ {
 				if r.IntN(2) == 0 && len(resident) > cfg.GroupTarget {
 					i := r.IntN(len(resident))
+					pmn, pmx := SuffixBounds(cfg, page)
 					if _, ok := del(l, cfg, page, &sc, resident[i].Key, nil); !ok {
 						t.Fatalf("op %d: delete failed", op)
 					}
 					resident = slices.Delete(resident, i, i+1)
-					// Deletes never narrow: the bounds stay as-is.
+					// Deletes never narrow in place: the bounds stay as-is.
+					if mn, mx := SuffixBounds(cfg, page); mn != pmn || mx != pmx {
+						t.Fatalf("op %d: a delete narrowed the bounds in place: [%x,%x] -> [%x,%x]",
+							op, pmn, pmx, mn, mx)
+					}
 				} else if len(pool) > 0 {
 					e := pool[0]
 					pool = pool[1:]
@@ -520,4 +526,84 @@ func FuzzLeafSplice(f *testing.F) {
 			}
 		}
 	})
+}
+
+// TestRestartTableGolden pins the restart table's wire layout against
+// literal bytes: records of four bytes — Offset u16, Count u8, a
+// reserved byte that is zero — growing downward from the content end,
+// record j ending at contentEnd − 4j, one per group in key order, each
+// Offset naming a restart entry and the Counts summing to the entry
+// count.
+func TestRestartTableGolden(t *testing.T) {
+	for _, l := range leafLayouts() {
+		t.Run(leafName(l), func(t *testing.T) {
+			cfg := &Config{PageSize: 4096, GroupTarget: 2, Checksums: true}
+			var es []Entry
+			for i := 0; i < 7; i++ {
+				es = append(es, Entry{Key: []byte(fmt.Sprintf("key-%02d", i)), Val: []byte("v")})
+			}
+			page := make([]byte, cfg.PageSize)
+			if n := l.Build(cfg, page, es); n != 7 {
+				t.Fatalf("built %d", n)
+			}
+			ce := cfg.contentEnd()
+			sum, prev, groups := 0, -1, 0
+			for j := 0; sum < 7; j++ {
+				rec := page[ce-4*(j+1) : ce-4*j]
+				off := int(le.Uint16(rec[0:2]))
+				cnt := int(rec[2])
+				if rec[3] != 0 {
+					t.Fatalf("record %d reserved byte %#x", j, rec[3])
+				}
+				if cnt == 0 || off <= prev || off < cfg.contentStart() {
+					t.Fatalf("record %d: offset %d count %d (previous offset %d)", j, off, cnt, prev)
+				}
+				if page[off]&entryRestart == 0 {
+					t.Fatalf("record %d: offset %d names no restart entry (flags %#x)", j, off, page[off])
+				}
+				prev, sum, groups = off, sum+cnt, groups+1
+			}
+			if sum != 7 || groups < 3 {
+				t.Fatalf("counts sum %d over %d groups", sum, groups)
+			}
+		})
+	}
+}
+
+// TestPageTypeBytesGolden pins the type byte each layout writes at page
+// byte 0 to the literal value the file-format spec assigns.
+func TestPageTypeBytesGolden(t *testing.T) {
+	cfg := &Config{PageSize: 4096, GroupTarget: 6, Checksums: true}
+	es := []Entry{{Key: []byte("k"), Val: []byte("v")}}
+	seps := []Sep{{Key: []byte("m"), Ptr: 0x11}}
+	page := make([]byte, cfg.PageSize)
+	for _, c := range []struct {
+		name  string
+		build func() int
+		want  byte
+	}{
+		{"interleaved leaf", func() int { return (LeafInterleaved{}).Build(cfg, page, es) }, 0x01},
+		{"segregated leaf", func() int { return (LeafSegregated{}).Build(cfg, page, es) }, 0x02},
+		{"plain branch", func() int { return (BranchPlain{}).Build(cfg, page, seps, 0x10) }, 0x03},
+		{"segregated branch", func() int { return (BranchSegregated{}).Build(cfg, page, seps, 0x10) }, 0x04},
+		{"buffered branch", func() int { return (BranchBuffered{}).Build(cfg, page, seps, 0x10) }, 0x05},
+	} {
+		clear(page)
+		if n := c.build(); n != 1 {
+			t.Fatalf("%s: built %d", c.name, n)
+		}
+		if page[0] != c.want {
+			t.Fatalf("%s: type byte %#x, want %#x", c.name, page[0], c.want)
+		}
+	}
+	clear(page)
+	InitSidecar(cfg, page)
+	if page[0] != 0x07 {
+		t.Fatalf("buffer sidecar: type byte %#x, want 0x07", page[0])
+	}
+	// The overflow head is the tree tier's to write (TestOverflowHeadGolden
+	// reads its literal off a store file); its constant is pinned here.
+	if PageOverflowHead != 0x06 {
+		t.Fatalf("overflow head constant %#x, want 0x06", PageOverflowHead)
+	}
 }

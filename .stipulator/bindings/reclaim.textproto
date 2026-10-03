@@ -850,3 +850,123 @@ bindings {
   role: BINDING_ROLE_TESTS
   shape_hash: "c08e89182467f834b2db9bc959edb56a5480fd62597459d96cf458fff2381a04"
 }
+
+bindings {
+  requirement_id: "REQ-reclaim-quarantine"
+  content_hash: "3d344d081da4cc4d863f78d5dd68a6bfabf5b6eba2c1345cdc094798a775f389"
+  source_hash: "4536bd8aaf131542a2b61e06782a935da16f98c162c18b70e6dee53c514f30c2"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/pager.TestQuarantineNeverHalts"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "6f0341f1eb64d7a6a373b40300a37fd9ca9581e237f84409d885fe9906582193"
+}
+
+bindings {
+  requirement_id: "REQ-reclaim-quarantine"
+  content_hash: "3d344d081da4cc4d863f78d5dd68a6bfabf5b6eba2c1345cdc094798a775f389"
+  source_hash: "4536bd8aaf131542a2b61e06782a935da16f98c162c18b70e6dee53c514f30c2"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/pager.TestQuarantineSeqOrder"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "1076f625c79e6de164882d042c83623eb9a270d3175406aa560607cf46d514d6"
+}
+
+bindings {
+  requirement_id: "REQ-reclaim-quarantine"
+  content_hash: "3d344d081da4cc4d863f78d5dd68a6bfabf5b6eba2c1345cdc094798a775f389"
+  source_hash: "4536bd8aaf131542a2b61e06782a935da16f98c162c18b70e6dee53c514f30c2"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/pager.TestQuarantineCycle"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "cc3e60c652bd9fb6a1c1e4e8c7430be83443c731ef12187bfc59db6be3213f79"
+}
+
+bindings {
+  requirement_id: "REQ-reclaim-quarantine"
+  content_hash: "3d344d081da4cc4d863f78d5dd68a6bfabf5b6eba2c1345cdc094798a775f389"
+  source_hash: "4536bd8aaf131542a2b61e06782a935da16f98c162c18b70e6dee53c514f30c2"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/pager.TestQuarantineForeignTypePublishesTruncation"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "4bad37a80917a7e9b24369c0d4db1c32dcf542a718471bed9d33e0c93751b870"
+}
+
+bindings {
+  requirement_id: "REQ-reclaim-quarantine"
+  content_hash: "3d344d081da4cc4d863f78d5dd68a6bfabf5b6eba2c1345cdc094798a775f389"
+  source_hash: "4536bd8aaf131542a2b61e06782a935da16f98c162c18b70e6dee53c514f30c2"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestSweepQuarantineCycle"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "05875812cd3cedf32267cd19e0f4074ef90b8f92969848a56fa255afd3b277e7"
+}
+
+bindings {
+  requirement_id: "REQ-reclaim-sync-modes"
+  content_hash: "26b16944e35b3e95870247e1c73650d799f61568449de2e2393a1bfb2960a8f1"
+  source_hash: "198770479807386225431ea9c86215b8d427876608a367ef833d43046579df75"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/pager.TestAnchoredRecoversToCheckpoint"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "eaa6b650903a9fd99f78ac395be1ca0426206a03188604a1165871398e47fea8"
+}
+
+bindings {
+  requirement_id: "REQ-reclaim-sync-modes"
+  content_hash: "26b16944e35b3e95870247e1c73650d799f61568449de2e2393a1bfb2960a8f1"
+  source_hash: "198770479807386225431ea9c86215b8d427876608a367ef833d43046579df75"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/pager.TestAnchoredCrashSafety"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "34ad633bc1a5deda1cebc909036b39d083938acb5d2356f91ccc6520863c7df6"
+}
+
+bindings {
+  requirement_id: "REQ-reclaim-sync-modes"
+  content_hash: "26b16944e35b3e95870247e1c73650d799f61568449de2e2393a1bfb2960a8f1"
+  source_hash: "198770479807386225431ea9c86215b8d427876608a367ef833d43046579df75"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/pager.TestFailedSlotBarrierFaultsEveryCommitEngine"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "f1bdfd4d8231dcb1011cf320b02b61567823193b280a28fb8c9430c7d7726c45"
+}
+
+bindings {
+  requirement_id: "REQ-reclaim-sync-modes"
+  content_hash: "26b16944e35b3e95870247e1c73650d799f61568449de2e2393a1bfb2960a8f1"
+  source_hash: "198770479807386225431ea9c86215b8d427876608a367ef833d43046579df75"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/pager.TestEveryCommitAnchorTracksCommits"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "37951d8ed737ac30969cef81b9f2e811bd0c15c285af3e15da048d74048fcd0a"
+}
+
+bindings {
+  requirement_id: "REQ-reclaim-sync-modes"
+  content_hash: "26b16944e35b3e95870247e1c73650d799f61568449de2e2393a1bfb2960a8f1"
+  source_hash: "198770479807386225431ea9c86215b8d427876608a367ef833d43046579df75"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/pager.TestCrashScheduleEveryPoint"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "434d927b7d384533d92d7357a21e5bca580e9d92aab88f16c12b0c8248dcba0f"
+}
+
+bindings {
+  requirement_id: "REQ-reclaim-sync-modes"
+  content_hash: "26b16944e35b3e95870247e1c73650d799f61568449de2e2393a1bfb2960a8f1"
+  source_hash: "198770479807386225431ea9c86215b8d427876608a367ef833d43046579df75"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestAnchoredMode"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "3c8488777294406904a97f07ba349029c4b8ffbb5c4f6f0da06b75c67ef5723a"
+}
+
+bindings {
+  requirement_id: "REQ-reclaim-quarantine"
+  content_hash: "3d344d081da4cc4d863f78d5dd68a6bfabf5b6eba2c1345cdc094798a775f389"
+  source_hash: "4536bd8aaf131542a2b61e06782a935da16f98c162c18b70e6dee53c514f30c2"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/pager.TestQuarantineEntryOrderWithinSegment"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "5062f7d1f9416e865e14173a35c741383b0f5f5cee43d42cc90fe53022355ecd"
+}

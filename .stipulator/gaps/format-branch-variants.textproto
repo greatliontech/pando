@@ -1,8 +1,0 @@
-# proto-file: proto/stipulator/v1/records.proto
-# proto-message: stipulator.v1.Gap
-
-requirement_id: "REQ-format-branch-variants"
-reason: "built; the witness pass (docs/issues/witness-pass.md) binds the suite and settles the witness class"
-content_hash: "e397a07b2c8bb5b9e5575a938d0e21f69f81fe235e39177d21dcbe0dde08da31"
-source_hash: "d4a15309a4517ea621adf1fc7a10c367f9d6d287573f3b24dc70cb08b6ae7b80"
-lands { covered: "REQ-format-branch-variants" }

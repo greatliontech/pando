@@ -442,8 +442,11 @@ this spec means this marker-aware sense.
 open or halt the engine. The recovery walk validates each segment (type
 byte, digest when enabled, entry-order sanity); at the first invalid
 segment the chain is truncated: that segment and everything older is
-quarantined, the leaked segment count is surfaced through the engine's
-stats, and the next commit publishes the truncated chain. Quarantined
+quarantined, the truncation is surfaced through the engine's stats as
+a count of truncations — the chain past the cut is untrustworthy, so
+the segments it leaked are never counted as segments; the sweep
+re-enters their units among every other leaked unit — and the next
+commit publishes the truncated chain. Quarantined
 pages stay unreferenced until a leak-reclaim sweep (REQ-maint-sweep)
 re-enters them.
 

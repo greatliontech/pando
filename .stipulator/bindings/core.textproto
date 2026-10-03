@@ -790,3 +790,13 @@ bindings {
   role: BINDING_ROLE_TESTS
   shape_hash: "2f4ef8bad766a7e76f2725b7b52c23c1d628cc4d1166c3e18c96f40c813906d3"
 }
+
+bindings {
+  requirement_id: "REQ-core-zero-copy"
+  content_hash: "13b4e7fc929e7568f7924f32ba4be7d273980d17a23bc371a881e611fef34b28"
+  source_hash: "3e6b355bcc96f7fae02f115a3412e996ade2ea37cb09c1a1b25fddb4603718d4"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestReadsBorrowTheMapping"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "1870b834eb964a8ab6b069a0c586ea4aafb0c45fabf94b1bede97ba60dd73ff7"
+}
