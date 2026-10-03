@@ -259,7 +259,7 @@ type Stats struct {
 	RetiredUnits    uint64 // units handed to reclamation by committed batches
 	ReusedUnits     uint64 // units served from the retired-page log this open
 	Quarantined     uint64 // retired-page-log truncations found at open (leaked segments)
-	SkippedUnits    uint64 // units lenient drops left to the sweep, until a sweep completed over states none of which precedes their drop — a leak signal (REQ-reclaim-drop-lenient)
+	SkippedUnits    uint64 // units lenient drops left to the sweep, until a sweep completed over states none of which precedes their drop — a signal, not a measure: 0 while a signal stands whose units are unknown (a reopen's mark) or all zero (REQ-reclaim-drop-lenient)
 
 	// Open-snapshot accounting (instantaneous).
 	OpenPins        uint64 // live pins: public Snapshots plus in-flight Views

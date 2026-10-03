@@ -61,7 +61,7 @@ func (t *Tree) drop(skip func(id node.UnitID, units int, err error)) error {
 	} else {
 		t.skip = skip
 		defer func() { t.skip = nil }()
-		seen := map[node.UnitID]struct{}{}
+		var seen unitSet // every accepted frame, once — a paged set like the retirements', its own instance
 		err = t.visit(t.root, 0, &visitFuncs{
 			judge:   true,
 			keyExt:  t.retireKeyExtent,
@@ -72,21 +72,21 @@ func (t *Tree) drop(skip func(id node.UnitID, units int, err error)) error {
 			// anything of it is retired or descended: a second sight
 			// is a pointer rotted to a frame already walked.
 			verdict: func(id node.UnitID, _ []byte) error {
-				if _, ok := seen[id]; ok {
+				if seen.any(id, 1) {
 					err := fmt.Errorf("%w: page %d reached twice: a pointer rotted to a frame already walked", ErrCorrupt, id)
 					skip(id, 0, err)
 					return err
 				}
-				seen[id] = struct{}{}
+				seen.set(id, 1)
 				return nil
 			},
 			unreadable: func(id node.UnitID, err error) bool {
 				// Reported once: a second pointer to a rejected frame
 				// is the same fault, not a second one.
-				if _, ok := seen[id]; ok {
+				if seen.any(id, 1) {
 					return true
 				}
-				seen[id] = struct{}{}
+				seen.set(id, 1)
 				skip(id, t.runUnits, err)
 				return true
 			},

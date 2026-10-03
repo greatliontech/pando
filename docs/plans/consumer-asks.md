@@ -211,7 +211,8 @@ protodb's hard blocks are 8 and 9; 11 shapes a protodb decision.
       clone cost versus live pages, and source-side space growth
       under the clone's lagging pin; the destination made by chunk
       10's exclusive create. Lands chunk 9's recorded clone clause.
-- [ ] 12. The lenient drop (docs/issues/lenient-drop-of-a-damaged-tree.md):
+- [x] 12. The lenient drop (the closed lenient-drop-of-a-damaged-tree
+      entry):
       a Drop option under which whatever the drop walk refuses — a
       run the retirement refuses (past the readable extent, or
       without checksums a head disagreeing with its reference) or a

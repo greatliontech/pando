@@ -54,12 +54,6 @@ of its chunks; the active plan is docs/plans/consumer-asks.md.)
   issue being folded, requires a new pebble-arm run the results
   corpus does not hold (checkable at triage; the state's test:
   `cd comparebench && go build ./...`).*
-- **[lenient-drop-of-a-damaged-tree](lenient-drop-of-a-damaged-tree.md)**
-  — a retirement refuses a run past the readable extent, or (without
-  checksums) one whose reference and head disagree, so a tree with
-  one such extent cannot be dropped in place; derived: a lenient
-  drop that skips what the walk refuses and reports it, arming the
-  loop's sweep, an option on Drop. *Lands: 12.*
 - **[linkage-enumeration-home](linkage-enumeration-home.md)** — four
   requirements across two specs each re-enumerate the page-linkage
   kinds the structural walks cover; collapse to one defined term the

@@ -603,8 +603,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-reclaim-drop-lenient"
-  content_hash: "741baef9910b3076240098d12c82c247ce4e582c2b72a24b359d306f3c4ccda6"
-  source_hash: "c602e5d323e5c44858c373f904feeb8e07f58340de0d6a29bc255edd0419430a"
+  content_hash: "dbd6b6e0cade27964649c61d4418b0253908c426083efc84aba0490b27bce67b"
+  source_hash: "ab482cc40ba75459b90d59bfd32b7fbe733ce7d02b945fe2e11b109da2edab41"
   backend: "go"
   symbol: "github.com/greatliontech/pando.TestLenientDropSkipsARottedFrame"
   role: BINDING_ROLE_TESTS
@@ -613,8 +613,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-reclaim-drop-lenient"
-  content_hash: "741baef9910b3076240098d12c82c247ce4e582c2b72a24b359d306f3c4ccda6"
-  source_hash: "c602e5d323e5c44858c373f904feeb8e07f58340de0d6a29bc255edd0419430a"
+  content_hash: "dbd6b6e0cade27964649c61d4418b0253908c426083efc84aba0490b27bce67b"
+  source_hash: "ab482cc40ba75459b90d59bfd32b7fbe733ce7d02b945fe2e11b109da2edab41"
   backend: "go"
   symbol: "github.com/greatliontech/pando.TestLenientDropSkipsTheRottedRoot"
   role: BINDING_ROLE_TESTS
@@ -623,8 +623,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-reclaim-drop-lenient"
-  content_hash: "741baef9910b3076240098d12c82c247ce4e582c2b72a24b359d306f3c4ccda6"
-  source_hash: "c602e5d323e5c44858c373f904feeb8e07f58340de0d6a29bc255edd0419430a"
+  content_hash: "dbd6b6e0cade27964649c61d4418b0253908c426083efc84aba0490b27bce67b"
+  source_hash: "ab482cc40ba75459b90d59bfd32b7fbe733ce7d02b945fe2e11b109da2edab41"
   backend: "go"
   symbol: "github.com/greatliontech/pando.TestLenientDropSkipsARefusedExtentRun"
   role: BINDING_ROLE_TESTS
@@ -633,8 +633,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-reclaim-drop-lenient"
-  content_hash: "741baef9910b3076240098d12c82c247ce4e582c2b72a24b359d306f3c4ccda6"
-  source_hash: "c602e5d323e5c44858c373f904feeb8e07f58340de0d6a29bc255edd0419430a"
+  content_hash: "dbd6b6e0cade27964649c61d4418b0253908c426083efc84aba0490b27bce67b"
+  source_hash: "ab482cc40ba75459b90d59bfd32b7fbe733ce7d02b945fe2e11b109da2edab41"
   backend: "go"
   symbol: "github.com/greatliontech/pando.TestLenientDropOfAHealthyTreeReportsNothing"
   role: BINDING_ROLE_TESTS
@@ -643,8 +643,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-reclaim-drop-lenient"
-  content_hash: "741baef9910b3076240098d12c82c247ce4e582c2b72a24b359d306f3c4ccda6"
-  source_hash: "c602e5d323e5c44858c373f904feeb8e07f58340de0d6a29bc255edd0419430a"
+  content_hash: "dbd6b6e0cade27964649c61d4418b0253908c426083efc84aba0490b27bce67b"
+  source_hash: "ab482cc40ba75459b90d59bfd32b7fbe733ce7d02b945fe2e11b109da2edab41"
   backend: "go"
   symbol: "github.com/greatliontech/pando.TestLenientDropSkipPublishesWithTheBatch"
   role: BINDING_ROLE_TESTS
@@ -653,8 +653,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-reclaim-drop-lenient"
-  content_hash: "741baef9910b3076240098d12c82c247ce4e582c2b72a24b359d306f3c4ccda6"
-  source_hash: "c602e5d323e5c44858c373f904feeb8e07f58340de0d6a29bc255edd0419430a"
+  content_hash: "dbd6b6e0cade27964649c61d4418b0253908c426083efc84aba0490b27bce67b"
+  source_hash: "ab482cc40ba75459b90d59bfd32b7fbe733ce7d02b945fe2e11b109da2edab41"
   backend: "go"
   symbol: "github.com/greatliontech/pando.TestLenientDropSweepWaitsForThePinnedState"
   role: BINDING_ROLE_TESTS
@@ -663,8 +663,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-reclaim-drop-lenient"
-  content_hash: "741baef9910b3076240098d12c82c247ce4e582c2b72a24b359d306f3c4ccda6"
-  source_hash: "c602e5d323e5c44858c373f904feeb8e07f58340de0d6a29bc255edd0419430a"
+  content_hash: "dbd6b6e0cade27964649c61d4418b0253908c426083efc84aba0490b27bce67b"
+  source_hash: "ab482cc40ba75459b90d59bfd32b7fbe733ce7d02b945fe2e11b109da2edab41"
   backend: "go"
   symbol: "github.com/greatliontech/pando.TestLenientDropArmsTheSweep"
   role: BINDING_ROLE_TESTS
@@ -673,8 +673,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-reclaim-drop-lenient"
-  content_hash: "741baef9910b3076240098d12c82c247ce4e582c2b72a24b359d306f3c4ccda6"
-  source_hash: "c602e5d323e5c44858c373f904feeb8e07f58340de0d6a29bc255edd0419430a"
+  content_hash: "dbd6b6e0cade27964649c61d4418b0253908c426083efc84aba0490b27bce67b"
+  source_hash: "ab482cc40ba75459b90d59bfd32b7fbe733ce7d02b945fe2e11b109da2edab41"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/tree.TestDropLenientRetiresAMalformedPageItself"
   role: BINDING_ROLE_TESTS
@@ -683,8 +683,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-reclaim-drop-lenient"
-  content_hash: "741baef9910b3076240098d12c82c247ce4e582c2b72a24b359d306f3c4ccda6"
-  source_hash: "c602e5d323e5c44858c373f904feeb8e07f58340de0d6a29bc255edd0419430a"
+  content_hash: "dbd6b6e0cade27964649c61d4418b0253908c426083efc84aba0490b27bce67b"
+  source_hash: "ab482cc40ba75459b90d59bfd32b7fbe733ce7d02b945fe2e11b109da2edab41"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/tree.TestDropLenientSkipsWhatTheJudgeRejectsAndTheRoot"
   role: BINDING_ROLE_TESTS
@@ -693,8 +693,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-reclaim-drop-lenient"
-  content_hash: "741baef9910b3076240098d12c82c247ce4e582c2b72a24b359d306f3c4ccda6"
-  source_hash: "c602e5d323e5c44858c373f904feeb8e07f58340de0d6a29bc255edd0419430a"
+  content_hash: "dbd6b6e0cade27964649c61d4418b0253908c426083efc84aba0490b27bce67b"
+  source_hash: "ab482cc40ba75459b90d59bfd32b7fbe733ce7d02b945fe2e11b109da2edab41"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/tree.TestDropLenientRetiresEachFrameOnceUnderACycle"
   role: BINDING_ROLE_TESTS
@@ -703,8 +703,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-reclaim-drop-lenient"
-  content_hash: "741baef9910b3076240098d12c82c247ce4e582c2b72a24b359d306f3c4ccda6"
-  source_hash: "c602e5d323e5c44858c373f904feeb8e07f58340de0d6a29bc255edd0419430a"
+  content_hash: "dbd6b6e0cade27964649c61d4418b0253908c426083efc84aba0490b27bce67b"
+  source_hash: "ab482cc40ba75459b90d59bfd32b7fbe733ce7d02b945fe2e11b109da2edab41"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/tree.TestDropLenientNeverRetiresARejectedSidecar"
   role: BINDING_ROLE_TESTS
@@ -713,8 +713,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-reclaim-drop-lenient"
-  content_hash: "741baef9910b3076240098d12c82c247ce4e582c2b72a24b359d306f3c4ccda6"
-  source_hash: "c602e5d323e5c44858c373f904feeb8e07f58340de0d6a29bc255edd0419430a"
+  content_hash: "dbd6b6e0cade27964649c61d4418b0253908c426083efc84aba0490b27bce67b"
+  source_hash: "ab482cc40ba75459b90d59bfd32b7fbe733ce7d02b945fe2e11b109da2edab41"
   backend: "go"
   symbol: "github.com/greatliontech/pando.TestLenientDropSignalStandsUntilNoOlderStateIsMarked"
   role: BINDING_ROLE_TESTS
@@ -723,8 +723,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-reclaim-drop-lenient"
-  content_hash: "741baef9910b3076240098d12c82c247ce4e582c2b72a24b359d306f3c4ccda6"
-  source_hash: "c602e5d323e5c44858c373f904feeb8e07f58340de0d6a29bc255edd0419430a"
+  content_hash: "dbd6b6e0cade27964649c61d4418b0253908c426083efc84aba0490b27bce67b"
+  source_hash: "ab482cc40ba75459b90d59bfd32b7fbe733ce7d02b945fe2e11b109da2edab41"
   backend: "go"
   symbol: "github.com/greatliontech/pando.TestLenientDropOfAFailedClosureArmsNothingInItsBatch"
   role: BINDING_ROLE_TESTS
@@ -733,8 +733,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-reclaim-drop-lenient"
-  content_hash: "741baef9910b3076240098d12c82c247ce4e582c2b72a24b359d306f3c4ccda6"
-  source_hash: "c602e5d323e5c44858c373f904feeb8e07f58340de0d6a29bc255edd0419430a"
+  content_hash: "dbd6b6e0cade27964649c61d4418b0253908c426083efc84aba0490b27bce67b"
+  source_hash: "ab482cc40ba75459b90d59bfd32b7fbe733ce7d02b945fe2e11b109da2edab41"
   backend: "go"
   symbol: "github.com/greatliontech/pando.TestLenientDropArmsTheSweepOnAZeroUnitFault"
   role: BINDING_ROLE_TESTS
@@ -743,8 +743,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-reclaim-drop-lenient"
-  content_hash: "741baef9910b3076240098d12c82c247ce4e582c2b72a24b359d306f3c4ccda6"
-  source_hash: "c602e5d323e5c44858c373f904feeb8e07f58340de0d6a29bc255edd0419430a"
+  content_hash: "dbd6b6e0cade27964649c61d4418b0253908c426083efc84aba0490b27bce67b"
+  source_hash: "ab482cc40ba75459b90d59bfd32b7fbe733ce7d02b945fe2e11b109da2edab41"
   backend: "go"
   symbol: "github.com/greatliontech/pando.TestLenientDropSignalOutlivesTheOpen"
   role: BINDING_ROLE_TESTS
@@ -753,8 +753,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-reclaim-drop-lenient"
-  content_hash: "741baef9910b3076240098d12c82c247ce4e582c2b72a24b359d306f3c4ccda6"
-  source_hash: "c602e5d323e5c44858c373f904feeb8e07f58340de0d6a29bc255edd0419430a"
+  content_hash: "dbd6b6e0cade27964649c61d4418b0253908c426083efc84aba0490b27bce67b"
+  source_hash: "ab482cc40ba75459b90d59bfd32b7fbe733ce7d02b945fe2e11b109da2edab41"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/tree.TestDropLenientReportsARejectedFrameOnce"
   role: BINDING_ROLE_TESTS
@@ -763,8 +763,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-reclaim-drop-lenient"
-  content_hash: "741baef9910b3076240098d12c82c247ce4e582c2b72a24b359d306f3c4ccda6"
-  source_hash: "c602e5d323e5c44858c373f904feeb8e07f58340de0d6a29bc255edd0419430a"
+  content_hash: "dbd6b6e0cade27964649c61d4418b0253908c426083efc84aba0490b27bce67b"
+  source_hash: "ab482cc40ba75459b90d59bfd32b7fbe733ce7d02b945fe2e11b109da2edab41"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/tree.TestDropRefusesAUnitNamedTwice"
   role: BINDING_ROLE_TESTS
@@ -783,8 +783,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-reclaim-drop-lenient"
-  content_hash: "741baef9910b3076240098d12c82c247ce4e582c2b72a24b359d306f3c4ccda6"
-  source_hash: "c602e5d323e5c44858c373f904feeb8e07f58340de0d6a29bc255edd0419430a"
+  content_hash: "dbd6b6e0cade27964649c61d4418b0253908c426083efc84aba0490b27bce67b"
+  source_hash: "ab482cc40ba75459b90d59bfd32b7fbe733ce7d02b945fe2e11b109da2edab41"
   backend: "go"
   symbol: "github.com/greatliontech/pando.TestLenientDropSettleCommitsWhenNothingLeaked"
   role: BINDING_ROLE_TESTS
@@ -793,8 +793,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-reclaim-drop-lenient"
-  content_hash: "741baef9910b3076240098d12c82c247ce4e582c2b72a24b359d306f3c4ccda6"
-  source_hash: "c602e5d323e5c44858c373f904feeb8e07f58340de0d6a29bc255edd0419430a"
+  content_hash: "dbd6b6e0cade27964649c61d4418b0253908c426083efc84aba0490b27bce67b"
+  source_hash: "ab482cc40ba75459b90d59bfd32b7fbe733ce7d02b945fe2e11b109da2edab41"
   backend: "go"
   symbol: "github.com/greatliontech/pando.TestSweepWithNoMarkPublishesNothing"
   role: BINDING_ROLE_TESTS

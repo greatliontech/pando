@@ -463,7 +463,9 @@ retiring — whatever it cannot: a node or sidecar frame the judge
 rejects or the walk cannot read, with everything beneath it; an
 extent run a retirement refuses; a frame reached twice through a
 rotted pointer, neither retired again nor descended; the whole tree,
-when its root is refused; a page the walk accepted but could not
+when its root is refused; the walk's remainder, when the depth bound
+ends it, what it retired before the bound staying retired; a page
+the walk accepted but could not
 parse is retired itself, what the failed parse named left unreached;
 where every skipped page or run is reported with its verdict and the
 units it names that went unretired (a signal, not a measure: the

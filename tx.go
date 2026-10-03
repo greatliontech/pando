@@ -683,7 +683,11 @@ func (tx *Tx) CreateTree(name string, cfg TreeConfig) (*Tree, error) {
 // DropTree removes the named tree in this transaction: its registry
 // entry is deleted and every unit it reaches — interior, leaves, key
 // and value extents — is retired in the same commit, by structural
-// walk rather than per-key deletion. Open handles on the tree become
+// walk rather than per-key deletion. The walk re-verifies every
+// frame it reads page names from: a frame rotted after its
+// verification, a run a retirement cannot vouch for, or a run named
+// twice refuses the drop with ErrCorrupt and retires nothing —
+// DropTreeLenient drops such a tree. Open handles on the tree become
 // invalid; the drop commits with the batch or rolls back with the
 // closure.
 func (tx *Tx) DropTree(name string) error {
@@ -735,7 +739,9 @@ type DropReport struct {
 // — a frame the judge rejects or the walk cannot read, with
 // everything beneath it; an extent run a retirement refuses; a frame
 // reached twice through a rotted pointer; the whole tree, when its
-// root is refused — is skipped and reported, never retired (a page
+// root is refused; the walk's remainder, when the depth bound ends
+// it, what it retired before the bound staying retired — is skipped
+// and reported, never retired (a page
 // the walk accepted but could not parse is retired itself, what the
 // failed parse named reported). The skipped units are left to the
 // leak-reclaim sweep, which reclaims them by complement once no
