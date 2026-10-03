@@ -413,8 +413,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-reclaim-backlog"
-  content_hash: "d8bddf3de18805a8d7f5afd1a6ff888a1ae9fafd981df69823eb31891724c0b8"
-  source_hash: "526954e3efa3396f10abe8220e467ae64b6e9040b4ef8880f6fa72e7306bdb3b"
+  content_hash: "0dcc07bd3fcdb1f905f3fe6d0529b3ae0dcec3c7eff6fbaeffcd03d7feefd352"
+  source_hash: "34a1c73cb948d4fc2e251e2ce92dc6809290f56a0dd6fb52a81fa07463d4f77b"
   backend: "go"
   symbol: "github.com/greatliontech/pando.TestReclaimBacklogUnitsAreTheLogsListedUnits"
   role: BINDING_ROLE_TESTS
@@ -823,8 +823,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-reclaim-backlog"
-  content_hash: "d8bddf3de18805a8d7f5afd1a6ff888a1ae9fafd981df69823eb31891724c0b8"
-  source_hash: "526954e3efa3396f10abe8220e467ae64b6e9040b4ef8880f6fa72e7306bdb3b"
+  content_hash: "0dcc07bd3fcdb1f905f3fe6d0529b3ae0dcec3c7eff6fbaeffcd03d7feefd352"
+  source_hash: "34a1c73cb948d4fc2e251e2ce92dc6809290f56a0dd6fb52a81fa07463d4f77b"
   backend: "go"
   symbol: "github.com/greatliontech/pando.TestFrontierAndBoundUnits"
   role: BINDING_ROLE_TESTS
@@ -833,8 +833,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-reclaim-backlog"
-  content_hash: "d8bddf3de18805a8d7f5afd1a6ff888a1ae9fafd981df69823eb31891724c0b8"
-  source_hash: "526954e3efa3396f10abe8220e467ae64b6e9040b4ef8880f6fa72e7306bdb3b"
+  content_hash: "0dcc07bd3fcdb1f905f3fe6d0529b3ae0dcec3c7eff6fbaeffcd03d7feefd352"
+  source_hash: "34a1c73cb948d4fc2e251e2ce92dc6809290f56a0dd6fb52a81fa07463d4f77b"
   backend: "go"
   symbol: "github.com/greatliontech/pando.TestFrontierIsThePublishedState"
   role: BINDING_ROLE_TESTS
@@ -843,8 +843,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-reclaim-backlog"
-  content_hash: "d8bddf3de18805a8d7f5afd1a6ff888a1ae9fafd981df69823eb31891724c0b8"
-  source_hash: "526954e3efa3396f10abe8220e467ae64b6e9040b4ef8880f6fa72e7306bdb3b"
+  content_hash: "0dcc07bd3fcdb1f905f3fe6d0529b3ae0dcec3c7eff6fbaeffcd03d7feefd352"
+  source_hash: "34a1c73cb948d4fc2e251e2ce92dc6809290f56a0dd6fb52a81fa07463d4f77b"
   backend: "go"
   symbol: "github.com/greatliontech/pando.TestStatsRacesAPublishingCommit"
   role: BINDING_ROLE_TESTS

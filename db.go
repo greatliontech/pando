@@ -283,7 +283,7 @@ type Stats struct {
 	WriteWaiters        uint64 // callers blocked at admission: the saturation edge
 	WriteSlots          uint64 // the write queue's slots: the bound each half of WriteBacklog obeys — queued at most the slots, the applying batch at most the slots — so a level is backlog over slots
 	ReclaimBacklogUnits uint64 // log-listed units awaiting reuse or release
-	FrontierUnits       uint64 // the allocation frontier in units at the last published state: the units below it, the meta region, the free pool and the log's listed units included
+	FrontierUnits       uint64 // the allocation frontier in units at the last published state: the units below it, the meta region, the free pool and the log's listed units included — not the file's size, which lags a release and holds unpublished grows
 	MaxSizeUnits        uint64 // the mapping bound in units (MaxSize over the unit size, rounded down): the frontier's ceiling, ErrMaxSize past it — so a level is frontier over bound
 	WrittenBytes        uint64 // physical bytes written this open (composed blocks + meta slots)
 

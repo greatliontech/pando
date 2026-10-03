@@ -228,8 +228,8 @@ protodb's hard blocks are 8 and 9; 11 shapes a protodb decision.
       arming; pinned over the real pager on a store with and without
       checksums, the leak reclaimed by the loop. New public surface,
       flagged for audit.
-- [ ] 13. Admission-level denominators
-      (docs/issues/consumer-admission-level-signals.md): Stats gains
+- [x] 13. Admission-level denominators
+      (the closed consumer-admission-level-signals entry): Stats gains
       the write queue's slots beside WriteBacklog — stating the bound
       WriteBacklog obeys, queued plus the applying batch, each at
       most the slots, so a level is a quotient of engine-served

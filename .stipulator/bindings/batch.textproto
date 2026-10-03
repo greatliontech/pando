@@ -253,8 +253,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-batch-write-pressure"
-  content_hash: "8e922fb1aeea370a66b71b582777494bc4e1dbd6220c4ae7bb59e5a831fecc4e"
-  source_hash: "b66cf2402589838f17aab139ac6cb42ebef3ad6eda747f9e4070abdca89bebaa"
+  content_hash: "3ae7900b7a1b0aa91fd950ccfb21b14f8d26bb9082ea2bcfbf3014fc6ac1ecb8"
+  source_hash: "52d11a11c2cec40a3be7d7c3c6f99bc02f4cf1e5475cefd7e50c640068c2bb39"
   backend: "go"
   symbol: "github.com/greatliontech/pando.TestWriteWaitersCountBlockedCallers"
   role: BINDING_ROLE_TESTS
@@ -263,8 +263,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-batch-write-pressure"
-  content_hash: "8e922fb1aeea370a66b71b582777494bc4e1dbd6220c4ae7bb59e5a831fecc4e"
-  source_hash: "b66cf2402589838f17aab139ac6cb42ebef3ad6eda747f9e4070abdca89bebaa"
+  content_hash: "3ae7900b7a1b0aa91fd950ccfb21b14f8d26bb9082ea2bcfbf3014fc6ac1ecb8"
+  source_hash: "52d11a11c2cec40a3be7d7c3c6f99bc02f4cf1e5475cefd7e50c640068c2bb39"
   backend: "go"
   symbol: "github.com/greatliontech/pando.TestWriteBacklogCountsApplying"
   role: BINDING_ROLE_TESTS
@@ -273,8 +273,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-batch-write-pressure"
-  content_hash: "8e922fb1aeea370a66b71b582777494bc4e1dbd6220c4ae7bb59e5a831fecc4e"
-  source_hash: "b66cf2402589838f17aab139ac6cb42ebef3ad6eda747f9e4070abdca89bebaa"
+  content_hash: "3ae7900b7a1b0aa91fd950ccfb21b14f8d26bb9082ea2bcfbf3014fc6ac1ecb8"
+  source_hash: "52d11a11c2cec40a3be7d7c3c6f99bc02f4cf1e5475cefd7e50c640068c2bb39"
   backend: "go"
   symbol: "github.com/greatliontech/pando.TestWriteBacklogCountsCollectedBatch"
   role: BINDING_ROLE_TESTS
@@ -313,8 +313,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-batch-stats-after-close"
-  content_hash: "22d2520a39b7a063cb56367e208d3314aeefecc46a188ba064883f19606286b9"
-  source_hash: "cd279b2714a41d7789f0e469e21cfc1c9cdacbdcd7d07f8600383d7496f28f95"
+  content_hash: "1078263ca803a13a9b3b2f9c677b14547f38ec5a663c7f30c282b83c5289377c"
+  source_hash: "1096facdc9cf74bcf6ac05803b851f605f87bc45919806aa610ba08fca9a8909"
   backend: "go"
   symbol: "github.com/greatliontech/pando.TestStatsAfterCloseReturnsTheFinalSnapshot"
   role: BINDING_ROLE_TESTS
@@ -323,8 +323,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-batch-write-pressure"
-  content_hash: "8e922fb1aeea370a66b71b582777494bc4e1dbd6220c4ae7bb59e5a831fecc4e"
-  source_hash: "b66cf2402589838f17aab139ac6cb42ebef3ad6eda747f9e4070abdca89bebaa"
+  content_hash: "3ae7900b7a1b0aa91fd950ccfb21b14f8d26bb9082ea2bcfbf3014fc6ac1ecb8"
+  source_hash: "52d11a11c2cec40a3be7d7c3c6f99bc02f4cf1e5475cefd7e50c640068c2bb39"
   backend: "go"
   symbol: "github.com/greatliontech/pando.TestWriteSlotsBoundTheBacklog"
   role: BINDING_ROLE_TESTS
@@ -333,8 +333,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-batch-write-pressure"
-  content_hash: "8e922fb1aeea370a66b71b582777494bc4e1dbd6220c4ae7bb59e5a831fecc4e"
-  source_hash: "b66cf2402589838f17aab139ac6cb42ebef3ad6eda747f9e4070abdca89bebaa"
+  content_hash: "3ae7900b7a1b0aa91fd950ccfb21b14f8d26bb9082ea2bcfbf3014fc6ac1ecb8"
+  source_hash: "52d11a11c2cec40a3be7d7c3c6f99bc02f4cf1e5475cefd7e50c640068c2bb39"
   backend: "go"
   symbol: "github.com/greatliontech/pando.TestWritePressureIsStatsWithoutTheMaps"
   role: BINDING_ROLE_TESTS
@@ -343,8 +343,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-batch-write-pressure"
-  content_hash: "8e922fb1aeea370a66b71b582777494bc4e1dbd6220c4ae7bb59e5a831fecc4e"
-  source_hash: "b66cf2402589838f17aab139ac6cb42ebef3ad6eda747f9e4070abdca89bebaa"
+  content_hash: "3ae7900b7a1b0aa91fd950ccfb21b14f8d26bb9082ea2bcfbf3014fc6ac1ecb8"
+  source_hash: "52d11a11c2cec40a3be7d7c3c6f99bc02f4cf1e5475cefd7e50c640068c2bb39"
   backend: "go"
   symbol: "github.com/greatliontech/pando.TestApplyingBatchIsAtMostTheSlots"
   role: BINDING_ROLE_TESTS
@@ -353,8 +353,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-batch-stats-after-close"
-  content_hash: "22d2520a39b7a063cb56367e208d3314aeefecc46a188ba064883f19606286b9"
-  source_hash: "cd279b2714a41d7789f0e469e21cfc1c9cdacbdcd7d07f8600383d7496f28f95"
+  content_hash: "1078263ca803a13a9b3b2f9c677b14547f38ec5a663c7f30c282b83c5289377c"
+  source_hash: "1096facdc9cf74bcf6ac05803b851f605f87bc45919806aa610ba08fca9a8909"
   backend: "go"
   symbol: "github.com/greatliontech/pando.TestWritePressureIsStatsWithoutTheMaps"
   role: BINDING_ROLE_TESTS

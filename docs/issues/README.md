@@ -8,11 +8,6 @@ of its chunks; the active plan is docs/plans/consumer-asks.md.)
 - **protodb consumption asks** (the engine-side work-queue entries
   protodb's consumption contract filed, each re-derived from the
   layering axiom before slotting; docs/plans/consumer-asks.md):
-  - **[consumer-admission-level-signals](consumer-admission-level-signals.md)**
-    — capacity denominators beside WriteBacklog and MaxSize, and a
-    lock-free write-pressure read, so a consumer can derive a
-    pre-saturation level; derived: engine-served denominators and a
-    lock-free read, new surface flagged for audit. *Lands: 13.*
   - **[witness-pass](witness-pass.md)** — 61 gapped requirements,
     45 with a placeholder reason, unbound or example-grade: bind the
     built suite, settle property-versus-example per requirement,

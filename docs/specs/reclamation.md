@@ -352,6 +352,12 @@ engine's response to a growing backlog is the maintenance loop's
 objectives, and the consumer's levers are its pin cadence, its churn
 pacing and the loop's sizing.
 
+> The engine owns the truth of its frontier. The file's size is not
+> the frontier — it lags a release and holds a grow no state has
+> published — and a consumer deriving a level from it couples the
+> level to an engine internal that drifts, so a space level is a
+> quotient of the served numbers alone.
+
 **REQ-reclaim-space-edges** (behavior): The backlog's hard edges —
 the allocation frontier's growth refused by the disk or by the
 mapping bound (MaxSize) — MUST each be refused as that edge's own

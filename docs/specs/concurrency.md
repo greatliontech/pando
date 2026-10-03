@@ -158,7 +158,11 @@ instant.
 
 > Polling is the consumer's admission shape; the two counts are
 > what it keys on and the engine's response is what it may rely on.
-> Neither count is a rate: a consumer wanting one samples.
+> Neither count is a rate: a consumer wanting one samples. The
+> engine owns the truth of its queue's capacity: a held constant is
+> not the slots, and a consumer deriving a level from one couples
+> the level to an engine internal that drifts, so a pre-saturation
+> level is a quotient of the served numbers alone.
 
 **REQ-batch-stats-after-close** (behavior): `Stats` on a closed
 engine MUST return the counters as Close left them, its own
@@ -170,10 +174,10 @@ and waiters likewise; the levels — `ReclaimBacklogUnits`,
 `SkippedUnits`, the unit maps — as at the last published state (an
 anchored Close's checkpoint publishes no state: it writes the slot
 and applies an owed shrink, which moves `ReleasedUnits` alone); the
-constants — `WriteSlots`, `MaxSizeUnits` — as configured. It never
-faults and never returns ErrClosed, and a call
-racing Close observes each count whole, from before or after Close's
-own work; the counts together are not one atomic cut.
+constants — `WriteSlots`, `MaxSizeUnits` — as the open set them. It
+never faults and never returns ErrClosed, and a call racing Close
+observes each count whole, from before or after Close's own work; the
+counts together are not one atomic cut.
 
 > A consumer's metric collector unregisters before the store closes,
 > but a collect in flight can still reach a closed handle: the
