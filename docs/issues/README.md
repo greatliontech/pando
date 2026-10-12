@@ -85,5 +85,8 @@ of its chunks; the active plan is docs/plans/consumer-asks.md.)
 - **[deferred-close-out-campaigns](deferred-close-out-campaigns.md)**
   — the full-tree campaign over the pager and root packages, run in
   two triaged increments, the remaining targets measured after the
-  plan's last test lands (with the xxh3 vouch). *Lands: 15 (the plan
-  close-out's campaign).*
+  plan's last test lands (with the xxh3 vouch); the 345 committed
+  records read historical under the installed gomutant's
+  oracle-execution-policy judgment (fleet sweep 2026-10-12) and
+  re-measure under the complete oracle in that run. *Lands: 15 (the
+  plan close-out's campaign).*
