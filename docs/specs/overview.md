@@ -1,406 +1,107 @@
 # pando overview
 
-pando is a single-process, embedded, ordered key-value storage engine for
-Go: copy-on-write B+trees — with buffered, B-epsilon-style interior nodes
-as a per-tree option — over a memory-mapped file allocated in fixed
-units with per-tree node sizes,
-prefix-compressed leaves with restart groups, snapshot reads that borrow
-directly from the map, and shadow-paging durability with no log.
+`pando` is a single-process, embedded, ordered key-value storage engine for Go: copy-on-write B+trees — with optional B-epsilon buffered interior nodes per tree — over a memory-mapped file allocated in fixed 4 KiB units with per-tree node sizes (`4..64 KiB`), prefix-compressed restart-group leaves, zero-copy snapshot reads borrowed directly from the map, and shadow-paging durability with no write-ahead log.
 
-pando targets two concrete consumers. mindns, an authoritative DNS server:
-read-dominated, values stored in DNS wire format and served without
-copying, batchy zone updates, one short read view per query. protodb, a
-protobuf database: layered multi-version concurrency control with
-hybrid-logical-clock version suffixes, atomic multi-tree commits, ranged
-tombstones, and background garbage collection, all built above the engine.
-Two prior engines inform the design: grove, the single-process proof of
-concept this engine replaces, and gmdb, the multi-process sibling whose
-mechanisms carry over wherever they are not entangled with cross-process
-coordination.
+`pando` serves two concrete workload families without mutual tax:
+- **Authoritative DNS (`mindns`):** read-dominated zero-suffix (`SuffixWidth: 0`) trees storing wire-format values served at zero allocations per read view, every-commit durability, strict-predecessor seeks (`SeekLT`) for DNSSEC NSEC/NSEC3 proving, sorted bulk `Load` for zone transfers (AXFR), structural `DeleteRange` for incremental pruning (IXFR), and `DropTree` for zone removal.
+- **Versioned database storage (`protodb`):** multi-version concurrency control over fixed-width trailing version suffixes (`SuffixWidth: 13`), anchored sync durability paired with an external WAL, parallel disjoint-scope batch commits (`UpdateScoped`), fast interior-fanout range cardinality estimation (`EstimateSpan`), per-page suffix-bound subtree skipping (`SetSuffixBounds`), and B-epsilon buffered secondary index trees.
 
 ## How to read these specs
 
-The settled design is split across `docs/specs/*.md`, compiled and
-verified with stipulator. Each spec opens with a scope statement, declares
-its load-bearing requirements explicitly, and is self-contained for a
-reader scoped to that file. Coverage deferrals are stipulator gap records;
-tracked work that is not requirement-shaped lives under `docs/issues/`.
+The settled contract is split across `docs/specs/*.md`, compiled and verified with `stipulator`. Each spec states its scope, defines its terminology, and declares falsifiable `REQ-*` clauses.
 
 ## Terminology
 
-**unit** (term): the fixed-size quantum of storage, allocation, and
-reclamation accounting; every durable byte of a database belongs to
-exactly one unit, and every durable reference is a unit id.
+**unit** (term): the fixed `4096`-byte (`4 KiB`) quantum of storage, allocation, addressing, and reclamation accounting; every durable byte belongs to one unit, and every durable page reference is a unit ID.
 
-**page** (term): a contiguous run of units written and retired as
-one thing — the grain of structure and copy-on-write. A tree's node
-pages are node-size runs (a per-tree declaration over the unit);
-the engine's own structures declare their runs where they are
-specced — meta slots in a fixed head region, retired-log segments
-at a fixed size, overflow runs unit-granular — so every "page" in
-these specs reads as the run its owning contract sizes.
+**page** (term): a contiguous run of units written and retired as a single copy-on-write object — a tree node run sized by its tree's `NodeSizeExp` (`1..16` units), a single-unit retired-page-log segment, a unit-granular overflow extent run, or a single-unit meta slot in the file head.
 
-**tree** (term): one named, ordered keyspace within a database — a B+tree
-of pages hanging from a per-tree root, published and versioned as part of
-the database's single root swap.
+**tree** (term): one named, ordered keyspace within a database — a B+tree of pages rooted in its registry record and published atomically through the database's single root swap.
 
-**commit** (term): the act that makes a write transaction's changes
-visible: flushing its freshly written pages and performing one root swap.
+**commit** (term): the act of publishing a write batch's changes by writing its freshly allocated pages and advancing the committed root in one root swap.
 
-**root swap** (term): the atomic publication step of a commit — installing
-a new meta root that references the new per-tree roots of every tree the
-commit touched.
+**root swap** (term): the atomic publication step of a commit — installing a new meta state whose registry root references the updated roots of every tree touched by the batch.
 
-**snapshot** (term): a read view pinned to one committed root; the unit of
-read isolation and of page-reclamation accounting.
+**snapshot** (term): a read view pinned to one committed state; the unit of read isolation and reclamation retention.
 
-**version suffix** (term): a per-tree, fixed-width trailing region of the
-key that orders the versions of one logical key; byte order over the whole
-key is version order, and the engine sees the suffix as structure, never
-as semantics. Two keys hold versions of one logical key exactly when
-their lengths are equal and their bytes before the suffix agree; a key
-shorter than the width carries no suffix and is its own logical key.
+**version suffix** (term): a per-tree, fixed-width trailing key region (`SuffixWidth` bytes; `0` when disabled) ordering versions of one logical key. Two keys belong to the same logical key iff their lengths are equal, `len >= SuffixWidth`, and their leading `len - SuffixWidth` bytes are equal; when `SuffixWidth == 0`, or when a key is shorter than `SuffixWidth`, the key carries no suffix and is its own logical key.
 
-**consumer** (term): a system embedding pando and owning every semantic
-above ordered bytes — key encodings, version meaning, retention, and
-indexing.
+**consumer** (term): an application embedding `pando` and owning all higher-level semantics — key encodings, clocks, version retention, and secondary index maintenance.
 
 ## Root requirements
 
-**REQ-core-cow** (invariant): A page reachable from any committed meta
-— through its root or any other pointer-reachable durable structure the
-meta names — MUST NOT be modified in place; a mutation writes its result into freshly
-allocated pages, so every committed state remains intact until
-reclaimed.
+**REQ-core-cow** (invariant): A page reachable from any committed meta — through the registry root, tree `page linkage` (`file-format.md`), or the retired-page log — MUST NOT be modified in place; mutations write into freshly allocated units so committed states remain intact until reclaimed.
 
-**REQ-core-commit-atomic** (invariant): A commit MUST publish all of its
-changes, across every tree it touched, through exactly one root swap — an
-observer sees the whole commit or none of it.
+**REQ-core-commit-atomic** (invariant): A commit MUST publish all changes across every tree it touched through a single root swap; observers see the entire commit or none of it.
 
-**REQ-core-commit-order** (invariant): Commits MUST be totally ordered,
-each producing the sole successor of the previous committed state;
-concurrent write activity inside the engine never relaxes this order.
+**REQ-core-commit-order** (invariant): Commits MUST form a single strict total order in which each commit produces the sole successor of the preceding committed state, regardless of internal apply concurrency.
 
-**REQ-core-snapshot-isolation** (invariant): A snapshot MUST observe
-exactly the committed state it pinned, for its whole lifetime, regardless
-of later commits.
+**REQ-core-snapshot-isolation** (invariant): A snapshot MUST observe the exact committed state it pinned for its entire lifetime, unaffected by concurrent or subsequent commits, maintenance steps, or checkpoints.
 
-**REQ-core-zero-copy** (behavior): Values returned by reads MUST be
-borrowed slices referencing the memory-mapped file, valid until the owning
-snapshot is released, for every tree declaring no stored-byte transform in
-its storage strategy.
+**REQ-core-zero-copy** (behavior): Values returned by `Get` and `Cursor.Value` MUST be borrowed slices backed directly by the memory-mapped store file, remaining valid until the owning read closure or snapshot closes (or, within a write transaction, until that tree is next mutated).
 
-> Keys reconstructed from prefix-compressed pages may be served from a
-> per-cursor buffer; the borrowed-reference contract covers values. The
-> borrow contract is the per-tree default, never silently forfeited: a
-> transform-bearing strategy declares owned-byte returns for its tree,
-> priced at adoption (docs/specs/storage-strategies.md,
-> REQ-strat-read-return).
+> Reconstructed prefix-compressed keys are served from a cursor-owned buffer valid until the next cursor movement or closure exit; the zero-copy mmap borrow guarantee applies unconditionally to values.
 
-**REQ-core-single-open** (behavior): Opening a store file MUST refuse,
-with a typed error and before reading or writing it, while another open
-of the same file is live in any process — the exclusion an exclusive
-advisory lock of the flock kind on the store file itself, held for the
-open's lifetime and released by close and by the holding process's
-death — and an open that cannot take that lock for any reason refuses.
+**REQ-core-single-open** (behavior): Opening or creating a store file MUST acquire an exclusive advisory `flock` lock on the store file itself before reading or writing any byte, hold that lock until `Close` completes or the holding process dies, and refuse with a typed error whenever another open holds the lock or the lock cannot be acquired.
 
-> Two live engines over one shadow-paged file interleave root swaps
-> and recovery write-backs: corruption no consumer can see coming. The
-> engine owns its structure, so the refusal is the engine's, at open,
-> where it protects every consumer rather than only those that
-> remember to wrap. The lock kind is contract because other tools
-> observe it.
+**REQ-core-create** (behavior): `Create` MUST build a new store at a non-existent target path and never overwrite an existing file:
+1. Refuse with a typed error before writing anything if the target path already exists, or if the filesystem does not support non-replacing exclusive rename.
+2. Create a temporary sibling file (`<dir>/.<name[:min(len,200)]>.create-<random>`), acquire the exclusive store lock (`REQ-core-single-open`) before writing any byte, run the caller's optional initializer as commit `1`, and make commit `1` durable (data barrier, slot A write, slot barrier) regardless of configured sync mode.
+3. Install the store at the target path via non-replacing exclusive rename (`EEXIST` if a concurrent creator won) followed by a parent-directory sync barrier; on any initializer, I/O, or rename failure, unlink the temporary file and return the error.
+4. Ensure `Open` never creates a file — refusing a missing path with an absent-file error so an `Open` racing `Create` before install observes absence rather than corruption.
 
-**REQ-core-create** (behavior): Creating a store MUST make a fresh
-store at a path that does not exist — the file created exclusively
-under a temporary name beside the path, the store lock taken before
-any byte is written — run the caller's initializer as the store's
-first committed update, make that commit durable in either sync
-mode, no commit preceding it, and only then install the file at the
-path by an exclusive rename and make the name durable by a directory
-barrier, returning the open handle; where the path names nothing
-before the install — an open racing the creation finds it absent,
-never a file that is not yet a store — so a crash before the install
-leaves nothing at the path, at most the temporary beside it, which
-no open or creation is refused by; an initializer that fails, or a
-creation refused at any step, removes the temporary and returns the
-failure; a path that exists, whatever it holds, is refused with a
-typed error before anything is written, and of concurrent creations
-of one path exactly one installs, the others refused with that
-error; and opening a store never creates one — a missing path is
-refused with a typed error.
+**REQ-core-recovery** (behavior): Opening an existing store after a crash MUST yield the state of the newest durable commit with no log replay, or fail cleanly without partial open when the open configuration cannot serve the recovered file (such as `MaxSize` below the recovered allocation frontier).
 
-> The exclusivity of the path, the install as one rename made
-> durable, and the first commit under the commit protocol before
-> anything is installed are what only the engine can do soundly; a
-> consumer building a store at a temporary name and installing it by
-> an exclusive link re-derives them with a second link aliasing the
-> live store until unlinked and a hard-link requirement on the
-> directory. The
-> creation writes no slot of its own because the first commit's slot
-> is the one fact that makes the file a store, and the path names
-> the file only once that slot is durable: a consumer that stamps its
-> identity in the initializer never meets a store at its path it did
-> not make, and an opener never judges a creation in flight. The
-> install is a rename with no replacement (EEXIST when the path
-> exists), never a replacing rename — which would lose an earlier
-> installer's valid store — and never a second link, so no residue
-> ever aliases the live store; a filesystem without the exclusive
-> form refuses the creation, typed as unsupported and before the
-> initializer runs (the install's rename is probed at the creation).
-> The temporary is named `.<name>.create-<random>` beside the path —
-> the name's first 200 bytes, so a store name up to the filesystem's
-> limit still creates: a crash can leave one, as space, and its
-> removal is an operator's — the engine cannot tell a leftover from
-> a creation in flight. An open that created would turn a missing or
-> mistaken path into an empty store that reads as success.
+**REQ-core-simulation-seam** (behavior): A deterministic simulation MUST be able to test `pando` unmodified through host-level primitives alone — filesystem crash/tear policies, disk/file I/O faults, space limits, process crash, and virtual time — with zero engine-specific fault or scheduling hooks, observing exact contract outcomes:
+1. After a host crash, reopen recovers every `Update` that returned `nil` in `every-commit` sync, and at least the newest `Checkpoint` or `Close` that returned `nil` in `anchored` sync (`REQ-core-recovery`, `REQ-format-crash-model`), advancing further only to complete prefix commits persisted by subset writeback.
+2. An `Update`, `Checkpoint`, or `Close` returning `ErrFaulted` is in doubt (either absent or durably adopted at next reopen per `REQ-format-adopted-meta`), whereas any other `Update` error publishes nothing of that closure (`REQ-batch-failure-isolation`, `REQ-batch-publication-failure`).
+3. Injected barrier, space, and bitrot faults surface as `ErrFaulted`, `ErrNoSpace` / `ErrMaxSize`, and `ErrCorrupt` respectively (`REQ-format-failed-barrier`, `REQ-reclaim-space-edges`, `REQ-core-corruption-verdict`), and simulated process death releases the advisory store lock (`REQ-core-single-open`).
 
-**REQ-core-recovery** (behavior): Opening a database after a crash MUST
-either yield the state of the most recent durable commit, with no log
-replay — the last durable meta root already denotes a complete,
-consistent state — or, when the configuration cannot serve that state
-(for instance, a mapping bound below the recovered allocation
-frontier), fail with an error: never open partially or fault later.
+**REQ-core-offline-copy** (behavior): A byte-for-byte copy of a store file taken after `Close` returned `nil` and before the next `Open` MUST open directly to the closed state with no sidecar files or lock residue; copying a store held open by a live engine is unsupported and requires `Snapshot.CloneTo`.
 
-**REQ-core-simulation-seam** (behavior): A consumer's deterministic
-simulation MUST be able to drive the engine, unmodified, through the
-host's machinery alone — a simulated filesystem's crash and fault
-axes, process death, the clock — the engine exposing no crashpoint,
-injection or scheduling surface of its own; what such a simulation
-may assume is this contract and nothing finer: after a host crash,
-the state REQ-core-recovery and REQ-format-crash-model name — in
-every-commit sync every Update that returned nil, in anchored sync
-at the least the state of the last Checkpoint or Close that returned
-nil, never an inconsistent state, and more only as subset
-persistence moves recovery forward; an Update, Checkpoint or Close
-that returned the fault latch's error is in doubt — absent, or
-adopted by the next reopen (REQ-format-adopted-meta), never past its
-own commit and the commits that returned before it — and any other
-Update that returned
-an error, its closure's own or the engine's refusal, published
-nothing of its closure (REQ-batch-failure-isolation,
-REQ-batch-publication-failure); under an injected fault, the answers
-REQ-format-failed-barrier, REQ-reclaim-space-edges,
-REQ-batch-publication-failure and REQ-core-corruption-verdict name —
-an Update refused whole, the store latched until reopened, an Open
-refused with the edge's error, every verdict of untrusted bytes as
-`ErrCorrupt`, never a partial publication; and across a process's
-death, the store lock's release (REQ-core-single-open).
+**REQ-core-clone** (behavior): `Snapshot.CloneTo(path)` MUST write a standalone sparse store file at a non-existent `path` holding the exact state pinned by the snapshot while concurrent writers, readers, and maintenance continue undisturbed:
+1. Copy every unit reachable from the pinned state's structural walk (registry, tree node frames, sidecar chains, and overflow runs) verbatim at its original unit ID, re-verifying every frame and run digest during the read and aborting with `ErrCorrupt` (leaving `path` absent) on any mismatch.
+2. Leave unreached units as sparse holes, write a single durable meta slot preserving the pinned `Seq`, `Root`, and `HighWater` with an empty retired-page log (`RPLHead = 0`, `RPLTail = 0`, `RPLHeadSkip = 0`) and the leak-sweep flag set (`REQ-reclaim-drop-lenient`), and install via `REQ-core-create`'s temporary-file, data-barrier, slot-barrier, exclusive-rename, and directory-barrier sequence.
+3. Succeed in either source sync mode without advancing or requiring the source's durable anchor, and open to identical trees, normalized `TreeConfig`s, keys, and values as the pinned snapshot.
 
-> The host-level simulation IS the seam: a crash the consumer
-> schedules between its closure's return and its Update's return
-> lands inside the commit's own I/O, which a simulated disk's
-> latency makes a positive span of virtual time wherever the commit
-> does disk I/O (every-commit sync's barriers, either mode's page
-> writes), deterministic per seed; every point a consumer's recovery
-> pin depends on reaching is a position in that span or a crash
-> between two Updates — a point inside the consumer's own code
-> before or after an Update is the consumer's to park at, and needs
-> nothing of the engine — so no hook the engine would have to keep.
-> The engine's own simulation tier runs this way (the `dst` build
-> tag under the godst toolchain; README: Simulating the engine), and
-> is the witness of what the clause states.
+**REQ-core-corruption-verdict** (behavior): Every untrusted-byte refusal across open, point/cursor reads, write-path shadow/retire/adopt re-verification, scrub, and sweep MUST wrap `ErrCorrupt` together with `ErrDigest` (a magic-bearing store with no digest-valid meta slot, or a page/extent digest mismatch) or `ErrStructure` (an empty or non-magic file, or malformed page/record invariants), obeying three rules:
+1. All page and record decoders bound reads strictly within the supplied frame and never panic or fault on arbitrary corrupted bytes.
+2. Writers and retiring/relocating walks re-verify every frame they shadow, retire, relocate, or adopt — bypassing per-version read caches — before any batch can commit.
+3. Configuration refusals (`MaxSize` below frontier, unsupported format `Version`) refuse the configuration without wrapping `ErrCorrupt`.
 
-**REQ-core-offline-copy** (behavior): A byte-for-byte copy of a store
-file taken while no engine holds it open — after a Close that
-returned nil, before its next Open — MUST open to the state its
-source was closed at: the file is the whole store, with no sidecar
-file and no lock residue the copy carries (the lock is advisory and
-released at close). A copy of a file an engine holds open is not a
-store the engine vouches for — copy-on-write reuse overwrites units
-in place while the meta slots advance — and a consistent copy of a
-live store is producible only by the engine, through its clone verb.
+**REQ-core-reclaim-safety** (invariant): A unit MUST NOT be overwritten or reallocated while reachable from any live snapshot's meta or from the most recent durable anchor meta.
 
-**REQ-core-clone** (behavior): A held snapshot MUST be able to
-produce, at a path that does not exist, a store file holding exactly
-the state it pins — the pinned meta as the image's one slot, with
-its seq, root, frontier and flags, and every unit the state reaches
-through the complete structural walk (the registry, every tree's
-node frames, sidecar chains and extent runs) byte-identical at the
-same unit id, each frame and run verified against its digest as it
-is read, so a rotten source refuses the clone as `ErrCorrupt` and
-leaves nothing at the path — written under the creation discipline
-(REQ-core-create: a temporary beside the path, the data barrier, the
-slot, the slot barrier, the exclusive install, the directory
-barrier), so the path names a complete store or nothing whatever
-interrupts the clone, a path that exists refused as the creation
-refuses it; where the source's writers, snapshots and maintenance
-continue throughout and the image never observes them, the pin
-holding every reached unit off reuse (REQ-reclaim-interval); the
-image's units the state does not reach are holes the clone leaves
-unwritten, its retired-page log empty and its leak mark set
-(REQ-reclaim-drop-lenient's signal), so the clone's cost is the
-reached units' and the image's first sweep returns every hole to its
-pool; any published state is cloneable in either sync mode — the
-image's durability is its own, independent of whether the source has
-anchored the state — and a clone neither advances nor requires the
-source's anchor; and opening the image yields a store whose
-registry, per-tree configuration and every tree's keys and values
-are those a reader of the snapshot observes.
+**REQ-core-tree-structure** (invariant): Every tree MUST be a single-rooted B+tree in which byte-lexicographic descent routes each leaf-resident key to a unique leaf, all leaves reside at uniform depth, branch separators strictly bound their child subtrees, and buffered messages reside only on ancestor branches along their target keys' descent paths.
 
-> The image is verbatim rather than compacted because every pointer
-> a page holds names a unit id: relocating units would rewrite every
-> frame and re-digest it, a second encoder of the whole format; the
-> holes cost no storage (the file is sparse) and the sweep already
-> owns their reclamation. The log is dropped rather than copied
-> because every unit it lists is unreachable from the pinned state,
-> exactly what the sweep re-enters, and a copied chain would carry
-> consumed-but-unused entries the source itself leaks until a sweep.
-> A filesystem copy of a live store can produce neither: reuse
-> rewrites units in place while the meta slots advance, so the copy
-> carries the live header over a mix of states. The clone is a
-> function of a pinned state — a verb of the snapshot, not of the
-> store — so it forecloses no pin that outlives the process: a
-> durable named state would clone through the same verb.
+**REQ-core-write-completeness** (invariant): Every key and value admitted by a tree's configuration MUST be insertable under any arrival order without page-split refusal: any overfull leaf's merged entry set divides into two valid leaves at a restart-group count within layout bounds.
 
-**REQ-core-corruption-verdict** (behavior): Every verdict that the
-store cannot be trusted — a read that trips a stored digest or a
-structural check, an open that refuses a rotten or malformed file,
-every fault a scrub reports, a sweep refused on a mismatch — MUST
-reach the consumer as one sentinel, `ErrCorrupt`, reachable through
-`errors.Is` at the public surface and carrying beneath it which of
-two kinds it is: `ErrDigest`, a stored digest did not match the
-bytes (the medium changed them), or `ErrStructure`, the bytes are
-not a well-formed page, record or file — the format violated, or an
-invariant the engine's own structure should have upheld failed —
-where a non-empty file in which no slot carries the store's magic
-is malformed, and one whose slots carry it — whatever their version
-bytes — but none verifies is the medium's (a store at its path always
-holds a durable verifying slot, its first commit before the install
-and then one slot per commit with the sibling untouched, and a crash
-tears only the slot being replaced, so none verifying means a durable
-slot was changed); a consumer's errors.Is reaches all three. An empty
-file is malformed like any file in which no slot carries the magic —
-never a store, nothing in it ever durable; a store being created is
-absent from its path until it is one (REQ-core-create); an absent path
-is refused as absent, never created.
-The verdict is the engine's only answer to bytes it cannot parse: no
-content of a page, record or file, however it rotted — before its
-verification or after it, under a reader, a writer or a walk — makes the
-engine fault its host or read outside the page it was given; a
-reader's checks bound every read to that page, and content that
-parses but is wrong is the once-per-version verification's accepted
-exposure, never a crash — for a reader. A write re-verifies every
-frame it shadows, at the copy, and every frame it reads a page name
-from and retires or adopts without shadowing it, at the read —
-caches notwithstanding, and before anything of the batch can
-commit — so no commit shadows, retires, relocates or adopts a page
-named by a frame rotted after its verification; a write's
-navigation reads stay the reader's exposure.
-A configuration the file cannot serve (a unit size other than the
-file's, a mapping bound below its frontier, a format version other
-than the engine's) is a refusal of the configuration, never a
-corruption verdict.
+**REQ-core-cursor-order** (behavior): `Tree.Cursor` MUST support exact bidirectional byte-lexicographic positioning and iteration (`First`, `Last`, `SeekGE`, strict-predecessor `SeekLT`, `Next`, `Prev`) and logical-key stepping (`NextLogical`, advancing past remaining versions of the current logical key under `SuffixWidth > 0` or one entry when `SuffixWidth == 0`), presenting the newest-wins merged view over interior message buffers and leaves.
 
-> A consumer decides between restoring a medium and reporting an
-> engine fault; opaque text decides nothing. The two kinds are what
-> the engine already knows at the point of refusal, so withholding
-> them would cost the consumer the decision for no saving.
+**REQ-core-bulk-load** (behavior): `Tree.Load` MUST atomically replace a tree's contents within the write transaction from a strictly ascending `(key, value)` stream — retiring any prior tree pages by structural walk (`REQ-reclaim-drop-tree`), building valid leaves and branches of the tree's declared layouts bottom-up, and failing with `ErrUnsorted` (marking the transaction abort-only) if any yielded key is not strictly greater than its predecessor.
 
-**REQ-core-reclaim-safety** (invariant): A page MUST NOT be reallocated
-while it is reachable from a live snapshot's meta or from the most
-recent durable meta — through the root or any other pointer-reachable
-durable structure the meta names.
+**REQ-core-estimate-span** (behavior): `Tree.EstimateSpan(lo, hi)` MUST return a fractional estimate in `[0, 1]` of the tree's keyspace covered by half-open `[lo, hi)` (`nil` `lo` unbounded below, `nil` `hi` unbounded above) from interior branch fanout divergence (and leaf restart-group position when both bounds fall in one leaf) without decoding leaf entries: returning `(0, nil)` on an empty tree or when `lo >= hi` (`hi != nil`), `(1, nil)` on `[nil, nil)` over a non-empty tree after verifying its root page, preserving monotonicity with respect to range inclusion on a fixed snapshot, and returning `ErrCorrupt` if any probed page fails verification.
 
-> Under a relaxed sync mode the durable root lags the newest committed
-> root; a crash recovers to that older state, so the pages it references
-> stay off-limits even when no live snapshot pins them.
+**REQ-core-suffix-scan** (behavior): `Cursor.SetSuffixBounds(min, max)` MUST restrict all cursor positioning and stepping (`First`, `Last`, `SeekGE`, `SeekLT`, `Next`, `Prev`, `NextLogical`) to entries with `len(key) >= SuffixWidth` whose trailing `SuffixWidth`-byte suffix lies within inclusive `[min, max]` (`nil` `min` unbounded below, `nil` `max` unbounded above; both `nil` clearing the filter on any tree; `min > max` producing an empty scan), skipping disjoint interior subtrees and leaves via `REQ-format-suffix-bounds` and failing (invalidating the cursor) if either bound is non-nil when `SuffixWidth == 0` or `len(bound) != SuffixWidth`.
 
-**REQ-core-tree-structure** (invariant): Every tree MUST be a
-single-rooted B+tree in which byte-lexicographic descent routes each
-leaf-resident key to exactly one leaf, every leaf lies at the same
-depth, and each branch separator bounds the keys of the subtrees it
-divides — for every build path: incremental writes, deletes, and bulk
-load alike. A buffered tree's undelivered messages reside in interior
-buffers along their keys' descent paths, above the leaf the same
-routing will deliver them to.
+**REQ-core-tree-enumeration** (behavior): `Tx.Trees(lo, hi)` MUST enumerate tree names in half-open `[lo, hi)` in ascending byte order from the transaction's own state — reflecting committed state plus the transaction's own uncommitted creates and drops — across `View`, `Snapshot.View`, `Update`, and `UpdateScoped`.
 
-> This is the invariant the commit and snapshot rules cannot see: a
-> misrouted separator or an uneven collapse satisfies every durability
-> clause while reads silently miss live keys. Uniform depth is also
-> load-bearing for cost claims stated elsewhere (whole-tree walks and
-> subtree retirement are proportional to pages, not to worst paths).
+**REQ-core-key-neutrality** (invariant): The engine MUST NOT interpret key bytes beyond byte-lexicographic order and the tree's declared `SuffixWidth`.
 
-**REQ-core-write-completeness** (invariant): A write of any key and
-value a tree's declared shape admits MUST NOT be refused for want of a
-division of the tree's pages, under every insertion order: a full
-leaf's merged entry set always divides into two pages the layout
-builds, at a restart-group size no larger than the layout's cap.
-
-> The B+tree contract is stated over reads; this is the write-side
-> clause it presupposes. Page encodings make fit depend on where a
-> restart group opens, so which divisions are buildable is not a
-> contiguous range of pivots — a split that assumes one can refuse a
-> valid write as corruption while every read-side clause still holds.
-
-**REQ-core-tree-enumeration** (behavior): A transaction MUST enumerate,
-in byte order, the consumer-openable tree names within a name range,
-from the same state its reads observe — the committed state it started
-from with its own creates and drops applied — on every transaction
-kind: a read view, a write transaction, a snapshot's view, and a
-scoped write transaction of a parallel apply, whichever registry mode
-carries its creates and drops.
-
-> The registry is the one truth of which trees exist. A consumer that
-> keeps its own catalog and walks it instead carries a second source of
-> truth and a consistency obligation the engine cannot see; a span
-> walk that cuts across many trees enumerates the engine's own truth
-> in the cost of the trees it meets.
-
-**REQ-core-reserved-names** (behavior): Tree names carrying the byte
-`0x00` are the engine's, and the engine MUST keep them out of a
-consumer's reach: creating one is refused, opening one directly is
-refused, enumeration omits them, and opening a database whose
-registry holds a reserved-form record that is not a logical name
-followed by the history suffix, with that logical tree present, fails
-whole rather than opening partially.
-
-> The reserved form is the whole pairing mechanism of a logical tree's
-> split into hot and history trees (history-store.md): no record
-> widening, no link field, no manifest. The namespace rule is a root
-> clause because enumeration is the first code that rests on it.
-> Reserving `0x00` in consumer names is a public-surface break, taken
-> pre-v1 with no installed base (no consumer names a tree with it), and
-> the open-time validation is what protects a database written before
-> the rule or by a foreign writer. The engine's own walks — the
-> maintenance loop's — serve reserved-form trees like any other; only
-> a consumer's reach is refused.
-
-**REQ-core-key-neutrality** (invariant): The engine MUST NOT interpret
-key bytes beyond byte-lexicographic order and the tree's declared version
-suffix width; clocks, retention, version semantics, and key encodings
-belong to consumers.
-
-**REQ-core-no-merge** (structural): The public API MUST NOT expose
-user-defined merge operators or any read-time value-combination hook.
+**REQ-core-no-merge** (structural): The public API MUST NOT expose user-defined read-modify-write merge operators or read-time value-combination callbacks.
 
 ## Non-goals
 
-Multi-process access. gmdb is the multi-process engine in this family;
-pando trades that capability for the freedoms of a single address space —
-in-process reader accounting, no cross-process sharing; open-time
-exclusion only (REQ-core-single-open), no shared lock file.
-
-Sustained high-rate small independent commits. Shadow paging pays a
-root-path rewrite plus fsync per commit where a log-structured engine pays
-an append; group commit and commit pipelining narrow the gap, and the
-remainder is accepted. The boundary is revisited only if a real deployment
-presents a sustained tiny-commit rate that group commit cannot absorb.
-
-Engine-maintained secondary indexes. Consumers maintain their own indexes
-through atomic multi-tree commits; an engine-level indexer would duplicate
-that machinery without the consumer's semantics.
+- **Multi-process shared access:** `pando` enforces single-process ownership via `flock` (`REQ-core-single-open`) to keep snapshot accounting and page caches in-process.
+- **Unbatched high-QPS tiny fsync commits without an external WAL:** standalone `every-commit` shadow paging pays two barriers per commit batch; sustained high-rate single-row OLTP durability composes `anchored` mode with an external WAL.
+- **Engine-managed secondary indexes:** consumers maintain secondary and search indexes atomically across multiple named trees in one commit.
 
 ## Design decisions
 
 | Decision | Choice | Rationale |
 |---|---|---|
-| Data structure | copy-on-write B+tree; per-tree buffered interior nodes (B-epsilon) as an option | unbuffered trees keep the pure zero-copy read path; buffering absorbs scattered small-write fan-out (postings, covers, multi-emit index entries) without changing the read contract |
-| Durability | shadow paging — dual meta slots, atomic root swap, no write-ahead log | instant open with no replay; commit is one bounded publication step; recovery is reading the newest valid meta |
-| Read path | read-only mmap, borrowed slices, restart-group prefix compression | zero-copy hot path; density from key compression rather than block compression, which would break borrowing |
-| Write path | copy into slab buffers, pwrite at commit; a fresh-region builder may write through an mprotect window over its in-flight pages | pages reachable from the recovery anchor or any live snapshot — everything above the reclaim floor — are never writable through the map, and a window is exactly its run at the platform's protection granularity, so a stray write can corrupt only the in-flight build, which fails visibly; the slab path remains the one portable commit path, the window a Linux-gated bypass for bulk builds and large values |
-| Concurrency | many snapshot readers, single serialized commit publication | readers never block and are never blocked; writer-side concurrency below the publication point stays an implementation freedom |
-| Version storage | page-level via pinned roots and epoch-based reclamation; key-level via the consumer-declared version suffix | the engine stays semantics-free; protodb layers hybrid-logical clocks above it, mindns declares no suffix at all |
-| Key order | byte-lexicographic, no pluggable comparators | consumers use order-preserving encodings (canonical DNS name codec, bit-inverted clock suffixes); prefix compression and restart groups stay valid |
-| Checksums | 8-byte xxh3-64 page footers, on by default | bitrot defense proportional to a file format that is the single source of truth |
-| Large keys and values | inline up to a threshold, overflow extents past it, for keys and values alike | key size never bounded by page size; comparisons resolve in the inline prefix except on deep ties |
+| Data structure | COW B+tree with optional per-tree B-epsilon buffered interior nodes | Unbuffered trees pay zero read merge tax; buffered branches absorb scattered small-write fan-out |
+| Allocation unit | Fixed `4096 B` (`4 KiB`), per-tree `NodeSizeExp` `0..4` (`4..64 KiB`) | Matches OS/SSD 4 KiB page atomicity with zero sub-block read-modify-write cohort tax |
+| Durability | Shadow paging over two 4 KiB-disjoint meta slots (`every-commit` or `anchored`) | Instant recovery with zero WAL replay inside `pando` |
+| Read path | Read-only mmap, borrowed value slices, prefix-compressed restart groups | Zero-allocation hot read path |
+| Write path | Slab buffers flushed via `pwrite`, plus Linux `mprotect` map-write windows for fresh runs | Committed and recovery-anchored units remain read-only in the map at all times |
+| Checksums | 8-byte XXH3-64 page and overflow digests, enabled by default, verified once per page version | Detects silent storage corruption without per-read hashing overhead |

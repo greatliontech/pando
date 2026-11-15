@@ -39,12 +39,14 @@ func (BranchBuffered) Type() byte { return PageBranchSegBuffer }
 // errBuf* are the buffered branch's and the sidecar's verdicts: a
 // window or run table outside its region, a message outside its
 // run, a fence band longer than its block, an index past the run.
-var (
-	errBufWindow = structErr(PageBranchSegBuffer, "buffer window outside the content")
-	errBufRun    = structErr(PageBranchSegBuffer, "message run outside its window")
-	errBufFence  = structErr(PageBranchSegBuffer, "fence band longer than its block")
-	errBufIndex  = structErr(PageBranchSegBuffer, "message index past the run")
-	errSideRun   = structErr(PageBufferSidecar, "message run outside its window")
+const (
+	errBufShort  structErrString = "type 0x5 page: short page"
+	errBufWindow structErrString = "type 0x5 page: buffer window outside the content"
+	errBufRun    structErrString = "type 0x5 page: message run outside its window"
+	errBufFence  structErrString = "type 0x5 page: fence band longer than its block"
+	errBufIndex  structErrString = "type 0x5 page: message index past the run"
+	errSideShort structErrString = "type 0x7 page: short page"
+	errSideRun   structErrString = "type 0x7 page: message run outside its window"
 )
 
 // SetChild overrides the promoted segregated method: the shared core is
@@ -161,7 +163,7 @@ func (g bufGeom) sidOff() int {
 func bufWindow(c *Config, page []byte) (g bufGeom, ok bool, err error) {
 	// bufGeometry's body in line — one call per buffer read.
 	if len(page) < c.PageSize {
-		return g, false, structErr(PageBranchSegBuffer, "short page")
+		return g, false, errBufShort
 	}
 	g.lo = pageDataEnd(page)
 	g.base = bufBase(c, page)
@@ -195,7 +197,7 @@ func bufWindow(c *Config, page []byte) (g bufGeom, ok bool, err error) {
 // page's own field and must not fall below the content start.
 func bufGeometry(c *Config, page []byte) (g bufGeom, ok bool, err error) {
 	if len(page) < c.PageSize {
-		return g, false, structErr(PageBranchSegBuffer, "short page")
+		return g, false, errBufShort
 	}
 	g.lo = pageDataEnd(page)
 	g.base = bufBase(c, page)
@@ -781,7 +783,7 @@ func sidecarRun(c *Config, side []byte) (lo, hi int, ok bool, err error) {
 		return 0, 0, false, nil
 	}
 	if len(side) < c.PageSize {
-		return 0, 0, false, structErr(PageBufferSidecar, "short page")
+		return 0, 0, false, errSideShort
 	}
 	lo, hi = sidecarRunLo, c.contentEnd()
 	if cnt := runCount(side, hi); 4+2*cnt > hi-lo {

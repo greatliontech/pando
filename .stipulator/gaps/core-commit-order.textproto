@@ -3,6 +3,6 @@
 
 requirement_id: "REQ-core-commit-order"
 reason: "built; the witness pass (docs/issues/witness-pass.md) binds the suite and settles the witness class"
-content_hash: "4a6361496649abafe4a1269e06bfa1548654807597e1b6f2244a04afb92d8196"
-source_hash: "e809a41d14ca0c19a0bd618ffe81faf66b58f87ace776a8e84093ffe071f373f"
+content_hash: "7e1b53279bec0d31df98bd834f3337c5ecc64f7e5a30b139c079ebdda56a813b"
+source_hash: "8f9ad988678ce5f2d05ed238f125f3de71d88ef41926a9882844222ba101dd06"
 lands { covered: "REQ-core-commit-order" }

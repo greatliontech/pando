@@ -99,7 +99,7 @@ func TestSidecarChainReachesDeclaredDepth(t *testing.T) {
 			cfg.SpillDepth = depth
 			cfg.DrainFullest = false
 			cfg.BufferFence = false
-			mb := newMemPager(cfg.PageSize)
+			mb := newMemPager()
 			tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, 0, mb, nil)
 			longest := 0
 			for n := 0; n < 11000; n++ {
@@ -314,8 +314,8 @@ func TestBufferedPolicyDifferential(t *testing.T) {
 func runBufferedDifferential(t *testing.T, sh diffShape) {
 	rng := rand.New(rand.NewPCG(0xBEEF, 42))
 	cfg := sh.cfg()
-	mb := newMemPager(cfg.PageSize)
-	mp := newMemPager(cfg.PageSize)
+	mb := newMemPager()
+	mp := newMemPager()
 	buffered := NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, 0, mb, nil)
 	plain := NewWriter(cfg, node.LeafInterleaved{}, node.BranchSegregated{}, 0, mp, nil)
 	oracle := map[string]string{}
@@ -446,7 +446,7 @@ func diffCheck(t *testing.T, buffered, plain *Tree, oracle map[string]string, rn
 // the full-content check is the net.
 func TestBufferedDrainSplitResidue(t *testing.T) {
 	cfg := node.Config{PageSize: 4096, GroupTarget: 16, BufferFence: true}
-	m := newMemPager(cfg.PageSize)
+	m := newMemPager()
 	tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, 0, m, nil)
 	oracle := map[string]bool{}
 	sawRounds := 0
@@ -510,7 +510,7 @@ func TestBufferedDrainSplitResidue(t *testing.T) {
 // routing right of any pivot.
 func TestBufferedNestedSplitResidue(t *testing.T) {
 	cfg := node.Config{PageSize: 4096, GroupTarget: 16}
-	m := newMemPager(cfg.PageSize)
+	m := newMemPager()
 	bb := node.BranchBuffered{}
 	leafL := node.LeafInterleaved{}
 	oracle := map[string]string{}
@@ -735,7 +735,7 @@ func mergeScanCheck(t *testing.T, buffered, plain *Tree, rng *rand.Rand) {
 // shallower is newer, because messages only ever move down.
 func TestMergeCursorLevelPriority(t *testing.T) {
 	cfg := node.Config{PageSize: 4096, GroupTarget: 16}
-	m := newMemPager(cfg.PageSize)
+	m := newMemPager()
 	bb := node.BranchBuffered{}
 	leafL := node.LeafInterleaved{}
 	leaf := func(keys []string) node.UnitID {
@@ -813,7 +813,7 @@ func TestMergeCursorLevelPriority(t *testing.T) {
 // backward path.
 func TestMergeBackwardSources(t *testing.T) {
 	cfg := node.Config{PageSize: 4096, GroupTarget: 16}
-	mb := newMemPager(cfg.PageSize)
+	mb := newMemPager()
 	tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, 0, mb, nil)
 
 	// Empty tree: backward queries answer invalid, no error.
@@ -944,8 +944,8 @@ func countLeaves(t *testing.T, tr *Tree) int {
 // the plain tree's ascending build, never the ~2x of half-split leaves.
 func TestBufferedRightEdgeDensity(t *testing.T) {
 	cfg := node.Config{PageSize: 4096, GroupTarget: 16}
-	mb := newMemPager(cfg.PageSize)
-	mp := newMemPager(cfg.PageSize)
+	mb := newMemPager()
+	mp := newMemPager()
 	buffered := NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, 0, mb, nil)
 	plain := NewWriter(cfg, node.LeafInterleaved{}, node.BranchSegregated{}, 0, mp, nil)
 	for i := 0; i < 30000; i++ {
@@ -971,8 +971,8 @@ func TestBufferedRightEdgeDensity(t *testing.T) {
 // message. Content equality against the plain oracle proves it.
 func TestFullestKeptRunRefit(t *testing.T) {
 	cfg := node.Config{PageSize: 4096, GroupTarget: 16, DrainFullest: true}
-	mb := newMemPager(cfg.PageSize)
-	mp := newMemPager(cfg.PageSize)
+	mb := newMemPager()
+	mp := newMemPager()
 	buffered := NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, 0, mb, nil)
 	plain := NewWriter(cfg, node.LeafInterleaved{}, node.BranchSegregated{}, 0, mp, nil)
 	long := strings.Repeat("x", 300)
@@ -1013,7 +1013,7 @@ func TestFullestKeptRunRefit(t *testing.T) {
 // than read the in-page run as the whole buffer.
 func TestLinkedSidecarAtZeroIsCorrupt(t *testing.T) {
 	cfg := node.Config{PageSize: 4096, GroupTarget: 16}
-	mb := newMemPager(cfg.PageSize)
+	mb := newMemPager()
 	tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, 0, mb, nil)
 	for i := 0; i < 4000; i++ {
 		if err := tr.Put([]byte(fmt.Sprintf("k%06d", i)), []byte("v")); err != nil {
@@ -1054,7 +1054,7 @@ func TestLinkedSidecarAtZeroIsCorrupt(t *testing.T) {
 // branch holds a message, and each must refuse naming itself.
 func TestQuiescentBranchRefusesBufferState(t *testing.T) {
 	cfg := node.Config{PageSize: 4096, GroupTarget: 16, SpillDepth: 1}
-	m := newMemPager(cfg.PageSize)
+	m := newMemPager()
 	tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, 0, m, nil)
 	l := node.BranchBuffered{}
 	page := make([]byte, cfg.PageSize)

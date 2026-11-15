@@ -3,6 +3,6 @@
 
 requirement_id: "REQ-core-reclaim-safety"
 reason: "built; the witness pass (docs/issues/witness-pass.md) binds the suite and settles the witness class"
-content_hash: "1a70f68d88bb2c0ace9e3098c2f2ac6edfc734528474605ab19ae3df9aec1b0e"
-source_hash: "337c25e4aafd855b3f47629a9711f06732836de09f472362b26bafd2518d7126"
+content_hash: "b3bb11693595304c25bb1296b12848ad606f29039a44d4eb7ee54cfaaba5831a"
+source_hash: "849a75445e21c4f54f0d0ba030c79790b4b7787c9d68cb2a941dc9d5385ea06a"
 lands { covered: "REQ-core-reclaim-safety" }

@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
-	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -467,38 +466,23 @@ func TestTreeConfigReadsBackPersistedRecord(t *testing.T) {
 	readBack(db2, "reopened")
 }
 
-// TestReservedNamesRefused: a name carrying 0x00 can be neither created
-// nor opened; a reserved-form record the registry holds (planted here,
-// as a history split would) is omitted from enumeration; and a database
-// whose reserved-form record has no logical partner fails to open
-// (REQ-core-reserved-names).
-func TestReservedNamesRefused(t *testing.T) {
+// TestArbitraryByteTreeNamesAccepted verifies that tree names may carry
+// arbitrary byte sequences — including the empty name and NUL bytes
+// (0x00) — and round-trip through CreateTree, Tree, Trees, Close/Open,
+// Scrub, and CompactStep without engine-reserved forms
+// (REQ-core-key-neutrality, REQ-core-tree-enumeration).
+func TestArbitraryByteTreeNamesAccepted(t *testing.T) {
 	db, path := openTemp(t, Options{})
+	names := []string{"", "\x00leading", "a", "a\x00b", "a\x00history", "z\xff\x00"}
 	if err := db.Update(func(tx *Tx) error {
-		if _, err := tx.CreateTree("a\x00b", TreeConfig{}); !errors.Is(err, ErrReservedName) {
-			return fmt.Errorf("create of a reserved name: %v", err)
-		}
-		if _, err := tx.Tree("a\x00history"); !errors.Is(err, ErrReservedName) {
-			return fmt.Errorf("open of a reserved name: %v", err)
-		}
-		if _, err := tx.CreateTree("a", TreeConfig{}); err != nil {
-			return err
-		}
-		// A paired history record, planted directly in the registry.
-		return tx.reg.Put([]byte("a\x00history"), tree.EncodeRegRecord(plantedRecord()))
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if err := db.View(func(tx *Tx) error {
-		got, err := tx.Trees(nil, nil)
-		if err != nil {
-			return err
-		}
-		if want := []string{"a"}; !slices.Equal(got, want) {
-			return fmt.Errorf("enumeration %q, want %q", got, want)
-		}
-		if _, err := tx.Tree("a\x00history"); !errors.Is(err, ErrReservedName) {
-			return fmt.Errorf("direct open of the planted history record: %v", err)
+		for _, n := range names {
+			tr, err := tx.CreateTree(n, TreeConfig{})
+			if err != nil {
+				return fmt.Errorf("CreateTree(%q): %w", n, err)
+			}
+			if err := tr.Put([]byte("k"), []byte("val:"+n)); err != nil {
+				return err
+			}
 		}
 		return nil
 	}); err != nil {
@@ -509,27 +493,36 @@ func TestReservedNamesRefused(t *testing.T) {
 	}
 	db2, err := openOrCreate(path, Options{})
 	if err != nil {
-		t.Fatalf("a paired reserved record must open: %v", err)
+		t.Fatal(err)
 	}
-	// Drop the logical tree behind the registry's back: the history
-	// record is now unpaired, and the next open must fail whole.
-	if err := db2.Update(func(tx *Tx) error {
-		_, err := tx.reg.Delete([]byte("a"))
-		return err
+	defer db2.Close()
+	if err := db2.View(func(tx *Tx) error {
+		got, err := tx.Trees(nil, nil)
+		if err != nil {
+			return err
+		}
+		if !slices.Equal(got, names) {
+			return fmt.Errorf("Trees = %q, want %q", got, names)
+		}
+		for _, n := range names {
+			tr, err := tx.Tree(n)
+			if err != nil {
+				return fmt.Errorf("Tree(%q): %w", n, err)
+			}
+			v, ok, err := tr.Get([]byte("k"))
+			if err != nil || !ok || string(v) != "val:"+n {
+				return fmt.Errorf("Tree(%q).Get = %q, %v, %v", n, v, ok, err)
+			}
+		}
+		return nil
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := db2.Close(); err != nil {
-		t.Fatal(err)
+	if rep, err := db2.Scrub(); err != nil || len(rep.Faults) != 0 {
+		t.Fatalf("Scrub = %+v, %v", rep, err)
 	}
-	if db3, err := openOrCreate(path, Options{}); err == nil {
-		db3.Close()
-		t.Fatal("a database with an unpaired reserved-form record opened")
-	} else if !errors.Is(err, tree.ErrCorrupt) {
-		t.Fatalf("unpaired reserved-form record: %v, want the corruption class", err)
-	}
-	if _, err := openOrCreate(path, Options{}); !errors.Is(err, tree.ErrCorrupt) {
-		t.Fatalf("the refused open must not have altered the registry: %v", err)
+	if _, err := db2.CompactStep(64); err != nil {
+		t.Fatalf("CompactStep: %v", err)
 	}
 }
 
@@ -538,166 +531,6 @@ func TestReservedNamesRefused(t *testing.T) {
 func plantedRecord() tree.RegRecord {
 	l, b, _ := rowsFor(TreeConfig{})
 	return tree.RegRecord{GroupTarget: 16, LeafType: l.impl.Type(), BranchType: b.impl.Type()}
-}
-
-// TestReservedFormsRefusedAtOpen: every reserved-form record that is
-// not a logical name followed by the history suffix — a bare 0x00 name,
-// a logical part carrying 0x00 itself — fails the open whole, while the
-// well-formed pair opens (REQ-core-reserved-names).
-func TestReservedFormsRefusedAtOpen(t *testing.T) {
-	for _, form := range []struct {
-		names []string
-		ok    bool
-	}{
-		{[]string{"a\x00history"}, true},
-		{[]string{"a\x00b"}, false},
-		{[]string{"a\x00x\x00history"}, false},
-		{[]string{"\x00history"}, false},
-		// A history of a history: its logical part is present but is
-		// itself reserved-form, so the record is malformed.
-		{[]string{"a\x00history", "a\x00history\x00history"}, false},
-	} {
-		t.Run(fmt.Sprintf("%q", form.names), func(t *testing.T) {
-			db, path := openTemp(t, Options{})
-			if err := db.Update(func(tx *Tx) error {
-				if _, err := tx.CreateTree("a", TreeConfig{}); err != nil {
-					return err
-				}
-				for _, n := range form.names {
-					if err := tx.reg.Put([]byte(n), tree.EncodeRegRecord(plantedRecord())); err != nil {
-						return err
-					}
-				}
-				return nil
-			}); err != nil {
-				t.Fatal(err)
-			}
-			if err := db.Close(); err != nil {
-				t.Fatal(err)
-			}
-			db2, err := openOrCreate(path, Options{})
-			if err == nil {
-				db2.Close()
-			}
-			switch {
-			case form.ok && err != nil:
-				t.Fatalf("the paired form refused: %v", err)
-			case !form.ok && !errors.Is(err, tree.ErrCorrupt):
-				t.Fatalf("the malformed reserved record opened or failed outside the corruption class: %v", err)
-			}
-		})
-	}
-}
-
-// TestMaintenanceServesReservedTrees: the engine's own walks open
-// reserved-form trees like any other — compaction over a database
-// holding a paired history record whose pages sit at the file's tail
-// relocates them and shrinks the file, keeping the record's data —
-// while the consumer's enumeration stays blind to them and the
-// engine's own includes them. A walk blind to the history tree would
-// leave its tail pages in place and the file at its size.
-func TestMaintenanceServesReservedTrees(t *testing.T) {
-	db, path := openTemp(t, Options{})
-	// A history tree with real pages, allocated after "a"'s so they sit
-	// at the tail: created under a public name, its record re-keyed to
-	// the reserved form behind the surface.
-	for _, n := range []string{"a", "h"} {
-		if err := db.Update(func(tx *Tx) error {
-			tr, err := tx.CreateTree(n, TreeConfig{})
-			if err != nil {
-				return err
-			}
-			for i := 0; i < 2000; i++ {
-				if err := tr.Put([]byte(fmt.Sprintf("%s/%05d", n, i)), []byte(strings.Repeat("v", 40))); err != nil {
-					return err
-				}
-			}
-			return nil
-		}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := db.Update(func(tx *Tx) error {
-		raw, ok, err := tx.reg.Get([]byte("h"))
-		if err != nil || !ok {
-			return fmt.Errorf("history source record: %v %v", ok, err)
-		}
-		if err := tx.reg.Put([]byte("a\x00history"), slices.Clone(raw)); err != nil {
-			return err
-		}
-		_, err = tx.reg.Delete([]byte("h"))
-		return err
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Close(); err != nil {
-		t.Fatal(err)
-	}
-	db, err := openOrCreate(path, Options{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	if err := db.Update(func(tx *Tx) error {
-		tr, err := tx.Tree("a")
-		if err != nil {
-			return err
-		}
-		return tr.DeleteRange([]byte("a/00000"), []byte("a/01900"))
-	}); err != nil {
-		t.Fatal(err)
-	}
-	before, err := os.Stat(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for i := 0; i < 60; i++ {
-		rep, err := db.CompactStep(512)
-		if err != nil {
-			t.Fatalf("compaction over a reserved-form tree: %v", err)
-		}
-		if rep.Done && rep.Moved == 0 && i > 2 {
-			break
-		}
-	}
-	after, err := os.Stat(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if after.Size() >= before.Size() {
-		t.Fatalf("the file did not shrink (%d -> %d): the history tree's tail pages were not relocated", before.Size(), after.Size())
-	}
-	if err := db.View(func(tx *Tx) error {
-		public, err := tx.Trees(nil, nil)
-		if err != nil {
-			return err
-		}
-		if !slices.Equal(public, []string{"a"}) {
-			return fmt.Errorf("consumer enumeration %q, want [a]", public)
-		}
-		own, err := tx.trees(nil, nil, true)
-		if err != nil {
-			return err
-		}
-		if !slices.Equal(own, []string{"a", "a\x00history"}) {
-			return fmt.Errorf("engine enumeration %q, want the history record too", own)
-		}
-		h, err := tx.tree("a\x00history")
-		if err != nil {
-			return err
-		}
-		n := 0
-		c := h.Cursor()
-		for ok := c.First(); ok; ok = c.Next() {
-			n++
-		}
-		if err := c.Err(); err != nil || n != 2000 {
-			return fmt.Errorf("history tree after compaction: %d entries, %v", n, err)
-		}
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
 }
 
 // TestUndecodableRecordIsOneFaultNotAHalt: a registry record the engine

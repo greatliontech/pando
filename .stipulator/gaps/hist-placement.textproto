@@ -1,8 +1,0 @@
-# proto-file: proto/stipulator/v1/records.proto
-# proto-message: stipulator.v1.Gap
-
-requirement_id: "REQ-hist-placement"
-reason: "pure-design stage: the history-store split is a paper design; no mechanism is built"
-content_hash: "b9e3d04e0e80824992b2ecb0dc51206e90a804dcaa38b1a458847f41609a8135"
-source_hash: "ed100a7d7ad124db8d4d44fdb149ddb14617562ed966cb39e302f74b53793a93"
-lands { covered: "REQ-hist-placement" }

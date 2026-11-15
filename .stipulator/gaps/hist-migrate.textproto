@@ -1,8 +1,0 @@
-# proto-file: proto/stipulator/v1/records.proto
-# proto-message: stipulator.v1.Gap
-
-requirement_id: "REQ-hist-migrate"
-reason: "pure-design stage: the history-store split is a paper design; no mechanism is built"
-content_hash: "b9863ec2057e36ddd6544e2eaef9d27563725e2bdc907eb839a5dd0a2b9ba919"
-source_hash: "ff59f02ac82d57253c1c462d12cb1bb92b75dcb32e148a023195f8fb0d42e329"
-lands { covered: "REQ-hist-migrate" }

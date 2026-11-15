@@ -14,14 +14,14 @@ import (
 // strictly below the marker's own.
 func TestMarkerWireRoundTrip(t *testing.T) {
 	v := newMemVFS()
-	p, err := openOrCreate("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: v})
+	p, err := openOrCreate("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer p.Close()
 
 	enc := func(entries []rplEntry) []byte {
-		buf := make([]byte, p.unitSize)
+		buf := make([]byte, UnitSize)
 		encodeRPLSeg(buf, 0, entries)
 		return buf
 	}
@@ -63,7 +63,7 @@ func TestMarkerWireRoundTrip(t *testing.T) {
 // key leaks for the life of the open.
 func TestReplacedHeadPrefixDropsMarkerKeys(t *testing.T) {
 	v := newMemVFS()
-	p, err := openOrCreate("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: v})
+	p, err := openOrCreate("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -129,7 +129,7 @@ func TestReplacedHeadPrefixDropsMarkerKeys(t *testing.T) {
 // disarmed.
 func TestPoolHasJudgesServability(t *testing.T) {
 	v := newMemVFS()
-	p, err := openOrCreate("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: v})
+	p, err := openOrCreate("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -259,7 +259,7 @@ func seedBlockedRun(t *testing.T, p *Pager, settle func()) (node.UnitID, uint64,
 // marker, and no drain ever re-pools the reallocated prefix.
 func TestTargetedTakeServesBlockedShadowedRun(t *testing.T) {
 	v := newMemVFS()
-	p, err := openOrCreate("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: v})
+	p, err := openOrCreate("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -371,7 +371,7 @@ func TestTargetedTakeServesBlockedShadowedRun(t *testing.T) {
 // whole, leaving no durable marker behind.
 func TestTargetedTakeRollbackRetracts(t *testing.T) {
 	v := newMemVFS()
-	p, err := openOrCreate("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: v})
+	p, err := openOrCreate("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -440,7 +440,7 @@ func TestTargetedTakeRollbackRetracts(t *testing.T) {
 // backlog accounting excludes it.
 func TestTargetedSuppressionInBatch(t *testing.T) {
 	v := newMemVFS()
-	p, err := openOrCreate("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: v})
+	p, err := openOrCreate("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -499,7 +499,7 @@ func TestTargetedSuppressionInBatch(t *testing.T) {
 // marker is recorded.
 func TestMissDrainsEligibleBacklog(t *testing.T) {
 	v := newMemVFS()
-	p, err := openOrCreate("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: v})
+	p, err := openOrCreate("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -556,12 +556,10 @@ func TestMissDrainsEligibleBacklog(t *testing.T) {
 // barred window fails validation — no entry consumed, no marker, the
 // demand goes to the frontier — while a caller whose placement is
 // exempt from the circuit bar (compaction: its bound is set) takes
-// it, judged by the same clip that will place the pages. The bar
-// change between the two demands also exercises the scan memo's
-// reset.
+// it, judged by the same clip that will place the pages.
 func TestTargetedTakeRespectsCircuitBar(t *testing.T) {
 	v := newMemVFS()
-	p, err := openOrCreate("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: v})
+	p, err := openOrCreate("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -582,8 +580,8 @@ func TestTargetedTakeRespectsCircuitBar(t *testing.T) {
 
 	// Compaction's exemption composes: with its bound set (above the
 	// run), the circuit windows do not bind this caller's placement,
-	// so the same candidate serves — through the memo reset the bar
-	// change performed.
+	// so the same candidate serves from the standing scan memo (bars
+	// are evaluated live at take time).
 	p.SetMaintBound(big + 200)
 	id2, buf2 := p.AllocRun(8)
 	buf2[0] = 0x01
@@ -603,7 +601,7 @@ func TestTargetedTakeRespectsCircuitBar(t *testing.T) {
 // poolMaxRun exact after the pass.
 func TestPoolNormInvariant(t *testing.T) {
 	v := newMemVFS()
-	p, err := openOrCreate("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: v})
+	p, err := openOrCreate("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -628,14 +626,13 @@ func TestPoolNormInvariant(t *testing.T) {
 	p.Abort()
 }
 
-// TestPoolCoalescingStopsChase pins the chunk's payoff: a contiguity
+// TestPoolCoalescingStopsChase pins contiguity-chase termination: a
 // chase over a backlog of ADJACENT singles stops as soon as in-pool
-// coalescing assembles the demanded run — before 16k the adjacency
-// merged only at re-list, so the chase drained the ENTIRE backlog on
-// every such miss.
+// coalescing assembles the demanded run rather than draining the
+// entire backlog.
 func TestPoolCoalescingStopsChase(t *testing.T) {
 	v := newMemVFS()
-	p, err := openOrCreate("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: v})
+	p, err := openOrCreate("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -698,7 +695,7 @@ func TestPoolCoalescingStopsChase(t *testing.T) {
 // with the whole adjacent backlog sitting listed.
 func TestPoolCoalescingBelowNormCadence(t *testing.T) {
 	v := newMemVFS()
-	p, err := openOrCreate("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: v})
+	p, err := openOrCreate("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -752,7 +749,7 @@ func TestPoolCoalescingBelowNormCadence(t *testing.T) {
 // advances the consumed head (the front-biased O(1) repeat-take).
 func TestPoolInvariantMetadata(t *testing.T) {
 	v := newMemVFS()
-	p, err := openOrCreate("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: v})
+	p, err := openOrCreate("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -786,14 +783,14 @@ func TestPoolInvariantMetadata(t *testing.T) {
 	p.Abort()
 }
 
-// TestServableSubrangeAcrossBar pins the H2 fix: a pooled run that
-// STARTS inside an interior bar (a circuit window) serves its
-// unbarred tail — prefix-only clipping refused it wholly, turning
-// in-pool merges across a bar's edge into annihilated space and the
+// TestServableSubrangeAcrossBar pins unbarred-tail serving: a pooled
+// run that STARTS inside an interior bar (a circuit window) serves its
+// unbarred tail — prefix-only clipping would refuse it wholly, turning
+// in-pool merges across a bar's edge into unservable space and the
 // chase back into a whole-log drain.
 func TestServableSubrangeAcrossBar(t *testing.T) {
 	v := newMemVFS()
-	p, err := openOrCreate("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: v})
+	p, err := openOrCreate("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -855,7 +852,7 @@ func TestServableSubrangeAcrossBar(t *testing.T) {
 // and resets it); this is the regression net over that guarantee.
 func TestPoolDrainRegionStaleHeadConservation(t *testing.T) {
 	v := newMemVFS()
-	p, err := openOrCreate("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: v})
+	p, err := openOrCreate("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -921,7 +918,7 @@ func TestPoolDrainRegionStaleHeadConservation(t *testing.T) {
 // other run) while a perfect fit sits later in the same run.
 func TestBestFitPicksSmallestSubrange(t *testing.T) {
 	v := newMemVFS()
-	p, err := openOrCreate("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: v})
+	p, err := openOrCreate("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1000,7 +997,7 @@ func TestBestFitPicksSmallestSubrange(t *testing.T) {
 // per call, flips it.
 func TestServeKeepsPoolServingInvariant(t *testing.T) {
 	v := newMemVFS()
-	p, err := openOrCreate("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: v})
+	p, err := openOrCreate("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1073,7 +1070,7 @@ func TestServeKeepsPoolServingInvariant(t *testing.T) {
 // serve scan degrade without limit.
 func TestTombstoneBoundForcesCompaction(t *testing.T) {
 	v := newMemVFS()
-	p, err := openOrCreate("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: v})
+	p, err := openOrCreate("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1123,7 +1120,7 @@ func TestTombstoneBoundForcesCompaction(t *testing.T) {
 // head's pages from every walker (conservation).
 func TestBarredHeadStaysPooledOnExactTailServe(t *testing.T) {
 	v := newMemVFS()
-	p, err := openOrCreate("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: v})
+	p, err := openOrCreate("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1161,7 +1158,7 @@ func TestBarredHeadStaysPooledOnExactTailServe(t *testing.T) {
 // the demand grew the frontier past an eligible listed entry.
 func TestTargetedTakeAcceptsLaterSubrange(t *testing.T) {
 	v := newMemVFS()
-	p, err := openOrCreate("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: v})
+	p, err := openOrCreate("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1197,7 +1194,7 @@ func TestTargetedTakeAcceptsLaterSubrange(t *testing.T) {
 // non-canonical copy would break the metadata's meaning.
 func TestRollbackRestoresPoolVerbatim(t *testing.T) {
 	v := newMemVFS()
-	p, err := openOrCreate("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: v})
+	p, err := openOrCreate("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1270,7 +1267,7 @@ func TestRollbackRestoresPoolVerbatim(t *testing.T) {
 // the above-anchor decoy could serve: the candidate pass must not
 // list the decoy and the demand must not land on it.
 func TestTargetedTakeRefusesAboveAnchor(t *testing.T) {
-	p, err := openOrCreate("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: newMemVFS(), Anchored: true})
+	p, err := openOrCreate("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: newMemVFS(), Anchored: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1338,4 +1335,175 @@ func TestTargetedTakeRefusesAboveAnchor(t *testing.T) {
 		}
 	}
 	p.Abort()
+}
+
+// TestScanCandsRespectCursor pins the targeted take's candidate
+// build at its cursor lower bound (WHITE-BOX): entries at positions
+// the FIFO cursor has consumed past are pool-resident already, and a
+// take that listed one again would poolAdd a pulled run a second
+// time. The fixture pulls one entry (advancing the in-segment cursor),
+// then asserts the candidate set holds exactly the entries at or after
+// the cursor.
+func TestScanCandsRespectCursor(t *testing.T) {
+	p, err := openOrCreate("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: newMemVFS()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	var prevA, prevB node.UnitID
+	for i := 0; i < 4; i++ {
+		a, ab := p.AllocRun(2)
+		ab[0] = 0x09
+		k1, kb1 := p.AllocRun(1)
+		kb1[0] = 0x09
+		b, bb := p.AllocRun(2)
+		bb[0] = 0x09
+		if prevA != 0 {
+			p.Retire(prevA)
+			p.Retire(prevA + 1)
+			p.Retire(prevB)
+			p.Retire(prevB + 1)
+		}
+		prevA, prevB = a, b
+		if err := p.Commit(k1); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if p.pullOne() != pulled {
+		t.Fatal("nothing pulled")
+	}
+	if p.cursorEnt == 0 && p.cursorSeg == 0 {
+		t.Fatal("fixture did not advance the cursor")
+	}
+	p.gateAnchor, p.gatePins, p.gateValid = p.meta.Seq+1, nil, true
+	p.buildScanCands()
+	if len(p.scanCands) == 0 {
+		t.Fatal("no candidates at all: the second multi-unit entry must be offered")
+	}
+	for _, c := range p.scanCands {
+		if c.si < p.cursorSeg || (c.si == p.cursorSeg && c.ei < p.cursorEnt) {
+			t.Fatalf("candidate at (%d,%d) lies behind the cursor (%d,%d) — its pages are already pool-resident", c.si, c.ei, p.cursorSeg, p.cursorEnt)
+		}
+		if c.ent.count < 2 {
+			t.Fatalf("candidate at (%d,%d) has count %d — the multi-page bar dropped", c.si, c.ei, c.ent.count)
+		}
+	}
+	if p.scanSeg != p.cursorSeg || p.scanEnt != p.cursorEnt {
+		t.Fatalf("build recorded position (%d,%d), cursor at (%d,%d)", p.scanSeg, p.scanEnt, p.cursorSeg, p.cursorEnt)
+	}
+	if p.cursorEnt+1 >= len(p.rpl[p.cursorSeg].entries) {
+		t.Fatal("fixture: no further entry in the cursor's segment to move past")
+	}
+	p.cursorEnt++
+	p.targetedTake(1 << 20)
+	if p.scanSeg != p.cursorSeg || p.scanEnt != p.cursorEnt {
+		t.Fatalf("a take after the cursor moved served the stale cache walked from (%d,%d); cursor at (%d,%d)", p.scanSeg, p.scanEnt, p.cursorSeg, p.cursorEnt)
+	}
+	want := 0
+	for si := p.cursorSeg; si < len(p.rpl); si++ {
+		for ei := 0; ei < len(p.rpl[si].entries); ei++ {
+			if si == p.cursorSeg && ei < p.cursorEnt {
+				continue
+			}
+			if e := p.rpl[si].entries[ei]; !e.isMarker() && e.count >= 2 && !p.consumedEntry(e) {
+				want++
+			}
+		}
+	}
+	if len(p.scanCands) != want {
+		t.Fatalf("rebuilt cache holds %d candidates, the chain lists %d at or after the cursor (%d,%d)", len(p.scanCands), want, p.cursorSeg, p.cursorEnt)
+	}
+	for _, c := range p.scanCands {
+		if c.si < p.cursorSeg || (c.si == p.cursorSeg && c.ei < p.cursorEnt) {
+			t.Fatalf("rebuilt cache holds a candidate at (%d,%d) behind the cursor (%d,%d)", c.si, c.ei, p.cursorSeg, p.cursorEnt)
+		}
+	}
+}
+
+// TestScanCandsSurviveBarChange: the memoized targeted pass lists
+// candidates by the gate alone, so a bar change leaves it standing —
+// every placement setter keeps the cache valid and whole — while each
+// take judges the bars binding it live: under a bound, or a circuit
+// window, that bars every candidate the take refuses and consumes
+// nothing; with the bar lifted the same cache serves the take, lowest
+// candidate first.
+func TestScanCandsSurviveBarChange(t *testing.T) {
+	p, err := openOrCreate("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: newMemVFS()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	var prevA, prevB node.UnitID
+	for i := 0; i < 4; i++ {
+		a, ab := p.AllocRun(2)
+		ab[0] = 0x09
+		k1, kb1 := p.AllocRun(1)
+		kb1[0] = 0x09
+		b, bb := p.AllocRun(2)
+		bb[0] = 0x09
+		if prevA != 0 {
+			p.Retire(prevA)
+			p.Retire(prevA + 1)
+			p.Retire(prevB)
+			p.Retire(prevB + 1)
+		}
+		prevA, prevB = a, b
+		if err := p.Commit(k1); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p.gateAnchor, p.gatePins, p.gateValid = p.meta.Seq+1, nil, true
+	p.buildScanCands()
+	n := len(p.scanCands)
+	if n == 0 {
+		t.Fatal("no candidates at all: the multi-unit entries must be offered")
+	}
+	lowest, past := p.scanCands[0].ent.first, node.UnitID(0)
+	for _, c := range p.scanCands {
+		lowest = min(lowest, c.ent.first)
+		past = max(past, c.ent.first+node.UnitID(c.ent.count))
+	}
+	type arm struct {
+		name string
+		set  func()
+	}
+	clean := func() { p.ClearMaintPlacement(); p.SetCircuitExclusions(nil) }
+	for _, a := range []arm{
+		{"SetMaintBound", func() { p.SetMaintBound(lowest) }},
+		{"SetBestFitPlacement", func() { p.SetBestFitPlacement() }},
+		{"SetCircuitExclusions", func() { p.SetCircuitExclusions([]node.UnitRange{{Lo: lowest, Hi: lowest + 2}}) }},
+		{"ClearMaintPlacement", func() { p.SetMaintBound(lowest); p.ClearMaintPlacement() }},
+		{"ClearCircuitExclusion", func() { p.SetCircuitExclusions([]node.UnitRange{{Lo: lowest, Hi: past}}); p.SetCircuitExclusions(nil) }},
+	} {
+		clean()
+		a.set()
+		if !p.scanValid || len(p.scanCands) != n {
+			t.Fatalf("%s: cache valid=%v with %d candidates, want valid with %d", a.name, p.scanValid, len(p.scanCands), n)
+		}
+	}
+	for _, a := range []arm{
+		{"bound", func() { p.SetMaintBound(lowest) }},
+		{"circuit", func() { p.SetCircuitExclusions([]node.UnitRange{{Lo: lowest, Hi: past}}) }},
+	} {
+		clean()
+		a.set()
+		if p.targetedTake(2) {
+			t.Fatalf("%s: a take under a bar over every candidate succeeded", a.name)
+		}
+		if !p.scanValid || len(p.scanCands) != n {
+			t.Fatalf("%s: the refused take left the cache valid=%v with %d candidates, want valid with %d", a.name, p.scanValid, len(p.scanCands), n)
+		}
+	}
+	clean()
+	if !p.targetedTake(2) {
+		t.Fatal("a take with the bars lifted refused")
+	}
+	if len(p.scanCands) != n-1 {
+		t.Fatalf("the take consumed %d candidates, want 1", n-len(p.scanCands))
+	}
+	for _, c := range p.scanCands {
+		if c.ent.first == lowest {
+			t.Fatal("the take served a candidate other than the lowest")
+		}
+	}
 }

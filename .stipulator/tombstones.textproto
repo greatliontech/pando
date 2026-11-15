@@ -1,0 +1,18 @@
+# proto-file: proto/stipulator/v1/records.proto
+# proto-message: stipulator.v1.Tombstones
+
+retired: "REQ-core-reserved-names"
+retired: "REQ-format-block-cohort"
+retired: "REQ-hist-composition"
+retired: "REQ-hist-migrate"
+retired: "REQ-hist-placement"
+retired: "REQ-hist-read"
+retired: "REQ-hist-watermark"
+retired: "REQ-strat-read-return"
+retired: "REQ-strat-structure-replace"
+retired: "history tree"
+retired: "hot tree"
+retired: "logical tree"
+retired: "migration watermark"
+retired: "transform"
+retired: "version run"

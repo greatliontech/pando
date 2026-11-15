@@ -289,7 +289,7 @@ func TestCreateInitializerFailureLeavesNoFile(t *testing.T) {
 			t.Fatal(err)
 		}
 		wv := &slotWatchVFS{VFS: osv}
-		db, err := Create(path, Options{vfs: wv}, func(tx *Tx) error {
+		db, err := createWithVFS(path, Options{}, wv, func(tx *Tx) error {
 			if _, err := tx.CreateTree("t", TreeConfig{}); err != nil {
 				return err
 			}
@@ -354,7 +354,7 @@ func TestCreateUndoneWhenPublicationFails(t *testing.T) {
 				t.Fatal(err)
 			}
 			fv := &faultVFS{VFS: osv}
-			db, err := Create(path, Options{vfs: fv}, func(tx *Tx) error {
+			db, err := createWithVFS(path, Options{}, fv, func(tx *Tx) error {
 				arm.refuse(fv)
 				return putInit("t", "k", "v")(tx)
 			})
@@ -408,7 +408,7 @@ func TestCreateWritesNoSlotBeforeTheInitializingCommit(t *testing.T) {
 			}
 			wv := &slotWatchVFS{VFS: osv}
 			var atInit []int64
-			db, err := Create(path, Options{vfs: wv, Anchored: anchored}, func(tx *Tx) error {
+			db, err := createWithVFS(path, Options{Anchored: anchored}, wv, func(tx *Tx) error {
 				atInit = wv.snapshot()
 				return putInit("t", "k", "v")(tx)
 			})

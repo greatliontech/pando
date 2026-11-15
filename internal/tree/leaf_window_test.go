@@ -18,7 +18,7 @@ func TestLeafDecodePathsAgree(t *testing.T) {
 	for _, lc := range layoutCases() {
 		t.Run(lc.name, func(t *testing.T) {
 			cfg := node.Config{PageSize: 4096, GroupTarget: 16, InlineT: 64}
-			m := newMemPager(cfg.PageSize)
+			m := newMemPager()
 			tr := NewWriter(cfg, lc.leaf, lc.branch, 0, m, nil)
 			for i := 0; i < 800; i++ {
 				var k, v string

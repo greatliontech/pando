@@ -71,11 +71,9 @@ type Tree struct {
 	// one tree's units to another.
 	units *UnitCounters
 
-	// The tree's node geometry, derived once from cfg: unitSize is the
-	// allocation unit, runUnits the node frame's length in units
-	// (PageSize / unitSize). Every node allocation, read, shadow, and
-	// retire covers a whole frame; extent runs stay unit-granular.
-	unitSize int
+	// runUnits is the node frame's length in 4 KiB allocation units
+	// (PageSize / node.UnitSize). Every node allocation, read, shadow,
+	// and retire covers a whole frame; extent runs stay unit-granular.
 	runUnits int
 
 	inlineT int // effective inline threshold T
@@ -209,10 +207,7 @@ func (t *Tree) ResetReader(cfg node.Config, leaf Leaf, branch Branch, root node.
 	t.bb, _ = branch.(BufferedBranch)
 	t.r, t.w = r, nil
 	t.inlineT = cfg.InlineThreshold()
-	t.unitSize, t.runUnits = cfg.PageSize, cfg.FrameUnits()
-	if cfg.UnitSize != 0 {
-		t.unitSize = cfg.UnitSize
-	}
+	t.runUnits = cfg.FrameUnits()
 	t.poisoned, t.tcErr, t.dirty = nil, nil, false
 	t.wcValid, t.hintBounds = false, false
 	t.units = nil

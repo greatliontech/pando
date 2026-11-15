@@ -46,7 +46,7 @@ func TestSplitPivotBuildsUnderShuffledPuts(t *testing.T) {
 	slices.Sort(keys)
 	order := rand.New(rand.NewPCG(343, 343))
 	order.Shuffle(len(keys), func(i, j int) { keys[i], keys[j] = keys[j], keys[i] })
-	mp := newMemPager(cfg.PageSize)
+	mp := newMemPager()
 	tr := NewWriter(cfg, lc.leaf, lc.branch, 0, mp, nil)
 	for i, k := range keys {
 		if err := tr.Put([]byte(k), []byte(oracle[k])); err != nil {
@@ -68,7 +68,7 @@ func TestLeafPivotFindsAnyFeasible(t *testing.T) {
 	seen := struct{ feasible, none, below, above, keyExt int }{}
 	for iter := 0; iter < 3000; iter++ {
 		cfg := node.Config{
-			PageSize:    []int{2048, 4096}[rng.IntN(2)],
+			PageSize:    []int{4096, 8192}[rng.IntN(2)],
 			GroupTarget: []int{4, 8, 16}[rng.IntN(3)],
 			SuffixWidth: []int{0, 8}[rng.IntN(2)],
 		}
@@ -211,7 +211,7 @@ func TestSegregatedBranchAt64KNode(t *testing.T) {
 		} {
 			t.Run(sh.name+"/"+lc.name, func(t *testing.T) {
 				cfg := node.Config{PageSize: 65536, GroupTarget: 16}
-				tr := NewWriter(cfg, lc.leaf, lc.branch, 0, newMemPager(cfg.PageSize), nil)
+				tr := NewWriter(cfg, lc.leaf, lc.branch, 0, newMemPager(), nil)
 				rng := rand.New(rand.NewPCG(1, 1))
 				oracle := map[string]string{}
 				for i := 0; i < 20000; i++ {
@@ -248,7 +248,7 @@ func TestTreeDerivesThresholdFromItsLayouts(t *testing.T) {
 			{PageSize: 65536, GroupTarget: 16, LeafType: node.PageLeafSegregated, BranchType: node.PageBranchSegBase},
 			{PageSize: 65536, GroupTarget: 16, LeafType: node.PageLeafInterleaved, BranchType: node.PageBranchPlain},
 		} {
-			tr := NewReader(named, lc.leaf, lc.branch, 0, newMemPager(named.PageSize))
+			tr := NewReader(named, lc.leaf, lc.branch, 0, newMemPager())
 			if want := derive(lc.leaf, lc.branch); tr.inlineT != want {
 				t.Fatalf("%s under config naming %#x/%#x: T=%d, its layouts derive %d", lc.name, named.LeafType, named.BranchType, tr.inlineT, want)
 			}
@@ -379,7 +379,7 @@ func TestBranchSplitSurvivesAPrefixBreak(t *testing.T) {
 		for _, sh := range shapes {
 			t.Run(lc.name+"/"+sh.name, func(t *testing.T) {
 				cfg := node.Config{PageSize: 4096, GroupTarget: 16}
-				m := newMemPager(cfg.PageSize)
+				m := newMemPager()
 				tr := NewWriter(cfg, lc.leaf, lc.branch, 0, m, nil)
 				keys := sh.keys()
 				for i, k := range keys {

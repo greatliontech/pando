@@ -3,6 +3,6 @@
 
 requirement_id: "REQ-format-tail-compare-park"
 reason: "Enforced today by example pins (the corrupt-extent surfacing tests and the search tie-semantics pins); the invariant tier's property witness lands with the corpus-wide witness pass."
-content_hash: "571901eefddb371666f6f89bd6ee62c723cfb126ad56d997012a814ebb8bd04d"
-source_hash: "0265152cbb853714aeefe1a8169884f21e88ac9dfe8ccf543ae154f0f05327fc"
+content_hash: "7c85df2ffeaec89c374f5ea9e17e285d0c3f681e6a86eec075f3f8e0722fa010"
+source_hash: "a06c5512e245669862725450db01d985b1fb52081fbf6827d490156475aefcbe"
 lands { covered: "REQ-format-tail-compare-park" }

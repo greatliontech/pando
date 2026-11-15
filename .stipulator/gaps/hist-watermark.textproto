@@ -1,8 +1,0 @@
-# proto-file: proto/stipulator/v1/records.proto
-# proto-message: stipulator.v1.Gap
-
-requirement_id: "REQ-hist-watermark"
-reason: "pure-design stage: the history-store split is a paper design; no mechanism is built"
-content_hash: "749cd41b86576aa68a0b82c783972c7eba1f7f344e018a2f7743996ac5cdde80"
-source_hash: "596180350365a0a59d57ba2b03d86a1de149492d231c6eb35be2c094b09af755"
-lands { covered: "REQ-hist-watermark" }

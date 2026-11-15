@@ -2,7 +2,7 @@
 # proto-message: stipulator.v1.Gap
 
 requirement_id: "REQ-core-simulation-seam"
-reason: "The clause's witnesses are the deterministic-simulation tier's schedules (dst_test.go, dst_fault_test.go, dst_lock_test.go: crash recovery in both sync modes, the failed-barrier latch, disk and file faults, a full disk, bit rot, the lock released by a process crash), which run under the godst toolchain with the dst build tag through scripts/test-dst.sh and gate every change set outside this policy — a coverage cap of this policy, stated."
-content_hash: "d0fa5e8e59e7a424d580265fe13090adfb4dc63b8a5f51348dee9f35cfea18b0"
-source_hash: "d8255b790e340a9aa7ccc75c270be424364c153a4cc1d133a1ee1c5c0cc896eb"
-lands { manual { condition: "the installed stipulator binary links a gofresh release that lists go1.27.1-dst.13 in its toolchain audit (gofresh >= v0.108.1; checked with: go version -m $(command -v stipulator) | grep greatliontech/gofresh) — then the dst-tagged invocation under that toolchain selection enters .stipulator/policy.textproto and the schedules bind" } }
+reason: "deterministic-simulation schedules (dst_test.go, dst_fault_test.go, dst_lock_test.go) run under go1.27.4-dst.17 with -tags dst via scripts/test-dst.sh outside the untagged suite policy"
+content_hash: "3057739330cc3abbdbc03739ee300f5e6502c95492a3f9ae7fb30df01ac2ff15"
+source_hash: "cb3640bef23c41d8038afc04e3271ba8c91b0599abe6c542e49e09c110a5ec0d"
+lands { manual { condition: "gofresh toolchain audit admits go1.27.4-dst.17 testing/internal/testdeps and dst-tagged policy leg binds in Chunk 3" } }

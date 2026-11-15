@@ -1,83 +1,33 @@
 # pando
 
-A single-process, embedded, ordered key-value storage engine for Go:
-copy-on-write B+trees with optional B-epsilon message buffering, over
-memory-mapped fixed-size pages, zero-copy reads, pinned-root snapshots,
-and shadow-paging durability with no log.
+A single-process, embedded, ordered key-value storage engine for Go: copy-on-write B+trees with optional per-tree B-epsilon interior write buffering, fixed 4 KiB allocation units with per-tree `4..64 KiB` node sizes, prefix-compressed restart-group leaves, zero-copy mmap value reads, pinned-root snapshots, and replay-free shadow-paging durability.
 
-Named for the quaking-aspen grove that is one clonal organism — many
-visible trunks, one root system: a copy-on-write organism for a
-copy-on-write engine.
+Named for the quaking-aspen grove that is one clonal organism — many visible trunks, one shared root system.
 
-pando targets two concrete consumers: an authoritative DNS server
-(read-dominated, values served as borrowed wire-format slices) and a
-protobuf database (layered multi-version concurrency control over
-hybrid-logical-clock key suffixes).
+`pando` serves two primary workload families in one engine:
+- **Authoritative DNS (`mindns`):** zero-suffix (`SuffixWidth: 0`) trees, `every-commit` durability, zero-allocation borrowed wire-format reads, `SeekLT` predecessor proofs, sorted bulk `Load`, `DeleteRange`, and `DropTree`.
+- **Versioned database storage (`protodb`):** HLC-suffixed (`SuffixWidth: 13`) MVCC trees, `anchored` sync durability paired with an external WAL, parallel disjoint-scope `UpdateScoped` commits, `EstimateSpan` selectivity estimation, `SetSuffixBounds` cold-subtree skipping, and `BranchBuffered` secondary index trees.
 
-## Status
+## Contracts and tracking
 
-Under construction, most tiers live: pages, pager, copy-on-write tree,
-cursors, the registry and public DB surface (group commit),
-reclamation — pinned snapshots, the retired-page log, free-page reuse,
-DropTree, the anchored sync mode (in-memory commits with durable
-checkpoints) — epsilon buffering (per-tree B-epsilon interior
-buffers with merged scans; an unbuffered tree pays nothing), and
-bulk load (a bottom-up builder writing through map-write windows,
-with large values taking the same path). Crash
-safety is exercised three ways: a fault-injecting vfs sweep, mutation
-testing, and a deterministic-simulation tier (`scripts/test-dst.sh`)
-running the real engine under seed-swept crash schedules. The
-contract lives in
-[docs/specs](docs/specs/overview.md), compiled and verified with
-stipulator; deferred work is tracked in
-[docs/issues](docs/issues/README.md). Measured evidence — winning and
-losing candidates alike — lives in the commit history.
+- Canonical specification: [`docs/specs/overview.md`](docs/specs/overview.md) (compiled and verified via `stipulator`).
+- Deferred follow-ups: [`docs/issues/README.md`](docs/issues/README.md).
 
-## Simulating the engine
+## Deterministic simulation (`godst`)
 
-A consumer's deterministic simulation drives the real engine
-through the host alone — there is no engine hook, and none is
-needed (REQ-core-simulation-seam). The pattern the engine's own
-tier uses, under the godst toolchain (`testing/simulation`, the
-`dst` build tag, cgo off):
+Consumers simulate `pando` unmodified through host-level primitives alone (`REQ-core-simulation-seam`) under the `godst` toolchain (`go1.27.4-dst.17`, `-tags dst`, `CGO_ENABLED=0`):
 
-- Declare a host, give its disk a per-operation latency
-  (`simulation.SlowDisk`) so every commit's I/O spans virtual
-  time, create the store inside it (`Create`; `Open` opens an
-  existing store only) and run the workload on its own goroutine.
-- Place the crash from the test goroutine: sleep to the point the
-  schedule wants — any point after a closure returned and before
-  its Update returned lands inside that commit's I/O, wherever the
-  commit does disk I/O (the clause's rationale says where) — then
-  `simulation.CrashHost`. The clock moves only inside disk
-  operations, so without the disk latency a workload completes at
-  t=0 and no cut lands inside it, and with it a FIXED sleep lands
-  on the same operation of the same commit on every seed: spread
-  the offset across the sweep (the engine's `dstCut` strides one
-  commit's span by the seed's index plus a per-seed jitter) and
-  check after the cut that the workload had not completed. Run
-  each schedule under both crash policies (`CrashTear` off: the
-  durable image alone; on: page-granular subset persistence).
-- Declare a fresh host for the reboot, reopen, and verify against
-  REQ-core-simulation-seam's floors — the clause, not a restatement
-  here, is what to assert.
-- Inject faults with the host's own axes — `FailWriteback` /
-  `HealWriteback`, `FailDisk` / `HealDisk`, `FailFile` / `HealFile`,
-  `LimitDisk` / `UnlimitDisk`, `CorruptFile`, `SlowDisk`, and
-  `simulation.Process` with `simulation.Crash` for a process crash
-  — and verify the answers the clause names.
+- Declare a host (`simulation.Host(name, fn)`), configure disk latency (`simulation.SlowDisk`) so commit writes and barriers span positive virtual time, create the store with `Create`, and run workloads concurrently with scheduled `simulation.CrashHost` cuts across both `CrashTear` modes.
+- Reboot on a fresh host declaration, reopen with `Open`, and assert `REQ-core-simulation-seam`'s durability and consistency floors.
+- Exercise I/O and process-lifecycle fault axes directly via `FailWriteback` / `HealWriteback`, `FailDisk` / `HealDisk`, `FailFile` / `HealFile`, sparse block-accounted `LimitDisk` / `UnlimitDisk`, `CorruptFile`, and `simulation.Process` + `simulation.CrashProcess(host, proc)`.
 
-The engine's tier (`dst_test.go`, `dst_fault_test.go`,
-`dst_lock_test.go`, `scripts/test-dst.sh`) is the worked example of
-each.
+See `dst_test.go`, `dst_fault_test.go`, `dst_lock_test.go`, `dst_create_test.go`, `dst_clone_test.go`, and `scripts/test-dst.sh`.
 
-## Working on it
+## Verification commands
 
+```sh
+go test -count=1 ./...
+go test -race -count=1 ./...
+./scripts/test-dst.sh
+stipulator check
 ```
-stipulator compile        # compile the spec corpus
-stipulator gate           # coverage gate (design-stage gaps declared)
-cd spike && go test ./... # layout/buffer harnesses: oracles + property tests
-```
-
-Benchmarks in `spike/` are decision evidence; see the corresponding
-commit messages for the recorded numbers and the machines they came from.

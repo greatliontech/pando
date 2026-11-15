@@ -2,7 +2,7 @@
 # proto-message: stipulator.v1.Gap
 
 requirement_id: "REQ-strat-amortizer-exclusive"
-reason: "design-stage: the strategy seam contract precedes any strategy implementation; each requirement binds when its first enforcing witness lands"
-content_hash: "0ba6dacc27701210d2765e518596b932ab0f5ef12fad3a8350c99f74a7731341"
-source_hash: "19374f2337a12f85a9757c3a2cb3fda5e0c810b6940bf1d1f40a90d01a994fcb"
+reason: "built; structural proof lands with the witness pass (docs/issues/witness-pass.md)"
+content_hash: "e0cd7544dee3545b76e36c9a1765874d360609361c262b8515bb9a219b89b00a"
+source_hash: "af182b177e88a29434105303a1fd44d8d1364632914c1ef0fad62f23169fc60c"
 lands { covered: "REQ-strat-amortizer-exclusive" }

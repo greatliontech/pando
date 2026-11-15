@@ -13,29 +13,15 @@ import (
 )
 
 // TestEngineGeometryEndToEnd serves per-tree node geometry through the
-// whole engine: trees at exponents 0, 1, 2, and 4 (exactly the 64 KiB
-// domain edge) in one database, written with inline and overflow
-// values, surviving close and reopen, with the leak sweep finding
-// nothing to free (whole-frame reach marking — a head-only mark would
-// sweep live tail units), scrub clean with whole-run unit charges, and
-// a compaction step running to completion.
+// whole engine: trees at exponents 0..4 (up to the 64 KiB domain edge)
+// in one database, written with inline and overflow values, surviving
+// close and reopen, with the leak sweep finding nothing to free
+// (whole-frame reach marking — a head-only mark would sweep live tail
+// units), scrub clean with whole-run unit charges, and a compaction
+// step running to completion.
 func TestEngineGeometryEndToEnd(t *testing.T) {
-	for _, g := range []struct {
-		unit int
-		exps []uint8
-	}{
-		{4096, []uint8{0, 1, 2, 4}}, // exp 4 = the 64 KiB domain edge
-		{2048, []uint8{0, 1, 2, 5}}, // exp 0 = sub-block frames; exp 5 = the edge
-		{1024, []uint8{0, 2, 6}},    // exp 6 = the structural cap = the edge
-	} {
-		t.Run(fmt.Sprintf("unit%d", g.unit), func(t *testing.T) {
-			engineGeometryEndToEnd(t, g.unit, g.exps)
-		})
-	}
-}
-
-func engineGeometryEndToEnd(t *testing.T, unit int, exps []uint8) {
-	db, path := openTemp(t, Options{UnitSize: unit})
+	exps := []uint8{0, 1, 2, 3, 4}
+	db, path := openTemp(t, Options{})
 	name := func(e uint8) string { return fmt.Sprintf("geo%d", e) }
 	oracle := map[string]map[string]string{}
 	if err := db.Update(func(tx *Tx) error {
@@ -162,7 +148,7 @@ func engineGeometryEndToEnd(t *testing.T, unit int, exps []uint8) {
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
-	db2, err := openOrCreate(path, Options{UnitSize: unit})
+	db2, err := openOrCreate(path, Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -340,7 +326,7 @@ func TestNodeConfigCarriesThePolicyBits(t *testing.T) {
 		if cfg.BufferFence != c.fence || cfg.DrainFullest != c.drain {
 			t.Errorf("policy %#x: fence %v drain %v, want %v %v", c.policy, cfg.BufferFence, cfg.DrainFullest, c.fence, c.drain)
 		}
-		if cfg.PageSize != db.p.UnitSize()<<1 || cfg.UnitSize != db.p.UnitSize() || cfg.GroupTarget != 16 || cfg.SuffixWidth != 3 || cfg.SpillDepth != 2 {
+		if cfg.PageSize != db.p.UnitSize()<<1 || cfg.GroupTarget != 16 || cfg.SuffixWidth != 3 || cfg.SpillDepth != 2 {
 			t.Errorf("policy %#x: geometry %+v", c.policy, cfg)
 		}
 	}

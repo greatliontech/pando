@@ -25,10 +25,10 @@ type LeafInterleaved struct{}
 // errIvlEntry is the interleaved leaf's verdict on an entry whose
 // header, key, value or reference does not lie inside the content, or
 // whose delta shares more than its predecessor holds.
-var (
-	errIvlTable = structErr(PageLeafInterleaved, "restart table overruns the content")
-	errIvlEntry = structErr(PageLeafInterleaved, "entry outside the content")
-	errIvlGroup = structErr(PageLeafInterleaved, "group index past the restart table")
+const (
+	errIvlTable structErrString = "type 0x1 page: restart table overruns the content"
+	errIvlEntry structErrString = "type 0x1 page: entry outside the content"
+	errIvlGroup structErrString = "type 0x1 page: group index past the restart table"
 )
 
 func (LeafInterleaved) Type() byte { return PageLeafInterleaved }

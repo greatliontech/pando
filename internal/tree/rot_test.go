@@ -34,7 +34,7 @@ func rotTree(t *testing.T, lc layoutCase, buffered, chained bool, n int) (*memPa
 		}
 		br = node.BranchBuffered{}
 	}
-	m := newMemPager(cfg.PageSize)
+	m := newMemPager()
 	tr := NewWriter(cfg, lc.leaf, br, 0, m, nil)
 	for i := 0; i < n; i++ {
 		if err := tr.Put([]byte(fmt.Sprintf("k%06d", i*3)), []byte(fmt.Sprintf("v%d", i))); err != nil {
@@ -170,7 +170,7 @@ func TestTreeReadersSurviveRot(t *testing.T) {
 // structure's verdict, never a panic.
 func TestMergeCursorAnswersARottedMessageWithAVerdict(t *testing.T) {
 	cfg := node.Config{PageSize: 4096, GroupTarget: 16}
-	mb := newMemPager(cfg.PageSize)
+	mb := newMemPager()
 	tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, 0, mb, nil)
 	for i := 0; i < 4000; i++ {
 		if err := tr.Put([]byte(fmt.Sprintf("k%06d", i)), []byte("v")); err != nil {
@@ -207,7 +207,7 @@ func TestMergeCursorAnswersARottedMessageWithAVerdict(t *testing.T) {
 // the structure's verdict, never a valid position in a wrong leaf.
 func TestCursorStopsOnARottedKidList(t *testing.T) {
 	cfg := node.Config{PageSize: 4096, GroupTarget: 16}
-	mb := newMemPager(cfg.PageSize)
+	mb := newMemPager()
 	tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchPlain{}, 0, mb, nil)
 	for i := 0; i < 4000; i++ {
 		if err := tr.Put([]byte(fmt.Sprintf("k%06d", i)), []byte("v")); err != nil {
@@ -234,7 +234,7 @@ func TestCursorStopsOnARottedKidList(t *testing.T) {
 // the page, never indexed by the spill.
 func TestSidecarShadowOverARottedPageIsAVerdict(t *testing.T) {
 	cfg := node.Config{PageSize: 4096, GroupTarget: 16, SpillDepth: 2}
-	mb := newMemPager(cfg.PageSize)
+	mb := newMemPager()
 	tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, 0, mb, nil)
 	for i := 0; i < 4000; i++ {
 		if err := tr.Put([]byte(fmt.Sprintf("k%06d", i)), []byte("v")); err != nil {
@@ -280,7 +280,7 @@ func TestSidecarShadowRefusesAForeignType(t *testing.T) {
 		{"leaf", node.PageLeafInterleaved},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mb := newMemPager(cfg.PageSize)
+			mb := newMemPager()
 			tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, 0, mb, nil)
 			for i := 0; i < 4000; i++ {
 				if err := tr.Put([]byte(fmt.Sprintf("k%06d", i)), []byte("v")); err != nil {
@@ -325,7 +325,7 @@ func TestSidecarShadowRefusesAForeignType(t *testing.T) {
 func TestAChainLinkedAtUnitZeroIsRefused(t *testing.T) {
 	cfg := node.Config{PageSize: 4096, GroupTarget: 16, SpillDepth: 2}
 	build := func(t *testing.T) (*memPager, *Tree, int) {
-		mb := newMemPager(cfg.PageSize)
+		mb := newMemPager()
 		tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, 0, mb, nil)
 		for i := 0; i < 4000; i++ {
 			if err := tr.Put([]byte(fmt.Sprintf("k%06d", i)), []byte("v")); err != nil {
@@ -366,7 +366,7 @@ func TestAChainLinkedAtUnitZeroIsRefused(t *testing.T) {
 		// the walk hands the hook that child's id with the verdict
 		// naming it and the link, once, and goes on — the child's own
 		// children and the root's other children are reached.
-		mb := newMemPager(cfg.PageSize)
+		mb := newMemPager()
 		tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, 0, mb, nil)
 		for i := 0; i < 60000; i++ {
 			if err := tr.Put([]byte(fmt.Sprintf("k%06d", i)), bytes.Repeat([]byte{'v'}, 100)); err != nil {
@@ -519,19 +519,20 @@ func TestAChainLinkedAtUnitZeroIsRefused(t *testing.T) {
 // unit count for a key reference whose length rotted to or below
 // the inline threshold: the head alone. The wrapped subtraction
 // cancels back to one unit only while the threshold is below the
-// unit size; at a multi-unit frame — a 4 KiB node over 1 KiB units,
-// its threshold near 2 KiB — it names a count no walk could finish.
+// 4 KiB unit size; at a multi-unit frame — a 16 KiB node over 4 KiB
+// units, its threshold above 4 KiB — it names a count no walk could
+// finish.
 func TestKeyExtentRunUnitsClampsBelowTheThreshold(t *testing.T) {
-	tr := &Tree{unitSize: 1024, inlineT: 1990}
-	if raw := node.ExtentRunUnits(tr.unitSize, uint64(1)-uint64(tr.inlineT)); raw < 1<<40 {
+	tr := &Tree{inlineT: 8150}
+	if raw := node.ExtentRunUnits(uint64(1) - uint64(tr.inlineT)); raw < 1<<40 {
 		t.Fatalf("fixture: the unclamped count at this geometry is %d, not the wrapped count the clamp exists for", raw)
 	}
-	for _, l := range []uint32{0, 1, 1990} {
+	for _, l := range []uint32{0, 1, 8150} {
 		if got := tr.keyExtRunUnits(node.KeyExtentRef{Page: 7, Len: l}); got != 1 {
 			t.Fatalf("Len %d: %d units, want the head alone", l, got)
 		}
 	}
-	if got := tr.keyExtRunUnits(node.KeyExtentRef{Page: 7, Len: 1990 + 1025}); got != 3 {
+	if got := tr.keyExtRunUnits(node.KeyExtentRef{Page: 7, Len: 8150 + 4097}); got != 3 {
 		t.Fatalf("a well-formed reference: %d units, want 3", got)
 	}
 }
@@ -545,7 +546,7 @@ func TestKeyExtentRunUnitsClampsBelowTheThreshold(t *testing.T) {
 func TestRetirementRefusesARottedExtentLength(t *testing.T) {
 	cfg := node.Config{PageSize: 4096, GroupTarget: 16}
 	t.Run("value-extent-past-the-readable-extent", func(t *testing.T) {
-		m := newMemPager(cfg.PageSize)
+		m := newMemPager()
 		tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchPlain{}, 0, m, nil)
 		big := bytes.Repeat([]byte{'v'}, 6000) // past the inline threshold: an extent
 		if err := tr.Put([]byte("k"), big); err != nil {
@@ -569,7 +570,7 @@ func TestRetirementRefusesARottedExtentLength(t *testing.T) {
 		}
 	})
 	t.Run("value-extent-under-a-range-delete", func(t *testing.T) {
-		m := newMemPager(cfg.PageSize)
+		m := newMemPager()
 		tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchPlain{}, 0, m, nil)
 		big := bytes.Repeat([]byte{'v'}, 6000)
 		if err := tr.Put([]byte("k"), big); err != nil {
@@ -595,7 +596,7 @@ func TestRetirementRefusesARottedExtentLength(t *testing.T) {
 		}
 	})
 	t.Run("value-extent-and-head-rotted-alike", func(t *testing.T) {
-		m := newMemPager(cfg.PageSize)
+		m := newMemPager()
 		tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchPlain{}, 0, m, nil)
 		big := bytes.Repeat([]byte{'v'}, 6000)
 		if err := tr.Put([]byte("k"), big); err != nil {
@@ -626,7 +627,7 @@ func TestRetirementRefusesARottedExtentLength(t *testing.T) {
 		}
 	})
 	t.Run("key-extent-below-the-threshold", func(t *testing.T) {
-		m := newMemPager(cfg.PageSize)
+		m := newMemPager()
 		tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchPlain{}, 0, m, nil)
 		long := bytes.Repeat([]byte{'q'}, 3000)
 		if err := tr.Put(long, []byte("v")); err != nil {
@@ -658,7 +659,7 @@ func TestRetirementRefusesARottedExtentLength(t *testing.T) {
 // the walk goes on to its siblings.
 func TestAMalformedLeafHandsOutNoPage(t *testing.T) {
 	cfg := node.Config{PageSize: 4096, GroupTarget: 16}
-	mb := newMemPager(cfg.PageSize)
+	mb := newMemPager()
 	tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchPlain{}, 0, mb, nil)
 	for i := 0; i < 2000; i++ {
 		if err := tr.Put([]byte(fmt.Sprintf("k%06d", i)), bytes.Repeat([]byte{'v'}, 100)); err != nil {
@@ -710,7 +711,7 @@ func TestAMalformedLeafHandsOutNoPage(t *testing.T) {
 // strict drop retires them, and the tree is left empty.
 func TestDropLenientRetiresAMalformedPageItself(t *testing.T) {
 	cfg := node.Config{PageSize: 4096, GroupTarget: 16}
-	mb := newMemPager(cfg.PageSize)
+	mb := newMemPager()
 	tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchPlain{}, 0, mb, nil)
 	for i := 0; i < 2000; i++ {
 		if err := tr.Put([]byte(fmt.Sprintf("k%06d", i)), bytes.Repeat([]byte{'v'}, 100)); err != nil {
@@ -762,7 +763,7 @@ func TestDropLenientRetiresAMalformedPageItself(t *testing.T) {
 func TestDropLenientSkipsWhatTheJudgeRejectsAndTheRoot(t *testing.T) {
 	build := func(t *testing.T) (*Tree, *memPager, node.UnitID, node.UnitID) {
 		cfg := node.Config{PageSize: 4096, GroupTarget: 16}
-		mb := newMemPager(cfg.PageSize)
+		mb := newMemPager()
 		mb.judgeErr = map[node.UnitID]error{}
 		tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchPlain{}, 0, mb, nil)
 		for i := 0; i < 2000; i++ {
@@ -827,7 +828,7 @@ func TestDropLenientSkipsWhatTheJudgeRejectsAndTheRoot(t *testing.T) {
 // the cycle's lap, never descended twice.
 func TestDropLenientRetiresEachFrameOnceUnderACycle(t *testing.T) {
 	cfg := node.Config{PageSize: 4096, GroupTarget: 16}
-	mb := newMemPager(cfg.PageSize)
+	mb := newMemPager()
 	tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchPlain{}, 0, mb, nil)
 	for i := 0; i < 2000; i++ {
 		if err := tr.Put([]byte(fmt.Sprintf("k%06d", i)), bytes.Repeat([]byte{'v'}, 100)); err != nil {
@@ -892,7 +893,7 @@ func TestDropLenientRetiresEachFrameOnceUnderACycle(t *testing.T) {
 func TestDropLenientNeverRetiresARejectedSidecar(t *testing.T) {
 	cfg := node.Config{PageSize: 4096, GroupTarget: 16, SpillDepth: 2}
 	build := func(t *testing.T) (*memPager, *Tree, node.UnitID) {
-		mb := newMemPager(cfg.PageSize)
+		mb := newMemPager()
 		mb.judgeErr = map[node.UnitID]error{}
 		tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, 0, mb, nil)
 		for i := 0; i < 4000; i++ {
@@ -964,7 +965,7 @@ func TestDropLenientNeverRetiresARejectedSidecar(t *testing.T) {
 // with its run, never twice.
 func TestDropLenientReportsARejectedFrameOnce(t *testing.T) {
 	cfg := node.Config{PageSize: 4096, GroupTarget: 16}
-	mb := newMemPager(cfg.PageSize)
+	mb := newMemPager()
 	mb.judgeErr = map[node.UnitID]error{}
 	tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchPlain{}, 0, mb, nil)
 	for i := 0; i < 2000; i++ {
@@ -1011,7 +1012,7 @@ func TestDropLenientReportsARejectedFrameOnce(t *testing.T) {
 func TestDropRefusesAUnitNamedTwice(t *testing.T) {
 	build := func(t *testing.T) (*memPager, *Tree, node.UnitID, node.UnitID) {
 		cfg := node.Config{PageSize: 4096, GroupTarget: 16}
-		mb := newMemPager(cfg.PageSize)
+		mb := newMemPager()
 		tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchPlain{}, 0, mb, nil)
 		big := bytes.Repeat([]byte{'v'}, 3000)
 		for _, k := range []string{"a", "b"} {
@@ -1081,7 +1082,7 @@ func TestDropRefusesAUnitNamedTwice(t *testing.T) {
 // below it (REQ-reclaim-drop-tree's cost clause).
 func TestDropOfATailTreeAllocatesByItsOwnSize(t *testing.T) {
 	cfg := node.Config{PageSize: 4096, GroupTarget: 16}
-	mb := newMemPager(cfg.PageSize)
+	mb := newMemPager()
 	// The small tree's pages sit past sixteen million units of file:
 	// the frontier advanced, the arena below never touched.
 	mb.next += 1 << 24

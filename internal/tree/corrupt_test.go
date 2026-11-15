@@ -14,7 +14,7 @@ import (
 // depth, returning the pager and root.
 func buildSmallTree(t *testing.T, cfg node.Config, lc layoutCase, n int) (*memPager, *Tree) {
 	t.Helper()
-	m := newMemPager(cfg.PageSize)
+	m := newMemPager()
 	tr := NewWriter(cfg, lc.leaf, lc.branch, 0, m, nil)
 	for i := 0; i < n; i++ {
 		if err := tr.Put([]byte(fmt.Sprintf("key-%06d", i)), []byte(fmt.Sprintf("val-%d", i))); err != nil {
@@ -114,7 +114,7 @@ func TestExtentCorruption(t *testing.T) {
 	cfg := node.Config{PageSize: 4096, GroupTarget: 16, InlineT: 64, Checksums: true}
 
 	build := func(t *testing.T) (*memPager, *Tree, []byte, node.UnitID) {
-		m := newMemPager(cfg.PageSize)
+		m := newMemPager()
 		tr := NewWriter(cfg, lc.leaf, lc.branch, 0, m, nil)
 		bigKey := append(bytes.Repeat([]byte{'K'}, 200), []byte("-tail")...)
 		bigVal := bytes.Repeat([]byte{0x5a}, 6000)
@@ -206,7 +206,7 @@ func TestByteBalancedSplit(t *testing.T) {
 	for _, lc := range layoutCases()[:2] {
 		t.Run(lc.name, func(t *testing.T) {
 			cfg := node.Config{PageSize: 4096, GroupTarget: 16}
-			m := newMemPager(cfg.PageSize)
+			m := newMemPager()
 			tr := NewWriter(cfg, lc.leaf, lc.branch, 0, m, nil)
 			oracle := map[string]string{}
 			// Alternate tiny and near-threshold entries; interleave the
@@ -240,7 +240,7 @@ func TestByteBalancedSplit(t *testing.T) {
 func TestPoisonedAbortOnly(t *testing.T) {
 	lc := layoutCases()[0]
 	cfg := node.Config{PageSize: 4096, GroupTarget: 16, InlineT: 64, Checksums: true}
-	m := newMemPager(cfg.PageSize)
+	m := newMemPager()
 	tr := NewWriter(cfg, lc.leaf, lc.branch, 0, m, nil)
 	bigKey := append(bytes.Repeat([]byte{'K'}, 200), []byte("-tail")...)
 	if err := tr.Put(bigKey, []byte("v")); err != nil {
@@ -310,7 +310,7 @@ func TestOverflowExtentFailureSurfaces(t *testing.T) {
 
 	// Merge cursor: corrupt an overflow separator's extent head on a
 	// buffered tree; every positioning op must fail loudly.
-	mb := newMemPager(cfg.PageSize)
+	mb := newMemPager()
 	tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, 0, mb, nil)
 	for i := 0; i < 3000; i++ {
 		if err := tr.Put([]byte(pad+fmt.Sprintf("/%06d", i)), []byte("v")); err != nil {
@@ -364,7 +364,7 @@ func TestOverflowExtentFailureSurfaces(t *testing.T) {
 
 	// Write path: a tied overflow split whose materialize must read a
 	// corrupt extent errors and poisons.
-	mp := newMemPager(cfg.PageSize)
+	mp := newMemPager()
 	wr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchPlain{}, 0, mp, nil)
 	long := strings.Repeat("W", 200)
 	for i := 0; i < 40; i++ {
@@ -424,7 +424,7 @@ func TestOverflowExtentFailureSurfaces(t *testing.T) {
 func TestOverflowDescendTieFailureSurfaces(t *testing.T) {
 	cfg := node.Config{PageSize: 4096, GroupTarget: 16, InlineT: 64}
 	longPrefix := "L" + strings.Repeat("Q", 70)
-	mb := newMemPager(cfg.PageSize)
+	mb := newMemPager()
 	tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, 0, mb, nil)
 	for i := 0; i < 1500; i++ {
 		if err := tr.Put([]byte(fmt.Sprintf("A%04d", i)), []byte("v")); err != nil {
@@ -507,7 +507,7 @@ func TestOverflowDescendTieFailureSurfaces(t *testing.T) {
 func TestOverflowBackwardTieFailureSurfaces(t *testing.T) {
 	cfg := node.Config{PageSize: 4096, GroupTarget: 4, InlineT: 64}
 	longPrefix := "L" + strings.Repeat("Q", 70)
-	mb := newMemPager(cfg.PageSize)
+	mb := newMemPager()
 	tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, 0, mb, nil)
 	for i := 0; i < 400; i++ {
 		if err := tr.Put([]byte(longPrefix+fmt.Sprintf("%04d", i)), []byte("v")); err != nil {
@@ -636,7 +636,7 @@ func TestMergeCursorRefusesForeignChild(t *testing.T) {
 	build := func(t *testing.T) fixture {
 		t.Helper()
 		cfg := node.Config{PageSize: 4096, GroupTarget: 16, SpillDepth: 1}
-		m := newMemPager(cfg.PageSize)
+		m := newMemPager()
 		tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, 0, m, nil)
 		for i := 0; i < 2000; i++ {
 			if err := tr.Put([]byte(fmt.Sprintf("key-%06d", i)), []byte(fmt.Sprintf("val-%d", i))); err != nil {
@@ -737,7 +737,7 @@ func TestMergeCursorRefusesForeignChild(t *testing.T) {
 // from it.
 func TestSidecarFetchRefusesForeignPage(t *testing.T) {
 	cfg := node.Config{PageSize: 4096, GroupTarget: 16, SpillDepth: 1}
-	m := newMemPager(cfg.PageSize)
+	m := newMemPager()
 	tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, 0, m, nil)
 	bb := node.BranchBuffered{}
 	var sid node.UnitID
@@ -770,7 +770,7 @@ func TestSidecarFetchRefusesForeignPage(t *testing.T) {
 // bounds that would prune or admit the wrong subtrees silently.
 func TestBoundsRecomputeRefusesForeignChild(t *testing.T) {
 	cfg := node.Config{PageSize: 4096, GroupTarget: 16, SuffixWidth: 8}
-	m := newMemPager(cfg.PageSize)
+	m := newMemPager()
 	tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchSegregated{}, 0, m, nil)
 	for i := 0; i < 2000; i++ {
 		if err := tr.Put([]byte(fmt.Sprintf("key-%06d", i)), []byte(fmt.Sprintf("val-%d", i))); err != nil {

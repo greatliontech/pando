@@ -4,6 +4,8 @@ import (
 	"errors"
 	"io/fs"
 	"os"
+
+	"github.com/greatliontech/pando/internal/pager"
 )
 
 // openOrCreate is the fixtures' store: a fresh file — an empty
@@ -12,15 +14,19 @@ import (
 // whose own contracts (Open never creates, Create refuses what
 // exists) their own tests pin.
 func openOrCreate(path string, opt Options) (*DB, error) {
-	if opt.vfs != nil {
-		size, err := opt.vfs.Size()
+	return openOrCreateWithVFS(path, opt, nil)
+}
+
+func openOrCreateWithVFS(path string, opt Options, vfs pager.VFS) (*DB, error) {
+	if vfs != nil {
+		size, err := vfs.Size()
 		if err != nil {
 			return nil, err
 		}
 		if size == 0 {
-			return Create(path, opt, nil)
+			return createWithVFS(path, opt, vfs, nil)
 		}
-		return Open(path, opt)
+		return openWithVFS(path, opt, vfs)
 	}
 	if _, err := os.Stat(path); errors.Is(err, fs.ErrNotExist) {
 		return Create(path, opt, nil)

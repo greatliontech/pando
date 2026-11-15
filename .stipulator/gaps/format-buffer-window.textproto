@@ -3,6 +3,6 @@
 
 requirement_id: "REQ-format-buffer-window"
 reason: "built; the witness pass (docs/issues/witness-pass.md) binds the suite and settles the witness class"
-content_hash: "c769b1f320370fd69f9bcecc108103428196fccbe88750c7582b947e568e9afd"
-source_hash: "d17c205d605462c99cf597ec0a6c8d238309527d062fdba34c1c2b04b45c0043"
+content_hash: "33875987ed512b9e2a1038dff74529da991a36c06dd7744b332643f1ff748174"
+source_hash: "d7eb90b7601e35cb003eae10372becb5d5973379a865480c032ae6b224fd4062"
 lands { covered: "REQ-format-buffer-window" }

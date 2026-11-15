@@ -72,7 +72,7 @@ func branchChains(t *testing.T, tr *Tree) map[node.UnitID][]node.UnitID {
 func TestSidecarChainBound(t *testing.T) {
 	const depth = 3
 	cfg := node.Config{PageSize: 4096, GroupTarget: 16, SpillDepth: depth}
-	m := newMemPager(cfg.PageSize)
+	m := newMemPager()
 	tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, 0, m, nil)
 	rng := rand.New(rand.NewPCG(0xC4A1, 9))
 	deepest := 0
@@ -103,7 +103,7 @@ func TestSidecarChainBound(t *testing.T) {
 // only the head leaks the tail from reclamation.
 func TestDrainRetiresWholeChain(t *testing.T) {
 	cfg := node.Config{PageSize: 4096, GroupTarget: 16, SpillDepth: 3}
-	m := newMemPager(cfg.PageSize)
+	m := newMemPager()
 	tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, 0, m, nil)
 	rng := rand.New(rand.NewPCG(0xD5A1, 4))
 	put := func(n int) {

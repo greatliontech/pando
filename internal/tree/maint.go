@@ -36,7 +36,7 @@ func (t *Tree) Reach(page func(head node.UnitID, units int), run func(head node.
 			run(ke.Page, t.keyExtRunUnits(ke))
 		},
 		valExt: func(ve node.ExtentRef) {
-			run(ve.Page, node.ExtentRunUnits(t.unitSize, ve.Len))
+			run(ve.Page, node.ExtentRunUnits(ve.Len))
 		},
 	})
 }
@@ -51,7 +51,7 @@ func (t *Tree) keyExtRunUnits(ke node.KeyExtentRef) int {
 	if !ok {
 		return 1
 	}
-	return node.ExtentRunUnits(t.unitSize, tail)
+	return node.ExtentRunUnits(tail)
 }
 
 // ReachRecords is the verifying Reach: page judges every node frame
@@ -82,7 +82,7 @@ func (t *Tree) ReachRecords(page func(head node.UnitID, units int) error, run fu
 			run(ke.Page, t.keyExtRunUnits(ke))
 		},
 		valExt: func(ve node.ExtentRef) {
-			run(ve.Page, node.ExtentRunUnits(t.unitSize, ve.Len))
+			run(ve.Page, node.ExtentRunUnits(ve.Len))
 		},
 		leafPage:   leaf,
 		unreadable: unreadable,
@@ -605,7 +605,7 @@ func (rw *reloWalk) remapExtents(id node.UnitID, isLeaf bool, shadow func() erro
 		// Any overlap with a window relocates the whole run — a
 		// straddling run's followers sit inside even when its head
 		// does not.
-		if end := page + node.UnitID(node.ExtentRunUnits(t.unitSize, content)); node.Overlaps(rw.wins, page, end) {
+		if end := page + node.UnitID(node.ExtentRunUnits(content)); node.Overlaps(rw.wins, page, end) {
 			if _, ok := rw.seen[page]; !ok {
 				rw.seen[page] = struct{}{}
 				rw.items = append(rw.items, relocItem{page, content})
@@ -677,7 +677,7 @@ func (rw *reloWalk) copyRuns(each func(func(page node.UnitID, content uint64))) 
 		if failed != nil || rw.stopped {
 			return
 		}
-		n := node.ExtentRunUnits(t.unitSize, content)
+		n := node.ExtentRunUnits(content)
 		if !rw.spend(n) {
 			return
 		}

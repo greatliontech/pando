@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"strings"
 
 	"github.com/greatliontech/pando/internal/node"
 	"github.com/greatliontech/pando/internal/tree"
@@ -19,15 +18,6 @@ var ErrTreeExists = errors.New("pando: tree already exists")
 
 // ErrReadOnly reports a mutation through a read-only transaction.
 var ErrReadOnly = errors.New("pando: read-only transaction")
-
-// ErrReservedName refuses a tree name carrying the byte 0x00: such
-// names are the engine's own (REQ-core-reserved-names) — a consumer
-// can neither create nor open one, and enumeration omits them.
-var ErrReservedName = errors.New("pando: tree name carries the reserved byte 0x00")
-
-// reservedName reports whether name is in the engine's reserved form:
-// any name carrying the byte 0x00.
-func reservedName(name string) bool { return strings.IndexByte(name, 0) >= 0 }
 
 // ErrUnsorted reports a bulk-load source that yielded a key not
 // strictly above its predecessor.
@@ -109,11 +99,9 @@ type TreeConfig struct {
 	Drain DrainPolicy
 
 	// NodeSizeExp declares the tree's node size as
-	// UnitSize x 2^NodeSizeExp bytes (REQ-format-node-geometry) — the
-	// per-tree geometry axis. 0 = single-unit nodes, the default.
-	// The node size is capped at 64 KiB (the in-node offset domain),
-	// so the legal exponent range depends on the database's unit:
-	// CreateTree refuses a size beyond the domain.
+	// 4096 x 2^NodeSizeExp bytes (REQ-format-node-geometry), in the
+	// range 0..4 (4..64 KiB). 0 = single-unit 4 KiB nodes, the
+	// default. CreateTree refuses an exponent > 4.
 	NodeSizeExp uint8
 }
 
@@ -290,7 +278,7 @@ func (tx *Tx) reset(db *DB, r tree.PageReader, w tree.PageWriter, regRoot node.U
 // tree, a transaction's or the maintenance passes', is built here.
 func (db *DB) resetRegistry(t *tree.Tree, root node.UnitID, r tree.PageReader, w tree.PageWriter) {
 	regLeaf, regBranch := tree.RegistryLayouts()
-	cfg := tree.RegistryConfig(db.p.UnitSize(), db.p.Checksums())
+	cfg := tree.RegistryConfig(db.p.Checksums())
 	if w != nil {
 		t.ResetWriter(cfg, regLeaf, regBranch, root, w, &db.regUnits)
 		return
@@ -511,14 +499,44 @@ func (tx *Tx) resolve(name string) (catEntry, error) {
 	return ent, nil
 }
 
-// Trees enumerates, in byte order, the consumer-openable tree names in
-// the range [lo, hi) — a nil lo starts at the first name, a nil hi runs
-// to the last — from the same state the transaction's reads observe:
-// the committed state it started from with its own creates and drops
-// applied, on every transaction kind (REQ-core-tree-enumeration).
-// Names in the engine's reserved form are omitted. The names are owned
+// Trees enumerates, in byte order, the tree names in the range [lo, hi)
+// — a nil lo starts at the first name, a nil hi runs to the last — from
+// the same state the transaction's reads observe: the committed state
+// it started from with its own creates and drops applied, on every
+// transaction kind (REQ-core-tree-enumeration). The names are owned
 // copies. The cost is proportional to the trees in range.
-func (tx *Tx) Trees(lo, hi []byte) ([]string, error) { return tx.trees(lo, hi, false) }
+func (tx *Tx) Trees(lo, hi []byte) ([]string, error) {
+	var names []string
+	err := walkRegistry(&tx.reg, lo, hi, func(name string, _ []byte) error {
+		// A serial transaction's registry already reflects its drops
+		// (and a drop's re-creation puts the key back); a deferred-
+		// registry transaction reads the committed root and carries
+		// its drops and creates as intents, applied here.
+		if tx.deferRegistry && tx.wasDropped(name) {
+			return nil
+		}
+		names = append(names, name)
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if tx.deferRegistry {
+		for _, name := range tx.created {
+			if (lo != nil && name < string(lo)) || (hi != nil && name >= string(hi)) {
+				continue
+			}
+			if _, ok := tx.open[name]; !ok {
+				continue // created, then dropped again in this transaction
+			}
+			if !slices.Contains(names, name) {
+				names = append(names, name)
+			}
+		}
+		slices.Sort(names)
+	}
+	return names, nil
+}
 
 // walkRegistry is the one walk over a registry tree: every record
 // with a name in [lo, hi) — nil bounds open-ended — in byte order,
@@ -545,59 +563,8 @@ func walkRegistry(reg *tree.Tree, lo, hi []byte, f func(name string, raw []byte)
 	return c.Err()
 }
 
-// trees is Trees with the reserved names included when all is set —
-// the maintenance loop's walk, which serves every tree the registry
-// holds.
-func (tx *Tx) trees(lo, hi []byte, all bool) ([]string, error) {
-	var names []string
-	err := walkRegistry(&tx.reg, lo, hi, func(name string, _ []byte) error {
-		if !all && reservedName(name) {
-			return nil
-		}
-		// A serial transaction's registry already reflects its drops
-		// (and a drop's re-creation puts the key back); a deferred-
-		// registry transaction reads the committed root and carries
-		// its drops and creates as intents, applied here.
-		if tx.deferRegistry && tx.wasDropped(name) {
-			return nil
-		}
-		names = append(names, name)
-		return nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	if tx.deferRegistry {
-		for _, name := range tx.created {
-			if (lo != nil && name < string(lo)) || (hi != nil && name >= string(hi)) || (!all && reservedName(name)) {
-				continue
-			}
-			if _, ok := tx.open[name]; !ok {
-				continue // created, then dropped again in this transaction
-			}
-			if !slices.Contains(names, name) {
-				names = append(names, name)
-			}
-		}
-		slices.Sort(names)
-	}
-	return names, nil
-}
-
-// Tree opens an existing named tree. A name in the engine's reserved
-// form is refused (REQ-core-reserved-names); the engine's own walks
-// open through tree, which serves every registry entry.
+// Tree opens an existing named tree.
 func (tx *Tx) Tree(name string) (*Tree, error) {
-	if reservedName(name) {
-		return nil, fmt.Errorf("%w: %q", ErrReservedName, name)
-	}
-	return tx.tree(name)
-}
-
-// tree is Tree without the reserved-name gate: the open the
-// maintenance loop's walks use, since a reserved-form tree is a tree
-// like any other to the engine.
-func (tx *Tx) tree(name string) (*Tree, error) {
 	if _, ok := tx.open[name]; !ok && tx.wasDropped(name) {
 		return nil, fmt.Errorf("%w: %q", ErrTreeNotFound, name)
 	}
@@ -617,9 +584,6 @@ func (tx *Tx) tree(name string) (*Tree, error) {
 func (tx *Tx) CreateTree(name string, cfg TreeConfig) (*Tree, error) {
 	if err := tx.writable("create", name); err != nil {
 		return nil, err
-	}
-	if reservedName(name) {
-		return nil, fmt.Errorf("%w: %q", ErrReservedName, name)
 	}
 	if _, open := tx.open[name]; open {
 		return nil, fmt.Errorf("%w: %q", ErrTreeExists, name)
@@ -646,7 +610,7 @@ func (tx *Tx) CreateTree(name string, cfg TreeConfig) (*Tree, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := geometryDomainCheck(tx.db.p.UnitSize(), cfg.NodeSizeExp); err != nil {
+	if err := geometryDomainCheck(cfg.NodeSizeExp); err != nil {
 		return nil, fmt.Errorf("pando: %v", err)
 	}
 	rec := tree.RegRecord{

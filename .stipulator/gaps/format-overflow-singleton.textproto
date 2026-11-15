@@ -3,6 +3,6 @@
 
 requirement_id: "REQ-format-overflow-singleton"
 reason: "built; the witness pass (docs/issues/witness-pass.md) binds the suite and settles the witness class"
-content_hash: "04374ef264e09e300dd651aec2d50e4152a496b1b6ae7d55a91a7c945bdf8c21"
-source_hash: "226515ca97a3c25ebf6f497eed1ec6a165d2849f6e1f8b1bd10f1e5f794b40bf"
+content_hash: "5c853e7bea536cc1df13aa245473677404d4e24098e8fa0342557cf5e92a019f"
+source_hash: "d811cb2b9d408f45fea900ff5c122e3da0d44b59e4f6dd4918a529339e6d320f"
 lands { covered: "REQ-format-overflow-singleton" }

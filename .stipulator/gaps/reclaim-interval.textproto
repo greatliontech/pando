@@ -3,6 +3,6 @@
 
 requirement_id: "REQ-reclaim-interval"
 reason: "Enforced today by example pins (TestPinAwareReuse and siblings); the invariant tier's property witness lands with the corpus-wide witness pass."
-content_hash: "295b62735bfa3ab3c41e736a3964fbfccc43f7a1b20058278b647240fccac264"
-source_hash: "c38fc3713fc8ceee04b002b0a522f7e91a8641a855dc375d07da519214d77d9b"
+content_hash: "23d99e1a96d0ad9fa79a379cf906fa13c94aafaf3aef51352ffceb9e206f5783"
+source_hash: "c34e4d6c1c8367a620491093cfcbdcabde59c24110aecef10390e911106cae97"
 lands { covered: "REQ-reclaim-interval" }

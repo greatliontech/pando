@@ -20,26 +20,22 @@ import (
 // that allocates there — and every update co-batched with the one
 // that grew the store fails with ErrNoSpace, nothing latches, the
 // store holds none of the batch's writes, and the next batch commits
-// once the disk has room again. Both write paths run: whole-block
-// units and sub-block units, whose blocks are composed before the
-// one write.
+// once the disk has room again.
 func TestDiskRefusalFailsTheBatchAndLatchesNothing(t *testing.T) {
 	for _, arm := range []struct {
 		name   string
-		unit   int
 		refuse func(fv *faultVFS, on bool)
 	}{
-		{"slab-write-unit-4096", 4096, func(fv *faultVFS, on bool) { fv.failWrites.Store(on) }},
-		{"slab-write-unit-1024", 1024, func(fv *faultVFS, on bool) { fv.failWrites.Store(on) }},
-		{"data-barrier", 4096, func(fv *faultVFS, on bool) { fv.failSyncSpace.Store(on) }},
+		{"slab-write", func(fv *faultVFS, on bool) { fv.failWrites.Store(on) }},
+		{"data-barrier", func(fv *faultVFS, on bool) { fv.failSyncSpace.Store(on) }},
 	} {
 		t.Run(arm.name, func(t *testing.T) {
-			diskRefusalFailsTheBatch(t, arm.unit, arm.refuse)
+			diskRefusalFailsTheBatch(t, arm.refuse)
 		})
 	}
 }
 
-func diskRefusalFailsTheBatch(t *testing.T, unit int, refuse func(fv *faultVFS, on bool)) {
+func diskRefusalFailsTheBatch(t *testing.T, refuse func(fv *faultVFS, on bool)) {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "db")
 	osv, err := pager.CreateOSVFS(path)
@@ -47,7 +43,7 @@ func diskRefusalFailsTheBatch(t *testing.T, unit int, refuse func(fv *faultVFS, 
 		t.Fatal(err)
 	}
 	fv := &faultVFS{VFS: osv}
-	db, err := openOrCreate(path, Options{vfs: fv, UnitSize: unit})
+	db, err := openOrCreateWithVFS(path, Options{}, fv)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -112,7 +108,7 @@ func diskRefusalFailsTheBatch(t *testing.T, unit int, refuse func(fv *faultVFS, 
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
-	db, err = openOrCreate(path, Options{UnitSize: unit})
+	db, err = openOrCreate(path, Options{})
 	if err != nil {
 		t.Fatalf("reopen after the refusal: %v", err)
 	}
@@ -140,7 +136,7 @@ func TestSlotBarrierRefusalLatchesWithItsCause(t *testing.T) {
 		t.Fatal(err)
 	}
 	fv := &faultVFS{VFS: osv}
-	db, err := openOrCreate(path, Options{vfs: fv})
+	db, err := openOrCreateWithVFS(path, Options{}, fv)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -196,7 +192,7 @@ func TestCreationRefusalLeavesNoResidue(t *testing.T) {
 			}
 			fv := &faultVFS{VFS: osv}
 			arm.refuse(fv)
-			db, err := Create(path, Options{vfs: fv}, nil)
+			db, err := createWithVFS(path, Options{}, fv, nil)
 			if err == nil {
 				db.Close()
 				t.Fatal("a creation the disk refused opened")
@@ -229,7 +225,7 @@ func TestCreationRefusalLeavesNoResidue(t *testing.T) {
 		fv := &faultVFS{VFS: osv}
 		fv.failWrites.Store(true) // the slot write is refused: nothing valid is ever written
 		fv.failRemove.Store(true) // the undo is refused
-		db, err := Create(path, Options{vfs: fv}, nil)
+		db, err := createWithVFS(path, Options{}, fv, nil)
 		if err == nil {
 			db.Close()
 			t.Fatal("a creation the disk refused opened")
@@ -290,7 +286,7 @@ func TestRecoveryRefusalFailsTheOpen(t *testing.T) {
 			}
 			fv := &faultVFS{VFS: osv}
 			arm.refuse(fv)
-			db, err = openOrCreate(path, Options{vfs: fv})
+			db, err = openOrCreateWithVFS(path, Options{}, fv)
 			if err == nil {
 				db.Close()
 				t.Fatal("a recovery the disk refused opened")

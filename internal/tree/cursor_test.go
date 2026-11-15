@@ -135,7 +135,7 @@ func TestCursorOracle(t *testing.T) {
 			t.Run(lc.name+"/"+sh.name, func(t *testing.T) {
 				rng := rand.New(rand.NewPCG(0xC0C0, uint64(len(lc.name)*7+len(sh.name))))
 				cfg := sh.cfg()
-				m := newMemPager(cfg.PageSize)
+				m := newMemPager()
 				oracle := map[string]string{}
 				tr := NewWriter(cfg, lc.leaf, lc.branch, 0, m, nil)
 				for i := 0; i < 1200; i++ {
@@ -169,7 +169,7 @@ func TestCursorOracle(t *testing.T) {
 func TestCursorEmptyTree(t *testing.T) {
 	lc := layoutCases()[0]
 	cfg := node.Config{PageSize: 4096, GroupTarget: 16}
-	m := newMemPager(cfg.PageSize)
+	m := newMemPager()
 	rd := NewReader(cfg, lc.leaf, lc.branch, 0, m)
 	cur := rd.Cursor()
 	if cur.First() || cur.Last() || cur.SeekGE([]byte("x")) || cur.SeekLT([]byte("x")) || cur.Next() || cur.Prev() {
@@ -215,7 +215,7 @@ func TestCursorInvalidation(t *testing.T) {
 func TestCursorMaterializationChokePoint(t *testing.T) {
 	lc := layoutCases()[0]
 	cfg := node.Config{PageSize: 4096, GroupTarget: 16, InlineT: 64, Checksums: true}
-	m := newMemPager(cfg.PageSize)
+	m := newMemPager()
 	tr := NewWriter(cfg, lc.leaf, lc.branch, 0, m, nil)
 	bigKey := append(bytes.Repeat([]byte{'K'}, 200), []byte("-tail")...)
 	if err := tr.Put(bigKey, []byte("v")); err != nil {
@@ -264,7 +264,7 @@ func TestNextLogical(t *testing.T) {
 			// walk's conservative restart landing (an overflow restart is
 			// never trusted as a version; the decoded re-check decides).
 			cfg := node.Config{PageSize: 4096, GroupTarget: 16, SuffixWidth: w, InlineT: 64}
-			m := newMemPager(cfg.PageSize)
+			m := newMemPager()
 			tr := NewWriter(cfg, lc.leaf, lc.branch, 0, m, nil)
 			var all []string
 			suffix := func(v uint64) []byte {
@@ -412,7 +412,7 @@ func TestNextLogicalSpansLeaves(t *testing.T) {
 	const w = 12
 	lc := layoutCases()[0]
 	cfg := node.Config{PageSize: 4096, GroupTarget: 16, SuffixWidth: w}
-	m := newMemPager(cfg.PageSize)
+	m := newMemPager()
 	tr := NewWriter(cfg, lc.leaf, lc.branch, 0, m, nil)
 	if err := tr.Put(hlcKey("aaa-before/", 1, w), []byte("v")); err != nil {
 		t.Fatal(err)

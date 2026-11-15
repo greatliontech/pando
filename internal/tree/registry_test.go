@@ -44,7 +44,7 @@ func TestRegRecordRejectsUnknownBits(t *testing.T) {
 		{"retired sidecar bit", 13, 0x02},
 		{"high policy bit", 13, 0x80},
 		{"spill depth on non-buffered branch", 14, 1},
-		{"exponent beyond the 64 KiB domain", 15, MaxNodeSizeExp + 1},
+		{"exponent beyond the 64 KiB domain", 15, 5},
 		{"policy on non-buffered branch", 13, 0x01},
 	} {
 		b := append([]byte(nil), base...)
@@ -55,19 +55,24 @@ func TestRegRecordRejectsUnknownBits(t *testing.T) {
 	}
 }
 
-// TestRegRecordExponentDomain pins byte 15's two-tier gate: every
-// structurally valid exponent round-trips (the unit-relative cap is
-// the engine's geometry derivation's, applied where the unit is
-// known), the
-// cap's boundary is exact, and a pre-geometry record — byte 15
-// zero — decodes as exponent 0, today's single-unit node.
+// TestRegRecordExponentDomain pins byte 15's exact domain: exponents
+// 0..4 (4..64 KiB over the fixed 4 KiB unit) round-trip, wire byte 5
+// is rejected as ErrCorrupt, and a zero byte 15 decodes as exponent 0.
 func TestRegRecordExponentDomain(t *testing.T) {
-	for exp := uint8(0); exp <= MaxNodeSizeExp; exp++ {
+	if node.UnitSize<<MaxNodeSizeExp != node.MaxPageSize || MaxNodeSizeExp != 4 {
+		t.Fatalf("MaxNodeSizeExp = %d, want 4 (64 KiB / 4 KiB)", MaxNodeSizeExp)
+	}
+	for exp := uint8(0); exp <= 4; exp++ {
 		r := RegRecord{Root: 9, GroupTarget: 16, LeafType: 2, BranchType: 3, NodeSizeExp: exp}
 		got, err := DecodeRegRecord(EncodeRegRecord(r))
 		if err != nil || got.NodeSizeExp != exp {
 			t.Fatalf("exponent %d: (%+v, %v)", exp, got, err)
 		}
+	}
+	tooBig := EncodeRegRecord(RegRecord{Root: 9, GroupTarget: 16, LeafType: 2, BranchType: 3})
+	tooBig[15] = 5
+	if _, err := DecodeRegRecord(tooBig); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("wire exponent 5: err=%v, want ErrCorrupt", err)
 	}
 	old := EncodeRegRecord(RegRecord{Root: 9, GroupTarget: 16, LeafType: 2, BranchType: 3})
 	if old[15] != 0 {
@@ -75,7 +80,7 @@ func TestRegRecordExponentDomain(t *testing.T) {
 	}
 	got, err := DecodeRegRecord(old)
 	if err != nil || got.NodeSizeExp != 0 {
-		t.Fatalf("pre-geometry record: (%+v, %v), want exponent 0", got, err)
+		t.Fatalf("zero-exponent record: (%+v, %v), want exponent 0", got, err)
 	}
 }
 
@@ -88,7 +93,7 @@ func TestEncodeRegRecordRefusesOversizedExponent(t *testing.T) {
 			t.Fatal("encode accepted an exponent beyond the structural cap")
 		}
 	}()
-	EncodeRegRecord(RegRecord{GroupTarget: 16, LeafType: 2, BranchType: 3, NodeSizeExp: MaxNodeSizeExp + 1})
+	EncodeRegRecord(RegRecord{GroupTarget: 16, LeafType: 2, BranchType: 3, NodeSizeExp: 5})
 }
 
 // TestEncodeRegRecordWireOffsets pins REQ-format-registry-record's

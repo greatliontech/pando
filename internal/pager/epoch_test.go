@@ -18,7 +18,7 @@ func commitOne(t *testing.T, p *Pager) *Snap {
 // until release; drain never forgets the newest entry.
 func TestReclaimFloorAccounting(t *testing.T) {
 	v := newMemVFS()
-	p, err := openOrCreate("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: v})
+	p, err := openOrCreate("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -74,7 +74,7 @@ func TestReclaimFloorAccounting(t *testing.T) {
 // interior zero-ref entries.
 func TestReclaimFloorReleaseOrder(t *testing.T) {
 	v := newMemVFS()
-	p, err := openOrCreate("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: v})
+	p, err := openOrCreate("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -113,7 +113,7 @@ func TestReclaimFloorReleaseOrder(t *testing.T) {
 // unaffected by the dropped interior entries.
 func TestEpochListCompaction(t *testing.T) {
 	v := newMemVFS()
-	p, err := openOrCreate("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: v})
+	p, err := openOrCreate("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -146,7 +146,7 @@ func TestEpochListCompaction(t *testing.T) {
 // validated pin can settle on a snap no floor scan sees.
 func TestSnapshotPublishAtomicity(t *testing.T) {
 	v := newMemVFS()
-	p, err := openOrCreate("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: v})
+	p, err := openOrCreate("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -48,8 +48,7 @@ func (p *Pager) WriteImage(path string, s *Snap, reached func(yield func(first n
 		}
 		_ = v.Close()
 	}()
-	unit := int64(s.unitSize)
-	if err = v.Truncate(int64(s.highWater) * unit); err != nil {
+	if err = v.Truncate(int64(s.highWater) * UnitSize); err != nil {
 		return classSpace(fmt.Errorf("pager: clone: size the image: %w", err))
 	}
 	err = reached(func(first node.UnitID, n int) error {
@@ -57,7 +56,7 @@ func (p *Pager) WriteImage(path string, s *Snap, reached func(yield func(first n
 		if b == nil {
 			return fmt.Errorf("%w: clone: run %d+%d outside the pinned state", node.ErrStructure, first, n)
 		}
-		off := int64(first) * unit
+		off := int64(first) * UnitSize
 		for len(b) > 0 {
 			w := min(len(b), imageChunk)
 			if err := pwriteTo(v, b[:w], off); err != nil {

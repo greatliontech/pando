@@ -16,7 +16,6 @@ import (
 // append allocation, an explicit committed frontier, and a retire
 // multiset the conservation checks audit.
 type memPager struct {
-	ps        int
 	chunks    []memChunk // ascending by first id; borrowed slices never move
 	next      node.UnitID
 	committed node.UnitID // ids below are not writable (simulated durable state)
@@ -47,11 +46,13 @@ type memChunk struct {
 // small suites touch a few chunks, large ones grow on demand, and a
 // suite of parallel test processes no longer pre-reserves hundreds of
 // megabytes each.
-const memChunkPages = 2048
+const (
+	memUnitSize   = 4096
+	memChunkPages = 2048
+)
 
-func newMemPager(ps int) *memPager {
+func newMemPager() *memPager {
 	return &memPager{
-		ps:        ps,
 		next:      1, // id 0 is never valid
 		committed: 1,
 		retired:   map[node.UnitID]int{},
@@ -68,7 +69,7 @@ func (m *memPager) chunkOf(id node.UnitID) *memChunk {
 		return nil
 	}
 	c := &m.chunks[i-1]
-	if int(id-c.first)*m.ps >= len(c.buf) {
+	if int(id-c.first)*memUnitSize >= len(c.buf) {
 		return nil
 	}
 	return c
@@ -81,11 +82,11 @@ func (m *memPager) slice(first node.UnitID, n int) []byte {
 	if c == nil {
 		return nil
 	}
-	off := int(first-c.first) * m.ps
-	if off+n*m.ps > len(c.buf) {
+	off := int(first-c.first) * memUnitSize
+	if off+n*memUnitSize > len(c.buf) {
 		return nil
 	}
-	return c.buf[off : off+n*m.ps]
+	return c.buf[off : off+n*memUnitSize]
 }
 
 // arenaAt returns the page bytes for tests that poke at raw pages.
@@ -162,13 +163,13 @@ func (m *memPager) AllocRun(n int) (node.UnitID, []byte) {
 	var c *memChunk
 	if len(m.chunks) > 0 {
 		last := &m.chunks[len(m.chunks)-1]
-		if int(m.next-last.first+node.UnitID(n))*m.ps <= len(last.buf) {
+		if int(m.next-last.first+node.UnitID(n))*memUnitSize <= len(last.buf) {
 			c = last
 		}
 	}
 	if c == nil {
 		pages := max(n, memChunkPages)
-		m.chunks = append(m.chunks, memChunk{first: m.next, buf: make([]byte, pages*m.ps)})
+		m.chunks = append(m.chunks, memChunk{first: m.next, buf: make([]byte, pages*memUnitSize)})
 		c = &m.chunks[len(m.chunks)-1]
 	}
 	id := m.next
@@ -176,8 +177,8 @@ func (m *memPager) AllocRun(n int) (node.UnitID, []byte) {
 	for i := 0; i < n; i++ {
 		m.allocEnd[id+node.UnitID(i)] = id + node.UnitID(n)
 	}
-	off := int(id-c.first) * m.ps
-	buf := c.buf[off : off+n*m.ps]
+	off := int(id-c.first) * memUnitSize
+	buf := c.buf[off : off+n*memUnitSize]
 	for i := range buf {
 		buf[i] = 0xAA // recycled-buffer poison: initializers must overwrite
 	}
@@ -189,12 +190,11 @@ func (m *memPager) AllocRun(n int) (node.UnitID, []byte) {
 // exact attribution oracle (TestUnitAttributionExact) compares the
 // tree's counted units against this frontier, and folding both onto
 // one shared formula would make a mutation of that formula
-// self-consistent and invisible. m.ps is the memPager's allocation
-// unit, so the derivation stays unit-granular at every node geometry.
+// self-consistent and invisible.
 func (m *memPager) AllocExtent(contentLen uint64) (node.UnitID, []byte, []byte) {
-	pages := 1 + int((contentLen+uint64(m.ps)-1)/uint64(m.ps))
+	pages := 1 + int((contentLen+memUnitSize-1)/memUnitSize)
 	id, buf := m.AllocRun(pages)
-	return id, buf[:m.ps], buf[m.ps:]
+	return id, buf[:memUnitSize], buf[memUnitSize:]
 }
 
 func (m *memPager) Retire(ids ...node.UnitID) {
@@ -436,7 +436,7 @@ func TestTreeOracle(t *testing.T) {
 			t.Run(lc.name+"/"+sh.name, func(t *testing.T) {
 				rng := rand.New(rand.NewPCG(0xB0BA, uint64(len(lc.name)+len(sh.name))))
 				cfg := sh.cfg()
-				m := newMemPager(cfg.PageSize)
+				m := newMemPager()
 				oracle := map[string]string{}
 				root := node.UnitID(0)
 				seq := 0
@@ -511,7 +511,7 @@ func TestAscendingDensity(t *testing.T) {
 	for _, lc := range layoutCases() {
 		t.Run(lc.name, func(t *testing.T) {
 			cfg := node.Config{PageSize: 4096, GroupTarget: 16}
-			m := newMemPager(cfg.PageSize)
+			m := newMemPager()
 			tr := NewWriter(cfg, lc.leaf, lc.branch, 0, m, nil)
 			const n = 20000
 			for i := 0; i < n; i++ {
@@ -575,7 +575,7 @@ func TestBranchSplitPromotesFullOverflowKey(t *testing.T) {
 		t.Run(lc.name, func(t *testing.T) {
 			rng := rand.New(rand.NewPCG(6000, 7))
 			cfg := sh.cfg()
-			mp := newMemPager(cfg.PageSize)
+			mp := newMemPager()
 			tr := NewWriter(cfg, lc.leaf, lc.branch, 0, mp, nil)
 			// The plain branch reaches a third level near 4000 keys;
 			// the segregated branch's shared prefix packs the same
@@ -645,7 +645,7 @@ func TestLeafSplitOverflowPrefixTie(t *testing.T) {
 			hit := 0
 			for fill := 1; fill < 60; fill++ {
 				cfg := node.Config{PageSize: 4096, GroupTarget: 16, InlineT: 64}
-				mp := newMemPager(cfg.PageSize)
+				mp := newMemPager()
 				tr := NewWriter(cfg, lc.leaf, lc.branch, 0, mp, nil)
 				oracle := map[string]string{}
 				put := func(k string) {
@@ -696,7 +696,7 @@ func TestAppendCacheVoidedByRightmostSplit(t *testing.T) {
 				// bounds covering — an under-covered branch is a false
 				// skip for changed-since consumers.
 				cfg := node.Config{PageSize: 4096, GroupTarget: 16, SuffixWidth: 8}
-				mp := newMemPager(cfg.PageSize)
+				mp := newMemPager()
 				tr := NewWriter(cfg, lc.leaf, lc.branch, 0, mp, nil)
 				oracle := map[string]string{}
 				put := func(k string) {
@@ -742,7 +742,7 @@ func TestLeafSplitDenserThanRebuild(t *testing.T) {
 		for _, lc := range layoutCases() {
 			t.Run(fmt.Sprintf("%s/p%d", lc.name, plen), func(t *testing.T) {
 				cfg := node.Config{PageSize: 4096, GroupTarget: 16}
-				mp := newMemPager(cfg.PageSize)
+				mp := newMemPager()
 				tr := NewWriter(cfg, lc.leaf, lc.branch, 0, mp, nil)
 				rng := rand.New(rand.NewPCG(1, 1))
 				oracle := map[string]string{}
@@ -785,7 +785,7 @@ func TestBranchSplitFullFormMedian(t *testing.T) {
 	for _, lc := range layoutCases() {
 		t.Run(lc.name, func(t *testing.T) {
 			cfg := node.Config{PageSize: 4096, GroupTarget: 16}
-			mp := newMemPager(cfg.PageSize)
+			mp := newMemPager()
 			tr := NewWriter(cfg, lc.leaf, lc.branch, 0, mp, nil)
 			oracle := map[string]string{}
 			for _, i := range []int{163, 249, 152, 189, 251, 172, 171, 134, 218, 5, 3} {

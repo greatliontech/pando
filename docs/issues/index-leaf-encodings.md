@@ -2,24 +2,9 @@
 
 Lands: user decision.
 
-New leaf layout families for the index keyspace's shape — space and
-read locality, NOT COW-count (the density finding, durably recorded
-beside the chain machinery in internal/tree/buffered.go "Why chains
-rather than denser leaves": leaf density cannot materially reduce
-leaf-COW count; it reduces leaves, file size, and scan cost). Candidates: an HB+trie-style prefix-trie
-leaf (hash-scattered keys), a posting-run leaf (key body stored once
-with the version-suffix run packed under it — high version depth
-makes the body the dominant repeated bytes), branch separator suffix
-truncation (store the minimal distinguishing separator).
+Candidate leaf layout families for high-entropy or deep-version secondary index shapes — targeting leaf density, file size, and scan locality rather than unbuffered leaf COW count:
 
-Spike shape: the wire-tier method verbatim — contract corpus (the
-index-spike arms; recovery if the spike is deleted:
-git log --all -- spike/), roundtrip/order property oracles first, both shipped
-leaf layouts as controls, density + encode/decode CPU per candidate,
-box numbers. Kill criterion: a candidate must beat the best shipped
-layout's entries-per-page by >= 30% on at least two corpus arms at
-<= 1.5x decode cost, or it retires with its numbers.
+- **Prefix-trie leaf (`HB+trie` style):** compact shared-radix encoding for hash-scattered keys.
+- **Posting-run leaf:** stores each logical key body once with its version-suffix or doc-ID posting run packed beneath it.
 
-Composition: per-tree layout enum (the existing LeafLayout seam);
-composes with geometry and transforms; replaced by the
-log-structured shape where adopted.
+Spike method: roundtrip and ordering property oracles over the index corpus (`git log --all -- spike/`), shipped interleaved and segregated leaves as controls, and box density + encode/decode CPU measurements. Kill criterion: >= 30% higher entries-per-page than the best shipped layout on at least two corpus arms at <= 1.5x decode CPU. Composes via the per-tree `LeafLayout` registry axis.

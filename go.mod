@@ -1,6 +1,6 @@
 module github.com/greatliontech/pando
 
-go 1.26.5
+go 1.27.4
 
 require (
 	github.com/zeebo/xxh3 v1.1.0

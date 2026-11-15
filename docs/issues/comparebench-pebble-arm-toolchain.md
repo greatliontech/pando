@@ -9,10 +9,6 @@ corpus can be re-run until the dependency is lifted to a release
 that compiles here (a pebble and swiss upgrade: a third-party
 dependency change, asked for before it is made).
 
-Found while switching the pando arm's fresh opens to the create verb
-(the comparebench module is outside the root `go test ./...`, so
-nothing in the gate chain builds it).
-
 Lands: when a chunk of the active plan, or an issue being folded,
 requires a NEW pebble-arm run — a pair against pebble that the
 results corpus does not already hold (checkable at a triage gate:

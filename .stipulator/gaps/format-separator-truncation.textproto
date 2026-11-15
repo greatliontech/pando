@@ -1,0 +1,8 @@
+# proto-file: proto/stipulator/v1/records.proto
+# proto-message: stipulator.v1.Gap
+
+requirement_id: "REQ-format-separator-truncation"
+reason: "logical-key-aware leaf and bulk-load split pivots land in Chunk 2 (docs/plans/unified-engine.md 2.3), and universal property witness lands in Chunk 3"
+content_hash: "2ba32a48d0f128ad3c3d3be0e5b71922b1e710fdfe378887eafe17074315f30f"
+source_hash: "351628c82df0473b814392cc6c4d6e6ed60a14a5e3a5ceb1a841815281a45608"
+lands { manual { condition: "separator truncation implemented and bound" } }

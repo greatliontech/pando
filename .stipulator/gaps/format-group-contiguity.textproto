@@ -3,6 +3,6 @@
 
 requirement_id: "REQ-format-group-contiguity"
 reason: "built; the witness pass (docs/issues/witness-pass.md) binds the suite and settles the witness class"
-content_hash: "4330fdb3124d758db66fc6294d043a575f26b5d2f865cdeeb1976b7e82889a53"
-source_hash: "c7c23932737ab49c09c0c1dfe1365a03df613921cab6951fe51819f188c66a8a"
+content_hash: "dffca9ee48df1311844ece71850aa7ddcfe654bb97d3211d529aecd6056de4cc"
+source_hash: "dbc6ac0beed47204c654e28a18fc61bffa461857a15ca9b90f46765a356f151f"
 lands { covered: "REQ-format-group-contiguity" }

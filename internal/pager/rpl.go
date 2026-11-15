@@ -122,9 +122,7 @@ type rplSeg struct {
 
 // rplCap is the entry capacity of one segment page.
 func (p *Pager) rplCap() int {
-	// Segments are a fixed 4 KiB run of units regardless of the unit
-	// size: capacity is a durability-plane constant (REQ-reclaim-log).
-	body := blockSize - rplHeaderSize
+	body := UnitSize - rplHeaderSize
 	if p.checksums {
 		body -= 8
 	}
@@ -142,7 +140,7 @@ func (p *Pager) decodeRPLSeg(id node.UnitID, b []byte) (rplSeg, error) {
 		return rplSeg{}, fmt.Errorf("pager: rpl segment %d has foreign type %#x", id, b[0])
 	}
 	if p.checksums {
-		if xxh3.Hash(b[:blockSize-8]) != le.Uint64(b[blockSize-8:]) {
+		if xxh3.Hash(b[:UnitSize-8]) != le.Uint64(b[UnitSize-8:]) {
 			return rplSeg{}, fmt.Errorf("%w: rpl segment %d", ErrPageDigest, id)
 		}
 	}
@@ -223,7 +221,7 @@ func (p *Pager) loadRPL() {
 			break
 		}
 		seen[id] = true
-		seg, err := p.decodeRPLSeg(id, p.Run(id, p.blockUnits()))
+		seg, err := p.decodeRPLSeg(id, p.Run(id, 1))
 		if err != nil {
 			p.quarantined.Add(1)
 			break
@@ -465,11 +463,10 @@ func (p *Pager) poolHas(n int) bool {
 // release-feasibility probe: a release must clear this reserve.
 const maintSegReserve = 8
 
-// segReserveUnits is the reserve in units: maintSegReserve SEGMENTS,
-// each a whole 4 KiB run — the denomination REQ-reclaim-log pins, so
-// a finer unit cannot silently shrink the reserve.
+// segReserveUnits is the reserve in units: maintSegReserve 4 KiB
+// segments (REQ-reclaim-log).
 func (p *Pager) segReserveUnits() node.UnitID {
-	return node.UnitID(maintSegReserve * p.blockUnits())
+	return maintSegReserve
 }
 
 // MaintTailFree reports whether the page just below the allocation
@@ -490,8 +487,8 @@ func (p *Pager) MaintTailFree() bool {
 	// segment reserve, so the top reserve+1 pages must ALL be
 	// reclaimable — a lone free tip page (churn constantly frees one)
 	// can never release and must not trigger the drain.
-	need := p.segReserveUnits() + node.UnitID(p.blockUnits())
-	if p.highWater <= p.metaUnits()+need {
+	need := p.segReserveUnits() + 1
+	if p.highWater <= metaUnits+need {
 		return false
 	}
 	// One floor computation serves the whole probe (it drains the
@@ -1080,13 +1077,7 @@ func (p *Pager) composeRPL(seq uint64) rplUpdate {
 		}
 		upper := len(p.retired) + consumedNow + poolNow + carryMax + len(p.blocked) + len(p.pendingMk) + 1
 		segsUpper = (upper + p.rplCap() - 1) / p.rplCap()
-		if poolNow >= segsUpper*p.blockUnits() && p.poolHas(p.blockUnits()) {
-			// Segments are whole 4 KiB runs: the peel needs blockUnits
-			// pool units per segment (REQ-reclaim-log's reserve is
-			// denominated in SEGMENTS, never bare units) — and below
-			// the block the raw count alone can be all fragments, so
-			// the break additionally demands a SERVABLE block (at
-			// unit == block every pooled unit is one; identity).
+		if poolNow >= segsUpper && p.poolHas(1) {
 			break
 		}
 		if p.pullOne() != pulled {
@@ -1115,9 +1106,7 @@ func (p *Pager) composeRPL(seq uint64) rplUpdate {
 	retire := make([]node.UnitID, 0, len(p.retired)+8)
 	retire = append(retire, p.retired...)
 	for i := 0; i < consumed; i++ {
-		for u := 0; u < p.blockUnits(); u++ {
-			retire = append(retire, p.rpl[i].id+node.UnitID(u))
-		}
+		retire = append(retire, p.rpl[i].id)
 	}
 	poolPages := 0
 	for _, r := range p.poolRuns() {
@@ -1135,7 +1124,7 @@ func (p *Pager) composeRPL(seq uint64) rplUpdate {
 	}
 	var peeled []node.UnitID
 	for len(peeled) < segsUpper {
-		id, ok := p.poolTake(p.blockUnits())
+		id, ok := p.poolTake(1)
 		if !ok {
 			break
 		}
@@ -1184,9 +1173,7 @@ func (p *Pager) composeRPL(seq uint64) rplUpdate {
 		if len(rest)+len(batch)+1+len(peeled) <= p.rplCap() {
 			carry = rest
 			prev = last.prev
-			for u := 0; u < p.blockUnits(); u++ {
-				retire = append(retire, last.id+node.UnitID(u))
-			}
+			retire = append(retire, last.id)
 			// The replaced head's consumed prefix leaves the chain with
 			// this replacement; its markers die with it (their targets
 			// were always passed first — the drop-at-cursor argument),
@@ -1250,21 +1237,19 @@ func (p *Pager) composeRPL(seq uint64) rplUpdate {
 			// Commit-time segment storage: not a batch reuse for
 			// Writable's purposes, and no reuse verdict is minted —
 			// ReusedUnits reports the batch's own allocations.
-			buf = p.register(id, p.blockUnits(), 1, false, nil)
+			buf = p.register(id, 1, 1, false, nil)
 		} else {
-			id, buf = p.allocFresh(p.blockUnits())
+			id, buf = p.allocFresh(1)
 		}
-		// The segment's digest trails the whole 4 KiB run; commit's
-		// per-unit stamping must not touch it (exempt), and the bytes
+		// The segment's digest trails its 4 KiB unit; commit's
+		// per-unit stamping must not re-touch it (exempt), and the bytes
 		// are final here — stamp in place once encoded below.
-		for i := 0; i < p.blockUnits(); i++ {
-			p.exempt[id+node.UnitID(i)] = struct{}{}
-		}
+		p.exempt[id] = struct{}{}
 		// Segment pages are written like any dirty page but belong to
 		// no tree — the write-attribution surface reports them so the
 		// residual identity closes (they scale with churn, the very
 		// thing per-tree attribution explains).
-		p.rplUnits.Add(uint64(p.blockUnits()))
+		p.rplUnits.Add(1)
 		if n == len(entries) && used < len(peeled) {
 			// This segment drains the entries: fold the remaining
 			// unused peel in now if it fits, rather than paying an
@@ -1277,7 +1262,7 @@ func (p *Pager) composeRPL(seq uint64) rplUpdate {
 		}
 		encodeRPLSeg(buf, prev, entries[:n])
 		if p.checksums {
-			le.PutUint64(buf[blockSize-8:], xxh3.Hash(buf[:blockSize-8]))
+			le.PutUint64(buf[UnitSize-8:], xxh3.Hash(buf[:UnitSize-8]))
 		}
 		chain = append(chain, rplSeg{id: id, prev: prev, entries: append([]rplEntry(nil), entries[:n]...)})
 		prev = id

@@ -3,6 +3,6 @@
 
 requirement_id: "REQ-batch-scope-write"
 reason: "built; the witness pass (docs/issues/witness-pass.md) binds the suite and settles the witness class"
-content_hash: "4a016e4e3b9ed652cf8d3742d457a4570db4fd2c346d69b28521cccbc4de126e"
-source_hash: "f2671bdc08219873e284b5bbe889def918a7e9efd18a367f53546189fecb47c4"
+content_hash: "44450b02795fa86a5fd76961e45a610c99a5a0a25e42b8f231affd43ef1a101d"
+source_hash: "df1761695ce205bf7414b81c1d913cde4cd21ad021194efa2ec9dadac65974a6"
 lands { covered: "REQ-batch-scope-write" }

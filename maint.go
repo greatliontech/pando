@@ -273,28 +273,23 @@ func (db *DB) serveRecord(raw []byte) (catEntry, tree.RegRecord, error) {
 
 // geometryConfig derives a tree's node configuration from its
 // registry record — the ONE site where the record's geometry becomes
-// a node size (REQ-format-node-geometry: node = unit x 2^NodeSizeExp)
-// and the reader's unit-relative rejection point: an exponent whose
-// node size leaves the 64 KiB offset domain for THIS database's unit
+// a node size (REQ-format-node-geometry: node = 4096 x 2^NodeSizeExp)
+// and the reader's rejection point: an exponent beyond 0..4 (4..64 KiB)
 // refuses as corrupt.
 func (db *DB) geometryConfig(rec tree.RegRecord) (node.Config, error) {
-	if err := geometryDomainCheck(db.p.UnitSize(), rec.NodeSizeExp); err != nil {
+	if err := geometryDomainCheck(rec.NodeSizeExp); err != nil {
 		return node.Config{}, fmt.Errorf("%w: %v", tree.ErrCorrupt, err)
 	}
 	return db.nodeConfig(rec), nil
 }
 
 // geometryDomainCheck is the ONE derivation of the exponent's domain:
-// the structural cap first (keeping the shift wrap-free), then the
-// unit-relative 64 KiB bound. Callers wrap the plain error in their
-// own class — the reader's ErrCorrupt (geometryConfig), CreateTree's
-// input validation — so the two sites cannot drift.
-func geometryDomainCheck(unitSize int, exp uint8) error {
+// 0..4 (4..64 KiB). Callers wrap the plain error in their own class —
+// the reader's ErrCorrupt (geometryConfig), CreateTree's input
+// validation — so the two sites cannot drift.
+func geometryDomainCheck(exp uint8) error {
 	if exp > tree.MaxNodeSizeExp {
 		return fmt.Errorf("node-size exponent %d beyond the structural cap %d", exp, tree.MaxNodeSizeExp)
-	}
-	if size := unitSize << exp; size > 65536 {
-		return fmt.Errorf("node size unit x 2^%d = %d exceeds the 64 KiB offset domain", exp, size)
 	}
 	return nil
 }
@@ -303,8 +298,7 @@ func geometryDomainCheck(unitSize int, exp uint8) error {
 // through the checked form.
 func (db *DB) nodeConfig(rec tree.RegRecord) node.Config {
 	return node.Config{
-		PageSize:     db.p.UnitSize() << rec.NodeSizeExp,
-		UnitSize:     db.p.UnitSize(),
+		PageSize:     pager.UnitSize << rec.NodeSizeExp,
 		GroupTarget:  int(rec.GroupTarget),
 		SuffixWidth:  int(rec.SuffixWidth),
 		Checksums:    db.p.Checksums(),
@@ -403,7 +397,7 @@ func (db *DB) Scrub() (ScrubReport, error) {
 		// is one recorded fault and the pass continues over the
 		// remaining trees.
 		regLeaf, _ := tree.RegistryLayouts()
-		regCfg := tree.RegistryConfig(db.p.UnitSize(), db.p.Checksums())
+		regCfg := tree.RegistryConfig(db.p.Checksums())
 		var kb []byte
 		return reg.ReachRecords(
 			func(id node.UnitID, units int) error {
@@ -519,7 +513,7 @@ func (db *DB) CompactStep(budget int) (CompactReport, error) {
 // while fresh growth re-populates the tail, injecting a budget-sized
 // commit per tick without bound — and idle ticks then skip the walk
 // (and the commit) until a release or the tail-free probe restores
-// full speed, with a full pass every maintFullPassEvery ticks as the
+// full speed, with a full pass every maintCompactPassEvery ticks as the
 // bootstrap.
 func (db *DB) compactStep(budget int, cadenced, accelerated bool) (CompactReport, error) {
 	var rep CompactReport
@@ -560,7 +554,7 @@ func (db *DB) compactStep(budget int, cadenced, accelerated bool) (CompactReport
 		// Arm before this step's own commit: prior steps' retirements
 		// may already sit pooled at the tail, releasable now.
 		db.p.ArmRelease()
-		names, err := tx.trees(nil, nil, true)
+		names, err := tx.Trees(nil, nil)
 		if err != nil {
 			return err
 		}
@@ -617,7 +611,7 @@ func (db *DB) compactStep(budget int, cadenced, accelerated bool) (CompactReport
 		// The migration cadence: log segments sit at the tip after
 		// fresh growth and only the drain-and-re-retire cycle (with
 		// lowest-first placement) moves them down, so a pinned tip is
-		// not always final — the maintFullPassEvery cadence drains
+		// not always final — the maintCompactPassEvery cadence drains
 		// regardless, bootstrapping the migration at a fraction of its
 		// cost. The tail-free probe catches the ready-to-release case
 		// exactly.
@@ -704,7 +698,7 @@ func relocateAll(tx *Tx, names []string, lo, hi node.UnitID, budget int, canAllo
 		return err
 	}
 	for _, name := range names {
-		h, err := tx.tree(name)
+		h, err := tx.Tree(name)
 		if err != nil {
 			return moved, false, err
 		}
@@ -1024,7 +1018,7 @@ func (db *DB) defragStep(budget int, cadenced, accelerated bool) (DefragReport, 
 				}
 				return nil
 			}
-			names, err := tx.trees(nil, nil, true)
+			names, err := tx.Trees(nil, nil)
 			if err != nil {
 				return err
 			}
@@ -1066,7 +1060,7 @@ func (db *DB) defragStep(budget int, cadenced, accelerated bool) (DefragReport, 
 			if c.treeIdx == len(c.names) {
 				tr = &tx.reg
 			} else {
-				h, err := tx.tree(c.names[c.treeIdx])
+				h, err := tx.Tree(c.names[c.treeIdx])
 				if err != nil {
 					// A dropped tree leaves the snapshot: skip it.
 					c.treeIdx++
@@ -1197,9 +1191,8 @@ func (db *DB) defragStep(budget int, cadenced, accelerated bool) (DefragReport, 
 }
 
 // ReclaimMetrics is one reading of the reclaim economy — chain and
-// pool shape plus monotone work counters — the observability surface
-// behind the sub-block cost analysis. Diff consecutive readings for
-// per-window rates.
+// pool shape plus monotone work counters. Diff consecutive readings
+// for per-window rates.
 type ReclaimMetrics = pager.ReclaimMetrics
 
 // ReclaimMetricsNow reads the reclaim economy, serialized on the

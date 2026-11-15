@@ -100,7 +100,7 @@ func TestSuffixBoundsCover(t *testing.T) {
 		t.Run(lc.name, func(t *testing.T) {
 			rng := rand.New(rand.NewPCG(0xABBA, 77))
 			cfg := node.Config{PageSize: 4096, GroupTarget: 16, SuffixWidth: w}
-			m := newMemPager(cfg.PageSize)
+			m := newMemPager()
 			oracle := map[string]string{}
 			root := node.UnitID(0)
 			for batch := 0; batch < 4; batch++ {
@@ -221,7 +221,7 @@ func TestHintContainmentSafety(t *testing.T) {
 func TestWriteCacheUpsertOfMax(t *testing.T) {
 	lc := layoutCases()[0]
 	cfg := node.Config{PageSize: 4096, GroupTarget: 16}
-	m := newMemPager(cfg.PageSize)
+	m := newMemPager()
 	tr := NewWriter(cfg, lc.leaf, lc.branch, 0, m, nil)
 	oracle := map[string]string{}
 	rng := testRNG()

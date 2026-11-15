@@ -16,9 +16,9 @@ var le = binary.LittleEndian
 // and its neighbours); this file writes and reads it through there.
 
 // extFollowers is the follower-unit count for n extent bytes: extent
-// runs are unit-granular for every tree (REQ-format-node-geometry).
-func extFollowers(unitSize int, n uint64) int {
-	return int((n + uint64(unitSize) - 1) / uint64(unitSize))
+// runs are 4 KiB unit-granular for every tree (REQ-format-node-geometry).
+func extFollowers(n uint64) int {
+	return int((n + node.UnitSize - 1) / node.UnitSize)
 }
 
 // writeExtent allocates an overflow run and writes content into it,
@@ -29,7 +29,7 @@ func (t *Tree) writeExtent(content []byte) node.UnitID {
 	head, hb, buf := t.w.AllocExtent(uint64(len(content)))
 	// The run's page count has ONE home — the same derivation the
 	// pager and maintenance use.
-	t.countUnits(node.ExtentRunUnits(t.unitSize, uint64(len(content))), kindOverflow)
+	t.countUnits(node.ExtentRunUnits(uint64(len(content))), kindOverflow)
 	clear(hb) // recycled buffers carry undefined contents
 	hb[0] = node.PageOverflowHead
 	le.PutUint64(hb[node.ExtentLenOff:], uint64(len(content)))
@@ -56,7 +56,7 @@ func (t *Tree) extent(head node.UnitID, length uint64) ([]byte, error) {
 	if got := node.ExtentLen(hb); got != length {
 		return nil, fmt.Errorf("%w: extent %d length %d, reference says %d", ErrCorrupt, head, got, length)
 	}
-	content := t.r.Run(head+1, extFollowers(t.unitSize, length))
+	content := t.r.Run(head+1, extFollowers(length))
 	if content == nil {
 		return nil, fmt.Errorf("%w: extent %d run unreadable", ErrCorrupt, head)
 	}
@@ -126,7 +126,7 @@ func (t *Tree) tc(ref node.KeyExtentRef, keyTail []byte) int {
 // freed carries the extent's byte length (for key extents, the bytes
 // past the resident cut — what the head's Len field holds).
 func (t *Tree) retireExtent(freed node.ExtentRef) {
-	n := 1 + extFollowers(t.unitSize, freed.Len)
+	n := 1 + extFollowers(freed.Len)
 	// The run is retired by a length two places agree on: the
 	// reference's and the head's. A reference rotted after its
 	// verification to a longer, still readable run would otherwise

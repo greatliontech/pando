@@ -3,6 +3,6 @@
 
 requirement_id: "REQ-format-extent-conservation"
 reason: "built; the witness pass (docs/issues/witness-pass.md) binds the suite and settles the witness class"
-content_hash: "7baa0dfb32b6dd725b7568a4ebb46e790eb66fb2a54e950af17b69354eeba7b1"
-source_hash: "b8557782d41e1c69e6aadd84751b48727b3261d2d3d7a13205df208958f4ebae"
+content_hash: "4c8c9fbbdaef88c19da12e7f2b00d399e90e273dfe6d84ee3e40a3df85441593"
+source_hash: "901718c8deec3b5b7d7b7b6dcd0d64a2e866b74e277606139dfba56d82cdcaa6"
 lands { covered: "REQ-format-extent-conservation" }

@@ -3,6 +3,6 @@
 
 requirement_id: "REQ-core-commit-atomic"
 reason: "built; the witness pass (docs/issues/witness-pass.md) binds the suite and settles the witness class"
-content_hash: "5bf515578d9f97501cc4d9915dbe0227291fc10df4aef9c50516382e50fe1267"
-source_hash: "257ce51a650f9add3e8d44ffea74ffa96f1ad7dc585ec64f1bc4002403595e5c"
+content_hash: "06e400632d76ab631f79a320b3712b67e64c6a3adc0ed5058199d56ee8e17ebf"
+source_hash: "8b4129802b6fa2810da121560a931594ffb27703d75323018b3280561c769231"
 lands { covered: "REQ-core-commit-atomic" }

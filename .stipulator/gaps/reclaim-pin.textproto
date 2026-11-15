@@ -3,6 +3,6 @@
 
 requirement_id: "REQ-reclaim-pin"
 reason: "built; the witness pass (docs/issues/witness-pass.md) binds the suite and settles the witness class"
-content_hash: "b13942898d897217a4411d9983c71ce19aad26f5ccea80e0437b5bed3c2dc14a"
-source_hash: "98e7466812974e66a916034065788c607ec55d6f948df0c218b82eba6b1e60b9"
+content_hash: "21561cd93240be477b981c51066bde38b24b5fcbf46da25b881b02ff0124ff2d"
+source_hash: "806fa119e079b263fe29d06f856ff935eaef60d7cc128a677902db3fdf8e9893"
 lands { covered: "REQ-reclaim-pin" }

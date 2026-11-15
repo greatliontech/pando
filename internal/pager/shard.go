@@ -63,12 +63,7 @@ func (p *Pager) NewShard() *Shard {
 }
 
 // allocSpan reserves n consecutive page ids from the shared state
-// under the allocation lock. Registration is the caller's. The
-// block-cohort path (allocUnits) is shared with the serial
-// allocator: shards belong to ONE batch, so packing several shards'
-// sub-block spans into one block keeps the block batch-owned, and
-// the shared open tail is lock-protected here exactly like the
-// frontier it fronts.
+// under the allocation lock. Registration is the caller's.
 func (p *Pager) allocSpan(n int) (node.UnitID, bool) {
 	p.allocMu.Lock()
 	defer p.allocMu.Unlock()
@@ -82,30 +77,30 @@ func (s *Shard) Unit(id node.UnitID) []byte {
 	if b, ok := s.dirty[id]; ok {
 		return b
 	}
-	if id < s.p.metaUnits() || id >= s.committedHW {
+	if id < metaUnits || id >= s.committedHW {
 		return nil
 	}
-	off := int64(id) * int64(s.p.unitSize)
-	if off+int64(s.p.unitSize) > s.fsize {
+	off := int64(id) * UnitSize
+	if off+UnitSize > s.fsize {
 		return nil
 	}
-	return s.p.m[off : off+int64(s.p.unitSize)]
+	return s.p.m[off : off+UnitSize]
 }
 
 // Run mirrors Pager.Run over shard state: the dirty slice's clamped
 // capacity resolves batch-local runs O(1).
 func (s *Shard) Run(first node.UnitID, n int) []byte {
 	if b, ok := s.dirty[first]; ok {
-		if n > 0 && n <= cap(b) && n*s.p.unitSize <= cap(b) { // as Pager.Run
-			return b[:n*s.p.unitSize]
+		if n > 0 && n <= cap(b) && n*UnitSize <= cap(b) { // as Pager.Run
+			return b[:n*UnitSize]
 		}
 		return nil
 	}
-	if first < s.p.metaUnits() || first+node.UnitID(n) > s.committedHW {
+	if first < metaUnits || first+node.UnitID(n) > s.committedHW {
 		return nil
 	}
-	off := int64(first) * int64(s.p.unitSize)
-	end := off + int64(n)*int64(s.p.unitSize)
+	off := int64(first) * UnitSize
+	end := off + int64(n)*UnitSize
 	if end > s.fsize {
 		return nil
 	}
@@ -179,8 +174,8 @@ func (s *Shard) Writable(id node.UnitID, n int) []byte {
 	if !ok || i < s.saved {
 		return nil
 	}
-	if b := s.dirty[id]; n*s.p.unitSize <= cap(b) {
-		return b[:n*s.p.unitSize]
+	if b := s.dirty[id]; n*UnitSize <= cap(b) {
+		return b[:n*UnitSize]
 	}
 	return nil
 }
@@ -193,7 +188,7 @@ func (s *Shard) Writable(id node.UnitID, n int) []byte {
 func (s *Shard) register(id node.UnitID, n, frame int, buf []byte) []byte {
 	for i := 0; i < n; i++ {
 		pid := id + node.UnitID(i)
-		s.dirty[pid] = buf[i*s.p.unitSize : (i+1)*s.p.unitSize : n*s.p.unitSize]
+		s.dirty[pid] = buf[i*UnitSize : (i+1)*UnitSize : n*UnitSize]
 		s.allocAt[pid] = len(s.allocs)
 	}
 	s.slab = append(s.slab, buf)
@@ -204,14 +199,14 @@ func (s *Shard) register(id node.UnitID, n, frame int, buf []byte) []byte {
 // AllocRun allocates n consecutive pages into shard state.
 func (s *Shard) AllocRun(n int) (node.UnitID, []byte) {
 	id, _ := s.p.allocSpan(n)
-	return id, s.register(id, n, 1, make([]byte, n*s.p.unitSize))
+	return id, s.register(id, n, 1, make([]byte, n*UnitSize))
 }
 
 // AllocFrames mirrors Pager.AllocFrames into shard state.
 func (s *Shard) AllocFrames(frames, frameUnits int) (node.UnitID, []byte) {
 	n := frames * frameUnits
 	id, _ := s.p.allocSpan(n)
-	return id, s.register(id, n, frameUnits, make([]byte, n*s.p.unitSize))
+	return id, s.register(id, n, frameUnits, make([]byte, n*UnitSize))
 }
 
 // AllocWindowFrames always falls back on a shard (see the note above).
@@ -221,13 +216,13 @@ func (s *Shard) AllocWindowFrames(frames, frameUnits int) (node.UnitID, []byte, 
 
 // AllocExtent mirrors Pager.AllocExtent, shard-local, slab only.
 func (s *Shard) AllocExtent(contentLen uint64) (node.UnitID, []byte, []byte) {
-	pages := node.ExtentRunUnits(s.p.unitSize, contentLen)
+	pages := node.ExtentRunUnits(contentLen)
 	id, buf := s.AllocRun(pages)
 	for i := 1; i < pages; i++ {
 		s.exempt[id+node.UnitID(i)] = struct{}{}
 	}
 	s.extHeads = append(s.extHeads, id)
-	return id, buf[:s.p.unitSize], buf[s.p.unitSize:]
+	return id, buf[:UnitSize], buf[UnitSize:]
 }
 
 // Shadow copies frame id into a fresh shard frame.

@@ -1,6 +1,6 @@
 module github.com/greatliontech/pando/comparebench
 
-go 1.26.5
+go 1.27.4
 
 require (
 	github.com/cockroachdb/pebble/v2 v2.1.6

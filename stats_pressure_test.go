@@ -232,7 +232,7 @@ func TestWritePressureIsStatsWithoutTheMaps(t *testing.T) {
 // match the pager's own numbers.
 func TestFrontierAndBoundUnits(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "db.pando")
-	opt := Options{MaxSize: 1 << 26, UnitSize: 4096}
+	opt := Options{MaxSize: 1 << 26}
 	db, err := Create(path, opt, nil)
 	if err != nil {
 		t.Fatal(err)

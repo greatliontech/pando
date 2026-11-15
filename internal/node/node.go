@@ -3,13 +3,40 @@ package node
 import (
 	"bytes"
 	"encoding/binary"
-	"errors"
 	"fmt"
 	"math/bits"
 	"unsafe"
 
 	"github.com/zeebo/xxh3"
 )
+
+type corruptRootErr struct{}
+
+func (corruptRootErr) Error() string { return "pando: corrupt" }
+
+type digestRootErr struct{}
+
+func (digestRootErr) Error() string { return "pando: corrupt: stored digest mismatch" }
+func (digestRootErr) Unwrap() error { return corruptRootErr{} }
+
+type structRootErr struct{}
+
+func (structRootErr) Error() string { return "pando: corrupt: malformed structure" }
+func (structRootErr) Unwrap() error { return corruptRootErr{} }
+
+type digestErrString string
+
+func (e digestErrString) Error() string {
+	return "pando: corrupt: stored digest mismatch: " + string(e)
+}
+func (digestErrString) Unwrap() error { return digestRootErr{} }
+
+type structErrString string
+
+func (e structErrString) Error() string {
+	return "pando: corrupt: malformed structure: " + string(e)
+}
+func (structErrString) Unwrap() error { return structRootErr{} }
 
 // The corruption verdicts, at the format tier so every tier above
 // wraps the same values: ErrCorrupt is the one answer a reader gives
@@ -20,9 +47,9 @@ import (
 // structure should have upheld failed) say which; every verdict
 // wraps one of the two, and errors.Is reaches all three.
 var (
-	ErrCorrupt   = errors.New("pando: corrupt")
-	ErrDigest    = fmt.Errorf("%w: stored digest mismatch", ErrCorrupt)
-	ErrStructure = fmt.Errorf("%w: malformed structure", ErrCorrupt)
+	ErrCorrupt   error = corruptRootErr{}
+	ErrDigest    error = digestRootErr{}
+	ErrStructure error = structRootErr{}
 )
 
 // Overflow-extent head page layout (wire, pinned in the file-format
@@ -51,12 +78,14 @@ const (
 func ExtentRunDigest(head []byte) uint64 { return le.Uint64(head[ExtentRunDigestOff:]) }
 func ExtentLen(head []byte) uint64       { return le.Uint64(head[ExtentLenOff:]) }
 
+const errExtentRunDigest digestErrString = "extent run"
+
 // VerifyRunDigest checks an extent run's content against the digest
 // its head stores: the one check the reader and the scrub share, so
 // they agree on the verdict's kind — a mismatch is the medium's.
 func VerifyRunDigest(head, content []byte) error {
 	if xxh3.Hash(content) != ExtentRunDigest(head) {
-		return fmt.Errorf("%w: extent run", ErrDigest)
+		return errExtentRunDigest
 	}
 	return nil
 }
@@ -75,6 +104,12 @@ const (
 )
 
 const (
+	// UnitSize is the store's fixed 4096-byte allocation unit.
+	UnitSize = 4096
+
+	// MaxPageSize is the 64 KiB structural u16 offset cap on node frames.
+	MaxPageSize = 65536
+
 	// digestSize is the per-page XXH3-64 reserve when checksums are enabled.
 	digestSize = 8
 
@@ -107,8 +142,7 @@ var le = binary.LittleEndian
 // Config carries the per-tree facts every page operation needs. It is
 // plain data: one value per open tree, shared read-only across operations.
 type Config struct {
-	PageSize    int // node frame size in bytes: UnitSize x 2^NodeSizeExp, power of two in [1024, 65536]
-	UnitSize    int // allocation unit in bytes, power of two in [1024, 4096] dividing PageSize; 0 = PageSize (single-unit frames)
+	PageSize    int // node frame size in bytes: UnitSize x 2^NodeSizeExp, power of two in [4096, 65536]
 	GroupTarget int // restart-group size target; on-disk counts make it freely tunable
 	SuffixWidth int // declared version-suffix width W; 0 = no suffix
 	InlineT     int // inline threshold T; 0 = DeriveInlineT's maximum
@@ -145,27 +179,15 @@ func (c *Config) inlineT() int {
 // here.
 func (c *Config) InlineThreshold() int { return c.inlineT() }
 
-// FrameUnits is the node frame's length in allocation units:
-// PageSize / UnitSize (1 when UnitSize is 0, the single-unit default).
+// FrameUnits is the node frame's length in 4 KiB allocation units.
 func (c *Config) FrameUnits() int {
-	if c.UnitSize == 0 {
-		return 1
-	}
-	return c.PageSize / c.UnitSize
+	return c.PageSize / UnitSize
 }
 
 // Validate reports the first violated constraint on c.
 func (c *Config) Validate() error {
-	if c.PageSize < 1024 || c.PageSize > 65536 || bits.OnesCount(uint(c.PageSize)) != 1 {
-		return fmt.Errorf("node: page size %d not a power of two in [1KiB, 64KiB]", c.PageSize)
-	}
-	if c.UnitSize != 0 {
-		if c.UnitSize < 1024 || c.UnitSize > 4096 || bits.OnesCount(uint(c.UnitSize)) != 1 {
-			return fmt.Errorf("node: unit size %d not a power of two in [1KiB, 4KiB]", c.UnitSize)
-		}
-		if c.PageSize%c.UnitSize != 0 {
-			return fmt.Errorf("node: page size %d not a multiple of unit size %d", c.PageSize, c.UnitSize)
-		}
+	if c.PageSize < UnitSize || c.PageSize > MaxPageSize || bits.OnesCount(uint(c.PageSize)) != 1 {
+		return fmt.Errorf("node: page size %d not a power of two in [4KiB, 64KiB]", c.PageSize)
 	}
 	if c.GroupTarget < 1 || c.GroupTarget > 255 {
 		return fmt.Errorf("node: group target %d outside [1, 255]", c.GroupTarget)
@@ -208,13 +230,12 @@ const (
 	entryKeyExt  = 0x04 // key overflows: resident first T bytes + 12-byte reference
 )
 
-// ExtentRunUnits is an extent run's total unit count — the head plus
-// content followers — for content bytes of payload at the given
-// allocation unit (extent runs are unit-granular for every tree). The
-// one canonical copy of the run geometry: reachability accounting,
-// scrub cross-checks, and relocation budgets all divide by it.
-func ExtentRunUnits(unitSize int, content uint64) int {
-	return 1 + int((content+uint64(unitSize)-1)/uint64(unitSize))
+// ExtentRunUnits is an extent run's total 4 KiB unit count — the head
+// plus content followers — for content bytes of payload. The one
+// canonical copy of the run geometry: reachability accounting, scrub
+// cross-checks, and relocation budgets all divide by it.
+func ExtentRunUnits(content uint64) int {
+	return 1 + int((content+UnitSize-1)/UnitSize)
 }
 
 // ExtentRef names a value extent: 16 bytes on the wire, ExtPage u64 and
@@ -671,9 +692,6 @@ func restartOff(c *Config, p []byte, j int) int {
 // indexes by: a local, never a second read of the page. Writers run
 // only over the batch's private copies, which do not change under
 // them. The verdict names the layout; the tree names the page.
-func structErr(layout byte, what string) error {
-	return fmt.Errorf("%w: type %#x page: %s", ErrStructure, layout, what)
-}
 
 // within reports whether [off, off+n) lies inside [lo, hi).
 func within(off, n, lo, hi int) bool { return off >= lo && n >= 0 && off+n <= hi }

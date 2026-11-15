@@ -33,10 +33,10 @@ type LeafSegregated struct{}
 // header, key bytes, value content or reference does not lie inside
 // the content, whose value offsets are not ordered, or whose delta
 // shares more than its predecessor holds.
-var (
-	errSegTable = structErr(PageLeafSegregated, "restart table overruns the content")
-	errSegEntry = structErr(PageLeafSegregated, "entry outside the content")
-	errSegGroup = structErr(PageLeafSegregated, "group index past the restart table")
+const (
+	errSegTable structErrString = "type 0x2 page: restart table overruns the content"
+	errSegEntry structErrString = "type 0x2 page: entry outside the content"
+	errSegGroup structErrString = "type 0x2 page: group index past the restart table"
 )
 
 func (LeafSegregated) Type() byte { return PageLeafSegregated }

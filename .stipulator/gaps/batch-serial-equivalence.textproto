@@ -3,6 +3,6 @@
 
 requirement_id: "REQ-batch-serial-equivalence"
 reason: "built; the witness pass (docs/issues/witness-pass.md) binds the suite and settles the witness class"
-content_hash: "9f3fa0c5e87e6702315b786110cad2b95ca1631bd6361c4eff54e59aa6df2cae"
-source_hash: "457e3d7e3bd0272c0da6b2aa5888ac81d834a75b0a4f18019a10c61650a7d342"
+content_hash: "858929539474778df4d9d335e75426f109e39d147fa59d412e0dfcb74679875b"
+source_hash: "c111fc366605058ef81c36a5711f128a7b5ff22cf294f34111a725d4d23a5db7"
 lands { covered: "REQ-batch-serial-equivalence" }

@@ -2,19 +2,20 @@ package pando
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"fmt"
 	"slices"
 	"testing"
+
+	"github.com/greatliontech/pando/internal/node"
 )
 
-// neutralityInput is a decoded fuzz input: the store's unit size, the
-// tree's shape, the keys put, and a mask naming which of them a
-// second transaction deletes.
+// neutralityInput is a decoded fuzz input: the tree's shape, the keys
+// put, and a mask naming which of them a second transaction deletes.
 type neutralityInput struct {
-	unitSize int
-	cfg      TreeConfig
-	keys     [][]byte
-	delMask  byte // bit i%7 set: keys[i] is deleted after the put
+	cfg     TreeConfig
+	keys    [][]byte
+	delMask byte // bit i%7 set: keys[i] is deleted after the put
 }
 
 // neutralityDecode reads a fuzz input: byte 0 selects the suffix width
@@ -22,17 +23,15 @@ type neutralityInput struct {
 // (bits 1–7 mod 3) and the group target (bits 3–7 mod 15, 2–16) — the
 // fields overlap, and every combination stays reachable because the
 // branch field varies with the low bits the target ignores; byte 2
-// the unit size (bit 0: 1024, else 4096) and the delete mask (bits
-// 1–7); then length-prefixed keys — a length byte, 255 escaping to a
-// two-byte length so keys outgrow the inline threshold (about 470
-// bytes at 1024-byte units) and their suffixes land in extents — each
-// clamped at the input's end. So every byte value, prefix chains,
-// equal-length neighbours, keys shorter than the width, version runs
-// that outgrow a group, key sets that split leaves, keys whose tails
-// live in extents, and deletes that mask entries under a buffered
-// branch all arise.
+// the delete mask (bits 0–6); then length-prefixed keys — a length
+// byte, 255 escaping to a two-byte length so keys outgrow the inline
+// threshold (~2000 bytes at 4 KiB nodes) and their suffixes land in
+// extents — each clamped at the input's end. So every byte value,
+// prefix chains, equal-length neighbours, keys shorter than the width,
+// version runs that outgrow a group, key sets that split leaves, keys
+// whose tails live in extents, and deletes that mask entries under a
+// buffered branch all arise.
 func neutralityDecode(data []byte) (in neutralityInput) {
-	in.unitSize = 4096
 	if len(data) < 3 {
 		return in
 	}
@@ -40,10 +39,7 @@ func neutralityDecode(data []byte) (in neutralityInput) {
 	in.cfg.Leaf = []LeafLayout{LeafSegregated, LeafInterleaved}[int(data[1]&1)]
 	in.cfg.Branch = []BranchLayout{BranchPlain, BranchSegregated, BranchBuffered}[int(data[1]>>1)%3]
 	in.cfg.GroupTarget = 2 + int(data[1]>>3)%15
-	if data[2]&1 != 0 {
-		in.unitSize = 1024
-	}
-	in.delMask = data[2] >> 1
+	in.delMask = data[2]
 	seen := map[string]bool{}
 	for i := 3; i < len(data) && len(in.keys) < 64; {
 		n := int(data[i])
@@ -51,7 +47,7 @@ func neutralityDecode(data []byte) (in neutralityInput) {
 		if n == 255 && i+1 < len(data) {
 			n = int(data[i]) | int(data[i+1])<<8
 			i += 2
-			n = min(n, 2048)
+			n = min(n, 4096)
 		}
 		end := min(i+n, len(data))
 		k := bytes.Clone(data[i:end])
@@ -65,8 +61,8 @@ func neutralityDecode(data []byte) (in neutralityInput) {
 }
 
 // neutralitySeed encodes a shape and keys as a fuzz input.
-func neutralitySeed(width, shape, unitAndMask byte, keys ...[]byte) []byte {
-	in := []byte{width, shape, unitAndMask}
+func neutralitySeed(width, shape, delMask byte, keys ...[]byte) []byte {
+	in := []byte{width, shape, delMask}
 	for _, k := range keys {
 		if len(k) >= 255 {
 			in = append(in, 255, byte(len(k)), byte(len(k)>>8))
@@ -78,9 +74,17 @@ func neutralitySeed(width, shape, unitAndMask byte, keys ...[]byte) []byte {
 	return in
 }
 
-// neutralityValue is a key's stored value: distinct per key, so a read
-// that lands on the wrong entry is visible.
-func neutralityValue(k []byte) []byte { return append([]byte{byte(len(k)), 0xa5}, k...) }
+// neutralityValue is a key's inline stored value: short (34 bytes, so
+// overflow units are attributable solely to key extents) yet distinct
+// across keys differing only in a trailing extent byte.
+func neutralityValue(k []byte) []byte {
+	sum := sha256.Sum256(k)
+	out := make([]byte, 2+len(sum))
+	out[0] = byte(len(k))
+	out[1] = byte(len(k) >> 8)
+	copy(out[2:], sum[:])
+	return out
+}
 
 // logicalNext is the spec's logical-key rule as an oracle: entries
 // hold versions of one logical key exactly when their lengths are equal
@@ -144,8 +148,8 @@ func FuzzKeyNeutrality(f *testing.F) {
 	// The same run with every third key deleted — a lone-leaf root
 	// deletes in place, so these exercise the plain delete under the
 	// buffered shape; the masked form needs a branch root (below).
-	f.Add(neutralitySeed(2, 0x00|0x02<<1|0x00<<3, 0b0100100<<1, run...))
-	f.Add(neutralitySeed(2, 0x01|0x02<<1|0x00<<3, 0b0010010<<1, run...))
+	f.Add(neutralitySeed(2, 0x00|0x02<<1|0x00<<3, 0b0100100, run...))
+	f.Add(neutralitySeed(2, 0x01|0x02<<1|0x00<<3, 0b0010010, run...))
 	// 64 keys of ~200 bytes: the tree splits leaves under every layout
 	// pair; width 4, interleaved leaf, buffered branch.
 	wide := make([][]byte, 0, 64)
@@ -158,29 +162,29 @@ func FuzzKeyNeutrality(f *testing.F) {
 	// root is a branch, so each delete is a message masking a leaf
 	// entry, and the walks, the seeks beside the masked keys and the
 	// logical step skip them.
-	f.Add(neutralitySeed(1, 0x01|0x02<<1|0x03<<3, 0b0101010<<1, wide...))
-	f.Add(neutralitySeed(2, 0x00|0x02<<1|0x00<<3, 0b0010001<<1, wide...))
+	f.Add(neutralitySeed(1, 0x01|0x02<<1|0x03<<3, 0b0101010, wide...))
+	f.Add(neutralitySeed(2, 0x00|0x02<<1|0x00<<3, 0b0010001, wide...))
 	// The empty key alone under a buffered branch: the first
 	// exploration's counterexample (the merge cursor lost it).
 	f.Add(neutralitySeed(0, 'A', 0, []byte{}))
-	// Keys past the inline threshold at 1024-byte units: 600-byte
-	// versions of one logical key, their suffix in the extent, a
-	// longer key sharing the bytes, and a sibling differing only in
+	// Keys past the inline threshold (~2000 bytes at 4 KiB nodes):
+	// 2208-byte versions of one logical key, their suffix in the extent,
+	// a longer key sharing the bytes, and a sibling differing only in
 	// the extent — comparisons resolve through key extents; one seed
 	// per branch layout, the buffered one with masked versions.
 	long := make([][]byte, 0, 8)
-	stem := bytes.Repeat([]byte{0x33}, 592)
+	stem := bytes.Repeat([]byte{0x33}, 2200)
 	for i := 0; i < 5; i++ {
 		long = append(long, append(bytes.Clone(stem), 0, 0, 0, 0, 0, 0, 0, byte(i)))
 	}
-	long = append(long, append(bytes.Clone(stem), 0, 0, 0, 0, 0, 0, 0, 0, 7), append(append(bytes.Clone(stem[:500]), 0x34), stem[501:]...))
-	f.Add(neutralitySeed(2, 0x00|0x00<<1|0x00<<3, 1, long...))
-	f.Add(neutralitySeed(2, 0x01|0x01<<1|0x00<<3, 1, long...))
-	f.Add(neutralitySeed(2, 0x00|0x02<<1|0x00<<3, 1|0b0001010<<1, long...))
+	long = append(long, append(bytes.Clone(stem), 0, 0, 0, 0, 0, 0, 0, 0, 7), append(append(bytes.Clone(stem[:2100]), 0x34), stem[2101:]...))
+	f.Add(neutralitySeed(2, 0x00|0x00<<1|0x00<<3, 0, long...))
+	f.Add(neutralitySeed(2, 0x01|0x01<<1|0x00<<3, 0, long...))
+	f.Add(neutralitySeed(2, 0x00|0x02<<1|0x00<<3, 0b0001010, long...))
 	f.Fuzz(func(t *testing.T, data []byte) {
 		in := neutralityDecode(data)
 		width := in.cfg.SuffixWidth
-		db, _ := openTemp(t, Options{UnitSize: in.unitSize})
+		db, _ := openTemp(t, Options{})
 		defer db.Close()
 		if err := db.Update(func(tx *Tx) error {
 			tr, err := tx.CreateTree("t", in.cfg)
@@ -223,6 +227,23 @@ func FuzzKeyNeutrality(f *testing.F) {
 		sorted := slices.Clone(kept)
 		slices.SortFunc(sorted, bytes.Compare)
 		if err := db.View(func(tx *Tx) error {
+			ent, err := tx.resolve("t")
+			if err != nil {
+				return err
+			}
+			ncfg := ent.cfg
+			ncfg.LeafType = ent.leaf.impl.Type()
+			ncfg.BranchType = ent.branch.impl.Type()
+			inlineT := node.DeriveInlineT(&ncfg)
+			var overflowPuts uint64
+			for _, k := range in.keys {
+				if len(k) > inlineT {
+					overflowPuts++
+				}
+			}
+			if overflowPuts > 0 && db.Stats().TreeUnitKinds["t"].Overflow < overflowPuts {
+				return fmt.Errorf("overflow units = %d, want at least %d key-extent puts (inlineT=%d)", db.Stats().TreeUnitKinds["t"].Overflow, overflowPuts, inlineT)
+			}
 			tr, err := tx.Tree("t")
 			if err != nil {
 				return err

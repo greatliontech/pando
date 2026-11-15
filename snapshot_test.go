@@ -303,7 +303,7 @@ func TestSnapshotViewRefusesAfterFault(t *testing.T) {
 		t.Fatal(err)
 	}
 	fv := &faultVFS{VFS: osv}
-	db, err := openOrCreate(path, Options{vfs: fv, Anchored: true})
+	db, err := openOrCreateWithVFS(path, Options{Anchored: true}, fv)
 	if err != nil {
 		t.Fatal(err)
 	}

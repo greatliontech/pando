@@ -58,10 +58,13 @@ func main() {
 	bulk := flag.Int("bulk", 0, "bulk-build mode: Load this many sorted pairs through the fresh-region builder and exit (the snapshot-install shape; rival: Pebble SST ingest)")
 	bulkPayload := flag.Int("bulk-payload", 512, "bulk mode: payload bytes per pair")
 	cpuProfile := flag.String("cpuprofile", "", "write a CPU profile of the run to this file (the whole process: batch loop, maintenance ticks, checkpoints)")
-	reclaimSeries := flag.String("reclaim-series", "", "write a per-sample reclaim-economy CSV (batch, latency-window p50, chain/pool shape, work-counter deltas) to this file — the sub-block cost-analysis surface; the sampling round-trips ride inside the run's elapsed time, so throughput is NOT comparable to a run without it")
-	nodeSize := flag.Int("node-size", 0, "node size in bytes for every tree EXCEPT the index tree (0 = the unit; must be unit x 2^k, at most 64KiB) — per-tree geometry: keeps non-index trees at the baseline node size while the unit drops")
+	reclaimSeries := flag.String("reclaim-series", "", "write a per-sample reclaim-economy CSV (batch, latency-window p50, chain/pool shape, work-counter deltas) to this file; the sampling round-trips ride inside the run's elapsed time, so throughput is NOT comparable to a run without it")
+	nodeSize := flag.Int("node-size", 0, "node size in bytes for every tree EXCEPT the index tree (0 = the 4 KiB unit; must be 4096 x 2^k, at most 64 KiB)")
 	indexNodeSize := flag.Int("index-node-size", 0, "node size in bytes for the INDEX tree (0 = the unit) — the geometry adoption axis; runs differing here are NOT index-volume-comparable")
 	flag.Parse()
+	if *pageSize != 4096 {
+		panic("pagesize must be 4096 (fixed 4 KiB allocation unit; use -node-size / -index-node-size for node geometry)")
+	}
 	if *cpuProfile != "" {
 		f, err := os.Create(*cpuProfile)
 		if err != nil {
@@ -153,7 +156,7 @@ func main() {
 	}
 
 	_ = os.Remove(*path)
-	opt := pando.Options{Anchored: *anchored, UnitSize: *pageSize}
+	opt := pando.Options{Anchored: *anchored}
 	if *maint {
 		opt.Maintenance = &pando.MaintenanceOptions{Interval: *maintInterval, CompactBudget: *maintBudget}
 	}
@@ -856,7 +859,7 @@ func fileNote(readPhase bool) string {
 // trace.BulkGen so both arms ingest identical bytes.
 func runBulk(path string, n, payload, pageSize int) {
 	_ = os.Remove(path)
-	db, err := pando.Create(path, pando.Options{UnitSize: pageSize}, nil)
+	db, err := pando.Create(path, pando.Options{}, nil)
 	must(err)
 	pandoEnc := func(dst, logical []byte, ts uint64) []byte {
 		return trace.PandoKey(dst, trace.Op{KS: trace.KSData, Logical: logical, TS: ts})

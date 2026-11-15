@@ -23,10 +23,10 @@ type BranchPlain struct{}
 
 // errPlain* are the plain branch's verdicts: a directory past the
 // content, a cell outside the content, an index past the directory.
-var (
-	errPlainDir   = structErr(PageBranchPlain, "directory overruns the content")
-	errPlainCell  = structErr(PageBranchPlain, "cell outside the content")
-	errPlainIndex = structErr(PageBranchPlain, "separator index past the directory")
+const (
+	errPlainDir   structErrString = "type 0x3 page: directory overruns the content"
+	errPlainCell  structErrString = "type 0x3 page: cell outside the content"
+	errPlainIndex structErrString = "type 0x3 page: separator index past the directory"
 )
 
 // plainDir bounds the page's directory before anything is read

@@ -37,7 +37,7 @@ func auditWalk(t *testing.T, tr *Tree) (map[node.UnitID]int, int) {
 	got := map[node.UnitID]int{}
 	var addExtent func(head node.UnitID, contentLen uint64)
 	addExtent = func(head node.UnitID, contentLen uint64) {
-		n := 1 + extFollowers(tr.cfg.PageSize, contentLen)
+		n := 1 + extFollowers(contentLen)
 		for i := 0; i < n; i++ {
 			got[head+node.UnitID(i)]++
 		}
@@ -113,7 +113,7 @@ func TestDropConservation(t *testing.T) {
 			t.Run(lc.name+"/"+sh.name, func(t *testing.T) {
 				rng := rand.New(rand.NewPCG(0xD09, 7))
 				cfg := sh.cfg()
-				m := newMemPager(cfg.PageSize)
+				m := newMemPager()
 				tr := NewWriter(cfg, lc.leaf, lc.branch, 0, m, nil)
 				for i := 0; i < 900; i++ {
 					if err := tr.Put(sh.key(rng, i), sh.val(rng, i)); err != nil {
@@ -155,7 +155,7 @@ func TestDropConservation(t *testing.T) {
 func TestDropEmptyAndReadOnly(t *testing.T) {
 	lc := layoutCases()[0]
 	cfg := node.Config{PageSize: 4096, GroupTarget: 16}
-	m := newMemPager(cfg.PageSize)
+	m := newMemPager()
 	tr := NewWriter(cfg, lc.leaf, lc.branch, 0, m, nil)
 	if err := tr.Drop(); err != nil {
 		t.Fatal(err)
@@ -188,7 +188,7 @@ func TestDropConservationSidecar(t *testing.T) {
 
 func dropConservationSidecar(t *testing.T, depth int) {
 	cfg := node.Config{PageSize: 4096, GroupTarget: 16, SpillDepth: depth}
-	m := newMemPager(cfg.PageSize)
+	m := newMemPager()
 	tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, 0, m, nil)
 	rng := rand.New(rand.NewPCG(0x51DE, 3))
 	for i := 0; i < 9000; i++ {

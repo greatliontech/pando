@@ -3,6 +3,6 @@
 
 requirement_id: "REQ-reclaim-consume"
 reason: "built; the witness pass (docs/issues/witness-pass.md) binds the suite and settles the witness class"
-content_hash: "e67e057e460a720888e041a9f0fcfc302ce21a18a432a6de9b604936900738a5"
-source_hash: "6bdf3a492c5a8e339d68e4da6c1abae6876f697ed3ac7534044bd3def802270b"
+content_hash: "f49bd1e305b335e3c61a950f306b5158418a1d9cd86acce512549236e68782cb"
+source_hash: "d282bd1bb48fd27c8ea7986668b4e8b38e2e816b9034069689f8a9d8a6e3ef40"
 lands { covered: "REQ-reclaim-consume" }

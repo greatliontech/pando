@@ -1,9 +1,9 @@
 package pager
 
-// ReclaimMetrics is one point-in-time reading of the reclaim economy —
-// the observability surface the sub-block cost analysis reads as a
-// per-commit series. Every field is a plain snapshot of committer
-// state; call from the write path (or between commits) only.
+// ReclaimMetrics is one point-in-time reading of the reclaim economy
+// (chain backlog, pool runs, and cumulative serving counters). Every
+// field is a plain snapshot of committer state; call from the write
+// path (or between commits) only.
 type ReclaimMetrics struct {
 	// Chain shape. Listed* is the true backlog — the same filtered
 	// sense as Stats().ReclaimBacklogUnits (markers and marker-named

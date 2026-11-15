@@ -34,7 +34,7 @@ func retireCommit(t *testing.T, p *Pager, retire ...node.UnitID) node.UnitID {
 // retire-allocate churn.
 func TestReuseRoundTrip(t *testing.T) {
 	v := newMemVFS()
-	p, err := openOrCreate("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: v, Checksums: true})
+	p, err := openOrCreate("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v, Checksums: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -89,7 +89,7 @@ func TestReuseRoundTrip(t *testing.T) {
 // the allocator; releasing the pin frees them.
 func TestReuseRespectsFloor(t *testing.T) {
 	v := newMemVFS()
-	p, err := openOrCreate("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: v})
+	p, err := openOrCreate("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -158,7 +158,7 @@ func rplListed(t *testing.T, p *Pager) (listed map[node.UnitID]bool, segs map[no
 // an RPL segment page. Never lost, never double-listed.
 func TestConservationAccounting(t *testing.T) {
 	v := newMemVFS()
-	p, err := openOrCreate("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: v, Checksums: true})
+	p, err := openOrCreate("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v, Checksums: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -200,7 +200,7 @@ func TestConservationAccounting(t *testing.T) {
 		if got, want := p.ListedUnits(), uint64(len(listed)); got != want {
 			t.Fatalf("round %d: ListedUnits %d, walked chain lists %d", round, got, want)
 		}
-		for id := p.metaUnits(); id < node.UnitID(p.meta.HighWater); id++ {
+		for id := metaUnits; id < node.UnitID(p.meta.HighWater); id++ {
 			inLive, inListed, inSeg := live[id], listed[id], segs[id]
 			n := 0
 			for _, b := range []bool{inLive, inListed, inSeg} {
@@ -222,7 +222,7 @@ func TestConservationAccounting(t *testing.T) {
 // consumed before the crash-free close.
 func TestReopenReuseContinuity(t *testing.T) {
 	v := newMemVFS()
-	p, err := openOrCreate("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: v, Checksums: true})
+	p, err := openOrCreate("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v, Checksums: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -234,7 +234,7 @@ func TestReopenReuseContinuity(t *testing.T) {
 	if err := p.Close(); err != nil {
 		t.Fatal(err)
 	}
-	rp, err := openOrCreate("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: v.reboot(), Checksums: true})
+	rp, err := openOrCreate("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v.reboot(), Checksums: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -276,7 +276,7 @@ func TestReopenReuseContinuity(t *testing.T) {
 // pages are simply never handed out again.
 func TestQuarantineNeverHalts(t *testing.T) {
 	v := newMemVFS()
-	p, err := openOrCreate("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: v, Checksums: true})
+	p, err := openOrCreate("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v, Checksums: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -296,7 +296,7 @@ func TestQuarantineNeverHalts(t *testing.T) {
 	// Corrupt the tail segment on disk.
 	rv := v.reboot()
 	rv.corrupt(int64(tail)*4096 + 20)
-	rp, err := openOrCreate("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: rv, Checksums: true})
+	rp, err := openOrCreate("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: rv, Checksums: true})
 	if err != nil {
 		t.Fatalf("quarantine must not fail the open: %v", err)
 	}
@@ -334,7 +334,7 @@ func TestQuarantineNeverHalts(t *testing.T) {
 // the same pages satisfy the next allocation.
 func TestSavepointRollbackUnpulls(t *testing.T) {
 	v := newMemVFS()
-	p, err := openOrCreate("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: v})
+	p, err := openOrCreate("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -373,7 +373,7 @@ func TestSavepointRollbackUnpulls(t *testing.T) {
 // pages.
 func TestCommitRetryReusesComposition(t *testing.T) {
 	v := newMemVFS()
-	p, err := openOrCreate("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: v})
+	p, err := openOrCreate("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -425,7 +425,7 @@ func TestCrashScheduleWithReuse(t *testing.T) {
 	const gens = 5
 	// Golden run for the op count.
 	golden := newMemVFS()
-	p, err := openOrCreate("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: golden, Checksums: true})
+	p, err := openOrCreate("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: golden, Checksums: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -448,7 +448,7 @@ func TestCrashScheduleWithReuse(t *testing.T) {
 			v := newMemVFS()
 			v.crashAt = crashAt
 			v.tearAt = tear
-			p, err := openOrCreate("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: v, Checksums: true})
+			p, err := openOrCreate("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v, Checksums: true})
 			maxDurable := 0
 			if err == nil {
 				prev := node.UnitID(0)
@@ -505,7 +505,7 @@ func TestCrashScheduleWithReuse(t *testing.T) {
 			// is exactly one of live (the recovered run), RPL-listed, or
 			// a segment page.
 			listed, segs := rplListed(t, rp)
-			for id := rp.metaUnits(); id < node.UnitID(rp.Meta().HighWater); id++ {
+			for id := metaUnits; id < node.UnitID(rp.Meta().HighWater); id++ {
 				live := root != 0 && (id == root || id == root+1)
 				n := 0
 				for _, b := range []bool{live, listed[id], segs[id]} {
@@ -533,7 +533,7 @@ func TestCrashScheduleWithReuse(t *testing.T) {
 // bytes written.)
 func TestReusedPageDigestFresh(t *testing.T) {
 	v := newMemVFS()
-	p, err := openOrCreate("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: v, Checksums: true})
+	p, err := openOrCreate("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v, Checksums: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -567,7 +567,7 @@ func TestReusedPageDigestFresh(t *testing.T) {
 	// on first verification.
 	rv := v.reboot()
 	rv.corrupt(int64(seed)*4096 + 100)
-	rp, err := openOrCreate("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: rv, Checksums: true})
+	rp, err := openOrCreate("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: rv, Checksums: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -584,7 +584,7 @@ func TestReusedPageDigestFresh(t *testing.T) {
 // correctly ignored (the meta bounds the walk).
 func TestQuarantineCycle(t *testing.T) {
 	v := newMemVFS()
-	p, err := openOrCreate("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: v, Checksums: true})
+	p, err := openOrCreate("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v, Checksums: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -621,7 +621,7 @@ func TestQuarantineCycle(t *testing.T) {
 	le.PutUint64(rv.durable[off+8:], uint64(tail))
 	le.PutUint64(rv.durable[off+4096-8:], xxh3Sum(rv.durable[off:off+4096-8]))
 	copy(rv.volatile[off:off+4096], rv.durable[off:off+4096])
-	rp, err := openOrCreate("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: rv, Checksums: true})
+	rp, err := openOrCreate("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: rv, Checksums: true})
 	if err != nil {
 		t.Fatalf("cycle must quarantine, not fail the open: %v", err)
 	}
@@ -643,7 +643,7 @@ func TestQuarantineCycle(t *testing.T) {
 // net for peel-accounting bugs at segment-capacity boundaries.
 func TestConservationLargeChurn(t *testing.T) {
 	v := newMemVFS()
-	p, err := openOrCreate("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: v, Checksums: true})
+	p, err := openOrCreate("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v, Checksums: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -685,7 +685,7 @@ func TestConservationLargeChurn(t *testing.T) {
 		}
 		p.Snapshot()
 		listed, segs := rplListed(t, p)
-		for id := p.metaUnits(); id < node.UnitID(p.meta.HighWater); id++ {
+		for id := metaUnits; id < node.UnitID(p.meta.HighWater); id++ {
 			n := 0
 			for _, b := range []bool{live[id], listed[id], segs[id]} {
 				if b {
@@ -708,7 +708,7 @@ func TestConservationLargeChurn(t *testing.T) {
 func TestConservationPeelBoundary(t *testing.T) {
 	for retireN := 380; retireN <= 440; retireN += 4 {
 		v := newMemVFS()
-		p, err := openOrCreate("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: v, Checksums: true})
+		p, err := openOrCreate("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v, Checksums: true})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -781,7 +781,7 @@ func TestConservationPeelBoundary(t *testing.T) {
 		}
 		p.Snapshot()
 		listed, segs := rplListed(t, p)
-		for id := p.metaUnits(); id < node.UnitID(p.meta.HighWater); id++ {
+		for id := metaUnits; id < node.UnitID(p.meta.HighWater); id++ {
 			n := 0
 			for _, b := range []bool{live[id], listed[id], segs[id]} {
 				if b {
@@ -803,7 +803,7 @@ func TestConservationPeelBoundary(t *testing.T) {
 // over-floor entry relies on chain-wide order).
 func TestQuarantineSeqOrder(t *testing.T) {
 	v := newMemVFS()
-	p, err := openOrCreate("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: v, Checksums: true})
+	p, err := openOrCreate("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v, Checksums: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -841,7 +841,7 @@ func TestQuarantineSeqOrder(t *testing.T) {
 	le.PutUint64(rv.durable[entOff:], 999)
 	le.PutUint64(rv.durable[off+4096-8:], xxh3Sum(rv.durable[off:off+4096-8]))
 	copy(rv.volatile[off:off+4096], rv.durable[off:off+4096])
-	rp, err := openOrCreate("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: rv, Checksums: true})
+	rp, err := openOrCreate("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: rv, Checksums: true})
 	if err != nil {
 		t.Fatalf("order violation must quarantine, not fail the open: %v", err)
 	}
@@ -858,7 +858,7 @@ func TestQuarantineSeqOrder(t *testing.T) {
 // state, so the shapes need no I/O to construct.
 func maintProbePager(t *testing.T) *Pager {
 	t.Helper()
-	p, err := openOrCreate("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: newMemVFS()})
+	p, err := openOrCreate("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: newMemVFS()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -937,9 +937,9 @@ func TestMaintTailFree(t *testing.T) {
 	// A file too small to hold the reserve never reports free,
 	// whatever the pool holds.
 	resetMaintProbe(p)
-	// The reserve alone, with no free block above it: below need at
-	// every unit size (need = segReserveUnits + one block).
-	p.highWater = p.metaUnits() + p.segReserveUnits()
+	// The reserve alone, with no free unit above it: below need
+	// (need = segReserveUnits + 1).
+	p.highWater = metaUnits + p.segReserveUnits()
 	if p.MaintTailFree() {
 		t.Fatal("undersized file reported a free tail")
 	}
@@ -1021,7 +1021,7 @@ func TestMapHintsBounds(t *testing.T) {
 		t.Skip("hints compiled out in this build")
 	}
 	v := newMemVFS()
-	p, err := openOrCreate("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: v})
+	p, err := openOrCreate("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1040,7 +1040,7 @@ func TestMapHintsBounds(t *testing.T) {
 		t.Fatal(err)
 	}
 	rec := &hintRecorder{VFS: v.reboot()}
-	rp, err := openOrCreate("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: rec,
+	rp, err := openOrCreate("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: rec,
 		Hints: MapHints{Populate: true, Cold: true}})
 	if err != nil {
 		t.Fatal(err)
@@ -1061,7 +1061,7 @@ func TestMapHintsBounds(t *testing.T) {
 	// Opt-in is load-bearing: the zero-value MapHints must hint
 	// nothing (Populate costs a whole-file read at open).
 	off := &hintRecorder{VFS: v.reboot()}
-	op, err := openOrCreate("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: off})
+	op, err := openOrCreate("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: off})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1083,7 +1083,7 @@ func TestMapHintsBounds(t *testing.T) {
 // panicked instead of erroring.
 func TestOpenRejectsMaxSizeBelowFrontier(t *testing.T) {
 	v := newMemVFS()
-	p, err := openOrCreate("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: v})
+	p, err := openOrCreate("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1101,7 +1101,7 @@ func TestOpenRejectsMaxSizeBelowFrontier(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Exactly at the frontier: supported, must reopen.
-	rp, err := openOrCreate("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: exact, VFS: v.reboot()})
+	rp, err := openOrCreate("", Options{poisonRecycled: true, MaxSize: exact, VFS: v.reboot()})
 	if err != nil {
 		t.Fatalf("Open at exact frontier MaxSize %d: %v", exact, err)
 	}
@@ -1109,7 +1109,7 @@ func TestOpenRejectsMaxSizeBelowFrontier(t *testing.T) {
 		t.Fatal(err)
 	}
 	// One byte short: refused cleanly.
-	if _, err := openOrCreate("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: exact - 1, VFS: v.reboot()}); err == nil {
+	if _, err := openOrCreate("", Options{poisonRecycled: true, MaxSize: exact - 1, VFS: v.reboot()}); err == nil {
 		t.Fatal("Open accepted a MaxSize below the recovered frontier")
 	}
 }
@@ -1123,7 +1123,7 @@ func TestPrefetchHintRuns(t *testing.T) {
 		t.Skip("hints compiled out in this build")
 	}
 	v := newMemVFS()
-	p, err := openOrCreate("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: v})
+	p, err := openOrCreate("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1137,7 +1137,7 @@ func TestPrefetchHintRuns(t *testing.T) {
 		t.Fatal(err)
 	}
 	rec := &hintRecorder{VFS: v.reboot()}
-	rp, err := openOrCreate("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: rec,
+	rp, err := openOrCreate("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: rec,
 		Hints: MapHints{Prefetch: true}})
 	if err != nil {
 		t.Fatal(err)
@@ -1168,7 +1168,7 @@ func TestPrefetchHintRuns(t *testing.T) {
 		t.Fatal(err)
 	}
 	off := &hintRecorder{VFS: v.reboot()}
-	op, err := openOrCreate("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: off})
+	op, err := openOrCreate("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: off})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1190,7 +1190,7 @@ func TestPrefetchHintRuns(t *testing.T) {
 // regime is actually reached so the coverage cannot silently lapse.
 func TestListedPagesSurface(t *testing.T) {
 	v := newMemVFS()
-	p, err := openOrCreate("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: v})
+	p, err := openOrCreate("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1222,7 +1222,7 @@ func TestListedPagesSurface(t *testing.T) {
 	if err := p.Close(); err != nil {
 		t.Fatal(err)
 	}
-	rp, err := openOrCreate("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: v.reboot()})
+	rp, err := openOrCreate("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v.reboot()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1266,7 +1266,7 @@ func TestListedPagesSurface(t *testing.T) {
 // batch cursor plus the pool.
 func TestRPLReachBatchCursor(t *testing.T) {
 	v := newMemVFS()
-	p, err := openOrCreate("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: v})
+	p, err := openOrCreate("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1299,11 +1299,8 @@ func TestRPLReachBatchCursor(t *testing.T) {
 		}
 	})
 	want := map[node.UnitID]int{}
-	// Segment pages report as whole blockUnits-long runs.
 	for _, seg := range p.rpl {
-		for i := 0; i < p.blockUnits(); i++ {
-			want[seg.id+node.UnitID(i)]++
-		}
+		want[seg.id]++
 	}
 	for si := p.cursorSeg; si < len(p.rpl); si++ {
 		start := 0
@@ -1347,7 +1344,7 @@ func TestWrittenBytesAccounting(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			v := newMemVFS()
 			v.noWindows = noWin
-			p, err := openOrCreate("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: v})
+			p, err := openOrCreate("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1410,7 +1407,7 @@ func TestQuarantineForeignTypePublishesTruncation(t *testing.T) {
 	v := newMemVFS()
 	// Checksums off: the type byte is then the sole check that can
 	// reject the relabelled segment, so the pin isolates it.
-	opts := Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: v}
+	opts := Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v}
 	p, err := openOrCreate("", opts)
 	if err != nil {
 		t.Fatal(err)
@@ -1430,7 +1427,7 @@ func TestQuarantineForeignTypePublishesTruncation(t *testing.T) {
 	// Relabel the tail segment's type byte.
 	rv := v.reboot()
 	rv.corrupt(int64(tail) * 4096)
-	rp, err := openOrCreate("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: rv})
+	rp, err := openOrCreate("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: rv})
 	if err != nil {
 		t.Fatalf("a foreign segment type must not fail the open: %v", err)
 	}
@@ -1447,7 +1444,7 @@ func TestQuarantineForeignTypePublishesTruncation(t *testing.T) {
 		t.Fatal(err)
 	}
 	rv2 := rv.reboot()
-	rp2, err := openOrCreate("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: rv2})
+	rp2, err := openOrCreate("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: rv2})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1467,7 +1464,7 @@ func TestQuarantineForeignTypePublishesTruncation(t *testing.T) {
 // order check is the sole detector).
 func TestQuarantineEntryOrderWithinSegment(t *testing.T) {
 	v := newMemVFS()
-	opts := Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: v}
+	opts := Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v}
 	p, err := openOrCreate("", opts)
 	if err != nil {
 		t.Fatal(err)
@@ -1485,7 +1482,7 @@ func TestQuarantineEntryOrderWithinSegment(t *testing.T) {
 	if tail == 0 {
 		t.Fatal("no RPL tail after retiring commits")
 	}
-	seg := p.Run(tail, p.blockUnits())
+	seg := p.Run(tail, 1)
 	if cnt := int(le.Uint16(seg[2:])); cnt < 2 {
 		t.Fatalf("fixture: tail segment holds %d entries, want at least 2", cnt)
 	}
@@ -1498,7 +1495,7 @@ func TestQuarantineEntryOrderWithinSegment(t *testing.T) {
 	seq0 := le.Uint64(rv.durable[base : base+8])
 	le.PutUint64(rv.durable[base+rplEntrySize:], seq0-1)
 	le.PutUint64(rv.volatile[base+rplEntrySize:], seq0-1)
-	rp, err := openOrCreate("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: rv})
+	rp, err := openOrCreate("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: rv})
 	if err != nil {
 		t.Fatalf("an out-of-order segment must not fail the open: %v", err)
 	}
@@ -1506,4 +1503,75 @@ func TestQuarantineEntryOrderWithinSegment(t *testing.T) {
 	if got := rp.Quarantined(); got != 1 {
 		t.Fatalf("quarantined %d truncations, want 1", got)
 	}
+}
+
+// TestReclaimMetricsConsistency pins the Metrics() observability
+// surface: between batches the filtered backlog equals the published
+// stat (one definition of "listed"), the raw chain count bounds it from
+// above, and the work counters are monotone with serving activity
+// accounted.
+func TestReclaimMetricsConsistency(t *testing.T) {
+	p, err := openOrCreate("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: newMemVFS()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	var prev ReclaimMetrics
+	var prevPrev node.UnitID
+	for i := 0; i < 40; i++ {
+		id, b := p.AllocRun(1)
+		b[0] = 0x01
+		if prevPrev != 0 {
+			p.Retire(prevPrev)
+		}
+		prevPrev = id
+		if err := p.Commit(id); err != nil {
+			t.Fatal(err)
+		}
+		m := p.Metrics()
+		if m.ListedUnits != int(p.ListedUnits()) {
+			t.Fatalf("batch %d: Metrics.ListedUnits %d != published backlog %d — two definitions of listed", i, m.ListedUnits, p.ListedUnits())
+		}
+		if m.ChainEntries < m.ListedEntries || m.ChainUnits < m.ListedUnits {
+			t.Fatalf("batch %d: raw chain (%d/%d) below the filtered backlog (%d/%d)", i, m.ChainEntries, m.ChainUnits, m.ListedEntries, m.ListedUnits)
+		}
+		if m.Pulls < prev.Pulls || m.BlockedMoves < prev.BlockedMoves || m.FrontierAllocs < prev.FrontierAllocs || m.PoolServes < prev.PoolServes {
+			t.Fatalf("batch %d: a work counter went backwards", i)
+		}
+		prev = m
+	}
+	if prev.PoolServes == 0 && prev.FrontierAllocs == 0 {
+		t.Fatal("no demand was served at all: the fixture exercised nothing")
+	}
+
+	// Suppress one listed entry white-box (as a targeted take would;
+	// nothing commits after) and verify the two definitions diverge:
+	// Listed* filters suppression, Chain* does not.
+	var victim rplEntry
+	p.walkListed(p.cursorSeg, p.cursorEnt, func(e rplEntry) {
+		if victim.count == 0 {
+			victim = e
+		}
+	})
+	if victim.count == 0 {
+		t.Fatal("fixture: nothing listed to suppress")
+	}
+	p.consumedMk[victim.key()] = struct{}{}
+	m := p.Metrics()
+	if m.ChainUnits <= m.ListedUnits {
+		t.Fatalf("suppressed entry: chain %d units must strictly exceed listed %d — the raw and filtered walks are not distinct", m.ChainUnits, m.ListedUnits)
+	}
+	if want := int(sumListedNow(p)); m.ListedUnits != want {
+		t.Fatalf("filtered walk %d units, canonical filtered walk says %d", m.ListedUnits, want)
+	}
+}
+
+// sumListedNow re-derives the filtered backlog from the in-memory
+// cursor — the test-side twin of the canonical walk, for probes taken
+// after white-box suppression (the published stat refreshes only at
+// publish).
+func sumListedNow(p *Pager) uint64 {
+	var n uint64
+	p.walkListed(p.cursorSeg, p.cursorEnt, func(e rplEntry) { n += uint64(e.count) })
+	return n
 }

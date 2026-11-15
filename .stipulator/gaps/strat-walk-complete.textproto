@@ -2,7 +2,7 @@
 # proto-message: stipulator.v1.Gap
 
 requirement_id: "REQ-strat-walk-complete"
-reason: "example witnesses bound across all five walks (sweep+scrub engine-tier on a chained tree, drop/rangedel/relocate tree-tier, drain retirement); invariant-class property witness lands with the first strategy adding a linkage kind"
-content_hash: "ad24618f46be71c6189b567f0bc4bcc54a7dd410d6e2a01bcdd965edd53bf5c6"
-source_hash: "7a5b29365344b6a2f2f0523bc67928efad2c214be756bbd29235574ebc569bc9"
+reason: "example witnesses bound across sweep, scrub, clone, drop, range-delete, and relocate; invariant property witness lands with the witness pass (docs/issues/witness-pass.md)"
+content_hash: "72de42b65e1184b43e008f6b61f7d49ba6b4c73bda566f641a1a9ccb83d10c3f"
+source_hash: "26de9ccded805eb7326108c1222b9bcf74504df234e70b0e835d7c4cba479072"
 lands { covered: "REQ-strat-walk-complete" }

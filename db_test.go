@@ -2782,31 +2782,39 @@ func TestWriteBacklogCountsCollectedBatch(t *testing.T) {
 	}
 }
 
-// TestOpenUnitSizeGate pins the engine tier's unit gate: every
-// format-valid unit opens and is adopted, an out-of-range unit is
-// forbidden outright (REQ-format-units).
+// TestOpenUnitSizeGate pins the engine tier's fixed 4 KiB unit gate
+// (REQ-format-units): Create stamps 4096, and Open refuses any store
+// whose meta slot carries a non-4096 UnitSize with ErrStructure.
 func TestOpenUnitSizeGate(t *testing.T) {
-	for _, us := range []int{1024, 2048, 4096} {
-		db, err := openOrCreate(filepath.Join(t.TempDir(), "db"), Options{UnitSize: us})
-		if err != nil {
-			t.Fatalf("unit %d refused: %v", us, err)
-		}
-		if got := db.p.UnitSize(); got != us {
-			t.Fatalf("unit %d: pager adopted %d", us, got)
-		}
-		db.Close()
-	}
-	for _, us := range []int{512, 3000, 8192} {
-		if _, err := openOrCreate(filepath.Join(t.TempDir(), "db"), Options{UnitSize: us}); err == nil ||
-			!strings.Contains(err.Error(), "outside the supported units") {
-			t.Fatalf("unit %d: want the out-of-range refusal, got %v", us, err)
-		}
-	}
-	db, err := openOrCreate(filepath.Join(t.TempDir(), "db"), Options{UnitSize: 4096})
+	db, err := openOrCreate(filepath.Join(t.TempDir(), "db"), Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
+	if got := db.p.UnitSize(); got != 4096 {
+		t.Fatalf("pager adopted %d, want 4096", got)
+	}
 	db.Close()
+
+	for _, us := range []uint32{1024, 2048, 3000, 8192} {
+		path := filepath.Join(t.TempDir(), fmt.Sprintf("db-%d", us))
+		raw := make([]byte, 8192)
+		file.EncodeMeta(raw[:file.SlotSize], file.Meta{
+			Version:   file.FormatVersion,
+			UnitSize:  us,
+			Seq:       1,
+			HighWater: 2,
+			Flags:     file.FlagChecksums,
+		})
+		if err := os.WriteFile(path, raw, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if db, err := Open(path, Options{}); err == nil {
+			db.Close()
+			t.Fatalf("unit %d: Open accepted a non-4096 meta slot", us)
+		} else if !errors.Is(err, ErrCorrupt) || !errors.Is(err, ErrStructure) {
+			t.Fatalf("unit %d: Open = %v, want ErrCorrupt/ErrStructure", us, err)
+		}
+	}
 }
 
 // TestOpenPropagatesPagerError pins the error path out of Open: a
@@ -2929,7 +2937,7 @@ func TestRunBatchStatsAndAbortPaths(t *testing.T) {
 		t.Fatal(err)
 	}
 	fv := &faultVFS{VFS: osv}
-	db, err := openOrCreate(path, Options{vfs: fv})
+	db, err := openOrCreateWithVFS(path, Options{}, fv)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -3098,14 +3106,19 @@ func TestUnservedGeometryRefusals(t *testing.T) {
 	// on record, counted by the reachability walk, not the scrub: the
 	// oracle for "continued" below.
 	want := reachableFrameUnits(t, db)
-	// Exponent 5 at unit 4096 leaves the 64 KiB domain — corrupt for
-	// THIS database. Planted directly: CreateTree refuses it. The name
-	// sorts BEFORE the served tree so the scrub's continuation past
-	// the refused record is what verifies the served tree.
-	rec := tree.RegRecord{GroupTarget: 16, LeafType: node.PageLeafInterleaved,
-		BranchType: node.PageBranchPlain, NodeSizeExp: 5}
+	// Exponent 5 leaves the 0..4 (4..64 KiB) domain — corrupt on the
+	// wire. Planted directly at byte 15 (NodeSizeExp): CreateTree and
+	// EncodeRegRecord refuse to produce it. The name sorts BEFORE the
+	// served tree so the scrub's continuation past the refused record
+	// is what verifies the served tree.
+	raw := tree.EncodeRegRecord(tree.RegRecord{
+		GroupTarget: 16,
+		LeafType:    node.PageLeafInterleaved,
+		BranchType:  node.PageBranchPlain,
+	})
+	raw[15] = 5
 	if err := db.Update(func(tx *Tx) error {
-		return tx.reg.Put([]byte("0geo"), tree.EncodeRegRecord(rec))
+		return tx.reg.Put([]byte("0geo"), raw)
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -3522,7 +3535,7 @@ func TestFailedBarrierRefusesUntilReopen(t *testing.T) {
 		t.Fatal(err)
 	}
 	fv := &faultVFS{VFS: osv}
-	db, err := openOrCreate(path, Options{vfs: fv, Anchored: true})
+	db, err := openOrCreateWithVFS(path, Options{Anchored: true}, fv)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -3599,7 +3612,7 @@ func TestFailedSlotBarrierRefusesQueuedUpdates(t *testing.T) {
 		t.Fatal(err)
 	}
 	fv := &faultVFS{VFS: osv}
-	db, err := openOrCreate(path, Options{vfs: fv})
+	db, err := openOrCreateWithVFS(path, Options{}, fv)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -4295,7 +4308,7 @@ func TestWindowPolicySelectsThePath(t *testing.T) {
 			WindowOpen(m []byte, off, length int64) error
 			WindowClose(m []byte, off, length int64) error
 		})
-		db, err := openOrCreate(path, Options{vfs: v, Windows: policy})
+		db, err := openOrCreateWithVFS(path, Options{Windows: policy}, v)
 		if err != nil {
 			t.Fatal(err)
 		}

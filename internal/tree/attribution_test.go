@@ -109,7 +109,7 @@ func TestUnitAttributionExact(t *testing.T) {
 
 	t.Run("plain-shadows-and-extents", func(t *testing.T) {
 		cfg := node.Config{PageSize: 4096, GroupTarget: 16, InlineT: 64}
-		m := newMemPager(cfg.PageSize)
+		m := newMemPager()
 		var ctr UnitCounters
 		tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchPlain{}, 0, m, &ctr)
 		base := baseline{m.next, 0}
@@ -150,7 +150,7 @@ func TestUnitAttributionExact(t *testing.T) {
 
 	t.Run("segregated-leaf-shadows", func(t *testing.T) {
 		cfg := node.Config{PageSize: 4096, GroupTarget: 16, InlineT: 64}
-		m := newMemPager(cfg.PageSize)
+		m := newMemPager()
 		var ctr UnitCounters
 		tr := NewWriter(cfg, node.LeafSegregated{}, node.BranchSegregated{}, 0, m, &ctr)
 		base := baseline{m.next, 0}
@@ -173,7 +173,7 @@ func TestUnitAttributionExact(t *testing.T) {
 
 	t.Run("buffered-sidecars", func(t *testing.T) {
 		cfg := node.Config{PageSize: 4096, GroupTarget: 16, InlineT: 64, BufferFence: true, SpillDepth: 1}
-		m := newMemPager(cfg.PageSize)
+		m := newMemPager()
 		var ctr UnitCounters
 		tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, 0, m, &ctr)
 		base := baseline{m.next, 0}
@@ -195,7 +195,7 @@ func TestUnitAttributionExact(t *testing.T) {
 	for _, windows := range []bool{true, false} {
 		t.Run(fmt.Sprintf("loader-windows=%v", windows), func(t *testing.T) {
 			cfg := node.Config{PageSize: 4096, GroupTarget: 16, InlineT: 64}
-			m := newMemPager(cfg.PageSize)
+			m := newMemPager()
 			m.noWindows = !windows
 			var ctr UnitCounters
 			tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchPlain{}, 0, m, &ctr)

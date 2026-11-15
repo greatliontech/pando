@@ -306,7 +306,7 @@ func TestLeafOverflowGolden(t *testing.T) {
 // TestInlineThresholdDerivation: two worst-case overflow entries fit
 // every page type at the derived T, and Validate rejects above it.
 func TestInlineThresholdDerivation(t *testing.T) {
-	for _, ps := range []int{1024, 2048, 4096, 65536} {
+	for _, ps := range []int{4096, 8192, 16384, 65536} {
 		for _, sw := range []int{0, 8} {
 			for _, cks := range []bool{true, false} {
 				testInlineThresholdDerivation(t, ps, sw, cks)
@@ -563,7 +563,7 @@ func TestInlineThresholdFollowsDeclaredLayouts(t *testing.T) {
 		branchOK = b.Build(cfg, page, seps, 9) == 2
 		return
 	}
-	for ps := 1024; ps <= 65536; ps <<= 1 {
+	for ps := 4096; ps <= 65536; ps <<= 1 {
 		for _, cks := range []bool{true, false} {
 			for _, sw := range []int{0, 8} {
 				blind := DeriveInlineT(&Config{PageSize: ps, GroupTarget: 6, SuffixWidth: sw, Checksums: cks})

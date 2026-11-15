@@ -889,88 +889,85 @@ func TestDSTMaintenanceCrash(t *testing.T) {
 // mis-framed read all surface here as recovery or read failures.
 func TestDSTMixedGeometry(t *testing.T) {
 	names := []string{"g0", "g1", "g2"}
-	for _, unit := range []int{4096, 2048, 1024} {
-		unit := unit
-		for _, seed := range dstSeeds {
-			t.Run(fmt.Sprintf("unit=%d/seed=%d", unit, seed), func(t *testing.T) {
-				dstSim(t, seed, func(t *testing.T) {
-					var p dstProgress
-					dstSlowHost(func() {
-						go func() {
-							db, err := pando.Create(dstPath, pando.Options{UnitSize: unit, MaxSize: 1 << 26}, nil)
-							if err != nil {
-								return
+	for _, seed := range dstSeeds {
+		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
+			dstSim(t, seed, func(t *testing.T) {
+				var p dstProgress
+				dstSlowHost(func() {
+					go func() {
+						db, err := pando.Create(dstPath, pando.Options{MaxSize: 1 << 26}, nil)
+						if err != nil {
+							return
+						}
+						if err := db.Update(func(tx *pando.Tx) error {
+							for e, n := range names {
+								if _, err := tx.CreateTree(n, pando.TreeConfig{NodeSizeExp: uint8(e)}); err != nil {
+									return err
+								}
 							}
-							if err := db.Update(func(tx *pando.Tx) error {
-								for e, n := range names {
-									if _, err := tx.CreateTree(n, pando.TreeConfig{NodeSizeExp: uint8(e)}); err != nil {
+							return nil
+						}); err != nil {
+							return
+						}
+						for i := int64(1); i <= 300; i++ {
+							err := db.Update(func(tx *pando.Tx) error {
+								for _, n := range names {
+									if err := dstCommitStepOn(tx, n, i); err != nil {
 										return err
 									}
 								}
 								return nil
-							}); err != nil {
-								return
-							}
-							for i := int64(1); i <= 300; i++ {
-								err := db.Update(func(tx *pando.Tx) error {
-									for _, n := range names {
-										if err := dstCommitStepOn(tx, n, i); err != nil {
-											return err
-										}
-									}
-									return nil
-								})
-								if err != nil {
-									return // crashed underneath us
-								}
-								p.committed.Store(i)
-							}
-						}()
-					})
-					// One mixed-geometry commit: three trees' page writes at the
-					// unit's frame size, the barriers.
-					dstCut(t, seed, 50*time.Millisecond, 12*dstDiskLatency, p.committed.Load, 0, 300)
-					simulation.Host("db", simulation.HostConfig{}, func() {
-						db, err := pando.Open(dstPath, pando.Options{UnitSize: unit, MaxSize: 1 << 26})
-						if err != nil {
-							t.Fatalf("recovery failed: %v", err)
-						}
-						defer db.Close()
-						floor := p.committed.Load()
-						if err := db.View(func(tx *pando.Tx) error {
-							for _, n := range names {
-								if _, err := dstVerifyTree(tx, n, floor, 300); err != nil {
-									return err
-								}
-							}
-							// The recovered registry enumerates exactly the
-							// trees the crashed run created — the same
-							// state the reads above observed.
-							got, err := tx.Trees(nil, nil)
+							})
 							if err != nil {
+								return // crashed underneath us
+							}
+							p.committed.Store(i)
+						}
+					}()
+				})
+				// One mixed-geometry commit: three trees' page writes at 4, 8,
+				// and 16 KiB frame sizes, plus the barriers.
+				dstCut(t, seed, 50*time.Millisecond, 12*dstDiskLatency, p.committed.Load, 0, 300)
+				simulation.Host("db", simulation.HostConfig{}, func() {
+					db, err := pando.Open(dstPath, pando.Options{MaxSize: 1 << 26})
+					if err != nil {
+						t.Fatalf("recovery failed: %v", err)
+					}
+					defer db.Close()
+					floor := p.committed.Load()
+					if err := db.View(func(tx *pando.Tx) error {
+						for _, n := range names {
+							if _, err := dstVerifyTree(tx, n, floor, 300); err != nil {
 								return err
 							}
-							// The creating commit is atomic: the recovered
-							// registry names all of them or none.
-							if !slices.Equal(got, names) && (floor > 0 || len(got) != 0) {
-								return fmt.Errorf("recovered enumeration %q, want %q or none", got, names)
-							}
-							return nil
-						}); err != nil {
-							t.Fatal(err)
 						}
-						// The recovered image also sweeps clean: no live
-						// multi-unit frame's tail reads as leaked. swept==0
-						// is exact HERE (unlike the maintenance-crash arm's
-						// any-count contract): no maintenance ran, so a
-						// crash alone cannot orphan pages — anything swept
-						// is a live unit misread as leaked.
-						if swept, err := db.SweepLeaked(); err != nil || swept != 0 {
-							t.Fatalf("post-recovery sweep: swept=%d err=%v", swept, err)
+						// The recovered registry enumerates exactly the
+						// trees the crashed run created — the same
+						// state the reads above observed.
+						got, err := tx.Trees(nil, nil)
+						if err != nil {
+							return err
 						}
-					})
+						// The creating commit is atomic: the recovered
+						// registry names all of them or none.
+						if !slices.Equal(got, names) && (floor > 0 || len(got) != 0) {
+							return fmt.Errorf("recovered enumeration %q, want %q or none", got, names)
+						}
+						return nil
+					}); err != nil {
+						t.Fatal(err)
+					}
+					// The recovered image also sweeps clean: no live
+					// multi-unit frame's tail reads as leaked. swept==0
+					// is exact HERE (unlike the maintenance-crash arm's
+					// any-count contract): no maintenance ran, so a
+					// crash alone cannot orphan pages — anything swept
+					// is a live unit misread as leaked.
+					if swept, err := db.SweepLeaked(); err != nil || swept != 0 {
+						t.Fatalf("post-recovery sweep: swept=%d err=%v", swept, err)
+					}
 				})
 			})
-		}
+		})
 	}
 }

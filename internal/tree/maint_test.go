@@ -14,11 +14,7 @@ import (
 // and its oracle.
 func maintShape(t *testing.T, cfg node.Config, lc layoutCase, n int) (*Tree, *memPager, map[string]string) {
 	t.Helper()
-	ps := cfg.UnitSize
-	if ps == 0 {
-		ps = cfg.PageSize
-	}
-	m := newMemPager(ps)
+	m := newMemPager()
 	tr := NewWriter(cfg, lc.leaf, lc.branch, 0, m, nil)
 	oracle := map[string]string{}
 	rng := rand.New(rand.NewPCG(0xA1B7, 5))
@@ -206,7 +202,7 @@ func (w *licensedWriter) AllocFrames(frames, frameUnits int) (node.UnitID, []byt
 }
 
 func (w *licensedWriter) AllocExtent(n uint64) (node.UnitID, []byte, []byte) {
-	w.taken += node.ExtentRunUnits(w.memPager.ps, n)
+	w.taken += node.ExtentRunUnits(n)
 	return w.memPager.AllocExtent(n)
 }
 
@@ -459,7 +455,7 @@ func TestRelocateCircuitSlices(t *testing.T) {
 			// cannot change a run's length, so the pause position is
 			// byte-stable slice after slice: the exact walk-side
 			// predicate the driver's wedge hysteresis consumes.
-			mW := newMemPager(cfg.PageSize)
+			mW := newMemPager()
 			trW := NewWriter(cfg, lc.leaf, lc.branch, 0, mW, nil)
 			bigVal := make([]byte, 30000) // an ~8-page extent run
 			if err := trW.Put([]byte("wedge/key"), bigVal); err != nil {
@@ -543,7 +539,7 @@ func TestRelocateEscalationAdmitsOneOversizedItem(t *testing.T) {
 	for _, lc := range layoutCases()[:2] {
 		t.Run(lc.name, func(t *testing.T) {
 			cfg := node.Config{PageSize: 4096, GroupTarget: 8, InlineT: 32}
-			m := newMemPager(cfg.PageSize)
+			m := newMemPager()
 			tr := NewWriter(cfg, lc.leaf, lc.branch, 0, m, nil)
 			bigVal := make([]byte, 30000) // ~8-page extent runs
 			if err := tr.Put([]byte("esc/a"), bigVal); err != nil {
@@ -609,7 +605,7 @@ func TestRelocateWindowsInAnyOrder(t *testing.T) {
 	for _, lc := range layoutCases()[:2] {
 		t.Run(lc.name, func(t *testing.T) {
 			cfg := node.Config{PageSize: 4096, GroupTarget: 8, InlineT: 32}
-			m := newMemPager(cfg.PageSize)
+			m := newMemPager()
 			tr := NewWriter(cfg, lc.leaf, lc.branch, 0, m, nil)
 			bigVal := make([]byte, 30000) // ~8-page extent runs
 			for _, k := range []string{"order/a", "order/b"} {
@@ -657,7 +653,7 @@ func TestRelocateWindowsInAnyOrder(t *testing.T) {
 func TestEscalationConsultsPooledCheckOnly(t *testing.T) {
 	lc := layoutCases()[0]
 	cfg := node.Config{PageSize: 4096, GroupTarget: 8, InlineT: 32}
-	m := newMemPager(cfg.PageSize)
+	m := newMemPager()
 	tr := NewWriter(cfg, lc.leaf, lc.branch, 0, m, nil)
 	if err := tr.Put([]byte("esc/one"), make([]byte, 30000)); err != nil {
 		t.Fatal(err)
@@ -703,7 +699,7 @@ func TestReaderRefusesEveryMutation(t *testing.T) {
 	for _, lc := range layoutCases()[:2] {
 		t.Run(lc.name, func(t *testing.T) {
 			cfg := node.Config{PageSize: 4096, GroupTarget: 8, InlineT: 32}
-			m := newMemPager(cfg.PageSize)
+			m := newMemPager()
 			tr := NewWriter(cfg, lc.leaf, lc.branch, 0, m, nil)
 			if err := tr.Put([]byte("k"), []byte("v")); err != nil {
 				t.Fatal(err)

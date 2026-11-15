@@ -137,7 +137,7 @@ func TestLoadDifferential(t *testing.T) {
 					for seed := uint64(0); seed < orders; seed++ {
 						order := slices.Clone(keys)
 						rand.New(rand.NewPCG(uint64(n), 11+seed)).Shuffle(len(order), func(i, j int) { order[i], order[j] = order[j], order[i] })
-						mp := newMemPager(cfg.PageSize)
+						mp := newMemPager()
 						ref = NewWriter(cfg, lc.leaf, lc.branch, 0, mp, nil)
 						for _, k := range order {
 							if err := ref.Put([]byte(k), []byte(oracle[k])); err != nil {
@@ -146,7 +146,7 @@ func TestLoadDifferential(t *testing.T) {
 						}
 					}
 					// The loaded tree.
-					ml := newMemPager(cfg.PageSize)
+					ml := newMemPager()
 					ld := NewWriter(cfg, lc.leaf, lc.branch, 0, ml, nil)
 					if err := ld.Load(sortedSource(oracle)); err != nil {
 						t.Fatalf("Load: %v", err)
@@ -315,7 +315,7 @@ func TestLoadFallback(t *testing.T) {
 	for i := 0; i < 2000; i++ {
 		oracle[fmt.Sprintf("k%08d", rng.IntN(1<<20))] = fmt.Sprintf("v%d", i)
 	}
-	mp := newMemPager(cfg.PageSize)
+	mp := newMemPager()
 	mp.noWindows = true
 	tr := NewWriter(cfg, node.LeafSegregated{}, node.BranchSegregated{}, 0, mp, nil)
 	if err := tr.Load(sortedSource(oracle)); err != nil {
@@ -331,7 +331,7 @@ func TestLoadFallback(t *testing.T) {
 // contents (retired, not leaked) and installs the new.
 func TestLoadReplaces(t *testing.T) {
 	cfg := node.Config{PageSize: 4096, GroupTarget: 16, InlineT: 64}
-	mp := newMemPager(cfg.PageSize)
+	mp := newMemPager()
 	tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchPlain{}, 0, mp, nil)
 	old := map[string]string{}
 	for i := 0; i < 1500; i++ {
@@ -364,7 +364,7 @@ func TestLoadReplaces(t *testing.T) {
 func TestLoadUnsorted(t *testing.T) {
 	cfg := node.Config{PageSize: 4096, GroupTarget: 16}
 	for _, seq := range [][]string{{"b", "a"}, {"a", "a"}, {"", ""}, {"a", "b", "b"}} {
-		mp := newMemPager(cfg.PageSize)
+		mp := newMemPager()
 		tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchPlain{}, 0, mp, nil)
 		i := 0
 		src := func() ([]byte, []byte, bool, error) {
@@ -387,7 +387,7 @@ func TestLoadUnsorted(t *testing.T) {
 // TestLoadSourceError: a source error surfaces verbatim and poisons.
 func TestLoadSourceError(t *testing.T) {
 	cfg := node.Config{PageSize: 4096, GroupTarget: 16}
-	mp := newMemPager(cfg.PageSize)
+	mp := newMemPager()
 	tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchPlain{}, 0, mp, nil)
 	boom := errors.New("boom")
 	i := 0
@@ -409,7 +409,7 @@ func TestLoadSourceError(t *testing.T) {
 // TestLoadReadOnly: Load through a read view is refused.
 func TestLoadReadOnly(t *testing.T) {
 	cfg := node.Config{PageSize: 4096, GroupTarget: 16}
-	tr := NewReader(cfg, node.LeafInterleaved{}, node.BranchPlain{}, 0, newMemPager(cfg.PageSize))
+	tr := NewReader(cfg, node.LeafInterleaved{}, node.BranchPlain{}, 0, newMemPager())
 	if err := tr.Load(sortedSource(map[string]string{"a": "b"})); !errors.Is(err, ErrReadOnly) {
 		t.Fatalf("err %v, want ErrReadOnly", err)
 	}
@@ -436,7 +436,7 @@ func TestLoadSuffixBounds(t *testing.T) {
 
 func testLoadSuffixBounds(t *testing.T, lc layoutCase) {
 	cfg := node.Config{PageSize: 4096, GroupTarget: 16, SuffixWidth: 8}
-	mp := newMemPager(cfg.PageSize)
+	mp := newMemPager()
 	tr := NewWriter(cfg, lc.leaf, lc.branch, 0, mp, nil)
 	oracle := map[string]string{}
 	rng := rand.New(rand.NewPCG(9, 9))
@@ -484,7 +484,7 @@ func TestLoadLifecycle(t *testing.T) {
 	cfg := node.Config{PageSize: 4096, GroupTarget: 16}
 	// Poisoned: a failed load leaves only the rollback; a second Load
 	// must refuse through the gate, not run.
-	mp := newMemPager(cfg.PageSize)
+	mp := newMemPager()
 	tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchPlain{}, 0, mp, nil)
 	i := 0
 	bad := func() ([]byte, []byte, bool, error) {
@@ -504,7 +504,7 @@ func TestLoadLifecycle(t *testing.T) {
 		t.Fatalf("load on a poisoned tree: %v, want ErrPoisoned", err)
 	}
 	// Cursor and hint invalidation.
-	mp2 := newMemPager(cfg.PageSize)
+	mp2 := newMemPager()
 	tr2 := NewWriter(cfg, node.LeafInterleaved{}, node.BranchPlain{}, 0, mp2, nil)
 	first := map[string]string{}
 	for i := 0; i < 500; i++ {
@@ -540,7 +540,7 @@ func TestLoadLifecycle(t *testing.T) {
 // fails (unreadable old page) surfaces the error and poisons the tree.
 func TestLoadDropFailurePoisons(t *testing.T) {
 	cfg := node.Config{PageSize: 4096, GroupTarget: 16}
-	mp := newMemPager(cfg.PageSize)
+	mp := newMemPager()
 	tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchPlain{}, 0, mp, nil)
 	old := map[string]string{}
 	for i := 0; i < 2000; i++ {
@@ -570,7 +570,7 @@ func TestLoadDropFailurePoisons(t *testing.T) {
 // double-retire it here.
 func TestLoadOverflowReplaceRetiresOnce(t *testing.T) {
 	cfg := node.Config{PageSize: 4096, GroupTarget: 16, InlineT: 64}
-	mp := newMemPager(cfg.PageSize)
+	mp := newMemPager()
 	tr := NewWriter(cfg, node.LeafSegregated{}, node.BranchSegregated{}, 0, mp, nil)
 	old := map[string]string{}
 	for i := 0; i < 1200; i++ {

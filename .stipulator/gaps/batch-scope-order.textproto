@@ -3,6 +3,6 @@
 
 requirement_id: "REQ-batch-scope-order"
 reason: "built; the witness pass (docs/issues/witness-pass.md) binds the suite and settles the witness class"
-content_hash: "dcccd28f0e89b38bd22fad67cdbdeb0e2c536f4c160a30e166df626ce8720406"
-source_hash: "b266de342044577dd543b37800849c9341fac42ad1f2d326813a2528b8925a41"
+content_hash: "8f3cec3a8f758b9f7938aeb3772141bd11f9b4e3d2afac34bb95dbf9f99402f9"
+source_hash: "ca89aa64f97268bcba9becb353a1eb9c083234e67990dd672ed2854754f89d9a"
 lands { covered: "REQ-batch-scope-order" }

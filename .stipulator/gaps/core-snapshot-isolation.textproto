@@ -3,6 +3,6 @@
 
 requirement_id: "REQ-core-snapshot-isolation"
 reason: "Example pins landed with the public snapshot surface (stability + View/Close race witnesses); the invariant tier's property witness lands with the corpus-wide witness pass."
-content_hash: "1de95a5d3776df4ff506ffbef9835ebb9bfee9c79d966b75eb2b05645c2464cd"
-source_hash: "c91c72d5d5d2afe09b448dd789c7b2dc92eff8e1f4a8d22dc4d3dad23bec6c35"
+content_hash: "286a7cbdfd59cd7b949199127c9284a0e7d67013be67a00881e4f264ec9799c3"
+source_hash: "b97631fc43642871a96b0ae78418ecda80e13558f7275e742f609465f172bf41"
 lands { covered: "REQ-core-snapshot-isolation" }

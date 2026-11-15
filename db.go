@@ -3,7 +3,6 @@ package pando
 import (
 	"errors"
 	"fmt"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -39,9 +38,8 @@ var ErrFaulted = pager.ErrFaulted
 // durable verifying slot, and a crash tears only the slot being
 // replaced, so none verifying means a durable slot was changed.
 // Every verdict wraps one of the two. A configuration the file cannot
-// serve (another unit size, a mapping bound below its frontier, a
-// format version other than this engine's) is refused without a
-// verdict.
+// serve (a mapping bound below its frontier, a format version other
+// than this engine's) is refused without a verdict.
 var (
 	ErrCorrupt   = node.ErrCorrupt
 	ErrDigest    = node.ErrDigest
@@ -77,11 +75,6 @@ var (
 
 // Options configures Open. The zero value is ready to use.
 type Options struct {
-	// UnitSize is the allocation unit in bytes — a power of two in
-	// [1024, 4096], fixed at creation (default 4096). Leave it zero
-	// to adopt an existing file's unit; a nonzero value that differs
-	// from the file's refuses the open.
-	UnitSize int
 	// MaxSize bounds the mapping reservation (default 1 TiB; virtual
 	// address space is the only cost).
 	MaxSize int64
@@ -113,9 +106,6 @@ type Options struct {
 	// persisted: a store written either way reads back the same
 	// (REQ-reclaim-space-edges).
 	Windows WindowPolicy
-	// vfs overrides the pager's OS seam (root-tier tests inject
-	// faults); nil selects the real filesystem.
-	vfs pager.VFS
 	// Maintenance enables the engine-owned background maintenance
 	// loop (sweep on surfaced leaks, compaction steps, periodic
 	// scrubs). Nil = no loop; the per-operation calls remain
@@ -285,7 +275,7 @@ type Stats struct {
 	ReclaimBacklogUnits uint64 // log-listed units awaiting reuse or release
 	FrontierUnits       uint64 // the allocation frontier in units at the last published state: the units below it, the meta region, the free pool and the log's listed units included — not the file's size, which lags a release and holds unpublished grows
 	MaxSizeUnits        uint64 // the mapping bound in units (MaxSize over the unit size, rounded down): the frontier's ceiling, ErrMaxSize past it — so a level is frontier over bound
-	WrittenBytes        uint64 // physical bytes written this open (composed blocks + meta slots)
+	WrittenBytes        uint64 // physical bytes written this open (slab/window writes + meta slots)
 
 	// Per-tree write attribution (this open). TreeUnits maps tree
 	// name to units the tree produced — shadow copies, fresh
@@ -296,9 +286,8 @@ type Stats struct {
 	// counter for the registry tree; RPLUnits the retired-page-log
 	// segment storage (no tree's units — segments scale with
 	// retirement churn and dominate the non-tree writes). The residual
-	// WrittenBytes - unitSize*(sum(TreeUnits)+RegistryUnits+RPLUnits)
-	// is meta slots, sub-block composition rounding, plus checkpoint
-	// republication. The upper-bound
+	// WrittenBytes - 4096*(sum(TreeUnits)+RegistryUnits+RPLUnits)
+	// is meta slots plus checkpoint republication. The upper-bound
 	// caveat above applies to all three counter kinds — TreeUnits/
 	// RegistryUnits on the SERIAL write path (savepoint rollback
 	// discards counted allocations; parallel-apply shards retire
@@ -364,7 +353,11 @@ type update struct {
 // briefly holds copies of every descriptor, so a reopen racing one
 // right after Close can see ErrLocked for that instant.
 func Open(path string, opt Options) (*DB, error) {
-	popt, err := pagerOptions(opt)
+	return openWithVFS(path, opt, nil)
+}
+
+func openWithVFS(path string, opt Options, vfs pager.VFS) (*DB, error) {
+	popt, err := pagerOptions(opt, vfs)
 	if err != nil {
 		return nil, err
 	}
@@ -403,8 +396,12 @@ func Open(path string, opt Options) (*DB, error) {
 // creation refused at any step, removes the temporary and returns
 // the failure (the panic re-raised): a retry is refused by nothing
 // (REQ-core-create).
-func Create(path string, opt Options, init func(*Tx) error) (_ *DB, err error) {
-	popt, err := pagerOptions(opt)
+func Create(path string, opt Options, init func(*Tx) error) (*DB, error) {
+	return createWithVFS(path, opt, nil, init)
+}
+
+func createWithVFS(path string, opt Options, vfs pager.VFS, init func(*Tx) error) (_ *DB, err error) {
+	popt, err := pagerOptions(opt, vfs)
 	if err != nil {
 		return nil, err
 	}
@@ -412,12 +409,11 @@ func Create(path string, opt Options, init func(*Tx) error) (_ *DB, err error) {
 	if err != nil {
 		return nil, err
 	}
-	// Every failure past this point — the handle's wiring, init's
-	// error or panic, a publication failure, the checkpoint, the
-	// install — undoes the creation: the file unlinked under its
-	// current name while still locked, then the handle closed, the
-	// undo's own failures joined onto the cause (a panic propagates
-	// past the undo).
+	// Every failure past this point — init's error or panic, a
+	// publication failure, the checkpoint, the install — undoes the
+	// creation: the file unlinked under its current name while still
+	// locked, then the handle closed, the undo's own failures joined
+	// onto the cause (a panic propagates past the undo).
 	done := false
 	var db *DB
 	defer func() {
@@ -462,15 +458,8 @@ func Create(path string, opt Options, init func(*Tx) error) (_ *DB, err error) {
 }
 
 // pagerOptions maps the public options onto the pager's, refusing
-// what the format or the policy does not admit.
-func pagerOptions(opt Options) (pager.Options, error) {
-	switch opt.UnitSize {
-	case 0, 1024, 2048, 4096:
-	default:
-		// Outside the format's unit range — forbidden outright
-		// (REQ-format-units), not deferred.
-		return pager.Options{}, fmt.Errorf("pando: unit size %d outside the supported units (power of two in [1024, 4096])", opt.UnitSize)
-	}
+// what the policy does not admit.
+func pagerOptions(opt Options, vfs pager.VFS) (pager.Options, error) {
 	var windows pager.WindowPolicy
 	switch opt.Windows {
 	case WindowsAuto:
@@ -486,20 +475,19 @@ func pagerOptions(opt Options) (pager.Options, error) {
 		return pager.Options{}, fmt.Errorf("pando: unknown window policy %d", opt.Windows)
 	}
 	return pager.Options{
-		UnitSize:  opt.UnitSize,
 		MaxSize:   opt.MaxSize,
 		Checksums: !opt.NoChecksums,
 		Anchored:  opt.Anchored,
 		Hints:     opt.Hints,
-		VFS:       opt.vfs,
+		VFS:       vfs,
 		Windows:   windows,
 	}, nil
 }
 
-// newDB wires the handle over an open pager and starts the write
-// path; a refused wiring leaves the pager the caller's to close. The
-// maintenance loop is the caller's to start (startLoop), after a
-// creation's first commit.
+// newDB wires the handle over an open pager, verifies the registry
+// B+tree's frames, and starts the write path; a refused wiring leaves
+// the pager the caller's to close. The maintenance loop is the caller's
+// to start (startLoop), after a creation's first commit.
 func newDB(p *pager.Pager) (*DB, error) {
 	db := &DB{
 		p:       p,
@@ -516,17 +504,23 @@ func newDB(p *pager.Pager) (*DB, error) {
 		// acquirable.
 		db.recordSkip(0, 0)
 	}
-	// The registry's reserved-form records must pair before anything is
-	// served (REQ-core-reserved-names): a reserved name without its
-	// logical tree is a foreign or half-written registry, and the open
-	// fails whole rather than serving a namespace the consumer cannot
-	// reason about.
-	if err := db.validateReservedNames(); err != nil {
+	if err := db.verifyRegistry(); err != nil {
 		return nil, err
 	}
 	db.wg.Add(1)
 	go db.committer()
 	return db, nil
+}
+
+// verifyRegistry walks the registry B+tree's frames once at open so a
+// store whose directory pages rotted while closed is refused at Open
+// rather than handing back an unusable handle; individual tree records
+// are decoded lazily per tree so one damaged record does not bar
+// opening the rest of the database.
+func (db *DB) verifyRegistry() error {
+	return db.View(func(tx *Tx) error {
+		return walkRegistry(&tx.reg, nil, nil, func(string, []byte) error { return nil })
+	})
 }
 
 // startLoop starts the engine-owned maintenance loop when the options
@@ -535,37 +529,6 @@ func (db *DB) startLoop(opt Options) {
 	if opt.Maintenance != nil {
 		db.startMaintenance(*opt.Maintenance)
 	}
-}
-
-// historySuffix is the one reserved form the registry admits: a history
-// tree's name is its logical tree's name followed by this suffix
-// (REQ-hist-composition).
-const historySuffix = "\x00history"
-
-// validateReservedNames walks the registry once at open: every name in
-// the reserved form must be a logical name — one carrying no 0x00 —
-// followed by the history suffix, with that logical tree present.
-func (db *DB) validateReservedNames() error {
-	return db.View(func(tx *Tx) error {
-		names, err := tx.trees(nil, nil, true)
-		if err != nil {
-			return err
-		}
-		present := make(map[string]bool, len(names))
-		for _, n := range names {
-			present[n] = true
-		}
-		for _, n := range names {
-			if !reservedName(n) {
-				continue
-			}
-			logical, ok := strings.CutSuffix(n, historySuffix)
-			if !ok || reservedName(logical) || !present[logical] {
-				return fmt.Errorf("%w: registry record %q is in the reserved form without its logical tree", tree.ErrCorrupt, n)
-			}
-		}
-		return nil
-	})
 }
 
 // publishCatEntry adds a resolved registry entry to the catalog for

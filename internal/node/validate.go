@@ -25,13 +25,13 @@ import "bytes"
 // write shape (the check ran per splice, and a batch splices the
 // same leaf many times).
 
-var (
-	errIvlShape  = structErr(PageLeafInterleaved, "page shape: groups not contiguous or the header not accounted for")
-	errSegShape  = structErr(PageLeafSegregated, "page shape: regions not contiguous or the header not accounted for")
-	errPlainShp  = structErr(PageBranchPlain, "page shape: directory or cells not accounted for")
-	errSegbShape = structErr(PageBranchSegBase, "page shape: heap not ordered or the header not accounted for")
-	errBufShape  = structErr(PageBranchSegBuffer, "page shape: run not packed or its fence malformed")
-	errSideShape = structErr(PageBufferSidecar, "page shape: run not packed")
+const (
+	errIvlShape  structErrString = "type 0x1 page: page shape: groups not contiguous or the header not accounted for"
+	errSegShape  structErrString = "type 0x2 page: page shape: regions not contiguous or the header not accounted for"
+	errPlainShp  structErrString = "type 0x3 page: page shape: directory or cells not accounted for"
+	errSegbShape structErrString = "type 0x4 page: page shape: heap not ordered or the header not accounted for"
+	errBufShape  structErrString = "type 0x5 page: page shape: run not packed or its fence malformed"
+	errSideShape structErrString = "type 0x7 page: page shape: run not packed"
 )
 
 // Validate checks every structural fact the interleaved leaf's

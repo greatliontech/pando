@@ -3,6 +3,6 @@
 
 requirement_id: "REQ-format-key-extent-cut"
 reason: "built; the witness pass (docs/issues/witness-pass.md) binds the suite and settles the witness class"
-content_hash: "fee9073416e3f3721c98d484d2ad2a88c421d0cd057d613e22ed35a8aeeb3ad6"
-source_hash: "00170087cde59cc93202b8561ec0ecc3760e5855337d8606437fe6e7225e81d7"
+content_hash: "e7a119ee80162c5c4b77efee67e0b2b195be0f9450de840a9b811c7817fde45e"
+source_hash: "43ce737b1f69abeba17d04ee1cb8a6fac74fbd2e7b2ace115f4192752caee2a7"
 lands { covered: "REQ-format-key-extent-cut" }

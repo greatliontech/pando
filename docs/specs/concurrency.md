@@ -1,194 +1,47 @@
 # Write concurrency and the batch contract
 
-This spec pins the write path's observable semantics: what an Update
-closure may assume, what a batch guarantees, and the freedom the
-engine reserves below the publication point. Publication itself —
-the single root swap, total commit order, snapshot isolation — is
-pinned by the overview's root requirements; nothing here relaxes
-them.
+This spec defines the observable semantics of `Update`, `UpdateScoped`, `Checkpoint`, write-pressure telemetry, and transaction handle lifetimes. Root commit atomicity, total commit order, and snapshot isolation are governed by `overview.md`.
 
 ## Terminology
 
-**update closure** (term): the function a consumer passes to Update:
-one transaction's worth of reads and writes, applied and published by
-the engine's write path.
+**update closure** (term): the callback passed to `Update` or `UpdateScoped`, executing one transaction's reads and writes against the engine.
 
-**batch** (term): the set of queued update closures one publication
-collects: every closure in a batch applies before the batch's single
-root swap, and a batch publishes all of its successful closures'
-effects together.
+**batch** (term): the group of queued update closures collected into a single commit publication and made visible together in one root swap.
 
-**arrival order** (term): the order in which the write queue accepted
-the batch's closures — the serial order every execution must be
-equivalent to.
+**arrival order** (term): the strict FIFO order in which update closures enter the write queue — the serial execution order every batch publication must match.
 
-**write scope** (term): the set of trees an update closure may write.
-An undeclared scope is the whole database. A declared empty scope is
-the empty set — a valid write-nothing declaration, not shorthand for
-undeclared: such a closure may read anything and write nothing, and it
-intersects no other scope.
+**write scope** (term): the declared set of tree names an `UpdateScoped` closure may mutate. An undeclared scope (`Update`) covers all trees; an explicit empty slice (`[]string{}`) is a read-only scope that intersects no writer.
 
 ## Requirements
 
-**REQ-batch-serial-equivalence** (invariant): The state a batch
-publishes MUST equal the state produced by applying its successful
-closures one at a time in arrival order — regardless of how the
-engine schedules the applies.
+**REQ-batch-serial-equivalence** (invariant): The database state published by any batch MUST equal the state produced by executing its successful closures sequentially one at a time in arrival order, regardless of internal parallel scope scheduling.
 
-> This is what makes apply-side concurrency an implementation freedom
-> (the overview's concurrency row) rather than an API: consumers
-> observe a serial history, always.
+**REQ-batch-exactly-once** (invariant): Each update closure MUST be invoked at most once, and exactly once unless admission refuses it before execution (`ErrClosed` on shutdown or `ErrFaulted` under the barrier fault latch), in which case the closure is never called.
 
-**REQ-batch-exactly-once** (invariant): Each update closure MUST be
-invoked at most once, and exactly once unless the engine refuses the
-update before applying it — at shutdown (ErrClosed) or under the
-fault latch (ErrFaulted) — in which case the refusal is returned and
-the closure is never invoked; whether its batch publishes or fails
-changes nothing about this.
+**REQ-batch-failure-isolation** (invariant): A closure that returns a non-nil error, panics, or triggers a poisoned transaction error MUST roll back completely — leaving zero effect on published state, sibling closures in the same batch, or later batches — and re-raise any panic to the caller after rollback.
 
-**REQ-batch-failure-isolation** (invariant): A closure that returns an
-error, panics, or leaves a mutation half-applied MUST have no effect
-on the published state, on other closures in its batch, or on later
-batches; the panic resurfaces to the closure's caller after the
-rollback.
+**REQ-batch-publication-failure** (behavior): When batch commit or parallel-scope registry fold fails, every closure in the batch MUST fail (closures that already failed keep their own error; closures whose body returned `nil` receive the publication error) and nothing from the batch may be published, allocated, or retired; only slot-write or barrier failures engage the `ErrFaulted` latch (`REQ-format-failed-barrier`), while non-latching failures (such as `ErrNoSpace`, `ErrMaxSize`, or pre-commit `ErrCorrupt`) leave reads live and admit subsequent batches.
 
-> Sibling closures in the batch still publish; only the failing
-> closure's effects roll back.
+**REQ-batch-handle-lifetime** (behavior): Every `Tx`, `Tree`, and `Cursor` handle obtained inside a `View`, `Snapshot.View`, `Update`, or `UpdateScoped` closure MUST be valid only until that closure returns (or until `DropTree` / `DropTreeLenient` drops that tree); using a released handle panics until pooled reuse, and under `-race` builds handles are never pooled so post-closure use panics deterministically.
 
-**REQ-batch-publication-failure** (behavior): A batch whose
-publication fails — its commit, or the fold of a partitioned batch's
-groups into the leader (such as a registry page the fold writes
-refused as corrupt) — MUST fail every closure of the batch, one that
-failed on its own keeping its own failure and every other told the
-publication's, and publish nothing of it: no closure's effect, no
-registry change, no page allocated or retired. The failure latches
-nothing beyond REQ-format-failed-barrier's latch — a refused slot
-write or its barrier faults the store; any other publication
-failure leaves reads served and admits the next batch, judged on
-its own — and a checkpoint riding the batch is judged on its own,
-covering every commit accepted before it (REQ-batch-checkpoint-rider).
+**REQ-batch-read-your-batch** (behavior): Within a batch, each closure MUST observe all mutations of earlier closures whose write scopes order before it, zero mutations of closures ordered after it, and — for any tree written by a concurrently scheduled disjoint-scope group — a consistent state corresponding to a prefix of arrival order (never a torn page).
 
-> Acceptance is reported per closure only after its batch's outcome
-> is known: a closure whose own work succeeded is told of the
-> batch's failure, never of a success nothing published.
+**REQ-batch-scope-write** (invariant): A closure executing under `UpdateScoped` MUST NOT create, drop, or mutate any tree outside its declared write scope; out-of-scope write attempts fail with `ErrOutOfScope` and leave the target tree untouched.
 
-**REQ-batch-handle-lifetime** (behavior): The transaction handle a
-closure receives — an update closure's, or a read closure's under
-View or a snapshot's View — and every tree handle it opens through
-it, MUST be valid until the closure returns and no longer: a use
-after the closure returned is outside the contract. The engine does not keep
-such a use safe; it makes it fail where it can — a handle released
-at the closure's end refuses every operation by panic until the
-engine reuses the object, and under the race build (the build every
-consumer's race-enabled test run selects) the engine reuses none,
-so the refusal holds at every later use, where tests run.
+**REQ-batch-read-only** (behavior): Inside `DB.View` or `Snapshot.View`, every mutating call (`CreateTree`, `DropTree`, `DropTreeLenient`, `Put`, `Load`, `Delete`, `DeleteRange`) MUST fail with `ErrReadOnly` without modifying any state.
 
-> Production pools transactions and tree handles: a closure costs no
-> handle allocation, and a retained handle's
-> refusal lasts only until the pooled object is reissued to a later
-> closure, which revives the stale reference with it; a worker
-> group's transaction is built fresh and never pooled, so a handle
-> kept out of a scoped closure that ran in a partitioned batch
-> refuses for good once its batch folds, in every build. The race build
-> trades the pooling for a deterministic refusal at no production
-> cost. Within one batch the closures share the batch's transaction
-> by construction, so a handle kept across sibling closures of the
-> same batch is live, not refused — unless a sibling dropped its
-> tree, which releases the handle — the contract's boundary is the
-> closure, and the batch's sharing is its own clause.
+**REQ-batch-scope-order** (invariant): Closures within a batch whose write scopes intersect (with unscoped `Update` closures intersecting all scopes) MUST execute in arrival order relative to one another.
 
-**REQ-batch-read-your-batch** (behavior): A closure MUST observe
-exactly: the effects of every closure ordered before it by the scope
-ordering, none of any closure ordered after it, and — for each tree
-whose writers are unordered relative to it — a state of that tree
-that some prefix of the batch's arrival order produces. The prefix is
-per tree: two unordered-writer trees need not show the same prefix.
+**REQ-batch-checkpoint-rider** (behavior): `DB.Checkpoint` MUST ride the write queue and make durable every commit accepted prior to its return, including any batch published alongside it.
 
-> Unscoped closures are ordered against everything, so they read all
-> prior effects, as before scopes existed. A scoped closure reading a
-> tree a concurrent group writes sees that tree's start-of-batch
-> state: the empty prefix, never a torn page.
+**REQ-batch-write-pressure** (behavior): `DB` MUST expose instantaneous (non-monotonic) admission telemetry via both `Stats` and lock-free `WritePressure()` — reporting `WriteBacklog` (queued updates plus applying batch items, including queued checkpoints), `WriteWaiters` (goroutines currently blocked on full queue admission), and `WriteSlots` (queue capacity bounding each half of `WriteBacklog`) — blocking callers when saturated without shedding or reordering updates.
 
-**REQ-batch-scope-write** (structural): A closure declaring a write
-scope MUST NOT write a tree outside it; the engine refuses such a
-write with an error the closure sees.
-
-**REQ-batch-read-only** (behavior): A read closure — a View's, or a
-snapshot's View's — MUST have every write it attempts refused with
-`ErrReadOnly` and the state untouched: creating or dropping a tree,
-a put, a bulk load, a delete, a range delete.
-
-**REQ-batch-scope-order** (invariant): Closures whose write scopes
-intersect — any undeclared scope intersecting everything — MUST apply
-in arrival order relative to each other.
-
-> Disjoint declared scopes are the parallelism grain: such closures
-> commute, so the engine may apply them concurrently and the
-> serial-equivalence requirement stays byte-checkable. Reads are not
-> scoped: a scoped closure may read any tree, and read-vs-write
-> overlap between concurrent closures of one batch is therefore
-> observable only through values a serial order would also permit —
-> a scoped closure reading a tree another closure writes sees that
-> tree's state from some prefix of the batch's arrival order, never
-> a torn page.
-
-**REQ-batch-checkpoint-rider** (behavior): A checkpoint request rides
-the queue like a closure: it MUST cover every commit accepted before
-it returned, including its own batch's publication.
-
-**REQ-batch-write-pressure** (behavior): The engine MUST report its
-write pressure as two instantaneous counts, never monotonic:
-`WriteBacklog`, the updates admitted to the write path and not yet
-published — queued plus the batch being applied, a checkpoint
-request riding the path as one of them — and `WriteWaiters`, the
-callers blocked at admission because the queue had no slot for
-them, counted from that moment until their slot frees; the
-saturation edge is `WriteWaiters` above zero, the
-engine's own response to it is to block the sender until a slot
-frees (nothing shed, nothing reordered), and a consumer throttling
-on them may assume exactly this — a backlog alone is batching in
-progress, a waiter is the committer's apply-and-sync not keeping
-up; the queue's slots are reported beside the two counts as the
-bound each half of the backlog obeys (the queued updates at most the
-slots, the applying batch at most the slots), so a pre-saturation
-level is a quotient of engine-served numbers; and the two counts
-with the slots are readable on their own, without the mutex and the
-per-tree maps the full statistics build, equal to them at every
-instant.
-
-> Polling is the consumer's admission shape; the two counts are
-> what it keys on and the engine's response is what it may rely on.
-> Neither count is a rate: a consumer wanting one samples. The
-> engine owns the truth of its queue's capacity: a held constant is
-> not the slots, and a consumer deriving a level from one couples
-> the level to an engine internal that drifts, so a pre-saturation
-> level is a quotient of the served numbers alone.
-
-**REQ-batch-stats-after-close** (behavior): `Stats` on a closed
-engine MUST return the counters as Close left them, its own
-close-time checkpoint included: the monotonic counts final; the
-load counts zero — `WriteBacklog`, `WriteWaiters`, `OpenPins`,
-`PinnedStates`, `OldestPinnedSeq`, and the pressure read's backlog
-and waiters likewise; the levels — `ReclaimBacklogUnits`,
-`FrontierUnits`, `RPLUnits`, `RegistryUnits`, `Quarantined`,
-`SkippedUnits`, the unit maps — as at the last published state (an
-anchored Close's checkpoint publishes no state: it writes the slot
-and applies an owed shrink, which moves `ReleasedUnits` alone); the
-constants — `WriteSlots`, `MaxSizeUnits` — as the open set them. It
-never faults and never returns ErrClosed, and a call racing Close
-observes each count whole, from before or after Close's own work; the
-counts together are not one atomic cut.
-
-> A consumer's metric collector unregisters before the store closes,
-> but a collect in flight can still reach a closed handle: the
-> counters are the engine's own memory, never the file's, so the
-> read outlives the mapping and is free to serve.
+**REQ-batch-stats-after-close** (behavior): Calling `Stats` or `WritePressure` during or after `Close` MUST never panic or return `ErrClosed`: after `Close` completes, load gauges (`WriteBacklog`, `WriteWaiters`, `OpenPins`, `PinnedStates`, `OldestPinnedSeq`) read `0`, monotonic counters include close-time checkpoint work, storage levels reflect the final published state, and configuration constants (`WriteSlots`, `MaxSizeUnits`) remain unchanged.
 
 ## Design decisions
 
 | Decision | Choice | Rationale |
 |---|---|---|
-| Parallelism grain | declared write scopes at tree granularity | trees are the natural unit both consumers already partition by (zones; keyspaces); scope declaration is a promise the engine can enforce cheaply, not a concurrency API |
-| Undeclared scope | whole database | unscoped closures stay fully serial — the pre-scope behavior is the default, and consumers opt in per call site |
-| Scheduling | leader partitions a batch by scope intersection; groups apply concurrently, closures within a group serially in arrival order | commuting groups cannot violate serial equivalence by construction; everything else never overlaps |
-| Verification | the sequential engine is the differential oracle | the same batch applied serially and in parallel must produce byte-identical trees — checked continuously in tests, not argued |
+| Parallelism grain | Tree-level write scopes (`UpdateScoped`) | Matches natural collection/index/zone boundaries with cheap set-disjointness partitioning |
+| Default scope | Whole database (`Update`) | Preserves strict serial execution by default |
+| Verification | Differential serial-vs-parallel batch equivalence | Commuting disjoint scopes produce byte-identical logical states |

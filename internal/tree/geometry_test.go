@@ -68,13 +68,13 @@ func getCheck(t *testing.T, tr *Tree, oracle map[string]string, rng *rand.Rand) 
 // node geometry and returns the final logical contents (sorted
 // key=value lines), auditing unit conservation at the end. The seed is
 // geometry-independent: the SAME operations run at every exponent.
-func geometryWorkload(t *testing.T, lc layoutCase, spillDepth, unitSize, pageSize int) []string {
+func geometryWorkload(t *testing.T, lc layoutCase, spillDepth, pageSize int) []string {
 	t.Helper()
-	cfg := node.Config{PageSize: pageSize, UnitSize: unitSize, GroupTarget: 8, Checksums: true, SpillDepth: spillDepth}
+	cfg := node.Config{PageSize: pageSize, GroupTarget: 8, Checksums: true, SpillDepth: spillDepth}
 	if err := cfg.Validate(); err != nil {
 		t.Fatal(err)
 	}
-	m := newMemPager(unitSize)
+	m := newMemPager()
 	rng := rand.New(rand.NewPCG(0xC0FFEE, 7))
 	oracle := map[string]string{}
 	root := node.UnitID(0)
@@ -175,19 +175,15 @@ func TestGeometryEquivalence(t *testing.T) {
 			spill = 2
 		}
 		t.Run(lc.name, func(t *testing.T) {
-			base := geometryWorkload(t, lc, spill, 4096, 4096)
-			for _, g := range []struct{ unit, page int }{
-				{4096, 8192}, {4096, 16384},
-				{2048, 2048}, {2048, 4096}, {2048, 8192},
-				{1024, 1024}, {1024, 4096},
-			} {
-				got := geometryWorkload(t, lc, spill, g.unit, g.page)
+			base := geometryWorkload(t, lc, spill, 4096)
+			for _, page := range []int{8192, 16384, 32768, 65536} {
+				got := geometryWorkload(t, lc, spill, page)
 				if len(got) != len(base) {
-					t.Fatalf("unit %d page %d: %d entries, base has %d", g.unit, g.page, len(got), len(base))
+					t.Fatalf("page %d: %d entries, base has %d", page, len(got), len(base))
 				}
 				for i := range got {
 					if got[i] != base[i] {
-						t.Fatalf("unit %d page %d entry %d = %q, base has %q", g.unit, g.page, i, got[i], base[i])
+						t.Fatalf("page %d entry %d = %q, base has %q", page, i, got[i], base[i])
 					}
 				}
 			}
@@ -202,8 +198,8 @@ func TestGeometryEquivalence(t *testing.T) {
 func TestGeometryBulkLoad(t *testing.T) {
 	for _, lc := range layoutCases() {
 		t.Run(lc.name, func(t *testing.T) {
-			cfg := node.Config{PageSize: 8192, UnitSize: 4096, GroupTarget: 8, Checksums: true}
-			m := newMemPager(4096)
+			cfg := node.Config{PageSize: 8192, GroupTarget: 8, Checksums: true}
+			m := newMemPager()
 			tr := NewWriter(cfg, lc.leaf, lc.branch, 0, m, nil)
 			const n = 5000
 			i := 0
@@ -245,8 +241,8 @@ func TestGeometryBulkLoad(t *testing.T) {
 // counts).
 func geometryRelocShape(t *testing.T, lc layoutCase, spill int) (*Tree, *memPager, node.Config) {
 	t.Helper()
-	cfg := node.Config{PageSize: 8192, UnitSize: 4096, GroupTarget: 16, SpillDepth: spill}
-	m := newMemPager(4096)
+	cfg := node.Config{PageSize: 8192, GroupTarget: 16, SpillDepth: spill}
+	m := newMemPager()
 	tr := NewWriter(cfg, lc.leaf, lc.branch, 0, m, nil)
 	rng := rand.New(rand.NewPCG(0xE1A7, 3))
 	for i := 0; i < 900; i++ {
@@ -365,8 +361,8 @@ func TestGeometryRelocationSlotSurvivesInBudgetMoves(t *testing.T) {
 // callback boundary: each not-yet-writable ancestor's unwind shadow
 // allocates a whole node run.
 func TestReserveUnits(t *testing.T) {
-	cfg := node.Config{PageSize: 8192, UnitSize: 4096, GroupTarget: 16}
-	m := newMemPager(4096)
+	cfg := node.Config{PageSize: 8192, GroupTarget: 16}
+	m := newMemPager()
 	tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchPlain{}, 0, m, nil)
 	rw := reloWalk{t: tr, reserve: 3}
 	if got := rw.reserveUnits(); got != 6 {
@@ -381,8 +377,8 @@ func TestReserveUnits(t *testing.T) {
 // straddled at its low edge could never verify reclaimable.
 func TestGeometryRelocationStraddlingFrame(t *testing.T) {
 	lc := layoutCases()[0]
-	cfg := node.Config{PageSize: 8192, UnitSize: 4096, GroupTarget: 16}
-	m := newMemPager(4096)
+	cfg := node.Config{PageSize: 8192, GroupTarget: 16}
+	m := newMemPager()
 	tr := NewWriter(cfg, lc.leaf, lc.branch, 0, m, nil)
 	if err := tr.Put([]byte("k"), []byte("v")); err != nil {
 		t.Fatal(err)
@@ -404,8 +400,8 @@ func TestGeometryRelocationStraddlingFrame(t *testing.T) {
 // below the window still relocates whole — the chain walk's membership
 // probe is whole-run, exactly the node-frame rule.
 func TestGeometryRelocationStraddlingSidecar(t *testing.T) {
-	cfg := node.Config{PageSize: 8192, UnitSize: 4096, GroupTarget: 16, SpillDepth: 2}
-	m := newMemPager(4096)
+	cfg := node.Config{PageSize: 8192, GroupTarget: 16, SpillDepth: 2}
+	m := newMemPager()
 	tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, 0, m, nil)
 	rng := rand.New(rand.NewPCG(0x51DE, 9))
 	for i := 0; i < 4000; i++ {

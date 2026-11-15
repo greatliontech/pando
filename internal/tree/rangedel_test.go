@@ -82,7 +82,7 @@ func TestDeleteRangeDifferential(t *testing.T) {
 			t.Run(lc.name+"/"+sh.name, func(t *testing.T) {
 				rng := rand.New(rand.NewPCG(0xDE1E, uint64(len(lc.name)*7+len(sh.name))))
 				cfg := sh.cfg()
-				m := newMemPager(cfg.PageSize)
+				m := newMemPager()
 				oracle := map[string]string{}
 				root := node.UnitID(0)
 				seq := 0
@@ -202,7 +202,7 @@ func TestDeleteRangeDifferential(t *testing.T) {
 func TestDeleteRangeShapes(t *testing.T) {
 	cfg := node.Config{PageSize: 4096, GroupTarget: 16}
 	build := func() (*memPager, *Tree, map[string]string) {
-		m := newMemPager(cfg.PageSize)
+		m := newMemPager()
 		tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchPlain{}, 0, m, nil)
 		oracle := map[string]string{}
 		for i := 0; i < 5000; i++ {
@@ -265,7 +265,7 @@ func TestDeleteRangeShapes(t *testing.T) {
 // correctly.
 func TestDeleteRangeBuffered(t *testing.T) {
 	cfg := node.Config{PageSize: 4096, GroupTarget: 16}
-	m := newMemPager(cfg.PageSize)
+	m := newMemPager()
 	tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, 0, m, nil)
 	oracle := map[string]string{}
 	for i := 0; i < 4000; i++ {
@@ -301,7 +301,7 @@ func TestDeleteRangeBuffered(t *testing.T) {
 // survive a range delete.
 func TestDeleteRangeInvalidatesCursors(t *testing.T) {
 	cfg := node.Config{PageSize: 4096, GroupTarget: 16}
-	m := newMemPager(cfg.PageSize)
+	m := newMemPager()
 	tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchPlain{}, 0, m, nil)
 	for i := 0; i < 1000; i++ {
 		if err := tr.Put([]byte(fmt.Sprintf("k%06d", i)), []byte("v")); err != nil {
@@ -330,7 +330,7 @@ func TestDeleteRangeInvalidatesCursors(t *testing.T) {
 // through the poison gate.
 func TestDeleteRangeReadOnlyAndPoisoned(t *testing.T) {
 	cfg := node.Config{PageSize: 4096, GroupTarget: 16}
-	rd := NewReader(cfg, node.LeafInterleaved{}, node.BranchPlain{}, 0, newMemPager(cfg.PageSize))
+	rd := NewReader(cfg, node.LeafInterleaved{}, node.BranchPlain{}, 0, newMemPager())
 	if err := rd.DeleteRange(nil, nil); err != ErrReadOnly {
 		t.Fatalf("read-only DeleteRange: %v", err)
 	}
@@ -341,7 +341,7 @@ func TestDeleteRangeReadOnlyAndPoisoned(t *testing.T) {
 // after arbitrary range deletes on a suffixed tree.
 func TestDeleteRangeSuffixBounds(t *testing.T) {
 	cfg := node.Config{PageSize: 4096, GroupTarget: 16, SuffixWidth: 8}
-	m := newMemPager(cfg.PageSize)
+	m := newMemPager()
 	tr := NewWriter(cfg, node.LeafSegregated{}, node.BranchPlain{}, 0, m, nil)
 	rng := rand.New(rand.NewPCG(88, 8))
 	oracle := map[string]string{}
@@ -388,7 +388,7 @@ func TestDeleteRangeSuffixBounds(t *testing.T) {
 // directly against a crafted collection.
 func TestDeleteRangeReplayOrder(t *testing.T) {
 	cfg := node.Config{PageSize: 4096, GroupTarget: 16}
-	m := newMemPager(cfg.PageSize)
+	m := newMemPager()
 	tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, 0, m, nil)
 	for i := 0; i < 500; i++ {
 		if err := tr.Put([]byte(fmt.Sprintf("k%06d", i)), []byte("v")); err != nil {
@@ -428,7 +428,7 @@ func TestDeleteRangeReplayOrder(t *testing.T) {
 // covered child past the bound.
 func TestDeleteRangeResidentCutBound(t *testing.T) {
 	cfg := node.Config{PageSize: 4096, GroupTarget: 16, InlineT: 64}
-	m := newMemPager(cfg.PageSize)
+	m := newMemPager()
 	tr := NewWriter(cfg, node.LeafSegregated{}, node.BranchSegregated{}, 0, m, nil)
 	p := strings.Repeat("R", 64) // exactly the inline threshold
 	oracle := map[string]string{}
@@ -475,7 +475,7 @@ func TestDeleteRangeResidentCutBound(t *testing.T) {
 // the newest values of keys OUTSIDE every deleted range.
 func TestDeleteRangeKeepsPassThroughMessages(t *testing.T) {
 	cfg := node.Config{PageSize: 4096, GroupTarget: 16}
-	m := newMemPager(cfg.PageSize)
+	m := newMemPager()
 	tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, 0, m, nil)
 	pad := strings.Repeat("B", 300)
 	key := func(i int) []byte { return []byte(fmt.Sprintf("%03d%s/%06d", i%80, pad, i)) }
@@ -593,7 +593,7 @@ func TestUniformDepthUnderDeletes(t *testing.T) {
 	for _, lc := range layoutCases() {
 		t.Run(lc.name+"/plain-deletes", func(t *testing.T) {
 			cfg := node.Config{PageSize: 4096, GroupTarget: 4}
-			m := newMemPager(cfg.PageSize)
+			m := newMemPager()
 			tr := NewWriter(cfg, lc.leaf, lc.branch, 0, m, nil)
 			oracle := map[string]string{}
 			for i := 0; i < 3000; i++ {
@@ -636,7 +636,7 @@ func TestUniformDepthUnderDeletes(t *testing.T) {
 		})
 		t.Run(lc.name+"/range-delete", func(t *testing.T) {
 			cfg := node.Config{PageSize: 4096, GroupTarget: 4}
-			m := newMemPager(cfg.PageSize)
+			m := newMemPager()
 			tr := NewWriter(cfg, lc.leaf, lc.branch, 0, m, nil)
 			oracle := map[string]string{}
 			for i := 0; i < 3000; i++ {
@@ -681,7 +681,7 @@ func TestUniformDepthUnderDeletes(t *testing.T) {
 // coincide.
 func TestRangeDeleteChainConservation(t *testing.T) {
 	cfg := node.Config{PageSize: 4096, GroupTarget: 16, SpillDepth: 4}
-	m := newMemPager(cfg.PageSize)
+	m := newMemPager()
 	tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, 0, m, nil)
 	rng := rand.New(rand.NewPCG(0xDE1E, 7))
 	for i := 0; i < 9000; i++ {
@@ -775,7 +775,7 @@ func TestDeleteRangeRootCollapseTypesPromotedChild(t *testing.T) {
 // and unretired.
 func TestDeleteRangeRootCollapseStopsAtLinkedSidecar(t *testing.T) {
 	cfg := node.Config{PageSize: 4096, GroupTarget: 16, SpillDepth: 1}
-	m := newMemPager(cfg.PageSize)
+	m := newMemPager()
 	tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, 0, m, nil)
 	for i := 0; i < 2000; i++ {
 		if err := tr.Put([]byte(fmt.Sprintf("key-%06d", i)), []byte(fmt.Sprintf("val-%d", i))); err != nil {

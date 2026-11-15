@@ -120,12 +120,12 @@ func TestShardRollbackRetires(t *testing.T) {
 }
 
 // TestShardRollbackRetireesRecordZero pins REQ-reclaim-alloc-tracking's
-// rollback clause at a sub-block unit: allocations a shard rollback
-// discards before publication — retired by their own batch, never
-// referenced by any state — record AllocSeq 0, the conservative
-// unknown, even while tracking is on.
+// rollback clause: allocations a shard rollback discards before
+// publication — retired by their own batch, never referenced by any
+// state — record AllocSeq 0, the conservative unknown, even while
+// tracking is on.
 func TestShardRollbackRetireesRecordZero(t *testing.T) {
-	p, err := openOrCreate("", Options{poisonRecycled: true, UnitSize: 1024, MaxSize: 1 << 24, VFS: newMemVFS()})
+	p, err := openOrCreate("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: newMemVFS()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -587,7 +587,7 @@ func fileSizeOf(t *testing.T, p *Pager) int64 {
 // started counting again (the seam fault the single-counter collapse
 // exists to foreclose).
 func TestShardReuseCountsExactlyOnce(t *testing.T) {
-	p, err := openOrCreate("", Options{poisonRecycled: true, UnitSize: 4096, MaxSize: 1 << 24, VFS: newMemVFS()})
+	p, err := openOrCreate("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: newMemVFS()})
 	if err != nil {
 		t.Fatal(err)
 	}

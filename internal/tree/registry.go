@@ -28,12 +28,9 @@ import (
 const regRecordSize = 16
 
 // MaxNodeSizeExp is the structural exponent cap: node size is bounded
-// by the u16 in-node offset domain (64 KiB), and the smallest unit is
-// 1 KiB, so no exponent above 6 is valid for ANY database
-// (REQ-format-node-geometry). The unit-relative cap — unit x 2^exp
-// within 64 KiB for the opened database's unit — is enforced where
-// the unit is known, at the engine's geometry derivation.
-const MaxNodeSizeExp = 6
+// by the u16 in-node offset domain (64 KiB) over the fixed 4 KiB unit
+// size, so valid exponents are 0..4 (REQ-format-node-geometry).
+const MaxNodeSizeExp = 4
 
 // RegRecord is one registry entry: a tree's root and configuration.
 type RegRecord struct {
@@ -112,13 +109,9 @@ func DecodeRegRecord(b []byte) (RegRecord, error) {
 
 // RegistryConfig is the registry tree's own fixed configuration:
 // interleaved leaves and plain branches (small hot tree, full keys),
-// no version suffix. The registry's node size is FIXED at 4 KiB
-// (file-format.md §"Registry"): below-4K units serve it as multi-unit
-// frames. unitSize is the database's allocation unit, validated at
-// pager open (a power of two in [1 KiB, 4 KiB]) — no revalidation
-// here.
-func RegistryConfig(unitSize int, checksums bool) node.Config {
-	return node.Config{PageSize: 4096, UnitSize: unitSize, GroupTarget: 16, Checksums: checksums}
+// no version suffix, single-unit 4 KiB frames.
+func RegistryConfig(checksums bool) node.Config {
+	return node.Config{PageSize: node.UnitSize, GroupTarget: 16, Checksums: checksums}
 }
 
 // RegistryLayouts are the registry tree's bound layouts.
