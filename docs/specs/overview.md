@@ -38,7 +38,7 @@ The settled contract is split across `docs/specs/*.md`, compiled and verified wi
 
 **REQ-core-snapshot-isolation** (invariant): A snapshot MUST observe the exact committed state it pinned for its entire lifetime, unaffected by concurrent or subsequent commits, maintenance steps, or checkpoints.
 
-**REQ-core-zero-copy** (behavior): Values returned by `Get` and `Cursor.Value` MUST be borrowed slices backed directly by the memory-mapped store file, remaining valid until the owning read closure or snapshot closes (or, within a write transaction, until that tree is next mutated).
+**REQ-core-zero-copy** (behavior): Values returned by `Get` and `Cursor.Value` MUST be borrowed slices — backed directly by the memory-mapped store file on unencrypted stores, or by immutable decrypted buffers in the plaintext cache on encrypted stores (`REQ-format-encryption`) — remaining valid until the owning read closure or snapshot closes (or, within a write transaction, until that tree is next mutated).
 
 > Reconstructed prefix-compressed keys are served from a cursor-owned buffer valid until the next cursor movement or closure exit; the zero-copy mmap borrow guarantee applies unconditionally to values.
 
@@ -60,20 +60,20 @@ The settled contract is split across `docs/specs/*.md`, compiled and verified wi
 **REQ-core-offline-copy** (behavior): A byte-for-byte copy of a store file taken after `Close` returned `nil` and before the next `Open` MUST open directly to the closed state with no sidecar files or lock residue; copying a store held open by a live engine is unsupported and requires `Snapshot.CloneTo`.
 
 **REQ-core-clone** (behavior): `Snapshot.CloneTo(path)` MUST write a standalone sparse store file at a non-existent `path` holding the exact state pinned by the snapshot while concurrent writers, readers, and maintenance continue undisturbed:
-1. Copy every unit reachable from the pinned state's structural walk (registry, tree node frames, sidecar chains, and overflow runs) verbatim at its original unit ID, re-verifying every frame and run digest during the read and aborting with `ErrCorrupt` (leaving `path` absent) on any mismatch.
-2. Leave unreached units as sparse holes, write a single durable meta slot preserving the pinned `Seq`, `Root`, and `HighWater` with an empty retired-page log (`RPLHead = 0`, `RPLTail = 0`, `RPLHeadSkip = 0`) and the leak-sweep flag set (`REQ-reclaim-drop-lenient`), and install via `REQ-core-create`'s temporary-file, data-barrier, slot-barrier, exclusive-rename, and directory-barrier sequence.
-3. Succeed in either source sync mode without advancing or requiring the source's durable anchor, and open to identical trees, normalized `TreeConfig`s, keys, and values as the pinned snapshot.
+1. Copy every unit reachable from the pinned state's structural walk (registry, tree node frames, sidecar chains, and overflow runs) verbatim at its original unit ID, re-verifying every frame and run digest or AEAD tag during the read and aborting with `ErrCorrupt` (leaving `path` absent) on any mismatch.
+2. Leave unreached units as sparse holes, write a single durable meta slot preserving the pinned `Seq`, `Root`, `HighWater`, and (when encrypted) store `Salt` with an empty retired-page log (`RPLHead = 0`, `RPLTail = 0`, `RPLHeadSkip = 0`) and the leak-sweep flag set (`REQ-reclaim-drop-lenient`), and install via `REQ-core-create`'s temporary-file, data-barrier, slot-barrier, exclusive-rename, and directory-barrier sequence.
+3. Succeed in either source sync mode without advancing or requiring the source's durable anchor, and open (with the same `EncryptionKey` when encrypted) to identical trees, normalized `TreeConfig`s, keys, and values as the pinned snapshot.
 
-**REQ-core-corruption-verdict** (behavior): Every untrusted-byte refusal across open, point/cursor reads, write-path shadow/retire/adopt re-verification, scrub, and sweep MUST wrap `ErrCorrupt` together with `ErrDigest` (a magic-bearing store with no digest-valid meta slot, or a page/extent digest mismatch) or `ErrStructure` (an empty or non-magic file, or malformed page/record invariants), obeying three rules:
+**REQ-core-corruption-verdict** (behavior): Every untrusted-byte refusal across open, point/cursor reads, write-path shadow/retire/adopt re-verification, scrub, and sweep MUST wrap `ErrCorrupt` together with `ErrDigest` (a magic-bearing store with no digest-valid meta slot, or a page/extent/meta digest or AEAD authentication mismatch) or `ErrStructure` (an empty or non-magic file, or malformed page/record invariants), obeying three rules:
 1. All page and record decoders bound reads strictly within the supplied frame and never panic or fault on arbitrary corrupted bytes.
-2. Writers and retiring/relocating walks re-verify every frame they shadow, retire, relocate, or adopt — bypassing per-version read caches — before any batch can commit.
-3. Configuration refusals (`MaxSize` below frontier, unsupported format `Version`) refuse the configuration without wrapping `ErrCorrupt`.
+2. Writers and retiring/relocating walks re-verify every frame and overflow run they shadow, retire, relocate, or adopt — bypassing per-version read and plaintext caches — before any batch can commit.
+3. Configuration refusals (`MaxSize` below frontier, unsupported format `Version`, or invalid/missing/mismatched `EncryptionKey` returning `ErrInvalidKey`) refuse the configuration without wrapping `ErrCorrupt`.
 
 **REQ-core-reclaim-safety** (invariant): A unit MUST NOT be overwritten or reallocated while reachable from any live snapshot's meta or from the most recent durable anchor meta.
 
 **REQ-core-tree-structure** (invariant): Every tree MUST be a single-rooted B+tree in which byte-lexicographic descent routes each leaf-resident key to a unique leaf, all leaves reside at uniform depth, branch separators strictly bound their child subtrees, and buffered messages reside only on ancestor branches along their target keys' descent paths.
 
-**REQ-core-write-completeness** (invariant): Every key and value admitted by a tree's configuration MUST be insertable under any arrival order without page-split refusal: any overfull leaf's merged entry set divides into two valid leaves at a restart-group count within layout bounds.
+**REQ-core-write-completeness** (invariant): Every key and value admitted by a tree's configuration MUST be insertable under any arrival order without page-split refusal: any overfull leaf's merged entry set divides into two valid leaves (or three when an interior entry splits a shared-prefix group) at a restart-group count within layout bounds.
 
 **REQ-core-cursor-order** (behavior): `Tree.Cursor` MUST support exact bidirectional byte-lexicographic positioning and iteration (`First`, `Last`, `SeekGE`, strict-predecessor `SeekLT`, `Next`, `Prev`) and logical-key stepping (`NextLogical`, advancing past remaining versions of the current logical key under `SuffixWidth > 0` or one entry when `SuffixWidth == 0`), presenting the newest-wins merged view over interior message buffers and leaves.
 
@@ -105,3 +105,4 @@ The settled contract is split across `docs/specs/*.md`, compiled and verified wi
 | Read path | Read-only mmap, borrowed value slices, prefix-compressed restart groups | Zero-allocation hot read path |
 | Write path | Slab buffers flushed via `pwrite`, plus Linux `mprotect` map-write windows for fresh runs | Committed and recovery-anchored units remain read-only in the map at all times |
 | Checksums | 8-byte XXH3-64 page and overflow digests, enabled by default, verified once per page version | Detects silent storage corruption without per-read hashing overhead |
+| Encryption-at-rest | Optional store-level C2SP `XAES-256-GCM` (`crypto/aes` + `crypto/cipher`), slab-only writes, immutable plaintext cache | Zero plaintext in `MAP_SHARED` or OS page cache, zero third-party crypto deps, `0.0%` tax when disabled |

@@ -410,3 +410,23 @@ bindings {
   role: BINDING_ROLE_TESTS
   shape_hash: "87dec448d6e3881dc5dfab8460694ad4ed3941071cefac68ee44339470d6aaf1"
 }
+
+bindings {
+  requirement_id: "REQ-maint-compact"
+  content_hash: "5b79e09edbd39470cfa2891653617f0b07136ea37aabdd5b6e886eacc0a75556"
+  source_hash: "1989dedf25119c6a178294eed2eea44684478fa85eef47de61574cefd8a5ce25"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestCompactRelocateDetectsPostOpenOverflowRot"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "dbdd7b5b7da7997f8beaea226abf752e9f840b9b60bb4cd420e465ad4bf5071d"
+}
+
+bindings {
+  requirement_id: "REQ-maint-compact"
+  content_hash: "5b79e09edbd39470cfa2891653617f0b07136ea37aabdd5b6e886eacc0a75556"
+  source_hash: "1989dedf25119c6a178294eed2eea44684478fa85eef47de61574cefd8a5ce25"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/pager.TestMaintCanAllocMultiUnitFrameSlots"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "095f701360067e3d693e6db0723811348e4df2414d11f5f2574a0158867789ea"
+}

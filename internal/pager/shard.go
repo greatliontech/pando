@@ -1,6 +1,8 @@
 package pager
 
 import (
+	"fmt"
+
 	"github.com/greatliontech/pando/internal/node"
 )
 
@@ -94,14 +96,15 @@ func (p *Pager) returnShardSlabs(bs [][]byte) {
 	p.allocMu.Unlock()
 }
 
-// Unit resolves shard-first, then the committed mapping. Another
-// shard's uncommitted pages are unreachable by construction (disjoint
-// write scopes reference disjoint trees).
+// Unit resolves shard-first, then the committed mapping (nil on committed
+// encrypted units; encrypted callers use Frame or Run). Another shard's
+// uncommitted pages are unreachable by construction (disjoint write scopes
+// reference disjoint trees).
 func (s *Shard) Unit(id node.UnitID) []byte {
 	if b, ok := s.dirty[id]; ok {
 		return b
 	}
-	if id < metaUnits || id >= s.committedHW {
+	if s.p.cipher != nil || id < metaUnits || id >= s.committedHW {
 		return nil
 	}
 	off := int64(id) * UnitSize
@@ -111,55 +114,130 @@ func (s *Shard) Unit(id node.UnitID) []byte {
 	return s.p.m[off : off+UnitSize]
 }
 
+func (s *Shard) rawRun(first node.UnitID, n int) []byte {
+	b := sliceCommitted(s.p.m, first, s.committedHW, n, s.fsize, s.fsize)
+	if b != nil && dirtyOverlaps(s.dirty, first, n) {
+		return nil
+	}
+	return b
+}
+
+// Readable reports whether n consecutive units starting at first lie
+// inside this shard's batch-local or committed readable bounds.
+func (s *Shard) Readable(first node.UnitID, n int) bool {
+	if b, ok := s.dirty[first]; ok {
+		return sliceDirty(b, n) != nil
+	}
+	return s.rawRun(first, n) != nil
+}
+
 // Run mirrors Pager.Run over shard state: the dirty slice's clamped
 // capacity resolves batch-local runs O(1).
 func (s *Shard) Run(first node.UnitID, n int) []byte {
 	if b, ok := s.dirty[first]; ok {
-		if n > 0 && n <= cap(b) && n*UnitSize <= cap(b) { // as Pager.Run
-			return b[:n*UnitSize]
+		return sliceDirty(b, n)
+	}
+	if s.p.cipher != nil {
+		b, _ := s.Frame(first, n)
+		return b
+	}
+	return s.rawRun(first, n)
+}
+
+// Frame returns the verified (and, when encrypted, decrypted) n-unit frame
+// starting at first.
+func (s *Shard) Frame(first node.UnitID, n int) ([]byte, error) {
+	if b, ok := s.dirty[first]; ok {
+		if d := sliceDirty(b, n); d != nil {
+			return d, nil
 		}
-		return nil
+		return nil, errUnreadable("read", first, n)
 	}
-	if first < metaUnits || first+node.UnitID(n) > s.committedHW {
-		return nil
-	}
-	off := int64(first) * UnitSize
-	end := off + int64(n)*UnitSize
-	if end > s.fsize {
-		return nil
-	}
-	return s.p.m[off:end:end] // capacity-capped, as Pager.Run
+	return readFrameCommitted(s.p.cipher, s.p.plainCache, s.p.checksums, &s.p.pageVerified, s.rawRun(first, n), first, n)
 }
 
-// Judge is Pager.Judge for the shard's view: nil for a frame the
-// shard owns; a match marks the frame verified in the shared bitmap,
-// as Verify's would.
-func (s *Shard) Judge(id node.UnitID, b []byte) error {
-	if !s.p.checksums {
-		return nil
+// ReadJudged copies and re-verifies (or directly decrypts and authenticates)
+// frame first+n into dst, bypassing read and plaintext caches.
+func (s *Shard) ReadJudged(dst []byte, first node.UnitID, n int) ([]byte, error) {
+	if b, ok := s.dirty[first]; ok {
+		d := sliceDirty(b, n)
+		if d == nil {
+			return nil, errUnreadable("read", first, n)
+		}
+		if cap(dst) < len(d) {
+			dst = make([]byte, len(d))
+		} else {
+			dst = dst[:len(d)]
+		}
+		copy(dst, d)
+		return dst, nil
 	}
-	if _, ok := s.dirty[id]; ok {
-		return nil
-	}
-	if err := digestOf(id, b); err != nil {
-		return err
-	}
-	s.p.pageVerified.set(id)
-	return nil
+	return readJudgedCommitted(s.p.cipher, s.p.checksums, &s.p.pageVerified, dst, s.rawRun(first, n), first, n)
 }
 
-// Verify checks a committed frame's digest through the shard's own
-// stable bounds — never through the pager's live frontier, which
-// moves under concurrent sibling allocation. The verified-set dedup is
-// an atomic bitmap shared with every reader.
+// ExtentBody returns the verified (and, when encrypted, decrypted) follower
+// payload of overflow run head for length bytes.
+func (s *Shard) ExtentBody(head node.UnitID, hb []byte, length uint64) ([]byte, error) {
+	if length == 0 {
+		return []byte{}, nil
+	}
+	followers, err := extentFollowers(head, length)
+	if err != nil {
+		return nil, err
+	}
+	if b, ok := s.dirty[head]; ok {
+		d := sliceDirty(b, 1+followers)
+		if d == nil || uint64(len(d)-UnitSize) < length {
+			return nil, fmt.Errorf("%w: extent %d run unreadable", node.ErrStructure, head)
+		}
+		end := UnitSize + int(length)
+		return d[UnitSize:end:end], nil
+	}
+	return readExtentBodyCommitted(s.p.cipher, s.p.plainCache, s.rawRun(head+1, followers), hb, head, followers, length)
+}
+
+// ExtentBodyJudged copies and re-verifies (or directly decrypts and
+// authenticates) the follower payload of overflow run head into dst,
+// bypassing read and plaintext caches.
+func (s *Shard) ExtentBodyJudged(dst []byte, head node.UnitID, hb []byte, length uint64) ([]byte, error) {
+	if length == 0 {
+		return dst[:0], nil
+	}
+	followers, err := extentFollowers(head, length)
+	if err != nil {
+		return nil, err
+	}
+	if b, ok := s.dirty[head]; ok {
+		d := sliceDirty(b, 1+followers)
+		if d == nil || uint64(len(d)-UnitSize) < length {
+			return nil, fmt.Errorf("%w: extent %d run unreadable", node.ErrStructure, head)
+		}
+		if cap(dst) < int(length) {
+			dst = make([]byte, length)
+		} else {
+			dst = dst[:length]
+		}
+		copy(dst, d[UnitSize:UnitSize+int(length)])
+		return dst, nil
+	}
+	return readExtentBodyJudgedCommitted(s.p.cipher, dst, s.rawRun(head+1, followers), hb, head, followers, length)
+}
+
+// Verify checks a committed frame's digest or AEAD tag through the shard's own
+// stable bounds — never through the pager's live frontier, which moves under
+// concurrent sibling allocation.
 func (s *Shard) Verify(first node.UnitID, n int) error {
 	if _, ok := s.dirty[first]; ok {
 		return nil
 	}
+	if s.p.cipher != nil {
+		_, err := s.Frame(first, n)
+		return err
+	}
 	if !s.p.checksums || s.p.pageVerified.has(first) {
 		return nil
 	}
-	b := s.Run(first, n)
+	b := s.rawRun(first, n)
 	if b == nil {
 		return errUnreadable("verify", first, n)
 	}
@@ -242,6 +320,7 @@ func (s *Shard) AllocWindowFrames(frames, frameUnits int) (node.UnitID, []byte, 
 func (s *Shard) AllocExtent(contentLen uint64) (node.UnitID, []byte, []byte) {
 	pages := node.ExtentRunUnits(contentLen)
 	id, buf := s.AllocRun(pages)
+	s.allocs[len(s.allocs)-1].extHead = true
 	for i := 1; i < pages; i++ {
 		s.exempt[id+node.UnitID(i)] = struct{}{}
 	}
@@ -249,15 +328,45 @@ func (s *Shard) AllocExtent(contentLen uint64) (node.UnitID, []byte, []byte) {
 	return id, buf[:UnitSize], buf[UnitSize:]
 }
 
-// Shadow copies frame id into a fresh shard frame.
+// Shadow copies and re-verifies (or directly decrypts and authenticates)
+// frame id into a fresh shard frame, bypassing read and plaintext caches.
 func (s *Shard) Shadow(id node.UnitID, n int) (node.UnitID, []byte, error) {
-	src := s.Run(id, n)
-	if src == nil {
+	if b, ok := s.dirty[id]; ok {
+		d := sliceDirty(b, n)
+		if d == nil {
+			return 0, nil, errUnreadable("shadow", id, n)
+		}
+		nid, buf := s.AllocFrames(1, n)
+		copy(buf, d)
+		return nid, buf, nil
+	}
+	raw := s.rawRun(id, n)
+	if raw == nil {
 		return 0, nil, errUnreadable("shadow", id, n)
 	}
-	nid, buf := s.AllocFrames(1, n)
-	copy(buf, src)
-	return nid, buf, nil
+	s.p.allocMu.Lock()
+	rawSlab := s.p.takeSlabLocked(n)
+	s.p.allocMu.Unlock()
+	buf := s.p.finishSlab(n, rawSlab)
+	if s.p.cipher != nil {
+		if err := s.p.cipher.OpenFrame(buf, raw, uint64(id), uint32(n)); err != nil {
+			s.p.returnShardSlabs([][]byte{buf})
+			return 0, nil, fmt.Errorf("%w: frame %d", ErrPageDigest, id)
+		}
+	} else {
+		copy(buf, raw)
+		if s.p.checksums {
+			if err := digestOf(id, buf); err != nil {
+				s.p.returnShardSlabs([][]byte{buf})
+				return 0, nil, err
+			}
+			s.p.pageVerified.set(id)
+		}
+	}
+	s.p.allocMu.Lock()
+	nid, _ := s.p.allocUnits(n)
+	s.p.allocMu.Unlock()
+	return nid, s.register(nid, n, n, buf), nil
 }
 
 // Retire records pages the shard's new state no longer references.
@@ -330,6 +439,7 @@ func (p *Pager) Fold(s *Shard) {
 			pid := a.first + node.UnitID(j)
 			p.pageVerified.clear(pid)
 			p.runVerified.clear(pid)
+			p.plainCache.invalidate(pid)
 		}
 		// Shard allocations belong to the same publishing batch; this
 		// fold is the ONLY recorder for a shard run's units — a run a

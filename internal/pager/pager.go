@@ -41,6 +41,7 @@
 package pager
 
 import (
+	"cmp"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -56,6 +57,9 @@ import (
 	"github.com/greatliontech/pando/internal/file"
 	"github.com/greatliontech/pando/internal/node"
 )
+
+// ErrInvalidKey reports an invalid, missing, or mismatched encryption key at Open or Create.
+var ErrInvalidKey = file.ErrInvalidKey
 
 var le = binary.LittleEndian
 
@@ -92,7 +96,12 @@ type Options struct {
 	// page carries a trailing XXH3-64 over the bytes before it, written
 	// at commit and verified via Verify. A creation property,
 	// recorded in the meta flags; reopening adopts the file's setting.
+	// Superseded by XAES-256-GCM authentication when EncryptionKey is set.
 	Checksums bool
+	// EncryptionKey enables store-level C2SP XAES-256-GCM encryption-at-rest
+	// when non-empty (must be 0 or 32 bytes; any other length fails Open and
+	// Create with ErrInvalidKey).
+	EncryptionKey []byte
 	// Anchored selects the anchored sync mode: commits write their
 	// pages and publish in memory without barriers or a meta slot
 	// write; Checkpoint (and Close) makes everything since the last
@@ -163,7 +172,8 @@ type Pager struct {
 	checksums bool
 	// forceSlab is the window policy resolved for this pager (Options,
 	// the vfs's allocation report; window.go); windowExtentMin the
-	// window path's size knob.
+	// window path's size knob. Always true when encrypted so zero
+	// plaintext enters MAP_SHARED.
 	forceSlab       bool
 	windowExtentMin uint64
 	poisonRecycled  bool // Options: pool hits filled with 0xAA
@@ -175,11 +185,11 @@ type Pager struct {
 	slab       [][]byte                 // dirty buffers of the open batch
 	exempt     map[node.UnitID]struct{} // overflow followers: no trailing page digest
 	exemptPeak int
-	extHeads  []node.UnitID            // overflow heads of the open batch
-	retired   []node.UnitID            // pages the batch unreferenced (feeds the retired-page log)
-	pool      [slabClasses][][]byte    // recycled power-of-two slab buffers (1..16 units; contents undefined)
-	shardPool []*Shard                 // recycled parallel-apply shards (committer-confined)
-	commitIDs []node.UnitID            // reusable sorted writeback unit-id scratch
+	extHeads   []node.UnitID          // overflow heads of the open batch
+	retired    []node.UnitID          // pages the batch unreferenced (feeds the retired-page log)
+	pool       [slabClasses][][]byte  // recycled power-of-two slab buffers (1..16 units; contents undefined)
+	shardPool  []*Shard               // recycled parallel-apply shards (committer-confined)
+	commitIDs  []node.UnitID          // reusable sorted writeback unit-id scratch
 
 	// batchAllocs records every allocation of the open batch in order —
 	// the only allocation record valid under reuse, where allocated ids
@@ -401,6 +411,12 @@ type Pager struct {
 	allocMu sync.Mutex
 
 	leakMark int // the next commit's leak-pending disposition (MarkLeak, SettleLeak)
+
+	cipher       *file.Cipher
+	plainCache   *plainCache
+	commitAllocs []batchAlloc   // reusable sorted encrypted writeback run scratch
+	encBuf       []byte         // reusable encrypted frame/run staging buffer
+	headPlain    [UnitSize]byte // reusable overflow-head sealing buffer (committer-confined)
 }
 
 // ErrPageDigest reports a page whose stored digest does not match its
@@ -432,6 +448,9 @@ func Create(path string, opt Options) (*Pager, error) {
 
 // open is Open (fresh false) and Create (fresh true).
 func open(path string, opt Options, fresh bool) (_ *Pager, err error) {
+	if err := file.ValidateKeyLength(opt.EncryptionKey); err != nil {
+		return nil, err
+	}
 	if opt.windowExtentMin == 0 {
 		opt.windowExtentMin = windowExtentMin
 	}
@@ -478,9 +497,9 @@ func open(path string, opt Options, fresh bool) (_ *Pager, err error) {
 		f:               v,
 		maxSize:         opt.MaxSize,
 		fileSize:        size,
-		checksums:       opt.Checksums,
+		checksums:       opt.Checksums && len(opt.EncryptionKey) == 0,
 		anchored:        opt.Anchored,
-		forceSlab:       opt.Windows == WindowsOff || (opt.Windows == WindowsAuto && cowAllocation(v)),
+		forceSlab:       len(opt.EncryptionKey) > 0 || opt.Windows == WindowsOff || (opt.Windows == WindowsAuto && cowAllocation(v)),
 		windowExtentMin: opt.windowExtentMin,
 		poisonRecycled:  opt.poisonRecycled,
 		hints:           opt.Hints,
@@ -492,8 +511,10 @@ func open(path string, opt Options, fresh bool) (_ *Pager, err error) {
 	}
 	p.liveFileSize.Store(size)
 	if fresh {
-		p.initCreated()
-	} else if err := p.recover(); err != nil {
+		if err := p.initCreated(opt.EncryptionKey); err != nil {
+			return nil, err
+		}
+	} else if err := p.recover(opt.EncryptionKey); err != nil {
 		return nil, err
 	}
 	// The mapping must cover the frontier — the recovered one, or a
@@ -502,12 +523,12 @@ func open(path string, opt Options, fresh bool) (_ *Pager, err error) {
 	// nor hints — REQ-core-recovery's yield-or-fail fails the open
 	// cleanly, and a creation so refused leaves no file
 	// (REQ-core-create, REQ-reclaim-space-edges).
-	if need := int64(p.highWater) * UnitSize; need > p.maxSize {
+	if uint64(p.highWater) > uint64(p.maxSize/UnitSize) {
 		what := "recovered frontier"
 		if fresh {
 			what = "fresh file's meta region"
 		}
-		return nil, fmt.Errorf("%w: the %s of %d pages needs %d bytes, MaxSize %d", ErrMaxSize, what, p.highWater, need, p.maxSize)
+		return nil, fmt.Errorf("%w: the %s of %d pages exceeds MaxSize %d", ErrMaxSize, what, p.highWater, p.maxSize)
 	}
 	if p.m, err = v.Map(p.maxSize); err != nil {
 		return nil, err
@@ -535,7 +556,7 @@ func open(path string, opt Options, fresh bool) (_ *Pager, err error) {
 // caller installs it. No truncation either: the
 // first commit's grow sizes the file, and a 0-byte file reads as two
 // zero slots.
-func (p *Pager) initCreated() {
+func (p *Pager) initCreated(key []byte) error {
 	m := file.Meta{
 		Version:   file.FormatVersion,
 		UnitSize:  UnitSize,
@@ -543,12 +564,21 @@ func (p *Pager) initCreated() {
 		HighWater: uint64(metaUnits),
 		Root:      0,
 	}
-	if p.checksums {
+	if len(key) > 0 {
+		c, err := file.NewRandomCipher(key)
+		if err != nil {
+			return err
+		}
+		p.cipher = c
+		p.plainCache = newPlainCache()
+		m.Flags |= file.FlagEncrypted
+	} else if p.checksums {
 		m.Flags |= file.FlagChecksums
 	}
 	p.meta = m
 	p.lastSlot = 1
 	p.highWater = node.UnitID(m.HighWater)
+	return nil
 }
 
 // recover selects the newest valid meta slot and adopts its state.
@@ -559,17 +589,27 @@ func (p *Pager) initCreated() {
 // first 8 KiB is never allocated), and the two slots are
 // block-disjoint so a torn writeback of one block cannot reach the
 // other.
-func (p *Pager) recover() error {
-	a := make([]byte, file.SlotSize)
+func (p *Pager) recover(key []byte) error {
+	var aBuf, bBuf [file.EncryptedSlotSize]byte
+	a := aBuf[:]
 	if err := p.readAt(a, 0); err != nil {
 		return err
 	}
-	b := make([]byte, file.SlotSize)
+	b := bBuf[:]
 	if err := p.readAt(b, file.SlotBOffset); err != nil {
 		return err
 	}
-	m, slot, err := file.Recover(a, b)
+	m, slot, c, err := file.RecoverStore(a, b, key)
 	if err != nil {
+		if errors.Is(err, file.ErrInvalidKey) {
+			return err
+		}
+		if errors.Is(err, file.ErrTamperedMeta) {
+			return fmt.Errorf("%w: %w", node.ErrDigest, err)
+		}
+		if errors.Is(err, file.ErrMetaStructure) {
+			return fmt.Errorf("%w: %w", node.ErrStructure, err)
+		}
 		// No slot verifies under the current version. If a slot
 		// CLASSIFIES as another version (magic + version fields alone —
 		// its digest family is that version's, unknowable here), refuse
@@ -589,45 +629,38 @@ func (p *Pager) recover() error {
 				magic = true
 			}
 		}
-		// One piece of evidence decides the kind: no slot carrying
-		// the store's magic is a file that was never a store — the
-		// structure's, whatever its size (an empty file included:
-		// every byte past the file's end is zero-filled by readAt); a
-		// slot carrying it but none verifying is the medium's — a
-		// store at its path always holds a durable verifying slot
-		// (its first commit before the install, then one slot per
-		// commit with the sibling untouched) and a crash tears only
-		// the slot being replaced, so no verifying slot means a
-		// durable slot was changed. (An injected file may hold a
-		// first commit torn before its slot; it reads as the medium's
-		// too, the one answer the clause gives a magic-bearing slot.)
 		kind := node.ErrStructure
 		if magic {
 			kind = node.ErrDigest
 		}
 		return fmt.Errorf("%w: %w", kind, err)
 	}
-	// Deliberate: when a valid current-version slot exists, an
-	// other-version sibling is silently ignored — mixed-version state is
-	// crashed-upgrade territory, owned by the upgrade protocol when one
-	// is specced; recovery here answers only for whole current-version
-	// files.
 	if m.UnitSize != UnitSize {
 		return fmt.Errorf("%w: file's unit size %d, want %d", node.ErrStructure, m.UnitSize, UnitSize)
+	}
+	if m.Seq == 0 {
+		return fmt.Errorf("%w: meta slot carries zero commit sequence", node.ErrStructure)
+	}
+	if m.HighWater < uint64(metaUnits) {
+		return fmt.Errorf("%w: meta slot highWater %d below meta region %d", node.ErrStructure, m.HighWater, metaUnits)
 	}
 	p.meta = m
 	p.lastSlot = slot
 	p.highWater = node.UnitID(m.HighWater)
-	p.checksums = m.Flags&file.FlagChecksums != 0
+	p.cipher = c
+	if c != nil {
+		p.plainCache = newPlainCache()
+		p.checksums = false
+		p.forceSlab = true
+	} else {
+		p.checksums = m.Flags&file.FlagChecksums != 0
+	}
 	// The adopted slot is written back and barriered before anything
-	// is served over it: the page cache may hold a slot the platter
-	// never received — its barrier failed and dropped it, and the
-	// process that saw the failure is gone — and a recovery point the
-	// engine has not itself made durable is no recovery point (a later
-	// commit would overwrite the sibling slot, the only durable one).
-	adopted, off := a, int64(0)
+	// is served over it (REQ-format-adopted-meta).
+	slotLen := file.SlotEncodedSize(c)
+	adopted, off := a[:slotLen], int64(0)
 	if slot == 1 {
-		adopted, off = b, file.SlotBOffset
+		adopted, off = b[:slotLen], file.SlotBOffset
 	}
 	if err := p.pwrite(adopted, off); err != nil {
 		return fmt.Errorf("pager: adopted slot write-back: %w", err)
@@ -641,20 +674,22 @@ func (p *Pager) recover() error {
 // readAt reads into b at off through the file (the mapping may not exist
 // yet during recovery).
 func (p *Pager) readAt(b []byte, off int64) error {
-	if off+int64(len(b)) > p.fileSize {
-		for i := range b {
-			b[i] = 0
-		}
+	if off >= p.fileSize {
+		clear(b)
 		return nil
 	}
 	// Recovery-time reads go through a temporary mapping-free path: the
 	// VFS seam has no Pread — recovery happens before Map, so use a
-	// short-lived map of the head.
-	m, err := p.f.Map(off + int64(len(b)))
+	// short-lived map of the head, zero-filling any tail past EOF so a
+	// file shorter than EncryptedSlotSize still surfaces its existing
+	// header or unencrypted 80-byte slot cleanly.
+	end := min(p.fileSize, off+int64(len(b)))
+	m, err := p.f.Map(end)
 	if err != nil {
 		return err
 	}
-	copy(b, m[off:])
+	n := copy(b, m[off:end])
+	clear(b[n:])
 	return p.f.Unmap(m)
 }
 
@@ -670,19 +705,23 @@ func (p *Pager) Root() node.UnitID { return node.UnitID(p.meta.Root) }
 // Checksums reports whether page digests are enabled for this file.
 func (p *Pager) Checksums() bool { return p.checksums }
 
-// Verify checks a committed frame's digest, once per committed frame
-// version per open — the provider owns the dedup; callers just call. A
-// no-op when checksums are disabled or the page is in the open batch
-// (its digest is written at commit, and commit marks it verified: the
-// bytes hashed are the bytes written).
+// Encrypted reports whether store-level XAES-256-GCM encryption is enabled.
+func (p *Pager) Encrypted() bool { return p.cipher != nil }
+
+// Verify checks a committed frame's digest or AEAD tag, once per committed
+// frame version per open.
 func (p *Pager) Verify(first node.UnitID, n int) error {
-	if !p.checksums || p.pageVerified.has(first) {
-		return nil
-	}
 	if _, ok := p.dirty[first]; ok {
 		return nil
 	}
-	b := p.Run(first, n)
+	if p.cipher != nil {
+		_, err := p.Frame(first, n)
+		return err
+	}
+	if !p.checksums || p.pageVerified.has(first) {
+		return nil
+	}
+	b := p.rawRun(first, n)
 	if b == nil {
 		return errUnreadable("verify", first, n)
 	}
@@ -702,19 +741,15 @@ func (p *Pager) RunVerified(head node.UnitID) bool { return p.runVerified.has(he
 // MarkRunVerified records a successful extent-run digest check.
 func (p *Pager) MarkRunVerified(head node.UnitID) { p.runVerified.set(head) }
 
-// Unit returns unit id's bytes. Committed units are borrowed slices of
-// the mapping, valid while the state referencing them stays pinned or
-// current — a unit retired below the reclaim floor may be rewritten,
-// so readers hold a pinned Snap for as long as they dereference.
-// Units allocated in the open write batch return their slab buffers,
-// so the writer reads its own uncommitted pages. Out-of-range ids —
-// beyond the allocation frontier, or the meta head — return nil:
-// corrupt references yield an error path, never a fault.
+// Unit returns unit id's raw unencrypted bytes (dirty slab first, then the
+// committed mapping; nil on committed encrypted units — callers on encrypted
+// stores read through Frame or Run). Kept call-free so it inlines at its
+// per-step descent sites.
 func (p *Pager) Unit(id node.UnitID) []byte {
 	if b, ok := p.dirty[id]; ok {
 		return b
 	}
-	if id < metaUnits || id >= p.highWater {
+	if p.cipher != nil || id < metaUnits || uint64(id) >= p.meta.HighWater {
 		return nil
 	}
 	off := int64(id) * UnitSize
@@ -728,11 +763,12 @@ func (p *Pager) Unit(id node.UnitID) []byte {
 // first — fresh (high-water) or reused (pulled from the retired-page
 // log through the free pool), slab-backed or under a write window.
 type batchAlloc struct {
-	first  node.UnitID
-	n      int
-	frame  int  // units per digest frame: node runs carry one trailing digest per frame; 1 = per-unit (extents, raw runs)
-	window bool // buffer is mapping memory under a write window
-	open   bool // window still writable (closeWindows clears)
+	first   node.UnitID
+	n       int
+	frame   int  // units per digest frame: node runs carry one trailing digest per frame; 1 = per-unit (extents, raw runs)
+	window  bool // buffer is mapping memory under a write window
+	open    bool // window still writable (closeWindows clears)
+	extHead bool // true when first is a 0x06 overflow head followed by n-1 follower units
 }
 
 // place picks n consecutive unit ids: reuse first (pulling eligible
@@ -905,27 +941,21 @@ func (p *Pager) putSlab(b []byte) {
 // content; the page-initializer contract (every initializer overwrites
 // the full page) covers them exactly as it covers recycled slab
 // buffers.
-func (p *Pager) register(id node.UnitID, n, frame int, reused bool, buf []byte) []byte {
-	window := buf != nil // mapping memory: nothing to allocate or recycle
-	if !window {
-		// Recycled buffer, contents undefined — every page initializer
-		// (Build, Shadow's copy) overwrites the full page.
-		buf = p.finishSlab(n, p.takeSlabLocked(n))
+func (p *Pager) register(id node.UnitID, n, frame int, reused bool, windowBuf []byte) []byte {
+	if windowBuf != nil {
+		return p.registerRun(id, n, frame, reused, windowBuf, true)
 	}
+	buf := p.finishSlab(n, p.takeSlabLocked(n))
+	return p.registerRun(id, n, frame, reused, buf, false)
+}
+
+func (p *Pager) registerRun(id node.UnitID, n, frame int, reused bool, buf []byte, window bool) []byte {
 	for i := 0; i < n; i++ {
 		pid := id + node.UnitID(i)
-		// The three-index cap clamp makes every dirty slice's capacity
-		// end exactly at its run's end: Run's O(1) batch-local read
-		// extends a unit's slice to any in-run length through cap, and
-		// the clamp is what keeps a window slice (mapping memory) from
-		// extending past the run into foreign bytes.
 		p.dirty[pid] = buf[i*UnitSize : (i+1)*UnitSize : n*UnitSize]
-		// A reallocated id is a new page version: its verified state
-		// must not carry over. Commit re-marks every batch page it
-		// writes (bytes hashed are bytes written), so these clears are
-		// defense in depth for abort paths, not the primary guard.
 		p.pageVerified.clear(pid)
 		p.runVerified.clear(pid)
+		p.plainCache.invalidate(pid)
 		if window {
 			p.winPages[pid] = struct{}{}
 		}
@@ -957,6 +987,7 @@ func (p *Pager) AllocExtent(contentLen uint64) (node.UnitID, []byte, []byte) {
 	if !windowed {
 		id, buf = p.AllocRun(pages)
 	}
+	p.batchAllocs[len(p.batchAllocs)-1].extHead = true
 	for i := 1; i < pages; i++ {
 		p.exempt[id+node.UnitID(i)] = struct{}{}
 	}
@@ -964,35 +995,113 @@ func (p *Pager) AllocExtent(contentLen uint64) (node.UnitID, []byte, []byte) {
 	return id, buf[:UnitSize], buf[UnitSize:]
 }
 
+func (p *Pager) rawRun(first node.UnitID, n int) []byte {
+	b := sliceCommitted(p.m, first, node.UnitID(p.meta.HighWater), n, p.fileSize, p.fileSize)
+	if b != nil && dirtyOverlaps(p.dirty, first, n) {
+		return nil
+	}
+	return b
+}
+
+// Readable reports whether n consecutive units starting at first lie
+// inside the open batch's or committed readable bounds.
+func (p *Pager) Readable(first node.UnitID, n int) bool {
+	if b, ok := p.dirty[first]; ok {
+		return sliceDirty(b, n) != nil
+	}
+	return p.rawRun(first, n) != nil
+}
+
 // Run returns n consecutive units starting at first as one contiguous
-// borrowed slice. Batch-local runs resolve through the dirty slice's
-// capacity — register clamps every unit's slice cap at its run's end,
-// so extending first's slice to n units is O(1) and cannot cross into
-// another run's buffer (first may sit anywhere inside an allocated
-// run); committed runs are mapping slices. nil when the run is not
-// readable.
+// borrowed slice.
 func (p *Pager) Run(first node.UnitID, n int) []byte {
 	if b, ok := p.dirty[first]; ok {
-		// n is bounded by the buffer before it is multiplied: a count
-		// a rotten length names can wrap the product to zero.
-		if n > 0 && n <= cap(b) && n*UnitSize <= cap(b) {
-			return b[:n*UnitSize]
+		return sliceDirty(b, n)
+	}
+	if p.cipher != nil {
+		b, _ := p.Frame(first, n)
+		return b
+	}
+	return p.rawRun(first, n)
+}
+
+// Frame returns the verified (and, when encrypted, decrypted) n-unit frame
+// starting at first.
+func (p *Pager) Frame(first node.UnitID, n int) ([]byte, error) {
+	if b, ok := p.dirty[first]; ok {
+		if d := sliceDirty(b, n); d != nil {
+			return d, nil
 		}
-		return nil
+		return nil, errUnreadable("read", first, n)
 	}
-	if first < metaUnits || first+node.UnitID(n) > p.highWater {
-		return nil
+	return readFrameCommitted(p.cipher, p.plainCache, p.checksums, &p.pageVerified, p.rawRun(first, n), first, n)
+}
+
+// ReadJudged copies and re-verifies (or directly decrypts and authenticates)
+// frame first+n into dst, bypassing read and plaintext caches.
+func (p *Pager) ReadJudged(dst []byte, first node.UnitID, n int) ([]byte, error) {
+	if b, ok := p.dirty[first]; ok {
+		d := sliceDirty(b, n)
+		if d == nil {
+			return nil, errUnreadable("read", first, n)
+		}
+		if cap(dst) < len(d) {
+			dst = make([]byte, len(d))
+		} else {
+			dst = dst[:len(d)]
+		}
+		copy(dst, d)
+		return dst, nil
 	}
-	off := int64(first) * UnitSize
-	end := off + int64(n)*UnitSize
-	if end > p.fileSize {
-		return nil
+	return readJudgedCommitted(p.cipher, p.checksums, &p.pageVerified, dst, p.rawRun(first, n), first, n)
+}
+
+// ExtentBody returns the verified (and, when encrypted, decrypted) follower
+// payload of overflow run head for length bytes.
+func (p *Pager) ExtentBody(head node.UnitID, hb []byte, length uint64) ([]byte, error) {
+	if length == 0 {
+		return []byte{}, nil
 	}
-	// Capacity-capped: a reslice past the run's end panics instead of
-	// reading the neighbouring frame — the tree's decoders bound every
-	// read to the page they hold, and the cap makes a missed bound
-	// loud rather than silent.
-	return p.m[off:end:end]
+	followers, err := extentFollowers(head, length)
+	if err != nil {
+		return nil, err
+	}
+	if b, ok := p.dirty[head]; ok {
+		d := sliceDirty(b, 1+followers)
+		if d == nil || uint64(len(d)-UnitSize) < length {
+			return nil, fmt.Errorf("%w: extent %d run unreadable", node.ErrStructure, head)
+		}
+		end := UnitSize + int(length)
+		return d[UnitSize:end:end], nil
+	}
+	return readExtentBodyCommitted(p.cipher, p.plainCache, p.rawRun(head+1, followers), hb, head, followers, length)
+}
+
+// ExtentBodyJudged copies and re-verifies (or directly decrypts and
+// authenticates) the follower payload of overflow run head into dst,
+// bypassing read and plaintext caches.
+func (p *Pager) ExtentBodyJudged(dst []byte, head node.UnitID, hb []byte, length uint64) ([]byte, error) {
+	if length == 0 {
+		return dst[:0], nil
+	}
+	followers, err := extentFollowers(head, length)
+	if err != nil {
+		return nil, err
+	}
+	if b, ok := p.dirty[head]; ok {
+		d := sliceDirty(b, 1+followers)
+		if d == nil || uint64(len(d)-UnitSize) < length {
+			return nil, fmt.Errorf("%w: extent %d run unreadable", node.ErrStructure, head)
+		}
+		if cap(dst) < int(length) {
+			dst = make([]byte, length)
+		} else {
+			dst = dst[:length]
+		}
+		copy(dst, d[UnitSize:UnitSize+int(length)])
+		return dst, nil
+	}
+	return readExtentBodyJudgedCommitted(p.cipher, dst, p.rawRun(head+1, followers), hb, head, followers, length)
 }
 
 // digestOf checks a digest-bearing frame's trailing digest over the
@@ -1001,29 +1110,6 @@ func digestOf(first node.UnitID, b []byte) error {
 	if xxh3.Hash(b[:len(b)-8]) != le.Uint64(b[len(b)-8:]) {
 		return fmt.Errorf("%w: frame %d", ErrPageDigest, first)
 	}
-	return nil
-}
-
-// Judge checks frame id's digest over the bytes given — a batch's
-// private copy of the frame, or the frame itself — caches
-// notwithstanding: a walk whose outcome retires, relocates or shadows
-// pages trusts no page name it read from a frame it has not judged
-// since the medium could have changed it. Nil when checksums are off
-// or the batch owns the frame (its bytes are the batch's own, their
-// digest written at commit). A match marks the frame verified, as
-// Verify's would: the bytes judged were the frame's when the copy
-// was taken, so a judged path hashes a cold frame once.
-func (p *Pager) Judge(id node.UnitID, b []byte) error {
-	if !p.checksums {
-		return nil
-	}
-	if _, ok := p.dirty[id]; ok {
-		return nil
-	}
-	if err := digestOf(id, b); err != nil {
-		return err
-	}
-	p.pageVerified.set(id)
 	return nil
 }
 
@@ -1206,21 +1292,41 @@ func errUnreadable(what string, first node.UnitID, n int) error {
 	return fmt.Errorf("%w: %s of unreadable frame %d+%d", node.ErrStructure, what, first, n)
 }
 
-// Shadow allocates a fresh n-unit frame and copies frame id's current
-// bytes into its writable buffer: the copy-on-write primitive — a
-// mutation writes its result into freshly allocated frames and every
-// committed state remains intact. The source may be a committed frame
-// or an open-batch frame; the caller re-points its parent, and retiring
-// the source belongs to the reclamation machinery. An unreadable source
-// errors, never faults.
+// Shadow allocates a fresh n-unit frame and copies (and re-verifies or
+// directly decrypts and authenticates, bypassing read and plaintext caches)
+// frame id's bytes into its writable buffer.
 func (p *Pager) Shadow(id node.UnitID, n int) (node.UnitID, []byte, error) {
-	src := p.Run(id, n)
-	if src == nil {
+	if b, ok := p.dirty[id]; ok {
+		d := sliceDirty(b, n)
+		if d == nil {
+			return 0, nil, errUnreadable("shadow", id, n)
+		}
+		nid, buf := p.AllocFrames(1, n)
+		copy(buf, d)
+		return nid, buf, nil
+	}
+	raw := p.rawRun(id, n)
+	if raw == nil {
 		return 0, nil, errUnreadable("shadow", id, n)
 	}
-	nid, buf := p.AllocFrames(1, n)
-	copy(buf, src)
-	return nid, buf, nil
+	buf := p.finishSlab(n, p.takeSlabLocked(n))
+	if p.cipher != nil {
+		if err := p.cipher.OpenFrame(buf, raw, uint64(id), uint32(n)); err != nil {
+			p.putSlab(buf)
+			return 0, nil, fmt.Errorf("%w: frame %d", ErrPageDigest, id)
+		}
+	} else {
+		copy(buf, raw)
+		if p.checksums {
+			if err := digestOf(id, buf); err != nil {
+				p.putSlab(buf)
+				return 0, nil, err
+			}
+			p.pageVerified.set(id)
+		}
+	}
+	nid, reused := p.allocUnits(n)
+	return nid, p.registerRun(nid, n, n, reused, buf, false), nil
 }
 
 // Commit publishes root as the new committed state: grow to the
@@ -1264,10 +1370,10 @@ func (p *Pager) Commit(root node.UnitID) error {
 		u := p.composeRPL(p.meta.Seq + 1)
 		p.pendingRPL = &u
 	}
-	need := int64(p.highWater) * UnitSize
-	if need > p.maxSize {
-		return fmt.Errorf("%w: the batch's frontier %d, MaxSize %d", ErrMaxSize, need, p.maxSize)
+	if uint64(p.highWater) > uint64(p.maxSize/UnitSize) {
+		return fmt.Errorf("%w: the batch's frontier (%d pages) exceeds MaxSize %d", ErrMaxSize, p.highWater, p.maxSize)
 	}
+	need := int64(p.highWater) * UnitSize
 	if need > p.fileSize {
 		// The grow is sparse: it allocates no blocks, so a full disk
 		// does not refuse here. Space failures surface where the
@@ -1287,38 +1393,36 @@ func (p *Pager) Commit(root node.UnitID) error {
 	// stamping walks the batch's allocations — which know each run's
 	// frame granule — not the per-unit dirty map. Idempotent across
 	// commit retries: the hash excludes the trailer it overwrites.
-	p.stampFrames()
-	// Ordered writeback: deterministic I/O schedules make crash-sweep
-	// failures replayable (map iteration order would vary the torn page
-	// per schedule index run to run).
-	ids := p.commitIDs[:0]
-	for id := range p.dirty {
-		ids = append(ids, id)
-	}
-	slices.Sort(ids)
-	p.commitIDs = ids[:0]
-	for _, id := range ids {
-		if _, w := p.winPages[id]; w {
-			// Window pages are already in the page cache through the
-			// mapping, and closeWindows stamps their digests while the
-			// window is writable; stamping here on a retried commit
-			// would write into protected memory. (The bytes still hit
-			// the file through the mapping — counted once per publish
-			// in finishPublish, so a commit retry cannot double-count.)
-			continue
-		}
-		b := p.dirty[id]
-		if err := p.pwrite(b, int64(id)*UnitSize); err != nil {
+	if p.cipher != nil {
+		if err := p.sealAndWriteEncrypted(); err != nil {
 			return err
 		}
-		p.writtenBytes.Add(uint64(len(b)))
-	}
-	// Windows close — digests stamped, protection back to read-only —
-	// before the data barrier and before either publication path below:
-	// the barrier must cover final bytes, and nothing publishable stays
-	// writable through the map.
-	if err := p.closeWindows(0, true); err != nil {
-		return err
+	} else {
+		p.stampFrames()
+		// Ordered writeback: deterministic I/O schedules make crash-sweep
+		// failures replayable (map iteration order would vary the torn page
+		// per schedule index run to run).
+		ids := p.commitIDs[:0]
+		for id := range p.dirty {
+			ids = append(ids, id)
+		}
+		slices.Sort(ids)
+		p.commitIDs = ids[:0]
+		for _, id := range ids {
+			if _, w := p.winPages[id]; w {
+				continue
+			}
+			b := p.dirty[id]
+			if err := p.pwrite(b, int64(id)*UnitSize); err != nil {
+				return err
+			}
+			p.writtenBytes.Add(uint64(len(b)))
+		}
+		// Windows close — digests stamped, protection back to read-only —
+		// before the data barrier and before either publication path below.
+		if err := p.closeWindows(0, true); err != nil {
+			return err
+		}
 	}
 	m := p.meta
 	m.Seq++
@@ -1684,19 +1788,9 @@ func (p *Pager) servableFit(first node.UnitID, count, n int, bestFit bool) (star
 	return start, fitLen
 }
 
-func (p *Pager) MaintCanAlloc(n, extra int) bool {
-	// Bound-aware demand pull: eligibility is judged on the
-	// below-bound window, so pulling must be too — a pull target
-	// satisfied by an above-bound run while below-bound space sits
-	// deeper in the log would report a false "cannot" and stall the
-	// item. Pulled-but-unused runs re-enter the log as the commit's
-	// re-retired remainder, floor-eligible again by the next step —
-	// and when a starved step ends up publishing nothing, its abort
-	// un-pulls everything, so the worst-case whole-log pull costs no
-	// re-retirement, no segment rewrite, and no fsync.
+func (p *Pager) MaintCanAlloc(n, reserveFrames, frameUnits int) bool {
 	for {
-		run, total := p.maintWindow(n)
-		if run && total >= p.maintNeed(n, extra) {
+		if p.maintWindow(n, reserveFrames, frameUnits) {
 			return true
 		}
 		if p.pullOne() != pulled {
@@ -1705,46 +1799,44 @@ func (p *Pager) MaintCanAlloc(n, extra int) bool {
 	}
 }
 
-// maintNeed converts an (item, extra) demand to the total unit need
-// (item run plus ancestor-shadow single-unit reservation).
-func (p *Pager) maintNeed(n, extra int) int {
-	return n + extra
-}
-
 // MaintCanAllocPooled is MaintCanAlloc against ALREADY-POOLED space
-// only — it never pulls the log. The escalated over-budget item's
-// placement check (REQ-maint-compact): a per-step log-draining probe
-// for a permanently unplaceable item would re-list the whole backlog
-// every step forever; the ordinary drain cadence is what surfaces
-// the log into the pool.
-func (p *Pager) MaintCanAllocPooled(n, extra int) bool {
-	run, total := p.maintWindow(n)
-	return run && total >= p.maintNeed(n, extra)
+// only — it never pulls the log (REQ-maint-compact).
+func (p *Pager) MaintCanAllocPooled(n, reserveFrames, frameUnits int) bool {
+	return p.maintWindow(n, reserveFrames, frameUnits)
 }
 
-// maintWindow reports the pool's below-bound servable window: whether
-// a contiguous below-bound run of at least n units exists, and the
-// total below-bound servable unit count.
-func (p *Pager) maintWindow(n int) (run bool, total int) {
+// maintWindow reports whether the pool's below-bound servable subranges
+// can host one n-unit item and still leave at least reserveFrames disjoint
+// frameUnits-sized contiguous slots for ancestor unwind shadows.
+func (p *Pager) maintWindow(n, reserveFrames, frameUnits int) bool {
+	if !p.poolSorted || p.poolDeadN >= poolNormEvery {
+		p.poolNorm()
+	}
+	if frameUnits < 1 {
+		frameUnits = 1
+	}
+	hasRun := false
+	totalSlots := 0
+	maxLoss := 0
 	for _, r := range p.poolRuns() {
 		if r.n == 0 {
 			continue
 		}
-		// The shared servable-subrange walk under the frontier clamp
-		// every judge and placer runs, so the pre-flight agrees with
-		// the take: a run starting inside an interior bar still counts
-		// its unbarred remainder, and nothing at or above the frontier
-		// counts.
 		p.servableSubranges(r.first, r.n, func(s, e node.UnitID) bool {
 			w := int(e - s)
-			total += w
+			slots := w / frameUnits
+			totalSlots += slots
 			if w >= n {
-				run = true
+				hasRun = true
+				loss := slots - (w-n)/frameUnits
+				if loss > maxLoss {
+					maxLoss = loss
+				}
 			}
 			return true
 		})
 	}
-	return run, total
+	return hasRun && totalSlots-maxLoss >= reserveFrames
 }
 
 // RPLUnits reports retired-page-log storage composed this open, in
@@ -1896,6 +1988,11 @@ func (p *Pager) finishPublish() {
 		p.pendingReleased += p.stagedReleased
 		p.stagedShrink, p.stagedReleased = 0, 0
 	}
+	if p.plainCache != nil {
+		for id := range p.dirty {
+			p.plainCache.invalidate(id)
+		}
+	}
 	if p.checksums {
 		// Exempt followers get marked too — harmless (nothing calls
 		// Verify on a follower; the mark only rides that
@@ -1914,15 +2011,92 @@ func (p *Pager) finishPublish() {
 	p.recycle()
 }
 
+func (p *Pager) encStageBuf(nBytes int) []byte {
+	const maxRetainedEnc = node.MaxPageSize + file.TagSize
+	needCap := nBytes + file.TagSize
+	if needCap <= maxRetainedEnc {
+		if cap(p.encBuf) < maxRetainedEnc {
+			p.encBuf = make([]byte, maxRetainedEnc)
+		}
+		return p.encBuf[:nBytes]
+	}
+	return make([]byte, nBytes, needCap)
+}
+
+// sealAndWriteEncrypted seals all batch frames and overflow runs from clean
+// plaintext in p.dirty into staging buffers and writes 4 KiB units in strictly
+// ascending unit order without modifying p.dirty in place.
+func (p *Pager) sealAndWriteEncrypted() error {
+	allocs := append(p.commitAllocs[:0], p.batchAllocs...)
+	slices.SortFunc(allocs, func(a, b batchAlloc) int {
+		return cmp.Compare(a.first, b.first)
+	})
+	p.commitAllocs = allocs[:0]
+
+	for _, a := range allocs {
+		if a.extHead {
+			followers := a.n - 1
+			total := a.n * UnitSize
+			enc := p.encStageBuf(total)
+			copy(p.headPlain[:], p.dirty[a.first][:UnitSize])
+			auth := p.headPlain[node.ExtentBodyAuthOff : node.ExtentBodyAuthOff+file.AEADOverhead]
+			if followers > 0 {
+				bodyBytes := followers * UnitSize
+				if err := p.cipher.SealOverflowBody(enc[UnitSize:total], p.dirty[a.first+1][:bodyBytes], auth, uint64(a.first+1), uint32(followers)); err != nil {
+					clear(p.headPlain[:])
+					return err
+				}
+			} else {
+				clear(auth)
+			}
+			if err := p.cipher.SealFrame(enc[:UnitSize], p.headPlain[:], uint64(a.first), 1); err != nil {
+				clear(p.headPlain[:])
+				return err
+			}
+			for u := 0; u < a.n; u++ {
+				id := a.first + node.UnitID(u)
+				ub := enc[u*UnitSize : (u+1)*UnitSize]
+				if err := p.pwrite(ub, int64(id)*UnitSize); err != nil {
+					return err
+				}
+				p.writtenBytes.Add(UnitSize)
+			}
+			continue
+		}
+		for j := 0; j < a.n; j += a.frame {
+			head := a.first + node.UnitID(j)
+			fbytes := a.frame * UnitSize
+			enc := p.encStageBuf(fbytes)
+			if err := p.cipher.SealFrame(enc, p.dirty[head][:fbytes], uint64(head), uint32(a.frame)); err != nil {
+				return err
+			}
+			for u := 0; u < a.frame; u++ {
+				id := head + node.UnitID(u)
+				ub := enc[u*UnitSize : (u+1)*UnitSize]
+				if err := p.pwrite(ub, int64(id)*UnitSize); err != nil {
+					return err
+				}
+				p.writtenBytes.Add(UnitSize)
+			}
+		}
+	}
+	clear(p.headPlain[:])
+	return nil
+}
+
 // writeSlot writes m to the alternating meta slot and barriers it.
 // Alternation is by last-written slot, never Seq parity: the target is
 // the slot holding the older durable state, so a torn write can only
 // damage that one. A retry after a failed slot write re-targets the
 // same (already sacrificed) slot — lastSlot advances only on success.
 func (p *Pager) writeSlot(m file.Meta) error {
-	buf := make([]byte, file.SlotSize)
-	file.EncodeMeta(buf, m)
-	slotOff := int64(1-p.lastSlot) * file.SlotBOffset
+	target := 1 - p.lastSlot
+	var slotBuf [file.EncryptedSlotSize]byte
+	buf := slotBuf[:file.SlotEncodedSize(p.cipher)]
+	if err := file.EncodeMetaSlot(buf, target, m, p.cipher); err != nil {
+		return err
+	}
+	slotOff := int64(target) * file.SlotBOffset
 	if err := p.pwrite(buf, slotOff); err != nil {
 		return err
 	}

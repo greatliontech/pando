@@ -273,7 +273,7 @@ func TestGeometryRelocation(t *testing.T) {
 			// Whole-range relocation under a generous budget: every
 			// charge is a whole frame.
 			tr, _, _ := geometryRelocShape(t, lc, spill)
-			allow := func(n, extra int) bool { return true }
+			allow := func(n, reserveFrames, frameUnits int) bool { return true }
 			moved, done, err := tr.Relocate(0, 1<<30, allow)
 			if err != nil {
 				t.Fatal(err)
@@ -310,9 +310,9 @@ func TestGeometryRelocationSlotSurvivesSpaceRefusal(t *testing.T) {
 	lc := layoutCases()[0]
 	trA, _, _ := geometryRelocShape(t, lc, 0)
 	trB, _, _ := geometryRelocShape(t, lc, 0)
-	esc := &RelocEscalation{CanPlace: func(n, extra int) bool { return false }}
-	deny := func(n, extra int) bool { return false }
-	allow := func(n, extra int) bool { return true }
+	esc := &RelocEscalation{CanPlace: func(n, reserveFrames, frameUnits int) bool { return false }}
+	deny := func(n, reserveFrames, frameUnits int) bool { return false }
+	allow := func(n, reserveFrames, frameUnits int) bool { return true }
 	movedA, _, err := trA.RelocateRange(0, ^node.UnitID(0), 1, deny, esc)
 	if err != nil {
 		t.Fatal(err)
@@ -339,8 +339,8 @@ func TestGeometryRelocationSlotSurvivesInBudgetMoves(t *testing.T) {
 	lc := layoutCases()[0]
 	trA, _, _ := geometryRelocShape(t, lc, 0)
 	trB, _, _ := geometryRelocShape(t, lc, 0)
-	esc := &RelocEscalation{CanPlace: func(n, extra int) bool { return true }}
-	allow := func(n, extra int) bool { return true }
+	esc := &RelocEscalation{CanPlace: func(n, reserveFrames, frameUnits int) bool { return true }}
+	allow := func(n, reserveFrames, frameUnits int) bool { return true }
 	movedA, _, err := trA.RelocateRange(0, ^node.UnitID(0), 4, allow, esc)
 	if err != nil {
 		t.Fatal(err)
@@ -357,16 +357,48 @@ func TestGeometryRelocationSlotSurvivesInBudgetMoves(t *testing.T) {
 	}
 }
 
-// TestReserveUnits pins the ancestor-reserve conversion at the
-// callback boundary: each not-yet-writable ancestor's unwind shadow
-// allocates a whole node run.
+// TestReserveUnits pins the ancestor-reserve tuple at the callback
+// boundary: each not-yet-writable ancestor's unwind shadow demands a
+// whole runUnits-sized contiguous frame slot (reserveFrames, frameUnits).
 func TestReserveUnits(t *testing.T) {
-	cfg := node.Config{PageSize: 8192, GroupTarget: 16}
-	m := newMemPager()
-	tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchPlain{}, 0, m, nil)
-	rw := reloWalk{t: tr, reserve: 3}
-	if got := rw.reserveUnits(); got != 6 {
-		t.Fatalf("reserveUnits = %d, want 6 (3 ancestors x 2 units)", got)
+	lc := layoutCases()[0]
+	tr, _, _ := geometryRelocShape(t, lc, 0)
+	sawChild := false
+	_, _, err := tr.Relocate(0, 1<<30, func(n, reserveFrames, frameUnits int) bool {
+		if frameUnits != tr.runUnits {
+			t.Fatalf("frameUnits = %d, want %d", frameUnits, tr.runUnits)
+		}
+		if reserveFrames > 0 {
+			sawChild = true
+		}
+		return true
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Root was shadowed at depth 0 (writable=true), so deny root overlap to
+	// observe depth>=1 under an unshadowed root!
+	tr2, _, _ := geometryRelocShape(t, lc, 0)
+	var childID node.UnitID
+	_ = tr2.Reach(func(id node.UnitID, _ int) {
+		if id != tr2.Root() && childID == 0 {
+			childID = id
+		}
+	}, func(node.UnitID, int) {})
+	_, _, err = tr2.RelocateRange(childID, childID+node.UnitID(tr2.runUnits), 1<<30, func(n, reserveFrames, frameUnits int) bool {
+		if frameUnits != tr2.runUnits {
+			t.Fatalf("frameUnits = %d, want %d", frameUnits, tr2.runUnits)
+		}
+		if reserveFrames >= 1 {
+			sawChild = true
+		}
+		return true
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !sawChild {
+		t.Fatal("expected reserveFrames >= 1 under unshadowed multi-unit root")
 	}
 }
 
@@ -386,7 +418,7 @@ func TestGeometryRelocationStraddlingFrame(t *testing.T) {
 	m.commitAll()
 	tr = NewWriter(cfg, lc.leaf, lc.branch, tr.Root(), m, nil)
 	head := tr.Root() // single-leaf tree: the root frame [head, head+2)
-	moved, done, err := tr.RelocateRange(head+1, ^node.UnitID(0), 64, func(n, extra int) bool { return true }, nil)
+	moved, done, err := tr.RelocateRange(head+1, ^node.UnitID(0), 64, func(n, reserveFrames, frameUnits int) bool { return true }, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -428,7 +460,7 @@ func TestGeometryRelocationStraddlingSidecar(t *testing.T) {
 	}
 	// A one-unit window inside the sidecar frame's tail: only the
 	// straddling chain page overlaps it.
-	moved, _, err := tr.RelocateRange(side+1, side+node.UnitID(tr.runUnits), 64, func(n, extra int) bool { return true }, nil)
+	moved, _, err := tr.RelocateRange(side+1, side+node.UnitID(tr.runUnits), 64, func(n, reserveFrames, frameUnits int) bool { return true }, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

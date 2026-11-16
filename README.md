@@ -1,6 +1,6 @@
 # pando
 
-A single-process, embedded, ordered key-value storage engine for Go: copy-on-write B+trees with optional per-tree B-epsilon interior write buffering, fixed 4 KiB allocation units with per-tree `4..64 KiB` node sizes, prefix-compressed restart-group leaves, zero-copy mmap value reads, pinned-root snapshots, and replay-free shadow-paging durability.
+A single-process, embedded, ordered key-value storage engine for Go: copy-on-write B+trees with optional per-tree B-epsilon interior write buffering, fixed 4 KiB allocation units with per-tree `4..64 KiB` node sizes, prefix-compressed restart-group leaves, zero-copy mmap value reads, optional store-level C2SP `XAES-256-GCM` encryption-at-rest, pinned-root snapshots, and replay-free shadow-paging durability.
 
 Named for the quaking-aspen grove that is one clonal organism — many visible trunks, one shared root system.
 
@@ -11,7 +11,6 @@ Named for the quaking-aspen grove that is one clonal organism — many visible t
 ## Contracts and tracking
 
 - Canonical specification: [`docs/specs/overview.md`](docs/specs/overview.md) (compiled and verified via `stipulator`).
-- Active plan: [`docs/plans/unified-engine.md`](docs/plans/unified-engine.md).
 - Deferred follow-ups: [`docs/issues/README.md`](docs/issues/README.md).
 
 ## Deterministic simulation (`godst`)

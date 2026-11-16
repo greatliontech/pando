@@ -74,6 +74,9 @@ func createAndInstallVFS(path string, vfs VFS, keepOpen bool, build func(v VFS, 
 // and unlinking the temporary on any error or panic before Install completes
 // (REQ-core-create).
 func CreateInstalled(path string, opt Options, build func(p *Pager, setClose func(func() error)) error) error {
+	if err := file.ValidateKeyLength(opt.EncryptionKey); err != nil {
+		return err
+	}
 	return createAndInstallVFS(path, opt.VFS, true, func(v VFS, setClose func(func() error)) error {
 		opt.VFS = v
 		p, err := open(path, opt, true)
@@ -104,7 +107,7 @@ func WriteImage(path string, s *Snap, reached func(yield func(first node.UnitID,
 			return classSpace(fmt.Errorf("pager: clone: size the image: %w", err))
 		}
 		err := reached(func(first node.UnitID, n int) error {
-			b := s.Run(first, n)
+			b := s.rawRun(first, n)
 			if b == nil {
 				return fmt.Errorf("%w: clone: run %d+%d outside the pinned state", node.ErrStructure, first, n)
 			}
@@ -128,8 +131,11 @@ func WriteImage(path string, s *Snap, reached func(yield func(first node.UnitID,
 		m := s.meta
 		m.RPLHead, m.RPLTail, m.RPLHeadSkip = 0, 0, 0
 		m.Flags |= file.FlagLeakPending
-		slot := make([]byte, file.SlotSize)
-		file.EncodeMeta(slot, m)
+		var slotBuf [file.EncryptedSlotSize]byte
+		slot := slotBuf[:file.SlotEncodedSize(s.cipher)]
+		if err := file.EncodeMetaSlot(slot, 0, m, s.cipher); err != nil {
+			return fmt.Errorf("pager: clone: encode the slot: %w", err)
+		}
 		if err := pwriteTo(v, slot, 0); err != nil {
 			return fmt.Errorf("pager: clone: write the slot: %w", err)
 		}

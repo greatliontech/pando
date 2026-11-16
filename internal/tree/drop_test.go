@@ -37,7 +37,7 @@ func auditWalk(t *testing.T, tr *Tree) (map[node.UnitID]int, int) {
 	got := map[node.UnitID]int{}
 	var addExtent func(head node.UnitID, contentLen uint64)
 	addExtent = func(head node.UnitID, contentLen uint64) {
-		n := 1 + extFollowers(contentLen)
+		n := node.ExtentRunUnits(contentLen)
 		for i := 0; i < n; i++ {
 			got[head+node.UnitID(i)]++
 		}

@@ -27,18 +27,19 @@ var ErrFaulted = pager.ErrFaulted
 // be trusted: every read of a rotten or malformed page, an Open that
 // refuses a rotten or malformed file, every fault a scrub reports and
 // a sweep refused on a mismatch wrap it, reachable by errors.Is.
-// Beneath it, ErrDigest says a stored digest did not match the bytes
-// (the medium changed them) and ErrStructure says the bytes are not
-// a well-formed page, record or file — the format violated, or an
-// invariant the engine's own structure should have upheld failed; a
-// file in which no slot carries the store's magic is malformed, and
-// one whose slots carry it (whatever their version bytes) but none
-// verifies is the medium's: a store at its path always holds a
+// Beneath it, ErrDigest says a stored digest or AEAD authentication tag
+// did not match the bytes (the medium changed them) and ErrStructure
+// says the bytes are not a well-formed page, record or file — the format
+// violated, or an invariant the engine's own structure should have
+// upheld failed; a file in which no slot carries the store's magic is
+// malformed, and one whose slots carry it (whatever their version bytes)
+// but none verifies is the medium's: a store at its path always holds a
 // durable verifying slot, and a crash tears only the slot being
 // replaced, so none verifying means a durable slot was changed.
 // Every verdict wraps one of the two. A configuration the file cannot
 // serve (a mapping bound below its frontier, a format version other
-// than this engine's) is refused without a verdict.
+// than this engine's, or a missing/wrong/malformed EncryptionKey
+// reported via ErrInvalidKey) is refused without a verdict.
 var (
 	ErrCorrupt   = node.ErrCorrupt
 	ErrDigest    = node.ErrDigest
@@ -68,8 +69,9 @@ var ErrLocked = pager.ErrLocked
 // except a refusal met by the slot write or its barrier, which is
 // the fault latch's: ErrFaulted wrapping the edge's error.
 var (
-	ErrNoSpace = pager.ErrNoSpace
-	ErrMaxSize = pager.ErrMaxSize
+	ErrNoSpace    = pager.ErrNoSpace
+	ErrMaxSize    = pager.ErrMaxSize
+	ErrInvalidKey = pager.ErrInvalidKey
 )
 
 // WindowPolicy selects the map-write window path (Options.Windows).
@@ -93,8 +95,14 @@ type Options struct {
 	// address space is the only cost).
 	MaxSize int64
 	// NoChecksums disables page digests at creation. Checksums are on by
-	// default; reopening adopts the file's setting.
+	// default; reopening adopts the file's setting. Ignored when
+	// EncryptionKey is set (XAES-256-GCM authenticates all frames and runs).
 	NoChecksums bool
+	// EncryptionKey enables store-level C2SP XAES-256-GCM encryption-at-rest
+	// when non-empty. Must be empty (unencrypted) or exactly 32 bytes; any
+	// other length, or opening an encrypted store without its matching key
+	// (or an unencrypted store with a key), fails with ErrInvalidKey.
+	EncryptionKey []byte
 	// Anchored selects the anchored sync mode: Update returns once its
 	// batch publishes in memory — no barrier per commit — and
 	// Checkpoint (or Close) makes everything since the last anchor
@@ -279,6 +287,9 @@ func createWithVFS(path string, opt Options, vfs pager.VFS, init func(*Tx) error
 // pagerOptions maps the public options onto the pager's, refusing
 // what the policy does not admit.
 func pagerOptions(opt Options, vfs pager.VFS) (pager.Options, error) {
+	if len(opt.EncryptionKey) != 0 && len(opt.EncryptionKey) != 32 {
+		return pager.Options{}, fmt.Errorf("%w: got %d bytes, want 0 or 32", ErrInvalidKey, len(opt.EncryptionKey))
+	}
 	var windows pager.WindowPolicy
 	switch opt.Windows {
 	case WindowsAuto:
@@ -291,12 +302,13 @@ func pagerOptions(opt Options, vfs pager.VFS) (pager.Options, error) {
 		return pager.Options{}, fmt.Errorf("pando: unknown window policy %d", opt.Windows)
 	}
 	return pager.Options{
-		MaxSize:   opt.MaxSize,
-		Checksums: !opt.NoChecksums,
-		Anchored:  opt.Anchored,
-		Hints:     opt.Hints,
-		VFS:       vfs,
-		Windows:   windows,
+		MaxSize:       opt.MaxSize,
+		Checksums:     !opt.NoChecksums,
+		EncryptionKey: opt.EncryptionKey,
+		Anchored:      opt.Anchored,
+		Hints:         opt.Hints,
+		VFS:           vfs,
+		Windows:       windows,
 	}, nil
 }
 

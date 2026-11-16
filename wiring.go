@@ -17,5 +17,6 @@ var (
 	_ tree.BufferedBranch = node.BranchBuffered{}
 
 	_ tree.PageWriter = (*pager.Pager)(nil)
+	_ tree.PageWriter = (*pager.Shard)(nil)
 	_ tree.PageReader = (*pager.Snap)(nil)
 )

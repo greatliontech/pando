@@ -118,7 +118,7 @@ func (db *DB) compactStep(budget int, cadenced, accelerated bool) (CompactReport
 // tree (through its transaction handle, so roots flow into the
 // registry flush) and then the registry itself, targeting the window
 // [lo, hi).
-func relocateAll(tx *Tx, names []string, lo, hi node.UnitID, budget int, canAlloc func(n, extra int) bool, esc *tree.RelocEscalation) (moved int, done bool, err error) {
+func relocateAll(tx *Tx, names []string, lo, hi node.UnitID, budget int, canAlloc func(n, reserveFrames, frameUnits int) bool, esc *tree.RelocEscalation) (moved int, done bool, err error) {
 	remaining := budget
 	done = true
 	relocate := func(t *tree.Tree) error {

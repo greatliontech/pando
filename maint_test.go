@@ -1122,7 +1122,7 @@ func TestScrubRejectsARegistryLeafRottedAfterOpen(t *testing.T) {
 			var laterRoot node.UnitID
 			var underRotten, regFrames int
 			if err := db.View(func(tx *Tx) error {
-				cfg := tree.RegistryConfig(db.p.Checksums())
+				cfg := tree.RegistryConfig(db.p.Checksums(), db.p.Encrypted())
 				var kb []byte
 				regLeaf.DecodeAll(&cfg, tx.r.Run(leaves[2], 1), &kb, func(k, v []byte, _ *node.KeyExtentRef, _ *node.ExtentRef) {
 					if laterName != "" {
@@ -1238,7 +1238,7 @@ func TestSweepRefusesARegistryRottedAfterOpen(t *testing.T) {
 			var patch []byte
 			if err := db.View(func(tx *Tx) error {
 				page := tx.r.Run(leaf, 1)
-				cfg := tree.RegistryConfig(db.p.Checksums())
+				cfg := tree.RegistryConfig(db.p.Checksums(), db.p.Encrypted())
 				var kb []byte
 				var recs []tree.RegRecord
 				var raws [][]byte

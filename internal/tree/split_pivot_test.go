@@ -2,6 +2,8 @@ package tree
 
 import (
 	"bytes"
+	"encoding/binary"
+	"errors"
 	"fmt"
 	"math/rand/v2"
 	"slices"
@@ -614,4 +616,375 @@ func TestSeparatorTruncationAvoidsVersionSuffixes(t *testing.T) {
 			t.Fatalf("read back %d entries, err %v", n, c.Err())
 		}
 	})
+}
+
+// TestWriteCompletenessCombinedKeyValueFootprint pins REQ-core-write-completeness
+// when a single entry carries both a large inline or overflow key and a medium
+// or large value: buildEntry caps the combined inline payload at T + 28 bytes
+// (<= floor(leafUsable/2) - hdr - restart) so 3-entry pigeonhole splits never
+// fail under any arrival order on unencrypted or encrypted geometries.
+func TestWriteCompletenessCombinedKeyValueFootprint(t *testing.T) {
+	for _, enc := range []bool{false, true} {
+		for _, lc := range allTreeLayouts() {
+			t.Run(fmt.Sprintf("enc=%v/%s", enc, lc.name), func(t *testing.T) {
+				cfg := node.Config{
+					PageSize:    4096,
+					GroupTarget: 16,
+					Checksums:   !enc,
+					Encrypted:   enc,
+					BufferFence: true,
+					SpillDepth:  1,
+				}
+				mp := newMemPager()
+				tr := NewWriter(cfg, lc.leaf, lc.branch, 0, mp, nil)
+				inlineT := tr.inlineT
+
+				// 1. Two entries (kA, kZ) that fit together on ONE leaf (~3947B <= 4044B),
+				// followed by middle entry kM (~3237B un-externalized) whose insertion
+				// forces a 3-entry split where both [kA,kM] and [kM,kZ] exceed 4096B
+				// unless MaxInlineVal externalizes vA and vM.
+				kA := append([]byte{'a'}, bytes.Repeat([]byte{'x'}, inlineT-10)...)
+				vA := bytes.Repeat([]byte{'A'}, 1100)
+				kZ := append([]byte{'z'}, bytes.Repeat([]byte{'x'}, 400)...)
+				vZ := bytes.Repeat([]byte{'Z'}, 450)
+				kM := append([]byte{'m'}, bytes.Repeat([]byte{'x'}, inlineT-10)...)
+				vM := bytes.Repeat([]byte{'M'}, 1250)
+
+				// 2. Overflow-key arm on a fresh tree: [kO1, kZ2] fit on one leaf
+				// (~4005B <= 4044B) when un-externalized, and middle overflow key kO2
+				// (~2300B un-externalized) forces an impossible 3-entry split unless
+				// MaxInlineVal externalizes >16B values on overflow keys.
+				mp2 := newMemPager()
+				tr2 := NewWriter(cfg, lc.leaf, lc.branch, 0, mp2, nil)
+				kO1 := append([]byte{'B'}, bytes.Repeat([]byte{'K'}, inlineT+400)...)
+				vO1 := bytes.Repeat([]byte{'V'}, 200)
+				kZ2 := append([]byte{'Z'}, bytes.Repeat([]byte{'q'}, 900)...)
+				vZ2 := bytes.Repeat([]byte{'Q'}, 880)
+				kO2 := append([]byte{'N'}, bytes.Repeat([]byte{'K'}, inlineT+400)...)
+				vO2 := bytes.Repeat([]byte{'W'}, 300)
+
+				for i, kv := range [][2][]byte{{kA, vA}, {kZ, vZ}, {kM, vM}} {
+					if err := tr.Put(kv[0], kv[1]); err != nil {
+						t.Fatalf("inline-key arm Put %d: %v", i, err)
+					}
+				}
+				for i, kv := range [][2][]byte{{kA, vA}, {kZ, vZ}, {kM, vM}} {
+					got, ok, err := tr.Get(kv[0])
+					if err != nil || !ok || !bytes.Equal(got, kv[1]) {
+						t.Fatalf("inline-key arm Get %d: ok=%v err=%v", i, ok, err)
+					}
+				}
+
+				for i, kv := range [][2][]byte{{kO1, vO1}, {kZ2, vZ2}, {kO2, vO2}} {
+					if err := tr2.Put(kv[0], kv[1]); err != nil {
+						t.Fatalf("overflow-key arm Put %d: %v", i, err)
+					}
+				}
+				for i, kv := range [][2][]byte{{kO1, vO1}, {kZ2, vZ2}, {kO2, vO2}} {
+					got, ok, err := tr2.Get(kv[0])
+					if err != nil || !ok || !bytes.Equal(got, kv[1]) {
+						t.Fatalf("overflow-key arm Get %d: ok=%v err=%v", i, ok, err)
+					}
+				}
+
+				// 3. 3-way leaf split arm: 46 inline entries sharing a (inlineT - 16)-byte
+				// prefix with 0-byte values form one dense delta-compressed leaf group
+				// (~3000B); inserting a 0-value overflow key into the middle promotes the
+				// following delta entry to a full restart (~3000 + 2020 + 3000 > 2*4076),
+				// requiring the 3-way split fallback across both root-leaf and multi-level
+				// suffix-bounded trees.
+				for _, sfxW := range []int{0, 8} {
+					scfg := cfg
+					scfg.SuffixWidth = sfxW
+					mp3 := newMemPager()
+					tr3 := NewWriter(scfg, lc.leaf, lc.branch, 0, mp3, nil)
+					t3 := tr3.inlineT
+					makeKey := func(head byte, body []byte, ver uint64) []byte {
+						k := make([]byte, 0, 1+len(body)+sfxW)
+						k = append(k, head)
+						k = append(k, body...)
+						if sfxW == 8 {
+							var sb [8]byte
+							binary.BigEndian.PutUint64(sb[:], ver)
+							k = append(k, sb[:]...)
+						}
+						return k
+					}
+					// Seed two ~1400-byte separators before 'P' so the parent branch sits at
+					// ~2830 B: then seps[0] (~1980 B) overflows and splits the parent branch
+					// (d1 == true) while rid (carrying version 50000) is not yet attached, and
+					// seps[1] (~1980 B) splices in place into B_right (~2000 B + 1980 B <= 4076 B,
+					// d2 == false), pinning descendParentOf and WidenSuffixBoundsPair along p2!
+					for b := 0; b < 2; b++ {
+						pref := append([]byte{byte('B' + b*2)}, bytes.Repeat([]byte{'p'}, 1399)...)
+						tail := bytes.Repeat([]byte{'x'}, t3-1415)
+						for j := 0; j < 5; j++ {
+							kj := makeKey(pref[0], append(append([]byte(nil), pref[1:]...), append([]byte{byte('1' + j)}, tail...)...), uint64(10+b*10+j))
+							if err := tr3.Put(kj, bytes.Repeat([]byte{'v'}, 20)); err != nil {
+								t.Fatalf("sfx=%d seed B %d/%d: %v", sfxW, b, j, err)
+							}
+						}
+					}
+					shared := bytes.Repeat([]byte{'s'}, t3-18)
+					var cluster [][]byte
+					for i := 0; i < 46; i++ {
+						tag := []byte{byte('a' + i/26), byte('a' + i%26)}
+						ver := uint64(1000 + i)
+						if i == 45 {
+							ver = 50000
+						}
+						ki := makeKey('P', append(append([]byte(nil), shared...), tag...), ver)
+						cluster = append(cluster, ki)
+						if err := tr3.Put(ki, nil); err != nil {
+							t.Fatalf("sfx=%d cluster Put %d: %v", sfxW, i, err)
+						}
+					}
+					// Insert singleton 0-value overflow key right in the middle of the shared-prefix cluster!
+					midTag := append(append([]byte(nil), shared...), 'a', 'w')
+					midBody := append(midTag, bytes.Repeat([]byte{'O'}, 64)...)
+					ovfMid := makeKey('P', midBody, 9999)
+					if err := tr3.Put(ovfMid, nil); err != nil {
+						t.Fatalf("sfx=%d interior overflow-key 3-way split failed: %v", sfxW, err)
+					}
+					if _, ok, err := tr3.Get(ovfMid); err != nil || !ok {
+						t.Fatalf("sfx=%d Get(ovfMid) ok=%v err=%v", sfxW, ok, err)
+					}
+					for i, ki := range cluster {
+						if _, ok, err := tr3.Get(ki); err != nil || !ok {
+							t.Fatalf("sfx=%d Get(cluster[%d]) ok=%v err=%v", sfxW, i, ok, err)
+						}
+					}
+					if sfxW == 8 {
+						// Verify SuffixBounds reaches both the middle leaf (9999) and right leaf (50000)!
+						for _, targetVer := range []uint64{9999, 50000} {
+							var bnd [8]byte
+							binary.BigEndian.PutUint64(bnd[:], targetVer)
+							cur := tr3.Cursor()
+							cur.SetSuffixBounds(bnd[:], bnd[:])
+							if !cur.First() || cur.Err() != nil {
+								t.Fatalf("SetSuffixBounds(%d) missed split leaf entry (err=%v)", targetVer, cur.Err())
+							}
+						}
+					}
+				}
+
+				// 4. retireExtent overflow-length refusal (^uint64(0) must park ErrCorrupt + ErrStructure).
+				tr2.retireExtent(node.ExtentRef{Page: 2, Len: ^uint64(0)})
+				if rerr := tr2.checkTC(); !errors.Is(rerr, ErrCorrupt) || !errors.Is(rerr, node.ErrStructure) {
+					t.Fatalf("retireExtent(^uint64(0)) = %v, want ErrCorrupt+ErrStructure", rerr)
+				}
+			})
+		}
+	}
+}
+
+// TestSplitLeafResidentOverflowPrefixDoesNotPoisonAppendCache pins that an
+// incoming inline key of exact length inlineT inserted immediately before an
+// existing overflow key sharing that inlineT-byte prefix neither falsely sets
+// appendedLast (which would poison wcValid/wcLastKey and misroute subsequent
+// writes into the right sibling) nor matches the wrong entry on a 3-way split.
+func TestSplitLeafResidentOverflowPrefixDoesNotPoisonAppendCache(t *testing.T) {
+	for _, enc := range []bool{false, true} {
+		for _, lc := range allTreeLayouts() {
+			t.Run(fmt.Sprintf("enc=%v/%s", enc, lc.name), func(t *testing.T) {
+				cfg := node.Config{
+					PageSize:    4096,
+					GroupTarget: 16,
+					Checksums:   !enc,
+					Encrypted:   enc,
+					BufferFence: true,
+					SpillDepth:  1,
+				}
+				mp := newMemPager()
+				tr := NewWriter(cfg, lc.leaf, lc.branch, 0, mp, nil)
+				inlineT := tr.inlineT
+
+				// Grow a 2-leaf tree whose rightmost leaf holds [kLeft (~1850 B), kOvf (~2020 B)].
+				for i := 0; i < 4; i++ {
+					kSeed := append([]byte{'A', byte('0' + i)}, bytes.Repeat([]byte{'a'}, inlineT-20)...)
+					if err := tr.Put(kSeed, []byte("seed")); err != nil {
+						t.Fatal(err)
+					}
+				}
+				kLeft := append([]byte{'M'}, bytes.Repeat([]byte{'m'}, inlineT-150)...)
+				kInline := bytes.Repeat([]byte{'P'}, inlineT)
+				kMid := append(bytes.Clone(kInline), 'a')
+				kOvf := append(bytes.Clone(kInline), []byte("tail-overflow")...)
+
+				if err := tr.Put(kLeft, []byte("left")); err != nil {
+					t.Fatal(err)
+				}
+				if err := tr.Put(kOvf, []byte("v1")); err != nil {
+					t.Fatal(err)
+				}
+				// Insert kInline (len == inlineT, KeyExt == nil): sorts at index 1 before kOvf
+				// and splits the rightmost leaf!
+				if err := tr.Put(kInline, []byte("v2")); err != nil {
+					t.Fatalf("Put(kInline): %v", err)
+				}
+				// kMid = "P"*inlineT + "a" satisfies kInline < kMid < sep ("P"*inlineT + "t"):
+				// must land in the left leaf and remain reachable via Get, never misrouted into rid!
+				if err := tr.Put(kMid, []byte("must-not-be-lost")); err != nil {
+					t.Fatalf("Put(kMid): %v", err)
+				}
+				if err := tr.Put(kOvf, []byte("v3-updated")); err != nil {
+					t.Fatalf("Put(kOvf update): %v", err)
+				}
+
+				for _, want := range [][2][]byte{
+					{kLeft, []byte("left")},
+					{kInline, []byte("v2")},
+					{kMid, []byte("must-not-be-lost")},
+					{kOvf, []byte("v3-updated")},
+				} {
+					got, ok, err := tr.Get(want[0])
+					if err != nil || !ok || !bytes.Equal(got, want[1]) {
+						t.Fatalf("Get(%q... len=%d) = (%q, %v, %v), want %q", want[0][:1], len(want[0]), got, ok, err, want[1])
+					}
+				}
+				cur := tr.Cursor()
+				var prev []byte
+				count := 0
+				for ok := cur.First(); ok; ok = cur.Next() {
+					k := bytes.Clone(cur.Key())
+					if prev != nil && bytes.Compare(prev, k) >= 0 {
+						t.Fatalf("cursor order/duplicate violation at entry %d", count)
+					}
+					prev = k
+					count++
+				}
+				if cur.Err() != nil || count != 8 {
+					t.Fatalf("cursor count=%d err=%v, want 8", count, cur.Err())
+				}
+			})
+		}
+	}
+}
+
+// TestMultiUnitNonUniformGroupsSplitAndRangeDelete pins splitLeaf (insertIdx == 0,
+// insertIdx == n-1, and 0 < insertIdx < n-1) and rangeDeleteLeaf on an 8 KiB
+// leaf holding > 255 entries across non-uniform groups (64 + 36 short "a" keys
+// followed by 186 ~3960-byte "p" keys) that overflows at every uniform
+// GroupTarget cadence in [1, 255].
+func TestMultiUnitNonUniformGroupsSplitAndRangeDelete(t *testing.T) {
+	for _, enc := range []bool{false, true} {
+		for _, lc := range allTreeLayouts() {
+			t.Run(fmt.Sprintf("enc=%v/%s", enc, lc.name), func(t *testing.T) {
+				buildDenseNonUniform := func() (*Tree, [][]byte) {
+					cfg := node.Config{
+						PageSize:    8192,
+						GroupTarget: 64,
+						Checksums:   !enc,
+						Encrypted:   enc,
+						BufferFence: true,
+						SpillDepth:  1,
+					}
+					mp := newMemPager()
+					tr := NewWriter(cfg, lc.leaf, lc.branch, 0, mp, nil)
+					inlineT := tr.inlineT
+
+					var allKeys [][]byte
+					for i := 0; i < 100; i++ {
+						ka := []byte(fmt.Sprintf("a%03d", i))
+						allKeys = append(allKeys, ka)
+						if err := tr.Put(ka, nil); err != nil {
+							t.Fatal(err)
+						}
+					}
+					// Force re-grouping of "a" into [64, 36] via temporary singleton overflow key,
+					// seed 1-byte "p" into Group 2, then delete the temporary overflow key.
+					sepKey := append([]byte{'m'}, bytes.Repeat([]byte{'x'}, inlineT+32)...)
+					if err := tr.Put(sepKey, nil); err != nil {
+						t.Fatal(err)
+					}
+					p0 := []byte{'p'}
+					allKeys = append(allKeys, p0)
+					if err := tr.Put(p0, nil); err != nil {
+						t.Fatal(err)
+					}
+					if _, err := tr.Delete(sepKey); err != nil {
+						t.Fatal(err)
+					}
+					// Splice 185 ~3960-byte inline "p..." keys in-place into Group 2 (total 286 entries).
+					pPref := bytes.Repeat([]byte{'p'}, inlineT-80)
+					for i := 0; i < 185; i++ {
+						kp := append(bytes.Clone(pPref), byte('a'+i/26), byte('a'+i%26))
+						allKeys = append(allKeys, kp)
+						if err := tr.Put(kp, nil); err != nil {
+							t.Fatalf("seed p %d: %v", i, err)
+						}
+					}
+					return tr, allKeys
+				}
+
+				// 1. Left-edge split (insertIdx == 0).
+				{
+					tr, keys := buildDenseNonUniform()
+					kFirst := append([]byte{'0'}, bytes.Repeat([]byte{'z'}, tr.inlineT+40)...)
+					if err := tr.Put(kFirst, []byte("first")); err != nil {
+						t.Fatalf("left-edge Put failed: %v", err)
+					}
+					if got, ok, err := tr.Get(kFirst); err != nil || !ok || string(got) != "first" {
+						t.Fatalf("left-edge Get(kFirst) = (%q, %v, %v)", got, ok, err)
+					}
+					for _, k := range keys {
+						if _, ok, err := tr.Get(k); err != nil || !ok {
+							t.Fatalf("left-edge missing key len=%d err=%v", len(k), err)
+						}
+					}
+				}
+
+				// 2. Right-edge split (insertIdx == n-1).
+				{
+					tr, keys := buildDenseNonUniform()
+					kLast := bytes.Repeat([]byte{'z'}, tr.inlineT+40)
+					if err := tr.Put(kLast, []byte("last")); err != nil {
+						t.Fatalf("right-edge Put failed: %v", err)
+					}
+					if got, ok, err := tr.Get(kLast); err != nil || !ok || string(got) != "last" {
+						t.Fatalf("right-edge Get(kLast) = (%q, %v, %v)", got, ok, err)
+					}
+					for _, k := range keys {
+						if _, ok, err := tr.Get(k); err != nil || !ok {
+							t.Fatalf("right-edge missing key len=%d err=%v", len(k), err)
+						}
+					}
+				}
+
+				// 3. Interior split across Group 2 past index 255 (0 < insertIdx < n-1).
+				{
+					tr, keys := buildDenseNonUniform()
+					kMid := append(bytes.Repeat([]byte{'p'}, tr.inlineT-80), 'g', 'm')
+					kMid = append(kMid, bytes.Repeat([]byte{'O'}, 100)...)
+					if err := tr.Put(kMid, []byte("mid")); err != nil {
+						t.Fatalf("interior Put failed: %v", err)
+					}
+					if got, ok, err := tr.Get(kMid); err != nil || !ok || string(got) != "mid" {
+						t.Fatalf("interior Get(kMid) = (%q, %v, %v)", got, ok, err)
+					}
+					for _, k := range keys {
+						if _, ok, err := tr.Get(k); err != nil || !ok {
+							t.Fatalf("interior missing key len=%d err=%v", len(k), err)
+						}
+					}
+				}
+
+				// 4. DeleteRange removing 1 entry from Group 0 (285 survivors still > 255!).
+				{
+					tr, keys := buildDenseNonUniform()
+					if err := tr.DeleteRange([]byte("a000"), []byte("a001")); err != nil {
+						t.Fatalf("DeleteRange failed: %v", err)
+					}
+					if _, ok, err := tr.Get([]byte("a000")); err != nil || ok {
+						t.Fatalf("DeleteRange left a000 ok=%v err=%v", ok, err)
+					}
+					for _, k := range keys[1:] {
+						if _, ok, err := tr.Get(k); err != nil || !ok {
+							t.Fatalf("DeleteRange lost survivor len=%d err=%v", len(k), err)
+						}
+					}
+				}
+			})
+		}
+	}
 }

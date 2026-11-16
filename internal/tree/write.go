@@ -34,30 +34,27 @@ func (t *Tree) writableNode(id node.UnitID) (nid node.UnitID, buf []byte, isLeaf
 		isLeaf, err = t.nodeKind(id, b)
 		return id, b, isLeaf, err
 	}
-	// Typed before the copy, so a foreign page is refused without an
-	// allocation; the source is read raw — the judge over the copy is
-	// its verification, one hash on a cold frame.
-	src, err := t.rawFrame(id, t.runUnits)
-	if err != nil {
-		return 0, nil, false, err
-	}
-	if _, err := t.nodeKind(id, src); err != nil {
-		return 0, nil, false, err
+	// On unencrypted stores, type raw before copying so a foreign page is
+	// refused without an allocation and a cold frame is hashed once (by
+	// Shadow). On encrypted stores, ciphertext cannot be typed before
+	// decryption; Shadow decrypts and authenticates once before allocating
+	// unit IDs, and nodeKind checks the decrypted copy below.
+	if !t.cfg.Encrypted {
+		src, err := t.rawFrame(id, t.runUnits)
+		if err != nil {
+			return 0, nil, false, err
+		}
+		if _, err := t.nodeKind(id, src); err != nil {
+			return 0, nil, false, err
+		}
 	}
 	nid, buf, err = t.w.Shadow(id, t.runUnits)
 	if err != nil {
 		return 0, nil, false, corruptRead(err)
 	}
-	// The copy is the batch's own from here: judged once — its digest,
-	// caches notwithstanding, so a frame rotted after its verification
-	// names no page this batch would shadow, retire or relocate —
-	// typed again on its own bytes (the mapping's can change under the
-	// copy), and validated once, so every index a writer derives from
-	// it is sound (the readers over the mapping bound each read
-	// instead).
-	if err := t.r.Judge(id, buf); err != nil {
-		return 0, nil, false, corruptRead(err)
-	}
+	// Shadow has already re-verified (or directly decrypted and
+	// authenticated) the private copy bypassing caches; type and validate
+	// the copy once before any writer derives offsets from it.
 	if isLeaf, err = t.nodeKind(id, buf); err != nil {
 		return 0, nil, false, err
 	}
@@ -169,32 +166,32 @@ func (t *Tree) appendFast(key, val []byte) (bool, error) {
 	if err := t.checkTC(); err != nil {
 		return true, err
 	}
-	up, _, err := t.splitLeaf(t.wcLeafID, leafBuf, e, true)
+	seps, nSeps, rbuf, _, err := t.splitLeaf(t.wcLeafID, leafBuf, e, true)
 	if err != nil {
 		return true, err
 	}
-	if up != nil {
-		// The new right sibling is the rightmost leaf now (the appended
-		// key is by construction the merged set's last entry here).
-		t.wcLeafID = up.Ptr
-		deep, err := t.pushSep(t.wcPath, len(t.wcPath)-1, *up)
-		if err != nil {
-			return true, err
-		}
-		if deep {
-			// A branch split or root growth moved the leaf's ancestry
-			// off the cached path.
-			t.wcValid = false
-		}
+	if nSeps > 0 {
+		// The new rightmost sibling holds the appended key (by construction
+		// the merged set's last entry here).
+		t.wcLeafID = seps[nSeps-1].Ptr
+	}
+	deep, err := t.pushLeafSplit(t.wcPath, seps, nSeps, rbuf, key)
+	if err != nil {
+		return true, err
+	}
+	if deep {
+		// A branch split or root growth moved the leaf's ancestry
+		// off the cached path.
+		t.wcValid = false
 	}
 	t.wcLastKey = append(t.wcLastKey[:0], key...)
-	t.widenPathBounds(t.wcPath, key)
 	t.dirty = true
 	return true, nil
 }
 
 // buildEntry cuts key and value into their stored forms, writing
-// overflow extents as needed.
+// overflow extents as needed so the entry's combined inline leaf payload
+// never exceeds DeriveInlineT's half-page budget (REQ-core-write-completeness).
 func (t *Tree) buildEntry(key, val []byte) (node.Entry, error) {
 	if len(key) > math.MaxUint32 {
 		return node.Entry{}, fmt.Errorf("tree: key length %d exceeds the 4 GiB key bound", len(key))
@@ -204,7 +201,7 @@ func (t *Tree) buildEntry(key, val []byte) (node.Entry, error) {
 		head := t.writeExtent(key[t.inlineT:])
 		e.KeyExt = &node.KeyExtentRef{Page: head, Len: uint32(len(key))}
 	}
-	if len(val) > t.inlineT {
+	if len(val) > node.MaxInlineVal(t.inlineT, len(key)) {
 		head := t.writeExtent(val)
 		e.ValExt = &node.ExtentRef{Page: head, Len: uint64(len(val))}
 		e.Val = nil
@@ -310,54 +307,127 @@ func (t *Tree) upsertLeaf(path []level, leafBuf []byte, leafID node.UnitID, righ
 	if err := t.checkTC(); err != nil {
 		return leafID, false, false, err
 	}
-	up, appendedLast, err := t.splitLeaf(leafID, leafBuf, e, rightEdge)
+	seps, nSeps, rbuf, appendedLast, err := t.splitLeaf(leafID, leafBuf, e, rightEdge)
 	if err != nil {
 		return leafID, false, false, err
 	}
-	deep := false
-	if up != nil {
-		if appendedLast {
-			leafID = up.Ptr // the appended entry sits in the new sibling
-		}
-		if deep, err = t.pushSep(path, len(path)-1, *up); err != nil {
-			return leafID, appendedLast, deep, err
-		}
+	if nSeps > 0 && appendedLast {
+		leafID = seps[nSeps-1].Ptr // the appended entry sits in the rightmost new sibling
 	}
-	t.widenPathBounds(path, key)
+	deep, err := t.pushLeafSplit(path, seps, nSeps, rbuf, key)
+	if err != nil {
+		return leafID, appendedLast, deep, err
+	}
 	return leafID, appendedLast, deep, nil
 }
 
-// splitLeaf distributes the leaf's entries plus e across the page and a
-// fresh right sibling and returns the pushed-up separator (nil when a
-// fresh re-encode absorbed everything into the one page). rightEdge
-// biases the pivot at the tree's right edge: the page stays full and
-// the new sibling opens nearly empty, so ascending inserts do not
-// strand half-full pages.
-func (t *Tree) splitLeaf(leafID node.UnitID, page []byte, e node.Entry, rightEdge bool) (up *node.Sep, appendedLast bool, err error) {
+func (t *Tree) pushLeafSplit(path []level, seps [2]node.Sep, nSeps int, rbuf, key []byte) (bool, error) {
+	switch nSeps {
+	case 0:
+		t.widenPathBounds(path, key)
+		return false, nil
+	case 1:
+		deep, err := t.pushSep(path, len(path)-1, seps[0])
+		if err != nil {
+			return deep, err
+		}
+		t.widenPathBounds(path, key)
+		return deep, nil
+	default:
+		d1, err := t.pushSep(path, len(path)-1, seps[0])
+		if err != nil {
+			return d1, err
+		}
+		p2 := path
+		if d1 {
+			pb := t.pushEnqueuePath()
+			defer t.popEnqueuePath(pb)
+			p2, err = t.descendParentOf(pb[:0], seps[0].Ptr, key)
+			if err != nil {
+				return true, err
+			}
+		}
+		if t.cfg.SuffixWidth > 0 {
+			rmn, rmx := node.SuffixBounds(&t.cfg, rbuf)
+			for i := range p2 {
+				node.WidenSuffixBoundsKey(&t.cfg, p2[i].buf, key)
+				node.WidenSuffixBoundsPair(&t.cfg, p2[i].buf, rmn, rmx)
+			}
+		}
+		d2, err := t.pushSep(p2, len(p2)-1, seps[1])
+		return d1 || d2, err
+	}
+}
+
+func (t *Tree) descendParentOf(dst []level, leafTarget node.UnitID, key []byte) ([]level, error) {
+	id := t.root
+	for depth := 0; ; depth++ {
+		if depth > maxDepth {
+			return nil, fmt.Errorf("%w: descent exceeded depth %d", ErrCorrupt, maxDepth)
+		}
+		cid, buf, isLeaf, err := t.writableNode(id)
+		if err != nil {
+			return nil, err
+		}
+		if cid != id {
+			if len(dst) == 0 {
+				t.root = cid
+			} else {
+				prev := &dst[len(dst)-1]
+				t.branch.SetChild(&t.cfg, prev.buf, prev.idx, cid)
+			}
+			id = cid
+		}
+		if isLeaf {
+			return nil, fmt.Errorf("%w: expected branch parent above split leaf %d", ErrCorrupt, leafTarget)
+		}
+		idx, child, err := t.branch.DescendIdx(&t.cfg, buf, key, t.tcFn)
+		if err != nil {
+			return nil, t.verdict(id, err)
+		}
+		if err := t.checkTC(); err != nil {
+			return nil, err
+		}
+		dst = append(dst, level{id: id, idx: idx, buf: buf})
+		if child == leafTarget {
+			return dst, nil
+		}
+		id = child
+	}
+}
+
+// splitLeaf distributes the leaf's entries plus e across the page and one
+// (or, when an interior singleton entry splits a dense shared-prefix group
+// so no 2-way pivot fits, two) fresh right siblings and returns up to two
+// pushed-up separators (nSeps == 0 when a fresh re-encode absorbed
+// everything into the one page). rightEdge biases the pivot at the tree's
+// right edge: the page stays full and the new sibling opens nearly empty,
+// so ascending inserts do not strand half-full pages.
+func (t *Tree) splitLeaf(leafID node.UnitID, page []byte, e node.Entry, rightEdge bool) (seps [2]node.Sep, nSeps int, rbuf []byte, appendedLast bool, err error) {
 	cfg := &t.cfg
-	ents, err := node.MergedEntries(cfg, t.leaf, page, &t.sc, &e, t.tcFn)
+	ents, insertIdx, err := node.MergedEntriesPos(cfg, t.leaf, page, &t.sc, &e, t.tcFn)
 	if err != nil {
-		return nil, false, t.verdict(leafID, err)
+		return seps, 0, nil, false, t.verdict(leafID, err)
 	}
 	if err := t.checkTC(); err != nil {
-		return nil, false, err
+		return seps, 0, nil, false, err
 	}
 	n := len(ents)
-	appendedLast = bytes.Equal(ents[n-1].Key, e.Key)
+	appendedLast = insertIdx == n-1
 	rightEdge = rightEdge && appendedLast
 	stage := node.StagingPage(cfg, &t.sc)
 	kmax := t.leaf.Build(cfg, stage, ents)
 	if kmax == n {
 		copy(page[:cfg.PageSize], stage)
-		return nil, appendedLast, nil
+		return seps, 0, nil, appendedLast, nil
 	}
 	// The pivot search runs under the configured group target and, if
 	// that finds no feasible pivot, under geometrically larger targets
-	// up to the in-place growth cap. In-place inserts grow a group past
-	// the target (up to the cap) without adding a restart, so a page's
-	// entry set can be denser than a target-cadence rebuild reproduces
-	// — restarts carry full keys, and with long shared-prefix keys the
-	// gap is large enough that neither half of any split fits under the
+	// up to GroupCap and finally MaxGroupEntries (255). In-place inserts
+	// grow a group past the target without adding a restart, so a page's
+	// entry set can be denser than a target-cadence rebuild reproduces —
+	// restarts carry full keys, and with long shared-prefix keys the gap
+	// is large enough that neither half of any split fits under the
 	// target while the whole set fit in place. On-disk group counts are
 	// explicit, so pages built with larger groups are ordinary pages.
 	var k int
@@ -365,6 +435,7 @@ func (t *Tree) splitLeaf(leafID node.UnitID, page []byte, e node.Entry, rightEdg
 	t.lcps = node.AdjacentLCPs(t.lcps, ents) // every candidate's deltas are these pairs; pay them once
 	lcps := t.lcps
 	kmaxInit := kmax
+	capTarget := node.GroupCap(cfg)
 	searchEscalating := func(distinctLogical bool) (int, node.Config, bool, error) {
 		bc := *cfg
 		km := kmaxInit
@@ -377,10 +448,13 @@ func (t *Tree) splitLeaf(leafID node.UnitID, page []byte, e node.Entry, rightEdg
 			if ok {
 				return kk, bc, true, nil
 			}
-			if bc.GroupTarget >= node.GroupCap(cfg) {
+			if bc.GroupTarget < capTarget {
+				bc.GroupTarget = min(bc.GroupTarget*2, capTarget)
+			} else if bc.GroupTarget < node.MaxGroupEntries {
+				bc.GroupTarget = min(bc.GroupTarget*2, node.MaxGroupEntries)
+			} else {
 				return 0, bc, false, nil
 			}
-			bc.GroupTarget = min(bc.GroupTarget*2, node.GroupCap(cfg))
 			t.splitEscalations++
 			// A set that would fit ONE page at the escalated cadence still
 			// splits: absorbing it here would be an untested silent rewrite
@@ -394,7 +468,7 @@ func (t *Tree) splitLeaf(leafID node.UnitID, page []byte, e node.Entry, rightEdg
 		escBefore := t.splitEscalations
 		k, bcfg, ok, err = searchEscalating(true)
 		if err != nil {
-			return nil, false, err
+			return seps, 0, nil, false, err
 		}
 		if !ok {
 			t.splitEscalations = escBefore
@@ -403,48 +477,128 @@ func (t *Tree) splitLeaf(leafID node.UnitID, page []byte, e node.Entry, rightEdg
 	if !ok {
 		k, bcfg, ok, err = searchEscalating(false)
 		if err != nil {
-			return nil, false, err
-		}
-		if !ok {
-			// Beyond the cap the in-place path could not have produced
-			// the set either: loud, not silent, if analysis is wrong.
-			return nil, false, fmt.Errorf("%w: leaf split found no feasible pivot (%d entries, kmax %d)",
-				ErrCorrupt, n, min(t.leaf.Fit(&bcfg, ents, lcps), n-1))
+			return seps, 0, nil, false, err
 		}
 	}
-	rid, rbuf := t.allocNode(kindLeaf)
+	if !ok {
+		// Either an interior entry broke a dense shared-prefix group
+		// (promoting the following delta entry to a full restart so total
+		// encoded weight exceeds 2 * leafUsable) or a multi-unit leaf holds
+		// > 255 entries across non-uniform groups that no single uniform
+		// cadence reproduces. Using the pre-insert page's own clipped group
+		// counts, every subsequence of the pre-insert page is guaranteed to
+		// fit within one leaf by prefix-delta telescoping, so:
+		//   - insertIdx == 0   splits 2-way into ([e], orig)
+		//   - insertIdx == n-1 splits 2-way into (orig, [e])
+		//   - 0 < insertIdx < n-1 splits 3-way into (orig[:idx], [e], orig[idx:])
+		origGroups, gok := node.LeafGroupCounts(cfg, page, t.groupScratch[:0])
+		if !gok {
+			return seps, 0, nil, false, fmt.Errorf("%w: page %d: %w", ErrCorrupt, leafID, node.ErrStructure)
+		}
+		t.groupScratch = origGroups
+		if insertIdx <= 0 {
+			var rid node.UnitID
+			rid, rbuf = t.allocNode(kindLeaf)
+			if err := t.buildLeafDense(rbuf, ents[1:], origGroups); err != nil {
+				return seps, 0, nil, false, err
+			}
+			if t.leaf.Build(cfg, page, ents[:1]) != 1 {
+				return seps, 0, nil, false, fmt.Errorf("%w: leaf split: singleton left entry failed to build", ErrCorrupt)
+			}
+			sep, err := t.separator(ents[0], ents[1])
+			if err != nil {
+				return seps, 0, nil, false, err
+			}
+			sep.Ptr = rid
+			seps[0] = sep
+			return seps, 1, rbuf, false, nil
+		}
+		if insertIdx >= n-1 {
+			if err := t.buildLeafDense(page, ents[:n-1], origGroups); err != nil {
+				return seps, 0, nil, false, err
+			}
+			var rid node.UnitID
+			rid, rbuf = t.allocNode(kindLeaf)
+			if t.leaf.Build(cfg, rbuf, ents[n-1:]) != 1 {
+				return seps, 0, nil, false, fmt.Errorf("%w: leaf split: singleton right entry failed to build", ErrCorrupt)
+			}
+			sep, err := t.separator(ents[n-2], ents[n-1])
+			if err != nil {
+				return seps, 0, nil, false, err
+			}
+			sep.Ptr = rid
+			seps[0] = sep
+			return seps, 1, rbuf, true, nil
+		}
+		t.clipScratch = node.ClipGroupCounts(t.clipScratch[:0], origGroups, 0, insertIdx)
+		if err := t.buildLeafDense(page, ents[:insertIdx], t.clipScratch); err != nil {
+			return seps, 0, nil, false, err
+		}
+		midID, midBuf := t.allocNode(kindLeaf)
+		if t.leaf.Build(cfg, midBuf, ents[insertIdx:insertIdx+1]) != 1 {
+			return seps, 0, nil, false, fmt.Errorf("%w: 3-way leaf split: singleton middle entry failed to build", ErrCorrupt)
+		}
+		var rid node.UnitID
+		rid, rbuf = t.allocNode(kindLeaf)
+		t.clipScratch = node.ClipGroupCounts(t.clipScratch[:0], origGroups, insertIdx, n-1)
+		if err := t.buildLeafDense(rbuf, ents[insertIdx+1:], t.clipScratch); err != nil {
+			return seps, 0, nil, false, err
+		}
+		sep0, err := t.separator(ents[insertIdx-1], ents[insertIdx])
+		if err != nil {
+			return seps, 0, nil, false, err
+		}
+		sep1, err := t.separator(ents[insertIdx], ents[insertIdx+1])
+		if err != nil {
+			return seps, 0, nil, false, err
+		}
+		sep0.Ptr = midID
+		sep1.Ptr = rid
+		seps[0], seps[1] = sep0, sep1
+		return seps, 2, rbuf, false, nil
+	}
+	var rid node.UnitID
+	rid, rbuf = t.allocNode(kindLeaf)
 	if t.leaf.Build(&bcfg, page, ents[:k]) != k {
-		return nil, false, fmt.Errorf("%w: leaf split: feasible left pivot failed to build", ErrCorrupt)
+		return seps, 0, nil, false, fmt.Errorf("%w: leaf split: feasible left pivot failed to build", ErrCorrupt)
 	}
 	if t.leaf.Build(&bcfg, rbuf, ents[k:]) != n-k {
-		return nil, false, fmt.Errorf("%w: leaf split: feasible right pivot failed to build", ErrCorrupt)
+		return seps, 0, nil, false, fmt.Errorf("%w: leaf split: feasible right pivot failed to build", ErrCorrupt)
 	}
 	sep, err := t.separator(ents[k-1], ents[k])
 	if err != nil {
-		return nil, false, err
+		return seps, 0, nil, false, err
 	}
 	sep.Ptr = rid
-	return &sep, appendedLast, nil
+	seps[0] = sep
+	return seps, 1, rbuf, appendedLast, nil
 }
 
 // buildLeafDense encodes ents into page, escalating the rebuild group
-// cadence geometrically to the cap when the configured target cannot
-// reproduce a density in-place growth reached (the same gap the split
-// pivot search escalates over: restarts repeat shared prefixes). Loud
-// beyond the cap — the in-place path could not have produced the set
-// either.
-func (t *Tree) buildLeafDense(page []byte, ents []node.Entry) error {
+// cadence geometrically to GroupCap and MaxGroupEntries and falling back to
+// the pre-existing page's surviving per-group counts when a multi-unit leaf
+// holds > 255 entries across non-uniform groups.
+func (t *Tree) buildLeafDense(page []byte, ents []node.Entry, fallbackGroups []uint8) error {
 	bcfg := t.cfg
+	capTarget := node.GroupCap(&t.cfg)
 	stage := node.StagingPage(&t.cfg, &t.sc)
 	for {
 		if t.leaf.Build(&bcfg, stage, ents) == len(ents) {
 			copy(page[:t.cfg.PageSize], stage)
 			return nil
 		}
-		if bcfg.GroupTarget >= node.GroupCap(&t.cfg) {
+		if bcfg.GroupTarget < capTarget {
+			bcfg.GroupTarget = min(bcfg.GroupTarget*2, capTarget)
+		} else if bcfg.GroupTarget < node.MaxGroupEntries {
+			bcfg.GroupTarget = min(bcfg.GroupTarget*2, node.MaxGroupEntries)
+		} else {
+			if len(fallbackGroups) > 0 && node.BuildLeafGroups(&t.cfg, t.leaf.Type(), stage, ents, fallbackGroups) == len(ents) {
+				copy(page[:t.cfg.PageSize], stage)
+				t.splitEscalations++
+				return nil
+			}
 			return fmt.Errorf("%w: %d-entry leaf subset failed to rebuild at any cadence", ErrCorrupt, len(ents))
 		}
-		bcfg.GroupTarget = min(bcfg.GroupTarget*2, node.GroupCap(&t.cfg))
 		t.splitEscalations++
 	}
 }

@@ -144,21 +144,24 @@ func segCmpRestart(c *Config, p []byte, off, lo, lim int, key []byte, tc TailCom
 // Fit is Build's dry run: how many of es fit one page, sized by the
 // same greedy pass, no page written. lcps is AdjacentLCPs(es) or nil.
 func (l LeafSegregated) Fit(c *Config, es []Entry, lcps []int) int {
-	count, _, _ := segFit(c, es, lcps)
+	count, _, _ := segFit(c, es, lcps, nil)
 	return count
 }
 
-// segFit is the greedy fit pass behind Build and Fit: key-region bytes
-// + content bytes + table against the page. lcps, when given, supplies
-// lcp(es[i-1].Key, es[i].Key) at i (index 0 unused) so a caller
-// fitting many suffixes of one set pays the prefix comparisons once.
-func segFit(c *Config, es []Entry, lcps []int) (count, nR, valBytes int) {
+// segFit is the greedy fit pass behind Build, Fit, and BuildLeafGroups:
+// key-region bytes + content bytes + table against the page; groups non-nil
+// overrides uniform c.GroupTarget with explicit per-group entry counts.
+// lcps, when given, supplies lcp(es[i-1].Key, es[i].Key) at i (index 0
+// unused) so a caller fitting many suffixes of one set pays the prefix
+// comparisons once.
+func segFit(c *Config, es []Entry, lcps []int, groups []uint8) (count, nR, valBytes int) {
 	ce := c.contentEnd()
 	cs := c.contentStart()
 	keyBytes, groupCnt := 0, 0
+	target := c.GroupTarget
 	var prev []byte
 	for i, e := range es {
-		restart := groupCnt == 0 || groupCnt == c.GroupTarget || e.KeyExt != nil
+		restart := groupCnt == 0 || groupCnt == target || e.KeyExt != nil
 		var ksz int
 		if restart {
 			ksz = 5 + residentLen(c, e)
@@ -177,11 +180,16 @@ func segFit(c *Config, es []Entry, lcps []int) (count, nR, valBytes int) {
 		keyBytes += ksz
 		valBytes += segContentLen(e)
 		if restart {
+			if groups != nil && nR < len(groups) && groups[nR] > 0 {
+				target = int(groups[nR])
+			} else {
+				target = c.GroupTarget
+			}
 			nR++
 			groupCnt = 0
 		}
 		if e.KeyExt != nil {
-			groupCnt = c.GroupTarget
+			groupCnt = target
 		} else {
 			groupCnt++
 		}
@@ -195,6 +203,10 @@ func segFit(c *Config, es []Entry, lcps []int) (count, nR, valBytes int) {
 // consumed. Content ends exactly at the restart-table base. Suffix
 // bounds, when declared, are recomputed exactly.
 func (l LeafSegregated) Build(c *Config, page []byte, es []Entry) int {
+	return l.build(c, page, es, nil)
+}
+
+func (l LeafSegregated) build(c *Config, page []byte, es []Entry, groups []uint8) int {
 	clear(page[:c.PageSize])
 	putPageType(page, l.Type())
 	if c.SuffixWidth > 0 {
@@ -202,16 +214,22 @@ func (l LeafSegregated) Build(c *Config, page []byte, es []Entry) int {
 	}
 	ce := c.contentEnd()
 	cs := c.contentStart()
-	count, nR, valBytes := segFit(c, es, nil)
+	count, nR, valBytes := segFit(c, es, nil, groups)
 	// Pass 2: encode.
 	de := cs
 	voff := ce - restartSize*nR - valBytes
 	vb := voff
 	nR, groupCnt, extCnt := 0, 0, 0
+	target := c.GroupTarget
 	var prev []byte
 	for _, e := range es[:count] {
-		restart := groupCnt == 0 || groupCnt == c.GroupTarget || e.KeyExt != nil
+		restart := groupCnt == 0 || groupCnt == target || e.KeyExt != nil
 		if restart {
+			if groups != nil && nR < len(groups) && groups[nR] > 0 {
+				target = int(groups[nR])
+			} else {
+				target = c.GroupTarget
+			}
 			putRestart(c, page, nR, de, 1)
 			nR++
 			groupCnt = 0
@@ -257,7 +275,7 @@ func (l LeafSegregated) Build(c *Config, page []byte, es []Entry) int {
 		extCnt += b2i(e.KeyExt != nil) + b2i(e.ValExt != nil)
 		widenSuffixBoundsEntry(c, page, e)
 		if e.KeyExt != nil {
-			groupCnt = c.GroupTarget
+			groupCnt = target
 		} else {
 			groupCnt++
 		}

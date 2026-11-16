@@ -7,6 +7,7 @@ import (
 
 	"github.com/zeebo/xxh3"
 
+	"github.com/greatliontech/pando/internal/file"
 	"github.com/greatliontech/pando/internal/node"
 )
 
@@ -122,7 +123,9 @@ type rplSeg struct {
 // rplCap is the entry capacity of one segment page.
 func (p *Pager) rplCap() int {
 	body := UnitSize - rplHeaderSize
-	if p.checksums {
+	if p.cipher != nil {
+		body -= file.AEADOverhead
+	} else if p.checksums {
 		body -= 8
 	}
 	return body / rplEntrySize
@@ -131,9 +134,18 @@ func (p *Pager) rplCap() int {
 // decodeRPLSeg parses a segment page. Malformed pages (wrong type,
 // impossible count, out-of-order or zero-count entries) return an
 // error: the caller quarantines.
-func (p *Pager) decodeRPLSeg(id node.UnitID, b []byte) (rplSeg, error) {
-	if b == nil {
+func (p *Pager) decodeRPLSeg(id node.UnitID, raw []byte) (rplSeg, error) {
+	if raw == nil {
 		return rplSeg{}, fmt.Errorf("pager: rpl segment %d unreadable", id)
+	}
+	b := raw
+	if p.cipher != nil {
+		sb := getScrubBuf()
+		defer putScrubBuf(sb, UnitSize)
+		if err := p.cipher.OpenFrame(sb.b[:UnitSize], raw, uint64(id), 1); err != nil {
+			return rplSeg{}, fmt.Errorf("%w: rpl segment %d", ErrPageDigest, id)
+		}
+		b = sb.b[:UnitSize]
 	}
 	if b[0] != PageRPLSegment {
 		return rplSeg{}, fmt.Errorf("pager: rpl segment %d has foreign type %#x", id, b[0])
@@ -220,7 +232,7 @@ func (p *Pager) loadRPL() {
 			break
 		}
 		seen[id] = true
-		seg, err := p.decodeRPLSeg(id, p.Run(id, 1))
+		seg, err := p.decodeRPLSeg(id, p.rawRun(id, 1))
 		if err != nil {
 			p.quarantined.Add(1)
 			break
@@ -1239,14 +1251,9 @@ func (p *Pager) composeRPL(seq uint64) rplUpdate {
 		} else {
 			id, buf = p.allocFresh(1)
 		}
-		// The segment's digest trails its 4 KiB unit; commit's
-		// per-unit stamping must not re-touch it (exempt), and the bytes
-		// are final here — stamp in place once encoded below.
-		p.exempt[id] = struct{}{}
-		// Segment pages are written like any dirty page but belong to
-		// no tree — the write-attribution surface reports them so the
-		// residual identity closes (they scale with churn, the very
-		// thing per-tree attribution explains).
+		// Segment pages are written and stamped/sealed like any 1-unit
+		// dirty frame at Commit, while write-attribution accounts them
+		// outside any named tree so the residual identity closes.
 		p.rplUnits.Add(1)
 		if off+n == len(entries) && used < len(peeled) {
 			// This segment drains the entries: fold the remaining
@@ -1261,9 +1268,6 @@ func (p *Pager) composeRPL(seq uint64) rplUpdate {
 			}
 		}
 		encodeRPLSeg(buf, prev, entries[off:off+n])
-		if p.checksums {
-			le.PutUint64(buf[UnitSize-8:], xxh3.Hash(buf[:UnitSize-8]))
-		}
 		chain = append(chain, rplSeg{id: id, prev: prev, entries: append([]rplEntry(nil), entries[off:off+n]...)})
 		prev = id
 		off += n

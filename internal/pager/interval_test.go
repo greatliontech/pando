@@ -483,13 +483,13 @@ func TestMaintBoundClipsStraddler(t *testing.T) {
 	defer p.ClearMaintPlacement()
 	// A run straddling the bound by two units, and one wholly above.
 	setPool(p, []freeRun{{first: 26, n: 8}, {first: 40, n: 4}})
-	if p.poolHas(7) || p.MaintCanAllocPooled(7, 0) {
+	if p.poolHas(7) || p.MaintCanAllocPooled(7, 0, 1) {
 		t.Fatal("seven units judged servable: the straddler's six below the bound plus one above")
 	}
 	if _, ok := p.poolTake(7); ok {
 		t.Fatal("poolTake(7) served across the bound")
 	}
-	if !p.poolHas(6) || !p.MaintCanAllocPooled(6, 0) {
+	if !p.poolHas(6) || !p.MaintCanAllocPooled(6, 0, 1) {
 		t.Fatal("the straddler's six-unit prefix below the bound not judged servable")
 	}
 	if id, ok := p.poolTake(6); !ok || id != 26 {

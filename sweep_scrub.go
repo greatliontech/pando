@@ -65,7 +65,11 @@ func (m *markSet) page(id node.UnitID) {
 	}
 }
 func (m *markSet) run(first node.UnitID, count int) {
-	for i := 0; i < count; i++ {
+	if count <= 0 || first >= m.hw {
+		return
+	}
+	lim := int(min(uint64(count), uint64(m.hw-first)))
+	for i := 0; i < lim; i++ {
 		m.page(first + node.UnitID(i))
 	}
 }
@@ -158,6 +162,10 @@ func (w *reachWalk) onRun(head node.UnitID, units int) {
 		if err := w.run(head, units); err != nil {
 			w.latch(err)
 		}
+		return
+	}
+	if !w.r.Readable(head, units) {
+		w.latch(fmt.Errorf("%w: sweep of run %d+%d: unreadable extent run", ErrStructure, head, units))
 	}
 }
 
@@ -212,7 +220,7 @@ func (db *DB) walkReach(root node.UnitID, r tree.PageReader, w *reachWalk) error
 	w.fault = nil
 	if w.regLeaf == nil {
 		w.regLeaf, _ = tree.RegistryLayouts()
-		w.regCfg = tree.RegistryConfig(db.p.Checksums())
+		w.regCfg = tree.RegistryConfig(db.p.Checksums(), db.p.Encrypted())
 		w.frameFn = w.onFrame
 		w.runFn = w.onRun
 		w.regLeafFn = w.onRegLeaf
@@ -278,7 +286,7 @@ func (db *DB) Scrub() (ScrubReport, error) {
 			}
 		}
 		regLeaf, regBranch := tree.RegistryLayouts()
-		regCfg := tree.RegistryConfig(db.p.Checksums())
+		regCfg := tree.RegistryConfig(db.p.Checksums(), db.p.Encrypted())
 		var kb []byte
 		var rootErr error
 		err := reg.ReachRecords(

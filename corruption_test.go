@@ -318,7 +318,7 @@ func TestReadsOverAPageRottedAfterOpenAreAVerdict(t *testing.T) {
 		}
 		var name string
 		if err := db.View(func(tx *Tx) error {
-			cfg := tree.RegistryConfig(db.p.Checksums())
+			cfg := tree.RegistryConfig(db.p.Checksums(), db.p.Encrypted())
 			var kb []byte
 			return regLeaf.DecodeAll(&cfg, tx.r.Run(leaves[1], 1), &kb, func(k, _ []byte, _ *node.KeyExtentRef, _ *node.ExtentRef) {
 				if name == "" {
@@ -1181,7 +1181,7 @@ func TestScrubServesNoRecordOfAMalformedRegistryLeaf(t *testing.T) {
 			var records int
 			if err := db.View(func(tx *Tx) error {
 				regLeaf, _ := tree.RegistryLayouts()
-				cfg := tree.RegistryConfig(db.p.Checksums())
+				cfg := tree.RegistryConfig(db.p.Checksums(), db.p.Encrypted())
 				var kb []byte
 				return regLeaf.DecodeAll(&cfg, tx.r.Run(leaves[1], 1), &kb, func([]byte, []byte, *node.KeyExtentRef, *node.ExtentRef) { records++ })
 			}); err != nil || records == 0 {

@@ -29,9 +29,11 @@ type Snap struct {
 	// shrunk size by the reclaim-floor argument, so the clamp never
 	// rejects a valid read.
 	live      *atomic.Int64
-	highWater node.UnitID
-	meta      file.Meta
-	checksums bool
+	highWater  node.UnitID
+	meta       file.Meta
+	checksums  bool
+	cipher     *file.Cipher
+	plainCache *plainCache
 	// prefetch, when non-nil, advises an imminent read of a
 	// multi-page run region (Options.Hints.Prefetch).
 	prefetch func([]byte)
@@ -122,15 +124,17 @@ func (p *Pager) SnapshotPublish(store func(*Snap)) *Snap {
 	p.snapsMu.Lock()
 	defer p.snapsMu.Unlock()
 	s := &Snap{
-		m:         p.m,
-		fileSize:  int64(p.meta.HighWater) * UnitSize,
-		live:      &p.liveFileSize,
-		highWater: node.UnitID(p.meta.HighWater),
-		meta:      p.meta,
-		checksums: p.checksums,
-		pv:        &p.pageVerified,
-		rv:        &p.runVerified,
-		prefetch:  p.prefetchFunc(),
+		m:          p.m,
+		fileSize:   int64(p.meta.HighWater) * UnitSize,
+		live:       &p.liveFileSize,
+		highWater:  node.UnitID(p.meta.HighWater),
+		meta:       p.meta,
+		checksums:  p.checksums,
+		cipher:     p.cipher,
+		plainCache: p.plainCache,
+		pv:         &p.pageVerified,
+		rv:         &p.runVerified,
+		prefetch:   p.prefetchFunc(),
 	}
 	p.drainSnapsLocked()
 	p.snaps = append(p.snaps, s)
@@ -275,9 +279,10 @@ func (s *Snap) Root() node.UnitID { return node.UnitID(s.meta.Root) }
 // Meta returns the pinned commit's meta.
 func (s *Snap) Meta() file.Meta { return s.meta }
 
-// Unit returns unit id's bytes from the pinned committed state.
+// Unit returns unit id's raw unencrypted bytes from the pinned committed
+// state (nil on encrypted snapshots; encrypted readers use Frame or Run).
 func (s *Snap) Unit(id node.UnitID) []byte {
-	if id < metaUnits || id >= s.highWater {
+	if s.cipher != nil || id < metaUnits || id >= s.highWater {
 		return nil
 	}
 	off := int64(id) * UnitSize
@@ -287,55 +292,146 @@ func (s *Snap) Unit(id node.UnitID) []byte {
 	return s.m[off : off+UnitSize]
 }
 
-// Run returns n consecutive committed pages as one contiguous slice.
-func (s *Snap) Run(first node.UnitID, n int) []byte {
-	if first < metaUnits || first+node.UnitID(n) > s.highWater {
-		return nil
+func (s *Snap) rawRun(first node.UnitID, n int) []byte {
+	b := sliceCommitted(s.m, first, s.highWater, n, s.fileSize, s.live.Load())
+	if b != nil && s.prefetch != nil && n >= prefetchMinPages {
+		s.prefetch(b)
 	}
-	off := int64(first) * UnitSize
-	end := off + int64(n)*UnitSize
-	if end > s.fileSize || end > s.live.Load() {
-		return nil
-	}
-	// Floor at prefetchMinPages: the measured win is cold random
-	// LARGE runs; small multi-page runs (short overflow values, key
-	// tails) and warm sequential scans are unmeasured territory where
-	// the per-read syscall could only cost.
-	if s.prefetch != nil && n >= prefetchMinPages {
-		s.prefetch(s.m[off:end])
-	}
-	return s.m[off:end:end] // capacity-capped, as Pager.Run
+	return b
 }
 
-// ScrubFrame re-verifies one committed n-unit frame's trailing digest
-// unconditionally — no dedup cache consulted or updated
-// (REQ-maint-scrub's caches-notwithstanding clause). Reads only the
-// snapshot's pinned mapping view, so it is safe beside a live write
-// path; digest-exempt pages (overflow followers) are the caller's to
-// skip.
+// Readable reports whether n consecutive units starting at first lie
+// inside the snapshot's readable committed bounds.
+func (s *Snap) Readable(first node.UnitID, n int) bool {
+	return sliceCommitted(s.m, first, s.highWater, n, s.fileSize, s.live.Load()) != nil
+}
+
+// Run returns n consecutive committed pages as one contiguous slice.
+func (s *Snap) Run(first node.UnitID, n int) []byte {
+	if s.cipher != nil {
+		b, _ := s.Frame(first, n)
+		return b
+	}
+	return s.rawRun(first, n)
+}
+
+// Frame returns the verified (and, when encrypted, decrypted) n-unit frame
+// starting at first.
+func (s *Snap) Frame(first node.UnitID, n int) ([]byte, error) {
+	return readFrameCommitted(s.cipher, s.plainCache, s.checksums, s.pv, s.rawRun(first, n), first, n)
+}
+
+// ReadJudged copies and re-verifies (or directly decrypts and authenticates)
+// frame first+n into dst, bypassing read and plaintext caches.
+func (s *Snap) ReadJudged(dst []byte, first node.UnitID, n int) ([]byte, error) {
+	return readJudgedCommitted(s.cipher, s.checksums, s.pv, dst, s.rawRun(first, n), first, n)
+}
+
+// ExtentBody returns the verified (and, when encrypted, decrypted) follower
+// payload of overflow run head for length bytes.
+func (s *Snap) ExtentBody(head node.UnitID, hb []byte, length uint64) ([]byte, error) {
+	followers, err := extentFollowers(head, length)
+	if err != nil {
+		return nil, err
+	}
+	var raw []byte
+	if length > 0 {
+		raw = s.rawRun(head+1, followers)
+	}
+	return readExtentBodyCommitted(s.cipher, s.plainCache, raw, hb, head, followers, length)
+}
+
+// ExtentBodyJudged copies and re-verifies (or directly decrypts and
+// authenticates) the follower payload of overflow run head into dst,
+// bypassing read and plaintext caches.
+func (s *Snap) ExtentBodyJudged(dst []byte, head node.UnitID, hb []byte, length uint64) ([]byte, error) {
+	followers, err := extentFollowers(head, length)
+	if err != nil {
+		return nil, err
+	}
+	var raw []byte
+	if length > 0 {
+		raw = s.rawRun(head+1, followers)
+	}
+	return readExtentBodyJudgedCommitted(s.cipher, dst, raw, hb, head, followers, length)
+}
+
+// ScrubFrame re-verifies one committed n-unit frame's trailing digest or
+// AEAD tag unconditionally — no dedup or plaintext cache consulted or updated
+// (REQ-maint-scrub's caches-notwithstanding clause).
 func (s *Snap) ScrubFrame(first node.UnitID, n int) error {
+	if s.cipher != nil {
+		raw := s.rawRun(first, n)
+		if raw == nil {
+			return errUnreadable("scrub", first, n)
+		}
+		if len(raw) <= node.MaxPageSize {
+			sb := getScrubBuf()
+			err := s.cipher.OpenFrame(sb.b[:len(raw)], raw, uint64(first), uint32(n))
+			putScrubBuf(sb, len(raw))
+			if err != nil {
+				return fmt.Errorf("%w: frame %d", ErrPageDigest, first)
+			}
+			return nil
+		}
+		plain := make([]byte, len(raw))
+		if err := s.cipher.OpenFrame(plain, raw, uint64(first), uint32(n)); err != nil {
+			return fmt.Errorf("%w: frame %d", ErrPageDigest, first)
+		}
+		return nil
+	}
 	if !s.checksums {
 		return nil
 	}
-	b := s.Run(first, n)
+	b := s.rawRun(first, n)
 	if b == nil {
 		return errUnreadable("scrub", first, n)
 	}
 	return digestOf(first, b)
 }
 
-// ScrubRun re-verifies an extent run's two stored digests
-// unconditionally through the snapshot's mapping view: the head page's
-// own trailing digest (the head is a digest-bearing page like any
-// node; its followers are the exempt ones) and the run digest over the
-// content. pages is the page count the referencing entry implies; the
-// head's type byte and stored content length must agree with it, and
-// the run digest covers exactly those bytes. The head's digest is
-// checked before its fields are trusted, exactly as a read does.
+// ScrubRun re-verifies an extent run's stored digests or AEAD tags
+// unconditionally through the snapshot's mapping view, bypassing all caches.
 func (s *Snap) ScrubRun(head node.UnitID, pages int) error {
-	b := s.Run(head, pages)
+	b := s.rawRun(head, pages)
 	if b == nil {
 		return errUnreadable("scrub", head, pages)
+	}
+	if s.cipher != nil {
+		hb := getScrubBuf()
+		defer putScrubBuf(hb, UnitSize)
+		if err := s.cipher.OpenFrame(hb.b[:UnitSize], b[:UnitSize], uint64(head), 1); err != nil {
+			return fmt.Errorf("%w: frame %d (overflow head)", ErrPageDigest, head)
+		}
+		if hb.b[0] != node.PageOverflowHead {
+			return fmt.Errorf("%w: scrub of run %d: head type %#x is not an overflow head", node.ErrStructure, head, hb.b[0])
+		}
+		content := node.ExtentLen(hb.b[:UnitSize])
+		if want := node.ExtentRunUnits(content); want != pages {
+			return fmt.Errorf("%w: run %d stores %d bytes (%d pages), entry implies %d pages", node.ErrStructure, head, content, want, pages)
+		}
+		followers := pages - 1
+		if uint64(followers)*UnitSize < content {
+			return fmt.Errorf("%w: run %d: length %d past its run of %d bytes", node.ErrStructure, head, content, followers*UnitSize)
+		}
+		if followers > 0 {
+			bodyBytes := followers * UnitSize
+			auth := hb.b[node.ExtentBodyAuthOff : node.ExtentBodyAuthOff+file.AEADOverhead]
+			if bodyBytes <= node.MaxPageSize {
+				fb := getScrubBuf()
+				err := s.cipher.OpenOverflowBody(fb.b[:bodyBytes:bodyBytes+file.TagSize], b[UnitSize:], auth, uint64(head+1), uint32(followers))
+				putScrubBuf(fb, bodyBytes+file.TagSize)
+				if err != nil {
+					return fmt.Errorf("run %d: %w", head, node.ErrExtentRunDigest)
+				}
+			} else {
+				plain := make([]byte, bodyBytes, bodyBytes+file.TagSize)
+				if err := s.cipher.OpenOverflowBody(plain, b[UnitSize:], auth, uint64(head+1), uint32(followers)); err != nil {
+					return fmt.Errorf("run %d: %w", head, node.ErrExtentRunDigest)
+				}
+			}
+		}
+		return nil
 	}
 	if s.checksums {
 		hb := b[:UnitSize]
@@ -350,6 +446,9 @@ func (s *Snap) ScrubRun(head node.UnitID, pages int) error {
 	if want := node.ExtentRunUnits(content); want != pages {
 		return fmt.Errorf("%w: run %d stores %d bytes (%d pages), entry implies %d pages", node.ErrStructure, head, content, want, pages)
 	}
+	if uint64(pages-1)*UnitSize < content {
+		return fmt.Errorf("%w: run %d: length %d past its run of %d bytes", node.ErrStructure, head, content, (pages-1)*UnitSize)
+	}
 	if !s.checksums {
 		return nil
 	}
@@ -360,14 +459,17 @@ func (s *Snap) ScrubRun(head node.UnitID, pages int) error {
 	return nil
 }
 
-// Verify checks a committed n-unit frame's trailing digest, once per
-// committed frame version per open (the dedup is shared with the pager
-// and every other snapshot).
+// Verify checks a committed n-unit frame's trailing digest or AEAD tag,
+// once per committed frame version per open.
 func (s *Snap) Verify(first node.UnitID, n int) error {
+	if s.cipher != nil {
+		_, err := s.Frame(first, n)
+		return err
+	}
 	if !s.checksums || s.pv.has(first) {
 		return nil
 	}
-	b := s.Run(first, n)
+	b := s.rawRun(first, n)
 	if b == nil {
 		return errUnreadable("verify", first, n)
 	}
@@ -375,20 +477,6 @@ func (s *Snap) Verify(first node.UnitID, n int) error {
 		return err
 	}
 	s.pv.set(first)
-	return nil
-}
-
-// Judge is Pager.Judge for a snapshot: every frame is committed, so
-// the digest over the bytes given decides, caches notwithstanding; a
-// match marks the frame verified as Verify's would.
-func (s *Snap) Judge(id node.UnitID, b []byte) error {
-	if !s.checksums {
-		return nil
-	}
-	if err := digestOf(id, b); err != nil {
-		return err
-	}
-	s.pv.set(id)
 	return nil
 }
 

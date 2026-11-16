@@ -202,10 +202,28 @@ func (t *Tree) rangeDeleteLeaf(id node.UnitID, b []byte, lo, hi []byte) (node.Un
 	var vrefs []node.ExtentRef
 	var walkErr error
 	removedAny := false
+	origGroups, groupsOK := node.LeafGroupCounts(&t.cfg, b, t.groupScratch[:0])
+	if groupsOK {
+		t.groupScratch = origGroups
+	}
+	keptGroups := t.clipScratch[:0]
+	gIdx, gRem, lastKeptGroup := 0, 0, -1
+	if groupsOK && len(origGroups) > 0 {
+		gRem = int(origGroups[0])
+	}
 	t.kb = t.kb[:0]
 	derr := t.leaf.DecodeAll(&t.cfg, b, &t.kb, func(k, v []byte, ke *node.KeyExtentRef, ve *node.ExtentRef) {
 		if walkErr != nil {
 			return
+		}
+		curG := 0
+		if groupsOK {
+			for gRem == 0 && gIdx+1 < len(origGroups) {
+				gIdx++
+				gRem = int(origGroups[gIdx])
+			}
+			curG = gIdx
+			gRem--
 		}
 		in, err := t.storedInRange(k, ke, lo, hi)
 		if err != nil {
@@ -240,7 +258,16 @@ func (t *Tree) rangeDeleteLeaf(id node.UnitID, b []byte, lo, hi []byte) (node.Un
 			e.ValExt = &vrefs[len(vrefs)-1]
 		}
 		kept = append(kept, e)
+		if groupsOK {
+			if curG != lastKeptGroup {
+				keptGroups = append(keptGroups, 1)
+				lastKeptGroup = curG
+			} else {
+				keptGroups[len(keptGroups)-1]++
+			}
+		}
 	})
+	t.clipScratch = keptGroups
 	if derr != nil && walkErr == nil {
 		walkErr = t.verdict(id, derr)
 	}
@@ -257,7 +284,10 @@ func (t *Tree) rangeDeleteLeaf(id node.UnitID, b []byte, lo, hi []byte) (node.Un
 		t.retireNode(id)
 		return 0, true, nil
 	}
-	if err := t.buildLeafDense(b, kept); err != nil {
+	if !groupsOK {
+		return 0, false, fmt.Errorf("%w: page %d: %w", ErrCorrupt, id, node.ErrStructure)
+	}
+	if err := t.buildLeafDense(b, kept, keptGroups); err != nil {
 		return 0, false, err
 	}
 	return id, false, nil

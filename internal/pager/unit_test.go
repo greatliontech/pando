@@ -135,7 +135,7 @@ func TestUnitMaintJudgeRunVersusTotal(t *testing.T) {
 	p.highWater += 32
 	p.poolAdd(base, 4)
 	p.poolAdd(base+16, 4)
-	if p.MaintCanAllocPooled(5, 0) {
+	if p.MaintCanAllocPooled(5, 0, 1) {
 		t.Fatal("two disjoint 4-unit runs admitted a 5-unit item — total capacity without a spanning run")
 	}
 	// One 4-unit run covers (4, 0) but not (4, 1); adding a separate
@@ -147,14 +147,14 @@ func TestUnitMaintJudgeRunVersusTotal(t *testing.T) {
 	baseExtra := pExtra.highWater
 	pExtra.highWater += 16
 	pExtra.poolAdd(baseExtra, 4)
-	if !pExtra.MaintCanAllocPooled(4, 0) {
+	if !pExtra.MaintCanAllocPooled(4, 0, 1) {
 		t.Fatal("4-unit run refused a (4, 0) item")
 	}
-	if pExtra.MaintCanAllocPooled(4, 1) {
+	if pExtra.MaintCanAllocPooled(4, 1, 1) {
 		t.Fatal("single 4-unit run admitted item+ancestor needing 5 units total")
 	}
 	pExtra.poolAdd(baseExtra+8, 1)
-	if !pExtra.MaintCanAllocPooled(4, 1) {
+	if !pExtra.MaintCanAllocPooled(4, 1, 1) {
 		t.Fatal("4-unit run plus 1-unit run refused a (4, 1) item")
 	}
 	// One 16-unit run with an interior bar: subranges of 4 and 8; the
@@ -167,7 +167,7 @@ func TestUnitMaintJudgeRunVersusTotal(t *testing.T) {
 	p2.highWater += 16
 	p2.poolAdd(base2, 16)
 	p2.SetCircuitExclusions([]node.UnitRange{{Lo: base2 + 4, Hi: base2 + 8}})
-	if !p2.MaintCanAllocPooled(5, 0) {
+	if !p2.MaintCanAllocPooled(5, 0, 1) {
 		t.Fatal("the 8-unit subrange past the bar was not admitted — the walk stopped early")
 	}
 }
@@ -182,7 +182,7 @@ func TestMaintJudgeCountsSingleUnitRun(t *testing.T) {
 	base := p.highWater
 	p.highWater += 4
 	p.poolAdd(base, 1)
-	if !p.MaintCanAllocPooled(1, 0) {
+	if !p.MaintCanAllocPooled(1, 0, 1) {
 		t.Fatal("a pooled single unit was not judged servable")
 	}
 }
@@ -205,7 +205,7 @@ func TestMaintJudgeSkipsTombstones(t *testing.T) {
 	p.poolNorm()
 	p.freePool[p.poolLo+1].n = 0 // the interior full-consume shape
 	p.poolDeadN++
-	if !p.MaintCanAllocPooled(4, 0) {
+	if !p.MaintCanAllocPooled(4, 0, 1) {
 		t.Fatal("an interior tombstone stopped the judge's walk before the fitting run behind it")
 	}
 }

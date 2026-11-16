@@ -182,31 +182,37 @@ type BufferedBranch interface {
 // the provider is geometry-blind — the run length always comes from
 // the caller.
 type PageReader interface {
+	// Readable reports whether n consecutive units starting at first lie
+	// inside the view's readable bounds without decoding or decrypting
+	// their bytes.
+	Readable(first node.UnitID, n int) bool
 	// Run returns n consecutive units starting at first as one
-	// contiguous borrowed slice: committed runs reference the file
-	// mapping, open-batch runs their write buffers; run contiguity is
-	// physical and virtual by construction (one mapping, one buffer per
-	// allocated run). nil when any unit of the run is not readable in
-	// this view.
+	// contiguous borrowed slice; nil when any unit of the run is not
+	// readable or fails frame decryption.
 	Run(first node.UnitID, n int) []byte
-	// Verify checks a committed n-unit frame's trailing digest when
-	// checksums are enabled; the provider owns the once-per-(frame,
-	// committed version) per open dedup, so callers call
-	// unconditionally. A mismatch is a corruption error. Extent heads
-	// verify as one-unit frames.
+	// Frame returns the verified (and, when encrypted, decrypted) n-unit
+	// frame starting at first.
+	Frame(first node.UnitID, n int) ([]byte, error)
+	// ReadJudged copies and re-verifies (or directly decrypts and
+	// authenticates) frame first+n into dst, bypassing per-version read
+	// and plaintext caches. A walk whose outcome retires, relocates, or
+	// shadows pages reads page names only from judged frames.
+	ReadJudged(dst []byte, first node.UnitID, n int) ([]byte, error)
+	// ExtentBody returns the follower payload of overflow run head (hb is
+	// its verified 0x06 head page) for length bytes.
+	ExtentBody(head node.UnitID, hb []byte, length uint64) ([]byte, error)
+	// ExtentBodyJudged copies and re-verifies (or directly decrypts and
+	// authenticates) the follower payload of overflow run head into dst,
+	// bypassing per-version read and plaintext caches.
+	ExtentBodyJudged(dst []byte, head node.UnitID, hb []byte, length uint64) ([]byte, error)
+	// Verify checks a committed n-unit frame's trailing digest or AEAD
+	// tag; the provider owns the once-per-(frame, committed version) per
+	// open dedup.
 	Verify(first node.UnitID, n int) error
-	// RunVerified and MarkRunVerified are the same dedup for extent run
-	// digests, keyed by head page: the hashing lives with the extent
-	// reader (the run layout is the tree's), the bookkeeping with the
-	// provider — one cadence across every view of one open.
+	// RunVerified and MarkRunVerified are the once-per-version dedup for
+	// unencrypted extent run digests, keyed by head page.
 	RunVerified(head node.UnitID) bool
 	MarkRunVerified(head node.UnitID)
-	// Judge checks frame id's digest over the bytes given — a private
-	// copy of the frame, or the frame — caches notwithstanding; nil
-	// when checksums are off or the view owns the frame. A walk whose
-	// outcome retires, relocates or shadows pages reads page names
-	// only from frames it has judged.
-	Judge(id node.UnitID, b []byte) error
 }
 
 // PageWriter is the tree's write seam: copy-on-write allocation over

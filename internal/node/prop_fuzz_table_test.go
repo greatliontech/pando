@@ -16,12 +16,14 @@ func genLeafConfig(t *rapid.T) *Config {
 	groupTargets := []int{1, 2, 4, 8, 16, 64}
 	sfxWidths := []int{0, 1, 4, 8, 13}
 	inlineTs := []int{32, 64, 96}
+	enc := rapid.Bool().Draw(t, "encrypted")
 	return &Config{
 		PageSize:    rapid.SampledFrom(pageSizes).Draw(t, "pageSize"),
 		GroupTarget: rapid.SampledFrom(groupTargets).Draw(t, "groupTarget"),
 		SuffixWidth: rapid.SampledFrom(sfxWidths).Draw(t, "suffixWidth"),
 		InlineT:     rapid.SampledFrom(inlineTs).Draw(t, "inlineT"),
-		Checksums:   rapid.Bool().Draw(t, "checksums"),
+		Checksums:   !enc && rapid.Bool().Draw(t, "checksums"),
+		Encrypted:   enc,
 	}
 }
 
@@ -379,12 +381,14 @@ func TestPropLeafStatefulAlgebra(t *testing.T) {
 // error parking, and stateful BranchBuffered message append/spill/MergedRun dedup.
 func TestPropBranchRoutingAndBufferedAlgebra(t *testing.T) {
 	rapid.Check(t, func(t *rapid.T) {
+		enc := rapid.Bool().Draw(t, "encrypted")
 		cfg := &Config{
 			PageSize:    rapid.SampledFrom([]int{4096, 8192}).Draw(t, "pageSize"),
 			GroupTarget: 4,
 			SuffixWidth: rapid.SampledFrom([]int{0, 4, 8}).Draw(t, "sfx"),
 			InlineT:     rapid.SampledFrom([]int{32, 64}).Draw(t, "inlineT"),
-			Checksums:   rapid.Bool().Draw(t, "checksums"),
+			Checksums:   !enc && rapid.Bool().Draw(t, "checksums"),
+			Encrypted:   enc,
 			BufferFence: rapid.Bool().Draw(t, "fence"),
 			SpillDepth:  rapid.IntRange(0, 2).Draw(t, "spillDepth"),
 		}
@@ -566,11 +570,13 @@ func FuzzNodeCorruptPageNoPanic(f *testing.F) {
 	f.Add(byte(0x07), byte(0x00), []byte{0x02, 0x10, 0x06, 0xff})
 
 	f.Fuzz(func(t *testing.T, ptype, cfgBits byte, muts []byte) {
+		enc := cfgBits&0x10 != 0
 		cfg := &Config{
 			PageSize:    4096,
 			GroupTarget: 4,
 			SuffixWidth: int(cfgBits & 0x0c),
-			Checksums:   cfgBits&0x01 != 0,
+			Checksums:   !enc && cfgBits&0x01 != 0,
+			Encrypted:   enc,
 			BufferFence: cfgBits&0x02 != 0,
 			SpillDepth:  1,
 		}
@@ -683,11 +689,17 @@ func TestNodeKeyAndInlineTBoundaryTable(t *testing.T) {
 		})
 	}
 
-	// 2. Key/value boundary lengths across both leaf layouts and geometries.
+	// 2. Key/value boundary lengths across both leaf layouts and geometries (including Encrypted=true).
 	for _, pageSize := range []int{4096, 65536} {
-		for _, csum := range []bool{false, true} {
+		for _, mode := range []int{0, 1, 2} {
 			for _, sfxW := range []int{0, 8} {
-				cfg := &Config{PageSize: pageSize, GroupTarget: 4, SuffixWidth: sfxW, Checksums: csum}
+				cfg := &Config{
+					PageSize:    pageSize,
+					GroupTarget: 4,
+					SuffixWidth: sfxW,
+					Checksums:   mode == 1,
+					Encrypted:   mode == 2,
+				}
 				inlineT := cfg.InlineThreshold()
 				if inlineT < 100 {
 					t.Fatalf("unexpectedly tiny InlineThreshold=%d for %+v", inlineT, cfg)
@@ -718,8 +730,8 @@ func TestNodeKeyAndInlineTBoundaryTable(t *testing.T) {
 							es = append(es, e)
 						}
 						if built := l.Build(cfg, page, es); built != len(es) {
-							t.Fatalf("ps=%d csum=%v sfx=%d %s kl=%d: built %d/%d",
-								pageSize, csum, sfxW, leafName(l), kl, built, len(es))
+							t.Fatalf("ps=%d mode=%d sfx=%d %s kl=%d: built %d/%d",
+								pageSize, mode, sfxW, leafName(l), kl, built, len(es))
 						}
 						if err := l.Validate(cfg, page); err != nil {
 							t.Fatalf("Validate: %v", err)

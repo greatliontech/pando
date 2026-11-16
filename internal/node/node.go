@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"math"
 	"math/bits"
 	"slices"
 	"unsafe"
@@ -42,11 +43,12 @@ func (structErrString) Unwrap() error { return structRootErr{} }
 // The corruption verdicts, at the format tier so every tier above
 // wraps the same values: ErrCorrupt is the one answer a reader gives
 // for a page or record it cannot trust, and beneath it ErrDigest (a
-// stored digest did not match the bytes — the medium changed them)
-// and ErrStructure (the bytes are not a well-formed page, record or
-// file: the format violated, or an invariant the engine's own
-// structure should have upheld failed) say which; every verdict
-// wraps one of the two, and errors.Is reaches all three.
+// stored digest or AEAD authentication tag did not match the bytes —
+// the medium changed them) and ErrStructure (the bytes are not a
+// well-formed page, record or file: the format violated, or an
+// invariant the engine's own structure should have upheld failed) say
+// which; every verdict wraps one of the two, and errors.Is reaches all
+// three.
 var (
 	ErrCorrupt   error = corruptRootErr{}
 	ErrDigest    error = digestRootErr{}
@@ -59,10 +61,12 @@ var (
 //	[0]     Type u8      0x06
 //	[1:8]   reserved     zero
 //	[8:16]  RunDigest u64  XXH3-64 over the extent bytes; zero when
-//	                       checksums are disabled
+//	                       checksums are disabled or store is encrypted
 //	[16:24] Len u64        the extent's byte length, cross-checked
 //	                       against the referencing entry
-//	rest    reserved to the trailing page digest
+//	[24:64] BodyAuth       BodyNonce[24] || BodyTag[16] when store is
+//	                       encrypted; zero otherwise
+//	rest    reserved to the trailing page digest or 40-byte AEAD trailer
 //
 // The content lives entirely in the follower pages: the one-slice
 // value contract requires the extent bytes contiguous, and the head's
@@ -73,6 +77,9 @@ var (
 const (
 	ExtentRunDigestOff = 8
 	ExtentLenOff       = 16
+	// ExtentBodyAuthOff is the 40-byte follower (BodyNonce[24] || BodyTag[16])
+	// offset inside an encrypted 0x06 overflow head page (REQ-format-overflow-head).
+	ExtentBodyAuthOff = 24
 )
 
 // ExtentRunDigest and ExtentLen read an overflow head's two fields.
@@ -80,6 +87,10 @@ func ExtentRunDigest(head []byte) uint64 { return le.Uint64(head[ExtentRunDigest
 func ExtentLen(head []byte) uint64       { return le.Uint64(head[ExtentLenOff:]) }
 
 const errExtentRunDigest digestErrString = "extent run"
+
+// ErrExtentRunDigest is the canonical digest-mismatch verdict for an overflow
+// run's follower body (shared by XXH3 run digests and encrypted follower AEAD).
+var ErrExtentRunDigest error = errExtentRunDigest
 
 // VerifyRunDigest checks an extent run's content against the digest
 // its head stores: the one check the reader and the scrub share, so
@@ -114,6 +125,10 @@ const (
 	// digestSize is the per-page XXH3-64 reserve when checksums are enabled.
 	digestSize = 8
 
+	// aeadTrailerSize is the per-frame XAES-256-GCM trailer reserve (Tag[16] || Nonce[24])
+	// when store-level encryption is enabled.
+	aeadTrailerSize = 40
+
 	// headerSize is the fixed node-page header. Two slots carry
 	// per-class meanings:
 	//
@@ -136,6 +151,10 @@ const (
 
 	// restartSize is one restart-table record: Offset u16 | Count u8 | pad u8.
 	restartSize = 4
+
+	// MaxGroupEntries is the u8 entry-count wire bound of one restart group
+	// (REQ-format-restart-table).
+	MaxGroupEntries = 255
 )
 
 var le = binary.LittleEndian
@@ -156,6 +175,7 @@ type Config struct {
 	LeafType    byte
 	BranchType  byte
 	Checksums   bool // page digests enabled: the last 8 page bytes are reserved
+	Encrypted   bool // XAES-256-GCM enabled: the last 40 page bytes are reserved
 	BufferFence bool // buffered branches carry the key-prefix fence band
 
 	// Flush-policy carriers: per-tree runtime policy rides the shared
@@ -205,10 +225,13 @@ func (c *Config) Validate() error {
 	return nil
 }
 
-// contentEnd is the first byte past usable page content: the digest
-// reserve, when enabled, is excluded. The restart table packs backward
-// from here.
+// contentEnd is the first byte past usable page content: the AEAD
+// trailer reserve (when encrypted) or digest reserve (when checksums
+// are enabled) is excluded. The restart table packs backward from here.
 func (c *Config) contentEnd() int {
+	if c.Encrypted {
+		return c.PageSize - aeadTrailerSize
+	}
 	if c.Checksums {
 		return c.PageSize - digestSize
 	}
@@ -231,12 +254,34 @@ const (
 	entryKeyExt  = 0x04 // key overflows: resident first T bytes + 12-byte reference
 )
 
+// MaxExtentBytes is the largest payload byte length whose 1 + followers
+// 4 KiB unit count fits in int without overflow.
+const MaxExtentBytes = uint64(math.MaxInt/UnitSize-1) * UnitSize
+
+// ExtentFollowers returns the 4 KiB follower-unit count for content payload
+// bytes and whether 1 + followers fits in int without overflow.
+func ExtentFollowers(content uint64) (int, bool) {
+	if content == 0 {
+		return 0, true
+	}
+	if content > MaxExtentBytes {
+		return 0, false
+	}
+	return int(1 + (content-1)/UnitSize), true
+}
+
 // ExtentRunUnits is an extent run's total 4 KiB unit count — the head
 // plus content followers — for content bytes of payload. The one
 // canonical copy of the run geometry: reachability accounting, scrub
-// cross-checks, and relocation budgets all divide by it.
+// cross-checks, and relocation budgets all divide by it. Overflowing
+// untrusted lengths clamp to math.MaxInt/UnitSize so every readable-bounds
+// and scrub check refuses them instead of wrapping to 1.
 func ExtentRunUnits(content uint64) int {
-	return 1 + int((content+UnitSize-1)/UnitSize)
+	followers, ok := ExtentFollowers(content)
+	if !ok {
+		return math.MaxInt / UnitSize
+	}
+	return 1 + followers
 }
 
 // ExtentRef names a value extent: 16 bytes on the wire, ExtPage u64 and
@@ -362,6 +407,19 @@ func DeriveInlineT(c *Config) int {
 		}
 	}
 	return t
+}
+
+// MaxInlineVal returns the largest inline value byte length for a key of keyLen
+// bytes under inline threshold inlineT such that the entry's combined inline
+// leaf payload (resident key + optional 12-byte keyExt + inline or 16-byte
+// valExt) never exceeds inlineT + keyExtSize + valExtSize — the exact per-entry
+// budget DeriveInlineT fits twice per leaf (REQ-core-write-completeness).
+func MaxInlineVal(inlineT, keyLen int) int {
+	keyFootprint := keyLen
+	if keyFootprint > inlineT {
+		keyFootprint = inlineT + keyExtSize
+	}
+	return min(inlineT, inlineT+keyExtSize+valExtSize-keyFootprint)
 }
 
 // leaf is the package-internal twin of the tree tier's Leaf interface —
@@ -529,6 +587,14 @@ func GroupCap(c *Config) int { return groupCap(c) }
 // is the decode half of every rebuild and split: the caller re-encodes
 // the result through Build.
 func MergedEntries(c *Config, l leaf, page []byte, sc *Scratch, e *Entry, tc TailCompare) ([]Entry, error) {
+	ents, _, err := MergedEntriesPos(c, l, page, sc, e, tc)
+	return ents, err
+}
+
+// MergedEntriesPos is MergedEntries plus the exact slice index where e was
+// inserted (-1 when e is nil), avoiding post-merge key comparisons against
+// resident-truncated overflow-key entries.
+func MergedEntriesPos(c *Config, l leaf, page []byte, sc *Scratch, e *Entry, tc TailCompare) ([]Entry, int, error) {
 	if cap(sc.blob) < 2*c.PageSize {
 		sc.blob = make([]byte, 0, 2*c.PageSize)
 	}
@@ -552,12 +618,13 @@ func MergedEntries(c *Config, l leaf, page []byte, sc *Scratch, e *Entry, tc Tai
 		sc.spans = append(sc.spans, sp)
 	})
 	if err != nil {
-		return nil, err
+		return nil, -1, err
 	}
 	if need := len(sc.spans) + 1; cap(sc.ents) < need {
 		sc.ents = make([]Entry, 0, max(128, need))
 	}
 	sc.ents = sc.ents[:0]
+	insertIdx := -1
 	inserted := e == nil
 	for i := range sc.spans {
 		sp := &sc.spans[i]
@@ -570,6 +637,7 @@ func MergedEntries(c *Config, l leaf, page []byte, sc *Scratch, e *Entry, tc Tai
 				cmp = bytes.Compare(k, e.Key)
 			}
 			if cmp > 0 {
+				insertIdx = len(sc.ents)
 				sc.ents = append(sc.ents, *e)
 				inserted = true
 			}
@@ -584,9 +652,70 @@ func MergedEntries(c *Config, l leaf, page []byte, sc *Scratch, e *Entry, tc Tai
 		sc.ents = append(sc.ents, d)
 	}
 	if !inserted {
+		insertIdx = len(sc.ents)
 		sc.ents = append(sc.ents, *e)
 	}
-	return sc.ents, nil
+	return sc.ents, insertIdx, nil
+}
+
+// LeafGroupCounts extracts page's per-restart-group entry counts into dst,
+// validating that the restart table lies in-page, every group count is
+// non-zero, and the group counts sum to pageCount(page).
+func LeafGroupCounts(c *Config, page []byte, dst []uint8) ([]uint8, bool) {
+	nR, _, ok := leafTable(c, page)
+	if !ok {
+		return nil, false
+	}
+	dst = dst[:0]
+	total := 0
+	for j := 0; j < nR; j++ {
+		cnt := restartCnt(c, page, j)
+		if cnt == 0 {
+			return nil, false
+		}
+		total += cnt
+		dst = append(dst, uint8(cnt))
+	}
+	if total != pageCount(page) {
+		return nil, false
+	}
+	return dst, true
+}
+
+// ClipGroupCounts projects per-group entry counts over the contiguous entry
+// subrange [start, end) of the original leaf, preserving each surviving
+// entry's original group membership.
+func ClipGroupCounts(dst, counts []uint8, start, end int) []uint8 {
+	dst = dst[:0]
+	pos := 0
+	for _, c := range counts {
+		next := pos + int(c)
+		lo := max(pos, start)
+		hi := min(next, end)
+		if hi > lo {
+			dst = append(dst, uint8(hi-lo))
+		}
+		pos = next
+		if pos >= end {
+			break
+		}
+	}
+	return dst
+}
+
+// BuildLeafGroups encodes es into page using explicit per-group entry counts
+// groups rather than a uniform GroupTarget cadence, allowing subsets of an
+// in-place-grown multi-unit leaf (> 255 entries across non-uniform groups)
+// to rebuild within their pre-existing size bound.
+func BuildLeafGroups(c *Config, leafType byte, page []byte, es []Entry, groups []uint8) int {
+	switch leafType {
+	case PageLeafInterleaved:
+		return (LeafInterleaved{}).build(c, page, es, nil, groups)
+	case PageLeafSegregated:
+		return (LeafSegregated{}).build(c, page, es, groups)
+	default:
+		return 0
+	}
 }
 
 // MergedSeps is MergedEntries for branch pages: page's separators with s

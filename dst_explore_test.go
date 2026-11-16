@@ -4,6 +4,7 @@ package pando_test
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -654,6 +655,181 @@ func TestDSTBlockedPinTargetedTakeAndSidecarCascade(t *testing.T) {
 						return nil
 					}); err != nil {
 						t.Fatal(err)
+					}
+				})
+			})
+		})
+	}
+}
+
+// TestDSTEncryptedCrashTearAndMaintenance drives encrypted stores (multi-unit
+// 16 KiB nodes, overflow runs, BranchBuffered sidecars, held snapshots, and
+// CloneTo) through simulated host crashes with mid-frame 4 KiB block tears.
+func TestDSTEncryptedCrashTearAndMaintenance(t *testing.T) {
+	key := bytes.Repeat([]byte{0x73}, 32)
+	wrongKey := bytes.Repeat([]byte{0x74}, 32)
+	for _, seed := range []uint64{1, 8, 34} {
+		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
+			dstSim(t, seed, func(t *testing.T) {
+				var committedEpoch atomic.Int64
+				var heldPin *pando.Snapshot
+
+				simulation.Host("db", func() {
+					db, err := pando.Create(dstPath, pando.Options{
+						MaxSize:       1 << 26,
+						EncryptionKey: key,
+					}, func(tx *pando.Tx) error {
+						if _, err := tx.CreateTree("rows", pando.TreeConfig{
+							NodeSizeExp: 2, // 16 KiB (4 units) so 4 KiB block tears split frames!
+							SuffixWidth: 8,
+							Leaf:        pando.LeafSegregated,
+							Branch:      pando.BranchSegregated,
+						}); err != nil {
+							return err
+						}
+						_, err := tx.CreateTree("idx", pando.TreeConfig{
+							NodeSizeExp:  1, // 8 KiB (2 units)
+							Leaf:         pando.LeafInterleaved,
+							Branch:       pando.BranchBuffered,
+							BufferFence:  true,
+							SidecarDepth: 2,
+						})
+						return err
+					})
+					if err != nil {
+						t.Fatal(err)
+					}
+
+					// Seed initial committed state and hold a live Snapshot across the crash.
+					if err := db.Update(func(tx *pando.Tx) error {
+						rows, err := tx.Tree("rows")
+						if err != nil {
+							return err
+						}
+						for i := 0; i < 60; i++ {
+							k := []byte(fmt.Sprintf("row/%04d\x00\x00\x00\x00\x00\x00\x00\x01", i))
+							if err := rows.Put(k, bytes.Repeat([]byte{'S'}, 300)); err != nil {
+								return err
+							}
+						}
+						return rows.Put([]byte("epoch___\x00\x00\x00\x00\x00\x00\x00\x00"), []byte("0"))
+					}); err != nil {
+						t.Fatal(err)
+					}
+					heldPin, err = db.Snapshot()
+					if err != nil {
+						t.Fatal(err)
+					}
+
+					simulation.SlowDisk("db", dstDiskLatency)
+					go func() {
+						for step := int64(1); step <= 100; step++ {
+							if err := db.Update(func(tx *pando.Tx) error {
+								rows, err := tx.Tree("rows")
+								if err != nil {
+									return err
+								}
+								idx, err := tx.Tree("idx")
+								if err != nil {
+									return err
+								}
+								for j := 0; j < 12; j++ {
+									var sfx [8]byte
+									binary.BigEndian.PutUint64(sfx[:], ^uint64(step))
+									rk := append([]byte(fmt.Sprintf("row/%04d", (int(step)*7+j)%80)), sfx[:]...)
+									val := bytes.Repeat([]byte{byte(step + int64(j))}, 180)
+									if simulation.Sometimes("enc.overflow", 0.15) {
+										val = bytes.Repeat([]byte{byte(step)}, 6200)
+									}
+									if err := rows.Put(rk, val); err != nil {
+										return err
+									}
+									ik := []byte(fmt.Sprintf("idx/%02d/%04d", step%5, j))
+									if err := idx.Put(ik, []byte("CANARY-SECRET-DST-INDEX")); err != nil {
+										return err
+									}
+								}
+								return rows.Put([]byte("epoch___\x00\x00\x00\x00\x00\x00\x00\x00"), []byte(fmt.Sprintf("%d", step)))
+							}); err != nil {
+								return
+							}
+							committedEpoch.Store(step)
+						}
+					}()
+				})
+
+				time.Sleep(4*time.Millisecond + time.Duration(seed)*410*time.Microsecond)
+				simulation.CrashHost("db")
+				_ = heldPin
+				got := committedEpoch.Load()
+				if got < 1 || got >= 100 {
+					t.Fatalf("crash cut at %d of 100, want mid-flight [1, 100)", got)
+				}
+
+				simulation.Host("db", func() {
+					rawBytes, err := os.ReadFile(dstPath)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if bytes.Contains(rawBytes, []byte("CANARY-SECRET-DST-INDEX")) {
+						t.Fatal("plaintext canary leaked into crashed store file")
+					}
+					// Missing or wrong key must fail with ErrInvalidKey, never ErrCorrupt!
+					if _, err := pando.Open(dstPath, pando.Options{MaxSize: 1 << 26}); !errors.Is(err, pando.ErrInvalidKey) || errors.Is(err, pando.ErrCorrupt) {
+						t.Fatalf("post-crash Open without key = %v, want ErrInvalidKey", err)
+					}
+					if _, err := pando.Open(dstPath, pando.Options{MaxSize: 1 << 26, EncryptionKey: wrongKey}); !errors.Is(err, pando.ErrInvalidKey) || errors.Is(err, pando.ErrCorrupt) {
+						t.Fatalf("post-crash Open with wrong key = %v, want ErrInvalidKey", err)
+					}
+
+					rdb, err := pando.Open(dstPath, pando.Options{MaxSize: 1 << 26, EncryptionKey: key})
+					if err != nil {
+						t.Fatalf("post-crash encrypted Open: %v", err)
+					}
+					defer rdb.Close()
+
+					srep, err := rdb.Scrub()
+					if err != nil || len(srep.Faults) != 0 {
+						t.Fatalf("post-crash Scrub: err=%v faults=%v", err, srep.Faults)
+					}
+					if _, err := rdb.SweepLeaked(); err != nil {
+						t.Fatalf("post-crash SweepLeaked: %v", err)
+					}
+					if err := rdb.View(func(tx *pando.Tx) error {
+						rows, err := tx.Tree("rows")
+						if err != nil {
+							return err
+						}
+						v, ok, err := rows.Get([]byte("epoch___\x00\x00\x00\x00\x00\x00\x00\x00"))
+						if err != nil || !ok {
+							return fmt.Errorf("epoch = (%q, %v, %v)", v, ok, err)
+						}
+						var recovered int64
+						if _, err := fmt.Sscanf(string(v), "%d", &recovered); err != nil || recovered != got {
+							return fmt.Errorf("every-commit recovered epoch %q != committed %d", v, got)
+						}
+						return nil
+					}); err != nil {
+						t.Fatal(err)
+					}
+
+					sn, err := rdb.Snapshot()
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer sn.Close()
+					clonePath := dstPath + ".clone"
+					if err := sn.CloneTo(clonePath); err != nil {
+						t.Fatalf("CloneTo: %v", err)
+					}
+					cdb, err := pando.Open(clonePath, pando.Options{MaxSize: 1 << 26, EncryptionKey: key})
+					if err != nil {
+						t.Fatalf("Open cloned encrypted store: %v", err)
+					}
+					defer cdb.Close()
+					crep, err := cdb.Scrub()
+					if err != nil || len(crep.Faults) != 0 {
+						t.Fatalf("cloned Scrub: err=%v faults=%v", err, crep.Faults)
 					}
 				})
 			})

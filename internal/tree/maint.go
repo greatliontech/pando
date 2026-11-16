@@ -121,7 +121,7 @@ var errMaintSpace = fmt.Errorf("maintenance placement space exhausted")
 // means the walk stopped early (budget or space) with everything
 // moved so far intact — the next step resumes where content still
 // sits high. moved counts vacated pages.
-func (t *Tree) Relocate(bound node.UnitID, budget int, canAlloc func(n, extra int) bool) (moved int, done bool, err error) {
+func (t *Tree) Relocate(bound node.UnitID, budget int, canAlloc func(n, reserveFrames, frameUnits int) bool) (moved int, done bool, err error) {
 	return t.RelocateRange(bound, ^node.UnitID(0), budget, canAlloc, nil)
 }
 
@@ -130,7 +130,7 @@ func (t *Tree) Relocate(bound node.UnitID, budget int, canAlloc func(n, extra in
 // (REQ-maint-defrag's vacate half; the caller bars allocation into
 // the window). Same machinery, budget, and early-stop contract as
 // Relocate — which is the open-ended [bound, top) special case.
-func (t *Tree) RelocateRange(lo, hi node.UnitID, budget int, canAlloc func(n, extra int) bool, esc *RelocEscalation) (moved int, done bool, err error) {
+func (t *Tree) RelocateRange(lo, hi node.UnitID, budget int, canAlloc func(n, reserveFrames, frameUnits int) bool, esc *RelocEscalation) (moved int, done bool, err error) {
 	m, _, _, done, err := t.RelocateCircuitSlice([]node.UnitRange{{Lo: lo, Hi: hi}}, budget, 0, nil, canAlloc, esc)
 	return m, done, err
 }
@@ -144,7 +144,7 @@ func (t *Tree) RelocateRange(lo, hi node.UnitID, budget int, canAlloc func(n, ex
 // surfaces the log into the pool). nil disables escalation: the
 // walk keeps the strict budget.
 type RelocEscalation struct {
-	CanPlace func(n, extra int) bool
+	CanPlace func(n, reserveFrames, frameUnits int) bool
 	used     bool
 }
 
@@ -159,7 +159,7 @@ type RelocEscalation struct {
 // intervening splits or merges degrades coverage only
 // (REQ-maint-defrag: the completion check — not the walk — admits a
 // window to the packed state).
-func (t *Tree) RelocateCircuitSlice(wins []node.UnitRange, budget, visitBudget int, resume []int, canAlloc func(n, extra int) bool, esc *RelocEscalation) (moved, visited int, pausedAt []int, done bool, err error) {
+func (t *Tree) RelocateCircuitSlice(wins []node.UnitRange, budget, visitBudget int, resume []int, canAlloc func(n, reserveFrames, frameUnits int) bool, esc *RelocEscalation) (moved, visited int, pausedAt []int, done bool, err error) {
 	if err := t.writable(); err != nil {
 		return 0, 0, nil, false, err
 	}
@@ -230,7 +230,7 @@ type reloWalk struct {
 	stopPath    []int
 	seeking     bool
 	budget      int
-	canAlloc    func(n, extra int) bool
+	canAlloc    func(n, reserveFrames, frameUnits int) bool
 	esc         *RelocEscalation
 	escUsed     bool // walk-local oversized slot when no esc is threaded
 	escPending  bool // an oversized admission awaiting its space proof; charge burns the slot
@@ -283,15 +283,6 @@ func (rw *reloWalk) budgetOK(n int) bool {
 		return false
 	}
 	return true
-}
-
-// reserveUnits converts the ancestor reserve into the unit count the
-// unwind's repoint shadows will allocate: each not-yet-writable
-// ancestor shadows one whole node run (maintNeed worst-cases each
-// unit independently, so this stays sound — over-conservative below
-// the block, never under).
-func (rw *reloWalk) reserveUnits() int {
-	return rw.reserve * rw.t.runUnits
 }
 
 // escSlotUsed reads, and markEscSlot burns, the step's ONE
@@ -348,13 +339,13 @@ func (rw *reloWalk) spend(n int) bool {
 		// permanently unplaceable item. The slot is shared with
 		// budgetOK's node arm: one budget-exceeding item per step,
 		// whichever class claims it first.
-		if rw.esc == nil || rw.escSlotUsed() || rw.moved != 0 || n <= rw.budget || !rw.esc.CanPlace(n, rw.reserveUnits()) {
+		if rw.esc == nil || rw.escSlotUsed() || rw.moved != 0 || n <= rw.budget || !rw.esc.CanPlace(n, rw.reserve, rw.t.runUnits) {
 			rw.stopped = true
 			rw.recordPause()
 			return false
 		}
 		rw.markEscSlot()
-	} else if !rw.canAlloc(n, rw.reserveUnits()) {
+	} else if !rw.canAlloc(n, rw.reserve, rw.t.runUnits) {
 		rw.stopped = true
 		rw.recordPause()
 		return false
@@ -393,7 +384,7 @@ func (rw *reloWalk) node(id node.UnitID, depth int) (node.UnitID, bool, error) {
 		if writable {
 			return nil
 		}
-		if t.w.Writable(nid, t.runUnits) == nil && !rw.canAlloc(t.runUnits, rw.reserveUnits()) {
+		if t.w.Writable(nid, t.runUnits) == nil && !rw.canAlloc(t.runUnits, rw.reserve, t.runUnits) {
 			rw.stopped = true
 			// A space stop is resumable at this same position — the
 			// space may exist by the next slice.
@@ -497,16 +488,13 @@ func (rw *reloWalk) node(id node.UnitID, depth int) (node.UnitID, bool, error) {
 				if err := shadowSelf(); err != nil {
 					return nid, nid != id, err
 				}
-				if !rw.canAlloc(t.runUnits, rw.reserveUnits()) {
+				if !rw.canAlloc(t.runUnits, rw.reserve, t.runUnits) {
 					rw.stopped = true
 					rw.recordPause()
 					break
 				}
 				sid2, sb2, err := t.w.Shadow(pages[i].ID, t.runUnits)
 				if err != nil {
-					return nid, nid != id, corruptRead(err)
-				}
-				if err := t.r.Judge(pages[i].ID, sb2); err != nil {
 					return nid, nid != id, corruptRead(err)
 				}
 				if err := node.ValidateSidecar(&t.cfg, sb2); err != nil {
@@ -701,7 +689,7 @@ func (rw *reloWalk) copyRuns(each func(func(page node.UnitID, content uint64))) 
 		if !rw.spend(n) {
 			return
 		}
-		data, err := t.extent(page, content)
+		data, err := t.judgedExtent(page, content)
 		if err != nil {
 			failed = err
 			return

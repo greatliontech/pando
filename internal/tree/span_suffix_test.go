@@ -23,6 +23,11 @@ func (r *countingReader) Run(first node.UnitID, n int) []byte {
 	return r.PageReader.Run(first, n)
 }
 
+func (r *countingReader) Frame(first node.UnitID, n int) ([]byte, error) {
+	r.runs++
+	return r.PageReader.Frame(first, n)
+}
+
 func allTreeLayouts() []layoutCase {
 	return append(layoutCases(),
 		layoutCase{"ivl-buf", node.LeafInterleaved{}, node.BranchBuffered{}},

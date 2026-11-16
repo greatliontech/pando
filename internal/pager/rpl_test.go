@@ -964,14 +964,14 @@ func TestMaintCanAllocBoundAware(t *testing.T) {
 		{seq: floor - 2, first: 80, count: 4},
 		{seq: floor - 1, first: 10, count: 4},
 	}}}
-	if !p.MaintCanAlloc(4, 0) {
+	if !p.MaintCanAlloc(4, 0, 1) {
 		t.Fatal("below-bound run deeper in the log not surfaced")
 	}
 
 	// Exhaustion terminates: only an above-floor entry listed.
 	resetMaintProbe(p)
 	p.rpl = []rplSeg{{entries: []rplEntry{{seq: floor + 5, first: 10, count: 4}}}}
-	if p.MaintCanAlloc(4, 0) {
+	if p.MaintCanAlloc(4, 0, 1) {
 		t.Fatal("ineligible log served an allocation")
 	}
 
@@ -981,13 +981,47 @@ func TestMaintCanAllocBoundAware(t *testing.T) {
 		{seq: floor - 3, first: 10, count: 4},
 		{seq: floor - 2, first: 16, count: 2},
 	}}}
-	if !p.MaintCanAlloc(4, 2) {
+	if !p.MaintCanAlloc(4, 2, 1) {
 		t.Fatal("run plus scattered extra not served")
 	}
 	resetMaintProbe(p)
 	p.rpl = []rplSeg{{entries: []rplEntry{{seq: floor - 3, first: 10, count: 4}}}}
-	if p.MaintCanAlloc(4, 2) {
+	if p.MaintCanAlloc(4, 2, 1) {
 		t.Fatal("missing extra pages served anyway")
+	}
+}
+
+// TestMaintCanAllocMultiUnitFrameSlots pins multi-unit ancestor reservation
+// soundness (NodeSizeExp > 0): single-unit scraps must never satisfy a 4-unit
+// ancestor shadow slot, and adjacent pulled RPL runs coalesce before slot counting.
+func TestMaintCanAllocMultiUnitFrameSlots(t *testing.T) {
+	p := maintProbePager(t)
+	const floor = 50
+	p.SetMaintBound(40)
+	defer p.ClearMaintPlacement()
+
+	// One 5-unit run + three 1-unit scraps (total 8 units) CANNOT host a 4-unit
+	// item plus one 4-unit ancestor shadow!
+	resetMaintProbe(p)
+	p.rpl = []rplSeg{{entries: []rplEntry{
+		{seq: floor - 4, first: 10, count: 5},
+		{seq: floor - 3, first: 20, count: 1},
+		{seq: floor - 2, first: 22, count: 1},
+		{seq: floor - 1, first: 24, count: 1},
+	}}}
+	if p.MaintCanAlloc(4, 1, 4) {
+		t.Fatal("5-unit run + three 1-unit scraps falsely admitted (n=4, reserveFrames=1, frameUnits=4)")
+	}
+
+	// Two adjacent 4-unit RPL entries [10,14) and [14,18) coalesce to [10,18) (8 units = 2 slots of 4)
+	// and DO host (n=4, reserveFrames=1, frameUnits=4)!
+	resetMaintProbe(p)
+	p.rpl = []rplSeg{{entries: []rplEntry{
+		{seq: floor - 2, first: 14, count: 4},
+		{seq: floor - 1, first: 10, count: 4},
+	}}}
+	if !p.MaintCanAlloc(4, 1, 4) {
+		t.Fatal("coalesced 8-unit run refused (n=4, reserveFrames=1, frameUnits=4)")
 	}
 }
 

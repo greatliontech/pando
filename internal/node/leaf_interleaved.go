@@ -83,20 +83,21 @@ func widenSuffixBoundsEntry(c *Config, page []byte, e Entry) {
 // Build fills page with as many entries as fit and returns how many it
 // consumed. Suffix bounds, when declared, are recomputed exactly.
 func (l LeafInterleaved) Build(c *Config, page []byte, es []Entry) int {
-	return l.build(c, page, es, nil)
+	return l.build(c, page, es, nil, nil)
 }
 
 // Fit is Build's dry run: how many of es fit one page, sized by the
 // same loop, no page written. lcps is AdjacentLCPs(es) or nil.
 func (l LeafInterleaved) Fit(c *Config, es []Entry, lcps []int) int {
-	return l.build(c, nil, es, lcps)
+	return l.build(c, nil, es, lcps, nil)
 }
 
-// build is the one sizing loop behind Build and Fit: page nil sizes
-// only. lcps, when given, supplies lcp(es[i-1].Key, es[i].Key) at i
-// (index 0 unused) so a caller fitting many suffixes of one set pays
-// the prefix comparisons once.
-func (l LeafInterleaved) build(c *Config, page []byte, es []Entry, lcps []int) int {
+// build is the one sizing loop behind Build, Fit, and BuildLeafGroups:
+// page nil sizes only; groups non-nil overrides uniform c.GroupTarget with
+// explicit per-group entry counts. lcps, when given, supplies
+// lcp(es[i-1].Key, es[i].Key) at i (index 0 unused) so a caller fitting
+// many suffixes of one set pays the prefix comparisons once.
+func (l LeafInterleaved) build(c *Config, page []byte, es []Entry, lcps []int, groups []uint8) int {
 	if page != nil {
 		clear(page[:c.PageSize])
 		putPageType(page, l.Type())
@@ -107,9 +108,10 @@ func (l LeafInterleaved) build(c *Config, page []byte, es []Entry, lcps []int) i
 	ce := c.contentEnd()
 	de := c.contentStart()
 	nR, count, groupCnt, extCnt := 0, 0, 0, 0
+	target := c.GroupTarget
 	var prev []byte
 	for i, e := range es {
-		restart := groupCnt == 0 || groupCnt == c.GroupTarget || e.KeyExt != nil
+		restart := groupCnt == 0 || groupCnt == target || e.KeyExt != nil
 		var s, u, sz int
 		if restart {
 			sz = ivlRestartSize(c, e)
@@ -130,6 +132,11 @@ func (l LeafInterleaved) build(c *Config, page []byte, es []Entry, lcps []int) i
 			break
 		}
 		if restart {
+			if groups != nil && nR < len(groups) && groups[nR] > 0 {
+				target = int(groups[nR])
+			} else {
+				target = c.GroupTarget
+			}
 			if page != nil {
 				putRestart(c, page, nR, de, 1)
 				ivlPutRestart(c, page[de:], e)
@@ -145,7 +152,7 @@ func (l LeafInterleaved) build(c *Config, page []byte, es []Entry, lcps []int) i
 			widenSuffixBoundsEntry(c, page, e)
 		}
 		if e.KeyExt != nil {
-			groupCnt = c.GroupTarget // the singleton closes; the next entry restarts
+			groupCnt = target // the singleton closes; the next entry restarts
 		} else {
 			groupCnt++
 		}

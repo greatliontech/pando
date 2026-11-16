@@ -93,6 +93,8 @@ type Tree struct {
 	chainScratch []node.ChainPage // sidecar-chain read scratch
 	jbufs        [][]byte         // judged-frame copies, one per walk depth (judgedPage)
 	sbuf         []byte           // the judged sidecar copy under a judging walk
+	extHeadBuf   []byte           // judged overflow-head copy for relocation
+	extBodyBuf   []byte           // judged overflow-body copy for relocation
 	tcFn         node.TailCompare // cached t.tc method value (0-alloc comparator argument)
 	tcErr        error            // a parked fault: a comparator's extent read, a retirement's run (park)
 	// skip, while a lenient drop walks, takes what the walk cannot
@@ -186,8 +188,10 @@ type Tree struct {
 	// adjacent common-prefix lengths (node.AdjacentLCPs); weights is
 	// the split pivots' reused buffer of per-item weights
 	// (weightedMedian).
-	lcps    []int
-	weights []int
+	lcps         []int
+	weights      []int
+	groupScratch []uint8
+	clipScratch  []uint8
 
 	dirty bool // root changed by this transaction
 }
@@ -512,10 +516,12 @@ func (t *Tree) poison(err error) error {
 // is the frame's geometry — a node frame is runUnits long, an
 // overflow head one unit.
 func (t *Tree) frame(id node.UnitID, units int) ([]byte, error) {
-	if t.cfg.Checksums {
-		if err := t.r.Verify(id, units); err != nil {
+	if t.cfg.Checksums || t.cfg.Encrypted {
+		b, err := t.r.Frame(id, units)
+		if err != nil {
 			return nil, corruptRead(err)
 		}
+		return b, nil
 	}
 	return t.rawFrame(id, units)
 }
@@ -564,18 +570,11 @@ func (t *Tree) judgedPage(id node.UnitID, depth int) ([]byte, bool, error) {
 // the one copy-and-judge every judged path shares. The copy is
 // returned; the scratch keeps it until the next call.
 func (t *Tree) judgedCopy(scratch *[]byte, id node.UnitID, units int) ([]byte, error) {
-	b, err := t.rawFrame(id, units)
+	buf, err := t.r.ReadJudged((*scratch)[:0], id, units)
 	if err != nil {
-		return nil, err
-	}
-	if cap(*scratch) < len(b) {
-		*scratch = make([]byte, len(b))
-	}
-	buf := (*scratch)[:len(b)]
-	copy(buf, b)
-	if err := t.r.Judge(id, buf); err != nil {
 		return nil, corruptRead(err)
 	}
+	*scratch = buf
 	return buf, nil
 }
 
@@ -768,16 +767,20 @@ func (t *Tree) getPlain(key []byte) (val []byte, ok bool, err error) {
 // Verify of the same frame repeats the check instead of dedup-
 // skipping it.
 func (t *Tree) hintProbe(key []byte) (val []byte, ve *node.ExtentRef, ok, absent bool) {
-	b := t.r.Run(t.hintID, t.runUnits)
-	if b == nil || node.TypeOf(b) != t.leaf.Type() {
-		t.hintMiss++
-		return nil, nil, false, false
-	}
-	if t.cfg.Checksums {
-		if err := t.r.Verify(t.hintID, t.runUnits); err != nil {
+	var b []byte
+	if t.cfg.Checksums || t.cfg.Encrypted {
+		var err error
+		b, err = t.r.Frame(t.hintID, t.runUnits)
+		if err != nil {
 			t.hintMiss++
 			return nil, nil, false, false
 		}
+	} else {
+		b = t.r.Run(t.hintID, t.runUnits)
+	}
+	if b == nil || node.TypeOf(b) != t.leaf.Type() {
+		t.hintMiss++
+		return nil, nil, false, false
 	}
 	v, ve, found, err := t.leaf.Search(&t.cfg, b, key, &t.kb, t.tcFn)
 	if err != nil {

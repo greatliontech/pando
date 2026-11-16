@@ -1,6 +1,9 @@
 package file
 
-import "testing"
+import (
+	"bytes"
+	"testing"
+)
 
 func BenchmarkEncodeMeta(b *testing.B) {
 	var buf [SlotSize]byte
@@ -70,4 +73,99 @@ func BenchmarkRecover(b *testing.B) {
 			b.Fatalf("Recover: err=%v idx=%d seq=%d", err, idx, m.Seq)
 		}
 	}
+}
+
+func BenchmarkEncodeMetaEncrypted(b *testing.B) {
+	key := bytes.Repeat([]byte{0x33}, KeySize)
+	c, err := NewRandomCipher(key)
+	if err != nil {
+		b.Fatal(err)
+	}
+	var buf [EncryptedSlotSize]byte
+	m := Meta{
+		Version:     FormatVersion,
+		UnitSize:    4096,
+		Seq:         42_000,
+		HighWater:   1_048_576,
+		Root:        512,
+		RPLHead:     256,
+		RPLTail:     1024,
+		RPLHeadSkip: 17,
+		Flags:       FlagEncrypted,
+	}
+	b.ReportAllocs()
+	b.SetBytes(EncryptedSlotSize)
+	for b.Loop() {
+		if err := EncodeMetaSlot(buf[:], 0, m, c); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkRecoverEncrypted(b *testing.B) {
+	key := bytes.Repeat([]byte{0x33}, KeySize)
+	c, err := NewRandomCipher(key)
+	if err != nil {
+		b.Fatal(err)
+	}
+	var slotA, slotB [EncryptedSlotSize]byte
+	if err := EncodeMetaSlot(slotA[:], 0, Meta{
+		Version:   FormatVersion,
+		UnitSize:  4096,
+		Seq:       100,
+		HighWater: 4096,
+		Root:      12,
+		Flags:     FlagEncrypted,
+	}, c); err != nil {
+		b.Fatal(err)
+	}
+	if err := EncodeMetaSlot(slotB[:], 1, Meta{
+		Version:   FormatVersion,
+		UnitSize:  4096,
+		Seq:       101,
+		HighWater: 4128,
+		Root:      18,
+		Flags:     FlagEncrypted,
+	}, c); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		m, idx, _, err := RecoverStore(slotA[:], slotB[:], key)
+		if err != nil || idx != 1 || m.Seq != 101 {
+			b.Fatalf("RecoverStore: err=%v idx=%d seq=%d", err, idx, m.Seq)
+		}
+	}
+}
+
+func BenchmarkSealOpenFrame4K(b *testing.B) {
+	key := bytes.Repeat([]byte{0x44}, KeySize)
+	c, err := NewRandomCipher(key)
+	if err != nil {
+		b.Fatal(err)
+	}
+	plain := bytes.Repeat([]byte{0xab}, 4096)
+	ct := make([]byte, 4096)
+	out := make([]byte, 4096)
+	if err := c.SealFrame(ct, plain, 17, 1); err != nil {
+		b.Fatal(err)
+	}
+	b.Run("seal", func(b *testing.B) {
+		b.ReportAllocs()
+		b.SetBytes(4096)
+		for b.Loop() {
+			if err := c.SealFrame(ct, plain, 17, 1); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("open", func(b *testing.B) {
+		b.ReportAllocs()
+		b.SetBytes(4096)
+		for b.Loop() {
+			if err := c.OpenFrame(out, ct, 17, 1); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
 }

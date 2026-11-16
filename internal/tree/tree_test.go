@@ -99,12 +99,12 @@ func (m *memPager) Unit(id node.UnitID) []byte {
 	return m.slice(id, 1)
 }
 
-// Judge is the pager's over this fake: no digests here, so every
-// frame passes — the judged walks are pinned over the real pager.
-func (m *memPager) Judge(id node.UnitID, _ []byte) error { return m.judgeErr[id] }
+func (m *memPager) Readable(first node.UnitID, n int) bool {
+	return m.Run(first, n) != nil
+}
 
 func (m *memPager) Run(first node.UnitID, n int) []byte {
-	if first == 0 || first+node.UnitID(n) > m.next {
+	if n <= 0 || first == 0 || first+node.UnitID(n) > m.next {
 		return nil
 	}
 	// The real pager's per-allocation bound (the dirty slice's clamped
@@ -115,6 +115,69 @@ func (m *memPager) Run(first node.UnitID, n int) []byte {
 		return nil
 	}
 	return m.slice(first, n)
+}
+
+func (m *memPager) Frame(first node.UnitID, n int) ([]byte, error) {
+	if err := m.Verify(first, n); err != nil {
+		return nil, err
+	}
+	b := m.Run(first, n)
+	if b == nil {
+		return nil, fmt.Errorf("unreadable frame %d+%d", first, n)
+	}
+	return b, nil
+}
+
+func (m *memPager) ReadJudged(dst []byte, first node.UnitID, n int) ([]byte, error) {
+	b := m.Run(first, n)
+	if b == nil {
+		return nil, fmt.Errorf("unreadable frame %d+%d", first, n)
+	}
+	if err := m.judgeErr[first]; err != nil {
+		return nil, err
+	}
+	if cap(dst) < len(b) {
+		dst = make([]byte, len(b))
+	} else {
+		dst = dst[:len(b)]
+	}
+	copy(dst, b)
+	return dst, nil
+}
+
+func (m *memPager) ExtentBody(head node.UnitID, _ []byte, length uint64) ([]byte, error) {
+	if length == 0 {
+		return []byte{}, nil
+	}
+	followers, ok := node.ExtentFollowers(length)
+	if !ok {
+		return nil, fmt.Errorf("%w: extent %d: length %d past its run of 0 bytes", ErrCorrupt, head, length)
+	}
+	b := m.Run(head, 1+followers)
+	if b == nil {
+		return nil, fmt.Errorf("%w: extent %d run unreadable", ErrCorrupt, head)
+	}
+	if uint64(len(b)-memUnitSize) < length {
+		return nil, fmt.Errorf("%w: extent %d: length %d past its run of %d bytes", ErrCorrupt, head, length, len(b)-memUnitSize)
+	}
+	return b[memUnitSize : memUnitSize+int(length)], nil
+}
+
+func (m *memPager) ExtentBodyJudged(dst []byte, head node.UnitID, hb []byte, length uint64) ([]byte, error) {
+	b, err := m.ExtentBody(head, hb, length)
+	if err != nil {
+		return nil, err
+	}
+	if jerr := m.judgeErr[head+1]; jerr != nil {
+		return nil, jerr
+	}
+	if cap(dst) < len(b) {
+		dst = make([]byte, len(b))
+	} else {
+		dst = dst[:len(b)]
+	}
+	copy(dst, b)
+	return dst, nil
 }
 
 func (m *memPager) Verify(first node.UnitID, n int) error {
@@ -138,6 +201,9 @@ func (m *memPager) Shadow(id node.UnitID, n int) (node.UnitID, []byte, error) {
 	src := m.Run(id, n)
 	if src == nil {
 		return 0, nil, fmt.Errorf("shadow of unreadable frame %d", id)
+	}
+	if err := m.judgeErr[id]; err != nil {
+		return 0, nil, err
 	}
 	nid, buf := m.AllocFrames(1, n)
 	copy(buf, src)

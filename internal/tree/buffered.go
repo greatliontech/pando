@@ -420,19 +420,21 @@ func (t *Tree) writableSidecar(id node.UnitID, buf []byte, sid node.UnitID) ([]b
 	if b := t.w.Writable(sid, t.runUnits); b != nil {
 		return b, sid, nil
 	}
-	src, err := t.rawFrame(sid, t.runUnits)
-	if err != nil {
-		return nil, 0, err
-	}
-	if node.TypeOf(src) != node.PageBufferSidecar {
-		return nil, 0, fmt.Errorf("%w: page %d type %#x, want %#x", ErrCorrupt, sid, node.TypeOf(src), node.PageBufferSidecar)
+	if !t.cfg.Encrypted {
+		src, err := t.rawFrame(sid, t.runUnits)
+		if err != nil {
+			return nil, 0, err
+		}
+		if node.TypeOf(src) != node.PageBufferSidecar {
+			return nil, 0, fmt.Errorf("%w: page %d type %#x, want %#x", ErrCorrupt, sid, node.TypeOf(src), node.PageBufferSidecar)
+		}
 	}
 	nid, nb, err := t.w.Shadow(sid, t.runUnits)
 	if err != nil {
 		return nil, 0, corruptRead(err)
 	}
-	if err := t.r.Judge(sid, nb); err != nil {
-		return nil, 0, corruptRead(err)
+	if node.TypeOf(nb) != node.PageBufferSidecar {
+		return nil, 0, fmt.Errorf("%w: page %d type %#x, want %#x", ErrCorrupt, sid, node.TypeOf(nb), node.PageBufferSidecar)
 	}
 	if err := node.ValidateSidecar(&t.cfg, nb); err != nil {
 		return nil, 0, t.verdict(sid, err)

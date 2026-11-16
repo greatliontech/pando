@@ -114,7 +114,7 @@ func (db *DB) publishCatEntry(seq uint64, name string, ent catEntry) {
 
 func (db *DB) resetRegistry(t *tree.Tree, root node.UnitID, r tree.PageReader, w tree.PageWriter) {
 	regLeaf, regBranch := tree.RegistryLayouts()
-	cfg := tree.RegistryConfig(db.p.Checksums())
+	cfg := tree.RegistryConfig(db.p.Checksums(), db.p.Encrypted())
 	if w != nil {
 		t.ResetWriter(cfg, regLeaf, regBranch, root, w, &db.regUnits)
 		return
@@ -228,6 +228,7 @@ func (db *DB) nodeConfig(rec tree.RegRecord) node.Config {
 		LeafType:     rec.LeafType,
 		BranchType:   rec.BranchType,
 		Checksums:    db.p.Checksums(),
+		Encrypted:    db.p.Encrypted(),
 		BufferFence:  rec.Policy&tree.PolicyFence != 0,
 		SpillDepth:   int(rec.SpillDepth),
 		DrainFullest: rec.Policy&tree.PolicyDrainFullest != 0,

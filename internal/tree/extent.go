@@ -15,12 +15,6 @@ var le = binary.LittleEndian
 // The overflow head's layout is the node tier's (node.ExtentLenOff
 // and its neighbours); this file writes and reads it through there.
 
-// extFollowers is the follower-unit count for n extent bytes: extent
-// runs are 4 KiB unit-granular for every tree (REQ-format-node-geometry).
-func extFollowers(n uint64) int {
-	return int((n + node.UnitSize - 1) / node.UnitSize)
-}
-
 // writeExtent allocates an overflow run and writes content into it,
 // returning the head page id. The run digest is stamped here — extent
 // bytes are immutable once written — while the head's trailing page
@@ -35,7 +29,7 @@ func (t *Tree) writeExtent(content []byte) node.UnitID {
 	le.PutUint64(hb[node.ExtentLenOff:], uint64(len(content)))
 	n := copy(buf, content)
 	clear(buf[n:]) // deterministic files: no residue past the content
-	if t.cfg.Checksums {
+	if t.cfg.Checksums && !t.cfg.Encrypted {
 		le.PutUint64(hb[node.ExtentRunDigestOff:], xxh3.Hash(buf[:len(content)]))
 	}
 	return head
@@ -44,11 +38,9 @@ func (t *Tree) writeExtent(content []byte) node.UnitID {
 // extent returns the extent bytes behind a head page: borrowed, one
 // contiguous slice. length is the referencing entry's — a mismatch with
 // the head's own is corruption, as is a foreign type byte or a failed
-// run digest. Run digests verify once per committed page version per
-// open; the provider carries the dedup, the hashing happens here where
-// the run layout lives.
+// run digest or AEAD tag.
 func (t *Tree) extent(head node.UnitID, length uint64) ([]byte, error) {
-	verify := t.cfg.Checksums && !t.r.RunVerified(head)
+	verify := t.cfg.Checksums && !t.cfg.Encrypted && !t.r.RunVerified(head)
 	hb, err := t.headPage(head)
 	if err != nil {
 		return nil, err
@@ -56,18 +48,10 @@ func (t *Tree) extent(head node.UnitID, length uint64) ([]byte, error) {
 	if got := node.ExtentLen(hb); got != length {
 		return nil, fmt.Errorf("%w: extent %d length %d, reference says %d", ErrCorrupt, head, got, length)
 	}
-	content := t.r.Run(head+1, extFollowers(length))
-	if content == nil {
-		return nil, fmt.Errorf("%w: extent %d run unreadable", ErrCorrupt, head)
+	content, err := t.r.ExtentBody(head, hb, length)
+	if err != nil {
+		return nil, corruptRead(err)
 	}
-	// A length near the top of its range rounds to fewer followers
-	// than it covers; the run read must hold every byte the length
-	// names, or both the head and the reference rotted to the same
-	// impossible length.
-	if uint64(len(content)) < length {
-		return nil, fmt.Errorf("%w: extent %d: length %d past its run of %d bytes", ErrCorrupt, head, length, len(content))
-	}
-	content = content[:length]
 	if verify {
 		if err := node.VerifyRunDigest(hb, content); err != nil {
 			return nil, fmt.Errorf("extent %d: %w", head, err)
@@ -75,6 +59,36 @@ func (t *Tree) extent(head node.UnitID, length uint64) ([]byte, error) {
 		t.r.MarkRunVerified(head)
 	}
 	return content, nil
+}
+
+// judgedExtent copies and re-verifies (or directly decrypts and
+// authenticates) an extent run's head and follower payload into private
+// buffers, bypassing per-version read and plaintext caches so relocation
+// walks (CompactStep / DefragStep) never launder post-open storage rot.
+func (t *Tree) judgedExtent(head node.UnitID, length uint64) ([]byte, error) {
+	hb, err := t.judgedCopy(&t.extHeadBuf, head, 1)
+	if err != nil {
+		return nil, err
+	}
+	if node.TypeOf(hb) != node.PageOverflowHead {
+		return nil, fmt.Errorf("%w: page %d type %#x, want %#x", ErrCorrupt, head, node.TypeOf(hb), node.PageOverflowHead)
+	}
+	if got := node.ExtentLen(hb); got != length {
+		return nil, fmt.Errorf("%w: extent %d length %d, reference says %d", ErrCorrupt, head, got, length)
+	}
+	data, err := t.r.ExtentBodyJudged(t.extBodyBuf[:0], head, hb, length)
+	if err != nil {
+		return nil, corruptRead(err)
+	}
+	if t.cfg.Checksums && !t.cfg.Encrypted {
+		if err := node.VerifyRunDigest(hb, data); err != nil {
+			return nil, fmt.Errorf("extent %d: %w", head, err)
+		}
+	}
+	if cap(data) <= node.MaxPageSize {
+		t.extBodyBuf = data[:0]
+	}
+	return data, nil
 }
 
 // keyTail returns an overflow key's bytes past the resident cut.
@@ -126,7 +140,8 @@ func (t *Tree) tc(ref node.KeyExtentRef, keyTail []byte) int {
 // freed carries the extent's byte length (for key extents, the bytes
 // past the resident cut — what the head's Len field holds).
 func (t *Tree) retireExtent(freed node.ExtentRef) {
-	n := 1 + extFollowers(freed.Len)
+	followers, ok := node.ExtentFollowers(freed.Len)
+	n := 1 + followers
 	// The run is retired by a length two places agree on: the
 	// reference's and the head's. A reference rotted after its
 	// verification to a longer, still readable run would otherwise
@@ -134,19 +149,20 @@ func (t *Tree) retireExtent(freed node.ExtentRef) {
 	// freed; a run past the readable extent is a count no retirement
 	// could finish. Either is the structure's verdict, parked for the
 	// operation to surface.
-	if n <= 0 || t.r.Run(freed.Page, n) == nil {
-		t.refuseRun(freed.Page, max(n, 0), fmt.Errorf("%w: extent %d: a run of %d units is not readable", ErrCorrupt, freed.Page, n))
+	if !ok || !t.r.Readable(freed.Page, n) {
+		units := 0
+		if ok {
+			units = n
+		}
+		t.refuseRun(freed.Page, units, fmt.Errorf("%w: extent %d: a run of %d bytes is not readable", ErrCorrupt, freed.Page, freed.Len))
 		return
 	}
-	// On a checksummed store every retiring path reads its references
-	// from a judged copy of the frame (the shadow's digest, the drop
-	// walk's and the relocation's judged pages), so the reference is
-	// vouched for; without checksums only the head's agreement can
-	// vouch for it, at one head read per retired extent. The
-	// confinement rests on the tree's Checksums being the store's —
-	// the one flag the provider's Judge keys off — which every
-	// configuration derives from the pager's.
-	if !t.cfg.Checksums {
+	// On a checksummed or encrypted store every retiring path reads its
+	// references from a judged copy of the frame (the shadow's digest or
+	// AEAD tag, the drop walk's and the relocation's judged pages), so
+	// the reference is vouched for; without either only the head's
+	// agreement can vouch for it, at one head read per retired extent.
+	if !t.cfg.Checksums && !t.cfg.Encrypted {
 		hb, err := t.headPage(freed.Page)
 		if err != nil {
 			t.refuseRun(freed.Page, n, err)

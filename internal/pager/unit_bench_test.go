@@ -33,14 +33,18 @@ func benchComb(p *Pager, region, stride, width node.UnitID) {
 }
 
 func reportPool(b *testing.B, p *Pager) {
-	_, total := p.maintWindow(1)
-	b.ReportMetric(float64(total), "servable-units")
-	runs := 0
+	p.poolNorm()
+	total, runs := 0, 0
 	for _, r := range p.poolRuns() {
 		if r.n != 0 {
 			runs++
+			p.servableSubranges(r.first, r.n, func(s, e node.UnitID) bool {
+				total += int(e - s)
+				return true
+			})
 		}
 	}
+	b.ReportMetric(float64(total), "servable-units")
 	b.ReportMetric(float64(runs), "pool-runs")
 }
 
@@ -189,7 +193,7 @@ func BenchmarkUnitJudgeWalk(b *testing.B) {
 			benchFragmentedPool(p)
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
-				p.MaintCanAllocPooled(units, 0)
+				p.MaintCanAllocPooled(units, 0, 1)
 			}
 			b.StopTimer()
 			reportPool(b, p)
