@@ -77,6 +77,7 @@ type loader struct {
 
 	levels []*loadLevel
 	prev   []byte // last key seen (order check), copied
+	sepBuf []byte // transient separator scratch copied into parent arena
 	count  int    // keys consumed
 }
 
@@ -94,11 +95,16 @@ type loadLevel struct {
 	// pages are built once, not provisionally rebuilt.
 	ratio float64
 
+	arena    []byte
+	arenaAlt []byte
+	raw      int
+
 	// Level 0. Keys and inline values are copied into arena; entries
-	// reference it. A finalized page's remainder moves to a fresh arena.
-	ents  []node.Entry
-	arena []byte
-	raw   int
+	// reference it. A finalized page's remainder moves to arenaAlt and
+	// swaps without reallocating.
+	ents       []node.Entry
+	entsAlt    []node.Entry
+	lastKeyBuf []byte
 	// The last entry of the previously finalized leaf and the first of
 	// the current one, copied: they derive the separator between them.
 	lastPrev node.Entry
@@ -107,7 +113,8 @@ type loadLevel struct {
 	// Levels >= 1: seps[0] is the page's below-first child, its Key the
 	// separator the page promotes to the parent (nil for the level's
 	// first page); seps[1:] are the page's separators.
-	seps []node.Sep
+	seps    []node.Sep
+	sepsAlt []node.Sep
 }
 
 func (ld *loader) run(next func() (key, val []byte, ok bool, err error)) (node.UnitID, error) {
@@ -249,23 +256,36 @@ func (l *loadLevel) nextTarget(pageSize, consumedRaw int) {
 }
 
 // finalizeLeaf closes level 0's page over its first n pending entries:
-// promotes the leaf to level 1 and carries the remainder into a fresh
-// pending set.
+// promotes the leaf to level 1 and carries the remainder into the
+// alternate arena and entry slice.
 func (ld *loader) finalizeLeaf(n int) error {
 	l := ld.levels[0]
 	if err := ld.promote(0, l.ents[0], l.pageID); err != nil {
 		return err
 	}
-	// The last entry of this page must outlive the arena swap below:
-	// copy its bytes.
+	// The last entry's key must outlive the arena swap below (separator
+	// derivation inspects only Key and KeyExt).
 	last := l.ents[n-1]
-	last.Key = append([]byte(nil), last.Key...)
-	last.Val = append([]byte(nil), last.Val...)
+	l.lastKeyBuf = append(l.lastKeyBuf[:0], last.Key...)
+	if l.lastKeyBuf == nil {
+		l.lastKeyBuf = []byte{}
+	}
+	last.Key = l.lastKeyBuf
+	last.Val = nil
 	l.lastPrev, l.havePrev = last, true
 	consumed := l.raw
-	rest := make([]node.Entry, len(l.ents)-n)
+	rem := len(l.ents) - n
+	rest := l.entsAlt[:0]
+	if cap(rest) < rem {
+		rest = make([]node.Entry, rem)
+	} else {
+		rest = rest[:rem]
+	}
 	copy(rest, l.ents[n:])
-	arena := make([]byte, 0, len(l.arena)/2+4096)
+	arena := l.arenaAlt[:0]
+	if cap(arena) == 0 {
+		arena = make([]byte, 0, max(len(l.arena)/2+4096, ld.t.cfg.PageSize*2))
+	}
 	l.raw = 0
 	for i := range rest {
 		e := &rest[i]
@@ -280,7 +300,9 @@ func (ld *loader) finalizeLeaf(n int) error {
 		l.raw += len(e.Key) + len(e.Val) + 16
 	}
 	consumed -= l.raw
-	l.ents, l.arena = rest, arena
+	clear(l.ents)
+	l.ents, l.entsAlt = rest, l.ents[:0]
+	l.arena, l.arenaAlt = arena, l.arena[:0]
 	l.nextTarget(ld.t.cfg.PageSize, consumed)
 	l.page, l.pageID = nil, 0
 	return nil
@@ -296,10 +318,11 @@ func (ld *loader) promote(lv int, first node.Entry, id node.UnitID) error {
 	if lv == 0 {
 		l := ld.levels[0]
 		if l.havePrev {
-			s, err := ld.t.separator(l.lastPrev, first)
+			s, err := ld.t.separatorInto(ld.sepBuf[:0], l.lastPrev, first)
 			if err != nil {
 				return err
 			}
+			ld.sepBuf = s.Key[:0]
 			sep = s
 		}
 	} else {
@@ -318,6 +341,14 @@ func (ld *loader) addSep(lv int, s node.Sep) error {
 		ld.levels = append(ld.levels, &loadLevel{target: ld.t.cfg.PageSize})
 	}
 	l := ld.levels[lv]
+	if s.Key != nil {
+		if cap(l.arena) == 0 {
+			l.arena = make([]byte, 0, ld.t.cfg.PageSize*2)
+		}
+		ko := len(l.arena)
+		l.arena = append(l.arena, s.Key...)
+		s.Key = l.arena[ko:len(l.arena):len(l.arena)]
+	}
 	l.seps = append(l.seps, s)
 	l.raw += len(s.Key) + 24
 	for l.raw >= l.target && len(l.seps) > 1 {
@@ -365,14 +396,32 @@ func (ld *loader) finalizeBranch(lv, n int) error {
 		return err
 	}
 	consumed := l.raw
-	rest := make([]node.Sep, len(l.seps)-(n+1))
+	rem := len(l.seps) - (n + 1)
+	rest := l.sepsAlt[:0]
+	if cap(rest) < rem {
+		rest = make([]node.Sep, rem)
+	} else {
+		rest = rest[:rem]
+	}
 	copy(rest, l.seps[n+1:])
-	l.seps = rest
+	arena := l.arenaAlt[:0]
+	if cap(arena) == 0 {
+		arena = make([]byte, 0, ld.t.cfg.PageSize*2)
+	}
 	l.raw = 0
-	for _, s := range rest {
+	for i := range rest {
+		s := &rest[i]
+		if s.Key != nil {
+			ko := len(arena)
+			arena = append(arena, s.Key...)
+			s.Key = arena[ko:len(arena):len(arena)]
+		}
 		l.raw += len(s.Key) + 24
 	}
 	consumed -= l.raw
+	clear(l.seps)
+	l.seps, l.sepsAlt = rest, l.seps[:0]
+	l.arena, l.arenaAlt = arena, l.arena[:0]
 	l.nextTarget(ld.t.cfg.PageSize, consumed)
 	l.page, l.pageID = nil, 0
 	return nil

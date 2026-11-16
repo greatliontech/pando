@@ -692,6 +692,7 @@ func (l LeafInterleaved) Delete(c *Config, page []byte, sc *Scratch, key []byte,
 			groupEnd = cu2.end
 		}
 		delta := len(nb) - (groupEnd - start)
+		sc.nb = nb[:0]
 		// Provably shrinking (delta = s - kl_del - vl_del - 9 < 0); the
 		// check is a cheap belt kept for symmetry with the growing paths.
 		if dataEnd+delta > ce-restartSize*nR {
@@ -701,7 +702,6 @@ func (l LeafInterleaved) Delete(c *Config, page []byte, sc *Scratch, key []byte,
 		copy(page[start:], nb)
 		bumpRestartCnt(c, page, j, -1)
 		putHeader(page, pageCount(page)-1, nR, dataEnd+delta, extCnt-len(freed))
-		sc.nb = nb[:0]
 		return freed, true, nil
 
 	case cu.idx == cnt-1:
@@ -725,6 +725,7 @@ func (l LeafInterleaved) Delete(c *Config, page []byte, sc *Scratch, key []byte,
 		sc.uns = append(sc.uns, cu.p[cu.off+9:cu.off+9+cu.u]...)
 		nb := append(sc.nb[:0], sc.tmp[:ivlWriteDeltaRaw(sc.tmp, sN, sc.uns, cu.val(), cu.valExt)]...)
 		delta := len(nb) - (cu.end - start)
+		sc.nb = nb[:0]
 		if dataEnd+delta > ce-restartSize*nR {
 			return nil, false, nil
 		}
@@ -732,7 +733,6 @@ func (l LeafInterleaved) Delete(c *Config, page []byte, sc *Scratch, key []byte,
 		copy(page[start:], nb)
 		bumpRestartCnt(c, page, j, -1)
 		putHeader(page, pageCount(page)-1, nR, dataEnd+delta, extCnt-len(freed))
-		sc.nb = nb[:0]
 		return freed, true, nil
 	}
 }
@@ -741,9 +741,9 @@ func (l LeafInterleaved) Delete(c *Config, page []byte, sc *Scratch, key []byte,
 // reference through sc.val when needed.
 func encStoredVal(sc *Scratch, e Entry) ([]byte, bool) {
 	if e.ValExt != nil {
-		sc.val = sc.val[:0]
-		sc.val = append(sc.val, make([]byte, valExtSize)...)
-		putValExt(sc.val, *e.ValExt)
+		var raw [valExtSize]byte
+		putValExt(raw[:], *e.ValExt)
+		sc.val = append(sc.val[:0], raw[:]...)
 		return sc.val, true
 	}
 	return e.Val, false
@@ -819,6 +819,7 @@ func (l LeafInterleaved) Insert(c *Config, page []byte, sc *Scratch, e Entry, tc
 		delta = len(nb) - (cu.end - spliceEnd)
 		spliceEnd = cu.end
 	}
+	sc.nb = nb[:0]
 	if dataEnd+delta > ce-restartSize*nR {
 		return false, nil
 	}
@@ -827,7 +828,6 @@ func (l LeafInterleaved) Insert(c *Config, page []byte, sc *Scratch, e Entry, tc
 	copy(page[start:], nb)
 	bumpRestartCnt(c, page, j, 1)
 	putHeader(page, pageCount(page)+1, nR, dataEnd+delta, ExtentCount(page)+b2i(vx))
-	sc.nb = nb[:0]
 	widenSuffixBoundsEntry(c, page, e)
 	return true, nil
 }
@@ -862,6 +862,7 @@ func (l LeafInterleaved) insertAtGroupHead(c *Config, page []byte, sc *Scratch, 
 		groupEnd = cu2.end
 	}
 	delta := len(nb) - (groupEnd - start)
+	sc.nb = nb[:0]
 	if dataEnd+delta > ce-restartSize*nR {
 		return false, nil
 	}
@@ -869,7 +870,6 @@ func (l LeafInterleaved) insertAtGroupHead(c *Config, page []byte, sc *Scratch, 
 	copy(page[start:], nb)
 	bumpRestartCnt(c, page, j, 1)
 	putHeader(page, pageCount(page)+1, nR, dataEnd+delta, ExtentCount(page)+b2i(vx))
-	sc.nb = nb[:0]
 	widenSuffixBoundsEntry(c, page, e)
 	return true, nil
 }

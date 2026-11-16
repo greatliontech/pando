@@ -3900,12 +3900,12 @@ func rotOverflowFollower(t *testing.T, path string, fill byte) {
 	t.Fatalf("no overflow run holding %#x found", fill)
 }
 
-// TestRetainedGroupHandleRefusesForever pins the lifetime clause's
-// never-pooled case: a tree handle kept out of a scoped closure that
-// ran in a partitioned batch is released with the group's transaction
-// when the batch folds, and refuses by panic on every later use in
-// every build — the group transaction is built fresh and never
-// reissued, so nothing ever revives the stale reference.
+// TestRetainedGroupHandleRefusesForever pins REQ-batch-handle-lifetime
+// on partitioned scoped updates: a tree handle kept out of a group
+// closure is nil-poisoned when the group's transaction releases after
+// the fold, so post-closure use panics until a later parallel batch
+// reuses the pooled handle (and panics deterministically forever under
+// -race, where handles are never pooled).
 func TestRetainedGroupHandleRefusesForever(t *testing.T) {
 	db, _ := openTemp(t, Options{})
 	defer db.Close()
@@ -4509,15 +4509,14 @@ func TestWarmViewZeroAllocs(t *testing.T) {
 	defer db.Close()
 
 	shapes := []struct {
-		name  string
-		cfg   TreeConfig
-		n     int
-		plain bool
+		name string
+		cfg  TreeConfig
+		n    int
 	}{
-		{"plain-ivl", TreeConfig{SuffixWidth: 8, Leaf: LeafInterleaved, Branch: BranchPlain}, 600, true},
-		{"plain-seg", TreeConfig{SuffixWidth: 8, Leaf: LeafSegregated, Branch: BranchSegregated}, 600, true},
-		{"buffered", TreeConfig{SuffixWidth: 8, Leaf: LeafSegregated, Branch: BranchBuffered, BufferFence: true}, 600, false},
-		{"buffered-sidecar", TreeConfig{SuffixWidth: 8, Leaf: LeafSegregated, Branch: BranchBuffered, BufferFence: true, SidecarDepth: 2}, 1500, false},
+		{"plain-ivl", TreeConfig{SuffixWidth: 8, Leaf: LeafInterleaved, Branch: BranchPlain}, 600},
+		{"plain-seg", TreeConfig{SuffixWidth: 8, Leaf: LeafSegregated, Branch: BranchSegregated}, 600},
+		{"buffered", TreeConfig{SuffixWidth: 8, Leaf: LeafSegregated, Branch: BranchBuffered, BufferFence: true}, 600},
+		{"buffered-sidecar", TreeConfig{SuffixWidth: 8, Leaf: LeafSegregated, Branch: BranchBuffered, BufferFence: true, SidecarDepth: 2}, 1500},
 	}
 	for _, s := range shapes {
 		if err := db.Update(func(tx *Tx) error {
@@ -4588,15 +4587,13 @@ func TestWarmViewZeroAllocs(t *testing.T) {
 						_ = c.Key()
 						c.Next()
 					}
-					if s.plain {
-						c.SetSuffixBounds(nil, nil)
-						if !c.First() || !c.Last() || !c.SeekLT(probeB) {
-							return fmt.Errorf("plain positioning failed")
-						}
-						for step := 0; step < 40 && c.Valid(); step++ {
-							_ = c.Key()
-							c.Prev()
-						}
+					c.SetSuffixBounds(nil, nil)
+					if !c.First() || !c.Last() || !c.SeekLT(probeB) {
+						return fmt.Errorf("reverse positioning failed")
+					}
+					for step := 0; step < 40 && c.Valid(); step++ {
+						_ = c.Key()
+						c.Prev()
 					}
 					return c.Err()
 				}); err != nil {

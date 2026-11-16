@@ -780,6 +780,7 @@ func (l LeafSegregated) Delete(c *Config, page []byte, sc *Scratch, key []byte, 
 		sc.uns = append(sc.uns[:0], sc.del[sN:cu.s]...)
 		sc.uns = append(sc.uns, cu.uns()...)
 		nb := append(sc.nb[:0], sc.tmp[:segWriteDeltaRaw(sc.tmp, sN, sc.uns, cu.voff, cu.valExt)]...)
+		sc.nb = nb[:0]
 		delta := len(nb) - (cu.end - start)
 		if dataEnd+delta > vb {
 			return nil, false, nil
@@ -788,7 +789,6 @@ func (l LeafSegregated) Delete(c *Config, page []byte, sc *Scratch, key []byte, 
 		copy(page[start:], nb)
 		bumpRestartCnt(c, page, j, -1)
 		putHeader(page, pageCount(page)-1, nR, dataEnd+delta, extCnt-len(freed))
-		sc.nb = nb[:0]
 	}
 
 	// Value region: close the hole, then absorb the freed table slot.
@@ -811,8 +811,9 @@ func (l LeafSegregated) Delete(c *Config, page []byte, sc *Scratch, key []byte, 
 func segEncContent(sc *Scratch, e Entry) []byte {
 	sc.val = sc.val[:0]
 	if e.ValExt != nil {
-		sc.val = append(sc.val, make([]byte, valExtSize)...)
-		putValExt(sc.val, *e.ValExt)
+		var raw [valExtSize]byte
+		putValExt(raw[:], *e.ValExt)
+		sc.val = append(sc.val, raw[:]...)
 	} else {
 		sc.val = append(sc.val, e.Val...)
 	}
@@ -874,6 +875,7 @@ func (l LeafSegregated) Insert(c *Config, page []byte, sc *Scratch, e Entry, tc 
 		s1 := lcp(e.Key, sc.del)
 		nb = append(nb, sc.tmp[:segWriteDeltaRaw(sc.tmp, s1, sc.del[s1:], voffAt, cu.valExt)]...)
 		delta := len(nb) - (cu.end - start)
+		sc.nb = nb[:0]
 		if dataEnd+delta+vlen > vb {
 			return false, nil
 		}
@@ -883,7 +885,6 @@ func (l LeafSegregated) Insert(c *Config, page []byte, sc *Scratch, e Entry, tc 
 		copy(page[start:], nb)
 		bumpRestartCnt(c, page, 0, 1)
 		putHeader(page, pageCount(page)+1, nR, dataEnd+delta, ExtentCount(page)+b2i(e.ValExt != nil))
-		sc.nb = nb[:0]
 		segOpenValueHole(page, content, voffAt, vb)
 		widenSuffixBoundsEntry(c, page, e)
 		return true, nil
@@ -926,6 +927,7 @@ func (l LeafSegregated) Insert(c *Config, page []byte, sc *Scratch, e Entry, tc 
 		delta = len(nb) - (cu.end - spliceEnd)
 		spliceEnd = cu.end
 	}
+	sc.nb = nb[:0]
 	if dataEnd+delta+vlen > vb {
 		return false, nil
 	}
@@ -937,7 +939,6 @@ func (l LeafSegregated) Insert(c *Config, page []byte, sc *Scratch, e Entry, tc 
 	copy(page[start:], nb)
 	bumpRestartCnt(c, page, j, 1)
 	putHeader(page, pageCount(page)+1, nR, dataEnd+delta, ExtentCount(page)+b2i(e.ValExt != nil))
-	sc.nb = nb[:0]
 	segOpenValueHole(page, content, voffAt, vb)
 	widenSuffixBoundsEntry(c, page, e)
 	return true, nil

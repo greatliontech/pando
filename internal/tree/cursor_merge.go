@@ -85,12 +85,26 @@ type mergeCursor struct {
 	decodeSink   func(k, v []byte, ke *node.KeyExtentRef, ve *node.ExtentRef)
 	logBuf       []byte
 	predScratch  []byte
+	predBest     []byte
+	predHaveBest bool
+	predBound    []byte
+	predMsgs     []node.Msg
+	predKB       []byte
+	predFull     []byte
+	predLeafBest []byte
+	predLeafHave bool
+	predLeafFail bool
+	predLeafSfx  bool
+	predLeafW    int
+	predLeafBnd  []byte
+	predLeafSink func(k, v []byte, ke *node.KeyExtentRef, ve *node.ExtentRef)
 	sfx          *suffixFilter
 }
 
 func (m *mergeCursor) reset(t *Tree) {
 	if m.decodeSink == nil {
 		m.decodeSink = m.onGroupEntry
+		m.predLeafSink = m.onPredGroupEntry
 	}
 	m.t, m.gen = t, t.gen
 	m.lv = m.lv[:0]
@@ -119,6 +133,8 @@ func (m *mergeCursor) releasePages() {
 	m.lv = m.lv[:0]
 	clear(m.ents[:cap(m.ents)])
 	m.ents = m.ents[:0]
+	clear(m.predMsgs[:cap(m.predMsgs)])
+	m.predMsgs = m.predMsgs[:0]
 	m.leafID, m.leafPage = 0, nil
 	m.val, m.ve = nil, nil
 	m.t = nil
@@ -794,14 +810,24 @@ func (m *mergeCursor) backStep(bound []byte) bool {
 			if m.err != nil {
 				return false
 			}
-			bound = k
+			if len(k) == 0 {
+				bound = emptyKey
+			} else {
+				m.predBound = append(m.predBound[:0], k...)
+				bound = m.predBound
+			}
 			continue
 		}
 		if bytes.Equal(m.key, k) {
 			return true
 		}
 		// position landed beyond k: k is delete-masked. Step below it.
-		bound = k
+		if len(k) == 0 {
+			bound = emptyKey
+		} else {
+			m.predBound = append(m.predBound[:0], k...)
+			bound = m.predBound
+		}
 	}
 }
 
@@ -809,120 +835,129 @@ func (m *mergeCursor) backStep(bound []byte) bool {
 // in ANY source (leaf entry or message, live or masked); ok=false when
 // none.
 func (m *mergeCursor) predCandidate(bound []byte) ([]byte, bool) {
-	var best []byte
-	haveBest := false // presence, not nil-ness: the empty key is a candidate
-	var rec func(id node.UnitID, depth int) bool
-	rec = func(id node.UnitID, depth int) bool {
-		if depth > maxDepth {
-			m.fail(errCorruptDepth)
-			return false
-		}
-		b, isLeaf, ok := m.nodeOf(id)
-		if !ok {
-			return false
-		}
-		if m.sfxActive() && !m.sfx.matchPage(&m.t.cfg, b) {
-			return true
-		}
-		if isLeaf {
-			if k, found := m.leafPred(id, b, bound); found {
-				if !haveBest || bytes.Compare(k, best) > 0 {
-					best, haveBest = k, true
-				}
-			}
-			return m.err == nil
-		}
-		// Branch: messages below bound, then the child covering the
-		// bound's predecessor range (and, if its subtree yields
-		// nothing, earlier children). A sidecar-extended buffer scans
-		// through its merged view — both runs are key-sorted, so the
-		// first key below the bound is the greatest either run holds.
-		run, verr := m.t.bufferedRun(id, b)
-		if verr != nil {
-			m.fail(verr)
-			return false
-		}
-		sfxOn := m.sfxActive()
-		w := m.t.cfg.SuffixWidth
-		for i := run.Len() - 1; i >= 0; i-- {
-			msg, err := run.At(i)
-			if err != nil {
-				m.fail(err)
-				return false
-			}
-			if msg.Op != opPut && msg.Op != opDel {
-				m.fail(errUnknownOp(msg.Op))
-				return false
-			}
-			if sfxOn && !m.sfx.matchKey(w, msg.Key) {
-				continue
-			}
-			k := msg.Key
-			if bound == nil || bytes.Compare(k, bound) < 0 {
-				if !haveBest || bytes.Compare(k, best) > 0 {
-					best, haveBest = append([]byte{}, k...), true
-				}
-				break // run is sorted: the first matching message below bound is the greatest
-			}
-		}
-		// Walk children right-to-left starting at the one covering
-		// bound; once a scanned child's low is at or below the best
-		// candidate, no earlier child can improve on it. Children and
-		// lows resolve lazily through SepAt — the scan usually touches
-		// one or two children, and materializing every separator here
-		// was the backward step's dominant cost.
-		nsep := m.t.branch.SepCount(&m.t.cfg, b)
-		start := nsep
-		if bound != nil {
-			idx, _, err := m.t.branch.DescendIdx(&m.t.cfg, b, bound, m.t.tcFn)
-			if err != nil {
-				m.fail(m.t.verdict(id, err))
-				return false
-			}
-			// Early surfacing only — a conservative tie can merely
-			// ENLARGE idx (equal keeps a separator eligible), and a
-			// larger start adds scanned children whose boundary reads
-			// (fullSepLowInto) hit the same corrupt extent loudly. The
-			// guard turns that late loud failure into an immediate one.
-			if err := m.t.checkTC(); err != nil {
-				m.fail(err)
-				return false
-			}
-			// idx+1 may name a child whose low equals bound exactly:
-			// its subtree holds nothing below bound, the scan just
-			// passes through it.
-			start = idx + 1
-		}
-		for i := start; i >= 0; i-- {
-			kid, ok := m.childPtrAt(id, b, i)
-			if !ok || !rec(kid, depth+1) {
-				return false
-			}
-			if haveBest {
-				if i == 0 {
-					break
-				}
-				low, lok := m.fullSepLowInto(id, b, i-1, m.predScratch)
-				if !lok {
-					return false
-				}
-				if cap(low) > cap(m.predScratch) {
-					m.predScratch = low[:0]
-				}
-				if bytes.Compare(best, low) >= 0 {
-					break
-				}
-			}
-		}
-		return true
-	}
 	if m.t.root == 0 {
 		return nil, false
 	}
-	if !rec(m.t.root, 0) {
+	m.predHaveBest = false
+	if m.predBest == nil {
+		m.predBest = []byte{}
+	} else {
+		m.predBest = m.predBest[:0]
+	}
+	if !m.predRec(m.t.root, 0, bound) {
 		return nil, false
 	}
-	return best, haveBest
+	return m.predBest, m.predHaveBest
+}
+
+func (m *mergeCursor) predRec(id node.UnitID, depth int, bound []byte) bool {
+	if depth > maxDepth {
+		m.fail(errCorruptDepth)
+		return false
+	}
+	b, isLeaf, ok := m.nodeOf(id)
+	if !ok {
+		return false
+	}
+	if m.sfxActive() && !m.sfx.matchPage(&m.t.cfg, b) {
+		return true
+	}
+	if isLeaf {
+		if k, found := m.leafPred(id, b, bound); found {
+			if !m.predHaveBest || bytes.Compare(k, m.predBest) > 0 {
+				m.predBest = append(m.predBest[:0], k...)
+				m.predHaveBest = true
+			}
+		}
+		return m.err == nil
+	}
+	// Branch: messages below bound, then the child covering the
+	// bound's predecessor range (and, if its subtree yields
+	// nothing, earlier children). A sidecar-extended buffer scans
+	// through its merged view — both runs are key-sorted, so the
+	// first key below the bound is the greatest either run holds.
+	run, verr := m.t.bufferedRunInto(id, b, m.predMsgs[:0])
+	if verr != nil {
+		m.fail(verr)
+		return false
+	}
+	if run.msgs != nil {
+		m.predMsgs = run.msgs[:0]
+	}
+	sfxOn := m.sfxActive()
+	w := m.t.cfg.SuffixWidth
+	for i := run.Len() - 1; i >= 0; i-- {
+		msg, err := run.At(i)
+		if err != nil {
+			m.fail(err)
+			return false
+		}
+		if msg.Op != opPut && msg.Op != opDel {
+			m.fail(errUnknownOp(msg.Op))
+			return false
+		}
+		if sfxOn && !m.sfx.matchKey(w, msg.Key) {
+			continue
+		}
+		k := msg.Key
+		if bound == nil || bytes.Compare(k, bound) < 0 {
+			if !m.predHaveBest || bytes.Compare(k, m.predBest) > 0 {
+				m.predBest = append(m.predBest[:0], k...)
+				m.predHaveBest = true
+			}
+			break // run is sorted: the first matching message below bound is the greatest
+		}
+	}
+	// Walk children right-to-left starting at the one covering
+	// bound; once a scanned child's low is at or below the best
+	// candidate, no earlier child can improve on it. Children and
+	// lows resolve lazily through SepAt — the scan usually touches
+	// one or two children, and materializing every separator here
+	// was the backward step's dominant cost.
+	nsep := m.t.branch.SepCount(&m.t.cfg, b)
+	start := nsep
+	if bound != nil {
+		idx, _, err := m.t.branch.DescendIdx(&m.t.cfg, b, bound, m.t.tcFn)
+		if err != nil {
+			m.fail(m.t.verdict(id, err))
+			return false
+		}
+		// Early surfacing only — a conservative tie can merely
+		// ENLARGE idx (equal keeps a separator eligible), and a
+		// larger start adds scanned children whose boundary reads
+		// (fullSepLowInto) hit the same corrupt extent loudly. The
+		// guard turns that late loud failure into an immediate one.
+		if err := m.t.checkTC(); err != nil {
+			m.fail(err)
+			return false
+		}
+		// idx+1 may name a child whose low equals bound exactly:
+		// its subtree holds nothing below bound, the scan just
+		// passes through it.
+		start = idx + 1
+	}
+	for i := start; i >= 0; i-- {
+		kid, ok := m.childPtrAt(id, b, i)
+		if !ok || !m.predRec(kid, depth+1, bound) {
+			return false
+		}
+		if m.predHaveBest {
+			if i == 0 {
+				break
+			}
+			low, lok := m.fullSepLowInto(id, b, i-1, m.predScratch)
+			if !lok {
+				return false
+			}
+			if cap(low) > cap(m.predScratch) {
+				m.predScratch = low[:0]
+			}
+			if bytes.Compare(m.predBest, low) >= 0 {
+				break
+			}
+		}
+	}
+	return true
 }
 
 // leafPred returns the greatest leaf entry strictly below bound (the
@@ -958,57 +993,66 @@ func (m *mergeCursor) leafPred(id node.UnitID, b []byte, bound []byte) ([]byte, 
 	}
 	sfxOn := m.sfxActive()
 	w := m.t.cfg.SuffixWidth
-	scan := func(g int) ([]byte, bool) {
-		var kb []byte
-		var best []byte
-		haveBest := false // presence, not nil-ness
-		failed := false
-		derr := m.t.leaf.DecodeGroup(&m.t.cfg, b, g, &kb, func(k, v []byte, ke *node.KeyExtentRef, ve *node.ExtentRef) {
-			if failed {
-				return
-			}
-			full := k
-			if ke != nil {
-				tail, err := m.t.keyTail(*ke)
-				if err != nil {
-					m.fail(err)
-					failed = true
-					return
-				}
-				full = append(bytes.Clone(k), tail...)
-			}
-			if sfxOn && !m.sfx.matchKey(w, full) {
-				return
-			}
-			if (bound == nil || bytes.Compare(full, bound) < 0) && (!haveBest || bytes.Compare(full, best) > 0) {
-				// A non-nil copy even of the empty key: callers feed
-				// the candidate back as a bound, where nil means
-				// unbounded. Keys decoded from pages are never nil
-				// today; the copy makes that independent of the source.
-				best, haveBest = append([]byte{}, full...), true
-			}
-		})
-		if derr != nil {
-			m.fail(m.t.verdict(id, derr))
-			return nil, false
-		}
-		return best, haveBest && !failed
-	}
 	if sfxOn {
 		for j := g; j >= 0; j-- {
-			if k, ok := scan(j); ok || m.err != nil {
+			if k, ok := m.scanLeafPredGroup(id, b, j, bound, sfxOn, w); ok || m.err != nil {
 				return k, ok
 			}
 		}
 		return nil, false
 	}
-	if k, ok := scan(g); ok || m.err != nil {
+	if k, ok := m.scanLeafPredGroup(id, b, g, bound, sfxOn, w); ok || m.err != nil {
 		return k, ok
 	}
 	if g == 0 {
 		return nil, false
 	}
-	return scan(g - 1)
+	return m.scanLeafPredGroup(id, b, g-1, bound, sfxOn, w)
+}
+
+func (m *mergeCursor) scanLeafPredGroup(id node.UnitID, b []byte, g int, bound []byte, sfxOn bool, w int) ([]byte, bool) {
+	m.predLeafHave = false
+	m.predLeafFail = false
+	m.predLeafSfx = sfxOn
+	m.predLeafW = w
+	m.predLeafBnd = bound
+	if m.predLeafBest == nil {
+		m.predLeafBest = []byte{}
+	} else {
+		m.predLeafBest = m.predLeafBest[:0]
+	}
+	derr := m.t.leaf.DecodeGroup(&m.t.cfg, b, g, &m.predKB, m.predLeafSink)
+	m.predLeafBnd = nil
+	if derr != nil {
+		m.fail(m.t.verdict(id, derr))
+		return nil, false
+	}
+	return m.predLeafBest, m.predLeafHave && !m.predLeafFail
+}
+
+func (m *mergeCursor) onPredGroupEntry(k, v []byte, ke *node.KeyExtentRef, ve *node.ExtentRef) {
+	if m.predLeafFail {
+		return
+	}
+	full := k
+	if ke != nil {
+		tail, err := m.t.keyTail(*ke)
+		if err != nil {
+			m.fail(err)
+			m.predLeafFail = true
+			return
+		}
+		m.predFull = append(append(m.predFull[:0], k...), tail...)
+		full = m.predFull
+	}
+	if m.predLeafSfx && !m.sfx.matchKey(m.predLeafW, full) {
+		return
+	}
+	if (m.predLeafBnd == nil || bytes.Compare(full, m.predLeafBnd) < 0) &&
+		(!m.predLeafHave || bytes.Compare(full, m.predLeafBest) > 0) {
+		m.predLeafBest = append(m.predLeafBest[:0], full...)
+		m.predLeafHave = true
+	}
 }
 
 func (m *mergeCursor) Last() bool {

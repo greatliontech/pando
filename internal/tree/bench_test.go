@@ -2,6 +2,7 @@ package tree
 
 import (
 	"bytes"
+	"encoding/binary"
 	"fmt"
 	"math/rand/v2"
 	"sort"
@@ -172,6 +173,101 @@ func BenchmarkSeekGE(b *testing.B) {
 			for i := 0; i < b.N; i++ {
 				if !cur.SeekGE(keys[rng.IntN(len(keys))]) {
 					b.Fatal(cur.Err())
+				}
+			}
+		})
+	}
+}
+
+// BenchmarkSeekLT measures strict-predecessor seek latency across plain
+// and sidecar-buffered trees (DNSSEC NSEC/NSEC3 and reverse-scan entry).
+func BenchmarkSeekLT(b *testing.B) {
+	for _, v := range []struct {
+		name    string
+		branch  Branch
+		sidecar int
+	}{
+		{"plain", node.BranchSegregated{}, 0},
+		{"buffered-sidecar", node.BranchBuffered{}, 1},
+	} {
+		b.Run(v.name, func(b *testing.B) {
+			cfg := node.Config{PageSize: 4096, GroupTarget: 16, SpillDepth: v.sidecar}
+			m := newMemPager()
+			tr := NewWriter(cfg, node.LeafInterleaved{}, v.branch, 0, m, nil)
+			keys := make([][]byte, 50_000)
+			for i := range keys {
+				keys[i] = []byte(fmt.Sprintf("zone%02d.example.com/host-%06d/A", i%8, i))
+				if err := tr.Put(keys[i], []byte("rdata-0123456789abcdef")); err != nil {
+					b.Fatal(err)
+				}
+			}
+			m.commitAll()
+			rd := NewReader(cfg, node.LeafInterleaved{}, v.branch, tr.Root(), m)
+			cur := rd.Cursor()
+			cur.SeekLT(keys[len(keys)-1])
+			rng := rand.New(rand.NewPCG(17, 18))
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				k := keys[1+rng.IntN(len(keys)-1)]
+				if !cur.SeekLT(k) {
+					b.Fatal(cur.Err())
+				}
+			}
+		})
+	}
+}
+
+// BenchmarkSuffixNextLogical measures combined SetSuffixBounds pruning
+// and NextLogical version collapse across plain and buffered trees.
+// Rows are partitioned into 10 suffix epochs encoded in the leading
+// 8-byte suffix prefix (REQ-format-suffix-bounds), so [700, 799] prunes
+// 90% of leaves/subtrees via page suffix bounds while collapsing 20
+// versions per row across the matching 100 rows.
+func BenchmarkSuffixNextLogical(b *testing.B) {
+	const w = 12
+	for _, v := range []struct {
+		name   string
+		branch Branch
+	}{
+		{"plain", node.BranchSegregated{}},
+		{"buffered", node.BranchBuffered{}},
+	} {
+		b.Run(v.name, func(b *testing.B) {
+			cfg := node.Config{PageSize: 4096, GroupTarget: 16, SuffixWidth: w}
+			m := newMemPager()
+			tr := NewWriter(cfg, node.LeafSegregated{}, v.branch, 0, m, nil)
+			for row := 0; row < 1000; row++ {
+				epoch := uint64(row / 100)
+				for ver := uint64(0); ver < 20; ver++ {
+					key := append([]byte(fmt.Sprintf("row/%06d/", row)), make([]byte, w)...)
+					binary.BigEndian.PutUint64(key[len(key)-w:], epoch*100+ver)
+					if err := tr.Put(key, []byte("val-0123456789")); err != nil {
+						b.Fatal(err)
+					}
+				}
+			}
+			m.commitAll()
+			rd := NewReader(cfg, node.LeafSegregated{}, v.branch, tr.Root(), m)
+			var lo, hi [w]byte
+			binary.BigEndian.PutUint64(lo[:8], 700)
+			binary.BigEndian.PutUint64(hi[:8], 799)
+			cur := rd.Cursor()
+			cur.SetSuffixBounds(lo[:], hi[:])
+			if cur.Err() != nil {
+				b.Fatal(cur.Err())
+			}
+			for ok := cur.First(); ok; ok = cur.NextLogical() {
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				rows := 0
+				for ok := cur.First(); ok; ok = cur.NextLogical() {
+					rows++
+				}
+				if cur.Err() != nil || rows != 100 {
+					b.Fatalf("rows=%d err=%v", rows, cur.Err())
 				}
 			}
 		})
@@ -362,7 +458,7 @@ func benchWritePair(b *testing.B, name string, key func(i int) []byte) {
 				ops++
 				if i%8 == 7 {
 					m.commitAll()
-					tr = NewWriter(cfg, node.LeafInterleaved{}, v.branch, tr.Root(), m, nil)
+					tr.ResetWriter(cfg, node.LeafInterleaved{}, v.branch, tr.Root(), m, nil)
 				}
 				if m.next > 50000 {
 					// The arena pager never reclaims; reseed outside

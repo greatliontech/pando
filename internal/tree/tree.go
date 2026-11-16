@@ -167,8 +167,16 @@ type Tree struct {
 	// holding a page whose separators moved must also re-enter its
 	// residue, or it delivers through stale routing (a silently lost
 	// write).
-	reinjects int
-	structGen uint64
+	reinjects    int
+	structGen    uint64
+	drainStack   []*drainFrame
+	drainTop     int
+	enqPathStack []*[maxDepth + 2]level
+	enqPathTop   int
+
+	visitKids     [][]node.UnitID
+	visitKidDepth int
+	visitKidSink  func(node.UnitID)
 
 	// splitEscalations counts leaf splits that had to raise the rebuild
 	// group cadence above the configured target (see splitLeaf) — a
@@ -221,9 +229,11 @@ func (t *Tree) ResetReader(cfg node.Config, leaf Leaf, branch Branch, root node.
 		t.hintLoSink = t.onHintLo
 		t.hintHiSink = t.onHintHi
 		t.chainSink = t.onChainPage
+		t.visitKidSink = t.onVisitKid
 	}
 	t.poisoned, t.tcErr, t.dirty = nil, nil, false
 	t.wcValid, t.hintBounds = false, false
+	t.drainTop, t.enqPathTop = 0, 0
 	t.units = nil
 	t.gen++ // outstanding cursors on the previous state die
 }
@@ -231,12 +241,30 @@ func (t *Tree) ResetReader(cfg node.Config, leaf Leaf, branch Branch, root node.
 // ReleasePages scrubs borrowed page and slab slices retained in scratch
 // backing arrays before t returns to a transaction pool.
 func (t *Tree) ReleasePages() {
+	t.sc.ReleasePages()
 	clear(t.chainScratch[:cap(t.chainScratch)])
 	t.chainScratch = t.chainScratch[:0]
 	clear(t.path[:cap(t.path)])
 	t.path = t.path[:0]
 	clear(t.wcPath[:cap(t.wcPath)])
 	t.wcPath = t.wcPath[:0]
+	for _, df := range t.drainStack {
+		clear(df.msgs[:cap(df.msgs)])
+		df.msgs = df.msgs[:0]
+		clear(df.keep[:cap(df.keep)])
+		df.keep = df.keep[:0]
+		clear(df.merge[:cap(df.merge)])
+		df.merge = df.merge[:0]
+		df.blob = df.blob[:0]
+	}
+	t.drainTop = 0
+	for _, pb := range t.enqPathStack {
+		clear(pb[:])
+	}
+	t.enqPathTop = 0
+	for i := range t.visitKids {
+		t.visitKids[i] = t.visitKids[i][:0]
+	}
 	t.wcValid = false
 	t.r, t.w = nil, nil
 }

@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"fmt"
 	"slices"
-	"sort"
 
 	"github.com/zeebo/xxh3"
 
@@ -668,7 +667,7 @@ func (p *Pager) buildScanCands() {
 		}
 		p.scanCands = append(p.scanCands, scanCand{si: si, ei: ei, ent: e})
 	})
-	sort.Slice(p.scanCands, func(i, j int) bool { return p.scanCands[i].ent.first < p.scanCands[j].ent.first })
+	slices.SortFunc(p.scanCands, func(a, b scanCand) int { return cmp.Compare(a.ent.first, b.ent.first) })
 	p.scanValid = true
 	p.scanSeg, p.scanEnt = p.cursorSeg, p.cursorEnt
 }
@@ -968,6 +967,7 @@ type rplUpdate struct {
 	headSkip   uint32
 	chain      []rplSeg
 	dropMk     []markerKey
+	dropAlloc  []node.UnitID
 }
 
 // evalAllocTracking flips the alloc-seq recording for the NEXT batch
@@ -1103,8 +1103,7 @@ func (p *Pager) composeRPL(seq uint64) rplUpdate {
 	if p.cursorSeg < len(p.rpl) {
 		skip = p.cursorEnt
 	}
-	retire := make([]node.UnitID, 0, len(p.retired)+8)
-	retire = append(retire, p.retired...)
+	retire := append(p.rplRetire[:0], p.retired...)
 	for i := 0; i < consumed; i++ {
 		retire = append(retire, p.rpl[i].id)
 	}
@@ -1116,13 +1115,15 @@ func (p *Pager) composeRPL(seq uint64) rplUpdate {
 		// Nothing retired, nothing to re-retire, nothing blocked to
 		// re-list, no takes to mark: the chain persists with only its
 		// cursor advanced.
+		p.rplRetire = retire[:0]
 		p.blockedUsed = 0
 		if len(chain) == 0 {
 			return rplUpdate{}
 		}
 		return rplUpdate{head: uint64(chain[0].id), tail: uint64(chain[len(chain)-1].id), headSkip: uint32(skip), chain: chain}
 	}
-	var peeled []node.UnitID
+	var peelBuf [32]node.UnitID
+	peeled := peelBuf[:0]
 	for len(peeled) < segsUpper {
 		id, ok := p.poolTake(1)
 		if !ok {
@@ -1132,7 +1133,7 @@ func (p *Pager) composeRPL(seq uint64) rplUpdate {
 	}
 	// Unallocated pool remainder: re-listed under this seq as FREE
 	// pages — the established-safe empty interval.
-	var freeIDs []node.UnitID
+	freeIDs := p.rplFree[:0]
 	for _, r := range p.poolRuns() {
 		for i := 0; i < r.n; i++ {
 			freeIDs = append(freeIDs, r.first+node.UnitID(i))
@@ -1146,8 +1147,8 @@ func (p *Pager) composeRPL(seq uint64) rplUpdate {
 	var carry []rplEntry
 	var prev node.UnitID
 	mkBatch := func() []rplEntry {
-		b := p.coalesceRetired(retire, seq)
-		b = append(b, coalesceFree(freeIDs, seq)...)
+		b := p.coalesceRetired(p.rplBatch[:0], retire, seq)
+		b = coalesceFree(b, freeIDs, seq)
 		for _, be := range p.blocked {
 			b = append(b, relistBlocked(be, seq))
 		}
@@ -1160,6 +1161,7 @@ func (p *Pager) composeRPL(seq uint64) rplUpdate {
 		for _, k := range p.pendingMk {
 			b = append(b, rplEntry{seq: seq, first: k.first, count: k.count | rplMarkerBit, alloc: k.seq})
 		}
+		p.rplBatch = b[:0]
 		return b
 	}
 	batch := mkBatch()
@@ -1198,15 +1200,9 @@ func (p *Pager) composeRPL(seq uint64) rplUpdate {
 			prev = last.id
 		}
 	}
-	entries := append(append([]rplEntry(nil), carry...), batch...)
-	// The blocked entries now live in the batch; the budget is the
-	// next batch's. Listed pages' provenance lives in their entries
-	// from here, so their tracking-map records go.
-	p.blocked = p.blocked[:0]
-	p.blockedUsed = 0
-	for _, id := range retire {
-		delete(p.allocSeqs, id)
-	}
+	entries := append(append(p.rplEntries[:0], carry...), batch...)
+	p.rplRetire = retire[:0]
+	p.rplFree = freeIDs[:0]
 	// Emit segments — peeled pages as storage first, fresh past them;
 	// all but the last are full and sealed at birth. Accounting is
 	// exact by construction: every peeled page is either consumed as a
@@ -1217,18 +1213,20 @@ func (p *Pager) composeRPL(seq uint64) rplUpdate {
 	// equation oscillates at capacity boundaries).
 	cap_ := p.rplCap()
 	used := 0
+	off := 0
 	for {
-		if len(entries) == 0 {
+		if off >= len(entries) {
 			if used >= len(peeled) {
 				break
 			}
 			// Unused peel with no segment left to ride in: re-list it
 			// as free pages and keep emitting.
-			entries = append(entries, coalesceFree(peeled[used:], seq)...)
+			entries = coalesceFree(entries[:0], peeled[used:], seq)
+			off = 0
 			peeled = peeled[:used]
 			continue
 		}
-		n := min(len(entries), cap_)
+		n := min(len(entries)-off, cap_)
 		var id node.UnitID
 		var buf []byte
 		if used < len(peeled) {
@@ -1250,32 +1248,37 @@ func (p *Pager) composeRPL(seq uint64) rplUpdate {
 		// residual identity closes (they scale with churn, the very
 		// thing per-tree attribution explains).
 		p.rplUnits.Add(1)
-		if n == len(entries) && used < len(peeled) {
+		if off+n == len(entries) && used < len(peeled) {
 			// This segment drains the entries: fold the remaining
 			// unused peel in now if it fits, rather than paying an
 			// extra segment for it.
-			if extra := coalesceFree(peeled[used:], seq); n+len(extra) <= cap_ {
+			extra := coalesceFree(p.rplBatch[:0], peeled[used:], seq)
+			p.rplBatch = extra[:0]
+			if n+len(extra) <= cap_ {
 				entries = append(entries, extra...)
 				peeled = peeled[:used]
-				n = len(entries)
+				n = len(entries) - off
 			}
 		}
-		encodeRPLSeg(buf, prev, entries[:n])
+		encodeRPLSeg(buf, prev, entries[off:off+n])
 		if p.checksums {
 			le.PutUint64(buf[UnitSize-8:], xxh3.Hash(buf[:UnitSize-8]))
 		}
-		chain = append(chain, rplSeg{id: id, prev: prev, entries: append([]rplEntry(nil), entries[:n]...)})
+		chain = append(chain, rplSeg{id: id, prev: prev, entries: append([]rplEntry(nil), entries[off:off+n]...)})
 		prev = id
-		entries = entries[n:]
+		off += n
 	}
-	return rplUpdate{head: uint64(chain[0].id), tail: uint64(chain[len(chain)-1].id), headSkip: uint32(skip), chain: chain, dropMk: dropMk}
+	p.rplEntries = entries[:0]
+	return rplUpdate{head: uint64(chain[0].id), tail: uint64(chain[len(chain)-1].id), headSkip: uint32(skip), chain: chain, dropMk: dropMk, dropAlloc: retire}
 }
 
 // adoptRPL installs the composed chain after a successful commit. The
 // batch's pending takes promote — their markers are durable in the
 // adopted chain, so the keys simply stay in the suppression set —
-// consumed segments' marker keys leave it, and the memoized
-// targeted pass is invalidated against the new chain.
+// consumed segments' marker keys and retired units' allocation records
+// leave their maps only here (never during composeRPL, where a later
+// commit failure + Abort must preserve live units' AllocSeq), and the
+// memoized targeted pass is invalidated against the new chain.
 func (p *Pager) adoptRPL(u rplUpdate) {
 	p.rpl = u.chain
 	p.headSkip = int(u.headSkip)
@@ -1283,6 +1286,11 @@ func (p *Pager) adoptRPL(u rplUpdate) {
 	for _, k := range u.dropMk {
 		delete(p.consumedMk, k)
 	}
+	for _, id := range u.dropAlloc {
+		delete(p.allocSeqs, id)
+	}
+	p.blocked = p.blocked[:0]
+	p.blockedUsed = 0
 	p.pendingMk = p.pendingMk[:0]
 	p.scanValid = false
 	p.resetCursor()
@@ -1292,12 +1300,11 @@ func (p *Pager) adoptRPL(u rplUpdate) {
 // each run with the OLDEST member's alloc seq per allocOf — merging
 // only ever widens an interval (REQ-reclaim-interval's safe
 // direction).
-func coalesce(ids []node.UnitID, seq uint64, allocOf func(node.UnitID) uint64) []rplEntry {
+func coalesce(dst []rplEntry, ids []node.UnitID, seq uint64, allocOf func(node.UnitID) uint64) []rplEntry {
 	if len(ids) == 0 {
-		return nil
+		return dst
 	}
-	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
-	var out []rplEntry
+	slices.Sort(ids)
 	first, count, alloc := ids[0], uint32(1), allocOf(ids[0])
 	for _, id := range ids[1:] {
 		if id == first+node.UnitID(count) {
@@ -1307,17 +1314,17 @@ func coalesce(ids []node.UnitID, seq uint64, allocOf func(node.UnitID) uint64) [
 			count++
 			continue
 		}
-		out = append(out, rplEntry{seq: seq, first: first, count: count, alloc: alloc})
+		dst = append(dst, rplEntry{seq: seq, first: first, count: count, alloc: alloc})
 		first, count, alloc = id, 1, allocOf(id)
 	}
-	return append(out, rplEntry{seq: seq, first: first, count: count, alloc: alloc})
+	return append(dst, rplEntry{seq: seq, first: first, count: count, alloc: alloc})
 }
 
 // coalesceFree lists already-free ids re-listed by the consuming
 // commit under alloc == seq — the established-safe empty interval
 // (REQ-reclaim-consume).
-func coalesceFree(ids []node.UnitID, seq uint64) []rplEntry {
-	return coalesce(ids, seq, func(node.UnitID) uint64 { return seq })
+func coalesceFree(dst []rplEntry, ids []node.UnitID, seq uint64) []rplEntry {
+	return coalesce(dst, ids, seq, func(node.UnitID) uint64 { return seq })
 }
 
 // coalesceRetired lists freshly retired ids with each run's alloc
@@ -1326,8 +1333,8 @@ func coalesceFree(ids []node.UnitID, seq uint64) []rplEntry {
 // composeRPL may build the batch twice (tail replacement), so map
 // entries are deleted once, after the final assembly — a destructive
 // lookup here zeroed every alloc on the second pass.
-func (p *Pager) coalesceRetired(ids []node.UnitID, seq uint64) []rplEntry {
-	return coalesce(ids, seq, func(id node.UnitID) uint64 { return p.allocSeqs[id] })
+func (p *Pager) coalesceRetired(dst []rplEntry, ids []node.UnitID, seq uint64) []rplEntry {
+	return coalesce(dst, ids, seq, func(id node.UnitID) uint64 { return p.allocSeqs[id] })
 }
 
 // walkListed visits every LISTED chain entry at or after the cursor

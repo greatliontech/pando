@@ -43,6 +43,7 @@ type Tx struct {
 	poisoned error
 
 	scope               map[string]bool
+	scopeMap            map[string]bool
 	dropped             []string
 	skipped, skipFaults int
 	created             []string
@@ -65,7 +66,10 @@ func (tx *Tx) writeRefusal(verb, name string) error {
 
 func (tx *Tx) reset(db *DB, r tree.PageReader, w tree.PageWriter, regRoot node.UnitID, seq uint64) {
 	tx.db, tx.r, tx.w, tx.regRoot, tx.seq = db, r, w, regRoot, seq
+	tx.poisoned = nil
+	tx.scope = nil
 	tx.dropped = tx.dropped[:0]
+	tx.created = tx.created[:0]
 	tx.skipped, tx.skipFaults = 0, 0
 	if tx.open == nil {
 		tx.open = map[string]*Tree{}
@@ -73,14 +77,52 @@ func (tx *Tx) reset(db *DB, r tree.PageReader, w tree.PageWriter, regRoot node.U
 	db.resetRegistry(&tx.reg, regRoot, r, w)
 }
 
-func newGroupTx(db *DB, rw tree.PageWriter, regRoot node.UnitID, seq uint64) *Tx {
-	tx := &Tx{db: db, r: rw, w: rw, regRoot: regRoot, seq: seq, deferRegistry: true, open: map[string]*Tree{}}
+func (tx *Tx) setScope(names []string) {
+	if tx.scopeMap == nil {
+		tx.scopeMap = make(map[string]bool, len(names))
+	} else {
+		clear(tx.scopeMap)
+	}
+	for _, n := range names {
+		tx.scopeMap[n] = true
+	}
+	tx.scope = tx.scopeMap
+}
+
+func (db *DB) acquireGroupTx(rw tree.PageWriter, regRoot node.UnitID, seq uint64) *Tx {
+	var tx *Tx
+	if !freshHandles && len(db.groupTxs) > 0 {
+		last := len(db.groupTxs) - 1
+		tx = db.groupTxs[last]
+		db.groupTxs[last] = nil
+		db.groupTxs = db.groupTxs[:last]
+	} else {
+		tx = &Tx{open: map[string]*Tree{}}
+	}
+	tx.db, tx.r, tx.w, tx.regRoot, tx.seq = db, rw, rw, regRoot, seq
+	tx.poisoned = nil
+	tx.scope = nil
+	tx.dropped = tx.dropped[:0]
+	tx.created = tx.created[:0]
+	tx.skipped, tx.skipFaults = 0, 0
+	tx.deferRegistry = true
 	db.resetRegistry(&tx.reg, regRoot, rw, nil)
 	return tx
 }
 
+func (db *DB) releaseGroupTx(tx *Tx) {
+	tx.release()
+	if !freshHandles && len(db.groupTxs) < 64 {
+		db.groupTxs = append(db.groupTxs, tx)
+	}
+}
+
 func (tx *Tx) release() {
 	tx.db, tx.r, tx.w = nil, nil, nil
+	tx.scope = nil
+	tx.poisoned = nil
+	tx.dropped = tx.dropped[:0]
+	tx.created = tx.created[:0]
 	tx.reg.ReleasePages()
 	for name := range tx.open {
 		tx.discard(name)

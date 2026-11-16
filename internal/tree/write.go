@@ -610,8 +610,12 @@ func (t *Tree) balancedPivot(ents []node.Entry, kmin, kmax int) int {
 // never a shared reference with the leaf entry, which must stay the
 // extent's sole referent.
 func (t *Tree) separator(a, b node.Entry) (node.Sep, error) {
+	return t.separatorInto(nil, a, b)
+}
+
+func (t *Tree) separatorInto(dst []byte, a, b node.Entry) (node.Sep, error) {
 	ka, kb := a.Key, b.Key
-	l := lcpLen(ka, kb)
+	l := node.LCP(ka, kb)
 	tied := (l == len(ka) && a.KeyExt != nil) || (l == len(kb) && b.KeyExt != nil)
 	if tied {
 		var err error
@@ -621,12 +625,12 @@ func (t *Tree) separator(a, b node.Entry) (node.Sep, error) {
 		if kb, err = t.materialize(b); err != nil {
 			return node.Sep{}, err
 		}
-		l = lcpLen(ka, kb)
+		l = node.LCP(ka, kb)
 	}
 	if l >= len(kb) {
 		return node.Sep{}, fmt.Errorf("%w: split boundary keys out of order", ErrCorrupt)
 	}
-	sep := append([]byte(nil), kb[:l+1]...)
+	sep := append(dst[:0], kb[:l+1]...)
 	if len(sep) > t.inlineT {
 		head := t.writeExtent(sep[t.inlineT:])
 		return node.Sep{Key: sep, KeyExt: &node.KeyExtentRef{Page: head, Len: uint32(len(sep))}}, nil
@@ -651,15 +655,6 @@ func (t *Tree) materialize(e node.Entry) ([]byte, error) {
 	full := make([]byte, 0, len(e.Key)+len(tail))
 	full = append(full, e.Key...)
 	return append(full, tail...), nil
-}
-
-func lcpLen(a, b []byte) int {
-	n := min(len(a), len(b))
-	i := 0
-	for i < n && a[i] == b[i] {
-		i++
-	}
-	return i
 }
 
 // recomputeBranchBounds recomputes a rebuilt branch page's suffix

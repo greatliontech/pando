@@ -147,9 +147,12 @@ type DB struct {
 	// recycles read-transaction state (a View is otherwise a fistful of
 	// allocations on a sub-microsecond path); writeTx is the committer's
 	// persistent batch transaction, reset per batch.
-	cat      atomic.Pointer[catalog]
-	viewPool sync.Pool
-	writeTx  *Tx
+	cat         atomic.Pointer[catalog]
+	viewPool    sync.Pool
+	writeTx     *Tx
+	groupTxs    []*Tx // committer-confined parallel-apply transaction pool
+	groupShards []*pager.Shard
+	groupActive []*Tx
 	maint    *maintLoop
 	// defrag is the maintenance loop's in-flight defrag circuit
 	// (nil = none); committer-confined like the pager state it

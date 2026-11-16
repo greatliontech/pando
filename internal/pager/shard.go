@@ -52,6 +52,16 @@ type Shard struct {
 
 // NewShard returns a write surface for one worker group.
 func (p *Pager) NewShard() *Shard {
+	if n := len(p.shardPool); n > 0 {
+		s := p.shardPool[n-1]
+		p.shardPool[n-1] = nil
+		p.shardPool = p.shardPool[:n-1]
+		s.p = p
+		s.committedHW = node.UnitID(p.meta.HighWater)
+		s.fsize = p.fileSize
+		s.saved = 0
+		return s
+	}
 	return &Shard{
 		p:           p,
 		committedHW: node.UnitID(p.meta.HighWater),
@@ -62,12 +72,26 @@ func (p *Pager) NewShard() *Shard {
 	}
 }
 
-// allocSpan reserves n consecutive page ids from the shared state
-// under the allocation lock. Registration is the caller's.
-func (p *Pager) allocSpan(n int) (node.UnitID, bool) {
+// allocSpanBuf reserves n consecutive page ids and pops a pooled slab
+// buffer when available under the allocation lock; fresh buffer
+// allocation and poisonRecycled fills run outside the lock.
+func (p *Pager) allocSpanBuf(n int) (node.UnitID, []byte) {
 	p.allocMu.Lock()
-	defer p.allocMu.Unlock()
-	return p.allocUnits(n)
+	id, _ := p.allocUnits(n)
+	raw := p.takeSlabLocked(n)
+	p.allocMu.Unlock()
+	return id, p.finishSlab(n, raw)
+}
+
+func (p *Pager) returnShardSlabs(bs [][]byte) {
+	if len(bs) == 0 {
+		return
+	}
+	p.allocMu.Lock()
+	for _, b := range bs {
+		p.putSlab(b)
+	}
+	p.allocMu.Unlock()
 }
 
 // Unit resolves shard-first, then the committed mapping. Another
@@ -198,15 +222,15 @@ func (s *Shard) register(id node.UnitID, n, frame int, buf []byte) []byte {
 
 // AllocRun allocates n consecutive pages into shard state.
 func (s *Shard) AllocRun(n int) (node.UnitID, []byte) {
-	id, _ := s.p.allocSpan(n)
-	return id, s.register(id, n, 1, make([]byte, n*UnitSize))
+	id, buf := s.p.allocSpanBuf(n)
+	return id, s.register(id, n, 1, buf)
 }
 
 // AllocFrames mirrors Pager.AllocFrames into shard state.
 func (s *Shard) AllocFrames(frames, frameUnits int) (node.UnitID, []byte) {
 	n := frames * frameUnits
-	id, _ := s.p.allocSpan(n)
-	return id, s.register(id, n, frameUnits, make([]byte, n*UnitSize))
+	id, buf := s.p.allocSpanBuf(n)
+	return id, s.register(id, n, frameUnits, buf)
 }
 
 // AllocWindowFrames always falls back on a shard (see the note above).
@@ -274,6 +298,8 @@ func (s *Shard) RollbackTo(sp ShardSavepoint) {
 			s.retired = append(s.retired, id)
 		}
 	}
+	s.p.returnShardSlabs(s.slab[sp.slabLen:])
+	clear(s.slab[sp.slabLen:])
 	s.allocs = s.allocs[:sp.allocLen]
 	s.slab = s.slab[:sp.slabLen]
 	s.extHeads = s.extHeads[:sp.extLen]
@@ -313,7 +339,19 @@ func (p *Pager) Fold(s *Shard) {
 		p.batchAllocs = append(p.batchAllocs, a)
 	}
 	// Folded pages are batch pages of the parent now; nothing in the
-	// shard should be used again.
-	s.dirty, s.exempt = nil, nil
-	s.allocs, s.slab, s.extHeads, s.retired, s.allocAt = nil, nil, nil, nil, nil
+	// shard should be used again. Clear maps/slices and nil p so any
+	// post-fold access panics while backing capacities stay reusable.
+	clear(s.dirty)
+	clear(s.exempt)
+	clear(s.allocAt)
+	clear(s.slab)
+	s.slab = s.slab[:0]
+	s.allocs = s.allocs[:0]
+	s.extHeads = s.extHeads[:0]
+	s.retired = s.retired[:0]
+	s.saved = 0
+	s.p = nil
+	if len(p.shardPool) < 64 {
+		p.shardPool = append(p.shardPool, s)
+	}
 }

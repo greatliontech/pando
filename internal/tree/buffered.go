@@ -184,7 +184,9 @@ func (t *Tree) enqueueRoot(m node.Msg) error {
 		// remove every branch); apply directly.
 		return t.applyMsgPlain(m)
 	}
-	return t.enqueue(nil, id, buf, m)
+	pb := t.pushEnqueuePath()
+	defer t.popEnqueuePath(pb)
+	return t.enqueue(pb[:0], id, buf, m)
 }
 
 // maxReinjects bounds the drain/reinject cycle per public operation,
@@ -327,7 +329,9 @@ func (t *Tree) spill(id node.UnitID, buf []byte, m node.Msg) (ok bool, err error
 	if err != nil {
 		return false, err
 	}
-	msgs, err := copyRun(run)
+	df := t.pushDrain()
+	defer t.popDrain(df)
+	msgs, err := df.copyView(run, t.cfg.PageSize)
 	if err != nil {
 		return false, err
 	}
@@ -602,7 +606,9 @@ func (t *Tree) reinject(m node.Msg) error {
 // root growth, branch collapse) that invalidates routing through held
 // pages — the caller re-enters undelivered residue at the root.
 func (t *Tree) drain(path []level, id node.UnitID, buf []byte) (deep bool, err error) {
-	msgs, err := t.collectAllMsgs(id, buf)
+	df := t.pushDrain()
+	defer t.popDrain(df)
+	msgs, err := df.collectAll(t, id, buf)
 	if err != nil {
 		return false, err
 	}
@@ -638,7 +644,9 @@ func (t *Tree) resetBuffer(id node.UnitID, buf []byte) error {
 // with the undelivered tail (their keys are disjoint from the
 // delivered band's, so per-key order is untouched).
 func (t *Tree) drainFullest(path []level, id node.UnitID, buf []byte) (deep bool, err error) {
-	msgs, err := t.collectAllMsgs(id, buf)
+	df := t.pushDrain()
+	defer t.popDrain(df)
+	msgs, err := df.collectAll(t, id, buf)
 	if err != nil {
 		return false, err
 	}
@@ -691,9 +699,13 @@ func (t *Tree) drainFullest(path []level, id node.UnitID, buf []byte) (deep bool
 	if err := t.resetBuffer(id, buf); err != nil {
 		return false, err
 	}
-	keep := make([]node.Msg, 0, len(msgs)-(hi-lo))
-	keep = append(keep, msgs[:lo]...)
+	needKeep := len(msgs) - (hi - lo)
+	if cap(df.keep) < needKeep {
+		df.keep = make([]node.Msg, 0, needKeep)
+	}
+	keep := append(df.keep[:0], msgs[:lo]...)
 	keep = append(keep, msgs[hi:]...)
+	df.keep = keep
 	deep, err = t.deliver(path, id, buf, msgs[lo:hi], keep)
 	if err != nil || deep {
 		return deep, err
@@ -877,9 +889,152 @@ func (t *Tree) bufferedRunInto(id node.UnitID, b []byte, dst []node.Msg) (runVie
 	return t.inPageRun(id, b)
 }
 
-// copyRun deep-copies a run: delivery splices separators into the
-// very page a run borrows from, relocating the gap the messages live
-// in, and a chain's pages retire under the drain.
+// drainFrame holds LIFO call-stack scratch for one active drain or
+// sidecar arm. Stack discipline (rather than tree-depth indexing) is
+// load-bearing: deliver calls reinject -> enqueueRoot at depth 0 while
+// still iterating over its own msgs and keepers.
+type drainFrame struct {
+	msgs  []node.Msg
+	keep  []node.Msg
+	merge []node.Msg
+	blob  []byte
+}
+
+func (t *Tree) pushDrain() *drainFrame {
+	i := t.drainTop
+	if i == len(t.drainStack) {
+		t.drainStack = append(t.drainStack, &drainFrame{})
+	}
+	t.drainTop = i + 1
+	return t.drainStack[i]
+}
+
+func (t *Tree) popDrain(df *drainFrame) {
+	clear(df.msgs)
+	df.msgs = df.msgs[:0]
+	clear(df.keep)
+	df.keep = df.keep[:0]
+	clear(df.merge)
+	df.merge = df.merge[:0]
+	df.blob = df.blob[:0]
+	t.drainTop--
+}
+
+func (t *Tree) pushEnqueuePath() *[maxDepth + 2]level {
+	i := t.enqPathTop
+	if i == len(t.enqPathStack) {
+		t.enqPathStack = append(t.enqPathStack, new([maxDepth + 2]level))
+	}
+	t.enqPathTop = i + 1
+	return t.enqPathStack[i]
+}
+
+func (t *Tree) popEnqueuePath(pb *[maxDepth + 2]level) {
+	clear(pb[:])
+	t.enqPathTop--
+}
+
+func (df *drainFrame) copyView(v runView, pageSize int) ([]node.Msg, error) {
+	n := v.Len()
+	if n == 0 {
+		return df.msgs[:0], nil
+	}
+	if cap(df.msgs) < n {
+		df.msgs = make([]node.Msg, n)
+	} else {
+		df.msgs = df.msgs[:n]
+	}
+	// Fast single-pass path for in-page runs (and pre-warmed sidecar
+	// blobs) whose payload bytes fit inside df.blob without reallocating.
+	if v.msgs == nil && cap(df.blob) < pageSize {
+		df.blob = make([]byte, 0, pageSize)
+	}
+	if cap(df.blob) >= pageSize {
+		blob := df.blob[:0]
+		fits := true
+		for i := 0; i < n; i++ {
+			m, err := v.At(i)
+			if err != nil {
+				clear(df.msgs[:i])
+				df.msgs = df.msgs[:0]
+				return nil, err
+			}
+			if len(blob)+len(m.Key)+len(m.Val) > cap(blob) {
+				// Sidecar or oversized run exceeded current blob cap;
+				// finish decoding remaining headers and fall through to
+				// exact allocation below.
+				df.msgs[i] = m
+				for j := i + 1; j < n; j++ {
+					mj, err := v.At(j)
+					if err != nil {
+						clear(df.msgs[:j])
+						df.msgs = df.msgs[:0]
+						return nil, err
+					}
+					df.msgs[j] = mj
+				}
+				fits = false
+				break
+			}
+			ko := len(blob)
+			blob = append(blob, m.Key...)
+			m.Key = blob[ko:len(blob):len(blob)]
+			if m.Val != nil {
+				vo := len(blob)
+				blob = append(blob, m.Val...)
+				m.Val = blob[vo:len(blob):len(blob)]
+			}
+			df.msgs[i] = m
+		}
+		if fits {
+			df.blob = blob
+			return df.msgs, nil
+		}
+	} else {
+		for i := 0; i < n; i++ {
+			m, err := v.At(i)
+			if err != nil {
+				clear(df.msgs[:i])
+				df.msgs = df.msgs[:0]
+				return nil, err
+			}
+			df.msgs[i] = m
+		}
+	}
+	need := 0
+	for i := range df.msgs {
+		need += len(df.msgs[i].Key) + len(df.msgs[i].Val)
+	}
+	df.blob = make([]byte, 0, max(need, 2*pageSize))
+	blob := df.blob[:0]
+	for i := range df.msgs {
+		m := &df.msgs[i]
+		ko := len(blob)
+		blob = append(blob, m.Key...)
+		m.Key = blob[ko:len(blob):len(blob)]
+		if m.Val != nil {
+			vo := len(blob)
+			blob = append(blob, m.Val...)
+			m.Val = blob[vo:len(blob):len(blob)]
+		}
+	}
+	df.blob = blob
+	return df.msgs, nil
+}
+
+func (df *drainFrame) collectAll(t *Tree, id node.UnitID, buf []byte) ([]node.Msg, error) {
+	v, err := t.bufferedRunInto(id, buf, df.merge[:0])
+	if err != nil {
+		return nil, err
+	}
+	if v.msgs != nil {
+		df.merge = v.msgs
+	}
+	return df.copyView(v, t.cfg.PageSize)
+}
+
+// copyRun deep-copies a run for callers that retain messages beyond a
+// single drain frame (such as range-delete collection).
 func copyRun(v runView) ([]node.Msg, error) {
 	out := make([]node.Msg, v.Len())
 	for i := range out {

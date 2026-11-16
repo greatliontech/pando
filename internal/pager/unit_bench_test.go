@@ -208,3 +208,78 @@ func BenchmarkUnitDefragTargets(b *testing.B) {
 	b.StopTimer()
 	reportPool(b, p)
 }
+
+func BenchmarkMultiUnitSlabChurn(b *testing.B) {
+	for _, units := range []int{1, 4, 16} {
+		b.Run(fmt.Sprintf("units%d", units), func(b *testing.B) {
+			p := benchOpen(b, 1<<24)
+			defer p.Close()
+			const batchFrames = 16
+			live := make([]node.UnitID, batchFrames)
+			for f := range live {
+				id, buf := p.AllocFrames(1, units)
+				buf[0] = byte(f)
+				live[f] = id
+			}
+			if err := p.Commit(live[0]); err != nil {
+				b.Fatal(err)
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				for f := range live {
+					for u := 0; u < units; u++ {
+						p.Retire(live[f] + node.UnitID(u))
+					}
+					id, buf := p.AllocFrames(1, units)
+					buf[0] = byte(i + f)
+					live[f] = id
+				}
+				if err := p.Commit(live[0]); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkShardAllocFold(b *testing.B) {
+	p := benchOpen(b, 1<<24)
+	defer p.Close()
+	const shards = 4
+	const framesPerShard = 4
+	const frameUnits = 4
+	var live [shards][framesPerShard]node.UnitID
+	for s := 0; s < shards; s++ {
+		for f := 0; f < framesPerShard; f++ {
+			id, buf := p.AllocFrames(1, frameUnits)
+			buf[0] = byte(s + f)
+			live[s][f] = id
+		}
+	}
+	if err := p.Commit(live[0][0]); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		var sh [shards]*Shard
+		for s := 0; s < shards; s++ {
+			sh[s] = p.NewShard()
+			for f := 0; f < framesPerShard; f++ {
+				for u := 0; u < frameUnits; u++ {
+					sh[s].Retire(live[s][f] + node.UnitID(u))
+				}
+				id, buf := sh[s].AllocFrames(1, frameUnits)
+				buf[0] = byte(i + s + f)
+				live[s][f] = id
+			}
+		}
+		for s := 0; s < shards; s++ {
+			p.Fold(sh[s])
+		}
+		if err := p.Commit(live[0][0]); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

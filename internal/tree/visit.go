@@ -264,16 +264,19 @@ func (t *Tree) visitRec(id node.UnitID, depth int, f *visitFuncs) error {
 			return err
 		}
 	}
-	var kids []node.UnitID
-	if err := t.branch.Children(&t.cfg, b, func(kid node.UnitID) {
-		kids = append(kids, kid)
-	}); err != nil {
+	for len(t.visitKids) <= depth {
+		t.visitKids = append(t.visitKids, nil)
+	}
+	t.visitKids[depth] = t.visitKids[depth][:0]
+	t.visitKidDepth = depth
+	if err := t.branch.Children(&t.cfg, b, t.visitKidSink); err != nil {
 		if err := malformed(err); err != nil {
 			return err
 		}
 		// A child table that refuses names no child trustworthy.
-		kids = nil
+		t.visitKids[depth] = t.visitKids[depth][:0]
 	}
+	kids := t.visitKids[depth]
 	for _, kid := range kids {
 		if err := t.visitRec(kid, depth+1, f); err != nil {
 			return err
@@ -283,6 +286,11 @@ func (t *Tree) visitRec(id node.UnitID, depth int, f *visitFuncs) error {
 		f.leave(id)
 	}
 	return nil
+}
+
+func (t *Tree) onVisitKid(kid node.UnitID) {
+	d := t.visitKidDepth
+	t.visitKids[d] = append(t.visitKids[d], kid)
 }
 
 // judgedSidecar is judgedPage for a chain page under a judging walk:

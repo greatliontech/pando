@@ -494,6 +494,20 @@ func (sc *Scratch) ensure(c *Config) {
 	sc.tmp = sc.tmp[:cap(sc.tmp)]
 }
 
+// ReleasePages scrubs pointer-bearing slice backing arrays so pooled
+// trees never retain borrowed page, slab, or caller slices across
+// transactions.
+func (sc *Scratch) ReleasePages() {
+	clear(sc.ents[:cap(sc.ents)])
+	sc.ents = sc.ents[:0]
+	clear(sc.seps[:cap(sc.seps)])
+	sc.seps = sc.seps[:0]
+	clear(sc.msgs[:cap(sc.msgs)])
+	sc.msgs = sc.msgs[:0]
+	clear(sc.merged[:cap(sc.merged)])
+	sc.merged = sc.merged[:0]
+}
+
 // groupCap is the group size at which an insert re-groups the page. The
 // hard wire bound is 255 (Count is u8); staying near the group-size target
 // also keeps group scans short. Rebuild cost amortizes: a group must
@@ -515,6 +529,12 @@ func GroupCap(c *Config) int { return groupCap(c) }
 // is the decode half of every rebuild and split: the caller re-encodes
 // the result through Build.
 func MergedEntries(c *Config, l leaf, page []byte, sc *Scratch, e *Entry, tc TailCompare) ([]Entry, error) {
+	if cap(sc.blob) < 2*c.PageSize {
+		sc.blob = make([]byte, 0, 2*c.PageSize)
+	}
+	if cap(sc.spans) < 128 {
+		sc.spans = make([]span, 0, 128)
+	}
 	sc.blob = sc.blob[:0]
 	sc.spans = sc.spans[:0]
 	err := l.DecodeAll(c, page, &sc.prev, func(k, v []byte, ke *KeyExtentRef, ve *ExtentRef) {
@@ -533,6 +553,9 @@ func MergedEntries(c *Config, l leaf, page []byte, sc *Scratch, e *Entry, tc Tai
 	})
 	if err != nil {
 		return nil, err
+	}
+	if need := len(sc.spans) + 1; cap(sc.ents) < need {
+		sc.ents = make([]Entry, 0, max(128, need))
 	}
 	sc.ents = sc.ents[:0]
 	inserted := e == nil
@@ -570,6 +593,12 @@ func MergedEntries(c *Config, l leaf, page []byte, sc *Scratch, e *Entry, tc Tai
 // (when non-nil) merged into sorted position, Scratch-backed. The
 // below-first-separator pointer is the layout's Ptr0, unaffected here.
 func MergedSeps(c *Config, b branch, page []byte, sc *Scratch, s *Sep, tc TailCompare) ([]Sep, error) {
+	if cap(sc.blob) < 2*c.PageSize {
+		sc.blob = make([]byte, 0, 2*c.PageSize)
+	}
+	if cap(sc.spans) < 128 {
+		sc.spans = make([]span, 0, 128)
+	}
 	sc.blob = sc.blob[:0]
 	sc.spans = sc.spans[:0]
 	err := b.DecodeAll(c, page, &sc.prev, func(d Sep) {
@@ -583,6 +612,9 @@ func MergedSeps(c *Config, b branch, page []byte, sc *Scratch, s *Sep, tc TailCo
 	})
 	if err != nil {
 		return nil, err
+	}
+	if need := len(sc.spans) + 1; cap(sc.seps) < need {
+		sc.seps = make([]Sep, 0, max(128, need))
 	}
 	sc.seps = sc.seps[:0]
 	inserted := s == nil
@@ -787,16 +819,34 @@ func shiftData(c *Config, p []byte, from, dataEnd, delta, fromGroup int) {
 // computed once for a caller that fits many suffixes of the same set
 // (every suffix's deltas are the set's own adjacent pairs).
 func AdjacentLCPs(dst []int, es []Entry) []int {
-	dst = append(dst[:0], make([]int, len(es))...)
+	if cap(dst) < len(es) {
+		dst = make([]int, len(es))
+	} else {
+		dst = dst[:len(es)]
+	}
+	if len(es) > 0 {
+		dst[0] = 0
+	}
 	for i := 1; i < len(es); i++ {
 		dst[i] = lcp(es[i-1].Key, es[i].Key)
 	}
 	return dst
 }
 
+// LCP returns the byte length of the longest common prefix of a and b.
+func LCP(a, b []byte) int {
+	return lcp(a, b)
+}
+
 func lcp(a, b []byte) int {
 	n := min(len(a), len(b))
 	i := 0
+	for i+8 <= n {
+		if x := binary.LittleEndian.Uint64(a[i:]) ^ binary.LittleEndian.Uint64(b[i:]); x != 0 {
+			return i + bits.TrailingZeros64(x)>>3
+		}
+		i += 8
+	}
 	for i < n && a[i] == b[i] {
 		i++
 	}
@@ -804,7 +854,8 @@ func lcp(a, b []byte) int {
 }
 
 // compareLCP compares a against b and also reports their common prefix
-// length.
+// length. Kept call-free so the compiler emits a frameless register
+// leaf function on the leaf-group search hot path.
 func compareLCP(a, b []byte) (cmp, l int) {
 	n := min(len(a), len(b))
 	for l < n {

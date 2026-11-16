@@ -737,3 +737,85 @@ func TestNodeKeyAndInlineTBoundaryTable(t *testing.T) {
 		}
 	}
 }
+
+func TestLCPAndCompareLCPWordBoundaries(t *testing.T) {
+	refLCP := func(a, b []byte) int {
+		n := min(len(a), len(b))
+		i := 0
+		for i < n && a[i] == b[i] {
+			i++
+		}
+		return i
+	}
+	lengths := []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 15, 16, 17, 23, 24, 25, 31, 32, 33, 64, 65, 2500}
+	pairs := [][2]byte{{0x00, 0x01}, {0x00, 0xff}, {0x7f, 0x80}, {0xfe, 0xff}}
+	for _, la := range lengths {
+		base := make([]byte, la)
+		for i := range base {
+			base[i] = byte(i*31 + 7)
+		}
+		// Equal and prefix cases across all lb.
+		for _, lb := range lengths {
+			b := make([]byte, lb)
+			copy(b, base)
+			for i := la; i < lb; i++ {
+				b[i] = byte(i*17 + 3)
+			}
+			wantL := min(la, lb)
+			if got := LCP(base, b); got != wantL {
+				t.Fatalf("LCP(%d,%d) = %d, want %d", la, lb, got, wantL)
+			}
+			cmp, gotCL := compareLCP(base, b)
+			if cmp != bytes.Compare(base, b) || gotCL != wantL {
+				t.Fatalf("compareLCP(%d,%d) = (%d,%d), want (%d,%d)", la, lb, cmp, gotCL, bytes.Compare(base, b), wantL)
+			}
+		}
+		// Single-byte mismatch at every offset 0..la-1 with high-bit boundary bytes.
+		b := make([]byte, la)
+		for pos := 0; pos < la; pos++ {
+			for _, p := range pairs {
+				copy(b, base)
+				aPos := base[pos]
+				base[pos] = p[0]
+				b[pos] = p[1]
+				if got := LCP(base, b); got != pos {
+					t.Fatalf("len=%d pos=%d: LCP=%d, want %d", la, pos, got, pos)
+				}
+				if cmp, gotCL := compareLCP(base, b); cmp != -1 || gotCL != pos {
+					t.Fatalf("len=%d pos=%d (<): compareLCP=(%d,%d), want (-1,%d)", la, pos, cmp, gotCL, pos)
+				}
+				if cmp, gotCL := compareLCP(b, base); cmp != 1 || gotCL != pos {
+					t.Fatalf("len=%d pos=%d (>): compareLCP=(%d,%d), want (1,%d)", la, pos, cmp, gotCL, pos)
+				}
+				base[pos] = aPos
+			}
+		}
+	}
+
+	rapid.Check(t, func(rt *rapid.T) {
+		pfx := rapid.SliceOfN(rapid.Byte(), 0, 48).Draw(rt, "pfx")
+		ta := rapid.SliceOfN(rapid.Byte(), 0, 48).Draw(rt, "ta")
+		tb := rapid.SliceOfN(rapid.Byte(), 0, 48).Draw(rt, "tb")
+		a := append(bytes.Clone(pfx), ta...)
+		b := append(bytes.Clone(pfx), tb...)
+		wantL := refLCP(a, b)
+		if got := LCP(a, b); got != wantL {
+			rt.Fatalf("LCP = %d, want %d", got, wantL)
+		}
+		cmp, gotCL := compareLCP(a, b)
+		if cmp != bytes.Compare(a, b) || gotCL != wantL {
+			rt.Fatalf("compareLCP = (%d,%d), want (%d,%d)", cmp, gotCL, bytes.Compare(a, b), wantL)
+		}
+	})
+
+	es := []Entry{
+		{Key: []byte("alpha_00000001")},
+		{Key: []byte("alpha_00000002")},
+		{Key: []byte("alpha_00010000")},
+	}
+	dirty := []int{99, 88, 77, 66}
+	out := AdjacentLCPs(dirty[:0], es)
+	if len(out) != 3 || out[0] != 0 || out[1] != 13 || out[2] != 9 {
+		t.Fatalf("AdjacentLCPs dirty reuse = %v, want [0 13 9]", out)
+	}
+}

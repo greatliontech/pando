@@ -150,16 +150,6 @@ func (db *DB) applyOne(tx *Tx, u *update, rollback func()) {
 	u.err = u.fn(tx)
 }
 
-// scopeSet materializes a declared scope list as the transaction's
-// membership map.
-func scopeSet(names []string) map[string]bool {
-	m := make(map[string]bool, len(names))
-	for _, n := range names {
-		m[n] = true
-	}
-	return m
-}
-
 // partitionScoped groups a batch's scoped updates by scope
 // intersection (union-find over tree names): closures naming a common
 // tree share a group and keep arrival order; disjoint groups commute.
@@ -232,22 +222,30 @@ func partitionScoped(batch []*update) [][]*update {
 // own pager shard and scoped transaction, then the leader folds every
 // shard into the open batch and replays the groups' registry intents.
 func (db *DB) applyParallel(leader *Tx, groups [][]*update) error {
-	shards := make([]*pager.Shard, len(groups))
-	txs := make([]*Tx, len(groups))
+	n := len(groups)
+	if cap(db.groupShards) < n {
+		db.groupShards = make([]*pager.Shard, n)
+	}
+	shards := db.groupShards[:n]
+	if cap(db.groupActive) < n {
+		db.groupActive = make([]*Tx, n)
+	}
+	txs := db.groupActive[:n]
 	regRoot, seq := leader.regRoot, leader.seq
 	var wg sync.WaitGroup
 	for i, g := range groups {
 		sh := db.p.NewShard()
-		gtx := newGroupTx(db, sh, regRoot, seq)
+		gtx := db.acquireGroupTx(sh, regRoot, seq)
 		shards[i], txs[i] = sh, gtx
 		wg.Add(1)
 		go func(g []*update, sh *pager.Shard, gtx *Tx) {
 			defer wg.Done()
 			for _, u := range g {
 				db.stats.updates.Add(1)
-				gtx.scope = scopeSet(u.scope)
+				gtx.setScope(u.scope)
 				sp := sh.Save()
 				db.applyOne(gtx, u, func() { sh.RollbackTo(sp) })
+				gtx.scope = nil
 			}
 		}(g, sh, gtx)
 	}
@@ -258,7 +256,8 @@ func (db *DB) applyParallel(leader *Tx, groups [][]*update) error {
 		if foldErr == nil {
 			foldErr = txs[i].foldInto(leader)
 		}
-		txs[i].release()
+		db.releaseGroupTx(txs[i])
+		shards[i], txs[i] = nil, nil
 	}
 	return foldErr
 }
@@ -297,7 +296,7 @@ func (db *DB) runBatch(batch []*update) {
 			}
 			db.stats.updates.Add(1)
 			if u.scope != nil {
-				tx.scope = scopeSet(u.scope)
+				tx.setScope(u.scope)
 			}
 			sp := db.p.Save()
 			db.applyOne(tx, u, func() { db.p.RollbackTo(sp) })

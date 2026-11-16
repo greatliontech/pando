@@ -420,31 +420,52 @@ func TestPoisonRecycledIsPerPager(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		id, b := p.AllocRun(1)
-		for i := range b {
-			b[i] = 0x11
-		}
-		if err := p.Commit(id); err != nil {
-			t.Fatal(err)
-		}
-		pooled := len(p.pool)
-		if pooled == 0 {
-			t.Fatal("premise: the committed page's buffer did not return to the pool")
-		}
-		_, b = p.AllocRun(1)
-		if len(p.pool) != pooled-1 {
-			t.Fatal("premise: the allocation did not hit the pool")
-		}
-		poisoned := true
-		for _, c := range b {
-			if c != 0xAA {
-				poisoned = false
-				break
+		for cls, units := range []int{1, 2, 4, 8, 16} {
+			id, b := p.AllocFrames(1, units)
+			for i := range b {
+				b[i] = 0x11
 			}
+			if err := p.Commit(id); err != nil {
+				t.Fatal(err)
+			}
+			pooled := len(p.pool[cls])
+			if pooled == 0 {
+				t.Fatalf("units=%d: committed frame buffer did not return to pool[%d]", units, cls)
+			}
+			_, b = p.AllocFrames(1, units)
+			if len(p.pool[cls]) != pooled-1 {
+				t.Fatalf("units=%d: allocation did not hit pool[%d]", units, cls)
+			}
+			poisoned := true
+			for _, c := range b {
+				if c != 0xAA {
+					poisoned = false
+					break
+				}
+			}
+			if poisoned != poison {
+				t.Fatalf("units=%d poisonRecycled=%v: recycled buffer poisoned=%v", units, poison, poisoned)
+			}
+			p.Abort()
 		}
-		if poisoned != poison {
-			t.Fatalf("poisonRecycled=%v: recycled buffer poisoned=%v", poison, poisoned)
+		// Verify Shard.AllocFrames and Shard.RollbackTo share the multi-unit pool too.
+		s := p.NewShard()
+		sp := s.Save()
+		_, sb := s.AllocFrames(1, 4)
+		for i := range sb {
+			sb[i] = 0x22
 		}
+		before := len(p.pool[2])
+		s.RollbackTo(sp)
+		if len(p.pool[2]) != before+1 {
+			t.Fatalf("Shard.RollbackTo did not recycle 4-unit buffer: got %d, want %d", len(p.pool[2]), before+1)
+		}
+		_, sb2 := s.AllocFrames(1, 4)
+		if (sb2[0] == 0xAA) != poison {
+			t.Fatalf("Shard recycled 4-unit buffer poison mismatch: got 0x%x for poison=%v", sb2[0], poison)
+		}
+		p.Fold(s)
+		p.Abort()
 		p.Close()
 	}
 }

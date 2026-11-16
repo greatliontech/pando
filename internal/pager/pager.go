@@ -44,6 +44,8 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math/bits"
+	"slices"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -166,14 +168,18 @@ type Pager struct {
 	windowExtentMin uint64
 	poisonRecycled  bool // Options: pool hits filled with 0xAA
 
-	highWater node.UnitID // first unallocated page id
-	frozen    node.UnitID // savepoint frontier for fresh pages: below it shadows, not mutates
-	dirty     map[node.UnitID][]byte
-	slab      [][]byte                 // dirty buffers of the open batch
-	exempt    map[node.UnitID]struct{} // overflow followers: no trailing page digest
+	highWater  node.UnitID // first unallocated page id
+	frozen     node.UnitID // savepoint frontier for fresh pages: below it shadows, not mutates
+	dirty      map[node.UnitID][]byte
+	dirtyPeak  int
+	slab       [][]byte                 // dirty buffers of the open batch
+	exempt     map[node.UnitID]struct{} // overflow followers: no trailing page digest
+	exemptPeak int
 	extHeads  []node.UnitID            // overflow heads of the open batch
 	retired   []node.UnitID            // pages the batch unreferenced (feeds the retired-page log)
-	pool      [][]byte                 // recycled single-page buffers (contents undefined)
+	pool      [slabClasses][][]byte    // recycled power-of-two slab buffers (1..16 units; contents undefined)
+	shardPool []*Shard                 // recycled parallel-apply shards (committer-confined)
+	commitIDs []node.UnitID            // reusable sorted writeback unit-id scratch
 
 	// batchAllocs records every allocation of the open batch in order —
 	// the only allocation record valid under reuse, where allocated ids
@@ -297,6 +303,10 @@ type Pager struct {
 	gateAnchor  uint64
 	gatePins    []uint64
 	pendingRPL  *rplUpdate
+	rplRetire   []node.UnitID
+	rplFree     []node.UnitID
+	rplBatch    []rplEntry
+	rplEntries  []rplEntry
 	quarantined atomic.Uint64 // read and reset off the write path
 	reusedUnits uint64
 
@@ -831,6 +841,61 @@ func (p *Pager) allocFresh(n int) (node.UnitID, []byte) {
 	return id, p.register(id, n, 1, false, nil)
 }
 
+const slabClasses = 5 // unit runs 1, 2, 4, 8, 16 (4..64 KiB)
+
+func slabClass(units int) int {
+	if units < 1 || units > (1<<(slabClasses-1)) || units&(units-1) != 0 {
+		return -1
+	}
+	return bits.TrailingZeros(uint(units))
+}
+
+func slabPoolCap(cls int) int {
+	// Bound each size class at 8 MiB of retained buffers.
+	return 2048 >> cls
+}
+
+// takeSlabLocked pops a pooled buffer of n units when available.
+// Caller holds allocMu when shards are live.
+func (p *Pager) takeSlabLocked(n int) []byte {
+	cls := slabClass(n)
+	if cls < 0 || len(p.pool[cls]) == 0 {
+		return nil
+	}
+	last := len(p.pool[cls]) - 1
+	b := p.pool[cls][last]
+	p.pool[cls][last] = nil
+	p.pool[cls] = p.pool[cls][:last]
+	return b
+}
+
+// finishSlab prepares a buffer returned by takeSlabLocked (or allocates
+// a fresh one when nil), applying poisonRecycled outside any lock.
+func (p *Pager) finishSlab(n int, b []byte) []byte {
+	if b == nil {
+		return make([]byte, n*UnitSize)
+	}
+	if p.poisonRecycled {
+		// Tests observe the contents-undefined contract instead of
+		// meeting zeros by scheduling luck.
+		for i := range b {
+			b[i] = 0xAA
+		}
+	}
+	return b
+}
+
+func (p *Pager) putSlab(b []byte) {
+	if len(b) == 0 || len(b) != cap(b) || len(b)%UnitSize != 0 {
+		return
+	}
+	cls := slabClass(len(b) / UnitSize)
+	if cls < 0 || len(p.pool[cls]) >= slabPoolCap(cls) {
+		return
+	}
+	p.pool[cls] = append(p.pool[cls], b)
+}
+
 // register enters an allocated run into the batch state and hands back
 // its buffer. A nil buf means slab memory (recycled or fresh); a
 // non-nil buf is a mapping slice under an open write window — never
@@ -842,20 +907,10 @@ func (p *Pager) allocFresh(n int) (node.UnitID, []byte) {
 // buffers.
 func (p *Pager) register(id node.UnitID, n, frame int, reused bool, buf []byte) []byte {
 	window := buf != nil // mapping memory: nothing to allocate or recycle
-	if !window && n == 1 && len(p.pool) > 0 {
+	if !window {
 		// Recycled buffer, contents undefined — every page initializer
 		// (Build, Shadow's copy) overwrites the full page.
-		buf = p.pool[len(p.pool)-1]
-		p.pool = p.pool[:len(p.pool)-1]
-		if p.poisonRecycled {
-			// Tests observe the contents-undefined contract instead of
-			// meeting zeros by scheduling luck.
-			for i := range buf {
-				buf[i] = 0xAA
-			}
-		}
-	} else if !window {
-		buf = make([]byte, n*UnitSize)
+		buf = p.finishSlab(n, p.takeSlabLocked(n))
 	}
 	for i := 0; i < n; i++ {
 		pid := id + node.UnitID(i)
@@ -1105,10 +1160,9 @@ func (p *Pager) RollbackTo(sp Savepoint) {
 		}
 	}
 	for _, b := range p.slab[sp.slabLen:] {
-		if len(b) == UnitSize {
-			p.pool = append(p.pool, b)
-		}
+		p.putSlab(b)
 	}
+	clear(p.slab[sp.slabLen:])
 	p.batchAllocs = p.batchAllocs[:sp.allocLen]
 	p.slab = p.slab[:sp.slabLen]
 	p.retired = p.retired[:sp.retLen]
@@ -1237,11 +1291,12 @@ func (p *Pager) Commit(root node.UnitID) error {
 	// Ordered writeback: deterministic I/O schedules make crash-sweep
 	// failures replayable (map iteration order would vary the torn page
 	// per schedule index run to run).
-	ids := make([]node.UnitID, 0, len(p.dirty))
+	ids := p.commitIDs[:0]
 	for id := range p.dirty {
 		ids = append(ids, id)
 	}
-	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	slices.Sort(ids)
+	p.commitIDs = ids[:0]
 	for _, id := range ids {
 		if _, w := p.winPages[id]; w {
 			// Window pages are already in the page cache through the
@@ -1984,23 +2039,40 @@ func (p *Pager) Faulted() error {
 	return nil
 }
 
-// recycle reclaims the batch's single-page buffers for reuse and drops
-// the batch state.
+// recycle reclaims the batch's slab buffers for reuse and clears the
+// open batch state while retaining backing map and slice capacities.
 func (p *Pager) recycle() {
 	for _, b := range p.slab {
-		if len(b) == UnitSize {
-			p.pool = append(p.pool, b)
-		}
+		p.putSlab(b)
 	}
-	p.dirty = map[node.UnitID][]byte{}
-
-	p.exempt = map[node.UnitID]struct{}{}
-	p.extHeads = nil
-	p.retired = nil
-	p.slab = nil
-	p.batchAllocs = nil
+	if n := len(p.dirty); n > p.dirtyPeak {
+		p.dirtyPeak = n
+	}
+	if p.dirtyPeak > 128 && len(p.dirty)*4 < p.dirtyPeak {
+		capHint := max(len(p.dirty), 16)
+		p.dirty = make(map[node.UnitID][]byte, capHint)
+		p.dirtyPeak = capHint
+	} else {
+		clear(p.dirty)
+	}
+	if n := len(p.exempt); n > p.exemptPeak {
+		p.exemptPeak = n
+	}
+	if p.exemptPeak > 64 && len(p.exempt)*4 < p.exemptPeak {
+		capHint := max(len(p.exempt), 8)
+		p.exempt = make(map[node.UnitID]struct{}, capHint)
+		p.exemptPeak = capHint
+	} else {
+		clear(p.exempt)
+	}
+	p.extHeads = p.extHeads[:0]
+	p.retired = p.retired[:0]
+	clear(p.slab)
+	p.slab = p.slab[:0]
+	p.batchAllocs = p.batchAllocs[:0]
 	clear(p.sinceReused)
 	clear(p.winPages)
+	p.gateValid = false
 	p.pendingRPL = nil
 	p.frozen = p.highWater
 }

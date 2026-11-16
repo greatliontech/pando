@@ -1,6 +1,7 @@
 package pager
 
 import (
+	"errors"
 	"fmt"
 	"math/rand"
 	"sort"
@@ -1066,5 +1067,92 @@ func TestBlockedRelistPreservesEmptyInterval(t *testing.T) {
 	empty := relistBlocked(rplEntry{seq: 7, first: 40, count: 3, alloc: 7}, 9)
 	if empty.seq != 9 || empty.alloc != 9 {
 		t.Fatalf("empty interval: re-listed as [%d,%d), want the empty [9,9)", empty.alloc, empty.seq)
+	}
+}
+
+func TestFailedCommitPreservesLiveAllocSeq(t *testing.T) {
+	// Small MaxSize (32 units = 128 KiB) so an oversized batch fails Commit
+	// at the MaxSize check right after composeRPL runs.
+	p, err := openOrCreate("", Options{poisonRecycled: true, MaxSize: 32 * UnitSize, VFS: newMemVFS()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+
+	// Seed commit 1 and hold a lagging snapshot pin at seq 1.
+	r1, b1 := p.AllocRun(1)
+	b1[0] = 1
+	if err := p.Commit(r1); err != nil {
+		t.Fatal(err)
+	}
+	lagSnap := p.Snapshot()
+	lagStamp := lagSnap.Acquire()
+	defer lagSnap.Release(lagStamp)
+
+	// Commit 2 advances anchor to 2; Commit 3's composeRPL observes
+	// lagSnap (seq 1 < anchor 2) and arms trackAllocs for Commit 4.
+	r2, b2 := p.AllocRun(1)
+	b2[0] = 2
+	p.Retire(r1)
+	if err := p.Commit(r2); err != nil {
+		t.Fatal(err)
+	}
+	r3, b3 := p.AllocRun(1)
+	b3[0] = 3
+	p.Retire(r2)
+	if err := p.Commit(r3); err != nil {
+		t.Fatal(err)
+	}
+	if !p.trackAllocs {
+		t.Fatal("premise: lagging pin did not engage alloc tracking")
+	}
+
+	// Commit 4 allocates tracked unit u while tracking is active.
+	u, bu := p.AllocRun(1)
+	bu[0] = 4
+	p.Retire(r3)
+	if err := p.Commit(u); err != nil {
+		t.Fatal(err)
+	}
+	bornSeq := p.Snapshot().Seq()
+	if got := p.allocSeqs[u]; got != bornSeq {
+		t.Fatalf("premise: allocSeqs[%d] = %d, want %d", u, got, bornSeq)
+	}
+
+	// Failed batch: retires u and allocates past MaxSize so Commit fails
+	// with ErrMaxSize after composeRPL; Abort rolls the batch back while u
+	// remains live in committed state.
+	p.Retire(u)
+	big, _ := p.AllocRun(40)
+	if err := p.Commit(big); !errors.Is(err, ErrMaxSize) {
+		t.Fatalf("oversized commit err = %v, want ErrMaxSize", err)
+	}
+	p.Abort()
+
+	if got := p.allocSeqs[u]; got != bornSeq {
+		t.Fatalf("failed Commit + Abort erased allocSeqs[%d]: got %d, want %d", u, got, bornSeq)
+	}
+
+	// Subsequent valid commit retiring u must stamp u's real bornSeq
+	// (leaving u eligible past lagSnap at seq 1, never pin-blocked at 0).
+	r4, b4 := p.AllocRun(1)
+	b4[0] = 4
+	p.Retire(u)
+	if err := p.Commit(r4); err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, seg := range p.rpl {
+		for _, e := range seg.entries {
+			if !e.isMarker() && u >= e.first && u < e.first+node.UnitID(e.count) {
+				found = true
+				if e.alloc != bornSeq {
+					t.Fatalf("retired unit %d listed with alloc=%d, want %d", u, e.alloc, bornSeq)
+				}
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("retired unit %d not found in RPL", u)
 	}
 }
