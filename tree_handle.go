@@ -61,6 +61,15 @@ func (t *Tree) Get(key []byte) (val []byte, ok bool, err error) {
 	return t.t.Get(key)
 }
 
+// EstimateSpan returns an estimated fraction in [0, 1] of the tree's
+// keyspace covered by half-open [lo, hi) (nil lo unbounded below, nil hi
+// unbounded above) from interior branch fanout divergence and leaf
+// restart-group positions without decoding leaf entries
+// (REQ-core-estimate-span).
+func (t *Tree) EstimateSpan(lo, hi []byte) (float64, error) {
+	return t.t.EstimateSpan(lo, hi)
+}
+
 // Put stores val under key, replacing any existing value.
 func (t *Tree) Put(key, val []byte) error {
 	if err := t.tx.writable("write", t.name); err != nil {
@@ -142,6 +151,15 @@ func (c *Cursor) Prev() bool { return c.c.Prev() }
 // logical key (per the tree's declared suffix width), landing on the
 // next logical key's first entry.
 func (c *Cursor) NextLogical() bool { return c.c.NextLogical() }
+
+// SetSuffixBounds restricts all positioning and stepping on c to entries
+// with len(key) >= SuffixWidth whose trailing SuffixWidth-byte suffix
+// lies within inclusive [min, max] (nil min unbounded below, nil max
+// unbounded above; both nil clearing the filter on any tree; min > max
+// producing an empty scan), failing and invalidating c if either bound
+// is non-nil when SuffixWidth == 0 or len(bound) != SuffixWidth
+// (REQ-core-suffix-scan).
+func (c *Cursor) SetSuffixBounds(min, max []byte) { c.c.SetSuffixBounds(min, max) }
 
 // Valid reports whether the cursor stands on an entry; Err
 // distinguishes failure from exhaustion.

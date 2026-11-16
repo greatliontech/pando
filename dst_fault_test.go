@@ -4,10 +4,14 @@ package pando_test
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"runtime"
+	"slices"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -227,7 +231,7 @@ func TestDSTAnchoredCheckpointAfterFailedBarrier(t *testing.T) {
 				if w := p.wrongAnswer.Load(); w != 0 {
 					t.Fatalf("step %d after the failed barrier did not answer the contract (1 checkpoint, 2 view, 3 close, 4 reopen)", w)
 				}
-				simulation.Host("db", simulation.HostConfig{}, func() {
+				simulation.Host("db", func() {
 					dstVerify(t, p.checkpoint.Load(), true)
 				})
 				t.Logf("same-boot reopen recovered seq %d", p.retrySeq.Load())
@@ -303,7 +307,7 @@ func TestDSTEveryCommitReopenAfterFailedBarrier(t *testing.T) {
 				if w := p.wrongAnswer.Load(); w != 0 {
 					t.Fatalf("the same-boot reopen under the healed fault failed (step %d)", w)
 				}
-				simulation.Host("db", simulation.HostConfig{}, func() {
+				simulation.Host("db", func() {
 					dstVerify(t, p.committed.Load(), false)
 				})
 				t.Logf("committed %d, failed barriers %d", p.committed.Load(), p.faults.Load())
@@ -564,7 +568,7 @@ func TestDSTEveryCommitThroughWritebackPulses(t *testing.T) {
 				dstCut(t, seed, 60*time.Millisecond, 6*dstDiskLatency, p.committed.Load, 0, 400) // the crash ends the workload
 				dstFaultOutcome(t, &p)
 				simulation.HealWriteback("db") // the fault survives a power cycle; recovery runs on a healed medium
-				simulation.Host("db", simulation.HostConfig{}, func() {
+				simulation.Host("db", func() {
 					dstVerify(t, p.committed.Load(), false)
 				})
 				t.Logf("committed %d, failed barriers %d", p.committed.Load(), p.faults.Load())
@@ -620,7 +624,7 @@ func TestDSTDiskFailurePulses(t *testing.T) {
 				dstFaultOutcome(t, &p)
 				simulation.HealDisk("db")
 				simulation.HealFile("db", dstPath)
-				simulation.Host("db", simulation.HostConfig{}, func() {
+				simulation.Host("db", func() {
 					if anchored {
 						dstVerify(t, p.checkpoint.Load(), true)
 					} else {
@@ -686,7 +690,7 @@ func TestDSTBitRotSurfacesLoudly(t *testing.T) {
 					simulation.CorruptFile("db", dstPath)
 				})
 				simulation.CrashHost("db")
-				simulation.Host("db", simulation.HostConfig{}, func() {
+				simulation.Host("db", func() {
 					db, err := pando.Open(dstPath, pando.Options{MaxSize: 1 << 26})
 					if err != nil {
 						if !loudErr(err) {
@@ -774,18 +778,14 @@ func TestDSTBitRotSurfacesLoudly(t *testing.T) {
 }
 
 // TestDSTFullDiskRefusesCreate: a store cannot be created on a full
-// disk — Create refuses with the filesystem's error and leaves
-// nothing behind. Harness cap: godst's LimitDisk charges logical bytes and
-// never fails a write into a hole, and this build's writes are all
-// slab pwrites into a sparse grow, so the full-disk edge inside a
-// commit is unreachable here; that edge belongs to the pager's own vfs
-// seam, outside the simulator.
+// disk — Create refuses with ErrNoSpace, leaves nothing at the target
+// path or temporary sibling, and succeeds once disk space is available.
 func TestDSTFullDiskRefusesCreate(t *testing.T) {
 	simulation.Test(t, 1, func(t *testing.T) {
-		simulation.Host("db", simulation.HostConfig{}, func() {
+		simulation.Host("db", func() {
 			simulation.LimitDisk("db", 0)
-			if _, err := pando.Create(dstPath, pando.Options{MaxSize: 1 << 26}, nil); err == nil {
-				t.Fatal("a store was created on a full disk")
+			if _, err := pando.Create(dstPath, pando.Options{MaxSize: 1 << 26}, nil); !errors.Is(err, pando.ErrNoSpace) || errors.Is(err, pando.ErrCorrupt) {
+				t.Fatalf("Create on a 0-byte disk = %v, want ErrNoSpace without ErrCorrupt", err)
 			}
 			if _, err := os.Stat(dstPath); !errors.Is(err, os.ErrNotExist) {
 				t.Fatalf("the refused create left %v behind", err)
@@ -796,6 +796,873 @@ func TestDSTFullDiskRefusesCreate(t *testing.T) {
 				t.Fatalf("open after the disk freed: %v", err)
 			}
 			db.Close()
+		})
+	})
+}
+
+// TestDSTSparseLimitDiskMidCommitENOSPC exercises sparse 4 KiB block-quota
+// exhaustion across Create's initializer, WindowOpen fallocate fallback and
+// RPL pool return, mid-Commit slab pwrite ENOSPC into fresh sparse holes,
+// sparse Snapshot.CloneTo below HighWater*4096, and CrashHost recovery.
+func TestDSTSparseLimitDiskMidCommitENOSPC(t *testing.T) {
+	// Arm 1: Create mid-initializer ENOSPC unlinks .create-* and frees all
+	// allocated 4 KiB blocks so a smaller Create under the exact same quota
+	// succeeds immediately.
+	t.Run("create-mid-init-cleanup", func(t *testing.T) {
+		simulation.Test(t, 1, func(t *testing.T) {
+			simulation.Host("db", func() {
+				const quota = 12 * 4096 // 12 allocated 4 KiB blocks
+				simulation.LimitDisk("db", quota)
+				_, err := pando.Create(dstPath, pando.Options{MaxSize: 1 << 26}, func(tx *pando.Tx) error {
+					tr, err := tx.CreateTree("t", pando.TreeConfig{})
+					if err != nil {
+						return err
+					}
+					payload := bytes.Repeat([]byte{'x'}, 2048)
+					for i := 0; i < 40; i++ {
+						if err := tr.Put([]byte(fmt.Sprintf("k/%03d", i)), payload); err != nil {
+							return err
+						}
+					}
+					return nil
+				})
+				if !errors.Is(err, pando.ErrNoSpace) || errors.Is(err, pando.ErrCorrupt) || errors.Is(err, pando.ErrFaulted) {
+					t.Fatalf("mid-init Create ENOSPC = %v, want ErrNoSpace alone", err)
+				}
+				if _, stErr := os.Stat(dstPath); !errors.Is(stErr, os.ErrNotExist) {
+					t.Fatalf("failed Create left target stat = %v", stErr)
+				}
+				entries, rdErr := os.ReadDir("/")
+				if rdErr != nil {
+					t.Fatalf("ReadDir(/): %v", rdErr)
+				}
+				for _, ent := range entries {
+					if strings.Contains(ent.Name(), "db.pando") {
+						t.Fatalf("failed Create left %q in /", ent.Name())
+					}
+				}
+				db, err := pando.Create(dstPath, pando.Options{MaxSize: 1 << 26}, func(tx *pando.Tx) error {
+					tr, err := tx.CreateTree("t", pando.TreeConfig{})
+					if err != nil {
+						return err
+					}
+					return tr.Put([]byte("ok"), []byte("1"))
+				})
+				if err != nil {
+					t.Fatalf("small Create under same %dB quota failed (leaked blocks?): %v", quota, err)
+				}
+				if err := db.Close(); err != nil {
+					t.Fatalf("close: %v", err)
+				}
+			})
+		})
+	})
+
+	// Arm 2: Mid-commit ENOSPC, WindowOpen fallocate fallback (including RPL
+	// pool return), sparse CloneTo under tight block quota, and crash recovery.
+	for _, seed := range dstSeeds[:6] {
+		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
+			dstSim(t, seed, func(t *testing.T) {
+				const clonePath = "/clone.pando"
+				simulation.Host("db", func() {
+					db, err := pando.Create(dstPath, pando.Options{MaxSize: 1 << 26}, func(tx *pando.Tx) error {
+						tr, err := tx.CreateTree("t", pando.TreeConfig{})
+						if err != nil {
+							return err
+						}
+						for i := 0; i < 32; i++ {
+							if err := tr.Put([]byte(fmt.Sprintf("base/%02d", i)), []byte(fmt.Sprintf("v/%02d", i))); err != nil {
+								return err
+							}
+						}
+						return nil
+					})
+					if err != nil {
+						t.Fatalf("create: %v", err)
+					}
+					defer func() {
+						if t.Failed() {
+							_ = db.Close()
+						}
+					}()
+
+					// Inflate HighWater via a large second tree, then drop it so
+					// the store has a high frontier, eligible RPL runs, and small
+					// live reachable state.
+					if err := db.Update(func(tx *pando.Tx) error {
+						tr, err := tx.CreateTree("dropme", pando.TreeConfig{})
+						if err != nil {
+							return err
+						}
+						big := bytes.Repeat([]byte{'B'}, 1024)
+						for i := 0; i < 600; i++ {
+							if err := tr.Put([]byte(fmt.Sprintf("d/%04d", i)), big); err != nil {
+								return err
+							}
+						}
+						return nil
+					}); err != nil {
+						t.Fatalf("populate dropme: %v", err)
+					}
+					if err := db.Update(func(tx *pando.Tx) error {
+						return tx.DropTree("dropme")
+					}); err != nil {
+						t.Fatalf("drop dropme: %v", err)
+					}
+					// Advance one small commit so the dropped runs sit at or below
+					// the reclaim floor and become eligible for RPL reuse.
+					if err := db.Update(func(tx *pando.Tx) error {
+						tr, err := tx.Tree("t")
+						if err != nil {
+							return err
+						}
+						return tr.Put([]byte("marker"), []byte("1"))
+					}); err != nil {
+						t.Fatalf("advance floor: %v", err)
+					}
+
+					st := db.Stats()
+					if st.FrontierUnits < 120 {
+						t.Fatalf("expected inflated FrontierUnits >= 120, got %d", st.FrontierUnits)
+					}
+
+					// Sparse CloneTo: source HighWater*4096 is >= 480 KiB, and the
+					// source file itself holds ~st.FrontierUnits allocated blocks.
+					// Cap the whole disk at (st.FrontierUnits + 24) blocks — far
+					// below 2 * st.FrontierUnits — proving CloneTo leaves unreached
+					// units below HighWater as sparse holes.
+					sn, err := db.Snapshot()
+					if err != nil {
+						t.Fatalf("Snapshot: %v", err)
+					}
+					simulation.LimitDisk("db", int64(st.FrontierUnits+24)*4096)
+					if err := sn.CloneTo(clonePath); err != nil {
+						t.Fatalf("sparse CloneTo failed under tight block quota: %v", err)
+					}
+					sn.Close()
+					simulation.UnlimitDisk("db")
+
+					cloned, err := pando.Open(clonePath, pando.Options{MaxSize: 1 << 26})
+					if err != nil {
+						t.Fatalf("open clone: %v", err)
+					}
+					clonedClosed := false
+					defer func() {
+						if !clonedClosed {
+							_ = cloned.Close()
+						}
+					}()
+					// SweepLeaked enters the clone's unreached sparse-hole units into
+					// its RPL; advancing one commit makes that >=32-unit sparse-hole
+					// run floor-eligible. Then cap the disk to exact current usage +
+					// 16 blocks (<32 free blocks): Load's 32-unit WindowOpen fallocate
+					// over the RPL-served sparse-hole run hits ENOSPC, returns the run
+					// to the pool (poolReturn), falls back to slab AllocFrames(32, 1),
+					// and aborts cleanly as ErrNoSpace when Commit's pwrite exhausts
+					// the 16 blocks — leaving the RPL run intact so a 1-unit Put under
+					// the same LimitDisk reuses it and commits cleanly.
+					if _, err := cloned.SweepLeaked(); err != nil {
+						t.Fatalf("clone SweepLeaked: %v", err)
+					}
+					if err := cloned.Update(func(tx *pando.Tx) error {
+						tr, err := tx.Tree("t")
+						if err != nil {
+							return err
+						}
+						return tr.Put([]byte("marker"), []byte("2"))
+					}); err != nil {
+						t.Fatalf("clone advance floor: %v", err)
+					}
+					statBlocks := func(p string) int64 {
+						f, err := os.Open(p)
+						if err != nil {
+							t.Fatalf("open %s: %v", p, err)
+						}
+						defer f.Close()
+						var s syscall.Stat_t
+						if err := syscall.Fstat(int(f.Fd()), &s); err != nil {
+							t.Fatalf("fstat %s: %v", p, err)
+						}
+						return s.Blocks
+					}
+					simulation.LimitDisk("db", (statBlocks(dstPath)+statBlocks(clonePath))*512+16*4096)
+					cIdx := 0
+					err = cloned.Update(func(tx *pando.Tx) error {
+						tr, err := tx.Tree("t")
+						if err != nil {
+							return err
+						}
+						return tr.Load(func() ([]byte, []byte, bool, error) {
+							if cIdx >= 80 {
+								return nil, nil, false, nil
+							}
+							k := []byte(fmt.Sprintf("cl/%03d", cIdx))
+							cIdx++
+							return k, []byte("small-slab-fallback"), true, nil
+						})
+					})
+					if !errors.Is(err, pando.ErrNoSpace) || errors.Is(err, pando.ErrFaulted) {
+						t.Fatalf("clone 32-unit Load under 16-block headroom = %v, want ErrNoSpace alone", err)
+					}
+					// Reset quota to current usage + 8 blocks (since the aborted Commit's
+					// pwrites materialized up to 16 hole blocks before failing) and prove
+					// a 1-unit Put reuses the intact RPL run without growing FrontierUnits.
+					stBeforePut := cloned.Stats()
+					simulation.LimitDisk("db", (statBlocks(dstPath)+statBlocks(clonePath))*512+8*4096)
+					if err := cloned.Update(func(tx *pando.Tx) error {
+						tr, err := tx.Tree("t")
+						if err != nil {
+							return err
+						}
+						return tr.Put([]byte("cl-small"), bytes.Repeat([]byte{'R'}, 8192))
+					}); err != nil {
+						t.Fatalf("clone small Put after RPL WindowOpen ENOSPC abort: %v", err)
+					}
+					stAfterPut := cloned.Stats()
+					if stAfterPut.FrontierUnits != stBeforePut.FrontierUnits || stAfterPut.ReclaimBacklogUnits >= stBeforePut.ReclaimBacklogUnits {
+						t.Fatalf("clone Put did not reuse RPL run cleanly: frontier %d->%d, backlog %d->%d",
+							stBeforePut.FrontierUnits, stAfterPut.FrontierUnits,
+							stBeforePut.ReclaimBacklogUnits, stAfterPut.ReclaimBacklogUnits)
+					}
+
+					// Directly pin WindowOpen ENOSPC poolReturn within a single committing
+					// batch: drain all but ~40 sparse-hole RPL units into slab overflow
+					// frames (<64 remaining so only ONE 32-unit run exists), let t2.Load's
+					// 32-unit WindowOpen hit fallocate ENOSPC under 16-block LimitDisk and
+					// fall back to AllocFrames(32, 1) via poolReturn, then UnlimitDisk so
+					// Commit's pwrites succeed with zero FrontierUnits growth.
+					hwBeforeRescue := stAfterPut.FrontierUnits
+					remBacklog := int(stAfterPut.ReclaimBacklogUnits)
+					if remBacklog < 40 {
+						t.Fatalf("expected >=40 sparse RPL units left on clone, got %d", remBacklog)
+					}
+					simulation.LimitDisk("db", (statBlocks(dstPath)+statBlocks(clonePath))*512+16*4096)
+					if err := cloned.Update(func(tx *pando.Tx) error {
+						tr, err := tx.Tree("t")
+						if err != nil {
+							return err
+						}
+						if drain := remBacklog - 40; drain > 1 {
+							if err := tr.Put([]byte("cl-drain"), make([]byte, (drain-1)*4096)); err != nil {
+								return err
+							}
+						}
+						t2, err := tx.CreateTree("t2", pando.TreeConfig{})
+						if err != nil {
+							return err
+						}
+						rIdx := 0
+						if err := t2.Load(func() ([]byte, []byte, bool, error) {
+							if rIdx >= 20 {
+								return nil, nil, false, nil
+							}
+							k := []byte(fmt.Sprintf("r/%03d", rIdx))
+							rIdx++
+							return k, []byte("rescued-by-poolReturn"), true, nil
+						}); err != nil {
+							return err
+						}
+						simulation.UnlimitDisk("db")
+						return nil
+					}); err != nil {
+						t.Fatalf("clone in-batch WindowOpen ENOSPC -> poolReturn -> AllocFrames commit: %v", err)
+					}
+					if gotHW := cloned.Stats().FrontierUnits; gotHW != hwBeforeRescue {
+						t.Fatalf("missing poolReturn grew FrontierUnits %d -> %d", hwBeforeRescue, gotHW)
+					}
+					clonedClosed = true
+					if err := cloned.Close(); err != nil {
+						t.Fatalf("close clone: %v", err)
+					}
+					if err := os.Remove(clonePath); err != nil {
+						t.Fatalf("remove clone: %v", err)
+					}
+					// Make the unlink of clonePath durable in "/" so CrashHost below does
+					// not resurrect clonePath's allocated blocks on reboot.
+					if dirF, err := os.Open("/"); err != nil {
+						t.Fatalf("open /: %v", err)
+					} else {
+						if err := dirF.Sync(); err != nil {
+							_ = dirF.Close()
+							t.Fatalf("sync /: %v", err)
+						}
+						_ = dirF.Close()
+					}
+
+					// Now cap disk at (st.FrontierUnits + 3) blocks: only 3 fresh
+					// 4 KiB blocks above the already-allocated frontier can be
+					// materialized. A huge bulk Load exceeds both the RPL pool and
+					// those 3 blocks: WindowOpen fallocate hits ENOSPC and falls
+					// back to slab buffers, and Commit's pwrite hits ENOSPC mid-way
+					// through the fresh holes without engaging ErrFaulted.
+					simulation.LimitDisk("db", int64(st.FrontierUnits+3)*4096)
+					pinBefore, err := db.Snapshot()
+					if err != nil {
+						t.Fatalf("Snapshot before ENOSPC: %v", err)
+					}
+					defer pinBefore.Close()
+
+					loadIdx := 0
+					loadVal := bytes.Repeat([]byte{'L'}, 1024)
+					err = db.Update(func(tx *pando.Tx) error {
+						tr, err := tx.Tree("t")
+						if err != nil {
+							return err
+						}
+						return tr.Load(func() ([]byte, []byte, bool, error) {
+							if loadIdx >= 1200 {
+								return nil, nil, false, nil
+							}
+							k := []byte(fmt.Sprintf("over/%05d", loadIdx))
+							loadIdx++
+							return k, loadVal, true, nil
+						})
+					})
+					if !errors.Is(err, pando.ErrNoSpace) || errors.Is(err, pando.ErrFaulted) || errors.Is(err, pando.ErrCorrupt) {
+						t.Fatalf("oversized Load under LimitDisk = %v, want ErrNoSpace alone", err)
+					}
+
+					// Also test large overflow extent WindowOpen (>= 64 KiB) ENOSPC
+					// fallback -> mid-commit slab pwrite ENOSPC (exceeding both the
+					// RPL pool and the 3-block fresh quota).
+					bigExt := bytes.Repeat([]byte{'E'}, int(st.FrontierUnits+16)*4096)
+					err = db.Update(func(tx *pando.Tx) error {
+						tr, err := tx.Tree("t")
+						if err != nil {
+							return err
+						}
+						return tr.Put([]byte("huge-ext"), bigExt)
+					})
+					if !errors.Is(err, pando.ErrNoSpace) || errors.Is(err, pando.ErrFaulted) || errors.Is(err, pando.ErrCorrupt) {
+						t.Fatalf("oversized extent Put under LimitDisk = %v, want ErrNoSpace alone", err)
+					}
+
+					// Live View and pre-fault Snapshot both observe the exact intact
+					// state, and a small commit reusing already-allocated RPL blocks
+					// succeeds on the same open DB while LimitDisk remains active.
+					checkBase := func(tx *pando.Tx, wantSmall bool) error {
+						tr, err := tx.Tree("t")
+						if err != nil {
+							return err
+						}
+						for i := 0; i < 32; i++ {
+							k := []byte(fmt.Sprintf("base/%02d", i))
+							v, ok, err := tr.Get(k)
+							if err != nil || !ok || string(v) != fmt.Sprintf("v/%02d", i) {
+								return fmt.Errorf("%s = %q,%v,%v", k, v, ok, err)
+							}
+						}
+						if _, ok, err := tr.Get([]byte("huge-ext")); err != nil || ok {
+							return fmt.Errorf("aborted huge-ext leaked: ok=%v err=%v", ok, err)
+						}
+						if _, ok, err := tr.Get([]byte("over/00000")); err != nil || ok {
+							return fmt.Errorf("aborted Load leaked: ok=%v err=%v", ok, err)
+						}
+						v, ok, err := tr.Get([]byte("small-reuse"))
+						if err != nil || ok != wantSmall || (wantSmall && string(v) != "reused") {
+							return fmt.Errorf("small-reuse = %q,%v,%v (want %v)", v, ok, err, wantSmall)
+						}
+						return nil
+					}
+					if err := db.View(func(tx *pando.Tx) error { return checkBase(tx, false) }); err != nil {
+						t.Fatalf("live View after mid-commit ENOSPC: %v", err)
+					}
+					if err := db.Update(func(tx *pando.Tx) error {
+						tr, err := tx.Tree("t")
+						if err != nil {
+							return err
+						}
+						return tr.Put([]byte("small-reuse"), []byte("reused"))
+					}); err != nil {
+						t.Fatalf("small RPL-reusing Update failed under active LimitDisk: %v", err)
+					}
+					if err := pinBefore.View(func(tx *pando.Tx) error { return checkBase(tx, false) }); err != nil {
+						t.Fatalf("pinned Snapshot mutated across ENOSPC + reuse: %v", err)
+					}
+					if err := db.View(func(tx *pando.Tx) error { return checkBase(tx, true) }); err != nil {
+						t.Fatalf("live View after reuse commit: %v", err)
+					}
+
+					// Trigger one more mid-commit ENOSPC immediately before CrashHost
+					// so CrashTear exercises unreferenced hole-filling dirty pages
+					// written by an aborted commit past HighWater.
+					err = db.Update(func(tx *pando.Tx) error {
+						tr, err := tx.Tree("t")
+						if err != nil {
+							return err
+						}
+						return tr.Put([]byte("huge-ext-2"), bigExt)
+					})
+					if !errors.Is(err, pando.ErrNoSpace) || errors.Is(err, pando.ErrFaulted) {
+						t.Fatalf("pre-crash ENOSPC = %v, want ErrNoSpace alone", err)
+					}
+				})
+
+				simulation.CrashHost("db")
+
+				simulation.Host("db", func() {
+					simulation.UnlimitDisk("db")
+					db, err := pando.Open(dstPath, pando.Options{MaxSize: 1 << 26})
+					if err != nil {
+						t.Fatalf("post-crash Open after mid-commit ENOSPC: %v", err)
+					}
+					defer db.Close()
+					rep, err := db.Scrub()
+					if err != nil || len(rep.Faults) != 0 {
+						t.Fatalf("post-crash Scrub = %v, faults=%v", err, rep.Faults)
+					}
+					if err := db.View(func(tx *pando.Tx) error {
+						tr, err := tx.Tree("t")
+						if err != nil {
+							return err
+						}
+						v, ok, err := tr.Get([]byte("small-reuse"))
+						if err != nil || !ok || string(v) != "reused" {
+							return fmt.Errorf("recovered small-reuse = %q,%v,%v", v, ok, err)
+						}
+						if _, ok, err := tr.Get([]byte("huge-ext-2")); err != nil || ok {
+							return fmt.Errorf("aborted huge-ext-2 survived crash: ok=%v err=%v", ok, err)
+						}
+						return nil
+					}); err != nil {
+						t.Fatal(err)
+					}
+					if err := db.Update(func(tx *pando.Tx) error {
+						tr, err := tx.Tree("t")
+						if err != nil {
+							return err
+						}
+						return tr.Put([]byte("post-unlimit"), bytes.Repeat([]byte{'P'}, 96<<10))
+					}); err != nil {
+						t.Fatalf("Update after UnlimitDisk + reopen failed: %v", err)
+					}
+					// CompactStep shrinks the inflated frontier and Truncate releases
+					// physical 4 KiB blocks back to the host quota.
+					if err := db.Update(func(tx *pando.Tx) error {
+						tr, err := tx.Tree("t")
+						if err != nil {
+							return err
+						}
+						_, err = tr.Delete([]byte("post-unlimit"))
+						return err
+					}); err != nil {
+						t.Fatalf("delete post-unlimit: %v", err)
+					}
+					for range 8 {
+						if _, err := db.CompactStep(64); err != nil {
+							t.Fatalf("CompactStep shrink: %v", err)
+						}
+					}
+					if shrunk := db.Stats().FrontierUnits; shrunk >= 64 {
+						t.Fatalf("expected CompactStep to shrink frontier below 64, got %d", shrunk)
+					}
+					simulation.LimitDisk("db", 96*4096)
+					if err := db.Update(func(tx *pando.Tx) error {
+						tr, err := tx.Tree("t")
+						if err != nil {
+							return err
+						}
+						return tr.Put([]byte("after-shrink"), bytes.Repeat([]byte{'S'}, 64<<10))
+					}); err != nil {
+						t.Fatalf("Update under 96-block quota after CompactStep shrink failed: %v", err)
+					}
+				})
+			})
+		})
+	}
+}
+
+// TestDSTSometimesMixedNemesis exercises unmodified pando (REQ-core-simulation-seam)
+// under simulation.Sometimes-driven workload and nemesis schedules — mixing
+// versioned (SuffixWidth=13) and zero-suffix trees, buffered sidecars/drains,
+// EstimateSpan monotonicity checks, SetSuffixBounds oracle scans, Load,
+// DeleteRange, CompactStep, DefragStep, SweepLeaked, transient LimitDisk
+// pulses, CrashHost recovery, and DPOR schedule exploration.
+func TestDSTSometimesMixedNemesis(t *testing.T) {
+	const sfxW = 13
+	makeVerKey := func(logical string, ver uint64) string {
+		b := make([]byte, len(logical)+sfxW)
+		copy(b, logical)
+		sfx := b[len(logical):]
+		binary.BigEndian.PutUint64(sfx[:8], ^ver)
+		binary.BigEndian.PutUint32(sfx[8:12], ^uint32(ver*7))
+		sfx[12] = ^byte(ver)
+		return string(b)
+	}
+	suffixOf := func(k string) []byte {
+		return []byte(k[len(k)-sfxW:])
+	}
+
+	verifyVersionedOracle := func(tr *pando.Tree, model map[string]string, minSfx, maxSfx []byte) error {
+		sorted := slices.Sorted(maps.Keys(model))
+		c := tr.Cursor()
+		c.SetSuffixBounds(minSfx, maxSfx)
+		var got []string
+		for ok := c.First(); ok; ok = c.Next() {
+			k := string(c.Key())
+			v, err := c.Value()
+			if err != nil {
+				return fmt.Errorf("cursor Value(%x): %w", k, err)
+			}
+			if want, exists := model[k]; !exists || string(v) != want {
+				return fmt.Errorf("cursor entry %x = %q, model has (%q, %v)", k, v, want, exists)
+			}
+			got = append(got, k)
+		}
+		if err := c.Err(); err != nil {
+			return fmt.Errorf("cursor forward Err: %w", err)
+		}
+		var want []string
+		for _, k := range sorted {
+			if len(k) < sfxW {
+				continue
+			}
+			sfx := suffixOf(k)
+			if minSfx != nil && bytes.Compare(sfx, minSfx) < 0 {
+				continue
+			}
+			if maxSfx != nil && bytes.Compare(sfx, maxSfx) > 0 {
+				continue
+			}
+			want = append(want, k)
+		}
+		if !slices.Equal(got, want) {
+			return fmt.Errorf("SetSuffixBounds([%x, %x]) got %d keys, want %d", minSfx, maxSfx, len(got), len(want))
+		}
+
+		// Check EstimateSpan bounds and range-inclusion monotonicity.
+		eAll, err := tr.EstimateSpan(nil, nil)
+		if err != nil {
+			return fmt.Errorf("EstimateSpan(nil, nil): %w", err)
+		}
+		if len(model) == 0 && eAll != 0 {
+			return fmt.Errorf("empty tree EstimateSpan(nil, nil) = %v, want 0", eAll)
+		}
+		if len(model) > 0 && eAll != 1 {
+			return fmt.Errorf("non-empty tree EstimateSpan(nil, nil) = %v, want 1", eAll)
+		}
+		eInner, err := tr.EstimateSpan([]byte("k/08"), []byte("k/16"))
+		if err != nil {
+			return err
+		}
+		eOuter, err := tr.EstimateSpan([]byte("k/04"), []byte("k/24"))
+		if err != nil {
+			return err
+		}
+		if eInner < 0 || eInner > eOuter || eOuter > 1 {
+			return fmt.Errorf("EstimateSpan monotonicity violated: inner=%v outer=%v", eInner, eOuter)
+		}
+		return nil
+	}
+
+	for si, seed := range dstSeeds {
+		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
+			dstSim(t, seed, func(t *testing.T) {
+				model := make(map[string]string)
+				anchoredModel := make(map[string]string)
+				winPolicy := pando.WindowsAuto
+				if si%3 == 2 {
+					winPolicy = pando.WindowsOff
+				}
+				anchored := si%2 == 1
+
+				simulation.Host("db", func() {
+					vCfg := pando.TreeConfig{
+						SuffixWidth: sfxW,
+						Leaf:        pando.LeafSegregated,
+						Branch:      pando.BranchSegregated,
+					}
+					if simulation.Sometimes("nemesis.buffered-tree", 0.7) {
+						vCfg.Branch = pando.BranchBuffered
+						vCfg.BufferFence = simulation.Sometimes("nemesis.buffer-fence", 0.7)
+						if simulation.Sometimes("nemesis.sidecar-spill", 0.6) {
+							vCfg.SidecarDepth = 2
+						}
+						if simulation.Sometimes("nemesis.drain-fullest", 0.5) {
+							vCfg.Drain = pando.DrainFullest
+						}
+					}
+					if simulation.Sometimes("nemesis.multi-unit-nodes", 0.4) {
+						vCfg.NodeSizeExp = 1
+					}
+
+					db, err := pando.Create(dstPath, pando.Options{
+						MaxSize:  1 << 26,
+						Anchored: anchored,
+						Windows:  winPolicy,
+					}, func(tx *pando.Tx) error {
+						_, err := tx.CreateTree("mvcc", vCfg)
+						return err
+					})
+					if err != nil {
+						t.Fatalf("create: %v", err)
+					}
+
+					var ver uint64 = 1
+					for step := 0; step < 36; step++ {
+						diskLimited := false
+						if simulation.Sometimes("nemesis.tight-disk-pulse", 0.2) {
+							hw := db.Stats().FrontierUnits
+							simulation.LimitDisk("db", int64(hw+1)*4096)
+							diskLimited = true
+						}
+
+						staged := maps.Clone(model)
+						err := db.Update(func(tx *pando.Tx) error {
+							tr, err := tx.Tree("mvcc")
+							if err != nil {
+								return err
+							}
+							if step > 0 && simulation.Sometimes("workload.bulk-reload", 0.12) {
+								clear(staged)
+								for k := 0; k < 28; k++ {
+									ver++
+									fk := makeVerKey(fmt.Sprintf("k/%02d", k), ver)
+									fv := fmt.Sprintf("load/%d/%d", step, k)
+									staged[fk] = fv
+								}
+								keys := slices.Sorted(maps.Keys(staged))
+								idx := 0
+								return tr.Load(func() ([]byte, []byte, bool, error) {
+									if idx >= len(keys) {
+										return nil, nil, false, nil
+									}
+									k := keys[idx]
+									idx++
+									return []byte(k), []byte(staged[k]), true, nil
+								})
+							}
+							if simulation.Sometimes("workload.delete-range", 0.2) {
+								lo := fmt.Sprintf("k/%02d", (step*3)%20)
+								hi := fmt.Sprintf("k/%02d", (step*3)%20+5)
+								if err := tr.DeleteRange([]byte(lo), []byte(hi)); err != nil {
+									return err
+								}
+								for k := range staged {
+									if k >= lo && k < hi {
+										delete(staged, k)
+									}
+								}
+							}
+							writes := 6
+							if diskLimited {
+								writes = 24
+							}
+							for w := 0; w < writes; w++ {
+								ver++
+								lk := fmt.Sprintf("k/%02d", (step*5+w)%32)
+								fk := makeVerKey(lk, ver)
+								fv := fmt.Sprintf("val/%d/%d", step, ver)
+								if diskLimited {
+									fv = string(bytes.Repeat([]byte{'D'}, 1536))
+								}
+								if err := tr.Put([]byte(fk), []byte(fv)); err != nil {
+									return err
+								}
+								staged[fk] = fv
+							}
+							return nil
+						})
+
+						if diskLimited {
+							simulation.UnlimitDisk("db")
+						}
+						if err != nil {
+							if diskLimited && errors.Is(err, pando.ErrNoSpace) && !errors.Is(err, pando.ErrFaulted) {
+								// Aborted cleanly: live state must still match model.
+							} else {
+								t.Fatalf("step %d Update failed unexpectedly (limited=%v): %v", step, diskLimited, err)
+							}
+						} else {
+							model = staged
+							if !anchored {
+								anchoredModel = maps.Clone(model)
+							}
+						}
+
+						if simulation.Sometimes("nemesis.maint-compact", 0.25) {
+							if _, err := db.CompactStep(8); err != nil {
+								t.Fatalf("CompactStep: %v", err)
+							}
+						}
+						if simulation.Sometimes("nemesis.maint-defrag", 0.25) {
+							if _, err := db.DefragStep(8); err != nil {
+								t.Fatalf("DefragStep: %v", err)
+							}
+						}
+						if simulation.Sometimes("nemesis.maint-sweep", 0.15) {
+							if _, err := db.SweepLeaked(); err != nil {
+								t.Fatalf("SweepLeaked: %v", err)
+							}
+						}
+						if anchored && simulation.Sometimes("nemesis.checkpoint", 0.35) {
+							if err := db.Checkpoint(); err != nil {
+								t.Fatalf("Checkpoint: %v", err)
+							}
+							anchoredModel = maps.Clone(model)
+						}
+
+						if err := db.View(func(tx *pando.Tx) error {
+							tr, err := tx.Tree("mvcc")
+							if err != nil {
+								return err
+							}
+							minB := make([]byte, sfxW)
+							maxB := bytes.Repeat([]byte{0xff}, sfxW)
+							// Encoded suffixes invert ver (^ver) in sfx[:8], so newer versions have
+							// smaller 8-byte prefixes and older untouched pages prune via matchPage.
+							binary.BigEndian.PutUint64(minB[:8], ^ver)
+							binary.BigEndian.PutUint64(maxB[:8], ^(ver / 2))
+							return verifyVersionedOracle(tr, model, minB, maxB)
+						}); err != nil {
+							t.Fatalf("step %d live oracle: %v", step, err)
+						}
+					}
+				})
+
+				simulation.CrashHost("db")
+
+				simulation.Host("db", func() {
+					db, err := pando.Open(dstPath, pando.Options{
+						MaxSize:  1 << 26,
+						Anchored: anchored,
+						Windows:  winPolicy,
+					})
+					if err != nil {
+						t.Fatalf("reopen: %v", err)
+					}
+					defer db.Close()
+					rep, err := db.Scrub()
+					if err != nil || len(rep.Faults) != 0 {
+						t.Fatalf("reopen Scrub = %v, faults=%v", err, rep.Faults)
+					}
+					if err := db.View(func(tx *pando.Tx) error {
+						tr, err := tx.Tree("mvcc")
+						if err != nil {
+							return err
+						}
+						if !anchored {
+							return verifyVersionedOracle(tr, anchoredModel, nil, nil)
+						}
+						// In anchored mode with CrashTear, subset persistence may
+						// advance to a complete committed prefix at or ahead of
+						// anchoredModel; verify structural + EstimateSpan invariants.
+						e, err := tr.EstimateSpan(nil, nil)
+						if err != nil {
+							return err
+						}
+						c := tr.Cursor()
+						count := 0
+						for ok := c.First(); ok; ok = c.Next() {
+							if _, err := c.Value(); err != nil {
+								return err
+							}
+							count++
+						}
+						if err := c.Err(); err != nil {
+							return err
+						}
+						if (count == 0 && e != 0) || (count > 0 && e != 1) {
+							return fmt.Errorf("recovered count=%d EstimateSpan(nil,nil)=%v", count, e)
+						}
+						return nil
+					}); err != nil {
+						t.Fatal(err)
+					}
+				})
+			})
+		})
+	}
+
+	// Systematic schedule exploration over concurrent UpdateScoped writers
+	// and View readers calling EstimateSpan + SetSuffixBounds.
+	t.Run("explore-concurrent-views-and-scoped-writes", func(t *testing.T) {
+		simulation.ExploreTest(t, 7, simulation.ExploreOptions{
+			Mode:         simulation.Exhaustive,
+			MaxSchedules: 16,
+		}, func() error {
+			var runErr error
+			simulation.Host("db", func() {
+				db, err := pando.Create(dstPath, pando.Options{MaxSize: 1 << 25, Anchored: true}, func(tx *pando.Tx) error {
+					for _, name := range []string{"a", "b"} {
+						tr, err := tx.CreateTree(name, pando.TreeConfig{
+							SuffixWidth: sfxW,
+							Branch:      pando.BranchBuffered,
+							BufferFence: true,
+						})
+						if err != nil {
+							return err
+						}
+						for i := 0; i < 6; i++ {
+							if err := tr.Put([]byte(makeVerKey(fmt.Sprintf("k/%02d", i), 1)), []byte("v1")); err != nil {
+								return err
+							}
+						}
+					}
+					return nil
+				})
+				if err != nil {
+					runErr = err
+					return
+				}
+				defer db.Close()
+
+				errCh := make(chan error, 3)
+				for wi, scope := range []string{"a", "b"} {
+					ver := uint64(10 + wi*10)
+					go func() {
+						runtime.Gosched()
+						errCh <- db.UpdateScoped([]string{scope}, func(tx *pando.Tx) error {
+							tr, err := tx.Tree(scope)
+							if err != nil {
+								return err
+							}
+							for i := 0; i < 4; i++ {
+								if err := tr.Put([]byte(makeVerKey(fmt.Sprintf("k/%02d", i), ver+uint64(i))), []byte("v2")); err != nil {
+									return err
+								}
+							}
+							return nil
+						})
+					}()
+				}
+				go func() {
+					runtime.Gosched()
+					errCh <- db.View(func(tx *pando.Tx) error {
+						for _, name := range []string{"a", "b"} {
+							tr, err := tx.Tree(name)
+							if err != nil {
+								return err
+							}
+							e, err := tr.EstimateSpan([]byte("k/01"), []byte("k/05"))
+							if err != nil {
+								return err
+							}
+							if e < 0 || e > 1 {
+								return fmt.Errorf("%s EstimateSpan = %v", name, e)
+							}
+							minB := make([]byte, sfxW)
+							c := tr.Cursor()
+							c.SetSuffixBounds(minB, nil)
+							for ok := c.First(); ok; ok = c.Next() {
+								if _, err := c.Value(); err != nil {
+									return err
+								}
+							}
+							if err := c.Err(); err != nil {
+								return err
+							}
+						}
+						return nil
+					})
+				}()
+				for range 3 {
+					if e := <-errCh; e != nil && runErr == nil {
+						runErr = e
+					}
+				}
+			})
+			return runErr
 		})
 	})
 }
@@ -825,7 +1692,7 @@ func TestDSTCrashRecoverySlowDisk(t *testing.T) {
 					}()
 				})
 				dstCut(t, seed, 50*time.Millisecond, 6*perOp, p.committed.Load, 0, 400)
-				simulation.Host("db", simulation.HostConfig{}, func() {
+				simulation.Host("db", func() {
 					dstVerify(t, p.committed.Load(), false)
 				})
 			})

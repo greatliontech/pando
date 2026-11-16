@@ -54,6 +54,8 @@ type Cursor struct {
 	plainKbuf    []byte // plain-cursor kbuf backing array retained across mc switches
 	idx          int
 	valid        bool
+	sfxOn        bool
+	sfxEmpty     bool
 	err          error
 	logBuf       []byte // NextLogical's copy of the current key
 	decodeFailed bool
@@ -70,6 +72,7 @@ type Cursor struct {
 	// positioning dispatch must not displace the hot cache line.
 	mc     *mergeCursor
 	mcPool *mergeCursor
+	sfx    *suffixFilter
 }
 
 // syncMC mirrors the merge cursor's position into the plain accessor
@@ -113,7 +116,10 @@ func (c *Cursor) Reset(t *Tree) {
 	c.grp, c.win, c.nGrps, c.fwdRun = 0, 0, 0, 0
 	c.ents = c.ents[:0]
 	c.idx = 0
-	c.valid, c.err = false, nil
+	c.valid, c.sfxOn, c.sfxEmpty, c.err = false, false, false, nil
+	if c.sfx != nil {
+		c.sfx.clear()
+	}
 	if t.bb != nil {
 		if c.mc == nil && cap(c.kbuf) > cap(c.plainKbuf) {
 			c.plainKbuf = c.kbuf[:0]
@@ -122,6 +128,7 @@ func (c *Cursor) Reset(t *Tree) {
 			c.mcPool = &mergeCursor{}
 		}
 		c.mcPool.reset(t)
+		c.mcPool.sfx = c.sfx
 		c.mc = c.mcPool
 	} else {
 		if c.mc != nil {
@@ -146,7 +153,10 @@ func (c *Cursor) ReleasePages() {
 	c.leafID, c.leafPage = 0, nil
 	c.kidLv = nil
 	c.t = nil
-	c.valid, c.err = false, nil
+	c.valid, c.sfxOn, c.sfxEmpty, c.err = false, false, false, nil
+	if c.sfx != nil {
+		c.sfx.clear()
+	}
 	if c.mcPool != nil {
 		c.mcPool.releasePages()
 	}
@@ -161,7 +171,7 @@ func (c *Cursor) ReleasePages() {
 // accessors gate on the generation too: a write transaction's leaf
 // window is a slab buffer a later Put rewrites in place, and serving
 // bytes at stale offsets would be silent garbage).
-func (c *Cursor) Valid() bool { return c.valid && c.gen == c.t.gen }
+func (c *Cursor) Valid() bool { return c.valid && c.gen == c.t.gen && c.t.poisoned == nil }
 
 // Err returns the error that invalidated the cursor, if any.
 func (c *Cursor) Err() error { return c.err }
@@ -205,14 +215,18 @@ func (c *Cursor) fail(err error) {
 	}
 }
 
-// live is the per-operation gate: sticky errors and mutation
-// invalidation.
+// live is the per-operation gate: sticky errors, mutation invalidation,
+// and the owning tree's poison/comparator-error gate.
 func (c *Cursor) live() bool {
 	if c.err != nil {
 		return false
 	}
 	if c.gen != c.t.gen {
 		c.fail(ErrCursorInvalidated)
+		return false
+	}
+	if err := c.t.gate(); err != nil {
+		c.fail(err)
 		return false
 	}
 	return true
@@ -426,10 +440,17 @@ func (c *Cursor) First() bool {
 		return false
 	}
 	c.reset()
+	if c.sfxEmpty {
+		return c.checkEmptySuffixRoot()
+	}
 	if c.t.root == 0 {
 		return false
 	}
-	if !c.descend(c.t.root, c.pickFirst) {
+	if c.sfxOn {
+		if !c.descendFirstMatch(c.t.root) {
+			return false
+		}
+	} else if !c.descend(c.t.root, c.pickFirst) {
 		return false
 	}
 	if !c.decodeGrpN(0, 1) {
@@ -447,10 +468,17 @@ func (c *Cursor) Last() bool {
 		return false
 	}
 	c.reset()
+	if c.sfxEmpty {
+		return c.checkEmptySuffixRoot()
+	}
 	if c.t.root == 0 {
 		return false
 	}
-	if !c.descend(c.t.root, c.pickLast) {
+	if c.sfxOn {
+		if !c.descendLastMatch(c.t.root) {
+			return false
+		}
+	} else if !c.descend(c.t.root, c.pickLast) {
 		return false
 	}
 	if !c.decodeGrpN(c.nGrps-1, 1) {
@@ -468,11 +496,24 @@ func (c *Cursor) SeekGE(probe []byte) bool {
 		return false
 	}
 	c.reset()
+	if c.sfxEmpty {
+		return c.checkEmptySuffixRoot()
+	}
 	if c.t.root == 0 {
 		return false
 	}
-	ok := c.descend(c.t.root, c.pickSeek(probe))
-	if !ok {
+	if c.sfxOn {
+		hit, ok := c.seekDescendMatch(probe, true)
+		if !ok {
+			return false
+		}
+		if !hit {
+			if !c.decodeGrpN(0, 1) {
+				return false
+			}
+			return c.settleForward(0)
+		}
+	} else if !c.descend(c.t.root, c.pickSeek(probe)) {
 		return false
 	}
 	g, err := c.t.leaf.SeekGroup(&c.t.cfg, c.leafPage, probe, c.t.tcFn)
@@ -506,11 +547,21 @@ func (c *Cursor) SeekLT(probe []byte) bool {
 		return false
 	}
 	c.reset()
+	if c.sfxEmpty {
+		return c.checkEmptySuffixRoot()
+	}
 	if c.t.root == 0 {
 		return false
 	}
-	ok := c.descend(c.t.root, c.pickSeek(probe))
-	if !ok {
+	if c.sfxOn {
+		hit, ok := c.seekDescendMatch(probe, false)
+		if !ok {
+			return false
+		}
+		if !hit {
+			return c.settleBackward(len(c.ents) - 1)
+		}
+	} else if !c.descend(c.t.root, c.pickSeek(probe)) {
 		return false
 	}
 	g, err := c.t.leaf.SeekGroup(&c.t.cfg, c.leafPage, probe, c.t.tcFn)
@@ -523,6 +574,12 @@ func (c *Cursor) SeekLT(probe []byte) bool {
 		return false
 	}
 	if g < 0 {
+		if c.sfxOn {
+			if !c.prevLeaf() {
+				return false
+			}
+			return c.settleBackward(len(c.ents) - 1)
+		}
 		g = 0
 	}
 	if !c.decodeGrpN(g, 1) {
@@ -542,6 +599,10 @@ func (c *Cursor) Next() bool {
 	if !c.live() || !c.valid {
 		return false
 	}
+	if !c.sfxOn && c.idx+1 < len(c.ents) {
+		c.idx++
+		return true
+	}
 	return c.settleForward(c.idx + 1)
 }
 
@@ -559,6 +620,9 @@ func (c *Cursor) Prev() bool {
 // settleForward lands on ents[i], walking forward through groups and
 // leaves while i runs past the current window's end.
 func (c *Cursor) settleForward(i int) bool {
+	if c.sfxOn {
+		return c.settleForwardMatch(i)
+	}
 	for i >= len(c.ents) {
 		if c.grp+c.win < c.nGrps {
 			if !c.decodeGrpN(c.grp+c.win, c.windowN()) {
@@ -577,6 +641,9 @@ func (c *Cursor) settleForward(i int) bool {
 // leaves while i runs below the current window's start.
 func (c *Cursor) settleBackward(i int) bool {
 	c.fwdRun = 0
+	if c.sfxOn {
+		return c.settleBackwardMatch(i)
+	}
 	for i < 0 {
 		if c.grp > 0 {
 			if !c.decodeGrpN(c.grp-1, 1) {
@@ -595,6 +662,10 @@ func (c *Cursor) settleBackward(i int) bool {
 // the header-skip path peeks groups before paying any decode; false at
 // the tree's end (or on error — Err distinguishes).
 func (c *Cursor) advanceLeaf() bool {
+	if c.sfxOn {
+		kid, ok := c.stepNextSibling()
+		return ok && c.descendFirstMatch(kid)
+	}
 	for len(c.stack) > 0 {
 		lv := &c.stack[len(c.stack)-1]
 		if !c.ensureKids(lv) {
@@ -619,6 +690,10 @@ func (c *Cursor) nextLeaf() bool {
 // prevLeaf steps the stack to the preceding leaf and opens its last
 // group.
 func (c *Cursor) prevLeaf() bool {
+	if c.sfxOn {
+		kid, ok := c.stepPrevSibling()
+		return ok && c.descendLastMatch(kid) && c.decodeGrpN(c.nGrps-1, 1)
+	}
 	for len(c.stack) > 0 {
 		lv := &c.stack[len(c.stack)-1]
 		if !c.ensureKids(lv) {
@@ -662,13 +737,23 @@ func (c *Cursor) NextLogical() bool {
 		return c.Next()
 	}
 	c.logBuf = append(c.logBuf[:0], k...)
+	c.valid = false
 	i := c.idx + 1
 	for {
-		// Scan the decoded window first.
+		// Scan the decoded window first. Under SetSuffixBounds, a
+		// non-matching key of different length can sort between two
+		// matching versions of c.logBuf; re-check SameLogicalKey after
+		// settleForward skips non-matching entries.
 		for ; i < len(c.ents); i++ {
 			if !node.SameLogicalKey(c.logBuf, c.key(i), w) {
-				c.idx, c.valid = i, true
-				return true
+				if !c.settleForward(i) {
+					return false
+				}
+				if !c.sfxOn || !node.SameLogicalKey(c.logBuf, c.Key(), w) {
+					return true
+				}
+				c.valid = false
+				i = c.idx
 			}
 		}
 		// Then header-walk following groups without decoding: whole

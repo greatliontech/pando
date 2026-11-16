@@ -1017,9 +1017,6 @@ func (h *hintRecorder) Prefetch(region []byte) error {
 }
 
 func TestMapHintsBounds(t *testing.T) {
-	if !vfsHintsEnabled {
-		t.Skip("hints compiled out in this build")
-	}
 	v := newMemVFS()
 	p, err := openOrCreate("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v})
 	if err != nil {
@@ -1119,9 +1116,6 @@ func TestOpenRejectsMaxSizeBelowFrontier(t *testing.T) {
 // (small values, key tails) never pay the syscall, and the zero-value
 // hint set advises nothing.
 func TestPrefetchHintRuns(t *testing.T) {
-	if !vfsHintsEnabled {
-		t.Skip("hints compiled out in this build")
-	}
 	v := newMemVFS()
 	p, err := openOrCreate("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v})
 	if err != nil {

@@ -29,10 +29,8 @@ type MapHints struct {
 }
 
 // hintVFS is the optional mapping-hint capability. The real VFS
-// implements it with madvise; the simulation toolchain does not model
-// madvise over its managed mappings, so dst builds compile the hints
-// out (vfsHintsEnabled), and test vfs implementations simply lack the
-// interface.
+// implements it with madvise; test vfs implementations that do not
+// model advisory hints simply omit the interface.
 type hintVFS interface {
 	// Populate pages the region in ahead of first access.
 	Populate(region []byte) error
@@ -44,14 +42,11 @@ type hintVFS interface {
 
 // applyOpenHints runs the open-time hints over the mapping's meaningful
 // prefix. Hint failure is ignored by design (advisory; e.g.
-// POPULATE_READ needs a 5.14+ kernel). Where the capability or the
-// build lacks support, nothing is attempted. The hinted region is
-// sliced here once — Open has already proven the frontier fits the
-// mapping — so an out-of-mapping range is unrepresentable at the vfs.
+// POPULATE_READ needs a 5.14+ kernel). Where the capability lacks
+// support, nothing is attempted. The hinted region is sliced here once
+// — Open has already proven the frontier fits the mapping — so an
+// out-of-mapping range is unrepresentable at the vfs.
 func (p *Pager) applyOpenHints() {
-	if !vfsHintsEnabled {
-		return
-	}
 	h, ok := p.f.(hintVFS)
 	if !ok {
 		return
@@ -65,7 +60,7 @@ func (p *Pager) applyOpenHints() {
 
 // applyCloseHints runs the close-time hints before the unmap.
 func (p *Pager) applyCloseHints() {
-	if !vfsHintsEnabled || !p.hints.Cold {
+	if !p.hints.Cold {
 		return
 	}
 	if h, ok := p.f.(hintVFS); ok {
@@ -83,7 +78,7 @@ const prefetchMinPages = 4
 // when the hint is off or unsupported — the read path pays a single
 // nil check, never an interface probe.
 func (p *Pager) prefetchFunc() func([]byte) {
-	if !vfsHintsEnabled || !p.hints.Prefetch {
+	if !p.hints.Prefetch {
 		return nil
 	}
 	h, ok := p.f.(hintVFS)

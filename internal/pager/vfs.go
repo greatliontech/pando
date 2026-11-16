@@ -372,17 +372,15 @@ func openOSVFS(path string, create bool, hooks osHooks) (*osVFS, error) {
 			return fail(classSpace(fmt.Errorf("pager: directory barrier: %w", err)))
 		}
 	}
-	if vfsWindowsEnabled {
-		// The allocation report the window policy keys off; a vfs
-		// that cannot read it reports nothing (the window path then
-		// stands, as it does on every other filesystem).
-		var st syscall.Statfs_t
-		if err := h.fstatfs(int(f.Fd()), &st); err == nil {
-			// The type's low 32 bits: the field is a signed long on
-			// some architectures, and a magic with its high bit set
-			// would sign-extend out of the table.
-			v.cow = cowFilesystem(uint32(st.Type))
-		}
+	// The allocation report the window policy keys off; a vfs that
+	// cannot read it reports nothing (the window path then stands, as
+	// it does on every other filesystem).
+	var sfs syscall.Statfs_t
+	if err := h.fstatfs(int(f.Fd()), &sfs); err == nil {
+		// The type's low 32 bits: the field is a signed long on some
+		// architectures, and a magic with its high bit set would
+		// sign-extend out of the table.
+		v.cow = cowFilesystem(uint32(sfs.Type))
 	}
 	return v, nil
 }

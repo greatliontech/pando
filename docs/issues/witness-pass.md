@@ -1,6 +1,6 @@
 # Witness pass: bind the test suite and settle property-versus-example witnesses
 
-Lands: 3 (`docs/plans/unified-engine.md`).
+Lands: 4 (`docs/plans/unified-engine.md`).
 
 Walk every remaining gapped requirement across `docs/specs/*.md`:
 

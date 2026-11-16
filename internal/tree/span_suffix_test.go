@@ -1,0 +1,860 @@
+package tree
+
+import (
+	"bytes"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"math/rand/v2"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/greatliontech/pando/internal/node"
+)
+
+type countingReader struct {
+	PageReader
+	runs int
+}
+
+func (r *countingReader) Run(first node.UnitID, n int) []byte {
+	r.runs++
+	return r.PageReader.Run(first, n)
+}
+
+func allTreeLayouts() []layoutCase {
+	return append(layoutCases(),
+		layoutCase{"ivl-buf", node.LeafInterleaved{}, node.BranchBuffered{}},
+		layoutCase{"seg-buf", node.LeafSegregated{}, node.BranchBuffered{}},
+	)
+}
+
+func TestEstimateSpanBoundsAndMonotonicity(t *testing.T) {
+	for _, lc := range allTreeLayouts() {
+		t.Run(lc.name, func(t *testing.T) {
+			cfg := node.Config{PageSize: 4096, GroupTarget: 8, SuffixWidth: 8, Checksums: true, BufferFence: true, SpillDepth: 1}
+			mp := newMemPager()
+			empty := NewReader(cfg, lc.leaf, lc.branch, 0, mp)
+			if got, err := empty.EstimateSpan(nil, nil); err != nil || got != 0 {
+				t.Fatalf("empty [nil, nil) = (%v, %v), want (0, nil)", got, err)
+			}
+			if got, err := empty.EstimateSpan([]byte("a"), []byte("z")); err != nil || got != 0 {
+				t.Fatalf("empty [a, z) = (%v, %v), want (0, nil)", got, err)
+			}
+
+			// Single-group tree: non-empty [lo, hi) covering keys in group 0
+			// must report > 0, while [lo, hi) strictly below r_0 reports 0.
+			wt := NewWriter(cfg, lc.leaf, lc.branch, 0, mp, nil)
+			for i := 0; i < 4; i++ {
+				if err := wt.Put(hlcKey(fmt.Sprintf("m/%04d", i), uint64(i+1), 8), []byte("v")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			mp.commitAll()
+			rd1 := NewReader(cfg, lc.leaf, lc.branch, wt.Root(), mp)
+			if got, err := rd1.EstimateSpan(nil, nil); err != nil || got != 1 {
+				t.Fatalf("single-group [nil, nil) = (%v, %v), want (1, nil)", got, err)
+			}
+			if got, err := rd1.EstimateSpan([]byte{}, nil); err != nil || got != 1 {
+				t.Fatalf("single-group [\"\", nil) = (%v, %v), want (1, nil)", got, err)
+			}
+			if got, err := rd1.EstimateSpan(nil, []byte{}); err != nil || got != 0 {
+				t.Fatalf("single-group [nil, \"\") = (%v, %v), want (0, nil)", got, err)
+			}
+			if got, err := rd1.EstimateSpan([]byte("m/0000"), []byte("m/0003")); err != nil || got <= 0 {
+				t.Fatalf("single-group [m/0000, m/0003) = (%v, %v), want > 0", got, err)
+			}
+			// Both bounds >= r_0 inside group 0 (glo == 0, ghi == 0): must still be > 0.
+			if got, err := rd1.EstimateSpan(hlcKey("m/0000", 1, 8), hlcKey("m/0003", 4, 8)); err != nil || got <= 0 {
+				t.Fatalf("single-group intra-group [k0, k3) = (%v, %v), want > 0", got, err)
+			}
+			if got, err := rd1.EstimateSpan([]byte("a"), []byte("b")); err != nil || got != 0 {
+				t.Fatalf("single-group below r_0 [a, b) = (%v, %v), want (0, nil)", got, err)
+			}
+			if got, err := rd1.EstimateSpan([]byte("z"), []byte("a")); err != nil || got != 0 {
+				t.Fatalf("inverted [z, a) = (%v, %v), want (0, nil)", got, err)
+			}
+
+			// Multi-level tree (height >= 3) with overflow keys included.
+			wt = NewWriter(cfg, lc.leaf, lc.branch, 0, mp, nil)
+			var sampleKeys [][]byte
+			sampleKeys = append(sampleKeys, nil, []byte{})
+			for i := 0; i < 1200; i++ {
+				var k []byte
+				if i%97 == 0 {
+					k = hlcKey(strings.Repeat("L", 1200)+fmt.Sprintf("/%05d", i), uint64(i), 8)
+				} else {
+					k = hlcKey(fmt.Sprintf("k/%05d/doc", i), uint64(i), 8)
+				}
+				if err := wt.Put(k, bytes.Repeat([]byte("V"), 48)); err != nil {
+					t.Fatal(err)
+				}
+				if i%11 == 0 || i%11 == 1 {
+					sampleKeys = append(sampleKeys, k, append(bytes.Clone(k), 0))
+				}
+			}
+			mp.commitAll()
+			cr := &countingReader{PageReader: mp}
+			rd := NewReader(cfg, lc.leaf, lc.branch, wt.Root(), cr)
+
+			// Verify [nil, hi) == ["", hi) identity.
+			for _, hi := range sampleKeys[2:12] {
+				eNil, err1 := rd.EstimateSpan(nil, hi)
+				eEmpty, err2 := rd.EstimateSpan([]byte{}, hi)
+				if err1 != nil || err2 != nil || eNil != eEmpty {
+					t.Fatalf("EstimateSpan(nil, %x)=(%v,%v) != EstimateSpan(\"\", %x)=(%v,%v)", hi, eNil, err1, hi, eEmpty, err2)
+				}
+			}
+
+			// Universal range-inclusion monotonicity: R(loA, hiA) ⊆ R(loB, hiB) => est(A) <= est(B).
+			rng := rand.New(rand.NewPCG(91, 137))
+			canonLo := func(b []byte) []byte {
+				if b == nil {
+					return []byte{}
+				}
+				return b
+			}
+			subset := func(loA, hiA, loB, hiB []byte) bool {
+				// Empty A is a subset of every B.
+				if hiA != nil && bytes.Compare(loA, hiA) >= 0 {
+					return true
+				}
+				// Non-empty A cannot be a subset of empty B.
+				if hiB != nil && bytes.Compare(loB, hiB) >= 0 {
+					return false
+				}
+				if bytes.Compare(canonLo(loB), canonLo(loA)) > 0 {
+					return false
+				}
+				if hiB == nil {
+					return true
+				}
+				if hiA == nil {
+					return false
+				}
+				return bytes.Compare(hiA, hiB) <= 0
+			}
+			for trial := 0; trial < 500; trial++ {
+				b1 := sampleKeys[rng.IntN(len(sampleKeys))]
+				b2 := sampleKeys[rng.IntN(len(sampleKeys))]
+				b3 := sampleKeys[rng.IntN(len(sampleKeys))]
+				b4 := sampleKeys[rng.IntN(len(sampleKeys))]
+				eA, errA := rd.EstimateSpan(b1, b2)
+				eB, errB := rd.EstimateSpan(b3, b4)
+				if errA != nil || errB != nil {
+					t.Fatalf("trial %d: errA=%v errB=%v", trial, errA, errB)
+				}
+				if eA < 0 || eA > 1 || eB < 0 || eB > 1 {
+					t.Fatalf("trial %d: out of [0, 1]: %v, %v", trial, eA, eB)
+				}
+				if subset(b1, b2, b3, b4) && eA > eB {
+					t.Fatalf("trial %d: monotonicity violated: [%x, %x)=%0.17g > [%x, %x)=%0.17g",
+						trial, b1, b2, eA, b3, b4, eB)
+				}
+				if subset(b3, b4, b1, b2) && eB > eA {
+					t.Fatalf("trial %d: monotonicity violated: [%x, %x)=%0.17g > [%x, %x)=%0.17g",
+						trial, b3, b4, eB, b1, b2, eA)
+				}
+			}
+
+			// Poisoned writer refuses EstimateSpan with ErrPoisoned even on lo >= hi.
+			pw := NewWriter(cfg, lc.leaf, lc.branch, wt.Root(), mp, nil)
+			pw.poisoned = ErrUnsorted
+			if _, err := pw.EstimateSpan([]byte("z"), []byte("a")); !errors.Is(err, ErrPoisoned) {
+				t.Fatalf("poisoned EstimateSpan = %v, want ErrPoisoned", err)
+			}
+
+			// Corrupt root page surfaces ErrCorrupt even on [nil, nil).
+			mp.Run(wt.Root(), 1)[0] = 0x7f
+			badRD := NewReader(cfg, lc.leaf, lc.branch, wt.Root(), mp)
+			if _, err := badRD.EstimateSpan(nil, nil); !errors.Is(err, ErrCorrupt) {
+				t.Fatalf("corrupt root [nil, nil) = %v, want ErrCorrupt", err)
+			}
+		})
+	}
+}
+
+func TestSetSuffixBoundsOracle(t *testing.T) {
+	for _, w := range []int{4, 8, 13} {
+		t.Run(fmt.Sprintf("w=%d", w), func(t *testing.T) {
+			mkSfx := func(hiByte, tail byte) []byte {
+				b := make([]byte, w)
+				b[0] = hiByte
+				b[w-1] = tail
+				return b
+			}
+			for _, lc := range allTreeLayouts() {
+				t.Run(lc.name, func(t *testing.T) {
+					cfg := node.Config{
+						PageSize:    4096,
+						GroupTarget: 4,
+						SuffixWidth: w,
+						Checksums:   true,
+						BufferFence: true,
+						SpillDepth:  2,
+					}
+					mp := newMemPager()
+					wt := NewWriter(cfg, lc.leaf, lc.branch, 0, mp, nil)
+					oracle := map[string]string{}
+
+					put := func(k []byte, v string) {
+						if err := wt.Put(k, []byte(v)); err != nil {
+							t.Fatal(err)
+						}
+						oracle[string(k)] = v
+					}
+					del := func(k []byte) {
+						if _, err := wt.Delete(k); err != nil {
+							t.Fatal(err)
+						}
+						delete(oracle, string(k))
+					}
+
+					// Short keys (< SuffixWidth): must never appear when suffix filter is active.
+					put([]byte{}, "empty")
+					put([]byte("a"), "short-a")
+					put([]byte("z"), "short-z")
+
+					// Interleave non-matching keys of different lengths (both short keys
+					// len < w across multiple restart groups and a longer suffixed key)
+					// strictly between two matching versions of the same logical key "m"
+					// so NextLogical must re-check SameLogicalKey after settleForward.
+					put(append([]byte("m"), mkSfx(0x50, 2)...), "m-v1")
+					for j := 0; j < 10; j++ {
+						put([]byte{'m', 0x51, byte(j)}, fmt.Sprintf("m-short-%d", j))
+					}
+					put(append(append([]byte("m"), mkSfx(0x50, 3)...), mkSfx(0x10, 1)...), "m-longer-nonmatching")
+					put(append([]byte("m"), mkSfx(0x52, 7)...), "m-v2")
+
+					// Seed multi-group leaves: group 0 gets hot suffix 0x50, while
+					// later groups get cold suffix 0x10 (exercises leafPred scanning
+					// past g and g-1 back to group 0!).
+					for lk := 0; lk < 90; lk++ {
+						prefix := fmt.Sprintf("doc/%04d/", lk)
+						if lk == 45 {
+							prefix = strings.Repeat("O", 1100) + fmt.Sprintf("/%04d/", lk) // overflow key
+						}
+						if lk%15 == 0 {
+							put(append([]byte(prefix), mkSfx(0x50, 2)...), fmt.Sprintf("v-%d-50-2", lk))
+							if lk == 15 {
+								// Longer non-matching key sorting strictly between lk=15's two matching versions.
+								put(append(append([]byte(prefix), mkSfx(0x50, 2)...), mkSfx(0x10, 1)...), "v-15-mid-longer")
+							}
+							put(append([]byte(prefix), mkSfx(0x50, 7)...), fmt.Sprintf("v-%d-50-7", lk))
+						}
+						for c := 0; c < 4; c++ {
+							put(append([]byte(prefix), mkSfx(byte(0x10+c), 1)...), fmt.Sprintf("v-%d-cold-%d", lk, c))
+						}
+					}
+
+					// Commit base so subsequent mutations stay in buffered branches
+					// on buffered layouts (tombstoning a matching leaf key + adding a
+					// shallow matching Put over an otherwise cold key range!).
+					mp.commitAll()
+					wt = NewWriter(cfg, lc.leaf, lc.branch, wt.Root(), mp, nil)
+					del(append([]byte("doc/0030/"), mkSfx(0x50, 2)...))
+					put(append([]byte("doc/0031/"), mkSfx(0x50, 5)...), "shallow-put-in-cold-range")
+					put(append([]byte("doc/0032/"), mkSfx(0x90, 1)...), "shallow-nonmatching-put")
+					mp.commitAll()
+
+					rd := NewReader(cfg, lc.leaf, lc.branch, wt.Root(), mp)
+
+					type kv struct {
+						k []byte
+						v string
+					}
+					expectFiltered := func(lo, hi []byte) []kv {
+						var out []kv
+						for k, v := range oracle {
+							kb := []byte(k)
+							if lo == nil && hi == nil {
+								out = append(out, kv{kb, v})
+								continue
+							}
+							if len(kb) < w {
+								continue
+							}
+							if lo != nil && hi != nil && bytes.Compare(lo, hi) > 0 {
+								continue
+							}
+							sfx := kb[len(kb)-w:]
+							if lo != nil && bytes.Compare(sfx, lo) < 0 {
+								continue
+							}
+							if hi != nil && bytes.Compare(sfx, hi) > 0 {
+								continue
+							}
+							out = append(out, kv{kb, v})
+						}
+						slices.SortFunc(out, func(a, b kv) int { return bytes.Compare(a.k, b.k) })
+						return out
+					}
+
+					bands := [][2][]byte{
+						{mkSfx(0x50, 0), mkSfx(0x55, 9)},           // hot band covering 0x50..0x52 (incl. interleaved "m" versions)
+						{mkSfx(0x50, 4), mkSfx(0x50, 8)},           // sub-band sharing 8-byte prefix when W>8
+						{mkSfx(0x50, 9), mkSfx(0x50, 1)},           // empty: min > max across all w (same 8B prefix when W>8)
+						{mkSfx(0xFE, 0), mkSfx(0xFF, 9)},           // disjoint high band (0 hits across all w)
+						{nil, bytes.Repeat([]byte{0xff}, w)},       // unbounded min, max all-FF (excludes short keys)
+						{make([]byte, w), nil},                     // min all-00, unbounded max (excludes short keys)
+						{nil, nil},                                 // cleared filter (includes short keys)
+					}
+
+					c := rd.Cursor()
+					for bi, band := range bands {
+						lo, hi := band[0], band[1]
+						// Mutate caller slice after SetSuffixBounds to verify defensive copy.
+						loArg, hiArg := bytes.Clone(lo), bytes.Clone(hi)
+						c.SetSuffixBounds(loArg, hiArg)
+						if len(loArg) > 0 {
+							loArg[0] ^= 0xff
+						}
+						if len(hiArg) > 0 {
+							hiArg[0] ^= 0xff
+						}
+						if c.Valid() {
+							t.Fatalf("band %d: cursor stayed Valid immediately after SetSuffixBounds", bi)
+						}
+						want := expectFiltered(lo, hi)
+
+						// 1. First + Next
+						var gotFwd []kv
+						for ok := c.First(); ok; ok = c.Next() {
+							v, err := c.Value()
+							if err != nil {
+								t.Fatal(err)
+							}
+							gotFwd = append(gotFwd, kv{bytes.Clone(c.Key()), string(v)})
+						}
+						if c.Err() != nil {
+							t.Fatalf("band %d First/Next err: %v", bi, c.Err())
+						}
+						if !slices.EqualFunc(gotFwd, want, func(a, b kv) bool { return bytes.Equal(a.k, b.k) && a.v == b.v }) {
+							t.Fatalf("band %d First/Next count=%d, want=%d", bi, len(gotFwd), len(want))
+						}
+
+						// 2. Last + Prev
+						var gotRev []kv
+						for ok := c.Last(); ok; ok = c.Prev() {
+							v, err := c.Value()
+							if err != nil {
+								t.Fatal(err)
+							}
+							gotRev = append(gotRev, kv{bytes.Clone(c.Key()), string(v)})
+						}
+						if c.Err() != nil {
+							t.Fatalf("band %d Last/Prev err: %v", bi, c.Err())
+						}
+						slices.Reverse(gotRev)
+						if !slices.EqualFunc(gotRev, want, func(a, b kv) bool { return bytes.Equal(a.k, b.k) && a.v == b.v }) {
+							t.Fatalf("band %d Last/Prev count=%d, want=%d", bi, len(gotRev), len(want))
+						}
+
+						// 3. SeekGE & SeekLT across probes
+						probes := [][]byte{
+							nil,
+							[]byte{},
+							[]byte("doc/0000/"),
+							[]byte("doc/0030/"),
+							[]byte("doc/0031/"),
+							[]byte("doc/0046/"),
+							[]byte("zzz"),
+						}
+						if len(want) > 0 {
+							probes = append(probes, want[0].k, want[len(want)/2].k, want[len(want)-1].k)
+						}
+						for _, p := range probes {
+							pCmp := p
+							if pCmp == nil {
+								pCmp = []byte{}
+							}
+							geIdx := slices.IndexFunc(want, func(it kv) bool { return bytes.Compare(it.k, pCmp) >= 0 })
+							gotOK := c.SeekGE(p)
+							if c.Err() != nil {
+								t.Fatalf("band %d SeekGE(%x) err: %v", bi, p, c.Err())
+							}
+							if geIdx < 0 {
+								if gotOK {
+									t.Fatalf("band %d SeekGE(%x) = %x, want exhausted", bi, p, c.Key())
+								}
+							} else if !gotOK || !bytes.Equal(c.Key(), want[geIdx].k) {
+								t.Fatalf("band %d SeekGE(%x) = (%v, %x), want %x", bi, p, gotOK, c.Key(), want[geIdx].k)
+							}
+
+							ltIdx := -1
+							for idx := len(want) - 1; idx >= 0; idx-- {
+								if bytes.Compare(want[idx].k, pCmp) < 0 {
+									ltIdx = idx
+									break
+								}
+							}
+							gotLTOK := c.SeekLT(p)
+							if c.Err() != nil {
+								t.Fatalf("band %d SeekLT(%x) err: %v", bi, p, c.Err())
+							}
+							if ltIdx < 0 {
+								if gotLTOK {
+									t.Fatalf("band %d SeekLT(%x) = %x, want exhausted", bi, p, c.Key())
+								}
+							} else if !gotLTOK || !bytes.Equal(c.Key(), want[ltIdx].k) {
+								t.Fatalf("band %d SeekLT(%x) = (%v, %x), want %x", bi, p, gotLTOK, c.Key(), want[ltIdx].k)
+							}
+						}
+
+						// 4. NextLogical over filtered view
+						var wantLogical []kv
+						for _, it := range want {
+							if len(wantLogical) == 0 || !node.SameLogicalKey(wantLogical[len(wantLogical)-1].k, it.k, w) {
+								wantLogical = append(wantLogical, it)
+							}
+						}
+						var gotLogical []kv
+						for ok := c.First(); ok; ok = c.NextLogical() {
+							v, err := c.Value()
+							if err != nil {
+								t.Fatal(err)
+							}
+							gotLogical = append(gotLogical, kv{bytes.Clone(c.Key()), string(v)})
+						}
+						if !slices.EqualFunc(gotLogical, wantLogical, func(a, b kv) bool { return bytes.Equal(a.k, b.k) && a.v == b.v }) {
+							t.Fatalf("band %d NextLogical count=%d, want=%d", bi, len(gotLogical), len(wantLogical))
+						}
+					}
+
+					// Validation refusals: wrong length invalidates cursor with non-ErrCorrupt sticky error.
+					cBad := rd.Cursor()
+					cBad.First()
+					cBad.SetSuffixBounds([]byte{1}, nil)
+					if cBad.Valid() || cBad.Err() == nil || errors.Is(cBad.Err(), ErrCorrupt) {
+						t.Fatalf("wrong min length: Valid=%v Err=%v", cBad.Valid(), cBad.Err())
+					}
+					// Sticky error must survive SetSuffixBounds(nil, nil).
+					cBad.SetSuffixBounds(nil, nil)
+					if cBad.Err() == nil || cBad.First() {
+						t.Fatalf("sticky error cleared by SetSuffixBounds(nil, nil): Err=%v", cBad.Err())
+					}
+
+					// Corrupt root page under empty suffix interval (min > max) must
+					// still verify the root page across First, Last, SeekGE, and SeekLT.
+					mpRot := newMemPager()
+					wtRot := NewWriter(cfg, lc.leaf, lc.branch, 0, mpRot, nil)
+					if err := wtRot.Put(append([]byte("doc/0000/"), mkSfx(0x50, 2)...), []byte("v")); err != nil {
+						t.Fatal(err)
+					}
+					mpRot.commitAll()
+					mpRot.arenaAt(wtRot.Root())[0] ^= 0xff
+					for _, op := range []string{"First", "Last", "SeekGE", "SeekLT"} {
+						cRot := NewReader(cfg, lc.leaf, lc.branch, wtRot.Root(), mpRot).Cursor()
+						cRot.SetSuffixBounds(mkSfx(0x50, 9), mkSfx(0x50, 1))
+						var ok bool
+						switch op {
+						case "First":
+							ok = cRot.First()
+						case "Last":
+							ok = cRot.Last()
+						case "SeekGE":
+							ok = cRot.SeekGE([]byte("doc/0000/"))
+						case "SeekLT":
+							ok = cRot.SeekLT([]byte("doc/9999/"))
+						}
+						if ok || !errors.Is(cRot.Err(), ErrCorrupt) {
+							t.Fatalf("corrupt root under min>max %s: ok=%v err=%v, want false + ErrCorrupt", op, ok, cRot.Err())
+						}
+					}
+				})
+			}
+		})
+	}
+
+	// SuffixWidth == 0: (nil, nil) succeeds; non-nil (including zero-len []byte{}) fails without ErrCorrupt.
+	cfg0 := node.Config{PageSize: 4096, GroupTarget: 8, SuffixWidth: 0, Checksums: true}
+	mp0 := newMemPager()
+	wt0 := NewWriter(cfg0, node.LeafSegregated{}, node.BranchSegregated{}, 0, mp0, nil)
+	if err := wt0.Put([]byte("k"), []byte("v")); err != nil {
+		t.Fatal(err)
+	}
+	mp0.commitAll()
+	rd0 := NewReader(cfg0, node.LeafSegregated{}, node.BranchSegregated{}, wt0.Root(), mp0)
+	c0 := rd0.Cursor()
+	c0.SetSuffixBounds(nil, nil)
+	if !c0.First() || c0.Err() != nil {
+		t.Fatalf("SuffixWidth==0 SetSuffixBounds(nil, nil) broke cursor: %v", c0.Err())
+	}
+	c0.SetSuffixBounds([]byte{0}, nil)
+	if c0.Valid() || c0.Err() == nil || errors.Is(c0.Err(), ErrCorrupt) || c0.First() {
+		t.Fatalf("SuffixWidth==0 non-nil bound: Valid=%v Err=%v", c0.Valid(), c0.Err())
+	}
+	for _, pair := range [][2][]byte{{[]byte{}, nil}, {nil, []byte{}}} {
+		cEmpty := rd0.Cursor()
+		cEmpty.SetSuffixBounds(pair[0], pair[1])
+		if cEmpty.Valid() || cEmpty.Err() == nil || errors.Is(cEmpty.Err(), ErrCorrupt) || cEmpty.First() {
+			t.Fatalf("SuffixWidth==0 empty-slice bound: Valid=%v Err=%v", cEmpty.Valid(), cEmpty.Err())
+		}
+	}
+}
+
+func TestCursorGateClearsParkedTCErrAndRefusesPoisonedTree(t *testing.T) {
+	for _, lc := range allTreeLayouts() {
+		t.Run(lc.name, func(t *testing.T) {
+			// 1. Parked t.tcErr isolation: under Checksums: false, build a 2-leaf
+			// tree where child 0 has 2 restart groups (group 0 an overflow key,
+			// group 1 an inline key) and child 1 holds healthy inline keys.
+			// Corrupting the overflow head (so group 0 parks t.tcErr) AND group 1's
+			// restart offset (so SeekGroup fails with ErrCorrupt before EstimateSpan
+			// calls checkTC) leaves t.tcErr non-nil; a subsequent Cursor.SeekGE into
+			// healthy child 1 must clear t.tcErr via live()->gate() and succeed.
+			cfg := node.Config{
+				PageSize:    4096,
+				GroupTarget: 1,
+				SuffixWidth: 4,
+				InlineT:     64,
+				Checksums:   false,
+				BufferFence: true,
+				SpillDepth:  1,
+			}
+			mp := newMemPager()
+			wt := NewWriter(cfg, lc.leaf, lc.branch, 0, mp, nil)
+			ovfKey := append([]byte("a/"), bytes.Repeat([]byte{'X'}, 80)...)
+			idx := 0
+			if err := wt.Load(func() ([]byte, []byte, bool, error) {
+				switch idx {
+				case 0:
+					idx++
+					return ovfKey, []byte("ovf"), true, nil
+				case 1:
+					idx++
+					return []byte("b/second_group"), []byte("b"), true, nil
+				default:
+					if idx >= 250 {
+						return nil, nil, false, nil
+					}
+					k := []byte(fmt.Sprintf("z/%04d/xxxx", idx))
+					idx++
+					return k, []byte("val"), true, nil
+				}
+			}); err != nil {
+				t.Fatal(err)
+			}
+			mp.commitAll()
+
+			rootPage := mp.arenaAt(wt.Root())
+			if node.TypeOf(rootPage) == lc.leaf.Type() {
+				t.Fatal("fixture remained a single leaf")
+			}
+			child0 := lc.branch.Ptr0(&cfg, rootPage)
+			leaf0 := mp.arenaAt(child0)
+			nR := node.Groups(leaf0)
+			if nR < 2 {
+				t.Fatalf("fixture child 0 has %d groups, want >= 2", nR)
+			}
+			// Keep exactly 2 groups on child 0 so phase1(2) probes group 0 first
+			// (parking t.tcErr on the stomped overflow head) and group 1 second
+			// (returning a structural error on its out-of-bounds restart offset).
+			binary.LittleEndian.PutUint16(leaf0[4:6], 2)
+			binary.LittleEndian.PutUint16(leaf0[4096-4*2:], 0xfff0)
+			stompedOvf := false
+			for id := node.UnitID(1); id < mp.next; id++ {
+				if p := mp.arenaAt(id); len(p) > 0 && p[0] == node.PageOverflowHead {
+					p[0] = 0x7f
+					stompedOvf = true
+				}
+			}
+			if !stompedOvf {
+				t.Fatal("fixture produced no overflow head")
+			}
+
+			rd := NewReader(cfg, lc.leaf, lc.branch, wt.Root(), mp)
+			if _, err := rd.EstimateSpan(ovfKey, []byte("c")); !errors.Is(err, ErrCorrupt) {
+				t.Fatalf("EstimateSpan over corrupt leaf0 = %v, want ErrCorrupt", err)
+			}
+			if rd.tcErr == nil {
+				t.Fatal("fixture did not leave a parked tcErr on rd")
+			}
+			c := rd.Cursor()
+			target := []byte("z/0240/xxxx")
+			if !c.SeekGE(target) || c.Err() != nil || !bytes.Equal(c.Key(), target) {
+				t.Fatalf("SeekGE on healthy sibling failed from leaked tcErr: ok=%v key=%q err=%v", c.Valid(), c.Key(), c.Err())
+			}
+
+			// 2. Poisoned writer refusal: both a pre-positioned cursor (when Put
+			// poisons without bumping gen) and a post-poison Cursor() (after Load
+			// bumps gen and poisons) must refuse with ErrPoisoned.
+			mpW := newMemPager()
+			wt2 := NewWriter(cfg, lc.leaf, lc.branch, 0, mpW, nil)
+			if err := wt2.Put(ovfKey, []byte("v1")); err != nil {
+				t.Fatal(err)
+			}
+			if err := wt2.Put([]byte("m/ok/xxxx"), []byte("ok")); err != nil {
+				t.Fatal(err)
+			}
+			mpW.commitAll()
+			wt2 = NewWriter(cfg, lc.leaf, lc.branch, wt2.Root(), mpW, nil)
+			for id := node.UnitID(1); id < mpW.next; id++ {
+				if p := mpW.arenaAt(id); len(p) > 0 && p[0] == node.PageOverflowHead {
+					p[0] = 0x7f
+				}
+			}
+			cPre := wt2.Cursor()
+			if !cPre.SeekGE([]byte("m/ok/xxxx")) {
+				t.Fatalf("pre-poison SeekGE: %v", cPre.Err())
+			}
+			if err := wt2.Put(ovfKey, []byte("v2")); !errors.Is(err, ErrCorrupt) {
+				t.Fatalf("Put over corrupt overflow key = %v, want ErrCorrupt", err)
+			}
+			if cPre.Valid() {
+				t.Fatal("pre-positioned cursor remained Valid() after tree poisoned")
+			}
+			if cPre.Next() || !errors.Is(cPre.Err(), ErrCursorInvalidated) {
+				t.Fatalf("pre-positioned cursor Next() after failed Put: err=%v, want ErrCursorInvalidated", cPre.Err())
+			}
+			cAfterPut := wt2.Cursor()
+			if cAfterPut.First() || !errors.Is(cAfterPut.Err(), ErrPoisoned) {
+				t.Fatalf("post-Put-poison cursor First(): err=%v, want ErrPoisoned", cAfterPut.Err())
+			}
+
+			i := 0
+			_ = wt2.Load(func() ([]byte, []byte, bool, error) {
+				i++
+				if i == 1 {
+					return []byte("b/xxxx"), []byte("1"), true, nil
+				}
+				return []byte("a/xxxx"), []byte("2"), true, nil
+			})
+			for _, op := range []string{"SetSuffixBounds", "First", "Last", "SeekGE", "SeekLT"} {
+				cPost := wt2.Cursor()
+				switch op {
+				case "SetSuffixBounds":
+					cPost.SetSuffixBounds([]byte{0, 0, 0, 0}, nil)
+				case "First":
+					cPost.First()
+				case "Last":
+					cPost.Last()
+				case "SeekGE":
+					cPost.SeekGE([]byte("a"))
+				case "SeekLT":
+					cPost.SeekLT([]byte("z"))
+				}
+				if cPost.Valid() || !errors.Is(cPost.Err(), ErrPoisoned) {
+					t.Fatalf("post-Load-poison cursor %s: Valid=%v Err=%v, want ErrPoisoned", op, cPost.Valid(), cPost.Err())
+				}
+			}
+		})
+	}
+}
+
+func TestSetSuffixBoundsSkipsDisjointSubtrees(t *testing.T) {
+	const w = 13
+	stem := strings.Repeat("p", 600)
+	mk := func(lk int, sfxHi byte) []byte {
+		b := make([]byte, 0, len(stem)+16+w)
+		// Varying byte 0 every 32 keys (~8 leaves per bucket) keeps most
+		// leaf-split separators >600B while preventing BranchSegregated from
+		// hoisting a page-wide prefix across buckets, forcing height >= 3.
+		b = fmt.Appendf(b, "%02x/%s/%08d/", lk/32, stem, lk)
+		s := make([]byte, w)
+		s[0] = sfxHi
+		return append(b, s...)
+	}
+	for _, lc := range allTreeLayouts() {
+		t.Run(lc.name, func(t *testing.T) {
+			cfg := node.Config{PageSize: 4096, GroupTarget: 4, SuffixWidth: w, Checksums: true, BufferFence: true, SpillDepth: 1}
+			mp := newMemPager()
+			wt := NewWriter(cfg, lc.leaf, lc.branch, 0, mp, nil)
+			val := bytes.Repeat([]byte("P"), 700)
+			const nKeys = 800
+			idx := 0
+			if err := wt.Load(func() ([]byte, []byte, bool, error) {
+				if idx >= nKeys {
+					return nil, nil, false, nil
+				}
+				i := idx
+				idx++
+				sfx := byte(0x01)
+				if i >= 395 && i < 400 {
+					sfx = 0xF0
+				}
+				return mk(i, sfx), val, true, nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			// Also add a live Put (buffered in root on buffered layouts).
+			if err := wt.Put(mk(400, 0xF0), val); err != nil {
+				t.Fatal(err)
+			}
+			mp.commitAll()
+			cr := &countingReader{PageReader: mp}
+			rd := NewReader(cfg, lc.leaf, lc.branch, wt.Root(), cr)
+
+			// Measure full unfiltered scan page reads first.
+			cFull := rd.Cursor()
+			fullCount := 0
+			for ok := cFull.First(); ok; ok = cFull.Next() {
+				fullCount++
+			}
+			fullRuns := cr.runs
+			if fullCount != nKeys+1 || fullRuns < 150 {
+				t.Fatalf("fixture: fullCount=%d fullRuns=%d", fullCount, fullRuns)
+			}
+
+			// Filtered scan over [0xF0.., 0xFF..] skips disjoint interior
+			// branch subtrees without touching their child leaves!
+			cr.runs = 0
+			lo, hi := make([]byte, w), bytes.Repeat([]byte{0xff}, w)
+			lo[0] = 0xF0
+			c := rd.Cursor()
+			c.SetSuffixBounds(lo, hi)
+			hotCount := 0
+			for ok := c.First(); ok; ok = c.Next() {
+				hotCount++
+			}
+			if hotCount != 6 || c.Err() != nil {
+				t.Fatalf("filtered forward count=%d err=%v, want 6 nil", hotCount, c.Err())
+			}
+			if cr.runs > fullRuns/4 {
+				t.Fatalf("filtered forward scan read %d pages vs unfiltered %d: failed to skip cold subtrees", cr.runs, fullRuns)
+			}
+
+			// Reverse filtered scan (Last + Prev) must also skip cold subtrees!
+			cr.runs = 0
+			revCount := 0
+			for ok := c.Last(); ok; ok = c.Prev() {
+				revCount++
+			}
+			if revCount != 6 || c.Err() != nil {
+				t.Fatalf("filtered reverse count=%d err=%v, want 6 nil", revCount, c.Err())
+			}
+			if cr.runs > fullRuns/3 {
+				t.Fatalf("filtered reverse scan read %d pages vs unfiltered %d: failed to skip cold subtrees", cr.runs, fullRuns)
+			}
+
+			// Inverted bounds sharing the 8-byte prefix of the 795 cold keys
+			// (loInv[:8] == hiInv[:8] == {0x01, 0..0}, loInv[12] > hiInv[12])
+			// must short-circuit at the root page (cr.runs == 1) without
+			// descending into [qMin8, qMax8]-matching subtrees.
+			loInv, hiInv := make([]byte, w), make([]byte, w)
+			loInv[0], hiInv[0] = 0x01, 0x01
+			loInv[12], hiInv[12] = 9, 1
+			c.SetSuffixBounds(loInv, hiInv)
+			cr.runs = 0
+			if c.First() || c.Err() != nil || cr.runs != 1 {
+				t.Fatalf("inverted w>8 First() runs=%d err=%v, want 1 nil", cr.runs, c.Err())
+			}
+			cr.runs = 0
+			if c.Last() || c.Err() != nil || cr.runs != 1 {
+				t.Fatalf("inverted w>8 Last() runs=%d err=%v, want 1 nil", cr.runs, c.Err())
+			}
+
+			// Short-key-only tree: every page carries the empty suffix interval
+			// (0xFF..FF, 0x00..00), so even SetSuffixBounds(nil, 0xFF..FF) must
+			// reject the root page in O(1) without descending into child pages.
+			mpShort := newMemPager()
+			wtShort := NewWriter(cfg, lc.leaf, lc.branch, 0, mpShort, nil)
+			shortIdx := 0
+			if err := wtShort.Load(func() ([]byte, []byte, bool, error) {
+				if shortIdx >= 400 {
+					return nil, nil, false, nil
+				}
+				k := fmt.Appendf(nil, "%06d", shortIdx) // 6 bytes < SuffixWidth(13)
+				shortIdx++
+				return k, val, true, nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			mpShort.commitAll()
+			crShort := &countingReader{PageReader: mpShort}
+			rdShort := NewReader(cfg, lc.leaf, lc.branch, wtShort.Root(), crShort)
+			cShort := rdShort.Cursor()
+			cShort.SetSuffixBounds(nil, bytes.Repeat([]byte{0xff}, w))
+			if cShort.First() || cShort.Err() != nil {
+				t.Fatalf("short-key tree First()=true or err=%v", cShort.Err())
+			}
+			if crShort.runs != 1 {
+				t.Fatalf("short-key tree SetSuffixBounds(nil, 0xFF..FF) read %d pages, want 1 (root only)", crShort.runs)
+			}
+			crShort.runs = 0
+			if cShort.Last() || cShort.Err() != nil || crShort.runs != 1 {
+				t.Fatalf("short-key tree Last() runs=%d err=%v, want 1 nil", crShort.runs, cShort.Err())
+			}
+		})
+	}
+}
+
+func BenchmarkEstimateSpan(b *testing.B) {
+	for _, lc := range allTreeLayouts() {
+		b.Run(lc.name, func(b *testing.B) {
+			_, rd, keys := benchTree(b, lc, 100_000, nil)
+			lo := keys[len(keys)/4]
+			hi := keys[3*len(keys)/4]
+			b.ResetTimer()
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				if _, err := rd.EstimateSpan(lo, hi); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkSuffixScan(b *testing.B) {
+	const w = 13
+	for _, lc := range allTreeLayouts() {
+		b.Run(lc.name, func(b *testing.B) {
+			cfg := node.Config{PageSize: 4096, GroupTarget: 16, SuffixWidth: w, BufferFence: true, SpillDepth: 1}
+			mp := newMemPager()
+			wt := NewWriter(cfg, lc.leaf, lc.branch, 0, mp, nil)
+			val := bytes.Repeat([]byte("V"), 64)
+			for i := 0; i < 40_000; i++ {
+				sfx := make([]byte, w)
+				if i >= 19_900 && i < 20_000 {
+					sfx[0] = 0xF0
+				} else {
+					sfx[0] = 0x01
+				}
+				k := append([]byte(fmt.Sprintf("doc/%08d/", i)), sfx...)
+				if err := wt.Put(k, val); err != nil {
+					b.Fatal(err)
+				}
+			}
+			mp.commitAll()
+			rd := NewReader(cfg, lc.leaf, lc.branch, wt.Root(), mp)
+			lo, hi := make([]byte, w), bytes.Repeat([]byte{0xff}, w)
+			lo[0] = 0xF0
+			b.Run("filtered", func(b *testing.B) {
+				c := rd.Cursor()
+				b.ResetTimer()
+				b.ReportAllocs()
+				for i := 0; i < b.N; i++ {
+					c.Reset(rd)
+					c.SetSuffixBounds(lo, hi)
+					n := 0
+					for ok := c.First(); ok; ok = c.Next() {
+						n++
+					}
+					if n != 100 || c.Err() != nil {
+						b.Fatalf("n=%d err=%v", n, c.Err())
+					}
+				}
+			})
+			b.Run("full-scan", func(b *testing.B) {
+				c := rd.Cursor()
+				b.ResetTimer()
+				b.ReportAllocs()
+				for i := 0; i < b.N; i++ {
+					c.Reset(rd)
+					n := 0
+					for ok := c.First(); ok; ok = c.Next() {
+						k := c.Key()
+						if len(k) >= w && bytes.Compare(k[len(k)-w:], lo) >= 0 {
+							n++
+						}
+					}
+					if n != 100 || c.Err() != nil {
+						b.Fatalf("n=%d err=%v", n, c.Err())
+					}
+				}
+			})
+		})
+	}
+}

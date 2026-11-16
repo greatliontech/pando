@@ -52,18 +52,13 @@ import (
 // are all invisible until the meta swap — the pages are unreferenced —
 // and the commit's fdatasync flushes map-dirtied pages along with
 // pwritten ones (the mapping is MAP_SHARED). The window path is a
-// Linux-gated optimization; every fallback (unsupported vfs, dst build,
+// Linux-gated optimization; every fallback (unsupported vfs,
 // misaligned run, open failure) is the slab path with identical
 // semantics.
 
-// Three mechanisms express "no map-write window", deliberately
-// layered — each answers a different question and none subsumes
-// another:
+// Two mechanisms express "no map-write window", deliberately layered —
+// each answers a different question and neither subsumes the other:
 //
-//   - vfsWindowsEnabled (per-build const, vfs_gate*.go — the dst
-//     rationale lives there): can this BUILD run the path at all?
-//     The const lets dead-code elimination drop the branches from
-//     dst binaries.
 //   - the windowedVFS assertion (AllocWindowFrames): does this VFS
 //     carry the capability? A plain vfs falls back to the slab path
 //     with identical semantics.
@@ -74,8 +69,8 @@ import (
 //
 // The test-side memVFS.noWindows sits one level deeper still: an
 // implementing vfs whose WindowOpen refuses, exercising a
-// VFS-returned open failure and its pool-return path — the arm none
-// of the three above reach.
+// VFS-returned open failure and its pool-return path — the arm neither
+// of the two above reaches.
 
 // windowExtentMin is the extent size at which AllocExtent takes the
 // window path: below it the run fits recycled slab buffers and the
@@ -89,7 +84,7 @@ const windowExtentMin = 64 << 10
 // AllocWindowRun allocates n physically consecutive pages whose
 // writable buffer is the mapping itself, under an open write window.
 // Placement mirrors AllocRun (reuse first, high-water otherwise).
-// ok=false — unsupported vfs, disabled build, misaligned run, or open
+// ok=false — unsupported vfs, disabled policy, misaligned run, or open
 // failure — means the caller falls back to AllocRun; nothing was
 // allocated. The buffer is writable only until the batch's Commit,
 // Abort, or a RollbackTo past the allocation returns: the window is
@@ -103,7 +98,7 @@ func (p *Pager) AllocWindowRun(n int) (node.UnitID, []byte, bool) {
 // frame at window close. AllocWindowRun's fallback contract applies.
 func (p *Pager) AllocWindowFrames(frames, frameUnits int) (node.UnitID, []byte, bool) {
 	n := frames * frameUnits
-	if !vfsWindowsEnabled || p.forceSlab {
+	if p.forceSlab {
 		return 0, nil, false
 	}
 	wv, ok := p.f.(windowedVFS)

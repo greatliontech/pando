@@ -4448,11 +4448,13 @@ func TestRetainedCursorPanicsAfterReleaseAndDrop(t *testing.T) {
 	}
 
 	var leakedView *Cursor
+	var leakedTree *Tree
 	if err := db.View(func(tx *Tx) error {
 		tr, err := tx.Tree("t")
 		if err != nil {
 			return err
 		}
+		leakedTree = tr
 		leakedView = tr.Cursor()
 		if !leakedView.First() {
 			t.Fatal("expected entry")
@@ -4464,6 +4466,8 @@ func TestRetainedCursorPanicsAfterReleaseAndDrop(t *testing.T) {
 	mustPanic("post-View Key", func() { _ = leakedView.Key() })
 	mustPanic("post-View Next", func() { _ = leakedView.Next() })
 	mustPanic("post-View SeekGE", func() { _ = leakedView.SeekGE([]byte("k01")) })
+	mustPanic("post-View SetSuffixBounds", func() { leakedView.SetSuffixBounds(nil, nil) })
+	mustPanic("post-View EstimateSpan", func() { _, _ = leakedTree.EstimateSpan([]byte("z"), []byte("a")) })
 
 	var leakedUpdate *Cursor
 	if err := db.Update(func(tx *Tx) error {
@@ -4537,12 +4541,17 @@ func TestWarmViewZeroAllocs(t *testing.T) {
 
 	probeA := []byte("key/000050\x00\x00\x00\x00\x00\x00\x00\x01")
 	probeB := []byte("key/000051\x00\x00\x00\x00\x00\x00\x00\x01")
+	sfxMin := []byte("\x00\x00\x00\x00\x00\x00\x00\x02")
+	sfxMax := []byte("\x00\x00\x00\x00\x00\x00\x00\x02")
 	for _, s := range shapes {
 		t.Run(s.name, func(t *testing.T) {
 			allocs := testing.AllocsPerRun(50, func() {
 				if err := db.View(func(tx *Tx) error {
 					tr, err := tx.Tree(s.name)
 					if err != nil {
+						return err
+					}
+					if _, err := tr.EstimateSpan(probeA, probeB); err != nil {
 						return err
 					}
 					if _, ok, err := tr.Get(probeA); err != nil || !ok {
@@ -4571,7 +4580,16 @@ func TestWarmViewZeroAllocs(t *testing.T) {
 						_ = c.Key()
 						c.NextLogical()
 					}
+					c.SetSuffixBounds(sfxMin, sfxMax)
+					if !c.SeekGE(probeA) {
+						return fmt.Errorf("SeekGE suffix missed")
+					}
+					for step := 0; step < 60 && c.Valid(); step++ {
+						_ = c.Key()
+						c.Next()
+					}
 					if s.plain {
+						c.SetSuffixBounds(nil, nil)
 						if !c.First() || !c.Last() || !c.SeekLT(probeB) {
 							return fmt.Errorf("plain positioning failed")
 						}
@@ -4589,5 +4607,70 @@ func TestWarmViewZeroAllocs(t *testing.T) {
 				t.Fatalf("%s warm View allocs = %v, want 0", s.name, allocs)
 			}
 		})
+	}
+}
+
+func TestEstimateSpanAndSuffixBoundsPublic(t *testing.T) {
+	db, _ := openTemp(t, Options{})
+	defer db.Close()
+
+	const w = 13
+	sfx := func(v byte) []byte {
+		b := make([]byte, w)
+		b[w-1] = v
+		return b
+	}
+	if err := db.Update(func(tx *Tx) error {
+		tr, err := tx.CreateTree("mvcc", TreeConfig{SuffixWidth: w, Leaf: LeafSegregated, Branch: BranchBuffered, BufferFence: true, SidecarDepth: 1})
+		if err != nil {
+			return err
+		}
+		if est, err := tr.EstimateSpan(nil, nil); err != nil || est != 0 {
+			return fmt.Errorf("empty EstimateSpan = (%v, %v), want (0, nil)", est, err)
+		}
+		for i := 0; i < 400; i++ {
+			k := append([]byte(fmt.Sprintf("k/%06d/", i)), sfx(byte(i%5))...)
+			if err := tr.Put(k, []byte("val")); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := db.View(func(tx *Tx) error {
+		tr, err := tx.Tree("mvcc")
+		if err != nil {
+			return err
+		}
+		full, err := tr.EstimateSpan(nil, nil)
+		if err != nil || full != 1 {
+			return fmt.Errorf("full EstimateSpan = (%v, %v), want (1, nil)", full, err)
+		}
+		q1, err := tr.EstimateSpan([]byte("k/000100/"), []byte("k/000200/"))
+		if err != nil {
+			return err
+		}
+		q2, err := tr.EstimateSpan([]byte("k/000050/"), []byte("k/000350/"))
+		if err != nil {
+			return err
+		}
+		if q1 <= 0 || q1 > q2 || q2 > 1 {
+			return fmt.Errorf("monotonicity failed: q1=%v q2=%v", q1, q2)
+		}
+
+		c := tr.Cursor()
+		c.SetSuffixBounds(sfx(3), sfx(3))
+		n := 0
+		for ok := c.First(); ok; ok = c.Next() {
+			n++
+		}
+		if c.Err() != nil || n != 80 {
+			return fmt.Errorf("SetSuffixBounds(3, 3) count=%d err=%v, want 80 nil", n, c.Err())
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
 }

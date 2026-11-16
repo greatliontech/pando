@@ -299,10 +299,7 @@ func TestWindowCrashSubsetSweep(t *testing.T) {
 	for gen := 1; gen <= 3; gen++ {
 		root, ok, err := commitWin(p, gen)
 		if !ok {
-			if vfsWindowsEnabled {
-				t.Fatalf("window path refused (pages %d) with windows enabled", pages)
-			}
-			t.Skipf("window path disabled in this build; sweep not run")
+			t.Fatalf("window path refused (pages %d)", pages)
 		}
 		if err != nil {
 			t.Fatal(err)
@@ -370,9 +367,6 @@ func TestWindowCrashSubsetSweep(t *testing.T) {
 // subset-persistence draws must be able to diverge from the all-lost
 // image for BOTH write channels — pwrites and map-window writes.
 func TestSubsetModelCoversWindowWrites(t *testing.T) {
-	if !vfsWindowsEnabled {
-		t.Skipf("window path disabled in this build; the window arm is memVFS-only")
-	}
 	divergent := func(v *memVFS) bool {
 		base := v.reboot()
 		for seed := uint64(1); seed <= 8; seed++ {

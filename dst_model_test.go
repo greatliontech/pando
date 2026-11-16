@@ -20,7 +20,7 @@ func TestDSTModelRewriteFromMapping(t *testing.T) {
 	simulation.Test(t, 1, func(t *testing.T) {
 		const page = 4096
 		var recovered []byte
-		simulation.Host("h", simulation.HostConfig{}, func() {
+		simulation.Host("h", func() {
 			f, err := os.OpenFile("/m", os.O_RDWR|os.O_CREATE, 0o644)
 			if err != nil {
 				t.Fatal(err)
@@ -73,7 +73,7 @@ func TestDSTModelRewriteFromMapping(t *testing.T) {
 			}
 		})
 		simulation.CrashHost("h")
-		simulation.Host("h", simulation.HostConfig{}, func() {
+		simulation.Host("h", func() {
 			var err error
 			recovered, err = os.ReadFile("/m")
 			if err != nil {
@@ -94,7 +94,7 @@ func TestDSTModelRewriteThenOverwrite(t *testing.T) {
 	simulation.Test(t, 1, func(t *testing.T) {
 		const page = 4096
 		var recovered []byte
-		simulation.Host("h", simulation.HostConfig{}, func() {
+		simulation.Host("h", func() {
 			f, err := os.OpenFile("/m", os.O_RDWR|os.O_CREATE, 0o644)
 			if err != nil {
 				t.Fatal(err)
@@ -140,7 +140,7 @@ func TestDSTModelRewriteThenOverwrite(t *testing.T) {
 			}
 		})
 		simulation.CrashHost("h")
-		simulation.Host("h", simulation.HostConfig{}, func() {
+		simulation.Host("h", func() {
 			var err error
 			recovered, err = os.ReadFile("/m")
 			if err != nil {

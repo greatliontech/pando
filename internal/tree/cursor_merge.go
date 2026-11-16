@@ -85,6 +85,7 @@ type mergeCursor struct {
 	decodeSink   func(k, v []byte, ke *node.KeyExtentRef, ve *node.ExtentRef)
 	logBuf       []byte
 	predScratch  []byte
+	sfx          *suffixFilter
 }
 
 func (m *mergeCursor) reset(t *Tree) {
@@ -139,11 +140,15 @@ func (m *mergeCursor) live() bool {
 		m.fail(ErrCursorInvalidated)
 		return false
 	}
+	if err := m.t.gate(); err != nil {
+		m.fail(err)
+		return false
+	}
 	return true
 }
 
 // Valid, Err, Key, Value mirror the plain cursor's contract.
-func (m *mergeCursor) Valid() bool { return m.valid && m.gen == m.t.gen }
+func (m *mergeCursor) Valid() bool { return m.valid && m.gen == m.t.gen && m.t.poisoned == nil }
 func (m *mergeCursor) Err() error  { return m.err }
 
 func (m *mergeCursor) Key() []byte {
@@ -327,6 +332,9 @@ func (m *mergeCursor) curMsg(lv *mLevel) (node.Msg, bool) {
 func (m *mergeCursor) seekMsgs(lv *mLevel, bound []byte) bool {
 	if bound == nil {
 		lv.mi = 0
+		if m.sfxActive() {
+			return m.advanceMatchingMsg(lv)
+		}
 		return true
 	}
 	bad := false
@@ -338,7 +346,13 @@ func (m *mergeCursor) seekMsgs(lv *mLevel, bound []byte) bool {
 		}
 		return bytes.Compare(msg.Key, bound) >= 0
 	})
-	return !bad
+	if bad {
+		return false
+	}
+	if m.sfxActive() {
+		return m.advanceMatchingMsg(lv)
+	}
+	return true
 }
 
 // entKey returns decoded entry i's key span.
@@ -452,6 +466,12 @@ func (m *mergeCursor) descendFrom(id node.UnitID, bound []byte) bool {
 		if !ok {
 			return false
 		}
+		if m.sfxActive() && !m.sfx.matchPage(&m.t.cfg, b) {
+			m.leafID, m.leafPage = 0, nil
+			m.ents, m.earena = m.ents[:0], m.earena[:0]
+			m.li, m.grp, m.nGrps = 0, 0, 0
+			return true
+		}
 		if isLeaf {
 			return m.landLeaf(b, id, bound)
 		}
@@ -501,6 +521,9 @@ func (m *mergeCursor) advanceFrontier() bool {
 			}
 			return m.descendFrom(kid, nil)
 		}
+		if m.sfxActive() && !m.advanceMatchingMsg(lv) {
+			return false
+		}
 		if lv.mi < lv.run.Len() {
 			// Messages beyond the last child boundary cannot exist (a
 			// page's buffer covers its own range), but a level being
@@ -519,6 +542,8 @@ func (m *mergeCursor) advanceFrontier() bool {
 // position (sources already positioned). False when exhausted or
 // failed.
 func (m *mergeCursor) stepForward() bool {
+	sfxOn := m.sfxActive()
+	w := m.t.cfg.SuffixWidth
 	for {
 		if !m.live() {
 			return false
@@ -526,10 +551,16 @@ func (m *mergeCursor) stepForward() bool {
 		// Candidate: minimum over the leaf entry and each level's
 		// current message; the leaf window extends group by group as
 		// consumption crosses it.
-		for m.li >= len(m.ents) && m.grp+1 < m.nGrps {
-			if !m.decodeLeafGroup(m.grp + 1) {
-				return false
+		for {
+			for m.li >= len(m.ents) && m.grp+1 < m.nGrps {
+				if !m.decodeLeafGroup(m.grp + 1) {
+					return false
+				}
 			}
+			if !sfxOn || m.li >= len(m.ents) || m.sfx.matchKey(w, m.entKey(m.li)) {
+				break
+			}
+			m.li++
 		}
 		// Presence is its own fact: the empty key is a candidate
 		// like any other, and its slice may be nil.
@@ -541,6 +572,9 @@ func (m *mergeCursor) stepForward() bool {
 		winner := -1 // -1 = leaf; else level index (shallower = newer)
 		for i := range m.lv {
 			lv := &m.lv[i]
+			if sfxOn && !m.advanceMatchingMsg(lv) {
+				return false
+			}
 			if lv.mi >= lv.run.Len() {
 				continue
 			}
@@ -649,6 +683,9 @@ func (m *mergeCursor) seekLeaf(bound []byte) {
 // stale within its life.
 func (m *mergeCursor) position(bound []byte) bool {
 	m.valid = false
+	if m.sfxEmpty() {
+		return m.checkEmptySuffixRoot()
+	}
 	if m.t.root == 0 {
 		m.lv = m.lv[:0]
 		m.leafID = 0
@@ -723,6 +760,10 @@ func (m *mergeCursor) Next() bool {
 // the tree maximum when bound is nil): a stateless backward query —
 // it walks candidate keys from the top and emits the survivor.
 func (m *mergeCursor) backStep(bound []byte) bool {
+	m.valid = false
+	if m.sfxEmpty() {
+		return m.checkEmptySuffixRoot()
+	}
 	// The merge's backward form re-uses the forward machinery: find
 	// the greatest LIVE key < bound by scanning the candidate set from
 	// a backward descent. Simplest correct form: binary-search by
@@ -772,6 +813,9 @@ func (m *mergeCursor) predCandidate(bound []byte) ([]byte, bool) {
 		if !ok {
 			return false
 		}
+		if m.sfxActive() && !m.sfx.matchPage(&m.t.cfg, b) {
+			return true
+		}
 		if isLeaf {
 			if k, found := m.leafPred(id, b, bound); found {
 				if !haveBest || bytes.Compare(k, best) > 0 {
@@ -790,18 +834,27 @@ func (m *mergeCursor) predCandidate(bound []byte) ([]byte, bool) {
 			m.fail(verr)
 			return false
 		}
+		sfxOn := m.sfxActive()
+		w := m.t.cfg.SuffixWidth
 		for i := run.Len() - 1; i >= 0; i-- {
 			msg, err := run.At(i)
 			if err != nil {
 				m.fail(err)
 				return false
 			}
+			if msg.Op != opPut && msg.Op != opDel {
+				m.fail(errUnknownOp(msg.Op))
+				return false
+			}
+			if sfxOn && !m.sfx.matchKey(w, msg.Key) {
+				continue
+			}
 			k := msg.Key
 			if bound == nil || bytes.Compare(k, bound) < 0 {
 				if !haveBest || bytes.Compare(k, best) > 0 {
 					best, haveBest = append([]byte{}, k...), true
 				}
-				break // run is sorted: the first below bound is the greatest
+				break // run is sorted: the first matching message below bound is the greatest
 			}
 		}
 		// Walk children right-to-left starting at the one covering
@@ -895,6 +948,8 @@ func (m *mergeCursor) leafPred(id node.UnitID, b []byte, bound []byte) ([]byte, 
 			return nil, false // every entry is at or above bound
 		}
 	}
+	sfxOn := m.sfxActive()
+	w := m.t.cfg.SuffixWidth
 	scan := func(g int) ([]byte, bool) {
 		var kb []byte
 		var best []byte
@@ -914,6 +969,9 @@ func (m *mergeCursor) leafPred(id node.UnitID, b []byte, bound []byte) ([]byte, 
 				}
 				full = append(bytes.Clone(k), tail...)
 			}
+			if sfxOn && !m.sfx.matchKey(w, full) {
+				return
+			}
 			if (bound == nil || bytes.Compare(full, bound) < 0) && (!haveBest || bytes.Compare(full, best) > 0) {
 				// A non-nil copy even of the empty key: callers feed
 				// the candidate back as a bound, where nil means
@@ -927,6 +985,14 @@ func (m *mergeCursor) leafPred(id node.UnitID, b []byte, bound []byte) ([]byte, 
 			return nil, false
 		}
 		return best, haveBest && !failed
+	}
+	if sfxOn {
+		for j := g; j >= 0; j-- {
+			if k, ok := scan(j); ok || m.err != nil {
+				return k, ok
+			}
+		}
+		return nil, false
 	}
 	if k, ok := scan(g); ok || m.err != nil {
 		return k, ok

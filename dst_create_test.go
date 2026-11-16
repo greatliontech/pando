@@ -120,7 +120,7 @@ func TestDSTCreateCrash(t *testing.T) {
 					if at >= 1 {
 						afterReturn.Add(1)
 					}
-					simulation.Host("db", simulation.HostConfig{}, func() {
+					simulation.Host("db", func() {
 						db, err := pando.Open(dstPath, opt)
 						switch {
 						case err == nil:
@@ -213,7 +213,7 @@ func TestDSTCreateUndoIsDurable(t *testing.T) {
 				if at >= 1 {
 					afterReturn.Add(1)
 				}
-				simulation.Host("db", simulation.HostConfig{}, func() {
+				simulation.Host("db", func() {
 					db, err := pando.Open(dstPath, pando.Options{MaxSize: 1 << 26})
 					if !errors.Is(err, fs.ErrNotExist) {
 						if db != nil {

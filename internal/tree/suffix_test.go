@@ -68,6 +68,23 @@ func checkBounds(t *testing.T, tr *Tree, w int) {
 				}
 			})
 		case tr.branch.Type():
+			if tr.bb != nil {
+				run, err := tr.bufferedRun(id, b)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for i := 0; i < run.Len(); i++ {
+					msg, err := run.At(i)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if r, ok := regionOf(msg.Key, w); ok {
+						if bytes.Compare(r[:], mn[:]) < 0 || bytes.Compare(r[:], mx[:]) > 0 {
+							t.Fatalf("branch %d: msg region %x outside bounds [%x, %x]", id, r, mn, mx)
+						}
+					}
+				}
+			}
 			kids := []node.UnitID{tr.branch.Ptr0(&tr.cfg, b)}
 			var kb []byte
 			decodeSeps(tr.branch, &tr.cfg, b, &kb, func(s node.Sep) { kids = append(kids, s.Ptr) })
@@ -93,13 +110,17 @@ func checkBounds(t *testing.T, tr *Tree, w int) {
 
 // TestSuffixBoundsCover runs a versioned workload — inserts, upserts,
 // deletes, commit boundaries — and asserts bounds-cover after every
-// batch, on both layout families.
+// batch, across plain and buffered layout families.
 func TestSuffixBoundsCover(t *testing.T) {
 	const w = 12
-	for _, lc := range layoutCases()[:2] {
+	cases := append(layoutCases(),
+		layoutCase{"ivl-buf", node.LeafInterleaved{}, node.BranchBuffered{}},
+		layoutCase{"seg-buf", node.LeafSegregated{}, node.BranchBuffered{}},
+	)
+	for _, lc := range cases {
 		t.Run(lc.name, func(t *testing.T) {
 			rng := rand.New(rand.NewPCG(0xABBA, 77))
-			cfg := node.Config{PageSize: 4096, GroupTarget: 16, SuffixWidth: w}
+			cfg := node.Config{PageSize: 4096, GroupTarget: 16, SuffixWidth: w, BufferFence: true, SpillDepth: 1}
 			m := newMemPager()
 			oracle := map[string]string{}
 			root := node.UnitID(0)
@@ -129,7 +150,7 @@ func TestSuffixBoundsCover(t *testing.T) {
 				}
 				oracle["s"] = "v"
 				checkBounds(t, tr, w)
-				checkAgainst(t, tr, oracle, rng)
+				checkOracle(t, tr, oracle, rng)
 				root = tr.Root()
 				m.commitAll()
 			}

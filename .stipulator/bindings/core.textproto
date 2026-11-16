@@ -1039,3 +1039,103 @@ bindings {
   role: BINDING_ROLE_TESTS
   shape_hash: "905d566b4ffc67213689a7b6230303ce4c25aae4da690ee63c81ae9c83b50d4f"
 }
+
+bindings {
+  requirement_id: "REQ-core-estimate-span"
+  content_hash: "7314fdf6c268218a7211a149a35c6b0707c40eaac2ceca0b5003101f17101ecd"
+  source_hash: "ee02fafb6527a478e8119e035d6104c1c77f07c3e3872e7f247f3cff92070434"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.Tree.EstimateSpan"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "40e27bebc3dd8038df4ffa434966369a0ffa7dc85dacceae8912733229eae748"
+}
+
+bindings {
+  requirement_id: "REQ-core-estimate-span"
+  content_hash: "7314fdf6c268218a7211a149a35c6b0707c40eaac2ceca0b5003101f17101ecd"
+  source_hash: "ee02fafb6527a478e8119e035d6104c1c77f07c3e3872e7f247f3cff92070434"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/tree.Tree.EstimateSpan"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "1c0887697a52644af17489ce66222be6977a777abfff16ca762bf9b7f3d2a988"
+}
+
+bindings {
+  requirement_id: "REQ-core-estimate-span"
+  content_hash: "7314fdf6c268218a7211a149a35c6b0707c40eaac2ceca0b5003101f17101ecd"
+  source_hash: "ee02fafb6527a478e8119e035d6104c1c77f07c3e3872e7f247f3cff92070434"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/tree.TestEstimateSpanBoundsAndMonotonicity"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "5d58230c6ac0bdf3adfc423435cf2f50bc8e855d727b7a7a7d650bda4b216cc4"
+}
+
+bindings {
+  requirement_id: "REQ-core-estimate-span"
+  content_hash: "7314fdf6c268218a7211a149a35c6b0707c40eaac2ceca0b5003101f17101ecd"
+  source_hash: "ee02fafb6527a478e8119e035d6104c1c77f07c3e3872e7f247f3cff92070434"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestEstimateSpanAndSuffixBoundsPublic"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "ac40fdfe20b72231a16aa7b4271f27bc3bf55a38ad8dd4d1ec09aede6bb72195"
+}
+
+bindings {
+  requirement_id: "REQ-core-suffix-scan"
+  content_hash: "9b874b764bd945f98216c896e9d9c1574033e93f31afdaa472cee4030019c8e1"
+  source_hash: "2841fb146c4eac900a5a315f564371d856949a93922e77b390f7cd9f93630846"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.Cursor.SetSuffixBounds"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "dd89c64ef43364e48b21c9f87a6db5f64dd093a161b7f608cc4c3b7bc15eeb08"
+}
+
+bindings {
+  requirement_id: "REQ-core-suffix-scan"
+  content_hash: "9b874b764bd945f98216c896e9d9c1574033e93f31afdaa472cee4030019c8e1"
+  source_hash: "2841fb146c4eac900a5a315f564371d856949a93922e77b390f7cd9f93630846"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/tree.Cursor.SetSuffixBounds"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "1584d297939083b87ef68118c080f5a7716a01873b558669c9757f36ed1fe8d7"
+}
+
+bindings {
+  requirement_id: "REQ-core-suffix-scan"
+  content_hash: "9b874b764bd945f98216c896e9d9c1574033e93f31afdaa472cee4030019c8e1"
+  source_hash: "2841fb146c4eac900a5a315f564371d856949a93922e77b390f7cd9f93630846"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/tree.TestSetSuffixBoundsOracle"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "364d62ca275848a793b77dd259a6619c27207bca1af61f6ae5803b8df078c296"
+}
+
+bindings {
+  requirement_id: "REQ-core-suffix-scan"
+  content_hash: "9b874b764bd945f98216c896e9d9c1574033e93f31afdaa472cee4030019c8e1"
+  source_hash: "2841fb146c4eac900a5a315f564371d856949a93922e77b390f7cd9f93630846"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/tree.TestSetSuffixBoundsSkipsDisjointSubtrees"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "9dc0578e22f6ae183c3894b1b75956c62f9179d3cf35c7e91055a0cfeaeae7e0"
+}
+
+bindings {
+  requirement_id: "REQ-core-suffix-scan"
+  content_hash: "9b874b764bd945f98216c896e9d9c1574033e93f31afdaa472cee4030019c8e1"
+  source_hash: "2841fb146c4eac900a5a315f564371d856949a93922e77b390f7cd9f93630846"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/tree.TestSuffixBoundsCover"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "fe4de1af7be54840e8deb6c5ce7a077ffb359c6ee531765ff6ad1289e50a66f4"
+}
+
+bindings {
+  requirement_id: "REQ-core-suffix-scan"
+  content_hash: "9b874b764bd945f98216c896e9d9c1574033e93f31afdaa472cee4030019c8e1"
+  source_hash: "2841fb146c4eac900a5a315f564371d856949a93922e77b390f7cd9f93630846"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestEstimateSpanAndSuffixBoundsPublic"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "ac40fdfe20b72231a16aa7b4271f27bc3bf55a38ad8dd4d1ec09aede6bb72195"
+}

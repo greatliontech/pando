@@ -1,0 +1,426 @@
+package tree
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+
+	"github.com/greatliontech/pando/internal/node"
+)
+
+type suffixFilter struct {
+	active bool
+	empty  bool
+	hasMin bool
+	hasMax bool
+	minBuf []byte
+	maxBuf []byte
+	qMin8  [8]byte
+	qMax8  [8]byte
+}
+
+func (f *suffixFilter) clear() {
+	f.active = false
+	f.empty = false
+	f.hasMin = false
+	f.hasMax = false
+}
+
+func (f *suffixFilter) set(w int, lo, hi []byte) error {
+	if lo == nil && hi == nil {
+		f.clear()
+		return nil
+	}
+	if w == 0 {
+		return errors.New("tree: SetSuffixBounds requires SuffixWidth > 0")
+	}
+	if lo != nil && len(lo) != w {
+		return fmt.Errorf("tree: suffix min length %d != SuffixWidth %d", len(lo), w)
+	}
+	if hi != nil && len(hi) != w {
+		return fmt.Errorf("tree: suffix max length %d != SuffixWidth %d", len(hi), w)
+	}
+	f.active = true
+	f.hasMin = lo != nil
+	f.qMin8 = [8]byte{}
+	if lo != nil {
+		f.minBuf = append(f.minBuf[:0], lo...)
+		copy(f.qMin8[:], lo)
+	}
+	f.hasMax = hi != nil
+	f.qMax8 = [8]byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}
+	if hi != nil {
+		f.maxBuf = append(f.maxBuf[:0], hi...)
+		copy(f.qMax8[:], hi)
+	}
+	f.empty = lo != nil && hi != nil && bytes.Compare(lo, hi) > 0
+	return nil
+}
+
+// matchPage reports whether page's 8-byte [Min, Max] suffix-bound
+// header overlaps [qMin8, qMax8]. Pages with the empty interval
+// (0xFF..FF, 0x00..00) hold zero suffixed entries and never match.
+func (f *suffixFilter) matchPage(cfg *node.Config, page []byte) bool {
+	pmn, pmx := node.SuffixBounds(cfg, page)
+	if bytes.Compare(pmn[:], pmx[:]) > 0 {
+		return false
+	}
+	return bytes.Compare(pmn[:], f.qMax8[:]) <= 0 && bytes.Compare(f.qMin8[:], pmx[:]) <= 0
+}
+
+// matchKey reports whether full key has length >= w and its trailing
+// w-byte suffix falls within inclusive [min, max].
+func (f *suffixFilter) matchKey(w int, key []byte) bool {
+	if len(key) < w {
+		return false
+	}
+	sfx := key[len(key)-w:]
+	if f.hasMin && bytes.Compare(sfx, f.minBuf) < 0 {
+		return false
+	}
+	if f.hasMax && bytes.Compare(sfx, f.maxBuf) > 0 {
+		return false
+	}
+	return true
+}
+
+// SetSuffixBounds restricts all positioning and stepping on c to
+// entries with len(key) >= SuffixWidth whose trailing SuffixWidth-byte
+// suffix lies within inclusive [min, max] (nil min unbounded below, nil
+// max unbounded above; both nil clearing the filter on any tree;
+// min > max producing an empty scan), failing and invalidating c if
+// either bound is non-nil when SuffixWidth == 0 or len(bound) !=
+// SuffixWidth (REQ-core-suffix-scan).
+func (c *Cursor) SetSuffixBounds(min, max []byte) {
+	if !c.live() {
+		c.valid = false
+		if c.mc != nil {
+			c.mc.fail(c.err)
+		}
+		return
+	}
+	c.reset()
+	c.ents = c.ents[:0]
+	c.leafID, c.leafPage = 0, nil
+	if c.mc != nil {
+		c.mc.valid = false
+		c.mc.lv = c.mc.lv[:0]
+		c.mc.ents = c.mc.ents[:0]
+		c.mc.leafID, c.mc.leafPage = 0, nil
+	}
+	if min == nil && max == nil {
+		c.sfxOn, c.sfxEmpty = false, false
+		if c.sfx != nil {
+			c.sfx.clear()
+		}
+		return
+	}
+	if c.sfx == nil {
+		c.sfx = &suffixFilter{}
+		if c.mcPool != nil {
+			c.mcPool.sfx = c.sfx
+		}
+	}
+	if err := c.sfx.set(c.t.cfg.SuffixWidth, min, max); err != nil {
+		c.sfxOn, c.sfxEmpty = false, false
+		c.sfx.clear()
+		c.fail(err)
+		if c.mc != nil {
+			c.mc.fail(err)
+		}
+		return
+	}
+	c.sfxOn = c.sfx.active
+	c.sfxEmpty = c.sfx.empty
+}
+
+func (c *Cursor) settleForwardMatch(i int) bool {
+	for {
+		for i >= len(c.ents) {
+			if c.grp+c.win < c.nGrps {
+				if !c.decodeGrpN(c.grp+c.win, c.windowN()) {
+					return false
+				}
+			} else if !c.nextLeaf() {
+				return false
+			}
+			i = 0
+		}
+		if c.sfx.matchKey(c.t.cfg.SuffixWidth, c.key(i)) {
+			c.idx, c.valid = i, true
+			return true
+		}
+		i++
+	}
+}
+
+func (c *Cursor) settleBackwardMatch(i int) bool {
+	for {
+		for i < 0 {
+			if c.grp > 0 {
+				if !c.decodeGrpN(c.grp-1, 1) {
+					return false
+				}
+			} else if !c.prevLeaf() {
+				return false
+			}
+			i = len(c.ents) - 1
+		}
+		if c.sfx.matchKey(c.t.cfg.SuffixWidth, c.key(i)) {
+			c.idx, c.valid = i, true
+			return true
+		}
+		i--
+	}
+}
+
+func (c *Cursor) checkEmptySuffixRoot() bool {
+	if c.t.root == 0 {
+		return false
+	}
+	b, isLeaf, err := c.t.nodePage(c.t.root)
+	if err != nil {
+		c.fail(err)
+		return false
+	}
+	if !isLeaf && c.t.branch.Ptr0(&c.t.cfg, b) == 0 {
+		c.fail(fmt.Errorf("%w: descent chose the null page", ErrCorrupt))
+	}
+	return false
+}
+
+func (c *Cursor) bindMatchedLeaf(id node.UnitID, b []byte) {
+	c.leafID, c.leafPage = id, b
+	c.nGrps = node.Groups(b)
+	c.grp = -1
+	c.ents = c.ents[:0]
+}
+
+// stepNextSibling advances c.stack to the next unexplored right sibling
+// ID, popping exhausted branch levels. False at the tree's right edge
+// or on error.
+func (c *Cursor) stepNextSibling() (node.UnitID, bool) {
+	for len(c.stack) > 0 {
+		lv := &c.stack[len(c.stack)-1]
+		if !c.ensureKids(lv) {
+			c.valid = false
+			return 0, false
+		}
+		lv.idx++
+		if lv.idx < len(lv.kids) {
+			kid := lv.kids[lv.idx]
+			if kid == 0 {
+				c.fail(fmt.Errorf("%w: descent chose the null page", ErrCorrupt))
+				return 0, false
+			}
+			return kid, true
+		}
+		c.stack = c.stack[:len(c.stack)-1]
+	}
+	c.valid = false
+	return 0, false
+}
+
+// stepPrevSibling steps c.stack to the preceding left sibling ID,
+// popping exhausted branch levels. False at the tree's left edge or on
+// error.
+func (c *Cursor) stepPrevSibling() (node.UnitID, bool) {
+	for len(c.stack) > 0 {
+		lv := &c.stack[len(c.stack)-1]
+		if !c.ensureKids(lv) {
+			c.valid = false
+			return 0, false
+		}
+		lv.idx--
+		if lv.idx >= 0 {
+			kid := lv.kids[lv.idx]
+			if kid == 0 {
+				c.fail(fmt.Errorf("%w: descent chose the null page", ErrCorrupt))
+				return 0, false
+			}
+			return kid, true
+		}
+		c.stack = c.stack[:len(c.stack)-1]
+	}
+	c.valid = false
+	return 0, false
+}
+
+// descendFirstMatch iteratively finds the leftmost leaf at or to the
+// right of curID (walking c.stack siblings when subtrees are disjoint)
+// whose page suffix bounds overlap c.sfx.
+func (c *Cursor) descendFirstMatch(curID node.UnitID) bool {
+	for {
+		if len(c.stack) > maxDepth {
+			c.fail(fmt.Errorf("%w: descent exceeded depth %d", ErrCorrupt, maxDepth))
+			return false
+		}
+		b, isLeaf, err := c.t.nodePage(curID)
+		if err != nil {
+			c.fail(err)
+			return false
+		}
+		if !c.sfx.matchPage(&c.t.cfg, b) {
+			var ok bool
+			curID, ok = c.stepNextSibling()
+			if !ok {
+				return false
+			}
+			continue
+		}
+		if isLeaf {
+			c.bindMatchedLeaf(curID, b)
+			return true
+		}
+		lv := c.pushBranch(curID, b)
+		child := c.t.branch.Ptr0(&c.t.cfg, b)
+		if child == 0 {
+			c.fail(fmt.Errorf("%w: descent chose the null page", ErrCorrupt))
+			return false
+		}
+		lv.idx = 0
+		curID = child
+	}
+}
+
+// descendLastMatch iteratively finds the rightmost leaf at or to the
+// left of curID (walking c.stack siblings when subtrees are disjoint)
+// whose page suffix bounds overlap c.sfx.
+func (c *Cursor) descendLastMatch(curID node.UnitID) bool {
+	for {
+		if len(c.stack) > maxDepth {
+			c.fail(fmt.Errorf("%w: descent exceeded depth %d", ErrCorrupt, maxDepth))
+			return false
+		}
+		b, isLeaf, err := c.t.nodePage(curID)
+		if err != nil {
+			c.fail(err)
+			return false
+		}
+		if !c.sfx.matchPage(&c.t.cfg, b) {
+			var ok bool
+			curID, ok = c.stepPrevSibling()
+			if !ok {
+				return false
+			}
+			continue
+		}
+		if isLeaf {
+			c.bindMatchedLeaf(curID, b)
+			return true
+		}
+		lv := c.pushBranch(curID, b)
+		if !c.ensureKids(lv) {
+			return false
+		}
+		if len(lv.kids) == 0 {
+			c.fail(fmt.Errorf("%w: empty branch child table", ErrCorrupt))
+			return false
+		}
+		lv.idx = len(lv.kids) - 1
+		child := lv.kids[lv.idx]
+		if child == 0 {
+			c.fail(fmt.Errorf("%w: descent chose the null page", ErrCorrupt))
+			return false
+		}
+		curID = child
+	}
+}
+
+// seekDescendMatch descends along probe while pages match c.sfx. If any
+// branch or leaf on the probe path is suffix-disjoint, it pivots
+// immediately to the next matching right leaf (forward) or previous
+// matching left leaf (!forward, with its last group decoded) and
+// returns hitProbeLeaf == false, ok == true.
+func (c *Cursor) seekDescendMatch(probe []byte, forward bool) (hitProbeLeaf bool, ok bool) {
+	curID := c.t.root
+	for depth := 0; ; depth++ {
+		if depth > maxDepth {
+			c.fail(fmt.Errorf("%w: descent exceeded depth %d", ErrCorrupt, maxDepth))
+			return false, false
+		}
+		b, isLeaf, err := c.t.nodePage(curID)
+		if err != nil {
+			c.fail(err)
+			return false, false
+		}
+		if !c.sfx.matchPage(&c.t.cfg, b) {
+			if forward {
+				if !c.advanceLeaf() {
+					return false, false
+				}
+				return false, true
+			}
+			if !c.prevLeaf() {
+				return false, false
+			}
+			return false, true
+		}
+		if isLeaf {
+			c.bindMatchedLeaf(curID, b)
+			return true, true
+		}
+		lv := c.pushBranch(curID, b)
+		i, child, err := c.t.branch.DescendIdx(&c.t.cfg, b, probe, c.t.tcFn)
+		if err != nil {
+			c.fail(c.t.verdict(curID, err))
+			return false, false
+		}
+		if err := c.t.checkTC(); err != nil {
+			c.fail(err)
+			return false, false
+		}
+		if child == 0 {
+			c.fail(fmt.Errorf("%w: descent chose the null page", ErrCorrupt))
+			return false, false
+		}
+		lv.idx = i + 1
+		curID = child
+	}
+}
+
+func (m *mergeCursor) sfxActive() bool {
+	return m.sfx != nil && m.sfx.active
+}
+
+func (m *mergeCursor) sfxEmpty() bool {
+	return m.sfx != nil && m.sfx.empty
+}
+
+func (m *mergeCursor) checkEmptySuffixRoot() bool {
+	if m.t.root == 0 {
+		m.lv = m.lv[:0]
+		m.leafID = 0
+		return false
+	}
+	b, isLeaf, ok := m.nodeOf(m.t.root)
+	if !ok {
+		return false
+	}
+	if !isLeaf && m.t.branch.Ptr0(&m.t.cfg, b) == 0 {
+		m.fail(fmt.Errorf("%w: descent chose the null page", ErrCorrupt))
+	}
+	return false
+}
+
+// advanceMatchingMsg advances lv.mi past buffered messages whose keys
+// fall outside the active suffix bounds while still rejecting corrupt
+// unknown op bytes.
+func (m *mergeCursor) advanceMatchingMsg(lv *mLevel) bool {
+	w := m.t.cfg.SuffixWidth
+	for lv.mi < lv.run.Len() {
+		cm, ok := m.curMsg(lv)
+		if !ok {
+			return false
+		}
+		if cm.Op != opPut && cm.Op != opDel {
+			m.fail(errUnknownOp(cm.Op))
+			return false
+		}
+		if m.sfx.matchKey(w, cm.Key) {
+			return true
+		}
+		lv.mi++
+	}
+	return true
+}

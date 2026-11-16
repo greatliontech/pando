@@ -25,7 +25,7 @@ func TestDSTLockReleasedByCrash(t *testing.T) {
 		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
 			simulation.Test(t, seed, func(t *testing.T) {
 				held := make(chan error, 1)
-				simulation.Host("db", simulation.HostConfig{}, func() {
+				simulation.Host("db", func() {
 					go simulation.Process("holder", func() {
 						db, err := create()
 						if err == nil {
@@ -50,7 +50,7 @@ func TestDSTLockReleasedByCrash(t *testing.T) {
 					t.Fatal("the holder never committed")
 				}
 				second := make(chan error, 1)
-				simulation.Host("db", simulation.HostConfig{}, func() {
+				simulation.Host("db", func() {
 					go simulation.Process("contender", func() {
 						db, err := open()
 						if err == nil {
@@ -62,9 +62,9 @@ func TestDSTLockReleasedByCrash(t *testing.T) {
 				if err := <-second; !errors.Is(err, pando.ErrLocked) {
 					t.Fatalf("a second process opened a held store: %v, want ErrLocked", err)
 				}
-				simulation.Crash("holder")
+				simulation.CrashProcess("db", "holder")
 				restart := make(chan error, 1)
-				simulation.Host("db", simulation.HostConfig{}, func() {
+				simulation.Host("db", func() {
 					go simulation.Process("holder", func() {
 						db, err := open()
 						if err != nil {

@@ -130,7 +130,7 @@ func TestDSTCloneCrash(t *testing.T) {
 					if at >= 2 {
 						afterReturn.Add(1)
 					}
-					simulation.Host("db", simulation.HostConfig{}, func() {
+					simulation.Host("db", func() {
 						src, err := pando.Open(dstPath, opt)
 						if errors.Is(err, fs.ErrNotExist) && at == 0 {
 							// The cut fell inside the source's own creation:

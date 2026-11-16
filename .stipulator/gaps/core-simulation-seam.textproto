@@ -2,7 +2,7 @@
 # proto-message: stipulator.v1.Gap
 
 requirement_id: "REQ-core-simulation-seam"
-reason: "deterministic-simulation schedules (dst_test.go, dst_fault_test.go, dst_lock_test.go) run under go1.27.4-dst.17 with -tags dst via scripts/test-dst.sh outside the untagged suite policy"
+reason: "deterministic-simulation schedules (dst_test.go, dst_fault_test.go, dst_create_test.go, dst_clone_test.go, dst_lock_test.go, dst_model_test.go) run under go1.27.4-dst.17 with -tags dst via scripts/test-dst.sh; stock Go toolchains lack testing/simulation"
 content_hash: "3057739330cc3abbdbc03739ee300f5e6502c95492a3f9ae7fb30df01ac2ff15"
 source_hash: "cb3640bef23c41d8038afc04e3271ba8c91b0599abe6c542e49e09c110a5ec0d"
-lands { manual { condition: "gofresh toolchain audit admits go1.27.4-dst.17 testing/internal/testdeps and dst-tagged policy leg binds in Chunk 3" } }
+lands { manual { condition: "stipulator suite policy runs a -tags dst leg under a godst toolchain or stock Go ships testing/simulation" } }

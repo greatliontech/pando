@@ -1,8 +1,0 @@
-# proto-file: proto/stipulator/v1/records.proto
-# proto-message: stipulator.v1.Gap
-
-requirement_id: "REQ-core-suffix-scan"
-reason: "Cursor.SetSuffixBounds lands in Chunk 3 (docs/plans/unified-engine.md 3.1)"
-content_hash: "9b874b764bd945f98216c896e9d9c1574033e93f31afdaa472cee4030019c8e1"
-source_hash: "2841fb146c4eac900a5a315f564371d856949a93922e77b390f7cd9f93630846"
-lands { manual { condition: "SetSuffixBounds implemented and bound" } }
