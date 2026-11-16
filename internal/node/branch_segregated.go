@@ -334,7 +334,6 @@ func (l BranchSegregated) DecodeAll(c *Config, page []byte, kb *[]byte, sink fun
 		return errSegbLayout
 	}
 	prefix := page[ce-p : ce]
-	var ke KeyExtentRef
 	bs := branchStart(c)
 	for i := 0; i < n; i++ {
 		// segbSpan's body in line: the rebuild and scan workhorse.
@@ -347,7 +346,7 @@ func (l BranchSegregated) DecodeAll(c *Config, page []byte, kb *[]byte, sink fun
 		span := page[hb+off : hb+end]
 		s := Sep{Ptr: UnitID(le.Uint64(page[ce-p-8*(n-i):]))}
 		if ovf {
-			ke = getKeyExt(span[len(span)-keyExtSize:])
+			ke := getKeyExt(span[len(span)-keyExtSize:])
 			s.KeyExt = &ke
 			span = span[:len(span)-keyExtSize]
 		}

@@ -807,7 +807,7 @@ func BenchmarkSuffixScan(b *testing.B) {
 	for _, lc := range allTreeLayouts() {
 		b.Run(lc.name, func(b *testing.B) {
 			cfg := node.Config{PageSize: 4096, GroupTarget: 16, SuffixWidth: w, BufferFence: true, SpillDepth: 1}
-			mp := newMemPager()
+			mp := newBenchMemPager()
 			wt := NewWriter(cfg, lc.leaf, lc.branch, 0, mp, nil)
 			val := bytes.Repeat([]byte("V"), 64)
 			for i := 0; i < 40_000; i++ {

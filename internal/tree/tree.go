@@ -179,6 +179,20 @@ type Tree struct {
 	visitKids     [][]node.UnitID
 	visitKidDepth int
 	visitKidSink  func(node.UnitID)
+	boundSepSink  func(node.Sep)
+	sinkOwner     *Tree
+
+	dropSet   unitSet
+	dropFuncs visitFuncs
+
+	tmpCfg   node.Config
+	splitCfg node.Config
+
+	rl              rangeLeafScratch
+	rangeLeafSink   func(k, v []byte, ke *node.KeyExtentRef, ve *node.ExtentRef)
+	rbLevels        []*rangeBranchLevel
+	rbCur           *rangeBranchLevel
+	rangeBranchSink func(node.Sep)
 
 	// splitEscalations counts leaf splits that had to raise the rebuild
 	// group cadence above the configured target (see splitLeaf) — a
@@ -228,12 +242,23 @@ func (t *Tree) ResetReader(cfg node.Config, leaf Leaf, branch Branch, root node.
 	t.r, t.w = r, nil
 	t.inlineT = cfg.InlineThreshold()
 	t.runUnits = cfg.FrameUnits()
-	if t.tcFn == nil {
+	if t.sinkOwner != t {
+		t.sinkOwner = t
 		t.tcFn = t.tc
 		t.hintLoSink = t.onHintLo
 		t.hintHiSink = t.onHintHi
 		t.chainSink = t.onChainPage
 		t.visitKidSink = t.onVisitKid
+		t.boundSepSink = t.onBoundSep
+		t.rangeLeafSink = t.onRangeLeafEntry
+		t.rangeBranchSink = t.onRangeBranchSep
+		t.dropFuncs = visitFuncs{
+			judge:   true,
+			keyExt:  t.retireKeyExtent,
+			valExt:  t.retireExtent,
+			sidecar: t.retireNode,
+			leave:   t.retireNode,
+		}
 	}
 	t.poisoned, t.tcErr, t.dirty = nil, nil, false
 	t.wcValid, t.hintBounds = false, false
@@ -269,6 +294,22 @@ func (t *Tree) ReleasePages() {
 	for i := range t.visitKids {
 		t.visitKids[i] = t.visitKids[i][:0]
 	}
+	clear(t.rl.kept[:cap(t.rl.kept)])
+	t.rl.kept = t.rl.kept[:0]
+	t.rl.spans = t.rl.spans[:0]
+	t.rl.arena = t.rl.arena[:0]
+	t.rl.refs = t.rl.refs[:0]
+	t.rl.vrefs = t.rl.vrefs[:0]
+	t.rl.lo, t.rl.hi = nil, nil
+	t.rl.walkErr = nil
+	for _, lv := range t.rbLevels {
+		clear(lv.seps[:cap(lv.seps)])
+		lv.seps = lv.seps[:0]
+		lv.fates = lv.fates[:0]
+		lv.surv = lv.surv[:0]
+		lv.arena = lv.arena[:0]
+	}
+	t.rbCur = nil
 	t.wcValid = false
 	t.r, t.w = nil, nil
 }
@@ -373,9 +414,7 @@ func (t *Tree) retireRun(first node.UnitID, n int) {
 		}
 		t.dropRetired.set(first, n)
 	}
-	for i := 0; i < n; i++ {
-		t.w.Retire(first + node.UnitID(i))
-	}
+	t.w.RetireRun(first, n)
 }
 
 // unitSet is a drop walk's retirement set: a paged bitmap over unit
@@ -388,12 +427,16 @@ func (t *Tree) retireRun(first node.UnitID, n int) {
 // file's tail; a map per unit was measured at +90% on an
 // extent-heavy drop). The last region's block is cached: a walk
 // retires runs mostly in allocation order, so a run costs a word
-// test per unit and a map probe only when the region changes.
+// operation per 64 units and a map probe only when the region changes.
 type unitSet struct {
-	blocks map[node.UnitID]*unitBlock
-	region node.UnitID // the cached block's region
-	cached *unitBlock  // nil until the first set
+	blocks  map[node.UnitID]*unitBlock
+	touched []node.UnitID
+	free    []*unitBlock
+	region  node.UnitID // the cached block's region
+	cached  *unitBlock  // nil until the first set
 }
+
+const maxFreeUnitBlocks = 16
 
 // block returns the region's block, the cached one when it matches
 // — allocating when alloc is set, nil otherwise for an untouched
@@ -407,8 +450,15 @@ func (s *unitSet) block(r node.UnitID, alloc bool) *unitBlock {
 		if s.blocks == nil {
 			s.blocks = map[node.UnitID]*unitBlock{}
 		}
-		blk = new(unitBlock)
+		if n := len(s.free); n > 0 {
+			blk = s.free[n-1]
+			s.free[n-1] = nil
+			s.free = s.free[:n-1]
+		} else {
+			blk = new(unitBlock)
+		}
 		s.blocks[r] = blk
+		s.touched = append(s.touched, r)
 	}
 	if blk != nil {
 		s.region, s.cached = r, blk
@@ -416,44 +466,102 @@ func (s *unitSet) block(r node.UnitID, alloc bool) *unitBlock {
 	return blk
 }
 
+func (s *unitSet) reset() {
+	for _, r := range s.touched {
+		blk := s.blocks[r]
+		delete(s.blocks, r)
+		if len(s.free) < maxFreeUnitBlocks {
+			*blk = unitBlock{}
+			s.free = append(s.free, blk)
+		}
+	}
+	s.touched = s.touched[:0]
+	s.region = 0
+	s.cached = nil
+}
+
 // unitBlock is one region's bits.
 type unitBlock [unitRegionBits / 64]uint64
 
 const unitRegionBits = 1 << 15 // units per block: 4 KiB of bits
 
+func clampUnitSetRem(first node.UnitID, n int) uint64 {
+	rem := uint64(n)
+	maxRem := ^uint64(0) - uint64(first)
+	if rem-1 > maxRem {
+		rem = maxRem + 1
+	}
+	return rem
+}
+
 // any reports whether any unit of [first, first+n) is set.
 func (s *unitSet) any(first node.UnitID, n int) bool {
-	var blk *unitBlock
-	var region node.UnitID
-	for i := 0; i < n; i++ {
-		id := first + node.UnitID(i)
-		if r := id / unitRegionBits; i == 0 || r != region {
-			region = r
-			blk = s.block(r, false)
+	if n <= 0 {
+		return false
+	}
+	cur := first
+	rem := clampUnitSetRem(first, n)
+	for rem > 0 {
+		r := cur / unitRegionBits
+		lo := int(cur % unitRegionBits)
+		take := min(rem, uint64(unitRegionBits-lo))
+		blk := s.block(r, false)
+		if blk != nil {
+			hi := lo + int(take) - 1
+			w0, w1 := lo>>6, hi>>6
+			loMask := ^uint64(0) << (lo & 63)
+			hiMask := ^uint64(0) >> (63 - (hi & 63))
+			if w0 == w1 {
+				if blk[w0]&(loMask&hiMask) != 0 {
+					return true
+				}
+			} else {
+				if blk[w0]&loMask != 0 {
+					return true
+				}
+				for w := w0 + 1; w < w1; w++ {
+					if blk[w] != 0 {
+						return true
+					}
+				}
+				if blk[w1]&hiMask != 0 {
+					return true
+				}
+			}
 		}
-		if blk == nil {
-			continue
-		}
-		bit := id % unitRegionBits
-		if blk[bit>>6]&(1<<(bit&63)) != 0 {
-			return true
-		}
+		cur += node.UnitID(take)
+		rem -= take
 	}
 	return false
 }
 
 // set marks [first, first+n).
 func (s *unitSet) set(first node.UnitID, n int) {
-	var blk *unitBlock
-	var region node.UnitID
-	for i := 0; i < n; i++ {
-		id := first + node.UnitID(i)
-		if r := id / unitRegionBits; i == 0 || r != region {
-			region = r
-			blk = s.block(r, true)
+	if n <= 0 {
+		return
+	}
+	cur := first
+	rem := clampUnitSetRem(first, n)
+	for rem > 0 {
+		r := cur / unitRegionBits
+		lo := int(cur % unitRegionBits)
+		take := min(rem, uint64(unitRegionBits-lo))
+		blk := s.block(r, true)
+		hi := lo + int(take) - 1
+		w0, w1 := lo>>6, hi>>6
+		loMask := ^uint64(0) << (lo & 63)
+		hiMask := ^uint64(0) >> (63 - (hi & 63))
+		if w0 == w1 {
+			blk[w0] |= loMask & hiMask
+		} else {
+			blk[w0] |= loMask
+			for w := w0 + 1; w < w1; w++ {
+				blk[w] = ^uint64(0)
+			}
+			blk[w1] |= hiMask
 		}
-		bit := id % unitRegionBits
-		blk[bit>>6] |= 1 << (bit & 63)
+		cur += node.UnitID(take)
+		rem -= take
 	}
 }
 

@@ -265,7 +265,6 @@ func (l BranchPlain) DecodeAll(c *Config, page []byte, kb *[]byte, sink func(s S
 	if !ok {
 		return errPlainDir
 	}
-	var ke KeyExtentRef
 	for i := 0; i < n; i++ {
 		off, kl, ovf, ok := plainCell(c, page, i, dirEnd, ce)
 		if !ok {
@@ -274,7 +273,7 @@ func (l BranchPlain) DecodeAll(c *Config, page []byte, kb *[]byte, sink func(s S
 		pos := off + kl
 		s := Sep{Key: page[off:pos]}
 		if ovf {
-			ke = getKeyExt(page[pos:])
+			ke := getKeyExt(page[pos:])
 			s.KeyExt = &ke
 			pos += keyExtSize
 		}

@@ -103,10 +103,11 @@ func BenchmarkScan(b *testing.B) {
 // BenchmarkSplice: one delete + one reinsert of a resident entry per
 // iteration — the leaf mutation cycle. Keys are visited in a shuffled
 // permutation (a fixed stride shares factors with some fixtures' entry
-// counts and silently cycles a subset), and the page is rebuilt with
-// the timer stopped every 64 iterations (delete/reinsert churn migrates
+// counts and silently cycles a subset), and the page is restored from a
+// prebuilt template every 64 iterations (delete/reinsert churn migrates
 // entries across groups; an unbounded run would measure a decayed
-// grouping shape).
+// grouping shape, while StopTimer+Build would drown profiles and force
+// per-reset ReadMemStats pauses).
 func BenchmarkSplice(b *testing.B) {
 	for _, c := range []Corpus{dnsCorpus(3000), hlcCorpus(3000), randomCorpus(3000)} {
 		for _, l := range leafLayouts() {
@@ -114,24 +115,23 @@ func BenchmarkSplice(b *testing.B) {
 			probe := make([]byte, cfg.PageSize)
 			n := l.Build(cfg, probe, c.Entries)
 			var sc Scratch
-			rebuild := func(page []byte) []Entry {
-				l.Build(cfg, page, c.Entries)
-				for i := 0; i < 4; i++ {
-					if _, ok, _ := l.Delete(cfg, page, &sc, c.Entries[n-1-i].Key, nil); !ok {
-						b.Fatal("slack delete failed")
-					}
+			tmpl := make([]byte, cfg.PageSize)
+			l.Build(cfg, tmpl, c.Entries)
+			for i := 0; i < 4; i++ {
+				if _, ok, _ := l.Delete(cfg, tmpl, &sc, c.Entries[n-1-i].Key, nil); !ok {
+					b.Fatal("slack delete failed")
 				}
-				return c.Entries[:n-4]
 			}
+			ents := c.Entries[:n-4]
 			page := make([]byte, cfg.PageSize)
-			ents := rebuild(page)
 			perm := rnd(11).Perm(len(ents))
 			b.Run(c.Name+"/"+leafName(l), func(b *testing.B) {
+				copy(page, tmpl)
+				b.ReportAllocs()
+				b.ResetTimer()
 				for i := 0; i < b.N; i++ {
-					if i%64 == 63 {
-						b.StopTimer()
-						ents = rebuild(page)
-						b.StartTimer()
+					if i&63 == 63 {
+						copy(page, tmpl)
 					}
 					e := ents[perm[i%len(perm)]]
 					if _, ok, _ := l.Delete(cfg, page, &sc, e.Key, nil); !ok {

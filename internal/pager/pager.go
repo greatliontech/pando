@@ -1154,6 +1154,14 @@ func (p *Pager) Retire(ids ...node.UnitID) {
 	p.retired = append(p.retired, ids...)
 }
 
+// RetireRun retires n consecutive units starting at first without variadic
+// slice allocation across interface boundaries.
+func (p *Pager) RetireRun(first node.UnitID, n int) {
+	for i := 0; i < n; i++ {
+		p.retired = append(p.retired, first+node.UnitID(i))
+	}
+}
+
 // Retired exposes the open batch's retire accumulator (testing and,
 // later, the reclamation feed).
 func (p *Pager) Retired() []node.UnitID { return p.retired }

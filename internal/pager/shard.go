@@ -374,6 +374,14 @@ func (s *Shard) Retire(ids ...node.UnitID) {
 	s.retired = append(s.retired, ids...)
 }
 
+// RetireRun records n consecutive retired units starting at first without
+// variadic slice allocation across interface boundaries.
+func (s *Shard) RetireRun(first node.UnitID, n int) {
+	for i := 0; i < n; i++ {
+		s.retired = append(s.retired, first+node.UnitID(i))
+	}
+}
+
 // ShardSavepoint marks a rollback point in shard state.
 type ShardSavepoint struct {
 	allocLen int

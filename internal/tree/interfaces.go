@@ -255,4 +255,7 @@ type PageWriter interface {
 	// commits — a sticky retire would mark pages the durable state still
 	// references. Dropping a page instead of retiring it is a leak.
 	Retire(ids ...node.UnitID)
+	// RetireRun retires n consecutive units starting at first with
+	// Retire's batch-scoped semantics and no variadic slice allocation.
+	RetireRun(first node.UnitID, n int)
 }

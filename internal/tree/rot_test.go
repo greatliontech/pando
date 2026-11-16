@@ -1004,6 +1004,48 @@ func TestDropLenientReportsARejectedFrameOnce(t *testing.T) {
 	}
 }
 
+// TestDropLenientHighUint64CorruptPointers: child pointers corrupted to
+// the top 32 Ki-unit region of uint64 (0xFFFF_FFFF_FFFF_8000 and
+// duplicate all-0xFF 0xFFFF_FFFF_FFFF_FFFF) terminate immediately and
+// report each distinct unreadable frame once.
+func TestDropLenientHighUint64CorruptPointers(t *testing.T) {
+	cfg := node.Config{PageSize: 4096, GroupTarget: 16}
+	mb := newMemPager()
+	tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchPlain{}, 0, mb, nil)
+	for i := 0; i < 2000; i++ {
+		if err := tr.Put([]byte(fmt.Sprintf("k%06d", i)), bytes.Repeat([]byte{'v'}, 100)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mb.commitAll()
+	rootBuf := mb.arenaAt(tr.root)
+	var kids []node.UnitID
+	if err := tr.branch.Children(&tr.cfg, rootBuf, func(kid node.UnitID) { kids = append(kids, kid) }); err != nil {
+		t.Fatal(err)
+	}
+	if len(kids) < 4 {
+		t.Fatalf("harness: root has %d children, want >= 4", len(kids))
+	}
+	const topRegStart = ^node.UnitID(0) - node.UnitID(unitRegionBits) + 1
+	const maxUnit = ^node.UnitID(0)
+	tr.branch.SetChild(&tr.cfg, rootBuf, 0, topRegStart)
+	tr.branch.SetChild(&tr.cfg, rootBuf, 1, maxUnit)
+	tr.branch.SetChild(&tr.cfg, rootBuf, 2, maxUnit) // duplicate 0xFF..FF pointer
+	tr.gen++
+
+	var faults []node.UnitID
+	units := 0
+	if err := tr.DropLenient(func(id node.UnitID, u int, _ error) {
+		faults = append(faults, id)
+		units += u
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(faults) != 2 || faults[0] != topRegStart || faults[1] != maxUnit || units != 2*tr.runUnits {
+		t.Fatalf("faults=%v units=%d, want [%#x %#x] and %d units", faults, units, topRegStart, maxUnit, 2*tr.runUnits)
+	}
+}
+
 // TestDropRefusesAUnitNamedTwice: two value extent references rotted
 // onto one run (a store without checksums: the judge cannot see it)
 // name the run's units twice — the strict drop refuses with the

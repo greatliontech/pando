@@ -227,3 +227,102 @@ func dropConservationSidecar(t *testing.T, depth int) {
 		}
 	}
 }
+
+func TestUnitSetWordAndRegionBoundaries(t *testing.T) {
+	var s unitSet
+	if s.any(1, 0) || s.any(1, -3) {
+		t.Fatal("non-positive run reported set")
+	}
+	s.set(1, 0)
+	s.set(1, -3)
+	if s.any(0, 128) {
+		t.Fatal("non-positive set mutated bitmap")
+	}
+
+	// Single-bit and intra-word boundaries (bits 0, 1, 62, 63 and mid-word span).
+	for _, bit := range []node.UnitID{0, 1, 62, 63, 64, 127} {
+		var u unitSet
+		u.set(bit, 1)
+		if !u.any(bit, 1) {
+			t.Fatalf("bit %d not set", bit)
+		}
+		if bit > 0 && u.any(0, int(bit)) {
+			t.Fatalf("below bit %d unexpectedly set", bit)
+		}
+		if u.any(bit+1, 128) {
+			t.Fatalf("above bit %d unexpectedly set", bit)
+		}
+	}
+
+	// Multi-word span (w0+1 < w1) and cross-region span, plus untouched region skip.
+	const reg = node.UnitID(unitRegionBits)
+	s.set(60, 200) // crosses words 0, 1, 2, 3
+	if !s.any(0, 61) || s.any(0, 60) {
+		t.Fatal("low edge of multi-word span wrong")
+	}
+	if !s.any(259, 10) || s.any(260, 10) {
+		t.Fatal("high edge of multi-word span wrong")
+	}
+	if !s.any(128, 64) {
+		t.Fatal("interior full word of multi-word span not detected")
+	}
+	if s.any(reg, int(reg)+500) {
+		t.Fatal("untouched regions reported set")
+	}
+
+	// Cross-region run spanning region 2 tail -> region 3 full -> region 4 head.
+	start := 2*reg + reg - 5
+	length := 5 + int(reg) + 7
+	s.set(start, length)
+	if s.any(start-1, 1) || !s.any(start, 1) {
+		t.Fatal("cross-region start boundary wrong")
+	}
+	end := start + node.UnitID(length)
+	if !s.any(end-1, 1) || s.any(end, 1) {
+		t.Fatal("cross-region end boundary wrong")
+	}
+	if !s.any(3*reg+1000, 500) {
+		t.Fatal("middle region of cross-region run missing")
+	}
+
+	// Touch > maxFreeUnitBlocks regions, then reset: recycled blocks must
+	// be capped at maxFreeUnitBlocks and completely zeroed on reuse.
+	for r := 0; r < maxFreeUnitBlocks+6; r++ {
+		s.set(node.UnitID(r)*reg+13, 70)
+	}
+	s.reset()
+	if len(s.blocks) != 0 || len(s.touched) != 0 || s.cached != nil || len(s.free) != maxFreeUnitBlocks {
+		t.Fatalf("reset left blocks=%d touched=%d cached=%v free=%d", len(s.blocks), len(s.touched), s.cached != nil, len(s.free))
+	}
+	if s.any(0, (maxFreeUnitBlocks+6)*int(reg)) {
+		t.Fatal("reset left set bits visible")
+	}
+	for r := 0; r < maxFreeUnitBlocks; r++ {
+		base := node.UnitID(r) * reg
+		s.set(base+3, 1)
+		if s.any(base, 3) || !s.any(base+3, 1) || s.any(base+4, int(reg)-4) {
+			t.Fatalf("recycled block for region %d retained stale bits", r)
+		}
+	}
+
+	// Top 32 Ki-unit region of uint64 ([0xFFFF_FFFF_FFFF_8000, ^UnitID(0)]):
+	// neither (r+1)*unitRegionBits nor first+n may wrap uint64 to 0.
+	const topRegStart = ^node.UnitID(0) - reg + 1 // 0xFFFF_FFFF_FFFF_8000
+	var top unitSet
+	if top.any(topRegStart, 1) || top.any(^node.UnitID(0), 1) || top.any(^node.UnitID(0)-3, 10) {
+		t.Fatal("untouched top uint64 region reported set")
+	}
+	top.set(topRegStart, 1)
+	if !top.any(topRegStart, 1) || top.any(topRegStart+1, 16) || top.any(0, 64) {
+		t.Fatal("top region start bit wrong")
+	}
+	top.set(^node.UnitID(0), 1)
+	if !top.any(^node.UnitID(0), 1) || top.any(^node.UnitID(0)-1, 1) || top.any(0, 64) {
+		t.Fatal("max uint64 bit wrong")
+	}
+	var top2 unitSet
+	top2.set(^node.UnitID(0)-3, 10) // clamps at ^UnitID(0) without wrapping to 0
+	if !top2.any(^node.UnitID(0), 1) || !top2.any(^node.UnitID(0)-3, 1) || top2.any(^node.UnitID(0)-4, 1) || top2.any(0, 64) {
+		t.Fatal("clamped top-of-uint64 span wrong")
+	}
+}

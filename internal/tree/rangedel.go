@@ -3,6 +3,7 @@ package tree
 import (
 	"bytes"
 	"fmt"
+	"slices"
 	"sort"
 
 	"github.com/greatliontech/pando/internal/node"
@@ -191,83 +192,151 @@ func (t *Tree) rangeDelete(rd *rangeWalk, id node.UnitID, lo, hi []byte, depth i
 	return t.rangeDeleteBranch(rd, nid, b, lo, hi, depth)
 }
 
+type rangeSpan struct {
+	kOff, kLen int
+	vOff, vLen int
+	keIdx      int
+	veIdx      int
+}
+
+type rangeLeafScratch struct {
+	lo, hi        []byte
+	origGroups    []uint8
+	keptGroups    []uint8
+	groupsOK      bool
+	gIdx, gRem    int
+	lastKeptGroup int
+	removedAny    bool
+	walkErr       error
+
+	arena []byte
+	spans []rangeSpan
+	refs  []node.KeyExtentRef
+	vrefs []node.ExtentRef
+	kept  []node.Entry
+}
+
+type rangeChild struct {
+	id         node.UnitID
+	kOff, kLen int
+	hasLow     bool
+	hasKE      bool
+	ke         node.KeyExtentRef
+	drop       bool
+	recurse    bool
+}
+
+type rangeBranchLevel struct {
+	arena []byte
+	fates []rangeChild
+	surv  []rangeChild
+	seps  []node.Sep
+}
+
+func (t *Tree) rbLevel(depth int) *rangeBranchLevel {
+	for len(t.rbLevels) <= depth {
+		t.rbLevels = append(t.rbLevels, &rangeBranchLevel{})
+	}
+	return t.rbLevels[depth]
+}
+
+func (t *Tree) onRangeLeafEntry(k, v []byte, ke *node.KeyExtentRef, ve *node.ExtentRef) {
+	rl := &t.rl
+	if rl.walkErr != nil {
+		return
+	}
+	curG := 0
+	if rl.groupsOK {
+		for rl.gRem == 0 && rl.gIdx+1 < len(rl.origGroups) {
+			rl.gIdx++
+			rl.gRem = int(rl.origGroups[rl.gIdx])
+		}
+		curG = rl.gIdx
+		rl.gRem--
+	}
+	in, err := t.storedInRange(k, ke, rl.lo, rl.hi)
+	if err != nil {
+		rl.walkErr = err
+		return
+	}
+	if in {
+		rl.removedAny = true
+		if ke != nil {
+			t.retireKeyExtent(*ke)
+		}
+		if ve != nil {
+			t.retireExtent(*ve)
+		}
+		return
+	}
+	ko := len(rl.arena)
+	rl.arena = append(rl.arena, k...)
+	sp := rangeSpan{
+		kOff:  ko,
+		kLen:  len(k),
+		keIdx: -1,
+		veIdx: -1,
+	}
+	if ve == nil {
+		vo := len(rl.arena)
+		rl.arena = append(rl.arena, v...)
+		sp.vOff = vo
+		sp.vLen = len(v)
+	} else {
+		sp.veIdx = len(rl.vrefs)
+		rl.vrefs = append(rl.vrefs, *ve)
+	}
+	if ke != nil {
+		sp.keIdx = len(rl.refs)
+		rl.refs = append(rl.refs, *ke)
+	}
+	rl.spans = append(rl.spans, sp)
+	if rl.groupsOK {
+		if curG != rl.lastKeptGroup {
+			rl.keptGroups = append(rl.keptGroups, 1)
+			rl.lastKeptGroup = curG
+		} else {
+			rl.keptGroups[len(rl.keptGroups)-1]++
+		}
+	}
+}
+
 // rangeDeleteLeaf splices [lo, hi) out of one leaf.
 func (t *Tree) rangeDeleteLeaf(id node.UnitID, b []byte, lo, hi []byte) (node.UnitID, bool, error) {
-	// Survivors copy out of the page before the rebuild overwrites it;
-	// per-item slices are taken immediately after each append, so later
-	// arena growth never invalidates earlier entries.
-	var kept []node.Entry
-	var arena []byte
-	var refs []node.KeyExtentRef
-	var vrefs []node.ExtentRef
-	var walkErr error
-	removedAny := false
+	// Survivors copy into reusable arena spans before the rebuild
+	// overwrites the page; entry slices materialize after DecodeAll so
+	// arena or ref growth during the walk never strands backing arrays.
+	rl := &t.rl
 	origGroups, groupsOK := node.LeafGroupCounts(&t.cfg, b, t.groupScratch[:0])
 	if groupsOK {
 		t.groupScratch = origGroups
 	}
-	keptGroups := t.clipScratch[:0]
-	gIdx, gRem, lastKeptGroup := 0, 0, -1
+	rl.lo, rl.hi = lo, hi
+	rl.origGroups = origGroups
+	rl.keptGroups = t.clipScratch[:0]
+	rl.groupsOK = groupsOK
+	rl.gIdx, rl.gRem, rl.lastKeptGroup = 0, 0, -1
 	if groupsOK && len(origGroups) > 0 {
-		gRem = int(origGroups[0])
+		rl.gRem = int(origGroups[0])
 	}
+	rl.removedAny = false
+	rl.walkErr = nil
+	rl.arena = rl.arena[:0]
+	rl.spans = rl.spans[:0]
+	rl.refs = rl.refs[:0]
+	rl.vrefs = rl.vrefs[:0]
+
 	t.kb = t.kb[:0]
-	derr := t.leaf.DecodeAll(&t.cfg, b, &t.kb, func(k, v []byte, ke *node.KeyExtentRef, ve *node.ExtentRef) {
-		if walkErr != nil {
-			return
-		}
-		curG := 0
-		if groupsOK {
-			for gRem == 0 && gIdx+1 < len(origGroups) {
-				gIdx++
-				gRem = int(origGroups[gIdx])
-			}
-			curG = gIdx
-			gRem--
-		}
-		in, err := t.storedInRange(k, ke, lo, hi)
-		if err != nil {
-			walkErr = err
-			return
-		}
-		if in {
-			removedAny = true
-			if ke != nil {
-				t.retireKeyExtent(*ke)
-			}
-			if ve != nil {
-				t.retireExtent(*ve)
-			}
-			return
-		}
-		e := node.Entry{}
-		ko := len(arena)
-		arena = append(arena, k...)
-		e.Key = arena[ko:len(arena):len(arena)]
-		if ve == nil {
-			vo := len(arena)
-			arena = append(arena, v...)
-			e.Val = arena[vo:len(arena):len(arena)]
-		}
-		if ke != nil {
-			refs = append(refs, *ke)
-			e.KeyExt = &refs[len(refs)-1]
-		}
-		if ve != nil {
-			vrefs = append(vrefs, *ve)
-			e.ValExt = &vrefs[len(vrefs)-1]
-		}
-		kept = append(kept, e)
-		if groupsOK {
-			if curG != lastKeptGroup {
-				keptGroups = append(keptGroups, 1)
-				lastKeptGroup = curG
-			} else {
-				keptGroups[len(keptGroups)-1]++
-			}
-		}
-	})
+	derr := t.leaf.DecodeAll(&t.cfg, b, &t.kb, t.rangeLeafSink)
+	keptGroups := rl.keptGroups
 	t.clipScratch = keptGroups
+	walkErr := rl.walkErr
+	removedAny := rl.removedAny
+	rl.lo, rl.hi = nil, nil
+	rl.origGroups = nil
+	rl.keptGroups = nil
+	rl.walkErr = nil
+
 	if derr != nil && walkErr == nil {
 		walkErr = t.verdict(id, derr)
 	}
@@ -280,17 +349,61 @@ func (t *Tree) rangeDeleteLeaf(id node.UnitID, b []byte, lo, hi []byte) (node.Un
 	if !removedAny {
 		return id, false, nil
 	}
-	if len(kept) == 0 {
+	nKept := len(rl.spans)
+	if nKept == 0 {
 		t.retireNode(id)
 		return 0, true, nil
 	}
 	if !groupsOK {
 		return 0, false, fmt.Errorf("%w: page %d: %w", ErrCorrupt, id, node.ErrStructure)
 	}
+	kept := slices.Grow(rl.kept[:0], nKept)[:nKept]
+	arena := rl.arena
+	for i, sp := range rl.spans {
+		var e node.Entry
+		e.Key = arena[sp.kOff : sp.kOff+sp.kLen]
+		if sp.veIdx >= 0 {
+			e.ValExt = &rl.vrefs[sp.veIdx]
+		} else {
+			e.Val = arena[sp.vOff : sp.vOff+sp.vLen]
+		}
+		if sp.keIdx >= 0 {
+			e.KeyExt = &rl.refs[sp.keIdx]
+		}
+		kept[i] = e
+	}
+	rl.kept = kept
 	if err := t.buildLeafDense(b, kept, keptGroups); err != nil {
 		return 0, false, err
 	}
 	return id, false, nil
+}
+
+func (t *Tree) onRangeBranchSep(s node.Sep) {
+	lv := t.rbCur
+	ko := len(lv.arena)
+	lv.arena = append(lv.arena, s.Key...)
+	c := rangeChild{
+		id:     s.Ptr,
+		kOff:   ko,
+		kLen:   len(s.Key),
+		hasLow: true,
+	}
+	if s.KeyExt != nil {
+		c.hasKE = true
+		c.ke = *s.KeyExt
+	}
+	lv.fates = append(lv.fates, c)
+}
+
+func (t *Tree) cmpRangeChild(lv *rangeBranchLevel, i int, bound []byte) (int, error) {
+	c := &lv.fates[i]
+	low := lv.arena[c.kOff : c.kOff+c.kLen]
+	var ke *node.KeyExtentRef
+	if c.hasKE {
+		ke = &c.ke
+	}
+	return t.cmpStored(low, ke, bound)
 }
 
 // rangeDeleteBranch handles one boundary branch: children strictly
@@ -334,49 +447,31 @@ func (t *Tree) rangeDeleteBranch(rd *rangeWalk, id node.UnitID, b []byte, lo, hi
 			rd.msgs = append(rd.msgs, msgGroup{depth: depth, msgs: keep})
 		}
 	}
-	// Decode children with resident-form lows; comparisons against the
-	// bounds go through cmpStored, which reads a separator's extent
-	// tail only on a resident tie — never eagerly per separator.
-	kids := []node.UnitID{t.branch.Ptr0(&t.cfg, b)}
-	lows := [][]byte{nil} // resident bytes; nil = -inf
-	keRefs := []*node.KeyExtentRef{nil}
+	// Decode children with resident-form lows into per-depth reusable
+	// scratch; comparisons against the bounds go through cmpStored,
+	// which reads a separator's extent tail only on a resident tie —
+	// never eagerly per separator.
+	lv := t.rbLevel(depth)
+	lv.arena = lv.arena[:0]
+	lv.fates = append(lv.fates[:0], rangeChild{id: t.branch.Ptr0(&t.cfg, b)})
+	t.rbCur = lv
 	t.kb = t.kb[:0]
-	derr := t.branch.DecodeAll(&t.cfg, b, &t.kb, func(s node.Sep) {
-		var keCopy *node.KeyExtentRef
-		if s.KeyExt != nil {
-			ke := *s.KeyExt
-			keCopy = &ke
-		}
-		kids = append(kids, s.Ptr)
-		lows = append(lows, bytes.Clone(s.Key))
-		keRefs = append(keRefs, keCopy)
-	})
+	derr := t.branch.DecodeAll(&t.cfg, b, &t.kb, t.rangeBranchSink)
+	t.rbCur = nil
 	if derr != nil {
 		return 0, false, t.verdict(id, derr)
 	}
-	// Child i covers [lows[i], lows[i+1]) — lows[0] is -inf, the last
-	// child's high is +inf. Covered children drop wholesale; children
-	// merely overlapping the range recurse (at most two can).
-	type childFate struct {
-		id      node.UnitID
-		low     []byte
-		ke      *node.KeyExtentRef
-		drop    bool
-		recurse bool
-	}
-	fates := make([]childFate, len(kids))
-	// cmpB compares stored low i (resident + extent) to a bound.
-	cmpB := func(i int, bound []byte) (int, error) {
-		return t.cmpStored(lows[i], keRefs[i], bound)
-	}
-	for i := range kids {
-		low := lows[i] // nil = -inf
-		hasHigh := i+1 < len(kids)
-		fates[i] = childFate{id: kids[i], low: low, ke: keRefs[i]}
+	// Child i covers [low_i, low_{i+1}) — child 0's low is -inf, the
+	// last child's high is +inf. Covered children drop wholesale;
+	// children merely overlapping the range recurse (at most two can).
+	nKids := len(lv.fates)
+	for i := 0; i < nKids; i++ {
+		hasLow := lv.fates[i].hasLow
+		hasHigh := i+1 < nKids
 		// lo <= low: -inf lo covers everything; -inf low only by -inf lo.
 		geLo := lo == nil
-		if !geLo && low != nil {
-			c, err := cmpB(i, lo)
+		if !geLo && hasLow {
+			c, err := t.cmpRangeChild(lv, i, lo)
 			if err != nil {
 				return 0, false, err
 			}
@@ -385,16 +480,16 @@ func (t *Tree) rangeDeleteBranch(rd *rangeWalk, id node.UnitID, b []byte, lo, hi
 		// high <= hi: +inf hi covers everything; +inf high only by it.
 		leHi := hi == nil
 		if !leHi && hasHigh {
-			c, err := cmpB(i+1, hi)
+			c, err := t.cmpRangeChild(lv, i+1, hi)
 			if err != nil {
 				return 0, false, err
 			}
 			leHi = c <= 0
 		}
 		// Overlap: low < hi and high > lo.
-		lowBelowHi := hi == nil || low == nil
+		lowBelowHi := hi == nil || !hasLow
 		if !lowBelowHi {
-			c, err := cmpB(i, hi)
+			c, err := t.cmpRangeChild(lv, i, hi)
 			if err != nil {
 				return 0, false, err
 			}
@@ -402,7 +497,7 @@ func (t *Tree) rangeDeleteBranch(rd *rangeWalk, id node.UnitID, b []byte, lo, hi
 		}
 		highAboveLo := lo == nil || !hasHigh
 		if !highAboveLo {
-			c, err := cmpB(i+1, lo)
+			c, err := t.cmpRangeChild(lv, i+1, lo)
 			if err != nil {
 				return 0, false, err
 			}
@@ -412,16 +507,16 @@ func (t *Tree) rangeDeleteBranch(rd *rangeWalk, id node.UnitID, b []byte, lo, hi
 			continue
 		}
 		if geLo && leHi {
-			fates[i].drop = true
+			lv.fates[i].drop = true
 		} else {
-			fates[i].recurse = true
+			lv.fates[i].recurse = true
 		}
 	}
 	// Execute: drops wholesale, recursions on the (at most two)
 	// boundary children.
-	var surv []childFate
-	for i := range fates {
-		f := &fates[i]
+	surv := lv.surv[:0]
+	for i := range lv.fates {
+		f := &lv.fates[i]
 		if f.drop {
 			if err := t.dropSubtree(f.id, depth+1); err != nil {
 				return 0, false, err
@@ -429,8 +524,8 @@ func (t *Tree) rangeDeleteBranch(rd *rangeWalk, id node.UnitID, b []byte, lo, hi
 			if err := t.checkTC(); err != nil {
 				return 0, false, err // a retirement under the drop parked a verdict
 			}
-			if f.ke != nil {
-				t.retireKeyExtent(*f.ke)
+			if f.hasKE {
+				t.retireKeyExtent(f.ke)
 				if err := t.checkTC(); err != nil {
 					return 0, false, err
 				}
@@ -443,8 +538,8 @@ func (t *Tree) rangeDeleteBranch(rd *rangeWalk, id node.UnitID, b []byte, lo, hi
 				return 0, false, err
 			}
 			if emptied {
-				if f.ke != nil {
-					t.retireKeyExtent(*f.ke)
+				if f.hasKE {
+					t.retireKeyExtent(f.ke)
 					if err := t.checkTC(); err != nil {
 						return 0, false, err
 					}
@@ -455,6 +550,7 @@ func (t *Tree) rangeDeleteBranch(rd *rangeWalk, id node.UnitID, b []byte, lo, hi
 		}
 		surv = append(surv, *f)
 	}
+	lv.surv = surv
 	if len(surv) == 0 {
 		t.retireNode(id)
 		return 0, true, nil
@@ -464,24 +560,28 @@ func (t *Tree) rangeDeleteBranch(rd *rangeWalk, id node.UnitID, b []byte, lo, hi
 	// single survivor leaves a legal zero-separator pass-through —
 	// collapsing it here would sink this slot's leaves a level below
 	// their cousins (only the root may collapse, uniformly).
-	if surv[0].ke != nil {
-		t.retireKeyExtent(*surv[0].ke)
+	if surv[0].hasKE {
+		t.retireKeyExtent(surv[0].ke)
 		if err := t.checkTC(); err != nil {
 			return 0, false, err
 		}
-		surv[0].ke = nil
+		surv[0].hasKE = false
 	}
-	seps := make([]node.Sep, 0, len(surv)-1)
-	for _, f := range surv[1:] {
-		s := node.Sep{Key: f.low, Ptr: f.id}
-		if f.ke != nil {
-			// The stored form keeps its resident cut; Build re-derives
-			// it from the full key and the preserved reference.
-			ke := *f.ke
-			s.KeyExt = &ke
+	nSeps := len(surv) - 1
+	seps := slices.Grow(lv.seps[:0], nSeps)[:nSeps]
+	arena := lv.arena
+	for i := 1; i < len(surv); i++ {
+		f := &surv[i]
+		s := node.Sep{
+			Key: arena[f.kOff : f.kOff+f.kLen],
+			Ptr: f.id,
 		}
-		seps = append(seps, s)
+		if f.hasKE {
+			s.KeyExt = &f.ke
+		}
+		seps[i-1] = s
 	}
+	lv.seps = seps
 	fit, err := t.rebuildBranch(id, b, seps, surv[0].id, false)
 	if err != nil {
 		return 0, false, err

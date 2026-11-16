@@ -27,7 +27,20 @@ type memPager struct {
 
 	noWindows  bool // AllocWindowRun refuses: exercises the slab fallback
 	windowRuns int  // AllocWindowRun grants
+
+	bench       bool          // benchmark mode: skip 0xAA debug poison, flat retire/allocEnd fast path
+	freeChunks  [][]byte      // chunk buffers recycled across restore()
+	retiredList []node.UnitID // flat retire log in bench mode (mirrors Pager.retired)
+	allocEnds   []node.UnitID // dense id -> allocEnd for id < benchDenseLimit in bench mode
 }
+
+type memCheckpoint struct {
+	next      node.UnitID
+	committed node.UnitID
+	chunks    int
+}
+
+const benchDenseLimit = 1 << 20
 
 // memChunk is one lazily allocated stretch of the page arena covering
 // ids [first, first+pages). Runs never span chunks: a run that does
@@ -62,6 +75,56 @@ func newMemPager() *memPager {
 	}
 }
 
+func newBenchMemPager() *memPager {
+	m := newMemPager()
+	m.bench = true
+	return m
+}
+
+func (m *memPager) allocEndOf(id node.UnitID) (node.UnitID, bool) {
+	if m.bench && id < benchDenseLimit {
+		if int(id) < len(m.allocEnds) && m.allocEnds[id] != 0 {
+			return m.allocEnds[id], true
+		}
+		return 0, false
+	}
+	end, ok := m.allocEnd[id]
+	return end, ok
+}
+
+func (m *memPager) save() memCheckpoint {
+	return memCheckpoint{next: m.next, committed: m.committed, chunks: len(m.chunks)}
+}
+
+func (m *memPager) restore(cp memCheckpoint) {
+	for i := cp.chunks; i < len(m.chunks); i++ {
+		m.freeChunks = append(m.freeChunks, m.chunks[i].buf)
+		m.chunks[i] = memChunk{}
+	}
+	m.chunks = m.chunks[:cp.chunks]
+	if m.bench && cp.next < m.next && uint64(cp.next) < uint64(len(m.allocEnds)) {
+		clear(m.allocEnds[int(cp.next):int(min(uint64(m.next), uint64(len(m.allocEnds))))])
+	}
+	if !m.bench || m.next > benchDenseLimit {
+		start := cp.next
+		if m.bench && start < benchDenseLimit {
+			start = benchDenseLimit
+		}
+		for u := start; u < m.next; u++ {
+			delete(m.allocEnd, u)
+		}
+	}
+	m.next = cp.next
+	m.committed = cp.committed
+	m.retiredList = m.retiredList[:0]
+	if len(m.retired) > 0 {
+		clear(m.retired)
+	}
+	if len(m.runOK) > 0 {
+		clear(m.runOK)
+	}
+}
+
 // chunkOf returns the chunk holding id, nil when none does.
 func (m *memPager) chunkOf(id node.UnitID) *memChunk {
 	i := sort.Search(len(m.chunks), func(i int) bool { return m.chunks[i].first > id })
@@ -69,7 +132,7 @@ func (m *memPager) chunkOf(id node.UnitID) *memChunk {
 		return nil
 	}
 	c := &m.chunks[i-1]
-	if int(id-c.first)*memUnitSize >= len(c.buf) {
+	if uint64(id-c.first) >= uint64(len(c.buf)/memUnitSize) {
 		return nil
 	}
 	return c
@@ -78,14 +141,19 @@ func (m *memPager) chunkOf(id node.UnitID) *memChunk {
 // slice returns the bytes of the n pages at first, which must lie in
 // one chunk.
 func (m *memPager) slice(first node.UnitID, n int) []byte {
+	if n <= 0 {
+		return nil
+	}
 	c := m.chunkOf(first)
 	if c == nil {
 		return nil
 	}
-	off := int(first-c.first) * memUnitSize
-	if off+n*memUnitSize > len(c.buf) {
+	chunkPages := uint64(len(c.buf) / memUnitSize)
+	offPages := uint64(first - c.first)
+	if offPages >= chunkPages || uint64(n) > chunkPages-offPages {
 		return nil
 	}
+	off := int(offPages) * memUnitSize
 	return c.buf[off : off+n*memUnitSize]
 }
 
@@ -104,14 +172,14 @@ func (m *memPager) Readable(first node.UnitID, n int) bool {
 }
 
 func (m *memPager) Run(first node.UnitID, n int) []byte {
-	if n <= 0 || first == 0 || first+node.UnitID(n) > m.next {
+	if n <= 0 || first == 0 || first >= m.next || uint64(n) > uint64(m.next-first) {
 		return nil
 	}
 	// The real pager's per-allocation bound (the dirty slice's clamped
 	// capacity): a run crossing its owning allocation's end is nil. A
 	// fake without this masks reads at the wrong run length — an
 	// extent head read at the node-frame length once hid exactly so.
-	if end, ok := m.allocEnd[first]; ok && first+node.UnitID(n) > end {
+	if end, ok := m.allocEndOf(first); ok && (first >= end || uint64(n) > uint64(end-first)) {
 		return nil
 	}
 	return m.slice(first, n)
@@ -181,17 +249,17 @@ func (m *memPager) ExtentBodyJudged(dst []byte, head node.UnitID, hb []byte, len
 }
 
 func (m *memPager) Verify(first node.UnitID, n int) error {
-	if end, ok := m.allocEnd[first]; ok && first+node.UnitID(n) > end {
+	if end, ok := m.allocEndOf(first); ok && (n <= 0 || first >= end || uint64(n) > uint64(end-first)) {
 		return fmt.Errorf("verify of %d units at %d crosses the allocation ending at %d", n, first, end)
 	}
 	return m.verifyErr[first]
 }
 
 func (m *memPager) Writable(id node.UnitID, n int) []byte {
-	if id < m.committed || id >= m.next {
+	if n <= 0 || id < m.committed || id >= m.next || uint64(n) > uint64(m.next-id) {
 		return nil
 	}
-	if end, ok := m.allocEnd[id]; ok && id+node.UnitID(n) > end {
+	if end, ok := m.allocEndOf(id); ok && (id >= end || uint64(n) > uint64(end-id)) {
 		return nil
 	}
 	return m.slice(id, n)
@@ -227,26 +295,64 @@ func (m *memPager) AllocRun(n int) (node.UnitID, []byte) {
 	// Place the run in the last chunk if it fits, else open a chunk at
 	// the current frontier sized to hold it.
 	var c *memChunk
-	if len(m.chunks) > 0 {
+	if n > 0 && len(m.chunks) > 0 {
 		last := &m.chunks[len(m.chunks)-1]
-		if int(m.next-last.first+node.UnitID(n))*memUnitSize <= len(last.buf) {
-			c = last
+		if m.next >= last.first {
+			offPages := uint64(m.next - last.first)
+			lastPages := uint64(len(last.buf) / memUnitSize)
+			if offPages < lastPages && uint64(n) <= lastPages-offPages {
+				c = last
+			}
 		}
 	}
 	if c == nil {
 		pages := max(n, memChunkPages)
-		m.chunks = append(m.chunks, memChunk{first: m.next, buf: make([]byte, pages*memUnitSize)})
+		need := pages * memUnitSize
+		var chunkBuf []byte
+		for i := len(m.freeChunks) - 1; i >= 0; i-- {
+			if len(m.freeChunks[i]) == need {
+				chunkBuf = m.freeChunks[i]
+				last := len(m.freeChunks) - 1
+				m.freeChunks[i] = m.freeChunks[last]
+				m.freeChunks[last] = nil
+				m.freeChunks = m.freeChunks[:last]
+				break
+			}
+		}
+		if chunkBuf == nil {
+			chunkBuf = make([]byte, need)
+		}
+		m.chunks = append(m.chunks, memChunk{first: m.next, buf: chunkBuf})
 		c = &m.chunks[len(m.chunks)-1]
 	}
 	id := m.next
-	m.next += node.UnitID(n)
-	for i := 0; i < n; i++ {
-		m.allocEnd[id+node.UnitID(i)] = id + node.UnitID(n)
+	end := id + node.UnitID(n)
+	m.next = end
+	if m.bench && id < benchDenseLimit {
+		denseEnd := int(min(end, benchDenseLimit))
+		if denseEnd > len(m.allocEnds) {
+			grow := max(denseEnd, max(4096, len(m.allocEnds)*2))
+			nextEnds := make([]node.UnitID, min(grow, benchDenseLimit))
+			copy(nextEnds, m.allocEnds)
+			m.allocEnds = nextEnds
+		}
+		for u := int(id); u < denseEnd; u++ {
+			m.allocEnds[u] = end
+		}
+		for u := node.UnitID(denseEnd); u < end; u++ {
+			m.allocEnd[u] = end
+		}
+	} else {
+		for i := 0; i < n; i++ {
+			m.allocEnd[id+node.UnitID(i)] = end
+		}
 	}
 	off := int(id-c.first) * memUnitSize
 	buf := c.buf[off : off+n*memUnitSize]
-	for i := range buf {
-		buf[i] = 0xAA // recycled-buffer poison: initializers must overwrite
+	if !m.bench {
+		for i := range buf {
+			buf[i] = 0xAA // recycled-buffer poison: initializers must overwrite
+		}
 	}
 	return id, buf
 }
@@ -264,8 +370,24 @@ func (m *memPager) AllocExtent(contentLen uint64) (node.UnitID, []byte, []byte) 
 }
 
 func (m *memPager) Retire(ids ...node.UnitID) {
+	if m.bench {
+		m.retiredList = append(m.retiredList, ids...)
+		return
+	}
 	for _, id := range ids {
 		m.retired[id]++
+	}
+}
+
+func (m *memPager) RetireRun(first node.UnitID, n int) {
+	if m.bench {
+		for i := 0; i < n; i++ {
+			m.retiredList = append(m.retiredList, first+node.UnitID(i))
+		}
+		return
+	}
+	for i := 0; i < n; i++ {
+		m.retired[first+node.UnitID(i)]++
 	}
 }
 
@@ -872,5 +994,72 @@ func TestBranchSplitFullFormMedian(t *testing.T) {
 			}
 			checkAgainst(t, tr, oracle, rand.New(rand.NewPCG(11, 1)))
 		})
+	}
+}
+
+func TestBenchMemPagerStraddlingDenseLimitAndRestore(t *testing.T) {
+	m := newBenchMemPager()
+	// Advance frontier right below benchDenseLimit without allocating 4 GiB of RAM.
+	m.chunks = append(m.chunks, memChunk{
+		first: benchDenseLimit - 16,
+		buf:   make([]byte, 64*memUnitSize),
+	})
+	m.next = benchDenseLimit - 8
+	m.committed = m.next
+	cp := m.save()
+
+	// Pass 1: small 4-unit run entirely inside dense range [benchDenseLimit-8, benchDenseLimit-4).
+	id1, _ := m.AllocRun(4)
+	if m.Run(id1, 4) == nil || m.Run(id1, 5) != nil {
+		t.Fatal("pass 1 dense run-end bound wrong")
+	}
+
+	// Rewind and verify stale allocEnds entry is cleared.
+	m.restore(cp)
+	if end, ok := m.allocEndOf(id1); ok || end != 0 {
+		t.Fatalf("restore left stale allocEnds[%d] = %d", id1, end)
+	}
+
+	// Pass 2: 16-unit run straddling benchDenseLimit [benchDenseLimit-8, benchDenseLimit+8).
+	id2, _ := m.AllocRun(16)
+	if id2 != id1 {
+		t.Fatalf("id2=%d, want %d", id2, id1)
+	}
+	if m.Run(id2, 16) == nil || m.Run(id2, 17) != nil {
+		t.Fatal("straddling run full-length or crossing bound wrong")
+	}
+	if m.Run(benchDenseLimit, 8) == nil || m.Run(benchDenseLimit, 9) != nil {
+		t.Fatal("above-limit half of straddling run bound wrong")
+	}
+
+	// Rewind straddling run and verify both dense and map halves are clean.
+	m.restore(cp)
+	if _, ok := m.allocEndOf(id2); ok {
+		t.Fatal("restore left dense half of straddling run")
+	}
+	if _, ok := m.allocEndOf(benchDenseLimit); ok {
+		t.Fatal("restore left map half of straddling run")
+	}
+
+	// Synthetic high-frontier leaps (1<<51 above last.first and above 1<<63)
+	// must open fresh chunks and restore cleanly without int overflow.
+	for _, frontier := range []node.UnitID{
+		m.chunks[len(m.chunks)-1].first + (1 << 51),
+		(node.UnitID(1) << 63) + 100,
+	} {
+		m.next = frontier
+		m.committed = frontier
+		hiCP := m.save()
+		hiID, hiBuf := m.AllocRun(4)
+		if hiID != frontier || len(hiBuf) != 4*memUnitSize {
+			t.Fatalf("high-frontier AllocRun at %#x returned id=%#x len=%d", frontier, hiID, len(hiBuf))
+		}
+		if m.Run(hiID, 4) == nil || m.Run(hiID, 5) != nil {
+			t.Fatalf("high-frontier Run bound wrong at %#x", frontier)
+		}
+		m.restore(hiCP)
+		if _, ok := m.allocEndOf(hiID); ok {
+			t.Fatalf("restore left high-frontier allocEnd at %#x", hiID)
+		}
 	}
 }

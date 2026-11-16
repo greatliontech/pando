@@ -4,21 +4,47 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"os"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
 )
 
-// benchDB opens a database on the real filesystem — never the build
-// directory's tmpfs, which lies about fsync (TempDir honors TMPDIR).
-func benchDB(b *testing.B) *DB {
+// benchDir allocates a benchmark directory on the working directory's real
+// filesystem — never TMPDIR, which may be tmpfs where fsync is a no-op and
+// CoW filesystem window detection sees tmpfs instead of NVMe storage.
+func benchDir(b *testing.B) string {
 	b.Helper()
 	dir, err := os.MkdirTemp(".", "bench-db-*")
 	if err != nil {
 		b.Fatal(err)
 	}
 	b.Cleanup(func() { os.RemoveAll(dir) })
-	db, err := openOrCreate(dir+"/db.pando", Options{})
+	return dir
+}
+
+func appendBenchDec(dst []byte, v uint64, width int) []byte {
+	var tmp [20]byte
+	i := len(tmp)
+	for v >= 10 {
+		i--
+		tmp[i] = byte('0' + v%10)
+		v /= 10
+	}
+	i--
+	tmp[i] = byte('0' + v)
+	for pad := width - (len(tmp) - i); pad > 0; pad-- {
+		dst = append(dst, '0')
+	}
+	return append(dst, tmp[i:]...)
+}
+
+// benchDB opens a database on the real filesystem — never the build
+// directory's tmpfs, which lies about fsync (TempDir honors TMPDIR).
+func benchDB(b *testing.B) *DB {
+	b.Helper()
+	dir := benchDir(b)
+	db, err := openOrCreate(filepath.Join(dir, "db.pando"), Options{})
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -49,6 +75,7 @@ func BenchmarkViewGet(b *testing.B) {
 	for i := range keys {
 		keys[i] = []byte(fmt.Sprintf("host-%06d", i))
 	}
+	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		k := keys[rng.IntN(len(keys))]
@@ -73,14 +100,18 @@ func BenchmarkViewGet(b *testing.B) {
 // it).
 func BenchmarkUpdateCommit(b *testing.B) {
 	db := benchDB(b)
+	val := []byte("v")
+	var kbuf [16]byte
+	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
+		k := appendBenchDec(append(kbuf[:0], "k-"...), uint64(i), 9)
 		if err := db.Update(func(tx *Tx) error {
 			tr, err := tx.Tree("t")
 			if err != nil {
 				return err
 			}
-			return tr.Put([]byte(fmt.Sprintf("k-%09d", i)), []byte("v"))
+			return tr.Put(k, val)
 		}); err != nil {
 			b.Fatal(err)
 		}
@@ -95,18 +126,22 @@ func BenchmarkUpdateCommit(b *testing.B) {
 // by the grouping factor.
 func BenchmarkUpdateGroupCommit(b *testing.B) {
 	db := benchDB(b)
+	val := []byte("v")
 	var seq atomic.Uint64
 	b.SetParallelism(8)
+	b.ReportAllocs()
 	b.ResetTimer()
 	b.RunParallel(func(pb *testing.PB) {
+		var kbuf [16]byte
 		for pb.Next() {
 			i := seq.Add(1)
+			k := appendBenchDec(append(kbuf[:0], "g-"...), i, 9)
 			if err := db.Update(func(tx *Tx) error {
 				tr, err := tx.Tree("t")
 				if err != nil {
 					return err
 				}
-				return tr.Put([]byte(fmt.Sprintf("g-%09d", i)), []byte("v"))
+				return tr.Put(k, val)
 			}); err != nil {
 				b.Fatal(err)
 			}
@@ -119,45 +154,61 @@ func BenchmarkUpdateGroupCommit(b *testing.B) {
 
 // BenchmarkBulkLoad: one commit installing N sorted pairs — the
 // zone-transfer / snapshot-install shape — through Load versus the
-// same pairs put one by one in one transaction. Reports ns per pair.
+// same pairs put one by one in one transaction. Pairs are prebuilt as
+// byte slices outside the timer and installed into fresh trees on a
+// live DB on the real filesystem, with zero StopTimer pauses or string
+// allocations inside the timed loop. Reports ns per pair.
 func BenchmarkBulkLoad(b *testing.B) {
 	const n = 100000
-	keys := make([]string, n)
-	for i := range keys {
-		keys[i] = fmt.Sprintf("example.com/host-%07d/A", i)
+	type kv struct{ k, v []byte }
+	pairs := make([]kv, n)
+	for i := range pairs {
+		k := fmt.Sprintf("example.com/host-%07d/A", i)
+		pairs[i] = kv{
+			k: []byte(k),
+			v: []byte("rdata-" + k[len(k)-9:]),
+		}
 	}
-	val := func(k string) string { return "rdata-" + k[len(k)-9:] }
 	run := func(b *testing.B, load bool) {
+		dir := benchDir(b)
+		db, err := openOrCreate(filepath.Join(dir, "bl.pando"), Options{})
+		if err != nil {
+			b.Fatal(err)
+		}
+		defer db.Close()
+		names := make([]string, max(b.N, 1))
+		for i := range names {
+			names[i] = fmt.Sprintf("z%06d", i)
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
 		for i := 0; i < b.N; i++ {
-			b.StopTimer()
-			path := b.TempDir() + "/bl.pando"
-			db, err := openOrCreate(path, Options{})
-			if err != nil {
-				b.Fatal(err)
-			}
-			b.StartTimer()
-			err = db.Update(func(tx *Tx) error {
-				tr, err := tx.CreateTree("z", TreeConfig{})
+			name := names[i]
+			if err := db.Update(func(tx *Tx) error {
+				tr, err := tx.CreateTree(name, TreeConfig{})
 				if err != nil {
 					return err
 				}
 				if load {
-					return tr.Load(loadSource(keys, val))
+					idx := 0
+					return tr.Load(func() ([]byte, []byte, bool, error) {
+						if idx >= len(pairs) {
+							return nil, nil, false, nil
+						}
+						p := pairs[idx]
+						idx++
+						return p.k, p.v, true, nil
+					})
 				}
-				for _, k := range keys {
-					if err := tr.Put([]byte(k), []byte(val(k))); err != nil {
+				for _, p := range pairs {
+					if err := tr.Put(p.k, p.v); err != nil {
 						return err
 					}
 				}
 				return nil
-			})
-			b.StopTimer()
-			if err != nil {
+			}); err != nil {
 				b.Fatal(err)
 			}
-			db.Close()
-			os.Remove(path)
-			b.StartTimer()
 		}
 		b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N)/n, "ns/pair")
 	}
@@ -168,60 +219,92 @@ func BenchmarkBulkLoad(b *testing.B) {
 // BenchmarkScopedParallelApply: N updates with real apply cost (200
 // puts each) across 6 disjoint trees, submitted concurrently — scoped
 // (parallel apply within batches) versus unscoped (serial apply).
-// Wall time per round is the metric; the win is bounded by apply's
-// share against commit I/O.
+// Workers and tree names/scopes are preallocated outside the timed loop
+// and keys format into stack buffers so the measurement prices parallel
+// CoW apply + commit rather than goroutine spawn or fmt.Sprintf churn.
 func BenchmarkScopedParallelApply(b *testing.B) {
 	run := func(b *testing.B, scoped bool) {
 		const trees, updates, puts = 6, 24, 200
-		path := b.TempDir() + "/sp.pando"
-		db, err := openOrCreate(path, Options{})
+		val := []byte("value-payload-0123456789")
+		dir := benchDir(b)
+		db, err := openOrCreate(filepath.Join(dir, "sp.pando"), Options{})
 		if err != nil {
 			b.Fatal(err)
 		}
-		defer db.Close()
+		var treeNames [trees]string
+		var scopes [trees][]string
+		for i := 0; i < trees; i++ {
+			treeNames[i] = fmt.Sprintf("t%d", i)
+			scopes[i] = []string{treeNames[i]}
+		}
 		if err := db.Update(func(tx *Tx) error {
 			for i := 0; i < trees; i++ {
-				if _, err := tx.CreateTree(fmt.Sprintf("t%d", i), TreeConfig{}); err != nil {
+				if _, err := tx.CreateTree(treeNames[i], TreeConfig{}); err != nil {
 					return err
 				}
 			}
 			return nil
 		}); err != nil {
+			db.Close()
 			b.Fatal(err)
 		}
-		b.ResetTimer()
-		for r := 0; r < b.N; r++ {
-			var wg sync.WaitGroup
-			for u := 0; u < updates; u++ {
-				wg.Add(1)
-				go func(r, u int) {
-					defer wg.Done()
-					name := fmt.Sprintf("t%d", u%trees)
+
+		var roundCh [updates]chan int
+		var doneWg sync.WaitGroup
+		var exitWg sync.WaitGroup
+		for u := 0; u < updates; u++ {
+			roundCh[u] = make(chan int, 1)
+			exitWg.Add(1)
+			go func(u int, ch <-chan int) {
+				defer exitWg.Done()
+				name := treeNames[u%trees]
+				scope := scopes[u%trees]
+				var kbuf [20]byte
+				for r := range ch {
 					fn := func(tx *Tx) error {
 						tr, err := tx.Tree(name)
 						if err != nil {
 							return err
 						}
 						for k := 0; k < puts; k++ {
-							key := fmt.Sprintf("r%04d/u%02d/k%03d", r, u, k)
-							if err := tr.Put([]byte(key), []byte("value-payload-0123456789")); err != nil {
+							key := appendBenchDec(append(kbuf[:0], 'r'), uint64(r), 4)
+							key = appendBenchDec(append(key, "/u"...), uint64(u), 2)
+							key = appendBenchDec(append(key, "/k"...), uint64(k), 3)
+							if err := tr.Put(key, val); err != nil {
 								return err
 							}
 						}
 						return nil
 					}
-					var err error
+					var uerr error
 					if scoped {
-						err = db.UpdateScoped([]string{name}, fn)
+						uerr = db.UpdateScoped(scope, fn)
 					} else {
-						err = db.Update(fn)
+						uerr = db.Update(fn)
 					}
-					if err != nil {
-						panic(err)
+					if uerr != nil {
+						panic(uerr)
 					}
-				}(r, u)
+					doneWg.Done()
+				}
+			}(u, roundCh[u])
+		}
+		b.Cleanup(func() {
+			for u := 0; u < updates; u++ {
+				close(roundCh[u])
 			}
-			wg.Wait()
+			exitWg.Wait()
+			db.Close()
+		})
+
+		b.ReportAllocs()
+		b.ResetTimer()
+		for r := 0; r < b.N; r++ {
+			doneWg.Add(updates)
+			for u := 0; u < updates; u++ {
+				roundCh[u] <- r
+			}
+			doneWg.Wait()
 		}
 	}
 	b.Run("scoped", func(b *testing.B) { run(b, true) })
@@ -237,7 +320,8 @@ func BenchmarkScopedParallelApply(b *testing.B) {
 func BenchmarkMaintenance(b *testing.B) {
 	seed := func(b *testing.B) *DB {
 		b.Helper()
-		db, err := openOrCreate(b.TempDir()+"/maint.pando", Options{})
+		dir := benchDir(b)
+		db, err := openOrCreate(filepath.Join(dir, "maint.pando"), Options{})
 		if err != nil {
 			b.Fatal(err)
 		}
@@ -257,14 +341,23 @@ func BenchmarkMaintenance(b *testing.B) {
 			}
 			return nil
 		}); err != nil {
+			db.Close()
 			b.Fatal(err)
 		}
 		return db
+	}
+	prebuildChurnKeys := func() [][]byte {
+		ks := make([][]byte, 19041)
+		for i := range ks {
+			ks[i] = []byte(fmt.Sprintf("k/%08d", i))
+		}
+		return ks
 	}
 	b.Run("sweep-healthy", func(b *testing.B) {
 		db := seed(b)
 		defer db.Close()
 		pages := float64(db.p.HighWater())
+		b.ReportAllocs()
 		b.ResetTimer()
 		for i := 0; i < b.N; i++ {
 			if _, err := db.SweepLeaked(); err != nil {
@@ -276,6 +369,7 @@ func BenchmarkMaintenance(b *testing.B) {
 	b.Run("scrub", func(b *testing.B) {
 		db := seed(b)
 		defer db.Close()
+		b.ReportAllocs()
 		b.ResetTimer()
 		var pages int
 		for i := 0; i < b.N; i++ {
@@ -295,6 +389,7 @@ func BenchmarkMaintenance(b *testing.B) {
 				b.Fatal(err)
 			}
 		}
+		b.ReportAllocs()
 		b.ResetTimer()
 		for i := 0; i < b.N; i++ {
 			if _, err := db.CompactStep(256); err != nil {
@@ -305,6 +400,9 @@ func BenchmarkMaintenance(b *testing.B) {
 	b.Run("churn-only", func(b *testing.B) {
 		db := seed(b)
 		defer db.Close()
+		ks := prebuildChurnKeys()
+		var vbuf [32]byte
+		b.ReportAllocs()
 		b.ResetTimer()
 		for i := 0; i < b.N; i++ {
 			if err := db.Update(func(tx *Tx) error {
@@ -313,13 +411,13 @@ func BenchmarkMaintenance(b *testing.B) {
 					return err
 				}
 				lo := (i * 37) % 19000
-				if err := tr.DeleteRange(
-					[]byte(fmt.Sprintf("k/%08d", lo)),
-					[]byte(fmt.Sprintf("k/%08d", lo+40))); err != nil {
+				if err := tr.DeleteRange(ks[lo], ks[lo+40]); err != nil {
 					return err
 				}
 				for j := 0; j < 40; j++ {
-					if err := tr.Put([]byte(fmt.Sprintf("k/%08d", lo+j)), []byte(fmt.Sprintf("re-%d-%d", i, j))); err != nil {
+					v := appendBenchDec(append(vbuf[:0], "re-"...), uint64(i), 1)
+					v = appendBenchDec(append(v, '-'), uint64(j), 1)
+					if err := tr.Put(ks[lo+j], v); err != nil {
 						return err
 					}
 				}
@@ -332,6 +430,9 @@ func BenchmarkMaintenance(b *testing.B) {
 	b.Run("steady-churn", func(b *testing.B) {
 		db := seed(b)
 		defer db.Close()
+		ks := prebuildChurnKeys()
+		var vbuf [32]byte
+		b.ReportAllocs()
 		b.ResetTimer()
 		for i := 0; i < b.N; i++ {
 			if err := db.Update(func(tx *Tx) error {
@@ -340,13 +441,13 @@ func BenchmarkMaintenance(b *testing.B) {
 					return err
 				}
 				lo := (i * 37) % 19000
-				if err := tr.DeleteRange(
-					[]byte(fmt.Sprintf("k/%08d", lo)),
-					[]byte(fmt.Sprintf("k/%08d", lo+40))); err != nil {
+				if err := tr.DeleteRange(ks[lo], ks[lo+40]); err != nil {
 					return err
 				}
 				for j := 0; j < 40; j++ {
-					if err := tr.Put([]byte(fmt.Sprintf("k/%08d", lo+j)), []byte(fmt.Sprintf("re-%d-%d", i, j))); err != nil {
+					v := appendBenchDec(append(vbuf[:0], "re-"...), uint64(i), 1)
+					v = appendBenchDec(append(v, '-'), uint64(j), 1)
+					if err := tr.Put(ks[lo+j], v); err != nil {
 						return err
 					}
 				}
@@ -367,32 +468,42 @@ func BenchmarkMaintenance(b *testing.B) {
 		b.ReportMetric(float64(db.stats.maintTailFree.Load())/float64(b.N), "tailfree/op")
 	})
 	b.Run("drop", func(b *testing.B) {
-		// The drop walk: enumerate-and-retire over a whole subtree.
-		// Fixture trees build in BULK batches outside the timer: with
-		// per-iteration setup the untimed work dominates the process
-		// ~200:1, so profiles see no drop samples at all and each
-		// timed section starts in setup's heap/cache shadow. (Rule of
-		// thumb this file follows: per-iteration StopTimer setup is
-		// acceptable only when the timed section dominates it, as in
-		// BenchmarkBulkLoad; otherwise amortize in bulk.)
 		db := seed(b)
 		defer db.Close()
-		const pool = 16
+		type kv struct{ k, v []byte }
+		pairs := make([]kv, 2000)
+		for j := range pairs {
+			v := fmt.Sprintf("value-%d", j)
+			if j%17 == 0 {
+				v += string(make([]byte, 2000))
+			}
+			pairs[j] = kv{
+				k: []byte(fmt.Sprintf("d/%08d", j)),
+				v: []byte(v),
+			}
+		}
+		pool := min(max(b.N, 1), 256)
+		names := make([]string, pool)
+		for p := range names {
+			names[p] = fmt.Sprintf("d%d", p)
+		}
 		build := func() error {
 			return db.Update(func(tx *Tx) error {
-				for p := 0; p < pool; p++ {
-					tr, err := tx.CreateTree(fmt.Sprintf("d%d", p), TreeConfig{})
+				for _, name := range names {
+					tr, err := tx.CreateTree(name, TreeConfig{})
 					if err != nil {
 						return err
 					}
-					for j := 0; j < 2000; j++ {
-						v := fmt.Sprintf("value-%d", j)
-						if j%17 == 0 {
-							v += string(make([]byte, 2000))
+					idx := 0
+					if err := tr.Load(func() ([]byte, []byte, bool, error) {
+						if idx >= len(pairs) {
+							return nil, nil, false, nil
 						}
-						if err := tr.Put([]byte(fmt.Sprintf("d/%08d", j)), []byte(v)); err != nil {
-							return err
-						}
+						p := pairs[idx]
+						idx++
+						return p.k, p.v, true, nil
+					}); err != nil {
+						return err
 					}
 				}
 				return nil
@@ -401,6 +512,7 @@ func BenchmarkMaintenance(b *testing.B) {
 		if err := build(); err != nil {
 			b.Fatal(err)
 		}
+		b.ReportAllocs()
 		b.ResetTimer()
 		next := 0
 		for i := 0; i < b.N; i++ {
@@ -412,7 +524,7 @@ func BenchmarkMaintenance(b *testing.B) {
 				next = 0
 				b.StartTimer()
 			}
-			name := fmt.Sprintf("d%d", next)
+			name := names[next]
 			next++
 			if err := db.Update(func(tx *Tx) error { return tx.DropTree(name) }); err != nil {
 				b.Fatal(err)
@@ -427,6 +539,8 @@ func BenchmarkMaintenance(b *testing.B) {
 func BenchmarkViewParallel(b *testing.B) {
 	db := benchDB(b)
 	key := []byte("host-000500")
+	b.ReportAllocs()
+	b.ResetTimer()
 	b.RunParallel(func(pb *testing.PB) {
 		for pb.Next() {
 			if err := db.View(func(tx *Tx) error {

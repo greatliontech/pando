@@ -985,7 +985,7 @@ func BenchmarkCommitOS(b *testing.B) {
 				b.Fatal(err)
 			}
 			defer os.RemoveAll(dir)
-			p, err := openOrCreate(dir+"/bench.pando", Options{poisonRecycled: true, MaxSize: 1 << 32})
+			p, err := openOrCreate(dir+"/bench.pando", Options{MaxSize: 1 << 32})
 			if err != nil {
 				b.Fatal(err)
 			}
@@ -1005,10 +1005,11 @@ func BenchmarkCommitOS(b *testing.B) {
 // arithmetic — the per-descent-step pager cost).
 func BenchmarkPageRead(b *testing.B) {
 	v := newMemVFS()
-	p, err := openOrCreate("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v})
+	p, err := openOrCreate("", Options{MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		b.Fatal(err)
 	}
+	defer p.Close()
 	id, buf := p.AllocRun(64)
 	buf[0] = 1
 	if err := p.Commit(id); err != nil {
@@ -1022,32 +1023,32 @@ func BenchmarkPageRead(b *testing.B) {
 	_ = sink
 }
 
-// BenchmarkShadow: the CoW copy cost per page.
+// BenchmarkShadow: steady-state CoW copy cost per page against a warmed
+// slab pool. Aborting the batch every 256 shadows returns buffers to
+// p.pool[0] in place without StopTimer pauses or re-creating the Pager.
 func BenchmarkShadow(b *testing.B) {
 	v := newMemVFS()
-	p, err := openOrCreate("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v})
+	p, err := openOrCreate("", Options{MaxSize: 1 << 24, VFS: v})
 	if err != nil {
 		b.Fatal(err)
 	}
+	defer p.Close()
 	id, buf := p.AllocRun(1)
 	buf[0] = 1
 	if err := p.Commit(id); err != nil {
 		b.Fatal(err)
 	}
-	i := 0
-	for b.Loop() {
-		if i++; i%256 == 0 {
-			b.StopTimer()
-			v.reset()
-			if p, err = openOrCreate("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v}); err != nil {
-				b.Fatal(err)
-			}
-			id, buf = p.AllocRun(1)
-			buf[0] = 1
-			if err := p.Commit(id); err != nil {
-				b.Fatal(err)
-			}
-			b.StartTimer()
+	for range 256 {
+		if _, _, err := p.Shadow(id, 1); err != nil {
+			b.Fatal(err)
+		}
+	}
+	p.Abort()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; b.Loop(); i++ {
+		if i > 0 && i&255 == 0 {
+			p.Abort()
 		}
 		if _, _, err := p.Shadow(id, 1); err != nil {
 			b.Fatal(err)

@@ -62,14 +62,15 @@ func BenchmarkUnitChurn(b *testing.B) {
 					p.Retire(id + node.UnitID(u))
 				}
 			}
-			var gen1, gen2 []node.UnitID
+			var gen1, gen2 [len(sizes)]node.UnitID
+			var hasGen1, hasGen2 bool
 			iter := func(sample *int) {
-				ids := make([]node.UnitID, 0, len(sizes))
+				var ids [len(sizes)]node.UnitID
 				var last node.UnitID
-				for _, n := range sizes {
+				for j, n := range sizes {
 					id, buf := p.AllocRun(n)
 					buf[0] = 0x05
-					ids = append(ids, id)
+					ids[j] = id
 					last = id
 				}
 				if sample != nil {
@@ -80,22 +81,29 @@ func BenchmarkUnitChurn(b *testing.B) {
 					}
 				}
 				if shape == "contig" {
-					for j, id := range gen1 {
-						retireRun(id, sizes[j])
-					}
-				} else {
-					for j, id := range gen1 {
-						if j%2 == 0 {
+					if hasGen1 {
+						for j, id := range gen1 {
 							retireRun(id, sizes[j])
 						}
 					}
-					for j, id := range gen2 {
-						if j%2 == 1 {
-							retireRun(id, sizes[j])
+				} else {
+					if hasGen1 {
+						for j, id := range gen1 {
+							if j%2 == 0 {
+								retireRun(id, sizes[j])
+							}
+						}
+					}
+					if hasGen2 {
+						for j, id := range gen2 {
+							if j%2 == 1 {
+								retireRun(id, sizes[j])
+							}
 						}
 					}
 				}
-				gen2, gen1 = gen1, ids
+				gen2, hasGen2 = gen1, hasGen1
+				gen1, hasGen1 = ids, true
 				if err := p.Commit(last); err != nil {
 					b.Fatal(err)
 				}

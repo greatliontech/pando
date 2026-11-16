@@ -431,42 +431,12 @@ func (t *Tree) splitLeaf(leafID node.UnitID, page []byte, e node.Entry, rightEdg
 	// target while the whole set fit in place. On-disk group counts are
 	// explicit, so pages built with larger groups are ordinary pages.
 	var k int
-	var bcfg node.Config
 	t.lcps = node.AdjacentLCPs(t.lcps, ents) // every candidate's deltas are these pairs; pay them once
 	lcps := t.lcps
-	kmaxInit := kmax
-	capTarget := node.GroupCap(cfg)
-	searchEscalating := func(distinctLogical bool) (int, node.Config, bool, error) {
-		bc := *cfg
-		km := kmaxInit
-		for {
-			km = min(km, n-1)
-			kk, ok, err := t.leafPivotMode(&bc, ents, lcps, km, rightEdge, distinctLogical)
-			if err != nil {
-				return 0, bc, false, err
-			}
-			if ok {
-				return kk, bc, true, nil
-			}
-			if bc.GroupTarget < capTarget {
-				bc.GroupTarget = min(bc.GroupTarget*2, capTarget)
-			} else if bc.GroupTarget < node.MaxGroupEntries {
-				bc.GroupTarget = min(bc.GroupTarget*2, node.MaxGroupEntries)
-			} else {
-				return 0, bc, false, nil
-			}
-			t.splitEscalations++
-			// A set that would fit ONE page at the escalated cadence still
-			// splits: absorbing it here would be an untested silent rewrite
-			// of the hot path for a state no measured workload reaches —
-			// the cost is one legal half-full sibling.
-			km = t.leaf.Fit(&bc, ents, lcps)
-		}
-	}
 	var ok bool
 	if cfg.SuffixWidth > 0 {
 		escBefore := t.splitEscalations
-		k, bcfg, ok, err = searchEscalating(true)
+		k, ok, err = t.searchSplitCadence(ents, lcps, kmax, rightEdge, true)
 		if err != nil {
 			return seps, 0, nil, false, err
 		}
@@ -475,7 +445,7 @@ func (t *Tree) splitLeaf(leafID node.UnitID, page []byte, e node.Entry, rightEdg
 		}
 	}
 	if !ok {
-		k, bcfg, ok, err = searchEscalating(false)
+		k, ok, err = t.searchSplitCadence(ents, lcps, kmax, rightEdge, false)
 		if err != nil {
 			return seps, 0, nil, false, err
 		}
@@ -559,10 +529,10 @@ func (t *Tree) splitLeaf(leafID node.UnitID, page []byte, e node.Entry, rightEdg
 	}
 	var rid node.UnitID
 	rid, rbuf = t.allocNode(kindLeaf)
-	if t.leaf.Build(&bcfg, page, ents[:k]) != k {
+	if t.leaf.Build(&t.splitCfg, page, ents[:k]) != k {
 		return seps, 0, nil, false, fmt.Errorf("%w: leaf split: feasible left pivot failed to build", ErrCorrupt)
 	}
-	if t.leaf.Build(&bcfg, rbuf, ents[k:]) != n-k {
+	if t.leaf.Build(&t.splitCfg, rbuf, ents[k:]) != n-k {
 		return seps, 0, nil, false, fmt.Errorf("%w: leaf split: feasible right pivot failed to build", ErrCorrupt)
 	}
 	sep, err := t.separator(ents[k-1], ents[k])
@@ -574,23 +544,54 @@ func (t *Tree) splitLeaf(leafID node.UnitID, page []byte, e node.Entry, rightEdg
 	return seps, 1, rbuf, appendedLast, nil
 }
 
+func (t *Tree) searchSplitCadence(ents []node.Entry, lcps []int, kmax int, rightEdge, distinctLogical bool) (int, bool, error) {
+	n := len(ents)
+	capTarget := node.GroupCap(&t.cfg)
+	t.tmpCfg = t.cfg
+	km := kmax
+	for {
+		km = min(km, n-1)
+		kk, ok, err := t.leafPivotMode(&t.tmpCfg, ents, lcps, km, rightEdge, distinctLogical)
+		if err != nil {
+			return 0, false, err
+		}
+		if ok {
+			t.splitCfg = t.tmpCfg
+			return kk, true, nil
+		}
+		if t.tmpCfg.GroupTarget < capTarget {
+			t.tmpCfg.GroupTarget = min(t.tmpCfg.GroupTarget*2, capTarget)
+		} else if t.tmpCfg.GroupTarget < node.MaxGroupEntries {
+			t.tmpCfg.GroupTarget = min(t.tmpCfg.GroupTarget*2, node.MaxGroupEntries)
+		} else {
+			return 0, false, nil
+		}
+		t.splitEscalations++
+		// A set that would fit ONE page at the escalated cadence still
+		// splits: absorbing it here would be an untested silent rewrite
+		// of the hot path for a state no measured workload reaches —
+		// the cost is one legal half-full sibling.
+		km = t.leaf.Fit(&t.tmpCfg, ents, lcps)
+	}
+}
+
 // buildLeafDense encodes ents into page, escalating the rebuild group
 // cadence geometrically to GroupCap and MaxGroupEntries and falling back to
 // the pre-existing page's surviving per-group counts when a multi-unit leaf
 // holds > 255 entries across non-uniform groups.
 func (t *Tree) buildLeafDense(page []byte, ents []node.Entry, fallbackGroups []uint8) error {
-	bcfg := t.cfg
+	t.tmpCfg = t.cfg
 	capTarget := node.GroupCap(&t.cfg)
 	stage := node.StagingPage(&t.cfg, &t.sc)
 	for {
-		if t.leaf.Build(&bcfg, stage, ents) == len(ents) {
+		if t.leaf.Build(&t.tmpCfg, stage, ents) == len(ents) {
 			copy(page[:t.cfg.PageSize], stage)
 			return nil
 		}
-		if bcfg.GroupTarget < capTarget {
-			bcfg.GroupTarget = min(bcfg.GroupTarget*2, capTarget)
-		} else if bcfg.GroupTarget < node.MaxGroupEntries {
-			bcfg.GroupTarget = min(bcfg.GroupTarget*2, node.MaxGroupEntries)
+		if t.tmpCfg.GroupTarget < capTarget {
+			t.tmpCfg.GroupTarget = min(t.tmpCfg.GroupTarget*2, capTarget)
+		} else if t.tmpCfg.GroupTarget < node.MaxGroupEntries {
+			t.tmpCfg.GroupTarget = min(t.tmpCfg.GroupTarget*2, node.MaxGroupEntries)
 		} else {
 			if len(fallbackGroups) > 0 && node.BuildLeafGroups(&t.cfg, t.leaf.Type(), stage, ents, fallbackGroups) == len(ents) {
 				copy(page[:t.cfg.PageSize], stage)
@@ -819,15 +820,12 @@ func (t *Tree) recomputeBranchBounds(id node.UnitID, page []byte) error {
 	if t.cfg.SuffixWidth == 0 {
 		return nil
 	}
-	kids := t.sc2kids[:0]
-	kids = append(kids, t.branch.Ptr0(&t.cfg, page))
-	derr := t.branch.DecodeAll(&t.cfg, page, &t.kb, func(s node.Sep) {
-		kids = append(kids, s.Ptr)
-	})
+	t.sc2kids = append(t.sc2kids[:0], t.branch.Ptr0(&t.cfg, page))
+	derr := t.branch.DecodeAll(&t.cfg, page, &t.kb, t.boundSepSink)
 	if derr != nil {
 		return t.verdict(id, derr)
 	}
-	t.sc2kids = kids
+	kids := t.sc2kids
 	for _, kid := range kids {
 		// Typed: a child of neither node kind is corrupt, never a
 		// source of bounds — garbage bounds would prune or admit the
@@ -841,6 +839,10 @@ func (t *Tree) recomputeBranchBounds(id node.UnitID, page []byte) error {
 		node.WidenSuffixBoundsPair(&t.cfg, page, mn, mx)
 	}
 	return nil
+}
+
+func (t *Tree) onBoundSep(s node.Sep) {
+	t.sc2kids = append(t.sc2kids, s.Ptr)
 }
 
 // widenPathBounds widens every branch on the write path with the placed
@@ -1241,7 +1243,9 @@ func (t *Tree) removeEmpty(path []level, emptyID node.UnitID) error {
 				return err
 			}
 		}
-		rest := append(seps[:lv.idx:lv.idx], seps[lv.idx+1:]...)
+		copy(seps[lv.idx:], seps[lv.idx+1:])
+		seps[len(seps)-1] = node.Sep{}
+		rest := seps[:len(seps)-1]
 		fit, err := t.rebuildBranch(lv.id, lv.buf, rest, t.branch.Ptr0(&t.cfg, lv.buf), false)
 		if err != nil {
 			return err

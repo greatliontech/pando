@@ -2,18 +2,32 @@ package pager
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 	"testing"
 
 	"github.com/greatliontech/pando/internal/node"
 )
 
+// benchRealDir allocates a benchmark directory on the working directory's
+// real filesystem rather than TMPDIR (which may be tmpfs, falsifying both
+// fsync latency and filesystem CoW window detection).
+func benchRealDir(b *testing.B) string {
+	b.Helper()
+	dir, err := os.MkdirTemp(".", "pagerwin-*")
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(func() { os.RemoveAll(dir) })
+	return dir
+}
+
 // benchRunCommit measures one commit of `runs` 32-page runs written in
 // full through the given allocation path — the bulk-load I/O shape —
 // on the real vfs. Reports ns/op and MB/s of payload.
 func benchRunCommit(b *testing.B, slab bool) {
 	const runs, runPages = 16, 32
-	p, err := openOrCreate(filepath.Join(b.TempDir(), "w.db"), Options{MaxSize: 1 << 30, Windows: slabPolicy(slab)})
+	p, err := openOrCreate(filepath.Join(benchRealDir(b), "w.db"), Options{MaxSize: 1 << 30, Windows: slabPolicy(slab)})
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -61,7 +75,7 @@ func BenchmarkRunCommit(b *testing.B) {
 // locates windowExtentMin. The window threshold is bypassed here so
 // every size can take either path.
 func benchExtentCommit(b *testing.B, slab bool, size int) {
-	p, err := openOrCreate(filepath.Join(b.TempDir(), "e.db"), Options{MaxSize: 1 << 30, Windows: slabPolicy(slab), windowExtentMin: 1})
+	p, err := openOrCreate(filepath.Join(benchRealDir(b), "e.db"), Options{MaxSize: 1 << 30, Windows: slabPolicy(slab), windowExtentMin: 1})
 	if err != nil {
 		b.Fatal(err)
 	}

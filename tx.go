@@ -48,6 +48,11 @@ type Tx struct {
 	skipped, skipFaults int
 	created             []string
 	deferRegistry       bool
+
+	snapNames []string
+	snapRoots []node.UnitID
+	snapDirty []bool
+	snapRecs  []tree.RegRecord
 }
 
 func (tx *Tx) writable(verb, name string) error {
@@ -123,6 +128,11 @@ func (tx *Tx) release() {
 	tx.poisoned = nil
 	tx.dropped = tx.dropped[:0]
 	tx.created = tx.created[:0]
+	clear(tx.snapNames[:cap(tx.snapNames)])
+	tx.snapNames = tx.snapNames[:0]
+	tx.snapRoots = tx.snapRoots[:0]
+	tx.snapDirty = tx.snapDirty[:0]
+	tx.snapRecs = tx.snapRecs[:0]
 	tx.reg.ReleasePages()
 	for name := range tx.open {
 		tx.discard(name)
@@ -351,16 +361,32 @@ type txSnap struct {
 }
 
 func (tx *Tx) snap() txSnap {
-	s := txSnap{regRoot: tx.reg.Root(), regDirty: tx.reg.Dirty(),
-		droppedLen: len(tx.dropped), createdLen: len(tx.created),
-		skipped: tx.skipped, skipFaults: tx.skipFaults}
+	names := tx.snapNames[:0]
+	roots := tx.snapRoots[:0]
+	dirty := tx.snapDirty[:0]
+	recs := tx.snapRecs[:0]
 	for name, h := range tx.open {
-		s.names = append(s.names, name)
-		s.roots = append(s.roots, h.t.Root())
-		s.dirty = append(s.dirty, h.t.Dirty())
-		s.recs = append(s.recs, h.rec)
+		names = append(names, name)
+		roots = append(roots, h.t.Root())
+		dirty = append(dirty, h.t.Dirty())
+		recs = append(recs, h.rec)
 	}
-	return s
+	tx.snapNames = names
+	tx.snapRoots = roots
+	tx.snapDirty = dirty
+	tx.snapRecs = recs
+	return txSnap{
+		regRoot:    tx.reg.Root(),
+		regDirty:   tx.reg.Dirty(),
+		names:      names,
+		roots:      roots,
+		dirty:      dirty,
+		recs:       recs,
+		droppedLen: len(tx.dropped),
+		createdLen: len(tx.created),
+		skipped:    tx.skipped,
+		skipFaults: tx.skipFaults,
+	}
 }
 
 func (tx *Tx) restore(s txSnap) {

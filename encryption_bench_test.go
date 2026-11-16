@@ -4,16 +4,19 @@ import (
 	"bytes"
 	"fmt"
 	"math/rand/v2"
+	"os"
 	"path/filepath"
 	"testing"
 )
 
-// BenchmarkEncryptedViewGet measures warm (plainCache hit, 0 allocs/op) and
-// cold (fresh Open decrypt + authenticate) point reads on an encrypted store.
+// BenchmarkEncryptedViewGet measures warm (plainCache hit, 0 allocs/op) point
+// reads and cold (fresh Open decrypt + authenticate, zero StopTimer pauses)
+// full-tree scans on an encrypted store over the real filesystem.
 func BenchmarkEncryptedViewGet(b *testing.B) {
 	key := bytes.Repeat([]byte{0x61}, 32)
-	const nKeys = 4096
-	path := filepath.Join(b.TempDir(), "enc-view.pando")
+	const nKeys = 16384
+	dir := benchDir(b)
+	path := filepath.Join(dir, "enc-view.pando")
 	db, err := Create(path, Options{EncryptionKey: key}, func(tx *Tx) error {
 		tr, err := tx.CreateTree("t", TreeConfig{Leaf: LeafSegregated, Branch: BranchSegregated})
 		if err != nil {
@@ -77,14 +80,13 @@ func BenchmarkEncryptedViewGet(b *testing.B) {
 
 	b.Run("cold-tree-scan", func(b *testing.B) {
 		b.ReportAllocs()
+		b.ResetTimer()
 		for i := 0; i < b.N; i++ {
-			b.StopTimer()
 			cdb, err := Open(path, Options{EncryptionKey: key})
 			if err != nil {
 				b.Fatal(err)
 			}
-			b.StartTimer()
-			if err := cdb.View(func(tx *Tx) error {
+			err = cdb.View(func(tx *Tx) error {
 				tr, err := tx.Tree("t")
 				if err != nil {
 					return err
@@ -98,12 +100,14 @@ func BenchmarkEncryptedViewGet(b *testing.B) {
 					return fmt.Errorf("got %d keys, want %d", cnt, nKeys)
 				}
 				return c.Err()
-			}); err != nil {
+			})
+			cerr := cdb.Close()
+			if err != nil {
 				b.Fatal(err)
 			}
-			b.StopTimer()
-			_ = cdb.Close()
-			b.StartTimer()
+			if cerr != nil {
+				b.Fatal(cerr)
+			}
 		}
 	})
 }
@@ -123,7 +127,8 @@ func BenchmarkEncryptedProtodbApply(b *testing.B) {
 		{"buffered-sidecar", TreeConfig{SuffixWidth: 12, Branch: BranchBuffered, SidecarDepth: 1, BufferFence: true}},
 	} {
 		b.Run("anchored/"+tc.name, func(b *testing.B) {
-			path := filepath.Join(b.TempDir(), "enc-pdb.pando")
+			dir := benchDir(b)
+			path := filepath.Join(dir, "enc-pdb.pando")
 			db, err := Create(path, Options{Anchored: true, EncryptionKey: key}, func(tx *Tx) error {
 				tr, err := tx.CreateTree("rows", tc.cfg)
 				if err != nil {
@@ -145,6 +150,7 @@ func BenchmarkEncryptedProtodbApply(b *testing.B) {
 
 			rng := rand.New(rand.NewPCG(42, 99))
 			var hlc uint64 = 2
+			var kbuf []byte
 			b.ReportAllocs()
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
@@ -153,7 +159,6 @@ func BenchmarkEncryptedProtodbApply(b *testing.B) {
 					if err != nil {
 						return err
 					}
-					var kbuf []byte
 					for j := 0; j < entriesPerBatch; j++ {
 						hlc++
 						kbuf = pdbKey(kbuf, rng.Uint32N(keySpace), hlc)
@@ -175,7 +180,8 @@ func BenchmarkEncryptedProtodbApply(b *testing.B) {
 // ciphertext-streaming Snapshot.CloneTo on an encrypted store.
 func BenchmarkEncryptedScrubAndCloneTo(b *testing.B) {
 	key := bytes.Repeat([]byte{0x63}, 32)
-	path := filepath.Join(b.TempDir(), "enc-maint.pando")
+	dir := benchDir(b)
+	path := filepath.Join(dir, "enc-maint.pando")
 	db, err := Create(path, Options{Anchored: true, EncryptionKey: key}, func(tx *Tx) error {
 		tr, err := tx.CreateTree("data", TreeConfig{NodeSizeExp: 2, Leaf: LeafSegregated, Branch: BranchSegregated})
 		if err != nil {
@@ -213,13 +219,13 @@ func BenchmarkEncryptedScrubAndCloneTo(b *testing.B) {
 			b.Fatal(err)
 		}
 		defer sn.Close()
-		dir := b.TempDir()
+		dst := filepath.Join(dir, "clone.pando")
 		b.ReportAllocs()
-		var idx int
 		for b.Loop() {
-			idx++
-			dst := filepath.Join(dir, fmt.Sprintf("clone-%d.pando", idx))
 			if err := sn.CloneTo(dst); err != nil {
+				b.Fatal(err)
+			}
+			if err := os.Remove(dst); err != nil {
 				b.Fatal(err)
 			}
 		}

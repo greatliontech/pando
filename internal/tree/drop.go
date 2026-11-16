@@ -53,8 +53,12 @@ func (t *Tree) drop(skip func(id node.UnitID, units int, err error)) error {
 	}
 	// Every unit this walk retires, once: a second naming is a
 	// rotted reference, refused.
-	t.dropRetired = &unitSet{}
-	defer func() { t.dropRetired = nil }()
+	t.dropSet.reset()
+	t.dropRetired = &t.dropSet
+	defer func() {
+		t.dropSet.reset()
+		t.dropRetired = nil
+	}()
 	var err error
 	if skip == nil {
 		err = t.dropSubtree(t.root, 0)
@@ -123,11 +127,5 @@ func (t *Tree) drop(skip func(id node.UnitID, units int, err error)) error {
 // dies with its branch: its messages are addressed into the subtree
 // being dropped.
 func (t *Tree) dropSubtree(id node.UnitID, depth int) error {
-	return t.visit(id, depth, &visitFuncs{
-		judge:   true, // every page name retired comes from a judged frame
-		keyExt:  t.retireKeyExtent,
-		valExt:  t.retireExtent,
-		sidecar: func(sid node.UnitID) { t.retireNode(sid) },
-		leave:   func(id node.UnitID) { t.retireNode(id) },
-	})
+	return t.visit(id, depth, &t.dropFuncs)
 }

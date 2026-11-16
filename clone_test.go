@@ -522,7 +522,8 @@ func TestCloneCostIsTheReachedUnits(t *testing.T) {
 }
 
 func BenchmarkCloneTo(b *testing.B) {
-	path := filepath.Join(b.TempDir(), "db.pando")
+	dir := benchDir(b)
+	path := filepath.Join(dir, "db.pando")
 	db, err := Create(path, Options{}, nil)
 	if err != nil {
 		b.Fatal(err)
@@ -548,11 +549,15 @@ func BenchmarkCloneTo(b *testing.B) {
 		b.Fatal(err)
 	}
 	defer snap.Close()
+	dst := filepath.Join(dir, "clone.pando")
 	b.SetBytes(int64(db.Stats().FrontierUnits) * 4096)
+	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		p := filepath.Join(b.TempDir(), fmt.Sprintf("clone%d.pando", i))
-		if err := snap.CloneTo(p); err != nil {
+		if err := snap.CloneTo(dst); err != nil {
+			b.Fatal(err)
+		}
+		if err := os.Remove(dst); err != nil {
 			b.Fatal(err)
 		}
 	}

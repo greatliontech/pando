@@ -553,24 +553,42 @@ func segWriteDeltaRaw(dst []byte, s int, uns []byte, voff int, valExt bool) int 
 // exactly this two-band shape; plain integers keep the per-entry loop
 // free of indirect calls.
 func patchVOffs(c *Config, p []byte, belowIdx, deltaBelow, deltaRest int) {
+	if belowIdx <= 0 {
+		deltaBelow = deltaRest
+	}
+	if deltaBelow == 0 && deltaRest == 0 {
+		return
+	}
 	ce := c.contentEnd()
 	nR := pageRestarts(p)
 	gi := 0
 	for j := 0; j < nR; j++ {
+		if gi >= belowIdx && deltaRest == 0 {
+			return
+		}
 		base := ce - restartSize*(j+1)
 		off := int(le.Uint16(p[base:]))
 		cnt := int(p[base+2])
-		kl := int(le.Uint16(p[off+1:]))
-		d := deltaRest
-		if gi < belowIdx {
-			d = deltaBelow
+		if gi+cnt <= belowIdx {
+			patchGroupVOffs(p, off, cnt, deltaBelow)
+			gi += cnt
+			continue
 		}
-		le.PutUint16(p[off+3:], uint16(int(le.Uint16(p[off+3:]))+d))
+		if gi >= belowIdx {
+			patchGroupVOffs(p, off, cnt, deltaRest)
+			gi += cnt
+			continue
+		}
+		kl := int(le.Uint16(p[off+1:]))
+		le.PutUint16(p[off+3:], uint16(int(le.Uint16(p[off+3:]))+deltaBelow))
 		gi++
 		off += 5 + kl
 		for i := 1; i < cnt; i++ {
+			if gi >= belowIdx && deltaRest == 0 {
+				return
+			}
 			u := int(le.Uint16(p[off+3:]))
-			d = deltaRest
+			d := deltaRest
 			if gi < belowIdx {
 				d = deltaBelow
 			}
@@ -578,6 +596,17 @@ func patchVOffs(c *Config, p []byte, belowIdx, deltaBelow, deltaRest int) {
 			gi++
 			off += 7 + u
 		}
+	}
+}
+
+func patchGroupVOffs(p []byte, off, cnt, d int) {
+	kl := int(le.Uint16(p[off+1:]))
+	le.PutUint16(p[off+3:], uint16(int(le.Uint16(p[off+3:]))+d))
+	off += 5 + kl
+	for i := 1; i < cnt; i++ {
+		u := int(le.Uint16(p[off+3:]))
+		le.PutUint16(p[off+5:], uint16(int(le.Uint16(p[off+5:]))+d))
+		off += 7 + u
 	}
 }
 

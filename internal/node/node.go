@@ -487,23 +487,59 @@ func cmpOvf(resident []byte, ref KeyExtentRef, probe []byte, tc TailCompare) int
 // one writer at a time; operations sharing a Scratch must not run
 // concurrently.
 type Scratch struct {
-	key    []byte  // full key of the entry under the cursor
-	prev   []byte  // its predecessor's full key
-	del    []byte  // saved copy of a key about to be overwritten
-	succ   []byte  // saved copy of a successor key
-	val    []byte  // saved copy of a value
-	uns    []byte  // unshared-bytes assembly
-	nb     []byte  // replacement-block assembly
-	tmp    []byte  // single-entry encode buffer
-	blob   []byte  // rebuild: flattened key/value bytes
-	spans  []span  // rebuild: blob offsets per entry
-	ents   []Entry // rebuild: entry views over blob
-	seps   []Sep   // branch rebuild: separator views over blob
-	page   []byte  // rebuild: staging page
-	arena  []byte  // spill merge: flattened message bytes
-	msgs   []Msg   // merges: the collected runs (arena views on a spill, page views on a merged run)
-	merged []Msg   // merges: the merged order (the spill's rebuild order, the merged run's ping-pong buffer)
-	bounds []int   // merged run: each collected run's end
+	key       []byte  // full key of the entry under the cursor
+	prev      []byte  // its predecessor's full key
+	del       []byte  // saved copy of a key about to be overwritten
+	succ      []byte  // saved copy of a successor key
+	val       []byte  // saved copy of a value
+	uns       []byte  // unshared-bytes assembly
+	nb        []byte  // replacement-block assembly
+	tmp       []byte  // single-entry encode buffer
+	blob      []byte  // rebuild: flattened key/value bytes
+	spans     []span  // rebuild: blob offsets per entry
+	ents      []Entry // rebuild: entry views over blob
+	seps      []Sep   // branch rebuild: separator views over blob
+	page      []byte  // rebuild: staging page
+	arena     []byte  // spill merge: flattened message bytes
+	msgs      []Msg   // merges: the collected runs (arena views on a spill, page views on a merged run)
+	merged    []Msg   // merges: the merged order (the spill's rebuild order, the merged run's ping-pong buffer)
+	bounds    []int   // merged run: each collected run's end
+	sinkOwner *Scratch
+	entrySink func(k, v []byte, ke *KeyExtentRef, ve *ExtentRef)
+	sepSink   func(d Sep)
+}
+
+func (sc *Scratch) ensureSinks() {
+	if sc.sinkOwner != sc {
+		sc.sinkOwner = sc
+		sc.entrySink = sc.onMergedEntry
+		sc.sepSink = sc.onMergedSep
+	}
+}
+
+func (sc *Scratch) onMergedEntry(k, v []byte, ke *KeyExtentRef, ve *ExtentRef) {
+	ko := len(sc.blob)
+	sc.blob = append(sc.blob, k...)
+	vo := len(sc.blob)
+	sc.blob = append(sc.blob, v...)
+	sp := span{ko: ko, kl: len(k), vo: vo, vl: len(v)}
+	if ke != nil {
+		sp.ke, sp.hasKE = *ke, true
+	}
+	if ve != nil {
+		sp.ve, sp.hasVE = *ve, true
+	}
+	sc.spans = append(sc.spans, sp)
+}
+
+func (sc *Scratch) onMergedSep(d Sep) {
+	ko := len(sc.blob)
+	sc.blob = append(sc.blob, d.Key...)
+	sp := span{ko: ko, kl: len(d.Key), ptr: d.Ptr}
+	if d.KeyExt != nil {
+		sp.ke, sp.hasKE = *d.KeyExt, true
+	}
+	sc.spans = append(sc.spans, sp)
 }
 
 // msgBuf hands out the scratch's collected-runs buffer emptied, with
@@ -603,20 +639,8 @@ func MergedEntriesPos(c *Config, l leaf, page []byte, sc *Scratch, e *Entry, tc 
 	}
 	sc.blob = sc.blob[:0]
 	sc.spans = sc.spans[:0]
-	err := l.DecodeAll(c, page, &sc.prev, func(k, v []byte, ke *KeyExtentRef, ve *ExtentRef) {
-		ko := len(sc.blob)
-		sc.blob = append(sc.blob, k...)
-		vo := len(sc.blob)
-		sc.blob = append(sc.blob, v...)
-		sp := span{ko: ko, kl: len(k), vo: vo, vl: len(v)}
-		if ke != nil {
-			sp.ke, sp.hasKE = *ke, true
-		}
-		if ve != nil {
-			sp.ve, sp.hasVE = *ve, true
-		}
-		sc.spans = append(sc.spans, sp)
-	})
+	sc.ensureSinks()
+	err := l.DecodeAll(c, page, &sc.prev, sc.entrySink)
 	if err != nil {
 		return nil, -1, err
 	}
@@ -730,15 +754,8 @@ func MergedSeps(c *Config, b branch, page []byte, sc *Scratch, s *Sep, tc TailCo
 	}
 	sc.blob = sc.blob[:0]
 	sc.spans = sc.spans[:0]
-	err := b.DecodeAll(c, page, &sc.prev, func(d Sep) {
-		ko := len(sc.blob)
-		sc.blob = append(sc.blob, d.Key...)
-		sp := span{ko: ko, kl: len(d.Key), ptr: d.Ptr}
-		if d.KeyExt != nil {
-			sp.ke, sp.hasKE = *d.KeyExt, true
-		}
-		sc.spans = append(sc.spans, sp)
-	})
+	sc.ensureSinks()
+	err := b.DecodeAll(c, page, &sc.prev, sc.sepSink)
 	if err != nil {
 		return nil, err
 	}
