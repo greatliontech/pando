@@ -1419,3 +1419,134 @@ func TestRunDigestVerifiedOncePerOpen(t *testing.T) {
 		t.Fatalf("fresh open read of the rotten run = %v, want ErrDigest", err)
 	}
 }
+
+// TestScrubRejectsMalformedFramesBeforeChasingUntrustedPointers verifies that
+// on checksum-free stores, Scrub validates each branch and leaf frame before
+// walking child pointers or decoding overflow extent references.
+func TestScrubRejectsMalformedFramesBeforeChasingUntrustedPointers(t *testing.T) {
+	t.Run("interior-branch-halts-descent", func(t *testing.T) {
+		db, path := openTemp(t, Options{NoChecksums: true})
+		defer db.Close()
+		if err := db.Update(func(tx *Tx) error {
+			tr, err := tx.CreateTree("t", TreeConfig{Leaf: LeafInterleaved, Branch: BranchPlain})
+			if err != nil {
+				return err
+			}
+			// 700-byte shared prefix keeps truncated separators >700 bytes,
+			// forcing ~5 separators per 4 KiB plain branch (height >= 3).
+			stem := bytes.Repeat([]byte("p"), 700)
+			val := bytes.Repeat([]byte("V"), 900)
+			for i := 0; i < 150; i++ {
+				k := fmt.Sprintf("%s/%08d", stem, i)
+				if err := tr.Put([]byte(k), val); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		clean, err := db.Scrub()
+		if err != nil || len(clean.Faults) != 0 {
+			t.Fatalf("clean scrub = %+v, %v", clean, err)
+		}
+		var b1 node.UnitID
+		var b1Kids int
+		if err := db.View(func(tx *Tx) error {
+			raw, _, err := tx.reg.Get([]byte("t"))
+			if err != nil {
+				return err
+			}
+			rec, err := tree.DecodeRegRecord(raw)
+			if err != nil {
+				return err
+			}
+			cfg := db.nodeConfig(rec)
+			plain := node.BranchPlain{}
+			b1 = plain.Ptr0(&cfg, tx.r.Run(rec.Root, 1))
+			if node.TypeOf(tx.r.Run(b1, 1)) != plain.Type() {
+				return fmt.Errorf("root child %d is not a branch", b1)
+			}
+			return plain.Children(&cfg, tx.r.Run(b1, 1), func(node.UnitID) { b1Kids++ })
+		}); err != nil || b1Kids == 0 {
+			t.Fatalf("fixture: b1=%d kids=%d err=%v", b1, b1Kids, err)
+		}
+		// Rot ExtOrZero [10:12] on interior branch b1: Children would still
+		// succeed, so Validate must reject b1 before descending into its kids.
+		rotAt(t, path, b1, 10, []byte{0x01, 0x00})
+		rep, err := db.Scrub()
+		if err != nil {
+			t.Fatalf("scrub: %v", err)
+		}
+		if len(rep.Faults) != 1 || rep.Faults[0].Page != b1 || !errors.Is(rep.Faults[0].Err, ErrStructure) {
+			t.Fatalf("faults = %v, want single ErrStructure on branch %d", rep.Faults, b1)
+		}
+		if rep.Units >= clean.Units {
+			t.Fatalf("scrub verified %d units >= clean %d: descended beneath malformed branch", rep.Units, clean.Units)
+		}
+	})
+
+	t.Run("segregated-leaf-voff-below-vbase-skips-phantom-extents", func(t *testing.T) {
+		db, path := openTemp(t, Options{NoChecksums: true})
+		defer db.Close()
+		var leafID node.UnitID
+		if err := db.Update(func(tx *Tx) error {
+			tr, err := tx.CreateTree("t", TreeConfig{Leaf: LeafSegregated, Branch: BranchSegregated})
+			if err != nil {
+				return err
+			}
+			// Seed multiple leaves so the leftmost leaf sits below the root
+			// with one ValExt entry (ExtentCount == 1) and long key bytes.
+			if err := tr.Put(bytes.Repeat([]byte("a"), 64), bytes.Repeat([]byte("X"), 5000)); err != nil {
+				return err
+			}
+			for i := 0; i < 200; i++ {
+				if err := tr.Put([]byte(fmt.Sprintf("m/%060d", i)), bytes.Repeat([]byte("v"), 64)); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.View(func(tx *Tx) error {
+			raw, _, err := tx.reg.Get([]byte("t"))
+			if err != nil {
+				return err
+			}
+			rec, err := tree.DecodeRegRecord(raw)
+			if err != nil {
+				return err
+			}
+			cfg := db.nodeConfig(rec)
+			segb := node.BranchSegregated{}
+			page := tx.r.Run(rec.Root, 1)
+			if node.TypeOf(page) != segb.Type() {
+				return fmt.Errorf("root %d is not a segregated branch", rec.Root)
+			}
+			leafID = segb.Ptr0(&cfg, page)
+			if node.TypeOf(tx.r.Run(leafID, 1)) != node.PageLeafSegregated {
+				return fmt.Errorf("child %d is not a segregated leaf", leafID)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		// Fixed page header is 12 bytes; entry 0 is a restart at offset 12:
+		// [Flags u8][KeyLen u16][VOff u16][key...]. Point entry 0's VOff
+		// (bytes [15:17]) at offset 20 (inside entry 0's key bytes, below
+		// VBase). Validate must reject voff < VBase before ExtentRefs
+		// decodes key bytes as a phantom ExtentRef.
+		rotAt(t, path, leafID, 15, []byte{20, 0})
+		rep, err := db.Scrub()
+		if err != nil {
+			t.Fatalf("scrub: %v", err)
+		}
+		if len(rep.Faults) != 1 || rep.Faults[0].Page != leafID || !errors.Is(rep.Faults[0].Err, ErrStructure) {
+			t.Fatalf("faults = %v, want single ErrStructure on leaf %d without phantom extent faults", rep.Faults, leafID)
+		}
+		if rep.Runs != 0 {
+			t.Fatalf("rep.Runs = %d, want 0 (untrusted leaf extent refs must not be chased)", rep.Runs)
+		}
+	})
+}

@@ -29,7 +29,7 @@ func (sn *Snapshot) CloneTo(path string) error {
 	if err != nil {
 		return err
 	}
-	return sn.db.p.WriteImage(path, sn.s, reached.runs)
+	return pager.WriteImage(path, sn.s, reached.runs)
 }
 
 // reachOf marks every unit the pinned state reaches, reading through
@@ -42,7 +42,7 @@ func (sn *Snapshot) CloneTo(path string) error {
 // its own slot.
 func (db *DB) reachOf(s *pager.Snap) (*markSet, error) {
 	mark := newMarkSet(s.HighWater())
-	if err := db.walkReach(s.Root(), s, reachWalk{mark: mark, verify: s.ScrubFrame, run: s.ScrubRun}); err != nil {
+	if err := db.walkReach(s.Root(), s, &reachWalk{mark: mark, verify: s.ScrubFrame, run: s.ScrubRun}); err != nil {
 		return nil, err
 	}
 	return mark, nil

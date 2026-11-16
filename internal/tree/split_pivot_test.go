@@ -133,7 +133,10 @@ func TestLeafPivotFindsAnyFeasible(t *testing.T) {
 			}
 		}
 		for _, rightEdge := range []bool{false, true} {
-			k, ok := tr.leafPivot(&cfg, ents, lcps, kmax, rightEdge)
+			k, ok, err := tr.leafPivot(&cfg, ents, lcps, kmax, rightEdge)
+			if err != nil {
+				t.Fatalf("iter %d: leafPivot err: %v", iter, err)
+			}
 			if len(feasible) == 0 {
 				if ok {
 					t.Fatalf("iter %d: chose %d with no feasible pivot", iter, k)
@@ -147,11 +150,23 @@ func TestLeafPivotFindsAnyFeasible(t *testing.T) {
 			if layout.Build(&cfg, stage, ents[:k]) != k {
 				t.Fatalf("iter %d: left half %d does not build", iter, k)
 			}
-			want := feasible[len(feasible)-1]
+			pool := feasible
+			if cfg.SuffixWidth > 0 {
+				var distinct []int
+				for _, f := range feasible {
+					if !node.SameLogicalKey(ents[f-1].Key, ents[f].Key, cfg.SuffixWidth) {
+						distinct = append(distinct, f)
+					}
+				}
+				if len(distinct) > 0 {
+					pool = distinct
+				}
+			}
+			want := pool[len(pool)-1]
 			if !rightEdge {
 				kb := tr.balancedPivot(ents, 1, kmax)
-				want = feasible[0]
-				for _, f := range feasible {
+				want = pool[0]
+				for _, f := range pool {
 					if abs(f-kb) < abs(want-kb) || (abs(f-kb) == abs(want-kb) && f > want) {
 						want = f
 					}
@@ -164,7 +179,7 @@ func TestLeafPivotFindsAnyFeasible(t *testing.T) {
 				}
 			}
 			if k != want {
-				t.Fatalf("iter %d (rightEdge %v): chose %d, want %d of feasible %v", iter, rightEdge, k, want, feasible)
+				t.Fatalf("iter %d (rightEdge %v): chose %d, want %d of pool %v (feasible %v)", iter, rightEdge, k, want, pool, feasible)
 			}
 			seen.feasible++
 		}
@@ -434,4 +449,169 @@ func breakKeys(lead string, n int, desc bool) []string {
 		keys[i] = fmt.Sprintf("%s%063d", lead, j)
 	}
 	return keys
+}
+
+// TestSeparatorTruncationAvoidsVersionSuffixes verifies
+// REQ-format-separator-truncation across normal Puts (scattered,
+// right-edge append, and overflow-key versions) and fallback when one
+// logical key's version run fills an entire leaf.
+func TestSeparatorTruncationAvoidsVersionSuffixes(t *testing.T) {
+	const w = 13
+	suffix := func(v int) string {
+		var b [w]byte
+		for i := w - 1; i >= 0; i-- {
+			b[i] = byte(v)
+			v >>= 8
+		}
+		return string(b[:])
+	}
+	checkNoSuffixInBranches := func(t *testing.T, tr *Tree, logicalPrefixLen int) {
+		t.Helper()
+		var walk func(id node.UnitID)
+		walk = func(id node.UnitID) {
+			b := tr.r.Run(id, tr.runUnits)
+			if node.TypeOf(b) == tr.leaf.Type() {
+				return
+			}
+			var kb []byte
+			if err := tr.branch.DecodeAll(&tr.cfg, b, &kb, func(s node.Sep) {
+				sepLen := len(s.Key)
+				if s.KeyExt != nil {
+					sepLen = int(s.KeyExt.Len)
+				}
+				if sepLen > logicalPrefixLen {
+					t.Fatalf("branch separator len %d > logical prefix len %d (%x): suffix bytes leaked into branch", sepLen, logicalPrefixLen, s.Key)
+				}
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := tr.branch.Children(&tr.cfg, b, walk); err != nil {
+				t.Fatal(err)
+			}
+		}
+		walk(tr.Root())
+	}
+
+	t.Run("inline-scattered-and-append", func(t *testing.T) {
+		cfg := node.Config{PageSize: 4096, GroupTarget: 8, SuffixWidth: w, Checksums: true}
+		for _, order := range []string{"append", "scattered"} {
+			t.Run(order, func(t *testing.T) {
+				mp := newMemPager()
+				tr := NewWriter(cfg, node.LeafSegregated{}, node.BranchSegregated{}, 0, mp, nil)
+				const nLogical = 80
+				const nVers = 6
+				type kv struct{ k, v []byte }
+				var items []kv
+				for lk := 0; lk < nLogical; lk++ {
+					p := fmt.Sprintf("/db/1/c/2/d/%08d", lk) // 20-byte logical prefix
+					for v := 0; v < nVers; v++ {
+						items = append(items, kv{k: []byte(p + suffix(v)), v: bytes.Repeat([]byte("V"), 48)})
+					}
+				}
+				if order == "scattered" {
+					rng := rand.New(rand.NewPCG(19, 73))
+					rng.Shuffle(len(items), func(i, j int) { items[i], items[j] = items[j], items[i] })
+				}
+				for _, it := range items {
+					if err := tr.Put(it.k, it.v); err != nil {
+						t.Fatal(err)
+					}
+				}
+				checkNoSuffixInBranches(t, tr, 20)
+			})
+		}
+	})
+
+	t.Run("overflow-logical-keys", func(t *testing.T) {
+		cfg := node.Config{PageSize: 4096, GroupTarget: 4, SuffixWidth: w, InlineT: 64, Checksums: true}
+		mp := newMemPager()
+		tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchPlain{}, 0, mp, nil)
+		stem := strings.Repeat("P", 90) // > InlineT=64, divergence past InlineT
+		for lk := 0; lk < 16; lk++ {
+			p := fmt.Sprintf("%s/%04d", stem, lk) // 95-byte logical prefix
+			for v := 0; v < 3; v++ {
+				if err := tr.Put([]byte(p+suffix(v)), []byte("val")); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		checkNoSuffixInBranches(t, tr, 95)
+	})
+
+	t.Run("dense-group-escalates-before-intra-logical-fallback", func(t *testing.T) {
+		// In-place inserts grow a restart group up to GroupCap (16 when
+		// GroupTarget == 4). With 6 versions of A and 9 versions of B
+		// sharing an 1199-byte prefix, the sole distinct-logical-key
+		// boundary k == 6 fails Fit at GroupTarget == 4 (9 entries need 3
+		// full-key restarts) while intra-logical-key splits k == 7..8 pass
+		// Fit at GroupTarget == 4. splitLeaf must escalate GroupTarget up
+		// to GroupCap in distinctLogical mode before falling back.
+		for _, appendOrder := range []bool{true, false} {
+			name := "right-edge"
+			if !appendOrder {
+				name = "interior"
+			}
+			t.Run(name, func(t *testing.T) {
+				cfg := node.Config{PageSize: 4096, GroupTarget: 4, SuffixWidth: w, Checksums: true}
+				mp := newMemPager()
+				tr := NewWriter(cfg, node.LeafSegregated{}, node.BranchSegregated{}, 0, mp, nil)
+				pref := strings.Repeat("P", 900)
+				val := bytes.Repeat([]byte("V"), 190)
+				if !appendOrder {
+					// Seed a higher leaf first so the target leaf is not rightmost.
+					for v := 0; v < 12; v++ {
+						if err := tr.Put([]byte(pref+"Z"+suffix(v)), val); err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
+				tr.splitEscalations = 0
+				// Seed Group 0 with A(0) and B(9) while cnt < GroupTarget(4),
+				// splice A(1..4) and B(0..8) mid-group to reach 15 entries in
+				// Group 0, then append B(10) to force splitLeaf at n == 16.
+				if err := tr.Put([]byte(pref+"A"+suffix(0)), val); err != nil {
+					t.Fatal(err)
+				}
+				if err := tr.Put([]byte(pref+"B"+suffix(9)), val); err != nil {
+					t.Fatal(err)
+				}
+				for v := 1; v < 5; v++ {
+					if err := tr.Put([]byte(pref+"A"+suffix(v)), val); err != nil {
+						t.Fatal(err)
+					}
+				}
+				for v := 0; v < 9; v++ {
+					if err := tr.Put([]byte(pref+"B"+suffix(v)), val); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := tr.Put([]byte(pref+"B"+suffix(10)), val); err != nil {
+					t.Fatal(err)
+				}
+				if tr.splitEscalations == 0 {
+					t.Fatalf("expected splitLeaf to escalate GroupTarget for distinct-logical-key split")
+				}
+				checkNoSuffixInBranches(t, tr, 901)
+			})
+		}
+	})
+
+	t.Run("single-logical-key-fills-leaf-fallback", func(t *testing.T) {
+		cfg := node.Config{PageSize: 4096, GroupTarget: 8, SuffixWidth: w, Checksums: true}
+		mp := newMemPager()
+		tr := NewWriter(cfg, node.LeafSegregated{}, node.BranchSegregated{}, 0, mp, nil)
+		for v := 0; v < 120; v++ {
+			if err := tr.Put([]byte("same-logical-key"+suffix(v)), bytes.Repeat([]byte("X"), 64)); err != nil {
+				t.Fatalf("fallback split refused at version %d: %v", v, err)
+			}
+		}
+		c := tr.Cursor()
+		n := 0
+		for ok := c.First(); ok; ok = c.Next() {
+			n++
+		}
+		if n != 120 || c.Err() != nil {
+			t.Fatalf("read back %d entries, err %v", n, c.Err())
+		}
+	})
 }

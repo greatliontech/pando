@@ -219,6 +219,13 @@ func TestLeafOverflowSplice(t *testing.T) {
 				if i != len(model) {
 					t.Fatalf("op %d: decoded %d, model %d", op, i, len(model))
 				}
+				wantExts := 0
+				for _, m := range model {
+					wantExts += b2i(m.KeyExt != nil) + b2i(m.ValExt != nil)
+				}
+				if got := ExtentCount(page); got != wantExts {
+					t.Fatalf("op %d: ExtentCount = %d, want %d", op, got, wantExts)
+				}
 				auditSingletons(t, cfg, l, page)
 			}
 			if inserted < 20 || deletedOvf < 2 {
@@ -267,6 +274,9 @@ func TestLeafOverflowGolden(t *testing.T) {
 		if le.Uint64(page[off+27:]) != 0x88 || le.Uint64(page[off+35:]) != 1<<33 {
 			t.Fatalf("val ref bytes % x", page[off+27:off+43])
 		}
+		if got := le.Uint16(page[10:12]); got != 2 {
+			t.Fatalf("header ExtentCount = %d, want 2", got)
+		}
 	})
 
 	t.Run("segregated", func(t *testing.T) {
@@ -299,6 +309,9 @@ func TestLeafOverflowGolden(t *testing.T) {
 		}
 		if vbase(page) != voff {
 			t.Fatal("vbase wrong")
+		}
+		if got := le.Uint16(page[10:12]); got != 2 {
+			t.Fatalf("header ExtentCount = %d, want 2", got)
 		}
 	})
 }

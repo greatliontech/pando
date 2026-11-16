@@ -207,7 +207,7 @@ func (l LeafSegregated) Build(c *Config, page []byte, es []Entry) int {
 	de := cs
 	voff := ce - restartSize*nR - valBytes
 	vb := voff
-	nR, groupCnt := 0, 0
+	nR, groupCnt, extCnt := 0, 0, 0
 	var prev []byte
 	for _, e := range es[:count] {
 		restart := groupCnt == 0 || groupCnt == c.GroupTarget || e.KeyExt != nil
@@ -254,6 +254,7 @@ func (l LeafSegregated) Build(c *Config, page []byte, es []Entry) int {
 			copy(page[voff:], e.Val)
 			voff += len(e.Val)
 		}
+		extCnt += b2i(e.KeyExt != nil) + b2i(e.ValExt != nil)
 		widenSuffixBoundsEntry(c, page, e)
 		if e.KeyExt != nil {
 			groupCnt = c.GroupTarget
@@ -262,7 +263,7 @@ func (l LeafSegregated) Build(c *Config, page []byte, es []Entry) int {
 		}
 		prev = e.Key
 	}
-	putHeader(page, count, nR, de)
+	putHeader(page, count, nR, de, extCnt)
 	if count == 0 {
 		vb = 0 // the emptied-page convention: no value region
 	}
@@ -690,10 +691,14 @@ func (l LeafSegregated) Delete(c *Config, page []byte, sc *Scratch, key []byte, 
 		if ve != nil {
 			freed = append(freed, *ve)
 		}
+		extCnt := ExtentCount(page)
+		if extCnt < len(freed) {
+			return nil, false, errSegShape
+		}
 		sz := 5 + kl
 		shiftData(c, page, off+sz, dataEnd, -sz, j+1)
 		removeGroupSlot(c, page, j)
-		putHeader(page, pageCount(page)-1, nR-1, dataEnd-sz)
+		putHeader(page, pageCount(page)-1, nR-1, dataEnd-sz, extCnt-len(freed))
 		nR--
 		if nR == 0 {
 			putVBase(page, 0)
@@ -722,6 +727,10 @@ func (l LeafSegregated) Delete(c *Config, page []byte, sc *Scratch, key []byte, 
 		r := getValExt(page[voffDel:])
 		freed = append(freed, r)
 	}
+	extCnt := ExtentCount(page)
+	if extCnt < len(freed) {
+		return nil, false, errSegShape
+	}
 	slotRemoved := false
 
 	// Key region.
@@ -730,7 +739,7 @@ func (l LeafSegregated) Delete(c *Config, page []byte, sc *Scratch, key []byte, 
 		sz := cu.end - cu.off
 		shiftData(c, page, cu.end, dataEnd, -sz, j+1)
 		removeGroupSlot(c, page, j)
-		putHeader(page, pageCount(page)-1, nR-1, dataEnd-sz)
+		putHeader(page, pageCount(page)-1, nR-1, dataEnd-sz, extCnt-len(freed))
 		slotRemoved = true
 		nR--
 		if nR == 0 {
@@ -753,14 +762,14 @@ func (l LeafSegregated) Delete(c *Config, page []byte, sc *Scratch, key []byte, 
 		shiftData(c, page, cu.end, dataEnd, delta, j+1)
 		copy(page[start:], nb)
 		bumpRestartCnt(c, page, j, -1)
-		putHeader(page, pageCount(page)-1, nR, dataEnd+delta)
+		putHeader(page, pageCount(page)-1, nR, dataEnd+delta, extCnt-len(freed))
 		sc.nb = nb[:0]
 
 	case cu.idx == cnt-1:
 		sz := cu.end - cu.off
 		shiftData(c, page, cu.end, dataEnd, -sz, j+1)
 		bumpRestartCnt(c, page, j, -1)
-		putHeader(page, pageCount(page)-1, nR, dataEnd-sz)
+		putHeader(page, pageCount(page)-1, nR, dataEnd-sz, extCnt-len(freed))
 
 	default:
 		start := cu.off
@@ -778,7 +787,7 @@ func (l LeafSegregated) Delete(c *Config, page []byte, sc *Scratch, key []byte, 
 		shiftData(c, page, cu.end, dataEnd, delta, j+1)
 		copy(page[start:], nb)
 		bumpRestartCnt(c, page, j, -1)
-		putHeader(page, pageCount(page)-1, nR, dataEnd+delta)
+		putHeader(page, pageCount(page)-1, nR, dataEnd+delta, extCnt-len(freed))
 		sc.nb = nb[:0]
 	}
 
@@ -873,7 +882,7 @@ func (l LeafSegregated) Insert(c *Config, page []byte, sc *Scratch, e Entry, tc 
 		shiftData(c, page, cu.end, dataEnd, delta, 1)
 		copy(page[start:], nb)
 		bumpRestartCnt(c, page, 0, 1)
-		putHeader(page, pageCount(page)+1, nR, dataEnd+delta)
+		putHeader(page, pageCount(page)+1, nR, dataEnd+delta, ExtentCount(page)+b2i(e.ValExt != nil))
 		sc.nb = nb[:0]
 		segOpenValueHole(page, content, voffAt, vb)
 		widenSuffixBoundsEntry(c, page, e)
@@ -927,7 +936,7 @@ func (l LeafSegregated) Insert(c *Config, page []byte, sc *Scratch, e Entry, tc 
 	shiftData(c, page, spliceEnd, dataEnd, delta, j+1)
 	copy(page[start:], nb)
 	bumpRestartCnt(c, page, j, 1)
-	putHeader(page, pageCount(page)+1, nR, dataEnd+delta)
+	putHeader(page, pageCount(page)+1, nR, dataEnd+delta, ExtentCount(page)+b2i(e.ValExt != nil))
 	sc.nb = nb[:0]
 	segOpenValueHole(page, content, voffAt, vb)
 	widenSuffixBoundsEntry(c, page, e)

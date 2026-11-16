@@ -46,7 +46,7 @@ func (db *DB) Snapshot() (*Snapshot, error) {
 	if err := db.p.Faulted(); err != nil {
 		return nil, err
 	}
-	s, stripe := pinSnap(db.committed.Load)
+	s, stripe := pinSnap(&db.committed)
 	db.snapGate.Add(1)
 	return &Snapshot{db: db, s: s, stripe: stripe}, nil
 }

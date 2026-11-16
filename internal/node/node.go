@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math/bits"
+	"slices"
 	"unsafe"
 
 	"github.com/zeebo/xxh3"
@@ -124,7 +125,7 @@ const (
 	//	[6:8]   DataEnd  u16
 	//	[8:10]  leaves: VBase u16 (segregated; 0 when emptied)
 	//	        branches: CellTop u16 (plain; 0 when empty)
-	//	[10:12] reserved u16
+	//	[10:12] leaves: ExtentCount u16 | branches/sidecars: 0 u16
 	headerSize = 12
 
 	// suffixBoundsSize is the per-page min/max pair over the bound regions
@@ -322,6 +323,16 @@ func getKeyExt(src []byte) KeyExtentRef {
 // inside its offsets' 15-bit domain (segbHeapMax): 2 x (T + 12) <=
 // segbHeapMax, the binding term only above 32 KiB nodes. An undeclared
 // side (Config.LeafType or BranchType zero) takes every layout's term.
+// LeafTypes returns the canonical enumeration of leaf page type bytes.
+func LeafTypes() [2]byte {
+	return [2]byte{PageLeafInterleaved, PageLeafSegregated}
+}
+
+// BranchTypes returns the canonical enumeration of branch page type bytes.
+func BranchTypes() [3]byte {
+	return [3]byte{PageBranchPlain, PageBranchSegBase, PageBranchSegBuffer}
+}
+
 func DeriveInlineT(c *Config) int {
 	t := 1 << 30
 	fit := func(usable, perEntryOverhead int) {
@@ -329,8 +340,10 @@ func DeriveInlineT(c *Config) int {
 			t = v
 		}
 	}
-	anyLeaf := c.LeafType != PageLeafInterleaved && c.LeafType != PageLeafSegregated
-	anyBranch := c.BranchType != PageBranchPlain && c.BranchType != PageBranchSegBase && c.BranchType != PageBranchSegBuffer
+	lt := LeafTypes()
+	bt := BranchTypes()
+	anyLeaf := !slices.Contains(lt[:], c.LeafType)
+	anyBranch := !slices.Contains(bt[:], c.BranchType)
 	leafUsable := c.contentEnd() - c.contentStart()
 	if anyLeaf || c.LeafType == PageLeafInterleaved {
 		fit(leafUsable, 7+12+16+restartSize)
@@ -389,7 +402,7 @@ type leaf interface {
 	DecodeAll(c *Config, page []byte, kb *[]byte, sink func(k, v []byte, ke *KeyExtentRef, ve *ExtentRef)) error
 	SeekGroup(c *Config, page []byte, key []byte, tc TailCompare) (int, error)
 	DecodeGroup(c *Config, page []byte, j int, kb *[]byte, sink func(k, v []byte, ke *KeyExtentRef, ve *ExtentRef)) error
-	VersionRunEnd(c *Config, page []byte, j int, prefix []byte, curLen int) (idx int, all bool, err error)
+	VersionRunEnd(c *Config, page []byte, j int, key []byte) (idx int, all bool, err error)
 }
 
 // cmpOvf orders a stored overflow key (resident bytes + extent ref)
@@ -669,10 +682,22 @@ func vbase(p []byte) int            { return int(le.Uint16(p[8:])) }
 func putVBase(p []byte, v int)      { le.PutUint16(p[8:], uint16(v)) }
 func putPageType(p []byte, t byte)  { p[0] = t }
 
-func putHeader(p []byte, count, restarts, dataEnd int) {
+// ExtentCount reads header slot [10:12] (leaf overflow extent reference
+// count; zero on branches and sidecars).
+func ExtentCount(p []byte) int { return int(le.Uint16(p[10:])) }
+
+func b2i(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+func putHeader(p []byte, count, restarts, dataEnd, extCount int) {
 	le.PutUint16(p[2:], uint16(count))
 	le.PutUint16(p[4:], uint16(restarts))
 	le.PutUint16(p[6:], uint16(dataEnd))
+	le.PutUint16(p[10:], uint16(extCount))
 }
 
 // Restart-table accessors. The table lives at descending addresses from

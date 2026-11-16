@@ -50,11 +50,11 @@ type Leaf interface {
 	SeekGroup(c *node.Config, page []byte, key []byte, tc node.TailCompare) (int, error)
 	DecodeGroup(c *node.Config, page []byte, j int, kb *[]byte, sink func(k, v []byte, ke *node.KeyExtentRef, ve *node.ExtentRef)) error
 	// VersionRunEnd reports how far group j continues a version run of
-	// the logical key (prefix, curLen) from headers alone: idx is the
-	// first in-group index that is not such a version, all reports the
-	// whole group is. Conservative at overflow restarts (not-a-version);
-	// the caller decodes the landing group and re-checks.
-	VersionRunEnd(c *node.Config, page []byte, j int, prefix []byte, curLen int) (idx int, all bool, err error)
+	// full key from headers alone: idx is the first in-group index that
+	// is not such a version, all reports the whole group is.
+	// Conservative at overflow restarts (not-a-version); the caller
+	// decodes the landing group and re-checks.
+	VersionRunEnd(c *node.Config, page []byte, j int, key []byte) (idx int, all bool, err error)
 	// RemapExtents rewrites every remapped extent head id in place on
 	// a writable page — geometry untouched; the maintenance tier's
 	// relocation primitive.

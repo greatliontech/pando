@@ -1,8 +1,0 @@
-# proto-file: proto/stipulator/v1/records.proto
-# proto-message: stipulator.v1.Gap
-
-requirement_id: "REQ-format-leaf-extent-count"
-reason: "leaf ExtentCount header maintenance and O(1) extent-free leaf skip land in Chunk 2 (docs/plans/unified-engine.md 2.3)"
-content_hash: "00ae02377f282969489c288d80793049755e313ad196a7b06c86ca779884730b"
-source_hash: "aaea38ae4f3372d86e64d1b07ef9d353a4d07d821e9cefdbd90d700b7002ee4e"
-lands { manual { condition: "leaf ExtentCount implemented and bound" contradicted: true } }

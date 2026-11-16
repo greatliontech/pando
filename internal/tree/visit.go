@@ -74,6 +74,10 @@ type visitFuncs struct {
 	// rejects fails the walk with its verdict: the drop walk retires
 	// everything or nothing.
 	judge bool
+	// validate runs full layout structural validation (Validate /
+	// ValidateSidecar) on every accepted node and sidecar frame — the
+	// scrub walk's structural check even when page checksums are off.
+	validate bool
 }
 
 // visit walks the subtree at id, dispatching every element to f. The
@@ -129,7 +133,12 @@ func (t *Tree) visitRec(id node.UnitID, depth int, f *visitFuncs) error {
 	// still parses (the scrub surfaces every fault it can reach); a
 	// walk without a hook fails with the verdict (the drop retires
 	// nothing, the sweep marks nothing).
+	reported := false
 	malformed := func(err error) error {
+		if reported {
+			return nil
+		}
+		reported = true
 		v := t.verdict(id, err)
 		decide := f.malformed
 		if decide == nil {
@@ -141,6 +150,17 @@ func (t *Tree) visitRec(id node.UnitID, depth int, f *visitFuncs) error {
 		return v
 	}
 	if isLeaf {
+		if f.validate {
+			if err := t.leaf.Validate(&t.cfg, b); err != nil {
+				if err := malformed(err); err != nil {
+					return err
+				}
+				if f.leave != nil {
+					f.leave(id)
+				}
+				return nil
+			}
+		}
 		if err := t.leaf.ExtentRefs(&t.cfg, b, f.keyExt, f.valExt); err != nil {
 			if err := malformed(err); err != nil {
 				return err
@@ -152,6 +172,17 @@ func (t *Tree) visitRec(id node.UnitID, depth int, f *visitFuncs) error {
 			f.leave(id)
 		}
 		return nil
+	}
+	if f.validate {
+		if err := t.branch.Validate(&t.cfg, b); err != nil {
+			if err := malformed(err); err != nil {
+				return err
+			}
+			if f.leave != nil {
+				f.leave(id)
+			}
+			return nil
+		}
 	}
 	if t.bb != nil && (f.sidecar != nil || f.verdict != nil) {
 		// The whole chain, newest-first: a walk that reported only the
@@ -171,6 +202,7 @@ func (t *Tree) visitRec(id node.UnitID, depth int, f *visitFuncs) error {
 		}
 		if has {
 			hooks := chainHooks{judge: f.judge}
+			var sideErr error
 			if f.judge {
 				// A retiring walk sees a chain page only once its
 				// frame is judged and accepted: a rejected page is
@@ -187,7 +219,20 @@ func (t *Tree) visitRec(id node.UnitID, depth int, f *visitFuncs) error {
 			} else {
 				hooks.visit = f.sidecar
 				hooks.page = func(sid node.UnitID, sb []byte) bool {
-					return f.verdict == nil || f.verdict(sid, sb) == nil
+					if f.verdict != nil && f.verdict(sid, sb) != nil {
+						return false
+					}
+					if f.validate {
+						if err := node.ValidateSidecar(&t.cfg, sb); err != nil {
+							v := t.verdict(sid, err)
+							if f.unreadable != nil && f.unreadable(sid, v) {
+								return false
+							}
+							sideErr = v
+							return false
+						}
+					}
+					return true
 				}
 			}
 			if f.unreadable != nil {
@@ -208,6 +253,9 @@ func (t *Tree) visitRec(id node.UnitID, depth int, f *visitFuncs) error {
 					return t.verdict(id, err)
 				}
 				return err
+			}
+			if sideErr != nil {
+				return sideErr
 			}
 		}
 	}

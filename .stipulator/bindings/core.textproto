@@ -138,7 +138,7 @@ bindings {
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/tree.Tree.leafPivot"
   role: BINDING_ROLE_IMPLEMENTS
-  shape_hash: "2a72c42e287c7cf53d7d6bea6cef2e05728788df75a90f461aba65922cf5e29c"
+  shape_hash: "b4135d793434dc36069c3ac3f77ecc20dc073856d94d47a65773ca69b6c0764e"
 }
 
 bindings {
@@ -1028,4 +1028,14 @@ bindings {
   symbol: "github.com/greatliontech/pando.TestArbitraryByteTreeNamesAccepted"
   role: BINDING_ROLE_TESTS
   shape_hash: "9d7e7751f3bde7c95946346fb06171051a1cb9587d4b8dbf9f8b3b6107d49225"
+}
+
+bindings {
+  requirement_id: "REQ-core-zero-copy"
+  content_hash: "a8a2555cf66ef8f78763ce05631639a39a781d0988e36caab62c0c98686286b0"
+  source_hash: "a2b947795f0a7f792a6452a1dd971bfe59e7df2de86a34fc7f943a08c8f8401d"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestWarmViewZeroAllocs"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "905d566b4ffc67213689a7b6230303ce4c25aae4da690ee63c81ae9c83b50d4f"
 }

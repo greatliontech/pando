@@ -590,3 +590,57 @@ func TestLoadOverflowReplaceRetiresOnce(t *testing.T) {
 		}
 	}
 }
+
+// TestLoadAvoidsIntraLogicalKeySeparators verifies that Tree.Load
+// chooses distinct-logical-key leaf boundaries in both addEntry (inline
+// values) and finish (ValExt entries whose raw size stays below target
+// until finish flushes level 0), falling back cleanly when one logical
+// key's versions fill an entire leaf.
+func TestLoadAvoidsIntraLogicalKeySeparators(t *testing.T) {
+	const w = 13
+	suffix := func(v int) string {
+		var b [w]byte
+		for i := w - 1; i >= 0; i-- {
+			b[i] = byte(v)
+			v >>= 8
+		}
+		return string(b[:])
+	}
+	for _, valSize := range []int{48, 3000} {
+		t.Run(fmt.Sprintf("val=%d", valSize), func(t *testing.T) {
+			cfg := node.Config{PageSize: 4096, GroupTarget: 8, SuffixWidth: w, Checksums: true}
+			mp := newMemPager()
+			tr := NewWriter(cfg, node.LeafSegregated{}, node.BranchSegregated{}, 0, mp, nil)
+			val := strings.Repeat("V", valSize)
+			m := map[string]string{}
+			for lk := 0; lk < 60; lk++ {
+				p := fmt.Sprintf("/db/1/c/2/d/%08d", lk) // 20-byte logical prefix
+				for v := 0; v < 5; v++ {
+					m[p+suffix(v)] = val
+				}
+			}
+			if err := tr.Load(sortedSource(m)); err != nil {
+				t.Fatal(err)
+			}
+			var walk func(id node.UnitID)
+			walk = func(id node.UnitID) {
+				b := tr.r.Run(id, tr.runUnits)
+				if node.TypeOf(b) == tr.leaf.Type() {
+					return
+				}
+				var kb []byte
+				if err := tr.branch.DecodeAll(&tr.cfg, b, &kb, func(s node.Sep) {
+					if len(s.Key) > 20 {
+						t.Fatalf("Load promoted suffix-bearing separator len %d (%x)", len(s.Key), s.Key)
+					}
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if err := tr.branch.Children(&tr.cfg, b, walk); err != nil {
+					t.Fatal(err)
+				}
+			}
+			walk(tr.Root())
+		})
+	}
+}

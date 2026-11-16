@@ -306,9 +306,8 @@ func openOSVFS(path string, create bool, hooks osHooks) (*osVFS, error) {
 	// closes.
 	fail := func(err error) (*osVFS, error) {
 		if create {
-			if rerr := v.Remove(); rerr != nil {
-				err = errors.Join(err, fmt.Errorf("pager: removing the refused creation: %w", rerr))
-			}
+			undoCreate(v, f.Close, &err)
+			return nil, err
 		}
 		f.Close()
 		return nil, err

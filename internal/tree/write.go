@@ -101,7 +101,7 @@ func (t *Tree) descendWrite(key []byte) (path []level, leafBuf []byte, leafID no
 		if isLeaf {
 			return t.path, buf, id, rightmost, nil
 		}
-		idx, child, err := t.branch.DescendIdx(&t.cfg, buf, key, t.tc)
+		idx, child, err := t.branch.DescendIdx(&t.cfg, buf, key, t.tcFn)
 		if err != nil {
 			return nil, nil, 0, false, t.verdict(id, err)
 		}
@@ -155,7 +155,7 @@ func (t *Tree) appendFast(key, val []byte) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if ok, err := t.leaf.Insert(&t.cfg, leafBuf, &t.sc, e, t.tc); err != nil {
+	if ok, err := t.leaf.Insert(&t.cfg, leafBuf, &t.sc, e, t.tcFn); err != nil {
 		return false, t.verdict(t.wcLeafID, err)
 	} else if ok {
 		if err := t.checkTC(); err != nil {
@@ -282,7 +282,7 @@ func (t *Tree) putPlain(key, val []byte) error {
 // went deep.
 func (t *Tree) upsertLeaf(path []level, leafBuf []byte, leafID node.UnitID, rightEdge bool, e node.Entry, key []byte) (node.UnitID, bool, bool, error) {
 	// Upsert: remove an existing entry first; Delete reports absence.
-	freed, replaced, err := t.leaf.Delete(&t.cfg, leafBuf, &t.sc, key, t.tc)
+	freed, replaced, err := t.leaf.Delete(&t.cfg, leafBuf, &t.sc, key, t.tcFn)
 	if err != nil {
 		return leafID, false, false, t.verdict(leafID, err)
 	}
@@ -292,7 +292,7 @@ func (t *Tree) upsertLeaf(path []level, leafBuf []byte, leafID node.UnitID, righ
 	if replaced {
 		t.retireFreed(freed)
 	}
-	if ok, err := t.leaf.Insert(&t.cfg, leafBuf, &t.sc, e, t.tc); err != nil {
+	if ok, err := t.leaf.Insert(&t.cfg, leafBuf, &t.sc, e, t.tcFn); err != nil {
 		return leafID, false, false, t.verdict(leafID, err)
 	} else if ok {
 		if err := t.checkTC(); err != nil {
@@ -335,7 +335,7 @@ func (t *Tree) upsertLeaf(path []level, leafBuf []byte, leafID node.UnitID, righ
 // strand half-full pages.
 func (t *Tree) splitLeaf(leafID node.UnitID, page []byte, e node.Entry, rightEdge bool) (up *node.Sep, appendedLast bool, err error) {
 	cfg := &t.cfg
-	ents, err := node.MergedEntries(cfg, t.leaf, page, &t.sc, &e, t.tc)
+	ents, err := node.MergedEntries(cfg, t.leaf, page, &t.sc, &e, t.tcFn)
 	if err != nil {
 		return nil, false, t.verdict(leafID, err)
 	}
@@ -361,28 +361,56 @@ func (t *Tree) splitLeaf(leafID node.UnitID, page []byte, e node.Entry, rightEdg
 	// target while the whole set fit in place. On-disk group counts are
 	// explicit, so pages built with larger groups are ordinary pages.
 	var k int
-	bcfg := *cfg
+	var bcfg node.Config
 	t.lcps = node.AdjacentLCPs(t.lcps, ents) // every candidate's deltas are these pairs; pay them once
 	lcps := t.lcps
-	for {
-		kmax = min(kmax, n-1)
-		if kk, ok := t.leafPivot(&bcfg, ents, lcps, kmax, rightEdge); ok {
-			k = kk
-			break
+	kmaxInit := kmax
+	searchEscalating := func(distinctLogical bool) (int, node.Config, bool, error) {
+		bc := *cfg
+		km := kmaxInit
+		for {
+			km = min(km, n-1)
+			kk, ok, err := t.leafPivotMode(&bc, ents, lcps, km, rightEdge, distinctLogical)
+			if err != nil {
+				return 0, bc, false, err
+			}
+			if ok {
+				return kk, bc, true, nil
+			}
+			if bc.GroupTarget >= node.GroupCap(cfg) {
+				return 0, bc, false, nil
+			}
+			bc.GroupTarget = min(bc.GroupTarget*2, node.GroupCap(cfg))
+			t.splitEscalations++
+			// A set that would fit ONE page at the escalated cadence still
+			// splits: absorbing it here would be an untested silent rewrite
+			// of the hot path for a state no measured workload reaches —
+			// the cost is one legal half-full sibling.
+			km = t.leaf.Fit(&bc, ents, lcps)
 		}
-		if bcfg.GroupTarget >= node.GroupCap(cfg) {
+	}
+	var ok bool
+	if cfg.SuffixWidth > 0 {
+		escBefore := t.splitEscalations
+		k, bcfg, ok, err = searchEscalating(true)
+		if err != nil {
+			return nil, false, err
+		}
+		if !ok {
+			t.splitEscalations = escBefore
+		}
+	}
+	if !ok {
+		k, bcfg, ok, err = searchEscalating(false)
+		if err != nil {
+			return nil, false, err
+		}
+		if !ok {
 			// Beyond the cap the in-place path could not have produced
 			// the set either: loud, not silent, if analysis is wrong.
 			return nil, false, fmt.Errorf("%w: leaf split found no feasible pivot (%d entries, kmax %d)",
-				ErrCorrupt, n, kmax)
+				ErrCorrupt, n, min(t.leaf.Fit(&bcfg, ents, lcps), n-1))
 		}
-		bcfg.GroupTarget = min(bcfg.GroupTarget*2, node.GroupCap(cfg))
-		t.splitEscalations++
-		// A set that would fit ONE page at the escalated cadence still
-		// splits: absorbing it here would be an untested silent rewrite
-		// of the hot path for a state no measured workload reaches —
-		// the cost is one legal half-full sibling.
-		kmax = t.leaf.Fit(&bcfg, ents, lcps)
 	}
 	rid, rbuf := t.allocNode(kindLeaf)
 	if t.leaf.Build(&bcfg, page, ents[:k]) != k {
@@ -440,27 +468,102 @@ func (t *Tree) buildLeafDense(page []byte, ents []node.Entry) error {
 // the first probe where splits are common (the balanced pivot fits)
 // and is bounded by kmax where nothing fits and the caller escalates.
 // ok is false when no k is feasible.
-func (t *Tree) leafPivot(cfg *node.Config, ents []node.Entry, lcps []int, kmax int, rightEdge bool) (int, bool) {
+// sameLogicalEntries reports whether adjacent split-candidate entries a
+// and b belong to the same logical key under cfg.SuffixWidth. Entries
+// from MergedEntries may carry either resident-only overflow keys
+// (decoded from page) or full-length overflow keys (the inserted entry),
+// so total length derives from KeyExt.Len when present, and extents are
+// materialized only when resident prefixes tie and the logical prefix
+// extends past resident bytes.
+func (t *Tree) sameLogicalEntries(cfg *node.Config, a, b node.Entry) (bool, error) {
+	w := cfg.SuffixWidth
+	if w <= 0 {
+		return false, nil
+	}
+	la := len(a.Key)
+	if a.KeyExt != nil {
+		la = int(a.KeyExt.Len)
+	}
+	lb := len(b.Key)
+	if b.KeyExt != nil {
+		lb = int(b.KeyExt.Len)
+	}
+	if la != lb || la < w {
+		return false, nil
+	}
+	pl := la - w
+	res := min(pl, min(len(a.Key), len(b.Key)))
+	if !bytes.Equal(a.Key[:res], b.Key[:res]) {
+		return false, nil
+	}
+	if pl <= len(a.Key) && pl <= len(b.Key) {
+		return true, nil
+	}
+	ka, err := t.materialize(a)
+	if err != nil {
+		return false, err
+	}
+	kb, err := t.materialize(b)
+	if err != nil {
+		return false, err
+	}
+	return node.SameLogicalKey(ka, kb, w), nil
+}
+
+func (t *Tree) leafPivot(cfg *node.Config, ents []node.Entry, lcps []int, kmax int, rightEdge bool) (int, bool, error) {
+	if cfg.SuffixWidth > 0 {
+		if k, ok, err := t.leafPivotMode(cfg, ents, lcps, kmax, rightEdge, true); err != nil || ok {
+			return k, ok, err
+		}
+	}
+	return t.leafPivotMode(cfg, ents, lcps, kmax, rightEdge, false)
+}
+
+func (t *Tree) leafPivotMode(cfg *node.Config, ents []node.Entry, lcps []int, kmax int, rightEdge, distinctLogical bool) (int, bool, error) {
 	n := len(ents)
-	fits := func(k int) bool { return t.leaf.Fit(cfg, ents[k:], lcps[k:]) == n-k }
-	if rightEdge {
-		for k := kmax; k >= 1; k-- {
-			if fits(k) {
-				return k, true
+	accept := func(k int) (bool, error) {
+		if distinctLogical {
+			same, err := t.sameLogicalEntries(cfg, ents[k-1], ents[k])
+			if err != nil || same {
+				return false, err
 			}
 		}
-		return 0, false
+		return t.leaf.Fit(cfg, ents[k:], lcps[k:]) == n-k, nil
+	}
+	if rightEdge {
+		for k := kmax; k >= 1; k-- {
+			ok, err := accept(k)
+			if err != nil {
+				return 0, false, err
+			}
+			if ok {
+				return k, true, nil
+			}
+		}
+		return 0, false, nil
 	}
 	kb := t.balancedPivot(ents, 1, kmax)
 	for d := 0; kb+d <= kmax || kb-d >= 1; d++ {
-		if kb+d <= kmax && fits(kb+d) {
-			return kb + d, true
+		if kb+d <= kmax {
+			ok, err := accept(kb + d)
+			if err != nil {
+				return 0, false, err
+			}
+			if ok {
+				return kb + d, true, nil
+			}
 		}
-		if d > 0 && kb-d >= 1 && fits(kb-d) {
-			return kb - d, true
+		if d > 0 && kb-d >= 1 {
+			ok, err := accept(kb - d)
+			if err != nil {
+				return 0, false, err
+			}
+			if ok {
+				return kb - d, true, nil
+			}
 		}
 	}
-	return 0, false
+	return 0, false, nil
 }
 
 // weightedMedian is the one halving walk behind both split pivots: the
@@ -671,7 +774,7 @@ func (t *Tree) pushSep(path []level, li int, s node.Sep) (deep bool, err error) 
 		return true, nil
 	}
 	lv := &path[li]
-	if ok, err := t.branch.InsertSep(&t.cfg, lv.buf, s, t.tc); err != nil {
+	if ok, err := t.branch.InsertSep(&t.cfg, lv.buf, s, t.tcFn); err != nil {
 		return false, t.verdict(lv.id, err)
 	} else if ok {
 		return false, t.checkTC()
@@ -701,7 +804,7 @@ func (t *Tree) pushSep(path []level, li int, s node.Sep) (deep bool, err error) 
 // marked cells) or splice-level space runs out while a fresh encode
 // still fits.
 func (t *Tree) rebuildInsertSep(id node.UnitID, page []byte, s node.Sep) (bool, error) {
-	seps, err := node.MergedSeps(&t.cfg, t.branch, page, &t.sc, &s, t.tc)
+	seps, err := node.MergedSeps(&t.cfg, t.branch, page, &t.sc, &s, t.tcFn)
 	if err != nil {
 		return false, t.verdict(id, err)
 	}
@@ -748,7 +851,7 @@ func (t *Tree) rebuildBranch(id node.UnitID, page []byte, seps []node.Sep, p0 no
 // new sibling.
 func (t *Tree) splitBranch(id node.UnitID, page []byte, s node.Sep) (node.Sep, error) {
 	cfg := &t.cfg
-	seps, err := node.MergedSeps(cfg, t.branch, page, &t.sc, &s, t.tc)
+	seps, err := node.MergedSeps(cfg, t.branch, page, &t.sc, &s, t.tcFn)
 	if err != nil {
 		return node.Sep{}, t.verdict(id, err)
 	}
@@ -879,7 +982,7 @@ func (t *Tree) delPlain(key []byte) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	freed, ok, err := t.leaf.Delete(&t.cfg, leafBuf, &t.sc, key, t.tc)
+	freed, ok, err := t.leaf.Delete(&t.cfg, leafBuf, &t.sc, key, t.tcFn)
 	if err != nil {
 		return false, t.verdict(leafID, err)
 	}
@@ -915,7 +1018,7 @@ func (t *Tree) contains(key []byte) (bool, error) {
 			return false, err
 		}
 		if isLeaf {
-			_, _, ok, err := t.leaf.Search(&t.cfg, b, key, &t.kb, t.tc)
+			_, _, ok, err := t.leaf.Search(&t.cfg, b, key, &t.kb, t.tcFn)
 			if err != nil {
 				return false, t.verdict(id, err)
 			}
@@ -924,7 +1027,7 @@ func (t *Tree) contains(key []byte) (bool, error) {
 			}
 			return ok, nil
 		}
-		next, err := t.branch.Descend(&t.cfg, b, key, t.tc)
+		next, err := t.branch.Descend(&t.cfg, b, key, t.tcFn)
 		if err != nil {
 			return false, t.verdict(id, err)
 		}
@@ -954,7 +1057,7 @@ func (t *Tree) removeEmpty(path []level, emptyID node.UnitID) error {
 	if err := t.quiescentBranch(lv.buf, "branch collapse over"); err != nil {
 		return err
 	}
-	seps, err := node.MergedSeps(&t.cfg, t.branch, lv.buf, &t.sc, nil, t.tc)
+	seps, err := node.MergedSeps(&t.cfg, t.branch, lv.buf, &t.sc, nil, t.tcFn)
 	if err != nil {
 		return t.verdict(lv.id, err)
 	}

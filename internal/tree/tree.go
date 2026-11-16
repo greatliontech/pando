@@ -86,13 +86,15 @@ type Tree struct {
 	// the residue durable.
 	poisoned error
 
-	sc      node.Scratch
-	kb      []byte        // key-reconstruction buffer for searches
-	path    []level       // write-descent scratch
-	sc2kids []node.UnitID // bounds-recompute scratch
-	jbufs   [][]byte      // judged-frame copies, one per walk depth (judgedPage)
-	sbuf    []byte        // the judged sidecar copy under a judging walk
-	tcErr   error         // a parked fault: a comparator's extent read, a retirement's run (park)
+	sc           node.Scratch
+	kb           []byte           // key-reconstruction buffer for searches
+	path         []level          // write-descent scratch
+	sc2kids      []node.UnitID    // bounds-recompute scratch
+	chainScratch []node.ChainPage // sidecar-chain read scratch
+	jbufs        [][]byte         // judged-frame copies, one per walk depth (judgedPage)
+	sbuf         []byte           // the judged sidecar copy under a judging walk
+	tcFn         node.TailCompare // cached t.tc method value (0-alloc comparator argument)
+	tcErr        error            // a parked fault: a comparator's extent read, a retirement's run (park)
 	// skip, while a lenient drop walks, takes what the walk cannot
 	// vouch for in place of park: the page or run head, the units it
 	// names that go unretired, and the verdict (DropLenient).
@@ -126,7 +128,13 @@ type Tree struct {
 	// edge key is an overflow form: truncated resident bounds cannot
 	// prove containment.
 	hintBounds     bool
+	hintFirst      bool
+	hintLoOK       bool
+	hintHiOK       bool
 	hintLo, hintHi []byte
+	hintLoSink     func(k, v []byte, ke *node.KeyExtentRef, ve *node.ExtentRef)
+	hintHiSink     func(k, v []byte, ke *node.KeyExtentRef, ve *node.ExtentRef)
+	chainSink      func(sid node.UnitID, sb []byte) bool
 
 	// The rightmost write cache: after a write descent that took the
 	// rightmost pointer at every level, an append (key strictly above
@@ -208,10 +216,29 @@ func (t *Tree) ResetReader(cfg node.Config, leaf Leaf, branch Branch, root node.
 	t.r, t.w = r, nil
 	t.inlineT = cfg.InlineThreshold()
 	t.runUnits = cfg.FrameUnits()
+	if t.tcFn == nil {
+		t.tcFn = t.tc
+		t.hintLoSink = t.onHintLo
+		t.hintHiSink = t.onHintHi
+		t.chainSink = t.onChainPage
+	}
 	t.poisoned, t.tcErr, t.dirty = nil, nil, false
 	t.wcValid, t.hintBounds = false, false
 	t.units = nil
 	t.gen++ // outstanding cursors on the previous state die
+}
+
+// ReleasePages scrubs borrowed page and slab slices retained in scratch
+// backing arrays before t returns to a transaction pool.
+func (t *Tree) ReleasePages() {
+	clear(t.chainScratch[:cap(t.chainScratch)])
+	t.chainScratch = t.chainScratch[:0]
+	clear(t.path[:cap(t.path)])
+	t.path = t.path[:0]
+	clear(t.wcPath[:cap(t.wcPath)])
+	t.wcPath = t.wcPath[:0]
+	t.wcValid = false
+	t.r, t.w = nil, nil
 }
 
 // UnitCounters is a tree's write-attribution counter set: the
@@ -675,7 +702,7 @@ func (t *Tree) getPlain(key []byte) (val []byte, ok bool, err error) {
 				t.hintBounds = false
 			}
 			t.hintID, t.hintGen = id, t.gen
-			v, ve, ok, err := t.leaf.Search(&t.cfg, b, key, &t.kb, t.tc)
+			v, ve, ok, err := t.leaf.Search(&t.cfg, b, key, &t.kb, t.tcFn)
 			if err != nil {
 				return nil, false, t.verdict(id, err)
 			}
@@ -694,7 +721,7 @@ func (t *Tree) getPlain(key []byte) (val []byte, ok bool, err error) {
 			}
 			return v, true, nil
 		}
-		next, err := t.branch.Descend(&t.cfg, b, key, t.tc)
+		next, err := t.branch.Descend(&t.cfg, b, key, t.tcFn)
 		if err != nil {
 			return nil, false, t.verdict(id, err)
 		}
@@ -724,7 +751,7 @@ func (t *Tree) hintProbe(key []byte) (val []byte, ve *node.ExtentRef, ok, absent
 			return nil, nil, false, false
 		}
 	}
-	v, ve, found, err := t.leaf.Search(&t.cfg, b, key, &t.kb, t.tc)
+	v, ve, found, err := t.leaf.Search(&t.cfg, b, key, &t.kb, t.tcFn)
 	if err != nil {
 		// A verdict on the hinted page reports a miss like every other
 		// probe failure: the full descent re-reads the page and
@@ -756,6 +783,19 @@ func (t *Tree) hintProbe(key []byte) (val []byte, ve *node.ExtentRef, ok, absent
 	return nil, nil, false, false
 }
 
+func (t *Tree) onHintLo(k, _ []byte, ke *node.KeyExtentRef, _ *node.ExtentRef) {
+	if t.hintFirst {
+		t.hintLo = append(t.hintLo[:0], k...)
+		t.hintLoOK = ke == nil
+		t.hintFirst = false
+	}
+}
+
+func (t *Tree) onHintHi(k, _ []byte, ke *node.KeyExtentRef, _ *node.ExtentRef) {
+	t.hintHi = append(t.hintHi[:0], k...)
+	t.hintHiOK = ke == nil
+}
+
 // extractHintBounds copies the leaf's first and last stored keys. An
 // overflow edge key leaves the bounds disarmed: its resident bytes
 // cannot bound containment safely.
@@ -764,24 +804,18 @@ func (t *Tree) extractHintBounds(b []byte) {
 	if n == 0 {
 		return
 	}
-	loOK, hiOK := false, false
-	first := true
-	err := t.leaf.DecodeGroup(&t.cfg, b, 0, &t.kb, func(k, v []byte, ke *node.KeyExtentRef, ve *node.ExtentRef) {
-		if first {
-			t.hintLo = append(t.hintLo[:0], k...)
-			loOK = ke == nil
-			first = false
-		}
-	})
+	if t.hintLoSink == nil {
+		t.hintLoSink = t.onHintLo
+		t.hintHiSink = t.onHintHi
+	}
+	t.hintFirst, t.hintLoOK, t.hintHiOK = true, false, false
+	err := t.leaf.DecodeGroup(&t.cfg, b, 0, &t.kb, t.hintLoSink)
 	if err != nil {
 		// A verdict here disarms the bounds; the descent that reads
 		// the page surfaces it.
 		t.hintBounds = false
 		return
 	}
-	err = t.leaf.DecodeGroup(&t.cfg, b, n-1, &t.kb, func(k, v []byte, ke *node.KeyExtentRef, ve *node.ExtentRef) {
-		t.hintHi = append(t.hintHi[:0], k...)
-		hiOK = ke == nil
-	})
-	t.hintBounds = err == nil && loOK && hiOK
+	err = t.leaf.DecodeGroup(&t.cfg, b, n-1, &t.kb, t.hintHiSink)
+	t.hintBounds = err == nil && t.hintLoOK && t.hintHiOK
 }

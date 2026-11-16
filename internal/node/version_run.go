@@ -2,6 +2,25 @@ package node
 
 import "bytes"
 
+// SameLogicalKey reports whether full keys a and b belong to the same
+// logical key under version-suffix width w: equal total length, with
+// equal bytes before the trailing w-byte suffix (or exact byte equality
+// when w <= 0 or len(a) < w, where keys carry no version suffix).
+func SameLogicalKey(a, b []byte, w int) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	pl := logicalPrefixLen(len(a), w)
+	return bytes.Equal(a[:pl], b[:pl])
+}
+
+func logicalPrefixLen(keyLen, w int) int {
+	if w <= 0 || keyLen < w {
+		return keyLen
+	}
+	return keyLen - w
+}
+
 // Version-run skipping from delta headers alone: two entries hold
 // versions of one logical key exactly when their total key lengths are
 // equal and the delta's stored shared-length covers the logical prefix
@@ -10,16 +29,16 @@ import "bytes"
 // The length equality is load-bearing: a longer key can share bytes
 // past another key's logical prefix.
 
-// VersionRunEnd reports how far group g continues a version run of the
-// logical key (prefix, curLen): idx is the in-group index of the first
-// entry that is NOT such a version; all reports the whole group is
-// versions. The group's restart is byte-compared once (a restart stores
-// its full key; an overflow restart is conservatively not-a-version —
-// the caller's decode-and-check handles it); deltas ride the header
-// arithmetic, by induction from the restart: shared >= len(prefix)
+// VersionRunEnd reports how far group g continues a version run of full
+// key: idx is the in-group index of the first entry that is NOT such a
+// version; all reports the whole group is versions. The group's restart
+// is checked via SameLogicalKey once (an overflow restart is
+// conservatively not-a-version — the caller's decode-and-check handles
+// it); deltas ride the header arithmetic by induction from the restart:
+// shared >= logicalPrefixLen(len(key), c.SuffixWidth) with sh+u == len(key)
 // means the entry agrees with its in-run predecessor on every logical
 // prefix byte.
-func (l LeafInterleaved) VersionRunEnd(c *Config, page []byte, g int, prefix []byte, curLen int) (idx int, all bool, err error) {
+func (l LeafInterleaved) VersionRunEnd(c *Config, page []byte, g int, key []byte) (idx int, all bool, err error) {
 	nR, lim, ok := leafTable(c, page)
 	if !ok {
 		return 0, false, errIvlTable
@@ -40,10 +59,11 @@ func (l LeafInterleaved) VersionRunEnd(c *Config, page []byte, g int, prefix []b
 	if !within(off+7, kl, cs, lim) || off+7+kl+vl > lim {
 		return 0, false, errIvlEntry
 	}
-	if flags&entryKeyExt != 0 || kl != curLen || kl < len(prefix) ||
-		!bytes.Equal(page[off+7:off+7+len(prefix)], prefix) {
+	if flags&entryKeyExt != 0 || !SameLogicalKey(page[off+7:off+7+kl], key, c.SuffixWidth) {
 		return 0, false, nil
 	}
+	curLen := len(key)
+	pl := logicalPrefixLen(curLen, c.SuffixWidth)
 	next := off + 7 + kl + vl
 	for i := 1; i < cnt; i++ {
 		if !within(next, 9, cs, lim) {
@@ -55,7 +75,7 @@ func (l LeafInterleaved) VersionRunEnd(c *Config, page []byte, g int, prefix []b
 		if next+9+u+dvl > lim {
 			return 0, false, errIvlEntry
 		}
-		if sh+u != curLen || sh < len(prefix) {
+		if sh+u != curLen || sh < pl {
 			return i, false, nil
 		}
 		next += 9 + u + dvl
@@ -64,7 +84,7 @@ func (l LeafInterleaved) VersionRunEnd(c *Config, page []byte, g int, prefix []b
 }
 
 // VersionRunEnd is the segregated form of the same header walk.
-func (l LeafSegregated) VersionRunEnd(c *Config, page []byte, g int, prefix []byte, curLen int) (idx int, all bool, err error) {
+func (l LeafSegregated) VersionRunEnd(c *Config, page []byte, g int, key []byte) (idx int, all bool, err error) {
 	nR, lim, ok := leafTable(c, page)
 	if !ok {
 		return 0, false, errSegTable
@@ -84,10 +104,11 @@ func (l LeafSegregated) VersionRunEnd(c *Config, page []byte, g int, prefix []by
 	if !within(off+5, kl, cs, lim) {
 		return 0, false, errSegEntry
 	}
-	if flags&entryKeyExt != 0 || kl != curLen || kl < len(prefix) ||
-		!bytes.Equal(page[off+5:off+5+len(prefix)], prefix) {
+	if flags&entryKeyExt != 0 || !SameLogicalKey(page[off+5:off+5+kl], key, c.SuffixWidth) {
 		return 0, false, nil
 	}
+	curLen := len(key)
+	pl := logicalPrefixLen(curLen, c.SuffixWidth)
 	next := off + 5 + kl
 	for i := 1; i < cnt; i++ {
 		if !within(next, 7, cs, lim) {
@@ -98,7 +119,7 @@ func (l LeafSegregated) VersionRunEnd(c *Config, page []byte, g int, prefix []by
 		if next+7+u > lim {
 			return 0, false, errSegEntry
 		}
-		if sh+u != curLen || sh < len(prefix) {
+		if sh+u != curLen || sh < pl {
 			return i, false, nil
 		}
 		next += 7 + u

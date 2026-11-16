@@ -2,6 +2,7 @@ package node
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"slices"
 	"testing"
@@ -239,6 +240,13 @@ func auditLeaf(t *testing.T, cfg *Config, l leaf, page []byte, model []Entry, op
 	}
 	if de := pageDataEnd(page); de != end {
 		t.Fatalf("op %d: DataEnd header %d, walked %d", op, de, end)
+	}
+	wantExts := 0
+	for _, e := range model {
+		wantExts += b2i(e.KeyExt != nil) + b2i(e.ValExt != nil)
+	}
+	if got := ExtentCount(page); got != wantExts {
+		t.Fatalf("op %d: ExtentCount header %d, model implies %d", op, got, wantExts)
 	}
 	if _, ok := l.(LeafSegregated); ok {
 		total := 0
@@ -605,5 +613,144 @@ func TestPageTypeBytesGolden(t *testing.T) {
 	// reads its literal off a store file); its constant is pinned here.
 	if PageOverflowHead != 0x06 {
 		t.Fatalf("overflow head constant %#x, want 0x06", PageOverflowHead)
+	}
+}
+
+func TestSameLogicalKey(t *testing.T) {
+	cases := []struct {
+		a, b string
+		w    int
+		want bool
+	}{
+		{"abc", "abc", -1, true},
+		{"abc", "abd", -1, false},
+		{"abc", "abc", 0, true},
+		{"abc", "abd", 0, false},
+		{"k0\x00\x01", "k0\x01\x02", 2, true},
+		{"k0\x00\x01", "k1\x00\x01", 2, false},
+		{"k\x00\x01", "k\x00\x01\x00", 2, false},
+		{"a", "b", 4, false},
+		{"a", "a", 4, true},
+		{"", "", 4, true},
+		{"", "x", 4, false},
+	}
+	for _, tc := range cases {
+		if got := SameLogicalKey([]byte(tc.a), []byte(tc.b), tc.w); got != tc.want {
+			t.Fatalf("SameLogicalKey(%q, %q, %d) = %v, want %v", tc.a, tc.b, tc.w, got, tc.want)
+		}
+	}
+}
+
+// TestLeafExtentCountAllSpliceArms exercises ExtentCount across Build,
+// group-head ValExt Insert (j < 0), intra-group ValExt Insert (j >= 0),
+// KeyExt rebuild Insert, all 5 Delete arms (overflow singleton, inline
+// singleton, restart promotion, tail delta, mid-group delta, plus
+// emptying the leaf), and ExtentRefs O(1) zero-skip vs count mismatch.
+func TestLeafExtentCountAllSpliceArms(t *testing.T) {
+	for _, l := range leafLayouts() {
+		var w extentWalker = LeafInterleaved{}
+		if TypeOf([]byte{l.Type()}) == PageLeafSegregated {
+			w = LeafSegregated{}
+		}
+		t.Run(leafName(l), func(t *testing.T) {
+			cfg := &Config{PageSize: 4096, GroupTarget: 4, InlineT: 16, Checksums: true}
+			page := make([]byte, cfg.PageSize)
+			var sc Scratch
+			tc := func(KeyExtentRef, []byte) int { return 0 }
+
+			check := func(step string, want int) {
+				t.Helper()
+				if got := ExtentCount(page); got != want {
+					t.Fatalf("%s: ExtentCount = %d, want %d", step, got, want)
+				}
+				if err := validateAny(cfg, page); err != nil {
+					t.Fatalf("%s: Validate = %v", step, err)
+				}
+				seen := 0
+				if err := w.ExtentRefs(cfg, page, func(KeyExtentRef) { seen++ }, func(ExtentRef) { seen++ }); err != nil {
+					t.Fatalf("%s: ExtentRefs = %v", step, err)
+				}
+				if seen != want {
+					t.Fatalf("%s: ExtentRefs visited %d, want %d", step, seen, want)
+				}
+			}
+
+			// Build inline-only group: ExtentCount == 0.
+			l.Build(cfg, page, []Entry{
+				{Key: []byte("d"), Val: []byte("v1")},
+				{Key: []byte("h"), Val: []byte("v2")},
+				{Key: []byte("p"), Val: []byte("v3")},
+			})
+			check("build-inline", 0)
+
+			// j < 0 group-head insert with ValExt -> ExtentCount == 1.
+			ve1 := ExtentRef{Page: 10, Len: 5000}
+			if ok, err := l.Insert(cfg, page, &sc, Entry{Key: []byte("b"), ValExt: &ve1}, tc); err != nil || !ok {
+				t.Fatalf("head insert: %v, %v", ok, err)
+			}
+			check("head-insert-valext", 1)
+
+			// j >= 0 mid-group insert with ValExt -> ExtentCount == 2.
+			ve2 := ExtentRef{Page: 20, Len: 6000}
+			if ok, err := l.Insert(cfg, page, &sc, Entry{Key: []byte("f"), ValExt: &ve2}, tc); err != nil || !ok {
+				t.Fatalf("mid insert: %v, %v", ok, err)
+			}
+			check("mid-insert-valext", 2)
+
+			// Tail delta insert with ValExt -> ExtentCount == 3.
+			ve3 := ExtentRef{Page: 30, Len: 7000}
+			if ok, err := l.Insert(cfg, page, &sc, Entry{Key: []byte("t"), ValExt: &ve3}, tc); err != nil || !ok {
+				t.Fatalf("tail insert: %v, %v", ok, err)
+			}
+			check("tail-insert-valext", 3)
+
+			// KeyExt + ValExt insert (rebuild path) -> ExtentCount == 5.
+			ovfKey := bytes.Repeat([]byte("z"), 24)
+			ke := KeyExtentRef{Page: 40, Len: uint32(len(ovfKey))}
+			ve4 := ExtentRef{Page: 42, Len: 8000}
+			if ok, err := l.Insert(cfg, page, &sc, Entry{Key: ovfKey, KeyExt: &ke, ValExt: &ve4}, tc); err != nil || !ok {
+				t.Fatalf("ovf insert: %v, %v", ok, err)
+			}
+			check("ovf-insert", 5)
+
+			// Corrupt ExtentCount upwards -> ExtentRefs must reject mismatch.
+			bad := cappedPage(page)
+			le.PutUint16(bad[10:], 6)
+			if err := w.ExtentRefs(cfg, bad, func(KeyExtentRef) {}, func(ExtentRef) {}); !errors.Is(err, ErrStructure) {
+				t.Fatalf("ExtentRefs over mismatched count = %v, want ErrStructure", err)
+			}
+
+			// Delete overflow singleton (2 refs) -> ExtentCount == 3.
+			if freed, ok, err := l.Delete(cfg, page, &sc, ovfKey, tc); err != nil || !ok || len(freed) != 2 {
+				t.Fatalf("delete ovf = %d, %v, %v", len(freed), ok, err)
+			}
+			check("delete-ovf-singleton", 3)
+
+			// Delete mid-group ValExt ("f") -> ExtentCount == 2.
+			if freed, ok, err := l.Delete(cfg, page, &sc, []byte("f"), tc); err != nil || !ok || len(freed) != 1 {
+				t.Fatalf("delete mid = %d, %v, %v", len(freed), ok, err)
+			}
+			check("delete-mid-valext", 2)
+
+			// Delete restart ValExt ("b") -> promotes successor, ExtentCount == 1.
+			if freed, ok, err := l.Delete(cfg, page, &sc, []byte("b"), tc); err != nil || !ok || len(freed) != 1 {
+				t.Fatalf("delete restart = %d, %v, %v", len(freed), ok, err)
+			}
+			check("delete-restart-valext", 1)
+
+			// Delete tail ValExt ("t") -> ExtentCount == 0.
+			if freed, ok, err := l.Delete(cfg, page, &sc, []byte("t"), tc); err != nil || !ok || len(freed) != 1 {
+				t.Fatalf("delete tail = %d, %v, %v", len(freed), ok, err)
+			}
+			check("delete-tail-valext", 0)
+
+			// Drain remaining inline keys to empty page -> ExtentCount == 0.
+			for _, k := range []string{"d", "h", "p"} {
+				if _, ok, err := l.Delete(cfg, page, &sc, []byte(k), tc); err != nil || !ok {
+					t.Fatalf("delete %q = %v, %v", k, ok, err)
+				}
+			}
+			check("emptied-leaf", 0)
+		})
 	}
 }

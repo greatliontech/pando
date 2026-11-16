@@ -44,18 +44,19 @@ func readEverything(c *Config, page, side []byte) {
 			l.SeekGroup(c, page, k, tc)
 		}
 		l.DecodeAll(c, page, &kb, sinkE)
-		// The version-run walk reaches its deltas only for a current
-		// length the group's keys share: the first key's, read here.
-		curLen := -1
-		l.DecodeGroup(c, page, 0, &kb, func(k, _ []byte, _ *KeyExtentRef, _ *ExtentRef) {
-			if curLen < 0 {
-				curLen = len(k)
-			}
-		})
+		// The version-run walk reaches its deltas when the probe key
+		// matches the group's restart logical key: read each group's
+		// restart key first so every non-overflow group exercises its
+		// delta header loop.
 		for _, j := range []int{0, 1, Groups(page) - 1, 7} {
-			l.DecodeGroup(c, page, j, &kb, sinkE)
-			l.VersionRunEnd(c, page, j, nil, curLen)
-			l.VersionRunEnd(c, page, j, []byte("k0"), 6)
+			var gk []byte
+			l.DecodeGroup(c, page, j, &kb, func(k, _ []byte, _ *KeyExtentRef, _ *ExtentRef) {
+				if gk == nil {
+					gk = append([]byte(nil), k...)
+				}
+			})
+			l.VersionRunEnd(c, page, j, gk)
+			l.VersionRunEnd(c, page, j, []byte("k00000"))
 		}
 		w.ExtentRefs(c, page, func(KeyExtentRef) {}, func(ExtentRef) {})
 		w.RemapExtents(c, cappedPage(page), func(id UnitID) (UnitID, bool) { return id + 1, true })

@@ -209,11 +209,35 @@ func (ld *loader) addEntry(e node.Entry) error {
 			l.target *= 2
 			return nil
 		}
+		n, err := ld.trimLeafLogical(l, n)
+		if err != nil {
+			return err
+		}
 		if err := ld.finalizeLeaf(n); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// trimLeafLogical backs off a leaf cut inside a single logical key's
+// version run to the last distinct-logical-key boundary whenever one
+// exists on the page (REQ-format-separator-truncation), leaving n
+// unchanged only when one logical key's versions fill the entire leaf.
+func (ld *loader) trimLeafLogical(l *loadLevel, n int) (int, error) {
+	w := ld.t.cfg.SuffixWidth
+	if w <= 0 || n <= 1 || n >= len(l.ents) || !node.SameLogicalKey(l.ents[n-1].Key, l.ents[n].Key, w) {
+		return n, nil
+	}
+	for k := n - 1; k >= 1; k-- {
+		if !node.SameLogicalKey(l.ents[k-1].Key, l.ents[k].Key, w) {
+			if ld.t.leaf.Build(&ld.t.cfg, l.page, l.ents[:k]) != k {
+				return 0, fmt.Errorf("%w: leaf prefix %d of %d failed to rebuild", ErrCorrupt, k, n)
+			}
+			return k, nil
+		}
+	}
+	return n, nil
 }
 
 // nextTarget derives a level's next build threshold from the raw bytes
@@ -378,6 +402,13 @@ func (ld *loader) finish() (node.UnitID, error) {
 		if n == len(l0.ents) && len(ld.levels) == 1 && !l0.havePrev {
 			// A single leaf holds everything: it is the root.
 			return l0.pageID, nil
+		}
+		if n < len(l0.ents) {
+			var err error
+			n, err = ld.trimLeafLogical(l0, n)
+			if err != nil {
+				return 0, err
+			}
 		}
 		if err := ld.finalizeLeaf(n); err != nil {
 			return 0, err

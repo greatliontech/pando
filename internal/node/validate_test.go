@@ -226,6 +226,36 @@ func TestValidateRejectsEachShapeRot(t *testing.T) {
 			_, used := runMeta(p, ce)
 			le.PutUint16(p[ce-4-2:], uint16(used)) // slot 0 past the messages
 		}},
+		{"ivl/ext-count-nonzero-on-inline", PageLeafInterleaved, func(p []byte) {
+			le.PutUint16(p[10:], 1)
+		}},
+		{"ivl/extent-count-zeroed", PageLeafInterleaved, func(p []byte) {
+			le.PutUint16(p[10:], 0)
+		}},
+		{"ivl/extent-count-off-by-one", PageLeafInterleaved, func(p []byte) {
+			le.PutUint16(p[10:], uint16(ExtentCount(p)+1))
+		}},
+		{"seg/ext-count-nonzero-on-inline", PageLeafSegregated, func(p []byte) {
+			le.PutUint16(p[10:], 1)
+		}},
+		{"seg/extent-count-zeroed", PageLeafSegregated, func(p []byte) {
+			le.PutUint16(p[10:], 0)
+		}},
+		{"seg/extent-count-off-by-one", PageLeafSegregated, func(p []byte) {
+			le.PutUint16(p[10:], uint16(ExtentCount(p)+1))
+		}},
+		{"plain/ext-or-zero-nonzero", PageBranchPlain, func(p []byte) {
+			le.PutUint16(p[10:], 1)
+		}},
+		{"segb/ext-or-zero-nonzero", PageBranchSegBase, func(p []byte) {
+			le.PutUint16(p[10:], 1)
+		}},
+		{"buffered/ext-or-zero-nonzero", PageBranchSegBuffer, func(p []byte) {
+			le.PutUint16(p[10:], 1)
+		}},
+		{"sidecar/ext-or-zero-nonzero", PageBufferSidecar, func(p []byte) {
+			le.PutUint16(p[10:], 1)
+		}},
 	} {
 		t.Run(arm.name, func(t *testing.T) {
 			src, ok := byType[arm.typ]

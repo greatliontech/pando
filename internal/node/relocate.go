@@ -35,6 +35,14 @@ func ivlVisitExtRefs(c *Config, page []byte, f func(off int, key bool)) error {
 		return errIvlTable
 	}
 	cs, ce := c.contentStart(), c.contentEnd()
+	cnt, de, extCnt := pageCount(page), pageDataEnd(page), ExtentCount(page)
+	if (nR == 0) != (cnt == 0) || cnt < nR || de < cs || de > lim || extCnt > 2*cnt {
+		return errIvlShape
+	}
+	if extCnt == 0 {
+		return nil
+	}
+	seen := 0
 	for j := 0; j < nR; j++ {
 		base := ce - restartSize*(j+1)
 		off := int(le.Uint16(page[base:]))
@@ -54,6 +62,7 @@ func ivlVisitExtRefs(c *Config, page []byte, f func(off int, key bool)) error {
 				return errIvlEntry
 			}
 			f(pos, true)
+			seen++
 			pos += keyExtSize
 		}
 		if flags&entryValExt != 0 {
@@ -61,6 +70,7 @@ func ivlVisitExtRefs(c *Config, page []byte, f func(off int, key bool)) error {
 				return errIvlEntry
 			}
 			f(pos, false)
+			seen++
 		}
 		if pos+vl > lim {
 			return errIvlEntry
@@ -82,9 +92,13 @@ func ivlVisitExtRefs(c *Config, page []byte, f func(off int, key bool)) error {
 					return errIvlEntry
 				}
 				f(pos, false)
+				seen++
 			}
 			next = pos + dvl
 		}
+	}
+	if seen != extCnt {
+		return errIvlShape
 	}
 	return nil
 }
@@ -122,6 +136,15 @@ func segVisitExtRefs(c *Config, page []byte, f func(off int, key bool)) error {
 		return errSegTable
 	}
 	cs, ce := c.contentStart(), c.contentEnd()
+	cnt, de, vb, extCnt := pageCount(page), pageDataEnd(page), vbase(page), ExtentCount(page)
+	if (nR == 0) != (cnt == 0) || cnt < nR || de < cs || de > lim || extCnt > 2*cnt ||
+		(nR == 0 && vb != 0) || (nR > 0 && (vb < de || vb > lim)) {
+		return errSegShape
+	}
+	if extCnt == 0 {
+		return nil
+	}
+	seen := 0
 	for j := 0; j < nR; j++ {
 		base := ce - restartSize*(j+1)
 		off := int(le.Uint16(page[base:]))
@@ -142,6 +165,7 @@ func segVisitExtRefs(c *Config, page []byte, f func(off int, key bool)) error {
 				return errSegEntry
 			}
 			f(pos, true)
+			seen++
 			pos += keyExtSize
 		}
 		if flags&entryValExt != 0 {
@@ -149,6 +173,7 @@ func segVisitExtRefs(c *Config, page []byte, f func(off int, key bool)) error {
 				return errSegEntry
 			}
 			f(pos, false)
+			seen++
 		}
 		for i := 1; i < cnt; i++ {
 			if !within(next, 7, cs, lim) {
@@ -163,8 +188,12 @@ func segVisitExtRefs(c *Config, page []byte, f func(off int, key bool)) error {
 					return errSegEntry
 				}
 				f(vo, false)
+				seen++
 			}
 		}
+	}
+	if seen != extCnt {
+		return errSegShape
 	}
 	return nil
 }

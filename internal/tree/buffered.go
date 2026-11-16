@@ -59,7 +59,7 @@ func (t *Tree) getBuffered(key []byte) (val []byte, ok bool, err error) {
 			return nil, false, err
 		}
 		if isLeaf {
-			v, ve, ok, err := t.leaf.Search(&t.cfg, b, key, &t.kb, t.tc)
+			v, ve, ok, err := t.leaf.Search(&t.cfg, b, key, &t.kb, t.tcFn)
 			if err != nil {
 				return nil, false, t.verdict(id, err)
 			}
@@ -109,7 +109,7 @@ func (t *Tree) getBuffered(key []byte) (val []byte, ok bool, err error) {
 			sid = node.SidecarNext(sb)
 			has = sid != 0
 		}
-		next, err := t.branch.Descend(&t.cfg, b, key, t.tc)
+		next, err := t.branch.Descend(&t.cfg, b, key, t.tcFn)
 		if err != nil {
 			return nil, false, t.verdict(id, err)
 		}
@@ -457,15 +457,22 @@ func (t *Tree) writableSidecar(id node.UnitID, buf []byte, sid node.UnitID) ([]b
 // a corrupt cycle, never a long chain.
 const maxSidecarWalk = node.MaxSpillDepth + 1
 
+func (t *Tree) onChainPage(sid node.UnitID, sb []byte) bool {
+	t.chainScratch = append(t.chainScratch, node.ChainPage{ID: sid, Buf: sb})
+	return true
+}
+
 // chain resolves the sidecar chain from its head id, newest-first,
-// each page borrowed from the mapping — a reader's chain.
+// each page borrowed from the mapping — a reader's chain backed by
+// t.chainScratch.
 func (t *Tree) chain(head node.UnitID) ([]node.ChainPage, error) {
-	var out []node.ChainPage
-	err := t.walkChain(head, chainHooks{page: func(sid node.UnitID, sb []byte) bool {
-		out = append(out, node.ChainPage{ID: sid, Buf: sb})
-		return true
-	}})
-	return out, err
+	t.chainScratch = t.chainScratch[:0]
+	sink := t.chainSink
+	if sink == nil {
+		sink = t.onChainPage
+	}
+	err := t.walkChain(head, chainHooks{page: sink})
+	return t.chainScratch, err
 }
 
 // judgedChain is chain for a walk whose outcome retires by the chain's
@@ -642,7 +649,7 @@ func (t *Tree) drainFullest(path []level, id node.UnitID, buf []byte) (deep bool
 		var bandLo, bandBytes, curLo, curBytes, curIdx int
 		curIdx = -1
 		for i, m := range msgs {
-			idx, _, err := t.branch.DescendIdx(&t.cfg, buf, m.Key, t.tc)
+			idx, _, err := t.branch.DescendIdx(&t.cfg, buf, m.Key, t.tcFn)
 			if err != nil {
 				return false, t.verdict(id, err)
 			}
@@ -660,7 +667,7 @@ func (t *Tree) drainFullest(path []level, id node.UnitID, buf []byte) (deep bool
 		}
 		lo = bandLo
 		// hi extends through the band's tail (same routing).
-		bidx, _, err := t.branch.DescendIdx(&t.cfg, buf, msgs[lo].Key, t.tc)
+		bidx, _, err := t.branch.DescendIdx(&t.cfg, buf, msgs[lo].Key, t.tcFn)
 		if err != nil {
 			return false, t.verdict(id, err)
 		}
@@ -668,7 +675,7 @@ func (t *Tree) drainFullest(path []level, id node.UnitID, buf []byte) (deep bool
 			return false, err
 		}
 		for hi < len(msgs) {
-			idx, _, err := t.branch.DescendIdx(&t.cfg, buf, msgs[hi].Key, t.tc)
+			idx, _, err := t.branch.DescendIdx(&t.cfg, buf, msgs[hi].Key, t.tcFn)
 			if err != nil {
 				return false, t.verdict(id, err)
 			}
@@ -732,7 +739,7 @@ func (t *Tree) deliver(path []level, id node.UnitID, buf []byte, msgs, keepers [
 	for i := 0; i < len(msgs); i++ {
 		snap := t.structGen
 		m := msgs[i]
-		idx, child, err := t.branch.DescendIdx(&t.cfg, buf, m.Key, t.tc)
+		idx, child, err := t.branch.DescendIdx(&t.cfg, buf, m.Key, t.tcFn)
 		if err != nil {
 			return deep, t.verdict(id, err)
 		}
@@ -789,6 +796,10 @@ func (t *Tree) deliver(path []level, id node.UnitID, buf []byte, msgs, keepers [
 // sidecar (callers use the in-page run directly). Borrowed: the Msg
 // slices point into the pages.
 func (t *Tree) mergedRunView(id node.UnitID, buf []byte) ([]node.Msg, error) {
+	return t.mergedRunViewInto(id, buf, nil)
+}
+
+func (t *Tree) mergedRunViewInto(id node.UnitID, buf []byte, dst []node.Msg) ([]node.Msg, error) {
 	sid, has, err := t.bb.Sidecar(&t.cfg, buf)
 	if err != nil {
 		return nil, t.verdict(id, err)
@@ -800,7 +811,7 @@ func (t *Tree) mergedRunView(id node.UnitID, buf []byte) ([]node.Msg, error) {
 	if err != nil {
 		return nil, err
 	}
-	msgs, err := t.bb.MergedRun(&t.cfg, buf, pages, &t.sc, nil)
+	msgs, err := t.bb.MergedRun(&t.cfg, buf, pages, &t.sc, dst)
 	if err != nil {
 		return nil, t.verdict(id, err)
 	}
@@ -852,7 +863,11 @@ func (t *Tree) inPageRun(id node.UnitID, b []byte) (runView, error) {
 // in-page run alone, or merged with the sidecar chain's when one is
 // linked.
 func (t *Tree) bufferedRun(id node.UnitID, b []byte) (runView, error) {
-	view, err := t.mergedRunView(id, b)
+	return t.bufferedRunInto(id, b, nil)
+}
+
+func (t *Tree) bufferedRunInto(id node.UnitID, b []byte, dst []node.Msg) (runView, error) {
+	view, err := t.mergedRunViewInto(id, b, dst)
 	if err != nil {
 		return runView{}, err
 	}
@@ -911,7 +926,7 @@ func (t *Tree) applyMsgAtLeaf(path []level, leafID node.UnitID, leafBuf []byte, 
 		_, _, _, err = t.upsertLeaf(path, leafBuf, leafID, rightmost, e, m.Key)
 		return err
 	case opDel:
-		freed, ok, err := t.leaf.Delete(&t.cfg, leafBuf, &t.sc, m.Key, t.tc)
+		freed, ok, err := t.leaf.Delete(&t.cfg, leafBuf, &t.sc, m.Key, t.tcFn)
 		if err != nil {
 			return t.verdict(leafID, err)
 		}
@@ -947,7 +962,7 @@ func (t *Tree) applyOversized(path []level, id node.UnitID, buf []byte, m node.M
 		if depth > maxDepth {
 			return fmt.Errorf("%w: oversized apply exceeded depth %d", ErrCorrupt, maxDepth)
 		}
-		idx, child, err := t.branch.DescendIdx(&t.cfg, buf, m.Key, t.tc)
+		idx, child, err := t.branch.DescendIdx(&t.cfg, buf, m.Key, t.tcFn)
 		if err != nil {
 			return t.verdict(id, err)
 		}

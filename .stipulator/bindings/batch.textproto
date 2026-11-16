@@ -360,3 +360,13 @@ bindings {
   role: BINDING_ROLE_TESTS
   shape_hash: "a7eac6f75de350d2cf7d2da5370d9e6ab68922ab21002a14b3f0dac2db94f6ca"
 }
+
+bindings {
+  requirement_id: "REQ-batch-handle-lifetime"
+  content_hash: "c39fad69ebf2f749710983e913b7b17d2e588bb5078765158e670fd0c81ec6f1"
+  source_hash: "5aaa7e1a1c676800f5f031a4cc9ee7bb01469b707ed20f30f44911ec8ab6e1d5"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestRetainedCursorPanicsAfterReleaseAndDrop"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "bed4d89d48f98939a62ffa2f56934a2cdf5c06e3dd88c30a907f64a96e0d6355"
+}

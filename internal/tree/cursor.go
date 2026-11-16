@@ -49,21 +49,27 @@ type Cursor struct {
 	nGrps    int
 	fwdRun   int // consecutive forward window-advances (widens the window)
 
-	ents   []wEnt
-	kbuf   []byte
-	idx    int
-	valid  bool
-	err    error
-	logBuf []byte // NextLogical's copy of the current logical prefix
+	ents         []wEnt
+	kbuf         []byte
+	plainKbuf    []byte // plain-cursor kbuf backing array retained across mc switches
+	idx          int
+	valid        bool
+	err          error
+	logBuf       []byte // NextLogical's copy of the current key
+	decodeFailed bool
+	decodeSink   func(k, v []byte, ke *node.KeyExtentRef, ve *node.ExtentRef)
+	kidLv        *cursorLevel
+	kidSink      func(node.UnitID)
 
 	// mc, when non-nil, is the buffered tree's merge implementation.
 	// Only the POSITIONING methods dispatch; each mirrors the merge
 	// result into the plain fields above (one synthetic entry), so the
 	// hot accessors keep their original inlinable bodies — dispatching
 	// inside Key() alone cost the plain scan several ns/entry on the
-	// box by blowing the inline budget. Last field on purpose: the
+	// box by blowing the inline budget. Last fields on purpose: the
 	// positioning dispatch must not displace the hot cache line.
-	mc *mergeCursor
+	mc     *mergeCursor
+	mcPool *mergeCursor
 }
 
 // syncMC mirrors the merge cursor's position into the plain accessor
@@ -89,14 +95,65 @@ func (c *Cursor) syncMC(ok bool) bool {
 
 // Cursor opens a cursor over the tree's current state.
 func (t *Tree) Cursor() *Cursor {
-	c := &Cursor{t: t, gen: t.gen}
-	if t.bb != nil {
-		// Buffered trees scan through the merge cursor: leaf stream
-		// plus every ancestor buffer, newest level wins per key. A
-		// leaf-only scan would silently miss buffered writes.
-		c.mc = &mergeCursor{t: t, gen: t.gen, key: []byte{}} // non-nil: a valid empty key is never nil
-	}
+	c := &Cursor{}
+	c.Reset(t)
 	return c
+}
+
+// Reset binds c to t's current state while retaining c's internal slice
+// capacities across pooled transaction reuse.
+func (c *Cursor) Reset(t *Tree) {
+	if c.decodeSink == nil {
+		c.decodeSink = c.onGroupEntry
+		c.kidSink = c.onBranchChild
+	}
+	c.t, c.gen = t, t.gen
+	c.stack = c.stack[:0]
+	c.leafID, c.leafPage = 0, nil
+	c.grp, c.win, c.nGrps, c.fwdRun = 0, 0, 0, 0
+	c.ents = c.ents[:0]
+	c.idx = 0
+	c.valid, c.err = false, nil
+	if t.bb != nil {
+		if c.mc == nil && cap(c.kbuf) > cap(c.plainKbuf) {
+			c.plainKbuf = c.kbuf[:0]
+		}
+		if c.mcPool == nil {
+			c.mcPool = &mergeCursor{}
+		}
+		c.mcPool.reset(t)
+		c.mc = c.mcPool
+	} else {
+		if c.mc != nil {
+			c.kbuf = c.plainKbuf[:0]
+		} else {
+			c.kbuf = c.kbuf[:0]
+		}
+		c.mc = nil
+	}
+}
+
+// ReleasePages scrubs borrowed page and value slices before c returns
+// to a handle pool so unmapped snapshot pages are never retained.
+func (c *Cursor) ReleasePages() {
+	fullStack := c.stack[:cap(c.stack)]
+	for i := range fullStack {
+		fullStack[i].page = nil
+	}
+	c.stack = c.stack[:0]
+	clear(c.ents[:cap(c.ents)])
+	c.ents = c.ents[:0]
+	c.leafID, c.leafPage = 0, nil
+	c.kidLv = nil
+	c.t = nil
+	c.valid, c.err = false, nil
+	if c.mcPool != nil {
+		c.mcPool.releasePages()
+	}
+	if c.mc != nil {
+		c.kbuf = c.plainKbuf[:0]
+		c.mc = nil
+	}
 }
 
 // Valid reports whether the cursor stands on an entry. False means
@@ -186,6 +243,30 @@ func (c *Cursor) enterLeaf(id node.UnitID) bool {
 // indirection costs), so the two stay separate with
 // TestLeafDecodePathsAgree pinning the shared body against drift
 // (the multi-group accumulation here is plain-only).
+func (c *Cursor) onGroupEntry(k, v []byte, ke *node.KeyExtentRef, ve *node.ExtentRef) {
+	if c.decodeFailed {
+		return
+	}
+	e := wEnt{ko: len(c.kbuf), kl: len(k)}
+	c.kbuf = append(c.kbuf, k...)
+	if ke != nil {
+		tail, err := c.t.keyTail(*ke)
+		if err != nil {
+			c.decodeFailed = true
+			c.fail(err)
+			return
+		}
+		c.kbuf = append(c.kbuf, tail...)
+		e.kl += len(tail)
+	}
+	if ve != nil {
+		e.ve, e.hasVE = *ve, true
+	} else {
+		e.val = v
+	}
+	c.ents = append(c.ents, e)
+}
+
 func (c *Cursor) decodeGrpN(g, n int) bool {
 	c.ents = c.ents[:0]
 	c.kbuf = c.kbuf[:0]
@@ -193,38 +274,18 @@ func (c *Cursor) decodeGrpN(g, n int) bool {
 	if g < 0 || g >= c.nGrps {
 		return true
 	}
-	failed := false
-	sink := func(k, v []byte, ke *node.KeyExtentRef, ve *node.ExtentRef) {
-		if failed {
-			return
-		}
-		e := wEnt{ko: len(c.kbuf), kl: len(k)}
-		c.kbuf = append(c.kbuf, k...)
-		if ke != nil {
-			tail, err := c.t.keyTail(*ke)
-			if err != nil {
-				failed = true
-				c.fail(err)
-				return
-			}
-			c.kbuf = append(c.kbuf, tail...)
-			e.kl += len(tail)
-		}
-		if ve != nil {
-			e.ve, e.hasVE = *ve, true
-		} else {
-			e.val = v
-		}
-		c.ents = append(c.ents, e)
+	if c.decodeSink == nil {
+		c.decodeSink = c.onGroupEntry
 	}
-	for j := g; j < min(g+n, c.nGrps) && !failed; j++ {
-		if err := c.t.leaf.DecodeGroup(&c.t.cfg, c.leafPage, j, &c.t.kb, sink); err != nil {
+	c.decodeFailed = false
+	for j := g; j < min(g+n, c.nGrps) && !c.decodeFailed; j++ {
+		if err := c.t.leaf.DecodeGroup(&c.t.cfg, c.leafPage, j, &c.t.kb, c.decodeSink); err != nil {
 			c.fail(c.t.verdict(c.leafID, err))
-			failed = true
+			c.decodeFailed = true
 		}
 		c.win++
 	}
-	return !failed
+	return !c.decodeFailed
 }
 
 // windowN is the adaptive forward window: sequential scans widen it so
@@ -248,11 +309,20 @@ func (c *Cursor) key(i int) []byte {
 
 // pushBranch records a branch level without decoding its children.
 func (c *Cursor) pushBranch(id node.UnitID, b []byte) *cursorLevel {
-	c.stack = append(c.stack, cursorLevel{})
+	if n := len(c.stack); n < cap(c.stack) {
+		c.stack = c.stack[:n+1]
+	} else {
+		c.stack = append(c.stack, cursorLevel{})
+	}
 	lv := &c.stack[len(c.stack)-1]
 	lv.id, lv.page = id, b
 	lv.kids, lv.haveKids = lv.kids[:0], false
+	lv.idx = 0
 	return lv
+}
+
+func (c *Cursor) onBranchChild(kid node.UnitID) {
+	c.kidLv.kids = append(c.kidLv.kids, kid)
 }
 
 // ensureKids decodes a level's children on first need — only the
@@ -261,11 +331,14 @@ func (c *Cursor) ensureKids(lv *cursorLevel) bool {
 	if lv.haveKids {
 		return true
 	}
+	if c.kidSink == nil {
+		c.kidSink = c.onBranchChild
+	}
 	lv.kids = lv.kids[:0]
-	lv.kids = append(lv.kids, c.t.branch.Ptr0(&c.t.cfg, lv.page))
-	if err := c.t.branch.DecodeAll(&c.t.cfg, lv.page, &c.t.kb, func(s node.Sep) {
-		lv.kids = append(lv.kids, s.Ptr)
-	}); err != nil {
+	c.kidLv = lv
+	err := c.t.branch.Children(&c.t.cfg, lv.page, c.kidSink)
+	c.kidLv = nil
+	if err != nil {
 		// A verdict fails the cursor and the level keeps no kids: a
 		// prefix of them would route the walk to a wrong leaf that
 		// then reported as valid.
@@ -324,7 +397,7 @@ func (c *Cursor) pickLast(lv *cursorLevel) (int, node.UnitID, bool) {
 // pickSeek routes by probe through the branch's own descent.
 func (c *Cursor) pickSeek(probe []byte) func(lv *cursorLevel) (int, node.UnitID, bool) {
 	return func(lv *cursorLevel) (int, node.UnitID, bool) {
-		i, child, err := c.t.branch.DescendIdx(&c.t.cfg, lv.page, probe, c.t.tc)
+		i, child, err := c.t.branch.DescendIdx(&c.t.cfg, lv.page, probe, c.t.tcFn)
 		if err != nil {
 			c.fail(c.t.verdict(lv.id, err))
 			return 0, 0, false
@@ -402,7 +475,7 @@ func (c *Cursor) SeekGE(probe []byte) bool {
 	if !ok {
 		return false
 	}
-	g, err := c.t.leaf.SeekGroup(&c.t.cfg, c.leafPage, probe, c.t.tc)
+	g, err := c.t.leaf.SeekGroup(&c.t.cfg, c.leafPage, probe, c.t.tcFn)
 	if err != nil {
 		c.fail(c.t.verdict(c.leafID, err))
 		return false
@@ -440,7 +513,7 @@ func (c *Cursor) SeekLT(probe []byte) bool {
 	if !ok {
 		return false
 	}
-	g, err := c.t.leaf.SeekGroup(&c.t.cfg, c.leafPage, probe, c.t.tc)
+	g, err := c.t.leaf.SeekGroup(&c.t.cfg, c.leafPage, probe, c.t.tcFn)
 	if err != nil {
 		c.fail(c.t.verdict(c.leafID, err))
 		return false
@@ -582,20 +655,18 @@ func (c *Cursor) NextLogical() bool {
 		return c.Next()
 	}
 	k := c.Key()
-	curLen := len(k)
-	pl := curLen - w
-	if pl < 0 {
-		// A key shorter than the suffix width carries no suffix: it is
-		// its own logical key, and no distinct key can equal it whole.
-		pl = curLen
+	if len(k) < w {
+		// Keys shorter than SuffixWidth carry no version suffix and
+		// stand alone; in strictly ascending key order no subsequent
+		// entry can belong to the same logical key.
+		return c.Next()
 	}
-	c.logBuf = append(c.logBuf[:0], k[:pl]...)
+	c.logBuf = append(c.logBuf[:0], k...)
 	i := c.idx + 1
 	for {
 		// Scan the decoded window first.
 		for ; i < len(c.ents); i++ {
-			k2 := c.key(i)
-			if len(k2) != curLen || !bytes.Equal(k2[:pl], c.logBuf) {
+			if !node.SameLogicalKey(c.logBuf, c.key(i), w) {
 				c.idx, c.valid = i, true
 				return true
 			}
@@ -611,7 +682,7 @@ func (c *Cursor) NextLogical() bool {
 				g = 0
 				continue
 			}
-			idx, all, err := c.t.leaf.VersionRunEnd(&c.t.cfg, c.leafPage, g, c.logBuf, curLen)
+			idx, all, err := c.t.leaf.VersionRunEnd(&c.t.cfg, c.leafPage, g, c.logBuf)
 			if err != nil {
 				c.fail(c.t.verdict(c.leafID, err))
 				return false

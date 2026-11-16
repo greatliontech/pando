@@ -106,7 +106,7 @@ func (l LeafInterleaved) build(c *Config, page []byte, es []Entry, lcps []int) i
 	}
 	ce := c.contentEnd()
 	de := c.contentStart()
-	nR, count, groupCnt := 0, 0, 0
+	nR, count, groupCnt, extCnt := 0, 0, 0, 0
 	var prev []byte
 	for i, e := range es {
 		restart := groupCnt == 0 || groupCnt == c.GroupTarget || e.KeyExt != nil
@@ -149,11 +149,12 @@ func (l LeafInterleaved) build(c *Config, page []byte, es []Entry, lcps []int) i
 		} else {
 			groupCnt++
 		}
+		extCnt += b2i(e.KeyExt != nil) + b2i(e.ValExt != nil)
 		count++
 		prev = e.Key
 	}
 	if page != nil {
-		putHeader(page, count, nR, de)
+		putHeader(page, count, nR, de, extCnt)
 	}
 	return count
 }
@@ -635,10 +636,14 @@ func (l LeafInterleaved) Delete(c *Config, page []byte, sc *Scratch, key []byte,
 		if e.ValExt != nil {
 			freed = append(freed, *e.ValExt)
 		}
+		extCnt := ExtentCount(page)
+		if extCnt < len(freed) {
+			return nil, false, errIvlShape
+		}
 		sz := end - off
 		shiftData(c, page, end, dataEnd, -sz, j+1)
 		removeGroupSlot(c, page, j)
-		putHeader(page, pageCount(page)-1, nR-1, dataEnd-sz)
+		putHeader(page, pageCount(page)-1, nR-1, dataEnd-sz, extCnt-len(freed))
 		return freed, true, nil
 	}
 	cu := ivlCursor{c: c, p: page, sc: sc}
@@ -654,6 +659,10 @@ func (l LeafInterleaved) Delete(c *Config, page []byte, sc *Scratch, key []byte,
 		r := getValExt(cu.val())
 		freed = append(freed, r)
 	}
+	extCnt := ExtentCount(page)
+	if extCnt < len(freed) {
+		return nil, false, errIvlShape
+	}
 
 	switch {
 	case cu.idx == 0 && cnt == 1:
@@ -661,7 +670,7 @@ func (l LeafInterleaved) Delete(c *Config, page []byte, sc *Scratch, key []byte,
 		sz := cu.end - cu.off
 		shiftData(c, page, cu.end, dataEnd, -sz, j+1)
 		removeGroupSlot(c, page, j)
-		putHeader(page, pageCount(page)-1, nR-1, dataEnd-sz)
+		putHeader(page, pageCount(page)-1, nR-1, dataEnd-sz, extCnt-len(freed))
 		return freed, true, nil
 
 	case cu.idx == 0:
@@ -691,7 +700,7 @@ func (l LeafInterleaved) Delete(c *Config, page []byte, sc *Scratch, key []byte,
 		shiftData(c, page, groupEnd, dataEnd, delta, j+1)
 		copy(page[start:], nb)
 		bumpRestartCnt(c, page, j, -1)
-		putHeader(page, pageCount(page)-1, nR, dataEnd+delta)
+		putHeader(page, pageCount(page)-1, nR, dataEnd+delta, extCnt-len(freed))
 		sc.nb = nb[:0]
 		return freed, true, nil
 
@@ -700,7 +709,7 @@ func (l LeafInterleaved) Delete(c *Config, page []byte, sc *Scratch, key []byte,
 		sz := cu.end - cu.off
 		shiftData(c, page, cu.end, dataEnd, -sz, j+1)
 		bumpRestartCnt(c, page, j, -1)
-		putHeader(page, pageCount(page)-1, nR, dataEnd-sz)
+		putHeader(page, pageCount(page)-1, nR, dataEnd-sz, extCnt-len(freed))
 		return freed, true, nil
 
 	default:
@@ -722,7 +731,7 @@ func (l LeafInterleaved) Delete(c *Config, page []byte, sc *Scratch, key []byte,
 		shiftData(c, page, cu.end, dataEnd, delta, j+1)
 		copy(page[start:], nb)
 		bumpRestartCnt(c, page, j, -1)
-		putHeader(page, pageCount(page)-1, nR, dataEnd+delta)
+		putHeader(page, pageCount(page)-1, nR, dataEnd+delta, extCnt-len(freed))
 		sc.nb = nb[:0]
 		return freed, true, nil
 	}
@@ -817,7 +826,7 @@ func (l LeafInterleaved) Insert(c *Config, page []byte, sc *Scratch, e Entry, tc
 	shiftData(c, page, spliceEnd, dataEnd, delta, j+1)
 	copy(page[start:], nb)
 	bumpRestartCnt(c, page, j, 1)
-	putHeader(page, pageCount(page)+1, nR, dataEnd+delta)
+	putHeader(page, pageCount(page)+1, nR, dataEnd+delta, ExtentCount(page)+b2i(vx))
 	sc.nb = nb[:0]
 	widenSuffixBoundsEntry(c, page, e)
 	return true, nil
@@ -859,7 +868,7 @@ func (l LeafInterleaved) insertAtGroupHead(c *Config, page []byte, sc *Scratch, 
 	shiftData(c, page, groupEnd, dataEnd, delta, j+1)
 	copy(page[start:], nb)
 	bumpRestartCnt(c, page, j, 1)
-	putHeader(page, pageCount(page)+1, nR, dataEnd+delta)
+	putHeader(page, pageCount(page)+1, nR, dataEnd+delta, ExtentCount(page)+b2i(vx))
 	sc.nb = nb[:0]
 	widenSuffixBoundsEntry(c, page, e)
 	return true, nil

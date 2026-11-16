@@ -46,26 +46,26 @@ func (l LeafInterleaved) Validate(c *Config, page []byte) error {
 	}
 	cs := c.contentStart()
 	if nR == 0 {
-		if pageCount(page) != 0 || pageDataEnd(page) != cs {
+		if pageCount(page) != 0 || pageDataEnd(page) != cs || ExtentCount(page) != 0 {
 			return errIvlShape
 		}
 		return nil
 	}
 	// Every group contiguous from the content start, each walked,
-	// the data end at the last one, the count accounted for.
-	pos, total := cs, 0
+	// the data end at the last one, the entry and extent counts accounted for.
+	pos, total, totalExts := cs, 0, 0
 	for j := 0; j < nR; j++ {
 		off, cnt := restartOff(c, page, j), restartCnt(c, page, j)
 		if off != pos || cnt == 0 {
 			return errIvlShape
 		}
-		end, err := ivlGroupEnd(c, page, j, lim)
+		end, exts, err := ivlGroupEnd(c, page, j, lim)
 		if err != nil {
 			return err
 		}
-		pos, total = end, total+cnt
+		pos, total, totalExts = end, total+cnt, totalExts+exts
 	}
-	if pos != pageDataEnd(page) || total != pageCount(page) {
+	if pos != pageDataEnd(page) || total != pageCount(page) || totalExts != ExtentCount(page) {
 		return errIvlShape
 	}
 	return nil
@@ -74,53 +74,62 @@ func (l LeafInterleaved) Validate(c *Config, page []byte) error {
 // ivlGroupEnd walks group j's entry headers below the table — the
 // bounds, a delta sharing no more than its predecessor holds, an
 // overflow restart a singleton whose key reaches past the threshold,
-// an extent value a 16-byte reference — and returns the group's end.
-func ivlGroupEnd(c *Config, page []byte, j, lim int) (int, error) {
+// an extent value a 16-byte reference — and returns the group's end
+// and extent-reference count.
+func ivlGroupEnd(c *Config, page []byte, j, lim int) (int, int, error) {
 	content := page[:lim:lim]
 	pos, cnt := restartOff(c, page, j), restartCnt(c, page, j)
 	if cnt == 0 || pos < c.contentStart() {
-		return 0, errIvlShape
+		return 0, 0, errIvlShape
 	}
 	if pos+7 > lim {
-		return 0, errIvlEntry
+		return 0, 0, errIvlEntry
 	}
 	flags := content[pos]
 	kl := int(le.Uint16(content[pos+1:]))
 	vl := int(le.Uint32(content[pos+3:]))
 	pos += 7 + kl
+	exts := 0
 	if flags&entryKeyExt != 0 {
 		if cnt != 1 || pos+keyExtSize > lim || getKeyExt(content[pos:]).Len <= uint32(c.inlineT()) {
-			return 0, errIvlShape // an overflow restart is a singleton, its key past the threshold
+			return 0, 0, errIvlShape // an overflow restart is a singleton, its key past the threshold
 		}
 		pos += keyExtSize
+		exts++
 	}
-	if flags&entryValExt != 0 && vl != valExtSize {
-		return 0, errIvlShape
+	if flags&entryValExt != 0 {
+		if vl != valExtSize {
+			return 0, 0, errIvlShape
+		}
+		exts++
 	}
 	if pos > lim || pos+vl > lim {
-		return 0, errIvlEntry
+		return 0, 0, errIvlEntry
 	}
 	pos += vl
 	keyLen := kl
 	for i := 1; i < cnt; i++ {
 		if pos+9 > lim {
-			return 0, errIvlEntry
+			return 0, 0, errIvlEntry
 		}
 		dflags := content[pos]
 		sh := int(le.Uint16(content[pos+1:]))
 		u := int(le.Uint16(content[pos+3:]))
 		dvl := int(le.Uint32(content[pos+5:]))
 		if sh > keyLen || dflags&entryKeyExt != 0 || (dflags&entryValExt != 0 && dvl != valExtSize) {
-			return 0, errIvlShape
+			return 0, 0, errIvlShape
+		}
+		if dflags&entryValExt != 0 {
+			exts++
 		}
 		pos += 9 + u
 		if pos > lim || pos+dvl > lim {
-			return 0, errIvlEntry
+			return 0, 0, errIvlEntry
 		}
 		pos += dvl
 		keyLen = sh + u
 	}
-	return pos, nil
+	return pos, exts, nil
 }
 
 // Validate checks every structural fact the segregated leaf's
@@ -139,13 +148,13 @@ func (l LeafSegregated) Validate(c *Config, page []byte) error {
 	}
 	cs := c.contentStart()
 	if nR == 0 {
-		if pageCount(page) != 0 || pageDataEnd(page) != cs || vbase(page) != 0 {
+		if pageCount(page) != 0 || pageDataEnd(page) != cs || vbase(page) != 0 || ExtentCount(page) != 0 {
 			return errSegShape
 		}
 		return nil
 	}
 	content := page[:lim:lim]
-	pos, total := cs, 0
+	pos, total, totalExts := cs, 0, 0
 	vb := vbase(page)
 	prevVOff, prevRefs, first := 0, 0, true
 	value := func(flags byte, voff int) bool {
@@ -161,6 +170,7 @@ func (l LeafSegregated) Validate(c *Config, page []byte) error {
 			return false
 		}
 		prevVOff, prevRefs = voff, refSize(flags)
+		totalExts += b2i(flags&entryKeyExt != 0) + b2i(flags&entryValExt != 0)
 		return true
 	}
 	for j := 0; j < nR; j++ {
@@ -206,7 +216,7 @@ func (l LeafSegregated) Validate(c *Config, page []byte) error {
 		}
 		total += cnt
 	}
-	if lim-prevVOff < prevRefs || pos != pageDataEnd(page) || total != pageCount(page) || pos > vb {
+	if lim-prevVOff < prevRefs || pos != pageDataEnd(page) || total != pageCount(page) || totalExts != ExtentCount(page) || pos > vb {
 		return errSegShape
 	}
 	return nil
@@ -229,7 +239,7 @@ func refSize(flags byte) int {
 // rely on: the directory ending at the data end, CellTop at or above
 // it with every cell between CellTop and the content end.
 func (l BranchPlain) Validate(c *Config, page []byte) error {
-	if len(page) < c.PageSize || !owns(page, l.Type()) {
+	if len(page) < c.PageSize || !owns(page, l.Type()) || ExtentCount(page) != 0 {
 		return errPlainShp
 	}
 	n, dirEnd, ce, ok := plainDir(c, page)
@@ -265,7 +275,7 @@ func (l BranchSegregated) Validate(c *Config, page []byte) error {
 }
 
 func segbValidate(c *Config, page []byte) error {
-	if len(page) < c.PageSize {
+	if len(page) < c.PageSize || ExtentCount(page) != 0 {
 		return errSegbShape
 	}
 	n, _, hb, heapEnd, _, _, ok := segbDir(c, page)
@@ -325,7 +335,7 @@ func (l BranchBuffered) Validate(c *Config, page []byte) error {
 // ValidateSidecar checks a sidecar page: typed, its run packed
 // inside the content past the chain link.
 func ValidateSidecar(c *Config, side []byte) error {
-	if len(side) < c.PageSize || !owns(side, PageBufferSidecar) {
+	if len(side) < c.PageSize || !owns(side, PageBufferSidecar) || ExtentCount(side) != 0 {
 		return errSideShape
 	}
 	return validateRun(side, sidecarRunLo, c.contentEnd(), errSideShape)

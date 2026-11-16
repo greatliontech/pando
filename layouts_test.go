@@ -3,6 +3,7 @@ package pando
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"testing"
 
 	"github.com/greatliontech/pando/internal/node"
@@ -110,5 +111,41 @@ func TestUnknownLayoutByteIsCorrupt(t *testing.T) {
 		if !errors.Is(err, tree.ErrCorrupt) {
 			t.Errorf("%s resolved with %v, want ErrCorrupt", name, err)
 		}
+	}
+}
+
+// TestLayoutTableMatchesNodeTypes pins exact set and cardinality parity
+// between the root package's layoutRows() table and internal/node's
+// canonical LeafTypes()/BranchTypes() enumerations.
+func TestLayoutTableMatchesNodeTypes(t *testing.T) {
+	rows := layoutRows()
+	wantLeaves := node.LeafTypes()
+	if len(rows.leaf) != len(wantLeaves) {
+		t.Fatalf("leaf row count = %d, node.LeafTypes = %d", len(rows.leaf), len(wantLeaves))
+	}
+	var gotLeaves []byte
+	for _, r := range rows.leaf {
+		gotLeaves = append(gotLeaves, r.impl.Type())
+	}
+	slices.Sort(gotLeaves)
+	sortedWantLeaves := slices.Clone(wantLeaves[:])
+	slices.Sort(sortedWantLeaves)
+	if !slices.Equal(gotLeaves, sortedWantLeaves) {
+		t.Fatalf("leaf types = %x, want %x", gotLeaves, sortedWantLeaves)
+	}
+
+	wantBranches := node.BranchTypes()
+	if len(rows.branch) != len(wantBranches) {
+		t.Fatalf("branch row count = %d, node.BranchTypes = %d", len(rows.branch), len(wantBranches))
+	}
+	var gotBranches []byte
+	for _, r := range rows.branch {
+		gotBranches = append(gotBranches, r.impl.Type())
+	}
+	slices.Sort(gotBranches)
+	sortedWantBranches := slices.Clone(wantBranches[:])
+	slices.Sort(sortedWantBranches)
+	if !slices.Equal(gotBranches, sortedWantBranches) {
+		t.Fatalf("branch types = %x, want %x", gotBranches, sortedWantBranches)
 	}
 }

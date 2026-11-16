@@ -1,0 +1,142 @@
+package pando
+
+import (
+	"errors"
+	"sync"
+	"time"
+
+	"github.com/greatliontech/pando/internal/node"
+)
+
+// MaintenanceOptions configures the engine-owned background loop —
+// off unless set (REQ-maint-loop).
+type MaintenanceOptions struct {
+	// Interval between maintenance ticks.
+	Interval time.Duration
+	// CompactBudget is the per-tick relocation budget in units
+	// (default 256; negative disables compaction).
+	CompactBudget int
+	// ScrubEvery runs a full scrub every n ticks (0 = never).
+	ScrubEvery int
+}
+
+const (
+	maintCompactPassEvery = 8
+	maintDrainEvery       = 8
+	maintDefragStartEvery = 8
+
+	maintAccelFactor = maintCompactPassEvery
+	maintAccelQuota  = 64
+)
+
+// maintLoop is the background scheduler over sweep, compact, defrag, and scrub.
+type maintLoop struct {
+	stop chan struct{}
+	wg   sync.WaitGroup
+}
+
+func (db *DB) startMaintenance(opt MaintenanceOptions) {
+	if opt.Interval <= 0 {
+		opt.Interval = time.Minute
+	}
+	if opt.CompactBudget == 0 {
+		opt.CompactBudget = 256
+	}
+	db.sched.accelQuota = maintAccelQuota
+	db.maint = &maintLoop{stop: make(chan struct{})}
+	db.maint.wg.Add(1)
+	go func() {
+		defer db.maint.wg.Done()
+		tick := time.NewTicker(opt.Interval)
+		defer tick.Stop()
+		n := 0
+		for {
+			select {
+			case <-db.maint.stop:
+				return
+			case <-tick.C:
+			}
+			n++
+			db.maintTick(opt, n)
+		}
+	}()
+}
+
+// maintTick is one loop tick's dispatch — extracted from the loop
+// goroutine so the batching semantics are unit-testable; called only
+// from that goroutine (sched is its confined state).
+func (db *DB) maintTick(opt MaintenanceOptions, n int) {
+	failed := func(err error) {
+		if err != nil {
+			db.stats.maintErrors.Add(1)
+		}
+	}
+	refused := db.sched.sweepRefusedAt
+	leak := db.p.Quarantined() > 0 || db.leakArmed()
+	if leak && (refused == 0 || (n-refused)%maintDrainEvery == 0) {
+		_, err := db.SweepLeaked()
+		failed(err)
+		db.sched.sweepRefusedAt = 0
+		if errors.Is(err, node.ErrCorrupt) {
+			db.sched.sweepRefusedAt = n
+		}
+	}
+	due := func(refusedAt int) bool {
+		return refusedAt == 0 || (n-refusedAt)%maintDrainEvery == 0
+	}
+	runC, runD := due(db.sched.compactRefusedAt), due(db.sched.defragRefusedAt)
+	if opt.CompactBudget > 0 && (runC || runD) {
+		if runC {
+			db.sched.compactRefusedAt = 0
+		}
+		if runD {
+			db.sched.defragRefusedAt = 0
+		}
+		pair := func(accelerated bool) bool {
+			if runC && db.sched.compactRefusedAt == 0 {
+				_, err := db.compactStep(opt.CompactBudget, true, accelerated)
+				failed(err)
+				if errors.Is(err, node.ErrCorrupt) {
+					db.sched.compactRefusedAt = n
+				}
+			}
+			if runD && db.sched.defragRefusedAt == 0 {
+				_, err := db.defragStep(opt.CompactBudget, true, accelerated)
+				failed(err)
+				if errors.Is(err, node.ErrCorrupt) {
+					db.sched.defragRefusedAt = n
+				}
+			}
+			return (runC && db.sched.compactRefusedAt == 0) || (runD && db.sched.defragRefusedAt == 0)
+		}
+		acc := db.sched.accelQuota > 0
+		if acc {
+			db.sched.accelQuota--
+		}
+		ok := pair(acc)
+		for i := 1; ok && i < maintAccelFactor && db.sched.accelQuota > 0; i++ {
+			db.sched.accelQuota--
+			ok = pair(true)
+		}
+	}
+	if opt.ScrubEvery > 0 && n%opt.ScrubEvery == 0 {
+		_, err := db.Scrub()
+		failed(err)
+	}
+}
+
+func (db *DB) stopMaintenance() {
+	if db.maint == nil {
+		return
+	}
+	close(db.maint.stop)
+	db.maint.wg.Wait()
+	db.maint = nil
+	if db.defrag != nil || db.p.CircuitExclusionCount() > 0 {
+		_ = db.Update(func(tx *Tx) error {
+			db.p.SetCircuitExclusions(nil)
+			db.defrag = nil
+			return nil
+		})
+	}
+}

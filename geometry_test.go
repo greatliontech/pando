@@ -259,6 +259,26 @@ func TestCreateTreeGeometryValidation(t *testing.T) {
 	}
 }
 
+func eachServingTree(db *DB, reg *tree.Tree, r tree.PageReader, f func(tr *tree.Tree) error) error {
+	c := reg.Cursor()
+	for ok := c.First(); ok; ok = c.Next() {
+		raw, err := c.Value()
+		if err != nil {
+			return err
+		}
+		ent, rec, err := db.serveRecord(raw)
+		if err != nil {
+			return err
+		}
+		var tr tree.Tree
+		ent.reader(&tr, rec.Root, r)
+		if err := f(&tr); err != nil {
+			return err
+		}
+	}
+	return c.Err()
+}
+
 // reachableSidecars counts the sidecar frames reachable from the
 // committed state across every named tree — by the walk and the
 // frame's type byte, so a retired chain's stale pages never count.
@@ -266,7 +286,7 @@ func reachableSidecars(t *testing.T, db *DB) int {
 	t.Helper()
 	n := 0
 	if err := db.View(func(tx *Tx) error {
-		return db.eachTree(&tx.reg, tx.r, nil, func(name string, tr *tree.Tree) error {
+		return eachServingTree(db, &tx.reg, tx.r, func(tr *tree.Tree) error {
 			return tr.Reach(func(id node.UnitID, units int) {
 				if b := tx.r.Run(id, units); b != nil && node.TypeOf(b) == node.PageBufferSidecar {
 					n++
@@ -294,7 +314,7 @@ func reachableFrameUnits(t *testing.T, db *DB) int {
 		if err := tx.reg.Reach(count, func(node.UnitID, int) {}); err != nil {
 			return err
 		}
-		return db.eachTree(&tx.reg, tx.r, nil, func(name string, tr *tree.Tree) error {
+		return eachServingTree(db, &tx.reg, tx.r, func(tr *tree.Tree) error {
 			return tr.Reach(count, func(node.UnitID, int) {})
 		})
 	}); err != nil {

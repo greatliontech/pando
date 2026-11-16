@@ -421,7 +421,7 @@ func Create(path string, opt Options) (*Pager, error) {
 }
 
 // open is Open (fresh false) and Create (fresh true).
-func open(path string, opt Options, fresh bool) (*Pager, error) {
+func open(path string, opt Options, fresh bool) (_ *Pager, err error) {
 	if opt.windowExtentMin == 0 {
 		opt.windowExtentMin = windowExtentMin
 	}
@@ -432,7 +432,6 @@ func open(path string, opt Options, fresh bool) (*Pager, error) {
 	owned := false // a failed open closes only the handle it opened itself
 	if v == nil {
 		var osv *osVFS
-		var err error
 		if fresh {
 			osv, err = CreateOSVFS(path)
 		} else {
@@ -452,9 +451,10 @@ func open(path string, opt Options, fresh bool) (*Pager, error) {
 	defer func() {
 		if owned && !opened {
 			if fresh {
-				v.Remove()
+				undoCreate(v, v.Close, &err)
+			} else if cerr := v.Close(); cerr != nil {
+				err = errors.Join(err, cerr)
 			}
-			v.Close()
 		}
 	}()
 	size, err := v.Size()

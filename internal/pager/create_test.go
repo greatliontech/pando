@@ -343,3 +343,38 @@ func TestOpenRefusesAFileUnlinkedBeforeItsLock(t *testing.T) {
 		t.Fatalf("the refused creation removed another file: %q %v", got, err)
 	}
 }
+
+// TestCreateInstalledLeavesUnadoptedInjectedVFSUntouched verifies that when
+// CreateInstalled refuses to adopt a caller-supplied VFS (e.g. non-empty file
+// or invalid MaxSize), it neither unlinks nor closes the caller's handle.
+func TestCreateInstalledLeavesUnadoptedInjectedVFSUntouched(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "db")
+	v, err := CreateOSVFS(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = v.Remove()
+		_ = v.Close()
+	}()
+	// Seed 4 KiB into v so open(..., fresh=true) refuses "create over a 4096-byte file".
+	if err := v.Truncate(UnitSize); err != nil {
+		t.Fatal(err)
+	}
+	err = CreateInstalled(path, Options{VFS: v}, func(*Pager, func(func() error)) error {
+		t.Fatal("build must not run when open refuses")
+		return nil
+	})
+	if err == nil {
+		t.Fatal("CreateInstalled over non-empty injected VFS succeeded")
+	}
+	// Caller's handle must remain open and still present under its temp name.
+	sz, serr := v.Size()
+	if serr != nil || sz != UnitSize {
+		t.Fatalf("caller VFS after refused CreateInstalled: size=%d err=%v, want %d nil", sz, serr, UnitSize)
+	}
+	matches, _ := filepath.Glob(TempGlob(path))
+	if len(matches) != 1 {
+		t.Fatalf("temp files = %v, want caller's temporary intact", matches)
+	}
+}

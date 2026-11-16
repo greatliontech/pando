@@ -1060,3 +1060,133 @@ bindings {
   role: BINDING_ROLE_TESTS
   shape_hash: "ae0ff886752e92aa4b0fb65b695d6e147bdc4d012d67a532f2a3af1b5ee3341c"
 }
+
+bindings {
+  requirement_id: "REQ-format-leaf-extent-count"
+  content_hash: "00ae02377f282969489c288d80793049755e313ad196a7b06c86ca779884730b"
+  source_hash: "aaea38ae4f3372d86e64d1b07ef9d353a4d07d821e9cefdbd90d700b7002ee4e"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/node.ExtentCount"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "86ebf247d2919266748dbe30ba952012de5eb23dcc576b504c24198aceea4ae0"
+}
+
+bindings {
+  requirement_id: "REQ-format-leaf-extent-count"
+  content_hash: "00ae02377f282969489c288d80793049755e313ad196a7b06c86ca779884730b"
+  source_hash: "aaea38ae4f3372d86e64d1b07ef9d353a4d07d821e9cefdbd90d700b7002ee4e"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/node.LeafInterleaved.ExtentRefs"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "338ebf80953d945bc410ef59fb57a7bdd3c7197d8f91c19da0447cbc543caeab"
+}
+
+bindings {
+  requirement_id: "REQ-format-leaf-extent-count"
+  content_hash: "00ae02377f282969489c288d80793049755e313ad196a7b06c86ca779884730b"
+  source_hash: "aaea38ae4f3372d86e64d1b07ef9d353a4d07d821e9cefdbd90d700b7002ee4e"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/node.LeafSegregated.ExtentRefs"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "2d05557cad8484c91d1cedd036697fae8d600da4effaa41c44af62bb0405c2da"
+}
+
+bindings {
+  requirement_id: "REQ-format-leaf-extent-count"
+  content_hash: "00ae02377f282969489c288d80793049755e313ad196a7b06c86ca779884730b"
+  source_hash: "aaea38ae4f3372d86e64d1b07ef9d353a4d07d821e9cefdbd90d700b7002ee4e"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/node.TestLeafExtentCountAllSpliceArms"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "9c88b83ff6d3c9c9bc566239f94bd166bd5fef7fcf1605d39c84166004e85b12"
+}
+
+bindings {
+  requirement_id: "REQ-format-leaf-extent-count"
+  content_hash: "00ae02377f282969489c288d80793049755e313ad196a7b06c86ca779884730b"
+  source_hash: "aaea38ae4f3372d86e64d1b07ef9d353a4d07d821e9cefdbd90d700b7002ee4e"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/node.TestLeafOverflowSplice"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "1ceab7f0234d613ab264ce221de7aaa391420fd8559846a4469cf50054aed757"
+}
+
+bindings {
+  requirement_id: "REQ-format-leaf-extent-count"
+  content_hash: "00ae02377f282969489c288d80793049755e313ad196a7b06c86ca779884730b"
+  source_hash: "aaea38ae4f3372d86e64d1b07ef9d353a4d07d821e9cefdbd90d700b7002ee4e"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/node.TestLeafOverflowGolden"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "fa2422a612f5473a1fc1937bda749bb7376b6171aadef869ef2599ffb7e6513a"
+}
+
+bindings {
+  requirement_id: "REQ-format-leaf-extent-count"
+  content_hash: "00ae02377f282969489c288d80793049755e313ad196a7b06c86ca779884730b"
+  source_hash: "aaea38ae4f3372d86e64d1b07ef9d353a4d07d821e9cefdbd90d700b7002ee4e"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/node.TestValidateRejectsEachShapeRot"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "b9933c2ad75485fb5d386838555b96921a3400a508735a91709a8a757dff53b3"
+}
+
+bindings {
+  requirement_id: "REQ-format-separator-truncation"
+  content_hash: "2ba32a48d0f128ad3c3d3be0e5b71922b1e710fdfe378887eafe17074315f30f"
+  source_hash: "351628c82df0473b814392cc6c4d6e6ed60a14a5e3a5ceb1a841815281a45608"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/tree.Tree.separator"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "0fe97289decf38e24c6ab1214311d2c48a7eb5d9012bc5bb57955849b3e7262d"
+}
+
+bindings {
+  requirement_id: "REQ-format-separator-truncation"
+  content_hash: "2ba32a48d0f128ad3c3d3be0e5b71922b1e710fdfe378887eafe17074315f30f"
+  source_hash: "351628c82df0473b814392cc6c4d6e6ed60a14a5e3a5ceb1a841815281a45608"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/tree.Tree.leafPivot"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "b4135d793434dc36069c3ac3f77ecc20dc073856d94d47a65773ca69b6c0764e"
+}
+
+bindings {
+  requirement_id: "REQ-format-separator-truncation"
+  content_hash: "2ba32a48d0f128ad3c3d3be0e5b71922b1e710fdfe378887eafe17074315f30f"
+  source_hash: "351628c82df0473b814392cc6c4d6e6ed60a14a5e3a5ceb1a841815281a45608"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/tree.TestSeparatorTruncationAvoidsVersionSuffixes"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "296d49c1f60080898be651f0c7641e091bf504afcaa32ee6e4b375b173fbeb71"
+}
+
+bindings {
+  requirement_id: "REQ-format-separator-truncation"
+  content_hash: "2ba32a48d0f128ad3c3d3be0e5b71922b1e710fdfe378887eafe17074315f30f"
+  source_hash: "351628c82df0473b814392cc6c4d6e6ed60a14a5e3a5ceb1a841815281a45608"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/tree.TestLoadAvoidsIntraLogicalKeySeparators"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "8d8df7a5124157e277faee6cc8f1c766118ee2a24f7646ed13c7b684ed08d5d2"
+}
+
+bindings {
+  requirement_id: "REQ-format-leaf-variants"
+  content_hash: "5de29fd76cb0b48a2a30930ac4e18ed2fbfd11e0bd419d88a8c5b1bed4691976"
+  source_hash: "5acf886495e067596e5bcb8dbe44f1452915053f9c21808e5e8c4a7909d85cf0"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestLayoutTableMatchesNodeTypes"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "b38e8d9c56aead8054e271d5bf53f4cd2fb3c7174cf430e1729baa2ba5762ca6"
+}
+
+bindings {
+  requirement_id: "REQ-format-branch-variants"
+  content_hash: "b1ecab58cf4994fdc76e4985c42254f397052c3273a2236200cf70a165f00be1"
+  source_hash: "ecd1b5d9f104cdcc98d80f86535439b6bf9d30456c88c62817eb991e37f71c5e"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestLayoutTableMatchesNodeTypes"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "b38e8d9c56aead8054e271d5bf53f4cd2fb3c7174cf430e1729baa2ba5762ca6"
+}

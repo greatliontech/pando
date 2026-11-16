@@ -456,9 +456,10 @@ func TestPublicCursor(t *testing.T) {
 // newer state, with the stale pin released before any page access.
 func TestPinSnapRevalidates(t *testing.T) {
 	s1, s2 := new(pager.Snap), new(pager.Snap)
+	var committed atomic.Pointer[pager.Snap]
+	committed.Store(s1)
 	// Stable state: one load, pin sticks.
-	calls := 0
-	got, gotStripe := pinSnap(func() *pager.Snap { calls++; return s1 })
+	got, gotStripe := pinSnap(&committed)
 	if got != s1 {
 		t.Fatal("stable pin returned wrong snap")
 	}
@@ -471,9 +472,13 @@ func TestPinSnapRevalidates(t *testing.T) {
 	}
 	// A publication between pin and revalidation: the protocol must
 	// drop the stale pin and land on the newer state.
-	seq := []*pager.Snap{s1, s2, s2}
-	i := 0
-	got, _ = pinSnap(func() *pager.Snap { s := seq[i]; i++; return s })
+	published := false
+	got, _ = pinSnapWith(&committed, func() {
+		if !published {
+			published = true
+			committed.Store(s2)
+		}
+	})
 	if got != s2 {
 		t.Fatal("revalidation did not move to the newer snap")
 	}
@@ -4406,5 +4411,183 @@ func TestOpenRefusesAnUnknownWindowPolicy(t *testing.T) {
 	}
 	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("the refused open left %v", err)
+	}
+}
+
+// TestRetainedCursorPanicsAfterReleaseAndDrop verifies REQ-batch-handle-lifetime
+// on Cursor handles: a Cursor retained past View, Update, or DropTree panics
+// immediately on use rather than reading unpinned snapshot memory.
+func TestRetainedCursorPanicsAfterReleaseAndDrop(t *testing.T) {
+	mustPanic := func(name string, fn func()) {
+		t.Helper()
+		defer func() {
+			if recover() == nil {
+				t.Fatalf("%s: retained cursor did not panic", name)
+			}
+		}()
+		fn()
+	}
+
+	db, _ := openTemp(t, Options{})
+	defer db.Close()
+	if err := db.Update(func(tx *Tx) error {
+		for _, name := range []string{"t", "dropme"} {
+			tr, err := tx.CreateTree(name, TreeConfig{})
+			if err != nil {
+				return err
+			}
+			for i := 0; i < 16; i++ {
+				if err := tr.Put([]byte(fmt.Sprintf("k%02d", i)), []byte("v")); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var leakedView *Cursor
+	if err := db.View(func(tx *Tx) error {
+		tr, err := tx.Tree("t")
+		if err != nil {
+			return err
+		}
+		leakedView = tr.Cursor()
+		if !leakedView.First() {
+			t.Fatal("expected entry")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	mustPanic("post-View Key", func() { _ = leakedView.Key() })
+	mustPanic("post-View Next", func() { _ = leakedView.Next() })
+	mustPanic("post-View SeekGE", func() { _ = leakedView.SeekGE([]byte("k01")) })
+
+	var leakedUpdate *Cursor
+	if err := db.Update(func(tx *Tx) error {
+		tr, err := tx.Tree("dropme")
+		if err != nil {
+			return err
+		}
+		droppedCur := tr.Cursor()
+		if !droppedCur.First() {
+			t.Fatal("expected entry before drop")
+		}
+		if err := tx.DropTree("dropme"); err != nil {
+			return err
+		}
+		mustPanic("post-DropTree Valid", func() { _ = droppedCur.Valid() })
+		mustPanic("post-DropTree First", func() { _ = droppedCur.First() })
+
+		tr2, err := tx.Tree("t")
+		if err != nil {
+			return err
+		}
+		leakedUpdate = tr2.Cursor()
+		_ = leakedUpdate.First()
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	mustPanic("post-Update Value", func() { _, _ = leakedUpdate.Value() })
+}
+
+// TestWarmViewZeroAllocs verifies that warm View point reads, correlated
+// leaf-hint reads, and cursor scans/seeks allocate 0 B/op across plain,
+// buffered, and sidecar-buffered trees when handle pooling is active (!race).
+func TestWarmViewZeroAllocs(t *testing.T) {
+	if freshHandles {
+		t.Skip("handle pooling intentionally disabled under -race")
+	}
+	db, _ := openTemp(t, Options{})
+	defer db.Close()
+
+	shapes := []struct {
+		name  string
+		cfg   TreeConfig
+		n     int
+		plain bool
+	}{
+		{"plain-ivl", TreeConfig{SuffixWidth: 8, Leaf: LeafInterleaved, Branch: BranchPlain}, 600, true},
+		{"plain-seg", TreeConfig{SuffixWidth: 8, Leaf: LeafSegregated, Branch: BranchSegregated}, 600, true},
+		{"buffered", TreeConfig{SuffixWidth: 8, Leaf: LeafSegregated, Branch: BranchBuffered, BufferFence: true}, 600, false},
+		{"buffered-sidecar", TreeConfig{SuffixWidth: 8, Leaf: LeafSegregated, Branch: BranchBuffered, BufferFence: true, SidecarDepth: 2}, 1500, false},
+	}
+	for _, s := range shapes {
+		if err := db.Update(func(tx *Tx) error {
+			tr, err := tx.CreateTree(s.name, s.cfg)
+			if err != nil {
+				return err
+			}
+			for i := 0; i < s.n; i++ {
+				for v := 1; v <= 2; v++ {
+					k := fmt.Sprintf("key/%06d\x00\x00\x00\x00\x00\x00\x00%c", i, byte(v))
+					if err := tr.Put([]byte(k), []byte("value-payload-bytes")); err != nil {
+						return err
+					}
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	probeA := []byte("key/000050\x00\x00\x00\x00\x00\x00\x00\x01")
+	probeB := []byte("key/000051\x00\x00\x00\x00\x00\x00\x00\x01")
+	for _, s := range shapes {
+		t.Run(s.name, func(t *testing.T) {
+			allocs := testing.AllocsPerRun(50, func() {
+				if err := db.View(func(tx *Tx) error {
+					tr, err := tx.Tree(s.name)
+					if err != nil {
+						return err
+					}
+					if _, ok, err := tr.Get(probeA); err != nil || !ok {
+						return fmt.Errorf("Get A: %v, %v", ok, err)
+					}
+					if _, ok, err := tr.Get(probeB); err != nil || !ok {
+						return fmt.Errorf("Get B: %v, %v", ok, err)
+					}
+					c := tr.Cursor()
+					if !c.SeekGE(probeA) {
+						return fmt.Errorf("SeekGE missed")
+					}
+					// Cross multiple restart groups, leaves, window widenings,
+					// and buffered child frontiers.
+					for step := 0; step < 200 && c.Valid(); step++ {
+						_ = c.Key()
+						if _, err := c.Value(); err != nil {
+							return err
+						}
+						c.Next()
+					}
+					if !c.SeekGE(probeA) {
+						return fmt.Errorf("SeekGE NextLogical missed")
+					}
+					for step := 0; step < 60 && c.Valid(); step++ {
+						_ = c.Key()
+						c.NextLogical()
+					}
+					if s.plain {
+						if !c.First() || !c.Last() || !c.SeekLT(probeB) {
+							return fmt.Errorf("plain positioning failed")
+						}
+						for step := 0; step < 40 && c.Valid(); step++ {
+							_ = c.Key()
+							c.Prev()
+						}
+					}
+					return c.Err()
+				}); err != nil {
+					t.Fatal(err)
+				}
+			})
+			if allocs != 0 {
+				t.Fatalf("%s warm View allocs = %v, want 0", s.name, allocs)
+			}
+		})
 	}
 }

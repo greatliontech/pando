@@ -1,0 +1,355 @@
+package pando
+
+import (
+	"fmt"
+	"sync"
+	"time"
+
+	"github.com/greatliontech/pando/internal/pager"
+)
+
+// update is one queued Update closure and its reply channel; a
+// checkpoint request rides the same queue with a nil fn.
+type update struct {
+	fn         func(*Tx) error
+	scope      []string // declared write scope; nil = whole database
+	checkpoint bool
+	// first marks a creation's initializing update: its batch
+	// publishes even when the closure wrote nothing, since the first
+	// commit is what makes the created file a store (REQ-core-create).
+	first    bool
+	done     chan struct{}
+	err      error
+	panicVal any
+}
+
+// Update queues fn for the write path and waits for its outcome: fn ran
+// against the serialized write state and its changes are durable — in
+// anchored sync, published, becoming durable at the next Checkpoint or
+// Close — or fn failed (error or panic) and its changes were rolled
+// back; other closures in the same batch are isolated from the
+// failure. Batching is the engine's: closures queued together commit
+// under one fsync. fn must not call Update on the same DB (the write
+// path is single).
+func (db *DB) Update(fn func(*Tx) error) error {
+	return db.enqueue(&update{fn: fn, done: make(chan struct{})})
+}
+
+// enqueue submits one update to the write path and waits for its
+// batch's outcome, re-raising a closure panic in the caller.
+func (db *DB) enqueue(u *update) error {
+	if !db.gate.enter() {
+		return ErrClosed
+	}
+	if err := db.p.Faulted(); err != nil {
+		db.gate.exit()
+		return err
+	}
+	select {
+	case db.writeq <- u:
+	default:
+		db.stats.waiters.Add(1)
+		db.writeq <- u
+		db.stats.waiters.Add(^uint64(0))
+	}
+	db.gate.exit()
+	<-u.done
+	if u.panicVal != nil {
+		panic(u.panicVal)
+	}
+	return u.err
+}
+
+// UpdateScoped is Update with a declared write scope: fn may read any
+// tree but write only the named ones — an out-of-scope write returns
+// ErrOutOfScope to the closure, and creating or dropping a tree
+// requires its name in the scope. Closures whose scopes share no tree
+// may apply concurrently within one batch; the published state is
+// always equivalent to applying the batch serially in arrival order,
+// and closures with intersecting scopes (or any unscoped Update in
+// the batch) keep their relative order. Reads of trees a concurrent
+// closure writes see the start-of-batch state. A nil or empty scope
+// declares the empty set — the closure may read anything and write
+// nothing (use Update for the undeclared whole-database scope).
+func (db *DB) UpdateScoped(scope []string, fn func(*Tx) error) error {
+	sc := append(make([]string, 0, len(scope)), scope...)
+	return db.enqueue(&update{fn: fn, scope: sc, done: make(chan struct{})})
+}
+
+// Checkpoint durably anchors every Update that returned success before
+// Checkpoint returned: one barrier pair covering everything since the
+// last anchor. Meaningful in anchored sync (where commits publish in
+// memory); in every-commit sync it is a no-op. Close checkpoints
+// implicitly.
+func (db *DB) Checkpoint() error {
+	return db.enqueue(&update{checkpoint: true, done: make(chan struct{})})
+}
+
+// committer is the write path: it owns the pager exclusively, collects
+// queued updates into batches, applies them — serially with
+// per-closure savepoint isolation, or fanned over worker groups when
+// the batch's declared scopes partition — and publishes each batch
+// through one root swap.
+func (db *DB) committer() {
+	defer db.wg.Done()
+	for {
+		var u *update
+		select {
+		case <-db.closing:
+			db.drainClosed()
+			return
+		case u = <-db.writeq:
+		}
+		db.stats.applying.Add(1)
+		batch := []*update{u}
+		for len(batch) < cap(db.writeq) {
+			select {
+			case u2 := <-db.writeq:
+				db.stats.applying.Add(1)
+				batch = append(batch, u2)
+			default:
+				goto collected
+			}
+		}
+	collected:
+		db.runBatch(batch)
+	}
+}
+
+// drainClosed fails every update that raced Close into the queue.
+func (db *DB) drainClosed() {
+	for {
+		select {
+		case u := <-db.writeq:
+			u.err = ErrClosed
+			close(u.done)
+		default:
+			return
+		}
+	}
+}
+
+// applyOne runs one closure under a savepoint, converting a panic into
+// a rollback plus re-panic at the caller.
+func (db *DB) applyOne(tx *Tx, u *update, rollback func()) {
+	ts := tx.snap()
+	defer func() {
+		if r := recover(); r != nil {
+			u.panicVal = r
+			u.err = fmt.Errorf("pando: update panicked")
+		}
+		if u.err == nil && tx.poisoned != nil {
+			u.err = fmt.Errorf("pando: update rolled back, a mutation failed mid-flight: %w", tx.poisoned)
+		}
+		if u.err != nil {
+			rollback()
+			tx.restore(ts)
+			db.stats.updateErrors.Add(1)
+		}
+	}()
+	u.err = u.fn(tx)
+}
+
+// scopeSet materializes a declared scope list as the transaction's
+// membership map.
+func scopeSet(names []string) map[string]bool {
+	m := make(map[string]bool, len(names))
+	for _, n := range names {
+		m[n] = true
+	}
+	return m
+}
+
+// partitionScoped groups a batch's scoped updates by scope
+// intersection (union-find over tree names): closures naming a common
+// tree share a group and keep arrival order; disjoint groups commute.
+// Returns nil when the batch must run serially — any unscoped update,
+// any checkpoint-only batch, or fewer than two groups.
+func partitionScoped(batch []*update) [][]*update {
+	find := map[string]int{} // tree name -> group id
+	parent := []int{}
+	var root func(int) int
+	root = func(x int) int {
+		for parent[x] != x {
+			parent[x] = parent[parent[x]]
+			x = parent[x]
+		}
+		return x
+	}
+	groupOf := make([]int, len(batch))
+	for i, u := range batch {
+		if u.checkpoint {
+			groupOf[i] = -1
+			continue
+		}
+		if u.scope == nil {
+			return nil
+		}
+		g := -1
+		for _, name := range u.scope {
+			if prev, ok := find[name]; ok {
+				pr := root(prev)
+				if g == -1 {
+					g = pr
+				} else if pr != root(g) {
+					parent[pr] = root(g)
+				}
+			}
+		}
+		if g == -1 {
+			g = len(parent)
+			parent = append(parent, g)
+		}
+		for _, name := range u.scope {
+			find[name] = g
+		}
+		groupOf[i] = g
+	}
+	byRoot := map[int][]*update{}
+	order := []int{}
+	for i, u := range batch {
+		if groupOf[i] < 0 {
+			continue
+		}
+		r := root(groupOf[i])
+		if _, ok := byRoot[r]; !ok {
+			order = append(order, r)
+		}
+		byRoot[r] = append(byRoot[r], u)
+	}
+	if len(order) < 2 {
+		return nil
+	}
+	groups := make([][]*update, 0, len(order))
+	for _, r := range order {
+		groups = append(groups, byRoot[r])
+	}
+	return groups
+}
+
+// applyParallel fans a partitioned batch's groups over worker
+// goroutines: each group applies its closures serially against its
+// own pager shard and scoped transaction, then the leader folds every
+// shard into the open batch and replays the groups' registry intents.
+func (db *DB) applyParallel(leader *Tx, groups [][]*update) error {
+	shards := make([]*pager.Shard, len(groups))
+	txs := make([]*Tx, len(groups))
+	regRoot, seq := leader.regRoot, leader.seq
+	var wg sync.WaitGroup
+	for i, g := range groups {
+		sh := db.p.NewShard()
+		gtx := newGroupTx(db, sh, regRoot, seq)
+		shards[i], txs[i] = sh, gtx
+		wg.Add(1)
+		go func(g []*update, sh *pager.Shard, gtx *Tx) {
+			defer wg.Done()
+			for _, u := range g {
+				db.stats.updates.Add(1)
+				gtx.scope = scopeSet(u.scope)
+				sp := sh.Save()
+				db.applyOne(gtx, u, func() { sh.RollbackTo(sp) })
+			}
+		}(g, sh, gtx)
+	}
+	wg.Wait()
+	var foldErr error
+	for i := range groups {
+		db.p.Fold(shards[i])
+		if foldErr == nil {
+			foldErr = txs[i].foldInto(leader)
+		}
+		txs[i].release()
+	}
+	return foldErr
+}
+
+// runBatch applies a batch and publishes it.
+func (db *DB) runBatch(batch []*update) {
+	db.stats.batches.Add(1)
+	t0 := time.Now()
+	tx := db.writeTx
+	if freshHandles {
+		tx = &Tx{}
+	}
+	if err := db.p.Faulted(); err != nil {
+		db.stats.applying.Store(0)
+		for _, u := range batch {
+			u.err = err
+			close(u.done)
+		}
+		return
+	}
+	tx.reset(db, db.p, db.p, db.p.Root(), db.p.Meta().Seq)
+	ckpt := false
+	for _, u := range batch {
+		if u.checkpoint {
+			ckpt = true
+		}
+	}
+	var commitErr error
+	if groups := partitionScoped(batch); groups != nil {
+		db.stats.parallelBatches.Add(1)
+		commitErr = db.applyParallel(tx, groups)
+	} else {
+		for _, u := range batch {
+			if u.checkpoint {
+				continue
+			}
+			db.stats.updates.Add(1)
+			if u.scope != nil {
+				tx.scope = scopeSet(u.scope)
+			}
+			sp := db.p.Save()
+			db.applyOne(tx, u, func() { db.p.RollbackTo(sp) })
+			tx.scope = nil
+		}
+	}
+	db.stats.applyNanos.Add(uint64(time.Since(t0)))
+	first := false
+	for _, u := range batch {
+		if u.first && u.err == nil {
+			first = true
+		}
+	}
+	if commitErr != nil {
+		db.p.Abort()
+	} else if tx.anyDirty() || first {
+		commitErr = tx.flushRegistry()
+		retired := uint64(len(db.p.Retired()))
+		t1 := time.Now()
+		if commitErr == nil {
+			if tx.skipFaults > 0 {
+				db.p.MarkLeak()
+			}
+			commitErr = db.p.Commit(tx.reg.Root())
+		}
+		db.stats.syncNanos.Add(uint64(time.Since(t1)))
+		if commitErr != nil {
+			db.p.Abort()
+		} else {
+			db.stats.commits.Add(1)
+			db.stats.retiredUnits.Add(retired)
+			db.stats.reusedUnits.Store(db.p.ReusedUnits())
+			db.p.SnapshotPublish(db.committed.Store)
+			if tx.skipFaults > 0 {
+				db.recordSkip(db.p.Meta().Seq, tx.skipped)
+			}
+		}
+	} else {
+		db.p.Abort()
+	}
+	var ckptErr error
+	if ckpt {
+		ckptErr = db.p.Checkpoint()
+	}
+	tx.release()
+	db.stats.applying.Store(0)
+	for _, u := range batch {
+		if u.checkpoint {
+			u.err = ckptErr
+		} else if u.err == nil && commitErr != nil {
+			u.err = commitErr
+		}
+		close(u.done)
+	}
+}
