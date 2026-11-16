@@ -1,8 +1,0 @@
-# proto-file: proto/stipulator/v1/records.proto
-# proto-message: stipulator.v1.Gap
-
-requirement_id: "REQ-core-cow"
-reason: "built; the witness pass (docs/issues/witness-pass.md) binds the suite and settles the witness class"
-content_hash: "5f1eb0eae0f1ae23fd69778a554ba3b607fa02e3fb523a8a40c5b75dceaa1b35"
-source_hash: "66d7205983173977af6a57f07150314c5d37d3a477616e1ef704b901fd429573"
-lands { covered: "REQ-core-cow" }

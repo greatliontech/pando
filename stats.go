@@ -4,7 +4,6 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/greatliontech/pando/internal/pager"
 	"github.com/greatliontech/pando/internal/tree"
 )
 
@@ -174,21 +173,6 @@ func (db *DB) Stats() Stats {
 		MaintTailFree:  db.stats.maintTailFree.Load(),
 		DefragPacked:   db.stats.defragPacked.Load(),
 	}
-}
-
-// ReclaimMetrics is one reading of the reclaim economy — chain and
-// pool shape plus monotone work counters.
-type ReclaimMetrics = pager.ReclaimMetrics
-
-// ReclaimMetricsNow reads the reclaim economy, serialized on the
-// write path.
-func (db *DB) ReclaimMetricsNow() (ReclaimMetrics, error) {
-	var m ReclaimMetrics
-	err := db.Update(func(tx *Tx) error {
-		m = db.p.Metrics()
-		return nil
-	})
-	return m, err
 }
 
 // leakSkip is one published lenient drop's leak signal: the commit it

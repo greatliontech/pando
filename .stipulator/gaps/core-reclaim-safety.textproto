@@ -1,8 +1,0 @@
-# proto-file: proto/stipulator/v1/records.proto
-# proto-message: stipulator.v1.Gap
-
-requirement_id: "REQ-core-reclaim-safety"
-reason: "built; the witness pass (docs/issues/witness-pass.md) binds the suite and settles the witness class"
-content_hash: "b3bb11693595304c25bb1296b12848ad606f29039a44d4eb7ee54cfaaba5831a"
-source_hash: "849a75445e21c4f54f0d0ba030c79790b4b7787c9d68cb2a941dc9d5385ea06a"
-lands { covered: "REQ-core-reclaim-safety" }

@@ -721,14 +721,22 @@ func (m *mergeCursor) position(bound []byte) bool {
 			}
 		}
 		m.seekLeaf(bound)
-		return m.stepForward()
+		return m.guardBound(m.stepForward(), bound)
 	}
 	// A different page: the descent types it and lands — a leaf at
 	// once, a branch after its walk.
 	if !m.descendFrom(id, bound) {
 		return false
 	}
-	return m.stepForward()
+	return m.guardBound(m.stepForward(), bound)
+}
+
+func (m *mergeCursor) guardBound(ok bool, bound []byte) bool {
+	if ok && bound != nil && bytes.Compare(m.key, bound) < 0 {
+		m.fail(errCorruptSeekOrder)
+		return false
+	}
+	return ok
 }
 
 func (m *mergeCursor) First() bool {
@@ -1052,9 +1060,10 @@ func (m *mergeCursor) NextLogical() bool {
 	return false
 }
 
-// Shared error forms for the merge cursor.
+// Shared error forms for cursors.
 var errCorruptMsgOrder = fmt.Errorf("%w: buffered messages beyond their page's child ranges", ErrCorrupt)
 var errCorruptDepth = fmt.Errorf("%w: merge descent exceeded depth %d", ErrCorrupt, maxDepth)
+var errCorruptSeekOrder = fmt.Errorf("%w: seek landed out of probe order", ErrCorrupt)
 
 func errUnknownOp(op byte) error {
 	return fmt.Errorf("%w: buffered message carries unknown op %#x", ErrCorrupt, op)

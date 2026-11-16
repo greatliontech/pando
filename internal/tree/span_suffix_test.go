@@ -292,13 +292,13 @@ func TestSetSuffixBoundsOracle(t *testing.T) {
 					}
 
 					bands := [][2][]byte{
-						{mkSfx(0x50, 0), mkSfx(0x55, 9)},           // hot band covering 0x50..0x52 (incl. interleaved "m" versions)
-						{mkSfx(0x50, 4), mkSfx(0x50, 8)},           // sub-band sharing 8-byte prefix when W>8
-						{mkSfx(0x50, 9), mkSfx(0x50, 1)},           // empty: min > max across all w (same 8B prefix when W>8)
-						{mkSfx(0xFE, 0), mkSfx(0xFF, 9)},           // disjoint high band (0 hits across all w)
-						{nil, bytes.Repeat([]byte{0xff}, w)},       // unbounded min, max all-FF (excludes short keys)
-						{make([]byte, w), nil},                     // min all-00, unbounded max (excludes short keys)
-						{nil, nil},                                 // cleared filter (includes short keys)
+						{mkSfx(0x50, 0), mkSfx(0x55, 9)},     // hot band covering 0x50..0x52 (incl. interleaved "m" versions)
+						{mkSfx(0x50, 4), mkSfx(0x50, 8)},     // sub-band sharing 8-byte prefix when W>8
+						{mkSfx(0x50, 9), mkSfx(0x50, 1)},     // empty: min > max across all w (same 8B prefix when W>8)
+						{mkSfx(0xFE, 0), mkSfx(0xFF, 9)},     // disjoint high band (0 hits across all w)
+						{nil, bytes.Repeat([]byte{0xff}, w)}, // unbounded min, max all-FF (excludes short keys)
+						{make([]byte, w), nil},               // min all-00, unbounded max (excludes short keys)
+						{nil, nil},                           // cleared filter (includes short keys)
 					}
 
 					c := rd.Cursor()

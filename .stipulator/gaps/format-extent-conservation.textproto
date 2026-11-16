@@ -1,8 +1,0 @@
-# proto-file: proto/stipulator/v1/records.proto
-# proto-message: stipulator.v1.Gap
-
-requirement_id: "REQ-format-extent-conservation"
-reason: "built; the witness pass (docs/issues/witness-pass.md) binds the suite and settles the witness class"
-content_hash: "4c8c9fbbdaef88c19da12e7f2b00d399e90e273dfe6d84ee3e40a3df85441593"
-source_hash: "901718c8deec3b5b7d7b7b6dcd0d64a2e866b74e277606139dfba56d82cdcaa6"
-lands { covered: "REQ-format-extent-conservation" }

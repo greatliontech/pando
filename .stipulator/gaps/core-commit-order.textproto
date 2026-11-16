@@ -1,8 +1,0 @@
-# proto-file: proto/stipulator/v1/records.proto
-# proto-message: stipulator.v1.Gap
-
-requirement_id: "REQ-core-commit-order"
-reason: "built; the witness pass (docs/issues/witness-pass.md) binds the suite and settles the witness class"
-content_hash: "7e1b53279bec0d31df98bd834f3337c5ecc64f7e5a30b139c079ebdda56a813b"
-source_hash: "8f9ad988678ce5f2d05ed238f125f3de71d88ef41926a9882844222ba101dd06"
-lands { covered: "REQ-core-commit-order" }

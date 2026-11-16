@@ -1019,3 +1019,149 @@ bindings {
   shape_hash: "2c87278bfaca27d12d9d4af4a581fbe1cfe2287f32daef0d06e449b1c5e1413c"
   clause_ordinal: 1
 }
+
+bindings {
+  requirement_id: "REQ-reclaim-anchor"
+  content_hash: "0bf79044b0f79ea6c3af3774ee4d28925a68b3593a82f68acf44a1c372b23e5a"
+  source_hash: "852958f613f353c8f1b3aef8ca6ad3dfbe43cd4d34410126479e8b1511645ae6"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/pager.FuzzPagerAnchorBarrierOrder"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "3943f392d93c09276816487d389240cd8c355866490423c05d54d82c12ebb0c3"
+}
+
+bindings {
+  requirement_id: "REQ-reclaim-conservation"
+  content_hash: "1b72f60fb4ab0af93b39aece93cca4c7d7cf3190794c0cf1237bc5507d12c20f"
+  source_hash: "aa8d4b387ac111533381ce0533656848e14be4bf8fc3d8ce1fa96dd25ee02874"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/pager.FuzzPagerReclaimConservationConsumeAndInterval"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "d8081fb16c2a0e546fd2a95337b853bf858657e74e49ce4801a5cedba3a4fa42"
+}
+
+bindings {
+  requirement_id: "REQ-reclaim-interval"
+  content_hash: "23d99e1a96d0ad9fa79a379cf906fa13c94aafaf3aef51352ffceb9e206f5783"
+  source_hash: "c34e4d6c1c8367a620491093cfcbdcabde59c24110aecef10390e911106cae97"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/pager.FuzzPagerReclaimConservationConsumeAndInterval"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "d8081fb16c2a0e546fd2a95337b853bf858657e74e49ce4801a5cedba3a4fa42"
+}
+
+bindings {
+  requirement_id: "REQ-reclaim-pin"
+  content_hash: "21561cd93240be477b981c51066bde38b24b5fcbf46da25b881b02ff0124ff2d"
+  source_hash: "806fa119e079b263fe29d06f856ff935eaef60d7cc128a677902db3fdf8e9893"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/pager.FuzzPagerReclaimConservationConsumeAndInterval"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "d8081fb16c2a0e546fd2a95337b853bf858657e74e49ce4801a5cedba3a4fa42"
+}
+
+bindings {
+  requirement_id: "REQ-reclaim-consume"
+  content_hash: "f49bd1e305b335e3c61a950f306b5158418a1d9cd86acce512549236e68782cb"
+  source_hash: "d282bd1bb48fd27c8ea7986668b4e8b38e2e816b9034069689f8a9d8a6e3ef40"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/pager.FuzzPagerReclaimConservationConsumeAndInterval"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "d8081fb16c2a0e546fd2a95337b853bf858657e74e49ce4801a5cedba3a4fa42"
+  clause_ordinal: 1
+}
+
+bindings {
+  requirement_id: "REQ-reclaim-consume"
+  content_hash: "f49bd1e305b335e3c61a950f306b5158418a1d9cd86acce512549236e68782cb"
+  source_hash: "d282bd1bb48fd27c8ea7986668b4e8b38e2e816b9034069689f8a9d8a6e3ef40"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/pager.FuzzPagerReclaimConservationConsumeAndInterval"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "d8081fb16c2a0e546fd2a95337b853bf858657e74e49ce4801a5cedba3a4fa42"
+  clause_ordinal: 2
+}
+
+bindings {
+  requirement_id: "REQ-reclaim-consume"
+  content_hash: "f49bd1e305b335e3c61a950f306b5158418a1d9cd86acce512549236e68782cb"
+  source_hash: "d282bd1bb48fd27c8ea7986668b4e8b38e2e816b9034069689f8a9d8a6e3ef40"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/pager.FuzzPagerReclaimConservationConsumeAndInterval"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "d8081fb16c2a0e546fd2a95337b853bf858657e74e49ce4801a5cedba3a4fa42"
+  clause_ordinal: 3
+}
+
+bindings {
+  requirement_id: "REQ-reclaim-range-delete"
+  content_hash: "124c90bcbfa197df73f6b4e157920a469ff81a67a4f86dd68849be935e24bb73"
+  source_hash: "c11529036e7befa65625d5d26e8225e19327a89dd7792b267ade43c394f4c87c"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/tree.TestPropTreeStatefulOracle"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "dcde7a17614bc217bf02a939b798a1c01d496688c5aaf3d1bc6ec4f2044dd222"
+}
+
+bindings {
+  requirement_id: "REQ-reclaim-conservation"
+  content_hash: "1b72f60fb4ab0af93b39aece93cca4c7d7cf3190794c0cf1237bc5507d12c20f"
+  source_hash: "aa8d4b387ac111533381ce0533656848e14be4bf8fc3d8ce1fa96dd25ee02874"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/pager.TestPropPagerReclaimPinAndCrashStateMachine"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "8207bfad02d93622c4859e31ed23c8ee5173b4855d3f9835b09f10ed4d9a3718"
+}
+
+bindings {
+  requirement_id: "REQ-reclaim-interval"
+  content_hash: "23d99e1a96d0ad9fa79a379cf906fa13c94aafaf3aef51352ffceb9e206f5783"
+  source_hash: "c34e4d6c1c8367a620491093cfcbdcabde59c24110aecef10390e911106cae97"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/pager.TestPropPagerReclaimPinAndCrashStateMachine"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "8207bfad02d93622c4859e31ed23c8ee5173b4855d3f9835b09f10ed4d9a3718"
+}
+
+bindings {
+  requirement_id: "REQ-reclaim-pin"
+  content_hash: "21561cd93240be477b981c51066bde38b24b5fcbf46da25b881b02ff0124ff2d"
+  source_hash: "806fa119e079b263fe29d06f856ff935eaef60d7cc128a677902db3fdf8e9893"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/pager.TestPropPagerReclaimPinAndCrashStateMachine"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "8207bfad02d93622c4859e31ed23c8ee5173b4855d3f9835b09f10ed4d9a3718"
+}
+
+bindings {
+  requirement_id: "REQ-reclaim-consume"
+  content_hash: "f49bd1e305b335e3c61a950f306b5158418a1d9cd86acce512549236e68782cb"
+  source_hash: "d282bd1bb48fd27c8ea7986668b4e8b38e2e816b9034069689f8a9d8a6e3ef40"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/pager.TestPropPagerReclaimPinAndCrashStateMachine"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "8207bfad02d93622c4859e31ed23c8ee5173b4855d3f9835b09f10ed4d9a3718"
+  clause_ordinal: 1
+}
+
+bindings {
+  requirement_id: "REQ-reclaim-consume"
+  content_hash: "f49bd1e305b335e3c61a950f306b5158418a1d9cd86acce512549236e68782cb"
+  source_hash: "d282bd1bb48fd27c8ea7986668b4e8b38e2e816b9034069689f8a9d8a6e3ef40"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/pager.TestPropPagerReclaimPinAndCrashStateMachine"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "8207bfad02d93622c4859e31ed23c8ee5173b4855d3f9835b09f10ed4d9a3718"
+  clause_ordinal: 2
+}
+
+bindings {
+  requirement_id: "REQ-reclaim-consume"
+  content_hash: "f49bd1e305b335e3c61a950f306b5158418a1d9cd86acce512549236e68782cb"
+  source_hash: "d282bd1bb48fd27c8ea7986668b4e8b38e2e816b9034069689f8a9d8a6e3ef40"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/pager.TestPropPagerReclaimPinAndCrashStateMachine"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "8207bfad02d93622c4859e31ed23c8ee5173b4855d3f9835b09f10ed4d9a3718"
+  clause_ordinal: 3
+}

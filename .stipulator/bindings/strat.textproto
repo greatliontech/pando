@@ -90,3 +90,53 @@ bindings {
   role: BINDING_ROLE_TESTS
   shape_hash: "bb2242f73313f8e2cafaec15872d99312f88f18d65a8ee84318fc60a43c8f7c2"
 }
+
+bindings {
+  requirement_id: "REQ-strat-registry-config"
+  content_hash: "ebdb5d483e020668de76efdfd65bc2b0977a75c7222adb24bd5c4a44926add2a"
+  source_hash: "eeb9242111b0c93263630bf1f4568a6dda42f662501e22451eb25f32fe92b7af"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.FuzzStrategyConfigAndWalkCompleteness"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "496fdb76b8358f38a412a7cc2460a78d1f84c8ffb0d6c09f75ea5392fa2aab23"
+}
+
+bindings {
+  requirement_id: "REQ-strat-walk-complete"
+  content_hash: "72de42b65e1184b43e008f6b61f7d49ba6b4c73bda566f641a1a9ccb83d10c3f"
+  source_hash: "26de9ccded805eb7326108c1222b9bcf74504df234e70b0e835d7c4cba479072"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.FuzzStrategyConfigAndWalkCompleteness"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "496fdb76b8358f38a412a7cc2460a78d1f84c8ffb0d6c09f75ea5392fa2aab23"
+}
+
+bindings {
+  requirement_id: "REQ-strat-amortizer-exclusive"
+  content_hash: "e0cd7544dee3545b76e36c9a1765874d360609361c262b8515bb9a219b89b00a"
+  source_hash: "af182b177e88a29434105303a1fd44d8d1364632914c1ef0fad62f23169fc60c"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestPublicSurfaceNoMergeAndSingleAmortizer"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "9ec3d4d7c5bbb816d4b4eef4e478b3aeb1953a4e48061b20905bf3a6987c756a"
+}
+
+bindings {
+  requirement_id: "REQ-strat-registry-config"
+  content_hash: "ebdb5d483e020668de76efdfd65bc2b0977a75c7222adb24bd5c4a44926add2a"
+  source_hash: "eeb9242111b0c93263630bf1f4568a6dda42f662501e22451eb25f32fe92b7af"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestPropDBMultiTreeSnapshotMaintAndClone"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "bb8bbb36a073abeb8e2d04604cb912bbb9a1300e7d4251e436d50f58003a9ca9"
+}
+
+bindings {
+  requirement_id: "REQ-strat-walk-complete"
+  content_hash: "72de42b65e1184b43e008f6b61f7d49ba6b4c73bda566f641a1a9ccb83d10c3f"
+  source_hash: "26de9ccded805eb7326108c1222b9bcf74504df234e70b0e835d7c4cba479072"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestPropDBMultiTreeSnapshotMaintAndClone"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "bb8bbb36a073abeb8e2d04604cb912bbb9a1300e7d4251e436d50f58003a9ca9"
+}

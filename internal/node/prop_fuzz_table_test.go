@@ -1,0 +1,739 @@
+package node
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"slices"
+	"sort"
+	"testing"
+
+	"pgregory.net/rapid"
+)
+
+func genLeafConfig(t *rapid.T) *Config {
+	pageSizes := []int{4096, 8192, 16384, 65536}
+	groupTargets := []int{1, 2, 4, 8, 16, 64}
+	sfxWidths := []int{0, 1, 4, 8, 13}
+	inlineTs := []int{32, 64, 96}
+	return &Config{
+		PageSize:    rapid.SampledFrom(pageSizes).Draw(t, "pageSize"),
+		GroupTarget: rapid.SampledFrom(groupTargets).Draw(t, "groupTarget"),
+		SuffixWidth: rapid.SampledFrom(sfxWidths).Draw(t, "suffixWidth"),
+		InlineT:     rapid.SampledFrom(inlineTs).Draw(t, "inlineT"),
+		Checksums:   rapid.Bool().Draw(t, "checksums"),
+	}
+}
+
+func genEdgeKey(t *rapid.T, cfg *Config, label string) []byte {
+	inlineT := cfg.inlineT()
+	kind := rapid.IntRange(0, 7).Draw(t, label+".kind")
+	switch kind {
+	case 0:
+		// Empty key "".
+		return []byte{}
+	case 1:
+		// Short key strictly shorter than SuffixWidth when SuffixWidth > 1.
+		n := rapid.IntRange(1, max(1, cfg.SuffixWidth-1)).Draw(t, label+".shortLen")
+		return rapid.SliceOfN(rapid.Byte(), n, n).Draw(t, label+".short")
+	case 2:
+		// Exact SuffixWidth length.
+		n := max(1, cfg.SuffixWidth)
+		return rapid.SliceOfN(rapid.Byte(), n, n).Draw(t, label+".exactSfx")
+	case 3:
+		// Shared-prefix cluster to stress delta compression and groupCap rebuilds.
+		pfx := bytes.Repeat([]byte{'p'}, min(12, inlineT/2))
+		tail := rapid.SliceOfN(rapid.ByteRange('a', 'z'), 2, 6).Draw(t, label+".cluster")
+		return append(pfx, tail...)
+	case 4:
+		// Boundary length InlineT - 1.
+		b := rapid.ByteRange('A', 'Z').Draw(t, label+".b")
+		last := rapid.Byte().Draw(t, label+".last")
+		out := bytes.Repeat([]byte{b}, max(1, inlineT-1))
+		out[len(out)-1] = last
+		return out
+	case 5:
+		// Exact InlineT length (resident without KeyExt).
+		b := rapid.ByteRange('A', 'Z').Draw(t, label+".b")
+		last := rapid.Byte().Draw(t, label+".last")
+		out := bytes.Repeat([]byte{b}, inlineT)
+		out[len(out)-1] = last
+		return out
+	case 6:
+		// InlineT + 1..16 overflow key sharing identical resident prefix 'O'...
+		// so multiple overflow keys tie on resident bytes and exercise TailCompare!
+		extra := rapid.IntRange(1, 16).Draw(t, label+".extra")
+		tail := rapid.SliceOfN(rapid.Byte(), extra, extra).Draw(t, label+".ovfTail")
+		return append(bytes.Repeat([]byte{'O'}, inlineT), tail...)
+	default:
+		// Overflow key with distinct prefix byte.
+		head := rapid.ByteRange(0x10, 0x7e).Draw(t, label+".head")
+		extra := rapid.IntRange(1, 12).Draw(t, label+".extra2")
+		tail := rapid.SliceOfN(rapid.Byte(), extra, extra).Draw(t, label+".ovfTail2")
+		out := bytes.Repeat([]byte{head}, inlineT)
+		return append(out, tail...)
+	}
+}
+
+// TestPropLeafStatefulAlgebra exercises LeafInterleaved and LeafSegregated
+// via rapid stateful sequences across Build, Fit, Insert (new + inline/overflow
+// overwrites), Delete (down to empty VBase==0), RemapExtents, Search,
+// ExtentCount, SuffixBounds, and singleton overflow restart groups.
+func TestPropLeafStatefulAlgebra(t *testing.T) {
+	rapid.Check(t, func(t *rapid.T) {
+		cfg := genLeafConfig(t)
+		// Cap 64 KiB page frequency in -short so race runs stay crisp while still testing 64 KiB.
+		if testing.Short() && cfg.PageSize == 65536 && rapid.IntRange(0, 3).Draw(t, "thin64k") != 0 {
+			cfg.PageSize = 4096
+		}
+		inlineT := cfg.inlineT()
+		layouts := []validatableLeaf{LeafInterleaved{}, LeafSegregated{}}
+		l := layouts[rapid.IntRange(0, len(layouts)-1).Draw(t, "layout")]
+
+		type modelVal struct {
+			fullKey []byte
+			val     []byte
+			keyExt  *KeyExtentRef
+			valExt  *ExtentRef
+		}
+		extents := map[UnitID][]byte{}
+		nextExt := UnitID(10)
+		tc := TailCompare(func(ref KeyExtentRef, keyTail []byte) int {
+			return bytes.Compare(extents[ref.Page], keyTail)
+		})
+
+		makeEntry := func(fullKey, val []byte, forceValExt bool) modelVal {
+			mv := modelVal{fullKey: bytes.Clone(fullKey), val: bytes.Clone(val)}
+			if len(fullKey) > inlineT {
+				id := nextExt
+				nextExt++
+				extents[id] = bytes.Clone(fullKey[inlineT:])
+				mv.keyExt = &KeyExtentRef{Page: id, Len: uint32(len(fullKey))}
+			}
+			if forceValExt || len(val) > inlineT {
+				id := nextExt
+				nextExt++
+				extents[id] = bytes.Clone(val)
+				mv.valExt = &ExtentRef{Page: id, Len: uint64(len(val))}
+			}
+			return mv
+		}
+		toNodeEntry := func(mv modelVal) Entry {
+			e := Entry{Key: mv.fullKey, Val: mv.val, KeyExt: mv.keyExt, ValExt: mv.valExt}
+			if mv.valExt != nil {
+				e.Val = nil
+			}
+			return e
+		}
+
+		page := make([]byte, cfg.PageSize)
+		l.Build(cfg, page, nil)
+		justBuilt := true
+		var sc Scratch
+		model := map[string]modelVal{}
+
+		verifyInvariants := func() {
+			if err := l.Validate(cfg, page); err != nil {
+				t.Fatalf("%s Validate failed: %v", leafName(l), err)
+			}
+			keys := slices.Sorted(func(yield func(string) bool) {
+				for k := range model {
+					if !yield(k) {
+						return
+					}
+				}
+			})
+			if gotCnt := Count(page); gotCnt != len(keys) {
+				t.Fatalf("%s Count=%d, want %d", leafName(l), gotCnt, len(keys))
+			}
+			if len(keys) == 0 && l.Type() == PageLeafSegregated && vbase(page) != 0 {
+				t.Fatalf("empty segregated leaf VBase=%d, want 0", vbase(page))
+			}
+
+			// Verify ExtentCount, singleton KeyExt groups, and resident cut == InlineT.
+			wantExtCnt := 0
+			for _, k := range keys {
+				mv := model[k]
+				if mv.keyExt != nil {
+					wantExtCnt++
+				}
+				if mv.valExt != nil {
+					wantExtCnt++
+				}
+			}
+			if gotExt := ExtentCount(page); gotExt != wantExtCnt {
+				t.Fatalf("%s ExtentCount=%d, want %d", leafName(l), gotExt, wantExtCnt)
+			}
+
+			ce := cfg.contentEnd()
+			nGrps := Groups(page)
+			var kb []byte
+			var decodedKeys []string
+			for g := 0; g < nGrps; g++ {
+				grpCnt := int(page[ce-4*(g+1)+2])
+				inGrp := 0
+				if err := l.DecodeGroup(cfg, page, g, &kb, func(k, v []byte, ke *KeyExtentRef, ve *ExtentRef) {
+					var fk []byte
+					if ke != nil {
+						if len(k) != inlineT {
+							t.Fatalf("overflow key resident len=%d, want %d", len(k), inlineT)
+						}
+						if grpCnt != 1 || inGrp != 0 {
+							t.Fatalf("overflow key in non-singleton group (cnt=%d idx=%d)", grpCnt, inGrp)
+						}
+						fk = append(bytes.Clone(k), extents[ke.Page]...)
+					} else {
+						fk = bytes.Clone(k)
+					}
+					mv, ok := model[string(fk)]
+					if !ok {
+						t.Fatalf("decoded unexpected key %x", fk)
+					}
+					if (ve != nil) != (mv.valExt != nil) {
+						t.Fatalf("key %x ValExt presence mismatch", fk)
+					}
+					if ve == nil && !bytes.Equal(v, mv.val) {
+						t.Fatalf("key %x inline val mismatch", fk)
+					}
+					decodedKeys = append(decodedKeys, string(fk))
+					inGrp++
+				}); err != nil {
+					t.Fatalf("DecodeGroup(%d): %v", g, err)
+				}
+			}
+			if !slices.Equal(decodedKeys, keys) {
+				t.Fatalf("decoded keys %d != sorted model %d", len(decodedKeys), len(keys))
+			}
+
+			// Verify SuffixBounds conservative cover & empty-interval exactness.
+			if cfg.SuffixWidth > 0 {
+				pmn, pmx := SuffixBounds(cfg, page)
+				hasResidentSfx := false
+				hasKeyExt := false
+				for _, k := range keys {
+					mv := model[k]
+					if mv.keyExt != nil {
+						hasKeyExt = true
+					}
+					if len(k) >= cfg.SuffixWidth {
+						hasResidentSfx = true
+						var reg [8]byte
+						sfx := []byte(k)[len(k)-cfg.SuffixWidth:]
+						copy(reg[:], sfx[:min(len(sfx), 8)])
+						if bytes.Compare(reg[:], pmn[:]) < 0 || bytes.Compare(reg[:], pmx[:]) > 0 {
+							t.Fatalf("key suffix region %x outside page bounds [%x, %x]", reg, pmn, pmx)
+						}
+					}
+				}
+				if justBuilt && !hasResidentSfx && !hasKeyExt {
+					var wantMin, wantMax [8]byte
+					for i := range wantMin {
+						wantMin[i] = 0xff
+					}
+					if pmn != wantMin || pmx != wantMax {
+						t.Fatalf("freshly built all-short-key page bounds=[%x,%x], want empty sentinel [ff..ff, 00..00]", pmn, pmx)
+					}
+				}
+			}
+
+			// Verify Search hits every resident key.
+			for _, k := range keys {
+				mv := model[k]
+				v, ve, ok, err := l.Search(cfg, page, mv.fullKey, &kb, tc)
+				if err != nil || !ok {
+					t.Fatalf("Search missed present key %x (err=%v)", mv.fullKey, err)
+				}
+				if mv.valExt != nil {
+					if ve == nil || *ve != *mv.valExt {
+						t.Fatalf("Search ValExt=%+v, want %+v", ve, mv.valExt)
+					}
+				} else if !bytes.Equal(v, mv.val) {
+					t.Fatalf("Search inline val mismatch on %x", mv.fullKey)
+				}
+			}
+		}
+
+		nSteps := rapid.IntRange(8, 28).Draw(t, "steps")
+		for step := 0; step < nSteps; step++ {
+			op := rapid.IntRange(0, 5).Draw(t, fmt.Sprintf("op%d", step))
+			switch op {
+			case 0, 1:
+				// Insert or overwrite (if key exists, delete first then insert, matching tree splice/upsert).
+				k := genEdgeKey(t, cfg, fmt.Sprintf("k%d", step))
+				vLen := rapid.SampledFrom([]int{0, 1, 8, inlineT, inlineT + 5}).Draw(t, fmt.Sprintf("vl%d", step))
+				v := bytes.Repeat([]byte{byte(step + 1)}, vLen)
+				forceVE := vLen <= inlineT && rapid.IntRange(0, 4).Draw(t, fmt.Sprintf("fve%d", step)) == 0
+				mv := makeEntry(k, v, forceVE)
+
+				if _, exists := model[string(k)]; exists {
+					_, ok := del(l, cfg, page, &sc, k, tc)
+					if !ok {
+						t.Fatalf("overwrite pre-delete missed existing key %x", k)
+					}
+					delete(model, string(k))
+				}
+				before := bytes.Clone(page)
+				if insert(l, cfg, page, &sc, toNodeEntry(mv), tc) {
+					model[string(k)] = mv
+					justBuilt = false
+				} else {
+					if !bytes.Equal(page, before) {
+						t.Fatalf("refused insert mutated page bytes")
+					}
+				}
+
+			case 2:
+				// Delete existing or non-existing key.
+				var target []byte
+				if len(model) > 0 && rapid.Bool().Draw(t, fmt.Sprintf("delHit%d", step)) {
+					keys := slices.Sorted(func(yield func(string) bool) {
+						for k := range model {
+							if !yield(k) {
+								return
+							}
+						}
+					})
+					pick := keys[rapid.IntRange(0, len(keys)-1).Draw(t, fmt.Sprintf("delIdx%d", step))]
+					target = []byte(pick)
+				} else {
+					target = genEdgeKey(t, cfg, fmt.Sprintf("delMiss%d", step))
+				}
+				_, wantOK := model[string(target)]
+				_, gotOK := del(l, cfg, page, &sc, target, tc)
+				if gotOK != wantOK {
+					t.Fatalf("Delete(%x) ok=%v, want %v", target, gotOK, wantOK)
+				}
+				if gotOK {
+					justBuilt = false
+				}
+				delete(model, string(target))
+
+			case 3:
+				// Rebuild via Fit + Build equivalence check.
+				keys := slices.Sorted(func(yield func(string) bool) {
+					for k := range model {
+						if !yield(k) {
+							return
+						}
+					}
+				})
+				var es []Entry
+				for _, k := range keys {
+					es = append(es, toNodeEntry(model[k]))
+				}
+				lcps := AdjacentLCPs(nil, es)
+				fitNil := l.Fit(cfg, es, nil)
+				fitLCP := l.Fit(cfg, es, lcps)
+				fresh := make([]byte, cfg.PageSize)
+				built := l.Build(cfg, fresh, es)
+				if fitNil != built || fitLCP != built {
+					t.Fatalf("Fit/Build disagreement: fitNil=%d fitLCP=%d built=%d", fitNil, fitLCP, built)
+				}
+				if built == len(es) {
+					copy(page, fresh)
+					justBuilt = true
+				}
+
+			case 4:
+				// RemapExtents shifts every live KeyExt and ValExt page ID by +1000.
+				if ew, ok := l.(extentWalker); ok && len(model) > 0 {
+					ew.RemapExtents(cfg, page, func(id UnitID) (UnitID, bool) {
+						extents[id+1000] = extents[id]
+						return id + 1000, true
+					})
+					for k, mv := range model {
+						if mv.keyExt != nil {
+							cp := *mv.keyExt
+							cp.Page += 1000
+							mv.keyExt = &cp
+						}
+						if mv.valExt != nil {
+							cp := *mv.valExt
+							cp.Page += 1000
+							mv.valExt = &cp
+						}
+						model[k] = mv
+					}
+				}
+
+			case 5:
+				// Miss probe Search check.
+				probe := genEdgeKey(t, cfg, fmt.Sprintf("probe%d", step))
+				var kb []byte
+				_, _, ok, err := l.Search(cfg, page, probe, &kb, tc)
+				if err != nil {
+					t.Fatalf("Search probe error: %v", err)
+				}
+				_, wantOK := model[string(probe)]
+				if ok != wantOK {
+					t.Fatalf("Search(%x) ok=%v, want %v", probe, ok, wantOK)
+				}
+			}
+			verifyInvariants()
+		}
+	})
+}
+
+// TestPropBranchRoutingAndBufferedAlgebra exercises BranchPlain, BranchSegregated,
+// and BranchBuffered routing (including KeyExt shared-prefix ties), TailCompare
+// error parking, and stateful BranchBuffered message append/spill/MergedRun dedup.
+func TestPropBranchRoutingAndBufferedAlgebra(t *testing.T) {
+	rapid.Check(t, func(t *rapid.T) {
+		cfg := &Config{
+			PageSize:    rapid.SampledFrom([]int{4096, 8192}).Draw(t, "pageSize"),
+			GroupTarget: 4,
+			SuffixWidth: rapid.SampledFrom([]int{0, 4, 8}).Draw(t, "sfx"),
+			InlineT:     rapid.SampledFrom([]int{32, 64}).Draw(t, "inlineT"),
+			Checksums:   rapid.Bool().Draw(t, "checksums"),
+			BufferFence: rapid.Bool().Draw(t, "fence"),
+			SpillDepth:  rapid.IntRange(0, 2).Draw(t, "spillDepth"),
+		}
+		inlineT := cfg.inlineT()
+		extents := map[UnitID][]byte{}
+		nextExt := UnitID(500)
+		tc := TailCompare(func(ref KeyExtentRef, keyTail []byte) int {
+			return bytes.Compare(extents[ref.Page], keyTail)
+		})
+
+		nKeys := rapid.IntRange(2, 20).Draw(t, "nKeys")
+		seen := map[string]bool{}
+		var fullKeys [][]byte
+		for i := 0; i < nKeys; i++ {
+			k := genEdgeKey(t, cfg, fmt.Sprintf("sep%d", i))
+			if len(k) == 0 {
+				k = []byte{byte(i + 1)}
+			}
+			if !seen[string(k)] {
+				seen[string(k)] = true
+				fullKeys = append(fullKeys, k)
+			}
+		}
+		if len(fullKeys) == 0 {
+			return
+		}
+		slices.SortFunc(fullKeys, bytes.Compare)
+
+		var seps []Sep
+		for i, fk := range fullKeys {
+			res := fk
+			var ke *KeyExtentRef
+			if len(fk) > inlineT {
+				res = fk[:inlineT]
+				id := nextExt
+				nextExt++
+				extents[id] = bytes.Clone(fk[inlineT:])
+				ke = &KeyExtentRef{Page: id, Len: uint32(len(fk))}
+			}
+			seps = append(seps, Sep{Key: res, KeyExt: ke, Ptr: UnitID(100 + i)})
+		}
+		const p0 = UnitID(99)
+
+		for _, br := range []validatableBranch{BranchPlain{}, BranchSegregated{}, BranchBuffered{}} {
+			page := make([]byte, cfg.PageSize)
+			built := br.Build(cfg, page, seps, p0)
+			if built == 0 {
+				t.Fatalf("%T built=0", br)
+			}
+			if err := br.Validate(cfg, page); err != nil {
+				t.Fatalf("%T Validate: %v", br, err)
+			}
+			fittedFull := fullKeys[:built]
+			fittedSeps := seps[:built]
+
+			oracleChild := func(probe []byte) (int, UnitID) {
+				idx := sort.Search(len(fittedFull), func(i int) bool {
+					return bytes.Compare(fittedFull[i], probe) > 0
+				})
+				if idx == 0 {
+					return -1, p0
+				}
+				return idx - 1, fittedSeps[idx-1].Ptr
+			}
+
+			// Test exact separator probes, predecessor probes, successor probes, and random probes.
+			var probes [][]byte
+			probes = append(probes, []byte{}, []byte{0xff, 0xff, 0xff})
+			for _, fk := range fittedFull {
+				probes = append(probes, fk)
+				probes = append(probes, append(bytes.Clone(fk), 0x00))
+				if len(fk) > 1 {
+					probes = append(probes, fk[:len(fk)-1])
+				}
+			}
+			for p := 0; p < 8; p++ {
+				probes = append(probes, genEdgeKey(t, cfg, fmt.Sprintf("bprobe%d", p)))
+			}
+			for _, pr := range probes {
+				wantIdx, wantPtr := oracleChild(pr)
+				gotIdx, gotPtr, err := br.DescendIdx(cfg, page, pr, tc)
+				if err != nil || gotIdx != wantIdx || gotPtr != wantPtr {
+					t.Fatalf("%T DescendIdx(%x)=(%d,%d,%v), want (%d,%d,nil)",
+						br, pr, gotIdx, gotPtr, err, wantIdx, wantPtr)
+				}
+			}
+
+			// Exercise BranchBuffered message append + spill + MergedRun newest-wins dedup.
+			if bb, ok := br.(BranchBuffered); ok {
+				var sc Scratch
+				side := make([]byte, cfg.PageSize)
+				InitSidecar(cfg, side)
+				type latestMsg struct {
+					op  byte
+					val []byte
+				}
+				latest := map[string]latestMsg{}
+				spilled := false
+				nMsgs := rapid.IntRange(4, 24).Draw(t, "nMsgs")
+				for mIdx := 0; mIdx < nMsgs; mIdx++ {
+					mk := genEdgeKey(t, cfg, fmt.Sprintf("mk%d", mIdx))
+					op := byte(1) // opPut
+					var mv []byte
+					if rapid.IntRange(0, 3).Draw(t, fmt.Sprintf("mop%d", mIdx)) == 0 {
+						op = 2 // opDel
+					} else {
+						mv = []byte{byte(mIdx + 1), byte(len(mk))}
+					}
+					msg := Msg{Op: op, Key: mk, Val: mv}
+					appended, err := bb.AppendMessage(cfg, page, msg)
+					if err != nil {
+						t.Fatalf("AppendMessage: %v", err)
+					}
+					if !appended {
+						if !spilled {
+							bb.SetSidecar(cfg, page, side, 777)
+							spilled = true
+						}
+						spOK, serr := bb.SpillMessage(cfg, page, side, &sc, msg)
+						if serr != nil {
+							t.Fatalf("SpillMessage: %v", serr)
+						}
+						if !spOK {
+							break
+						}
+					}
+					latest[string(mk)] = latestMsg{op: op, val: bytes.Clone(mv)}
+				}
+				if err := bb.Validate(cfg, page); err != nil {
+					t.Fatalf("BranchBuffered post-msg Validate: %v", err)
+				}
+				var chain []ChainPage
+				if spilled {
+					if err := ValidateSidecar(cfg, side); err != nil {
+						t.Fatalf("ValidateSidecar: %v", err)
+					}
+					chain = []ChainPage{{Buf: side}}
+				}
+				merged, err := bb.MergedRun(cfg, page, chain, &sc, nil)
+				if err != nil {
+					t.Fatalf("MergedRun: %v", err)
+				}
+				// MergedRun is strictly ascending in key (arrival-stable within equal keys;
+				// taking the last message per key yields the newest-wins state!).
+				gotLatest := map[string]latestMsg{}
+				var prevKey []byte
+				for i, m := range merged {
+					if i > 0 && bytes.Compare(prevKey, m.Key) > 0 {
+						t.Fatalf("MergedRun unsorted: %x > %x", prevKey, m.Key)
+					}
+					prevKey = bytes.Clone(m.Key)
+					gotLatest[string(m.Key)] = latestMsg{op: m.Op, val: bytes.Clone(m.Val)}
+				}
+				if len(gotLatest) != len(latest) {
+					t.Fatalf("MergedRun distinct keys=%d, want %d", len(gotLatest), len(latest))
+				}
+				for k, want := range latest {
+					got, ok := gotLatest[k]
+					if !ok || got.op != want.op || !bytes.Equal(got.val, want.val) {
+						t.Fatalf("MergedRun key %x = %+v, want %+v", k, got, want)
+					}
+				}
+			}
+		}
+	})
+}
+
+// FuzzNodeCorruptPageNoPanic mutates built node/sidecar pages and raw byte
+// buffers across all 6 page types (0x01..0x05, 0x07), verifying:
+//  1. Validate never panics on any PageSize slice, and any error wraps ErrCorrupt;
+//  2. Any page accepted by Validate never panics in Search, DecodeAll, DescendIdx,
+//     Sidecar, or MergedRun.
+func FuzzNodeCorruptPageNoPanic(f *testing.F) {
+	f.Add(byte(0x01), byte(0x00), []byte{0x02, 0x00, 0x10, 0xff})
+	f.Add(byte(0x02), byte(0x08), []byte{0x08, 0x00, 0x01, 0x7f, 0x04, 0x80})
+	f.Add(byte(0x03), byte(0x00), []byte{0x03, 0x01, 0x06, 0xff, 0x07, 0xff})
+	f.Add(byte(0x04), byte(0x04), []byte{0x04, 0x10, 0x05, 0x20})
+	f.Add(byte(0x05), byte(0x09), []byte{0x01, 0x03, 0x06, 0x40, 0x12, 0x05})
+	f.Add(byte(0x07), byte(0x00), []byte{0x02, 0x10, 0x06, 0xff})
+
+	f.Fuzz(func(t *testing.T, ptype, cfgBits byte, muts []byte) {
+		cfg := &Config{
+			PageSize:    4096,
+			GroupTarget: 4,
+			SuffixWidth: int(cfgBits & 0x0c),
+			Checksums:   cfgBits&0x01 != 0,
+			BufferFence: cfgBits&0x02 != 0,
+			SpillDepth:  1,
+		}
+		pages, side := builtPages(cfg)
+		var base []byte
+		switch ptype % 7 {
+		case 0, 1, 2, 3, 4:
+			for _, p := range pages {
+				if p[0] == (ptype%5)+1 {
+					base = bytes.Clone(p)
+					break
+				}
+			}
+		case 5:
+			base = bytes.Clone(side)
+		default:
+			base = make([]byte, cfg.PageSize)
+			copy(base, muts)
+		}
+		if len(base) != cfg.PageSize {
+			base = make([]byte, cfg.PageSize)
+		}
+		page := base[:cfg.PageSize:cfg.PageSize]
+		for i := 0; i+2 < len(muts); i += 3 {
+			off := (int(muts[i])<<8 | int(muts[i+1])) % cfg.PageSize
+			page[off] ^= muts[i+2]
+		}
+
+		tc := TailCompare(func(KeyExtentRef, []byte) int { return 0 })
+		var kb []byte
+		var sc Scratch
+		sc.ensure(cfg)
+		checkVerdict := func(where string, err error) {
+			if err != nil && (!errors.Is(err, ErrCorrupt) || (!errors.Is(err, ErrStructure) && !errors.Is(err, ErrDigest))) {
+				t.Fatalf("%s error %v does not wrap ErrCorrupt+(ErrStructure|ErrDigest)", where, err)
+			}
+		}
+		checkReaderVerdicts := func() {
+			switch TypeOf(page) {
+			case PageLeafInterleaved:
+				_, _, _, err := LeafInterleaved{}.Search(cfg, page, []byte("k00010"), &kb, tc)
+				checkVerdict("LeafInterleaved.Search", err)
+				checkVerdict("LeafInterleaved.DecodeAll", LeafInterleaved{}.DecodeAll(cfg, page, &kb, func(_, _ []byte, _ *KeyExtentRef, _ *ExtentRef) {}))
+			case PageLeafSegregated:
+				_, _, _, err := LeafSegregated{}.Search(cfg, page, []byte("k00010"), &kb, tc)
+				checkVerdict("LeafSegregated.Search", err)
+				checkVerdict("LeafSegregated.DecodeAll", LeafSegregated{}.DecodeAll(cfg, page, &kb, func(_, _ []byte, _ *KeyExtentRef, _ *ExtentRef) {}))
+			case PageBranchPlain:
+				_, _, err := BranchPlain{}.DescendIdx(cfg, page, []byte("k00010"), tc)
+				checkVerdict("BranchPlain.DescendIdx", err)
+				checkVerdict("BranchPlain.DecodeAll", BranchPlain{}.DecodeAll(cfg, page, &kb, func(Sep) {}))
+			case PageBranchSegBase:
+				_, _, err := BranchSegregated{}.DescendIdx(cfg, page, []byte("k00010"), tc)
+				checkVerdict("BranchSegregated.DescendIdx", err)
+				checkVerdict("BranchSegregated.DecodeAll", BranchSegregated{}.DecodeAll(cfg, page, &kb, func(Sep) {}))
+			case PageBranchSegBuffer:
+				_, _, err := BranchBuffered{}.DescendIdx(cfg, page, []byte("k00010"), tc)
+				checkVerdict("BranchBuffered.DescendIdx", err)
+				checkVerdict("BranchBuffered.DecodeAll", BranchBuffered{}.DecodeAll(cfg, page, &kb, func(Sep) {}))
+				_, _, serr := BranchBuffered{}.Sidecar(cfg, page)
+				checkVerdict("BranchBuffered.Sidecar", serr)
+				_, merr := BranchBuffered{}.MergedRun(cfg, page, nil, &sc, nil)
+				checkVerdict("BranchBuffered.MergedRun", merr)
+			}
+		}
+
+		sideCopy := cappedPage(side)
+		verr := validateAny(cfg, page)
+		if verr != nil {
+			checkVerdict("Validate", verr)
+			checkReaderVerdicts()
+			readEverything(cfg, page, sideCopy)
+			return
+		}
+
+		// Validate accepted page: all readers and writers must run without panicking.
+		checkReaderVerdicts()
+		readEverything(cfg, page, sideCopy)
+		writeEverything(cfg, page, sideCopy)
+	})
+}
+
+// TestNodeKeyAndInlineTBoundaryTable pins exact key/value inline-vs-overflow
+// boundaries, empty-key/empty-value encoding, and DeriveInlineT geometry invariants.
+func TestNodeKeyAndInlineTBoundaryTable(t *testing.T) {
+	// 1. Config.Validate boundary table.
+	cfgCases := []struct {
+		name    string
+		cfg     Config
+		wantErr bool
+	}{
+		{"valid-4k", Config{PageSize: 4096, GroupTarget: 16}, false},
+		{"valid-64k-group1-maxspill", Config{PageSize: 65536, GroupTarget: 1, SpillDepth: MaxSpillDepth}, false},
+		{"bad-pagesize-2048", Config{PageSize: 2048, GroupTarget: 16}, true},
+		{"bad-pagesize-nonpow2", Config{PageSize: 12288, GroupTarget: 16}, true},
+		{"bad-pagesize-128k", Config{PageSize: 131072, GroupTarget: 16}, true},
+		{"bad-grouptarget-0", Config{PageSize: 4096, GroupTarget: 0}, true},
+		{"bad-grouptarget-256", Config{PageSize: 4096, GroupTarget: 256}, true},
+		{"bad-neg-suffix", Config{PageSize: 4096, GroupTarget: 16, SuffixWidth: -1}, true},
+		{"bad-spill-neg", Config{PageSize: 4096, GroupTarget: 16, SpillDepth: -1}, true},
+		{"bad-spill-over", Config{PageSize: 4096, GroupTarget: 16, SpillDepth: MaxSpillDepth + 1}, true},
+		{"bad-inlinet-over-max", Config{PageSize: 4096, GroupTarget: 16, InlineT: 4096}, true},
+	}
+	for _, tc := range cfgCases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := tc.cfg.Validate()
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("Validate(%+v) err=%v, wantErr=%v", tc.cfg, err, tc.wantErr)
+			}
+		})
+	}
+
+	// 2. Key/value boundary lengths across both leaf layouts and geometries.
+	for _, pageSize := range []int{4096, 65536} {
+		for _, csum := range []bool{false, true} {
+			for _, sfxW := range []int{0, 8} {
+				cfg := &Config{PageSize: pageSize, GroupTarget: 4, SuffixWidth: sfxW, Checksums: csum}
+				inlineT := cfg.InlineThreshold()
+				if inlineT < 100 {
+					t.Fatalf("unexpectedly tiny InlineThreshold=%d for %+v", inlineT, cfg)
+				}
+				keyLens := []int{0, 1, max(0, sfxW-1), sfxW, inlineT - 1, inlineT, inlineT + 1}
+				for _, l := range []validatableLeaf{LeafInterleaved{}, LeafSegregated{}} {
+					for _, kl := range keyLens {
+						// DeriveInlineT guarantees any two worst-case entries fit one page.
+						page := make([]byte, cfg.PageSize)
+						extents := map[UnitID][]byte{}
+						tc := TailCompare(func(ref KeyExtentRef, tail []byte) int {
+							return bytes.Compare(extents[ref.Page], tail)
+						})
+						var es []Entry
+						for pairIdx, pfxByte := range []byte{'a', 'z'} {
+							var k []byte
+							if kl == 0 && pairIdx == 0 {
+								k = []byte{}
+							} else {
+								k = bytes.Repeat([]byte{pfxByte}, max(1, kl))
+							}
+							e := Entry{Key: k, Val: []byte{}}
+							if len(k) > inlineT {
+								id := UnitID(10 + pairIdx)
+								extents[id] = bytes.Clone(k[inlineT:])
+								e.KeyExt = &KeyExtentRef{Page: id, Len: uint32(len(k))}
+							}
+							es = append(es, e)
+						}
+						if built := l.Build(cfg, page, es); built != len(es) {
+							t.Fatalf("ps=%d csum=%v sfx=%d %s kl=%d: built %d/%d",
+								pageSize, csum, sfxW, leafName(l), kl, built, len(es))
+						}
+						if err := l.Validate(cfg, page); err != nil {
+							t.Fatalf("Validate: %v", err)
+						}
+						var kb []byte
+						for _, e := range es {
+							_, _, ok, err := l.Search(cfg, page, e.Key, &kb, tc)
+							if err != nil || !ok {
+								t.Fatalf("Search key len %d failed: ok=%v err=%v", len(e.Key), ok, err)
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+}

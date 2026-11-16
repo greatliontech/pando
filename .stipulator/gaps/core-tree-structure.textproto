@@ -1,8 +1,0 @@
-# proto-file: proto/stipulator/v1/records.proto
-# proto-message: stipulator.v1.Gap
-
-requirement_id: "REQ-core-tree-structure"
-reason: "Enforced today by example pins (the differential oracles and split fixtures bound as witnesses assert routing, uniform depth, and separator consistency on every checked tree); the invariant tier wants a property witness over generated shapes, which lands with the corpus-wide witness pass."
-content_hash: "a775e6c8fc85436b38c8b8a8f16be3380e0165755041a0d8ef3abae95d8cd08b"
-source_hash: "6105194d90fb11edcc1f64af9397559ba4b6b6249f2923606c62cfa48a2d6f91"
-lands { covered: "REQ-core-tree-structure" }

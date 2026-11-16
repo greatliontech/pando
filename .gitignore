@@ -1,2 +1,3 @@
 .gomutant/*.campaign
 *.test
+benchmarks/.profiles/

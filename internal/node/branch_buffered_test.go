@@ -491,9 +491,37 @@ func FuzzBufferOps(f *testing.F) {
 			if got := bufferCount(l, cfg, page); got != wantIn {
 				t.Fatalf("in-page count %d, model %d", got, wantIn)
 			}
+			if err := l.Validate(cfg, page); err != nil {
+				t.Fatalf("Validate buffered branch: %v", err)
+			}
 			if linked {
 				if got := sidecarCount(cfg, side); got != len(sideRun) {
 					t.Fatalf("sidecar count %d, model %d", got, len(sideRun))
+				}
+				if err := ValidateSidecar(cfg, side); err != nil {
+					t.Fatalf("ValidateSidecar: %v", err)
+				}
+			}
+			// Tight-gap buffer-window check (REQ-format-buffer-window): pack
+			// separators until the free gap cannot hold buffer metadata, then
+			// verify appendMessage refuses cleanly without encroaching on the
+			// suffix heap or invalidating the page.
+			tightPage := make([]byte, cfg.PageSize)
+			var dense []Sep
+			for s := 0; s < 140; s++ {
+				k := append([]byte{'s', byte(s >> 8), byte(s)}, bytes.Repeat([]byte{byte('a' + s%23)}, 20)...)
+				dense = append(dense, Sep{Key: k, Ptr: UnitID(s + 10)})
+				if l.Build(cfg, tightPage, dense, 1) < len(dense) {
+					dense = dense[:len(dense)-1]
+					l.Build(cfg, tightPage, dense, 1)
+					break
+				}
+			}
+			for j := 0; j+2 < len(data) && j < 12; j += 3 {
+				m := Msg{Op: data[j] & 1, Key: []byte{data[j+1], data[j+2]}, Val: []byte{data[j]}}
+				_ = appendMessage(l, cfg, tightPage, m)
+				if err := l.Validate(cfg, tightPage); err != nil {
+					t.Fatalf("tight-gap buffered branch Validate failed: %v", err)
 				}
 			}
 		}

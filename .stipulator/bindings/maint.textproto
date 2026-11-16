@@ -400,3 +400,13 @@ bindings {
   role: BINDING_ROLE_TESTS
   shape_hash: "004ce67f8219b7ddc61ba0b583569dae47aa738a6c8be7adb548eb97de709bf0"
 }
+
+bindings {
+  requirement_id: "REQ-maint-defrag"
+  content_hash: "399c8d6bdcf5fcd584bb44b2d8f51ef3bdcd8d5c6795d200bd6d5bf6dd23ed3c"
+  source_hash: "decd5a5cbefefdf9a9346e6a3985f8615ec2292415eef250b5ecf8321854c563"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestWedgePathAdvancesRotation"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "87dec448d6e3881dc5dfab8460694ad4ed3941071cefac68ee44339470d6aaf1"
+}

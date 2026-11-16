@@ -2,6 +2,7 @@ package tree
 
 import (
 	"fmt"
+	"slices"
 
 	"github.com/greatliontech/pando/internal/node"
 )
@@ -44,15 +45,12 @@ type RegRecord struct {
 	NodeSizeExp uint8 // node-size exponent: node = unit x 2^exp (REQ-format-node-geometry)
 }
 
-// Flush-policy bits of a registry record's Policy byte. Zero means the
-// original behavior: unfenced buffers, no sidecar, full drains.
+// Flush-policy bits of a registry record's Policy byte. Zero selects
+// unfenced buffers and full drains.
 const (
 	PolicyFence        byte = 0x01 // buffered pages carry the key-prefix fence band
-	PolicyDrainFullest byte = 0x04 // drains deliver only the fullest child band
+	PolicyDrainFullest byte = 0x02 // drains deliver only the fullest child band
 	policyKnown             = PolicyFence | PolicyDrainFullest
-	// Bit 0x02 once carried the single-sidecar toggle; the SpillDepth
-	// byte is its sole successor (one field, no agreement to
-	// maintain), and readers reject the bit as unknown.
 )
 
 // EncodeRegRecord renders r into its 16-byte wire form. An exponent
@@ -80,6 +78,17 @@ func EncodeRegRecord(r RegRecord) []byte {
 func DecodeRegRecord(b []byte) (RegRecord, error) {
 	if len(b) != regRecordSize {
 		return RegRecord{}, fmt.Errorf("%w: registry record of %d bytes, want %d", ErrCorrupt, len(b), regRecordSize)
+	}
+	if b[10] == 0 {
+		return RegRecord{}, fmt.Errorf("%w: registry record carries zero group target", ErrCorrupt)
+	}
+	leaves := node.LeafTypes()
+	if !slices.Contains(leaves[:], b[11]) {
+		return RegRecord{}, fmt.Errorf("%w: registry record carries unknown leaf layout %#x", ErrCorrupt, b[11])
+	}
+	branches := node.BranchTypes()
+	if !slices.Contains(branches[:], b[12]) {
+		return RegRecord{}, fmt.Errorf("%w: registry record carries unknown branch layout %#x", ErrCorrupt, b[12])
 	}
 	if b[13]&^policyKnown != 0 {
 		return RegRecord{}, fmt.Errorf("%w: registry record carries unknown policy bits %x", ErrCorrupt, b[13])

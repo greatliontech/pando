@@ -1,5 +1,5 @@
 # Close-out mutation campaigns
 
-Lands: 4 (`docs/plans/unified-engine.md`).
+Lands: user decision.
 
-Run full close-out `gomutant` mutation campaigns across `internal/node`, `internal/file`, `internal/tree`, `internal/pager`, and root `pando` under `--vouch github.com/zeebo/xxh3:key` after Chunk 3's final primitives and Chunk 4's property witnesses land, triaging every survivor by strengthening tests or recording a demonstrated equivalence.
+Run full package-wide `gomutant run` mutation campaigns across `internal/file`, `internal/node`, `internal/tree`, `internal/pager`, and root `pando` with `--vouch` entries matching `benchmarks/vouches` (`github.com/zeebo/xxh3:key` and the `pgregory.net/rapid` post-init globals) once upstream `gomutant` oracle-scoping and execution efficiency updates land, triaging any survivors by strengthening tests or recording demonstrated equivalences.

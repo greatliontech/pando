@@ -1,8 +1,0 @@
-# proto-file: proto/stipulator/v1/records.proto
-# proto-message: stipulator.v1.Gap
-
-requirement_id: "REQ-batch-exactly-once"
-reason: "Enforced today by example pins (the failure-isolation and panic-rollback tests and the group-commit concurrency test); the invariant tier's property witness lands with the corpus-wide witness pass."
-content_hash: "01ac4f115b84dd3f14194edf8a2ff5f8c4f05208ae7b487aeff5324061116e1c"
-source_hash: "ee25561863b42f8ebc4b691363412a25f6eb1993ba5ca2c69240c15ffce5ff2d"
-lands { covered: "REQ-batch-exactly-once" }

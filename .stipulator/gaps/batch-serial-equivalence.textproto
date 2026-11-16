@@ -1,8 +1,0 @@
-# proto-file: proto/stipulator/v1/records.proto
-# proto-message: stipulator.v1.Gap
-
-requirement_id: "REQ-batch-serial-equivalence"
-reason: "built; the witness pass (docs/issues/witness-pass.md) binds the suite and settles the witness class"
-content_hash: "858929539474778df4d9d335e75426f109e39d147fa59d412e0dfcb74679875b"
-source_hash: "c111fc366605058ef81c36a5711f128a7b5ff22cf294f34111a725d4d23a5db7"
-lands { covered: "REQ-batch-serial-equivalence" }

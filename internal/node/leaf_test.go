@@ -482,10 +482,18 @@ func TestLeafGoldenEncoding(t *testing.T) {
 func FuzzLeafSplice(f *testing.F) {
 	f.Add([]byte{0x01, 0x42, 0x03, 0x80, 0x11, 0x22})
 	f.Add([]byte{0xff, 0x00, 0xaa, 0x55, 0x10, 0x20, 0x30, 0x40, 0x50})
+	// Consecutive zero-length values (a%29 == 0) inserted and deleted out
+	// of order so segregated VOff maintenance must select adjusted entries
+	// strictly by entry index rather than byte-offset comparison.
+	f.Add([]byte{
+		0x00, 0, 0x03, 0x00, 0, 0x01, 0x00, 0, 0x05, 0x00, 0, 0x02,
+		0x00, 29, 0x04, 0x01, 0, 0x02, 0x00, 0, 0x00, 0x01, 0, 0x03,
+	})
 	f.Fuzz(func(t *testing.T, data []byte) {
 		for _, l := range leafLayouts() {
 			cfg := testConfig(0)
 			page := make([]byte, cfg.PageSize)
+			l.Build(cfg, page, nil)
 			var sc Scratch
 			model := map[string][]byte{}
 			for i := 0; i+2 < len(data); i += 3 {
@@ -507,6 +515,11 @@ func FuzzLeafSplice(f *testing.F) {
 						t.Fatalf("%s: delete(%x) = %v, model had %v", leafName(l), key, ok, had)
 					}
 					delete(model, string(key))
+				}
+			}
+			if v, ok := l.(interface{ Validate(*Config, []byte) error }); ok {
+				if err := v.Validate(cfg, page); err != nil {
+					t.Fatalf("%s: Validate after splice stream: %v", leafName(l), err)
 				}
 			}
 			var kb []byte

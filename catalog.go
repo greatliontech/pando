@@ -183,13 +183,16 @@ func rowsOf(rec tree.RegRecord) (leafRow, branchRow, error) {
 }
 
 func (db *DB) serve(rec tree.RegRecord) (catEntry, error) {
+	l, b, err := rowsOf(rec)
+	if err != nil {
+		return catEntry{}, err
+	}
 	cfg, err := db.geometryConfig(rec)
 	if err != nil {
 		return catEntry{}, err
 	}
-	l, b, err := rowsOf(rec)
-	if err != nil {
-		return catEntry{}, err
+	if err := cfg.Validate(); err != nil {
+		return catEntry{}, fmt.Errorf("%w: %v", tree.ErrCorrupt, err)
 	}
 	return catEntry{rec: rec, cfg: cfg, leaf: l, branch: b}, nil
 }
@@ -222,6 +225,8 @@ func (db *DB) nodeConfig(rec tree.RegRecord) node.Config {
 		PageSize:     pager.UnitSize << rec.NodeSizeExp,
 		GroupTarget:  int(rec.GroupTarget),
 		SuffixWidth:  int(rec.SuffixWidth),
+		LeafType:     rec.LeafType,
+		BranchType:   rec.BranchType,
 		Checksums:    db.p.Checksums(),
 		BufferFence:  rec.Policy&tree.PolicyFence != 0,
 		SpillDepth:   int(rec.SpillDepth),
@@ -301,11 +306,24 @@ func (tx *Tx) Trees(lo, hi []byte) ([]string, error) {
 
 func walkRegistry(reg *tree.Tree, lo, hi []byte, f func(name string) error) error {
 	c := reg.Cursor()
-	for ok := c.SeekGE(lo); ok; ok = c.Next() {
+	var prev []byte
+	prevSet := false
+	start := false
+	if lo == nil {
+		start = c.First()
+	} else {
+		start = c.SeekGE(lo)
+	}
+	for ok := start; ok; ok = c.Next() {
 		k := c.Key()
+		if prevSet && bytes.Compare(k, prev) <= 0 {
+			return fmt.Errorf("%w: registry entries out of ascending byte order", tree.ErrCorrupt)
+		}
 		if hi != nil && bytes.Compare(k, hi) >= 0 {
 			break
 		}
+		prev = append(prev[:0], k...)
+		prevSet = true
 		if _, err := c.Value(); err != nil {
 			return err
 		}

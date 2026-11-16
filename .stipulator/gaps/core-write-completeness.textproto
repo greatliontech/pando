@@ -1,8 +1,0 @@
-# proto-file: proto/stipulator/v1/records.proto
-# proto-message: stipulator.v1.Gap
-
-requirement_id: "REQ-core-write-completeness"
-reason: "built; the witness pass (docs/issues/witness-pass.md) binds the suite and settles the witness class — the bound property test is a hand-driven randomized oracle the checker classifies example-grade"
-content_hash: "68add58de33fc481a22187e4ddf4362cea147470350c50414823b9df6244316e"
-source_hash: "37520095ec9e8a98b44352de49df62205ceab6ae5a47096e22905aaf598313fa"
-lands { covered: "REQ-core-write-completeness" }

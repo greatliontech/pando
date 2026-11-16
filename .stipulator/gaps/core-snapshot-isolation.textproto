@@ -1,8 +1,0 @@
-# proto-file: proto/stipulator/v1/records.proto
-# proto-message: stipulator.v1.Gap
-
-requirement_id: "REQ-core-snapshot-isolation"
-reason: "Example pins landed with the public snapshot surface (stability + View/Close race witnesses); the invariant tier's property witness lands with the corpus-wide witness pass."
-content_hash: "286a7cbdfd59cd7b949199127c9284a0e7d67013be67a00881e4f264ec9799c3"
-source_hash: "b97631fc43642871a96b0ae78418ecda80e13558f7275e742f609465f172bf41"
-lands { covered: "REQ-core-snapshot-isolation" }

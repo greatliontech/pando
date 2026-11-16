@@ -1,10 +1,12 @@
 package pando
 
 import (
+	"bytes"
 	"fmt"
-	"github.com/greatliontech/pando/internal/node"
 	"testing"
 	"time"
+
+	"github.com/greatliontech/pando/internal/node"
 )
 
 // TestDefragPacksStrandedFragmentation pins REQ-maint-defrag end to
@@ -763,5 +765,200 @@ func TestStopWithoutABarIssuesNoUpdate(t *testing.T) {
 	db.stopMaintenance()
 	if after := db.Stats(); after.Updates != before.Updates || after.Batches != before.Batches {
 		t.Fatalf("stop with nothing to tear down ran %d updates in %d batches", after.Updates-before.Updates, after.Batches-before.Batches)
+	}
+}
+
+// TestWedgePathAdvancesRotation pins cross-circuit rotation past a
+// placement-starved tree (base + treeIdx + 1): "a_wedged" uses 16 KiB
+// nodes (NodeSizeExp: 2, 4 units/node) at height 2 so relocating its
+// straddling leaf out of W_A requires canAlloc(4, 4) = 8 unbarred units,
+// while "b_unwedged" uses 4 KiB nodes at height 1 requiring canAlloc(1, 0) = 1
+// unit and unbarred external free space sits in [2, 7] units. Circuit 1
+// wedges on "a_wedged" with zero shadow writes and must advance
+// defragRot = base + treeIdx + 1 so Circuit 2 starts at "b_unwedged",
+// vacates W_B, and marks W_B packed.
+func TestWedgePathAdvancesRotation(t *testing.T) {
+	db, _ := openTemp(t, Options{Windows: WindowsOff})
+	defer db.Close()
+
+	// Step 1: Create height-2 "a_wedged" (NodeSizeExp: 2 -> 4-unit nodes; two
+	// 10 KiB inline entries split into 2 leaves under 1 root branch) with its
+	// second leaf placed at [W_A-3, W_A+1), followed by 3 droppable units at
+	// W_A+1..3, and "b_unwedged" (1-unit root leaf at W_B+0 + 3 droppable units
+	// at W_B+1..3).
+	if err := db.Update(func(tx *Tx) error {
+		a, err := tx.CreateTree("a_wedged", TreeConfig{NodeSizeExp: 2, GroupTarget: 1})
+		if err != nil {
+			return err
+		}
+		if err := a.Put([]byte("k1"), bytes.Repeat([]byte{'A'}, 7000)); err != nil {
+			return err
+		}
+		if err := a.Put([]byte("k2"), bytes.Repeat([]byte{'B'}, 7000)); err != nil {
+			return err
+		}
+		zk, err := tx.CreateTree("z_keep", TreeConfig{})
+		if err != nil {
+			return err
+		}
+		if err := zk.Put([]byte("warm"), []byte("1")); err != nil {
+			return err
+		}
+		return a.Put([]byte("k3"), bytes.Repeat([]byte{'C'}, 7000))
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := db.Update(func(tx *Tx) error {
+		a, err := tx.Tree("a_wedged")
+		if err != nil {
+			return err
+		}
+		zk, err := tx.Tree("z_keep")
+		if err != nil {
+			return err
+		}
+		// Warm "a_wedged"'s root branch (on "k3") and "z_keep"'s root leaf into writable memory.
+		if err := a.Put([]byte("k3"), bytes.Repeat([]byte{'C'}, 7000)); err != nil {
+			return err
+		}
+		if err := zk.Put([]byte("warm"), []byte("2")); err != nil {
+			return err
+		}
+		// Consume any prior RPL units so HighWater allocations below are contiguous.
+		for i := 0; db.p.Metrics().ListedUnits+db.p.Metrics().PoolUnits > 0; i++ {
+			zp, err := tx.CreateTree(fmt.Sprintf("z_eat_%02d", i), TreeConfig{})
+			if err != nil {
+				return err
+			}
+			if err := zp.Put([]byte("e"), []byte("1")); err != nil {
+				return err
+			}
+		}
+		for p := 0; db.p.HighWater()%4 != 1; p++ {
+			zp, err := tx.CreateTree(fmt.Sprintf("z_pad_%d", p), TreeConfig{})
+			if err != nil {
+				return err
+			}
+			if err := zp.Put([]byte("p"), []byte("1")); err != nil {
+				return err
+			}
+		}
+		// "k1"'s 4-unit leaf lands at [4m+1, 4m+5), placing its last unit at W_A+0!
+		if err := a.Put([]byte("k1"), bytes.Repeat([]byte{'A'}, 7000)); err != nil {
+			return err
+		}
+		if db.p.HighWater()%4 != 1 {
+			t.Fatalf("expected HighWater == 1 mod 4 at W_A+1, got %d", db.p.HighWater())
+		}
+		if err := zk.Put([]byte("drop-wa"), make([]byte, 8192)); err != nil {
+			return err
+		}
+		// W_B (aligned): 1-unit root leaf of "b_unwedged" + 3-unit droppable run.
+		if db.p.HighWater()%4 != 0 {
+			t.Fatalf("expected HighWater == 0 mod 4 at W_B, got %d", db.p.HighWater())
+		}
+		b, err := tx.CreateTree("b_unwedged", TreeConfig{})
+		if err != nil {
+			return err
+		}
+		if err := b.Put([]byte("k"), []byte("v")); err != nil {
+			return err
+		}
+		if err := zk.Put([]byte("drop-wb"), make([]byte, 8192)); err != nil {
+			return err
+		}
+		// One droppable 1-unit tree for an extra external single (keeping external in [3, 6]).
+		tmp, err := tx.CreateTree("tmp_ext", TreeConfig{})
+		if err != nil {
+			return err
+		}
+		if err := tmp.Put([]byte("k"), []byte("v")); err != nil {
+			return err
+		}
+		return zk.Put([]byte("guard"), make([]byte, 12288))
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Drain any RPL units retired by Step 2 using 1-unit leaves so zero
+	// 4-unit runs survive outside [W_A, W_B].
+	if db.Stats().ReclaimBacklogUnits > 0 {
+		if err := db.Update(func(tx *Tx) error {
+			for s := 0; db.p.Metrics().ListedUnits+db.p.Metrics().PoolUnits > 0; s++ {
+				zs, err := tx.CreateTree(fmt.Sprintf("z_sink_%02d", s), TreeConfig{})
+				if err != nil {
+					return err
+				}
+				if err := zs.Put([]byte("s"), []byte("1")); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := db.Update(func(tx *Tx) error {
+		zk, err := tx.Tree("z_keep")
+		if err != nil {
+			return err
+		}
+		if _, err := zk.Delete([]byte("drop-wa")); err != nil {
+			return err
+		}
+		if _, err := zk.Delete([]byte("drop-wb")); err != nil {
+			return err
+		}
+		return tx.DropTree("tmp_ext")
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Circuit 1 starts at "a_wedged" and wedges after maintWedgeSlices
+	// no-progress slices because no unbarred 2-unit run exists outside [W_A, W_B].
+	var c1Done bool
+	for i := 0; i < maintWedgeSlices+2; i++ {
+		rep, err := db.DefragStep(4)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rep.Moved != 0 {
+			t.Fatalf("circuit 1 slice %d unexpectedly moved %d units", i, rep.Moved)
+		}
+		if rep.CircuitDone {
+			c1Done = true
+			if rep.Marked != 0 {
+				t.Fatalf("circuit 1 marked %d windows despite wedging on tree 0", rep.Marked)
+			}
+			break
+		}
+	}
+	if !c1Done {
+		t.Fatal("circuit 1 did not complete via wedge advance")
+	}
+
+	// Circuit 2 must start rotated at "b_unwedged", relocate its 1-unit
+	// leaf out of W_B on slice 0, and mark W_B packed on completion.
+	totalMoved := 0
+	var c2Final DefragReport
+	for i := 0; i < maintWedgeSlices+3; i++ {
+		rep, err := db.DefragStep(4)
+		if err != nil {
+			t.Fatal(err)
+		}
+		totalMoved += rep.Moved
+		if rep.CircuitDone {
+			c2Final = rep
+			break
+		}
+	}
+	if !c2Final.CircuitDone || totalMoved == 0 || c2Final.Marked != 1 {
+		t.Fatalf("circuit 2 after wedge rotation: done=%v moved=%d marked=%d, want true, >=1, 1",
+			c2Final.CircuitDone, totalMoved, c2Final.Marked)
+	}
+	if rep, err := db.Scrub(); err != nil || len(rep.Faults) != 0 {
+		t.Fatalf("Scrub after wedge rotation: err=%v faults=%v", err, rep.Faults)
 	}
 }

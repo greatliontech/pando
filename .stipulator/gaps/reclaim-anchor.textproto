@@ -1,8 +1,0 @@
-# proto-file: proto/stipulator/v1/records.proto
-# proto-message: stipulator.v1.Gap
-
-requirement_id: "REQ-reclaim-anchor"
-reason: "built; the witness pass (docs/issues/witness-pass.md) binds the suite and settles the witness class"
-content_hash: "0bf79044b0f79ea6c3af3774ee4d28925a68b3593a82f68acf44a1c372b23e5a"
-source_hash: "852958f613f353c8f1b3aef8ca6ad3dfbe43cd4d34410126479e8b1511645ae6"
-lands { covered: "REQ-reclaim-anchor" }

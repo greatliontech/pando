@@ -1,10 +1,8 @@
 # Issues
 
-Deferred follow-ups. Each carries a `Lands:` trigger naming a chunk of the active plan (`docs/plans/unified-engine.md`), a checkable condition, or `user decision`.
+Tracked follow-ups. Each carries a concrete `Lands:` slot in `docs/plans/unified-engine.md` or an explicitly user-authorized `user decision`.
 
-- **[witness-pass](witness-pass.md)** — bind existing and new property/structural witnesses across `internal/node`, `internal/tree`, `internal/pager`, and root `pando`, retracting remaining placeholder coverage gaps with `stipulator check` green. *Lands: 4.*
-- **[wedge-starvation-fixture](wedge-starvation-fixture.md)** — deterministic placement-starvation fixture enforcing the defrag wedge path's `base + treeIdx + 1` rotation advancement. *Lands: 4.*
-- **[deferred-close-out-campaigns](deferred-close-out-campaigns.md)** — full close-out `gomutant` mutation campaigns over `internal/node`, `internal/file`, `internal/tree`, `internal/pager`, and root `pando` under `--vouch github.com/zeebo/xxh3:key` after all tests land. *Lands: 4.*
-- **[index-leaf-encodings](index-leaf-encodings.md)** — trie and posting-run leaf layouts for space and scan locality on high-fanout secondary index shapes. *Lands: user decision.*
-- **[page-transforms](page-transforms.md)** — per-tree compression and encrypt-at-rest transform seam with opt-in owned-byte read returns. *Lands: user decision.*
-- **[comparebench-pebble-arm-toolchain](comparebench-pebble-arm-toolchain.md)** — `comparebench`'s `pebble` arm fails to compile on `go 1.27` (`cockroachdb/swiss` linknames); `./cmd/pandoarm` builds cleanly. *Lands: when a new `pebble`-arm comparison run is requested (`cd comparebench && go build ./...`).*
+- **[write-load-lcp-hotspots-and-bench-coverage](write-load-lcp-hotspots-and-bench-coverage.md)** — multi-unit slab buffer pooling, zero-alloc `BranchBuffered` drain arenas, ping-pong bulk `Load` buffers, 8-byte word `lcp`/`compareLCP`, `visitRec` scratch reuse, and 5-package benchmark coverage gaps. *Lands: Chunk 5 of `docs/plans/unified-engine.md`.*
+- **[encryption-at-rest](encryption-at-rest.md)** — store-level `XAES-256-GCM` encryption-at-rest with key commitment and epoch-retired `Snap`-pinned plaintext frame caching. *Lands: Chunk 6 of `docs/plans/unified-engine.md`.*
+- **[deferred-close-out-campaigns](deferred-close-out-campaigns.md)** — full close-out `gomutant` mutation campaigns over `internal/file`, `internal/node`, `internal/tree`, `internal/pager`, and root `pando` using the vouches in `benchmarks/vouches` once upstream `gomutant` efficiency updates land. *Lands: user decision.*
+- **[public-ci-and-release-workflows](public-ci-and-release-workflows.md)** — GitHub Actions CI/release workflows deferred while the repository is private to avoid draining hosted CI minutes; `pew` benchmarks and profiles run strictly on dedicated local hardware unless a self-hosted runner on this machine is configured. *Lands: user decision.*

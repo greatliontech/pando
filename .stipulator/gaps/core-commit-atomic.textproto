@@ -1,8 +1,0 @@
-# proto-file: proto/stipulator/v1/records.proto
-# proto-message: stipulator.v1.Gap
-
-requirement_id: "REQ-core-commit-atomic"
-reason: "built; the witness pass (docs/issues/witness-pass.md) binds the suite and settles the witness class"
-content_hash: "06e400632d76ab631f79a320b3712b67e64c6a3adc0ed5058199d56ee8e17ebf"
-source_hash: "8b4129802b6fa2810da121560a931594ffb27703d75323018b3280561c769231"
-lands { covered: "REQ-core-commit-atomic" }

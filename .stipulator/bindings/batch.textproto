@@ -370,3 +370,103 @@ bindings {
   role: BINDING_ROLE_TESTS
   shape_hash: "bed4d89d48f98939a62ffa2f56934a2cdf5c06e3dd88c30a907f64a96e0d6355"
 }
+
+bindings {
+  requirement_id: "REQ-batch-serial-equivalence"
+  content_hash: "858929539474778df4d9d335e75426f109e39d147fa59d412e0dfcb74679875b"
+  source_hash: "c111fc366605058ef81c36a5711f128a7b5ff22cf294f34111a725d4d23a5db7"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.FuzzBatchEquivalenceIsolationAndScopes"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "9c5e28673582a89f35646c5e52e5ed4e09c5c609481f941ad57aeb8d4217585d"
+}
+
+bindings {
+  requirement_id: "REQ-batch-exactly-once"
+  content_hash: "01ac4f115b84dd3f14194edf8a2ff5f8c4f05208ae7b487aeff5324061116e1c"
+  source_hash: "ee25561863b42f8ebc4b691363412a25f6eb1993ba5ca2c69240c15ffce5ff2d"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.FuzzBatchEquivalenceIsolationAndScopes"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "9c5e28673582a89f35646c5e52e5ed4e09c5c609481f941ad57aeb8d4217585d"
+}
+
+bindings {
+  requirement_id: "REQ-batch-failure-isolation"
+  content_hash: "e15fcdca57bcc6d508802faad5ed40a2ce7bee115c583804249837e9997676ec"
+  source_hash: "4ccd33ae1a108b0d5f4d60822d72ff1b583acb7ae78fa9cd6acc42ff746d45a2"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.FuzzBatchEquivalenceIsolationAndScopes"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "9c5e28673582a89f35646c5e52e5ed4e09c5c609481f941ad57aeb8d4217585d"
+}
+
+bindings {
+  requirement_id: "REQ-batch-scope-write"
+  content_hash: "44450b02795fa86a5fd76961e45a610c99a5a0a25e42b8f231affd43ef1a101d"
+  source_hash: "df1761695ce205bf7414b81c1d913cde4cd21ad021194efa2ec9dadac65974a6"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.FuzzBatchEquivalenceIsolationAndScopes"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "9c5e28673582a89f35646c5e52e5ed4e09c5c609481f941ad57aeb8d4217585d"
+}
+
+bindings {
+  requirement_id: "REQ-batch-scope-order"
+  content_hash: "8f3cec3a8f758b9f7938aeb3772141bd11f9b4e3d2afac34bb95dbf9f99402f9"
+  source_hash: "ca89aa64f97268bcba9becb353a1eb9c083234e67990dd672ed2854754f89d9a"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.FuzzBatchEquivalenceIsolationAndScopes"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "9c5e28673582a89f35646c5e52e5ed4e09c5c609481f941ad57aeb8d4217585d"
+}
+
+bindings {
+  requirement_id: "REQ-batch-serial-equivalence"
+  content_hash: "858929539474778df4d9d335e75426f109e39d147fa59d412e0dfcb74679875b"
+  source_hash: "c111fc366605058ef81c36a5711f128a7b5ff22cf294f34111a725d4d23a5db7"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestPropGroupCommitBatchEquivalence"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "595437f21481904d2b14d84a3c985002c43086d4f23dd4c140117426ac1e7cc7"
+}
+
+bindings {
+  requirement_id: "REQ-batch-exactly-once"
+  content_hash: "01ac4f115b84dd3f14194edf8a2ff5f8c4f05208ae7b487aeff5324061116e1c"
+  source_hash: "ee25561863b42f8ebc4b691363412a25f6eb1993ba5ca2c69240c15ffce5ff2d"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestPropGroupCommitBatchEquivalence"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "595437f21481904d2b14d84a3c985002c43086d4f23dd4c140117426ac1e7cc7"
+}
+
+bindings {
+  requirement_id: "REQ-batch-failure-isolation"
+  content_hash: "e15fcdca57bcc6d508802faad5ed40a2ce7bee115c583804249837e9997676ec"
+  source_hash: "4ccd33ae1a108b0d5f4d60822d72ff1b583acb7ae78fa9cd6acc42ff746d45a2"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestPropGroupCommitBatchEquivalence"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "595437f21481904d2b14d84a3c985002c43086d4f23dd4c140117426ac1e7cc7"
+}
+
+bindings {
+  requirement_id: "REQ-batch-scope-write"
+  content_hash: "44450b02795fa86a5fd76961e45a610c99a5a0a25e42b8f231affd43ef1a101d"
+  source_hash: "df1761695ce205bf7414b81c1d913cde4cd21ad021194efa2ec9dadac65974a6"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestPropGroupCommitBatchEquivalence"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "595437f21481904d2b14d84a3c985002c43086d4f23dd4c140117426ac1e7cc7"
+}
+
+bindings {
+  requirement_id: "REQ-batch-scope-order"
+  content_hash: "8f3cec3a8f758b9f7938aeb3772141bd11f9b4e3d2afac34bb95dbf9f99402f9"
+  source_hash: "ca89aa64f97268bcba9becb353a1eb9c083234e67990dd672ed2854754f89d9a"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestPropGroupCommitBatchEquivalence"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "595437f21481904d2b14d84a3c985002c43086d4f23dd4c140117426ac1e7cc7"
+}

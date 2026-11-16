@@ -64,7 +64,7 @@ This spec defines the on-disk wire format of the database file head, registry re
 | `10` | `GroupTarget` `u8` | restart-group target (`>= 1`) |
 | `11` | `LeafType` `u8` | leaf page type (`0x01` or `0x02`) |
 | `12` | `BranchType` `u8` | branch page type (`0x03`, `0x04`, or `0x05`) |
-| `13` | `Policy` `u8` | bit `0`: buffer fence enabled; bit `2`: drain fullest child band only; all other bits `0` |
+| `13` | `Policy` `u8` | bit `0`: buffer fence enabled; bit `1`: drain fullest child band only; bits `2..7`: `0` |
 | `14` | `SpillDepth` `u8` | max buffered sidecar chain length (`0` = in-page only) |
 | `15` | `NodeSizeExp` `u8` | node size exponent `0..4` (`4096 << NodeSizeExp`) |
 

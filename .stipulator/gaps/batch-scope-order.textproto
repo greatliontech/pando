@@ -1,8 +1,0 @@
-# proto-file: proto/stipulator/v1/records.proto
-# proto-message: stipulator.v1.Gap
-
-requirement_id: "REQ-batch-scope-order"
-reason: "built; the witness pass (docs/issues/witness-pass.md) binds the suite and settles the witness class"
-content_hash: "8f3cec3a8f758b9f7938aeb3772141bd11f9b4e3d2afac34bb95dbf9f99402f9"
-source_hash: "ca89aa64f97268bcba9becb353a1eb9c083234e67990dd672ed2854754f89d9a"
-lands { covered: "REQ-batch-scope-order" }

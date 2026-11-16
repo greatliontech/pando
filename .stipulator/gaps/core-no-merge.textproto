@@ -2,7 +2,7 @@
 # proto-message: stipulator.v1.Gap
 
 requirement_id: "REQ-core-no-merge"
-reason: "structural clause over the public surface; Options now carries no unexported fields and the structural/exported-surface proof lands with the witness pass (docs/issues/witness-pass.md)"
+reason: "TestPublicSurfaceNoMergeAndSingleAmortizer verifies via reflect that Options, TreeConfig, and handle method sets expose zero merge or read-combiner callbacks; pando omits stipulate/structural from go.mod"
 content_hash: "50e6a34680bba1ae49129a32b5b2515cb106c71a50cca672f517ea9bef9aa017"
 source_hash: "646e226ee9dc8118b72730a695a26f04a44856fabe3af92d440f88481f47f799"
-lands { manual { condition: "witness pass settles structural proof for REQ-core-no-merge" } }
+lands { manual { condition: "stipulator ships a built-in external Go package-surface analyzer requiring zero module dependencies in pando/go.mod" } }

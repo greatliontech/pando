@@ -1,0 +1,12 @@
+# Write, bulk-load, and LCP hot-path allocations and benchmark coverage gaps
+
+Lands: Chunk 5 of `docs/plans/unified-engine.md`.
+
+Pinned `pew` CPU and `alloc_space` profiling across `internal/node`, `internal/pager`, `internal/tree`, and root `pando` confirmed `0 allocs/op` on warm read paths (`BenchmarkPageRead`, `BenchmarkBranchDescend`, `BenchmarkEstimateSpan`, `BenchmarkViewGet`, `BenchmarkDNS/get`, `BenchmarkProtodbRead`, `BenchmarkSuffixScan`) while surfacing eight concrete write/bulk-load/walk hotspots and five benchmark coverage gaps:
+
+1. **`internal/pager` multi-unit slab churn (`pager.go:845, 1990`):** `Pager.pool` recycles only 1-unit (`4 KiB`) buffers, discarding `8..64 KiB` (`NodeSizeExp` `1..4`) node buffers every commit (`45.4%` of `BenchmarkProtodbApply` allocs; `73.6%` of `BenchmarkUnitChurn` allocs), and `recycle()` reallocates `dirty`/`exempt` maps and drops `slab`/`batchAllocs` slices instead of `clear(...)` + `[:0]`.
+2. **`BranchBuffered` drain & root-path churn (`buffered.go:756, 883-893`, `branch_buffered.go:371`):** `copyRun` allocates `[]node.Msg` plus `2 × bytes.Clone` per message (`39.7%` of `BenchmarkProtodbApply` allocs), and `deliver` appends onto `nil` `path` inside the per-message root drain loop (`6.5%` of `BenchmarkProtodbApply` allocs).
+3. **Bulk `Tree.Load` leaf-arena churn (`load.go:261-283`):** `finalizeLeaf` allocates fresh `ents`, `arena`, and `lastPrev` buffers per finalized leaf (`56.8%` of `BenchmarkDNS/axfr` allocs) instead of ping-pong per-level buffers.
+4. **`node.lcp` / `compareLCP` & `computeLCPs` (`node.go:790-826`):** `computeLCPs` allocates `make([]int, len(es))` on every leaf `Build` despite receiving scratch `dst`, and `lcp` / `compareLCP` loop byte-by-byte (`40.5%` flat CPU in `BenchmarkTreeAscendingPut`) instead of 8-byte word chunks.
+5. **Walk & scratch retention (`leaf_interleaved.go:865-872`, `visit.go:267-270`, `rpl.go:1101`):** `insertAtGroupHead` drops grown `sc.nb` on page-full split misses, `visitRec` allocates `kids` + closure per branch (`11.9%` of `BenchmarkReach`), and `Commit` / `composeRPL` allocate per-commit ID slices.
+6. **Benchmark coverage gaps:** Add `internal/file` meta benchmarks, `internal/tree` `BenchmarkSeekLT` and `BenchmarkSuffixNextLogical`, multi-unit `Pager`/`Shard` benchmarks, and pinned `pew` + `pprof` verification across `BenchmarkProtodbReverse`, `BenchmarkUpdateGroupCommit`, `BenchmarkScopedParallelApply`, `BenchmarkMaintenance`, and `BenchmarkCloneTo`.

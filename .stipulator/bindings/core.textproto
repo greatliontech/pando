@@ -1139,3 +1139,173 @@ bindings {
   role: BINDING_ROLE_TESTS
   shape_hash: "ac40fdfe20b72231a16aa7b4271f27bc3bf55a38ad8dd4d1ec09aede6bb72195"
 }
+
+bindings {
+  requirement_id: "REQ-core-tree-structure"
+  content_hash: "a775e6c8fc85436b38c8b8a8f16be3380e0165755041a0d8ef3abae95d8cd08b"
+  source_hash: "6105194d90fb11edcc1f64af9397559ba4b6b6249f2923606c62cfa48a2d6f91"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/tree.FuzzTreeStructureCompletenessAndExtents"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "8de5f5672e0cc3b1537b989b6d74a8dff51dce3754c0e99c89116a89f584b6de"
+}
+
+bindings {
+  requirement_id: "REQ-core-write-completeness"
+  content_hash: "68add58de33fc481a22187e4ddf4362cea147470350c50414823b9df6244316e"
+  source_hash: "37520095ec9e8a98b44352de49df62205ceab6ae5a47096e22905aaf598313fa"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/tree.FuzzTreeStructureCompletenessAndExtents"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "8de5f5672e0cc3b1537b989b6d74a8dff51dce3754c0e99c89116a89f584b6de"
+}
+
+bindings {
+  requirement_id: "REQ-core-cow"
+  content_hash: "5f1eb0eae0f1ae23fd69778a554ba3b607fa02e3fb523a8a40c5b75dceaa1b35"
+  source_hash: "66d7205983173977af6a57f07150314c5d37d3a477616e1ef704b901fd429573"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.FuzzCoreCOWCommitAndSnapshotIsolation"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "32b7a31496da1cce3d04c7f54db83d6a44365702baaeb8112bdc02663625750f"
+}
+
+bindings {
+  requirement_id: "REQ-core-commit-atomic"
+  content_hash: "06e400632d76ab631f79a320b3712b67e64c6a3adc0ed5058199d56ee8e17ebf"
+  source_hash: "8b4129802b6fa2810da121560a931594ffb27703d75323018b3280561c769231"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.FuzzCoreCOWCommitAndSnapshotIsolation"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "32b7a31496da1cce3d04c7f54db83d6a44365702baaeb8112bdc02663625750f"
+}
+
+bindings {
+  requirement_id: "REQ-core-commit-order"
+  content_hash: "7e1b53279bec0d31df98bd834f3337c5ecc64f7e5a30b139c079ebdda56a813b"
+  source_hash: "8f9ad988678ce5f2d05ed238f125f3de71d88ef41926a9882844222ba101dd06"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.FuzzCoreCOWCommitAndSnapshotIsolation"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "32b7a31496da1cce3d04c7f54db83d6a44365702baaeb8112bdc02663625750f"
+}
+
+bindings {
+  requirement_id: "REQ-core-snapshot-isolation"
+  content_hash: "286a7cbdfd59cd7b949199127c9284a0e7d67013be67a00881e4f264ec9799c3"
+  source_hash: "b97631fc43642871a96b0ae78418ecda80e13558f7275e742f609465f172bf41"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.FuzzCoreCOWCommitAndSnapshotIsolation"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "32b7a31496da1cce3d04c7f54db83d6a44365702baaeb8112bdc02663625750f"
+}
+
+bindings {
+  requirement_id: "REQ-core-reclaim-safety"
+  content_hash: "b3bb11693595304c25bb1296b12848ad606f29039a44d4eb7ee54cfaaba5831a"
+  source_hash: "849a75445e21c4f54f0d0ba030c79790b4b7787c9d68cb2a941dc9d5385ea06a"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.FuzzCoreCOWCommitAndSnapshotIsolation"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "32b7a31496da1cce3d04c7f54db83d6a44365702baaeb8112bdc02663625750f"
+}
+
+bindings {
+  requirement_id: "REQ-core-no-merge"
+  content_hash: "50e6a34680bba1ae49129a32b5b2515cb106c71a50cca672f517ea9bef9aa017"
+  source_hash: "646e226ee9dc8118b72730a695a26f04a44856fabe3af92d440f88481f47f799"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestPublicSurfaceNoMergeAndSingleAmortizer"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "9ec3d4d7c5bbb816d4b4eef4e478b3aeb1953a4e48061b20905bf3a6987c756a"
+}
+
+bindings {
+  requirement_id: "REQ-core-tree-structure"
+  content_hash: "a775e6c8fc85436b38c8b8a8f16be3380e0165755041a0d8ef3abae95d8cd08b"
+  source_hash: "6105194d90fb11edcc1f64af9397559ba4b6b6249f2923606c62cfa48a2d6f91"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/tree.TestPropTreeStatefulOracle"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "dcde7a17614bc217bf02a939b798a1c01d496688c5aaf3d1bc6ec4f2044dd222"
+}
+
+bindings {
+  requirement_id: "REQ-core-write-completeness"
+  content_hash: "68add58de33fc481a22187e4ddf4362cea147470350c50414823b9df6244316e"
+  source_hash: "37520095ec9e8a98b44352de49df62205ceab6ae5a47096e22905aaf598313fa"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/tree.TestPropTreeStatefulOracle"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "dcde7a17614bc217bf02a939b798a1c01d496688c5aaf3d1bc6ec4f2044dd222"
+}
+
+bindings {
+  requirement_id: "REQ-core-cursor-order"
+  content_hash: "c465c0fbcf1941a4d3370f2de271f1f30207e62445b2ecfdc58d507e56e30c03"
+  source_hash: "61ec069dfaf25cff7a29d2e5f6f05cc4383b5b205953cee96493f556754870ad"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/tree.TestPropTreeStatefulOracle"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "dcde7a17614bc217bf02a939b798a1c01d496688c5aaf3d1bc6ec4f2044dd222"
+}
+
+bindings {
+  requirement_id: "REQ-core-suffix-scan"
+  content_hash: "9b874b764bd945f98216c896e9d9c1574033e93f31afdaa472cee4030019c8e1"
+  source_hash: "2841fb146c4eac900a5a315f564371d856949a93922e77b390f7cd9f93630846"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/tree.TestPropTreeStatefulOracle"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "dcde7a17614bc217bf02a939b798a1c01d496688c5aaf3d1bc6ec4f2044dd222"
+}
+
+bindings {
+  requirement_id: "REQ-core-estimate-span"
+  content_hash: "7314fdf6c268218a7211a149a35c6b0707c40eaac2ceca0b5003101f17101ecd"
+  source_hash: "ee02fafb6527a478e8119e035d6104c1c77f07c3e3872e7f247f3cff92070434"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/tree.TestPropEstimateSpanMonotonicityAndBounds"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "0a93e08d520b14feef94d217a7d29b4b0771a0432b4a73531e80c66fbc6514f8"
+}
+
+bindings {
+  requirement_id: "REQ-core-cow"
+  content_hash: "5f1eb0eae0f1ae23fd69778a554ba3b607fa02e3fb523a8a40c5b75dceaa1b35"
+  source_hash: "66d7205983173977af6a57f07150314c5d37d3a477616e1ef704b901fd429573"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestPropDBMultiTreeSnapshotMaintAndClone"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "bb8bbb36a073abeb8e2d04604cb912bbb9a1300e7d4251e436d50f58003a9ca9"
+}
+
+bindings {
+  requirement_id: "REQ-core-commit-atomic"
+  content_hash: "06e400632d76ab631f79a320b3712b67e64c6a3adc0ed5058199d56ee8e17ebf"
+  source_hash: "8b4129802b6fa2810da121560a931594ffb27703d75323018b3280561c769231"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestPropConcurrentReadersAndScopedWriters"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "8a7bde48a4194738a50b76fa1b704058b4c3d4d249b41b2d2f60b1f6bb920256"
+}
+
+bindings {
+  requirement_id: "REQ-core-commit-order"
+  content_hash: "7e1b53279bec0d31df98bd834f3337c5ecc64f7e5a30b139c079ebdda56a813b"
+  source_hash: "8f9ad988678ce5f2d05ed238f125f3de71d88ef41926a9882844222ba101dd06"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestPropConcurrentReadersAndScopedWriters"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "8a7bde48a4194738a50b76fa1b704058b4c3d4d249b41b2d2f60b1f6bb920256"
+}
+
+bindings {
+  requirement_id: "REQ-core-snapshot-isolation"
+  content_hash: "286a7cbdfd59cd7b949199127c9284a0e7d67013be67a00881e4f264ec9799c3"
+  source_hash: "b97631fc43642871a96b0ae78418ecda80e13558f7275e742f609465f172bf41"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestPropConcurrentReadersAndScopedWriters"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "8a7bde48a4194738a50b76fa1b704058b4c3d4d249b41b2d2f60b1f6bb920256"
+}

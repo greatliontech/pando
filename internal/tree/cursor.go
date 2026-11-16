@@ -511,7 +511,7 @@ func (c *Cursor) SeekGE(probe []byte) bool {
 			if !c.decodeGrpN(0, 1) {
 				return false
 			}
-			return c.settleForward(0)
+			return c.guardSeekGE(c.settleForward(0), probe)
 		}
 	} else if !c.descend(c.t.root, c.pickSeek(probe)) {
 		return false
@@ -534,7 +534,7 @@ func (c *Cursor) SeekGE(probe []byte) bool {
 	i := sort.Search(len(c.ents), func(i int) bool {
 		return bytes.Compare(c.key(i), probe) >= 0
 	})
-	return c.settleForward(i)
+	return c.guardSeekGE(c.settleForward(i), probe)
 }
 
 // SeekLT positions at the last entry with key < probe — the strict
@@ -559,7 +559,7 @@ func (c *Cursor) SeekLT(probe []byte) bool {
 			return false
 		}
 		if !hit {
-			return c.settleBackward(len(c.ents) - 1)
+			return c.guardSeekLT(c.settleBackward(len(c.ents)-1), probe)
 		}
 	} else if !c.descend(c.t.root, c.pickSeek(probe)) {
 		return false
@@ -578,7 +578,7 @@ func (c *Cursor) SeekLT(probe []byte) bool {
 			if !c.prevLeaf() {
 				return false
 			}
-			return c.settleBackward(len(c.ents) - 1)
+			return c.guardSeekLT(c.settleBackward(len(c.ents)-1), probe)
 		}
 		g = 0
 	}
@@ -588,7 +588,23 @@ func (c *Cursor) SeekLT(probe []byte) bool {
 	i := sort.Search(len(c.ents), func(i int) bool {
 		return bytes.Compare(c.key(i), probe) >= 0
 	})
-	return c.settleBackward(i - 1)
+	return c.guardSeekLT(c.settleBackward(i-1), probe)
+}
+
+func (c *Cursor) guardSeekGE(ok bool, probe []byte) bool {
+	if ok && bytes.Compare(c.Key(), probe) < 0 {
+		c.fail(errCorruptSeekOrder)
+		return false
+	}
+	return ok
+}
+
+func (c *Cursor) guardSeekLT(ok bool, probe []byte) bool {
+	if ok && bytes.Compare(c.Key(), probe) >= 0 {
+		c.fail(errCorruptSeekOrder)
+		return false
+	}
+	return ok
 }
 
 // Next advances to the following entry.

@@ -1,8 +1,0 @@
-# proto-file: proto/stipulator/v1/records.proto
-# proto-message: stipulator.v1.Gap
-
-requirement_id: "REQ-format-voff-entry-order"
-reason: "built; the witness pass (docs/issues/witness-pass.md) binds the suite and settles the witness class"
-content_hash: "bd5ed080d12787b965ade1dbaf36f400a2adf0a37bd0925084c37a4f24ec486d"
-source_hash: "b45fb8b5c8bd26be2375f3bcc0562c39d56fc308ae09cf0471ac8080bdc95649"
-lands { covered: "REQ-format-voff-entry-order" }

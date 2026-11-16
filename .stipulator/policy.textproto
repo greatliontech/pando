@@ -10,5 +10,53 @@ invocations {
     packages: "./..."
     args: "-test.timeout=30m"
     plain_witness: true
+    dynamic_state_vouches {
+      package: "github.com/zeebo/xxh3"
+      variable: "key"
+    }
+    dynamic_state_vouches {
+      package: "pgregory.net/rapid"
+      variable: "charClassGens"
+    }
+    dynamic_state_vouches {
+      package: "pgregory.net/rapid"
+      variable: "compiledRegexps"
+    }
+    dynamic_state_vouches {
+      package: "pgregory.net/rapid"
+      variable: "expandedTables"
+    }
+    dynamic_state_vouches {
+      package: "pgregory.net/rapid"
+      variable: "regexpNames"
+    }
+    dynamic_state_vouches {
+      package: "pgregory.net/rapid"
+      variable: "visTmpl"
+    }
+    dynamic_state_vouches {
+      package: "pgregory.net/rapid"
+      variable: "anyRuneGen"
+    }
+    dynamic_state_vouches {
+      package: "pgregory.net/rapid"
+      variable: "anyRuneGenNoNL"
+    }
+    dynamic_state_vouches {
+      package: "pgregory.net/rapid"
+      variable: "defaultRunes"
+    }
+    dynamic_state_vouches {
+      package: "pgregory.net/rapid"
+      variable: "defaultTables"
+    }
+    dynamic_state_vouches {
+      package: "pgregory.net/rapid"
+      variable: "visBitSetColor"
+    }
+    dynamic_state_vouches {
+      package: "pgregory.net/rapid"
+      variable: "visBitUnsetColor"
+    }
   }
 }

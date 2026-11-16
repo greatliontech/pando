@@ -11,6 +11,7 @@ Named for the quaking-aspen grove that is one clonal organism — many visible t
 ## Contracts and tracking
 
 - Canonical specification: [`docs/specs/overview.md`](docs/specs/overview.md) (compiled and verified via `stipulator`).
+- Active plan: [`docs/plans/unified-engine.md`](docs/plans/unified-engine.md).
 - Deferred follow-ups: [`docs/issues/README.md`](docs/issues/README.md).
 
 ## Deterministic simulation (`godst`)
@@ -21,13 +22,13 @@ Consumers simulate `pando` unmodified through host-level primitives alone (`REQ-
 - Reboot on a fresh host declaration, reopen with `Open`, and assert `REQ-core-simulation-seam`'s durability and consistency floors.
 - Exercise I/O and process-lifecycle fault axes directly via `FailWriteback` / `HealWriteback`, `FailDisk` / `HealDisk`, `FailFile` / `HealFile`, sparse block-accounted `LimitDisk` / `UnlimitDisk`, `CorruptFile`, and `simulation.Process` + `simulation.CrashProcess(host, proc)`.
 
-See `dst_test.go`, `dst_fault_test.go`, `dst_lock_test.go`, `dst_create_test.go`, `dst_clone_test.go`, and `scripts/test-dst.sh`.
+See `dst_test.go`, `dst_fault_test.go`, `dst_lock_test.go`, `dst_create_test.go`, `dst_clone_test.go`, `dst_model_test.go`, `dst_explore_test.go`, and `scripts/test-dst.sh`.
 
 ## Verification commands
 
 ```sh
 go test -count=1 ./...
-go test -race -count=1 ./...
+go test -race -p 2 -timeout 25m -count=1 ./...
 ./scripts/test-dst.sh
 stipulator check
 ```

@@ -2,7 +2,7 @@
 # proto-message: stipulator.v1.Gap
 
 requirement_id: "REQ-strat-amortizer-exclusive"
-reason: "built; structural proof lands with the witness pass (docs/issues/witness-pass.md)"
+reason: "TestPublicSurfaceNoMergeAndSingleAmortizer and TestStrategySelection verify TreeConfig's single BranchBuffered amortizer axis and wire-level exclusion; pando omits stipulate/structural from go.mod"
 content_hash: "e0cd7544dee3545b76e36c9a1765874d360609361c262b8515bb9a219b89b00a"
 source_hash: "af182b177e88a29434105303a1fd44d8d1364632914c1ef0fad62f23169fc60c"
-lands { covered: "REQ-strat-amortizer-exclusive" }
+lands { manual { condition: "stipulator ships a built-in external Go struct-field analyzer requiring zero module dependencies in pando/go.mod" } }

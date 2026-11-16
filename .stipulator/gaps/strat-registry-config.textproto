@@ -1,8 +1,0 @@
-# proto-file: proto/stipulator/v1/records.proto
-# proto-message: stipulator.v1.Gap
-
-requirement_id: "REQ-strat-registry-config"
-reason: "example witnesses bound (record round-trip, unknown-bit and exponent rejection); invariant property witness lands with the witness pass (docs/issues/witness-pass.md)"
-content_hash: "ebdb5d483e020668de76efdfd65bc2b0977a75c7222adb24bd5c4a44926add2a"
-source_hash: "eeb9242111b0c93263630bf1f4568a6dda42f662501e22451eb25f32fe92b7af"
-lands { covered: "REQ-strat-registry-config" }

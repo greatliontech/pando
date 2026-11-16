@@ -1,8 +1,0 @@
-# proto-file: proto/stipulator/v1/records.proto
-# proto-message: stipulator.v1.Gap
-
-requirement_id: "REQ-reclaim-consume"
-reason: "built; the witness pass (docs/issues/witness-pass.md) binds the suite and settles the witness class"
-content_hash: "f49bd1e305b335e3c61a950f306b5158418a1d9cd86acce512549236e68782cb"
-source_hash: "d282bd1bb48fd27c8ea7986668b4e8b38e2e816b9034069689f8a9d8a6e3ef40"
-lands { covered: "REQ-reclaim-consume" }
