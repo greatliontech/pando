@@ -1,3 +1,6 @@
 .gomutant/*.campaign
 *.test
-benchmarks/.profiles/
+benchmarks/.profiles/executables/
+benchmarks/.profiles/**/.object-*
+benchmarks/.pew-lock
+benchmarks/.pew-*.tmp
