@@ -9,10 +9,15 @@ import (
 	"github.com/greatliontech/pando/internal/node"
 )
 
+// Error is an immutable tree-tier sentinel error for non-corruption refusals.
+type Error string
+
+func (e Error) Error() string { return string(e) }
+
 // ErrCorrupt tags every structural-corruption error the tree surfaces:
 // unreadable page ids, foreign type bytes, extent cross-check failures.
 // Corrupt input yields an error, never a fault.
-var ErrCorrupt = node.ErrStructure
+const ErrCorrupt = node.ErrStructure
 
 // ErrReadOnly reports a mutation attempted through a read view. The
 // public surface refuses a read-only transaction's writes before any

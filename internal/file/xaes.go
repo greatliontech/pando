@@ -40,12 +40,17 @@ const (
 	domainOverflowBody byte = 0x02
 )
 
-var (
-	// ErrInvalidKey reports a missing, wrong, or malformed encryption key, or an
-	// encrypted/unencrypted store configuration mismatch at Open or Create.
-	// It is a configuration error and never wraps node.ErrCorrupt.
-	ErrInvalidKey = errors.New("pando: invalid encryption key")
+// SentinelError is an immutable file-tier sentinel error.
+type SentinelError string
 
+func (e SentinelError) Error() string { return string(e) }
+
+// ErrInvalidKey reports a missing, wrong, or malformed encryption key, or an
+// encrypted/unencrypted store configuration mismatch at Open or Create.
+// It is a configuration error and never wraps node.ErrCorrupt.
+const ErrInvalidKey SentinelError = "pando: invalid encryption key"
+
+var (
 	// ErrTamperedMeta reports an outer-digest-valid encrypted meta slot pair that
 	// fails salt consistency or XAES-256-GCM authentication after key verification.
 	ErrTamperedMeta = errors.New("file: encrypted meta authentication failed")

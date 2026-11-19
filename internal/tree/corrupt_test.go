@@ -795,3 +795,51 @@ func TestBoundsRecomputeRefusesForeignChild(t *testing.T) {
 		t.Fatalf("a rebuild over a foreign child: err %v, want ErrCorrupt naming %q", err, want)
 	}
 }
+
+func TestTreeSentinelsAndBufferedMergeCycle(t *testing.T) {
+	for _, nonCorrupt := range []error{ErrUnsorted, ErrCursorInvalidated, ErrRootRejected, errMaintSpace, ErrReadOnly, ErrPoisoned} {
+		if errors.Is(nonCorrupt, ErrCorrupt) || errors.Is(nonCorrupt, node.ErrCorrupt) || errors.Is(nonCorrupt, node.ErrDigest) {
+			t.Fatalf("non-corruption sentinel %q must not match ErrCorrupt", nonCorrupt)
+		}
+	}
+	for _, corrupt := range []struct {
+		err  error
+		text string
+	}{
+		{errCorruptMsgOrder, "pando: corrupt: malformed structure: buffered messages beyond their page's child ranges"},
+		{errCorruptDepth, "pando: corrupt: malformed structure: merge descent exceeded depth 64"},
+		{errCorruptSeekOrder, "pando: corrupt: malformed structure: seek landed out of probe order"},
+	} {
+		if corrupt.err.Error() != corrupt.text {
+			t.Fatalf("got %q, want %q", corrupt.err.Error(), corrupt.text)
+		}
+		if !errors.Is(corrupt.err, ErrCorrupt) || !errors.Is(corrupt.err, node.ErrStructure) || !errors.Is(corrupt.err, node.ErrCorrupt) || errors.Is(corrupt.err, node.ErrDigest) {
+			t.Fatalf("corrupt sentinel %q failed errors.Is hierarchy", corrupt.err)
+		}
+	}
+
+	// Verify BranchBuffered mergeCursor rejects a branch child cycle with errCorruptDepth -> ErrCorrupt.
+	cfg := node.Config{PageSize: 4096, GroupTarget: 16}
+	bb := node.BranchBuffered{}
+	m := newMemPager()
+	tr := NewWriter(cfg, node.LeafInterleaved{}, bb, 0, m, nil)
+	for i := range 2000 {
+		if err := tr.Put([]byte(fmt.Sprintf("key-%06d", i)), []byte("v")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m.commitAll()
+	root := m.Unit(tr.Root())
+	if node.TypeOf(root) != bb.Type() {
+		t.Fatalf("expected buffered branch root, got type %#x", node.TypeOf(root))
+	}
+	bb.SetChild(&cfg, root, -1, tr.Root())
+	rd := NewReader(cfg, node.LeafInterleaved{}, bb, tr.Root(), m)
+	cur := rd.Cursor()
+	if cur.First() {
+		t.Fatal("expected First() on cyclic buffered branch to fail")
+	}
+	if err := cur.Err(); !errors.Is(err, errCorruptDepth) || !errors.Is(err, ErrCorrupt) || !errors.Is(err, node.ErrCorrupt) {
+		t.Fatalf("mergeCursor cycle err = %v, want errCorruptDepth / ErrCorrupt", err)
+	}
+}

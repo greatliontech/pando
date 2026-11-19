@@ -23,7 +23,7 @@ import (
 // ErrRootRejected is a verifying walk's answer to a root its verdict
 // rejected: nothing is reachable, the walk ends with it, wrapping the
 // verdict's own error.
-var ErrRootRejected = fmt.Errorf("tree: root page rejected")
+const ErrRootRejected Error = "tree: root page rejected"
 
 // visitFuncs receives a subtree's elements in deterministic DFS order:
 // the node page, its sidecar (buffered branches), its extent refs in

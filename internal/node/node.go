@@ -12,33 +12,38 @@ import (
 	"github.com/zeebo/xxh3"
 )
 
-type corruptRootErr struct{}
+// VerdictError is an immutable format/corruption sentinel supporting
+// hierarchical errors.Is unwrapping (ErrDigest and ErrStructure unwrap to ErrCorrupt).
+type VerdictError string
 
-func (corruptRootErr) Error() string { return "pando: corrupt" }
+func (e VerdictError) Error() string { return string(e) }
 
-type digestRootErr struct{}
+func (e VerdictError) Unwrap() error {
+	switch e {
+	case ErrDigest, ErrStructure:
+		return ErrCorrupt
+	default:
+		return nil
+	}
+}
 
-func (digestRootErr) Error() string { return "pando: corrupt: stored digest mismatch" }
-func (digestRootErr) Unwrap() error { return corruptRootErr{} }
+// DigestError is an immutable digest-mismatch sentinel carrying a component
+// label while unwrapping to ErrDigest (and transitively ErrCorrupt).
+type DigestError string
 
-type structRootErr struct{}
-
-func (structRootErr) Error() string { return "pando: corrupt: malformed structure" }
-func (structRootErr) Unwrap() error { return corruptRootErr{} }
-
-type digestErrString string
-
-func (e digestErrString) Error() string {
+func (e DigestError) Error() string {
 	return "pando: corrupt: stored digest mismatch: " + string(e)
 }
-func (digestErrString) Unwrap() error { return digestRootErr{} }
+func (DigestError) Unwrap() error { return ErrDigest }
 
-type structErrString string
+// StructError is an immutable structural-corruption sentinel carrying a
+// detail message while unwrapping to ErrStructure (and transitively ErrCorrupt).
+type StructError string
 
-func (e structErrString) Error() string {
+func (e StructError) Error() string {
 	return "pando: corrupt: malformed structure: " + string(e)
 }
-func (structErrString) Unwrap() error { return structRootErr{} }
+func (StructError) Unwrap() error { return ErrStructure }
 
 // The corruption verdicts, at the format tier so every tier above
 // wraps the same values: ErrCorrupt is the one answer a reader gives
@@ -49,10 +54,10 @@ func (structErrString) Unwrap() error { return structRootErr{} }
 // invariant the engine's own structure should have upheld failed) say
 // which; every verdict wraps one of the two, and errors.Is reaches all
 // three.
-var (
-	ErrCorrupt   error = corruptRootErr{}
-	ErrDigest    error = digestRootErr{}
-	ErrStructure error = structRootErr{}
+const (
+	ErrCorrupt   VerdictError = "pando: corrupt"
+	ErrDigest    VerdictError = "pando: corrupt: stored digest mismatch"
+	ErrStructure VerdictError = "pando: corrupt: malformed structure"
 )
 
 // Overflow-extent head page layout (wire, pinned in the file-format
@@ -86,18 +91,16 @@ const (
 func ExtentRunDigest(head []byte) uint64 { return le.Uint64(head[ExtentRunDigestOff:]) }
 func ExtentLen(head []byte) uint64       { return le.Uint64(head[ExtentLenOff:]) }
 
-const errExtentRunDigest digestErrString = "extent run"
-
 // ErrExtentRunDigest is the canonical digest-mismatch verdict for an overflow
 // run's follower body (shared by XXH3 run digests and encrypted follower AEAD).
-var ErrExtentRunDigest error = errExtentRunDigest
+const ErrExtentRunDigest DigestError = "extent run"
 
 // VerifyRunDigest checks an extent run's content against the digest
 // its head stores: the one check the reader and the scrub share, so
 // they agree on the verdict's kind — a mismatch is the medium's.
 func VerifyRunDigest(head, content []byte) error {
 	if xxh3.Hash(content) != ExtentRunDigest(head) {
-		return errExtentRunDigest
+		return ErrExtentRunDigest
 	}
 	return nil
 }

@@ -21,7 +21,7 @@ var ErrClosed = errors.New("pando: database closed")
 // reliable cached one either, so reads and writes refuse until a
 // reopen recovers that anchor (REQ-format-failed-barrier). The wrapped
 // error carries the barrier's own failure.
-var ErrFaulted = pager.ErrFaulted
+const ErrFaulted = pager.ErrFaulted
 
 // ErrCorrupt is the one verdict a consumer sees when the store cannot
 // be trusted: every read of a rotten or malformed page, an Open that
@@ -40,7 +40,7 @@ var ErrFaulted = pager.ErrFaulted
 // serve (a mapping bound below its frontier, a format version other
 // than this engine's, or a missing/wrong/malformed EncryptionKey
 // reported via ErrInvalidKey) is refused without a verdict.
-var (
+const (
 	ErrCorrupt   = node.ErrCorrupt
 	ErrDigest    = node.ErrDigest
 	ErrStructure = node.ErrStructure
@@ -54,7 +54,7 @@ var (
 // that cannot be taken for any other reason (a filesystem without
 // flock support, ENOLCK) refuses the open too, as a wrapped error
 // rather than ErrLocked.
-var ErrLocked = pager.ErrLocked
+const ErrLocked = pager.ErrLocked
 
 // The space edges (REQ-reclaim-space-edges). ErrNoSpace: the disk
 // refused to allocate — at a batch's commit, every update of the
@@ -68,7 +68,7 @@ var ErrLocked = pager.ErrLocked
 // refusal. Neither is a corruption verdict, and neither latches —
 // except a refusal met by the slot write or its barrier, which is
 // the fault latch's: ErrFaulted wrapping the edge's error.
-var (
+const (
 	ErrNoSpace    = pager.ErrNoSpace
 	ErrMaxSize    = pager.ErrMaxSize
 	ErrInvalidKey = pager.ErrInvalidKey
@@ -161,7 +161,7 @@ type DB struct {
 	groupTxs    []*Tx // committer-confined parallel-apply transaction pool
 	groupShards []*pager.Shard
 	groupActive []*Tx
-	maint    *maintLoop
+	maint       *maintLoop
 	// defrag is the maintenance loop's in-flight defrag circuit
 	// (nil = none); committer-confined like the pager state it
 	// steers. defragRot rotates each circuit's tree-start position to

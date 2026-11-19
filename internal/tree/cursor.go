@@ -10,7 +10,7 @@ import (
 
 // ErrCursorInvalidated reports a cursor used after a mutation of its
 // tree: the pages it stands on may no longer exist in the tree's state.
-var ErrCursorInvalidated = fmt.Errorf("tree: cursor invalidated by tree mutation")
+const ErrCursorInvalidated Error = "tree: cursor invalidated by tree mutation"
 
 // cursorLevel is one branch on the cursor's descent: the page (borrowed
 // — stable at fixed generation), the child index the descent took
@@ -184,14 +184,17 @@ func (c *Cursor) Key() []byte {
 	}
 	e := &c.ents[c.idx]
 	if e.kl == 0 {
-		return emptyKey
+		return emptyKey()
 	}
 	return c.kbuf[e.ko : e.ko+e.kl]
 }
 
-// emptyKey is the empty key as a valid cursor serves it: zero-length
+// emptyKey returns the empty key as a valid cursor serves it: zero-length
 // and never nil, so nil keeps meaning "no entry" at every Key.
-var emptyKey = []byte{}
+func emptyKey() []byte {
+	var b [0]byte
+	return b[:0:0]
+}
 
 // Value returns the current entry's value, borrowed from the underlying
 // view: inline values reference the page, overflow values the extent

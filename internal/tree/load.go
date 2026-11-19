@@ -2,7 +2,6 @@ package tree
 
 import (
 	"bytes"
-	"errors"
 	"fmt"
 
 	"github.com/greatliontech/pando/internal/node"
@@ -10,7 +9,7 @@ import (
 
 // ErrUnsorted reports a bulk-load source that yielded a key not strictly
 // above its predecessor.
-var ErrUnsorted = errors.New("tree: bulk-load input not strictly ascending")
+const ErrUnsorted Error = "tree: bulk-load input not strictly ascending"
 
 // loadRun is the page count of one fresh-region run the loader draws
 // pages from: large enough that a load's leaves land physically

@@ -172,7 +172,7 @@ func (m *mergeCursor) Key() []byte {
 		return nil
 	}
 	if len(m.key) == 0 {
-		return emptyKey
+		return emptyKey()
 	}
 	return m.key
 }
@@ -240,7 +240,7 @@ func (m *mergeCursor) fullSepLowInto(id node.UnitID, b []byte, i int, dst []byte
 		return nil, false
 	}
 	if len(s.Key) == 0 && s.KeyExt == nil {
-		return emptyKey, true
+		return emptyKey(), true
 	}
 	low := append(dst[:0], s.Key...)
 	if s.KeyExt != nil {
@@ -767,7 +767,7 @@ func (m *mergeCursor) SeekGE(probe []byte) bool {
 		return false
 	}
 	if probe == nil {
-		probe = emptyKey // a nil probe is the empty key; nil bounds mean unbounded below
+		probe = emptyKey() // a nil probe is the empty key; nil bounds mean unbounded below
 	}
 	return m.position(probe)
 }
@@ -811,7 +811,7 @@ func (m *mergeCursor) backStep(bound []byte) bool {
 				return false
 			}
 			if len(k) == 0 {
-				bound = emptyKey
+				bound = emptyKey()
 			} else {
 				m.predBound = append(m.predBound[:0], k...)
 				bound = m.predBound
@@ -823,7 +823,7 @@ func (m *mergeCursor) backStep(bound []byte) bool {
 		}
 		// position landed beyond k: k is delete-masked. Step below it.
 		if len(k) == 0 {
-			bound = emptyKey
+			bound = emptyKey()
 		} else {
 			m.predBound = append(m.predBound[:0], k...)
 			bound = m.predBound
@@ -1067,7 +1067,7 @@ func (m *mergeCursor) SeekLT(probe []byte) bool {
 		return false
 	}
 	if probe == nil {
-		probe = emptyKey // a nil probe is the empty key; nil bounds mean unbounded below
+		probe = emptyKey() // a nil probe is the empty key; nil bounds mean unbounded below
 	}
 	return m.backStep(probe)
 }
@@ -1078,7 +1078,7 @@ func (m *mergeCursor) Prev() bool {
 		return false
 	}
 	if len(m.key) == 0 {
-		return m.backStep(emptyKey)
+		return m.backStep(emptyKey())
 	}
 	m.logBuf = append(m.logBuf[:0], m.key...)
 	return m.backStep(m.logBuf)
@@ -1104,10 +1104,12 @@ func (m *mergeCursor) NextLogical() bool {
 	return false
 }
 
-// Shared error forms for cursors.
-var errCorruptMsgOrder = fmt.Errorf("%w: buffered messages beyond their page's child ranges", ErrCorrupt)
-var errCorruptDepth = fmt.Errorf("%w: merge descent exceeded depth %d", ErrCorrupt, maxDepth)
-var errCorruptSeekOrder = fmt.Errorf("%w: seek landed out of probe order", ErrCorrupt)
+// Shared structural-corruption error forms for buffered merge cursors.
+const (
+	errCorruptMsgOrder  node.StructError = "buffered messages beyond their page's child ranges"
+	errCorruptDepth     node.StructError = "merge descent exceeded depth 64"
+	errCorruptSeekOrder node.StructError = "seek landed out of probe order"
+)
 
 func errUnknownOp(op byte) error {
 	return fmt.Errorf("%w: buffered message carries unknown op %#x", ErrCorrupt, op)

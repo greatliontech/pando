@@ -24,9 +24,9 @@ type BranchPlain struct{}
 // errPlain* are the plain branch's verdicts: a directory past the
 // content, a cell outside the content, an index past the directory.
 const (
-	errPlainDir   structErrString = "type 0x3 page: directory overruns the content"
-	errPlainCell  structErrString = "type 0x3 page: cell outside the content"
-	errPlainIndex structErrString = "type 0x3 page: separator index past the directory"
+	errPlainDir   StructError = "type 0x3 page: directory overruns the content"
+	errPlainCell  StructError = "type 0x3 page: cell outside the content"
+	errPlainIndex StructError = "type 0x3 page: separator index past the directory"
 )
 
 // plainDir bounds the page's directory before anything is read

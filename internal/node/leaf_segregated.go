@@ -34,9 +34,9 @@ type LeafSegregated struct{}
 // the content, whose value offsets are not ordered, or whose delta
 // shares more than its predecessor holds.
 const (
-	errSegTable structErrString = "type 0x2 page: restart table overruns the content"
-	errSegEntry structErrString = "type 0x2 page: entry outside the content"
-	errSegGroup structErrString = "type 0x2 page: group index past the restart table"
+	errSegTable StructError = "type 0x2 page: restart table overruns the content"
+	errSegEntry StructError = "type 0x2 page: entry outside the content"
+	errSegGroup StructError = "type 0x2 page: group index past the restart table"
 )
 
 func (LeafSegregated) Type() byte { return PageLeafSegregated }

@@ -521,6 +521,7 @@ func TestCloneCostIsTheReachedUnits(t *testing.T) {
 	}
 }
 
+//gofresh:pure
 func BenchmarkCloneTo(b *testing.B) {
 	dir := benchDir(b)
 	path := filepath.Join(dir, "db.pando")

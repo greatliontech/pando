@@ -40,13 +40,13 @@ func (BranchBuffered) Type() byte { return PageBranchSegBuffer }
 // window or run table outside its region, a message outside its
 // run, a fence band longer than its block, an index past the run.
 const (
-	errBufShort  structErrString = "type 0x5 page: short page"
-	errBufWindow structErrString = "type 0x5 page: buffer window outside the content"
-	errBufRun    structErrString = "type 0x5 page: message run outside its window"
-	errBufFence  structErrString = "type 0x5 page: fence band longer than its block"
-	errBufIndex  structErrString = "type 0x5 page: message index past the run"
-	errSideShort structErrString = "type 0x7 page: short page"
-	errSideRun   structErrString = "type 0x7 page: message run outside its window"
+	errBufShort  StructError = "type 0x5 page: short page"
+	errBufWindow StructError = "type 0x5 page: buffer window outside the content"
+	errBufRun    StructError = "type 0x5 page: message run outside its window"
+	errBufFence  StructError = "type 0x5 page: fence band longer than its block"
+	errBufIndex  StructError = "type 0x5 page: message index past the run"
+	errSideShort StructError = "type 0x7 page: short page"
+	errSideRun   StructError = "type 0x7 page: message run outside its window"
 )
 
 // SetChild overrides the promoted segregated method: the shared core is

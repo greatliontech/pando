@@ -65,6 +65,7 @@ func benchRunCommit(b *testing.B, slab bool) {
 	}
 }
 
+//gofresh:pure
 func BenchmarkRunCommit(b *testing.B) {
 	b.Run("window", func(b *testing.B) { benchRunCommit(b, false) })
 	b.Run("slab", func(b *testing.B) { benchRunCommit(b, true) })
@@ -104,6 +105,7 @@ func benchExtentCommit(b *testing.B, slab bool, size int) {
 	}
 }
 
+//gofresh:pure
 func BenchmarkExtentCommit(b *testing.B) {
 	for _, size := range []int{4 << 10, 16 << 10, 64 << 10, 256 << 10, 1 << 20} {
 		b.Run(fmt.Sprintf("%dK/window", size>>10), func(b *testing.B) { benchExtentCommit(b, false, size) })

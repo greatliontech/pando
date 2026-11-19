@@ -111,7 +111,7 @@ func (t *Tree) ScrubRecords(page func(head node.UnitID, units int) error, run fu
 
 // errMaintSpace is the internal stop signal for exhausted below-bound
 // space; the walk unwinds cleanly and reports done=false.
-var errMaintSpace = fmt.Errorf("maintenance placement space exhausted")
+const errMaintSpace Error = "maintenance placement space exhausted"
 
 // Relocate moves live content with page ids at or above bound to
 // below-bound placements: node pages shadow through the ordinary COW

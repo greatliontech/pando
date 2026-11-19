@@ -58,8 +58,13 @@ import (
 	"github.com/greatliontech/pando/internal/node"
 )
 
+// Error is an immutable pager sentinel error.
+type Error string
+
+func (e Error) Error() string { return string(e) }
+
 // ErrInvalidKey reports an invalid, missing, or mismatched encryption key at Open or Create.
-var ErrInvalidKey = file.ErrInvalidKey
+const ErrInvalidKey = file.ErrInvalidKey
 
 var le = binary.LittleEndian
 
@@ -185,11 +190,11 @@ type Pager struct {
 	slab       [][]byte                 // dirty buffers of the open batch
 	exempt     map[node.UnitID]struct{} // overflow followers: no trailing page digest
 	exemptPeak int
-	extHeads   []node.UnitID          // overflow heads of the open batch
-	retired    []node.UnitID          // pages the batch unreferenced (feeds the retired-page log)
-	pool       [slabClasses][][]byte  // recycled power-of-two slab buffers (1..16 units; contents undefined)
-	shardPool  []*Shard               // recycled parallel-apply shards (committer-confined)
-	commitIDs  []node.UnitID          // reusable sorted writeback unit-id scratch
+	extHeads   []node.UnitID         // overflow heads of the open batch
+	retired    []node.UnitID         // pages the batch unreferenced (feeds the retired-page log)
+	pool       [slabClasses][][]byte // recycled power-of-two slab buffers (1..16 units; contents undefined)
+	shardPool  []*Shard              // recycled parallel-apply shards (committer-confined)
+	commitIDs  []node.UnitID         // reusable sorted writeback unit-id scratch
 
 	// batchAllocs records every allocation of the open batch in order —
 	// the only allocation record valid under reuse, where allocated ids
@@ -421,7 +426,7 @@ type Pager struct {
 
 // ErrPageDigest reports a page whose stored digest does not match its
 // bytes: corruption between commit and read.
-var ErrPageDigest = fmt.Errorf("%w: page", node.ErrDigest)
+const ErrPageDigest node.DigestError = "page"
 
 // Open maps the EXISTING store at path and recovers the most recent
 // durable commit; a missing path is refused (fs.ErrNotExist), never
@@ -2150,7 +2155,7 @@ func (p *Pager) Checkpoint() error {
 // barrier failed (REQ-format-failed-barrier): the state it holds
 // beyond the newest durable anchor cannot be trusted, so nothing is
 // served until a reopen recovers that anchor.
-var ErrFaulted = errors.New("pager: barrier failed; reopen to recover the newest durable anchor")
+const ErrFaulted Error = "pager: barrier failed; reopen to recover the newest durable anchor"
 
 // The space edges (REQ-reclaim-space-edges): ErrNoSpace wraps the
 // disk's refusal to allocate — surfaced where the filesystem
@@ -2161,9 +2166,9 @@ var ErrFaulted = errors.New("pager: barrier failed; reopen to recover the newest
 // and the open's as a configuration refusal. Neither is a corruption
 // verdict, and neither latches, except a refusal met by the slot
 // write or its barrier, which the fault latch wraps.
-var (
-	ErrNoSpace = errors.New("pager: no space")
-	ErrMaxSize = errors.New("pager: allocation frontier beyond MaxSize")
+const (
+	ErrNoSpace Error = "pager: no space"
+	ErrMaxSize Error = "pager: allocation frontier beyond MaxSize"
 )
 
 // classSpace names the disk's refusal to allocate under ErrNoSpace;
@@ -2195,7 +2200,7 @@ func syncOf(v VFS) error                        { return classSpace(v.Sync()) }
 
 // ErrLocked refuses an open while another open of the same store file
 // is live, in this process or any other (REQ-core-single-open).
-var ErrLocked = errors.New("pager: store file is open elsewhere")
+const ErrLocked Error = "pager: store file is open elsewhere"
 
 // faultRecord is the latched failure; a pointer so the latch is one
 // atomic store the admission paths read without a lock.

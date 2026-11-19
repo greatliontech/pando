@@ -26,12 +26,12 @@ import "bytes"
 // same leaf many times).
 
 const (
-	errIvlShape  structErrString = "type 0x1 page: page shape: groups not contiguous or the header not accounted for"
-	errSegShape  structErrString = "type 0x2 page: page shape: regions not contiguous or the header not accounted for"
-	errPlainShp  structErrString = "type 0x3 page: page shape: directory or cells not accounted for"
-	errSegbShape structErrString = "type 0x4 page: page shape: heap not ordered or the header not accounted for"
-	errBufShape  structErrString = "type 0x5 page: page shape: run not packed or its fence malformed"
-	errSideShape structErrString = "type 0x7 page: page shape: run not packed"
+	errIvlShape  StructError = "type 0x1 page: page shape: groups not contiguous or the header not accounted for"
+	errSegShape  StructError = "type 0x2 page: page shape: regions not contiguous or the header not accounted for"
+	errPlainShp  StructError = "type 0x3 page: page shape: directory or cells not accounted for"
+	errSegbShape StructError = "type 0x4 page: page shape: heap not ordered or the header not accounted for"
+	errBufShape  StructError = "type 0x5 page: page shape: run not packed or its fence malformed"
+	errSideShape StructError = "type 0x7 page: page shape: run not packed"
 )
 
 // Validate checks every structural fact the interleaved leaf's

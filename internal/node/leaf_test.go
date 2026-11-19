@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"slices"
 	"testing"
+
+	"github.com/zeebo/xxh3"
 )
 
 // TestLeafRoundTrip pins every layout against the oracle: what Build
@@ -765,5 +767,49 @@ func TestLeafExtentCountAllSpliceArms(t *testing.T) {
 			}
 			check("emptied-leaf", 0)
 		})
+	}
+}
+
+func TestVerdictErrorHierarchyAndRunDigest(t *testing.T) {
+	if ErrCorrupt.Error() != "pando: corrupt" {
+		t.Fatalf("ErrCorrupt.Error() = %q", ErrCorrupt.Error())
+	}
+	if ErrDigest.Error() != "pando: corrupt: stored digest mismatch" {
+		t.Fatalf("ErrDigest.Error() = %q", ErrDigest.Error())
+	}
+	if ErrStructure.Error() != "pando: corrupt: malformed structure" {
+		t.Fatalf("ErrStructure.Error() = %q", ErrStructure.Error())
+	}
+	if errors.Unwrap(ErrCorrupt) != nil || VerdictError("other").Unwrap() != nil {
+		t.Fatal("root or arbitrary VerdictError must not unwrap")
+	}
+	if !errors.Is(ErrDigest, ErrCorrupt) || errors.Is(ErrDigest, ErrStructure) {
+		t.Fatal("ErrDigest must unwrap to ErrCorrupt and not ErrStructure")
+	}
+	if !errors.Is(ErrStructure, ErrCorrupt) || errors.Is(ErrStructure, ErrDigest) {
+		t.Fatal("ErrStructure must unwrap to ErrCorrupt and not ErrDigest")
+	}
+	if ErrExtentRunDigest.Error() != "pando: corrupt: stored digest mismatch: extent run" {
+		t.Fatalf("ErrExtentRunDigest.Error() = %q", ErrExtentRunDigest.Error())
+	}
+	if !errors.Is(ErrExtentRunDigest, ErrDigest) || !errors.Is(ErrExtentRunDigest, ErrCorrupt) || errors.Is(ErrExtentRunDigest, ErrStructure) {
+		t.Fatal("ErrExtentRunDigest must unwrap to ErrDigest -> ErrCorrupt only")
+	}
+	se := StructError("bad header")
+	if se.Error() != "pando: corrupt: malformed structure: bad header" {
+		t.Fatalf("StructError.Error() = %q", se.Error())
+	}
+	if !errors.Is(se, ErrStructure) || !errors.Is(se, ErrCorrupt) || errors.Is(se, ErrDigest) {
+		t.Fatal("StructError must unwrap to ErrStructure -> ErrCorrupt only")
+	}
+
+	var head [64]byte
+	payload := []byte("extent-body-bytes")
+	le.PutUint64(head[ExtentRunDigestOff:], xxh3.Hash(payload))
+	if err := VerifyRunDigest(head[:], payload); err != nil {
+		t.Fatalf("VerifyRunDigest(valid) = %v", err)
+	}
+	if err := VerifyRunDigest(head[:], []byte("tampered")); !errors.Is(err, ErrExtentRunDigest) || !errors.Is(err, ErrDigest) || !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("VerifyRunDigest(tampered) = %v, want ErrExtentRunDigest", err)
 	}
 }

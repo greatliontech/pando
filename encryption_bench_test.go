@@ -12,6 +12,8 @@ import (
 // BenchmarkEncryptedViewGet measures warm (plainCache hit, 0 allocs/op) point
 // reads and cold (fresh Open decrypt + authenticate, zero StopTimer pauses)
 // full-tree scans on an encrypted store over the real filesystem.
+//
+//gofresh:pure
 func BenchmarkEncryptedViewGet(b *testing.B) {
 	key := bytes.Repeat([]byte{0x61}, 32)
 	const nKeys = 16384
@@ -114,6 +116,8 @@ func BenchmarkEncryptedViewGet(b *testing.B) {
 
 // BenchmarkEncryptedProtodbApply measures MVCC batch apply throughput and
 // allocations on an encrypted store across plain and buffered-sidecar trees.
+//
+//gofresh:pure
 func BenchmarkEncryptedProtodbApply(b *testing.B) {
 	key := bytes.Repeat([]byte{0x62}, 32)
 	const entriesPerBatch = 32
@@ -178,6 +182,8 @@ func BenchmarkEncryptedProtodbApply(b *testing.B) {
 
 // BenchmarkEncryptedScrubAndCloneTo measures full cache-bypassing Scrub and
 // ciphertext-streaming Snapshot.CloneTo on an encrypted store.
+//
+//gofresh:pure
 func BenchmarkEncryptedScrubAndCloneTo(b *testing.B) {
 	key := bytes.Repeat([]byte{0x63}, 32)
 	dir := benchDir(b)

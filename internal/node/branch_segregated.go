@@ -26,9 +26,9 @@ func segbHeapBase(c *Config, n int) int { return branchStart(c) + 2*(n+1) }
 // prefix or pointer array past its region, a span outside the heap
 // or too short for its reference, an index past the directory.
 const (
-	errSegbLayout structErrString = "type 0x4 page: directory, heap, pointers or prefix overrun the content"
-	errSegbSpan   structErrString = "type 0x4 page: separator span outside the heap"
-	errSegbIndex  structErrString = "type 0x4 page: separator index past the directory"
+	errSegbLayout StructError = "type 0x4 page: directory, heap, pointers or prefix overrun the content"
+	errSegbSpan   StructError = "type 0x4 page: separator span outside the heap"
+	errSegbIndex  StructError = "type 0x4 page: separator index past the directory"
 )
 
 // segbDir bounds a segregated-family page before anything is read

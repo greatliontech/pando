@@ -974,6 +974,8 @@ func TestShadowCoW(t *testing.T) {
 
 // BenchmarkCommitOS measures the real commit path — fsync-bound — over
 // a temp file: the number that matters for the write-path budget.
+//
+//gofresh:pure
 func BenchmarkCommitOS(b *testing.B) {
 	for _, pages := range []int{1, 8, 64} {
 		b.Run(fmt.Sprintf("run%d", pages), func(b *testing.B) {
@@ -990,7 +992,8 @@ func BenchmarkCommitOS(b *testing.B) {
 				b.Fatal(err)
 			}
 			defer p.Close()
-			for b.Loop() {
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
 				id, buf := p.AllocRun(pages)
 				buf[0] = 1
 				if err := p.Commit(id); err != nil {

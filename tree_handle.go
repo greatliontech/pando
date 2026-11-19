@@ -7,7 +7,7 @@ import (
 
 // ErrUnsorted reports a bulk-load source that yielded a key not
 // strictly above its predecessor.
-var ErrUnsorted = tree.ErrUnsorted
+const ErrUnsorted = tree.ErrUnsorted
 
 // Tree is a handle on one named tree within a transaction, valid only
 // until the transaction's closure returns or DropTree/DropTreeLenient

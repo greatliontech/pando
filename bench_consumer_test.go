@@ -208,6 +208,8 @@ func dnsBuildQueries(rng *rand.Rand, nHosts, n int) []dnsQuery {
 //     cursor steps — all inside one snapshot, the per-query pin shape.
 //   - get: the weighted point lookup alone (the cache-hit floor).
 //   - axfr: the full-zone forward scan (zone transfer serve).
+//
+//gofresh:pure
 func BenchmarkDNS(b *testing.B) {
 	const nHosts = 20000
 	b.Run("query", func(b *testing.B) {
@@ -342,6 +344,8 @@ var pdbConfigs = []struct {
 // scattered logical keys with a serialized-message payload. Reports
 // per-entry cost; the flush-policy matrix is the per-tree defaults
 // determination for write-heavy MVCC keyspaces.
+//
+//gofresh:pure
 func BenchmarkProtodbApply(b *testing.B) {
 	const entriesPerBatch = 32
 	const keySpace = 100000
@@ -431,6 +435,8 @@ func BenchmarkProtodbApply(b *testing.B) {
 // version-churned tree in the same flush-policy matrix (buffered
 // lookups pay the message-run probe; the fence variant prices its
 // discount).
+//
+//gofresh:pure
 func BenchmarkProtodbRead(b *testing.B) {
 	const keySpace = 20000
 	const versions = 6
@@ -499,6 +505,8 @@ func BenchmarkProtodbRead(b *testing.B) {
 // version-churned matrix as BenchmarkProtodbRead. The buffered
 // backward step is the merge cursor's stateless form; this bench
 // prices it against the plain tree.
+//
+//gofresh:pure
 func BenchmarkProtodbReverse(b *testing.B) {
 	const keySpace = 20000
 	const versions = 6

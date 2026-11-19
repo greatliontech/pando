@@ -68,6 +68,8 @@ func benchDB(b *testing.B) *DB {
 
 // BenchmarkViewGet is the end-to-end read path: snapshot acquisition,
 // registry lookup, tree open, point get with a borrowed value.
+//
+//gofresh:pure
 func BenchmarkViewGet(b *testing.B) {
 	db := benchDB(b)
 	rng := rand.New(rand.NewPCG(3, 4))
@@ -98,6 +100,8 @@ func BenchmarkViewGet(b *testing.B) {
 // BenchmarkUpdateCommit is one full durable commit per operation: the
 // serialized floor (fsync-bound; the group-commit variant amortizes
 // it).
+//
+//gofresh:pure
 func BenchmarkUpdateCommit(b *testing.B) {
 	db := benchDB(b)
 	val := []byte("v")
@@ -124,6 +128,8 @@ func BenchmarkUpdateCommit(b *testing.B) {
 // BenchmarkUpdateGroupCommit runs parallel updaters: concurrent
 // closures coalesce into shared fsyncs, and per-update latency amortizes
 // by the grouping factor.
+//
+//gofresh:pure
 func BenchmarkUpdateGroupCommit(b *testing.B) {
 	db := benchDB(b)
 	val := []byte("v")
@@ -158,6 +164,8 @@ func BenchmarkUpdateGroupCommit(b *testing.B) {
 // byte slices outside the timer and installed into fresh trees on a
 // live DB on the real filesystem, with zero StopTimer pauses or string
 // allocations inside the timed loop. Reports ns per pair.
+//
+//gofresh:pure
 func BenchmarkBulkLoad(b *testing.B) {
 	const n = 100000
 	type kv struct{ k, v []byte }
@@ -222,6 +230,8 @@ func BenchmarkBulkLoad(b *testing.B) {
 // Workers and tree names/scopes are preallocated outside the timed loop
 // and keys format into stack buffers so the measurement prices parallel
 // CoW apply + commit rather than goroutine spawn or fmt.Sprintf churn.
+//
+//gofresh:pure
 func BenchmarkScopedParallelApply(b *testing.B) {
 	run := func(b *testing.B, scoped bool) {
 		const trees, updates, puts = 6, 24, 200
@@ -317,6 +327,8 @@ func BenchmarkScopedParallelApply(b *testing.B) {
 // write+maintain mix where every iteration both fragments and
 // compacts — the amortized cost consumers would see from a
 // maintenance loop running beside churn.
+//
+//gofresh:pure
 func BenchmarkMaintenance(b *testing.B) {
 	seed := func(b *testing.B) *DB {
 		b.Helper()
@@ -536,6 +548,8 @@ func BenchmarkMaintenance(b *testing.B) {
 // BenchmarkViewParallel hammers concurrent Views — one pin per read,
 // the DNS query shape. The striped pin counters exist for exactly
 // this profile: a single counter is a shared cache line here.
+//
+//gofresh:pure
 func BenchmarkViewParallel(b *testing.B) {
 	db := benchDB(b)
 	key := []byte("host-000500")
