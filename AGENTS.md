@@ -50,14 +50,11 @@ unset ANTIGRAVITY_SOURCE_METADATA && env PATH="$HOME/.local/bin:$HOME/go/bin:$PA
 
 - Every new or reshaped benchmark arm must pass `-cpuprofile` / `-memprofile` subject-attribution checks (confirming the timed loop measures engine work, never setup).
 - Always track `benchmarks/.profiles/sha256/` CAS blobs in git while keeping `benchmarks/.profiles/executables/` gitignored, and run **zero other commands** on the machine while `pew` executes.
-- Current baseline posture: existing recordings in `benchmarks/` are pinned (`--pin`, `GOMAXPROCS=2`); do not mix `--pin` and unpinned recordings within one baseline set. Use `--pin` for incremental updates against a pinned store, or `--all` without `--pin` when replacing the full baseline set:
+- Baseline posture: `benchmarks/` holds unpinned `valid` recordings (`pew status ./...` -> `71/71 valid`). Keep package-level error sentinels as `const` string-backed error types (or direct `errors.New(...)` values, never cross-package `var` aliases or `fmt.Errorf` globals), avoid non-`sync.Pool` writable package-level slice/struct globals (e.g. return zero-length slices via a `var b [0]byte; return b[:0:0]` helper), and mark deterministic `Benchmark*` declarations `//gofresh:pure` so unpinned `pew status ./...` remains `valid`:
 
 ```bash
 unset ANTIGRAVITY_SOURCE_METADATA && env PATH="/usr/bin:$HOME/go/bin:$HOME/.local/bin:$PATH" GOTOOLCHAIN=local ~/.local/bin/mlock run ~/go/bin/pew status ./...
-# Incremental update matching a pinned store:
-unset ANTIGRAVITY_SOURCE_METADATA && env PATH="/usr/bin:$HOME/go/bin:$HOME/.local/bin:$PATH" GOTOOLCHAIN=local MLOCK_QUIET_MAX=2h ~/.local/bin/mlock quiet "<reason>" ~/go/bin/pew run --pin --profile=cpu,alloc <pkg>
-# Full-suite unpinned replacement:
-unset ANTIGRAVITY_SOURCE_METADATA && env PATH="/usr/bin:$HOME/go/bin:$HOME/.local/bin:$PATH" GOTOOLCHAIN=local MLOCK_QUIET_MAX=2h ~/.local/bin/mlock quiet "<reason>" ~/go/bin/pew run --all --profile=cpu,alloc ./...
+unset ANTIGRAVITY_SOURCE_METADATA && env PATH="/usr/bin:$HOME/go/bin:$HOME/.local/bin:$PATH" GOTOOLCHAIN=local MLOCK_QUIET_MAX=2h ~/.local/bin/mlock quiet "<reason>" ~/go/bin/pew run --profile=cpu,alloc ./...
 ```
 
 ## 4. Standing Vouches
