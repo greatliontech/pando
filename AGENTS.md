@@ -15,9 +15,11 @@ Import DAG: `internal/file` and `internal/node` are leaves; `internal/pager -> {
 - **Authoritative specs:** `docs/specs/{overview,file-format,concurrency,reclamation,storage-strategies}.md` (bound in `.stipulator/`).
 - **Tracked deferrals:** `docs/issues/README.md`.
 
-## 3. Toolchains & Verification Commands
+## 3. Toolchains, Exhaustive Testing, & Verification Commands
 
 Always `unset ANTIGRAVITY_SOURCE_METADATA` before invoking `~/.local/bin/mlock` so `gofresh`, `stipulator`, and `pew` build-environment digests remain stable.
+
+- **Exhaustive case-matrix testing (cases, never mere LOC):** Cover combinatorial feature interactions, degenerate/boundary inputs, error/recovery paths, and independent reference oracles using the appropriate mechanism per surface: `rapid` property/state-machine tests for B+tree/B-epsilon/allocator invariants, `Fuzz*` targets for on-disk frame/meta/extent/AEAD wire codecs, table-driven matrices for validation and edge boundaries, and `-tags dst` simulation + DPOR `ExploreTest` for concurrency, torn writes, `LimitDisk`, bitrot, and crash recovery.
 
 ### Stock Go (`/usr/bin/go`) — Vet, Race, & `stipulator`
 
@@ -48,7 +50,7 @@ unset ANTIGRAVITY_SOURCE_METADATA && env PATH="$HOME/.local/bin:$HOME/go/bin:$PA
 
 ### Benchmarks (`pew` under stock `/usr/bin/go`)
 
-- Every new or reshaped benchmark arm must pass `-cpuprofile` / `-memprofile` subject-attribution checks (confirming the timed loop measures engine work, never setup).
+- Every new or reshaped benchmark arm must be audited with `go tool pprof` (`-top` and `-list` over both `-cpuprofile` and `-memprofile` / `benchmarks/.profiles/sha256/` CAS blobs) for **both** subject attribution (confirming the timed loop measures engine work, never setup/teardown) **and** engine hotspots (tightening avoidable heap allocations, copies, or inner-loop bottlenecks, pruning superseded profile blobs, and re-running `pew` before locking baselines).
 - Always track `benchmarks/.profiles/sha256/` CAS blobs in git while keeping `benchmarks/.profiles/executables/` gitignored, and run **zero other commands** on the machine while `pew` executes.
 - Baseline posture: `benchmarks/` holds unpinned `valid` recordings (`pew status ./...` -> `71/71 valid`). Keep package-level error sentinels as `const` string-backed error types (or direct `errors.New(...)` values, never cross-package `var` aliases or `fmt.Errorf` globals), avoid non-`sync.Pool` writable package-level slice/struct globals (e.g. return zero-length slices via a `var b [0]byte; return b[:0:0]` helper), and mark deterministic `Benchmark*` declarations `//gofresh:pure` so unpinned `pew status ./...` remains `valid`:
 
