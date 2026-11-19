@@ -785,6 +785,7 @@ func TestSetSuffixBoundsSkipsDisjointSubtrees(t *testing.T) {
 	}
 }
 
+//gofresh:pure
 func BenchmarkEstimateSpan(b *testing.B) {
 	for _, lc := range allTreeLayouts() {
 		b.Run(lc.name, func(b *testing.B) {
@@ -802,6 +803,7 @@ func BenchmarkEstimateSpan(b *testing.B) {
 	}
 }
 
+//gofresh:pure
 func BenchmarkSuffixScan(b *testing.B) {
 	const w = 13
 	for _, lc := range allTreeLayouts() {

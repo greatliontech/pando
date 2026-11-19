@@ -51,6 +51,7 @@ func benchForAll(b *testing.B, fn func(b *testing.B, l leaf, f benchFixture)) {
 	}
 }
 
+//gofresh:pure
 func BenchmarkSearchHit(b *testing.B) {
 	benchForAll(b, func(b *testing.B, l leaf, f benchFixture) {
 		var kb []byte
@@ -64,6 +65,7 @@ func BenchmarkSearchHit(b *testing.B) {
 	})
 }
 
+//gofresh:pure
 func BenchmarkSearchMiss(b *testing.B) {
 	benchForAll(b, func(b *testing.B, l leaf, f benchFixture) {
 		var kb []byte
@@ -75,6 +77,7 @@ func BenchmarkSearchMiss(b *testing.B) {
 	})
 }
 
+//gofresh:pure
 func BenchmarkDecodeKeys(b *testing.B) {
 	benchForAll(b, func(b *testing.B, l leaf, f benchFixture) {
 		var kb []byte
@@ -86,6 +89,7 @@ func BenchmarkDecodeKeys(b *testing.B) {
 	})
 }
 
+//gofresh:pure
 func BenchmarkScan(b *testing.B) {
 	benchForAll(b, func(b *testing.B, l leaf, f benchFixture) {
 		var kb []byte
@@ -108,6 +112,8 @@ func BenchmarkScan(b *testing.B) {
 // entries across groups; an unbounded run would measure a decayed
 // grouping shape, while StopTimer+Build would drown profiles and force
 // per-reset ReadMemStats pauses).
+//
+//gofresh:pure
 func BenchmarkSplice(b *testing.B) {
 	for _, c := range []Corpus{dnsCorpus(3000), hlcCorpus(3000), randomCorpus(3000)} {
 		for _, l := range leafLayouts() {
@@ -148,6 +154,8 @@ func BenchmarkSplice(b *testing.B) {
 
 // BenchmarkBranchDescend routes the full key population through a
 // built separator page — the interior routing workload.
+//
+//gofresh:pure
 func BenchmarkBranchDescend(b *testing.B) {
 	for _, c := range sepCorpora() {
 		for _, l := range branchLayouts() {
@@ -181,6 +189,8 @@ func BenchmarkBranchDescend(b *testing.B) {
 // Cap: sepCorpora's minimized separators never overflow, so the at/
 // arm prices only the non-overflow decode (TestSepAtMatchesDecodeAll
 // owns the ovf corpus).
+//
+//gofresh:pure
 func BenchmarkBranchDecode(b *testing.B) {
 	for _, c := range sepCorpora() {
 		for _, l := range branchLayouts() {
@@ -212,6 +222,8 @@ func BenchmarkBranchDecode(b *testing.B) {
 
 // BenchmarkBufferAppendDrain: the buffered-branch message lifecycle —
 // append until full, drain, repeat.
+//
+//gofresh:pure
 func BenchmarkBufferAppendDrain(b *testing.B) {
 	msgs := msgStream(600)
 	seps := fixtureSeps(msgs, 100)
@@ -238,6 +250,8 @@ func BenchmarkBufferAppendDrain(b *testing.B) {
 // flow): guard cluster, splice body, buffer re-init — on a page
 // restored from a built template each iteration (the restore is
 // inside the measured op).
+//
+//gofresh:pure
 func BenchmarkBufferedSplice(b *testing.B) {
 	msgs := msgStream(600)
 	seps := fixtureSeps(msgs, 100)
@@ -272,6 +286,8 @@ func BenchmarkBufferedSplice(b *testing.B) {
 //	              natural inlining
 //	generic-deep  same, but the generic body cannot inline — emulating a
 //	              deep call graph, where gcshape dictionary calls bite
+//
+//gofresh:pure
 func BenchmarkDispatch(b *testing.B) {
 	for _, c := range []Corpus{dnsCorpus(3000), hlcCorpus(3000), randomCorpus(3000)} {
 		concrete := LeafSegregated{}
@@ -344,6 +360,8 @@ func searchGenericDeep[L leaf](l L, cfg *Config, page, key []byte, kb *[]byte) (
 // cannot absorb a spill, drain both runs — the path the two-run merge
 // runs on, twice per cycle (the spill's merge into the sidecar, the
 // drain's to the sink).
+//
+//gofresh:pure
 func BenchmarkSidecarSpillDrain(b *testing.B) {
 	msgs := msgStream(600)
 	seps := fixtureSeps(msgs, 100)
@@ -375,6 +393,8 @@ func BenchmarkSidecarSpillDrain(b *testing.B) {
 // sidecar chain at depths one, four and eight: the counting walk that
 // sizes the scratch and the caller's buffer, the collection, and the
 // fold — per view, into a warm buffer.
+//
+//gofresh:pure
 func BenchmarkMergedRun(b *testing.B) {
 	cfg := sidecarConfig(false)
 	l := BranchBuffered{}
@@ -395,6 +415,8 @@ func BenchmarkMergedRun(b *testing.B) {
 
 // BenchmarkBranchBuild is the branch page build over each corpus's
 // separators, both layouts: the fill and the encoding, per page.
+//
+//gofresh:pure
 func BenchmarkBranchBuild(b *testing.B) {
 	for _, c := range sepCorpora() {
 		for _, l := range branchLayouts() {

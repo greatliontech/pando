@@ -73,6 +73,8 @@ func benchTree(b *testing.B, lc layoutCase, n int, val func(i int) []byte) (*mem
 // dispatch, page access, leaf search, value borrow. The extent arm
 // stores every value overflow-backed, so each get pays the head read
 // and the run borrow on top of the descent.
+//
+//gofresh:pure
 func BenchmarkTreeGet(b *testing.B) {
 	big := bytes.Repeat([]byte{0x5C}, 2048)
 	for _, lc := range layoutCases()[:2] {
@@ -103,6 +105,8 @@ func BenchmarkTreeGet(b *testing.B) {
 // BenchmarkTreePut is the batch-local upsert path over a committed
 // tree: shadow descent (amortizing to in-place after the first touch),
 // splice, occasional split.
+//
+//gofresh:pure
 func BenchmarkTreePut(b *testing.B) {
 	payload := []byte("payload-0123456789")
 	for _, lc := range layoutCases()[:2] {
@@ -135,6 +139,8 @@ func BenchmarkTreePut(b *testing.B) {
 // 4 KiB page under a 700-byte prefix, and a 64 KiB page under a
 // 1500-byte prefix, where a split's merged set runs to a thousand
 // entries and the candidate scan is longest.
+//
+//gofresh:pure
 func BenchmarkTreeDensePut(b *testing.B) {
 	val := []byte("v")
 	for _, g := range []struct {
@@ -168,6 +174,8 @@ func BenchmarkTreeDensePut(b *testing.B) {
 
 // BenchmarkTreeAscendingPut is the append workload: right-edge splits,
 // rightmost descent.
+//
+//gofresh:pure
 func BenchmarkTreeAscendingPut(b *testing.B) {
 	val := []byte("0123456789abcdef")
 	for _, lc := range layoutCases()[:2] {
@@ -189,6 +197,8 @@ func BenchmarkTreeAscendingPut(b *testing.B) {
 }
 
 // BenchmarkCursorScan is full-tree iteration throughput.
+//
+//gofresh:pure
 func BenchmarkCursorScan(b *testing.B) {
 	for _, lc := range layoutCases()[:2] {
 		b.Run(lc.name, func(b *testing.B) {
@@ -214,6 +224,8 @@ func BenchmarkCursorScan(b *testing.B) {
 }
 
 // BenchmarkSeekGE is cold-position latency.
+//
+//gofresh:pure
 func BenchmarkSeekGE(b *testing.B) {
 	for _, lc := range layoutCases()[:2] {
 		b.Run(lc.name, func(b *testing.B) {
@@ -233,6 +245,8 @@ func BenchmarkSeekGE(b *testing.B) {
 
 // BenchmarkSeekLT measures strict-predecessor seek latency across plain
 // and sidecar-buffered trees (DNSSEC NSEC/NSEC3 and reverse-scan entry).
+//
+//gofresh:pure
 func BenchmarkSeekLT(b *testing.B) {
 	for _, v := range []struct {
 		name    string
@@ -276,6 +290,8 @@ func BenchmarkSeekLT(b *testing.B) {
 // 8-byte suffix prefix (REQ-format-suffix-bounds), so [700, 799] prunes
 // 90% of leaves/subtrees via page suffix bounds while collapsing 20
 // versions per row across the matching 100 rows.
+//
+//gofresh:pure
 func BenchmarkSuffixNextLogical(b *testing.B) {
 	const w = 12
 	for _, v := range []struct {
@@ -330,6 +346,8 @@ func BenchmarkSuffixNextLogical(b *testing.B) {
 // gets within one view — the descent hint's target. BenchmarkScatteredGets
 // is its adversary: uncorrelated probes where the hint mostly misses and
 // only costs.
+//
+//gofresh:pure
 func BenchmarkCorrelatedGets(b *testing.B) {
 	_, rd, keys := benchTree(b, layoutCases()[0], 100_000, nil)
 	sort.Slice(keys, func(i, j int) bool { return bytes.Compare(keys[i], keys[j]) < 0 })
@@ -346,6 +364,7 @@ func BenchmarkCorrelatedGets(b *testing.B) {
 	}
 }
 
+//gofresh:pure
 func BenchmarkScatteredGets(b *testing.B) {
 	_, rd, keys := benchTree(b, layoutCases()[0], 100_000, nil)
 	rng := rand.New(rand.NewPCG(9, 10))
@@ -361,6 +380,8 @@ func BenchmarkScatteredGets(b *testing.B) {
 // BenchmarkNextLogicalCollapse measures version-collapse against the
 // plain scan on a version-heavy tree: 2000 logical keys x 50 versions.
 // The delta-header skip's candidate win is the gap between these two.
+//
+//gofresh:pure
 func BenchmarkNextLogicalCollapse(b *testing.B) {
 	const w = 12
 	cfg := node.Config{PageSize: 4096, GroupTarget: 16, SuffixWidth: w}
@@ -421,6 +442,8 @@ func BenchmarkNextLogicalCollapse(b *testing.B) {
 // BenchmarkSuffixWritePath measures put throughput on a suffix tree —
 // the workload where branch-bounds maintenance (widen per level,
 // recompute per rebuild) is on the write path.
+//
+//gofresh:pure
 func BenchmarkSuffixWritePath(b *testing.B) {
 	const w = 12
 	payload := []byte("payload-16bytes!")
@@ -450,6 +473,8 @@ func BenchmarkSuffixWritePath(b *testing.B) {
 
 // BenchmarkAbsentCorrelated is the NXDOMAIN shape: clusters of absent
 // probes falling in one leaf's range — the containment bounds' target.
+//
+//gofresh:pure
 func BenchmarkAbsentCorrelated(b *testing.B) {
 	_, rd, keys := benchTree(b, layoutCases()[0], 100_000, nil)
 	sort.Slice(keys, func(i, j int) bool { return bytes.Compare(keys[i], keys[j]) < 0 })
@@ -538,6 +563,7 @@ func benchWritePair(b *testing.B, name string, key func(dst []byte, i int) []byt
 	}
 }
 
+//gofresh:pure
 func BenchmarkWriteScattered(b *testing.B) {
 	benchWritePair(b, "scattered", func(dst []byte, i int) []byte {
 		dst = append(dst, "post/"...)
@@ -547,6 +573,7 @@ func BenchmarkWriteScattered(b *testing.B) {
 	})
 }
 
+//gofresh:pure
 func BenchmarkWriteBurstLocal(b *testing.B) {
 	benchWritePair(b, "burstlocal", func(dst []byte, i int) []byte {
 		dst = append(dst, "burst/"...)
@@ -556,6 +583,7 @@ func BenchmarkWriteBurstLocal(b *testing.B) {
 	})
 }
 
+//gofresh:pure
 func BenchmarkWriteHotspot(b *testing.B) {
 	benchWritePair(b, "hotspot", func(dst []byte, i int) []byte {
 		if i < 30000 {
@@ -569,6 +597,8 @@ func BenchmarkWriteHotspot(b *testing.B) {
 
 // BenchmarkBufferedGet prices the read tax of consulting buffers along
 // the descent (plain twin = the zero-tax baseline).
+//
+//gofresh:pure
 func BenchmarkBufferedGet(b *testing.B) {
 	for _, v := range []struct {
 		name   string
@@ -601,6 +631,8 @@ func BenchmarkBufferedGet(b *testing.B) {
 
 // BenchmarkBufferedScan prices the merge cursor against the plain
 // cursor on identical content.
+//
+//gofresh:pure
 func BenchmarkBufferedScan(b *testing.B) {
 	for _, v := range []struct {
 		name   string
@@ -643,6 +675,8 @@ func BenchmarkBufferedScan(b *testing.B) {
 // immutable under CoW, so rewinding memPager resets the 100k-key tree
 // in nanoseconds with zero StopTimer rebuilds and pure DeleteRange
 // profiles.
+//
+//gofresh:pure
 func BenchmarkDeleteRange(b *testing.B) {
 	const n = 100000
 	cfg := node.Config{PageSize: 4096, GroupTarget: 16}
@@ -731,6 +765,8 @@ func BenchmarkDeleteRange(b *testing.B) {
 // buffers across the flush-policy matrix: in-band hits pay the run
 // search, out-of-band misses are what the fence exists to skip, and a
 // linked sidecar adds a second run to consult.
+//
+//gofresh:pure
 func BenchmarkBufferedGetPolicy(b *testing.B) {
 	outKeys := make([][]byte, 30000)
 	for i := range outKeys {
@@ -792,6 +828,8 @@ func BenchmarkBufferedGetPolicy(b *testing.B) {
 // alternate inline and extent-backed so the walk pays both the child
 // descent and the extent-reference scan; the header-only typed scans
 // are what keep this off the decode path.
+//
+//gofresh:pure
 func BenchmarkReach(b *testing.B) {
 	for _, lc := range layoutCases()[:2] {
 		b.Run(lc.name, func(b *testing.B) {
@@ -829,6 +867,8 @@ func boolDepth(b bool) int {
 // rather than the tree, which BenchmarkDropExtents cannot (its tree
 // fills its file). Drop never mutates committed pages, so rewinding
 // memPager avoids per-iteration tree rebuilds and StopTimer pauses.
+//
+//gofresh:pure
 func BenchmarkDropTailTree(b *testing.B) {
 	cfg := node.Config{PageSize: 4096, GroupTarget: 16, Checksums: true}
 	m := newBenchMemPager()
@@ -857,6 +897,8 @@ func BenchmarkDropTailTree(b *testing.B) {
 // BenchmarkDropExtents drops a tree whose values live in extents: the
 // drop retires every run over a committed fixture rewound via CoW
 // checkpoint, avoiding 10 MiB of per-iteration extent allocation noise.
+//
+//gofresh:pure
 func BenchmarkDropExtents(b *testing.B) {
 	cfg := node.Config{PageSize: 4096, GroupTarget: 16, Checksums: true}
 	val := bytes.Repeat([]byte{'v'}, 5000)

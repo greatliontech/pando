@@ -1006,6 +1006,8 @@ func BenchmarkCommitOS(b *testing.B) {
 
 // BenchmarkPageRead: the mapped read path (bounds checks + slice
 // arithmetic — the per-descent-step pager cost).
+//
+//gofresh:pure
 func BenchmarkPageRead(b *testing.B) {
 	v := newMemVFS()
 	p, err := openOrCreate("", Options{MaxSize: 1 << 24, VFS: v})
@@ -1029,6 +1031,8 @@ func BenchmarkPageRead(b *testing.B) {
 // BenchmarkShadow: steady-state CoW copy cost per page against a warmed
 // slab pool. Aborting the batch every 256 shadows returns buffers to
 // p.pool[0] in place without StopTimer pauses or re-creating the Pager.
+//
+//gofresh:pure
 func BenchmarkShadow(b *testing.B) {
 	v := newMemVFS()
 	p, err := openOrCreate("", Options{MaxSize: 1 << 24, VFS: v})

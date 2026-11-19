@@ -48,6 +48,7 @@ func reportPool(b *testing.B, p *Pager) {
 	b.ReportMetric(float64(runs), "pool-runs")
 }
 
+//gofresh:pure
 func BenchmarkUnitChurn(b *testing.B) {
 	sizes := [...]int{1, 3, 4, 2, 7}
 	for _, shape := range []string{"contig", "frag"} {
@@ -131,6 +132,7 @@ func BenchmarkUnitChurn(b *testing.B) {
 	}
 }
 
+//gofresh:pure
 func BenchmarkUnitPoolCycle(b *testing.B) {
 	for _, fit := range []string{"firstfit", "bestfit", "bestfit-ledger256", "bestfit-ledger-interior"} {
 		b.Run(fit, func(b *testing.B) {
@@ -166,6 +168,7 @@ func BenchmarkUnitPoolCycle(b *testing.B) {
 	}
 }
 
+//gofresh:pure
 func BenchmarkUnitPlacerMiss(b *testing.B) {
 	for _, surface := range []string{"judge", "take"} {
 		b.Run(fmt.Sprintf("guardmiss/%s", surface), func(b *testing.B) {
@@ -193,6 +196,7 @@ func BenchmarkUnitPlacerMiss(b *testing.B) {
 	}
 }
 
+//gofresh:pure
 func BenchmarkUnitJudgeWalk(b *testing.B) {
 	for _, units := range []int{1, 8} {
 		b.Run(fmt.Sprintf("units%d", units), func(b *testing.B) {
@@ -209,6 +213,7 @@ func BenchmarkUnitJudgeWalk(b *testing.B) {
 	}
 }
 
+//gofresh:pure
 func BenchmarkUnitDefragTargets(b *testing.B) {
 	p := benchOpen(b, 1<<24)
 	defer p.Close()
@@ -221,6 +226,7 @@ func BenchmarkUnitDefragTargets(b *testing.B) {
 	reportPool(b, p)
 }
 
+//gofresh:pure
 func BenchmarkMultiUnitSlabChurn(b *testing.B) {
 	for _, units := range []int{1, 4, 16} {
 		b.Run(fmt.Sprintf("units%d", units), func(b *testing.B) {
@@ -255,6 +261,7 @@ func BenchmarkMultiUnitSlabChurn(b *testing.B) {
 	}
 }
 
+//gofresh:pure
 func BenchmarkShardAllocFold(b *testing.B) {
 	p := benchOpen(b, 1<<24)
 	defer p.Close()
