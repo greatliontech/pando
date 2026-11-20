@@ -345,6 +345,7 @@ func TestPropEncryptedDBStateful(t *testing.T) {
 		}()
 
 		oracleA := map[string][]byte{}
+		oracleB := map[string][]byte{}
 		canary := []byte("CANARY-PROP-PLAINTEXT-MUST-NOT-LEAK")
 
 		nSteps := rapid.IntRange(10, 22).Draw(t, "steps")
@@ -422,15 +423,17 @@ func TestPropEncryptedDBStateful(t *testing.T) {
 						return tr.Put([]byte(kA), vA)
 					})
 				}()
+				var bKey []byte
+				var sfx [8]byte
+				binary.BigEndian.PutUint64(sfx[:], uint64(step+1))
+				bKey = append([]byte(fmt.Sprintf("row/%02d", step%4)), sfx[:]...)
 				go func() {
 					errs <- db.UpdateScoped([]string{"b"}, func(tx *Tx) error {
 						tr, err := tx.Tree("b")
 						if err != nil {
 							return err
 						}
-						var sfx [8]byte
-						binary.BigEndian.PutUint64(sfx[:], uint64(step+1))
-						return tr.Put(append([]byte("row/01"), sfx[:]...), canary)
+						return tr.Put(bKey, canary)
 					})
 				}()
 				for range 2 {
@@ -439,6 +442,7 @@ func TestPropEncryptedDBStateful(t *testing.T) {
 					}
 				}
 				oracleA[kA] = vA
+				oracleB[string(bKey)] = canary
 			case 4:
 				// Sorted Load on "a".
 				var keys []string
@@ -566,7 +570,50 @@ func TestPropEncryptedDBStateful(t *testing.T) {
 				if !slices.Equal(gotKeys, wantKeys) {
 					return fmt.Errorf("keys mismatch: got %d, want %d", len(gotKeys), len(wantKeys))
 				}
-				return nil
+				tb, err := tx.Tree("b")
+				if err != nil {
+					return err
+				}
+				estB, err := tb.EstimateSpan(nil, nil)
+				if err != nil {
+					return err
+				}
+				if (len(oracleB) == 0 && estB != 0) || (len(oracleB) > 0 && estB != 1) {
+					return fmt.Errorf("tree b EstimateSpan(nil,nil)=%v (len=%d)", estB, len(oracleB))
+				}
+				var wantB []string
+				for kb := range oracleB {
+					wantB = append(wantB, kb)
+				}
+				slices.Sort(wantB)
+				cb := tb.Cursor()
+				var gotB []string
+				for ok := cb.First(); ok; ok = cb.Next() {
+					vb, err := cb.Value()
+					if err != nil {
+						return err
+					}
+					kb := string(cb.Key())
+					if !bytes.Equal(vb, oracleB[kb]) {
+						return fmt.Errorf("tree b key %x value mismatch", kb)
+					}
+					gotB = append(gotB, kb)
+				}
+				if err := cb.Err(); err != nil {
+					return err
+				}
+				if !slices.Equal(gotB, wantB) {
+					return fmt.Errorf("tree b keys mismatch: got %d, want %d", len(gotB), len(wantB))
+				}
+				var minB, maxB [8]byte
+				binary.BigEndian.PutUint64(maxB[:], uint64(nSteps+8))
+				cb.SetSuffixBounds(minB[:], maxB[:])
+				for ok := cb.First(); ok; ok = cb.NextLogical() {
+					if _, err := cb.Value(); err != nil {
+						return err
+					}
+				}
+				return cb.Err()
 			}); err != nil {
 				_ = cdb.Close()
 				t.Fatalf("Verify(%s): %v", p, err)

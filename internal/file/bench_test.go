@@ -2,6 +2,7 @@ package file
 
 import (
 	"bytes"
+	"fmt"
 	"testing"
 )
 
@@ -22,7 +23,7 @@ func BenchmarkEncodeMeta(b *testing.B) {
 	b.ReportAllocs()
 	b.SetBytes(SlotSize)
 	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		EncodeMeta(buf[:], m)
 	}
 }
@@ -44,7 +45,7 @@ func BenchmarkDecodeMeta(b *testing.B) {
 	b.ReportAllocs()
 	b.SetBytes(SlotSize)
 	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		m, ok := DecodeMeta(buf[:])
 		if !ok || m.Seq != 42_000 {
 			b.Fatalf("DecodeMeta: ok=%v seq=%d", ok, m.Seq)
@@ -73,7 +74,7 @@ func BenchmarkRecover(b *testing.B) {
 	})
 	b.ReportAllocs()
 	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		m, idx, err := Recover(slotA[:], slotB[:])
 		if err != nil || idx != 1 || m.Seq != 101 {
 			b.Fatalf("Recover: err=%v idx=%d seq=%d", err, idx, m.Seq)
@@ -107,7 +108,7 @@ func BenchmarkEncodeMetaEncrypted(b *testing.B) {
 	b.ReportAllocs()
 	b.SetBytes(EncryptedSlotSize)
 	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		if err := EncodeMetaSlot(buf[:], 0, m, c); err != nil {
 			b.Fatal(err)
 		}
@@ -148,7 +149,7 @@ func BenchmarkRecoverEncrypted(b *testing.B) {
 	}
 	b.ReportAllocs()
 	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		m, idx, _, err := RecoverStore(slotA[:], slotB[:], key)
 		if err != nil || idx != 1 || m.Seq != 101 {
 			b.Fatalf("RecoverStore: err=%v idx=%d seq=%d", err, idx, m.Seq)
@@ -177,7 +178,7 @@ func BenchmarkSealOpenFrame4K(b *testing.B) {
 		b.ReportAllocs()
 		b.SetBytes(4096)
 		b.ResetTimer()
-		for i := 0; i < b.N; i++ {
+		for b.Loop() {
 			if err := c.SealFrame(ct, plain, 17, 1); err != nil {
 				b.Fatal(err)
 			}
@@ -187,10 +188,95 @@ func BenchmarkSealOpenFrame4K(b *testing.B) {
 		b.ReportAllocs()
 		b.SetBytes(4096)
 		b.ResetTimer()
-		for i := 0; i < b.N; i++ {
+		for b.Loop() {
 			if err := c.OpenFrame(out, ct, 17, 1); err != nil {
 				b.Fatal(err)
 			}
 		}
 	})
+}
+
+//gofresh:pure
+func BenchmarkSealOpenFrame64K(b *testing.B) {
+	key := bytes.Repeat([]byte{0x45}, KeySize)
+	var salt [SaltSize]byte
+	for i := range salt {
+		salt[i] = byte(0xb0 + i)
+	}
+	c, err := NewCipher(key, salt)
+	if err != nil {
+		b.Fatal(err)
+	}
+	const sz = 65536
+	plain := bytes.Repeat([]byte{0xcd}, sz)
+	ct := make([]byte, sz)
+	out := make([]byte, sz)
+	if err := c.SealFrame(ct, plain, 32, 16); err != nil {
+		b.Fatal(err)
+	}
+	b.Run("seal", func(b *testing.B) {
+		b.ReportAllocs()
+		b.SetBytes(sz)
+		b.ResetTimer()
+		for b.Loop() {
+			if err := c.SealFrame(ct, plain, 32, 16); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("open", func(b *testing.B) {
+		b.ReportAllocs()
+		b.SetBytes(sz)
+		b.ResetTimer()
+		for b.Loop() {
+			if err := c.OpenFrame(out, ct, 32, 16); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+}
+
+//gofresh:pure
+func BenchmarkSealOpenOverflowBody(b *testing.B) {
+	key := bytes.Repeat([]byte{0x46}, KeySize)
+	var salt [SaltSize]byte
+	for i := range salt {
+		salt[i] = byte(0xc0 + i)
+	}
+	c, err := NewCipher(key, salt)
+	if err != nil {
+		b.Fatal(err)
+	}
+	for _, units := range []uint32{4, 64} {
+		sz := int(units) * 4096
+		b.Run(fmt.Sprintf("%dK", sz>>10), func(b *testing.B) {
+			plain := bytes.Repeat([]byte{0xef}, sz)
+			ct := make([]byte, sz, sz+TagSize)
+			out := make([]byte, sz, sz+TagSize)
+			var auth [AEADOverhead]byte
+			if err := c.SealOverflowBody(ct, plain, auth[:], 100, units); err != nil {
+				b.Fatal(err)
+			}
+			b.Run("seal", func(b *testing.B) {
+				b.ReportAllocs()
+				b.SetBytes(int64(sz))
+				b.ResetTimer()
+				for b.Loop() {
+					if err := c.SealOverflowBody(ct, plain, auth[:], 100, units); err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
+			b.Run("open", func(b *testing.B) {
+				b.ReportAllocs()
+				b.SetBytes(int64(sz))
+				b.ResetTimer()
+				for b.Loop() {
+					if err := c.OpenOverflowBody(out, ct, auth[:], 100, units); err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
+		})
+	}
 }

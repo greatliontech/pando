@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"math"
 	"math/bits"
-	"slices"
 	"unsafe"
 
 	"github.com/zeebo/xxh3"
@@ -90,6 +89,12 @@ const (
 // ExtentRunDigest and ExtentLen read an overflow head's two fields.
 func ExtentRunDigest(head []byte) uint64 { return le.Uint64(head[ExtentRunDigestOff:]) }
 func ExtentLen(head []byte) uint64       { return le.Uint64(head[ExtentLenOff:]) }
+
+// OverflowHeadReservedOK reports whether an already type-checked 0x06
+// overflow head page carries zero in Reserved[1:8] (REQ-format-overflow-head).
+func OverflowHeadReservedOK(head []byte) bool {
+	return len(head) >= 8 && le.Uint64(head[0:8]) == PageOverflowHead
+}
 
 // ErrExtentRunDigest is the canonical digest-mismatch verdict for an overflow
 // run's follower body (shared by XXH3 run digests and encrypted follower AEAD).
@@ -307,13 +312,14 @@ type KeyExtentRef struct {
 // form: the extent's page and its byte length (the key's bytes past the
 // resident cut).
 func freedFromKeyExt(c *Config, ke KeyExtentRef) ExtentRef {
-	if uint64(ke.Len) <= uint64(c.inlineT()) {
+	it := uint64(c.inlineT())
+	if uint64(ke.Len) <= it {
 		// Malformed — no tail exists. Validate refuses such a
 		// reference before any writer reaches it; this keeps the
 		// subtraction from wrapping should one ever be reached.
 		return ExtentRef{Page: ke.Page, Len: 0}
 	}
-	return ExtentRef{Page: ke.Page, Len: uint64(ke.Len) - uint64(c.inlineT())}
+	return ExtentRef{Page: ke.Page, Len: uint64(ke.Len) - it}
 }
 
 // TailCompare resolves a comparison that ties through an overflow key's
@@ -383,30 +389,46 @@ func BranchTypes() [3]byte {
 
 func DeriveInlineT(c *Config) int {
 	t := 1 << 30
-	fit := func(usable, perEntryOverhead int) {
-		if v := usable/2 - perEntryOverhead; v < t {
+	leafUsable := c.contentEnd() - c.contentStart()
+	switch c.LeafType {
+	case PageLeafInterleaved:
+		if v := leafUsable/2 - (7 + 12 + 16 + restartSize); v < t {
+			t = v
+		}
+	case PageLeafSegregated:
+		if v := leafUsable/2 - (5 + 12 + 16 + restartSize); v < t {
+			t = v
+		}
+	default:
+		if v := leafUsable/2 - (7 + 12 + 16 + restartSize); v < t {
+			t = v
+		}
+		if v := leafUsable/2 - (5 + 12 + 16 + restartSize); v < t {
 			t = v
 		}
 	}
-	lt := LeafTypes()
-	bt := BranchTypes()
-	anyLeaf := !slices.Contains(lt[:], c.LeafType)
-	anyBranch := !slices.Contains(bt[:], c.BranchType)
-	leafUsable := c.contentEnd() - c.contentStart()
-	if anyLeaf || c.LeafType == PageLeafInterleaved {
-		fit(leafUsable, 7+12+16+restartSize)
-	}
-	if anyLeaf || c.LeafType == PageLeafSegregated {
-		fit(leafUsable, 5+12+16+restartSize)
-	}
 	branchUsable := c.contentEnd() - (c.contentStart() + 8)
-	if anyBranch || c.BranchType == PageBranchPlain {
-		fit(branchUsable, 12+8+plainDirEntry)
-	}
-	if anyBranch || c.BranchType == PageBranchSegBase || c.BranchType == PageBranchSegBuffer {
-		fit(branchUsable-2, 12+8+2) // seg: n+1 offsets — one extra slot overall
+	switch c.BranchType {
+	case PageBranchPlain:
+		if v := branchUsable/2 - (12 + 8 + plainDirEntry); v < t {
+			t = v
+		}
+	case PageBranchSegBase, PageBranchSegBuffer:
+		if v := (branchUsable-2)/2 - (12 + 8 + 2); v < t {
+			t = v
+		}
 		if v := segbHeapMax/2 - keyExtSize; v < t {
-			t = v // seg: two worst-case spans inside the heap's offset domain
+			t = v
+		}
+	default:
+		if v := branchUsable/2 - (12 + 8 + plainDirEntry); v < t {
+			t = v
+		}
+		if v := (branchUsable-2)/2 - (12 + 8 + 2); v < t {
+			t = v
+		}
+		if v := segbHeapMax/2 - keyExtSize; v < t {
+			t = v
 		}
 	}
 	return t
@@ -441,9 +463,9 @@ type leaf interface {
 	// sizing, with no page written. lcps is AdjacentLCPs(es) or nil.
 	Fit(c *Config, es []Entry, lcps []int) int
 	// Search returns the entry stored under key: an inline value, or a
-	// value-extent reference. Slices borrow the page; kb is the caller's
-	// key-reconstruction buffer.
-	Search(c *Config, page []byte, key []byte, kb *[]byte, tc TailCompare) (val []byte, ve *ExtentRef, ok bool, err error)
+	// value-extent reference (hasVE true). Slices borrow the page; kb is
+	// the caller's key-reconstruction buffer.
+	Search(c *Config, page []byte, key []byte, kb *[]byte, tc TailCompare) (val []byte, ve ExtentRef, hasVE bool, ok bool, err error)
 	// Insert splices e into sorted position; false (page unchanged) when
 	// it does not fit. e.Key must be absent and full-length.
 	Insert(c *Config, page []byte, sc *Scratch, e Entry, tc TailCompare) (bool, error)

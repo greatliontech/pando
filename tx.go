@@ -3,6 +3,7 @@ package pando
 import (
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/greatliontech/pando/internal/node"
 	"github.com/greatliontech/pando/internal/tree"
@@ -42,8 +43,12 @@ type Tx struct {
 	// mid-flight and the batch holds half-applied state.
 	poisoned error
 
+	scoped              bool
+	scopeSlice          []string
 	scope               map[string]bool
 	scopeMap            map[string]bool
+	nameBuf             []byte
+	recBuf              [tree.RegRecordSize]byte
 	dropped             []string
 	skipped, skipFaults int
 	created             []string
@@ -55,8 +60,20 @@ type Tx struct {
 	snapRecs  []tree.RegRecord
 }
 
+func (tx *Tx) keyBytes(name string) []byte {
+	tx.nameBuf = append(tx.nameBuf[:0], name...)
+	return tx.nameBuf
+}
+
+func (tx *Tx) inScope(name string) bool {
+	if tx.scope != nil {
+		return tx.scope[name]
+	}
+	return slices.Contains(tx.scopeSlice, name)
+}
+
 func (tx *Tx) writable(verb, name string) error {
-	if tx.w != nil && (tx.scope == nil || tx.scope[name]) {
+	if tx.w != nil && (!tx.scoped || tx.inScope(name)) {
 		return nil
 	}
 	return tx.writeRefusal(verb, name)
@@ -72,7 +89,7 @@ func (tx *Tx) writeRefusal(verb, name string) error {
 func (tx *Tx) reset(db *DB, r tree.PageReader, w tree.PageWriter, regRoot node.UnitID, seq uint64) {
 	tx.db, tx.r, tx.w, tx.regRoot, tx.seq = db, r, w, regRoot, seq
 	tx.poisoned = nil
-	tx.scope = nil
+	tx.clearScope()
 	tx.dropped = tx.dropped[:0]
 	tx.created = tx.created[:0]
 	tx.skipped, tx.skipFaults = 0, 0
@@ -82,7 +99,20 @@ func (tx *Tx) reset(db *DB, r tree.PageReader, w tree.PageWriter, regRoot node.U
 	db.resetRegistry(&tx.reg, regRoot, r, w)
 }
 
+func (tx *Tx) clearScope() {
+	tx.scoped = false
+	tx.scope = nil
+	tx.scopeSlice = nil
+}
+
 func (tx *Tx) setScope(names []string) {
+	tx.scoped = true
+	if len(names) <= 8 {
+		tx.scope = nil
+		tx.scopeSlice = names
+		return
+	}
+	tx.scopeSlice = nil
 	if tx.scopeMap == nil {
 		tx.scopeMap = make(map[string]bool, len(names))
 	} else {
@@ -106,7 +136,7 @@ func (db *DB) acquireGroupTx(rw tree.PageWriter, regRoot node.UnitID, seq uint64
 	}
 	tx.db, tx.r, tx.w, tx.regRoot, tx.seq = db, rw, rw, regRoot, seq
 	tx.poisoned = nil
-	tx.scope = nil
+	tx.clearScope()
 	tx.dropped = tx.dropped[:0]
 	tx.created = tx.created[:0]
 	tx.skipped, tx.skipFaults = 0, 0
@@ -124,7 +154,7 @@ func (db *DB) releaseGroupTx(tx *Tx) {
 
 func (tx *Tx) release() {
 	tx.db, tx.r, tx.w = nil, nil, nil
-	tx.scope = nil
+	tx.clearScope()
 	tx.poisoned = nil
 	tx.dropped = tx.dropped[:0]
 	tx.created = tx.created[:0]
@@ -230,7 +260,7 @@ func (tx *Tx) CreateTree(name string, cfg TreeConfig) (*Tree, error) {
 	if _, open := tx.open[name]; open {
 		return nil, fmt.Errorf("%w: %q", ErrTreeExists, name)
 	}
-	if _, ok, err := tx.reg.Get([]byte(name)); err != nil {
+	if _, ok, err := tx.reg.Get(tx.keyBytes(name)); err != nil {
 		return nil, err
 	} else if ok && !tx.wasDropped(name) {
 		return nil, fmt.Errorf("%w: %q", ErrTreeExists, name)
@@ -272,7 +302,7 @@ func (tx *Tx) CreateTree(name string, cfg TreeConfig) (*Tree, error) {
 		return nil, err
 	}
 	if !tx.deferRegistry {
-		if err := tx.reg.Put([]byte(name), tree.EncodeRegRecord(rec)); err != nil {
+		if err := tx.reg.Put(tx.keyBytes(name), tree.EncodeRegRecordInto(&tx.recBuf, rec)); err != nil {
 			return nil, tx.poison(err)
 		}
 	} else {
@@ -295,7 +325,7 @@ func (tx *Tx) DropTree(name string) error {
 		return tx.poison(err)
 	}
 	if !tx.deferRegistry {
-		if _, err := tx.reg.Delete([]byte(name)); err != nil {
+		if _, err := tx.reg.Delete(tx.keyBytes(name)); err != nil {
 			return tx.poison(err)
 		}
 	}
@@ -337,7 +367,7 @@ func (tx *Tx) DropTreeLenient(name string) (DropReport, error) {
 		return DropReport{}, tx.poison(err)
 	}
 	if !tx.deferRegistry {
-		if _, err := tx.reg.Delete([]byte(name)); err != nil {
+		if _, err := tx.reg.Delete(tx.keyBytes(name)); err != nil {
 			return DropReport{}, tx.poison(err)
 		}
 	}
@@ -454,7 +484,7 @@ func (tx *Tx) foldInto(leader *Tx) error {
 	leader.skipped += tx.skipped
 	leader.skipFaults += tx.skipFaults
 	for _, name := range tx.dropped {
-		if _, err := leader.reg.Delete([]byte(name)); err != nil {
+		if _, err := leader.reg.Delete(tx.keyBytes(name)); err != nil {
 			return fmt.Errorf("pando: registry fold: %w", err)
 		}
 	}
@@ -462,7 +492,7 @@ func (tx *Tx) foldInto(leader *Tx) error {
 		if h, ok := tx.open[name]; ok && !h.t.Dirty() {
 			rec := h.rec
 			rec.Root = h.t.Root()
-			if err := leader.reg.Put([]byte(name), tree.EncodeRegRecord(rec)); err != nil {
+			if err := leader.reg.Put(tx.keyBytes(name), tree.EncodeRegRecordInto(&tx.recBuf, rec)); err != nil {
 				return fmt.Errorf("pando: registry fold: %w", err)
 			}
 		}
@@ -481,7 +511,7 @@ func (tx *Tx) writeRoots(reg *tree.Tree, what string) error {
 		}
 		rec := h.rec
 		rec.Root = h.t.Root()
-		if err := reg.Put([]byte(name), tree.EncodeRegRecord(rec)); err != nil {
+		if err := reg.Put(tx.keyBytes(name), tree.EncodeRegRecordInto(&tx.recBuf, rec)); err != nil {
 			return fmt.Errorf("pando: registry %s: %w", what, err)
 		}
 	}

@@ -993,7 +993,7 @@ func BenchmarkCommitOS(b *testing.B) {
 			}
 			defer p.Close()
 			b.ResetTimer()
-			for i := 0; i < b.N; i++ {
+			for b.Loop() {
 				id, buf := p.AllocRun(pages)
 				buf[0] = 1
 				if err := p.Commit(id); err != nil {

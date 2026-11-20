@@ -41,8 +41,9 @@ func benchRunCommit(b *testing.B, slab bool) {
 	// runs, so allocation reuses them through the log (the reclaim
 	// floor passes at every commit) and the file stays bounded.
 	var prev []node.UnitID
+	b.ReportAllocs()
 	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		for _, id := range prev {
 			for j := 0; j < runPages; j++ {
 				p.Retire(id + node.UnitID(j))
@@ -88,8 +89,9 @@ func benchExtentCommit(b *testing.B, slab bool, size int) {
 	b.SetBytes(int64(len(content)))
 	pages := 1 + (len(content)+p.UnitSize()-1)/p.UnitSize()
 	var prev node.UnitID
+	b.ReportAllocs()
 	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		if prev != 0 {
 			for j := 0; j < pages; j++ {
 				p.Retire(prev + node.UnitID(j))

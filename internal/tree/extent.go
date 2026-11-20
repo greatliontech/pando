@@ -73,6 +73,9 @@ func (t *Tree) judgedExtent(head node.UnitID, length uint64) ([]byte, error) {
 	if node.TypeOf(hb) != node.PageOverflowHead {
 		return nil, fmt.Errorf("%w: page %d type %#x, want %#x", ErrCorrupt, head, node.TypeOf(hb), node.PageOverflowHead)
 	}
+	if !node.OverflowHeadReservedOK(hb) {
+		return nil, fmt.Errorf("%w: page %d overflow head carries non-zero reserved bytes", ErrCorrupt, head)
+	}
 	if got := node.ExtentLen(hb); got != length {
 		return nil, fmt.Errorf("%w: extent %d length %d, reference says %d", ErrCorrupt, head, got, length)
 	}

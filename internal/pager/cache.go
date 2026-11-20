@@ -123,6 +123,20 @@ func (c *plainCache) put(first node.UnitID, units int, isBody bool, buf []byte) 
 	} else if sh.head == len(sh.ring) {
 		sh.ring = sh.ring[:0]
 		sh.head = 0
+	} else if active := len(sh.ring) - sh.head; active > max(2*len(sh.m), 1024) {
+		// Reclaim-driven invalidations delete from sh.m without advancing
+		// sh.head; compact dead ring slots when stale tombstones dominate
+		// even while sh.bytes stays below plainCacheShardCap.
+		kept := 0
+		for _, v := range sh.ring[sh.head:] {
+			if cur, ok := sh.m[v.id]; ok && cur.gen == v.gen {
+				sh.ring[kept] = v
+				kept++
+			}
+		}
+		clear(sh.ring[kept:])
+		sh.ring = sh.ring[:kept]
+		sh.head = 0
 	}
 	if sh.m == nil {
 		sh.m = make(map[node.UnitID]plainEntry, 64)
@@ -137,6 +151,23 @@ func (c *plainCache) put(first node.UnitID, units int, isBody bool, buf []byte) 
 	sh.bytes += len(buf)
 	sh.ring = append(sh.ring, plainRingItem{id: first, gen: sh.gen})
 	return buf
+}
+
+// ClearPlainCache evicts all cached decrypted frames and overflow bodies.
+func (p *Pager) ClearPlainCache() {
+	if p.plainCache == nil {
+		return
+	}
+	for i := range p.plainCache.shards {
+		sh := &p.plainCache.shards[i]
+		sh.mu.Lock()
+		clear(sh.m)
+		clear(sh.ring)
+		sh.ring = sh.ring[:0]
+		sh.head = 0
+		sh.bytes = 0
+		sh.mu.Unlock()
+	}
 }
 
 func (c *plainCache) invalidate(id node.UnitID) {

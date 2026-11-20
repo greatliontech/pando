@@ -284,10 +284,10 @@ func ivlCmpRestart(p []byte, off, lo, lim int, key []byte, tc TailCompare) (int,
 // reconstruction still runs (later deltas reference the running key),
 // the saving is comparisons. Hand-flattened per the search profile
 // (comparison work dominates; the view helpers do not inline here).
-func (l LeafInterleaved) Search(c *Config, page []byte, key []byte, kb *[]byte, tc TailCompare) ([]byte, *ExtentRef, bool, error) {
+func (l LeafInterleaved) Search(c *Config, page []byte, key []byte, kb *[]byte, tc TailCompare) ([]byte, ExtentRef, bool, bool, error) {
 	nR, lim, ok := leafTable(c, page)
 	if !ok {
-		return nil, nil, false, errIvlTable
+		return nil, ExtentRef{}, false, false, errIvlTable
 	}
 	cs, ce := c.contentStart(), c.contentEnd()
 	lo, hi, j := 0, nR-1, -1
@@ -295,7 +295,7 @@ func (l LeafInterleaved) Search(c *Config, page []byte, key []byte, kb *[]byte, 
 		m := int(uint(lo+hi) >> 1)
 		cc, ok := ivlCmpRestart(page, int(le.Uint16(page[ce-restartSize*(m+1):])), cs, lim, key, tc)
 		if !ok {
-			return nil, nil, false, errIvlEntry
+			return nil, ExtentRef{}, false, false, errIvlEntry
 		}
 		if cc <= 0 {
 			j = m
@@ -305,7 +305,7 @@ func (l LeafInterleaved) Search(c *Config, page []byte, key []byte, kb *[]byte, 
 		}
 	}
 	if j < 0 {
-		return nil, nil, false, nil
+		return nil, ExtentRef{}, false, false, nil
 	}
 	base := ce - restartSize*(j+1)
 	off := int(le.Uint16(page[base:]))
@@ -314,13 +314,13 @@ func (l LeafInterleaved) Search(c *Config, page []byte, key []byte, kb *[]byte, 
 	// The restart's fields are read again here, so they are bounded
 	// again: the bytes may have changed since the search compared them.
 	if !within(off, 7, cs, len(content)) {
-		return nil, nil, false, errIvlEntry
+		return nil, ExtentRef{}, false, false, errIvlEntry
 	}
 	flags := content[off]
 	kl := int(le.Uint16(content[off+1:]))
 	vl := int(le.Uint32(content[off+3:]))
 	if !within(off+7, kl, cs, len(content)) {
-		return nil, nil, false, errIvlEntry
+		return nil, ExtentRef{}, false, false, errIvlEntry
 	}
 	rk := content[off+7 : off+7+kl]
 	pos := off + 7 + kl
@@ -329,7 +329,7 @@ func (l LeafInterleaved) Search(c *Config, page []byte, key []byte, kb *[]byte, 
 	var cmp, l0 int
 	if flags&entryKeyExt != 0 {
 		if pos+keyExtSize > len(content) {
-			return nil, nil, false, errIvlEntry
+			return nil, ExtentRef{}, false, false, errIvlEntry
 		}
 		cmp = cmpOvf(rk, getKeyExt(content[pos:]), key, tc)
 	} else {
@@ -341,22 +341,21 @@ func (l LeafInterleaved) Search(c *Config, page []byte, key []byte, kb *[]byte, 
 		}
 		if flags&entryValExt != 0 {
 			if pos+valExtSize > len(content) {
-				return nil, nil, false, errIvlEntry
+				return nil, ExtentRef{}, false, false, errIvlEntry
 			}
-			ve := getValExt(content[pos:])
-			return nil, &ve, true, nil
+			return nil, getValExt(content[pos:]), true, true, nil
 		}
 		if pos+vl > len(content) {
-			return nil, nil, false, errIvlEntry
+			return nil, ExtentRef{}, false, false, errIvlEntry
 		}
-		return content[pos : pos+vl], nil, true, nil
+		return content[pos : pos+vl], ExtentRef{}, false, true, nil
 	}
 	if cmp > 0 || flags&entryKeyExt != 0 {
 		// An overflow restart is a singleton: nothing follows it.
-		return nil, nil, false, nil
+		return nil, ExtentRef{}, false, false, nil
 	}
 	if pos+vl > len(content) {
-		return nil, nil, false, errIvlEntry
+		return nil, ExtentRef{}, false, false, errIvlEntry
 	}
 	buf := append((*kb)[:0], rk...)
 	next := pos + vl
@@ -364,7 +363,7 @@ func (l LeafInterleaved) Search(c *Config, page []byte, key []byte, kb *[]byte, 
 		// next only grows from a bounded start: upper bounds suffice.
 		if next+9 > len(content) {
 			*kb = buf
-			return nil, nil, false, errIvlEntry
+			return nil, ExtentRef{}, false, false, errIvlEntry
 		}
 		dflags := content[next]
 		sh := int(le.Uint16(content[next+1:]))
@@ -373,7 +372,7 @@ func (l LeafInterleaved) Search(c *Config, page []byte, key []byte, kb *[]byte, 
 		vpos := next + 9 + u
 		if sh > len(buf) || vpos+dvl > len(content) { // vpos <= lim follows: dvl >= 0
 			*kb = buf
-			return nil, nil, false, errIvlEntry
+			return nil, ExtentRef{}, false, false, errIvlEntry
 		}
 		uns := content[next+9 : vpos]
 		nx := vpos + dvl
@@ -384,7 +383,7 @@ func (l LeafInterleaved) Search(c *Config, page []byte, key []byte, kb *[]byte, 
 			continue
 		case sh < l0: // entry's first unshared byte exceeds key's: entry > key
 			*kb = buf
-			return nil, nil, false, nil
+			return nil, ExtentRef{}, false, false, nil
 		}
 		cc, li := compareLCP(uns, key[l0:])
 		buf = append(buf[:sh], uns...)
@@ -392,22 +391,21 @@ func (l LeafInterleaved) Search(c *Config, page []byte, key []byte, kb *[]byte, 
 			*kb = buf
 			if dflags&entryValExt != 0 {
 				if vpos+valExtSize > len(content) {
-					return nil, nil, false, errIvlEntry
+					return nil, ExtentRef{}, false, false, errIvlEntry
 				}
-				ve := getValExt(content[vpos:])
-				return nil, &ve, true, nil
+				return nil, getValExt(content[vpos:]), true, true, nil
 			}
-			return content[vpos : vpos+dvl], nil, true, nil
+			return content[vpos : vpos+dvl], ExtentRef{}, false, true, nil
 		}
 		if cc > 0 {
 			*kb = buf
-			return nil, nil, false, nil
+			return nil, ExtentRef{}, false, false, nil
 		}
 		l0 += li
 		next = nx
 	}
 	*kb = buf
-	return nil, nil, false, nil
+	return nil, ExtentRef{}, false, false, nil
 }
 
 // DecodeAll walks every entry in order; views and ref pointers are

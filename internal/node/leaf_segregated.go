@@ -289,14 +289,36 @@ func (l LeafSegregated) build(c *Config, page []byte, es []Entry, groups []uint8
 	return count
 }
 
+// segSearchVal decodes a matched entry's value-region content [voff, bound)
+// without allocating extent-reference pointers.
+func segSearchVal(p []byte, flags byte, voff, bound, lo, lim int) (val []byte, ve ExtentRef, hasVE, ok bool) {
+	if voff < lo || bound < voff || bound > lim {
+		return nil, ExtentRef{}, false, false
+	}
+	pos := voff
+	if flags&entryKeyExt != 0 {
+		if pos+keyExtSize > bound {
+			return nil, ExtentRef{}, false, false
+		}
+		pos += keyExtSize
+	}
+	if flags&entryValExt != 0 {
+		if pos+valExtSize > bound {
+			return nil, ExtentRef{}, false, false
+		}
+		return nil, getValExt(p[pos:]), true, true
+	}
+	return p[pos:bound], ExtentRef{}, false, true
+}
+
 // Search returns the entry stored under key. The group scan is a
 // skip-scan over the key region: shared lengths against the running
 // lcp(entry, key) decide order without comparing bytes when possible.
 // Hand-flattened per the search profile.
-func (l LeafSegregated) Search(c *Config, page []byte, key []byte, kb *[]byte, tc TailCompare) ([]byte, *ExtentRef, bool, error) {
+func (l LeafSegregated) Search(c *Config, page []byte, key []byte, kb *[]byte, tc TailCompare) ([]byte, ExtentRef, bool, bool, error) {
 	nR, lim, ok := leafTable(c, page)
 	if !ok {
-		return nil, nil, false, errSegTable
+		return nil, ExtentRef{}, false, false, errSegTable
 	}
 	cs, ce := c.contentStart(), c.contentEnd()
 	lo, hi, j := 0, nR-1, -1
@@ -304,7 +326,7 @@ func (l LeafSegregated) Search(c *Config, page []byte, key []byte, kb *[]byte, t
 		m := int(uint(lo+hi) >> 1)
 		cc, ok := segCmpRestart(c, page, int(le.Uint16(page[ce-restartSize*(m+1):])), cs, lim, key, tc)
 		if !ok {
-			return nil, nil, false, errSegEntry
+			return nil, ExtentRef{}, false, false, errSegEntry
 		}
 		if cc <= 0 {
 			j = m
@@ -314,7 +336,7 @@ func (l LeafSegregated) Search(c *Config, page []byte, key []byte, kb *[]byte, t
 		}
 	}
 	if j < 0 {
-		return nil, nil, false, nil
+		return nil, ExtentRef{}, false, false, nil
 	}
 	base := ce - restartSize*(j+1)
 	off := int(le.Uint16(page[base:]))
@@ -323,13 +345,13 @@ func (l LeafSegregated) Search(c *Config, page []byte, key []byte, kb *[]byte, t
 	// The restart's fields are read again here, so they are bounded
 	// again: the bytes may have changed since the search compared them.
 	if !within(off, 5, cs, len(content)) {
-		return nil, nil, false, errSegEntry
+		return nil, ExtentRef{}, false, false, errSegEntry
 	}
 	flags := content[off]
 	kl := int(le.Uint16(content[off+1:]))
 	voff := int(le.Uint16(content[off+3:]))
 	if !within(off+5, kl, cs, len(content)) {
-		return nil, nil, false, errSegEntry
+		return nil, ExtentRef{}, false, false, errSegEntry
 	}
 	rk := content[off+5 : off+5+kl]
 	next := off + 5 + kl
@@ -338,7 +360,7 @@ func (l LeafSegregated) Search(c *Config, page []byte, key []byte, kb *[]byte, t
 	var cmp, l0 int
 	if flags&entryKeyExt != 0 {
 		if !within(voff, keyExtSize, cs, len(content)) {
-			return nil, nil, false, errSegEntry
+			return nil, ExtentRef{}, false, false, errSegEntry
 		}
 		cmp = cmpOvf(rk, getKeyExt(content[voff:]), key, tc)
 	} else {
@@ -347,24 +369,24 @@ func (l LeafSegregated) Search(c *Config, page []byte, key []byte, kb *[]byte, t
 	if cmp == 0 {
 		bound, ok := segValBound(c, page, next, cnt-1, j, nR, cs, len(content))
 		if !ok {
-			return nil, nil, false, errSegEntry
+			return nil, ExtentRef{}, false, false, errSegEntry
 		}
-		val, _, ve, ok := segEntryContent(page, flags, voff, bound, cs, len(content))
+		val, ve, hasVE, ok := segSearchVal(page, flags, voff, bound, cs, len(content))
 		if !ok {
-			return nil, nil, false, errSegEntry
+			return nil, ExtentRef{}, false, false, errSegEntry
 		}
-		return val, ve, true, nil
+		return val, ve, hasVE, true, nil
 	}
 	if cmp > 0 || flags&entryKeyExt != 0 {
 		// An overflow restart is a singleton: nothing follows it.
-		return nil, nil, false, nil
+		return nil, ExtentRef{}, false, false, nil
 	}
 	buf := append((*kb)[:0], rk...)
 	for i := 1; i < cnt; i++ {
 		// next only grows from a bounded start: upper bounds suffice.
 		if next+7 > len(content) {
 			*kb = buf
-			return nil, nil, false, errSegEntry
+			return nil, ExtentRef{}, false, false, errSegEntry
 		}
 		dflags := content[next]
 		sh := int(le.Uint16(content[next+1:]))
@@ -372,7 +394,7 @@ func (l LeafSegregated) Search(c *Config, page []byte, key []byte, kb *[]byte, t
 		vo := int(le.Uint16(content[next+5:]))
 		if sh > len(buf) || next+7+u > len(content) {
 			*kb = buf
-			return nil, nil, false, errSegEntry
+			return nil, ExtentRef{}, false, false, errSegEntry
 		}
 		uns := content[next+7 : next+7+u]
 		nx := next + 7 + u
@@ -383,7 +405,7 @@ func (l LeafSegregated) Search(c *Config, page []byte, key []byte, kb *[]byte, t
 			continue
 		case sh < l0: // entry > key
 			*kb = buf
-			return nil, nil, false, nil
+			return nil, ExtentRef{}, false, false, nil
 		}
 		cc, li := compareLCP(uns, key[l0:])
 		buf = append(buf[:sh], uns...)
@@ -391,23 +413,23 @@ func (l LeafSegregated) Search(c *Config, page []byte, key []byte, kb *[]byte, t
 			*kb = buf
 			bound, ok := segValBound(c, page, nx, cnt-1-i, j, nR, cs, len(content))
 			if !ok {
-				return nil, nil, false, errSegEntry
+				return nil, ExtentRef{}, false, false, errSegEntry
 			}
-			val, _, ve, ok := segEntryContent(page, dflags, vo, bound, cs, len(content))
+			val, ve, hasVE, ok := segSearchVal(page, dflags, vo, bound, cs, len(content))
 			if !ok {
-				return nil, nil, false, errSegEntry
+				return nil, ExtentRef{}, false, false, errSegEntry
 			}
-			return val, ve, true, nil
+			return val, ve, hasVE, true, nil
 		}
 		if cc > 0 {
 			*kb = buf
-			return nil, nil, false, nil
+			return nil, ExtentRef{}, false, false, nil
 		}
 		l0 += li
 		next = nx
 	}
 	*kb = buf
-	return nil, nil, false, nil
+	return nil, ExtentRef{}, false, false, nil
 }
 
 // DecodeAll walks every entry in order; the pointed-to Entry is reused —

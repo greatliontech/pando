@@ -836,3 +836,312 @@ func TestDSTEncryptedCrashTearAndMaintenance(t *testing.T) {
 		})
 	}
 }
+
+// TestDSTExploreStripedGateNestedViewAndClose systematically explores schedules
+// where a nested db.View(func { db.View(...) }) races concurrent db.Snapshot(),
+// db.Update(...), and db.Close(), proving stripedCloseGate never deadlocks on
+// re-entrant View even when Close sets shutting between outer and inner enter.
+func TestDSTExploreStripedGateNestedViewAndClose(t *testing.T) {
+	simulation.ExploreTest(t, 23, simulation.ExploreOptions{
+		Mode:         simulation.Exhaustive,
+		MaxSchedules: 64,
+	}, func() error {
+		var runErr error
+		var violOnce sync.Once
+		recordViol := func(e error) {
+			if e != nil && !errors.Is(e, pando.ErrClosed) {
+				violOnce.Do(func() { runErr = e })
+			}
+		}
+
+		simulation.Host("db", func() {
+			db, err := pando.Create(dstPath, pando.Options{MaxSize: 1 << 24, Anchored: true}, func(tx *pando.Tx) error {
+				tr, err := tx.CreateTree("t", pando.TreeConfig{})
+				if err != nil {
+					return err
+				}
+				return tr.Put([]byte("k"), []byte("v0"))
+			})
+			if err != nil {
+				runErr = err
+				return
+			}
+
+			var wg sync.WaitGroup
+			// Nested View reader (outer View -> Gosched -> inner View).
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				err := db.View(func(outer *pando.Tx) error {
+					runtime.Gosched()
+					innerErr := db.View(func(inner *pando.Tx) error {
+						tr, err := inner.Tree("t")
+						if err != nil {
+							return err
+						}
+						_, ok, err := tr.Get([]byte("k"))
+						if err != nil || !ok {
+							return fmt.Errorf("inner Get=(%v, %v)", ok, err)
+						}
+						return nil
+					})
+					if innerErr != nil && !errors.Is(innerErr, pando.ErrClosed) {
+						return innerErr
+					}
+					tr, err := outer.Tree("t")
+					if err != nil {
+						return err
+					}
+					_, ok, err := tr.Get([]byte("k"))
+					if err != nil || !ok {
+						return fmt.Errorf("outer Get=(%v, %v)", ok, err)
+					}
+					return nil
+				})
+				recordViol(err)
+			}()
+
+			// Concurrent writer + Snapshot + Close.
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				runtime.Gosched()
+				recordViol(db.Update(func(tx *pando.Tx) error {
+					tr, err := tx.Tree("t")
+					if err != nil {
+						return err
+					}
+					return tr.Put([]byte("k"), []byte("v1"))
+				}))
+			}()
+
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				runtime.Gosched()
+				if sn, err := db.Snapshot(); err == nil {
+					runtime.Gosched()
+					_ = sn.Close()
+				} else {
+					recordViol(err)
+				}
+			}()
+
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				runtime.Gosched()
+				if cerr := db.Close(); cerr != nil && !errors.Is(cerr, pando.ErrClosed) {
+					violOnce.Do(func() { runErr = cerr })
+				}
+			}()
+
+			wg.Wait()
+			_ = db.Close()
+		})
+		return runErr
+	})
+}
+
+// TestDSTEncryptedAnchoredFaultsAndBackgroundMaint exercises an XAES-256-GCM
+// encrypted store in Anchored sync mode with the background Maintenance loop
+// active, combining LimitDisk (ErrNoSpace), UpdateScoped, mid-circuit DefragStep,
+// explicit Checkpoint, FailWriteback fault + same-boot reopen, and CrashHost.
+func TestDSTEncryptedAnchoredFaultsAndBackgroundMaint(t *testing.T) {
+	key := bytes.Repeat([]byte{0x9b}, 32)
+	for _, seed := range []uint64{1, 13, 29} {
+		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
+			dstSim(t, seed, func(t *testing.T) {
+				var checkpointedEpoch int64
+				simulation.Host("db", func() {
+					opt := pando.Options{
+						MaxSize:       1 << 26,
+						Anchored:      true,
+						EncryptionKey: key,
+						Maintenance: &pando.MaintenanceOptions{
+							Interval:      2 * time.Millisecond,
+							CompactBudget: 16,
+							ScrubEvery:    4,
+						},
+					}
+					db, err := pando.Create(dstPath, opt, func(tx *pando.Tx) error {
+						for _, name := range []string{"a", "b"} {
+							if _, err := tx.CreateTree(name, pando.TreeConfig{
+								Leaf:         pando.LeafSegregated,
+								Branch:       pando.BranchBuffered,
+								BufferFence:  true,
+								SidecarDepth: 1,
+							}); err != nil {
+								return err
+							}
+						}
+						return nil
+					})
+					if err != nil {
+						t.Fatal(err)
+					}
+
+					// Seed baseline + Checkpoint epoch 1.
+					if err := db.Update(func(tx *pando.Tx) error {
+						ta, err := tx.Tree("a")
+						if err != nil {
+							return err
+						}
+						for i := 0; i < 40; i++ {
+							if err := ta.Put([]byte(fmt.Sprintf("k/%03d", i)), bytes.Repeat([]byte{'A'}, 512)); err != nil {
+								return err
+							}
+						}
+						return ta.Put([]byte("ckpt"), []byte("1"))
+					}); err != nil {
+						t.Fatal(err)
+					}
+					if err := db.Checkpoint(); err != nil {
+						t.Fatal(err)
+					}
+					checkpointedEpoch = 1
+
+					// Exercise tight LimitDisk ErrNoSpace abort without latching ErrFaulted.
+					hw := db.Stats().FrontierUnits
+					simulation.LimitDisk("db", int64(hw+1)*4096)
+					limErr := db.Update(func(tx *pando.Tx) error {
+						ta, err := tx.Tree("a")
+						if err != nil {
+							return err
+						}
+						for i := 0; i < 32; i++ {
+							if err := ta.Put([]byte(fmt.Sprintf("big/%03d", i)), bytes.Repeat([]byte{'Z'}, 4500)); err != nil {
+								return err
+							}
+						}
+						return nil
+					})
+					simulation.UnlimitDisk("db")
+					if !errors.Is(limErr, pando.ErrNoSpace) || errors.Is(limErr, pando.ErrFaulted) {
+						t.Fatalf("LimitDisk Update = %v, want ErrNoSpace without ErrFaulted", limErr)
+					}
+
+					// Exercise FailWriteback on Checkpoint -> ErrFaulted -> Close + same-boot Open!
+					if err := db.UpdateScoped([]string{"b"}, func(tx *pando.Tx) error {
+						tb, err := tx.Tree("b")
+						if err != nil {
+							return err
+						}
+						return tb.Put([]byte("transient"), []byte("unanchored"))
+					}); err != nil {
+						t.Fatal(err)
+					}
+					simulation.FailWriteback("db")
+					fErr := db.Checkpoint()
+					simulation.HealWriteback("db")
+					if !errors.Is(fErr, pando.ErrFaulted) {
+						t.Fatalf("Checkpoint under FailWriteback = %v, want ErrFaulted", fErr)
+					}
+					_ = db.Close()
+
+					db, err = pando.Open(dstPath, opt)
+					if err != nil {
+						t.Fatalf("same-boot Open after failed anchored Checkpoint: %v", err)
+					}
+
+					// Advance to epoch 2 via disjoint UpdateScoped + DefragStep + Checkpoint,
+					// then leave unanchored epoch 3 + background maintenance running across CrashHost!
+					errs := make(chan error, 2)
+					go func() {
+						errs <- db.UpdateScoped([]string{"a"}, func(tx *pando.Tx) error {
+							ta, err := tx.Tree("a")
+							if err != nil {
+								return err
+							}
+							if err := ta.DeleteRange([]byte("k/005"), []byte("k/025")); err != nil {
+								return err
+							}
+							return ta.Put([]byte("ckpt"), []byte("2"))
+						})
+					}()
+					go func() {
+						errs <- db.UpdateScoped([]string{"b"}, func(tx *pando.Tx) error {
+							tb, err := tx.Tree("b")
+							if err != nil {
+								return err
+							}
+							return tb.Put([]byte("b_anchored"), []byte("SECRET-ANCHORED-B"))
+						})
+					}()
+					for range 2 {
+						if err := <-errs; err != nil {
+							t.Fatal(err)
+						}
+					}
+					if _, err := db.DefragStep(16); err != nil {
+						t.Fatal(err)
+					}
+					if err := db.Checkpoint(); err != nil {
+						t.Fatal(err)
+					}
+					checkpointedEpoch = 2
+
+					// Unanchored writes + active background Maintenance ticks cut by CrashHost!
+					_ = db.Update(func(tx *pando.Tx) error {
+						ta, err := tx.Tree("a")
+						if err != nil {
+							return err
+						}
+						return ta.Put([]byte("ckpt"), []byte("3"))
+					})
+					time.Sleep(6 * time.Millisecond)
+				})
+
+				simulation.CrashHost("db")
+
+				simulation.Host("db", func() {
+					rawBytes, err := os.ReadFile(dstPath)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if bytes.Contains(rawBytes, []byte("SECRET-ANCHORED-B")) {
+						t.Fatal("plaintext leaked onto crashed anchored encrypted store")
+					}
+					rdb, err := pando.Open(dstPath, pando.Options{
+						MaxSize:       1 << 26,
+						Anchored:      true,
+						EncryptionKey: key,
+					})
+					if err != nil {
+						t.Fatalf("post-crash Open: %v", err)
+					}
+					defer rdb.Close()
+					rep, err := rdb.Scrub()
+					if err != nil || len(rep.Faults) != 0 {
+						t.Fatalf("post-crash Scrub: err=%v faults=%v", err, rep.Faults)
+					}
+					if err := rdb.View(func(tx *pando.Tx) error {
+						ta, err := tx.Tree("a")
+						if err != nil {
+							return err
+						}
+						v, ok, err := ta.Get([]byte("ckpt"))
+						if err != nil || !ok {
+							return fmt.Errorf("ckpt=(%q,%v,%v)", v, ok, err)
+						}
+						var got int64
+						if _, err := fmt.Sscanf(string(v), "%d", &got); err != nil || got < checkpointedEpoch {
+							return fmt.Errorf("recovered ckpt=%q < checkpointed %d", v, checkpointedEpoch)
+						}
+						tb, err := tx.Tree("b")
+						if err != nil {
+							return err
+						}
+						bv, bok, berr := tb.Get([]byte("b_anchored"))
+						if berr != nil || !bok || string(bv) != "SECRET-ANCHORED-B" {
+							return fmt.Errorf("b_anchored=(%q,%v,%v)", bv, bok, berr)
+						}
+						return nil
+					}); err != nil {
+						t.Fatal(err)
+					}
+				})
+			})
+		})
+	}
+}

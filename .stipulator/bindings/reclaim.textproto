@@ -978,6 +978,26 @@ bindings {
 }
 
 bindings {
+  requirement_id: "REQ-reclaim-log"
+  content_hash: "5ddebe4059b8dd98676ef949fb1120c100cab245fe9c1245a3e4151e1ae32901"
+  source_hash: "3a99907a9e6e5649a137fb4108017f5d556a58a430fcb8b93753d892beeb571f"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/pager.FuzzRPLSegmentUntrustedBytes"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "e5344b54dc02d9cd02f1868acbbad1e334625a3f3642f80a14a0961a7d981bf7"
+}
+
+bindings {
+  requirement_id: "REQ-reclaim-log"
+  content_hash: "5ddebe4059b8dd98676ef949fb1120c100cab245fe9c1245a3e4151e1ae32901"
+  source_hash: "3a99907a9e6e5649a137fb4108017f5d556a58a430fcb8b93753d892beeb571f"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/pager.TestRPLAndOverflowHeadWireDomainTable"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "3760ab01817263628279d10e5f3e9a3960ebcfa460f8a91f8efd16a2728bf5e8"
+}
+
+bindings {
   requirement_id: "REQ-reclaim-backlog"
   content_hash: "5e7083303a77fccde404419ea3327fe3e26edcf7da8e18431171f77866255b55"
   source_hash: "540a5334281700714f9f7799545f4fb82a20bc95b07171b2fe1bc011f101b057"

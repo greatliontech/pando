@@ -79,7 +79,7 @@ func BenchmarkViewGet(b *testing.B) {
 	}
 	b.ReportAllocs()
 	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		k := keys[rng.IntN(len(keys))]
 		if err := db.View(func(tx *Tx) error {
 			tr, err := tx.Tree("t")
@@ -108,7 +108,7 @@ func BenchmarkUpdateCommit(b *testing.B) {
 	var kbuf [16]byte
 	b.ReportAllocs()
 	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for i := 0; b.Loop(); i++ {
 		k := appendBenchDec(append(kbuf[:0], "k-"...), uint64(i), 9)
 		if err := db.Update(func(tx *Tx) error {
 			tr, err := tx.Tree("t")
@@ -184,14 +184,20 @@ func BenchmarkBulkLoad(b *testing.B) {
 			b.Fatal(err)
 		}
 		defer db.Close()
-		names := make([]string, max(b.N, 1))
+		names := make([]string, 4096)
 		for i := range names {
 			names[i] = fmt.Sprintf("z%06d", i)
 		}
+		iters := 0
 		b.ReportAllocs()
 		b.ResetTimer()
-		for i := 0; i < b.N; i++ {
-			name := names[i]
+		for i := 0; b.Loop(); i++ {
+			var name string
+			if i < len(names) {
+				name = names[i]
+			} else {
+				name = fmt.Sprintf("z%06d", i)
+			}
 			if err := db.Update(func(tx *Tx) error {
 				tr, err := tx.CreateTree(name, TreeConfig{})
 				if err != nil {
@@ -217,8 +223,9 @@ func BenchmarkBulkLoad(b *testing.B) {
 			}); err != nil {
 				b.Fatal(err)
 			}
+			iters++
 		}
-		b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N)/n, "ns/pair")
+		b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(max(1, iters))/n, "ns/pair")
 	}
 	b.Run("load", func(b *testing.B) { run(b, true) })
 	b.Run("put", func(b *testing.B) { run(b, false) })
@@ -309,7 +316,7 @@ func BenchmarkScopedParallelApply(b *testing.B) {
 
 		b.ReportAllocs()
 		b.ResetTimer()
-		for r := 0; r < b.N; r++ {
+		for r := 0; b.Loop(); r++ {
 			doneWg.Add(updates)
 			for u := 0; u < updates; u++ {
 				roundCh[u] <- r
@@ -371,7 +378,7 @@ func BenchmarkMaintenance(b *testing.B) {
 		pages := float64(db.p.HighWater())
 		b.ReportAllocs()
 		b.ResetTimer()
-		for i := 0; i < b.N; i++ {
+		for b.Loop() {
 			if _, err := db.SweepLeaked(); err != nil {
 				b.Fatal(err)
 			}
@@ -384,7 +391,7 @@ func BenchmarkMaintenance(b *testing.B) {
 		b.ReportAllocs()
 		b.ResetTimer()
 		var pages int
-		for i := 0; i < b.N; i++ {
+		for b.Loop() {
 			rep, err := db.Scrub()
 			if err != nil {
 				b.Fatal(err)
@@ -403,8 +410,33 @@ func BenchmarkMaintenance(b *testing.B) {
 		}
 		b.ReportAllocs()
 		b.ResetTimer()
-		for i := 0; i < b.N; i++ {
+		for b.Loop() {
 			if _, err := db.CompactStep(256); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("defrag-converged", func(b *testing.B) {
+		db := seed(b)
+		defer db.Close()
+		if err := db.Update(func(tx *Tx) error {
+			tr, err := tx.Tree("t")
+			if err != nil {
+				return err
+			}
+			return tr.DeleteRange([]byte("k/00001000"), []byte("k/00012000"))
+		}); err != nil {
+			b.Fatal(err)
+		}
+		for i := 0; i < 16; i++ {
+			if _, err := db.DefragStep(256); err != nil {
+				b.Fatal(err)
+			}
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			if _, err := db.DefragStep(256); err != nil {
 				b.Fatal(err)
 			}
 		}
@@ -416,7 +448,7 @@ func BenchmarkMaintenance(b *testing.B) {
 		var vbuf [32]byte
 		b.ReportAllocs()
 		b.ResetTimer()
-		for i := 0; i < b.N; i++ {
+		for i := 0; b.Loop(); i++ {
 			if err := db.Update(func(tx *Tx) error {
 				tr, err := tx.Tree("t")
 				if err != nil {
@@ -444,9 +476,10 @@ func BenchmarkMaintenance(b *testing.B) {
 		defer db.Close()
 		ks := prebuildChurnKeys()
 		var vbuf [32]byte
+		iters := 0
 		b.ReportAllocs()
 		b.ResetTimer()
-		for i := 0; i < b.N; i++ {
+		for i := 0; b.Loop(); i++ {
 			if err := db.Update(func(tx *Tx) error {
 				tr, err := tx.Tree("t")
 				if err != nil {
@@ -473,76 +506,123 @@ func BenchmarkMaintenance(b *testing.B) {
 			if _, err := db.compactStep(64, true, false); err != nil {
 				b.Fatal(err)
 			}
+			iters++
 		}
-		b.ReportMetric(float64(db.Stats().RelocatedUnits)/float64(b.N), "relocated/op")
-		b.ReportMetric(float64(db.Stats().ReleasedUnits)/float64(b.N), "released/op")
-		b.ReportMetric(float64(db.stats.maintSkips.Load())/float64(b.N), "skips/op")
-		b.ReportMetric(float64(db.stats.maintTailFree.Load())/float64(b.N), "tailfree/op")
+		denom := float64(max(1, iters))
+		b.ReportMetric(float64(db.Stats().RelocatedUnits)/denom, "relocated/op")
+		b.ReportMetric(float64(db.Stats().ReleasedUnits)/denom, "released/op")
+		b.ReportMetric(float64(db.stats.maintSkips.Load())/denom, "skips/op")
+		b.ReportMetric(float64(db.stats.maintTailFree.Load())/denom, "tailfree/op")
 	})
-	b.Run("drop", func(b *testing.B) {
+	b.Run("steady-defrag", func(b *testing.B) {
 		db := seed(b)
 		defer db.Close()
-		type kv struct{ k, v []byte }
-		pairs := make([]kv, 2000)
-		for j := range pairs {
-			v := fmt.Sprintf("value-%d", j)
-			if j%17 == 0 {
-				v += string(make([]byte, 2000))
-			}
-			pairs[j] = kv{
-				k: []byte(fmt.Sprintf("d/%08d", j)),
-				v: []byte(v),
-			}
-		}
-		pool := min(max(b.N, 1), 256)
-		names := make([]string, pool)
-		for p := range names {
-			names[p] = fmt.Sprintf("d%d", p)
-		}
-		build := func() error {
-			return db.Update(func(tx *Tx) error {
-				for _, name := range names {
-					tr, err := tx.CreateTree(name, TreeConfig{})
-					if err != nil {
-						return err
-					}
-					idx := 0
-					if err := tr.Load(func() ([]byte, []byte, bool, error) {
-						if idx >= len(pairs) {
-							return nil, nil, false, nil
-						}
-						p := pairs[idx]
-						idx++
-						return p.k, p.v, true, nil
-					}); err != nil {
+		ks := prebuildChurnKeys()
+		var vbuf [32]byte
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; b.Loop(); i++ {
+			if err := db.Update(func(tx *Tx) error {
+				tr, err := tx.Tree("t")
+				if err != nil {
+					return err
+				}
+				lo := (i * 53) % 19000
+				if err := tr.DeleteRange(ks[lo], ks[lo+40]); err != nil {
+					return err
+				}
+				for j := 0; j < 40; j++ {
+					v := appendBenchDec(append(vbuf[:0], "df-"...), uint64(i), 1)
+					v = appendBenchDec(append(v, '-'), uint64(j), 1)
+					if err := tr.Put(ks[lo+j], v); err != nil {
 						return err
 					}
 				}
 				return nil
-			})
-		}
-		if err := build(); err != nil {
-			b.Fatal(err)
-		}
-		b.ReportAllocs()
-		b.ResetTimer()
-		next := 0
-		for i := 0; i < b.N; i++ {
-			if next == pool {
-				b.StopTimer()
-				if err := build(); err != nil {
-					b.Fatal(err)
-				}
-				next = 0
-				b.StartTimer()
+			}); err != nil {
+				b.Fatal(err)
 			}
-			name := names[next]
-			next++
-			if err := db.Update(func(tx *Tx) error { return tx.DropTree(name) }); err != nil {
+			if _, err := db.DefragStep(64); err != nil {
 				b.Fatal(err)
 			}
 		}
 	})
+	for _, lenient := range []bool{false, true} {
+		armName := "drop"
+		if lenient {
+			armName = "drop-lenient"
+		}
+		b.Run(armName, func(b *testing.B) {
+			db := seed(b)
+			defer db.Close()
+			type kv struct{ k, v []byte }
+			pairs := make([]kv, 500)
+			for j := range pairs {
+				v := fmt.Sprintf("value-%d", j)
+				if j%17 == 0 {
+					v += string(make([]byte, 2000))
+				}
+				pairs[j] = kv{
+					k: []byte(fmt.Sprintf("d/%08d", j)),
+					v: []byte(v),
+				}
+			}
+			const pool = 2048
+			names := make([]string, pool)
+			for p := range names {
+				names[p] = fmt.Sprintf("d%d", p)
+			}
+			build := func() error {
+				return db.Update(func(tx *Tx) error {
+					for _, name := range names {
+						tr, err := tx.CreateTree(name, TreeConfig{})
+						if err != nil {
+							return err
+						}
+						idx := 0
+						if err := tr.Load(func() ([]byte, []byte, bool, error) {
+							if idx >= len(pairs) {
+								return nil, nil, false, nil
+							}
+							p := pairs[idx]
+							idx++
+							return p.k, p.v, true, nil
+						}); err != nil {
+							return err
+						}
+					}
+					return nil
+				})
+			}
+			if err := build(); err != nil {
+				b.Fatal(err)
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			next := 0
+			for b.Loop() {
+				if next == pool {
+					b.StopTimer()
+					if err := build(); err != nil {
+						b.Fatal(err)
+					}
+					next = 0
+					b.StartTimer()
+				}
+				name := names[next]
+				next++
+				if err := db.Update(func(tx *Tx) error {
+					if lenient {
+						_, err := tx.DropTreeLenient(name)
+						return err
+					}
+					return tx.DropTree(name)
+				}); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
 }
 
 // BenchmarkViewParallel hammers concurrent Views — one pin per read,
@@ -564,6 +644,162 @@ func BenchmarkViewParallel(b *testing.B) {
 				}
 				_, _, err = tr.Get(key)
 				return err
+			}); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+}
+
+// BenchmarkAnchoredUpdateAndCheckpoint measures in-memory anchored commit
+// latency versus explicit Checkpoint anchoring over 32-commit batches.
+//
+//gofresh:pure
+func BenchmarkAnchoredUpdateAndCheckpoint(b *testing.B) {
+	b.Run("update", func(b *testing.B) {
+		dir := benchDir(b)
+		db, err := openOrCreate(filepath.Join(dir, "anc.pando"), Options{Anchored: true})
+		if err != nil {
+			b.Fatal(err)
+		}
+		defer db.Close()
+		if err := db.Update(func(tx *Tx) error {
+			_, err := tx.CreateTree("t", TreeConfig{})
+			return err
+		}); err != nil {
+			b.Fatal(err)
+		}
+		val := []byte("anchored-value-payload-0123456789")
+		var kbuf [20]byte
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; b.Loop(); i++ {
+			k := appendBenchDec(append(kbuf[:0], "ak/"...), uint64(i&65535), 8)
+			if err := db.Update(func(tx *Tx) error {
+				tr, err := tx.Tree("t")
+				if err != nil {
+					return err
+				}
+				return tr.Put(k, val)
+			}); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("checkpoint-32", func(b *testing.B) {
+		dir := benchDir(b)
+		db, err := openOrCreate(filepath.Join(dir, "anc-ckpt.pando"), Options{Anchored: true})
+		if err != nil {
+			b.Fatal(err)
+		}
+		defer db.Close()
+		if err := db.Update(func(tx *Tx) error {
+			_, err := tx.CreateTree("t", TreeConfig{})
+			return err
+		}); err != nil {
+			b.Fatal(err)
+		}
+		val := []byte("anchored-value-payload-0123456789")
+		var kbuf [20]byte
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; b.Loop(); i++ {
+			for j := 0; j < 32; j++ {
+				k := appendBenchDec(append(kbuf[:0], "ck/"...), uint64((i*32+j)&65535), 8)
+				if err := db.Update(func(tx *Tx) error {
+					tr, err := tx.Tree("t")
+					if err != nil {
+						return err
+					}
+					return tr.Put(k, val)
+				}); err != nil {
+					b.Fatal(err)
+				}
+			}
+			if err := db.Checkpoint(); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+}
+
+// BenchmarkTxDeleteAndDeleteRange measures steady-state point Delete+Put and
+// 32-key DeleteRange+Put cycles on an anchored DB.
+//
+//gofresh:pure
+func BenchmarkTxDeleteAndDeleteRange(b *testing.B) {
+	seedAnchored := func(b *testing.B) (*DB, [][]byte) {
+		b.Helper()
+		dir := benchDir(b)
+		db, err := openOrCreate(filepath.Join(dir, "del.pando"), Options{Anchored: true})
+		if err != nil {
+			b.Fatal(err)
+		}
+		b.Cleanup(func() { db.Close() })
+		const n = 16384
+		keys := make([][]byte, n+64)
+		for i := range keys {
+			keys[i] = []byte(fmt.Sprintf("dk/%08d", i))
+		}
+		val := []byte("value-payload-0123456789")
+		if err := db.Update(func(tx *Tx) error {
+			tr, err := tx.CreateTree("t", TreeConfig{Leaf: LeafSegregated, Branch: BranchSegregated})
+			if err != nil {
+				return err
+			}
+			for i := 0; i < n; i++ {
+				if err := tr.Put(keys[i], val); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			b.Fatal(err)
+		}
+		return db, keys
+	}
+	b.Run("delete", func(b *testing.B) {
+		db, keys := seedAnchored(b)
+		val := []byte("value-payload-0123456789")
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; b.Loop(); i++ {
+			k := keys[(i*2654435761)&16383]
+			if err := db.Update(func(tx *Tx) error {
+				tr, err := tx.Tree("t")
+				if err != nil {
+					return err
+				}
+				if _, err := tr.Delete(k); err != nil {
+					return err
+				}
+				return tr.Put(k, val)
+			}); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("delete-range-32", func(b *testing.B) {
+		db, keys := seedAnchored(b)
+		val := []byte("value-payload-0123456789")
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; b.Loop(); i++ {
+			lo := (i * 97) & 16351
+			if err := db.Update(func(tx *Tx) error {
+				tr, err := tx.Tree("t")
+				if err != nil {
+					return err
+				}
+				if err := tr.DeleteRange(keys[lo], keys[lo+32]); err != nil {
+					return err
+				}
+				for j := 0; j < 32; j++ {
+					if err := tr.Put(keys[lo+j], val); err != nil {
+						return err
+					}
+				}
+				return nil
 			}); err != nil {
 				b.Fatal(err)
 			}

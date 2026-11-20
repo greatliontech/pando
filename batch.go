@@ -13,6 +13,8 @@ import (
 type update struct {
 	fn         func(*Tx) error
 	scope      []string // declared write scope; nil = whole database
+	scopeBuf   []string
+	pooled     bool
 	checkpoint bool
 	// first marks a creation's initializing update: its batch
 	// publishes even when the closure wrote nothing, since the first
@@ -21,6 +23,40 @@ type update struct {
 	done     chan struct{}
 	err      error
 	panicVal any
+}
+
+func (u *update) signalDone() {
+	if u.pooled {
+		u.done <- struct{}{}
+		return
+	}
+	close(u.done)
+}
+
+func (db *DB) acquireUpdate() *update {
+	return db.updatePool.Get().(*update)
+}
+
+func (db *DB) releaseUpdate(u *update) {
+	if !u.pooled {
+		return
+	}
+	u.fn = nil
+	clear(u.scopeBuf[:cap(u.scopeBuf)])
+	u.scopeBuf = u.scopeBuf[:0]
+	u.scope = nil
+	u.checkpoint = false
+	u.first = false
+	u.err = nil
+	u.panicVal = nil
+	db.updatePool.Put(u)
+}
+
+func (db *DB) enqueueFirst(fn func(*Tx) error) error {
+	u := db.acquireUpdate()
+	u.fn = fn
+	u.first = true
+	return db.enqueue(u)
 }
 
 // Update queues fn for the write path and waits for its outcome: fn ran
@@ -32,17 +68,22 @@ type update struct {
 // under one fsync. fn must not call Update on the same DB (the write
 // path is single).
 func (db *DB) Update(fn func(*Tx) error) error {
-	return db.enqueue(&update{fn: fn, done: make(chan struct{})})
+	u := db.acquireUpdate()
+	u.fn = fn
+	return db.enqueue(u)
 }
 
 // enqueue submits one update to the write path and waits for its
 // batch's outcome, re-raising a closure panic in the caller.
 func (db *DB) enqueue(u *update) error {
-	if !db.gate.enter() {
+	gidx, ok := db.gate.enter()
+	if !ok {
+		db.releaseUpdate(u)
 		return ErrClosed
 	}
 	if err := db.p.Faulted(); err != nil {
-		db.gate.exit()
+		db.gate.exit(gidx)
+		db.releaseUpdate(u)
 		return err
 	}
 	select {
@@ -52,12 +93,15 @@ func (db *DB) enqueue(u *update) error {
 		db.writeq <- u
 		db.stats.waiters.Add(^uint64(0))
 	}
-	db.gate.exit()
+	db.gate.exit(gidx)
 	<-u.done
-	if u.panicVal != nil {
-		panic(u.panicVal)
+	panicVal := u.panicVal
+	err := u.err
+	db.releaseUpdate(u)
+	if panicVal != nil {
+		panic(panicVal)
 	}
-	return u.err
+	return err
 }
 
 // UpdateScoped is Update with a declared write scope: fn may read any
@@ -72,8 +116,14 @@ func (db *DB) enqueue(u *update) error {
 // declares the empty set — the closure may read anything and write
 // nothing (use Update for the undeclared whole-database scope).
 func (db *DB) UpdateScoped(scope []string, fn func(*Tx) error) error {
-	sc := append(make([]string, 0, len(scope)), scope...)
-	return db.enqueue(&update{fn: fn, scope: sc, done: make(chan struct{})})
+	u := db.acquireUpdate()
+	u.fn = fn
+	if u.scopeBuf == nil {
+		u.scopeBuf = make([]string, 0, max(4, len(scope)))
+	}
+	u.scopeBuf = append(u.scopeBuf[:0], scope...)
+	u.scope = u.scopeBuf
+	return db.enqueue(u)
 }
 
 // Checkpoint durably anchors every Update that returned success before
@@ -82,7 +132,9 @@ func (db *DB) UpdateScoped(scope []string, fn func(*Tx) error) error {
 // memory); in every-commit sync it is a no-op. Close checkpoints
 // implicitly.
 func (db *DB) Checkpoint() error {
-	return db.enqueue(&update{checkpoint: true, done: make(chan struct{})})
+	u := db.acquireUpdate()
+	u.checkpoint = true
+	return db.enqueue(u)
 }
 
 // committer is the write path: it owns the pager exclusively, collects
@@ -92,6 +144,7 @@ func (db *DB) Checkpoint() error {
 // through one root swap.
 func (db *DB) committer() {
 	defer db.wg.Done()
+	var batchBuf []*update
 	for {
 		var u *update
 		select {
@@ -101,7 +154,7 @@ func (db *DB) committer() {
 		case u = <-db.writeq:
 		}
 		db.stats.applying.Add(1)
-		batch := []*update{u}
+		batch := append(batchBuf[:0], u)
 		for len(batch) < cap(db.writeq) {
 			select {
 			case u2 := <-db.writeq:
@@ -113,6 +166,8 @@ func (db *DB) committer() {
 		}
 	collected:
 		db.runBatch(batch)
+		clear(batch)
+		batchBuf = batch[:0]
 	}
 }
 
@@ -122,7 +177,7 @@ func (db *DB) drainClosed() {
 		select {
 		case u := <-db.writeq:
 			u.err = ErrClosed
-			close(u.done)
+			u.signalDone()
 		default:
 			return
 		}
@@ -156,6 +211,22 @@ func (db *DB) applyOne(tx *Tx, u *update, rollback func()) {
 // Returns nil when the batch must run serially — any unscoped update,
 // any checkpoint-only batch, or fewer than two groups.
 func partitionScoped(batch []*update) [][]*update {
+	if len(batch) < 2 {
+		return nil
+	}
+	scopedCount := 0
+	for _, u := range batch {
+		if u.checkpoint {
+			continue
+		}
+		if u.scope == nil {
+			return nil
+		}
+		scopedCount++
+	}
+	if scopedCount < 2 {
+		return nil
+	}
 	find := map[string]int{} // tree name -> group id
 	parent := []int{}
 	var root func(int) int
@@ -245,7 +316,7 @@ func (db *DB) applyParallel(leader *Tx, groups [][]*update) error {
 				gtx.setScope(u.scope)
 				sp := sh.Save()
 				db.applyOne(gtx, u, func() { sh.RollbackTo(sp) })
-				gtx.scope = nil
+				gtx.clearScope()
 			}
 		}(g, sh, gtx)
 	}
@@ -274,7 +345,7 @@ func (db *DB) runBatch(batch []*update) {
 		db.stats.applying.Store(0)
 		for _, u := range batch {
 			u.err = err
-			close(u.done)
+			u.signalDone()
 		}
 		return
 	}
@@ -300,7 +371,7 @@ func (db *DB) runBatch(batch []*update) {
 			}
 			sp := db.p.Save()
 			db.applyOne(tx, u, func() { db.p.RollbackTo(sp) })
-			tx.scope = nil
+			tx.clearScope()
 		}
 	}
 	db.stats.applyNanos.Add(uint64(time.Since(t0)))
@@ -349,6 +420,6 @@ func (db *DB) runBatch(batch []*update) {
 		} else if u.err == nil && commitErr != nil {
 			u.err = commitErr
 		}
-		close(u.done)
+		u.signalDone()
 	}
 }

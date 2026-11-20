@@ -113,11 +113,31 @@ func (p *Pager) consumedEntry(e rplEntry) bool {
 // rplSeg is one decoded chain segment. entries always holds the full
 // on-disk array; the durable consumed prefix of the head segment lives
 // in Pager.headSkip so cursor indexes stay absolute against the disk
-// encoding.
+// encoding. When hasRawUnits is true, rawUnits caches the sum of
+// ordinary (non-marker) entry counts across entries so steady-state
+// sumListed runs in O(segments) instead of O(entries).
 type rplSeg struct {
-	id      node.UnitID
-	prev    node.UnitID
-	entries []rplEntry
+	id          node.UnitID
+	prev        node.UnitID
+	entries     []rplEntry
+	rawUnits    uint64
+	hasRawUnits bool
+}
+
+func newRPLSeg(id, prev node.UnitID, entries []rplEntry) rplSeg {
+	var raw uint64
+	for _, e := range entries {
+		if !e.isMarker() {
+			raw += uint64(e.count)
+		}
+	}
+	return rplSeg{
+		id:          id,
+		prev:        prev,
+		entries:     entries,
+		rawUnits:    raw,
+		hasRawUnits: true,
+	}
 }
 
 // rplCap is the entry capacity of one segment page.
@@ -131,37 +151,47 @@ func (p *Pager) rplCap() int {
 	return body / rplEntrySize
 }
 
-// decodeRPLSeg parses a segment page. Malformed pages (wrong type,
-// impossible count, out-of-order or zero-count entries) return an
-// error: the caller quarantines.
+// decodeRPLSeg parses a segment page. Malformed pages (short buffer,
+// failed authentication/digest, wrong type, non-zero reserved bytes,
+// impossible count, meta-region prev/first, overflow, or out-of-order
+// entries) return an error wrapping node.ErrCorrupt: recovery callers
+// quarantine.
 func (p *Pager) decodeRPLSeg(id node.UnitID, raw []byte) (rplSeg, error) {
-	if raw == nil {
-		return rplSeg{}, fmt.Errorf("pager: rpl segment %d unreadable", id)
+	if len(raw) < UnitSize {
+		return rplSeg{}, fmt.Errorf("%w: rpl segment %d unreadable", node.ErrStructure, id)
 	}
-	b := raw
+	b := raw[:UnitSize]
 	if p.cipher != nil {
 		sb := getScrubBuf()
 		defer putScrubBuf(sb, UnitSize)
-		if err := p.cipher.OpenFrame(sb.b[:UnitSize], raw, uint64(id), 1); err != nil {
+		if err := p.cipher.OpenFrame(sb.b[:UnitSize], b, uint64(id), 1); err != nil {
 			return rplSeg{}, fmt.Errorf("%w: rpl segment %d", ErrPageDigest, id)
 		}
 		b = sb.b[:UnitSize]
 	}
 	if b[0] != PageRPLSegment {
-		return rplSeg{}, fmt.Errorf("pager: rpl segment %d has foreign type %#x", id, b[0])
+		return rplSeg{}, fmt.Errorf("%w: rpl segment %d has foreign type %#x", node.ErrStructure, id, b[0])
 	}
 	if p.checksums {
 		if xxh3.Hash(b[:UnitSize-8]) != le.Uint64(b[UnitSize-8:]) {
 			return rplSeg{}, fmt.Errorf("%w: rpl segment %d", ErrPageDigest, id)
 		}
 	}
-	cnt := int(le.Uint16(b[2:]))
-	if cnt > p.rplCap() {
-		return rplSeg{}, fmt.Errorf("pager: rpl segment %d count %d exceeds capacity", id, cnt)
+	if b[1] != 0 || le.Uint32(b[4:8]) != 0 {
+		return rplSeg{}, fmt.Errorf("%w: rpl segment %d has non-zero reserved header bytes", node.ErrStructure, id)
 	}
-	s := rplSeg{id: id, prev: node.UnitID(le.Uint64(b[8:])), entries: make([]rplEntry, cnt)}
+	cnt := int(le.Uint16(b[2:]))
+	if cnt < 1 || cnt > p.rplCap() {
+		return rplSeg{}, fmt.Errorf("%w: rpl segment %d count %d outside [1, %d]", node.ErrStructure, id, cnt, p.rplCap())
+	}
+	prev := node.UnitID(le.Uint64(b[8:]))
+	if prev != 0 && prev < metaUnits {
+		return rplSeg{}, fmt.Errorf("%w: rpl segment %d prev %d inside meta region", node.ErrStructure, id, prev)
+	}
+	entries := make([]rplEntry, cnt)
 	off := rplHeaderSize
 	var lastSeq uint64
+	var rawUnits uint64
 	for i := 0; i < cnt; i++ {
 		e := rplEntry{
 			seq:   le.Uint64(b[off:]),
@@ -169,23 +199,36 @@ func (p *Pager) decodeRPLSeg(id node.UnitID, raw []byte) (rplSeg, error) {
 			count: le.Uint32(b[off+16:]),
 			alloc: le.Uint64(b[off+20:]),
 		}
+		rc := e.runCount()
+		if rc == 0 || e.seq == 0 || e.seq < lastSeq || e.first < metaUnits || uint64(e.first) > ^uint64(0)-uint64(rc) {
+			return rplSeg{}, fmt.Errorf("%w: rpl segment %d entry %d malformed", node.ErrStructure, id, i)
+		}
 		// Marker entries carry the target's retire seq in the alloc
 		// field; a real take's target is durably listed by an EARLIER
-		// commit, so target seq >= own seq is malformed. Ordinary
-		// entries keep alloc <= seq (alloc == seq is the meaningful
-		// empty interval, never rejected).
+		// commit (1 <= alloc < seq), so alloc == 0 or alloc >= seq is
+		// malformed. Ordinary entries keep alloc <= seq (alloc == seq
+		// is the meaningful empty interval, never rejected).
 		if e.isMarker() {
-			if e.runCount() == 0 || e.seq < lastSeq || e.alloc >= e.seq {
-				return rplSeg{}, fmt.Errorf("pager: rpl segment %d marker %d malformed", id, i)
+			if e.alloc == 0 || e.alloc >= e.seq {
+				return rplSeg{}, fmt.Errorf("%w: rpl segment %d marker %d malformed", node.ErrStructure, id, i)
 			}
-		} else if e.count == 0 || e.seq < lastSeq || e.alloc > e.seq {
-			return rplSeg{}, fmt.Errorf("pager: rpl segment %d entry %d malformed", id, i)
+		} else {
+			if e.alloc > e.seq {
+				return rplSeg{}, fmt.Errorf("%w: rpl segment %d entry %d malformed", node.ErrStructure, id, i)
+			}
+			rawUnits += uint64(e.count)
 		}
 		lastSeq = e.seq
-		s.entries[i] = e
+		entries[i] = e
 		off += rplEntrySize
 	}
-	return s, nil
+	return rplSeg{
+		id:          id,
+		prev:        prev,
+		entries:     entries,
+		rawUnits:    rawUnits,
+		hasRawUnits: true,
+	}, nil
 }
 
 // encodeRPLSeg writes a segment into a page buffer. The digest trailer
@@ -214,26 +257,49 @@ func encodeRPLSeg(buf []byte, prev node.UnitID, entries []rplEntry) {
 // proceeds — RPL corruption never bricks a database.
 func (p *Pager) loadRPL() {
 	p.rpl = nil
+	p.rplNext = nil
+	p.rplTailIdx = 0
+	p.rplTailUsesBuf = false
 	p.headSkip = 0
 	p.quarantined.Store(0)
 	tail := node.UnitID(p.meta.RPLTail)
 	if tail == 0 {
+		if p.meta.RPLHead != 0 || p.meta.RPLHeadSkip != 0 {
+			p.quarantined.Add(1)
+		}
 		p.rebuildSuppression()
 		return
 	}
 	head := node.UnitID(p.meta.RPLHead)
+	if head < metaUnits || head >= p.highWater {
+		// An invalid declared head cannot terminate cleanly, though valid
+		// newer segments from tail back to the break still recover until
+		// prev runs out or hits an invalid unit.
+	}
 	var chain []rplSeg // tail-first while walking
 	seen := map[node.UnitID]bool{}
 	id := tail
 	for {
-		if seen[id] {
-			// A cycle is corruption; the chain past it is unreachable.
+		if id < metaUnits || id >= p.highWater || seen[id] {
+			// Out-of-bounds or cyclic link is corruption; the chain past
+			// it is unreachable.
 			p.quarantined.Add(1)
 			break
 		}
 		seen[id] = true
 		seg, err := p.decodeRPLSeg(id, p.rawRun(id, 1))
 		if err != nil {
+			p.quarantined.Add(1)
+			break
+		}
+		segValid := true
+		for _, e := range seg.entries {
+			if e.seq > p.meta.Seq || uint64(e.first)+uint64(e.runCount()) > uint64(p.highWater) {
+				segValid = false
+				break
+			}
+		}
+		if !segValid {
 			p.quarantined.Add(1)
 			break
 		}
@@ -276,6 +342,7 @@ func (p *Pager) loadRPL() {
 			p.headSkip = int(p.meta.RPLHeadSkip)
 			if p.headSkip > len(p.rpl[0].entries) {
 				p.headSkip = len(p.rpl[0].entries)
+				p.quarantined.Add(1)
 			}
 		}
 	}
@@ -957,9 +1024,14 @@ func (p *Pager) poolNormed() []freeRun {
 
 // poolReset empties the pool and its invariant metadata — batch
 // adoption, abort, and test resets share it (hand-spelled variants
-// of this once diverged).
+// of this once diverged). Backing capacity up to 4096 runs is retained
+// so steady-state pulls do not reallocate per commit.
 func (p *Pager) poolReset() {
-	p.freePool = nil
+	if cap(p.freePool) > 4096 {
+		p.freePool = nil
+	} else {
+		p.freePool = p.freePool[:0]
+	}
 	p.poolLo, p.poolSorted, p.poolDirtyN, p.poolDeadN, p.poolMaxRun = 0, true, 0, 0, 0
 }
 
@@ -975,11 +1047,13 @@ type freeRun struct {
 // entries leave the set at adoption, never during compose (a failed
 // commit recomposes or aborts against unchanged state).
 type rplUpdate struct {
-	head, tail uint64
-	headSkip   uint32
-	chain      []rplSeg
-	dropMk     []markerKey
-	dropAlloc  []node.UnitID
+	head, tail  uint64
+	headSkip    uint32
+	chain       []rplSeg
+	tailIdx     int
+	tailUsesBuf bool
+	dropMk      []markerKey
+	dropAlloc   []node.UnitID
 }
 
 // evalAllocTracking flips the alloc-seq recording for the NEXT batch
@@ -1110,7 +1184,7 @@ func (p *Pager) composeRPL(seq uint64) rplUpdate {
 			}
 		}
 	}
-	chain := append([]rplSeg(nil), p.rpl[consumed:]...)
+	chain := append(p.rplNext[:0], p.rpl[consumed:]...)
 	skip := 0
 	if p.cursorSeg < len(p.rpl) {
 		skip = p.cursorEnt
@@ -1130,9 +1204,17 @@ func (p *Pager) composeRPL(seq uint64) rplUpdate {
 		p.rplRetire = retire[:0]
 		p.blockedUsed = 0
 		if len(chain) == 0 {
+			p.rplNext = chain[:0]
 			return rplUpdate{}
 		}
-		return rplUpdate{head: uint64(chain[0].id), tail: uint64(chain[len(chain)-1].id), headSkip: uint32(skip), chain: chain}
+		return rplUpdate{
+			head:        uint64(chain[0].id),
+			tail:        uint64(chain[len(chain)-1].id),
+			headSkip:    uint32(skip),
+			chain:       chain,
+			tailIdx:     p.rplTailIdx,
+			tailUsesBuf: p.rplTailUsesBuf,
+		}
 	}
 	var peelBuf [32]node.UnitID
 	peeled := peelBuf[:0]
@@ -1209,6 +1291,12 @@ func (p *Pager) composeRPL(seq uint64) rplUpdate {
 				skip = 0
 			}
 		} else {
+			if p.rplTailUsesBuf {
+				// Sealing an open tail that used the ping-pong tail
+				// buffer promotes its entries to an immutable slice so
+				// only the single open tail ever aliases rplTailBuf.
+				chain[len(chain)-1].entries = append([]rplEntry(nil), last.entries...)
+			}
 			prev = last.id
 		}
 	}
@@ -1224,6 +1312,7 @@ func (p *Pager) composeRPL(seq uint64) rplUpdate {
 	// cannot be made consistent with the peel it consumes (the coupled
 	// equation oscillates at capacity boundaries).
 	cap_ := p.rplCap()
+	nextTailIdx := 1 - p.rplTailIdx
 	used := 0
 	off := 0
 	for {
@@ -1267,13 +1356,30 @@ func (p *Pager) composeRPL(seq uint64) rplUpdate {
 				n = len(entries) - off
 			}
 		}
-		encodeRPLSeg(buf, prev, entries[off:off+n])
-		chain = append(chain, rplSeg{id: id, prev: prev, entries: append([]rplEntry(nil), entries[off:off+n]...)})
+		segSlice := entries[off : off+n]
+		encodeRPLSeg(buf, prev, segSlice)
+		var segEntries []rplEntry
+		if off+n == len(entries) && used >= len(peeled) {
+			p.rplTailBuf[nextTailIdx] = append(p.rplTailBuf[nextTailIdx][:0], segSlice...)
+			segEntries = p.rplTailBuf[nextTailIdx]
+		} else {
+			segEntries = append([]rplEntry(nil), segSlice...)
+		}
+		chain = append(chain, newRPLSeg(id, prev, segEntries))
 		prev = id
 		off += n
 	}
 	p.rplEntries = entries[:0]
-	return rplUpdate{head: uint64(chain[0].id), tail: uint64(chain[len(chain)-1].id), headSkip: uint32(skip), chain: chain, dropMk: dropMk, dropAlloc: retire}
+	return rplUpdate{
+		head:        uint64(chain[0].id),
+		tail:        uint64(chain[len(chain)-1].id),
+		headSkip:    uint32(skip),
+		chain:       chain,
+		tailIdx:     nextTailIdx,
+		tailUsesBuf: true,
+		dropMk:      dropMk,
+		dropAlloc:   retire,
+	}
 }
 
 // adoptRPL installs the composed chain after a successful commit. The
@@ -1284,7 +1390,12 @@ func (p *Pager) composeRPL(seq uint64) rplUpdate {
 // commit failure + Abort must preserve live units' AllocSeq), and the
 // memoized targeted pass is invalidated against the new chain.
 func (p *Pager) adoptRPL(u rplUpdate) {
+	old := p.rpl
 	p.rpl = u.chain
+	clear(old)
+	p.rplNext = old[:0]
+	p.rplTailIdx = u.tailIdx
+	p.rplTailUsesBuf = u.tailUsesBuf
 	p.headSkip = int(u.headSkip)
 	p.poolReset()
 	for _, k := range u.dropMk {
@@ -1383,6 +1494,29 @@ func (p *Pager) walkChain(fromSeg, fromEnt int, f func(si, ei int, e rplEntry)) 
 // cursor — the log-backed reclaim backlog at a published state.
 // Called only at publish points on the write path.
 func (p *Pager) sumListed() uint64 {
+	if len(p.rpl) == 0 {
+		return 0
+	}
+	if len(p.consumedMk) == 0 {
+		var n uint64
+		for si := range p.rpl {
+			seg := &p.rpl[si]
+			start := 0
+			if si == 0 {
+				start = p.headSkip
+			}
+			if start == 0 && seg.hasRawUnits {
+				n += seg.rawUnits
+				continue
+			}
+			for ei := start; ei < len(seg.entries); ei++ {
+				if e := seg.entries[ei]; !e.isMarker() {
+					n += uint64(e.count)
+				}
+			}
+		}
+		return n
+	}
 	var n uint64
 	p.walkListed(0, p.headSkip, func(e rplEntry) { n += uint64(e.count) })
 	return n

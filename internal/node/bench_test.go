@@ -56,7 +56,7 @@ func BenchmarkSearchHit(b *testing.B) {
 	benchForAll(b, func(b *testing.B, l leaf, f benchFixture) {
 		var kb []byte
 		for i := 0; b.Loop(); i++ {
-			v, _, ok, _ := l.Search(f.cfg, f.page, f.keys[i%len(f.keys)], &kb, nil)
+			v, _, _, ok, _ := l.Search(f.cfg, f.page, f.keys[i%len(f.keys)], &kb, nil)
 			if !ok {
 				b.Fatal("miss on resident key")
 			}
@@ -70,7 +70,7 @@ func BenchmarkSearchMiss(b *testing.B) {
 	benchForAll(b, func(b *testing.B, l leaf, f benchFixture) {
 		var kb []byte
 		for i := 0; b.Loop(); i++ {
-			if _, _, ok, _ := l.Search(f.cfg, f.page, f.miss[i%len(f.miss)], &kb, nil); ok {
+			if _, _, _, ok, _ := l.Search(f.cfg, f.page, f.miss[i%len(f.miss)], &kb, nil); ok {
 				b.Fatal("hit on absent key")
 			}
 		}
@@ -135,7 +135,7 @@ func BenchmarkSplice(b *testing.B) {
 				copy(page, tmpl)
 				b.ReportAllocs()
 				b.ResetTimer()
-				for i := 0; i < b.N; i++ {
+				for i := 0; b.Loop(); i++ {
 					if i&63 == 63 {
 						copy(page, tmpl)
 					}
@@ -298,20 +298,20 @@ func BenchmarkDispatch(b *testing.B) {
 		hl := hiddenLeaf()
 		modes := []struct {
 			name string
-			fn   func(cfg *Config, page, key []byte, kb *[]byte) ([]byte, *ExtentRef, bool)
+			fn   func(cfg *Config, page, key []byte, kb *[]byte) ([]byte, ExtentRef, bool, bool)
 		}{
-			{"direct", func(cfg *Config, p, k []byte, kb *[]byte) ([]byte, *ExtentRef, bool) {
-				v, ve, ok, _ := concrete.Search(cfg, p, k, kb, nil)
-				return v, ve, ok
+			{"direct", func(cfg *Config, p, k []byte, kb *[]byte) ([]byte, ExtentRef, bool, bool) {
+				v, ve, hasVE, ok, _ := concrete.Search(cfg, p, k, kb, nil)
+				return v, ve, hasVE, ok
 			}},
-			{"iface", func(cfg *Config, p, k []byte, kb *[]byte) ([]byte, *ExtentRef, bool) {
-				v, ve, ok, _ := hl.Search(cfg, p, k, kb, nil)
-				return v, ve, ok
+			{"iface", func(cfg *Config, p, k []byte, kb *[]byte) ([]byte, ExtentRef, bool, bool) {
+				v, ve, hasVE, ok, _ := hl.Search(cfg, p, k, kb, nil)
+				return v, ve, hasVE, ok
 			}},
-			{"generic", func(cfg *Config, p, k []byte, kb *[]byte) ([]byte, *ExtentRef, bool) {
+			{"generic", func(cfg *Config, p, k []byte, kb *[]byte) ([]byte, ExtentRef, bool, bool) {
 				return searchGeneric(concrete, cfg, p, k, kb)
 			}},
-			{"generic-deep", func(cfg *Config, p, k []byte, kb *[]byte) ([]byte, *ExtentRef, bool) {
+			{"generic-deep", func(cfg *Config, p, k []byte, kb *[]byte) ([]byte, ExtentRef, bool, bool) {
 				return searchGenericDeep(concrete, cfg, p, k, kb)
 			}},
 		}
@@ -319,7 +319,7 @@ func BenchmarkDispatch(b *testing.B) {
 			b.Run(c.Name+"/"+m.name, func(b *testing.B) {
 				var kb []byte
 				for i := 0; b.Loop(); i++ {
-					v, _, ok := m.fn(f.cfg, f.page, f.keys[i%len(f.keys)], &kb)
+					v, _, _, ok := m.fn(f.cfg, f.page, f.keys[i%len(f.keys)], &kb)
 					if !ok {
 						b.Fatal("miss")
 					}
@@ -344,15 +344,15 @@ func hiddenLeaf() leaf {
 	return nil
 }
 
-func searchGeneric[L leaf](l L, cfg *Config, page, key []byte, kb *[]byte) ([]byte, *ExtentRef, bool) {
-	v, ve, ok, _ := l.Search(cfg, page, key, kb, nil)
-	return v, ve, ok
+func searchGeneric[L leaf](l L, cfg *Config, page, key []byte, kb *[]byte) ([]byte, ExtentRef, bool, bool) {
+	v, ve, hasVE, ok, _ := l.Search(cfg, page, key, kb, nil)
+	return v, ve, hasVE, ok
 }
 
 //go:noinline
-func searchGenericDeep[L leaf](l L, cfg *Config, page, key []byte, kb *[]byte) ([]byte, *ExtentRef, bool) {
-	v, ve, ok, _ := l.Search(cfg, page, key, kb, nil)
-	return v, ve, ok
+func searchGenericDeep[L leaf](l L, cfg *Config, page, key []byte, kb *[]byte) ([]byte, ExtentRef, bool, bool) {
+	v, ve, hasVE, ok, _ := l.Search(cfg, page, key, kb, nil)
+	return v, ve, hasVE, ok
 }
 
 // BenchmarkSidecarSpillDrain: the sidecar lifecycle — append until the
@@ -405,7 +405,7 @@ func BenchmarkMergedRun(b *testing.B) {
 			var out []Msg
 			b.ReportAllocs()
 			b.ResetTimer()
-			for i := 0; i < b.N; i++ {
+			for b.Loop() {
 				out = mergedRun(l, cfg, page, chain, sc, out[:0])
 				Sink += uint64(len(out))
 			}

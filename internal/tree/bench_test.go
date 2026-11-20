@@ -90,7 +90,7 @@ func BenchmarkTreeGet(b *testing.B) {
 				rng := rand.New(rand.NewPCG(1, 2))
 				b.ReportAllocs()
 				b.ResetTimer()
-				for i := 0; i < b.N; i++ {
+				for b.Loop() {
 					k := keys[rng.IntN(len(keys))]
 					v, ok, err := rd.Get(k)
 					if err != nil || !ok || len(v) == 0 {
@@ -117,7 +117,7 @@ func BenchmarkTreePut(b *testing.B) {
 			var kbuf [64]byte
 			b.ReportAllocs()
 			b.ResetTimer()
-			for i := 0; i < b.N; i++ {
+			for i := 0; b.Loop(); i++ {
 				k := append(kbuf[:0], "zone"...)
 				k = appendPadDec(k, uint64(i%8), 2)
 				k = append(k, ".example.com/host-"...)
@@ -158,15 +158,17 @@ func BenchmarkTreeDensePut(b *testing.B) {
 				kbuf = append(kbuf, prefix...)
 				kbuf = append(kbuf, '/')
 				baseLen := len(kbuf)
+				iters := 0
 				b.ReportAllocs()
 				b.ResetTimer()
-				for i := 0; i < b.N; i++ {
+				for b.Loop() {
 					k := appendPadDec(kbuf[:baseLen], uint64(rng.IntN(1<<24)), 8)
 					if err := tr.Put(k, val); err != nil {
 						b.Fatal(err)
 					}
+					iters++
 				}
-				b.ReportMetric(float64(tr.splitEscalations)/float64(b.N), "escalations/op")
+				b.ReportMetric(float64(tr.splitEscalations)/float64(max(1, iters)), "escalations/op")
 			})
 		}
 	}
@@ -186,7 +188,7 @@ func BenchmarkTreeAscendingPut(b *testing.B) {
 			var kbuf [32]byte
 			b.ReportAllocs()
 			b.ResetTimer()
-			for i := 0; i < b.N; i++ {
+			for i := 0; b.Loop(); i++ {
 				k := appendPadDec(append(kbuf[:0], "chg/"...), uint64(i), 16)
 				if err := tr.Put(k, val); err != nil {
 					b.Fatal(err)
@@ -207,7 +209,7 @@ func BenchmarkCursorScan(b *testing.B) {
 			b.ReportAllocs()
 			b.ResetTimer()
 			n := 0
-			for i := 0; i < b.N; i++ {
+			for b.Loop() {
 				if !cur.Valid() {
 					if !cur.First() {
 						b.Fatal(cur.Err())
@@ -234,7 +236,7 @@ func BenchmarkSeekGE(b *testing.B) {
 			cur := rd.Cursor()
 			b.ReportAllocs()
 			b.ResetTimer()
-			for i := 0; i < b.N; i++ {
+			for b.Loop() {
 				if !cur.SeekGE(keys[rng.IntN(len(keys))]) {
 					b.Fatal(cur.Err())
 				}
@@ -274,7 +276,7 @@ func BenchmarkSeekLT(b *testing.B) {
 			rng := rand.New(rand.NewPCG(17, 18))
 			b.ReportAllocs()
 			b.ResetTimer()
-			for i := 0; i < b.N; i++ {
+			for b.Loop() {
 				k := keys[1+rng.IntN(len(keys)-1)]
 				if !cur.SeekLT(k) {
 					b.Fatal(cur.Err())
@@ -329,7 +331,7 @@ func BenchmarkSuffixNextLogical(b *testing.B) {
 			}
 			b.ReportAllocs()
 			b.ResetTimer()
-			for i := 0; i < b.N; i++ {
+			for b.Loop() {
 				rows := 0
 				for ok := cur.First(); ok; ok = cur.NextLogical() {
 					rows++
@@ -370,7 +372,7 @@ func BenchmarkScatteredGets(b *testing.B) {
 	rng := rand.New(rand.NewPCG(9, 10))
 	b.ReportAllocs()
 	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		if _, ok, err := rd.Get(keys[rng.IntN(len(keys))]); !ok || err != nil {
 			b.Fatal(ok, err)
 		}
@@ -405,7 +407,7 @@ func BenchmarkNextLogicalCollapse(b *testing.B) {
 		rows := 0
 		b.ReportAllocs()
 		b.ResetTimer()
-		for i := 0; i < b.N; i++ {
+		for b.Loop() {
 			if !cur.Valid() {
 				if !cur.First() {
 					b.Fatal(cur.Err())
@@ -426,7 +428,7 @@ func BenchmarkNextLogicalCollapse(b *testing.B) {
 		cur := rd.Cursor()
 		b.ReportAllocs()
 		b.ResetTimer()
-		for i := 0; i < b.N; i++ {
+		for b.Loop() {
 			if !cur.Valid() {
 				if !cur.First() {
 					b.Fatal(cur.Err())
@@ -457,7 +459,7 @@ func BenchmarkSuffixWritePath(b *testing.B) {
 			var kbuf [32]byte
 			b.ReportAllocs()
 			b.ResetTimer()
-			for i := 0; i < b.N; i++ {
+			for i := 0; b.Loop(); i++ {
 				k := appendPadDec(append(kbuf[:0], "row/"...), uint64(rng.IntN(100_000)), 6)
 				k = append(k, '/')
 				var sfx [w]byte
@@ -541,7 +543,7 @@ func benchWritePair(b *testing.B, name string, key func(dst []byte, i int) []byt
 			start := m.next
 			b.ReportAllocs()
 			b.ResetTimer()
-			for i := 0; i < b.N; i++ {
+			for i := 0; b.Loop(); i++ {
 				if err := tr.Put(key(kbuf[:0], 30000+i), benchVal); err != nil {
 					b.Fatal(err)
 				}
@@ -558,7 +560,7 @@ func benchWritePair(b *testing.B, name string, key func(dst []byte, i int) []byt
 				}
 			}
 			pages += int(m.next - start)
-			b.ReportMetric(float64(pages)/float64(ops), "pages/op")
+			b.ReportMetric(float64(pages)/float64(max(1, ops)), "pages/op")
 		})
 	}
 }
@@ -620,7 +622,7 @@ func BenchmarkBufferedGet(b *testing.B) {
 			}
 			b.ReportAllocs()
 			b.ResetTimer()
-			for i := 0; i < b.N; i++ {
+			for i := 0; b.Loop(); i++ {
 				if _, ok, err := tr.Get(keys[i%len(keys)]); !ok || err != nil {
 					b.Fatal(ok, err)
 				}
@@ -655,7 +657,7 @@ func BenchmarkBufferedScan(b *testing.B) {
 			b.ReportAllocs()
 			b.ResetTimer()
 			ents := 0
-			for i := 0; i < b.N; i++ {
+			for b.Loop() {
 				c.Reset(tr)
 				for ok := c.First(); ok; ok = c.Next() {
 					ents++
@@ -664,7 +666,7 @@ func BenchmarkBufferedScan(b *testing.B) {
 					b.Fatal(c.Err())
 				}
 			}
-			b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(ents), "ns/entry")
+			b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(max(1, ents)), "ns/entry")
 		})
 	}
 }
@@ -705,7 +707,7 @@ func BenchmarkDeleteRange(b *testing.B) {
 		hi := []byte("z05/")
 		b.ReportAllocs()
 		b.ResetTimer()
-		for i := 0; i < b.N; i++ {
+		for b.Loop() {
 			m.restore(cp)
 			tr.ResetWriter(cfg, node.LeafSegregated{}, node.BranchSegregated{}, baseRoot, m, nil)
 			if err := tr.DeleteRange(lo, hi); err != nil {
@@ -722,7 +724,7 @@ func BenchmarkDeleteRange(b *testing.B) {
 		}
 		b.ReportAllocs()
 		b.ResetTimer()
-		for i := 0; i < b.N; i++ {
+		for b.Loop() {
 			m.restore(cp)
 			tr.ResetWriter(cfg, node.LeafSegregated{}, node.BranchSegregated{}, baseRoot, m, nil)
 			for _, k := range keys {
@@ -750,7 +752,7 @@ func BenchmarkDeleteRange(b *testing.B) {
 		}
 		b.ReportAllocs()
 		b.ResetTimer()
-		for i := 0; i < b.N; i++ {
+		for i := 0; b.Loop(); i++ {
 			m.restore(cp)
 			tr.ResetWriter(cfg, node.LeafSegregated{}, node.BranchSegregated{}, baseRoot, m, nil)
 			w := windows[i%len(windows)]
@@ -805,7 +807,7 @@ func BenchmarkBufferedGetPolicy(b *testing.B) {
 		b.Run("outofband/"+v.name, func(b *testing.B) {
 			b.ReportAllocs()
 			b.ResetTimer()
-			for i := 0; i < b.N; i++ {
+			for i := 0; b.Loop(); i++ {
 				if _, ok, err := tr.Get(outKeys[i%len(outKeys)]); !ok || err != nil {
 					b.Fatal(ok, err)
 				}
@@ -814,7 +816,7 @@ func BenchmarkBufferedGetPolicy(b *testing.B) {
 		b.Run("inband/"+v.name, func(b *testing.B) {
 			b.ReportAllocs()
 			b.ResetTimer()
-			for i := 0; i < b.N; i++ {
+			for i := 0; b.Loop(); i++ {
 				if _, ok, err := tr.Get(inKeys[i%len(inKeys)]); !ok || err != nil {
 					b.Fatal(ok, err)
 				}
@@ -842,7 +844,7 @@ func BenchmarkReach(b *testing.B) {
 			})
 			b.ReportAllocs()
 			b.ResetTimer()
-			for i := 0; i < b.N; i++ {
+			for b.Loop() {
 				pages, runs := 0, 0
 				err := rd.Reach(func(node.UnitID, int) { pages++ }, func(node.UnitID, int) { runs++ })
 				if err != nil || pages == 0 || runs == 0 {
@@ -921,5 +923,93 @@ func BenchmarkDropExtents(b *testing.B) {
 		if err := w.Drop(); err != nil {
 			b.Fatal(err)
 		}
+	}
+}
+
+// BenchmarkCursorReverseScan measures full-tree reverse iteration (Last + Prev)
+// across plain, buffered, and sidecar-buffered trees.
+//
+//gofresh:pure
+func BenchmarkCursorReverseScan(b *testing.B) {
+	for _, v := range []struct {
+		name    string
+		branch  Branch
+		sidecar int
+	}{
+		{"plain", node.BranchSegregated{}, 0},
+		{"buffered", node.BranchBuffered{}, 0},
+		{"buffered-sidecar", node.BranchBuffered{}, 1},
+	} {
+		b.Run(v.name, func(b *testing.B) {
+			cfg := node.Config{PageSize: 4096, GroupTarget: 16, SpillDepth: v.sidecar, BufferFence: true}
+			m := newBenchMemPager()
+			tr := NewWriter(cfg, node.LeafSegregated{}, v.branch, 0, m, nil)
+			for i := 0; i < 30_000; i++ {
+				k := []byte(fmt.Sprintf("post/%08x", uint32(i*2654435761)))
+				if err := tr.Put(k, []byte("value-00000000")); err != nil {
+					b.Fatal(err)
+				}
+			}
+			m.commitAll()
+			rd := NewReader(cfg, node.LeafSegregated{}, v.branch, tr.Root(), m)
+			c := rd.Cursor()
+			b.ReportAllocs()
+			b.ResetTimer()
+			ents := 0
+			for b.Loop() {
+				c.Reset(rd)
+				for ok := c.Last(); ok; ok = c.Prev() {
+					ents++
+				}
+				if c.Err() != nil {
+					b.Fatal(c.Err())
+				}
+			}
+			b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(max(1, ents)), "ns/entry")
+		})
+	}
+}
+
+// BenchmarkTreeLoad measures standalone bottom-up sorted Tree.Load over
+// memPager across interleaved and segregated leaves.
+//
+//gofresh:pure
+func BenchmarkTreeLoad(b *testing.B) {
+	const n = 50_000
+	type kv struct{ k, v []byte }
+	pairs := make([]kv, n)
+	for i := range pairs {
+		pairs[i] = kv{
+			k: []byte(fmt.Sprintf("zone%02d.example.com/host-%06d/A", i/6250, i)),
+			v: []byte("rdata-0123456789abcdef0123456789"),
+		}
+	}
+	for _, lc := range layoutCases()[:2] {
+		b.Run(lc.name, func(b *testing.B) {
+			cfg := node.Config{PageSize: 4096, GroupTarget: 16}
+			m := newBenchMemPager()
+			cp := m.save()
+			tr := NewWriter(cfg, lc.leaf, lc.branch, 0, m, nil)
+			b.ReportAllocs()
+			b.ResetTimer()
+			iters := 0
+			for b.Loop() {
+				m.restore(cp)
+				tr.ResetWriter(cfg, lc.leaf, lc.branch, 0, m, nil)
+				idx := 0
+				if err := tr.Load(func() ([]byte, []byte, bool, error) {
+					if idx >= len(pairs) {
+						return nil, nil, false, nil
+					}
+					p := pairs[idx]
+					idx++
+					return p.k, p.v, true, nil
+				}); err != nil {
+					b.Fatal(err)
+				}
+				iters++
+			}
+			b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(max(1, iters)*n), "ns/pair")
+		})
 	}
 }

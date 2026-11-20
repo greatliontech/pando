@@ -450,3 +450,44 @@ func TestRecoverShortFilesAndMalformedMetaInvariants(t *testing.T) {
 		}
 	}
 }
+
+func TestPlainCacheInvalidateAndClearBoundRing(t *testing.T) {
+	v := newMemVFSSized(2 << 20)
+	key := bytes.Repeat([]byte{0x7a}, file.KeySize)
+	p, err := Create("", Options{MaxSize: 2 << 20, VFS: v, EncryptionKey: key})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+
+	// Drive 5,000 put + invalidate cycles into shard(2) while sh.bytes stays <= 4 KiB
+	// (<< plainCacheShardCap = 4 MiB) so only dead-entry compaction bounds sh.ring!
+	buf := make([]byte, UnitSize)
+	sh := p.plainCache.shard(2)
+	for round := 0; round < 5000; round++ {
+		// Pick an id mapping to the same shard as id 2.
+		id := node.UnitID(2)
+		p.plainCache.put(id, 1, false, buf)
+		p.plainCache.invalidate(id)
+	}
+	p.plainCache.put(2, 1, false, buf)
+	sh.mu.RLock()
+	ringLen := len(sh.ring)
+	liveLen := len(sh.m)
+	sh.mu.RUnlock()
+	if liveLen != 1 || ringLen > 1026 {
+		t.Fatalf("after 5000 put+invalidate cycles: live=%d ringLen=%d, want live=1 ringLen<=1026", liveLen, ringLen)
+	}
+
+	p.ClearPlainCache()
+	for i := range p.plainCache.shards {
+		s := &p.plainCache.shards[i]
+		s.mu.RLock()
+		if len(s.m) != 0 || len(s.ring) != 0 || s.head != 0 || s.bytes != 0 {
+			s.mu.RUnlock()
+			t.Fatalf("shard %d not fully cleared: m=%d ring=%d head=%d bytes=%d",
+				i, len(s.m), len(s.ring), s.head, s.bytes)
+		}
+		s.mu.RUnlock()
+	}
+}

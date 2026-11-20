@@ -102,7 +102,11 @@ type catalog struct {
 
 func (db *DB) publishCatEntry(seq uint64, name string, ent catEntry) {
 	old := db.cat.Load()
-	m := make(map[string]catEntry, 8)
+	capHint := 8
+	if old != nil && old.seq == seq && len(old.m)+1 > capHint {
+		capHint = len(old.m) + 4
+	}
+	m := make(map[string]catEntry, capHint)
 	if old != nil && old.seq == seq {
 		for k, v := range old.m {
 			m[k] = v
@@ -259,7 +263,7 @@ func (tx *Tx) resolve(name string) (catEntry, error) {
 			return ent, nil
 		}
 	}
-	raw, ok, err := tx.reg.Get([]byte(name))
+	raw, ok, err := tx.reg.Get(tx.keyBytes(name))
 	if err != nil {
 		return catEntry{}, err
 	}

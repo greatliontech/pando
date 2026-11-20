@@ -406,6 +406,9 @@ func (s *Snap) ScrubRun(head node.UnitID, pages int) error {
 		if hb.b[0] != node.PageOverflowHead {
 			return fmt.Errorf("%w: scrub of run %d: head type %#x is not an overflow head", node.ErrStructure, head, hb.b[0])
 		}
+		if !node.OverflowHeadReservedOK(hb.b[:UnitSize]) {
+			return fmt.Errorf("%w: scrub of run %d: overflow head carries non-zero reserved bytes", node.ErrStructure, head)
+		}
 		content := node.ExtentLen(hb.b[:UnitSize])
 		if want := node.ExtentRunUnits(content); want != pages {
 			return fmt.Errorf("%w: run %d stores %d bytes (%d pages), entry implies %d pages", node.ErrStructure, head, content, want, pages)
@@ -441,6 +444,9 @@ func (s *Snap) ScrubRun(head node.UnitID, pages int) error {
 	}
 	if b[0] != node.PageOverflowHead {
 		return fmt.Errorf("%w: scrub of run %d: head type %#x is not an overflow head", node.ErrStructure, head, b[0])
+	}
+	if !node.OverflowHeadReservedOK(b[:UnitSize]) {
+		return fmt.Errorf("%w: scrub of run %d: overflow head carries non-zero reserved bytes", node.ErrStructure, head)
 	}
 	content := node.ExtentLen(b)
 	if want := node.ExtentRunUnits(content); want != pages {

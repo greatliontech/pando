@@ -225,7 +225,7 @@ func TestDecodersRejectTheObservedRot(t *testing.T) {
 		l.Build(c, page, corpora()[0].Entries)
 		le.PutUint16(page[4:], 0xFFFF)
 		var kb []byte
-		if _, _, _, err := l.Search(c, page, []byte("x"), &kb, nil); !errors.Is(err, ErrStructure) {
+		if _, _, _, _, err := l.Search(c, page, []byte("x"), &kb, nil); !errors.Is(err, ErrStructure) {
 			t.Fatalf("%s: search over a rotted restart count = %v, want ErrStructure", leafName(l), err)
 		}
 		if err := l.DecodeAll(c, page, &kb, func([]byte, []byte, *KeyExtentRef, *ExtentRef) {}); !errors.Is(err, ErrStructure) {
@@ -299,7 +299,7 @@ func TestSearchReboundsTheRestartItRereads(t *testing.T) {
 			return store.tc(ref, tail)
 		}
 		var kb []byte
-		_, _, _, err := l.Search(c, page, full, &kb, rotting)
+		_, _, _, _, err := l.Search(c, page, full, &kb, rotting)
 		if !errors.Is(err, ErrStructure) {
 			t.Fatalf("%s: a search whose restart rotted between its two reads = %v, want ErrStructure", leafName(l), err)
 		}

@@ -38,24 +38,45 @@ import (
 // fully vacate through tree relocation). Pin-blocked entries count
 // as unavailable, not reclaimable. Write-path callers only.
 func (p *Pager) DefragTarget(window int) (lo node.UnitID, free int, ok bool) {
-	ws, counts := p.defragTargets(window, 1)
+	var outBuf [1]node.UnitRange
+	ws, free0 := p.defragTargetsInto(outBuf[:0], window, 1)
 	if len(ws) == 0 {
 		return 0, 0, false
 	}
-	return ws[0].Lo, counts[ws[0].Lo/node.UnitID(window)], true
+	return ws[0].Lo, free0, true
 }
 
-// defragScan builds the per-window reclaimable histogram and the
-// total in ONE pass over the pool and the eligible listed entries.
-func (p *Pager) defragScan(window int) (map[node.UnitID]int, int) {
+// defragScan builds the per-window reclaimable histogram into p.defragCounts
+// and returns the slice and total in ONE pass over the pool and eligible
+// listed entries using O(spanned_windows) range arithmetic.
+func (p *Pager) defragScan(window int) ([]int, int) {
 	if window <= 0 || p.highWater <= metaUnits {
 		return nil, 0
 	}
 	w := node.UnitID(window)
-	counts := map[node.UnitID]int{}
+	nWins := int((p.highWater + w - 1) / w)
+	var counts []int
+	if cap(p.defragCounts) >= nWins {
+		counts = p.defragCounts[:nWins]
+		clear(counts)
+	} else {
+		counts = make([]int, nWins)
+		p.defragCounts = counts
+	}
 	add := func(first node.UnitID, n int) {
-		for id := first; id < first+node.UnitID(n); id++ {
-			counts[id/w] += 1
+		if n <= 0 || first >= p.highWater {
+			return
+		}
+		hi := first + node.UnitID(n)
+		if hi > p.highWater || hi < first {
+			hi = p.highWater
+		}
+		lo := first
+		for lo < hi {
+			win := lo / w
+			winEnd := min((win+1)*w, hi)
+			counts[win] += int(winEnd - lo)
+			lo = winEnd
 		}
 	}
 	for _, r := range p.poolRuns() {
@@ -71,11 +92,14 @@ func (p *Pager) defragScan(window int) (map[node.UnitID]int, int) {
 		add(e.first, int(e.count))
 	})
 	for _, seg := range p.rpl {
-		counts[seg.id/w] = -1 << 30
+		if win := int(seg.id / w); win < len(counts) {
+			counts[win] = -1 << 30
+		}
 	}
 	counts[0] = -1 << 30 // the meta window is never a target
 	for _, r := range p.packed {
-		for win := r.Lo / w; win*w < r.Hi; win++ {
+		startWin := int(r.Lo / w)
+		for win := startWin; win < len(counts) && node.UnitID(win)*w < r.Hi; win++ {
 			counts[win] = -1 << 30 // packed ledger: off the candidate list
 		}
 	}
@@ -110,28 +134,41 @@ func (p *Pager) CircuitExclusionCount() int { return len(p.circuitExcl) }
 // fragmented window would have nowhere to put the lives and wedge
 // on space.
 func (p *Pager) DefragTargets(window, m int) []node.UnitRange {
-	ws, _ := p.defragTargets(window, m)
+	if m <= 0 {
+		return nil
+	}
+	ws, _ := p.defragTargetsInto(nil, window, m)
 	return ws
 }
 
-// defragTargets is the shared single-scan body: the chosen windows
-// plus the histogram they were chosen from (DefragTarget's count
-// answer rides the same scan).
-func (p *Pager) defragTargets(window, m int) ([]node.UnitRange, map[node.UnitID]int) {
+// defragTargetsInto selects up to m pack-worthy aligned windows in
+// deterministic (count desc, window asc) order over p.defragCounts, returning
+// the selected ranges and the first selected window's reclaimable count.
+func (p *Pager) defragTargetsInto(dst []node.UnitRange, window, m int) ([]node.UnitRange, int) {
+	if m <= 0 {
+		return dst, 0
+	}
 	counts, total := p.defragScan(window)
-	chosen := map[node.UnitID]int{}
+	if len(counts) == 0 {
+		return dst, 0
+	}
 	w := node.UnitID(window)
-	var out []node.UnitRange
+	minQual := (window + 1) / 2
+	fullWins := int(p.highWater / w)
+	if fullWins > len(counts) {
+		fullWins = len(counts)
+	}
+	out := dst
+	firstFree := 0
 	external := total
 	for len(out) < m {
-		// Deterministic selection over the ONE scan: highest count,
-		// lowest window on ties (map iteration must never pick).
-		bestW, bestN := node.UnitID(0), 0
-		for win, n := range counts {
-			if n < (window+1)/2 || n >= window || (win+1)*w > p.highWater {
+		bestW, bestN := 0, 0
+		for win := 1; win < fullWins; win++ {
+			n := counts[win]
+			if n < minQual || n >= window {
 				continue
 			}
-			if n > bestN || (n == bestN && win < bestW) {
+			if n > bestN {
 				bestW, bestN = win, n
 			}
 		}
@@ -143,11 +180,14 @@ func (p *Pager) defragTargets(window, m int) ([]node.UnitRange, map[node.UnitID]
 			break
 		}
 		external -= bestN + live
-		out = append(out, node.UnitRange{Lo: bestW * w, Hi: bestW*w + w})
-		chosen[bestW] = bestN
-		delete(counts, bestW)
+		if len(out) == 0 {
+			firstFree = bestN
+		}
+		bw := node.UnitID(bestW)
+		out = append(out, node.UnitRange{Lo: bw * w, Hi: bw*w + w})
+		counts[bestW] = -1 << 30
 	}
-	return out, chosen
+	return out, firstFree
 }
 
 // PoolDrainRegion removes every pool-held page inside [lo, hi) and

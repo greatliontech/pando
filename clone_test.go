@@ -550,15 +550,19 @@ func BenchmarkCloneTo(b *testing.B) {
 		b.Fatal(err)
 	}
 	defer snap.Close()
-	dst := filepath.Join(dir, "clone.pando")
+	dstPaths := make([]string, 4096)
+	for i := range dstPaths {
+		dstPaths[i] = filepath.Join(dir, fmt.Sprintf("clone-%d.pando", i))
+	}
 	b.SetBytes(int64(db.Stats().FrontierUnits) * 4096)
 	b.ReportAllocs()
 	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		if err := snap.CloneTo(dst); err != nil {
-			b.Fatal(err)
+	for i := 0; b.Loop(); i++ {
+		dst := dstPaths[i%len(dstPaths)]
+		if i >= len(dstPaths) {
+			_ = os.Remove(dst)
 		}
-		if err := os.Remove(dst); err != nil {
+		if err := snap.CloneTo(dst); err != nil {
 			b.Fatal(err)
 		}
 	}

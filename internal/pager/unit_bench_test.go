@@ -111,12 +111,14 @@ func BenchmarkUnitChurn(b *testing.B) {
 				p.Snapshot()
 			}
 			hwStart := p.highWater
+			iters := 0
 			b.ResetTimer()
-			for i := 0; i < b.N; i++ {
+			for b.Loop() {
 				iter(nil)
+				iters++
 			}
 			b.StopTimer()
-			b.ReportMetric(float64(p.highWater-hwStart)/float64(b.N), "grown-units/op")
+			b.ReportMetric(float64(p.highWater-hwStart)/float64(max(1, iters)), "grown-units/op")
 			sum, peak := 0, 0
 			for i := 0; i < 64; i++ {
 				runs := 0
@@ -155,7 +157,7 @@ func BenchmarkUnitPoolCycle(b *testing.B) {
 				}
 			}
 			b.ResetTimer()
-			for i := 0; i < b.N; i++ {
+			for b.Loop() {
 				id, ok := p.poolTake(1)
 				if !ok {
 					b.Fatal("comb stopped serving")
@@ -178,13 +180,13 @@ func BenchmarkUnitPlacerMiss(b *testing.B) {
 			const n = 8
 			b.ResetTimer()
 			if surface == "judge" {
-				for i := 0; i < b.N; i++ {
+				for b.Loop() {
 					if p.poolHas(n) {
 						b.Fatal("miss demand unexpectedly judged servable")
 					}
 				}
 			} else {
-				for i := 0; i < b.N; i++ {
+				for b.Loop() {
 					if _, ok := p.poolTake(n); ok {
 						b.Fatal("miss demand unexpectedly served")
 					}
@@ -204,7 +206,7 @@ func BenchmarkUnitJudgeWalk(b *testing.B) {
 			defer p.Close()
 			benchFragmentedPool(p)
 			b.ResetTimer()
-			for i := 0; i < b.N; i++ {
+			for b.Loop() {
 				p.MaintCanAllocPooled(units, 0, 1)
 			}
 			b.StopTimer()
@@ -218,8 +220,9 @@ func BenchmarkUnitDefragTargets(b *testing.B) {
 	p := benchOpen(b, 1<<24)
 	defer p.Close()
 	benchFragmentedPool(p)
+	b.ReportAllocs()
 	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		p.DefragTargets(64, 4)
 	}
 	b.StopTimer()
@@ -244,7 +247,7 @@ func BenchmarkMultiUnitSlabChurn(b *testing.B) {
 			}
 			b.ReportAllocs()
 			b.ResetTimer()
-			for i := 0; i < b.N; i++ {
+			for i := 0; b.Loop(); i++ {
 				for f := range live {
 					for u := 0; u < units; u++ {
 						p.Retire(live[f] + node.UnitID(u))
@@ -281,7 +284,7 @@ func BenchmarkShardAllocFold(b *testing.B) {
 	}
 	b.ReportAllocs()
 	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for i := 0; b.Loop(); i++ {
 		var sh [shards]*Shard
 		for s := 0; s < shards; s++ {
 			sh[s] = p.NewShard()

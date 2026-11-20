@@ -25,12 +25,16 @@ func mkdirAllProp(dir string) error {
 
 func genValidTreeConfig(t *rapid.T, label string) TreeConfig {
 	branch := BranchLayout(rapid.IntRange(0, 2).Draw(t, label+".branch"))
+	exp := rapid.SampledFrom([]int{0, 1, 2, 3}).Draw(t, label+".exp")
+	if testing.Short() && exp >= 2 {
+		exp = 1
+	}
 	cfg := TreeConfig{
 		SuffixWidth: rapid.SampledFrom([]int{0, 4, 8, 13}).Draw(t, label+".sfx"),
 		GroupTarget: rapid.SampledFrom([]int{0, 2, 8, 16}).Draw(t, label+".gt"),
 		Leaf:        LeafLayout(rapid.IntRange(0, 1).Draw(t, label+".leaf")),
 		Branch:      branch,
-		NodeSizeExp: uint8(rapid.SampledFrom([]int{0, 1}).Draw(t, label+".exp")),
+		NodeSizeExp: uint8(exp),
 	}
 	if branch == BranchBuffered {
 		cfg.BufferFence = rapid.Bool().Draw(t, label+".fence")
@@ -142,6 +146,53 @@ func TestPropDBMultiTreeSnapshotMaintAndClone(t *testing.T) {
 				if !maps.Equal(got, want[tn]) {
 					return fmt.Errorf("tree %s keys=%d, want %d", tn, len(got), len(want[tn]))
 				}
+				est, err := tr.EstimateSpan(nil, nil)
+				if err != nil {
+					return err
+				}
+				if (len(want[tn]) == 0 && est != 0) || (len(want[tn]) > 0 && est != 1) {
+					return fmt.Errorf("tree %s EstimateSpan(nil,nil)=%v (keys=%d)", tn, est, len(want[tn]))
+				}
+				var revKeys []string
+				for ok := c.Last(); ok; ok = c.Prev() {
+					revKeys = append(revKeys, string(c.Key()))
+				}
+				if c.Err() != nil {
+					return c.Err()
+				}
+				slices.Reverse(revKeys)
+				if !slices.Equal(revKeys, slices.Sorted(maps.Keys(want[tn]))) {
+					return fmt.Errorf("tree %s reverse Cursor mismatch (%d vs %d)", tn, len(revKeys), len(want[tn]))
+				}
+				if checkCfgs && curConfigs[tn].SuffixWidth > 0 {
+					sw := curConfigs[tn].SuffixWidth
+					minB := make([]byte, sw)
+					maxB := bytes.Repeat([]byte{'5'}, sw)
+					c.SetSuffixBounds(minB, maxB)
+					var gotLog []string
+					for ok := c.First(); ok; ok = c.NextLogical() {
+						gotLog = append(gotLog, string(c.Key()))
+					}
+					if c.Err() != nil {
+						return c.Err()
+					}
+					var wantLog []string
+					for _, wk := range slices.Sorted(maps.Keys(want[tn])) {
+						if len(wk) < sw {
+							continue
+						}
+						sfx := []byte(wk)[len(wk)-sw:]
+						if bytes.Compare(sfx, minB) < 0 || bytes.Compare(sfx, maxB) > 0 {
+							continue
+						}
+						if len(wantLog) == 0 || !node.SameLogicalKey([]byte(wantLog[len(wantLog)-1]), []byte(wk), sw) {
+							wantLog = append(wantLog, wk)
+						}
+					}
+					if !slices.Equal(gotLog, wantLog) {
+						return fmt.Errorf("tree %s SetSuffixBounds+NextLogical got=%q, want=%q", tn, gotLog, wantLog)
+					}
+				}
 			}
 			return nil
 		}
@@ -151,13 +202,20 @@ func TestPropDBMultiTreeSnapshotMaintAndClone(t *testing.T) {
 			op := rapid.IntRange(0, 7).Draw(t, fmt.Sprintf("op%d", step))
 			switch op {
 			case 0, 1, 2:
-				// Mutate an existing tree (Put inline/empty/overflow, Delete, DeleteRange).
+				// Mutate an existing tree (Put inline/empty/overflow, burst Put, Load, Delete, DeleteRange, UpdateScoped).
 				if len(curTrees) == 0 {
 					continue
 				}
 				names := slices.Sorted(maps.Keys(curTrees))
 				tn := names[rapid.IntRange(0, len(names)-1).Draw(t, fmt.Sprintf("tn%d", step))]
-				subOp := rapid.IntRange(0, 3).Draw(t, fmt.Sprintf("sub%d", step))
+				subOp := rapid.IntRange(0, 5).Draw(t, fmt.Sprintf("sub%d", step))
+				useScoped := rapid.Bool().Draw(t, fmt.Sprintf("scoped%d", step))
+				runMut := db.Update
+				if useScoped {
+					runMut = func(fn func(*Tx) error) error {
+						return db.UpdateScoped([]string{tn}, fn)
+					}
+				}
 				kIdx := rapid.IntRange(0, 15).Draw(t, fmt.Sprintf("k%d", step))
 				var k string
 				if kIdx == 0 {
@@ -169,7 +227,7 @@ func TestPropDBMultiTreeSnapshotMaintAndClone(t *testing.T) {
 				if rapid.IntRange(0, 5).Draw(t, fmt.Sprintf("big%d", step)) == 0 {
 					val = string(bytes.Repeat([]byte{byte('A' + step%26)}, 4300))
 				}
-				if err := db.Update(func(tx *Tx) error {
+				if err := runMut(func(tx *Tx) error {
 					tr, err := tx.Tree(tn)
 					if err != nil {
 						return err
@@ -180,8 +238,28 @@ func TestPropDBMultiTreeSnapshotMaintAndClone(t *testing.T) {
 					case 2:
 						_, err := tr.Delete([]byte(k))
 						return err
-					default:
+					case 3:
 						return tr.DeleteRange([]byte("row/04/"), []byte("row/09/"))
+					case 4:
+						for b := 0; b < 14; b++ {
+							bk := fmt.Appendf(nil, "row/%02d/%013d", b+1, (step+b)%7)
+							bv := bytes.Repeat([]byte{byte('a' + (step+b)%26)}, 160)
+							if err := tr.Put(bk, bv); err != nil {
+								return err
+							}
+						}
+						return nil
+					default:
+						sortedKeys := slices.Sorted(maps.Keys(curTrees[tn]))
+						idx := 0
+						return tr.Load(func() ([]byte, []byte, bool, error) {
+							if idx >= len(sortedKeys) {
+								return nil, nil, false, nil
+							}
+							lk := sortedKeys[idx]
+							idx++
+							return []byte(lk), []byte(curTrees[tn][lk]), true, nil
+						})
 					}
 				}); err != nil {
 					t.Fatalf("Update step %d: %v", step, err)
@@ -191,11 +269,17 @@ func TestPropDBMultiTreeSnapshotMaintAndClone(t *testing.T) {
 					curTrees[tn][k] = val
 				case 2:
 					delete(curTrees[tn], k)
-				default:
+				case 3:
 					for ek := range curTrees[tn] {
 						if ek >= "row/04/" && ek < "row/09/" {
 							delete(curTrees[tn], ek)
 						}
+					}
+				case 4:
+					for b := 0; b < 14; b++ {
+						bk := fmt.Sprintf("row/%02d/%013d", b+1, (step+b)%7)
+						bv := string(bytes.Repeat([]byte{byte('a' + (step+b)%26)}, 160))
+						curTrees[tn][bk] = bv
 					}
 				}
 
@@ -381,24 +465,25 @@ func TestPropGroupCommitBatchEquivalence(t *testing.T) {
 		defer dbSerial.Close()
 
 		type closureSpec struct {
-			scopeKind int // 0=a, 1=b, 2=c, 3={a,b}, 4=empty[], 5=unscoped
-			behavior  int // 0=Put, 1=Delete, 2=returnErr, 3=panic, 4=outOfScope, 5=poisonLoad
+			scopeKind int // 0=a, 1=b, 2=c, 3={a,b}, 4=empty[], 5=unscoped, 6={dyn}
+			behavior  int // 0=Put, 1=Delete, 2=returnErr, 3=panic, 4=outOfScope, 5=poisonLoad, 6=DeleteRange, 7=CreateAndDropDyn
 			keyIdx    int
 			idx       int
 		}
+		withCheckpoint := rapid.Bool().Draw(t, "withCheckpoint")
 		nClosures := rapid.IntRange(3, 8).Draw(t, "nClosures")
 		specs := make([]closureSpec, nClosures)
 		for i := 0; i < nClosures; i++ {
 			specs[i] = closureSpec{
-				scopeKind: rapid.IntRange(0, 5).Draw(t, fmt.Sprintf("sk%d", i)),
-				behavior:  rapid.IntRange(0, 5).Draw(t, fmt.Sprintf("bh%d", i)),
+				scopeKind: rapid.IntRange(0, 6).Draw(t, fmt.Sprintf("sk%d", i)),
+				behavior:  rapid.IntRange(0, 7).Draw(t, fmt.Sprintf("bh%d", i)),
 				keyIdx:    rapid.IntRange(0, 7).Draw(t, fmt.Sprintf("ki%d", i)),
 				idx:       i,
 			}
 		}
 
-		scopeFor := func(sk int) (bool, []string) {
-			switch sk {
+		scopeFor := func(sp closureSpec) (bool, []string) {
+			switch sp.scopeKind {
 			case 0:
 				return true, []string{"a"}
 			case 1:
@@ -409,6 +494,8 @@ func TestPropGroupCommitBatchEquivalence(t *testing.T) {
 				return true, []string{"a", "b"}
 			case 4:
 				return true, []string{}
+			case 6:
+				return true, []string{fmt.Sprintf("dyn_%d", sp.idx)}
 			default:
 				return false, nil
 			}
@@ -463,7 +550,7 @@ func TestPropGroupCommitBatchEquivalence(t *testing.T) {
 					}
 					return nil
 				}
-				scoped, sc := scopeFor(sp.scopeKind)
+				scoped, sc := scopeFor(sp)
 				if recOrder {
 					for _, tn := range treeNames {
 						if !scoped || slices.Contains(sc, tn) {
@@ -486,6 +573,26 @@ func TestPropGroupCommitBatchEquivalence(t *testing.T) {
 						}
 					}
 					orderMu.Unlock()
+				}
+				if sp.scopeKind == 6 || sp.behavior == 7 {
+					dynName := fmt.Sprintf("dyn_%d", sp.idx)
+					if scoped && !slices.Contains(sc, dynName) {
+						if _, cerr := tx.CreateTree(dynName, TreeConfig{}); !errors.Is(cerr, ErrOutOfScope) {
+							recordViol(fmt.Errorf("out-of-scope CreateTree(%s)=%v, want ErrOutOfScope", dynName, cerr))
+						}
+						return nil
+					}
+					dtr, cerr := tx.CreateTree(dynName, TreeConfig{})
+					if cerr != nil {
+						return cerr
+					}
+					if err := dtr.Put([]byte("dk"), fmt.Appendf(nil, "dv/%d", sp.idx)); err != nil {
+						return err
+					}
+					if sp.keyIdx%2 == 0 {
+						return tx.DropTree(dynName)
+					}
+					return nil
 				}
 				tr, err := tx.Tree(targetTree(sp.scopeKind))
 				if err != nil {
@@ -561,6 +668,19 @@ func TestPropGroupCommitBatchEquivalence(t *testing.T) {
 						}
 					}
 					return putScoped()
+				case 6:
+					lo := fmt.Appendf(nil, "k/%d", min(sp.keyIdx, 3))
+					hi := fmt.Appendf(nil, "k/%d", max(sp.keyIdx, 5))
+					if sp.scopeKind == 3 {
+						tb, err := tx.Tree("b")
+						if err != nil {
+							return err
+						}
+						if err := tb.DeleteRange(lo, hi); err != nil {
+							return err
+						}
+					}
+					return tr.DeleteRange(lo, hi)
 				default:
 					n := 0
 					_ = tr.Load(func() ([]byte, []byte, bool, error) {
@@ -603,7 +723,7 @@ func TestPropGroupCommitBatchEquivalence(t *testing.T) {
 						batchPanics[i] = r
 					}
 				}()
-				scoped, sc := scopeFor(sp.scopeKind)
+				scoped, sc := scopeFor(sp)
 				fn := makeFn(sp, &batchCalls[i], true)
 				close(started)
 				if scoped {
@@ -617,9 +737,25 @@ func TestPropGroupCommitBatchEquivalence(t *testing.T) {
 				runtime.Gosched()
 			}
 		}
+		var ckptWG sync.WaitGroup
+		var ckptErr error
+		if withCheckpoint {
+			ckptWG.Add(1)
+			go func() {
+				defer ckptWG.Done()
+				ckptErr = dbBatch.Checkpoint()
+			}()
+			for int(dbBatch.WritePressure().Backlog) < len(specs)+2 {
+				runtime.Gosched()
+			}
+		}
 		close(releaseGate)
 		gateWG.Wait()
 		wg.Wait()
+		ckptWG.Wait()
+		if ckptErr != nil {
+			t.Fatalf("co-batched Checkpoint failed: %v", ckptErr)
+		}
 		if contractViol != nil {
 			t.Fatal(contractViol)
 		}
@@ -637,7 +773,7 @@ func TestPropGroupCommitBatchEquivalence(t *testing.T) {
 						serPanic = r
 					}
 				}()
-				scoped, sc := scopeFor(sp.scopeKind)
+				scoped, sc := scopeFor(sp)
 				fn := makeFn(sp, &serialCalls[i], false)
 				if scoped {
 					serErr = dbSerial.UpdateScoped(sc, fn)
@@ -660,7 +796,11 @@ func TestPropGroupCommitBatchEquivalence(t *testing.T) {
 		dump := func(d *DB) map[string]map[string]string {
 			out := map[string]map[string]string{}
 			if err := d.View(func(tx *Tx) error {
-				for _, tn := range treeNames {
+				allNames, err := tx.Trees(nil, nil)
+				if err != nil {
+					return err
+				}
+				for _, tn := range allNames {
 					tr, err := tx.Tree(tn)
 					if err != nil {
 						return err
@@ -842,6 +982,72 @@ func TestDBContractBoundaryTable(t *testing.T) {
 	if err != nil || len(srep.Faults) != 1 || !errors.Is(srep.Faults[0].Err, ErrStructure) {
 		t.Fatalf("Scrub over GroupTarget=0 record: err=%v faults=%v", err, srep.Faults)
 	}
+
+	// 6. UpdateScoped(nil, fn) declares the empty read-only scope (u.scope != nil),
+	// NOT unscoped whole-DB Update, so co-batching it with two disjoint scoped
+	// updates still partitions into ParallelBatches!
+	t.Run("nil-scope-partitions-with-disjoint-scopes", func(t *testing.T) {
+		pdb, err := Create(filepath.Join(t.TempDir(), "part.pando"), Options{Anchored: true, Windows: WindowsOff}, func(tx *Tx) error {
+			for _, tn := range []string{"a", "b"} {
+				if _, err := tx.CreateTree(tn, TreeConfig{}); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer pdb.Close()
+
+		gateIn, gateOut := make(chan struct{}), make(chan struct{})
+		go func() {
+			_ = pdb.Update(func(*Tx) error {
+				close(gateIn)
+				<-gateOut
+				return nil
+			})
+		}()
+		<-gateIn
+
+		errs := make(chan error, 3)
+		go func() {
+			errs <- pdb.UpdateScoped(nil, func(tx *Tx) error {
+				_, err := tx.Tree("a")
+				return err
+			})
+		}()
+		go func() {
+			errs <- pdb.UpdateScoped([]string{"a"}, func(tx *Tx) error {
+				tr, err := tx.Tree("a")
+				if err != nil {
+					return err
+				}
+				return tr.Put([]byte("k"), []byte("va"))
+			})
+		}()
+		go func() {
+			errs <- pdb.UpdateScoped([]string{"b"}, func(tx *Tx) error {
+				tr, err := tx.Tree("b")
+				if err != nil {
+					return err
+				}
+				return tr.Put([]byte("k"), []byte("vb"))
+			})
+		}()
+		for pdb.WritePressure().Backlog < 4 {
+			runtime.Gosched()
+		}
+		close(gateOut)
+		for range 3 {
+			if err := <-errs; err != nil {
+				t.Fatal(err)
+			}
+		}
+		if pdb.Stats().ParallelBatches == 0 {
+			t.Fatal("UpdateScoped(nil, ...) prevented disjoint scoped batch from partitioning")
+		}
+	})
 }
 
 // TestPropConcurrentReadersAndScopedWriters races concurrent View, Snapshot,
@@ -1209,6 +1415,57 @@ func FuzzDBCorruptPageAndSlotVerdicts(f *testing.F) {
 		})
 		if derr != nil && !errors.Is(derr, ErrCorrupt) && !(noChecksums && errors.Is(derr, ErrTreeNotFound)) {
 			t.Fatalf("DropTreeLenient returned non-ErrCorrupt error: %v", derr)
+		}
+
+		// Exercise mutation verbs, strict DropTree, maintenance, SweepLeaked, and CloneTo
+		// on the corrupted store to guarantee zero panics and strict ErrCorrupt wrapping.
+		checkMutErr := func(where string, merr error) {
+			if merr == nil {
+				return
+			}
+			if !errors.Is(merr, ErrCorrupt) && !(noChecksums && errors.Is(merr, ErrTreeNotFound)) {
+				t.Fatalf("%s returned non-ErrCorrupt error (noChecksums=%v): %v", where, noChecksums, merr)
+			}
+		}
+		checkMutErr("Update(t1.mutations)", odb.Update(func(tx *Tx) error {
+			tr, err := tx.Tree("t1")
+			if err != nil {
+				return err
+			}
+			switch mode % 4 {
+			case 0:
+				if err := tr.Put([]byte("fuzz\x00\x00\x00\x01"), []byte("val")); err != nil {
+					return err
+				}
+				_, err = tr.Delete([]byte("k/01\x00\x00\x00\x02"))
+				return err
+			case 1:
+				return tr.DeleteRange([]byte("k/02"), []byte("k/08"))
+			case 2:
+				sent := false
+				return tr.Load(func() ([]byte, []byte, bool, error) {
+					if sent {
+						return nil, nil, false, nil
+					}
+					sent = true
+					return []byte("loaded\x00\x00\x00\x01"), []byte("v"), true, nil
+				})
+			default:
+				return tx.DropTree("t1")
+			}
+		}))
+		_, cerr := odb.CompactStep(4)
+		checkMutErr("CompactStep", cerr)
+		_, dfErr := odb.DefragStep(4)
+		checkMutErr("DefragStep", dfErr)
+		_, swErr := odb.SweepLeaked()
+		checkMutErr("SweepLeaked", swErr)
+		if sn, snErr := odb.Snapshot(); snErr == nil {
+			clErr := sn.CloneTo(filepath.Join(dir, "cloned.pando"))
+			_ = sn.Close()
+			checkMutErr("CloneTo", clErr)
+		} else {
+			checkMutErr("Snapshot", snErr)
 		}
 	})
 }

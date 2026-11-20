@@ -12,9 +12,12 @@ func must(err error) {
 }
 
 func search(l leaf, c *Config, page []byte, key []byte, kb *[]byte, tc TailCompare) ([]byte, *ExtentRef, bool) {
-	v, ve, ok, err := l.Search(c, page, key, kb, tc)
+	v, ve, hasVE, ok, err := l.Search(c, page, key, kb, tc)
 	must(err)
-	return v, ve, ok
+	if hasVE {
+		return v, &ve, ok
+	}
+	return v, nil, ok
 }
 
 func insert(l leaf, c *Config, page []byte, sc *Scratch, e Entry, tc TailCompare) bool {

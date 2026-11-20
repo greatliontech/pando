@@ -1360,6 +1360,8 @@ func TestDSTSometimesMixedNemesis(t *testing.T) {
 			dstSim(t, seed, func(t *testing.T) {
 				model := make(map[string]string)
 				anchoredModel := make(map[string]string)
+				modelHistory := []map[string]string{maps.Clone(anchoredModel)}
+				anchoredIdx := 0
 				winPolicy := pando.WindowsAuto
 				if si%3 == 2 {
 					winPolicy = pando.WindowsOff
@@ -1475,8 +1477,10 @@ func TestDSTSometimesMixedNemesis(t *testing.T) {
 							}
 						} else {
 							model = staged
+							modelHistory = append(modelHistory, maps.Clone(model))
 							if !anchored {
 								anchoredModel = maps.Clone(model)
+								anchoredIdx = len(modelHistory) - 1
 							}
 						}
 
@@ -1500,6 +1504,7 @@ func TestDSTSometimesMixedNemesis(t *testing.T) {
 								t.Fatalf("Checkpoint: %v", err)
 							}
 							anchoredModel = maps.Clone(model)
+							anchoredIdx = len(modelHistory) - 1
 						}
 
 						if err := db.View(func(tx *pando.Tx) error {
@@ -1545,27 +1550,16 @@ func TestDSTSometimesMixedNemesis(t *testing.T) {
 							return verifyVersionedOracle(tr, anchoredModel, nil, nil)
 						}
 						// In anchored mode with CrashTear, subset persistence may
-						// advance to a complete committed prefix at or ahead of
-						// anchoredModel; verify structural + EstimateSpan invariants.
-						e, err := tr.EstimateSpan(nil, nil)
-						if err != nil {
-							return err
-						}
-						c := tr.Cursor()
-						count := 0
-						for ok := c.First(); ok; ok = c.Next() {
-							if _, err := c.Value(); err != nil {
-								return err
+						// advance to a complete committed prefix at or ahead of the
+						// last returned Checkpoint (anchoredIdx); verify exact match
+						// against one of modelHistory[anchoredIdx:].
+						for idx := anchoredIdx; idx < len(modelHistory); idx++ {
+							if verifyVersionedOracle(tr, modelHistory[idx], nil, nil) == nil {
+								return nil
 							}
-							count++
 						}
-						if err := c.Err(); err != nil {
-							return err
-						}
-						if (count == 0 && e != 0) || (count > 0 && e != 1) {
-							return fmt.Errorf("recovered count=%d EstimateSpan(nil,nil)=%v", count, e)
-						}
-						return nil
+						return fmt.Errorf("anchored recovery matched none of modelHistory[%d:%d] (last err: %v)",
+							anchoredIdx, len(modelHistory), verifyVersionedOracle(tr, anchoredModel, nil, nil))
 					}); err != nil {
 						t.Fatal(err)
 					}

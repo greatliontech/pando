@@ -138,10 +138,12 @@ type Tree struct {
 	hintFirst      bool
 	hintLoOK       bool
 	hintHiOK       bool
-	hintLo, hintHi []byte
-	hintLoSink     func(k, v []byte, ke *node.KeyExtentRef, ve *node.ExtentRef)
-	hintHiSink     func(k, v []byte, ke *node.KeyExtentRef, ve *node.ExtentRef)
-	chainSink      func(sid node.UnitID, sb []byte) bool
+	hintLo, hintHi  []byte
+	hintLoSink      func(k, v []byte, ke *node.KeyExtentRef, ve *node.ExtentRef)
+	hintHiSink      func(k, v []byte, ke *node.KeyExtentRef, ve *node.ExtentRef)
+	chainSink       func(sid node.UnitID, sb []byte) bool
+	judgedIDs       []node.UnitID
+	judgedChainSink func(sid node.UnitID, sb []byte) bool
 
 	// The rightmost write cache: after a write descent that took the
 	// rightmost pointer at every level, an append (key strictly above
@@ -211,6 +213,15 @@ type Tree struct {
 	weights      []int
 	groupScratch []uint8
 	clipScratch  []uint8
+	sepBuf       [2][]byte
+	sepIdx       uint8
+	rootSep      [1]node.Sep
+
+	relo        reloWalk
+	reloKeySink func(node.KeyExtentRef)
+	reloValSink func(node.ExtentRef)
+	reloKidSink func(node.UnitID)
+	reloLookup  func(node.UnitID) (node.UnitID, bool)
 
 	dirty bool // root changed by this transaction
 }
@@ -242,10 +253,11 @@ func (t *Tree) ResetReader(cfg node.Config, leaf Leaf, branch Branch, root node.
 	// (REQ-format-inline-threshold): stamped from the layout objects, so
 	// a config naming other layouts cannot skew T.
 	cfg.LeafType, cfg.BranchType = leaf.Type(), branch.Type()
+	t.inlineT = cfg.InlineThreshold()
+	cfg.InlineT = t.inlineT
 	t.cfg, t.leaf, t.branch, t.root = cfg, leaf, branch, root
 	t.bb, _ = branch.(BufferedBranch)
 	t.r, t.w = r, nil
-	t.inlineT = cfg.InlineThreshold()
 	t.runUnits = cfg.FrameUnits()
 	if t.sinkOwner != t {
 		t.sinkOwner = t
@@ -253,10 +265,15 @@ func (t *Tree) ResetReader(cfg node.Config, leaf Leaf, branch Branch, root node.
 		t.hintLoSink = t.onHintLo
 		t.hintHiSink = t.onHintHi
 		t.chainSink = t.onChainPage
+		t.judgedChainSink = t.onJudgedChainPage
 		t.visitKidSink = t.onVisitKid
 		t.boundSepSink = t.onBoundSep
 		t.rangeLeafSink = t.onRangeLeafEntry
 		t.rangeBranchSink = t.onRangeBranchSep
+		t.reloKeySink = t.relo.onKeyExt
+		t.reloValSink = t.relo.onValExt
+		t.reloKidSink = t.relo.onChild
+		t.reloLookup = t.relo.lookupRemap
 		t.dropFuncs = visitFuncs{
 			judge:   true,
 			keyExt:  t.retireKeyExtent,
@@ -315,6 +332,9 @@ func (t *Tree) ReleasePages() {
 		lv.arena = lv.arena[:0]
 	}
 	t.rbCur = nil
+	t.judgedIDs = t.judgedIDs[:0]
+	t.rootSep[0] = node.Sep{}
+	t.relo.releasePages()
 	t.wcValid = false
 	t.r, t.w = nil, nil
 }
@@ -729,7 +749,14 @@ func (t *Tree) typedPage(id node.UnitID, want byte) ([]byte, error) {
 // is one unit — never the tree's node-frame length — and verifies as a
 // one-unit frame (its digest trails the head unit).
 func (t *Tree) headPage(id node.UnitID) ([]byte, error) {
-	return t.typedFrame(id, 1, node.PageOverflowHead)
+	b, err := t.typedFrame(id, 1, node.PageOverflowHead)
+	if err != nil {
+		return nil, err
+	}
+	if !node.OverflowHeadReservedOK(b) {
+		return nil, fmt.Errorf("%w: page %d overflow head carries non-zero reserved bytes", ErrCorrupt, id)
+	}
+	return b, nil
 }
 
 // nodePage is page plus this tree's two legal node types: the declared
@@ -797,9 +824,9 @@ func (t *Tree) Get(key []byte) (val []byte, ok bool, err error) {
 // few percent on the box).
 func (t *Tree) getPlain(key []byte) (val []byte, ok bool, err error) {
 	if t.hintID != 0 && t.hintGen == t.gen && t.hintID != t.root && t.hintMiss < 2 {
-		v, ve, ok, absent := t.hintProbe(key)
+		v, ve, hasVE, ok, absent := t.hintProbe(key)
 		if ok {
-			if ve != nil {
+			if hasVE {
 				ext, err := t.extent(ve.Page, ve.Len)
 				if err != nil {
 					return nil, false, err
@@ -842,7 +869,7 @@ func (t *Tree) getPlain(key []byte) (val []byte, ok bool, err error) {
 				t.hintBounds = false
 			}
 			t.hintID, t.hintGen = id, t.gen
-			v, ve, ok, err := t.leaf.Search(&t.cfg, b, key, &t.kb, t.tcFn)
+			v, ve, hasVE, ok, err := t.leaf.Search(&t.cfg, b, key, &t.kb, t.tcFn)
 			if err != nil {
 				return nil, false, t.verdict(id, err)
 			}
@@ -852,7 +879,7 @@ func (t *Tree) getPlain(key []byte) (val []byte, ok bool, err error) {
 			if !ok {
 				return nil, false, nil
 			}
-			if ve != nil {
+			if hasVE {
 				ext, err := t.extent(ve.Page, ve.Len)
 				if err != nil {
 					return nil, false, err
@@ -879,33 +906,33 @@ func (t *Tree) getPlain(key []byte) (val []byte, ok bool, err error) {
 // verification is never marked verified, so the descent's own
 // Verify of the same frame repeats the check instead of dedup-
 // skipping it.
-func (t *Tree) hintProbe(key []byte) (val []byte, ve *node.ExtentRef, ok, absent bool) {
+func (t *Tree) hintProbe(key []byte) (val []byte, ve node.ExtentRef, hasVE, ok, absent bool) {
 	var b []byte
 	if t.cfg.Checksums || t.cfg.Encrypted {
 		var err error
 		b, err = t.r.Frame(t.hintID, t.runUnits)
 		if err != nil {
 			t.hintMiss++
-			return nil, nil, false, false
+			return nil, node.ExtentRef{}, false, false, false
 		}
 	} else {
 		b = t.r.Run(t.hintID, t.runUnits)
 	}
 	if b == nil || node.TypeOf(b) != t.leaf.Type() {
 		t.hintMiss++
-		return nil, nil, false, false
+		return nil, node.ExtentRef{}, false, false, false
 	}
-	v, ve, found, err := t.leaf.Search(&t.cfg, b, key, &t.kb, t.tcFn)
+	v, ve, hasVE, found, err := t.leaf.Search(&t.cfg, b, key, &t.kb, t.tcFn)
 	if err != nil {
 		// A verdict on the hinted page reports a miss like every other
 		// probe failure: the full descent re-reads the page and
 		// surfaces it.
 		t.hintMiss++
-		return nil, nil, false, false
+		return nil, node.ExtentRef{}, false, false, false
 	}
 	if err := t.checkTC(); err != nil {
 		t.hintMiss++
-		return nil, nil, false, false
+		return nil, node.ExtentRef{}, false, false, false
 	}
 	if found {
 		t.hintMiss = 0
@@ -914,17 +941,17 @@ func (t *Tree) hintProbe(key []byte) (val []byte, ve *node.ExtentRef, ok, absent
 			// hand: arm the containment bounds now.
 			t.extractHintBounds(b)
 		}
-		return v, ve, true, false
+		return v, ve, hasVE, true, false
 	}
 	if t.hintBounds &&
 		bytes.Compare(key, t.hintLo) >= 0 && bytes.Compare(key, t.hintHi) <= 0 {
 		// Contained and absent from the leaf: absent from the tree —
 		// the containment proof, and a hit for the streak.
 		t.hintMiss = 0
-		return nil, nil, false, true
+		return nil, node.ExtentRef{}, false, false, true
 	}
 	t.hintMiss++
-	return nil, nil, false, false
+	return nil, node.ExtentRef{}, false, false, false
 }
 
 func (t *Tree) onHintLo(k, _ []byte, ke *node.KeyExtentRef, _ *node.ExtentRef) {

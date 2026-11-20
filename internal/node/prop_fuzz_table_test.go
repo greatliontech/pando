@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"sort"
 	"testing"
@@ -241,16 +242,16 @@ func TestPropLeafStatefulAlgebra(t *testing.T) {
 			// Verify Search hits every resident key.
 			for _, k := range keys {
 				mv := model[k]
-				v, ve, ok, err := l.Search(cfg, page, mv.fullKey, &kb, tc)
+				v, ve, hasVE, ok, err := l.Search(cfg, page, mv.fullKey, &kb, tc)
 				if err != nil || !ok {
 					t.Fatalf("Search missed present key %x (err=%v)", mv.fullKey, err)
 				}
 				if mv.valExt != nil {
-					if ve == nil || *ve != *mv.valExt {
-						t.Fatalf("Search ValExt=%+v, want %+v", ve, mv.valExt)
+					if !hasVE || ve != *mv.valExt {
+						t.Fatalf("Search ValExt=(%v, %+v), want %+v", hasVE, ve, mv.valExt)
 					}
-				} else if !bytes.Equal(v, mv.val) {
-					t.Fatalf("Search inline val mismatch on %x", mv.fullKey)
+				} else if hasVE || !bytes.Equal(v, mv.val) {
+					t.Fatalf("Search inline val mismatch on %x (hasVE=%v)", mv.fullKey, hasVE)
 				}
 			}
 		}
@@ -362,7 +363,7 @@ func TestPropLeafStatefulAlgebra(t *testing.T) {
 				// Miss probe Search check.
 				probe := genEdgeKey(t, cfg, fmt.Sprintf("probe%d", step))
 				var kb []byte
-				_, _, ok, err := l.Search(cfg, page, probe, &kb, tc)
+				_, _, _, ok, err := l.Search(cfg, page, probe, &kb, tc)
 				if err != nil {
 					t.Fatalf("Search probe error: %v", err)
 				}
@@ -382,10 +383,14 @@ func TestPropLeafStatefulAlgebra(t *testing.T) {
 func TestPropBranchRoutingAndBufferedAlgebra(t *testing.T) {
 	rapid.Check(t, func(t *rapid.T) {
 		enc := rapid.Bool().Draw(t, "encrypted")
+		ps := rapid.SampledFrom([]int{4096, 8192, 16384, 65536}).Draw(t, "pageSize")
+		if testing.Short() && ps == 65536 && rapid.IntRange(0, 3).Draw(t, "thinBranch64k") != 0 {
+			ps = 4096
+		}
 		cfg := &Config{
-			PageSize:    rapid.SampledFrom([]int{4096, 8192}).Draw(t, "pageSize"),
+			PageSize:    ps,
 			GroupTarget: 4,
-			SuffixWidth: rapid.SampledFrom([]int{0, 4, 8}).Draw(t, "sfx"),
+			SuffixWidth: rapid.SampledFrom([]int{0, 4, 8, 13}).Draw(t, "sfx"),
 			InlineT:     rapid.SampledFrom([]int{32, 64}).Draw(t, "inlineT"),
 			Checksums:   !enc && rapid.Bool().Draw(t, "checksums"),
 			Encrypted:   enc,
@@ -476,18 +481,19 @@ func TestPropBranchRoutingAndBufferedAlgebra(t *testing.T) {
 				}
 			}
 
-			// Exercise BranchBuffered message append + spill + MergedRun newest-wins dedup.
+			// Exercise BranchBuffered message append + multi-page sidecar spill + MergedRun newest-wins dedup.
 			if bb, ok := br.(BranchBuffered); ok {
 				var sc Scratch
 				side := make([]byte, cfg.PageSize)
 				InitSidecar(cfg, side)
+				var sideOlder []byte
 				type latestMsg struct {
 					op  byte
 					val []byte
 				}
 				latest := map[string]latestMsg{}
 				spilled := false
-				nMsgs := rapid.IntRange(4, 24).Draw(t, "nMsgs")
+				nMsgs := rapid.IntRange(6, 36).Draw(t, "nMsgs")
 				for mIdx := 0; mIdx < nMsgs; mIdx++ {
 					mk := genEdgeKey(t, cfg, fmt.Sprintf("mk%d", mIdx))
 					op := byte(1) // opPut
@@ -495,7 +501,8 @@ func TestPropBranchRoutingAndBufferedAlgebra(t *testing.T) {
 					if rapid.IntRange(0, 3).Draw(t, fmt.Sprintf("mop%d", mIdx)) == 0 {
 						op = 2 // opDel
 					} else {
-						mv = []byte{byte(mIdx + 1), byte(len(mk))}
+						vLen := rapid.SampledFrom([]int{2, 64, 384}).Draw(t, fmt.Sprintf("mvl%d", mIdx))
+						mv = bytes.Repeat([]byte{byte(mIdx + 1)}, vLen)
 					}
 					msg := Msg{Op: op, Key: mk, Val: mv}
 					appended, err := bb.AppendMessage(cfg, page, msg)
@@ -504,12 +511,34 @@ func TestPropBranchRoutingAndBufferedAlgebra(t *testing.T) {
 					}
 					if !appended {
 						if !spilled {
-							bb.SetSidecar(cfg, page, side, 777)
+							ok, serr := bb.SetSidecar(cfg, page, side, 777)
+							if serr != nil {
+								t.Fatalf("SetSidecar: %v", serr)
+							}
+							if !ok {
+								break
+							}
 							spilled = true
 						}
 						spOK, serr := bb.SpillMessage(cfg, page, side, &sc, msg)
 						if serr != nil {
 							t.Fatalf("SpillMessage: %v", serr)
+						}
+						if !spOK && cfg.SpillDepth >= 2 && sideOlder == nil {
+							// Push current head sidecar down to sideOlder and link a fresh head sidecar!
+							sideOlder = side
+							side = make([]byte, cfg.PageSize)
+							InitSidecar(cfg, side)
+							if !SetSidecarNext(side, 777) {
+								t.Fatal("SetSidecarNext failed")
+							}
+							if ok, rerr := bb.RelinkSidecar(cfg, page, 778); !ok || rerr != nil {
+								t.Fatalf("RelinkSidecar: ok=%v err=%v", ok, rerr)
+							}
+							spOK, serr = bb.SpillMessage(cfg, page, side, &sc, msg)
+							if serr != nil {
+								t.Fatalf("SpillMessage on 2nd sidecar: %v", serr)
+							}
 						}
 						if !spOK {
 							break
@@ -525,7 +554,13 @@ func TestPropBranchRoutingAndBufferedAlgebra(t *testing.T) {
 					if err := ValidateSidecar(cfg, side); err != nil {
 						t.Fatalf("ValidateSidecar: %v", err)
 					}
-					chain = []ChainPage{{Buf: side}}
+					chain = append(chain, ChainPage{Buf: side})
+					if sideOlder != nil {
+						if err := ValidateSidecar(cfg, sideOlder); err != nil {
+							t.Fatalf("ValidateSidecar(older): %v", err)
+						}
+						chain = append(chain, ChainPage{Buf: sideOlder})
+					}
 				}
 				merged, err := bb.MergedRun(cfg, page, chain, &sc, nil)
 				if err != nil {
@@ -617,11 +652,11 @@ func FuzzNodeCorruptPageNoPanic(f *testing.F) {
 		checkReaderVerdicts := func() {
 			switch TypeOf(page) {
 			case PageLeafInterleaved:
-				_, _, _, err := LeafInterleaved{}.Search(cfg, page, []byte("k00010"), &kb, tc)
+				_, _, _, _, err := LeafInterleaved{}.Search(cfg, page, []byte("k00010"), &kb, tc)
 				checkVerdict("LeafInterleaved.Search", err)
 				checkVerdict("LeafInterleaved.DecodeAll", LeafInterleaved{}.DecodeAll(cfg, page, &kb, func(_, _ []byte, _ *KeyExtentRef, _ *ExtentRef) {}))
 			case PageLeafSegregated:
-				_, _, _, err := LeafSegregated{}.Search(cfg, page, []byte("k00010"), &kb, tc)
+				_, _, _, _, err := LeafSegregated{}.Search(cfg, page, []byte("k00010"), &kb, tc)
 				checkVerdict("LeafSegregated.Search", err)
 				checkVerdict("LeafSegregated.DecodeAll", LeafSegregated{}.DecodeAll(cfg, page, &kb, func(_, _ []byte, _ *KeyExtentRef, _ *ExtentRef) {}))
 			case PageBranchPlain:
@@ -738,7 +773,7 @@ func TestNodeKeyAndInlineTBoundaryTable(t *testing.T) {
 						}
 						var kb []byte
 						for _, e := range es {
-							_, _, ok, err := l.Search(cfg, page, e.Key, &kb, tc)
+							_, _, _, ok, err := l.Search(cfg, page, e.Key, &kb, tc)
 							if err != nil || !ok {
 								t.Fatalf("Search key len %d failed: ok=%v err=%v", len(e.Key), ok, err)
 							}
@@ -830,4 +865,49 @@ func TestLCPAndCompareLCPWordBoundaries(t *testing.T) {
 	if len(out) != 3 || out[0] != 0 || out[1] != 13 || out[2] != 9 {
 		t.Fatalf("AdjacentLCPs dirty reuse = %v, want [0 13 9]", out)
 	}
+}
+
+// FuzzOverflowHeadUntrustedBytes feeds untrusted byte slices and extreme uint64
+// content lengths into OverflowHeadReservedOK, ExtentLen, ExtentRunDigest,
+// VerifyRunDigest, ExtentFollowers, and ExtentRunUnits, proving zero panics and
+// strict REQ-format-overflow-head invariants.
+func FuzzOverflowHeadUntrustedBytes(f *testing.F) {
+	seedHead := make([]byte, 64)
+	seedHead[0] = PageOverflowHead
+	f.Add(seedHead, []byte("payload"), uint64(7))
+	f.Add([]byte{PageOverflowHead, 1, 0, 0, 0, 0, 0, 0}, []byte{}, uint64(0))
+	f.Add([]byte{PageOverflowHead}, []byte("x"), ^uint64(0))
+	f.Add([]byte{}, []byte{}, uint64(1<<50))
+
+	f.Fuzz(func(t *testing.T, head, content []byte, rawLen uint64) {
+		ok := OverflowHeadReservedOK(head)
+		wantOK := len(head) >= 8 && head[0] == PageOverflowHead &&
+			head[1] == 0 && head[2] == 0 && head[3] == 0 &&
+			head[4] == 0 && head[5] == 0 && head[6] == 0 && head[7] == 0
+		if ok != wantOK {
+			t.Fatalf("OverflowHeadReservedOK(%x) = %v, want %v", head, ok, wantOK)
+		}
+		if len(head) >= 24 {
+			_ = ExtentLen(head)
+			err := VerifyRunDigest(head, content)
+			if err != nil && (!errors.Is(err, ErrCorrupt) || !errors.Is(err, ErrDigest)) {
+				t.Fatalf("VerifyRunDigest error %v does not wrap ErrCorrupt+ErrDigest", err)
+			}
+		}
+		followers, fok := ExtentFollowers(rawLen)
+		units := ExtentRunUnits(rawLen)
+		if !fok {
+			if units != math.MaxInt/UnitSize {
+				t.Fatalf("ExtentFollowers(%d) overflowed (ok=false) but ExtentRunUnits=%d, want %d", rawLen, units, math.MaxInt/UnitSize)
+			}
+			return
+		}
+		if rawLen == 0 {
+			if followers != 0 || units != 1 {
+				t.Fatalf("rawLen=0 followers=%d units=%d, want (0, 1)", followers, units)
+			}
+		} else if followers < 1 || units != 1+followers {
+			t.Fatalf("rawLen=%d followers=%d units=%d mismatch", rawLen, followers, units)
+		}
+	})
 }

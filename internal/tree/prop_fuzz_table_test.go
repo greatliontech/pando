@@ -62,19 +62,24 @@ func TestPropTreeStatefulOracle(t *testing.T) {
 	rapid.Check(t, func(t *rapid.T) {
 		layouts := allTreeLayouts()
 		lc := layouts[rapid.IntRange(0, len(layouts)-1).Draw(t, "layout")]
-		expChoices := []int{0, 1, 2}
+		expChoices := []int{0, 1, 2, 3, 4}
 		if testing.Short() {
-			expChoices = []int{0, 1}
+			expChoices = []int{0, 1, 2}
 		}
 		exp := rapid.SampledFrom(expChoices).Draw(t, "exp")
+		if exp >= 3 && rapid.IntRange(0, 3).Draw(t, "thinBigExp") != 0 {
+			exp = rapid.IntRange(0, 1).Draw(t, "fallbackExp")
+		}
 		sfxW := rapid.SampledFrom([]int{0, 1, 4, 8, 13}).Draw(t, "sfxW")
 		inlineTChoice := rapid.SampledFrom([]int{36, 48}).Draw(t, "inlineT")
+		enc := rapid.Bool().Draw(t, "encrypted")
 		cfg := node.Config{
 			PageSize:     node.UnitSize << exp,
 			GroupTarget:  rapid.SampledFrom([]int{1, 2, 4, 16}).Draw(t, "groupTarget"),
 			SuffixWidth:  sfxW,
 			InlineT:      inlineTChoice,
-			Checksums:    rapid.Bool().Draw(t, "checksums"),
+			Checksums:    !enc && rapid.Bool().Draw(t, "checksums"),
+			Encrypted:    enc,
 			BufferFence:  rapid.Bool().Draw(t, "fence"),
 			SpillDepth:   rapid.IntRange(0, 2).Draw(t, "spillDepth"),
 			DrainFullest: rapid.Bool().Draw(t, "drainFullest"),
@@ -84,11 +89,11 @@ func TestPropTreeStatefulOracle(t *testing.T) {
 		wt := NewWriter(cfg, lc.leaf, lc.branch, 0, mp, nil)
 		oracle := map[string][]byte{}
 
-		nSteps := rapid.IntRange(12, 32).Draw(t, "steps")
+		nSteps := rapid.IntRange(14, 34).Draw(t, "steps")
 		for step := 0; step < nSteps; step++ {
-			op := rapid.IntRange(0, 7).Draw(t, fmt.Sprintf("op%d", step))
+			op := rapid.IntRange(0, 8).Draw(t, fmt.Sprintf("op%d", step))
 			switch op {
-			case 0, 1, 2:
+			case 0, 1:
 				k := genTreeKey(t, cfg.InlineThreshold(), sfxW, fmt.Sprintf("pk%d", step))
 				vLen := rapid.SampledFrom([]int{0, 1, 12, cfg.InlineThreshold(), cfg.InlineThreshold() + 9, 4300}).Draw(t, fmt.Sprintf("vl%d", step))
 				if testing.Short() && vLen > 512 {
@@ -99,6 +104,32 @@ func TestPropTreeStatefulOracle(t *testing.T) {
 					t.Fatalf("%s Put(%x): %v", lc.name, k, err)
 				}
 				oracle[string(k)] = v
+
+			case 2, 8:
+				// Multi-key burst to force multi-level leaf/branch splits and sidecar spills/drains!
+				burst := rapid.IntRange(8, 28).Draw(t, fmt.Sprintf("burst%d", step))
+				if testing.Short() && burst > 14 {
+					burst = 14
+				}
+				for b := 0; b < burst; b++ {
+					var k []byte
+					if b%5 == 0 {
+						k = genTreeKey(t, cfg.InlineThreshold(), sfxW, fmt.Sprintf("bk%d_%d", step, b))
+					} else {
+						k = fmt.Appendf(nil, "burst/%02d/%03d", (step+b)%16, step*32+b)
+						if sfxW > 0 {
+							sfx := make([]byte, sfxW)
+							sfx[0] = byte((step + b) * 17)
+							sfx[len(sfx)-1] = byte(b)
+							k = append(k, sfx...)
+						}
+					}
+					v := bytes.Repeat([]byte{byte(step + b + 1)}, 96)
+					if err := wt.Put(k, v); err != nil {
+						t.Fatalf("%s burst Put(%x): %v", lc.name, k, err)
+					}
+					oracle[string(k)] = v
+				}
 
 			case 3:
 				k := genTreeKey(t, cfg.InlineThreshold(), sfxW, fmt.Sprintf("dk%d", step))
@@ -196,7 +227,11 @@ func TestPropTreeStatefulOracle(t *testing.T) {
 						t.Fatalf("%s SeekLT(%x)=%v, want %v (err=%v)", lc.name, probe, got, wantValid, c.Err())
 					}
 				}
-				for mv := 0; mv < 8 && wantValid; mv++ {
+				maxMoves := 24
+				if testing.Short() {
+					maxMoves = 12
+				}
+				for mv := 0; mv < maxMoves && wantValid; mv++ {
 					wantK := sortedKeys[pos]
 					if string(c.Key()) != wantK {
 						t.Fatalf("%s cursor step %d key=%x, want %x", lc.name, mv, c.Key(), wantK)
@@ -342,12 +377,15 @@ func TestPropEstimateSpanMonotonicityAndBounds(t *testing.T) {
 	rapid.Check(t, func(t *rapid.T) {
 		layouts := allTreeLayouts()
 		lc := layouts[rapid.IntRange(0, len(layouts)-1).Draw(t, "layout")]
+		sfxW := rapid.SampledFrom([]int{0, 4, 8, 13}).Draw(t, "sfx")
 		cfg := node.Config{
 			PageSize:    4096,
 			GroupTarget: rapid.SampledFrom([]int{2, 4, 16}).Draw(t, "gt"),
-			SuffixWidth: rapid.SampledFrom([]int{0, 8}).Draw(t, "sfx"),
+			SuffixWidth: sfxW,
 			InlineT:     48,
 			Checksums:   true,
+			BufferFence: rapid.Bool().Draw(t, "fence"),
+			SpillDepth:  rapid.IntRange(0, 1).Draw(t, "spill"),
 		}
 		mp := newMemPager()
 		wt := NewWriter(cfg, lc.leaf, lc.branch, 0, mp, nil)
@@ -356,11 +394,36 @@ func TestPropEstimateSpanMonotonicityAndBounds(t *testing.T) {
 		if testing.Short() && nEntries > 80 {
 			nEntries = 60
 		}
+		skewed := rapid.Bool().Draw(t, "skewed")
 		val := bytes.Repeat([]byte{'v'}, 48)
 		for i := 0; i < nEntries; i++ {
-			k := fmt.Appendf(nil, "k/%04d/%08d", i*3, i)
+			var k []byte
+			switch {
+			case i%17 == 1:
+				// Overflow key (> InlineT) to exercise KeyExt separator bounds in EstimateSpan!
+				k = append(bytes.Repeat([]byte{'O'}, 52), fmt.Appendf(nil, "%04d", i)...)
+			case skewed && i%2 == 0:
+				k = fmt.Appendf(nil, "cluster/0000/%08d", i)
+			default:
+				k = fmt.Appendf(nil, "k/%04d/%08d", i*3, i)
+			}
+			if sfxW > 0 {
+				k = append(k, make([]byte, sfxW)...)
+			}
 			if err := wt.Put(k, val); err != nil {
 				t.Fatal(err)
+			}
+		}
+		// Leave pending buffered Deletes/Puts on buffered branches when nEntries > 4!
+		if nEntries > 4 && lc.branch.Type() == node.PageBranchSegBuffer {
+			for d := 0; d < 3; d++ {
+				dk := fmt.Appendf(nil, "k/%04d/%08d", d*3, d)
+				if sfxW > 0 {
+					dk = append(dk, make([]byte, sfxW)...)
+				}
+				if _, err := wt.Delete(dk); err != nil {
+					t.Fatal(err)
+				}
 			}
 		}
 		mp.commitAll()
@@ -680,6 +743,39 @@ func TestTreeBoundaryAndGateTable(t *testing.T) {
 			}
 			if !errors.Is(c2.Err(), ErrCorrupt) {
 				t.Fatalf("plain SeekLT err=%v, want ErrCorrupt", c2.Err())
+			}
+		})
+
+		// 5. Non-zero Reserved[1:8] on 0x06 overflow head is rejected with ErrCorrupt+ErrStructure
+		// on both Tree.Get (headPage) and Tree.CompactStep (judgedExtent).
+		t.Run(lc.name+"/overflow-head-nonzero-reserved", func(t *testing.T) {
+			mp := newMemPager()
+			ocfg := node.Config{PageSize: 4096, GroupTarget: 4, Checksums: false}
+			wt := NewWriter(ocfg, lc.leaf, lc.branch, 0, mp, nil)
+			if err := wt.Put([]byte("big"), bytes.Repeat([]byte{'V'}, 5000)); err != nil {
+				t.Fatal(err)
+			}
+			mp.commitAll()
+			patched := false
+			for id := node.UnitID(1); id < mp.next; id++ {
+				u := mp.arenaAt(id)
+				if len(u) >= 8 && u[0] == node.PageOverflowHead {
+					u[2] = 0x40
+					patched = true
+					break
+				}
+			}
+			if !patched {
+				t.Fatal("failed to find 0x06 overflow head unit")
+			}
+			rd := NewReader(ocfg, lc.leaf, lc.branch, wt.Root(), mp)
+			if _, _, err := rd.Get([]byte("big")); !errors.Is(err, ErrCorrupt) || !errors.Is(err, node.ErrStructure) {
+				t.Fatalf("Get on overflow head with Reserved[2]!=0 got %v, want ErrCorrupt+ErrStructure", err)
+			}
+			wtMaint := NewWriter(ocfg, lc.leaf, lc.branch, wt.Root(), mp, nil)
+			_, _, merr := wtMaint.Relocate(1, 8, func(int, int, int) bool { return true })
+			if !errors.Is(merr, ErrCorrupt) || !errors.Is(merr, node.ErrStructure) {
+				t.Fatalf("Relocate on overflow head with Reserved[2]!=0 got %v, want ErrCorrupt+ErrStructure", merr)
 			}
 		})
 	}

@@ -26,7 +26,9 @@ import (
 //	[13]    Policy u8       flush-policy bits
 //	[14]    SpillDepth u8   sidecar chain bound (0 = no sidecar)
 //	[15]    NodeSizeExp u8  node-size exponent (node = unit x 2^exp)
-const regRecordSize = 16
+// RegRecordSize is the fixed 16-byte wire length of a registry record.
+const RegRecordSize = 16
+const regRecordSize = RegRecordSize
 
 // MaxNodeSizeExp is the structural exponent cap: node size is bounded
 // by the u16 in-node offset domain (64 KiB) over the fixed 4 KiB unit
@@ -53,25 +55,31 @@ const (
 	policyKnown             = PolicyFence | PolicyDrainFullest
 )
 
+// EncodeRegRecordInto writes r into dst and returns dst[:]. An exponent
+// beyond the structural cap is a caller bug and panics.
+func EncodeRegRecordInto(dst *[RegRecordSize]byte, r RegRecord) []byte {
+	if r.NodeSizeExp > MaxNodeSizeExp {
+		panic(fmt.Sprintf("tree: registry record with node-size exponent %d beyond the structural cap %d", r.NodeSizeExp, MaxNodeSizeExp))
+	}
+	le.PutUint64(dst[0:], uint64(r.Root))
+	le.PutUint16(dst[8:], r.SuffixWidth)
+	dst[10] = r.GroupTarget
+	dst[11] = r.LeafType
+	dst[12] = r.BranchType
+	dst[13] = r.Policy
+	dst[14] = r.SpillDepth
+	dst[15] = r.NodeSizeExp
+	return dst[:]
+}
+
 // EncodeRegRecord renders r into its 16-byte wire form. An exponent
 // beyond the structural cap is a caller bug and panics: the engine
 // validates geometry before any record reaches the wire, and a
 // silently written record the decoder must refuse would strand the
 // tree.
 func EncodeRegRecord(r RegRecord) []byte {
-	if r.NodeSizeExp > MaxNodeSizeExp {
-		panic(fmt.Sprintf("tree: registry record with node-size exponent %d beyond the structural cap %d", r.NodeSizeExp, MaxNodeSizeExp))
-	}
-	b := make([]byte, regRecordSize)
-	le.PutUint64(b[0:], uint64(r.Root))
-	le.PutUint16(b[8:], r.SuffixWidth)
-	b[10] = r.GroupTarget
-	b[11] = r.LeafType
-	b[12] = r.BranchType
-	b[13] = r.Policy
-	b[14] = r.SpillDepth
-	b[15] = r.NodeSizeExp
-	return b
+	var b [RegRecordSize]byte
+	return append([]byte(nil), EncodeRegRecordInto(&b, r)...)
 }
 
 // DecodeRegRecord parses a registry entry.

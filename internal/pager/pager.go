@@ -190,11 +190,13 @@ type Pager struct {
 	slab       [][]byte                 // dirty buffers of the open batch
 	exempt     map[node.UnitID]struct{} // overflow followers: no trailing page digest
 	exemptPeak int
-	extHeads   []node.UnitID         // overflow heads of the open batch
-	retired    []node.UnitID         // pages the batch unreferenced (feeds the retired-page log)
-	pool       [slabClasses][][]byte // recycled power-of-two slab buffers (1..16 units; contents undefined)
-	shardPool  []*Shard              // recycled parallel-apply shards (committer-confined)
-	commitIDs  []node.UnitID         // reusable sorted writeback unit-id scratch
+	extHeads       []node.UnitID         // overflow heads of the open batch
+	retired        []node.UnitID         // pages the batch unreferenced (feeds the retired-page log)
+	pool           [slabClasses][][]byte // recycled power-of-two slab buffers (1..16 units; contents undefined)
+	extraSlabs     [][]byte              // bounded cache of recycled non-power-of-two / >16-unit slab buffers
+	extraSlabBytes int
+	shardPool      []*Shard      // recycled parallel-apply shards (committer-confined)
+	commitIDs      []node.UnitID // reusable sorted writeback unit-id scratch
 
 	// batchAllocs records every allocation of the open batch in order —
 	// the only allocation record valid under reuse, where allocated ids
@@ -317,12 +319,18 @@ type Pager struct {
 	gateValid   bool
 	gateAnchor  uint64
 	gatePins    []uint64
-	pendingRPL  *rplUpdate
-	rplRetire   []node.UnitID
-	rplFree     []node.UnitID
-	rplBatch    []rplEntry
-	rplEntries  []rplEntry
-	quarantined atomic.Uint64 // read and reset off the write path
+	pendingRPL     *rplUpdate
+	rplNext        []rplSeg
+	rplTailBuf     [2][]rplEntry
+	rplTailIdx     int
+	rplTailUsesBuf bool
+	rplRetire      []node.UnitID
+	rplFree        []node.UnitID
+	rplBatch       []rplEntry
+	rplEntries     []rplEntry
+	defragCounts   []int
+	slotBuf        [file.EncryptedSlotSize]byte
+	quarantined    atomic.Uint64 // read and reset off the write path
 	reusedUnits uint64
 
 	// Maintenance state. step is the current maintenance step's
@@ -896,18 +904,42 @@ func slabPoolCap(cls int) int {
 	return 2048 >> cls
 }
 
+const (
+	maxExtraSlabSlots = 16
+	maxExtraSlabItem  = 4 << 20  // 4 MiB max single non-power-of-two slab
+	maxExtraSlabTotal = 16 << 20 // 16 MiB max retained non-power-of-two slabs per Pager
+)
+
 // takeSlabLocked pops a pooled buffer of n units when available.
 // Caller holds allocMu when shards are live.
 func (p *Pager) takeSlabLocked(n int) []byte {
 	cls := slabClass(n)
-	if cls < 0 || len(p.pool[cls]) == 0 {
+	if cls >= 0 {
+		if len(p.pool[cls]) == 0 {
+			return nil
+		}
+		last := len(p.pool[cls]) - 1
+		b := p.pool[cls][last]
+		p.pool[cls][last] = nil
+		p.pool[cls] = p.pool[cls][:last]
+		return b
+	}
+	wantBytes := n * UnitSize
+	if wantBytes <= 0 || wantBytes > maxExtraSlabItem {
 		return nil
 	}
-	last := len(p.pool[cls]) - 1
-	b := p.pool[cls][last]
-	p.pool[cls][last] = nil
-	p.pool[cls] = p.pool[cls][:last]
-	return b
+	for i := len(p.extraSlabs) - 1; i >= 0; i-- {
+		if len(p.extraSlabs[i]) == wantBytes {
+			b := p.extraSlabs[i]
+			last := len(p.extraSlabs) - 1
+			p.extraSlabs[i] = p.extraSlabs[last]
+			p.extraSlabs[last] = nil
+			p.extraSlabs = p.extraSlabs[:last]
+			p.extraSlabBytes -= wantBytes
+			return b
+		}
+	}
+	return nil
 }
 
 // finishSlab prepares a buffer returned by takeSlabLocked (or allocates
@@ -931,10 +963,16 @@ func (p *Pager) putSlab(b []byte) {
 		return
 	}
 	cls := slabClass(len(b) / UnitSize)
-	if cls < 0 || len(p.pool[cls]) >= slabPoolCap(cls) {
+	if cls >= 0 {
+		if len(p.pool[cls]) < slabPoolCap(cls) {
+			p.pool[cls] = append(p.pool[cls], b)
+		}
 		return
 	}
-	p.pool[cls] = append(p.pool[cls], b)
+	if len(b) <= maxExtraSlabItem && len(p.extraSlabs) < maxExtraSlabSlots && p.extraSlabBytes+len(b) <= maxExtraSlabTotal {
+		p.extraSlabs = append(p.extraSlabs, b)
+		p.extraSlabBytes += len(b)
+	}
 }
 
 // register enters an allocated run into the batch state and hands back
@@ -1273,7 +1311,7 @@ func (p *Pager) RollbackTo(sp Savepoint) {
 	// capture. The capture is the raw pool with its invariant
 	// metadata; restoring both verbatim reproduces the Save-time
 	// state exactly.
-	p.freePool = append(p.freePool[:0:0], sp.pool...)
+	p.freePool = append(p.freePool[:0], sp.pool...)
 	p.poolLo, p.poolSorted, p.poolDirtyN, p.poolDeadN = sp.poolLo, sp.poolSorted, sp.poolDirtyN, sp.poolDeadN
 	p.poolMaxRun = sp.poolMaxRun
 	// The cursor restore un-pulls the rolled-back work's blocked
@@ -1762,7 +1800,7 @@ func (p *Pager) servableSubranges(first node.UnitID, count int, f func(s, e node
 	if hi > p.highWater {
 		hi = p.highWater
 	}
-	for lo := first; lo < hi; {
+	for lo := max(first, metaUnits); lo < hi; {
 		s, e := p.maintServable(lo, hi)
 		if s >= e {
 			return
@@ -2104,8 +2142,7 @@ func (p *Pager) sealAndWriteEncrypted() error {
 // same (already sacrificed) slot — lastSlot advances only on success.
 func (p *Pager) writeSlot(m file.Meta) error {
 	target := 1 - p.lastSlot
-	var slotBuf [file.EncryptedSlotSize]byte
-	buf := slotBuf[:file.SlotEncodedSize(p.cipher)]
+	buf := p.slotBuf[:file.SlotEncodedSize(p.cipher)]
 	if err := file.EncodeMetaSlot(buf, target, m, p.cipher); err != nil {
 		return err
 	}
@@ -2311,7 +2348,7 @@ func (p *Pager) Abort() {
 			delete(p.allocSeqs, a.first+node.UnitID(i))
 		}
 	}
-	p.blocked = nil
+	p.blocked = p.blocked[:0]
 	p.blockedUsed = 0
 	// The batch's takes retract whole: the chain is unchanged, the
 	// targets are still listed, and their durable markers were never

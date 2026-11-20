@@ -217,7 +217,7 @@ func BenchmarkDNS(b *testing.B) {
 		qs := dnsBuildQueries(rand.New(rand.NewPCG(7, 9)), nHosts, 4096)
 		b.ResetTimer()
 		b.ReportAllocs()
-		for i := 0; i < b.N; i++ {
+		for i := 0; b.Loop(); i++ {
 			q := &qs[i&4095]
 			if err := db.View(func(tx *Tx) error {
 				tr, err := tx.Tree(zone)
@@ -262,7 +262,7 @@ func BenchmarkDNS(b *testing.B) {
 		}
 		b.ResetTimer()
 		b.ReportAllocs()
-		for i := 0; i < b.N; i++ {
+		for i := 0; b.Loop(); i++ {
 			if err := db.View(func(tx *Tx) error {
 				tr, err := tx.Tree(zone)
 				if err != nil {
@@ -280,9 +280,10 @@ func BenchmarkDNS(b *testing.B) {
 	})
 	b.Run("axfr", func(b *testing.B) {
 		db, zone := dnsZoneDB(b, nHosts)
+		b.ReportAllocs()
 		b.ResetTimer()
 		var entries int
-		for i := 0; i < b.N; i++ {
+		for b.Loop() {
 			entries = 0
 			if err := db.View(func(tx *Tx) error {
 				tr, err := tx.Tree(zone)
@@ -320,7 +321,15 @@ func BenchmarkDNS(b *testing.B) {
 // A bare prefix sorts before any suffixed key, so SeekGE(K) lands on
 // K's newest version with no separator byte.
 func pdbKey(buf []byte, logical uint32, hlc uint64) []byte {
-	buf = fmt.Appendf(buf[:0], "acct/%08x/doc", logical)
+	const hexDigits = "0123456789abcdef"
+	buf = append(buf[:0], "acct/"...)
+	var h8 [8]byte
+	for i := 7; i >= 0; i-- {
+		h8[i] = hexDigits[logical&0xf]
+		logical >>= 4
+	}
+	buf = append(buf, h8[:]...)
+	buf = append(buf, "/doc"...)
 	var s [12]byte
 	binary.BigEndian.PutUint64(s[:8], ^hlc)
 	binary.BigEndian.PutUint32(s[8:], ^uint32(0))
@@ -401,10 +410,11 @@ func BenchmarkProtodbApply(b *testing.B) {
 					payload[i] = byte(i)
 				}
 				hlc := uint64(1) << 40
-				var keyBuf []byte
+				var keyBuf [32]byte
+				iters := 0
 				b.ResetTimer()
 				b.ReportAllocs()
-				for i := 0; i < b.N; i++ {
+				for b.Loop() {
 					if err := db.Update(func(tx *Tx) error {
 						tr, err := tx.Tree("kv")
 						if err != nil {
@@ -412,8 +422,8 @@ func BenchmarkProtodbApply(b *testing.B) {
 						}
 						for e := 0; e < entriesPerBatch; e++ {
 							hlc++
-							keyBuf = pdbKey(keyBuf, rng.Uint32N(keySpace), hlc)
-							if err := tr.Put(keyBuf, payload); err != nil {
+							k := pdbKey(keyBuf[:0], rng.Uint32N(keySpace), hlc)
+							if err := tr.Put(k, payload); err != nil {
 								return err
 							}
 						}
@@ -421,9 +431,10 @@ func BenchmarkProtodbApply(b *testing.B) {
 					}); err != nil {
 						b.Fatal(err)
 					}
+					iters++
 				}
 				b.StopTimer()
-				b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N)/entriesPerBatch, "ns/entry")
+				b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(max(1, iters)*entriesPerBatch), "ns/entry")
 			})
 		}
 	}
@@ -481,7 +492,7 @@ func BenchmarkProtodbRead(b *testing.B) {
 			}
 			b.ResetTimer()
 			b.ReportAllocs()
-			for i := 0; i < b.N; i++ {
+			for i := 0; b.Loop(); i++ {
 				if err := db.View(func(tx *Tx) error {
 					tr, err := tx.Tree("kv")
 					if err != nil {
@@ -503,7 +514,7 @@ func BenchmarkProtodbRead(b *testing.B) {
 // BenchmarkProtodbReverse: the WithReverse scan shape — one SeekLT
 // then a descending run of Prev steps per op, over the same
 // version-churned matrix as BenchmarkProtodbRead. The buffered
-// backward step is the merge cursor's stateless form; this bench
+// backward step is the merge cursor's incremental in-leaf form; this bench
 // prices it against the plain tree.
 //
 //gofresh:pure
@@ -558,7 +569,7 @@ func BenchmarkProtodbReverse(b *testing.B) {
 			b.ResetTimer()
 			b.ReportAllocs()
 			total := 0
-			for i := 0; i < b.N; i++ {
+			for i := 0; b.Loop(); i++ {
 				if err := db.View(func(tx *Tx) error {
 					tr, err := tx.Tree("kv")
 					if err != nil {

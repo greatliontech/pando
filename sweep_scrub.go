@@ -288,6 +288,8 @@ func (db *DB) Scrub() (ScrubReport, error) {
 		regLeaf, regBranch := tree.RegistryLayouts()
 		regCfg := tree.RegistryConfig(db.p.Checksums(), db.p.Encrypted())
 		var kb []byte
+		var scrubT tree.Tree
+		defer scrubT.ReleasePages()
 		var rootErr error
 		err := reg.ReachRecords(
 			func(id node.UnitID, units int) error {
@@ -340,9 +342,8 @@ func (db *DB) Scrub() (ScrubReport, error) {
 						rep.Faults = append(rep.Faults, ScrubFault{Err: fmt.Errorf("tree %q: %w", r.name, err)})
 						continue
 					}
-					var t tree.Tree
-					ent.reader(&t, rec.Root, tx.r)
-					scrubTree(&t)
+					ent.reader(&scrubT, rec.Root, tx.r)
+					scrubTree(&scrubT)
 				}
 			},
 			func(id node.UnitID, err error) bool {

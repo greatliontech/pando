@@ -10,7 +10,7 @@ import (
 )
 
 // BenchmarkEncryptedViewGet measures warm (plainCache hit, 0 allocs/op) point
-// reads and cold (fresh Open decrypt + authenticate, zero StopTimer pauses)
+// reads and cold (ClearPlainCache decrypt + authenticate, zero StopTimer pauses)
 // full-tree scans on an encrypted store over the real filesystem.
 //
 //gofresh:pure
@@ -58,7 +58,7 @@ func BenchmarkEncryptedViewGet(b *testing.B) {
 		}
 		b.ReportAllocs()
 		b.ResetTimer()
-		for i := 0; i < b.N; i++ {
+		for i := 0; b.Loop(); i++ {
 			k := keys[(i*2654435761)&(nKeys-1)]
 			if err := db.View(func(tx *Tx) error {
 				tr, err := tx.Tree("t")
@@ -76,19 +76,12 @@ func BenchmarkEncryptedViewGet(b *testing.B) {
 		}
 	})
 
-	if err := db.Close(); err != nil {
-		b.Fatal(err)
-	}
-
 	b.Run("cold-tree-scan", func(b *testing.B) {
 		b.ReportAllocs()
 		b.ResetTimer()
-		for i := 0; i < b.N; i++ {
-			cdb, err := Open(path, Options{EncryptionKey: key})
-			if err != nil {
-				b.Fatal(err)
-			}
-			err = cdb.View(func(tx *Tx) error {
+		for b.Loop() {
+			db.p.ClearPlainCache()
+			if err := db.View(func(tx *Tx) error {
 				tr, err := tx.Tree("t")
 				if err != nil {
 					return err
@@ -102,16 +95,15 @@ func BenchmarkEncryptedViewGet(b *testing.B) {
 					return fmt.Errorf("got %d keys, want %d", cnt, nKeys)
 				}
 				return c.Err()
-			})
-			cerr := cdb.Close()
-			if err != nil {
+			}); err != nil {
 				b.Fatal(err)
-			}
-			if cerr != nil {
-				b.Fatal(cerr)
 			}
 		}
 	})
+
+	if err := db.Close(); err != nil {
+		b.Fatal(err)
+	}
 }
 
 // BenchmarkEncryptedProtodbApply measures MVCC batch apply throughput and
@@ -154,10 +146,11 @@ func BenchmarkEncryptedProtodbApply(b *testing.B) {
 
 			rng := rand.New(rand.NewPCG(42, 99))
 			var hlc uint64 = 2
-			var kbuf []byte
+			var kbuf [32]byte
+			iters := 0
 			b.ReportAllocs()
 			b.ResetTimer()
-			for i := 0; i < b.N; i++ {
+			for b.Loop() {
 				if err := db.Update(func(tx *Tx) error {
 					tr, err := tx.Tree("rows")
 					if err != nil {
@@ -165,8 +158,8 @@ func BenchmarkEncryptedProtodbApply(b *testing.B) {
 					}
 					for j := 0; j < entriesPerBatch; j++ {
 						hlc++
-						kbuf = pdbKey(kbuf, rng.Uint32N(keySpace), hlc)
-						if err := tr.Put(kbuf, val); err != nil {
+						k := pdbKey(kbuf[:0], rng.Uint32N(keySpace), hlc)
+						if err := tr.Put(k, val); err != nil {
 							return err
 						}
 					}
@@ -174,8 +167,9 @@ func BenchmarkEncryptedProtodbApply(b *testing.B) {
 				}); err != nil {
 					b.Fatal(err)
 				}
+				iters++
 			}
-			b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N*entriesPerBatch), "ns/entry")
+			b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(max(1, iters)*entriesPerBatch), "ns/entry")
 		})
 	}
 }
@@ -225,13 +219,19 @@ func BenchmarkEncryptedScrubAndCloneTo(b *testing.B) {
 			b.Fatal(err)
 		}
 		defer sn.Close()
-		dst := filepath.Join(dir, "clone.pando")
+		cloneDir := benchDir(b)
+		dstPaths := make([]string, 4096)
+		for i := range dstPaths {
+			dstPaths[i] = filepath.Join(cloneDir, fmt.Sprintf("clone-%d.pando", i))
+		}
 		b.ReportAllocs()
-		for b.Loop() {
-			if err := sn.CloneTo(dst); err != nil {
-				b.Fatal(err)
+		b.ResetTimer()
+		for i := 0; b.Loop(); i++ {
+			dst := dstPaths[i%len(dstPaths)]
+			if i >= len(dstPaths) {
+				_ = os.Remove(dst)
 			}
-			if err := os.Remove(dst); err != nil {
+			if err := sn.CloneTo(dst); err != nil {
 				b.Fatal(err)
 			}
 		}

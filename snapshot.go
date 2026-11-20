@@ -39,10 +39,11 @@ type Snapshot struct {
 // Snapshot pins the newest committed state and returns the handle.
 // Refused, at once, once Close has begun (REQ-reclaim-close-drain).
 func (db *DB) Snapshot() (*Snapshot, error) {
-	if !db.gate.enter() {
+	gidx, ok := db.gate.enter()
+	if !ok {
 		return nil, ErrClosed
 	}
-	defer db.gate.exit()
+	defer db.gate.exit(gidx)
 	if err := db.p.Faulted(); err != nil {
 		return nil, err
 	}

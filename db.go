@@ -3,6 +3,7 @@ package pando
 import (
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"sync"
 	"sync/atomic"
 
@@ -157,6 +158,7 @@ type DB struct {
 	// persistent batch transaction, reset per batch.
 	cat         atomic.Pointer[catalog]
 	viewPool    sync.Pool
+	updatePool  sync.Pool
 	writeTx     *Tx
 	groupTxs    []*Tx // committer-confined parallel-apply transaction pool
 	groupShards []*pager.Shard
@@ -201,11 +203,11 @@ type DB struct {
 	treeUnits   map[string]*tree.UnitCounters
 	regUnits    tree.UnitCounters
 
-	// gate orders Update senders and live Views against Close: both
-	// enter it (Update for the send, View for the whole closure —
-	// borrowed slices reference the mapping, and Close unmaps it),
-	// Close shuts it.
-	gate closeGate
+	// gate orders Update senders and live Views against Close across
+	// cache-line-isolated stripes: both enter it (Update for the send,
+	// View for the whole closure — borrowed slices reference the mapping,
+	// and Close unmaps it), Close shuts it.
+	gate stripedCloseGate
 
 	stats dbStats
 }
@@ -267,7 +269,7 @@ func createWithVFS(path string, opt Options, vfs pager.VFS, init func(*Tx) error
 		if fn == nil {
 			fn = func(*Tx) error { return nil }
 		}
-		if werr = db.enqueue(&update{fn: fn, first: true, done: make(chan struct{})}); werr != nil {
+		if werr = db.enqueueFirst(fn); werr != nil {
 			return werr
 		}
 		if opt.Anchored {
@@ -323,6 +325,13 @@ func newDB(p *pager.Pager) (*DB, error) {
 		closing: make(chan struct{}),
 	}
 	db.viewPool.New = func() any { return &Tx{} }
+	db.updatePool.New = func() any {
+		return &update{
+			pooled:   true,
+			scopeBuf: make([]string, 0, 4),
+			done:     make(chan struct{}, 1),
+		}
+	}
 	db.writeTx = &Tx{}
 	p.SnapshotPublish(db.committed.Store)
 	if p.LeakPending() {
@@ -372,10 +381,11 @@ func (db *DB) Close() error {
 // Borrowed slices returned by reads are valid until fn returns; Close
 // waits for live Views before unmapping. fn must not call Close.
 func (db *DB) View(fn func(*Tx) error) error {
-	if !db.gate.enter() {
+	gidx, ok := db.gate.enter()
+	if !ok {
 		return ErrClosed
 	}
-	defer db.gate.exit()
+	defer db.gate.exit(gidx)
 	if err := db.p.Faulted(); err != nil {
 		return err
 	}
@@ -427,10 +437,68 @@ func pinSnapWith(committed *atomic.Pointer[pager.Snap], hook func()) (*pager.Sna
 	}
 }
 
-// closeGate is the read-held closure gate the engine and every public
-// Snapshot close through: readers enter non-blocking so nested acquisitions
-// under a pending shut refuse immediately rather than deadlocking
-// (REQ-reclaim-close-drain).
+const closeGateStripes = 32
+
+type closeGateStripe struct {
+	mu  sync.RWMutex
+	pad [64]byte
+}
+
+// stripedCloseGate shards the database's read-held closure gate across
+// cache-line-padded RWMutex stripes so concurrent View/Update admission
+// avoids shared readerCount cache-line contention while Close still drains
+// all active readers without deadlocking nested Views (REQ-reclaim-close-drain).
+type stripedCloseGate struct {
+	closing atomic.Bool
+	closed  atomic.Bool
+	shutMu  sync.Mutex
+	_       [64]byte
+	stripes [closeGateStripes]closeGateStripe
+}
+
+func (g *stripedCloseGate) enter() (int, bool) {
+	idx := int(rand.Uint64() & (closeGateStripes - 1))
+	if !g.stripes[idx].mu.TryRLock() {
+		return 0, false
+	}
+	if g.closing.Load() {
+		g.stripes[idx].mu.RUnlock()
+		return 0, false
+	}
+	return idx, true
+}
+
+func (g *stripedCloseGate) exit(idx int) {
+	g.stripes[idx].mu.RUnlock()
+}
+
+func (g *stripedCloseGate) shut(onShut func()) bool {
+	g.shutMu.Lock()
+	defer g.shutMu.Unlock()
+	if g.closed.Load() {
+		return false
+	}
+	// Arm closing before acquiring stripe write locks so a nested View
+	// inside an active View on another stripe refuses immediately instead
+	// of deadlocking.
+	g.closing.Store(true)
+	for i := range g.stripes {
+		g.stripes[i].mu.Lock()
+	}
+	g.closed.Store(true)
+	if onShut != nil {
+		onShut()
+	}
+	for i := range g.stripes {
+		g.stripes[i].mu.Unlock()
+	}
+	return true
+}
+
+// closeGate is the compact single-mutex read-held closure gate used by
+// individual Snapshot handles: readers enter non-blocking so nested
+// acquisitions under a pending shut refuse immediately rather than
+// deadlocking (REQ-reclaim-close-drain).
 type closeGate struct {
 	mu     sync.RWMutex
 	closed bool

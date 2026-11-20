@@ -208,7 +208,7 @@ func FuzzTailComparePark(f *testing.F) {
 			}
 			var parked error
 			var kb []byte
-			_, _, _, err := l.Search(cfg, page, probeFull, &kb, makeTC(&parked))
+			_, _, _, _, err := l.Search(cfg, page, probeFull, &kb, makeTC(&parked))
 			if err != nil || !errors.Is(parked, errFault) {
 				t.Fatalf("%s Search on badID failed to park err: structErr=%v parked=%v", leafName(l), err, parked)
 			}

@@ -475,7 +475,7 @@ func (t *Tree) splitLeaf(leafID node.UnitID, page []byte, e node.Entry, rightEdg
 			if t.leaf.Build(cfg, page, ents[:1]) != 1 {
 				return seps, 0, nil, false, fmt.Errorf("%w: leaf split: singleton left entry failed to build", ErrCorrupt)
 			}
-			sep, err := t.separator(ents[0], ents[1])
+			sep, err := t.splitSeparator(ents[0], ents[1])
 			if err != nil {
 				return seps, 0, nil, false, err
 			}
@@ -492,7 +492,7 @@ func (t *Tree) splitLeaf(leafID node.UnitID, page []byte, e node.Entry, rightEdg
 			if t.leaf.Build(cfg, rbuf, ents[n-1:]) != 1 {
 				return seps, 0, nil, false, fmt.Errorf("%w: leaf split: singleton right entry failed to build", ErrCorrupt)
 			}
-			sep, err := t.separator(ents[n-2], ents[n-1])
+			sep, err := t.splitSeparator(ents[n-2], ents[n-1])
 			if err != nil {
 				return seps, 0, nil, false, err
 			}
@@ -514,11 +514,11 @@ func (t *Tree) splitLeaf(leafID node.UnitID, page []byte, e node.Entry, rightEdg
 		if err := t.buildLeafDense(rbuf, ents[insertIdx+1:], t.clipScratch); err != nil {
 			return seps, 0, nil, false, err
 		}
-		sep0, err := t.separator(ents[insertIdx-1], ents[insertIdx])
+		sep0, err := t.splitSeparator(ents[insertIdx-1], ents[insertIdx])
 		if err != nil {
 			return seps, 0, nil, false, err
 		}
-		sep1, err := t.separator(ents[insertIdx], ents[insertIdx+1])
+		sep1, err := t.splitSeparator(ents[insertIdx], ents[insertIdx+1])
 		if err != nil {
 			return seps, 0, nil, false, err
 		}
@@ -535,7 +535,7 @@ func (t *Tree) splitLeaf(leafID node.UnitID, page []byte, e node.Entry, rightEdg
 	if t.leaf.Build(&t.splitCfg, rbuf, ents[k:]) != n-k {
 		return seps, 0, nil, false, fmt.Errorf("%w: leaf split: feasible right pivot failed to build", ErrCorrupt)
 	}
-	sep, err := t.separator(ents[k-1], ents[k])
+	sep, err := t.splitSeparator(ents[k-1], ents[k])
 	if err != nil {
 		return seps, 0, nil, false, err
 	}
@@ -764,6 +764,16 @@ func (t *Tree) balancedPivot(ents []node.Entry, kmin, kmax int) int {
 // separator longer than the inline threshold gets its own extent —
 // never a shared reference with the leaf entry, which must stay the
 // extent's sole referent.
+func (t *Tree) splitSeparator(a, b node.Entry) (node.Sep, error) {
+	idx := t.sepIdx & 1
+	t.sepIdx++
+	sep, err := t.separatorInto(t.sepBuf[idx], a, b)
+	if err == nil && cap(sep.Key) > cap(t.sepBuf[idx]) {
+		t.sepBuf[idx] = sep.Key[:0]
+	}
+	return sep, err
+}
+
 func (t *Tree) separator(a, b node.Entry) (node.Sep, error) {
 	return t.separatorInto(nil, a, b)
 }
@@ -915,7 +925,10 @@ func (t *Tree) pushSep(path []level, li int, s node.Sep) (deep bool, err error) 
 	}
 	if li < 0 {
 		id, buf := t.allocNode(kindBranch)
-		if t.branch.Build(&t.cfg, buf, []node.Sep{s}, t.root) != 1 {
+		t.rootSep[0] = s
+		built := t.branch.Build(&t.cfg, buf, t.rootSep[:], t.root)
+		t.rootSep[0] = node.Sep{}
+		if built != 1 {
 			return true, fmt.Errorf("%w: single separator does not fit an empty branch", ErrCorrupt)
 		}
 		if err := t.recomputeBranchBounds(id, buf); err != nil {
@@ -1169,7 +1182,7 @@ func (t *Tree) contains(key []byte) (bool, error) {
 			return false, err
 		}
 		if isLeaf {
-			_, _, ok, err := t.leaf.Search(&t.cfg, b, key, &t.kb, t.tcFn)
+			_, _, _, ok, err := t.leaf.Search(&t.cfg, b, key, &t.kb, t.tcFn)
 			if err != nil {
 				return false, t.verdict(id, err)
 			}

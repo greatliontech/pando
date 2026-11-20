@@ -59,7 +59,7 @@ func (t *Tree) getBuffered(key []byte) (val []byte, ok bool, err error) {
 			return nil, false, err
 		}
 		if isLeaf {
-			v, ve, ok, err := t.leaf.Search(&t.cfg, b, key, &t.kb, t.tcFn)
+			v, ve, hasVE, ok, err := t.leaf.Search(&t.cfg, b, key, &t.kb, t.tcFn)
 			if err != nil {
 				return nil, false, t.verdict(id, err)
 			}
@@ -69,7 +69,7 @@ func (t *Tree) getBuffered(key []byte) (val []byte, ok bool, err error) {
 			if !ok {
 				return nil, false, nil
 			}
-			if ve != nil {
+			if hasVE {
 				ext, err := t.extent(ve.Page, ve.Len)
 				if err != nil {
 					return nil, false, err
@@ -481,18 +481,24 @@ func (t *Tree) chain(head node.UnitID) ([]node.ChainPage, error) {
 	return t.chainScratch, err
 }
 
+func (t *Tree) onJudgedChainPage(sid node.UnitID, _ []byte) bool {
+	t.judgedIDs = append(t.judgedIDs, sid)
+	return true
+}
+
 // judgedChain is chain for a walk whose outcome retires by the chain's
 // page names — the drain's disposal, the range delete's: every frame
 // is copied and judged (judgedSidecar) before its link is read, so a
 // link rotted after its frame's verification names no page to a
 // retirement. Only the ids come back; one scratch serves every frame.
 func (t *Tree) judgedChain(head node.UnitID) ([]node.UnitID, error) {
-	var out []node.UnitID
-	err := t.walkChain(head, chainHooks{judge: true, page: func(sid node.UnitID, _ []byte) bool {
-		out = append(out, sid)
-		return true
-	}})
-	return out, err
+	t.judgedIDs = t.judgedIDs[:0]
+	sink := t.judgedChainSink
+	if sink == nil {
+		sink = t.onJudgedChainPage
+	}
+	err := t.walkChain(head, chainHooks{judge: true, page: sink})
+	return t.judgedIDs, err
 }
 
 // chainHooks shapes one walk of a sidecar chain (walkChain): the

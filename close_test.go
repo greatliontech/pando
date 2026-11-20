@@ -188,10 +188,25 @@ func TestCloseWaitsForViews(t *testing.T) {
 	<-inView
 	closed := make(chan struct{})
 	go func() { db.Close(); close(closed) }()
+	deadline := time.Now().Add(5 * time.Second)
+	for !db.gate.closing.Load() {
+		if time.Now().After(deadline) {
+			t.Fatal("Close never armed db.gate.closing")
+		}
+		time.Sleep(time.Millisecond)
+	}
 	select {
 	case <-closed:
 		t.Fatal("Close returned under a live View")
 	case <-time.After(100 * time.Millisecond):
+	}
+	// While Close is blocked waiting on the outer View's stripe, repeated
+	// nested/concurrent View attempts across all stripes must refuse with
+	// ErrClosed immediately via TryRLock / closing without deadlocking!
+	for attempt := 0; attempt < 256; attempt++ {
+		if err := db.View(func(*Tx) error { return nil }); !errors.Is(err, ErrClosed) {
+			t.Fatalf("View under pending Close = %v, want ErrClosed", err)
+		}
 	}
 	close(release)
 	<-viewDone

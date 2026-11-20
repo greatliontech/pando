@@ -794,7 +794,7 @@ func BenchmarkEstimateSpan(b *testing.B) {
 			hi := keys[3*len(keys)/4]
 			b.ResetTimer()
 			b.ReportAllocs()
-			for i := 0; i < b.N; i++ {
+			for b.Loop() {
 				if _, err := rd.EstimateSpan(lo, hi); err != nil {
 					b.Fatal(err)
 				}
@@ -832,7 +832,7 @@ func BenchmarkSuffixScan(b *testing.B) {
 				c := rd.Cursor()
 				b.ResetTimer()
 				b.ReportAllocs()
-				for i := 0; i < b.N; i++ {
+				for b.Loop() {
 					c.Reset(rd)
 					c.SetSuffixBounds(lo, hi)
 					n := 0
@@ -844,11 +844,27 @@ func BenchmarkSuffixScan(b *testing.B) {
 					}
 				}
 			})
+			b.Run("filtered-reverse", func(b *testing.B) {
+				c := rd.Cursor()
+				b.ResetTimer()
+				b.ReportAllocs()
+				for b.Loop() {
+					c.Reset(rd)
+					c.SetSuffixBounds(lo, hi)
+					n := 0
+					for ok := c.Last(); ok; ok = c.Prev() {
+						n++
+					}
+					if n != 100 || c.Err() != nil {
+						b.Fatalf("n=%d err=%v", n, c.Err())
+					}
+				}
+			})
 			b.Run("full-scan", func(b *testing.B) {
 				c := rd.Cursor()
 				b.ResetTimer()
 				b.ReportAllocs()
-				for i := 0; i < b.N; i++ {
+				for b.Loop() {
 					c.Reset(rd)
 					n := 0
 					for ok := c.First(); ok; ok = c.Next() {

@@ -26,9 +26,9 @@ type Leaf interface {
 	// sizing, no page written; lcps is node.AdjacentLCPs(es) or nil.
 	Fit(c *node.Config, es []node.Entry, lcps []int) int
 	// Search returns the entry stored under key: an inline value, or a
-	// value-extent reference. Slices borrow the page; kb is the caller's
-	// key-reconstruction buffer.
-	Search(c *node.Config, page []byte, key []byte, kb *[]byte, tc node.TailCompare) (val []byte, ve *node.ExtentRef, ok bool, err error)
+	// value-extent reference (hasVE true). Slices borrow the page; kb is
+	// the caller's key-reconstruction buffer.
+	Search(c *node.Config, page []byte, key []byte, kb *[]byte, tc node.TailCompare) (val []byte, ve node.ExtentRef, hasVE bool, ok bool, err error)
 	// Insert splices e into sorted position; false (page unchanged) when
 	// it does not fit. e.Key must be absent and full-length.
 	Insert(c *node.Config, page []byte, sc *node.Scratch, e node.Entry, tc node.TailCompare) (bool, error)
