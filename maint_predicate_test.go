@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"fmt"
 	"os"
+	"runtime"
+	"sync"
 	"testing"
 
 	"github.com/greatliontech/pando/internal/node"
@@ -109,6 +111,7 @@ func TestAccelerationSchedule(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer snap.Close()
 	for i := 0; i < 3; i++ {
 		if err := db.Update(func(tx *Tx) error {
 			tr, err := tx.Tree("t0")
@@ -435,5 +438,347 @@ func TestForceCompletionRecordsRotation(t *testing.T) {
 	// path's rule, and the two must not swap).
 	if db.defragRot != wantBase {
 		t.Fatalf("slice-cap recording landed at %d, want the base %d exactly", db.defragRot, wantBase)
+	}
+}
+
+// runMaintTickWithBacklogAfterPairs advances maintTick across exact
+// pairsBeforeBacklog (compactStep, defragStep) pairs (4 batches per
+// non-skipped live-circuit pair) and plants two foreground writes in
+// writeq before the final Checkpoint batch returns so WritePressure's
+// Backlog is strictly positive across every possible goroutine
+// schedule when maintTick evaluates its extra-pair loop condition.
+func runMaintTickWithBacklogAfterPairs(t *testing.T, db *DB, opt MaintenanceOptions, tickN, pairsBeforeBacklog int, scoped []string) {
+	t.Helper()
+	enqueueStall := func() (started <-chan struct{}, release func(), done <-chan struct{}) {
+		st := make(chan struct{})
+		gate := make(chan struct{})
+		dn := make(chan struct{})
+		go func() {
+			defer close(dn)
+			_ = db.Update(func(*Tx) error {
+				close(st)
+				<-gate
+				return nil
+			})
+		}()
+		var once sync.Once
+		return st, func() { once.Do(func() { close(gate) }) }, dn
+	}
+
+	baseSteps := db.stats.maintSteps.Load()
+	curRelease, curDone := stallCommitter(db)
+	tickDone := make(chan struct{})
+	go func() {
+		defer close(tickDone)
+		db.maintTick(opt, tickN)
+	}()
+
+	totalBatches := 4 * pairsBeforeBacklog
+	holdingTreeMu := false
+	wait := func(cond func() bool, what string) {
+		for !cond() {
+			select {
+			case <-tickDone:
+				if holdingTreeMu {
+					db.treeUnitsMu.Unlock()
+				}
+				curRelease()
+				t.Fatalf("maintTick exited early before step (%s)", what)
+			default:
+			}
+			runtime.Gosched()
+		}
+	}
+	for step := 1; step <= totalBatches; step++ {
+		wait(func() bool { return db.WritePressure().Backlog >= 2 }, fmt.Sprintf("step %d/%d backlog>=2", step, totalBatches))
+		if len(db.writeq) == 1 {
+			midStarted, midRelease, midDone := enqueueStall()
+			for len(db.writeq) < 2 {
+				runtime.Gosched()
+			}
+			curRelease()
+			<-curDone
+			<-midStarted
+			curRelease, curDone = midRelease, midDone
+		}
+		if step < totalBatches {
+			if step%4 == 0 {
+				// Pair boundary: let this pair's final Checkpoint return
+				// with WritePressure().Backlog == 0 so maintTick enters
+				// the next accelerated pair, then catch that pair's
+				// compactStep.Update inside tx.Tree on treeUnitsMu.
+				wantSteps := baseSteps + uint64(2*(step/4)+1)
+				db.treeUnitsMu.Lock()
+				holdingTreeMu = true
+				curRelease()
+				<-curDone
+				wait(func() bool { return db.stats.maintSteps.Load() >= wantSteps }, fmt.Sprintf("pair %d compactStep", step/4+1))
+				nextStarted, nextRelease, nextDone := enqueueStall()
+				for len(db.writeq) < 1 {
+					runtime.Gosched()
+				}
+				holdingTreeMu = false
+				db.treeUnitsMu.Unlock()
+				<-nextStarted
+				curRelease, curDone = nextRelease, nextDone
+				step++ // compactStep.Update of the new pair just completed
+				continue
+			}
+			nextStarted, nextRelease, nextDone := enqueueStall()
+			for len(db.writeq) < 1 {
+				runtime.Gosched()
+			}
+			curRelease()
+			<-curDone
+			<-nextStarted
+			curRelease, curDone = nextRelease, nextDone
+			continue
+		}
+
+		// Final batch of pair pairsBeforeBacklog is currently held inside
+		// runBatch by curRelease. Queue two foreground writes (the first
+		// gated until maintTick exits) before releasing curRelease so
+		// len(writeq) + applying >= 1 holds even across preemption between
+		// channel receive and applying.Add(1) in committer().
+		fgStarted := make(chan struct{})
+		holdGate := make(chan struct{})
+		fgErrs := make(chan error, 2)
+		submitFG := func(fn func(*Tx) error) {
+			if scoped != nil {
+				fgErrs <- db.UpdateScoped(scoped, fn)
+				return
+			}
+			fgErrs <- db.Update(fn)
+		}
+		go submitFG(func(tx *Tx) error {
+			close(fgStarted)
+			<-holdGate
+			if len(scoped) > 0 {
+				tr, err := tx.Tree(scoped[0])
+				if err != nil {
+					return err
+				}
+				return tr.Put([]byte("fg"), []byte("1"))
+			}
+			return nil
+		})
+		for len(db.writeq) < 1 {
+			runtime.Gosched()
+		}
+		go submitFG(func(tx *Tx) error {
+			if len(scoped) > 0 {
+				tr, err := tx.Tree(scoped[0])
+				if err != nil {
+					return err
+				}
+				return tr.Put([]byte("fg"), []byte("2"))
+			}
+			return nil
+		})
+		for len(db.writeq) < 2 {
+			runtime.Gosched()
+		}
+		curRelease()
+		<-curDone
+		<-fgStarted
+		for {
+			select {
+			case <-tickDone:
+				goto yielded
+			default:
+			}
+			if db.WritePressure().Backlog > 2 {
+				// maintTick failed to yield and submitted a further step
+				// (either sitting in writeq or co-batched into applying);
+				// release holdGate so the caller's step-count assertion
+				// fails immediately rather than deadlocking until test timeout.
+				break
+			}
+			runtime.Gosched()
+		}
+	yielded:
+		close(holdGate)
+		<-tickDone
+		for i := 0; i < 2; i++ {
+			if err := <-fgErrs; err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+}
+
+// TestMaintTickYieldsAccelerationUnderWriteBacklog pins foreground
+// write-backlog yielding in maintTick (REQ-maint-loop):
+//  1. The tick's initial step pair always runs, then yields at i == 1
+//     without decrementing remaining accelQuota when Update backlog is
+//     present.
+//  2. Foreground UpdateScoped backlog arriving mid-burst after two
+//     pairs stops further pairs while preserving remaining accelQuota,
+//     which a subsequent idle maintTick drains completely.
+//  3. Mid-tick TakeLaggingReleased arming under backlog preserves the
+//     full maintAccelQuota untouched.
+//  4. Explicit CompactStep and DefragStep calls remain unaffected.
+func TestMaintTickYieldsAccelerationUnderWriteBacklog(t *testing.T) {
+	db, _ := openTemp(t, Options{})
+	defer db.Close()
+
+	// Seed a fragmented tree large enough that a small budget (4) keeps
+	// its defrag circuit in flight across all ticks below, plus a
+	// disjoint tree for UpdateScoped foreground writers.
+	big := make([]byte, 3000)
+	if err := db.Update(func(tx *Tx) error {
+		if _, err := tx.CreateTree("fg", TreeConfig{}); err != nil {
+			return err
+		}
+		tr, err := tx.CreateTree("frag", TreeConfig{})
+		if err != nil {
+			return err
+		}
+		for i := 0; i < 1600; i++ {
+			if err := tr.Put([]byte(fmt.Sprintf("k/%06d", i)), big); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Update(func(tx *Tx) error {
+		tr, err := tx.Tree("frag")
+		if err != nil {
+			return err
+		}
+		for i := 0; i < 1600; i += 2 {
+			if _, err := tr.Delete([]byte(fmt.Sprintf("k/%06d", i))); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.DefragStep(4); err != nil {
+		t.Fatal(err)
+	}
+	if db.defrag == nil {
+		t.Fatal("fixture: defrag circuit did not start")
+	}
+
+	// 1. Pre-armed accelQuota = 5 with unscoped Update backlog after
+	//    the initial pair: exactly 1 pair (2 steps) runs and quota 4
+	//    remains preserved.
+	db.sched.accelQuota = 5
+	before := db.Stats().MaintSteps
+	runMaintTickWithBacklogAfterPairs(t, db, MaintenanceOptions{CompactBudget: 4}, 1, 1, nil)
+	if got := db.Stats().MaintSteps - before; got != 2 {
+		t.Fatalf("initial-pair yield ran %d steps, want 2", got)
+	}
+	if db.sched.accelQuota != 4 {
+		t.Fatalf("accelQuota after initial-pair yield = %d, want 4", db.sched.accelQuota)
+	}
+	if db.defrag == nil {
+		t.Fatal("fixture: circuit finished prematurely after case 1")
+	}
+
+	// 2. Mid-burst UpdateScoped arrival after 2 pairs with quota = 5:
+	//    2 pairs (4 steps) run, quota 3 survives, and the next idle
+	//    tick drains all 3 preserved pairs (6 steps) to quota 0.
+	db.sched.accelQuota = 5
+	before = db.Stats().MaintSteps
+	runMaintTickWithBacklogAfterPairs(t, db, MaintenanceOptions{CompactBudget: 4}, 2, 2, []string{"fg"})
+	if got := db.Stats().MaintSteps - before; got != 4 {
+		t.Fatalf("mid-burst yield ran %d steps, want 4", got)
+	}
+	if db.sched.accelQuota != 3 {
+		t.Fatalf("accelQuota after mid-burst yield = %d, want 3", db.sched.accelQuota)
+	}
+	if db.defrag == nil {
+		t.Fatal("fixture: circuit finished prematurely after case 2 yield")
+	}
+
+	before = db.Stats().MaintSteps
+	db.maintTick(MaintenanceOptions{CompactBudget: 4}, 3)
+	if got := db.Stats().MaintSteps - before; got != 6 {
+		t.Fatalf("idle drain tick ran %d steps, want 6", got)
+	}
+	if db.sched.accelQuota != 0 {
+		t.Fatalf("accelQuota after idle drain = %d, want 0", db.sched.accelQuota)
+	}
+	if db.defrag == nil {
+		t.Fatal("fixture: circuit finished prematurely after case 2 drain")
+	}
+
+	// 3. Mid-tick TakeLaggingReleased arming with entry accelQuota == 0
+	//    under foreground backlog: initial unaccelerated pair arms
+	//    maintAccelQuota and i == 1 yields immediately, preserving the
+	//    entire maintAccelQuota.
+	snap, err := db.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer snap.Close()
+	for i := 0; i < 3; i++ {
+		if err := db.UpdateScoped([]string{"fg"}, func(tx *Tx) error {
+			tr, err := tx.Tree("fg")
+			if err != nil {
+				return err
+			}
+			return tr.Put([]byte(fmt.Sprintf("lag/%d", i)), []byte("v"))
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	snap.Close()
+	if err := db.UpdateScoped([]string{"fg"}, func(tx *Tx) error {
+		tr, err := tx.Tree("fg")
+		if err != nil {
+			return err
+		}
+		return tr.Put([]byte("lag/after"), []byte("v"))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	db.sched.accelQuota = 0
+	db.stats.maintIdle.Store(false)
+	before = db.Stats().MaintSteps
+	runMaintTickWithBacklogAfterPairs(t, db, MaintenanceOptions{CompactBudget: 4}, 4, 1, []string{"fg"})
+	if got := db.Stats().MaintSteps - before; got != 2 {
+		t.Fatalf("mid-tick arming yield ran %d steps, want 2", got)
+	}
+	if db.sched.accelQuota != maintAccelQuota {
+		t.Fatalf("accelQuota after mid-tick arming yield = %d, want %d", db.sched.accelQuota, maintAccelQuota)
+	}
+
+	// 4. Explicit CompactStep / DefragStep calls neither consult nor
+	//    consume accelQuota even when submitted behind write backlog.
+	rel, done := stallCommitter(db)
+	explicitErrs := make(chan error, 2)
+	go func() {
+		_, err := db.CompactStep(4)
+		explicitErrs <- err
+	}()
+	go func() {
+		_, err := db.DefragStep(4)
+		explicitErrs <- err
+	}()
+	for len(db.writeq) < 2 {
+		runtime.Gosched()
+	}
+	rel()
+	<-done
+	for i := 0; i < 2; i++ {
+		if err := <-explicitErrs; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if db.sched.accelQuota != maintAccelQuota {
+		t.Fatalf("explicit maintenance mutated accelQuota: got %d, want %d", db.sched.accelQuota, maintAccelQuota)
+	}
+
+	// Drain the circuit cleanly before Close.
+	for i := 0; i < 800 && db.defrag != nil; i++ {
+		if _, err := db.DefragStep(4); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

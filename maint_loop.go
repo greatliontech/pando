@@ -114,7 +114,9 @@ func (db *DB) maintTick(opt MaintenanceOptions, n int) {
 			db.sched.accelQuota--
 		}
 		ok := pair(acc)
-		for i := 1; ok && i < maintAccelFactor && db.sched.accelQuota > 0; i++ {
+		// Yield extra burst pairs under foreground write backlog
+		// (REQ-maint-loop) without spending remaining accelQuota.
+		for i := 1; ok && i < maintAccelFactor && db.sched.accelQuota > 0 && db.WritePressure().Backlog == 0; i++ {
 			db.sched.accelQuota--
 			ok = pair(true)
 		}

@@ -173,8 +173,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-maint-loop"
-  content_hash: "6201e4a0fb57ef909c590bccd21758d9536b10d3fef82989aa438738495b4be1"
-  source_hash: "8481ad7e68acbea8c53c86f6365b10570e63a5368dacfa7d28b81dcd37a09771"
+  content_hash: "64f80f77490997a88764ddb3355c036bab14aa7e8a4cd7f17f9094f8c072d6df"
+  source_hash: "dc247a2415b2587a62b8bf8a9273dea3f5c4fc3924f8da135b689146761c7e4c"
   backend: "go"
   symbol: "github.com/greatliontech/pando.TestAccelerationSchedule"
   role: BINDING_ROLE_TESTS
@@ -183,8 +183,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-maint-loop"
-  content_hash: "6201e4a0fb57ef909c590bccd21758d9536b10d3fef82989aa438738495b4be1"
-  source_hash: "8481ad7e68acbea8c53c86f6365b10570e63a5368dacfa7d28b81dcd37a09771"
+  content_hash: "64f80f77490997a88764ddb3355c036bab14aa7e8a4cd7f17f9094f8c072d6df"
+  source_hash: "dc247a2415b2587a62b8bf8a9273dea3f5c4fc3924f8da135b689146761c7e4c"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/pager.TestLaggingReleaseLatch"
   role: BINDING_ROLE_TESTS
@@ -223,8 +223,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-maint-loop"
-  content_hash: "6201e4a0fb57ef909c590bccd21758d9536b10d3fef82989aa438738495b4be1"
-  source_hash: "8481ad7e68acbea8c53c86f6365b10570e63a5368dacfa7d28b81dcd37a09771"
+  content_hash: "64f80f77490997a88764ddb3355c036bab14aa7e8a4cd7f17f9094f8c072d6df"
+  source_hash: "dc247a2415b2587a62b8bf8a9273dea3f5c4fc3924f8da135b689146761c7e4c"
   backend: "go"
   symbol: "github.com/greatliontech/pando.TestDefragCadenceBootstrapOnly"
   role: BINDING_ROLE_TESTS
@@ -429,4 +429,24 @@ bindings {
   symbol: "github.com/greatliontech/pando/internal/pager.TestMaintCanAllocMultiUnitFrameSlots"
   role: BINDING_ROLE_TESTS
   shape_hash: "095f701360067e3d693e6db0723811348e4df2414d11f5f2574a0158867789ea"
+}
+
+bindings {
+  requirement_id: "REQ-maint-loop"
+  content_hash: "64f80f77490997a88764ddb3355c036bab14aa7e8a4cd7f17f9094f8c072d6df"
+  source_hash: "dc247a2415b2587a62b8bf8a9273dea3f5c4fc3924f8da135b689146761c7e4c"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.DB.maintTick"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "f5b557635621fe5268f4fec697c813a7283b45dc2ce5134aa6d8f5787eed44b0"
+}
+
+bindings {
+  requirement_id: "REQ-maint-loop"
+  content_hash: "64f80f77490997a88764ddb3355c036bab14aa7e8a4cd7f17f9094f8c072d6df"
+  source_hash: "dc247a2415b2587a62b8bf8a9273dea3f5c4fc3924f8da135b689146761c7e4c"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestMaintTickYieldsAccelerationUnderWriteBacklog"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "6624fc7eedd038d41a94f2ebe2101e751c938585e62a185d52c1ae5bc9d97914"
 }
