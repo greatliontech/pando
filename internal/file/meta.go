@@ -209,10 +209,10 @@ func EncodeMetaSlot(dst []byte, slotIdx int, m Meta, c *Cipher) error {
 	m.Flags |= FlagEncrypted
 	m.Flags &^= FlagChecksums
 
-	sc := getAEADScratch()
-	gcm, err := c.nextSealNonceInto(&sc.nonce)
+	sc := c.getScratch()
+	gcm, err := c.aead.NextNonce(&sc.nonce)
 	if err != nil {
-		putAEADScratch(sc)
+		c.putScratch(sc)
 		return err
 	}
 
@@ -238,7 +238,7 @@ func EncodeMetaSlot(dst []byte, slotIdx int, m Meta, c *Cipher) error {
 	copy(dst[112:136], sc.nonce[:])
 	copy(dst[136:152], sc.sealed[48:64])
 	clear(sc.plain[:])
-	putAEADScratch(sc)
+	c.putScratch(sc)
 	le.PutUint64(dst[72:80], encryptedMetaDigest(dst))
 	return nil
 }
@@ -269,18 +269,18 @@ func (c *Cipher) openMeta(slotIdx byte, src []byte) (Meta, error) {
 	version := le.Uint32(src[8:12])
 	unitSize := le.Uint32(src[12:16])
 	flags := le.Uint64(src[64:72])
-	sc := getAEADScratch()
+	sc := c.getScratch()
 	aad := c.putMetaAAD(&sc.aad, slotIdx, flags, unitSize, version)
 	copy(sc.sealed[0:48], src[16:64])
 	copy(sc.sealed[48:64], src[136:152])
-	if _, err := c.xaesOpen(sc.plain[:0], src[112:136], sc.sealed[:], aad); err != nil {
+	if _, err := c.aead.Open(sc.plain[:0], src[112:136], sc.sealed[:], aad); err != nil {
 		clear(sc.plain[:])
-		putAEADScratch(sc)
+		c.putScratch(sc)
 		return Meta{}, ErrTamperedMeta
 	}
 	if le.Uint32(sc.plain[44:48]) != 0 || flags&^(FlagEncrypted|FlagLeakPending) != 0 {
 		clear(sc.plain[:])
-		putAEADScratch(sc)
+		c.putScratch(sc)
 		return Meta{}, ErrMetaStructure
 	}
 	m := Meta{
@@ -295,7 +295,7 @@ func (c *Cipher) openMeta(slotIdx byte, src []byte) (Meta, error) {
 		Flags:       flags,
 	}
 	clear(sc.plain[:])
-	putAEADScratch(sc)
+	c.putScratch(sc)
 	return m, nil
 }
 

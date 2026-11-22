@@ -2,11 +2,14 @@ package file
 
 import (
 	"bytes"
+	"crypto/hmac"
+	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"testing"
 
+	"github.com/greatliontech/xaes"
 	"pgregory.net/rapid"
 )
 
@@ -30,23 +33,14 @@ func TestXAES256GCMOfficialC2SPVectors(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantK1 := mustHex(t, "e531954aca063d5b8d9c47a47d4cc6f0")
-	if !bytes.Equal(c1.k1[:], wantK1) {
-		t.Fatalf("vector 1 K1 = %x, want %x", c1.k1, wantK1)
-	}
 	nonce1 := []byte("ABCDEFGHIJKLMNOPQRSTUVWX")
-	kx1 := c1.deriveSubkey(nonce1[:12])
-	wantKX1 := mustHex(t, "c8612c9ed53fe43e8e005b828a1631a0bbcb6ab2f46514ec4f439fcfd0fa969b")
-	if !bytes.Equal(kx1[:], wantKX1) {
-		t.Fatalf("vector 1 KX = %x, want %x", kx1, wantKX1)
-	}
 	plain1 := []byte("XAES-256-GCM")
 	wantCT1 := mustHex(t, "ce546ef63c9cc60765923609b33a9a1974e96e52daf2fcf7075e2271")
-	gotCT1 := c1.xaesSeal(nil, nonce1, plain1, nil)
+	gotCT1 := c1.aead.SealWithNonce(nil, nonce1, plain1, nil)
 	if !bytes.Equal(gotCT1, wantCT1) {
 		t.Fatalf("vector 1 ciphertext = %x, want %x", gotCT1, wantCT1)
 	}
-	dec1, err := c1.xaesOpen(nil, nonce1, gotCT1, nil)
+	dec1, err := c1.aead.Open(nil, nonce1, gotCT1, nil)
 	if err != nil || !bytes.Equal(dec1, plain1) {
 		t.Fatalf("vector 1 open = (%q, %v), want %q", dec1, err, plain1)
 	}
@@ -59,16 +53,16 @@ func TestXAES256GCMOfficialC2SPVectors(t *testing.T) {
 	}
 	aad2 := []byte("c2sp.org/XAES-256-GCM")
 	wantCT2 := mustHex(t, "986ec1832593df5443a179437fd083bf3fdb41abd740a21f71eb769d")
-	gotCT2 := c2.xaesSeal(nil, nonce1, plain1, aad2)
+	gotCT2 := c2.aead.SealWithNonce(nil, nonce1, plain1, aad2)
 	if !bytes.Equal(gotCT2, wantCT2) {
 		t.Fatalf("vector 2 ciphertext = %x, want %x", gotCT2, wantCT2)
 	}
-	dec2, err := c2.xaesOpen(nil, nonce1, gotCT2, aad2)
+	dec2, err := c2.aead.Open(nil, nonce1, gotCT2, aad2)
 	if err != nil || !bytes.Equal(dec2, plain1) {
 		t.Fatalf("vector 2 open = (%q, %v), want %q", dec2, err, plain1)
 	}
-	if _, err := c2.xaesOpen(nil, nonce1, gotCT2, []byte("wrong-aad")); !errors.Is(err, ErrAuthFailed) {
-		t.Fatalf("wrong AAD err = %v, want ErrAuthFailed", err)
+	if _, err := c2.aead.Open(nil, nonce1, gotCT2, []byte("wrong-aad")); !errors.Is(err, xaes.ErrOpen) {
+		t.Fatalf("wrong AAD err = %v, want xaes.ErrOpen", err)
 	}
 }
 
@@ -123,6 +117,51 @@ func TestKeyValidationBoundaryTable(t *testing.T) {
 	got, idx, _, err := RecoverStore(slot[:], make([]byte, EncryptedSlotSize), savedKey)
 	if err != nil || idx != 0 || got != want {
 		t.Fatalf("RecoverStore after caller key zeroing = (%+v, %d, %v), want (%+v, 0, nil)", got, idx, err, want)
+	}
+
+	// Pin wire-level domain strings ("pando-v1-keycheck", "pnd1-meta", "pnd1")
+	// against an independent HMAC-SHA256 + xaes.New oracle.
+	salt := c.Salt()
+	mac := hmac.New(sha256.New, savedKey)
+	mac.Write([]byte("pando-v1-keycheck"))
+	mac.Write(salt[:])
+	wantKC := mac.Sum(nil)[:KeyCheckSize]
+	if gotKC := c.KeyCheck(); !bytes.Equal(gotKC[:], wantKC) || !bytes.Equal(slot[96:112], wantKC) {
+		t.Fatalf("keyCheck = %x / slot %x, want independent HMAC %x", gotKC, slot[96:112], wantKC)
+	}
+
+	rawAEAD, err := xaes.New(savedKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var metaAAD [42]byte
+	copy(metaAAD[0:9], "pnd1-meta")
+	copy(metaAAD[9:25], salt[:])
+	metaAAD[25] = 0
+	binary.LittleEndian.PutUint64(metaAAD[26:34], want.Flags)
+	binary.LittleEndian.PutUint32(metaAAD[34:38], want.UnitSize)
+	binary.LittleEndian.PutUint32(metaAAD[38:42], want.Version)
+	metaCT := append(bytes.Clone(slot[16:64]), slot[136:152]...)
+	metaPlain, err := rawAEAD.Open(nil, slot[112:136], metaCT, metaAAD[:])
+	if err != nil || len(metaPlain) != 48 || binary.LittleEndian.Uint64(metaPlain[0:8]) != want.Seq {
+		t.Fatalf("independent literal pnd1-meta AAD open = (%x, %v)", metaPlain, err)
+	}
+
+	framePlain := bytes.Repeat([]byte{0x5c}, 4096)
+	frameCT := make([]byte, 4096)
+	if err := c.SealFrame(frameCT, framePlain, 13, 1); err != nil {
+		t.Fatal(err)
+	}
+	var dataAAD [33]byte
+	copy(dataAAD[0:4], "pnd1")
+	copy(dataAAD[4:20], salt[:])
+	dataAAD[20] = 0x01
+	binary.LittleEndian.PutUint64(dataAAD[21:29], 13)
+	binary.LittleEndian.PutUint32(dataAAD[29:33], 1)
+	bodyLen := 4096 - AEADOverhead
+	decFrame, err := rawAEAD.Open(nil, frameCT[bodyLen+TagSize:4096], frameCT[:bodyLen+TagSize], dataAAD[:])
+	if err != nil || !bytes.Equal(decFrame, framePlain[:bodyLen]) {
+		t.Fatalf("independent literal pnd1 frame AAD open failed: %v", err)
 	}
 }
 
@@ -250,7 +289,7 @@ func TestPropEncryptedMetaAndDomainAAD(t *testing.T) {
 		if !bytes.Equal(plain, origPlain) {
 			t.Fatal("SealFrame mutated input plaintext")
 		}
-		out := make([]byte, fLen)
+		out := bytes.Repeat([]byte{0xff}, fLen)
 		if err := c1.OpenFrame(out, ct, firstUnit, units); err != nil {
 			t.Fatalf("OpenFrame valid: %v", err)
 		}
