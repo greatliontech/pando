@@ -12,6 +12,10 @@ import (
 	"github.com/greatliontech/pando/internal/tree"
 )
 
+// UnitSize is the store's fixed 4096-byte allocation unit (Stats.*Units,
+// CompactStep/DefragStep budgets, and TreeConfig.NodeSizeExp base).
+const UnitSize = node.UnitSize
+
 // ErrClosed reports an operation on a closed database.
 var ErrClosed = errors.New("pando: database closed")
 
