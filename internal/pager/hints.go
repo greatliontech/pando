@@ -52,7 +52,7 @@ func (p *Pager) applyOpenHints() {
 		return
 	}
 	if p.hints.Populate {
-		if size := int64(p.highWater) * UnitSize; size > 0 {
+		if size := min(int64(p.highWater)*UnitSize, int64(len(p.m))); size > 0 {
 			_ = h.Populate(p.m[:size])
 		}
 	}
@@ -64,7 +64,7 @@ func (p *Pager) applyCloseHints() {
 		return
 	}
 	if h, ok := p.f.(hintVFS); ok {
-		if size := int64(p.highWater) * UnitSize; size > 0 {
+		if size := min(int64(p.highWater)*UnitSize, int64(len(p.m))); size > 0 {
 			_ = h.Cold(p.m[:size])
 		}
 	}

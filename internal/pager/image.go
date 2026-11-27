@@ -28,10 +28,11 @@ func undoCreate(v VFS, closeFn func() error, errp *error) {
 
 // createAndInstallVFS acquires vfs (or openOSVFSOpts(path) when vfs is nil),
 // runs build to make the initial store state durable while locked under its
-// temporary name, and publishes it at path via exclusive Install. setClose
-// upgrades the close hook once higher-tier owners (Pager, DB) wrap v; when
-// !keepOpen, closeFn also runs after a successful Install.
-func createAndInstallVFS(path string, vfs VFS, openOpts osOpenOptions, keepOpen bool, build func(v VFS, setClose func(func() error)) error) (err error) {
+// temporary name, and publishes it at path via installFn (or exclusive
+// v.Install when installFn is nil). setClose upgrades the close hook once
+// higher-tier owners (Pager, DB) wrap v; when !keepOpen, closeFn also runs
+// after a successful Install.
+func createAndInstallVFS(path string, vfs VFS, openOpts osOpenOptions, keepOpen bool, build func(v VFS, setClose func(func() error), setInstall func(func() error)) error) (err error) {
 	v := vfs
 	owned := v == nil
 	if v == nil {
@@ -43,6 +44,7 @@ func createAndInstallVFS(path string, vfs VFS, openOpts osOpenOptions, keepOpen 
 		v = osv
 	}
 	closeFn := v.Close
+	installFn := func() error { return classSpace(v.Install()) }
 	done := false
 	defer func() {
 		if !done {
@@ -60,10 +62,12 @@ func createAndInstallVFS(path string, vfs VFS, openOpts osOpenOptions, keepOpen 
 	if err = build(v, func(fn func() error) {
 		owned = true
 		closeFn = fn
+	}, func(fn func() error) {
+		installFn = fn
 	}); err != nil {
 		return err
 	}
-	if err = classSpace(v.Install()); err != nil {
+	if err = installFn(); err != nil {
 		return err
 	}
 	done = true
@@ -78,24 +82,34 @@ func CreateInstalled(path string, opt Options, build func(p *Pager, setClose fun
 	if err := file.ValidateKeyLength(opt.EncryptionKey); err != nil {
 		return err
 	}
+	if opt.ReadOnly {
+		return fmt.Errorf("%w: cannot create store with Options.ReadOnly", ErrReadOnly)
+	}
 	if opt.CrossProcess != nil {
 		if err := validateCrossProcessOptions(path, opt); err != nil {
 			return err
 		}
-		opt.sharedLock = true
 	}
 	openOpts := osOpenOptions{
 		create:      true,
-		shared:      opt.sharedLock,
+		shared:      false,
 		noFullFsync: opt.NoFullFsync,
 	}
-	return createAndInstallVFS(path, opt.VFS, openOpts, true, func(v VFS, setClose func(func() error)) error {
+	return createAndInstallVFS(path, opt.VFS, openOpts, true, func(v VFS, setClose func(func() error), setInstall func(func() error)) error {
 		opt.VFS = v
 		p, err := open(path, opt, true)
 		if err != nil {
 			return err
 		}
 		setClose(p.Close)
+		if opt.CrossProcess != nil {
+			if osv, ok := v.(*osVFS); ok {
+				copts := *opt.CrossProcess
+				setInstall(func() error {
+					return p.installCrossProcess(path, osv, copts)
+				})
+			}
+		}
 		return build(p, setClose)
 	})
 }
@@ -114,7 +128,7 @@ func CreateInstalled(path string, opt Options, build func(p *Pager, setClose fun
 // ascending order; a run the pinned view cannot serve is a structural
 // refusal.
 func WriteImage(path string, s *Snap, reached func(yield func(first node.UnitID, n int) error) error) error {
-	return createAndInstallVFS(path, nil, osOpenOptions{create: true}, false, func(v VFS, _ func(func() error)) error {
+	return createAndInstallVFS(path, nil, osOpenOptions{create: true}, false, func(v VFS, _ func(func() error), _ func(func() error)) error {
 		if sv, ok := v.(sparseVFS); ok {
 			if err := sv.SetSparse(); err != nil {
 				return classSpace(fmt.Errorf("pager: clone: mark sparse: %w", err))

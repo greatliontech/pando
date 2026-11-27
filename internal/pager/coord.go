@@ -121,6 +121,7 @@ type Coordinator struct {
 	opState   atomic.Int64
 	closing   chan struct{}
 	drained   chan struct{}
+	drainOnce sync.Once
 	closeOnce sync.Once
 
 	plat coordPlatform
@@ -180,6 +181,71 @@ func ValidateCrossProcessOptions(path string, anchored, hasCustomVFS bool, opts 
 	return nil
 }
 
+const errNoLiveCoordinatorPeer Error = "pager: no live coordinator peer"
+
+func hasLiveCoordinator(storePath string) (bool, error) {
+	lockPath := coordLockPath(storePath)
+	for attempt := 0; attempt < 8; attempt++ {
+		lf, err := openStoreFileReadOnly(lockPath)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return false, nil
+			}
+			if isPlatformTransientCoordOpenErr(err) {
+				continue
+			}
+			return false, err
+		}
+		if err := trySharedLockCoordWriter(lf); err != nil {
+			_ = lf.Close()
+			if isCoordLockContended(err) {
+				return true, nil
+			}
+			return false, err
+		}
+		same, serr := sameCoordPathFile(lf, lockPath)
+		if serr != nil {
+			_ = unlockCoordWriter(lf)
+			_ = lf.Close()
+			return false, serr
+		}
+		if !same {
+			_ = unlockCoordWriter(lf)
+			_ = lf.Close()
+			continue
+		}
+		var hdr coordHeader
+		if coordProbeNeedsHeader {
+			st, serr := lf.Stat()
+			if serr != nil {
+				_ = unlockCoordWriter(lf)
+				_ = lf.Close()
+				return false, serr
+			}
+			var rawHdr [coordHeaderSize]byte
+			if st.Size() >= coordHeaderSize {
+				if _, rerr := lf.ReadAt(rawHdr[:], 0); rerr != nil && !errors.Is(rerr, io.EOF) {
+					_ = unlockCoordWriter(lf)
+					_ = lf.Close()
+					return false, rerr
+				}
+			}
+			var valid bool
+			hdr, valid = parseCoordHeader(rawHdr[:], st.Size())
+			if !valid {
+				_ = unlockCoordWriter(lf)
+				_ = lf.Close()
+				return false, nil
+			}
+		}
+		active, perr := probeCoordPeerLiveness(storePath, lf, hdr)
+		_ = unlockCoordWriter(lf)
+		_ = lf.Close()
+		return active, perr
+	}
+	return true, nil
+}
+
 // OpenCoordinator attaches to an existing valid <storePath>.lock sidecar or
 // initializes / atomically replaces a missing, corrupt, or stale sidecar under
 // the exclusive writer lock (REQ-core-cross-process). currentStoreSeq re-reads
@@ -190,8 +256,12 @@ func OpenCoordinator(
 	opts CoordinatorOptions,
 	currentStoreSeq func() (uint64, error),
 ) (*Coordinator, error) {
-	if err := ValidateCrossProcessOptions(storePath, false, false, opts); err != nil {
-		return nil, err
+	return openCoordinator(storePath, storeID, opts, currentStoreSeq, false)
+}
+
+func normalizeCoordinatorOptions(storePath string, storeID [file.StoreIDSize]byte, opts *CoordinatorOptions) error {
+	if err := ValidateCrossProcessOptions(storePath, false, false, *opts); err != nil {
+		return err
 	}
 	if opts.MaxReaders == 0 {
 		opts.MaxReaders = DefaultMaxReaders
@@ -200,25 +270,51 @@ func OpenCoordinator(
 		opts.RetryInterval = DefaultRetryInterval
 	}
 	if storeID == ([file.StoreIDSize]byte{}) {
-		return nil, fmt.Errorf("pager: coordinator requires non-zero StoreID")
+		return fmt.Errorf("pager: coordinator requires non-zero StoreID")
+	}
+	return nil
+}
+
+func openCoordinator(
+	storePath string,
+	storeID [file.StoreIDSize]byte,
+	opts CoordinatorOptions,
+	currentStoreSeq func() (uint64, error),
+	requirePeer bool,
+) (*Coordinator, error) {
+	if err := normalizeCoordinatorOptions(storePath, storeID, &opts); err != nil {
+		return nil, err
 	}
 
 	lockPath := coordLockPath(storePath)
 	var lastErr error
 
 	for attempt := 0; attempt < 32; attempt++ {
-		// 1. Fast lock-free attach when a valid sidecar already matches StoreID
-		// and its CommittedSeq equals durable Meta.Seq.
-		if c, ok, err := tryFastAttachCoordinator(storePath, lockPath, storeID, opts, currentStoreSeq); err != nil {
-			return nil, err
-		} else if ok {
-			return c, nil
+		if !requirePeer {
+			// 1. Fast lock-free attach when a valid sidecar already matches StoreID
+			// and its CommittedSeq equals durable Meta.Seq.
+			if c, ok, err := tryFastAttachCoordinator(storePath, lockPath, storeID, opts, currentStoreSeq); err != nil {
+				return nil, err
+			} else if ok {
+				return c, nil
+			}
 		}
 
-		// 2. Slow path: ensure a file exists at lockPath, acquire its exclusive
-		// writer lock, verify descriptor-to-path inode identity, and either
-		// reconcile lagging CommittedSeq or atomically replace the stale sidecar.
-		lf, err := openOrSeedLockFile(lockPath)
+		// 2. Slow path: open (or seed when !requirePeer) lockPath, acquire its
+		// exclusive writer lock, verify descriptor-to-path inode identity, and
+		// either attach to a live peer / valid sidecar or replace a stale one.
+		var (
+			lf  *os.File
+			err error
+		)
+		if requirePeer {
+			lf, err = openStoreFile(lockPath, false)
+			if errors.Is(err, os.ErrNotExist) {
+				return nil, errNoLiveCoordinatorPeer
+			}
+		} else {
+			lf, _, err = openOrSeedLockFile(lockPath)
+		}
 		if err != nil {
 			if isPlatformTransientCoordOpenErr(err) {
 				lastErr = err
@@ -260,6 +356,24 @@ func OpenCoordinator(
 			}
 		}
 		hdr, valid := parseCoordHeader(rawHdr[:], st.Size())
+		if requirePeer {
+			if !valid || hdr.StoreID != storeID {
+				_ = unlockCoordWriter(lf)
+				_ = lf.Close()
+				return nil, errNoLiveCoordinatorPeer
+			}
+			peerAlive, perr := probeCoordPeerLiveness(storePath, lf, hdr)
+			if perr != nil {
+				_ = unlockCoordWriter(lf)
+				_ = lf.Close()
+				return nil, perr
+			}
+			if !peerAlive {
+				_ = unlockCoordWriter(lf)
+				_ = lf.Close()
+				return nil, errNoLiveCoordinatorPeer
+			}
+		}
 		if valid && hdr.StoreID == storeID {
 			m, merr := mmapCoordRW(lf.Fd(), st.Size())
 			if merr != nil {
@@ -288,6 +402,11 @@ func OpenCoordinator(
 				return c, nil
 			}
 			_ = munmapCoord(m)
+			if requirePeer {
+				_ = unlockCoordWriter(lf)
+				_ = lf.Close()
+				return nil, errNoLiveCoordinatorPeer
+			}
 		}
 
 		dseq, err := currentStoreSeq()
@@ -295,6 +414,16 @@ func OpenCoordinator(
 			_ = unlockCoordWriter(lf)
 			_ = lf.Close()
 			return nil, err
+		}
+
+		if st.Size() == 0 {
+			c, ierr := initEmptyLockFileLocked(storePath, lockPath, lf, storeID, opts, dseq)
+			_ = unlockCoordWriter(lf)
+			if ierr != nil {
+				_ = lf.Close()
+				return nil, ierr
+			}
+			return c, nil
 		}
 
 		// Stale, corrupt, StoreID mismatch, or CommittedSeq > dseq with no active
@@ -455,24 +584,85 @@ func newCoordinatorStruct(
 	}
 }
 
-func openOrSeedLockFile(lockPath string) (*os.File, error) {
+func openOrSeedLockFile(lockPath string) (*os.File, bool, error) {
 	for attempt := 0; attempt < 8; attempt++ {
 		f, err := openStoreFile(lockPath, false)
 		if err == nil {
-			return f, nil
+			return f, false, nil
 		}
 		if !errors.Is(err, os.ErrNotExist) {
-			return nil, classSpace(err)
+			return nil, false, classSpace(err)
 		}
 		sf, cerr := openStoreFile(lockPath, true)
 		if cerr == nil {
-			return sf, nil
+			return sf, true, nil
 		}
 		if !isAlreadyExists(cerr) && !isPlatformTransientCoordOpenErr(cerr) {
-			return nil, classSpace(cerr)
+			return nil, false, classSpace(cerr)
 		}
 	}
-	return openStoreFile(lockPath, false)
+	f, err := openStoreFile(lockPath, false)
+	return f, false, err
+}
+
+func newCoordNonce() (uint64, error) {
+	var nonceBytes [8]byte
+	if _, err := rand.Read(nonceBytes[:]); err != nil {
+		return 0, fmt.Errorf("pager: coordinator nonce: %w", err)
+	}
+	nonce := binary.LittleEndian.Uint64(nonceBytes[:])
+	if nonce == 0 {
+		nonce = 1
+	}
+	return nonce, nil
+}
+
+func initEmptyLockFileLocked(
+	storePath, lockPath string,
+	lf *os.File,
+	storeID [file.StoreIDSize]byte,
+	opts CoordinatorOptions,
+	dseq uint64,
+) (*Coordinator, error) {
+	nonce, err := newCoordNonce()
+	if err != nil {
+		return nil, err
+	}
+	sz := coordFileSize(opts.MaxReaders)
+	if err := classSpace(lf.Truncate(sz)); err != nil {
+		return nil, err
+	}
+	if err := prepareCoordPlatformSidecar(storePath, nonce); err != nil {
+		return nil, classSpace(err)
+	}
+	var hdr coordHeader
+	copy(hdr.Magic[:], coordMagicStr)
+	hdr.Version = coordVersion
+	hdr.MaxReaders = uint32(opts.MaxReaders)
+	hdr.ReadersDirNonce = nonce
+	hdr.StoreID = storeID
+	hdr.CommittedSeq = dseq
+
+	hdrBytes := unsafe.Slice((*byte)(unsafe.Pointer(&hdr)), coordHeaderSize)
+	// Write header body before Magic so concurrent lock-free probes never
+	// observe Magic alongside uninitialized header fields.
+	if _, err := lf.WriteAt(hdrBytes[8:], 8); err != nil {
+		return nil, classSpace(err)
+	}
+	if err := classSpace(syncCoordFile(lf, opts.NoFullFsync)); err != nil {
+		return nil, err
+	}
+	if _, err := lf.WriteAt(hdrBytes[:8], 0); err != nil {
+		return nil, classSpace(err)
+	}
+	if err := classSpace(syncCoordFile(lf, opts.NoFullFsync)); err != nil {
+		return nil, err
+	}
+	m, err := mmapCoordRW(lf.Fd(), sz)
+	if err != nil {
+		return nil, err
+	}
+	return finishAttachLocked(storePath, lockPath, storeID, opts, lf, m, opts.MaxReaders, nonce, dseq)
 }
 
 func buildAndReplaceSidecar(
@@ -482,13 +672,9 @@ func buildAndReplaceSidecar(
 	dseq uint64,
 	oldNonce uint64,
 ) error {
-	var nonceBytes [8]byte
-	if _, err := rand.Read(nonceBytes[:]); err != nil {
-		return fmt.Errorf("pager: coordinator nonce: %w", err)
-	}
-	nonce := binary.LittleEndian.Uint64(nonceBytes[:])
-	if nonce == 0 {
-		nonce = 1
+	nonce, err := newCoordNonce()
+	if err != nil {
+		return err
 	}
 
 	tmpPath, err := tempName(lockPath)
@@ -603,12 +789,13 @@ func (c *Coordinator) healShrinkSeqLocked() {
 	}
 }
 
-// Close wakes any parked WaitCommit callers, waits for active coordinator
+// Drain wakes any parked WaitCommit callers, waits for active coordinator
 // operations and held writer grants to drain, clears any locally held reader
-// slots, unmaps <path>.lock, and closes its descriptors.
-func (c *Coordinator) Close() error {
+// slots, and unmaps <path>.lock while keeping the coordinator's liveness lock
+// held until Close releases the underlying file descriptors.
+func (c *Coordinator) Drain() error {
 	var retErr error
-	c.closeOnce.Do(func() {
+	c.drainOnce.Do(func() {
 		close(c.closing)
 		for {
 			s := c.opState.Load()
@@ -634,11 +821,23 @@ func (c *Coordinator) Close() error {
 			}
 		}
 
-		c.closePlatform()
 		if err := munmapCoord(c.m); err != nil {
 			retErr = errors.Join(retErr, err)
 		}
 		c.m = nil
+	})
+	return retErr
+}
+
+// Close drains active coordinator operations (if not already drained),
+// releases platform liveness locks, and closes <path>.lock's descriptors.
+func (c *Coordinator) Close() error {
+	var retErr error
+	if err := c.Drain(); err != nil {
+		retErr = errors.Join(retErr, err)
+	}
+	c.closeOnce.Do(func() {
+		c.closePlatform()
 		if c.readerFile != nil {
 			if err := c.readerFile.Close(); err != nil {
 				retErr = errors.Join(retErr, err)

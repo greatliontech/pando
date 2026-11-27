@@ -34,15 +34,21 @@ func munmapCoord(m []byte) error {
 }
 
 func tryLockCoordWriter(f *os.File) error {
-	return syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+	return ofdLockRange(f.Fd(), unix.F_WRLCK, 0, 1)
+}
+
+func trySharedLockCoordWriter(f *os.File) error {
+	return ofdLockRange(f.Fd(), unix.F_RDLCK, 0, 1)
 }
 
 func unlockCoordWriter(f *os.File) error {
-	return syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+	return ofdLockRange(f.Fd(), unix.F_UNLCK, 0, 1)
 }
 
+const coordProbeNeedsHeader = false
+
 func isCoordLockContended(err error) bool {
-	return errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN)
+	return isOFDContended(err)
 }
 
 func isPlatformTransientCoordOpenErr(error) bool { return false }
@@ -85,7 +91,7 @@ func syncCoordFile(f *os.File, _ bool) error {
 }
 
 func prepareCoordPlatformSidecar(string, uint64) error { return nil }
-func cleanupOldPlatformSidecar(string, uint64)          {}
+func cleanupOldPlatformSidecar(string, uint64)         {}
 
 func replaceCoordFile(tmpPath, lockPath string, noFullFsync bool) error {
 	if err := os.Rename(tmpPath, lockPath); err != nil {
@@ -94,8 +100,31 @@ func replaceCoordFile(tmpPath, lockPath string, noFullFsync bool) error {
 	return syncDir(filepath.Dir(lockPath), noFullFsync)
 }
 
-func (c *Coordinator) initPlatform(uint64, bool) error { return nil }
-func (c *Coordinator) closePlatform()                  {}
+func (c *Coordinator) initPlatform(uint64, bool) error {
+	// Byte [1, 2) holds a shared OFD liveness lock on readerFile for the
+	// Coordinator's lifetime so ReadOnly openers can query liveness via
+	// F_OFD_GETLK without acquiring any lock on <path>.lock.
+	return ofdLockRange(c.readerFile.Fd(), unix.F_RDLCK, 1, 1)
+}
+
+func (c *Coordinator) closePlatform() {
+	if c.readerFile != nil {
+		_ = ofdLockRange(c.readerFile.Fd(), unix.F_UNLCK, 1, 1)
+	}
+}
+
+func probeCoordPeerLiveness(_ string, lf *os.File, _ coordHeader) (bool, error) {
+	lk := unix.Flock_t{
+		Type:   unix.F_WRLCK,
+		Whence: 0,
+		Start:  1,
+		Len:    1,
+	}
+	if err := unix.FcntlFlock(lf.Fd(), unix.F_OFD_GETLK, &lk); err != nil {
+		return false, err
+	}
+	return lk.Type != unix.F_UNLCK, nil
+}
 
 func ofdSlotRange(idx int) (off, length int64) {
 	return coordHeaderSize + int64(idx)*coordSlotSize, coordSlotSize
@@ -217,6 +246,15 @@ func (c *Coordinator) waitCommitLoop(
 		errno := futexWaitTimeout(&hdr.FutexSeq, fseq, pollCap)
 		if cur := atomic.LoadUint64(&hdr.CommittedSeq); cur > afterSeq {
 			return cur, nil
+		}
+		select {
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		case <-closeCh:
+			return 0, ErrCoordinatorClosed
+		case <-c.closing:
+			return 0, ErrCoordinatorClosed
+		default:
 		}
 		// Check durable meta (and local Faulted state) on timeout, elapsed
 		// time under repeated EINTR, or explicit WakeWaiters FutexSeq bump.

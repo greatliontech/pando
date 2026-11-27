@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"slices"
+	"time"
 
 	"github.com/greatliontech/pando/internal/file"
 	"github.com/greatliontech/pando/internal/node"
@@ -257,7 +258,149 @@ func (p *Pager) syncWriterFileSize(m file.Meta, adopted bool) error {
 	return nil
 }
 
-func (p *Pager) openCrossProcess(path string, copts CoordinatorOptions, key []byte) error {
+func openCrossProcessOS(path string, opt Options) (*Pager, error) {
+	const (
+		uncoordinatedLockGrace = 25 * time.Millisecond
+		coordinatedLockGrace   = 5 * time.Second
+	)
+	var uncoordDeadline, coordDeadline time.Time
+	uncoordWait := 50 * time.Microsecond
+	coordWait := 200 * time.Microsecond
+
+	for {
+		live, err := hasLiveCoordinator(path)
+		if err != nil {
+			return nil, fmt.Errorf("pager: probe coordinator lock: %w", err)
+		}
+		if !live {
+			// No live Coordinator holds <path>.lock: acquire an exclusive
+			// store lock first so any open single-process writer or ReadOnly
+			// reader is excluded before creating or touching <path>.lock.
+			osv, oerr := openOSVFSOpts(path, osOpenOptions{
+				shared:      false,
+				noFullFsync: opt.NoFullFsync,
+			}, osHooks{})
+			if errors.Is(oerr, ErrLocked) {
+				if live2, cerr := hasLiveCoordinator(path); cerr != nil {
+					return nil, fmt.Errorf("pager: probe coordinator lock: %w", cerr)
+				} else if live2 {
+					uncoordDeadline = time.Time{}
+					uncoordWait = 50 * time.Microsecond
+					continue
+				}
+				now := time.Now()
+				if uncoordDeadline.IsZero() {
+					uncoordDeadline = now.Add(uncoordinatedLockGrace)
+				} else if !now.Before(uncoordDeadline) {
+					return nil, ErrLocked
+				}
+				time.Sleep(uncoordWait)
+				uncoordWait = min(uncoordWait*5, 18*time.Millisecond)
+				continue
+			}
+			if oerr != nil {
+				return nil, oerr
+			}
+			size, serr := osv.Size()
+			if serr != nil {
+				_ = osv.Close()
+				return nil, serr
+			}
+			p := newBasePager(osv, size, opt)
+			if err := p.openCrossProcess(path, *opt.CrossProcess, opt.EncryptionKey, false, osv.downgradeToSharedLock); err != nil {
+				if p.m != nil {
+					_ = osv.Unmap(p.m)
+					p.m = nil
+				}
+				_ = osv.Close()
+				if p.coord != nil {
+					_ = p.coord.Close()
+					p.coord = nil
+				}
+				return nil, err
+			}
+			return p, nil
+		}
+
+		uncoordDeadline = time.Time{}
+		uncoordWait = 50 * time.Microsecond
+
+		// At least one live Coordinator peer holds <path>.lock: acquire a
+		// shared store lock and attach under requirePeer=true so we succeed
+		// only if a live peer still holds <path>.lock across our attach.
+		osv, oerr := openOSVFSOpts(path, osOpenOptions{
+			shared:      true,
+			noFullFsync: opt.NoFullFsync,
+		}, osHooks{})
+		if errors.Is(oerr, ErrLocked) {
+			// A first CrossProcess opener or creator still holds LOCK_EX
+			// between establishing Coordinator liveness and downgrading
+			// <path> to LOCK_SH; retry while a Coordinator remains live.
+			now := time.Now()
+			if coordDeadline.IsZero() {
+				coordDeadline = now.Add(coordinatedLockGrace)
+			} else if !now.Before(coordDeadline) {
+				return nil, ErrLocked
+			}
+			time.Sleep(coordWait)
+			coordWait = min(coordWait*2, 5*time.Millisecond)
+			continue
+		}
+		if oerr != nil {
+			return nil, oerr
+		}
+		size, serr := osv.Size()
+		if serr != nil {
+			_ = osv.Close()
+			return nil, serr
+		}
+		p := newBasePager(osv, size, opt)
+		err = p.openCrossProcess(path, *opt.CrossProcess, opt.EncryptionKey, true, nil)
+		if errors.Is(err, errNoLiveCoordinatorPeer) {
+			_ = osv.Close()
+			now := time.Now()
+			if coordDeadline.IsZero() {
+				coordDeadline = now.Add(coordinatedLockGrace)
+			} else if !now.Before(coordDeadline) {
+				return nil, ErrLocked
+			}
+			continue
+		}
+		if err != nil {
+			if p.m != nil {
+				_ = osv.Unmap(p.m)
+				p.m = nil
+			}
+			_ = osv.Close()
+			if p.coord != nil {
+				_ = p.coord.Close()
+				p.coord = nil
+			}
+			return nil, err
+		}
+		return p, nil
+	}
+}
+
+func (p *Pager) installCrossProcess(path string, osv *osVFS, copts CoordinatorOptions) error {
+	// osv holds an exclusive lock on the temporary file across renameToPath so
+	// neither SingleProcess, ReadOnly, nor CrossProcess openers can acquire
+	// <path> before AttachCoordinator establishes Coordinator liveness on
+	// <path>.lock; downgradeToSharedLock then atomically admits CrossProcess
+	// peers once the parent directory entry is durable.
+	if err := osv.renameToPath(); err != nil {
+		return err
+	}
+	if err := p.AttachCoordinator(path, copts); err != nil {
+		return err
+	}
+	if err := osv.syncInstalledDir(); err != nil {
+		return err
+	}
+	return osv.downgradeToSharedLock()
+}
+
+func (p *Pager) openCrossProcess(path string, copts CoordinatorOptions, key []byte, requirePeer bool, onCoordLive func() error) error {
 	m0, _, c, err := p.readSlotsInitialShared(key)
 	if err != nil {
 		return err
@@ -272,16 +415,16 @@ func (p *Pager) openCrossProcess(path string, copts CoordinatorOptions, key []by
 	}
 	p.meta = m0
 
-	coord, err := OpenCoordinator(path, m0.StoreID, copts, p.ReadDurableSeq)
+	coord, err := openCoordinator(path, m0.StoreID, copts, p.ReadDurableSeq, requirePeer)
 	if err != nil {
 		return err
 	}
-	ok := false
-	defer func() {
-		if !ok {
-			_ = coord.Close()
+	p.coord = coord
+	if onCoordLive != nil {
+		if err := onCoordLive(); err != nil {
+			return err
 		}
-	}()
+	}
 
 	// Hold either a reader slot or, when all MaxReaders slots are occupied by
 	// live readers, the exclusive writer lock while stabilizing Meta, mapping
@@ -342,8 +485,6 @@ func (p *Pager) openCrossProcess(path string, copts CoordinatorOptions, key []by
 	p.listedUnits.Store(p.sumListed())
 
 	coord.observedSeq = m.Seq
-	p.coord = coord
-	ok = true
 	return nil
 }
 

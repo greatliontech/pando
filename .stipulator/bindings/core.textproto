@@ -163,8 +163,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-core-single-open"
-  content_hash: "795052491e8de32c9924964b7074d747e372a6f0c65bfa5a1d8c1cb0a8543ce1"
-  source_hash: "35dca1d4e3a07295884aba0e693457c2ca60b05e8a0e832c5b02437aa4fc00df"
+  content_hash: "f95f5fc9137f4ca9ea34794062ebc8bec274d03fcdae055722392e2ef92c3849"
+  source_hash: "4091af32908a65a1ae7b1f35e8bd5f9862015013cfbb093bcd5297bef351f6da"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/pager.OpenOSVFS"
   role: BINDING_ROLE_IMPLEMENTS
@@ -173,8 +173,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-core-single-open"
-  content_hash: "795052491e8de32c9924964b7074d747e372a6f0c65bfa5a1d8c1cb0a8543ce1"
-  source_hash: "35dca1d4e3a07295884aba0e693457c2ca60b05e8a0e832c5b02437aa4fc00df"
+  content_hash: "f95f5fc9137f4ca9ea34794062ebc8bec274d03fcdae055722392e2ef92c3849"
+  source_hash: "4091af32908a65a1ae7b1f35e8bd5f9862015013cfbb093bcd5297bef351f6da"
   backend: "go"
   symbol: "github.com/greatliontech/pando.TestSecondOpenRefused"
   role: BINDING_ROLE_TESTS
@@ -183,8 +183,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-core-single-open"
-  content_hash: "795052491e8de32c9924964b7074d747e372a6f0c65bfa5a1d8c1cb0a8543ce1"
-  source_hash: "35dca1d4e3a07295884aba0e693457c2ca60b05e8a0e832c5b02437aa4fc00df"
+  content_hash: "f95f5fc9137f4ca9ea34794062ebc8bec274d03fcdae055722392e2ef92c3849"
+  source_hash: "4091af32908a65a1ae7b1f35e8bd5f9862015013cfbb093bcd5297bef351f6da"
   backend: "go"
   symbol: "github.com/greatliontech/pando.TestStoreLockIsObservableFlock"
   role: BINDING_ROLE_TESTS
@@ -193,8 +193,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-core-single-open"
-  content_hash: "795052491e8de32c9924964b7074d747e372a6f0c65bfa5a1d8c1cb0a8543ce1"
-  source_hash: "35dca1d4e3a07295884aba0e693457c2ca60b05e8a0e832c5b02437aa4fc00df"
+  content_hash: "f95f5fc9137f4ca9ea34794062ebc8bec274d03fcdae055722392e2ef92c3849"
+  source_hash: "4091af32908a65a1ae7b1f35e8bd5f9862015013cfbb093bcd5297bef351f6da"
   backend: "go"
   symbol: "github.com/greatliontech/pando.TestOpenRefusedAcrossProcesses"
   role: BINDING_ROLE_TESTS
@@ -203,8 +203,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-core-single-open"
-  content_hash: "795052491e8de32c9924964b7074d747e372a6f0c65bfa5a1d8c1cb0a8543ce1"
-  source_hash: "35dca1d4e3a07295884aba0e693457c2ca60b05e8a0e832c5b02437aa4fc00df"
+  content_hash: "f95f5fc9137f4ca9ea34794062ebc8bec274d03fcdae055722392e2ef92c3849"
+  source_hash: "4091af32908a65a1ae7b1f35e8bd5f9862015013cfbb093bcd5297bef351f6da"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/pager.TestOpenRefusesWhenTheLockCannotBeTaken"
   role: BINDING_ROLE_TESTS
@@ -263,8 +263,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-core-offline-copy"
-  content_hash: "9aafbd4fb8e1da1e31b0819b2c34032b5fef82a0a20d5b1f4963fc6caefa4708"
-  source_hash: "d05dc05ca761bc356a3230a9d6882f6128ef0be40b45157bf50a2ca986ee9462"
+  content_hash: "501b84c5472cb6ef49ac25b54fd3084c8492d97ae692b62141a6a008be0227ed"
+  source_hash: "71742751cf58494002f4daa2c9eb5edceee44119a10e5d712bcd9e449699c3e8"
   backend: "go"
   symbol: "github.com/greatliontech/pando.TestOfflineCopyOpensToTheClosedState"
   role: BINDING_ROLE_TESTS
@@ -273,8 +273,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-core-single-open"
-  content_hash: "795052491e8de32c9924964b7074d747e372a6f0c65bfa5a1d8c1cb0a8543ce1"
-  source_hash: "35dca1d4e3a07295884aba0e693457c2ca60b05e8a0e832c5b02437aa4fc00df"
+  content_hash: "f95f5fc9137f4ca9ea34794062ebc8bec274d03fcdae055722392e2ef92c3849"
+  source_hash: "4091af32908a65a1ae7b1f35e8bd5f9862015013cfbb093bcd5297bef351f6da"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/pager.TestOpenRefusesAFileUnlinkedBeforeItsLock"
   role: BINDING_ROLE_TESTS
@@ -283,8 +283,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-core-single-open"
-  content_hash: "795052491e8de32c9924964b7074d747e372a6f0c65bfa5a1d8c1cb0a8543ce1"
-  source_hash: "35dca1d4e3a07295884aba0e693457c2ca60b05e8a0e832c5b02437aa4fc00df"
+  content_hash: "f95f5fc9137f4ca9ea34794062ebc8bec274d03fcdae055722392e2ef92c3849"
+  source_hash: "4091af32908a65a1ae7b1f35e8bd5f9862015013cfbb093bcd5297bef351f6da"
   backend: "go"
   symbol: "github.com/greatliontech/pando.TestOpenDuringCreateFindsThePathAbsent"
   role: BINDING_ROLE_TESTS
@@ -293,8 +293,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-core-single-open"
-  content_hash: "795052491e8de32c9924964b7074d747e372a6f0c65bfa5a1d8c1cb0a8543ce1"
-  source_hash: "35dca1d4e3a07295884aba0e693457c2ca60b05e8a0e832c5b02437aa4fc00df"
+  content_hash: "f95f5fc9137f4ca9ea34794062ebc8bec274d03fcdae055722392e2ef92c3849"
+  source_hash: "4091af32908a65a1ae7b1f35e8bd5f9862015013cfbb093bcd5297bef351f6da"
   backend: "go"
   symbol: "github.com/greatliontech/pando.TestOpenRacingACreationNeverSeesCorruption"
   role: BINDING_ROLE_TESTS
@@ -389,8 +389,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-core-create"
-  content_hash: "693dd2add7bcc05c05e5a2e5df7e17f17c975fa5febfc326216a2ae8806475b2"
-  source_hash: "14a8e663b115d94d83d7a42ac0f875d748a5acaae35096a8163ac0851440bd65"
+  content_hash: "ea18486609d2082cd831b58665488f90ccce4fdd6ec1ee571ad0a3315552bb46"
+  source_hash: "5dffb1b460c528aa066f8d956fa3b0d3781a20867ce411aac498c593bef1540d"
   backend: "go"
   symbol: "github.com/greatliontech/pando.TestCreateRefusesAnExistingPath"
   role: BINDING_ROLE_TESTS
@@ -400,8 +400,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-core-create"
-  content_hash: "693dd2add7bcc05c05e5a2e5df7e17f17c975fa5febfc326216a2ae8806475b2"
-  source_hash: "14a8e663b115d94d83d7a42ac0f875d748a5acaae35096a8163ac0851440bd65"
+  content_hash: "ea18486609d2082cd831b58665488f90ccce4fdd6ec1ee571ad0a3315552bb46"
+  source_hash: "5dffb1b460c528aa066f8d956fa3b0d3781a20867ce411aac498c593bef1540d"
   backend: "go"
   symbol: "github.com/greatliontech/pando.TestCreationRefusalLeavesNoResidue"
   role: BINDING_ROLE_TESTS
@@ -411,8 +411,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-core-create"
-  content_hash: "693dd2add7bcc05c05e5a2e5df7e17f17c975fa5febfc326216a2ae8806475b2"
-  source_hash: "14a8e663b115d94d83d7a42ac0f875d748a5acaae35096a8163ac0851440bd65"
+  content_hash: "ea18486609d2082cd831b58665488f90ccce4fdd6ec1ee571ad0a3315552bb46"
+  source_hash: "5dffb1b460c528aa066f8d956fa3b0d3781a20867ce411aac498c593bef1540d"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/pager.TestCreateRefusesAFilesystemWithoutTheExclusiveRename"
   role: BINDING_ROLE_TESTS
@@ -422,8 +422,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-core-create"
-  content_hash: "693dd2add7bcc05c05e5a2e5df7e17f17c975fa5febfc326216a2ae8806475b2"
-  source_hash: "14a8e663b115d94d83d7a42ac0f875d748a5acaae35096a8163ac0851440bd65"
+  content_hash: "ea18486609d2082cd831b58665488f90ccce4fdd6ec1ee571ad0a3315552bb46"
+  source_hash: "5dffb1b460c528aa066f8d956fa3b0d3781a20867ce411aac498c593bef1540d"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/pager.TestCreateRefusedLeavesNoFile"
   role: BINDING_ROLE_TESTS
@@ -433,8 +433,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-core-create"
-  content_hash: "693dd2add7bcc05c05e5a2e5df7e17f17c975fa5febfc326216a2ae8806475b2"
-  source_hash: "14a8e663b115d94d83d7a42ac0f875d748a5acaae35096a8163ac0851440bd65"
+  content_hash: "ea18486609d2082cd831b58665488f90ccce4fdd6ec1ee571ad0a3315552bb46"
+  source_hash: "5dffb1b460c528aa066f8d956fa3b0d3781a20867ce411aac498c593bef1540d"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/pager.TestCreateFitsALongStoreName"
   role: BINDING_ROLE_TESTS
@@ -444,8 +444,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-core-create"
-  content_hash: "693dd2add7bcc05c05e5a2e5df7e17f17c975fa5febfc326216a2ae8806475b2"
-  source_hash: "14a8e663b115d94d83d7a42ac0f875d748a5acaae35096a8163ac0851440bd65"
+  content_hash: "ea18486609d2082cd831b58665488f90ccce4fdd6ec1ee571ad0a3315552bb46"
+  source_hash: "5dffb1b460c528aa066f8d956fa3b0d3781a20867ce411aac498c593bef1540d"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/pager.TestCreateRefusedByTheDiskIsTheSpaceEdge"
   role: BINDING_ROLE_TESTS
@@ -455,8 +455,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-core-create"
-  content_hash: "693dd2add7bcc05c05e5a2e5df7e17f17c975fa5febfc326216a2ae8806475b2"
-  source_hash: "14a8e663b115d94d83d7a42ac0f875d748a5acaae35096a8163ac0851440bd65"
+  content_hash: "ea18486609d2082cd831b58665488f90ccce4fdd6ec1ee571ad0a3315552bb46"
+  source_hash: "5dffb1b460c528aa066f8d956fa3b0d3781a20867ce411aac498c593bef1540d"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/pager.TestTemporaryNameRetriesACollision"
   role: BINDING_ROLE_TESTS
@@ -466,8 +466,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-core-create"
-  content_hash: "693dd2add7bcc05c05e5a2e5df7e17f17c975fa5febfc326216a2ae8806475b2"
-  source_hash: "14a8e663b115d94d83d7a42ac0f875d748a5acaae35096a8163ac0851440bd65"
+  content_hash: "ea18486609d2082cd831b58665488f90ccce4fdd6ec1ee571ad0a3315552bb46"
+  source_hash: "5dffb1b460c528aa066f8d956fa3b0d3781a20867ce411aac498c593bef1540d"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/pager.TestCreatedStoreAlternatesFromSlotA"
   role: BINDING_ROLE_TESTS
@@ -477,8 +477,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-core-create"
-  content_hash: "693dd2add7bcc05c05e5a2e5df7e17f17c975fa5febfc326216a2ae8806475b2"
-  source_hash: "14a8e663b115d94d83d7a42ac0f875d748a5acaae35096a8163ac0851440bd65"
+  content_hash: "ea18486609d2082cd831b58665488f90ccce4fdd6ec1ee571ad0a3315552bb46"
+  source_hash: "5dffb1b460c528aa066f8d956fa3b0d3781a20867ce411aac498c593bef1540d"
   backend: "go"
   symbol: "github.com/greatliontech/pando.TestCreateRunsTheInitializerAsTheFirstCommit"
   role: BINDING_ROLE_TESTS
@@ -488,8 +488,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-core-create"
-  content_hash: "693dd2add7bcc05c05e5a2e5df7e17f17c975fa5febfc326216a2ae8806475b2"
-  source_hash: "14a8e663b115d94d83d7a42ac0f875d748a5acaae35096a8163ac0851440bd65"
+  content_hash: "ea18486609d2082cd831b58665488f90ccce4fdd6ec1ee571ad0a3315552bb46"
+  source_hash: "5dffb1b460c528aa066f8d956fa3b0d3781a20867ce411aac498c593bef1540d"
   backend: "go"
   symbol: "github.com/greatliontech/pando.TestCreateStartsTheLoopAfterTheFirstCommit"
   role: BINDING_ROLE_TESTS
@@ -499,8 +499,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-core-create"
-  content_hash: "693dd2add7bcc05c05e5a2e5df7e17f17c975fa5febfc326216a2ae8806475b2"
-  source_hash: "14a8e663b115d94d83d7a42ac0f875d748a5acaae35096a8163ac0851440bd65"
+  content_hash: "ea18486609d2082cd831b58665488f90ccce4fdd6ec1ee571ad0a3315552bb46"
+  source_hash: "5dffb1b460c528aa066f8d956fa3b0d3781a20867ce411aac498c593bef1540d"
   backend: "go"
   symbol: "github.com/greatliontech/pando.TestCreateWithNoInitializerPublishesTheEmptyStore"
   role: BINDING_ROLE_TESTS
@@ -510,8 +510,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-core-create"
-  content_hash: "693dd2add7bcc05c05e5a2e5df7e17f17c975fa5febfc326216a2ae8806475b2"
-  source_hash: "14a8e663b115d94d83d7a42ac0f875d748a5acaae35096a8163ac0851440bd65"
+  content_hash: "ea18486609d2082cd831b58665488f90ccce4fdd6ec1ee571ad0a3315552bb46"
+  source_hash: "5dffb1b460c528aa066f8d956fa3b0d3781a20867ce411aac498c593bef1540d"
   backend: "go"
   symbol: "github.com/greatliontech/pando.TestCreateWritesNoSlotBeforeTheInitializingCommit"
   role: BINDING_ROLE_TESTS
@@ -521,8 +521,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-core-create"
-  content_hash: "693dd2add7bcc05c05e5a2e5df7e17f17c975fa5febfc326216a2ae8806475b2"
-  source_hash: "14a8e663b115d94d83d7a42ac0f875d748a5acaae35096a8163ac0851440bd65"
+  content_hash: "ea18486609d2082cd831b58665488f90ccce4fdd6ec1ee571ad0a3315552bb46"
+  source_hash: "5dffb1b460c528aa066f8d956fa3b0d3781a20867ce411aac498c593bef1540d"
   backend: "go"
   symbol: "github.com/greatliontech/pando.TestConcurrentCreatesExactlyOneServes"
   role: BINDING_ROLE_TESTS
@@ -532,8 +532,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-core-create"
-  content_hash: "693dd2add7bcc05c05e5a2e5df7e17f17c975fa5febfc326216a2ae8806475b2"
-  source_hash: "14a8e663b115d94d83d7a42ac0f875d748a5acaae35096a8163ac0851440bd65"
+  content_hash: "ea18486609d2082cd831b58665488f90ccce4fdd6ec1ee571ad0a3315552bb46"
+  source_hash: "5dffb1b460c528aa066f8d956fa3b0d3781a20867ce411aac498c593bef1540d"
   backend: "go"
   symbol: "github.com/greatliontech/pando.TestCreateInitializerFailureLeavesNoFile"
   role: BINDING_ROLE_TESTS
@@ -543,8 +543,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-core-create"
-  content_hash: "693dd2add7bcc05c05e5a2e5df7e17f17c975fa5febfc326216a2ae8806475b2"
-  source_hash: "14a8e663b115d94d83d7a42ac0f875d748a5acaae35096a8163ac0851440bd65"
+  content_hash: "ea18486609d2082cd831b58665488f90ccce4fdd6ec1ee571ad0a3315552bb46"
+  source_hash: "5dffb1b460c528aa066f8d956fa3b0d3781a20867ce411aac498c593bef1540d"
   backend: "go"
   symbol: "github.com/greatliontech/pando.TestCreateUndoneWhenPublicationFails"
   role: BINDING_ROLE_TESTS
@@ -554,8 +554,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-core-create"
-  content_hash: "693dd2add7bcc05c05e5a2e5df7e17f17c975fa5febfc326216a2ae8806475b2"
-  source_hash: "14a8e663b115d94d83d7a42ac0f875d748a5acaae35096a8163ac0851440bd65"
+  content_hash: "ea18486609d2082cd831b58665488f90ccce4fdd6ec1ee571ad0a3315552bb46"
+  source_hash: "5dffb1b460c528aa066f8d956fa3b0d3781a20867ce411aac498c593bef1540d"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/pager.TestInstallMakesTheNameDurable"
   role: BINDING_ROLE_TESTS
@@ -565,8 +565,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-core-create"
-  content_hash: "693dd2add7bcc05c05e5a2e5df7e17f17c975fa5febfc326216a2ae8806475b2"
-  source_hash: "14a8e663b115d94d83d7a42ac0f875d748a5acaae35096a8163ac0851440bd65"
+  content_hash: "ea18486609d2082cd831b58665488f90ccce4fdd6ec1ee571ad0a3315552bb46"
+  source_hash: "5dffb1b460c528aa066f8d956fa3b0d3781a20867ce411aac498c593bef1540d"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/pager.TestInstallRefusesAnOccupiedPath"
   role: BINDING_ROLE_TESTS
@@ -576,8 +576,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-core-create"
-  content_hash: "693dd2add7bcc05c05e5a2e5df7e17f17c975fa5febfc326216a2ae8806475b2"
-  source_hash: "14a8e663b115d94d83d7a42ac0f875d748a5acaae35096a8163ac0851440bd65"
+  content_hash: "ea18486609d2082cd831b58665488f90ccce4fdd6ec1ee571ad0a3315552bb46"
+  source_hash: "5dffb1b460c528aa066f8d956fa3b0d3781a20867ce411aac498c593bef1540d"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/pager.TestRemoveMakesTheUnlinkDurable"
   role: BINDING_ROLE_TESTS
@@ -587,8 +587,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-core-create"
-  content_hash: "693dd2add7bcc05c05e5a2e5df7e17f17c975fa5febfc326216a2ae8806475b2"
-  source_hash: "14a8e663b115d94d83d7a42ac0f875d748a5acaae35096a8163ac0851440bd65"
+  content_hash: "ea18486609d2082cd831b58665488f90ccce4fdd6ec1ee571ad0a3315552bb46"
+  source_hash: "5dffb1b460c528aa066f8d956fa3b0d3781a20867ce411aac498c593bef1540d"
   backend: "go"
   symbol: "github.com/greatliontech/pando.TestOpenDuringCreateFindsThePathAbsent"
   role: BINDING_ROLE_TESTS
@@ -598,8 +598,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-core-create"
-  content_hash: "693dd2add7bcc05c05e5a2e5df7e17f17c975fa5febfc326216a2ae8806475b2"
-  source_hash: "14a8e663b115d94d83d7a42ac0f875d748a5acaae35096a8163ac0851440bd65"
+  content_hash: "ea18486609d2082cd831b58665488f90ccce4fdd6ec1ee571ad0a3315552bb46"
+  source_hash: "5dffb1b460c528aa066f8d956fa3b0d3781a20867ce411aac498c593bef1540d"
   backend: "go"
   symbol: "github.com/greatliontech/pando.TestOpenNeverCreates"
   role: BINDING_ROLE_TESTS
@@ -609,8 +609,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-core-create"
-  content_hash: "693dd2add7bcc05c05e5a2e5df7e17f17c975fa5febfc326216a2ae8806475b2"
-  source_hash: "14a8e663b115d94d83d7a42ac0f875d748a5acaae35096a8163ac0851440bd65"
+  content_hash: "ea18486609d2082cd831b58665488f90ccce4fdd6ec1ee571ad0a3315552bb46"
+  source_hash: "5dffb1b460c528aa066f8d956fa3b0d3781a20867ce411aac498c593bef1540d"
   backend: "go"
   symbol: "github.com/greatliontech/pando.TestOpenRacingACreationNeverSeesCorruption"
   role: BINDING_ROLE_TESTS
@@ -620,8 +620,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-core-create"
-  content_hash: "693dd2add7bcc05c05e5a2e5df7e17f17c975fa5febfc326216a2ae8806475b2"
-  source_hash: "14a8e663b115d94d83d7a42ac0f875d748a5acaae35096a8163ac0851440bd65"
+  content_hash: "ea18486609d2082cd831b58665488f90ccce4fdd6ec1ee571ad0a3315552bb46"
+  source_hash: "5dffb1b460c528aa066f8d956fa3b0d3781a20867ce411aac498c593bef1540d"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/pager.TestOpenFailurePaths"
   role: BINDING_ROLE_TESTS
@@ -631,8 +631,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-core-create"
-  content_hash: "693dd2add7bcc05c05e5a2e5df7e17f17c975fa5febfc326216a2ae8806475b2"
-  source_hash: "14a8e663b115d94d83d7a42ac0f875d748a5acaae35096a8163ac0851440bd65"
+  content_hash: "ea18486609d2082cd831b58665488f90ccce4fdd6ec1ee571ad0a3315552bb46"
+  source_hash: "5dffb1b460c528aa066f8d956fa3b0d3781a20867ce411aac498c593bef1540d"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/pager.TestOpenRefusesAFileUnlinkedBeforeItsLock"
   role: BINDING_ROLE_TESTS
@@ -642,8 +642,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-core-create"
-  content_hash: "693dd2add7bcc05c05e5a2e5df7e17f17c975fa5febfc326216a2ae8806475b2"
-  source_hash: "14a8e663b115d94d83d7a42ac0f875d748a5acaae35096a8163ac0851440bd65"
+  content_hash: "ea18486609d2082cd831b58665488f90ccce4fdd6ec1ee571ad0a3315552bb46"
+  source_hash: "5dffb1b460c528aa066f8d956fa3b0d3781a20867ce411aac498c593bef1540d"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/pager.TestOpenRefusesWhenTheLockCannotBeTaken"
   role: BINDING_ROLE_TESTS
@@ -1470,8 +1470,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-core-create"
-  content_hash: "693dd2add7bcc05c05e5a2e5df7e17f17c975fa5febfc326216a2ae8806475b2"
-  source_hash: "14a8e663b115d94d83d7a42ac0f875d748a5acaae35096a8163ac0851440bd65"
+  content_hash: "ea18486609d2082cd831b58665488f90ccce4fdd6ec1ee571ad0a3315552bb46"
+  source_hash: "5dffb1b460c528aa066f8d956fa3b0d3781a20867ce411aac498c593bef1540d"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/file.NewStoreID"
   role: BINDING_ROLE_IMPLEMENTS
@@ -1480,8 +1480,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-core-single-open"
-  content_hash: "795052491e8de32c9924964b7074d747e372a6f0c65bfa5a1d8c1cb0a8543ce1"
-  source_hash: "35dca1d4e3a07295884aba0e693457c2ca60b05e8a0e832c5b02437aa4fc00df"
+  content_hash: "f95f5fc9137f4ca9ea34794062ebc8bec274d03fcdae055722392e2ef92c3849"
+  source_hash: "4091af32908a65a1ae7b1f35e8bd5f9862015013cfbb093bcd5297bef351f6da"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/pager.TestOSVFSSharedAndExclusiveLockExclusion"
   role: BINDING_ROLE_TESTS
@@ -1746,5 +1746,87 @@ bindings {
   symbol: "github.com/greatliontech/pando.TestCrossProcessSubprocessSIGKILLRecovery"
   role: BINDING_ROLE_TESTS
   shape_hash: "819ba89151e24036952f0006e6929a7c36ee3ba09b7b73cfa2d18208cb43e8af"
+  clause_ordinal: 2
+}
+
+bindings {
+  requirement_id: "REQ-core-single-open"
+  content_hash: "f95f5fc9137f4ca9ea34794062ebc8bec274d03fcdae055722392e2ef92c3849"
+  source_hash: "4091af32908a65a1ae7b1f35e8bd5f9862015013cfbb093bcd5297bef351f6da"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/pager.OpenReadOnlyOSVFS"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "4a6b65cbcb03d869fd4b2cd5fa6c02c08c8965714bf68f92db117e18d1e800ff"
+}
+
+bindings {
+  requirement_id: "REQ-core-single-open"
+  content_hash: "f95f5fc9137f4ca9ea34794062ebc8bec274d03fcdae055722392e2ef92c3849"
+  source_hash: "4091af32908a65a1ae7b1f35e8bd5f9862015013cfbb093bcd5297bef351f6da"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestReadOnlyPermissionsEncryptedCloneScrubAndZeroWrites"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "e267349a7cbe83a93a90a87d455ff55c2d7353195c9e58201f9137ae83059921"
+}
+
+bindings {
+  requirement_id: "REQ-core-single-open"
+  content_hash: "f95f5fc9137f4ca9ea34794062ebc8bec274d03fcdae055722392e2ef92c3849"
+  source_hash: "4091af32908a65a1ae7b1f35e8bd5f9862015013cfbb093bcd5297bef351f6da"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestReadOnlyConfigAndMutationRefusals"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "cf3f9b40aa12097dd72acaec233db6fa0a5af9fc007ddb13cccdaa3a806ddbbd"
+}
+
+bindings {
+  requirement_id: "REQ-core-single-open"
+  content_hash: "f95f5fc9137f4ca9ea34794062ebc8bec274d03fcdae055722392e2ef92c3849"
+  source_hash: "4091af32908a65a1ae7b1f35e8bd5f9862015013cfbb093bcd5297bef351f6da"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestReadOnlyLockSharingAndThreeModeExclusion"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "6c77dc59aea80cb862834bd8d9ecac85d9065c92d218cdba8c3d2a0e92f8f889"
+}
+
+bindings {
+  requirement_id: "REQ-core-single-open"
+  content_hash: "f95f5fc9137f4ca9ea34794062ebc8bec274d03fcdae055722392e2ef92c3849"
+  source_hash: "4091af32908a65a1ae7b1f35e8bd5f9862015013cfbb093bcd5297bef351f6da"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/pager.TestReadOnlyPagerZeroWritesAndRefusals"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "3cd9ba56daff7e8dd728159e420cad0f9b41b4d5685526c34bcdbf73ce1e7620"
+}
+
+bindings {
+  requirement_id: "REQ-core-offline-copy"
+  content_hash: "501b84c5472cb6ef49ac25b54fd3084c8492d97ae692b62141a6a008be0227ed"
+  source_hash: "71742751cf58494002f4daa2c9eb5edceee44119a10e5d712bcd9e449699c3e8"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestReadOnlyPermissionsEncryptedCloneScrubAndZeroWrites"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "e267349a7cbe83a93a90a87d455ff55c2d7353195c9e58201f9137ae83059921"
+}
+
+bindings {
+  requirement_id: "REQ-core-corruption-verdict"
+  content_hash: "0a4cae6937f4873ae9f0577457a94d98760b4c4cadb019c644cb7c8a1ce0e84a"
+  source_hash: "c413b66b2207e52dbb955c91e316c4bb14620325260a165a685a3d688cc202f2"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestReadOnlyConfigAndMutationRefusals"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "cf3f9b40aa12097dd72acaec233db6fa0a5af9fc007ddb13cccdaa3a806ddbbd"
+  clause_ordinal: 3
+}
+
+bindings {
+  requirement_id: "REQ-core-create"
+  content_hash: "ea18486609d2082cd831b58665488f90ccce4fdd6ec1ee571ad0a3315552bb46"
+  source_hash: "5dffb1b460c528aa066f8d956fa3b0d3781a20867ce411aac498c593bef1540d"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestOpenOrCreateSemanticsAndConcurrentRace"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "5ece7a8b54eb727f10b2334700df8f88eb04edf07b700b45447c1815d097dd0c"
   clause_ordinal: 2
 }

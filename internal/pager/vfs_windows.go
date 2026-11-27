@@ -26,11 +26,16 @@ const (
 	// view alignment granularity (64 KiB across amd64 and arm64).
 	winAllocGranularity = 64 << 10
 
-	// Store-lock 1-byte sentinel at offset 2^63 - 1: Windows byte-range
-	// locks are mandatory against ReadFile/WriteFile, so the store lock
-	// sits above maxAllowedMaxSize and never overlaps [0, MaxSize) I/O.
-	winStoreLockLow  = 0xFFFFFFFF
-	winStoreLockHigh = 0x7FFFFFFF
+	// Store-lock sentinels above maxAllowedMaxSize (never overlapping
+	// [0, MaxSize) mandatory-locked I/O):
+	//   - Exclusive lock: 2 bytes at [2^63 - 2, 2^63)
+	//   - Shared lock:    1 byte  at [2^63 - 1, 2^63)
+	// Overlapping ranges let downgradeToSharedLock acquire the 1-byte shared
+	// lock on the same HANDLE before unlocking the 2-byte exclusive range,
+	// leaving zero unlocked gap where a SingleProcess contender could slip in.
+	winStoreExclLow    = 0xFFFFFFFE
+	winStoreSharedLow  = 0xFFFFFFFF
+	winStoreLockHigh   = 0x7FFFFFFF
 )
 
 const errShrinkBusy Error = "pager: file mapping busy during shrink"
@@ -71,10 +76,12 @@ type osVFS struct {
 	rename        func(oldpath, newpath string) error
 	cow           bool
 	shared        bool
+	readOnly      bool
 	customDirSync bool
 
 	mu          sync.Mutex
 	wm          winMapping
+	roAddr      uintptr
 	logicalSize int64
 }
 
@@ -92,6 +99,7 @@ func newOSVFS(f *os.File, name, path string, opts osOpenOptions, h osHooks, cust
 		dirSync:       h.dirSync,
 		rename:        h.rename,
 		shared:        opts.shared,
+		readOnly:      opts.readOnly,
 		customDirSync: customDirSync,
 		logicalSize:   logical,
 	}
@@ -133,18 +141,26 @@ func winPathPtr(path string) (*uint16, error) {
 // in DesiredAccess so external os.Open / os.ReadFile readers remain
 // compatible.
 func openStoreFile(path string, excl bool) (*os.File, error) {
-	p16, err := winPathPtr(path)
-	if err != nil {
-		return nil, &os.PathError{Op: "open", Path: path, Err: err}
-	}
 	access := uint32(windows.GENERIC_READ | windows.GENERIC_WRITE)
-	share := uint32(windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE | windows.FILE_SHARE_DELETE)
 	createmode := uint32(windows.OPEN_EXISTING)
 	attrs := uint32(windows.FILE_ATTRIBUTE_NORMAL)
 	if excl {
 		createmode = windows.CREATE_NEW
 		attrs |= windows.FILE_FLAG_OPEN_REPARSE_POINT
 	}
+	return openWinFile(path, access, createmode, attrs)
+}
+
+func openStoreFileReadOnly(path string) (*os.File, error) {
+	return openWinFile(path, windows.GENERIC_READ, windows.OPEN_EXISTING, windows.FILE_ATTRIBUTE_NORMAL)
+}
+
+func openWinFile(path string, access, createmode, attrs uint32) (*os.File, error) {
+	p16, err := winPathPtr(path)
+	if err != nil {
+		return nil, &os.PathError{Op: "open", Path: path, Err: err}
+	}
+	share := uint32(windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE | windows.FILE_SHARE_DELETE)
 	h, err := windows.CreateFile(p16, access, share, nil, createmode, attrs, 0)
 	if err != nil {
 		if err == windows.ERROR_ACCESS_DENIED {
@@ -157,19 +173,51 @@ func openStoreFile(path string, excl bool) (*os.File, error) {
 	return os.NewFile(uintptr(h), path), nil
 }
 
-func storeLockOverlapped() *windows.Overlapped {
+func storeExclOverlapped() *windows.Overlapped {
 	return &windows.Overlapped{
-		Offset:     winStoreLockLow,
+		Offset:     winStoreExclLow,
+		OffsetHigh: winStoreLockHigh,
+	}
+}
+
+func storeSharedOverlapped() *windows.Overlapped {
+	return &windows.Overlapped{
+		Offset:     winStoreSharedLow,
 		OffsetHigh: winStoreLockHigh,
 	}
 }
 
 func lockStoreFile(f *os.File, exclusive bool) error {
-	flags := uint32(windows.LOCKFILE_FAIL_IMMEDIATELY)
 	if exclusive {
-		flags |= windows.LOCKFILE_EXCLUSIVE_LOCK
+		return windows.LockFileEx(
+			windows.Handle(f.Fd()),
+			windows.LOCKFILE_EXCLUSIVE_LOCK|windows.LOCKFILE_FAIL_IMMEDIATELY,
+			0, 2, 0,
+			storeExclOverlapped(),
+		)
 	}
-	return windows.LockFileEx(windows.Handle(f.Fd()), flags, 0, 1, 0, storeLockOverlapped())
+	return windows.LockFileEx(
+		windows.Handle(f.Fd()),
+		windows.LOCKFILE_FAIL_IMMEDIATELY,
+		0, 1, 0,
+		storeSharedOverlapped(),
+	)
+}
+
+func (v *osVFS) downgradeToSharedLock() error {
+	if err := lockStoreFile(v.f, false); err != nil {
+		if isLockContended(err) {
+			return ErrLocked
+		}
+		return err
+	}
+	if err := windows.UnlockFileEx(windows.Handle(v.f.Fd()), 0, 2, 0, storeExclOverlapped()); err != nil {
+		return err
+	}
+	v.mu.Lock()
+	v.shared = true
+	v.mu.Unlock()
+	return nil
 }
 
 func isLockContended(err error) bool {
@@ -236,6 +284,9 @@ func renameNoReplace(oldpath, newpath string) error {
 func syncDir(string, bool) error { return nil }
 
 func (v *osVFS) syncParentEntry() error {
+	if v.readOnly {
+		return nil
+	}
 	if err := windows.FlushFileBuffers(windows.Handle(v.f.Fd())); err != nil {
 		return err
 	}
@@ -379,15 +430,47 @@ func (v *osVFS) Map(maxSize int64) ([]byte, error) {
 	if maxSize <= 0 || maxSize > math.MaxInt-winAllocGranularity {
 		return nil, fmt.Errorf("pager: invalid mmap size %d", maxSize)
 	}
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.wm.base != 0 || v.roAddr != 0 {
+		return nil, fmt.Errorf("pager: mapping already established")
+	}
+	if v.readOnly {
+		st, err := v.f.Stat()
+		if err != nil {
+			return nil, err
+		}
+		fileLen := st.Size()
+		mapLen := min(fileLen, maxSize)
+		if mapLen <= 0 {
+			res := ceilWinG(maxSize)
+			addr, verr := windows.VirtualAlloc(0, uintptr(res), windows.MEM_RESERVE, windows.PAGE_NOACCESS)
+			if verr != nil {
+				return nil, fmt.Errorf("pager: VirtualAlloc reserve %d: %w", res, verr)
+			}
+			v.wm = winMapping{base: addr, reservation: res}
+			return unsafe.Slice(addrToBytePtr(addr), res)[:0:0], nil
+		}
+		section, err := windows.CreateFileMapping(windows.Handle(v.f.Fd()), nil, windows.PAGE_READONLY, 0, 0, nil)
+		if err != nil {
+			return nil, fmt.Errorf("pager: CreateFileMapping read-only %d: %w", fileLen, err)
+		}
+		defer windows.CloseHandle(section)
+		var numBytes uintptr
+		if mapLen < fileLen {
+			numBytes = uintptr(mapLen)
+		}
+		addr, err := windows.MapViewOfFile(section, windows.FILE_MAP_READ, 0, 0, numBytes)
+		if err != nil {
+			return nil, fmt.Errorf("pager: MapViewOfFile read-only %d: %w", mapLen, err)
+		}
+		v.roAddr = addr
+		return unsafe.Slice(addrToBytePtr(addr), mapLen), nil
+	}
 	if err := findPlaceholderAPIs(); err != nil {
 		return nil, err
 	}
 	res := ceilWinG(maxSize)
-	v.mu.Lock()
-	defer v.mu.Unlock()
-	if v.wm.base != 0 {
-		return nil, fmt.Errorf("pager: mapping already established")
-	}
 	r1, _, callErr := procVirtualAlloc2.Call(
 		uintptr(windows.CurrentProcess()),
 		0,
@@ -438,11 +521,24 @@ func (v *osVFS) Map(maxSize int64) ([]byte, error) {
 }
 
 func (v *osVFS) Unmap(m []byte) error {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.readOnly {
+		if v.roAddr != 0 {
+			addr := v.roAddr
+			v.roAddr = 0
+			return windows.UnmapViewOfFile(addr)
+		}
+		if v.wm.base != 0 {
+			base := v.wm.base
+			v.wm = winMapping{}
+			return windows.VirtualFree(base, 0, windows.MEM_RELEASE)
+		}
+		return nil
+	}
 	if len(m) == 0 {
 		return nil
 	}
-	v.mu.Lock()
-	defer v.mu.Unlock()
 	if v.wm.base == 0 {
 		return nil
 	}

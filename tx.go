@@ -9,7 +9,8 @@ import (
 	"github.com/greatliontech/pando/internal/tree"
 )
 
-// ErrReadOnly reports a mutation through a read-only transaction.
+// ErrReadOnly reports a mutation attempted through a read-only transaction
+// or read-only database handle, or a creation requested with Options.ReadOnly.
 var ErrReadOnly = errors.New("pando: read-only transaction")
 
 // ErrOutOfScope reports a write to a tree outside the update's

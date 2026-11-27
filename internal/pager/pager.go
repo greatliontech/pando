@@ -67,6 +67,9 @@ func (e Error) Error() string { return string(e) }
 // ErrInvalidKey reports an invalid, missing, or mismatched encryption key at Open or Create.
 const ErrInvalidKey = file.ErrInvalidKey
 
+// ErrReadOnly reports a mutation or creation attempted in read-only mode.
+const ErrReadOnly Error = "pager: read-only"
+
 var le = binary.LittleEndian
 
 // WindowPolicy selects the map-write window path per pager
@@ -115,6 +118,11 @@ type Options struct {
 	// anchor — bounded loss, never an inconsistent state. Default is
 	// every-commit sync.
 	Anchored bool
+	// ReadOnly opens an existing store file in read-only mode (O_RDONLY /
+	// GENERIC_READ) under a shared non-blocking OS lock, performing zero
+	// writes, truncations, syncs, or sidecar creations. Incompatible with
+	// Create, Anchored, and CrossProcess.
+	ReadOnly bool
 	// NoFullFsync opts macOS durability barriers down from
 	// fcntl(F_FULLFSYNC) to host-buffer fsync(2); ignored on other
 	// operating systems.
@@ -195,13 +203,13 @@ type Pager struct {
 	windowExtentMin uint64
 	poisonRecycled  bool // Options: pool hits filled with 0xAA
 
-	highWater  node.UnitID // first unallocated page id
-	frozen     node.UnitID // savepoint frontier for fresh pages: below it shadows, not mutates
-	dirty      map[node.UnitID][]byte
-	dirtyPeak  int
-	slab       [][]byte                 // dirty buffers of the open batch
-	exempt     map[node.UnitID]struct{} // overflow followers: no trailing page digest
-	exemptPeak int
+	highWater      node.UnitID // first unallocated page id
+	frozen         node.UnitID // savepoint frontier for fresh pages: below it shadows, not mutates
+	dirty          map[node.UnitID][]byte
+	dirtyPeak      int
+	slab           [][]byte                 // dirty buffers of the open batch
+	exempt         map[node.UnitID]struct{} // overflow followers: no trailing page digest
+	exemptPeak     int
 	extHeads       []node.UnitID         // overflow heads of the open batch
 	retired        []node.UnitID         // pages the batch unreferenced (feeds the retired-page log)
 	pool           [slabClasses][][]byte // recycled power-of-two slab buffers (1..16 units; contents undefined)
@@ -328,9 +336,9 @@ type Pager struct {
 	// gateAnchor/gatePins memoize reclaimGate per batch (gateValid;
 	// invalidated at compose): one epoch-list scan per batch instead
 	// of one per considered entry per allocation.
-	gateValid   bool
-	gateAnchor  uint64
-	gatePins    []uint64
+	gateValid      bool
+	gateAnchor     uint64
+	gatePins       []uint64
 	pendingRPL     *rplUpdate
 	rplNext        []rplSeg
 	rplTailBuf     [2][]rplEntry
@@ -343,7 +351,7 @@ type Pager struct {
 	defragCounts   []int
 	slotBuf        [file.EncryptedSlotSize]byte
 	quarantined    atomic.Uint64 // read and reset off the write path
-	reusedUnits uint64
+	reusedUnits    uint64
 
 	// Maintenance state. step is the current maintenance step's
 	// placement, set and cleared as a unit (stepPlacement).
@@ -379,7 +387,7 @@ type Pager struct {
 	pendingShrink    int64         // 0 = none; owed once a publish promoted it
 	pendingShrinkSeq uint64        // commit seq that promoted pendingShrink
 	pendingReleased  uint64        // units the owed release freed
-	releasedUnits   atomic.Uint64 // read off the write path
+	releasedUnits    atomic.Uint64 // read off the write path
 	// writtenBytes counts physical bytes the engine wrote — page
 	// writes (map-window pages included: their bytes hit the file
 	// through the mapping) and meta-slot writes — the
@@ -426,6 +434,7 @@ type Pager struct {
 	// durable or not.
 	anchor        uint64
 	anchored      bool
+	readOnly      bool
 	adoptedSynced bool
 	hints         MapHints
 
@@ -487,6 +496,18 @@ func open(path string, opt Options, fresh bool) (_ *Pager, err error) {
 	if err := file.ValidateKeyLength(opt.EncryptionKey); err != nil {
 		return nil, err
 	}
+	if opt.ReadOnly {
+		if fresh {
+			return nil, fmt.Errorf("%w: cannot create store with Options.ReadOnly", ErrReadOnly)
+		}
+		if opt.Anchored {
+			return nil, fmt.Errorf("pager: ReadOnly mode cannot be combined with Anchored")
+		}
+		if opt.CrossProcess != nil {
+			return nil, fmt.Errorf("pager: ReadOnly mode cannot be combined with CrossProcess")
+		}
+		opt.sharedLock = true
+	}
 	if opt.windowExtentMin == 0 {
 		opt.windowExtentMin = windowExtentMin
 	}
@@ -500,6 +521,9 @@ func open(path string, opt Options, fresh bool) (_ *Pager, err error) {
 		if err := validateCrossProcessOptions(path, opt); err != nil {
 			return nil, err
 		}
+		if !fresh && opt.VFS == nil {
+			return openCrossProcessOS(path, opt)
+		}
 		opt.sharedLock = true
 	}
 	v := opt.VFS
@@ -508,6 +532,7 @@ func open(path string, opt Options, fresh bool) (_ *Pager, err error) {
 		osv, oerr := openOSVFSOpts(path, osOpenOptions{
 			create:      fresh,
 			shared:      opt.sharedLock,
+			readOnly:    opt.ReadOnly,
 			noFullFsync: opt.NoFullFsync,
 		}, osHooks{})
 		if oerr != nil {
@@ -523,21 +548,21 @@ func open(path string, opt Options, fresh bool) (_ *Pager, err error) {
 	var p *Pager
 	opened := false
 	defer func() {
-		if !opened && p != nil {
-			if p.coord != nil {
-				_ = p.coord.Close()
-				p.coord = nil
-			}
-			if p.m != nil {
+		if !opened {
+			if p != nil && p.m != nil {
 				_ = v.Unmap(p.m)
 				p.m = nil
 			}
-		}
-		if owned && !opened {
-			if fresh {
-				undoCreate(v, v.Close, &err)
-			} else if cerr := v.Close(); cerr != nil {
-				err = errors.Join(err, cerr)
+			if owned {
+				if fresh {
+					undoCreate(v, v.Close, &err)
+				} else if cerr := v.Close(); cerr != nil {
+					err = errors.Join(err, cerr)
+				}
+			}
+			if p != nil && p.coord != nil {
+				_ = p.coord.Close()
+				p.coord = nil
 			}
 		}
 	}()
@@ -548,30 +573,14 @@ func open(path string, opt Options, fresh bool) (_ *Pager, err error) {
 	if fresh && size != 0 {
 		return nil, fmt.Errorf("pager: create over a %d-byte file", size)
 	}
-	p = &Pager{
-		f:               v,
-		maxSize:         opt.MaxSize,
-		fileSize:        size,
-		checksums:       opt.Checksums && len(opt.EncryptionKey) == 0,
-		anchored:        opt.Anchored,
-		forceSlab:       opt.CrossProcess != nil || len(opt.EncryptionKey) > 0 || opt.Windows == WindowsOff || (opt.Windows == WindowsAuto && cowAllocation(v)),
-		windowExtentMin: opt.windowExtentMin,
-		poisonRecycled:  opt.poisonRecycled,
-		hints:           opt.Hints,
-		dirty:           map[node.UnitID][]byte{},
-		exempt:          map[node.UnitID]struct{}{},
-		sinceReused:     map[node.UnitID]struct{}{},
-		winPages:        map[node.UnitID]struct{}{},
-		allocSeqs:       map[node.UnitID]uint64{},
-	}
-	p.liveFileSize.Store(size)
+	p = newBasePager(v, size, opt)
 	if fresh {
 		if err := p.initCreated(opt.EncryptionKey); err != nil {
 			return nil, err
 		}
 		p.adoptedSynced = true
 	} else if opt.CrossProcess != nil {
-		if err := p.openCrossProcess(path, *opt.CrossProcess, opt.EncryptionKey); err != nil {
+		if err := p.openCrossProcess(path, *opt.CrossProcess, opt.EncryptionKey, false, nil); err != nil {
 			return nil, err
 		}
 		opened = true
@@ -579,7 +588,7 @@ func open(path string, opt Options, fresh bool) (_ *Pager, err error) {
 	} else if err := p.recover(opt.EncryptionKey); err != nil {
 		return nil, err
 	} else {
-		p.adoptedSynced = true
+		p.adoptedSynced = !p.readOnly
 	}
 	// The mapping must cover the frontier — the recovered one, or a
 	// fresh file's meta region: a MaxSize below it could neither
@@ -610,6 +619,30 @@ func open(path string, opt Options, fresh bool) (_ *Pager, err error) {
 	p.listedUnits.Store(p.sumListed())
 	opened = true
 	return p, nil
+}
+
+func newBasePager(v VFS, size int64, opt Options) *Pager {
+	p := &Pager{
+		f:               v,
+		maxSize:         opt.MaxSize,
+		fileSize:        size,
+		checksums:       opt.Checksums && len(opt.EncryptionKey) == 0,
+		anchored:        opt.Anchored,
+		readOnly:        opt.ReadOnly,
+		forceSlab:       opt.ReadOnly || opt.CrossProcess != nil || len(opt.EncryptionKey) > 0 || opt.Windows == WindowsOff || (opt.Windows == WindowsAuto && cowAllocation(v)),
+		windowExtentMin: opt.windowExtentMin,
+		poisonRecycled:  opt.poisonRecycled,
+		hints:           opt.Hints,
+	}
+	if !opt.ReadOnly {
+		p.dirty = map[node.UnitID][]byte{}
+		p.exempt = map[node.UnitID]struct{}{}
+		p.sinceReused = map[node.UnitID]struct{}{}
+		p.winPages = map[node.UnitID]struct{}{}
+		p.allocSeqs = map[node.UnitID]uint64{}
+	}
+	p.liveFileSize.Store(size)
+	return p
 }
 
 // initCreated adopts the empty state of a just-created file without
@@ -689,8 +722,11 @@ func (p *Pager) recover(key []byte) error {
 	} else {
 		p.checksums = m.Flags&file.FlagChecksums != 0
 	}
-	// The adopted slot is written back and barriered before anything
-	// is served over it (REQ-format-adopted-meta).
+	if p.readOnly {
+		return nil
+	}
+	// The adopted slot is written back and barriered before any commit
+	// is accepted over it (REQ-format-adopted-meta).
 	return p.writeBackAdoptedSlot(a, b, slot)
 }
 
@@ -732,6 +768,9 @@ func (p *Pager) Root() node.UnitID { return node.UnitID(p.meta.Root) }
 
 // Checksums reports whether page digests are enabled for this file.
 func (p *Pager) Checksums() bool { return p.checksums }
+
+// ReadOnly reports whether the pager was opened in read-only mode.
+func (p *Pager) ReadOnly() bool { return p.readOnly }
 
 // Encrypted reports whether store-level XAES-256-GCM encryption is enabled.
 func (p *Pager) Encrypted() bool { return p.cipher != nil }
@@ -781,7 +820,7 @@ func (p *Pager) Unit(id node.UnitID) []byte {
 		return nil
 	}
 	off := int64(id) * UnitSize
-	if off+UnitSize > p.fileSize {
+	if end := off + UnitSize; end > p.fileSize || end > int64(len(p.m)) {
 		return nil
 	}
 	return p.m[off : off+UnitSize]
@@ -1414,6 +1453,9 @@ func (p *Pager) Shadow(id node.UnitID, n int) (node.UnitID, []byte, error) {
 func (p *Pager) Commit(root node.UnitID) error {
 	if err := p.Faulted(); err != nil {
 		return err
+	}
+	if p.readOnly {
+		return ErrReadOnly
 	}
 	if p.releaseArmed {
 		// One release mechanism, both sync modes: the commit's meta
@@ -2222,6 +2264,9 @@ func (p *Pager) Checkpoint() error {
 	if err := p.Faulted(); err != nil {
 		return err
 	}
+	if p.readOnly {
+		return ErrReadOnly
+	}
 	if p.anchor == p.meta.Seq {
 		// Nothing new to anchor — but an owed shrink (a release whose
 		// naming slot is already durable) still applies.
@@ -2444,7 +2489,7 @@ func (p *Pager) Remove() error { return p.f.Remove() }
 func (p *Pager) Close() error {
 	var firstErr error
 	if p.coord != nil {
-		if err := p.coord.Close(); err != nil && firstErr == nil {
+		if err := p.coord.Drain(); err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}
@@ -2462,6 +2507,11 @@ func (p *Pager) Close() error {
 	}
 	if err := p.f.Close(); err != nil && firstErr == nil {
 		firstErr = err
+	}
+	if p.coord != nil {
+		if err := p.coord.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
 	}
 	return firstErr
 }

@@ -3,8 +3,8 @@
 
 bindings {
   requirement_id: "REQ-batch-exactly-once"
-  content_hash: "01ac4f115b84dd3f14194edf8a2ff5f8c4f05208ae7b487aeff5324061116e1c"
-  source_hash: "ee25561863b42f8ebc4b691363412a25f6eb1993ba5ca2c69240c15ffce5ff2d"
+  content_hash: "a484015eb0de650b98c87923395711d8ed9ab6447f88d5268c07d5e5d843e2db"
+  source_hash: "e5701feb04d68ee69fef85d6b57eb90a457e0bff80f982c94421584d35c8e46b"
   backend: "go"
   symbol: "github.com/greatliontech/pando.TestGroupCommitConcurrency"
   role: BINDING_ROLE_TESTS
@@ -283,8 +283,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-batch-read-only"
-  content_hash: "dca53c597a9a112a2d446f8cd332990cd1f3ef0de60ca14c0aa6d2c4d0e56386"
-  source_hash: "e97b702cf17c7950f34c5ff513524f263894e19a55cb6f0b47c15c330f695f42"
+  content_hash: "e5b39ffdc5d9163ed412916c3c62f69580b10f4551d97e54da27b6f1fbe1348b"
+  source_hash: "35d3a829508deb3b8a5c2f7e1b86b523c4fb8c4c4fdc9fe1c550d9fb367bee8a"
   backend: "go"
   symbol: "github.com/greatliontech/pando.TestReadClosuresRefuseEveryWrite"
   role: BINDING_ROLE_TESTS
@@ -383,8 +383,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-batch-exactly-once"
-  content_hash: "01ac4f115b84dd3f14194edf8a2ff5f8c4f05208ae7b487aeff5324061116e1c"
-  source_hash: "ee25561863b42f8ebc4b691363412a25f6eb1993ba5ca2c69240c15ffce5ff2d"
+  content_hash: "a484015eb0de650b98c87923395711d8ed9ab6447f88d5268c07d5e5d843e2db"
+  source_hash: "e5701feb04d68ee69fef85d6b57eb90a457e0bff80f982c94421584d35c8e46b"
   backend: "go"
   symbol: "github.com/greatliontech/pando.FuzzBatchEquivalenceIsolationAndScopes"
   role: BINDING_ROLE_TESTS
@@ -433,8 +433,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-batch-exactly-once"
-  content_hash: "01ac4f115b84dd3f14194edf8a2ff5f8c4f05208ae7b487aeff5324061116e1c"
-  source_hash: "ee25561863b42f8ebc4b691363412a25f6eb1993ba5ca2c69240c15ffce5ff2d"
+  content_hash: "a484015eb0de650b98c87923395711d8ed9ab6447f88d5268c07d5e5d843e2db"
+  source_hash: "e5701feb04d68ee69fef85d6b57eb90a457e0bff80f982c94421584d35c8e46b"
   backend: "go"
   symbol: "github.com/greatliontech/pando.TestPropGroupCommitBatchEquivalence"
   role: BINDING_ROLE_TESTS
@@ -469,4 +469,44 @@ bindings {
   symbol: "github.com/greatliontech/pando.TestPropGroupCommitBatchEquivalence"
   role: BINDING_ROLE_TESTS
   shape_hash: "595437f21481904d2b14d84a3c985002c43086d4f23dd4c140117426ac1e7cc7"
+}
+
+bindings {
+  requirement_id: "REQ-batch-read-only"
+  content_hash: "e5b39ffdc5d9163ed412916c3c62f69580b10f4551d97e54da27b6f1fbe1348b"
+  source_hash: "35d3a829508deb3b8a5c2f7e1b86b523c4fb8c4c4fdc9fe1c550d9fb367bee8a"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.DB.checkWritable"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "3318d47def2cb49c237746fc14e1655f2ffaed2448b122bec1e4cca23590a0e0"
+}
+
+bindings {
+  requirement_id: "REQ-batch-read-only"
+  content_hash: "e5b39ffdc5d9163ed412916c3c62f69580b10f4551d97e54da27b6f1fbe1348b"
+  source_hash: "35d3a829508deb3b8a5c2f7e1b86b523c4fb8c4c4fdc9fe1c550d9fb367bee8a"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestReadOnlyConfigAndMutationRefusals"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "cf3f9b40aa12097dd72acaec233db6fa0a5af9fc007ddb13cccdaa3a806ddbbd"
+}
+
+bindings {
+  requirement_id: "REQ-batch-read-only"
+  content_hash: "e5b39ffdc5d9163ed412916c3c62f69580b10f4551d97e54da27b6f1fbe1348b"
+  source_hash: "35d3a829508deb3b8a5c2f7e1b86b523c4fb8c4c4fdc9fe1c550d9fb367bee8a"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/pager.TestReadOnlyPagerZeroWritesAndRefusals"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "3cd9ba56daff7e8dd728159e420cad0f9b41b4d5685526c34bcdbf73ce1e7620"
+}
+
+bindings {
+  requirement_id: "REQ-batch-exactly-once"
+  content_hash: "a484015eb0de650b98c87923395711d8ed9ab6447f88d5268c07d5e5d843e2db"
+  source_hash: "e5701feb04d68ee69fef85d6b57eb90a457e0bff80f982c94421584d35c8e46b"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestReadOnlyConfigAndMutationRefusals"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "cf3f9b40aa12097dd72acaec233db6fa0a5af9fc007ddb13cccdaa3a806ddbbd"
 }

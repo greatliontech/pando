@@ -29,7 +29,7 @@ type Snap struct {
 	// page this snapshot legitimately references sits below the
 	// shrunk size by the reclaim-floor argument, so the clamp never
 	// rejects a valid read.
-	live      *atomic.Int64
+	live       *atomic.Int64
 	highWater  node.UnitID
 	meta       file.Meta
 	checksums  bool
@@ -346,7 +346,7 @@ func (s *Snap) Unit(id node.UnitID) []byte {
 		return nil
 	}
 	off := int64(id) * UnitSize
-	if end := off + UnitSize; end > s.fileSize || end > s.live.Load() {
+	if end := off + UnitSize; end > s.fileSize || end > s.live.Load() || end > int64(len(s.m)) {
 		return nil
 	}
 	return s.m[off : off+UnitSize]

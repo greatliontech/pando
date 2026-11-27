@@ -44,12 +44,20 @@ func openStoreFile(path string, excl bool) (*os.File, error) {
 	return os.OpenFile(path, os.O_RDWR, 0)
 }
 
+func openStoreFileReadOnly(path string) (*os.File, error) {
+	return os.OpenFile(path, os.O_RDONLY, 0)
+}
+
 func lockStoreFile(f *os.File, exclusive bool) error {
 	how := syscall.LOCK_SH | syscall.LOCK_NB
 	if exclusive {
 		how = syscall.LOCK_EX | syscall.LOCK_NB
 	}
 	return syscall.Flock(int(f.Fd()), how)
+}
+
+func (v *osVFS) downgradeToSharedLock() error {
+	return syscall.Flock(int(v.f.Fd()), syscall.LOCK_SH|syscall.LOCK_NB)
 }
 
 func isLockContended(err error) bool {

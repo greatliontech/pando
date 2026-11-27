@@ -26,6 +26,9 @@ func (db *DB) CompactStep(budget int) (CompactReport, error) {
 
 func (db *DB) compactStep(budget int, cadenced, accelerated bool) (CompactReport, error) {
 	var rep CompactReport
+	if err := db.checkWritable(); err != nil {
+		return rep, err
+	}
 	if budget <= 0 {
 		return rep, fmt.Errorf("pando: compaction budget %d", budget)
 	}
@@ -194,6 +197,9 @@ func (db *DB) DefragStep(budget int) (DefragReport, error) {
 
 func (db *DB) defragStep(budget int, cadenced, accelerated bool) (DefragReport, error) {
 	var rep DefragReport
+	if err := db.checkWritable(); err != nil {
+		return rep, err
+	}
 	if budget <= 0 {
 		return rep, fmt.Errorf("pando: defrag budget %d", budget)
 	}

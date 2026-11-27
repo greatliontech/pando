@@ -134,10 +134,10 @@ type Tree struct {
 	// tree — the NXDOMAIN shape needs no descent. Not armed when either
 	// edge key is an overflow form: truncated resident bounds cannot
 	// prove containment.
-	hintBounds     bool
-	hintFirst      bool
-	hintLoOK       bool
-	hintHiOK       bool
+	hintBounds      bool
+	hintFirst       bool
+	hintLoOK        bool
+	hintHiOK        bool
 	hintLo, hintHi  []byte
 	hintLoSink      func(k, v []byte, ke *node.KeyExtentRef, ve *node.ExtentRef)
 	hintHiSink      func(k, v []byte, ke *node.KeyExtentRef, ve *node.ExtentRef)

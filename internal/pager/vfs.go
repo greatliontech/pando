@@ -128,11 +128,12 @@ func cowFilesystem(typ uint32) bool {
 	return false
 }
 
-// osOpenOptions configures openOSVFSOpts across exclusive/shared locking
-// and platform barrier options.
+// osOpenOptions configures openOSVFSOpts across exclusive/shared/read-only
+// locking and platform barrier options.
 type osOpenOptions struct {
 	create      bool
 	shared      bool
+	readOnly    bool
 	noFullFsync bool
 }
 
@@ -152,6 +153,15 @@ type osOpenOptions struct {
 // the descriptor and the mapping are gone — Close, or process death.
 func OpenOSVFS(path string) (*osVFS, error) {
 	return openOSVFSOpts(path, osOpenOptions{}, osHooks{})
+}
+
+// OpenReadOnlyOSVFS opens the real OS-backed VFS over the existing store
+// file at path in read-only mode (O_RDONLY / GENERIC_READ) under a shared,
+// non-blocking OS advisory lock, refusing with ErrLocked if an exclusive
+// writer or cross-process coordinator holds the store, without creating
+// sidecars or executing any write, truncate, or sync syscalls.
+func OpenReadOnlyOSVFS(path string) (*osVFS, error) {
+	return openOSVFSOpts(path, osOpenOptions{shared: true, readOnly: true}, osHooks{})
 }
 
 // CreateOSVFS makes the file of a store being created at path: a
@@ -269,6 +279,10 @@ func openOSVFS(path string, create bool, hooks osHooks) (*osVFS, error) {
 // (REQ-reclaim-space-edges), named here before any pager exists to
 // name it.
 func openOSVFSOpts(path string, opts osOpenOptions, hooks osHooks) (*osVFS, error) {
+	customOpen := hooks.open != nil
+	if opts.readOnly {
+		opts.shared = true
+	}
 	h, customDirSync := hooks.withDefaults(opts.noFullFsync)
 	name := path
 	if opts.create {
@@ -290,7 +304,12 @@ func openOSVFSOpts(path string, opts osOpenOptions, hooks osHooks) (*osVFS, erro
 			}
 		}
 		var err error
-		if f, err = h.open(name, opts.create); err == nil {
+		if opts.readOnly && !customOpen {
+			f, err = openStoreFileReadOnly(name)
+		} else {
+			f, err = h.open(name, opts.create)
+		}
+		if err == nil {
 			break
 		}
 		if opts.create && isAlreadyExists(err) && attempt < 4 {
@@ -332,7 +351,13 @@ func openOSVFSOpts(path string, opts osOpenOptions, hooks osHooks) (*osVFS, erro
 		f.Close()
 		return nil, fmt.Errorf("pager: store file %s: %w", path, fs.ErrNotExist)
 	}
-	if opts.create {
+	if opts.readOnly {
+		if active, cerr := hasLiveCoordinator(path); cerr != nil {
+			return fail(fmt.Errorf("pager: probe coordinator lock: %w", cerr))
+		} else if active {
+			return fail(ErrLocked)
+		}
+	} else if opts.create {
 		// The install's exclusive rename, probed now — the temporary
 		// renamed once onto another temporary name — so a filesystem
 		// without it refuses the creation before the caller's
@@ -408,6 +433,16 @@ func (v *osVFS) Install() error {
 	if v.name == v.path {
 		return nil
 	}
+	if err := v.renameToPath(); err != nil {
+		return err
+	}
+	return v.syncInstalledDir()
+}
+
+func (v *osVFS) renameToPath() error {
+	if v.name == v.path {
+		return nil
+	}
 	if err := v.rename(v.name, v.path); err != nil {
 		switch {
 		case isAlreadyExists(err):
@@ -418,6 +453,10 @@ func (v *osVFS) Install() error {
 		return classSpace(fmt.Errorf("pager: install store file %s: %w", v.path, err))
 	}
 	v.name = v.path
+	return nil
+}
+
+func (v *osVFS) syncInstalledDir() error {
 	if err := v.syncParentEntry(); err != nil {
 		return classSpace(fmt.Errorf("pager: directory barrier: %w", err))
 	}

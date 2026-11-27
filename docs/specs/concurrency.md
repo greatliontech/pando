@@ -16,7 +16,7 @@ This spec defines the observable semantics of `Update`, `UpdateScoped`, `Checkpo
 
 **REQ-batch-serial-equivalence** (invariant): The database state published by any batch MUST equal the state produced by executing its successful closures sequentially one at a time in arrival order, regardless of internal parallel scope scheduling.
 
-**REQ-batch-exactly-once** (invariant): Each update closure MUST be invoked at most once, and exactly once unless admission refuses it before execution (`ErrClosed` on shutdown or `ErrFaulted` under the barrier fault latch), in which case the closure is never called.
+**REQ-batch-exactly-once** (invariant): Each update closure MUST be invoked at most once, and exactly once unless admission refuses it before execution (`ErrClosed` on shutdown, `ErrFaulted` under the barrier fault latch, or `ErrReadOnly` on a read-only handle), in which case the closure is never called.
 
 **REQ-batch-failure-isolation** (invariant): A closure that returns a non-nil error, panics, or triggers a poisoned transaction error MUST roll back completely — leaving zero effect on published state, sibling closures in the same batch, or later batches — and re-raise any panic to the caller after rollback.
 
@@ -28,7 +28,7 @@ This spec defines the observable semantics of `Update`, `UpdateScoped`, `Checkpo
 
 **REQ-batch-scope-write** (invariant): A closure executing under `UpdateScoped` MUST NOT create, drop, or mutate any tree outside its declared write scope; out-of-scope write attempts fail with `ErrOutOfScope` and leave the target tree untouched.
 
-**REQ-batch-read-only** (behavior): Inside `DB.View` or `Snapshot.View`, every mutating call (`CreateTree`, `DropTree`, `DropTreeLenient`, `Put`, `Load`, `Delete`, `DeleteRange`) MUST fail with `ErrReadOnly` without modifying any state.
+**REQ-batch-read-only** (behavior): Every mutating call inside `DB.View` or `Snapshot.View` (`CreateTree`, `DropTree`, `DropTreeLenient`, `Put`, `Load`, `Delete`, `DeleteRange`) and every mutating handle operation on a `DB` opened with `Options.ReadOnly` (`Update`, `UpdateScoped`, `Checkpoint`, `CompactStep`, `DefragStep`, `SweepLeaked`) MUST fail with `ErrReadOnly` without invoking any update closure or modifying any state (`ErrClosed` taking precedence after `Close`).
 
 **REQ-batch-scope-order** (invariant): Closures within a batch whose write scopes intersect (with unscoped `Update` closures intersecting all scopes) MUST execute in arrival order relative to one another.
 

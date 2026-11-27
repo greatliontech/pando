@@ -26,6 +26,7 @@ import (
 //	[13]    Policy u8       flush-policy bits
 //	[14]    SpillDepth u8   sidecar chain bound (0 = no sidecar)
 //	[15]    NodeSizeExp u8  node-size exponent (node = unit x 2^exp)
+//
 // RegRecordSize is the fixed 16-byte wire length of a registry record.
 const RegRecordSize = 16
 const regRecordSize = RegRecordSize

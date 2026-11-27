@@ -172,7 +172,10 @@ func TestOpenOrCreateSemanticsAndConcurrentRace(t *testing.T) {
 
 	// 3. 12-way concurrent CrossProcess OpenOrCreate race: all 12 handles succeed and converge on 1 store.
 	racePath := filepath.Join(dir, "race-ooc.pando")
-	cpOpt := Options{CrossProcess: &CrossProcessOptions{MaxReaders: 32, RetryInterval: 2 * time.Millisecond}}
+	cpOpt := Options{
+		MaxSize:      1 << 26,
+		CrossProcess: &CrossProcessOptions{MaxReaders: 32, RetryInterval: 2 * time.Millisecond},
+	}
 	const n = 12
 	handles := make([]*DB, n)
 	errs := make([]error, n)
@@ -197,6 +200,13 @@ func TestOpenOrCreateSemanticsAndConcurrentRace(t *testing.T) {
 	}
 	close(start)
 	wg.Wait()
+	t.Cleanup(func() {
+		for i := range handles {
+			if handles[i] != nil {
+				_ = handles[i].Close()
+			}
+		}
+	})
 
 	var expectedVal string
 	for i := 0; i < n; i++ {
@@ -226,7 +236,9 @@ func TestOpenOrCreateSemanticsAndConcurrentRace(t *testing.T) {
 		}
 	}
 	for i := 0; i < n; i++ {
-		if err := handles[i].Close(); err != nil {
+		h := handles[i]
+		handles[i] = nil
+		if err := h.Close(); err != nil {
 			t.Fatalf("Close[%d]: %v", i, err)
 		}
 	}

@@ -16,6 +16,18 @@ const (
 	winCoordWriterLow  = 0xFFFFFFFF
 	winCoordWriterHigh = 0x7FFFFFFF
 
+	// Shared coordinator-liveness 1-byte lock at 2^63 - 2, held by every
+	// open Coordinator on readerFile so read-only store openers can detect
+	// idle cross-process handles without creating or mutating <path>.lock.
+	winCoordAliveLow  = 0xFFFFFFFE
+	winCoordAliveHigh = 0x7FFFFFFF
+
+	// Blocking 1-byte probe mutex at 2^63 - 3 serializes concurrent
+	// probeCoordPeerLiveness checks so two ReadOnly openers never contend
+	// on winCoordAlive's momentary exclusive probe.
+	winCoordProbeLow  = 0xFFFFFFFD
+	winCoordProbeHigh = 0x7FFFFFFF
+
 	// Reader-slot 1-byte handle locks sit at [1 GiB + idx, 1 GiB + idx + 1),
 	// well above <path>.lock's maximum 32 MiB size so mandatory range locks
 	// never overlap ReadFile/WriteFile on the header or table.
@@ -63,6 +75,20 @@ func coordWriterOverlapped() *windows.Overlapped {
 	}
 }
 
+func coordAliveOverlapped() *windows.Overlapped {
+	return &windows.Overlapped{
+		Offset:     winCoordAliveLow,
+		OffsetHigh: winCoordAliveHigh,
+	}
+}
+
+func coordProbeOverlapped() *windows.Overlapped {
+	return &windows.Overlapped{
+		Offset:     winCoordProbeLow,
+		OffsetHigh: winCoordProbeHigh,
+	}
+}
+
 func coordSlotOverlapped(idx int) *windows.Overlapped {
 	off := winCoordSlotBase + uint64(idx)
 	return &windows.Overlapped{
@@ -80,9 +106,20 @@ func tryLockCoordWriter(f *os.File) error {
 	)
 }
 
+func trySharedLockCoordWriter(f *os.File) error {
+	return windows.LockFileEx(
+		windows.Handle(f.Fd()),
+		windows.LOCKFILE_FAIL_IMMEDIATELY,
+		0, 1, 0,
+		coordWriterOverlapped(),
+	)
+}
+
 func unlockCoordWriter(f *os.File) error {
 	return windows.UnlockFileEx(windows.Handle(f.Fd()), 0, 1, 0, coordWriterOverlapped())
 }
+
+const coordProbeNeedsHeader = false
 
 func isCoordLockContended(err error) bool {
 	return errors.Is(err, windows.ERROR_LOCK_VIOLATION)
@@ -129,7 +166,7 @@ func syncCoordFile(f *os.File, _ bool) error {
 }
 
 func prepareCoordPlatformSidecar(string, uint64) error { return nil }
-func cleanupOldPlatformSidecar(string, uint64)          {}
+func cleanupOldPlatformSidecar(string, uint64)         {}
 
 // replaceCoordFile atomically replaces lockPath with tmpPath via os.Root.Rename
 // (which uses FILE_RENAME_REPLACE_IF_EXISTS | FILE_RENAME_POSIX_SEMANTICS on
@@ -177,8 +214,49 @@ func replaceCoordFile(tmpPath, lockPath string, _ bool) error {
 	return serr
 }
 
-func (c *Coordinator) initPlatform(uint64, bool) error { return nil }
-func (c *Coordinator) closePlatform()                  {}
+func (c *Coordinator) initPlatform(uint64, bool) error {
+	return windows.LockFileEx(
+		windows.Handle(c.readerFile.Fd()),
+		windows.LOCKFILE_FAIL_IMMEDIATELY,
+		0, 1, 0,
+		coordAliveOverlapped(),
+	)
+}
+
+func (c *Coordinator) closePlatform() {
+	if c.readerFile != nil {
+		_ = windows.UnlockFileEx(windows.Handle(c.readerFile.Fd()), 0, 1, 0, coordAliveOverlapped())
+	}
+}
+
+func probeCoordPeerLiveness(_ string, lf *os.File, _ coordHeader) (bool, error) {
+	if err := windows.LockFileEx(
+		windows.Handle(lf.Fd()),
+		windows.LOCKFILE_EXCLUSIVE_LOCK,
+		0, 1, 0,
+		coordProbeOverlapped(),
+	); err != nil {
+		return false, err
+	}
+	defer func() {
+		_ = windows.UnlockFileEx(windows.Handle(lf.Fd()), 0, 1, 0, coordProbeOverlapped())
+	}()
+
+	err := windows.LockFileEx(
+		windows.Handle(lf.Fd()),
+		windows.LOCKFILE_EXCLUSIVE_LOCK|windows.LOCKFILE_FAIL_IMMEDIATELY,
+		0, 1, 0,
+		coordAliveOverlapped(),
+	)
+	if err == nil {
+		_ = windows.UnlockFileEx(windows.Handle(lf.Fd()), 0, 1, 0, coordAliveOverlapped())
+		return false, nil
+	}
+	if isCoordLockContended(err) {
+		return true, nil
+	}
+	return false, err
+}
 
 func (c *Coordinator) tryLockOSSlot(idx int) (contended bool, err error) {
 	err = windows.LockFileEx(

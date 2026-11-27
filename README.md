@@ -1,6 +1,6 @@
 # pando
 
-An embedded, ordered key-value storage engine for Go across `linux`, `darwin`, `freebsd`, and `windows`: copy-on-write B+trees with optional per-tree B-epsilon interior write buffering, fixed 4 KiB allocation units with per-tree `4..64 KiB` node sizes, prefix-compressed restart-group leaves, zero-copy mmap value reads, optional store-level C2SP `XAES-256-GCM` encryption-at-rest, pinned-root snapshots, replay-free shadow-paging durability, zero-overhead single-process ownership by default, and opt-in `1 writer + N readers` local cross-process coordination (`Options.CrossProcess`, `OpenOrCreate`, `Tx.Seq`, `DB.WaitCommit`).
+An embedded, ordered key-value storage engine for Go across `linux`, `darwin`, `freebsd`, and `windows`: copy-on-write B+trees with optional per-tree B-epsilon interior write buffering, fixed 4 KiB allocation units with per-tree `4..64 KiB` node sizes, prefix-compressed restart-group leaves, zero-copy mmap value reads, optional store-level C2SP `XAES-256-GCM` encryption-at-rest, pinned-root snapshots, replay-free shadow-paging durability, zero-overhead single-process ownership by default, zero-write shared read-only access (`Options.ReadOnly`), and opt-in `1 writer + N readers` local cross-process coordination (`Options.CrossProcess`, `OpenOrCreate`, `Tx.Seq`, `DB.WaitCommit`).
 
 Named for the quaking-aspen grove that is one clonal organism — many visible trunks, one shared root system.
 

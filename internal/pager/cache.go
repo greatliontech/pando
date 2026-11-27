@@ -10,7 +10,7 @@ import (
 )
 
 const (
-	plainCacheShards   = 16
+	plainCacheShards    = 16
 	plainCacheShardBits = 4
 	// plainCacheShardCap bounds each shard to 4 MiB (64 MiB total across 16 shards).
 	plainCacheShardCap = 4 << 20
@@ -198,7 +198,7 @@ func sliceCommitted(m []byte, first, hw node.UnitID, n int, fsize, live int64) [
 	}
 	off := int64(first) * UnitSize
 	end := off + int64(n)*UnitSize
-	if end < off || end > fsize || end > live {
+	if end < off || end > fsize || end > live || end > int64(len(m)) {
 		return nil
 	}
 	return m[off:end:end]
@@ -206,7 +206,7 @@ func sliceCommitted(m []byte, first, hw node.UnitID, n int, fsize, live int64) [
 
 func sliceDirty(b []byte, n int) []byte {
 	if n > 0 && n <= cap(b)/UnitSize {
-		return b[:n*UnitSize : n*UnitSize]
+		return b[: n*UnitSize : n*UnitSize]
 	}
 	return nil
 }

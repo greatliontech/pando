@@ -35,9 +35,15 @@ func tryLockCoordWriter(f *os.File) error {
 	return unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB)
 }
 
+func trySharedLockCoordWriter(f *os.File) error {
+	return unix.Flock(int(f.Fd()), unix.LOCK_SH|unix.LOCK_NB)
+}
+
 func unlockCoordWriter(f *os.File) error {
 	return unix.Flock(int(f.Fd()), unix.LOCK_UN)
 }
+
+const coordProbeNeedsHeader = true
 
 func isCoordLockContended(err error) bool {
 	return errors.Is(err, unix.EWOULDBLOCK) || errors.Is(err, unix.EAGAIN)
@@ -87,11 +93,16 @@ func prepareCoordPlatformSidecar(storePath string, nonce uint64) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	af, err := os.OpenFile(filepath.Join(dir, ".alive"), os.O_RDWR|os.O_CREATE, 0o644)
-	if err != nil {
-		return err
+	for _, name := range []string{".alive", ".probe"} {
+		f, err := os.OpenFile(filepath.Join(dir, name), os.O_RDWR|os.O_CREATE, 0o644)
+		if err != nil {
+			return err
+		}
+		if err := f.Close(); err != nil {
+			return err
+		}
 	}
-	return af.Close()
+	return nil
 }
 
 // cleanupOldPlatformSidecar removes an obsolete .readers-<oldNonce> directory
@@ -115,6 +126,7 @@ func cleanupOldPlatformSidecar(storePath string, oldNonce uint64) {
 	if same, serr := sameCoordPathFile(af, alivePath); serr != nil || !same {
 		return
 	}
+	_ = os.Remove(filepath.Join(oldDir, ".probe"))
 	_ = os.Remove(alivePath)
 	_ = os.RemoveAll(oldDir)
 }
@@ -162,6 +174,15 @@ func (c *Coordinator) initPlatform(nonce uint64, ensureDir bool) error {
 		}
 		return errors.New("pager: coordinator readers sentinel unlinked")
 	}
+	if ensureDir {
+		pf, perr := os.OpenFile(filepath.Join(dir, ".probe"), os.O_RDWR|os.O_CREATE, 0o644)
+		if perr != nil {
+			_ = unix.Flock(int(af.Fd()), unix.LOCK_UN)
+			_ = af.Close()
+			return perr
+		}
+		_ = pf.Close()
+	}
 	c.plat.readersDir = dir
 	c.plat.aliveFile = af
 	c.plat.slotFiles = make([]*os.File, c.maxReaders)
@@ -184,6 +205,44 @@ func (c *Coordinator) closePlatform() {
 		_ = unix.Flock(int(af.Fd()), unix.LOCK_UN)
 		_ = af.Close()
 	}
+}
+
+func probeCoordPeerLiveness(storePath string, _ *os.File, hdr coordHeader) (bool, error) {
+	dir := coordReadersDirPath(storePath, hdr.ReadersDirNonce)
+	// Serialize concurrent ReadOnly liveness probes across processes via a
+	// blocking exclusive flock on .probe (never locked by Coordinators) so two
+	// ReadOnly openers never contend on .alive's non-blocking LOCK_EX check.
+	if pf, perr := openStoreFileReadOnly(filepath.Join(dir, ".probe")); perr == nil {
+		if lerr := unix.Flock(int(pf.Fd()), unix.LOCK_EX); lerr != nil {
+			_ = pf.Close()
+			return false, lerr
+		}
+		defer func() {
+			_ = unix.Flock(int(pf.Fd()), unix.LOCK_UN)
+			_ = pf.Close()
+		}()
+	} else if !errors.Is(perr, os.ErrNotExist) {
+		return false, perr
+	}
+
+	alivePath := filepath.Join(dir, ".alive")
+	af, err := openStoreFileReadOnly(alivePath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	defer af.Close()
+
+	if fErr := unix.Flock(int(af.Fd()), unix.LOCK_EX|unix.LOCK_NB); fErr != nil {
+		if isCoordLockContended(fErr) {
+			return true, nil
+		}
+		return false, fErr
+	}
+	_ = unix.Flock(int(af.Fd()), unix.LOCK_UN)
+	return false, nil
 }
 
 func (c *Coordinator) slotFilePath(idx int) string {

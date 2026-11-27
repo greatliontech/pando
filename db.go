@@ -56,13 +56,15 @@ const (
 
 // ErrLocked is Open's refusal when an incompatible OS file lock is held
 // on the store file — in this process or another (REQ-core-single-open).
-// Single-process opens (Options.CrossProcess == nil) take an exclusive
-// OS lock on the store file; cross-process opens (Options.CrossProcess != nil)
-// take a shared OS lock on the store file and coordinate through <path>.lock,
-// so any concurrent single-process open and cross-process open are mutually
-// exclusive while concurrent single-process opens exclude one another. A
-// lock that cannot be taken for any other reason (e.g. a filesystem without
-// lock support, ENOLCK) refuses the open as a wrapped error rather than ErrLocked.
+// Single-process writable opens (Options.CrossProcess == nil && !Options.ReadOnly)
+// take an exclusive OS lock on the store file; read-only opens (Options.ReadOnly)
+// take a shared OS lock on the store file with zero sidecars and exclude both
+// single-process writers and cross-process coordinators; cross-process opens
+// (Options.CrossProcess != nil) take a shared OS lock on the store file and
+// coordinate through <path>.lock, excluding both single-process writers and
+// read-only handles. A lock that cannot be taken for any other reason (e.g. a
+// filesystem without lock support, ENOLCK) refuses the open as a wrapped error
+// rather than ErrLocked.
 const ErrLocked = pager.ErrLocked
 
 // The space edges (REQ-reclaim-space-edges). ErrNoSpace: the disk
@@ -180,6 +182,16 @@ type Options struct {
 	// sync (Anchored == false). Nil (default) locks <path> exclusively
 	// with zero cross-process overhead (REQ-core-cross-process).
 	CrossProcess *CrossProcessOptions
+	// ReadOnly opens an existing quiescent store in read-only mode
+	// (O_RDONLY / GENERIC_READ) under a shared non-blocking OS lock with
+	// zero sidecars and zero writes, syncs, or truncations, allowing N
+	// concurrent read-only handles (including on 0444 files inside 0555
+	// directories or read-only mounts) while excluding single-process
+	// writers and CrossProcess handles with ErrLocked. Incompatible with
+	// Create, Anchored, CrossProcess, and Maintenance; mutating methods on
+	// the returned DB return ErrReadOnly (REQ-core-single-open,
+	// REQ-batch-read-only).
+	ReadOnly bool
 }
 
 // MapHints are opt-in, advisory memory-mapping hints: Populate trades
@@ -264,13 +276,15 @@ type DB struct {
 // with an error wrapping fs.ErrNotExist — Open never creates a store;
 // Create and OpenOrCreate do, and a store being created is absent from
 // its path until installed — and a file that is not a store with
-// ErrCorrupt. With Options.CrossProcess == nil, Open takes an exclusive
-// OS lock on the store file and refuses with ErrLocked while any other
-// handle is open; with Options.CrossProcess != nil, Open takes a shared
-// OS lock on the store file (refusing with ErrLocked if a single-process
-// handle holds the exclusive lock) and coordinates via <path>.lock. A
-// store file that cannot be locked at all refuses with a wrapped error;
-// the lock refusal is taken before anything reads or writes the file.
+// ErrCorrupt. Default single-process opens (!Options.ReadOnly &&
+// Options.CrossProcess == nil) take an exclusive OS lock on the store
+// file; Options.ReadOnly opens take a shared OS lock with zero sidecars
+// or writes (excluding writers and CrossProcess coordinators); and
+// Options.CrossProcess != nil opens take a shared OS lock coordinated
+// via <path>.lock (excluding single-process writers and ReadOnly
+// handles). Any incompatible lock refuses with ErrLocked, and a store
+// file that cannot be locked at all refuses with a wrapped error before
+// anything reads or writes the file.
 func Open(path string, opt Options) (*DB, error) {
 	return openWithVFS(path, opt, nil)
 }
@@ -297,9 +311,10 @@ const openOrCreateMaxRetries = 8
 
 // OpenOrCreate opens an existing store at path without calling init when Open
 // succeeds, creates and initializes a new store via Create(path, opt, init)
-// when path is absent (fs.ErrNotExist), and falls back to Open(path, opt)
-// without calling init again if a concurrent creator wins Install (fs.ErrExist),
-// bounding retries if path is concurrently unlinked (REQ-core-open-or-create).
+// when path is absent (fs.ErrNotExist; refusing with ErrReadOnly if
+// Options.ReadOnly is set), and falls back to Open(path, opt) without calling
+// init again if a concurrent creator wins Install (fs.ErrExist), bounding
+// retries if path is concurrently unlinked (REQ-core-open-or-create).
 func OpenOrCreate(path string, opt Options, init func(*Tx) error) (*DB, error) {
 	if _, err := pagerOptions(path, opt, nil); err != nil {
 		return nil, err
@@ -348,6 +363,9 @@ func createWithVFS(path string, opt Options, vfs pager.VFS, init func(*Tx) error
 	if err != nil {
 		return nil, err
 	}
+	if opt.ReadOnly {
+		return nil, fmt.Errorf("%w: cannot create store with Options.ReadOnly", ErrReadOnly)
+	}
 	var db *DB
 	err = pager.CreateInstalled(path, popt, func(p *pager.Pager, setClose func(func() error)) error {
 		var werr error
@@ -373,9 +391,11 @@ func createWithVFS(path string, opt Options, vfs pager.VFS, init func(*Tx) error
 		return nil, err
 	}
 	if popt.CrossProcess != nil {
-		if err := db.p.AttachCoordinator(path, *popt.CrossProcess); err != nil {
-			_ = db.Close()
-			return nil, err
+		if db.p.Coordinator() == nil {
+			if err := db.p.AttachCoordinator(path, *popt.CrossProcess); err != nil {
+				_ = db.Close()
+				return nil, err
+			}
 		}
 		db.coord = db.p.Coordinator()
 	}
@@ -400,6 +420,17 @@ func pagerOptions(path string, opt Options, vfs pager.VFS) (pager.Options, error
 	default:
 		return pager.Options{}, fmt.Errorf("pando: unknown window policy %d", opt.Windows)
 	}
+	if opt.ReadOnly {
+		if opt.Anchored {
+			return pager.Options{}, fmt.Errorf("pando: ReadOnly mode cannot be combined with Anchored")
+		}
+		if opt.CrossProcess != nil {
+			return pager.Options{}, fmt.Errorf("pando: ReadOnly mode cannot be combined with CrossProcess")
+		}
+		if opt.Maintenance != nil {
+			return pager.Options{}, fmt.Errorf("pando: ReadOnly mode cannot be combined with Maintenance")
+		}
+	}
 	var crossProc *pager.CoordinatorOptions
 	if opt.CrossProcess != nil {
 		copts := pager.CoordinatorOptions{
@@ -417,6 +448,7 @@ func pagerOptions(path string, opt Options, vfs pager.VFS) (pager.Options, error
 		Checksums:     !opt.NoChecksums,
 		EncryptionKey: opt.EncryptionKey,
 		Anchored:      opt.Anchored,
+		ReadOnly:      opt.ReadOnly,
 		NoFullFsync:   opt.NoFullFsync,
 		Hints:         opt.Hints,
 		VFS:           vfs,
@@ -432,28 +464,32 @@ func pagerOptions(path string, opt Options, vfs pager.VFS) (pager.Options, error
 func newDB(p *pager.Pager) (*DB, error) {
 	db := &DB{
 		p:       p,
-		writeq:  make(chan *update, 256),
 		closing: make(chan struct{}),
 		coord:   p.Coordinator(),
 	}
 	db.viewPool.New = func() any { return &Tx{} }
-	db.updatePool.New = func() any {
-		return &update{
-			pooled:   true,
-			scopeBuf: make([]string, 0, 4),
-			done:     make(chan struct{}, 1),
+	if !p.ReadOnly() {
+		db.writeq = make(chan *update, 256)
+		db.updatePool.New = func() any {
+			return &update{
+				pooled:   true,
+				scopeBuf: make([]string, 0, 4),
+				done:     make(chan struct{}, 1),
+			}
 		}
+		db.writeTx = &Tx{}
 	}
-	db.writeTx = &Tx{}
 	p.SnapshotPublish(db.committed.Store)
-	if p.LeakPending() {
+	if !p.ReadOnly() && p.LeakPending() {
 		db.recordSkip(p.Meta().Seq, 0)
 	}
 	if err := db.verifyRegistry(); err != nil {
 		return nil, err
 	}
-	db.wg.Add(1)
-	go db.committer()
+	if !p.ReadOnly() {
+		db.wg.Add(1)
+		go db.committer()
+	}
 	return db, nil
 }
 

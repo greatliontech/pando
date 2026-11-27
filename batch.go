@@ -39,6 +39,23 @@ func (db *DB) acquireUpdate() *update {
 	return db.updatePool.Get().(*update)
 }
 
+func (db *DB) checkWritable() error {
+	gidx, ok := db.gate.enter()
+	if !ok {
+		return ErrClosed
+	}
+	err := db.p.Faulted()
+	readOnly := db.p.ReadOnly()
+	db.gate.exit(gidx)
+	if err != nil {
+		return err
+	}
+	if readOnly {
+		return ErrReadOnly
+	}
+	return nil
+}
+
 func (db *DB) releaseUpdate(u *update) {
 	if !u.pooled {
 		return
@@ -70,6 +87,9 @@ func (db *DB) enqueueFirst(fn func(*Tx) error) error {
 // under one fsync. fn must not call Update on the same DB (the write
 // path is single).
 func (db *DB) Update(fn func(*Tx) error) error {
+	if db.p.ReadOnly() {
+		return db.checkWritable()
+	}
 	u := db.acquireUpdate()
 	u.fn = fn
 	return db.enqueue(u)
@@ -87,6 +107,11 @@ func (db *DB) enqueue(u *update) error {
 		db.gate.exit(gidx)
 		db.releaseUpdate(u)
 		return err
+	}
+	if db.p.ReadOnly() {
+		db.gate.exit(gidx)
+		db.releaseUpdate(u)
+		return ErrReadOnly
 	}
 	select {
 	case db.writeq <- u:
@@ -118,6 +143,9 @@ func (db *DB) enqueue(u *update) error {
 // declares the empty set — the closure may read anything and write
 // nothing (use Update for the undeclared whole-database scope).
 func (db *DB) UpdateScoped(scope []string, fn func(*Tx) error) error {
+	if db.p.ReadOnly() {
+		return db.checkWritable()
+	}
 	u := db.acquireUpdate()
 	u.fn = fn
 	if u.scopeBuf == nil {
@@ -134,6 +162,9 @@ func (db *DB) UpdateScoped(scope []string, fn func(*Tx) error) error {
 // memory); in every-commit sync it is a no-op. Close checkpoints
 // implicitly.
 func (db *DB) Checkpoint() error {
+	if db.p.ReadOnly() {
+		return db.checkWritable()
+	}
 	u := db.acquireUpdate()
 	u.checkpoint = true
 	return db.enqueue(u)
