@@ -26,16 +26,17 @@ func undoCreate(v VFS, closeFn func() error, errp *error) {
 	}
 }
 
-// createAndInstallVFS acquires vfs (or CreateOSVFS(path) when vfs is nil),
+// createAndInstallVFS acquires vfs (or openOSVFSOpts(path) when vfs is nil),
 // runs build to make the initial store state durable while locked under its
 // temporary name, and publishes it at path via exclusive Install. setClose
 // upgrades the close hook once higher-tier owners (Pager, DB) wrap v; when
 // !keepOpen, closeFn also runs after a successful Install.
-func createAndInstallVFS(path string, vfs VFS, keepOpen bool, build func(v VFS, setClose func(func() error)) error) (err error) {
+func createAndInstallVFS(path string, vfs VFS, openOpts osOpenOptions, keepOpen bool, build func(v VFS, setClose func(func() error)) error) (err error) {
 	v := vfs
 	owned := v == nil
 	if v == nil {
-		osv, oerr := CreateOSVFS(path)
+		openOpts.create = true
+		osv, oerr := openOSVFSOpts(path, openOpts, osHooks{})
 		if oerr != nil {
 			return oerr
 		}
@@ -77,7 +78,12 @@ func CreateInstalled(path string, opt Options, build func(p *Pager, setClose fun
 	if err := file.ValidateKeyLength(opt.EncryptionKey); err != nil {
 		return err
 	}
-	return createAndInstallVFS(path, opt.VFS, true, func(v VFS, setClose func(func() error)) error {
+	openOpts := osOpenOptions{
+		create:      true,
+		shared:      opt.sharedLock,
+		noFullFsync: opt.NoFullFsync,
+	}
+	return createAndInstallVFS(path, opt.VFS, openOpts, true, func(v VFS, setClose func(func() error)) error {
 		opt.VFS = v
 		p, err := open(path, opt, true)
 		if err != nil {
@@ -102,7 +108,12 @@ func CreateInstalled(path string, opt Options, build func(p *Pager, setClose fun
 // ascending order; a run the pinned view cannot serve is a structural
 // refusal.
 func WriteImage(path string, s *Snap, reached func(yield func(first node.UnitID, n int) error) error) error {
-	return createAndInstallVFS(path, nil, false, func(v VFS, _ func(func() error)) error {
+	return createAndInstallVFS(path, nil, osOpenOptions{create: true}, false, func(v VFS, _ func(func() error)) error {
+		if sv, ok := v.(sparseVFS); ok {
+			if err := sv.SetSparse(); err != nil {
+				return classSpace(fmt.Errorf("pager: clone: mark sparse: %w", err))
+			}
+		}
 		if err := v.Truncate(int64(s.highWater) * UnitSize); err != nil {
 			return classSpace(fmt.Errorf("pager: clone: size the image: %w", err))
 		}

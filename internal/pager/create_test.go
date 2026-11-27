@@ -233,7 +233,7 @@ func TestTemporaryNameRetriesACollision(t *testing.T) {
 			if len(names) == 1 {
 				return nil, &os.PathError{Op: "open", Path: name, Err: syscall.EEXIST}
 			}
-			return os.OpenFile(name, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o644)
+			return openStoreFile(name, excl)
 		},
 		rename: func(o, n string) error {
 			probes = append(probes, n)
@@ -317,12 +317,12 @@ func TestOpenRefusesAFileUnlinkedBeforeItsLock(t *testing.T) {
 	if err := os.WriteFile(path, make([]byte, 8192), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	v, err := openOSVFS(path, false, osHooks{flock: func(fd, how int) error {
+	v, err := openOSVFS(path, false, osHooks{lock: func(f *os.File, exclusive bool) error {
 		// The undo lands between this open's open(2) and its lock.
 		if err := os.Remove(path); err != nil {
 			t.Fatal(err)
 		}
-		return syscall.Flock(fd, how)
+		return lockStoreFile(f, exclusive)
 	}})
 	if err == nil {
 		v.Close()
@@ -338,16 +338,16 @@ func TestOpenRefusesAFileUnlinkedBeforeItsLock(t *testing.T) {
 	v, err = openOSVFS(path, true, osHooks{
 		open: func(name string, excl bool) (*os.File, error) {
 			tmp = name
-			return os.OpenFile(name, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o644)
+			return openStoreFile(name, excl)
 		},
-		flock: func(fd, how int) error {
+		lock: func(f *os.File, exclusive bool) error {
 			if err := os.Remove(tmp); err != nil {
 				t.Fatal(err)
 			}
 			if err := os.WriteFile(tmp, other, 0o644); err != nil {
 				t.Fatal(err)
 			}
-			return syscall.Flock(fd, how)
+			return lockStoreFile(f, exclusive)
 		},
 	})
 	if err == nil {

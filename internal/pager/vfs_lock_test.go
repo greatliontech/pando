@@ -15,12 +15,13 @@ import (
 // again (REQ-core-single-open, REQ-core-create).
 func TestOpenRefusesWhenTheLockCannotBeTaken(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "db.pando")
-	var fd int
-	var st syscall.Stat_t // the refused open's file, identified by device and inode
-	v, err := openOSVFS(path, true, osHooks{flock: func(f int, how int) error {
-		fd = f
-		if err := syscall.Fstat(f, &st); err != nil {
-			t.Fatal(err)
+	var fd uintptr
+	var info os.FileInfo
+	v, err := openOSVFS(path, true, osHooks{lock: func(f *os.File, _ bool) error {
+		fd = f.Fd()
+		var serr error
+		if info, serr = f.Stat(); serr != nil {
+			t.Fatal(serr)
 		}
 		return syscall.ENOLCK
 	}})
@@ -31,14 +32,7 @@ func TestOpenRefusesWhenTheLockCannotBeTaken(t *testing.T) {
 	if errors.Is(err, ErrLocked) || !errors.Is(err, syscall.ENOLCK) {
 		t.Fatalf("refusal %v: want the lock failure wrapped, not ErrLocked", err)
 	}
-	// Closed: the descriptor is gone, or its number was reused by some
-	// other file — never still the store file.
-	var now syscall.Stat_t
-	if err := syscall.Fstat(fd, &now); err == nil && now.Dev == st.Dev && now.Ino == st.Ino {
-		t.Fatal("the refused open left its descriptor open")
-	} else if err != nil && !errors.Is(err, syscall.EBADF) {
-		t.Fatalf("fstat of the refused descriptor: %v", err)
-	}
+	assertClosedFD(t, fd, info)
 	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("the refused creation left %v", err)
 	}

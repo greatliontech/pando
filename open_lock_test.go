@@ -6,7 +6,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"syscall"
 	"testing"
 	"time"
 )
@@ -63,31 +62,85 @@ func TestSecondOpenRefused(t *testing.T) {
 	}
 }
 
-// TestStoreLockIsObservableFlock: the exclusion is an exclusive flock
-// on the store file itself, so another tool taking a flock on the file
-// sees it held while the store is open and free after Close.
+// TestStoreLockIsObservableFlock: the exclusion is an exclusive OS lock
+// on the store file itself, so another tool probing a shared lock on
+// the file sees it held while the store is open and free after Close.
 func TestStoreLockIsObservableFlock(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "db.pando")
 	db, err := Create(path, Options{}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	probe := func() error {
+	probe := func() (bool, error) {
 		f, err := os.Open(path)
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer f.Close()
-		return syscall.Flock(int(f.Fd()), syscall.LOCK_SH|syscall.LOCK_NB)
+		return probeStoreSharedLock(f)
 	}
-	if err := probe(); !errors.Is(err, syscall.EWOULDBLOCK) {
-		t.Fatalf("flock on an open store: %v, want EWOULDBLOCK", err)
+	if contended, err := probe(); !contended || err != nil {
+		t.Fatalf("lock probe on an open store: contended=%v err=%v, want true/<nil>", contended, err)
 	}
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if err := probe(); err != nil {
-		t.Fatalf("flock after Close: %v", err)
+	if contended, err := probe(); contended || err != nil {
+		t.Fatalf("lock probe after Close: contended=%v err=%v, want false/<nil>", contended, err)
+	}
+}
+
+func TestOptionsNoFullFsyncLifecycle(t *testing.T) {
+	for _, anchored := range []bool{false, true} {
+		path := filepath.Join(t.TempDir(), "nofullfsync.pando")
+		db, err := Create(path, Options{NoFullFsync: true, Anchored: anchored}, func(tx *Tx) error {
+			tr, err := tx.CreateTree("t", TreeConfig{})
+			if err != nil {
+				return err
+			}
+			return tr.Put([]byte("k"), []byte("v"))
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Update(func(tx *Tx) error {
+			tr, err := tx.Tree("t")
+			if err != nil {
+				return err
+			}
+			return tr.Put([]byte("k2"), []byte("v2"))
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if anchored {
+			if err := db.Checkpoint(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
+		db, err = Open(path, Options{NoFullFsync: true, Anchored: anchored})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := db.View(func(tx *Tx) error {
+			tr, err := tx.Tree("t")
+			if err != nil {
+				return err
+			}
+			v, ok, err := tr.Get([]byte("k2"))
+			if err != nil || !ok || string(v) != "v2" {
+				t.Fatalf("anchored=%v reopened Get(k2) = (%q, %v, %v), want (\"v2\", true, nil)", anchored, v, ok, err)
+			}
+			return nil
+		}); err != nil {
+			_ = db.Close()
+			t.Fatal(err)
+		}
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 

@@ -1,9 +1,15 @@
 package pager
 
 import (
+	"bytes"
+	"errors"
+	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
+
+	"github.com/greatliontech/pando/internal/node"
 )
 
 // TestCopyOnWriteFilesystemsByType pins the allocation report's type
@@ -29,7 +35,7 @@ func TestCopyOnWriteFilesystemsByType(t *testing.T) {
 }
 
 // TestOSVFSReportsCopyOnWriteByType pins the OS vfs's allocation
-// report through the fstatfs it makes at open: a btrfs type reports
+// report through the statfs hook it makes at open: a btrfs type reports
 // copy-on-write, a tmpfs type does not, and a statfs that fails
 // reports nothing.
 func TestOSVFSReportsCopyOnWriteByType(t *testing.T) {
@@ -44,9 +50,8 @@ func TestOSVFSReportsCopyOnWriteByType(t *testing.T) {
 		{"statfs refused", 0x9123683E, syscall.ENOSYS, false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			v, err := openOSVFS(filepath.Join(t.TempDir(), "db"), true, osHooks{fstatfs: func(_ int, st *syscall.Statfs_t) error {
-				setStatfsType(&st.Type, c.typ)
-				return c.err
+			v, err := openOSVFS(filepath.Join(t.TempDir(), "db"), true, osHooks{statfs: func(*os.File) (uint32, error) {
+				return c.typ, c.err
 			}})
 			if err != nil {
 				t.Fatal(err)
@@ -59,8 +64,109 @@ func TestOSVFSReportsCopyOnWriteByType(t *testing.T) {
 	}
 }
 
-// setStatfsType stores a filesystem magic into the statfs type field
-// whatever its width and signedness on the building architecture.
-func setStatfsType[T ~int32 | ~int64 | ~uint32 | ~uint64](dst *T, typ uint32) {
-	*dst = T(typ)
+// TestOSVFSSharedAndExclusiveLockExclusion verifies mode-exclusive store
+// locking: shared locks coexist with shared locks while refusing exclusive
+// opens with ErrLocked, and exclusive locks refuse both shared and exclusive
+// opens with ErrLocked.
+func TestOSVFSSharedAndExclusiveLockExclusion(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "db")
+	vCreate, err := openOSVFSOpts(path, osOpenOptions{create: true, noFullFsync: true}, osHooks{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := vCreate.Pwrite(make([]byte, 2*UnitSize), 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := vCreate.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	if err := vCreate.Install(); err != nil {
+		t.Fatal(err)
+	}
+	// While exclusive lock is held, both shared and exclusive opens fail with ErrLocked.
+	for _, sh := range []bool{false, true} {
+		if v2, err := openOSVFSOpts(path, osOpenOptions{shared: sh}, osHooks{}); !errors.Is(err, ErrLocked) {
+			if v2 != nil {
+				v2.Close()
+			}
+			t.Fatalf("open(shared=%v) while exclusive held = %v, want ErrLocked", sh, err)
+		}
+	}
+	if err := vCreate.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Two shared opens coexist cleanly and exclude an exclusive open.
+	s1, err := openOSVFSOpts(path, osOpenOptions{shared: true}, osHooks{})
+	if err != nil {
+		t.Fatalf("first shared open: %v", err)
+	}
+	defer s1.Close()
+	s2, err := openOSVFSOpts(path, osOpenOptions{shared: true, noFullFsync: true}, osHooks{})
+	if err != nil {
+		t.Fatalf("second shared open: %v", err)
+	}
+	if vEx, err := openOSVFSOpts(path, osOpenOptions{shared: false}, osHooks{}); !errors.Is(err, ErrLocked) {
+		if vEx != nil {
+			vEx.Close()
+		}
+		t.Fatalf("exclusive open while shared held = %v, want ErrLocked", err)
+	}
+	if err := s2.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := s1.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Exclusive open succeeds once all shared handles close.
+	vEx, err := OpenOSVFS(path)
+	if err != nil {
+		t.Fatalf("exclusive open after shared release: %v", err)
+	}
+	_ = vEx.Close()
+}
+
+type panicOnUseVFS struct{ VFS }
+
+func (panicOnUseVFS) Size() (int64, error) {
+	panic("VFS touched before MaxSize validation")
+}
+
+func TestOpenRejectsInvalidMaxSizeBounds(t *testing.T) {
+	for _, bad := range []int64{-1, -UnitSize, maxAllowedMaxSize + UnitSize} {
+		if p, err := Create("", Options{MaxSize: bad, VFS: panicOnUseVFS{}}); err == nil || !strings.Contains(err.Error(), "invalid MaxSize") {
+			if p != nil {
+				_ = p.Close()
+			}
+			t.Fatalf("Create(MaxSize=%d) = %v, want invalid MaxSize before touching VFS", bad, err)
+		}
+		if p, err := Open("", Options{MaxSize: bad, VFS: panicOnUseVFS{}}); err == nil || !strings.Contains(err.Error(), "invalid MaxSize") {
+			if p != nil {
+				_ = p.Close()
+			}
+			t.Fatalf("Open(MaxSize=%d) = %v, want invalid MaxSize before touching VFS", bad, err)
+		}
+	}
+}
+
+func TestOpenRefusalNeverMutatesUnalignedFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "foreign.bin")
+	orig := bytes.Repeat([]byte("not-a-pando-store"), 731) // 12,427 B (unaligned)
+	if err := os.WriteFile(path, orig, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if p, err := Open(path, Options{MaxSize: 1 << 24}); !errors.Is(err, node.ErrCorrupt) || !errors.Is(err, node.ErrStructure) {
+		if p != nil {
+			_ = p.Close()
+		}
+		t.Fatalf("Open(foreign) = %v, want ErrCorrupt+ErrStructure", err)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, orig) {
+		t.Fatalf("refused Open mutated foreign file length %d -> %d", len(orig), len(got))
+	}
 }

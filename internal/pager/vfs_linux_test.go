@@ -3,6 +3,8 @@
 package pager
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 
 	"golang.org/x/sys/unix"
@@ -17,5 +19,20 @@ func TestMadviseConstants(t *testing.T) {
 	}
 	if madvPopulateRead != unix.MADV_POPULATE_READ {
 		t.Fatalf("madvPopulateRead = %d, want unix.MADV_POPULATE_READ = %d", madvPopulateRead, unix.MADV_POPULATE_READ)
+	}
+}
+
+func TestLinuxStatfsTypeLiveFD(t *testing.T) {
+	f, err := os.Create(filepath.Join(t.TempDir(), "probe"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	typ, err := statfsType(f)
+	if err != nil {
+		t.Fatalf("statfsType: %v", err)
+	}
+	if typ == 0 {
+		t.Fatal("statfsType returned 0 magic on Linux filesystem")
 	}
 }

@@ -53,12 +53,12 @@ const (
 
 // ErrLocked is Open's refusal while another open of the same store
 // file is live — in this process or another (REQ-core-single-open).
-// The exclusion is an exclusive advisory flock on the store file
-// itself, held for the open's lifetime and released by Close and by
-// the process's death, so other tools observe it with flock(1). A lock
-// that cannot be taken for any other reason (a filesystem without
-// flock support, ENOLCK) refuses the open too, as a wrapped error
-// rather than ErrLocked.
+// The exclusion is an OS file lock on the store file itself (advisory
+// flock on Unix, LockFileEx above MaxSize on Windows), held for the
+// open's lifetime and released by Close and by the process's death. A
+// lock that cannot be taken for any other reason (e.g. a filesystem
+// without lock support, ENOLCK) refuses the open too, as a wrapped
+// error rather than ErrLocked.
 const ErrLocked = pager.ErrLocked
 
 // The space edges (REQ-reclaim-space-edges). ErrNoSpace: the disk
@@ -115,6 +115,11 @@ type Options struct {
 	// since the last anchor, never consistency. Default: every commit
 	// syncs.
 	Anchored bool
+	// NoFullFsync opts macOS durability barriers down from
+	// fcntl(F_FULLFSYNC) to host-buffer fsync(2) (faster when drive
+	// write-cache power-loss loss is acceptable; ignored on Linux,
+	// FreeBSD, and Windows).
+	NoFullFsync bool
 	// Windows is the map-write window policy — whether a bulk load or
 	// a large value writes through a window into the mapping or takes
 	// the slab path (copy into buffers, pwrite at commit). A window
@@ -312,6 +317,7 @@ func pagerOptions(opt Options, vfs pager.VFS) (pager.Options, error) {
 		Checksums:     !opt.NoChecksums,
 		EncryptionKey: opt.EncryptionKey,
 		Anchored:      opt.Anchored,
+		NoFullFsync:   opt.NoFullFsync,
 		Hints:         opt.Hints,
 		VFS:           vfs,
 		Windows:       windows,
@@ -392,6 +398,10 @@ func (db *DB) View(fn func(*Tx) error) error {
 	defer db.gate.exit(gidx)
 	if err := db.p.Faulted(); err != nil {
 		return err
+	}
+	if windowsShrinkGate {
+		db.p.ShrinkRLock()
+		defer db.p.ShrinkRUnlock()
 	}
 	s, stripe := pinSnap(&db.committed)
 	defer s.Release(stripe)

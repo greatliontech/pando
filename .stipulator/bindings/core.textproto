@@ -1477,3 +1477,13 @@ bindings {
   role: BINDING_ROLE_IMPLEMENTS
   shape_hash: "741faaaf21c0c5549aa247b4ebcfba2c65c0aeb0dae212199e33074064b4ddd7"
 }
+
+bindings {
+  requirement_id: "REQ-core-single-open"
+  content_hash: "795052491e8de32c9924964b7074d747e372a6f0c65bfa5a1d8c1cb0a8543ce1"
+  source_hash: "35dca1d4e3a07295884aba0e693457c2ca60b05e8a0e832c5b02437aa4fc00df"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/pager.TestOSVFSSharedAndExclusiveLockExclusion"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "77dda01b6151f8fd3d13cd16e11c1055ed51c984471ca3e27d485f5cb15e36f1"
+}

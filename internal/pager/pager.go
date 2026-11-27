@@ -17,11 +17,11 @@
 // MaxSize with MAP_FIXED file mappings placed inside it as MaxSize
 // grows — adjacent same-file same-protection mappings merge, so even
 // that path stays O(1) VMAs. Segmented mappings (the predecessor
-// engine's approach) are retired for the primary platform: a dependent
-// load on every access, vm.max_map_count pressure, and broken virtual
-// contiguity at segment boundaries; they remain the correct fallback
-// for 32-bit or Windows ports, where beyond-EOF mappings behave
-// differently.
+// engine's approach) are retired across all 64-bit platforms: Unix uses
+// a single MAP_SHARED reservation at MaxSize, and Windows uses a single
+// VirtualAlloc2 placeholder reservation at MaxSize populated with 64 KiB
+// MapViewOfFile3 views so the base address never moves and virtual
+// contiguity holds everywhere.
 //
 // Allocation hands out contiguous page ranges (bulk builders and
 // parallel apply both need runs, so single-page allocation is just a
@@ -45,6 +45,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"math/bits"
 	"slices"
 	"sort"
@@ -114,6 +115,10 @@ type Options struct {
 	// anchor — bounded loss, never an inconsistent state. Default is
 	// every-commit sync.
 	Anchored bool
+	// NoFullFsync opts macOS durability barriers down from
+	// fcntl(F_FULLFSYNC) to host-buffer fsync(2); ignored on other
+	// operating systems.
+	NoFullFsync bool
 	// Hints are opt-in platform hints on the read mapping (advisory;
 	// ignored where the platform or build lacks support).
 	Hints MapHints
@@ -142,13 +147,17 @@ type Options struct {
 	// them by scheduling luck — a test knob, per pager: the package's
 	// tests opt in, its benchmarks measure the production shape.
 	poisonRecycled bool
+	// sharedLock acquires the OS store lock in shared mode when
+	// coordinated cross-process mode is active.
+	sharedLock bool
 }
 
 const (
 	// UnitSize is the fixed 4 KiB allocation unit — the denomination of
 	// every unit id, interval, and page reference (REQ-format-file-head).
-	UnitSize       = node.UnitSize
-	defaultMaxSize = 1 << 40
+	UnitSize          = node.UnitSize
+	defaultMaxSize    = 1 << 40
+	maxAllowedMaxSize = 1 << 60
 
 	// metaBytes is the file's fixed head: two meta slots in distinct
 	// 4 KiB units (byte 0 and file.SlotBOffset); unit ids below
@@ -429,8 +438,16 @@ type Pager struct {
 	plainCache   *plainCache
 	commitAllocs []batchAlloc   // reusable sorted encrypted writeback run scratch
 	encBuf       []byte         // reusable encrypted frame/run staging buffer
+	shrinkMu     shrinkLock     // 0-byte no-op off Windows; placed before headPlain to avoid tail zero-size padding
 	headPlain    [UnitSize]byte // reusable overflow-head sealing buffer (committer-confined)
 }
+
+// ShrinkRLock acquires a shared read hold over the Windows placeholder
+// mapping during an active read closure; no-op on non-Windows platforms.
+func (p *Pager) ShrinkRLock() { p.shrinkMu.rlock() }
+
+// ShrinkRUnlock releases ShrinkRLock; no-op on non-Windows platforms.
+func (p *Pager) ShrinkRUnlock() { p.shrinkMu.runlock() }
 
 // ErrPageDigest reports a page whose stored digest does not match its
 // bytes: corruption between commit and read.
@@ -467,20 +484,22 @@ func open(path string, opt Options, fresh bool) (_ *Pager, err error) {
 	if opt.windowExtentMin == 0 {
 		opt.windowExtentMin = windowExtentMin
 	}
+	if opt.MaxSize < 0 || opt.MaxSize > maxAllowedMaxSize {
+		return nil, fmt.Errorf("pager: invalid MaxSize %d", opt.MaxSize)
+	}
 	if opt.MaxSize == 0 {
 		opt.MaxSize = defaultMaxSize
 	}
 	v := opt.VFS
 	owned := false // a failed open closes only the handle it opened itself
 	if v == nil {
-		var osv *osVFS
-		if fresh {
-			osv, err = CreateOSVFS(path)
-		} else {
-			osv, err = OpenOSVFS(path)
-		}
-		if err != nil {
-			return nil, err
+		osv, oerr := openOSVFSOpts(path, osOpenOptions{
+			create:      fresh,
+			shared:      opt.sharedLock,
+			noFullFsync: opt.NoFullFsync,
+		}, osHooks{})
+		if oerr != nil {
+			return nil, oerr
 		}
 		v, owned = osv, true
 	}
@@ -693,18 +712,23 @@ func (p *Pager) recover(key []byte) error {
 }
 
 // readAt reads into b at off through the file (the mapping may not exist
-// yet during recovery).
+// yet during recovery), zero-filling any tail past EOF so a file shorter
+// than EncryptedSlotSize still surfaces its existing header or
+// unencrypted 96-byte slot cleanly.
 func (p *Pager) readAt(b []byte, off int64) error {
 	if off >= p.fileSize {
 		clear(b)
 		return nil
 	}
-	// Recovery-time reads go through a temporary mapping-free path: the
-	// VFS seam has no Pread — recovery happens before Map, so use a
-	// short-lived map of the head, zero-filling any tail past EOF so a
-	// file shorter than EncryptedSlotSize still surfaces its existing
-	// header or unencrypted 96-byte slot cleanly.
 	end := min(p.fileSize, off+int64(len(b)))
+	if pr, ok := p.f.(preadVFS); ok {
+		n, err := pr.Pread(b[:end-off], off)
+		clear(b[n:])
+		if err != nil && !errors.Is(err, io.EOF) {
+			return err
+		}
+		return nil
+	}
 	m, err := p.f.Map(end)
 	if err != nil {
 		return err
@@ -1441,7 +1465,7 @@ func (p *Pager) Commit(root node.UnitID) error {
 		// whose fallocate is refused has already fallen back to slab
 		// buffers) — and the batch aborts whole as ErrNoSpace
 		// (REQ-reclaim-space-edges, REQ-batch-failure-isolation).
-		if err := p.f.Truncate(need); err != nil {
+		if err := classSpace(p.f.Truncate(need)); err != nil {
 			return err
 		}
 		p.fileSize = need
@@ -1617,11 +1641,15 @@ func (p *Pager) applyShrink() {
 	// contract is an error, never a fault). Defer the owed truncation
 	// until no such pin remains — retried at every slot-writing
 	// moment; the live-size clamp in Snap reads stays as the belt.
+	if windowsShrinkGate {
+		p.shrinkMu.lock()
+		defer p.shrinkMu.unlock()
+	}
 	p.snapsMu.Lock()
 	p.drainSnapsLocked()
 	deferShrink := false
 	for _, sn := range p.snaps {
-		if sn.Refs() > 0 && sn.fileSize > p.pendingShrink {
+		if sn.Refs() > 0 && (windowsShrinkGate || sn.fileSize > p.pendingShrink) {
 			deferShrink = true
 			break
 		}
@@ -1633,6 +1661,8 @@ func (p *Pager) applyShrink() {
 	if err := p.f.Truncate(p.pendingShrink); err == nil {
 		p.fileSize = p.pendingShrink
 		p.liveFileSize.Store(p.pendingShrink)
+	} else if windowsShrinkGate && isShrinkBusy(err) {
+		return
 	}
 	p.pendingShrink = 0
 }
@@ -2223,7 +2253,7 @@ func classSpace(err error) error {
 	if err == nil || errors.Is(err, ErrNoSpace) {
 		return err
 	}
-	if errors.Is(err, syscall.ENOSPC) {
+	if errors.Is(err, syscall.ENOSPC) || isPlatformNoSpace(err) {
 		return fmt.Errorf("%w: %w", ErrNoSpace, err)
 	}
 	return err

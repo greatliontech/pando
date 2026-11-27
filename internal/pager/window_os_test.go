@@ -37,6 +37,9 @@ func TestWindowProtectionLifecycleOS(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer p.Close()
+	if _, ok := p.f.(windowedVFS); !ok {
+		t.Skip("OS VFS does not expose map-write windows on this platform")
+	}
 
 	id, buf, ok := p.AllocWindowRun(2)
 	if !ok {
@@ -106,6 +109,11 @@ func TestWindowCommitRetryOS(t *testing.T) {
 	osv, err := CreateOSVFS(path)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if _, ok := any(osv).(windowedVFS); !ok {
+		_ = osv.Remove()
+		_ = osv.Close()
+		t.Skip("OS VFS does not expose map-write windows on this platform")
 	}
 	fv := &failingOSVFS{osVFS: osv}
 	p, err := openOrCreate(path, Options{poisonRecycled: true, MaxSize: 1 << 26, Checksums: true, VFS: fv})

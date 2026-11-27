@@ -1185,3 +1185,35 @@ bindings {
   shape_hash: "8207bfad02d93622c4859e31ed23c8ee5173b4855d3f9835b09f10ed4d9a3718"
   clause_ordinal: 3
 }
+
+bindings {
+  requirement_id: "REQ-reclaim-sync-modes"
+  content_hash: "b6fce8e23cc6d5833133a97701056825f2bc8ec53b20ca6b1bd8e9ce186b88f2"
+  source_hash: "c3a6e67e3c60a3ddd5270e1397351def407b809e9ab02cda9c61ef6ffcb90f63"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.Options"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "fed5bf0f37cb0a3d30ce1399afb4b0031bed152500ec4d29e404f28ff4340703"
+}
+
+bindings {
+  requirement_id: "REQ-reclaim-sync-modes"
+  content_hash: "b6fce8e23cc6d5833133a97701056825f2bc8ec53b20ca6b1bd8e9ce186b88f2"
+  source_hash: "c3a6e67e3c60a3ddd5270e1397351def407b809e9ab02cda9c61ef6ffcb90f63"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestOptionsNoFullFsyncLifecycle"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "4eb057407ebb2a1600a56576ee2bdbfb860befb782f5f6a50b089fe2bbb41a37"
+  clause_label: "every-commit"
+}
+
+bindings {
+  requirement_id: "REQ-reclaim-sync-modes"
+  content_hash: "b6fce8e23cc6d5833133a97701056825f2bc8ec53b20ca6b1bd8e9ce186b88f2"
+  source_hash: "c3a6e67e3c60a3ddd5270e1397351def407b809e9ab02cda9c61ef6ffcb90f63"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestOptionsNoFullFsyncLifecycle"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "4eb057407ebb2a1600a56576ee2bdbfb860befb782f5f6a50b089fe2bbb41a37"
+  clause_label: "anchored"
+}

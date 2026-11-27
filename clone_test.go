@@ -9,7 +9,6 @@ import (
 	"path/filepath"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 
@@ -509,20 +508,18 @@ func TestCloneCostIsTheReachedUnits(t *testing.T) {
 	if err := snap.CloneTo(clonePath); err != nil {
 		t.Fatal(err)
 	}
-	var st syscall.Stat_t
-	if err := syscall.Stat(clonePath, &st); err != nil {
-		t.Fatal(err)
-	}
+	size, allocated, hasBlocks := statCloneSizeAndAllocated(t, clonePath)
 	frontier := int64(db.Stats().FrontierUnits) * 4096
-	if st.Size != frontier {
-		t.Fatalf("image size %d, want the frontier %d", st.Size, frontier)
+	if size != frontier {
+		t.Fatalf("image size %d, want the frontier %d", size, frontier)
 	}
-	allocated := st.Blocks * 512
-	if allocated > frontier/8 {
-		t.Fatalf("image allocates %d bytes of a %d-byte frontier: the holes were written", allocated, frontier)
-	}
-	if allocated < 64*4096 {
-		t.Fatalf("image allocates %d bytes, less than the one live value", allocated)
+	if hasBlocks {
+		if allocated > frontier/8 {
+			t.Fatalf("image allocates %d bytes of a %d-byte frontier: the holes were written", allocated, frontier)
+		}
+		if allocated < 64*4096 {
+			t.Fatalf("image allocates %d bytes, less than the one live value", allocated)
+		}
 	}
 }
 

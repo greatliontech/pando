@@ -25,6 +25,10 @@ func (sn *Snapshot) CloneTo(path string) error {
 	if err := sn.db.p.Faulted(); err != nil {
 		return err
 	}
+	if windowsShrinkGate {
+		sn.db.p.ShrinkRLock()
+		defer sn.db.p.ShrinkRUnlock()
+	}
 	reached, err := sn.db.reachOf(sn.s)
 	if err != nil {
 		return err
