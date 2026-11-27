@@ -13,16 +13,6 @@ func platformSync(f *os.File, _ bool) error {
 	return f.Sync()
 }
 
-func syncDir(dir string, _ bool) error {
-	d, err := os.Open(dir)
-	if err != nil {
-		return err
-	}
-	err = d.Sync()
-	d.Close()
-	return err
-}
-
 // renameNoReplace installs oldpath at newpath atomically without
 // overwriting an existing target via hard link + unlink. If newpath
 // exists, unix.Link fails with EEXIST; if the filesystem lacks hard
@@ -37,12 +27,4 @@ func renameNoReplace(oldpath, newpath string) error {
 		return err
 	}
 	return nil
-}
-
-func statfsType(f *os.File) (uint32, error) {
-	var sfs unix.Statfs_t
-	if err := unix.Fstatfs(int(f.Fd()), &sfs); err != nil {
-		return 0, err
-	}
-	return cowStatfsName(cStringName(sfs.Fstypename[:])), nil
 }

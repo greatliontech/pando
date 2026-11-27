@@ -91,23 +91,27 @@ func (t *Tree) getBuffered(key []byte) (val []byte, ok bool, err error) {
 		if err != nil {
 			return nil, false, t.verdict(id, err)
 		}
-		for walked := 0; has; walked++ {
-			if walked > maxSidecarWalk {
-				return nil, false, fmt.Errorf("%w: sidecar chain exceeds %d pages", ErrCorrupt, maxSidecarWalk)
+		if has {
+			if sid == 0 {
+				return nil, false, errSidecarUnitZero()
 			}
-			sb, err := t.sidecarPage(sid)
-			if err != nil {
-				return nil, false, err
+			for walked := 0; sid != 0; walked++ {
+				if walked > maxSidecarWalk {
+					return nil, false, errSidecarWalkExceeds()
+				}
+				sb, err := t.sidecarPage(sid)
+				if err != nil {
+					return nil, false, err
+				}
+				m, found, err := node.SidecarRead(&t.cfg, sb, key)
+				if err != nil {
+					return nil, false, t.verdict(sid, err)
+				}
+				if found {
+					return resolveMsg(m)
+				}
+				sid = node.SidecarNext(sb)
 			}
-			m, found, err := node.SidecarRead(&t.cfg, sb, key)
-			if err != nil {
-				return nil, false, t.verdict(sid, err)
-			}
-			if found {
-				return resolveMsg(m)
-			}
-			sid = node.SidecarNext(sb)
-			has = sid != 0
 		}
 		next, err := t.branch.Descend(&t.cfg, b, key, t.tcFn)
 		if err != nil {
@@ -522,6 +526,14 @@ type chainHooks struct {
 	unreadable func(sid node.UnitID, err error) bool
 }
 
+func errSidecarUnitZero() error {
+	return fmt.Errorf("%w: sidecar chain linked at unit 0", ErrCorrupt)
+}
+
+func errSidecarWalkExceeds() error {
+	return fmt.Errorf("%w: sidecar chain exceeds %d pages", ErrCorrupt, maxSidecarWalk)
+}
+
 // walkChain follows the chain from head, newest-first, bounded by
 // maxSidecarWalk (a longer chain is a corrupt cycle, never a legal
 // chain), through the hooks.
@@ -530,7 +542,7 @@ func (t *Tree) walkChain(head node.UnitID, h chainHooks) error {
 		// A linked chain always has a head: the sidecar flag with no
 		// page behind it is a malformed branch, refused like any other
 		// corrupt chain — never read as an empty chain.
-		err := fmt.Errorf("%w: sidecar chain linked at unit 0", ErrCorrupt)
+		err := errSidecarUnitZero()
 		if h.unreadable != nil && h.unreadable(head, err) {
 			return nil
 		}
@@ -540,7 +552,7 @@ func (t *Tree) walkChain(head node.UnitID, h chainHooks) error {
 		if walked > maxSidecarWalk {
 			// A corrupt cycle, never a legal chain: the page the bound
 			// tripped at is one of the cycle's, named to the hook.
-			err := fmt.Errorf("%w: sidecar chain exceeds %d pages", ErrCorrupt, maxSidecarWalk)
+			err := errSidecarWalkExceeds()
 			if h.unreadable != nil && h.unreadable(sid, err) {
 				return nil
 			}
@@ -1143,11 +1155,7 @@ func (t *Tree) applyOversized(path []level, id node.UnitID, buf []byte, m node.M
 		if cleaf {
 			return t.applyMsgAtLeaf(path, cid, cbuf, m)
 		}
-		_, has, err := t.bb.Sidecar(&t.cfg, cbuf)
-		if err != nil {
-			return t.verdict(cid, err)
-		}
-		n, err := t.bb.BufferCount(&t.cfg, cbuf)
+		has, n, err := t.bufferState(cbuf)
 		if err != nil {
 			return t.verdict(cid, err)
 		}

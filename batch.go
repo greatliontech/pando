@@ -366,6 +366,14 @@ func (db *DB) applyParallel(leader *Tx, groups [][]*update) error {
 	return foldErr
 }
 
+func (db *DB) failBatch(batch []*update, err error) {
+	db.stats.applying.Store(0)
+	for _, u := range batch {
+		u.err = err
+		u.signalDone()
+	}
+}
+
 // runBatch applies a batch and publishes it.
 func (db *DB) runBatch(batch []*update) {
 	db.stats.batches.Add(1)
@@ -375,11 +383,7 @@ func (db *DB) runBatch(batch []*update) {
 		tx = &Tx{}
 	}
 	if err := db.p.Faulted(); err != nil {
-		db.stats.applying.Store(0)
-		for _, u := range batch {
-			u.err = err
-			u.signalDone()
-		}
+		db.failBatch(batch, err)
 		return
 	}
 	if db.coord != nil {
@@ -388,11 +392,7 @@ func (db *DB) runBatch(batch []*update) {
 			if errors.Is(werr, pager.ErrCoordinatorClosed) {
 				werr = ErrClosed
 			}
-			db.stats.applying.Store(0)
-			for _, u := range batch {
-				u.err = werr
-				u.signalDone()
-			}
+			db.failBatch(batch, werr)
 			return
 		}
 		defer releaseWriter()
@@ -402,11 +402,7 @@ func (db *DB) runBatch(batch []*update) {
 			if db.p.Faulted() != nil {
 				db.notifyFaultWaiters()
 			}
-			db.stats.applying.Store(0)
-			for _, u := range batch {
-				u.err = serr
-				u.signalDone()
-			}
+			db.failBatch(batch, serr)
 			return
 		}
 		if adopted {

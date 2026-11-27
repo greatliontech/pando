@@ -1,8 +1,6 @@
 package pager
 
 import (
-	"fmt"
-
 	"github.com/greatliontech/pando/internal/node"
 )
 
@@ -115,137 +113,51 @@ func (s *Shard) Unit(id node.UnitID) []byte {
 }
 
 func (s *Shard) rawRun(first node.UnitID, n int) []byte {
-	b := sliceCommitted(s.p.m, first, s.committedHW, n, s.fsize, s.fsize)
-	if b != nil && dirtyOverlaps(s.dirty, first, n) {
-		return nil
-	}
-	return b
+	return s.p.rawRunFor(s.dirty, s.committedHW, s.fsize, first, n)
 }
 
 // Readable reports whether n consecutive units starting at first lie
 // inside this shard's batch-local or committed readable bounds.
 func (s *Shard) Readable(first node.UnitID, n int) bool {
-	if b, ok := s.dirty[first]; ok {
-		return sliceDirty(b, n) != nil
-	}
-	return s.rawRun(first, n) != nil
+	return s.p.readableFor(s.dirty, s.committedHW, s.fsize, first, n)
 }
 
 // Run mirrors Pager.Run over shard state: the dirty slice's clamped
 // capacity resolves batch-local runs O(1).
 func (s *Shard) Run(first node.UnitID, n int) []byte {
-	if b, ok := s.dirty[first]; ok {
-		return sliceDirty(b, n)
-	}
-	if s.p.cipher != nil {
-		b, _ := s.Frame(first, n)
-		return b
-	}
-	return s.rawRun(first, n)
+	return s.p.runFor(s.dirty, s.committedHW, s.fsize, first, n)
 }
 
 // Frame returns the verified (and, when encrypted, decrypted) n-unit frame
 // starting at first.
 func (s *Shard) Frame(first node.UnitID, n int) ([]byte, error) {
-	if b, ok := s.dirty[first]; ok {
-		if d := sliceDirty(b, n); d != nil {
-			return d, nil
-		}
-		return nil, errUnreadable("read", first, n)
-	}
-	return readFrameCommitted(s.p.cipher, s.p.plainCache, s.p.checksums, &s.p.pageVerified, s.rawRun(first, n), first, n)
+	return s.p.frameFor(s.dirty, s.committedHW, s.fsize, first, n)
 }
 
 // ReadJudged copies and re-verifies (or directly decrypts and authenticates)
 // frame first+n into dst, bypassing read and plaintext caches.
 func (s *Shard) ReadJudged(dst []byte, first node.UnitID, n int) ([]byte, error) {
-	if b, ok := s.dirty[first]; ok {
-		d := sliceDirty(b, n)
-		if d == nil {
-			return nil, errUnreadable("read", first, n)
-		}
-		if cap(dst) < len(d) {
-			dst = make([]byte, len(d))
-		} else {
-			dst = dst[:len(d)]
-		}
-		copy(dst, d)
-		return dst, nil
-	}
-	return readJudgedCommitted(s.p.cipher, s.p.checksums, &s.p.pageVerified, dst, s.rawRun(first, n), first, n)
+	return s.p.readJudgedFor(s.dirty, s.committedHW, s.fsize, dst, first, n)
 }
 
 // ExtentBody returns the verified (and, when encrypted, decrypted) follower
 // payload of overflow run head for length bytes.
 func (s *Shard) ExtentBody(head node.UnitID, hb []byte, length uint64) ([]byte, error) {
-	if length == 0 {
-		return []byte{}, nil
-	}
-	followers, err := extentFollowers(head, length)
-	if err != nil {
-		return nil, err
-	}
-	if b, ok := s.dirty[head]; ok {
-		d := sliceDirty(b, 1+followers)
-		if d == nil || uint64(len(d)-UnitSize) < length {
-			return nil, fmt.Errorf("%w: extent %d run unreadable", node.ErrStructure, head)
-		}
-		end := UnitSize + int(length)
-		return d[UnitSize:end:end], nil
-	}
-	return readExtentBodyCommitted(s.p.cipher, s.p.plainCache, s.rawRun(head+1, followers), hb, head, followers, length)
+	return s.p.extentBodyFor(s.dirty, s.committedHW, s.fsize, head, hb, length)
 }
 
 // ExtentBodyJudged copies and re-verifies (or directly decrypts and
 // authenticates) the follower payload of overflow run head into dst,
 // bypassing read and plaintext caches.
 func (s *Shard) ExtentBodyJudged(dst []byte, head node.UnitID, hb []byte, length uint64) ([]byte, error) {
-	if length == 0 {
-		return dst[:0], nil
-	}
-	followers, err := extentFollowers(head, length)
-	if err != nil {
-		return nil, err
-	}
-	if b, ok := s.dirty[head]; ok {
-		d := sliceDirty(b, 1+followers)
-		if d == nil || uint64(len(d)-UnitSize) < length {
-			return nil, fmt.Errorf("%w: extent %d run unreadable", node.ErrStructure, head)
-		}
-		if cap(dst) < int(length) {
-			dst = make([]byte, length)
-		} else {
-			dst = dst[:length]
-		}
-		copy(dst, d[UnitSize:UnitSize+int(length)])
-		return dst, nil
-	}
-	return readExtentBodyJudgedCommitted(s.p.cipher, dst, s.rawRun(head+1, followers), hb, head, followers, length)
+	return s.p.extentBodyJudgedFor(s.dirty, s.committedHW, s.fsize, dst, head, hb, length)
 }
 
 // Verify checks a committed frame's digest or AEAD tag through the shard's own
 // stable bounds — never through the pager's live frontier, which moves under
 // concurrent sibling allocation.
 func (s *Shard) Verify(first node.UnitID, n int) error {
-	if _, ok := s.dirty[first]; ok {
-		return nil
-	}
-	if s.p.cipher != nil {
-		_, err := s.Frame(first, n)
-		return err
-	}
-	if !s.p.checksums || s.p.pageVerified.has(first) {
-		return nil
-	}
-	b := s.rawRun(first, n)
-	if b == nil {
-		return errUnreadable("verify", first, n)
-	}
-	if err := digestOf(first, b); err != nil {
-		return err
-	}
-	s.p.pageVerified.set(first)
-	return nil
+	return s.p.verifyFor(s.dirty, s.committedHW, s.fsize, first, n)
 }
 
 // RunVerified / MarkRunVerified share the pager's dedup — an atomic
@@ -348,20 +260,9 @@ func (s *Shard) Shadow(id node.UnitID, n int) (node.UnitID, []byte, error) {
 	rawSlab := s.p.takeSlabLocked(n)
 	s.p.allocMu.Unlock()
 	buf := s.p.finishSlab(n, rawSlab)
-	if s.p.cipher != nil {
-		if err := s.p.cipher.OpenFrame(buf, raw, uint64(id), uint32(n)); err != nil {
-			s.p.returnShardSlabs([][]byte{buf})
-			return 0, nil, fmt.Errorf("%w: frame %d", ErrPageDigest, id)
-		}
-	} else {
-		copy(buf, raw)
-		if s.p.checksums {
-			if err := digestOf(id, buf); err != nil {
-				s.p.returnShardSlabs([][]byte{buf})
-				return 0, nil, err
-			}
-			s.p.pageVerified.set(id)
-		}
+	if _, err := readJudgedCommitted(s.p.cipher, s.p.checksums, &s.p.pageVerified, buf, raw, id, n); err != nil {
+		s.p.returnShardSlabs([][]byte{buf})
+		return 0, nil, err
 	}
 	s.p.allocMu.Lock()
 	nid, _ := s.p.allocUnits(n)

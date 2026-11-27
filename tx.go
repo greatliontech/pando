@@ -87,16 +87,21 @@ func (tx *Tx) writeRefusal(verb, name string) error {
 }
 
 func (tx *Tx) reset(db *DB, r tree.PageReader, w tree.PageWriter, regRoot node.UnitID, seq uint64) {
+	tx.resetWith(db, r, w, w, regRoot, seq, false)
+}
+
+func (tx *Tx) resetWith(db *DB, r tree.PageReader, w, regW tree.PageWriter, regRoot node.UnitID, seq uint64, deferRegistry bool) {
 	tx.db, tx.r, tx.w, tx.regRoot, tx.seq = db, r, w, regRoot, seq
 	tx.poisoned = nil
 	tx.clearScope()
 	tx.dropped = tx.dropped[:0]
 	tx.created = tx.created[:0]
 	tx.skipped, tx.skipFaults = 0, 0
+	tx.deferRegistry = deferRegistry
 	if tx.open == nil {
 		tx.open = map[string]*Tree{}
 	}
-	db.resetRegistry(&tx.reg, regRoot, r, w)
+	db.resetRegistry(&tx.reg, regRoot, r, regW)
 }
 
 func (tx *Tx) clearScope() {
@@ -134,14 +139,7 @@ func (db *DB) acquireGroupTx(rw tree.PageWriter, regRoot node.UnitID, seq uint64
 	} else {
 		tx = &Tx{open: map[string]*Tree{}}
 	}
-	tx.db, tx.r, tx.w, tx.regRoot, tx.seq = db, rw, rw, regRoot, seq
-	tx.poisoned = nil
-	tx.clearScope()
-	tx.dropped = tx.dropped[:0]
-	tx.created = tx.created[:0]
-	tx.skipped, tx.skipFaults = 0, 0
-	tx.deferRegistry = true
-	db.resetRegistry(&tx.reg, regRoot, rw, nil)
+	tx.resetWith(db, rw, rw, nil, regRoot, seq, true)
 	return tx
 }
 
@@ -326,6 +324,17 @@ func (tx *Tx) CreateTree(name string, cfg TreeConfig) (*Tree, error) {
 	return tx.openHandle(name, catEntry{rec: rec, cfg: nc, leaf: lrow, branch: brow}, 0), nil
 }
 
+func (tx *Tx) finishDropTree(name string) error {
+	if !tx.deferRegistry {
+		if _, err := tx.reg.Delete(tx.keyBytes(name)); err != nil {
+			return tx.poison(err)
+		}
+	}
+	tx.dropped = append(tx.dropped, name)
+	tx.discard(name)
+	return nil
+}
+
 // DropTree removes the named tree in this transaction and retires every
 // unit reachable through its page linkage (REQ-reclaim-drop-tree).
 func (tx *Tx) DropTree(name string) error {
@@ -339,14 +348,7 @@ func (tx *Tx) DropTree(name string) error {
 	if err := h.t.Drop(); err != nil {
 		return tx.poison(err)
 	}
-	if !tx.deferRegistry {
-		if _, err := tx.reg.Delete(tx.keyBytes(name)); err != nil {
-			return tx.poison(err)
-		}
-	}
-	tx.dropped = append(tx.dropped, name)
-	tx.discard(name)
-	return nil
+	return tx.finishDropTree(name)
 }
 
 // DropFault is one fault a lenient drop could not vouch for.
@@ -381,15 +383,11 @@ func (tx *Tx) DropTreeLenient(name string) (DropReport, error) {
 	if err != nil {
 		return DropReport{}, tx.poison(err)
 	}
-	if !tx.deferRegistry {
-		if _, err := tx.reg.Delete(tx.keyBytes(name)); err != nil {
-			return DropReport{}, tx.poison(err)
-		}
+	if err := tx.finishDropTree(name); err != nil {
+		return DropReport{}, err
 	}
 	tx.skipped += rep.SkippedUnits
 	tx.skipFaults += len(rep.Faults)
-	tx.dropped = append(tx.dropped, name)
-	tx.discard(name)
 	return rep, nil
 }
 

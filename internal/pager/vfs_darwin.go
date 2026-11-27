@@ -61,24 +61,6 @@ func fullFsyncUnsupported(err error) bool {
 		errors.Is(err, unix.ENOTTY)
 }
 
-func syncDir(dir string, noFullFsync bool) error {
-	d, err := os.Open(dir)
-	if err != nil {
-		return err
-	}
-	err = platformSync(d, noFullFsync)
-	d.Close()
-	return err
-}
-
 func renameNoReplace(oldpath, newpath string) error {
 	return unix.RenamexNp(oldpath, newpath, unix.RENAME_EXCL)
-}
-
-func statfsType(f *os.File) (uint32, error) {
-	var sfs unix.Statfs_t
-	if err := unix.Fstatfs(int(f.Fd()), &sfs); err != nil {
-		return 0, err
-	}
-	return cowStatfsName(cStringName(sfs.Fstypename[:])), nil
 }

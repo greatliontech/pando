@@ -73,25 +73,16 @@ func (t *Tree) keyExtRunUnits(ke node.KeyExtentRef) int {
 // and the sweep marks this way, so neither parses a frame its
 // verdict rejected.
 func (t *Tree) ReachRecords(page func(head node.UnitID, units int) error, run func(head node.UnitID, units int), leaf func(id node.UnitID, b []byte), unreadable func(id node.UnitID, err error) bool) error {
-	if t.root == 0 {
-		return nil
-	}
-	return t.visit(t.root, 0, &visitFuncs{
-		verdict: func(id node.UnitID, _ []byte) error { return page(id, t.runUnits) },
-		keyExt: func(ke node.KeyExtentRef) {
-			run(ke.Page, t.keyExtRunUnits(ke))
-		},
-		valExt: func(ve node.ExtentRef) {
-			run(ve.Page, node.ExtentRunUnits(ve.Len))
-		},
-		leafPage:   leaf,
-		unreadable: unreadable,
-	})
+	return t.visitRecords(false, page, run, leaf, unreadable)
 }
 
 // ScrubRecords is ReachRecords with full layout structural validation
 // enabled on every accepted node and sidecar frame (REQ-maint-scrub).
 func (t *Tree) ScrubRecords(page func(head node.UnitID, units int) error, run func(head node.UnitID, units int), leaf func(id node.UnitID, b []byte), unreadable func(id node.UnitID, err error) bool) error {
+	return t.visitRecords(true, page, run, leaf, unreadable)
+}
+
+func (t *Tree) visitRecords(validate bool, page func(head node.UnitID, units int) error, run func(head node.UnitID, units int), leaf func(id node.UnitID, b []byte), unreadable func(id node.UnitID, err error) bool) error {
 	if t.root == 0 {
 		return nil
 	}
@@ -105,7 +96,7 @@ func (t *Tree) ScrubRecords(page func(head node.UnitID, units int) error, run fu
 		},
 		leafPage:   leaf,
 		unreadable: unreadable,
-		validate:   true,
+		validate:   validate,
 	})
 }
 

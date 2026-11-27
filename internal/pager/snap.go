@@ -6,8 +6,6 @@ import (
 	"slices"
 	"sync/atomic"
 
-	"github.com/zeebo/xxh3"
-
 	"github.com/greatliontech/pando/internal/file"
 	"github.com/greatliontech/pando/internal/node"
 )
@@ -200,17 +198,28 @@ func (p *Pager) drainSnapsLocked() {
 	p.snaps = kept
 }
 
+func (p *Pager) coordReaders(reapLaggingBefore uint64) []ReaderPin {
+	if p.coord == nil {
+		return nil
+	}
+	return p.coord.ActiveReaders(nil, reapLaggingBefore)
+}
+
+func (p *Pager) lockSnaps() {
+	p.snapsMu.Lock()
+	p.drainSnapsLocked()
+}
+
 // PinStats reports the open-snapshot picture: live pins summed over
 // the epoch list, the distinct pinned states, and the oldest pinned
 // seq (0 when nothing is pinned). Safe off the write path.
 func (p *Pager) PinStats() (pins uint64, states uint64, oldest uint64) {
-	var extPins []ReaderPin
 	if p.coord != nil {
 		p.coord.ReapStaleReaders()
-		extPins = p.coord.ActiveReaders(nil, 0)
 	}
-	p.snapsMu.Lock()
+	extPins := p.coordReaders(0)
 	var seenSeqs []uint64
+	p.snapsMu.Lock()
 	for _, sn := range p.snaps {
 		if n := sn.Refs(); n > 0 {
 			pins += uint64(n)
@@ -258,12 +267,8 @@ func (p *Pager) LivePins() bool {
 // the memo only keeps an entry conservatively blocked one batch
 // longer.
 func (p *Pager) reclaimGate() (anchor uint64, pins []uint64) {
-	var extPins []ReaderPin
-	if p.coord != nil {
-		extPins = p.coord.ActiveReaders(nil, p.meta.Seq)
-	}
-	p.snapsMu.Lock()
-	p.drainSnapsLocked()
+	extPins := p.coordReaders(p.meta.Seq)
+	p.lockSnaps()
 	anchor = p.anchor
 	for _, sn := range p.snaps {
 		if sn.Refs() > 0 {
@@ -301,12 +306,8 @@ func (p *Pager) gate() (anchor uint64, pins []uint64) {
 // pullFree — the latter under allocMu, which serializes every reclaim
 // pull while the committer goroutine is parked at the fan-out barrier.
 func (p *Pager) ReclaimFloor() uint64 {
-	var extPins []ReaderPin
-	if p.coord != nil {
-		extPins = p.coord.ActiveReaders(nil, p.meta.Seq)
-	}
-	p.snapsMu.Lock()
-	p.drainSnapsLocked()
+	extPins := p.coordReaders(p.meta.Seq)
+	p.lockSnaps()
 	floor := p.anchor
 	if len(p.snaps) > 0 && p.snaps[0].meta.Seq < floor {
 		floor = p.snaps[0].meta.Seq
@@ -437,6 +438,24 @@ func (s *Snap) ScrubFrame(first node.UnitID, n int) error {
 	return digestOf(first, b)
 }
 
+func validateOverflowHead(hb []byte, head node.UnitID, pages int) (content uint64, followers int, err error) {
+	if hb[0] != node.PageOverflowHead {
+		return 0, 0, fmt.Errorf("%w: scrub of run %d: head type %#x is not an overflow head", node.ErrStructure, head, hb[0])
+	}
+	if !node.OverflowHeadReservedOK(hb) {
+		return 0, 0, fmt.Errorf("%w: scrub of run %d: overflow head carries non-zero reserved bytes", node.ErrStructure, head)
+	}
+	content = node.ExtentLen(hb)
+	if want := node.ExtentRunUnits(content); want != pages {
+		return 0, 0, fmt.Errorf("%w: run %d stores %d bytes (%d pages), entry implies %d pages", node.ErrStructure, head, content, want, pages)
+	}
+	followers = pages - 1
+	if uint64(followers)*UnitSize < content {
+		return 0, 0, fmt.Errorf("%w: run %d: length %d past its run of %d bytes", node.ErrStructure, head, content, followers*UnitSize)
+	}
+	return content, followers, nil
+}
+
 // ScrubRun re-verifies an extent run's stored digests or AEAD tags
 // unconditionally through the snapshot's mapping view, bypassing all caches.
 func (s *Snap) ScrubRun(head node.UnitID, pages int) error {
@@ -450,19 +469,9 @@ func (s *Snap) ScrubRun(head node.UnitID, pages int) error {
 		if err := s.cipher.OpenFrame(hb.b[:UnitSize], b[:UnitSize], uint64(head), 1); err != nil {
 			return fmt.Errorf("%w: frame %d (overflow head)", ErrPageDigest, head)
 		}
-		if hb.b[0] != node.PageOverflowHead {
-			return fmt.Errorf("%w: scrub of run %d: head type %#x is not an overflow head", node.ErrStructure, head, hb.b[0])
-		}
-		if !node.OverflowHeadReservedOK(hb.b[:UnitSize]) {
-			return fmt.Errorf("%w: scrub of run %d: overflow head carries non-zero reserved bytes", node.ErrStructure, head)
-		}
-		content := node.ExtentLen(hb.b[:UnitSize])
-		if want := node.ExtentRunUnits(content); want != pages {
-			return fmt.Errorf("%w: run %d stores %d bytes (%d pages), entry implies %d pages", node.ErrStructure, head, content, want, pages)
-		}
-		followers := pages - 1
-		if uint64(followers)*UnitSize < content {
-			return fmt.Errorf("%w: run %d: length %d past its run of %d bytes", node.ErrStructure, head, content, followers*UnitSize)
+		_, followers, err := validateOverflowHead(hb.b[:UnitSize], head, pages)
+		if err != nil {
+			return err
 		}
 		if followers > 0 {
 			bodyBytes := followers * UnitSize
@@ -484,23 +493,13 @@ func (s *Snap) ScrubRun(head node.UnitID, pages int) error {
 		return nil
 	}
 	if s.checksums {
-		hb := b[:UnitSize]
-		if xxh3.Hash(hb[:len(hb)-8]) != le.Uint64(hb[len(hb)-8:]) {
-			return fmt.Errorf("%w: frame %d (overflow head)", ErrPageDigest, head)
+		if err := digestOf(head, b[:UnitSize]); err != nil {
+			return fmt.Errorf("%w (overflow head)", err)
 		}
 	}
-	if b[0] != node.PageOverflowHead {
-		return fmt.Errorf("%w: scrub of run %d: head type %#x is not an overflow head", node.ErrStructure, head, b[0])
-	}
-	if !node.OverflowHeadReservedOK(b[:UnitSize]) {
-		return fmt.Errorf("%w: scrub of run %d: overflow head carries non-zero reserved bytes", node.ErrStructure, head)
-	}
-	content := node.ExtentLen(b)
-	if want := node.ExtentRunUnits(content); want != pages {
-		return fmt.Errorf("%w: run %d stores %d bytes (%d pages), entry implies %d pages", node.ErrStructure, head, content, want, pages)
-	}
-	if uint64(pages-1)*UnitSize < content {
-		return fmt.Errorf("%w: run %d: length %d past its run of %d bytes", node.ErrStructure, head, content, (pages-1)*UnitSize)
+	content, _, err := validateOverflowHead(b[:UnitSize], head, pages)
+	if err != nil {
+		return err
 	}
 	if !s.checksums {
 		return nil

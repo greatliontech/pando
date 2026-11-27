@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"math"
 	"os"
-	"path/filepath"
 
 	"golang.org/x/sys/unix"
 )
@@ -37,17 +36,6 @@ func newOSVFS(f *os.File, name, path string, opts osOpenOptions, h osHooks, _ bo
 	}
 }
 
-func openStoreFile(path string, excl bool) (*os.File, error) {
-	if excl {
-		return os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o644)
-	}
-	return os.OpenFile(path, os.O_RDWR, 0)
-}
-
-func openStoreFileReadOnly(path string) (*os.File, error) {
-	return os.OpenFile(path, os.O_RDONLY, 0)
-}
-
 func lockStoreFile(f *os.File, exclusive bool) error {
 	how := unix.LOCK_SH | unix.LOCK_NB
 	if exclusive {
@@ -62,14 +50,6 @@ func (v *osVFS) downgradeToSharedLock() error {
 
 func isLockContended(err error) bool {
 	return errors.Is(err, unix.EWOULDBLOCK) || errors.Is(err, unix.EAGAIN)
-}
-
-func fileUnlinked(f *os.File, _ string) (bool, error) {
-	var st unix.Stat_t
-	if err := unix.Fstat(int(f.Fd()), &st); err != nil {
-		return false, err
-	}
-	return st.Nlink == 0, nil
 }
 
 // cStringName extracts a NUL-terminated filesystem type name across BSD
@@ -93,8 +73,22 @@ func cowStatfsName(fstype string) uint32 {
 	return 0
 }
 
-func (v *osVFS) syncParentEntry() error {
-	return v.dirSync(filepath.Dir(v.path))
+func statfsType(f *os.File) (uint32, error) {
+	var sfs unix.Statfs_t
+	if err := unix.Fstatfs(int(f.Fd()), &sfs); err != nil {
+		return 0, err
+	}
+	return cowStatfsName(cStringName(sfs.Fstypename[:])), nil
+}
+
+func syncDir(dir string, noFullFsync bool) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	err = platformSync(d, noFullFsync)
+	d.Close()
+	return err
 }
 
 func isPlatformAlreadyExists(err error) bool {
@@ -112,13 +106,9 @@ func isPlatformNoSpace(err error) bool {
 	return errors.Is(err, unix.ENOSPC)
 }
 
-func isShrinkBusy(error) bool { return false }
-
 func (v *osVFS) Sync() error {
 	return platformSync(v.f, v.noFullFsync)
 }
-
-func (v *osVFS) Truncate(size int64) error { return v.f.Truncate(size) }
 
 func (v *osVFS) Map(maxSize int64) ([]byte, error) {
 	if maxSize <= 0 || maxSize > math.MaxInt {

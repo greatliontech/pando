@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"math"
 	"os"
-	"path/filepath"
 	"syscall"
 
 	"golang.org/x/sys/unix"
@@ -37,17 +36,6 @@ func newOSVFS(f *os.File, name, path string, _ osOpenOptions, h osHooks, _ bool)
 	}
 }
 
-func openStoreFile(path string, excl bool) (*os.File, error) {
-	if excl {
-		return os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o644)
-	}
-	return os.OpenFile(path, os.O_RDWR, 0)
-}
-
-func openStoreFileReadOnly(path string) (*os.File, error) {
-	return os.OpenFile(path, os.O_RDONLY, 0)
-}
-
 func lockStoreFile(f *os.File, exclusive bool) error {
 	how := syscall.LOCK_SH | syscall.LOCK_NB
 	if exclusive {
@@ -62,14 +50,6 @@ func (v *osVFS) downgradeToSharedLock() error {
 
 func isLockContended(err error) bool {
 	return errors.Is(err, syscall.EWOULDBLOCK)
-}
-
-func fileUnlinked(f *os.File, _ string) (bool, error) {
-	var st syscall.Stat_t
-	if err := syscall.Fstat(int(f.Fd()), &st); err != nil {
-		return false, err
-	}
-	return st.Nlink == 0, nil
 }
 
 func statfsType(f *os.File) (uint32, error) {
@@ -99,20 +79,13 @@ func syncDir(dir string, _ bool) error {
 	return err
 }
 
-func (v *osVFS) syncParentEntry() error {
-	return v.dirSync(filepath.Dir(v.path))
-}
-
 func isPlatformAlreadyExists(error) bool     { return false }
 func isPlatformUnsupportedRename(error) bool { return false }
 func isPlatformNoSpace(error) bool           { return false }
-func isShrinkBusy(error) bool                { return false }
 
 func (v *osVFS) Sync() error {
 	return syscall.Fdatasync(int(v.f.Fd()))
 }
-
-func (v *osVFS) Truncate(size int64) error { return v.f.Truncate(size) }
 
 func (v *osVFS) Map(maxSize int64) ([]byte, error) {
 	if maxSize <= 0 || maxSize > math.MaxInt {

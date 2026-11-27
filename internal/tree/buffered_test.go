@@ -1038,9 +1038,15 @@ func TestLinkedSidecarAtZeroIsCorrupt(t *testing.T) {
 	if _, err := tr.mergedRunView(tr.root, rootBuf); !errors.Is(err, ErrCorrupt) {
 		t.Fatalf("view of a chain linked at unit 0 = %v, want ErrCorrupt", err)
 	}
+	if _, ok, err := tr.Get([]byte("k000000")); !errors.Is(err, ErrCorrupt) || ok {
+		t.Fatalf("Get over a chain linked at unit 0 = (ok=%v, err=%v), want ErrCorrupt", ok, err)
+	}
 	c := tr.Cursor()
 	if c.Last() || !errors.Is(c.Err(), ErrCorrupt) {
 		t.Fatalf("Last over a chain linked at unit 0: valid=%v err=%v, want ErrCorrupt", c.Valid(), c.Err())
+	}
+	if _, err := tr.Delete([]byte("k000000")); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("Delete over a chain linked at unit 0 = %v, want ErrCorrupt", err)
 	}
 }
 

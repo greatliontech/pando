@@ -2,6 +2,7 @@ package pager
 
 import (
 	"bytes"
+	"errors"
 	"sync"
 	"testing"
 
@@ -617,6 +618,31 @@ func TestShardReuseCountsExactlyOnce(t *testing.T) {
 	}
 	if r := p.ReusedUnits(); r != before+3 {
 		t.Fatalf("shard reuse counted %d units, want exactly 3", r-before)
+	}
+	p.Fold(s)
+	p.Abort()
+}
+
+func TestVerifyRejectsShortDirtyRunOnPagerAndShard(t *testing.T) {
+	p, _ := openMem(t, Options{})
+	id, b := p.AllocRun(1)
+	b[0] = 0x01
+	if err := p.Verify(id, 1); err != nil {
+		t.Fatalf("Pager.Verify(id, 1) on 1-unit dirty run = %v, want nil", err)
+	}
+	if err := p.Verify(id, 2); !errors.Is(err, node.ErrStructure) {
+		t.Fatalf("Pager.Verify(id, 2) on 1-unit dirty run = %v, want ErrStructure", err)
+	}
+	p.Abort()
+
+	s := p.NewShard()
+	sid, sb := s.AllocRun(1)
+	sb[0] = 0x01
+	if err := s.Verify(sid, 1); err != nil {
+		t.Fatalf("Shard.Verify(sid, 1) on 1-unit dirty run = %v, want nil", err)
+	}
+	if err := s.Verify(sid, 2); !errors.Is(err, node.ErrStructure) {
+		t.Fatalf("Shard.Verify(sid, 2) on 1-unit dirty run = %v, want ErrStructure", err)
 	}
 	p.Fold(s)
 	p.Abort()

@@ -147,29 +147,40 @@ func HasMagic(src []byte) bool {
 	return len(src) >= 8 && binary.LittleEndian.Uint64(src[0:8]) == magicLE
 }
 
+func decodeMetaFields(src []byte) Meta {
+	_ = src[87]
+	le := binary.LittleEndian
+	return Meta{
+		Version:     le.Uint32(src[8:12]),
+		UnitSize:    le.Uint32(src[12:16]),
+		Seq:         le.Uint64(src[16:24]),
+		HighWater:   le.Uint64(src[24:32]),
+		Root:        le.Uint64(src[32:40]),
+		RPLHead:     le.Uint64(src[40:48]),
+		RPLTail:     le.Uint64(src[48:56]),
+		RPLHeadSkip: le.Uint32(src[56:60]),
+		Flags:       le.Uint64(src[64:72]),
+		StoreID:     [StoreIDSize]byte(src[72:88]),
+	}
+}
+
+func pickSlotB(seqA, seqB uint64, okA, okB bool) bool {
+	return okB && (!okA || seqB > seqA)
+}
+
+func validUnencryptedSlot(src []byte) bool {
+	return ClassifyMeta(src) == FormatVersion && len(src) >= SlotSize &&
+		xxh3.Hash(src[0:88]) == binary.LittleEndian.Uint64(src[88:96])
+}
+
 // DecodeMeta parses one CURRENT-version slot; ok is false for a
 // missing, foreign, torn, or other-version slot. Verification is
 // dispatched by version — one family per version, XXH3-64 for v1.
 func DecodeMeta(src []byte) (Meta, bool) {
-	if ClassifyMeta(src) != FormatVersion || len(src) < SlotSize {
+	if !validUnencryptedSlot(src) {
 		return Meta{}, false
 	}
-	le := binary.LittleEndian
-	if xxh3.Hash(src[0:88]) != le.Uint64(src[88:]) {
-		return Meta{}, false
-	}
-	return Meta{
-		Version:     le.Uint32(src[8:]),
-		UnitSize:    le.Uint32(src[12:]),
-		Seq:         le.Uint64(src[16:]),
-		HighWater:   le.Uint64(src[24:]),
-		Root:        le.Uint64(src[32:]),
-		RPLHead:     le.Uint64(src[40:]),
-		RPLTail:     le.Uint64(src[48:]),
-		RPLHeadSkip: le.Uint32(src[56:]),
-		Flags:       le.Uint64(src[64:]),
-		StoreID:     [StoreIDSize]byte(src[72:88]),
-	}, true
+	return decodeMetaFields(src), true
 }
 
 // Recover picks the newest valid slot of the two: the most recent
@@ -179,20 +190,22 @@ func DecodeMeta(src []byte) (Meta, bool) {
 // The second result is the index (0 or 1) of the selected slot — the
 // last-written one; the next slot write targets the other.
 func Recover(slotA, slotB []byte) (Meta, int, error) {
-	a, okA := DecodeMeta(slotA)
-	b, okB := DecodeMeta(slotB)
-	switch {
-	case okA && okB:
-		if b.Seq > a.Seq {
-			return b, 1, nil
-		}
-		return a, 0, nil
-	case okA:
-		return a, 0, nil
-	case okB:
-		return b, 1, nil
+	okA := validUnencryptedSlot(slotA)
+	okB := validUnencryptedSlot(slotB)
+	if !okA && !okB {
+		return Meta{}, 0, ErrNoValidMeta
 	}
-	return Meta{}, 0, ErrNoValidMeta
+	var seqA, seqB uint64
+	if okA {
+		seqA = binary.LittleEndian.Uint64(slotA[16:24])
+	}
+	if okB {
+		seqB = binary.LittleEndian.Uint64(slotB[16:24])
+	}
+	if pickSlotB(seqA, seqB, okA, okB) {
+		return decodeMetaFields(slotB), 1, nil
+	}
+	return decodeMetaFields(slotA), 0, nil
 }
 
 // SlotEncodedSize returns the wire byte length of one meta slot for c
@@ -422,13 +435,23 @@ func recoverUnencryptedChecked(slotA, slotB []byte, okA, okB bool) (Meta, int, e
 		return Meta{}, 0, ErrTamperedMeta
 	}
 	le := binary.LittleEndian
-	if okA && (le.Uint32(slotA[60:64]) != 0 || le.Uint64(slotA[64:72])&^(FlagChecksums|FlagLeakPending) != 0) {
-		return Meta{}, 0, ErrMetaStructure
+	var seqA, seqB uint64
+	if okA {
+		if le.Uint32(slotA[60:64]) != 0 || le.Uint64(slotA[64:72])&^(FlagChecksums|FlagLeakPending) != 0 {
+			return Meta{}, 0, ErrMetaStructure
+		}
+		seqA = le.Uint64(slotA[16:24])
 	}
-	if okB && (le.Uint32(slotB[60:64]) != 0 || le.Uint64(slotB[64:72])&^(FlagChecksums|FlagLeakPending) != 0) {
-		return Meta{}, 0, ErrMetaStructure
+	if okB {
+		if le.Uint32(slotB[60:64]) != 0 || le.Uint64(slotB[64:72])&^(FlagChecksums|FlagLeakPending) != 0 {
+			return Meta{}, 0, ErrMetaStructure
+		}
+		seqB = le.Uint64(slotB[16:24])
 	}
-	return Recover(slotA, slotB)
+	if pickSlotB(seqA, seqB, okA, okB) {
+		return decodeMetaFields(slotB), 1, nil
+	}
+	return decodeMetaFields(slotA), 0, nil
 }
 
 func decodeRecoveredSlots(slotA, slotB []byte, okA, okB bool, c *Cipher) (Meta, int, *Cipher, error) {
@@ -455,15 +478,8 @@ func decodeRecoveredSlots(slotA, slotB []byte, okA, okB bool, c *Cipher) (Meta, 
 			return Meta{}, 0, nil, err
 		}
 	}
-	switch {
-	case okA && okB:
-		if b.Seq > a.Seq {
-			return b, 1, c, nil
-		}
-		return a, 0, c, nil
-	case okA:
-		return a, 0, c, nil
-	default:
+	if pickSlotB(a.Seq, b.Seq, okA, okB) {
 		return b, 1, c, nil
 	}
+	return a, 0, c, nil
 }

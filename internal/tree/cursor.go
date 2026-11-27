@@ -681,24 +681,14 @@ func (c *Cursor) settleBackward(i int) bool {
 // the header-skip path peeks groups before paying any decode; false at
 // the tree's end (or on error — Err distinguishes).
 func (c *Cursor) advanceLeaf() bool {
+	kid, ok := c.stepNextSibling()
+	if !ok {
+		return false
+	}
 	if c.sfxOn {
-		kid, ok := c.stepNextSibling()
-		return ok && c.descendFirstMatch(kid)
+		return c.descendFirstMatch(kid)
 	}
-	for len(c.stack) > 0 {
-		lv := &c.stack[len(c.stack)-1]
-		if !c.ensureKids(lv) {
-			c.valid = false
-			return false
-		}
-		lv.idx++
-		if lv.idx < len(lv.kids) {
-			return c.descend(lv.kids[lv.idx], c.pickFirst)
-		}
-		c.stack = c.stack[:len(c.stack)-1]
-	}
-	c.valid = false
-	return false
+	return c.descend(kid, c.pickFirst)
 }
 
 // nextLeaf is advanceLeaf plus opening the new leaf's first window.
@@ -709,25 +699,14 @@ func (c *Cursor) nextLeaf() bool {
 // prevLeaf steps the stack to the preceding leaf and opens its last
 // group.
 func (c *Cursor) prevLeaf() bool {
+	kid, ok := c.stepPrevSibling()
+	if !ok {
+		return false
+	}
 	if c.sfxOn {
-		kid, ok := c.stepPrevSibling()
-		return ok && c.descendLastMatch(kid) && c.decodeGrpN(c.nGrps-1, 1)
+		return c.descendLastMatch(kid) && c.decodeGrpN(c.nGrps-1, 1)
 	}
-	for len(c.stack) > 0 {
-		lv := &c.stack[len(c.stack)-1]
-		if !c.ensureKids(lv) {
-			c.valid = false
-			return false
-		}
-		lv.idx--
-		if lv.idx >= 0 {
-			return c.descend(lv.kids[lv.idx], c.pickLast) &&
-				c.decodeGrpN(c.nGrps-1, 1)
-		}
-		c.stack = c.stack[:len(c.stack)-1]
-	}
-	c.valid = false
-	return false
+	return c.descend(kid, c.pickLast) && c.decodeGrpN(c.nGrps-1, 1)
 }
 
 // NextLogical advances past every remaining version of the current

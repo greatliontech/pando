@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/greatliontech/pando/internal/file"
 	"github.com/greatliontech/pando/internal/node"
 	"github.com/greatliontech/pando/internal/pager"
 	"github.com/greatliontech/pando/internal/tree"
@@ -427,8 +428,8 @@ func createWithVFS(path string, opt Options, vfs pager.VFS, init func(*Tx) error
 // pagerOptions maps the public options onto the pager's, refusing
 // what the policy does not admit.
 func pagerOptions(path string, opt Options, vfs pager.VFS) (pager.Options, error) {
-	if len(opt.EncryptionKey) != 0 && len(opt.EncryptionKey) != 32 {
-		return pager.Options{}, fmt.Errorf("%w: got %d bytes, want 0 or 32", ErrInvalidKey, len(opt.EncryptionKey))
+	if err := file.ValidateKeyLength(opt.EncryptionKey); err != nil {
+		return pager.Options{}, err
 	}
 	var windows pager.WindowPolicy
 	switch opt.Windows {

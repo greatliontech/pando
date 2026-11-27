@@ -534,9 +534,8 @@ func (p *Pager) AcquireSharedSnap(slotIdx int, storeCommitted func(*Snap)) (*Sna
 		p.coord.observedSeq = m.Seq
 	}
 
-	p.snapsMu.Lock()
+	p.lockSnaps()
 	defer p.snapsMu.Unlock()
-	p.drainSnapsLocked()
 
 	for _, sn := range p.snaps {
 		if sn.meta.Seq == m.Seq {
@@ -613,9 +612,7 @@ func (p *Pager) SyncFromDiskForWrite(storeCommitted func(*Snap)) (adopted bool, 
 	p.highWater = node.UnitID(m.HighWater)
 	p.frozen = p.highWater
 
-	p.poolReset()
-	p.blocked = p.blocked[:0]
-	p.blockedUsed = 0
+	p.resetTransientPoolState()
 	clear(p.allocSeqs)
 	p.trackAllocs = false
 	p.packed = p.packed[:0]
@@ -623,11 +620,8 @@ func (p *Pager) SyncFromDiskForWrite(storeCommitted func(*Snap)) (adopted bool, 
 	p.circuitExcl = nil
 	p.step = stepPlacement{}
 	p.releaseArmed = false
-	p.stagedShrink, p.stagedReleased = 0, 0
-	p.leakMark = leakMarkKeep
 	p.gateValid = false
 	p.pendingRPL = nil
-	p.scanValid = false
 
 	p.pageVerified.clearAll()
 	p.runVerified.clearAll()

@@ -783,25 +783,7 @@ func (p *Pager) Encrypted() bool { return p.cipher != nil }
 // Verify checks a committed frame's digest or AEAD tag, once per committed
 // frame version per open.
 func (p *Pager) Verify(first node.UnitID, n int) error {
-	if _, ok := p.dirty[first]; ok {
-		return nil
-	}
-	if p.cipher != nil {
-		_, err := p.Frame(first, n)
-		return err
-	}
-	if !p.checksums || p.pageVerified.has(first) {
-		return nil
-	}
-	b := p.rawRun(first, n)
-	if b == nil {
-		return errUnreadable("verify", first, n)
-	}
-	if err := digestOf(first, b); err != nil {
-		return err
-	}
-	p.pageVerified.set(first)
-	return nil
+	return p.verifyFor(p.dirty, node.UnitID(p.meta.HighWater), p.fileSize, first, n)
 }
 
 // RunVerified reports whether head's extent run digest was already
@@ -1097,52 +1079,44 @@ func (p *Pager) AllocExtent(contentLen uint64) (node.UnitID, []byte, []byte) {
 	return id, buf[:UnitSize], buf[UnitSize:]
 }
 
-func (p *Pager) rawRun(first node.UnitID, n int) []byte {
-	b := sliceCommitted(p.m, first, node.UnitID(p.meta.HighWater), n, p.fileSize, p.fileSize)
-	if b != nil && dirtyOverlaps(p.dirty, first, n) {
+func (p *Pager) rawRunFor(dirty map[node.UnitID][]byte, hw node.UnitID, fsize int64, first node.UnitID, n int) []byte {
+	b := sliceCommitted(p.m, first, hw, n, fsize, fsize)
+	if b != nil && dirtyOverlaps(dirty, first, n) {
 		return nil
 	}
 	return b
 }
 
-// Readable reports whether n consecutive units starting at first lie
-// inside the open batch's or committed readable bounds.
-func (p *Pager) Readable(first node.UnitID, n int) bool {
-	if b, ok := p.dirty[first]; ok {
+func (p *Pager) readableFor(dirty map[node.UnitID][]byte, hw node.UnitID, fsize int64, first node.UnitID, n int) bool {
+	if b, ok := dirty[first]; ok {
 		return sliceDirty(b, n) != nil
 	}
-	return p.rawRun(first, n) != nil
+	return p.rawRunFor(dirty, hw, fsize, first, n) != nil
 }
 
-// Run returns n consecutive units starting at first as one contiguous
-// borrowed slice.
-func (p *Pager) Run(first node.UnitID, n int) []byte {
-	if b, ok := p.dirty[first]; ok {
+func (p *Pager) runFor(dirty map[node.UnitID][]byte, hw node.UnitID, fsize int64, first node.UnitID, n int) []byte {
+	if b, ok := dirty[first]; ok {
 		return sliceDirty(b, n)
 	}
 	if p.cipher != nil {
-		b, _ := p.Frame(first, n)
+		b, _ := readFrameCommitted(p.cipher, p.plainCache, p.checksums, &p.pageVerified, p.rawRunFor(dirty, hw, fsize, first, n), first, n)
 		return b
 	}
-	return p.rawRun(first, n)
+	return p.rawRunFor(dirty, hw, fsize, first, n)
 }
 
-// Frame returns the verified (and, when encrypted, decrypted) n-unit frame
-// starting at first.
-func (p *Pager) Frame(first node.UnitID, n int) ([]byte, error) {
-	if b, ok := p.dirty[first]; ok {
+func (p *Pager) frameFor(dirty map[node.UnitID][]byte, hw node.UnitID, fsize int64, first node.UnitID, n int) ([]byte, error) {
+	if b, ok := dirty[first]; ok {
 		if d := sliceDirty(b, n); d != nil {
 			return d, nil
 		}
 		return nil, errUnreadable("read", first, n)
 	}
-	return readFrameCommitted(p.cipher, p.plainCache, p.checksums, &p.pageVerified, p.rawRun(first, n), first, n)
+	return readFrameCommitted(p.cipher, p.plainCache, p.checksums, &p.pageVerified, p.rawRunFor(dirty, hw, fsize, first, n), first, n)
 }
 
-// ReadJudged copies and re-verifies (or directly decrypts and authenticates)
-// frame first+n into dst, bypassing read and plaintext caches.
-func (p *Pager) ReadJudged(dst []byte, first node.UnitID, n int) ([]byte, error) {
-	if b, ok := p.dirty[first]; ok {
+func (p *Pager) readJudgedFor(dirty map[node.UnitID][]byte, hw node.UnitID, fsize int64, dst []byte, first node.UnitID, n int) ([]byte, error) {
+	if b, ok := dirty[first]; ok {
 		d := sliceDirty(b, n)
 		if d == nil {
 			return nil, errUnreadable("read", first, n)
@@ -1155,20 +1129,19 @@ func (p *Pager) ReadJudged(dst []byte, first node.UnitID, n int) ([]byte, error)
 		copy(dst, d)
 		return dst, nil
 	}
-	return readJudgedCommitted(p.cipher, p.checksums, &p.pageVerified, dst, p.rawRun(first, n), first, n)
+	return readJudgedCommitted(p.cipher, p.checksums, &p.pageVerified, dst, p.rawRunFor(dirty, hw, fsize, first, n), first, n)
 }
 
-// ExtentBody returns the verified (and, when encrypted, decrypted) follower
-// payload of overflow run head for length bytes.
-func (p *Pager) ExtentBody(head node.UnitID, hb []byte, length uint64) ([]byte, error) {
+func (p *Pager) extentBodyFor(dirty map[node.UnitID][]byte, hw node.UnitID, fsize int64, head node.UnitID, hb []byte, length uint64) ([]byte, error) {
 	if length == 0 {
-		return []byte{}, nil
+		var empty [0]byte
+		return empty[:0:0], nil
 	}
 	followers, err := extentFollowers(head, length)
 	if err != nil {
 		return nil, err
 	}
-	if b, ok := p.dirty[head]; ok {
+	if b, ok := dirty[head]; ok {
 		d := sliceDirty(b, 1+followers)
 		if d == nil || uint64(len(d)-UnitSize) < length {
 			return nil, fmt.Errorf("%w: extent %d run unreadable", node.ErrStructure, head)
@@ -1176,13 +1149,10 @@ func (p *Pager) ExtentBody(head node.UnitID, hb []byte, length uint64) ([]byte, 
 		end := UnitSize + int(length)
 		return d[UnitSize:end:end], nil
 	}
-	return readExtentBodyCommitted(p.cipher, p.plainCache, p.rawRun(head+1, followers), hb, head, followers, length)
+	return readExtentBodyCommitted(p.cipher, p.plainCache, p.rawRunFor(dirty, hw, fsize, head+1, followers), hb, head, followers, length)
 }
 
-// ExtentBodyJudged copies and re-verifies (or directly decrypts and
-// authenticates) the follower payload of overflow run head into dst,
-// bypassing read and plaintext caches.
-func (p *Pager) ExtentBodyJudged(dst []byte, head node.UnitID, hb []byte, length uint64) ([]byte, error) {
+func (p *Pager) extentBodyJudgedFor(dirty map[node.UnitID][]byte, hw node.UnitID, fsize int64, dst []byte, head node.UnitID, hb []byte, length uint64) ([]byte, error) {
 	if length == 0 {
 		return dst[:0], nil
 	}
@@ -1190,7 +1160,7 @@ func (p *Pager) ExtentBodyJudged(dst []byte, head node.UnitID, hb []byte, length
 	if err != nil {
 		return nil, err
 	}
-	if b, ok := p.dirty[head]; ok {
+	if b, ok := dirty[head]; ok {
 		d := sliceDirty(b, 1+followers)
 		if d == nil || uint64(len(d)-UnitSize) < length {
 			return nil, fmt.Errorf("%w: extent %d run unreadable", node.ErrStructure, head)
@@ -1203,7 +1173,73 @@ func (p *Pager) ExtentBodyJudged(dst []byte, head node.UnitID, hb []byte, length
 		copy(dst, d[UnitSize:UnitSize+int(length)])
 		return dst, nil
 	}
-	return readExtentBodyJudgedCommitted(p.cipher, dst, p.rawRun(head+1, followers), hb, head, followers, length)
+	return readExtentBodyJudgedCommitted(p.cipher, dst, p.rawRunFor(dirty, hw, fsize, head+1, followers), hb, head, followers, length)
+}
+
+func (p *Pager) verifyFor(dirty map[node.UnitID][]byte, hw node.UnitID, fsize int64, first node.UnitID, n int) error {
+	if b, ok := dirty[first]; ok {
+		if sliceDirty(b, n) != nil {
+			return nil
+		}
+		return errUnreadable("verify", first, n)
+	}
+	if p.cipher != nil {
+		_, err := readFrameCommitted(p.cipher, p.plainCache, p.checksums, &p.pageVerified, p.rawRunFor(dirty, hw, fsize, first, n), first, n)
+		return err
+	}
+	if !p.checksums || p.pageVerified.has(first) {
+		return nil
+	}
+	b := p.rawRunFor(dirty, hw, fsize, first, n)
+	if b == nil {
+		return errUnreadable("verify", first, n)
+	}
+	if err := digestOf(first, b); err != nil {
+		return err
+	}
+	p.pageVerified.set(first)
+	return nil
+}
+
+func (p *Pager) rawRun(first node.UnitID, n int) []byte {
+	return p.rawRunFor(p.dirty, node.UnitID(p.meta.HighWater), p.fileSize, first, n)
+}
+
+// Readable reports whether n consecutive units starting at first lie
+// inside the open batch's or committed readable bounds.
+func (p *Pager) Readable(first node.UnitID, n int) bool {
+	return p.readableFor(p.dirty, node.UnitID(p.meta.HighWater), p.fileSize, first, n)
+}
+
+// Run returns n consecutive units starting at first as one contiguous
+// borrowed slice.
+func (p *Pager) Run(first node.UnitID, n int) []byte {
+	return p.runFor(p.dirty, node.UnitID(p.meta.HighWater), p.fileSize, first, n)
+}
+
+// Frame returns the verified (and, when encrypted, decrypted) n-unit frame
+// starting at first.
+func (p *Pager) Frame(first node.UnitID, n int) ([]byte, error) {
+	return p.frameFor(p.dirty, node.UnitID(p.meta.HighWater), p.fileSize, first, n)
+}
+
+// ReadJudged copies and re-verifies (or directly decrypts and authenticates)
+// frame first+n into dst, bypassing read and plaintext caches.
+func (p *Pager) ReadJudged(dst []byte, first node.UnitID, n int) ([]byte, error) {
+	return p.readJudgedFor(p.dirty, node.UnitID(p.meta.HighWater), p.fileSize, dst, first, n)
+}
+
+// ExtentBody returns the verified (and, when encrypted, decrypted) follower
+// payload of overflow run head for length bytes.
+func (p *Pager) ExtentBody(head node.UnitID, hb []byte, length uint64) ([]byte, error) {
+	return p.extentBodyFor(p.dirty, node.UnitID(p.meta.HighWater), p.fileSize, head, hb, length)
+}
+
+// ExtentBodyJudged copies and re-verifies (or directly decrypts and
+// authenticates) the follower payload of overflow run head into dst,
+// bypassing read and plaintext caches.
+func (p *Pager) ExtentBodyJudged(dst []byte, head node.UnitID, hb []byte, length uint64) ([]byte, error) {
+	return p.extentBodyJudgedFor(p.dirty, node.UnitID(p.meta.HighWater), p.fileSize, dst, head, hb, length)
 }
 
 // digestOf checks a digest-bearing frame's trailing digest over the
@@ -1420,20 +1456,9 @@ func (p *Pager) Shadow(id node.UnitID, n int) (node.UnitID, []byte, error) {
 		return 0, nil, errUnreadable("shadow", id, n)
 	}
 	buf := p.finishSlab(n, p.takeSlabLocked(n))
-	if p.cipher != nil {
-		if err := p.cipher.OpenFrame(buf, raw, uint64(id), uint32(n)); err != nil {
-			p.putSlab(buf)
-			return 0, nil, fmt.Errorf("%w: frame %d", ErrPageDigest, id)
-		}
-	} else {
-		copy(buf, raw)
-		if p.checksums {
-			if err := digestOf(id, buf); err != nil {
-				p.putSlab(buf)
-				return 0, nil, err
-			}
-			p.pageVerified.set(id)
-		}
+	if _, err := readJudgedCommitted(p.cipher, p.checksums, &p.pageVerified, buf, raw, id, n); err != nil {
+		p.putSlab(buf)
+		return 0, nil, err
 	}
 	nid, reused := p.allocUnits(n)
 	return nid, p.registerRun(nid, n, n, reused, buf, false), nil
@@ -1671,11 +1696,9 @@ func (p *Pager) applyShrink() {
 		p.pendingShrink, p.pendingShrinkSeq = 0, 0
 		return
 	}
-	if p.coord != nil {
-		for _, ep := range p.coord.ActiveReaders(nil, p.meta.Seq) {
-			if ep.Seq < p.pendingShrinkSeq {
-				return
-			}
+	for _, ep := range p.coordReaders(p.meta.Seq) {
+		if ep.Seq < p.pendingShrinkSeq {
+			return
 		}
 	}
 	// Snapshot gate: a pinned snapshot whose window predates the
@@ -1689,9 +1712,8 @@ func (p *Pager) applyShrink() {
 		p.shrinkMu.lock()
 		defer p.shrinkMu.unlock()
 	}
-	p.snapsMu.Lock()
-	p.drainSnapsLocked()
 	deferShrink := false
+	p.lockSnaps()
 	for _, sn := range p.snaps {
 		if sn.Refs() > 0 && (WindowsShrinkGate || sn.fileSize > p.pendingShrink) {
 			deferShrink = true
@@ -2012,12 +2034,8 @@ func (p *Pager) ReleasedUnits() uint64 { return p.releasedUnits.Load() }
 // pinned snapshot — the sweep's reachability sources. Write-path
 // callers only.
 func (p *Pager) MaintStates() []file.Meta {
-	var extPins []ReaderPin
-	if p.coord != nil {
-		extPins = p.coord.ActiveReaders(nil, p.meta.Seq)
-	}
-	p.snapsMu.Lock()
-	p.drainSnapsLocked()
+	extPins := p.coordReaders(p.meta.Seq)
+	p.lockSnaps()
 	out := make([]file.Meta, 0, 2+len(p.snaps)+len(extPins))
 	out = append(out, p.meta, p.anchorMeta)
 	for _, s := range p.snaps {
@@ -2433,14 +2451,24 @@ func (p *Pager) SettleLeak() {
 // LeakPending reports the committed meta's leak-pending flag.
 func (p *Pager) LeakPending() bool { return p.meta.Flags&file.FlagLeakPending != 0 }
 
-func (p *Pager) Abort() {
+// resetTransientPoolState resets batch-scoped pool, pin-blocked, staged-shrink,
+// leak-intent, and scan-validity state (shared by Abort and peer adoption).
+func (p *Pager) resetTransientPoolState() {
 	p.leakMark = leakMarkKeep
+	p.poolReset()
+	p.blocked = p.blocked[:0]
+	p.blockedUsed = 0
+	p.scanValid = false
+	p.stagedShrink, p.stagedReleased = 0, 0
+}
+
+func (p *Pager) Abort() {
 	// Best-effort: a failed protect-back leaves an unreferenced window
 	// writable until the next commit's close; the abort itself cannot
 	// fail for it.
 	p.closeWindows(0, false)
 	p.highWater = node.UnitID(p.meta.HighWater)
-	p.poolReset()
+	p.resetTransientPoolState()
 	// The aborted batch's alloc records go with it: nothing it
 	// allocated publishes, so nothing it recorded may outlive it
 	// (REQ-reclaim-alloc-tracking) — un-pulled listed entries keep
@@ -2450,8 +2478,6 @@ func (p *Pager) Abort() {
 			delete(p.allocSeqs, a.first+node.UnitID(i))
 		}
 	}
-	p.blocked = p.blocked[:0]
-	p.blockedUsed = 0
 	// The batch's takes retract whole: the chain is unchanged, the
 	// targets are still listed, and their durable markers were never
 	// adopted (REQ-reclaim-targeted's batch-abort discard).
@@ -2459,18 +2485,9 @@ func (p *Pager) Abort() {
 		delete(p.consumedMk, k)
 	}
 	p.pendingMk = p.pendingMk[:0]
-	p.scanValid = false
 	// The ledger is batch-scoped like every other maintenance intent:
 	// a failed batch's marks and strikes both roll back.
 	p.packed = append(p.packed[:0:0], p.packedStable...)
-	// Only the failed batch's own staged release rolls back; an owed
-	// (published) release survives — a checkpoint-only batch aborts
-	// by design on its way to the pager checkpoint that applies it.
-	// The ARM does not: the commit consumed it before it failed, so a
-	// refused commit costs the release one step — the loop re-arms
-	// every step (REQ-maint-release's probe), an explicit caller
-	// re-arms with its next step.
-	p.stagedShrink, p.stagedReleased = 0, 0
 	p.resetCursor()
 	p.recycle()
 }
