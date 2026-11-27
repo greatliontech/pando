@@ -1715,3 +1715,36 @@ bindings {
   shape_hash: "eedd2498d2353bf65e07ba4df4503017f58ec1a2a8b8ca4cdb2138fbcedff452"
   clause_ordinal: 2
 }
+
+bindings {
+  requirement_id: "REQ-core-cross-process"
+  content_hash: "c3f555fd5ff20467f3e44ec9fa09313cc687e4fb9d5dec3e23196809b51330cb"
+  source_hash: "00df3ec1d0afe1456777853e76ea5ad41cc4e71caa1d5187f3ab2fddcec52ad7"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestCrossProcessSubprocessSIGKILLRecovery"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "819ba89151e24036952f0006e6929a7c36ee3ba09b7b73cfa2d18208cb43e8af"
+  clause_ordinal: 2
+}
+
+bindings {
+  requirement_id: "REQ-core-cross-process"
+  content_hash: "c3f555fd5ff20467f3e44ec9fa09313cc687e4fb9d5dec3e23196809b51330cb"
+  source_hash: "00df3ec1d0afe1456777853e76ea5ad41cc4e71caa1d5187f3ab2fddcec52ad7"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestCrossProcessSubprocessSIGKILLRecovery"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "819ba89151e24036952f0006e6929a7c36ee3ba09b7b73cfa2d18208cb43e8af"
+  clause_ordinal: 3
+}
+
+bindings {
+  requirement_id: "REQ-core-commit-seq-and-wait"
+  content_hash: "08c818edd40def6329e8def78347956453c74db169664bf80769f8c6af452592"
+  source_hash: "24035def6eb70d559c7a7021b4ec0e145fdaeccb552d93e395734fc17edc14a8"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestCrossProcessSubprocessSIGKILLRecovery"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "819ba89151e24036952f0006e6929a7c36ee3ba09b7b73cfa2d18208cb43e8af"
+  clause_ordinal: 2
+}

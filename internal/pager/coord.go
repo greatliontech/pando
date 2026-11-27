@@ -35,7 +35,6 @@ const (
 	coordSlotSize        = 32
 	DefaultMaxReaders    = 4096
 	MaxAllowedReaders    = 1 << 20
-	maxAllowedReaders    = MaxAllowedReaders
 	DefaultRetryInterval = 50 * time.Millisecond
 
 	coordClosedBit int64 = 1 << 62
@@ -154,7 +153,7 @@ func parseCoordHeader(raw []byte, fileSize int64) (coordHeader, bool) {
 	if string(hdr.Magic[:]) != coordMagicStr || hdr.Version != coordVersion {
 		return coordHeader{}, false
 	}
-	if hdr.MaxReaders == 0 || hdr.MaxReaders > maxAllowedReaders || hdr.ReadersDirNonce == 0 {
+	if hdr.MaxReaders == 0 || hdr.MaxReaders > MaxAllowedReaders || hdr.ReadersDirNonce == 0 {
 		return coordHeader{}, false
 	}
 	if fileSize != coordFileSize(int(hdr.MaxReaders)) {
@@ -1087,4 +1086,50 @@ func (c *Coordinator) WaitCommit(
 	}
 
 	return c.waitCommitLoop(ctx, closeCh, afterSeq, checkDiskSeq)
+}
+
+func (c *Coordinator) waitCommitPoll(
+	ctx context.Context,
+	closeCh <-chan struct{},
+	afterSeq uint64,
+	checkDiskSeq func() (uint64, error),
+) (uint64, error) {
+	hdr := c.header()
+	delay := 250 * time.Microsecond
+	const maxDelay = 5 * time.Millisecond
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+
+	ticks := 0
+	for {
+		fseq := atomic.LoadUint32(&hdr.FutexSeq)
+		if cur := atomic.LoadUint64(&hdr.CommittedSeq); cur > afterSeq {
+			return cur, nil
+		}
+		select {
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		case <-closeCh:
+			return 0, ErrCoordinatorClosed
+		case <-c.closing:
+			return 0, ErrCoordinatorClosed
+		case <-timer.C:
+		}
+		if cur := atomic.LoadUint64(&hdr.CommittedSeq); cur > afterSeq {
+			return cur, nil
+		}
+		ticks++
+		if checkDiskSeq != nil && (ticks%8 == 0 || atomic.LoadUint32(&hdr.FutexSeq) != fseq) {
+			if dseq, err := checkDiskSeq(); err != nil {
+				return 0, err
+			} else if dseq > afterSeq {
+				c.PublishCommit(dseq)
+				return dseq, nil
+			}
+		}
+		if delay < maxDelay {
+			delay = min(delay*2, maxDelay)
+		}
+		timer.Reset(delay)
+	}
 }

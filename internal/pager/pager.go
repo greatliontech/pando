@@ -1638,7 +1638,7 @@ func (p *Pager) applyShrink() {
 	// contract is an error, never a fault). Defer the owed truncation
 	// until no such pin remains — retried at every slot-writing
 	// moment; the live-size clamp in Snap reads stays as the belt.
-	if windowsShrinkGate {
+	if WindowsShrinkGate {
 		p.shrinkMu.lock()
 		defer p.shrinkMu.unlock()
 	}
@@ -1646,7 +1646,7 @@ func (p *Pager) applyShrink() {
 	p.drainSnapsLocked()
 	deferShrink := false
 	for _, sn := range p.snaps {
-		if sn.Refs() > 0 && (windowsShrinkGate || sn.fileSize > p.pendingShrink) {
+		if sn.Refs() > 0 && (WindowsShrinkGate || sn.fileSize > p.pendingShrink) {
 			deferShrink = true
 			break
 		}
@@ -1662,7 +1662,7 @@ func (p *Pager) applyShrink() {
 	if err := p.f.Truncate(p.pendingShrink); err == nil {
 		p.fileSize = p.pendingShrink
 		p.liveFileSize.Store(p.pendingShrink)
-	} else if windowsShrinkGate && isShrinkBusy(err) {
+	} else if WindowsShrinkGate && isShrinkBusy(err) {
 		return
 	}
 	p.pendingShrink, p.pendingShrinkSeq = 0, 0

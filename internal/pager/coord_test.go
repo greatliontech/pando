@@ -45,7 +45,7 @@ func TestCoordinatorLifecycleReconcileAndStaleReplace(t *testing.T) {
 	if _, err := OpenCoordinator(storePath, id1, CoordinatorOptions{MaxReaders: -1}, readSeq); err == nil {
 		t.Fatal("expected error for negative MaxReaders")
 	}
-	if _, err := OpenCoordinator(storePath, id1, CoordinatorOptions{MaxReaders: maxAllowedReaders + 1}, readSeq); err == nil {
+	if _, err := OpenCoordinator(storePath, id1, CoordinatorOptions{MaxReaders: MaxAllowedReaders + 1}, readSeq); err == nil {
 		t.Fatal("expected error for excessive MaxReaders")
 	}
 	if _, err := OpenCoordinator(storePath, id1, CoordinatorOptions{RetryInterval: -time.Millisecond}, readSeq); err == nil {
@@ -800,5 +800,70 @@ func TestReadSlotsStableRejectsSupersededSingleSlotTear(t *testing.T) {
 	if err != nil || got.Seq != 13 || slot != 1 {
 		t.Fatalf("readDiskSlotsWithCipher over concurrent single-slot tear = (Seq:%d, slot:%d, err:%v), want (13, 1, nil)",
 			got.Seq, slot, err)
+	}
+}
+
+func TestCoordinatorWaitCommitPollFallback(t *testing.T) {
+	dir := t.TempDir()
+	storePath := filepath.Join(dir, "poll.pando")
+	if err := os.WriteFile(storePath, make([]byte, 8192), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	id, err := file.NewStoreID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var diskSeq atomic.Uint64
+	diskSeq.Store(3)
+	c, err := OpenCoordinator(storePath, id, CoordinatorOptions{MaxReaders: 4}, func() (uint64, error) {
+		return diskSeq.Load(), nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	// 1. CommittedSeq wake in shared polling loop.
+	go func() {
+		time.Sleep(2 * time.Millisecond)
+		c.PublishCommit(7)
+	}()
+	ctx1, cancel1 := context.WithTimeout(context.Background(), 2*time.Second)
+	got, err := c.waitCommitPoll(ctx1, nil, 3, nil)
+	cancel1()
+	if err != nil || got != 7 {
+		t.Fatalf("waitCommitPoll CommittedSeq wake = (%d, %v), want (7, nil)", got, err)
+	}
+
+	// 2. WakeWaiters FutexSeq bump forces immediate checkDiskSeq error propagation.
+	var faulted atomic.Bool
+	go func() {
+		time.Sleep(2 * time.Millisecond)
+		faulted.Store(true)
+		c.WakeWaiters()
+	}()
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 2*time.Second)
+	_, err = c.waitCommitPoll(ctx2, nil, 7, func() (uint64, error) {
+		if faulted.Load() {
+			return 0, ErrFaulted
+		}
+		return 7, nil
+	})
+	cancel2()
+	if !errors.Is(err, ErrFaulted) {
+		t.Fatalf("waitCommitPoll WakeWaiters fault wake = %v, want ErrFaulted", err)
+	}
+
+	// 3. closeCh termination returns ErrCoordinatorClosed.
+	closeCh := make(chan struct{})
+	go func() {
+		time.Sleep(2 * time.Millisecond)
+		close(closeCh)
+	}()
+	ctx3, cancel3 := context.WithTimeout(context.Background(), 2*time.Second)
+	_, err = c.waitCommitPoll(ctx3, closeCh, 7, nil)
+	cancel3()
+	if !errors.Is(err, ErrCoordinatorClosed) {
+		t.Fatalf("waitCommitPoll closeCh = %v, want ErrCoordinatorClosed", err)
 	}
 }

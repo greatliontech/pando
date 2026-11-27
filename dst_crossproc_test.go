@@ -1,0 +1,780 @@
+//go:build dst
+
+package pando_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"os"
+	"runtime"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"testing/simulation"
+	"time"
+
+	"github.com/greatliontech/pando"
+)
+
+// TestDSTExploreCrossProcessWriterReadersAndWaitCommit systematically explores
+// multi-process interleavings (OpenOrCreate race, contended CrossProcess
+// Updates, Snapshot/View dual-slot stabilization, and SYS_FUTEX WaitCommit)
+// via godst's DPOR scheduler, verifying atomic multi-tree visibility across
+// simulated OS processes with zero !dst shims.
+func TestDSTExploreCrossProcessWriterReadersAndWaitCommit(t *testing.T) {
+	simulation.ExploreTest(t, 23, simulation.ExploreOptions{
+		Mode:         simulation.Exhaustive,
+		MaxSchedules: 64,
+	}, func() error {
+		var (
+			runErr   error
+			violOnce sync.Once
+		)
+		recordViol := func(err error) {
+			if err != nil {
+				violOnce.Do(func() { runErr = err })
+			}
+		}
+
+		cpOpt := pando.Options{
+			MaxSize: 1 << 25,
+			CrossProcess: &pando.CrossProcessOptions{
+				MaxReaders:    8,
+				RetryInterval: 2 * time.Millisecond,
+			},
+		}
+		initFn := func(tx *pando.Tx) error {
+			if tx.Seq() != 1 {
+				return fmt.Errorf("init Tx.Seq() = %d, want 1", tx.Seq())
+			}
+			for _, name := range []string{"t0", "t1"} {
+				tr, err := tx.CreateTree(name, pando.TreeConfig{})
+				if err != nil {
+					return err
+				}
+				if err := tr.Put([]byte("ep"), []byte("000")); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+
+		var epGen atomic.Int32
+
+		simulation.Host("db", func() {
+			var procWG sync.WaitGroup
+			procWG.Add(3)
+
+			// Process 0: races OpenOrCreate, then performs 2 atomic multi-tree commits.
+			go func() {
+				defer procWG.Done()
+				simulation.Process("p0", func() {
+					db, err := pando.OpenOrCreate(dstPath, cpOpt, initFn)
+					if err != nil {
+						recordViol(fmt.Errorf("p0 OpenOrCreate: %w", err))
+						return
+					}
+					defer db.Close()
+					for i := 0; i < 2; i++ {
+						runtime.Gosched()
+						uerr := db.Update(func(tx *pando.Tx) error {
+							ep := fmt.Sprintf("%03d", epGen.Add(1))
+							t0, err := tx.Tree("t0")
+							if err != nil {
+								return err
+							}
+							t1, err := tx.Tree("t1")
+							if err != nil {
+								return err
+							}
+							if err := t0.Put([]byte("ep"), []byte(ep)); err != nil {
+								return err
+							}
+							return t1.Put([]byte("ep"), []byte(ep))
+						})
+						recordViol(uerr)
+					}
+				})
+			}()
+
+			// Process 1: races OpenOrCreate, takes a cross-process Snapshot, and commits 1 atomic update.
+			go func() {
+				defer procWG.Done()
+				simulation.Process("p1", func() {
+					db, err := pando.OpenOrCreate(dstPath, cpOpt, initFn)
+					if err != nil {
+						recordViol(fmt.Errorf("p1 OpenOrCreate: %w", err))
+						return
+					}
+					defer db.Close()
+
+					sn, serr := db.Snapshot()
+					if serr != nil {
+						recordViol(fmt.Errorf("p1 Snapshot: %w", serr))
+						return
+					}
+					verr := sn.View(func(tx *pando.Tx) error {
+						t0, err := tx.Tree("t0")
+						if err != nil {
+							return err
+						}
+						t1, err := tx.Tree("t1")
+						if err != nil {
+							return err
+						}
+						v0, ok0, err := t0.Get([]byte("ep"))
+						if err != nil || !ok0 {
+							return fmt.Errorf("p1 snap t0 missing: ok=%v err=%v", ok0, err)
+						}
+						v1, ok1, err := t1.Get([]byte("ep"))
+						if err != nil || !ok1 {
+							return fmt.Errorf("p1 snap t1 missing: ok=%v err=%v", ok1, err)
+						}
+						if !bytes.Equal(v0, v1) {
+							return fmt.Errorf("p1 torn cross-process snapshot: %q != %q", v0, v1)
+						}
+						return nil
+					})
+					_ = sn.Close()
+					recordViol(verr)
+
+					uerr := db.Update(func(tx *pando.Tx) error {
+						ep := fmt.Sprintf("%03d", epGen.Add(1))
+						t0, err := tx.Tree("t0")
+						if err != nil {
+							return err
+						}
+						t1, err := tx.Tree("t1")
+						if err != nil {
+							return err
+						}
+						if err := t0.Put([]byte("ep"), []byte(ep)); err != nil {
+							return err
+						}
+						return t1.Put([]byte("ep"), []byte(ep))
+					})
+					recordViol(uerr)
+				})
+			}()
+
+			// Process 2: races OpenOrCreate, waits via SYS_FUTEX WaitCommit(afterSeq=1), and verifies Views.
+			go func() {
+				defer procWG.Done()
+				simulation.Process("p2", func() {
+					db, err := pando.OpenOrCreate(dstPath, cpOpt, initFn)
+					if err != nil {
+						recordViol(fmt.Errorf("p2 OpenOrCreate: %w", err))
+						return
+					}
+					defer db.Close()
+
+					ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+					seq, werr := db.WaitCommit(ctx, 1)
+					cancel()
+					if werr != nil {
+						recordViol(fmt.Errorf("p2 WaitCommit: %w", werr))
+						return
+					}
+					if seq < 2 {
+						recordViol(fmt.Errorf("p2 WaitCommit seq = %d, want >= 2", seq))
+						return
+					}
+					for i := 0; i < 2; i++ {
+						runtime.Gosched()
+						verr := db.View(func(tx *pando.Tx) error {
+							t0, err := tx.Tree("t0")
+							if err != nil {
+								return err
+							}
+							t1, err := tx.Tree("t1")
+							if err != nil {
+								return err
+							}
+							v0, ok0, err := t0.Get([]byte("ep"))
+							if err != nil || !ok0 {
+								return fmt.Errorf("p2 view t0 missing: ok=%v err=%v", ok0, err)
+							}
+							v1, ok1, err := t1.Get([]byte("ep"))
+							if err != nil || !ok1 {
+								return fmt.Errorf("p2 view t1 missing: ok=%v err=%v", ok1, err)
+							}
+							if !bytes.Equal(v0, v1) {
+								return fmt.Errorf("p2 torn cross-process view: %q != %q", v0, v1)
+							}
+							return nil
+						})
+						recordViol(verr)
+					}
+				})
+			}()
+
+			procWG.Wait()
+			if runErr != nil {
+				return
+			}
+
+			// Verify converged store state across all 3 simulated processes (1 init + 3 Updates -> Seq == 4).
+			simulation.Process("verifier", func() {
+				db, err := pando.Open(dstPath, cpOpt)
+				if err != nil {
+					recordViol(fmt.Errorf("verifier Open: %w", err))
+					return
+				}
+				defer db.Close()
+				if verr := db.View(func(tx *pando.Tx) error {
+					if tx.Seq() != 4 {
+						return fmt.Errorf("verifier final Seq() = %d, want 4", tx.Seq())
+					}
+					t0, err := tx.Tree("t0")
+					if err != nil {
+						return err
+					}
+					t1, err := tx.Tree("t1")
+					if err != nil {
+						return err
+					}
+					v0, ok0, err := t0.Get([]byte("ep"))
+					if err != nil || !ok0 {
+						return fmt.Errorf("verifier t0 missing: ok=%v err=%v", ok0, err)
+					}
+					v1, ok1, err := t1.Get([]byte("ep"))
+					if err != nil || !ok1 {
+						return fmt.Errorf("verifier t1 missing: ok=%v err=%v", ok1, err)
+					}
+					if !bytes.Equal(v0, v1) || string(v0) != "003" {
+						return fmt.Errorf("verifier final ep = (%q, %q), want (\"003\", \"003\")", v0, v1)
+					}
+					return nil
+				}); verr != nil {
+					recordViol(verr)
+					return
+				}
+				if rep, serr := db.Scrub(); serr != nil || len(rep.Faults) != 0 {
+					recordViol(fmt.Errorf("verifier Scrub = (%+v, %v)", rep, serr))
+				}
+			})
+		})
+
+		return runErr
+	})
+}
+
+// TestDSTCrossProcessCrashTearShrinkEncryptionAndReap exercises CrossProcess
+// mode across simulated processes under both clean and byte-torn CrashHost
+// power cuts, CrashProcess OFD reader-lock reaping, ShrinkSeq frontier
+// truncation, and XAES-256-GCM store encryption.
+func TestDSTCrossProcessCrashTearShrinkEncryptionAndReap(t *testing.T) {
+	encKey := bytes.Repeat([]byte{0x5A}, 32)
+	for _, enc := range []bool{false, true} {
+		modeName := "checksums"
+		var key []byte
+		if enc {
+			modeName = "encrypted"
+			key = encKey
+		}
+		t.Run(modeName, func(t *testing.T) {
+			for _, seed := range dstSeeds[:4] {
+				t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
+					dstSim(t, seed, func(t *testing.T) {
+						cpOpt := pando.Options{
+							MaxSize:       1 << 26,
+							EncryptionKey: key,
+							CrossProcess: &pando.CrossProcessOptions{
+								MaxReaders:    2,
+								RetryInterval: 3 * time.Millisecond,
+							},
+						}
+
+						victimPinned := make(chan error, 1)
+						phase1Done := make(chan error, 1)
+						var durableStep atomic.Int64
+						var phase2Views atomic.Int64
+
+						dstSlowHost(func() {
+							// 1. Writer initializes store with inline + overflow extent values.
+							go simulation.Process("writer", func() {
+								db, err := pando.Create(dstPath, cpOpt, func(tx *pando.Tx) error {
+									tr, err := tx.CreateTree("kv", pando.TreeConfig{})
+									if err != nil {
+										return err
+									}
+									if err := tr.Put([]byte("step"), []byte("0")); err != nil {
+										return err
+									}
+									return tr.Put([]byte("blob"), bytes.Repeat([]byte("A"), 18*1024))
+								})
+								if err != nil {
+									phase1Done <- fmt.Errorf("writer Create: %w", err)
+									return
+								}
+
+								// Spawn victim reader in a second process holding 1 of 2 OFD reader slots.
+								go simulation.Process("victim", func() {
+									rdb, oerr := pando.Open(dstPath, cpOpt)
+									if oerr != nil {
+										victimPinned <- oerr
+										return
+									}
+									sn, serr := rdb.Snapshot()
+									if serr != nil {
+										victimPinned <- serr
+										return
+									}
+									_ = sn
+									victimPinned <- nil
+									select {} // hold OFD lock until CrashProcess
+								})
+
+								if verr := <-victimPinned; verr != nil {
+									_ = db.Close()
+									phase1Done <- fmt.Errorf("victim pin: %w", verr)
+									return
+								}
+
+								// Grow tail with large values while victim pins Seq 1, then kill victim and shrink!
+								for step := int64(1); step <= 4; step++ {
+									if uerr := db.Update(func(tx *pando.Tx) error {
+										tr, err := tx.Tree("kv")
+										if err != nil {
+											return err
+										}
+										if err := tr.Put([]byte("step"), []byte(fmt.Sprintf("%d", step))); err != nil {
+											return err
+										}
+										return tr.Put([]byte(fmt.Sprintf("tail-%d", step)), bytes.Repeat([]byte("T"), 16*1024))
+									}); uerr != nil {
+										_ = db.Close()
+										phase1Done <- fmt.Errorf("grow step %d: %w", step, uerr)
+										return
+									}
+									durableStep.Store(step)
+								}
+
+								simulation.CrashProcess("db", "victim")
+								grownInfo, stErr := os.Stat(dstPath)
+								if stErr != nil {
+									_ = db.Close()
+									phase1Done <- fmt.Errorf("stat grown store: %w", stErr)
+									return
+								}
+
+								// Reader process verifies crashed victim slot was reaped, reads latest state, and runs concurrent Views during shrink!
+								readerDone := make(chan error, 1)
+								stopReader := make(chan struct{})
+								go simulation.Process("reader", func() {
+									rdb, oerr := pando.Open(dstPath, cpOpt)
+									if oerr != nil {
+										readerDone <- oerr
+										return
+									}
+									defer rdb.Close()
+									// Acquire both reader slots to prove victim's OFD lock was reaped!
+									s1, err := rdb.Snapshot()
+									if err != nil {
+										readerDone <- fmt.Errorf("post-reap s1: %w", err)
+										return
+									}
+									s2, err := rdb.Snapshot()
+									if err != nil {
+										_ = s1.Close()
+										readerDone <- fmt.Errorf("post-reap s2: %w", err)
+										return
+									}
+									_ = s1.Close()
+									_ = s2.Close()
+
+									for {
+										select {
+										case <-stopReader:
+											readerDone <- nil
+											return
+										default:
+										}
+										if verr := rdb.View(func(tx *pando.Tx) error {
+											tr, err := tx.Tree("kv")
+											if err != nil {
+												return err
+											}
+											_, ok, err := tr.Get([]byte("step"))
+											if err != nil || !ok {
+												return fmt.Errorf("reader Get(step): ok=%v err=%v", ok, err)
+											}
+											return nil
+										}); verr != nil && !errors.Is(verr, pando.ErrReadersFull) {
+											readerDone <- verr
+											return
+										}
+										time.Sleep(200 * time.Microsecond)
+									}
+								})
+
+								// Delete tail values and compact/shrink while reader process runs concurrent Views!
+								if uerr := db.Update(func(tx *pando.Tx) error {
+									tr, _ := tx.Tree("kv")
+									for step := int64(1); step <= 4; step++ {
+										_, _ = tr.Delete([]byte(fmt.Sprintf("tail-%d", step)))
+									}
+									return tr.Put([]byte("step"), []byte("5"))
+								}); uerr != nil {
+									close(stopReader)
+									<-readerDone
+									_ = db.Close()
+									phase1Done <- uerr
+									return
+								}
+								durableStep.Store(5)
+								for c := 0; c < 4; c++ {
+									if _, cerr := db.CompactStep(128); cerr != nil {
+										close(stopReader)
+										<-readerDone
+										_ = db.Close()
+										phase1Done <- cerr
+										return
+									}
+								}
+								close(stopReader)
+								if rerr := <-readerDone; rerr != nil {
+									_ = db.Close()
+									phase1Done <- rerr
+									return
+								}
+								// Settle any shrink deferred while reader held a transient pre-stabilize slot.
+								if cerr := db.Checkpoint(); cerr != nil {
+									_ = db.Close()
+									phase1Done <- cerr
+									return
+								}
+								shrunkInfo, stErr := os.Stat(dstPath)
+								if stErr != nil {
+									_ = db.Close()
+									phase1Done <- fmt.Errorf("stat shrunk store: %w", stErr)
+									return
+								}
+								if shrunkInfo.Size() >= grownInfo.Size() {
+									_ = db.Close()
+									phase1Done <- fmt.Errorf("store did not shrink after victim reap + CompactStep: shrunk=%d >= grown=%d", shrunkInfo.Size(), grownInfo.Size())
+									return
+								}
+
+								// Spawn a concurrent Phase 2 reader process exercising Views + WaitCommit until CrashHost!
+								phase2Ready := make(chan error, 1)
+								go simulation.Process("phase2-reader", func() {
+									rdb, oerr := pando.Open(dstPath, cpOpt)
+									if oerr != nil {
+										phase2Ready <- fmt.Errorf("phase2-reader Open: %w", oerr)
+										return
+									}
+									defer rdb.Close()
+									var lastSeq uint64
+									announced := false
+									for {
+										if verr := rdb.View(func(tx *pando.Tx) error {
+											lastSeq = tx.Seq()
+											tr, err := tx.Tree("kv")
+											if err != nil {
+												return err
+											}
+											vStep, ok, err := tr.Get([]byte("step"))
+											if err != nil || !ok {
+												return fmt.Errorf("phase2 Get(step): ok=%v err=%v", ok, err)
+											}
+											var s int64
+											if _, serr := fmt.Sscanf(string(vStep), "%d", &s); serr != nil {
+												return fmt.Errorf("phase2 Sscanf(%q): %w", vStep, serr)
+											}
+											if s >= 6 {
+												vBlob, okB, berr := tr.Get([]byte("blob"))
+												want := bytes.Repeat([]byte{byte('A' + s%26)}, 18*1024)
+												if berr != nil || !okB || !bytes.Equal(vBlob, want) {
+													return fmt.Errorf("phase2-reader torn view at step %d (ok=%v len=%d err=%v)", s, okB, len(vBlob), berr)
+												}
+											}
+											return nil
+										}); verr != nil {
+											panic(fmt.Sprintf("phase2-reader View failed: %v", verr))
+										}
+										phase2Views.Add(1)
+										if !announced {
+											announced = true
+											phase2Ready <- nil
+										}
+										ctx, cancel := context.WithTimeout(context.Background(), 500*time.Microsecond)
+										_, werr := rdb.WaitCommit(ctx, lastSeq)
+										cancel()
+										if werr != nil && !errors.Is(werr, context.DeadlineExceeded) {
+											panic(fmt.Sprintf("phase2-reader WaitCommit failed: %v", werr))
+										}
+									}
+								})
+
+								if perr := <-phase2Ready; perr != nil {
+									_ = db.Close()
+									phase1Done <- perr
+									return
+								}
+								phase1Done <- nil
+
+								// Phase 2: continuous CrossProcess commits cut mid-flight by CrashHost!
+								const maxStep = 80
+								for step := int64(6); step <= maxStep; step++ {
+									if uerr := db.Update(func(tx *pando.Tx) error {
+										tr, err := tx.Tree("kv")
+										if err != nil {
+											return err
+										}
+										if err := tr.Put([]byte("step"), []byte(fmt.Sprintf("%d", step))); err != nil {
+											return err
+										}
+										return tr.Put([]byte("blob"), bytes.Repeat([]byte{byte('A' + step%26)}, 18*1024))
+									}); uerr != nil {
+										panic(fmt.Sprintf("phase2 writer Update step %d failed: %v", step, uerr))
+									}
+									durableStep.Store(step)
+								}
+							})
+						})
+
+						if err := <-phase1Done; err != nil {
+							t.Fatal(err)
+						}
+						// Cut host power mid-CrossProcess-commit (both clean and byte-torn page-cache policies).
+						time.Sleep(1500*time.Microsecond + time.Duration(seed%7)*300*time.Microsecond)
+						simulation.CrashHost("db")
+						if gotViews := phase2Views.Load(); gotViews < 1 {
+							t.Fatalf("phase2-reader completed %d Views, want >= 1", gotViews)
+						}
+						floorStep := durableStep.Load()
+						if floorStep < 6 || floorStep >= 80 {
+							t.Fatalf("power cut landed at step %d, want in-flight [6, 80)", floorStep)
+						}
+
+						// Reboot host: corrupt, ahead-CommittedSeq, or untouched <path>.lock is
+						// reconciled/replaced automatically, every acknowledged commit <= floorStep
+						// is intact, and Scrub reports 0 faults!
+						verifyDone := make(chan error, 1)
+						simulation.Host("db", func() {
+							go simulation.Process("reboot", func() {
+								switch seed {
+								case 2:
+									// Exercise torn/corrupt <path>.lock replacement on reboot.
+									_ = os.WriteFile(dstPath+".lock", []byte("torn-lockfile-after-power-loss"), 0o644)
+								case 3:
+									// Exercise ahead-CommittedSeq stale sidecar replacement on reboot.
+									lockBuf, rerr := os.ReadFile(dstPath + ".lock")
+									if rerr != nil || len(lockBuf) < 56 {
+										verifyDone <- fmt.Errorf("read <path>.lock for ahead-CommittedSeq patch: len=%d err=%v", len(lockBuf), rerr)
+										return
+									}
+									binary.NativeEndian.PutUint64(lockBuf[48:56], 1<<30)
+									if werr := os.WriteFile(dstPath+".lock", lockBuf, 0o644); werr != nil {
+										verifyDone <- fmt.Errorf("write ahead-CommittedSeq <path>.lock: %w", werr)
+										return
+									}
+								}
+								db, err := pando.Open(dstPath, cpOpt)
+								if err != nil {
+									verifyDone <- fmt.Errorf("reboot Open: %w", err)
+									return
+								}
+								defer db.Close()
+
+								err = db.View(func(tx *pando.Tx) error {
+									tr, err := tx.Tree("kv")
+									if err != nil {
+										return err
+									}
+									vStep, ok, err := tr.Get([]byte("step"))
+									if err != nil || !ok {
+										return fmt.Errorf("reboot Get(step): ok=%v err=%v", ok, err)
+									}
+									var gotStep int64
+									if _, serr := fmt.Sscanf(string(vStep), "%d", &gotStep); serr != nil {
+										return serr
+									}
+									if gotStep < floorStep {
+										return fmt.Errorf("recovered step %d < acknowledged durable floor %d", gotStep, floorStep)
+									}
+									if gotStep >= 6 {
+										vBlob, okB, berr := tr.Get([]byte("blob"))
+										wantBlob := bytes.Repeat([]byte{byte('A' + gotStep%26)}, 18*1024)
+										if berr != nil || !okB || !bytes.Equal(vBlob, wantBlob) {
+											return fmt.Errorf("reboot blob mismatch at step %d (ok=%v len=%d err=%v)", gotStep, okB, len(vBlob), berr)
+										}
+									}
+									return nil
+								})
+								if err != nil {
+									verifyDone <- err
+									return
+								}
+								rep, serr := db.Scrub()
+								if serr != nil || len(rep.Faults) != 0 {
+									verifyDone <- fmt.Errorf("reboot Scrub = (%+v, %v)", rep, serr)
+									return
+								}
+								if _, lerr := db.SweepLeaked(); lerr != nil {
+									verifyDone <- fmt.Errorf("reboot SweepLeaked: %w", lerr)
+									return
+								}
+								verifyDone <- db.Update(func(tx *pando.Tx) error {
+									tr, err := tx.Tree("kv")
+									if err != nil {
+										return err
+									}
+									return tr.Put([]byte("post-reboot"), []byte("ok"))
+								})
+							})
+						})
+						if err := <-verifyDone; err != nil {
+							t.Fatal(err)
+						}
+					})
+				})
+			}
+		})
+	}
+}
+
+// TestDSTCrossProcessLimitDiskRecovery verifies that sparse disk exhaustion
+// (ENOSPC) during a CrossProcess Update rolls back cleanly without faulting
+// either handle or advancing <path>.lock's CommittedSeq, preserving peer
+// process Views and resuming commits across processes once space is freed.
+func TestDSTCrossProcessLimitDiskRecovery(t *testing.T) {
+	simulation.Test(t, 7, func(t *testing.T) {
+		cpOpt := pando.Options{
+			MaxSize: 1 << 26,
+			CrossProcess: &pando.CrossProcessOptions{
+				MaxReaders:    4,
+				RetryInterval: 2 * time.Millisecond,
+			},
+		}
+		done := make(chan error, 1)
+		simulation.Host("db", func() {
+			go simulation.Process("writer", func() {
+				dbW, err := pando.Create(dstPath, cpOpt, func(tx *pando.Tx) error {
+					tr, err := tx.CreateTree("kv", pando.TreeConfig{})
+					if err != nil {
+						return err
+					}
+					return tr.Put([]byte("k"), []byte("v1"))
+				})
+				if err != nil {
+					done <- fmt.Errorf("Create: %w", err)
+					return
+				}
+				defer dbW.Close()
+
+				peerDone := make(chan error, 1)
+				peerStep := make(chan struct{})
+				peerViewed := make(chan struct{})
+				peerResumed := make(chan struct{})
+
+				go simulation.Process("peer", func() {
+					dbR, err := pando.Open(dstPath, cpOpt)
+					if err != nil {
+						peerDone <- fmt.Errorf("peer Open: %w", err)
+						return
+					}
+					defer dbR.Close()
+					<-peerStep
+					// Peer View under active LimitDisk must still observe clean Seq=1 ("v1").
+					if verr := dbR.View(func(tx *pando.Tx) error {
+						if tx.Seq() != 1 {
+							return fmt.Errorf("peer Seq after ENOSPC = %d, want 1", tx.Seq())
+						}
+						tr, err := tx.Tree("kv")
+						if err != nil {
+							return err
+						}
+						v, ok, err := tr.Get([]byte("k"))
+						if err != nil || !ok || string(v) != "v1" {
+							return fmt.Errorf("peer Get(k) = (%q, %v, %v), want v1", v, ok, err)
+						}
+						return nil
+					}); verr != nil {
+						peerDone <- verr
+						return
+					}
+					close(peerViewed)
+					<-peerResumed
+					// Peer Update after UnlimitDisk must adopt Seq=1 and commit Seq=2 cleanly!
+					if uerr := dbR.Update(func(tx *pando.Tx) error {
+						tr, err := tx.Tree("kv")
+						if err != nil {
+							return err
+						}
+						return tr.Put([]byte("k"), []byte("v2-from-peer"))
+					}); uerr != nil {
+						peerDone <- fmt.Errorf("peer Update after UnlimitDisk: %w", uerr)
+						return
+					}
+					peerDone <- nil
+				})
+
+				// Clamp disk below the 256 KiB payload so writer's Update fails with ErrNoSpace!
+				st, err := os.Stat(dstPath)
+				if err != nil {
+					done <- err
+					return
+				}
+				simulation.LimitDisk("db", st.Size()+32*1024)
+				uerr := dbW.Update(func(tx *pando.Tx) error {
+					tr, err := tx.Tree("kv")
+					if err != nil {
+						return err
+					}
+					return tr.Put([]byte("big"), bytes.Repeat([]byte("X"), 256*1024))
+				})
+				if !errors.Is(uerr, pando.ErrNoSpace) || errors.Is(uerr, pando.ErrCorrupt) {
+					done <- fmt.Errorf("Update under LimitDisk = %v, want ErrNoSpace without ErrCorrupt", uerr)
+					return
+				}
+				close(peerStep)
+				select {
+				case perr := <-peerDone:
+					done <- perr
+					return
+				case <-peerViewed:
+				}
+
+				simulation.UnlimitDisk("db")
+				close(peerResumed)
+				if perr := <-peerDone; perr != nil {
+					done <- perr
+					return
+				}
+
+				// Original writer handle adopts peer's Seq=2 commit and scrubs with 0 faults!
+				if verr := dbW.View(func(tx *pando.Tx) error {
+					if tx.Seq() != 2 {
+						return fmt.Errorf("writer View Seq = %d, want 2", tx.Seq())
+					}
+					tr, err := tx.Tree("kv")
+					if err != nil {
+						return err
+					}
+					v, ok, err := tr.Get([]byte("k"))
+					if err != nil || !ok || string(v) != "v2-from-peer" {
+						return fmt.Errorf("writer View Get(k) = (%q, %v, %v)", v, ok, err)
+					}
+					return nil
+				}); verr != nil {
+					done <- verr
+					return
+				}
+				rep, serr := dbW.Scrub()
+				if serr != nil || len(rep.Faults) != 0 {
+					done <- fmt.Errorf("Scrub = (%+v, %v)", rep, serr)
+					return
+				}
+				done <- nil
+			})
+		})
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	})
+}

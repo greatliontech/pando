@@ -2,7 +2,7 @@
 
 package pager
 
-const windowsShrinkGate = false
+const WindowsShrinkGate = false
 
 type shrinkLock struct{}
 

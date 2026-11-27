@@ -1,12 +1,13 @@
 # pando
 
-A single-process, embedded, ordered key-value storage engine for Go: copy-on-write B+trees with optional per-tree B-epsilon interior write buffering, fixed 4 KiB allocation units with per-tree `4..64 KiB` node sizes, prefix-compressed restart-group leaves, zero-copy mmap value reads, optional store-level C2SP `XAES-256-GCM` encryption-at-rest, pinned-root snapshots, and replay-free shadow-paging durability.
+An embedded, ordered key-value storage engine for Go across `linux`, `darwin`, `freebsd`, and `windows`: copy-on-write B+trees with optional per-tree B-epsilon interior write buffering, fixed 4 KiB allocation units with per-tree `4..64 KiB` node sizes, prefix-compressed restart-group leaves, zero-copy mmap value reads, optional store-level C2SP `XAES-256-GCM` encryption-at-rest, pinned-root snapshots, replay-free shadow-paging durability, zero-overhead single-process ownership by default, and opt-in `1 writer + N readers` local cross-process coordination (`Options.CrossProcess`, `OpenOrCreate`, `Tx.Seq`, `DB.WaitCommit`).
 
 Named for the quaking-aspen grove that is one clonal organism — many visible trunks, one shared root system.
 
-`pando` serves two primary workload families in one engine:
+`pando` serves three primary workload families in one engine without mutual tax:
 - **Authoritative DNS (`mindns`):** zero-suffix (`SuffixWidth: 0`) trees, `every-commit` durability, zero-allocation borrowed wire-format reads, `SeekLT` predecessor proofs, sorted bulk `Load`, `DeleteRange`, and `DropTree`.
 - **Versioned database storage (`protodb`):** HLC-suffixed (`SuffixWidth: 13`) MVCC trees, `anchored` sync durability paired with an external WAL, parallel disjoint-scope `UpdateScoped` commits, `EstimateSpan` selectivity estimation, `SetSuffixBounds` cold-subtree skipping, and `BranchBuffered` secondary index trees.
+- **Shared multi-process local state (`ocifs`, `gitfs`):** daemon and CLI processes sharing one local store under `Options.CrossProcess` (`1 writer + N readers`, `every-commit` durability), atomic first-opener initialization via `OpenOrCreate`, transaction sequence inspection via `Tx.Seq`, and cross-process commit wakeups via `DB.WaitCommit`.
 
 ## Contracts and tracking
 
@@ -21,7 +22,7 @@ Consumers simulate `pando` unmodified through host-level primitives alone (`REQ-
 - Reboot on a fresh host declaration, reopen with `Open`, and assert `REQ-core-simulation-seam`'s durability and consistency floors.
 - Exercise I/O and process-lifecycle fault axes directly via `FailWriteback` / `HealWriteback`, `FailDisk` / `HealDisk`, `FailFile` / `HealFile`, sparse block-accounted `LimitDisk` / `UnlimitDisk`, `CorruptFile`, and `simulation.Process` + `simulation.CrashProcess(host, proc)`.
 
-See `dst_test.go`, `dst_fault_test.go`, `dst_lock_test.go`, `dst_create_test.go`, `dst_clone_test.go`, `dst_model_test.go`, `dst_explore_test.go`, and `scripts/test-dst.sh`.
+See `dst_test.go`, `dst_fault_test.go`, `dst_lock_test.go`, `dst_create_test.go`, `dst_clone_test.go`, `dst_coord_test.go`, `dst_crossproc_test.go`, `dst_model_test.go`, `dst_explore_test.go`, and `scripts/test-dst.sh`.
 
 ## Verification commands
 

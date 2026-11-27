@@ -4,7 +4,7 @@ package pager
 
 import "sync"
 
-const windowsShrinkGate = true
+const WindowsShrinkGate = true
 
 type shrinkLock struct {
 	mu sync.RWMutex

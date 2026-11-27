@@ -3,15 +3,12 @@
 package pager
 
 import (
-	"context"
 	"errors"
 	"os"
 	"path/filepath"
 	"strconv"
 	"sync"
-	"sync/atomic"
 	"syscall"
-	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -257,52 +254,4 @@ func (c *Coordinator) tryReapOSSlot(idx int, clearFn func()) bool {
 	}
 	clearFn()
 	return true
-}
-
-func (c *Coordinator) wakeFutex(*uint32) {}
-
-func (c *Coordinator) waitCommitLoop(
-	ctx context.Context,
-	closeCh <-chan struct{},
-	afterSeq uint64,
-	checkDiskSeq func() (uint64, error),
-) (uint64, error) {
-	hdr := c.header()
-	delay := 250 * time.Microsecond
-	const maxDelay = 5 * time.Millisecond
-	timer := time.NewTimer(delay)
-	defer timer.Stop()
-
-	ticks := 0
-	for {
-		fseq := atomic.LoadUint32(&hdr.FutexSeq)
-		if cur := atomic.LoadUint64(&hdr.CommittedSeq); cur > afterSeq {
-			return cur, nil
-		}
-		select {
-		case <-ctx.Done():
-			return 0, ctx.Err()
-		case <-closeCh:
-			return 0, ErrCoordinatorClosed
-		case <-c.closing:
-			return 0, ErrCoordinatorClosed
-		case <-timer.C:
-		}
-		if cur := atomic.LoadUint64(&hdr.CommittedSeq); cur > afterSeq {
-			return cur, nil
-		}
-		ticks++
-		if checkDiskSeq != nil && (ticks%8 == 0 || atomic.LoadUint32(&hdr.FutexSeq) != fseq) {
-			if dseq, err := checkDiskSeq(); err != nil {
-				return 0, err
-			} else if dseq > afterSeq {
-				c.PublishCommit(dseq)
-				return dseq, nil
-			}
-		}
-		if delay < maxDelay {
-			delay = min(delay*2, maxDelay)
-		}
-		timer.Reset(delay)
-	}
 }

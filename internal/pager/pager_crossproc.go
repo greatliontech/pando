@@ -18,7 +18,7 @@ func validateCrossProcessOptions(path string, opt Options) error {
 }
 
 func minPhysicalStoreBytes(frontierBytes int64) int64 {
-	if windowsShrinkGate {
+	if WindowsShrinkGate {
 		const winGran = 64 << 10
 		return (frontierBytes + winGran - 1) &^ (winGran - 1)
 	}

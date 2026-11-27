@@ -54,14 +54,15 @@ const (
 	ErrStructure = node.ErrStructure
 )
 
-// ErrLocked is Open's refusal while another open of the same store
-// file is live — in this process or another (REQ-core-single-open).
-// The exclusion is an OS file lock on the store file itself (advisory
-// flock on Unix, LockFileEx above MaxSize on Windows), held for the
-// open's lifetime and released by Close and by the process's death. A
-// lock that cannot be taken for any other reason (e.g. a filesystem
-// without lock support, ENOLCK) refuses the open too, as a wrapped
-// error rather than ErrLocked.
+// ErrLocked is Open's refusal when an incompatible OS file lock is held
+// on the store file — in this process or another (REQ-core-single-open).
+// Single-process opens (Options.CrossProcess == nil) take an exclusive
+// OS lock on the store file; cross-process opens (Options.CrossProcess != nil)
+// take a shared OS lock on the store file and coordinate through <path>.lock,
+// so any concurrent single-process open and cross-process open are mutually
+// exclusive while concurrent single-process opens exclude one another. A
+// lock that cannot be taken for any other reason (e.g. a filesystem without
+// lock support, ENOLCK) refuses the open as a wrapped error rather than ErrLocked.
 const ErrLocked = pager.ErrLocked
 
 // The space edges (REQ-reclaim-space-edges). ErrNoSpace: the disk
@@ -77,11 +78,21 @@ const ErrLocked = pager.ErrLocked
 // except a refusal met by the slot write or its barrier, which is
 // the fault latch's: ErrFaulted wrapping the edge's error.
 const (
-	ErrNoSpace     = pager.ErrNoSpace
-	ErrMaxSize     = pager.ErrMaxSize
-	ErrInvalidKey  = pager.ErrInvalidKey
-	ErrReadersFull = pager.ErrReadersFull
+	ErrNoSpace = pager.ErrNoSpace
+	ErrMaxSize = pager.ErrMaxSize
 )
+
+// ErrInvalidKey reports a malformed encryption key length, opening an
+// encrypted store without Options.EncryptionKey (or an unencrypted store
+// with one), or a wrong key whose KeyCheck commitment fails on all
+// outer-digest-valid candidate meta slots (REQ-format-encryption). It is
+// never wrapped as ErrCorrupt.
+const ErrInvalidKey = pager.ErrInvalidKey
+
+// ErrReadersFull reports that all CrossProcessOptions.MaxReaders reader
+// slots in <path>.lock are concurrently held by live snapshots or views
+// when Options.CrossProcess != nil (REQ-core-cross-process).
+const ErrReadersFull = pager.ErrReadersFull
 
 // WindowPolicy selects the map-write window path (Options.Windows).
 type WindowPolicy int
@@ -251,12 +262,15 @@ type DB struct {
 
 // Open opens the existing store at path. A missing path is refused
 // with an error wrapping fs.ErrNotExist — Open never creates a store;
-// Create does, and a store being created is absent from its path
-// until installed — and a file that is not a store with ErrCorrupt. It
-// refuses with ErrLocked while another open of the file is live, in
-// this process or another, and with a wrapped error when the store
-// file cannot be locked at all; the refusal is taken before anything
-// reads or writes the file.
+// Create and OpenOrCreate do, and a store being created is absent from
+// its path until installed — and a file that is not a store with
+// ErrCorrupt. With Options.CrossProcess == nil, Open takes an exclusive
+// OS lock on the store file and refuses with ErrLocked while any other
+// handle is open; with Options.CrossProcess != nil, Open takes a shared
+// OS lock on the store file (refusing with ErrLocked if a single-process
+// handle holds the exclusive lock) and coordinates via <path>.lock. A
+// store file that cannot be locked at all refuses with a wrapped error;
+// the lock refusal is taken before anything reads or writes the file.
 func Open(path string, opt Options) (*DB, error) {
 	return openWithVFS(path, opt, nil)
 }
@@ -469,7 +483,7 @@ func (db *DB) verifyRegistry() error {
 			}
 			db.coord.PublishCommit(db.p.Meta().Seq)
 		}
-		if windowsShrinkGate {
+		if pager.WindowsShrinkGate {
 			db.p.ShrinkRLock()
 			defer db.p.ShrinkRUnlock()
 		}
@@ -516,7 +530,7 @@ func (db *DB) View(fn func(*Tx) error) error {
 	if db.coord != nil {
 		return db.viewCrossProcess(fn)
 	}
-	if windowsShrinkGate {
+	if pager.WindowsShrinkGate {
 		db.p.ShrinkRLock()
 		defer db.p.ShrinkRUnlock()
 	}
@@ -534,7 +548,7 @@ func (db *DB) viewCrossProcess(fn func(*Tx) error) error {
 		return err
 	}
 	defer db.coord.ReleaseReaderSlot(slotIdx)
-	if windowsShrinkGate {
+	if pager.WindowsShrinkGate {
 		db.p.ShrinkRLock()
 		defer db.p.ShrinkRUnlock()
 	}

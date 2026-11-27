@@ -86,7 +86,7 @@ func (sn *Snapshot) View(fn func(*Tx) error) error {
 	if err := sn.db.p.Faulted(); err != nil {
 		return err
 	}
-	if windowsShrinkGate {
+	if pager.WindowsShrinkGate {
 		sn.db.p.ShrinkRLock()
 		defer sn.db.p.ShrinkRUnlock()
 	}
