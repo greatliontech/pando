@@ -102,7 +102,12 @@ func (t *Tree) visitRec(id node.UnitID, depth int, f *visitFuncs) error {
 	var b []byte
 	var isLeaf bool
 	var err error
-	if f.judge {
+	// On encrypted stores, verifying walks (f.verdict != nil: Scrub,
+	// SweepLeaked, CloneTo) read and authenticate directly from disk into
+	// reusable scratch via judgedPage/judgedSidecar rather than populating
+	// plainCache and decrypting every frame a second time.
+	judgedVerdict := !f.judge && t.cfg.Encrypted && f.verdict != nil
+	if f.judge || judgedVerdict {
 		b, isLeaf, err = t.judgedPage(id, depth)
 	} else {
 		b, isLeaf, err = t.nodePage(id)
@@ -201,7 +206,7 @@ func (t *Tree) visitRec(id node.UnitID, depth int, f *visitFuncs) error {
 			has = false
 		}
 		if has {
-			hooks := chainHooks{judge: f.judge}
+			hooks := chainHooks{judge: f.judge || judgedVerdict}
 			var sideErr error
 			if f.judge {
 				// A retiring walk sees a chain page only once its

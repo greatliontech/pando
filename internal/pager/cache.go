@@ -170,6 +170,22 @@ func (p *Pager) ClearPlainCache() {
 	}
 }
 
+// PlainCacheEntries reports the current number of cached decrypted frames and
+// overflow bodies across all shards (0 on unencrypted stores).
+func (p *Pager) PlainCacheEntries() int {
+	if p.plainCache == nil {
+		return 0
+	}
+	n := 0
+	for i := range p.plainCache.shards {
+		sh := &p.plainCache.shards[i]
+		sh.mu.RLock()
+		n += len(sh.m)
+		sh.mu.RUnlock()
+	}
+	return n
+}
+
 func (c *plainCache) invalidate(id node.UnitID) {
 	if c == nil {
 		return

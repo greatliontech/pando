@@ -820,3 +820,121 @@ func TestDeleteRangeRootCollapseStopsAtLinkedSidecar(t *testing.T) {
 		t.Fatal("the child's sidecar link did not survive")
 	}
 }
+
+// TestDeleteRangeUnaryCollapsePoisonAndReplayUnknownOp pins two error-isolation
+// invariants in DeleteRange:
+//  1. If a promoted zero-separator buffered branch root fails bufferState during
+//     unary-root collapse (after t.root was already rewritten), DeleteRange
+//     wraps the page verdict and poisons the Tree so half-applied state cannot
+//     be mutated further.
+//  2. If replayCollected encounters an unknown buffered message Op byte, it
+//     refuses with ErrCorrupt (rather than laundering it into a Put) and
+//     DeleteRange poisons the Tree.
+func TestDeleteRangeUnaryCollapsePoisonAndReplayUnknownOp(t *testing.T) {
+	t.Run("unary-collapse-bufferState-poisons", func(t *testing.T) {
+		cfg := node.Config{PageSize: 4096, GroupTarget: 16}
+		m := newMemPager()
+		tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, 0, m, nil)
+		for i := 0; i < 400; i++ {
+			k := fmt.Sprintf("k/%06d", i)
+			if err := tr.Put([]byte(k), bytes.Repeat([]byte{'v'}, 40)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		bb := node.BranchBuffered{}
+		root := m.Unit(tr.Root())
+		if node.TypeOf(root) != bb.Type() || bb.SepCount(&cfg, root) < 1 {
+			t.Fatal("fixture: root is not a multi-child buffered branch")
+		}
+		var kb []byte
+		lo := bytes.Clone(sepAt(bb, &cfg, root, 0, &kb).Key)
+		child := bb.Ptr0(&cfg, root)
+		leafID, leafBuf := m.AllocRun(1)
+		copy(leafBuf, m.arenaAt(child))
+		cb := m.arenaAt(child)
+		if bb.Build(&cfg, cb, nil, leafID) != 0 {
+			t.Fatal("empty branch build")
+		}
+		// Corrupt child's DataEnd [6:8] below contentStart (0) so bufferState
+		// fails with errBufWindow when child is promoted during root collapse.
+		cb[6], cb[7] = 0, 0
+
+		err := tr.DeleteRange(lo, nil)
+		if !errors.Is(err, ErrCorrupt) || !strings.Contains(err.Error(), fmt.Sprintf("page %d:", child)) {
+			t.Fatalf("DeleteRange = %v, want ErrCorrupt naming page %d", err, child)
+		}
+		if tr.Poisoned() == nil {
+			t.Fatal("DeleteRange failed mid-collapse without poisoning Tree")
+		}
+		if perr := tr.Put([]byte("after"), []byte("x")); !errors.Is(perr, ErrPoisoned) {
+			t.Fatalf("Put after poisoned collapse = %v, want ErrPoisoned", perr)
+		}
+	})
+
+	t.Run("unary-collapse-cycle-and-null-ptr0-poison", func(t *testing.T) {
+		for _, badPtr0 := range []string{"cycle", "null"} {
+			t.Run(badPtr0, func(t *testing.T) {
+				cfg := node.Config{PageSize: 4096, GroupTarget: 16}
+				m := newMemPager()
+				tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchSegregated{}, 0, m, nil)
+				for i := 0; i < 400; i++ {
+					k := fmt.Sprintf("k/%06d", i)
+					if err := tr.Put([]byte(k), bytes.Repeat([]byte{'v'}, 40)); err != nil {
+						t.Fatal(err)
+					}
+				}
+				segr := node.BranchSegregated{}
+				root := m.Unit(tr.Root())
+				var kb []byte
+				lo := bytes.Clone(sepAt(segr, &cfg, root, 0, &kb).Key)
+				child := segr.Ptr0(&cfg, root)
+				cb := m.arenaAt(child)
+				target := node.UnitID(0)
+				if badPtr0 == "cycle" {
+					target = child
+				}
+				if segr.Build(&cfg, cb, nil, target) != 0 {
+					t.Fatal("empty branch build")
+				}
+				err := tr.DeleteRange(lo, nil)
+				if !errors.Is(err, ErrCorrupt) {
+					t.Fatalf("DeleteRange(%s) = %v, want ErrCorrupt", badPtr0, err)
+				}
+				if tr.Poisoned() == nil {
+					t.Fatalf("DeleteRange(%s) did not poison Tree", badPtr0)
+				}
+			})
+		}
+	})
+
+	t.Run("replay-unknown-op-refuses-and-poisons", func(t *testing.T) {
+		cfg := node.Config{PageSize: 4096, GroupTarget: 16}
+		m := newMemPager()
+		tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, 0, m, nil)
+		for i := 0; i < 400; i++ {
+			k := fmt.Sprintf("k/%06d", i)
+			if err := tr.Put([]byte(k), bytes.Repeat([]byte{'v'}, 40)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		bb := node.BranchBuffered{}
+		rootBuf := m.arenaAt(tr.Root())
+		if ok, err := bb.AppendMessage(&cfg, rootBuf, node.Msg{
+			Op:  0x99,
+			Key: []byte("a/surviving-outside-range"),
+			Val: []byte("laundered"),
+		}); err != nil || !ok {
+			t.Fatalf("inject corrupt-op message: ok=%v err=%v", ok, err)
+		}
+		err := tr.DeleteRange([]byte("k/000010"), []byte("k/000390"))
+		if !errors.Is(err, ErrCorrupt) {
+			t.Fatalf("DeleteRange with unknown Op 0x99 = %v, want ErrCorrupt", err)
+		}
+		if tr.Poisoned() == nil {
+			t.Fatal("DeleteRange unknown-op replay did not poison Tree")
+		}
+		if _, _, gerr := tr.Get([]byte("a/surviving-outside-range")); !errors.Is(gerr, ErrPoisoned) {
+			t.Fatalf("Get on poisoned Tree = %v, want ErrPoisoned", gerr)
+		}
+	})
+}

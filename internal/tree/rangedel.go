@@ -48,7 +48,10 @@ func (t *Tree) DeleteRange(lo, hi []byte) error {
 	// lowers every leaf together, so uniform depth holds; non-root
 	// zero-separator branches stay as legal pass-throughs for the same
 	// reason.
-	for t.root != 0 {
+	for collapse := 0; t.root != 0; collapse++ {
+		if collapse > maxDepth {
+			return t.poison(fmt.Errorf("%w: unary root collapse exceeded depth %d", ErrCorrupt, maxDepth))
+		}
 		// The chain's next page is the promoted child, untyped by the
 		// walk when its subtree lay outside the range: classified
 		// before any layout reads it — a page that is neither node
@@ -64,7 +67,7 @@ func (t *Tree) DeleteRange(lo, hi []byte) error {
 		}
 		linked, msgs, err := t.bufferState(b)
 		if err != nil {
-			return err
+			return t.poison(t.verdict(t.root, err))
 		}
 		if linked || msgs > 0 {
 			// Buffer state this collapse would have to consume — a
@@ -73,8 +76,12 @@ func (t *Tree) DeleteRange(lo, hi []byte) error {
 			// discard them. A zero-separator root is legal — stop here.
 			break
 		}
+		next := t.branch.Ptr0(&t.cfg, b)
+		if next == 0 {
+			return t.poison(fmt.Errorf("%w: page %d: branch carries null ptr0", ErrCorrupt, t.root))
+		}
 		t.retireNode(t.root)
-		t.root = t.branch.Ptr0(&t.cfg, b)
+		t.root = next
 	}
 	if err := t.replayCollected(&rd); err != nil {
 		return t.poison(err)
@@ -95,10 +102,13 @@ func (t *Tree) replayCollected(rd *rangeWalk) error {
 	for i := range rd.msgs {
 		for _, m := range rd.msgs[i].msgs {
 			var err error
-			if m.Op == opDel {
-				_, err = t.del(m.Key)
-			} else {
+			switch m.Op {
+			case opPut:
 				err = t.put(m.Key, m.Val)
+			case opDel:
+				_, err = t.del(m.Key)
+			default:
+				err = errUnknownOp(m.Op)
 			}
 			if err != nil {
 				return err

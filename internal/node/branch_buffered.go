@@ -74,16 +74,16 @@ const (
 // linked reports whether an owned buffered page carries a sidecar link
 // (flagBufferSidecar): the sidecar-id field is present below the fence
 // block and the in-page run is the newest of a chain.
-func linked(page []byte) bool { return page[1]&flagBufferSidecar != 0 }
+func linked(page []byte) bool { return len(page) >= 2 && page[1]&flagBufferSidecar != 0 }
 
 // fenced reports whether an owned buffered page carries the fence block
 // (flagBufferFence) directly below the pointer array.
-func fenced(page []byte) bool { return page[1]&flagBufferFence != 0 }
+func fenced(page []byte) bool { return len(page) >= 2 && page[1]&flagBufferFence != 0 }
 
 // armed reports whether a fenced page's fence band holds valid
 // bounds (flagFenceArmed): set by the first widen, cleared by a reset;
 // an unarmed fence never skips.
-func armed(page []byte) bool { return page[1]&flagFenceArmed != 0 }
+func armed(page []byte) bool { return len(page) >= 2 && page[1]&flagFenceArmed != 0 }
 
 // Msg is one buffered write awaiting application further down the tree.
 type Msg struct {
@@ -805,7 +805,7 @@ func InitSidecar(c *Config, side []byte) {
 // SidecarNext returns the chain link — the next-older sidecar's page
 // id, 0 at the chain end.
 func SidecarNext(side []byte) UnitID {
-	if !owns(side, PageBufferSidecar) {
+	if len(side) < sidecarRunLo || !owns(side, PageBufferSidecar) {
 		return 0
 	}
 	return UnitID(le.Uint64(side[headerSize:]))
@@ -815,7 +815,7 @@ func SidecarNext(side []byte) UnitID {
 // page; the caller owns chain-order correctness (the linked page's
 // run must be strictly older).
 func SetSidecarNext(side []byte, id UnitID) bool {
-	if !owns(side, PageBufferSidecar) {
+	if len(side) < sidecarRunLo || !owns(side, PageBufferSidecar) {
 		return false
 	}
 	le.PutUint64(side[headerSize:], uint64(id))

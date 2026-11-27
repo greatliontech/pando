@@ -496,6 +496,11 @@ func open(path string, opt Options, fresh bool) (_ *Pager, err error) {
 	if err := file.ValidateKeyLength(opt.EncryptionKey); err != nil {
 		return nil, err
 	}
+	switch opt.Windows {
+	case WindowsAuto, WindowsOff, WindowsOn:
+	default:
+		return nil, fmt.Errorf("pager: unknown window policy %d", opt.Windows)
+	}
 	if opt.ReadOnly {
 		if fresh {
 			return nil, fmt.Errorf("%w: cannot create store with Options.ReadOnly", ErrReadOnly)

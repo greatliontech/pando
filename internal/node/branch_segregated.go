@@ -325,8 +325,11 @@ func (l BranchSegregated) SetChild(c *Config, page []byte, idx int, child UnitID
 // per-layout so a buffered page through the plain layout (or the
 // reverse) still panics as a wiring bug.
 func segbSetChild(c *Config, page []byte, want byte, idx int, child UnitID) {
-	if !owns(page, want) || idx >= pageCount(page) {
-		panic(fmt.Sprintf("node: SetChild on type %#x page (want %#x), idx %d of %d", pageType(page), want, idx, pageCount(page)))
+	if len(page) < c.PageSize || !owns(page, want) || idx >= pageCount(page) {
+		if len(page) < headerSize {
+			panic(fmt.Sprintf("node: SetChild on %d-byte page (want %#x), idx %d", len(page), want, idx))
+		}
+		panic(fmt.Sprintf("node: SetChild on type %#x page (want %#x), idx %d of %d (len %d)", pageType(page), want, idx, pageCount(page), len(page)))
 	}
 	if idx < 0 {
 		putPtr0(c, page, child)

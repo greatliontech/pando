@@ -332,6 +332,14 @@ func (t *Tree) ReleasePages() {
 		lv.arena = lv.arena[:0]
 	}
 	t.rbCur = nil
+	if t.cfg.Encrypted {
+		for i := range t.jbufs {
+			clear(t.jbufs[i][:cap(t.jbufs[i])])
+			t.jbufs[i] = t.jbufs[i][:0]
+		}
+		clear(t.sbuf[:cap(t.sbuf)])
+		t.sbuf = t.sbuf[:0]
+	}
 	t.judgedIDs = t.judgedIDs[:0]
 	t.rootSep[0] = node.Sep{}
 	t.relo.releasePages()
@@ -603,6 +611,9 @@ func (t *Tree) ResetWriter(cfg node.Config, leaf Leaf, branch Branch, root node.
 
 // Root is the tree's current root page (0 = empty tree).
 func (t *Tree) Root() node.UnitID { return t.root }
+
+// FrameUnits reports the number of 4 KiB allocation units per node or sidecar frame.
+func (t *Tree) FrameUnits() int { return t.runUnits }
 
 // Dirty reports whether this transaction changed the tree's root.
 func (t *Tree) Dirty() bool { return t.dirty }

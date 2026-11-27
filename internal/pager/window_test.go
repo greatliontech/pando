@@ -760,3 +760,65 @@ func slabPolicy(slab bool) WindowPolicy {
 	}
 	return WindowsOn
 }
+
+func TestAllocWindowFramesMetricsAndInvalidWindowPolicy(t *testing.T) {
+	if _, err := Open("unused", Options{Windows: WindowPolicy(99)}); err == nil || errors.Is(err, node.ErrCorrupt) {
+		t.Fatalf("Open with invalid WindowPolicy(99) = %v, want configuration refusal", err)
+	}
+	if _, err := Create("unused", Options{Windows: WindowPolicy(-1)}); err == nil || errors.Is(err, node.ErrCorrupt) {
+		t.Fatalf("Create with invalid WindowPolicy(-1) = %v, want configuration refusal", err)
+	}
+
+	v := newMemVFS()
+	p, err := Create("", Options{MaxSize: 1 << 24, Windows: WindowsOn, VFS: v})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+
+	wid, buf, ok := p.AllocWindowFrames(1, 2)
+	if !ok {
+		t.Fatal("expected fresh AllocWindowFrames to succeed on memVFS")
+	}
+	copy(buf, payload(2*UnitSize, 1, 0))
+	if err := p.Commit(wid); err != nil {
+		t.Fatal(err)
+	}
+	m1 := p.Metrics()
+	if m1.FrontierAllocs != 1 || m1.PoolServes != 0 {
+		t.Fatalf("after fresh AllocWindowFrames: FrontierAllocs=%d PoolServes=%d, want 1, 0", m1.FrontierAllocs, m1.PoolServes)
+	}
+
+	// Retire wid..wid+1, advance one commit so it becomes reclaimable, and
+	// re-serve via AllocWindowFrames: PoolServes must increment by 1.
+	keepID, keepBuf := p.AllocFrames(1, 1)
+	copy(keepBuf, payload(UnitSize, 2, 0))
+	p.RetireRun(wid, 2)
+	if err := p.Commit(keepID); err != nil {
+		t.Fatal(err)
+	}
+	beforeReuse := p.Metrics()
+
+	// Failed WindowOpen must return to pool without incrementing PoolServes.
+	v.noWindows = true
+	if _, _, ok := p.AllocWindowFrames(1, 2); ok {
+		t.Fatal("AllocWindowFrames succeeded while v.noWindows=true")
+	}
+	if afterFail := p.Metrics(); afterFail.PoolServes != beforeReuse.PoolServes || afterFail.FrontierAllocs != beforeReuse.FrontierAllocs {
+		t.Fatalf("failed AllocWindowFrames mutated metrics: %+v vs %+v", afterFail, beforeReuse)
+	}
+
+	v.noWindows = false
+	rid, rbuf, ok := p.AllocWindowFrames(1, 2)
+	if !ok || rid != wid {
+		t.Fatalf("reused AllocWindowFrames = (%d, ok=%v), want (%d, true)", rid, ok, wid)
+	}
+	copy(rbuf, payload(2*UnitSize, 3, 0))
+	if err := p.Commit(rid); err != nil {
+		t.Fatal(err)
+	}
+	afterReuse := p.Metrics()
+	if afterReuse.PoolServes != beforeReuse.PoolServes+1 {
+		t.Fatalf("PoolServes = %d, want %d", afterReuse.PoolServes, beforeReuse.PoolServes+1)
+	}
+}

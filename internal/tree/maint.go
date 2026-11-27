@@ -163,6 +163,9 @@ func (t *Tree) RelocateCircuitSlice(wins []node.UnitRange, budget, visitBudget i
 	if err := t.writable(); err != nil {
 		return 0, 0, nil, false, err
 	}
+	if err := t.gate(); err != nil {
+		return 0, 0, nil, false, err
+	}
 	if t.root == 0 {
 		return 0, 0, nil, true, nil
 	}
@@ -179,17 +182,17 @@ func (t *Tree) RelocateCircuitSlice(wins []node.UnitRange, budget, visitBudget i
 	rw := &t.relo
 	rw.init(t, wins, budget, visitBudget, resume, canAlloc, esc)
 	nid, changed, err := rw.node(t.root, 0)
-	if changed {
+	if changed || rw.moved > 0 || rw.mutated {
 		// Root updates apply even on an early-stop unwind: frames
 		// report their true state so no completed shadow is dropped.
+		// Checking rw.moved > 0 || rw.mutated also covers in-place child
+		// repoints and collateral shadows that paused before charging moved
+		// under an already-writable root (nid == t.root, changed == false).
 		t.root = nid
 		t.dirty = true
-		// Relocation is a mutation like any other for open cursors:
-		// the cache-soundness rule "every mutating path bumps gen"
-		// must hold literally. Defensive today — relocation runs on
-		// tx-scoped trees no cursor outlives — so nothing enforces
-		// this line; it exists to keep the rule unconditional.
 		t.gen++
+		t.hintBounds = false
+		t.wcValid = false
 	}
 	if err == errMaintSpace {
 		err = nil // clean early stop: everything moved so far is intact
@@ -197,7 +200,9 @@ func (t *Tree) RelocateCircuitSlice(wins []node.UnitRange, budget, visitBudget i
 	moved, visited, stopPath, stopped := rw.moved, rw.visited, rw.stopPath, rw.stopped
 	rw.clearRefs()
 	if err != nil {
-		return moved, visited, nil, false, err
+		t.hintBounds = false
+		t.wcValid = false
+		return moved, visited, nil, false, t.poison(err)
 	}
 	if stopped {
 		return moved, visited, stopPath, false, nil
@@ -241,6 +246,7 @@ type reloWalk struct {
 	escUsed     bool // walk-local oversized slot when no esc is threaded
 	escPending  bool // an oversized admission awaiting its space proof; charge burns the slot
 	moved       int
+	mutated     bool // true if any node, sidecar, extent, or child pointer changed
 	stopped     bool
 	// reserve counts not-yet-writable ancestors on the current path.
 	// Each will need one below-bound page at unwind (the repoint
@@ -267,6 +273,7 @@ func (rw *reloWalk) init(t *Tree, wins []node.UnitRange, budget, visitBudget int
 	rw.escUsed = false
 	rw.escPending = false
 	rw.moved = 0
+	rw.mutated = false
 	rw.stopped = false
 	rw.reserve = 0
 }
@@ -439,7 +446,7 @@ func (rw *reloWalk) node(id node.UnitID, depth int) (node.UnitID, bool, error) {
 	// Whole-run membership: a frame straddling a window boundary has
 	// live units inside even when its head sits outside — any overlap
 	// relocates the whole frame, exactly the extent-run rule below.
-	if !onSeekInterior && node.Overlaps(rw.wins, id, id+node.UnitID(rw.t.runUnits)) {
+	if !onSeekInterior && t.w.Writable(id, t.runUnits) == nil && node.Overlaps(rw.wins, id, id+node.UnitID(rw.t.runUnits)) {
 		if !rw.budgetOK(rw.t.runUnits) {
 			rw.recordPause()
 			return id, false, nil
@@ -530,6 +537,7 @@ func (rw *reloWalk) node(id node.UnitID, depth int) (node.UnitID, bool, error) {
 				}
 				t.countUnits(t.runUnits, kindSidecar)
 				t.retireNode(pages[i].ID)
+				rw.mutated = true
 				if prev == nil {
 					if ok, err := t.bb.RelinkSidecar(&t.cfg, wbuf, sid2); err != nil {
 						return nid, nid != id, t.verdict(nid, err)
@@ -609,6 +617,7 @@ func (rw *reloWalk) node(id node.UnitID, depth int) (node.UnitID, bool, error) {
 				return nid, nid != id, serr
 			}
 			t.bset(wbuf, i, cnid)
+			rw.mutated = true
 		}
 		if cerr != nil {
 			return nid, nid != id, cerr
@@ -634,6 +643,9 @@ func (rw *reloWalk) shadowNode(nid node.UnitID, wbuf []byte, writable bool) (nod
 	wid, wb, _, err := t.writableNode(nid)
 	if err != nil {
 		return nid, wbuf, false, err
+	}
+	if wid != nid {
+		rw.mutated = true
 	}
 	return wid, wb, true, nil
 }
@@ -767,6 +779,7 @@ func (rw *reloWalk) copyItemRuns() error {
 		nh := t.writeExtent(data)
 		t.retireExtent(node.ExtentRef{Page: it.page, Len: it.content})
 		rw.remap[it.page] = nh
+		rw.mutated = true
 	}
 	return nil
 }

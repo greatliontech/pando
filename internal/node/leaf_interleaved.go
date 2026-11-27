@@ -759,7 +759,11 @@ func encStoredVal(sc *Scratch, e Entry) ([]byte, bool) {
 // widen on success and never narrow.
 func (l LeafInterleaved) Insert(c *Config, page []byte, sc *Scratch, e Entry, tc TailCompare) (bool, error) {
 	sc.ensure(c)
-	if pageRestarts(page) == 0 {
+	nR, lim, ok := leafTable(c, page)
+	if !ok {
+		return false, errIvlTable
+	}
+	if nR == 0 {
 		// First entry of a fresh page.
 		return l.Build(c, page, []Entry{e}) == 1, nil
 	}
@@ -770,10 +774,6 @@ func (l LeafInterleaved) Insert(c *Config, page []byte, sc *Scratch, e Entry, tc
 		return false, nil
 	}
 	dataEnd := pageDataEnd(page)
-	nR, lim, ok := leafTable(c, page)
-	if !ok {
-		return false, errIvlTable
-	}
 	bad := false
 	j := phase1(nR, func(g int) int {
 		cc, ok := ivlCmpRestart(page, restartOff(c, page, g), c.contentStart(), lim, e.Key, tc)

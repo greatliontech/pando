@@ -152,6 +152,11 @@ func (w *reachWalk) latch(err error) {
 
 func (w *reachWalk) onFrame(id node.UnitID, units int) error {
 	w.mark.run(id, units)
+	if w.regCfg.Encrypted {
+		// Encrypted frames were already decrypted and AEAD-authenticated
+		// directly from disk via ReadJudged during visitRec / walkChain.
+		return nil
+	}
 	if err := w.verify(id, units); err != nil {
 		w.latch(err)
 		return err
@@ -264,8 +269,21 @@ func (db *DB) Scrub() (ScrubReport, error) {
 		if !ok {
 			return fmt.Errorf("pando: scrub requires a snapshot reader")
 		}
+		encrypted := db.p.Encrypted()
+		var scrubT tree.Tree
+		defer scrubT.ReleasePages()
+		chargeEncryptedDigest := func(units int, err error) {
+			if encrypted && errors.Is(err, pager.ErrPageDigest) {
+				rep.Units += units
+			}
+		}
 		verify := func(id node.UnitID, units int) error {
 			rep.Units += units
+			if encrypted {
+				// Encrypted node/sidecar frames were already decrypted and
+				// AEAD-authenticated cache-free via ReadJudged.
+				return nil
+			}
 			err := snap.ScrubFrame(id, units)
 			if err != nil {
 				rep.Faults = append(rep.Faults, ScrubFault{Page: id, Err: err})
@@ -279,41 +297,26 @@ func (db *DB) Scrub() (ScrubReport, error) {
 			}
 		}
 		unreadable := func(id node.UnitID, err error) bool {
+			chargeEncryptedDigest(scrubT.FrameUnits(), err)
 			rep.Faults = append(rep.Faults, ScrubFault{Page: id, Err: err})
 			return true
 		}
 		scrubTree := func(t *tree.Tree) {
 			err := t.ScrubRecords(verify, verifyRun, nil, unreadable)
 			if err != nil && !errors.Is(err, tree.ErrRootRejected) {
+				chargeEncryptedDigest(t.FrameUnits(), err)
 				rep.Faults = append(rep.Faults, ScrubFault{Page: t.Root(), Err: err})
 			}
 		}
-		regLeaf, regBranch := tree.RegistryLayouts()
-		regCfg := tree.RegistryConfig(db.p.Checksums(), db.p.Encrypted())
+		regLeaf, _ := tree.RegistryLayouts()
+		regCfg := tree.RegistryConfig(db.p.Checksums(), encrypted)
 		var kb []byte
-		var scrubT tree.Tree
-		defer scrubT.ReleasePages()
 		var rootErr error
-		err := reg.ReachRecords(
+		err := reg.ScrubRecords(
 			func(id node.UnitID, units int) error {
 				if err := verify(id, units); err != nil {
 					rep.Faults[len(rep.Faults)-1] = ScrubFault{Page: id, Err: fmt.Errorf("registry page %d: its records unverified, none served, nothing under it reached: %w", id, err)}
 					return err
-				}
-				b := snap.Run(id, units)
-				if b != nil {
-					var verr error
-					switch node.TypeOf(b) {
-					case regBranch.Type():
-						verr = regBranch.Validate(&regCfg, b)
-					case regLeaf.Type():
-						verr = regLeaf.Validate(&regCfg, b)
-					}
-					if verr != nil {
-						werr := fmt.Errorf("registry page %d malformed, its records unverified, none served: %w: %w", id, tree.ErrCorrupt, verr)
-						rep.Faults = append(rep.Faults, ScrubFault{Page: id, Err: werr})
-						return werr
-					}
 				}
 				return nil
 			},
@@ -350,11 +353,23 @@ func (db *DB) Scrub() (ScrubReport, error) {
 				}
 			},
 			func(id node.UnitID, err error) bool {
+				chargeEncryptedDigest(1, err)
 				rep.Faults = append(rep.Faults, ScrubFault{Page: id, Err: fmt.Errorf("registry page %d unreadable or malformed, its records unverified, none served: %w", id, err)})
 				return true
 			},
 		)
 		if err != nil {
+			if !errors.Is(err, tree.ErrRootRejected) {
+				if encrypted && errors.Is(err, pager.ErrPageDigest) {
+					chargeEncryptedDigest(1, err)
+					werr := fmt.Errorf("registry page %d: its records unverified, none served, nothing under it reached: %w", reg.Root(), err)
+					rep.Faults = append(rep.Faults, ScrubFault{Page: reg.Root(), Err: werr})
+					return fmt.Errorf("%w: %w", tree.ErrRootRejected, werr)
+				}
+				werr := fmt.Errorf("registry page %d unreadable or malformed, its records unverified, none served: %w", reg.Root(), err)
+				rep.Faults = append(rep.Faults, ScrubFault{Page: reg.Root(), Err: werr})
+				return werr
+			}
 			return err
 		}
 		return rootErr

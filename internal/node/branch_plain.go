@@ -234,8 +234,11 @@ func (l BranchPlain) Ptr0(c *Config, page []byte) UnitID { return ptr0(c, page) 
 // out-of-range idx is a caller bug and panics: a silent misdirected
 // 8-byte write would corrupt the page.
 func (l BranchPlain) SetChild(c *Config, page []byte, idx int, child UnitID) {
-	if !owns(page, l.Type()) || idx >= pageCount(page) {
-		panic(fmt.Sprintf("node: SetChild on type %#x page, idx %d of %d", pageType(page), idx, pageCount(page)))
+	if len(page) < c.PageSize || !owns(page, l.Type()) || idx >= pageCount(page) {
+		if len(page) < headerSize {
+			panic(fmt.Sprintf("node: SetChild on %d-byte page, idx %d", len(page), idx))
+		}
+		panic(fmt.Sprintf("node: SetChild on type %#x page, idx %d of %d (len %d)", pageType(page), idx, pageCount(page), len(page)))
 	}
 	if idx < 0 {
 		putPtr0(c, page, child)

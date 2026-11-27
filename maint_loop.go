@@ -145,7 +145,7 @@ func (db *DB) stopMaintenance() {
 	close(db.maint.stop)
 	db.maint.wg.Wait()
 	db.maint = nil
-	if db.defrag != nil || db.p.CircuitExclusionCount() > 0 {
+	if !db.gate.closing.Load() && (db.defrag != nil || db.p.CircuitExclusionCount() > 0) {
 		_ = db.Update(func(tx *Tx) error {
 			db.p.SetCircuitExclusions(nil)
 			db.defrag = nil

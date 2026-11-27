@@ -2,6 +2,7 @@ package node
 
 import (
 	"bytes"
+	"errors"
 	"testing"
 )
 
@@ -522,6 +523,146 @@ func TestSegregatedPrefixAndGateReturns(t *testing.T) {
 		}
 		if i == 1 && (s.KeyExt == nil || s.KeyExt.Page != nseps[1].KeyExt.Page) {
 			t.Fatal("extent ref lost in SepAt round-trip")
+		}
+	}
+}
+
+// TestShortSliceGuardsNeverPanic verifies that Validate, ValidateSidecar,
+// Leaf.{Insert,Delete,Search,DecodeAll,SeekGroup,DecodeGroup,VersionRunEnd},
+// Branch.{InsertSep,DescendIdx,SepAt,DecodeAll,Children,SepExtentRefs,RemapSepExtents,SetChild},
+// LeafGroupCounts, MergedEntries, MergedSeps, MergedRun, and all buffered and
+// sidecar helpers handle short or empty byte slices (0 .. PageSize-1) without
+// slice-bounds panics, returning ErrStructure on Validate / ValidateSidecar and
+// panicking cleanly on SetChild.
+func TestShortSliceGuardsNeverPanic(t *testing.T) {
+	cfg := testConfig(0)
+	ivl := LeafInterleaved{}
+	segLeaf := LeafSegregated{}
+	plain := BranchPlain{}
+	segr := BranchSegregated{}
+	buf := BranchBuffered{}
+	var sc Scratch
+	var kb []byte
+
+	types := []byte{
+		0x00,
+		ivl.Type(),
+		segLeaf.Type(),
+		plain.Type(),
+		segr.Type(),
+		buf.Type(),
+		PageBufferSidecar,
+	}
+	flags := []byte{0x00, flagBufferFence | flagBufferSidecar | flagFenceArmed}
+	restarts := []uint16{0, 1}
+	lengths := []int{0, 1, 2, 5, 6, 7, 8, headerSize - 1, headerSize, sidecarRunLo - 1, sidecarRunLo, cfg.PageSize - 1}
+
+	for _, n := range lengths {
+		for _, typ := range types {
+			for _, fl := range flags {
+				for _, nr := range restarts {
+					mk := func() []byte {
+						b := make([]byte, n)
+						if n >= 1 {
+							b[0] = typ
+						}
+						if n >= 2 {
+							b[1] = fl
+						}
+						if n >= 6 {
+							le.PutUint16(b[4:], nr)
+						}
+						return b
+					}
+
+					for _, v := range []struct {
+						name string
+						fn   func([]byte) error
+					}{
+						{"ivl.Validate", func(p []byte) error { return ivl.Validate(cfg, p) }},
+						{"segLeaf.Validate", func(p []byte) error { return segLeaf.Validate(cfg, p) }},
+						{"plain.Validate", func(p []byte) error { return plain.Validate(cfg, p) }},
+						{"segr.Validate", func(p []byte) error { return segr.Validate(cfg, p) }},
+						{"buf.Validate", func(p []byte) error { return buf.Validate(cfg, p) }},
+						{"ValidateSidecar", func(p []byte) error { return ValidateSidecar(cfg, p) }},
+					} {
+						if err := v.fn(mk()); !errors.Is(err, ErrStructure) {
+							t.Fatalf("len=%d typ=%#x fl=%#x %s = %v, want ErrStructure", n, typ, fl, v.name, err)
+						}
+					}
+
+					if _, err := ivl.Insert(cfg, mk(), &sc, Entry{Key: []byte("k"), Val: []byte("v")}, nil); !errors.Is(err, ErrStructure) {
+						t.Fatalf("len=%d nr=%d ivl.Insert = %v, want ErrStructure", n, nr, err)
+					}
+					if _, err := segLeaf.Insert(cfg, mk(), &sc, Entry{Key: []byte("k"), Val: []byte("v")}, nil); !errors.Is(err, ErrStructure) {
+						t.Fatalf("len=%d nr=%d segLeaf.Insert = %v, want ErrStructure", n, nr, err)
+					}
+
+					p := mk()
+					_, _, _ = ivl.Delete(cfg, mk(), &sc, []byte("k"), nil)
+					_, _, _ = segLeaf.Delete(cfg, mk(), &sc, []byte("k"), nil)
+					_, _, _, _, _ = ivl.Search(cfg, p, []byte("k"), &kb, nil)
+					_, _, _, _, _ = segLeaf.Search(cfg, p, []byte("k"), &kb, nil)
+					_ = ivl.DecodeAll(cfg, p, &kb, func([]byte, []byte, *KeyExtentRef, *ExtentRef) {})
+					_ = segLeaf.DecodeAll(cfg, p, &kb, func([]byte, []byte, *KeyExtentRef, *ExtentRef) {})
+					_, _ = ivl.SeekGroup(cfg, p, []byte("k"), nil)
+					_, _ = segLeaf.SeekGroup(cfg, p, []byte("k"), nil)
+					_ = ivl.DecodeGroup(cfg, p, 0, &kb, func([]byte, []byte, *KeyExtentRef, *ExtentRef) {})
+					_ = segLeaf.DecodeGroup(cfg, p, 0, &kb, func([]byte, []byte, *KeyExtentRef, *ExtentRef) {})
+					_, _, _ = ivl.VersionRunEnd(cfg, p, 0, []byte("k"))
+					_, _, _ = segLeaf.VersionRunEnd(cfg, p, 0, []byte("k"))
+					_, _ = LeafGroupCounts(cfg, p, nil)
+					_, _ = MergedEntries(cfg, ivl, p, &sc, nil, nil)
+					_, _ = MergedEntries(cfg, segLeaf, p, &sc, nil, nil)
+					_, _ = MergedSeps(cfg, plain, p, &sc, nil, nil)
+					_, _ = MergedSeps(cfg, segr, p, &sc, nil, nil)
+
+					_, _ = plain.InsertSep(cfg, mk(), Sep{Key: []byte("k"), Ptr: 1}, nil)
+					_, _ = segr.InsertSep(cfg, mk(), Sep{Key: []byte("k"), Ptr: 1}, nil)
+					_, _ = buf.InsertSep(cfg, mk(), Sep{Key: []byte("k"), Ptr: 1}, nil)
+					_, _, _ = plain.DescendIdx(cfg, p, []byte("k"), nil)
+					_, _, _ = segr.DescendIdx(cfg, p, []byte("k"), nil)
+					_, _ = plain.SepAt(cfg, p, 0, &kb)
+					_, _ = segr.SepAt(cfg, p, 0, &kb)
+					_ = plain.DecodeAll(cfg, p, &kb, func(Sep) {})
+					_ = segr.DecodeAll(cfg, p, &kb, func(Sep) {})
+					_ = plain.Children(cfg, p, func(UnitID) {})
+					_ = segr.Children(cfg, p, func(UnitID) {})
+					_ = buf.Children(cfg, p, func(UnitID) {})
+					_ = ivl.ExtentRefs(cfg, p, func(KeyExtentRef) {}, func(ExtentRef) {})
+					_ = segLeaf.ExtentRefs(cfg, p, func(KeyExtentRef) {}, func(ExtentRef) {})
+					_, _ = ivl.RemapExtents(cfg, p, func(UnitID) (UnitID, bool) { return 0, false })
+					_, _ = segLeaf.RemapExtents(cfg, p, func(UnitID) (UnitID, bool) { return 0, false })
+					_ = plain.SepExtentRefs(cfg, p, func(KeyExtentRef) {})
+					_ = segr.SepExtentRefs(cfg, p, func(KeyExtentRef) {})
+					_ = buf.SepExtentRefs(cfg, p, func(KeyExtentRef) {})
+					_, _ = plain.RemapSepExtents(cfg, p, func(UnitID) (UnitID, bool) { return 0, false })
+					_, _ = segr.RemapSepExtents(cfg, p, func(UnitID) (UnitID, bool) { return 0, false })
+					_, _ = buf.RemapSepExtents(cfg, p, func(UnitID) (UnitID, bool) { return 0, false })
+
+					_, _ = buf.BufferCount(cfg, p)
+					_, _ = buf.AppendMessage(cfg, mk(), Msg{Op: 1, Key: []byte("k"), Val: []byte("v")})
+					_, _, _ = buf.BufferRead(cfg, p, []byte("k"))
+					_, _ = buf.BufferAt(cfg, p, 0)
+					_, _, _ = buf.ResetBuffer(cfg, mk())
+					_, _, _ = buf.Sidecar(cfg, p)
+					_, _ = buf.SetSidecar(cfg, mk(), mk(), 7)
+					_, _ = buf.RelinkSidecar(cfg, mk(), 7)
+					_, _ = buf.MergedRun(cfg, p, []ChainPage{{ID: 2, Buf: mk()}}, &sc, nil)
+					_ = FenceCarrying(p)
+					_ = SidecarNext(p)
+					if SetSidecarNext(p, 9) && (n < sidecarRunLo || typ != PageBufferSidecar) {
+						t.Fatalf("SetSidecarNext succeeded on short/foreign len=%d typ=%#x", n, typ)
+					}
+					_, _ = SidecarCount(cfg, p)
+					_, _, _ = SidecarRead(cfg, p, []byte("k"))
+					_, _ = buf.SpillMessage(cfg, mk(), mk(), &sc, Msg{Op: 1, Key: []byte("k"), Val: []byte("v")})
+
+					mustPanic(t, "plain.SetChild short", func() { plain.SetChild(cfg, mk(), 0, 1) })
+					mustPanic(t, "segr.SetChild short", func() { segr.SetChild(cfg, mk(), 0, 1) })
+					mustPanic(t, "buf.SetChild short", func() { buf.SetChild(cfg, mk(), 0, 1) })
+				}
+			}
 		}
 	}
 }

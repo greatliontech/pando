@@ -746,3 +746,216 @@ func TestReaderRefusesEveryMutation(t *testing.T) {
 		})
 	}
 }
+
+// TestRelocateCircuitSliceGateCacheInvalidationAndPoison verifies that
+// RelocateCircuitSlice:
+//  1. refuses a poisoned writer via t.gate() with ErrPoisoned;
+//  2. invalidates t.wcValid and t.hintBounds when relocating pages so
+//     subsequent rightmost Puts and SeekGE probes never target retired IDs;
+//  3. poisons the Tree and invalidates caches when rw.node fails mid-slice.
+func TestRelocateCircuitSliceGateCacheInvalidationAndPoison(t *testing.T) {
+	cfg := node.Config{PageSize: 4096, GroupTarget: 16}
+	grant := func(n, _, _ int) bool { return true }
+
+	m := newMemPager()
+	tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchSegregated{}, 0, m, nil)
+	oracle := map[string]string{}
+	for i := 0; i < 200; i++ {
+		k := fmt.Sprintf("k/%06d", i)
+		v := fmt.Sprintf("val-%06d-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", i)
+		if err := tr.Put([]byte(k), []byte(v)); err != nil {
+			t.Fatal(err)
+		}
+		oracle[k] = v
+	}
+	m.commitAll()
+	tr = NewWriter(cfg, node.LeafInterleaved{}, node.BranchSegregated{}, tr.Root(), m, nil)
+
+	// Append past the next rightmost leaf split so tr.root is writable in this
+	// batch and wcValid = true, while the leftmost committed leaf stays
+	// unshadowed; then prime hintBounds via two correlated Gets on that leaf.
+	nextIdx := 200
+	for ; !tr.wcValid && nextIdx < 1000; nextIdx++ {
+		k := fmt.Sprintf("k/%06d", nextIdx)
+		v := fmt.Sprintf("val-%06d-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", nextIdx)
+		if err := tr.Put([]byte(k), []byte(v)); err != nil {
+			t.Fatal(err)
+		}
+		oracle[k] = v
+	}
+	if _, ok, err := tr.Get([]byte("k/000001")); err != nil || !ok {
+		t.Fatalf("Get warm 1: ok=%v err=%v", ok, err)
+	}
+	if _, ok, err := tr.Get([]byte("k/000002")); err != nil || !ok {
+		t.Fatalf("Get warm 2: ok=%v err=%v", ok, err)
+	}
+	if !tr.wcValid || !tr.hintBounds {
+		t.Fatalf("fixture caches not armed after %d puts: wcValid=%v hintBounds=%v", nextIdx, tr.wcValid, tr.hintBounds)
+	}
+
+	segr := node.BranchSegregated{}
+	leftLeaf := segr.Ptr0(&cfg, m.arenaAt(tr.Root()))
+	moved, _, _, done, err := tr.RelocateCircuitSlice([]node.UnitRange{{Lo: leftLeaf, Hi: leftLeaf + 1}}, 1<<30, 0, nil, grant, nil)
+	if err != nil || !done || moved != 1 {
+		t.Fatalf("RelocateCircuitSlice = (moved=%d, done=%v, err=%v), want moved=1 done=true", moved, done, err)
+	}
+	if tr.wcValid || tr.hintBounds {
+		t.Fatalf("RelocateCircuitSlice left stale caches: wcValid=%v hintBounds=%v", tr.wcValid, tr.hintBounds)
+	}
+	for i := nextIdx; i < nextIdx+50; i++ {
+		k := fmt.Sprintf("k/%06d", i)
+		v := fmt.Sprintf("val-%06d-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", i)
+		if err := tr.Put([]byte(k), []byte(v)); err != nil {
+			t.Fatalf("post-relocate Put(%s): %v", k, err)
+		}
+		oracle[k] = v
+	}
+	for k, want := range oracle {
+		got, ok, gerr := tr.Get([]byte(k))
+		if gerr != nil || !ok || string(got) != want {
+			t.Fatalf("post-relocate Get(%s) = (%q, %v, %v), want %q", k, got, ok, gerr, want)
+		}
+	}
+
+	// 2. Already-writable batch leaf holding an in-window overflow extent:
+	// the already-writable leaf itself is NOT counted in moved (only its
+	// 3-unit extent run is relocated and remapped).
+	m2 := newMemPager()
+	tr2 := NewWriter(cfg, node.LeafInterleaved{}, node.BranchSegregated{}, 0, m2, nil)
+	bigVal := string(bytesOf(9000, 'E')) // 3-unit overflow extent (head + 3 followers = 4 units total)
+	if err := tr2.Put([]byte("ext-k"), []byte(bigVal)); err != nil {
+		t.Fatal(err)
+	}
+	wantExtUnits := node.ExtentRunUnits(uint64(len(bigVal)))
+	moved2, _, _, done2, err2 := tr2.RelocateCircuitSlice([]node.UnitRange{{Lo: 0, Hi: ^node.UnitID(0)}}, 1<<30, 0, nil, grant, nil)
+	if err2 != nil || !done2 || moved2 != wantExtUnits {
+		t.Fatalf("batch-writable leaf + extent relocate = (moved=%d, done=%v, err=%v), want moved=%d", moved2, done2, err2, wantExtUnits)
+	}
+	if got, ok, gerr := tr2.Get([]byte("ext-k")); gerr != nil || !ok || string(got) != bigVal {
+		t.Fatalf("Get(ext-k) after remap = (len=%d, ok=%v, err=%v)", len(got), ok, gerr)
+	}
+
+	// 3. Collateral child shadow under an already-writable root that pauses
+	// with moved == 0 (budget=1 < extent run): rw.mutated must still mark
+	// dirty, advance gen (invalidating open cursors), and clear caches.
+	m3 := newMemPager()
+	tr3 := NewWriter(cfg, node.LeafInterleaved{}, node.BranchSegregated{}, 0, m3, nil)
+	if err := tr3.Put([]byte("a/ext"), []byte(bigVal)); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 200; i++ {
+		k := fmt.Sprintf("z/%06d", i)
+		if err := tr3.Put([]byte(k), []byte("val-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m3.commitAll()
+	tr3 = NewWriter(cfg, node.LeafInterleaved{}, node.BranchSegregated{}, tr3.Root(), m3, nil)
+	for i := 200; !tr3.wcValid && i < 1000; i++ {
+		k := fmt.Sprintf("z/%06d", i)
+		if err := tr3.Put([]byte(k), []byte("val-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Clear dirty while keeping tr3.root batch-writable and re-arm wcValid +
+	// hintBounds + a live Cursor on the committed leftmost leaf.
+	tr3.dirty = false
+	for i := 1000; !tr3.wcValid && i < 1800; i++ {
+		k := fmt.Sprintf("z/%06d", i)
+		if err := tr3.Put([]byte(k), []byte("val-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tr3.dirty = false
+	if _, ok, err := tr3.Get([]byte("a/ext")); err != nil || !ok {
+		t.Fatal(err)
+	}
+	if _, ok, err := tr3.Get([]byte("a/ext")); err != nil || !ok {
+		t.Fatal(err)
+	}
+	cur3 := tr3.Cursor()
+	if !cur3.First() {
+		t.Fatal("cur3.First failed")
+	}
+	if !tr3.wcValid || !tr3.hintBounds || tr3.Dirty() {
+		t.Fatalf("collateral fixture premise: wcValid=%v hintBounds=%v dirty=%v", tr3.wcValid, tr3.hintBounds, tr3.Dirty())
+	}
+	left3 := segr.Ptr0(&cfg, m3.arenaAt(tr3.Root()))
+	var extPage node.UnitID
+	_ = (node.LeafInterleaved{}).ExtentRefs(&cfg, m3.arenaAt(left3), func(node.KeyExtentRef) {}, func(ve node.ExtentRef) {
+		extPage = ve.Page
+	})
+	if extPage == 0 {
+		t.Fatal("failed to locate overflow extent on left3")
+	}
+	moved3, _, _, done3, err3 := tr3.RelocateCircuitSlice([]node.UnitRange{{Lo: extPage, Hi: extPage + 1}}, 1, 0, nil, grant, nil)
+	if err3 != nil || done3 || moved3 != 0 {
+		t.Fatalf("collateral pause = (moved=%d, done=%v, err=%v), want moved=0 done=false", moved3, done3, err3)
+	}
+	if !tr3.Dirty() || tr3.wcValid || tr3.hintBounds {
+		t.Fatalf("collateral shadow with moved=0 missed invalidation: dirty=%v wcValid=%v hintBounds=%v", tr3.Dirty(), tr3.wcValid, tr3.hintBounds)
+	}
+	if cur3.Next() || cur3.Err() != nil {
+		// Cursor generation invalidated cleanly without panicking or reading retired left3.
+	}
+
+	// 4. Arm BOTH wcValid and hintBounds, then corrupt a child leaf's type
+	// byte so rw.node fails mid-walk with moved == 0: error path must clear
+	// wcValid + hintBounds and poison the Tree, and t.gate() must refuse
+	// subsequent RelocateCircuitSlice calls with ErrPoisoned.
+	m.commitAll()
+	tr = NewWriter(cfg, node.LeafInterleaved{}, node.BranchSegregated{}, tr.Root(), m, nil)
+	for i := nextIdx + 50; !tr.wcValid && i < nextIdx+800; i++ {
+		k := fmt.Sprintf("k/%06d", i)
+		v := fmt.Sprintf("val-%06d-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", i)
+		if err := tr.Put([]byte(k), []byte(v)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, ok, err := tr.Get([]byte("k/000001")); err != nil || !ok {
+		t.Fatal(err)
+	}
+	if _, ok, err := tr.Get([]byte("k/000002")); err != nil || !ok {
+		t.Fatal(err)
+	}
+	if !tr.wcValid || !tr.hintBounds {
+		t.Fatalf("error-path caches not armed: wcValid=%v hintBounds=%v", tr.wcValid, tr.hintBounds)
+	}
+	child := segr.Ptr0(&cfg, m.arenaAt(tr.Root()))
+	m.arenaAt(child)[0] = 0xFE
+	_, _, _, _, rerr := tr.RelocateCircuitSlice([]node.UnitRange{{Lo: child, Hi: child + 1}}, 1<<30, 0, nil, grant, nil)
+	if !errors.Is(rerr, ErrCorrupt) {
+		t.Fatalf("corrupt RelocateCircuitSlice = %v, want ErrCorrupt", rerr)
+	}
+	if tr.wcValid || tr.hintBounds {
+		t.Fatalf("failed RelocateCircuitSlice left stale caches: wcValid=%v hintBounds=%v", tr.wcValid, tr.hintBounds)
+	}
+	if tr.Poisoned() == nil {
+		t.Fatal("failed RelocateCircuitSlice did not poison Tree")
+	}
+	_, _, _, _, gerr := tr.RelocateCircuitSlice([]node.UnitRange{{Lo: 0, Hi: ^node.UnitID(0)}}, 1<<30, 0, nil, grant, nil)
+	if !errors.Is(gerr, ErrPoisoned) {
+		t.Fatalf("RelocateCircuitSlice on poisoned Tree = %v, want ErrPoisoned", gerr)
+	}
+}
+
+func TestReleasePagesScrubsEncryptedJudgedScratch(t *testing.T) {
+	cfg := node.Config{PageSize: 4096, GroupTarget: 16, Encrypted: true}
+	m := newMemPager()
+	tr := NewReader(cfg, node.LeafInterleaved{}, node.BranchPlain{}, 0, m)
+	jBack := []byte{0xAA, 0xBB, 0xCC, 0xDD}
+	sBack := []byte{0x11, 0x22, 0x33, 0x44}
+	tr.jbufs = [][]byte{jBack[:2]}
+	tr.sbuf = sBack[:2]
+	tr.ReleasePages()
+	for i, b := range jBack {
+		if b != 0 {
+			t.Fatalf("jbufs backing byte %d = %#x after ReleasePages, want 0", i, b)
+		}
+	}
+	for i, b := range sBack {
+		if b != 0 {
+			t.Fatalf("sbuf backing byte %d = %#x after ReleasePages, want 0", i, b)
+		}
+	}
+}

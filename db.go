@@ -547,6 +547,10 @@ func (db *DB) Close() error {
 	close(db.closing)
 	db.wg.Wait()
 	db.stopMaintenance()
+	if db.defrag != nil || db.p.CircuitExclusionCount() > 0 {
+		db.p.SetCircuitExclusions(nil)
+		db.defrag = nil
+	}
 	db.snapGate.Wait()
 	return db.p.Close()
 }

@@ -877,7 +877,7 @@ func pageType(p []byte) byte { return p[0] }
 // no guard: the tree tier types every page it fetches before
 // dispatching to a layout, which is where REQ-format-page-type's
 // rejection lives.
-func owns(page []byte, t byte) bool { return pageType(page) == t }
+func owns(page []byte, t byte) bool { return len(page) >= headerSize && pageType(page) == t }
 func pageCount(p []byte) int        { return int(le.Uint16(p[2:])) }
 func pageRestarts(p []byte) int     { return int(le.Uint16(p[4:])) }
 func pageDataEnd(p []byte) int      { return int(le.Uint16(p[6:])) }

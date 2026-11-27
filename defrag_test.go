@@ -2,11 +2,15 @@ package pando
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/greatliontech/pando/internal/node"
+	"github.com/greatliontech/pando/internal/tree"
 )
 
 // TestDefragPacksStrandedFragmentation pins REQ-maint-defrag end to
@@ -961,4 +965,272 @@ func TestWedgePathAdvancesRotation(t *testing.T) {
 	if rep, err := db.Scrub(); err != nil || len(rep.Faults) != 0 {
 		t.Fatalf("Scrub after wedge rotation: err=%v faults=%v", err, rep.Faults)
 	}
+}
+
+func TestCloseClearsInFlightDefragCircuitAndScrubMalformedRootRegistry(t *testing.T) {
+	t.Run("close-clears-circuit-with-and-without-loop", func(t *testing.T) {
+		for _, withLoop := range []bool{false, true} {
+			db, _ := openTemp(t, Options{})
+			if withLoop {
+				db.startMaintenance(MaintenanceOptions{Interval: time.Hour})
+			}
+			db.p.SetCircuitExclusions([]node.UnitRange{{Lo: db.p.MetaUnitCount() + 4, Hi: db.p.MetaUnitCount() + 8}})
+			db.defrag = &defragCircuit{}
+			if err := db.Close(); err != nil {
+				t.Fatalf("withLoop=%v Close: %v", withLoop, err)
+			}
+			if db.defrag != nil || db.p.CircuitExclusionCount() != 0 {
+				t.Fatalf("withLoop=%v Close left defrag=%v excl=%d", withLoop, db.defrag, db.p.CircuitExclusionCount())
+			}
+		}
+	})
+
+	t.Run("scrub-malformed-nochecksums-registry-root-and-nonroot-validate", func(t *testing.T) {
+		// 1. Single-page registry root: corrupt pageDataEnd [6:8] to 13 (which
+		// ExtentRefs at ExtentCount==0 and DecodeAll both accept, so ONLY
+		// reg.ScrubRecords's Validate catches it).
+		db, path := openTemp(t, Options{NoChecksums: true})
+		defer db.Close()
+		if err := db.Update(func(tx *Tx) error {
+			tr, err := tx.CreateTree("only", TreeConfig{})
+			if err != nil {
+				return err
+			}
+			return tr.Put([]byte("k"), []byte("v"))
+		}); err != nil {
+			t.Fatal(err)
+		}
+		root := db.committed.Load().Root()
+		rotAt(t, path, root, 6, []byte{0x0D, 0x00})
+		rep, err := db.Scrub()
+		if !errors.Is(err, ErrCorrupt) || !errors.Is(err, ErrStructure) {
+			t.Fatalf("Scrub on malformed NoChecksums registry root = %v, want ErrCorrupt+ErrStructure", err)
+		}
+		if len(rep.Faults) != 1 || rep.Faults[0].Page != root {
+			t.Fatalf("Scrub faults = %+v, want 1 fault on root %d", rep.Faults, root)
+		}
+
+		// 2. Multi-page registry non-root leaf: corrupt pageDataEnd [6:8] on
+		// leaves[1] so Validate rejects leaves[1] while continuing across siblings.
+		db2, path2 := openTemp(t, Options{NoChecksums: true})
+		defer db2.Close()
+		seedWideRegistry(t, db2, 900)
+		leaves := registryLeaves(t, db2)
+		if len(leaves) < 3 {
+			t.Fatalf("expected >= 3 registry leaves, got %d", len(leaves))
+		}
+		rotAt(t, path2, leaves[1], 6, []byte{0x0D, 0x00})
+		rep2, err2 := db2.Scrub()
+		if err2 != nil {
+			t.Fatalf("non-root registry Validate failure aborted Scrub: %v", err2)
+		}
+		if len(rep2.Faults) != 1 || rep2.Faults[0].Page != leaves[1] || !errors.Is(rep2.Faults[0].Err, ErrStructure) {
+			t.Fatalf("non-root registry Validate faults = %+v, want 1 ErrStructure on %d", rep2.Faults, leaves[1])
+		}
+	})
+
+	t.Run("encrypted-scrub-sweep-and-clone-bypass-plaincache", func(t *testing.T) {
+		key := bytes.Repeat([]byte{0x5A}, 32)
+		db, path := openTemp(t, Options{EncryptionKey: key})
+		defer db.Close()
+		// NodeSizeExp: 1 (2 units/frame) + multi-leaf registry (200 small trees)
+		// so rep.Units pins exact multi-unit and registry unit charging across
+		// non-root tree frames, tree roots, non-root registry leaves, and regRoot.
+		if err := db.Update(func(tx *Tx) error {
+			tr, err := tx.CreateTree("enc", TreeConfig{NodeSizeExp: 1, Branch: BranchBuffered, SidecarDepth: 2})
+			if err != nil {
+				return err
+			}
+			for i := 0; i < 2000; i++ {
+				k := fmt.Sprintf("ek/%08x", i*2654435761)
+				if err := tr.Put([]byte(k), bytes.Repeat([]byte("V"), 64)); err != nil {
+					return err
+				}
+			}
+			for i := 0; i < 350; i++ {
+				st, err := tx.CreateTree(fmt.Sprintf("sub-%04d", i), TreeConfig{})
+				if err != nil {
+					return err
+				}
+				if err := st.Put([]byte("k"), []byte("v")); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		db.p.ClearPlainCache()
+		if got := db.p.PlainCacheEntries(); got != 0 {
+			t.Fatalf("PlainCacheEntries after clear = %d, want 0", got)
+		}
+
+		cleanRep, err := db.Scrub()
+		if err != nil || len(cleanRep.Faults) != 0 || cleanRep.Units == 0 {
+			t.Fatalf("encrypted Scrub = (%+v, %v)", cleanRep, err)
+		}
+		if got := db.p.PlainCacheEntries(); got != 0 {
+			t.Fatalf("encrypted Scrub populated %d plainCache entries, want 0", got)
+		}
+
+		if _, err := db.SweepLeaked(); err != nil {
+			t.Fatalf("encrypted SweepLeaked: %v", err)
+		}
+		if got := db.p.PlainCacheEntries(); got != 0 {
+			t.Fatalf("encrypted SweepLeaked populated %d plainCache entries, want 0", got)
+		}
+
+		sn, err := db.Snapshot()
+		if err != nil {
+			t.Fatal(err)
+		}
+		clonePath := filepath.Join(t.TempDir(), "enc-clone.pando")
+		if err := sn.CloneTo(clonePath); err != nil {
+			_ = sn.Close()
+			t.Fatalf("encrypted CloneTo: %v", err)
+		}
+		if err := sn.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if got := db.p.PlainCacheEntries(); got != 0 {
+			t.Fatalf("encrypted CloneTo populated %d plainCache entries, want 0", got)
+		}
+
+		// Locate encRoot, a non-root leaf of enc, and a non-root registry leaf.
+		var encRoot, encLeaf node.UnitID
+		var regLeaves []node.UnitID
+		if err := db.View(func(tx *Tx) error {
+			h, err := tx.Tree("enc")
+			if err != nil {
+				return err
+			}
+			encRoot = h.t.Root()
+			if err := h.t.Reach(func(id node.UnitID, units int) {
+				if id != encRoot && encLeaf == 0 {
+					if b, ferr := tx.r.Frame(id, units); ferr == nil && node.TypeOf(b) == node.PageLeafInterleaved {
+						encLeaf = id
+					}
+				}
+			}, func(node.UnitID, int) {}); err != nil {
+				return err
+			}
+			regRootID := tx.reg.Root()
+			return tx.reg.Reach(func(id node.UnitID, _ int) {
+				if id != regRootID {
+					regLeaves = append(regLeaves, id)
+				}
+			}, func(node.UnitID, int) {})
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if encRoot == 0 || encLeaf == 0 || len(regLeaves) < 2 {
+			t.Fatalf("fixture: encRoot=%d encLeaf=%d regLeaves=%d", encRoot, encLeaf, len(regLeaves))
+		}
+
+		flipAt := func(u node.UnitID, off int64) {
+			f, err := os.OpenFile(path, os.O_RDWR, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer f.Close()
+			pos := int64(u)*4096 + off
+			var b [1]byte
+			if _, err := f.ReadAt(b[:], pos); err != nil {
+				t.Fatal(err)
+			}
+			b[0] ^= 0xFF
+			if _, err := f.WriteAt(b[:], pos); err != nil {
+				t.Fatal(err)
+			}
+		}
+		flip := func(u node.UnitID) { flipAt(u, 16) }
+		assertClean := func(stage string) {
+			rep, err := db.Scrub()
+			if err != nil || len(rep.Faults) != 0 || rep.Units != cleanRep.Units {
+				t.Fatalf("%s restore Scrub = (%+v, %v), want clean Units=%d", stage, rep, err, cleanRep.Units)
+			}
+		}
+
+		// 1. Tamper non-root 2-unit leaf of enc: rep.Units must still equal
+		// cleanRep.Units (since a leaf has no children beneath it and its own
+		// 2 units are charged on ErrPageDigest). Fix back afterward.
+		flip(encLeaf)
+		repLeaf, err := db.Scrub()
+		flip(encLeaf)
+		if err != nil || len(repLeaf.Faults) != 1 || repLeaf.Faults[0].Page != encLeaf || repLeaf.Units != cleanRep.Units {
+			t.Fatalf("tampered encrypted leaf: rep=%+v err=%v, want Units=%d on %d", repLeaf, err, cleanRep.Units, encLeaf)
+		}
+		assertClean("encLeaf")
+
+		// 2. Tamper encRoot (2-unit root): encRoot's own 2 units are charged,
+		// its descendants skipped.
+		var encTotalUnits int
+		_ = db.View(func(tx *Tx) error {
+			h, _ := tx.Tree("enc")
+			return h.t.Reach(func(_ node.UnitID, u int) { encTotalUnits += u }, func(node.UnitID, int) {})
+		})
+		flip(encRoot)
+		repTreeRoot, err := db.Scrub()
+		flip(encRoot)
+		wantTreeRootUnits := cleanRep.Units - encTotalUnits + 2
+		if err != nil || len(repTreeRoot.Faults) != 1 || repTreeRoot.Faults[0].Page != encRoot || repTreeRoot.Units != wantTreeRootUnits {
+			t.Fatalf("tampered encrypted tree root: rep=%+v err=%v, want Units=%d on %d", repTreeRoot, err, wantTreeRootUnits, encRoot)
+		}
+		assertClean("encRoot")
+
+		// 3. Tamper non-root registry leaf: its 1 unit is charged, its records
+		// are skipped, and sibling registry leaves continue.
+		var regLeafRecords int
+		_ = db.View(func(tx *Tx) error {
+			b, err := tx.r.Frame(regLeaves[0], 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			regLeafCodec, _ := tree.RegistryLayouts()
+			cfg := tree.RegistryConfig(false, true)
+			var kb []byte
+			return regLeafCodec.DecodeAll(&cfg, b, &kb, func(k, _ []byte, _ *node.KeyExtentRef, _ *node.ExtentRef) {
+				if string(k) == "enc" {
+					regLeafRecords += encTotalUnits
+				} else {
+					regLeafRecords++
+				}
+			})
+		})
+		flip(regLeaves[0])
+		repRegLeaf, err := db.Scrub()
+		flip(regLeaves[0])
+		wantRegLeafUnits := cleanRep.Units - regLeafRecords
+		if err != nil || len(repRegLeaf.Faults) != 1 || repRegLeaf.Faults[0].Page != regLeaves[0] || repRegLeaf.Units != wantRegLeafUnits {
+			t.Fatalf("tampered encrypted non-root registry leaf: rep=%+v err=%v, want Units=%d on %d", repRegLeaf, err, wantRegLeafUnits, regLeaves[0])
+		}
+		assertClean("regLeaf")
+
+		// 4. Clear plainCache, warm it from restored disk bytes via View, then
+		// tamper registry root ciphertext on disk: Scrub must still bypass
+		// plainCache, detect ErrDigest, and report Units==1.
+		db.p.ClearPlainCache()
+		if err := db.View(func(tx *Tx) error {
+			tr, err := tx.Tree("enc")
+			if err != nil {
+				return err
+			}
+			_, _, err = tr.Get([]byte(fmt.Sprintf("ek/%08x", 0)))
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if db.p.PlainCacheEntries() == 0 {
+			t.Fatal("expected View to warm plainCache")
+		}
+		regRoot := db.committed.Load().Root()
+		flipAt(regRoot, 0)
+		repRot, errRot := db.Scrub()
+		if !errors.Is(errRot, ErrCorrupt) || !errors.Is(errRot, ErrDigest) {
+			t.Fatalf("encrypted Scrub over tampered warm registry root = %v, want ErrCorrupt+ErrDigest", errRot)
+		}
+		if len(repRot.Faults) != 1 || repRot.Faults[0].Page != regRoot || repRot.Units != 1 {
+			t.Fatalf("encrypted Scrub tampered root report = %+v, want 1 fault on %d and Units=1", repRot, regRoot)
+		}
+	})
 }

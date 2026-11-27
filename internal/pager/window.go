@@ -114,6 +114,7 @@ func (p *Pager) AllocWindowFrames(frames, frameUnits int) (node.UnitID, []byte, 
 			p.poolReturn(id, n)
 			return 0, nil, false
 		}
+		p.mPoolServes++
 		p.reusedUnits += uint64(n) // the window path's own reuse verdict
 		p.register(id, n, frameUnits, true, buf)
 		return id, buf, true
@@ -123,6 +124,7 @@ func (p *Pager) AllocWindowFrames(frames, frameUnits int) (node.UnitID, []byte, 
 	if err != nil {
 		return 0, nil, false
 	}
+	p.mFrontierAllocs++
 	p.highWater += node.UnitID(n)
 	p.register(id, n, frameUnits, false, buf)
 	return id, buf, true
