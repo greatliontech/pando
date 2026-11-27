@@ -170,30 +170,6 @@ func (m *mergeCursor) live() bool {
 	return true
 }
 
-// Valid, Err, Key, Value mirror the plain cursor's contract.
-func (m *mergeCursor) Valid() bool { return m.valid && m.gen == m.t.gen && m.t.poisoned == nil }
-func (m *mergeCursor) Err() error  { return m.err }
-
-func (m *mergeCursor) Key() []byte {
-	if !m.Valid() {
-		return nil
-	}
-	if len(m.key) == 0 {
-		return emptyKey()
-	}
-	return m.key
-}
-
-func (m *mergeCursor) Value() ([]byte, error) {
-	if !m.Valid() {
-		return nil, m.err
-	}
-	if m.ve != nil {
-		return m.t.extent(m.ve.Page, m.ve.Len)
-	}
-	return m.val, nil
-}
-
 // nodeOf reads, verifies and types a node page through the tree's one
 // classification: the page and whether it is the tree's leaf; a page
 // of neither node kind fails the cursor as corrupt before any layout

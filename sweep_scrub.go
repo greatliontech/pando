@@ -247,7 +247,7 @@ func (db *DB) walkReach(root node.UnitID, r tree.PageReader, w *reachWalk) error
 // parse (ErrStructure), each against the page or the run's head that
 // holds it.
 type ScrubFault struct {
-	Page node.UnitID // page id, or the run's head; 0 = no page named
+	Page uint64 // page id, or the run's head; 0 = no page named
 	Err  error
 }
 
@@ -286,26 +286,26 @@ func (db *DB) Scrub() (ScrubReport, error) {
 			}
 			err := snap.ScrubFrame(id, units)
 			if err != nil {
-				rep.Faults = append(rep.Faults, ScrubFault{Page: id, Err: err})
+				rep.Faults = append(rep.Faults, ScrubFault{Page: uint64(id), Err: err})
 			}
 			return err
 		}
 		verifyRun := func(head node.UnitID, units int) {
 			rep.Runs++
 			if err := snap.ScrubRun(head, units); err != nil {
-				rep.Faults = append(rep.Faults, ScrubFault{Page: head, Err: err})
+				rep.Faults = append(rep.Faults, ScrubFault{Page: uint64(head), Err: err})
 			}
 		}
 		unreadable := func(id node.UnitID, err error) bool {
 			chargeEncryptedDigest(scrubT.FrameUnits(), err)
-			rep.Faults = append(rep.Faults, ScrubFault{Page: id, Err: err})
+			rep.Faults = append(rep.Faults, ScrubFault{Page: uint64(id), Err: err})
 			return true
 		}
 		scrubTree := func(t *tree.Tree) {
 			err := t.ScrubRecords(verify, verifyRun, nil, unreadable)
 			if err != nil && !errors.Is(err, tree.ErrRootRejected) {
 				chargeEncryptedDigest(t.FrameUnits(), err)
-				rep.Faults = append(rep.Faults, ScrubFault{Page: t.Root(), Err: err})
+				rep.Faults = append(rep.Faults, ScrubFault{Page: uint64(t.Root()), Err: err})
 			}
 		}
 		regLeaf, _ := tree.RegistryLayouts()
@@ -315,7 +315,7 @@ func (db *DB) Scrub() (ScrubReport, error) {
 		err := reg.ScrubRecords(
 			func(id node.UnitID, units int) error {
 				if err := verify(id, units); err != nil {
-					rep.Faults[len(rep.Faults)-1] = ScrubFault{Page: id, Err: fmt.Errorf("registry page %d: its records unverified, none served, nothing under it reached: %w", id, err)}
+					rep.Faults[len(rep.Faults)-1] = ScrubFault{Page: uint64(id), Err: fmt.Errorf("registry page %d: its records unverified, none served, nothing under it reached: %w", id, err)}
 					return err
 				}
 				return nil
@@ -332,7 +332,7 @@ func (db *DB) Scrub() (ScrubReport, error) {
 					records = append(records, record{name: string(k), v: append([]byte(nil), v...), ext: ve != nil})
 				}); err != nil {
 					werr := fmt.Errorf("registry page %d malformed, its records unverified, none served: %w: %w", id, tree.ErrCorrupt, err)
-					rep.Faults = append(rep.Faults, ScrubFault{Page: id, Err: werr})
+					rep.Faults = append(rep.Faults, ScrubFault{Page: uint64(id), Err: werr})
 					if id == reg.Root() {
 						rootErr = werr
 					}
@@ -354,7 +354,7 @@ func (db *DB) Scrub() (ScrubReport, error) {
 			},
 			func(id node.UnitID, err error) bool {
 				chargeEncryptedDigest(1, err)
-				rep.Faults = append(rep.Faults, ScrubFault{Page: id, Err: fmt.Errorf("registry page %d unreadable or malformed, its records unverified, none served: %w", id, err)})
+				rep.Faults = append(rep.Faults, ScrubFault{Page: uint64(id), Err: fmt.Errorf("registry page %d unreadable or malformed, its records unverified, none served: %w", id, err)})
 				return true
 			},
 		)
@@ -363,11 +363,11 @@ func (db *DB) Scrub() (ScrubReport, error) {
 				if encrypted && errors.Is(err, pager.ErrPageDigest) {
 					chargeEncryptedDigest(1, err)
 					werr := fmt.Errorf("registry page %d: its records unverified, none served, nothing under it reached: %w", reg.Root(), err)
-					rep.Faults = append(rep.Faults, ScrubFault{Page: reg.Root(), Err: werr})
+					rep.Faults = append(rep.Faults, ScrubFault{Page: uint64(reg.Root()), Err: werr})
 					return fmt.Errorf("%w: %w", tree.ErrRootRejected, werr)
 				}
 				werr := fmt.Errorf("registry page %d unreadable or malformed, its records unverified, none served: %w", reg.Root(), err)
-				rep.Faults = append(rep.Faults, ScrubFault{Page: reg.Root(), Err: werr})
+				rep.Faults = append(rep.Faults, ScrubFault{Page: uint64(reg.Root()), Err: werr})
 				return werr
 			}
 			return err

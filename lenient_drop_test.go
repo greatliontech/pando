@@ -81,7 +81,7 @@ func TestLenientDropSkipsARottedFrame(t *testing.T) {
 		t.Fatalf("the strict drop over the rotted frame = %v, want the digest verdict", err)
 	}
 	rep := lenientDrop(t, db, "a")
-	if len(rep.Faults) != 1 || rep.Faults[0].Page != child || rep.Faults[0].Units != 1 || !errors.Is(rep.Faults[0].Err, ErrDigest) || rep.SkippedUnits != 1 {
+	if len(rep.Faults) != 1 || rep.Faults[0].Page != uint64(child) || rep.Faults[0].Units != 1 || !errors.Is(rep.Faults[0].Err, ErrDigest) || rep.SkippedUnits != 1 {
 		t.Fatalf("the report = %+v, want the rotted child %d once with its one unit and the digest verdict", rep, child)
 	}
 	if s := db.Stats(); s.SkippedUnits != 1 {
@@ -135,7 +135,7 @@ func TestLenientDropSkipsTheRottedRoot(t *testing.T) {
 	rotAt(t, path, root, 20, []byte{0xAA, 0xBB, 0xCC, 0xDD})
 	before := db.Stats().RetiredUnits
 	rep := lenientDrop(t, db, "a")
-	if len(rep.Faults) != 1 || rep.Faults[0].Page != root || rep.Faults[0].Units != 1 || rep.SkippedUnits != 1 {
+	if len(rep.Faults) != 1 || rep.Faults[0].Page != uint64(root) || rep.Faults[0].Units != 1 || rep.SkippedUnits != 1 {
 		t.Fatalf("the report = %+v, want the root %d once with its one unit", rep, root)
 	}
 	// The drop's commit retires only the registry's own rewritten
@@ -447,7 +447,7 @@ func TestLenientDropArmsTheSweepOnAZeroUnitFault(t *testing.T) {
 	}
 	rotAt(t, path, child, 4, []byte{0xFF, 0xFF}) // the leaf's restart count, past its content: the parse refuses
 	rep := lenientDrop(t, db, "a")
-	if len(rep.Faults) != 1 || rep.Faults[0].Page != child || rep.Faults[0].Units != 0 || rep.SkippedUnits != 0 {
+	if len(rep.Faults) != 1 || rep.Faults[0].Page != uint64(child) || rep.Faults[0].Units != 0 || rep.SkippedUnits != 0 {
 		t.Fatalf("the report = %+v, want the malformed leaf %d once with no units", rep, child)
 	}
 	deadline := time.Now().Add(10 * time.Second)

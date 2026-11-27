@@ -1,8 +1,6 @@
 package pager
 
 import (
-	"errors"
-
 	"github.com/greatliontech/pando/internal/node"
 )
 
@@ -153,14 +151,14 @@ func (p *Pager) openWindow(id node.UnitID, n int) ([]byte, error) {
 	return p.m[off:end], nil
 }
 
-var (
+const (
 	// errWindowBeyondMax refuses a window past MaxSize; the caller falls
 	// back to the slab path, whose own frontier check fails the commit
 	// with the canonical error.
-	errWindowBeyondMax = errors.New("pager: window beyond MaxSize")
+	errWindowBeyondMax Error = "pager: window beyond MaxSize"
 	// errWindowMisaligned refuses a window whose range is not
 	// OS-page-aligned: mprotect would round it outward over neighbours.
-	errWindowMisaligned = errors.New("pager: window not OS-page-aligned")
+	errWindowMisaligned Error = "pager: window not OS-page-aligned"
 )
 
 // closeWindows protects every window opened at or after batch

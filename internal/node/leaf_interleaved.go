@@ -238,24 +238,6 @@ func ivlRestartView(p []byte, off int) (e Entry, next int) {
 	return e, pos + vl
 }
 
-// ivlDeltaView decodes the delta entry at off: shared length, unshared
-// bytes, the value view, and the next offset.
-func ivlDeltaView(p []byte, off int) (s int, uns []byte, val []byte, ve *ExtentRef, next int) {
-	flags := p[off]
-	s = int(le.Uint16(p[off+1:]))
-	u := int(le.Uint16(p[off+3:]))
-	vl := int(le.Uint32(p[off+5:]))
-	uns = p[off+9 : off+9+u]
-	pos := off + 9 + u
-	if flags&entryValExt != 0 {
-		r := getValExt(p[pos:])
-		ve = &r
-	} else {
-		val = p[pos : pos+vl]
-	}
-	return s, uns, val, ve, pos + vl
-}
-
 // ivlCmpRestart orders the restart entry at off against a full probe
 // key, bounding the entry to [lo, lim): ok=false when the entry does
 // not lie there.
@@ -411,8 +393,8 @@ func (l LeafInterleaved) Search(c *Config, page []byte, key []byte, kb *[]byte, 
 // DecodeAll walks every entry in order; views and ref pointers are
 // valid only until the next sink call. Overflow keys surface resident
 // bytes plus their reference. The loop is hand-flattened and mirrors
-// ivlRestartView/ivlDeltaView — keep the offset arithmetic in sync
-// (the round-trip tests pin the two against each other): this is the
+// ivlRestartView and the delta wire layout — keep the offset arithmetic in
+// sync (the round-trip tests pin the two against each other): this is the
 // rebuild and scan workhorse, and per-entry helper calls measured as a
 // parity regression against the spike.
 func (l LeafInterleaved) DecodeAll(c *Config, page []byte, kb *[]byte, sink func(k, v []byte, ke *KeyExtentRef, ve *ExtentRef)) error {

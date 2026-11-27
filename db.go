@@ -17,10 +17,20 @@ import (
 
 // UnitSize is the store's fixed 4096-byte allocation unit (Stats.*Units,
 // CompactStep/DefragStep budgets, and TreeConfig.NodeSizeExp base).
-const UnitSize = node.UnitSize
+const UnitSize = 4096
+
+var (
+	_ [UnitSize - node.UnitSize]struct{}
+	_ [node.UnitSize - UnitSize]struct{}
+)
+
+// errSentinel is an immutable public sentinel error for pando-tier refusals.
+type errSentinel string
+
+func (e errSentinel) Error() string { return string(e) }
 
 // ErrClosed reports an operation on a closed database.
-var ErrClosed = errors.New("pando: database closed")
+const ErrClosed errSentinel = "pando: database closed"
 
 // ErrFaulted wraps every refusal after a barrier failed — a
 // checkpoint's in anchored sync, a slot barrier in either mode: the
@@ -194,11 +204,22 @@ type Options struct {
 	ReadOnly bool
 }
 
-// MapHints are opt-in, advisory memory-mapping hints: Populate trades
-// open latency for fault-free first reads (the cold-start scan shape);
-// Cold releases page-cache pressure early at close. Silently ignored
-// where the platform, kernel, or build lacks support.
-type MapHints = pager.MapHints
+// MapHints are opt-in, advisory memory-mapping hints on the shared read
+// mapping. All are advisory: a platform, kernel, or build without the
+// capability ignores them silently — correctness never depends on a hint
+// landing.
+type MapHints struct {
+	// Populate pages the mapping in up to the recovered high-water mark at
+	// open ahead of first access, trading open latency for fault-free first
+	// reads (the cold-start scan shape).
+	Populate bool
+	// Cold advises the mapped pages unlikely-to-be-needed at close, releasing
+	// page-cache pressure early on shutdown.
+	Cold bool
+	// Prefetch advises large extent runs (runs of at least four units) before
+	// they are read.
+	Prefetch bool
+}
 
 // DB is one open database: many concurrent snapshot readers, one
 // serialized write path with group commit.
@@ -450,7 +471,7 @@ func pagerOptions(path string, opt Options, vfs pager.VFS) (pager.Options, error
 		Anchored:      opt.Anchored,
 		ReadOnly:      opt.ReadOnly,
 		NoFullFsync:   opt.NoFullFsync,
-		Hints:         opt.Hints,
+		Hints:         pager.MapHints(opt.Hints),
 		VFS:           vfs,
 		Windows:       windows,
 		CrossProcess:  crossProc,

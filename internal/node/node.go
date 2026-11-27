@@ -391,19 +391,14 @@ func DeriveInlineT(c *Config) int {
 	t := 1 << 30
 	leafUsable := c.contentEnd() - c.contentStart()
 	switch c.LeafType {
-	case PageLeafInterleaved:
-		if v := leafUsable/2 - (7 + 12 + 16 + restartSize); v < t {
-			t = v
-		}
 	case PageLeafSegregated:
 		if v := leafUsable/2 - (5 + 12 + 16 + restartSize); v < t {
 			t = v
 		}
 	default:
+		// PageLeafInterleaved (and undeclared leaf layouts) bind at 7 header bytes
+		// per restart entry, strictly tighter than PageLeafSegregated's 5.
 		if v := leafUsable/2 - (7 + 12 + 16 + restartSize); v < t {
-			t = v
-		}
-		if v := leafUsable/2 - (5 + 12 + 16 + restartSize); v < t {
 			t = v
 		}
 	}
@@ -421,10 +416,9 @@ func DeriveInlineT(c *Config) int {
 			t = v
 		}
 	default:
+		// Plain branch's 24-byte per-entry overhead strictly dominates segregated
+		// branch's 23-byte per-entry overhead; segbHeapMax still caps >32 KiB nodes.
 		if v := branchUsable/2 - (12 + 8 + plainDirEntry); v < t {
-			t = v
-		}
-		if v := (branchUsable-2)/2 - (12 + 8 + 2); v < t {
 			t = v
 		}
 		if v := segbHeapMax/2 - keyExtSize; v < t {

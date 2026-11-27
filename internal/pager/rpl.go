@@ -1015,13 +1015,6 @@ func (p *Pager) poolExcise(lo, hi node.UnitID, removed func(first node.UnitID, n
 	p.poolLo, p.poolDeadN = 0, 0
 }
 
-// poolNormed normalizes and returns the whole pool — the savepoint
-// capture, so a restore re-establishes the invariant by copy.
-func (p *Pager) poolNormed() []freeRun {
-	p.poolNorm()
-	return p.freePool
-}
-
 // poolReset empties the pool and its invariant metadata — batch
 // adoption, abort, and test resets share it (hand-spelled variants
 // of this once diverged). Backing capacity up to 4096 runs is retained

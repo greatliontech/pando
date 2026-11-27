@@ -2,7 +2,6 @@ package tree
 
 import (
 	"bytes"
-	"errors"
 	"fmt"
 
 	"github.com/greatliontech/pando/internal/node"
@@ -32,7 +31,7 @@ func (f *suffixFilter) set(w int, lo, hi []byte) error {
 		return nil
 	}
 	if w == 0 {
-		return errors.New("tree: SetSuffixBounds requires SuffixWidth > 0")
+		return Error("tree: SetSuffixBounds requires SuffixWidth > 0")
 	}
 	if lo != nil && len(lo) != w {
 		return fmt.Errorf("tree: suffix min length %d != SuffixWidth %d", len(lo), w)

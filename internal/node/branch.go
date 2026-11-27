@@ -110,11 +110,3 @@ func gatePrefix(key, prefix []byte) int {
 	}
 	return 0
 }
-
-// sharedPrefix is the byte prefix common to the first n sorted separators.
-func sharedPrefix(ps []Sep, n int) int {
-	if n < 2 {
-		return 0
-	}
-	return lcp(ps[0].Key, ps[n-1].Key)
-}

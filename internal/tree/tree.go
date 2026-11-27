@@ -29,7 +29,7 @@ const ErrCorrupt = node.ErrStructure
 // leader, so a mutation that escaped the intent path fails loudly
 // here instead of landing under a worker root that is never
 // published.
-var ErrReadOnly = errors.New("tree: read-only view")
+const ErrReadOnly Error = "tree: read-only view"
 
 // writable is the one read-only guard: nil on a handle built as a
 // writer, ErrReadOnly on a reader. Every entry point that writes
@@ -49,7 +49,7 @@ func (t *Tree) writable() error {
 // ErrPoisoned reports an operation on a tree whose write state is
 // abort-only: an earlier mutating operation failed mid-flight and the
 // only sound continuation is rolling the batch back.
-var ErrPoisoned = errors.New("tree: write state poisoned, abort-only")
+const ErrPoisoned Error = "tree: write state poisoned, abort-only"
 
 // maxDepth bounds descent so a pointer cycle in corrupt input terminates
 // as an error. A tree of this depth cannot arise: fanout is at least two

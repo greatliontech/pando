@@ -10,6 +10,17 @@ import (
 	"github.com/greatliontech/pando/internal/node"
 )
 
+// DefragTarget returns the top-scoring pack-worthy window of size `window`
+// for single-window chooser assertions in tests.
+func (p *Pager) DefragTarget(window int) (lo node.UnitID, free int, ok bool) {
+	var outBuf [1]node.UnitRange
+	ws, free0 := p.defragTargetsInto(outBuf[:0], window, 1)
+	if len(ws) == 0 {
+		return 0, 0, false
+	}
+	return ws[0].Lo, free0, true
+}
+
 // churn runs one allocate-retire commit: allocates a fresh root page,
 // retires the given ids, commits, publishes. Returns the new page.
 func churn(t *testing.T, p *Pager, retire ...node.UnitID) node.UnitID {

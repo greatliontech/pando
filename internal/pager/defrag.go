@@ -25,27 +25,6 @@ import (
 // entry, and the window becomes legitimately re-packable when its
 // pages fragment again.
 
-// DefragTarget scans the reclaimable landscape — the free pool plus
-// every eligible listed entry at or after the cursor — and returns
-// the aligned window of `window` pages with the most reclaimable
-// pages that is still worth packing: at least half the window
-// reclaimable (the relocation cost is the window's live count, the
-// payoff its size — below half, the step moves more than it packs;
-// the reviewed degenerate case spent 62 relocations for a 2-page
-// payoff), not already wholly reclaimable (nothing to do), not on
-// the packed ledger, and containing no retired-page-log chain page
-// (chain pages belong to no tree; a window holding one can never
-// fully vacate through tree relocation). Pin-blocked entries count
-// as unavailable, not reclaimable. Write-path callers only.
-func (p *Pager) DefragTarget(window int) (lo node.UnitID, free int, ok bool) {
-	var outBuf [1]node.UnitRange
-	ws, free0 := p.defragTargetsInto(outBuf[:0], window, 1)
-	if len(ws) == 0 {
-		return 0, 0, false
-	}
-	return ws[0].Lo, free0, true
-}
-
 // defragScan builds the per-window reclaimable histogram into p.defragCounts
 // and returns the slice and total in ONE pass over the pool and eligible
 // listed entries using O(spanned_windows) range arithmetic.

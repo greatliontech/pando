@@ -163,16 +163,10 @@ func (p *Pager) SnapshotPublish(store func(*Snap)) *Snap {
 	return s
 }
 
-// drainSnaps pops unpinned snapshots from the epoch list's head. The
+// drainSnapsLocked pops unpinned snapshots from the epoch list. The
 // newest entry stays: revalidation succeeds against it, so a pin may
 // land there at any moment — harmless for the floor (its seq is never
 // below the anchor) but wrong to forget.
-func (p *Pager) drainSnaps() {
-	p.snapsMu.Lock()
-	defer p.snapsMu.Unlock()
-	p.drainSnapsLocked()
-}
-
 func (p *Pager) drainSnapsLocked() {
 	// Every unpinned entry except the newest is dropped — interior
 	// ones included. Under the validated-pin protocol
@@ -254,13 +248,6 @@ func (p *Pager) PinStats() (pins uint64, states uint64, oldest uint64) {
 func (p *Pager) LivePins() bool {
 	_, states, _ := p.PinStats()
 	return states > 0
-}
-
-// anchorSeq reads the anchor under the same lock as every floor scan.
-func (p *Pager) anchorSeq() uint64 {
-	p.snapsMu.Lock()
-	defer p.snapsMu.Unlock()
-	return p.anchor
 }
 
 // reclaimGate reads the anchor and the live pinned seqs in ONE lock

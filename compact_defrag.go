@@ -154,12 +154,12 @@ func relocateAll(tx *Tx, names []string, lo, hi node.UnitID, budget int, canAllo
 
 // DefragReport is one defragmentation slice's outcome.
 type DefragReport struct {
-	Windows     int           // windows the ACTIVE circuit targets; 0 = no circuit and no pack-worthy window
-	Moved       int           // live units vacated by this slice
-	Packed      int           // units re-entered unified at circuit completion
-	Marked      int           // windows verified wholly reclaimable and ledgered at completion
-	Chosen      []node.UnitID // window start unit ids, set on the circuit-STARTING slice only
-	CircuitDone bool          // this slice completed the circuit
+	Windows     int      // windows the ACTIVE circuit targets; 0 = no circuit and no pack-worthy window
+	Moved       int      // live units vacated by this slice
+	Packed      int      // units re-entered unified at circuit completion
+	Marked      int      // windows verified wholly reclaimable and ledgered at completion
+	Chosen      []uint64 // window start unit ids, set on the circuit-STARTING slice only
+	CircuitDone bool     // this slice completed the circuit
 }
 
 type defragCircuit struct {
@@ -246,7 +246,7 @@ func (db *DB) defragStep(budget int, cadenced, accelerated bool) (DefragReport, 
 			db.p.SetCircuitExclusions(wins)
 			db.defrag = c
 			for _, w := range wins {
-				rep.Chosen = append(rep.Chosen, w.Lo)
+				rep.Chosen = append(rep.Chosen, uint64(w.Lo))
 			}
 		}
 		c := db.defrag

@@ -6,6 +6,19 @@ import (
 	"github.com/greatliontech/pando/internal/node"
 )
 
+// poolNormed normalizes and returns the canonical free-pool slice for test assertions.
+func (p *Pager) poolNormed() []freeRun {
+	p.poolNorm()
+	return p.freePool
+}
+
+// anchorSeq reads the durable anchor seq under snapsMu for test assertions.
+func (p *Pager) anchorSeq() uint64 {
+	p.snapsMu.Lock()
+	defer p.snapsMu.Unlock()
+	return p.anchor
+}
+
 // TestMarkerWireRoundTrip pins the CONSUMED-marker wire form
 // (REQ-reclaim-log): the discriminator bit rides the count, the
 // target's retire seq rides the alloc field, decode accepts a valid

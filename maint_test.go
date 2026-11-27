@@ -238,7 +238,7 @@ func TestScrubCleanAndCorrupt(t *testing.T) {
 	// (interleaved) registry.
 	ps := 4096
 	corrupted, runsCorrupted := 0, 0
-	sidecarIDs := map[node.UnitID]bool{}
+	sidecarIDs := map[uint64]bool{}
 	for off := 2 * ps; off+ps <= len(raw); off += ps {
 		switch node.TypeOf(raw[off : off+ps]) {
 		case (node.LeafSegregated{}).Type():
@@ -251,7 +251,7 @@ func TestScrubCleanAndCorrupt(t *testing.T) {
 			// retired copies also carry the type byte and may not be
 			// reachable — flipping all guarantees a reachable hit).
 			raw[off+100] ^= 0xFF
-			sidecarIDs[node.UnitID(off/ps)] = true
+			sidecarIDs[uint64(off/ps)] = true
 		case node.PageOverflowHead:
 			// Flip a CONTENT byte in the follower: the run digest,
 			// not the head's page digest, must catch it.
@@ -335,11 +335,11 @@ func TestScrubCatchesOverflowHeadRot(t *testing.T) {
 				t.Fatal(err)
 			}
 			ps := 4096
-			heads := map[node.UnitID]bool{}
+			heads := map[uint64]bool{}
 			for off := 2 * ps; off+ps <= len(raw); off += ps {
 				if node.TypeOf(raw[off:off+ps]) == node.PageOverflowHead {
 					raw[off+flip.off] ^= 0xFF
-					heads[node.UnitID(off/ps)] = true
+					heads[uint64(off/ps)] = true
 				}
 			}
 			if len(heads) < bigs {
@@ -1148,17 +1148,17 @@ func TestScrubRejectsARegistryLeafRottedAfterOpen(t *testing.T) {
 			if err != nil {
 				t.Fatalf("scrub returned %v: the pass did not continue past the rotten leaf", err)
 			}
-			byPage := map[node.UnitID][]error{}
+			byPage := map[uint64][]error{}
 			for _, f := range rep.Faults {
 				byPage[f.Page] = append(byPage[f.Page], f.Err)
 			}
-			if len(rep.Faults) != 2 || len(byPage[rotten]) != 1 || len(byPage[laterRoot]) != 1 {
+			if len(rep.Faults) != 2 || len(byPage[uint64(rotten)]) != 1 || len(byPage[uint64(laterRoot)]) != 1 {
 				t.Fatalf("faults %v: want exactly the rotten leaf %d (its records unverified) and the later tree %q's root %d", rep.Faults, rotten, laterName, laterRoot)
 			}
-			if msg := byPage[rotten][0].Error(); !strings.Contains(msg, "records unverified") || !strings.Contains(msg, "none served") {
+			if msg := byPage[uint64(rotten)][0].Error(); !strings.Contains(msg, "records unverified") || !strings.Contains(msg, "none served") {
 				t.Fatalf("the rotten leaf's fault = %q, want its records reported unverified and unserved", msg)
 			}
-			if err := byPage[laterRoot][0]; !errors.Is(err, pager.ErrPageDigest) || !errors.Is(err, ErrCorrupt) || !errors.Is(err, ErrDigest) {
+			if err := byPage[uint64(laterRoot)][0]; !errors.Is(err, pager.ErrPageDigest) || !errors.Is(err, ErrCorrupt) || !errors.Is(err, ErrDigest) {
 				t.Fatalf("the later tree's root fault = %v, want the digest fault under the public verdict", err)
 			}
 			// The unreadable leaf's own unit is not verified (its frame
@@ -1185,7 +1185,7 @@ func TestScrubRejectsARegistryLeafRottedAfterOpen(t *testing.T) {
 		if !errors.Is(err, tree.ErrRootRejected) || !errors.Is(err, pager.ErrPageDigest) {
 			t.Fatalf("scrub over a rotted registry root = %v, want the root rejected with its digest fault", err)
 		}
-		if len(rep.Faults) != 1 || rep.Faults[0].Page != root || rep.Units != 1 {
+		if len(rep.Faults) != 1 || rep.Faults[0].Page != uint64(root) || rep.Units != 1 {
 			t.Fatalf("faults %v, units %d: want the root's fault alone and no tree verified through it", rep.Faults, rep.Units)
 		}
 	})
@@ -1406,7 +1406,7 @@ func TestScrubRejectsAnInteriorBranchRottedAfterOpen(t *testing.T) {
 	if err != nil {
 		t.Fatalf("scrub returned %v: the pass did not continue past the rotten branch", err)
 	}
-	if len(rep.Faults) != 1 || rep.Faults[0].Page != interior || !errors.Is(rep.Faults[0].Err, pager.ErrPageDigest) {
+	if len(rep.Faults) != 1 || rep.Faults[0].Page != uint64(interior) || !errors.Is(rep.Faults[0].Err, pager.ErrPageDigest) {
 		t.Fatalf("faults %v: want exactly the rotten branch %d's digest fault", rep.Faults, interior)
 	}
 	// The rotten branch's own frame is counted (it reached the
@@ -1473,7 +1473,7 @@ func TestScrubRejectsASidecarRottedAfterOpen(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if len(rep.Faults) != 1 || rep.Faults[0].Page != head {
+			if len(rep.Faults) != 1 || rep.Faults[0].Page != uint64(head) {
 				t.Fatalf("faults %v: want exactly the rotten chain head %d's", rep.Faults, head)
 			}
 			// The rejected head is counted (it reached the verdict); the

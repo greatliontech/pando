@@ -5,11 +5,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"maps"
+	"os"
 	"path/filepath"
 	"reflect"
 	"runtime"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -821,10 +826,160 @@ func FuzzStrategyConfigAndWalkCompleteness(f *testing.F) {
 // amortizer axis, BranchBuffered, with non-buffered branches rejecting/clearing
 // buffer knobs).
 func TestPublicSurfaceNoMergeAndSingleAmortizer(t *testing.T) {
-	// 1. Struct fields across all exported configuration and report types
-	// must carry zero function/callback fields (REQ-core-no-merge).
+	// Compile-time proof that every exported sentinel and constant in package
+	// pando is an immutable Go constant (never a mutable `var`).
+	const (
+		_ = UnitSize
+		_ = ErrClosed
+		_ = ErrFaulted
+		_ = ErrCorrupt
+		_ = ErrDigest
+		_ = ErrStructure
+		_ = ErrLocked
+		_ = ErrNoSpace
+		_ = ErrMaxSize
+		_ = ErrInvalidKey
+		_ = ErrReadersFull
+		_ = ErrReadOnly
+		_ = ErrOutOfScope
+		_ = ErrSnapshotClosed
+		_ = ErrTreeNotFound
+		_ = ErrTreeExists
+		_ = ErrUnsorted
+	)
+
+	// 1. Struct fields across all exported configuration, report, and handle
+	// types must carry zero function/callback fields (REQ-core-no-merge), and
+	// no exported type, promoted field, method signature, or package function
+	// may expose an unexported named type or any internal/* package type.
 	errInterface := reflect.TypeFor[error]()
 	ctxInterface := reflect.TypeFor[context.Context]()
+	allowedPkgPaths := map[string]bool{
+		"":                                true,
+		"context":                         true,
+		"time":                            true,
+		"github.com/greatliontech/pando":  true,
+	}
+	visitedTypes := map[reflect.Type]bool{}
+	var checkPublicPkgPath func(where string, rt reflect.Type)
+	checkPublicPkgPath = func(where string, rt reflect.Type) {
+		if rt == nil || visitedTypes[rt] {
+			return
+		}
+		visitedTypes[rt] = true
+		pkg := rt.PkgPath()
+		if !allowedPkgPaths[pkg] {
+			t.Fatalf("%s exposes non-public package type %s (PkgPath=%q)", where, rt, pkg)
+		}
+		if pkg != "" && !token.IsExported(rt.Name()) {
+			t.Fatalf("%s exposes unexported named type %s (PkgPath=%q)", where, rt, pkg)
+		}
+		switch rt.Kind() {
+		case reflect.Pointer, reflect.Slice, reflect.Array, reflect.Chan:
+			checkPublicPkgPath(where, rt.Elem())
+		case reflect.Map:
+			checkPublicPkgPath(where+"[key]", rt.Key())
+			checkPublicPkgPath(where+"[val]", rt.Elem())
+		case reflect.Func:
+			for i := 0; i < rt.NumIn(); i++ {
+				checkPublicPkgPath(fmt.Sprintf("%s.in[%d]", where, i), rt.In(i))
+			}
+			for i := 0; i < rt.NumOut(); i++ {
+				checkPublicPkgPath(fmt.Sprintf("%s.out[%d]", where, i), rt.Out(i))
+			}
+		case reflect.Interface:
+			for i := 0; i < rt.NumMethod(); i++ {
+				im := rt.Method(i)
+				checkPublicPkgPath(where+"."+im.Name, im.Type)
+			}
+		case reflect.Struct:
+			if pkg == "" || pkg == "github.com/greatliontech/pando" {
+				prefix := where
+				if rt.Name() != "" {
+					prefix = rt.Name()
+				}
+				for _, sf := range reflect.VisibleFields(rt) {
+					if sf.IsExported() {
+						checkPublicPkgPath(prefix+"."+sf.Name, sf.Type)
+					}
+				}
+			}
+		}
+	}
+
+	checkNoCallback := func(where string, root reflect.Type, allowIface reflect.Type) {
+		seen := map[reflect.Type]bool{}
+		var walk func(at string, rt reflect.Type)
+		walk = func(at string, rt reflect.Type) {
+			if rt == nil || seen[rt] {
+				return
+			}
+			seen[rt] = true
+			if rt.Kind() == reflect.Func || (rt.Kind() == reflect.Interface && rt != allowIface) {
+				t.Fatalf("%s has callback/interface type %s (violates REQ-core-no-merge)", at, rt)
+			}
+			switch rt.Kind() {
+			case reflect.Pointer, reflect.Slice, reflect.Array, reflect.Chan:
+				walk(at, rt.Elem())
+			case reflect.Map:
+				walk(at+"[key]", rt.Key())
+				walk(at+"[val]", rt.Elem())
+			case reflect.Struct:
+				if rt.PkgPath() == "" || rt.PkgPath() == "github.com/greatliontech/pando" {
+					for _, sf := range reflect.VisibleFields(rt) {
+						if sf.IsExported() {
+							walk(at+"."+sf.Name, sf.Type)
+						}
+					}
+				}
+			}
+		}
+		walk(where, root)
+	}
+
+	checkAllowedClosure := func(where string, fn reflect.Type) {
+		for i := 0; i < fn.NumIn(); i++ {
+			checkNoCallback(fmt.Sprintf("%s.in[%d]", where, i), fn.In(i), ctxInterface)
+		}
+		for r := 0; r < fn.NumOut(); r++ {
+			checkNoCallback(fmt.Sprintf("%s.out[%d]", where, r), fn.Out(r), errInterface)
+		}
+	}
+
+	// 2. Exported methods on all exported types may accept func parameters
+	// ONLY on the single trailing closure of transaction methods (View, Update,
+	// UpdateScoped) and sorted stream bulk replacement (Tree.Load) — never a
+	// merge or value-combining callback.
+	allowedFuncMethods := map[string]bool{
+		"*pando.DB.View":         true,
+		"*pando.DB.Update":       true,
+		"*pando.DB.UpdateScoped": true,
+		"*pando.Snapshot.View":   true,
+		"*pando.Tree.Load":       true,
+	}
+	checkMethodSet := func(pt reflect.Type) {
+		for i := 0; i < pt.NumMethod(); i++ {
+			m := pt.Method(i)
+			mt := m.Type
+			key := pt.String() + "." + m.Name
+			for p := 1; p < mt.NumIn(); p++ {
+				in := mt.In(p)
+				at := fmt.Sprintf("%s.in[%d]", key, p)
+				checkPublicPkgPath(at, in)
+				if allowedFuncMethods[key] && p == mt.NumIn()-1 && in.Kind() == reflect.Func {
+					checkAllowedClosure(at, in)
+				} else {
+					checkNoCallback(at, in, ctxInterface)
+				}
+			}
+			for r := 0; r < mt.NumOut(); r++ {
+				out := mt.Out(r)
+				checkPublicPkgPath(fmt.Sprintf("%s.out[%d]", key, r), out)
+				checkNoCallback(fmt.Sprintf("%s.out[%d]", key, r), out, errInterface)
+			}
+		}
+	}
+
 	dataTypes := []reflect.Type{
 		reflect.TypeFor[Options](),
 		reflect.TypeFor[CrossProcessOptions](),
@@ -841,26 +996,22 @@ func TestPublicSurfaceNoMergeAndSingleAmortizer(t *testing.T) {
 		reflect.TypeFor[DropReport](),
 		reflect.TypeFor[DropFault](),
 	}
+	enumTypes := []reflect.Type{
+		reflect.TypeFor[WindowPolicy](),
+		reflect.TypeFor[LeafLayout](),
+		reflect.TypeFor[BranchLayout](),
+		reflect.TypeFor[DrainPolicy](),
+	}
 	for _, rt := range dataTypes {
-		for i := 0; i < rt.NumField(); i++ {
-			sf := rt.Field(i)
-			if sf.Type.Kind() == reflect.Func || (sf.Type.Kind() == reflect.Interface && sf.Type != errInterface) {
-				t.Fatalf("%s.%s has callback/interface type %s (violates REQ-core-no-merge)", rt.Name(), sf.Name, sf.Type)
-			}
-		}
+		checkPublicPkgPath(rt.Name(), rt)
+		checkNoCallback(rt.Name(), rt, errInterface)
+		checkMethodSet(reflect.PointerTo(rt))
+	}
+	for _, et := range enumTypes {
+		checkPublicPkgPath(et.Name(), et)
+		checkMethodSet(reflect.PointerTo(et))
 	}
 
-	// 2. Exported methods on DB, Snapshot, Tx, Tree, and Cursor may accept
-	// func parameters ONLY on transaction closures (View, Update, UpdateScoped)
-	// and sorted stream bulk replacement (Tree.Load) — never a merge or
-	// value-combining callback.
-	allowedFuncMethods := map[string]bool{
-		"*pando.DB.View":         true,
-		"*pando.DB.Update":       true,
-		"*pando.DB.UpdateScoped": true,
-		"*pando.Snapshot.View":   true,
-		"*pando.Tree.Load":       true,
-	}
 	handleTypes := []reflect.Type{
 		reflect.TypeFor[*DB](),
 		reflect.TypeFor[*Snapshot](),
@@ -869,19 +1020,93 @@ func TestPublicSurfaceNoMergeAndSingleAmortizer(t *testing.T) {
 		reflect.TypeFor[*Cursor](),
 	}
 	for _, ht := range handleTypes {
-		for i := 0; i < ht.NumMethod(); i++ {
-			m := ht.Method(i)
-			mt := m.Type
-			hasFunc := false
-			for p := 1; p < mt.NumIn(); p++ {
-				in := mt.In(p)
-				if in.Kind() == reflect.Func || (in.Kind() == reflect.Interface && in != ctxInterface) {
-					hasFunc = true
-				}
+		checkPublicPkgPath(ht.Elem().Name(), ht.Elem())
+		checkNoCallback(ht.Elem().Name(), ht.Elem(), errInterface)
+		checkMethodSet(ht)
+	}
+	allowedFuncPkgFuncs := map[string]bool{
+		"Create":       true,
+		"OpenOrCreate": true,
+	}
+	pkgFuncs := map[string]reflect.Type{
+		"Open":         reflect.TypeOf(Open),
+		"Create":       reflect.TypeOf(Create),
+		"OpenOrCreate": reflect.TypeOf(OpenOrCreate),
+		"PrefixEnd":    reflect.TypeOf(PrefixEnd),
+	}
+	for name, ft := range pkgFuncs {
+		checkPublicPkgPath("pando."+name, ft)
+		for p := 0; p < ft.NumIn(); p++ {
+			in := ft.In(p)
+			at := fmt.Sprintf("pando.%s.in[%d]", name, p)
+			if allowedFuncPkgFuncs[name] && p == ft.NumIn()-1 && in.Kind() == reflect.Func {
+				checkAllowedClosure(at, in)
+			} else {
+				checkNoCallback(at, in, ctxInterface)
 			}
-			key := ht.String() + "." + m.Name
-			if hasFunc && !allowedFuncMethods[key] {
-				t.Fatalf("unexpected callback/interface parameter on %s (%s)", key, mt)
+		}
+		for r := 0; r < ft.NumOut(); r++ {
+			checkNoCallback(fmt.Sprintf("pando.%s.out[%d]", name, r), ft.Out(r), errInterface)
+		}
+	}
+
+	// Parse root package non-test .go files to verify that:
+	//  - every exported TypeSpec in package pando is covered above and is not a type alias;
+	//  - every exported top-level FuncDecl in package pando is covered above;
+	//  - zero exported top-level `var` declarations exist (all sentinels must be `const`).
+	inspectedTypes := map[string]bool{}
+	for _, rt := range dataTypes {
+		inspectedTypes[rt.Name()] = true
+	}
+	for _, et := range enumTypes {
+		inspectedTypes[et.Name()] = true
+	}
+	for _, ht := range handleTypes {
+		inspectedTypes[ht.Elem().Name()] = true
+	}
+	entries, err := os.ReadDir(".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fset := token.NewFileSet()
+	for _, de := range entries {
+		name := de.Name()
+		if de.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		af, err := parser.ParseFile(fset, name, nil, 0)
+		if err != nil {
+			t.Fatalf("parse %s: %v", name, err)
+		}
+		for _, decl := range af.Decls {
+			switch d := decl.(type) {
+			case *ast.GenDecl:
+				for _, spec := range d.Specs {
+					switch s := spec.(type) {
+					case *ast.TypeSpec:
+						if !s.Name.IsExported() {
+							continue
+						}
+						if s.Assign.IsValid() {
+							t.Fatalf("%s: exported type %s is a type alias; define public types directly in package pando", name, s.Name.Name)
+						}
+						if !inspectedTypes[s.Name.Name] {
+							t.Fatalf("%s: exported type %s missing from TestPublicSurfaceNoMergeAndSingleAmortizer reflect list", name, s.Name.Name)
+						}
+					case *ast.ValueSpec:
+						if d.Tok == token.VAR {
+							for _, id := range s.Names {
+								if id.IsExported() {
+									t.Fatalf("%s: exported var %s must be an immutable const", name, id.Name)
+								}
+							}
+						}
+					}
+				}
+			case *ast.FuncDecl:
+				if d.Recv == nil && d.Name.IsExported() && pkgFuncs[d.Name.Name] == nil {
+					t.Fatalf("%s: exported function %s missing from TestPublicSurfaceNoMergeAndSingleAmortizer pkgFuncs", name, d.Name.Name)
+				}
 			}
 		}
 	}

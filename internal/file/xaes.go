@@ -5,7 +5,6 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/binary"
-	"errors"
 	"fmt"
 	"sync"
 
@@ -48,14 +47,14 @@ func (e SentinelError) Error() string { return string(e) }
 // It is a configuration error and never wraps node.ErrCorrupt.
 const ErrInvalidKey SentinelError = "pando: invalid encryption key"
 
-var (
+const (
 	// ErrTamperedMeta reports an outer-digest-valid meta slot pair that fails
 	// encryption-mode parity, StoreID/salt consistency, or XAES-256-GCM
 	// authentication after key verification.
-	ErrTamperedMeta = errors.New("file: meta slot authentication or store-id consistency failed")
+	ErrTamperedMeta SentinelError = "file: meta slot authentication or store-id consistency failed"
 
 	// ErrAuthFailed reports an XAES-256-GCM frame or overflow-body authentication failure.
-	ErrAuthFailed = errors.New("file: ciphertext authentication failed")
+	ErrAuthFailed SentinelError = "file: ciphertext authentication failed"
 )
 
 const keyCheckDomain = "pando-v1-keycheck"

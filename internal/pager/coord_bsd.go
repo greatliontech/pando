@@ -150,7 +150,7 @@ func (c *Coordinator) initPlatform(nonce uint64, ensureDir bool) error {
 			return err
 		}
 		if !st.IsDir() {
-			return errors.New("pager: coordinator readers path is not a directory")
+			return Error("pager: coordinator readers path is not a directory")
 		}
 	}
 	alivePath := filepath.Join(dir, ".alive")
@@ -172,7 +172,7 @@ func (c *Coordinator) initPlatform(nonce uint64, ensureDir bool) error {
 		if serr != nil {
 			return serr
 		}
-		return errors.New("pager: coordinator readers sentinel unlinked")
+		return Error("pager: coordinator readers sentinel unlinked")
 	}
 	if ensureDir {
 		pf, perr := os.OpenFile(filepath.Join(dir, ".probe"), os.O_RDWR|os.O_CREATE, 0o644)

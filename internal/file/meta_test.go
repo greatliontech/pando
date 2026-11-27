@@ -165,7 +165,7 @@ func TestEncodeMetaFieldOffsets(t *testing.T) {
 	}
 	buf := mkSlot(m)
 	le := binary.LittleEndian
-	if !bytes.Equal(buf[0:8], magic[:]) {
+	if !bytes.Equal(buf[0:8], []byte{'p', 'a', 'n', 'd', 'o', 0, 'd', 'b'}) || le.Uint64(buf[0:8]) != magicLE {
 		t.Fatal("the magic did not land at [0:8]")
 	}
 	if le.Uint32(buf[8:]) != m.Version || le.Uint32(buf[12:]) != m.UnitSize ||

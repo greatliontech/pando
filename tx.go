@@ -1,7 +1,6 @@
 package pando
 
 import (
-	"errors"
 	"fmt"
 	"slices"
 
@@ -11,11 +10,11 @@ import (
 
 // ErrReadOnly reports a mutation attempted through a read-only transaction
 // or read-only database handle, or a creation requested with Options.ReadOnly.
-var ErrReadOnly = errors.New("pando: read-only transaction")
+const ErrReadOnly errSentinel = "pando: read-only transaction"
 
 // ErrOutOfScope reports a write to a tree outside the update's
 // declared scope.
-var ErrOutOfScope = errors.New("pando: tree outside the update's declared write scope")
+const ErrOutOfScope errSentinel = "pando: tree outside the update's declared write scope"
 
 // Tx is one transaction: read-only over a pinned snapshot (View) or the
 // write path's serialized batch state (Update). Not safe for concurrent
@@ -352,7 +351,7 @@ func (tx *Tx) DropTree(name string) error {
 
 // DropFault is one fault a lenient drop could not vouch for.
 type DropFault struct {
-	Page  node.UnitID
+	Page  uint64
 	Units int
 	Err   error
 }
@@ -376,7 +375,7 @@ func (tx *Tx) DropTreeLenient(name string) (DropReport, error) {
 		return rep, err
 	}
 	err = h.t.DropLenient(func(id node.UnitID, units int, err error) {
-		rep.Faults = append(rep.Faults, DropFault{Page: id, Units: units, Err: err})
+		rep.Faults = append(rep.Faults, DropFault{Page: uint64(id), Units: units, Err: err})
 		rep.SkippedUnits += units
 	})
 	if err != nil {

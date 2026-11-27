@@ -284,10 +284,10 @@ func testDefragConvergesQuiescent(t *testing.T, keys int) {
 			t.Fatalf("slice %d exceeded its budget: moved %d > 64", i, rep.Moved)
 		}
 		for _, lo := range rep.Chosen {
-			if marked[uint64(lo)] {
+			if marked[lo] {
 				t.Fatalf("slice %d: circuit re-chose window %d after a completed pack marked it — packs are being dismantled", i, lo)
 			}
-			chosenThisCircuit = append(chosenThisCircuit, uint64(lo))
+			chosenThisCircuit = append(chosenThisCircuit, lo)
 		}
 		if rep.CircuitDone {
 			// Conservative attribution: when every chosen window was
@@ -1006,7 +1006,7 @@ func TestCloseClearsInFlightDefragCircuitAndScrubMalformedRootRegistry(t *testin
 		if !errors.Is(err, ErrCorrupt) || !errors.Is(err, ErrStructure) {
 			t.Fatalf("Scrub on malformed NoChecksums registry root = %v, want ErrCorrupt+ErrStructure", err)
 		}
-		if len(rep.Faults) != 1 || rep.Faults[0].Page != root {
+		if len(rep.Faults) != 1 || rep.Faults[0].Page != uint64(root) {
 			t.Fatalf("Scrub faults = %+v, want 1 fault on root %d", rep.Faults, root)
 		}
 
@@ -1024,7 +1024,7 @@ func TestCloseClearsInFlightDefragCircuitAndScrubMalformedRootRegistry(t *testin
 		if err2 != nil {
 			t.Fatalf("non-root registry Validate failure aborted Scrub: %v", err2)
 		}
-		if len(rep2.Faults) != 1 || rep2.Faults[0].Page != leaves[1] || !errors.Is(rep2.Faults[0].Err, ErrStructure) {
+		if len(rep2.Faults) != 1 || rep2.Faults[0].Page != uint64(leaves[1]) || !errors.Is(rep2.Faults[0].Err, ErrStructure) {
 			t.Fatalf("non-root registry Validate faults = %+v, want 1 ErrStructure on %d", rep2.Faults, leaves[1])
 		}
 	})
@@ -1157,7 +1157,7 @@ func TestCloseClearsInFlightDefragCircuitAndScrubMalformedRootRegistry(t *testin
 		flip(encLeaf)
 		repLeaf, err := db.Scrub()
 		flip(encLeaf)
-		if err != nil || len(repLeaf.Faults) != 1 || repLeaf.Faults[0].Page != encLeaf || repLeaf.Units != cleanRep.Units {
+		if err != nil || len(repLeaf.Faults) != 1 || repLeaf.Faults[0].Page != uint64(encLeaf) || repLeaf.Units != cleanRep.Units {
 			t.Fatalf("tampered encrypted leaf: rep=%+v err=%v, want Units=%d on %d", repLeaf, err, cleanRep.Units, encLeaf)
 		}
 		assertClean("encLeaf")
@@ -1173,7 +1173,7 @@ func TestCloseClearsInFlightDefragCircuitAndScrubMalformedRootRegistry(t *testin
 		repTreeRoot, err := db.Scrub()
 		flip(encRoot)
 		wantTreeRootUnits := cleanRep.Units - encTotalUnits + 2
-		if err != nil || len(repTreeRoot.Faults) != 1 || repTreeRoot.Faults[0].Page != encRoot || repTreeRoot.Units != wantTreeRootUnits {
+		if err != nil || len(repTreeRoot.Faults) != 1 || repTreeRoot.Faults[0].Page != uint64(encRoot) || repTreeRoot.Units != wantTreeRootUnits {
 			t.Fatalf("tampered encrypted tree root: rep=%+v err=%v, want Units=%d on %d", repTreeRoot, err, wantTreeRootUnits, encRoot)
 		}
 		assertClean("encRoot")
@@ -1201,7 +1201,7 @@ func TestCloseClearsInFlightDefragCircuitAndScrubMalformedRootRegistry(t *testin
 		repRegLeaf, err := db.Scrub()
 		flip(regLeaves[0])
 		wantRegLeafUnits := cleanRep.Units - regLeafRecords
-		if err != nil || len(repRegLeaf.Faults) != 1 || repRegLeaf.Faults[0].Page != regLeaves[0] || repRegLeaf.Units != wantRegLeafUnits {
+		if err != nil || len(repRegLeaf.Faults) != 1 || repRegLeaf.Faults[0].Page != uint64(regLeaves[0]) || repRegLeaf.Units != wantRegLeafUnits {
 			t.Fatalf("tampered encrypted non-root registry leaf: rep=%+v err=%v, want Units=%d on %d", repRegLeaf, err, wantRegLeafUnits, regLeaves[0])
 		}
 		assertClean("regLeaf")
@@ -1229,7 +1229,7 @@ func TestCloseClearsInFlightDefragCircuitAndScrubMalformedRootRegistry(t *testin
 		if !errors.Is(errRot, ErrCorrupt) || !errors.Is(errRot, ErrDigest) {
 			t.Fatalf("encrypted Scrub over tampered warm registry root = %v, want ErrCorrupt+ErrDigest", errRot)
 		}
-		if len(repRot.Faults) != 1 || repRot.Faults[0].Page != regRoot || repRot.Units != 1 {
+		if len(repRot.Faults) != 1 || repRot.Faults[0].Page != uint64(regRoot) || repRot.Units != 1 {
 			t.Fatalf("encrypted Scrub tampered root report = %+v, want 1 fault on %d and Units=1", repRot, regRoot)
 		}
 	})

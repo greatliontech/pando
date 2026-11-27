@@ -7,7 +7,7 @@ import (
 )
 
 // ErrSnapshotClosed reports a View on a closed Snapshot.
-var ErrSnapshotClosed = errors.New("pando: snapshot closed")
+const ErrSnapshotClosed errSentinel = "pando: snapshot closed"
 
 // Snapshot is a long-lived pinned read view of one committed state:
 // reads through it observe that state regardless of later commits,

@@ -1127,9 +1127,9 @@ func TestScrubContinuesPastAMalformedBranch(t *testing.T) {
 	var sawB1, sawLeaf bool
 	for _, f := range rep.Faults {
 		switch f.Page {
-		case b1:
+		case uint64(b1):
 			sawB1 = errors.Is(f.Err, ErrCorrupt) && errors.Is(f.Err, ErrStructure)
-		case leaf:
+		case uint64(leaf):
 			sawLeaf = errors.Is(f.Err, ErrCorrupt)
 		case 0:
 			t.Fatalf("a fault naming no page: %v", f.Err)
@@ -1192,7 +1192,7 @@ func TestScrubServesNoRecordOfAMalformedRegistryLeaf(t *testing.T) {
 			if err != nil {
 				t.Fatalf("scrub: %v", err)
 			}
-			if len(rep.Faults) != 1 || rep.Faults[0].Page != leaves[1] || !errors.Is(rep.Faults[0].Err, ErrStructure) || !strings.Contains(rep.Faults[0].Err.Error(), arm.text) {
+			if len(rep.Faults) != 1 || rep.Faults[0].Page != uint64(leaves[1]) || !errors.Is(rep.Faults[0].Err, ErrStructure) || !strings.Contains(rep.Faults[0].Err.Error(), arm.text) {
 				t.Fatalf("scrub faults %v, want one against the registry leaf %d saying %q", rep.Faults, leaves[1], arm.text)
 			}
 			// Every other leaf's trees scrubbed, none of the malformed
@@ -1478,7 +1478,7 @@ func TestScrubRejectsMalformedFramesBeforeChasingUntrustedPointers(t *testing.T)
 		if err != nil {
 			t.Fatalf("scrub: %v", err)
 		}
-		if len(rep.Faults) != 1 || rep.Faults[0].Page != b1 || !errors.Is(rep.Faults[0].Err, ErrStructure) {
+		if len(rep.Faults) != 1 || rep.Faults[0].Page != uint64(b1) || !errors.Is(rep.Faults[0].Err, ErrStructure) {
 			t.Fatalf("faults = %v, want single ErrStructure on branch %d", rep.Faults, b1)
 		}
 		if rep.Units >= clean.Units {
@@ -1542,7 +1542,7 @@ func TestScrubRejectsMalformedFramesBeforeChasingUntrustedPointers(t *testing.T)
 		if err != nil {
 			t.Fatalf("scrub: %v", err)
 		}
-		if len(rep.Faults) != 1 || rep.Faults[0].Page != leafID || !errors.Is(rep.Faults[0].Err, ErrStructure) {
+		if len(rep.Faults) != 1 || rep.Faults[0].Page != uint64(leafID) || !errors.Is(rep.Faults[0].Err, ErrStructure) {
 			t.Fatalf("faults = %v, want single ErrStructure on leaf %d without phantom extent faults", rep.Faults, leafID)
 		}
 		if rep.Runs != 0 {

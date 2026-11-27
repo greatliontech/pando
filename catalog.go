@@ -2,7 +2,6 @@ package pando
 
 import (
 	"bytes"
-	"errors"
 	"fmt"
 	"slices"
 
@@ -12,10 +11,10 @@ import (
 )
 
 // ErrTreeNotFound reports an open of a tree the registry does not hold.
-var ErrTreeNotFound = errors.New("pando: tree not found")
+const ErrTreeNotFound errSentinel = "pando: tree not found"
 
 // ErrTreeExists reports a create of a name the registry already holds.
-var ErrTreeExists = errors.New("pando: tree already exists")
+const ErrTreeExists errSentinel = "pando: tree already exists"
 
 // LeafLayout selects a tree's leaf encoding.
 type LeafLayout uint8

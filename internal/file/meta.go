@@ -7,7 +7,6 @@ package file
 import (
 	"crypto/rand"
 	"encoding/binary"
-	"errors"
 	"fmt"
 
 	"github.com/zeebo/xxh3"
@@ -87,15 +86,16 @@ const (
 	FlagEncrypted = 1 << 2
 )
 
-var magic = [8]byte{'p', 'a', 'n', 'd', 'o', 0, 'd', 'b'}
+// magicLE is "pando\x00db" encoded as a little-endian uint64.
+const magicLE uint64 = 0x6264006f646e6170
 
 // ErrNoValidMeta reports a file with no recoverable meta slot.
-var ErrNoValidMeta = errors.New("file: no valid meta slot")
+const ErrNoValidMeta SentinelError = "file: no valid meta slot"
 
 // ErrMetaStructure reports a digest- and (when encrypted) AEAD-verified
 // meta slot whose structural invariants (reserved field or flags mask)
 // are malformed.
-var ErrMetaStructure = errors.New("file: malformed meta slot")
+const ErrMetaStructure SentinelError = "file: malformed meta slot"
 
 // NewStoreID mints a fresh 16-byte CSPRNG store identity.
 func NewStoreID() ([StoreIDSize]byte, error) {
@@ -108,8 +108,8 @@ func NewStoreID() ([StoreIDSize]byte, error) {
 
 // EncodeMeta writes m into dst (at least SlotSize bytes).
 func EncodeMeta(dst []byte, m Meta) {
-	copy(dst[0:8], magic[:])
 	le := binary.LittleEndian
+	le.PutUint64(dst[0:8], magicLE)
 	le.PutUint32(dst[8:], m.Version)
 	le.PutUint32(dst[12:], m.UnitSize)
 	le.PutUint64(dst[16:], m.Seq)
@@ -134,7 +134,7 @@ func EncodeMeta(dst []byte, m Meta) {
 // slot whose version field is zero diagnoses as damage, not as a
 // version.
 func ClassifyMeta(src []byte) (version uint32) {
-	if len(src) < 12 || [8]byte(src[0:8]) != magic {
+	if len(src) < 12 || binary.LittleEndian.Uint64(src[0:8]) != magicLE {
 		return 0
 	}
 	return binary.LittleEndian.Uint32(src[8:])
@@ -144,7 +144,7 @@ func ClassifyMeta(src []byte) (version uint32) {
 // one fact that separates bytes that were never a slot from a slot
 // whose version field is damaged (ClassifyMeta answers 0 for both).
 func HasMagic(src []byte) bool {
-	return len(src) >= 8 && [8]byte(src[0:8]) == magic
+	return len(src) >= 8 && binary.LittleEndian.Uint64(src[0:8]) == magicLE
 }
 
 // DecodeMeta parses one CURRENT-version slot; ok is false for a
@@ -248,7 +248,7 @@ func EncodeMetaSlot(dst []byte, slotIdx int, m Meta, c *Cipher) error {
 	aad := c.putMetaAAD(&sc.aad, byte(slotIdx), m.Flags, m.UnitSize, m.Version)
 	gcm.Seal(sc.sealed[:0], sc.nonce[12:24], sc.plain[:], aad)
 
-	copy(dst[0:8], magic[:])
+	le.PutUint64(dst[0:8], magicLE)
 	le.PutUint32(dst[8:12], m.Version)
 	le.PutUint32(dst[12:16], m.UnitSize)
 	copy(dst[16:64], sc.sealed[0:48])

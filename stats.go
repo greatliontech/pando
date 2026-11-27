@@ -100,7 +100,18 @@ func (db *DB) treeUnitCounter(name string) *tree.UnitCounters {
 // UnitKinds is one tree's write-attribution decomposition
 // (Stats.TreeUnitKinds): units by the node kind produced, with Total()
 // deriving the whole count from the same reading.
-type UnitKinds = tree.UnitKinds
+type UnitKinds struct {
+	Leaf     uint64
+	Branch   uint64 // all branch layouts; a buffered tree's buffer churn lands here
+	Sidecar  uint64
+	Overflow uint64
+	Bulk     uint64
+}
+
+// Total is the whole attribution count — the sum of the kind columns.
+func (k UnitKinds) Total() uint64 {
+	return tree.UnitKinds(k).Total()
+}
 
 // WritePressure is the write path's admission state alone
 // (REQ-batch-write-pressure).
@@ -128,11 +139,11 @@ func (db *DB) Stats() Stats {
 	perTree := make(map[string]uint64, len(db.treeUnits))
 	perKind := make(map[string]UnitKinds, len(db.treeUnits))
 	for name, c := range db.treeUnits {
-		k := c.Snapshot()
+		k := UnitKinds(c.Snapshot())
 		perTree[name] = k.Total()
 		perKind[name] = k
 	}
-	regKinds := db.regUnits.Snapshot()
+	regKinds := UnitKinds(db.regUnits.Snapshot())
 	db.treeUnitsMu.Unlock()
 	return Stats{
 		TreeUnits:           perTree,
