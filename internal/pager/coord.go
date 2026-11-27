@@ -82,10 +82,11 @@ type CoordinatorOptions struct {
 
 // ReaderPin is one active cross-process reader's stabilized snapshot state.
 type ReaderPin struct {
-	Seq   uint64
-	Root  node.UnitID
-	PID   uint64
-	Local bool // true when held by this Coordinator handle
+	Seq       uint64
+	Root      node.UnitID
+	PID       uint64
+	Local     bool // true when held by this Coordinator handle
+	Unsettled bool // true when an OS-locked slot's Gen seqlock did not settle within budget
 }
 
 // Coordinator manages the <path>.lock sidecar for opt-in cross-process mode.
@@ -1172,32 +1173,46 @@ func (c *Coordinator) ActiveReaders(dst []ReaderPin, reapLaggingBefore uint64) [
 	limit := c.slotScanLimit()
 	for idx := 0; idx < limit; idx++ {
 		sl := c.slot(idx)
-		for spin := 0; ; spin++ {
+		settled := false
+		for spin := 0; spin < 24; spin++ {
 			g1 := atomic.LoadUint64(&sl.Gen)
 			if g1&1 != 0 {
 				if spin >= 4 && c.tryReapSingleSlot(idx) {
+					settled = true
 					break
 				}
 				if c.isClosed() {
 					return dst
 				}
-				runtime.Gosched()
+				if spin >= 16 {
+					time.Sleep(50 * time.Microsecond)
+				} else {
+					runtime.Gosched()
+				}
 				continue
 			}
 			seq := atomic.LoadUint64(&sl.Seq)
 			if seq == 0 {
 				if atomic.LoadUint64(&sl.Gen) == g1 {
+					settled = true
 					break
+				}
+				if spin >= 16 {
+					time.Sleep(50 * time.Microsecond)
 				}
 				continue
 			}
 			root := atomic.LoadUint64(&sl.Root)
 			pid := atomic.LoadUint64(&sl.PID)
 			if atomic.LoadUint64(&sl.Gen) != g1 {
+				if spin >= 16 {
+					time.Sleep(50 * time.Microsecond)
+				}
 				continue
 			}
 			local := c.isLocalSlotHeld(idx)
 			if !local && reapLaggingBefore > 0 && seq != reapLaggingBefore && c.tryReapSingleSlot(idx) {
+				settled = true
 				break
 			}
 			dst = append(dst, ReaderPin{
@@ -1206,7 +1221,17 @@ func (c *Coordinator) ActiveReaders(dst []ReaderPin, reapLaggingBefore uint64) [
 				PID:   pid,
 				Local: local,
 			})
+			settled = true
 			break
+		}
+		if !settled && !c.tryReapSingleSlot(idx) {
+			dst = append(dst, ReaderPin{
+				Seq:       1,
+				Root:      0,
+				PID:       atomic.LoadUint64(&sl.PID),
+				Local:     c.isLocalSlotHeld(idx),
+				Unsettled: true,
+			})
 		}
 	}
 	return dst

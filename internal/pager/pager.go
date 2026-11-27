@@ -1725,7 +1725,7 @@ func (p *Pager) applyShrink() {
 		return
 	}
 	for _, ep := range p.coordReaders(p.meta.Seq) {
-		if ep.Seq < p.pendingShrinkSeq {
+		if ep.Unsettled || ep.Seq < p.pendingShrinkSeq {
 			return
 		}
 	}
@@ -2059,10 +2059,17 @@ func (p *Pager) ReleasedUnits() uint64 { return p.releasedUnits.Load() }
 
 // MaintStates returns the metas of every acquirable state: the
 // current published state, the anchor (recovery's landing), and every
-// pinned snapshot — the sweep's reachability sources. Write-path
-// callers only.
-func (p *Pager) MaintStates() []file.Meta {
+// pinned snapshot — the sweep's reachability sources. Returns an error
+// wrapping node.ErrStructure if any live OS-locked cross-process reader
+// slot has an unsettled generation seqlock whose pinned root cannot be
+// read safely. Write-path callers only.
+func (p *Pager) MaintStates() ([]file.Meta, error) {
 	extPins := p.coordReaders(p.meta.Seq)
+	for _, ep := range extPins {
+		if ep.Unsettled {
+			return nil, fmt.Errorf("%w: cross-process reader slot (pid %d) has unsettled generation", node.ErrStructure, ep.PID)
+		}
+	}
 	p.lockSnaps()
 	out := make([]file.Meta, 0, 2+len(p.snaps)+len(extPins))
 	out = append(out, p.meta, p.anchorMeta)
@@ -2078,7 +2085,7 @@ func (p *Pager) MaintStates() []file.Meta {
 			Root:     uint64(ep.Root),
 		})
 	}
-	return out
+	return out, nil
 }
 
 // accountedRuns visits every batch-local run pulled off the log but

@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"runtime"
 	"sync"
@@ -777,4 +778,529 @@ func TestDSTCrossProcessLimitDiskRecovery(t *testing.T) {
 			t.Fatal(err)
 		}
 	})
+}
+
+// TestDSTExploreCrossProcessCloseRacingWaitCommitAndOps uses godst DPOR
+// exploration to interleave DB.Close() on one CrossProcess handle against
+// in-flight WaitCommit, View, Snapshot, and Update calls while a peer process
+// concurrently commits and reads, verifying zero hangs, clean ErrClosed
+// boundaries, and intact post-close peer operation.
+func TestDSTExploreCrossProcessCloseRacingWaitCommitAndOps(t *testing.T) {
+	simulation.ExploreTest(t, 41, simulation.ExploreOptions{
+		Mode:         simulation.Exhaustive,
+		MaxSchedules: 64,
+	}, func() error {
+		var (
+			runErr   error
+			violOnce sync.Once
+		)
+		recordViol := func(err error) {
+			if err != nil {
+				violOnce.Do(func() { runErr = err })
+			}
+		}
+
+		cpOpt := pando.Options{
+			MaxSize: 1 << 25,
+			CrossProcess: &pando.CrossProcessOptions{
+				MaxReaders:    8,
+				RetryInterval: 2 * time.Millisecond,
+			},
+		}
+
+		var epGen atomic.Int32
+
+		simulation.Host("db", func() {
+			bootDone := make(chan error, 1)
+			go simulation.Process("boot", func() {
+				db, err := pando.Create(dstPath, cpOpt, func(tx *pando.Tx) error {
+					for _, name := range []string{"t0", "t1"} {
+						tr, err := tx.CreateTree(name, pando.TreeConfig{})
+						if err != nil {
+							return err
+						}
+						if err := tr.Put([]byte("ep"), []byte("000")); err != nil {
+							return err
+						}
+					}
+					return nil
+				})
+				if err != nil {
+					bootDone <- err
+					return
+				}
+				bootDone <- db.Close()
+			})
+			if err := <-bootDone; err != nil {
+				recordViol(fmt.Errorf("boot: %w", err))
+				return
+			}
+
+			p0Closed := make(chan struct{})
+			var procWG sync.WaitGroup
+			procWG.Add(2)
+
+			// Process p0: races WaitCommit, View+Snapshot, Update, and Close on one handle.
+			go func() {
+				defer procWG.Done()
+				simulation.Process("p0", func() {
+					defer close(p0Closed)
+					db0, err := pando.Open(dstPath, cpOpt)
+					if err != nil {
+						recordViol(fmt.Errorf("p0 Open: %w", err))
+						return
+					}
+
+					var wg sync.WaitGroup
+					wg.Add(5)
+
+					// Waiter 1: waits for any commit after Seq 1, or Close.
+					go func() {
+						defer wg.Done()
+						seq, werr := db0.WaitCommit(context.Background(), 1)
+						if werr == nil {
+							if seq <= 1 {
+								recordViol(fmt.Errorf("p0 WaitCommit(1) returned seq=%d", seq))
+							}
+						} else if !errors.Is(werr, pando.ErrClosed) {
+							recordViol(fmt.Errorf("p0 WaitCommit(1): %w", werr))
+						}
+					}()
+
+					// Waiter 2: unreachable afterSeq=999 must park across commits and wake with ErrClosed on Close.
+					go func() {
+						defer wg.Done()
+						seq, werr := db0.WaitCommit(context.Background(), 999)
+						if !errors.Is(werr, pando.ErrClosed) || seq != 0 {
+							recordViol(fmt.Errorf("p0 WaitCommit(999) = (%d, %v), want (0, ErrClosed)", seq, werr))
+						}
+					}()
+
+					// Reader: View + Snapshot racing Close.
+					go func() {
+						defer wg.Done()
+						runtime.Gosched()
+						if verr := db0.View(func(tx *pando.Tx) error {
+							t0, err := tx.Tree("t0")
+							if err != nil {
+								return err
+							}
+							t1, err := tx.Tree("t1")
+							if err != nil {
+								return err
+							}
+							v0, ok0, err := t0.Get([]byte("ep"))
+							if err != nil || !ok0 {
+								return fmt.Errorf("p0 View t0: ok=%v err=%v", ok0, err)
+							}
+							v1, ok1, err := t1.Get([]byte("ep"))
+							if err != nil || !ok1 {
+								return fmt.Errorf("p0 View t1: ok=%v err=%v", ok1, err)
+							}
+							if !bytes.Equal(v0, v1) {
+								return fmt.Errorf("p0 torn View: %q != %q", v0, v1)
+							}
+							return nil
+						}); verr != nil && !errors.Is(verr, pando.ErrClosed) {
+							recordViol(fmt.Errorf("p0 View: %w", verr))
+						}
+						sn, serr := db0.Snapshot()
+						if serr != nil {
+							if !errors.Is(serr, pando.ErrClosed) {
+								recordViol(fmt.Errorf("p0 Snapshot: %w", serr))
+							}
+							return
+						}
+						sverr := sn.View(func(tx *pando.Tx) error {
+							t0, err := tx.Tree("t0")
+							if err != nil {
+								return err
+							}
+							t1, err := tx.Tree("t1")
+							if err != nil {
+								return err
+							}
+							v0, ok0, err := t0.Get([]byte("ep"))
+							if err != nil || !ok0 {
+								return fmt.Errorf("p0 Snap t0: ok=%v err=%v", ok0, err)
+							}
+							v1, ok1, err := t1.Get([]byte("ep"))
+							if err != nil || !ok1 {
+								return fmt.Errorf("p0 Snap t1: ok=%v err=%v", ok1, err)
+							}
+							if !bytes.Equal(v0, v1) {
+								return fmt.Errorf("p0 torn Snap: %q != %q", v0, v1)
+							}
+							return nil
+						})
+						_ = sn.Close()
+						if sverr != nil && !errors.Is(sverr, pando.ErrClosed) {
+							recordViol(fmt.Errorf("p0 Snap.View: %w", sverr))
+						}
+					}()
+
+					// Writer on db0 racing Close.
+					go func() {
+						defer wg.Done()
+						runtime.Gosched()
+						uerr := db0.Update(func(tx *pando.Tx) error {
+							ep := fmt.Sprintf("%03d", epGen.Add(1))
+							t0, err := tx.Tree("t0")
+							if err != nil {
+								return err
+							}
+							t1, err := tx.Tree("t1")
+							if err != nil {
+								return err
+							}
+							if err := t0.Put([]byte("ep"), []byte(ep)); err != nil {
+								return err
+							}
+							return t1.Put([]byte("ep"), []byte(ep))
+						})
+						if uerr != nil && !errors.Is(uerr, pando.ErrClosed) {
+							recordViol(fmt.Errorf("p0 Update: %w", uerr))
+						}
+					}()
+
+					// Closer on db0.
+					go func() {
+						defer wg.Done()
+						runtime.Gosched()
+						runtime.Gosched()
+						if cerr := db0.Close(); cerr != nil && !errors.Is(cerr, pando.ErrClosed) {
+							recordViol(fmt.Errorf("p0 Close: %w", cerr))
+						}
+					}()
+
+					wg.Wait()
+					_ = db0.Close()
+				})
+			}()
+
+			// Process p1: commits concurrently with p0's Close, then verifies clean post-close state.
+			go func() {
+				defer procWG.Done()
+				simulation.Process("p1", func() {
+					db1, err := pando.Open(dstPath, cpOpt)
+					if err != nil {
+						recordViol(fmt.Errorf("p1 Open: %w", err))
+						return
+					}
+					defer db1.Close()
+
+					for i := 0; i < 2; i++ {
+						runtime.Gosched()
+						if uerr := db1.Update(func(tx *pando.Tx) error {
+							ep := fmt.Sprintf("%03d", epGen.Add(1))
+							t0, err := tx.Tree("t0")
+							if err != nil {
+								return err
+							}
+							t1, err := tx.Tree("t1")
+							if err != nil {
+								return err
+							}
+							if err := t0.Put([]byte("ep"), []byte(ep)); err != nil {
+								return err
+							}
+							return t1.Put([]byte("ep"), []byte(ep))
+						}); uerr != nil {
+							recordViol(fmt.Errorf("p1 Update %d: %w", i, uerr))
+							return
+						}
+					}
+
+					<-p0Closed
+					if uerr := db1.Update(func(tx *pando.Tx) error {
+						ep := fmt.Sprintf("%03d", epGen.Add(1))
+						t0, err := tx.Tree("t0")
+						if err != nil {
+							return err
+						}
+						t1, err := tx.Tree("t1")
+						if err != nil {
+							return err
+						}
+						if err := t0.Put([]byte("ep"), []byte(ep)); err != nil {
+							return err
+						}
+						return t1.Put([]byte("ep"), []byte(ep))
+					}); uerr != nil {
+						recordViol(fmt.Errorf("p1 post-p0-Close Update: %w", uerr))
+						return
+					}
+					rep, serr := db1.Scrub()
+					if serr != nil || len(rep.Faults) != 0 {
+						recordViol(fmt.Errorf("p1 Scrub = (%+v, %v)", rep, serr))
+					}
+				})
+			}()
+
+			procWG.Wait()
+		})
+		return runErr
+	})
+}
+
+// TestDSTCrossProcessCloneUnderPeerChurnShrinkAndCrash exercises Snapshot.CloneTo
+// on a CrossProcess peer handle while another process churns commits and
+// CompactStep file-shrinks on both plain and encrypted stores, cutting mid-flight
+// with CrashHost across both CrashTear policies.
+func TestDSTCrossProcessCloneUnderPeerChurnShrinkAndCrash(t *testing.T) {
+	const clonePath = "/cp-clone.pando"
+	encKey := bytes.Repeat([]byte{0x6c}, 32)
+	for _, tc := range []struct {
+		name string
+		key  []byte
+	}{
+		{name: "plain"},
+		{name: "encrypted", key: encKey},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var sawPreInstall, sawCompleted atomic.Int32
+			for _, seed := range []uint64{1, 19} {
+				t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
+					dstSim(t, seed, func(t *testing.T) {
+						cpOpt := pando.Options{
+							MaxSize:       1 << 26,
+							EncryptionKey: tc.key,
+							CrossProcess: &pando.CrossProcessOptions{
+								MaxReaders:    8,
+								RetryInterval: 2 * time.Millisecond,
+							},
+						}
+						pinnedOracle := make(map[string][]byte)
+						setupErr := make(chan error, 4)
+						readyCh := make(chan struct{})
+						pinnedCh := make(chan struct{})
+						churnedCh := make(chan struct{})
+						cloneStarted := make(chan struct{})
+
+						simulation.Host("db", func() {
+							go simulation.Process("writer", func() {
+								dbW, err := pando.Create(dstPath, cpOpt, func(tx *pando.Tx) error {
+									kv, err := tx.CreateTree("kv", pando.TreeConfig{})
+									if err != nil {
+										return err
+									}
+									for i := 0; i < 48; i++ {
+										k := fmt.Sprintf("k/%03d", i)
+										v := bytes.Repeat([]byte{byte('a' + i%26)}, 5000) // multi-unit extent per key
+										if err := kv.Put([]byte(k), v); err != nil {
+											return err
+										}
+									}
+									// Add high-water filler keys to delete after pin so CompactStep attempts shrink.
+									for i := 0; i < 24; i++ {
+										if err := kv.Put([]byte(fmt.Sprintf("z/%03d", i)), bytes.Repeat([]byte{'F'}, 4500)); err != nil {
+											return err
+										}
+									}
+									return nil
+								})
+								if err != nil {
+									setupErr <- fmt.Errorf("writer Create: %w", err)
+									return
+								}
+								// Delete odd k/%03d keys BEFORE pin so the pinned snapshot spans
+								// ~24 non-contiguous runs (multiple Pwrite calls inside CloneTo!).
+								if err := dbW.Update(func(tx *pando.Tx) error {
+									kv, err := tx.Tree("kv")
+									if err != nil {
+										return err
+									}
+									for i := 1; i < 48; i += 2 {
+										if _, err := kv.Delete([]byte(fmt.Sprintf("k/%03d", i))); err != nil {
+											return err
+										}
+									}
+									return nil
+								}); err != nil {
+									setupErr <- fmt.Errorf("writer fragment pre-pin: %w", err)
+									return
+								}
+								close(readyCh)
+								<-pinnedCh
+
+								if err := dbW.Update(func(tx *pando.Tx) error {
+									kv, err := tx.Tree("kv")
+									if err != nil {
+										return err
+									}
+									if err := kv.DeleteRange([]byte("z/"), []byte("z~")); err != nil {
+										return err
+									}
+									for i := 0; i < 24; i += 2 {
+										if err := kv.Put([]byte(fmt.Sprintf("k/%03d", i)), []byte("mutated-after-pin")); err != nil {
+											return err
+										}
+									}
+									return nil
+								}); err != nil {
+									setupErr <- fmt.Errorf("writer post-pin Update: %w", err)
+									return
+								}
+								if _, err := dbW.CompactStep(32); err != nil {
+									setupErr <- fmt.Errorf("writer post-pin CompactStep: %w", err)
+									return
+								}
+								simulation.SlowDisk("db", dstDiskLatency)
+								close(churnedCh)
+
+								for step := 0; step < 60; step++ {
+									if err := dbW.Update(func(tx *pando.Tx) error {
+										kv, err := tx.Tree("kv")
+										if err != nil {
+											return err
+										}
+										return kv.Put([]byte(fmt.Sprintf("churn/%03d", step)), bytes.Repeat([]byte{'M'}, 2048))
+									}); err != nil {
+										return
+									}
+									if step%4 == 0 {
+										_, _ = dbW.CompactStep(16)
+									}
+								}
+							})
+
+							go simulation.Process("cloner", func() {
+								<-readyCh
+								dbC, err := pando.Open(dstPath, cpOpt)
+								if err != nil {
+									setupErr <- fmt.Errorf("cloner Open: %w", err)
+									return
+								}
+								sn, err := dbC.Snapshot()
+								if err != nil {
+									setupErr <- fmt.Errorf("cloner Snapshot: %w", err)
+									return
+								}
+								if err := sn.View(func(tx *pando.Tx) error {
+									kv, err := tx.Tree("kv")
+									if err != nil {
+										return err
+									}
+									cur := kv.Cursor()
+									for cur.First(); cur.Valid(); cur.Next() {
+										val, verr := cur.Value()
+										if verr != nil {
+											return verr
+										}
+										pinnedOracle[string(cur.Key())] = append([]byte(nil), val...)
+									}
+									return cur.Err()
+								}); err != nil {
+									setupErr <- fmt.Errorf("cloner Snap.View: %w", err)
+									return
+								}
+								close(pinnedCh)
+								<-churnedCh
+								close(cloneStarted)
+								_ = sn.CloneTo(clonePath)
+							})
+						})
+
+						select {
+						case err := <-setupErr:
+							t.Fatal(err)
+						case <-cloneStarted:
+						}
+						// seed=1 cuts 150µs into SlowDisk CloneTo (mid-flight before Install);
+						// seed=19 sleeps 10ms so CloneTo completes atomic Install under peer churn.
+						cutDelay := 150 * time.Microsecond
+						if seed != 1 {
+							cutDelay = 10 * time.Millisecond
+						}
+						time.Sleep(cutDelay)
+						simulation.CrashHost("db")
+
+						simulation.Host("db", func() {
+							srcDB, err := pando.Open(dstPath, cpOpt)
+							if err != nil {
+								t.Fatalf("post-crash source Open: %v", err)
+							}
+							defer srcDB.Close()
+							if rep, serr := srcDB.Scrub(); serr != nil || len(rep.Faults) != 0 {
+								t.Fatalf("post-crash source Scrub = (%+v, %v)", rep, serr)
+							}
+
+							singleOpt := pando.Options{
+								MaxSize:       1 << 26,
+								EncryptionKey: tc.key,
+							}
+							if _, statErr := os.Stat(clonePath); errors.Is(statErr, fs.ErrNotExist) {
+								sawPreInstall.Add(1)
+								// Crash cut before atomic rename: retry CloneTo into the same target path
+								// to verify leftover temporary artifacts never block subsequent clones.
+								sn2, err := srcDB.Snapshot()
+								if err != nil {
+									t.Fatalf("post-crash Snapshot: %v", err)
+								}
+								if err := sn2.CloneTo(clonePath); err != nil {
+									_ = sn2.Close()
+									t.Fatalf("retry CloneTo after interrupted clone: %v", err)
+								}
+								_ = sn2.Close()
+								cdb, err := pando.Open(clonePath, singleOpt)
+								if err != nil {
+									t.Fatalf("Open retried clone: %v", err)
+								}
+								defer cdb.Close()
+								if rep, serr := cdb.Scrub(); serr != nil || len(rep.Faults) != 0 {
+									t.Fatalf("retried clone Scrub = (%+v, %v)", rep, serr)
+								}
+								return
+							} else if statErr != nil {
+								t.Fatalf("stat clonePath: %v", statErr)
+							}
+
+							sawCompleted.Add(1)
+							// Clone completed atomic rename before crash: must match pinnedOracle exactly!
+							cdb, err := pando.Open(clonePath, singleOpt)
+							if err != nil {
+								t.Fatalf("Open completed clone: %v", err)
+							}
+							defer cdb.Close()
+							if rep, serr := cdb.Scrub(); serr != nil || len(rep.Faults) != 0 {
+								t.Fatalf("completed clone Scrub = (%+v, %v)", rep, serr)
+							}
+							if err := cdb.View(func(tx *pando.Tx) error {
+								kv, err := tx.Tree("kv")
+								if err != nil {
+									return err
+								}
+								got := 0
+								cur := kv.Cursor()
+								for cur.First(); cur.Valid(); cur.Next() {
+									got++
+									val, verr := cur.Value()
+									if verr != nil {
+										return verr
+									}
+									want, ok := pinnedOracle[string(cur.Key())]
+									if !ok || !bytes.Equal(val, want) {
+										return fmt.Errorf("clone key %q mismatch (ok=%v)", cur.Key(), ok)
+									}
+								}
+								if err := cur.Err(); err != nil {
+									return err
+								}
+								if got != len(pinnedOracle) {
+									return fmt.Errorf("clone key count = %d, want %d", got, len(pinnedOracle))
+								}
+								return nil
+							}); err != nil {
+								t.Fatalf("verify completed clone: %v", err)
+							}
+						})
+					})
+				})
+			}
+			if sawPreInstall.Load() == 0 || sawCompleted.Load() == 0 {
+				t.Fatalf("vacuous clone crash sweep: preInstall=%d completed=%d (both must be >0)",
+					sawPreInstall.Load(), sawCompleted.Load())
+			}
+		})
+	}
 }

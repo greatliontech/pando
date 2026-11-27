@@ -254,6 +254,11 @@ func (p *Pager) PinStats() (pins uint64, states uint64, oldest uint64) {
 			continue
 		}
 		pins++
+		if ep.Unsettled {
+			states++
+			oldest = 1
+			continue
+		}
 		if !slices.Contains(seenSeqs, ep.Seq) {
 			seenSeqs = append(seenSeqs, ep.Seq)
 			states++
@@ -293,6 +298,12 @@ func (p *Pager) reclaimGate() (anchor uint64, pins []uint64) {
 	}
 	p.snapsMu.Unlock()
 	for _, ep := range extPins {
+		if ep.Unsettled {
+			if !slices.Contains(pins, 0) {
+				pins = append(pins, 0)
+			}
+			continue
+		}
 		if !slices.Contains(pins, ep.Seq) {
 			pins = append(pins, ep.Seq)
 		}
@@ -330,6 +341,9 @@ func (p *Pager) ReclaimFloor() uint64 {
 	}
 	p.snapsMu.Unlock()
 	for _, ep := range extPins {
+		if ep.Unsettled {
+			return 0
+		}
 		if ep.Seq < floor {
 			floor = ep.Seq
 		}

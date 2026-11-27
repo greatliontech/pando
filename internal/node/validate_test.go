@@ -30,7 +30,7 @@ func validateAny(c *Config, page []byte) error {
 	case PageBufferSidecar:
 		return ValidateSidecar(c, page)
 	}
-	return fmt.Errorf("unknown type %#x", TypeOf(page))
+	return fmt.Errorf("%w: unknown type %#x", ErrStructure, TypeOf(page))
 }
 
 // writeEverything drives every writer of the page's layout over it

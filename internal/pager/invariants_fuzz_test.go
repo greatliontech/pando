@@ -1,9 +1,15 @@
 package pager
 
 import (
+	"bytes"
+	"encoding/binary"
+	"errors"
 	"sync/atomic"
 	"testing"
 
+	"github.com/zeebo/xxh3"
+
+	"github.com/greatliontech/pando/internal/file"
 	"github.com/greatliontech/pando/internal/node"
 )
 
@@ -34,7 +40,7 @@ func FuzzPagerReclaimConservationConsumeAndInterval(f *testing.F) {
 	// (clause 2), and remainder re-retirement (clause 1).
 	dense := []byte{0x01}
 	for i := 0; i < 48; i++ {
-		dense = append(dense, byte(i%5), byte(1+(i%3)))
+		dense = append(dense, byte(i%5), byte(1+(i%5)))
 	}
 	f.Add(dense)
 
@@ -43,10 +49,10 @@ func FuzzPagerReclaimConservationConsumeAndInterval(f *testing.F) {
 			return
 		}
 		anchored := data[0]&1 != 0
-		v := newMemVFSSized(2 << 20)
+		v := newMemVFSSized(8 << 20)
 		p, err := openOrCreate("", Options{
 			poisonRecycled: true,
-			MaxSize:        2 << 20,
+			MaxSize:        8 << 20,
 			VFS:            v,
 			Checksums:      true,
 			Anchored:       anchored,
@@ -163,8 +169,8 @@ func FuzzPagerReclaimConservationConsumeAndInterval(f *testing.F) {
 			op, arg := data[i]%5, data[i+1]
 			switch op {
 			case 0, 1:
-				// Commit allocating 1, 2, or 4 units and optionally retiring an old live run.
-				n := 1 << (arg % 3) // 1, 2, or 4
+				// Commit allocating 1, 2, 4, 8, or 16 units (4..64 KiB) and optionally retiring an old live run.
+				n := 1 << (arg % 5) // 1, 2, 4, 8, or 16
 				nextSeq := p.meta.Seq + 1
 				stamp := byte(nextSeq*17 + uint64(i))
 				id, buf := p.AllocRun(n)
@@ -382,6 +388,263 @@ func FuzzPagerAnchorBarrierOrder(f *testing.F) {
 		}
 		if rp.meta.Seq < lastDurableAnchor {
 			t.Fatalf("reboot recovered seq %d < lastDurableAnchor %d", rp.meta.Seq, lastDurableAnchor)
+		}
+	})
+}
+
+// FuzzPagerCorruptRPLChainAndExtentUntrustedBytes builds multi-segment (tail ->
+// head) 0x08 RPL chains and multi-follower 0x06 overflow extents in both plain
+// (XXH3) and encrypted (XAES-256-GCM) pagers, then fuzzes RPL chain links
+// (self-loops, 2-cycles, prev >= HighWater, RPLHeadSkip), RPL entry records,
+// and overflow head/follower bytes across Open, Snap.ExtentBody,
+// Snap.ExtentBodyJudged, and Snap.ScrubRun.
+func FuzzPagerCorruptRPLChainAndExtentUntrustedBytes(f *testing.F) {
+	encKey := bytes.Repeat([]byte{0xa7}, file.KeySize)
+	const vfsMax = 4 << 20
+
+	type goldenImg struct {
+		vfs     *memVFS
+		meta    file.Meta
+		slotIdx int
+		cipher  *file.Cipher
+		rplTail node.UnitID
+		rplHead node.UnitID
+		extHead node.UnitID
+		extLen  uint64
+	}
+
+	buildGolden := func(k []byte) goldenImg {
+		mv := newMemVFSSized(vfsMax)
+		p, err := Create("", Options{
+			MaxSize:       vfsMax,
+			VFS:           mv,
+			Checksums:     true,
+			EncryptionKey: k,
+		})
+		if err != nil {
+			f.Fatal(err)
+		}
+		// Allocate 340 single-unit runs so retiring only the 170 EVEN runs leaves
+		// 170 non-coalescable entries (> 145 entries/segment -> 2-segment RPL chain!).
+		var ids []node.UnitID
+		for i := 0; i < 340; i++ {
+			id, buf := p.AllocFrames(1, 1)
+			buf[0] = node.PageLeafInterleaved
+			ids = append(ids, id)
+		}
+		extLen := uint64(2*UnitSize + 333)
+		extHead, hBuf, bodyBuf := p.AllocExtent(extLen)
+		clear(hBuf)
+		hBuf[0] = node.PageOverflowHead
+		binary.LittleEndian.PutUint64(hBuf[node.ExtentLenOff:], extLen)
+		wantBody := make([]byte, extLen)
+		for i := range bodyBuf {
+			b := byte(i*13 + 5)
+			bodyBuf[i] = b
+			if uint64(i) < extLen {
+				wantBody[i] = b
+			}
+		}
+		if k == nil {
+			binary.LittleEndian.PutUint64(hBuf[node.ExtentRunDigestOff:], xxh3.Hash(wantBody))
+		}
+		if err := p.Commit(ids[1]); err != nil {
+			f.Fatal(err)
+		}
+		// Pin Seq 1 and verify the uncorrupted golden overflow extent passes ScrubRun and ExtentBody!
+		pin := p.Snapshot()
+		stripe := pin.Acquire()
+		if err := pin.ScrubRun(extHead, node.ExtentRunUnits(extLen)); err != nil {
+			f.Fatalf("golden ScrubRun(enc=%v): %v", k != nil, err)
+		}
+		if hb, err := pin.Frame(extHead, 1); err != nil {
+			f.Fatalf("golden Frame(extHead, enc=%v): %v", k != nil, err)
+		} else if gotBody, err := pin.ExtentBody(extHead, hb, extLen); err != nil || !bytes.Equal(gotBody, wantBody) {
+			f.Fatalf("golden ExtentBody(enc=%v) err=%v match=%v", k != nil, err, bytes.Equal(gotBody, wantBody))
+		}
+		for i := 0; i < len(ids); i += 2 {
+			p.Retire(ids[i])
+		}
+		root2, rBuf := p.AllocFrames(1, 1)
+		rBuf[0] = node.PageLeafInterleaved
+		if err := p.Commit(root2); err != nil {
+			f.Fatal(err)
+		}
+		pin.Release(stripe)
+
+		if len(p.rpl) < 2 {
+			f.Fatalf("expected >=2 RPL segments, got %d", len(p.rpl))
+		}
+		img := goldenImg{
+			vfs:     mv.reboot(),
+			meta:    p.meta,
+			slotIdx: p.lastSlot,
+			cipher:  p.cipher,
+			rplHead: node.UnitID(p.meta.RPLHead),
+			rplTail: node.UnitID(p.meta.RPLTail),
+			extHead: extHead,
+			extLen:  extLen,
+		}
+		_ = p.Close()
+		return img
+	}
+
+	plainG := buildGolden(nil)
+	encG := buildGolden(encKey)
+
+	f.Add(byte(0x00), uint16(8), uint64(0))
+	f.Add(byte(0x01), uint16(8), uint64(999999))
+	f.Add(byte(0x02), uint16(0), uint64(5000))
+	f.Add(byte(0x03), uint16(18), uint64(1<<31))
+	f.Add(byte(0x10), uint16(24), uint64(0xff))
+	f.Add(byte(0x14), uint16(100), uint64(0x1234))
+
+	f.Fuzz(func(t *testing.T, mode byte, off uint16, val uint64) {
+		isEnc := mode&0x10 != 0
+		g := plainG
+		var key []byte
+		if isEnc {
+			g = encG
+			key = encKey
+		}
+		rv := g.vfs.reboot()
+		writeUnit := func(id node.UnitID, plainPage []byte) {
+			rawOff := int(id) * UnitSize
+			if isEnc {
+				var sealed [UnitSize]byte
+				if err := g.cipher.SealFrame(sealed[:], plainPage, uint64(id), 1); err != nil {
+					t.Fatal(err)
+				}
+				copy(rv.durable[rawOff:rawOff+UnitSize], sealed[:])
+				copy(rv.volatile[rawOff:rawOff+UnitSize], sealed[:])
+			} else {
+				var cp [UnitSize]byte
+				copy(cp[:], plainPage)
+				binary.LittleEndian.PutUint64(cp[UnitSize-8:], xxh3.Hash(cp[:UnitSize-8]))
+				copy(rv.durable[rawOff:rawOff+UnitSize], cp[:])
+				copy(rv.volatile[rawOff:rawOff+UnitSize], cp[:])
+			}
+		}
+		readPlainUnit := func(id node.UnitID) [UnitSize]byte {
+			var out [UnitSize]byte
+			rawOff := int(id) * UnitSize
+			if isEnc {
+				if err := g.cipher.OpenFrame(out[:], rv.durable[rawOff:rawOff+UnitSize], uint64(id), 1); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				copy(out[:], rv.durable[rawOff:rawOff+UnitSize])
+			}
+			return out
+		}
+		rewriteActiveMeta := func(m file.Meta) {
+			slotOff := 0
+			if g.slotIdx == 1 {
+				slotOff = file.SlotBOffset
+			}
+			var slotBuf [file.EncryptedSlotSize]byte
+			if err := file.EncodeMetaSlot(slotBuf[:], g.slotIdx, m, g.cipher); err != nil {
+				t.Fatal(err)
+			}
+			n := file.SlotEncodedSize(g.cipher)
+			copy(rv.durable[slotOff:slotOff+n], slotBuf[:n])
+			copy(rv.volatile[slotOff:slotOff+n], slotBuf[:n])
+		}
+
+		switch mode & 0x07 {
+		case 0:
+			// Self-loop on RPLTail (prev = rplTail) or 2-cycle (rplHead.prev = rplTail).
+			if off&1 == 0 {
+				seg := readPlainUnit(g.rplTail)
+				binary.LittleEndian.PutUint64(seg[8:16], uint64(g.rplTail))
+				writeUnit(g.rplTail, seg[:])
+			} else {
+				seg := readPlainUnit(g.rplHead)
+				binary.LittleEndian.PutUint64(seg[8:16], uint64(g.rplTail))
+				writeUnit(g.rplHead, seg[:])
+			}
+		case 1:
+			// Out-of-bounds prev pointer (>= HighWater or meta unit 1) in RPLTail.
+			seg := readPlainUnit(g.rplTail)
+			badPrev := uint64(1)
+			if off&1 != 0 {
+				badPrev = g.meta.HighWater + (val % 64)
+			}
+			binary.LittleEndian.PutUint64(seg[8:16], badPrev)
+			writeUnit(g.rplTail, seg[:])
+		case 2:
+			// Mutate Meta.RPLHeadSkip (past head count or ^uint32(0)) or RPLHead/RPLTail mismatch.
+			m := g.meta
+			if off&1 == 0 {
+				m.RPLHeadSkip = uint32(150 + (val % 1000))
+			} else {
+				m.RPLHead = 0 // non-zero RPLTail with zero RPLHead!
+			}
+			rewriteActiveMeta(m)
+		case 3:
+			// Corrupt an RPL entry inside RPLTail (huge count, zero-count marker, First+Count > HighWater) and reseal!
+			seg := readPlainUnit(g.rplTail)
+			pos := rplHeaderSize + int(off)%(UnitSize-rplHeaderSize-64)
+			binary.LittleEndian.PutUint64(seg[pos:pos+8], val)
+			writeUnit(g.rplTail, seg[:])
+		case 4:
+			// Corrupt RPL segment entry count u16 at [2:4] and reseal!
+			seg := readPlainUnit(g.rplTail)
+			binary.LittleEndian.PutUint16(seg[2:4], uint16(val))
+			writeUnit(g.rplTail, seg[:])
+		case 5:
+			// Flip raw unauthenticated byte inside RPLHead or RPLTail.
+			target := g.rplTail
+			if off&1 != 0 {
+				target = g.rplHead
+			}
+			pos := int(target)*UnitSize + int(off)%UnitSize
+			b := byte(val) | 1
+			rv.durable[pos] ^= b
+			rv.volatile[pos] ^= b
+		default:
+			// Mutate overflow extent head or follower unit bytes!
+			target := g.extHead + node.UnitID(off%4)
+			pos := int(target)*UnitSize + int(off)%UnitSize
+			if pos < int(rv.size) {
+				b := byte(val) | 1
+				rv.durable[pos] ^= b
+				rv.volatile[pos] ^= b
+			}
+		}
+
+		p, err := Open("", Options{
+			MaxSize:       vfsMax,
+			VFS:           rv,
+			Checksums:     true,
+			EncryptionKey: key,
+		})
+		if err != nil {
+			return
+		}
+		defer p.Close()
+
+		snap := p.Snapshot()
+		checkCorrupt := func(where string, cerr error) {
+			if cerr != nil && !errors.Is(cerr, node.ErrCorrupt) {
+				t.Fatalf("%s error %v does not wrap node.ErrCorrupt", where, cerr)
+			}
+		}
+		hb, herr := snap.Frame(g.extHead, 1)
+		checkCorrupt("Snap.Frame(extHead)", herr)
+		if herr == nil {
+			_, berr := snap.ExtentBody(g.extHead, hb, g.extLen)
+			checkCorrupt("Snap.ExtentBody", berr)
+			_, jerr := snap.ExtentBodyJudged(nil, g.extHead, hb, g.extLen)
+			checkCorrupt("Snap.ExtentBodyJudged", jerr)
+		}
+		checkCorrupt("Snap.ScrubRun", snap.ScrubRun(g.extHead, node.ExtentRunUnits(g.extLen)))
+
+		// Also verify a post-Open allocation + Commit over the recovered/quarantined RPL state!
+		nid, nbuf := p.AllocFrames(1, 2)
+		nbuf[0] = node.PageLeafInterleaved
+		if cerr := p.Commit(nid); cerr != nil {
+			t.Fatalf("post-recovery Commit failed: %v", cerr)
 		}
 	})
 }

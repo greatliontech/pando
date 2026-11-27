@@ -883,3 +883,177 @@ func TestCoordinatorWaitCommitPollFallback(t *testing.T) {
 		t.Fatalf("waitCommitPoll closeCh = %v, want ErrCoordinatorClosed", err)
 	}
 }
+
+// TestCoordinatorMaxAllowedReadersScale exercises OpenCoordinator at the full
+// MaxAllowedReaders (1 << 20 = 1,048,576 slots -> 32 MiB + 64 B sparse sidecar
+// and 16,384-word bitmap), verifying low-slot reuse, HighSlot watermark bounded
+// scans, high-index OS slot lock/reap, and clean Close.
+func TestCoordinatorMaxAllowedReadersScale(t *testing.T) {
+	dir := t.TempDir()
+	storePath := filepath.Join(dir, "maxreaders.pando")
+	if err := os.WriteFile(storePath, make([]byte, 8192), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	id, err := file.NewStoreID()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	c1, err := OpenCoordinator(storePath, id, CoordinatorOptions{MaxReaders: MaxAllowedReaders}, func() (uint64, error) {
+		return 1, nil
+	})
+	if err != nil {
+		t.Fatalf("OpenCoordinator(MaxAllowedReaders): %v", err)
+	}
+	defer c1.Close()
+
+	st, err := os.Stat(storePath + ".lock")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantSize := coordFileSize(MaxAllowedReaders)
+	if st.Size() != wantSize {
+		t.Fatalf("lock file size = %d, want %d", st.Size(), wantSize)
+	}
+
+	c2, err := OpenCoordinator(storePath, id, CoordinatorOptions{MaxReaders: MaxAllowedReaders}, func() (uint64, error) {
+		return 1, nil
+	})
+	if err != nil {
+		t.Fatalf("peer OpenCoordinator(MaxAllowedReaders): %v", err)
+	}
+	defer c2.Close()
+
+	s0, err := c1.AcquireReaderSlot()
+	if err != nil || s0 != 0 {
+		t.Fatalf("c1 AcquireReaderSlot = (%d, %v), want (0, nil)", s0, err)
+	}
+	c1.PublishReaderSlot(s0, 4, 9)
+
+	s1, err := c2.AcquireReaderSlot()
+	if err != nil || s1 != 1 {
+		t.Fatalf("c2 AcquireReaderSlot = (%d, %v), want (1, nil)", s1, err)
+	}
+	c2.PublishReaderSlot(s1, 5, 12)
+
+	pins := c1.ActiveReaders(nil, 5)
+	if len(pins) != 2 {
+		t.Fatalf("ActiveReaders len = %d, want 2 (%+v)", len(pins), pins)
+	}
+	if n := c1.ReapStaleReaders(); n != 0 {
+		t.Fatalf("ReapStaleReaders = %d, want 0", n)
+	}
+
+	// Release slot 0 and verify immediate low-slot reuse (slot 0 reclaimed without
+	// advancing HighSlot toward 1,048,576).
+	c1.ReleaseReaderSlot(s0)
+	reused, err := c1.AcquireReaderSlot()
+	if err != nil || reused != 0 {
+		t.Fatalf("reused slot = (%d, %v), want (0, nil)", reused, err)
+	}
+	c1.ReleaseReaderSlot(reused)
+	c2.ReleaseReaderSlot(s1)
+
+	if gotHigh := atomic.LoadUint32(&c1.header().HighSlot); gotHigh != 2 {
+		t.Fatalf("HighSlot = %d, want 2", gotHigh)
+	}
+}
+
+// FuzzCoordinatorLiveSharedMemoryCorruption mutates MAP_SHARED coordHeader
+// fields (HighSlot, ShrinkSeq, CommittedSeq, Waiters, FutexSeq) and a peer
+// handle's OS-locked coordSlot (odd Gen, extreme Seq/Root/PID) while invoking
+// ActiveReaders, ReapStaleReaders, ReadStabilizedSize, PublishCommit,
+// WakeWaiters, and short-timeout WaitCommit.
+func FuzzCoordinatorLiveSharedMemoryCorruption(f *testing.F) {
+	f.Add(uint32(999999), uint32(1), uint64(^uint64(0)), uint64(1), uint64(0), uint64(1), byte(0x01))
+	f.Add(^uint32(0), uint32(0), uint64(0), uint64(3), ^uint64(0), ^uint64(0), byte(0x0f))
+	f.Add(uint32(0), uint32(7), uint64(42), uint64(2), uint64(5), uint64(1), byte(0x03))
+
+	baseDir := f.TempDir()
+	storePath := filepath.Join(baseDir, "fuzz.pando")
+	if err := os.WriteFile(storePath, make([]byte, 8192), 0o600); err != nil {
+		f.Fatal(err)
+	}
+	id, err := file.NewStoreID()
+	if err != nil {
+		f.Fatal(err)
+	}
+	const maxR = 16
+	cVictim, err := OpenCoordinator(storePath, id, CoordinatorOptions{MaxReaders: maxR, RetryInterval: time.Millisecond}, func() (uint64, error) {
+		return 2, nil
+	})
+	if err != nil {
+		f.Fatal(err)
+	}
+	cPeer, err := OpenCoordinator(storePath, id, CoordinatorOptions{MaxReaders: maxR, RetryInterval: time.Millisecond}, func() (uint64, error) {
+		return 2, nil
+	})
+	if err != nil {
+		_ = cVictim.Close()
+		f.Fatal(err)
+	}
+	peerSlot, err := cPeer.AcquireReaderSlot()
+	if err != nil {
+		_ = cPeer.Close()
+		_ = cVictim.Close()
+		f.Fatal(err)
+	}
+	f.Cleanup(func() {
+		cPeer.ReleaseReaderSlot(peerSlot)
+		_ = cPeer.Close()
+		_ = cVictim.Close()
+	})
+
+	f.Fuzz(func(t *testing.T, highSlot, shrinkSeq uint32, committedSeq, slotGen, slotSeq, slotRoot uint64, mode byte) {
+		hdr := cVictim.header()
+		defer func() {
+			atomic.StoreUint32(&hdr.ShrinkSeq, 0)
+			atomic.StoreUint32(&hdr.HighSlot, uint32(peerSlot+1))
+			atomic.StoreUint64(&hdr.CommittedSeq, 2)
+			atomic.StoreUint32(&hdr.Waiters, 0)
+			cPeer.PublishReaderSlot(peerSlot, 2, 0)
+		}()
+
+		atomic.StoreUint32(&hdr.HighSlot, highSlot)
+		atomic.StoreUint32(&hdr.ShrinkSeq, shrinkSeq)
+		atomic.StoreUint64(&hdr.CommittedSeq, committedSeq)
+		if mode&0x01 != 0 {
+			atomic.StoreUint32(&hdr.Waiters, ^uint32(0))
+		} else {
+			atomic.StoreUint32(&hdr.Waiters, 0)
+		}
+		atomic.StoreUint32(&hdr.FutexSeq, uint32(mode))
+
+		sl := cVictim.slot(peerSlot)
+		atomic.StoreUint64(&sl.Gen, slotGen)
+		atomic.StoreUint64(&sl.Seq, slotSeq)
+		atomic.StoreUint64(&sl.Root, slotRoot)
+
+		// 1. ActiveReaders must never spin unboundedly even when OS-locked sl.Gen is odd;
+		// when HighSlot covers peerSlot and slotGen is odd, it must emit an Unsettled pin.
+		pins := cVictim.ActiveReaders(nil, 2)
+		if int(min(highSlot, uint32(maxR))) > peerSlot && slotGen&1 != 0 {
+			if len(pins) != 1 || !pins[0].Unsettled || pins[0].Seq != 1 || pins[0].Root != 0 {
+				t.Fatalf("odd Gen on live peer slot yielded %+v, want [{Seq:1 Root:0 Unsettled:true}]", pins)
+			}
+		}
+
+		// 2. ReapStaleReaders must never reap cPeer's live OS-locked slot.
+		if n := cVictim.ReapStaleReaders(); n != 0 {
+			t.Fatalf("ReapStaleReaders reaped %d live OS-locked slots", n)
+		}
+
+		// 3. ReadStabilizedSize must heal any odd ShrinkSeq when no writer lock is held.
+		sz, err := cVictim.ReadStabilizedSize(func() (int64, error) { return 8192, nil })
+		if err != nil || sz != 8192 {
+			t.Fatalf("ReadStabilizedSize = (%d, %v), want (8192, nil)", sz, err)
+		}
+
+		// 4. PublishCommit, WakeWaiters, and short-timeout WaitCommit must never panic or hang.
+		cVictim.PublishCommit(committedSeq)
+		cVictim.WakeWaiters()
+		ctx, cancel := context.WithTimeout(context.Background(), 400*time.Microsecond)
+		_, _ = cVictim.WaitCommit(ctx, nil, ^uint64(0)-1, func() (uint64, error) { return 2, nil })
+		cancel()
+	})
+}

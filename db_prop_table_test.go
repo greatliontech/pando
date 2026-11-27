@@ -25,7 +25,7 @@ func mkdirAllProp(dir string) error {
 
 func genValidTreeConfig(t *rapid.T, label string) TreeConfig {
 	branch := BranchLayout(rapid.IntRange(0, 2).Draw(t, label+".branch"))
-	exp := rapid.SampledFrom([]int{0, 1, 2, 3}).Draw(t, label+".exp")
+	exp := rapid.SampledFrom([]int{0, 1, 2, 3, 4}).Draw(t, label+".exp")
 	if testing.Short() && exp >= 2 {
 		exp = 1
 	}

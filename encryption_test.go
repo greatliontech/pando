@@ -307,7 +307,10 @@ func TestPropEncryptedDBStateful(t *testing.T) {
 		path := filepath.Join(dir, "enc.pando")
 		key := rapid.SliceOfN(rapid.Byte(), 32, 32).Draw(t, "key")
 		anchored := rapid.Bool().Draw(t, "anchored")
-		exp := uint8(rapid.SampledFrom([]int{0, 1, 2}).Draw(t, "nodeSizeExp"))
+		exp := uint8(rapid.SampledFrom([]int{0, 1, 2, 3, 4}).Draw(t, "nodeSizeExp"))
+		if testing.Short() && exp >= 2 {
+			exp = 1
+		}
 		leaf := rapid.SampledFrom([]LeafLayout{LeafInterleaved, LeafSegregated}).Draw(t, "leaf")
 		branch := rapid.SampledFrom([]BranchLayout{BranchPlain, BranchSegregated, BranchBuffered}).Draw(t, "branch")
 		tcfgA := TreeConfig{

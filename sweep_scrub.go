@@ -83,7 +83,10 @@ func (m *markSet) has(id node.UnitID) bool {
 func (db *DB) markAcquirable() (*markSet, uint64, error) {
 	mark := newMarkSet(db.p.HighWater())
 	mark.run(0, int(db.p.MetaUnitCount()))
-	states := db.p.MaintStates()
+	states, err := db.p.MaintStates()
+	if err != nil {
+		return nil, 0, err
+	}
 	oldest := ^uint64(0)
 	rw := reachWalk{
 		mark:   mark,

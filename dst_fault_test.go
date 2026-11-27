@@ -1693,3 +1693,164 @@ func TestDSTCrashRecoverySlowDisk(t *testing.T) {
 		})
 	}
 }
+
+// TestDSTEncryptedMaintCrashTear drives an encrypted every-commit store across
+// both CrashTear policies while CompactStep (relocation + ftruncate shrink) and
+// DefragStep interleave with multi-unit/overflow updates, cutting mid-flight
+// and verifying post-crash recovery, zero plaintext leakage, zero Scrub faults,
+// and zero leaked units.
+func TestDSTEncryptedMaintCrashTear(t *testing.T) {
+	key := bytes.Repeat([]byte{0xd3}, 32)
+	canary := []byte("ENC-MAINT-CRASH-SECRET-CANARY")
+	for _, seed := range []uint64{1, 8, 34, 144} {
+		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
+			dstSim(t, seed, func(t *testing.T) {
+				var committed atomic.Int64
+				dstSlowHost(func() {
+					go func() {
+						db, err := pando.Create(dstPath, pando.Options{
+							MaxSize:       1 << 26,
+							EncryptionKey: key,
+						}, func(tx *pando.Tx) error {
+							kv, err := tx.CreateTree("kv", pando.TreeConfig{
+								NodeSizeExp: 1,
+								Leaf:        pando.LeafSegregated,
+								Branch:      pando.BranchSegregated,
+							})
+							if err != nil {
+								return err
+							}
+							buf, err := tx.CreateTree("buf", pando.TreeConfig{
+								NodeSizeExp:  1,
+								Leaf:         pando.LeafSegregated,
+								Branch:       pando.BranchBuffered,
+								BufferFence:  true,
+								SidecarDepth: 1,
+							})
+							if err != nil {
+								return err
+							}
+							// Seed low-unit filler deleted in epoch 1 so CompactStep relocates and shrinks!
+							for i := 0; i < 20; i++ {
+								if err := kv.Put([]byte(fmt.Sprintf("pad/%02d", i)), append(bytes.Repeat([]byte{'P'}, 4500), canary...)); err != nil {
+									return err
+								}
+							}
+							return buf.Put([]byte("init"), canary)
+						})
+						if err != nil {
+							return
+						}
+
+						for i := int64(1); i <= 160; i++ {
+							if err := db.Update(func(tx *pando.Tx) error {
+								kv, err := tx.Tree("kv")
+								if err != nil {
+									return err
+								}
+								buf, err := tx.Tree("buf")
+								if err != nil {
+									return err
+								}
+								if i == 1 {
+									if err := kv.DeleteRange([]byte("pad/"), []byte("pad~")); err != nil {
+										return err
+									}
+								}
+								val := append([]byte(fmt.Sprintf("v/%d:", i)), canary...)
+								if i%7 == 0 {
+									val = append(bytes.Repeat([]byte{byte(i)}, 5000), canary...)
+								}
+								if err := kv.Put([]byte(fmt.Sprintf("k/%04d", i)), val); err != nil {
+									return err
+								}
+								if err := buf.Put([]byte(fmt.Sprintf("b/%04d", i)), val); err != nil {
+									return err
+								}
+								return kv.Put([]byte("epoch"), []byte(fmt.Sprintf("%d", i)))
+							}); err != nil {
+								return
+							}
+							committed.Store(i)
+
+							if i%4 == 0 {
+								if _, err := db.CompactStep(32); err != nil {
+									return
+								}
+								time.Sleep(500 * time.Microsecond)
+							} else if i%4 == 2 {
+								if _, err := db.DefragStep(32); err != nil {
+									return
+								}
+								time.Sleep(500 * time.Microsecond)
+							}
+						}
+					}()
+				})
+
+				dstCut(t, seed, 60*time.Millisecond, 24*dstDiskLatency, committed.Load, 4, 160)
+
+				simulation.Host("db", func() {
+					rawBytes, err := os.ReadFile(dstPath)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if bytes.Contains(rawBytes, canary) {
+						t.Fatal("plaintext canary leaked onto crashed encrypted store")
+					}
+
+					rdb, err := pando.Open(dstPath, pando.Options{
+						MaxSize:       1 << 26,
+						EncryptionKey: key,
+					})
+					if err != nil {
+						t.Fatalf("post-crash encrypted Open: %v", err)
+					}
+					defer rdb.Close()
+
+					rep, err := rdb.Scrub()
+					if err != nil || len(rep.Faults) != 0 {
+						t.Fatalf("post-crash Scrub = (%+v, %v)", rep, err)
+					}
+					if swept, err := rdb.SweepLeaked(); err != nil || swept != 0 {
+						t.Fatalf("post-crash SweepLeaked = (%d, %v), want (0, nil)", swept, err)
+					}
+
+					floor := committed.Load()
+					if err := rdb.View(func(tx *pando.Tx) error {
+						kv, err := tx.Tree("kv")
+						if err != nil {
+							return err
+						}
+						buf, err := tx.Tree("buf")
+						if err != nil {
+							return err
+						}
+						ev, ok, err := kv.Get([]byte("epoch"))
+						if err != nil || !ok {
+							return fmt.Errorf("epoch = (%q, %v, %v)", ev, ok, err)
+						}
+						var got int64
+						if _, err := fmt.Sscanf(string(ev), "%d", &got); err != nil {
+							return err
+						}
+						if got < floor || got > floor+1 {
+							return fmt.Errorf("recovered epoch %d outside [%d, %d]", got, floor, floor+1)
+						}
+						for j := int64(1); j <= got; j++ {
+							if _, ok, err := kv.Get([]byte(fmt.Sprintf("k/%04d", j))); err != nil || !ok {
+								return fmt.Errorf("kv missing k/%04d: ok=%v err=%v", j, ok, err)
+							}
+							if _, ok, err := buf.Get([]byte(fmt.Sprintf("b/%04d", j))); err != nil || !ok {
+								return fmt.Errorf("buf missing b/%04d: ok=%v err=%v", j, ok, err)
+							}
+						}
+						return nil
+					}); err != nil {
+						t.Fatal(err)
+					}
+				})
+			})
+		})
+	}
+}

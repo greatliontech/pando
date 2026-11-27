@@ -31,6 +31,8 @@ func FuzzCoreCOWCommitAndSnapshotIsolation(f *testing.F) {
 	f.Add([]byte{0x00, 0x01, 0x10, 0x02, 0x20, 0x03, 0x04, 0x00, 0x30})
 	f.Add([]byte{0x01, 0x00, 0xaa, 0x01, 0xbb, 0x02, 0xcc, 0x03, 0x05, 0x00, 0xdd})
 	f.Add([]byte{0x00, 0x01, 0x04, 0x00, 0x00, 0x02, 0x05, 0x00, 0x00, 0x03})
+	// 64 KiB + 32 KiB mixed geometry (exp0=4, exp1=3 -> 24 = 0x18) + Put + Snapshot + DeleteRange (6) + DefragStep (7).
+	f.Add([]byte{0x18, 0x00, 0x01, 0x01, 0x82, 0x02, 0x00, 0x06, 0x21, 0x07, 0x00, 0x04, 0x00, 0x03, 0x00, 0x05, 0x00})
 
 	f.Fuzz(func(t *testing.T, data []byte) {
 		if len(data) < 3 {
@@ -38,11 +40,19 @@ func FuzzCoreCOWCommitAndSnapshotIsolation(f *testing.F) {
 		}
 		dir := t.TempDir()
 		path := filepath.Join(dir, "cow.pando")
-		db, err := Create(path, Options{Anchored: true, Windows: WindowsOff}, func(tx *Tx) error {
+		exp0 := uint8(data[0] % 5)
+		exp1 := uint8((data[0] >> 3) % 5)
+		db, err := Create(path, Options{Anchored: true, MaxSize: 64 << 20, Windows: WindowsOff}, func(tx *Tx) error {
 			for _, name := range []string{"t0", "t1"} {
-				cfg := TreeConfig{}
+				cfg := TreeConfig{NodeSizeExp: exp0}
 				if name == "t1" {
-					cfg = TreeConfig{Leaf: LeafSegregated, Branch: BranchBuffered, BufferFence: true, SidecarDepth: 1}
+					cfg = TreeConfig{
+						NodeSizeExp:  exp1,
+						Leaf:         LeafSegregated,
+						Branch:       BranchBuffered,
+						BufferFence:  true,
+						SidecarDepth: 1,
+					}
 				}
 				if _, err := tx.CreateTree(name, cfg); err != nil {
 					return err
@@ -157,8 +167,8 @@ func FuzzCoreCOWCommitAndSnapshotIsolation(f *testing.F) {
 		anchorPages := capturePhysical()
 		lastSeq := db.committed.Load().Seq()
 
-		for i := 0; i+1 < len(data); i += 2 {
-			op, arg := data[i]%6, data[i+1]
+		for i := 1; i+1 < len(data); i += 2 {
+			op, arg := data[i]%8, data[i+1]
 			switch op {
 			case 0, 1:
 				// Multi-tree atomic commit touching both t0 and t1.
@@ -238,6 +248,52 @@ func FuzzCoreCOWCommitAndSnapshotIsolation(f *testing.F) {
 				// Online compaction step (exercises relocation under pins/anchor and checkpoints on exit).
 				if _, err := db.CompactStep(8); err != nil {
 					t.Fatal(err)
+				}
+				anchorPages = capturePhysical()
+				lastSeq = db.committed.Load().Seq()
+
+			case 6:
+				// DeleteRange across both plain (t0) and BranchBuffered (t1) geometries.
+				loIdx := int(arg & 0x0f)
+				hiIdx := loIdx + int(1+(arg>>4)%6)
+				lo0, hi0 := fmt.Sprintf("k/%02d", loIdx), fmt.Sprintf("k/%02d", hiIdx)
+				lo1, hi1 := fmt.Sprintf("idx/%02d", loIdx), fmt.Sprintf("idx/%02d", hiIdx)
+				if err := db.Update(func(tx *Tx) error {
+					t0, err := tx.Tree("t0")
+					if err != nil {
+						return err
+					}
+					if err := t0.DeleteRange([]byte(lo0), []byte(hi0)); err != nil {
+						return err
+					}
+					t1, err := tx.Tree("t1")
+					if err != nil {
+						return err
+					}
+					return t1.DeleteRange([]byte(lo1), []byte(hi1))
+				}); err != nil {
+					t.Fatalf("DeleteRange: %v", err)
+				}
+				for k := range curState["t0"] {
+					if k >= lo0 && k < hi0 {
+						delete(curState["t0"], k)
+					}
+				}
+				for k := range curState["t1"] {
+					if k >= lo1 && k < hi1 {
+						delete(curState["t1"], k)
+					}
+				}
+				newSeq := db.committed.Load().Seq()
+				if newSeq < lastSeq || newSeq > lastSeq+1 {
+					t.Fatalf("DeleteRange seq jump: %d -> %d", lastSeq, newSeq)
+				}
+				lastSeq = newSeq
+
+			case 7:
+				// Online defragmentation step (checkpoints on exit like CompactStep and must preserve live snapshots).
+				if _, err := db.DefragStep(8); err != nil {
+					t.Fatalf("DefragStep: %v", err)
 				}
 				anchorPages = capturePhysical()
 				lastSeq = db.committed.Load().Seq()

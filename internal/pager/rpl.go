@@ -369,7 +369,7 @@ func pinBlocked(e rplEntry, pins []uint64) bool {
 		return false
 	}
 	for _, s := range pins {
-		if e.alloc <= s && s < e.seq {
+		if s == 0 || (e.alloc <= s && s < e.seq) {
 			return true
 		}
 	}

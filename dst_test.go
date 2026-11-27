@@ -3,6 +3,7 @@
 package pando_test
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"slices"
@@ -965,6 +966,148 @@ func TestDSTMixedGeometry(t *testing.T) {
 					// is a live unit misread as leaked.
 					if swept, err := db.SweepLeaked(); err != nil || swept != 0 {
 						t.Fatalf("post-recovery sweep: swept=%d err=%v", swept, err)
+					}
+				})
+			})
+		})
+	}
+}
+
+// TestDSTMixedGeometryDeleteRangeAndDefragCrash exercises all 5 frame sizes
+// (NodeSizeExp 0..4 = 4, 8, 16, 32, and 64 KiB, mixing plain and BranchBuffered
+// layouts) inside one store while interleaving Put, DeleteRange, and DefragStep
+// across power-loss tears.
+func TestDSTMixedGeometryDeleteRangeAndDefragCrash(t *testing.T) {
+	names := []string{"g0", "g1", "g2", "g3", "g4"}
+	for _, seed := range []uint64{1, 8, 34, 144} {
+		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
+			dstSim(t, seed, func(t *testing.T) {
+				var committed atomic.Int64
+				dstSlowHost(func() {
+					go func() {
+						db, err := pando.Create(dstPath, pando.Options{MaxSize: 128 << 20}, func(tx *pando.Tx) error {
+							for e, name := range names {
+								cfg := pando.TreeConfig{
+									NodeSizeExp: uint8(e),
+									Leaf:        pando.LeafSegregated,
+									Branch:      pando.BranchSegregated,
+								}
+								if e%2 == 1 {
+									cfg.Branch = pando.BranchBuffered
+									cfg.BufferFence = true
+									cfg.SidecarDepth = 1
+								}
+								if _, err := tx.CreateTree(name, cfg); err != nil {
+									return err
+								}
+							}
+							return nil
+						})
+						if err != nil {
+							return
+						}
+
+						for step := int64(1); step <= 120; step++ {
+							if err := db.Update(func(tx *pando.Tx) error {
+								for _, name := range names {
+									tr, err := tx.Tree(name)
+									if err != nil {
+										return err
+									}
+									// Insert 2 permanent epoch keys + 2 transient range-deleted keys.
+									for j := 0; j < 2; j++ {
+										if err := tr.Put([]byte(fmt.Sprintf("keep/%04d/%d", step, j)), bytes.Repeat([]byte{'K'}, 256)); err != nil {
+											return err
+										}
+										if err := tr.Put([]byte(fmt.Sprintf("tmp/%04d/%d", step, j)), bytes.Repeat([]byte{'T'}, 384)); err != nil {
+											return err
+										}
+									}
+									if step%3 == 0 {
+										lo := fmt.Sprintf("tmp/%04d/", step-2)
+										hi := fmt.Sprintf("tmp/%04d/", step+1)
+										if err := tr.DeleteRange([]byte(lo), []byte(hi)); err != nil {
+											return err
+										}
+									}
+									if err := tr.Put([]byte("epoch"), []byte(fmt.Sprintf("%d", step))); err != nil {
+										return err
+									}
+								}
+								return nil
+							}); err != nil {
+								return
+							}
+							committed.Store(step)
+
+							if step%5 == 0 {
+								if _, err := db.DefragStep(32); err != nil {
+									return
+								}
+								time.Sleep(500 * time.Microsecond)
+							}
+						}
+					}()
+				})
+
+				dstCut(t, seed, 80*time.Millisecond, 32*dstDiskLatency, committed.Load, 3, 120)
+
+				simulation.Host("db", func() {
+					rdb, err := pando.Open(dstPath, pando.Options{MaxSize: 128 << 20})
+					if err != nil {
+						t.Fatalf("post-crash Open: %v", err)
+					}
+					defer rdb.Close()
+
+					rep, err := rdb.Scrub()
+					if err != nil || len(rep.Faults) != 0 {
+						t.Fatalf("post-crash Scrub = (%+v, %v)", rep, err)
+					}
+					if swept, err := rdb.SweepLeaked(); err != nil || swept != 0 {
+						t.Fatalf("post-crash SweepLeaked = (%d, %v), want (0, nil)", swept, err)
+					}
+
+					floor := committed.Load()
+					if err := rdb.View(func(tx *pando.Tx) error {
+						var commonEpoch int64 = -1
+						for _, name := range names {
+							tr, err := tx.Tree(name)
+							if err != nil {
+								return err
+							}
+							ev, ok, err := tr.Get([]byte("epoch"))
+							if err != nil || !ok {
+								return fmt.Errorf("%s epoch = (%q, %v, %v)", name, ev, ok, err)
+							}
+							var got int64
+							if _, err := fmt.Sscanf(string(ev), "%d", &got); err != nil {
+								return err
+							}
+							if got < floor || got > floor+1 {
+								return fmt.Errorf("%s recovered epoch %d outside [%d, %d]", name, got, floor, floor+1)
+							}
+							if commonEpoch == -1 {
+								commonEpoch = got
+							} else if got != commonEpoch {
+								return fmt.Errorf("multi-tree atomicity broken: %s=%d != %d", name, got, commonEpoch)
+							}
+							for s := int64(1); s <= got; s++ {
+								if _, ok, err := tr.Get([]byte(fmt.Sprintf("keep/%04d/0", s))); err != nil || !ok {
+									return fmt.Errorf("%s missing keep/%04d/0: ok=%v err=%v", name, s, ok, err)
+								}
+							}
+							// Every completed step%3 DeleteRange at or below got must have erased its tmp window!
+							for s := int64(3); s <= got; s += 3 {
+								for victim := s - 2; victim <= s; victim++ {
+									if _, ok, err := tr.Get([]byte(fmt.Sprintf("tmp/%04d/0", victim))); err != nil || ok {
+										return fmt.Errorf("%s retained deleted tmp/%04d/0: ok=%v err=%v", name, victim, ok, err)
+									}
+								}
+							}
+						}
+						return nil
+					}); err != nil {
+						t.Fatal(err)
 					}
 				})
 			})

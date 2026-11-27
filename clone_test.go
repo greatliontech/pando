@@ -330,7 +330,11 @@ func TestCloneOfAnUnanchoredState(t *testing.T) {
 	if err := db.Checkpoint(); err != nil {
 		t.Fatal(err)
 	}
-	anchored := db.p.MaintStates()[1].Seq // the anchor's meta
+	ms0, err := db.p.MaintStates()
+	if err != nil {
+		t.Fatal(err)
+	}
+	anchored := ms0[1].Seq // the anchor's meta
 	if err := db.Update(func(tx *Tx) error {
 		tr, err := tx.Tree("t")
 		if err != nil {
@@ -352,7 +356,11 @@ func TestCloneOfAnUnanchoredState(t *testing.T) {
 	if err := snap.CloneTo(clonePath); err != nil {
 		t.Fatal(err)
 	}
-	if got := db.p.MaintStates()[1].Seq; got != anchored {
+	ms1, err := db.p.MaintStates()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := ms1[1].Seq; got != anchored {
 		t.Fatalf("the clone moved the source's anchor: %d, want %d", got, anchored)
 	}
 	c, err := openOrCreate(clonePath, Options{})

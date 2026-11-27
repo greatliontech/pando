@@ -7,6 +7,7 @@ import (
 	"math"
 	"slices"
 	"sort"
+	"sync"
 	"testing"
 
 	"pgregory.net/rapid"
@@ -603,19 +604,50 @@ func FuzzNodeCorruptPageNoPanic(f *testing.F) {
 	f.Add(byte(0x04), byte(0x04), []byte{0x04, 0x10, 0x05, 0x20})
 	f.Add(byte(0x05), byte(0x09), []byte{0x01, 0x03, 0x06, 0x40, 0x12, 0x05})
 	f.Add(byte(0x07), byte(0x00), []byte{0x02, 0x10, 0x06, 0xff})
+	// 32 KiB and 64 KiB + Encrypted=true + BufferFence=true seeds (covering segbHeapMax 0x8000).
+	f.Add(byte(0x04), byte(0x72), []byte{0x80, 0x00, 0xff, 0x00, 0x06, 0x80})
+	f.Add(byte(0x05), byte(0x9a), []byte{0xff, 0xd8, 0x01, 0x00, 0x07, 0x80})
+
+	pageSizes := [5]int{4096, 8192, 16384, 32768, 65536}
+	type goldenEntry struct {
+		pages [][]byte
+		side  []byte
+	}
+	var (
+		goldenMu sync.Mutex
+		golden   = map[byte]goldenEntry{}
+	)
+	getGolden := func(key byte, cfg *Config) goldenEntry {
+		goldenMu.Lock()
+		defer goldenMu.Unlock()
+		if g, ok := golden[key]; ok {
+			return g
+		}
+		pages, side := builtPages(cfg)
+		g := goldenEntry{pages: pages, side: side}
+		golden[key] = g
+		return g
+	}
 
 	f.Fuzz(func(t *testing.T, ptype, cfgBits byte, muts []byte) {
+		psIdx := int(cfgBits>>5) % len(pageSizes)
 		enc := cfgBits&0x10 != 0
+		sfxW := 0
+		if cfgBits&0x08 != 0 {
+			sfxW = 8
+		}
 		cfg := &Config{
-			PageSize:    4096,
+			PageSize:    pageSizes[psIdx],
 			GroupTarget: 4,
-			SuffixWidth: int(cfgBits & 0x0c),
+			SuffixWidth: sfxW,
 			Checksums:   !enc && cfgBits&0x01 != 0,
 			Encrypted:   enc,
 			BufferFence: cfgBits&0x02 != 0,
 			SpillDepth:  1,
 		}
-		pages, side := builtPages(cfg)
+		gKey := byte(psIdx)<<5 | (cfgBits & 0x1b)
+		g := getGolden(gKey, cfg)
+		pages, side := g.pages, g.side
 		var base []byte
 		switch ptype % 7 {
 		case 0, 1, 2, 3, 4:
@@ -682,6 +714,17 @@ func FuzzNodeCorruptPageNoPanic(f *testing.F) {
 		verr := validateAny(cfg, page)
 		if verr != nil {
 			checkVerdict("Validate", verr)
+			// Also verify every concrete validator wraps ErrCorrupt+ErrStructure on foreign/unknown types.
+			for _, v := range []error{
+				LeafInterleaved{}.Validate(cfg, page),
+				LeafSegregated{}.Validate(cfg, page),
+				BranchPlain{}.Validate(cfg, page),
+				BranchSegregated{}.Validate(cfg, page),
+				BranchBuffered{}.Validate(cfg, page),
+				ValidateSidecar(cfg, page),
+			} {
+				checkVerdict("ConcreteValidate", v)
+			}
 			checkReaderVerdicts()
 			readEverything(cfg, page, sideCopy)
 			return
@@ -776,6 +819,98 @@ func TestNodeKeyAndInlineTBoundaryTable(t *testing.T) {
 							_, _, _, ok, err := l.Search(cfg, page, e.Key, &kb, tc)
 							if err != nil || !ok {
 								t.Fatalf("Search key len %d failed: ok=%v err=%v", len(e.Key), ok, err)
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// 3. Exhaustive DeriveInlineT + MaxInlineVal two-entry leaf and two-separator
+	// branch fit matrix across 4..64 KiB, Encrypted, Checksums, BufferFence, and SuffixWidth.
+	allLeaves := []validatableLeaf{LeafInterleaved{}, LeafSegregated{}}
+	allBranches := []validatableBranch{BranchPlain{}, BranchSegregated{}, BranchBuffered{}}
+	for _, pageSize := range []int{4096, 8192, 16384, 32768, 65536} {
+		for _, mode := range []int{0, 1, 2} { // plain, checksums, encrypted (40B AEAD trailer)
+			for _, fence := range []bool{false, true} {
+				for _, sfxW := range []int{0, 8, 16} {
+					for _, l := range allLeaves {
+						for _, br := range allBranches {
+							cfg := &Config{
+								PageSize:    pageSize,
+								GroupTarget: 1, // worst-case: every entry is a restart entry!
+								SuffixWidth: sfxW,
+								LeafType:    l.Type(),
+								BranchType:  br.Type(),
+								Checksums:   mode == 1,
+								Encrypted:   mode == 2,
+								BufferFence: fence,
+								SpillDepth:  2,
+							}
+							if err := cfg.Validate(); err != nil {
+								t.Fatalf("Validate(%+v): %v", cfg, err)
+							}
+							inlineT := DeriveInlineT(cfg)
+							page := make([]byte, pageSize)
+
+							// (a) Two worst-case overflow leaf entries (KeyExt + ValExt).
+							ovfEntries := []Entry{
+								{
+									Key:    bytes.Repeat([]byte{'a'}, inlineT),
+									KeyExt: &KeyExtentRef{Page: 10, Len: uint32(inlineT + 64)},
+									ValExt: &ExtentRef{Page: 20, Len: 8192},
+								},
+								{
+									Key:    bytes.Repeat([]byte{'z'}, inlineT),
+									KeyExt: &KeyExtentRef{Page: 11, Len: uint32(inlineT + 64)},
+									ValExt: &ExtentRef{Page: 21, Len: 8192},
+								},
+							}
+							if built := l.Build(cfg, page, ovfEntries); built != 2 {
+								t.Fatalf("leaf overflow fit (%+v): built=%d, want 2", cfg, built)
+							}
+							if err := l.Validate(cfg, page); err != nil {
+								t.Fatalf("leaf overflow Validate (%+v): %v", cfg, err)
+							}
+
+							// (b) Two worst-case MaxInlineVal leaf entries at keyLen == inlineT.
+							maxInVal := MaxInlineVal(inlineT, inlineT)
+							inEntries := []Entry{
+								{
+									Key: bytes.Repeat([]byte{'b'}, inlineT),
+									Val: bytes.Repeat([]byte{'v'}, maxInVal),
+								},
+								{
+									Key: bytes.Repeat([]byte{'y'}, inlineT),
+									Val: bytes.Repeat([]byte{'w'}, maxInVal),
+								},
+							}
+							if built := l.Build(cfg, page, inEntries); built != 2 {
+								t.Fatalf("leaf MaxInlineVal(%d) fit (%+v): built=%d, want 2", maxInVal, cfg, built)
+							}
+							if err := l.Validate(cfg, page); err != nil {
+								t.Fatalf("leaf MaxInlineVal Validate (%+v): %v", cfg, err)
+							}
+
+							// (c) Two worst-case zero-shared-prefix overflow branch separators.
+							seps := []Sep{
+								{
+									Key:    bytes.Repeat([]byte{'a'}, inlineT),
+									KeyExt: &KeyExtentRef{Page: 30, Len: uint32(inlineT + 64)},
+									Ptr:    101,
+								},
+								{
+									Key:    bytes.Repeat([]byte{'z'}, inlineT),
+									KeyExt: &KeyExtentRef{Page: 31, Len: uint32(inlineT + 64)},
+									Ptr:    102,
+								},
+							}
+							if built := br.Build(cfg, page, seps, 100); built != 2 {
+								t.Fatalf("branch %T overflow fit (%+v): built=%d, want 2", br, cfg, built)
+							}
+							if err := br.Validate(cfg, page); err != nil {
+								t.Fatalf("branch %T overflow Validate (%+v): %v", br, cfg, err)
 							}
 						}
 					}
@@ -908,6 +1043,170 @@ func FuzzOverflowHeadUntrustedBytes(f *testing.F) {
 			}
 		} else if followers < 1 || units != 1+followers {
 			t.Fatalf("rawLen=%d followers=%d units=%d mismatch", rawLen, followers, units)
+		}
+	})
+}
+
+// FuzzBufferedDualPageAndSidecarChainUntrustedBytes simultaneously mutates a
+// 0x05 buffered branch page and a two-page 0x07 sidecar chain across 4..64 KiB
+// geometries (including Encrypted and BufferFence), verifying:
+//  1. Validate, ValidateSidecar, Sidecar, SidecarCount, SidecarNext, SidecarRead,
+//     BufferCount, BufferAt, BufferRead, and 1-/2-page MergedRun never panic on
+//     simultaneously untrusted (page, side1, side2) slices and wrap any error in
+//     ErrCorrupt+(ErrStructure|ErrDigest);
+//  2. Whenever Validate(page) == nil and ValidateSidecar(side1) == nil, writers
+//     (SpillMessage, AppendMessage, ResetBuffer, SetSidecar) never panic.
+func FuzzBufferedDualPageAndSidecarChainUntrustedBytes(f *testing.F) {
+	f.Add(byte(0x00), []byte{0x00, 0x00, 0x01, 0x02}, []byte{0x00, 0x0c, 0x99, 0x01}, []byte{0x0f, 0xfc, 0xff, 0x7f})
+	f.Add(byte(0x13), []byte{0x0f, 0xd4, 0xff, 0xff}, []byte{0x0f, 0xd4, 0xff, 0xff}, []byte{})
+	f.Add(byte(0x8a), []byte{0xff, 0xd4, 0x40, 0x00}, []byte{0x00, 0x14, 0x80, 0x01}, []byte{0xff, 0xd6, 0x20, 0x00})
+
+	pageSizes := [5]int{4096, 8192, 16384, 32768, 65536}
+	type dualGolden struct {
+		bpage []byte
+		side1 []byte
+		side2 []byte
+	}
+	var (
+		mu     sync.Mutex
+		golden = map[byte]dualGolden{}
+	)
+	getDual := func(key byte, cfg *Config) dualGolden {
+		mu.Lock()
+		defer mu.Unlock()
+		if g, ok := golden[key]; ok {
+			return g
+		}
+		bb := BranchBuffered{}
+		bpage := make([]byte, cfg.PageSize)
+		seps := []Sep{
+			{Key: []byte("k/0010/00000001"), Ptr: 2},
+			{Key: []byte("k/0020/00000002"), Ptr: 3},
+			{Key: []byte("k/0030/00000003"), Ptr: 4},
+		}
+		bb.Build(cfg, bpage, seps, 1)
+		side2 := make([]byte, cfg.PageSize)
+		InitSidecar(cfg, side2)
+		_, _ = bb.SetSidecar(cfg, bpage, side2, 11)
+		var sc Scratch
+		sc.ensure(cfg)
+		for i := 0; i < 64; i++ {
+			m := Msg{Op: 1, Key: []byte(fmt.Sprintf("k/%04d/00000001", i)), Val: []byte("old")}
+			if ok, _ := bb.AppendMessage(cfg, bpage, m); !ok {
+				_, _ = bb.SpillMessage(cfg, bpage, side2, &sc, m)
+			}
+		}
+		// Spill side2 into a 2-page chain (bpage -> side1 -> side2).
+		side1 := make([]byte, cfg.PageSize)
+		InitSidecar(cfg, side1)
+		SetSidecarNext(side1, 11)
+		_, _ = bb.RelinkSidecar(cfg, bpage, 10)
+		for i := 0; i < 64; i++ {
+			m := Msg{Op: byte(1 + i%2), Key: []byte(fmt.Sprintf("k/%04d/00000002", i)), Val: []byte("mid")}
+			if ok, _ := bb.AppendMessage(cfg, bpage, m); !ok {
+				_, _ = bb.SpillMessage(cfg, bpage, side1, &sc, m)
+			}
+		}
+		g := dualGolden{bpage: bpage, side1: side1, side2: side2}
+		golden[key] = g
+		return g
+	}
+
+	f.Fuzz(func(t *testing.T, cfgBits byte, pageMuts, side1Muts, side2Muts []byte) {
+		psIdx := int(cfgBits>>5) % len(pageSizes)
+		enc := cfgBits&0x10 != 0
+		sfxW := 0
+		if cfgBits&0x08 != 0 {
+			sfxW = 8
+		}
+		cfg := &Config{
+			PageSize:    pageSizes[psIdx],
+			GroupTarget: 4,
+			SuffixWidth: sfxW,
+			Checksums:   !enc && cfgBits&0x01 != 0,
+			Encrypted:   enc,
+			BufferFence: cfgBits&0x02 != 0,
+			SpillDepth:  2,
+		}
+		gKey := byte(psIdx)<<5 | (cfgBits & 0x1b)
+		dg := getDual(gKey, cfg)
+
+		applyMuts := func(src, muts []byte, rawMode bool) []byte {
+			out := make([]byte, cfg.PageSize, cfg.PageSize)
+			if rawMode {
+				copy(out, muts)
+				return out
+			}
+			copy(out, src)
+			for i := 0; i+2 < len(muts); i += 3 {
+				off := (int(muts[i])<<8 | int(muts[i+1])) % cfg.PageSize
+				out[off] ^= muts[i+2]
+			}
+			return out
+		}
+		rawMode := cfgBits&0x04 != 0
+		page := applyMuts(dg.bpage, pageMuts, rawMode && len(pageMuts) > 0)
+		s1 := applyMuts(dg.side1, side1Muts, rawMode && len(side1Muts) > 0)
+		s2 := applyMuts(dg.side2, side2Muts, rawMode && len(side2Muts) > 0)
+
+		checkErr := func(where string, err error) {
+			if err != nil && (!errors.Is(err, ErrCorrupt) || (!errors.Is(err, ErrStructure) && !errors.Is(err, ErrDigest))) {
+				t.Fatalf("%s error %v does not wrap ErrCorrupt+(ErrStructure|ErrDigest)", where, err)
+			}
+		}
+
+		bb := BranchBuffered{}
+		pErr := bb.Validate(cfg, page)
+		checkErr("BranchBuffered.Validate", pErr)
+		s1Err := ValidateSidecar(cfg, s1)
+		checkErr("ValidateSidecar(s1)", s1Err)
+		s2Err := ValidateSidecar(cfg, s2)
+		checkErr("ValidateSidecar(s2)", s2Err)
+
+		// Readers must survive arbitrary untrusted (page, s1, s2) regardless of Validate verdict.
+		_, _, err := bb.Sidecar(cfg, page)
+		checkErr("Sidecar", err)
+		cnt, err := bb.BufferCount(cfg, page)
+		checkErr("BufferCount", err)
+		for _, idx := range []int{0, cnt / 2, cnt - 1} {
+			if idx >= 0 {
+				_, err = bb.BufferAt(cfg, page, idx)
+				checkErr("BufferAt", err)
+			}
+		}
+		_, _, err = bb.BufferRead(cfg, page, []byte("k/0010/00000001"))
+		checkErr("BufferRead", err)
+
+		for _, sp := range [][]byte{s1, s2} {
+			_ = SidecarNext(sp)
+			_, err = SidecarCount(cfg, sp)
+			checkErr("SidecarCount", err)
+			_, _, err = SidecarRead(cfg, sp, []byte("k/0010/00000001"))
+			checkErr("SidecarRead", err)
+		}
+
+		var sc Scratch
+		sc.ensure(cfg)
+		_, err = bb.MergedRun(cfg, page, []ChainPage{{ID: 10, Buf: s1}}, &sc, nil)
+		checkErr("MergedRun(1)", err)
+		_, err = bb.MergedRun(cfg, page, []ChainPage{{ID: 10, Buf: s1}, {ID: 11, Buf: s2}}, &sc, nil)
+		checkErr("MergedRun(2)", err)
+
+		// Validated branch + sidecar must also survive writer transitions without panicking.
+		if pErr == nil && s1Err == nil {
+			wp := cappedPage(page)
+			ws1 := cappedPage(s1)
+			m := Msg{Op: 1, Key: []byte("k/0099/00000009"), Val: []byte("new")}
+			_, err = bb.SpillMessage(cfg, wp, ws1, &sc, m)
+			checkErr("SpillMessage", err)
+			_, err = bb.AppendMessage(cfg, wp, m)
+			checkErr("AppendMessage", err)
+			_, _, err = bb.ResetBuffer(cfg, wp)
+			checkErr("ResetBuffer", err)
+			freshSide := make([]byte, cfg.PageSize, cfg.PageSize)
+			InitSidecar(cfg, freshSide)
+			_, err = bb.SetSidecar(cfg, wp, freshSide, 99)
+			checkErr("SetSidecar", err)
 		}
 	})
 }

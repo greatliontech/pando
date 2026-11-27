@@ -4,6 +4,7 @@ package pando_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -1144,4 +1145,98 @@ func TestDSTEncryptedAnchoredFaultsAndBackgroundMaint(t *testing.T) {
 			})
 		})
 	}
+}
+
+// TestDSTExploreSingleProcessWaitCommitAndCloseRace systematically explores
+// single-process DB.WaitCommit (lazy waitCh CAS allocation, commit broadcast
+// Swap(nil) + re-park across epochs, and Close broadcast) racing concurrent
+// Update commits and DB.Close(), verifying zero hangs and valid (seq, nil) or
+// (0, ErrClosed) outcomes.
+func TestDSTExploreSingleProcessWaitCommitAndCloseRace(t *testing.T) {
+	simulation.ExploreTest(t, 37, simulation.ExploreOptions{
+		Mode:         simulation.Exhaustive,
+		MaxSchedules: 64,
+	}, func() error {
+		var (
+			runErr   error
+			violOnce sync.Once
+		)
+		recordViol := func(err error) {
+			if err != nil {
+				violOnce.Do(func() { runErr = err })
+			}
+		}
+
+		simulation.Host("db", func() {
+			db, err := pando.Create(dstPath, pando.Options{MaxSize: 1 << 25}, func(tx *pando.Tx) error {
+				tr, err := tx.CreateTree("kv", pando.TreeConfig{})
+				if err != nil {
+					return err
+				}
+				return tr.Put([]byte("k"), []byte("0"))
+			})
+			if err != nil {
+				recordViol(err)
+				return
+			}
+
+			var wg sync.WaitGroup
+			wg.Add(4)
+
+			// Waiter 1: afterSeq=1 wakes on either the first Update or DB.Close().
+			go func() {
+				defer wg.Done()
+				seq, werr := db.WaitCommit(context.Background(), 1)
+				if werr == nil {
+					if seq <= 1 {
+						recordViol(fmt.Errorf("WaitCommit(1) returned seq=%d", seq))
+					}
+				} else if !errors.Is(werr, pando.ErrClosed) {
+					recordViol(fmt.Errorf("WaitCommit(1): %w", werr))
+				}
+			}()
+
+			// Waiter 2: afterSeq=999 wakes on Update broadcasts, re-allocates a fresh
+			// waitCh, and must wake cleanly with (0, ErrClosed) when Close() runs.
+			go func() {
+				defer wg.Done()
+				seq, werr := db.WaitCommit(context.Background(), 999)
+				if !errors.Is(werr, pando.ErrClosed) || seq != 0 {
+					recordViol(fmt.Errorf("WaitCommit(999) = (%d, %v), want (0, ErrClosed)", seq, werr))
+				}
+			}()
+
+			// Writer: 2 sequential Update commits racing both waiters and Close().
+			go func() {
+				defer wg.Done()
+				for i := 1; i <= 2; i++ {
+					runtime.Gosched()
+					uerr := db.Update(func(tx *pando.Tx) error {
+						tr, err := tx.Tree("kv")
+						if err != nil {
+							return err
+						}
+						return tr.Put([]byte("k"), []byte(fmt.Sprintf("%d", i)))
+					})
+					if uerr != nil && !errors.Is(uerr, pando.ErrClosed) {
+						recordViol(fmt.Errorf("Update(%d): %w", i, uerr))
+					}
+				}
+			}()
+
+			// Closer: races active waitCh waiters and writer.
+			go func() {
+				defer wg.Done()
+				runtime.Gosched()
+				runtime.Gosched()
+				if cerr := db.Close(); cerr != nil && !errors.Is(cerr, pando.ErrClosed) {
+					recordViol(fmt.Errorf("Close: %w", cerr))
+				}
+			}()
+
+			wg.Wait()
+			_ = db.Close()
+		})
+		return runErr
+	})
 }

@@ -434,3 +434,123 @@ func FuzzRecoverStoreUntrustedBytes(f *testing.F) {
 		}
 	})
 }
+
+// FuzzCipherRecoverAndOpenUntrustedBytes feeds untrusted byte slices, unit IDs,
+// unit counts (1..16), follower counts (0..20), and destination capacities into
+// RecoverWithCipher, Cipher.OpenFrame, and Cipher.OpenOverflowBody.
+func FuzzCipherRecoverAndOpenUntrustedBytes(f *testing.F) {
+	key := bytes.Repeat([]byte{0x55}, KeySize)
+	salt := [SaltSize]byte{9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 11, 12, 13, 14, 15, 16}
+	c, err := NewCipher(key, salt)
+	if err != nil {
+		f.Fatal(err)
+	}
+
+	var encSlotPair [2 * EncryptedSlotSize]byte
+	if err := EncodeMetaSlot(encSlotPair[:EncryptedSlotSize], 0, Meta{
+		Version:   FormatVersion,
+		UnitSize:  4096,
+		Seq:       3,
+		HighWater: 8,
+		Root:      2,
+		Flags:     FlagEncrypted,
+		StoreID:   salt,
+	}, c); err != nil {
+		f.Fatal(err)
+	}
+	if err := EncodeMetaSlot(encSlotPair[EncryptedSlotSize:], 1, Meta{
+		Version:   FormatVersion,
+		UnitSize:  4096,
+		Seq:       4,
+		HighWater: 9,
+		Root:      3,
+		Flags:     FlagEncrypted,
+		StoreID:   salt,
+	}, c); err != nil {
+		f.Fatal(err)
+	}
+	sealedFrame := make([]byte, 4096)
+	if err := c.SealFrame(sealedFrame, make([]byte, 4096), 2, 1); err != nil {
+		f.Fatal(err)
+	}
+	var validAuth [AEADOverhead]byte
+	sealedBody := make([]byte, 4096, 4096+TagSize)
+	if err := c.SealOverflowBody(sealedBody, bytes.Repeat([]byte{'B'}, 4096), validAuth[:], 4, 1); err != nil {
+		f.Fatal(err)
+	}
+
+	// Seed 0: authenticated success on RecoverWithCipher (304B pair) and OpenFrame (units=1, firstUnit=2).
+	f.Add(encSlotPair[:], []byte{}, validAuth[:], uint64(2), byte(0x00))
+	// Seed 1: authenticated success on OpenOverflowBody (followers=1, firstUnit=4, validAuth).
+	f.Add(encSlotPair[:], []byte{}, validAuth[:], uint64(4), byte(0x01))
+	// Seed 2: 1-byte tamper on sealedFrame / sealedBody.
+	f.Add(encSlotPair[:], []byte{0xff}, validAuth[:], uint64(4), byte(0x01))
+	// Seed 3: empty/raw untrusted slices.
+	f.Add([]byte{}, []byte{}, []byte{}, uint64(0), byte(0xff))
+
+	f.Fuzz(func(t *testing.T, slotBytes, payload, auth []byte, firstUnit uint64, mode byte) {
+		// 1. RecoverWithCipher with both valid Cipher and nil Cipher.
+		half := len(slotBytes) / 2
+		sA, sB := slotBytes[:half], slotBytes[half:]
+		for _, ciph := range []*Cipher{c, nil} {
+			_, slot, rerr := RecoverWithCipher(sA, sB, ciph)
+			if rerr == nil {
+				if slot != 0 && slot != 1 {
+					t.Fatalf("RecoverWithCipher invalid slot %d", slot)
+				}
+			} else if !errors.Is(rerr, ErrNoValidMeta) &&
+				!errors.Is(rerr, ErrInvalidKey) &&
+				!errors.Is(rerr, ErrTamperedMeta) &&
+				!errors.Is(rerr, ErrMetaStructure) {
+				t.Fatalf("RecoverWithCipher unexpected error: %v", rerr)
+			}
+		}
+
+		// 2. OpenFrame across 1..16 units, short/mismatched slices, and in-place vs separate dst.
+		units := uint32(1 + (mode & 0x0f))
+		var frameSrc []byte
+		if mode&0x10 != 0 {
+			frameSrc = payload
+		} else {
+			frameSrc = make([]byte, int(units)*4096)
+			copy(frameSrc, sealedFrame)
+			copy(frameSrc, payload)
+		}
+		dstLen := len(frameSrc)
+		if mode&0x20 != 0 && dstLen > 0 {
+			dstLen-- // mismatched dst/src length
+		}
+		frameDst := make([]byte, dstLen)
+		if ferr := c.OpenFrame(frameDst, frameSrc, firstUnit, units); ferr != nil && !errors.Is(ferr, ErrAuthFailed) {
+			t.Fatalf("OpenFrame unexpected error: %v", ferr)
+		}
+		if len(frameSrc) == dstLen && len(frameSrc) > 0 {
+			inPlace := bytes.Clone(frameSrc)
+			if ferr := c.OpenFrame(inPlace, inPlace, firstUnit, units); ferr != nil && !errors.Is(ferr, ErrAuthFailed) {
+				t.Fatalf("OpenFrame(inPlace) unexpected error: %v", ferr)
+			}
+		}
+
+		// 3. OpenOverflowBody across 0..20 followers and both cap(dst) branches (exact vs +TagSize).
+		followers := uint32(mode % 21)
+		var bodySrc []byte
+		if followers > 0 {
+			if mode&0x40 != 0 {
+				bodySrc = payload
+			} else {
+				bodySrc = make([]byte, int(followers)*4096)
+				copy(bodySrc, sealedBody)
+				copy(bodySrc, payload)
+			}
+		}
+		// Exact-cap dst (heap-combined path) and TagSize-headroom dst (zero-alloc path).
+		exactDst := make([]byte, len(bodySrc), len(bodySrc))
+		if berr := c.OpenOverflowBody(exactDst, bodySrc, auth, firstUnit, followers); berr != nil && !errors.Is(berr, ErrAuthFailed) {
+			t.Fatalf("OpenOverflowBody(exactDst) unexpected error: %v", berr)
+		}
+		headroomBuf := make([]byte, len(bodySrc), len(bodySrc)+TagSize)
+		if berr := c.OpenOverflowBody(headroomBuf, bodySrc, auth, firstUnit, followers); berr != nil && !errors.Is(berr, ErrAuthFailed) {
+			t.Fatalf("OpenOverflowBody(headroomDst) unexpected error: %v", berr)
+		}
+	})
+}

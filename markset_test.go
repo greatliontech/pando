@@ -65,7 +65,10 @@ func TestMarkAcquirableCoversEveryState(t *testing.T) {
 	if err := db.Checkpoint(); err != nil {
 		t.Fatal(err)
 	}
-	states := db.p.MaintStates()
+	states, err := db.p.MaintStates()
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(states) < 3 || states[0].Seq != states[1].Seq || states[2].Seq >= states[0].Seq {
 		t.Fatalf("fixture: states %v, want the published state twice then an older pinned one", seqsOf(states))
 	}
