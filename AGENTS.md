@@ -4,7 +4,7 @@
 
 Import DAG: `internal/file` and `internal/node` are leaves; `internal/pager -> {file, node}`; `internal/tree -> {node}` (decoupled from `pager` via `PageReader`/`PageWriter`); root `pando -> {file, node, pager, tree}`.
 
-- **`internal/file`** (leaf; `stdlib` + `github.com/greatliontech/xaes` + `github.com/zeebo/xxh3`): 80B/152B meta-slot codec (`Meta`, `EncodeMeta`, `DecodeMeta`, `EncodeMetaSlot`, `ClassifyMeta`), dual-slot recovery (`Recover`, `RecoverStore`), and C2SP `XAES-256-GCM` AEAD primitives (`Cipher`, `SealFrame`, `OpenFrame`, `SealOverflowBody`, `OpenOverflowBody`, `KeyCheck`).
+- **`internal/file`** (leaf; `stdlib` + `github.com/greatliontech/xaes` + `github.com/zeebo/xxh3`): 96B/152B meta-slot codec (`Meta`, `NewStoreID`, `EncodeMeta`, `DecodeMeta`, `EncodeMetaSlot`, `ClassifyMeta`), dual-slot recovery (`Recover`, `RecoverStore`), and C2SP `XAES-256-GCM` AEAD primitives (`Cipher`, `SealFrame`, `OpenFrame`, `SealOverflowBody`, `OpenOverflowBody`, `KeyCheck`).
 - **`internal/node`** (leaf; `stdlib` + `github.com/zeebo/xxh3`): Slotted `4..64 KiB` frames, prefix-compressed restart-group leaves, minimal-separator interior branches with unconditional separator truncation and per-page 16-byte `SuffixBounds` (`[12:28]`), inline + overflow extent codecs, and `xxh3` frame digests.
 - **`internal/pager`** (`-> {file, node}`; `stdlib` + `golang.org/x/sys/unix`): Fixed `4096 B` allocation-unit shadow-paging allocator (`[]node.UnitRange` pool + RPL `0x08` segments), advisory `Flock`, `Fallocate`/`Pwrite`/`Fdatasync`, `MaxSize` read-only mmap + `mprotect` write windowing, `Madvise` hints, alternating meta-slot commits (`every-commit` and `anchored`), pinned-root snapshot tracking, and `forceSlab` + immutable 16-shard `plainCache` invalidated on post-`ReclaimFloor` unit reuse.
 - **`internal/tree`** (`-> {node}`): Copy-on-write B+tree and `BranchBuffered` B-epsilon mutations, zero-copy forward/reverse cursors (`SeekGE`, `SeekLT`, `SetSuffixBounds`), `EstimateSpan` interior branch-divergence selectivity estimation, ping-pong bulk `Load`, `DeleteRange`, and `Tree.Drop` / `Tree.DropLenient` (backed by reusable paged `unitSet`).
@@ -24,10 +24,10 @@ Always `unset ANTIGRAVITY_SOURCE_METADATA` before invoking `~/.local/bin/mlock` 
 ### Stock Go (`/usr/bin/go`) — Vet, Race, & `stipulator`
 
 ```bash
-unset ANTIGRAVITY_SOURCE_METADATA && env PATH="/usr/bin:$HOME/go/bin:$HOME/.local/bin:$PATH" GOTOOLCHAIN=local ~/.local/bin/mlock run go vet ./...
-unset ANTIGRAVITY_SOURCE_METADATA && env PATH="/usr/bin:$HOME/go/bin:$HOME/.local/bin:$PATH" GOTOOLCHAIN=local ~/.local/bin/mlock run go test -race -p 2 -timeout 25m -count=1 ./...
-unset ANTIGRAVITY_SOURCE_METADATA && env PATH="/usr/bin:$HOME/go/bin:$HOME/.local/bin:$PATH" GOTOOLCHAIN=local ~/.local/bin/mlock run ~/go/bin/stipulator verify --no-test
-unset ANTIGRAVITY_SOURCE_METADATA && env PATH="/usr/bin:$HOME/go/bin:$HOME/.local/bin:$PATH" GOTOOLCHAIN=local ~/.local/bin/mlock run ~/go/bin/stipulator check
+unset ANTIGRAVITY_SOURCE_METADATA && env PATH="/usr/bin:$HOME/.local/bin:$HOME/go/bin:$PATH" GOTOOLCHAIN=local ~/.local/bin/mlock run go vet ./...
+unset ANTIGRAVITY_SOURCE_METADATA && env PATH="/usr/bin:$HOME/.local/bin:$HOME/go/bin:$PATH" GOTOOLCHAIN=local ~/.local/bin/mlock run go test -race -p 2 -timeout 25m -count=1 ./...
+unset ANTIGRAVITY_SOURCE_METADATA && env PATH="/usr/bin:$HOME/.local/bin:$HOME/go/bin:$PATH" GOTOOLCHAIN=local ~/.local/bin/mlock run ~/.local/bin/stipulator verify --no-test
+unset ANTIGRAVITY_SOURCE_METADATA && env PATH="/usr/bin:$HOME/.local/bin:$HOME/go/bin:$PATH" GOTOOLCHAIN=local ~/.local/bin/mlock run ~/.local/bin/stipulator check
 ```
 
 ### Deterministic Simulation (`go1.27.4-dst.17` at `~/.local/bin/go`)
@@ -42,10 +42,10 @@ unset ANTIGRAVITY_SOURCE_METADATA && env PATH="$HOME/.local/bin:$HOME/go/bin:$PA
 
 ```bash
 # Stock build selection (uses stock /usr/bin/go)
-unset ANTIGRAVITY_SOURCE_METADATA && env PATH="/usr/bin:$HOME/go/bin:$HOME/.local/bin:$PATH" GOTOOLCHAIN=local ~/.local/bin/mlock run ~/go/bin/gomutant ephemeral --test-pkg <pkg> --run <TestName> --batch - < edits.json
+unset ANTIGRAVITY_SOURCE_METADATA && env PATH="/usr/bin:$HOME/.local/bin:$HOME/go/bin:$PATH" GOTOOLCHAIN=local ~/.local/bin/mlock run ~/.local/bin/gomutant ephemeral --test-pkg <pkg> --run <TestName> --batch - < edits.json
 
 # DST-tagged selection (uses ~/.local/bin/go)
-unset ANTIGRAVITY_SOURCE_METADATA && env PATH="$HOME/.local/bin:$HOME/go/bin:$PATH" GOTOOLCHAIN=local ~/.local/bin/mlock run ~/go/bin/gomutant ephemeral --tag dst --test-pkg . --run <TestName> --batch - < edits.json
+unset ANTIGRAVITY_SOURCE_METADATA && env PATH="$HOME/.local/bin:$HOME/go/bin:$PATH" GOTOOLCHAIN=local ~/.local/bin/mlock run ~/.local/bin/gomutant ephemeral --tag dst --test-pkg . --run <TestName> --batch - < edits.json
 ```
 
 ### Benchmarks (`pew` under stock `/usr/bin/go`)
@@ -55,8 +55,8 @@ unset ANTIGRAVITY_SOURCE_METADATA && env PATH="$HOME/.local/bin:$HOME/go/bin:$PA
 - Baseline posture: `benchmarks/` holds unpinned `valid` recordings (`pew status ./...` -> `77/77 valid`). Keep package-level error sentinels as `const` string-backed error types (or direct `errors.New(...)` values, never cross-package `var` aliases or `fmt.Errorf` globals), avoid non-`sync.Pool` writable package-level slice/struct globals (e.g. return zero-length slices via a `var b [0]byte; return b[:0:0]` helper), and mark deterministic `Benchmark*` declarations `//gofresh:pure` so unpinned `pew status ./...` remains `valid`:
 
 ```bash
-unset ANTIGRAVITY_SOURCE_METADATA && env PATH="/usr/bin:$HOME/go/bin:$HOME/.local/bin:$PATH" GOTOOLCHAIN=local ~/.local/bin/mlock run ~/go/bin/pew status ./...
-unset ANTIGRAVITY_SOURCE_METADATA && env PATH="/usr/bin:$HOME/go/bin:$HOME/.local/bin:$PATH" GOTOOLCHAIN=local MLOCK_QUIET_MAX=2h ~/.local/bin/mlock quiet "<reason>" ~/go/bin/pew run ./...
+unset ANTIGRAVITY_SOURCE_METADATA && env PATH="/usr/bin:$HOME/.local/bin:$HOME/go/bin:$PATH" GOTOOLCHAIN=local ~/.local/bin/mlock run ~/.local/bin/pew status ./...
+unset ANTIGRAVITY_SOURCE_METADATA && env PATH="/usr/bin:$HOME/.local/bin:$HOME/go/bin:$PATH" GOTOOLCHAIN=local MLOCK_QUIET_MAX=2h ~/.local/bin/mlock quiet "<reason>" ~/.local/bin/pew run ./...
 ```
 
 ## 4. Standing Vouches

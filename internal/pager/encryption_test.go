@@ -338,7 +338,7 @@ func TestExtentBodyRefusesDirtyFollowerCollision(t *testing.T) {
 }
 
 // TestRecoverShortFilesAndMalformedMetaInvariants pins partial-head reads in
-// readAt (< 152 B and 4096+80 B) and structural meta-slot gates (Seq >= 1,
+// readAt (< 152 B and 4096+96 B) and structural meta-slot gates (Seq >= 1,
 // HighWater >= 2, HighWater*4096 overflow against MaxSize, reserved == 0, and
 // unknown Flags bits) across unencrypted and encrypted stores.
 func TestRecoverShortFilesAndMalformedMetaInvariants(t *testing.T) {
@@ -363,18 +363,19 @@ func TestRecoverShortFilesAndMalformedMetaInvariants(t *testing.T) {
 		}
 	}
 
-	// 2. 80-byte magic-bearing damaged file (< 152 B) must report ErrDigest, not ErrStructure.
+	// 2. 96-byte magic-bearing damaged file (< 152 B) must report ErrDigest, not ErrStructure.
 	{
 		buf := make([]byte, file.SlotSize)
 		file.EncodeMeta(buf, file.Meta{Version: file.FormatVersion, UnitSize: UnitSize, Seq: 1, HighWater: 2, Flags: file.FlagChecksums})
 		buf[40] ^= 0x01 // corrupt body
 		if _, err := Open("", Options{MaxSize: 1 << 20, VFS: seedVFS(buf)}); !errors.Is(err, node.ErrDigest) {
-			t.Fatalf("80-byte damaged slot Open = %v, want ErrDigest", err)
+			t.Fatalf("96-byte damaged slot Open = %v, want ErrDigest", err)
 		}
 	}
 
-	// 3. 4176-byte (SlotBOffset + SlotSize) unencrypted file with torn Slot A
-	// and valid 80-byte Slot B must recover Slot B cleanly.
+	// 3. 4192-byte (SlotBOffset + SlotSize) unencrypted file with torn Slot A
+	// and valid 96-byte Slot B must recover Slot B cleanly; mismatched valid
+	// unencrypted StoreIDs across Slot A and Slot B must fail with ErrCorrupt + ErrDigest.
 	{
 		buf := make([]byte, file.SlotBOffset+file.SlotSize)
 		copy(buf[0:8], "pando\x00db") // torn Slot A
@@ -384,15 +385,45 @@ func TestRecoverShortFilesAndMalformedMetaInvariants(t *testing.T) {
 			Seq:       7,
 			HighWater: 2,
 			Flags:     file.FlagChecksums,
+			StoreID:   [file.StoreIDSize]byte{0x11, 0x22, 0x33},
 		})
 		p, err := Open("", Options{MaxSize: 1 << 20, VFS: seedVFS(buf)})
 		if err != nil {
-			t.Fatalf("4176-byte Slot B recovery failed: %v", err)
+			t.Fatalf("4192-byte Slot B recovery failed: %v", err)
 		}
-		if p.Meta().Seq != 7 {
-			t.Fatalf("recovered Seq = %d, want 7", p.Meta().Seq)
+		if p.Meta().Seq != 7 || p.Meta().StoreID != ([file.StoreIDSize]byte{0x11, 0x22, 0x33}) {
+			t.Fatalf("recovered Meta = %+v, want Seq=7 StoreID=0x112233", p.Meta())
 		}
 		_ = p.Close()
+
+		// Truncating one byte short of SlotBOffset+SlotSize (4191 B) tears Slot B -> ErrDigest.
+		if _, err := Open("", Options{MaxSize: 1 << 20, VFS: seedVFS(buf[:len(buf)-1])}); !errors.Is(err, node.ErrCorrupt) || !errors.Is(err, node.ErrDigest) {
+			t.Fatalf("4191-byte truncated Slot B Open = %v, want ErrCorrupt+ErrDigest", err)
+		}
+
+		mismatch := make([]byte, 2*UnitSize)
+		file.EncodeMeta(mismatch[:file.SlotSize], file.Meta{
+			Version:   file.FormatVersion,
+			UnitSize:  UnitSize,
+			Seq:       1,
+			HighWater: 2,
+			Flags:     file.FlagChecksums,
+			StoreID:   [file.StoreIDSize]byte{1},
+		})
+		file.EncodeMeta(mismatch[file.SlotBOffset:file.SlotBOffset+file.SlotSize], file.Meta{
+			Version:   file.FormatVersion,
+			UnitSize:  UnitSize,
+			Seq:       2,
+			HighWater: 2,
+			Flags:     file.FlagChecksums,
+			StoreID:   [file.StoreIDSize]byte{2},
+		})
+		if _, err := Open("", Options{MaxSize: 1 << 20, VFS: seedVFS(mismatch)}); !errors.Is(err, node.ErrCorrupt) || !errors.Is(err, node.ErrDigest) {
+			t.Fatalf("unencrypted StoreID mismatch Open = %v, want ErrCorrupt+ErrDigest", err)
+		}
+		if _, err := Open("", Options{MaxSize: 1 << 20, VFS: seedVFS(mismatch), EncryptionKey: bytes.Repeat([]byte{0x55}, file.KeySize)}); !errors.Is(err, ErrInvalidKey) || errors.Is(err, node.ErrCorrupt) {
+			t.Fatalf("unencrypted StoreID mismatch with key Open = %v, want ErrInvalidKey without ErrCorrupt", err)
+		}
 	}
 
 	// 4. Overflowing HighWater (1<<51, ^uint64(0)) -> ErrMaxSize (no int64 wrap or panic);

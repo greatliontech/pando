@@ -585,8 +585,16 @@ func (p *Pager) initCreated(key []byte) error {
 		p.cipher = c
 		p.plainCache = newPlainCache()
 		m.Flags |= file.FlagEncrypted
-	} else if p.checksums {
-		m.Flags |= file.FlagChecksums
+		m.StoreID = c.Salt()
+	} else {
+		id, err := file.NewStoreID()
+		if err != nil {
+			return err
+		}
+		m.StoreID = id
+		if p.checksums {
+			m.Flags |= file.FlagChecksums
+		}
 	}
 	p.meta = m
 	p.lastSlot = 1
@@ -695,7 +703,7 @@ func (p *Pager) readAt(b []byte, off int64) error {
 	// VFS seam has no Pread — recovery happens before Map, so use a
 	// short-lived map of the head, zero-filling any tail past EOF so a
 	// file shorter than EncryptedSlotSize still surfaces its existing
-	// header or unencrypted 80-byte slot cleanly.
+	// header or unencrypted 96-byte slot cleanly.
 	end := min(p.fileSize, off+int64(len(b)))
 	m, err := p.f.Map(end)
 	if err != nil {

@@ -632,6 +632,7 @@ func FuzzEncryptedTamperAndTransplantVerdicts(f *testing.F) {
 	f.Add(byte(2), uint16(512), byte(0xff))
 	f.Add(byte(3), uint16(0), byte(0x04))
 	f.Add(byte(4), uint16(12), byte(0x11))
+	f.Add(byte(5), uint16(0), byte(0x01))
 
 	key1 := bytes.Repeat([]byte{0xc1}, 32)
 	key2 := bytes.Repeat([]byte{0xc2}, 32)
@@ -692,7 +693,7 @@ func FuzzEncryptedTamperAndTransplantVerdicts(f *testing.F) {
 			t.Skip()
 		}
 
-		switch mode % 5 {
+		switch mode % 6 {
 		case 0:
 			// Flip byte in a data unit [2..nUnits-1).
 			u := 2 + int(offset)%(nUnits-2)
@@ -715,15 +716,18 @@ func FuzzEncryptedTamperAndTransplantVerdicts(f *testing.F) {
 			for _, slotOff := range []int{0, file.SlotBOffset} {
 				pos := 16 + int(offset)%48
 				img[slotOff+pos] ^= delta
-				var span [72 + (file.EncryptedSlotSize - 80)]byte
-				copy(span[0:72], img[slotOff:slotOff+72])
-				copy(span[72:], img[slotOff+80:slotOff+file.EncryptedSlotSize])
-				binary.LittleEndian.PutUint64(img[slotOff+72:slotOff+80], xxh3.Hash(span[:]))
+				var span [88 + (file.EncryptedSlotSize - 96)]byte
+				copy(span[0:88], img[slotOff:slotOff+88])
+				copy(span[88:], img[slotOff+96:slotOff+file.EncryptedSlotSize])
+				binary.LittleEndian.PutUint64(img[slotOff+88:slotOff+96], xxh3.Hash(span[:]))
 			}
 		case 4:
-			// Arbitrary raw byte flip anywhere in the file.
+			// Arbitrary raw byte flip anywhere in the file (a 1-byte flip can damage at most one meta slot!).
 			pos := int(offset) % len(img)
 			img[pos] ^= delta
+		case 5:
+			// Transplant Slot B from golden2 (same key1, different StoreID/Salt!).
+			copy(img[file.SlotBOffset:file.SlotBOffset+file.EncryptedSlotSize], golden2[file.SlotBOffset:file.SlotBOffset+file.EncryptedSlotSize])
 		}
 
 		p := filepath.Join(t.TempDir(), "fuzz.pando")
@@ -731,17 +735,20 @@ func FuzzEncryptedTamperAndTransplantVerdicts(f *testing.F) {
 			t.Fatal(err)
 		}
 
-		// Wrong key on intact or single-slot-intact store must never wrap ErrCorrupt unless both slots lost outer validity.
+		// At least one meta slot always retains a valid outer encrypted envelope across
+		// modes 0..5, so wrong key2 must always fail with ErrInvalidKey and never wrap ErrCorrupt.
 		if wdb, werr := Open(p, Options{EncryptionKey: key2}); werr == nil {
 			_ = wdb.Close()
 			t.Fatal("wrong key opened encrypted store")
+		} else if !errors.Is(werr, ErrInvalidKey) || errors.Is(werr, ErrCorrupt) {
+			t.Fatalf("wrong key Open(mode=%d) = %v, want ErrInvalidKey without ErrCorrupt", mode%6, werr)
 		}
 
 		db, err := Open(p, Options{EncryptionKey: key1})
 		if err != nil {
-			// Mode 3 must always return ErrCorrupt + ErrDigest!
-			if mode%5 == 3 && (!errors.Is(err, ErrCorrupt) || !errors.Is(err, ErrDigest)) {
-				t.Fatalf("mode 3 resealed meta tamper = %v, want ErrCorrupt+ErrDigest", err)
+			// Modes 3 (resealed meta tamper) and 5 (cross-store Slot B transplant) must return ErrCorrupt + ErrDigest!
+			if (mode%6 == 3 || mode%6 == 5) && (!errors.Is(err, ErrCorrupt) || !errors.Is(err, ErrDigest)) {
+				t.Fatalf("mode %d meta tamper/transplant = %v, want ErrCorrupt+ErrDigest", mode%6, err)
 			}
 			return
 		}

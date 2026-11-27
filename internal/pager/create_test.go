@@ -18,6 +18,7 @@ import (
 // (REQ-format-file-head).
 func TestCreatedStoreAlternatesFromSlotA(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "db")
+	var storeID [file.StoreIDSize]byte
 	slots := func(want ...uint64) {
 		t.Helper()
 		raw, err := os.ReadFile(path)
@@ -36,11 +37,18 @@ func TestCreatedStoreAlternatesFromSlotA(t *testing.T) {
 			if w != 0 && (!ok || m.Seq != w) {
 				t.Fatalf("slot %d valid=%v seq %d, want seq %d", i, ok, m.Seq, w)
 			}
+			if w != 0 && m.StoreID != storeID {
+				t.Fatalf("slot %d StoreID %x, want %x", i, m.StoreID, storeID)
+			}
 		}
 	}
 	p, err := Create(path, Options{poisonRecycled: true})
 	if err != nil {
 		t.Fatal(err)
+	}
+	storeID = p.Meta().StoreID
+	if storeID == ([file.StoreIDSize]byte{}) {
+		t.Fatal("Create minted all-zero StoreID")
 	}
 	if _, err := os.Stat(path); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("the path names something before the install: %v", err)
@@ -64,13 +72,23 @@ func TestCreatedStoreAlternatesFromSlotA(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer p.Close()
-	if p.Meta().Seq != 2 {
-		t.Fatalf("reopened at seq %d, want 2", p.Meta().Seq)
+	if p.Meta().Seq != 2 || p.Meta().StoreID != storeID {
+		t.Fatalf("reopened at seq=%d storeID=%x, want 2/%x", p.Meta().Seq, p.Meta().StoreID, storeID)
 	}
 	if err := p.Commit(0); err != nil {
 		t.Fatal(err)
 	}
 	slots(3, 2)
+
+	path2 := filepath.Join(t.TempDir(), "db2")
+	p2, err := Create(path2, Options{poisonRecycled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p2.Close()
+	if p2.Meta().StoreID == ([file.StoreIDSize]byte{}) || p2.Meta().StoreID == storeID {
+		t.Fatalf("second Create StoreID %x collided with %x", p2.Meta().StoreID, storeID)
+	}
 }
 
 // noTemporaries fails when a creation's temporary is left beside path.

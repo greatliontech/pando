@@ -110,7 +110,7 @@ func TestKeyValidationBoundaryTable(t *testing.T) {
 	clear(callerKey)
 
 	var slot [EncryptedSlotSize]byte
-	want := Meta{Version: FormatVersion, UnitSize: 4096, Seq: 9, HighWater: 42, Root: 7, Flags: FlagEncrypted | FlagLeakPending}
+	want := Meta{Version: FormatVersion, UnitSize: 4096, Seq: 9, HighWater: 42, Root: 7, Flags: FlagEncrypted | FlagLeakPending, StoreID: c.Salt()}
 	if err := EncodeMetaSlot(slot[:], 0, want, c); err != nil {
 		t.Fatal(err)
 	}
@@ -186,11 +186,13 @@ func TestPropEncryptedMetaAndDomainAAD(t *testing.T) {
 		// 1. Encrypted meta round-trip, dual-slot arbitration, and tamper/key checks.
 		mA := genMeta(t)
 		mA.Flags = FlagEncrypted
+		mA.StoreID = c1.Salt()
 		if rapid.Bool().Draw(t, "leakA") {
 			mA.Flags |= FlagLeakPending
 		}
 		mB := genMeta(t)
 		mB.Flags = FlagEncrypted
+		mB.StoreID = c1.Salt()
 		if rapid.Bool().Draw(t, "leakB") {
 			mB.Flags |= FlagLeakPending
 		}
@@ -229,7 +231,7 @@ func TestPropEncryptedMetaAndDomainAAD(t *testing.T) {
 			t.Fatalf("wrong key err = %v, want ErrInvalidKey", err)
 		}
 
-		// Single-slot outer damage (including in Salt [80:96] or KeyCheck [96:112])
+		// Single-slot outer damage (including in StoreID [72:88] or KeyCheck [96:112])
 		// fails outer XXH3 and recovers cleanly from the healthy sibling!
 		tornPos := rapid.IntRange(12, EncryptedSlotSize-1).Draw(t, "tornPos")
 		tornA := sA
@@ -253,27 +255,58 @@ func TestPropEncryptedMetaAndDomainAAD(t *testing.T) {
 		// Ciphertext byte tampered + outer XXH3 resealed -> passes KeyCheck, fails GCM -> ErrTamperedMeta!
 		forgedA := sA
 		forgedA[24] ^= 0x01
-		binary.LittleEndian.PutUint64(forgedA[72:80], encryptedMetaDigest(forgedA[:]))
+		binary.LittleEndian.PutUint64(forgedA[88:96], encryptedMetaDigest(forgedA[:]))
 		if _, _, _, err := RecoverStore(forgedA[:], sB[:], key1); !errors.Is(err, ErrTamperedMeta) {
 			t.Fatalf("resealed ciphertext tamper = %v, want ErrTamperedMeta", err)
 		}
 
-		// Cross-store slot transplant (different Salt, same key1) -> ErrTamperedMeta!
+		// Cross-store slot transplant (different StoreID/Salt, same key1) -> ErrTamperedMeta!
+		// Missing key or wrong key2 on cross-store slots must still return ErrInvalidKey (never ErrTamperedMeta).
 		var otherB [EncryptedSlotSize]byte
-		if err := EncodeMetaSlot(otherB[:], 1, mB, cOtherStore); err != nil {
+		mOtherB := mB
+		mOtherB.StoreID = cOtherStore.Salt()
+		if err := EncodeMetaSlot(otherB[:], 1, mOtherB, cOtherStore); err != nil {
 			t.Fatal(err)
 		}
 		if _, _, _, err := RecoverStore(sA[:], otherB[:], key1); !errors.Is(err, ErrTamperedMeta) {
 			t.Fatalf("cross-store slot transplant = %v, want ErrTamperedMeta", err)
 		}
+		if _, _, _, err := RecoverStore(sA[:], otherB[:], nil); !errors.Is(err, ErrInvalidKey) {
+			t.Fatalf("cross-store encrypted slots without key = %v, want ErrInvalidKey", err)
+		}
+		if _, _, _, err := RecoverStore(sA[:], otherB[:], key2); !errors.Is(err, ErrInvalidKey) {
+			t.Fatalf("cross-store encrypted slots with wrong key = %v, want ErrInvalidKey", err)
+		}
 
-		// Unencrypted slot opened with key -> ErrInvalidKey; mixed plain+encrypted -> ErrTamperedMeta.
-		plainSlot := mkSlot(Meta{Version: FormatVersion, UnitSize: 4096, Seq: 3, HighWater: 2, Flags: FlagChecksums})
+		// EncodeMetaSlot must panic when non-zero Meta.StoreID disagrees with Cipher.Salt.
+		func() {
+			defer func() {
+				if recover() == nil {
+					t.Fatal("EncodeMetaSlot with mismatched non-zero Meta.StoreID did not panic")
+				}
+			}()
+			_ = EncodeMetaSlot(otherB[:], 1, mB, cOtherStore)
+		}()
+
+		// Unencrypted slot opened with key -> ErrInvalidKey; mixed plain+encrypted -> ErrTamperedMeta;
+		// unencrypted cross-store slot transplant (different StoreID) -> ErrTamperedMeta (or ErrInvalidKey if key supplied)!
+		plainMetaA := Meta{Version: FormatVersion, UnitSize: 4096, Seq: 3, HighWater: 2, Flags: FlagChecksums, StoreID: c1.Salt()}
+		plainSlot := mkSlot(plainMetaA)
+		plainOtherB := mkSlot(Meta{Version: FormatVersion, UnitSize: 4096, Seq: 4, HighWater: 2, Flags: FlagChecksums, StoreID: cOtherStore.Salt()})
 		if _, _, _, err := RecoverStore(plainSlot, make([]byte, SlotSize), key1); !errors.Is(err, ErrInvalidKey) {
 			t.Fatalf("plain store with key = %v, want ErrInvalidKey", err)
 		}
+		if _, _, _, err := RecoverStore(plainSlot, plainOtherB, key1); !errors.Is(err, ErrInvalidKey) {
+			t.Fatalf("plain StoreID-mismatch store with key = %v, want ErrInvalidKey", err)
+		}
 		if _, _, _, err := RecoverStore(plainSlot, sB[:], key1); !errors.Is(err, ErrTamperedMeta) {
 			t.Fatalf("mixed plain+encrypted slots = %v, want ErrTamperedMeta", err)
+		}
+		if _, _, _, err := RecoverStore(plainSlot, plainOtherB, nil); !errors.Is(err, ErrTamperedMeta) {
+			t.Fatalf("unencrypted cross-store StoreID mismatch = %v, want ErrTamperedMeta", err)
+		}
+		if gotPlain, plainIdx, plainC, err := RecoverStore(plainSlot, make([]byte, SlotSize), nil); err != nil || plainIdx != 0 || plainC != nil || gotPlain != plainMetaA {
+			t.Fatalf("unencrypted RecoverStore single-slot = (%+v, %d, %v, %v)", gotPlain, plainIdx, plainC, err)
 		}
 
 		// 2. Frame & OverflowBody AAD binding (domain, firstUnit, unitCount, store salt).

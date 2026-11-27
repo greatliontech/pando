@@ -254,8 +254,13 @@ func TestCloneToIsTheSnapshotsState(t *testing.T) {
 			// The image names no retired-page log and carries the leak
 			// mark: the holes are leaks its sweep returns to the pool
 			// and settles the mark; the clone takes writes afterwards.
-			if m := c.committed.Load().Meta(); m.RPLHead != 0 || m.RPLTail != 0 || m.RPLHeadSkip != 0 {
+			m := c.committed.Load().Meta()
+			if m.RPLHead != 0 || m.RPLTail != 0 || m.RPLHeadSkip != 0 {
 				t.Fatalf("the image carries a retired-page log: head %d tail %d skip %d", m.RPLHead, m.RPLTail, m.RPLHeadSkip)
+			}
+			srcID := db.committed.Load().Meta().StoreID
+			if srcID == ([16]byte{}) || m.StoreID != srcID {
+				t.Fatalf("clone StoreID = %x, source StoreID = %x (want equal non-zero)", m.StoreID, srcID)
 			}
 			if !c.p.LeakPending() {
 				t.Fatal("the image's leak mark is not set")

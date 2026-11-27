@@ -10,8 +10,11 @@ import (
 
 // TestMetaRoundTrip pins the slot wire form and its self-check.
 func TestMetaRoundTrip(t *testing.T) {
-	m := Meta{Version: 1, UnitSize: 8192, Seq: 42, HighWater: 7,
-		Root: 5, RPLHead: 9, RPLTail: 11, RPLHeadSkip: 3, Flags: FlagChecksums}
+	m := Meta{
+		Version: 1, UnitSize: 8192, Seq: 42, HighWater: 7,
+		Root: 5, RPLHead: 9, RPLTail: 11, RPLHeadSkip: 3, Flags: FlagChecksums,
+		StoreID: [StoreIDSize]byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16},
+	}
 	buf := make([]byte, SlotSize)
 	EncodeMeta(buf, m)
 	got, ok := DecodeMeta(buf)
@@ -156,7 +159,8 @@ func TestEncodeMetaFieldOffsets(t *testing.T) {
 		Seq: 0x2122232425262728, HighWater: 0x3132333435363738,
 		Root: 0x4142434445464748, RPLHead: 0x5152535455565758,
 		RPLTail: 0x6162636465666768, RPLHeadSkip: 0x71727374,
-		Flags: 0x8182838485868788,
+		Flags:   0x8182838485868788,
+		StoreID: [StoreIDSize]byte{0x91, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0x9a, 0x9b, 0x9c, 0x9d, 0x9e, 0x9f, 0xa0},
 	}
 	buf := mkSlot(m)
 	le := binary.LittleEndian
@@ -167,7 +171,7 @@ func TestEncodeMetaFieldOffsets(t *testing.T) {
 		le.Uint64(buf[16:]) != m.Seq || le.Uint64(buf[24:]) != m.HighWater ||
 		le.Uint64(buf[32:]) != m.Root || le.Uint64(buf[40:]) != m.RPLHead ||
 		le.Uint64(buf[48:]) != m.RPLTail || le.Uint32(buf[56:]) != m.RPLHeadSkip ||
-		le.Uint64(buf[64:]) != m.Flags {
+		le.Uint64(buf[64:]) != m.Flags || !bytes.Equal(buf[72:88], m.StoreID[:]) {
 		t.Fatal("a field landed off its wire offset")
 	}
 	for i := 60; i < 64; i++ {
@@ -182,7 +186,7 @@ func TestEncodeMetaFieldOffsets(t *testing.T) {
 	if !bytes.Equal(dirty, buf) {
 		t.Fatal("encode is not buffer-independent")
 	}
-	if le.Uint64(buf[72:]) != xxh3.Hash(buf[0:72]) {
+	if le.Uint64(buf[88:]) != xxh3.Hash(buf[0:88]) {
 		t.Fatal("digest span or home moved")
 	}
 }
@@ -190,5 +194,5 @@ func TestEncodeMetaFieldOffsets(t *testing.T) {
 // reseal recomputes a slot's digest over its current bytes, so a test
 // can isolate exactly one refusal reason.
 func reseal(b []byte) {
-	binary.LittleEndian.PutUint64(b[72:], xxh3.Hash(b[0:72]))
+	binary.LittleEndian.PutUint64(b[88:], xxh3.Hash(b[0:88]))
 }

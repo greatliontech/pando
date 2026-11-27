@@ -2,7 +2,6 @@ package file
 
 import (
 	"crypto/hmac"
-	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/binary"
@@ -17,8 +16,8 @@ const (
 	// KeySize is the required byte length of an XAES-256-GCM master key.
 	KeySize = xaes.KeySize
 
-	// SaltSize is the per-store random salt length persisted in encrypted meta slots.
-	SaltSize = 16
+	// SaltSize is the per-store random salt length (unified with StoreIDSize).
+	SaltSize = StoreIDSize
 
 	// KeyCheckSize is the truncated HMAC-SHA256 key-commitment tag length in encrypted meta slots.
 	KeyCheckSize = 16
@@ -50,9 +49,10 @@ func (e SentinelError) Error() string { return string(e) }
 const ErrInvalidKey SentinelError = "pando: invalid encryption key"
 
 var (
-	// ErrTamperedMeta reports an outer-digest-valid encrypted meta slot pair that
-	// fails salt consistency or XAES-256-GCM authentication after key verification.
-	ErrTamperedMeta = errors.New("file: encrypted meta authentication failed")
+	// ErrTamperedMeta reports an outer-digest-valid meta slot pair that fails
+	// encryption-mode parity, StoreID/salt consistency, or XAES-256-GCM
+	// authentication after key verification.
+	ErrTamperedMeta = errors.New("file: meta slot authentication or store-id consistency failed")
 
 	// ErrAuthFailed reports an XAES-256-GCM frame or overflow-body authentication failure.
 	ErrAuthFailed = errors.New("file: ciphertext authentication failed")
@@ -126,14 +126,14 @@ func NewCipher(key []byte, salt [SaltSize]byte) (*Cipher, error) {
 	return c, nil
 }
 
-// NewRandomCipher mints a fresh 16-byte CSPRNG store salt and constructs a Cipher.
+// NewRandomCipher mints a fresh 16-byte CSPRNG store salt (StoreID) and constructs a Cipher.
 func NewRandomCipher(key []byte) (*Cipher, error) {
 	if len(key) != KeySize {
 		return nil, fmt.Errorf("%w: got %d bytes, want %d", ErrInvalidKey, len(key), KeySize)
 	}
-	var salt [SaltSize]byte
-	if _, err := rand.Read(salt[:]); err != nil {
-		return nil, fmt.Errorf("file: generate store salt: %w", err)
+	salt, err := NewStoreID()
+	if err != nil {
+		return nil, err
 	}
 	return NewCipher(key, salt)
 }

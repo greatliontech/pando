@@ -8,7 +8,7 @@ This spec defines snapshot pinning, sync modes, the durable retired-page log (RP
 
 **anchor** (term): the `Seq` of the most recent meta slot whose data pages and slot bytes have both completed their durability barriers.
 
-**live snapshot** (term): a `Snapshot` or `View` pin held on a committed `Seq` from pin acquisition completion until release.
+**live snapshot** (term): a `Snapshot` or `View` pin held on a committed `Seq` from pin acquisition completion until release (including active reader-slot `Seq`s in `<path>.lock` when `Options.CrossProcess != nil`).
 
 **reclaim floor** (term): `min(anchor, min(live snapshots' seqs))`, equal to `anchor` when no live snapshots exist.
 
@@ -36,9 +36,9 @@ This spec defines snapshot pinning, sync modes, the durable retired-page log (RP
 
 **REQ-reclaim-anchor** (invariant): The durable `anchor` MUST advance only after both barriers succeed in order: first the data barrier covering all units reachable from the state, then the barrier covering the meta-slot write.
 
-**REQ-reclaim-sync-modes** (behavior): `Open` and `Create` MUST support two sync modes:
-1. **every-commit** (default): every non-empty commit runs the data barrier, writes the alternating meta slot, and runs the slot barrier before returning, keeping `anchor == committed Seq`.
-2. **anchored**: commits publish in memory without barriers or meta-slot writes, while explicit `Checkpoint` and `Close` run the data barrier, write the alternating meta slot for the newest committed state, and run the slot barrier to advance `anchor`; crashes recover to `anchor` with bounded loss of un-checkpointed commits and zero structural corruption.
+**REQ-reclaim-sync-modes** (behavior): `Open` and `Create` MUST support two sync modes (using `fdatasync` on Linux, `F_FULLFSYNC` on macOS unless `Options.NoFullFsync` selects `fsync`, `fsync` on FreeBSD, and `FlushFileBuffers` on Windows as the durability barrier):
+1. **every-commit** (default, and mandatory when `Options.CrossProcess != nil`): every non-empty commit runs the data barrier, writes the alternating meta slot, and runs the slot barrier before returning, keeping `anchor == committed Seq`.
+2. **anchored** (`Options.Anchored == true`; rejected when `Options.CrossProcess != nil`): commits publish in memory without barriers or meta-slot writes, while explicit `Checkpoint` and `Close` run the data barrier, write the alternating meta slot for the newest committed state, and run the slot barrier to advance `anchor`; crashes recover to `anchor` with bounded loss of un-checkpointed commits and zero structural corruption.
 
 **REQ-reclaim-log** (wire): Every commit retiring units MUST record them in 1-unit (`4096`-byte) RPL segment pages (`Type = 0x08`) before composing its meta state — storing entries in non-decreasing `RetireSeq` order from `RPLHead` to `RPLTail` (ordinary entries carrying `Count` bit `31 == 0`, `Count >= 1`, and oldest `AllocSeq` or `0`; consumed markers carrying `Count` bit `31 == 1` over non-zero target unit count and `AllocSeq < RetireSeq` naming the target's `RetireSeq`), never rewriting sealed segments, and extending `RPLTail` by shadowing the open tail (retiring its old unit) or sealing a full tail without rewriting it and linking a fresh tail via `Prev`:
 

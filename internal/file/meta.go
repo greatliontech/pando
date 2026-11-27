@@ -5,6 +5,7 @@
 package file
 
 import (
+	"crypto/rand"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -37,10 +38,11 @@ import (
 //	[56:60] RPLHeadSkip u32 head-segment entries already consumed
 //	[60:64] reserved    zero
 //	[64:72] Flags       u64 (FlagChecksums | FlagLeakPending | FlagEncrypted)
-//	[72:80] Digest      u64 XXH3-64 over [0:72] (or [0:72] || [80:152] when FlagEncrypted)
+//	[72:88] StoreID     [16]u8 per-store CSPRNG identity (also serves as XAES Salt when FlagEncrypted)
+//	[88:96] Digest      u64 XXH3-64 over [0:88] (or [0:88] || [96:152] when FlagEncrypted)
 //
 // When FlagEncrypted is set, [16:64] holds XAES-256-GCM ciphertext over
-// the 48-byte mutable state and [80:152] appends Salt[16] || KeyCheck[16] ||
+// the 48-byte mutable state and [96:152] appends KeyCheck[16] ||
 // MetaNonce[24] || MetaTag[16] (EncryptedSlotSize = 152; REQ-format-encryption).
 // The outer XXH3-64 digest makes a torn slot self-evident before cryptographic
 // checks run: recovery requires it to match, and a slot torn mid-write fails
@@ -55,11 +57,15 @@ type Meta struct {
 	RPLTail     uint64
 	RPLHeadSkip uint32
 	Flags       uint64
+	StoreID     [StoreIDSize]byte
 }
 
 const (
+	// StoreIDSize is the byte length of the per-store random identity in every meta slot.
+	StoreIDSize = 16
+
 	// SlotSize is one encoded unencrypted meta slot (encrypted slots span EncryptedSlotSize).
-	SlotSize = 80
+	SlotSize = 96
 
 	// SlotBOffset is slot B's fixed byte offset: one 4 KiB block past
 	// slot A regardless of the unit size, keeping the two slots
@@ -91,6 +97,15 @@ var ErrNoValidMeta = errors.New("file: no valid meta slot")
 // are malformed.
 var ErrMetaStructure = errors.New("file: malformed meta slot")
 
+// NewStoreID mints a fresh 16-byte CSPRNG store identity.
+func NewStoreID() ([StoreIDSize]byte, error) {
+	var id [StoreIDSize]byte
+	if _, err := rand.Read(id[:]); err != nil {
+		return [StoreIDSize]byte{}, fmt.Errorf("file: generate store id: %w", err)
+	}
+	return id, nil
+}
+
 // EncodeMeta writes m into dst (at least SlotSize bytes).
 func EncodeMeta(dst []byte, m Meta) {
 	copy(dst[0:8], magic[:])
@@ -105,7 +120,8 @@ func EncodeMeta(dst []byte, m Meta) {
 	le.PutUint32(dst[56:], m.RPLHeadSkip)
 	le.PutUint32(dst[60:], 0)
 	le.PutUint64(dst[64:], m.Flags)
-	le.PutUint64(dst[72:], xxh3.Hash(dst[0:72]))
+	copy(dst[72:88], m.StoreID[:])
+	le.PutUint64(dst[88:], xxh3.Hash(dst[0:88]))
 }
 
 // ClassifyMeta reads the magic and version fields ALONE — no digest
@@ -139,7 +155,7 @@ func DecodeMeta(src []byte) (Meta, bool) {
 		return Meta{}, false
 	}
 	le := binary.LittleEndian
-	if xxh3.Hash(src[0:72]) != le.Uint64(src[72:]) {
+	if xxh3.Hash(src[0:88]) != le.Uint64(src[88:]) {
 		return Meta{}, false
 	}
 	return Meta{
@@ -152,6 +168,7 @@ func DecodeMeta(src []byte) (Meta, bool) {
 		RPLTail:     le.Uint64(src[48:]),
 		RPLHeadSkip: le.Uint32(src[56:]),
 		Flags:       le.Uint64(src[64:]),
+		StoreID:     [StoreIDSize]byte(src[72:88]),
 	}, true
 }
 
@@ -188,9 +205,9 @@ func SlotEncodedSize(c *Cipher) int {
 }
 
 func encryptedMetaDigest(src []byte) uint64 {
-	var span [72 + (EncryptedSlotSize - 80)]byte
-	copy(span[0:72], src[0:72])
-	copy(span[72:], src[80:EncryptedSlotSize])
+	var span [88 + (EncryptedSlotSize - 96)]byte
+	copy(span[0:88], src[0:88])
+	copy(span[88:], src[96:EncryptedSlotSize])
 	return xxh3.Hash(span[:])
 }
 
@@ -205,6 +222,9 @@ func EncodeMetaSlot(dst []byte, slotIdx int, m Meta, c *Cipher) error {
 	}
 	if len(dst) < EncryptedSlotSize {
 		panic("file: short encrypted meta slot buffer")
+	}
+	if m.StoreID != ([StoreIDSize]byte{}) && m.StoreID != c.salt {
+		panic("file: Meta.StoreID disagrees with Cipher.Salt")
 	}
 	m.Flags |= FlagEncrypted
 	m.Flags &^= FlagChecksums
@@ -233,13 +253,13 @@ func EncodeMetaSlot(dst []byte, slotIdx int, m Meta, c *Cipher) error {
 	le.PutUint32(dst[12:16], m.UnitSize)
 	copy(dst[16:64], sc.sealed[0:48])
 	le.PutUint64(dst[64:72], m.Flags)
-	copy(dst[80:96], c.salt[:])
+	copy(dst[72:88], c.salt[:])
 	copy(dst[96:112], c.keyCheck[:])
 	copy(dst[112:136], sc.nonce[:])
 	copy(dst[136:152], sc.sealed[48:64])
 	clear(sc.plain[:])
 	c.putScratch(sc)
-	le.PutUint64(dst[72:80], encryptedMetaDigest(dst))
+	le.PutUint64(dst[88:96], encryptedMetaDigest(dst))
 	return nil
 }
 
@@ -250,7 +270,7 @@ func checkSlotEnvelope(src []byte) (valid, encrypted bool) {
 	le := binary.LittleEndian
 	flags := le.Uint64(src[64:72])
 	if flags&FlagEncrypted == 0 {
-		if xxh3.Hash(src[0:72]) != le.Uint64(src[72:80]) {
+		if xxh3.Hash(src[0:88]) != le.Uint64(src[88:96]) {
 			return false, false
 		}
 		return true, false
@@ -258,7 +278,7 @@ func checkSlotEnvelope(src []byte) (valid, encrypted bool) {
 	if len(src) < EncryptedSlotSize {
 		return false, false
 	}
-	if encryptedMetaDigest(src) != le.Uint64(src[72:80]) {
+	if encryptedMetaDigest(src) != le.Uint64(src[88:96]) {
 		return false, false
 	}
 	return true, true
@@ -293,6 +313,7 @@ func (c *Cipher) openMeta(slotIdx byte, src []byte) (Meta, error) {
 		RPLTail:     le.Uint64(sc.plain[32:40]),
 		RPLHeadSkip: le.Uint32(sc.plain[40:44]),
 		Flags:       flags,
+		StoreID:     c.salt,
 	}
 	clear(sc.plain[:])
 	c.putScratch(sc)
@@ -321,6 +342,9 @@ func RecoverStore(slotA, slotB, key []byte) (Meta, int, *Cipher, error) {
 		if len(key) != 0 {
 			return Meta{}, 0, nil, fmt.Errorf("%w: store is not encrypted", ErrInvalidKey)
 		}
+		if okA && okB && [StoreIDSize]byte(slotA[72:88]) != [StoreIDSize]byte(slotB[72:88]) {
+			return Meta{}, 0, nil, ErrTamperedMeta
+		}
 		le := binary.LittleEndian
 		if okA && (le.Uint32(slotA[60:64]) != 0 || le.Uint64(slotA[64:72])&^(FlagChecksums|FlagLeakPending) != 0) {
 			return Meta{}, 0, nil, ErrMetaStructure
@@ -332,24 +356,34 @@ func RecoverStore(slotA, slotB, key []byte) (Meta, int, *Cipher, error) {
 		return m, slot, nil, err
 	}
 
-	var salt [SaltSize]byte
-	if okA && okB {
-		saltA := [SaltSize]byte(slotA[80:96])
-		saltB := [SaltSize]byte(slotB[80:96])
-		if saltA != saltB {
-			return Meta{}, 0, nil, ErrTamperedMeta
-		}
-		salt = saltA
-	} else if okA {
-		salt = [SaltSize]byte(slotA[80:96])
-	} else {
-		salt = [SaltSize]byte(slotB[80:96])
-	}
-
 	if len(key) == 0 {
 		return Meta{}, 0, nil, fmt.Errorf("%w: store is encrypted", ErrInvalidKey)
 	}
-	c, err := NewCipher(key, salt)
+	var storeID [StoreIDSize]byte
+	if okA && okB {
+		idA := [StoreIDSize]byte(slotA[72:88])
+		idB := [StoreIDSize]byte(slotB[72:88])
+		if idA != idB {
+			cA, err := NewCipher(key, idA)
+			if err != nil {
+				return Meta{}, 0, nil, err
+			}
+			cB, err := NewCipher(key, idB)
+			if err != nil {
+				return Meta{}, 0, nil, err
+			}
+			if !cA.VerifyKeyCheck(slotA[96:112]) && !cB.VerifyKeyCheck(slotB[96:112]) {
+				return Meta{}, 0, nil, fmt.Errorf("%w: key commitment mismatch", ErrInvalidKey)
+			}
+			return Meta{}, 0, nil, ErrTamperedMeta
+		}
+		storeID = idA
+	} else if okA {
+		storeID = [StoreIDSize]byte(slotA[72:88])
+	} else {
+		storeID = [StoreIDSize]byte(slotB[72:88])
+	}
+	c, err := NewCipher(key, storeID)
 	if err != nil {
 		return Meta{}, 0, nil, err
 	}

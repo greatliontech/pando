@@ -17,6 +17,7 @@ func genMeta(t *rapid.T) Meta {
 		rapid.Just(uint64(math.MaxUint64)),
 		rapid.Uint64(),
 	)
+	idBytes := rapid.SliceOfN(rapid.Byte(), StoreIDSize, StoreIDSize).Draw(t, "storeID")
 	return Meta{
 		Version:     FormatVersion,
 		UnitSize:    rapid.OneOf(rapid.Just(uint32(4096)), rapid.Uint32()).Draw(t, "unitSize"),
@@ -27,6 +28,7 @@ func genMeta(t *rapid.T) Meta {
 		RPLTail:     rapid.Uint64().Draw(t, "rplTail"),
 		RPLHeadSkip: rapid.Uint32().Draw(t, "rplHeadSkip"),
 		Flags:       rapid.Uint64().Draw(t, "flags"),
+		StoreID:     [StoreIDSize]byte(idBytes),
 	}
 }
 
@@ -177,7 +179,7 @@ func FuzzMetaUntrustedBytes(f *testing.F) {
 	good := mkSlot(Meta{Version: FormatVersion, UnitSize: 4096, Seq: 1, HighWater: 2})
 	f.Add([]byte{}, []byte{})
 	f.Add(good, make([]byte, SlotSize))
-	f.Add(good[:12], good[:79])
+	f.Add(good[:12], good[:SlotSize-1])
 
 	f.Fuzz(func(t *testing.T, slotA, slotB []byte) {
 		for _, s := range [][]byte{slotA, slotB} {
@@ -192,8 +194,8 @@ func FuzzMetaUntrustedBytes(f *testing.F) {
 					t.Fatalf("DecodeMeta accepted invalid gate (hm=%v ver=%d len=%d)", hm, ver, len(s))
 				}
 				re := mkSlot(m)
-				// Bytes [0:60] and [64:72] must match verbatim; [60:64] is reserved in s.
-				if !bytes.Equal(re[0:60], s[0:60]) || !bytes.Equal(re[64:72], s[64:72]) {
+				// Bytes [0:60] and [64:88] must match verbatim; [60:64] is reserved in s.
+				if !bytes.Equal(re[0:60], s[0:60]) || !bytes.Equal(re[64:88], s[64:88]) {
 					t.Fatalf("re-encoded Meta diverged from decoded wire fields")
 				}
 			}
@@ -240,9 +242,10 @@ func TestMetaBoundaryTable(t *testing.T) {
 		{"8-bytes-exact-magic", valid[:8], true, 0, false},
 		{"11-bytes-short-version", valid[:11], true, 0, false},
 		{"12-bytes-magic-and-version", valid[:12], true, FormatVersion, false},
-		{"72-bytes-missing-digest", valid[:72], true, FormatVersion, false},
-		{"79-bytes-one-short", valid[:79], true, FormatVersion, false},
-		{"80-bytes-exact-valid", valid[:80], true, FormatVersion, true},
+		{"72-bytes-missing-storeid", valid[:72], true, FormatVersion, false},
+		{"88-bytes-missing-digest", valid[:88], true, FormatVersion, false},
+		{"95-bytes-one-short", valid[:95], true, FormatVersion, false},
+		{"96-bytes-exact-valid", valid[:96], true, FormatVersion, true},
 		{"trailing-bytes-after-slot", append(bytes.Clone(valid), 0xff, 0xee), true, FormatVersion, true},
 		{"zero-version-resealed", zeroVer, true, 0, false},
 		{"future-version-resealed", future, true, FormatVersion + 1, false},

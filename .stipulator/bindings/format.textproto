@@ -523,8 +523,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-format-file-head"
-  content_hash: "dfa091762b8e0b63a3acdbf28d8a0d3ba8b6441ad755c79a5767ff8012881842"
-  source_hash: "6fe9a5a1d8e957172c029ba9fd308b06b67ed09c903fb82e33653cba48dd7e8e"
+  content_hash: "23ad8a9c9b788fb1ee37251db158409c69c6ef3bd4bc7c3af396ac0f26f4266c"
+  source_hash: "44dfb0844f359434588c1871a082d3b65aabdf4621eb96af19644ee3e7e4302d"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/pager.TestCreatedStoreAlternatesFromSlotA"
   role: BINDING_ROLE_TESTS
@@ -533,8 +533,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-format-file-head"
-  content_hash: "dfa091762b8e0b63a3acdbf28d8a0d3ba8b6441ad755c79a5767ff8012881842"
-  source_hash: "6fe9a5a1d8e957172c029ba9fd308b06b67ed09c903fb82e33653cba48dd7e8e"
+  content_hash: "23ad8a9c9b788fb1ee37251db158409c69c6ef3bd4bc7c3af396ac0f26f4266c"
+  source_hash: "44dfb0844f359434588c1871a082d3b65aabdf4621eb96af19644ee3e7e4302d"
   backend: "go"
   symbol: "github.com/greatliontech/pando.TestLenientDropSignalOutlivesTheOpen"
   role: BINDING_ROLE_TESTS
@@ -1073,8 +1073,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-format-file-head"
-  content_hash: "dfa091762b8e0b63a3acdbf28d8a0d3ba8b6441ad755c79a5767ff8012881842"
-  source_hash: "6fe9a5a1d8e957172c029ba9fd308b06b67ed09c903fb82e33653cba48dd7e8e"
+  content_hash: "23ad8a9c9b788fb1ee37251db158409c69c6ef3bd4bc7c3af396ac0f26f4266c"
+  source_hash: "44dfb0844f359434588c1871a082d3b65aabdf4621eb96af19644ee3e7e4302d"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/pager.TestRecoverySlotBAndTornSlotA"
   role: BINDING_ROLE_TESTS
@@ -1303,8 +1303,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-format-file-head"
-  content_hash: "dfa091762b8e0b63a3acdbf28d8a0d3ba8b6441ad755c79a5767ff8012881842"
-  source_hash: "6fe9a5a1d8e957172c029ba9fd308b06b67ed09c903fb82e33653cba48dd7e8e"
+  content_hash: "23ad8a9c9b788fb1ee37251db158409c69c6ef3bd4bc7c3af396ac0f26f4266c"
+  source_hash: "44dfb0844f359434588c1871a082d3b65aabdf4621eb96af19644ee3e7e4302d"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/file.TestPropMetaCodecBijectionAndDamageDetection"
   role: BINDING_ROLE_TESTS
@@ -1313,8 +1313,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-format-file-head"
-  content_hash: "dfa091762b8e0b63a3acdbf28d8a0d3ba8b6441ad755c79a5767ff8012881842"
-  source_hash: "6fe9a5a1d8e957172c029ba9fd308b06b67ed09c903fb82e33653cba48dd7e8e"
+  content_hash: "23ad8a9c9b788fb1ee37251db158409c69c6ef3bd4bc7c3af396ac0f26f4266c"
+  source_hash: "44dfb0844f359434588c1871a082d3b65aabdf4621eb96af19644ee3e7e4302d"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/file.TestPropRecoverDualSlotAlgebra"
   role: BINDING_ROLE_TESTS
@@ -1413,8 +1413,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-format-encryption"
-  content_hash: "6a3d7a766735ad8700c51020df37c2875e9228ea7d99e95fad09883a59dfa536"
-  source_hash: "a5927a52fe61f92a901b22adfa5268a10fa2f0cc2cf62c3386f1cb91c43f2987"
+  content_hash: "6525847fef77f814b42e222865d76d57e8a71b3b989fedabf49a44c07fd8937e"
+  source_hash: "f71d9e4f7852d2df8687fba7cf950bcb1241cc5ce97dfe35868b9436110df851"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/file.EncodeMetaSlot"
   role: BINDING_ROLE_IMPLEMENTS
@@ -1424,8 +1424,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-format-encryption"
-  content_hash: "6a3d7a766735ad8700c51020df37c2875e9228ea7d99e95fad09883a59dfa536"
-  source_hash: "a5927a52fe61f92a901b22adfa5268a10fa2f0cc2cf62c3386f1cb91c43f2987"
+  content_hash: "6525847fef77f814b42e222865d76d57e8a71b3b989fedabf49a44c07fd8937e"
+  source_hash: "f71d9e4f7852d2df8687fba7cf950bcb1241cc5ce97dfe35868b9436110df851"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/file.RecoverStore"
   role: BINDING_ROLE_IMPLEMENTS
@@ -1435,8 +1435,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-format-encryption"
-  content_hash: "6a3d7a766735ad8700c51020df37c2875e9228ea7d99e95fad09883a59dfa536"
-  source_hash: "a5927a52fe61f92a901b22adfa5268a10fa2f0cc2cf62c3386f1cb91c43f2987"
+  content_hash: "6525847fef77f814b42e222865d76d57e8a71b3b989fedabf49a44c07fd8937e"
+  source_hash: "f71d9e4f7852d2df8687fba7cf950bcb1241cc5ce97dfe35868b9436110df851"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/file.TestXAES256GCMOfficialC2SPVectors"
   role: BINDING_ROLE_TESTS
@@ -1446,8 +1446,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-format-encryption"
-  content_hash: "6a3d7a766735ad8700c51020df37c2875e9228ea7d99e95fad09883a59dfa536"
-  source_hash: "a5927a52fe61f92a901b22adfa5268a10fa2f0cc2cf62c3386f1cb91c43f2987"
+  content_hash: "6525847fef77f814b42e222865d76d57e8a71b3b989fedabf49a44c07fd8937e"
+  source_hash: "f71d9e4f7852d2df8687fba7cf950bcb1241cc5ce97dfe35868b9436110df851"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/file.TestKeyValidationBoundaryTable"
   role: BINDING_ROLE_TESTS
@@ -1457,8 +1457,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-format-encryption"
-  content_hash: "6a3d7a766735ad8700c51020df37c2875e9228ea7d99e95fad09883a59dfa536"
-  source_hash: "a5927a52fe61f92a901b22adfa5268a10fa2f0cc2cf62c3386f1cb91c43f2987"
+  content_hash: "6525847fef77f814b42e222865d76d57e8a71b3b989fedabf49a44c07fd8937e"
+  source_hash: "f71d9e4f7852d2df8687fba7cf950bcb1241cc5ce97dfe35868b9436110df851"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/file.TestPropEncryptedMetaAndDomainAAD"
   role: BINDING_ROLE_TESTS
@@ -1468,8 +1468,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-format-encryption"
-  content_hash: "6a3d7a766735ad8700c51020df37c2875e9228ea7d99e95fad09883a59dfa536"
-  source_hash: "a5927a52fe61f92a901b22adfa5268a10fa2f0cc2cf62c3386f1cb91c43f2987"
+  content_hash: "6525847fef77f814b42e222865d76d57e8a71b3b989fedabf49a44c07fd8937e"
+  source_hash: "f71d9e4f7852d2df8687fba7cf950bcb1241cc5ce97dfe35868b9436110df851"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/file.FuzzRecoverStoreUntrustedBytes"
   role: BINDING_ROLE_TESTS
@@ -1479,8 +1479,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-format-encryption"
-  content_hash: "6a3d7a766735ad8700c51020df37c2875e9228ea7d99e95fad09883a59dfa536"
-  source_hash: "a5927a52fe61f92a901b22adfa5268a10fa2f0cc2cf62c3386f1cb91c43f2987"
+  content_hash: "6525847fef77f814b42e222865d76d57e8a71b3b989fedabf49a44c07fd8937e"
+  source_hash: "f71d9e4f7852d2df8687fba7cf950bcb1241cc5ce97dfe35868b9436110df851"
   backend: "go"
   symbol: "github.com/greatliontech/pando.TestEncryptedKeyConfigRefusalTable"
   role: BINDING_ROLE_TESTS
@@ -1490,8 +1490,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-format-encryption"
-  content_hash: "6a3d7a766735ad8700c51020df37c2875e9228ea7d99e95fad09883a59dfa536"
-  source_hash: "a5927a52fe61f92a901b22adfa5268a10fa2f0cc2cf62c3386f1cb91c43f2987"
+  content_hash: "6525847fef77f814b42e222865d76d57e8a71b3b989fedabf49a44c07fd8937e"
+  source_hash: "f71d9e4f7852d2df8687fba7cf950bcb1241cc5ce97dfe35868b9436110df851"
   backend: "go"
   symbol: "github.com/greatliontech/pando.FuzzEncryptedTamperAndTransplantVerdicts"
   role: BINDING_ROLE_TESTS
@@ -1501,8 +1501,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-format-encryption"
-  content_hash: "6a3d7a766735ad8700c51020df37c2875e9228ea7d99e95fad09883a59dfa536"
-  source_hash: "a5927a52fe61f92a901b22adfa5268a10fa2f0cc2cf62c3386f1cb91c43f2987"
+  content_hash: "6525847fef77f814b42e222865d76d57e8a71b3b989fedabf49a44c07fd8937e"
+  source_hash: "f71d9e4f7852d2df8687fba7cf950bcb1241cc5ce97dfe35868b9436110df851"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/file.Cipher.SealFrame"
   role: BINDING_ROLE_IMPLEMENTS
@@ -1512,8 +1512,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-format-encryption"
-  content_hash: "6a3d7a766735ad8700c51020df37c2875e9228ea7d99e95fad09883a59dfa536"
-  source_hash: "a5927a52fe61f92a901b22adfa5268a10fa2f0cc2cf62c3386f1cb91c43f2987"
+  content_hash: "6525847fef77f814b42e222865d76d57e8a71b3b989fedabf49a44c07fd8937e"
+  source_hash: "f71d9e4f7852d2df8687fba7cf950bcb1241cc5ce97dfe35868b9436110df851"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/file.Cipher.OpenFrame"
   role: BINDING_ROLE_IMPLEMENTS
@@ -1523,8 +1523,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-format-encryption"
-  content_hash: "6a3d7a766735ad8700c51020df37c2875e9228ea7d99e95fad09883a59dfa536"
-  source_hash: "a5927a52fe61f92a901b22adfa5268a10fa2f0cc2cf62c3386f1cb91c43f2987"
+  content_hash: "6525847fef77f814b42e222865d76d57e8a71b3b989fedabf49a44c07fd8937e"
+  source_hash: "f71d9e4f7852d2df8687fba7cf950bcb1241cc5ce97dfe35868b9436110df851"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/pager.Pager.sealAndWriteEncrypted"
   role: BINDING_ROLE_IMPLEMENTS
@@ -1534,8 +1534,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-format-encryption"
-  content_hash: "6a3d7a766735ad8700c51020df37c2875e9228ea7d99e95fad09883a59dfa536"
-  source_hash: "a5927a52fe61f92a901b22adfa5268a10fa2f0cc2cf62c3386f1cb91c43f2987"
+  content_hash: "6525847fef77f814b42e222865d76d57e8a71b3b989fedabf49a44c07fd8937e"
+  source_hash: "f71d9e4f7852d2df8687fba7cf950bcb1241cc5ce97dfe35868b9436110df851"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/file.TestPropEncryptedMetaAndDomainAAD"
   role: BINDING_ROLE_TESTS
@@ -1545,8 +1545,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-format-encryption"
-  content_hash: "6a3d7a766735ad8700c51020df37c2875e9228ea7d99e95fad09883a59dfa536"
-  source_hash: "a5927a52fe61f92a901b22adfa5268a10fa2f0cc2cf62c3386f1cb91c43f2987"
+  content_hash: "6525847fef77f814b42e222865d76d57e8a71b3b989fedabf49a44c07fd8937e"
+  source_hash: "f71d9e4f7852d2df8687fba7cf950bcb1241cc5ce97dfe35868b9436110df851"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/pager.TestPagerEncryptedLifecycleAndPlainCache"
   role: BINDING_ROLE_TESTS
@@ -1556,8 +1556,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-format-encryption"
-  content_hash: "6a3d7a766735ad8700c51020df37c2875e9228ea7d99e95fad09883a59dfa536"
-  source_hash: "a5927a52fe61f92a901b22adfa5268a10fa2f0cc2cf62c3386f1cb91c43f2987"
+  content_hash: "6525847fef77f814b42e222865d76d57e8a71b3b989fedabf49a44c07fd8937e"
+  source_hash: "f71d9e4f7852d2df8687fba7cf950bcb1241cc5ce97dfe35868b9436110df851"
   backend: "go"
   symbol: "github.com/greatliontech/pando.TestPropEncryptedDBStateful"
   role: BINDING_ROLE_TESTS
@@ -1567,8 +1567,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-format-encryption"
-  content_hash: "6a3d7a766735ad8700c51020df37c2875e9228ea7d99e95fad09883a59dfa536"
-  source_hash: "a5927a52fe61f92a901b22adfa5268a10fa2f0cc2cf62c3386f1cb91c43f2987"
+  content_hash: "6525847fef77f814b42e222865d76d57e8a71b3b989fedabf49a44c07fd8937e"
+  source_hash: "f71d9e4f7852d2df8687fba7cf950bcb1241cc5ce97dfe35868b9436110df851"
   backend: "go"
   symbol: "github.com/greatliontech/pando.FuzzEncryptedTamperAndTransplantVerdicts"
   role: BINDING_ROLE_TESTS
@@ -1578,8 +1578,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-format-encryption"
-  content_hash: "6a3d7a766735ad8700c51020df37c2875e9228ea7d99e95fad09883a59dfa536"
-  source_hash: "a5927a52fe61f92a901b22adfa5268a10fa2f0cc2cf62c3386f1cb91c43f2987"
+  content_hash: "6525847fef77f814b42e222865d76d57e8a71b3b989fedabf49a44c07fd8937e"
+  source_hash: "f71d9e4f7852d2df8687fba7cf950bcb1241cc5ce97dfe35868b9436110df851"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/file.Cipher.SealOverflowBody"
   role: BINDING_ROLE_IMPLEMENTS
@@ -1589,8 +1589,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-format-encryption"
-  content_hash: "6a3d7a766735ad8700c51020df37c2875e9228ea7d99e95fad09883a59dfa536"
-  source_hash: "a5927a52fe61f92a901b22adfa5268a10fa2f0cc2cf62c3386f1cb91c43f2987"
+  content_hash: "6525847fef77f814b42e222865d76d57e8a71b3b989fedabf49a44c07fd8937e"
+  source_hash: "f71d9e4f7852d2df8687fba7cf950bcb1241cc5ce97dfe35868b9436110df851"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/file.Cipher.OpenOverflowBody"
   role: BINDING_ROLE_IMPLEMENTS
@@ -1600,8 +1600,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-format-encryption"
-  content_hash: "6a3d7a766735ad8700c51020df37c2875e9228ea7d99e95fad09883a59dfa536"
-  source_hash: "a5927a52fe61f92a901b22adfa5268a10fa2f0cc2cf62c3386f1cb91c43f2987"
+  content_hash: "6525847fef77f814b42e222865d76d57e8a71b3b989fedabf49a44c07fd8937e"
+  source_hash: "f71d9e4f7852d2df8687fba7cf950bcb1241cc5ce97dfe35868b9436110df851"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/pager.Pager.sealAndWriteEncrypted"
   role: BINDING_ROLE_IMPLEMENTS
@@ -1611,8 +1611,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-format-encryption"
-  content_hash: "6a3d7a766735ad8700c51020df37c2875e9228ea7d99e95fad09883a59dfa536"
-  source_hash: "a5927a52fe61f92a901b22adfa5268a10fa2f0cc2cf62c3386f1cb91c43f2987"
+  content_hash: "6525847fef77f814b42e222865d76d57e8a71b3b989fedabf49a44c07fd8937e"
+  source_hash: "f71d9e4f7852d2df8687fba7cf950bcb1241cc5ce97dfe35868b9436110df851"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/file.TestPropEncryptedMetaAndDomainAAD"
   role: BINDING_ROLE_TESTS
@@ -1622,8 +1622,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-format-encryption"
-  content_hash: "6a3d7a766735ad8700c51020df37c2875e9228ea7d99e95fad09883a59dfa536"
-  source_hash: "a5927a52fe61f92a901b22adfa5268a10fa2f0cc2cf62c3386f1cb91c43f2987"
+  content_hash: "6525847fef77f814b42e222865d76d57e8a71b3b989fedabf49a44c07fd8937e"
+  source_hash: "f71d9e4f7852d2df8687fba7cf950bcb1241cc5ce97dfe35868b9436110df851"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/pager.TestPagerEncryptedLifecycleAndPlainCache"
   role: BINDING_ROLE_TESTS
@@ -1633,8 +1633,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-format-encryption"
-  content_hash: "6a3d7a766735ad8700c51020df37c2875e9228ea7d99e95fad09883a59dfa536"
-  source_hash: "a5927a52fe61f92a901b22adfa5268a10fa2f0cc2cf62c3386f1cb91c43f2987"
+  content_hash: "6525847fef77f814b42e222865d76d57e8a71b3b989fedabf49a44c07fd8937e"
+  source_hash: "f71d9e4f7852d2df8687fba7cf950bcb1241cc5ce97dfe35868b9436110df851"
   backend: "go"
   symbol: "github.com/greatliontech/pando.TestPropEncryptedDBStateful"
   role: BINDING_ROLE_TESTS
@@ -1644,8 +1644,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-format-encryption"
-  content_hash: "6a3d7a766735ad8700c51020df37c2875e9228ea7d99e95fad09883a59dfa536"
-  source_hash: "a5927a52fe61f92a901b22adfa5268a10fa2f0cc2cf62c3386f1cb91c43f2987"
+  content_hash: "6525847fef77f814b42e222865d76d57e8a71b3b989fedabf49a44c07fd8937e"
+  source_hash: "f71d9e4f7852d2df8687fba7cf950bcb1241cc5ce97dfe35868b9436110df851"
   backend: "go"
   symbol: "github.com/greatliontech/pando.FuzzEncryptedTamperAndTransplantVerdicts"
   role: BINDING_ROLE_TESTS
@@ -1655,8 +1655,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-format-file-head"
-  content_hash: "dfa091762b8e0b63a3acdbf28d8a0d3ba8b6441ad755c79a5767ff8012881842"
-  source_hash: "6fe9a5a1d8e957172c029ba9fd308b06b67ed09c903fb82e33653cba48dd7e8e"
+  content_hash: "23ad8a9c9b788fb1ee37251db158409c69c6ef3bd4bc7c3af396ac0f26f4266c"
+  source_hash: "44dfb0844f359434588c1871a082d3b65aabdf4621eb96af19644ee3e7e4302d"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/file.TestPropEncryptedMetaAndDomainAAD"
   role: BINDING_ROLE_TESTS
@@ -1671,4 +1671,14 @@ bindings {
   symbol: "github.com/greatliontech/pando/internal/pager.TestPagerEncryptedLifecycleAndPlainCache"
   role: BINDING_ROLE_TESTS
   shape_hash: "cb3473effab03bf1d02de59c2cecf7ed61023c2becf42ed10c5f9986bb52718b"
+}
+
+bindings {
+  requirement_id: "REQ-format-file-head"
+  content_hash: "23ad8a9c9b788fb1ee37251db158409c69c6ef3bd4bc7c3af396ac0f26f4266c"
+  source_hash: "44dfb0844f359434588c1871a082d3b65aabdf4621eb96af19644ee3e7e4302d"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/file.NewStoreID"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "741faaaf21c0c5549aa247b4ebcfba2c65c0aeb0dae212199e33074064b4ddd7"
 }
