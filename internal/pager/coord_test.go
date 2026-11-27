@@ -1,0 +1,741 @@
+package pager
+
+import (
+	"context"
+	"encoding/binary"
+	"errors"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+	"unsafe"
+
+	"pgregory.net/rapid"
+
+	"github.com/greatliontech/pando/internal/file"
+	"github.com/greatliontech/pando/internal/node"
+)
+
+func TestCoordinatorLifecycleReconcileAndStaleReplace(t *testing.T) {
+	dir := t.TempDir()
+	storePath := filepath.Join(dir, "db.pando")
+	lockPath := coordLockPath(storePath)
+
+	id1, err := file.NewStoreID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	id2, err := file.NewStoreID()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var diskSeq atomic.Uint64
+	diskSeq.Store(5)
+	readSeq := func() (uint64, error) { return diskSeq.Load(), nil }
+
+	// Invalid option guards.
+	if _, err := OpenCoordinator(storePath, [file.StoreIDSize]byte{}, CoordinatorOptions{}, readSeq); err == nil {
+		t.Fatal("expected error for zero StoreID")
+	}
+	if _, err := OpenCoordinator(storePath, id1, CoordinatorOptions{MaxReaders: -1}, readSeq); err == nil {
+		t.Fatal("expected error for negative MaxReaders")
+	}
+	if _, err := OpenCoordinator(storePath, id1, CoordinatorOptions{MaxReaders: maxAllowedReaders + 1}, readSeq); err == nil {
+		t.Fatal("expected error for excessive MaxReaders")
+	}
+	if _, err := OpenCoordinator(storePath, id1, CoordinatorOptions{RetryInterval: -time.Millisecond}, readSeq); err == nil {
+		t.Fatal("expected error for negative RetryInterval")
+	}
+
+	// 1. Fresh creation initializes header with StoreID and CommittedSeq = 5.
+	c1, err := OpenCoordinator(storePath, id1, CoordinatorOptions{MaxReaders: 8, RetryInterval: 5 * time.Millisecond}, readSeq)
+	if err != nil {
+		t.Fatalf("OpenCoordinator fresh: %v", err)
+	}
+	if got := c1.CommittedSeq(); got != 5 {
+		t.Fatalf("initial CommittedSeq = %d, want 5", got)
+	}
+
+	// 2. Concurrent peer attach adopts existing sidecar (including its MaxReaders = 8).
+	c2, err := OpenCoordinator(storePath, id1, CoordinatorOptions{MaxReaders: 64, RetryInterval: 5 * time.Millisecond}, readSeq)
+	if err != nil {
+		t.Fatalf("OpenCoordinator peer attach: %v", err)
+	}
+	if c2.maxReaders != 8 {
+		t.Fatalf("peer maxReaders = %d, want adopted 8", c2.maxReaders)
+	}
+	_ = c2.Close()
+	_ = c1.Close()
+
+	// 3. Single-process commits advance diskSeq (5 -> 12) while <path>.lock has CommittedSeq = 5:
+	// reopening reconciles CommittedSeq upward to 12 in place without replacing the sidecar inode.
+	stLagBefore, err := os.Stat(lockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	diskSeq.Store(12)
+	c3, err := OpenCoordinator(storePath, id1, CoordinatorOptions{MaxReaders: 32, RetryInterval: 5 * time.Millisecond}, readSeq)
+	if err != nil {
+		t.Fatalf("OpenCoordinator lagging reconcile: %v", err)
+	}
+	if got := c3.CommittedSeq(); got != 12 || c3.maxReaders != 8 {
+		t.Fatalf("reconciled CommittedSeq=%d maxReaders=%d, want 12/8 (in-place)", got, c3.maxReaders)
+	}
+	stLagAfter, err := os.Stat(lockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(stLagBefore, stLagAfter) {
+		t.Fatal("lagging CommittedSeq reconciliation unexpectedly replaced sidecar inode")
+	}
+	_ = c3.Close()
+
+	// 4. Offline backup restore lowers diskSeq (12 -> 7) while no writer is active:
+	// CommittedSeq (12) > diskSeq (7) triggers stale sidecar replacement!
+	stBefore, err := os.Stat(lockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	diskSeq.Store(7)
+	c4, err := OpenCoordinator(storePath, id1, CoordinatorOptions{MaxReaders: 16, RetryInterval: 5 * time.Millisecond}, readSeq)
+	if err != nil {
+		t.Fatalf("OpenCoordinator rollback replace: %v", err)
+	}
+	if got := c4.CommittedSeq(); got != 7 || c4.maxReaders != 16 {
+		t.Fatalf("replaced CommittedSeq=%d maxReaders=%d, want 7/16", got, c4.maxReaders)
+	}
+	stAfter, err := os.Stat(lockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if os.SameFile(stBefore, stAfter) {
+		t.Fatal("stale sidecar with CommittedSeq > durableSeq was not replaced")
+	}
+	_ = c4.Close()
+
+	// 5. Store recreated with new StoreID (id2) at the SAME durable Seq (7 == CommittedSeq)
+	// must still replace sidecar via StoreID mismatch alone!
+	c5, err := OpenCoordinator(storePath, id2, CoordinatorOptions{MaxReaders: 8, RetryInterval: 5 * time.Millisecond}, readSeq)
+	if err != nil {
+		t.Fatalf("OpenCoordinator StoreID mismatch replace: %v", err)
+	}
+	if got := c5.CommittedSeq(); got != 7 || c5.header().StoreID != id2 {
+		t.Fatalf("StoreID replace got seq=%d id=%x, want 7/%x", got, c5.header().StoreID, id2)
+	}
+	_ = c5.Close()
+}
+
+func TestCoordinatorConcurrentOpenRace(t *testing.T) {
+	dir := t.TempDir()
+	storePath := filepath.Join(dir, "race.pando")
+	id, err := file.NewStoreID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Seed a corrupt stale sidecar first so all racers contend on replacing + attaching.
+	if err := os.WriteFile(coordLockPath(storePath), []byte("corrupt-sidecar"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	const n = 12
+	coords := make([]*Coordinator, n)
+	errs := make([]error, n)
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			coords[i], errs[i] = OpenCoordinator(
+				storePath,
+				id,
+				CoordinatorOptions{MaxReaders: 32, RetryInterval: 2 * time.Millisecond},
+				func() (uint64, error) { return 9, nil },
+			)
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	for i := 0; i < n; i++ {
+		if errs[i] != nil {
+			t.Fatalf("opener %d failed: %v", i, errs[i])
+		}
+	}
+	// Verify all openers converged onto the exact same live mapping by publishing on 0 and observing on all.
+	coords[0].PublishCommit(15)
+	for i := 0; i < n; i++ {
+		if got := coords[i].CommittedSeq(); got != 15 {
+			t.Fatalf("opener %d CommittedSeq = %d, want 15 (divergent sidecar inodes!)", i, got)
+		}
+		if err := coords[i].Close(); err != nil {
+			t.Fatalf("close %d: %v", i, err)
+		}
+	}
+}
+
+func TestCoordinatorReaderSlotsWriterContentionShrinkAndWaitCommit(t *testing.T) {
+	dir := t.TempDir()
+	storePath := filepath.Join(dir, "coord.pando")
+	id, err := file.NewStoreID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	readSeq := func() (uint64, error) { return 1, nil }
+
+	cA, err := OpenCoordinator(storePath, id, CoordinatorOptions{MaxReaders: 4, RetryInterval: 5 * time.Millisecond}, readSeq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cA.Close()
+
+	cB, err := OpenCoordinator(storePath, id, CoordinatorOptions{MaxReaders: 4, RetryInterval: 5 * time.Millisecond}, readSeq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cB.Close()
+
+	// 1. Reader-slot capacity (4 total across cA and cB) + ActiveReaders + live-lock non-reap.
+	s0, err := cA.AcquireReaderSlot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cA.PublishReaderSlot(s0, 10, 42)
+	s1, err := cA.AcquireReaderSlot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cA.PublishReaderSlot(s1, 11, 55)
+	s2, err := cB.AcquireReaderSlot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cB.PublishReaderSlot(s2, 12, 77)
+	s3, err := cB.AcquireReaderSlot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cB.PublishReaderSlot(s3, 13, 88)
+
+	if _, err := cA.AcquireReaderSlot(); !errors.Is(err, ErrReadersFull) {
+		t.Fatalf("5th reader slot = %v, want ErrReadersFull", err)
+	}
+	if _, err := cB.AcquireReaderSlot(); !errors.Is(err, ErrReadersFull) {
+		t.Fatalf("5th reader slot on peer = %v, want ErrReadersFull", err)
+	}
+
+	// Neither cA nor cB may reap live reader slots held by itself or its peer!
+	if n := cA.ReapStaleReaders(); n != 0 {
+		t.Fatalf("cA reaped %d live slots", n)
+	}
+	if n := cB.ReapStaleReaders(); n != 0 {
+		t.Fatalf("cB reaped %d live slots", n)
+	}
+
+	pins := cA.ActiveReaders(nil, 20)
+	if len(pins) != 4 {
+		t.Fatalf("ActiveReaders = %+v, want 4 active pins", pins)
+	}
+
+	cA.ReleaseReaderSlot(s0)
+	cA.ReleaseReaderSlot(s1)
+	cB.ReleaseReaderSlot(s2)
+	cB.ReleaseReaderSlot(s3)
+
+	if pins := cA.ActiveReaders(nil, 20); len(pins) != 0 {
+		t.Fatalf("ActiveReaders after release = %+v, want empty", pins)
+	}
+
+	// 2. Simulate crashed reader leaving non-zero Seq and odd Gen without OS lock:
+	// ActiveReaders and ReapStaleReaders heal both without spinning forever.
+	atomic.StoreUint64(&cA.slot(1).Seq, 9)
+	atomic.StoreUint64(&cA.slot(1).Root, 33)
+	atomic.StoreUint64(&cA.slot(2).Gen, 7) // crashed mid-update (odd Gen!)
+	atomic.StoreUint64(&cA.slot(2).Seq, 8)
+	if pins := cB.ActiveReaders(nil, 20); len(pins) != 0 {
+		t.Fatalf("ActiveReaders failed to heal unlocked crashed slots: %+v", pins)
+	}
+	if atomic.LoadUint64(&cA.slot(2).Gen)&1 != 0 || atomic.LoadUint64(&cA.slot(1).Seq) != 0 {
+		t.Fatal("unlocked crashed slots remained dirty after ActiveReaders")
+	}
+
+	// 3. Simulate crashed writer leaving odd ShrinkSeq: ReadStabilizedSize heals it.
+	atomic.StoreUint64(&cA.header().ShrinkSeq, 3)
+	sz, err := cB.ReadStabilizedSize(func() (int64, error) { return 16384, nil })
+	if err != nil || sz != 16384 {
+		t.Fatalf("ReadStabilizedSize over crashed odd ShrinkSeq = (%d, %v), want (16384, nil)", sz, err)
+	}
+	if atomic.LoadUint64(&cA.header().ShrinkSeq)&1 != 0 {
+		t.Fatal("ShrinkSeq remained odd after crash heal")
+	}
+
+	// 4. Writer mutual exclusion + ctx cancellation + handoff.
+	relA, err := cA.AcquireWriter(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctxShort, cancel := context.WithTimeout(context.Background(), 18*time.Millisecond)
+	defer cancel()
+	if _, err := cB.AcquireWriter(ctxShort, nil); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("contended AcquireWriter = %v, want DeadlineExceeded", err)
+	}
+
+	acquiredB := make(chan func(), 1)
+	go func() {
+		rel, werr := cB.AcquireWriter(context.Background(), nil)
+		if werr != nil {
+			t.Errorf("AcquireWriter after release: %v", werr)
+			return
+		}
+		acquiredB <- rel
+	}()
+	time.Sleep(8 * time.Millisecond)
+	relA()
+	relB := <-acquiredB
+	relB()
+
+	// 5. WaitCommit immediate path, Dekker wakeup across handles, ctx cancel, and closeCh wake.
+	cA.PublishCommit(25)
+	if seq, err := cB.WaitCommit(context.Background(), nil, 20, nil); err != nil || seq != 25 {
+		t.Fatalf("immediate WaitCommit = (%d, %v), want (25, nil)", seq, err)
+	}
+
+	waitRes := make(chan uint64, 3)
+	for i := 0; i < 3; i++ {
+		go func() {
+			seq, werr := cB.WaitCommit(context.Background(), nil, 25, nil)
+			if werr != nil {
+				t.Errorf("WaitCommit: %v", werr)
+				return
+			}
+			waitRes <- seq
+		}()
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for atomic.LoadUint32(&cA.header().Waiters) < 3 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	cA.PublishCommit(26)
+	for i := 0; i < 3; i++ {
+		if got := <-waitRes; got != 26 {
+			t.Fatalf("WaitCommit woke with %d, want 26", got)
+		}
+	}
+
+	ctxCancel, doCancel := context.WithCancel(context.Background())
+	cancelDone := make(chan error, 1)
+	go func() {
+		_, werr := cB.WaitCommit(ctxCancel, nil, 26, nil)
+		cancelDone <- werr
+	}()
+	time.Sleep(5 * time.Millisecond)
+	doCancel()
+	if err := <-cancelDone; !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled WaitCommit = %v, want context.Canceled", err)
+	}
+
+	closeCh := make(chan struct{})
+	closeDone := make(chan error, 1)
+	go func() {
+		_, werr := cB.WaitCommit(context.Background(), closeCh, 26, nil)
+		closeDone <- werr
+	}()
+	time.Sleep(5 * time.Millisecond)
+	close(closeCh)
+	if err := <-closeDone; !errors.Is(err, ErrCoordinatorClosed) {
+		t.Fatalf("closeCh WaitCommit = %v, want ErrCoordinatorClosed", err)
+	}
+
+	// Already-cancelled ctx still returns (dseq, nil) immediately when durable
+	// Meta.Seq > afterSeq (e.g. peer writer crashed before PublishCommit),
+	// without dirtying Waiters.
+	preCancelled, preCancel := context.WithCancel(context.Background())
+	preCancel()
+	if got, err := cB.WaitCommit(preCancelled, nil, 26, func() (uint64, error) { return 27, nil }); err != nil || got != 27 {
+		t.Fatalf("WaitCommit with cancelled ctx and newer durable seq = (%d, %v), want (27, nil)", got, err)
+	}
+	if w := atomic.LoadUint32(&cB.header().Waiters); w != 0 {
+		t.Fatalf("Waiters after immediate diskSeq return = %d, want 0", w)
+	}
+	if got := cA.CommittedSeq(); got != 27 {
+		t.Fatalf("CommittedSeq after diskSeq publish = %d, want 27", got)
+	}
+}
+
+func TestPropCoordinatorSlotTableAndCommits(t *testing.T) {
+	rapid.Check(t, func(t *rapid.T) {
+		dir := os.TempDir()
+		sub, err := os.MkdirTemp(dir, "pando-coord-prop-*")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer os.RemoveAll(sub)
+
+		storePath := filepath.Join(sub, "prop.pando")
+		var id [file.StoreIDSize]byte
+		id[0] = 0xAB
+		id[15] = 0xCD
+
+		maxR := rapid.IntRange(1, 6).Draw(t, "maxReaders")
+		curSeq := uint64(1)
+		c1, err := OpenCoordinator(storePath, id, CoordinatorOptions{MaxReaders: maxR, RetryInterval: 2 * time.Millisecond}, func() (uint64, error) {
+			return curSeq, nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c1.Close()
+
+		c2, err := OpenCoordinator(storePath, id, CoordinatorOptions{MaxReaders: maxR, RetryInterval: 2 * time.Millisecond}, func() (uint64, error) {
+			return curSeq, nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c2.Close()
+
+		type heldSlot struct {
+			owner *Coordinator
+			idx   int
+			seq   uint64
+			root  node.UnitID
+		}
+		var held []heldSlot
+
+		steps := rapid.IntRange(10, 40).Draw(t, "steps")
+		for step := 0; step < steps; step++ {
+			switch rapid.IntRange(0, 4).Draw(t, "op") {
+			case 0: // acquire reader
+				owner := c1
+				if rapid.Bool().Draw(t, "useC2") {
+					owner = c2
+				}
+				idx, err := owner.AcquireReaderSlot()
+				if len(held) == maxR {
+					if !errors.Is(err, ErrReadersFull) {
+						t.Fatalf("expected ErrReadersFull at cap %d, got (%d, %v)", maxR, idx, err)
+					}
+					continue
+				}
+				if err != nil {
+					t.Fatalf("AcquireReaderSlot (%d/%d held): %v", len(held), maxR, err)
+				}
+				root := node.UnitID(rapid.Uint64Range(2, 500).Draw(t, "root"))
+				owner.PublishReaderSlot(idx, curSeq, root)
+				held = append(held, heldSlot{owner: owner, idx: idx, seq: curSeq, root: root})
+			case 1: // release reader
+				if len(held) == 0 {
+					continue
+				}
+				pick := rapid.IntRange(0, len(held)-1).Draw(t, "relIdx")
+				h := held[pick]
+				h.owner.ReleaseReaderSlot(h.idx)
+				held = append(held[:pick], held[pick+1:]...)
+			case 2: // writer commit
+				rel, err := c1.AcquireWriter(context.Background(), nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				curSeq++
+				c1.BeginShrink()
+				c1.EndShrink()
+				c1.PublishCommit(curSeq)
+				rel()
+				if got := c2.CommittedSeq(); got != curSeq {
+					t.Fatalf("c2 CommittedSeq = %d, want %d", got, curSeq)
+				}
+			case 3: // verify ActiveReaders multiset of (Seq, Root) matches model
+				pins := c1.ActiveReaders(nil, curSeq)
+				if len(pins) != len(held) {
+					t.Fatalf("ActiveReaders len = %d, model = %d", len(pins), len(held))
+				}
+				type pair struct {
+					seq  uint64
+					root node.UnitID
+				}
+				gotPairs := make([]pair, len(pins))
+				for i, p := range pins {
+					gotPairs[i] = pair{seq: p.Seq, root: p.Root}
+				}
+				wantPairs := make([]pair, len(held))
+				for i, h := range held {
+					wantPairs[i] = pair{seq: h.seq, root: h.root}
+				}
+				cmpPair := func(a, b pair) int {
+					if a.seq != b.seq {
+						if a.seq < b.seq {
+							return -1
+						}
+						return 1
+					}
+					if a.root != b.root {
+						if a.root < b.root {
+							return -1
+						}
+						return 1
+					}
+					return 0
+				}
+				slices.SortFunc(gotPairs, cmpPair)
+				slices.SortFunc(wantPairs, cmpPair)
+				if !slices.Equal(gotPairs, wantPairs) {
+					t.Fatalf("ActiveReaders = %+v, want %+v", gotPairs, wantPairs)
+				}
+			case 4: // ReapStaleReaders must reap 0 live slots
+				if n := c2.ReapStaleReaders(); n != 0 {
+					t.Fatalf("ReapStaleReaders reaped %d live slots", n)
+				}
+			}
+		}
+
+		for _, h := range held {
+			h.owner.ReleaseReaderSlot(h.idx)
+		}
+	})
+}
+
+func FuzzCoordinatorUntrustedLockFile(f *testing.F) {
+	var storeID [file.StoreIDSize]byte
+	storeID[0] = 0x42
+	storeID[15] = 0x99
+
+	f.Add([]byte{})
+	f.Add([]byte("pnd\x00lock"))
+
+	makeSeed := func(id [file.StoreIDSize]byte, maxR uint32, nonce, shrinkSeq, committedSeq, slotGen, slotSeq uint64) []byte {
+		buf := make([]byte, coordHeaderSize+int(maxR)*coordSlotSize)
+		var hdr coordHeader
+		copy(hdr.Magic[:], coordMagicStr)
+		hdr.Version = coordVersion
+		hdr.MaxReaders = maxR
+		hdr.ReadersDirNonce = nonce
+		hdr.StoreID = id
+		hdr.ShrinkSeq = shrinkSeq
+		hdr.CommittedSeq = committedSeq
+		copy(buf[:coordHeaderSize], unsafe.Slice((*byte)(unsafe.Pointer(&hdr)), coordHeaderSize))
+		if maxR > 0 {
+			var sl coordSlot
+			sl.Gen = slotGen
+			sl.Seq = slotSeq
+			sl.Root = 17
+			sl.PID = 999999
+			copy(buf[coordHeaderSize:coordHeaderSize+coordSlotSize], unsafe.Slice((*byte)(unsafe.Pointer(&sl)), coordSlotSize))
+		}
+		return buf
+	}
+
+	// Matching StoreID seeds: fast-attach (seq==10), reconcile (seq<10 with odd ShrinkSeq + dirty slot), and stale replace (seq>10).
+	f.Add(makeSeed(storeID, 2, 0xCAFEBABE, 0, 10, 0, 0))
+	f.Add(makeSeed(storeID, 2, 0x12345678, 7, 5, 3, 4))
+	f.Add(makeSeed(storeID, 2, 0x87654321, 0, 999, 2, 8))
+	// Zero nonce must be rejected and replaced even when StoreID matches.
+	f.Add(makeSeed(storeID, 2, 0, 0, 10, 0, 0))
+
+	var badMax [coordHeaderSize + coordSlotSize]byte
+	copy(badMax[0:8], coordMagicStr)
+	binary.NativeEndian.PutUint32(badMax[8:12], coordVersion)
+	binary.NativeEndian.PutUint32(badMax[12:16], ^uint32(0))
+	f.Add(badMax[:])
+
+	f.Fuzz(func(t *testing.T, raw []byte) {
+		if len(raw) > 256<<10 {
+			return
+		}
+		dir := t.TempDir()
+		storePath := filepath.Join(dir, "fuzz.pando")
+		lockPath := coordLockPath(storePath)
+		if err := os.WriteFile(lockPath, raw, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		c, err := OpenCoordinator(
+			storePath,
+			storeID,
+			CoordinatorOptions{MaxReaders: 4, RetryInterval: 2 * time.Millisecond},
+			func() (uint64, error) { return 10, nil },
+		)
+		if err != nil {
+			t.Fatalf("OpenCoordinator failed to recover over untrusted lockfile (%d B): %v", len(raw), err)
+		}
+		defer c.Close()
+		if got := c.CommittedSeq(); got > 10 {
+			t.Fatalf("CommittedSeq %d > durableSeq 10", got)
+		}
+		if pins := c.ActiveReaders(nil, 10); len(pins) != 0 {
+			t.Fatalf("ActiveReaders returned unlocked fuzz pins: %+v", pins)
+		}
+		if sz, err := c.ReadStabilizedSize(func() (int64, error) { return 8192, nil }); err != nil || sz != 8192 {
+			t.Fatalf("ReadStabilizedSize = (%d, %v), want (8192, nil)", sz, err)
+		}
+		slot, err := c.AcquireReaderSlot()
+		if err != nil {
+			t.Fatalf("AcquireReaderSlot after recovery: %v", err)
+		}
+		c.PublishReaderSlot(slot, 10, 2)
+		c.ReleaseReaderSlot(slot)
+	})
+}
+
+func TestCoordinatorConcurrentCloseMisalignedHeaderAndOddShrink(t *testing.T) {
+	id1, err := file.NewStoreID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	id2, err := file.NewStoreID()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Misaligned raw slice passed to parseCoordHeader must not fault checkptr,
+	// and ReadersDirNonce == 0 must be rejected.
+	var hdr coordHeader
+	copy(hdr.Magic[:], coordMagicStr)
+	hdr.Version = coordVersion
+	hdr.MaxReaders = 2
+	hdr.ReadersDirNonce = 0xDEADBEEF
+	hdr.StoreID = id1
+	misaligned := make([]byte, coordHeaderSize+1)
+	copy(misaligned[1:], unsafe.Slice((*byte)(unsafe.Pointer(&hdr)), coordHeaderSize))
+	if parsed, ok := parseCoordHeader(misaligned[1:], coordFileSize(2)); !ok || parsed.StoreID != id1 {
+		t.Fatalf("parseCoordHeader misaligned = (%+v, %v), want ok", parsed, ok)
+	}
+	hdr.ReadersDirNonce = 0
+	copy(misaligned[1:], unsafe.Slice((*byte)(unsafe.Pointer(&hdr)), coordHeaderSize))
+	if _, ok := parseCoordHeader(misaligned[1:], coordFileSize(2)); ok {
+		t.Fatal("parseCoordHeader accepted zero ReadersDirNonce")
+	}
+
+	// 2. AcquireWriter and writer release both heal an odd ShrinkSeq so calling
+	// ReadStabilizedSize while holding the writer grant never self-deadlocks.
+	dir := t.TempDir()
+	storePath := filepath.Join(dir, "heal.pando")
+	c, err := OpenCoordinator(storePath, id1, CoordinatorOptions{MaxReaders: 4, RetryInterval: 2 * time.Millisecond}, func() (uint64, error) {
+		return 3, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	atomic.StoreUint64(&c.header().ShrinkSeq, 9) // crashed previous writer
+	rel, err := c.AcquireWriter(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sz, err := c.ReadStabilizedSize(func() (int64, error) { return 4096, nil }); err != nil || sz != 4096 {
+		t.Fatalf("ReadStabilizedSize under writer grant = (%d, %v), want (4096, nil)", sz, err)
+	}
+	c.BeginShrink()
+	if atomic.LoadUint64(&c.header().ShrinkSeq)&1 == 0 {
+		t.Fatal("BeginShrink did not mark ShrinkSeq odd")
+	}
+	rel() // release heals odd ShrinkSeq even if caller errored before EndShrink
+	if atomic.LoadUint64(&c.header().ShrinkSeq)&1 != 0 {
+		t.Fatal("writer release did not heal odd ShrinkSeq")
+	}
+	_ = c.Close()
+
+	// 3. Stale sidecar replacement while an older Coordinator handle still holds
+	// a live reader slot must preserve the older handle's reader-slot protection.
+	keepPath := filepath.Join(dir, "keep.pando")
+	cOld, err := OpenCoordinator(keepPath, id1, CoordinatorOptions{MaxReaders: 2, RetryInterval: 2 * time.Millisecond}, func() (uint64, error) {
+		return 5, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cOldPeer, err := OpenCoordinator(keepPath, id1, CoordinatorOptions{MaxReaders: 2, RetryInterval: 2 * time.Millisecond}, func() (uint64, error) {
+		return 5, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldSlot, err := cOld.AcquireReaderSlot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cOld.PublishReaderSlot(oldSlot, 5, 11)
+
+	// Recreated store (id2) replaces <keepPath>.lock and runs cleanupOldPlatformSidecar.
+	cNew, err := OpenCoordinator(keepPath, id2, CoordinatorOptions{MaxReaders: 2, RetryInterval: 2 * time.Millisecond}, func() (uint64, error) {
+		return 1, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// cOldPeer (attached to the old sidecar) must still observe cOld's live slot!
+	if n := cOldPeer.ReapStaleReaders(); n != 0 {
+		t.Fatalf("cOldPeer reaped %d live slots on old sidecar after replacement", n)
+	}
+	if pins := cOldPeer.ActiveReaders(nil, 5); len(pins) != 1 || pins[0].Seq != 5 {
+		t.Fatalf("cOldPeer ActiveReaders = %+v, want [Seq:5]", pins)
+	}
+	cOld.ReleaseReaderSlot(oldSlot)
+	_ = cOldPeer.Close()
+	_ = cOld.Close()
+	_ = cNew.Close()
+
+	// 4. Multi-goroutine Close() racing all Coordinator operations under -race.
+	for iter := 0; iter < 12; iter++ {
+		racePath := filepath.Join(dir, "close-race.pando")
+		rc, err := OpenCoordinator(racePath, id1, CoordinatorOptions{MaxReaders: 8, RetryInterval: time.Millisecond}, func() (uint64, error) {
+			return 1, nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		for g := 0; g < 6; g++ {
+			wg.Add(1)
+			go func(g int) {
+				defer wg.Done()
+				<-start
+				switch g % 3 {
+				case 0:
+					for i := 0; i < 10; i++ {
+						idx, err := rc.AcquireReaderSlot()
+						if err == nil {
+							rc.PublishReaderSlot(idx, 1, 2)
+							_ = rc.ActiveReaders(nil, 2)
+							rc.ReleaseReaderSlot(idx)
+						}
+					}
+				case 1:
+					for i := 0; i < 6; i++ {
+						rel, err := rc.AcquireWriter(context.Background(), nil)
+						if err == nil {
+							rc.BeginShrink()
+							rc.EndShrink()
+							rc.PublishCommit(uint64(2 + i))
+							rel()
+						}
+					}
+				case 2:
+					ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+					_, _ = rc.WaitCommit(ctx, nil, 999999, func() (uint64, error) { return 1, nil })
+					cancel()
+					_, _ = rc.ReadStabilizedSize(func() (int64, error) { return 4096, nil })
+					_ = rc.ReapStaleReaders()
+				}
+			}(g)
+		}
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			runtime.Gosched()
+			_ = rc.Close()
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			_ = rc.Close()
+		}()
+		close(start)
+		wg.Wait()
+	}
+}

@@ -1,0 +1,1042 @@
+package pager
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/binary"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"runtime"
+	"structs"
+	"sync"
+	"sync/atomic"
+	"time"
+	"unsafe"
+
+	"github.com/greatliontech/pando/internal/file"
+	"github.com/greatliontech/pando/internal/node"
+)
+
+// ErrReadersFull reports that all MaxReaders cross-process reader slots
+// in <path>.lock are currently occupied (REQ-core-cross-process).
+const ErrReadersFull Error = "pager: cross-process reader table full"
+
+// ErrCoordinatorClosed reports an operation on a closed Coordinator.
+const ErrCoordinatorClosed Error = "pager: coordinator closed"
+
+const (
+	coordMagicStr        = "pnd\x00lock"
+	coordVersion         = 1
+	coordHeaderSize      = 64
+	coordSlotSize        = 32
+	DefaultMaxReaders    = 4096
+	maxAllowedReaders    = 1 << 20
+	DefaultRetryInterval = 50 * time.Millisecond
+
+	coordClosedBit int64 = 1 << 62
+)
+
+// coordHeader is the 64-byte host-endian header at byte 0 of <path>.lock.
+// All cross-process participants run on the same local host.
+type coordHeader struct {
+	_               structs.HostLayout
+	Magic           [8]byte  // [0:8]   "pnd\x00lock"
+	Version         uint32   // [8:12]  coordVersion (1)
+	MaxReaders      uint32   // [12:16] slot count (>= 1)
+	ReadersDirNonce uint64   // [16:24] non-zero CSPRNG nonce for BSD/macOS reader-slot directory
+	StoreID         [16]byte // [24:40] matches file.Meta.StoreID
+	ShrinkSeq       uint64   // [40:48] odd while writer truncates <path>, even otherwise (atomic)
+	CommittedSeq    uint64   // [48:56] latest durable Meta.Seq published for WaitCommit (atomic)
+	Waiters         uint32   // [56:60] active WaitCommit waiter count (atomic)
+	FutexSeq        uint32   // [60:64] 32-bit wake generation for Linux SYS_FUTEX (atomic)
+}
+
+// coordSlot is one 32-byte seqlocked reader entry at 64 + i*32 in <path>.lock.
+type coordSlot struct {
+	_    structs.HostLayout
+	Gen  uint64 // [0:8]   odd while mutating, even when idle or published (atomic)
+	Seq  uint64 // [8:16]  0 when free, pinned Meta.Seq (>= 1) when active (atomic)
+	Root uint64 // [16:24] pinned Meta.Root when active (atomic)
+	PID  uint64 // [24:32] holder PID for diagnostics (atomic)
+}
+
+const (
+	_ uint = coordHeaderSize - uint(unsafe.Sizeof(coordHeader{}))
+	_ uint = uint(unsafe.Sizeof(coordHeader{})) - coordHeaderSize
+	_ uint = coordSlotSize - uint(unsafe.Sizeof(coordSlot{}))
+	_ uint = uint(unsafe.Sizeof(coordSlot{})) - coordSlotSize
+)
+
+// CoordinatorOptions configures OpenCoordinator.
+type CoordinatorOptions struct {
+	MaxReaders    int
+	RetryInterval time.Duration
+	NoFullFsync   bool
+}
+
+// ReaderPin is one active cross-process reader's stabilized snapshot state.
+type ReaderPin struct {
+	Seq  uint64
+	Root node.UnitID
+	PID  uint64
+}
+
+// Coordinator manages the <path>.lock sidecar for opt-in cross-process mode.
+type Coordinator struct {
+	storePath     string
+	lockPath      string
+	storeID       [file.StoreIDSize]byte
+	maxReaders    int
+	retryInterval time.Duration
+	noFullFsync   bool
+	pid           uint64
+
+	// lockFile holds the shared mapping and serves writer-lock and
+	// stale-reader reaper probes. readerFile is an independent open file
+	// description so in-process reaper probes on lockFile conflict with
+	// live reader-slot range locks held via readerFile.
+	lockFile   *os.File
+	readerFile *os.File
+	m          []byte
+
+	writerSem chan struct{}
+
+	localMu      sync.Mutex
+	localHeld    []uint64
+	nextSlotHint atomic.Uint64
+
+	// opState packs coordClosedBit with the in-flight operation count so
+	// enterOp/exitOp/Close synchronize lock-free without WaitGroup races.
+	opState   atomic.Int64
+	closing   chan struct{}
+	drained   chan struct{}
+	closeOnce sync.Once
+
+	plat coordPlatform
+}
+
+func coordFileSize(maxReaders int) int64 {
+	return coordHeaderSize + int64(maxReaders)*coordSlotSize
+}
+
+func coordLockPath(storePath string) string {
+	return storePath + ".lock"
+}
+
+func coordReadersDirPath(storePath string, nonce uint64) string {
+	dir, base := filepath.Split(storePath)
+	if len(base) > 180 {
+		base = base[:180]
+	}
+	var b [8]byte
+	binary.LittleEndian.PutUint64(b[:], nonce)
+	return filepath.Join(dir, "."+base+".readers-"+hex.EncodeToString(b[:]))
+}
+
+func parseCoordHeader(raw []byte, fileSize int64) (coordHeader, bool) {
+	if len(raw) < coordHeaderSize || fileSize < coordHeaderSize+coordSlotSize {
+		return coordHeader{}, false
+	}
+	var hdr coordHeader
+	copy(unsafe.Slice((*byte)(unsafe.Pointer(&hdr)), coordHeaderSize), raw[:coordHeaderSize])
+	if string(hdr.Magic[:]) != coordMagicStr || hdr.Version != coordVersion {
+		return coordHeader{}, false
+	}
+	if hdr.MaxReaders == 0 || hdr.MaxReaders > maxAllowedReaders || hdr.ReadersDirNonce == 0 {
+		return coordHeader{}, false
+	}
+	if fileSize != coordFileSize(int(hdr.MaxReaders)) {
+		return coordHeader{}, false
+	}
+	return hdr, true
+}
+
+// OpenCoordinator attaches to an existing valid <storePath>.lock sidecar or
+// initializes / atomically replaces a missing, corrupt, or stale sidecar under
+// the exclusive writer lock (REQ-core-cross-process). currentStoreSeq re-reads
+// the store's durable Meta.Seq when reconciling or validating CommittedSeq.
+func OpenCoordinator(
+	storePath string,
+	storeID [file.StoreIDSize]byte,
+	opts CoordinatorOptions,
+	currentStoreSeq func() (uint64, error),
+) (*Coordinator, error) {
+	if opts.MaxReaders == 0 {
+		opts.MaxReaders = DefaultMaxReaders
+	}
+	if opts.MaxReaders < 0 || opts.MaxReaders > maxAllowedReaders {
+		return nil, fmt.Errorf("pager: invalid MaxReaders %d", opts.MaxReaders)
+	}
+	if opts.RetryInterval == 0 {
+		opts.RetryInterval = DefaultRetryInterval
+	}
+	if opts.RetryInterval < 0 {
+		return nil, fmt.Errorf("pager: invalid RetryInterval %v", opts.RetryInterval)
+	}
+	if storeID == ([file.StoreIDSize]byte{}) {
+		return nil, fmt.Errorf("pager: coordinator requires non-zero StoreID")
+	}
+
+	lockPath := coordLockPath(storePath)
+	var lastErr error
+
+	for attempt := 0; attempt < 32; attempt++ {
+		// 1. Fast lock-free attach when a valid sidecar already matches StoreID
+		// and its CommittedSeq equals durable Meta.Seq.
+		if c, ok, err := tryFastAttachCoordinator(storePath, lockPath, storeID, opts, currentStoreSeq); err != nil {
+			return nil, err
+		} else if ok {
+			return c, nil
+		}
+
+		// 2. Slow path: ensure a file exists at lockPath, acquire its exclusive
+		// writer lock, verify descriptor-to-path inode identity, and either
+		// reconcile lagging CommittedSeq or atomically replace the stale sidecar.
+		lf, err := openOrSeedLockFile(lockPath)
+		if err != nil {
+			if isPlatformTransientCoordOpenErr(err) {
+				lastErr = err
+				time.Sleep(time.Millisecond)
+				continue
+			}
+			return nil, err
+		}
+		lastErr = nil
+		if err := lockCoordWriterBlocking(lf, opts.RetryInterval); err != nil {
+			_ = lf.Close()
+			return nil, err
+		}
+		same, serr := sameCoordPathFile(lf, lockPath)
+		if serr != nil {
+			_ = unlockCoordWriter(lf)
+			_ = lf.Close()
+			return nil, serr
+		}
+		if !same {
+			// Another opener replaced lockPath while we waited; retry against the new inode.
+			_ = unlockCoordWriter(lf)
+			_ = lf.Close()
+			continue
+		}
+
+		st, err := lf.Stat()
+		if err != nil {
+			_ = unlockCoordWriter(lf)
+			_ = lf.Close()
+			return nil, err
+		}
+		var rawHdr [coordHeaderSize]byte
+		if st.Size() >= coordHeaderSize {
+			if _, rerr := lf.ReadAt(rawHdr[:], 0); rerr != nil && !errors.Is(rerr, io.EOF) {
+				_ = unlockCoordWriter(lf)
+				_ = lf.Close()
+				return nil, rerr
+			}
+		}
+		hdr, valid := parseCoordHeader(rawHdr[:], st.Size())
+		if valid && hdr.StoreID == storeID {
+			m, merr := mmapCoordRW(lf.Fd(), st.Size())
+			if merr != nil {
+				_ = unlockCoordWriter(lf)
+				_ = lf.Close()
+				return nil, merr
+			}
+			liveHdr := (*coordHeader)(unsafe.Pointer(&m[0]))
+			// Atomic load of CommittedSeq BEFORE reading durable Meta.Seq so a
+			// concurrent PublishCommit can never cause torn or inverted reads.
+			cseq := atomic.LoadUint64(&liveHdr.CommittedSeq)
+			dseq, derr := currentStoreSeq()
+			if derr != nil {
+				_ = munmapCoord(m)
+				_ = unlockCoordWriter(lf)
+				_ = lf.Close()
+				return nil, derr
+			}
+			if cseq <= dseq {
+				c, aerr := finishAttachLocked(storePath, lockPath, storeID, opts, lf, m, int(hdr.MaxReaders), hdr.ReadersDirNonce, dseq)
+				_ = unlockCoordWriter(lf)
+				if aerr != nil {
+					_ = lf.Close()
+					return nil, aerr
+				}
+				return c, nil
+			}
+			_ = munmapCoord(m)
+		}
+
+		dseq, err := currentStoreSeq()
+		if err != nil {
+			_ = unlockCoordWriter(lf)
+			_ = lf.Close()
+			return nil, err
+		}
+
+		// Stale, corrupt, StoreID mismatch, or CommittedSeq > dseq with no active
+		// writer (we hold the exclusive writer lock): build and install a fresh sidecar.
+		var oldNonce uint64
+		if st.Size() >= coordHeaderSize && string(rawHdr[0:8]) == coordMagicStr {
+			oldNonce = binary.NativeEndian.Uint64(rawHdr[16:24])
+		}
+		if err := buildAndReplaceSidecar(storePath, lockPath, storeID, opts, dseq, oldNonce); err != nil {
+			_ = unlockCoordWriter(lf)
+			_ = lf.Close()
+			return nil, err
+		}
+		_ = unlockCoordWriter(lf)
+		_ = lf.Close()
+	}
+	if lastErr != nil {
+		return nil, fmt.Errorf("pager: coordinator open %s exceeded contention retries: %w", lockPath, lastErr)
+	}
+	return nil, fmt.Errorf("pager: coordinator open %s exceeded contention retries", lockPath)
+}
+
+func tryFastAttachCoordinator(
+	storePath, lockPath string,
+	storeID [file.StoreIDSize]byte,
+	opts CoordinatorOptions,
+	currentStoreSeq func() (uint64, error),
+) (*Coordinator, bool, error) {
+	lf, err := openStoreFile(lockPath, false)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) || isPlatformTransientCoordOpenErr(err) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	st, err := lf.Stat()
+	if err != nil {
+		_ = lf.Close()
+		return nil, false, nil
+	}
+	var rawHdr [coordHeaderSize]byte
+	if _, err := lf.ReadAt(rawHdr[:], 0); err != nil {
+		_ = lf.Close()
+		return nil, false, nil
+	}
+	hdr, valid := parseCoordHeader(rawHdr[:], st.Size())
+	if !valid || hdr.StoreID != storeID {
+		_ = lf.Close()
+		return nil, false, nil
+	}
+	m, err := mmapCoordRW(lf.Fd(), st.Size())
+	if err != nil {
+		_ = lf.Close()
+		return nil, false, err
+	}
+	liveHdr := (*coordHeader)(unsafe.Pointer(&m[0]))
+	cseq := atomic.LoadUint64(&liveHdr.CommittedSeq)
+	dseq, err := currentStoreSeq()
+	if err != nil {
+		_ = munmapCoord(m)
+		_ = lf.Close()
+		return nil, false, err
+	}
+	if cseq != dseq {
+		_ = munmapCoord(m)
+		_ = lf.Close()
+		return nil, false, nil
+	}
+	same, err := sameCoordPathFile(lf, lockPath)
+	if err != nil || !same {
+		_ = munmapCoord(m)
+		_ = lf.Close()
+		return nil, false, nil
+	}
+	rf, err := openStoreFile(lockPath, false)
+	if err != nil {
+		_ = munmapCoord(m)
+		_ = lf.Close()
+		return nil, false, nil
+	}
+	if sameRF, rerr := sameCoordFiles(lf, rf); rerr != nil || !sameRF {
+		_ = rf.Close()
+		_ = munmapCoord(m)
+		_ = lf.Close()
+		return nil, false, nil
+	}
+	c := newCoordinatorStruct(storePath, lockPath, storeID, opts, lf, rf, m, int(hdr.MaxReaders))
+	if err := c.initPlatform(hdr.ReadersDirNonce, false); err != nil {
+		_ = rf.Close()
+		_ = munmapCoord(m)
+		_ = lf.Close()
+		return nil, false, nil
+	}
+	c.ReapStaleReaders()
+	return c, true, nil
+}
+
+func finishAttachLocked(
+	storePath, lockPath string,
+	storeID [file.StoreIDSize]byte,
+	opts CoordinatorOptions,
+	lf *os.File,
+	m []byte,
+	maxReaders int,
+	nonce uint64,
+	dseq uint64,
+) (*Coordinator, error) {
+	rf, err := openStoreFile(lockPath, false)
+	if err != nil {
+		_ = munmapCoord(m)
+		return nil, err
+	}
+	if sameRF, rerr := sameCoordFiles(lf, rf); rerr != nil || !sameRF {
+		_ = rf.Close()
+		_ = munmapCoord(m)
+		if rerr != nil {
+			return nil, rerr
+		}
+		return nil, fmt.Errorf("pager: coordinator lockfile replaced under lock")
+	}
+	c := newCoordinatorStruct(storePath, lockPath, storeID, opts, lf, rf, m, maxReaders)
+	if err := c.initPlatform(nonce, true); err != nil {
+		_ = rf.Close()
+		_ = munmapCoord(m)
+		return nil, err
+	}
+	c.healShrinkSeqLocked()
+	c.ReapStaleReaders()
+	c.PublishCommit(dseq)
+	return c, nil
+}
+
+func newCoordinatorStruct(
+	storePath, lockPath string,
+	storeID [file.StoreIDSize]byte,
+	opts CoordinatorOptions,
+	lf, rf *os.File,
+	m []byte,
+	maxReaders int,
+) *Coordinator {
+	sem := make(chan struct{}, 1)
+	sem <- struct{}{}
+	return &Coordinator{
+		storePath:     storePath,
+		lockPath:      lockPath,
+		storeID:       storeID,
+		maxReaders:    maxReaders,
+		retryInterval: opts.RetryInterval,
+		noFullFsync:   opts.NoFullFsync,
+		pid:           uint64(os.Getpid()),
+		lockFile:      lf,
+		readerFile:    rf,
+		m:             m,
+		writerSem:     sem,
+		localHeld:     make([]uint64, (maxReaders+63)/64),
+		closing:       make(chan struct{}),
+		drained:       make(chan struct{}),
+	}
+}
+
+func openOrSeedLockFile(lockPath string) (*os.File, error) {
+	for attempt := 0; attempt < 8; attempt++ {
+		f, err := openStoreFile(lockPath, false)
+		if err == nil {
+			return f, nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return nil, classSpace(err)
+		}
+		sf, cerr := openStoreFile(lockPath, true)
+		if cerr == nil {
+			return sf, nil
+		}
+		if !isAlreadyExists(cerr) && !isPlatformTransientCoordOpenErr(cerr) {
+			return nil, classSpace(cerr)
+		}
+	}
+	return openStoreFile(lockPath, false)
+}
+
+func buildAndReplaceSidecar(
+	storePath, lockPath string,
+	storeID [file.StoreIDSize]byte,
+	opts CoordinatorOptions,
+	dseq uint64,
+	oldNonce uint64,
+) error {
+	var nonceBytes [8]byte
+	if _, err := rand.Read(nonceBytes[:]); err != nil {
+		return fmt.Errorf("pager: coordinator nonce: %w", err)
+	}
+	nonce := binary.LittleEndian.Uint64(nonceBytes[:])
+	if nonce == 0 {
+		nonce = 1
+	}
+
+	tmpPath, err := tempName(lockPath)
+	if err != nil {
+		return err
+	}
+	tf, err := openStoreFile(tmpPath, true)
+	if err != nil {
+		return classSpace(err)
+	}
+	cleanupTmp := true
+	defer func() {
+		if tf != nil {
+			_ = tf.Close()
+		}
+		if cleanupTmp {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	sz := coordFileSize(opts.MaxReaders)
+	if err := classSpace(tf.Truncate(sz)); err != nil {
+		return err
+	}
+	var hdr coordHeader
+	copy(hdr.Magic[:], coordMagicStr)
+	hdr.Version = coordVersion
+	hdr.MaxReaders = uint32(opts.MaxReaders)
+	hdr.ReadersDirNonce = nonce
+	hdr.StoreID = storeID
+	hdr.CommittedSeq = dseq
+
+	hdrBytes := unsafe.Slice((*byte)(unsafe.Pointer(&hdr)), coordHeaderSize)
+	if _, err := tf.WriteAt(hdrBytes, 0); err != nil {
+		return classSpace(err)
+	}
+	if err := prepareCoordPlatformSidecar(storePath, nonce); err != nil {
+		return classSpace(err)
+	}
+	if err := classSpace(syncCoordFile(tf, opts.NoFullFsync)); err != nil {
+		return err
+	}
+	if err := tf.Close(); err != nil {
+		tf = nil
+		return err
+	}
+	tf = nil
+
+	if err := replaceCoordFile(tmpPath, lockPath, opts.NoFullFsync); err != nil {
+		return classSpace(err)
+	}
+	cleanupTmp = false
+	if oldNonce != 0 && oldNonce != nonce {
+		cleanupOldPlatformSidecar(storePath, oldNonce)
+	}
+	return nil
+}
+
+func lockCoordWriterBlocking(f *os.File, retry time.Duration) error {
+	if err := tryLockCoordWriter(f); err == nil {
+		return nil
+	} else if !isCoordLockContended(err) {
+		return fmt.Errorf("pager: lock coordinator %s: %w", f.Name(), err)
+	}
+	t := time.NewTicker(retry)
+	defer t.Stop()
+	for range t.C {
+		if err := tryLockCoordWriter(f); err == nil {
+			return nil
+		} else if !isCoordLockContended(err) {
+			return fmt.Errorf("pager: lock coordinator %s: %w", f.Name(), err)
+		}
+	}
+	return ErrCoordinatorClosed
+}
+
+func (c *Coordinator) header() *coordHeader {
+	return (*coordHeader)(unsafe.Pointer(&c.m[0]))
+}
+
+func (c *Coordinator) slot(idx int) *coordSlot {
+	off := coordHeaderSize + idx*coordSlotSize
+	return (*coordSlot)(unsafe.Pointer(&c.m[off]))
+}
+
+func (c *Coordinator) enterOp() bool {
+	for {
+		s := c.opState.Load()
+		if s&coordClosedBit != 0 {
+			return false
+		}
+		if c.opState.CompareAndSwap(s, s+1) {
+			return true
+		}
+	}
+}
+
+func (c *Coordinator) exitOp() {
+	if c.opState.Add(-1) == coordClosedBit {
+		close(c.drained)
+	}
+}
+
+func (c *Coordinator) isClosed() bool {
+	return c.opState.Load()&coordClosedBit != 0
+}
+
+func (c *Coordinator) healShrinkSeqLocked() {
+	hdr := c.header()
+	if cur := atomic.LoadUint64(&hdr.ShrinkSeq); cur&1 != 0 {
+		atomic.StoreUint64(&hdr.ShrinkSeq, cur+1)
+	}
+}
+
+// Close wakes any parked WaitCommit callers, waits for active coordinator
+// operations and held writer grants to drain, clears any locally held reader
+// slots, unmaps <path>.lock, and closes its descriptors.
+func (c *Coordinator) Close() error {
+	var retErr error
+	c.closeOnce.Do(func() {
+		close(c.closing)
+		for {
+			s := c.opState.Load()
+			if c.opState.CompareAndSwap(s, s|coordClosedBit) {
+				if s == 0 {
+					close(c.drained)
+				}
+				break
+			}
+		}
+		// c.m remains mapped until <-c.drained completes; bump FutexSeq and
+		// wake parked futex waiters so all in-flight WaitCommit calls exit.
+		hdr := c.header()
+		atomic.AddUint32(&hdr.FutexSeq, 1)
+		c.wakeFutex(&hdr.FutexSeq)
+		<-c.drained
+
+		for idx := 0; idx < c.maxReaders; idx++ {
+			if c.isLocalSlotHeld(idx) {
+				c.writeSlot(idx, 0, 0, 0)
+				c.unlockOSSlot(idx)
+				c.releaseLocalSlot(idx)
+			}
+		}
+
+		c.closePlatform()
+		if err := munmapCoord(c.m); err != nil {
+			retErr = errors.Join(retErr, err)
+		}
+		c.m = nil
+		if c.readerFile != nil {
+			if err := c.readerFile.Close(); err != nil {
+				retErr = errors.Join(retErr, err)
+			}
+		}
+		if c.lockFile != nil {
+			if err := c.lockFile.Close(); err != nil {
+				retErr = errors.Join(retErr, err)
+			}
+		}
+	})
+	return retErr
+}
+
+// AcquireWriter acquires both the in-process writer semaphore and the
+// cross-process exclusive writer lock on <path>.lock, polling every
+// RetryInterval when contended and honoring ctx and closeCh cancellation.
+// The returned release closure holds an active operation reference until
+// invoked so Close waits for the writer grant to finish before unmapping.
+func (c *Coordinator) AcquireWriter(ctx context.Context, closeCh <-chan struct{}) (func(), error) {
+	if !c.enterOp() {
+		return nil, ErrCoordinatorClosed
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	select {
+	case <-c.writerSem:
+	default:
+		select {
+		case <-c.writerSem:
+		case <-ctx.Done():
+			c.exitOp()
+			return nil, ctx.Err()
+		case <-closeCh:
+			c.exitOp()
+			return nil, ErrCoordinatorClosed
+		case <-c.closing:
+			c.exitOp()
+			return nil, ErrCoordinatorClosed
+		}
+	}
+
+	if err := tryLockCoordWriter(c.lockFile); err == nil {
+		c.healShrinkSeqLocked()
+		return c.makeWriterRelease(), nil
+	} else if !isCoordLockContended(err) {
+		c.writerSem <- struct{}{}
+		c.exitOp()
+		return nil, fmt.Errorf("pager: acquire writer lock: %w", err)
+	}
+
+	ticker := time.NewTicker(c.retryInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			if err := tryLockCoordWriter(c.lockFile); err == nil {
+				c.healShrinkSeqLocked()
+				return c.makeWriterRelease(), nil
+			} else if !isCoordLockContended(err) {
+				c.writerSem <- struct{}{}
+				c.exitOp()
+				return nil, fmt.Errorf("pager: acquire writer lock: %w", err)
+			}
+		case <-ctx.Done():
+			c.writerSem <- struct{}{}
+			c.exitOp()
+			return nil, ctx.Err()
+		case <-closeCh:
+			c.writerSem <- struct{}{}
+			c.exitOp()
+			return nil, ErrCoordinatorClosed
+		case <-c.closing:
+			c.writerSem <- struct{}{}
+			c.exitOp()
+			return nil, ErrCoordinatorClosed
+		}
+	}
+}
+
+func (c *Coordinator) makeWriterRelease() func() {
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			c.healShrinkSeqLocked()
+			_ = unlockCoordWriter(c.lockFile)
+			c.writerSem <- struct{}{}
+			c.exitOp()
+		})
+	}
+}
+
+func (c *Coordinator) tryClaimLocalSlot(idx int) bool {
+	w, mask := idx>>6, uint64(1)<<(idx&63)
+	c.localMu.Lock()
+	defer c.localMu.Unlock()
+	if c.localHeld[w]&mask != 0 {
+		return false
+	}
+	c.localHeld[w] |= mask
+	return true
+}
+
+func (c *Coordinator) releaseLocalSlot(idx int) {
+	w, mask := idx>>6, uint64(1)<<(idx&63)
+	c.localMu.Lock()
+	c.localHeld[w] &^= mask
+	c.localMu.Unlock()
+}
+
+func (c *Coordinator) isLocalSlotHeld(idx int) bool {
+	w, mask := idx>>6, uint64(1)<<(idx&63)
+	c.localMu.Lock()
+	held := c.localHeld[w]&mask != 0
+	c.localMu.Unlock()
+	return held
+}
+
+func (c *Coordinator) writeSlot(idx int, seq, root, pid uint64) {
+	sl := c.slot(idx)
+	g := atomic.LoadUint64(&sl.Gen)
+	odd := (g &^ 1) + 1
+	atomic.StoreUint64(&sl.Gen, odd)
+	atomic.StoreUint64(&sl.Root, root)
+	atomic.StoreUint64(&sl.PID, pid)
+	atomic.StoreUint64(&sl.Seq, seq)
+	atomic.StoreUint64(&sl.Gen, odd+1)
+}
+
+// AcquireReaderSlot claims an OS-locked reader slot, returning ErrReadersFull
+// when all MaxReaders slots are held by active readers.
+func (c *Coordinator) AcquireReaderSlot() (int, error) {
+	if !c.enterOp() {
+		return -1, ErrCoordinatorClosed
+	}
+	defer c.exitOp()
+	start := c.nextSlotHint.Add(1) - 1
+	for step := 0; step < c.maxReaders; step++ {
+		idx := int((start + uint64(step)) % uint64(c.maxReaders))
+		if !c.tryClaimLocalSlot(idx) {
+			continue
+		}
+		contended, err := c.tryLockOSSlot(idx)
+		if err != nil {
+			c.releaseLocalSlot(idx)
+			return -1, fmt.Errorf("pager: lock reader slot %d: %w", idx, err)
+		}
+		if contended {
+			c.releaseLocalSlot(idx)
+			continue
+		}
+		c.writeSlot(idx, 0, 0, 0)
+		return idx, nil
+	}
+	return -1, ErrReadersFull
+}
+
+// PublishReaderSlot records the reader's stabilized (Seq, Root, PID) in its
+// already-acquired slot.
+func (c *Coordinator) PublishReaderSlot(slotIdx int, seq uint64, root node.UnitID) {
+	if !c.enterOp() {
+		return
+	}
+	defer c.exitOp()
+	c.writeSlot(slotIdx, seq, uint64(root), c.pid)
+}
+
+// ReleaseReaderSlot clears the reader slot and releases its OS and local locks.
+func (c *Coordinator) ReleaseReaderSlot(slotIdx int) {
+	if !c.enterOp() {
+		return
+	}
+	defer c.exitOp()
+	c.writeSlot(slotIdx, 0, 0, 0)
+	c.unlockOSSlot(slotIdx)
+	c.releaseLocalSlot(slotIdx)
+}
+
+// tryReapSingleSlot probes a non-locally-held slot via c.lockFile (a distinct
+// open file description from c.readerFile); if the exclusive OS lock succeeds,
+// the prior holder process has exited and the slot is zeroed.
+func (c *Coordinator) tryReapSingleSlot(idx int) bool {
+	if c.isLocalSlotHeld(idx) {
+		return false
+	}
+	return c.tryReapOSSlot(idx, func() {
+		c.writeSlot(idx, 0, 0, 0)
+	})
+}
+
+// ReapStaleReaders scans non-zero or mid-transition reader slots and clears any
+// whose OS lock was released by kernel process teardown.
+func (c *Coordinator) ReapStaleReaders() int {
+	if !c.enterOp() {
+		return 0
+	}
+	defer c.exitOp()
+	reaped := 0
+	for idx := 0; idx < c.maxReaders; idx++ {
+		sl := c.slot(idx)
+		if atomic.LoadUint64(&sl.Seq) == 0 && atomic.LoadUint64(&sl.Gen)&1 == 0 {
+			continue
+		}
+		if c.tryReapSingleSlot(idx) {
+			reaped++
+		}
+	}
+	return reaped
+}
+
+// ActiveReaders appends every active reader's stabilized (Seq, Root, PID) to
+// dst, reaping any reader that crashed mid-update or left a dead non-zero slot
+// behind before blocking reclamation.
+func (c *Coordinator) ActiveReaders(dst []ReaderPin, reapLaggingBefore uint64) []ReaderPin {
+	if !c.enterOp() {
+		return dst
+	}
+	defer c.exitOp()
+
+	for idx := 0; idx < c.maxReaders; idx++ {
+		sl := c.slot(idx)
+		for spin := 0; ; spin++ {
+			g1 := atomic.LoadUint64(&sl.Gen)
+			if g1&1 != 0 {
+				if spin >= 4 && c.tryReapSingleSlot(idx) {
+					break
+				}
+				if c.isClosed() {
+					return dst
+				}
+				runtime.Gosched()
+				continue
+			}
+			seq := atomic.LoadUint64(&sl.Seq)
+			if seq == 0 {
+				if atomic.LoadUint64(&sl.Gen) == g1 {
+					break
+				}
+				continue
+			}
+			root := atomic.LoadUint64(&sl.Root)
+			pid := atomic.LoadUint64(&sl.PID)
+			if atomic.LoadUint64(&sl.Gen) != g1 {
+				continue
+			}
+			if reapLaggingBefore > 0 && seq != reapLaggingBefore && c.tryReapSingleSlot(idx) {
+				break
+			}
+			dst = append(dst, ReaderPin{
+				Seq:  seq,
+				Root: node.UnitID(root),
+				PID:  pid,
+			})
+			break
+		}
+	}
+	return dst
+}
+
+// BeginShrink marks the ShrinkSeq seqlock odd while the writer truncates the
+// store file (caller holds the exclusive writer lock).
+func (c *Coordinator) BeginShrink() {
+	if !c.enterOp() {
+		return
+	}
+	defer c.exitOp()
+	hdr := c.header()
+	s := atomic.LoadUint64(&hdr.ShrinkSeq)
+	atomic.StoreUint64(&hdr.ShrinkSeq, (s&^1)+1)
+}
+
+// EndShrink marks the ShrinkSeq seqlock even after truncation completes.
+func (c *Coordinator) EndShrink() {
+	if !c.enterOp() {
+		return
+	}
+	defer c.exitOp()
+	c.healShrinkSeqLocked()
+}
+
+// ReadStabilizedSize brackets statSize with the ShrinkSeq seqlock, healing an
+// odd ShrinkSeq left behind if a previous writer process crashed mid-shrink.
+func (c *Coordinator) ReadStabilizedSize(statSize func() (int64, error)) (int64, error) {
+	if !c.enterOp() {
+		return 0, ErrCoordinatorClosed
+	}
+	defer c.exitOp()
+
+	hdr := c.header()
+	for spin := 0; ; spin++ {
+		if c.isClosed() {
+			return 0, ErrCoordinatorClosed
+		}
+		s1 := atomic.LoadUint64(&hdr.ShrinkSeq)
+		if s1&1 == 0 {
+			sz, err := statSize()
+			if err != nil {
+				return 0, err
+			}
+			if atomic.LoadUint64(&hdr.ShrinkSeq) == s1 {
+				return sz, nil
+			}
+		}
+		if spin >= 8 {
+			select {
+			case <-c.writerSem:
+				if err := tryLockCoordWriter(c.lockFile); err == nil {
+					c.healShrinkSeqLocked()
+					sz, serr := statSize()
+					_ = unlockCoordWriter(c.lockFile)
+					c.writerSem <- struct{}{}
+					return sz, serr
+				}
+				c.writerSem <- struct{}{}
+			default:
+			}
+			time.Sleep(100 * time.Microsecond)
+			continue
+		}
+		runtime.Gosched()
+	}
+}
+
+// CommittedSeq loads the latest published commit sequence from <path>.lock.
+func (c *Coordinator) CommittedSeq() uint64 {
+	if !c.enterOp() {
+		return 0
+	}
+	defer c.exitOp()
+	return atomic.LoadUint64(&c.header().CommittedSeq)
+}
+
+// PublishCommit monotonically advances CommittedSeq to at least seq and wakes
+// any WaitCommit waiters via Dekker-ordered Waiters inspection.
+func (c *Coordinator) PublishCommit(seq uint64) {
+	if !c.enterOp() {
+		return
+	}
+	defer c.exitOp()
+	hdr := c.header()
+	advanced := false
+	for {
+		cur := atomic.LoadUint64(&hdr.CommittedSeq)
+		if seq <= cur {
+			break
+		}
+		if atomic.CompareAndSwapUint64(&hdr.CommittedSeq, cur, seq) {
+			advanced = true
+			break
+		}
+	}
+	if !advanced {
+		return
+	}
+	// Full atomic RMW barrier between storing CommittedSeq and loading Waiters.
+	atomic.AddUint32(&hdr.FutexSeq, 1)
+	if atomic.LoadUint32(&hdr.Waiters) > 0 {
+		c.wakeFutex(&hdr.FutexSeq)
+	}
+}
+
+func decWaitersChecked(addr *uint32) {
+	for {
+		w := atomic.LoadUint32(addr)
+		if w == 0 || atomic.CompareAndSwapUint32(addr, w, w-1) {
+			return
+		}
+	}
+}
+
+// WaitCommit returns immediately when CommittedSeq > afterSeq (or checkDiskSeq
+// observes a newer durable Meta.Seq), or parks until a commit advances past
+// afterSeq, ctx cancels, or closeCh / Coordinator.Close fires.
+func (c *Coordinator) WaitCommit(
+	ctx context.Context,
+	closeCh <-chan struct{},
+	afterSeq uint64,
+	checkDiskSeq func() (uint64, error),
+) (uint64, error) {
+	if !c.enterOp() {
+		return 0, ErrCoordinatorClosed
+	}
+	defer c.exitOp()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	hdr := c.header()
+	if cur := atomic.LoadUint64(&hdr.CommittedSeq); cur > afterSeq {
+		return cur, nil
+	}
+	if checkDiskSeq != nil {
+		if dseq, err := checkDiskSeq(); err != nil {
+			return 0, err
+		} else if dseq > afterSeq {
+			c.PublishCommit(dseq)
+			return dseq, nil
+		}
+	}
+
+	select {
+	case <-ctx.Done():
+		return 0, ctx.Err()
+	case <-closeCh:
+		return 0, ErrCoordinatorClosed
+	case <-c.closing:
+		return 0, ErrCoordinatorClosed
+	default:
+	}
+
+	// Register in Waiters BEFORE re-checking CommittedSeq (Dekker order paired
+	// with PublishCommit's Store(CommittedSeq) -> Add(FutexSeq) -> Load(Waiters)).
+	atomic.AddUint32(&hdr.Waiters, 1)
+	defer decWaitersChecked(&hdr.Waiters)
+
+	if cur := atomic.LoadUint64(&hdr.CommittedSeq); cur > afterSeq {
+		return cur, nil
+	}
+
+	return c.waitCommitLoop(ctx, closeCh, afterSeq, checkDiskSeq)
+}
