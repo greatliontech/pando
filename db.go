@@ -287,11 +287,14 @@ type DB struct {
 
 	stats dbStats
 
-	// Tail-placed cross-process coordinator and lazy single-process WaitCommit
-	// broadcast channel: nil when unused so single-process field offsets and
-	// cache lines above remain unchanged.
-	coord  *pager.Coordinator
-	waitCh atomic.Pointer[chan struct{}]
+	// Tail-placed cross-process coordinator, lazy single-process WaitCommit
+	// broadcast channel, and immutable registry configuration/layouts: kept at
+	// the tail so single-process field offsets and cache lines above stay fixed.
+	coord     *pager.Coordinator
+	waitCh    atomic.Pointer[chan struct{}]
+	regCfg    node.Config
+	regLeaf   tree.Leaf
+	regBranch tree.Branch
 }
 
 // Open opens the existing store at path. A missing path is refused
@@ -484,10 +487,14 @@ func pagerOptions(path string, opt Options, vfs pager.VFS) (pager.Options, error
 // the pager the caller's to close. The maintenance loop is the caller's
 // to start (startLoop), after a creation's first commit.
 func newDB(p *pager.Pager) (*DB, error) {
+	regLeaf, regBranch := tree.RegistryLayouts()
 	db := &DB{
-		p:       p,
-		closing: make(chan struct{}),
-		coord:   p.Coordinator(),
+		p:         p,
+		closing:   make(chan struct{}),
+		coord:     p.Coordinator(),
+		regCfg:    tree.RegistryConfig(p.Checksums(), p.Encrypted()),
+		regLeaf:   regLeaf,
+		regBranch: regBranch,
 	}
 	db.viewPool.New = func() any { return &Tx{} }
 	if !p.ReadOnly() {
@@ -501,7 +508,7 @@ func newDB(p *pager.Pager) (*DB, error) {
 		}
 		db.writeTx = &Tx{}
 	}
-	p.SnapshotPublish(db.committed.Store)
+	p.SnapshotPublish(&db.committed)
 	if !p.ReadOnly() && p.LeakPending() {
 		db.recordSkip(p.Meta().Seq, 0)
 	}
@@ -522,7 +529,7 @@ func newDB(p *pager.Pager) (*DB, error) {
 // opening the rest of the database.
 func (db *DB) verifyRegistry() error {
 	check := func(tx *Tx) error {
-		return walkRegistry(&tx.reg, nil, nil, func(string) error { return nil })
+		return walkRegistry(tx.reg(), nil, nil, func(string) error { return nil })
 	}
 	err := db.View(check)
 	if db.coord != nil && errors.Is(err, ErrReadersFull) {
@@ -531,7 +538,7 @@ func (db *DB) verifyRegistry() error {
 			return werr
 		}
 		defer rel()
-		adopted, serr := db.p.SyncFromDiskForWrite(db.committed.Store)
+		adopted, serr := db.p.SyncFromDiskForWrite(&db.committed)
 		if serr != nil {
 			return serr
 		}
@@ -581,27 +588,27 @@ func (db *DB) Close() error {
 // Borrowed slices returned by reads are valid until fn returns; Close
 // waits for live Views before unmapping. fn must not call Close.
 func (db *DB) View(fn func(*Tx) error) error {
-	gidx, ok := db.gate.enter()
+	mu, gidx, ok := db.gate.enter()
 	if !ok {
 		return ErrClosed
 	}
-	defer db.gate.exit(gidx)
+	defer db.gate.exit(mu)
 	if err := db.p.Faulted(); err != nil {
 		return err
 	}
 	if db.coord != nil {
-		return db.viewCrossProcess(fn)
+		return db.viewCrossProcess(gidx, fn)
 	}
 	if pager.WindowsShrinkGate {
 		db.p.ShrinkRLock()
 		defer db.p.ShrinkRUnlock()
 	}
-	s, stripe := pinSnap(&db.committed)
+	s, stripe := pinSnapHint(&db.committed, gidx)
 	defer s.Release(stripe)
 	return db.runView(s, fn)
 }
 
-func (db *DB) viewCrossProcess(fn func(*Tx) error) error {
+func (db *DB) viewCrossProcess(gidx int, fn func(*Tx) error) error {
 	slotIdx, err := db.coord.AcquireReaderSlot()
 	if err != nil {
 		if errors.Is(err, pager.ErrCoordinatorClosed) {
@@ -614,7 +621,7 @@ func (db *DB) viewCrossProcess(fn func(*Tx) error) error {
 		db.p.ShrinkRLock()
 		defer db.p.ShrinkRUnlock()
 	}
-	s, stripe, err := db.p.AcquireSharedSnap(slotIdx, db.committed.Store)
+	s, stripe, err := db.p.AcquireSharedSnap(slotIdx, gidx, &db.committed)
 	if err != nil {
 		return err
 	}
@@ -733,16 +740,30 @@ func (db *DB) runView(s *pager.Snap, fn func(*Tx) error) error {
 // after the pin lands, re-load the published state; if it moved, retry
 // on the newer one (REQ-reclaim-pin).
 func pinSnap(committed *atomic.Pointer[pager.Snap]) (*pager.Snap, int) {
-	return pinSnapWith(committed, nil)
+	return pinSnapHint(committed, int(rand.Uint64()))
+}
+
+func pinSnapHint(committed *atomic.Pointer[pager.Snap], hint int) (*pager.Snap, int) {
+	s := committed.Load()
+	for {
+		stripe := s.AcquireHint(hint)
+		s2 := committed.Load()
+		if s2 == s {
+			return s, stripe
+		}
+		s.Release(stripe)
+		s = s2
+	}
 }
 
 func pinSnapWith(committed *atomic.Pointer[pager.Snap], hook func()) (*pager.Snap, int) {
+	if hook == nil {
+		return pinSnap(committed)
+	}
 	s := committed.Load()
 	for {
 		stripe := s.Acquire()
-		if hook != nil {
-			hook()
-		}
+		hook()
 		s2 := committed.Load()
 		if s2 == s {
 			return s, stripe
@@ -771,20 +792,21 @@ type stripedCloseGate struct {
 	stripes [closeGateStripes]closeGateStripe
 }
 
-func (g *stripedCloseGate) enter() (int, bool) {
+func (g *stripedCloseGate) enter() (*sync.RWMutex, int, bool) {
 	idx := int(rand.Uint64() & (closeGateStripes - 1))
-	if !g.stripes[idx].mu.TryRLock() {
-		return 0, false
+	mu := &g.stripes[idx].mu
+	if !mu.TryRLock() {
+		return nil, 0, false
 	}
 	if g.closing.Load() {
-		g.stripes[idx].mu.RUnlock()
-		return 0, false
+		mu.RUnlock()
+		return nil, 0, false
 	}
-	return idx, true
+	return mu, idx, true
 }
 
-func (g *stripedCloseGate) exit(idx int) {
-	g.stripes[idx].mu.RUnlock()
+func (*stripedCloseGate) exit(mu *sync.RWMutex) {
+	mu.RUnlock()
 }
 
 func (g *stripedCloseGate) shut(onClosing func()) bool {

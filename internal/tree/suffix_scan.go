@@ -92,7 +92,7 @@ func (f *suffixFilter) matchKey(w int, key []byte) bool {
 // SuffixWidth (REQ-core-suffix-scan).
 func (c *Cursor) SetSuffixBounds(min, max []byte) {
 	if !c.live() {
-		c.valid = false
+		c.invalidate()
 		if c.mc != nil {
 			c.mc.fail(c.err)
 		}
@@ -146,7 +146,7 @@ func (c *Cursor) settleForwardMatch(i int) bool {
 			i = 0
 		}
 		if c.sfx.matchKey(c.t.cfg.SuffixWidth, c.key(i)) {
-			c.idx, c.valid = i, true
+			c.idx, c.valid, c.plainWin = i, true, 0
 			return true
 		}
 		i++
@@ -166,7 +166,7 @@ func (c *Cursor) settleBackwardMatch(i int) bool {
 			i = len(c.ents) - 1
 		}
 		if c.sfx.matchKey(c.t.cfg.SuffixWidth, c.key(i)) {
-			c.idx, c.valid = i, true
+			c.idx, c.valid, c.plainWin = i, true, 0
 			return true
 		}
 		i--
@@ -193,6 +193,7 @@ func (c *Cursor) bindMatchedLeaf(id node.UnitID, b []byte) {
 	c.nGrps = node.Groups(b)
 	c.grp = -1
 	c.ents = c.ents[:0]
+	c.plainWin = 0
 }
 
 // stepNextSibling advances c.stack to the next unexplored right sibling
@@ -202,7 +203,7 @@ func (c *Cursor) stepNextSibling() (node.UnitID, bool) {
 	for len(c.stack) > 0 {
 		lv := &c.stack[len(c.stack)-1]
 		if !c.ensureKids(lv) {
-			c.valid = false
+			c.invalidate()
 			return 0, false
 		}
 		lv.idx++
@@ -216,7 +217,7 @@ func (c *Cursor) stepNextSibling() (node.UnitID, bool) {
 		}
 		c.stack = c.stack[:len(c.stack)-1]
 	}
-	c.valid = false
+	c.invalidate()
 	return 0, false
 }
 
@@ -227,7 +228,7 @@ func (c *Cursor) stepPrevSibling() (node.UnitID, bool) {
 	for len(c.stack) > 0 {
 		lv := &c.stack[len(c.stack)-1]
 		if !c.ensureKids(lv) {
-			c.valid = false
+			c.invalidate()
 			return 0, false
 		}
 		lv.idx--
@@ -241,7 +242,7 @@ func (c *Cursor) stepPrevSibling() (node.UnitID, bool) {
 		}
 		c.stack = c.stack[:len(c.stack)-1]
 	}
-	c.valid = false
+	c.invalidate()
 	return 0, false
 }
 

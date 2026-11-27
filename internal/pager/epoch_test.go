@@ -1,6 +1,9 @@
 package pager
 
-import "testing"
+import (
+	"sync/atomic"
+	"testing"
+)
 
 // commitOne runs one trivial committing batch and returns its snapshot.
 func commitOne(t *testing.T, p *Pager) *Snap {
@@ -155,9 +158,11 @@ func TestSnapshotPublishAtomicity(t *testing.T) {
 	// interesting shape, and it keeps a store-moved-before-append
 	// mutant failing on the assert below instead of an index panic.
 	commitOne(t, p)
-	var published *Snap
-	s := p.SnapshotPublish(func(sn *Snap) {
-		published = sn
+	var published atomic.Pointer[Snap]
+	s := p.snapshotPublish(&published, func(sn *Snap) {
+		if published.Load() != sn {
+			t.Error("hook ran before atomic publication")
+		}
 		// Single goroutine by construction (no committer, no
 		// maintenance loop): TryLock failing identifies THIS critical
 		// section as the holder only because nothing else can hold it.
@@ -169,7 +174,23 @@ func TestSnapshotPublishAtomicity(t *testing.T) {
 			t.Error("store ran before the snap entered the epoch list")
 		}
 	})
-	if published != s {
-		t.Fatalf("store saw %p, Snapshot returned %p", published, s)
+	if got := published.Load(); got != s {
+		t.Fatalf("store saw %p, Snapshot returned %p", got, s)
+	}
+	// Same-Seq republication reuses the tail Snap and still runs atomic store + hook inside snapsMu.
+	published.Store(nil)
+	hookRan := false
+	s2 := p.snapshotPublish(&published, func(sn *Snap) {
+		hookRan = true
+		if published.Load() != sn {
+			t.Error("same-Seq hook ran before atomic publication")
+		}
+		if p.snapsMu.TryLock() {
+			p.snapsMu.Unlock()
+			t.Error("same-Seq store ran outside the epoch-list critical section")
+		}
+	})
+	if s2 != s || !hookRan || published.Load() != s {
+		t.Fatalf("same-Seq SnapshotPublish = (%p, hook=%v, pub=%p), want (%p, true, %p)", s2, hookRan, published.Load(), s, s)
 	}
 }

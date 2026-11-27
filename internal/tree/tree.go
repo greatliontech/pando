@@ -112,9 +112,10 @@ type Tree struct {
 	// without checksums — is a verdict, never a second retirement.
 	dropRetired *unitSet
 
-	// gen counts mutations; cursors capture it at open and refuse to
-	// run once it moves — their decoded position stands on pages a
-	// mutation may have rebuilt or retired.
+	// gen counts mutations in its low 63 bits and sets genPoisonBit when
+	// poisoned != nil; cursors capture gen &^ genPoisonBit at open and
+	// refuse to run once c.gen != t.gen — their decoded position stands
+	// on pages a mutation or mid-flight failure may have rebuilt or retired.
 	gen uint64
 
 	// The descent hint: the last leaf a Get landed on. A hit in the
@@ -223,7 +224,10 @@ type Tree struct {
 	reloKidSink func(node.UnitID)
 	reloLookup  func(node.UnitID) (node.UnitID, bool)
 
-	dirty bool // root changed by this transaction
+	dirty      bool // root changed by this transaction
+	scDirty    bool // sc, chainScratch, or judgedIDs may hold slices since ReleasePages
+	writeDirty bool // write-only scratch may hold slices since ReleasePages
+	encDirty   bool // tree ran under Encrypted since ReleasePages
 }
 
 // NewReader opens a read view of a tree.
@@ -252,49 +256,93 @@ func (t *Tree) ResetReader(cfg node.Config, leaf Leaf, branch Branch, root node.
 	// The layouts the tree runs are the ones its threshold derives from
 	// (REQ-format-inline-threshold): stamped from the layout objects, so
 	// a config naming other layouts cannot skew T.
-	cfg.LeafType, cfg.BranchType = leaf.Type(), branch.Type()
-	t.inlineT = cfg.InlineThreshold()
-	cfg.InlineT = t.inlineT
+	lt, bt := leaf.Type(), branch.Type()
+	if (cfg.LeafType != 0 && cfg.LeafType != lt) || (cfg.BranchType != 0 && cfg.BranchType != bt) {
+		cfg.InlineT = 0
+	}
+	cfg.LeafType, cfg.BranchType = lt, bt
+	if cfg.InlineT <= 0 {
+		cfg.InlineT = cfg.InlineThreshold()
+	}
+	bb, _ := branch.(BufferedBranch)
+	t.ResetReaderBound(cfg, leaf, branch, bb, root, r)
+}
+
+const genPoisonBit uint64 = 1 << 63
+
+// ResetReaderBound is ResetReader when cfg already carries LeafType,
+// BranchType, and a positive InlineT matching leaf and branch, and bb is
+// branch's pre-resolved BufferedBranch capability (nil when unbuffered).
+func (t *Tree) ResetReaderBound(cfg node.Config, leaf Leaf, branch Branch, bb BufferedBranch, root node.UnitID, r PageReader) {
+	t.inlineT = cfg.InlineT
 	t.cfg, t.leaf, t.branch, t.root = cfg, leaf, branch, root
-	t.bb, _ = branch.(BufferedBranch)
+	t.bb = bb
+	if bb != nil {
+		t.scDirty = true
+	}
 	t.r, t.w = r, nil
 	t.runUnits = cfg.FrameUnits()
 	if t.sinkOwner != t {
-		t.sinkOwner = t
-		t.tcFn = t.tc
-		t.hintLoSink = t.onHintLo
-		t.hintHiSink = t.onHintHi
-		t.chainSink = t.onChainPage
-		t.judgedChainSink = t.onJudgedChainPage
-		t.visitKidSink = t.onVisitKid
-		t.boundSepSink = t.onBoundSep
-		t.rangeLeafSink = t.onRangeLeafEntry
-		t.rangeBranchSink = t.onRangeBranchSep
-		t.reloKeySink = t.relo.onKeyExt
-		t.reloValSink = t.relo.onValExt
-		t.reloKidSink = t.relo.onChild
-		t.reloLookup = t.relo.lookupRemap
-		t.dropFuncs = visitFuncs{
-			judge:   true,
-			keyExt:  t.retireKeyExtent,
-			valExt:  t.retireExtent,
-			sidecar: t.retireNode,
-			leave:   t.retireNode,
-		}
+		t.initSinks()
 	}
 	t.poisoned, t.tcErr, t.dirty = nil, nil, false
 	t.wcValid, t.hintBounds = false, false
 	t.drainTop, t.enqPathTop = 0, 0
 	t.units = nil
-	t.gen++ // outstanding cursors on the previous state die
+	t.gen = (t.gen &^ genPoisonBit) + 1 // outstanding cursors on the previous state die
+}
+
+func (t *Tree) initSinks() {
+	t.sinkOwner = t
+	t.tcFn = t.tc
+	t.hintLoSink = t.onHintLo
+	t.hintHiSink = t.onHintHi
+	t.chainSink = t.onChainPage
+	t.judgedChainSink = t.onJudgedChainPage
+	t.visitKidSink = t.onVisitKid
+	t.boundSepSink = t.onBoundSep
+	t.rangeLeafSink = t.onRangeLeafEntry
+	t.rangeBranchSink = t.onRangeBranchSep
+	t.reloKeySink = t.relo.onKeyExt
+	t.reloValSink = t.relo.onValExt
+	t.reloKidSink = t.relo.onChild
+	t.reloLookup = t.relo.lookupRemap
+	t.dropFuncs = visitFuncs{
+		judge:   true,
+		keyExt:  t.retireKeyExtent,
+		valExt:  t.retireExtent,
+		sidecar: t.retireNode,
+		leave:   t.retireNode,
+	}
 }
 
 // ReleasePages scrubs borrowed page and slab slices retained in scratch
 // backing arrays before t returns to a transaction pool.
 func (t *Tree) ReleasePages() {
-	t.sc.ReleasePages()
-	clear(t.chainScratch[:cap(t.chainScratch)])
-	t.chainScratch = t.chainScratch[:0]
+	if t.scDirty {
+		t.sc.ReleasePages()
+		if cap(t.chainScratch) > 0 {
+			clear(t.chainScratch[:cap(t.chainScratch)])
+			t.chainScratch = t.chainScratch[:0]
+		}
+		t.judgedIDs = t.judgedIDs[:0]
+		t.scDirty = false
+	}
+	if t.writeDirty {
+		t.releaseWritePages()
+		t.writeDirty = false
+	}
+	for i := range t.visitKids {
+		t.visitKids[i] = t.visitKids[i][:0]
+	}
+	if t.encDirty {
+		t.releaseEncryptedPages()
+		t.encDirty = false
+	}
+	t.r, t.w = nil, nil
+}
+
+func (t *Tree) releaseWritePages() {
 	clear(t.path[:cap(t.path)])
 	t.path = t.path[:0]
 	clear(t.wcPath[:cap(t.wcPath)])
@@ -313,9 +361,6 @@ func (t *Tree) ReleasePages() {
 		clear(pb[:])
 	}
 	t.enqPathTop = 0
-	for i := range t.visitKids {
-		t.visitKids[i] = t.visitKids[i][:0]
-	}
 	clear(t.rl.kept[:cap(t.rl.kept)])
 	t.rl.kept = t.rl.kept[:0]
 	t.rl.spans = t.rl.spans[:0]
@@ -332,19 +377,22 @@ func (t *Tree) ReleasePages() {
 		lv.arena = lv.arena[:0]
 	}
 	t.rbCur = nil
-	if t.cfg.Encrypted {
-		for i := range t.jbufs {
-			clear(t.jbufs[i][:cap(t.jbufs[i])])
-			t.jbufs[i] = t.jbufs[i][:0]
-		}
-		clear(t.sbuf[:cap(t.sbuf)])
-		t.sbuf = t.sbuf[:0]
-	}
-	t.judgedIDs = t.judgedIDs[:0]
 	t.rootSep[0] = node.Sep{}
 	t.relo.releasePages()
 	t.wcValid = false
-	t.r, t.w = nil, nil
+}
+
+func (t *Tree) releaseEncryptedPages() {
+	for i := range t.jbufs {
+		clear(t.jbufs[i][:cap(t.jbufs[i])])
+		t.jbufs[i] = t.jbufs[i][:0]
+	}
+	clear(t.sbuf[:cap(t.sbuf)])
+	t.sbuf = t.sbuf[:0]
+	clear(t.extHeadBuf[:cap(t.extHeadBuf)])
+	t.extHeadBuf = t.extHeadBuf[:0]
+	clear(t.extBodyBuf[:cap(t.extBodyBuf)])
+	t.extBodyBuf = t.extBodyBuf[:0]
 }
 
 // UnitCounters is a tree's write-attribution counter set: the
@@ -607,6 +655,17 @@ func (t *Tree) ResetWriter(cfg node.Config, leaf Leaf, branch Branch, root node.
 	t.ResetReader(cfg, leaf, branch, root, w)
 	t.w = w
 	t.units = pages
+	t.scDirty, t.writeDirty = true, true
+}
+
+// ResetWriterBound is ResetWriter when cfg already carries LeafType,
+// BranchType, and a positive InlineT matching leaf and branch, and bb is
+// branch's pre-resolved BufferedBranch capability.
+func (t *Tree) ResetWriterBound(cfg node.Config, leaf Leaf, branch Branch, bb BufferedBranch, root node.UnitID, w PageWriter, pages *UnitCounters) {
+	t.ResetReaderBound(cfg, leaf, branch, bb, root, w)
+	t.w = w
+	t.units = pages
+	t.scDirty, t.writeDirty = true, true
 }
 
 // Root is the tree's current root page (0 = empty tree).
@@ -624,7 +683,7 @@ func (t *Tree) Dirty() bool { return t.dirty }
 func (t *Tree) SetRoot(root node.UnitID, dirty bool) {
 	t.root, t.dirty = root, dirty
 	t.poisoned = nil
-	t.gen++ // outstanding cursors stand on discarded state
+	t.gen = (t.gen &^ genPoisonBit) + 1 // outstanding cursors stand on discarded state
 	t.wcValid = false
 }
 
@@ -638,10 +697,14 @@ func (t *Tree) Poisoned() error { return t.poisoned }
 // unwind) must not fail an unrelated later operation.
 func (t *Tree) gate() error {
 	if t.poisoned != nil {
-		return fmt.Errorf("%w (cause: %v)", ErrPoisoned, t.poisoned)
+		return t.errPoisoned()
 	}
 	t.tcErr = nil
 	return nil
+}
+
+func (t *Tree) errPoisoned() error {
+	return fmt.Errorf("%w (cause: %v)", ErrPoisoned, t.poisoned)
 }
 
 // poison marks a mutating operation's failure, making the state
@@ -649,6 +712,7 @@ func (t *Tree) gate() error {
 func (t *Tree) poison(err error) error {
 	if err != nil && t.poisoned == nil {
 		t.poisoned = err
+		t.gen |= genPoisonBit
 	}
 	return err
 }
@@ -702,9 +766,9 @@ func (t *Tree) judgedPage(id node.UnitID, depth int) ([]byte, bool, error) {
 	if err != nil {
 		return nil, false, err
 	}
-	isLeaf, err := t.nodeKind(id, buf)
-	if err != nil {
-		return nil, false, err
+	isLeaf, ok := t.nodeKind(buf)
+	if !ok {
+		return nil, false, t.errForeignNode(id, node.TypeOf(buf))
 	}
 	return buf, isLeaf, nil
 }
@@ -714,6 +778,9 @@ func (t *Tree) judgedPage(id node.UnitID, depth int) ([]byte, bool, error) {
 // the one copy-and-judge every judged path shares. The copy is
 // returned; the scratch keeps it until the next call.
 func (t *Tree) judgedCopy(scratch *[]byte, id node.UnitID, units int) ([]byte, error) {
+	if t.cfg.Encrypted {
+		t.encDirty = true
+	}
 	buf, err := t.r.ReadJudged((*scratch)[:0], id, units)
 	if err != nil {
 		return nil, corruptRead(err)
@@ -778,25 +845,25 @@ func (t *Tree) nodePage(id node.UnitID) (b []byte, isLeaf bool, err error) {
 	if err != nil {
 		return nil, false, err
 	}
-	if isLeaf, err = t.nodeKind(id, b); err != nil {
-		return nil, false, err
+	isLeaf, ok := t.nodeKind(b)
+	if !ok {
+		return nil, false, t.errForeignNode(id, node.TypeOf(b))
 	}
 	return b, isLeaf, nil
 }
 
-// nodeKind types page b at id as this tree's leaf or its branch —
-// the one classification behind every typed read (nodePage) and every
-// shadow (writableNode). Any other byte, a type the file knows
-// included, is not a node of this tree and refuses as corrupt.
-func (t *Tree) nodeKind(id node.UnitID, b []byte) (isLeaf bool, err error) {
-	switch node.TypeOf(b) {
-	case t.leaf.Type():
-		return true, nil
-	case t.branch.Type():
-		return false, nil
-	}
-	return false, fmt.Errorf("%w: page %d type %#x is neither the tree's leaf %#x nor branch %#x",
-		ErrCorrupt, id, node.TypeOf(b), t.leaf.Type(), t.branch.Type())
+// nodeKind types page b as this tree's leaf or its branch — the one
+// classification behind every typed read (nodePage) and every shadow
+// (writableNode). Any other byte, a type the file knows included,
+// reports ok=false so the caller refuses it as corrupt via errForeignNode.
+func (t *Tree) nodeKind(b []byte) (isLeaf, ok bool) {
+	typ := node.TypeOf(b)
+	return typ == t.cfg.LeafType, typ == t.cfg.LeafType || typ == t.cfg.BranchType
+}
+
+func (t *Tree) errForeignNode(id node.UnitID, typ byte) error {
+	return fmt.Errorf("%w: page %d type %#x is neither the tree's leaf %#x nor branch %#x",
+		ErrCorrupt, id, typ, t.cfg.LeafType, t.cfg.BranchType)
 }
 
 // checkTC surfaces an extent-read failure recorded by the injected
@@ -929,7 +996,7 @@ func (t *Tree) hintProbe(key []byte) (val []byte, ve node.ExtentRef, hasVE, ok, 
 	} else {
 		b = t.r.Run(t.hintID, t.runUnits)
 	}
-	if b == nil || node.TypeOf(b) != t.leaf.Type() {
+	if b == nil || node.TypeOf(b) != t.cfg.LeafType {
 		t.hintMiss++
 		return nil, node.ExtentRef{}, false, false, false
 	}

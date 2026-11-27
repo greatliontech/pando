@@ -33,4 +33,12 @@ func (v *osVFS) syncParentEntry() error {
 
 func isShrinkBusy(error) bool { return false }
 
+func (v *osVFS) Size() (int64, error) {
+	var st syscall.Stat_t
+	if err := syscall.Fstat(int(v.f.Fd()), &st); err != nil {
+		return 0, err
+	}
+	return int64(st.Size), nil
+}
+
 func (v *osVFS) Truncate(size int64) error { return v.f.Truncate(size) }

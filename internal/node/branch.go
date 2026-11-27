@@ -16,7 +16,7 @@ import "bytes"
 //
 // Suffix bounds on branch pages cover entries reachable through children,
 // which a byte-pure page operation cannot see — the tree tier maintains
-// them via SetSuffixBounds during copy-on-write path rewrites. Build
+// them via WidenSuffixBoundsPair during copy-on-write path rewrites. Build
 // resets the pair to the empty interval; a consumer must not consult
 // branch bounds the tree has not yet maintained.
 
@@ -86,14 +86,6 @@ func putBranchHeader(c *Config, p []byte, t byte, count, dataEnd, prefixLen int,
 	le.PutUint16(p[6:], uint16(dataEnd))
 	putPagePrefix(p, prefixLen)
 	putPtr0(c, p, p0)
-}
-
-// SetSuffixBounds stores the pair on a page whose bounds the caller — the
-// tree tier, aggregating over children — has computed. Valid only for
-// trees with a declared suffix.
-func SetSuffixBounds(c *Config, p []byte, mn, mx [boundLen]byte) {
-	copy(p[suffixBoundsOff:], mn[:])
-	copy(p[suffixBoundsOff+boundLen:], mx[:])
 }
 
 // gatePrefix routes key against the page-wide prefix region: cmp < 0

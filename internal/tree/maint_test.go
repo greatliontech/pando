@@ -1,6 +1,7 @@
 package tree
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"math/rand/v2"
@@ -942,20 +943,64 @@ func TestRelocateCircuitSliceGateCacheInvalidationAndPoison(t *testing.T) {
 func TestReleasePagesScrubsEncryptedJudgedScratch(t *testing.T) {
 	cfg := node.Config{PageSize: 4096, GroupTarget: 16, Encrypted: true}
 	m := newMemPager()
-	tr := NewReader(cfg, node.LeafInterleaved{}, node.BranchPlain{}, 0, m)
-	jBack := []byte{0xAA, 0xBB, 0xCC, 0xDD}
-	sBack := []byte{0x11, 0x22, 0x33, 0x44}
-	tr.jbufs = [][]byte{jBack[:2]}
-	tr.sbuf = sBack[:2]
-	tr.ReleasePages()
-	for i, b := range jBack {
-		if b != 0 {
-			t.Fatalf("jbufs backing byte %d = %#x after ReleasePages, want 0", i, b)
+	wt := NewWriter(cfg, node.LeafInterleaved{}, node.BranchPlain{}, 0, m, nil)
+	if err := wt.Put([]byte("k"), bytes.Repeat([]byte{0xAB}, 5000)); err != nil {
+		t.Fatal(err)
+	}
+	sideID, sideBuf := m.AllocFrames(1, 1)
+	node.InitSidecar(&cfg, sideBuf)
+	copy(sideBuf[32:], []byte("SECRET-SIDECAR"))
+	m.commitAll()
+
+	var extHead node.UnitID
+	var extLen uint64
+	if err := (node.LeafInterleaved{}).ExtentRefs(&cfg, m.arenaAt(wt.Root()), nil, func(ref node.ExtentRef) {
+		extHead, extLen = ref.Page, ref.Len
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if extHead == 0 {
+		t.Fatal("expected overflow extent in test fixture")
+	}
+
+	assertZero := func(t *testing.T, name string, b []byte) {
+		t.Helper()
+		full := b[:cap(b)]
+		if len(full) == 0 {
+			t.Fatalf("%s capacity was not allocated before ReleasePages", name)
+		}
+		for i, v := range full {
+			if v != 0 {
+				t.Fatalf("%s backing byte %d = %#x after ReleasePages, want 0", name, i, v)
+			}
 		}
 	}
-	for i, b := range sBack {
-		if b != 0 {
-			t.Fatalf("sbuf backing byte %d = %#x after ReleasePages, want 0", i, b)
+
+	t.Run("node", func(t *testing.T) {
+		tr := NewReader(cfg, node.LeafInterleaved{}, node.BranchPlain{}, wt.Root(), m)
+		if _, _, err := tr.judgedPage(wt.Root(), 0); err != nil {
+			t.Fatal(err)
 		}
-	}
+		tr.ReleasePages()
+		assertZero(t, "jbufs[0]", tr.jbufs[0])
+	})
+
+	t.Run("sidecar", func(t *testing.T) {
+		tr := NewReader(cfg, node.LeafInterleaved{}, node.BranchPlain{}, wt.Root(), m)
+		if _, err := tr.judgedCopy(&tr.sbuf, sideID, 1); err != nil {
+			t.Fatal(err)
+		}
+		tr.ReleasePages()
+		assertZero(t, "sbuf", tr.sbuf)
+	})
+
+	t.Run("extent", func(t *testing.T) {
+		tr := NewReader(cfg, node.LeafInterleaved{}, node.BranchPlain{}, wt.Root(), m)
+		if _, err := tr.judgedExtent(extHead, extLen); err != nil {
+			t.Fatal(err)
+		}
+		tr.ReleasePages()
+		assertZero(t, "extHeadBuf", tr.extHeadBuf)
+		assertZero(t, "extBodyBuf", tr.extBodyBuf)
+	})
 }

@@ -183,7 +183,7 @@ func TestEngineGeometryScrubInterior(t *testing.T) {
 	// second unit, through the file after close.
 	var frame uint64
 	if err := db.View(func(tx *Tx) error {
-		v, ok, err := tx.reg.Get([]byte("g"))
+		v, ok, err := tx.reg().Get([]byte("g"))
 		if err != nil || !ok {
 			return fmt.Errorf("registry read: %v %v", ok, err)
 		}
@@ -286,7 +286,7 @@ func reachableSidecars(t *testing.T, db *DB) int {
 	t.Helper()
 	n := 0
 	if err := db.View(func(tx *Tx) error {
-		return eachServingTree(db, &tx.reg, tx.r, func(tr *tree.Tree) error {
+		return eachServingTree(db, tx.reg(), tx.r, func(tr *tree.Tree) error {
 			return tr.Reach(func(id node.UnitID, units int) {
 				if b := tx.r.Run(id, units); b != nil && node.TypeOf(b) == node.PageBufferSidecar {
 					n++
@@ -311,10 +311,10 @@ func reachableFrameUnits(t *testing.T, db *DB) int {
 	total := 0
 	if err := db.View(func(tx *Tx) error {
 		count := func(_ node.UnitID, units int) { total += units }
-		if err := tx.reg.Reach(count, func(node.UnitID, int) {}); err != nil {
+		if err := tx.reg().Reach(count, func(node.UnitID, int) {}); err != nil {
 			return err
 		}
-		return eachServingTree(db, &tx.reg, tx.r, func(tr *tree.Tree) error {
+		return eachServingTree(db, tx.reg(), tx.r, func(tr *tree.Tree) error {
 			return tr.Reach(count, func(node.UnitID, int) {})
 		})
 	}); err != nil {

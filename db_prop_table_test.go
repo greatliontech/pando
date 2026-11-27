@@ -957,7 +957,7 @@ func TestDBContractBoundaryTable(t *testing.T) {
 			LeafType:    node.PageLeafInterleaved,
 			BranchType:  node.PageBranchPlain,
 		})
-		return tx.reg.Put([]byte("0badgt"), raw)
+		return tx.reg().Put([]byte("0badgt"), raw)
 	}); err != nil {
 		t.Fatal(err)
 	}

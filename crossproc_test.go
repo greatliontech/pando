@@ -982,7 +982,7 @@ func TestCrossProcessReadersFullReclaimSafetyCacheInvalidationAndMaint(t *testin
 				recordRoot := func() node.UnitID {
 					var r node.UnitID
 					if verr := dbB.View(func(tx *Tx) error {
-						raw, _, gerr := tx.reg.Get([]byte("data"))
+						raw, _, gerr := tx.reg().Get([]byte("data"))
 						if gerr != nil {
 							return gerr
 						}
@@ -1114,7 +1114,7 @@ func TestCrossProcessReadersFullReclaimSafetyCacheInvalidationAndMaint(t *testin
 		defer snReachingVictim.Close()
 		var victimChild node.UnitID
 		if err := dbA.View(func(tx *Tx) error {
-			raw, _, err := tx.reg.Get([]byte("victim"))
+			raw, _, err := tx.reg().Get([]byte("victim"))
 			if err != nil {
 				return err
 			}
@@ -1179,7 +1179,7 @@ func TestCrossProcessReadersFullReclaimSafetyCacheInvalidationAndMaint(t *testin
 		branchRoot(t, dbA, "victim2", 3000)
 		var v2Child node.UnitID
 		if err := dbA.View(func(tx *Tx) error {
-			raw, _, err := tx.reg.Get([]byte("victim2"))
+			raw, _, err := tx.reg().Get([]byte("victim2"))
 			if err != nil {
 				return err
 			}
@@ -1255,7 +1255,7 @@ func TestCrossProcessReadersFullReclaimSafetyCacheInvalidationAndMaint(t *testin
 		var v3Child node.UnitID
 		// Since all reader slots are full, inspect victim3's child inside a read-only Update on dbFullA.
 		if err := dbFullA.Update(func(tx *Tx) error {
-			raw, _, err := tx.reg.Get([]byte("victim3"))
+			raw, _, err := tx.reg().Get([]byte("victim3"))
 			if err != nil {
 				return err
 			}
@@ -1325,9 +1325,14 @@ func TestCrossProcessReadersFullReclaimSafetyCacheInvalidationAndMaint(t *testin
 		}
 		defer dbDedupB.Close()
 
-		// Note: dbDedupB's Open already consumed slot 0 transiently, advancing nextSlotHint to 1;
-		// snSeq1 therefore lands in slot >= 1 with {Seq: 1, Root: R != 0}!
+		// Reserve slot 0 while opening snSeq1 so snSeq1 lands in slot 1 (> 0),
+		// leaving slot 0 free for the {Seq: 1, Root: 0} sentinel below.
+		hold0, err := dbDedupA.coord.AcquireReaderSlot()
+		if err != nil {
+			t.Fatal(err)
+		}
 		snSeq1, err := dbDedupB.Snapshot()
+		dbDedupA.coord.ReleaseReaderSlot(hold0)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1335,7 +1340,7 @@ func TestCrossProcessReadersFullReclaimSafetyCacheInvalidationAndMaint(t *testin
 
 		var s1Child node.UnitID
 		if err := dbDedupA.View(func(tx *Tx) error {
-			raw, _, err := tx.reg.Get([]byte("seq1victim"))
+			raw, _, err := tx.reg().Get([]byte("seq1victim"))
 			if err != nil {
 				return err
 			}
@@ -1597,4 +1602,59 @@ func TestPropCrossProcessMultiHandleEquivalence(t *testing.T) {
 			t.Fatalf("final Scrub = (%+v, %v), want clean", rep, err)
 		}
 	})
+}
+
+func TestCrossProcessViewZeroAlloc(t *testing.T) {
+	if freshHandles {
+		t.Skip("handle pooling disabled under -race")
+	}
+	if runtime.GOOS != "linux" {
+		t.Skip("F_OFD_SETLK zero-alloc View assertion requires linux")
+	}
+	for _, encrypted := range []bool{false, true} {
+		name := "plain"
+		var key []byte
+		if encrypted {
+			name = "encrypted"
+			key = bytes.Repeat([]byte{0x5A}, 32)
+		}
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "zero-alloc.pando")
+			db, err := Create(path, Options{
+				EncryptionKey: key,
+				CrossProcess:  &CrossProcessOptions{MaxReaders: 16},
+			}, func(tx *Tx) error {
+				tr, err := tx.CreateTree("kv", TreeConfig{})
+				if err != nil {
+					return err
+				}
+				return tr.Put([]byte("k"), []byte("v"))
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+
+			lookupKey := []byte("k")
+			probe := func() {
+				if err := db.View(func(tx *Tx) error {
+					tr, err := tx.Tree("kv")
+					if err != nil {
+						return err
+					}
+					v, ok, err := tr.Get(lookupKey)
+					if err != nil || !ok || string(v) != "v" {
+						return fmt.Errorf("Get = (%q, %v, %v)", v, ok, err)
+					}
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			probe()
+			if got := testing.AllocsPerRun(50, probe); got != 0 {
+				t.Fatalf("CrossProcess %s View allocs = %v, want 0", name, got)
+			}
+		})
+	}
 }

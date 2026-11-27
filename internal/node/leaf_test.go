@@ -370,6 +370,15 @@ func TestSuffixBoundsConservative(t *testing.T) {
 	}
 }
 
+func lessBytes(a, b []byte) bool {
+	for i := range a {
+		if a[i] != b[i] {
+			return a[i] < b[i]
+		}
+	}
+	return false
+}
+
 func exactBounds(cfg *Config, es []Entry) (mn, mx [boundLen]byte) {
 	for i := range mn {
 		mn[i] = 0xff

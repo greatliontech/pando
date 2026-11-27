@@ -1114,8 +1114,8 @@ func TestCloseClearsInFlightDefragCircuitAndScrubMalformedRootRegistry(t *testin
 			}, func(node.UnitID, int) {}); err != nil {
 				return err
 			}
-			regRootID := tx.reg.Root()
-			return tx.reg.Reach(func(id node.UnitID, _ int) {
+			regRootID := tx.reg().Root()
+			return tx.reg().Reach(func(id node.UnitID, _ int) {
 				if id != regRootID {
 					regLeaves = append(regLeaves, id)
 				}

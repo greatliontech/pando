@@ -64,7 +64,7 @@ func TestPropPagerReclaimPinAndCrashStateMachine(t *testing.T) {
 		lastDurableAnchor := p.anchorSeq()
 
 		var published *Snap
-		published = p.SnapshotPublish(func(s *Snap) { published = s })
+		published = p.Snapshot()
 
 		type liveObj struct {
 			first node.UnitID
@@ -324,7 +324,7 @@ func TestPropPagerReclaimPinAndCrashStateMachine(t *testing.T) {
 				if err := p.Commit(newObj.first); err != nil {
 					t.Fatalf("Commit: %v", err)
 				}
-				p.SnapshotPublish(func(s *Snap) { published = s })
+				published = p.Snapshot()
 				if !anchored {
 					lastDurableAnchor = p.anchorSeq()
 				}
@@ -423,7 +423,7 @@ func TestPropPagerReclaimPinAndCrashStateMachine(t *testing.T) {
 					}
 					lastDurableAnchor = p.anchorSeq()
 				}
-				p.SnapshotPublish(func(s *Snap) { published = s })
+				published = p.Snapshot()
 				burstPin := published
 				burstStripe := burstPin.Acquire()
 
@@ -445,7 +445,7 @@ func TestPropPagerReclaimPinAndCrashStateMachine(t *testing.T) {
 						}
 						lastDurableAnchor = p.anchorSeq()
 					}
-					p.SnapshotPublish(func(s *Snap) { published = s })
+					published = p.Snapshot()
 				}
 
 				// Retire the 1600 non-adjacent even units (3x rplBlockedBudget=512).
@@ -464,7 +464,7 @@ func TestPropPagerReclaimPinAndCrashStateMachine(t *testing.T) {
 					}
 					lastDurableAnchor = p.anchorSeq()
 				}
-				p.SnapshotPublish(func(s *Snap) { published = s })
+				published = p.Snapshot()
 
 				// Allocate bornID (4 units) now that trackAllocs is active so bornID carries AllocSeq > burstPin.Seq().
 				bornID, bornBuf := p.AllocFrames(1, 4)
@@ -481,7 +481,7 @@ func TestPropPagerReclaimPinAndCrashStateMachine(t *testing.T) {
 				}
 				bornLive := append([]liveObj{{first: bornID, n: 4, stamp: 0x77}}, oddKeep...)
 				recordState(bornLive...)
-				p.SnapshotPublish(func(s *Snap) { published = s })
+				published = p.Snapshot()
 
 				// Retire the born-after 4-unit run and anchor so [AllocSeq, RetireSeq) is eligible behind >1000 blocked entries.
 				p.RetireRun(bornID, 4)
@@ -497,7 +497,7 @@ func TestPropPagerReclaimPinAndCrashStateMachine(t *testing.T) {
 					}
 					lastDurableAnchor = p.anchorSeq()
 				}
-				p.SnapshotPublish(func(s *Snap) { published = s })
+				published = p.Snapshot()
 
 				// Drain any pre-existing eligible entries sitting at the RPL FIFO head
 				// ahead of burstPin's blocked entries (plus any runs pulled into freePool)
@@ -541,7 +541,7 @@ func TestPropPagerReclaimPinAndCrashStateMachine(t *testing.T) {
 					t.Fatalf("expected durable consumedMk to record marker (%d -> %d)", mkBefore, len(p.consumedMk))
 				}
 				burstPin.Release(burstStripe)
-				p.SnapshotPublish(func(s *Snap) { published = s })
+				published = p.Snapshot()
 				recordState()
 				checkConservation()
 				checkProtected()

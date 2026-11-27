@@ -1536,7 +1536,7 @@ func TestScopedRegistryIsAReader(t *testing.T) {
 				err := db.UpdateScoped([]string{name}, func(tx *Tx) error {
 					if tx.deferRegistry {
 						grouped.Add(1)
-						if err := tx.reg.Put([]byte("escaped"), []byte("x")); errors.Is(err, tree.ErrReadOnly) {
+						if err := tx.reg().Put([]byte("escaped"), []byte("x")); errors.Is(err, tree.ErrReadOnly) {
 							refused.Add(1)
 						} else {
 							escaped.CompareAndSwap(nil, fmt.Sprintf("direct registry write in a grouped closure: %v", err))
@@ -1565,7 +1565,7 @@ func TestScopedRegistryIsAReader(t *testing.T) {
 		t.Fatalf("%d grouped closures, %d refused", grouped.Load(), refused.Load())
 	}
 	if err := db.View(func(tx *Tx) error {
-		if _, ok, err := tx.reg.Get([]byte("escaped")); err != nil || ok {
+		if _, ok, err := tx.reg().Get([]byte("escaped")); err != nil || ok {
 			return fmt.Errorf("the escaped registry key is visible: ok=%v err=%v", ok, err)
 		}
 		return nil
@@ -2597,10 +2597,10 @@ func TestFlushPolicyPublic(t *testing.T) {
 		// them — value correctness alone would hold under ANY policy,
 		// so it cannot witness the plumbing.
 		wantPol := tree.PolicyFence | tree.PolicyDrainFullest
-		if tr.rec.Policy != wantPol || tr.rec.SpillDepth != 1 {
-			return fmt.Errorf("reopened record policy %#x depth %d, want %#x depth 1", tr.rec.Policy, tr.rec.SpillDepth, wantPol)
+		if tr.ent.rec.Policy != wantPol || tr.ent.rec.SpillDepth != 1 {
+			return fmt.Errorf("reopened record policy %#x depth %d, want %#x depth 1", tr.ent.rec.Policy, tr.ent.rec.SpillDepth, wantPol)
 		}
-		nc := tx.db.nodeConfig(tr.rec)
+		nc := tx.db.nodeConfig(tr.ent.rec)
 		if !nc.BufferFence || nc.SpillDepth != 1 || !nc.DrainFullest {
 			return fmt.Errorf("nodeConfig dropped policy knobs: %+v", nc)
 		}
@@ -3123,7 +3123,7 @@ func TestUnservedGeometryRefusals(t *testing.T) {
 	})
 	raw[15] = 5
 	if err := db.Update(func(tx *Tx) error {
-		return tx.reg.Put([]byte("0geo"), raw)
+		return tx.reg().Put([]byte("0geo"), raw)
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -3162,7 +3162,7 @@ func TestUnservedGeometryRefusals(t *testing.T) {
 		}
 		broken := tree.RegRecord{GroupTarget: 16, LeafType: node.PageLeafInterleaved,
 			BranchType: node.PageBranchPlain, Root: 1 << 40}
-		return tx.reg.Put([]byte("broken"), tree.EncodeRegRecord(broken))
+		return tx.reg().Put([]byte("broken"), tree.EncodeRegRecord(broken))
 	}); err != nil {
 		t.Fatal(err)
 	}

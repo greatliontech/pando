@@ -1,6 +1,6 @@
 package node
 
-import "bytes"
+import "encoding/binary"
 
 // Per-page suffix bounds: a 16-byte min/max pair over the bound regions of
 // every version suffix reachable through the page, maintained
@@ -30,21 +30,20 @@ func boundRegion(c *Config, key []byte, dst *[boundLen]byte) (ok bool) {
 // resetSuffixBounds writes the empty interval: min above every region,
 // max below every region.
 func resetSuffixBounds(p []byte) {
-	for i := range boundLen {
-		p[suffixBoundsOff+i] = 0xff
-		p[suffixBoundsOff+boundLen+i] = 0x00
-	}
+	_ = p[suffixBoundsOff+2*boundLen-1]
+	binary.BigEndian.PutUint64(p[suffixBoundsOff:suffixBoundsOff+boundLen], ^uint64(0))
+	binary.BigEndian.PutUint64(p[suffixBoundsOff+boundLen:suffixBoundsOff+2*boundLen], 0)
 }
 
 // widenSuffixBounds folds one bound region into the stored pair.
 func widenSuffixBounds(p []byte, reg *[boundLen]byte) {
-	mn := p[suffixBoundsOff : suffixBoundsOff+boundLen]
-	mx := p[suffixBoundsOff+boundLen : suffixBoundsOff+2*boundLen]
-	if lessBytes(reg[:], mn) {
-		copy(mn, reg[:])
+	_ = p[suffixBoundsOff+2*boundLen-1]
+	rv := binary.BigEndian.Uint64(reg[:])
+	if rv < binary.BigEndian.Uint64(p[suffixBoundsOff:suffixBoundsOff+boundLen]) {
+		binary.BigEndian.PutUint64(p[suffixBoundsOff:suffixBoundsOff+boundLen], rv)
 	}
-	if lessBytes(mx, reg[:]) {
-		copy(mx, reg[:])
+	if rv > binary.BigEndian.Uint64(p[suffixBoundsOff+boundLen:suffixBoundsOff+2*boundLen]) {
+		binary.BigEndian.PutUint64(p[suffixBoundsOff+boundLen:suffixBoundsOff+2*boundLen], rv)
 	}
 }
 
@@ -67,15 +66,6 @@ func SuffixBounds(c *Config, p []byte) (mn, mx [boundLen]byte) {
 	return mn, mx
 }
 
-func lessBytes(a, b []byte) bool {
-	for i := range a {
-		if a[i] != b[i] {
-			return a[i] < b[i]
-		}
-	}
-	return false
-}
-
 // WidenSuffixBoundsKey widens page p's bounds with key's suffix region;
 // a key without a suffix contributes nothing. The tree tier calls this
 // on every branch of a write descent — interior maintenance rides the
@@ -88,12 +78,11 @@ func WidenSuffixBoundsKey(c *Config, p []byte, key []byte) {
 // pair. An empty-interval child (min all-FF, max all-00) contributes
 // nothing by construction.
 func WidenSuffixBoundsPair(c *Config, p []byte, mn, mx [boundLen]byte) {
-	pmn := p[suffixBoundsOff : suffixBoundsOff+boundLen]
-	pmx := p[suffixBoundsOff+boundLen : suffixBoundsOff+2*boundLen]
-	if bytes.Compare(mn[:], pmn) < 0 {
-		copy(pmn, mn[:])
+	_ = p[suffixBoundsOff+2*boundLen-1]
+	if mnv := binary.BigEndian.Uint64(mn[:]); mnv < binary.BigEndian.Uint64(p[suffixBoundsOff:suffixBoundsOff+boundLen]) {
+		binary.BigEndian.PutUint64(p[suffixBoundsOff:suffixBoundsOff+boundLen], mnv)
 	}
-	if bytes.Compare(mx[:], pmx) > 0 {
-		copy(pmx, mx[:])
+	if mxv := binary.BigEndian.Uint64(mx[:]); mxv > binary.BigEndian.Uint64(p[suffixBoundsOff+boundLen:suffixBoundsOff+2*boundLen]) {
+		binary.BigEndian.PutUint64(p[suffixBoundsOff+boundLen:suffixBoundsOff+2*boundLen], mxv)
 	}
 }

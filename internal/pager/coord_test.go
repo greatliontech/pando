@@ -201,6 +201,22 @@ func TestCoordinatorReaderSlotsWriterContentionShrinkAndWaitCommit(t *testing.T)
 	}
 	defer cB.Close()
 
+	// 0. Sequential reader acquire/release reuses slot 0 and bounds HighSlot at 1.
+	for i := 0; i < 8; i++ {
+		sl, err := cA.AcquireReaderSlot()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sl != 0 {
+			t.Fatalf("sequential AcquireReaderSlot iter %d = %d, want 0", i, sl)
+		}
+		cA.PublishReaderSlot(sl, 10, 42)
+		cA.ReleaseReaderSlot(sl)
+	}
+	if hs := atomic.LoadUint32(&cA.header().HighSlot); hs != 1 {
+		t.Fatalf("HighSlot after sequential single-reader reuse = %d, want 1", hs)
+	}
+
 	// 1. Reader-slot capacity (4 total across cA and cB) + ActiveReaders + live-lock non-reap.
 	s0, err := cA.AcquireReaderSlot()
 	if err != nil {
@@ -266,12 +282,12 @@ func TestCoordinatorReaderSlotsWriterContentionShrinkAndWaitCommit(t *testing.T)
 	}
 
 	// 3. Simulate crashed writer leaving odd ShrinkSeq: ReadStabilizedSize heals it.
-	atomic.StoreUint64(&cA.header().ShrinkSeq, 3)
+	atomic.StoreUint32(&cA.header().ShrinkSeq, 3)
 	sz, err := cB.ReadStabilizedSize(func() (int64, error) { return 16384, nil })
 	if err != nil || sz != 16384 {
 		t.Fatalf("ReadStabilizedSize over crashed odd ShrinkSeq = (%d, %v), want (16384, nil)", sz, err)
 	}
-	if atomic.LoadUint64(&cA.header().ShrinkSeq)&1 != 0 {
+	if atomic.LoadUint32(&cA.header().ShrinkSeq)&1 != 0 {
 		t.Fatal("ShrinkSeq remained odd after crash heal")
 	}
 
@@ -508,7 +524,7 @@ func FuzzCoordinatorUntrustedLockFile(f *testing.F) {
 	f.Add([]byte{})
 	f.Add([]byte("pnd\x00lock"))
 
-	makeSeed := func(id [file.StoreIDSize]byte, maxR uint32, nonce, shrinkSeq, committedSeq, slotGen, slotSeq uint64) []byte {
+	makeSeed := func(id [file.StoreIDSize]byte, maxR uint32, nonce uint64, shrinkSeq uint32, committedSeq, slotGen, slotSeq uint64) []byte {
 		buf := make([]byte, coordHeaderSize+int(maxR)*coordSlotSize)
 		var hdr coordHeader
 		copy(hdr.Magic[:], coordMagicStr)
@@ -620,7 +636,7 @@ func TestCoordinatorConcurrentCloseMisalignedHeaderAndOddShrink(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	atomic.StoreUint64(&c.header().ShrinkSeq, 9) // crashed previous writer
+	atomic.StoreUint32(&c.header().ShrinkSeq, 9) // crashed previous writer
 	rel, err := c.AcquireWriter(context.Background(), nil)
 	if err != nil {
 		t.Fatal(err)
@@ -629,11 +645,11 @@ func TestCoordinatorConcurrentCloseMisalignedHeaderAndOddShrink(t *testing.T) {
 		t.Fatalf("ReadStabilizedSize under writer grant = (%d, %v), want (4096, nil)", sz, err)
 	}
 	c.BeginShrink()
-	if atomic.LoadUint64(&c.header().ShrinkSeq)&1 == 0 {
+	if atomic.LoadUint32(&c.header().ShrinkSeq)&1 == 0 {
 		t.Fatal("BeginShrink did not mark ShrinkSeq odd")
 	}
 	rel() // release heals odd ShrinkSeq even if caller errored before EndShrink
-	if atomic.LoadUint64(&c.header().ShrinkSeq)&1 != 0 {
+	if atomic.LoadUint32(&c.header().ShrinkSeq)&1 != 0 {
 		t.Fatal("writer release did not heal odd ShrinkSeq")
 	}
 	_ = c.Close()
@@ -796,7 +812,7 @@ func TestReadSlotsStableRejectsSupersededSingleSlotTear(t *testing.T) {
 		f:    sv,
 		meta: file.Meta{StoreID: id},
 	}
-	got, slot, _, _, err := p.readDiskSlotsWithCipher()
+	got, slot, err := p.readDiskSlotsWithCipher(nil)
 	if err != nil || got.Seq != 13 || slot != 1 {
 		t.Fatalf("readDiskSlotsWithCipher over concurrent single-slot tear = (Seq:%d, slot:%d, err:%v), want (13, 1, nil)",
 			got.Seq, slot, err)

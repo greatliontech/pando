@@ -556,7 +556,7 @@ func TestUndecodableRecordIsOneFaultNotAHalt(t *testing.T) {
 	if err := db.Update(func(tx *Tx) error {
 		bad := plantedRecord()
 		bad.Policy = tree.PolicyFence // a policy on a plain branch: undecodable
-		return tx.reg.Put([]byte("bad"), tree.EncodeRegRecord(bad))
+		return tx.reg().Put([]byte("bad"), tree.EncodeRegRecord(bad))
 	}); err != nil {
 		t.Fatal(err)
 	}

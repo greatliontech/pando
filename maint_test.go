@@ -1054,7 +1054,7 @@ func registryLeaves(t *testing.T, db *DB) []node.UnitID {
 	regLeaf, _ := tree.RegistryLayouts()
 	var leaves []node.UnitID
 	if err := db.View(func(tx *Tx) error {
-		return tx.reg.Reach(func(id node.UnitID, _ int) {
+		return tx.reg().Reach(func(id node.UnitID, _ int) {
 			if node.TypeOf(tx.r.Run(id, 1)) == regLeaf.Type() {
 				leaves = append(leaves, id)
 			}
@@ -1135,7 +1135,7 @@ func TestScrubRejectsARegistryLeafRottedAfterOpen(t *testing.T) {
 					laterName, laterRoot = string(k), rec.Root
 				})
 				regLeaf.DecodeAll(&cfg, tx.r.Run(rotten, 1), &kb, func([]byte, []byte, *node.KeyExtentRef, *node.ExtentRef) { underRotten++ })
-				return tx.reg.Reach(func(_ node.UnitID, units int) { regFrames += units }, func(node.UnitID, int) {})
+				return tx.reg().Reach(func(_ node.UnitID, units int) { regFrames += units }, func(node.UnitID, int) {})
 			}); err != nil {
 				t.Fatal(err)
 			}
@@ -1327,7 +1327,7 @@ func TestSweepRefusesATreeBranchRottedAfterOpen(t *testing.T) {
 	}
 	var root node.UnitID
 	if err := db.View(func(tx *Tx) error {
-		raw, ok, err := tx.reg.Get([]byte("t"))
+		raw, ok, err := tx.reg().Get([]byte("t"))
 		if err != nil || !ok {
 			return fmt.Errorf("registry read: %v %v", ok, err)
 		}
@@ -1376,7 +1376,7 @@ func TestScrubRejectsAnInteriorBranchRottedAfterOpen(t *testing.T) {
 	var interior node.UnitID
 	var treeFrames, subtreeFrames, regFrames int
 	if err := db.View(func(tx *Tx) error {
-		if err := tx.reg.Reach(func(_ node.UnitID, units int) { regFrames += units }, func(node.UnitID, int) {}); err != nil {
+		if err := tx.reg().Reach(func(_ node.UnitID, units int) { regFrames += units }, func(node.UnitID, int) {}); err != nil {
 			return err
 		}
 		tr, err := tx.Tree("t")
@@ -1396,7 +1396,7 @@ func TestScrubRejectsAnInteriorBranchRottedAfterOpen(t *testing.T) {
 			t.Fatal("fixture: the tree has no branch below its root")
 		}
 		var sub tree.Tree
-		sub.ResetReader(db.nodeConfig(tr.rec), tr.leaf.impl, tr.branch.impl, interior, tx.r)
+		sub.ResetReader(db.nodeConfig(tr.ent.rec), tr.ent.leaf.impl, tr.ent.branch.impl, interior, tx.r)
 		return sub.Reach(func(_ node.UnitID, units int) { subtreeFrames += units }, func(node.UnitID, int) {})
 	}); err != nil {
 		t.Fatal(err)
@@ -1440,7 +1440,7 @@ func TestScrubRejectsASidecarRottedAfterOpen(t *testing.T) {
 			var head node.UnitID
 			var behind, total int
 			if err := db.View(func(tx *Tx) error {
-				if err := tx.reg.Reach(func(_ node.UnitID, units int) { total += units }, func(node.UnitID, int) {}); err != nil {
+				if err := tx.reg().Reach(func(_ node.UnitID, units int) { total += units }, func(node.UnitID, int) {}); err != nil {
 					return err
 				}
 				tr, err := tx.Tree("t0")
@@ -1679,7 +1679,7 @@ func TestSweepRefusesAStructurallyRottenRoot(t *testing.T) {
 	var root node.UnitID
 	var footprint []node.UnitID
 	if err := db.View(func(tx *Tx) error {
-		raw, ok, err := tx.reg.Get([]byte("rotten"))
+		raw, ok, err := tx.reg().Get([]byte("rotten"))
 		if err != nil || !ok {
 			return fmt.Errorf("registry read: %v %v", ok, err)
 		}

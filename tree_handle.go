@@ -15,9 +15,7 @@ const ErrUnsorted = tree.ErrUnsorted
 type Tree struct {
 	tx      *Tx
 	name    string
-	rec     tree.RegRecord
-	leaf    leafRow
-	branch  branchRow
+	ent     catEntry
 	t       *tree.Tree
 	cursors []*Cursor
 }
@@ -31,24 +29,26 @@ func (tx *Tx) openHandle(name string, ent catEntry, root node.UnitID) *Tree {
 	}
 	h := tx.allocHandle()
 	cursors := h.cursors[:0]
-	*h = Tree{tx: tx, name: name, rec: ent.rec, leaf: ent.leaf, branch: ent.branch, t: t, cursors: cursors}
-	tx.open[name] = h
+	ent.rec.Root = root
+	*h = Tree{tx: tx, name: name, ent: ent, t: t, cursors: cursors}
+	tx.putOpen(name, h)
 	return h
 }
 
 // Config returns the tree's configuration as the registry persists it
 // (REQ-strat-registry-config).
 func (t *Tree) Config() TreeConfig {
+	rec := t.ent.rec
 	cfg := TreeConfig{
-		SuffixWidth:  int(t.rec.SuffixWidth),
-		GroupTarget:  int(t.rec.GroupTarget),
-		Leaf:         t.leaf.pub,
-		Branch:       t.branch.pub,
-		BufferFence:  t.rec.Policy&tree.PolicyFence != 0,
-		SidecarDepth: t.rec.SpillDepth,
-		NodeSizeExp:  t.rec.NodeSizeExp,
+		SuffixWidth:  int(rec.SuffixWidth),
+		GroupTarget:  int(rec.GroupTarget),
+		Leaf:         t.ent.leaf.pub,
+		Branch:       t.ent.branch.pub,
+		BufferFence:  rec.Policy&tree.PolicyFence != 0,
+		SidecarDepth: rec.SpillDepth,
+		NodeSizeExp:  rec.NodeSizeExp,
 	}
-	if t.rec.Policy&tree.PolicyDrainFullest != 0 {
+	if rec.Policy&tree.PolicyDrainFullest != 0 {
 		cfg.Drain = DrainFullest
 	}
 	return cfg

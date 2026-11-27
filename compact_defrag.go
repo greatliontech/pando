@@ -99,7 +99,7 @@ func (db *DB) compactStep(budget int, cadenced, accelerated bool) (CompactReport
 			drained = true
 		}
 		if rep.Moved > 0 || drained || db.p.ReleaseOwed() {
-			tx.reg.Touch()
+			tx.reg().Touch()
 		}
 		rep.Done = done
 		return nil
@@ -146,7 +146,7 @@ func relocateAll(tx *Tx, names []string, lo, hi node.UnitID, budget int, canAllo
 			return moved, false, err
 		}
 	}
-	if err := relocate(&tx.reg); err != nil {
+	if err := relocate(tx.reg()); err != nil {
 		return moved, false, err
 	}
 	return moved, done, nil
@@ -259,7 +259,7 @@ func (db *DB) defragStep(budget int, cadenced, accelerated bool) (DefragReport, 
 		for c.treeIdx <= len(c.names) && visits > 0 && relocBudget > 0 {
 			var tr *tree.Tree
 			if c.treeIdx == len(c.names) {
-				tr = &tx.reg
+				tr = tx.reg()
 			} else {
 				h, err := tx.Tree(c.names[c.treeIdx])
 				if err != nil {
@@ -318,7 +318,7 @@ func (db *DB) defragStep(budget int, cadenced, accelerated bool) (DefragReport, 
 			}
 		}
 		if rep.Moved > 0 || rep.Packed > 0 {
-			tx.reg.Touch()
+			tx.reg().Touch()
 		}
 		return nil
 	})

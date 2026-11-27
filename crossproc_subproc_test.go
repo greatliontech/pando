@@ -187,13 +187,13 @@ func TestCrossProcessSubprocessSIGKILLRecovery(t *testing.T) {
 	}
 	_ = cmdW.Wait()
 
-	// Confirm the killed writer left ShrinkSeq odd at [40:48] of <path>.lock,
+	// Confirm the killed writer left ShrinkSeq odd at [40:44] of <path>.lock,
 	// then verify a reader View heals odd ShrinkSeq before any writer runs!
 	lockRaw, err := os.ReadFile(path + ".lock")
 	if err != nil || len(lockRaw) < 48 {
 		t.Fatalf("read <path>.lock after writer SIGKILL: len=%d err=%v", len(lockRaw), err)
 	}
-	if preHeal := binary.NativeEndian.Uint64(lockRaw[40:48]); preHeal&1 == 0 {
+	if preHeal := binary.NativeEndian.Uint32(lockRaw[40:44]); preHeal&1 == 0 {
 		t.Fatalf("ShrinkSeq right after writer SIGKILL = %d, want odd", preHeal)
 	}
 	if err := db.View(func(tx *Tx) error {
@@ -216,7 +216,7 @@ func TestCrossProcessSubprocessSIGKILLRecovery(t *testing.T) {
 	if err != nil || len(lockRaw) < 48 {
 		t.Fatalf("re-read <path>.lock after View heal: len=%d err=%v", len(lockRaw), err)
 	}
-	if postHeal := binary.NativeEndian.Uint64(lockRaw[40:48]); postHeal&1 != 0 || postHeal == 0 {
+	if postHeal := binary.NativeEndian.Uint32(lockRaw[40:44]); postHeal&1 != 0 || postHeal == 0 {
 		t.Fatalf("ShrinkSeq after reader View heal = %d, want non-zero even", postHeal)
 	}
 

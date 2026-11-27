@@ -124,7 +124,7 @@ func TestPublicCursorErrReportsARottenPage(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := db.View(func(tx *Tx) error {
-		raw, ok, err := tx.reg.Get([]byte("t"))
+		raw, ok, err := tx.reg().Get([]byte("t"))
 		if err != nil || !ok {
 			return fmt.Errorf("registry read: %v %v", ok, err)
 		}

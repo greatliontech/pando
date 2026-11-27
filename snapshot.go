@@ -40,11 +40,11 @@ type Snapshot struct {
 // Snapshot pins the newest committed state and returns the handle.
 // Refused, at once, once Close has begun (REQ-reclaim-close-drain).
 func (db *DB) Snapshot() (*Snapshot, error) {
-	gidx, ok := db.gate.enter()
+	mu, gidx, ok := db.gate.enter()
 	if !ok {
 		return nil, ErrClosed
 	}
-	defer db.gate.exit(gidx)
+	defer db.gate.exit(mu)
 	if err := db.p.Faulted(); err != nil {
 		return nil, err
 	}
@@ -56,7 +56,7 @@ func (db *DB) Snapshot() (*Snapshot, error) {
 			}
 			return nil, err
 		}
-		s, stripe, err := db.p.AcquireSharedSnap(slotIdx, db.committed.Store)
+		s, stripe, err := db.p.AcquireSharedSnap(slotIdx, gidx, &db.committed)
 		if err != nil {
 			db.coord.ReleaseReaderSlot(slotIdx)
 			return nil, err
@@ -64,7 +64,7 @@ func (db *DB) Snapshot() (*Snapshot, error) {
 		db.snapGate.Add(1)
 		return &Snapshot{db: db, s: s, stripe: stripe, slotIdx: slotIdx}, nil
 	}
-	s, stripe := pinSnap(&db.committed)
+	s, stripe := pinSnapHint(&db.committed, gidx)
 	db.snapGate.Add(1)
 	return &Snapshot{db: db, s: s, stripe: stripe, slotIdx: -1}, nil
 }

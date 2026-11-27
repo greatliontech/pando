@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/bits"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -49,7 +50,8 @@ type coordHeader struct {
 	MaxReaders      uint32   // [12:16] slot count (>= 1)
 	ReadersDirNonce uint64   // [16:24] non-zero CSPRNG nonce for BSD/macOS reader-slot directory
 	StoreID         [16]byte // [24:40] matches file.Meta.StoreID
-	ShrinkSeq       uint64   // [40:48] odd while writer truncates <path>, even otherwise (atomic)
+	ShrinkSeq       uint32   // [40:44] odd while writer truncates <path>, even otherwise (atomic)
+	HighSlot        uint32   // [44:48] exclusive upper bound on ever-acquired reader slots (atomic, <= MaxReaders)
 	CommittedSeq    uint64   // [48:56] latest durable Meta.Seq published for WaitCommit (atomic)
 	Waiters         uint32   // [56:60] active WaitCommit waiter count (atomic)
 	FutexSeq        uint32   // [60:64] 32-bit wake generation for Linux SYS_FUTEX (atomic)
@@ -108,7 +110,7 @@ type Coordinator struct {
 
 	localMu      sync.Mutex
 	localHeld    []uint64
-	nextSlotHint atomic.Uint64
+	freeSlotHint atomic.Uint32
 
 	// readSyncMu serializes this handle's local observedSeq, cache invalidation,
 	// and liveFileSize refresh across concurrent cross-process readers without
@@ -517,7 +519,7 @@ func tryFastAttachCoordinator(
 		_ = lf.Close()
 		return nil, false, nil
 	}
-	c.ReapStaleReaders()
+	c.reapOnAttach()
 	return c, true, nil
 }
 
@@ -551,7 +553,7 @@ func finishAttachLocked(
 		return nil, err
 	}
 	c.healShrinkSeqLocked()
-	c.ReapStaleReaders()
+	c.reapOnAttach()
 	c.PublishCommit(dseq)
 	return c, nil
 }
@@ -784,8 +786,60 @@ func (c *Coordinator) isClosed() bool {
 
 func (c *Coordinator) healShrinkSeqLocked() {
 	hdr := c.header()
-	if cur := atomic.LoadUint64(&hdr.ShrinkSeq); cur&1 != 0 {
-		atomic.StoreUint64(&hdr.ShrinkSeq, cur+1)
+	if cur := atomic.LoadUint32(&hdr.ShrinkSeq); cur&1 != 0 {
+		atomic.StoreUint32(&hdr.ShrinkSeq, cur+1)
+	}
+}
+
+func (c *Coordinator) slotScanLimit() int {
+	h := atomic.LoadUint32(&c.header().HighSlot)
+	if h > uint32(c.maxReaders) {
+		return c.maxReaders
+	}
+	return int(h)
+}
+
+func (c *Coordinator) raiseHighSlot(need uint32) {
+	hdr := c.header()
+	maxR := uint32(c.maxReaders)
+	if need > maxR {
+		need = maxR
+	}
+	for {
+		cur := atomic.LoadUint32(&hdr.HighSlot)
+		if cur >= need && cur <= maxR {
+			return
+		}
+		target := need
+		if cur <= maxR && cur > target {
+			target = cur
+		}
+		if atomic.CompareAndSwapUint32(&hdr.HighSlot, cur, target) {
+			return
+		}
+	}
+}
+
+// reapOnAttach normalizes an existing sidecar's HighSlot bound and scans all
+// MaxReaders slots in memory once on attach so any dirty or locked slots above
+// an untrusted on-disk HighSlot are either reaped or covered by HighSlot.
+func (c *Coordinator) reapOnAttach() {
+	hdr := c.header()
+	maxR := uint32(c.maxReaders)
+	for {
+		cur := atomic.LoadUint32(&hdr.HighSlot)
+		if cur <= maxR || atomic.CompareAndSwapUint32(&hdr.HighSlot, cur, maxR) {
+			break
+		}
+	}
+	for idx := 0; idx < c.maxReaders; idx++ {
+		sl := c.slot(idx)
+		if atomic.LoadUint64(&sl.Seq) == 0 && atomic.LoadUint64(&sl.Gen)&1 == 0 {
+			continue
+		}
+		if !c.tryReapSingleSlot(idx) {
+			c.raiseHighSlot(uint32(idx + 1))
+		}
 	}
 }
 
@@ -813,12 +867,23 @@ func (c *Coordinator) Drain() error {
 		c.wakeFutex(&hdr.FutexSeq)
 		<-c.drained
 
-		for idx := 0; idx < c.maxReaders; idx++ {
-			if c.isLocalSlotHeld(idx) {
-				c.writeSlot(idx, 0, 0, 0)
-				c.unlockOSSlot(idx)
-				c.releaseLocalSlot(idx)
+		c.localMu.Lock()
+		var leaked []int
+		for w, bitsWord := range c.localHeld {
+			if bitsWord == 0 {
+				continue
 			}
+			c.localHeld[w] = 0
+			for ; bitsWord != 0; bitsWord &= bitsWord - 1 {
+				if idx := (w << 6) + bits.TrailingZeros64(bitsWord); idx < c.maxReaders {
+					leaked = append(leaked, idx)
+				}
+			}
+		}
+		c.localMu.Unlock()
+		for _, idx := range leaked {
+			c.writeSlot(idx, 0, 0, 0)
+			c.unlockOSSlot(idx)
 		}
 
 		if err := munmapCoord(c.m); err != nil {
@@ -932,15 +997,38 @@ func (c *Coordinator) makeWriterRelease() func() {
 	}
 }
 
-func (c *Coordinator) tryClaimLocalSlot(idx int) bool {
-	w, mask := idx>>6, uint64(1)<<(idx&63)
+func (c *Coordinator) claimLocalSlotInRange(from, limit int) int {
+	if from >= limit {
+		return -1
+	}
 	c.localMu.Lock()
 	defer c.localMu.Unlock()
-	if c.localHeld[w]&mask != 0 {
-		return false
+	w := from >> 6
+	avail := ^c.localHeld[w] & (^uint64(0) << uint(from&63))
+	for {
+		if avail != 0 {
+			idx := (w << 6) + bits.TrailingZeros64(avail)
+			if idx >= limit {
+				return -1
+			}
+			c.localHeld[w] |= uint64(1) << uint(idx&63)
+			return idx
+		}
+		w++
+		if (w << 6) >= limit {
+			return -1
+		}
+		avail = ^c.localHeld[w]
 	}
-	c.localHeld[w] |= mask
-	return true
+}
+
+func (c *Coordinator) lowerFreeSlotHint(cand uint32) {
+	for {
+		cur := c.freeSlotHint.Load()
+		if cur <= cand || c.freeSlotHint.CompareAndSwap(cur, cand) {
+			return
+		}
+	}
 }
 
 func (c *Coordinator) releaseLocalSlot(idx int) {
@@ -969,30 +1057,50 @@ func (c *Coordinator) writeSlot(idx int, seq, root, pid uint64) {
 	atomic.StoreUint64(&sl.Gen, odd+1)
 }
 
-// AcquireReaderSlot claims an OS-locked reader slot, returning ErrReadersFull
-// when all MaxReaders slots are held by active readers.
+// AcquireReaderSlot claims the lowest available OS-locked reader slot,
+// returning ErrReadersFull when all MaxReaders slots are held by active readers.
 func (c *Coordinator) AcquireReaderSlot() (int, error) {
 	if !c.enterOp() {
 		return -1, ErrCoordinatorClosed
 	}
 	defer c.exitOp()
-	start := c.nextSlotHint.Add(1) - 1
-	for step := 0; step < c.maxReaders; step++ {
-		idx := int((start + uint64(step)) % uint64(c.maxReaders))
-		if !c.tryClaimLocalSlot(idx) {
-			continue
+
+	hint := int(c.freeSlotHint.Load())
+	if hint >= c.maxReaders {
+		hint = 0
+	}
+	ranges := [2][2]int{{hint, c.maxReaders}, {0, hint}}
+	for pass, r := range ranges {
+		for cur := r[0]; cur < r[1]; {
+			idx := c.claimLocalSlotInRange(cur, r[1])
+			if idx < 0 {
+				break
+			}
+			contended, err := c.tryLockOSSlot(idx)
+			if err != nil {
+				c.releaseLocalSlot(idx)
+				return -1, fmt.Errorf("pager: lock reader slot %d: %w", idx, err)
+			}
+			if contended {
+				c.releaseLocalSlot(idx)
+				cur = idx + 1
+				continue
+			}
+			nextHint := uint32(idx + 1)
+			if pass == 0 {
+				for {
+					prev := c.freeSlotHint.Load()
+					if prev < uint32(hint) || prev >= nextHint || c.freeSlotHint.CompareAndSwap(prev, nextHint) {
+						break
+					}
+				}
+			} else {
+				c.freeSlotHint.Store(nextHint)
+			}
+			c.raiseHighSlot(uint32(idx + 1))
+			c.writeSlot(idx, 0, 0, 0)
+			return idx, nil
 		}
-		contended, err := c.tryLockOSSlot(idx)
-		if err != nil {
-			c.releaseLocalSlot(idx)
-			return -1, fmt.Errorf("pager: lock reader slot %d: %w", idx, err)
-		}
-		if contended {
-			c.releaseLocalSlot(idx)
-			continue
-		}
-		c.writeSlot(idx, 0, 0, 0)
-		return idx, nil
 	}
 	return -1, ErrReadersFull
 }
@@ -1016,6 +1124,7 @@ func (c *Coordinator) ReleaseReaderSlot(slotIdx int) {
 	c.writeSlot(slotIdx, 0, 0, 0)
 	c.unlockOSSlot(slotIdx)
 	c.releaseLocalSlot(slotIdx)
+	c.lowerFreeSlotHint(uint32(slotIdx))
 }
 
 // tryReapSingleSlot probes a non-locally-held slot via c.lockFile (a distinct
@@ -1030,15 +1139,16 @@ func (c *Coordinator) tryReapSingleSlot(idx int) bool {
 	})
 }
 
-// ReapStaleReaders scans non-zero or mid-transition reader slots and clears any
-// whose OS lock was released by kernel process teardown.
+// ReapStaleReaders scans non-zero or mid-transition reader slots up to HighSlot
+// and clears any whose OS lock was released by kernel process teardown.
 func (c *Coordinator) ReapStaleReaders() int {
 	if !c.enterOp() {
 		return 0
 	}
 	defer c.exitOp()
 	reaped := 0
-	for idx := 0; idx < c.maxReaders; idx++ {
+	limit := c.slotScanLimit()
+	for idx := 0; idx < limit; idx++ {
 		sl := c.slot(idx)
 		if atomic.LoadUint64(&sl.Seq) == 0 && atomic.LoadUint64(&sl.Gen)&1 == 0 {
 			continue
@@ -1059,7 +1169,8 @@ func (c *Coordinator) ActiveReaders(dst []ReaderPin, reapLaggingBefore uint64) [
 	}
 	defer c.exitOp()
 
-	for idx := 0; idx < c.maxReaders; idx++ {
+	limit := c.slotScanLimit()
+	for idx := 0; idx < limit; idx++ {
 		sl := c.slot(idx)
 		for spin := 0; ; spin++ {
 			g1 := atomic.LoadUint64(&sl.Gen)
@@ -1109,8 +1220,8 @@ func (c *Coordinator) BeginShrink() {
 	}
 	defer c.exitOp()
 	hdr := c.header()
-	s := atomic.LoadUint64(&hdr.ShrinkSeq)
-	atomic.StoreUint64(&hdr.ShrinkSeq, (s&^1)+1)
+	s := atomic.LoadUint32(&hdr.ShrinkSeq)
+	atomic.StoreUint32(&hdr.ShrinkSeq, (s&^1)+1)
 }
 
 // EndShrink marks the ShrinkSeq seqlock even after truncation completes.
@@ -1135,13 +1246,13 @@ func (c *Coordinator) ReadStabilizedSize(statSize func() (int64, error)) (int64,
 		if c.isClosed() {
 			return 0, ErrCoordinatorClosed
 		}
-		s1 := atomic.LoadUint64(&hdr.ShrinkSeq)
+		s1 := atomic.LoadUint32(&hdr.ShrinkSeq)
 		if s1&1 == 0 {
 			sz, err := statSize()
 			if err != nil {
 				return 0, err
 			}
-			if atomic.LoadUint64(&hdr.ShrinkSeq) == s1 {
+			if atomic.LoadUint32(&hdr.ShrinkSeq) == s1 {
 				return sz, nil
 			}
 		}

@@ -611,14 +611,22 @@ func (sc *Scratch) ensure(c *Config) {
 // trees never retain borrowed page, slab, or caller slices across
 // transactions.
 func (sc *Scratch) ReleasePages() {
-	clear(sc.ents[:cap(sc.ents)])
-	sc.ents = sc.ents[:0]
-	clear(sc.seps[:cap(sc.seps)])
-	sc.seps = sc.seps[:0]
-	clear(sc.msgs[:cap(sc.msgs)])
-	sc.msgs = sc.msgs[:0]
-	clear(sc.merged[:cap(sc.merged)])
-	sc.merged = sc.merged[:0]
+	if cap(sc.ents) > 0 {
+		clear(sc.ents[:cap(sc.ents)])
+		sc.ents = sc.ents[:0]
+	}
+	if cap(sc.seps) > 0 {
+		clear(sc.seps[:cap(sc.seps)])
+		sc.seps = sc.seps[:0]
+	}
+	if cap(sc.msgs) > 0 {
+		clear(sc.msgs[:cap(sc.msgs)])
+		sc.msgs = sc.msgs[:0]
+	}
+	if cap(sc.merged) > 0 {
+		clear(sc.merged[:cap(sc.merged)])
+		sc.merged = sc.merged[:0]
+	}
 }
 
 // groupCap is the group size at which an insert re-groups the page. The

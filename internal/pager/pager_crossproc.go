@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"slices"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/greatliontech/pando/internal/file"
@@ -104,68 +106,88 @@ func (p *Pager) preadSlotsRaw(a, b *[file.EncryptedSlotSize]byte) error {
 	return nil
 }
 
-// readSlotsStable reads Slot A and Slot B from <path> and decodes them via
-// decode, retrying on transient cross-read tears (both when neither slot
-// verifies and when only one slot verifies while the sibling is non-zero, so a
-// concurrent writer tearing the newer slot across two Pread calls can never
-// cause recovery to return the older superseded slot).
+type slotReadScratch struct {
+	a, b, a2, b2 [file.EncryptedSlotSize]byte
+}
+
+var slotReadPool = sync.Pool{
+	New: func() any { return new(slotReadScratch) },
+}
+
+func (p *Pager) decodeDiskSlots(slotA, slotB, key []byte, useKey bool) (file.Meta, int, *file.Cipher, error) {
+	if useKey {
+		return file.RecoverStore(slotA, slotB, key)
+	}
+	m, s, err := file.RecoverWithCipher(slotA, slotB, p.cipher)
+	return m, s, p.cipher, err
+}
+
+// readSlotsStable reads Slot A and Slot B from <path> and decodes them,
+// retrying on transient cross-read tears (both when neither slot verifies and
+// when only one slot verifies while the sibling is non-zero, so a concurrent
+// writer tearing the newer slot across two Pread calls can never cause recovery
+// to return the older superseded slot). When rawOut is non-nil, the stabilized
+// raw Slot A and Slot B envelopes are copied into rawOut[0] and rawOut[1].
 func (p *Pager) readSlotsStable(
-	decode func(slotA, slotB []byte) (file.Meta, int, *file.Cipher, error),
-) (file.Meta, int, *file.Cipher, [file.EncryptedSlotSize]byte, [file.EncryptedSlotSize]byte, error) {
-	var a, b, a2, b2 [file.EncryptedSlotSize]byte
-	if err := p.preadSlotsRaw(&a, &b); err != nil {
-		return file.Meta{}, 0, nil, a, b, err
+	key []byte,
+	useKey bool,
+	rawOut *[2][file.EncryptedSlotSize]byte,
+) (file.Meta, int, *file.Cipher, error) {
+	sc := slotReadPool.Get().(*slotReadScratch)
+	defer func() {
+		*sc = slotReadScratch{}
+		slotReadPool.Put(sc)
+	}()
+	if err := p.preadSlotsRaw(&sc.a, &sc.b); err != nil {
+		return file.Meta{}, 0, nil, err
 	}
 	for attempt := 0; attempt < 32; attempt++ {
-		m, slot, c, err := decode(a[:], b[:])
+		m, slot, c, err := p.decodeDiskSlots(sc.a[:], sc.b[:], key, useKey)
 		if err == nil {
 			if verr := validateRecoveredMeta(m); verr != nil {
-				return file.Meta{}, 0, nil, a, b, verr
+				return file.Meta{}, 0, nil, verr
 			}
-			bothValid := file.SlotEnvelopeValid(a[:]) && file.SlotEnvelopeValid(b[:])
-			untouchedSlotB := slot == 0 && m.Seq == 1 && b == ([file.EncryptedSlotSize]byte{})
+			bothValid := file.SlotEnvelopeValid(sc.a[:]) && file.SlotEnvelopeValid(sc.b[:])
+			untouchedSlotB := slot == 0 && m.Seq == 1 && sc.b == ([file.EncryptedSlotSize]byte{})
 			if !bothValid && !untouchedSlotB {
-				if rerr := p.preadSlotsRaw(&a2, &b2); rerr != nil {
-					return file.Meta{}, 0, nil, a, b, rerr
+				if rerr := p.preadSlotsRaw(&sc.a2, &sc.b2); rerr != nil {
+					return file.Meta{}, 0, nil, rerr
 				}
-				if a != a2 || b != b2 {
-					a, b = a2, b2
+				if sc.a != sc.a2 || sc.b != sc.b2 {
+					sc.a, sc.b = sc.a2, sc.b2
 					continue
 				}
 			}
-			return m, slot, c, a, b, nil
+			if rawOut != nil {
+				rawOut[0], rawOut[1] = sc.a, sc.b
+			}
+			return m, slot, c, nil
 		}
-		if rerr := p.preadSlotsRaw(&a2, &b2); rerr != nil {
-			return file.Meta{}, 0, nil, a, b, rerr
+		if rerr := p.preadSlotsRaw(&sc.a2, &sc.b2); rerr != nil {
+			return file.Meta{}, 0, nil, rerr
 		}
-		if a == a2 && b == b2 {
-			return file.Meta{}, 0, nil, a, b, classifyMetaErr(a[:], b[:], err)
+		if sc.a == sc.a2 && sc.b == sc.b2 {
+			return file.Meta{}, 0, nil, classifyMetaErr(sc.a[:], sc.b[:], err)
 		}
-		a, b = a2, b2
+		sc.a, sc.b = sc.a2, sc.b2
 	}
-	_, _, _, err := decode(a[:], b[:])
-	return file.Meta{}, 0, nil, a, b, classifyMetaErr(a[:], b[:], err)
+	_, _, _, err := p.decodeDiskSlots(sc.a[:], sc.b[:], key, useKey)
+	return file.Meta{}, 0, nil, classifyMetaErr(sc.a[:], sc.b[:], err)
 }
 
 func (p *Pager) readSlotsInitialShared(key []byte) (file.Meta, int, *file.Cipher, error) {
-	m, slot, c, _, _, err := p.readSlotsStable(func(slotA, slotB []byte) (file.Meta, int, *file.Cipher, error) {
-		return file.RecoverStore(slotA, slotB, key)
-	})
-	return m, slot, c, err
+	return p.readSlotsStable(key, true, nil)
 }
 
-func (p *Pager) readDiskSlotsWithCipher() (file.Meta, int, [file.EncryptedSlotSize]byte, [file.EncryptedSlotSize]byte, error) {
-	m, slot, _, a, b, err := p.readSlotsStable(func(slotA, slotB []byte) (file.Meta, int, *file.Cipher, error) {
-		m, s, rerr := file.RecoverWithCipher(slotA, slotB, p.cipher)
-		return m, s, p.cipher, rerr
-	})
+func (p *Pager) readDiskSlotsWithCipher(rawOut *[2][file.EncryptedSlotSize]byte) (file.Meta, int, error) {
+	m, slot, _, err := p.readSlotsStable(nil, false, rawOut)
 	if err != nil {
-		return file.Meta{}, 0, a, b, err
+		return file.Meta{}, 0, err
 	}
 	if p.meta.StoreID != ([file.StoreIDSize]byte{}) && m.StoreID != p.meta.StoreID {
-		return file.Meta{}, 0, a, b, fmt.Errorf("%w: store identity changed underneath open handle", node.ErrStructure)
+		return file.Meta{}, 0, fmt.Errorf("%w: store identity changed underneath open handle", node.ErrStructure)
 	}
-	return m, slot, a, b, nil
+	return m, slot, nil
 }
 
 // ReadDurableSeq re-reads the store's durable Meta.Seq directly from <path>,
@@ -174,7 +196,7 @@ func (p *Pager) ReadDurableSeq() (uint64, error) {
 	if err := p.Faulted(); err != nil {
 		return 0, err
 	}
-	m, _, _, _, err := p.readDiskSlotsWithCipher()
+	m, _, err := p.readDiskSlotsWithCipher(nil)
 	if err != nil {
 		return 0, err
 	}
@@ -187,13 +209,13 @@ func (p *Pager) stabilizeReaderMeta(coord *Coordinator, slotIdx int) (file.Meta,
 	// before m1 is published, while MaintStates/SweepLeaked treats Root=0 as an
 	// empty registry without walking any unverified page ID.
 	coord.PublishReaderSlot(slotIdx, 1, 0)
-	m1, slot1, _, _, err := p.readDiskSlotsWithCipher()
+	m1, slot1, err := p.readDiskSlotsWithCipher(nil)
 	if err != nil {
 		return file.Meta{}, 0, err
 	}
 	for {
 		coord.PublishReaderSlot(slotIdx, m1.Seq, node.UnitID(m1.Root))
-		m2, slot2, _, _, err := p.readDiskSlotsWithCipher()
+		m2, slot2, err := p.readDiskSlotsWithCipher(nil)
 		if err != nil {
 			return file.Meta{}, 0, err
 		}
@@ -447,7 +469,7 @@ func (p *Pager) openCrossProcess(path string, copts CoordinatorOptions, key []by
 			return werr
 		}
 		defer relW()
-		m, slot, _, _, err = p.readDiskSlotsWithCipher()
+		m, slot, err = p.readDiskSlotsWithCipher(nil)
 		if err != nil {
 			return err
 		}
@@ -471,6 +493,7 @@ func (p *Pager) openCrossProcess(path string, copts CoordinatorOptions, key []by
 	p.meta = m
 	p.lastSlot = slot
 	p.highWater = node.UnitID(m.HighWater)
+	p.presizeVerified(p.highWater)
 	p.frozen = p.highWater
 	p.anchor = m.Seq
 	p.anchorMeta = m
@@ -509,7 +532,7 @@ func (p *Pager) Coordinator() *Coordinator { return p.coord }
 // under the ShrinkSeq seqlock, clears verification and plaintext caches when
 // Meta.Seq advances past this handle's prior observedSeq, and returns a pinned
 // *Snap over the persistent mapping without remapping.
-func (p *Pager) AcquireSharedSnap(slotIdx int, storeCommitted func(*Snap)) (*Snap, int, error) {
+func (p *Pager) AcquireSharedSnap(slotIdx, hint int, committed *atomic.Pointer[Snap]) (*Snap, int, error) {
 	m, _, err := p.stabilizeReaderMeta(p.coord, slotIdx)
 	if err != nil {
 		return nil, 0, err
@@ -530,6 +553,7 @@ func (p *Pager) AcquireSharedSnap(slotIdx int, storeCommitted func(*Snap)) (*Sna
 	if m.Seq > p.coord.observedSeq {
 		p.pageVerified.clearAll()
 		p.runVerified.clearAll()
+		p.presizeVerified(node.UnitID(m.HighWater))
 		p.ClearPlainCache()
 		p.coord.observedSeq = m.Seq
 	}
@@ -539,20 +563,20 @@ func (p *Pager) AcquireSharedSnap(slotIdx int, storeCommitted func(*Snap)) (*Sna
 
 	for _, sn := range p.snaps {
 		if sn.meta.Seq == m.Seq {
-			stripe := sn.Acquire()
-			if m.Seq == p.coord.observedSeq && storeCommitted != nil {
-				storeCommitted(sn)
+			stripe := sn.AcquireHint(hint)
+			if m.Seq == p.coord.observedSeq && committed != nil {
+				committed.Store(sn)
 			}
 			return sn, stripe, nil
 		}
 	}
 
 	s := p.newSnapForMeta(m)
-	stripe := s.Acquire()
+	stripe := s.AcquireHint(hint)
 	if m.Seq >= p.coord.observedSeq {
 		p.snaps = append(p.snaps, s)
-		if storeCommitted != nil {
-			storeCommitted(s)
+		if committed != nil {
+			committed.Store(s)
 		}
 		return s, stripe, nil
 	}
@@ -569,8 +593,9 @@ func (p *Pager) AcquireSharedSnap(slotIdx int, storeCommitted func(*Snap)) (*Sna
 // writing back and barriering any un-synced adopted meta slot
 // (REQ-format-adopted-meta), adopting any newer peer commit, reloading the
 // RPL, resetting local allocSeqs/caches/packed state, and refreshing fileSize.
-func (p *Pager) SyncFromDiskForWrite(storeCommitted func(*Snap)) (adopted bool, err error) {
-	m, slot, a, b, err := p.readDiskSlotsWithCipher()
+func (p *Pager) SyncFromDiskForWrite(committed *atomic.Pointer[Snap]) (adopted bool, err error) {
+	var raw [2][file.EncryptedSlotSize]byte
+	m, slot, err := p.readDiskSlotsWithCipher(&raw)
 	if err != nil {
 		return false, err
 	}
@@ -583,7 +608,7 @@ func (p *Pager) SyncFromDiskForWrite(storeCommitted func(*Snap)) (adopted bool, 
 
 	if m.Seq == p.meta.Seq {
 		if !p.adoptedSynced {
-			if err := p.writeBackAdoptedSlot(a[:], b[:], slot); err != nil {
+			if err := p.writeBackAdoptedSlot(raw[0][:], raw[1][:], slot); err != nil {
 				return false, p.setFault(err)
 			}
 			p.adoptedSynced = true
@@ -597,7 +622,7 @@ func (p *Pager) SyncFromDiskForWrite(storeCommitted func(*Snap)) (adopted bool, 
 
 	// A peer writer committed newer state: write back and barrier the adopted
 	// slot before building on top of it (REQ-format-adopted-meta).
-	if err := p.writeBackAdoptedSlot(a[:], b[:], slot); err != nil {
+	if err := p.writeBackAdoptedSlot(raw[0][:], raw[1][:], slot); err != nil {
 		return false, p.setFault(err)
 	}
 	p.adoptedSynced = true
@@ -625,11 +650,12 @@ func (p *Pager) SyncFromDiskForWrite(storeCommitted func(*Snap)) (adopted bool, 
 
 	p.pageVerified.clearAll()
 	p.runVerified.clearAll()
+	p.presizeVerified(p.highWater)
 	p.ClearPlainCache()
 
 	p.loadRPL()
 	p.listedUnits.Store(p.sumListed())
 	p.evalAllocTracking()
-	p.SnapshotPublish(storeCommitted)
+	p.SnapshotPublish(committed)
 	return true, nil
 }

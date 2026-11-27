@@ -4,23 +4,31 @@ import (
 	"fmt"
 	"math"
 	"sync"
+	"sync/atomic"
 
 	"github.com/greatliontech/pando/internal/file"
 	"github.com/greatliontech/pando/internal/node"
 )
 
 const (
-	plainCacheShards    = 16
-	plainCacheShardBits = 4
+	plainCacheShards     = 16
+	plainCacheShardBits  = 4
+	plainShardBuckets    = 512
+	plainShardBucketBits = 9
 	// plainCacheShardCap bounds each shard to 4 MiB (64 MiB total across 16 shards).
 	plainCacheShardCap = 4 << 20
 )
 
-type plainEntry struct {
+// plainNode is an immutable entry in a plainShard hash bucket chain.
+// Once published into sh.buckets[bkt], none of its fields (including next and
+// buf) are ever mutated, allowing 100% lock-free concurrent readers.
+type plainNode struct {
+	id     node.UnitID
 	units  uint32
 	isBody bool
 	gen    uint64
-	buf    []byte // strictly immutable once published into plainCache
+	buf    []byte
+	next   *plainNode
 }
 
 type plainRingItem struct {
@@ -29,21 +37,22 @@ type plainRingItem struct {
 }
 
 type plainShard struct {
-	mu    sync.RWMutex
-	m     map[node.UnitID]plainEntry
-	ring  []plainRingItem
-	head  int
-	bytes int
-	gen   uint64
-	_     [64]byte // pad shards onto distinct cache lines
+	buckets [plainShardBuckets]atomic.Pointer[plainNode]
+	count   atomic.Int64
+	mu      sync.Mutex
+	ring    []plainRingItem
+	head    int
+	bytes   int
+	gen     uint64
+	_       [64]byte // pad shards onto distinct cache lines
 }
 
 // plainCache caches decrypted, authenticated immutable frame and overflow-body
-// slices across views on encrypted stores. Because cached slices are never
-// mutated or pooled after insertion, evicting an entry under memory pressure
-// never invalidates slices already borrowed by active View or Snapshot callers.
-// Unit reallocation invalidates entries only after ReclaimFloor has passed the
-// prior version's RetireSeq.
+// slices across views on encrypted stores. Because cached slices and bucket
+// nodes are never mutated or pooled after insertion, evicting an entry under
+// memory pressure never invalidates slices already borrowed by active View or
+// Snapshot callers. Unit reallocation invalidates entries only after
+// ReclaimFloor has passed the prior version's RetireSeq.
 type plainCache struct {
 	shards [plainCacheShards]plainShard
 }
@@ -72,49 +81,119 @@ func newPlainCache() *plainCache {
 	return &plainCache{}
 }
 
-func (c *plainCache) shard(id node.UnitID) *plainShard {
-	// Fibonacci hash avoids power-of-two node-alignment clustering across shards.
-	idx := (uint64(id) * 0x9e3779b97f4a7c15) >> (64 - plainCacheShardBits)
-	return &c.shards[idx]
+func plainSlotCoords(id node.UnitID) (shardIdx, bkt uint64) {
+	// Fibonacci hash avoids power-of-two node-alignment clustering across
+	// both shard selection (top 4 bits) and bucket selection (next 9 bits).
+	h := uint64(id) * 0x9e3779b97f4a7c15
+	shardIdx = h >> (64 - plainCacheShardBits)
+	bkt = (h >> (64 - plainCacheShardBits - plainShardBucketBits)) & (plainShardBuckets - 1)
+	return shardIdx, bkt
+}
+
+func (sh *plainShard) lookup(bkt uint64, id node.UnitID) *plainNode {
+	for p := sh.buckets[bkt].Load(); p != nil; p = p.next {
+		if p.id == id {
+			return p
+		}
+	}
+	return nil
+}
+
+func (sh *plainShard) hasGenLocked(id node.UnitID, gen uint64) bool {
+	_, bkt := plainSlotCoords(id)
+	p := sh.lookup(bkt, id)
+	return p != nil && p.gen == gen
+}
+
+func (sh *plainShard) unlinkLocked(bkt uint64, id node.UnitID, matchGen bool, gen uint64) *plainNode {
+	head := sh.buckets[bkt].Load()
+	for p := head; p != nil; p = p.next {
+		if p.id != id {
+			continue
+		}
+		if matchGen && p.gen != gen {
+			return nil
+		}
+		if p == head {
+			sh.buckets[bkt].Store(p.next)
+		} else {
+			var newHead, tail *plainNode
+			for cur := head; cur != p; cur = cur.next {
+				cp := &plainNode{
+					id:     cur.id,
+					units:  cur.units,
+					isBody: cur.isBody,
+					gen:    cur.gen,
+					buf:    cur.buf,
+				}
+				if newHead == nil {
+					newHead = cp
+				} else {
+					tail.next = cp
+				}
+				tail = cp
+			}
+			tail.next = p.next
+			sh.buckets[bkt].Store(newHead)
+		}
+		sh.bytes -= len(p.buf)
+		sh.count.Add(-1)
+		return p
+	}
+	return nil
 }
 
 func (c *plainCache) get(first node.UnitID, units int, isBody bool) []byte {
 	if c == nil {
 		return nil
 	}
-	sh := c.shard(first)
-	sh.mu.RLock()
-	ent, ok := sh.m[first]
-	sh.mu.RUnlock()
-	if ok && ent.units == uint32(units) && ent.isBody == isBody {
-		return ent.buf
+	shIdx, bkt := plainSlotCoords(first)
+	for p := c.shards[shIdx].buckets[bkt].Load(); p != nil; p = p.next {
+		if p.id == first {
+			if p.units == uint32(units) && p.isBody == isBody {
+				return p.buf
+			}
+			return nil
+		}
 	}
 	return nil
 }
 
 func (c *plainCache) put(first node.UnitID, units int, isBody bool, buf []byte) []byte {
+	buf = buf[:len(buf):len(buf)]
 	if c == nil || len(buf) > plainCacheShardCap {
 		return buf
 	}
-	sh := c.shard(first)
+	shIdx, bkt := plainSlotCoords(first)
+	sh := &c.shards[shIdx]
+	if ent := sh.lookup(bkt, first); ent != nil && ent.units == uint32(units) && ent.isBody == isBody {
+		return ent.buf
+	}
+	return c.putNode(sh, bkt, &plainNode{
+		id:     first,
+		units:  uint32(units),
+		isBody: isBody,
+		buf:    buf,
+	})
+}
+
+func (c *plainCache) putNode(sh *plainShard, bkt uint64, nd *plainNode) []byte {
 	sh.mu.Lock()
 	defer sh.mu.Unlock()
 
-	if ent, ok := sh.m[first]; ok {
-		if ent.units == uint32(units) && ent.isBody == isBody {
+	if ent := sh.lookup(bkt, nd.id); ent != nil {
+		if ent.units == nd.units && ent.isBody == nd.isBody {
 			return ent.buf
 		}
-		sh.bytes -= len(ent.buf)
-		delete(sh.m, first)
+		sh.unlinkLocked(bkt, nd.id, false, 0)
 	}
-	for sh.bytes+len(buf) > plainCacheShardCap && sh.head < len(sh.ring) {
+	for sh.bytes+len(nd.buf) > plainCacheShardCap && sh.head < len(sh.ring) {
 		v := sh.ring[sh.head]
 		sh.head++
-		if cur, ok := sh.m[v.id]; ok && cur.gen == v.gen {
-			sh.bytes -= len(cur.buf)
-			delete(sh.m, v.id)
-		}
+		_, evBkt := plainSlotCoords(v.id)
+		sh.unlinkLocked(evBkt, v.id, true, v.gen)
 	}
+	live := int(sh.count.Load())
 	if sh.head > 1024 && sh.head*2 >= len(sh.ring) {
 		rem := copy(sh.ring, sh.ring[sh.head:])
 		clear(sh.ring[rem:])
@@ -123,13 +202,13 @@ func (c *plainCache) put(first node.UnitID, units int, isBody bool, buf []byte) 
 	} else if sh.head == len(sh.ring) {
 		sh.ring = sh.ring[:0]
 		sh.head = 0
-	} else if active := len(sh.ring) - sh.head; active > max(2*len(sh.m), 1024) {
-		// Reclaim-driven invalidations delete from sh.m without advancing
+	} else if active := len(sh.ring) - sh.head; active > max(2*live, 1024) {
+		// Reclaim-driven invalidations unlink bucket nodes without advancing
 		// sh.head; compact dead ring slots when stale tombstones dominate
 		// even while sh.bytes stays below plainCacheShardCap.
 		kept := 0
 		for _, v := range sh.ring[sh.head:] {
-			if cur, ok := sh.m[v.id]; ok && cur.gen == v.gen {
+			if sh.hasGenLocked(v.id, v.gen) {
 				sh.ring[kept] = v
 				kept++
 			}
@@ -138,19 +217,14 @@ func (c *plainCache) put(first node.UnitID, units int, isBody bool, buf []byte) 
 		sh.ring = sh.ring[:kept]
 		sh.head = 0
 	}
-	if sh.m == nil {
-		sh.m = make(map[node.UnitID]plainEntry, 64)
-	}
 	sh.gen++
-	sh.m[first] = plainEntry{
-		units:  uint32(units),
-		isBody: isBody,
-		gen:    sh.gen,
-		buf:    buf,
-	}
-	sh.bytes += len(buf)
-	sh.ring = append(sh.ring, plainRingItem{id: first, gen: sh.gen})
-	return buf
+	nd.gen = sh.gen
+	nd.next = sh.buckets[bkt].Load()
+	sh.buckets[bkt].Store(nd)
+	sh.bytes += len(nd.buf)
+	sh.count.Add(1)
+	sh.ring = append(sh.ring, plainRingItem{id: nd.id, gen: sh.gen})
+	return nd.buf
 }
 
 // ClearPlainCache evicts all cached decrypted frames and overflow bodies.
@@ -161,11 +235,20 @@ func (p *Pager) ClearPlainCache() {
 	for i := range p.plainCache.shards {
 		sh := &p.plainCache.shards[i]
 		sh.mu.Lock()
-		clear(sh.m)
-		clear(sh.ring)
-		sh.ring = sh.ring[:0]
-		sh.head = 0
-		sh.bytes = 0
+		if sh.count.Load() > 0 {
+			for b := range sh.buckets {
+				if sh.buckets[b].Load() != nil {
+					sh.buckets[b].Store(nil)
+				}
+			}
+			sh.count.Store(0)
+		}
+		if len(sh.ring) > 0 || sh.head != 0 || sh.bytes != 0 {
+			clear(sh.ring)
+			sh.ring = sh.ring[:0]
+			sh.head = 0
+			sh.bytes = 0
+		}
 		sh.mu.Unlock()
 	}
 }
@@ -176,33 +259,47 @@ func (p *Pager) PlainCacheEntries() int {
 	if p.plainCache == nil {
 		return 0
 	}
-	n := 0
+	var n int64
 	for i := range p.plainCache.shards {
-		sh := &p.plainCache.shards[i]
-		sh.mu.RLock()
-		n += len(sh.m)
-		sh.mu.RUnlock()
+		n += p.plainCache.shards[i].count.Load()
 	}
-	return n
+	return int(n)
 }
 
-func (c *plainCache) invalidate(id node.UnitID) {
-	if c == nil {
+func (c *plainCache) invalidateDirty(dirty map[node.UnitID][]byte) {
+	if c == nil || len(dirty) == 0 {
 		return
 	}
-	sh := c.shard(id)
-	sh.mu.RLock()
-	_, ok := sh.m[id]
-	sh.mu.RUnlock()
-	if !ok {
+	var hitMask uint16
+	for id := range dirty {
+		shIdx, bkt := plainSlotCoords(id)
+		if hitMask&(1<<shIdx) != 0 {
+			continue
+		}
+		if c.shards[shIdx].lookup(bkt, id) != nil {
+			hitMask |= 1 << shIdx
+		}
+	}
+	if hitMask == 0 {
 		return
 	}
-	sh.mu.Lock()
-	if old, ok := sh.m[id]; ok {
-		sh.bytes -= len(old.buf)
-		delete(sh.m, id)
+	for idx := range plainCacheShards {
+		if hitMask&(1<<idx) == 0 {
+			continue
+		}
+		sh := &c.shards[idx]
+		sh.mu.Lock()
+		if sh.count.Load() > 0 {
+			for id := range dirty {
+				shIdx, bkt := plainSlotCoords(id)
+				if shIdx != uint64(idx) {
+					continue
+				}
+				sh.unlinkLocked(bkt, id, false, 0)
+			}
+		}
+		sh.mu.Unlock()
 	}
-	sh.mu.Unlock()
 }
 
 func sliceCommitted(m []byte, first, hw node.UnitID, n int, fsize, live int64) []byte {

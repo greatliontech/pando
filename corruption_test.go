@@ -49,7 +49,7 @@ func TestCorruptionVerdictsReachThePublicSentinel(t *testing.T) {
 		}
 		// The root as the commit stamped it, read after the update.
 		if err := db.View(func(tx *Tx) error {
-			raw, ok, err := tx.reg.Get([]byte("t"))
+			raw, ok, err := tx.reg().Get([]byte("t"))
 			if err != nil || !ok {
 				return fmt.Errorf("registry read: %v %v", ok, err)
 			}
@@ -277,7 +277,7 @@ func TestCorruptionVerdictsReachThePublicSentinel(t *testing.T) {
 		if err := db.Update(func(tx *Tx) error {
 			bad := plantedRecord()
 			bad.Policy = tree.PolicyFence // a policy on a plain branch: undecodable
-			return tx.reg.Put([]byte("bad"), tree.EncodeRegRecord(bad))
+			return tx.reg().Put([]byte("bad"), tree.EncodeRegRecord(bad))
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -347,7 +347,7 @@ func TestReadsOverAPageRottedAfterOpenAreAVerdict(t *testing.T) {
 			t.Fatal(err)
 		}
 		if err := db.View(func(tx *Tx) error {
-			raw, ok, err := tx.reg.Get([]byte("t"))
+			raw, ok, err := tx.reg().Get([]byte("t"))
 			if err != nil || !ok {
 				return fmt.Errorf("registry read: %v %v", ok, err)
 			}
@@ -415,7 +415,7 @@ func writesOverARottedLeaf(t *testing.T, opt Options, kind error, named string) 
 		t.Fatal(err)
 	}
 	if err := db.View(func(tx *Tx) error {
-		raw, ok, err := tx.reg.Get([]byte("t"))
+		raw, ok, err := tx.reg().Get([]byte("t"))
 		if err != nil || !ok {
 			return fmt.Errorf("registry read: %v %v", ok, err)
 		}
@@ -496,7 +496,7 @@ func longerReferenceFixture(t *testing.T, db *DB, path string) (root uint64, big
 		t.Fatal(err)
 	}
 	if err := db.View(func(tx *Tx) error {
-		raw, ok, err := tx.reg.Get([]byte("t"))
+		raw, ok, err := tx.reg().Get([]byte("t"))
 		if err != nil || !ok {
 			return fmt.Errorf("registry read: %v %v", ok, err)
 		}
@@ -587,7 +587,7 @@ func branchRoot(t *testing.T, db *DB, name string, keys int) uint64 {
 	}
 	var root uint64
 	if err := db.View(func(tx *Tx) error {
-		raw, ok, err := tx.reg.Get([]byte(name))
+		raw, ok, err := tx.reg().Get([]byte(name))
 		if err != nil || !ok {
 			return fmt.Errorf("registry read: %v %v", ok, err)
 		}
@@ -663,7 +663,7 @@ func TestRetiringWalksJudgeAFrameRottedAfterOpen(t *testing.T) {
 			// b's root as a's.
 			var c0 node.UnitID
 			if err := db.View(func(tx *Tx) error {
-				raw, _, err := tx.reg.Get([]byte("a"))
+				raw, _, err := tx.reg().Get([]byte("a"))
 				if err != nil {
 					return err
 				}
@@ -727,7 +727,7 @@ func chainOf(t *testing.T, db *DB, name string, want int) []node.UnitID {
 		}
 		var chain []node.UnitID
 		if err := db.View(func(tx *Tx) error {
-			raw, ok, err := tx.reg.Get([]byte(name))
+			raw, ok, err := tx.reg().Get([]byte(name))
 			if err != nil || !ok {
 				return fmt.Errorf("registry read: %v %v", ok, err)
 			}
@@ -857,7 +857,7 @@ func treeRoot(t *testing.T, db *DB, name string) node.UnitID {
 	t.Helper()
 	var root node.UnitID
 	if err := db.View(func(tx *Tx) error {
-		raw, ok, err := tx.reg.Get([]byte(name))
+		raw, ok, err := tx.reg().Get([]byte(name))
 		if err != nil || !ok {
 			return fmt.Errorf("registry read: %v %v", ok, err)
 		}
@@ -961,7 +961,7 @@ func TestRangeDeleteRootCollapseJudgesThePromotedPage(t *testing.T) {
 	}
 	var cfg node.Config
 	if err := db.View(func(tx *Tx) error {
-		raw, _, err := tx.reg.Get([]byte("a"))
+		raw, _, err := tx.reg().Get([]byte("a"))
 		if err != nil {
 			return err
 		}
@@ -1079,7 +1079,7 @@ func TestScrubContinuesPastAMalformedBranch(t *testing.T) {
 	}
 	var cfg node.Config
 	if err := db.View(func(tx *Tx) error {
-		raw, _, err := tx.reg.Get([]byte("a"))
+		raw, _, err := tx.reg().Get([]byte("a"))
 		if err != nil {
 			return err
 		}
@@ -1453,7 +1453,7 @@ func TestScrubRejectsMalformedFramesBeforeChasingUntrustedPointers(t *testing.T)
 		var b1 node.UnitID
 		var b1Kids int
 		if err := db.View(func(tx *Tx) error {
-			raw, _, err := tx.reg.Get([]byte("t"))
+			raw, _, err := tx.reg().Get([]byte("t"))
 			if err != nil {
 				return err
 			}
@@ -1510,7 +1510,7 @@ func TestScrubRejectsMalformedFramesBeforeChasingUntrustedPointers(t *testing.T)
 			t.Fatal(err)
 		}
 		if err := db.View(func(tx *Tx) error {
-			raw, _, err := tx.reg.Get([]byte("t"))
+			raw, _, err := tx.reg().Get([]byte("t"))
 			if err != nil {
 				return err
 			}

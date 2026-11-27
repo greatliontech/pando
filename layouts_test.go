@@ -43,7 +43,7 @@ func TestLayoutNamesPersistTheirPageType(t *testing.T) {
 				t.Fatal(err)
 			}
 			if err := db.View(func(tx *Tx) error {
-				raw, ok, err := tx.reg.Get([]byte(name))
+				raw, ok, err := tx.reg().Get([]byte(name))
 				if err != nil || !ok {
 					return fmt.Errorf("registry read of %s: %v %v", name, ok, err)
 				}
@@ -98,7 +98,7 @@ func TestUnknownLayoutByteIsCorrupt(t *testing.T) {
 	}
 	if err := db.Update(func(tx *Tx) error {
 		for name, rec := range cases {
-			if err := tx.reg.Put([]byte(name), tree.EncodeRegRecord(rec)); err != nil {
+			if err := tx.reg().Put([]byte(name), tree.EncodeRegRecord(rec)); err != nil {
 				return err
 			}
 		}

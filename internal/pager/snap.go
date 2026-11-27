@@ -71,7 +71,13 @@ type pinStripe struct {
 // live on a third stripe; paired on one stripe, no stripe a scan
 // reads is ever below zero. Safe for any goroutine.
 func (s *Snap) Acquire() int {
-	i := int(rand.Uint64() & (pinStripes - 1))
+	return s.AcquireHint(int(rand.Uint64()))
+}
+
+// AcquireHint pins the snapshot using hint to pick the stripe without drawing
+// fresh entropy; Release must receive the returned stripe.
+func (s *Snap) AcquireHint(hint int) int {
+	i := hint & (pinStripes - 1)
 	s.refs[i].v.Add(1)
 	return i
 }
@@ -135,7 +141,11 @@ func (p *Pager) newSnapForMeta(m file.Meta) *Snap {
 	}
 }
 
-func (p *Pager) SnapshotPublish(store func(*Snap)) *Snap {
+func (p *Pager) SnapshotPublish(dst *atomic.Pointer[Snap]) *Snap {
+	return p.snapshotPublish(dst, nil)
+}
+
+func (p *Pager) snapshotPublish(dst *atomic.Pointer[Snap], hook func(*Snap)) *Snap {
 	if p.coord != nil {
 		p.coord.readSyncMu.Lock()
 		defer p.coord.readSyncMu.Unlock()
@@ -148,15 +158,21 @@ func (p *Pager) SnapshotPublish(store func(*Snap)) *Snap {
 	p.drainSnapsLocked()
 	if n := len(p.snaps); n > 0 && p.snaps[n-1].meta.Seq == p.meta.Seq {
 		s := p.snaps[n-1]
-		if store != nil {
-			store(s)
+		if dst != nil {
+			dst.Store(s)
+		}
+		if hook != nil {
+			hook(s)
 		}
 		return s
 	}
 	s := p.newSnapForMeta(p.meta)
 	p.snaps = append(p.snaps, s)
-	if store != nil {
-		store(s)
+	if dst != nil {
+		dst.Store(s)
+	}
+	if hook != nil {
+		hook(s)
 	}
 	return s
 }

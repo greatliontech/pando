@@ -41,7 +41,7 @@ func rottedChildFixture(t *testing.T, db *DB, path string) (root, child, bRoot n
 		t.Fatal(err)
 	}
 	if err := db.View(func(tx *Tx) error {
-		raw, _, err := tx.reg.Get([]byte("a"))
+		raw, _, err := tx.reg().Get([]byte("a"))
 		if err != nil {
 			return err
 		}
@@ -432,7 +432,7 @@ func TestLenientDropArmsTheSweepOnAZeroUnitFault(t *testing.T) {
 	root := treeRoot(t, db, "a")
 	var child node.UnitID
 	if err := db.View(func(tx *Tx) error {
-		raw, _, err := tx.reg.Get([]byte("a"))
+		raw, _, err := tx.reg().Get([]byte("a"))
 		if err != nil {
 			return err
 		}
@@ -533,7 +533,7 @@ func TestLenientDropSettleCommitsWhenNothingLeaked(t *testing.T) {
 	root := node.UnitID(branchRoot(t, db, "a", 3000))
 	var child node.UnitID
 	if err := db.View(func(tx *Tx) error {
-		raw, _, err := tx.reg.Get([]byte("a"))
+		raw, _, err := tx.reg().Get([]byte("a"))
 		if err != nil {
 			return err
 		}

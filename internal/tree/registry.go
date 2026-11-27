@@ -129,7 +129,16 @@ func DecodeRegRecord(b []byte) (RegRecord, error) {
 // interleaved leaves and plain branches (small hot tree, full keys),
 // no version suffix, single-unit 4 KiB frames.
 func RegistryConfig(checksums, encrypted bool) node.Config {
-	return node.Config{PageSize: node.UnitSize, GroupTarget: 16, Checksums: checksums, Encrypted: encrypted}
+	cfg := node.Config{
+		PageSize:    node.UnitSize,
+		GroupTarget: 16,
+		LeafType:    node.PageLeafInterleaved,
+		BranchType:  node.PageBranchPlain,
+		Checksums:   checksums,
+		Encrypted:   encrypted,
+	}
+	cfg.InlineT = node.DeriveInlineT(&cfg)
+	return cfg
 }
 
 // RegistryLayouts are the registry tree's bound layouts.

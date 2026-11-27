@@ -612,6 +612,7 @@ func open(path string, opt Options, fresh bool) (_ *Pager, err error) {
 		return nil, err
 	}
 	p.applyOpenHints()
+	p.presizeVerified(p.highWater)
 	p.frozen = p.highWater
 	// The recovered meta is durable by construction: it is the anchor
 	// until a commit advances it. A created store's seq-0 state names
@@ -825,6 +826,13 @@ type batchAlloc struct {
 	extHead bool // true when first is a 0x06 overflow head followed by n-1 follower units
 }
 
+func (p *Pager) presizeVerified(units node.UnitID) {
+	if p.checksums {
+		p.pageVerified.presize(units)
+		p.runVerified.presize(units)
+	}
+}
+
 // place picks n consecutive unit ids: reuse first (pulling eligible
 // runs from the log on demand), high water otherwise. The one
 // placement policy serves the serial path, the window path, and the
@@ -837,6 +845,7 @@ func (p *Pager) place(n int) (node.UnitID, bool) {
 	p.mFrontierAllocs++
 	id := p.highWater
 	p.highWater += node.UnitID(n)
+	p.presizeVerified(p.highWater)
 	return id, false
 }
 
@@ -928,6 +937,7 @@ func (p *Pager) ReusedUnits() uint64 { return p.reusedUnits }
 func (p *Pager) allocFresh(n int) (node.UnitID, []byte) {
 	id := p.highWater
 	p.highWater += node.UnitID(n)
+	p.presizeVerified(p.highWater)
 	return id, p.register(id, n, 1, false, nil)
 }
 
@@ -1037,9 +1047,10 @@ func (p *Pager) registerRun(id node.UnitID, n, frame int, reused bool, buf []byt
 	for i := 0; i < n; i++ {
 		pid := id + node.UnitID(i)
 		p.dirty[pid] = buf[i*UnitSize : (i+1)*UnitSize : n*UnitSize]
-		p.pageVerified.clear(pid)
-		p.runVerified.clear(pid)
-		p.plainCache.invalidate(pid)
+		if p.checksums {
+			p.pageVerified.clear(pid)
+			p.runVerified.clear(pid)
+		}
 		if window {
 			p.winPages[pid] = struct{}{}
 		}
@@ -1546,15 +1557,32 @@ func (p *Pager) Commit(root node.UnitID) error {
 		}
 		slices.Sort(ids)
 		p.commitIDs = ids[:0]
-		for _, id := range ids {
+		for i := 0; i < len(ids); {
+			id := ids[i]
 			if _, w := p.winPages[id]; w {
+				i++
 				continue
 			}
-			b := p.dirty[id]
-			if err := p.pwrite(b, int64(id)*UnitSize); err != nil {
+			b0 := p.dirty[id]
+			full := b0[:cap(b0)]
+			units := 1
+			for i+units < len(ids) && ids[i+units] == id+node.UnitID(units) && units*UnitSize < len(full) {
+				nid := ids[i+units]
+				if _, w := p.winPages[nid]; w {
+					break
+				}
+				nb := p.dirty[nid]
+				if len(nb) != UnitSize || &nb[0] != &full[units*UnitSize] {
+					break
+				}
+				units++
+			}
+			wb := full[:units*UnitSize]
+			if err := p.pwrite(wb, int64(id)*UnitSize); err != nil {
 				return err
 			}
-			p.writtenBytes.Add(uint64(len(b)))
+			p.writtenBytes.Add(uint64(len(wb)))
+			i += units
 		}
 		// Windows close — digests stamped, protection back to read-only —
 		// before the data barrier and before either publication path below.
@@ -2156,11 +2184,6 @@ func (p *Pager) finishPublish() {
 		p.pendingReleased += p.stagedReleased
 		p.stagedShrink, p.stagedReleased = 0, 0
 	}
-	if p.plainCache != nil {
-		for id := range p.dirty {
-			p.plainCache.invalidate(id)
-		}
-	}
 	if p.checksums {
 		// Exempt followers get marked too — harmless (nothing calls
 		// Verify on a follower; the mark only rides that
@@ -2192,17 +2215,43 @@ func (p *Pager) encStageBuf(nBytes int) []byte {
 }
 
 // sealAndWriteEncrypted seals all batch frames and overflow runs from clean
-// plaintext in p.dirty into staging buffers and writes 4 KiB units in strictly
-// ascending unit order without modifying p.dirty in place.
+// plaintext in p.dirty into staging buffers and writes contiguous runs in
+// strictly ascending unit order without modifying p.dirty in place.
 func (p *Pager) sealAndWriteEncrypted() error {
+	if p.plainCache != nil {
+		defer p.plainCache.invalidateDirty(p.dirty)
+	}
 	allocs := append(p.commitAllocs[:0], p.batchAllocs...)
 	slices.SortFunc(allocs, func(a, b batchAlloc) int {
 		return cmp.Compare(a.first, b.first)
 	})
 	p.commitAllocs = allocs[:0]
 
+	const maxStageUnits = node.MaxPageSize / UnitSize
+	stage := p.encStageBuf(node.MaxPageSize)
+	var (
+		stagedStart node.UnitID
+		stagedUnits int
+	)
+	flushStaged := func() error {
+		if stagedUnits == 0 {
+			return nil
+		}
+		nBytes := stagedUnits * UnitSize
+		if err := p.pwrite(stage[:nBytes], int64(stagedStart)*UnitSize); err != nil {
+			return err
+		}
+		p.writtenBytes.Add(uint64(nBytes))
+		stagedUnits = 0
+		return nil
+	}
+
 	for _, a := range allocs {
 		if a.extHead {
+			if err := flushStaged(); err != nil {
+				clear(p.headPlain[:])
+				return err
+			}
 			followers := a.n - 1
 			total := a.n * UnitSize
 			enc := p.encStageBuf(total)
@@ -2221,32 +2270,54 @@ func (p *Pager) sealAndWriteEncrypted() error {
 				clear(p.headPlain[:])
 				return err
 			}
-			for u := 0; u < a.n; u++ {
-				id := a.first + node.UnitID(u)
-				ub := enc[u*UnitSize : (u+1)*UnitSize]
-				if err := p.pwrite(ub, int64(id)*UnitSize); err != nil {
-					return err
-				}
-				p.writtenBytes.Add(UnitSize)
+			if err := p.pwrite(enc, int64(a.first)*UnitSize); err != nil {
+				clear(p.headPlain[:])
+				return err
 			}
+			p.writtenBytes.Add(uint64(total))
 			continue
 		}
 		for j := 0; j < a.n; j += a.frame {
 			head := a.first + node.UnitID(j)
 			fbytes := a.frame * UnitSize
-			enc := p.encStageBuf(fbytes)
-			if err := p.cipher.SealFrame(enc, p.dirty[head][:fbytes], uint64(head), uint32(a.frame)); err != nil {
-				return err
-			}
-			for u := 0; u < a.frame; u++ {
-				id := head + node.UnitID(u)
-				ub := enc[u*UnitSize : (u+1)*UnitSize]
-				if err := p.pwrite(ub, int64(id)*UnitSize); err != nil {
+			if a.frame > maxStageUnits {
+				if err := flushStaged(); err != nil {
+					clear(p.headPlain[:])
 					return err
 				}
-				p.writtenBytes.Add(UnitSize)
+				enc := p.encStageBuf(fbytes)
+				if err := p.cipher.SealFrame(enc, p.dirty[head][:fbytes], uint64(head), uint32(a.frame)); err != nil {
+					clear(p.headPlain[:])
+					return err
+				}
+				if err := p.pwrite(enc, int64(head)*UnitSize); err != nil {
+					clear(p.headPlain[:])
+					return err
+				}
+				p.writtenBytes.Add(uint64(fbytes))
+				continue
 			}
+			if stagedUnits > 0 && (head != stagedStart+node.UnitID(stagedUnits) || stagedUnits+a.frame > maxStageUnits) {
+				if err := flushStaged(); err != nil {
+					clear(p.headPlain[:])
+					return err
+				}
+			}
+			if stagedUnits == 0 {
+				stagedStart = head
+			}
+			off := stagedUnits * UnitSize
+			dst := stage[off : off+fbytes : off+fbytes]
+			if err := p.cipher.SealFrame(dst, p.dirty[head][:fbytes], uint64(head), uint32(a.frame)); err != nil {
+				clear(p.headPlain[:])
+				return err
+			}
+			stagedUnits += a.frame
 		}
+	}
+	if err := flushStaged(); err != nil {
+		clear(p.headPlain[:])
+		return err
 	}
 	clear(p.headPlain[:])
 	return nil

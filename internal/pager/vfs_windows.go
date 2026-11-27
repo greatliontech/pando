@@ -88,8 +88,8 @@ type osVFS struct {
 func newOSVFS(f *os.File, name, path string, opts osOpenOptions, h osHooks, customDirSync bool) *osVFS {
 	var logical int64
 	if !opts.create {
-		if st, err := f.Stat(); err == nil {
-			logical = st.Size()
+		if sz, err := fileSizeByHandle(f); err == nil {
+			logical = sz
 		}
 	}
 	return &osVFS{
@@ -103,6 +103,27 @@ func newOSVFS(f *os.File, name, path string, opts osOpenOptions, h osHooks, cust
 		customDirSync: customDirSync,
 		logicalSize:   logical,
 	}
+}
+
+func fileSizeByHandle(f *os.File) (int64, error) {
+	var stdInfo winFileStandardInfo
+	if err := windows.GetFileInformationByHandleEx(
+		windows.Handle(f.Fd()),
+		windows.FileStandardInfo,
+		(*byte)(unsafe.Pointer(&stdInfo)),
+		uint32(unsafe.Sizeof(stdInfo)),
+	); err == nil {
+		return stdInfo.EndOfFile, nil
+	}
+	st, err := f.Stat()
+	if err != nil {
+		return 0, err
+	}
+	return st.Size(), nil
+}
+
+func (v *osVFS) Size() (int64, error) {
+	return fileSizeByHandle(v.f)
 }
 
 func ceilWinG(n int64) int64 {

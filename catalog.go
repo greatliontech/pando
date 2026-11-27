@@ -82,47 +82,122 @@ type catEntry struct {
 	cfg    node.Config
 	leaf   leafRow
 	branch branchRow
+	bb     tree.BufferedBranch
 }
 
 func (ent *catEntry) reader(t *tree.Tree, root node.UnitID, r tree.PageReader) {
-	t.ResetReader(ent.cfg, ent.leaf.impl, ent.branch.impl, root, r)
+	t.ResetReaderBound(ent.cfg, ent.leaf.impl, ent.branch.impl, ent.bb, root, r)
 }
 
 func (ent *catEntry) writer(t *tree.Tree, root node.UnitID, w tree.PageWriter, units *tree.UnitCounters) {
-	t.ResetWriter(ent.cfg, ent.leaf.impl, ent.branch.impl, root, w, units)
+	t.ResetWriterBound(ent.cfg, ent.leaf.impl, ent.branch.impl, ent.bb, root, w, units)
 }
 
 // catalog caches resolved registry entries for one committed state,
-// keyed by commit sequence.
+// keyed by commit sequence, keeping the first entry inline so single-tree
+// workloads pay neither map allocation nor hash probing.
 type catalog struct {
-	seq uint64
-	m   map[string]catEntry
+	seq   uint64
+	has0  bool
+	name0 string
+	ent0  catEntry
+	m     map[string]catEntry
+}
+
+func (cat *catalog) lookup(name string) (catEntry, bool) {
+	if cat.has0 && cat.name0 == name {
+		return cat.ent0, true
+	}
+	if len(cat.m) > 0 {
+		ent, ok := cat.m[name]
+		return ent, ok
+	}
+	return catEntry{}, false
 }
 
 func (db *DB) publishCatEntry(seq uint64, name string, ent catEntry) {
 	old := db.cat.Load()
-	capHint := 8
-	if old != nil && old.seq == seq && len(old.m)+1 > capHint {
-		capHint = len(old.m) + 4
+	if old != nil && old.seq > seq {
+		return
 	}
-	m := make(map[string]catEntry, capHint)
-	if old != nil && old.seq == seq {
-		for k, v := range old.m {
-			m[k] = v
+	if old == nil || old.seq != seq || (!old.has0 && len(old.m) == 0) {
+		db.cat.Store(&catalog{seq: seq, has0: true, name0: name, ent0: ent})
+		return
+	}
+	if old.has0 && old.name0 == name {
+		var m map[string]catEntry
+		if len(old.m) > 0 {
+			m = make(map[string]catEntry, len(old.m))
+			for k, v := range old.m {
+				m[k] = v
+			}
 		}
+		db.cat.Store(&catalog{seq: seq, has0: true, name0: name, ent0: ent, m: m})
+		return
+	}
+	capHint := max(8, len(old.m)+4)
+	m := make(map[string]catEntry, capHint)
+	for k, v := range old.m {
+		m[k] = v
 	}
 	m[name] = ent
-	db.cat.Store(&catalog{seq: seq, m: m})
+	db.cat.Store(&catalog{seq: seq, has0: old.has0, name0: old.name0, ent0: old.ent0, m: m})
+}
+
+func (db *DB) advanceCatalog(tx *Tx, newSeq uint64) {
+	old := db.cat.Load()
+	if old != nil && old.seq > newSeq {
+		return
+	}
+	if tx.open0 != nil && len(tx.open) == 0 &&
+		(old == nil || old.seq != tx.seq || (len(old.m) == 0 && (!old.has0 || old.name0 == tx.open0Name))) {
+		ent := tx.open0.ent
+		ent.rec.Root = tx.open0.t.Root()
+		db.cat.Store(&catalog{seq: newSeq, has0: true, name0: tx.open0Name, ent0: ent})
+		return
+	}
+	var next catalog
+	next.seq = newSeq
+	if old != nil && old.seq == tx.seq {
+		next.has0, next.name0, next.ent0 = old.has0, old.name0, old.ent0
+		if len(old.m) > 0 {
+			next.m = make(map[string]catEntry, len(old.m)+len(tx.open))
+			for k, v := range old.m {
+				next.m[k] = v
+			}
+		}
+	}
+	put := func(name string, ent catEntry) {
+		if !next.has0 || next.name0 == name {
+			next.has0, next.name0, next.ent0 = true, name, ent
+			return
+		}
+		if next.m == nil {
+			next.m = make(map[string]catEntry, max(8, len(tx.open)+1))
+		}
+		next.m[name] = ent
+	}
+	if tx.open0 != nil {
+		ent := tx.open0.ent
+		ent.rec.Root = tx.open0.t.Root()
+		put(tx.open0Name, ent)
+	}
+	for name, h := range tx.open {
+		ent := h.ent
+		ent.rec.Root = h.t.Root()
+		put(name, ent)
+	}
+	if next.has0 || len(next.m) > 0 {
+		db.cat.Store(&next)
+	}
 }
 
 func (db *DB) resetRegistry(t *tree.Tree, root node.UnitID, r tree.PageReader, w tree.PageWriter) {
-	regLeaf, regBranch := tree.RegistryLayouts()
-	cfg := tree.RegistryConfig(db.p.Checksums(), db.p.Encrypted())
 	if w != nil {
-		t.ResetWriter(cfg, regLeaf, regBranch, root, w, &db.regUnits)
+		t.ResetWriterBound(db.regCfg, db.regLeaf, db.regBranch, nil, root, w, &db.regUnits)
 		return
 	}
-	t.ResetReader(cfg, regLeaf, regBranch, root, r)
+	t.ResetReaderBound(db.regCfg, db.regLeaf, db.regBranch, nil, root, r)
 }
 
 type leafRow struct {
@@ -197,7 +272,8 @@ func (db *DB) serve(rec tree.RegRecord) (catEntry, error) {
 	if err := cfg.Validate(); err != nil {
 		return catEntry{}, fmt.Errorf("%w: %v", tree.ErrCorrupt, err)
 	}
-	return catEntry{rec: rec, cfg: cfg, leaf: l, branch: b}, nil
+	bb, _ := b.impl.(tree.BufferedBranch)
+	return catEntry{rec: rec, cfg: cfg, leaf: l, branch: b, bb: bb}, nil
 }
 
 func (db *DB) serveRecord(raw []byte) (catEntry, tree.RegRecord, error) {
@@ -224,7 +300,7 @@ func geometryDomainCheck(exp uint8) error {
 }
 
 func (db *DB) nodeConfig(rec tree.RegRecord) node.Config {
-	return node.Config{
+	cfg := node.Config{
 		PageSize:     pager.UnitSize << rec.NodeSizeExp,
 		GroupTarget:  int(rec.GroupTarget),
 		SuffixWidth:  int(rec.SuffixWidth),
@@ -236,6 +312,10 @@ func (db *DB) nodeConfig(rec tree.RegRecord) node.Config {
 		SpillDepth:   int(rec.SpillDepth),
 		DrainFullest: rec.Policy&tree.PolicyDrainFullest != 0,
 	}
+	if cfg.PageSize >= node.UnitSize && cfg.PageSize <= node.MaxPageSize {
+		cfg.InlineT = node.DeriveInlineT(&cfg)
+	}
+	return cfg
 }
 
 func policyByte(cfg TreeConfig) (byte, error) {
@@ -258,11 +338,11 @@ func policyByte(cfg TreeConfig) (byte, error) {
 
 func (tx *Tx) resolve(name string) (catEntry, error) {
 	if cat := tx.db.cat.Load(); cat != nil && cat.seq == tx.seq {
-		if ent, ok := cat.m[name]; ok {
+		if ent, ok := cat.lookup(name); ok {
 			return ent, nil
 		}
 	}
-	raw, ok, err := tx.reg.Get(tx.keyBytes(name))
+	raw, ok, err := tx.reg().Get(tx.keyBytes(name))
 	if err != nil {
 		return catEntry{}, err
 	}
@@ -281,7 +361,7 @@ func (tx *Tx) resolve(name string) (catEntry, error) {
 // transaction's own state (REQ-core-tree-enumeration).
 func (tx *Tx) Trees(lo, hi []byte) ([]string, error) {
 	var names []string
-	err := walkRegistry(&tx.reg, lo, hi, func(name string) error {
+	err := walkRegistry(tx.reg(), lo, hi, func(name string) error {
 		if tx.deferRegistry && tx.wasDropped(name) {
 			return nil
 		}
@@ -296,7 +376,7 @@ func (tx *Tx) Trees(lo, hi []byte) ([]string, error) {
 			if (lo != nil && name < string(lo)) || (hi != nil && name >= string(hi)) {
 				continue
 			}
-			if _, ok := tx.open[name]; !ok {
+			if _, ok := tx.getOpen(name); !ok {
 				continue
 			}
 			if !slices.Contains(names, name) {

@@ -412,14 +412,6 @@ func (v *osVFS) Pwrite(b []byte, off int64) error {
 	return err
 }
 
-func (v *osVFS) Size() (int64, error) {
-	st, err := v.f.Stat()
-	if err != nil {
-		return 0, err
-	}
-	return st.Size(), nil
-}
-
 func (v *osVFS) Close() error { return v.f.Close() }
 
 // Install publishes a created file at its path: an exclusive rename

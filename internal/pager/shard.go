@@ -344,11 +344,12 @@ func (p *Pager) Fold(s *Shard) {
 	p.slab = append(p.slab, s.slab...)
 	for i := 0; i < len(s.allocs); i++ {
 		a := s.allocs[i]
-		for j := 0; j < a.n; j++ {
-			pid := a.first + node.UnitID(j)
-			p.pageVerified.clear(pid)
-			p.runVerified.clear(pid)
-			p.plainCache.invalidate(pid)
+		if p.checksums {
+			for j := 0; j < a.n; j++ {
+				pid := a.first + node.UnitID(j)
+				p.pageVerified.clear(pid)
+				p.runVerified.clear(pid)
+			}
 		}
 		// Shard allocations belong to the same publishing batch; this
 		// fold is the ONLY recorder for a shard run's units — a run a

@@ -113,7 +113,7 @@ func (m *mergeCursor) reset(t *Tree) {
 		m.decodeSink = m.onGroupEntry
 		m.predLeafSink = m.onPredGroupEntry
 	}
-	m.t, m.gen = t, t.gen
+	m.t, m.gen = t, t.gen&^genPoisonBit
 	m.lv = m.lv[:0]
 	m.ents = m.ents[:0]
 	m.earena = m.earena[:0]
@@ -159,7 +159,7 @@ func (m *mergeCursor) live() bool {
 	if m.err != nil {
 		return false
 	}
-	if m.gen != m.t.gen {
+	if (m.gen^m.t.gen)&^genPoisonBit != 0 {
 		m.fail(ErrCursorInvalidated)
 		return false
 	}
@@ -444,7 +444,7 @@ func (m *mergeCursor) onGroupEntry(k, v []byte, ke *node.KeyExtentRef, ve *node.
 	if m.decodeFailed {
 		return
 	}
-	e := wEnt{ko: len(m.earena), kl: len(k)}
+	ko, kl := len(m.earena), len(k)
 	m.earena = append(m.earena, k...)
 	if ke != nil {
 		tail, err := m.t.keyTail(*ke)
@@ -454,14 +454,21 @@ func (m *mergeCursor) onGroupEntry(k, v []byte, ke *node.KeyExtentRef, ve *node.
 			return
 		}
 		m.earena = append(m.earena, tail...)
-		e.kl += len(tail)
+		kl += len(tail)
 	}
-	if ve != nil {
-		e.ve, e.hasVE = *ve, true
+	n := len(m.ents)
+	if n < cap(m.ents) {
+		m.ents = m.ents[:n+1]
 	} else {
-		e.val = v
+		m.ents = append(m.ents, wEnt{})
 	}
-	m.ents = append(m.ents, e)
+	ep := &m.ents[n]
+	ep.ko, ep.kl = ko, kl
+	if ve == nil {
+		ep.val, ep.hasVE = v, false
+	} else {
+		ep.val, ep.ve, ep.hasVE = nil, *ve, true
+	}
 }
 
 func (m *mergeCursor) decodeLeafGroup(g int) bool {

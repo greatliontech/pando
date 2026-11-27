@@ -53,6 +53,7 @@ type Cursor struct {
 	kbuf         []byte
 	plainKbuf    []byte // plain-cursor kbuf backing array retained across mc switches
 	idx          int
+	plainWin     int // len(ents)-1 when valid && !sfxOn && mc == nil, else 0
 	valid        bool
 	sfxOn        bool
 	sfxEmpty     bool
@@ -81,7 +82,11 @@ type Cursor struct {
 // positioning call, exactly the accessors' contract).
 func (c *Cursor) syncMC(ok bool) bool {
 	m := c.mc
-	c.valid, c.err = m.valid, m.err
+	if m.err != nil {
+		c.fail(m.err)
+		return false
+	}
+	c.valid, c.plainWin, c.err = m.valid, 0, nil
 	if !ok {
 		return false
 	}
@@ -103,6 +108,11 @@ func (t *Tree) Cursor() *Cursor {
 	return c
 }
 
+func (c *Cursor) invalidate() {
+	c.valid = false
+	c.plainWin = 0
+}
+
 // Reset binds c to t's current state while retaining c's internal slice
 // capacities across pooled transaction reuse.
 func (c *Cursor) Reset(t *Tree) {
@@ -110,12 +120,12 @@ func (c *Cursor) Reset(t *Tree) {
 		c.decodeSink = c.onGroupEntry
 		c.kidSink = c.onBranchChild
 	}
-	c.t, c.gen = t, t.gen
+	c.t, c.gen = t, t.gen&^genPoisonBit
 	c.stack = c.stack[:0]
 	c.leafID, c.leafPage = 0, nil
 	c.grp, c.win, c.nGrps, c.fwdRun = 0, 0, 0, 0
 	c.ents = c.ents[:0]
-	c.idx = 0
+	c.idx, c.plainWin = 0, 0
 	c.valid, c.sfxOn, c.sfxEmpty, c.err = false, false, false, nil
 	if c.sfx != nil {
 		c.sfx.clear()
@@ -153,6 +163,7 @@ func (c *Cursor) ReleasePages() {
 	c.leafID, c.leafPage = 0, nil
 	c.kidLv = nil
 	c.t = nil
+	c.idx, c.plainWin = 0, 0
 	c.valid, c.sfxOn, c.sfxEmpty, c.err = false, false, false, nil
 	if c.sfx != nil {
 		c.sfx.clear()
@@ -171,7 +182,7 @@ func (c *Cursor) ReleasePages() {
 // accessors gate on the generation too: a write transaction's leaf
 // window is a slab buffer a later Put rewrites in place, and serving
 // bytes at stale offsets would be silent garbage).
-func (c *Cursor) Valid() bool { return c.valid && c.gen == c.t.gen && c.t.poisoned == nil }
+func (c *Cursor) Valid() bool { return c.valid && c.gen == c.t.gen }
 
 // Err returns the error that invalidated the cursor, if any.
 func (c *Cursor) Err() error { return c.err }
@@ -200,19 +211,24 @@ func emptyKey() []byte {
 // view: inline values reference the page, overflow values the extent
 // run. Valid until the next positioning call.
 func (c *Cursor) Value() ([]byte, error) {
+	if c.valid && c.gen == c.t.gen && !c.ents[c.idx].hasVE {
+		return c.ents[c.idx].val, nil
+	}
+	return c.valueSlow()
+}
+
+func (c *Cursor) valueSlow() ([]byte, error) {
 	if !c.Valid() {
 		return nil, c.err
 	}
 	e := &c.ents[c.idx]
-	if e.hasVE {
-		return c.t.extent(e.ve.Page, e.ve.Len)
-	}
-	return e.val, nil
+	return c.t.extent(e.ve.Page, e.ve.Len)
 }
 
 // fail invalidates the cursor with err (sticky).
 func (c *Cursor) fail(err error) {
-	c.valid = false
+	c.invalidate()
+	c.gen = ^uint64(0)
 	if c.err == nil {
 		c.err = err
 	}
@@ -221,24 +237,26 @@ func (c *Cursor) fail(err error) {
 // live is the per-operation gate: sticky errors, mutation invalidation,
 // and the owning tree's poison/comparator-error gate.
 func (c *Cursor) live() bool {
+	c.t.tcErr = nil
+	return c.gen == c.t.gen || c.liveSlow()
+}
+
+func (c *Cursor) liveSlow() bool {
 	if c.err != nil {
 		return false
 	}
-	if c.gen != c.t.gen {
+	if (c.gen^c.t.gen)&^genPoisonBit != 0 {
 		c.fail(ErrCursorInvalidated)
 		return false
 	}
-	if err := c.t.gate(); err != nil {
-		c.fail(err)
-		return false
-	}
-	return true
+	c.fail(c.t.errPoisoned())
+	return false
 }
 
 // enterLeaf binds the cursor to leaf id without decoding; callers pick
 // the group to open.
 func (c *Cursor) enterLeaf(id node.UnitID) bool {
-	b, err := c.t.typedPage(id, c.t.leaf.Type())
+	b, err := c.t.typedPage(id, c.t.cfg.LeafType)
 	if err != nil {
 		c.fail(err)
 		return false
@@ -247,6 +265,7 @@ func (c *Cursor) enterLeaf(id node.UnitID) bool {
 	c.nGrps = node.Groups(b)
 	c.grp = -1
 	c.ents = c.ents[:0]
+	c.plainWin = 0
 	return true
 }
 
@@ -264,7 +283,7 @@ func (c *Cursor) onGroupEntry(k, v []byte, ke *node.KeyExtentRef, ve *node.Exten
 	if c.decodeFailed {
 		return
 	}
-	e := wEnt{ko: len(c.kbuf), kl: len(k)}
+	ko, kl := len(c.kbuf), len(k)
 	c.kbuf = append(c.kbuf, k...)
 	if ke != nil {
 		tail, err := c.t.keyTail(*ke)
@@ -274,18 +293,26 @@ func (c *Cursor) onGroupEntry(k, v []byte, ke *node.KeyExtentRef, ve *node.Exten
 			return
 		}
 		c.kbuf = append(c.kbuf, tail...)
-		e.kl += len(tail)
+		kl += len(tail)
 	}
-	if ve != nil {
-		e.ve, e.hasVE = *ve, true
+	n := len(c.ents)
+	if n < cap(c.ents) {
+		c.ents = c.ents[:n+1]
 	} else {
-		e.val = v
+		c.ents = append(c.ents, wEnt{})
 	}
-	c.ents = append(c.ents, e)
+	ep := &c.ents[n]
+	ep.ko, ep.kl = ko, kl
+	if ve == nil {
+		ep.val, ep.hasVE = v, false
+	} else {
+		ep.val, ep.ve, ep.hasVE = nil, *ve, true
+	}
 }
 
 func (c *Cursor) decodeGrpN(g, n int) bool {
 	c.ents = c.ents[:0]
+	c.plainWin = 0
 	c.kbuf = c.kbuf[:0]
 	c.grp, c.win = g, 0
 	if g < 0 || g >= c.nGrps {
@@ -430,7 +457,7 @@ func (c *Cursor) pickSeek(probe []byte) func(lv *cursorLevel) (int, node.UnitID,
 // reset clears position state for a fresh seek.
 func (c *Cursor) reset() {
 	c.stack = c.stack[:0]
-	c.valid = false
+	c.invalidate()
 	c.fwdRun = 0
 }
 
@@ -612,21 +639,29 @@ func (c *Cursor) guardSeekLT(ok bool, probe []byte) bool {
 
 // Next advances to the following entry.
 func (c *Cursor) Next() bool {
+	c.idx++
+	return c.idx <= c.plainWin && c.gen == c.t.gen || c.nextSlow()
+}
+
+func (c *Cursor) nextSlow() bool {
+	c.idx--
 	if c.mc != nil {
 		return c.syncMC(c.mc.Next())
 	}
 	if !c.live() || !c.valid {
 		return false
 	}
-	if !c.sfxOn && c.idx+1 < len(c.ents) {
-		c.idx++
-		return true
-	}
 	return c.settleForward(c.idx + 1)
 }
 
 // Prev steps to the preceding entry.
 func (c *Cursor) Prev() bool {
+	c.idx--
+	return uint(c.idx) < uint(c.plainWin) && c.gen == c.t.gen || c.prevSlow()
+}
+
+func (c *Cursor) prevSlow() bool {
+	c.idx++
 	if c.mc != nil {
 		return c.syncMC(c.mc.Prev())
 	}
@@ -652,7 +687,7 @@ func (c *Cursor) settleForward(i int) bool {
 		}
 		i = 0
 	}
-	c.idx, c.valid = i, true
+	c.idx, c.valid, c.plainWin = i, true, len(c.ents)-1
 	return true
 }
 
@@ -673,7 +708,7 @@ func (c *Cursor) settleBackward(i int) bool {
 		}
 		i = len(c.ents) - 1
 	}
-	c.idx, c.valid = i, true
+	c.idx, c.valid, c.plainWin = i, true, len(c.ents)-1
 	return true
 }
 
@@ -735,7 +770,7 @@ func (c *Cursor) NextLogical() bool {
 		return c.Next()
 	}
 	c.logBuf = append(c.logBuf[:0], k...)
-	c.valid = false
+	c.invalidate()
 	i := c.idx + 1
 	for {
 		// Scan the decoded window first. Under SetSuffixBounds, a
@@ -750,7 +785,7 @@ func (c *Cursor) NextLogical() bool {
 				if !c.sfxOn || !node.SameLogicalKey(c.logBuf, c.Key(), w) {
 					return true
 				}
-				c.valid = false
+				c.invalidate()
 				i = c.idx
 			}
 		}

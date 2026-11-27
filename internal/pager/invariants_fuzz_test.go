@@ -57,7 +57,7 @@ func FuzzPagerReclaimConservationConsumeAndInterval(f *testing.F) {
 		defer p.Close()
 
 		var published atomic.Pointer[Snap]
-		initial := p.SnapshotPublish(published.Store)
+		initial := p.SnapshotPublish(&published)
 		_ = initial
 
 		type liveRun struct {
@@ -185,7 +185,7 @@ func FuzzPagerReclaimConservationConsumeAndInterval(f *testing.F) {
 				if err := p.Commit(id); err != nil {
 					t.Fatalf("Commit: %v", err)
 				}
-				p.SnapshotPublish(published.Store)
+				p.SnapshotPublish(&published)
 				snapMap := make(map[node.UnitID]byte, len(curLive)*2)
 				for _, r := range curLive {
 					for u := 0; u < r.n; u++ {

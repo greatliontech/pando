@@ -25,7 +25,7 @@ func (db *DB) SweepLeaked() (int, error) {
 		oldestMarked = oldest
 		if newest, ok := db.newestSkip(); (!ok || newest <= oldest) && tx.skipFaults == 0 && db.p.LeakPending() {
 			db.p.SettleLeak()
-			tx.reg.Touch()
+			tx.reg().Touch()
 		}
 		db.p.RPLReach(func(first node.UnitID, count int) { mark.run(first, count) })
 		db.p.BatchReach(func(first node.UnitID, count int) { mark.run(first, count) })
@@ -37,7 +37,7 @@ func (db *DB) SweepLeaked() (int, error) {
 		}
 		if len(leaked) > 0 {
 			tx.w.Retire(leaked...)
-			tx.reg.Touch()
+			tx.reg().Touch()
 		}
 		swept = len(leaked)
 		return nil
@@ -227,8 +227,8 @@ func (db *DB) walkReach(root node.UnitID, r tree.PageReader, w *reachWalk) error
 	w.r = r
 	w.fault = nil
 	if w.regLeaf == nil {
-		w.regLeaf, _ = tree.RegistryLayouts()
-		w.regCfg = tree.RegistryConfig(db.p.Checksums(), db.p.Encrypted())
+		w.regLeaf = db.regLeaf
+		w.regCfg = db.regCfg
 		w.frameFn = w.onFrame
 		w.runFn = w.onRun
 		w.regLeafFn = w.onRegLeaf
@@ -264,7 +264,7 @@ type ScrubReport struct {
 func (db *DB) Scrub() (ScrubReport, error) {
 	var rep ScrubReport
 	err := db.View(func(tx *Tx) error {
-		reg := &tx.reg
+		reg := tx.reg()
 		snap, ok := tx.r.(*pager.Snap)
 		if !ok {
 			return fmt.Errorf("pando: scrub requires a snapshot reader")
@@ -308,8 +308,8 @@ func (db *DB) Scrub() (ScrubReport, error) {
 				rep.Faults = append(rep.Faults, ScrubFault{Page: uint64(t.Root()), Err: err})
 			}
 		}
-		regLeaf, _ := tree.RegistryLayouts()
-		regCfg := tree.RegistryConfig(db.p.Checksums(), encrypted)
+		regLeaf := db.regLeaf
+		regCfg := db.regCfg
 		var kb []byte
 		var rootErr error
 		err := reg.ScrubRecords(

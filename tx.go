@@ -22,13 +22,17 @@ const ErrOutOfScope errSentinel = "pando: tree outside the update's declared wri
 // valid only until the closure returns — the state is pooled
 // (REQ-batch-handle-lifetime).
 type Tx struct {
-	db      *DB
-	r       tree.PageReader
-	w       tree.PageWriter // nil in views
-	regRoot node.UnitID     // the registry root this transaction started from
-	seq     uint64          // the commit sequence it started from (catalog key)
-	reg     tree.Tree
-	open    map[string]*Tree
+	db        *DB
+	r         tree.PageReader
+	w         tree.PageWriter // nil in views
+	regW      tree.PageWriter // writer passed to lazy registry init (nil in views and worker shards)
+	regRoot   node.UnitID     // the registry root this transaction started from
+	seq       uint64          // the commit sequence it started from (catalog key)
+	regReady  bool
+	regState  tree.Tree
+	open0Name string
+	open0     *Tree
+	open      map[string]*Tree
 
 	// freelists: handle, tree, and cursor objects live across pool
 	// cycles so warm closures allocate nothing; under -race builds
@@ -73,17 +77,57 @@ func (tx *Tx) inScope(name string) bool {
 }
 
 func (tx *Tx) writable(verb, name string) error {
-	if tx.w != nil && (!tx.scoped || tx.inScope(name)) {
+	if tx.w != nil && !tx.scoped {
 		return nil
 	}
-	return tx.writeRefusal(verb, name)
+	return tx.writableSlow(verb, name)
 }
 
-func (tx *Tx) writeRefusal(verb, name string) error {
+func (tx *Tx) writableSlow(verb, name string) error {
 	if tx.w == nil {
 		return ErrReadOnly
 	}
+	if tx.inScope(name) {
+		return nil
+	}
 	return fmt.Errorf("%w: %s %q", ErrOutOfScope, verb, name)
+}
+
+func (tx *Tx) reg() *tree.Tree {
+	if !tx.regReady {
+		tx.db.resetRegistry(&tx.regState, tx.regRoot, tx.r, tx.regW)
+		tx.regReady = true
+	}
+	return &tx.regState
+}
+
+func (tx *Tx) currentRegRoot() node.UnitID {
+	if tx.regReady {
+		return tx.regState.Root()
+	}
+	return tx.regRoot
+}
+
+func (tx *Tx) getOpen(name string) (*Tree, bool) {
+	if tx.open0 != nil && tx.open0Name == name {
+		return tx.open0, true
+	}
+	if len(tx.open) > 0 {
+		h, ok := tx.open[name]
+		return h, ok
+	}
+	return nil, false
+}
+
+func (tx *Tx) putOpen(name string, h *Tree) {
+	if tx.open0 == nil || tx.open0Name == name {
+		tx.open0Name, tx.open0 = name, h
+		return
+	}
+	if tx.open == nil {
+		tx.open = map[string]*Tree{}
+	}
+	tx.open[name] = h
 }
 
 func (tx *Tx) reset(db *DB, r tree.PageReader, w tree.PageWriter, regRoot node.UnitID, seq uint64) {
@@ -91,17 +135,14 @@ func (tx *Tx) reset(db *DB, r tree.PageReader, w tree.PageWriter, regRoot node.U
 }
 
 func (tx *Tx) resetWith(db *DB, r tree.PageReader, w, regW tree.PageWriter, regRoot node.UnitID, seq uint64, deferRegistry bool) {
-	tx.db, tx.r, tx.w, tx.regRoot, tx.seq = db, r, w, regRoot, seq
+	tx.db, tx.r, tx.w, tx.regW, tx.regRoot, tx.seq = db, r, w, regW, regRoot, seq
+	tx.regReady = false
 	tx.poisoned = nil
 	tx.clearScope()
 	tx.dropped = tx.dropped[:0]
 	tx.created = tx.created[:0]
 	tx.skipped, tx.skipFaults = 0, 0
 	tx.deferRegistry = deferRegistry
-	if tx.open == nil {
-		tx.open = map[string]*Tree{}
-	}
-	db.resetRegistry(&tx.reg, regRoot, r, regW)
 }
 
 func (tx *Tx) clearScope() {
@@ -137,7 +178,7 @@ func (db *DB) acquireGroupTx(rw tree.PageWriter, regRoot node.UnitID, seq uint64
 		db.groupTxs[last] = nil
 		db.groupTxs = db.groupTxs[:last]
 	} else {
-		tx = &Tx{open: map[string]*Tree{}}
+		tx = &Tx{}
 	}
 	tx.resetWith(db, rw, rw, nil, regRoot, seq, true)
 	return tx
@@ -151,19 +192,29 @@ func (db *DB) releaseGroupTx(tx *Tx) {
 }
 
 func (tx *Tx) release() {
-	tx.db, tx.r, tx.w = nil, nil, nil
+	tx.db, tx.r, tx.w, tx.regW = nil, nil, nil, nil
 	tx.clearScope()
 	tx.poisoned = nil
 	tx.dropped = tx.dropped[:0]
 	tx.created = tx.created[:0]
-	clear(tx.snapNames[:cap(tx.snapNames)])
-	tx.snapNames = tx.snapNames[:0]
-	tx.snapRoots = tx.snapRoots[:0]
-	tx.snapDirty = tx.snapDirty[:0]
-	tx.snapRecs = tx.snapRecs[:0]
-	tx.reg.ReleasePages()
-	for name := range tx.open {
-		tx.discard(name)
+	if cap(tx.snapNames) > 0 {
+		clear(tx.snapNames[:cap(tx.snapNames)])
+		tx.snapNames = tx.snapNames[:0]
+		tx.snapRoots = tx.snapRoots[:0]
+		tx.snapDirty = tx.snapDirty[:0]
+		tx.snapRecs = tx.snapRecs[:0]
+	}
+	if tx.regReady {
+		tx.regState.ReleasePages()
+		tx.regReady = false
+	}
+	if tx.open0 != nil {
+		tx.discardHandle(tx.open0)
+		tx.open0Name, tx.open0 = "", nil
+	}
+	for name, h := range tx.open {
+		tx.discardHandle(h)
+		delete(tx.open, name)
 	}
 }
 
@@ -171,7 +222,20 @@ func (tx *Tx) release() {
 // so retained references panic on post-closure or post-drop use, and
 // pools scrubbed instances when !freshHandles (REQ-batch-handle-lifetime).
 func (tx *Tx) discard(name string) {
-	h := tx.open[name]
+	var h *Tree
+	if tx.open0 != nil && tx.open0Name == name {
+		h = tx.open0
+		tx.open0Name, tx.open0 = "", nil
+	} else {
+		h = tx.open[name]
+		delete(tx.open, name)
+	}
+	if h != nil {
+		tx.discardHandle(h)
+	}
+}
+
+func (tx *Tx) discardHandle(h *Tree) {
 	for i, cur := range h.cursors {
 		tc := cur.c
 		cur.c = nil
@@ -189,7 +253,6 @@ func (tx *Tx) discard(name string) {
 		tx.freeH = append(tx.freeH, h)
 	}
 	h.t, h.tx = nil, nil
-	delete(tx.open, name)
 }
 
 func (tx *Tx) allocTree() *tree.Tree {
@@ -252,11 +315,11 @@ func (tx *Tx) Seq() uint64 {
 
 // Tree opens an existing named tree.
 func (tx *Tx) Tree(name string) (*Tree, error) {
-	if _, ok := tx.open[name]; !ok && tx.wasDropped(name) {
-		return nil, fmt.Errorf("%w: %q", ErrTreeNotFound, name)
-	}
-	if h, ok := tx.open[name]; ok {
+	if h, ok := tx.getOpen(name); ok {
 		return h, nil
+	}
+	if len(tx.dropped) > 0 && tx.wasDropped(name) {
+		return nil, fmt.Errorf("%w: %q", ErrTreeNotFound, name)
 	}
 	ent, err := tx.resolve(name)
 	if err != nil {
@@ -270,10 +333,10 @@ func (tx *Tx) CreateTree(name string, cfg TreeConfig) (*Tree, error) {
 	if err := tx.writable("create", name); err != nil {
 		return nil, err
 	}
-	if _, open := tx.open[name]; open {
+	if _, open := tx.getOpen(name); open {
 		return nil, fmt.Errorf("%w: %q", ErrTreeExists, name)
 	}
-	if _, ok, err := tx.reg.Get(tx.keyBytes(name)); err != nil {
+	if _, ok, err := tx.reg().Get(tx.keyBytes(name)); err != nil {
 		return nil, err
 	} else if ok && !tx.wasDropped(name) {
 		return nil, fmt.Errorf("%w: %q", ErrTreeExists, name)
@@ -315,18 +378,19 @@ func (tx *Tx) CreateTree(name string, cfg TreeConfig) (*Tree, error) {
 		return nil, err
 	}
 	if !tx.deferRegistry {
-		if err := tx.reg.Put(tx.keyBytes(name), tree.EncodeRegRecordInto(&tx.recBuf, rec)); err != nil {
+		if err := tx.reg().Put(tx.keyBytes(name), tree.EncodeRegRecordInto(&tx.recBuf, rec)); err != nil {
 			return nil, tx.poison(err)
 		}
 	} else {
 		tx.created = append(tx.created, name)
 	}
-	return tx.openHandle(name, catEntry{rec: rec, cfg: nc, leaf: lrow, branch: brow}, 0), nil
+	bb, _ := brow.impl.(tree.BufferedBranch)
+	return tx.openHandle(name, catEntry{rec: rec, cfg: nc, leaf: lrow, branch: brow, bb: bb}, 0), nil
 }
 
 func (tx *Tx) finishDropTree(name string) error {
 	if !tx.deferRegistry {
-		if _, err := tx.reg.Delete(tx.keyBytes(name)); err != nil {
+		if _, err := tx.reg().Delete(tx.keyBytes(name)); err != nil {
 			return tx.poison(err)
 		}
 	}
@@ -408,19 +472,31 @@ func (tx *Tx) snap() txSnap {
 	roots := tx.snapRoots[:0]
 	dirty := tx.snapDirty[:0]
 	recs := tx.snapRecs[:0]
+	if tx.open0 != nil {
+		names = append(names, tx.open0Name)
+		roots = append(roots, tx.open0.t.Root())
+		dirty = append(dirty, tx.open0.t.Dirty())
+		recs = append(recs, tx.open0.ent.rec)
+	}
 	for name, h := range tx.open {
 		names = append(names, name)
 		roots = append(roots, h.t.Root())
 		dirty = append(dirty, h.t.Dirty())
-		recs = append(recs, h.rec)
+		recs = append(recs, h.ent.rec)
 	}
 	tx.snapNames = names
 	tx.snapRoots = roots
 	tx.snapDirty = dirty
 	tx.snapRecs = recs
+	regRoot := tx.regRoot
+	regDirty := false
+	if tx.regReady {
+		regRoot = tx.regState.Root()
+		regDirty = tx.regState.Dirty()
+	}
 	return txSnap{
-		regRoot:    tx.reg.Root(),
-		regDirty:   tx.reg.Dirty(),
+		regRoot:    regRoot,
+		regDirty:   regDirty,
 		names:      names,
 		roots:      roots,
 		dirty:      dirty,
@@ -434,7 +510,11 @@ func (tx *Tx) snap() txSnap {
 
 func (tx *Tx) restore(s txSnap) {
 	tx.poisoned = nil
-	tx.reg.SetRoot(s.regRoot, s.regDirty)
+	if tx.regReady {
+		tx.regState.SetRoot(s.regRoot, s.regDirty)
+	} else {
+		tx.regRoot = s.regRoot
+	}
 	tx.created = tx.created[:s.createdLen]
 	tx.skipped, tx.skipFaults = s.skipped, s.skipFaults
 	var reDropped map[string]struct{}
@@ -449,8 +529,9 @@ func (tx *Tx) restore(s txSnap) {
 	for i, name := range s.names {
 		kept[name] = struct{}{}
 		_, rd := reDropped[name]
-		if h, ok := tx.open[name]; ok && !rd {
+		if h, ok := tx.getOpen(name); ok && !rd {
 			h.t.SetRoot(s.roots[i], s.dirty[i])
+			h.ent.rec.Root = s.roots[i]
 			continue
 		} else if ok {
 			tx.discard(name)
@@ -465,6 +546,11 @@ func (tx *Tx) restore(s txSnap) {
 		}
 		tx.openHandle(name, ent, s.roots[i]).t.SetRoot(s.roots[i], s.dirty[i])
 	}
+	if tx.open0 != nil {
+		if _, ok := kept[tx.open0Name]; !ok {
+			tx.discard(tx.open0Name)
+		}
+	}
 	for name := range tx.open {
 		if _, ok := kept[name]; !ok {
 			tx.discard(name)
@@ -473,7 +559,10 @@ func (tx *Tx) restore(s txSnap) {
 }
 
 func (tx *Tx) anyDirty() bool {
-	if tx.reg.Dirty() {
+	if tx.regReady && tx.regState.Dirty() {
+		return true
+	}
+	if tx.open0 != nil && tx.open0.t.Dirty() {
 		return true
 	}
 	for _, h := range tx.open {
@@ -496,35 +585,46 @@ func (tx *Tx) wasDropped(name string) bool {
 func (tx *Tx) foldInto(leader *Tx) error {
 	leader.skipped += tx.skipped
 	leader.skipFaults += tx.skipFaults
+	var leaderReg *tree.Tree
+	if len(tx.dropped) > 0 || len(tx.created) > 0 {
+		leaderReg = leader.reg()
+	}
 	for _, name := range tx.dropped {
-		if _, err := leader.reg.Delete(tx.keyBytes(name)); err != nil {
+		if _, err := leaderReg.Delete(tx.keyBytes(name)); err != nil {
 			return fmt.Errorf("pando: registry fold: %w", err)
 		}
 	}
 	for _, name := range tx.created {
-		if h, ok := tx.open[name]; ok && !h.t.Dirty() {
-			rec := h.rec
+		if h, ok := tx.getOpen(name); ok && !h.t.Dirty() {
+			rec := h.ent.rec
 			rec.Root = h.t.Root()
-			if err := leader.reg.Put(tx.keyBytes(name), tree.EncodeRegRecordInto(&tx.recBuf, rec)); err != nil {
+			if err := leaderReg.Put(tx.keyBytes(name), tree.EncodeRegRecordInto(&tx.recBuf, rec)); err != nil {
 				return fmt.Errorf("pando: registry fold: %w", err)
 			}
 		}
 	}
-	return tx.writeRoots(&leader.reg, "fold")
+	return tx.writeRoots(leader, "fold")
 }
 
 func (tx *Tx) flushRegistry() error {
-	return tx.writeRoots(&tx.reg, "flush")
+	return tx.writeRoots(tx, "flush")
 }
 
-func (tx *Tx) writeRoots(reg *tree.Tree, what string) error {
+func (tx *Tx) writeRoots(dst *Tx, what string) error {
+	if tx.open0 != nil && tx.open0.t.Dirty() {
+		rec := tx.open0.ent.rec
+		rec.Root = tx.open0.t.Root()
+		if err := dst.reg().Put(tx.keyBytes(tx.open0Name), tree.EncodeRegRecordInto(&tx.recBuf, rec)); err != nil {
+			return fmt.Errorf("pando: registry %s: %w", what, err)
+		}
+	}
 	for name, h := range tx.open {
 		if !h.t.Dirty() {
 			continue
 		}
-		rec := h.rec
+		rec := h.ent.rec
 		rec.Root = h.t.Root()
-		if err := reg.Put(tx.keyBytes(name), tree.EncodeRegRecordInto(&tx.recBuf, rec)); err != nil {
+		if err := dst.reg().Put(tx.keyBytes(name), tree.EncodeRegRecordInto(&tx.recBuf, rec)); err != nil {
 			return fmt.Errorf("pando: registry %s: %w", what, err)
 		}
 	}

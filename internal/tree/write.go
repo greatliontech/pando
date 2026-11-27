@@ -31,8 +31,11 @@ type level struct {
 // pages are shadowed and counted at their own sites.
 func (t *Tree) writableNode(id node.UnitID) (nid node.UnitID, buf []byte, isLeaf bool, err error) {
 	if b := t.w.Writable(id, t.runUnits); b != nil {
-		isLeaf, err = t.nodeKind(id, b)
-		return id, b, isLeaf, err
+		isLeaf, ok := t.nodeKind(b)
+		if !ok {
+			return 0, nil, false, t.errForeignNode(id, node.TypeOf(b))
+		}
+		return id, b, isLeaf, nil
 	}
 	// On unencrypted stores, type raw before copying so a foreign page is
 	// refused without an allocation and a cold frame is hashed once (by
@@ -44,8 +47,8 @@ func (t *Tree) writableNode(id node.UnitID) (nid node.UnitID, buf []byte, isLeaf
 		if err != nil {
 			return 0, nil, false, err
 		}
-		if _, err := t.nodeKind(id, src); err != nil {
-			return 0, nil, false, err
+		if _, ok := t.nodeKind(src); !ok {
+			return 0, nil, false, t.errForeignNode(id, node.TypeOf(src))
 		}
 	}
 	nid, buf, err = t.w.Shadow(id, t.runUnits)
@@ -55,8 +58,9 @@ func (t *Tree) writableNode(id node.UnitID) (nid node.UnitID, buf []byte, isLeaf
 	// Shadow has already re-verified (or directly decrypted and
 	// authenticated) the private copy bypassing caches; type and validate
 	// the copy once before any writer derives offsets from it.
-	if isLeaf, err = t.nodeKind(id, buf); err != nil {
-		return 0, nil, false, err
+	var ok bool
+	if isLeaf, ok = t.nodeKind(buf); !ok {
+		return 0, nil, false, t.errForeignNode(id, node.TypeOf(buf))
 	}
 	if isLeaf {
 		err = t.leaf.Validate(&t.cfg, buf)
@@ -859,9 +863,13 @@ func (t *Tree) onBoundSep(s node.Sep) {
 // key's suffix region — the widen-on-mutation half of interior
 // maintenance (rebuild sites recompute exactly instead).
 func (t *Tree) widenPathBounds(path []level, key []byte) {
-	if t.cfg.SuffixWidth == 0 {
-		return
+	if t.cfg.SuffixWidth != 0 && len(path) > 0 {
+		t.widenPathBoundsSlow(path, key)
 	}
+}
+
+//go:noinline
+func (t *Tree) widenPathBoundsSlow(path []level, key []byte) {
 	for i := range path {
 		node.WidenSuffixBoundsKey(&t.cfg, path[i].buf, key)
 	}

@@ -165,7 +165,7 @@ func TestEstimateSpanBoundsAndMonotonicity(t *testing.T) {
 
 			// Poisoned writer refuses EstimateSpan with ErrPoisoned even on lo >= hi.
 			pw := NewWriter(cfg, lc.leaf, lc.branch, wt.Root(), mp, nil)
-			pw.poisoned = ErrUnsorted
+			_ = pw.poison(ErrUnsorted)
 			if _, err := pw.EstimateSpan([]byte("z"), []byte("a")); !errors.Is(err, ErrPoisoned) {
 				t.Fatalf("poisoned EstimateSpan = %v, want ErrPoisoned", err)
 			}
@@ -465,6 +465,19 @@ func TestSetSuffixBoundsOracle(t *testing.T) {
 						}
 						if ok || !errors.Is(cRot.Err(), ErrCorrupt) {
 							t.Fatalf("corrupt root under min>max %s: ok=%v err=%v, want false + ErrCorrupt", op, ok, cRot.Err())
+						}
+						if cRot.live() {
+							t.Fatalf("failed cursor reported live() == true after %s", op)
+						}
+						cRot.SetSuffixBounds(nil, nil)
+						if !cRot.sfxOn || !cRot.sfxEmpty || !errors.Is(cRot.Err(), ErrCorrupt) {
+							t.Fatalf("SetSuffixBounds(nil, nil) mutated failed cursor state after %s: sfxOn=%v sfxEmpty=%v err=%v",
+								op, cRot.sfxOn, cRot.sfxEmpty, cRot.Err())
+						}
+						cRot.SetSuffixBounds(mkSfx(0x50, 1), mkSfx(0x50, 9))
+						if !cRot.sfxEmpty || !errors.Is(cRot.Err(), ErrCorrupt) {
+							t.Fatalf("SetSuffixBounds(valid) mutated failed cursor state after %s: sfxEmpty=%v err=%v",
+								op, cRot.sfxEmpty, cRot.Err())
 						}
 					}
 				})

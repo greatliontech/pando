@@ -40,13 +40,13 @@ func (db *DB) acquireUpdate() *update {
 }
 
 func (db *DB) checkWritable() error {
-	gidx, ok := db.gate.enter()
+	mu, _, ok := db.gate.enter()
 	if !ok {
 		return ErrClosed
 	}
 	err := db.p.Faulted()
 	readOnly := db.p.ReadOnly()
-	db.gate.exit(gidx)
+	db.gate.exit(mu)
 	if err != nil {
 		return err
 	}
@@ -98,18 +98,18 @@ func (db *DB) Update(fn func(*Tx) error) error {
 // enqueue submits one update to the write path and waits for its
 // batch's outcome, re-raising a closure panic in the caller.
 func (db *DB) enqueue(u *update) error {
-	gidx, ok := db.gate.enter()
+	mu, _, ok := db.gate.enter()
 	if !ok {
 		db.releaseUpdate(u)
 		return ErrClosed
 	}
 	if err := db.p.Faulted(); err != nil {
-		db.gate.exit(gidx)
+		db.gate.exit(mu)
 		db.releaseUpdate(u)
 		return err
 	}
 	if db.p.ReadOnly() {
-		db.gate.exit(gidx)
+		db.gate.exit(mu)
 		db.releaseUpdate(u)
 		return ErrReadOnly
 	}
@@ -120,7 +120,7 @@ func (db *DB) enqueue(u *update) error {
 		db.writeq <- u
 		db.stats.waiters.Add(^uint64(0))
 	}
-	db.gate.exit(gidx)
+	db.gate.exit(mu)
 	<-u.done
 	panicVal := u.panicVal
 	err := u.err
@@ -397,7 +397,7 @@ func (db *DB) runBatch(batch []*update) {
 		}
 		defer releaseWriter()
 
-		adopted, serr := db.p.SyncFromDiskForWrite(db.committed.Store)
+		adopted, serr := db.p.SyncFromDiskForWrite(&db.committed)
 		if serr != nil {
 			if db.p.Faulted() != nil {
 				db.notifyFaultWaiters()
@@ -450,6 +450,7 @@ func (db *DB) runBatch(batch []*update) {
 	if commitErr != nil {
 		db.p.Abort()
 	} else if tx.anyDirty() || first {
+		pureDataBatch := !(tx.regReady && tx.regState.Dirty()) && len(tx.dropped) == 0 && len(tx.created) == 0
 		commitErr = tx.flushRegistry()
 		retired := uint64(len(db.p.Retired()))
 		t1 := time.Now()
@@ -457,7 +458,7 @@ func (db *DB) runBatch(batch []*update) {
 			if tx.skipFaults > 0 {
 				db.p.MarkLeak()
 			}
-			commitErr = db.p.Commit(tx.reg.Root())
+			commitErr = db.p.Commit(tx.currentRegRoot())
 		}
 		db.stats.syncNanos.Add(uint64(time.Since(t1)))
 		if commitErr != nil {
@@ -469,7 +470,10 @@ func (db *DB) runBatch(batch []*update) {
 			db.stats.commits.Add(1)
 			db.stats.retiredUnits.Add(retired)
 			db.stats.reusedUnits.Store(db.p.ReusedUnits())
-			db.p.SnapshotPublish(db.committed.Store)
+			if pureDataBatch {
+				db.advanceCatalog(tx, db.p.Meta().Seq)
+			}
+			db.p.SnapshotPublish(&db.committed)
 			if tx.skipFaults > 0 {
 				db.recordSkip(db.p.Meta().Seq, tx.skipped)
 			}
