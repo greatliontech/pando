@@ -769,6 +769,9 @@ func (rw *reloWalk) copyItemRuns() error {
 		}
 		nh := t.writeExtent(data)
 		t.retireExtent(node.ExtentRef{Page: it.page, Len: it.content})
+		if err := t.checkTC(); err != nil {
+			return err
+		}
 		rw.remap[it.page] = nh
 		rw.mutated = true
 	}

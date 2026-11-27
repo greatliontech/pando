@@ -43,7 +43,7 @@ func (db *DB) SweepLeaked() (int, error) {
 		return nil
 	})
 	if err == nil {
-		db.p.ResetQuarantined()
+		db.p.ClearQuarantinedThrough(oldestMarked)
 		db.clearSkipsThrough(oldestMarked)
 		db.stats.sweptUnits.Add(uint64(swept))
 	}

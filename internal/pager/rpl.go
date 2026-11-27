@@ -250,22 +250,23 @@ func encodeRPLSeg(buf []byte, prev node.UnitID, entries []rplEntry) {
 	}
 }
 
-// loadRPL walks the durable chain tail-to-head into memory at open.
-// The walk is bounded by the meta's two endpoints; a malformed segment
-// quarantines that segment and everything older (toward the head): the
-// chain truncates there, the truncation is counted, and the open
-// proceeds — RPL corruption never bricks a database.
+// loadRPL walks the durable chain tail-to-head into memory at open or
+// cross-process write sync. The walk is bounded by the meta's two
+// endpoints; a malformed segment quarantines that segment and everything
+// older (toward the head): the chain truncates there, the truncation is
+// recorded in p.quarantined until ClearQuarantinedThrough settles it
+// after a sweep over states >= qNewestSeq, and recovery proceeds — RPL
+// corruption never bricks a database.
 func (p *Pager) loadRPL() {
 	p.rpl = nil
 	p.rplNext = nil
 	p.rplTailIdx = 0
 	p.rplTailUsesBuf = false
 	p.headSkip = 0
-	p.quarantined.Store(0)
 	tail := node.UnitID(p.meta.RPLTail)
 	if tail == 0 {
 		if p.meta.RPLHead != 0 || p.meta.RPLHeadSkip != 0 {
-			p.quarantined.Add(1)
+			p.recordQuarantine()
 		}
 		p.rebuildSuppression()
 		return
@@ -283,13 +284,13 @@ func (p *Pager) loadRPL() {
 		if id < metaUnits || id >= p.highWater || seen[id] {
 			// Out-of-bounds or cyclic link is corruption; the chain past
 			// it is unreachable.
-			p.quarantined.Add(1)
+			p.recordQuarantine()
 			break
 		}
 		seen[id] = true
 		seg, err := p.decodeRPLSeg(id, p.rawRun(id, 1))
 		if err != nil {
-			p.quarantined.Add(1)
+			p.recordQuarantine()
 			break
 		}
 		segValid := true
@@ -300,7 +301,7 @@ func (p *Pager) loadRPL() {
 			}
 		}
 		if !segValid {
-			p.quarantined.Add(1)
+			p.recordQuarantine()
 			break
 		}
 		// Chain-wide RetireSeq order: this segment (older, toward the
@@ -309,7 +310,7 @@ func (p *Pager) loadRPL() {
 		// order across the whole chain, not just within segments.
 		if len(chain) > 0 && len(seg.entries) > 0 && len(chain[len(chain)-1].entries) > 0 &&
 			seg.entries[len(seg.entries)-1].seq > chain[len(chain)-1].entries[0].seq {
-			p.quarantined.Add(1)
+			p.recordQuarantine()
 			break
 		}
 		chain = append(chain, seg)
@@ -324,7 +325,7 @@ func (p *Pager) loadRPL() {
 		if seg.prev == 0 {
 			// Ran out before reaching the declared head: the remainder
 			// is unreachable.
-			p.quarantined.Add(1)
+			p.recordQuarantine()
 			break
 		}
 		id = seg.prev
@@ -342,12 +343,22 @@ func (p *Pager) loadRPL() {
 			p.headSkip = int(p.meta.RPLHeadSkip)
 			if p.headSkip > len(p.rpl[0].entries) {
 				p.headSkip = len(p.rpl[0].entries)
-				p.quarantined.Add(1)
+				p.recordQuarantine()
 			}
 		}
 	}
 	p.resetCursor()
 	p.rebuildSuppression()
+}
+
+func (p *Pager) recordQuarantine() {
+	p.quarantineMu.Lock()
+	p.qCount++
+	if p.meta.Seq > p.qNewestSeq {
+		p.qNewestSeq = p.meta.Seq
+	}
+	p.quarantined.Store(p.qCount)
+	p.quarantineMu.Unlock()
 }
 
 // Quarantined reports RPL chain truncations this open (corrupt or

@@ -292,6 +292,9 @@ func (t *Tree) upsertLeaf(path []level, leafBuf []byte, leafID node.UnitID, righ
 	}
 	if replaced {
 		t.retireFreed(freed)
+		if err := t.checkTC(); err != nil {
+			return leafID, false, false, err
+		}
 	}
 	if ok, err := t.leaf.Insert(&t.cfg, leafBuf, &t.sc, e, t.tcFn); err != nil {
 		return leafID, false, false, t.verdict(leafID, err)

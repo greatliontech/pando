@@ -350,7 +350,10 @@ type Pager struct {
 	rplEntries     []rplEntry
 	defragCounts   []int
 	slotBuf        [file.EncryptedSlotSize]byte
-	quarantined    atomic.Uint64 // read and reset off the write path
+	quarantined  atomic.Uint64 // lock-free mirror of qCount for Stats/maintTick
+	quarantineMu sync.Mutex
+	qCount       uint64
+	qNewestSeq   uint64
 	reusedUnits    uint64
 
 	// Maintenance state. step is the current maintenance step's
@@ -2143,9 +2146,18 @@ func (p *Pager) MaxUnits() uint64 { return uint64(p.maxSize / UnitSize) }
 // MetaUnitCount is the reserved meta region's extent in unit ids.
 func (p *Pager) MetaUnitCount() node.UnitID { return metaUnits }
 
-// ResetQuarantined clears the surfaced quarantine count — the sweep's
-// completion, having re-entered the leaked pages.
-func (p *Pager) ResetQuarantined() { p.quarantined.Store(0) }
+// ClearQuarantinedThrough settles the surfaced quarantine count once a
+// sweep has marked every acquirable state with no state preceding the
+// newest quarantined RPL truncation (oldestMarked >= qNewestSeq).
+func (p *Pager) ClearQuarantinedThrough(oldestMarked uint64) {
+	p.quarantineMu.Lock()
+	if p.qCount > 0 && p.qNewestSeq <= oldestMarked {
+		p.qCount = 0
+		p.qNewestSeq = 0
+		p.quarantined.Store(0)
+	}
+	p.quarantineMu.Unlock()
+}
 
 // stampFrame writes a frame's trailing digest: the last 8 bytes hold
 // XXH3-64 over everything before them; the node layouts reserve them

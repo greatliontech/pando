@@ -6,10 +6,13 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"testing"
 	"time"
 
 	"github.com/greatliontech/pando/internal/node"
+	"github.com/greatliontech/pando/internal/pager"
 	"github.com/greatliontech/pando/internal/tree"
 )
 
@@ -1231,6 +1234,458 @@ func TestCloseClearsInFlightDefragCircuitAndScrubMalformedRootRegistry(t *testin
 		}
 		if len(repRot.Faults) != 1 || repRot.Faults[0].Page != uint64(regRoot) || repRot.Units != 1 {
 			t.Fatalf("encrypted Scrub tampered root report = %+v, want 1 fault on %d and Units=1", repRot, regRoot)
+		}
+	})
+}
+
+func TestCompactAndDefragRollbackStateAndCountersOnFailure(t *testing.T) {
+	flipByte := func(t *testing.T, path string, u node.UnitID, off int64) {
+		t.Helper()
+		f, err := os.OpenFile(path, os.O_RDWR, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		pos := int64(u)*4096 + off
+		var b [1]byte
+		if _, err := f.ReadAt(b[:], pos); err != nil {
+			t.Fatal(err)
+		}
+		b[0] ^= 0xFF
+		if _, err := f.WriteAt(b[:], pos); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	openFaultDB := func(t *testing.T) (*DB, string, *faultVFS) {
+		t.Helper()
+		path := filepath.Join(t.TempDir(), "fault.pando")
+		osv, err := pager.CreateOSVFS(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fv := &faultVFS{VFS: osv}
+		db, err := openOrCreateWithVFS(path, Options{}, fv)
+		if err != nil {
+			_ = osv.Close()
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = db.Close() })
+		return db, path, fv
+	}
+
+	t.Run("compactStep-mid-walk-and-commit-failures-zero-report-and-stats", func(t *testing.T) {
+		db, path, fv := openFaultDB(t)
+		val := bytes.Repeat([]byte("C"), 2800)
+		// Create "00-spacer" first (low units), "b" second (middle units), and "a" third
+		// (high tail units, while "a" < "b" lexicographically so relocateAll walks "a"
+		// first and relocates Moved > 0 units into "00-spacer"'s freed low space before
+		// hitting "b").
+		for _, name := range []string{"00-spacer", "b", "a"} {
+			if err := db.Update(func(tx *Tx) error {
+				tr, err := tx.CreateTree(name, TreeConfig{})
+				if err != nil {
+					return err
+				}
+				for i := 0; i < 40; i++ {
+					if err := tr.Put([]byte(fmt.Sprintf("k/%04d", i)), val); err != nil {
+						return err
+					}
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := db.Update(func(tx *Tx) error {
+			return tx.DropTree("00-spacer")
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Update(func(tx *Tx) error {
+			trB, err := tx.Tree("b")
+			if err != nil {
+				return err
+			}
+			return trB.Put([]byte("bump"), []byte("1"))
+		}); err != nil {
+			t.Fatal(err)
+		}
+		var bTail node.UnitID
+		if err := db.View(func(tx *Tx) error {
+			trB, err := tx.Tree("b")
+			if err != nil {
+				return err
+			}
+			bTail = trB.t.Root()
+			return nil
+		}); err != nil || bTail == 0 {
+			t.Fatalf("locate bTail: id=%d err=%v", bTail, err)
+		}
+
+		// 1. Mid-walk ErrCorrupt on tree "b" after relocating pages of tree "a":
+		// flip byte 0 (page type) so t.nodePage(bTail) rejects even with pageVerified set.
+		flipByte(t, path, bTail, 0)
+		rep, err := db.CompactStep(128)
+		flipByte(t, path, bTail, 0)
+		if !errors.Is(err, ErrCorrupt) {
+			t.Fatalf("CompactStep on corrupt tree b = %v, want ErrCorrupt", err)
+		}
+		if rep.Moved != 0 || rep.Done {
+			t.Fatalf("failed CompactStep report = %+v, want Moved=0 Done=false", rep)
+		}
+		if got := db.Stats().RelocatedUnits; got != 0 {
+			t.Fatalf("failed CompactStep incremented RelocatedUnits to %d, want 0", got)
+		}
+
+		// 2. Commit-time ErrNoSpace after the closure relocated pages cleanly.
+		fv.failWrites.Store(true)
+		repSpace, errSpace := db.CompactStep(64)
+		fv.failWrites.Store(false)
+		if !errors.Is(errSpace, ErrNoSpace) {
+			t.Fatalf("CompactStep under failWrites = %v, want ErrNoSpace", errSpace)
+		}
+		if repSpace.Moved != 0 || repSpace.Done {
+			t.Fatalf("Commit-failed CompactStep report = %+v, want Moved=0 Done=false", repSpace)
+		}
+		if got := db.Stats().RelocatedUnits; got != 0 {
+			t.Fatalf("Commit-failed CompactStep incremented RelocatedUnits to %d, want 0", got)
+		}
+
+		// Restored store compacts cleanly afterward.
+		repOK, err := db.CompactStep(64)
+		if err != nil || repOK.Moved == 0 {
+			t.Fatalf("CompactStep after restore = (%+v, %v), want Moved > 0", repOK, err)
+		}
+		if got := db.Stats().RelocatedUnits; got != uint64(repOK.Moved) {
+			t.Fatalf("RelocatedUnits after clean CompactStep = %d, want %d", got, repOK.Moved)
+		}
+	})
+
+	t.Run("defragStep-rolls-back-circuit-exclusions-and-counters-on-slice-and-commit-errors", func(t *testing.T) {
+		db, path, fv := openFaultDB(t)
+		val := bytes.Repeat([]byte("D"), 3000)
+		if err := db.Update(func(tx *Tx) error {
+			t1, err := tx.CreateTree("01-first", TreeConfig{})
+			if err != nil {
+				return err
+			}
+			if err := t1.Put([]byte("k"), []byte("v")); err != nil {
+				return err
+			}
+			t2, err := tx.CreateTree("02-victim", TreeConfig{})
+			if err != nil {
+				return err
+			}
+			if err := t2.Put([]byte("k"), []byte("v")); err != nil {
+				return err
+			}
+			trA, err := tx.CreateTree("a", TreeConfig{})
+			if err != nil {
+				return err
+			}
+			for i := 0; i < 90; i++ {
+				if err := trA.Put([]byte(fmt.Sprintf("k/%04d", i)), val); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		// Delete 3 of every 4 entries in "a" to create 4-unit pack-worthy windows with 1 live page.
+		if err := db.Update(func(tx *Tx) error {
+			trA, err := tx.Tree("a")
+			if err != nil {
+				return err
+			}
+			for i := 0; i < 90; i++ {
+				if i%4 != 0 {
+					if _, err := trA.Delete([]byte(fmt.Sprintf("k/%04d", i))); err != nil {
+						return err
+					}
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		// Advance one commit so retired pages become eligible in DefragTargets.
+		if err := db.Update(func(tx *Tx) error {
+			t2, err := tx.Tree("02-victim")
+			if err != nil {
+				return err
+			}
+			return t2.Put([]byte("bump"), []byte("1"))
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		var bLeaf node.UnitID
+		if err := db.View(func(tx *Tx) error {
+			t2, err := tx.Tree("02-victim")
+			if err != nil {
+				return err
+			}
+			bLeaf = t2.t.Root()
+			return nil
+		}); err != nil || bLeaf == 0 {
+			t.Fatalf("locate bLeaf: id=%d err=%v", bLeaf, err)
+		}
+
+		// 1. Circuit-opening failure: corrupt 02-victim type byte so slice 1 finishes "01-first"
+		// (c.treeIdx: 0->1) and fails with ErrCorrupt on "02-victim". db.defrag and circuitExcl must roll back to nil/0!
+		flipByte(t, path, bLeaf, 0)
+		repFailOpen, err := db.DefragStep(4)
+		flipByte(t, path, bLeaf, 0)
+		if !errors.Is(err, ErrCorrupt) {
+			t.Fatalf("DefragStep opening failure = %v, want ErrCorrupt", err)
+		}
+		if repFailOpen.Windows != 0 || repFailOpen.Moved != 0 || len(repFailOpen.Chosen) != 0 || repFailOpen.CircuitDone {
+			t.Fatalf("failed opening DefragStep report = %+v, want zero DefragReport", repFailOpen)
+		}
+		if db.defrag != nil || db.p.CircuitExclusionCount() != 0 {
+			t.Fatalf("failed opening DefragStep leaked circuit state: defrag=%v excl=%d", db.defrag, db.p.CircuitExclusionCount())
+		}
+		if st := db.Stats(); st.RelocatedUnits != 0 || st.DefragPacked != 0 {
+			t.Fatalf("failed opening DefragStep mutated stats: Relocated=%d Packed=%d", st.RelocatedUnits, st.DefragPacked)
+		}
+
+		// 2. Open a multi-slice circuit cleanly on "00-big" + "01-first" + "02-victim" + "a"
+		// where "00-big" (~85 inline leaves > 64 visit budget) pauses mid-tree on slice 1,
+		// then inject mid-circuit failure on slice 2 and verify exact cursor restoration.
+		inlineVal := bytes.Repeat([]byte("I"), 500)
+		if err := db.Update(func(tx *Tx) error {
+			tr0, err := tx.CreateTree("00-big", TreeConfig{})
+			if err != nil {
+				return err
+			}
+			for i := 0; i < 500; i++ {
+				if err := tr0.Put([]byte(fmt.Sprintf("k/%04d", i)), inlineVal); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		rep1, err := db.DefragStep(4)
+		if err != nil || rep1.Windows == 0 || rep1.CircuitDone || db.defrag == nil || db.defrag.treeIdx != 0 || len(db.defrag.resume) == 0 {
+			t.Fatalf("slice 1 = (%+v, %v), defrag=%+v; want paused inside 00-big", rep1, err, db.defrag)
+		}
+		wantTreeIdx := db.defrag.treeIdx
+		wantResume := append([]int(nil), db.defrag.resume...)
+		wantSlices := db.defrag.slices
+		wantExcl := db.p.CircuitExclusionCount()
+		relocAfter1 := db.Stats().RelocatedUnits
+
+		// Slice 2 finishes 00-big (treeIdx 0->1), finishes 01-first (1->2), and hits 02-victim!
+		flipByte(t, path, bLeaf, 0)
+		repMidFail, err := db.DefragStep(4)
+		flipByte(t, path, bLeaf, 0)
+		if !errors.Is(err, ErrCorrupt) {
+			t.Fatalf("mid-circuit DefragStep on corrupt b = %v, want ErrCorrupt", err)
+		}
+		if repMidFail.Moved != 0 || repMidFail.Packed != 0 || repMidFail.CircuitDone {
+			t.Fatalf("failed mid-circuit report = %+v, want zeroed", repMidFail)
+		}
+		if db.defrag == nil || db.defrag.treeIdx != wantTreeIdx || !slices.Equal(db.defrag.resume, wantResume) || db.defrag.slices != wantSlices || db.defrag.completed {
+			t.Fatalf("mid-circuit rollback mismatch: got %+v, want treeIdx=%d resume=%v slices=%d", db.defrag, wantTreeIdx, wantResume, wantSlices)
+		}
+		if got := db.p.CircuitExclusionCount(); got != wantExcl {
+			t.Fatalf("CircuitExclusionCount after mid-circuit rollback = %d, want %d", got, wantExcl)
+		}
+		if got := db.Stats().RelocatedUnits; got != relocAfter1 {
+			t.Fatalf("RelocatedUnits after mid-circuit rollback = %d, want %d", got, relocAfter1)
+		}
+
+		// 3. Commit-time ErrNoSpace on the circuit-completing slice: advance to
+		// c.slices == maintCircuitSliceCap-1 so the next DefragStep force-completes
+		// (setting c.completed=true, rep.Packed > 0, tx.reg().Touch()), then fail
+		// Commit via fv.failWrites. Abort + restoreDefrag must roll back circuit,
+		// defragRot, RelocatedUnits, and DefragPacked!
+		db.defrag.slices = maintCircuitSliceCap - 1
+		preIdx := db.defrag.treeIdx
+		preResume := slices.Clone(db.defrag.resume)
+		preSlices := db.defrag.slices
+		preRot := db.defragRot
+		prePacked := db.Stats().DefragPacked
+		preReloc := db.Stats().RelocatedUnits
+
+		fv.failWrites.Store(true)
+		repCommitFail, cerr := db.DefragStep(4)
+		fv.failWrites.Store(false)
+		if !errors.Is(cerr, ErrNoSpace) {
+			t.Fatalf("Commit-failed DefragStep = %v, want ErrNoSpace", cerr)
+		}
+		if repCommitFail.Packed != 0 || repCommitFail.Moved != 0 || repCommitFail.CircuitDone {
+			t.Fatalf("Commit-failed DefragStep report = %+v, want zeroed", repCommitFail)
+		}
+		if db.Stats().DefragPacked != prePacked || db.Stats().RelocatedUnits != preReloc {
+			t.Fatalf("Commit-failed DefragStep leaked stats: Packed %d->%d Reloc %d->%d",
+				prePacked, db.Stats().DefragPacked, preReloc, db.Stats().RelocatedUnits)
+		}
+		if db.defrag == nil || db.defrag.treeIdx != preIdx || !slices.Equal(db.defrag.resume, preResume) || db.defrag.slices != preSlices || db.defrag.completed || db.defragRot != preRot {
+			t.Fatalf("Commit-failed DefragStep did not restore circuit/rot: %+v rot=%d (want idx=%d resume=%v slices=%d rot=%d)",
+				db.defrag, db.defragRot, preIdx, preResume, preSlices, preRot)
+		}
+
+		// Now co-batch a completing DefragStep(4) followed by a cadenced defragStep(4, true, false)
+		// behind stallCommitter: call 1 completes the circuit (c.completed=true, CircuitDone=true),
+		// call 2 in the same batch hits db.defrag.completed, increments MaintSkips by 1 without
+		// clearing circuitExcl before composeRPL, and runBatch tears down db.defrag and circuitExcl on commit.
+		skipsBefore := db.Stats().MaintSkips
+		relStall, stallDone := stallCommitter(db)
+		type stepRes struct {
+			rep DefragReport
+			err error
+		}
+		res1Ch := make(chan stepRes, 1)
+		res2Ch := make(chan stepRes, 1)
+		go func() {
+			r, e := db.DefragStep(4)
+			res1Ch <- stepRes{r, e}
+		}()
+		deadline := time.Now().Add(5 * time.Second)
+		for len(db.writeq) < 1 {
+			if time.Now().After(deadline) {
+				relStall()
+				<-stallDone
+				t.Fatalf("timed out waiting for 1st co-batched DefragStep (writeq=%d)", len(db.writeq))
+			}
+			runtime.Gosched()
+		}
+		go func() {
+			r, e := db.defragStep(4, true, false)
+			res2Ch <- stepRes{r, e}
+		}()
+		for len(db.writeq) < 2 {
+			if time.Now().After(deadline) {
+				relStall()
+				<-stallDone
+				t.Fatalf("timed out waiting for 2nd co-batched defragStep (writeq=%d)", len(db.writeq))
+			}
+			runtime.Gosched()
+		}
+		relStall()
+		<-stallDone
+		rA, rB := <-res1Ch, <-res2Ch
+		if rA.err != nil || rB.err != nil {
+			t.Fatalf("co-batched completing DefragStep errors: %v, %v", rA.err, rB.err)
+		}
+		doneRep, otherRep := rA.rep, rB.rep
+		if !doneRep.CircuitDone || otherRep.CircuitDone || otherRep.Windows != 0 {
+			t.Fatalf("co-batched DefragStep reports = (%+v, %+v), want CircuitDone on 1st and no-op skip on 2nd", doneRep, otherRep)
+		}
+		if got := db.Stats().MaintSkips; got != skipsBefore+1 {
+			t.Fatalf("MaintSkips after co-batched cadenced skip = %d, want %d", got, skipsBefore+1)
+		}
+		if db.defrag != nil || db.p.CircuitExclusionCount() != 0 {
+			t.Fatalf("completed circuit left defrag=%v excl=%d", db.defrag, db.p.CircuitExclusionCount())
+		}
+		if got := db.Stats().DefragPacked; got != prePacked+uint64(doneRep.Packed) {
+			t.Fatalf("DefragPacked after completion = %d, want %d", got, prePacked+uint64(doneRep.Packed))
+		}
+		if rep, err := db.Scrub(); err != nil || len(rep.Faults) != 0 {
+			t.Fatalf("Scrub after defrag rollback recovery: err=%v faults=%v", err, rep.Faults)
+		}
+	})
+
+	t.Run("defragStep-corrupt-registry-leaf-aborts-instead-of-skipping-tree", func(t *testing.T) {
+		db, path := openTemp(t, Options{})
+		defer db.Close()
+		seedWideRegistry(t, db, 400)
+		val := bytes.Repeat([]byte("R"), 3000)
+		if err := db.Update(func(tx *Tx) error {
+			tr, err := tx.Tree("t000")
+			if err != nil {
+				return err
+			}
+			for i := 0; i < 60; i++ {
+				if err := tr.Put([]byte(fmt.Sprintf("k/%04d", i)), val); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Update(func(tx *Tx) error {
+			tr, err := tx.Tree("t000")
+			if err != nil {
+				return err
+			}
+			for i := 0; i < 60; i++ {
+				if i%4 != 0 {
+					if _, err := tr.Delete([]byte(fmt.Sprintf("k/%04d", i))); err != nil {
+						return err
+					}
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Update(func(tx *Tx) error {
+			tr, err := tx.Tree("t001")
+			if err != nil {
+				return err
+			}
+			return tr.Put([]byte("bump"), []byte("1"))
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Update(func(tx *Tx) error {
+			tr, err := tx.Tree("t399")
+			if err != nil {
+				return err
+			}
+			inlineVal := bytes.Repeat([]byte("Z"), 500)
+			for i := 0; i < 500; i++ {
+				if err := tr.Put([]byte(fmt.Sprintf("z/%04d", i)), inlineVal); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		rep1, err := db.DefragStep(4)
+		if err != nil || rep1.Windows == 0 || rep1.CircuitDone {
+			t.Fatalf("slice 1 on wide registry = (%+v, %v)", rep1, err)
+		}
+		// Drop "t001" so db.catalog is invalidated and subsequent tx.Tree calls must walk the registry leaves.
+		if err := db.Update(func(tx *Tx) error {
+			return tx.DropTree("t001")
+		}); err != nil {
+			t.Fatal(err)
+		}
+		leaves := registryLeaves(t, db)
+		if len(leaves) < 3 {
+			t.Fatalf("expected >= 3 registry leaves, got %d", len(leaves))
+		}
+		// Corrupt byte 0 (page type) of the middle registry leaf (leaves[1]) so tx.Tree(name)
+		// fails with ErrCorrupt during circuit traversal BEFORE reaching t399 on leaves[len-1].
+		targetLeaf := leaves[1]
+		flipByte(t, path, targetLeaf, 0)
+		var regErr error
+		for i := 0; i < 32; i++ {
+			r, serr := db.DefragStep(4)
+			if serr != nil {
+				regErr = serr
+				break
+			}
+			if r.CircuitDone || (db.defrag != nil && db.defrag.treeIdx < len(db.defrag.names) && db.defrag.names[db.defrag.treeIdx] == "t399") {
+				flipByte(t, path, targetLeaf, 0)
+				t.Fatalf("DefragStep skipped corrupt middle registry leaf (done=%v, treeIdx=%d)", r.CircuitDone, db.defrag.treeIdx)
+			}
+		}
+		flipByte(t, path, targetLeaf, 0)
+		if !errors.Is(regErr, ErrCorrupt) {
+			t.Fatalf("DefragStep over corrupt non-root registry leaf = %v, want ErrCorrupt", regErr)
+		}
+		if db.defrag == nil || db.defrag.treeIdx >= len(db.defrag.names) {
+			t.Fatalf("expected circuit still positioned inside named trees after registry leaf error, got %+v", db.defrag)
 		}
 	})
 }

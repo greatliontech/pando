@@ -1,6 +1,7 @@
 package pando
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 
@@ -104,7 +105,11 @@ func (db *DB) compactStep(budget int, cadenced, accelerated bool) (CompactReport
 		rep.Done = done
 		return nil
 	})
-	if err == nil && (!skipped || owed) {
+	if err != nil {
+		return CompactReport{Released: db.p.ReleasedUnits()}, err
+	}
+	db.stats.relocatedUnits.Add(uint64(rep.Moved))
+	if !skipped || owed {
 		if cerr := db.Checkpoint(); cerr != nil {
 			err = cerr
 		}
@@ -112,7 +117,6 @@ func (db *DB) compactStep(budget int, cadenced, accelerated bool) (CompactReport
 	if err == nil {
 		db.stats.maintIdle.Store(db.p.ReleasedUnits() == relBefore)
 	}
-	db.stats.relocatedUnits.Add(uint64(rep.Moved))
 	rep.Released = db.p.ReleasedUnits()
 	return rep, err
 }
@@ -163,14 +167,50 @@ type DefragReport struct {
 }
 
 type defragCircuit struct {
-	windows []node.UnitRange
-	winSize int
-	names   []string
-	base    int   // rotation offset the names were built with
-	treeIdx int   // index into names; len(names) = the registry's turn
-	resume  []int // current tree's paused child-index path
-	slices  int   // slices this circuit has run (the duration cap)
-	wedged  int   // consecutive no-progress same-position slices
+	windows   []node.UnitRange
+	winSize   int
+	names     []string
+	base      int   // rotation offset the names were built with
+	treeIdx   int   // index into names; len(names) = the registry's turn
+	resume    []int // current tree's paused child-index path
+	slices    int   // slices this circuit has run (the duration cap)
+	wedged    int   // consecutive no-progress same-position slices
+	completed bool  // unifying slice finished; awaiting end-of-batch exclusion teardown
+}
+
+type defragSavepoint struct {
+	hasCircuit bool
+	circuit    defragCircuit
+	rot        int
+}
+
+func (db *DB) saveDefrag() defragSavepoint {
+	sp := defragSavepoint{rot: db.defragRot}
+	if db.defrag != nil {
+		sp.hasCircuit = true
+		sp.circuit = *db.defrag
+		sp.circuit.windows = slices.Clone(db.defrag.windows)
+		sp.circuit.resume = slices.Clone(db.defrag.resume)
+	}
+	return sp
+}
+
+func (db *DB) restoreDefrag(sp defragSavepoint) {
+	db.defragRot = sp.rot
+	if !sp.hasCircuit {
+		if db.defrag != nil {
+			db.defrag = nil
+			db.p.SetCircuitExclusions(nil)
+		}
+		return
+	}
+	if db.defrag == nil {
+		c := sp.circuit
+		db.defrag = &c
+	} else {
+		*db.defrag = sp.circuit
+	}
+	db.p.SetCircuitExclusions(db.defrag.windows)
 }
 
 const (
@@ -206,6 +246,13 @@ func (db *DB) defragStep(budget int, cadenced, accelerated bool) (DefragReport, 
 	skipped, owed := false, false
 	err := db.Update(func(tx *Tx) error {
 		db.stats.maintSteps.Add(1)
+		if db.defrag != nil && db.defrag.completed {
+			if cadenced {
+				db.stats.maintSkips.Add(1)
+			}
+			skipped, owed = true, db.p.ReleaseOwed()
+			return nil
+		}
 		if cadenced {
 			if db.p.LivePins() {
 				if db.defrag != nil {
@@ -263,6 +310,9 @@ func (db *DB) defragStep(budget int, cadenced, accelerated bool) (DefragReport, 
 			} else {
 				h, err := tx.Tree(c.names[c.treeIdx])
 				if err != nil {
+					if !errors.Is(err, ErrTreeNotFound) {
+						return err
+					}
 					c.treeIdx++
 					c.resume = nil
 					continue
@@ -311,29 +361,28 @@ func (db *DB) defragStep(budget int, cadenced, accelerated bool) (DefragReport, 
 					rep.Marked++
 				}
 			}
-			db.stats.defragPacked.Add(uint64(rep.Packed))
+			c.completed = true
 			rep.CircuitDone = true
-			if cadenced && rep.Marked == 0 {
-				db.sched.accelQuota = 0
-			}
 		}
 		if rep.Moved > 0 || rep.Packed > 0 {
 			tx.reg().Touch()
 		}
 		return nil
 	})
-	if err == nil && rep.CircuitDone {
-		err = db.Update(func(tx *Tx) error {
-			db.p.SetCircuitExclusions(nil)
-			db.defrag = nil
-			return nil
-		})
+	if err != nil {
+		return DefragReport{}, err
 	}
-	if err == nil && (!skipped || owed) {
+	if rep.CircuitDone {
+		db.stats.defragPacked.Add(uint64(rep.Packed))
+		if cadenced && rep.Marked == 0 {
+			db.sched.accelQuota = 0
+		}
+	}
+	db.stats.relocatedUnits.Add(uint64(rep.Moved))
+	if !skipped || owed {
 		if cerr := db.Checkpoint(); cerr != nil {
 			err = cerr
 		}
 	}
-	db.stats.relocatedUnits.Add(uint64(rep.Moved))
 	return rep, err
 }

@@ -12,6 +12,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/greatliontech/pando/internal/node"
 )
 
 func openLockFileRWForTest(lockPath string) (*os.File, error) {
@@ -906,4 +908,209 @@ func TestCrossProcessCorruptLiveReaderSlotSweepAndStats(t *testing.T) {
 
 	// Restore clean slot state before deferred release.
 	dbB.coord.PublishReaderSlot(slotIdx, 1, 0)
+}
+
+func TestCrossProcessRPLQuarantineSurvivesPeerSyncUntilSweep(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "quarantine-sync.pando")
+	seed, err := Create(path, Options{CrossProcess: &CrossProcessOptions{}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	val := bytes.Repeat([]byte("Q"), 3200)
+	if err := seed.Update(func(tx *Tx) error {
+		tr, err := tx.CreateTree("q", TreeConfig{})
+		if err != nil {
+			return err
+		}
+		for i := 0; i < 220; i++ {
+			if err := tr.Put([]byte(fmt.Sprintf("k/%04d", i)), val); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		_ = seed.Close()
+		t.Fatal(err)
+	}
+	// Hold a snapshot at seq 2 and run 160 distinct commits (distinct RetireSeqs
+	// never coalesce across commits), forcing >= 2 RPL segments (> 145 entries).
+	pin, err := seed.Snapshot()
+	if err != nil {
+		_ = seed.Close()
+		t.Fatal(err)
+	}
+	for step := 0; step < 160; step++ {
+		if err := seed.Update(func(tx *Tx) error {
+			tr, err := tx.Tree("q")
+			if err != nil {
+				return err
+			}
+			return tr.Put([]byte(fmt.Sprintf("k/%04d", step)), []byte("small"))
+		}); err != nil {
+			_ = pin.Close()
+			_ = seed.Close()
+			t.Fatal(err)
+		}
+	}
+	if err := pin.Close(); err != nil {
+		_ = seed.Close()
+		t.Fatal(err)
+	}
+	meta := seed.p.Meta()
+	if meta.RPLHead == 0 || meta.RPLTail == 0 || meta.RPLHead == meta.RPLTail {
+		_ = seed.Close()
+		t.Fatalf("expected multi-segment RPL chain, got head=%d tail=%d", meta.RPLHead, meta.RPLTail)
+	}
+	if err := seed.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Corrupt the older RPLHead segment on disk so Open quarantines it while keeping RPLTail.
+	rotAt(t, path, node.UnitID(meta.RPLHead), 0, []byte{0xFF})
+
+	dbA, err := Open(path, Options{CrossProcess: &CrossProcessOptions{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dbA.Close()
+	dbB, err := Open(path, Options{CrossProcess: &CrossProcessOptions{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dbB.Close()
+
+	if qA, qB := dbA.Stats().Quarantined, dbB.Stats().Quarantined; qA == 0 || qB == 0 {
+		t.Fatalf("expected Quarantined > 0 on both handles at open, got dbA=%d dbB=%d", qA, qB)
+	}
+
+	// Peer dbB commits a write, publishing the truncated RPL chain on disk.
+	if err := dbB.Update(func(tx *Tx) error {
+		tr, err := tx.Tree("q")
+		if err != nil {
+			return err
+		}
+		return tr.Put([]byte("peer-after-quarantine"), []byte("ok"))
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// dbA commits its own foreground write, running SyncFromDiskForWrite -> loadRPL()
+	// over dbB's clean truncated RPL chain. Quarantined must remain > 0 until SweepLeaked succeeds!
+	if err := dbA.Update(func(tx *Tx) error {
+		tr, err := tx.Tree("q")
+		if err != nil {
+			return err
+		}
+		return tr.Put([]byte("local-after-peer"), []byte("ok"))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := dbA.Stats().Quarantined; got == 0 {
+		t.Fatal("SyncFromDiskForWrite wiped dbA.Stats().Quarantined before SweepLeaked ran")
+	}
+
+	// A SweepLeaked on dbA reclaims the orphaned RPL units and clears Quarantined.
+	swept, err := dbA.SweepLeaked()
+	if err != nil {
+		t.Fatalf("dbA.SweepLeaked: %v", err)
+	}
+	if swept == 0 {
+		t.Fatal("expected SweepLeaked to reclaim orphaned units from quarantined RPL segment")
+	}
+	if got := dbA.Stats().Quarantined; got != 0 {
+		t.Fatalf("dbA.Stats().Quarantined after SweepLeaked = %d, want 0", got)
+	}
+	// Peer dbB's subsequent SweepLeaked adopts dbA's swept state cleanly (0 newly swept) and clears its Quarantined.
+	sweptB, err := dbB.SweepLeaked()
+	if err != nil {
+		t.Fatalf("dbB.SweepLeaked: %v", err)
+	}
+	if sweptB != 0 {
+		t.Fatalf("dbB.SweepLeaked swept = %d, want 0 after adopting dbA's sweep", sweptB)
+	}
+	if got := dbB.Stats().Quarantined; got != 0 {
+		t.Fatalf("dbB.Stats().Quarantined after SweepLeaked = %d, want 0", got)
+	}
+
+	// Verify lagging-pin quarantine retention & conservation: seed "lag/%04d" (val)
+	// first so those extent units are LIVE at lagSnap, acquire lagSnap on dbA, then
+	// overwrite "lag/%04d" across 160 commits on dbB (retiring lagSnap's units into
+	// meta2.RPLHead), corrupt meta2.RPLHead on disk, and have dbA adopt via Update.
+	if err := dbB.Update(func(tx *Tx) error {
+		tr, err := tx.Tree("q")
+		if err != nil {
+			return err
+		}
+		for i := 0; i < 160; i++ {
+			if err := tr.Put([]byte(fmt.Sprintf("lag/%04d", i)), val); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	lagSnap, err := dbA.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 160; i++ {
+		if err := dbB.Update(func(tx *Tx) error {
+			tr, err := tx.Tree("q")
+			if err != nil {
+				return err
+			}
+			return tr.Put([]byte(fmt.Sprintf("lag/%04d", i)), []byte("tiny"))
+		}); err != nil {
+			_ = lagSnap.Close()
+			t.Fatal(err)
+		}
+	}
+	meta2 := dbB.p.Meta()
+	if meta2.RPLHead == 0 || meta2.RPLHead == meta2.RPLTail {
+		_ = lagSnap.Close()
+		t.Fatalf("expected 2nd multi-segment RPL chain on dbB, got head=%d tail=%d", meta2.RPLHead, meta2.RPLTail)
+	}
+	rotAt(t, path, node.UnitID(meta2.RPLHead), 0, []byte{0xEE})
+	if err := dbA.Update(func(tx *Tx) error {
+		tr, err := tx.Tree("q")
+		if err != nil {
+			return err
+		}
+		return tr.Put([]byte("adopt-corrupt-rpl"), []byte("1"))
+	}); err != nil {
+		_ = lagSnap.Close()
+		t.Fatal(err)
+	}
+	if got := dbA.Stats().Quarantined; got == 0 {
+		_ = lagSnap.Close()
+		t.Fatal("expected dbA.Stats().Quarantined > 0 after adopting corrupt RPLHead")
+	}
+	// SweepLeaked while lagSnap (oldestMarked < qNewestSeq) is open marks lagSnap's
+	// still-live extents and MUST retain Quarantined > 0 until lagSnap closes!
+	if _, err := dbA.SweepLeaked(); err != nil {
+		_ = lagSnap.Close()
+		t.Fatalf("dbA.SweepLeaked under lagSnap: %v", err)
+	}
+	if got := dbA.Stats().Quarantined; got == 0 {
+		_ = lagSnap.Close()
+		t.Fatal("SweepLeaked cleared Quarantined while lagging snapshot preceded qNewestSeq")
+	}
+	if err := lagSnap.Close(); err != nil {
+		t.Fatal(err)
+	}
+	sweptAfter, err := dbA.SweepLeaked()
+	if err != nil {
+		t.Fatalf("dbA.SweepLeaked after lagSnap close: %v", err)
+	}
+	if sweptAfter == 0 {
+		t.Fatal("expected second SweepLeaked after lagSnap.Close() to reclaim the previously pinned quarantined units")
+	}
+	if got := dbA.Stats().Quarantined; got != 0 {
+		t.Fatalf("dbA.Stats().Quarantined after lagSnap close + SweepLeaked = %d, want 0", got)
+	}
+
+	if rep, err := dbA.Scrub(); err != nil || len(rep.Faults) != 0 {
+		t.Fatalf("Scrub after quarantine sweep: err=%v faults=%v", err, rep.Faults)
+	}
 }

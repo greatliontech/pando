@@ -1004,3 +1004,93 @@ func TestReleasePagesScrubsEncryptedJudgedScratch(t *testing.T) {
 		assertZero(t, "extBodyBuf", tr.extBodyBuf)
 	})
 }
+
+type allocHookPager struct {
+	*memPager
+	onAllocExtent func()
+}
+
+func (p *allocHookPager) AllocExtent(length uint64) (node.UnitID, []byte, []byte) {
+	id, hb, body := p.memPager.AllocExtent(length)
+	if p.onAllocExtent != nil {
+		p.onAllocExtent()
+	}
+	return id, hb, body
+}
+
+func TestRelocateAndUpsertSurfaceParkedExtentRetirementFault(t *testing.T) {
+	grant := func(_, _, _ int) bool { return true }
+
+	t.Run("relocate-copyItemRuns-checks-parked-retireExtent", func(t *testing.T) {
+		cfg := node.Config{PageSize: 4096, GroupTarget: 16, Checksums: true}
+		m := newMemPager()
+		hp := &allocHookPager{memPager: m}
+		tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchSegregated{}, 0, hp, nil)
+		val := bytesOf(9000, 'R') // 1 head + 3 followers = 4 units
+		if err := tr.Put([]byte("ext-a"), val); err != nil {
+			t.Fatal(err)
+		}
+		if err := tr.Put([]byte("ext-b"), val); err != nil {
+			t.Fatal(err)
+		}
+		m.commitAll()
+
+		var extHeads []node.UnitID
+		if err := (node.LeafInterleaved{}).ExtentRefs(&cfg, m.arenaAt(tr.Root()), nil, func(ve node.ExtentRef) {
+			extHeads = append(extHeads, ve.Page)
+		}); err != nil || len(extHeads) != 2 {
+			t.Fatalf("ExtentRefs: heads=%v err=%v", extHeads, err)
+		}
+
+		// Simulate writeExtent reusing a follower unit on the 2nd relocated item
+		// after item 0 has already relocated into rw.remap and judgedExtent has
+		// authenticated item 1: Readable(extHeads[1], 4) turns false when retireExtent
+		// runs, parking ErrCorrupt in tr.tcErr.
+		tr = NewWriter(cfg, node.LeafInterleaved{}, node.BranchSegregated{}, tr.Root(), hp, nil)
+		allocs := 0
+		hp.onAllocExtent = func() {
+			allocs++
+			if allocs == 2 {
+				m.allocEnd[extHeads[1]] = extHeads[1] + 1
+			}
+		}
+		_, _, _, _, err := tr.RelocateCircuitSlice([]node.UnitRange{{Lo: 0, Hi: ^node.UnitID(0)}}, 1<<30, 0, nil, grant, nil)
+		if !errors.Is(err, ErrCorrupt) {
+			t.Fatalf("RelocateCircuitSlice with refused extent retirement = %v, want ErrCorrupt", err)
+		}
+		if tr.Poisoned() == nil {
+			t.Fatal("RelocateCircuitSlice did not poison Tree on refused extent retirement")
+		}
+	})
+
+	t.Run("upsertLeaf-checks-parked-retireFreed-before-insert", func(t *testing.T) {
+		cfg := node.Config{PageSize: 4096, GroupTarget: 16, Checksums: true}
+		m := newMemPager()
+		tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchPlain{}, 0, m, nil)
+		val := bytesOf(9000, 'U')
+		if err := tr.Put([]byte("k"), val); err != nil {
+			t.Fatal(err)
+		}
+		m.commitAll()
+
+		var extHead node.UnitID
+		if err := (node.LeafInterleaved{}).ExtentRefs(&cfg, m.arenaAt(tr.Root()), nil, func(ve node.ExtentRef) {
+			extHead = ve.Page
+		}); err != nil || extHead == 0 {
+			t.Fatalf("ExtentRefs: head=%d err=%v", extHead, err)
+		}
+
+		tr = NewWriter(cfg, node.LeafInterleaved{}, node.BranchPlain{}, tr.Root(), m, nil)
+		m.allocEnd[extHead] = extHead + 1
+		err := tr.Put([]byte("k"), []byte("inline-replacement"))
+		if !errors.Is(err, ErrCorrupt) {
+			t.Fatalf("Put overwrite with unreadable old extent = %v, want ErrCorrupt", err)
+		}
+		if tr.Poisoned() == nil {
+			t.Fatal("Put overwrite did not poison Tree on refused retirement")
+		}
+		if got := node.Count(m.arenaAt(tr.Root())); got != 0 {
+			t.Fatalf("upsertLeaf executed Insert after parked retirement fault: count=%d, want 0", got)
+		}
+	})
+}

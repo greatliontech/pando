@@ -422,6 +422,7 @@ func (db *DB) runBatch(batch []*update) {
 			ckpt = true
 		}
 	}
+	batchDefrag := db.saveDefrag()
 	var commitErr error
 	if groups := partitionScoped(batch); groups != nil {
 		db.stats.parallelBatches.Add(1)
@@ -436,7 +437,11 @@ func (db *DB) runBatch(batch []*update) {
 				tx.setScope(u.scope)
 			}
 			sp := db.p.Save()
-			db.applyOne(tx, u, func() { db.p.RollbackTo(sp) })
+			dsp := db.saveDefrag()
+			db.applyOne(tx, u, func() {
+				db.p.RollbackTo(sp)
+				db.restoreDefrag(dsp)
+			})
 			tx.clearScope()
 		}
 	}
@@ -463,6 +468,7 @@ func (db *DB) runBatch(batch []*update) {
 		db.stats.syncNanos.Add(uint64(time.Since(t1)))
 		if commitErr != nil {
 			db.p.Abort()
+			db.restoreDefrag(batchDefrag)
 			if db.p.Faulted() != nil {
 				db.notifyFaultWaiters()
 			}
@@ -484,6 +490,10 @@ func (db *DB) runBatch(batch []*update) {
 		}
 	} else {
 		db.p.Abort()
+	}
+	if db.defrag != nil && db.defrag.completed {
+		db.p.SetCircuitExclusions(nil)
+		db.defrag = nil
 	}
 	var ckptErr error
 	if ckpt {
