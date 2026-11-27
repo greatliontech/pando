@@ -34,7 +34,8 @@ const (
 	coordHeaderSize      = 64
 	coordSlotSize        = 32
 	DefaultMaxReaders    = 4096
-	maxAllowedReaders    = 1 << 20
+	MaxAllowedReaders    = 1 << 20
+	maxAllowedReaders    = MaxAllowedReaders
 	DefaultRetryInterval = 50 * time.Millisecond
 
 	coordClosedBit int64 = 1 << 62
@@ -80,9 +81,10 @@ type CoordinatorOptions struct {
 
 // ReaderPin is one active cross-process reader's stabilized snapshot state.
 type ReaderPin struct {
-	Seq  uint64
-	Root node.UnitID
-	PID  uint64
+	Seq   uint64
+	Root  node.UnitID
+	PID   uint64
+	Local bool // true when held by this Coordinator handle
 }
 
 // Coordinator manages the <path>.lock sidecar for opt-in cross-process mode.
@@ -108,6 +110,12 @@ type Coordinator struct {
 	localMu      sync.Mutex
 	localHeld    []uint64
 	nextSlotHint atomic.Uint64
+
+	// readSyncMu serializes this handle's local observedSeq, cache invalidation,
+	// and liveFileSize refresh across concurrent cross-process readers without
+	// inflating struct Pager in single-process mode.
+	readSyncMu  sync.Mutex
+	observedSeq uint64
 
 	// opState packs coordClosedBit with the in-flight operation count so
 	// enterOp/exitOp/Close synchronize lock-free without WaitGroup races.
@@ -155,6 +163,24 @@ func parseCoordHeader(raw []byte, fileSize int64) (coordHeader, bool) {
 	return hdr, true
 }
 
+// ValidateCrossProcessOptions validates shared cross-process configuration
+// across DB and Pager entry points.
+func ValidateCrossProcessOptions(path string, anchored, hasCustomVFS bool, opts CoordinatorOptions) error {
+	if anchored {
+		return fmt.Errorf("pager: CrossProcess mode requires every-commit sync (Anchored must be false)")
+	}
+	if hasCustomVFS || path == "" {
+		return fmt.Errorf("pager: CrossProcess mode requires an OS filesystem path")
+	}
+	if opts.MaxReaders < 0 || opts.MaxReaders > MaxAllowedReaders {
+		return fmt.Errorf("pager: invalid MaxReaders %d", opts.MaxReaders)
+	}
+	if opts.RetryInterval < 0 {
+		return fmt.Errorf("pager: invalid RetryInterval %v", opts.RetryInterval)
+	}
+	return nil
+}
+
 // OpenCoordinator attaches to an existing valid <storePath>.lock sidecar or
 // initializes / atomically replaces a missing, corrupt, or stale sidecar under
 // the exclusive writer lock (REQ-core-cross-process). currentStoreSeq re-reads
@@ -165,17 +191,14 @@ func OpenCoordinator(
 	opts CoordinatorOptions,
 	currentStoreSeq func() (uint64, error),
 ) (*Coordinator, error) {
+	if err := ValidateCrossProcessOptions(storePath, false, false, opts); err != nil {
+		return nil, err
+	}
 	if opts.MaxReaders == 0 {
 		opts.MaxReaders = DefaultMaxReaders
 	}
-	if opts.MaxReaders < 0 || opts.MaxReaders > maxAllowedReaders {
-		return nil, fmt.Errorf("pager: invalid MaxReaders %d", opts.MaxReaders)
-	}
 	if opts.RetryInterval == 0 {
 		opts.RetryInterval = DefaultRetryInterval
-	}
-	if opts.RetryInterval < 0 {
-		return nil, fmt.Errorf("pager: invalid RetryInterval %v", opts.RetryInterval)
 	}
 	if storeID == ([file.StoreIDSize]byte{}) {
 		return nil, fmt.Errorf("pager: coordinator requires non-zero StoreID")
@@ -864,13 +887,15 @@ func (c *Coordinator) ActiveReaders(dst []ReaderPin, reapLaggingBefore uint64) [
 			if atomic.LoadUint64(&sl.Gen) != g1 {
 				continue
 			}
-			if reapLaggingBefore > 0 && seq != reapLaggingBefore && c.tryReapSingleSlot(idx) {
+			local := c.isLocalSlotHeld(idx)
+			if !local && reapLaggingBefore > 0 && seq != reapLaggingBefore && c.tryReapSingleSlot(idx) {
 				break
 			}
 			dst = append(dst, ReaderPin{
-				Seq:  seq,
-				Root: node.UnitID(root),
-				PID:  pid,
+				Seq:   seq,
+				Root:  node.UnitID(root),
+				PID:   pid,
+				Local: local,
 			})
 			break
 		}
@@ -949,6 +974,29 @@ func (c *Coordinator) CommittedSeq() uint64 {
 	}
 	defer c.exitOp()
 	return atomic.LoadUint64(&c.header().CommittedSeq)
+}
+
+// Waiters reports the active WaitCommit waiter count recorded in <path>.lock.
+func (c *Coordinator) Waiters() uint32 {
+	if !c.enterOp() {
+		return 0
+	}
+	defer c.exitOp()
+	return atomic.LoadUint32(&c.header().Waiters)
+}
+
+// WakeWaiters wakes any parked WaitCommit callers without advancing
+// CommittedSeq (used when a local handle latches ErrFaulted).
+func (c *Coordinator) WakeWaiters() {
+	if !c.enterOp() {
+		return
+	}
+	defer c.exitOp()
+	hdr := c.header()
+	atomic.AddUint32(&hdr.FutexSeq, 1)
+	if atomic.LoadUint32(&hdr.Waiters) > 0 {
+		c.wakeFutex(&hdr.FutexSeq)
+	}
 }
 
 // PublishCommit monotonically advances CommittedSeq to at least seq and wakes

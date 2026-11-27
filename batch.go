@@ -1,6 +1,8 @@
 package pando
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -349,6 +351,43 @@ func (db *DB) runBatch(batch []*update) {
 		}
 		return
 	}
+	if db.coord != nil {
+		releaseWriter, werr := db.coord.AcquireWriter(context.Background(), db.closing)
+		if werr != nil {
+			if errors.Is(werr, pager.ErrCoordinatorClosed) {
+				werr = ErrClosed
+			}
+			db.stats.applying.Store(0)
+			for _, u := range batch {
+				u.err = werr
+				u.signalDone()
+			}
+			return
+		}
+		defer releaseWriter()
+
+		adopted, serr := db.p.SyncFromDiskForWrite(db.committed.Store)
+		if serr != nil {
+			if db.p.Faulted() != nil {
+				db.notifyFaultWaiters()
+			}
+			db.stats.applying.Store(0)
+			for _, u := range batch {
+				u.err = serr
+				u.signalDone()
+			}
+			return
+		}
+		if adopted {
+			db.p.SetCircuitExclusions(nil)
+			db.defrag = nil
+			if db.p.LeakPending() {
+				db.recordSkip(db.p.Meta().Seq, 0)
+			}
+			db.coord.PublishCommit(db.p.Meta().Seq)
+			db.notifyWaiters()
+		}
+	}
 	tx.reset(db, db.p, db.p, db.p.Root(), db.p.Meta().Seq)
 	ckpt := false
 	for _, u := range batch {
@@ -396,6 +435,9 @@ func (db *DB) runBatch(batch []*update) {
 		db.stats.syncNanos.Add(uint64(time.Since(t1)))
 		if commitErr != nil {
 			db.p.Abort()
+			if db.p.Faulted() != nil {
+				db.notifyFaultWaiters()
+			}
 		} else {
 			db.stats.commits.Add(1)
 			db.stats.retiredUnits.Add(retired)
@@ -404,6 +446,10 @@ func (db *DB) runBatch(batch []*update) {
 			if tx.skipFaults > 0 {
 				db.recordSkip(db.p.Meta().Seq, tx.skipped)
 			}
+			if db.coord != nil {
+				db.coord.PublishCommit(db.p.Meta().Seq)
+			}
+			db.notifyWaiters()
 		}
 	} else {
 		db.p.Abort()
@@ -411,6 +457,11 @@ func (db *DB) runBatch(batch []*update) {
 	var ckptErr error
 	if ckpt {
 		ckptErr = db.p.Checkpoint()
+		if ckptErr == nil && db.coord != nil {
+			db.coord.PublishCommit(db.p.Meta().Seq)
+		} else if ckptErr != nil && db.p.Faulted() != nil {
+			db.notifyFaultWaiters()
+		}
 	}
 	tx.release()
 	db.stats.applying.Store(0)

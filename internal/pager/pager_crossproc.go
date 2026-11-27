@@ -1,0 +1,500 @@
+package pager
+
+import (
+	"cmp"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"slices"
+
+	"github.com/greatliontech/pando/internal/file"
+	"github.com/greatliontech/pando/internal/node"
+)
+
+func validateCrossProcessOptions(path string, opt Options) error {
+	_, isOS := opt.VFS.(*osVFS)
+	return ValidateCrossProcessOptions(path, opt.Anchored, opt.VFS != nil && !isOS, *opt.CrossProcess)
+}
+
+func minPhysicalStoreBytes(frontierBytes int64) int64 {
+	if windowsShrinkGate {
+		const winGran = 64 << 10
+		return (frontierBytes + winGran - 1) &^ (winGran - 1)
+	}
+	return frontierBytes
+}
+
+func classifyMetaErr(a, b []byte, err error) error {
+	if errors.Is(err, file.ErrInvalidKey) {
+		return err
+	}
+	if errors.Is(err, file.ErrTamperedMeta) {
+		return fmt.Errorf("%w: %w", node.ErrDigest, err)
+	}
+	if errors.Is(err, file.ErrMetaStructure) {
+		return fmt.Errorf("%w: %w", node.ErrStructure, err)
+	}
+	// No slot verifies under the current version. If a slot classifies as
+	// another version (magic + version fields alone), refuse by name rather
+	// than misdiagnosing the file as torn (REQ-format-version-gate).
+	magic := false
+	for _, slot := range [][]byte{a, b} {
+		if ver := file.ClassifyMeta(slot); ver != 0 && ver != file.FormatVersion {
+			return fmt.Errorf("pager: unrecognized format version %d", ver)
+		}
+		if file.HasMagic(slot) {
+			magic = true
+		}
+	}
+	kind := node.ErrStructure
+	if magic {
+		kind = node.ErrDigest
+	}
+	return fmt.Errorf("%w: %w", kind, err)
+}
+
+func validateRecoveredMeta(m file.Meta) error {
+	if m.UnitSize != UnitSize {
+		return fmt.Errorf("%w: file's unit size %d, want %d", node.ErrStructure, m.UnitSize, UnitSize)
+	}
+	if m.Seq == 0 {
+		return fmt.Errorf("%w: meta slot carries zero commit sequence", node.ErrStructure)
+	}
+	if m.HighWater < uint64(metaUnits) {
+		return fmt.Errorf("%w: meta slot highWater %d below meta region %d", node.ErrStructure, m.HighWater, metaUnits)
+	}
+	return nil
+}
+
+func (p *Pager) writeBackAdoptedSlot(a, b []byte, slot int) error {
+	slotLen := file.SlotEncodedSize(p.cipher)
+	adopted, off := a[:slotLen], int64(0)
+	if slot == 1 {
+		adopted, off = b[:slotLen], file.SlotBOffset
+	}
+	if err := p.pwrite(adopted, off); err != nil {
+		return fmt.Errorf("pager: adopted slot write-back: %w", err)
+	}
+	if err := p.sync(); err != nil {
+		return fmt.Errorf("pager: adopted slot barrier: %w", err)
+	}
+	return nil
+}
+
+func (p *Pager) preadSlotsRaw(a, b *[file.EncryptedSlotSize]byte) error {
+	pr, ok := p.f.(preadVFS)
+	if !ok {
+		if err := p.readAt(a[:], 0); err != nil {
+			return err
+		}
+		return p.readAt(b[:], file.SlotBOffset)
+	}
+	nA, err := pr.Pread(a[:], 0)
+	clear(a[nA:])
+	if err != nil && !errors.Is(err, io.EOF) {
+		return err
+	}
+	nB, err := pr.Pread(b[:], file.SlotBOffset)
+	clear(b[nB:])
+	if err != nil && !errors.Is(err, io.EOF) {
+		return err
+	}
+	return nil
+}
+
+// readSlotsStable reads Slot A and Slot B from <path> and decodes them via
+// decode, retrying on transient cross-read tears (both when neither slot
+// verifies and when only one slot verifies while the sibling is non-zero, so a
+// concurrent writer tearing the newer slot across two Pread calls can never
+// cause recovery to return the older superseded slot).
+func (p *Pager) readSlotsStable(
+	decode func(slotA, slotB []byte) (file.Meta, int, *file.Cipher, error),
+) (file.Meta, int, *file.Cipher, [file.EncryptedSlotSize]byte, [file.EncryptedSlotSize]byte, error) {
+	var a, b, a2, b2 [file.EncryptedSlotSize]byte
+	if err := p.preadSlotsRaw(&a, &b); err != nil {
+		return file.Meta{}, 0, nil, a, b, err
+	}
+	for attempt := 0; attempt < 32; attempt++ {
+		m, slot, c, err := decode(a[:], b[:])
+		if err == nil {
+			if verr := validateRecoveredMeta(m); verr != nil {
+				return file.Meta{}, 0, nil, a, b, verr
+			}
+			bothValid := file.SlotEnvelopeValid(a[:]) && file.SlotEnvelopeValid(b[:])
+			untouchedSlotB := slot == 0 && m.Seq == 1 && b == ([file.EncryptedSlotSize]byte{})
+			if !bothValid && !untouchedSlotB {
+				if rerr := p.preadSlotsRaw(&a2, &b2); rerr != nil {
+					return file.Meta{}, 0, nil, a, b, rerr
+				}
+				if a != a2 || b != b2 {
+					a, b = a2, b2
+					continue
+				}
+			}
+			return m, slot, c, a, b, nil
+		}
+		if rerr := p.preadSlotsRaw(&a2, &b2); rerr != nil {
+			return file.Meta{}, 0, nil, a, b, rerr
+		}
+		if a == a2 && b == b2 {
+			return file.Meta{}, 0, nil, a, b, classifyMetaErr(a[:], b[:], err)
+		}
+		a, b = a2, b2
+	}
+	_, _, _, err := decode(a[:], b[:])
+	return file.Meta{}, 0, nil, a, b, classifyMetaErr(a[:], b[:], err)
+}
+
+func (p *Pager) readSlotsInitialShared(key []byte) (file.Meta, int, *file.Cipher, error) {
+	m, slot, c, _, _, err := p.readSlotsStable(func(slotA, slotB []byte) (file.Meta, int, *file.Cipher, error) {
+		return file.RecoverStore(slotA, slotB, key)
+	})
+	return m, slot, c, err
+}
+
+func (p *Pager) readDiskSlotsWithCipher() (file.Meta, int, [file.EncryptedSlotSize]byte, [file.EncryptedSlotSize]byte, error) {
+	m, slot, _, a, b, err := p.readSlotsStable(func(slotA, slotB []byte) (file.Meta, int, *file.Cipher, error) {
+		m, s, rerr := file.RecoverWithCipher(slotA, slotB, p.cipher)
+		return m, s, p.cipher, rerr
+	})
+	if err != nil {
+		return file.Meta{}, 0, a, b, err
+	}
+	if p.meta.StoreID != ([file.StoreIDSize]byte{}) && m.StoreID != p.meta.StoreID {
+		return file.Meta{}, 0, a, b, fmt.Errorf("%w: store identity changed underneath open handle", node.ErrStructure)
+	}
+	return m, slot, a, b, nil
+}
+
+// ReadDurableSeq re-reads the store's durable Meta.Seq directly from <path>,
+// failing immediately with ErrFaulted if this handle latched a barrier fault.
+func (p *Pager) ReadDurableSeq() (uint64, error) {
+	if err := p.Faulted(); err != nil {
+		return 0, err
+	}
+	m, _, _, _, err := p.readDiskSlotsWithCipher()
+	if err != nil {
+		return 0, err
+	}
+	return m.Seq, nil
+}
+
+func (p *Pager) stabilizeReaderMeta(coord *Coordinator, slotIdx int) (file.Meta, int, error) {
+	// Publish conservative floor sentinel (Seq=1, Root=0) BEFORE reading m1 so
+	// no concurrent writer can reclaim m1's pages or shrink below m1's frontier
+	// before m1 is published, while MaintStates/SweepLeaked treats Root=0 as an
+	// empty registry without walking any unverified page ID.
+	coord.PublishReaderSlot(slotIdx, 1, 0)
+	m1, slot1, _, _, err := p.readDiskSlotsWithCipher()
+	if err != nil {
+		return file.Meta{}, 0, err
+	}
+	for {
+		coord.PublishReaderSlot(slotIdx, m1.Seq, node.UnitID(m1.Root))
+		m2, slot2, _, _, err := p.readDiskSlotsWithCipher()
+		if err != nil {
+			return file.Meta{}, 0, err
+		}
+		if m2 == m1 {
+			return m1, slot1, nil
+		}
+		m1, slot1 = m2, slot2
+	}
+}
+
+func (p *Pager) refreshMappedSize(coord *Coordinator, minBytes int64) (int64, error) {
+	sz, err := coord.ReadStabilizedSize(func() (int64, error) {
+		cur, serr := p.f.Size()
+		if serr != nil {
+			return 0, serr
+		}
+		if mv, ok := p.f.(mappedGrowthVFS); ok && cur > 0 {
+			if merr := mv.EnsureMapped(min(cur, p.maxSize)); merr != nil {
+				return 0, merr
+			}
+		}
+		return cur, nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	if sz < minBytes {
+		return 0, fmt.Errorf("%w: store file truncated (%d B) below committed frontier (%d B)", node.ErrStructure, sz, minBytes)
+	}
+	return sz, nil
+}
+
+func (p *Pager) syncWriterFileSize(m file.Meta, adopted bool) error {
+	sz, err := p.f.Size()
+	if err != nil {
+		return err
+	}
+	frontierBytes := int64(m.HighWater) * UnitSize
+	if sz < frontierBytes {
+		return fmt.Errorf("%w: store file truncated (%d B) below committed frontier (%d B)", node.ErrStructure, sz, frontierBytes)
+	}
+	if mv, ok := p.f.(mappedGrowthVFS); ok && sz > 0 {
+		if merr := mv.EnsureMapped(min(sz, p.maxSize)); merr != nil {
+			return merr
+		}
+	}
+	p.fileSize = sz
+	p.liveFileSize.Store(sz)
+	if p.coord != nil {
+		if sz > minPhysicalStoreBytes(frontierBytes) {
+			p.pendingShrink = frontierBytes
+			if adopted || p.pendingShrinkSeq == 0 {
+				p.pendingShrinkSeq = m.Seq
+			}
+		} else {
+			p.pendingShrink, p.pendingShrinkSeq = 0, 0
+		}
+		if adopted {
+			p.pendingReleased = 0
+		}
+	}
+	return nil
+}
+
+func (p *Pager) openCrossProcess(path string, copts CoordinatorOptions, key []byte) error {
+	m0, _, c, err := p.readSlotsInitialShared(key)
+	if err != nil {
+		return err
+	}
+	p.cipher = c
+	if c != nil {
+		p.plainCache = newPlainCache()
+		p.checksums = false
+		p.forceSlab = true
+	} else {
+		p.checksums = m0.Flags&file.FlagChecksums != 0
+	}
+	p.meta = m0
+
+	coord, err := OpenCoordinator(path, m0.StoreID, copts, p.ReadDurableSeq)
+	if err != nil {
+		return err
+	}
+	ok := false
+	defer func() {
+		if !ok {
+			_ = coord.Close()
+		}
+	}()
+
+	// Hold either a reader slot or, when all MaxReaders slots are occupied by
+	// live readers, the exclusive writer lock while stabilizing Meta, mapping
+	// <path>, and loading the RPL chain so no concurrent writer can reclaim
+	// RPL segments mid-open.
+	var (
+		m    file.Meta
+		slot int
+	)
+	slotIdx, serr := coord.AcquireReaderSlot()
+	if serr == nil {
+		defer coord.ReleaseReaderSlot(slotIdx)
+		m, slot, err = p.stabilizeReaderMeta(coord, slotIdx)
+		if err != nil {
+			return err
+		}
+	} else if errors.Is(serr, ErrReadersFull) {
+		relW, werr := coord.AcquireWriter(context.Background(), nil)
+		if werr != nil {
+			return werr
+		}
+		defer relW()
+		m, slot, _, _, err = p.readDiskSlotsWithCipher()
+		if err != nil {
+			return err
+		}
+	} else {
+		return serr
+	}
+
+	if m.HighWater > uint64(p.maxSize/UnitSize) {
+		return fmt.Errorf("%w: the recovered frontier of %d pages exceeds MaxSize %d", ErrMaxSize, m.HighWater, p.maxSize)
+	}
+	if p.m, err = p.f.Map(p.maxSize); err != nil {
+		return err
+	}
+	sz, err := p.refreshMappedSize(coord, int64(m.HighWater)*UnitSize)
+	if err != nil {
+		return err
+	}
+
+	p.fileSize = sz
+	p.liveFileSize.Store(sz)
+	p.meta = m
+	p.lastSlot = slot
+	p.highWater = node.UnitID(m.HighWater)
+	p.frozen = p.highWater
+	p.anchor = m.Seq
+	p.anchorMeta = m
+	p.adoptedSynced = false
+	if frontierBytes := int64(m.HighWater) * UnitSize; sz > minPhysicalStoreBytes(frontierBytes) {
+		p.pendingShrink = frontierBytes
+		p.pendingShrinkSeq = m.Seq
+	}
+
+	p.applyOpenHints()
+	p.loadRPL()
+	p.listedUnits.Store(p.sumListed())
+
+	coord.observedSeq = m.Seq
+	p.coord = coord
+	ok = true
+	return nil
+}
+
+// AttachCoordinator opens and binds <path>.lock to a freshly created and
+// installed Pager (REQ-core-create, REQ-core-cross-process).
+func (p *Pager) AttachCoordinator(path string, copts CoordinatorOptions) error {
+	coord, err := OpenCoordinator(path, p.meta.StoreID, copts, p.ReadDurableSeq)
+	if err != nil {
+		return err
+	}
+	coord.observedSeq = p.meta.Seq
+	p.coord = coord
+	return nil
+}
+
+// Coordinator returns the Pager's cross-process Coordinator, or nil in
+// single-process mode.
+func (p *Pager) Coordinator() *Coordinator { return p.coord }
+
+// AcquireSharedSnap stabilizes the store's committed Meta into already-held
+// reader slot slotIdx, refreshes liveFileSize (and Windows placeholder views)
+// under the ShrinkSeq seqlock, clears verification and plaintext caches when
+// Meta.Seq advances past this handle's prior observedSeq, and returns a pinned
+// *Snap over the persistent mapping without remapping.
+func (p *Pager) AcquireSharedSnap(slotIdx int, storeCommitted func(*Snap)) (*Snap, int, error) {
+	m, _, err := p.stabilizeReaderMeta(p.coord, slotIdx)
+	if err != nil {
+		return nil, 0, err
+	}
+	if m.HighWater > uint64(p.maxSize/UnitSize) {
+		return nil, 0, fmt.Errorf("%w: committed frontier (%d pages) exceeds MaxSize %d", ErrMaxSize, m.HighWater, p.maxSize)
+	}
+
+	p.coord.readSyncMu.Lock()
+	defer p.coord.readSyncMu.Unlock()
+
+	sz, err := p.refreshMappedSize(p.coord, int64(m.HighWater)*UnitSize)
+	if err != nil {
+		return nil, 0, err
+	}
+	p.liveFileSize.Store(sz)
+
+	if m.Seq > p.coord.observedSeq {
+		p.pageVerified.clearAll()
+		p.runVerified.clearAll()
+		p.ClearPlainCache()
+		p.coord.observedSeq = m.Seq
+	}
+
+	p.snapsMu.Lock()
+	defer p.snapsMu.Unlock()
+	p.drainSnapsLocked()
+
+	for _, sn := range p.snaps {
+		if sn.meta.Seq == m.Seq {
+			stripe := sn.Acquire()
+			if m.Seq == p.coord.observedSeq && storeCommitted != nil {
+				storeCommitted(sn)
+			}
+			return sn, stripe, nil
+		}
+	}
+
+	s := p.newSnapForMeta(m)
+	stripe := s.Acquire()
+	if m.Seq >= p.coord.observedSeq {
+		p.snaps = append(p.snaps, s)
+		if storeCommitted != nil {
+			storeCommitted(s)
+		}
+		return s, stripe, nil
+	}
+
+	idx, _ := slices.BinarySearchFunc(p.snaps, m.Seq, func(sn *Snap, target uint64) int {
+		return cmp.Compare(sn.meta.Seq, target)
+	})
+	p.snaps = slices.Insert(p.snaps, idx, s)
+	return s, stripe, nil
+}
+
+// SyncFromDiskForWrite synchronizes Pager write state with <path> while the
+// caller holds <path>.lock's exclusive writer lock (REQ-core-cross-process):
+// writing back and barriering any un-synced adopted meta slot
+// (REQ-format-adopted-meta), adopting any newer peer commit, reloading the
+// RPL, resetting local allocSeqs/caches/packed state, and refreshing fileSize.
+func (p *Pager) SyncFromDiskForWrite(storeCommitted func(*Snap)) (adopted bool, err error) {
+	m, slot, a, b, err := p.readDiskSlotsWithCipher()
+	if err != nil {
+		return false, err
+	}
+	if m.Seq < p.meta.Seq {
+		return false, fmt.Errorf("%w: store commit sequence regressed (%d -> %d)", node.ErrStructure, p.meta.Seq, m.Seq)
+	}
+	if m.HighWater > uint64(p.maxSize/UnitSize) {
+		return false, fmt.Errorf("%w: adopted frontier (%d pages) exceeds MaxSize %d", ErrMaxSize, m.HighWater, p.maxSize)
+	}
+
+	if m.Seq == p.meta.Seq {
+		if !p.adoptedSynced {
+			if err := p.writeBackAdoptedSlot(a[:], b[:], slot); err != nil {
+				return false, p.setFault(err)
+			}
+			p.adoptedSynced = true
+		}
+		if err := p.syncWriterFileSize(m, false); err != nil {
+			return false, err
+		}
+		p.evalAllocTracking()
+		return false, nil
+	}
+
+	// A peer writer committed newer state: write back and barrier the adopted
+	// slot before building on top of it (REQ-format-adopted-meta).
+	if err := p.writeBackAdoptedSlot(a[:], b[:], slot); err != nil {
+		return false, p.setFault(err)
+	}
+	p.adoptedSynced = true
+
+	if err := p.syncWriterFileSize(m, true); err != nil {
+		return false, err
+	}
+	p.meta = m
+	p.lastSlot = slot
+	p.anchor = m.Seq
+	p.anchorMeta = m
+	p.highWater = node.UnitID(m.HighWater)
+	p.frozen = p.highWater
+
+	p.poolReset()
+	p.blocked = p.blocked[:0]
+	p.blockedUsed = 0
+	clear(p.allocSeqs)
+	p.trackAllocs = false
+	p.packed = p.packed[:0]
+	p.packedStable = p.packedStable[:0]
+	p.circuitExcl = nil
+	p.step = stepPlacement{}
+	p.releaseArmed = false
+	p.stagedShrink, p.stagedReleased = 0, 0
+	p.leakMark = leakMarkKeep
+	p.gateValid = false
+	p.pendingRPL = nil
+	p.scanValid = false
+
+	p.pageVerified.clearAll()
+	p.runVerified.clearAll()
+	p.ClearPlainCache()
+
+	p.loadRPL()
+	p.listedUnits.Store(p.sumListed())
+	p.evalAllocTracking()
+	p.SnapshotPublish(storeCommitted)
+	return true, nil
+}

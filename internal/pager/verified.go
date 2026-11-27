@@ -52,6 +52,12 @@ func (s *verifiedSet) clear(id node.UnitID) {
 	(*w)[id>>6].And(^uint64(1 << (id & 63)))
 }
 
+func (s *verifiedSet) clearAll() {
+	s.mu.Lock()
+	s.words.Store(nil)
+	s.mu.Unlock()
+}
+
 func (s *verifiedSet) grow(words int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

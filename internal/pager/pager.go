@@ -147,6 +147,9 @@ type Options struct {
 	// them by scheduling luck — a test knob, per pager: the package's
 	// tests opt in, its benchmarks measure the production shape.
 	poisonRecycled bool
+	// CrossProcess enables <path>.lock cross-process coordination when
+	// non-nil (requires !Anchored, non-empty path, and VFS == nil).
+	CrossProcess *CoordinatorOptions
 	// sharedLock acquires the OS store lock in shared mode when
 	// coordinated cross-process mode is active.
 	sharedLock bool
@@ -371,10 +374,11 @@ type Pager struct {
 	// slot-writing moment consumes — an unrelated batch's Abort (a
 	// checkpoint-only batch aborts by design) must not discard a
 	// committed release, and a failed batch must not leave its own.
-	stagedShrink    int64
-	stagedReleased  uint64
-	pendingShrink   int64         // 0 = none; owed once a publish promoted it
-	pendingReleased uint64        // units the owed release freed
+	stagedShrink     int64
+	stagedReleased   uint64
+	pendingShrink    int64         // 0 = none; owed once a publish promoted it
+	pendingShrinkSeq uint64        // commit seq that promoted pendingShrink
+	pendingReleased  uint64        // units the owed release freed
 	releasedUnits   atomic.Uint64 // read off the write path
 	// writtenBytes counts physical bytes the engine wrote — page
 	// writes (map-window pages included: their bytes hit the file
@@ -420,9 +424,10 @@ type Pager struct {
 	// Checkpoint. anchored selects the mode; meta is always the newest
 	// COMMITTED state (what Snapshot and the next commit build on),
 	// durable or not.
-	anchor   uint64
-	anchored bool
-	hints    MapHints
+	anchor        uint64
+	anchored      bool
+	adoptedSynced bool
+	hints         MapHints
 
 	// lastSlot is the meta slot (0 or 1) holding the newest durable
 	// state; the next slot write targets the other one.
@@ -440,6 +445,7 @@ type Pager struct {
 	encBuf       []byte         // reusable encrypted frame/run staging buffer
 	shrinkMu     shrinkLock     // 0-byte no-op off Windows; placed before headPlain to avoid tail zero-size padding
 	headPlain    [UnitSize]byte // reusable overflow-head sealing buffer (committer-confined)
+	coord        *Coordinator   // nil in default single-process mode; placed at tail for zero layout shift
 }
 
 // ShrinkRLock acquires a shared read hold over the Windows placeholder
@@ -490,6 +496,12 @@ func open(path string, opt Options, fresh bool) (_ *Pager, err error) {
 	if opt.MaxSize == 0 {
 		opt.MaxSize = defaultMaxSize
 	}
+	if opt.CrossProcess != nil {
+		if err := validateCrossProcessOptions(path, opt); err != nil {
+			return nil, err
+		}
+		opt.sharedLock = true
+	}
 	v := opt.VFS
 	owned := false // a failed open closes only the handle it opened itself
 	if v == nil {
@@ -508,8 +520,19 @@ func open(path string, opt Options, fresh bool) (_ *Pager, err error) {
 	// failed creation removes the file it made (nothing is left at
 	// the path for a later create to refuse). Unlinked before the
 	// close, while the lock still holds the name.
+	var p *Pager
 	opened := false
 	defer func() {
+		if !opened && p != nil {
+			if p.coord != nil {
+				_ = p.coord.Close()
+				p.coord = nil
+			}
+			if p.m != nil {
+				_ = v.Unmap(p.m)
+				p.m = nil
+			}
+		}
 		if owned && !opened {
 			if fresh {
 				undoCreate(v, v.Close, &err)
@@ -525,13 +548,13 @@ func open(path string, opt Options, fresh bool) (_ *Pager, err error) {
 	if fresh && size != 0 {
 		return nil, fmt.Errorf("pager: create over a %d-byte file", size)
 	}
-	p := &Pager{
+	p = &Pager{
 		f:               v,
 		maxSize:         opt.MaxSize,
 		fileSize:        size,
 		checksums:       opt.Checksums && len(opt.EncryptionKey) == 0,
 		anchored:        opt.Anchored,
-		forceSlab:       len(opt.EncryptionKey) > 0 || opt.Windows == WindowsOff || (opt.Windows == WindowsAuto && cowAllocation(v)),
+		forceSlab:       opt.CrossProcess != nil || len(opt.EncryptionKey) > 0 || opt.Windows == WindowsOff || (opt.Windows == WindowsAuto && cowAllocation(v)),
 		windowExtentMin: opt.windowExtentMin,
 		poisonRecycled:  opt.poisonRecycled,
 		hints:           opt.Hints,
@@ -546,8 +569,17 @@ func open(path string, opt Options, fresh bool) (_ *Pager, err error) {
 		if err := p.initCreated(opt.EncryptionKey); err != nil {
 			return nil, err
 		}
+		p.adoptedSynced = true
+	} else if opt.CrossProcess != nil {
+		if err := p.openCrossProcess(path, *opt.CrossProcess, opt.EncryptionKey); err != nil {
+			return nil, err
+		}
+		opened = true
+		return p, nil
 	} else if err := p.recover(opt.EncryptionKey); err != nil {
 		return nil, err
+	} else {
+		p.adoptedSynced = true
 	}
 	// The mapping must cover the frontier — the recovered one, or a
 	// fresh file's meta region: a MaxSize below it could neither
@@ -641,48 +673,10 @@ func (p *Pager) recover(key []byte) error {
 	}
 	m, slot, c, err := file.RecoverStore(a, b, key)
 	if err != nil {
-		if errors.Is(err, file.ErrInvalidKey) {
-			return err
-		}
-		if errors.Is(err, file.ErrTamperedMeta) {
-			return fmt.Errorf("%w: %w", node.ErrDigest, err)
-		}
-		if errors.Is(err, file.ErrMetaStructure) {
-			return fmt.Errorf("%w: %w", node.ErrStructure, err)
-		}
-		// No slot verifies under the current version. If a slot
-		// CLASSIFIES as another version (magic + version fields alone —
-		// its digest family is that version's, unknowable here), refuse
-		// by name instead of misdiagnosing the file as torn
-		// (REQ-format-version-gate). Refusal is the conclusion of failed
-		// current-version recovery, never a pre-check: a slot torn in
-		// its version bytes must not mask a valid sibling slot.
-		magic := false
-		for _, slot := range [][]byte{a, b} {
-			if ver := file.ClassifyMeta(slot); ver != 0 && ver != file.FormatVersion {
-				return fmt.Errorf("pager: unrecognized format version %d", ver)
-			}
-			// The magic alone, whatever the version field: a slot
-			// whose version bytes rotted to zero is damage, not bytes
-			// that were never a slot (REQ-format-file-head).
-			if file.HasMagic(slot) {
-				magic = true
-			}
-		}
-		kind := node.ErrStructure
-		if magic {
-			kind = node.ErrDigest
-		}
-		return fmt.Errorf("%w: %w", kind, err)
+		return classifyMetaErr(a, b, err)
 	}
-	if m.UnitSize != UnitSize {
-		return fmt.Errorf("%w: file's unit size %d, want %d", node.ErrStructure, m.UnitSize, UnitSize)
-	}
-	if m.Seq == 0 {
-		return fmt.Errorf("%w: meta slot carries zero commit sequence", node.ErrStructure)
-	}
-	if m.HighWater < uint64(metaUnits) {
-		return fmt.Errorf("%w: meta slot highWater %d below meta region %d", node.ErrStructure, m.HighWater, metaUnits)
+	if err := validateRecoveredMeta(m); err != nil {
+		return err
 	}
 	p.meta = m
 	p.lastSlot = slot
@@ -697,18 +691,7 @@ func (p *Pager) recover(key []byte) error {
 	}
 	// The adopted slot is written back and barriered before anything
 	// is served over it (REQ-format-adopted-meta).
-	slotLen := file.SlotEncodedSize(c)
-	adopted, off := a[:slotLen], int64(0)
-	if slot == 1 {
-		adopted, off = b[:slotLen], file.SlotBOffset
-	}
-	if err := p.pwrite(adopted, off); err != nil {
-		return fmt.Errorf("pager: adopted slot write-back: %w", err)
-	}
-	if err := p.sync(); err != nil {
-		return fmt.Errorf("pager: adopted slot barrier: %w", err)
-	}
-	return nil
+	return p.writeBackAdoptedSlot(a, b, slot)
 }
 
 // readAt reads into b at off through the file (the mapping may not exist
@@ -1549,6 +1532,13 @@ func (p *Pager) Commit(root node.UnitID) error {
 	p.anchorMeta = m
 	p.adoptRPL(*u)
 	p.finishPublish()
+	if p.coord != nil && p.pendingShrink != 0 {
+		hwBytes := int64(p.highWater) * UnitSize
+		if p.pendingShrink < hwBytes && p.fileSize > minPhysicalStoreBytes(hwBytes) {
+			p.pendingShrink = hwBytes
+			p.pendingShrinkSeq = p.meta.Seq
+		}
+	}
 	p.applyShrink()
 	return nil
 }
@@ -1631,8 +1621,15 @@ func (p *Pager) applyShrink() {
 		return
 	}
 	if p.pendingShrink >= p.fileSize || p.pendingShrink < int64(p.highWater)*UnitSize {
-		p.pendingShrink = 0
+		p.pendingShrink, p.pendingShrinkSeq = 0, 0
 		return
+	}
+	if p.coord != nil {
+		for _, ep := range p.coord.ActiveReaders(nil, p.meta.Seq) {
+			if ep.Seq < p.pendingShrinkSeq {
+				return
+			}
+		}
 	}
 	// Snapshot gate: a pinned snapshot whose window predates the
 	// release could turn a CORRUPT reference into the gap into a
@@ -1658,13 +1655,17 @@ func (p *Pager) applyShrink() {
 	if deferShrink {
 		return
 	}
+	if p.coord != nil {
+		p.coord.BeginShrink()
+		defer p.coord.EndShrink()
+	}
 	if err := p.f.Truncate(p.pendingShrink); err == nil {
 		p.fileSize = p.pendingShrink
 		p.liveFileSize.Store(p.pendingShrink)
 	} else if windowsShrinkGate && isShrinkBusy(err) {
 		return
 	}
-	p.pendingShrink = 0
+	p.pendingShrink, p.pendingShrinkSeq = 0, 0
 }
 
 // stepPlacement is one maintenance step's placement, held whole: a
@@ -1964,13 +1965,25 @@ func (p *Pager) ReleasedUnits() uint64 { return p.releasedUnits.Load() }
 // pinned snapshot — the sweep's reachability sources. Write-path
 // callers only.
 func (p *Pager) MaintStates() []file.Meta {
+	var extPins []ReaderPin
+	if p.coord != nil {
+		extPins = p.coord.ActiveReaders(nil, p.meta.Seq)
+	}
 	p.snapsMu.Lock()
-	defer p.snapsMu.Unlock()
 	p.drainSnapsLocked()
-	out := make([]file.Meta, 0, 2+len(p.snaps))
+	out := make([]file.Meta, 0, 2+len(p.snaps)+len(extPins))
 	out = append(out, p.meta, p.anchorMeta)
 	for _, s := range p.snaps {
 		out = append(out, s.meta)
+	}
+	p.snapsMu.Unlock()
+	for _, ep := range extPins {
+		out = append(out, file.Meta{
+			Version:  file.FormatVersion,
+			UnitSize: UnitSize,
+			Seq:      ep.Seq,
+			Root:     uint64(ep.Root),
+		})
 	}
 	return out
 }
@@ -2074,6 +2087,7 @@ func (p *Pager) finishPublish() {
 	p.packedStable = append(p.packedStable[:0], p.packed...)
 	if p.stagedShrink != 0 {
 		p.pendingShrink = p.stagedShrink
+		p.pendingShrinkSeq = p.meta.Seq
 		p.pendingReleased += p.stagedReleased
 		p.stagedShrink, p.stagedReleased = 0, 0
 	}
@@ -2429,6 +2443,11 @@ func (p *Pager) Remove() error { return p.f.Remove() }
 // the previous anchor, exactly the crash contract.
 func (p *Pager) Close() error {
 	var firstErr error
+	if p.coord != nil {
+		if err := p.coord.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
 	if err := p.Faulted(); err != nil {
 		firstErr = err
 	} else if p.anchored && p.m != nil && p.anchor != p.meta.Seq {

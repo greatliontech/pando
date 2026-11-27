@@ -3,6 +3,7 @@ package file
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"testing"
 
 	"github.com/zeebo/xxh3"
@@ -195,4 +196,66 @@ func TestEncodeMetaFieldOffsets(t *testing.T) {
 // can isolate exactly one refusal reason.
 func reseal(b []byte) {
 	binary.LittleEndian.PutUint64(b[88:], xxh3.Hash(b[0:88]))
+}
+
+func TestRecoverWithCipher(t *testing.T) {
+	id1, err := NewStoreID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	id2, err := NewStoreID()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Unencrypted slots with nil Cipher.
+	var uA, uB [EncryptedSlotSize]byte
+	mA := Meta{Version: FormatVersion, UnitSize: 4096, Seq: 4, HighWater: 10, Root: 3, Flags: FlagChecksums, StoreID: id1}
+	mB := Meta{Version: FormatVersion, UnitSize: 4096, Seq: 5, HighWater: 12, Root: 7, Flags: FlagChecksums, StoreID: id1}
+	EncodeMeta(uA[:SlotSize], mA)
+	EncodeMeta(uB[:SlotSize], mB)
+
+	got, slot, err := RecoverWithCipher(uA[:], uB[:], nil)
+	if err != nil || slot != 1 || got != mB {
+		t.Fatalf("RecoverWithCipher(unencrypted) = (%+v, %d, %v), want (%+v, 1, nil)", got, slot, err, mB)
+	}
+
+	var key [KeySize]byte
+	for i := range key {
+		key[i] = byte(i + 1)
+	}
+	c1, err := NewCipher(key[:], id1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c2, err := NewCipher(key[:], id2)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Encrypted cipher against unencrypted store -> ErrInvalidKey.
+	if _, _, err := RecoverWithCipher(uA[:], uB[:], c1); !errors.Is(err, ErrInvalidKey) {
+		t.Fatalf("RecoverWithCipher(c1 on unencrypted) = %v, want ErrInvalidKey", err)
+	}
+
+	// 2. Encrypted slots with matching Cipher (zero allocations on steady path).
+	var eA, eB [EncryptedSlotSize]byte
+	emA := Meta{Version: FormatVersion, UnitSize: 4096, Seq: 8, HighWater: 20, Root: 9, Flags: FlagEncrypted, StoreID: id1}
+	emB := Meta{Version: FormatVersion, UnitSize: 4096, Seq: 9, HighWater: 24, Root: 11, Flags: FlagEncrypted, StoreID: id1}
+	if err := EncodeMetaSlot(eA[:], 0, emA, c1); err != nil {
+		t.Fatal(err)
+	}
+	if err := EncodeMetaSlot(eB[:], 1, emB, c1); err != nil {
+		t.Fatal(err)
+	}
+	gotEnc, slotEnc, err := RecoverWithCipher(eA[:], eB[:], c1)
+	if err != nil || slotEnc != 1 || gotEnc != emB {
+		t.Fatalf("RecoverWithCipher(encrypted) = (%+v, %d, %v), want (%+v, 1, nil)", gotEnc, slotEnc, err, emB)
+	}
+	if _, _, err := RecoverWithCipher(eA[:], eB[:], nil); !errors.Is(err, ErrInvalidKey) {
+		t.Fatalf("RecoverWithCipher(nil on encrypted) = %v, want ErrInvalidKey", err)
+	}
+	if _, _, err := RecoverWithCipher(eA[:], eB[:], c2); !errors.Is(err, ErrTamperedMeta) {
+		t.Fatalf("RecoverWithCipher(mismatched salt) = %v, want ErrTamperedMeta", err)
+	}
 }

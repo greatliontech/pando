@@ -237,6 +237,21 @@ func (tx *Tx) poison(err error) error {
 	return err
 }
 
+// Seq reports the transaction's commit sequence (REQ-core-commit-seq-and-wait):
+// the pinned committed Seq (>= 1, matching Snapshot.Seq) in View and
+// Snapshot.View, and the batch's candidate commit Seq (baseSeq + 1, so 1
+// inside Create's initializer; published iff the batch commits) in Update
+// and UpdateScoped.
+func (tx *Tx) Seq() uint64 {
+	if tx.db == nil {
+		panic("pando: transaction handle used after closure returned")
+	}
+	if tx.w != nil {
+		return tx.seq + 1
+	}
+	return tx.seq
+}
+
 // Tree opens an existing named tree.
 func (tx *Tx) Tree(name string) (*Tree, error) {
 	if _, ok := tx.open[name]; !ok && tx.wasDropped(name) {

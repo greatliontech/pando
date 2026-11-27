@@ -477,6 +477,11 @@ func (v *osVFS) EnsureMapped(size int64) error {
 		if err != nil {
 			return err
 		}
+		if st.Size() < size {
+			// A concurrent peer writer shrank the file underneath this probe;
+			// return without re-growing so the ShrinkSeq seqlock loop retries.
+			return nil
+		}
 		if st.Size() < target {
 			if terr := v.f.Truncate(target); terr != nil {
 				return classSpace(fmt.Errorf("pager: align store length %d -> %d: %w", st.Size(), target, terr))

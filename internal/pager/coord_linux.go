@@ -215,10 +215,12 @@ func (c *Coordinator) waitCommitLoop(
 		default:
 		}
 		errno := futexWaitTimeout(&hdr.FutexSeq, fseq, pollCap)
-		// Check durable meta both on timeout and on elapsed wall/virtual time
-		// so periodic signals (e.g. SIGPROF under CPU profiling returning EINTR)
-		// cannot starve checkDiskSeq.
-		if checkDiskSeq != nil && (errno == syscall.ETIMEDOUT || time.Since(lastCheck) >= pollCap) {
+		if cur := atomic.LoadUint64(&hdr.CommittedSeq); cur > afterSeq {
+			return cur, nil
+		}
+		// Check durable meta (and local Faulted state) on timeout, elapsed
+		// time under repeated EINTR, or explicit WakeWaiters FutexSeq bump.
+		if checkDiskSeq != nil && (errno == syscall.ETIMEDOUT || time.Since(lastCheck) >= pollCap || atomic.LoadUint32(&hdr.FutexSeq) != fseq) {
 			lastCheck = time.Now()
 			if dseq, err := checkDiskSeq(); err != nil {
 				return 0, err

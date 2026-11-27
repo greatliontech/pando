@@ -1,8 +1,0 @@
-# proto-file: proto/stipulator/v1/records.proto
-# proto-message: stipulator.v1.Gap
-
-requirement_id: "REQ-core-commit-seq-and-wait"
-reason: "coordinator, OpenOrCreate, Tx.Seq, and DB.WaitCommit implementation and test witnesses land with the cross-process engine"
-content_hash: "08c818edd40def6329e8def78347956453c74db169664bf80769f8c6af452592"
-source_hash: "24035def6eb70d559c7a7021b4ec0e145fdaeccb552d93e395734fc17edc14a8"
-lands { covered: "REQ-core-commit-seq-and-wait" }

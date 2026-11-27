@@ -3,6 +3,7 @@ package pager
 import (
 	"fmt"
 	"math/rand/v2"
+	"slices"
 	"sync/atomic"
 
 	"github.com/zeebo/xxh3"
@@ -120,15 +121,13 @@ func (p *Pager) Snapshot() *Snap { return p.SnapshotPublish(nil) }
 // inside the window, a concurrent drain drops it, and a validated pin
 // can then settle on a dropped snap — invisible to every floor scan,
 // the exact failure REQ-reclaim-pin exists to prevent.
-func (p *Pager) SnapshotPublish(store func(*Snap)) *Snap {
-	p.snapsMu.Lock()
-	defer p.snapsMu.Unlock()
-	s := &Snap{
+func (p *Pager) newSnapForMeta(m file.Meta) *Snap {
+	return &Snap{
 		m:          p.m,
-		fileSize:   int64(p.meta.HighWater) * UnitSize,
+		fileSize:   int64(m.HighWater) * UnitSize,
 		live:       &p.liveFileSize,
-		highWater:  node.UnitID(p.meta.HighWater),
-		meta:       p.meta,
+		highWater:  node.UnitID(m.HighWater),
+		meta:       m,
 		checksums:  p.checksums,
 		cipher:     p.cipher,
 		plainCache: p.plainCache,
@@ -136,7 +135,27 @@ func (p *Pager) SnapshotPublish(store func(*Snap)) *Snap {
 		rv:         &p.runVerified,
 		prefetch:   p.prefetchFunc(),
 	}
+}
+
+func (p *Pager) SnapshotPublish(store func(*Snap)) *Snap {
+	if p.coord != nil {
+		p.coord.readSyncMu.Lock()
+		defer p.coord.readSyncMu.Unlock()
+	}
+	p.snapsMu.Lock()
+	defer p.snapsMu.Unlock()
+	if p.coord != nil && p.meta.Seq > p.coord.observedSeq {
+		p.coord.observedSeq = p.meta.Seq
+	}
 	p.drainSnapsLocked()
+	if n := len(p.snaps); n > 0 && p.snaps[n-1].meta.Seq == p.meta.Seq {
+		s := p.snaps[n-1]
+		if store != nil {
+			store(s)
+		}
+		return s
+	}
+	s := p.newSnapForMeta(p.meta)
 	p.snaps = append(p.snaps, s)
 	if store != nil {
 		store(s)
@@ -191,15 +210,37 @@ func (p *Pager) drainSnapsLocked() {
 // the epoch list, the distinct pinned states, and the oldest pinned
 // seq (0 when nothing is pinned). Safe off the write path.
 func (p *Pager) PinStats() (pins uint64, states uint64, oldest uint64) {
+	var extPins []ReaderPin
+	if p.coord != nil {
+		p.coord.ReapStaleReaders()
+		extPins = p.coord.ActiveReaders(nil, 0)
+	}
 	p.snapsMu.Lock()
-	defer p.snapsMu.Unlock()
+	var seenSeqs []uint64
 	for _, sn := range p.snaps {
 		if n := sn.Refs(); n > 0 {
 			pins += uint64(n)
 			states++
+			if len(extPins) > 0 {
+				seenSeqs = append(seenSeqs, sn.meta.Seq)
+			}
 			if oldest == 0 || sn.meta.Seq < oldest {
 				oldest = sn.meta.Seq
 			}
+		}
+	}
+	p.snapsMu.Unlock()
+	for _, ep := range extPins {
+		if ep.Local {
+			continue
+		}
+		pins++
+		if !slices.Contains(seenSeqs, ep.Seq) {
+			seenSeqs = append(seenSeqs, ep.Seq)
+			states++
+		}
+		if oldest == 0 || ep.Seq < oldest {
+			oldest = ep.Seq
 		}
 	}
 	return pins, states, oldest
@@ -230,15 +271,25 @@ func (p *Pager) anchorSeq() uint64 {
 // the memo only keeps an entry conservatively blocked one batch
 // longer.
 func (p *Pager) reclaimGate() (anchor uint64, pins []uint64) {
+	var extPins []ReaderPin
+	if p.coord != nil {
+		extPins = p.coord.ActiveReaders(nil, p.meta.Seq)
+	}
 	p.snapsMu.Lock()
-	defer p.snapsMu.Unlock()
 	p.drainSnapsLocked()
+	anchor = p.anchor
 	for _, sn := range p.snaps {
 		if sn.Refs() > 0 {
 			pins = append(pins, sn.meta.Seq)
 		}
 	}
-	return p.anchor, pins
+	p.snapsMu.Unlock()
+	for _, ep := range extPins {
+		if !slices.Contains(pins, ep.Seq) {
+			pins = append(pins, ep.Seq)
+		}
+	}
+	return anchor, pins
 }
 
 // gate returns the batch's reclaim gate — the anchor and the pin set
@@ -263,12 +314,21 @@ func (p *Pager) gate() (anchor uint64, pins []uint64) {
 // pullFree — the latter under allocMu, which serializes every reclaim
 // pull while the committer goroutine is parked at the fan-out barrier.
 func (p *Pager) ReclaimFloor() uint64 {
+	var extPins []ReaderPin
+	if p.coord != nil {
+		extPins = p.coord.ActiveReaders(nil, p.meta.Seq)
+	}
 	p.snapsMu.Lock()
-	defer p.snapsMu.Unlock()
 	p.drainSnapsLocked()
 	floor := p.anchor
 	if len(p.snaps) > 0 && p.snaps[0].meta.Seq < floor {
 		floor = p.snaps[0].meta.Seq
+	}
+	p.snapsMu.Unlock()
+	for _, ep := range extPins {
+		if ep.Seq < floor {
+			floor = ep.Seq
+		}
 	}
 	return floor
 }

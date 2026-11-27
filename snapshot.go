@@ -24,9 +24,10 @@ var ErrSnapshotClosed = errors.New("pando: snapshot closed")
 // DB.Close (which waits for every open snapshot) — either composition
 // deadlocks, exactly as an Update closure must not call Update.
 type Snapshot struct {
-	db     *DB
-	s      *pager.Snap
-	stripe int
+	db      *DB
+	s       *pager.Snap
+	stripe  int
+	slotIdx int
 	// gate is the engine's close gate at snapshot scope: Views enter
 	// it for their whole closure so a concurrent Close cannot drop
 	// the pin mid-read (the pin is what keeps reuse away from this
@@ -47,9 +48,25 @@ func (db *DB) Snapshot() (*Snapshot, error) {
 	if err := db.p.Faulted(); err != nil {
 		return nil, err
 	}
+	if db.coord != nil {
+		slotIdx, err := db.coord.AcquireReaderSlot()
+		if err != nil {
+			if errors.Is(err, pager.ErrCoordinatorClosed) {
+				return nil, ErrClosed
+			}
+			return nil, err
+		}
+		s, stripe, err := db.p.AcquireSharedSnap(slotIdx, db.committed.Store)
+		if err != nil {
+			db.coord.ReleaseReaderSlot(slotIdx)
+			return nil, err
+		}
+		db.snapGate.Add(1)
+		return &Snapshot{db: db, s: s, stripe: stripe, slotIdx: slotIdx}, nil
+	}
 	s, stripe := pinSnap(&db.committed)
 	db.snapGate.Add(1)
-	return &Snapshot{db: db, s: s, stripe: stripe}, nil
+	return &Snapshot{db: db, s: s, stripe: stripe, slotIdx: -1}, nil
 }
 
 // Seq is the commit seq this snapshot pins.
@@ -86,6 +103,9 @@ func (sn *Snapshot) Close() error {
 	// past this state may proceed, whichever caller's Close it was.
 	sn.gate.shut(func() {
 		sn.s.Release(sn.stripe)
+		if sn.slotIdx >= 0 {
+			sn.db.coord.ReleaseReaderSlot(sn.slotIdx)
+		}
 		sn.db.snapGate.Done()
 	})
 	return nil

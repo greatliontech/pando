@@ -263,6 +263,13 @@ func EncodeMetaSlot(dst []byte, slotIdx int, m Meta, c *Cipher) error {
 	return nil
 }
 
+// SlotEnvelopeValid reports whether src carries a format-version-1 meta slot
+// with a valid outer XXH3-64 envelope digest.
+func SlotEnvelopeValid(src []byte) bool {
+	ok, _ := checkSlotEnvelope(src)
+	return ok
+}
+
 func checkSlotEnvelope(src []byte) (valid, encrypted bool) {
 	if ClassifyMeta(src) != FormatVersion || len(src) < SlotSize {
 		return false, false
@@ -342,17 +349,7 @@ func RecoverStore(slotA, slotB, key []byte) (Meta, int, *Cipher, error) {
 		if len(key) != 0 {
 			return Meta{}, 0, nil, fmt.Errorf("%w: store is not encrypted", ErrInvalidKey)
 		}
-		if okA && okB && [StoreIDSize]byte(slotA[72:88]) != [StoreIDSize]byte(slotB[72:88]) {
-			return Meta{}, 0, nil, ErrTamperedMeta
-		}
-		le := binary.LittleEndian
-		if okA && (le.Uint32(slotA[60:64]) != 0 || le.Uint64(slotA[64:72])&^(FlagChecksums|FlagLeakPending) != 0) {
-			return Meta{}, 0, nil, ErrMetaStructure
-		}
-		if okB && (le.Uint32(slotB[60:64]) != 0 || le.Uint64(slotB[64:72])&^(FlagChecksums|FlagLeakPending) != 0) {
-			return Meta{}, 0, nil, ErrMetaStructure
-		}
-		m, slot, err := Recover(slotA, slotB)
+		m, slot, err := recoverUnencryptedChecked(slotA, slotB, okA, okB)
 		return m, slot, nil, err
 	}
 
@@ -388,6 +385,53 @@ func RecoverStore(slotA, slotB, key []byte) (Meta, int, *Cipher, error) {
 		return Meta{}, 0, nil, err
 	}
 
+	return decodeRecoveredSlots(slotA, slotB, okA, okB, c)
+}
+
+// RecoverWithCipher recovers the newest valid meta slot using an already
+// initialized store Cipher (nil for unencrypted stores), avoiding per-read
+// key derivation and master-key retention on open handles.
+func RecoverWithCipher(slotA, slotB []byte, c *Cipher) (Meta, int, error) {
+	okA, encA := checkSlotEnvelope(slotA)
+	okB, encB := checkSlotEnvelope(slotB)
+	if !okA && !okB {
+		return Meta{}, 0, ErrNoValidMeta
+	}
+	if okA && okB && encA != encB {
+		return Meta{}, 0, ErrTamperedMeta
+	}
+	encrypted := (okA && encA) || (okB && encB)
+	if !encrypted {
+		if c != nil {
+			return Meta{}, 0, fmt.Errorf("%w: store is not encrypted", ErrInvalidKey)
+		}
+		return recoverUnencryptedChecked(slotA, slotB, okA, okB)
+	}
+	if c == nil {
+		return Meta{}, 0, fmt.Errorf("%w: store is encrypted", ErrInvalidKey)
+	}
+	if (okA && [StoreIDSize]byte(slotA[72:88]) != c.salt) || (okB && [StoreIDSize]byte(slotB[72:88]) != c.salt) {
+		return Meta{}, 0, ErrTamperedMeta
+	}
+	m, slot, _, err := decodeRecoveredSlots(slotA, slotB, okA, okB, c)
+	return m, slot, err
+}
+
+func recoverUnencryptedChecked(slotA, slotB []byte, okA, okB bool) (Meta, int, error) {
+	if okA && okB && [StoreIDSize]byte(slotA[72:88]) != [StoreIDSize]byte(slotB[72:88]) {
+		return Meta{}, 0, ErrTamperedMeta
+	}
+	le := binary.LittleEndian
+	if okA && (le.Uint32(slotA[60:64]) != 0 || le.Uint64(slotA[64:72])&^(FlagChecksums|FlagLeakPending) != 0) {
+		return Meta{}, 0, ErrMetaStructure
+	}
+	if okB && (le.Uint32(slotB[60:64]) != 0 || le.Uint64(slotB[64:72])&^(FlagChecksums|FlagLeakPending) != 0) {
+		return Meta{}, 0, ErrMetaStructure
+	}
+	return Recover(slotA, slotB)
+}
+
+func decodeRecoveredSlots(slotA, slotB []byte, okA, okB bool, c *Cipher) (Meta, int, *Cipher, error) {
 	kcA := okA && c.VerifyKeyCheck(slotA[96:112])
 	kcB := okB && c.VerifyKeyCheck(slotB[96:112])
 	if !kcA && !kcB {
@@ -397,7 +441,10 @@ func RecoverStore(slotA, slotB, key []byte) (Meta, int, *Cipher, error) {
 		return Meta{}, 0, nil, ErrTamperedMeta
 	}
 
-	var a, b Meta
+	var (
+		a, b Meta
+		err  error
+	)
 	if okA {
 		if a, err = c.openMeta(0, slotA); err != nil {
 			return Meta{}, 0, nil, err

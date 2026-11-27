@@ -1,11 +1,14 @@
 package pando
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"math/rand/v2"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/greatliontech/pando/internal/node"
 	"github.com/greatliontech/pando/internal/pager"
@@ -74,9 +77,10 @@ const ErrLocked = pager.ErrLocked
 // except a refusal met by the slot write or its barrier, which is
 // the fault latch's: ErrFaulted wrapping the edge's error.
 const (
-	ErrNoSpace    = pager.ErrNoSpace
-	ErrMaxSize    = pager.ErrMaxSize
-	ErrInvalidKey = pager.ErrInvalidKey
+	ErrNoSpace     = pager.ErrNoSpace
+	ErrMaxSize     = pager.ErrMaxSize
+	ErrInvalidKey  = pager.ErrInvalidKey
+	ErrReadersFull = pager.ErrReadersFull
 )
 
 // WindowPolicy selects the map-write window path (Options.Windows).
@@ -93,6 +97,19 @@ const (
 	// disk's fault.
 	WindowsOn
 )
+
+// CrossProcessOptions configures opt-in local cross-process coordination
+// (1 writer + N readers) via a disposable <path>.lock sidecar
+// (REQ-core-cross-process). Nil on Options keeps exclusive single-process
+// mode at zero memory, atomic, or sidecar cost.
+type CrossProcessOptions struct {
+	// MaxReaders bounds concurrent cross-process View and Snapshot pins
+	// across all open handles (default 4096).
+	MaxReaders int
+	// RetryInterval sets the exclusive writer-lock poll cadence when
+	// another process holds a write batch (default 50ms).
+	RetryInterval time.Duration
+}
 
 // Options configures Open and Create. The zero value is ready to use.
 type Options struct {
@@ -147,6 +164,11 @@ type Options struct {
 	// silently ignored where the platform, kernel, or build lacks
 	// support; correctness never depends on one landing.
 	Hints MapHints
+	// CrossProcess enables local cross-process coordination (1 writer +
+	// N readers) via <path>.lock when non-nil; requires every-commit
+	// sync (Anchored == false). Nil (default) locks <path> exclusively
+	// with zero cross-process overhead (REQ-core-cross-process).
+	CrossProcess *CrossProcessOptions
 }
 
 // MapHints are opt-in, advisory memory-mapping hints: Populate trades
@@ -219,6 +241,12 @@ type DB struct {
 	gate stripedCloseGate
 
 	stats dbStats
+
+	// Tail-placed cross-process coordinator and lazy single-process WaitCommit
+	// broadcast channel: nil when unused so single-process field offsets and
+	// cache lines above remain unchanged.
+	coord  *pager.Coordinator
+	waitCh atomic.Pointer[chan struct{}]
 }
 
 // Open opens the existing store at path. A missing path is refused
@@ -234,7 +262,7 @@ func Open(path string, opt Options) (*DB, error) {
 }
 
 func openWithVFS(path string, opt Options, vfs pager.VFS) (*DB, error) {
-	popt, err := pagerOptions(opt, vfs)
+	popt, err := pagerOptions(path, opt, vfs)
 	if err != nil {
 		return nil, err
 	}
@@ -251,6 +279,45 @@ func openWithVFS(path string, opt Options, vfs pager.VFS) (*DB, error) {
 	return db, nil
 }
 
+const openOrCreateMaxRetries = 8
+
+// OpenOrCreate opens an existing store at path without calling init when Open
+// succeeds, creates and initializes a new store via Create(path, opt, init)
+// when path is absent (fs.ErrNotExist), and falls back to Open(path, opt)
+// without calling init again if a concurrent creator wins Install (fs.ErrExist),
+// bounding retries if path is concurrently unlinked (REQ-core-open-or-create).
+func OpenOrCreate(path string, opt Options, init func(*Tx) error) (*DB, error) {
+	if _, err := pagerOptions(path, opt, nil); err != nil {
+		return nil, err
+	}
+	var lastErr error
+	for attempt := 0; attempt < openOrCreateMaxRetries; attempt++ {
+		db, err := Open(path, opt)
+		if err == nil {
+			return db, nil
+		}
+		if !errors.Is(err, fs.ErrNotExist) {
+			return nil, err
+		}
+		db, cerr := Create(path, opt, init)
+		if cerr == nil {
+			return db, nil
+		}
+		if !errors.Is(cerr, fs.ErrExist) {
+			return nil, cerr
+		}
+		db, oerr := Open(path, opt)
+		if oerr == nil {
+			return db, nil
+		}
+		if !errors.Is(oerr, fs.ErrNotExist) {
+			return nil, oerr
+		}
+		lastErr = oerr
+	}
+	return nil, fmt.Errorf("pando: OpenOrCreate %s exceeded concurrent unlink retries: %w", path, lastErr)
+}
+
 // Create makes a fresh store at path and returns it open: a path that
 // exists, whatever it holds, is refused with an error wrapping
 // fs.ErrExist before anything is written; otherwise the file is built
@@ -263,7 +330,7 @@ func Create(path string, opt Options, init func(*Tx) error) (*DB, error) {
 }
 
 func createWithVFS(path string, opt Options, vfs pager.VFS, init func(*Tx) error) (*DB, error) {
-	popt, err := pagerOptions(opt, vfs)
+	popt, err := pagerOptions(path, opt, vfs)
 	if err != nil {
 		return nil, err
 	}
@@ -291,13 +358,20 @@ func createWithVFS(path string, opt Options, vfs pager.VFS, init func(*Tx) error
 	if err != nil {
 		return nil, err
 	}
+	if popt.CrossProcess != nil {
+		if err := db.p.AttachCoordinator(path, *popt.CrossProcess); err != nil {
+			_ = db.Close()
+			return nil, err
+		}
+		db.coord = db.p.Coordinator()
+	}
 	db.startLoop(opt)
 	return db, nil
 }
 
 // pagerOptions maps the public options onto the pager's, refusing
 // what the policy does not admit.
-func pagerOptions(opt Options, vfs pager.VFS) (pager.Options, error) {
+func pagerOptions(path string, opt Options, vfs pager.VFS) (pager.Options, error) {
 	if len(opt.EncryptionKey) != 0 && len(opt.EncryptionKey) != 32 {
 		return pager.Options{}, fmt.Errorf("%w: got %d bytes, want 0 or 32", ErrInvalidKey, len(opt.EncryptionKey))
 	}
@@ -312,6 +386,18 @@ func pagerOptions(opt Options, vfs pager.VFS) (pager.Options, error) {
 	default:
 		return pager.Options{}, fmt.Errorf("pando: unknown window policy %d", opt.Windows)
 	}
+	var crossProc *pager.CoordinatorOptions
+	if opt.CrossProcess != nil {
+		copts := pager.CoordinatorOptions{
+			MaxReaders:    opt.CrossProcess.MaxReaders,
+			RetryInterval: opt.CrossProcess.RetryInterval,
+			NoFullFsync:   opt.NoFullFsync,
+		}
+		if err := pager.ValidateCrossProcessOptions(path, opt.Anchored, vfs != nil, copts); err != nil {
+			return pager.Options{}, err
+		}
+		crossProc = &copts
+	}
 	return pager.Options{
 		MaxSize:       opt.MaxSize,
 		Checksums:     !opt.NoChecksums,
@@ -321,6 +407,7 @@ func pagerOptions(opt Options, vfs pager.VFS) (pager.Options, error) {
 		Hints:         opt.Hints,
 		VFS:           vfs,
 		Windows:       windows,
+		CrossProcess:  crossProc,
 	}, nil
 }
 
@@ -333,6 +420,7 @@ func newDB(p *pager.Pager) (*DB, error) {
 		p:       p,
 		writeq:  make(chan *update, 256),
 		closing: make(chan struct{}),
+		coord:   p.Coordinator(),
 	}
 	db.viewPool.New = func() any { return &Tx{} }
 	db.updatePool.New = func() any {
@@ -345,7 +433,7 @@ func newDB(p *pager.Pager) (*DB, error) {
 	db.writeTx = &Tx{}
 	p.SnapshotPublish(db.committed.Store)
 	if p.LeakPending() {
-		db.recordSkip(0, 0)
+		db.recordSkip(p.Meta().Seq, 0)
 	}
 	if err := db.verifyRegistry(); err != nil {
 		return nil, err
@@ -361,9 +449,35 @@ func newDB(p *pager.Pager) (*DB, error) {
 // are decoded lazily per tree so one damaged record does not bar
 // opening the rest of the database.
 func (db *DB) verifyRegistry() error {
-	return db.View(func(tx *Tx) error {
+	check := func(tx *Tx) error {
 		return walkRegistry(&tx.reg, nil, nil, func(string) error { return nil })
-	})
+	}
+	err := db.View(check)
+	if db.coord != nil && errors.Is(err, ErrReadersFull) {
+		rel, werr := db.coord.AcquireWriter(context.Background(), nil)
+		if werr != nil {
+			return werr
+		}
+		defer rel()
+		adopted, serr := db.p.SyncFromDiskForWrite(db.committed.Store)
+		if serr != nil {
+			return serr
+		}
+		if adopted {
+			if db.p.LeakPending() {
+				db.recordSkip(db.p.Meta().Seq, 0)
+			}
+			db.coord.PublishCommit(db.p.Meta().Seq)
+		}
+		if windowsShrinkGate {
+			db.p.ShrinkRLock()
+			defer db.p.ShrinkRUnlock()
+		}
+		s, stripe := pinSnap(&db.committed)
+		defer s.Release(stripe)
+		return db.runView(s, check)
+	}
+	return err
 }
 
 // startLoop starts the engine-owned maintenance loop when the options
@@ -377,7 +491,7 @@ func (db *DB) startLoop(opt Options) {
 // Close shuts the write path down and closes the file. In-flight
 // updates finish; queued ones that lost the race fail with ErrClosed.
 func (db *DB) Close() error {
-	if !db.gate.shut(nil) {
+	if !db.gate.shut(db.notifyWaiters) {
 		return ErrClosed
 	}
 	close(db.closing)
@@ -399,6 +513,9 @@ func (db *DB) View(fn func(*Tx) error) error {
 	if err := db.p.Faulted(); err != nil {
 		return err
 	}
+	if db.coord != nil {
+		return db.viewCrossProcess(fn)
+	}
 	if windowsShrinkGate {
 		db.p.ShrinkRLock()
 		defer db.p.ShrinkRUnlock()
@@ -406,6 +523,114 @@ func (db *DB) View(fn func(*Tx) error) error {
 	s, stripe := pinSnap(&db.committed)
 	defer s.Release(stripe)
 	return db.runView(s, fn)
+}
+
+func (db *DB) viewCrossProcess(fn func(*Tx) error) error {
+	slotIdx, err := db.coord.AcquireReaderSlot()
+	if err != nil {
+		if errors.Is(err, pager.ErrCoordinatorClosed) {
+			return ErrClosed
+		}
+		return err
+	}
+	defer db.coord.ReleaseReaderSlot(slotIdx)
+	if windowsShrinkGate {
+		db.p.ShrinkRLock()
+		defer db.p.ShrinkRUnlock()
+	}
+	s, stripe, err := db.p.AcquireSharedSnap(slotIdx, db.committed.Store)
+	if err != nil {
+		return err
+	}
+	defer s.Release(stripe)
+	return db.runView(s, fn)
+}
+
+func (db *DB) notifyWaiters() {
+	if chp := db.waitCh.Load(); chp != nil {
+		if ch := db.waitCh.Swap(nil); ch != nil {
+			close(*ch)
+		}
+	}
+}
+
+func (db *DB) notifyFaultWaiters() {
+	db.notifyWaiters()
+	if db.coord != nil {
+		db.coord.WakeWaiters()
+	}
+}
+
+// WaitCommit returns (currentSeq, nil) immediately whenever the latest
+// committed Seq > afterSeq, or blocks until a commit advances Seq > afterSeq,
+// ctx cancels (ctx.Err()), or DB.Close begins (ErrClosed)
+// (REQ-core-commit-seq-and-wait). In single-process mode, unwaited commits pay
+// zero allocations and zero atomic RMW operations.
+func (db *DB) WaitCommit(ctx context.Context, afterSeq uint64) (uint64, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if db.gate.closing.Load() {
+		return 0, ErrClosed
+	}
+	if err := db.p.Faulted(); err != nil {
+		return 0, err
+	}
+	if db.coord != nil {
+		seq, err := db.coord.WaitCommit(ctx, db.closing, afterSeq, db.p.ReadDurableSeq)
+		if errors.Is(err, pager.ErrCoordinatorClosed) {
+			return 0, ErrClosed
+		}
+		return seq, err
+	}
+
+	for {
+		if db.gate.closing.Load() {
+			return 0, ErrClosed
+		}
+		if err := db.p.Faulted(); err != nil {
+			return 0, err
+		}
+		if cur := db.committed.Load().Seq(); cur > afterSeq {
+			return cur, nil
+		}
+		select {
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		case <-db.closing:
+			return 0, ErrClosed
+		default:
+		}
+
+		chp := db.waitCh.Load()
+		if chp == nil {
+			ch := make(chan struct{})
+			if db.waitCh.CompareAndSwap(nil, &ch) {
+				chp = &ch
+			} else {
+				chp = db.waitCh.Load()
+				if chp == nil {
+					continue
+				}
+			}
+		}
+		if db.gate.closing.Load() {
+			return 0, ErrClosed
+		}
+		if err := db.p.Faulted(); err != nil {
+			return 0, err
+		}
+		if cur := db.committed.Load().Seq(); cur > afterSeq {
+			return cur, nil
+		}
+		select {
+		case <-*chp:
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		case <-db.closing:
+			return 0, ErrClosed
+		}
+	}
 }
 
 // runView is the shared read-closure lifecycle: pooled transaction
@@ -486,7 +711,7 @@ func (g *stripedCloseGate) exit(idx int) {
 	g.stripes[idx].mu.RUnlock()
 }
 
-func (g *stripedCloseGate) shut(onShut func()) bool {
+func (g *stripedCloseGate) shut(onClosing func()) bool {
 	g.shutMu.Lock()
 	defer g.shutMu.Unlock()
 	if g.closed.Load() {
@@ -494,15 +719,15 @@ func (g *stripedCloseGate) shut(onShut func()) bool {
 	}
 	// Arm closing before acquiring stripe write locks so a nested View
 	// inside an active View on another stripe refuses immediately instead
-	// of deadlocking.
+	// of deadlocking, and wake any parked WaitCommit callers immediately.
 	g.closing.Store(true)
+	if onClosing != nil {
+		onClosing()
+	}
 	for i := range g.stripes {
 		g.stripes[i].mu.Lock()
 	}
 	g.closed.Store(true)
-	if onShut != nil {
-		onShut()
-	}
 	for i := range g.stripes {
 		g.stripes[i].mu.Unlock()
 	}

@@ -78,6 +78,12 @@ func CreateInstalled(path string, opt Options, build func(p *Pager, setClose fun
 	if err := file.ValidateKeyLength(opt.EncryptionKey); err != nil {
 		return err
 	}
+	if opt.CrossProcess != nil {
+		if err := validateCrossProcessOptions(path, opt); err != nil {
+			return err
+		}
+		opt.sharedLock = true
+	}
 	openOpts := osOpenOptions{
 		create:      true,
 		shared:      opt.sharedLock,

@@ -1487,3 +1487,231 @@ bindings {
   role: BINDING_ROLE_TESTS
   shape_hash: "77dda01b6151f8fd3d13cd16e11c1055ed51c984471ca3e27d485f5cb15e36f1"
 }
+
+bindings {
+  requirement_id: "REQ-core-open-or-create"
+  content_hash: "fe63d462ea5cdcc6d5bdc6f1274ea1f7b1ce4143aba9d2b10fc618f7f523b280"
+  source_hash: "d435434fcdab65edf0d73f1461307f1dbd7842b4e43699f602b5d30b6652055d"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.OpenOrCreate"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "e239a7573946fc3e9bb275943ec1cc538e1446a37ed71e9a6ff396e3910c2a13"
+}
+
+bindings {
+  requirement_id: "REQ-core-open-or-create"
+  content_hash: "fe63d462ea5cdcc6d5bdc6f1274ea1f7b1ce4143aba9d2b10fc618f7f523b280"
+  source_hash: "d435434fcdab65edf0d73f1461307f1dbd7842b4e43699f602b5d30b6652055d"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestOpenOrCreateSemanticsAndConcurrentRace"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "5ece7a8b54eb727f10b2334700df8f88eb04edf07b700b45447c1815d097dd0c"
+}
+
+bindings {
+  requirement_id: "REQ-core-open-or-create"
+  content_hash: "fe63d462ea5cdcc6d5bdc6f1274ea1f7b1ce4143aba9d2b10fc618f7f523b280"
+  source_hash: "d435434fcdab65edf0d73f1461307f1dbd7842b4e43699f602b5d30b6652055d"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestPropCrossProcessMultiHandleEquivalence"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "80e752952c8d77292f9f202336d7f29ed3158a17745e895e924dd0838cba4573"
+}
+
+bindings {
+  requirement_id: "REQ-core-cross-process"
+  content_hash: "c3f555fd5ff20467f3e44ec9fa09313cc687e4fb9d5dec3e23196809b51330cb"
+  source_hash: "00df3ec1d0afe1456777853e76ea5ad41cc4e71caa1d5187f3ab2fddcec52ad7"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/pager.OpenCoordinator"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "30cedfb0fefa45b12eee7eb987ab660da80ad38d630a22df54ec9022b7553b32"
+  clause_ordinal: 1
+}
+
+bindings {
+  requirement_id: "REQ-core-cross-process"
+  content_hash: "c3f555fd5ff20467f3e44ec9fa09313cc687e4fb9d5dec3e23196809b51330cb"
+  source_hash: "00df3ec1d0afe1456777853e76ea5ad41cc4e71caa1d5187f3ab2fddcec52ad7"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/pager.TestCoordinatorLifecycleReconcileAndStaleReplace"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "7126bdc9ce4b75b64c1cf08b2cc23467309b9aa80a62d4ca6a668b5e2ac41a42"
+  clause_ordinal: 1
+}
+
+bindings {
+  requirement_id: "REQ-core-cross-process"
+  content_hash: "c3f555fd5ff20467f3e44ec9fa09313cc687e4fb9d5dec3e23196809b51330cb"
+  source_hash: "00df3ec1d0afe1456777853e76ea5ad41cc4e71caa1d5187f3ab2fddcec52ad7"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/pager.TestPropCoordinatorSlotTableAndCommits"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "82a927d05500af2a2f5dee4949c632eb40bfa7d3483edce081f412547f3cf0c7"
+  clause_ordinal: 1
+}
+
+bindings {
+  requirement_id: "REQ-core-cross-process"
+  content_hash: "c3f555fd5ff20467f3e44ec9fa09313cc687e4fb9d5dec3e23196809b51330cb"
+  source_hash: "00df3ec1d0afe1456777853e76ea5ad41cc4e71caa1d5187f3ab2fddcec52ad7"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestCrossProcessOptionValidationAndModeExclusion"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "7b5a28107e55a1534350f093036981960a981bb960e3e91eb060a15cdea5ed65"
+  clause_ordinal: 1
+}
+
+bindings {
+  requirement_id: "REQ-core-cross-process"
+  content_hash: "c3f555fd5ff20467f3e44ec9fa09313cc687e4fb9d5dec3e23196809b51330cb"
+  source_hash: "00df3ec1d0afe1456777853e76ea5ad41cc4e71caa1d5187f3ab2fddcec52ad7"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestPropCrossProcessMultiHandleEquivalence"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "80e752952c8d77292f9f202336d7f29ed3158a17745e895e924dd0838cba4573"
+  clause_ordinal: 1
+}
+
+bindings {
+  requirement_id: "REQ-core-cross-process"
+  content_hash: "c3f555fd5ff20467f3e44ec9fa09313cc687e4fb9d5dec3e23196809b51330cb"
+  source_hash: "00df3ec1d0afe1456777853e76ea5ad41cc4e71caa1d5187f3ab2fddcec52ad7"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/pager.Pager.AcquireSharedSnap"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "61a5453481d386722d52debf5103a70e99c892f68df8f88e4213c00c48bb401c"
+  clause_ordinal: 2
+}
+
+bindings {
+  requirement_id: "REQ-core-cross-process"
+  content_hash: "c3f555fd5ff20467f3e44ec9fa09313cc687e4fb9d5dec3e23196809b51330cb"
+  source_hash: "00df3ec1d0afe1456777853e76ea5ad41cc4e71caa1d5187f3ab2fddcec52ad7"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.DB.viewCrossProcess"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "eca2ec1267d373cd0ec86867bf11171daff769d1909edcdd5be07f40cdae9f1c"
+  clause_ordinal: 2
+}
+
+bindings {
+  requirement_id: "REQ-core-cross-process"
+  content_hash: "c3f555fd5ff20467f3e44ec9fa09313cc687e4fb9d5dec3e23196809b51330cb"
+  source_hash: "00df3ec1d0afe1456777853e76ea5ad41cc4e71caa1d5187f3ab2fddcec52ad7"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestCrossProcessReadersFullReclaimSafetyCacheInvalidationAndMaint"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "3039bb166ef03919abf0501550065cb4953b4aef6aa1a64c078cd6023dba9f16"
+  clause_ordinal: 2
+}
+
+bindings {
+  requirement_id: "REQ-core-cross-process"
+  content_hash: "c3f555fd5ff20467f3e44ec9fa09313cc687e4fb9d5dec3e23196809b51330cb"
+  source_hash: "00df3ec1d0afe1456777853e76ea5ad41cc4e71caa1d5187f3ab2fddcec52ad7"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestPropCrossProcessMultiHandleEquivalence"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "80e752952c8d77292f9f202336d7f29ed3158a17745e895e924dd0838cba4573"
+  clause_ordinal: 2
+}
+
+bindings {
+  requirement_id: "REQ-core-cross-process"
+  content_hash: "c3f555fd5ff20467f3e44ec9fa09313cc687e4fb9d5dec3e23196809b51330cb"
+  source_hash: "00df3ec1d0afe1456777853e76ea5ad41cc4e71caa1d5187f3ab2fddcec52ad7"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/pager.Pager.SyncFromDiskForWrite"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "7c5a94f30f0bc188f7aaf5937c624614a7d686d75de725bf2d2caadb0deeafa6"
+  clause_ordinal: 3
+}
+
+bindings {
+  requirement_id: "REQ-core-cross-process"
+  content_hash: "c3f555fd5ff20467f3e44ec9fa09313cc687e4fb9d5dec3e23196809b51330cb"
+  source_hash: "00df3ec1d0afe1456777853e76ea5ad41cc4e71caa1d5187f3ab2fddcec52ad7"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestCrossProcessReadersFullReclaimSafetyCacheInvalidationAndMaint"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "3039bb166ef03919abf0501550065cb4953b4aef6aa1a64c078cd6023dba9f16"
+  clause_ordinal: 3
+}
+
+bindings {
+  requirement_id: "REQ-core-cross-process"
+  content_hash: "c3f555fd5ff20467f3e44ec9fa09313cc687e4fb9d5dec3e23196809b51330cb"
+  source_hash: "00df3ec1d0afe1456777853e76ea5ad41cc4e71caa1d5187f3ab2fddcec52ad7"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestPropCrossProcessMultiHandleEquivalence"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "80e752952c8d77292f9f202336d7f29ed3158a17745e895e924dd0838cba4573"
+  clause_ordinal: 3
+}
+
+bindings {
+  requirement_id: "REQ-core-commit-seq-and-wait"
+  content_hash: "08c818edd40def6329e8def78347956453c74db169664bf80769f8c6af452592"
+  source_hash: "24035def6eb70d559c7a7021b4ec0e145fdaeccb552d93e395734fc17edc14a8"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.Tx.Seq"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "d36df28360c91cb1678cebe436f1d510f6c87f99d820ba41abb75bb41dec6a42"
+  clause_ordinal: 1
+}
+
+bindings {
+  requirement_id: "REQ-core-commit-seq-and-wait"
+  content_hash: "08c818edd40def6329e8def78347956453c74db169664bf80769f8c6af452592"
+  source_hash: "24035def6eb70d559c7a7021b4ec0e145fdaeccb552d93e395734fc17edc14a8"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestTxSeqAndWaitCommitSingleAndCrossProcess"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "5cc27a07d035794c6a1222eea0f55807cd526807d9fd2a4639cbd815073696a0"
+  clause_ordinal: 1
+}
+
+bindings {
+  requirement_id: "REQ-core-commit-seq-and-wait"
+  content_hash: "08c818edd40def6329e8def78347956453c74db169664bf80769f8c6af452592"
+  source_hash: "24035def6eb70d559c7a7021b4ec0e145fdaeccb552d93e395734fc17edc14a8"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.DB.WaitCommit"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "be04da9ce1c1d606f2a0235582500241dce8d92eee555f4a4b93a214a38be5c1"
+  clause_ordinal: 2
+}
+
+bindings {
+  requirement_id: "REQ-core-commit-seq-and-wait"
+  content_hash: "08c818edd40def6329e8def78347956453c74db169664bf80769f8c6af452592"
+  source_hash: "24035def6eb70d559c7a7021b4ec0e145fdaeccb552d93e395734fc17edc14a8"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/pager.Coordinator.WaitCommit"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "75e169596de485ef1aab33f34a43d3e52441ca6d5b35634a78b00bc64ba6605f"
+  clause_ordinal: 2
+}
+
+bindings {
+  requirement_id: "REQ-core-commit-seq-and-wait"
+  content_hash: "08c818edd40def6329e8def78347956453c74db169664bf80769f8c6af452592"
+  source_hash: "24035def6eb70d559c7a7021b4ec0e145fdaeccb552d93e395734fc17edc14a8"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestTxSeqAndWaitCommitSingleAndCrossProcess"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "5cc27a07d035794c6a1222eea0f55807cd526807d9fd2a4639cbd815073696a0"
+  clause_ordinal: 2
+}
+
+bindings {
+  requirement_id: "REQ-core-commit-seq-and-wait"
+  content_hash: "08c818edd40def6329e8def78347956453c74db169664bf80769f8c6af452592"
+  source_hash: "24035def6eb70d559c7a7021b4ec0e145fdaeccb552d93e395734fc17edc14a8"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/pager.TestCoordinatorReaderSlotsWriterContentionShrinkAndWaitCommit"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "eedd2498d2353bf65e07ba4df4503017f58ec1a2a8b8ca4cdb2138fbcedff452"
+  clause_ordinal: 2
+}

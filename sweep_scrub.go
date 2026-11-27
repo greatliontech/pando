@@ -93,9 +93,12 @@ func (db *DB) markAcquirable() (*markSet, uint64, error) {
 		if m.Seq < oldest {
 			oldest = m.Seq
 		}
+		if m.Root == 0 {
+			continue
+		}
 		dup := false
 		for _, prev := range states[:i] {
-			if prev.Seq == m.Seq {
+			if prev.Root != 0 && prev.Seq == m.Seq && prev.Root == m.Root {
 				dup = true
 				break
 			}

@@ -99,6 +99,13 @@ type sparseVFS interface {
 	SetSparse() error
 }
 
+// mappedGrowthVFS is the optional placeholder view-extension capability
+// used on Windows when a cross-process handle observes a store file grown
+// by a peer writer.
+type mappedGrowthVFS interface {
+	EnsureMapped(size int64) error
+}
+
 // AllocationIsCopyOnWrite reports the filesystem type's allocation
 // (cowVFS), read once at open.
 func (v *osVFS) AllocationIsCopyOnWrite() bool { return v.cow }

@@ -235,6 +235,7 @@ func (c *Coordinator) waitCommitLoop(
 
 	ticks := 0
 	for {
+		fseq := atomic.LoadUint32(&hdr.FutexSeq)
 		if cur := atomic.LoadUint64(&hdr.CommittedSeq); cur > afterSeq {
 			return cur, nil
 		}
@@ -247,8 +248,11 @@ func (c *Coordinator) waitCommitLoop(
 			return 0, ErrCoordinatorClosed
 		case <-timer.C:
 		}
+		if cur := atomic.LoadUint64(&hdr.CommittedSeq); cur > afterSeq {
+			return cur, nil
+		}
 		ticks++
-		if checkDiskSeq != nil && ticks%8 == 0 {
+		if checkDiskSeq != nil && (ticks%8 == 0 || atomic.LoadUint32(&hdr.FutexSeq) != fseq) {
 			if dseq, err := checkDiskSeq(); err != nil {
 				return 0, err
 			} else if dseq > afterSeq {

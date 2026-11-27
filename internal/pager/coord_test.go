@@ -739,3 +739,66 @@ func TestCoordinatorConcurrentCloseMisalignedHeaderAndOddShrink(t *testing.T) {
 		wg.Wait()
 	}
 }
+
+type scriptSlotsVFS struct {
+	VFS
+	reads [][2][file.EncryptedSlotSize]byte
+	call  int
+}
+
+func (s *scriptSlotsVFS) Pread(b []byte, off int64) (int, error) {
+	pairIdx := s.call / 2
+	if pairIdx >= len(s.reads) {
+		pairIdx = len(s.reads) - 1
+	}
+	slotIdx := 0
+	if off == file.SlotBOffset {
+		slotIdx = 1
+	}
+	s.call++
+	return copy(b, s.reads[pairIdx][slotIdx][:]), nil
+}
+
+func TestReadSlotsStableRejectsSupersededSingleSlotTear(t *testing.T) {
+	id, err := file.NewStoreID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	mkSlot := func(seq uint64) [file.EncryptedSlotSize]byte {
+		var buf [file.EncryptedSlotSize]byte
+		file.EncodeMeta(buf[:file.SlotSize], file.Meta{
+			Version:   file.FormatVersion,
+			UnitSize:  UnitSize,
+			Seq:       seq,
+			HighWater: 4,
+			Root:      2,
+			Flags:     file.FlagChecksums,
+			StoreID:   id,
+		})
+		return buf
+	}
+	slot10 := mkSlot(10)
+	slot12 := mkSlot(12)
+	slot13 := mkSlot(13)
+	torn13 := slot13
+	torn13[88] ^= 0xFF // corrupt outer digest simulating mid-write tear on Slot B
+
+	// Read pair 0 observes superseded Slot A (Seq=10) + torn Slot B (Seq=13 mid-write);
+	// confirm read pair 1 observes completed Slot A (Seq=12) + Slot B (Seq=13),
+	// so readDiskSlotsWithCipher must never return superseded Seq=10!
+	sv := &scriptSlotsVFS{
+		reads: [][2][file.EncryptedSlotSize]byte{
+			{slot10, torn13},
+			{slot12, slot13},
+		},
+	}
+	p := &Pager{
+		f:    sv,
+		meta: file.Meta{StoreID: id},
+	}
+	got, slot, _, _, err := p.readDiskSlotsWithCipher()
+	if err != nil || got.Seq != 13 || slot != 1 {
+		t.Fatalf("readDiskSlotsWithCipher over concurrent single-slot tear = (Seq:%d, slot:%d, err:%v), want (13, 1, nil)",
+			got.Seq, slot, err)
+	}
+}

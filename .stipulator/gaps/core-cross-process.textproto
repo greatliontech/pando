@@ -1,8 +1,0 @@
-# proto-file: proto/stipulator/v1/records.proto
-# proto-message: stipulator.v1.Gap
-
-requirement_id: "REQ-core-cross-process"
-reason: "coordinator, OpenOrCreate, Tx.Seq, and DB.WaitCommit implementation and test witnesses land with the cross-process engine"
-content_hash: "c3f555fd5ff20467f3e44ec9fa09313cc687e4fb9d5dec3e23196809b51330cb"
-source_hash: "00df3ec1d0afe1456777853e76ea5ad41cc4e71caa1d5187f3ab2fddcec52ad7"
-lands { covered: "REQ-core-cross-process" }

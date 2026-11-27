@@ -2,6 +2,7 @@ package pando
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"maps"
@@ -823,8 +824,10 @@ func TestPublicSurfaceNoMergeAndSingleAmortizer(t *testing.T) {
 	// 1. Struct fields across all exported configuration and report types
 	// must carry zero function/callback fields (REQ-core-no-merge).
 	errInterface := reflect.TypeFor[error]()
+	ctxInterface := reflect.TypeFor[context.Context]()
 	dataTypes := []reflect.Type{
 		reflect.TypeFor[Options](),
+		reflect.TypeFor[CrossProcessOptions](),
 		reflect.TypeFor[MapHints](),
 		reflect.TypeFor[MaintenanceOptions](),
 		reflect.TypeFor[TreeConfig](),
@@ -871,7 +874,8 @@ func TestPublicSurfaceNoMergeAndSingleAmortizer(t *testing.T) {
 			mt := m.Type
 			hasFunc := false
 			for p := 1; p < mt.NumIn(); p++ {
-				if mt.In(p).Kind() == reflect.Func || mt.In(p).Kind() == reflect.Interface {
+				in := mt.In(p)
+				if in.Kind() == reflect.Func || (in.Kind() == reflect.Interface && in != ctxInterface) {
 					hasFunc = true
 				}
 			}

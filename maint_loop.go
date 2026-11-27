@@ -5,6 +5,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/greatliontech/pando/internal/file"
 	"github.com/greatliontech/pando/internal/node"
 )
 
@@ -66,13 +67,23 @@ func (db *DB) startMaintenance(opt MaintenanceOptions) {
 // goroutine so the batching semantics are unit-testable; called only
 // from that goroutine (sched is its confined state).
 func (db *DB) maintTick(opt MaintenanceOptions, n int) {
+	if db.coord != nil {
+		db.coord.ReapStaleReaders()
+	}
 	failed := func(err error) {
 		if err != nil {
 			db.stats.maintErrors.Add(1)
 		}
 	}
 	refused := db.sched.sweepRefusedAt
-	leak := db.p.Quarantined() > 0 || db.leakArmed()
+	leak := db.p.Quarantined() > 0 || db.leakArmed() || db.committed.Load().Meta().Flags&file.FlagLeakPending != 0
+	if !leak && db.coord != nil && opt.CompactBudget <= 0 && db.coord.CommittedSeq() > db.committed.Load().Seq() {
+		// When compaction is disabled, sync with peer commits on ticks where
+		// <path>.lock advanced so peer-armed FlagLeakPending or RPL quarantine
+		// still triggers SweepLeaked.
+		failed(db.Update(func(*Tx) error { return nil }))
+		leak = db.p.Quarantined() > 0 || db.leakArmed() || db.committed.Load().Meta().Flags&file.FlagLeakPending != 0
+	}
 	if leak && (refused == 0 || (n-refused)%maintDrainEvery == 0) {
 		_, err := db.SweepLeaked()
 		failed(err)
