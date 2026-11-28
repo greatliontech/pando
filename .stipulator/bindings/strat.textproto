@@ -140,3 +140,13 @@ bindings {
   role: BINDING_ROLE_TESTS
   shape_hash: "bb8bbb36a073abeb8e2d04604cb912bbb9a1300e7d4251e436d50f58003a9ca9"
 }
+
+bindings {
+  requirement_id: "REQ-strat-walk-complete"
+  content_hash: "72de42b65e1184b43e008f6b61f7d49ba6b4c73bda566f641a1a9ccb83d10c3f"
+  source_hash: "26de9ccded805eb7326108c1222b9bcf74504df234e70b0e835d7c4cba479072"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestCrossProcessMultiGeometryStrategiesAndDualMaintenance"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "e0c49dcb1a636b9937f24d836c5b54f3010c82946f587650d9bde11969b1819d"
+}

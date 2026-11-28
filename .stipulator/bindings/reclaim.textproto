@@ -1217,3 +1217,186 @@ bindings {
   shape_hash: "4eb057407ebb2a1600a56576ee2bdbfb860befb782f5f6a50b089fe2bbb41a37"
   clause_label: "anchored"
 }
+
+bindings {
+  requirement_id: "REQ-reclaim-log"
+  content_hash: "5ddebe4059b8dd98676ef949fb1120c100cab245fe9c1245a3e4151e1ae32901"
+  source_hash: "3a99907a9e6e5649a137fb4108017f5d556a58a430fcb8b93753d892beeb571f"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/pager.FuzzPagerCorruptRPLChainAndExtentUntrustedBytes"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "72177be84466c3245721a44e90882d9d7a4f3bf067b3526f8c9d57f63e5ae0a4"
+}
+
+bindings {
+  requirement_id: "REQ-reclaim-quarantine"
+  content_hash: "7d7c832ab601e1f8721487d0918cbe9b556c5ed73c3cb132354a1c256cf7e5d7"
+  source_hash: "d01040420929d17158e1b92abd901e72a0869397bd4400f91e7fdbe6ef911092"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/pager.FuzzPagerCorruptRPLChainAndExtentUntrustedBytes"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "72177be84466c3245721a44e90882d9d7a4f3bf067b3526f8c9d57f63e5ae0a4"
+}
+
+bindings {
+  requirement_id: "REQ-reclaim-interval"
+  content_hash: "23d99e1a96d0ad9fa79a379cf906fa13c94aafaf3aef51352ffceb9e206f5783"
+  source_hash: "c34e4d6c1c8367a620491093cfcbdcabde59c24110aecef10390e911106cae97"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/pager.TestPagerPostUnsettledHealingAllocTrackingAndShrink"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "3fce744cacafe59e63361e6f74553956799a6b0b13e574c4e1533e6c8e0f7af8"
+}
+
+bindings {
+  requirement_id: "REQ-reclaim-alloc-tracking"
+  content_hash: "239624cb2caa53daadb85b7ea3bb0970b5e48c0e73af766c80536bc49b94ed95"
+  source_hash: "e3572242587316571f0962918b209c43cd24558dcf3e50c55d579d0c19f05ac9"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/pager.TestPagerPostUnsettledHealingAllocTrackingAndShrink"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "3fce744cacafe59e63361e6f74553956799a6b0b13e574c4e1533e6c8e0f7af8"
+}
+
+bindings {
+  requirement_id: "REQ-reclaim-range-delete"
+  content_hash: "124c90bcbfa197df73f6b4e157920a469ff81a67a4f86dd68849be935e24bb73"
+  source_hash: "c11529036e7befa65625d5d26e8225e19327a89dd7792b267ade43c394f4c87c"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.FuzzCoreCOWCommitAndSnapshotIsolation"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "32b7a31496da1cce3d04c7f54db83d6a44365702baaeb8112bdc02663625750f"
+}
+
+bindings {
+  requirement_id: "REQ-reclaim-drop-tree"
+  content_hash: "c8d6f7e940c061506e47f1674371ba3a1cc6c621ba9666ac287a1d23f9ae514f"
+  source_hash: "74c0675a9bc14274325410f1c664a2a4a5598edc3cc14bf86d6be6c4311278e8"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestPropDBMultiTreeSnapshotMaintAndClone"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "bb8bbb36a073abeb8e2d04604cb912bbb9a1300e7d4251e436d50f58003a9ca9"
+}
+
+bindings {
+  requirement_id: "REQ-reclaim-drop-lenient"
+  content_hash: "901649caa1b0b781771bec695d015b7950c3fc5bc8d9e0547f743755138ca48f"
+  source_hash: "bfe1c94c72d82f72025ad45bcb5a42811e488cc354189c6bd2e65b06ee1819c0"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestPropDBMultiTreeSnapshotMaintAndClone"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "bb8bbb36a073abeb8e2d04604cb912bbb9a1300e7d4251e436d50f58003a9ca9"
+}
+
+bindings {
+  requirement_id: "REQ-reclaim-range-delete"
+  content_hash: "124c90bcbfa197df73f6b4e157920a469ff81a67a4f86dd68849be935e24bb73"
+  source_hash: "c11529036e7befa65625d5d26e8225e19327a89dd7792b267ade43c394f4c87c"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestPropDBMultiTreeSnapshotMaintAndClone"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "bb8bbb36a073abeb8e2d04604cb912bbb9a1300e7d4251e436d50f58003a9ca9"
+}
+
+bindings {
+  requirement_id: "REQ-reclaim-drop-lenient"
+  content_hash: "901649caa1b0b781771bec695d015b7950c3fc5bc8d9e0547f743755138ca48f"
+  source_hash: "bfe1c94c72d82f72025ad45bcb5a42811e488cc354189c6bd2e65b06ee1819c0"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.FuzzDBCorruptPageAndSlotVerdicts"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "39a84c2839835850bdb745eff666c375271f4bd5bf2f09d323af27b164408120"
+}
+
+bindings {
+  requirement_id: "REQ-reclaim-range-delete"
+  content_hash: "124c90bcbfa197df73f6b4e157920a469ff81a67a4f86dd68849be935e24bb73"
+  source_hash: "c11529036e7befa65625d5d26e8225e19327a89dd7792b267ade43c394f4c87c"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestCrossProcessMultiGeometryStrategiesAndDualMaintenance"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "e0c49dcb1a636b9937f24d836c5b54f3010c82946f587650d9bde11969b1819d"
+}
+
+bindings {
+  requirement_id: "REQ-reclaim-drop-tree"
+  content_hash: "c8d6f7e940c061506e47f1674371ba3a1cc6c621ba9666ac287a1d23f9ae514f"
+  source_hash: "74c0675a9bc14274325410f1c664a2a4a5598edc3cc14bf86d6be6c4311278e8"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestCrossProcessMultiGeometryStrategiesAndDualMaintenance"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "e0c49dcb1a636b9937f24d836c5b54f3010c82946f587650d9bde11969b1819d"
+}
+
+bindings {
+  requirement_id: "REQ-reclaim-quarantine"
+  content_hash: "7d7c832ab601e1f8721487d0918cbe9b556c5ed73c3cb132354a1c256cf7e5d7"
+  source_hash: "d01040420929d17158e1b92abd901e72a0869397bd4400f91e7fdbe6ef911092"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestCrossProcessRPLQuarantineSurvivesPeerSyncUntilSweep"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "e4068ea34fb04ca214a2a1239c7c168c36bbc1d7b2302bda5c1cc4a849ebec95"
+}
+
+bindings {
+  requirement_id: "REQ-reclaim-drop-tree"
+  content_hash: "c8d6f7e940c061506e47f1674371ba3a1cc6c621ba9666ac287a1d23f9ae514f"
+  source_hash: "74c0675a9bc14274325410f1c664a2a4a5598edc3cc14bf86d6be6c4311278e8"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestEncryptedLenientDropSweepAndLargeExtents"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "f6654641d6ce1f3f7991942e22f9028317c320a9db2e0d395f2f2c3d3afc7ee3"
+}
+
+bindings {
+  requirement_id: "REQ-reclaim-drop-lenient"
+  content_hash: "901649caa1b0b781771bec695d015b7950c3fc5bc8d9e0547f743755138ca48f"
+  source_hash: "bfe1c94c72d82f72025ad45bcb5a42811e488cc354189c6bd2e65b06ee1819c0"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestEncryptedLenientDropSweepAndLargeExtents"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "f6654641d6ce1f3f7991942e22f9028317c320a9db2e0d395f2f2c3d3afc7ee3"
+}
+
+bindings {
+  requirement_id: "REQ-reclaim-space-edges"
+  content_hash: "dfb6a59833dd66506b9c3f3e43bd0cb1485dcc01c909173c510481bb0350ab6a"
+  source_hash: "195c61b2cecdecb86ca14a0ad4c626e9ce01777da55e910187ad73889b9acc58"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestMaxSizeExactFrontierBoundaryPlainEncryptedAndCrossProcess"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "94b267a85c4b37837f11a777aaa60d034258ad967a4f40e0f0c894821419fc59"
+}
+
+bindings {
+  requirement_id: "REQ-reclaim-sync-modes"
+  content_hash: "b6fce8e23cc6d5833133a97701056825f2bc8ec53b20ca6b1bd8e9ce186b88f2"
+  source_hash: "c3a6e67e3c60a3ddd5270e1397351def407b809e9ab02cda9c61ef6ffcb90f63"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/pager.TestPagerPwriteCoalescingAndMidCommitFailure"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "fee0ceca68e6622ef4ae830e5cde9e2d9789c589434ff17e7bcb1fedd039a2c0"
+  clause_label: "every-commit"
+}
+
+bindings {
+  requirement_id: "REQ-reclaim-sync-modes"
+  content_hash: "b6fce8e23cc6d5833133a97701056825f2bc8ec53b20ca6b1bd8e9ce186b88f2"
+  source_hash: "c3a6e67e3c60a3ddd5270e1397351def407b809e9ab02cda9c61ef6ffcb90f63"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestPropDBMultiTreeSnapshotMaintAndClone"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "bb8bbb36a073abeb8e2d04604cb912bbb9a1300e7d4251e436d50f58003a9ca9"
+  clause_label: "every-commit"
+}
+
+bindings {
+  requirement_id: "REQ-reclaim-sync-modes"
+  content_hash: "b6fce8e23cc6d5833133a97701056825f2bc8ec53b20ca6b1bd8e9ce186b88f2"
+  source_hash: "c3a6e67e3c60a3ddd5270e1397351def407b809e9ab02cda9c61ef6ffcb90f63"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestPropDBMultiTreeSnapshotMaintAndClone"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "bb8bbb36a073abeb8e2d04604cb912bbb9a1300e7d4251e436d50f58003a9ca9"
+  clause_label: "anchored"
+}

@@ -1015,51 +1015,32 @@ func TestDBContractBoundaryTable(t *testing.T) {
 		}
 		defer pdb.Close()
 
-		gateIn, gateOut := make(chan struct{}), make(chan struct{})
-		go func() {
-			_ = pdb.Update(func(*Tx) error {
-				close(gateIn)
-				<-gateOut
-				return nil
-			})
-		}()
-		<-gateIn
-
-		errs := make(chan error, 3)
-		go func() {
-			errs <- pdb.UpdateScoped(nil, func(tx *Tx) error {
-				_, err := tx.Tree("a")
-				return err
-			})
-		}()
-		go func() {
-			errs <- pdb.UpdateScoped([]string{"a"}, func(tx *Tx) error {
-				tr, err := tx.Tree("a")
-				if err != nil {
+		if !runCoScoped(t, pdb, []func() error{
+			func() error {
+				return pdb.UpdateScoped(nil, func(tx *Tx) error {
+					_, err := tx.Tree("a")
 					return err
-				}
-				return tr.Put([]byte("k"), []byte("va"))
-			})
-		}()
-		go func() {
-			errs <- pdb.UpdateScoped([]string{"b"}, func(tx *Tx) error {
-				tr, err := tx.Tree("b")
-				if err != nil {
-					return err
-				}
-				return tr.Put([]byte("k"), []byte("vb"))
-			})
-		}()
-		for pdb.WritePressure().Backlog < 4 {
-			runtime.Gosched()
-		}
-		close(gateOut)
-		for range 3 {
-			if err := <-errs; err != nil {
-				t.Fatal(err)
-			}
-		}
-		if pdb.Stats().ParallelBatches == 0 {
+				})
+			},
+			func() error {
+				return pdb.UpdateScoped([]string{"a"}, func(tx *Tx) error {
+					tr, err := tx.Tree("a")
+					if err != nil {
+						return err
+					}
+					return tr.Put([]byte("k"), []byte("va"))
+				})
+			},
+			func() error {
+				return pdb.UpdateScoped([]string{"b"}, func(tx *Tx) error {
+					tr, err := tx.Tree("b")
+					if err != nil {
+						return err
+					}
+					return tr.Put([]byte("k"), []byte("vb"))
+				})
+			},
+		}) {
 			t.Fatal("UpdateScoped(nil, ...) prevented disjoint scoped batch from partitioning")
 		}
 	})
