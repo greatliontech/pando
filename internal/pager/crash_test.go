@@ -569,7 +569,7 @@ func checkState(t *testing.T, p *Pager, genRoots map[node.UnitID]int) int {
 		t.Fatalf("recovered root %d matches no committed generation", root)
 	}
 	for idx := 0; idx < 2; idx++ {
-		got := p.Run(root + node.UnitID(idx), 1)
+		got := p.Run(root+node.UnitID(idx), 1)
 		if got == nil {
 			t.Fatalf("gen %d page %d unreadable after recovery", gen, idx)
 		}
@@ -585,7 +585,7 @@ func checkState(t *testing.T, p *Pager, genRoots map[node.UnitID]int) int {
 			continue
 		}
 		for idx := 0; idx < 2; idx++ {
-			got := p.Run(r + node.UnitID(idx), 1)
+			got := p.Run(r+node.UnitID(idx), 1)
 			if got == nil || !bytes.Equal(got, payload(p.UnitSize(), g, idx)) {
 				t.Fatalf("older durable gen %d page %d lost or altered (recovered gen %d)", g, idx, gen)
 			}

@@ -166,7 +166,7 @@ func adoptedSlotScenario(t *testing.T, crashOffset int) int {
 		t.Fatalf("recovered root %d, want the reopened gen-3 root %d (gen 1 at %d, gen 2 at %d)", got, root3, root1, root2)
 	}
 	for idx := 0; idx < 2; idx++ {
-		if got := p.Run(root3 + node.UnitID(idx), 1); !bytes.Equal(got, payload(p.UnitSize(), 3, idx)) {
+		if got := p.Run(root3+node.UnitID(idx), 1); !bytes.Equal(got, payload(p.UnitSize(), 3, idx)) {
 			t.Fatalf("gen 3 page %d altered after recovery", idx)
 		}
 	}
@@ -174,7 +174,7 @@ func adoptedSlotScenario(t *testing.T, crashOffset int) int {
 	// gen 2's run, so the platter holds gen 4's payload there — the
 	// pages a recovery on the platter's older meta would have served.
 	for idx := 0; idx < 2; idx++ {
-		if got := p.Run(root2 + node.UnitID(idx), 1); !bytes.Equal(got, payload(p.UnitSize(), 4, idx)) {
+		if got := p.Run(root2+node.UnitID(idx), 1); !bytes.Equal(got, payload(p.UnitSize(), 4, idx)) {
 			t.Fatalf("gen 2's run does not hold gen 4's payload at page %d: the crash landed before gen 4's data barrier", idx)
 		}
 	}

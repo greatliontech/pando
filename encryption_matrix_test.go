@@ -509,6 +509,7 @@ func TestMaxSizeExactFrontierBoundaryPlainEncryptedAndCrossProcess(t *testing.T)
 //  2. Tail-unit byte tamper on a multi-unit interior branch;
 //  3. Cross-store transplant of an entire multi-unit sealed branch frame (same key,
 //     distinct StoreID/firstUnit AAD),
+//
 // verifying ErrCorrupt+ErrDigest across Scrub (attributed to the head unit ID),
 // View, and cold-cache Update (Shadow).
 func TestEncryptedMultiUnitTamperAndTransplantAttribution(t *testing.T) {

@@ -489,7 +489,7 @@ func TestCrashScheduleWithReuse(t *testing.T) {
 					// The trailing 8 bytes are the page digest Commit
 					// stamped over the payload; content is everything
 					// before them.
-					b := rp.Run(root + node.UnitID(idx), 1)
+					b := rp.Run(root+node.UnitID(idx), 1)
 					if b == nil || !bytes.Equal(b[:4096-8], payload(4096, gen, idx)[:4096-8]) {
 						t.Fatalf("crashAt %d tear %d: gen %d page %d torn or lost", crashAt, tear, gen, idx)
 					}

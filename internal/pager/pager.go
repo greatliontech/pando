@@ -350,10 +350,10 @@ type Pager struct {
 	rplEntries     []rplEntry
 	defragCounts   []int
 	slotBuf        [file.EncryptedSlotSize]byte
-	quarantined  atomic.Uint64 // lock-free mirror of qCount for Stats/maintTick
-	quarantineMu sync.Mutex
-	qCount       uint64
-	qNewestSeq   uint64
+	quarantined    atomic.Uint64 // lock-free mirror of qCount for Stats/maintTick
+	quarantineMu   sync.Mutex
+	qCount         uint64
+	qNewestSeq     uint64
 	reusedUnits    uint64
 
 	// Maintenance state. step is the current maintenance step's

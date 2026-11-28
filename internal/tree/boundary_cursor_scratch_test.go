@@ -57,7 +57,7 @@ func TestCursorMidWindowPoisonSetRootResetBoundAndEncryptedWalkScrub(t *testing.
 			if dropErr == nil || tr.Poisoned() == nil {
 				t.Fatalf("expected Drop to fail and poison tree, got err=%v poisoned=%v", dropErr, tr.Poisoned())
 			}
-			if (tr.gen &^ genPoisonBit) != lowGenBefore || tr.gen&genPoisonBit == 0 {
+			if (tr.gen&^genPoisonBit) != lowGenBefore || tr.gen&genPoisonBit == 0 {
 				t.Fatalf("expected pure genPoisonBit flip (low=%d -> %d, raw=%#x)", lowGenBefore, tr.gen&^genPoisonBit, tr.gen)
 			}
 

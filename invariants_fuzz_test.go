@@ -607,10 +607,10 @@ func TestPublicSurfaceNoMergeAndSingleAmortizer(t *testing.T) {
 	errInterface := reflect.TypeFor[error]()
 	ctxInterface := reflect.TypeFor[context.Context]()
 	allowedPkgPaths := map[string]bool{
-		"":                                true,
-		"context":                         true,
-		"time":                            true,
-		"github.com/greatliontech/pando":  true,
+		"":                               true,
+		"context":                        true,
+		"time":                           true,
+		"github.com/greatliontech/pando": true,
 	}
 	visitedTypes := map[reflect.Type]bool{}
 	var checkPublicPkgPath func(where string, rt reflect.Type)

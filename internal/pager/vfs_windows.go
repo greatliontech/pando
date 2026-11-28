@@ -33,9 +33,9 @@ const (
 	// Overlapping ranges let downgradeToSharedLock acquire the 1-byte shared
 	// lock on the same HANDLE before unlocking the 2-byte exclusive range,
 	// leaving zero unlocked gap where a SingleProcess contender could slip in.
-	winStoreExclLow    = 0xFFFFFFFE
-	winStoreSharedLow  = 0xFFFFFFFF
-	winStoreLockHigh   = 0x7FFFFFFF
+	winStoreExclLow   = 0xFFFFFFFE
+	winStoreSharedLow = 0xFFFFFFFF
+	winStoreLockHigh  = 0x7FFFFFFF
 )
 
 const errShrinkBusy Error = "pager: file mapping busy during shrink"

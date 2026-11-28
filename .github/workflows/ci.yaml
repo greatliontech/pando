@@ -1,0 +1,101 @@
+name: CI
+
+# Release gate workflow (see docs/issues/public-ci-and-release-workflows.md).
+# Automatic push / pull_request triggers are commented out while greatliontech/pando
+# and github.com/greatliontech/xaes remain private; uncomment them alongside
+# release.yaml's workflow_run trigger when transitioning to public visibility.
+on:
+  # push:
+  #   branches:
+  #     - main
+  # pull_request:
+  workflow_dispatch:
+
+# Successive PR pushes supersede (per-ref group); main is keyed per-SHA so every
+# main commit retains its own verdict for release.yaml.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  gate:
+    uses: greatliontech/actions/.github/workflows/go-gate.yml@main
+    with:
+      go-version: "1.27.4"
+      pre: |
+        test -z "$(gofmt -l . | tee /dev/stderr)"
+        go mod tidy && git diff --exit-code -- go.mod go.sum
+        for os in linux darwin freebsd windows; do
+          for arch in amd64 arm64; do
+            GOOS=$os GOARCH=$arch go vet ./...
+          done
+        done
+      short: true
+      short-timeout: 5m
+      full-timeout: 30m
+      test-job-minutes: 60
+      race: true
+      race-p: 2
+      race-timeout: 45m
+      race-job-minutes: 60
+      records: true
+      stipulator-version: v0.78.0
+
+  dst:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      GOROOT: ""
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install godst toolchain (go1.27.4-dst.17)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GODST_VERSION: go1.27.4-dst.17
+          GODST_SHA256: c7a9eb749490a317662bf9b920b7b0d38245fb6cfdc1aef78eb69c5f0d7c2d08
+        run: |
+          set -euo pipefail
+          install_dir="$RUNNER_TEMP/godst"
+          mkdir -p "$install_dir"
+          tarball="${GODST_VERSION}.linux-amd64.tar.gz"
+          gh release download "$GODST_VERSION" \
+            --repo greatliontech/godst \
+            --pattern "$tarball" \
+            --dir "$install_dir"
+          echo "${GODST_SHA256}  ${install_dir}/${tarball}" | sha256sum --check --strict
+          tar -C "$install_dir" -xzf "${install_dir}/${tarball}"
+          test -x "${install_dir}/go/bin/go"
+          echo "${install_dir}/go/bin" >> "$GITHUB_PATH"
+
+      - name: Vet dst build tag
+        run: |
+          go version
+          go vet -tags dst ./...
+
+      - name: Deterministic simulation suite
+        run: ./scripts/test-dst.sh -timeout 30m
+
+      - name: DPOR schedule exploration
+        run: go test -tags dst -race -timeout 30m -count=1 -run '^TestDSTExplore|^TestDSTSometimesMixedNemesis$/^explore-' .
+
+  cross-os:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27.4"
+      - run: go vet ./...
+      - run: go test -short -count=1 -timeout=20m ./...
