@@ -1,0 +1,598 @@
+package pager
+
+import (
+	"bytes"
+	"encoding/binary"
+	"errors"
+	"sync"
+	"testing"
+
+	"github.com/greatliontech/pando/internal/file"
+	"github.com/greatliontech/pando/internal/node"
+)
+
+func initTestOverflowHead(hb []byte, length uint64) {
+	clear(hb)
+	hb[0] = node.PageOverflowHead
+	binary.LittleEndian.PutUint64(hb[node.ExtentLenOff:], length)
+}
+
+func findCollidingUnits(targetShard, targetBkt uint64, count int) []node.UnitID {
+	out := make([]node.UnitID, 0, count)
+	for id := node.UnitID(2); len(out) < count; id++ {
+		sh, bkt := plainSlotCoords(id)
+		if sh == targetShard && bkt == targetBkt {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+func findShardUnits(targetShard uint64, count int) []node.UnitID {
+	out := make([]node.UnitID, 0, count)
+	for id := node.UnitID(2); len(out) < count; id++ {
+		sh, _ := plainSlotCoords(id)
+		if sh == targetShard {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+func TestPlainCacheCollisionChainCompactionAndCrossKindInvalidation(t *testing.T) {
+	// 1. >= 4-node collision chain in one (shardIdx, bkt): unlink middle, tail, and head
+	// nodes under concurrent lock-free readers holding borrowed slices (-race).
+	c := newPlainCache()
+	cols := findCollidingUnits(3, 17, 4) // inserted order -> chain head is cols[3] -> cols[2] -> cols[1] -> cols[0]
+	payloads := make([][]byte, 4)
+	for i, id := range cols {
+		payloads[i] = bytes.Repeat([]byte{byte(0x21 + i)}, UnitSize)
+		got := c.put(id, 1, false, slicesClone(payloads[i]))
+		if !bytes.Equal(got, payloads[i]) {
+			t.Fatalf("put(%d) mismatch", id)
+		}
+	}
+	sh3 := &c.shards[3]
+	if sh3.count.Load() != 4 || sh3.bytes != 4*UnitSize {
+		t.Fatalf("collision chain count=%d bytes=%d, want 4, %d", sh3.count.Load(), sh3.bytes, 4*UnitSize)
+	}
+
+	stopReaders := make(chan struct{})
+	var readerWG sync.WaitGroup
+	var stopOnce sync.Once
+	stop := func() {
+		stopOnce.Do(func() {
+			close(stopReaders)
+			readerWG.Wait()
+		})
+	}
+	defer stop()
+	for r := 0; r < 4; r++ {
+		readerWG.Add(1)
+		go func(idx int) {
+			defer readerWG.Done()
+			id := cols[idx]
+			want := byte(0x21 + idx)
+			for {
+				select {
+				case <-stopReaders:
+					return
+				default:
+					if b := c.get(id, 1, false); b != nil {
+						if len(b) != UnitSize || b[0] != want || b[UnitSize-1] != want {
+							t.Errorf("corrupted borrowed slice for %d: got %#x, want %#x", id, b[0], want)
+							return
+						}
+					}
+				}
+			}
+		}(r)
+	}
+
+	// Unlink middle node cols[1], then tail node cols[0], then new middle node cols[2], leaving cols[3].
+	c.invalidateDirty(map[node.UnitID][]byte{cols[1]: nil})
+	if c.get(cols[1], 1, false) != nil || c.get(cols[0], 1, false) == nil || c.get(cols[2], 1, false) == nil || c.get(cols[3], 1, false) == nil {
+		t.Fatal("middle-node unlink corrupted surviving collision-chain entries")
+	}
+	c.invalidateDirty(map[node.UnitID][]byte{cols[0]: nil})
+	if c.get(cols[0], 1, false) != nil || c.get(cols[2], 1, false) == nil || c.get(cols[3], 1, false) == nil {
+		t.Fatal("tail-node unlink corrupted surviving collision-chain entries")
+	}
+	c.invalidateDirty(map[node.UnitID][]byte{cols[2]: nil})
+	if c.get(cols[2], 1, false) != nil || !bytes.Equal(c.get(cols[3], 1, false), payloads[3]) {
+		t.Fatal("second unlink corrupted head entry")
+	}
+	stop()
+	if sh3.count.Load() != 1 || sh3.bytes != UnitSize {
+		t.Fatalf("after 3 unlinks: count=%d bytes=%d, want 1, %d", sh3.count.Load(), sh3.bytes, UnitSize)
+	}
+
+	// 2a. Oversized (> 4 MiB == plainCacheShardCap) bypasses caching cleanly.
+	huge := bytes.Repeat([]byte{0x7E}, plainCacheShardCap+UnitSize)
+	ret := c.put(cols[0], (plainCacheShardCap/UnitSize)+1, true, huge)
+	if !bytes.Equal(ret, huge) || c.get(cols[0], (plainCacheShardCap/UnitSize)+1, true) != nil {
+		t.Fatal("oversized buffer (> plainCacheShardCap) was unexpectedly cached")
+	}
+
+	// 2b. Stale ring generation skip (matchGen && p.gen != gen) + re-insertion with different kind/units:
+	// Insert u0 first (at ring[0] with gen=1), fill sh5IDs[1..1023] behind it, then replace u0 with isBody=true
+	// (bumping u0's gen to 1025 at the ring tail while stale {u0, gen=1} sits at ring[0]). Inserting sh5IDs[1024]
+	// pops {u0, gen=1} (skipped because current u0 has gen=1025!), then pops sh5IDs[1] to free 4 KiB!
+	sh5IDs := findShardUnits(5, 1030)
+	u0 := sh5IDs[0]
+	c.put(u0, 1, false, bytes.Repeat([]byte{0xA1}, UnitSize))
+	if c.get(u0, 1, true) != nil {
+		t.Fatal("mismatched isBody returned cached frame")
+	}
+	for i := 1; i <= 1023; i++ {
+		c.put(sh5IDs[i], 1, false, make([]byte, UnitSize))
+	}
+	// Replace u0 under lock with (units=1, isBody=true) via putNode path (cache.go:184-189).
+	c.put(u0, 1, true, bytes.Repeat([]byte{0xA2}, UnitSize))
+	if c.get(u0, 1, false) != nil || !bytes.Equal(c.get(u0, 1, true), bytes.Repeat([]byte{0xA2}, UnitSize)) {
+		t.Fatal("kind replacement did not swap cached entry cleanly")
+	}
+	c.put(sh5IDs[1024], 1, false, make([]byte, UnitSize))
+	if got := c.get(u0, 1, true); !bytes.Equal(got, bytes.Repeat([]byte{0xA2}, UnitSize)) {
+		t.Fatal("stale ring item wrongly evicted re-inserted newer generation of u0")
+	}
+	if c.get(sh5IDs[1], 1, false) != nil {
+		t.Fatal("oldest live entry sh5IDs[1] was not evicted at shard capacity")
+	}
+
+	// 2c. Ring compaction arm 1: sh.head > 1024 && sh.head*2 >= len(sh.ring) (cache.go:197-201).
+	// At i=2048, sh.head == 1025 && len == 2048 -> shifts 1023 live entries to [0..1023) and appends 2048 (len=1024);
+	// at i=2049, evicts sh6IDs[1025] (head=1) and appends 2049 (len=1025, count=1024).
+	sh6IDs := findShardUnits(6, 2060)
+	for i := 0; i < 2050; i++ {
+		c.put(sh6IDs[i], 1, false, make([]byte, UnitSize))
+	}
+	sh6 := &c.shards[6]
+	sh6.mu.Lock()
+	head6, len6, count6 := sh6.head, len(sh6.ring), sh6.count.Load()
+	sh6.mu.Unlock()
+	if head6 != 1 || len6 != 1025 || count6 != 1024 {
+		t.Fatalf("shard 6 ring shift compaction state = (head=%d len=%d count=%d), want (1, 1025, 1024)", head6, len6, count6)
+	}
+	if c.get(sh6IDs[1025], 1, false) != nil || c.get(sh6IDs[1026], 1, false) == nil || c.get(sh6IDs[2048], 1, false) == nil {
+		t.Fatal("shard 6 ring shift compaction broke FIFO survival order")
+	}
+
+	// 2d. Ring compaction arm 2: sh.head == len(sh.ring) when sh.head <= 1024 (cache.go:202-204).
+	sh7IDs := findShardUnits(7, 12)
+	for i := 0; i < 10; i++ {
+		c.put(sh7IDs[i], 1, false, make([]byte, UnitSize))
+	}
+	// Single 4 MiB entry evicts all 10 prior entries (sh.head == 10 == len(sh.ring) <= 1024) -> resets ring to [:0], then appends 1.
+	c.put(sh7IDs[10], plainCacheShardCap/UnitSize, true, make([]byte, plainCacheShardCap))
+	sh7 := &c.shards[7]
+	sh7.mu.Lock()
+	head7, len7, count7, bytes7 := sh7.head, len(sh7.ring), sh7.count.Load(), sh7.bytes
+	sh7.mu.Unlock()
+	if head7 != 0 || len7 != 1 || count7 != 1 || bytes7 != plainCacheShardCap {
+		t.Fatalf("shard 7 full-drain ring reset failed: head=%d len=%d count=%d bytes=%d", head7, len7, count7, bytes7)
+	}
+
+	// 3. End-to-end encrypted Pager cross-kind invalidation (isBody=true <-> isBody=false)
+	// across both serial Pager.Commit and parallel Shard.Fold!
+	encKey := bytes.Repeat([]byte{0x5A}, file.KeySize)
+	v := newMemVFS()
+	p, err := Create("", Options{MaxSize: 16 << 20, EncryptionKey: encKey, VFS: v})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = p.Close() })
+
+	// 3a. Extent body (isBody=true) units reused as node frames (isBody=false) via Pager.Commit:
+	extLen := uint64(3*UnitSize - 100) // 1 head + 3 followers
+	extHead, hb, body := p.AllocExtent(extLen)
+	initTestOverflowHead(hb, extLen)
+	for i := range body {
+		body[i] = 0xCC
+	}
+	if err := p.Commit(extHead); err != nil {
+		t.Fatal(err)
+	}
+	hbRead, err := p.Frame(extHead, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotBody, err := p.ExtentBody(extHead, hbRead, extLen)
+	if err != nil || len(gotBody) != int(extLen) || gotBody[0] != 0xCC {
+		t.Fatalf("ExtentBody initial read = (len=%d, %v)", len(gotBody), err)
+	}
+	if p.plainCache.get(extHead+1, 3, true) == nil {
+		t.Fatal("expected overflow body cached under (extHead+1, 3, isBody=true)")
+	}
+
+	// Retire the 4-unit extent, advance ReclaimFloor, then reallocate all 4 units as 1-unit node frames via Commit!
+	p.RetireRun(extHead, 4)
+	anchorRoot, abuf := p.AllocFrames(1, 1)
+	clear(abuf)
+	abuf[0] = byte(node.PageLeafInterleaved)
+	if err := p.Commit(anchorRoot); err != nil {
+		t.Fatal(err)
+	}
+	reusedFrames, fbuf := p.AllocFrames(4, 1)
+	if reusedFrames != extHead {
+		t.Fatalf("expected reclaimed extent units %d, got %d", extHead, reusedFrames)
+	}
+	for i := 0; i < 4; i++ {
+		fr := fbuf[i*UnitSize : (i+1)*UnitSize]
+		clear(fr)
+		fr[0] = byte(node.PageLeafInterleaved)
+		fr[8] = byte(0xD0 + i)
+	}
+	if err := p.Commit(reusedFrames); err != nil {
+		t.Fatal(err)
+	}
+	if p.plainCache.get(extHead+1, 3, true) != nil {
+		t.Fatal("stale isBody=true entry survived reallocation as node frames on Commit")
+	}
+	for i := 0; i < 4; i++ {
+		fr, err := p.Frame(reusedFrames+node.UnitID(i), 1)
+		if err != nil || fr[8] != byte(0xD0+i) {
+			t.Fatalf("reused frame %d read = (%v, %v)", i, fr, err)
+		}
+	}
+
+	// 3b. Cached node frames (isBody=false) reused as an AllocExtent (isBody=true) via Shard.Fold!
+	p.RetireRun(reusedFrames, 4)
+	anchorRoot2, abuf2 := p.AllocFrames(1, 1)
+	clear(abuf2)
+	abuf2[0] = byte(node.PageLeafInterleaved)
+	if err := p.Commit(anchorRoot2); err != nil {
+		t.Fatal(err)
+	}
+	if p.plainCache.get(reusedFrames+1, 1, false) == nil {
+		t.Fatal("expected node frame cached before Shard reallocation")
+	}
+	sh := p.NewShard()
+	shExtHead, shHB, shBody := sh.AllocExtent(extLen)
+	if shExtHead != reusedFrames {
+		t.Fatalf("Shard.AllocExtent got %d, want reclaimed %d", shExtHead, reusedFrames)
+	}
+	initTestOverflowHead(shHB, extLen)
+	for i := range shBody {
+		shBody[i] = 0xEE
+	}
+	p.Fold(sh)
+	if err := p.Commit(anchorRoot2); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 4; i++ {
+		if p.plainCache.get(reusedFrames+node.UnitID(i), 1, false) != nil {
+			t.Fatalf("stale isBody=false frame %d survived Shard.Fold AllocExtent reuse", i)
+		}
+	}
+	shHBRead, err := p.Frame(shExtHead, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	shGotBody, err := p.ExtentBody(shExtHead, shHBRead, extLen)
+	if err != nil || shGotBody[0] != 0xEE || shGotBody[len(shGotBody)-1] != 0xEE {
+		t.Fatalf("ExtentBody after Shard.Fold reuse = (%v, %v)", shGotBody[:4], err)
+	}
+}
+
+func slicesClone(b []byte) []byte {
+	out := make([]byte, len(b))
+	copy(out, b)
+	return out
+}
+
+type pwriteCall struct {
+	off int64
+	n   int
+}
+
+type recordingVFS struct {
+	*memVFS
+	mu          sync.Mutex
+	dataPwrites []pwriteCall
+	failDataIdx int // 1-based data Pwrite call index to fail transiently (0 = never)
+	dataCount   int
+}
+
+func (r *recordingVFS) Pwrite(b []byte, off int64) error {
+	if off >= int64(metaUnits)*UnitSize {
+		r.mu.Lock()
+		r.dataCount++
+		idx := r.dataCount
+		if r.failDataIdx > 0 && idx == r.failDataIdx {
+			r.mu.Unlock()
+			return errTransient
+		}
+		r.dataPwrites = append(r.dataPwrites, pwriteCall{off: off, n: len(b)})
+		r.mu.Unlock()
+	}
+	return r.memVFS.Pwrite(b, off)
+}
+
+func (r *recordingVFS) resetRecording(failIdx int) {
+	r.mu.Lock()
+	r.dataPwrites = nil
+	r.dataCount = 0
+	r.failDataIdx = failIdx
+	r.mu.Unlock()
+}
+
+func (r *recordingVFS) snapshotPwrites() []pwriteCall {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]pwriteCall, len(r.dataPwrites))
+	copy(out, r.dataPwrites)
+	return out
+}
+
+func TestPagerPwriteCoalescingAndMidCommitFailure(t *testing.T) {
+	encKey := bytes.Repeat([]byte{0x91}, file.KeySize)
+
+	// 1. Encrypted sealAndWriteEncrypted coalescing & 2nd-batch Pwrite failure:
+	t.Run("encrypted", func(t *testing.T) {
+		rv := &recordingVFS{memVFS: newMemVFSSized(32 << 20)}
+		p, err := Create("", Options{MaxSize: 32 << 20, EncryptionKey: encKey, VFS: rv})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = p.Close() })
+
+		// 1a. 20 contiguous 4 KiB frames (80 KiB) -> splits into 64 KiB (16 units) + 16 KiB (4 units),
+		// followed by a 0-follower inline-in-head extent (1 unit, clearing auth) and a 2-follower extent (3 units),
+		// followed by a single 64 KiB multi-unit frame (a.frame == 16 == maxStageUnits).
+		rv.resetRecording(0)
+		run20, buf20 := p.AllocFrames(20, 1)
+		for i := 0; i < 20; i++ {
+			fr := buf20[i*UnitSize : (i+1)*UnitSize]
+			clear(fr)
+			fr[0] = byte(node.PageLeafInterleaved)
+			fr[8] = byte(i + 1)
+		}
+		ext0, hb0, body0 := p.AllocExtent(0) // 0 followers -> auth region zeroed!
+		if len(body0) != 0 {
+			t.Fatalf("0-length extent returned %d body bytes", len(body0))
+		}
+		for i := range hb0 {
+			hb0[i] = 0xFF // fill non-zero to prove sealAndWriteEncrypted clears auth bytes
+		}
+		initTestOverflowHead(hb0, 0)
+		for i := 0; i < file.AEADOverhead; i++ {
+			hb0[node.ExtentBodyAuthOff+i] = 0xEE // poison auth region before Commit; 0-follower branch must clear it!
+		}
+		ext2, hb2, body2 := p.AllocExtent(uint64(2*UnitSize - 32))
+		initTestOverflowHead(hb2, uint64(2*UnitSize-32))
+		for i := range body2 {
+			body2[i] = 0x55
+		}
+		bigFrame, bigBuf := p.AllocFrames(1, 16) // 64 KiB frame
+		clear(bigBuf)
+		bigBuf[0] = byte(node.PageLeafInterleaved)
+		bigBuf[8] = 0x77
+
+		if err := p.Commit(run20); err != nil {
+			t.Fatal(err)
+		}
+		calls := rv.snapshotPwrites()
+		// Expected data Pwrites before RPL segment (if any):
+		// [0] run20[0..16): 64 KiB at run20*UnitSize
+		// [1] run20[16..20): 16 KiB at (run20+16)*UnitSize (flushed before ext0!)
+		// [2] ext0: 4 KiB at ext0*UnitSize
+		// [3] ext2: 12 KiB at ext2*UnitSize
+		// [4] bigFrame: 64 KiB at bigFrame*UnitSize
+		if len(calls) < 5 {
+			t.Fatalf("expected >= 5 data Pwrites, got %v", calls)
+		}
+		wantPrefix := []pwriteCall{
+			{off: int64(run20) * UnitSize, n: 16 * UnitSize},
+			{off: int64(run20+16) * UnitSize, n: 4 * UnitSize},
+			{off: int64(ext0) * UnitSize, n: 1 * UnitSize},
+			{off: int64(ext2) * UnitSize, n: 3 * UnitSize},
+			{off: int64(bigFrame) * UnitSize, n: 16 * UnitSize},
+		}
+		for i, w := range wantPrefix {
+			if calls[i] != w {
+				t.Fatalf("encrypted Pwrite[%d] = %+v, want %+v (all=%v)", i, calls[i], w, calls)
+			}
+		}
+		// Verify 0-follower extent head decrypted cleanly with zeroed auth bytes.
+		hb0Dec, err := p.Frame(ext0, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := 0; i < file.AEADOverhead; i++ {
+			if hb0Dec[node.ExtentBodyAuthOff+i] != 0 {
+				t.Fatalf("0-follower extent auth byte %d = %#x, want 0", i, hb0Dec[node.ExtentBodyAuthOff+i])
+			}
+		}
+		if _, err := p.Frame(bigFrame, 16); err != nil {
+			t.Fatalf("64 KiB encrypted frame read failed: %v", err)
+		}
+
+		// 1b. Non-contiguous gap splits staged encrypted batches:
+		// Retire run20[1] and run20[3] (non-adjacent single units!), advance ReclaimFloor, then allocate 2 single-unit frames.
+		p.Retire(run20+1, run20+3)
+		gapAnchor, gab := p.AllocFrames(1, 1)
+		clear(gab)
+		gab[0] = byte(node.PageLeafInterleaved)
+		if err := p.Commit(gapAnchor); err != nil {
+			t.Fatal(err)
+		}
+		rv.resetRecording(0)
+		g1, gb1 := p.AllocFrames(1, 1)
+		g2, gb2 := p.AllocFrames(1, 1)
+		if g2 == g1+1 {
+			t.Fatalf("expected non-contiguous reused ids, got %d and %d", g1, g2)
+		}
+		clear(gb1)
+		gb1[0] = byte(node.PageLeafInterleaved)
+		clear(gb2)
+		gb2[0] = byte(node.PageLeafInterleaved)
+		if err := p.Commit(g1); err != nil {
+			t.Fatal(err)
+		}
+		gapCalls := rv.snapshotPwrites()
+		if len(gapCalls) < 2 || gapCalls[0] != (pwriteCall{off: int64(g1) * UnitSize, n: UnitSize}) || gapCalls[1] != (pwriteCall{off: int64(g2) * UnitSize, n: UnitSize}) {
+			t.Fatalf("non-contiguous encrypted frames did not flush separately: %v", gapCalls)
+		}
+
+		// 1c. Mid-commit 2nd-batch Pwrite failure on 20 contiguous frames (batch 1 = 64 KiB succeeds, batch 2 = 16 KiB fails!):
+		// Populate plainCache for g1 first, retire g1 + advance floor so next batch reuses g1 + allocates 20 contiguous frames,
+		// proving defer p.plainCache.invalidateDirty runs even on Pwrite failure, p.dirty plaintext stays intact,
+		// p.headPlain is zeroed, WrittenBytes charges only batch 1, and Abort + fresh Commit recovers cleanly!
+		if _, err := p.Frame(g1, 1); err != nil {
+			t.Fatal(err)
+		}
+		if p.plainCache.get(g1, 1, false) == nil {
+			t.Fatal("expected g1 in plainCache")
+		}
+		p.Retire(g1)
+		adv, advBuf := p.AllocFrames(1, 1)
+		clear(advBuf)
+		advBuf[0] = byte(node.PageLeafInterleaved)
+		if err := p.Commit(adv); err != nil {
+			t.Fatal(err)
+		}
+
+		wbBefore := p.WrittenBytes()
+		seqBefore := p.Meta().Seq
+		reusedG1, rgb1 := p.AllocFrames(1, 1)
+		if reusedG1 != g1 {
+			t.Fatalf("expected reused g1=%d, got %d", g1, reusedG1)
+		}
+		clear(rgb1)
+		rgb1[0] = byte(node.PageLeafInterleaved)
+		rgb1[8] = 0x33
+
+		failRun, failBuf := p.AllocFrames(20, 1)
+		for i := 0; i < 20; i++ {
+			fr := failBuf[i*UnitSize : (i+1)*UnitSize]
+			clear(fr)
+			fr[0] = byte(node.PageLeafInterleaved)
+			fr[8] = byte(0xA0 + i)
+		}
+		// Data Pwrites in this commit: #1 = reusedG1 (4 KiB), #2 = RPL segment (4 KiB),
+		// #3 = failRun[0..16) (64 KiB), #4 = failRun[16..20) (16 KiB -> FAIL!).
+		rv.resetRecording(4)
+		err = p.Commit(failRun)
+		if !errors.Is(err, errTransient) {
+			t.Fatalf("2nd-batch encrypted Pwrite failure = %v, want errTransient", err)
+		}
+		if p.Faulted() != nil || p.Meta().Seq != seqBefore {
+			t.Fatalf("failed data Pwrite faulted pager or advanced Seq: fault=%v seq=%d", p.Faulted(), p.Meta().Seq)
+		}
+		donePwrites := rv.snapshotPwrites()
+		if len(donePwrites) != 3 || donePwrites[2].n != 16*UnitSize {
+			t.Fatalf("expected 3 completed Pwrites ending with 64 KiB batch 1, got %v", donePwrites)
+		}
+		var wantDelta uint64
+		for _, pc := range donePwrites {
+			wantDelta += uint64(pc.n)
+		}
+		if gotDelta := p.WrittenBytes() - wbBefore; gotDelta != wantDelta {
+			t.Fatalf("WrittenBytes delta on 4th-Pwrite failure = %d, want %d", gotDelta, wantDelta)
+		}
+		if p.plainCache.get(g1, 1, false) != nil {
+			t.Fatal("defer plainCache.invalidateDirty did not run on failed encrypted Commit")
+		}
+		for i, b := range p.headPlain {
+			if b != 0 {
+				t.Fatalf("headPlain[%d] = %#x, want 0", i, b)
+			}
+		}
+		// Plaintext in p.dirty must still be intact before Abort!
+		for i := 0; i < 20; i++ {
+			if got := p.dirty[failRun+node.UnitID(i)][8]; got != byte(0xA0+i) {
+				t.Fatalf("dirty frame %d clobbered in place: got %#x", i, got)
+			}
+		}
+		p.Abort()
+		rv.resetRecording(0)
+		okRoot, okBuf := p.AllocFrames(2, 1)
+		clear(okBuf)
+		okBuf[0] = byte(node.PageLeafInterleaved)
+		okBuf[UnitSize] = byte(node.PageLeafInterleaved)
+		if err := p.Commit(okRoot); err != nil {
+			t.Fatalf("Commit after Abort failed: %v", err)
+		}
+	})
+
+	// 2. Unencrypted Commit coalescing (same-slab run vs cross-slab adjacent UnitIDs vs interleaved winPages + mid-loop Pwrite failure):
+	t.Run("unencrypted", func(t *testing.T) {
+		rv := &recordingVFS{memVFS: newMemVFSSized(32 << 20)}
+		p, err := Create("", Options{MaxSize: 32 << 20, Checksums: true, VFS: rv})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = p.Close() })
+
+		// Allocate:
+		// - slab run A: AllocFrames(3, 1) -> 12 KiB single slab buffer -> 1 Pwrite
+		// - slab run B: AllocFrames(2, 1) -> adjacent UnitIDs, distinct slab buffer -> separate 8 KiB Pwrite!
+		// - window run W: AllocWindowFrames(2, 1) -> in winPages -> skipped by pwrite loop!
+		// - slab run C: AllocFrames(2, 1) -> after window run -> separate 8 KiB Pwrite!
+		rv.resetRecording(0)
+		sA, bA := p.AllocFrames(3, 1)
+		sB, bB := p.AllocFrames(2, 1)
+		sW, bW, winOK := p.AllocWindowFrames(2, 1)
+		if !winOK {
+			t.Fatal("expected AllocWindowFrames to succeed on memVFS")
+		}
+		sC, bC := p.AllocFrames(2, 1)
+		for _, slice := range [][]byte{bA, bB, bW, bC} {
+			for off := 0; off < len(slice); off += UnitSize {
+				clear(slice[off : off+UnitSize])
+				slice[off] = byte(node.PageLeafInterleaved)
+			}
+		}
+		if sB != sA+3 || sW != sB+2 || sC != sW+2 {
+			t.Fatalf("unexpected unit layout: sA=%d sB=%d sW=%d sC=%d", sA, sB, sW, sC)
+		}
+		if err := p.Commit(sA); err != nil {
+			t.Fatal(err)
+		}
+		calls := rv.snapshotPwrites()
+		want := []pwriteCall{
+			{off: int64(sA) * UnitSize, n: 3 * UnitSize},
+			{off: int64(sB) * UnitSize, n: 2 * UnitSize},
+			{off: int64(sC) * UnitSize, n: 2 * UnitSize},
+		}
+		if len(calls) < len(want) {
+			t.Fatalf("expected >= %d data Pwrites, got %v", len(want), calls)
+		}
+		for i, w := range want {
+			if calls[i] != w {
+				t.Fatalf("unencrypted Pwrite[%d] = %+v, want %+v (all=%v)", i, calls[i], w, calls)
+			}
+		}
+
+		// Mid-loop Pwrite failure on 2nd slab batch: charges only 1st batch, leaves Seq unchanged, and recovers after Abort!
+		wbBefore := p.WrittenBytes()
+		seqBefore := p.Meta().Seq
+		f1, fb1 := p.AllocFrames(2, 1)
+		f2, fb2 := p.AllocFrames(3, 1)
+		for _, slice := range [][]byte{fb1, fb2} {
+			for off := 0; off < len(slice); off += UnitSize {
+				clear(slice[off : off+UnitSize])
+				slice[off] = byte(node.PageLeafInterleaved)
+			}
+		}
+		rv.resetRecording(2)
+		if err := p.Commit(f1); !errors.Is(err, errTransient) {
+			t.Fatalf("2nd-slab Pwrite failure = %v, want errTransient (f2=%d)", err, f2)
+		}
+		if p.Faulted() != nil || p.Meta().Seq != seqBefore {
+			t.Fatalf("unencrypted Pwrite failure faulted or advanced Seq: %v %d", p.Faulted(), p.Meta().Seq)
+		}
+		if gotDelta := p.WrittenBytes() - wbBefore; gotDelta != 2*UnitSize {
+			t.Fatalf("WrittenBytes delta = %d, want %d", gotDelta, 2*UnitSize)
+		}
+		p.Abort()
+		rv.resetRecording(0)
+		okID, okBuf := p.AllocFrames(1, 1)
+		clear(okBuf)
+		okBuf[0] = byte(node.PageLeafInterleaved)
+		if err := p.Commit(okID); err != nil {
+			t.Fatalf("Commit after unencrypted Abort failed: %v", err)
+		}
+	})
+}

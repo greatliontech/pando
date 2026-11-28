@@ -1130,3 +1130,377 @@ func FuzzCoordinatorLiveSharedMemoryCorruption(f *testing.F) {
 		cancel()
 	})
 }
+
+func TestCoordinatorMultiWordLocalHeldHintWrapAndReapOnAttach(t *testing.T) {
+	dir := t.TempDir()
+	store64 := filepath.Join(dir, "w64.pando")
+	store70 := filepath.Join(dir, "w70.pando")
+	storeWrap := filepath.Join(dir, "wrap.pando")
+	storeReap := filepath.Join(dir, "reap.pando")
+	for _, p := range []string{store64, store70, storeWrap, storeReap} {
+		if err := os.WriteFile(p, make([]byte, 8192), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sid, err := file.NewStoreID()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	seq1 := func() (uint64, error) { return 1, nil }
+	seq5 := func() (uint64, error) { return 5, nil }
+
+	// 1a. Exact 64-slot word boundary: exhausting word 0 hits (w<<6) >= limit -> ErrReadersFull.
+	c64, err := OpenCoordinator(store64, sid, CoordinatorOptions{MaxReaders: 64, NoFullFsync: true}, seq1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = c64.Close() })
+	for want := 0; want < 64; want++ {
+		got, aerr := c64.AcquireReaderSlot()
+		if aerr != nil || got != want {
+			t.Fatalf("c64 AcquireReaderSlot #%d = (%d, %v), want (%d, nil)", want, got, aerr, want)
+		}
+	}
+	if _, err := c64.AcquireReaderSlot(); !errors.Is(err, ErrReadersFull) {
+		t.Fatalf("c64 65th AcquireReaderSlot = %v, want ErrReadersFull", err)
+	}
+	c64.ReleaseReaderSlot(63)
+	c64.ReleaseReaderSlot(0)
+	if s0, err := c64.AcquireReaderSlot(); err != nil || s0 != 0 {
+		t.Fatalf("c64 re-acquire slot 0 = (%d, %v), want (0, nil)", s0, err)
+	}
+	if s63, err := c64.AcquireReaderSlot(); err != nil || s63 != 63 {
+		t.Fatalf("c64 re-acquire slot 63 = (%d, %v), want (63, nil)", s63, err)
+	}
+
+	// 1b. Multi-word localHeld (MaxReaders == 70 -> words 0 and 1), mid-word limit, and Drain() cleanup across w >= 1.
+	c70, err := OpenCoordinator(store70, sid, CoordinatorOptions{MaxReaders: 70, NoFullFsync: true}, seq1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = c70.Close() })
+	for want := 0; want < 70; want++ {
+		got, aerr := c70.AcquireReaderSlot()
+		if aerr != nil || got != want {
+			t.Fatalf("c70 AcquireReaderSlot #%d = (%d, %v), want (%d, nil)", want, got, aerr, want)
+		}
+		c70.PublishReaderSlot(got, uint64(10+got), node.UnitID(2+got))
+	}
+	if _, err := c70.AcquireReaderSlot(); !errors.Is(err, ErrReadersFull) {
+		t.Fatalf("c70 71st AcquireReaderSlot = %v, want ErrReadersFull", err)
+	}
+	c70.ReleaseReaderSlot(65)
+	if s65, err := c70.AcquireReaderSlot(); err != nil || s65 != 65 {
+		t.Fatalf("c70 re-acquire word-1 slot 65 = (%d, %v), want (65, nil)", s65, err)
+	}
+	c70.PublishReaderSlot(65, 75, 67)
+	// Release all except slots {0, 64, 69}, leaving leaked slots in both word 0 and word 1 for Drain().
+	for idx := 0; idx < 70; idx++ {
+		if idx == 0 || idx == 64 || idx == 69 {
+			continue
+		}
+		c70.ReleaseReaderSlot(idx)
+	}
+	if err := c70.Drain(); err != nil {
+		t.Fatalf("c70 Drain: %v", err)
+	}
+	c70Peer, err := OpenCoordinator(store70, sid, CoordinatorOptions{MaxReaders: 70, NoFullFsync: true}, seq1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = c70Peer.Close() })
+	if pins := c70Peer.ActiveReaders(nil, 1); len(pins) != 0 {
+		t.Fatalf("c70 Drain left active pins across words 0/1: %+v", pins)
+	}
+	for want := 0; want < 70; want++ {
+		got, aerr := c70Peer.AcquireReaderSlot()
+		if aerr != nil || got != want {
+			t.Fatalf("c70Peer AcquireReaderSlot #%d after Drain = (%d, %v)", want, got, aerr)
+		}
+	}
+
+	// 2. freeSlotHint pass-1 [0, hint) wrap-around when [hint, MaxReaders) are contended by a peer.
+	cWrapA, err := OpenCoordinator(storeWrap, sid, CoordinatorOptions{MaxReaders: 8, NoFullFsync: true}, seq1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cWrapA.Close() })
+	cWrapB, err := OpenCoordinator(storeWrap, sid, CoordinatorOptions{MaxReaders: 8, NoFullFsync: true}, seq1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cWrapB.Close() })
+
+	// cWrapB holds 0..3; cWrapA acquires 4 (raising cWrapA.freeSlotHint to 5); cWrapB then holds 5..7 and frees 2.
+	for want := 0; want < 4; want++ {
+		if got, err := cWrapB.AcquireReaderSlot(); err != nil || got != want {
+			t.Fatalf("cWrapB setup slot %d = (%d, %v)", want, got, err)
+		}
+	}
+	if got, err := cWrapA.AcquireReaderSlot(); err != nil || got != 4 {
+		t.Fatalf("cWrapA expected slot 4, got (%d, %v)", got, err)
+	}
+	if hint := cWrapA.freeSlotHint.Load(); hint != 5 {
+		t.Fatalf("cWrapA freeSlotHint = %d, want 5", hint)
+	}
+	for want := 5; want < 8; want++ {
+		if got, err := cWrapB.AcquireReaderSlot(); err != nil || got != want {
+			t.Fatalf("cWrapB tail slot %d = (%d, %v)", want, got, err)
+		}
+	}
+	cWrapB.ReleaseReaderSlot(2) // frees OS lock on slot 2 while cWrapA.freeSlotHint remains 5!
+
+	// cWrapA scans pass 0 [5, 8) (all contended), wraps to pass 1 [0, 5), skips 0..1, and claims slot 2!
+	if got, err := cWrapA.AcquireReaderSlot(); err != nil || got != 2 {
+		t.Fatalf("cWrapA wrap-around AcquireReaderSlot = (%d, %v), want (2, nil)", got, err)
+	}
+	if hint := cWrapA.freeSlotHint.Load(); hint != 3 {
+		t.Fatalf("cWrapA freeSlotHint after pass-1 wrap = %d, want 3", hint)
+	}
+
+	// 3. reapOnAttach: clamping HighSlot > MaxReaders, reaping dead slots above HighSlot == 0,
+	// and healing HighSlot upward when a live OS-locked peer slot sits above HighSlot == 0.
+	cReapPeer, err := OpenCoordinator(storeReap, sid, CoordinatorOptions{MaxReaders: 16, NoFullFsync: true}, seq5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cReapPeer.Close() })
+	// Hold slots 0..12 temporarily so cReapPeer acquires live OS-locked slot 13, then release 0..12.
+	for i := 0; i < 13; i++ {
+		if got, err := cReapPeer.AcquireReaderSlot(); err != nil || got != i {
+			t.Fatalf("cReapPeer setup %d = (%d, %v)", i, got, err)
+		}
+	}
+	liveSlot, err := cReapPeer.AcquireReaderSlot()
+	if err != nil || liveSlot != 13 {
+		t.Fatalf("cReapPeer live slot = (%d, %v), want 13", liveSlot, err)
+	}
+	cReapPeer.PublishReaderSlot(13, 4, 22)
+	for i := 0; i < 13; i++ {
+		cReapPeer.ReleaseReaderSlot(i)
+	}
+
+	// Plant stale dead-reader residue in unlocked slot 10 and corrupt HighSlot > MaxReaders (9999).
+	dead10 := cReapPeer.slot(10)
+	atomic.StoreUint64(&dead10.Gen, 2)
+	atomic.StoreUint64(&dead10.Seq, 3)
+	atomic.StoreUint64(&dead10.Root, 19)
+	atomic.StoreUint32(&cReapPeer.header().HighSlot, 9999)
+
+	cAttach1, err := OpenCoordinator(storeReap, sid, CoordinatorOptions{MaxReaders: 16, NoFullFsync: true}, seq5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cAttach1.Close() })
+	if hs := atomic.LoadUint32(&cAttach1.header().HighSlot); hs > 16 {
+		t.Fatalf("reapOnAttach failed to clamp HighSlot=9999 <= 16: got %d", hs)
+	}
+	if atomic.LoadUint64(&dead10.Seq) != 0 {
+		t.Fatalf("reapOnAttach failed to reap unlocked dead slot 10 (Seq=%d)", atomic.LoadUint64(&dead10.Seq))
+	}
+	_ = cAttach1.Close()
+
+	// Now plant dead residue in unlocked slot 10 again and corrupt HighSlot down to 0 while slot 13 is OS-locked!
+	atomic.StoreUint64(&dead10.Gen, 1) // torn odd Gen on dead unlocked slot
+	atomic.StoreUint64(&dead10.Seq, 2)
+	atomic.StoreUint32(&cReapPeer.header().HighSlot, 0)
+
+	cAttach2, err := OpenCoordinator(storeReap, sid, CoordinatorOptions{MaxReaders: 16, NoFullFsync: true}, seq5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cAttach2.Close() })
+	if atomic.LoadUint64(&dead10.Seq) != 0 || atomic.LoadUint64(&dead10.Gen)&1 != 0 {
+		t.Fatalf("reapOnAttach missed dead slot 10 above HighSlot=0: Seq=%d Gen=%d", atomic.LoadUint64(&dead10.Seq), atomic.LoadUint64(&dead10.Gen))
+	}
+	if hs := atomic.LoadUint32(&cAttach2.header().HighSlot); hs < 14 {
+		t.Fatalf("reapOnAttach failed to heal HighSlot >= 14 for live locked slot 13: got %d", hs)
+	}
+	pins := cAttach2.ActiveReaders(nil, 5)
+	if len(pins) != 1 || pins[0].Seq != 4 || pins[0].Root != 22 || pins[0].Unsettled {
+		t.Fatalf("ActiveReaders after HighSlot healing = %+v, want [{Seq:4 Root:22 Unsettled:false}]", pins)
+	}
+}
+
+func TestPagerPostUnsettledHealingAllocTrackingAndShrink(t *testing.T) {
+	dir := t.TempDir()
+	storePath := filepath.Join(dir, "unsettled.pando")
+	cpOpt := &CoordinatorOptions{MaxReaders: 8, RetryInterval: 2 * time.Millisecond, NoFullFsync: true}
+
+	pA, err := Create(storePath, Options{
+		MaxSize:      64 << 20,
+		Checksums:    true,
+		NoFullFsync:  true,
+		CrossProcess: cpOpt,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = pA.Close() })
+
+	// Commit 1 (Seq=1): allocate root + a 32-unit tail run so doRelease has >= segReserveUnits to shrink.
+	root1, rbuf1 := pA.AllocFrames(1, 1)
+	clear(rbuf1)
+	rbuf1[0] = byte(node.PageLeafInterleaved)
+	tailRun, tbuf := pA.AllocFrames(32, 1)
+	for i := 0; i < 32; i++ {
+		f := tbuf[i*UnitSize : (i+1)*UnitSize]
+		clear(f)
+		f[0] = byte(node.PageLeafInterleaved)
+	}
+	if err := pA.Commit(root1); err != nil {
+		t.Fatal(err)
+	}
+	if err := pA.Install(); err != nil {
+		t.Fatal(err)
+	}
+	if err := pA.AttachCoordinator(storePath, *cpOpt); err != nil {
+		t.Fatal(err)
+	}
+
+	// Open peer coordinator cB and lock reader slot 0, then leave sl.Gen odd (Unsettled mid-publish).
+	initSeq := pA.Meta().Seq
+	cB, err := OpenCoordinator(storePath, pA.Meta().StoreID, *cpOpt, func() (uint64, error) { return initSeq, nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cB.Close() })
+	slotIdx, err := cB.AcquireReaderSlot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sl0 := cB.slot(slotIdx)
+	atomic.StoreUint64(&sl0.Gen, 1) // odd Gen -> ActiveReaders reports Unsettled:true -> reclaimGate pins 0!
+
+	// Commit 2 (Seq=2): retire the 32-unit tailRun while peer slot 0 is Unsettled.
+	// Unsettled injects pin 0 (< anchor), so evalAllocTracking flips trackAllocs = true
+	// and tailRun's [0, 2) interval remains blocked by pin 0!
+	if _, err := pA.SyncFromDiskForWrite(nil); err != nil {
+		t.Fatal(err)
+	}
+	pA.RetireRun(tailRun, 32)
+	if err := pA.Commit(root1); err != nil {
+		t.Fatal(err)
+	}
+	if !pA.trackAllocs {
+		t.Fatal("expected pA.trackAllocs == true while peer reader slot is Unsettled")
+	}
+	if pA.TakeLaggingReleased() {
+		t.Fatal("TakeLaggingReleased fired while Unsettled pin was still active")
+	}
+
+	// Commit 3 (Seq=3): allocate a fresh unit while trackAllocs == true (populating pA.allocSeqs)
+	// and verify tailRun [0, 2) is genuinely blocked by the Unsettled pin (midID must come from frontier >= tailRun+32).
+	if _, err := pA.SyncFromDiskForWrite(nil); err != nil {
+		t.Fatal(err)
+	}
+	midID, mbuf := pA.AllocFrames(1, 1)
+	if midID < tailRun+32 {
+		t.Fatalf("Unsettled pin failed to block tailRun [%d, %d): allocated %d", tailRun, tailRun+32, midID)
+	}
+	clear(mbuf)
+	mbuf[0] = byte(node.PageLeafInterleaved)
+	if len(pA.allocSeqs) == 0 {
+		t.Fatal("expected recordAlloc to populate pA.allocSeqs while trackAllocs == true")
+	}
+	if err := pA.Commit(root1); err != nil {
+		t.Fatal(err)
+	}
+
+	// Heal slot 0 IN PLACE to settled even Gen at head Seq (pA.Meta().Seq == 3, not lagging!)
+	// while keeping slotIdx actively OS-locked on cB: Commit 4 must transition trackAllocs true -> false,
+	// clear pA.allocSeqs, latch TakeLaggingReleased() == true, and unblock tailRun [0, 2) for reuse!
+	cB.PublishReaderSlot(slotIdx, pA.Meta().Seq, root1)
+
+	// Commit 4 (Seq=4): retire midID; evalAllocTracking transitions trackAllocs true -> false,
+	// clears pA.allocSeqs, and latches TakeLaggingReleased() == true!
+	if _, err := pA.SyncFromDiskForWrite(nil); err != nil {
+		t.Fatal(err)
+	}
+	pA.RetireRun(midID, 1)
+	if err := pA.Commit(root1); err != nil {
+		t.Fatal(err)
+	}
+	if pA.trackAllocs {
+		t.Fatal("expected pA.trackAllocs == false after Unsettled slot settled in place at head Seq")
+	}
+	if len(pA.allocSeqs) != 0 {
+		t.Fatalf("expected pA.allocSeqs cleared on false-going transition, got %d entries", len(pA.allocSeqs))
+	}
+	if !pA.TakeLaggingReleased() {
+		t.Fatal("expected TakeLaggingReleased() == true on Unsettled -> settled transition")
+	}
+	if pA.TakeLaggingReleased() {
+		t.Fatal("expected TakeLaggingReleased() latch cleared after first take")
+	}
+
+	// Verify previously blocked tailRun [0, 2) is now reclaimed and reusable!
+	reusedTail, rtb := pA.AllocFrames(32, 1)
+	if reusedTail != tailRun {
+		t.Fatalf("expected post-healing reuse of tailRun=%d, got %d", tailRun, reusedTail)
+	}
+	for i := 0; i < 32; i++ {
+		f := rtb[i*UnitSize : (i+1)*UnitSize]
+		clear(f)
+		f[0] = byte(node.PageLeafInterleaved)
+	}
+	if err := pA.Commit(root1); err != nil {
+		t.Fatal(err)
+	}
+	pA.RetireRun(reusedTail, 32)
+	cB.ReleaseReaderSlot(slotIdx)
+	if _, err := pA.SyncFromDiskForWrite(nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := pA.Commit(root1); err != nil {
+		t.Fatal(err)
+	}
+
+	// Pull the reclaimed interior [tailRun..midID] units into freePool so subsequent RPL segments
+	// allocate at low units, then allocate & retire a fresh 40-unit topRun at highWater so
+	// [topRun, highWater) sits cleanly at the file tail for doRelease / applyShrink!
+	pA.pullFree(32)
+	topRun, topBuf := pA.AllocFrames(40, 1)
+	for i := 0; i < 40; i++ {
+		f := topBuf[i*UnitSize : (i+1)*UnitSize]
+		clear(f)
+		f[0] = byte(node.PageLeafInterleaved)
+	}
+	if err := pA.Commit(root1); err != nil {
+		t.Fatal(err)
+	}
+	preShrinkFileSize := pA.fileSize
+
+	pA.RetireRun(topRun, 40)
+	if err := pA.Commit(root1); err != nil {
+		t.Fatal(err)
+	}
+	pA.pullFree(40)
+
+	slotIdx2, err := cB.AcquireReaderSlot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	atomic.StoreUint64(&cB.slot(slotIdx2).Gen, 3) // Unsettled during next Commit's applyShrink!
+	pA.ArmRelease()
+	if err := pA.Commit(root1); err != nil {
+		t.Fatal(err)
+	}
+	if pA.pendingShrink == 0 || pA.fileSize != preShrinkFileSize {
+		t.Fatalf("expected applyShrink deferred under Unsettled slot: pendingShrink=%d fileSize=%d pre=%d", pA.pendingShrink, pA.fileSize, preShrinkFileSize)
+	}
+
+	// Heal slotIdx2 to settled Seq == pA.Meta().Seq (>= pendingShrinkSeq) and commit once more:
+	// applyShrink must now execute Truncate and clear pendingShrink!
+	cB.PublishReaderSlot(slotIdx2, pA.Meta().Seq, root1)
+	if _, err := pA.SyncFromDiskForWrite(nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := pA.Commit(root1); err != nil {
+		t.Fatal(err)
+	}
+	if pA.pendingShrink != 0 || pA.fileSize >= preShrinkFileSize {
+		t.Fatalf("expected deferred shrink completed once Unsettled slot settled: pendingShrink=%d fileSize=%d pre=%d", pA.pendingShrink, pA.fileSize, preShrinkFileSize)
+	}
+}

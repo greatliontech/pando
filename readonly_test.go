@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/greatliontech/pando/internal/node"
 	"github.com/greatliontech/pando/internal/pager"
 )
 
@@ -937,5 +938,303 @@ func TestHelperReadOnlyLockWorker(t *testing.T) {
 		}
 		_, _ = fmt.Fprintf(os.Stdout, "got: %v\n", err)
 		os.Exit(0)
+	}
+}
+
+// TestReadOnlyInvalidKeyLockReleaseAndTamperedFrameVerdicts verifies Options.ReadOnly
+// failure verdicts, zero-write guarantees, OS file-lock release on refused opens,
+// and CloneTo zero-residue cleanup across key mismatches and tampered registry,
+// tree-node, and overflow-follower frames.
+func TestReadOnlyInvalidKeyLockReleaseAndTamperedFrameVerdicts(t *testing.T) {
+	validKey := bytes.Repeat([]byte{0x4D}, 32)
+	wrongKey := bytes.Repeat([]byte{0x4E}, 32)
+	shortKey := bytes.Repeat([]byte{0x4D}, 16)
+
+	// 1. ReadOnly key-mismatch & malformed-key refusals on 0444 stores must never mutate
+	// bytes on disk and must release the shared OS lock so a subsequent RW Open succeeds.
+	for _, encStore := range []bool{true, false} {
+		name := "plain-store"
+		var createKey []byte
+		if encStore {
+			name = "encrypted-store"
+			createKey = validKey
+		}
+		t.Run("key-refusal/"+name, func(t *testing.T) {
+			dir := t.TempDir()
+			storePath := filepath.Join(dir, "store.pando")
+			db, err := Create(storePath, Options{EncryptionKey: createKey, NoFullFsync: true}, func(tx *Tx) error {
+				tr, err := tx.CreateTree("kv", TreeConfig{})
+				if err != nil {
+					return err
+				}
+				return tr.Put([]byte("k"), []byte("v"))
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			beforeBytes, err := os.ReadFile(storePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(storePath, 0o444); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(storePath, 0o600) })
+
+			type badCase struct {
+				label string
+				key   []byte
+				want  error
+			}
+			var bad []badCase
+			if encStore {
+				bad = []badCase{
+					{"missing-key", nil, ErrInvalidKey},
+					{"wrong-key", wrongKey, ErrInvalidKey},
+					{"short-key", shortKey, ErrInvalidKey},
+				}
+			} else {
+				bad = []badCase{
+					{"unexpected-key", validKey, ErrInvalidKey},
+					{"short-key", shortKey, ErrInvalidKey},
+				}
+			}
+			for _, bc := range bad {
+				if h, err := Open(storePath, Options{ReadOnly: true, EncryptionKey: bc.key}); !errors.Is(err, bc.want) {
+					if h != nil {
+						_ = h.Close()
+					}
+					t.Fatalf("Open(ReadOnly, %s) = %v, want %v", bc.label, err, bc.want)
+				}
+				if h, err := OpenOrCreate(storePath, Options{ReadOnly: true, EncryptionKey: bc.key}, nil); !errors.Is(err, bc.want) {
+					if h != nil {
+						_ = h.Close()
+					}
+					t.Fatalf("OpenOrCreate(ReadOnly, %s) = %v, want %v", bc.label, err, bc.want)
+				}
+			}
+			afterBytes, err := os.ReadFile(storePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(beforeBytes, afterBytes) {
+				t.Fatal("failed ReadOnly key-mismatch open mutated 0444 store bytes")
+			}
+
+			// Restore 0600 and confirm zero leaked shared OS locks by acquiring an exclusive RW handle.
+			if err := os.Chmod(storePath, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			rwDB, err := Open(storePath, Options{EncryptionKey: createKey, NoFullFsync: true})
+			if err != nil {
+				t.Fatalf("RW Open after failed ReadOnly opens = %v (lock leaked?)", err)
+			}
+			if err := rwDB.Close(); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+
+	// 2. Tampered registry, tree leaf, and overflow-follower frames under ReadOnly (plain checksums + encrypted).
+	for _, enc := range []bool{false, true} {
+		modeName := "checksums"
+		var key []byte
+		if enc {
+			modeName = "encrypted"
+			key = validKey
+		}
+		for _, target := range []string{"registry", "tree-leaf", "follower"} {
+			t.Run("tamper/"+modeName+"/"+target, func(t *testing.T) {
+				dir := t.TempDir()
+				storePath := filepath.Join(dir, "tamper.pando")
+				bigVal := bytes.Repeat([]byte("F"), 16*1024)
+				db, err := Create(storePath, Options{EncryptionKey: key, NoFullFsync: true}, func(tx *Tx) error {
+					tr, err := tx.CreateTree("kv", TreeConfig{})
+					if err != nil {
+						return err
+					}
+					if err := tr.Put([]byte("small"), []byte("ok")); err != nil {
+						return err
+					}
+					return tr.Put([]byte("big"), bigVal)
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				// Locate the exact unit to corrupt before closing the setup handle.
+				regRoot := db.committed.Load().Root()
+				var treeRoot, followerUnit node.UnitID
+				if err := db.View(func(tx *Tx) error {
+					tr, err := tx.Tree("kv")
+					if err != nil {
+						return err
+					}
+					treeRoot = tr.t.Root()
+					return tr.t.Reach(func(node.UnitID, int) {}, func(head node.UnitID, units int) {
+						if units >= 2 {
+							followerUnit = head + 1
+						}
+					})
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if err := db.Close(); err != nil {
+					t.Fatal(err)
+				}
+
+				var corruptUnit node.UnitID
+				switch target {
+				case "registry":
+					corruptUnit = regRoot
+				case "tree-leaf":
+					corruptUnit = treeRoot
+				case "follower":
+					corruptUnit = followerUnit
+				}
+				if corruptUnit < 2 {
+					t.Fatalf("invalid target unit %d for %s", corruptUnit, target)
+				}
+
+				raw, err := os.ReadFile(storePath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				raw[int(corruptUnit)*4096+64] ^= 0x80
+				if err := os.WriteFile(storePath, raw, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				tamperedDisk, err := os.ReadFile(storePath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chmod(storePath, 0o444); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = os.Chmod(storePath, 0o600) })
+
+				roOpt := Options{ReadOnly: true, EncryptionKey: key}
+				if target == "registry" {
+					// Open(ReadOnly) verifies registry frames up front, refuses with ErrCorrupt+ErrDigest, and releases its lock!
+					h, oerr := Open(storePath, roOpt)
+					if h != nil {
+						_ = h.Close()
+					}
+					if !errors.Is(oerr, ErrCorrupt) || !errors.Is(oerr, ErrDigest) {
+						t.Fatalf("Open(ReadOnly) on tampered registry = %v, want ErrCorrupt + ErrDigest", oerr)
+					}
+					afterDisk, _ := os.ReadFile(storePath)
+					if !bytes.Equal(tamperedDisk, afterDisk) {
+						t.Fatal("failed ReadOnly Open on tampered registry mutated store bytes")
+					}
+					if err := os.Chmod(storePath, 0o600); err != nil {
+						t.Fatal(err)
+					}
+					// Repair the bit flip and confirm exclusive RW Open succeeds (shared lock was released on failure!).
+					tamperedDisk[int(corruptUnit)*4096+64] ^= 0x80
+					if err := os.WriteFile(storePath, tamperedDisk, 0o600); err != nil {
+						t.Fatal(err)
+					}
+					rw, rwErr := Open(storePath, Options{EncryptionKey: key, NoFullFsync: true})
+					if rwErr != nil {
+						t.Fatalf("RW Open after refused registry Open = %v (lock leaked?)", rwErr)
+					}
+					_ = rw.Close()
+					return
+				}
+
+				roDB, err := Open(storePath, roOpt)
+				if err != nil {
+					t.Fatalf("Open(ReadOnly) with tampered %s = %v, want lazy open success", target, err)
+				}
+				t.Cleanup(func() { _ = roDB.Close() })
+
+				// View must distinguish follower-only tamper ("small" and Cursor keys remain readable)
+				// from tree-leaf tamper (both "small"/"big" Get and Cursor.First fail with ErrCorrupt + ErrDigest).
+				if err := roDB.View(func(tx *Tx) error {
+					tr, err := tx.Tree("kv")
+					if err != nil {
+						return err
+					}
+					if target == "follower" {
+						sv, sok, serr := tr.Get([]byte("small"))
+						if serr != nil || !sok || string(sv) != "ok" {
+							t.Fatalf("follower tamper broke inline Get(small): (%q, %v, %v)", sv, sok, serr)
+						}
+						c := tr.Cursor()
+						if !c.First() || string(c.Key()) != "big" {
+							t.Fatalf("follower tamper broke Cursor.First key: ok=%v key=%q err=%v", c.Valid(), c.Key(), c.Err())
+						}
+						if _, verr := c.Value(); !errors.Is(verr, ErrCorrupt) || !errors.Is(verr, ErrDigest) {
+							t.Fatalf("follower tamper Cursor.Value(big) = %v, want ErrCorrupt + ErrDigest", verr)
+						}
+						c2 := tr.Cursor()
+						if !c2.Last() || string(c2.Key()) != "small" {
+							t.Fatalf("follower tamper broke Cursor.Last: key=%q err=%v", c2.Key(), c2.Err())
+						}
+						if lv, lerr := c2.Value(); lerr != nil || string(lv) != "ok" {
+							t.Fatalf("follower tamper broke Cursor.Value(small): (%q, %v)", lv, lerr)
+						}
+						if _, _, berr := tr.Get([]byte("big")); !errors.Is(berr, ErrCorrupt) || !errors.Is(berr, ErrDigest) {
+							t.Fatalf("follower tamper Get(big) = %v, want ErrCorrupt + ErrDigest", berr)
+						}
+						return nil
+					}
+					if _, _, serr := tr.Get([]byte("small")); !errors.Is(serr, ErrCorrupt) || !errors.Is(serr, ErrDigest) {
+						t.Fatalf("tree-leaf tamper Get(small) = %v, want ErrCorrupt + ErrDigest", serr)
+					}
+					if _, _, berr := tr.Get([]byte("big")); !errors.Is(berr, ErrCorrupt) || !errors.Is(berr, ErrDigest) {
+						t.Fatalf("tree-leaf tamper Get(big) = %v, want ErrCorrupt + ErrDigest", berr)
+					}
+					c := tr.Cursor()
+					if c.First() || !errors.Is(c.Err(), ErrCorrupt) || !errors.Is(c.Err(), ErrDigest) {
+						t.Fatalf("tree-leaf tamper Cursor.First err = %v, want ErrCorrupt + ErrDigest", c.Err())
+					}
+					return nil
+				}); err != nil {
+					t.Fatalf("ReadOnly View(%s) wrapper failed: %v", target, err)
+				}
+
+				// Scrub must record >= 1 ErrCorrupt + ErrDigest fault.
+				rep, scrubErr := roDB.Scrub()
+				if scrubErr != nil {
+					t.Fatalf("ReadOnly Scrub(%s) unexpected top-level err: %v", target, scrubErr)
+				}
+				if len(rep.Faults) == 0 || !errors.Is(rep.Faults[0].Err, ErrCorrupt) || !errors.Is(rep.Faults[0].Err, ErrDigest) {
+					t.Fatalf("ReadOnly Scrub(%s) faults = %+v, want ErrCorrupt + ErrDigest", target, rep.Faults)
+				}
+
+				// Snapshot.CloneTo must refuse with ErrCorrupt + ErrDigest and leave zero residue in cloneDir!
+				sn, err := roDB.Snapshot()
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() { _ = sn.Close() }()
+				cloneDir := t.TempDir()
+				cloneDest := filepath.Join(cloneDir, "clone.pando")
+				cloneErr := sn.CloneTo(cloneDest)
+				if !errors.Is(cloneErr, ErrCorrupt) || !errors.Is(cloneErr, ErrDigest) {
+					t.Fatalf("ReadOnly CloneTo(%s) = %v, want ErrCorrupt + ErrDigest", target, cloneErr)
+				}
+				entries, err := os.ReadDir(cloneDir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(entries) != 0 {
+					t.Fatalf("failed CloneTo left residue in target dir: %v", entries)
+				}
+
+				afterDisk, err := os.ReadFile(storePath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !bytes.Equal(tamperedDisk, afterDisk) {
+					t.Fatal("ReadOnly operations over tampered store mutated disk bytes")
+				}
+			})
+		}
 	}
 }
