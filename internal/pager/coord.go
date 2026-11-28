@@ -39,7 +39,20 @@ const (
 	DefaultRetryInterval = 50 * time.Millisecond
 
 	coordClosedBit int64 = 1 << 62
+
+	// Exported <path>.lock wire-layout offsets verified at compile time below.
+	CoordHeaderSize         = coordHeaderSize
+	CoordSlotSize           = coordSlotSize
+	CoordVersionOffset      = 8
+	CoordMaxReadersOffset   = 12
+	CoordShrinkSeqOffset    = 40
+	CoordCommittedSeqOffset = 48
 )
+
+// CoordSlotOffset returns the byte offset of reader slot idx in <path>.lock.
+func CoordSlotOffset(idx int) int64 {
+	return int64(coordHeaderSize) + int64(idx)*int64(coordSlotSize)
+}
 
 // coordHeader is the 64-byte host-endian header at byte 0 of <path>.lock.
 // All cross-process participants run on the same local host.
@@ -71,6 +84,14 @@ const (
 	_ uint = uint(unsafe.Sizeof(coordHeader{})) - coordHeaderSize
 	_ uint = coordSlotSize - uint(unsafe.Sizeof(coordSlot{}))
 	_ uint = uint(unsafe.Sizeof(coordSlot{})) - coordSlotSize
+	_ uint = CoordVersionOffset - uint(unsafe.Offsetof(coordHeader{}.Version))
+	_ uint = uint(unsafe.Offsetof(coordHeader{}.Version)) - CoordVersionOffset
+	_ uint = CoordMaxReadersOffset - uint(unsafe.Offsetof(coordHeader{}.MaxReaders))
+	_ uint = uint(unsafe.Offsetof(coordHeader{}.MaxReaders)) - CoordMaxReadersOffset
+	_ uint = CoordShrinkSeqOffset - uint(unsafe.Offsetof(coordHeader{}.ShrinkSeq))
+	_ uint = uint(unsafe.Offsetof(coordHeader{}.ShrinkSeq)) - CoordShrinkSeqOffset
+	_ uint = CoordCommittedSeqOffset - uint(unsafe.Offsetof(coordHeader{}.CommittedSeq))
+	_ uint = uint(unsafe.Offsetof(coordHeader{}.CommittedSeq)) - CoordCommittedSeqOffset
 )
 
 // CoordinatorOptions configures OpenCoordinator.

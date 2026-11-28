@@ -1,6 +1,7 @@
 package tree
 
 import (
+	"bytes"
 	"fmt"
 	"testing"
 
@@ -113,7 +114,7 @@ func TestUnitAttributionExact(t *testing.T) {
 		var ctr UnitCounters
 		tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchPlain{}, 0, m, &ctr)
 		base := baseline{m.next, 0}
-		val := bytesOf(300, 0xAB)
+		val := bytes.Repeat([]byte{0xAB}, 300)
 		// Three commits over the same keys: after the first, every
 		// touched page is committed state and must be shadowed.
 		for commit := range 3 {
@@ -138,7 +139,7 @@ func TestUnitAttributionExact(t *testing.T) {
 		// Extents: an exact page multiple and a non-multiple (the
 		// ceiling term), plus the head pages.
 		for i, sz := range []int{64 << 10, 10_000} {
-			if err := tr.Put([]byte{byte(i), 'x'}, bytesOf(sz, 0xCD)); err != nil {
+			if err := tr.Put([]byte{byte(i), 'x'}, bytes.Repeat([]byte{0xCD}, sz)); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -156,7 +157,7 @@ func TestUnitAttributionExact(t *testing.T) {
 		base := baseline{m.next, 0}
 		// Inline-sized values: this subtest pins the segregated LEAF
 		// classification, so every byte stays in leaf pages.
-		val := bytesOf(48, 0xAB)
+		val := bytes.Repeat([]byte{0xAB}, 48)
 		for commit := range 3 {
 			val[0] = 0xA0 + byte(commit) // per-commit rewrite forces shadows
 			for i := range 400 {
@@ -177,7 +178,7 @@ func TestUnitAttributionExact(t *testing.T) {
 		var ctr UnitCounters
 		tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, 0, m, &ctr)
 		base := baseline{m.next, 0}
-		val := bytesOf(48, 0xEE)
+		val := bytes.Repeat([]byte{0xEE}, 48)
 		for commit := range 6 {
 			for i := range 900 {
 				h := uint32(commit*900+i) * 2654435761
@@ -206,7 +207,7 @@ func TestUnitAttributionExact(t *testing.T) {
 					return nil, nil, false, nil
 				}
 				i++
-				return fmt.Appendf(nil, "L%08d", i), bytesOf(64, 0x11), true, nil
+				return fmt.Appendf(nil, "L%08d", i), bytes.Repeat([]byte{0x11}, 64), true, nil
 			})
 			if err != nil {
 				t.Fatal(err)

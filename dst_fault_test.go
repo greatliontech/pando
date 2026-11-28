@@ -135,15 +135,12 @@ func dstWorkloadThroughFaults(db *pando.DB, p *dstFaultProgress, from, n int64, 
 // retried checkpoint that returned success would have sealed dropped
 // pages under a durable meta (REQ-format-failed-barrier).
 func TestDSTAnchoredCheckpointAfterFailedBarrier(t *testing.T) {
-	var faulted int64 // across the sweep: the pulse must land inside a barrier somewhere
-	defer func() {
-		if faulted == 0 {
-			t.Fatal("no seed failed a barrier under the writeback pulse; the schedule exercised nothing")
-		}
-	}()
-	for _, seed := range dstSeeds {
+	var runs, faulted atomic.Int64 // across the sweep: the pulse must land inside a barrier somewhere
+	defer dstEraWitness(t, &runs, &faulted, int64(2*len(dstSeeds())), "on a barrier under the writeback pulse")
+	for _, seed := range dstSeeds() {
 		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
 			dstSim(t, seed, func(t *testing.T) {
+				runs.Add(1)
 				var p dstFaultProgress
 				stop := make(chan struct{})
 				retried := make(chan struct{})
@@ -236,7 +233,7 @@ func TestDSTAnchoredCheckpointAfterFailedBarrier(t *testing.T) {
 				})
 				t.Logf("same-boot reopen recovered seq %d", p.retrySeq.Load())
 				t.Logf("committed %d, checkpointed %d, failed barriers %d", p.committed.Load(), p.checkpoint.Load(), p.faults.Load())
-				faulted += p.faults.Load()
+				faulted.Add(p.faults.Load())
 			})
 		})
 	}
@@ -255,15 +252,12 @@ func TestDSTAnchoredCheckpointAfterFailedBarrier(t *testing.T) {
 // that state freed and the next commits reused are never the
 // platter's live pages.
 func TestDSTEveryCommitReopenAfterFailedBarrier(t *testing.T) {
-	var faulted int64
-	defer func() {
-		if faulted == 0 {
-			t.Fatal("no seed failed a barrier under the writeback pulse; the schedule exercised nothing")
-		}
-	}()
-	for _, seed := range dstSeeds {
+	var runs, faulted atomic.Int64
+	defer dstEraWitness(t, &runs, &faulted, int64(2*len(dstSeeds())), "on an every-commit barrier under the writeback pulse")
+	for _, seed := range dstSeeds() {
 		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
 			dstSim(t, seed, func(t *testing.T) {
+				runs.Add(1)
 				var p dstFaultProgress
 				stop := make(chan struct{})
 				reopened := make(chan struct{})
@@ -311,7 +305,7 @@ func TestDSTEveryCommitReopenAfterFailedBarrier(t *testing.T) {
 					dstVerify(t, p.committed.Load(), false)
 				})
 				t.Logf("committed %d, failed barriers %d", p.committed.Load(), p.faults.Load())
-				faulted += p.faults.Load()
+				faulted.Add(p.faults.Load())
 			})
 		})
 	}
@@ -539,15 +533,12 @@ func dstPulses(fail, heal func(string), seed uint64, until time.Duration) {
 // Power then fails. Every returned commit survives, and recovery is a
 // consistent prefix.
 func TestDSTEveryCommitThroughWritebackPulses(t *testing.T) {
-	var faulted int64
-	defer func() {
-		if faulted == 0 {
-			t.Fatal("no seed saw a failed barrier; the schedule exercised nothing")
-		}
-	}()
-	for _, seed := range dstSeeds {
+	var runs, faulted atomic.Int64
+	defer dstEraWitness(t, &runs, &faulted, int64(2*len(dstSeeds())), "on a barrier during writeback pulses")
+	for _, seed := range dstSeeds() {
 		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
 			dstSim(t, seed, func(t *testing.T) {
+				runs.Add(1)
 				var p dstFaultProgress
 				dstSlowHost(func() {
 					go func() {
@@ -572,7 +563,7 @@ func TestDSTEveryCommitThroughWritebackPulses(t *testing.T) {
 					dstVerify(t, p.committed.Load(), false)
 				})
 				t.Logf("committed %d, failed barriers %d", p.committed.Load(), p.faults.Load())
-				faulted += p.faults.Load()
+				faulted.Add(p.faults.Load())
 			})
 		})
 	}
@@ -588,16 +579,13 @@ func TestDSTEveryCommitThroughWritebackPulses(t *testing.T) {
 // (FailFile — directory operations stay healthy). Power then fails;
 // every returned commit survives.
 func TestDSTDiskFailurePulses(t *testing.T) {
-	var faulted int64
-	defer func() {
-		if faulted == 0 {
-			t.Fatal("no seed saw a failed disk operation; the schedule exercised nothing")
-		}
-	}()
-	for si, seed := range dstSeeds {
+	var runs, faulted atomic.Int64
+	defer dstEraWitness(t, &runs, &faulted, int64(2*len(dstSeeds())), "on a disk operation during failure pulses")
+	for si, seed := range dstSeeds() {
 		anchored, perFile := si%2 == 1, si%4 >= 2
 		t.Run(fmt.Sprintf("seed=%d/anchored=%v/perFile=%v", seed, anchored, perFile), func(t *testing.T) {
 			dstSim(t, seed, func(t *testing.T) {
+				runs.Add(1)
 				var p dstFaultProgress
 				dstSlowHost(func() {
 					go func() {
@@ -632,7 +620,7 @@ func TestDSTDiskFailurePulses(t *testing.T) {
 					}
 				})
 				t.Logf("committed %d, checkpointed %d, failed operations %d", p.committed.Load(), p.checkpoint.Load(), p.faults.Load())
-				faulted += p.faults.Load()
+				faulted.Add(p.faults.Load())
 			})
 		})
 	}
@@ -652,19 +640,16 @@ func TestDSTDiskFailurePulses(t *testing.T) {
 // seed, or it proves nothing.
 func TestDSTBitRotSurfacesLoudly(t *testing.T) {
 	const commits, bigs = 600, 6
-	dataRot := 0
-	defer func() {
-		if dataRot == 0 {
-			t.Fatal("no seed's rot hit a live data page; the schedule exercised nothing")
-		}
-	}()
+	var runs, dataRot atomic.Int64
+	defer dstEraWitness(t, &runs, &dataRot, int64(len(dstSeeds())), "on a live data page")
 	loudErr := func(err error) bool {
 		return errors.Is(err, pando.ErrCorrupt)
 	}
 	big := func(k int) []byte { return bytes.Repeat([]byte{byte('a' + k)}, 32<<10) }
-	for _, seed := range dstSeeds {
+	for _, seed := range dstSeeds() {
 		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
 			simulation.Test(t, seed, func(t *testing.T) {
+				runs.Add(1)
 				var p dstProgress
 				dstSlowHost(func() {
 					db, err := pando.Create(dstPath, pando.Options{MaxSize: 1 << 26}, nil)
@@ -760,7 +745,7 @@ func TestDSTBitRotSurfacesLoudly(t *testing.T) {
 						t.Fatal(err)
 					}
 					if reads > 0 {
-						dataRot++
+						dataRot.Add(1)
 					}
 					switch {
 					case reads > 0 || walkRot:
@@ -860,7 +845,7 @@ func TestDSTSparseLimitDiskMidCommitENOSPC(t *testing.T) {
 
 	// Arm 2: Mid-commit ENOSPC, WindowOpen fallocate fallback (including RPL
 	// pool return), sparse CloneTo under tight block quota, and crash recovery.
-	for _, seed := range dstSeeds[:6] {
+	for _, seed := range dstSeeds()[:6] {
 		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
 			dstSim(t, seed, func(t *testing.T) {
 				const clonePath = "/clone.pando"
@@ -1355,7 +1340,7 @@ func TestDSTSometimesMixedNemesis(t *testing.T) {
 		return nil
 	}
 
-	for si, seed := range dstSeeds {
+	for si, seed := range dstSeeds() {
 		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
 			dstSim(t, seed, func(t *testing.T) {
 				model := make(map[string]string)
@@ -1666,7 +1651,7 @@ func TestDSTSometimesMixedNemesis(t *testing.T) {
 // commits, where the file head and the registry are still young.
 func TestDSTCrashRecoverySlowDisk(t *testing.T) {
 	const perOp = 20 * dstDiskLatency
-	for _, seed := range dstSeeds {
+	for _, seed := range dstSeeds() {
 		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
 			dstSim(t, seed, func(t *testing.T) {
 				var p dstProgress

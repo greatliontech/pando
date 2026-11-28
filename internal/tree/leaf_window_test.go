@@ -30,11 +30,11 @@ func TestLeafDecodePathsAgree(t *testing.T) {
 					k = fmt.Sprintf("bigv/%06d", i)
 					v = string(make([]byte, 2500))
 				case 2:
-					k = fmt.Sprintf("bigk/%06d/", i) + string(bytesOf(110, byte(i)))
+					k = fmt.Sprintf("bigk/%06d/", i) + string(bytes.Repeat([]byte{byte(i)}, 110))
 					v = "kv"
 				case 3:
 					// Key extent AND value extent on one entry.
-					k = "deep/" + string(bytesOf(90, 0x5A)) + fmt.Sprintf("/%06d", i)
+					k = "deep/" + string(bytes.Repeat([]byte{0x5A}, 90)) + fmt.Sprintf("/%06d", i)
 					v = string(make([]byte, 2200))
 				}
 				if err := tr.Put([]byte(k), []byte(v)); err != nil {

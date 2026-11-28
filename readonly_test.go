@@ -1,13 +1,11 @@
 package pando
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -75,24 +73,6 @@ func (v *forbidWriteVFS) WindowClose(_ []byte, off, length int64) error {
 	v.writes.Add(1)
 	v.t.Errorf("unexpected VFS.WindowClose([%d,+%d)) in ReadOnly mode", off, length)
 	return errors.New("forbidWriteVFS: WindowClose forbidden")
-}
-
-func verifyOracle(db *DB, oracle map[string]map[string]string) error {
-	return db.View(func(tx *Tx) error {
-		for name, m := range oracle {
-			tr, err := tx.Tree(name)
-			if err != nil {
-				return fmt.Errorf("%s: %w", name, err)
-			}
-			for k, want := range m {
-				v, ok, err := tr.Get([]byte(k))
-				if err != nil || !ok || string(v) != want {
-					return fmt.Errorf("%s/%s = %v,%v,%d", name, k, ok, err, len(v))
-				}
-			}
-		}
-		return nil
-	})
 }
 
 func seedReadOnlyFixture(t *testing.T, path string, key []byte, smallUnaligned bool) map[string]map[string]string {
@@ -264,6 +244,7 @@ func TestReadOnlyPermissionsEncryptedCloneScrubAndZeroWrites(t *testing.T) {
 			if err != nil {
 				t.Fatalf("OpenOrCreate(ReadOnly) on existing 0444/0555 store: %v", err)
 			}
+			t.Cleanup(func() { _ = db2.Close() })
 			checkOracle(t, db2, oracle)
 			if err := db2.Close(); err != nil {
 				t.Fatalf("Close second ReadOnly handle: %v", err)
@@ -314,12 +295,12 @@ func TestReadOnlyPermissionsEncryptedCloneScrubAndZeroWrites(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Snapshot on ReadOnly DB: %v", err)
 			}
+			defer func() { _ = sn.Close() }()
 			if sn.Seq() != pinnedSeq {
 				t.Fatalf("Snapshot.Seq() = %d, want %d", sn.Seq(), pinnedSeq)
 			}
 			cloneDest := filepath.Join(t.TempDir(), "cloned.pando")
 			if err := sn.CloneTo(cloneDest); err != nil {
-				_ = sn.Close()
 				t.Fatalf("Snapshot.CloneTo from ReadOnly DB: %v", err)
 			}
 			if err := sn.Close(); err != nil {
@@ -330,13 +311,12 @@ func TestReadOnlyPermissionsEncryptedCloneScrubAndZeroWrites(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Open cloned store: %v", err)
 			}
+			t.Cleanup(func() { _ = clonedDB.Close() })
 			checkOracle(t, clonedDB, oracle)
 			if _, err := clonedDB.SweepLeaked(); err != nil {
-				_ = clonedDB.Close()
 				t.Fatalf("SweepLeaked on cloned store: %v", err)
 			}
 			if rep, err := clonedDB.Scrub(); err != nil || len(rep.Faults) != 0 {
-				_ = clonedDB.Close()
 				t.Fatalf("Scrub on cloned store: (%+v, %v)", rep, err)
 			}
 			if err := clonedDB.Close(); err != nil {
@@ -462,6 +442,7 @@ func TestReadOnlyConfigAndMutationRefusals(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open(ReadOnly): %v", err)
 	}
+	t.Cleanup(func() { _ = db.Close() })
 
 	if err := db.Update(neverCalled); !errors.Is(err, ErrReadOnly) {
 		t.Fatalf("Update = %v, want ErrReadOnly", err)
@@ -499,7 +480,10 @@ func TestReadOnlyConfigAndMutationRefusals(t *testing.T) {
 		waitDone <- werr
 	}()
 	deadline := time.Now().Add(5 * time.Second)
-	for db.waitCh.Load() == nil && time.Now().Before(deadline) {
+	for db.waitCh.Load() == nil {
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for ReadOnly WaitCommit to park")
+		}
 		time.Sleep(time.Millisecond)
 	}
 	if err := db.Close(); err != nil {
@@ -558,64 +542,21 @@ func TestReadOnlyLockSharingAndThreeModeExclusion(t *testing.T) {
 	}
 	roSmallOpt := Options{ReadOnly: true, MaxSize: 1 << 25}
 
-	spawnSubproc := func(mode string) (*exec.Cmd, *os.File, *os.File, *bufio.Reader, error) {
-		cmd := exec.Command(os.Args[0], "-test.run=^TestHelperReadOnlyLockWorker$")
-		cmd.Env = append(os.Environ(),
+	startSubproc := func(mode string) *testSubproc {
+		t.Helper()
+		return startTestSubproc(t, "^TestHelperReadOnlyLockWorker$",
 			"PANDO_RO_HELPER_PATH="+path,
 			"PANDO_RO_HELPER_MODE="+mode,
 		)
-		inR, inW, err := os.Pipe()
-		if err != nil {
-			return nil, nil, nil, nil, err
-		}
-		outR, outW, err := os.Pipe()
-		if err != nil {
-			_ = inR.Close()
-			_ = inW.Close()
-			return nil, nil, nil, nil, err
-		}
-		cmd.Stdin = inR
-		cmd.Stdout = outW
-		cmd.Stderr = os.Stderr
-		if err := cmd.Start(); err != nil {
-			_ = inR.Close()
-			_ = inW.Close()
-			_ = outR.Close()
-			_ = outW.Close()
-			return nil, nil, nil, nil, fmt.Errorf("start helper %s: %w", mode, err)
-		}
-		_ = inR.Close()
-		_ = outW.Close()
-		return cmd, inW, outR, bufio.NewReader(outR), nil
-	}
-
-	startSubproc := func(mode string) (*exec.Cmd, *os.File, *bufio.Reader) {
-		t.Helper()
-		cmd, inW, outFile, outR, err := spawnSubproc(mode)
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() {
-			if cmd.Process != nil {
-				_ = cmd.Process.Kill()
-				_ = cmd.Wait()
-			}
-			_ = inW.Close()
-			_ = outFile.Close()
-		})
-		return cmd, inW, outR
 	}
 
 	runSubprocProbe := func(mode string) string {
 		t.Helper()
-		cmd, inW, outR := startSubproc(mode)
-		line, err := outR.ReadString('\n')
-		_ = inW.Close()
-		_ = cmd.Wait()
-		if err != nil {
-			t.Fatalf("probe %s output err: %v (line=%q)", mode, err, line)
-		}
-		return strings.TrimSpace(line)
+		sub := startSubproc(mode)
+		got := sub.ReadLine(t)
+		_ = sub.Stdin.Close()
+		_ = sub.Cmd.Wait()
+		return got
 	}
 
 	// 1. N concurrent ReadOnly handles (in-process + subprocess) coexist and
@@ -627,11 +568,12 @@ func TestReadOnlyLockSharingAndThreeModeExclusion(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Open ReadOnly #%d: %v", i, err)
 		}
+		t.Cleanup(func() { _ = h.Close() })
 		roHandles[i] = h
 	}
-	subCmd, subIn, subOut := startSubproc("hold-ro")
-	if line, err := subOut.ReadString('\n'); err != nil || strings.TrimSpace(line) != "held-ro" {
-		t.Fatalf("subprocess hold-ro = (%q, %v)", line, err)
+	subRO := startSubproc("hold-ro")
+	if got := subRO.ReadLine(t); got != "held-ro" {
+		t.Fatalf("subprocess hold-ro = %q, want held-ro", got)
 	}
 
 	var rwg sync.WaitGroup
@@ -685,11 +627,11 @@ func TestReadOnlyLockSharingAndThreeModeExclusion(t *testing.T) {
 		}
 		t.Fatalf("SingleProcess Open while subprocess ReadOnly held = %v, want ErrLocked", err)
 	}
-	if err := subCmd.Process.Kill(); err != nil {
+	if err := subRO.Cmd.Process.Kill(); err != nil {
 		t.Fatal(err)
 	}
-	_ = subCmd.Wait()
-	_ = subIn.Close()
+	_ = subRO.Cmd.Wait()
+	_ = subRO.Stdin.Close()
 
 	// Bounded wait for kernel fd teardown after SIGKILL, then SingleProcess writer succeeds!
 	var spDB *DB
@@ -705,6 +647,7 @@ func TestReadOnlyLockSharingAndThreeModeExclusion(t *testing.T) {
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
+	t.Cleanup(func() { _ = spDB.Close() })
 
 	// 2. While SingleProcess writer is held, ReadOnly fails with ErrLocked (in-process & subprocess).
 	if ro, err := Open(path, roSmallOpt); !errors.Is(err, ErrLocked) {
@@ -726,6 +669,7 @@ func TestReadOnlyLockSharingAndThreeModeExclusion(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open CrossProcess #1: %v", err)
 	}
+	t.Cleanup(func() { _ = cpDB1.Close() })
 	if ro, err := Open(path, roSmallOpt); !errors.Is(err, ErrLocked) {
 		if ro != nil {
 			_ = ro.Close()
@@ -738,9 +682,9 @@ func TestReadOnlyLockSharingAndThreeModeExclusion(t *testing.T) {
 	// Second CrossProcess handle coexists cleanly while still blocking ReadOnly.
 	cpDB2, err := Open(path, cpOpt)
 	if err != nil {
-		_ = cpDB1.Close()
 		t.Fatalf("Open CrossProcess #2: %v", err)
 	}
+	t.Cleanup(func() { _ = cpDB2.Close() })
 	if err := cpDB1.Close(); err != nil {
 		_ = cpDB2.Close()
 		t.Fatal(err)
@@ -807,15 +751,19 @@ func TestReadOnlyLockSharingAndThreeModeExclusion(t *testing.T) {
 		go func() {
 			defer staleWG.Done()
 			<-staleBarrier
-			cmd, inW, outFile, outR, serr := spawnSubproc("hold-ro")
+			sub, serr := spawnTestSubproc("^TestHelperReadOnlyLockWorker$",
+				"PANDO_RO_HELPER_PATH="+path,
+				"PANDO_RO_HELPER_MODE=hold-ro",
+			)
 			if serr != nil {
 				staleErrs <- serr
 				return
 			}
-			line, rerr := outR.ReadString('\n')
-			_ = inW.Close()
-			werr := cmd.Wait()
-			_ = outFile.Close()
+			defer sub.Close()
+			line, rerr := sub.Out.ReadString('\n')
+			_ = sub.Stdin.Close()
+			werr := sub.Cmd.Wait()
+			_ = sub.stdout.Close()
 			if rerr != nil || strings.TrimSpace(line) != "held-ro" {
 				staleErrs <- fmt.Errorf("subprocess hold-ro over stale .lock = (%q, %v, %v)", line, rerr, werr)
 			}
@@ -894,14 +842,22 @@ func TestReadOnlyLockSharingAndThreeModeExclusion(t *testing.T) {
 				}
 				stateMu.Unlock()
 
-				_ = h.View(func(tx *Tx) error {
+				if verr := h.View(func(tx *Tx) error {
 					tr, err := tx.Tree("kv")
 					if err != nil {
 						return err
 					}
-					_, _, err = tr.Get([]byte("k/00050"))
-					return err
-				})
+					v, ok, err := tr.Get([]byte("k/00050"))
+					if err != nil {
+						return err
+					}
+					if !ok || len(v) == 0 {
+						return fmt.Errorf("missing k/00050: ok=%v len=%d", ok, len(v))
+					}
+					return nil
+				}); verr != nil {
+					t.Errorf("mode %d View: %v", mode, verr)
+				}
 
 				// Decrement active count BEFORE Close releases the OS lock so a
 				// peer waking inside h.Close() never observes a stale test count.

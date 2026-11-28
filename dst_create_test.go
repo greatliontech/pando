@@ -80,10 +80,10 @@ func TestDSTCreateCrash(t *testing.T) {
 	// tested only by cuts after Create returned; a whole sweep that
 	// never gets there has tested nothing of it.
 	var runs, afterReturn atomic.Int64
-	defer dstEraWitness(t, &runs, &afterReturn, int64(4*len(dstSeeds)), "after Create returned")
+	defer dstEraWitness(t, &runs, &afterReturn, int64(4*len(dstSeeds())), "after Create returned")
 	for _, anchored := range []bool{false, true} {
 		opt := pando.Options{Anchored: anchored, MaxSize: 1 << 26}
-		for _, seed := range dstSeeds {
+		for _, seed := range dstSeeds() {
 			t.Run(fmt.Sprintf("anchored=%v/seed=%d", anchored, seed), func(t *testing.T) {
 				dstSim(t, seed, func(t *testing.T) {
 					// 0 creating; 1 created; 1+i the i-th commit after it returned.
@@ -174,8 +174,8 @@ func TestDSTCreateUndoIsDurable(t *testing.T) {
 	// returned; a whole sweep that never gets there has tested
 	// nothing (a filtered run is not judged).
 	var runs, afterReturn atomic.Int64
-	defer dstEraWitness(t, &runs, &afterReturn, int64(2*len(dstSeeds)), "after Create returned its error")
-	for _, seed := range dstSeeds {
+	defer dstEraWitness(t, &runs, &afterReturn, int64(2*len(dstSeeds())), "after Create returned its error")
+	for _, seed := range dstSeeds() {
 		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
 			dstSim(t, seed, func(t *testing.T) {
 				// 0 creating; 1 Create returned its error; 1+i after the

@@ -19,7 +19,7 @@ import (
 // byte-range locks, MAP_SHARED memory, SYS_FUTEX wakeup, and CrashProcess
 // lock teardown with zero !dst shims.
 func TestDSTCoordinatorMultiProcessCrashReapAndFutex(t *testing.T) {
-	for _, seed := range dstSeeds[:4] {
+	for _, seed := range dstSeeds()[:4] {
 		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
 			simulation.Test(t, seed, func(t *testing.T) {
 				var storeID [file.StoreIDSize]byte

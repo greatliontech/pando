@@ -3,10 +3,12 @@ package pando
 import (
 	"errors"
 	"fmt"
-	"github.com/greatliontech/pando/internal/pager"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/greatliontech/pando/internal/pager"
 )
 
 // TestSnapshotStability: a long-lived snapshot observes exactly its
@@ -82,6 +84,7 @@ func TestSnapshotStability(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer func() { _ = sn2.Close() }()
 	if sn2.Seq() == pinnedSeq {
 		t.Fatal("fixture: second snapshot pinned the same state")
 	}
@@ -120,16 +123,24 @@ func TestSnapshotDrainGatesClose(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer func() { _ = sn.Close() }()
 	closed := make(chan error, 1)
 	go func() { closed <- db.Close() }()
 	select {
 	case err := <-closed:
 		t.Fatalf("Close returned with an open snapshot: %v", err)
-	case <-time.After(150 * time.Millisecond):
-		// Blocked, as required.
+	case <-db.closing:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close never entered closing gate")
+	}
+	select {
+	case err := <-closed:
+		t.Fatalf("Close returned before open snapshot closed: %v", err)
+	default:
 	}
 	// New snapshots refuse while closing.
-	if _, err := db.Snapshot(); err == nil {
+	if sn2, err := db.Snapshot(); err == nil {
+		_ = sn2.Close()
 		t.Fatal("Snapshot succeeded during Close")
 	}
 	// The snapshot still reads while Close waits.
@@ -162,6 +173,7 @@ func TestSnapshotHoldsFloor(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer func() { _ = sn.Close() }()
 	if err := db.Update(func(tx *Tx) error {
 		return tx.DropTree("t1")
 	}); err != nil {
@@ -229,8 +241,12 @@ func TestSnapshotViewCloseRace(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer func() { _ = sn.Close() }()
 	inView := make(chan struct{})
 	unblock := make(chan struct{})
+	var unblockOnce sync.Once
+	unblockView := func() { unblockOnce.Do(func() { close(unblock) }) }
+	defer unblockView()
 	viewDone := make(chan error, 1)
 	go func() {
 		viewDone <- sn.View(func(tx *Tx) error {
@@ -280,7 +296,7 @@ func TestSnapshotViewCloseRace(t *testing.T) {
 		t.Fatalf("Close completed under an in-flight View: %v", err)
 	default:
 	}
-	close(unblock)
+	unblockView()
 	if err := <-viewDone; err != nil {
 		t.Fatal(err)
 	}

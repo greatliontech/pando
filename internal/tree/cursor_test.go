@@ -312,7 +312,7 @@ func TestNextLogical(t *testing.T) {
 			// Oracle collapse: first entry of every logical group.
 			var want []string
 			for i, k := range all {
-				if i == 0 || !sameLogical(all[i-1], k, w) {
+				if i == 0 || !node.SameLogicalKey([]byte(all[i-1]), []byte(k), w) {
 					want = append(want, k)
 				}
 			}
@@ -344,17 +344,6 @@ func dedup(sorted []string) []string {
 		}
 	}
 	return out
-}
-
-func sameLogical(a, b string, w int) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	pl := len(a) - w
-	if pl < 0 {
-		pl = len(a)
-	}
-	return a[:pl] == b[:pl]
 }
 
 // TestCursorDeepTransitions runs scans and boundary seeks on a tree

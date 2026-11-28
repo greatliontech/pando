@@ -167,9 +167,7 @@ func geometryWorkload(t *testing.T, lc layoutCase, spillDepth, pageSize int) []s
 // case runs with a sidecar chain, so spill, drain, and chain retirement
 // all execute at the multi-unit geometry.
 func TestGeometryEquivalence(t *testing.T) {
-	cases := layoutCases()
-	cases = append(cases, layoutCase{"ivl-buffered", node.LeafInterleaved{}, node.BranchBuffered{}})
-	for _, lc := range cases {
+	for _, lc := range allTreeLayouts() {
 		spill := 0
 		if _, ok := lc.branch.(BufferedBranch); ok {
 			spill = 2
@@ -263,8 +261,7 @@ func geometryRelocShape(t *testing.T, lc layoutCase, spill int) (*Tree, *memPage
 // twin), and the step's one escalation slot survives a space-refused
 // admission for a later walk's placeable item.
 func TestGeometryRelocation(t *testing.T) {
-	cases := append(layoutCases(), layoutCase{"ivl-buffered", node.LeafInterleaved{}, node.BranchBuffered{}})
-	for _, lc := range cases {
+	for _, lc := range allTreeLayouts() {
 		spill := 0
 		if _, ok := lc.branch.(BufferedBranch); ok {
 			spill = 3

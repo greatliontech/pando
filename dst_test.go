@@ -72,8 +72,9 @@ func dstSlowHostAt(perOp time.Duration, f func()) {
 // the cut fell.
 func dstCut(t *testing.T, seed uint64, base, span time.Duration, progress func() int64, min, n int64) {
 	t.Helper()
-	stratum := span / time.Duration(len(dstSeeds))
-	idx := slices.Index(dstSeeds, seed)
+	seeds := dstSeeds()
+	stratum := span / time.Duration(len(seeds))
+	idx := slices.Index(seeds, seed)
 	if idx < 0 {
 		t.Fatalf("seed %d is not in the sweep", seed)
 	}
@@ -96,7 +97,7 @@ func dstCut(t *testing.T, seed uint64, base, span time.Duration, progress func()
 // verifier serves both arms; the tear arm's extra persisted bytes may
 // only ever move recovery FORWARD, never into inconsistency.
 func dstSim(t *testing.T, seed uint64, f func(*testing.T)) {
-	for _, tear := range dstTears {
+	for _, tear := range dstTears() {
 		// Named on the OUTER t (the bubble's t forbids subtests) so a
 		// failure says which policy arm it fell in.
 		t.Run(fmt.Sprintf("tear=%v", tear), func(t *testing.T) {
@@ -105,12 +106,86 @@ func dstSim(t *testing.T, seed uint64, f func(*testing.T)) {
 	}
 }
 
-// dstSeeds is the bring-up sweep width; the soak pattern widens it.
-var dstSeeds = []uint64{1, 2, 3, 5, 8, 13, 21, 34, 55, 89, 144, 233}
+// dstSeeds returns the bring-up sweep width without a writable global.
+func dstSeeds() []uint64 { return []uint64{1, 2, 3, 5, 8, 13, 21, 34, 55, 89, 144, 233} }
 
-// dstTears is the crash-policy axis: the all-lost durable-image
-// restore and page-granular subset persistence (Options.CrashTear).
-var dstTears = []bool{false, true}
+// dstTears returns the crash-policy axis: all-lost durable-image restore
+// and page-granular subset persistence (Options.CrashTear).
+func dstTears() []bool { return []bool{false, true} }
+
+type dstViol struct {
+	once sync.Once
+	err  error
+}
+
+func (v *dstViol) record(err error) {
+	if err != nil {
+		v.once.Do(func() { v.err = err })
+	}
+}
+
+func (v *dstViol) recordIgnoreClosed(err error) {
+	if err != nil && !errors.Is(err, pando.ErrClosed) {
+		v.once.Do(func() { v.err = err })
+	}
+}
+
+func dstInitAtomicPair(tx *pando.Tx, extraTrees ...string) error {
+	for _, name := range []string{"t0", "t1"} {
+		tr, err := tx.CreateTree(name, pando.TreeConfig{})
+		if err != nil {
+			return err
+		}
+		if err := tr.Put([]byte("ep"), []byte("000")); err != nil {
+			return err
+		}
+	}
+	for _, name := range extraTrees {
+		if _, err := tx.CreateTree(name, pando.TreeConfig{}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func dstPutAtomicPair(tx *pando.Tx, epGen *atomic.Int32) error {
+	ep := fmt.Sprintf("%03d", epGen.Add(1))
+	t0, err := tx.Tree("t0")
+	if err != nil {
+		return err
+	}
+	t1, err := tx.Tree("t1")
+	if err != nil {
+		return err
+	}
+	if err := t0.Put([]byte("ep"), []byte(ep)); err != nil {
+		return err
+	}
+	return t1.Put([]byte("ep"), []byte(ep))
+}
+
+func dstReadAtomicPair(tx *pando.Tx, where string) ([]byte, error) {
+	t0, err := tx.Tree("t0")
+	if err != nil {
+		return nil, err
+	}
+	t1, err := tx.Tree("t1")
+	if err != nil {
+		return nil, err
+	}
+	v0, ok0, err := t0.Get([]byte("ep"))
+	if err != nil || !ok0 {
+		return nil, fmt.Errorf("%s t0 missing: ok=%v err=%v", where, ok0, err)
+	}
+	v1, ok1, err := t1.Get([]byte("ep"))
+	if err != nil || !ok1 {
+		return nil, fmt.Errorf("%s t1 missing: ok=%v err=%v", where, ok1, err)
+	}
+	if !bytes.Equal(v0, v1) {
+		return nil, fmt.Errorf("%s torn ep: %q != %q", where, v0, v1)
+	}
+	return v0, nil
+}
 
 // workload state shared with the crashing root: the engine's
 // goroutines publish progress through atomics (bubble memory is one
@@ -251,7 +326,7 @@ func dstVerifyTree(tx *pando.Tx, name string, floor int64, cap int64) (int64, er
 // Update is durable — the crash loses nothing accepted. The seed
 // varies where inside the write path the power fails.
 func TestDSTCrashRecoveryEveryCommit(t *testing.T) {
-	for _, seed := range dstSeeds {
+	for _, seed := range dstSeeds() {
 		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
 			dstSim(t, seed, func(t *testing.T) {
 				var p dstProgress
@@ -293,7 +368,7 @@ func TestDSTCrashRecoveryEveryCommit(t *testing.T) {
 // pager's mutation partner), reuse overwrites pages the anchor state
 // still references and recovery lands on corruption.
 func TestDSTAnchoredBound(t *testing.T) {
-	for si, seed := range dstSeeds {
+	for si, seed := range dstSeeds() {
 		// Rotate the flush policy by seed: sidecar spills intercept
 		// fills before the fullest-band check, so each variant needs
 		// its own crash-schedule coverage — the zero-policy default,
@@ -350,7 +425,7 @@ func TestDSTAnchoredBound(t *testing.T) {
 // Bounded iterations on both sides: instrumented execution makes
 // unbounded polling loops prohibitively slow in wall time.
 func TestDSTReadersUnderChurn(t *testing.T) {
-	for _, seed := range dstSeeds[:6] {
+	for _, seed := range dstSeeds()[:6] {
 		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
 			simulation.Test(t, seed, func(t *testing.T) {
 				simulation.Host("db", func() {
@@ -467,7 +542,7 @@ func TestDSTBulkLoadUnderCrash(t *testing.T) {
 	// Vacuity witness: the schedules must reach committed generations,
 	// or the sweep proves nothing about torn builds.
 	var maxGen atomic.Int64
-	for _, seed := range dstSeeds {
+	for _, seed := range dstSeeds() {
 		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
 			dstSim(t, seed, func(t *testing.T) {
 				var committed atomic.Int64
@@ -676,7 +751,7 @@ func dstScopedWorkload(db *pando.DB, p *dstScopedProgress, rounds int) {
 // dropped on the partitioned path (or a fold that loses a group's
 // writes) recovers below the floor.
 func TestDSTScopedAnchoredBound(t *testing.T) {
-	for _, seed := range dstSeeds {
+	for _, seed := range dstSeeds() {
 		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
 			dstSim(t, seed, func(t *testing.T) {
 				var p dstScopedProgress
@@ -750,7 +825,7 @@ func TestDSTScopedAnchoredBound(t *testing.T) {
 // land on a consistent state at or past the durability floor, with
 // zero quarantined residue introduced by maintenance itself.
 func TestDSTMaintenanceCrash(t *testing.T) {
-	for si, seed := range dstSeeds {
+	for si, seed := range dstSeeds() {
 		// Odd seeds run ANCHORED: releases and frontier shrinks become
 		// durable only at checkpoint slots, and the crash must never
 		// recover a state whose ledger and frontier disagree (a
@@ -890,7 +965,7 @@ func TestDSTMaintenanceCrash(t *testing.T) {
 // mis-framed read all surface here as recovery or read failures.
 func TestDSTMixedGeometry(t *testing.T) {
 	names := []string{"g0", "g1", "g2"}
-	for _, seed := range dstSeeds {
+	for _, seed := range dstSeeds() {
 		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
 			dstSim(t, seed, func(t *testing.T) {
 				var p dstProgress

@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/greatliontech/pando"
+	"github.com/greatliontech/pando/internal/pager"
 )
 
 // TestDSTExploreCrossProcessWriterReadersAndWaitCommit systematically explores
@@ -30,15 +31,7 @@ func TestDSTExploreCrossProcessWriterReadersAndWaitCommit(t *testing.T) {
 		Mode:         simulation.Exhaustive,
 		MaxSchedules: 64,
 	}, func() error {
-		var (
-			runErr   error
-			violOnce sync.Once
-		)
-		recordViol := func(err error) {
-			if err != nil {
-				violOnce.Do(func() { runErr = err })
-			}
-		}
+		var viol dstViol
 
 		cpOpt := pando.Options{
 			MaxSize: 1 << 25,
@@ -51,16 +44,7 @@ func TestDSTExploreCrossProcessWriterReadersAndWaitCommit(t *testing.T) {
 			if tx.Seq() != 1 {
 				return fmt.Errorf("init Tx.Seq() = %d, want 1", tx.Seq())
 			}
-			for _, name := range []string{"t0", "t1"} {
-				tr, err := tx.CreateTree(name, pando.TreeConfig{})
-				if err != nil {
-					return err
-				}
-				if err := tr.Put([]byte("ep"), []byte("000")); err != nil {
-					return err
-				}
-			}
-			return nil
+			return dstInitAtomicPair(tx)
 		}
 
 		var epGen atomic.Int32
@@ -75,28 +59,15 @@ func TestDSTExploreCrossProcessWriterReadersAndWaitCommit(t *testing.T) {
 				simulation.Process("p0", func() {
 					db, err := pando.OpenOrCreate(dstPath, cpOpt, initFn)
 					if err != nil {
-						recordViol(fmt.Errorf("p0 OpenOrCreate: %w", err))
+						viol.record(fmt.Errorf("p0 OpenOrCreate: %w", err))
 						return
 					}
 					defer db.Close()
 					for i := 0; i < 2; i++ {
 						runtime.Gosched()
-						uerr := db.Update(func(tx *pando.Tx) error {
-							ep := fmt.Sprintf("%03d", epGen.Add(1))
-							t0, err := tx.Tree("t0")
-							if err != nil {
-								return err
-							}
-							t1, err := tx.Tree("t1")
-							if err != nil {
-								return err
-							}
-							if err := t0.Put([]byte("ep"), []byte(ep)); err != nil {
-								return err
-							}
-							return t1.Put([]byte("ep"), []byte(ep))
-						})
-						recordViol(uerr)
+						viol.record(db.Update(func(tx *pando.Tx) error {
+							return dstPutAtomicPair(tx, &epGen)
+						}))
 					}
 				})
 			}()
@@ -107,57 +78,26 @@ func TestDSTExploreCrossProcessWriterReadersAndWaitCommit(t *testing.T) {
 				simulation.Process("p1", func() {
 					db, err := pando.OpenOrCreate(dstPath, cpOpt, initFn)
 					if err != nil {
-						recordViol(fmt.Errorf("p1 OpenOrCreate: %w", err))
+						viol.record(fmt.Errorf("p1 OpenOrCreate: %w", err))
 						return
 					}
 					defer db.Close()
 
 					sn, serr := db.Snapshot()
 					if serr != nil {
-						recordViol(fmt.Errorf("p1 Snapshot: %w", serr))
+						viol.record(fmt.Errorf("p1 Snapshot: %w", serr))
 						return
 					}
 					verr := sn.View(func(tx *pando.Tx) error {
-						t0, err := tx.Tree("t0")
-						if err != nil {
-							return err
-						}
-						t1, err := tx.Tree("t1")
-						if err != nil {
-							return err
-						}
-						v0, ok0, err := t0.Get([]byte("ep"))
-						if err != nil || !ok0 {
-							return fmt.Errorf("p1 snap t0 missing: ok=%v err=%v", ok0, err)
-						}
-						v1, ok1, err := t1.Get([]byte("ep"))
-						if err != nil || !ok1 {
-							return fmt.Errorf("p1 snap t1 missing: ok=%v err=%v", ok1, err)
-						}
-						if !bytes.Equal(v0, v1) {
-							return fmt.Errorf("p1 torn cross-process snapshot: %q != %q", v0, v1)
-						}
-						return nil
+						_, err := dstReadAtomicPair(tx, "p1 snap")
+						return err
 					})
 					_ = sn.Close()
-					recordViol(verr)
+					viol.record(verr)
 
-					uerr := db.Update(func(tx *pando.Tx) error {
-						ep := fmt.Sprintf("%03d", epGen.Add(1))
-						t0, err := tx.Tree("t0")
-						if err != nil {
-							return err
-						}
-						t1, err := tx.Tree("t1")
-						if err != nil {
-							return err
-						}
-						if err := t0.Put([]byte("ep"), []byte(ep)); err != nil {
-							return err
-						}
-						return t1.Put([]byte("ep"), []byte(ep))
-					})
-					recordViol(uerr)
+					viol.record(db.Update(func(tx *pando.Tx) error {
+						return dstPutAtomicPair(tx, &epGen)
+					}))
 				})
 			}()
 
@@ -167,7 +107,7 @@ func TestDSTExploreCrossProcessWriterReadersAndWaitCommit(t *testing.T) {
 				simulation.Process("p2", func() {
 					db, err := pando.OpenOrCreate(dstPath, cpOpt, initFn)
 					if err != nil {
-						recordViol(fmt.Errorf("p2 OpenOrCreate: %w", err))
+						viol.record(fmt.Errorf("p2 OpenOrCreate: %w", err))
 						return
 					}
 					defer db.Close()
@@ -176,44 +116,25 @@ func TestDSTExploreCrossProcessWriterReadersAndWaitCommit(t *testing.T) {
 					seq, werr := db.WaitCommit(ctx, 1)
 					cancel()
 					if werr != nil {
-						recordViol(fmt.Errorf("p2 WaitCommit: %w", werr))
+						viol.record(fmt.Errorf("p2 WaitCommit: %w", werr))
 						return
 					}
 					if seq < 2 {
-						recordViol(fmt.Errorf("p2 WaitCommit seq = %d, want >= 2", seq))
+						viol.record(fmt.Errorf("p2 WaitCommit seq = %d, want >= 2", seq))
 						return
 					}
 					for i := 0; i < 2; i++ {
 						runtime.Gosched()
-						verr := db.View(func(tx *pando.Tx) error {
-							t0, err := tx.Tree("t0")
-							if err != nil {
-								return err
-							}
-							t1, err := tx.Tree("t1")
-							if err != nil {
-								return err
-							}
-							v0, ok0, err := t0.Get([]byte("ep"))
-							if err != nil || !ok0 {
-								return fmt.Errorf("p2 view t0 missing: ok=%v err=%v", ok0, err)
-							}
-							v1, ok1, err := t1.Get([]byte("ep"))
-							if err != nil || !ok1 {
-								return fmt.Errorf("p2 view t1 missing: ok=%v err=%v", ok1, err)
-							}
-							if !bytes.Equal(v0, v1) {
-								return fmt.Errorf("p2 torn cross-process view: %q != %q", v0, v1)
-							}
-							return nil
-						})
-						recordViol(verr)
+						viol.record(db.View(func(tx *pando.Tx) error {
+							_, err := dstReadAtomicPair(tx, "p2 view")
+							return err
+						}))
 					}
 				})
 			}()
 
 			procWG.Wait()
-			if runErr != nil {
+			if viol.err != nil {
 				return
 			}
 
@@ -221,7 +142,7 @@ func TestDSTExploreCrossProcessWriterReadersAndWaitCommit(t *testing.T) {
 			simulation.Process("verifier", func() {
 				db, err := pando.Open(dstPath, cpOpt)
 				if err != nil {
-					recordViol(fmt.Errorf("verifier Open: %w", err))
+					viol.record(fmt.Errorf("verifier Open: %w", err))
 					return
 				}
 				defer db.Close()
@@ -229,37 +150,25 @@ func TestDSTExploreCrossProcessWriterReadersAndWaitCommit(t *testing.T) {
 					if tx.Seq() != 4 {
 						return fmt.Errorf("verifier final Seq() = %d, want 4", tx.Seq())
 					}
-					t0, err := tx.Tree("t0")
+					v0, err := dstReadAtomicPair(tx, "verifier")
 					if err != nil {
 						return err
 					}
-					t1, err := tx.Tree("t1")
-					if err != nil {
-						return err
-					}
-					v0, ok0, err := t0.Get([]byte("ep"))
-					if err != nil || !ok0 {
-						return fmt.Errorf("verifier t0 missing: ok=%v err=%v", ok0, err)
-					}
-					v1, ok1, err := t1.Get([]byte("ep"))
-					if err != nil || !ok1 {
-						return fmt.Errorf("verifier t1 missing: ok=%v err=%v", ok1, err)
-					}
-					if !bytes.Equal(v0, v1) || string(v0) != "003" {
-						return fmt.Errorf("verifier final ep = (%q, %q), want (\"003\", \"003\")", v0, v1)
+					if string(v0) != "003" {
+						return fmt.Errorf("verifier final ep = %q, want \"003\"", v0)
 					}
 					return nil
 				}); verr != nil {
-					recordViol(verr)
+					viol.record(verr)
 					return
 				}
 				if rep, serr := db.Scrub(); serr != nil || len(rep.Faults) != 0 {
-					recordViol(fmt.Errorf("verifier Scrub = (%+v, %v)", rep, serr))
+					viol.record(fmt.Errorf("verifier Scrub = (%+v, %v)", rep, serr))
 				}
 			})
 		})
 
-		return runErr
+		return viol.err
 	})
 }
 
@@ -277,7 +186,7 @@ func TestDSTCrossProcessCrashTearShrinkEncryptionAndReap(t *testing.T) {
 			key = encKey
 		}
 		t.Run(modeName, func(t *testing.T) {
-			for _, seed := range dstSeeds[:4] {
+			for _, seed := range dstSeeds()[:4] {
 				t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
 					dstSim(t, seed, func(t *testing.T) {
 						cpOpt := pando.Options{
@@ -565,11 +474,11 @@ func TestDSTCrossProcessCrashTearShrinkEncryptionAndReap(t *testing.T) {
 								case 3:
 									// Exercise ahead-CommittedSeq stale sidecar replacement on reboot.
 									lockBuf, rerr := os.ReadFile(dstPath + ".lock")
-									if rerr != nil || len(lockBuf) < 56 {
+									if rerr != nil || len(lockBuf) < pager.CoordHeaderSize {
 										verifyDone <- fmt.Errorf("read <path>.lock for ahead-CommittedSeq patch: len=%d err=%v", len(lockBuf), rerr)
 										return
 									}
-									binary.NativeEndian.PutUint64(lockBuf[48:56], 1<<30)
+									binary.NativeEndian.PutUint64(lockBuf[pager.CoordCommittedSeqOffset:pager.CoordCommittedSeqOffset+8], 1<<30)
 									if werr := os.WriteFile(dstPath+".lock", lockBuf, 0o644); werr != nil {
 										verifyDone <- fmt.Errorf("write ahead-CommittedSeq <path>.lock: %w", werr)
 										return
@@ -790,15 +699,7 @@ func TestDSTExploreCrossProcessCloseRacingWaitCommitAndOps(t *testing.T) {
 		Mode:         simulation.Exhaustive,
 		MaxSchedules: 64,
 	}, func() error {
-		var (
-			runErr   error
-			violOnce sync.Once
-		)
-		recordViol := func(err error) {
-			if err != nil {
-				violOnce.Do(func() { runErr = err })
-			}
-		}
+		var viol dstViol
 
 		cpOpt := pando.Options{
 			MaxSize: 1 << 25,
@@ -814,16 +715,7 @@ func TestDSTExploreCrossProcessCloseRacingWaitCommitAndOps(t *testing.T) {
 			bootDone := make(chan error, 1)
 			go simulation.Process("boot", func() {
 				db, err := pando.Create(dstPath, cpOpt, func(tx *pando.Tx) error {
-					for _, name := range []string{"t0", "t1"} {
-						tr, err := tx.CreateTree(name, pando.TreeConfig{})
-						if err != nil {
-							return err
-						}
-						if err := tr.Put([]byte("ep"), []byte("000")); err != nil {
-							return err
-						}
-					}
-					return nil
+					return dstInitAtomicPair(tx)
 				})
 				if err != nil {
 					bootDone <- err
@@ -832,7 +724,7 @@ func TestDSTExploreCrossProcessCloseRacingWaitCommitAndOps(t *testing.T) {
 				bootDone <- db.Close()
 			})
 			if err := <-bootDone; err != nil {
-				recordViol(fmt.Errorf("boot: %w", err))
+				viol.record(fmt.Errorf("boot: %w", err))
 				return
 			}
 
@@ -847,7 +739,7 @@ func TestDSTExploreCrossProcessCloseRacingWaitCommitAndOps(t *testing.T) {
 					defer close(p0Closed)
 					db0, err := pando.Open(dstPath, cpOpt)
 					if err != nil {
-						recordViol(fmt.Errorf("p0 Open: %w", err))
+						viol.record(fmt.Errorf("p0 Open: %w", err))
 						return
 					}
 
@@ -860,10 +752,10 @@ func TestDSTExploreCrossProcessCloseRacingWaitCommitAndOps(t *testing.T) {
 						seq, werr := db0.WaitCommit(context.Background(), 1)
 						if werr == nil {
 							if seq <= 1 {
-								recordViol(fmt.Errorf("p0 WaitCommit(1) returned seq=%d", seq))
+								viol.record(fmt.Errorf("p0 WaitCommit(1) returned seq=%d", seq))
 							}
 						} else if !errors.Is(werr, pando.ErrClosed) {
-							recordViol(fmt.Errorf("p0 WaitCommit(1): %w", werr))
+							viol.record(fmt.Errorf("p0 WaitCommit(1): %w", werr))
 						}
 					}()
 
@@ -872,7 +764,7 @@ func TestDSTExploreCrossProcessCloseRacingWaitCommitAndOps(t *testing.T) {
 						defer wg.Done()
 						seq, werr := db0.WaitCommit(context.Background(), 999)
 						if !errors.Is(werr, pando.ErrClosed) || seq != 0 {
-							recordViol(fmt.Errorf("p0 WaitCommit(999) = (%d, %v), want (0, ErrClosed)", seq, werr))
+							viol.record(fmt.Errorf("p0 WaitCommit(999) = (%d, %v), want (0, ErrClosed)", seq, werr))
 						}
 					}()
 
@@ -881,61 +773,25 @@ func TestDSTExploreCrossProcessCloseRacingWaitCommitAndOps(t *testing.T) {
 						defer wg.Done()
 						runtime.Gosched()
 						if verr := db0.View(func(tx *pando.Tx) error {
-							t0, err := tx.Tree("t0")
-							if err != nil {
-								return err
-							}
-							t1, err := tx.Tree("t1")
-							if err != nil {
-								return err
-							}
-							v0, ok0, err := t0.Get([]byte("ep"))
-							if err != nil || !ok0 {
-								return fmt.Errorf("p0 View t0: ok=%v err=%v", ok0, err)
-							}
-							v1, ok1, err := t1.Get([]byte("ep"))
-							if err != nil || !ok1 {
-								return fmt.Errorf("p0 View t1: ok=%v err=%v", ok1, err)
-							}
-							if !bytes.Equal(v0, v1) {
-								return fmt.Errorf("p0 torn View: %q != %q", v0, v1)
-							}
-							return nil
+							_, err := dstReadAtomicPair(tx, "p0 View")
+							return err
 						}); verr != nil && !errors.Is(verr, pando.ErrClosed) {
-							recordViol(fmt.Errorf("p0 View: %w", verr))
+							viol.record(fmt.Errorf("p0 View: %w", verr))
 						}
 						sn, serr := db0.Snapshot()
 						if serr != nil {
 							if !errors.Is(serr, pando.ErrClosed) {
-								recordViol(fmt.Errorf("p0 Snapshot: %w", serr))
+								viol.record(fmt.Errorf("p0 Snapshot: %w", serr))
 							}
 							return
 						}
 						sverr := sn.View(func(tx *pando.Tx) error {
-							t0, err := tx.Tree("t0")
-							if err != nil {
-								return err
-							}
-							t1, err := tx.Tree("t1")
-							if err != nil {
-								return err
-							}
-							v0, ok0, err := t0.Get([]byte("ep"))
-							if err != nil || !ok0 {
-								return fmt.Errorf("p0 Snap t0: ok=%v err=%v", ok0, err)
-							}
-							v1, ok1, err := t1.Get([]byte("ep"))
-							if err != nil || !ok1 {
-								return fmt.Errorf("p0 Snap t1: ok=%v err=%v", ok1, err)
-							}
-							if !bytes.Equal(v0, v1) {
-								return fmt.Errorf("p0 torn Snap: %q != %q", v0, v1)
-							}
-							return nil
+							_, err := dstReadAtomicPair(tx, "p0 Snap")
+							return err
 						})
 						_ = sn.Close()
 						if sverr != nil && !errors.Is(sverr, pando.ErrClosed) {
-							recordViol(fmt.Errorf("p0 Snap.View: %w", sverr))
+							viol.record(fmt.Errorf("p0 Snap.View: %w", sverr))
 						}
 					}()
 
@@ -944,22 +800,10 @@ func TestDSTExploreCrossProcessCloseRacingWaitCommitAndOps(t *testing.T) {
 						defer wg.Done()
 						runtime.Gosched()
 						uerr := db0.Update(func(tx *pando.Tx) error {
-							ep := fmt.Sprintf("%03d", epGen.Add(1))
-							t0, err := tx.Tree("t0")
-							if err != nil {
-								return err
-							}
-							t1, err := tx.Tree("t1")
-							if err != nil {
-								return err
-							}
-							if err := t0.Put([]byte("ep"), []byte(ep)); err != nil {
-								return err
-							}
-							return t1.Put([]byte("ep"), []byte(ep))
+							return dstPutAtomicPair(tx, &epGen)
 						})
 						if uerr != nil && !errors.Is(uerr, pando.ErrClosed) {
-							recordViol(fmt.Errorf("p0 Update: %w", uerr))
+							viol.record(fmt.Errorf("p0 Update: %w", uerr))
 						}
 					}()
 
@@ -969,7 +813,7 @@ func TestDSTExploreCrossProcessCloseRacingWaitCommitAndOps(t *testing.T) {
 						runtime.Gosched()
 						runtime.Gosched()
 						if cerr := db0.Close(); cerr != nil && !errors.Is(cerr, pando.ErrClosed) {
-							recordViol(fmt.Errorf("p0 Close: %w", cerr))
+							viol.record(fmt.Errorf("p0 Close: %w", cerr))
 						}
 					}()
 
@@ -984,7 +828,7 @@ func TestDSTExploreCrossProcessCloseRacingWaitCommitAndOps(t *testing.T) {
 				simulation.Process("p1", func() {
 					db1, err := pando.Open(dstPath, cpOpt)
 					if err != nil {
-						recordViol(fmt.Errorf("p1 Open: %w", err))
+						viol.record(fmt.Errorf("p1 Open: %w", err))
 						return
 					}
 					defer db1.Close()
@@ -992,54 +836,30 @@ func TestDSTExploreCrossProcessCloseRacingWaitCommitAndOps(t *testing.T) {
 					for i := 0; i < 2; i++ {
 						runtime.Gosched()
 						if uerr := db1.Update(func(tx *pando.Tx) error {
-							ep := fmt.Sprintf("%03d", epGen.Add(1))
-							t0, err := tx.Tree("t0")
-							if err != nil {
-								return err
-							}
-							t1, err := tx.Tree("t1")
-							if err != nil {
-								return err
-							}
-							if err := t0.Put([]byte("ep"), []byte(ep)); err != nil {
-								return err
-							}
-							return t1.Put([]byte("ep"), []byte(ep))
+							return dstPutAtomicPair(tx, &epGen)
 						}); uerr != nil {
-							recordViol(fmt.Errorf("p1 Update %d: %w", i, uerr))
+							viol.record(fmt.Errorf("p1 Update %d: %w", i, uerr))
 							return
 						}
 					}
 
 					<-p0Closed
 					if uerr := db1.Update(func(tx *pando.Tx) error {
-						ep := fmt.Sprintf("%03d", epGen.Add(1))
-						t0, err := tx.Tree("t0")
-						if err != nil {
-							return err
-						}
-						t1, err := tx.Tree("t1")
-						if err != nil {
-							return err
-						}
-						if err := t0.Put([]byte("ep"), []byte(ep)); err != nil {
-							return err
-						}
-						return t1.Put([]byte("ep"), []byte(ep))
+						return dstPutAtomicPair(tx, &epGen)
 					}); uerr != nil {
-						recordViol(fmt.Errorf("p1 post-p0-Close Update: %w", uerr))
+						viol.record(fmt.Errorf("p1 post-p0-Close Update: %w", uerr))
 						return
 					}
 					rep, serr := db1.Scrub()
 					if serr != nil || len(rep.Faults) != 0 {
-						recordViol(fmt.Errorf("p1 Scrub = (%+v, %v)", rep, serr))
+						viol.record(fmt.Errorf("p1 Scrub = (%+v, %v)", rep, serr))
 					}
 				})
 			}()
 
 			procWG.Wait()
 		})
-		return runErr
+		return viol.err
 	})
 }
 

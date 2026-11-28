@@ -356,12 +356,13 @@ func BenchmarkCorrelatedGets(b *testing.B) {
 	rng := rand.New(rand.NewPCG(7, 8))
 	b.ReportAllocs()
 	b.ResetTimer()
-	for i := 0; i < b.N; i += 8 {
-		base := rng.IntN(len(keys) - 8)
-		for j := 0; j < 8; j++ {
-			if _, ok, err := rd.Get(keys[base+j]); !ok || err != nil {
-				b.Fatal(ok, err)
-			}
+	var base int
+	for i := 0; b.Loop(); i++ {
+		if i&7 == 0 {
+			base = rng.IntN(len(keys) - 8)
+		}
+		if _, ok, err := rd.Get(keys[base+(i&7)]); !ok || err != nil {
+			b.Fatal(ok, err)
 		}
 	}
 }
@@ -487,12 +488,13 @@ func BenchmarkAbsentCorrelated(b *testing.B) {
 	rng := rand.New(rand.NewPCG(13, 14))
 	b.ReportAllocs()
 	b.ResetTimer()
-	for i := 0; i < b.N; i += 8 {
-		base := rng.IntN(len(probes) - 8)
-		for j := 0; j < 8; j++ {
-			if _, ok, err := rd.Get(probes[base+j]); ok || err != nil {
-				b.Fatal(ok, err)
-			}
+	var base int
+	for i := 0; b.Loop(); i++ {
+		if i&7 == 0 {
+			base = rng.IntN(len(probes) - 8)
+		}
+		if _, ok, err := rd.Get(probes[base+(i&7)]); ok || err != nil {
+			b.Fatal(ok, err)
 		}
 	}
 }

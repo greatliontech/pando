@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"runtime"
 	"slices"
 	"testing"
 
@@ -101,9 +102,14 @@ type closedWin struct {
 // the error path without the crash (Commit retry tests).
 func (v *memVFS) failNext(n int) { v.failOps = n }
 
-var errTransient = errors.New("memVFS: transient failure")
+type memVFSErr string
 
-var errCrashed = errors.New("memVFS: crashed")
+func (e memVFSErr) Error() string { return string(e) }
+
+const (
+	errTransient memVFSErr = "memVFS: transient failure"
+	errCrashed   memVFSErr = "memVFS: crashed"
+)
 
 func newMemVFS() *memVFS { return newMemVFSSized(1 << 24) }
 
@@ -1022,10 +1028,10 @@ func BenchmarkPageRead(b *testing.B) {
 	}
 	var sink byte
 	for i := 0; b.Loop(); i++ {
-		pg := p.Run(id + node.UnitID(i%64), 1)
+		pg := p.Run(id+node.UnitID(i%64), 1)
 		sink += pg[0]
 	}
-	_ = sink
+	runtime.KeepAlive(sink)
 }
 
 // BenchmarkShadow: steady-state CoW copy cost per page against a warmed

@@ -13,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/greatliontech/pando/internal/node"
 	"github.com/greatliontech/pando/internal/tree"
@@ -437,94 +438,24 @@ func TestPropGroupCommitBatchEquivalence(t *testing.T) {
 		if testing.Short() && rapid.IntRange(0, 2).Draw(t, "shortBatch") != 0 {
 			return
 		}
-		treeNames := []string{"a", "b", "c"}
-		initFn := func(tx *Tx) error {
-			for _, n := range treeNames {
-				if _, err := tx.CreateTree(n, TreeConfig{}); err != nil {
-					return err
-				}
-			}
-			return nil
-		}
 		iter++
 		dir := filepath.Join(baseDir, fmt.Sprintf("batch-%d", iter))
 		if err := mkdirAllProp(dir); err != nil {
 			t.Fatal(err)
 		}
 		defer os.RemoveAll(dir)
-		dbBatch, err := Create(filepath.Join(dir, "batch.pando"), Options{Anchored: true, Windows: WindowsOff}, initFn)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer dbBatch.Close()
 
-		dbSerial, err := Create(filepath.Join(dir, "serial.pando"), Options{Anchored: true, Windows: WindowsOff}, initFn)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer dbSerial.Close()
-
-		type closureSpec struct {
-			scopeKind int // 0=a, 1=b, 2=c, 3={a,b}, 4=empty[], 5=unscoped, 6={dyn}
-			behavior  int // 0=Put, 1=Delete, 2=returnErr, 3=panic, 4=outOfScope, 5=poisonLoad, 6=DeleteRange, 7=CreateAndDropDyn
-			keyIdx    int
-			idx       int
-		}
 		withCheckpoint := rapid.Bool().Draw(t, "withCheckpoint")
 		nClosures := rapid.IntRange(3, 8).Draw(t, "nClosures")
-		specs := make([]closureSpec, nClosures)
+		specs := make([]batchEquivSpec, nClosures)
 		for i := 0; i < nClosures; i++ {
-			specs[i] = closureSpec{
+			specs[i] = batchEquivSpec{
 				scopeKind: rapid.IntRange(0, 6).Draw(t, fmt.Sprintf("sk%d", i)),
 				behavior:  rapid.IntRange(0, 7).Draw(t, fmt.Sprintf("bh%d", i)),
 				keyIdx:    rapid.IntRange(0, 7).Draw(t, fmt.Sprintf("ki%d", i)),
 				idx:       i,
 			}
 		}
-
-		scopeFor := func(sp closureSpec) (bool, []string) {
-			switch sp.scopeKind {
-			case 0:
-				return true, []string{"a"}
-			case 1:
-				return true, []string{"b"}
-			case 2:
-				return true, []string{"c"}
-			case 3:
-				return true, []string{"a", "b"}
-			case 4:
-				return true, []string{}
-			case 6:
-				return true, []string{fmt.Sprintf("dyn_%d", sp.idx)}
-			default:
-				return false, nil
-			}
-		}
-		targetTree := func(sk int) string {
-			switch sk {
-			case 1:
-				return "b"
-			case 2:
-				return "c"
-			default:
-				return "a"
-			}
-		}
-
-		var orderMu sync.Mutex
-		treeOrder := map[string][]int{}
-		activeTree := map[string]*atomic.Int32{
-			"a": {}, "b": {}, "c": {},
-		}
-		errAbort := errors.New("abort closure")
-		var violOnce sync.Once
-		var contractViol error
-		recordViol := func(e error) {
-			violOnce.Do(func() { contractViol = e })
-		}
-
-		// Ensure at least one closure in every drawn batch exercises a non-unscoped
-		// out-of-scope check so scope enforcement is directly tested on every draw.
 		hasOOS := false
 		for _, sp := range specs {
 			if sp.scopeKind == 4 || (sp.behavior == 4 && sp.scopeKind <= 3) {
@@ -536,296 +467,380 @@ func TestPropGroupCommitBatchEquivalence(t *testing.T) {
 			specs[0].scopeKind = 0
 			specs[0].behavior = 4
 		}
-
-		makeFn := func(sp closureSpec, calls *atomic.Int32, recOrder bool) func(*Tx) error {
-			return func(tx *Tx) error {
-				calls.Add(1)
-				if sp.scopeKind == 4 {
-					tr, err := tx.Tree("a")
-					if err != nil {
-						return err
-					}
-					if werr := tr.Put([]byte("x"), []byte("y")); !errors.Is(werr, ErrOutOfScope) {
-						recordViol(fmt.Errorf("empty scope Put=%v, want ErrOutOfScope", werr))
-					}
-					return nil
-				}
-				scoped, sc := scopeFor(sp)
-				if recOrder {
-					for _, tn := range treeNames {
-						if !scoped || slices.Contains(sc, tn) {
-							if n := activeTree[tn].Add(1); n != 1 {
-								recordViol(fmt.Errorf("concurrent overlapping execution on tree %q (active=%d)", tn, n))
-							}
-						}
-					}
-					defer func() {
-						for _, tn := range treeNames {
-							if !scoped || slices.Contains(sc, tn) {
-								activeTree[tn].Add(-1)
-							}
-						}
-					}()
-					orderMu.Lock()
-					for _, tn := range treeNames {
-						if !scoped || slices.Contains(sc, tn) {
-							treeOrder[tn] = append(treeOrder[tn], sp.idx)
-						}
-					}
-					orderMu.Unlock()
-				}
-				if sp.scopeKind == 6 || sp.behavior == 7 {
-					dynName := fmt.Sprintf("dyn_%d", sp.idx)
-					if scoped && !slices.Contains(sc, dynName) {
-						if _, cerr := tx.CreateTree(dynName, TreeConfig{}); !errors.Is(cerr, ErrOutOfScope) {
-							recordViol(fmt.Errorf("out-of-scope CreateTree(%s)=%v, want ErrOutOfScope", dynName, cerr))
-						}
-						return nil
-					}
-					dtr, cerr := tx.CreateTree(dynName, TreeConfig{})
-					if cerr != nil {
-						return cerr
-					}
-					if err := dtr.Put([]byte("dk"), fmt.Appendf(nil, "dv/%d", sp.idx)); err != nil {
-						return err
-					}
-					if sp.keyIdx%2 == 0 {
-						return tx.DropTree(dynName)
-					}
-					return nil
-				}
-				tr, err := tx.Tree(targetTree(sp.scopeKind))
-				if err != nil {
-					return err
-				}
-				k := fmt.Appendf(nil, "k/%d", sp.keyIdx)
-				v := fmt.Appendf(nil, "v/%d", sp.idx)
-				putScoped := func() error {
-					if sp.scopeKind == 3 {
-						tb, err := tx.Tree("b")
-						if err != nil {
-							return err
-						}
-						pa, _, err := tr.Get(k)
-						if err != nil {
-							return err
-						}
-						pb, _, err := tb.Get(k)
-						if err != nil {
-							return err
-						}
-						joint := fmt.Appendf(nil, "%s|a=%s|b=%s", v, pa, pb)
-						if err := tb.Put(k, joint); err != nil {
-							return err
-						}
-						return tr.Put(k, joint)
-					}
-					return tr.Put(k, v)
-				}
-				switch sp.behavior {
-				case 0:
-					return putScoped()
-				case 1:
-					if sp.scopeKind == 3 {
-						tb, err := tx.Tree("b")
-						if err != nil {
-							return err
-						}
-						if _, err := tb.Delete(k); err != nil {
-							return err
-						}
-					}
-					_, err := tr.Delete(k)
-					return err
-				case 2:
-					_ = tr.Put(k, []byte("rollback-err"))
-					if sp.scopeKind == 3 {
-						if tb, err := tx.Tree("b"); err == nil {
-							_ = tb.Put(k, []byte("rollback-err-b"))
-						}
-					}
-					return errAbort
-				case 3:
-					_ = tr.Put(k, []byte("rollback-panic"))
-					if sp.scopeKind == 3 {
-						if tb, err := tx.Tree("b"); err == nil {
-							_ = tb.Put(k, []byte("rollback-panic-b"))
-						}
-					}
-					panic("closure panic")
-				case 4:
-					if sp.scopeKind <= 3 {
-						other := "c"
-						if sp.scopeKind == 2 {
-							other = "a"
-						}
-						otr, err := tx.Tree(other)
-						if err != nil {
-							return err
-						}
-						if werr := otr.Put([]byte("bad"), []byte("bad")); !errors.Is(werr, ErrOutOfScope) {
-							recordViol(fmt.Errorf("out-of-scope Put=%v, want ErrOutOfScope", werr))
-						}
-					}
-					return putScoped()
-				case 6:
-					lo := fmt.Appendf(nil, "k/%d", min(sp.keyIdx, 3))
-					hi := fmt.Appendf(nil, "k/%d", max(sp.keyIdx, 5))
-					if sp.scopeKind == 3 {
-						tb, err := tx.Tree("b")
-						if err != nil {
-							return err
-						}
-						if err := tb.DeleteRange(lo, hi); err != nil {
-							return err
-						}
-					}
-					return tr.DeleteRange(lo, hi)
-				default:
-					n := 0
-					_ = tr.Load(func() ([]byte, []byte, bool, error) {
-						n++
-						if n == 1 {
-							return []byte("z"), []byte("1"), true, nil
-						}
-						return []byte("a"), []byte("2"), true, nil
-					})
-					return nil
-				}
-			}
-		}
-
-		releaseGate := make(chan struct{})
-		gateReady := make(chan struct{})
-		var gateWG sync.WaitGroup
-		gateWG.Add(1)
-		go func() {
-			defer gateWG.Done()
-			_ = dbBatch.Update(func(tx *Tx) error {
-				close(gateReady)
-				<-releaseGate
-				return nil
-			})
-		}()
-		<-gateReady
-
-		batchCalls := make([]atomic.Int32, len(specs))
-		batchErrs := make([]error, len(specs))
-		batchPanics := make([]any, len(specs))
-		var wg sync.WaitGroup
-		for i, sp := range specs {
-			wg.Add(1)
-			started := make(chan struct{})
-			go func(i int, sp closureSpec) {
-				defer wg.Done()
-				defer func() {
-					if r := recover(); r != nil {
-						batchPanics[i] = r
-					}
-				}()
-				scoped, sc := scopeFor(sp)
-				fn := makeFn(sp, &batchCalls[i], true)
-				close(started)
-				if scoped {
-					batchErrs[i] = dbBatch.UpdateScoped(sc, fn)
-				} else {
-					batchErrs[i] = dbBatch.Update(fn)
-				}
-			}(i, sp)
-			<-started
-			for int(dbBatch.WritePressure().Backlog) < i+2 {
-				runtime.Gosched()
-			}
-		}
-		var ckptWG sync.WaitGroup
-		var ckptErr error
-		if withCheckpoint {
-			ckptWG.Add(1)
-			go func() {
-				defer ckptWG.Done()
-				ckptErr = dbBatch.Checkpoint()
-			}()
-			for int(dbBatch.WritePressure().Backlog) < len(specs)+2 {
-				runtime.Gosched()
-			}
-		}
-		close(releaseGate)
-		gateWG.Wait()
-		wg.Wait()
-		ckptWG.Wait()
-		if ckptErr != nil {
-			t.Fatalf("co-batched Checkpoint failed: %v", ckptErr)
-		}
-		if contractViol != nil {
-			t.Fatal(contractViol)
-		}
-
-		serialCalls := make([]atomic.Int32, len(specs))
-		for i, sp := range specs {
-			if got := batchCalls[i].Load(); got != 1 {
-				t.Fatalf("closure %d ran %d times, want 1", i, got)
-			}
-			var serErr error
-			var serPanic any
-			func() {
-				defer func() {
-					if r := recover(); r != nil {
-						serPanic = r
-					}
-				}()
-				scoped, sc := scopeFor(sp)
-				fn := makeFn(sp, &serialCalls[i], false)
-				if scoped {
-					serErr = dbSerial.UpdateScoped(sc, fn)
-				} else {
-					serErr = dbSerial.Update(fn)
-				}
-			}()
-			if (batchPanics[i] != nil) != (serPanic != nil) {
-				t.Fatalf("closure %d panic mismatch: batch=%v serial=%v", i, batchPanics[i], serPanic)
-			}
-			if (batchErrs[i] != nil) != (serErr != nil) {
-				t.Fatalf("closure %d err mismatch: batch=%v serial=%v", i, batchErrs[i], serErr)
-			}
-		}
-		for tn, ord := range treeOrder {
-			if !slices.IsSorted(ord) {
-				t.Fatalf("tree %s intersecting arrival order violated: %v", tn, ord)
-			}
-		}
-		dump := func(d *DB) map[string]map[string]string {
-			out := map[string]map[string]string{}
-			if err := d.View(func(tx *Tx) error {
-				allNames, err := tx.Trees(nil, nil)
-				if err != nil {
-					return err
-				}
-				for _, tn := range allNames {
-					tr, err := tx.Tree(tn)
-					if err != nil {
-						return err
-					}
-					kv := map[string]string{}
-					c := tr.Cursor()
-					for ok := c.First(); ok; ok = c.Next() {
-						v, err := c.Value()
-						if err != nil {
-							return err
-						}
-						kv[string(c.Key())] = string(v)
-					}
-					out[tn] = kv
-				}
-				return nil
-			}); err != nil {
-				t.Fatal(err)
-			}
-			return out
-		}
-		if bState, sState := dump(dbBatch), dump(dbSerial); !maps.EqualFunc(bState, sState, maps.Equal) {
-			t.Fatalf("batch vs serial state diverged: batch=%v serial=%v", bState, sState)
-		}
+		runBatchEquivalence(t, dir, specs, withCheckpoint)
 	})
+}
+
+type testFataller interface {
+	Helper()
+	Fatal(args ...any)
+	Fatalf(format string, args ...any)
+}
+
+type batchEquivSpec struct {
+	scopeKind int // 0=a, 1=b, 2=c, 3={a,b}, 4=empty[], 5=unscoped, 6={dyn}
+	behavior  int // 0=Put, 1=Delete, 2=returnErr, 3=panic, 4=outOfScope, 5=poisonLoad, 6=DeleteRange, 7=CreateAndDropDyn
+	keyIdx    int
+	idx       int
+}
+
+func runBatchEquivalence(t testFataller, dir string, specs []batchEquivSpec, withCheckpoint bool) {
+	t.Helper()
+	treeNames := []string{"a", "b", "c"}
+	initFn := func(tx *Tx) error {
+		for _, n := range treeNames {
+			if _, err := tx.CreateTree(n, TreeConfig{}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	dbBatch, err := Create(filepath.Join(dir, "batch.pando"), Options{Anchored: true, Windows: WindowsOff}, initFn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dbBatch.Close()
+
+	dbSerial, err := Create(filepath.Join(dir, "serial.pando"), Options{Anchored: true, Windows: WindowsOff}, initFn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dbSerial.Close()
+
+	scopeFor := func(sp batchEquivSpec) (bool, []string) {
+		switch sp.scopeKind {
+		case 0:
+			return true, []string{"a"}
+		case 1:
+			return true, []string{"b"}
+		case 2:
+			return true, []string{"c"}
+		case 3:
+			return true, []string{"a", "b"}
+		case 4:
+			return true, []string{}
+		case 6:
+			return true, []string{fmt.Sprintf("dyn_%d", sp.idx)}
+		default:
+			return false, nil
+		}
+	}
+	targetTree := func(sk int) string {
+		switch sk {
+		case 1:
+			return "b"
+		case 2:
+			return "c"
+		default:
+			return "a"
+		}
+	}
+
+	var orderMu sync.Mutex
+	treeOrder := map[string][]int{}
+	activeTree := map[string]*atomic.Int32{
+		"a": {}, "b": {}, "c": {},
+	}
+	errAbort := errors.New("abort closure")
+	var violOnce sync.Once
+	var contractViol error
+	recordViol := func(e error) {
+		violOnce.Do(func() { contractViol = e })
+	}
+
+	makeFn := func(sp batchEquivSpec, calls *atomic.Int32, recOrder bool) func(*Tx) error {
+		return func(tx *Tx) error {
+			calls.Add(1)
+			if sp.scopeKind == 4 {
+				tr, err := tx.Tree("a")
+				if err != nil {
+					return err
+				}
+				if werr := tr.Put([]byte("x"), []byte("y")); !errors.Is(werr, ErrOutOfScope) {
+					recordViol(fmt.Errorf("empty scope Put=%v, want ErrOutOfScope", werr))
+				}
+				if _, cerr := tx.CreateTree("forbidden_tree", TreeConfig{}); !errors.Is(cerr, ErrOutOfScope) {
+					recordViol(fmt.Errorf("empty scope CreateTree=%v, want ErrOutOfScope", cerr))
+				}
+				return nil
+			}
+			scoped, sc := scopeFor(sp)
+			if recOrder {
+				for _, tn := range treeNames {
+					if !scoped || slices.Contains(sc, tn) {
+						if n := activeTree[tn].Add(1); n != 1 {
+							recordViol(fmt.Errorf("concurrent overlapping execution on tree %q (active=%d)", tn, n))
+						}
+					}
+				}
+				defer func() {
+					for _, tn := range treeNames {
+						if !scoped || slices.Contains(sc, tn) {
+							activeTree[tn].Add(-1)
+						}
+					}
+				}()
+				orderMu.Lock()
+				for _, tn := range treeNames {
+					if !scoped || slices.Contains(sc, tn) {
+						treeOrder[tn] = append(treeOrder[tn], sp.idx)
+					}
+				}
+				orderMu.Unlock()
+			}
+			if sp.scopeKind == 6 || sp.behavior == 7 {
+				dynName := fmt.Sprintf("dyn_%d", sp.idx)
+				if scoped && !slices.Contains(sc, dynName) {
+					if _, cerr := tx.CreateTree(dynName, TreeConfig{}); !errors.Is(cerr, ErrOutOfScope) {
+						recordViol(fmt.Errorf("out-of-scope CreateTree(%s)=%v, want ErrOutOfScope", dynName, cerr))
+					}
+					return nil
+				}
+				dtr, cerr := tx.CreateTree(dynName, TreeConfig{})
+				if cerr != nil {
+					return cerr
+				}
+				if err := dtr.Put([]byte("dk"), fmt.Appendf(nil, "dv/%d", sp.idx)); err != nil {
+					return err
+				}
+				if sp.keyIdx%2 == 0 {
+					return tx.DropTree(dynName)
+				}
+				return nil
+			}
+			tr, err := tx.Tree(targetTree(sp.scopeKind))
+			if err != nil {
+				return err
+			}
+			k := fmt.Appendf(nil, "k/%d", sp.keyIdx)
+			v := fmt.Appendf(nil, "v/%d", sp.idx)
+			putScoped := func() error {
+				if sp.scopeKind == 3 {
+					tb, err := tx.Tree("b")
+					if err != nil {
+						return err
+					}
+					pa, _, err := tr.Get(k)
+					if err != nil {
+						return err
+					}
+					pb, _, err := tb.Get(k)
+					if err != nil {
+						return err
+					}
+					joint := fmt.Appendf(nil, "%s|a=%s|b=%s", v, pa, pb)
+					if err := tb.Put(k, joint); err != nil {
+						return err
+					}
+					return tr.Put(k, joint)
+				}
+				return tr.Put(k, v)
+			}
+			switch sp.behavior {
+			case 0:
+				return putScoped()
+			case 1:
+				if sp.scopeKind == 3 {
+					tb, err := tx.Tree("b")
+					if err != nil {
+						return err
+					}
+					if _, err := tb.Delete(k); err != nil {
+						return err
+					}
+				}
+				_, err := tr.Delete(k)
+				return err
+			case 2:
+				_ = tr.Put(k, []byte("rollback-err"))
+				if sp.scopeKind == 3 {
+					if tb, err := tx.Tree("b"); err == nil {
+						_ = tb.Put(k, []byte("rollback-err-b"))
+					}
+				}
+				return errAbort
+			case 3:
+				_ = tr.Put(k, []byte("rollback-panic"))
+				if sp.scopeKind == 3 {
+					if tb, err := tx.Tree("b"); err == nil {
+						_ = tb.Put(k, []byte("rollback-panic-b"))
+					}
+				}
+				panic("closure panic")
+			case 4:
+				if sp.scopeKind <= 3 {
+					other := "c"
+					if sp.scopeKind == 2 {
+						other = "a"
+					}
+					otr, err := tx.Tree(other)
+					if err != nil {
+						return err
+					}
+					if werr := otr.Put([]byte("bad"), []byte("bad")); !errors.Is(werr, ErrOutOfScope) {
+						recordViol(fmt.Errorf("out-of-scope Put=%v, want ErrOutOfScope", werr))
+					}
+				}
+				return putScoped()
+			case 6:
+				lo := fmt.Appendf(nil, "k/%d", min(sp.keyIdx, 3))
+				hi := fmt.Appendf(nil, "k/%d", max(sp.keyIdx, 5))
+				if sp.scopeKind == 3 {
+					tb, err := tx.Tree("b")
+					if err != nil {
+						return err
+					}
+					if err := tb.DeleteRange(lo, hi); err != nil {
+						return err
+					}
+				}
+				return tr.DeleteRange(lo, hi)
+			default:
+				n := 0
+				_ = tr.Load(func() ([]byte, []byte, bool, error) {
+					n++
+					if n == 1 {
+						return []byte("z"), []byte("1"), true, nil
+					}
+					return []byte("a"), []byte("2"), true, nil
+				})
+				return nil
+			}
+		}
+	}
+
+	release, stalled := stallCommitter(dbBatch)
+	defer func() {
+		release()
+		<-stalled
+	}()
+
+	waitWriteQ := func(want int) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for len(dbBatch.writeq) < want {
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for writeq len >= %d (got %d)", want, len(dbBatch.writeq))
+			}
+			runtime.Gosched()
+		}
+	}
+
+	batchCalls := make([]atomic.Int32, len(specs))
+	batchErrs := make([]error, len(specs))
+	batchPanics := make([]any, len(specs))
+	var wg sync.WaitGroup
+	for i, sp := range specs {
+		wg.Add(1)
+		go func(i int, sp batchEquivSpec) {
+			defer wg.Done()
+			defer func() {
+				if r := recover(); r != nil {
+					batchPanics[i] = r
+				}
+			}()
+			scoped, sc := scopeFor(sp)
+			fn := makeFn(sp, &batchCalls[i], true)
+			if scoped {
+				batchErrs[i] = dbBatch.UpdateScoped(sc, fn)
+			} else {
+				batchErrs[i] = dbBatch.Update(fn)
+			}
+		}(i, sp)
+		waitWriteQ(i + 1)
+	}
+	var ckptWG sync.WaitGroup
+	var ckptErr error
+	if withCheckpoint {
+		ckptWG.Add(1)
+		go func() {
+			defer ckptWG.Done()
+			ckptErr = dbBatch.Checkpoint()
+		}()
+		waitWriteQ(len(specs) + 1)
+	}
+	release()
+	<-stalled
+	wg.Wait()
+	ckptWG.Wait()
+	if ckptErr != nil {
+		t.Fatalf("co-batched Checkpoint failed: %v", ckptErr)
+	}
+	if contractViol != nil {
+		t.Fatal(contractViol)
+	}
+
+	serialCalls := make([]atomic.Int32, len(specs))
+	for i, sp := range specs {
+		if got := batchCalls[i].Load(); got != 1 {
+			t.Fatalf("closure %d ran %d times, want 1", i, got)
+		}
+		var serErr error
+		var serPanic any
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					serPanic = r
+				}
+			}()
+			scoped, sc := scopeFor(sp)
+			fn := makeFn(sp, &serialCalls[i], false)
+			if scoped {
+				serErr = dbSerial.UpdateScoped(sc, fn)
+			} else {
+				serErr = dbSerial.Update(fn)
+			}
+		}()
+		if got := serialCalls[i].Load(); got != 1 {
+			t.Fatalf("serial closure %d ran %d times, want 1", i, got)
+		}
+		if (batchPanics[i] != nil) != (serPanic != nil) {
+			t.Fatalf("closure %d panic mismatch: batch=%v serial=%v", i, batchPanics[i], serPanic)
+		}
+		if (batchErrs[i] != nil) != (serErr != nil) {
+			t.Fatalf("closure %d err mismatch: batch=%v serial=%v", i, batchErrs[i], serErr)
+		}
+	}
+	for tn, ord := range treeOrder {
+		if !slices.IsSorted(ord) {
+			t.Fatalf("tree %s intersecting arrival order violated: %v", tn, ord)
+		}
+	}
+	dump := func(d *DB) map[string]map[string]string {
+		out := map[string]map[string]string{}
+		if err := d.View(func(tx *Tx) error {
+			allNames, err := tx.Trees(nil, nil)
+			if err != nil {
+				return err
+			}
+			for _, tn := range allNames {
+				tr, err := tx.Tree(tn)
+				if err != nil {
+					return err
+				}
+				kv := map[string]string{}
+				c := tr.Cursor()
+				for ok := c.First(); ok; ok = c.Next() {
+					v, err := c.Value()
+					if err != nil {
+						return err
+					}
+					kv[string(c.Key())] = string(v)
+				}
+				if err := c.Err(); err != nil {
+					return err
+				}
+				out[tn] = kv
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	if bState, sState := dump(dbBatch), dump(dbSerial); !maps.EqualFunc(bState, sState, maps.Equal) {
+		t.Fatalf("batch vs serial state diverged: batch=%v serial=%v", bState, sState)
+	}
 }
 
 // TestDBContractBoundaryTable pins PrefixEnd, Options & TreeConfig validation,

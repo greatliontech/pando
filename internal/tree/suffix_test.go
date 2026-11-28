@@ -113,11 +113,7 @@ func checkBounds(t *testing.T, tr *Tree, w int) {
 // batch, across plain and buffered layout families.
 func TestSuffixBoundsCover(t *testing.T) {
 	const w = 12
-	cases := append(layoutCases(),
-		layoutCase{"ivl-buf", node.LeafInterleaved{}, node.BranchBuffered{}},
-		layoutCase{"seg-buf", node.LeafSegregated{}, node.BranchBuffered{}},
-	)
-	for _, lc := range cases {
+	for _, lc := range allTreeLayouts() {
 		t.Run(lc.name, func(t *testing.T) {
 			rng := rand.New(rand.NewPCG(0xABBA, 77))
 			cfg := node.Config{PageSize: 4096, GroupTarget: 16, SuffixWidth: w, BufferFence: true, SpillDepth: 1}

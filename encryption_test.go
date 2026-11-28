@@ -641,11 +641,7 @@ func FuzzEncryptedTamperAndTransplantVerdicts(f *testing.F) {
 	key2 := bytes.Repeat([]byte{0xc2}, 32)
 
 	// Build two golden encrypted stores once outside f.Fuzz for fast cloning.
-	baseDir, err := os.MkdirTemp("", "pando-fuzz-enc-*")
-	if err != nil {
-		f.Fatal(err)
-	}
-	f.Cleanup(func() { _ = os.RemoveAll(baseDir) })
+	baseDir := f.TempDir()
 
 	buildGolden := func(name string, k []byte) []byte {
 		p := filepath.Join(baseDir, name)
@@ -776,7 +772,7 @@ func FuzzEncryptedTamperAndTransplantVerdicts(f *testing.F) {
 		})
 		checkVerdict("Update", uerr)
 
-		_ = db.View(func(tx *Tx) error {
+		verr := db.View(func(tx *Tx) error {
 			tr, err := tx.Tree("t")
 			if err != nil {
 				checkVerdict("Tree", err)
@@ -791,6 +787,7 @@ func FuzzEncryptedTamperAndTransplantVerdicts(f *testing.F) {
 			checkVerdict("Cursor", c.Err())
 			return nil
 		})
+		checkVerdict("View", verr)
 		rep, serr := db.Scrub()
 		checkVerdict("Scrub", serr)
 		for _, flt := range rep.Faults {

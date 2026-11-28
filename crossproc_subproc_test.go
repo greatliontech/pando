@@ -8,11 +8,11 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
+
+	"github.com/greatliontech/pando/internal/pager"
 )
 
 // TestCrossProcessSubprocessSIGKILLRecovery spawns real OS child processes to
@@ -50,54 +50,22 @@ func TestCrossProcessSubprocessSIGKILLRecovery(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = db.Close() })
 
-	startHelper := func(mode string) (*exec.Cmd, *os.File, *bufio.Reader) {
+	startHelper := func(mode string) *testSubproc {
 		t.Helper()
-		cmd := exec.Command(os.Args[0], "-test.run=^TestHelperCrossProcessWorker$")
-		cmd.Env = append(os.Environ(),
+		return startTestSubproc(t, "^TestHelperCrossProcessWorker$",
 			"PANDO_CP_HELPER_PATH="+path,
 			"PANDO_CP_HELPER_MODE="+mode,
 		)
-		inR, inW, err := os.Pipe()
-		if err != nil {
-			t.Fatal(err)
-		}
-		outR, outW, err := os.Pipe()
-		if err != nil {
-			_ = inR.Close()
-			_ = inW.Close()
-			t.Fatal(err)
-		}
-		cmd.Stdin = inR
-		cmd.Stdout = outW
-		cmd.Stderr = os.Stderr
-		if err := cmd.Start(); err != nil {
-			_ = inR.Close()
-			_ = inW.Close()
-			_ = outR.Close()
-			_ = outW.Close()
-			t.Fatalf("start helper %s: %v", mode, err)
-		}
-		_ = inR.Close()
-		_ = outW.Close()
-		t.Cleanup(func() {
-			_ = inW.Close()
-			_ = outR.Close()
-			if cmd.Process != nil {
-				_ = cmd.Process.Kill()
-				_ = cmd.Wait()
-			}
-		})
-		return cmd, inW, bufio.NewReader(outR)
 	}
 
 	// 1. Two reader subprocesses each hold 1 Snapshot at Seq=1 (filling MaxReaders=2).
-	cmdR1, _, outR1 := startHelper("hold-reader")
-	if line, err := outR1.ReadString('\n'); err != nil || strings.TrimSpace(line) != "reader-held" {
-		t.Fatalf("reader 1 ready = (%q, %v)", line, err)
+	subR1 := startHelper("hold-reader")
+	if got := subR1.ReadLine(t); got != "reader-held" {
+		t.Fatalf("reader 1 ready = %q, want reader-held", got)
 	}
-	cmdR2, inR2, outR2 := startHelper("hold-reader")
-	if line, err := outR2.ReadString('\n'); err != nil || strings.TrimSpace(line) != "reader-held" {
-		t.Fatalf("reader 2 ready = (%q, %v)", line, err)
+	subR2 := startHelper("hold-reader")
+	if got := subR2.ReadLine(t); got != "reader-held" {
+		t.Fatalf("reader 2 ready = %q, want reader-held", got)
 	}
 
 	// All 2 reader slots are held by OS child processes -> parent View returns ErrReadersFull,
@@ -107,10 +75,10 @@ func TestCrossProcessSubprocessSIGKILLRecovery(t *testing.T) {
 	}
 
 	// SIGKILL child reader 1 without Close()!
-	if err := cmdR1.Process.Kill(); err != nil {
+	if err := subR1.Cmd.Process.Kill(); err != nil {
 		t.Fatalf("kill reader 1: %v", err)
 	}
-	_ = cmdR1.Wait()
+	_ = subR1.Cmd.Wait()
 
 	// Bounded retry for kernel fd/mmap teardown to release child 1's reader-slot lock.
 	reapDeadline := time.Now().Add(5 * time.Second)
@@ -152,13 +120,13 @@ func TestCrossProcessSubprocessSIGKILLRecovery(t *testing.T) {
 	}
 
 	// Signal surviving child reader 2 to verify its pinned Seq=1 Snapshot and exit cleanly!
-	if _, err := inR2.Write([]byte("verify\n")); err != nil {
+	if _, err := subR2.Stdin.Write([]byte("verify\n")); err != nil {
 		t.Fatalf("signal reader 2: %v", err)
 	}
-	if line, err := outR2.ReadString('\n'); err != nil || strings.TrimSpace(line) != "verified-ok" {
-		t.Fatalf("surviving reader 2 verify = (%q, %v), want verified-ok", line, err)
+	if got := subR2.ReadLine(t); got != "verified-ok" {
+		t.Fatalf("surviving reader 2 verify = %q, want verified-ok", got)
 	}
-	if err := cmdR2.Wait(); err != nil {
+	if err := subR2.Cmd.Wait(); err != nil {
 		t.Fatalf("reader 2 exit: %v", err)
 	}
 
@@ -171,7 +139,7 @@ func TestCrossProcessSubprocessSIGKILLRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	cmdW, _, outW := startHelper("commit-then-hold-writer")
+	subW := startHelper("commit-then-hold-writer")
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	wokeSeq, err := db.WaitCommit(ctx, curSeq)
 	cancel()
@@ -179,21 +147,21 @@ func TestCrossProcessSubprocessSIGKILLRecovery(t *testing.T) {
 		t.Fatalf("parent WaitCommit across subprocess writer = (%d, %v), want > %d", wokeSeq, err, curSeq)
 	}
 
-	if line, err := outW.ReadString('\n'); err != nil || strings.TrimSpace(line) != "writer-holding" {
-		t.Fatalf("writer subprocess status = (%q, %v), want writer-holding", line, err)
+	if got := subW.ReadLine(t); got != "writer-holding" {
+		t.Fatalf("writer subprocess status = %q, want writer-holding", got)
 	}
-	if err := cmdW.Process.Kill(); err != nil {
+	if err := subW.Cmd.Process.Kill(); err != nil {
 		t.Fatalf("kill writer subprocess: %v", err)
 	}
-	_ = cmdW.Wait()
+	_ = subW.Cmd.Wait()
 
-	// Confirm the killed writer left ShrinkSeq odd at [40:44] of <path>.lock,
+	// Confirm the killed writer left ShrinkSeq odd in <path>.lock,
 	// then verify a reader View heals odd ShrinkSeq before any writer runs!
 	lockRaw, err := os.ReadFile(path + ".lock")
-	if err != nil || len(lockRaw) < 48 {
+	if err != nil || len(lockRaw) < pager.CoordHeaderSize {
 		t.Fatalf("read <path>.lock after writer SIGKILL: len=%d err=%v", len(lockRaw), err)
 	}
-	if preHeal := binary.NativeEndian.Uint32(lockRaw[40:44]); preHeal&1 == 0 {
+	if preHeal := binary.NativeEndian.Uint32(lockRaw[pager.CoordShrinkSeqOffset : pager.CoordShrinkSeqOffset+4]); preHeal&1 == 0 {
 		t.Fatalf("ShrinkSeq right after writer SIGKILL = %d, want odd", preHeal)
 	}
 	if err := db.View(func(tx *Tx) error {
@@ -213,10 +181,10 @@ func TestCrossProcessSubprocessSIGKILLRecovery(t *testing.T) {
 		t.Fatalf("parent View healing odd ShrinkSeq after writer SIGKILL: %v", err)
 	}
 	lockRaw, err = os.ReadFile(path + ".lock")
-	if err != nil || len(lockRaw) < 48 {
+	if err != nil || len(lockRaw) < pager.CoordHeaderSize {
 		t.Fatalf("re-read <path>.lock after View heal: len=%d err=%v", len(lockRaw), err)
 	}
-	if postHeal := binary.NativeEndian.Uint32(lockRaw[40:44]); postHeal&1 != 0 || postHeal == 0 {
+	if postHeal := binary.NativeEndian.Uint32(lockRaw[pager.CoordShrinkSeqOffset : pager.CoordShrinkSeqOffset+4]); postHeal&1 != 0 || postHeal == 0 {
 		t.Fatalf("ShrinkSeq after reader View heal = %d, want non-zero even", postHeal)
 	}
 

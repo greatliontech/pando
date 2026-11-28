@@ -45,6 +45,10 @@ func checkOracle(t *testing.T, tr *Tree, oracle map[string]string, rng *rand.Ran
 			}
 			t.Fatalf("merged scan diverges at %d: cursor %q oracle %q", i, c.Key(), got)
 		}
+		v, verr := c.Value()
+		if verr != nil || string(v) != oracle[keys[i]] {
+			t.Fatalf("merged scan value(%q) = (%q, %v), want %q", keys[i], v, verr, oracle[keys[i]])
+		}
 		i++
 	}
 	if c.Err() != nil || i != len(keys) {
@@ -77,7 +81,7 @@ func rangeOracle(oracle map[string]string, lo, hi []byte) {
 // every state verified structurally (walk order, uniform depth, Get,
 // bounds) and the drained pager audited for conservation.
 func TestDeleteRangeDifferential(t *testing.T) {
-	for _, lc := range loadLayouts() {
+	for _, lc := range allTreeLayouts() {
 		for _, sh := range shapes() {
 			t.Run(lc.name+"/"+sh.name, func(t *testing.T) {
 				rng := rand.New(rand.NewPCG(0xDE1E, uint64(len(lc.name)*7+len(sh.name))))
@@ -686,7 +690,7 @@ func TestRangeDeleteChainConservation(t *testing.T) {
 	rng := rand.New(rand.NewPCG(0xDE1E, 7))
 	for i := 0; i < 9000; i++ {
 		k := fmt.Appendf(nil, "post/%016x", rng.Uint64())
-		if err := tr.Put(k, bytesOf(48, 0xC3)); err != nil {
+		if err := tr.Put(k, bytes.Repeat([]byte{0xC3}, 48)); err != nil {
 			t.Fatal(err)
 		}
 	}

@@ -3,6 +3,7 @@ package node
 import (
 	"bytes"
 	"fmt"
+	"runtime"
 	"testing"
 )
 
@@ -12,9 +13,6 @@ import (
 // Decision-grade numbers come from the quiet-box protocol (one session,
 // pinned core, count>=6, benchstat); cross-run absolutes are not
 // comparable.
-
-// Sink defeats dead-code elimination.
-var Sink uint64
 
 type benchFixture struct {
 	cfg  *Config
@@ -55,13 +53,15 @@ func benchForAll(b *testing.B, fn func(b *testing.B, l leaf, f benchFixture)) {
 func BenchmarkSearchHit(b *testing.B) {
 	benchForAll(b, func(b *testing.B, l leaf, f benchFixture) {
 		var kb []byte
+		var sink uint64
 		for i := 0; b.Loop(); i++ {
 			v, _, _, ok, _ := l.Search(f.cfg, f.page, f.keys[i%len(f.keys)], &kb, nil)
 			if !ok {
 				b.Fatal("miss on resident key")
 			}
-			Sink += uint64(len(v))
+			sink += uint64(len(v))
 		}
+		runtime.KeepAlive(sink)
 	})
 }
 
@@ -81,11 +81,14 @@ func BenchmarkSearchMiss(b *testing.B) {
 func BenchmarkDecodeKeys(b *testing.B) {
 	benchForAll(b, func(b *testing.B, l leaf, f benchFixture) {
 		var kb []byte
-		for b.Loop() {
-			l.DecodeAll(f.cfg, f.page, &kb, func(k, v []byte, ke *KeyExtentRef, ve *ExtentRef) {
-				Sink += uint64(len(k)) + uint64(k[0])
-			})
+		var sink uint64
+		visit := func(k, v []byte, ke *KeyExtentRef, ve *ExtentRef) {
+			sink += uint64(len(k)) + uint64(k[0])
 		}
+		for b.Loop() {
+			l.DecodeAll(f.cfg, f.page, &kb, visit)
+		}
+		runtime.KeepAlive(sink)
 	})
 }
 
@@ -93,14 +96,17 @@ func BenchmarkDecodeKeys(b *testing.B) {
 func BenchmarkScan(b *testing.B) {
 	benchForAll(b, func(b *testing.B, l leaf, f benchFixture) {
 		var kb []byte
-		for b.Loop() {
-			l.DecodeAll(f.cfg, f.page, &kb, func(k, v []byte, ke *KeyExtentRef, ve *ExtentRef) {
-				Sink += uint64(len(k)) + uint64(k[0])
-				if len(v) > 0 {
-					Sink += uint64(v[0]) + uint64(v[len(v)-1])
-				}
-			})
+		var sink uint64
+		visit := func(k, v []byte, ke *KeyExtentRef, ve *ExtentRef) {
+			sink += uint64(len(k)) + uint64(k[0])
+			if len(v) > 0 {
+				sink += uint64(v[0]) + uint64(v[len(v)-1])
+			}
 		}
+		for b.Loop() {
+			l.DecodeAll(f.cfg, f.page, &kb, visit)
+		}
+		runtime.KeepAlive(sink)
 	})
 }
 
@@ -170,10 +176,12 @@ func BenchmarkBranchDescend(b *testing.B) {
 			r := rnd(13)
 			r.Shuffle(len(keys), func(i, j int) { keys[i], keys[j] = keys[j], keys[i] })
 			b.Run(c.Name+"/"+branchName(l), func(b *testing.B) {
+				var sink uint64
 				for i := 0; b.Loop(); i++ {
 					id, _ := l.Descend(cfg, page, keys[i%len(keys)], nil)
-					Sink += uint64(id)
+					sink += uint64(id)
 				}
+				runtime.KeepAlive(sink)
 			})
 		}
 	}
@@ -200,21 +208,27 @@ func BenchmarkBranchDecode(b *testing.B) {
 			if n < 8 {
 				b.Fatalf("only %d separators fit", n)
 			}
-			var kb []byte
 			b.Run("all/"+c.Name+"/"+branchName(l), func(b *testing.B) {
+				var kb []byte
+				var sink uint64
+				visit := func(s Sep) {
+					sink += uint64(s.Ptr) + uint64(len(s.Key))
+				}
 				b.ReportAllocs()
 				for b.Loop() {
-					l.DecodeAll(cfg, page, &kb, func(s Sep) {
-						Sink += uint64(s.Ptr) + uint64(len(s.Key))
-					})
+					l.DecodeAll(cfg, page, &kb, visit)
 				}
+				runtime.KeepAlive(sink)
 			})
 			b.Run("at/"+c.Name+"/"+branchName(l), func(b *testing.B) {
+				var kb []byte
+				var sink uint64
 				b.ReportAllocs()
 				for i := 0; b.Loop(); i++ {
 					s, _ := l.SepAt(cfg, page, i%n, &kb)
-					Sink += uint64(s.Ptr) + uint64(len(s.Key))
+					sink += uint64(s.Ptr) + uint64(len(s.Key))
 				}
+				runtime.KeepAlive(sink)
 			})
 		}
 	}
@@ -234,13 +248,16 @@ func BenchmarkBufferAppendDrain(b *testing.B) {
 			b.Fatal("build failed")
 		}
 		b.Run(cfgName(cfg), func(b *testing.B) {
+			var sink uint64
+			drain := func(m Msg) { sink += uint64(len(m.Key)) }
 			j := 0
 			for b.Loop() {
 				if ok, _ := l.AppendMessage(cfg, page, msgs[j%len(msgs)]); !ok {
-					l.DrainBuffer(cfg, page, func(m Msg) { Sink += uint64(len(m.Key)) })
+					l.DrainBuffer(cfg, page, drain)
 				}
 				j++
 			}
+			runtime.KeepAlive(sink)
 		})
 	}
 }
@@ -318,13 +335,15 @@ func BenchmarkDispatch(b *testing.B) {
 		for _, m := range modes {
 			b.Run(c.Name+"/"+m.name, func(b *testing.B) {
 				var kb []byte
+				var sink uint64
 				for i := 0; b.Loop(); i++ {
 					v, _, _, ok := m.fn(f.cfg, f.page, f.keys[i%len(f.keys)], &kb)
 					if !ok {
 						b.Fatal("miss")
 					}
-					Sink += uint64(len(v))
+					sink += uint64(len(v))
 				}
+				runtime.KeepAlive(sink)
 			})
 		}
 	}
@@ -376,17 +395,20 @@ func BenchmarkSidecarSpillDrain(b *testing.B) {
 		b.Fatal("link refused")
 	}
 	sc := &Scratch{}
+	var sink uint64
+	drain := func(m Msg) { sink += uint64(len(m.Key)) }
 	j := 0
 	for b.Loop() {
 		m := msgs[j%len(msgs)]
 		if !appendMessage(l, cfg, page, m) && !spillMessage(l, cfg, page, side, sc, m) {
-			l.DrainSpilled(cfg, page, side, sc, func(m Msg) { Sink += uint64(len(m.Key)) })
+			l.DrainSpilled(cfg, page, side, sc, drain)
 			if !appendMessage(l, cfg, page, m) {
 				b.Fatal("append after drain refused")
 			}
 		}
 		j++
 	}
+	runtime.KeepAlive(sink)
 }
 
 // BenchmarkMergedRun is the tree's merged view over a page and its
@@ -403,12 +425,14 @@ func BenchmarkMergedRun(b *testing.B) {
 			sc := &Scratch{}
 			page, chain := buildMergedRunFixture(b, cfg, sc, depth, 40000, func(Msg, bool) {})
 			var out []Msg
+			var sink uint64
 			b.ReportAllocs()
 			b.ResetTimer()
 			for b.Loop() {
 				out = mergedRun(l, cfg, page, chain, sc, out[:0])
-				Sink += uint64(len(out))
+				sink += uint64(len(out))
 			}
+			runtime.KeepAlive(sink)
 		})
 	}
 }
@@ -423,9 +447,11 @@ func BenchmarkBranchBuild(b *testing.B) {
 			cfg := testConfig(0)
 			page := make([]byte, cfg.PageSize)
 			b.Run(c.Name+"/"+branchName(l), func(b *testing.B) {
+				var sink uint64
 				for b.Loop() {
-					Sink += uint64(l.Build(cfg, page, c.Seps, 1))
+					sink += uint64(l.Build(cfg, page, c.Seps, 1))
 				}
+				runtime.KeepAlive(sink)
 			})
 		}
 	}

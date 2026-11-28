@@ -68,9 +68,8 @@ func seedMaint(t *testing.T, db *DB, trees, n int) map[string]map[string]string 
 	return oracle
 }
 
-func checkOracle(t *testing.T, db *DB, oracle map[string]map[string]string) {
-	t.Helper()
-	if err := db.View(func(tx *Tx) error {
+func verifyOracle(db *DB, oracle map[string]map[string]string) error {
+	return db.View(func(tx *Tx) error {
 		for name, m := range oracle {
 			tr, err := tx.Tree(name)
 			if err != nil {
@@ -79,12 +78,17 @@ func checkOracle(t *testing.T, db *DB, oracle map[string]map[string]string) {
 			for k, want := range m {
 				v, ok, err := tr.Get([]byte(k))
 				if err != nil || !ok || string(v) != want {
-					return fmt.Errorf("%s/%s = %v,%v,%v", name, k, ok, err, len(v))
+					return fmt.Errorf("%s/%s = %v,%v,%d", name, k, ok, err, len(v))
 				}
 			}
 		}
 		return nil
-	}); err != nil {
+	})
+}
+
+func checkOracle(t *testing.T, db *DB, oracle map[string]map[string]string) {
+	t.Helper()
+	if err := verifyOracle(db, oracle); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -528,73 +532,47 @@ func TestSweepSharesBatch(t *testing.T) {
 	db, _ := openTemp(t, Options{})
 	defer db.Close()
 	oracle := seedMaint(t, db, 1, 400)
-	for attempt := 0; attempt < 20; attempt++ {
-		batches := db.Stats().Batches
-		slowStarted := make(chan struct{})
-		var wg sync.WaitGroup
-		wg.Add(3)
-		go func() {
-			defer wg.Done()
-			_ = db.Update(func(tx *Tx) error {
-				close(slowStarted)
-				time.Sleep(100 * time.Millisecond)
-				return nil
-			})
-		}()
-		<-slowStarted
-		var swept int
-		go func() { // co-batched writer: allocates AND retires in the batch
-			defer wg.Done()
-			if err := db.Update(func(tx *Tx) error {
+	var swept int
+	runCoBatched(t, db, []func() error{
+		func() error { // co-batched writer: allocates AND retires in the batch ahead of SweepLeaked
+			return db.Update(func(tx *Tx) error {
 				tr, err := tx.Tree("t0")
 				if err != nil {
 					return err
 				}
 				for i := 0; i < 200; i++ {
 					k := fmt.Sprintf("mix/%06d", i)
-					if err := tr.Put([]byte(k), []byte(fmt.Sprintf("mv%d/%d", attempt, i))); err != nil {
+					if err := tr.Put([]byte(k), []byte(fmt.Sprintf("mv/%d", i))); err != nil {
 						return err
 					}
-					oracle["t0"][k] = fmt.Sprintf("mv%d/%d", attempt, i)
+					oracle["t0"][k] = fmt.Sprintf("mv/%d", i)
 				}
 				return nil
-			}); err != nil {
-				t.Error(err)
-			}
-		}()
-		time.Sleep(20 * time.Millisecond) // writer enqueues before the sweep
-		go func() {
-			defer wg.Done()
+			})
+		},
+		func() error {
 			var err error
 			swept, err = db.SweepLeaked()
-			if err != nil {
-				t.Error(err)
-			}
-		}()
-		wg.Wait()
-		if db.Stats().Batches-batches > 2 {
-			continue // the writer and the sweep split; retry
-		}
-		if swept != 0 {
-			t.Fatalf("co-batched sweep reclaimed %d pages of the batch's own work", swept)
-		}
-		// Churn past the floor so a wrongly-listed live page would be
-		// reused and the loss become visible, then verify everything.
-		for r := 0; r < 5; r++ {
-			if err := db.Update(func(tx *Tx) error {
-				tr, err := tx.Tree("t0")
-				if err != nil {
-					return err
-				}
-				return tr.Put([]byte(fmt.Sprintf("churn/%d", r)), []byte("x"))
-			}); err != nil {
-				t.Fatal(err)
-			}
-		}
-		checkOracle(t, db, oracle)
-		return
+			return err
+		},
+	})
+	if swept != 0 {
+		t.Fatalf("co-batched sweep reclaimed %d pages of the batch's own work", swept)
 	}
-	t.Fatal("sweep never co-batched with the writer in 20 attempts")
+	// Churn past the floor so a wrongly-listed live page would be
+	// reused and the loss become visible, then verify everything.
+	for r := 0; r < 5; r++ {
+		if err := db.Update(func(tx *Tx) error {
+			tr, err := tx.Tree("t0")
+			if err != nil {
+				return err
+			}
+			return tr.Put([]byte(fmt.Sprintf("churn/%d", r)), []byte("x"))
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	checkOracle(t, db, oracle)
 }
 
 // TestCompactReleaseAnchored: in anchored sync the release rides the

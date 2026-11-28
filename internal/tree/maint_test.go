@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"slices"
 	"testing"
 
 	"github.com/greatliontech/pando/internal/node"
@@ -29,7 +30,7 @@ func maintShape(t *testing.T, cfg node.Config, lc layoutCase, n int) (*Tree, *me
 			k = fmt.Sprintf("bigv/%06d", i)
 			v = fmt.Sprintf("V%d/", i) + string(make([]byte, 900+rng.IntN(4000)))
 		case 2: // key extent
-			k = fmt.Sprintf("bigk/%06d/", i) + string(bytesOf(120, byte(i)))
+			k = fmt.Sprintf("bigk/%06d/", i) + string(bytes.Repeat([]byte{byte(i)}, 120))
 			v = fmt.Sprintf("kv%d", i)
 		case 3:
 			k = fmt.Sprintf("mix/%08x", rng.Uint32())
@@ -39,7 +40,7 @@ func maintShape(t *testing.T, cfg node.Config, lc layoutCase, n int) (*Tree, *me
 			// cannot shorten these separators below the prefix, so
 			// branches carry extent-backed separator keys — the branch
 			// remap path's only trigger.
-			k = "deep/" + string(bytesOf(100, 0x5A)) + fmt.Sprintf("/%06d", i)
+			k = "deep/" + string(bytes.Repeat([]byte{0x5A}, 100)) + fmt.Sprintf("/%06d", i)
 			v = fmt.Sprintf("d%d", i)
 		}
 		if err := tr.Put([]byte(k), []byte(v)); err != nil {
@@ -64,28 +65,14 @@ func maintShape(t *testing.T, cfg node.Config, lc layoutCase, n int) (*Tree, *me
 	return NewWriter(cfg, lc.leaf, lc.branch, tr.Root(), m, nil), m, oracle
 }
 
-// maintLayouts is layoutCases plus the buffered branch (with sidecar
-// policy, so sidecar pages join the walks).
-func maintLayouts() []layoutCase {
-	return append(layoutCases(), layoutCase{"ivl-buffered", node.LeafInterleaved{}, node.BranchBuffered{}})
-}
-
-func bytesOf(n int, b byte) []byte {
-	out := make([]byte, n)
-	for i := range out {
-		out[i] = b
-	}
-	return out
-}
-
 // TestReachMatchesAudit: the production reachable walk visits exactly
 // the audit walk's set — node pages, both extent classes, and sidecar
 // pages — with correct run page counts.
 func TestReachMatchesAudit(t *testing.T) {
-	for _, lc := range maintLayouts() {
+	for _, lc := range allTreeLayouts() {
 		t.Run(lc.name, func(t *testing.T) {
 			cfg := node.Config{PageSize: 4096, GroupTarget: 16, InlineT: 64}
-			if lc.name == "ivl-buffered" {
+			if _, ok := lc.branch.(node.BranchBuffered); ok {
 				cfg.SpillDepth = 3
 			}
 			tr, _, _ := maintShape(t, cfg, lc, 3000)
@@ -119,10 +106,10 @@ func TestReachMatchesAudit(t *testing.T) {
 // above-bound reachable pages (retired once each), preserves every
 // key and value, and leaves the tree structurally sound.
 func TestRelocateContent(t *testing.T) {
-	for _, lc := range maintLayouts() {
+	for _, lc := range allTreeLayouts() {
 		t.Run(lc.name, func(t *testing.T) {
 			cfg := node.Config{PageSize: 4096, GroupTarget: 16, InlineT: 64}
-			if lc.name == "ivl-buffered" {
+			if _, ok := lc.branch.(node.BranchBuffered); ok {
 				cfg.SpillDepth = 3
 			}
 			tr, m, oracle := maintShape(t, cfg, lc, 3000)
@@ -219,10 +206,10 @@ func (w *licensedWriter) Shadow(id node.UnitID, n int) (node.UnitID, []byte, err
 // unwind family (frame-state propagation, ancestor reservation, the
 // sidecar double-placement pre-flight).
 func TestRelocatePartialSteps(t *testing.T) {
-	for _, lc := range maintLayouts() {
+	for _, lc := range allTreeLayouts() {
 		t.Run(lc.name, func(t *testing.T) {
 			cfg := node.Config{PageSize: 4096, GroupTarget: 16, InlineT: 64}
-			if lc.name == "ivl-buffered" {
+			if _, ok := lc.branch.(node.BranchBuffered); ok {
 				cfg.SpillDepth = 3
 			}
 			tr, m, oracle := maintShape(t, cfg, lc, 3000)
@@ -330,23 +317,11 @@ func TestVisitDepthGuard(t *testing.T) {
 // resume path degrades to re-walking a subtree without error or
 // corruption. Space refusals must pause WITH a position (losing it
 // restores the whole-tree re-walk the circuit design removes).
-func slicesEq(a, b []int) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
-}
-
 func TestRelocateCircuitSlices(t *testing.T) {
-	for _, lc := range maintLayouts() {
+	for _, lc := range allTreeLayouts() {
 		t.Run(lc.name, func(t *testing.T) {
 			cfg := node.Config{PageSize: 4096, GroupTarget: 16, InlineT: 64}
-			if lc.name == "ivl-buffered" {
+			if _, ok := lc.branch.(node.BranchBuffered); ok {
 				cfg.SpillDepth = 3
 			}
 			// The single-walk comparator on an identical fixture:
@@ -383,34 +358,34 @@ func TestRelocateCircuitSlices(t *testing.T) {
 			grant := func(n, _, _ int) bool { lw.licensed += n; return true }
 
 			var resume []int
-			sumVisited, slices := 0, 0
+			sumVisited, nSlices := 0, 0
 			for {
-				slices++
-				if slices > 500 {
+				nSlices++
+				if nSlices > 500 {
 					t.Fatal("500 slices without completing — the resume machinery is not progressing")
 				}
 				_, visited, paused, done, err := tr.RelocateCircuitSlice(wins, 1<<30, 25, resume, grant, nil)
 				if err != nil {
-					t.Fatalf("slice %d: %v", slices, err)
+					t.Fatalf("slice %d: %v", nSlices, err)
 				}
 				sumVisited += visited
 				// Content audit after EVERY slice.
 				for k, want := range oracle {
 					v, ok, err := tr.Get([]byte(k))
 					if err != nil || !ok || string(v) != want {
-						t.Fatalf("slice %d: %q = %q,%v,%v want %q", slices, k, v, ok, err, want)
+						t.Fatalf("slice %d: %q = %q,%v,%v want %q", nSlices, k, v, ok, err, want)
 					}
 				}
 				if done {
 					break
 				}
 				if paused == nil {
-					t.Fatalf("slice %d paused without a position — the next slice re-walks the whole tree", slices)
+					t.Fatalf("slice %d paused without a position — the next slice re-walks the whole tree", nSlices)
 				}
 				resume = paused
 			}
 			if sumVisited != singleVisited {
-				t.Fatalf("slices visited %d nodes across %d slices; the single walk visits %d — seek frames recount or skip", sumVisited, slices, singleVisited)
+				t.Fatalf("slices visited %d nodes across %d slices; the single walk visits %d — seek frames recount or skip", sumVisited, nSlices, singleVisited)
 			}
 			after := reachable(t, tr)
 			for id := range after {
@@ -488,7 +463,7 @@ func TestRelocateCircuitSlices(t *testing.T) {
 				if p2 == nil {
 					t.Fatalf("wedge slice %d lost its position", i)
 				}
-				if i > 0 && !slicesEq(p2, pw) {
+				if i > 0 && !slices.Equal(p2, pw) {
 					t.Fatalf("wedge slice %d paused at %v, prior %v — position drifts", i, p2, pw)
 				}
 				pw = p2
@@ -823,7 +798,7 @@ func TestRelocateCircuitSliceGateCacheInvalidationAndPoison(t *testing.T) {
 	// 3-unit extent run is relocated and remapped).
 	m2 := newMemPager()
 	tr2 := NewWriter(cfg, node.LeafInterleaved{}, node.BranchSegregated{}, 0, m2, nil)
-	bigVal := string(bytesOf(9000, 'E')) // 3-unit overflow extent (head + 3 followers = 4 units total)
+	bigVal := string(bytes.Repeat([]byte{'E'}, 9000)) // 3-unit overflow extent (head + 3 followers = 4 units total)
 	if err := tr2.Put([]byte("ext-k"), []byte(bigVal)); err != nil {
 		t.Fatal(err)
 	}
@@ -1026,7 +1001,7 @@ func TestRelocateAndUpsertSurfaceParkedExtentRetirementFault(t *testing.T) {
 		m := newMemPager()
 		hp := &allocHookPager{memPager: m}
 		tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchSegregated{}, 0, hp, nil)
-		val := bytesOf(9000, 'R') // 1 head + 3 followers = 4 units
+		val := bytes.Repeat([]byte{'R'}, 9000) // 1 head + 3 followers = 4 units
 		if err := tr.Put([]byte("ext-a"), val); err != nil {
 			t.Fatal(err)
 		}
@@ -1067,7 +1042,7 @@ func TestRelocateAndUpsertSurfaceParkedExtentRetirementFault(t *testing.T) {
 		cfg := node.Config{PageSize: 4096, GroupTarget: 16, Checksums: true}
 		m := newMemPager()
 		tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchPlain{}, 0, m, nil)
-		val := bytesOf(9000, 'U')
+		val := bytes.Repeat([]byte{'U'}, 9000)
 		if err := tr.Put([]byte("k"), val); err != nil {
 			t.Fatal(err)
 		}

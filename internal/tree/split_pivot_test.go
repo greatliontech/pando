@@ -29,7 +29,7 @@ func leafPivotForTest(t *Tree, cfg *node.Config, ents []node.Entry, lcps []int, 
 // choose a pivot whose right half did not build (put 2070 of 5989).
 func TestSplitPivotBuildsUnderShuffledPuts(t *testing.T) {
 	var lc layoutCase
-	for _, c := range loadLayouts() {
+	for _, c := range allTreeLayouts() {
 		if c.name == "ivl-segb" {
 			lc = c
 		}
@@ -263,12 +263,7 @@ func TestTreeDerivesThresholdFromItsLayouts(t *testing.T) {
 	derive := func(l Leaf, b Branch) int {
 		return node.DeriveInlineT(&node.Config{PageSize: 65536, GroupTarget: 16, LeafType: l.Type(), BranchType: b.Type()})
 	}
-	for _, lc := range []layoutCase{
-		{"ivl-plain", node.LeafInterleaved{}, node.BranchPlain{}},
-		{"seg-plain", node.LeafSegregated{}, node.BranchPlain{}},
-		{"ivl-segb", node.LeafInterleaved{}, node.BranchSegregated{}},
-		{"ivl-buffered", node.LeafInterleaved{}, node.BranchBuffered{}},
-	} {
+	for _, lc := range allTreeLayouts() {
 		for _, named := range []node.Config{
 			{PageSize: 65536, GroupTarget: 16},
 			{PageSize: 65536, GroupTarget: 16, LeafType: node.PageLeafSegregated, BranchType: node.PageBranchSegBase},

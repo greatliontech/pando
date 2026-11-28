@@ -68,6 +68,7 @@ func closeWithQueuedUpdates(t *testing.T) {
 	db, _ := openTemp(t, Options{})
 	const queued = 16
 	release, stalled := stallCommitter(db)
+	defer release()
 	results := make(chan error, queued)
 	for i := 0; i < queued; i++ {
 		go func() { results <- db.Update(func(*Tx) error { return nil }) }()
@@ -168,6 +169,9 @@ func TestCloseWaitsForViews(t *testing.T) {
 	}
 	inView := make(chan struct{})
 	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseView := func() { releaseOnce.Do(func() { close(release) }) }
+	defer releaseView()
 	viewDone := make(chan struct{})
 	go func() {
 		defer close(viewDone)
@@ -208,7 +212,7 @@ func TestCloseWaitsForViews(t *testing.T) {
 			t.Fatalf("View under pending Close = %v, want ErrClosed", err)
 		}
 	}
-	close(release)
+	releaseView()
 	<-viewDone
 	select {
 	case <-closed:
@@ -227,6 +231,7 @@ func TestCloseWaitsForViews(t *testing.T) {
 func TestCloseWaitsForTheApplyingBatch(t *testing.T) {
 	db, _ := openTemp(t, Options{})
 	release, stalled := stallCommitter(db)
+	defer release()
 	closed := make(chan error, 1)
 	go func() { closed <- db.Close() }()
 	<-db.closing // Close has shut the gate and signalled the committer
@@ -305,6 +310,14 @@ func TestStatsAfterCloseReturnsTheFinalSnapshot(t *testing.T) {
 			stop := make(chan struct{})
 			var torn atomic.Int32
 			var wg sync.WaitGroup
+			var stopOnce sync.Once
+			stopSpinners := func() {
+				stopOnce.Do(func() {
+					close(stop)
+					wg.Wait()
+				})
+			}
+			defer stopSpinners()
 			for g := 0; g < 4; g++ {
 				wg.Add(1)
 				go func() {
@@ -325,8 +338,7 @@ func TestStatsAfterCloseReturnsTheFinalSnapshot(t *testing.T) {
 			if err := db.Close(); err != nil {
 				t.Fatal(err)
 			}
-			close(stop)
-			wg.Wait()
+			stopSpinners()
 			if n := torn.Load(); n != 0 {
 				t.Fatalf("%d Stats calls racing Close read a monotonic count Close never moves at another value", n)
 			}

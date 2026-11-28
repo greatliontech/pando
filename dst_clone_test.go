@@ -76,11 +76,11 @@ func TestDSTCloneCrash(t *testing.T) {
 	// Both eras must be hit across the sweep's 4×seeds runs (two sync
 	// modes, two tear policies): cuts inside the clone and cuts after
 	// it returned.
-	defer dstEraWitness(t, &runs, &inside, int64(4*len(dstSeeds)), "inside CloneTo")
-	defer dstEraWitness(t, &runs, &afterReturn, int64(4*len(dstSeeds)), "after CloneTo returned")
+	defer dstEraWitness(t, &runs, &inside, int64(4*len(dstSeeds())), "inside CloneTo")
+	defer dstEraWitness(t, &runs, &afterReturn, int64(4*len(dstSeeds())), "after CloneTo returned")
 	for _, anchored := range []bool{false, true} {
 		opt := pando.Options{Anchored: anchored, MaxSize: 1 << 26}
-		for _, seed := range dstSeeds {
+		for _, seed := range dstSeeds() {
 			t.Run(fmt.Sprintf("anchored=%v/seed=%d", anchored, seed), func(t *testing.T) {
 				dstSim(t, seed, func(t *testing.T) {
 					// 0 before the clone; 1 inside it; 2 returned.

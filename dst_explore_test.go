@@ -30,34 +30,17 @@ func TestDSTExploreGroupCommitSnapshotAndCloseRace(t *testing.T) {
 		Mode:         simulation.Exhaustive,
 		MaxSchedules: 64,
 	}, func() error {
-		var runErr error
+		var viol dstViol
 		simulation.Host("db", func() {
 			db, err := pando.Create(dstPath, pando.Options{MaxSize: 1 << 25, Anchored: true}, func(tx *pando.Tx) error {
-				for _, name := range []string{"t0", "t1", "s"} {
-					tr, err := tx.CreateTree(name, pando.TreeConfig{})
-					if err != nil {
-						return err
-					}
-					if name == "t0" || name == "t1" {
-						if err := tr.Put([]byte("ep"), []byte("000")); err != nil {
-							return err
-						}
-					}
-				}
-				return nil
+				return dstInitAtomicPair(tx, "s")
 			})
 			if err != nil {
-				runErr = err
+				viol.record(err)
 				return
 			}
 
 			var epGen atomic.Int32
-			var violOnce sync.Once
-			recordViol := func(e error) {
-				if e != nil && !errors.Is(e, pando.ErrClosed) {
-					violOnce.Do(func() { runErr = e })
-				}
-			}
 
 			var wg sync.WaitGroup
 			// Concurrent multi-tree atomic writer.
@@ -66,22 +49,9 @@ func TestDSTExploreGroupCommitSnapshotAndCloseRace(t *testing.T) {
 				defer wg.Done()
 				for i := 0; i < 3; i++ {
 					runtime.Gosched()
-					err := db.Update(func(tx *pando.Tx) error {
-						ep := fmt.Sprintf("%03d", epGen.Add(1))
-						t0, err := tx.Tree("t0")
-						if err != nil {
-							return err
-						}
-						t1, err := tx.Tree("t1")
-						if err != nil {
-							return err
-						}
-						if err := t0.Put([]byte("ep"), []byte(ep)); err != nil {
-							return err
-						}
-						return t1.Put([]byte("ep"), []byte(ep))
-					})
-					recordViol(err)
+					viol.recordIgnoreClosed(db.Update(func(tx *pando.Tx) error {
+						return dstPutAtomicPair(tx, &epGen)
+					}))
 				}
 			}()
 
@@ -91,14 +61,13 @@ func TestDSTExploreGroupCommitSnapshotAndCloseRace(t *testing.T) {
 				defer wg.Done()
 				for i := 0; i < 3; i++ {
 					runtime.Gosched()
-					err := db.UpdateScoped([]string{"s"}, func(tx *pando.Tx) error {
+					viol.recordIgnoreClosed(db.UpdateScoped([]string{"s"}, func(tx *pando.Tx) error {
 						tr, err := tx.Tree("s")
 						if err != nil {
 							return err
 						}
 						return tr.Put([]byte(fmt.Sprintf("k/%d", i)), []byte("v"))
-					})
-					recordViol(err)
+					}))
 				}
 			}()
 
@@ -110,34 +79,16 @@ func TestDSTExploreGroupCommitSnapshotAndCloseRace(t *testing.T) {
 					runtime.Gosched()
 					sn, err := db.Snapshot()
 					if err != nil {
-						recordViol(err)
+						viol.recordIgnoreClosed(err)
 						return
 					}
 					verr := sn.View(func(tx *pando.Tx) error {
-						t0, err := tx.Tree("t0")
-						if err != nil {
-							return err
-						}
-						t1, err := tx.Tree("t1")
-						if err != nil {
-							return err
-						}
-						v0, ok0, err := t0.Get([]byte("ep"))
-						if err != nil || !ok0 {
-							return fmt.Errorf("snap t0 ep missing: ok=%v err=%v", ok0, err)
-						}
-						v1, ok1, err := t1.Get([]byte("ep"))
-						if err != nil || !ok1 {
-							return fmt.Errorf("snap t1 ep missing: ok=%v err=%v", ok1, err)
-						}
-						if !bytes.Equal(v0, v1) {
-							return fmt.Errorf("torn snapshot: t0=%q != t1=%q", v0, v1)
-						}
-						return nil
+						_, err := dstReadAtomicPair(tx, "snap")
+						return err
 					})
 					_ = sn.Close()
 					if verr != nil {
-						violOnce.Do(func() { runErr = verr })
+						viol.record(verr)
 						return
 					}
 				}
@@ -149,48 +100,28 @@ func TestDSTExploreGroupCommitSnapshotAndCloseRace(t *testing.T) {
 				defer wg.Done()
 				runtime.Gosched()
 				runtime.Gosched()
-				if cerr := db.Close(); cerr != nil && !errors.Is(cerr, pando.ErrClosed) {
-					violOnce.Do(func() { runErr = cerr })
-				}
+				viol.recordIgnoreClosed(db.Close())
 			}()
 
 			wg.Wait()
 			_ = db.Close()
-			if runErr != nil {
+			if viol.err != nil {
 				return
 			}
 
 			// Reopen must recover a consistent state where t0["ep"] == t1["ep"].
 			rdb, err := pando.Open(dstPath, pando.Options{MaxSize: 1 << 25})
 			if err != nil {
-				runErr = fmt.Errorf("reopen after close race: %w", err)
+				viol.record(fmt.Errorf("reopen after close race: %w", err))
 				return
 			}
 			defer rdb.Close()
-			runErr = rdb.View(func(tx *pando.Tx) error {
-				t0, err := tx.Tree("t0")
-				if err != nil {
-					return err
-				}
-				t1, err := tx.Tree("t1")
-				if err != nil {
-					return err
-				}
-				v0, ok0, err := t0.Get([]byte("ep"))
-				if err != nil || !ok0 {
-					return fmt.Errorf("reopen t0 ok=%v err=%v", ok0, err)
-				}
-				v1, ok1, err := t1.Get([]byte("ep"))
-				if err != nil || !ok1 {
-					return fmt.Errorf("reopen t1 ok=%v err=%v", ok1, err)
-				}
-				if !bytes.Equal(v0, v1) {
-					return fmt.Errorf("reopen torn ep: %q != %q", v0, v1)
-				}
-				return nil
-			})
+			viol.record(rdb.View(func(tx *pando.Tx) error {
+				_, err := dstReadAtomicPair(tx, "reopen")
+				return err
+			}))
 		})
-		return runErr
+		return viol.err
 	})
 }
 

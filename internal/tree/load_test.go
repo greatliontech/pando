@@ -34,11 +34,6 @@ func sortedSource(m map[string]string) func() ([]byte, []byte, bool, error) {
 	}
 }
 
-// loadLayouts: every layout pair plus the buffered branch.
-func loadLayouts() []layoutCase {
-	return append(layoutCases(), layoutCase{"ivl-buffered", node.LeafInterleaved{}, node.BranchBuffered{}})
-}
-
 // loadShapes: the shared workload shapes plus two the loader's own
 // structure needs — a deep tree (large values, small keys: many leaves
 // per branch page and at least three branch levels) and an overflow
@@ -107,7 +102,7 @@ func loadShapes() []opShape {
 // forward/backward cursor scans with seeks — across layouts, shapes,
 // and sizes from empty through multi-level; and it is denser.
 func TestLoadDifferential(t *testing.T) {
-	for _, lc := range loadLayouts() {
+	for _, lc := range allTreeLayouts() {
 		for _, sh := range loadShapes() {
 			for _, n := range []int{0, 1, 7, 300, 6000} {
 				name := fmt.Sprintf("%s/%s/n%d", lc.name, sh.name, n)

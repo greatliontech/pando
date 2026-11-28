@@ -12,11 +12,8 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
-	"runtime"
 	"slices"
 	"strings"
-	"sync"
-	"sync/atomic"
 	"testing"
 
 	"github.com/greatliontech/pando/internal/node"
@@ -323,334 +320,33 @@ func FuzzCoreCOWCommitAndSnapshotIsolation(f *testing.F) {
 func FuzzBatchEquivalenceIsolationAndScopes(f *testing.F) {
 	f.Add([]byte{0x01, 0x10, 0x02, 0x20, 0x03, 0x30, 0x04, 0x40, 0x05, 0x50})
 	f.Add([]byte{0x00, 0x01, 0x06, 0x02, 0x07, 0x03, 0x02, 0x04, 0x01, 0x05})
-	// Exercises valid Puts, closure error rollback (24), panic rollback (33),
-	// non-empty out-of-scope write (43), poisoned Load rollback (50), empty
-	// read-only scope (4), and unscoped write (5) in one group-commit batch.
-	f.Add([]byte{0x00, 0x01, 24, 0x01, 33, 0x02, 43, 0x03, 50, 0x04, 4, 0x05, 5, 0x01})
-	// Exercises overlapping multi-tree scope union ({a}, {b}, {a,b}, {c}).
-	f.Add([]byte{0x00, 0x07, 0x01, 0x07, 0x03, 0x07, 0x02, 0x07})
+	// Byte b = 8*bh + ((sk - bh + 14) % 7) encodes (scopeKind = b%7, behavior = (b>>3)%8):
+	//   0=(a, Put), 14=(a, Delete), 17=({a,b}, returnErr), 24=({a,b}, panic),
+	//   36=(b, outOfScope Put), 44=(c, poisonLoad), 52=({a,b}, DeleteRange),
+	//   57=(b, outOfScope CreateTree), 62=(dyn, CreateAndDropDyn), 4=(empty[]), 5=(unscoped).
+	f.Add([]byte{0, 0x01, 14, 0x01, 17, 0x02, 24, 0x03, 36, 0x04, 44, 0x05, 52, 0x06, 57, 0x07, 62, 0x08, 4, 0x01})
+	// Exercises empty-scope out-of-scope CreateTree (60), unscoped Put (5), and
+	// overlapping multi-tree scope union ({a}=0, {b}=1, {a,b}=3, {c}=2) without Checkpoint.
+	f.Add([]byte{60, 0x01, 5, 0x02, 0x00, 0x07, 0x01, 0x07, 0x03, 0x07, 0x02, 0x06})
 
 	f.Fuzz(func(t *testing.T, data []byte) {
 		if len(data) < 4 {
 			return
 		}
-		treeNames := []string{"a", "b", "c"}
-		initTrees := func(tx *Tx) error {
-			for _, n := range treeNames {
-				if _, err := tx.CreateTree(n, TreeConfig{}); err != nil {
-					return err
-				}
-			}
-			return nil
-		}
-
-		dir := t.TempDir()
-		dbBatch, err := Create(filepath.Join(dir, "batch.pando"), Options{Anchored: true, Windows: WindowsOff}, initTrees)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer dbBatch.Close()
-
-		dbSerial, err := Create(filepath.Join(dir, "serial.pando"), Options{Anchored: true, Windows: WindowsOff}, initTrees)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer dbSerial.Close()
-
-		type opSpec struct {
-			scopeKind byte // 0=a, 1=b, 2=c, 3={a,b}, 4=empty[], 5=unscoped(nil)
-			behavior  byte // 0..2=valid Put, 3=return err, 4=panic, 5=out-of-scope write, 6=poison Load
-			keyByte   byte
-			idx       int
-		}
-		var specs []opSpec
+		var specs []batchEquivSpec
 		for i := 0; i+1 < len(data) && len(specs) < 10; i += 2 {
-			specs = append(specs, opSpec{
-				scopeKind: data[i] % 6,
-				behavior:  (data[i] >> 3) % 7,
-				keyByte:   data[i+1],
+			specs = append(specs, batchEquivSpec{
+				scopeKind: int(data[i] % 7),
+				behavior:  int((data[i] >> 3) % 8),
+				keyIdx:    int(data[i+1] & 0x0f),
 				idx:       len(specs),
 			})
 		}
 		if len(specs) == 0 {
 			return
 		}
-
-		scopeFor := func(sk byte) (scoped bool, names []string) {
-			switch sk {
-			case 0:
-				return true, []string{"a"}
-			case 1:
-				return true, []string{"b"}
-			case 2:
-				return true, []string{"c"}
-			case 3:
-				return true, []string{"a", "b"}
-			case 4:
-				return true, []string{}
-			default:
-				return false, nil
-			}
-		}
-		primaryTree := func(sk byte) string {
-			switch sk {
-			case 1:
-				return "b"
-			case 2:
-				return "c"
-			default:
-				return "a"
-			}
-		}
-
-		var orderMu sync.Mutex
-		treeOrder := map[string][]int{} // tree -> arrival indices that executed against it
-		activeTree := map[string]*atomic.Int32{
-			"a": {}, "b": {}, "c": {},
-		}
-		errIntentional := errors.New("intentional abort")
-
-		runClosure := func(sp opSpec, calls *atomic.Int32, recordOrder bool) func(tx *Tx) error {
-			return func(tx *Tx) error {
-				calls.Add(1)
-				if sp.scopeKind == 4 {
-					// Empty read-only scope: any write must fail with ErrOutOfScope!
-					tr, err := tx.Tree("a")
-					if err != nil {
-						return err
-					}
-					if werr := tr.Put([]byte("forbidden"), []byte("x")); !errors.Is(werr, ErrOutOfScope) {
-						t.Errorf("empty scope Put = %v, want ErrOutOfScope", werr)
-					}
-					if _, cerr := tx.CreateTree("forbidden_tree", TreeConfig{}); !errors.Is(cerr, ErrOutOfScope) {
-						t.Errorf("empty scope CreateTree = %v, want ErrOutOfScope", cerr)
-					}
-					return nil
-				}
-
-				tn := primaryTree(sp.scopeKind)
-				scoped, sc := scopeFor(sp.scopeKind)
-				if recordOrder {
-					for _, touched := range []string{"a", "b", "c"} {
-						if !scoped || slices.Contains(sc, touched) {
-							if n := activeTree[touched].Add(1); n != 1 {
-								t.Errorf("concurrent overlapping execution on tree %q (active=%d)", touched, n)
-							}
-						}
-					}
-					defer func() {
-						for _, touched := range []string{"a", "b", "c"} {
-							if !scoped || slices.Contains(sc, touched) {
-								activeTree[touched].Add(-1)
-							}
-						}
-					}()
-					orderMu.Lock()
-					for _, touched := range []string{"a", "b", "c"} {
-						if !scoped || slices.Contains(sc, touched) {
-							treeOrder[touched] = append(treeOrder[touched], sp.idx)
-						}
-					}
-					orderMu.Unlock()
-				}
-
-				tr, err := tx.Tree(tn)
-				if err != nil {
-					return err
-				}
-				k := []byte{sp.keyByte & 0x0f}
-				v := fmt.Appendf(nil, "val-%d-%d", sp.idx, sp.keyByte)
-				putScoped := func() error {
-					if sp.scopeKind == 3 {
-						tb, err := tx.Tree("b")
-						if err != nil {
-							return err
-						}
-						prevA, _, err := tr.Get(k)
-						if err != nil {
-							return err
-						}
-						prevB, _, err := tb.Get(k)
-						if err != nil {
-							return err
-						}
-						joint := fmt.Appendf(nil, "%s|a=%s|b=%s", v, prevA, prevB)
-						if err := tb.Put(k, joint); err != nil {
-							return err
-						}
-						return tr.Put(k, joint)
-					}
-					return tr.Put(k, v)
-				}
-
-				switch sp.behavior {
-				case 3:
-					_ = tr.Put(k, []byte("must-rollback-err"))
-					if sp.scopeKind == 3 {
-						if tb, err := tx.Tree("b"); err == nil {
-							_ = tb.Put(k, []byte("must-rollback-err-b"))
-						}
-					}
-					return errIntentional
-				case 4:
-					_ = tr.Put(k, []byte("must-rollback-panic"))
-					if sp.scopeKind == 3 {
-						if tb, err := tx.Tree("b"); err == nil {
-							_ = tb.Put(k, []byte("must-rollback-panic-b"))
-						}
-					}
-					panic("intentional closure panic")
-				case 5:
-					if sp.scopeKind <= 3 {
-						outTree := "c"
-						if sp.scopeKind == 2 {
-							outTree = "a"
-						}
-						otr, err := tx.Tree(outTree)
-						if err != nil {
-							return err
-						}
-						if werr := otr.Put([]byte("oos"), []byte("bad")); !errors.Is(werr, ErrOutOfScope) {
-							t.Errorf("out-of-scope Put on %s = %v, want ErrOutOfScope", outTree, werr)
-						}
-					}
-					return putScoped()
-				case 6:
-					// Poison via unsorted Load and swallow the error: batch must isolate & roll back!
-					step := 0
-					_ = tr.Load(func() ([]byte, []byte, bool, error) {
-						step++
-						if step == 1 {
-							return []byte("z"), []byte("1"), true, nil
-						}
-						return []byte("a"), []byte("2"), true, nil
-					})
-					return nil
-				default:
-					return putScoped()
-				}
-			}
-		}
-
-		// Hold dbBatch's write loop inside a blocker closure so all specs queue
-		// in deterministic arrival order and execute as ONE multi-closure batch!
-		releaseGate := make(chan struct{})
-		gateEntered := make(chan struct{})
-		var gateWG sync.WaitGroup
-		gateWG.Add(1)
-		go func() {
-			defer gateWG.Done()
-			_ = dbBatch.Update(func(tx *Tx) error {
-				close(gateEntered)
-				<-releaseGate
-				return nil
-			})
-		}()
-		<-gateEntered
-
-		batchCalls := make([]atomic.Int32, len(specs))
-		batchErrs := make([]error, len(specs))
-		batchPanics := make([]any, len(specs))
-		var wg sync.WaitGroup
-		for idx, sp := range specs {
-			wg.Add(1)
-			admitted := make(chan struct{})
-			go func(idx int, sp opSpec) {
-				defer wg.Done()
-				defer func() {
-					if r := recover(); r != nil {
-						batchPanics[idx] = r
-					}
-				}()
-				scoped, sc := scopeFor(sp.scopeKind)
-				fn := runClosure(sp, &batchCalls[idx], true)
-				close(admitted)
-				if scoped {
-					batchErrs[idx] = dbBatch.UpdateScoped(sc, fn)
-				} else {
-					batchErrs[idx] = dbBatch.Update(fn)
-				}
-			}(idx, sp)
-			<-admitted
-			// Wait until this goroutine is parked in dbBatch's write backlog
-			// so arrival order strictly equals idx 0, 1, ..., len(specs)-1.
-			for int(dbBatch.WritePressure().Backlog) < idx+2 {
-				runtime.Gosched()
-			}
-		}
-		close(releaseGate)
-		gateWG.Wait()
-		wg.Wait()
-
-		// Execute the exact same specs sequentially one at a time on dbSerial.
-		serialCalls := make([]atomic.Int32, len(specs))
-		for idx, sp := range specs {
-			if got := batchCalls[idx].Load(); got != 1 {
-				t.Fatalf("closure %d invoked %d times in batch, want 1 (REQ-batch-exactly-once)", idx, got)
-			}
-			var serPanic any
-			var serErr error
-			func() {
-				defer func() {
-					if r := recover(); r != nil {
-						serPanic = r
-					}
-				}()
-				scoped, sc := scopeFor(sp.scopeKind)
-				fn := runClosure(sp, &serialCalls[idx], false)
-				if scoped {
-					serErr = dbSerial.UpdateScoped(sc, fn)
-				} else {
-					serErr = dbSerial.Update(fn)
-				}
-			}()
-			if (batchPanics[idx] != nil) != (serPanic != nil) {
-				t.Fatalf("closure %d panic mismatch: batch=%v serial=%v", idx, batchPanics[idx], serPanic)
-			}
-			if (batchErrs[idx] != nil) != (serErr != nil) {
-				t.Fatalf("closure %d err mismatch: batch=%v serial=%v", idx, batchErrs[idx], serErr)
-			}
-		}
-
-		// Verify intersecting scopes executed in strict arrival order (REQ-batch-scope-order).
-		for tn, seq := range treeOrder {
-			if !slices.IsSorted(seq) {
-				t.Fatalf("tree %s intersecting closures ran out of arrival order: %v", tn, seq)
-			}
-		}
-
-		// Verify published states of dbBatch and dbSerial are identical (REQ-batch-serial-equivalence).
-		dumpDB := func(d *DB) map[string]map[string]string {
-			out := map[string]map[string]string{}
-			if err := d.View(func(tx *Tx) error {
-				for _, tn := range treeNames {
-					tr, err := tx.Tree(tn)
-					if err != nil {
-						return err
-					}
-					kv := map[string]string{}
-					c := tr.Cursor()
-					for ok := c.First(); ok; ok = c.Next() {
-						v, err := c.Value()
-						if err != nil {
-							return err
-						}
-						kv[string(c.Key())] = string(v)
-					}
-					out[tn] = kv
-				}
-				return nil
-			}); err != nil {
-				t.Fatal(err)
-			}
-			return out
-		}
-		gotBatch, gotSerial := dumpDB(dbBatch), dumpDB(dbSerial)
-		for _, tn := range treeNames {
-			if !maps.Equal(gotBatch[tn], gotSerial[tn]) {
-				t.Fatalf("tree %s state diverged: batch=%v serial=%v", tn, gotBatch[tn], gotSerial[tn])
-			}
-		}
+		withCheckpoint := data[len(data)-1]&1 != 0
+		runBatchEquivalence(t, t.TempDir(), specs, withCheckpoint)
 	})
 }
 

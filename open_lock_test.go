@@ -3,12 +3,82 @@ package pando
 import (
 	"bufio"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
+
+type testSubproc struct {
+	Cmd    *exec.Cmd
+	Stdin  *os.File
+	stdout *os.File
+	Out    *bufio.Reader
+}
+
+func spawnTestSubproc(testPattern string, extraEnv ...string) (*testSubproc, error) {
+	cmd := exec.Command(os.Args[0], "-test.run="+testPattern)
+	cmd.Env = append(os.Environ(), extraEnv...)
+	inR, inW, err := os.Pipe()
+	if err != nil {
+		return nil, err
+	}
+	outR, outW, err := os.Pipe()
+	if err != nil {
+		_ = inR.Close()
+		_ = inW.Close()
+		return nil, err
+	}
+	cmd.Stdin = inR
+	cmd.Stdout = outW
+	cmd.Stderr = os.Stderr
+	if err := cmd.Start(); err != nil {
+		_ = inR.Close()
+		_ = inW.Close()
+		_ = outR.Close()
+		_ = outW.Close()
+		return nil, fmt.Errorf("start %s: %w", testPattern, err)
+	}
+	_ = inR.Close()
+	_ = outW.Close()
+	return &testSubproc{
+		Cmd:    cmd,
+		Stdin:  inW,
+		stdout: outR,
+		Out:    bufio.NewReader(outR),
+	}, nil
+}
+
+func startTestSubproc(t *testing.T, testPattern string, extraEnv ...string) *testSubproc {
+	t.Helper()
+	p, err := spawnTestSubproc(testPattern, extraEnv...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(p.Close)
+	return p
+}
+
+func (p *testSubproc) Close() {
+	_ = p.Stdin.Close()
+	if p.Cmd.Process != nil {
+		_ = p.Cmd.Process.Kill()
+		_ = p.Cmd.Wait()
+	}
+	_ = p.stdout.Close()
+}
+
+func (p *testSubproc) ReadLine(t *testing.T) string {
+	t.Helper()
+	line, err := p.Out.ReadString('\n')
+	if err != nil {
+		t.Fatalf("subprocess read line: %v (partial=%q)", err, line)
+	}
+	return strings.TrimSpace(line)
+}
 
 // TestSecondOpenRefused: while a store file is open, a second open in
 // the same process refuses with ErrLocked — and keeps refusing: the
@@ -22,6 +92,8 @@ func TestSecondOpenRefused(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	dbInit := db
+	t.Cleanup(func() { _ = dbInit.Close() })
 	for i := 0; i < 2; i++ {
 		if db2, err := Open(path, Options{}); !errors.Is(err, ErrLocked) {
 			if db2 != nil {
@@ -71,6 +143,8 @@ func TestStoreLockIsObservableFlock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	dbInit := db
+	t.Cleanup(func() { _ = dbInit.Close() })
 	probe := func() (bool, error) {
 		f, err := os.Open(path)
 		if err != nil {
@@ -103,6 +177,8 @@ func TestOptionsNoFullFsyncLifecycle(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		dbInit := db
+		t.Cleanup(func() { _ = dbInit.Close() })
 		if err := db.Update(func(tx *Tx) error {
 			tr, err := tx.Tree("t")
 			if err != nil {
@@ -124,6 +200,8 @@ func TestOptionsNoFullFsyncLifecycle(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		dbReopen := db
+		t.Cleanup(func() { _ = dbReopen.Close() })
 		if err := db.View(func(tx *Tx) error {
 			tr, err := tx.Tree("t")
 			if err != nil {
@@ -155,38 +233,20 @@ func TestOpenRefusedAcrossProcesses(t *testing.T) {
 	} else if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.Command(os.Args[0], "-test.run=^TestHelperHoldOpen$")
-	cmd.Env = append(os.Environ(), "PANDO_HOLD_OPEN="+path)
-	stdin, err := cmd.StdinPipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	defer stdin.Close()
-	line, err := bufio.NewReader(stdout).ReadString('\n')
-	if err != nil || line != "held\n" {
-		cmd.Process.Kill()
-		cmd.Wait()
-		t.Fatalf("helper did not report holding the store: %q %v", line, err)
+	sub := startTestSubproc(t, "^TestHelperHoldOpen$", "PANDO_HOLD_OPEN="+path)
+	if got := sub.ReadLine(t); got != "held" {
+		t.Fatalf("helper did not report holding the store: %q", got)
 	}
 	if db, err := Open(path, Options{}); !errors.Is(err, ErrLocked) {
 		if db != nil {
 			db.Close()
 		}
-		cmd.Process.Kill()
-		cmd.Wait()
 		t.Fatalf("open while another process holds the store: %v, want ErrLocked", err)
 	}
-	if err := cmd.Process.Kill(); err != nil {
+	if err := sub.Cmd.Process.Kill(); err != nil {
 		t.Fatal(err)
 	}
-	cmd.Wait()
+	_ = sub.Cmd.Wait()
 	// The kernel drops the lock with the file's last reference, and the
 	// dead process's mapping holds one: when another task pins the dead
 	// process's address space (a /proc reader on a busy host), the

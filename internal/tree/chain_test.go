@@ -1,6 +1,7 @@
 package tree
 
 import (
+	"bytes"
 	"fmt"
 	"math/rand/v2"
 	"testing"
@@ -79,7 +80,7 @@ func TestSidecarChainBound(t *testing.T) {
 	for commit := 0; commit < 40; commit++ {
 		for i := 0; i < 400; i++ {
 			k := fmt.Appendf(nil, "c/%016x", rng.Uint64())
-			if err := tr.Put(k, bytesOf(48, 0xB7)); err != nil {
+			if err := tr.Put(k, bytes.Repeat([]byte{0xB7}, 48)); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -109,7 +110,7 @@ func TestDrainRetiresWholeChain(t *testing.T) {
 	put := func(n int) {
 		for i := 0; i < n; i++ {
 			k := fmt.Appendf(nil, "d/%016x", rng.Uint64())
-			if err := tr.Put(k, bytesOf(48, 0xB9)); err != nil {
+			if err := tr.Put(k, bytes.Repeat([]byte{0xB9}, 48)); err != nil {
 				t.Fatal(err)
 			}
 		}

@@ -373,6 +373,7 @@ func TestTxSeqAndWaitCommitSingleAndCrossProcess(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer func() { _ = sn.Close() }()
 	if sn.Seq() != 4 {
 		t.Fatalf("Snapshot.Seq() = %d, want 4", sn.Seq())
 	}
@@ -401,17 +402,17 @@ func TestTxSeqAndWaitCommitSingleAndCrossProcess(t *testing.T) {
 	}
 
 	// Blocking single-process WaitCommit across 3 concurrent waiters.
-	woke := make(chan uint64, 3)
+	type waitOutcome struct {
+		seq uint64
+		err error
+	}
+	woke := make(chan waitOutcome, 3)
 	var spEntered atomic.Int32
 	for i := 0; i < 3; i++ {
 		go func() {
 			spEntered.Add(1)
 			s, werr := db.WaitCommit(context.Background(), 4)
-			if werr != nil {
-				t.Errorf("WaitCommit: %v", werr)
-				return
-			}
-			woke <- s
+			woke <- waitOutcome{seq: s, err: werr}
 		}()
 	}
 	waitDeadline := time.Now().Add(2 * time.Second)
@@ -432,14 +433,18 @@ func TestTxSeqAndWaitCommitSingleAndCrossProcess(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i := 0; i < 3; i++ {
-		if got := <-woke; got != 5 {
-			t.Fatalf("WaitCommit woke with %d, want 5", got)
+		out := <-woke
+		if out.err != nil || out.seq != 5 {
+			t.Fatalf("WaitCommit woke with (%d, %v), want (5, nil)", out.seq, out.err)
 		}
 	}
 
 	// DB.Close() wakes parked WaitCommit immediately with ErrClosed even while an active View holds a stripe!
 	viewEntered := make(chan struct{})
 	releaseView := make(chan struct{})
+	var relViewOnce sync.Once
+	closeReleaseView := func() { relViewOnce.Do(func() { close(releaseView) }) }
+	defer closeReleaseView()
 	viewDone := make(chan struct{})
 	go func() {
 		defer close(viewDone)
@@ -456,7 +461,11 @@ func TestTxSeqAndWaitCommitSingleAndCrossProcess(t *testing.T) {
 		_, werr := db.WaitCommit(context.Background(), 5)
 		closeWaitErr <- werr
 	}()
+	waitParkDeadline := time.Now().Add(5 * time.Second)
 	for db.waitCh.Load() == nil {
+		if time.Now().After(waitParkDeadline) {
+			t.Fatal("timed out waiting for close-race WaitCommit to park")
+		}
 		runtime.Gosched()
 	}
 
@@ -472,7 +481,7 @@ func TestTxSeqAndWaitCommitSingleAndCrossProcess(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("WaitCommit hung while Close waited on active View")
 	}
-	close(releaseView)
+	closeReleaseView()
 	<-viewDone
 	if err := <-closeFinished; err != nil {
 		t.Fatalf("Close: %v", err)
@@ -494,16 +503,13 @@ func TestTxSeqAndWaitCommitSingleAndCrossProcess(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = dbR.Close() })
 
-	cpWaitDone := make(chan uint64, 3)
+	cpWaitDone := make(chan waitOutcome, 3)
 	for i := 0; i < 3; i++ {
 		go func() {
 			seq, werr := dbR.WaitCommit(context.Background(), 1)
-			if werr != nil {
-				t.Errorf("cross-process WaitCommit: %v", werr)
-				return
-			}
-			cpWaitDone <- seq
+			cpWaitDone <- waitOutcome{seq: seq, err: werr}
 		}()
 	}
 	cpWaitDeadline := time.Now().Add(2 * time.Second)
@@ -521,9 +527,9 @@ func TestTxSeqAndWaitCommitSingleAndCrossProcess(t *testing.T) {
 	}
 	for i := 0; i < 3; i++ {
 		select {
-		case got := <-cpWaitDone:
-			if got != 2 {
-				t.Fatalf("cross-process WaitCommit = %d, want 2", got)
+		case out := <-cpWaitDone:
+			if out.err != nil || out.seq != 2 {
+				t.Fatalf("cross-process WaitCommit = (%d, %v), want (2, nil)", out.seq, out.err)
 			}
 		case <-time.After(2 * time.Second):
 			t.Fatal("cross-process WaitCommit timed out")
@@ -546,6 +552,14 @@ func TestTxSeqAndWaitCommitSingleAndCrossProcess(t *testing.T) {
 
 	var statsWG sync.WaitGroup
 	stopStats := make(chan struct{})
+	var stopStatsOnce sync.Once
+	finishStats := func() {
+		stopStatsOnce.Do(func() {
+			close(stopStats)
+			statsWG.Wait()
+		})
+	}
+	defer finishStats()
 	for g := 0; g < 3; g++ {
 		statsWG.Add(1)
 		go func() {
@@ -561,12 +575,9 @@ func TestTxSeqAndWaitCommitSingleAndCrossProcess(t *testing.T) {
 		}()
 	}
 	if err := dbR.Close(); err != nil {
-		close(stopStats)
-		statsWG.Wait()
 		t.Fatal(err)
 	}
-	close(stopStats)
-	statsWG.Wait()
+	finishStats()
 	if postSt := dbR.Stats(); postSt.OpenPins != 0 || postSt.PinnedStates != 0 || postSt.OldestPinnedSeq != 0 {
 		t.Fatalf("post-close dbR Stats = %+v, want zero pin gauges", postSt)
 	}
@@ -582,6 +593,7 @@ func TestTxSeqAndWaitCommitSingleAndCrossProcess(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = osv.Close() })
 	fv := &faultVFS{VFS: osv}
 	dbFault, err := createWithVFS(faultPath, Options{}, fv, func(tx *Tx) error {
 		_, err := tx.CreateTree("t", TreeConfig{})
@@ -590,9 +602,8 @@ func TestTxSeqAndWaitCommitSingleAndCrossProcess(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = dbFault.Close() })
 	if err := dbFault.p.AttachCoordinator(faultPath, pager.CoordinatorOptions{MaxReaders: 4, RetryInterval: 2 * time.Millisecond}); err != nil {
-		_ = dbFault.Close()
-		_ = osv.Close()
 		t.Fatal(err)
 	}
 	dbFault.coord = dbFault.p.Coordinator()
@@ -695,7 +706,10 @@ func TestCrossProcessReadersFullReclaimSafetyCacheInvalidationAndMaint(t *testin
 				t.Fatalf("sn2: %v", err)
 			}
 			defer sn2.Close()
-			if _, err := dbB.Snapshot(); !errors.Is(err, ErrReadersFull) {
+			if sn3, err := dbB.Snapshot(); !errors.Is(err, ErrReadersFull) {
+				if sn3 != nil {
+					_ = sn3.Close()
+				}
 				t.Fatalf("3rd Snapshot = %v, want ErrReadersFull", err)
 			}
 			if err := dbA.View(func(*Tx) error { return nil }); !errors.Is(err, ErrReadersFull) {
@@ -711,6 +725,7 @@ func TestCrossProcessReadersFullReclaimSafetyCacheInvalidationAndMaint(t *testin
 			if err != nil {
 				t.Fatalf("Open dbC while reader table full: %v", err)
 			}
+			t.Cleanup(func() { _ = dbC.Close() })
 			if err := dbC.Update(func(tx *Tx) error {
 				tr, err := tx.Tree("data")
 				if err != nil {
@@ -718,7 +733,6 @@ func TestCrossProcessReadersFullReclaimSafetyCacheInvalidationAndMaint(t *testin
 				}
 				return tr.Put([]byte("from-c"), []byte("ok"))
 			}); err != nil {
-				_ = dbC.Close()
 				t.Fatalf("dbC Update while reader table full: %v", err)
 			}
 			_ = dbC.Close()
@@ -1112,21 +1126,7 @@ func TestCrossProcessReadersFullReclaimSafetyCacheInvalidationAndMaint(t *testin
 			t.Fatal(err)
 		}
 		defer snReachingVictim.Close()
-		var victimChild node.UnitID
-		if err := dbA.View(func(tx *Tx) error {
-			raw, _, err := tx.reg().Get([]byte("victim"))
-			if err != nil {
-				return err
-			}
-			rec, err := tree.DecodeRegRecord(raw)
-			if err != nil {
-				return err
-			}
-			victimChild = node.BranchPlain{}.Ptr0(ptrTo(dbA.nodeConfig(rec)), tx.r.Run(rec.Root, 1))
-			return nil
-		}); err != nil {
-			t.Fatal(err)
-		}
+		victimChild := firstBranchChild(t, dbA, "victim")
 		rotAt(t, path, victimChild, 20, []byte{0xDE, 0xAD, 0xBE, 0xEF})
 
 		dropRep := lenientDrop(t, dbA, "victim")
@@ -1177,21 +1177,7 @@ func TestCrossProcessReadersFullReclaimSafetyCacheInvalidationAndMaint(t *testin
 		defer dbDaemon.Close()
 
 		branchRoot(t, dbA, "victim2", 3000)
-		var v2Child node.UnitID
-		if err := dbA.View(func(tx *Tx) error {
-			raw, _, err := tx.reg().Get([]byte("victim2"))
-			if err != nil {
-				return err
-			}
-			rec, err := tree.DecodeRegRecord(raw)
-			if err != nil {
-				return err
-			}
-			v2Child = node.BranchPlain{}.Ptr0(ptrTo(dbA.nodeConfig(rec)), tx.r.Run(rec.Root, 1))
-			return nil
-		}); err != nil {
-			t.Fatal(err)
-		}
+		v2Child := firstBranchChild(t, dbA, "victim2")
 		rotAt(t, path, v2Child, 20, []byte{0xCA, 0xFE, 0xBA, 0xBE})
 		_ = lenientDrop(t, dbA, "victim2")
 
@@ -1338,21 +1324,7 @@ func TestCrossProcessReadersFullReclaimSafetyCacheInvalidationAndMaint(t *testin
 		}
 		defer snSeq1.Close()
 
-		var s1Child node.UnitID
-		if err := dbDedupA.View(func(tx *Tx) error {
-			raw, _, err := tx.reg().Get([]byte("seq1victim"))
-			if err != nil {
-				return err
-			}
-			rec, err := tree.DecodeRegRecord(raw)
-			if err != nil {
-				return err
-			}
-			s1Child = node.BranchPlain{}.Ptr0(ptrTo(dbDedupA.nodeConfig(rec)), tx.r.Run(rec.Root, 1))
-			return nil
-		}); err != nil {
-			t.Fatal(err)
-		}
+		s1Child := firstBranchChild(t, dbDedupA, "seq1victim")
 		rotAt(t, dedupPath, s1Child, 20, []byte{0x99, 0x88, 0x77, 0x66})
 		_ = lenientDrop(t, dbDedupA, "seq1victim")
 
@@ -1375,8 +1347,9 @@ func TestCrossProcessReadersFullReclaimSafetyCacheInvalidationAndMaint(t *testin
 }
 
 func TestPropCrossProcessMultiHandleEquivalence(t *testing.T) {
+	rootDir := t.TempDir()
 	rapid.Check(t, func(t *rapid.T) {
-		dir, err := os.MkdirTemp("", "pando-cp-prop-*")
+		dir, err := os.MkdirTemp(rootDir, "iter-*")
 		if err != nil {
 			t.Fatal(err)
 		}

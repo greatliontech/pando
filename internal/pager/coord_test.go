@@ -57,6 +57,7 @@ func TestCoordinatorLifecycleReconcileAndStaleReplace(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenCoordinator fresh: %v", err)
 	}
+	t.Cleanup(func() { _ = c1.Close() })
 	if got := c1.CommittedSeq(); got != 5 {
 		t.Fatalf("initial CommittedSeq = %d, want 5", got)
 	}
@@ -66,6 +67,7 @@ func TestCoordinatorLifecycleReconcileAndStaleReplace(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenCoordinator peer attach: %v", err)
 	}
+	t.Cleanup(func() { _ = c2.Close() })
 	if c2.maxReaders != 8 {
 		t.Fatalf("peer maxReaders = %d, want adopted 8", c2.maxReaders)
 	}
@@ -83,6 +85,7 @@ func TestCoordinatorLifecycleReconcileAndStaleReplace(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenCoordinator lagging reconcile: %v", err)
 	}
+	t.Cleanup(func() { _ = c3.Close() })
 	if got := c3.CommittedSeq(); got != 12 || c3.maxReaders != 8 {
 		t.Fatalf("reconciled CommittedSeq=%d maxReaders=%d, want 12/8 (in-place)", got, c3.maxReaders)
 	}
@@ -106,6 +109,7 @@ func TestCoordinatorLifecycleReconcileAndStaleReplace(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenCoordinator rollback replace: %v", err)
 	}
+	t.Cleanup(func() { _ = c4.Close() })
 	if got := c4.CommittedSeq(); got != 7 || c4.maxReaders != 16 {
 		t.Fatalf("replaced CommittedSeq=%d maxReaders=%d, want 7/16", got, c4.maxReaders)
 	}
@@ -124,6 +128,7 @@ func TestCoordinatorLifecycleReconcileAndStaleReplace(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenCoordinator StoreID mismatch replace: %v", err)
 	}
+	t.Cleanup(func() { _ = c5.Close() })
 	if got := c5.CommittedSeq(); got != 7 || c5.header().StoreID != id2 {
 		t.Fatalf("StoreID replace got seq=%d id=%x, want 7/%x", got, c5.header().StoreID, id2)
 	}
@@ -162,6 +167,13 @@ func TestCoordinatorConcurrentOpenRace(t *testing.T) {
 	}
 	close(start)
 	wg.Wait()
+	t.Cleanup(func() {
+		for _, c := range coords {
+			if c != nil {
+				_ = c.Close()
+			}
+		}
+	})
 
 	for i := 0; i < n; i++ {
 		if errs[i] != nil {
@@ -302,19 +314,25 @@ func TestCoordinatorReaderSlotsWriterContentionShrinkAndWaitCommit(t *testing.T)
 		t.Fatalf("contended AcquireWriter = %v, want DeadlineExceeded", err)
 	}
 
-	acquiredB := make(chan func(), 1)
+	type writerOutcome struct {
+		rel func()
+		err error
+	}
+	enteringB := make(chan struct{})
+	acquiredB := make(chan writerOutcome, 1)
 	go func() {
+		close(enteringB)
 		rel, werr := cB.AcquireWriter(context.Background(), nil)
-		if werr != nil {
-			t.Errorf("AcquireWriter after release: %v", werr)
-			return
-		}
-		acquiredB <- rel
+		acquiredB <- writerOutcome{rel: rel, err: werr}
 	}()
-	time.Sleep(8 * time.Millisecond)
+	<-enteringB
+	runtime.Gosched()
 	relA()
-	relB := <-acquiredB
-	relB()
+	outB := <-acquiredB
+	if outB.err != nil {
+		t.Fatalf("AcquireWriter after release: %v", outB.err)
+	}
+	outB.rel()
 
 	// 5. WaitCommit immediate path, Dekker wakeup across handles, ctx cancel, and closeCh wake.
 	cA.PublishCommit(25)
@@ -322,35 +340,45 @@ func TestCoordinatorReaderSlotsWriterContentionShrinkAndWaitCommit(t *testing.T)
 		t.Fatalf("immediate WaitCommit = (%d, %v), want (25, nil)", seq, err)
 	}
 
-	waitRes := make(chan uint64, 3)
+	waitForWaiters := func(want uint32) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for atomic.LoadUint32(&cA.header().Waiters) < want {
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for Waiters >= %d (got %d)", want, atomic.LoadUint32(&cA.header().Waiters))
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+
+	type waitOutcome struct {
+		seq uint64
+		err error
+	}
+	waitRes := make(chan waitOutcome, 3)
 	for i := 0; i < 3; i++ {
 		go func() {
 			seq, werr := cB.WaitCommit(context.Background(), nil, 25, nil)
-			if werr != nil {
-				t.Errorf("WaitCommit: %v", werr)
-				return
-			}
-			waitRes <- seq
+			waitRes <- waitOutcome{seq: seq, err: werr}
 		}()
 	}
-	deadline := time.Now().Add(2 * time.Second)
-	for atomic.LoadUint32(&cA.header().Waiters) < 3 && time.Now().Before(deadline) {
-		time.Sleep(time.Millisecond)
-	}
+	waitForWaiters(3)
 	cA.PublishCommit(26)
 	for i := 0; i < 3; i++ {
-		if got := <-waitRes; got != 26 {
-			t.Fatalf("WaitCommit woke with %d, want 26", got)
+		got := <-waitRes
+		if got.err != nil || got.seq != 26 {
+			t.Fatalf("WaitCommit woke with (%d, %v), want (26, nil)", got.seq, got.err)
 		}
 	}
 
 	ctxCancel, doCancel := context.WithCancel(context.Background())
+	defer doCancel()
 	cancelDone := make(chan error, 1)
 	go func() {
 		_, werr := cB.WaitCommit(ctxCancel, nil, 26, nil)
 		cancelDone <- werr
 	}()
-	time.Sleep(5 * time.Millisecond)
+	waitForWaiters(1)
 	doCancel()
 	if err := <-cancelDone; !errors.Is(err, context.Canceled) {
 		t.Fatalf("cancelled WaitCommit = %v, want context.Canceled", err)
@@ -362,7 +390,7 @@ func TestCoordinatorReaderSlotsWriterContentionShrinkAndWaitCommit(t *testing.T)
 		_, werr := cB.WaitCommit(context.Background(), closeCh, 26, nil)
 		closeDone <- werr
 	}()
-	time.Sleep(5 * time.Millisecond)
+	waitForWaiters(1)
 	close(closeCh)
 	if err := <-closeDone; !errors.Is(err, ErrCoordinatorClosed) {
 		t.Fatalf("closeCh WaitCommit = %v, want ErrCoordinatorClosed", err)
@@ -385,9 +413,9 @@ func TestCoordinatorReaderSlotsWriterContentionShrinkAndWaitCommit(t *testing.T)
 }
 
 func TestPropCoordinatorSlotTableAndCommits(t *testing.T) {
+	rootDir := t.TempDir()
 	rapid.Check(t, func(t *rapid.T) {
-		dir := os.TempDir()
-		sub, err := os.MkdirTemp(dir, "pando-coord-prop-*")
+		sub, err := os.MkdirTemp(rootDir, "iter-*")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -553,10 +581,10 @@ func FuzzCoordinatorUntrustedLockFile(f *testing.F) {
 	// Zero nonce must be rejected and replaced even when StoreID matches.
 	f.Add(makeSeed(storeID, 2, 0, 0, 10, 0, 0))
 
-	var badMax [coordHeaderSize + coordSlotSize]byte
-	copy(badMax[0:8], coordMagicStr)
-	binary.NativeEndian.PutUint32(badMax[8:12], coordVersion)
-	binary.NativeEndian.PutUint32(badMax[12:16], ^uint32(0))
+	var badMax [CoordHeaderSize + CoordSlotSize]byte
+	copy(badMax[0:len(coordMagicStr)], coordMagicStr)
+	binary.NativeEndian.PutUint32(badMax[CoordVersionOffset:CoordVersionOffset+4], coordVersion)
+	binary.NativeEndian.PutUint32(badMax[CoordMaxReadersOffset:CoordMaxReadersOffset+4], ^uint32(0))
 	f.Add(badMax[:])
 
 	f.Fuzz(func(t *testing.T, raw []byte) {
@@ -636,16 +664,19 @@ func TestCoordinatorConcurrentCloseMisalignedHeaderAndOddShrink(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = c.Close() })
 	atomic.StoreUint32(&c.header().ShrinkSeq, 9) // crashed previous writer
 	rel, err := c.AcquireWriter(context.Background(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if sz, err := c.ReadStabilizedSize(func() (int64, error) { return 4096, nil }); err != nil || sz != 4096 {
+		rel()
 		t.Fatalf("ReadStabilizedSize under writer grant = (%d, %v), want (4096, nil)", sz, err)
 	}
 	c.BeginShrink()
 	if atomic.LoadUint32(&c.header().ShrinkSeq)&1 == 0 {
+		rel()
 		t.Fatal("BeginShrink did not mark ShrinkSeq odd")
 	}
 	rel() // release heals odd ShrinkSeq even if caller errored before EndShrink
@@ -663,12 +694,14 @@ func TestCoordinatorConcurrentCloseMisalignedHeaderAndOddShrink(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = cOld.Close() })
 	cOldPeer, err := OpenCoordinator(keepPath, id1, CoordinatorOptions{MaxReaders: 2, RetryInterval: 2 * time.Millisecond}, func() (uint64, error) {
 		return 5, nil
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = cOldPeer.Close() })
 	oldSlot, err := cOld.AcquireReaderSlot()
 	if err != nil {
 		t.Fatal(err)
@@ -682,6 +715,7 @@ func TestCoordinatorConcurrentCloseMisalignedHeaderAndOddShrink(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = cNew.Close() })
 	// cOldPeer (attached to the old sidecar) must still observe cOld's live slot!
 	if n := cOldPeer.ReapStaleReaders(); n != 0 {
 		t.Fatalf("cOldPeer reaped %d live slots on old sidecar after replacement", n)
@@ -839,45 +873,84 @@ func TestCoordinatorWaitCommitPollFallback(t *testing.T) {
 	}
 	defer c.Close()
 
-	// 1. CommittedSeq wake in shared polling loop.
+	// 1. CommittedSeq wake in shared polling loop (synchronized once the poll loop completes its first disk check).
+	polled1 := make(chan struct{})
+	var once1 sync.Once
+	signalPolled1 := func() { once1.Do(func() { close(polled1) }) }
+	defer signalPolled1()
 	go func() {
-		time.Sleep(2 * time.Millisecond)
+		<-polled1
 		c.PublishCommit(7)
 	}()
 	ctx1, cancel1 := context.WithTimeout(context.Background(), 2*time.Second)
-	got, err := c.waitCommitPoll(ctx1, nil, 3, nil)
+	got, err := c.waitCommitPoll(ctx1, nil, 3, func() (uint64, error) {
+		signalPolled1()
+		return 3, nil
+	})
 	cancel1()
 	if err != nil || got != 7 {
 		t.Fatalf("waitCommitPoll CommittedSeq wake = (%d, %v), want (7, nil)", got, err)
 	}
 
-	// 2. WakeWaiters FutexSeq bump forces immediate checkDiskSeq error propagation.
-	var faulted atomic.Bool
+	// 2. WakeWaiters FutexSeq bumps force checkDiskSeq on every non-cadence tick:
+	// requiring 48 post-wake checks under a 1.5s budget completes in ~240ms when
+	// FutexSeq != fseq triggers checkDiskSeq, whereas cadence-only ticks%8 == 0
+	// would require 384 * 5ms >= 1.9s and fail with DeadlineExceeded.
+	polled2 := make(chan struct{})
+	var once2 sync.Once
+	signalPolled2 := func() { once2.Do(func() { close(polled2) }) }
+	defer signalPolled2()
+	stopWake := make(chan struct{})
+	var stopWakeOnce sync.Once
+	finishWake := func() { stopWakeOnce.Do(func() { close(stopWake) }) }
+	defer finishWake()
+	var wakeChecks atomic.Int32
 	go func() {
-		time.Sleep(2 * time.Millisecond)
-		faulted.Store(true)
-		c.WakeWaiters()
+		<-polled2
+		ticker := time.NewTicker(250 * time.Microsecond)
+		defer ticker.Stop()
+		for {
+			c.WakeWaiters()
+			select {
+			case <-stopWake:
+				return
+			case <-ticker.C:
+			}
+		}
 	}()
-	ctx2, cancel2 := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 1500*time.Millisecond)
 	_, err = c.waitCommitPoll(ctx2, nil, 7, func() (uint64, error) {
-		if faulted.Load() {
-			return 0, ErrFaulted
+		select {
+		case <-polled2:
+			if wakeChecks.Add(1) >= 48 {
+				return 0, ErrFaulted
+			}
+		default:
+			signalPolled2()
 		}
 		return 7, nil
 	})
 	cancel2()
+	finishWake()
 	if !errors.Is(err, ErrFaulted) {
-		t.Fatalf("waitCommitPoll WakeWaiters fault wake = %v, want ErrFaulted", err)
+		t.Fatalf("waitCommitPoll WakeWaiters fault wake = %v, want ErrFaulted (wakeChecks=%d)", err, wakeChecks.Load())
 	}
 
-	// 3. closeCh termination returns ErrCoordinatorClosed.
+	// 3. closeCh termination returns ErrCoordinatorClosed after entering the polling loop.
+	polled3 := make(chan struct{})
+	var once3 sync.Once
+	signalPolled3 := func() { once3.Do(func() { close(polled3) }) }
+	defer signalPolled3()
 	closeCh := make(chan struct{})
 	go func() {
-		time.Sleep(2 * time.Millisecond)
+		<-polled3
 		close(closeCh)
 	}()
 	ctx3, cancel3 := context.WithTimeout(context.Background(), 2*time.Second)
-	_, err = c.waitCommitPoll(ctx3, closeCh, 7, nil)
+	_, err = c.waitCommitPoll(ctx3, closeCh, 7, func() (uint64, error) {
+		signalPolled3()
+		return 7, nil
+	})
 	cancel3()
 	if !errors.Is(err, ErrCoordinatorClosed) {
 		t.Fatalf("waitCommitPoll closeCh = %v, want ErrCoordinatorClosed", err)

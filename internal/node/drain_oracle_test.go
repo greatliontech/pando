@@ -33,11 +33,6 @@ func (l BranchBuffered) DrainBuffer(c *Config, page []byte, sink func(Msg)) {
 	initBuffer(c, page)
 }
 
-// oracleMerged is the buffer DrainSpilled lands the merged run in,
-// reused across drains so a warm oracle allocates nothing — the
-// package's tests never run in parallel.
-var oracleMerged []Msg
-
 // DrainSpilled yields both runs merged in key order — the sidecar's
 // entries first on equal keys (they are strictly older), arrival-stable
 // overall — then empties both and resets the fence. The sink receives
@@ -62,8 +57,12 @@ func (l BranchBuffered) DrainSpilled(c *Config, page []byte, side []byte, sc *Sc
 	if _, _, ok, _ := windowOf(c, page); !ok {
 		return
 	}
-	oracleMerged = mergedRun(l, c, page, []ChainPage{{Buf: side}}, sc, oracleMerged[:0])
-	for _, m := range oracleMerged {
+	// At depth 1 (len(chain) == 1), MergedRun performs a single two-run
+	// merge directly into dst without touching sc.mergedBuf, so sc.merged
+	// serves as the warm caller-owned destination buffer with zero globals.
+	chain := [1]ChainPage{{Buf: side}}
+	sc.merged = mergedRun(l, c, page, chain[:], sc, sc.merged[:0])
+	for _, m := range sc.merged {
 		sink(m)
 	}
 	runReset(side, sideHi)

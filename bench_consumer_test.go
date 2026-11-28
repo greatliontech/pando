@@ -5,7 +5,6 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math/rand/v2"
-	"os"
 	"sort"
 	"testing"
 )
@@ -27,35 +26,60 @@ import (
 // descriptors over the corpus) make these warm-cache floors — the
 // numbers price the engine's steady serving path, not cold starts.
 
-var dnsTypeCode = map[string]uint16{
-	"A": 1, "NS": 2, "CNAME": 5, "SOA": 6, "MX": 15, "TXT": 16,
-	"AAAA": 28, "DNAME": 39, "RRSIG": 46,
+func dnsTypeCode(rtype string) uint16 {
+	switch rtype {
+	case "A":
+		return 1
+	case "NS":
+		return 2
+	case "CNAME":
+		return 5
+	case "SOA":
+		return 6
+	case "MX":
+		return 15
+	case "TXT":
+		return 16
+	case "AAAA":
+		return 28
+	case "DNAME":
+		return 39
+	case "RRSIG":
+		return 46
+	default:
+		panic("unknown dns rtype: " + rtype)
+	}
+}
+
+type dnsRecSpec struct {
+	rtype  string
+	size   int
+	weight int
 }
 
 // dnsRecTypes carries the per-host record mix with realistic value
 // sizes; query-selection weights match grove's harness (values are
 // written for every type per host — the weights shape the QUERY mix,
 // not the stored sizes).
-var dnsRecTypes = []struct {
-	rtype  string
-	size   int
-	weight int
-}{
-	{"A", 4, 40},
-	{"AAAA", 16, 25},
-	{"MX", 20, 5},
-	{"TXT", 200, 10},
-	{"CNAME", 30, 15},
-	{"RRSIG", 500, 5},
+func dnsRecTypes() [6]dnsRecSpec {
+	return [6]dnsRecSpec{
+		{"A", 4, 40},
+		{"AAAA", 16, 25},
+		{"MX", 20, 5},
+		{"TXT", 200, 10},
+		{"CNAME", 30, 15},
+		{"RRSIG", 500, 5},
+	}
 }
 
 func dnsPickType(rng *rand.Rand) string {
+	recTypes := dnsRecTypes()
 	total := 0
-	for _, r := range dnsRecTypes {
+	for _, r := range recTypes {
 		total += r.weight
 	}
 	n := rng.IntN(total)
-	for _, r := range dnsRecTypes {
+	for _, r := range recTypes {
 		if n < r.weight {
 			return r.rtype
 		}
@@ -64,19 +88,9 @@ func dnsPickType(rng *rand.Rand) string {
 	return "A"
 }
 
-// dnsSubLabels are the name shapes as PARENT-FIRST label lists under
-// the zone (flat hosts through DKIM-deep), so ancestor derivation is
-// prefix truncation.
-var dnsSubLabels = [][]string{
-	{"host%07d"},
-	{"srv%07d"},
-	{"mail%07d"},
-	{"cdn", "web%07d"},
-	{"prod", "k8s", "node%07d"},
-	{"mail", "_domainkey", "_dmarc%07d"},
+func dnsZoneLabels() [2]string {
+	return [2]string{"com", "example"}
 }
-
-var dnsZoneLabels = []string{"com", "example"}
 
 // dnsNameKey encodes reversed labels: each label followed by 0xFF.
 func dnsNameKey(labels []string) []byte {
@@ -92,17 +106,28 @@ func dnsNameKey(labels []string) []byte {
 func dnsRecordKey(name []byte, rtype string) []byte {
 	k := append([]byte(nil), name...)
 	k = append(k, 0, 0, 1)
-	code := dnsTypeCode[rtype]
+	code := dnsTypeCode(rtype)
 	return append(k, byte(code>>8), byte(code))
 }
 
-// dnsHostLabels is host i's parent-first label list under the zone.
+// dnsHostLabels is host i's parent-first label list under the zone
+// (flat hosts through DKIM-deep), so ancestor derivation is prefix
+// truncation.
 func dnsHostLabels(hostIdx int) []string {
-	tmpl := dnsSubLabels[hostIdx%len(dnsSubLabels)]
-	labels := make([]string, len(tmpl))
-	copy(labels, tmpl[:len(tmpl)-1])
-	labels[len(tmpl)-1] = fmt.Sprintf(tmpl[len(tmpl)-1], hostIdx)
-	return labels
+	switch hostIdx % 6 {
+	case 0:
+		return []string{fmt.Sprintf("host%07d", hostIdx)}
+	case 1:
+		return []string{fmt.Sprintf("srv%07d", hostIdx)}
+	case 2:
+		return []string{fmt.Sprintf("mail%07d", hostIdx)}
+	case 3:
+		return []string{"cdn", fmt.Sprintf("web%07d", hostIdx)}
+	case 4:
+		return []string{"prod", "k8s", fmt.Sprintf("node%07d", hostIdx)}
+	default:
+		return []string{"mail", "_domainkey", fmt.Sprintf("_dmarc%07d", hostIdx)}
+	}
 }
 
 // dnsZoneDB loads one zone of nHosts (apex SOA/NS plus every record
@@ -110,11 +135,7 @@ func dnsHostLabels(hostIdx int) []string {
 // shape.
 func dnsZoneDB(b *testing.B, nHosts int) (*DB, string) {
 	b.Helper()
-	dir, err := os.MkdirTemp(".", "bench-dns-*")
-	if err != nil {
-		b.Fatal(err)
-	}
-	b.Cleanup(func() { os.RemoveAll(dir) })
+	dir := benchDir(b)
 	db, err := openOrCreate(dir+"/dns.pando", Options{})
 	if err != nil {
 		b.Fatal(err)
@@ -127,14 +148,16 @@ func dnsZoneDB(b *testing.B, nHosts int) (*DB, string) {
 			return err
 		}
 		type kv struct{ k, v []byte }
-		apex := dnsNameKey(dnsZoneLabels)
+		zl := dnsZoneLabels()
+		recTypes := dnsRecTypes()
+		apex := dnsNameKey(zl[:])
 		pairs := []kv{
 			{dnsRecordKey(apex, "SOA"), make([]byte, 60)},
 			{dnsRecordKey(apex, "NS"), make([]byte, 40)},
 		}
 		for h := 0; h < nHosts; h++ {
-			name := dnsNameKey(append(append([]string(nil), dnsZoneLabels...), dnsHostLabels(h)...))
-			for _, rt := range dnsRecTypes {
+			name := dnsNameKey(append(append([]string(nil), zl[:]...), dnsHostLabels(h)...))
+			for _, rt := range recTypes {
 				v := make([]byte, rt.size)
 				for i := range v {
 					v[i] = byte(h + i)
@@ -170,6 +193,7 @@ type dnsQuery struct {
 }
 
 func dnsBuildQueries(rng *rand.Rand, nHosts, n int) []dnsQuery {
+	zl := dnsZoneLabels()
 	qs := make([]dnsQuery, n)
 	for i := range qs {
 		hostIdx := rng.IntN(nHosts)
@@ -179,19 +203,19 @@ func dnsBuildQueries(rng *rand.Rand, nHosts, n int) []dnsQuery {
 		if q.miss {
 			hostIdx = nHosts + rng.IntN(nHosts) // nonexistent host
 		}
-		labels := append(append([]string(nil), dnsZoneLabels...), dnsHostLabels(hostIdx)...)
+		labels := append(append([]string(nil), zl[:]...), dnsHostLabels(hostIdx)...)
 		name := dnsNameKey(labels)
 		q.direct = dnsRecordKey(name, dnsPickType(rng))
 		q.existence = append(append([]byte(nil), name...), 0)
 		// Ancestor walk: every ancestor of qname from the apex down
 		// (exclusive of qname itself), two checks each.
-		for l := len(dnsZoneLabels); l < len(labels); l++ {
+		for l := len(zl); l < len(labels); l++ {
 			anc := dnsNameKey(labels[:l])
 			q.ancestors = append(q.ancestors, dnsRecordKey(anc, "NS"), dnsRecordKey(anc, "DNAME"))
 		}
 		if q.miss {
 			// Wildcard walk on NXDOMAIN: *.parent, walking up to the apex.
-			for l := len(labels) - 1; l >= len(dnsZoneLabels); l-- {
+			for l := len(labels) - 1; l >= len(zl); l-- {
 				wc := dnsNameKey(append(append([]string(nil), labels[:l]...), "*"))
 				q.wildcards = append(q.wildcards, dnsRecordKey(wc, "A"))
 			}
@@ -254,10 +278,11 @@ func BenchmarkDNS(b *testing.B) {
 	b.Run("get", func(b *testing.B) {
 		db, zone := dnsZoneDB(b, nHosts)
 		rng := rand.New(rand.NewPCG(7, 9))
+		zl := dnsZoneLabels()
 		keys := make([][]byte, 4096)
 		for i := range keys {
 			hostIdx := rng.IntN(nHosts)
-			labels := append(append([]string(nil), dnsZoneLabels...), dnsHostLabels(hostIdx)...)
+			labels := append(append([]string(nil), zl[:]...), dnsHostLabels(hostIdx)...)
 			keys[i] = dnsRecordKey(dnsNameKey(labels), dnsPickType(rng))
 		}
 		b.ResetTimer()
@@ -336,16 +361,20 @@ func pdbKey(buf []byte, logical uint32, hlc uint64) []byte {
 	return append(buf, s[:]...)
 }
 
-// pdbConfigs is the flush-policy matrix the defaults determination
-// measures: the plain tree against the buffered variants.
-var pdbConfigs = []struct {
+type pdbConfig struct {
 	name string
 	cfg  TreeConfig
-}{
-	{"plain", TreeConfig{SuffixWidth: 12}},
-	{"buffered", TreeConfig{SuffixWidth: 12, Branch: BranchBuffered}},
-	{"buffered-fence", TreeConfig{SuffixWidth: 12, Branch: BranchBuffered, BufferFence: true}},
-	{"buffered-sidecar", TreeConfig{SuffixWidth: 12, Branch: BranchBuffered, SidecarDepth: 1, BufferFence: true}},
+}
+
+// pdbConfigs is the flush-policy matrix the defaults determination
+// measures: the plain tree against the buffered variants.
+func pdbConfigs() [4]pdbConfig {
+	return [4]pdbConfig{
+		{"plain", TreeConfig{SuffixWidth: 12}},
+		{"buffered", TreeConfig{SuffixWidth: 12, Branch: BranchBuffered}},
+		{"buffered-fence", TreeConfig{SuffixWidth: 12, Branch: BranchBuffered, BufferFence: true}},
+		{"buffered-sidecar", TreeConfig{SuffixWidth: 12, Branch: BranchBuffered, SidecarDepth: 1, BufferFence: true}},
+	}
 }
 
 // BenchmarkProtodbApply: the raft apply-batch write shape — one
@@ -369,13 +398,9 @@ func BenchmarkProtodbApply(b *testing.B) {
 		{"sync", false},
 		{"anchored", true},
 	} {
-		for _, pc := range pdbConfigs {
+		for _, pc := range pdbConfigs() {
 			b.Run(mode.name+"/"+pc.name, func(b *testing.B) {
-				dir, err := os.MkdirTemp(".", "bench-pdb-*")
-				if err != nil {
-					b.Fatal(err)
-				}
-				b.Cleanup(func() { os.RemoveAll(dir) })
+				dir := benchDir(b)
 				db, err := openOrCreate(dir+"/pdb.pando", Options{Anchored: mode.anchored})
 				if err != nil {
 					b.Fatal(err)
@@ -451,13 +476,9 @@ func BenchmarkProtodbApply(b *testing.B) {
 func BenchmarkProtodbRead(b *testing.B) {
 	const keySpace = 20000
 	const versions = 6
-	for _, pc := range pdbConfigs {
+	for _, pc := range pdbConfigs() {
 		b.Run(pc.name, func(b *testing.B) {
-			dir, err := os.MkdirTemp(".", "bench-pdbr-*")
-			if err != nil {
-				b.Fatal(err)
-			}
-			b.Cleanup(func() { os.RemoveAll(dir) })
+			dir := benchDir(b)
 			db, err := openOrCreate(dir+"/pdbr.pando", Options{})
 			if err != nil {
 				b.Fatal(err)
@@ -522,13 +543,9 @@ func BenchmarkProtodbReverse(b *testing.B) {
 	const keySpace = 20000
 	const versions = 6
 	const steps = 16
-	for _, pc := range pdbConfigs {
+	for _, pc := range pdbConfigs() {
 		b.Run(pc.name, func(b *testing.B) {
-			dir, err := os.MkdirTemp(".", "bench-pdbv-*")
-			if err != nil {
-				b.Fatal(err)
-			}
-			b.Cleanup(func() { os.RemoveAll(dir) })
+			dir := benchDir(b)
 			db, err := openOrCreate(dir+"/pdbv.pando", Options{})
 			if err != nil {
 				b.Fatal(err)

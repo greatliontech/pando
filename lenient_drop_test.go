@@ -32,6 +32,29 @@ func lenientDrop(t *testing.T, db *DB, name string) DropReport {
 // rottedChildFixture builds trees c, b, a (c dropped so a sits at the
 // tail), rots a's first child frame — its content, so the judge
 // rejects it — and returns a's root, its first child and b's root.
+func firstBranchChild(t *testing.T, db *DB, name string) node.UnitID {
+	t.Helper()
+	var child node.UnitID
+	if err := db.View(func(tx *Tx) error {
+		raw, ok, err := tx.reg().Get([]byte(name))
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return fmt.Errorf("missing registry record %q", name)
+		}
+		rec, err := tree.DecodeRegRecord(raw)
+		if err != nil {
+			return err
+		}
+		child = node.BranchPlain{}.Ptr0(ptrTo(db.nodeConfig(rec)), tx.r.Run(rec.Root, 1))
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return child
+}
+
 func rottedChildFixture(t *testing.T, db *DB, path string) (root, child, bRoot node.UnitID) {
 	t.Helper()
 	branchRoot(t, db, "c", 3000)
@@ -40,20 +63,7 @@ func rottedChildFixture(t *testing.T, db *DB, path string) (root, child, bRoot n
 	if err := db.Update(func(tx *Tx) error { return tx.DropTree("c") }); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.View(func(tx *Tx) error {
-		raw, _, err := tx.reg().Get([]byte("a"))
-		if err != nil {
-			return err
-		}
-		rec, err := tree.DecodeRegRecord(raw)
-		if err != nil {
-			return err
-		}
-		child = node.BranchPlain{}.Ptr0(ptrTo(db.nodeConfig(rec)), tx.r.Run(root, 1))
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
+	child = firstBranchChild(t, db, "a")
 	rotAt(t, path, child, 20, []byte{0xAA, 0xBB, 0xCC, 0xDD}) // the child's content, past its header
 	return root, child, bRoot
 }
@@ -228,43 +238,39 @@ func TestLenientDropSkipPublishesWithTheBatch(t *testing.T) {
 	// A scoped lenient drop co-batched with a disjoint scoped closure
 	// runs under parallel apply: its count folds into the leader's and
 	// publishes with the batch.
-	for attempt := 0; attempt < 20; attempt++ {
-		db2, path2 := openTemp(t, Options{})
-		rottedChildFixture(t, db2, path2)
-		var rep DropReport
-		partitioned := runCoScoped(t, db2, []func() error{
-			func() error {
-				return db2.UpdateScoped([]string{"a"}, func(tx *Tx) error {
-					var err error
-					rep, err = tx.DropTreeLenient("a")
+	db2, path2 := openTemp(t, Options{})
+	rottedChildFixture(t, db2, path2)
+	var rep DropReport
+	if !runCoScoped(t, db2, []func() error{
+		func() error {
+			return db2.UpdateScoped([]string{"a"}, func(tx *Tx) error {
+				var err error
+				rep, err = tx.DropTreeLenient("a")
+				return err
+			})
+		},
+		func() error {
+			return db2.UpdateScoped([]string{"b"}, func(tx *Tx) error {
+				tr, err := tx.Tree("b")
+				if err != nil {
 					return err
-				})
-			},
-			func() error {
-				return db2.UpdateScoped([]string{"b"}, func(tx *Tx) error {
-					tr, err := tx.Tree("b")
-					if err != nil {
-						return err
-					}
-					return tr.Put([]byte("b-000000"), []byte("w"))
-				})
-			},
-		})
-		if !partitioned {
-			db2.Close()
-			continue
-		}
-		if rep.SkippedUnits != 1 {
-			t.Fatalf("the scoped lenient drop reported %+v, want one skipped unit", rep)
-		}
-		if s := db2.Stats(); s.SkippedUnits != 1 {
-			t.Fatalf("Stats.SkippedUnits after the parallel batch = %d, want the folded 1", s.SkippedUnits)
-		}
-		treeAbsent(t, db2, "a")
-		db2.Close()
-		return
+				}
+				return tr.Put([]byte("b-000000"), []byte("w"))
+			})
+		},
+	}) {
+		t.Fatal("scoped updates did not partition")
 	}
-	t.Fatal("scoped updates never co-batched in 20 attempts")
+	if rep.SkippedUnits != 1 {
+		t.Fatalf("the scoped lenient drop reported %+v, want one skipped unit", rep)
+	}
+	if s := db2.Stats(); s.SkippedUnits != 1 {
+		t.Fatalf("Stats.SkippedUnits after the parallel batch = %d, want the folded 1", s.SkippedUnits)
+	}
+	treeAbsent(t, db2, "a")
+	if err := db2.Close(); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // TestLenientDropSweepWaitsForThePinnedState: a snapshot pinned before
@@ -378,7 +384,7 @@ func TestLenientDropOfAFailedClosureArmsNothingInItsBatch(t *testing.T) {
 	defer db.Close()
 	rottedChildFixture(t, db, path)
 	errAfter := errors.New("the closure refused after the drop")
-	runCoScoped(t, db, []func() error{
+	runCoBatched(t, db, []func() error{
 		func() error {
 			err := db.Update(func(tx *Tx) error {
 				if _, err := tx.DropTreeLenient("a"); err != nil {
@@ -429,22 +435,7 @@ func TestLenientDropArmsTheSweepOnAZeroUnitFault(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	root := treeRoot(t, db, "a")
-	var child node.UnitID
-	if err := db.View(func(tx *Tx) error {
-		raw, _, err := tx.reg().Get([]byte("a"))
-		if err != nil {
-			return err
-		}
-		rec, err := tree.DecodeRegRecord(raw)
-		if err != nil {
-			return err
-		}
-		child = node.BranchPlain{}.Ptr0(ptrTo(db.nodeConfig(rec)), tx.r.Run(root, 1))
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
+	child := firstBranchChild(t, db, "a")
 	rotAt(t, path, child, 4, []byte{0xFF, 0xFF}) // the leaf's restart count, past its content: the parse refuses
 	rep := lenientDrop(t, db, "a")
 	if len(rep.Faults) != 1 || rep.Faults[0].Page != uint64(child) || rep.Faults[0].Units != 0 || rep.SkippedUnits != 0 {
@@ -495,6 +486,8 @@ func TestLenientDropSignalOutlivesTheOpen(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	dbSweep := db
+	t.Cleanup(func() { _ = dbSweep.Close() })
 	if !db.leakArmed() {
 		t.Fatal("the reopened store did not arm the sweep from the meta's mark")
 	}
@@ -518,6 +511,7 @@ func TestLenientDropSignalOutlivesTheOpen(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = db.Close() })
 	defer db.Close()
 	if db.leakArmed() {
 		t.Fatal("a settled store armed the sweep at open")
@@ -530,22 +524,8 @@ func TestLenientDropSignalOutlivesTheOpen(t *testing.T) {
 // its commit, so the mark clears and a reopen arms nothing.
 func TestLenientDropSettleCommitsWhenNothingLeaked(t *testing.T) {
 	db, path := openTemp(t, Options{NoChecksums: true})
-	root := node.UnitID(branchRoot(t, db, "a", 3000))
-	var child node.UnitID
-	if err := db.View(func(tx *Tx) error {
-		raw, _, err := tx.reg().Get([]byte("a"))
-		if err != nil {
-			return err
-		}
-		rec, err := tree.DecodeRegRecord(raw)
-		if err != nil {
-			return err
-		}
-		child = node.BranchPlain{}.Ptr0(ptrTo(db.nodeConfig(rec)), tx.r.Run(root, 1))
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
+	branchRoot(t, db, "a", 3000)
+	child := firstBranchChild(t, db, "a")
 	rotAt(t, path, child, 4, []byte{0xFF, 0xFF})
 	rep := lenientDrop(t, db, "a")
 	if len(rep.Faults) != 1 || rep.SkippedUnits != 0 {

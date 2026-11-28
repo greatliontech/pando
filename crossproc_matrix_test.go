@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/greatliontech/pando/internal/node"
+	"github.com/greatliontech/pando/internal/pager"
 )
 
 func openLockFileRWForTest(lockPath string) (*os.File, error) {
@@ -762,7 +763,7 @@ func TestCrossProcessCorruptLiveReaderSlotSweepAndStats(t *testing.T) {
 		binary.NativeEndian.PutUint64(raw[0:8], odd)
 		binary.NativeEndian.PutUint64(raw[8:16], seq)
 		binary.NativeEndian.PutUint64(raw[16:24], root)
-		base := int64(64 + slotIdx*32)
+		base := pager.CoordSlotOffset(slotIdx)
 		if _, werr := lockFile.WriteAt(raw[:], base); werr != nil {
 			t.Fatal(werr)
 		}
@@ -831,7 +832,7 @@ func TestCrossProcessCorruptLiveReaderSlotSweepAndStats(t *testing.T) {
 	// Corrupt snVictim's live OS-locked slot so its Gen is stuck odd, and release snLag
 	// so ONLY the unsettled slot stands between dbA's allocator and snVictim's retired units!
 	victimSlot := snVictim.slotIdx
-	victimBase := int64(64 + victimSlot*32)
+	victimBase := pager.CoordSlotOffset(victimSlot)
 	var oddBuf [8]byte
 	binary.NativeEndian.PutUint64(oddBuf[:], 7)
 	if _, werr := lockFile.WriteAt(oddBuf[:], victimBase); werr != nil {
@@ -902,9 +903,12 @@ func TestCrossProcessCorruptLiveReaderSlotSweepAndStats(t *testing.T) {
 	if _, err := dbA.CompactStep(8); err != nil {
 		t.Fatalf("CompactStep with Seq=MaxUint64: %v", err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
-	_, _ = dbA.WaitCommit(ctx, 0)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	gotSeq, werr := dbA.WaitCommit(ctx, 0)
 	cancel()
+	if werr != nil || gotSeq < 10 || gotSeq == ^uint64(0) {
+		t.Fatalf("WaitCommit(afterSeq=0) with reader slot Seq=MaxUint64 = (%d, %v), want (committedSeq >= 10, nil)", gotSeq, werr)
+	}
 
 	// Restore clean slot state before deferred release.
 	dbB.coord.PublishReaderSlot(slotIdx, 1, 0)
