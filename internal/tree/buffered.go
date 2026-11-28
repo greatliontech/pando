@@ -129,15 +129,81 @@ func (t *Tree) sidecarPage(id node.UnitID) ([]byte, error) {
 	return t.typedPage(id, node.PageBufferSidecar)
 }
 
+// validateMsg enforces the tree-tier message contract
+// (REQ-format-message-encoding): Op = 0x01 (Put) or Op = 0x02 (Delete)
+// with VLen == 0. Cold formatting lives out of line so validateMsg
+// inlines into two scalar comparisons on every hot message probe.
+func validateMsg(m node.Msg) error {
+	if m.Op == opPut || (m.Op == opDel && len(m.Val) == 0) {
+		return nil
+	}
+	return invalidMsgErr(m)
+}
+
+func invalidMsgErr(m node.Msg) error {
+	if m.Op == opDel {
+		return fmt.Errorf("%w: buffered delete message carries %d-byte value", ErrCorrupt, len(m.Val))
+	}
+	return fmt.Errorf("%w: buffered message carries unknown op %#x", ErrCorrupt, m.Op)
+}
+
+// validateBranch validates a branch frame's layout structure and, for
+// buffered branches, every in-page buffered message's tree-tier op/value
+// invariants.
+func (t *Tree) validateBranch(page []byte) error {
+	if err := t.branch.Validate(&t.cfg, page); err != nil {
+		return err
+	}
+	if t.bb == nil {
+		return nil
+	}
+	n, err := t.bb.BufferCount(&t.cfg, page)
+	if err != nil {
+		return err
+	}
+	for i := 0; i < n; i++ {
+		m, err := t.bb.BufferAt(&t.cfg, page, i)
+		if err != nil {
+			return err
+		}
+		if err := validateMsg(m); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// validateSidecar validates a sidecar frame's layout structure and every
+// buffered message's tree-tier op/value invariants.
+func (t *Tree) validateSidecar(side []byte) error {
+	if err := node.ValidateSidecar(&t.cfg, side); err != nil {
+		return err
+	}
+	n, err := node.SidecarCount(&t.cfg, side)
+	if err != nil {
+		return err
+	}
+	for i := 0; i < n; i++ {
+		m, err := node.SidecarAt(&t.cfg, side, i)
+		if err != nil {
+			return err
+		}
+		if err := validateMsg(m); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // resolveMsg turns the newest message for a key into Get's answer.
 func resolveMsg(m node.Msg) ([]byte, bool, error) {
-	switch m.Op {
-	case opPut:
-		return m.Val, true, nil
-	case opDel:
-		return nil, false, nil
+	if err := validateMsg(m); err != nil {
+		return nil, false, err
 	}
-	return nil, false, fmt.Errorf("%w: buffered message carries unknown op %#x", ErrCorrupt, m.Op)
+	if m.Op == opPut {
+		return m.Val, true, nil
+	}
+	return nil, false, nil
 }
 
 // putBuffered enqueues a put at the root buffer. A leaf-only tree has
@@ -440,7 +506,7 @@ func (t *Tree) writableSidecar(id node.UnitID, buf []byte, sid node.UnitID) ([]b
 	if node.TypeOf(nb) != node.PageBufferSidecar {
 		return nil, 0, fmt.Errorf("%w: page %d type %#x, want %#x", ErrCorrupt, sid, node.TypeOf(nb), node.PageBufferSidecar)
 	}
-	if err := node.ValidateSidecar(&t.cfg, nb); err != nil {
+	if err := t.validateSidecar(nb); err != nil {
 		return nil, 0, t.verdict(sid, err)
 	}
 	t.countUnits(t.runUnits, kindSidecar)
@@ -820,17 +886,13 @@ func (t *Tree) deliver(path []level, id node.UnitID, buf []byte, msgs, keepers [
 	return deep, nil
 }
 
-// mergedRunView returns the merged view of a sidecar-extended buffer:
+// mergedRunViewInto returns the merged view of a sidecar-extended buffer:
 // the node tier's merged run over the page and its resolved chain —
-// key order, older runs' entries first on equal keys — in a slice
-// allocated for it (the collection rides the tree's scratch), empty
-// when every run is. nil with no error when the page carries no
-// sidecar (callers use the in-page run directly). Borrowed: the Msg
-// slices point into the pages.
-func (t *Tree) mergedRunView(id node.UnitID, buf []byte) ([]node.Msg, error) {
-	return t.mergedRunViewInto(id, buf, nil)
-}
-
+// key order, older runs' entries first on equal keys — writing into
+// dst[:0] (the collection rides the tree's scratch), empty when every run
+// is. nil with no error when the page carries no sidecar (callers use
+// the in-page run directly). Borrowed: the Msg slices point into the
+// pages.
 func (t *Tree) mergedRunViewInto(id node.UnitID, buf []byte, dst []node.Msg) ([]node.Msg, error) {
 	sid, has, err := t.bb.Sidecar(&t.cfg, buf)
 	if err != nil {
@@ -869,14 +931,21 @@ func (v runView) Len() int { return v.n }
 
 // At returns message i of the run; an in-page message outside its
 // run — the committed page rotted since the view was made — is the
-// structure's verdict, named with the page.
+// structure's verdict, named with the page, and every message is checked
+// against the tree-tier op/value contract.
 func (v runView) At(i int) (node.Msg, error) {
+	var m node.Msg
 	if v.msgs != nil {
-		return v.msgs[i], nil
+		m = v.msgs[i]
+	} else {
+		var err error
+		m, err = v.t.bb.BufferAt(&v.t.cfg, v.page, i)
+		if err != nil {
+			return node.Msg{}, v.t.verdict(v.id, err)
+		}
 	}
-	m, err := v.t.bb.BufferAt(&v.t.cfg, v.page, i)
-	if err != nil {
-		return node.Msg{}, v.t.verdict(v.id, err)
+	if err := validateMsg(m); err != nil {
+		return node.Msg{}, err
 	}
 	return m, nil
 }
@@ -1082,8 +1151,10 @@ func (t *Tree) collectAllMsgs(id node.UnitID, buf []byte) ([]node.Msg, error) {
 // Structural changes surface through the pathChanged signal, raised by
 // pushSep and removeEmpty themselves.
 func (t *Tree) applyMsgAtLeaf(path []level, leafID node.UnitID, leafBuf []byte, m node.Msg) error {
-	switch m.Op {
-	case opPut:
+	if err := validateMsg(m); err != nil {
+		return err
+	}
+	if m.Op == opPut {
 		e, err := t.buildEntry(m.Key, m.Val)
 		if err != nil {
 			return err
@@ -1100,32 +1171,30 @@ func (t *Tree) applyMsgAtLeaf(path []level, leafID node.UnitID, leafBuf []byte, 
 		}
 		_, _, _, err = t.upsertLeaf(path, leafBuf, leafID, rightmost, e, m.Key)
 		return err
-	case opDel:
-		freed, ok, err := t.leaf.Delete(&t.cfg, leafBuf, &t.sc, m.Key, t.tcFn)
-		if err != nil {
-			return t.verdict(leafID, err)
-		}
-		if err := t.checkTC(); err != nil {
-			return err
-		}
-		if !ok {
-			// Unreachable by construction: a delete message is enqueued
-			// only after a presence check in the same single-writer
-			// operation, and drains preserve per-key order — the put
-			// that made the key present always applies first. A miss
-			// here means the file or the drain lost a write.
-			return fmt.Errorf("%w: buffered delete of %x found no entry", ErrCorrupt, m.Key)
-		}
-		t.retireFreed(freed)
-		if err := t.checkTC(); err != nil {
-			return err // a retirement parked a verdict
-		}
-		if node.Count(leafBuf) == 0 {
-			return t.removeEmpty(path, leafID)
-		}
-		return nil
 	}
-	return fmt.Errorf("%w: buffered message carries unknown op %#x", ErrCorrupt, m.Op)
+	freed, ok, err := t.leaf.Delete(&t.cfg, leafBuf, &t.sc, m.Key, t.tcFn)
+	if err != nil {
+		return t.verdict(leafID, err)
+	}
+	if err := t.checkTC(); err != nil {
+		return err
+	}
+	if !ok {
+		// Unreachable by construction: a delete message is enqueued
+		// only after a presence check in the same single-writer
+		// operation, and drains preserve per-key order — the put
+		// that made the key present always applies first. A miss
+		// here means the file or the drain lost a write.
+		return fmt.Errorf("%w: buffered delete of %x found no entry", ErrCorrupt, m.Key)
+	}
+	t.retireFreed(freed)
+	if err := t.checkTC(); err != nil {
+		return err // a retirement parked a verdict
+	}
+	if node.Count(leafBuf) == 0 {
+		return t.removeEmpty(path, leafID)
+	}
+	return nil
 }
 
 // applyOversized applies a message too large for an empty buffer:
@@ -1180,12 +1249,12 @@ func (t *Tree) applyOversized(path []level, id node.UnitID, buf []byte, m node.M
 // applyMsgPlain applies a message through the plain write path — the
 // lone-leaf-root case, where no buffers exist.
 func (t *Tree) applyMsgPlain(m node.Msg) error {
-	switch m.Op {
-	case opPut:
-		return t.putPlain(m.Key, m.Val)
-	case opDel:
-		_, err := t.delPlain(m.Key)
+	if err := validateMsg(m); err != nil {
 		return err
 	}
-	return fmt.Errorf("%w: buffered message carries unknown op %#x", ErrCorrupt, m.Op)
+	if m.Op == opPut {
+		return t.putPlain(m.Key, m.Val)
+	}
+	_, err := t.delPlain(m.Key)
+	return err
 }

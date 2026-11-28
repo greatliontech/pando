@@ -43,7 +43,7 @@ type Stats struct {
 	SyncNanos       uint64 // time in commit I/O (write + fsync + meta)
 	RetiredUnits    uint64 // units handed to reclamation by committed batches
 	ReusedUnits     uint64 // units served from the retired-page log this open
-	Quarantined     uint64 // retired-page-log truncations found at open
+	Quarantined     uint64 // unsettled retired-page-log truncations seen at open or cross-process sync
 	SkippedUnits    uint64 // units lenient drops left to the sweep
 
 	// Open-snapshot accounting (instantaneous).

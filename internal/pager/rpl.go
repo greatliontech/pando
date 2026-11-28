@@ -361,8 +361,9 @@ func (p *Pager) recordQuarantine() {
 	p.quarantineMu.Unlock()
 }
 
-// Quarantined reports RPL chain truncations this open (corrupt or
-// unreachable segments discovered by the recovery walk).
+// Quarantined reports unsettled RPL chain truncations encountered at open
+// or cross-process write sync (settled once a sweep marks every state
+// through the truncation).
 func (p *Pager) Quarantined() uint64 { return p.quarantined.Load() }
 
 // resetCursor rewinds the batch-local consumption overlay to the
@@ -654,6 +655,15 @@ func (p *Pager) MaintDrainLog() {
 	}
 }
 
+// scanCand is one cached targeted candidate: a chain position — the
+// chain is immutable within a batch, only the cursor moves — plus the
+// entry. Every take re-judges validity against live batch state; the
+// cache only spares the walk.
+type scanCand struct {
+	si, ei int
+	ent    rplEntry
+}
+
 // targetedTake serves a multi-page contiguity miss whose chase ended
 // at the blocked-entry budget by consuming one listed entry of at
 // least n pages from the region the chase could not reach — one pass
@@ -674,15 +684,6 @@ func (p *Pager) MaintDrainLog() {
 // commit's own entries. Lowest-first is ordinary demand's order; an
 // order deferring packs behind other sufficient candidates would
 // starve their absorption (REQ-maint-defrag).
-// scanCand is one cached targeted candidate: a chain position — the
-// chain is immutable within a batch, only the cursor moves — plus the
-// entry. Every take re-judges validity against live batch state; the
-// cache only spares the walk.
-type scanCand struct {
-	si, ei int
-	ent    rplEntry
-}
-
 func (p *Pager) targetedTake(n int) bool {
 	if n <= 1 {
 		return false
@@ -1109,20 +1110,6 @@ func (p *Pager) TakeLaggingReleased() bool {
 	return v
 }
 
-// composeRPL builds the batch's retired-page-log update. Called by
-// Commit before any page is written.
-//
-// The batch's full accounting happens here: pool pages not reallocated
-// are re-retired under seq, fully consumed segments' pages are retired,
-// and a replaced tail's page is retired — all listed in the new tail
-// before the meta names it.
-//
-// Segment pages prefer the pool — a fresh-only rule would grow the
-// file one page per retiring commit forever, since the segment churn
-// itself can never be pool-served. The log-consumes-its-own-storage
-// fixed point is broken by peeling candidates BEFORE the remainder is
-// computed: the peel only removes pages from the remainder, and peeled
-// pages that end up unused are re-retired like any other pulled page.
 // relistBlocked is the blocked-form re-list transform: the entry
 // re-lists under the consuming commit's seq with its original alloc
 // preserved (REQ-reclaim-consume — the interval survives the cycle),
@@ -1144,6 +1131,20 @@ func relistBlocked(e rplEntry, seq uint64) rplEntry {
 	return e
 }
 
+// composeRPL builds the batch's retired-page-log update. Called by
+// Commit before any page is written.
+//
+// The batch's full accounting happens here: pool pages not reallocated
+// are re-retired under seq, fully consumed segments' pages are retired,
+// and a replaced tail's page is retired — all listed in the new tail
+// before the meta names it.
+//
+// Segment pages prefer the pool — a fresh-only rule would grow the
+// file one page per retiring commit forever, since the segment churn
+// itself can never be pool-served. The log-consumes-its-own-storage
+// fixed point is broken by peeling candidates BEFORE the remainder is
+// computed: the peel only removes pages from the remainder, and peeled
+// pages that end up unused are re-retired like any other pulled page.
 func (p *Pager) composeRPL(seq uint64) rplUpdate {
 	defer p.evalAllocTracking()
 	// Pull for the peel before freezing the consumption overlay: the

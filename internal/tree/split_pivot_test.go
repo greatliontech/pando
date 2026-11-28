@@ -13,6 +13,15 @@ import (
 	"github.com/greatliontech/pando/internal/node"
 )
 
+func leafPivotForTest(t *Tree, cfg *node.Config, ents []node.Entry, lcps []int, kmax int, rightEdge bool) (int, bool, error) {
+	if cfg.SuffixWidth > 0 {
+		if k, ok, err := t.leafPivotMode(cfg, ents, lcps, kmax, rightEdge, true); err != nil || ok {
+			return k, ok, err
+		}
+	}
+	return t.leafPivotMode(cfg, ents, lcps, kmax, rightEdge, false)
+}
+
 // TestSplitPivotBuildsUnderShuffledPuts: every insertion order of a
 // valid key set is a valid write sequence, so no order may fail a
 // split. The differential loader's ivl-segb/heavykeys/6000 oracle,
@@ -135,7 +144,7 @@ func TestLeafPivotFindsAnyFeasible(t *testing.T) {
 			}
 		}
 		for _, rightEdge := range []bool{false, true} {
-			k, ok, err := tr.leafPivot(&cfg, ents, lcps, kmax, rightEdge)
+			k, ok, err := leafPivotForTest(tr, &cfg, ents, lcps, kmax, rightEdge)
 			if err != nil {
 				t.Fatalf("iter %d: leafPivot err: %v", iter, err)
 			}

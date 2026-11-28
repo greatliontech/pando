@@ -29,7 +29,6 @@ import (
 //
 // RegRecordSize is the fixed 16-byte wire length of a registry record.
 const RegRecordSize = 16
-const regRecordSize = RegRecordSize
 
 // MaxNodeSizeExp is the structural exponent cap: node size is bounded
 // by the u16 in-node offset domain (64 KiB) over the fixed 4 KiB unit
@@ -85,8 +84,8 @@ func EncodeRegRecord(r RegRecord) []byte {
 
 // DecodeRegRecord parses a registry entry.
 func DecodeRegRecord(b []byte) (RegRecord, error) {
-	if len(b) != regRecordSize {
-		return RegRecord{}, fmt.Errorf("%w: registry record of %d bytes, want %d", ErrCorrupt, len(b), regRecordSize)
+	if len(b) != RegRecordSize {
+		return RegRecord{}, fmt.Errorf("%w: registry record of %d bytes, want %d", ErrCorrupt, len(b), RegRecordSize)
 	}
 	if b[10] == 0 {
 		return RegRecord{}, fmt.Errorf("%w: registry record carries zero group target", ErrCorrupt)

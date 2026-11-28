@@ -50,12 +50,12 @@ func segContentLen(e Entry) int {
 	return n
 }
 
-// vregEnd is the end of the value region: the restart-table base.
+// segVregEnd is the end of the value region: the restart-table base.
 func segVregEnd(c *Config, p []byte) int {
 	return c.contentEnd() - restartSize*pageRestarts(p)
 }
 
-// entryVOff reads the VOff field of the entry at off; restart is whether
+// segEntryVOff reads the VOff field of the entry at off; restart is whether
 // the entry is a restart form.
 func segEntryVOff(p []byte, off int, restart bool) int {
 	if restart {
@@ -64,7 +64,7 @@ func segEntryVOff(p []byte, off int, restart bool) int {
 	return int(le.Uint16(p[off+5:]))
 }
 
-// valBound returns the end of the value-region content of the entry whose
+// segValBound returns the end of the value-region content of the entry whose
 // successor starts at nextOff — the successor's VOff in page order. rem is
 // how many entries remain in the current group after the current one
 // (zero means the successor, if any, is group j+1's restart); the last

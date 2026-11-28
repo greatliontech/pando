@@ -1035,7 +1035,7 @@ func TestLinkedSidecarAtZeroIsCorrupt(t *testing.T) {
 		t.Fatal("harness: SetSidecar refused a head of 0")
 	}
 	tr.gen++
-	if _, err := tr.mergedRunView(tr.root, rootBuf); !errors.Is(err, ErrCorrupt) {
+	if _, err := tr.mergedRunViewInto(tr.root, rootBuf, nil); !errors.Is(err, ErrCorrupt) {
 		t.Fatalf("view of a chain linked at unit 0 = %v, want ErrCorrupt", err)
 	}
 	if _, ok, err := tr.Get([]byte("k000000")); !errors.Is(err, ErrCorrupt) || ok {

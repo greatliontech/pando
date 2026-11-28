@@ -1050,10 +1050,10 @@ func FuzzOverflowHeadUntrustedBytes(f *testing.F) {
 // FuzzBufferedDualPageAndSidecarChainUntrustedBytes simultaneously mutates a
 // 0x05 buffered branch page and a two-page 0x07 sidecar chain across 4..64 KiB
 // geometries (including Encrypted and BufferFence), verifying:
-//  1. Validate, ValidateSidecar, Sidecar, SidecarCount, SidecarNext, SidecarRead,
-//     BufferCount, BufferAt, BufferRead, and 1-/2-page MergedRun never panic on
-//     simultaneously untrusted (page, side1, side2) slices and wrap any error in
-//     ErrCorrupt+(ErrStructure|ErrDigest);
+//  1. Validate, ValidateSidecar, Sidecar, SidecarCount, SidecarAt, SidecarNext,
+//     SidecarRead, BufferCount, BufferAt, BufferRead, and 1-/2-page MergedRun
+//     never panic on simultaneously untrusted (page, side1, side2) slices and
+//     wrap any error in ErrCorrupt+(ErrStructure|ErrDigest);
 //  2. Whenever Validate(page) == nil and ValidateSidecar(side1) == nil, writers
 //     (SpillMessage, AppendMessage, ResetBuffer, SetSidecar) never panic.
 func FuzzBufferedDualPageAndSidecarChainUntrustedBytes(f *testing.F) {
@@ -1179,8 +1179,14 @@ func FuzzBufferedDualPageAndSidecarChainUntrustedBytes(f *testing.F) {
 
 		for _, sp := range [][]byte{s1, s2} {
 			_ = SidecarNext(sp)
-			_, err = SidecarCount(cfg, sp)
+			scnt, err := SidecarCount(cfg, sp)
 			checkErr("SidecarCount", err)
+			for _, idx := range []int{0, scnt / 2, scnt - 1} {
+				if idx >= 0 {
+					_, err = SidecarAt(cfg, sp, idx)
+					checkErr("SidecarAt", err)
+				}
+			}
 			_, _, err = SidecarRead(cfg, sp, []byte("k/0010/00000001"))
 			checkErr("SidecarRead", err)
 		}

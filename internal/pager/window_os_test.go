@@ -67,7 +67,7 @@ func TestWindowProtectionLifecycleOS(t *testing.T) {
 	if writable(p.m[winOff : winOff+1]) {
 		t.Fatal("window still writable after commit")
 	}
-	got := p.Unit(id)
+	got := p.Run(id, 1)
 	if got == nil || !bytes.Equal(got, pattern[:p.UnitSize()]) {
 		t.Fatal("window content wrong through the mapping after commit")
 	}
@@ -135,10 +135,10 @@ func TestWindowCommitRetryOS(t *testing.T) {
 	if err := p.Commit(id); err != nil {
 		t.Fatalf("retry: %v", err)
 	}
-	if err := p.Verify(id, 1); err != nil {
+	if _, err := p.Frame(id, 1); err != nil {
 		t.Fatal(err)
 	}
-	if got := p.Unit(id); got == nil || got[0] != 0x3C {
+	if got := p.Run(id, 1); got == nil || got[0] != 0x3C {
 		t.Fatal("window content wrong after retried commit")
 	}
 }

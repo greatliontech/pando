@@ -205,10 +205,6 @@ type PageReader interface {
 	// authenticates) the follower payload of overflow run head into dst,
 	// bypassing per-version read and plaintext caches.
 	ExtentBodyJudged(dst []byte, head node.UnitID, hb []byte, length uint64) ([]byte, error)
-	// Verify checks a committed n-unit frame's trailing digest or AEAD
-	// tag; the provider owns the once-per-(frame, committed version) per
-	// open dedup.
-	Verify(first node.UnitID, n int) error
 	// RunVerified and MarkRunVerified are the once-per-version dedup for
 	// unencrypted extent run digests, keyed by head page.
 	RunVerified(head node.UnitID) bool

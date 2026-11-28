@@ -143,7 +143,7 @@ func FuzzPagerReclaimConservationConsumeAndInterval(f *testing.F) {
 			// (REQ-reclaim-interval, REQ-reclaim-pin).
 			if ancMap, ok := stateUnits[p.anchorSeq()]; ok {
 				for id, wantByte := range ancMap {
-					got := p.Unit(id)
+					got := p.Run(id, 1)
 					if got == nil || got[1] != wantByte {
 						t.Fatalf("anchor seq %d unit %d overwritten (want %#x)", p.anchorSeq(), id, wantByte)
 					}
@@ -196,7 +196,7 @@ func FuzzPagerReclaimConservationConsumeAndInterval(f *testing.F) {
 				for _, r := range curLive {
 					for u := 0; u < r.n; u++ {
 						uid := r.first + node.UnitID(u)
-						snapMap[uid] = p.Unit(uid)[1]
+						snapMap[uid] = p.Run(uid, 1)[1]
 					}
 				}
 				stateUnits[p.meta.Seq] = snapMap

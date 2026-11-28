@@ -49,7 +49,7 @@ func TestAnchoredRecoversToCheckpoint(t *testing.T) {
 		t.Fatalf("crash recovered seq %d root %d, want 2/%d", rp.Meta().Seq, rp.Root(), roots[1])
 	}
 	for idx := 0; idx < 2; idx++ {
-		b := rp.Unit(roots[1] + node.UnitID(idx))
+		b := rp.Run(roots[1] + node.UnitID(idx), 1)
 		if b == nil || !bytes.Equal(b[:4096-8], payload(4096, 2, idx)[:4096-8]) {
 			t.Fatalf("checkpoint state page %d damaged", idx)
 		}
@@ -180,7 +180,7 @@ func TestAnchoredCrashSafety(t *testing.T) {
 				// Recovery landed on the anchor: its whole state must be
 				// intact — the un-anchored bound corrupts exactly here.
 				for idx := 0; idx < 2; idx++ {
-					b := rp.Unit(aRoot + node.UnitID(idx))
+					b := rp.Run(aRoot + node.UnitID(idx), 1)
 					if b == nil || !bytes.Equal(b[:4096-8], payload(4096, 1, idx)[:4096-8]) {
 						t.Fatalf("crashAt %d tear %d: anchor state page %d corrupted by post-anchor churn", crashAt, tear, idx)
 					}

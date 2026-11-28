@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/greatliontech/pando/internal/file"
 	"github.com/greatliontech/pando/internal/node"
 	"github.com/greatliontech/pando/internal/pager"
 	"github.com/greatliontech/pando/internal/tree"
@@ -114,15 +113,6 @@ func (db *DB) markAcquirable() (*markSet, uint64, error) {
 		}
 	}
 	return mark, oldest, nil
-}
-
-// markState marks one state's full reachable set: its registry tree
-// and every named tree (walkReach).
-func (db *DB) markState(m file.Meta, mark *markSet) error {
-	return db.walkReach(node.UnitID(m.Root), db.p, &reachWalk{
-		mark:   mark,
-		verify: db.committed.Load().ScrubFrame,
-	})
 }
 
 type reachWalk struct {

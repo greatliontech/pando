@@ -404,17 +404,12 @@ func (m *mergeCursor) checkEmptySuffixRoot() bool {
 }
 
 // advanceMatchingMsg advances lv.mi past buffered messages whose keys
-// fall outside the active suffix bounds while still rejecting corrupt
-// unknown op bytes.
+// fall outside the active suffix bounds (curMsg validates each message).
 func (m *mergeCursor) advanceMatchingMsg(lv *mLevel) bool {
 	w := m.t.cfg.SuffixWidth
 	for lv.mi < lv.run.Len() {
 		cm, ok := m.curMsg(lv)
 		if !ok {
-			return false
-		}
-		if cm.Op != opPut && cm.Op != opDel {
-			m.fail(errUnknownOp(cm.Op))
 			return false
 		}
 		if m.sfx.matchKey(w, cm.Key) {

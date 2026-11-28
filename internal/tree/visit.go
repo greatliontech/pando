@@ -179,7 +179,7 @@ func (t *Tree) visitRec(id node.UnitID, depth int, f *visitFuncs) error {
 		return nil
 	}
 	if f.validate {
-		if err := t.branch.Validate(&t.cfg, b); err != nil {
+		if err := t.validateBranch(b); err != nil {
 			if err := malformed(err); err != nil {
 				return err
 			}
@@ -228,7 +228,7 @@ func (t *Tree) visitRec(id node.UnitID, depth int, f *visitFuncs) error {
 						return false
 					}
 					if f.validate {
-						if err := node.ValidateSidecar(&t.cfg, sb); err != nil {
+						if err := t.validateSidecar(sb); err != nil {
 							v := t.verdict(sid, err)
 							if f.unreadable != nil && f.unreadable(sid, v) {
 								return false

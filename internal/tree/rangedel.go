@@ -102,13 +102,10 @@ func (t *Tree) replayCollected(rd *rangeWalk) error {
 	for i := range rd.msgs {
 		for _, m := range rd.msgs[i].msgs {
 			var err error
-			switch m.Op {
-			case opPut:
+			if m.Op == opPut {
 				err = t.put(m.Key, m.Val)
-			case opDel:
+			} else {
 				_, err = t.del(m.Key)
-			default:
-				err = errUnknownOp(m.Op)
 			}
 			if err != nil {
 				return err

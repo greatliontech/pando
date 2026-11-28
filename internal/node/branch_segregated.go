@@ -84,8 +84,6 @@ func (l BranchSegregated) Build(c *Config, page []byte, ps []Sep, p0 UnitID) int
 	return segbBuildInto(c, page, ps, p0, l.Type())
 }
 
-// segbBuildInto is the segregated build body, shared with the buffered
-// variant (same bit layout, different type byte).
 // segbSpanLen is s's heap-span byte length under page prefix p: the
 // resident suffix, plus the trailing key-extent reference for overflow
 // separators (resident covers the separator from the prefix's end to T).
@@ -123,6 +121,8 @@ func segbPtrBase(ce, p, n int) int {
 	return ce - p - 8*n
 }
 
+// segbBuildInto is the segregated build body, shared with the buffered
+// variant (same bit layout, different type byte).
 func segbBuildInto(c *Config, page []byte, ps []Sep, p0 UnitID, typ byte) int {
 	clear(page[:c.PageSize])
 	if c.SuffixWidth > 0 {

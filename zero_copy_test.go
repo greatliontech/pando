@@ -21,7 +21,7 @@ func inMapping(db *DB, v []byte) bool {
 	hw := db.p.HighWater()
 	var lo, hi uintptr
 	for id := node.UnitID(0); id < hw; id++ {
-		u := db.p.Unit(id)
+		u := db.p.Run(id, 1)
 		if len(u) == 0 {
 			continue
 		}

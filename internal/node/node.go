@@ -362,6 +362,16 @@ func getKeyExt(src []byte) KeyExtentRef {
 	return KeyExtentRef{Page: UnitID(le.Uint64(src[0:])), Len: le.Uint32(src[8:])}
 }
 
+// LeafTypes returns the canonical enumeration of leaf page type bytes.
+func LeafTypes() [2]byte {
+	return [2]byte{PageLeafInterleaved, PageLeafSegregated}
+}
+
+// BranchTypes returns the canonical enumeration of branch page type bytes.
+func BranchTypes() [3]byte {
+	return [3]byte{PageBranchPlain, PageBranchSegBase, PageBranchSegBuffer}
+}
+
 // DeriveInlineT computes the inline threshold from the page geometry and
 // the declared layouts: the largest T such that every page type the tree
 // declares can always hold two entries of worst-case overflow form.
@@ -377,16 +387,6 @@ func getKeyExt(src []byte) KeyExtentRef {
 // inside its offsets' 15-bit domain (segbHeapMax): 2 x (T + 12) <=
 // segbHeapMax, the binding term only above 32 KiB nodes. An undeclared
 // side (Config.LeafType or BranchType zero) takes every layout's term.
-// LeafTypes returns the canonical enumeration of leaf page type bytes.
-func LeafTypes() [2]byte {
-	return [2]byte{PageLeafInterleaved, PageLeafSegregated}
-}
-
-// BranchTypes returns the canonical enumeration of branch page type bytes.
-func BranchTypes() [3]byte {
-	return [3]byte{PageBranchPlain, PageBranchSegBase, PageBranchSegBuffer}
-}
-
 func DeriveInlineT(c *Config) int {
 	t := 1 << 30
 	leafUsable := c.contentEnd() - c.contentStart()

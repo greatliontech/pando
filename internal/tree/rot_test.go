@@ -1179,3 +1179,194 @@ func TestUnitSetPagesByRegion(t *testing.T) {
 		t.Fatal("a run's answer disagrees with its units'")
 	}
 }
+
+// TestBufferedMessageEncodingVerdicts verifies that both unknown Op bytes and
+// Delete messages with VLen > 0 are rejected with ErrCorrupt + ErrStructure
+// across in-page buffered branch runs (0x05) and linked sidecar runs (0x07)
+// on ScrubRecords, Get, forward/reverse/suffix-filtered Cursor walks, cold
+// shadow writes (Put, spill, Relocate), drains, DeleteRange, and direct apply
+// helpers.
+func TestBufferedMessageEncodingVerdicts(t *testing.T) {
+	badMsgs := []struct {
+		name string
+		msg  node.Msg
+	}{
+		{"unknown-op", node.Msg{Op: 0x99, Key: []byte("k/000025/00000002"), Val: []byte("x")}},
+		{"del-with-val", node.Msg{Op: opDel, Key: []byte("k/000025/00000002"), Val: []byte("nonempty")}},
+	}
+	for _, bm := range badMsgs {
+		for _, inSidecar := range []bool{false, true} {
+			loc := "in-page"
+			if inSidecar {
+				loc = "sidecar"
+			}
+			t.Run(bm.name+"/"+loc, func(t *testing.T) {
+				build := func() (*memPager, node.Config, node.UnitID, node.UnitID) {
+					cfg := node.Config{PageSize: 4096, GroupTarget: 16, SpillDepth: 2, SuffixWidth: 8}
+					m := newMemPager()
+					tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, 0, m, nil)
+					for i := 0; i < 300; i++ {
+						k := fmt.Sprintf("k/%06d/00000001", i)
+						if err := tr.Put([]byte(k), bytes.Repeat([]byte{'v'}, 48)); err != nil {
+							t.Fatal(err)
+						}
+					}
+					bb := node.BranchBuffered{}
+					rootID := tr.Root()
+					rootBuf := m.arenaAt(rootID)
+					if node.TypeOf(rootBuf) != bb.Type() {
+						t.Fatal("fixture: root is not a buffered branch")
+					}
+					if _, _, err := bb.ResetBuffer(&cfg, rootBuf); err != nil {
+						t.Fatal(err)
+					}
+					faultID := rootID
+					if inSidecar {
+						sid, sbuf := m.AllocRun(1)
+						node.InitSidecar(&cfg, sbuf)
+						if ok, err := bb.SetSidecar(&cfg, rootBuf, sbuf, sid); err != nil || !ok {
+							t.Fatalf("SetSidecar: ok=%v err=%v", ok, err)
+						}
+						if ok, err := bb.AppendMessage(&cfg, rootBuf, bm.msg); err != nil || !ok {
+							t.Fatalf("AppendMessage before spill: ok=%v err=%v", ok, err)
+						}
+						var sc node.Scratch
+						if ok, err := bb.SpillMessage(&cfg, rootBuf, sbuf, &sc, node.Msg{
+							Op:  opPut,
+							Key: []byte("k/000290/00000003"),
+							Val: []byte("ok"),
+						}); err != nil || !ok {
+							t.Fatalf("SpillMessage: ok=%v err=%v", ok, err)
+						}
+						faultID = sid
+					} else {
+						if ok, err := bb.AppendMessage(&cfg, rootBuf, bm.msg); err != nil || !ok {
+							t.Fatalf("AppendMessage: ok=%v err=%v", ok, err)
+						}
+					}
+					m.commitAll()
+					return m, cfg, rootID, faultID
+				}
+
+				// 1. ScrubRecords catches the invalid message and names faultID.
+				m, cfg, rootID, faultID := build()
+				rd := NewReader(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, rootID, m)
+				var faulted []node.UnitID
+				serr := rd.ScrubRecords(
+					func(node.UnitID, int) error { return nil },
+					func(node.UnitID, int) {},
+					nil,
+					func(id node.UnitID, err error) bool {
+						if !errors.Is(err, ErrCorrupt) || !errors.Is(err, node.ErrStructure) {
+							t.Errorf("unreadable(%d) = %v, want ErrCorrupt+ErrStructure", id, err)
+						}
+						faulted = append(faulted, id)
+						return true
+					},
+				)
+				if inSidecar {
+					if serr != nil || len(faulted) != 1 || faulted[0] != faultID {
+						t.Fatalf("ScrubRecords sidecar = (%v, %v), want (nil, [%d])", serr, faulted, faultID)
+					}
+				} else {
+					if !errors.Is(serr, ErrCorrupt) || !errors.Is(serr, node.ErrStructure) || !strings.Contains(serr.Error(), fmt.Sprintf("page %d:", faultID)) {
+						t.Fatalf("ScrubRecords root branch = %v, want ErrCorrupt naming page %d", serr, faultID)
+					}
+				}
+
+				// 2. Point Get on the affected key refuses with ErrCorrupt + ErrStructure.
+				if _, _, gerr := rd.Get(bm.msg.Key); !errors.Is(gerr, ErrCorrupt) || !errors.Is(gerr, node.ErrStructure) {
+					t.Fatalf("Get(%q) = %v, want ErrCorrupt+ErrStructure", bm.msg.Key, gerr)
+				}
+
+				// 3. Forward, reverse, and suffix-bounded Cursor walks refuse with ErrCorrupt.
+				c := rd.Cursor()
+				for c.First(); c.Valid(); c.Next() {
+				}
+				if !errors.Is(c.Err(), ErrCorrupt) {
+					t.Fatalf("forward Cursor.Err() = %v, want ErrCorrupt", c.Err())
+				}
+				rc := rd.Cursor()
+				for rc.Last(); rc.Valid(); rc.Prev() {
+				}
+				if !errors.Is(rc.Err(), ErrCorrupt) {
+					t.Fatalf("reverse Cursor.Err() = %v, want ErrCorrupt", rc.Err())
+				}
+				sc := rd.Cursor()
+				sc.SetSuffixBounds([]byte("00000001"), []byte("00000009"))
+				for sc.First(); sc.Valid(); sc.Next() {
+				}
+				if !errors.Is(sc.Err(), ErrCorrupt) {
+					t.Fatalf("suffix Cursor.Err() = %v, want ErrCorrupt", sc.Err())
+				}
+
+				// 4. Cold write shadow (Put / spill) and Relocate refuse to launder the page.
+				mw, wcfg, wRoot, _ := build()
+				wr := NewWriter(wcfg, node.LeafInterleaved{}, node.BranchBuffered{}, wRoot, mw, nil)
+				var werr error
+				for i := 0; i < 80; i++ {
+					werr = wr.Put([]byte(fmt.Sprintf("z/%06d/00000001", i)), bytes.Repeat([]byte{'w'}, 64))
+					if werr != nil {
+						break
+					}
+				}
+				if !errors.Is(werr, ErrCorrupt) || !errors.Is(werr, node.ErrStructure) {
+					t.Fatalf("cold Put/spill = %v, want ErrCorrupt+ErrStructure", werr)
+				}
+
+				mr, rcfg, rRoot, rFault := build()
+				rel := NewWriter(rcfg, node.LeafInterleaved{}, node.BranchBuffered{}, rRoot, mr, nil)
+				_, _, rerr := rel.RelocateRange(rFault, rFault+1, 64, func(int, int, int) bool { return true }, nil)
+				if !errors.Is(rerr, ErrCorrupt) || !errors.Is(rerr, node.ErrStructure) || !strings.Contains(rerr.Error(), fmt.Sprintf("page %d:", rFault)) {
+					t.Fatalf("Relocate(%d) = %v, want ErrCorrupt naming page %d", rFault, rerr, rFault)
+				}
+
+				// 5. Hot writable drain and DeleteRange also refuse via runView.At.
+				md := newMemPager()
+				dcfg := node.Config{PageSize: 4096, GroupTarget: 16}
+				dtr := NewWriter(dcfg, node.LeafInterleaved{}, node.BranchBuffered{}, 0, md, nil)
+				for i := 0; i < 300; i++ {
+					if err := dtr.Put([]byte(fmt.Sprintf("k/%06d/00000001", i)), bytes.Repeat([]byte{'v'}, 48)); err != nil {
+						t.Fatal(err)
+					}
+				}
+				bb := node.BranchBuffered{}
+				hotRoot := md.arenaAt(dtr.Root())
+				if ok, err := bb.AppendMessage(&dcfg, hotRoot, bm.msg); err != nil || !ok {
+					t.Fatalf("hot AppendMessage: ok=%v err=%v", ok, err)
+				}
+				if _, derr := dtr.drain(nil, dtr.Root(), hotRoot); !errors.Is(derr, ErrCorrupt) {
+					t.Fatalf("hot drain = %v, want ErrCorrupt", derr)
+				}
+
+				mdr := newMemPager()
+				drTr := NewWriter(dcfg, node.LeafInterleaved{}, node.BranchBuffered{}, 0, mdr, nil)
+				for i := 0; i < 300; i++ {
+					if err := drTr.Put([]byte(fmt.Sprintf("k/%06d/00000001", i)), bytes.Repeat([]byte{'v'}, 48)); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if ok, err := bb.AppendMessage(&dcfg, mdr.arenaAt(drTr.Root()), bm.msg); err != nil || !ok {
+					t.Fatalf("hot DeleteRange AppendMessage: ok=%v err=%v", ok, err)
+				}
+				if drErr := drTr.DeleteRange([]byte("k/000000/00000001"), []byte("k/000100/00000001")); !errors.Is(drErr, ErrCorrupt) {
+					t.Fatalf("hot DeleteRange = %v, want ErrCorrupt", drErr)
+				}
+			})
+		}
+
+		// Direct apply helpers defend their own message boundary too.
+		mp := newMemPager()
+		pcfg := node.Config{PageSize: 4096, GroupTarget: 16}
+		ptr := NewWriter(pcfg, node.LeafInterleaved{}, node.BranchBuffered{}, 0, mp, nil)
+		if err := ptr.Put([]byte("seed"), []byte("v")); err != nil {
+			t.Fatal(err)
+		}
+		if err := ptr.applyMsgPlain(bm.msg); !errors.Is(err, ErrCorrupt) {
+			t.Fatalf("applyMsgPlain(%s) = %v, want ErrCorrupt", bm.name, err)
+		}
+		if err := ptr.applyMsgAtLeaf(nil, ptr.Root(), mp.arenaAt(ptr.Root()), bm.msg); !errors.Is(err, ErrCorrupt) {
+			t.Fatalf("applyMsgAtLeaf(%s) = %v, want ErrCorrupt", bm.name, err)
+		}
+	}
+}

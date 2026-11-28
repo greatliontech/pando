@@ -79,16 +79,8 @@ func createAndInstallVFS(path string, vfs VFS, openOpts osOpenOptions, keepOpen 
 // and unlinking the temporary on any error or panic before Install completes
 // (REQ-core-create).
 func CreateInstalled(path string, opt Options, build func(p *Pager, setClose func(func() error)) error) error {
-	if err := file.ValidateKeyLength(opt.EncryptionKey); err != nil {
+	if err := ValidateOptions(path, opt, true); err != nil {
 		return err
-	}
-	if opt.ReadOnly {
-		return fmt.Errorf("%w: cannot create store with Options.ReadOnly", ErrReadOnly)
-	}
-	if opt.CrossProcess != nil {
-		if err := validateCrossProcessOptions(path, opt); err != nil {
-			return err
-		}
 	}
 	openOpts := osOpenOptions{
 		create:      true,

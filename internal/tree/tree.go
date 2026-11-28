@@ -982,7 +982,7 @@ func (t *Tree) getPlain(key []byte) (val []byte, ok bool, err error) {
 // comparator error, plain absence — reports a miss and the caller runs
 // the full descent, which surfaces real corruption properly: a FAILED
 // verification is never marked verified, so the descent's own
-// Verify of the same frame repeats the check instead of dedup-
+// Frame read of the same frame repeats the check instead of dedup-
 // skipping it.
 func (t *Tree) hintProbe(key []byte) (val []byte, ve node.ExtentRef, hasVE, ok, absent bool) {
 	var b []byte

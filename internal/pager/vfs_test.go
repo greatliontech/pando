@@ -12,6 +12,10 @@ import (
 	"github.com/greatliontech/pando/internal/node"
 )
 
+func openOSVFS(path string, create bool, hooks osHooks) (*osVFS, error) {
+	return openOSVFSOpts(path, osOpenOptions{create: create}, hooks)
+}
+
 // TestCopyOnWriteFilesystemsByType pins the allocation report's type
 // table: btrfs, zfs and bcachefs allocate copy-on-write; the common
 // in-place filesystems do not.

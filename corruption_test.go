@@ -1550,3 +1550,157 @@ func TestScrubRejectsMalformedFramesBeforeChasingUntrustedPointers(t *testing.T)
 		}
 	})
 }
+
+func TestScrubBufferedMessageContractNoChecksums(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		inSidecar bool
+		badMsg    node.Msg
+	}{
+		{"branch-unknown-op", false, node.Msg{Op: 0x99, Key: []byte("k/000010"), Val: []byte("x")}},
+		{"branch-del-with-val", false, node.Msg{Op: 0x02, Key: []byte("k/000010"), Val: []byte("bad")}},
+		{"sidecar-unknown-op", true, node.Msg{Op: 0x99, Key: []byte("k/000010"), Val: []byte("x")}},
+		{"sidecar-del-with-val", true, node.Msg{Op: 0x02, Key: []byte("k/000010"), Val: []byte("bad")}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "msg-scrub.db")
+			db, err := OpenOrCreate(path, Options{NoChecksums: true}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			if err := db.Update(func(tx *Tx) error {
+				tr, err := tx.CreateTree("buf", TreeConfig{
+					Branch:       BranchBuffered,
+					SidecarDepth: 1,
+				})
+				if err != nil {
+					return err
+				}
+				for i := 0; i < 400; i++ {
+					if err := tr.Put([]byte(fmt.Sprintf("k/%06d", i)), bytes.Repeat([]byte{'v'}, 48)); err != nil {
+						return err
+					}
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			var rootID, sideID node.UnitID
+			var cfg node.Config
+			if err := db.View(func(tx *Tx) error {
+				raw, ok, err := tx.reg().Get([]byte("buf"))
+				if err != nil || !ok {
+					return fmt.Errorf("registry lookup: ok=%v err=%v", ok, err)
+				}
+				ent, rec, err := db.serveRecord(raw)
+				if err != nil {
+					return err
+				}
+				cfg = ent.cfg
+				rootID = rec.Root
+				page := bytes.Clone(tx.r.Run(rootID, 1))
+				bb := node.BranchBuffered{}
+				sid, has, err := bb.Sidecar(&cfg, page)
+				if err != nil {
+					return err
+				}
+				if has {
+					sideID = sid
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			bb := node.BranchBuffered{}
+			var faultPage node.UnitID
+			if tc.inSidecar {
+				if sideID == 0 {
+					// Spill once on disk by building a valid sidecar run + corrupt message on sideID
+					// if the workload didn't leave a linked sidecar at root.
+					if err := db.Update(func(tx *Tx) error {
+						tr, err := tx.Tree("buf")
+						if err != nil {
+							return err
+						}
+						for i := 0; i < 60; i++ {
+							if err := tr.Put([]byte(fmt.Sprintf("m/%06d", i)), bytes.Repeat([]byte{'s'}, 32)); err != nil {
+								return err
+							}
+						}
+						return nil
+					}); err != nil {
+						t.Fatal(err)
+					}
+					if err := db.View(func(tx *Tx) error {
+						raw, _, _ := tx.reg().Get([]byte("buf"))
+						_, rec, err := db.serveRecord(raw)
+						if err != nil {
+							return err
+						}
+						rootID = rec.Root
+						sid, has, err := bb.Sidecar(&cfg, tx.r.Run(rootID, 1))
+						if err != nil || !has {
+							return fmt.Errorf("root %d has no linked sidecar (has=%v err=%v)", rootID, has, err)
+						}
+						sideID = sid
+						return nil
+					}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				sbuf := make([]byte, cfg.PageSize)
+				node.InitSidecar(&cfg, sbuf)
+				rootCopy := make([]byte, cfg.PageSize)
+				if err := db.View(func(tx *Tx) error {
+					copy(rootCopy, tx.r.Run(rootID, 1))
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if _, _, err := bb.ResetBuffer(&cfg, rootCopy); err != nil {
+					t.Fatal(err)
+				}
+				if ok, err := bb.SetSidecar(&cfg, rootCopy, sbuf, sideID); err != nil || !ok {
+					t.Fatalf("SetSidecar: ok=%v err=%v", ok, err)
+				}
+				if ok, err := bb.AppendMessage(&cfg, rootCopy, tc.badMsg); err != nil || !ok {
+					t.Fatalf("AppendMessage: ok=%v err=%v", ok, err)
+				}
+				var sc node.Scratch
+				if ok, err := bb.SpillMessage(&cfg, rootCopy, sbuf, &sc, node.Msg{Op: 1, Key: []byte("z/ok"), Val: []byte("ok")}); err != nil || !ok {
+					t.Fatalf("SpillMessage: ok=%v err=%v", ok, err)
+				}
+				rotAt(t, path, rootID, 0, rootCopy)
+				rotAt(t, path, sideID, 0, sbuf)
+				faultPage = sideID
+			} else {
+				rootCopy := make([]byte, cfg.PageSize)
+				if err := db.View(func(tx *Tx) error {
+					copy(rootCopy, tx.r.Run(rootID, 1))
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if _, _, err := bb.ResetBuffer(&cfg, rootCopy); err != nil {
+					t.Fatal(err)
+				}
+				if ok, err := bb.AppendMessage(&cfg, rootCopy, tc.badMsg); err != nil || !ok {
+					t.Fatalf("AppendMessage: ok=%v err=%v", ok, err)
+				}
+				rotAt(t, path, rootID, 0, rootCopy)
+				faultPage = rootID
+			}
+
+			rep, err := db.Scrub()
+			if err != nil {
+				t.Fatalf("Scrub: %v", err)
+			}
+			if len(rep.Faults) != 1 || rep.Faults[0].Page != uint64(faultPage) || !errors.Is(rep.Faults[0].Err, ErrCorrupt) || !errors.Is(rep.Faults[0].Err, ErrStructure) {
+				t.Fatalf("Scrub faults = %+v, want 1 ErrCorrupt+ErrStructure fault on page %d", rep.Faults, faultPage)
+			}
+		})
+	}
+}

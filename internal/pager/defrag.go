@@ -98,14 +98,13 @@ func (p *Pager) SetCircuitExclusions(ws []node.UnitRange) {
 	p.circuitExcl = append(p.circuitExcl[:0], ws...)
 }
 
-// DefragTargets returns up to m pack-worthy aligned windows, best
-// (most reclaimable) first, deterministic: counts descending, lowest
-// window on ties. Same qualification rules as DefragTarget.
 // CircuitExclusionCount reports the installed circuit-bar windows —
 // observability for the circuit driver's tests.
 func (p *Pager) CircuitExclusionCount() int { return len(p.circuitExcl) }
 
-// DefragTargets also enforces placement headroom: each chosen
+// DefragTargets returns up to m pack-worthy aligned windows, best
+// (most reclaimable) first, deterministic: counts descending, lowest
+// window on ties. It also enforces placement headroom: each chosen
 // window's LIVE pages must relocate into reclaimable space OUTSIDE
 // every chosen window, so the running external-capacity balance
 // (total reclaimable minus the chosen windows' frees minus their
@@ -197,7 +196,7 @@ func (p *Pager) PoolDrainRegion(lo, hi node.UnitID) []node.UnitID {
 // contents may have any shape by then).
 func (p *Pager) MarkPacked(lo, hi node.UnitID) {
 	// Sorted insertion. Non-overlap is guaranteed by the CHOOSER, not
-	// here: DefragTarget excludes every window overlapping a ledger
+	// here: defragScan excludes every window overlapping a ledger
 	// entry, so a mark's range can never span a live one (being
 	// wholly re-retired says nothing about pre-existing entries).
 	// inPacked bisects, and the ledger is consulted on allocation

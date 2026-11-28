@@ -107,24 +107,6 @@ func (s *Snap) Refs() int64 {
 // safe for any goroutine.
 func (p *Pager) Snapshot() *Snap { return p.SnapshotPublish(nil) }
 
-// SnapshotPublish is Snapshot with an atomic publication step: store,
-// when non-nil, runs inside the same critical section that enters the
-// snap into the epoch list. Must be called from the write path's
-// goroutine (it reads pager state). The store must be non-blocking
-// and must not re-enter the pager or take allocMu: it runs under
-// snapsMu (not reentrant; every floor scan and Stats call needs it),
-// and the established lock order is allocMu before snapsMu — an
-// atomic-pointer store is the intended shape. Entry and publication
-// being one atomic step is what makes the drain's transient-pin
-// argument complete: a
-// drain from another goroutine (a Stats caller, the maintenance loop)
-// either runs before entry — the predecessor is still the list's
-// newest and survives — or after publication, when revalidation
-// against the new snap catches any reader still holding the
-// predecessor. Split in two, the predecessor is interior and unpinned
-// inside the window, a concurrent drain drops it, and a validated pin
-// can then settle on a dropped snap — invisible to every floor scan,
-// the exact failure REQ-reclaim-pin exists to prevent.
 func (p *Pager) newSnapForMeta(m file.Meta) *Snap {
 	return &Snap{
 		m:          p.m,
@@ -141,6 +123,20 @@ func (p *Pager) newSnapForMeta(m file.Meta) *Snap {
 	}
 }
 
+// SnapshotPublish is Snapshot with an atomic publication step: dst,
+// when non-nil, is updated atomically inside the same critical section
+// that enters the snap into the epoch list (under snapsMu; lock order
+// is allocMu before snapsMu). Must be called from the write path's
+// goroutine (it reads pager state). Entry and publication being one
+// atomic step is what makes the drain's transient-pin argument
+// complete: a drain from another goroutine (a Stats caller, the
+// maintenance loop) either runs before entry — the predecessor is still
+// the list's newest and survives — or after publication, when
+// revalidation against the new snap catches any reader still holding
+// the predecessor. Split in two, the predecessor is interior and
+// unpinned inside the window, a concurrent drain drops it, and a
+// validated pin can then settle on a dropped snap — invisible to every
+// floor scan, the exact failure REQ-reclaim-pin exists to prevent.
 func (p *Pager) SnapshotPublish(dst *atomic.Pointer[Snap]) *Snap {
 	return p.snapshotPublish(dst, nil)
 }
@@ -357,19 +353,6 @@ func (s *Snap) Root() node.UnitID { return node.UnitID(s.meta.Root) }
 // Meta returns the pinned commit's meta.
 func (s *Snap) Meta() file.Meta { return s.meta }
 
-// Unit returns unit id's raw unencrypted bytes from the pinned committed
-// state (nil on encrypted snapshots; encrypted readers use Frame or Run).
-func (s *Snap) Unit(id node.UnitID) []byte {
-	if s.cipher != nil || id < metaUnits || id >= s.highWater {
-		return nil
-	}
-	off := int64(id) * UnitSize
-	if end := off + UnitSize; end > s.fileSize || end > s.live.Load() || end > int64(len(s.m)) {
-		return nil
-	}
-	return s.m[off : off+UnitSize]
-}
-
 func (s *Snap) rawRun(first node.UnitID, n int) []byte {
 	b := sliceCommitted(s.m, first, s.highWater, n, s.fileSize, s.live.Load())
 	if b != nil && s.prefetch != nil && n >= prefetchMinPages {
@@ -538,27 +521,6 @@ func (s *Snap) ScrubRun(head node.UnitID, pages int) error {
 	if err := node.VerifyRunDigest(b[:UnitSize], data); err != nil {
 		return fmt.Errorf("run %d: %w", head, err)
 	}
-	return nil
-}
-
-// Verify checks a committed n-unit frame's trailing digest or AEAD tag,
-// once per committed frame version per open.
-func (s *Snap) Verify(first node.UnitID, n int) error {
-	if s.cipher != nil {
-		_, err := s.Frame(first, n)
-		return err
-	}
-	if !s.checksums || s.pv.has(first) {
-		return nil
-	}
-	b := s.rawRun(first, n)
-	if b == nil {
-		return errUnreadable("verify", first, n)
-	}
-	if err := digestOf(first, b); err != nil {
-		return err
-	}
-	s.pv.set(first)
 	return nil
 }
 

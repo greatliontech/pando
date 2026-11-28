@@ -523,7 +523,7 @@ func (rw *reloWalk) node(id node.UnitID, depth int) (node.UnitID, bool, error) {
 				if err != nil {
 					return nid, nid != id, corruptRead(err)
 				}
-				if err := node.ValidateSidecar(&t.cfg, sb2); err != nil {
+				if err := t.validateSidecar(sb2); err != nil {
 					return nid, nid != id, t.verdict(pages[i].ID, err)
 				}
 				t.countUnits(t.runUnits, kindSidecar)

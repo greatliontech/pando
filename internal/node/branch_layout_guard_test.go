@@ -655,6 +655,7 @@ func TestShortSliceGuardsNeverPanic(t *testing.T) {
 						t.Fatalf("SetSidecarNext succeeded on short/foreign len=%d typ=%#x", n, typ)
 					}
 					_, _ = SidecarCount(cfg, p)
+					_, _ = SidecarAt(cfg, p, 0)
 					_, _, _ = SidecarRead(cfg, p, []byte("k"))
 					_, _ = buf.SpillMessage(cfg, mk(), mk(), &sc, Msg{Op: 1, Key: []byte("k"), Val: []byte("v")})
 

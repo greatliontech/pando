@@ -94,24 +94,6 @@ func (p *Pager) returnShardSlabs(bs [][]byte) {
 	p.allocMu.Unlock()
 }
 
-// Unit resolves shard-first, then the committed mapping (nil on committed
-// encrypted units; encrypted callers use Frame or Run). Another shard's
-// uncommitted pages are unreachable by construction (disjoint write scopes
-// reference disjoint trees).
-func (s *Shard) Unit(id node.UnitID) []byte {
-	if b, ok := s.dirty[id]; ok {
-		return b
-	}
-	if s.p.cipher != nil || id < metaUnits || id >= s.committedHW {
-		return nil
-	}
-	off := int64(id) * UnitSize
-	if off+UnitSize > s.fsize {
-		return nil
-	}
-	return s.p.m[off : off+UnitSize]
-}
-
 func (s *Shard) rawRun(first node.UnitID, n int) []byte {
 	return s.p.rawRunFor(s.dirty, s.committedHW, s.fsize, first, n)
 }
@@ -151,13 +133,6 @@ func (s *Shard) ExtentBody(head node.UnitID, hb []byte, length uint64) ([]byte, 
 // bypassing read and plaintext caches.
 func (s *Shard) ExtentBodyJudged(dst []byte, head node.UnitID, hb []byte, length uint64) ([]byte, error) {
 	return s.p.extentBodyJudgedFor(s.dirty, s.committedHW, s.fsize, dst, head, hb, length)
-}
-
-// Verify checks a committed frame's digest or AEAD tag through the shard's own
-// stable bounds — never through the pager's live frontier, which moves under
-// concurrent sibling allocation.
-func (s *Shard) Verify(first node.UnitID, n int) error {
-	return s.p.verifyFor(s.dirty, s.committedHW, s.fsize, first, n)
 }
 
 // RunVerified / MarkRunVerified share the pager's dedup — an atomic

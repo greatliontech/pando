@@ -70,7 +70,7 @@ This spec defines snapshot pinning, sync modes, the durable retired-page log (RP
 
 **REQ-reclaim-conservation** (invariant): At every durable state, every unit below `HighWater` outside the 2-unit meta region MUST be partitioned without overlap or omission into: reachable from `Root`, part of the live RPL segment chain, listed at or after `(RPLHead, RPLHeadSkip)` without a matching consumed marker, or leaked/quarantined awaiting `SweepLeaked` (until released above a lowered `HighWater` per `REQ-maint-release`).
 
-**REQ-reclaim-quarantine** (behavior): Corrupt RPL segments during `Open` MUST NOT fail store open: recovery validates segments from `RPLTail` toward `RPLHead`, truncates at the first invalid segment, increments `Stats.Quarantined`, publishes the truncated chain on the next commit, and leaves orphaned units to `SweepLeaked`.
+**REQ-reclaim-quarantine** (behavior): Corrupt RPL segments encountered during `Open` or cross-process write synchronization MUST NOT fail store open or write adoption: recovery validates segments from `RPLTail` toward `RPLHead`, truncates at the first invalid segment, increments `Stats.Quarantined` (retaining it across subsequent peer syncs until settled by `SweepLeaked`), publishes the truncated chain on the next commit, and leaves orphaned units to `SweepLeaked`.
 
 **REQ-reclaim-close-drain** (behavior): `DB.Close` MUST immediately reject new `View` and `Snapshot` acquisitions with `ErrClosed` while waiting for all in-flight pins to release before unmapping the store file so live borrowed slices (`REQ-core-zero-copy`) never fault.
 
@@ -82,7 +82,7 @@ This spec defines snapshot pinning, sync modes, the durable retired-page log (RP
 
 ## Maintenance
 
-**REQ-maint-sweep** (behavior): `DB.SweepLeaked` MUST mark every unit in the meta region, live RPL chain, unsuppressed RPL entries, and every unit run reachable via registry and tree `page linkage` across all acquirable states (current committed state, `anchor`, and all live snapshots) — re-verifying every frame read and aborting with `ErrCorrupt` on any fault — then re-enter the unmarked complement below `HighWater` into the RPL, clearing `Quarantined` and settling `SkippedUnits` / `Meta.Flags` bit `1` once no acquirable state precedes the lenient drop.
+**REQ-maint-sweep** (behavior): `DB.SweepLeaked` MUST mark every unit in the meta region, live RPL chain, unsuppressed RPL entries, and every unit run reachable via registry and tree `page linkage` across all acquirable states (current committed state, `anchor`, and all live snapshots) — re-verifying every frame read and aborting with `ErrCorrupt` on any fault — then re-enter the unmarked complement below `HighWater` into the RPL, clearing `Quarantined` once no acquirable state precedes the newest quarantined RPL state and settling `SkippedUnits` / `Meta.Flags` bit `1` once no acquirable state precedes the lenient drop.
 
 **REQ-maint-scrub** (behavior): `DB.Scrub` MUST re-verify the stored digest and structural validity of every frame and overflow run reachable via `page linkage` from a pinned snapshot (charging full unit runs to scrub counters) without mutating state; if a non-root registry page fails verification, `Scrub` reports its records unverified and continues across sibling registry pages, failing whole only if the registry root itself is unreadable or fails verification.
 

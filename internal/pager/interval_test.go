@@ -134,7 +134,7 @@ func TestPinnedReadsSurviveChurnReuse(t *testing.T) {
 	reuseBefore := p.ReusedUnits()
 	for i := 0; i < 60; i++ {
 		prev = churn(t, p, prev)
-		got := s.Unit(id)
+		got := s.Run(id, 1)
 		if got == nil || got[0] != 0x01 || got[len(got)-1] != 0x5A {
 			t.Fatalf("pinned page %d bytes changed under churn at round %d", id, i)
 		}

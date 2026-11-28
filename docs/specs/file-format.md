@@ -24,11 +24,11 @@ This spec defines the on-disk wire format of the database file head, registry re
 
 **segregated branch** (term): branch layout (`0x04`) storing one page-wide shared prefix at content end, heap-relative `u16` suffix offsets with a sentinel, packed separator suffixes, and a contiguous child-pointer array.
 
-**message** (term): one buffered write operation (`Put` or `Delete`, full key, and inline value or value-extent reference) awaiting delivery down a buffered tree.
+**message** (term): one inline buffered write operation (`Put` or `Delete`, full inline key, and inline value) awaiting delivery down a buffered tree (messages too large for an empty branch buffer window bypass message buffers directly to leaves).
 
 **message buffer** (term): the key-ordered, arrival-stable run of messages stored in a buffered branch's free gap (`0x05`) and optional sidecar chain (`0x07`).
 
-**page linkage** (term): every durable page reference carried by a tree's frames — branch child pointers, buffered-branch sidecar chains, and key or value overflow runs (both in leaf entries/separators and in buffered messages).
+**page linkage** (term): every durable page reference carried by a tree's frames — branch child pointers, buffered-branch sidecar chains, and key or value overflow runs referenced by leaf entries and branch separators.
 
 ## File head
 
@@ -150,7 +150,7 @@ This spec defines the on-disk wire format of the database file head, registry re
 
 **REQ-format-buffer-window** (invariant): Message-buffer metadata, fence bytes, sidecar head pointer, offset table, and message payloads MUST fit wholly within the branch's free gap; if the gap cannot hold the required metadata, the page carries zero in-page messages without encroaching on the suffix heap.
 
-**REQ-format-message-encoding** (wire): In-page and sidecar message runs MUST store `(Count u16, Bytes u16)` at the top of the run window, a downward-growing `u16` offset table sorted in ascending key order (arrival-stable on equal keys), and forward-appended records `Op u8, KLen u16, VLen u16, key, valOrValExt`.
+**REQ-format-message-encoding** (wire): In-page and sidecar message runs MUST store `(Count u16, Bytes u16)` at the top of the run window, a downward-growing `u16` offset table sorted in ascending key order (arrival-stable on equal keys), and forward-appended inline records `Op u8, KLen u16, VLen u16, key, val` (`Op = 0x01` `Put`, `Op = 0x02` `Delete` with `VLen == 0`; messages too large for an empty branch buffer window bypass message buffers directly to leaves).
 
 **REQ-format-buffer-fence** (wire): When enabled (`Flags` bit `0`), a buffered branch MUST store a 50-byte key-prefix fence (`MinLen u8, MaxLen u8, Min[24], Max[24]`) immediately below the child-pointer array, arming `Flags` bit `2` on first message append, widening conservatively across appends and sidecar spills, and resetting only when both the in-page run and any sidecar chain become empty.
 
@@ -162,7 +162,7 @@ This spec defines the on-disk wire format of the database file head, registry re
 
 ## Overflow
 
-**REQ-format-value-extent** (wire): An externalized value MUST be stored as a 16-byte reference (`ExtPage u64, TotalLen u64`) marked by the entry or message value-extent flag.
+**REQ-format-value-extent** (wire): An externalized leaf-entry value MUST be stored as a 16-byte reference (`ExtPage u64, TotalLen u64`) marked by the leaf entry's value-extent flag.
 
 **REQ-format-key-extent** (wire): Any key strictly longer than inline threshold `T` MUST store `key[:T]` inline and `key[T:]` in an overflow run referenced by a 12-byte `(ExtPage u64, TotalLen u32)` record placed after `key[:T]` in interleaved leaves/plain branches and prepended to the entry's value-region slice in segregated leaves.
 
@@ -182,7 +182,7 @@ This spec defines the on-disk wire format of the database file head, registry re
 
 **REQ-format-run-digest** (wire): When checksums are enabled, `RunDigest` in `0x06` MUST hold the XXH3-64 digest over the follower extent bytes, verified once per committed run version within an open.
 
-**REQ-format-extent-conservation** (invariant): Every allocated overflow run MUST be referenced by at most one live entry, separator, or buffered message per committed state and retired exactly once when displaced, deleted, range-deleted, or dropped.
+**REQ-format-extent-conservation** (invariant): Every allocated overflow run MUST be referenced by at most one live leaf entry or branch separator per committed state and retired exactly once when displaced, deleted, range-deleted, or dropped.
 
 ## Design decisions
 

@@ -2,7 +2,6 @@ package tree
 
 import (
 	"bytes"
-	"fmt"
 	"sort"
 
 	"github.com/greatliontech/pando/internal/node"
@@ -435,11 +434,6 @@ func (m *mergeCursor) landLeaf(b []byte, id node.UnitID, bound []byte) bool {
 	return true
 }
 
-// decodeLeafGroup decodes restart group g of the current leaf into
-// the window; keys materialize into the arena (extent tails
-// resolved), values borrowed or referenced. decodeGrpN (cursor.go) is
-// this body's twin — kept separate for the seek floor, pinned
-// against drift by TestLeafDecodePathsAgree.
 func (m *mergeCursor) onGroupEntry(k, v []byte, ke *node.KeyExtentRef, ve *node.ExtentRef) {
 	if m.decodeFailed {
 		return
@@ -471,6 +465,11 @@ func (m *mergeCursor) onGroupEntry(k, v []byte, ke *node.KeyExtentRef, ve *node.
 	}
 }
 
+// decodeLeafGroup decodes restart group g of the current leaf into
+// the window; keys materialize into the arena (extent tails
+// resolved), values borrowed or referenced. decodeGrpN (cursor.go) is
+// this body's twin — kept separate for the seek floor, pinned
+// against drift by TestLeafDecodePathsAgree.
 func (m *mergeCursor) decodeLeafGroup(g int) bool {
 	m.ents = m.ents[:0]
 	m.earena = m.earena[:0]
@@ -674,14 +673,11 @@ func (m *mergeCursor) stepForward() bool {
 		switch {
 		case haveMsg && win.Op == opDel:
 			continue
-		case haveMsg && win.Op == opPut:
+		case haveMsg:
 			m.key = append(m.key[:0], key...)
 			m.val, m.ve = win.Val, nil
 			m.valid = true
 			return true
-		case haveMsg:
-			m.fail(errUnknownOp(win.Op))
-			return false
 		case fromLeaf:
 			m.key = append(m.key[:0], leafKey...)
 			if leafEnt.hasVE {
@@ -920,11 +916,6 @@ func (m *mergeCursor) predRec(id node.UnitID, depth int, bound []byte) bool {
 				bad = true
 				return true
 			}
-			if msg.Op != opPut && msg.Op != opDel {
-				m.fail(errUnknownOp(msg.Op))
-				bad = true
-				return true
-			}
 			return bytes.Compare(msg.Key, bound) >= 0
 		})
 		if bad {
@@ -935,10 +926,6 @@ func (m *mergeCursor) predRec(id node.UnitID, depth int, bound []byte) bool {
 		msg, err := run.At(i)
 		if err != nil {
 			m.fail(err)
-			return false
-		}
-		if msg.Op != opPut && msg.Op != opDel {
-			m.fail(errUnknownOp(msg.Op))
 			return false
 		}
 		if sfxOn && !m.sfx.matchKey(w, msg.Key) {
@@ -1169,10 +1156,6 @@ func (m *mergeCursor) stepPrevInLeaf(origBound []byte) bool {
 				if !ok {
 					return false
 				}
-				if pm.Op != opPut && pm.Op != opDel {
-					m.fail(errUnknownOp(pm.Op))
-					return false
-				}
 				if bytes.Compare(pm.Key, bound) < 0 {
 					if lv.mi > 1 {
 						prev2, ok2 := m.msgAt(lv, lv.mi-2)
@@ -1216,10 +1199,6 @@ func (m *mergeCursor) stepPrevInLeaf(origBound []byte) bool {
 			for lv.prevEq > 0 {
 				pm, ok := m.msgAt(lv, lv.prevEq-1)
 				if !ok {
-					return false
-				}
-				if pm.Op != opPut && pm.Op != opDel {
-					m.fail(errUnknownOp(pm.Op))
 					return false
 				}
 				if !bytes.Equal(pm.Key, cand) {
@@ -1310,7 +1289,3 @@ const (
 	errCorruptDepth     node.StructError = "merge descent exceeded depth 64"
 	errCorruptSeekOrder node.StructError = "seek landed out of probe order"
 )
-
-func errUnknownOp(op byte) error {
-	return fmt.Errorf("%w: buffered message carries unknown op %#x", ErrCorrupt, op)
-}

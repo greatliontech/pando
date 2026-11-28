@@ -39,7 +39,7 @@ func TestFrameDigestCoversWholeRun(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer p.Close()
-	if err := p.Verify(id, 2); err != nil {
+	if _, err := p.Frame(id, 2); err != nil {
 		t.Fatalf("frame verify: %v", err)
 	}
 	fb := p.Run(id, 2)
@@ -90,7 +90,7 @@ func TestFrameDigestDetectsInteriorCorruption(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer p2.Close()
-	if err := p2.Verify(id, 2); err == nil {
+	if _, err := p2.Frame(id, 2); err == nil {
 		t.Fatal("Verify passed over a corrupted frame interior")
 	}
 }
@@ -223,7 +223,7 @@ func TestMultiFrameRunDigests(t *testing.T) {
 	}
 	defer p2.Close()
 	for f := 0; f < 3; f++ {
-		if err := p2.Verify(id+node.UnitID(f*2), 2); err != nil {
+		if _, err := p2.Frame(id+node.UnitID(f*2), 2); err != nil {
 			t.Fatalf("frame %d verify: %v", f, err)
 		}
 	}
@@ -257,7 +257,7 @@ func TestMultiFrameWindowDigests(t *testing.T) {
 	}
 	defer p2.Close()
 	for f := 0; f < 3; f++ {
-		if err := p2.Verify(id+node.UnitID(f*2), 2); err != nil {
+		if _, err := p2.Frame(id+node.UnitID(f*2), 2); err != nil {
 			t.Fatalf("window frame %d verify: %v", f, err)
 		}
 	}

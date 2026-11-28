@@ -63,7 +63,7 @@ func TestWindowCommitAndRecover(t *testing.T) {
 		t.Fatal(err)
 	}
 	for idx := 0; idx < 2; idx++ {
-		got := rp.Unit(root + node.UnitID(idx))
+		got := rp.Run(root + node.UnitID(idx), 1)
 		if got == nil || !bytes.Equal(got, payload(rp.UnitSize(), 1, idx)) {
 			t.Fatalf("window page %d wrong after recovery", idx)
 		}
@@ -95,7 +95,7 @@ func TestWindowDigestsStamped(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i := 0; i < 2; i++ {
-		if err := rp.Verify(id+node.UnitID(i), 1); err != nil {
+		if _, err := rp.Frame(id+node.UnitID(i), 1); err != nil {
 			t.Fatalf("window page %d digest: %v", i, err)
 		}
 	}
@@ -199,7 +199,7 @@ func TestWindowFallback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := rp.Unit(id); got == nil || !bytes.Equal(got, payload(rp.UnitSize(), 3, 0)) {
+	if got := rp.Run(id, 1); got == nil || !bytes.Equal(got, payload(rp.UnitSize(), 3, 0)) {
 		t.Fatal("fallback content wrong after recovery")
 	}
 }
@@ -243,7 +243,7 @@ func TestWindowSavepointRollback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := rp.Unit(keep); got == nil || !bytes.Equal(got, want) {
+	if got := rp.Run(keep, 1); got == nil || !bytes.Equal(got, want) {
 		t.Fatal("pre-savepoint window page wrong after rollback commit")
 	}
 }
@@ -310,7 +310,7 @@ func TestWindowReuse(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := rp.Unit(id); got == nil || !bytes.Equal(got, payload(rp.UnitSize(), 3, 0)) {
+	if got := rp.Run(id, 1); got == nil || !bytes.Equal(got, payload(rp.UnitSize(), 3, 0)) {
 		t.Fatal("reused window page wrong after recovery")
 	}
 }
@@ -348,7 +348,7 @@ func TestWindowCommitRetry(t *testing.T) {
 	for i := range b2 {
 		b2[i] = 0xFF
 	}
-	if got := p.Unit(id); got == nil || got[0] != 0x5C {
+	if got := p.Run(id, 1); got == nil || got[0] != 0x5C {
 		t.Fatalf("slab pool aliased a committed window page (id %d stomped via id2 %d)", id, id2)
 	}
 	p.Abort()
@@ -359,7 +359,7 @@ func TestWindowCommitRetry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := rp.Verify(id, 1); err != nil {
+	if _, err := rp.Frame(id, 1); err != nil {
 		t.Fatalf("digest after retried commit: %v", err)
 	}
 }
@@ -430,7 +430,7 @@ func TestWindowCloseFailureRetried(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := rp.Unit(id); got == nil || !bytes.Equal(got, payload(rp.UnitSize(), 1, 0)) {
+	if got := rp.Run(id, 1); got == nil || !bytes.Equal(got, payload(rp.UnitSize(), 1, 0)) {
 		t.Fatal("window page wrong after retried close")
 	}
 }
@@ -467,7 +467,7 @@ func TestWindowCheckpointMidBatch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := rp.Unit(id); got != nil {
+	if got := rp.Run(id, 1); got != nil {
 		t.Fatal("in-flight window page visible after a mid-batch checkpoint")
 	}
 	// The window is still writable: finish and commit.
@@ -485,7 +485,7 @@ func TestWindowCheckpointMidBatch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := rp2.Unit(id + 1); got == nil || !bytes.Equal(got, payload(rp2.UnitSize(), 2, 1)) {
+	if got := rp2.Run(id + 1, 1); got == nil || !bytes.Equal(got, payload(rp2.UnitSize(), 2, 1)) {
 		t.Fatal("window commit after mid-batch checkpoint wrong")
 	}
 }
@@ -532,7 +532,7 @@ func TestWindowAnchored(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := rp2.Unit(root); got == nil || !bytes.Equal(got, payload(rp2.UnitSize(), 1, 0)) {
+	if got := rp2.Run(root, 1); got == nil || !bytes.Equal(got, payload(rp2.UnitSize(), 1, 0)) {
 		t.Fatal("anchored window commit wrong after checkpoint recovery")
 	}
 }
@@ -650,7 +650,7 @@ func TestWindowRefusalPaths(t *testing.T) {
 	if err := sp.Commit(id); err != nil {
 		t.Fatal(err)
 	}
-	if got := sp.Unit(id); !bytes.Equal(got, payload(sp.UnitSize(), 1, 0)) {
+	if got := sp.Run(id, 1); !bytes.Equal(got, payload(sp.UnitSize(), 1, 0)) {
 		t.Fatal("slab-only commit content wrong")
 	}
 }
@@ -688,7 +688,7 @@ func TestWindowBatchMixed(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i, id := range []node.UnitID{lo, wid, wid + 1, hi} {
-		if got := rp.Unit(id); got == nil || !bytes.Equal(got, payload(rp.UnitSize(), 3, i)) {
+		if got := rp.Run(id, 1); got == nil || !bytes.Equal(got, payload(rp.UnitSize(), 3, i)) {
 			t.Fatalf("page %d (index %d) wrong after recovery", id, i)
 		}
 	}
@@ -745,10 +745,10 @@ func TestWindowStateDoesNotOutliveBatch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := rp.Unit(id); got == nil || !bytes.Equal(got, payload(rp.UnitSize(), 4, 0)) {
+	if got := rp.Run(id, 1); got == nil || !bytes.Equal(got, payload(rp.UnitSize(), 4, 0)) {
 		t.Fatal("slab page at a former window id not written")
 	}
-	if got := rp.Unit(id + 1); got == nil || !bytes.Equal(got, payload(rp.UnitSize(), 4, 1)) {
+	if got := rp.Run(id + 1, 1); got == nil || !bytes.Equal(got, payload(rp.UnitSize(), 4, 1)) {
 		t.Fatal("slab page at a former window id not written (second page)")
 	}
 }

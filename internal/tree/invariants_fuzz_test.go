@@ -207,8 +207,8 @@ func FuzzTreeStructureCompletenessAndExtents(f *testing.F) {
 				}
 				return
 			}
-			if err := lc.branch.Validate(&cfg, b); err != nil {
-				t.Fatalf("branch %d Validate: %v", id, err)
+			if err := rd.validateBranch(b); err != nil {
+				t.Fatalf("branch %d validateBranch: %v", id, err)
 			}
 			var seps [][]byte
 			kids := []node.UnitID{lc.branch.Ptr0(&cfg, b)}
@@ -242,6 +242,11 @@ func FuzzTreeStructureCompletenessAndExtents(f *testing.F) {
 					chain, err = rd.chain(sid)
 					if err != nil {
 						t.Fatal(err)
+					}
+					for _, cp := range chain {
+						if err := rd.validateSidecar(cp.Buf); err != nil {
+							t.Fatalf("sidecar %d validateSidecar: %v", cp.ID, err)
+						}
 					}
 				}
 				msgs, err := bb.MergedRun(&cfg, b, chain, &rd.sc, nil)

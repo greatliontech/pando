@@ -47,6 +47,7 @@ const (
 	errBufIndex  StructError = "type 0x5 page: message index past the run"
 	errSideShort StructError = "type 0x7 page: short page"
 	errSideRun   StructError = "type 0x7 page: message run outside its window"
+	errSideIndex StructError = "type 0x7 page: message index past the run"
 )
 
 // SetChild overrides the promoted segregated method: the shared core is
@@ -829,6 +830,23 @@ func SidecarCount(c *Config, side []byte) (int, error) {
 		return 0, err
 	}
 	return runCount(side, hi), nil
+}
+
+// SidecarAt returns buffered message i (key order, arrival-stable) of
+// the sidecar page's run without mutating side.
+func SidecarAt(c *Config, side []byte, i int) (Msg, error) {
+	lo, hi, ok, err := sidecarRun(c, side)
+	if err != nil {
+		return Msg{}, err
+	}
+	if !ok {
+		return Msg{}, errSideIndex
+	}
+	m, ok := runAt(side, lo, hi, i)
+	if !ok {
+		return Msg{}, errSideRun
+	}
+	return m, nil
 }
 
 // SidecarRead returns the newest sidecar message for key. The in-page

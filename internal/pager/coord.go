@@ -166,9 +166,9 @@ func parseCoordHeader(raw []byte, fileSize int64) (coordHeader, bool) {
 	return hdr, true
 }
 
-// ValidateCrossProcessOptions validates shared cross-process configuration
-// across DB and Pager entry points.
-func ValidateCrossProcessOptions(path string, anchored, hasCustomVFS bool, opts CoordinatorOptions) error {
+// validateCrossProcessCoordinatorOptions validates shared cross-process
+// coordinator configuration across DB and Pager entry points.
+func validateCrossProcessCoordinatorOptions(path string, anchored, hasCustomVFS bool, opts CoordinatorOptions) error {
 	if anchored {
 		return fmt.Errorf("pager: CrossProcess mode requires every-commit sync (Anchored must be false)")
 	}
@@ -263,7 +263,7 @@ func OpenCoordinator(
 }
 
 func normalizeCoordinatorOptions(storePath string, storeID [file.StoreIDSize]byte, opts *CoordinatorOptions) error {
-	if err := ValidateCrossProcessOptions(storePath, false, false, *opts); err != nil {
+	if err := validateCrossProcessCoordinatorOptions(storePath, false, false, *opts); err != nil {
 		return err
 	}
 	if opts.MaxReaders == 0 {

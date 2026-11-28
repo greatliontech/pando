@@ -96,6 +96,13 @@ func TestMarkAcquirableCoversEveryState(t *testing.T) {
 	}
 }
 
+func (db *DB) markState(m file.Meta, mark *markSet) error {
+	return db.walkReach(node.UnitID(m.Root), db.p, &reachWalk{
+		mark:   mark,
+		verify: db.committed.Load().ScrubFrame,
+	})
+}
+
 func seqsOf(states []file.Meta) []uint64 {
 	out := make([]uint64, len(states))
 	for i, m := range states {

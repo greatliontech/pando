@@ -17,7 +17,7 @@ import (
 
 func validateCrossProcessOptions(path string, opt Options) error {
 	_, isOS := opt.VFS.(*osVFS)
-	return ValidateCrossProcessOptions(path, opt.Anchored, opt.VFS != nil && !isOS, *opt.CrossProcess)
+	return validateCrossProcessCoordinatorOptions(path, opt.Anchored, opt.VFS != nil && !isOS, *opt.CrossProcess)
 }
 
 func minPhysicalStoreBytes(frontierBytes int64) int64 {

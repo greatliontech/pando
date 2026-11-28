@@ -305,7 +305,7 @@ func TestQuarantineNeverHalts(t *testing.T) {
 		t.Fatal("corruption went uncounted")
 	}
 	// The published state is intact and the engine commits onward.
-	if got := rp.Unit(root); got == nil || got[0] != 0x01 {
+	if got := rp.Run(root, 1); got == nil || got[0] != 0x01 {
 		t.Fatal("published state unreadable after quarantine")
 	}
 	id, buf := rp.AllocRun(1)
@@ -354,7 +354,7 @@ func TestSavepointRollbackUnpulls(t *testing.T) {
 	if p.Writable(seed, 1) != nil {
 		t.Fatal("rolled-back reused page still writable")
 	}
-	if p.Unit(seed) == nil {
+	if p.Run(seed, 1) == nil {
 		t.Fatal("committed bytes of rolled-back page unreadable")
 	}
 	// The next allocation gets the same page back.
@@ -478,7 +478,7 @@ func TestCrashScheduleWithReuse(t *testing.T) {
 			gen := 0
 			root := rp.Root()
 			if root != 0 {
-				got := rp.Unit(root)
+				got := rp.Run(root, 1)
 				if got == nil {
 					t.Fatalf("crashAt %d tear %d: recovered root unreadable", crashAt, tear)
 				}
@@ -489,11 +489,11 @@ func TestCrashScheduleWithReuse(t *testing.T) {
 					// The trailing 8 bytes are the page digest Commit
 					// stamped over the payload; content is everything
 					// before them.
-					b := rp.Unit(root + node.UnitID(idx))
+					b := rp.Run(root + node.UnitID(idx), 1)
 					if b == nil || !bytes.Equal(b[:4096-8], payload(4096, gen, idx)[:4096-8]) {
 						t.Fatalf("crashAt %d tear %d: gen %d page %d torn or lost", crashAt, tear, gen, idx)
 					}
-					if err := rp.Verify(root+node.UnitID(idx), 1); err != nil {
+					if _, err := rp.Frame(root+node.UnitID(idx), 1); err != nil {
 						t.Fatalf("crashAt %d tear %d: gen %d page %d digest: %v", crashAt, tear, gen, idx, err)
 					}
 				}
@@ -538,7 +538,7 @@ func TestReusedPageDigestFresh(t *testing.T) {
 		t.Fatal(err)
 	}
 	seed := retireCommit(t, p)
-	if err := p.Verify(seed, 1); err != nil {
+	if _, err := p.Frame(seed, 1); err != nil {
 		t.Fatal(err)
 	}
 	retireCommit(t, p, seed)
@@ -572,7 +572,7 @@ func TestReusedPageDigestFresh(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer rp.Close()
-	if err := rp.Verify(seed, 1); err == nil {
+	if _, err := rp.Frame(seed, 1); err == nil {
 		t.Fatal("corruption of a reused page went unverified across the reopen")
 	}
 }
@@ -1180,9 +1180,6 @@ func TestPrefetchHintRuns(t *testing.T) {
 	}
 	if b := s.Run(small, prefetchMinPages-1); b == nil {
 		t.Fatal("below-floor run read failed")
-	}
-	if b := s.Unit(single); b == nil {
-		t.Fatal("page read failed")
 	}
 	if b := s.Run(single, 1); b == nil {
 		t.Fatal("single run read failed")

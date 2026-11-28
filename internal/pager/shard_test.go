@@ -69,12 +69,12 @@ func TestShardFoldPublishes(t *testing.T) {
 	}
 	for w := 0; w < workers; w++ {
 		// The trailing 8 bytes hold the commit-stamped digest.
-		got := rp.Unit(roots[w])
+		got := rp.Run(roots[w], 1)
 		want := payload(rp.UnitSize(), w+1, 49)
 		if got == nil || !bytes.Equal(got[:rp.UnitSize()-8], want[:rp.UnitSize()-8]) {
 			t.Fatalf("worker %d root page wrong after recovery", w)
 		}
-		if err := rp.Verify(roots[w], 1); err != nil {
+		if _, err := rp.Frame(roots[w], 1); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -97,7 +97,7 @@ func TestShardRollbackRetires(t *testing.T) {
 		t.Fatal("post-savepoint shard page not writable")
 	}
 	s.RollbackTo(sp)
-	if s.Unit(gone) != nil {
+	if s.Run(gone, 1) != nil {
 		t.Fatal("rolled-back shard page readable")
 	}
 	p.Fold(s)
@@ -223,7 +223,7 @@ func TestShardParallelChurn(t *testing.T) {
 		t.Fatal(err)
 	}
 	for w := 0; w < workers; w++ {
-		if got := rp.Unit(last[w]); got == nil {
+		if got := rp.Run(last[w], 1); got == nil {
 			t.Fatalf("worker %d last page unreadable after recovery", w)
 		}
 	}
@@ -272,7 +272,7 @@ func TestShardVerifyCommittedUnderChurn(t *testing.T) {
 			<-start
 			if i%2 == 0 {
 				for k := i / 2; k < len(ids); k += workers / 2 {
-					if err := s.Verify(ids[k], 1); err != nil {
+					if _, err := s.Frame(ids[k], 1); err != nil {
 						t.Errorf("verify of committed page failed under churn: %v", err)
 						return
 					}
@@ -347,7 +347,7 @@ func TestReleaseAbortRollsBack(t *testing.T) {
 	// takes pool-held dead tail — the arm surviving the abort is by
 	// design.)
 	for i := 0; i < 32; i++ {
-		b := p.Unit(ids[i])
+		b := p.Run(ids[i], 1)
 		if b == nil {
 			t.Fatalf("live page %d unreadable after abort+commit", ids[i])
 		}
@@ -425,7 +425,7 @@ func TestReleaseShrinkForfeitOnGrowth(t *testing.T) {
 	}
 	for i := 0; i < 128; i++ {
 		id := last - node.UnitID(127-i)
-		if p.Unit(id) == nil {
+		if p.Run(id, 1) == nil {
 			t.Fatalf("committed page %d unreadable after checkpoint: a stale shrink applied", id)
 		}
 	}
@@ -623,26 +623,26 @@ func TestShardReuseCountsExactlyOnce(t *testing.T) {
 	p.Abort()
 }
 
-func TestVerifyRejectsShortDirtyRunOnPagerAndShard(t *testing.T) {
+func TestFrameRejectsShortDirtyRunOnPagerAndShard(t *testing.T) {
 	p, _ := openMem(t, Options{})
 	id, b := p.AllocRun(1)
 	b[0] = 0x01
-	if err := p.Verify(id, 1); err != nil {
-		t.Fatalf("Pager.Verify(id, 1) on 1-unit dirty run = %v, want nil", err)
+	if _, err := p.Frame(id, 1); err != nil {
+		t.Fatalf("Pager.Frame(id, 1) on 1-unit dirty run = %v, want nil", err)
 	}
-	if err := p.Verify(id, 2); !errors.Is(err, node.ErrStructure) {
-		t.Fatalf("Pager.Verify(id, 2) on 1-unit dirty run = %v, want ErrStructure", err)
+	if _, err := p.Frame(id, 2); !errors.Is(err, node.ErrStructure) {
+		t.Fatalf("Pager.Frame(id, 2) on 1-unit dirty run = %v, want ErrStructure", err)
 	}
 	p.Abort()
 
 	s := p.NewShard()
 	sid, sb := s.AllocRun(1)
 	sb[0] = 0x01
-	if err := s.Verify(sid, 1); err != nil {
-		t.Fatalf("Shard.Verify(sid, 1) on 1-unit dirty run = %v, want nil", err)
+	if _, err := s.Frame(sid, 1); err != nil {
+		t.Fatalf("Shard.Frame(sid, 1) on 1-unit dirty run = %v, want nil", err)
 	}
-	if err := s.Verify(sid, 2); !errors.Is(err, node.ErrStructure) {
-		t.Fatalf("Shard.Verify(sid, 2) on 1-unit dirty run = %v, want ErrStructure", err)
+	if _, err := s.Frame(sid, 2); !errors.Is(err, node.ErrStructure) {
+		t.Fatalf("Shard.Frame(sid, 2) on 1-unit dirty run = %v, want ErrStructure", err)
 	}
 	p.Fold(s)
 	p.Abort()

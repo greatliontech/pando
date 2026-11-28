@@ -68,7 +68,7 @@ func (e Error) Error() string { return string(e) }
 const ErrInvalidKey = file.ErrInvalidKey
 
 // ErrReadOnly reports a mutation or creation attempted in read-only mode.
-const ErrReadOnly Error = "pager: read-only"
+const ErrReadOnly Error = "pando: read-only"
 
 var le = binary.LittleEndian
 
@@ -103,7 +103,7 @@ type Options struct {
 	MaxSize int64
 	// Checksums enables page digests at creation: every committed node
 	// page carries a trailing XXH3-64 over the bytes before it, written
-	// at commit and verified via Verify. A creation property,
+	// at commit and verified via Frame or ReadJudged. A creation property,
 	// recorded in the meta flags; reopening adopts the file's setting.
 	// Superseded by XAES-256-GCM authentication when EncryptionKey is set.
 	Checksums bool
@@ -494,41 +494,54 @@ func Create(path string, opt Options) (*Pager, error) {
 	return open(path, opt, true)
 }
 
-// open is Open (fresh false) and Create (fresh true).
-func open(path string, opt Options, fresh bool) (_ *Pager, err error) {
+// ValidateOptions checks that opt is a valid pager configuration for
+// Open (fresh == false) or Create (fresh == true).
+func ValidateOptions(path string, opt Options, fresh bool) error {
 	if err := file.ValidateKeyLength(opt.EncryptionKey); err != nil {
-		return nil, err
+		return err
 	}
 	switch opt.Windows {
 	case WindowsAuto, WindowsOff, WindowsOn:
 	default:
-		return nil, fmt.Errorf("pager: unknown window policy %d", opt.Windows)
+		return fmt.Errorf("pando: unknown window policy %d", opt.Windows)
 	}
 	if opt.ReadOnly {
 		if fresh {
-			return nil, fmt.Errorf("%w: cannot create store with Options.ReadOnly", ErrReadOnly)
+			return fmt.Errorf("%w: cannot create store with Options.ReadOnly", ErrReadOnly)
 		}
 		if opt.Anchored {
-			return nil, fmt.Errorf("pager: ReadOnly mode cannot be combined with Anchored")
+			return fmt.Errorf("pando: ReadOnly mode cannot be combined with Anchored")
 		}
 		if opt.CrossProcess != nil {
-			return nil, fmt.Errorf("pager: ReadOnly mode cannot be combined with CrossProcess")
+			return fmt.Errorf("pando: ReadOnly mode cannot be combined with CrossProcess")
 		}
+	}
+	if opt.MaxSize < 0 || opt.MaxSize > maxAllowedMaxSize {
+		return fmt.Errorf("pando: invalid MaxSize %d", opt.MaxSize)
+	}
+	if opt.CrossProcess != nil {
+		if err := validateCrossProcessOptions(path, opt); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// open is Open (fresh false) and Create (fresh true).
+func open(path string, opt Options, fresh bool) (_ *Pager, err error) {
+	if err := ValidateOptions(path, opt, fresh); err != nil {
+		return nil, err
+	}
+	if opt.ReadOnly {
 		opt.sharedLock = true
 	}
 	if opt.windowExtentMin == 0 {
 		opt.windowExtentMin = windowExtentMin
 	}
-	if opt.MaxSize < 0 || opt.MaxSize > maxAllowedMaxSize {
-		return nil, fmt.Errorf("pager: invalid MaxSize %d", opt.MaxSize)
-	}
 	if opt.MaxSize == 0 {
 		opt.MaxSize = defaultMaxSize
 	}
 	if opt.CrossProcess != nil {
-		if err := validateCrossProcessOptions(path, opt); err != nil {
-			return nil, err
-		}
 		if !fresh && opt.VFS == nil {
 			return openCrossProcessOS(path, opt)
 		}
@@ -784,12 +797,6 @@ func (p *Pager) ReadOnly() bool { return p.readOnly }
 // Encrypted reports whether store-level XAES-256-GCM encryption is enabled.
 func (p *Pager) Encrypted() bool { return p.cipher != nil }
 
-// Verify checks a committed frame's digest or AEAD tag, once per committed
-// frame version per open.
-func (p *Pager) Verify(first node.UnitID, n int) error {
-	return p.verifyFor(p.dirty, node.UnitID(p.meta.HighWater), p.fileSize, first, n)
-}
-
 // RunVerified reports whether head's extent run digest was already
 // checked this open; MarkRunVerified records a successful check. The
 // hashing itself lives with the extent reader (the run layout is the
@@ -798,24 +805,6 @@ func (p *Pager) RunVerified(head node.UnitID) bool { return p.runVerified.has(he
 
 // MarkRunVerified records a successful extent-run digest check.
 func (p *Pager) MarkRunVerified(head node.UnitID) { p.runVerified.set(head) }
-
-// Unit returns unit id's raw unencrypted bytes (dirty slab first, then the
-// committed mapping; nil on committed encrypted units — callers on encrypted
-// stores read through Frame or Run). Kept call-free so it inlines at its
-// per-step descent sites.
-func (p *Pager) Unit(id node.UnitID) []byte {
-	if b, ok := p.dirty[id]; ok {
-		return b
-	}
-	if p.cipher != nil || id < metaUnits || uint64(id) >= p.meta.HighWater {
-		return nil
-	}
-	off := int64(id) * UnitSize
-	if end := off + UnitSize; end > p.fileSize || end > int64(len(p.m)) {
-		return nil
-	}
-	return p.m[off : off+UnitSize]
-}
 
 // batchAlloc is one allocation of the open batch: a run of n pages at
 // first — fresh (high-water) or reused (pulled from the retired-page
@@ -1188,31 +1177,6 @@ func (p *Pager) extentBodyJudgedFor(dirty map[node.UnitID][]byte, hw node.UnitID
 		return dst, nil
 	}
 	return readExtentBodyJudgedCommitted(p.cipher, dst, p.rawRunFor(dirty, hw, fsize, head+1, followers), hb, head, followers, length)
-}
-
-func (p *Pager) verifyFor(dirty map[node.UnitID][]byte, hw node.UnitID, fsize int64, first node.UnitID, n int) error {
-	if b, ok := dirty[first]; ok {
-		if sliceDirty(b, n) != nil {
-			return nil
-		}
-		return errUnreadable("verify", first, n)
-	}
-	if p.cipher != nil {
-		_, err := readFrameCommitted(p.cipher, p.plainCache, p.checksums, &p.pageVerified, p.rawRunFor(dirty, hw, fsize, first, n), first, n)
-		return err
-	}
-	if !p.checksums || p.pageVerified.has(first) {
-		return nil
-	}
-	b := p.rawRunFor(dirty, hw, fsize, first, n)
-	if b == nil {
-		return errUnreadable("verify", first, n)
-	}
-	if err := digestOf(first, b); err != nil {
-		return err
-	}
-	p.pageVerified.set(first)
-	return nil
 }
 
 func (p *Pager) rawRun(first node.UnitID, n int) []byte {
@@ -2205,8 +2169,7 @@ func (p *Pager) finishPublish() {
 	}
 	if p.checksums {
 		// Exempt followers get marked too — harmless (nothing calls
-		// Verify on a follower; the mark only rides that
-		// invariant).
+		// Frame on a follower; the mark only rides that invariant).
 		for id := range p.dirty {
 			p.pageVerified.set(id)
 		}

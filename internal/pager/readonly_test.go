@@ -70,7 +70,7 @@ func TestReadOnlyPagerZeroWritesAndRefusals(t *testing.T) {
 	if got := sn.Run(root, 1); got == nil || !bytes.HasPrefix(got, []byte("readonly-pager-root-payload")) {
 		t.Fatalf("Snap.Run(root) mismatch")
 	}
-	if err := rp.Verify(root, 1); err != nil {
+	if _, err := rp.Frame(root, 1); err != nil {
 		t.Fatalf("Verify(root): %v", err)
 	}
 	sn.Release(stp)
@@ -126,7 +126,7 @@ func TestReadOnlyPagerZeroWritesAndRefusals(t *testing.T) {
 	if err != nil {
 		t.Fatalf("concurrent Open(ReadOnly): %v", err)
 	}
-	if err := osRP.Verify(osRP.Root(), 1); err != nil {
+	if _, err := osRP.Frame(osRP.Root(), 1); err != nil {
 		t.Fatalf("Verify on OS ReadOnly pager: %v", err)
 	}
 	if err := osRP.Close(); err != nil {

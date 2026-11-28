@@ -5,12 +5,13 @@ import (
 	"slices"
 
 	"github.com/greatliontech/pando/internal/node"
+	"github.com/greatliontech/pando/internal/pager"
 	"github.com/greatliontech/pando/internal/tree"
 )
 
 // ErrReadOnly reports a mutation attempted through a read-only transaction
 // or read-only database handle, or a creation requested with Options.ReadOnly.
-const ErrReadOnly errSentinel = "pando: read-only transaction"
+const ErrReadOnly = pager.ErrReadOnly
 
 // ErrOutOfScope reports a write to a tree outside the update's
 // declared scope.

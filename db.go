@@ -10,7 +10,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/greatliontech/pando/internal/file"
 	"github.com/greatliontech/pando/internal/node"
 	"github.com/greatliontech/pando/internal/pager"
 	"github.com/greatliontech/pando/internal/tree"
@@ -23,6 +22,12 @@ const UnitSize = 4096
 var (
 	_ [UnitSize - node.UnitSize]struct{}
 	_ [node.UnitSize - UnitSize]struct{}
+	_ [WindowsAuto - WindowPolicy(pager.WindowsAuto)]struct{}
+	_ [WindowPolicy(pager.WindowsAuto) - WindowsAuto]struct{}
+	_ [WindowsOff - WindowPolicy(pager.WindowsOff)]struct{}
+	_ [WindowPolicy(pager.WindowsOff) - WindowsOff]struct{}
+	_ [WindowsOn - WindowPolicy(pager.WindowsOn)]struct{}
+	_ [WindowPolicy(pager.WindowsOn) - WindowsOn]struct{}
 )
 
 // errSentinel is an immutable public sentinel error for pando-tier refusals.
@@ -315,7 +320,7 @@ func Open(path string, opt Options) (*DB, error) {
 }
 
 func openWithVFS(path string, opt Options, vfs pager.VFS) (*DB, error) {
-	popt, err := pagerOptions(path, opt, vfs)
+	popt, err := pagerOptions(path, opt, vfs, false)
 	if err != nil {
 		return nil, err
 	}
@@ -341,7 +346,7 @@ const openOrCreateMaxRetries = 8
 // init again if a concurrent creator wins Install (fs.ErrExist), bounding
 // retries if path is concurrently unlinked (REQ-core-open-or-create).
 func OpenOrCreate(path string, opt Options, init func(*Tx) error) (*DB, error) {
-	if _, err := pagerOptions(path, opt, nil); err != nil {
+	if _, err := pagerOptions(path, opt, nil, false); err != nil {
 		return nil, err
 	}
 	var lastErr error
@@ -384,12 +389,9 @@ func Create(path string, opt Options, init func(*Tx) error) (*DB, error) {
 }
 
 func createWithVFS(path string, opt Options, vfs pager.VFS, init func(*Tx) error) (*DB, error) {
-	popt, err := pagerOptions(path, opt, vfs)
+	popt, err := pagerOptions(path, opt, vfs, true)
 	if err != nil {
 		return nil, err
-	}
-	if opt.ReadOnly {
-		return nil, fmt.Errorf("%w: cannot create store with Options.ReadOnly", ErrReadOnly)
 	}
 	var db *DB
 	err = pager.CreateInstalled(path, popt, func(p *pager.Pager, setClose func(func() error)) error {
@@ -430,45 +432,16 @@ func createWithVFS(path string, opt Options, vfs pager.VFS, init func(*Tx) error
 
 // pagerOptions maps the public options onto the pager's, refusing
 // what the policy does not admit.
-func pagerOptions(path string, opt Options, vfs pager.VFS) (pager.Options, error) {
-	if err := file.ValidateKeyLength(opt.EncryptionKey); err != nil {
-		return pager.Options{}, err
-	}
-	var windows pager.WindowPolicy
-	switch opt.Windows {
-	case WindowsAuto:
-		windows = pager.WindowsAuto
-	case WindowsOff:
-		windows = pager.WindowsOff
-	case WindowsOn:
-		windows = pager.WindowsOn
-	default:
-		return pager.Options{}, fmt.Errorf("pando: unknown window policy %d", opt.Windows)
-	}
-	if opt.ReadOnly {
-		if opt.Anchored {
-			return pager.Options{}, fmt.Errorf("pando: ReadOnly mode cannot be combined with Anchored")
-		}
-		if opt.CrossProcess != nil {
-			return pager.Options{}, fmt.Errorf("pando: ReadOnly mode cannot be combined with CrossProcess")
-		}
-		if opt.Maintenance != nil {
-			return pager.Options{}, fmt.Errorf("pando: ReadOnly mode cannot be combined with Maintenance")
-		}
-	}
+func pagerOptions(path string, opt Options, vfs pager.VFS, fresh bool) (pager.Options, error) {
 	var crossProc *pager.CoordinatorOptions
 	if opt.CrossProcess != nil {
-		copts := pager.CoordinatorOptions{
+		crossProc = &pager.CoordinatorOptions{
 			MaxReaders:    opt.CrossProcess.MaxReaders,
 			RetryInterval: opt.CrossProcess.RetryInterval,
 			NoFullFsync:   opt.NoFullFsync,
 		}
-		if err := pager.ValidateCrossProcessOptions(path, opt.Anchored, vfs != nil, copts); err != nil {
-			return pager.Options{}, err
-		}
-		crossProc = &copts
 	}
-	return pager.Options{
+	popt := pager.Options{
 		MaxSize:       opt.MaxSize,
 		Checksums:     !opt.NoChecksums,
 		EncryptionKey: opt.EncryptionKey,
@@ -477,9 +450,16 @@ func pagerOptions(path string, opt Options, vfs pager.VFS) (pager.Options, error
 		NoFullFsync:   opt.NoFullFsync,
 		Hints:         pager.MapHints(opt.Hints),
 		VFS:           vfs,
-		Windows:       windows,
+		Windows:       pager.WindowPolicy(opt.Windows),
 		CrossProcess:  crossProc,
-	}, nil
+	}
+	if err := pager.ValidateOptions(path, popt, fresh); err != nil {
+		return pager.Options{}, err
+	}
+	if opt.ReadOnly && opt.Maintenance != nil {
+		return pager.Options{}, fmt.Errorf("pando: ReadOnly mode cannot be combined with Maintenance")
+	}
+	return popt, nil
 }
 
 // newDB wires the handle over an open pager, verifies the registry
@@ -747,23 +727,6 @@ func pinSnapHint(committed *atomic.Pointer[pager.Snap], hint int) (*pager.Snap, 
 	s := committed.Load()
 	for {
 		stripe := s.AcquireHint(hint)
-		s2 := committed.Load()
-		if s2 == s {
-			return s, stripe
-		}
-		s.Release(stripe)
-		s = s2
-	}
-}
-
-func pinSnapWith(committed *atomic.Pointer[pager.Snap], hook func()) (*pager.Snap, int) {
-	if hook == nil {
-		return pinSnap(committed)
-	}
-	s := committed.Load()
-	for {
-		stripe := s.Acquire()
-		hook()
 		s2 := committed.Load()
 		if s2 == s {
 			return s, stripe

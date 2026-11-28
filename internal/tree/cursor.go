@@ -269,16 +269,6 @@ func (c *Cursor) enterLeaf(id node.UnitID) bool {
 	return true
 }
 
-// decodeGrpN materializes groups [g, g+n) of the current leaf: the
-// choke point where full keys assemble. A failed extent read poisons
-// the whole positioning — no partial entry ever presents as valid.
-// Out-of-range groups leave the window empty (the settle loops walk
-// on); n clamps to the leaf's end. The merge cursor's decodeLeafGroup
-// is this body's SINGLE-GROUP twin over its own fields — a shared
-// extraction measured +3-7% on the seek floor (closure and
-// indirection costs), so the two stay separate with
-// TestLeafDecodePathsAgree pinning the shared body against drift
-// (the multi-group accumulation here is plain-only).
 func (c *Cursor) onGroupEntry(k, v []byte, ke *node.KeyExtentRef, ve *node.ExtentRef) {
 	if c.decodeFailed {
 		return
@@ -310,6 +300,16 @@ func (c *Cursor) onGroupEntry(k, v []byte, ke *node.KeyExtentRef, ve *node.Exten
 	}
 }
 
+// decodeGrpN materializes groups [g, g+n) of the current leaf: the
+// choke point where full keys assemble. A failed extent read poisons
+// the whole positioning — no partial entry ever presents as valid.
+// Out-of-range groups leave the window empty (the settle loops walk
+// on); n clamps to the leaf's end. The merge cursor's decodeLeafGroup
+// is this body's SINGLE-GROUP twin over its own fields — a shared
+// extraction measured +3-7% on the seek floor (closure and
+// indirection costs), so the two stay separate with
+// TestLeafDecodePathsAgree pinning the shared body against drift
+// (the multi-group accumulation here is plain-only).
 func (c *Cursor) decodeGrpN(g, n int) bool {
 	c.ents = c.ents[:0]
 	c.plainWin = 0

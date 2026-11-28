@@ -1755,7 +1755,7 @@ func TestSweepRefusesAStructurallyRottenRoot(t *testing.T) {
 		}
 	}
 	for _, id := range footprint {
-		if !bytes.Equal(db2.p.Unit(id), before[id]) {
+		if !bytes.Equal(db2.p.Run(id, 1), before[id]) {
 			t.Fatalf("unit %d of the rotten tree was reclaimed and rewritten", id)
 		}
 	}

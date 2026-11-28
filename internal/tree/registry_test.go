@@ -106,8 +106,8 @@ func TestEncodeRegRecordWireOffsets(t *testing.T) {
 		GroupTarget: 0x21, LeafType: 0x31, BranchType: node.PageBranchSegBuffer,
 		Policy: PolicyFence, SpillDepth: 0x51, NodeSizeExp: MaxNodeSizeExp}
 	b := EncodeRegRecord(r)
-	if len(b) != regRecordSize {
-		t.Fatalf("record is %d bytes, want %d", len(b), regRecordSize)
+	if len(b) != RegRecordSize {
+		t.Fatalf("record is %d bytes, want %d", len(b), RegRecordSize)
 	}
 	if le.Uint64(b[0:]) != uint64(r.Root) || le.Uint16(b[8:]) != r.SuffixWidth ||
 		b[10] != r.GroupTarget || b[11] != r.LeafType || b[12] != r.BranchType ||

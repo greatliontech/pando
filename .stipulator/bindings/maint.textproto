@@ -3,8 +3,8 @@
 
 bindings {
   requirement_id: "REQ-maint-sweep"
-  content_hash: "b63d3492607bcecf49e0ef8c207742b15437bf1768a6f292367af66016ce053f"
-  source_hash: "e8ba80b2eb166490c2f48fe8e2ff727c581837ca641c675be506958f4dfc0e22"
+  content_hash: "c45abee57dcf1f360f0355700fc7f18d13e2a9c5fa0c22f141cdd4789dbbf2fc"
+  source_hash: "98fff9f1f4a004b9efbfaf1d4987e543eafb364861dabeff4f867ea724f3ad45"
   backend: "go"
   symbol: "github.com/greatliontech/pando.DB.SweepLeaked"
   role: BINDING_ROLE_IMPLEMENTS
@@ -13,8 +13,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-maint-sweep"
-  content_hash: "b63d3492607bcecf49e0ef8c207742b15437bf1768a6f292367af66016ce053f"
-  source_hash: "e8ba80b2eb166490c2f48fe8e2ff727c581837ca641c675be506958f4dfc0e22"
+  content_hash: "c45abee57dcf1f360f0355700fc7f18d13e2a9c5fa0c22f141cdd4789dbbf2fc"
+  source_hash: "98fff9f1f4a004b9efbfaf1d4987e543eafb364861dabeff4f867ea724f3ad45"
   backend: "go"
   symbol: "github.com/greatliontech/pando.TestSweepHealthyFindsNothing"
   role: BINDING_ROLE_TESTS
@@ -23,8 +23,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-maint-sweep"
-  content_hash: "b63d3492607bcecf49e0ef8c207742b15437bf1768a6f292367af66016ce053f"
-  source_hash: "e8ba80b2eb166490c2f48fe8e2ff727c581837ca641c675be506958f4dfc0e22"
+  content_hash: "c45abee57dcf1f360f0355700fc7f18d13e2a9c5fa0c22f141cdd4789dbbf2fc"
+  source_hash: "98fff9f1f4a004b9efbfaf1d4987e543eafb364861dabeff4f867ea724f3ad45"
   backend: "go"
   symbol: "github.com/greatliontech/pando.TestSweepReclaimsLeak"
   role: BINDING_ROLE_TESTS
@@ -233,8 +233,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-maint-sweep"
-  content_hash: "b63d3492607bcecf49e0ef8c207742b15437bf1768a6f292367af66016ce053f"
-  source_hash: "e8ba80b2eb166490c2f48fe8e2ff727c581837ca641c675be506958f4dfc0e22"
+  content_hash: "c45abee57dcf1f360f0355700fc7f18d13e2a9c5fa0c22f141cdd4789dbbf2fc"
+  source_hash: "98fff9f1f4a004b9efbfaf1d4987e543eafb364861dabeff4f867ea724f3ad45"
   backend: "go"
   symbol: "github.com/greatliontech/pando.TestSweepSparesPinnedOlderState"
   role: BINDING_ROLE_TESTS
@@ -283,8 +283,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-maint-sweep"
-  content_hash: "b63d3492607bcecf49e0ef8c207742b15437bf1768a6f292367af66016ce053f"
-  source_hash: "e8ba80b2eb166490c2f48fe8e2ff727c581837ca641c675be506958f4dfc0e22"
+  content_hash: "c45abee57dcf1f360f0355700fc7f18d13e2a9c5fa0c22f141cdd4789dbbf2fc"
+  source_hash: "98fff9f1f4a004b9efbfaf1d4987e543eafb364861dabeff4f867ea724f3ad45"
   backend: "go"
   symbol: "github.com/greatliontech/pando.TestSweepRefusesARegistryRottedAfterOpen"
   role: BINDING_ROLE_TESTS
@@ -293,8 +293,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-maint-sweep"
-  content_hash: "b63d3492607bcecf49e0ef8c207742b15437bf1768a6f292367af66016ce053f"
-  source_hash: "e8ba80b2eb166490c2f48fe8e2ff727c581837ca641c675be506958f4dfc0e22"
+  content_hash: "c45abee57dcf1f360f0355700fc7f18d13e2a9c5fa0c22f141cdd4789dbbf2fc"
+  source_hash: "98fff9f1f4a004b9efbfaf1d4987e543eafb364861dabeff4f867ea724f3ad45"
   backend: "go"
   symbol: "github.com/greatliontech/pando.TestSweepRefusesATreeBranchRottedAfterOpen"
   role: BINDING_ROLE_TESTS
@@ -383,8 +383,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-maint-sweep"
-  content_hash: "b63d3492607bcecf49e0ef8c207742b15437bf1768a6f292367af66016ce053f"
-  source_hash: "e8ba80b2eb166490c2f48fe8e2ff727c581837ca641c675be506958f4dfc0e22"
+  content_hash: "c45abee57dcf1f360f0355700fc7f18d13e2a9c5fa0c22f141cdd4789dbbf2fc"
+  source_hash: "98fff9f1f4a004b9efbfaf1d4987e543eafb364861dabeff4f867ea724f3ad45"
   backend: "go"
   symbol: "github.com/greatliontech/pando.TestLenientDropArmsTheSweep"
   role: BINDING_ROLE_TESTS
@@ -393,8 +393,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-maint-sweep"
-  content_hash: "b63d3492607bcecf49e0ef8c207742b15437bf1768a6f292367af66016ce053f"
-  source_hash: "e8ba80b2eb166490c2f48fe8e2ff727c581837ca641c675be506958f4dfc0e22"
+  content_hash: "c45abee57dcf1f360f0355700fc7f18d13e2a9c5fa0c22f141cdd4789dbbf2fc"
+  source_hash: "98fff9f1f4a004b9efbfaf1d4987e543eafb364861dabeff4f867ea724f3ad45"
   backend: "go"
   symbol: "github.com/greatliontech/pando.TestLenientDropSignalStandsUntilNoOlderStateIsMarked"
   role: BINDING_ROLE_TESTS

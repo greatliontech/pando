@@ -65,7 +65,7 @@ func (t *Tree) writableNode(id node.UnitID) (nid node.UnitID, buf []byte, isLeaf
 	if isLeaf {
 		err = t.leaf.Validate(&t.cfg, buf)
 	} else {
-		err = t.branch.Validate(&t.cfg, buf)
+		err = t.validateBranch(buf)
 	}
 	if err != nil {
 		return 0, nil, false, t.verdict(id, err)
@@ -611,25 +611,6 @@ func (t *Tree) buildLeafDense(page []byte, ents []node.Entry, fallbackGroups []u
 	}
 }
 
-// leafPivot chooses the split pivot for a merged entry set: a k in
-// [1, kmax] whose right half ents[k:] builds into one page, nearest
-// the balanced pivot (the fuller left page on a tie), or kmax scanned
-// downward at the tree's right edge. Every k <= kmax builds on the
-// left: restarts fall every GroupTarget entries from a page's first
-// entry, so every prefix shares its cadence and fitting is monotone
-// on that side. It is NOT monotone on the right: a suffix's cadence
-// starts at its own first entry, so dropping one entry shifts every
-// restart — a key that was a short delta becomes a full-key restart
-// and a restart becomes a delta — and with long shared-prefix keys
-// the shorter suffix can grow past the page while the longer one fit.
-// A bisection over the suffix side therefore has no meaning; the
-// feasible set is found by sizing candidates outward from the target
-// — the layout's dry-run Fit over the set's precomputed adjacent
-// prefix lengths, so a probe costs integer arithmetic, not a page
-// build and not the key comparisons a build repeats. The scan ends at
-// the first probe where splits are common (the balanced pivot fits)
-// and is bounded by kmax where nothing fits and the caller escalates.
-// ok is false when no k is feasible.
 // sameLogicalEntries reports whether adjacent split-candidate entries a
 // and b belong to the same logical key under cfg.SuffixWidth. Entries
 // from MergedEntries may carry either resident-only overflow keys
@@ -672,15 +653,27 @@ func (t *Tree) sameLogicalEntries(cfg *node.Config, a, b node.Entry) (bool, erro
 	return node.SameLogicalKey(ka, kb, w), nil
 }
 
-func (t *Tree) leafPivot(cfg *node.Config, ents []node.Entry, lcps []int, kmax int, rightEdge bool) (int, bool, error) {
-	if cfg.SuffixWidth > 0 {
-		if k, ok, err := t.leafPivotMode(cfg, ents, lcps, kmax, rightEdge, true); err != nil || ok {
-			return k, ok, err
-		}
-	}
-	return t.leafPivotMode(cfg, ents, lcps, kmax, rightEdge, false)
-}
-
+// leafPivotMode chooses the split pivot for a merged entry set: a k in
+// [1, kmax] whose right half ents[k:] builds into one page, nearest
+// the balanced pivot (the fuller left page on a tie), or kmax scanned
+// downward at the tree's right edge. Every k <= kmax builds on the
+// left: restarts fall every GroupTarget entries from a page's first
+// entry, so every prefix shares its cadence and fitting is monotone
+// on that side. It is NOT monotone on the right: a suffix's cadence
+// starts at its own first entry, so dropping one entry shifts every
+// restart — a key that was a short delta becomes a full-key restart
+// and a restart becomes a delta — and with long shared-prefix keys
+// the shorter suffix can grow past the page while the longer one fit.
+// A bisection over the suffix side therefore has no meaning; the
+// feasible set is found by sizing candidates outward from the target
+// — the layout's dry-run Fit over the set's precomputed adjacent
+// prefix lengths, so a probe costs integer arithmetic, not a page
+// build and not the key comparisons a build repeats. The scan ends at
+// the first probe where splits are common (the balanced pivot fits)
+// and is bounded by kmax where nothing fits and the caller escalates.
+// When distinctLogical is true, candidates splitting across two
+// versions of the same logical key are skipped. ok is false when no k
+// is feasible.
 func (t *Tree) leafPivotMode(cfg *node.Config, ents []node.Entry, lcps []int, kmax int, rightEdge, distinctLogical bool) (int, bool, error) {
 	n := len(ents)
 	accept := func(k int) (bool, error) {
@@ -763,7 +756,7 @@ func (t *Tree) balancedPivot(ents []node.Entry, kmin, kmax int) int {
 	return max(kmin, min(k, kmax))
 }
 
-// separator derives the parent separator between adjacent entries a
+// splitSeparator derives the parent separator between adjacent entries a
 // (last of the left page) and b (first of the right): the shortest byte
 // string strictly above a's key and at most b's. Shortening works on
 // resident bytes; when the divergence point ties through a truncated
@@ -779,10 +772,6 @@ func (t *Tree) splitSeparator(a, b node.Entry) (node.Sep, error) {
 		t.sepBuf[idx] = sep.Key[:0]
 	}
 	return sep, err
-}
-
-func (t *Tree) separator(a, b node.Entry) (node.Sep, error) {
-	return t.separatorInto(nil, a, b)
 }
 
 func (t *Tree) separatorInto(dst []byte, a, b node.Entry) (node.Sep, error) {
@@ -1040,7 +1029,7 @@ func (t *Tree) splitBranch(id node.UnitID, page []byte, s node.Sep) (node.Sep, e
 	// The smallest pivot whose right side fits — one bisection, because
 	// a branch page's fit is monotone in the separator set it holds
 	// (unlike a leaf's, whose restart cadence shifts when an entry
-	// drops out — see leafPivot): a plain cell's size is independent
+	// drops out — see leafPivotMode): a plain cell's size is independent
 	// of its neighbours; a segregated or buffered page has no restart
 	// cadence, and its one stored prefix grows by at most what each
 	// remaining span sheds (a set below two separators stores none;

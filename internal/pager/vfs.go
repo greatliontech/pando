@@ -267,11 +267,6 @@ func isAlreadyExists(err error) bool {
 	return errors.Is(err, fs.ErrExist) || errors.Is(err, syscall.EEXIST) || isPlatformAlreadyExists(err)
 }
 
-// openOSVFS preserves the package test seam over default non-shared options.
-func openOSVFS(path string, create bool, hooks osHooks) (*osVFS, error) {
-	return openOSVFSOpts(path, osOpenOptions{create: create}, hooks)
-}
-
 // openOSVFSOpts is OpenOSVFS (opts.create false) and CreateOSVFS
 // (opts.create true) over the OS hooks it takes. The disk's refusal at
 // the create — the name — at the install or at the directory barrier

@@ -2,6 +2,7 @@ package node
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"runtime"
 	"sort"
@@ -723,5 +724,51 @@ func TestMergedRunOverChains(t *testing.T) {
 				t.Fatalf("a warm merged run allocated %v times", n)
 			}
 		})
+	}
+}
+
+func TestSidecarAt(t *testing.T) {
+	cfg := sidecarConfig(false)
+	side := zeroPage(cfg)
+	InitSidecar(cfg, side)
+	msgs := []Msg{
+		{Op: 1, Key: []byte("k-bbb"), Val: []byte("v1")},
+		{Op: 2, Key: []byte("k-aaa"), Val: nil},
+		{Op: 1, Key: []byte("k-bbb"), Val: []byte("v2")},
+	}
+	for _, m := range msgs {
+		if !runAppend(side, sidecarRunLo, cfg.contentEnd(), m) {
+			t.Fatalf("runAppend(%q) failed", m.Key)
+		}
+	}
+	want := []Msg{msgs[1], msgs[0], msgs[2]}
+	n, err := SidecarCount(cfg, side)
+	if err != nil || n != len(want) {
+		t.Fatalf("SidecarCount = (%d, %v), want (%d, nil)", n, err, len(want))
+	}
+	for i, w := range want {
+		got, err := SidecarAt(cfg, side, i)
+		if err != nil || got.Op != w.Op || !bytes.Equal(got.Key, w.Key) || !bytes.Equal(got.Val, w.Val) {
+			t.Fatalf("SidecarAt(%d) = (%+v, %v), want (%+v, nil)", i, got, err, w)
+		}
+	}
+	for _, badIdx := range []int{-1, len(want)} {
+		if _, err := SidecarAt(cfg, side, badIdx); !errors.Is(err, ErrStructure) {
+			t.Fatalf("SidecarAt(%d) = %v, want ErrStructure", badIdx, err)
+		}
+	}
+	foreign := zeroPage(cfg)
+	(BranchBuffered{}).Build(cfg, foreign, nil, 2)
+	if _, err := SidecarAt(cfg, foreign, 0); !errors.Is(err, ErrStructure) {
+		t.Fatalf("SidecarAt(foreign) = %v, want ErrStructure", err)
+	}
+	if _, err := SidecarAt(cfg, side[:cfg.PageSize-1], 0); !errors.Is(err, ErrStructure) {
+		t.Fatalf("SidecarAt(short) = %v, want ErrStructure", err)
+	}
+	corruptOff := bytes.Clone(side)
+	hi := cfg.contentEnd()
+	le.PutUint16(corruptOff[hi-6:], 0xFFFF)
+	if _, err := SidecarAt(cfg, corruptOff, 0); !errors.Is(err, ErrStructure) {
+		t.Fatalf("SidecarAt(corrupt offset) = %v, want ErrStructure", err)
 	}
 }

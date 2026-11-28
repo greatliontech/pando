@@ -472,6 +472,19 @@ func TestPinSnapRevalidates(t *testing.T) {
 	}
 	// A publication between pin and revalidation: the protocol must
 	// drop the stale pin and land on the newer state.
+	pinSnapWith := func(committed *atomic.Pointer[pager.Snap], hook func()) (*pager.Snap, int) {
+		s := committed.Load()
+		for {
+			stripe := s.Acquire()
+			hook()
+			s2 := committed.Load()
+			if s2 == s {
+				return s, stripe
+			}
+			s.Release(stripe)
+			s = s2
+		}
+	}
 	published := false
 	got, _ = pinSnapWith(&committed, func() {
 		if !published {
@@ -2622,7 +2635,7 @@ func TestFlushPolicyPublic(t *testing.T) {
 	// fence flag on at least one buffered branch.
 	sidecars, fenced := 0, 0
 	for id := node.UnitID(2); ; id++ {
-		b := db2.p.Unit(id)
+		b := db2.p.Run(id, 1)
 		if b == nil {
 			break
 		}

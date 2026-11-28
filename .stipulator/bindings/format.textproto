@@ -503,12 +503,62 @@ bindings {
 
 bindings {
   requirement_id: "REQ-format-message-encoding"
-  content_hash: "64af95a658591c14358ec267d391010be0150c54b6ae26fed50788377ed764c7"
-  source_hash: "5a69d41f7904c75aa1aebf2bcd8d4f5a78b0fead34e0b4f21b72724ebfdca14d"
+  content_hash: "edf0387a516f6d7261e9894aa1ce050f9dfef7f58e5cc7d9a78a764e96f24943"
+  source_hash: "edcc104c3ec62c517dc4102f5a5bd42ecbe652694b4e6da0ce275fd0e593540e"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/node.TestValidateRejectsEachShapeRot"
   role: BINDING_ROLE_TESTS
   shape_hash: "b9933c2ad75485fb5d386838555b96921a3400a508735a91709a8a757dff53b3"
+}
+
+bindings {
+  requirement_id: "REQ-format-message-encoding"
+  content_hash: "edf0387a516f6d7261e9894aa1ce050f9dfef7f58e5cc7d9a78a764e96f24943"
+  source_hash: "edcc104c3ec62c517dc4102f5a5bd42ecbe652694b4e6da0ce275fd0e593540e"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/node.SidecarAt"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "daa942fc123b75f8407fa48e7ed3ffa42f9f3e05a1d60b3e4fedd32eb03feb95"
+}
+
+bindings {
+  requirement_id: "REQ-format-message-encoding"
+  content_hash: "edf0387a516f6d7261e9894aa1ce050f9dfef7f58e5cc7d9a78a764e96f24943"
+  source_hash: "edcc104c3ec62c517dc4102f5a5bd42ecbe652694b4e6da0ce275fd0e593540e"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/tree.validateMsg"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "050a2fbd9962c4a230e008fb5c9b21d8db937028380ff5869d494ffdfe382c22"
+}
+
+bindings {
+  requirement_id: "REQ-format-message-encoding"
+  content_hash: "edf0387a516f6d7261e9894aa1ce050f9dfef7f58e5cc7d9a78a764e96f24943"
+  source_hash: "edcc104c3ec62c517dc4102f5a5bd42ecbe652694b4e6da0ce275fd0e593540e"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/node.TestSidecarAt"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "217fc6922c7bf0dd9a11018a6365d0dc741b67113bf108834da633ed7df0aa22"
+}
+
+bindings {
+  requirement_id: "REQ-format-message-encoding"
+  content_hash: "edf0387a516f6d7261e9894aa1ce050f9dfef7f58e5cc7d9a78a764e96f24943"
+  source_hash: "edcc104c3ec62c517dc4102f5a5bd42ecbe652694b4e6da0ce275fd0e593540e"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/tree.TestBufferedMessageEncodingVerdicts"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "920f1c8d3691627a24903ed4aef5d1a5617b6c9c63e1d0f3a359ad54c8e8bb4e"
+}
+
+bindings {
+  requirement_id: "REQ-format-message-encoding"
+  content_hash: "edf0387a516f6d7261e9894aa1ce050f9dfef7f58e5cc7d9a78a764e96f24943"
+  source_hash: "edcc104c3ec62c517dc4102f5a5bd42ecbe652694b4e6da0ce275fd0e593540e"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestScrubBufferedMessageContractNoChecksums"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "2f8930e78eed9f8d88b3b1332622727fdf56b52d6d51232b39e977dae668771d"
 }
 
 bindings {
@@ -793,8 +843,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-format-value-extent"
-  content_hash: "51ce278826f5bce0e3063c9a1ec4f695e3fee73041b321727ed8344f63f8f4c1"
-  source_hash: "03a0ba5f4b20ce4865d2d947fe6bae1e3bceb8f308065e29f766d5ac162ef222"
+  content_hash: "1e21007ac985de6cc7a7a3eee5bd2949a11a6b4ed71f955b12a14761ebbd898a"
+  source_hash: "bc255a7bfea623c4d42a2facf98fce602e51a3f5ff1f0d77731ca2bb02c1e548"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/node.TestLeafOverflowGolden"
   role: BINDING_ROLE_TESTS
@@ -1156,26 +1206,6 @@ bindings {
   content_hash: "2ba32a48d0f128ad3c3d3be0e5b71922b1e710fdfe378887eafe17074315f30f"
   source_hash: "351628c82df0473b814392cc6c4d6e6ed60a14a5e3a5ceb1a841815281a45608"
   backend: "go"
-  symbol: "github.com/greatliontech/pando/internal/tree.Tree.separator"
-  role: BINDING_ROLE_IMPLEMENTS
-  shape_hash: "0fe97289decf38e24c6ab1214311d2c48a7eb5d9012bc5bb57955849b3e7262d"
-}
-
-bindings {
-  requirement_id: "REQ-format-separator-truncation"
-  content_hash: "2ba32a48d0f128ad3c3d3be0e5b71922b1e710fdfe378887eafe17074315f30f"
-  source_hash: "351628c82df0473b814392cc6c4d6e6ed60a14a5e3a5ceb1a841815281a45608"
-  backend: "go"
-  symbol: "github.com/greatliontech/pando/internal/tree.Tree.leafPivot"
-  role: BINDING_ROLE_IMPLEMENTS
-  shape_hash: "b4135d793434dc36069c3ac3f77ecc20dc073856d94d47a65773ca69b6c0764e"
-}
-
-bindings {
-  requirement_id: "REQ-format-separator-truncation"
-  content_hash: "2ba32a48d0f128ad3c3d3be0e5b71922b1e710fdfe378887eafe17074315f30f"
-  source_hash: "351628c82df0473b814392cc6c4d6e6ed60a14a5e3a5ceb1a841815281a45608"
-  backend: "go"
   symbol: "github.com/greatliontech/pando/internal/tree.TestSeparatorTruncationAvoidsVersionSuffixes"
   role: BINDING_ROLE_TESTS
   shape_hash: "296d49c1f60080898be651f0c7641e091bf504afcaa32ee6e4b375b173fbeb71"
@@ -1283,8 +1313,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-format-extent-conservation"
-  content_hash: "4c8c9fbbdaef88c19da12e7f2b00d399e90e273dfe6d84ee3e40a3df85441593"
-  source_hash: "901718c8deec3b5b7d7b7b6dcd0d64a2e866b74e277606139dfba56d82cdcaa6"
+  content_hash: "1804bbb027a45ab4603e66d018aaa95001756592324b3e7ad785f6ab8437a491"
+  source_hash: "a813dc6fccc74c0355fe253bd8816a2dae5e120dec7eae02e9d1d93a0f60b4a3"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/tree.FuzzTreeStructureCompletenessAndExtents"
   role: BINDING_ROLE_TESTS
@@ -1681,4 +1711,24 @@ bindings {
   symbol: "github.com/greatliontech/pando/internal/file.NewStoreID"
   role: BINDING_ROLE_IMPLEMENTS
   shape_hash: "741faaaf21c0c5549aa247b4ebcfba2c65c0aeb0dae212199e33074064b4ddd7"
+}
+
+bindings {
+  requirement_id: "REQ-format-separator-truncation"
+  content_hash: "2ba32a48d0f128ad3c3d3be0e5b71922b1e710fdfe378887eafe17074315f30f"
+  source_hash: "351628c82df0473b814392cc6c4d6e6ed60a14a5e3a5ceb1a841815281a45608"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/tree.Tree.separatorInto"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "66bc777168c4887679f29da6995e0cbfc8ac81a6e3e7f76082b3d0156096d9f3"
+}
+
+bindings {
+  requirement_id: "REQ-format-separator-truncation"
+  content_hash: "2ba32a48d0f128ad3c3d3be0e5b71922b1e710fdfe378887eafe17074315f30f"
+  source_hash: "351628c82df0473b814392cc6c4d6e6ed60a14a5e3a5ceb1a841815281a45608"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/tree.Tree.leafPivotMode"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "b03d18dfbe9f782ce23bfbddab3b9421b9df003015eba94909260bb4630d1000"
 }
