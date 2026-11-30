@@ -1124,3 +1124,99 @@ func TestDSTCrossProcessCloneUnderPeerChurnShrinkAndCrash(t *testing.T) {
 		})
 	}
 }
+
+// TestDSTExploreCrossProcessIntraHandleWriterAndReader explores schedules where
+// multiple goroutines inside the same OS process share a single CrossProcess *DB
+// handle (concurrently running Update vs View/Snapshot/Scrub) while a peer
+// process also updates the store.
+func TestDSTExploreCrossProcessIntraHandleWriterAndReader(t *testing.T) {
+	simulation.ExploreTest(t, 41, simulation.ExploreOptions{
+		Mode:         simulation.Exhaustive,
+		MaxSchedules: 48,
+	}, func() error {
+		var viol dstViol
+		cpOpt := pando.Options{
+			MaxSize: 1 << 25,
+			CrossProcess: &pando.CrossProcessOptions{
+				MaxReaders:    8,
+				RetryInterval: 2 * time.Millisecond,
+			},
+		}
+		initFn := func(tx *pando.Tx) error {
+			return dstInitAtomicPair(tx)
+		}
+		var epGen atomic.Int32
+
+		simulation.Host("db", func() {
+			var procWG sync.WaitGroup
+			procWG.Add(2)
+
+			go func() {
+				defer procWG.Done()
+				simulation.Process("p0", func() {
+					db, err := pando.OpenOrCreate(dstPath, cpOpt, initFn)
+					if err != nil {
+						viol.record(fmt.Errorf("p0 OpenOrCreate: %w", err))
+						return
+					}
+					defer db.Close()
+
+					var innerWG sync.WaitGroup
+					innerWG.Add(2)
+					go func() {
+						defer innerWG.Done()
+						for i := 0; i < 2; i++ {
+							runtime.Gosched()
+							viol.record(db.Update(func(tx *pando.Tx) error {
+								return dstPutAtomicPair(tx, &epGen)
+							}))
+						}
+					}()
+					go func() {
+						defer innerWG.Done()
+						for i := 0; i < 2; i++ {
+							runtime.Gosched()
+							viol.record(db.View(func(tx *pando.Tx) error {
+								_, err := dstReadAtomicPair(tx, "p0 intra view")
+								return err
+							}))
+							sn, serr := db.Snapshot()
+							if serr != nil {
+								viol.record(serr)
+								continue
+							}
+							verr := sn.View(func(tx *pando.Tx) error {
+								_, err := dstReadAtomicPair(tx, "p0 intra snap")
+								return err
+							})
+							_ = sn.Close()
+							viol.record(verr)
+						}
+						if rep, serr := db.Scrub(); serr != nil || len(rep.Faults) != 0 {
+							viol.record(fmt.Errorf("p0 intra Scrub: %+v, %v", rep, serr))
+						}
+					}()
+					innerWG.Wait()
+				})
+			}()
+
+			go func() {
+				defer procWG.Done()
+				simulation.Process("p1", func() {
+					db, err := pando.OpenOrCreate(dstPath, cpOpt, initFn)
+					if err != nil {
+						viol.record(fmt.Errorf("p1 OpenOrCreate: %w", err))
+						return
+					}
+					defer db.Close()
+					viol.record(db.Update(func(tx *pando.Tx) error {
+						return dstPutAtomicPair(tx, &epGen)
+					}))
+				})
+			}()
+
+			procWG.Wait()
+		})
+		return viol.err
+	})
+}

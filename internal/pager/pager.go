@@ -453,11 +453,12 @@ type Pager struct {
 
 	cipher       *file.Cipher
 	plainCache   *plainCache
-	commitAllocs []batchAlloc   // reusable sorted encrypted writeback run scratch
-	encBuf       []byte         // reusable encrypted frame/run staging buffer
-	shrinkMu     shrinkLock     // 0-byte no-op off Windows; placed before headPlain to avoid tail zero-size padding
-	headPlain    [UnitSize]byte // reusable overflow-head sealing buffer (committer-confined)
-	coord        *Coordinator   // nil in default single-process mode; placed at tail for zero layout shift
+	commitAllocs []batchAlloc           // reusable sorted encrypted writeback run scratch
+	encBuf       []byte                 // reusable encrypted frame/run staging buffer
+	shrinkMu     shrinkLock             // 0-byte no-op off Windows; placed before headPlain to avoid tail zero-size padding
+	headPlain    [UnitSize]byte         // reusable overflow-head sealing buffer (committer-confined)
+	coord        *Coordinator           // nil in default single-process mode; placed at tail for zero layout shift
+	storeID      [file.StoreIDSize]byte // immutable once opened/initialized; read lock-free by cross-process readers
 }
 
 // ShrinkRLock acquires a shared read hold over the Windows placeholder
@@ -703,6 +704,7 @@ func (p *Pager) initCreated(key []byte) error {
 		}
 	}
 	p.meta = m
+	p.storeID = m.StoreID
 	p.lastSlot = 1
 	p.highWater = node.UnitID(m.HighWater)
 	return nil
@@ -734,6 +736,7 @@ func (p *Pager) recover(key []byte) error {
 		return err
 	}
 	p.meta = m
+	p.storeID = m.StoreID
 	p.lastSlot = slot
 	p.highWater = node.UnitID(m.HighWater)
 	p.cipher = c
@@ -757,24 +760,45 @@ func (p *Pager) recover(key []byte) error {
 // than EncryptedSlotSize still surfaces its existing header or
 // unencrypted 96-byte slot cleanly.
 func (p *Pager) readAt(b []byte, off int64) error {
-	if off >= p.fileSize {
-		clear(b)
-		return nil
-	}
-	end := min(p.fileSize, off+int64(len(b)))
+	sz := p.liveFileSize.Load()
 	if pr, ok := p.f.(preadVFS); ok {
-		n, err := pr.Pread(b[:end-off], off)
+		if off < 0 || off >= sz {
+			clear(b)
+			return nil
+		}
+		want := min(int64(len(b)), sz-off)
+		n, err := pr.Pread(b[:want], off)
 		clear(b[n:])
 		if err != nil && !errors.Is(err, io.EOF) {
 			return err
 		}
 		return nil
 	}
-	m, err := p.f.Map(end)
+	if p.m != nil {
+		p.ShrinkRLock()
+		sz = p.liveFileSize.Load()
+		mapLen := int64(len(p.m))
+		if off < 0 || off >= sz || off >= mapLen {
+			p.ShrinkRUnlock()
+			clear(b)
+			return nil
+		}
+		want := min(int64(len(b)), sz-off, mapLen-off)
+		n := copy(b, p.m[off:off+want])
+		p.ShrinkRUnlock()
+		clear(b[n:])
+		return nil
+	}
+	if off < 0 || off >= sz {
+		clear(b)
+		return nil
+	}
+	want := min(int64(len(b)), sz-off)
+	m, err := p.f.Map(off + want)
 	if err != nil {
 		return err
 	}
-	n := copy(b, m[off:end])
+	n := copy(b, m[off:off+want])
 	clear(b[n:])
 	return p.f.Unmap(m)
 }

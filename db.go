@@ -597,15 +597,15 @@ func (db *DB) viewCrossProcess(gidx int, fn func(*Tx) error) error {
 		return err
 	}
 	defer db.coord.ReleaseReaderSlot(slotIdx)
-	if pager.WindowsShrinkGate {
-		db.p.ShrinkRLock()
-		defer db.p.ShrinkRUnlock()
-	}
 	s, stripe, err := db.p.AcquireSharedSnap(slotIdx, gidx, &db.committed)
 	if err != nil {
 		return err
 	}
 	defer s.Release(stripe)
+	if pager.WindowsShrinkGate {
+		db.p.ShrinkRLock()
+		defer db.p.ShrinkRUnlock()
+	}
 	return db.runView(s, fn)
 }
 

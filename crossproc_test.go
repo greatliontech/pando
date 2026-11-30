@@ -1631,3 +1631,334 @@ func TestCrossProcessViewZeroAlloc(t *testing.T) {
 		})
 	}
 }
+
+// TestCrossProcessIntraHandleAndPeerConcurrentRaceMatrix exercises concurrent
+// intra-handle and cross-handle operations on CrossProcess handles — overlapping
+// Update, UpdateScoped, CompactStep, DefragStep, and SweepLeaked with View,
+// Snapshot, WaitCommit, Scrub, and Stats on the same *DB handle as well as a
+// peer *DB handle, plus non-preadVFS slot reads during concurrent file growth.
+func TestCrossProcessIntraHandleAndPeerConcurrentRaceMatrix(t *testing.T) {
+	for _, encrypted := range []bool{false, true} {
+		name := "plain"
+		var key []byte
+		if encrypted {
+			name = "encrypted"
+			key = bytes.Repeat([]byte{0x3C}, 32)
+		}
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "intra-race.pando")
+			cpOpt := Options{
+				EncryptionKey: key,
+				CrossProcess: &CrossProcessOptions{
+					MaxReaders:    16,
+					RetryInterval: time.Millisecond,
+				},
+			}
+			hA, err := Create(path, cpOpt, func(tx *Tx) error {
+				for _, tn := range []string{"a", "b", "s1", "s2"} {
+					tr, err := tx.CreateTree(tn, TreeConfig{})
+					if err != nil {
+						return err
+					}
+					if tn == "a" || tn == "b" {
+						if err := tr.Put([]byte("gen"), []byte("0000")); err != nil {
+							return err
+						}
+					}
+				}
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer hA.Close()
+
+			hB, err := Open(path, cpOpt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer hB.Close()
+
+			const rounds = 24
+			var gen atomic.Int64
+			errCh := make(chan error, 16)
+			recordErr := func(e error) {
+				if e != nil {
+					select {
+					case errCh <- e:
+					default:
+					}
+				}
+			}
+
+			checkAtomicPair := func(tx *Tx) error {
+				ta, err := tx.Tree("a")
+				if err != nil {
+					return err
+				}
+				tb, err := tx.Tree("b")
+				if err != nil {
+					return err
+				}
+				va, okA, err := ta.Get([]byte("gen"))
+				if err != nil || !okA {
+					return fmt.Errorf("tree a Get(gen) = (%v, %v)", okA, err)
+				}
+				vb, okB, err := tb.Get([]byte("gen"))
+				if err != nil || !okB {
+					return fmt.Errorf("tree b Get(gen) = (%v, %v)", okB, err)
+				}
+				if !bytes.Equal(va, vb) {
+					return fmt.Errorf("atomic pair mismatch: a=%q b=%q", va, vb)
+				}
+				return nil
+			}
+
+			start := make(chan struct{})
+			var wg sync.WaitGroup
+
+			// Intra-handle writers on hA: Update + UpdateScoped + maintenance steps.
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				for i := 0; i < rounds; i++ {
+					g := gen.Add(1)
+					val := fmt.Appendf(nil, "%04d", g)
+					recordErr(hA.Update(func(tx *Tx) error {
+						ta, err := tx.Tree("a")
+						if err != nil {
+							return err
+						}
+						tb, err := tx.Tree("b")
+						if err != nil {
+							return err
+						}
+						if err := ta.Put([]byte("gen"), val); err != nil {
+							return err
+						}
+						if err := tb.Put([]byte("gen"), val); err != nil {
+							return err
+						}
+						return ta.Put(fmt.Appendf(nil, "k/%04d", i), bytes.Repeat([]byte{'x'}, 512))
+					}))
+					recordErr(hA.UpdateScoped([]string{"s1"}, func(tx *Tx) error {
+						tr, err := tx.Tree("s1")
+						if err != nil {
+							return err
+						}
+						return tr.Put(fmt.Appendf(nil, "s1/%04d", i), bytes.Repeat([]byte{'p'}, 256))
+					}))
+				}
+			}()
+
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				for i := 0; i < rounds/2; i++ {
+					recordErr(hA.UpdateScoped([]string{"s2"}, func(tx *Tx) error {
+						tr, err := tx.Tree("s2")
+						if err != nil {
+							return err
+						}
+						return tr.Put(fmt.Appendf(nil, "s2/%04d", i), bytes.Repeat([]byte{'q'}, 256))
+					}))
+					_, err := hA.CompactStep(4)
+					recordErr(err)
+					_, err = hA.DefragStep(4)
+					recordErr(err)
+					_, err = hA.SweepLeaked()
+					recordErr(err)
+				}
+			}()
+
+			// Intra-handle readers/snapshots/waiters/scrub on the SAME hA handle!
+			for r := 0; r < 2; r++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					<-start
+					for i := 0; i < rounds; i++ {
+						recordErr(hA.View(checkAtomicPair))
+						sn, serr := hA.Snapshot()
+						if serr != nil {
+							recordErr(serr)
+							continue
+						}
+						verr := sn.View(checkAtomicPair)
+						_ = sn.Close()
+						recordErr(verr)
+					}
+				}()
+			}
+
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				for i := 0; i < rounds/3; i++ {
+					ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+					_, werr := hA.WaitCommit(ctx, 1)
+					cancel()
+					if werr != nil && !errors.Is(werr, context.DeadlineExceeded) {
+						recordErr(werr)
+					}
+					rep, serr := hA.Scrub()
+					if serr != nil {
+						recordErr(serr)
+					} else if len(rep.Faults) != 0 {
+						recordErr(fmt.Errorf("hA Scrub faults: %+v", rep.Faults))
+					}
+					_ = hA.Stats()
+				}
+			}()
+
+			// Simultaneous peer writer/reader on hB.
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				for i := 0; i < rounds/2; i++ {
+					g := gen.Add(1)
+					val := fmt.Appendf(nil, "%04d", g)
+					recordErr(hB.Update(func(tx *Tx) error {
+						ta, err := tx.Tree("a")
+						if err != nil {
+							return err
+						}
+						tb, err := tx.Tree("b")
+						if err != nil {
+							return err
+						}
+						if err := ta.Put([]byte("gen"), val); err != nil {
+							return err
+						}
+						return tb.Put([]byte("gen"), val)
+					}))
+					recordErr(hB.View(checkAtomicPair))
+				}
+			}()
+
+			close(start)
+			wg.Wait()
+			select {
+			case err := <-errCh:
+				t.Fatal(err)
+			default:
+			}
+		})
+	}
+
+	t.Run("non-pread-vfs-waitcommit-growth", func(t *testing.T) {
+		faultPath := filepath.Join(t.TempDir(), "non-pread-grow.pando")
+		osv, err := pager.CreateOSVFS(faultPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = osv.Close() })
+		fv := &faultVFS{VFS: osv}
+		dbFault, err := createWithVFS(faultPath, Options{}, fv, func(tx *Tx) error {
+			_, err := tx.CreateTree("t", TreeConfig{})
+			return err
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer dbFault.Close()
+		if err := dbFault.p.AttachCoordinator(faultPath, pager.CoordinatorOptions{
+			MaxReaders:    8,
+			RetryInterval: time.Millisecond,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		dbFault.coord = dbFault.p.Coordinator()
+
+		const commits = 20
+		start := make(chan struct{})
+		errCh := make(chan error, 8)
+		var wg sync.WaitGroup
+
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			payload := bytes.Repeat([]byte{'G'}, 3072)
+			for i := 0; i < commits; i++ {
+				if err := dbFault.Update(func(tx *Tx) error {
+					tr, err := tx.Tree("t")
+					if err != nil {
+						return err
+					}
+					return tr.Put(fmt.Appendf(nil, "grow/%04d", i), payload)
+				}); err != nil {
+					errCh <- err
+					return
+				}
+				if i%4 == 3 {
+					if err := dbFault.Update(func(tx *Tx) error {
+						tr, err := tx.Tree("t")
+						if err != nil {
+							return err
+						}
+						_, err = tr.Delete(fmt.Appendf(nil, "grow/%04d", i-2))
+						return err
+					}); err != nil {
+						errCh <- err
+						return
+					}
+					if _, err := dbFault.CompactStep(8); err != nil {
+						errCh <- err
+						return
+					}
+				}
+			}
+		}()
+
+		for r := 0; r < 2; r++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				var last uint64
+				for last < uint64(commits+1) {
+					ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+					seq, werr := dbFault.WaitCommit(ctx, last)
+					cancel()
+					if werr != nil {
+						errCh <- werr
+						return
+					}
+					if seq <= last {
+						errCh <- fmt.Errorf("WaitCommit regressed: %d -> %d", last, seq)
+						return
+					}
+					last = seq
+					if _, rerr := dbFault.p.ReadDurableSeq(); rerr != nil {
+						errCh <- rerr
+						return
+					}
+					if verr := dbFault.View(func(tx *Tx) error {
+						tr, err := tx.Tree("t")
+						if err != nil {
+							return err
+						}
+						_, _, err = tr.Get([]byte("grow/0000"))
+						return err
+					}); verr != nil {
+						errCh <- verr
+						return
+					}
+				}
+			}()
+		}
+
+		close(start)
+		wg.Wait()
+		select {
+		case err := <-errCh:
+			t.Fatal(err)
+		default:
+		}
+	})
+}

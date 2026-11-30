@@ -184,7 +184,7 @@ func (p *Pager) readDiskSlotsWithCipher(rawOut *[2][file.EncryptedSlotSize]byte)
 	if err != nil {
 		return file.Meta{}, 0, err
 	}
-	if p.meta.StoreID != ([file.StoreIDSize]byte{}) && m.StoreID != p.meta.StoreID {
+	if p.storeID != ([file.StoreIDSize]byte{}) && m.StoreID != p.storeID {
 		return file.Meta{}, 0, fmt.Errorf("%w: store identity changed underneath open handle", node.ErrStructure)
 	}
 	return m, slot, nil
@@ -436,6 +436,7 @@ func (p *Pager) openCrossProcess(path string, copts CoordinatorOptions, key []by
 		p.checksums = m0.Flags&file.FlagChecksums != 0
 	}
 	p.meta = m0
+	p.storeID = m0.StoreID
 
 	coord, err := openCoordinator(path, m0.StoreID, copts, p.ReadDurableSeq, requirePeer)
 	if err != nil {
@@ -514,7 +515,7 @@ func (p *Pager) openCrossProcess(path string, copts CoordinatorOptions, key []by
 // AttachCoordinator opens and binds <path>.lock to a freshly created and
 // installed Pager (REQ-core-create, REQ-core-cross-process).
 func (p *Pager) AttachCoordinator(path string, copts CoordinatorOptions) error {
-	coord, err := OpenCoordinator(path, p.meta.StoreID, copts, p.ReadDurableSeq)
+	coord, err := OpenCoordinator(path, p.storeID, copts, p.ReadDurableSeq)
 	if err != nil {
 		return err
 	}
