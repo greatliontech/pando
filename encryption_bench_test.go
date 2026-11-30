@@ -6,12 +6,13 @@ import (
 	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 )
 
 // BenchmarkEncryptedViewGet measures warm (plainCache hit, 0 allocs/op) point
-// reads and cold (ClearPlainCache decrypt + authenticate, zero StopTimer pauses)
-// full-tree scans on an encrypted store over the real filesystem.
+// reads and cold (decrypt + authenticate after clearing plainCache outside the
+// timer) full-tree scans on an encrypted store over the real filesystem.
 //
 //gofresh:pure
 func BenchmarkEncryptedViewGet(b *testing.B) {
@@ -35,9 +36,16 @@ func BenchmarkEncryptedViewGet(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
+	defer db.Close()
+
 	keys := make([][]byte, nKeys)
 	for i := range keys {
 		keys[i] = []byte(fmt.Sprintf("key/%08d", i))
+	}
+	rng := rand.New(rand.NewPCG(19, 23))
+	probes := make([][]byte, 4096)
+	for i := range probes {
+		probes[i] = keys[rng.IntN(len(keys))]
 	}
 
 	b.Run("warm", func(b *testing.B) {
@@ -59,15 +67,15 @@ func BenchmarkEncryptedViewGet(b *testing.B) {
 		b.ReportAllocs()
 		b.ResetTimer()
 		for i := 0; b.Loop(); i++ {
-			k := keys[(i*2654435761)&(nKeys-1)]
+			k := probes[i&4095]
 			if err := db.View(func(tx *Tx) error {
 				tr, err := tx.Tree("t")
 				if err != nil {
 					return err
 				}
-				_, ok, err := tr.Get(k)
-				if err != nil || !ok {
-					return fmt.Errorf("get: ok=%v err=%v", ok, err)
+				v, ok, err := tr.Get(k)
+				if err != nil || !ok || len(v) == 0 {
+					return fmt.Errorf("get: ok=%v len=%d err=%v", ok, len(v), err)
 				}
 				return nil
 			}); err != nil {
@@ -80,7 +88,9 @@ func BenchmarkEncryptedViewGet(b *testing.B) {
 		b.ReportAllocs()
 		b.ResetTimer()
 		for b.Loop() {
+			b.StopTimer()
 			db.p.ClearPlainCache()
+			b.StartTimer()
 			if err := db.View(func(tx *Tx) error {
 				tr, err := tx.Tree("t")
 				if err != nil {
@@ -100,10 +110,6 @@ func BenchmarkEncryptedViewGet(b *testing.B) {
 			}
 		}
 	})
-
-	if err := db.Close(); err != nil {
-		b.Fatal(err)
-	}
 }
 
 // BenchmarkEncryptedProtodbApply measures MVCC batch apply throughput and
@@ -145,7 +151,13 @@ func BenchmarkEncryptedProtodbApply(b *testing.B) {
 			defer db.Close()
 
 			rng := rand.New(rand.NewPCG(42, 99))
+			const probeMask = (1 << 16) - 1
+			logicalIDs := make([]uint32, probeMask+1)
+			for i := range logicalIDs {
+				logicalIDs[i] = rng.Uint32N(keySpace)
+			}
 			var hlc uint64 = 2
+			probeIdx := 0
 			var kbuf [32]byte
 			iters := 0
 			b.ReportAllocs()
@@ -158,7 +170,9 @@ func BenchmarkEncryptedProtodbApply(b *testing.B) {
 					}
 					for j := 0; j < entriesPerBatch; j++ {
 						hlc++
-						k := pdbKey(kbuf[:0], rng.Uint32N(keySpace), hlc)
+						id := logicalIDs[probeIdx&probeMask]
+						probeIdx++
+						k := pdbKey(kbuf[:0], id, hlc)
 						if err := tr.Put(k, val); err != nil {
 							return err
 						}
@@ -169,6 +183,7 @@ func BenchmarkEncryptedProtodbApply(b *testing.B) {
 				}
 				iters++
 			}
+			b.StopTimer()
 			b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(max(1, iters)*entriesPerBatch), "ns/entry")
 		})
 	}
@@ -205,6 +220,7 @@ func BenchmarkEncryptedScrubAndCloneTo(b *testing.B) {
 
 	b.Run("scrub", func(b *testing.B) {
 		b.ReportAllocs()
+		b.ResetTimer()
 		for b.Loop() {
 			rep, err := db.Scrub()
 			if err != nil || len(rep.Faults) != 0 {
@@ -220,18 +236,197 @@ func BenchmarkEncryptedScrubAndCloneTo(b *testing.B) {
 		}
 		defer sn.Close()
 		cloneDir := benchDir(b)
-		dstPaths := make([]string, 4096)
+		const pool = 256
+		dstPaths := make([]string, pool)
 		for i := range dstPaths {
 			dstPaths[i] = filepath.Join(cloneDir, fmt.Sprintf("clone-%d.pando", i))
 		}
 		b.ReportAllocs()
 		b.ResetTimer()
-		for i := 0; b.Loop(); i++ {
-			dst := dstPaths[i%len(dstPaths)]
-			if i >= len(dstPaths) {
-				_ = os.Remove(dst)
+		next := 0
+		for b.Loop() {
+			if next == len(dstPaths) {
+				b.StopTimer()
+				for _, p := range dstPaths {
+					if err := os.Remove(p); err != nil {
+						b.Fatal(err)
+					}
+				}
+				next = 0
+				b.StartTimer()
 			}
+			dst := dstPaths[next]
+			next++
 			if err := sn.CloneTo(dst); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+}
+
+// BenchmarkEncryptedUpdateCommit measures encrypted 4 KiB CoW + XAES-256-GCM
+// sealing on anchored commits and durable group-commit batching.
+//
+//gofresh:pure
+func BenchmarkEncryptedUpdateCommit(b *testing.B) {
+	key := bytes.Repeat([]byte{0x64}, 32)
+	const nSeed = 16384
+	seed := func(b *testing.B, anchored bool) *DB {
+		b.Helper()
+		dir := benchDir(b)
+		db, err := Create(filepath.Join(dir, "enc-upd.pando"), Options{
+			Anchored:      anchored,
+			EncryptionKey: key,
+		}, func(tx *Tx) error {
+			tr, err := tx.CreateTree("t", TreeConfig{})
+			if err != nil {
+				return err
+			}
+			val := bytes.Repeat([]byte{'s'}, 48)
+			for i := 0; i < nSeed; i++ {
+				if err := tr.Put([]byte(fmt.Sprintf("host-%06d", i)), val); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			b.Fatal(err)
+		}
+		b.Cleanup(func() { db.Close() })
+		return db
+	}
+
+	b.Run("4K-anchored", func(b *testing.B) {
+		db := seed(b, true)
+		val := []byte("encrypted-anchored-val-01234567")
+		var kbuf [20]byte
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; b.Loop(); i++ {
+			k := appendBenchDec(append(kbuf[:0], "ek-"...), uint64(i&65535), 8)
+			if err := db.Update(func(tx *Tx) error {
+				tr, err := tx.Tree("t")
+				if err != nil {
+					return err
+				}
+				return tr.Put(k, val)
+			}); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+
+	b.Run("group-commit", func(b *testing.B) {
+		db := seed(b, false)
+		val := []byte("encrypted-group-val-0123456789")
+		var seq atomic.Uint64
+		b.SetParallelism(8)
+		b.ReportAllocs()
+		b.ResetTimer()
+		b.RunParallel(func(pb *testing.PB) {
+			var kbuf [20]byte
+			for pb.Next() {
+				i := seq.Add(1)
+				k := appendBenchDec(append(kbuf[:0], "eg-"...), i, 9)
+				if err := db.Update(func(tx *Tx) error {
+					tr, err := tx.Tree("t")
+					if err != nil {
+						return err
+					}
+					return tr.Put(k, val)
+				}); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+		b.StopTimer()
+		st := db.Stats()
+		b.ReportMetric(float64(st.Updates)/float64(max(1, st.Commits)), "updates/commit")
+	})
+}
+
+// BenchmarkEncryptedMaintenance measures converged compaction, converged
+// defragmentation, and full-reachability leak sweeps on an encrypted store.
+//
+//gofresh:pure
+func BenchmarkEncryptedMaintenance(b *testing.B) {
+	key := bytes.Repeat([]byte{0x65}, 32)
+	seed := func(b *testing.B) *DB {
+		b.Helper()
+		dir := benchDir(b)
+		db, err := Create(filepath.Join(dir, "enc-maint-ops.pando"), Options{EncryptionKey: key}, func(tx *Tx) error {
+			tr, err := tx.CreateTree("t", TreeConfig{})
+			if err != nil {
+				return err
+			}
+			for i := 0; i < 20000; i++ {
+				v := fmt.Sprintf("value-%d", i)
+				if i%17 == 0 {
+					v += string(make([]byte, 2000))
+				}
+				if err := tr.Put([]byte(fmt.Sprintf("k/%08d", i)), []byte(v)); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			b.Fatal(err)
+		}
+		return db
+	}
+
+	b.Run("compact-converged", func(b *testing.B) {
+		db := seed(b)
+		defer db.Close()
+		for i := 0; i < 30; i++ {
+			if _, err := db.CompactStep(256); err != nil {
+				b.Fatal(err)
+			}
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			if _, err := db.CompactStep(256); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+
+	b.Run("defrag-converged", func(b *testing.B) {
+		db := seed(b)
+		defer db.Close()
+		if err := db.Update(func(tx *Tx) error {
+			tr, err := tx.Tree("t")
+			if err != nil {
+				return err
+			}
+			return tr.DeleteRange([]byte("k/00001000"), []byte("k/00012000"))
+		}); err != nil {
+			b.Fatal(err)
+		}
+		for i := 0; i < 16; i++ {
+			if _, err := db.DefragStep(256); err != nil {
+				b.Fatal(err)
+			}
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			if _, err := db.DefragStep(256); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+
+	b.Run("sweep-healthy", func(b *testing.B) {
+		db := seed(b)
+		defer db.Close()
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			if _, err := db.SweepLeaked(); err != nil {
 				b.Fatal(err)
 			}
 		}

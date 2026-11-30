@@ -269,12 +269,18 @@ type ShardSavepoint struct {
 
 // Save opens a savepoint: earlier shard allocations freeze.
 func (s *Shard) Save() ShardSavepoint {
-	sp := ShardSavepoint{
+	var sp ShardSavepoint
+	s.SaveInto(&sp)
+	return sp
+}
+
+// SaveInto opens a savepoint into *sp.
+func (s *Shard) SaveInto(sp *ShardSavepoint) {
+	*sp = ShardSavepoint{
 		allocLen: len(s.allocs), retLen: len(s.retired),
 		extLen: len(s.extHeads), slabLen: len(s.slab), prevSave: s.saved,
 	}
 	s.saved = len(s.allocs)
-	return sp
 }
 
 // RollbackTo discards everything after sp. The discarded allocations

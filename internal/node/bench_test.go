@@ -54,6 +54,8 @@ func BenchmarkSearchHit(b *testing.B) {
 	benchForAll(b, func(b *testing.B, l leaf, f benchFixture) {
 		var kb []byte
 		var sink uint64
+		b.ReportAllocs()
+		b.ResetTimer()
 		for i := 0; b.Loop(); i++ {
 			v, _, _, ok, _ := l.Search(f.cfg, f.page, f.keys[i%len(f.keys)], &kb, nil)
 			if !ok {
@@ -69,6 +71,8 @@ func BenchmarkSearchHit(b *testing.B) {
 func BenchmarkSearchMiss(b *testing.B) {
 	benchForAll(b, func(b *testing.B, l leaf, f benchFixture) {
 		var kb []byte
+		b.ReportAllocs()
+		b.ResetTimer()
 		for i := 0; b.Loop(); i++ {
 			if _, _, _, ok, _ := l.Search(f.cfg, f.page, f.miss[i%len(f.miss)], &kb, nil); ok {
 				b.Fatal("hit on absent key")
@@ -85,6 +89,8 @@ func BenchmarkDecodeKeys(b *testing.B) {
 		visit := func(k, v []byte, ke *KeyExtentRef, ve *ExtentRef) {
 			sink += uint64(len(k)) + uint64(k[0])
 		}
+		b.ReportAllocs()
+		b.ResetTimer()
 		for b.Loop() {
 			l.DecodeAll(f.cfg, f.page, &kb, visit)
 		}
@@ -103,6 +109,8 @@ func BenchmarkScan(b *testing.B) {
 				sink += uint64(v[0]) + uint64(v[len(v)-1])
 			}
 		}
+		b.ReportAllocs()
+		b.ResetTimer()
 		for b.Loop() {
 			l.DecodeAll(f.cfg, f.page, &kb, visit)
 		}
@@ -177,6 +185,8 @@ func BenchmarkBranchDescend(b *testing.B) {
 			r.Shuffle(len(keys), func(i, j int) { keys[i], keys[j] = keys[j], keys[i] })
 			b.Run(c.Name+"/"+branchName(l), func(b *testing.B) {
 				var sink uint64
+				b.ReportAllocs()
+				b.ResetTimer()
 				for i := 0; b.Loop(); i++ {
 					id, _ := l.Descend(cfg, page, keys[i%len(keys)], nil)
 					sink += uint64(id)
@@ -215,6 +225,7 @@ func BenchmarkBranchDecode(b *testing.B) {
 					sink += uint64(s.Ptr) + uint64(len(s.Key))
 				}
 				b.ReportAllocs()
+				b.ResetTimer()
 				for b.Loop() {
 					l.DecodeAll(cfg, page, &kb, visit)
 				}
@@ -224,6 +235,7 @@ func BenchmarkBranchDecode(b *testing.B) {
 				var kb []byte
 				var sink uint64
 				b.ReportAllocs()
+				b.ResetTimer()
 				for i := 0; b.Loop(); i++ {
 					s, _ := l.SepAt(cfg, page, i%n, &kb)
 					sink += uint64(s.Ptr) + uint64(len(s.Key))
@@ -251,6 +263,8 @@ func BenchmarkBufferAppendDrain(b *testing.B) {
 			var sink uint64
 			drain := func(m Msg) { sink += uint64(len(m.Key)) }
 			j := 0
+			b.ReportAllocs()
+			b.ResetTimer()
 			for b.Loop() {
 				if ok, _ := l.AppendMessage(cfg, page, msgs[j%len(msgs)]); !ok {
 					l.DrainBuffer(cfg, page, drain)
@@ -281,6 +295,8 @@ func BenchmarkBufferedSplice(b *testing.B) {
 		}
 		page := make([]byte, cfg.PageSize)
 		b.Run(cfgName(cfg), func(b *testing.B) {
+			b.ReportAllocs()
+			b.ResetTimer()
 			for b.Loop() {
 				copy(page, tmpl)
 				if ok, _ := l.InsertSep(cfg, page, extra, nil); !ok {
@@ -336,6 +352,8 @@ func BenchmarkDispatch(b *testing.B) {
 			b.Run(c.Name+"/"+m.name, func(b *testing.B) {
 				var kb []byte
 				var sink uint64
+				b.ReportAllocs()
+				b.ResetTimer()
 				for i := 0; b.Loop(); i++ {
 					v, _, _, ok := m.fn(f.cfg, f.page, f.keys[i%len(f.keys)], &kb)
 					if !ok {
@@ -398,6 +416,8 @@ func BenchmarkSidecarSpillDrain(b *testing.B) {
 	var sink uint64
 	drain := func(m Msg) { sink += uint64(len(m.Key)) }
 	j := 0
+	b.ReportAllocs()
+	b.ResetTimer()
 	for b.Loop() {
 		m := msgs[j%len(msgs)]
 		if !appendMessage(l, cfg, page, m) && !spillMessage(l, cfg, page, side, sc, m) {
@@ -448,6 +468,8 @@ func BenchmarkBranchBuild(b *testing.B) {
 			page := make([]byte, cfg.PageSize)
 			b.Run(c.Name+"/"+branchName(l), func(b *testing.B) {
 				var sink uint64
+				b.ReportAllocs()
+				b.ResetTimer()
 				for b.Loop() {
 					sink += uint64(l.Build(cfg, page, c.Seps, 1))
 				}

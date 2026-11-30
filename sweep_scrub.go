@@ -263,8 +263,13 @@ func (db *DB) Scrub() (ScrubReport, error) {
 			return fmt.Errorf("pando: scrub requires a snapshot reader")
 		}
 		encrypted := db.p.Encrypted()
-		var scrubT tree.Tree
-		defer scrubT.ReleasePages()
+		scrubT := tx.allocTree()
+		defer func() {
+			scrubT.ReleasePages()
+			if !freshHandles {
+				tx.freeT = append(tx.freeT, scrubT)
+			}
+		}()
 		chargeEncryptedDigest := func(units int, err error) {
 			if encrypted && errors.Is(err, pager.ErrPageDigest) {
 				rep.Units += units
@@ -304,6 +309,12 @@ func (db *DB) Scrub() (ScrubReport, error) {
 		regLeaf := db.regLeaf
 		regCfg := db.regCfg
 		var kb []byte
+		type record struct {
+			name string
+			v    []byte
+			ext  bool
+		}
+		var records []record
 		var rootErr error
 		err := reg.ScrubRecords(
 			func(id node.UnitID, units int) error {
@@ -315,14 +326,10 @@ func (db *DB) Scrub() (ScrubReport, error) {
 			},
 			verifyRun,
 			func(id node.UnitID, b []byte) {
-				type record struct {
-					name string
-					v    []byte
-					ext  bool
-				}
-				var records []record
+				clear(records)
+				records = records[:0]
 				if err := regLeaf.DecodeAll(&regCfg, b, &kb, func(k, v []byte, ke *node.KeyExtentRef, ve *node.ExtentRef) {
-					records = append(records, record{name: string(k), v: append([]byte(nil), v...), ext: ve != nil})
+					records = append(records, record{name: string(k), v: v, ext: ve != nil})
 				}); err != nil {
 					werr := fmt.Errorf("registry page %d malformed, its records unverified, none served: %w: %w", id, tree.ErrCorrupt, err)
 					rep.Faults = append(rep.Faults, ScrubFault{Page: uint64(id), Err: werr})
@@ -341,8 +348,8 @@ func (db *DB) Scrub() (ScrubReport, error) {
 						rep.Faults = append(rep.Faults, ScrubFault{Err: fmt.Errorf("tree %q: %w", r.name, err)})
 						continue
 					}
-					ent.reader(&scrubT, rec.Root, tx.r)
-					scrubTree(&scrubT)
+					ent.reader(scrubT, rec.Root, tx.r)
+					scrubTree(scrubT)
 				}
 			},
 			func(id node.UnitID, err error) bool {

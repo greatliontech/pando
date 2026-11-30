@@ -5,12 +5,15 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math/rand/v2"
+	"runtime"
 	"sort"
 	"strings"
 	"testing"
 
 	"github.com/greatliontech/pando/internal/node"
 )
+
+const benchProbeMask = (1 << 16) - 1
 
 func appendPadDec(dst []byte, v uint64, width int) []byte {
 	var tmp [20]byte
@@ -88,15 +91,22 @@ func BenchmarkTreeGet(b *testing.B) {
 			b.Run(arm.name, func(b *testing.B) {
 				_, rd, keys := benchTree(b, lc, 100_000, arm.val)
 				rng := rand.New(rand.NewPCG(1, 2))
+				idxs := make([]int, benchProbeMask+1)
+				for i := range idxs {
+					idxs[i] = rng.IntN(len(keys))
+				}
+				var sink int
 				b.ReportAllocs()
 				b.ResetTimer()
-				for b.Loop() {
-					k := keys[rng.IntN(len(keys))]
+				for i := 0; b.Loop(); i++ {
+					k := keys[idxs[i&benchProbeMask]]
 					v, ok, err := rd.Get(k)
 					if err != nil || !ok || len(v) == 0 {
 						b.Fatalf("get %s: %v %v", k, ok, err)
 					}
+					sink += len(v)
 				}
+				runtime.KeepAlive(sink)
 			})
 		}
 	}
@@ -154,6 +164,10 @@ func BenchmarkTreeDensePut(b *testing.B) {
 				m := newBenchMemPager()
 				tr := NewWriter(cfg, lc.leaf, lc.branch, 0, m, nil)
 				rng := rand.New(rand.NewPCG(1, 1))
+				nums := make([]uint32, benchProbeMask+1)
+				for i := range nums {
+					nums[i] = uint32(rng.IntN(1 << 24))
+				}
 				kbuf := make([]byte, 0, g.plen+16)
 				kbuf = append(kbuf, prefix...)
 				kbuf = append(kbuf, '/')
@@ -162,7 +176,7 @@ func BenchmarkTreeDensePut(b *testing.B) {
 				b.ReportAllocs()
 				b.ResetTimer()
 				for b.Loop() {
-					k := appendPadDec(kbuf[:baseLen], uint64(rng.IntN(1<<24)), 8)
+					k := appendPadDec(kbuf[:baseLen], uint64(nums[iters&benchProbeMask]), 8)
 					if err := tr.Put(k, val); err != nil {
 						b.Fatal(err)
 					}
@@ -233,14 +247,21 @@ func BenchmarkSeekGE(b *testing.B) {
 		b.Run(lc.name, func(b *testing.B) {
 			_, rd, keys := benchTree(b, lc, 100_000, nil)
 			rng := rand.New(rand.NewPCG(5, 6))
+			idxs := make([]int, benchProbeMask+1)
+			for i := range idxs {
+				idxs[i] = rng.IntN(len(keys))
+			}
 			cur := rd.Cursor()
+			var sink int
 			b.ReportAllocs()
 			b.ResetTimer()
-			for b.Loop() {
-				if !cur.SeekGE(keys[rng.IntN(len(keys))]) {
+			for i := 0; b.Loop(); i++ {
+				if !cur.SeekGE(keys[idxs[i&benchProbeMask]]) {
 					b.Fatal(cur.Err())
 				}
+				sink += len(cur.Key())
 			}
+			runtime.KeepAlive(sink)
 		})
 	}
 }
@@ -274,14 +295,21 @@ func BenchmarkSeekLT(b *testing.B) {
 			cur := rd.Cursor()
 			cur.SeekLT(keys[len(keys)-1])
 			rng := rand.New(rand.NewPCG(17, 18))
+			idxs := make([]int, benchProbeMask+1)
+			for i := range idxs {
+				idxs[i] = 1 + rng.IntN(len(keys)-1)
+			}
+			var sink int
 			b.ReportAllocs()
 			b.ResetTimer()
-			for b.Loop() {
-				k := keys[1+rng.IntN(len(keys)-1)]
+			for i := 0; b.Loop(); i++ {
+				k := keys[idxs[i&benchProbeMask]]
 				if !cur.SeekLT(k) {
 					b.Fatal(cur.Err())
 				}
+				sink += len(cur.Key())
 			}
+			runtime.KeepAlive(sink)
 		})
 	}
 }
@@ -354,30 +382,46 @@ func BenchmarkCorrelatedGets(b *testing.B) {
 	_, rd, keys := benchTree(b, layoutCases()[0], 100_000, nil)
 	sort.Slice(keys, func(i, j int) bool { return bytes.Compare(keys[i], keys[j]) < 0 })
 	rng := rand.New(rand.NewPCG(7, 8))
+	bases := make([]int, benchProbeMask+1)
+	for i := range bases {
+		bases[i] = rng.IntN(len(keys) - 8)
+	}
+	var sink int
 	b.ReportAllocs()
 	b.ResetTimer()
 	var base int
 	for i := 0; b.Loop(); i++ {
 		if i&7 == 0 {
-			base = rng.IntN(len(keys) - 8)
+			base = bases[(i>>3)&benchProbeMask]
 		}
-		if _, ok, err := rd.Get(keys[base+(i&7)]); !ok || err != nil {
+		v, ok, err := rd.Get(keys[base+(i&7)])
+		if !ok || err != nil {
 			b.Fatal(ok, err)
 		}
+		sink += len(v)
 	}
+	runtime.KeepAlive(sink)
 }
 
 //gofresh:pure
 func BenchmarkScatteredGets(b *testing.B) {
 	_, rd, keys := benchTree(b, layoutCases()[0], 100_000, nil)
 	rng := rand.New(rand.NewPCG(9, 10))
+	idxs := make([]int, benchProbeMask+1)
+	for i := range idxs {
+		idxs[i] = rng.IntN(len(keys))
+	}
+	var sink int
 	b.ReportAllocs()
 	b.ResetTimer()
-	for b.Loop() {
-		if _, ok, err := rd.Get(keys[rng.IntN(len(keys))]); !ok || err != nil {
+	for i := 0; b.Loop(); i++ {
+		v, ok, err := rd.Get(keys[idxs[i&benchProbeMask]])
+		if !ok || err != nil {
 			b.Fatal(ok, err)
 		}
+		sink += len(v)
 	}
+	runtime.KeepAlive(sink)
 }
 
 // BenchmarkNextLogicalCollapse measures version-collapse against the
@@ -457,11 +501,15 @@ func BenchmarkSuffixWritePath(b *testing.B) {
 			m := newBenchMemPager()
 			tr := NewWriter(cfg, lc.leaf, lc.branch, 0, m, nil)
 			rng := rand.New(rand.NewPCG(11, 12))
+			rows := make([]uint32, benchProbeMask+1)
+			for i := range rows {
+				rows[i] = uint32(rng.IntN(100_000))
+			}
 			var kbuf [32]byte
 			b.ReportAllocs()
 			b.ResetTimer()
 			for i := 0; b.Loop(); i++ {
-				k := appendPadDec(append(kbuf[:0], "row/"...), uint64(rng.IntN(100_000)), 6)
+				k := appendPadDec(append(kbuf[:0], "row/"...), uint64(rows[i&benchProbeMask]), 6)
 				k = append(k, '/')
 				var sfx [w]byte
 				binary.BigEndian.PutUint64(sfx[w-8:], uint64(i))
@@ -486,12 +534,16 @@ func BenchmarkAbsentCorrelated(b *testing.B) {
 		probes[i] = append(bytes.Clone(k), '~')
 	}
 	rng := rand.New(rand.NewPCG(13, 14))
+	bases := make([]int, benchProbeMask+1)
+	for i := range bases {
+		bases[i] = rng.IntN(len(probes) - 8)
+	}
 	b.ReportAllocs()
 	b.ResetTimer()
 	var base int
 	for i := 0; b.Loop(); i++ {
 		if i&7 == 0 {
-			base = rng.IntN(len(probes) - 8)
+			base = bases[(i>>3)&benchProbeMask]
 		}
 		if _, ok, err := rd.Get(probes[base+(i&7)]); ok || err != nil {
 			b.Fatal(ok, err)
@@ -622,13 +674,19 @@ func BenchmarkBufferedGet(b *testing.B) {
 					b.Fatal(err)
 				}
 			}
+			m.commitAll()
+			rd := NewReader(cfg, node.LeafInterleaved{}, v.branch, tr.Root(), m)
+			var sink int
 			b.ReportAllocs()
 			b.ResetTimer()
 			for i := 0; b.Loop(); i++ {
-				if _, ok, err := tr.Get(keys[i%len(keys)]); !ok || err != nil {
+				val, ok, err := rd.Get(keys[i%len(keys)])
+				if !ok || err != nil {
 					b.Fatal(ok, err)
 				}
+				sink += len(val)
 			}
+			runtime.KeepAlive(sink)
 		})
 	}
 }
@@ -655,19 +713,23 @@ func BenchmarkBufferedScan(b *testing.B) {
 					b.Fatal(err)
 				}
 			}
-			c := tr.Cursor()
+			m.commitAll()
+			rd := NewReader(cfg, node.LeafInterleaved{}, v.branch, tr.Root(), m)
+			c := rd.Cursor()
+			var sink int
 			b.ReportAllocs()
 			b.ResetTimer()
 			ents := 0
 			for b.Loop() {
-				c.Reset(tr)
 				for ok := c.First(); ok; ok = c.Next() {
 					ents++
+					sink += len(c.Key())
 				}
 				if c.Err() != nil {
 					b.Fatal(c.Err())
 				}
 			}
+			runtime.KeepAlive(sink)
 			b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(max(1, ents)), "ns/entry")
 		})
 	}
@@ -806,23 +868,33 @@ func BenchmarkBufferedGetPolicy(b *testing.B) {
 				b.Fatal(err)
 			}
 		}
+		m.commitAll()
+		rd := NewReader(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, tr.Root(), m)
 		b.Run("outofband/"+v.name, func(b *testing.B) {
+			var sink int
 			b.ReportAllocs()
 			b.ResetTimer()
 			for i := 0; b.Loop(); i++ {
-				if _, ok, err := tr.Get(outKeys[i%len(outKeys)]); !ok || err != nil {
+				val, ok, err := rd.Get(outKeys[i%len(outKeys)])
+				if !ok || err != nil {
 					b.Fatal(ok, err)
 				}
+				sink += len(val)
 			}
+			runtime.KeepAlive(sink)
 		})
 		b.Run("inband/"+v.name, func(b *testing.B) {
+			var sink int
 			b.ReportAllocs()
 			b.ResetTimer()
 			for i := 0; b.Loop(); i++ {
-				if _, ok, err := tr.Get(inKeys[i%len(inKeys)]); !ok || err != nil {
+				val, ok, err := rd.Get(inKeys[i%len(inKeys)])
+				if !ok || err != nil {
 					b.Fatal(ok, err)
 				}
+				sink += len(val)
 			}
+			runtime.KeepAlive(sink)
 		})
 	}
 }
@@ -844,11 +916,14 @@ func BenchmarkReach(b *testing.B) {
 				}
 				return []byte(fmt.Sprintf("rdata-%032d", i))
 			})
+			var pages, runs int
+			onPage := func(node.UnitID, int) { pages++ }
+			onRun := func(node.UnitID, int) { runs++ }
 			b.ReportAllocs()
 			b.ResetTimer()
 			for b.Loop() {
-				pages, runs := 0, 0
-				err := rd.Reach(func(node.UnitID, int) { pages++ }, func(node.UnitID, int) { runs++ })
+				pages, runs = 0, 0
+				err := rd.Reach(onPage, onRun)
 				if err != nil || pages == 0 || runs == 0 {
 					b.Fatalf("reach: %v pages=%d runs=%d", err, pages, runs)
 				}
@@ -955,18 +1030,20 @@ func BenchmarkCursorReverseScan(b *testing.B) {
 			m.commitAll()
 			rd := NewReader(cfg, node.LeafSegregated{}, v.branch, tr.Root(), m)
 			c := rd.Cursor()
+			var sink int
 			b.ReportAllocs()
 			b.ResetTimer()
 			ents := 0
 			for b.Loop() {
-				c.Reset(rd)
 				for ok := c.Last(); ok; ok = c.Prev() {
 					ents++
+					sink += len(c.Key())
 				}
 				if c.Err() != nil {
 					b.Fatal(c.Err())
 				}
 			}
+			runtime.KeepAlive(sink)
 			b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(max(1, ents)), "ns/entry")
 		})
 	}
@@ -1014,4 +1091,324 @@ func BenchmarkTreeLoad(b *testing.B) {
 			b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(max(1, iters)*n), "ns/pair")
 		})
 	}
+}
+
+// BenchmarkBufferedCursorOps exercises SeekGE, SeekLT, ReverseScan, and
+// Prev<->Next DirectionSwitch across empty-buffer (Load-built) versus
+// populated-sidecar-and-tombstone BranchBuffered trees.
+//
+//gofresh:pure
+func BenchmarkBufferedCursorOps(b *testing.B) {
+	const baseN = 30_000
+	baseKeys := make([][]byte, baseN)
+	for i := range baseKeys {
+		baseKeys[i] = []byte(fmt.Sprintf("acct/%08d/entry", i))
+	}
+	val := []byte("payload-0123456789abcdef")
+	updVal := []byte("updated-fedcba9876543210")
+
+	for _, mode := range []struct {
+		name     string
+		populate bool
+	}{
+		{"empty-buf", false},
+		{"populated-sidecar-tombstone", true},
+	} {
+		b.Run(mode.name, func(b *testing.B) {
+			cfg := node.Config{PageSize: 4096, GroupTarget: 16, SpillDepth: 1, BufferFence: true}
+			m := newBenchMemPager()
+			tr := NewWriter(cfg, node.LeafSegregated{}, node.BranchBuffered{}, 0, m, nil)
+			loadIdx := 0
+			if err := tr.Load(func() ([]byte, []byte, bool, error) {
+				if loadIdx >= len(baseKeys) {
+					return nil, nil, false, nil
+				}
+				k := baseKeys[loadIdx]
+				loadIdx++
+				return k, val, true, nil
+			}); err != nil {
+				b.Fatal(err)
+			}
+			m.commitAll()
+
+			liveCount := baseN
+			if mode.populate {
+				tr = NewWriter(cfg, node.LeafSegregated{}, node.BranchBuffered{}, tr.Root(), m, nil)
+				for j := 0; j < 3_000; j++ {
+					idx := int((uint64(j)*2654435761)%uint64(baseN-4)) + 2
+					if j%3 == 0 {
+						del, err := tr.Delete(baseKeys[idx])
+						if err != nil {
+							b.Fatal(err)
+						}
+						if del {
+							liveCount--
+						}
+					} else {
+						if err := tr.Put(baseKeys[idx], updVal); err != nil {
+							b.Fatal(err)
+						}
+					}
+				}
+				m.commitAll()
+			}
+			rd := NewReader(cfg, node.LeafSegregated{}, node.BranchBuffered{}, tr.Root(), m)
+			rng := rand.New(rand.NewPCG(31, 32))
+			geProbes := make([][]byte, benchProbeMask+1)
+			ltProbes := make([][]byte, benchProbeMask+1)
+			midProbes := make([][]byte, benchProbeMask+1)
+			for i := 0; i <= benchProbeMask; i++ {
+				geProbes[i] = baseKeys[rng.IntN(baseN-100)]
+				ltProbes[i] = baseKeys[100+rng.IntN(baseN-100)]
+				midProbes[i] = baseKeys[200+rng.IntN(baseN-400)]
+			}
+
+			b.Run("SeekGE", func(b *testing.B) {
+				cur := rd.Cursor()
+				var sink int
+				b.ReportAllocs()
+				b.ResetTimer()
+				for i := 0; b.Loop(); i++ {
+					if !cur.SeekGE(geProbes[i&benchProbeMask]) {
+						b.Fatal(cur.Err())
+					}
+					sink += len(cur.Key())
+				}
+				runtime.KeepAlive(sink)
+			})
+			b.Run("SeekLT", func(b *testing.B) {
+				cur := rd.Cursor()
+				var sink int
+				b.ReportAllocs()
+				b.ResetTimer()
+				for i := 0; b.Loop(); i++ {
+					if !cur.SeekLT(ltProbes[i&benchProbeMask]) {
+						b.Fatal(cur.Err())
+					}
+					sink += len(cur.Key())
+				}
+				runtime.KeepAlive(sink)
+			})
+			b.Run("ReverseScan", func(b *testing.B) {
+				cur := rd.Cursor()
+				var sink int
+				ents := 0
+				b.ReportAllocs()
+				b.ResetTimer()
+				for b.Loop() {
+					n := 0
+					for ok := cur.Last(); ok; ok = cur.Prev() {
+						n++
+						sink += len(cur.Key())
+					}
+					if cur.Err() != nil || n != liveCount {
+						b.Fatalf("n=%d want=%d err=%v", n, liveCount, cur.Err())
+					}
+					ents += n
+				}
+				runtime.KeepAlive(sink)
+				b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(max(1, ents)), "ns/entry")
+			})
+			b.Run("DirectionSwitch", func(b *testing.B) {
+				cur := rd.Cursor()
+				var sink int
+				b.ReportAllocs()
+				b.ResetTimer()
+				for i := 0; b.Loop(); i++ {
+					if !cur.SeekGE(midProbes[i&benchProbeMask]) {
+						b.Fatal(cur.Err())
+					}
+					sink += len(cur.Key())
+					if !cur.Next() {
+						b.Fatal(cur.Err())
+					}
+					sink += len(cur.Key())
+					if !cur.Prev() {
+						b.Fatal(cur.Err())
+					}
+					sink += len(cur.Key())
+					if !cur.Next() {
+						b.Fatal(cur.Err())
+					}
+					sink += len(cur.Key())
+				}
+				runtime.KeepAlive(sink)
+			})
+		})
+	}
+}
+
+// BenchmarkBufferedFlushAndDelete prices sustained Put + Delete tombstone
+// churn forcing BranchBuffered buffer drains, sidecar spills, and leaf
+// splits/rebuilds.
+//
+//gofresh:pure
+func BenchmarkBufferedFlushAndDelete(b *testing.B) {
+	const seedN = 20_000
+	seedKeys := make([][]byte, seedN)
+	for i := range seedKeys {
+		seedKeys[i] = []byte(fmt.Sprintf("kv/%08x", uint32(i*2654435761)))
+	}
+	val := []byte("val-0123456789abcdef01234567")
+	for _, v := range []struct {
+		name    string
+		sidecar int
+	}{
+		{"base", 0},
+		{"sidecar", 1},
+	} {
+		b.Run(v.name, func(b *testing.B) {
+			cfg := node.Config{PageSize: 4096, GroupTarget: 16, SpillDepth: v.sidecar, BufferFence: true}
+			m := newBenchMemPager()
+			tr := NewWriter(cfg, node.LeafSegregated{}, node.BranchBuffered{}, 0, m, nil)
+			for _, k := range seedKeys {
+				if err := tr.Put(k, val); err != nil {
+					b.Fatal(err)
+				}
+			}
+			m.commitAll()
+			baseRoot := tr.Root()
+			cp := m.save()
+			tr.ResetWriter(cfg, node.LeafSegregated{}, node.BranchBuffered{}, baseRoot, m, nil)
+
+			var kbuf [32]byte
+			pages, ops := 0, 0
+			start := m.next
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; b.Loop(); i++ {
+				if i&1 == 0 {
+					k := append(kbuf[:0], "kv/"...)
+					k = appendPadHex(k, uint64(seedN+i)*2654435761, 8)
+					if err := tr.Put(k, val); err != nil {
+						b.Fatal(err)
+					}
+				} else {
+					if _, err := tr.Delete(seedKeys[(i>>1)%len(seedKeys)]); err != nil {
+						b.Fatal(err)
+					}
+				}
+				ops++
+				if m.next > 45_000 {
+					pages += int(m.next - start)
+					m.restore(cp)
+					tr.ResetWriter(cfg, node.LeafSegregated{}, node.BranchBuffered{}, baseRoot, m, nil)
+					start = m.next
+				}
+			}
+			pages += int(m.next - start)
+			b.ReportMetric(float64(pages)/float64(max(1, ops)), "pages/op")
+		})
+	}
+}
+
+// BenchmarkScrubRecords measures ScrubRecords structural validation across
+// plain, suffix, overflow-extent, and BranchBuffered trees.
+//
+//gofresh:pure
+func BenchmarkScrubRecords(b *testing.B) {
+	runCase := func(b *testing.B, rd *Tree, wantRuns bool) {
+		var pages, runs, leaves int
+		var byteSink int
+		onPage := func(node.UnitID, int) error {
+			pages++
+			return nil
+		}
+		onRun := func(node.UnitID, int) {
+			runs++
+		}
+		onLeaf := func(_ node.UnitID, lb []byte) {
+			leaves++
+			byteSink += len(lb)
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			pages, runs, leaves = 0, 0, 0
+			if err := rd.ScrubRecords(onPage, onRun, onLeaf, nil); err != nil {
+				b.Fatal(err)
+			}
+			if pages == 0 || leaves == 0 || (wantRuns && runs == 0) {
+				b.Fatalf("pages=%d leaves=%d runs=%d", pages, leaves, runs)
+			}
+		}
+		runtime.KeepAlive(byteSink)
+	}
+
+	b.Run("plain", func(b *testing.B) {
+		cfg := node.Config{PageSize: 4096, GroupTarget: 16, Checksums: true}
+		m := newBenchMemPager()
+		tr := NewWriter(cfg, node.LeafSegregated{}, node.BranchSegregated{}, 0, m, nil)
+		for i := 0; i < 20_000; i++ {
+			k := []byte(fmt.Sprintf("plain/%08d", i))
+			if err := tr.Put(k, []byte("val-0123456789abcdef")); err != nil {
+				b.Fatal(err)
+			}
+		}
+		m.commitAll()
+		rd := NewReader(cfg, node.LeafSegregated{}, node.BranchSegregated{}, tr.Root(), m)
+		runCase(b, rd, false)
+	})
+
+	b.Run("suffix", func(b *testing.B) {
+		const w = 12
+		cfg := node.Config{PageSize: 4096, GroupTarget: 16, SuffixWidth: w, Checksums: true}
+		m := newBenchMemPager()
+		tr := NewWriter(cfg, node.LeafSegregated{}, node.BranchSegregated{}, 0, m, nil)
+		for i := 0; i < 20_000; i++ {
+			k := append([]byte(fmt.Sprintf("sfx/%08d/", i)), make([]byte, w)...)
+			binary.BigEndian.PutUint64(k[len(k)-w:], uint64(i))
+			if err := tr.Put(k, []byte("val-0123456789abcdef")); err != nil {
+				b.Fatal(err)
+			}
+		}
+		m.commitAll()
+		rd := NewReader(cfg, node.LeafSegregated{}, node.BranchSegregated{}, tr.Root(), m)
+		runCase(b, rd, false)
+	})
+
+	b.Run("overflow", func(b *testing.B) {
+		cfg := node.Config{PageSize: 4096, GroupTarget: 16, Checksums: true}
+		m := newBenchMemPager()
+		tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchSegregated{}, 0, m, nil)
+		big := bytes.Repeat([]byte{0x42}, 5000)
+		small := []byte("inline-0123456789")
+		for i := 0; i < 5_000; i++ {
+			v := small
+			if i%4 == 0 {
+				v = big
+			}
+			if err := tr.Put([]byte(fmt.Sprintf("ovf/%08d", i)), v); err != nil {
+				b.Fatal(err)
+			}
+		}
+		m.commitAll()
+		rd := NewReader(cfg, node.LeafInterleaved{}, node.BranchSegregated{}, tr.Root(), m)
+		runCase(b, rd, true)
+	})
+
+	b.Run("buffered", func(b *testing.B) {
+		cfg := node.Config{PageSize: 4096, GroupTarget: 16, SpillDepth: 1, BufferFence: true, Checksums: true}
+		m := newBenchMemPager()
+		tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, 0, m, nil)
+		for i := 0; i < 20_000; i++ {
+			k := []byte(fmt.Sprintf("buf/%08x", uint32(i*2654435761)))
+			if err := tr.Put(k, []byte("val-0123456789abcdef")); err != nil {
+				b.Fatal(err)
+			}
+		}
+		for i := 0; i < 1_000; i++ {
+			k := []byte(fmt.Sprintf("buf/%08x", uint32(i*2654435761)))
+			if i%2 == 0 {
+				if _, err := tr.Delete(k); err != nil {
+					b.Fatal(err)
+				}
+			} else if err := tr.Put(k, []byte("upd-fedcba9876543210")); err != nil {
+				b.Fatal(err)
+			}
+		}
+		m.commitAll()
+		rd := NewReader(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, tr.Root(), m)
+		runCase(b, rd, false)
+	})
 }

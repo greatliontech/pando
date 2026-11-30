@@ -27,6 +27,21 @@ func boundRegion(c *Config, key []byte, dst *[boundLen]byte) (ok bool) {
 	return true
 }
 
+// boundRegionU64 extracts key's bound region directly into a big-endian
+// 64-bit word without intermediate byte-slice comparisons.
+func boundRegionU64(w int, key []byte) (uint64, bool) {
+	if w == 0 || len(key) < w {
+		return 0, false
+	}
+	s := key[len(key)-w:]
+	if w >= boundLen {
+		return binary.BigEndian.Uint64(s), true
+	}
+	var reg [boundLen]byte
+	copy(reg[:], s)
+	return binary.BigEndian.Uint64(reg[:]), true
+}
+
 // resetSuffixBounds writes the empty interval: min above every region,
 // max below every region.
 func resetSuffixBounds(p []byte) {
@@ -35,10 +50,16 @@ func resetSuffixBounds(p []byte) {
 	binary.BigEndian.PutUint64(p[suffixBoundsOff+boundLen:suffixBoundsOff+2*boundLen], 0)
 }
 
-// widenSuffixBounds folds one bound region into the stored pair.
-func widenSuffixBounds(p []byte, reg *[boundLen]byte) {
+// widenSuffixBoundsFull widens p's bounds to the entire [0, ^0] space.
+func widenSuffixBoundsFull(p []byte) {
 	_ = p[suffixBoundsOff+2*boundLen-1]
-	rv := binary.BigEndian.Uint64(reg[:])
+	binary.BigEndian.PutUint64(p[suffixBoundsOff:suffixBoundsOff+boundLen], 0)
+	binary.BigEndian.PutUint64(p[suffixBoundsOff+boundLen:suffixBoundsOff+2*boundLen], ^uint64(0))
+}
+
+// widenSuffixBoundsU64 folds one big-endian bound region into the stored pair.
+func widenSuffixBoundsU64(p []byte, rv uint64) {
+	_ = p[suffixBoundsOff+2*boundLen-1]
 	if rv < binary.BigEndian.Uint64(p[suffixBoundsOff:suffixBoundsOff+boundLen]) {
 		binary.BigEndian.PutUint64(p[suffixBoundsOff:suffixBoundsOff+boundLen], rv)
 	}
@@ -49,12 +70,8 @@ func widenSuffixBounds(p []byte, reg *[boundLen]byte) {
 
 // widenSuffixBoundsKey widens by key's region, if it has one.
 func widenSuffixBoundsKey(c *Config, p []byte, key []byte) {
-	if c.SuffixWidth == 0 {
-		return
-	}
-	var reg [boundLen]byte
-	if boundRegion(c, key, &reg) {
-		widenSuffixBounds(p, &reg)
+	if rv, ok := boundRegionU64(c.SuffixWidth, key); ok {
+		widenSuffixBoundsU64(p, rv)
 	}
 }
 
@@ -64,6 +81,18 @@ func SuffixBounds(c *Config, p []byte) (mn, mx [boundLen]byte) {
 	copy(mn[:], p[suffixBoundsOff:])
 	copy(mx[:], p[suffixBoundsOff+boundLen:])
 	return mn, mx
+}
+
+// SuffixBoundsU64 returns the stored [min, max] bound regions as big-endian
+// 64-bit words. When SuffixWidth == 0 or page is shorter than the suffix
+// bounds header, it returns the empty interval (^uint64(0), 0).
+func SuffixBoundsU64(c *Config, page []byte) (mn, mx uint64) {
+	if c.SuffixWidth == 0 || len(page) < suffixBoundsOff+2*boundLen {
+		return ^uint64(0), 0
+	}
+	_ = page[suffixBoundsOff+2*boundLen-1]
+	return binary.BigEndian.Uint64(page[suffixBoundsOff : suffixBoundsOff+boundLen]),
+		binary.BigEndian.Uint64(page[suffixBoundsOff+boundLen : suffixBoundsOff+2*boundLen])
 }
 
 // WidenSuffixBoundsKey widens page p's bounds with key's suffix region;

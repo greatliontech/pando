@@ -162,8 +162,8 @@ func (p *Pager) decodeRPLSeg(id node.UnitID, raw []byte) (rplSeg, error) {
 	}
 	b := raw[:UnitSize]
 	if p.cipher != nil {
-		sb := getScrubBuf()
-		defer putScrubBuf(sb, UnitSize)
+		sb := p.getScrubBuf()
+		defer p.putScrubBuf(sb, UnitSize)
 		if err := p.cipher.OpenFrame(sb.b[:UnitSize], b, uint64(id), 1); err != nil {
 			return rplSeg{}, fmt.Errorf("%w: rpl segment %d", ErrPageDigest, id)
 		}

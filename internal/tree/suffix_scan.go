@@ -2,20 +2,21 @@ package tree
 
 import (
 	"bytes"
+	"encoding/binary"
 	"fmt"
 
 	"github.com/greatliontech/pando/internal/node"
 )
 
 type suffixFilter struct {
-	active bool
-	empty  bool
-	hasMin bool
-	hasMax bool
-	minBuf []byte
-	maxBuf []byte
-	qMin8  [8]byte
-	qMax8  [8]byte
+	active  bool
+	empty   bool
+	hasMin  bool
+	hasMax  bool
+	minBuf  []byte
+	maxBuf  []byte
+	qMinU64 uint64
+	qMaxU64 uint64
 }
 
 func (f *suffixFilter) clear() {
@@ -41,46 +42,78 @@ func (f *suffixFilter) set(w int, lo, hi []byte) error {
 	}
 	f.active = true
 	f.hasMin = lo != nil
-	f.qMin8 = [8]byte{}
+	f.qMinU64 = 0
 	if lo != nil {
 		f.minBuf = append(f.minBuf[:0], lo...)
-		copy(f.qMin8[:], lo)
+		var qMin8 [8]byte
+		copy(qMin8[:], lo)
+		f.qMinU64 = binary.BigEndian.Uint64(qMin8[:])
 	}
 	f.hasMax = hi != nil
-	f.qMax8 = [8]byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}
+	f.qMaxU64 = ^uint64(0)
 	if hi != nil {
 		f.maxBuf = append(f.maxBuf[:0], hi...)
-		copy(f.qMax8[:], hi)
+		qMax8 := [8]byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}
+		copy(qMax8[:], hi)
+		f.qMaxU64 = binary.BigEndian.Uint64(qMax8[:])
 	}
 	f.empty = lo != nil && hi != nil && bytes.Compare(lo, hi) > 0
 	return nil
 }
 
 // matchPage reports whether page's 8-byte [Min, Max] suffix-bound
-// header overlaps [qMin8, qMax8]. Pages with the empty interval
+// header overlaps [qMinU64, qMaxU64]. Pages with the empty interval
 // (0xFF..FF, 0x00..00) hold zero suffixed entries and never match.
 func (f *suffixFilter) matchPage(cfg *node.Config, page []byte) bool {
-	pmn, pmx := node.SuffixBounds(cfg, page)
-	if bytes.Compare(pmn[:], pmx[:]) > 0 {
-		return false
-	}
-	return bytes.Compare(pmn[:], f.qMax8[:]) <= 0 && bytes.Compare(f.qMin8[:], pmx[:]) <= 0
+	pmn, pmx := node.SuffixBoundsU64(cfg, page)
+	return pmn <= pmx && pmn <= f.qMaxU64 && f.qMinU64 <= pmx
 }
 
 // matchKey reports whether full key has length >= w and its trailing
 // w-byte suffix falls within inclusive [min, max].
 func (f *suffixFilter) matchKey(w int, key []byte) bool {
+	if w >= 8 {
+		if len(key) < w {
+			return false
+		}
+		sv := binary.BigEndian.Uint64(key[len(key)-w:])
+		if sv > f.qMinU64 && sv < f.qMaxU64 {
+			return true
+		}
+		if sv < f.qMinU64 || sv > f.qMaxU64 {
+			return false
+		}
+		if w == 8 {
+			return true
+		}
+	}
+	return f.matchKeySlow(w, key)
+}
+
+func (f *suffixFilter) matchKeySlow(w int, key []byte) bool {
 	if len(key) < w {
 		return false
 	}
-	sfx := key[len(key)-w:]
-	if f.hasMin && bytes.Compare(sfx, f.minBuf) < 0 {
-		return false
+	s := key[len(key)-w:]
+	if w >= 8 {
+		sv := binary.BigEndian.Uint64(s)
+		if sv < f.qMinU64 || sv > f.qMaxU64 {
+			return false
+		}
+		if w > 8 {
+			if f.hasMin && sv == f.qMinU64 && bytes.Compare(s[8:], f.minBuf[8:]) < 0 {
+				return false
+			}
+			if f.hasMax && sv == f.qMaxU64 && bytes.Compare(s[8:], f.maxBuf[8:]) > 0 {
+				return false
+			}
+		}
+		return true
 	}
-	if f.hasMax && bytes.Compare(sfx, f.maxBuf) > 0 {
-		return false
-	}
-	return true
+	var padded [8]byte
+	copy(padded[:], s)
+	sv := binary.BigEndian.Uint64(padded[:])
+	return sv >= f.qMinU64 && sv <= f.qMaxU64
 }
 
 // SetSuffixBounds restricts all positioning and stepping on c to

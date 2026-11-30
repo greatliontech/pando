@@ -118,7 +118,13 @@ type loadLevel struct {
 
 func (ld *loader) run(next func() (key, val []byte, ok bool, err error)) (node.UnitID, error) {
 	t := ld.t
-	ld.levels = append(ld.levels, &loadLevel{target: t.cfg.PageSize})
+	ld.prev = make([]byte, 0, 64)
+	ld.levels = make([]*loadLevel, 0, 8)
+	ld.levels = append(ld.levels, &loadLevel{
+		target: t.cfg.PageSize,
+		arena:  make([]byte, 0, 2*t.cfg.PageSize),
+		ents:   make([]node.Entry, 0, max(16, t.cfg.PageSize/24)),
+	})
 	for {
 		key, val, ok, err := next()
 		if err != nil {
@@ -276,7 +282,7 @@ func (ld *loader) finalizeLeaf(n int) error {
 	rem := len(l.ents) - n
 	rest := l.entsAlt[:0]
 	if cap(rest) < rem {
-		rest = make([]node.Entry, rem)
+		rest = make([]node.Entry, rem, max(rem, cap(l.ents)))
 	} else {
 		rest = rest[:rem]
 	}
@@ -337,7 +343,11 @@ func (ld *loader) promote(lv int, first node.Entry, id node.UnitID) error {
 // below-first pointer with no separator above it.
 func (ld *loader) addSep(lv int, s node.Sep) error {
 	for len(ld.levels) <= lv {
-		ld.levels = append(ld.levels, &loadLevel{target: ld.t.cfg.PageSize})
+		ld.levels = append(ld.levels, &loadLevel{
+			target: ld.t.cfg.PageSize,
+			arena:  make([]byte, 0, 2*ld.t.cfg.PageSize),
+			seps:   make([]node.Sep, 0, max(16, ld.t.cfg.PageSize/24)),
+		})
 	}
 	l := ld.levels[lv]
 	if s.Key != nil {
@@ -398,7 +408,7 @@ func (ld *loader) finalizeBranch(lv, n int) error {
 	rem := len(l.seps) - (n + 1)
 	rest := l.sepsAlt[:0]
 	if cap(rest) < rem {
-		rest = make([]node.Sep, rem)
+		rest = make([]node.Sep, rem, max(rem, cap(l.seps)))
 	} else {
 		rest = rest[:rem]
 	}

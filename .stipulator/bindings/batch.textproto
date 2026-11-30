@@ -86,9 +86,9 @@ bindings {
   content_hash: "8f3cec3a8f758b9f7938aeb3772141bd11f9b4e3d2afac34bb95dbf9f99402f9"
   source_hash: "ca89aa64f97268bcba9becb353a1eb9c083234e67990dd672ed2854754f89d9a"
   backend: "go"
-  symbol: "github.com/greatliontech/pando.partitionScoped"
+  symbol: "github.com/greatliontech/pando.DB.partitionScoped"
   role: BINDING_ROLE_IMPLEMENTS
-  shape_hash: "f3b79e693004c5e115a343954dc61151925174cce83f81f291e1f9285ffbd815"
+  shape_hash: "c32793a73b0d5842ae5554fd73dc964b8d56ca49930d0d803ab76633debf5ca2"
 }
 
 bindings {
@@ -128,7 +128,7 @@ bindings {
   backend: "go"
   symbol: "github.com/greatliontech/pando.DB.applyOne"
   role: BINDING_ROLE_IMPLEMENTS
-  shape_hash: "de64a87b6582e02e83e41bd672dba40616feae3ad41b7393dcdeb32faa77ba2a"
+  shape_hash: "98468ffaf77c0920bf6e7d24ad1ed493b00379050908abafc3f41720c4d86c26"
 }
 
 bindings {

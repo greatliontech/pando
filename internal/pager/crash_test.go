@@ -998,6 +998,7 @@ func BenchmarkCommitOS(b *testing.B) {
 				b.Fatal(err)
 			}
 			defer p.Close()
+			b.ReportAllocs()
 			b.ResetTimer()
 			for b.Loop() {
 				id, buf := p.AllocRun(pages)
@@ -1027,6 +1028,8 @@ func BenchmarkPageRead(b *testing.B) {
 		b.Fatal(err)
 	}
 	var sink byte
+	b.ReportAllocs()
+	b.ResetTimer()
 	for i := 0; b.Loop(); i++ {
 		pg := p.Run(id+node.UnitID(i%64), 1)
 		sink += pg[0]

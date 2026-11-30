@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"slices"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -86,23 +85,46 @@ func (p *Pager) writeBackAdoptedSlot(a, b []byte, slot int) error {
 }
 
 func (p *Pager) preadSlotsRaw(a, b *[file.EncryptedSlotSize]byte) error {
-	pr, ok := p.f.(preadVFS)
-	if !ok {
-		if err := p.readAt(a[:], 0); err != nil {
+	if osv, ok := p.f.(*osVFS); ok {
+		nA, err := osv.Pread(a[:], 0)
+		clear(a[nA:])
+		if err != nil && !errors.Is(err, io.EOF) {
 			return err
 		}
-		return p.readAt(b[:], file.SlotBOffset)
+		nB, err := osv.Pread(b[:], file.SlotBOffset)
+		clear(b[nB:])
+		if err != nil && !errors.Is(err, io.EOF) {
+			return err
+		}
+		return nil
 	}
-	nA, err := pr.Pread(a[:], 0)
-	clear(a[nA:])
+	return p.preadSlotsFallback(a, b)
+}
+
+func (p *Pager) preadSlotsFallback(a, b *[file.EncryptedSlotSize]byte) error {
+	var tmpA, tmpB [file.EncryptedSlotSize]byte
+	pr, ok := p.f.(preadVFS)
+	if !ok {
+		if err := p.readAt(tmpA[:], 0); err != nil {
+			return err
+		}
+		if err := p.readAt(tmpB[:], file.SlotBOffset); err != nil {
+			return err
+		}
+		*a, *b = tmpA, tmpB
+		return nil
+	}
+	nA, err := pr.Pread(tmpA[:], 0)
+	clear(tmpA[nA:])
 	if err != nil && !errors.Is(err, io.EOF) {
 		return err
 	}
-	nB, err := pr.Pread(b[:], file.SlotBOffset)
-	clear(b[nB:])
+	nB, err := pr.Pread(tmpB[:], file.SlotBOffset)
+	clear(tmpB[nB:])
 	if err != nil && !errors.Is(err, io.EOF) {
 		return err
 	}
+	*a, *b = tmpA, tmpB
 	return nil
 }
 
@@ -110,15 +132,37 @@ type slotReadScratch struct {
 	a, b, a2, b2 [file.EncryptedSlotSize]byte
 }
 
-var slotReadPool = sync.Pool{
-	New: func() any { return new(slotReadScratch) },
+func plainSlotClean(slot []byte) bool {
+	return len(slot) >= file.SlotSize &&
+		le.Uint32(slot[60:64]) == 0 &&
+		le.Uint64(slot[64:72])&^(file.FlagChecksums|file.FlagLeakPending) == 0
 }
 
 func (p *Pager) decodeDiskSlots(slotA, slotB, key []byte, useKey bool) (file.Meta, int, *file.Cipher, error) {
-	if useKey {
-		return file.RecoverStore(slotA, slotB, key)
+	if !useKey && p.cipher == nil {
+		envA := file.SlotEnvelopeValid(slotA)
+		envB := file.SlotEnvelopeValid(slotB)
+		okA := envA && plainSlotClean(slotA)
+		okB := envB && plainSlotClean(slotB)
+		if (okA || okB) && okA == envA && okB == envB &&
+			!(okA && okB && [file.StoreIDSize]byte(slotA[72:88]) != [file.StoreIDSize]byte(slotB[72:88])) {
+			m, s, err := file.Recover(slotA, slotB)
+			if err == nil {
+				return m, s, nil, nil
+			}
+		}
 	}
-	m, s, err := file.RecoverWithCipher(slotA, slotB, p.cipher)
+	return p.decodeDiskSlotsSlow(slotA, slotB, key, useKey)
+}
+
+func (p *Pager) decodeDiskSlotsSlow(slotA, slotB, key []byte, useKey bool) (file.Meta, int, *file.Cipher, error) {
+	var cpA, cpB [file.EncryptedSlotSize]byte
+	copy(cpA[:], slotA)
+	copy(cpB[:], slotB)
+	if useKey {
+		return file.RecoverStore(cpA[:], cpB[:], key)
+	}
+	m, s, err := file.RecoverWithCipher(cpA[:], cpB[:], p.cipher)
 	return m, s, p.cipher, err
 }
 
@@ -133,11 +177,7 @@ func (p *Pager) readSlotsStable(
 	useKey bool,
 	rawOut *[2][file.EncryptedSlotSize]byte,
 ) (file.Meta, int, *file.Cipher, error) {
-	sc := slotReadPool.Get().(*slotReadScratch)
-	defer func() {
-		*sc = slotReadScratch{}
-		slotReadPool.Put(sc)
-	}()
+	var sc slotReadScratch
 	if err := p.preadSlotsRaw(&sc.a, &sc.b); err != nil {
 		return file.Meta{}, 0, nil, err
 	}
@@ -209,13 +249,17 @@ func (p *Pager) stabilizeReaderMeta(coord *Coordinator, slotIdx int) (file.Meta,
 	// before m1 is published, while MaintStates/SweepLeaked treats Root=0 as an
 	// empty registry without walking any unverified page ID.
 	coord.PublishReaderSlot(slotIdx, 1, 0)
-	m1, slot1, err := p.readDiskSlotsWithCipher(nil)
+	var raw1, raw2 [2][file.EncryptedSlotSize]byte
+	m1, slot1, err := p.readDiskSlotsWithCipher(&raw1)
 	if err != nil {
 		return file.Meta{}, 0, err
 	}
 	for {
 		coord.PublishReaderSlot(slotIdx, m1.Seq, node.UnitID(m1.Root))
-		m2, slot2, err := p.readDiskSlotsWithCipher(nil)
+		if err := p.preadSlotsRaw(&raw2[0], &raw2[1]); err == nil && raw2 == raw1 {
+			return m1, slot1, nil
+		}
+		m2, slot2, err := p.readDiskSlotsWithCipher(&raw1)
 		if err != nil {
 			return file.Meta{}, 0, err
 		}
@@ -226,8 +270,8 @@ func (p *Pager) stabilizeReaderMeta(coord *Coordinator, slotIdx int) (file.Meta,
 	}
 }
 
-func (p *Pager) refreshMappedSize(coord *Coordinator, minBytes int64) (int64, error) {
-	sz, err := coord.ReadStabilizedSize(func() (int64, error) {
+func (p *Pager) refreshMappedSize(coord *Coordinator, minBytes int64) (int64, uint32, error) {
+	sz, sseq, err := coord.readStabilizedSizeWithSeq(func() (int64, error) {
 		cur, serr := p.f.Size()
 		if serr != nil {
 			return 0, serr
@@ -240,12 +284,12 @@ func (p *Pager) refreshMappedSize(coord *Coordinator, minBytes int64) (int64, er
 		return cur, nil
 	})
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	if sz < minBytes {
-		return 0, fmt.Errorf("%w: store file truncated (%d B) below committed frontier (%d B)", node.ErrStructure, sz, minBytes)
+		return 0, 0, fmt.Errorf("%w: store file truncated (%d B) below committed frontier (%d B)", node.ErrStructure, sz, minBytes)
 	}
-	return sz, nil
+	return sz, sseq, nil
 }
 
 func (p *Pager) syncWriterFileSize(m file.Meta, adopted bool) error {
@@ -465,11 +509,10 @@ func (p *Pager) openCrossProcess(path string, copts CoordinatorOptions, key []by
 			return err
 		}
 	} else if errors.Is(serr, ErrReadersFull) {
-		relW, werr := coord.AcquireWriter(context.Background(), nil)
-		if werr != nil {
+		if werr := coord.AcquireWriterDirect(context.Background(), nil); werr != nil {
 			return werr
 		}
-		defer relW()
+		defer coord.ReleaseWriter()
 		m, slot, err = p.readDiskSlotsWithCipher(nil)
 		if err != nil {
 			return err
@@ -484,7 +527,7 @@ func (p *Pager) openCrossProcess(path string, copts CoordinatorOptions, key []by
 	if p.m, err = p.f.Map(p.maxSize); err != nil {
 		return err
 	}
-	sz, err := p.refreshMappedSize(coord, int64(m.HighWater)*UnitSize)
+	sz, sseq, err := p.refreshMappedSize(coord, int64(m.HighWater)*UnitSize)
 	if err != nil {
 		return err
 	}
@@ -509,6 +552,8 @@ func (p *Pager) openCrossProcess(path string, copts CoordinatorOptions, key []by
 	p.listedUnits.Store(p.sumListed())
 
 	coord.observedSeq = m.Seq
+	coord.observedSeqAtomic.Store(m.Seq)
+	coord.observedShrinkSeq.Store(sseq)
 	return nil
 }
 
@@ -520,6 +565,8 @@ func (p *Pager) AttachCoordinator(path string, copts CoordinatorOptions) error {
 		return err
 	}
 	coord.observedSeq = p.meta.Seq
+	coord.observedSeqAtomic.Store(p.meta.Seq)
+	coord.observedShrinkSeq.Store(coord.ShrinkSeq())
 	p.coord = coord
 	return nil
 }
@@ -542,14 +589,29 @@ func (p *Pager) AcquireSharedSnap(slotIdx, hint int, committed *atomic.Pointer[S
 		return nil, 0, fmt.Errorf("%w: committed frontier (%d pages) exceeds MaxSize %d", ErrMaxSize, m.HighWater, p.maxSize)
 	}
 
+	frontierBytes := int64(m.HighWater) * UnitSize
+	if committed != nil && m.Seq == p.coord.observedSeqAtomic.Load() {
+		if sseq := p.coord.ShrinkSeq(); sseq&1 == 0 && sseq == p.coord.observedShrinkSeq.Load() &&
+			frontierBytes <= p.liveFileSize.Load() {
+			if sn := committed.Load(); sn != nil && sn.meta.Seq == m.Seq {
+				stripe := sn.AcquireHint(hint)
+				if committed.Load() == sn && m.Seq == p.coord.observedSeqAtomic.Load() {
+					return sn, stripe, nil
+				}
+				sn.Release(stripe)
+			}
+		}
+	}
+
 	p.coord.readSyncMu.Lock()
 	defer p.coord.readSyncMu.Unlock()
 
-	sz, err := p.refreshMappedSize(p.coord, int64(m.HighWater)*UnitSize)
+	sz, sseq, err := p.refreshMappedSize(p.coord, frontierBytes)
 	if err != nil {
 		return nil, 0, err
 	}
 	p.liveFileSize.Store(sz)
+	p.coord.observedShrinkSeq.Store(sseq)
 
 	if m.Seq > p.coord.observedSeq {
 		p.pageVerified.clearAll()
@@ -565,8 +627,11 @@ func (p *Pager) AcquireSharedSnap(slotIdx, hint int, committed *atomic.Pointer[S
 	for _, sn := range p.snaps {
 		if sn.meta.Seq == m.Seq {
 			stripe := sn.AcquireHint(hint)
-			if m.Seq == p.coord.observedSeq && committed != nil {
-				committed.Store(sn)
+			if m.Seq == p.coord.observedSeq {
+				if committed != nil {
+					committed.Store(sn)
+				}
+				p.coord.observedSeqAtomic.Store(p.coord.observedSeq)
 			}
 			return sn, stripe, nil
 		}
@@ -579,6 +644,7 @@ func (p *Pager) AcquireSharedSnap(slotIdx, hint int, committed *atomic.Pointer[S
 		if committed != nil {
 			committed.Store(s)
 		}
+		p.coord.observedSeqAtomic.Store(p.coord.observedSeq)
 		return s, stripe, nil
 	}
 
@@ -647,12 +713,18 @@ func (p *Pager) SyncFromDiskForWrite(committed *atomic.Pointer[Snap]) (adopted b
 	p.step = stepPlacement{}
 	p.releaseArmed = false
 	p.gateValid = false
-	p.pendingRPL = nil
+	p.hasPendingRPL = false
+	p.pendingRPL = rplUpdate{}
 
-	p.pageVerified.clearAll()
-	p.runVerified.clearAll()
-	p.presizeVerified(p.highWater)
-	p.ClearPlainCache()
+	p.coord.readSyncMu.Lock()
+	if m.Seq > p.coord.observedSeq {
+		p.pageVerified.clearAll()
+		p.runVerified.clearAll()
+		p.presizeVerified(p.highWater)
+		p.ClearPlainCache()
+		p.coord.observedSeq = m.Seq
+	}
+	p.coord.readSyncMu.Unlock()
 
 	p.loadRPL()
 	p.listedUnits.Store(p.sumListed())

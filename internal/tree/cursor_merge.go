@@ -2,7 +2,6 @@ package tree
 
 import (
 	"bytes"
-	"sort"
 
 	"github.com/greatliontech/pando/internal/node"
 )
@@ -20,12 +19,10 @@ import (
 // than a shallow message. Reaching the frontier advances the deepest
 // level's child and re-descends.
 //
-// Forward movement is incremental over a live descent stack; seeks
-// reuse the stack's matching prefix and the leaf's group window.
-// Backward movement without suffix bounds steps incrementally within
-// the current leaf (stepPrevInLeaf), falling back to lazy per-step
-// predecessor queries (backStep) across leaf boundaries or under
-// active suffix bounds.
+// Forward and backward movement step incrementally over the live
+// descent stack across restart groups, sibling subtrees
+// (advanceFrontier / retreatFrontier), and suffix-pruned subtrees;
+// cold Last/SeekLT entry points resolve via backStep.
 
 // mLevel is one branch on the merge cursor's descent. Children and
 // separator lows are NOT materialized: routing uses DescendIdx and
@@ -58,8 +55,11 @@ type mLevel struct {
 	// cur caches the decoded message at mi: the candidate fold probes
 	// every level once per emission, and re-decoding the header each
 	// probe was the scan's largest per-entry cost after the escapes.
-	cur   node.Msg
-	curAt int // mi value cur decodes; -1 = invalid
+	cur       node.Msg
+	curAt     int // mi value cur decodes; -1 = invalid
+	prev      node.Msg
+	prevAt    int // mi-1 value prev decodes; -1 = invalid
+	prevOrdAt int // mi value whose (mi-2, mi-1) order was verified; -1 = none
 }
 
 type mergeCursor struct {
@@ -133,6 +133,10 @@ func (m *mergeCursor) releasePages() {
 	for i := range full {
 		full[i].run = runView{}
 		full[i].cur = node.Msg{}
+		full[i].curAt = -1
+		full[i].prev = node.Msg{}
+		full[i].prevAt = -1
+		full[i].prevOrdAt = -1
 		clear(full[i].msgsBuf[:cap(full[i].msgsBuf)])
 		full[i].msgsBuf = full[i].msgsBuf[:0]
 	}
@@ -201,6 +205,9 @@ func (m *mergeCursor) pushLevel(id node.UnitID, b []byte) *mLevel {
 	lv.mi = 0
 	lv.cur = node.Msg{}
 	lv.curAt = -1
+	lv.prev = node.Msg{}
+	lv.prevAt = -1
+	lv.prevOrdAt = -1
 	run, err := m.t.bufferedRunInto(id, b, lv.msgsBuf[:0])
 	if err != nil {
 		lv.run = runView{}
@@ -343,14 +350,38 @@ func (m *mergeCursor) msgAt(lv *mLevel, i int) (node.Msg, bool) {
 
 // curMsg returns the decoded message at lv.mi, cached until mi moves.
 func (m *mergeCursor) curMsg(lv *mLevel) (node.Msg, bool) {
-	if lv.curAt != lv.mi {
-		msg, ok := m.msgAt(lv, lv.mi)
-		if !ok {
-			return node.Msg{}, false
-		}
-		lv.cur, lv.curAt = msg, lv.mi
+	if lv.curAt == lv.mi {
+		return lv.cur, true
 	}
-	return lv.cur, true
+	return m.curMsgSlow(lv)
+}
+
+func (m *mergeCursor) curMsgSlow(lv *mLevel) (node.Msg, bool) {
+	msg, ok := m.msgAt(lv, lv.mi)
+	if !ok {
+		return node.Msg{}, false
+	}
+	lv.cur, lv.curAt = msg, lv.mi
+	return msg, true
+}
+
+// prevMsg returns the decoded message at lv.mi-1, cached until mi moves.
+// prevAt stores lv.mi (not mi-1) so prevMsg matches curMsg's exact AST
+// budget and inlines into stepPrevInLeaf; callers ensure lv.mi > 0.
+func (m *mergeCursor) prevMsg(lv *mLevel) (node.Msg, bool) {
+	if lv.prevAt == lv.mi {
+		return lv.prev, true
+	}
+	return m.prevMsgSlow(lv)
+}
+
+func (m *mergeCursor) prevMsgSlow(lv *mLevel) (node.Msg, bool) {
+	msg, ok := m.msgAt(lv, lv.mi-1)
+	if !ok {
+		return node.Msg{}, false
+	}
+	lv.prev, lv.prevAt = msg, lv.mi
+	return msg, true
 }
 
 // seekMsgs positions lv.mi at the first message >= bound (all when
@@ -363,18 +394,20 @@ func (m *mergeCursor) seekMsgs(lv *mLevel, bound []byte) bool {
 		}
 		return true
 	}
-	bad := false
-	lv.mi = sort.Search(lv.run.Len(), func(i int) bool {
-		msg, ok := m.msgAt(lv, i)
+	lo, hi := 0, lv.run.Len()
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		msg, ok := m.msgAt(lv, mid)
 		if !ok {
-			bad = true
-			return true
+			return false
 		}
-		return bytes.Compare(msg.Key, bound) >= 0
-	})
-	if bad {
-		return false
+		if bytes.Compare(msg.Key, bound) < 0 {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
 	}
+	lv.mi = lo
 	if m.sfxActive() {
 		return m.advanceMatchingMsg(lv)
 	}
@@ -696,12 +729,19 @@ func (m *mergeCursor) stepForward() bool {
 
 // seekLeaf positions the leaf index at the first entry >= bound.
 func (m *mergeCursor) seekLeaf(bound []byte) {
-	m.li = 0
+	lo := 0
 	if bound != nil {
-		m.li = sort.Search(len(m.ents), func(i int) bool {
-			return bytes.Compare(m.entKey(i), bound) >= 0
-		})
+		hi := len(m.ents)
+		for lo < hi {
+			mid := int(uint(lo+hi) >> 1)
+			if bytes.Compare(m.entKey(mid), bound) < 0 {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
+		}
 	}
+	m.li = lo
 }
 
 // position descends the stack for bound and steps once. The descent
@@ -817,6 +857,9 @@ func (m *mergeCursor) backStep(bound []byte) bool {
 			m.valid = false
 			return false
 		}
+		if len(k) == 0 {
+			k = emptyKey()
+		}
 		// Resolve newest-wins for k with one forward position.
 		if !m.position(k) {
 			// k was masked (deleted) or an error surfaced; if masked,
@@ -853,11 +896,7 @@ func (m *mergeCursor) predCandidate(bound []byte) ([]byte, bool) {
 		return nil, false
 	}
 	m.predHaveBest = false
-	if m.predBest == nil {
-		m.predBest = []byte{}
-	} else {
-		m.predBest = m.predBest[:0]
-	}
+	m.predBest = m.predBest[:0]
 	if !m.predRec(m.t.root, 0, bound) {
 		return nil, false
 	}
@@ -908,18 +947,19 @@ func (m *mergeCursor) predRec(id node.UnitID, depth int, bound []byte) bool {
 	w := m.t.cfg.SuffixWidth
 	hi := run.Len()
 	if bound != nil && hi > 0 {
-		bad := false
-		hi = sort.Search(hi, func(i int) bool {
-			msg, err := run.At(i)
+		lo := 0
+		for lo < hi {
+			mid := int(uint(lo+hi) >> 1)
+			msg, err := run.At(mid)
 			if err != nil {
 				m.fail(err)
-				bad = true
-				return true
+				return false
 			}
-			return bytes.Compare(msg.Key, bound) >= 0
-		})
-		if bad {
-			return false
+			if bytes.Compare(msg.Key, bound) < 0 {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
 		}
 	}
 	for i := hi - 1; i >= 0; i-- {
@@ -1050,11 +1090,7 @@ func (m *mergeCursor) scanLeafPredGroup(id node.UnitID, b []byte, g int, bound [
 	m.predLeafSfx = sfxOn
 	m.predLeafW = w
 	m.predLeafBnd = bound
-	if m.predLeafBest == nil {
-		m.predLeafBest = []byte{}
-	} else {
-		m.predLeafBest = m.predLeafBest[:0]
-	}
+	m.predLeafBest = m.predLeafBest[:0]
 	derr := m.t.leaf.DecodeGroup(&m.t.cfg, b, g, &m.predKB, m.predLeafSink)
 	m.predLeafBnd = nil
 	if derr != nil {
@@ -1106,33 +1142,170 @@ func (m *mergeCursor) SeekLT(probe []byte) bool {
 	return m.backStep(probe)
 }
 
-// stepPrevInLeaf steps backward strictly below origBound within the
-// currently landed leaf's [lowFrontier, nextLow) key interval, keeping
-// lv.mi and m.li positioned just past the emitted key so subsequent
-// Prev() and Next() calls remain incremental. Cross-leaf boundaries
-// fall back to backStep.
+// landLeafRight enters leaf b at its rightmost end, decoding its last
+// restart group when non-empty and positioning li one past its last entry.
+func (m *mergeCursor) landLeafRight(b []byte, id node.UnitID) bool {
+	m.leafID = 0
+	m.leafPage = b
+	m.nGrps = node.Groups(b)
+	if m.nGrps == 0 {
+		m.ents = m.ents[:0]
+		m.earena = m.earena[:0]
+		m.li, m.grp = 0, 0
+		m.leafID = id
+		return true
+	}
+	m.leafID = id
+	if !m.decodeLeafGroup(m.nGrps - 1) {
+		m.leafID = 0
+		return false
+	}
+	m.li = len(m.ents)
+	return true
+}
+
+// descendRightFrom pushes the rightmost path from page id down to a
+// leaf, seeding message cursors at run end and the leaf index past its
+// last entry. Under active suffix bounds, pages disjoint from the
+// filter stop descent with an empty leaf window (mirroring descendFrom)
+// so ancestor buffered messages in the skipped child's range still
+// merge before retreating further.
+func (m *mergeCursor) descendRightFrom(id node.UnitID) bool {
+	for depth := 0; ; depth++ {
+		if depth > maxDepth || len(m.lv) > maxDepth {
+			m.fail(errCorruptDepth)
+			return false
+		}
+		b, isLeaf, ok := m.nodeOf(id)
+		if !ok {
+			return false
+		}
+		if m.sfxActive() && !m.sfx.matchPage(&m.t.cfg, b) {
+			m.leafID, m.leafPage = 0, nil
+			m.ents, m.earena = m.ents[:0], m.earena[:0]
+			m.li, m.grp, m.nGrps = 0, 0, 0
+			return true
+		}
+		if isLeaf {
+			return m.landLeafRight(b, id)
+		}
+		lv := m.pushLevel(id, b)
+		if m.err != nil {
+			return false
+		}
+		lv.mi = lv.run.Len()
+		if !m.setChild(lv, lv.nsep) {
+			return false
+		}
+		var rok bool
+		if id, rok = m.childPtr(lv); !rok {
+			return false
+		}
+	}
+}
+
+// retreatFrontier moves the walk into the preceding left sibling
+// subtree: pops levels exhausted at child 0, decrements the owning
+// level's child, and descends to the rightmost leaf of that subtree.
+// False at the tree's left edge or on error.
+func (m *mergeCursor) retreatFrontier() bool {
+	for len(m.lv) > 0 {
+		lv := &m.lv[len(m.lv)-1]
+		if lv.ci > 0 {
+			if !m.setChild(lv, lv.ci-1) {
+				return false
+			}
+			kid, ok := m.childPtr(lv)
+			if !ok {
+				return false
+			}
+			return m.descendRightFrom(kid)
+		}
+		if lv.mi > 0 {
+			// Loop 1 already stepped lv.mi past >= bound (and past
+			// non-matching messages when sfxActive). Remaining messages
+			// at lv.ci == 0 lie below the branch's own lower boundary
+			// in its parent — corruption.
+			m.fail(errCorruptMsgOrder)
+			return false
+		}
+		m.lv = m.lv[:len(m.lv)-1]
+	}
+	return false
+}
+
+// stepPrevInLeaf steps backward strictly below origBound across groups,
+// sibling subtrees (retreatFrontier), and suffix-pruned subtrees,
+// keeping lv.mi and m.li positioned just past the emitted key so
+// subsequent Prev() and Next() calls remain incremental.
 func (m *mergeCursor) stepPrevInLeaf(origBound []byte) bool {
 	m.valid = false
 	lowF, lfOK := m.lowFrontier()
 	if !lfOK {
 		return false
 	}
+	nextF := m.frontier()
+	if len(m.ents) > 0 {
+		if lowF != nil && bytes.Compare(m.entKey(0), lowF) < 0 {
+			m.fail(errCorruptSeekOrder)
+			return false
+		}
+		if nextF != nil && m.li > 0 && bytes.Compare(m.entKey(m.li-1), nextF) >= 0 {
+			m.fail(errCorruptSeekOrder)
+			return false
+		}
+	}
+	sfxOn := m.sfxActive()
+	w := m.t.cfg.SuffixWidth
 	bound := origBound
+	boundIsOrig := true
+	crossedGrp := false
 	for {
 		if !m.live() {
 			return false
 		}
-		for m.li > 0 && bytes.Compare(m.entKey(m.li-1), bound) >= 0 {
-			m.li--
-		}
-		for m.li == 0 && m.grp > 0 {
+		for {
+			for m.li > 0 && bound != nil && bytes.Compare(m.entKey(m.li-1), bound) >= 0 {
+				if crossedGrp && (!sfxOn || m.sfx.matchKey(w, m.entKey(m.li-1))) {
+					m.fail(errCorruptSeekOrder)
+					return false
+				}
+				if m.li > 1 && bytes.Compare(m.entKey(m.li-2), m.entKey(m.li-1)) >= 0 {
+					m.fail(errCorruptSeekOrder)
+					return false
+				}
+				m.li--
+			}
+			if sfxOn {
+				for m.li > 0 && !m.sfx.matchKey(w, m.entKey(m.li-1)) {
+					if m.li > 1 && bytes.Compare(m.entKey(m.li-2), m.entKey(m.li-1)) >= 0 {
+						m.fail(errCorruptSeekOrder)
+						return false
+					}
+					m.li--
+				}
+			}
+			if m.li > 0 || m.grp == 0 {
+				break
+			}
+			haveNextFirst := len(m.ents) > 0
+			if haveNextFirst {
+				m.predScratch = append(m.predScratch[:0], m.entKey(0)...)
+			}
 			if !m.decodeLeafGroup(m.grp - 1) {
 				return false
 			}
 			m.li = len(m.ents)
-			if m.li > 0 && bytes.Compare(m.entKey(m.li-1), bound) >= 0 {
-				m.fail(errCorruptSeekOrder)
-				return false
+			crossedGrp = true
+			if m.li > 0 {
+				if haveNextFirst && bytes.Compare(m.entKey(m.li-1), m.predScratch) >= 0 {
+					m.fail(errCorruptSeekOrder)
+					return false
+				}
+				if lowF != nil && bytes.Compare(m.entKey(0), lowF) < 0 {
+					m.fail(errCorruptSeekOrder)
+					return false
+				}
 			}
 		}
 		var cand []byte
@@ -1143,75 +1316,101 @@ func (m *mergeCursor) stepPrevInLeaf(origBound []byte) bool {
 				return false
 			}
 			cand = m.entKey(m.li - 1)
-			if lowF != nil && bytes.Compare(cand, lowF) < 0 {
-				m.fail(errCorruptSeekOrder)
-				return false
-			}
 		}
 		winner := -1
 		for i := range m.lv {
 			lv := &m.lv[i]
 			for lv.mi > 0 {
-				pm, ok := m.msgAt(lv, lv.mi-1)
+				pm, ok := m.prevMsg(lv)
 				if !ok {
 					return false
 				}
-				if bytes.Compare(pm.Key, bound) < 0 {
-					if lv.mi > 1 {
-						prev2, ok2 := m.msgAt(lv, lv.mi-2)
-						if !ok2 {
-							return false
-						}
-						if bytes.Compare(prev2.Key, pm.Key) > 0 {
-							m.fail(errCorruptSeekOrder)
-							return false
-						}
-					}
-					switch {
-					case !haveCand || bytes.Compare(pm.Key, cand) > 0:
-						cand, winner, haveCand = pm.Key, i, true
-					case bytes.Equal(pm.Key, cand) && (winner == -1 || i < winner):
-						winner = i
-					}
-					break
+				if bound != nil && bytes.Compare(pm.Key, bound) >= 0 {
+					lv.mi--
+					continue
 				}
-				lv.mi--
+				if lv.mi > 1 && lv.prevOrdAt != lv.mi {
+					prev2, ok2 := m.msgAt(lv, lv.mi-2)
+					if !ok2 {
+						return false
+					}
+					if bytes.Compare(prev2.Key, pm.Key) > 0 {
+						m.fail(errCorruptSeekOrder)
+						return false
+					}
+					lv.prevOrdAt = lv.mi
+				}
+				if sfxOn && !m.sfx.matchKey(w, pm.Key) {
+					lv.mi--
+					continue
+				}
+				switch {
+				case !haveCand || bytes.Compare(pm.Key, cand) > 0:
+					cand, winner, haveCand = pm.Key, i, true
+				case bytes.Equal(pm.Key, cand) && (winner == -1 || i < winner):
+					winner = i
+				}
+				break
 			}
 		}
-		if !haveCand {
-			if lowF == nil {
+		if !haveCand || (lowF != nil && bytes.Compare(cand, lowF) < 0) {
+			if !haveCand && lowF == nil {
 				return false
 			}
-			return m.backStep(bound)
+			if !m.retreatFrontier() {
+				return false
+			}
+			lowF, lfOK = m.lowFrontier()
+			if !lfOK {
+				return false
+			}
+			nextF = m.frontier()
+			if m.li > 0 {
+				if lowF != nil && bytes.Compare(m.entKey(0), lowF) < 0 {
+					m.fail(errCorruptSeekOrder)
+					return false
+				}
+				if nextF != nil && bytes.Compare(m.entKey(m.li-1), nextF) >= 0 {
+					m.fail(errCorruptSeekOrder)
+					return false
+				}
+			}
+			crossedGrp = false
+			continue
 		}
-		if lowF != nil && bytes.Compare(cand, lowF) < 0 {
-			return m.backStep(bound)
-		}
-		if bytes.Compare(cand, origBound) >= 0 {
+		if !boundIsOrig && origBound != nil && bytes.Compare(cand, origBound) >= 0 {
 			m.fail(errCorruptSeekOrder)
 			return false
 		}
 		var win node.Msg
 		haveMsg := false
-		for i := range m.lv {
-			lv := &m.lv[i]
-			lv.prevEq = lv.mi
-			for lv.prevEq > 0 {
-				pm, ok := m.msgAt(lv, lv.prevEq-1)
-				if !ok {
-					return false
-				}
-				if !bytes.Equal(pm.Key, cand) {
-					if bytes.Compare(pm.Key, cand) > 0 {
-						m.fail(errCorruptSeekOrder)
+		if winner != -1 {
+			for i := range m.lv {
+				lv := &m.lv[i]
+				lv.prevEq = lv.mi
+				for lv.prevEq > 0 {
+					var pm node.Msg
+					var ok bool
+					if lv.prevEq == lv.mi {
+						pm, ok = m.prevMsg(lv)
+					} else {
+						pm, ok = m.msgAt(lv, lv.prevEq-1)
+					}
+					if !ok {
 						return false
 					}
-					break
+					if !bytes.Equal(pm.Key, cand) {
+						if bytes.Compare(pm.Key, cand) > 0 {
+							m.fail(errCorruptSeekOrder)
+							return false
+						}
+						break
+					}
+					if i == winner && !haveMsg {
+						win, haveMsg = pm, true
+					}
+					lv.prevEq--
 				}
-				if i == winner && !haveMsg {
-					win, haveMsg = pm, true
-				}
-				lv.prevEq--
 			}
 		}
 		if haveMsg && win.Op == opDel {
@@ -1227,6 +1426,8 @@ func (m *mergeCursor) stepPrevInLeaf(origBound []byte) bool {
 				m.predBound = append(m.predBound[:0], cand...)
 				bound = m.predBound
 			}
+			boundIsOrig = false
+			crossedGrp = false
 			continue
 		}
 		if haveMsg {
@@ -1257,7 +1458,7 @@ func (m *mergeCursor) Prev() bool {
 		return m.backStep(emptyKey())
 	}
 	m.logBuf = append(m.logBuf[:0], m.key...)
-	if !m.sfxActive() && m.leafID != 0 {
+	if m.leafID != 0 || len(m.lv) > 0 {
 		return m.stepPrevInLeaf(m.logBuf)
 	}
 	return m.backStep(m.logBuf)

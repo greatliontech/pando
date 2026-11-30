@@ -430,15 +430,21 @@ func BenchmarkProtodbApply(b *testing.B) {
 					b.Fatal(err)
 				}
 				rng := rand.New(rand.NewPCG(11, 13))
+				const probeMask = (1 << 16) - 1
+				logicalIDs := make([]uint32, probeMask+1)
+				for i := range logicalIDs {
+					logicalIDs[i] = rng.Uint32N(keySpace)
+				}
 				payload := make([]byte, 220)
 				for i := range payload {
 					payload[i] = byte(i)
 				}
 				hlc := uint64(1) << 40
+				probeIdx := 0
 				var keyBuf [32]byte
 				iters := 0
-				b.ResetTimer()
 				b.ReportAllocs()
+				b.ResetTimer()
 				for b.Loop() {
 					if err := db.Update(func(tx *Tx) error {
 						tr, err := tx.Tree("kv")
@@ -447,7 +453,9 @@ func BenchmarkProtodbApply(b *testing.B) {
 						}
 						for e := 0; e < entriesPerBatch; e++ {
 							hlc++
-							k := pdbKey(keyBuf[:0], rng.Uint32N(keySpace), hlc)
+							id := logicalIDs[probeIdx&probeMask]
+							probeIdx++
+							k := pdbKey(keyBuf[:0], id, hlc)
 							if err := tr.Put(k, payload); err != nil {
 								return err
 							}

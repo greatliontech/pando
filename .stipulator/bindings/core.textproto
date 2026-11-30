@@ -2863,3 +2863,14 @@ bindings {
   shape_hash: "f7076328b42c48674bedba7e24d732e87388989766f1d5ee59a0d52e6b0a1f1f"
   clause_ordinal: 2
 }
+
+bindings {
+  requirement_id: "REQ-core-commit-seq-and-wait"
+  content_hash: "08c818edd40def6329e8def78347956453c74db169664bf80769f8c6af452592"
+  source_hash: "24035def6eb70d559c7a7021b4ec0e145fdaeccb552d93e395734fc17edc14a8"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestCrossProcessWaitCommitWakesDuringActiveViewOnClose"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "3aa8c0634012f529817af3da5b644013562957c211d6e25dcf22f627d3a3a300"
+  clause_ordinal: 2
+}

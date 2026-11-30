@@ -136,9 +136,13 @@ type Coordinator struct {
 
 	// readSyncMu serializes this handle's local observedSeq, cache invalidation,
 	// and liveFileSize refresh across concurrent cross-process readers without
-	// inflating struct Pager in single-process mode.
-	readSyncMu  sync.Mutex
-	observedSeq uint64
+	// inflating struct Pager in single-process mode. observedSeqAtomic and
+	// observedShrinkSeq mirror the latest synchronized state for the steady-state
+	// lock-free AcquireSharedSnap fast path.
+	readSyncMu        sync.Mutex
+	observedSeq       uint64
+	observedSeqAtomic atomic.Uint64
+	observedShrinkSeq atomic.Uint32
 
 	// opState packs coordClosedBit with the in-flight operation count so
 	// enterOp/exitOp/Close synchronize lock-free without WaitGroup races.
@@ -945,8 +949,19 @@ func (c *Coordinator) Close() error {
 // The returned release closure holds an active operation reference until
 // invoked so Close waits for the writer grant to finish before unmapping.
 func (c *Coordinator) AcquireWriter(ctx context.Context, closeCh <-chan struct{}) (func(), error) {
+	if err := c.AcquireWriterDirect(ctx, closeCh); err != nil {
+		return nil, err
+	}
+	return c.makeWriterRelease(), nil
+}
+
+// AcquireWriterDirect acquires both the in-process writer semaphore and the
+// cross-process exclusive writer lock on <path>.lock without allocating a
+// release closure. Callers must pair a nil-error return with a single call to
+// ReleaseWriter.
+func (c *Coordinator) AcquireWriterDirect(ctx context.Context, closeCh <-chan struct{}) error {
 	if !c.enterOp() {
-		return nil, ErrCoordinatorClosed
+		return ErrCoordinatorClosed
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -959,23 +974,23 @@ func (c *Coordinator) AcquireWriter(ctx context.Context, closeCh <-chan struct{}
 		case <-c.writerSem:
 		case <-ctx.Done():
 			c.exitOp()
-			return nil, ctx.Err()
+			return ctx.Err()
 		case <-closeCh:
 			c.exitOp()
-			return nil, ErrCoordinatorClosed
+			return ErrCoordinatorClosed
 		case <-c.closing:
 			c.exitOp()
-			return nil, ErrCoordinatorClosed
+			return ErrCoordinatorClosed
 		}
 	}
 
 	if err := tryLockCoordWriter(c.lockFile); err == nil {
 		c.healShrinkSeqLocked()
-		return c.makeWriterRelease(), nil
+		return nil
 	} else if !isCoordLockContended(err) {
 		c.writerSem <- struct{}{}
 		c.exitOp()
-		return nil, fmt.Errorf("pager: acquire writer lock: %w", err)
+		return fmt.Errorf("pager: acquire writer lock: %w", err)
 	}
 
 	ticker := time.NewTicker(c.retryInterval)
@@ -985,37 +1000,40 @@ func (c *Coordinator) AcquireWriter(ctx context.Context, closeCh <-chan struct{}
 		case <-ticker.C:
 			if err := tryLockCoordWriter(c.lockFile); err == nil {
 				c.healShrinkSeqLocked()
-				return c.makeWriterRelease(), nil
+				return nil
 			} else if !isCoordLockContended(err) {
 				c.writerSem <- struct{}{}
 				c.exitOp()
-				return nil, fmt.Errorf("pager: acquire writer lock: %w", err)
+				return fmt.Errorf("pager: acquire writer lock: %w", err)
 			}
 		case <-ctx.Done():
 			c.writerSem <- struct{}{}
 			c.exitOp()
-			return nil, ctx.Err()
+			return ctx.Err()
 		case <-closeCh:
 			c.writerSem <- struct{}{}
 			c.exitOp()
-			return nil, ErrCoordinatorClosed
+			return ErrCoordinatorClosed
 		case <-c.closing:
 			c.writerSem <- struct{}{}
 			c.exitOp()
-			return nil, ErrCoordinatorClosed
+			return ErrCoordinatorClosed
 		}
 	}
+}
+
+// ReleaseWriter releases the writer grant acquired by AcquireWriterDirect.
+func (c *Coordinator) ReleaseWriter() {
+	c.healShrinkSeqLocked()
+	_ = unlockCoordWriter(c.lockFile)
+	c.writerSem <- struct{}{}
+	c.exitOp()
 }
 
 func (c *Coordinator) makeWriterRelease() func() {
 	var once sync.Once
 	return func() {
-		once.Do(func() {
-			c.healShrinkSeqLocked()
-			_ = unlockCoordWriter(c.lockFile)
-			c.writerSem <- struct{}{}
-			c.exitOp()
-		})
+		once.Do(c.ReleaseWriter)
 	}
 }
 
@@ -1120,7 +1138,12 @@ func (c *Coordinator) AcquireReaderSlot() (int, error) {
 				c.freeSlotHint.Store(nextHint)
 			}
 			c.raiseHighSlot(uint32(idx + 1))
-			c.writeSlot(idx, 0, 0, 0)
+			if sl := c.slot(idx); !(atomic.LoadUint64(&sl.Gen)&1 == 0 &&
+				atomic.LoadUint64(&sl.Seq) == 0 &&
+				atomic.LoadUint64(&sl.Root) == 0 &&
+				atomic.LoadUint64(&sl.PID) == 0) {
+				c.writeSlot(idx, 0, 0, 0)
+			}
 			return idx, nil
 		}
 	}
@@ -1279,27 +1302,43 @@ func (c *Coordinator) EndShrink() {
 	c.healShrinkSeqLocked()
 }
 
+// ShrinkSeq loads the current ShrinkSeq seqlock generation from <path>.lock,
+// returning an odd value (1) when the Coordinator is closed so lock-free
+// callers never treat a closed Coordinator as shrink-stable.
+func (c *Coordinator) ShrinkSeq() uint32 {
+	if !c.enterOp() {
+		return 1
+	}
+	defer c.exitOp()
+	return atomic.LoadUint32(&c.header().ShrinkSeq)
+}
+
 // ReadStabilizedSize brackets statSize with the ShrinkSeq seqlock, healing an
 // odd ShrinkSeq left behind if a previous writer process crashed mid-shrink.
 func (c *Coordinator) ReadStabilizedSize(statSize func() (int64, error)) (int64, error) {
+	sz, _, err := c.readStabilizedSizeWithSeq(statSize)
+	return sz, err
+}
+
+func (c *Coordinator) readStabilizedSizeWithSeq(statSize func() (int64, error)) (int64, uint32, error) {
 	if !c.enterOp() {
-		return 0, ErrCoordinatorClosed
+		return 0, 0, ErrCoordinatorClosed
 	}
 	defer c.exitOp()
 
 	hdr := c.header()
 	for spin := 0; ; spin++ {
 		if c.isClosed() {
-			return 0, ErrCoordinatorClosed
+			return 0, 0, ErrCoordinatorClosed
 		}
 		s1 := atomic.LoadUint32(&hdr.ShrinkSeq)
 		if s1&1 == 0 {
 			sz, err := statSize()
 			if err != nil {
-				return 0, err
+				return 0, 0, err
 			}
 			if atomic.LoadUint32(&hdr.ShrinkSeq) == s1 {
-				return sz, nil
+				return sz, s1, nil
 			}
 		}
 		if spin >= 8 {
@@ -1307,10 +1346,11 @@ func (c *Coordinator) ReadStabilizedSize(statSize func() (int64, error)) (int64,
 			case <-c.writerSem:
 				if err := tryLockCoordWriter(c.lockFile); err == nil {
 					c.healShrinkSeqLocked()
+					s1 := atomic.LoadUint32(&hdr.ShrinkSeq)
 					sz, serr := statSize()
 					_ = unlockCoordWriter(c.lockFile)
 					c.writerSem <- struct{}{}
-					return sz, serr
+					return sz, s1, serr
 				}
 				c.writerSem <- struct{}{}
 			default:

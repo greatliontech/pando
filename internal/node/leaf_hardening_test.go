@@ -173,5 +173,14 @@ func TestSuffixBoundsGolden(t *testing.T) {
 		if !bytes.Equal(page[12:20], sentinelMin) || !bytes.Equal(page[20:28], sentinelMax) {
 			t.Fatalf("short-key page bounds = % x | % x, want empty sentinel", page[12:20], page[20:28])
 		}
+		if mn, mx := SuffixBoundsU64(cfg, page); mn != ^uint64(0) || mx != 0 {
+			t.Fatalf("SuffixBoundsU64(short-key) = (%#x, %#x), want (^0, 0)", mn, mx)
+		}
+		if mn, mx := SuffixBoundsU64(&Config{PageSize: 4096}, page); mn != ^uint64(0) || mx != 0 {
+			t.Fatalf("SuffixBoundsU64(SuffixWidth=0) = (%#x, %#x), want (^0, 0)", mn, mx)
+		}
+		if mn, mx := SuffixBoundsU64(cfg, page[:27]); mn != ^uint64(0) || mx != 0 {
+			t.Fatalf("SuffixBoundsU64(short-page) = (%#x, %#x), want (^0, 0)", mn, mx)
+		}
 	})
 }

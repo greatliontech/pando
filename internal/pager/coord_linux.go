@@ -147,32 +147,24 @@ func (c *Coordinator) waitCommitLoop(
 ) (uint64, error) {
 	hdr := c.header()
 
-	stopCtx := context.AfterFunc(ctx, func() {
-		if c.enterOp() {
-			atomic.AddUint32(&c.header().FutexSeq, 1)
-			c.wakeFutex(&c.header().FutexSeq)
-			c.exitOp()
-		}
-	})
-	defer stopCtx()
-
-	doneWait := make(chan struct{})
-	defer close(doneWait)
-	if closeCh != nil {
-		go func() {
-			select {
-			case <-closeCh:
-				if c.enterOp() {
-					atomic.AddUint32(&c.header().FutexSeq, 1)
-					c.wakeFutex(&c.header().FutexSeq)
-					c.exitOp()
-				}
-			case <-doneWait:
-			case <-c.closing:
+	if ctx.Done() != nil {
+		stopCtx := context.AfterFunc(ctx, func() {
+			if c.enterOp() {
+				atomic.AddUint32(&c.header().FutexSeq, 1)
+				c.wakeFutex(&c.header().FutexSeq)
+				c.exitOp()
 			}
-		}()
+		})
+		defer stopCtx()
 	}
 
+	// Zero-lost-wakeup ordering without a per-call closeCh watcher goroutine:
+	// Waiters was incremented before entering waitCommitLoop; each iteration
+	// loads fseq = hdr.FutexSeq BEFORE checking CommittedSeq, ctx.Done(),
+	// closeCh, and c.closing. DB.Close() closes db.closing BEFORE calling
+	// coord.WakeWaiters() (which increments hdr.FutexSeq and calls FUTEX_WAKE
+	// whenever Waiters > 0), and Coordinator.Drain() closes c.closing BEFORE
+	// incrementing hdr.FutexSeq and calling wakeFutex.
 	const pollCap = 50 * time.Millisecond
 	lastCheck := time.Now()
 	for {

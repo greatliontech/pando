@@ -1,9 +1,6 @@
 package node
 
-import (
-	"bytes"
-	"sort"
-)
+import "bytes"
 
 // BranchBuffered is the segregated branch with a message buffer: a
 // bit-valid segregated page whose buffer occupies only the free gap
@@ -402,21 +399,24 @@ func runRank(b []byte, lo, hi, cnt int, key []byte) (int, bool) {
 	if tb < lo {
 		return 0, false
 	}
-	bad := false
-	r := sort.Search(cnt, func(i int) bool {
-		off := lo + int(le.Uint16(b[hi-4-2*(i+1):]))
+	l, r := 0, cnt
+	for l < r {
+		mid := int(uint(l+r) >> 1)
+		off := lo + int(le.Uint16(b[hi-4-2*(mid+1):]))
 		if off > tb {
-			bad = true
-			return true
+			return 0, false
 		}
 		m, _, ok := getMsg(b[off:tb])
 		if !ok {
-			bad = true
-			return true
+			return 0, false
 		}
-		return bytes.Compare(m.Key, key) > 0
-	})
-	return r, !bad
+		if bytes.Compare(m.Key, key) <= 0 {
+			l = mid + 1
+		} else {
+			r = mid
+		}
+	}
+	return l, true
 }
 
 // runAppend inserts m at its sorted rank (after equal keys). False:

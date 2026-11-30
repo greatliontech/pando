@@ -1,6 +1,7 @@
 package pando
 
 import (
+	"bytes"
 	"fmt"
 	"math/rand/v2"
 	"os"
@@ -77,18 +78,22 @@ func BenchmarkViewGet(b *testing.B) {
 	for i := range keys {
 		keys[i] = []byte(fmt.Sprintf("host-%06d", i))
 	}
+	probes := make([][]byte, 4096)
+	for i := range probes {
+		probes[i] = keys[rng.IntN(len(keys))]
+	}
 	b.ReportAllocs()
 	b.ResetTimer()
-	for b.Loop() {
-		k := keys[rng.IntN(len(keys))]
+	for i := 0; b.Loop(); i++ {
+		k := probes[i&4095]
 		if err := db.View(func(tx *Tx) error {
 			tr, err := tx.Tree("t")
 			if err != nil {
 				return err
 			}
-			_, ok, err := tr.Get(k)
-			if !ok || err != nil {
-				return fmt.Errorf("get: %v %v", ok, err)
+			v, ok, err := tr.Get(k)
+			if !ok || len(v) == 0 || err != nil {
+				return fmt.Errorf("get: %v len=%d %v", ok, len(v), err)
 			}
 			return nil
 		}); err != nil {
@@ -160,10 +165,10 @@ func BenchmarkUpdateGroupCommit(b *testing.B) {
 
 // BenchmarkBulkLoad: one commit installing N sorted pairs — the
 // zone-transfer / snapshot-install shape — through Load versus the
-// same pairs put one by one in one transaction. Pairs are prebuilt as
-// byte slices outside the timer and installed into fresh trees on a
-// live DB on the real filesystem, with zero StopTimer pauses or string
-// allocations inside the timed loop. Reports ns per pair.
+// same pairs put one by one in one transaction. Pairs and a bounded
+// pool of tree names are prebuilt outside the timer, dropping and
+// reclaiming the pool under StopTimer when cycled so neither registry
+// depth nor string formatting affects the timed loop. Reports ns/pair.
 //
 //gofresh:pure
 func BenchmarkBulkLoad(b *testing.B) {
@@ -184,20 +189,33 @@ func BenchmarkBulkLoad(b *testing.B) {
 			b.Fatal(err)
 		}
 		defer db.Close()
-		names := make([]string, 4096)
+		const pool = 64
+		names := make([]string, pool)
 		for i := range names {
 			names[i] = fmt.Sprintf("z%06d", i)
 		}
 		iters := 0
+		next := 0
 		b.ReportAllocs()
 		b.ResetTimer()
-		for i := 0; b.Loop(); i++ {
-			var name string
-			if i < len(names) {
-				name = names[i]
-			} else {
-				name = fmt.Sprintf("z%06d", i)
+		for b.Loop() {
+			if next == len(names) {
+				b.StopTimer()
+				if err := db.Update(func(tx *Tx) error {
+					for _, nm := range names {
+						if err := tx.DropTree(nm); err != nil {
+							return err
+						}
+					}
+					return nil
+				}); err != nil {
+					b.Fatal(err)
+				}
+				next = 0
+				b.StartTimer()
 			}
+			name := names[next]
+			next++
 			if err := db.Update(func(tx *Tx) error {
 				tr, err := tx.CreateTree(name, TreeConfig{})
 				if err != nil {
@@ -642,8 +660,14 @@ func BenchmarkViewParallel(b *testing.B) {
 				if err != nil {
 					return err
 				}
-				_, _, err = tr.Get(key)
-				return err
+				v, ok, err := tr.Get(key)
+				if err != nil {
+					return err
+				}
+				if !ok || len(v) == 0 {
+					return fmt.Errorf("get: ok=%v len=%d", ok, len(v))
+				}
+				return nil
 			}); err != nil {
 				b.Fatal(err)
 			}
@@ -804,5 +828,147 @@ func BenchmarkTxDeleteAndDeleteRange(b *testing.B) {
 				b.Fatal(err)
 			}
 		}
+	})
+}
+
+// BenchmarkReadOnlyOpenAndView measures zero-allocation point reads (serial,
+// warm encrypted, and parallel) over quiescent stores opened with
+// Options.ReadOnly.
+//
+//gofresh:pure
+func BenchmarkReadOnlyOpenAndView(b *testing.B) {
+	const nKeys = 16384
+	encKey := bytes.Repeat([]byte{0x51}, 32)
+	dir := benchDir(b)
+	plainPath := filepath.Join(dir, "ro-plain.pando")
+	encPath := filepath.Join(dir, "ro-enc.pando")
+
+	keys := make([][]byte, nKeys)
+	for i := range keys {
+		keys[i] = []byte(fmt.Sprintf("ro/%08d", i))
+	}
+	val := bytes.Repeat([]byte{'R'}, 64)
+	seed := func(path string, key []byte) {
+		db, err := Create(path, Options{EncryptionKey: key}, func(tx *Tx) error {
+			tr, err := tx.CreateTree("t", TreeConfig{Leaf: LeafSegregated, Branch: BranchSegregated})
+			if err != nil {
+				return err
+			}
+			for _, k := range keys {
+				if err := tr.Put(k, val); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			b.Fatal(err)
+		}
+		if err := db.Close(); err != nil {
+			b.Fatal(err)
+		}
+	}
+	seed(plainPath, nil)
+	seed(encPath, encKey)
+
+	rng := rand.New(rand.NewPCG(29, 31))
+	probes := make([][]byte, 4096)
+	for i := range probes {
+		probes[i] = keys[rng.IntN(len(keys))]
+	}
+
+	b.Run("plain-get", func(b *testing.B) {
+		ro, err := Open(plainPath, Options{ReadOnly: true})
+		if err != nil {
+			b.Fatal(err)
+		}
+		defer ro.Close()
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; b.Loop(); i++ {
+			k := probes[i&4095]
+			if err := ro.View(func(tx *Tx) error {
+				tr, err := tx.Tree("t")
+				if err != nil {
+					return err
+				}
+				v, ok, err := tr.Get(k)
+				if err != nil || !ok || len(v) == 0 {
+					return fmt.Errorf("get: ok=%v len=%d err=%v", ok, len(v), err)
+				}
+				return nil
+			}); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+
+	b.Run("encrypted-get", func(b *testing.B) {
+		ro, err := Open(encPath, Options{ReadOnly: true, EncryptionKey: encKey})
+		if err != nil {
+			b.Fatal(err)
+		}
+		defer ro.Close()
+		if err := ro.View(func(tx *Tx) error {
+			tr, err := tx.Tree("t")
+			if err != nil {
+				return err
+			}
+			for _, k := range keys {
+				if _, ok, err := tr.Get(k); err != nil || !ok {
+					return fmt.Errorf("warm get: ok=%v err=%v", ok, err)
+				}
+			}
+			return nil
+		}); err != nil {
+			b.Fatal(err)
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; b.Loop(); i++ {
+			k := probes[i&4095]
+			if err := ro.View(func(tx *Tx) error {
+				tr, err := tx.Tree("t")
+				if err != nil {
+					return err
+				}
+				v, ok, err := tr.Get(k)
+				if err != nil || !ok || len(v) == 0 {
+					return fmt.Errorf("get: ok=%v len=%d err=%v", ok, len(v), err)
+				}
+				return nil
+			}); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+
+	b.Run("parallel-get", func(b *testing.B) {
+		ro, err := Open(plainPath, Options{ReadOnly: true})
+		if err != nil {
+			b.Fatal(err)
+		}
+		defer ro.Close()
+		var seq atomic.Uint64
+		b.ReportAllocs()
+		b.ResetTimer()
+		b.RunParallel(func(pb *testing.PB) {
+			for pb.Next() {
+				k := probes[seq.Add(1)&4095]
+				if err := ro.View(func(tx *Tx) error {
+					tr, err := tx.Tree("t")
+					if err != nil {
+						return err
+					}
+					v, ok, err := tr.Get(k)
+					if err != nil || !ok || len(v) == 0 {
+						return fmt.Errorf("get: ok=%v len=%d err=%v", ok, len(v), err)
+					}
+					return nil
+				}); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
 	})
 }

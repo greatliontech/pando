@@ -69,12 +69,7 @@ func widenSuffixBoundsEntry(c *Config, page []byte, e Entry) {
 		return
 	}
 	if e.KeyExt != nil && len(e.Key) <= c.inlineT() {
-		var lo, hi [boundLen]byte
-		for i := range hi {
-			hi[i] = 0xff
-		}
-		widenSuffixBounds(page, &lo)
-		widenSuffixBounds(page, &hi)
+		widenSuffixBoundsFull(page)
 		return
 	}
 	widenSuffixBoundsKey(c, page, e.Key)
@@ -261,12 +256,13 @@ func ivlCmpRestart(p []byte, off, lo, lim int, key []byte, tc TailCompare) (int,
 }
 
 // Search returns the entry stored under key. The group scan is a
-// skip-scan: predecessor-delta shared lengths against the running
-// lcp(entry, key) decide order without comparing bytes when possible —
-// reconstruction still runs (later deltas reference the running key),
-// the saving is comparisons. Hand-flattened per the search profile
-// (comparison work dominates; the view helpers do not inline here).
+// zero-copy skip-scan: predecessor-delta shared lengths against the
+// running lcp(entry, key) decide order without reconstructing keys into
+// *kb (tracking curKeyLen := sh + u preserves structural sh > curKeyLen
+// corruption checks), and sh == l0 compares the unshared suffix directly
+// against key[l0:]. Hand-flattened per the search profile.
 func (l LeafInterleaved) Search(c *Config, page []byte, key []byte, kb *[]byte, tc TailCompare) ([]byte, ExtentRef, bool, bool, error) {
+	_ = kb
 	nR, lim, ok := leafTable(c, page)
 	if !ok {
 		return nil, ExtentRef{}, false, false, errIvlTable
@@ -298,9 +294,10 @@ func (l LeafInterleaved) Search(c *Config, page []byte, key []byte, kb *[]byte, 
 	if !within(off, 7, cs, len(content)) {
 		return nil, ExtentRef{}, false, false, errIvlEntry
 	}
-	flags := content[off]
-	kl := int(le.Uint16(content[off+1:]))
-	vl := int(le.Uint32(content[off+3:]))
+	rh := content[off : off+7]
+	flags := rh[0]
+	kl := int(le.Uint16(rh[1:3]))
+	vl := int(le.Uint32(rh[3:7]))
 	if !within(off+7, kl, cs, len(content)) {
 		return nil, ExtentRef{}, false, false, errIvlEntry
 	}
@@ -339,54 +336,47 @@ func (l LeafInterleaved) Search(c *Config, page []byte, key []byte, kb *[]byte, 
 	if pos+vl > len(content) {
 		return nil, ExtentRef{}, false, false, errIvlEntry
 	}
-	buf := append((*kb)[:0], rk...)
-	next := pos + vl
+	curKeyLen := kl
+	rem := content[pos+vl:]
 	for i := 1; i < cnt; i++ {
-		// next only grows from a bounded start: upper bounds suffice.
-		if next+9 > len(content) {
-			*kb = buf
+		if len(rem) < 9 {
 			return nil, ExtentRef{}, false, false, errIvlEntry
 		}
-		dflags := content[next]
-		sh := int(le.Uint16(content[next+1:]))
-		u := int(le.Uint16(content[next+3:]))
-		dvl := int(le.Uint32(content[next+5:]))
-		vpos := next + 9 + u
-		if sh > len(buf) || vpos+dvl > len(content) { // vpos <= lim follows: dvl >= 0
-			*kb = buf
+		hdr := rem[:9]
+		dflags := hdr[0]
+		sh := int(le.Uint16(hdr[1:3]))
+		u := int(le.Uint16(hdr[3:5]))
+		dvl := int(le.Uint32(hdr[5:9]))
+		voff := 9 + u
+		end := voff + dvl
+		if sh > curKeyLen || end > len(rem) {
 			return nil, ExtentRef{}, false, false, errIvlEntry
 		}
-		uns := content[next+9 : vpos]
-		nx := vpos + dvl
 		switch {
 		case sh > l0: // entry diverges where the predecessor did: entry < key
-			buf = append(buf[:sh], uns...)
-			next = nx
+			curKeyLen = sh + u
+			rem = rem[end:]
 			continue
 		case sh < l0: // entry's first unshared byte exceeds key's: entry > key
-			*kb = buf
 			return nil, ExtentRef{}, false, false, nil
 		}
-		cc, li := compareLCP(uns, key[l0:])
-		buf = append(buf[:sh], uns...)
+		cc, li := compareLCP(rem[9:voff], key[l0:])
 		if cc == 0 {
-			*kb = buf
 			if dflags&entryValExt != 0 {
-				if vpos+valExtSize > len(content) {
+				if voff+valExtSize > len(rem) {
 					return nil, ExtentRef{}, false, false, errIvlEntry
 				}
-				return nil, getValExt(content[vpos:]), true, true, nil
+				return nil, getValExt(rem[voff:]), true, true, nil
 			}
-			return content[vpos : vpos+dvl], ExtentRef{}, false, true, nil
+			return rem[voff:end], ExtentRef{}, false, true, nil
 		}
 		if cc > 0 {
-			*kb = buf
 			return nil, ExtentRef{}, false, false, nil
 		}
+		curKeyLen = sh + u
 		l0 += li
-		next = nx
+		rem = rem[end:]
 	}
-	*kb = buf
 	return nil, ExtentRef{}, false, false, nil
 }
 
@@ -431,9 +421,10 @@ func ivlDecodeGroup(c *Config, page []byte, j, lim int, buf []byte, sink func(k,
 	if !within(off, 7, cs, len(content)) {
 		return buf, errIvlEntry
 	}
-	flags := content[off]
-	kl := int(le.Uint16(content[off+1:]))
-	vl := int(le.Uint32(content[off+3:]))
+	rh := content[off : off+7]
+	flags := rh[0]
+	kl := int(le.Uint16(rh[1:3]))
+	vl := int(le.Uint32(rh[3:7]))
 	pos := off + 7
 	if !within(pos, kl, cs, len(content)) {
 		return buf, errIvlEntry
@@ -474,31 +465,32 @@ func ivlDecodeGroup(c *Config, page []byte, j, lim int, buf []byte, sink func(k,
 	if pos+vl > len(content) {
 		return buf, errIvlEntry
 	}
-	next := pos + vl
+	rem := content[pos+vl:]
 	for i := 1; i < cnt; i++ {
-		// next only grows from a bounded start: upper bounds suffice.
-		if next+9 > len(content) {
+		if len(rem) < 9 {
 			return buf, errIvlEntry
 		}
-		dflags := content[next]
-		sh := int(le.Uint16(content[next+1:]))
-		u := int(le.Uint16(content[next+3:]))
-		dvl := int(le.Uint32(content[next+5:]))
-		pos = next + 9 + u
-		if sh > len(buf) || pos+dvl > len(content) { // pos <= lim follows: dvl >= 0
+		hdr := rem[:9]
+		dflags := hdr[0]
+		sh := int(le.Uint16(hdr[1:3]))
+		u := int(le.Uint16(hdr[3:5]))
+		dvl := int(le.Uint32(hdr[5:9]))
+		voff := 9 + u
+		end := voff + dvl
+		if sh > len(buf) || end > len(rem) {
 			return buf, errIvlEntry
 		}
-		buf = append(buf[:sh], content[next+9:pos]...)
+		buf = append(buf[:sh], rem[9:voff]...)
 		if dflags&entryValExt == 0 {
-			sink(buf, content[pos:pos+dvl], nil, nil)
+			sink(buf, rem[voff:end], nil, nil)
 		} else {
-			if pos+valExtSize > len(content) {
+			if voff+valExtSize > len(rem) {
 				return buf, errIvlEntry
 			}
-			veRef := getValExt(content[pos:])
+			veRef := getValExt(rem[voff:])
 			sink(buf, nil, nil, &veRef)
 		}
-		next = pos + dvl
+		rem = rem[end:]
 	}
 	return buf, nil
 }

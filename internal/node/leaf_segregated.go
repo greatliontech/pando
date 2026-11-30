@@ -312,10 +312,12 @@ func segSearchVal(p []byte, flags byte, voff, bound, lo, lim int) (val []byte, v
 }
 
 // Search returns the entry stored under key. The group scan is a
-// skip-scan over the key region: shared lengths against the running
-// lcp(entry, key) decide order without comparing bytes when possible.
-// Hand-flattened per the search profile.
+// zero-copy skip-scan over the key region: shared lengths against the
+// running lcp(entry, key) decide order without reconstructing keys into
+// *kb (tracking curKeyLen := sh + u preserves structural sh > curKeyLen
+// corruption checks). Hand-flattened per the search profile.
 func (l LeafSegregated) Search(c *Config, page []byte, key []byte, kb *[]byte, tc TailCompare) ([]byte, ExtentRef, bool, bool, error) {
+	_ = kb
 	nR, lim, ok := leafTable(c, page)
 	if !ok {
 		return nil, ExtentRef{}, false, false, errSegTable
@@ -347,9 +349,10 @@ func (l LeafSegregated) Search(c *Config, page []byte, key []byte, kb *[]byte, t
 	if !within(off, 5, cs, len(content)) {
 		return nil, ExtentRef{}, false, false, errSegEntry
 	}
-	flags := content[off]
-	kl := int(le.Uint16(content[off+1:]))
-	voff := int(le.Uint16(content[off+3:]))
+	rh := content[off : off+5]
+	flags := rh[0]
+	kl := int(le.Uint16(rh[1:3]))
+	voff := int(le.Uint16(rh[3:5]))
 	if !within(off+5, kl, cs, len(content)) {
 		return nil, ExtentRef{}, false, false, errSegEntry
 	}
@@ -381,36 +384,33 @@ func (l LeafSegregated) Search(c *Config, page []byte, key []byte, kb *[]byte, t
 		// An overflow restart is a singleton: nothing follows it.
 		return nil, ExtentRef{}, false, false, nil
 	}
-	buf := append((*kb)[:0], rk...)
+	curKeyLen := kl
+	rem := content[next:]
 	for i := 1; i < cnt; i++ {
-		// next only grows from a bounded start: upper bounds suffice.
-		if next+7 > len(content) {
-			*kb = buf
+		if len(rem) < 7 {
 			return nil, ExtentRef{}, false, false, errSegEntry
 		}
-		dflags := content[next]
-		sh := int(le.Uint16(content[next+1:]))
-		u := int(le.Uint16(content[next+3:]))
-		vo := int(le.Uint16(content[next+5:]))
-		if sh > len(buf) || next+7+u > len(content) {
-			*kb = buf
+		hdr := rem[:7]
+		dflags := hdr[0]
+		sh := int(le.Uint16(hdr[1:3]))
+		u := int(le.Uint16(hdr[3:5]))
+		vo := int(le.Uint16(hdr[5:7]))
+		end := 7 + u
+		if sh > curKeyLen || end > len(rem) {
 			return nil, ExtentRef{}, false, false, errSegEntry
 		}
-		uns := content[next+7 : next+7+u]
-		nx := next + 7 + u
+		uns := rem[7:end]
+		rem = rem[end:]
 		switch {
 		case sh > l0: // entry < key
-			buf = append(buf[:sh], uns...)
-			next = nx
+			curKeyLen = sh + u
 			continue
 		case sh < l0: // entry > key
-			*kb = buf
 			return nil, ExtentRef{}, false, false, nil
 		}
 		cc, li := compareLCP(uns, key[l0:])
-		buf = append(buf[:sh], uns...)
 		if cc == 0 {
-			*kb = buf
+			nx := len(content) - len(rem)
 			bound, ok := segValBound(c, page, nx, cnt-1-i, j, nR, cs, len(content))
 			if !ok {
 				return nil, ExtentRef{}, false, false, errSegEntry
@@ -422,13 +422,11 @@ func (l LeafSegregated) Search(c *Config, page []byte, key []byte, kb *[]byte, t
 			return val, ve, hasVE, true, nil
 		}
 		if cc > 0 {
-			*kb = buf
 			return nil, ExtentRef{}, false, false, nil
 		}
+		curKeyLen = sh + u
 		l0 += li
-		next = nx
 	}
-	*kb = buf
 	return nil, ExtentRef{}, false, false, nil
 }
 
@@ -475,21 +473,22 @@ func segDecodeGroup(c *Config, page []byte, j, nR, lim int, buf []byte, sink fun
 	if !within(off, 5, cs, len(content)) {
 		return buf, errSegEntry
 	}
-	flags := content[off]
-	kl := int(le.Uint16(content[off+1:]))
-	voff := int(le.Uint16(content[off+3:]))
+	rh := content[off : off+5]
+	flags := rh[0]
+	kl := int(le.Uint16(rh[1:3]))
+	voff := int(le.Uint16(rh[3:5]))
 	if off+5+kl > len(content) {
 		return buf, errSegEntry
 	}
 	buf = append(buf[:0], content[off+5:off+5+kl]...)
-	next := off + 5 + kl
+	rem := content[off+5+kl:]
 	// Lookahead bound: the successor delta's VOff, else the ceiling.
 	bound := groupEnd
 	if cnt > 1 {
-		if next+7 > len(content) {
+		if len(rem) < 7 {
 			return buf, errSegEntry
 		}
-		bound = int(le.Uint16(content[next+5:]))
+		bound = int(le.Uint16(rem[5:7]))
 	}
 	// The inline-value form is the scan's whole cost: its bound is
 	// checked in place; the reference forms route through the helper.
@@ -506,25 +505,26 @@ func segDecodeGroup(c *Config, page []byte, j, nR, lim int, buf []byte, sink fun
 		sink(buf, val, ke, ve)
 	}
 	for i := 1; i < cnt; i++ {
-		// next only grows from a bounded start: upper bounds suffice.
-		if next+7 > len(content) {
+		if len(rem) < 7 {
 			return buf, errSegEntry
 		}
-		dflags := content[next]
-		sh := int(le.Uint16(content[next+1:]))
-		u := int(le.Uint16(content[next+3:]))
-		vo := int(le.Uint16(content[next+5:]))
-		if sh > len(buf) || next+7+u > len(content) {
+		hdr := rem[:7]
+		dflags := hdr[0]
+		sh := int(le.Uint16(hdr[1:3]))
+		u := int(le.Uint16(hdr[3:5]))
+		vo := int(le.Uint16(hdr[5:7]))
+		end := 7 + u
+		if sh > len(buf) || end > len(rem) {
 			return buf, errSegEntry
 		}
-		buf = append(buf[:sh], content[next+7:next+7+u]...)
-		next = next + 7 + u
+		buf = append(buf[:sh], rem[7:end]...)
+		rem = rem[end:]
 		dbound := groupEnd
 		if i < cnt-1 {
-			if next+7 > len(content) {
+			if len(rem) < 7 {
 				return buf, errSegEntry
 			}
-			dbound = int(le.Uint16(content[next+5:]))
+			dbound = int(le.Uint16(rem[5:7]))
 		}
 		if dflags&entryValExt == 0 {
 			if vo < cs || dbound < vo || dbound > len(content) {

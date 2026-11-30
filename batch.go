@@ -217,9 +217,11 @@ func (db *DB) drainClosed() {
 	}
 }
 
-// applyOne runs one closure under a savepoint, converting a panic into
-// a rollback plus re-panic at the caller.
-func (db *DB) applyOne(tx *Tx, u *update, rollback func()) {
+// applyOne runs one closure under an already-captured savepoint (shardSP when
+// sh != nil, or db.saveSP + db.updateDefragSP on the serial path), converting
+// a panic into a rollback plus re-panic at the caller without escaping a
+// rollback closure onto the heap.
+func (db *DB) applyOne(tx *Tx, u *update, sh *pager.Shard, shardSP pager.ShardSavepoint) {
 	ts := tx.snap()
 	defer func() {
 		if r := recover(); r != nil {
@@ -230,7 +232,12 @@ func (db *DB) applyOne(tx *Tx, u *update, rollback func()) {
 			u.err = fmt.Errorf("pando: update rolled back, a mutation failed mid-flight: %w", tx.poisoned)
 		}
 		if u.err != nil {
-			rollback()
+			if sh != nil {
+				sh.RollbackTo(shardSP)
+			} else {
+				db.p.RollbackTo(db.saveSP)
+				db.restoreDefrag(&db.updateDefragSP)
+			}
 			tx.restore(ts)
 			db.stats.updateErrors.Add(1)
 		}
@@ -238,12 +245,21 @@ func (db *DB) applyOne(tx *Tx, u *update, rollback func()) {
 	u.err = u.fn(tx)
 }
 
+func ufRoot(parent []int, x int) int {
+	for parent[x] != x {
+		parent[x] = parent[parent[x]]
+		x = parent[x]
+	}
+	return x
+}
+
 // partitionScoped groups a batch's scoped updates by scope
-// intersection (union-find over tree names): closures naming a common
-// tree share a group and keep arrival order; disjoint groups commute.
-// Returns nil when the batch must run serially — any unscoped update,
-// any checkpoint-only batch, or fewer than two groups.
-func partitionScoped(batch []*update) [][]*update {
+// intersection (union-find over tree names) using committer-confined
+// scratch buffers on db: closures naming a common tree share a group
+// and keep arrival order; disjoint groups commute. Returns nil when
+// the batch must run serially — any unscoped update, any checkpoint-only
+// batch, or fewer than two groups.
+func (db *DB) partitionScoped(batch []*update) [][]*update {
 	if len(batch) < 2 {
 		return nil
 	}
@@ -260,33 +276,34 @@ func partitionScoped(batch []*update) [][]*update {
 	if scopedCount < 2 {
 		return nil
 	}
-	find := map[string]int{} // tree name -> group id
-	parent := []int{}
-	var root func(int) int
-	root = func(x int) int {
-		for parent[x] != x {
-			parent[x] = parent[parent[x]]
-			x = parent[x]
-		}
-		return x
+	if db.partFind == nil {
+		db.partFind = make(map[string]int, 16)
+	} else {
+		clear(db.partFind)
 	}
-	groupOf := make([]int, len(batch))
+	find := db.partFind
+	parent := db.partParent[:0]
+	if cap(db.partGroupOf) < len(batch) {
+		db.partGroupOf = make([]int, len(batch))
+	}
+	groupOf := db.partGroupOf[:len(batch)]
 	for i, u := range batch {
 		if u.checkpoint {
 			groupOf[i] = -1
 			continue
 		}
 		if u.scope == nil {
+			clear(find)
 			return nil
 		}
 		g := -1
 		for _, name := range u.scope {
 			if prev, ok := find[name]; ok {
-				pr := root(prev)
+				pr := ufRoot(parent, prev)
 				if g == -1 {
 					g = pr
-				} else if pr != root(g) {
-					parent[pr] = root(g)
+				} else if gr := ufRoot(parent, g); pr != gr {
+					parent[pr] = gr
 				}
 			}
 		}
@@ -299,30 +316,60 @@ func partitionScoped(batch []*update) [][]*update {
 		}
 		groupOf[i] = g
 	}
-	byRoot := map[int][]*update{}
-	order := []int{}
+	clear(find)
+	db.partParent = parent[:0]
+
+	if cap(db.partSlot) < len(parent) {
+		db.partSlot = make([]int, len(parent))
+	}
+	slot := db.partSlot[:len(parent)]
+	for i := range slot {
+		slot[i] = -1
+	}
+	nGroups := 0
 	for i, u := range batch {
 		if groupOf[i] < 0 {
 			continue
 		}
-		r := root(groupOf[i])
-		if _, ok := byRoot[r]; !ok {
-			order = append(order, r)
+		r := ufRoot(parent, groupOf[i])
+		idx := slot[r]
+		if idx < 0 {
+			idx = nGroups
+			slot[r] = idx
+			nGroups++
+			if idx < cap(db.partGroups) {
+				db.partGroups = db.partGroups[:nGroups]
+				db.partGroups[idx] = db.partGroups[idx][:0]
+			} else {
+				db.partGroups = append(db.partGroups, nil)
+			}
 		}
-		byRoot[r] = append(byRoot[r], u)
+		db.partGroups[idx] = append(db.partGroups[idx], u)
 	}
-	if len(order) < 2 {
+	if nGroups < 2 {
+		for i := 0; i < nGroups; i++ {
+			clear(db.partGroups[i])
+			db.partGroups[i] = db.partGroups[i][:0]
+		}
 		return nil
 	}
-	groups := make([][]*update, 0, len(order))
-	for _, r := range order {
-		groups = append(groups, byRoot[r])
-	}
-	return groups
+	return db.partGroups[:nGroups]
 }
 
-// applyParallel fans a partitioned batch's groups over worker
-// goroutines: each group applies its closures serially against its
+func (db *DB) runShardGroup(g []*update, sh *pager.Shard, gtx *Tx) {
+	var sp pager.ShardSavepoint
+	for _, u := range g {
+		db.stats.updates.Add(1)
+		gtx.setScope(u.scope)
+		sh.SaveInto(&sp)
+		db.applyOne(gtx, u, sh, sp)
+		gtx.clearScope()
+	}
+}
+
+// applyParallel fans a partitioned batch's groups across n-1 worker
+// goroutines while executing groups[0] inline on the committer
+// goroutine: each group applies its closures serially against its
 // own pager shard and scoped transaction, then the leader folds every
 // shard into the open batch and replays the groups' registry intents.
 func (db *DB) applyParallel(leader *Tx, groups [][]*update) error {
@@ -336,23 +383,20 @@ func (db *DB) applyParallel(leader *Tx, groups [][]*update) error {
 	}
 	txs := db.groupActive[:n]
 	regRoot, seq := leader.regRoot, leader.seq
-	var wg sync.WaitGroup
-	for i, g := range groups {
+	for i := 0; i < n; i++ {
 		sh := db.p.NewShard()
-		gtx := db.acquireGroupTx(sh, regRoot, seq)
-		shards[i], txs[i] = sh, gtx
-		wg.Add(1)
+		shards[i] = sh
+		txs[i] = db.acquireGroupTx(sh, regRoot, seq)
+	}
+	var wg sync.WaitGroup
+	wg.Add(n - 1)
+	for i := 1; i < n; i++ {
 		go func(g []*update, sh *pager.Shard, gtx *Tx) {
 			defer wg.Done()
-			for _, u := range g {
-				db.stats.updates.Add(1)
-				gtx.setScope(u.scope)
-				sp := sh.Save()
-				db.applyOne(gtx, u, func() { sh.RollbackTo(sp) })
-				gtx.clearScope()
-			}
-		}(g, sh, gtx)
+			db.runShardGroup(g, sh, gtx)
+		}(groups[i], shards[i], txs[i])
 	}
+	db.runShardGroup(groups[0], shards[0], txs[0])
 	wg.Wait()
 	var foldErr error
 	for i := range groups {
@@ -362,6 +406,8 @@ func (db *DB) applyParallel(leader *Tx, groups [][]*update) error {
 		}
 		db.releaseGroupTx(txs[i])
 		shards[i], txs[i] = nil, nil
+		clear(groups[i])
+		groups[i] = groups[i][:0]
 	}
 	return foldErr
 }
@@ -387,15 +433,14 @@ func (db *DB) runBatch(batch []*update) {
 		return
 	}
 	if db.coord != nil {
-		releaseWriter, werr := db.coord.AcquireWriter(context.Background(), db.closing)
-		if werr != nil {
+		if werr := db.coord.AcquireWriterDirect(context.Background(), db.closing); werr != nil {
 			if errors.Is(werr, pager.ErrCoordinatorClosed) {
 				werr = ErrClosed
 			}
 			db.failBatch(batch, werr)
 			return
 		}
-		defer releaseWriter()
+		defer db.coord.ReleaseWriter()
 
 		adopted, serr := db.p.SyncFromDiskForWrite(&db.committed)
 		if serr != nil {
@@ -422,9 +467,9 @@ func (db *DB) runBatch(batch []*update) {
 			ckpt = true
 		}
 	}
-	batchDefrag := db.saveDefrag()
+	db.saveDefragInto(&db.batchDefragSP)
 	var commitErr error
-	if groups := partitionScoped(batch); groups != nil {
+	if groups := db.partitionScoped(batch); groups != nil {
 		db.stats.parallelBatches.Add(1)
 		commitErr = db.applyParallel(tx, groups)
 	} else {
@@ -436,12 +481,9 @@ func (db *DB) runBatch(batch []*update) {
 			if u.scope != nil {
 				tx.setScope(u.scope)
 			}
-			sp := db.p.Save()
-			dsp := db.saveDefrag()
-			db.applyOne(tx, u, func() {
-				db.p.RollbackTo(sp)
-				db.restoreDefrag(dsp)
-			})
+			db.p.SaveInto(&db.saveSP)
+			db.saveDefragInto(&db.updateDefragSP)
+			db.applyOne(tx, u, nil, pager.ShardSavepoint{})
 			tx.clearScope()
 		}
 	}
@@ -468,7 +510,7 @@ func (db *DB) runBatch(batch []*update) {
 		db.stats.syncNanos.Add(uint64(time.Since(t1)))
 		if commitErr != nil {
 			db.p.Abort()
-			db.restoreDefrag(batchDefrag)
+			db.restoreDefrag(&db.batchDefragSP)
 			if db.p.Faulted() != nil {
 				db.notifyFaultWaiters()
 			}

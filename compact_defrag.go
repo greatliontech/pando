@@ -184,18 +184,21 @@ type defragSavepoint struct {
 	rot        int
 }
 
-func (db *DB) saveDefrag() defragSavepoint {
-	sp := defragSavepoint{rot: db.defragRot}
-	if db.defrag != nil {
-		sp.hasCircuit = true
-		sp.circuit = *db.defrag
-		sp.circuit.windows = slices.Clone(db.defrag.windows)
-		sp.circuit.resume = slices.Clone(db.defrag.resume)
+func (db *DB) saveDefragInto(sp *defragSavepoint) {
+	sp.rot = db.defragRot
+	if db.defrag == nil {
+		sp.hasCircuit = false
+		return
 	}
-	return sp
+	sp.hasCircuit = true
+	wins := append(sp.circuit.windows[:0], db.defrag.windows...)
+	res := append(sp.circuit.resume[:0], db.defrag.resume...)
+	sp.circuit = *db.defrag
+	sp.circuit.windows = wins
+	sp.circuit.resume = res
 }
 
-func (db *DB) restoreDefrag(sp defragSavepoint) {
+func (db *DB) restoreDefrag(sp *defragSavepoint) {
 	db.defragRot = sp.rot
 	if !sp.hasCircuit {
 		if db.defrag != nil {
@@ -205,11 +208,13 @@ func (db *DB) restoreDefrag(sp defragSavepoint) {
 		return
 	}
 	if db.defrag == nil {
-		c := sp.circuit
-		db.defrag = &c
-	} else {
-		*db.defrag = sp.circuit
+		db.defrag = &defragCircuit{}
 	}
+	wins := append(db.defrag.windows[:0], sp.circuit.windows...)
+	res := append(db.defrag.resume[:0], sp.circuit.resume...)
+	*db.defrag = sp.circuit
+	db.defrag.windows = wins
+	db.defrag.resume = res
 	db.p.SetCircuitExclusions(db.defrag.windows)
 }
 
@@ -273,7 +278,7 @@ func (db *DB) defragStep(budget int, cadenced, accelerated bool) (DefragReport, 
 			}
 		}
 		if db.defrag == nil {
-			wins := db.p.DefragTargets(budget, defragWindowsPerCircuit)
+			wins := db.p.DefragTargetsScratch(budget, defragWindowsPerCircuit)
 			if len(wins) == 0 {
 				if cadenced {
 					db.sched.accelQuota = 0

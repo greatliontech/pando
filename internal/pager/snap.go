@@ -52,6 +52,7 @@ type Snap struct {
 	// cadence spans every view of this open, and their internals are
 	// safe for concurrent readers.
 	pv, rv *verifiedSet
+	p      *Pager
 }
 
 // pinStripes is the pin-counter stripe count; a power of two so the
@@ -119,6 +120,7 @@ func (p *Pager) newSnapForMeta(m file.Meta) *Snap {
 		plainCache: p.plainCache,
 		pv:         &p.pageVerified,
 		rv:         &p.runVerified,
+		p:          p,
 		prefetch:   p.prefetchFunc(),
 	}
 }
@@ -157,6 +159,9 @@ func (p *Pager) snapshotPublish(dst *atomic.Pointer[Snap], hook func(*Snap)) *Sn
 		if dst != nil {
 			dst.Store(s)
 		}
+		if p.coord != nil {
+			p.coord.observedSeqAtomic.Store(p.coord.observedSeq)
+		}
 		if hook != nil {
 			hook(s)
 		}
@@ -166,6 +171,9 @@ func (p *Pager) snapshotPublish(dst *atomic.Pointer[Snap], hook func(*Snap)) *Sn
 	p.snaps = append(p.snaps, s)
 	if dst != nil {
 		dst.Store(s)
+	}
+	if p.coord != nil {
+		p.coord.observedSeqAtomic.Store(p.coord.observedSeq)
 	}
 	if hook != nil {
 		hook(s)
@@ -427,9 +435,9 @@ func (s *Snap) ScrubFrame(first node.UnitID, n int) error {
 			return errUnreadable("scrub", first, n)
 		}
 		if len(raw) <= node.MaxPageSize {
-			sb := getScrubBuf()
+			sb := s.p.getScrubBuf()
 			err := s.cipher.OpenFrame(sb.b[:len(raw)], raw, uint64(first), uint32(n))
-			putScrubBuf(sb, len(raw))
+			s.p.putScrubBuf(sb, len(raw))
 			if err != nil {
 				return fmt.Errorf("%w: frame %d", ErrPageDigest, first)
 			}
@@ -477,8 +485,8 @@ func (s *Snap) ScrubRun(head node.UnitID, pages int) error {
 		return errUnreadable("scrub", head, pages)
 	}
 	if s.cipher != nil {
-		hb := getScrubBuf()
-		defer putScrubBuf(hb, UnitSize)
+		hb := s.p.getScrubBuf()
+		defer s.p.putScrubBuf(hb, UnitSize)
 		if err := s.cipher.OpenFrame(hb.b[:UnitSize], b[:UnitSize], uint64(head), 1); err != nil {
 			return fmt.Errorf("%w: frame %d (overflow head)", ErrPageDigest, head)
 		}
@@ -490,9 +498,9 @@ func (s *Snap) ScrubRun(head node.UnitID, pages int) error {
 			bodyBytes := followers * UnitSize
 			auth := hb.b[node.ExtentBodyAuthOff : node.ExtentBodyAuthOff+file.AEADOverhead]
 			if bodyBytes <= node.MaxPageSize {
-				fb := getScrubBuf()
+				fb := s.p.getScrubBuf()
 				err := s.cipher.OpenOverflowBody(fb.b[:bodyBytes:bodyBytes+file.TagSize], b[UnitSize:], auth, uint64(head+1), uint32(followers))
-				putScrubBuf(fb, bodyBytes+file.TagSize)
+				s.p.putScrubBuf(fb, bodyBytes+file.TagSize)
 				if err != nil {
 					return fmt.Errorf("run %d: %w", head, node.ErrExtentRunDigest)
 				}

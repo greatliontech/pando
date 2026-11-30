@@ -216,7 +216,7 @@ type Pager struct {
 	extraSlabs     [][]byte              // bounded cache of recycled non-power-of-two / >16-unit slab buffers
 	extraSlabBytes int
 	shardPool      []*Shard      // recycled parallel-apply shards (committer-confined)
-	commitIDs      []node.UnitID // reusable sorted writeback unit-id scratch
+	dirtyIDs       []node.UnitID // reusable sorted writeback unit-id scratch
 
 	// batchAllocs records every allocation of the open batch in order —
 	// the only allocation record valid under reuse, where allocated ids
@@ -337,9 +337,10 @@ type Pager struct {
 	// invalidated at compose): one epoch-list scan per batch instead
 	// of one per considered entry per allocation.
 	gateValid      bool
+	hasPendingRPL  bool
 	gateAnchor     uint64
 	gatePins       []uint64
-	pendingRPL     *rplUpdate
+	pendingRPL     rplUpdate
 	rplNext        []rplSeg
 	rplTailBuf     [2][]rplEntry
 	rplTailIdx     int
@@ -349,6 +350,7 @@ type Pager struct {
 	rplBatch       []rplEntry
 	rplEntries     []rplEntry
 	defragCounts   []int
+	defragTargets  []node.UnitRange
 	slotBuf        [file.EncryptedSlotSize]byte
 	quarantined    atomic.Uint64 // lock-free mirror of qCount for Stats/maintTick
 	quarantineMu   sync.Mutex
@@ -453,6 +455,7 @@ type Pager struct {
 
 	cipher       *file.Cipher
 	plainCache   *plainCache
+	scrubPool    sync.Pool
 	commitAllocs []batchAlloc           // reusable sorted encrypted writeback run scratch
 	encBuf       []byte                 // reusable encrypted frame/run staging buffer
 	shrinkMu     shrinkLock             // 0-byte no-op off Windows; placed before headPlain to avoid tail zero-size padding
@@ -1334,34 +1337,46 @@ type Savepoint struct {
 // it. The free pool and the log-consumption cursor are captured by
 // value: a rollback un-pulls what the rolled-back work pulled.
 func (p *Pager) Save() Savepoint {
-	sp := Savepoint{
-		hw: p.highWater, slabLen: len(p.slab), retLen: len(p.retired),
-		extLen: len(p.extHeads), allocLen: len(p.batchAllocs),
-		curSeg: p.cursorSeg, curEnt: p.cursorEnt,
-		// The pool is captured RAW — slice plus invariant metadata,
-		// restored verbatim. Normalizing here re-ran the full O(pool)
-		// pass once per update (the serial group-commit loop Saves per
-		// update, and each intervening serve re-dirties), the very
-		// cost the lazy serving invariant exists to kill; a raw copy
-		// is exact because the metadata travels with it.
-		pool:   append([]freeRun(nil), p.freePool...),
-		poolLo: p.poolLo, poolSorted: p.poolSorted,
-		poolDirtyN: p.poolDirtyN, poolDeadN: p.poolDeadN,
-		poolMaxRun: p.poolMaxRun,
-		frozen:     p.frozen,
-		blockedLen: len(p.blocked), blockedUse: p.blockedUsed,
-		// pendingMk is append-only within a batch, so a length capture
-		// is exact — no by-value copy needed (contrast packed below).
-		mkLen: len(p.pendingMk),
-		// By value, like pool: strikes only DROP entries, so within a
-		// batch len(p.packed) can fall below any recorded watermark —
-		// a length-based truncation would re-extend over the
-		// compacted array, resurrecting stale duplicates.
-		packed: append([]node.UnitRange(nil), p.packed...),
-	}
+	var sp Savepoint
+	p.SaveInto(&sp)
+	return sp
+}
+
+// SaveInto opens a savepoint into *sp, reusing sp's slice backing arrays.
+// Callers nesting multiple live savepoints must use distinct Savepoint values.
+func (p *Pager) SaveInto(sp *Savepoint) {
+	sp.hw = p.highWater
+	sp.slabLen = len(p.slab)
+	sp.retLen = len(p.retired)
+	sp.extLen = len(p.extHeads)
+	sp.allocLen = len(p.batchAllocs)
+	sp.curSeg = p.cursorSeg
+	sp.curEnt = p.cursorEnt
+	// The pool is captured RAW — slice plus invariant metadata,
+	// restored verbatim. Normalizing here re-ran the full O(pool)
+	// pass once per update (the serial group-commit loop Saves per
+	// update, and each intervening serve re-dirties), the very
+	// cost the lazy serving invariant exists to kill; a raw copy
+	// is exact because the metadata travels with it.
+	sp.pool = append(sp.pool[:0], p.freePool...)
+	sp.poolLo = p.poolLo
+	sp.poolSorted = p.poolSorted
+	sp.poolDirtyN = p.poolDirtyN
+	sp.poolDeadN = p.poolDeadN
+	sp.poolMaxRun = p.poolMaxRun
+	sp.frozen = p.frozen
+	sp.blockedLen = len(p.blocked)
+	sp.blockedUse = p.blockedUsed
+	// pendingMk is append-only within a batch, so a length capture
+	// is exact — no by-value copy needed (contrast packed below).
+	sp.mkLen = len(p.pendingMk)
+	// By value, like pool: strikes only DROP entries, so within a
+	// batch len(p.packed) can fall below any recorded watermark —
+	// a length-based truncation would re-extend over the
+	// compacted array, resurrecting stale duplicates.
+	sp.packed = append(sp.packed[:0], p.packed...)
 	p.frozen = p.highWater
 	clear(p.sinceReused)
-	return sp
 }
 
 // RollbackTo discards everything allocated after sp: dirty pages, runs,
@@ -1428,7 +1443,7 @@ func (p *Pager) RollbackTo(sp Savepoint) {
 	// Un-suppression restores candidates and the cursor rewinds, so
 	// the memoized pass no longer covers the domain.
 	p.scanValid = false
-	p.packed = sp.packed
+	p.packed = append(p.packed[:0], sp.packed...)
 	p.highWater = sp.hw
 	p.frozen = sp.frozen
 }
@@ -1502,13 +1517,13 @@ func (p *Pager) Commit(root node.UnitID) error {
 		// keeps it converging.
 		p.doRelease()
 	}
-	if p.pendingRPL == nil {
+	if !p.hasPendingRPL {
 		// Composed once per batch, before the grow (segments raise the
 		// frontier) and memoized: a retried Commit must reuse the same
 		// segments, not allocate another set. The memo assumes retry
 		// without further mutation — the caller's contract.
-		u := p.composeRPL(p.meta.Seq + 1)
-		p.pendingRPL = &u
+		p.pendingRPL = p.composeRPL(p.meta.Seq + 1)
+		p.hasPendingRPL = true
 	}
 	if uint64(p.highWater) > uint64(p.maxSize/UnitSize) {
 		return fmt.Errorf("%w: the batch's frontier (%d pages) exceeds MaxSize %d", ErrMaxSize, p.highWater, p.maxSize)
@@ -1542,12 +1557,15 @@ func (p *Pager) Commit(root node.UnitID) error {
 		// Ordered writeback: deterministic I/O schedules make crash-sweep
 		// failures replayable (map iteration order would vary the torn page
 		// per schedule index run to run).
-		ids := p.commitIDs[:0]
+		if cap(p.dirtyIDs) < len(p.dirty) {
+			p.dirtyIDs = make([]node.UnitID, 0, len(p.dirty))
+		}
+		ids := p.dirtyIDs[:0]
 		for id := range p.dirty {
 			ids = append(ids, id)
 		}
 		slices.Sort(ids)
-		p.commitIDs = ids[:0]
+		p.dirtyIDs = ids[:0]
 		for i := 0; i < len(ids); {
 			id := ids[i]
 			if _, w := p.winPages[id]; w {
@@ -1592,7 +1610,7 @@ func (p *Pager) Commit(root node.UnitID) error {
 		m.Flags &^= file.FlagLeakPending
 	}
 	p.leakMark = leakMarkKeep
-	u := p.pendingRPL
+	u := &p.pendingRPL
 	m.RPLHead = u.head
 	m.RPLTail = u.tail
 	m.RPLHeadSkip = u.headSkip
@@ -2494,7 +2512,8 @@ func (p *Pager) recycle() {
 	clear(p.sinceReused)
 	clear(p.winPages)
 	p.gateValid = false
-	p.pendingRPL = nil
+	p.hasPendingRPL = false
+	p.pendingRPL = rplUpdate{}
 	p.frozen = p.highWater
 }
 
@@ -2564,7 +2583,7 @@ func (p *Pager) Abort() {
 	p.pendingMk = p.pendingMk[:0]
 	// The ledger is batch-scoped like every other maintenance intent:
 	// a failed batch's marks and strikes both roll back.
-	p.packed = append(p.packed[:0:0], p.packedStable...)
+	p.packed = append(p.packed[:0], p.packedStable...)
 	p.resetCursor()
 	p.recycle()
 }

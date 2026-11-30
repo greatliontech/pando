@@ -1962,3 +1962,65 @@ func TestCrossProcessIntraHandleAndPeerConcurrentRaceMatrix(t *testing.T) {
 		}
 	})
 }
+
+// TestCrossProcessWaitCommitWakesDuringActiveViewOnClose verifies that a parked
+// CrossProcess DB.WaitCommit wakes immediately with ErrClosed as soon as
+// DB.Close begins (inside stripedCloseGate.shut's pre-drain callback), even
+// while an active DB.View holds a stripe read lock and awaits that WaitCommit
+// goroutine's exit before returning.
+func TestCrossProcessWaitCommitWakesDuringActiveViewOnClose(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "wait-active-view-close.pando")
+	db, err := Create(path, Options{
+		CrossProcess: &CrossProcessOptions{
+			MaxReaders:    8,
+			RetryInterval: 50 * time.Millisecond,
+		},
+	}, func(tx *Tx) error {
+		_, err := tx.CreateTree("kv", TreeConfig{})
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	viewEntered := make(chan struct{})
+	waitRes := make(chan error, 1)
+	viewRes := make(chan error, 1)
+
+	go func() {
+		viewRes <- db.View(func(tx *Tx) error {
+			close(viewEntered)
+			select {
+			case werr := <-waitRes:
+				if !errors.Is(werr, ErrClosed) {
+					return fmt.Errorf("WaitCommit returned %v, want ErrClosed", werr)
+				}
+				return nil
+			case <-time.After(500 * time.Millisecond):
+				return fmt.Errorf("WaitCommit did not wake during active View after Close began")
+			}
+		})
+	}()
+
+	<-viewEntered
+	go func() {
+		_, werr := db.WaitCommit(context.Background(), 1)
+		waitRes <- werr
+	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for db.coord.Waiters() < 1 {
+		if time.Now().After(deadline) {
+			_ = db.Close()
+			t.Fatal("timed out waiting for WaitCommit to park")
+		}
+		runtime.Gosched()
+	}
+
+	if cerr := db.Close(); cerr != nil {
+		t.Fatalf("Close: %v", cerr)
+	}
+	if verr := <-viewRes; verr != nil {
+		t.Fatal(verr)
+	}
+}

@@ -300,3 +300,249 @@ func TestHintBoundsSplitReland(t *testing.T) {
 		}
 	}
 }
+
+// TestCursorDirectionSwitchOracle verifies incremental Prev() <-> Next()
+// reversals across restart-group transitions, leaf boundaries, sidecar
+// message runs, delete tombstones, and suffix-disjoint leaf subtrees
+// whose ancestor branch buffers carry matching keys, both with and
+// without SetSuffixBounds across SuffixWidth in {0, 4, 8, 13}.
+func TestCursorDirectionSwitchOracle(t *testing.T) {
+	for _, w := range []int{0, 4, 8, 13} {
+		for _, lc := range allTreeLayouts() {
+			t.Run(fmt.Sprintf("w%d/%s", w, lc.name), func(t *testing.T) {
+				cfg := node.Config{
+					PageSize:    4096,
+					GroupTarget: 4, // small groups force frequent cross-group transitions
+					SuffixWidth: w,
+					SpillDepth:  1,
+					BufferFence: true,
+				}
+				m := newMemPager()
+				tr := NewWriter(cfg, lc.leaf, lc.branch, 0, m, nil)
+				model := make(map[string]string)
+
+				mkKey := func(logical int, tag byte, ver byte) []byte {
+					base := []byte(fmt.Sprintf("item/%04d/", logical))
+					if w == 0 {
+						return append(base, fmt.Sprintf("%02x-%02x", tag, ver)...)
+					}
+					sfx := make([]byte, w)
+					sfx[0] = tag
+					sfx[w-1] = ver
+					return append(base, sfx...)
+				}
+
+				// Base load: 600 keys with tag=0x10 (outside [0x40, 0x60]) and
+				// scattered clusters with tag=0x50 (inside [0x40, 0x60]), so
+				// whole leaf subtrees have disjoint page SuffixBounds while
+				// subsequent buffered writes inject matching 0x50 keys into
+				// ancestor branch buffers above those disjoint leaves.
+				for i := 0; i < 600; i++ {
+					tag := byte(0x10)
+					if (i >= 80 && i < 110) || (i >= 320 && i < 345) {
+						tag = 0x50
+					}
+					k := mkKey(i, tag, byte(i%7))
+					v := fmt.Sprintf("base-%d", i)
+					if err := tr.Put(k, []byte(v)); err != nil {
+						t.Fatal(err)
+					}
+					model[string(k)] = v
+				}
+				m.commitAll()
+
+				// Apply buffered Put updates, new matching keys in suffix-disjoint
+				// leaf ranges, and Delete tombstones (both matching and non-matching).
+				tr = NewWriter(cfg, lc.leaf, lc.branch, tr.Root(), m, nil)
+				rng := rand.New(rand.NewPCG(uint64(101+w), 202))
+				for step := 0; step < 260; step++ {
+					idx := rng.IntN(620)
+					var tag byte
+					switch step % 4 {
+					case 0, 1:
+						tag = 0x50
+					case 2:
+						tag = 0x10
+					default:
+						tag = 0x90
+					}
+					k := mkKey(idx, tag, byte(step%5))
+					if step%3 == 0 {
+						if _, err := tr.Delete(k); err != nil {
+							t.Fatal(err)
+						}
+						delete(model, string(k))
+					} else {
+						v := fmt.Sprintf("upd-%d", step)
+						if err := tr.Put(k, []byte(v)); err != nil {
+							t.Fatal(err)
+						}
+						model[string(k)] = v
+					}
+				}
+				m.commitAll()
+				rd := NewReader(cfg, lc.leaf, lc.branch, tr.Root(), m)
+
+				type kv struct{ k, v string }
+				verifyMode := func(lo, hi []byte) {
+					var want []kv
+					for k, v := range model {
+						if lo != nil || hi != nil {
+							if len(k) < w {
+								continue
+							}
+							s := []byte(k[len(k)-w:])
+							if lo != nil && bytes.Compare(s, lo) < 0 {
+								continue
+							}
+							if hi != nil && bytes.Compare(s, hi) > 0 {
+								continue
+							}
+						}
+						want = append(want, kv{k, v})
+					}
+					for i := 1; i < len(want); i++ {
+						for j := i; j > 0 && want[j].k < want[j-1].k; j-- {
+							want[j], want[j-1] = want[j-1], want[j]
+						}
+					}
+
+					c := rd.Cursor()
+					if lo != nil || hi != nil {
+						c.SetSuffixBounds(lo, hi)
+					}
+					if len(want) == 0 {
+						if c.First() || c.Last() || c.Err() != nil {
+							t.Fatalf("empty want failed: err=%v", c.Err())
+						}
+						return
+					}
+
+					assertPos := func(pos int, op string) {
+						t.Helper()
+						if c.Err() != nil {
+							t.Fatalf("%s at %d: unexpected err=%v", op, pos, c.Err())
+						}
+						if pos < 0 || pos >= len(want) {
+							if c.Valid() {
+								t.Fatalf("%s at %d: Valid()=true key=%x, want invalid", op, pos, c.Key())
+							}
+							return
+						}
+						if !c.Valid() || string(c.Key()) != want[pos].k {
+							t.Fatalf("%s at %d: got valid=%v key=%x, want %x", op, pos, c.Valid(), c.Key(), []byte(want[pos].k))
+						}
+						val, err := c.Value()
+						if err != nil || string(val) != want[pos].v {
+							t.Fatalf("%s at %d: got val=(%q,%v), want %q", op, pos, val, err, want[pos].v)
+						}
+					}
+
+					// 1. Full reverse scan with periodic Prev -> Next -> Prev zig-zag.
+					pos := len(want) - 1
+					if !c.Last() {
+						t.Fatalf("Last()=false err=%v", c.Err())
+					}
+					assertPos(pos, "Last")
+					for pos > 0 {
+						if !c.Prev() {
+							t.Fatalf("Prev from %d returned false (err=%v)", pos, c.Err())
+						}
+						pos--
+						assertPos(pos, "Prev")
+						if pos%5 == 0 && pos+1 < len(want) {
+							if !c.Next() {
+								t.Fatalf("zig Next from %d returned false (err=%v)", pos, c.Err())
+							}
+							pos++
+							assertPos(pos, "ZigNext")
+							if !c.Prev() {
+								t.Fatalf("zag Prev from %d returned false (err=%v)", pos, c.Err())
+							}
+							pos--
+							assertPos(pos, "ZagPrev")
+						}
+					}
+					if c.Prev() {
+						t.Fatalf("Prev past start succeeded at key=%x", c.Key())
+					}
+					assertPos(-1, "PrevPastStart")
+
+					// 2. Random SeekGE / SeekLT + multi-step random Next/Prev walk.
+					for trial := 0; trial < 80; trial++ {
+						target := rng.IntN(len(want))
+						probe := []byte(want[target].k)
+						if trial%2 == 0 {
+							ok := c.SeekGE(probe)
+							if !ok {
+								t.Fatalf("SeekGE(%x) false", probe)
+							}
+							pos = target
+							assertPos(pos, "SeekGE")
+						} else if target > 0 {
+							ok := c.SeekLT(probe)
+							if !ok {
+								t.Fatalf("SeekLT(%x) false", probe)
+							}
+							pos = target - 1
+							assertPos(pos, "SeekLT")
+						} else {
+							continue
+						}
+						for hop := 0; hop < 12; hop++ {
+							if rng.IntN(2) == 0 {
+								ok := c.Next()
+								pos++
+								if pos >= len(want) {
+									if ok {
+										t.Fatalf("Next past end succeeded")
+									}
+									assertPos(pos, "NextEnd")
+									break
+								}
+								if !ok {
+									t.Fatalf("Next at %d false (err=%v)", pos, c.Err())
+								}
+								assertPos(pos, "RandNext")
+							} else {
+								ok := c.Prev()
+								pos--
+								if pos < 0 {
+									if ok {
+										t.Fatalf("Prev past start succeeded")
+									}
+									assertPos(pos, "PrevStart")
+									break
+								}
+								if !ok {
+									t.Fatalf("Prev at %d false (err=%v)", pos, c.Err())
+								}
+								assertPos(pos, "RandPrev")
+							}
+						}
+					}
+				}
+
+				// Unfiltered mode.
+				verifyMode(nil, nil)
+				if w > 0 {
+					lo, hi := make([]byte, w), make([]byte, w)
+					lo[0] = 0x40
+					hi[0] = 0x60
+					for i := 1; i < w; i++ {
+						hi[i] = 0xff
+					}
+					verifyMode(lo, hi)
+					// Open-ended min-only and max-only bounds (including tie in leading 8B when w > 8).
+					loTie, hiTie := make([]byte, w), make([]byte, w)
+					loTie[0], hiTie[0] = 0x50, 0x50
+					loTie[w-1] = 1
+					hiTie[w-1] = 4
+					verifyMode(loTie, hiTie)
+					verifyMode(lo, nil)
+					verifyMode(nil, hi)
+				}
+			})
+		}
+	}
+}

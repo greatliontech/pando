@@ -119,6 +119,23 @@ func (p *Pager) DefragTargets(window, m int) []node.UnitRange {
 	return ws
 }
 
+// DefragTargetsScratch is DefragTargets backed by committer-owned scratch
+// storage on p (valid until the next DefragTargetsScratch call on p).
+func (p *Pager) DefragTargetsScratch(window, m int) []node.UnitRange {
+	if m <= 0 {
+		return nil
+	}
+	var dst []node.UnitRange
+	if p.defragTargets != nil {
+		dst = p.defragTargets[:0]
+	}
+	ws, _ := p.defragTargetsInto(dst, window, m)
+	if ws != nil {
+		p.defragTargets = ws[:0]
+	}
+	return ws
+}
+
 // defragTargetsInto selects up to m pack-worthy aligned windows in
 // deterministic (count desc, window asc) order over p.defragCounts, returning
 // the selected ranges and the first selected window's reclaimable count.
@@ -160,6 +177,9 @@ func (p *Pager) defragTargetsInto(dst []node.UnitRange, window, m int) ([]node.U
 		external -= bestN + live
 		if len(out) == 0 {
 			firstFree = bestN
+			if out == nil {
+				out = make([]node.UnitRange, 0, min(m, fullWins))
+			}
 		}
 		bw := node.UnitID(bestW)
 		out = append(out, node.UnitRange{Lo: bw * w, Hi: bw*w + w})

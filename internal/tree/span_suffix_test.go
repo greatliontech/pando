@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -805,13 +806,17 @@ func BenchmarkEstimateSpan(b *testing.B) {
 			_, rd, keys := benchTree(b, lc, 100_000, nil)
 			lo := keys[len(keys)/4]
 			hi := keys[3*len(keys)/4]
-			b.ResetTimer()
+			var sink float64
 			b.ReportAllocs()
+			b.ResetTimer()
 			for b.Loop() {
-				if _, err := rd.EstimateSpan(lo, hi); err != nil {
+				n, err := rd.EstimateSpan(lo, hi)
+				if err != nil {
 					b.Fatal(err)
 				}
+				sink += n
 			}
+			runtime.KeepAlive(sink)
 		})
 	}
 }
@@ -843,42 +848,51 @@ func BenchmarkSuffixScan(b *testing.B) {
 			lo[0] = 0xF0
 			b.Run("filtered", func(b *testing.B) {
 				c := rd.Cursor()
-				b.ResetTimer()
+				c.SetSuffixBounds(lo, hi)
+				if c.Err() != nil {
+					b.Fatal(c.Err())
+				}
+				var sink int
 				b.ReportAllocs()
+				b.ResetTimer()
 				for b.Loop() {
-					c.Reset(rd)
-					c.SetSuffixBounds(lo, hi)
 					n := 0
 					for ok := c.First(); ok; ok = c.Next() {
 						n++
+						sink += len(c.Key())
 					}
 					if n != 100 || c.Err() != nil {
 						b.Fatalf("n=%d err=%v", n, c.Err())
 					}
 				}
+				runtime.KeepAlive(sink)
 			})
 			b.Run("filtered-reverse", func(b *testing.B) {
 				c := rd.Cursor()
-				b.ResetTimer()
+				c.SetSuffixBounds(lo, hi)
+				if c.Err() != nil {
+					b.Fatal(c.Err())
+				}
+				var sink int
 				b.ReportAllocs()
+				b.ResetTimer()
 				for b.Loop() {
-					c.Reset(rd)
-					c.SetSuffixBounds(lo, hi)
 					n := 0
 					for ok := c.Last(); ok; ok = c.Prev() {
 						n++
+						sink += len(c.Key())
 					}
 					if n != 100 || c.Err() != nil {
 						b.Fatalf("n=%d err=%v", n, c.Err())
 					}
 				}
+				runtime.KeepAlive(sink)
 			})
 			b.Run("full-scan", func(b *testing.B) {
 				c := rd.Cursor()
-				b.ResetTimer()
 				b.ReportAllocs()
+				b.ResetTimer()
 				for b.Loop() {
-					c.Reset(rd)
 					n := 0
 					for ok := c.First(); ok; ok = c.Next() {
 						k := c.Key()
@@ -890,6 +904,183 @@ func BenchmarkSuffixScan(b *testing.B) {
 						b.Fatalf("n=%d err=%v", n, c.Err())
 					}
 				}
+			})
+		})
+	}
+}
+
+// BenchmarkSuffixBoundsSelectivity measures SetSuffixBounds scan selectivity
+// (0pct-root-skip, 0.25pct-selective, 100pct-dense, reverse-0.25pct,
+// reverse-100pct) across ivl-plain, seg-segb, ivl-buf, and seg-buf.
+//
+//gofresh:pure
+func BenchmarkSuffixBoundsSelectivity(b *testing.B) {
+	const (
+		w      = 12
+		totalN = 40_000
+	)
+	layouts := []layoutCase{
+		{"ivl-plain", node.LeafInterleaved{}, node.BranchPlain{}},
+		{"seg-segb", node.LeafSegregated{}, node.BranchSegregated{}},
+		{"ivl-buf", node.LeafInterleaved{}, node.BranchBuffered{}},
+		{"seg-buf", node.LeafSegregated{}, node.BranchBuffered{}},
+	}
+	val := bytes.Repeat([]byte("S"), 48)
+	mkKey := func(i int) []byte {
+		sfx := make([]byte, w)
+		switch {
+		case i >= 19_900 && i < 20_000:
+			sfx[0] = 0x50
+		case i < 19_900:
+			sfx[0] = 0x10
+		default:
+			sfx[0] = 0x20
+		}
+		binary.BigEndian.PutUint32(sfx[w-4:], uint32(i))
+		return append([]byte(fmt.Sprintf("rec/%08d/", i)), sfx...)
+	}
+
+	loSkip, hiSkip := make([]byte, w), bytes.Repeat([]byte{0xff}, w)
+	loSkip[0] = 0xF0
+
+	loSel, hiSel := make([]byte, w), bytes.Repeat([]byte{0xff}, w)
+	loSel[0], hiSel[0] = 0x50, 0x50
+
+	loAll, hiAll := make([]byte, w), bytes.Repeat([]byte{0xff}, w)
+	loAll[0], hiAll[0] = 0x10, 0x50
+
+	for _, lc := range layouts {
+		b.Run(lc.name, func(b *testing.B) {
+			cfg := node.Config{PageSize: 4096, GroupTarget: 16, SuffixWidth: w, BufferFence: true, SpillDepth: 1}
+			mp := newBenchMemPager()
+			wt := NewWriter(cfg, lc.leaf, lc.branch, 0, mp, nil)
+			// Bulk-load 95% of entries and Put the remaining 5% so BranchBuffered
+			// arms hold real buffered/spilled messages alongside leaf entries.
+			loadIdx := 0
+			if err := wt.Load(func() ([]byte, []byte, bool, error) {
+				for loadIdx < totalN && loadIdx%20 == 0 {
+					loadIdx++
+				}
+				if loadIdx >= totalN {
+					return nil, nil, false, nil
+				}
+				k := mkKey(loadIdx)
+				loadIdx++
+				return k, val, true, nil
+			}); err != nil {
+				b.Fatal(err)
+			}
+			mp.commitAll()
+			wt = NewWriter(cfg, lc.leaf, lc.branch, wt.Root(), mp, nil)
+			for i := 0; i < totalN; i += 20 {
+				if err := wt.Put(mkKey(i), val); err != nil {
+					b.Fatal(err)
+				}
+			}
+			mp.commitAll()
+			rd := NewReader(cfg, lc.leaf, lc.branch, wt.Root(), mp)
+
+			b.Run("0pct-root-skip", func(b *testing.B) {
+				c := rd.Cursor()
+				c.SetSuffixBounds(loSkip, hiSkip)
+				if c.Err() != nil {
+					b.Fatal(c.Err())
+				}
+				b.ReportAllocs()
+				b.ResetTimer()
+				for b.Loop() {
+					if c.First() || c.Err() != nil {
+						b.Fatalf("First()=true or err=%v", c.Err())
+					}
+				}
+			})
+
+			b.Run("0.25pct-selective", func(b *testing.B) {
+				c := rd.Cursor()
+				c.SetSuffixBounds(loSel, hiSel)
+				if c.Err() != nil {
+					b.Fatal(c.Err())
+				}
+				var sink int
+				b.ReportAllocs()
+				b.ResetTimer()
+				for b.Loop() {
+					n := 0
+					for ok := c.First(); ok; ok = c.Next() {
+						n++
+						sink += len(c.Key())
+					}
+					if n != 100 || c.Err() != nil {
+						b.Fatalf("n=%d err=%v", n, c.Err())
+					}
+				}
+				runtime.KeepAlive(sink)
+			})
+
+			b.Run("100pct-dense", func(b *testing.B) {
+				c := rd.Cursor()
+				c.SetSuffixBounds(loAll, hiAll)
+				if c.Err() != nil {
+					b.Fatal(c.Err())
+				}
+				var sink int
+				b.ReportAllocs()
+				b.ResetTimer()
+				for b.Loop() {
+					n := 0
+					for ok := c.First(); ok; ok = c.Next() {
+						n++
+						sink += len(c.Key())
+					}
+					if n != totalN || c.Err() != nil {
+						b.Fatalf("n=%d err=%v", n, c.Err())
+					}
+				}
+				runtime.KeepAlive(sink)
+			})
+
+			b.Run("reverse-0.25pct", func(b *testing.B) {
+				c := rd.Cursor()
+				c.SetSuffixBounds(loSel, hiSel)
+				if c.Err() != nil {
+					b.Fatal(c.Err())
+				}
+				var sink int
+				b.ReportAllocs()
+				b.ResetTimer()
+				for b.Loop() {
+					n := 0
+					for ok := c.Last(); ok; ok = c.Prev() {
+						n++
+						sink += len(c.Key())
+					}
+					if n != 100 || c.Err() != nil {
+						b.Fatalf("n=%d err=%v", n, c.Err())
+					}
+				}
+				runtime.KeepAlive(sink)
+			})
+
+			b.Run("reverse-100pct", func(b *testing.B) {
+				c := rd.Cursor()
+				c.SetSuffixBounds(loAll, hiAll)
+				if c.Err() != nil {
+					b.Fatal(c.Err())
+				}
+				var sink int
+				b.ReportAllocs()
+				b.ResetTimer()
+				for b.Loop() {
+					n := 0
+					for ok := c.Last(); ok; ok = c.Prev() {
+						n++
+						sink += len(c.Key())
+					}
+					if n != totalN || c.Err() != nil {
+						b.Fatalf("n=%d err=%v", n, c.Err())
+					}
+				}
+				runtime.KeepAlive(sink)
 			})
 		})
 	}

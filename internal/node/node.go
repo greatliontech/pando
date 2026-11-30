@@ -1027,26 +1027,25 @@ func lcp(a, b []byte) int {
 }
 
 // compareLCP compares a against b and also reports their common prefix
-// length. Kept call-free so the compiler emits a frameless register
-// leaf function on the leaf-group search hot path.
+// length. Kept under the inliner budget so leaf-group search inlines
+// the 8-byte word prefix scan directly.
 func compareLCP(a, b []byte) (cmp, l int) {
 	n := min(len(a), len(b))
-	for l < n {
-		if a[l] != b[l] {
-			if a[l] < b[l] {
-				return -1, l
-			}
-			return 1, l
+	for l+8 <= n {
+		if x := le.Uint64(a[l:]) ^ le.Uint64(b[l:]); x != 0 {
+			l += bits.TrailingZeros64(x) >> 3
+			break
 		}
+		l += 8
+	}
+	for l < n && a[l] == b[l] {
 		l++
 	}
-	switch {
-	case len(a) < len(b):
-		return -1, l
-	case len(a) > len(b):
-		return 1, l
+	d := len(a) - len(b)
+	if l < n {
+		d = int(a[l]) - int(b[l])
 	}
-	return 0, l
+	return (d >> 63) | int(uint(-d)>>63), l
 }
 
 // binarySearch returns the first index in [0, n) whose element orders

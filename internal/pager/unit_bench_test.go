@@ -58,11 +58,6 @@ func BenchmarkUnitChurn(b *testing.B) {
 			if shape == "frag" {
 				benchFragmentedPool(p)
 			}
-			retireRun := func(id node.UnitID, n int) {
-				for u := 0; u < n; u++ {
-					p.Retire(id + node.UnitID(u))
-				}
-			}
 			var gen1, gen2 [len(sizes)]node.UnitID
 			var hasGen1, hasGen2 bool
 			iter := func(sample *int) {
@@ -84,21 +79,21 @@ func BenchmarkUnitChurn(b *testing.B) {
 				if shape == "contig" {
 					if hasGen1 {
 						for j, id := range gen1 {
-							retireRun(id, sizes[j])
+							p.RetireRun(id, sizes[j])
 						}
 					}
 				} else {
 					if hasGen1 {
 						for j, id := range gen1 {
 							if j%2 == 0 {
-								retireRun(id, sizes[j])
+								p.RetireRun(id, sizes[j])
 							}
 						}
 					}
 					if hasGen2 {
 						for j, id := range gen2 {
 							if j%2 == 1 {
-								retireRun(id, sizes[j])
+								p.RetireRun(id, sizes[j])
 							}
 						}
 					}
@@ -112,6 +107,7 @@ func BenchmarkUnitChurn(b *testing.B) {
 			}
 			hwStart := p.highWater
 			iters := 0
+			b.ReportAllocs()
 			b.ResetTimer()
 			for b.Loop() {
 				iter(nil)
@@ -156,6 +152,7 @@ func BenchmarkUnitPoolCycle(b *testing.B) {
 					p.MarkPacked(base+f+2, base+f+3)
 				}
 			}
+			b.ReportAllocs()
 			b.ResetTimer()
 			for b.Loop() {
 				id, ok := p.poolTake(1)
@@ -178,6 +175,7 @@ func BenchmarkUnitPlacerMiss(b *testing.B) {
 			defer p.Close()
 			benchFragmentedPool(p)
 			const n = 8
+			b.ReportAllocs()
 			b.ResetTimer()
 			if surface == "judge" {
 				for b.Loop() {
@@ -205,9 +203,13 @@ func BenchmarkUnitJudgeWalk(b *testing.B) {
 			p := benchOpen(b, 1<<24)
 			defer p.Close()
 			benchFragmentedPool(p)
+			want := units <= 7
+			b.ReportAllocs()
 			b.ResetTimer()
 			for b.Loop() {
-				p.MaintCanAllocPooled(units, 0, 1)
+				if got := p.MaintCanAllocPooled(units, 0, 1); got != want {
+					b.Fatalf("MaintCanAllocPooled(%d) = %v, want %v", units, got, want)
+				}
 			}
 			b.StopTimer()
 			reportPool(b, p)
@@ -223,7 +225,9 @@ func BenchmarkUnitDefragTargets(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {
-		p.DefragTargets(64, 4)
+		if ws := p.DefragTargets(64, 4); len(ws) != 4 {
+			b.Fatalf("DefragTargets len = %d, want 4", len(ws))
+		}
 	}
 	b.StopTimer()
 	reportPool(b, p)
@@ -249,9 +253,7 @@ func BenchmarkMultiUnitSlabChurn(b *testing.B) {
 			b.ResetTimer()
 			for i := 0; b.Loop(); i++ {
 				for f := range live {
-					for u := 0; u < units; u++ {
-						p.Retire(live[f] + node.UnitID(u))
-					}
+					p.RetireRun(live[f], units)
 					id, buf := p.AllocFrames(1, units)
 					buf[0] = byte(i + f)
 					live[f] = id
@@ -289,9 +291,7 @@ func BenchmarkShardAllocFold(b *testing.B) {
 		for s := 0; s < shards; s++ {
 			sh[s] = p.NewShard()
 			for f := 0; f < framesPerShard; f++ {
-				for u := 0; u < frameUnits; u++ {
-					sh[s].Retire(live[s][f] + node.UnitID(u))
-				}
+				sh[s].RetireRun(live[s][f], frameUnits)
 				id, buf := sh[s].AllocFrames(1, frameUnits)
 				buf[0] = byte(i + s + f)
 				live[s][f] = id

@@ -64,17 +64,21 @@ type scrubBuf struct {
 	b [node.MaxPageSize + file.TagSize]byte
 }
 
-var scrubBufPool = sync.Pool{
-	New: func() any { return new(scrubBuf) },
+func (p *Pager) getScrubBuf() *scrubBuf {
+	if p == nil {
+		return new(scrubBuf)
+	}
+	if v := p.scrubPool.Get(); v != nil {
+		return v.(*scrubBuf)
+	}
+	return new(scrubBuf)
 }
 
-func getScrubBuf() *scrubBuf {
-	return scrubBufPool.Get().(*scrubBuf)
-}
-
-func putScrubBuf(sb *scrubBuf, used int) {
+func (p *Pager) putScrubBuf(sb *scrubBuf, used int) {
 	clear(sb.b[:used])
-	scrubBufPool.Put(sb)
+	if p != nil {
+		p.scrubPool.Put(sb)
+	}
 }
 
 func newPlainCache() *plainCache {

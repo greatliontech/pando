@@ -272,9 +272,10 @@ type DB struct {
 	// surfaces as a hang there, never a torn read.
 	snapGate sync.WaitGroup
 
-	writeq  chan *update
-	closing chan struct{}
-	wg      sync.WaitGroup
+	writeq    chan *update
+	closing   chan struct{}
+	waitClose chan struct{}
+	wg        sync.WaitGroup
 
 	// treeUnits holds the per-tree write-attribution counter sets
 	// (Stats.TreeUnits / Stats.TreeUnitKinds); counters live for the
@@ -300,6 +301,16 @@ type DB struct {
 	regCfg    node.Config
 	regLeaf   tree.Leaf
 	regBranch tree.Branch
+
+	// Committer-confined savepoint and scoped-batch partition scratch.
+	saveSP         pager.Savepoint
+	batchDefragSP  defragSavepoint
+	updateDefragSP defragSavepoint
+	partFind       map[string]int
+	partParent     []int
+	partGroupOf    []int
+	partSlot       []int
+	partGroups     [][]*update
 }
 
 // Open opens the existing store at path. A missing path is refused
@@ -471,6 +482,7 @@ func newDB(p *pager.Pager) (*DB, error) {
 	db := &DB{
 		p:         p,
 		closing:   make(chan struct{}),
+		waitClose: make(chan struct{}),
 		coord:     p.Coordinator(),
 		regCfg:    tree.RegistryConfig(p.Checksums(), p.Encrypted()),
 		regLeaf:   regLeaf,
@@ -513,11 +525,10 @@ func (db *DB) verifyRegistry() error {
 	}
 	err := db.View(check)
 	if db.coord != nil && errors.Is(err, ErrReadersFull) {
-		rel, werr := db.coord.AcquireWriter(context.Background(), nil)
-		if werr != nil {
+		if werr := db.coord.AcquireWriterDirect(context.Background(), nil); werr != nil {
 			return werr
 		}
-		defer rel()
+		defer db.coord.ReleaseWriter()
 		adopted, serr := db.p.SyncFromDiskForWrite(&db.committed)
 		if serr != nil {
 			return serr
@@ -550,10 +561,16 @@ func (db *DB) startLoop(opt Options) {
 // Close shuts the write path down and closes the file. In-flight
 // updates finish; queued ones that lost the race fail with ErrClosed.
 func (db *DB) Close() error {
-	if !db.gate.shut(db.notifyWaiters) {
+	if !db.gate.shut(func() {
+		close(db.waitClose)
+		db.notifyFaultWaiters()
+	}) {
 		return ErrClosed
 	}
 	close(db.closing)
+	if db.coord != nil {
+		db.coord.WakeWaiters()
+	}
 	db.wg.Wait()
 	db.stopMaintenance()
 	if db.defrag != nil || db.p.CircuitExclusionCount() > 0 {
@@ -640,7 +657,7 @@ func (db *DB) WaitCommit(ctx context.Context, afterSeq uint64) (uint64, error) {
 		return 0, err
 	}
 	if db.coord != nil {
-		seq, err := db.coord.WaitCommit(ctx, db.closing, afterSeq, db.p.ReadDurableSeq)
+		seq, err := db.coord.WaitCommit(ctx, db.waitClose, afterSeq, db.p.ReadDurableSeq)
 		if errors.Is(err, pager.ErrCoordinatorClosed) {
 			return 0, ErrClosed
 		}

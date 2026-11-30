@@ -3,7 +3,6 @@ package tree
 import (
 	"bytes"
 	"fmt"
-	"sort"
 
 	"github.com/greatliontech/pando/internal/node"
 )
@@ -561,10 +560,16 @@ func (c *Cursor) SeekGE(probe []byte) bool {
 	if !c.decodeGrpN(g, 1) {
 		return false
 	}
-	i := sort.Search(len(c.ents), func(i int) bool {
-		return bytes.Compare(c.key(i), probe) >= 0
-	})
-	return c.guardSeekGE(c.settleForward(i), probe)
+	lo, hi := 0, len(c.ents)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if bytes.Compare(c.key(mid), probe) < 0 {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	return c.guardSeekGE(c.settleForward(lo), probe)
 }
 
 // SeekLT positions at the last entry with key < probe — the strict
@@ -615,10 +620,16 @@ func (c *Cursor) SeekLT(probe []byte) bool {
 	if !c.decodeGrpN(g, 1) {
 		return false
 	}
-	i := sort.Search(len(c.ents), func(i int) bool {
-		return bytes.Compare(c.key(i), probe) >= 0
-	})
-	return c.guardSeekLT(c.settleBackward(i-1), probe)
+	lo, hi := 0, len(c.ents)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if bytes.Compare(c.key(mid), probe) < 0 {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	return c.guardSeekLT(c.settleBackward(lo-1), probe)
 }
 
 func (c *Cursor) guardSeekGE(ok bool, probe []byte) bool {
