@@ -363,8 +363,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-format-adopted-meta"
-  content_hash: "737b4ef1914097b6d2a0e301d0f0bc97cc25e533606a9debda6d710359166277"
-  source_hash: "759ae3bbaa441906076c9622c48ec4f50f3b2a556fb65e018f6b23d8683fe4b2"
+  content_hash: "399599c63fce6e96c57be82a986f27fd581766a17c9db25ba6149e5c2a0d17bc"
+  source_hash: "aa037e7df7016d12b9e71c7ed0c4cf689acee14ba3703e38be4587c2c9798a29"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/pager.TestOpenWritesAdoptedSlotBack"
   role: BINDING_ROLE_TESTS
@@ -2385,4 +2385,24 @@ bindings {
   role: BINDING_ROLE_TESTS
   shape_hash: "8973b2796c897ad72c87931d251c9e046ba4e61b7d592da112dec04bf4b91154"
   clause_ordinal: 1
+}
+
+bindings {
+  requirement_id: "REQ-format-adopted-meta"
+  content_hash: "399599c63fce6e96c57be82a986f27fd581766a17c9db25ba6149e5c2a0d17bc"
+  source_hash: "aa037e7df7016d12b9e71c7ed0c4cf689acee14ba3703e38be4587c2c9798a29"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/pager.Pager.ensureAdoptedSynced"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "32b2458cb4091784693ecaf1a5c0030474ac32658164eb40ba0591416238975c"
+}
+
+bindings {
+  requirement_id: "REQ-format-adopted-meta"
+  content_hash: "399599c63fce6e96c57be82a986f27fd581766a17c9db25ba6149e5c2a0d17bc"
+  source_hash: "aa037e7df7016d12b9e71c7ed0c4cf689acee14ba3703e38be4587c2c9798a29"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/pager.TestCrossProcessPagerCommitWithoutSyncWritesValidAdoptedSlot"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "027f1432a37a58ea61c318991e0ff68ea6f3e1385f5cc90e110ce9a1ad9cc383"
 }

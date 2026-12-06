@@ -157,6 +157,10 @@ func (p *Pager) rplCap() int {
 // entries) return an error wrapping node.ErrCorrupt: recovery callers
 // quarantine.
 func (p *Pager) decodeRPLSeg(id node.UnitID, raw []byte) (rplSeg, error) {
+	return p.decodeRPLSegInto(id, raw, nil)
+}
+
+func (p *Pager) decodeRPLSegInto(id node.UnitID, raw []byte, allocEntries func(int) []rplEntry) (rplSeg, error) {
 	if len(raw) < UnitSize {
 		return rplSeg{}, fmt.Errorf("%w: rpl segment %d unreadable", node.ErrStructure, id)
 	}
@@ -188,7 +192,12 @@ func (p *Pager) decodeRPLSeg(id node.UnitID, raw []byte) (rplSeg, error) {
 	if prev != 0 && prev < metaUnits {
 		return rplSeg{}, fmt.Errorf("%w: rpl segment %d prev %d inside meta region", node.ErrStructure, id, prev)
 	}
-	entries := make([]rplEntry, cnt)
+	var entries []rplEntry
+	if allocEntries != nil {
+		entries = allocEntries(cnt)
+	} else {
+		entries = make([]rplEntry, cnt)
+	}
 	off := rplHeaderSize
 	var lastSeq uint64
 	var rawUnits uint64
@@ -258,8 +267,11 @@ func encodeRPLSeg(buf []byte, prev node.UnitID, entries []rplEntry) {
 // after a sweep over states >= qNewestSeq, and recovery proceeds — RPL
 // corruption never bricks a database.
 func (p *Pager) loadRPL() {
+	chain := p.rpl[:0]
+	clear(p.rpl)
 	p.rpl = nil
-	p.rplNext = nil
+	clear(p.rplNext)
+	p.rplNext = p.rplNext[:0]
 	p.rplTailIdx = 0
 	p.rplTailUsesBuf = false
 	p.headSkip = 0
@@ -277,18 +289,60 @@ func (p *Pager) loadRPL() {
 		// newer segments from tail back to the break still recover until
 		// prev runs out or hits an invalid unit.
 	}
-	var chain []rplSeg // tail-first while walking
-	seen := map[node.UnitID]bool{}
+	var allocEntries func(int) []rplEntry
+	var seen map[node.UnitID]bool
+	if p.coord != nil {
+		arenaUsed := 0
+		allocEntries = func(cnt int) []rplEntry {
+			if arenaUsed+cnt > cap(p.coord.rplLoadEnts) {
+				newCap := max(cnt, max(256, cap(p.coord.rplLoadEnts)*2))
+				p.coord.rplLoadEnts = make([]rplEntry, newCap)
+				arenaUsed = 0
+			}
+			s := p.coord.rplLoadEnts[arenaUsed : arenaUsed+cnt : arenaUsed+cnt]
+			arenaUsed += cnt
+			return s
+		}
+		if len(p.coord.rplSeen) > 0 {
+			clear(p.coord.rplSeen)
+		}
+		seen = p.coord.rplSeen
+	}
+	hasSeen := func(target node.UnitID) bool {
+		if seen != nil {
+			return seen[target]
+		}
+		for i := range chain {
+			if chain[i].id == target {
+				return true
+			}
+		}
+		return false
+	}
+	markSeen := func(target node.UnitID) {
+		if seen == nil && len(chain) >= 16 {
+			seen = make(map[node.UnitID]bool, 32)
+			for i := range chain {
+				seen[chain[i].id] = true
+			}
+			if p.coord != nil {
+				p.coord.rplSeen = seen
+			}
+		}
+		if seen != nil {
+			seen[target] = true
+		}
+	}
 	id := tail
 	for {
-		if id < metaUnits || id >= p.highWater || seen[id] {
+		if id < metaUnits || id >= p.highWater || hasSeen(id) {
 			// Out-of-bounds or cyclic link is corruption; the chain past
 			// it is unreachable.
 			p.recordQuarantine()
 			break
 		}
-		seen[id] = true
-		seg, err := p.decodeRPLSeg(id, p.rawRun(id, 1))
+		markSeen(id)
+		seg, err := p.decodeRPLSegInto(id, p.rawRun(id, 1), allocEntries)
 		if err != nil {
 			p.recordQuarantine()
 			break
@@ -1079,7 +1133,8 @@ type rplUpdate struct {
 // epoch list compacts interior entries.
 func (p *Pager) evalAllocTracking() {
 	p.gateValid = false
-	anchor, pins := p.reclaimGate()
+	anchor, pins := p.reclaimGate(p.gatePins[:0])
+	p.gatePins = pins[:0]
 	lagging := false
 	for _, s := range pins {
 		if s < anchor {

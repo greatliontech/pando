@@ -37,6 +37,7 @@ const (
 	DefaultMaxReaders    = 4096
 	MaxAllowedReaders    = 1 << 20
 	DefaultRetryInterval = 50 * time.Millisecond
+	coordInitialRetry    = 250 * time.Microsecond
 
 	coordClosedBit int64 = 1 << 62
 
@@ -110,6 +111,12 @@ type ReaderPin struct {
 	Unsettled bool // true when an OS-locked slot's Gen seqlock did not settle within budget
 }
 
+type verifiedSlotCache struct {
+	raw  [2][file.EncryptedSlotSize]byte
+	meta file.Meta
+	slot int
+}
+
 // Coordinator manages the <path>.lock sidecar for opt-in cross-process mode.
 type Coordinator struct {
 	storePath     string
@@ -143,6 +150,14 @@ type Coordinator struct {
 	observedSeq       uint64
 	observedSeqAtomic atomic.Uint64
 	observedShrinkSeq atomic.Uint32
+	verifiedSlots     atomic.Pointer[verifiedSlotCache]
+
+	// Writer-confined cross-process state stored on Coordinator so single-process
+	// Pager retains zero extra bytes.
+	adoptedRaw  [2][file.EncryptedSlotSize]byte
+	adoptedSlot int
+	rplLoadEnts []rplEntry
+	rplSeen     map[node.UnitID]bool
 
 	// opState packs coordClosedBit with the in-flight operation count so
 	// enterOp/exitOp/Close synchronize lock-free without WaitGroup races.
@@ -761,13 +776,24 @@ func buildAndReplaceSidecar(
 	return nil
 }
 
+func coordNextBackoff(cur, ceiling time.Duration) time.Duration {
+	if ceiling <= 0 {
+		ceiling = DefaultRetryInterval
+	}
+	if cur <= 0 {
+		return min(coordInitialRetry, ceiling)
+	}
+	return min(cur*2, ceiling)
+}
+
 func lockCoordWriterBlocking(f *os.File, retry time.Duration) error {
 	if err := tryLockCoordWriter(f); err == nil {
 		return nil
 	} else if !isCoordLockContended(err) {
 		return fmt.Errorf("pager: lock coordinator %s: %w", f.Name(), err)
 	}
-	t := time.NewTicker(retry)
+	delay := coordNextBackoff(0, retry)
+	t := time.NewTimer(delay)
 	defer t.Stop()
 	for range t.C {
 		if err := tryLockCoordWriter(f); err == nil {
@@ -775,6 +801,8 @@ func lockCoordWriterBlocking(f *os.File, retry time.Duration) error {
 		} else if !isCoordLockContended(err) {
 			return fmt.Errorf("pager: lock coordinator %s: %w", f.Name(), err)
 		}
+		delay = coordNextBackoff(delay, retry)
+		t.Reset(delay)
 	}
 	return ErrCoordinatorClosed
 }
@@ -993,11 +1021,12 @@ func (c *Coordinator) AcquireWriterDirect(ctx context.Context, closeCh <-chan st
 		return fmt.Errorf("pager: acquire writer lock: %w", err)
 	}
 
-	ticker := time.NewTicker(c.retryInterval)
-	defer ticker.Stop()
+	delay := coordNextBackoff(0, c.retryInterval)
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
 	for {
 		select {
-		case <-ticker.C:
+		case <-timer.C:
 			if err := tryLockCoordWriter(c.lockFile); err == nil {
 				c.healShrinkSeqLocked()
 				return nil
@@ -1006,6 +1035,8 @@ func (c *Coordinator) AcquireWriterDirect(ctx context.Context, closeCh <-chan st
 				c.exitOp()
 				return fmt.Errorf("pager: acquire writer lock: %w", err)
 			}
+			delay = coordNextBackoff(delay, c.retryInterval)
+			timer.Reset(delay)
 		case <-ctx.Done():
 			c.writerSem <- struct{}{}
 			c.exitOp()
@@ -1434,11 +1465,13 @@ func decWaitersChecked(addr *uint32) {
 
 // WaitCommit returns immediately when CommittedSeq > afterSeq (or checkDiskSeq
 // observes a newer durable Meta.Seq), or parks until a commit advances past
-// afterSeq, ctx cancels, or closeCh / Coordinator.Close fires.
+// afterSeq, checkAbort returns a non-nil error (e.g. ErrFaulted), ctx cancels,
+// or closeCh / Coordinator.Close fires.
 func (c *Coordinator) WaitCommit(
 	ctx context.Context,
 	closeCh <-chan struct{},
 	afterSeq uint64,
+	checkAbort func() error,
 	checkDiskSeq func() (uint64, error),
 ) (uint64, error) {
 	if !c.enterOp() {
@@ -1449,6 +1482,11 @@ func (c *Coordinator) WaitCommit(
 		ctx = context.Background()
 	}
 
+	if checkAbort != nil {
+		if err := checkAbort(); err != nil {
+			return 0, err
+		}
+	}
 	hdr := c.header()
 	if cur := atomic.LoadUint64(&hdr.CommittedSeq); cur > afterSeq {
 		return cur, nil
@@ -1463,31 +1501,42 @@ func (c *Coordinator) WaitCommit(
 	}
 
 	select {
-	case <-ctx.Done():
-		return 0, ctx.Err()
 	case <-closeCh:
 		return 0, ErrCoordinatorClosed
 	case <-c.closing:
 		return 0, ErrCoordinatorClosed
+	case <-ctx.Done():
+		if checkAbort != nil {
+			if err := checkAbort(); err != nil {
+				return 0, err
+			}
+		}
+		return 0, ctx.Err()
 	default:
 	}
 
-	// Register in Waiters BEFORE re-checking CommittedSeq (Dekker order paired
-	// with PublishCommit's Store(CommittedSeq) -> Add(FutexSeq) -> Load(Waiters)).
+	// Register in Waiters BEFORE re-checking CommittedSeq and checkAbort
+	// (Dekker order paired with PublishCommit / WakeWaiters bumping FutexSeq).
 	atomic.AddUint32(&hdr.Waiters, 1)
 	defer decWaitersChecked(&hdr.Waiters)
 
 	if cur := atomic.LoadUint64(&hdr.CommittedSeq); cur > afterSeq {
 		return cur, nil
 	}
+	if checkAbort != nil {
+		if err := checkAbort(); err != nil {
+			return 0, err
+		}
+	}
 
-	return c.waitCommitLoop(ctx, closeCh, afterSeq, checkDiskSeq)
+	return c.waitCommitLoop(ctx, closeCh, afterSeq, checkAbort, checkDiskSeq)
 }
 
 func (c *Coordinator) waitCommitPoll(
 	ctx context.Context,
 	closeCh <-chan struct{},
 	afterSeq uint64,
+	checkAbort func() error,
 	checkDiskSeq func() (uint64, error),
 ) (uint64, error) {
 	hdr := c.header()
@@ -1502,17 +1551,32 @@ func (c *Coordinator) waitCommitPoll(
 		if cur := atomic.LoadUint64(&hdr.CommittedSeq); cur > afterSeq {
 			return cur, nil
 		}
+		if checkAbort != nil {
+			if err := checkAbort(); err != nil {
+				return 0, err
+			}
+		}
 		select {
-		case <-ctx.Done():
-			return 0, ctx.Err()
 		case <-closeCh:
 			return 0, ErrCoordinatorClosed
 		case <-c.closing:
 			return 0, ErrCoordinatorClosed
+		case <-ctx.Done():
+			if checkAbort != nil {
+				if err := checkAbort(); err != nil {
+					return 0, err
+				}
+			}
+			return 0, ctx.Err()
 		case <-timer.C:
 		}
 		if cur := atomic.LoadUint64(&hdr.CommittedSeq); cur > afterSeq {
 			return cur, nil
+		}
+		if checkAbort != nil {
+			if err := checkAbort(); err != nil {
+				return 0, err
+			}
 		}
 		ticks++
 		if checkDiskSeq != nil && (ticks%8 == 0 || atomic.LoadUint32(&hdr.FutexSeq) != fseq) {

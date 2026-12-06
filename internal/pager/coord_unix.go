@@ -37,6 +37,9 @@ func sameCoordPathFile(f *os.File, path string) (bool, error) {
 		}
 		return false, err
 	}
+	if ps, ok := pst.Sys().(*syscall.Stat_t); ok {
+		return fst.Dev == ps.Dev && fst.Ino == ps.Ino, nil
+	}
 	fInfo, err := f.Stat()
 	if err != nil {
 		return false, err

@@ -622,3 +622,48 @@ func TestMarkSetRuns(t *testing.T) {
 		t.Fatalf("a yield error ends the walk: err %v after %d calls", err, calls)
 	}
 }
+
+// TestCloneAndScrubOverflowCorruptionRefusal exercises Snapshot.CloneTo and
+// DB.Scrub when an overflow extent body is corrupted on the underlying VFS,
+// verifying CloneTo aborts with ErrCorrupt + ErrDigest and leaves destination
+// path absent.
+func TestCloneAndScrubOverflowCorruptionRefusal(t *testing.T) {
+	sv := newSimVFS(16 << 20)
+	db, err := createWithVFS("", Options{MaxSize: 16 << 20}, sv, func(tx *Tx) error {
+		tr, err := tx.CreateTree("t", TreeConfig{})
+		if err != nil {
+			return err
+		}
+		return tr.Put([]byte("big"), bytes.Repeat([]byte{0x44}, 16_384))
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	sn, err := db.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sn.Close()
+
+	corruptOff := (int64(db.Stats().FrontierUnits) - 1) * 4096
+	sv.CorruptDurableAt(corruptOff+128, 0xFF)
+
+	dstPath := filepath.Join(t.TempDir(), "should-not-exist.pando")
+	cerr := sn.CloneTo(dstPath)
+	if !errors.Is(cerr, ErrCorrupt) || !errors.Is(cerr, ErrDigest) {
+		t.Fatalf("CloneTo over rotted overflow run = %v, want ErrCorrupt+ErrDigest", cerr)
+	}
+	if _, err := os.Stat(dstPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("failed CloneTo left destination file at %s: %v", dstPath, err)
+	}
+
+	rep, serr := db.Scrub()
+	if serr != nil {
+		t.Fatalf("Scrub returned unexpected operational error: %v", serr)
+	}
+	if len(rep.Faults) == 0 {
+		t.Fatal("Scrub reported 0 faults on corrupted overflow run")
+	}
+}

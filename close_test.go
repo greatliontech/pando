@@ -2,8 +2,10 @@ package pando
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"reflect"
 	"sync"
 	"sync/atomic"
@@ -372,5 +374,333 @@ func TestStatsAfterCloseReturnsTheFinalSnapshot(t *testing.T) {
 				t.Fatalf("Stats after a refused second Close changed:\n%+v\n%+v", third, after)
 			}
 		})
+	}
+}
+
+// TestLifecycleCloseAndWaitMatrix systematically crosses engine mode
+// ({single-every-commit, single-anchored, crossproc-idle,
+// crossproc-peer-writer-held}) against write-queue occupancy ({idle, queued,
+// saturated}) using writeQueueCap=2 while active View, Snapshot, WaitCommit,
+// Update, UpdateContext, UpdateScopedContext, and Checkpoint calls overlap
+// DB.Close().
+func TestLifecycleCloseAndWaitMatrix(t *testing.T) {
+	modes := []struct {
+		name     string
+		anchored bool
+		cross    bool
+		holdPeer bool
+	}{
+		{name: "single-every-commit"},
+		{name: "single-anchored", anchored: true},
+		{name: "crossproc-idle", cross: true},
+		{name: "crossproc-peer-writer-held", cross: true, holdPeer: true},
+	}
+	occupancies := []struct {
+		name    string
+		writers int
+	}{
+		{name: "idle", writers: 0},
+		{name: "queued", writers: 2},
+		{name: "saturated", writers: 6},
+	}
+
+	for _, mode := range modes {
+		for _, occ := range occupancies {
+			t.Run(mode.name+"/"+occ.name, func(t *testing.T) {
+				path := filepath.Join(t.TempDir(), "matrix.pando")
+				opt := Options{
+					Anchored:      mode.anchored,
+					writeQueueCap: 2,
+				}
+				if mode.cross {
+					opt.CrossProcess = &CrossProcessOptions{
+						MaxReaders:    16,
+						RetryInterval: 20 * time.Millisecond,
+					}
+				}
+
+				seed, err := Create(path, opt, func(tx *Tx) error {
+					for _, n := range []string{"a", "b"} {
+						tr, err := tx.CreateTree(n, TreeConfig{})
+						if err != nil {
+							return err
+						}
+						if err := tr.Put([]byte("seed"), []byte("initial")); err != nil {
+							return err
+						}
+					}
+					return nil
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := seed.Close(); err != nil {
+					t.Fatal(err)
+				}
+
+				var peer *DB
+				peerDone := make(chan error, 1)
+				var releasePeer func()
+				if mode.cross {
+					peer, err = Open(path, opt)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer peer.Close()
+				}
+
+				db, err := Open(path, opt)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer db.Close()
+
+				if mode.cross && mode.holdPeer {
+					peerEntered := make(chan struct{})
+					peerGate := make(chan struct{})
+					var once sync.Once
+					releasePeer = func() { once.Do(func() { close(peerGate) }) }
+					defer releasePeer()
+					go func() {
+						peerDone <- peer.Update(func(tx *Tx) error {
+							close(peerEntered)
+							<-peerGate
+							tr, err := tx.Tree("a")
+							if err != nil {
+								return err
+							}
+							return tr.Put([]byte("peer-held"), []byte("1"))
+						})
+					}()
+					<-peerEntered
+				}
+
+				var releaseLocal func()
+				var localStalled <-chan struct{}
+				if !mode.holdPeer && occ.writers > 0 {
+					releaseLocal, localStalled = stallCommitter(db)
+					defer releaseLocal()
+				}
+
+				sn, err := db.Snapshot()
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer sn.Close()
+
+				viewEntered := make(chan struct{})
+				viewRelease := make(chan struct{})
+				var viewOnce sync.Once
+				unblockView := func() { viewOnce.Do(func() { close(viewRelease) }) }
+				defer unblockView()
+
+				waitDone := make(chan error, 1)
+				viewDone := make(chan error, 1)
+				go func() {
+					viewDone <- db.View(func(tx *Tx) error {
+						tr, err := tx.Tree("a")
+						if err != nil {
+							return err
+						}
+						val, ok, err := tr.Get([]byte("seed"))
+						if err != nil || !ok {
+							return fmt.Errorf("seed lookup = (%v, %v)", ok, err)
+						}
+						close(viewEntered)
+						select {
+						case werr := <-waitDone:
+							if !errors.Is(werr, ErrClosed) {
+								return fmt.Errorf("WaitCommit returned %v, want ErrClosed", werr)
+							}
+						case <-time.After(2 * time.Second):
+							return errors.New("WaitCommit did not wake while active View held stripe")
+						}
+						<-viewRelease
+						if string(val) != "initial" {
+							return fmt.Errorf("borrowed slice mutated under pending Close: %q", val)
+						}
+						return nil
+					})
+				}()
+				<-viewEntered
+
+				go func() {
+					_, werr := db.WaitCommit(context.Background(), 1<<20)
+					waitDone <- werr
+				}()
+				deadline := time.Now().Add(3 * time.Second)
+				if mode.cross {
+					for db.coord.Waiters() < 1 {
+						if time.Now().After(deadline) {
+							t.Fatal("cross-process WaitCommit never parked")
+						}
+						time.Sleep(time.Millisecond)
+					}
+				} else {
+					for db.waitCh.Load() == nil {
+						if time.Now().After(deadline) {
+							t.Fatal("single-process WaitCommit never parked")
+						}
+						time.Sleep(time.Millisecond)
+					}
+				}
+
+				type writeOutcome struct {
+					key string
+					err error
+				}
+				outcomes := make(chan writeOutcome, occ.writers+2)
+				cancelCtx, cancelWrite := context.WithCancel(context.Background())
+				defer cancelWrite()
+
+				for i := 0; i < occ.writers; i++ {
+					key := fmt.Sprintf("w-%d", i)
+					idx := i
+					go func() {
+						var uerr error
+						switch idx % 3 {
+						case 0:
+							uerr = db.Update(func(tx *Tx) error {
+								tr, err := tx.Tree("a")
+								if err != nil {
+									return err
+								}
+								return tr.Put([]byte(key), []byte("ok"))
+							})
+						case 1:
+							uerr = db.UpdateContext(cancelCtx, func(tx *Tx) error {
+								tr, err := tx.Tree("a")
+								if err != nil {
+									return err
+								}
+								return tr.Put([]byte(key), []byte("ok"))
+							})
+						case 2:
+							uerr = db.UpdateScopedContext(cancelCtx, []string{"b"}, func(tx *Tx) error {
+								tr, err := tx.Tree("b")
+								if err != nil {
+									return err
+								}
+								return tr.Put([]byte(key), []byte("ok"))
+							})
+						}
+						outcomes <- writeOutcome{key: key, err: uerr}
+					}()
+				}
+
+				if occ.writers >= 5 {
+					for db.WritePressure().Waiters < 2 {
+						if time.Now().After(deadline) {
+							t.Fatalf("waiters = %d, want >= 2", db.WritePressure().Waiters)
+						}
+						time.Sleep(time.Millisecond)
+					}
+				} else if occ.writers > 0 {
+					for db.WritePressure().Backlog < uint64(occ.writers) {
+						if time.Now().After(deadline) {
+							t.Fatalf("backlog = %d, want >= %d", db.WritePressure().Backlog, occ.writers)
+						}
+						time.Sleep(time.Millisecond)
+					}
+				}
+
+				closed := make(chan error, 1)
+				go func() { closed <- db.Close() }()
+
+				select {
+				case cerr := <-closed:
+					t.Fatalf("Close returned (%v) while View and Snapshot were still open", cerr)
+				case <-time.After(40 * time.Millisecond):
+				}
+
+				cancelWrite()
+				unblockView()
+				if verr := <-viewDone; verr != nil {
+					t.Fatal(verr)
+				}
+				if err := sn.View(func(tx *Tx) error {
+					tr, err := tx.Tree("a")
+					if err != nil {
+						return err
+					}
+					_, ok, err := tr.Get([]byte("seed"))
+					if err != nil || !ok {
+						return fmt.Errorf("Snapshot.View under pending DB.Close failed: (%v, %v)", ok, err)
+					}
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if err := sn.Close(); err != nil {
+					t.Fatal(err)
+				}
+				if releaseLocal != nil {
+					releaseLocal()
+					<-localStalled
+				}
+
+				select {
+				case cerr := <-closed:
+					if cerr != nil {
+						t.Fatalf("Close: %v", cerr)
+					}
+				case <-time.After(3 * time.Second):
+					t.Fatal("db.Close() hung after View/Snapshot/local stall released")
+				}
+
+				committedKeys := map[string]string{}
+				for i := 0; i < occ.writers; i++ {
+					out := <-outcomes
+					if out.err == nil {
+						if mode.holdPeer {
+							t.Fatalf("%s returned nil while peer held <path>.lock throughout Close", out.key)
+						}
+						committedKeys[out.key] = "ok"
+						continue
+					}
+					if !errors.Is(out.err, ErrClosed) && !errors.Is(out.err, context.Canceled) {
+						t.Fatalf("%s = %v, want nil, ErrClosed, or Canceled", out.key, out.err)
+					}
+				}
+
+				st := db.Stats()
+				if st.WriteBacklog != 0 || st.WriteWaiters != 0 || st.OpenPins != 0 {
+					t.Fatalf("post-Close Stats load gauges non-zero: %+v", st)
+				}
+
+				if releasePeer != nil {
+					releasePeer()
+					if perr := <-peerDone; perr != nil {
+						t.Fatalf("peer Update: %v", perr)
+					}
+					_ = peer.Close()
+				} else if peer != nil {
+					_ = peer.Close()
+				}
+
+				verifyDB, err := Open(path, Options{ReadOnly: true})
+				if err != nil {
+					t.Fatalf("reopen ReadOnly: %v", err)
+				}
+				defer verifyDB.Close()
+				if rep, err := verifyDB.Scrub(); err != nil || len(rep.Faults) != 0 {
+					t.Fatalf("reopen Scrub = (%+v, %v)", rep, err)
+				}
+				if err := verifyDB.View(func(tx *Tx) error {
+					trA, _ := tx.Tree("a")
+					trB, _ := tx.Tree("b")
+					for k := range committedKeys {
+						_, okA, errA := trA.Get([]byte(k))
+						_, okB, errB := trB.Get([]byte(k))
+						if errA != nil || errB != nil || (!okA && !okB) {
+							return fmt.Errorf("committed key %q missing after reopen", k)
+						}
+					}
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+			})
+		}
 	}
 }

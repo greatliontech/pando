@@ -17,6 +17,16 @@ const ErrReadOnly = pager.ErrReadOnly
 // declared scope.
 const ErrOutOfScope errSentinel = "pando: tree outside the update's declared write scope"
 
+const (
+	txInitRestCap  = 7
+	txMaxRestTrees = 31
+)
+
+type openTreeSlot struct {
+	name string
+	h    *Tree
+}
+
 // Tx is one transaction: read-only over a pinned snapshot (View) or the
 // write path's serialized batch state (Update). Not safe for concurrent
 // use. Transactions, tree handles, cursors, and borrowed slices are all
@@ -33,6 +43,7 @@ type Tx struct {
 	regState  tree.Tree
 	open0Name string
 	open0     *Tree
+	openRest  []openTreeSlot
 	open      map[string]*Tree
 
 	// freelists: handle, tree, and cursor objects live across pool
@@ -113,6 +124,11 @@ func (tx *Tx) getOpen(name string) (*Tree, bool) {
 	if tx.open0 != nil && tx.open0Name == name {
 		return tx.open0, true
 	}
+	for i := range tx.openRest {
+		if tx.openRest[i].name == name {
+			return tx.openRest[i].h, true
+		}
+	}
 	if len(tx.open) > 0 {
 		h, ok := tx.open[name]
 		return h, ok
@@ -121,8 +137,31 @@ func (tx *Tx) getOpen(name string) (*Tree, bool) {
 }
 
 func (tx *Tx) putOpen(name string, h *Tree) {
-	if tx.open0 == nil || tx.open0Name == name {
+	if tx.open0 != nil && tx.open0Name == name {
+		tx.open0 = h
+		return
+	}
+	for i := range tx.openRest {
+		if tx.openRest[i].name == name {
+			tx.openRest[i].h = h
+			return
+		}
+	}
+	if len(tx.open) > 0 {
+		if _, ok := tx.open[name]; ok {
+			tx.open[name] = h
+			return
+		}
+	}
+	if tx.open0 == nil {
 		tx.open0Name, tx.open0 = name, h
+		return
+	}
+	if len(tx.openRest) < txMaxRestTrees {
+		if cap(tx.openRest) == 0 {
+			tx.openRest = make([]openTreeSlot, 0, txInitRestCap)
+		}
+		tx.openRest = append(tx.openRest, openTreeSlot{name: name, h: h})
 		return
 	}
 	if tx.open == nil {
@@ -213,6 +252,11 @@ func (tx *Tx) release() {
 		tx.discardHandle(tx.open0)
 		tx.open0Name, tx.open0 = "", nil
 	}
+	for i := range tx.openRest {
+		tx.discardHandle(tx.openRest[i].h)
+		tx.openRest[i] = openTreeSlot{}
+	}
+	tx.openRest = tx.openRest[:0]
 	for name, h := range tx.open {
 		tx.discardHandle(h)
 		delete(tx.open, name)
@@ -228,8 +272,22 @@ func (tx *Tx) discard(name string) {
 		h = tx.open0
 		tx.open0Name, tx.open0 = "", nil
 	} else {
-		h = tx.open[name]
-		delete(tx.open, name)
+		foundRest := false
+		for i := range tx.openRest {
+			if tx.openRest[i].name == name {
+				h = tx.openRest[i].h
+				last := len(tx.openRest) - 1
+				tx.openRest[i] = tx.openRest[last]
+				tx.openRest[last] = openTreeSlot{}
+				tx.openRest = tx.openRest[:last]
+				foundRest = true
+				break
+			}
+		}
+		if !foundRest {
+			h = tx.open[name]
+			delete(tx.open, name)
+		}
 	}
 	if h != nil {
 		tx.discardHandle(h)
@@ -479,6 +537,12 @@ func (tx *Tx) snap() txSnap {
 		dirty = append(dirty, tx.open0.t.Dirty())
 		recs = append(recs, tx.open0.ent.rec)
 	}
+	for _, sl := range tx.openRest {
+		names = append(names, sl.name)
+		roots = append(roots, sl.h.t.Root())
+		dirty = append(dirty, sl.h.t.Dirty())
+		recs = append(recs, sl.h.ent.rec)
+	}
 	for name, h := range tx.open {
 		names = append(names, name)
 		roots = append(roots, h.t.Root())
@@ -552,6 +616,11 @@ func (tx *Tx) restore(s txSnap) {
 			tx.discard(tx.open0Name)
 		}
 	}
+	for i := len(tx.openRest) - 1; i >= 0; i-- {
+		if _, ok := kept[tx.openRest[i].name]; !ok {
+			tx.discard(tx.openRest[i].name)
+		}
+	}
 	for name := range tx.open {
 		if _, ok := kept[name]; !ok {
 			tx.discard(name)
@@ -565,6 +634,11 @@ func (tx *Tx) anyDirty() bool {
 	}
 	if tx.open0 != nil && tx.open0.t.Dirty() {
 		return true
+	}
+	for i := range tx.openRest {
+		if tx.openRest[i].h.t.Dirty() {
+			return true
+		}
 	}
 	for _, h := range tx.open {
 		if h.t.Dirty() {
@@ -616,6 +690,16 @@ func (tx *Tx) writeRoots(dst *Tx, what string) error {
 		rec := tx.open0.ent.rec
 		rec.Root = tx.open0.t.Root()
 		if err := dst.reg().Put(tx.keyBytes(tx.open0Name), tree.EncodeRegRecordInto(&tx.recBuf, rec)); err != nil {
+			return fmt.Errorf("pando: registry %s: %w", what, err)
+		}
+	}
+	for _, sl := range tx.openRest {
+		if !sl.h.t.Dirty() {
+			continue
+		}
+		rec := sl.h.ent.rec
+		rec.Root = sl.h.t.Root()
+		if err := dst.reg().Put(tx.keyBytes(sl.name), tree.EncodeRegRecordInto(&tx.recBuf, rec)); err != nil {
 			return fmt.Errorf("pando: registry %s: %w", what, err)
 		}
 	}

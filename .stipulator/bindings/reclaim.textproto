@@ -1193,7 +1193,7 @@ bindings {
   backend: "go"
   symbol: "github.com/greatliontech/pando.Options"
   role: BINDING_ROLE_IMPLEMENTS
-  shape_hash: "5136e3ec5eed173a01b8e309e19f3e28b317e97799a09ab89344f116a1f7ec76"
+  shape_hash: "e73c1c991e7834502f40b15feb1644d1e5083dba8b5eb97f1141d95efebcc135"
 }
 
 bindings {

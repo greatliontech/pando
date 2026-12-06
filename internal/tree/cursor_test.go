@@ -2,9 +2,11 @@ package tree
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"slices"
 	"sort"
 	"testing"
 
@@ -533,5 +535,141 @@ func TestCursorFailureIsSticky(t *testing.T) {
 	fresh := rd.Cursor()
 	if !fresh.First() || !bytes.Equal(fresh.Key(), first) {
 		t.Fatalf("a fresh cursor over the healthy leaf: %v", fresh.Err())
+	}
+}
+
+// TestMergeCursorReverseFrontierAndLogicalStepping exercises reverse merge-cursor
+// navigation (landLeafRight, descendRightFrom, retreatFrontier, backStep,
+// prevMsgSlow, stepPrevInLeaf, and NextLogical) over multi-level buffered trees
+// with interleaved buffered puts, buffered deletes, and leaf-resident versions.
+func TestMergeCursorReverseFrontierAndLogicalStepping(t *testing.T) {
+	mp := newMemPager()
+	cfg := node.Config{
+		PageSize:     4096,
+		SuffixWidth:  8,
+		GroupTarget:  4,
+		Checksums:    true,
+		SpillDepth:   2,
+		DrainFullest: true,
+		BufferFence:  true,
+	}
+	cfg.InlineT = node.DeriveInlineT(&cfg)
+
+	tr := NewWriter(cfg, node.LeafSegregated{}, node.BranchBuffered{}, 0, mp, nil)
+	makeKey := func(logical int, ver uint64) []byte {
+		b := fmt.Appendf(nil, "acct/%04d/", logical)
+		var sfx [8]byte
+		binary.BigEndian.PutUint64(sfx[:], ^ver)
+		return append(b, sfx[:]...)
+	}
+
+	oracle := map[string][]byte{}
+	type kv struct {
+		k []byte
+		v []byte
+	}
+	var base []kv
+	for l := 0; l < 120; l++ {
+		for _, ver := range []uint64{30, 20, 10} {
+			k := makeKey(l, ver)
+			v := fmt.Appendf(nil, "base-%04d-%d-%s", l, ver, bytes.Repeat([]byte{'p'}, 40))
+			base = append(base, kv{k: k, v: v})
+			oracle[string(k)] = v
+		}
+	}
+	idx := 0
+	if err := tr.Load(func() ([]byte, []byte, bool, error) {
+		if idx >= len(base) {
+			return nil, nil, false, nil
+		}
+		e := base[idx]
+		idx++
+		return e.k, e.v, true, nil
+	}); err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+
+	for l := 0; l < 120; l += 2 {
+		kNew := makeKey(l, 40)
+		vNew := fmt.Appendf(nil, "buf-%04d-40", l)
+		if err := tr.Put(kNew, vNew); err != nil {
+			t.Fatal(err)
+		}
+		oracle[string(kNew)] = vNew
+
+		kDel := makeKey(l, 20)
+		if _, err := tr.Delete(kDel); err != nil {
+			t.Fatal(err)
+		}
+		delete(oracle, string(kDel))
+	}
+	for l := 50; l < 68; l++ {
+		for _, ver := range []uint64{40, 30, 20, 10} {
+			k := makeKey(l, ver)
+			if _, err := tr.Delete(k); err != nil {
+				t.Fatal(err)
+			}
+			delete(oracle, string(k))
+		}
+	}
+
+	wantKeys := slices.Sorted(func(yield func(string) bool) {
+		for k := range oracle {
+			if !yield(k) {
+				return
+			}
+		}
+	})
+
+	c := tr.Cursor()
+	defer c.ReleasePages()
+
+	var rev []string
+	for ok := c.Last(); ok; ok = c.Prev() {
+		k := string(c.Key())
+		v, err := c.Value()
+		if err != nil {
+			t.Fatalf("Value(%q): %v", k, err)
+		}
+		if !bytes.Equal(v, oracle[k]) {
+			t.Fatalf("Value(%q) = %q, want %q", k, v, oracle[k])
+		}
+		rev = append(rev, k)
+	}
+	if err := c.Err(); err != nil {
+		t.Fatalf("reverse Cursor.Err: %v", err)
+	}
+	slices.Reverse(rev)
+	if !slices.Equal(rev, wantKeys) {
+		t.Fatalf("reverse walk len=%d, want %d", len(rev), len(wantKeys))
+	}
+
+	probe := makeKey(67, 1)
+	if !c.SeekLT(probe) {
+		t.Fatal("SeekLT across tombstoned gap returned false")
+	}
+	wantIdx, _ := slices.BinarySearch(wantKeys, string(probe))
+	wantIdx--
+	for step := 0; step < 15 && wantIdx >= 0; step++ {
+		if got := string(c.Key()); got != wantKeys[wantIdx] {
+			t.Fatalf("SeekLT+Prev step %d = %q, want %q", step, got, wantKeys[wantIdx])
+		}
+		wantIdx--
+		if wantIdx >= 0 && !c.Prev() {
+			t.Fatalf("Prev ended early at step %d", step)
+		}
+	}
+
+	var logicalSeen []string
+	for ok := c.First(); ok; ok = c.NextLogical() {
+		k := c.Key()
+		logicalSeen = append(logicalSeen, string(k[:len(k)-8]))
+	}
+	if err := c.Err(); err != nil {
+		t.Fatalf("NextLogical Err: %v", err)
+	}
+	const wantLogical = 120 - (68 - 50)
+	if len(logicalSeen) != wantLogical {
+		t.Fatalf("NextLogical count = %d, want %d", len(logicalSeen), wantLogical)
 	}
 }

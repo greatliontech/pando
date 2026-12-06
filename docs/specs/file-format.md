@@ -57,7 +57,7 @@ This spec defines the on-disk wire format of the database file head, registry re
 
 **REQ-format-failed-barrier** (behavior): If an anchor checkpoint barrier, meta-slot write, or meta-slot barrier fails in either sync mode, the engine MUST latch (`ErrFaulted`) and refuse all subsequent reads, writes, and checkpoints until reopened; in `every-commit` sync, a failed pre-slot data barrier aborts the batch cleanly without writing the meta slot or latching the store.
 
-**REQ-format-adopted-meta** (behavior): During `Open`, the selected meta slot MUST be written back and synced by a barrier before any commit is accepted so an un-synced page-cached slot from a prior process cannot be overwritten as the sole fallback.
+**REQ-format-adopted-meta** (behavior): An adopted meta slot (selected at writable `Open` or adopted from a cross-process peer) MUST be written back and synced by a barrier before the handle writes any commit or shrinks the store so an un-synced page-cached slot from a prior writer cannot be overwritten as the sole fallback.
 
 **REQ-format-registry-record** (wire): Each entry in the registry B+tree (fixed at interleaved leaves, plain branches, `SuffixWidth = 0`, `GroupTarget = 16`, 4 KiB nodes) MUST map the tree's name bytes to a 16-byte little-endian record — with decoders rejecting unknown `LeafType` / `BranchType` values, unknown `Policy` bits, non-zero `Policy` or `SpillDepth` on non-buffered branches, and `NodeSizeExp > 4`:
 

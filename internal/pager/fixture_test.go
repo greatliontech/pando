@@ -22,6 +22,9 @@ func openOrCreate(path string, opt Options) (*Pager, error) {
 		}
 		return Open(path, opt)
 	}
+	if opt.Memory {
+		return Create(path, opt)
+	}
 	if _, err := os.Stat(path); errors.Is(err, fs.ErrNotExist) {
 		// Installed at once — before any commit — so the fixtures'
 		// file sits at its path from the start; the verb's own tests

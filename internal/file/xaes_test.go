@@ -554,3 +554,99 @@ func FuzzCipherRecoverAndOpenUntrustedBytes(f *testing.F) {
 		}
 	})
 }
+
+func TestSealAndOpenOverflowBodyEdgeMatrix(t *testing.T) {
+	key := bytes.Repeat([]byte{0x7a}, KeySize)
+	c, err := NewRandomCipher(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Empty payload round-trip and non-zero auth rejection.
+	auth := make([]byte, AEADOverhead)
+	for i := range auth {
+		auth[i] = 0xFF
+	}
+	if err := c.SealOverflowBody(nil, nil, auth, 10, 0); err != nil {
+		t.Fatalf("SealOverflowBody(empty): %v", err)
+	}
+	for i, b := range auth {
+		if b != 0 {
+			t.Fatalf("auth[%d] = %#x after empty SealOverflowBody, want 0", i, b)
+		}
+	}
+	if err := c.OpenOverflowBody(nil, nil, auth, 10, 0); err != nil {
+		t.Fatalf("OpenOverflowBody(empty, zero auth): %v", err)
+	}
+	auth[AEADOverhead-1] = 1
+	if err := c.OpenOverflowBody(nil, nil, auth, 10, 0); !errors.Is(err, ErrAuthFailed) {
+		t.Fatalf("OpenOverflowBody(empty, nonzero auth) = %v, want ErrAuthFailed", err)
+	}
+
+	// 2. Exact-capacity dst (cap(dst) < len(plain)+TagSize fallback) and
+	// roomy-capacity dst (in-place zero-alloc path).
+	plain := bytes.Repeat([]byte("overflow-segment-"), 300)
+	for _, roomy := range []bool{false, true} {
+		var dst []byte
+		if roomy {
+			dst = make([]byte, len(plain), len(plain)+TagSize)
+		} else {
+			dst = make([]byte, len(plain), len(plain))
+		}
+		var bodyAuth [AEADOverhead]byte
+		if err := c.SealOverflowBody(dst, plain, bodyAuth[:], 42, 2); err != nil {
+			t.Fatalf("SealOverflowBody(roomy=%v): %v", roomy, err)
+		}
+		if bytes.Equal(dst, plain) {
+			t.Fatalf("SealOverflowBody(roomy=%v) left plaintext unencrypted", roomy)
+		}
+
+		var out []byte
+		if roomy {
+			out = make([]byte, len(plain), len(plain)+TagSize)
+		} else {
+			out = make([]byte, len(plain), len(plain))
+		}
+		if err := c.OpenOverflowBody(out, dst, bodyAuth[:], 42, 2); err != nil {
+			t.Fatalf("OpenOverflowBody(roomy=%v): %v", roomy, err)
+		}
+		if !bytes.Equal(out, plain) {
+			t.Fatalf("OpenOverflowBody(roomy=%v) mismatch", roomy)
+		}
+
+		if err := c.OpenOverflowBody(out, dst, bodyAuth[:], 43, 2); !errors.Is(err, ErrAuthFailed) {
+			t.Fatalf("OpenOverflowBody wrong unit = %v, want ErrAuthFailed", err)
+		}
+		if err := c.OpenOverflowBody(out, dst, bodyAuth[:], 42, 3); !errors.Is(err, ErrAuthFailed) {
+			t.Fatalf("OpenOverflowBody wrong unit count = %v, want ErrAuthFailed", err)
+		}
+		if err := c.OpenOverflowBody(out, dst, bodyAuth[:AEADOverhead-1], 42, 2); !errors.Is(err, ErrAuthFailed) {
+			t.Fatalf("OpenOverflowBody short auth = %v, want ErrAuthFailed", err)
+		}
+		if err := c.OpenOverflowBody(out[:len(out)-1], dst, bodyAuth[:], 42, 2); !errors.Is(err, ErrAuthFailed) {
+			t.Fatalf("OpenOverflowBody short dst = %v, want ErrAuthFailed", err)
+		}
+		tampered := append([]byte(nil), dst...)
+		tampered[len(tampered)/2] ^= 0x01
+		if err := c.OpenOverflowBody(out, tampered, bodyAuth[:], 42, 2); !errors.Is(err, ErrAuthFailed) {
+			t.Fatalf("OpenOverflowBody tampered ciphertext = %v, want ErrAuthFailed", err)
+		}
+	}
+
+	// 3. Panic guards on invalid caller buffer geometry.
+	assertPanics := func(name string, fn func()) {
+		t.Helper()
+		defer func() {
+			if recover() == nil {
+				t.Fatalf("%s did not panic", name)
+			}
+		}()
+		fn()
+	}
+	assertPanics("short authDst", func() {
+		_ = c.SealOverflowBody(make([]byte, 16), make([]byte, 16), make([]byte, AEADOverhead-1), 2, 1)
+	})
+	assertPanics("short dst", func() {
+		_ = c.SealOverflowBody(make([]byte, 8), make([]byte, 16), make([]byte, AEADOverhead), 2, 1)
+	})
+}

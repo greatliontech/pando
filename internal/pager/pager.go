@@ -121,8 +121,12 @@ type Options struct {
 	// ReadOnly opens an existing store file in read-only mode (O_RDONLY /
 	// GENERIC_READ) under a shared non-blocking OS lock, performing zero
 	// writes, truncations, syncs, or sidecar creations. Incompatible with
-	// Create, Anchored, and CrossProcess.
+	// Create, Memory, Anchored, and CrossProcess.
 	ReadOnly bool
+	// Memory creates an ephemeral pathless store over anonymous virtual
+	// memory (requires path == "" and fresh == true; incompatible with
+	// Open, ReadOnly, and CrossProcess).
+	Memory bool
 	// NoFullFsync opts macOS durability barriers down from
 	// fcntl(F_FULLFSYNC) to host-buffer fsync(2); ignored on other
 	// operating systems.
@@ -509,6 +513,20 @@ func ValidateOptions(path string, opt Options, fresh bool) error {
 	default:
 		return fmt.Errorf("pando: unknown window policy %d", opt.Windows)
 	}
+	if opt.Memory {
+		if path != "" {
+			return fmt.Errorf("pando: Options.Memory requires an empty path (got %q)", path)
+		}
+		if opt.ReadOnly {
+			return fmt.Errorf("%w: Options.Memory cannot be combined with Options.ReadOnly", ErrReadOnly)
+		}
+		if opt.CrossProcess != nil {
+			return fmt.Errorf("pando: Options.Memory cannot be combined with CrossProcess")
+		}
+		if !fresh {
+			return fmt.Errorf("pando: Open cannot create an Options.Memory store; use Create or OpenOrCreate")
+		}
+	}
 	if opt.ReadOnly {
 		if fresh {
 			return fmt.Errorf("%w: cannot create store with Options.ReadOnly", ErrReadOnly)
@@ -543,7 +561,11 @@ func open(path string, opt Options, fresh bool) (_ *Pager, err error) {
 		opt.windowExtentMin = windowExtentMin
 	}
 	if opt.MaxSize == 0 {
-		opt.MaxSize = defaultMaxSize
+		if opt.Memory {
+			opt.MaxSize = DefaultMemoryMaxSize
+		} else {
+			opt.MaxSize = defaultMaxSize
+		}
 	}
 	if opt.CrossProcess != nil {
 		if !fresh && opt.VFS == nil {
@@ -554,16 +576,24 @@ func open(path string, opt Options, fresh bool) (_ *Pager, err error) {
 	v := opt.VFS
 	owned := false // a failed open closes only the handle it opened itself
 	if v == nil {
-		osv, oerr := openOSVFSOpts(path, osOpenOptions{
-			create:      fresh,
-			shared:      opt.sharedLock,
-			readOnly:    opt.ReadOnly,
-			noFullFsync: opt.NoFullFsync,
-		}, osHooks{})
-		if oerr != nil {
-			return nil, oerr
+		if opt.Memory {
+			mv, merr := NewMemoryVFS(opt.MaxSize)
+			if merr != nil {
+				return nil, merr
+			}
+			v, owned = mv, true
+		} else {
+			osv, oerr := openOSVFSOpts(path, osOpenOptions{
+				create:      fresh,
+				shared:      opt.sharedLock,
+				readOnly:    opt.ReadOnly,
+				noFullFsync: opt.NoFullFsync,
+			}, osHooks{})
+			if oerr != nil {
+				return nil, oerr
+			}
+			v, owned = osv, true
 		}
-		v, owned = osv, true
 	}
 	// A failed open returns no object, so it must release the handle
 	// it opened itself — the caller has nothing to close — and a
@@ -823,6 +853,9 @@ func (p *Pager) ReadOnly() bool { return p.readOnly }
 
 // Encrypted reports whether store-level XAES-256-GCM encryption is enabled.
 func (p *Pager) Encrypted() bool { return p.cipher != nil }
+
+// VFS returns the pager's underlying storage backend.
+func (p *Pager) VFS() VFS { return p.f }
 
 // RunVerified reports whether head's extent run digest was already
 // checked this open; MarkRunVerified records a successful check. The
@@ -1528,6 +1561,9 @@ func (p *Pager) Commit(root node.UnitID) error {
 	if uint64(p.highWater) > uint64(p.maxSize/UnitSize) {
 		return fmt.Errorf("%w: the batch's frontier (%d pages) exceeds MaxSize %d", ErrMaxSize, p.highWater, p.maxSize)
 	}
+	if err := p.ensureAdoptedSynced(); err != nil {
+		return err
+	}
 	need := int64(p.highWater) * UnitSize
 	if need > p.fileSize {
 		// The grow is sparse: it allocates no blocks, so a full disk
@@ -1733,7 +1769,8 @@ func (p *Pager) applyShrink() {
 		p.pendingShrink, p.pendingShrinkSeq = 0, 0
 		return
 	}
-	for _, ep := range p.coordReaders(p.meta.Seq) {
+	var extBuf [16]ReaderPin
+	for _, ep := range p.coordReadersInto(extBuf[:0], p.meta.Seq) {
 		if ep.Unsettled || ep.Seq < p.pendingShrinkSeq {
 			return
 		}
@@ -2073,7 +2110,8 @@ func (p *Pager) ReleasedUnits() uint64 { return p.releasedUnits.Load() }
 // slot has an unsettled generation seqlock whose pinned root cannot be
 // read safely. Write-path callers only.
 func (p *Pager) MaintStates() ([]file.Meta, error) {
-	extPins := p.coordReaders(p.meta.Seq)
+	var extBuf [16]ReaderPin
+	extPins := p.coordReadersInto(extBuf[:0], p.meta.Seq)
 	for _, ep := range extPins {
 		if ep.Unsettled {
 			return nil, fmt.Errorf("%w: cross-process reader slot (pid %d) has unsettled generation", node.ErrStructure, ep.PID)
@@ -2384,6 +2422,9 @@ func (p *Pager) Checkpoint() error {
 	}
 	if p.readOnly {
 		return ErrReadOnly
+	}
+	if err := p.ensureAdoptedSynced(); err != nil {
+		return err
 	}
 	if p.anchor == p.meta.Seq {
 		// Nothing new to anchor — but an owed shrink (a release whose

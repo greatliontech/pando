@@ -218,11 +218,11 @@ func (p *Pager) drainSnapsLocked() {
 	p.snaps = kept
 }
 
-func (p *Pager) coordReaders(reapLaggingBefore uint64) []ReaderPin {
+func (p *Pager) coordReadersInto(dst []ReaderPin, reapLaggingBefore uint64) []ReaderPin {
 	if p.coord == nil {
 		return nil
 	}
-	return p.coord.ActiveReaders(nil, reapLaggingBefore)
+	return p.coord.ActiveReaders(dst, reapLaggingBefore)
 }
 
 func (p *Pager) lockSnaps() {
@@ -237,7 +237,8 @@ func (p *Pager) PinStats() (pins uint64, states uint64, oldest uint64) {
 	if p.coord != nil {
 		p.coord.ReapStaleReaders()
 	}
-	extPins := p.coordReaders(0)
+	var extBuf [16]ReaderPin
+	extPins := p.coordReadersInto(extBuf[:0], 0)
 	var seenSeqs []uint64
 	p.snapsMu.Lock()
 	for _, sn := range p.snaps {
@@ -291,8 +292,10 @@ func (p *Pager) LivePins() bool {
 // consumable entry's interval can contain, and a release missed by
 // the memo only keeps an entry conservatively blocked one batch
 // longer.
-func (p *Pager) reclaimGate() (anchor uint64, pins []uint64) {
-	extPins := p.coordReaders(p.meta.Seq)
+func (p *Pager) reclaimGate(dst []uint64) (anchor uint64, pins []uint64) {
+	var extBuf [16]ReaderPin
+	extPins := p.coordReadersInto(extBuf[:0], p.meta.Seq)
+	pins = dst[:0]
 	p.lockSnaps()
 	anchor = p.anchor
 	for _, sn := range p.snaps {
@@ -325,7 +328,7 @@ func (p *Pager) reclaimGate() (anchor uint64, pins []uint64) {
 // a release seen late only defers a free.
 func (p *Pager) gate() (anchor uint64, pins []uint64) {
 	if !p.gateValid {
-		p.gateAnchor, p.gatePins = p.reclaimGate()
+		p.gateAnchor, p.gatePins = p.reclaimGate(p.gatePins[:0])
 		p.gateValid = true
 	}
 	return p.gateAnchor, p.gatePins
@@ -337,7 +340,8 @@ func (p *Pager) gate() (anchor uint64, pins []uint64) {
 // pullFree — the latter under allocMu, which serializes every reclaim
 // pull while the committer goroutine is parked at the fan-out barrier.
 func (p *Pager) ReclaimFloor() uint64 {
-	extPins := p.coordReaders(p.meta.Seq)
+	var extBuf [16]ReaderPin
+	extPins := p.coordReadersInto(extBuf[:0], p.meta.Seq)
 	p.lockSnaps()
 	floor := p.anchor
 	if len(p.snaps) > 0 && p.snaps[0].meta.Seq < floor {

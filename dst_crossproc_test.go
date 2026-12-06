@@ -1220,3 +1220,144 @@ func TestDSTExploreCrossProcessIntraHandleWriterAndReader(t *testing.T) {
 		return viol.err
 	})
 }
+
+// TestDSTExploreCrossProcessSaturatedQueueCancelAndClose uses writeQueueCap=1
+// under godst DPOR so 3 updates on p0 saturate writeq into WriteWaiters while
+// peer process p1 holds <path>.lock's writer grant and p0 concurrently cancels
+// UpdateContext and calls Close().
+func TestDSTExploreCrossProcessSaturatedQueueCancelAndClose(t *testing.T) {
+	simulation.ExploreTest(t, 53, simulation.ExploreOptions{
+		Mode:         simulation.Exhaustive,
+		MaxSchedules: 64,
+	}, func() error {
+		var viol dstViol
+
+		cpOpt := pando.Options{
+			MaxSize: 1 << 25,
+			CrossProcess: &pando.CrossProcessOptions{
+				MaxReaders:    8,
+				RetryInterval: 2 * time.Millisecond,
+			},
+		}
+		pando.SetWriteQueueCapForTest(&cpOpt, 1)
+
+		simulation.Host("db", func() {
+			bootDone := make(chan error, 1)
+			go simulation.Process("boot", func() {
+				db, err := pando.Create(dstPath, cpOpt, func(tx *pando.Tx) error {
+					_, err := tx.CreateTree("kv", pando.TreeConfig{})
+					return err
+				})
+				if err != nil {
+					bootDone <- err
+					return
+				}
+				bootDone <- db.Close()
+			})
+			if err := <-bootDone; err != nil {
+				viol.record(fmt.Errorf("boot: %w", err))
+				return
+			}
+
+			p0Done := make(chan struct{})
+			var openWG sync.WaitGroup
+			openWG.Add(2)
+			var procWG sync.WaitGroup
+			procWG.Add(2)
+
+			go func() {
+				defer procWG.Done()
+				simulation.Process("p1", func() {
+					db1, err := pando.Open(dstPath, cpOpt)
+					openWG.Done()
+					if err != nil {
+						viol.record(fmt.Errorf("p1 Open: %w", err))
+						return
+					}
+					defer db1.Close()
+					openWG.Wait()
+					viol.record(db1.Update(func(tx *pando.Tx) error {
+						tr, err := tx.Tree("kv")
+						if err != nil {
+							return err
+						}
+						if err := tr.Put([]byte("p1"), []byte("v")); err != nil {
+							return err
+						}
+						<-p0Done
+						return nil
+					}))
+				})
+			}()
+
+			go func() {
+				defer procWG.Done()
+				simulation.Process("p0", func() {
+					defer close(p0Done)
+					db0, err := pando.Open(dstPath, cpOpt)
+					openWG.Done()
+					if err != nil {
+						viol.record(fmt.Errorf("p0 Open: %w", err))
+						return
+					}
+					openWG.Wait()
+
+					ctx, cancel := context.WithCancel(context.Background())
+					var wg sync.WaitGroup
+					wg.Add(5)
+
+					for i := range 2 {
+						go func() {
+							defer wg.Done()
+							uerr := db0.Update(func(tx *pando.Tx) error {
+								tr, err := tx.Tree("kv")
+								if err != nil {
+									return err
+								}
+								return tr.Put([]byte(fmt.Sprintf("p0-%d", i)), []byte("v"))
+							})
+							if uerr != nil && !errors.Is(uerr, pando.ErrClosed) {
+								viol.record(fmt.Errorf("p0 Update(%d): %w", i, uerr))
+							}
+						}()
+					}
+
+					go func() {
+						defer wg.Done()
+						uerr := db0.UpdateContext(ctx, func(tx *pando.Tx) error {
+							tr, err := tx.Tree("kv")
+							if err != nil {
+								return err
+							}
+							return tr.Put([]byte("p0-ctx"), []byte("v"))
+						})
+						if uerr != nil && !errors.Is(uerr, context.Canceled) && !errors.Is(uerr, pando.ErrClosed) {
+							viol.record(fmt.Errorf("p0 UpdateContext: %w", uerr))
+						}
+					}()
+
+					go func() {
+						defer wg.Done()
+						runtime.Gosched()
+						cancel()
+					}()
+
+					go func() {
+						defer wg.Done()
+						runtime.Gosched()
+						runtime.Gosched()
+						if cerr := db0.Close(); cerr != nil && !errors.Is(cerr, pando.ErrClosed) {
+							viol.record(fmt.Errorf("p0 Close: %w", cerr))
+						}
+					}()
+
+					wg.Wait()
+					_ = db0.Close()
+				})
+			}()
+
+			procWG.Wait()
+		})
+		return viol.err
+	})
+}

@@ -28,6 +28,9 @@ func openOrCreateWithVFS(path string, opt Options, vfs pager.VFS) (*DB, error) {
 		}
 		return openWithVFS(path, opt, vfs)
 	}
+	if opt.Memory {
+		return Create(path, opt, nil)
+	}
 	if _, err := os.Stat(path); errors.Is(err, fs.ErrNotExist) {
 		return Create(path, opt, nil)
 	}

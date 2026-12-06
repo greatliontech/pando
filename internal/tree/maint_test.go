@@ -1069,3 +1069,74 @@ func TestRelocateAndUpsertSurfaceParkedExtentRetirementFault(t *testing.T) {
 		}
 	})
 }
+
+// TestKeyOverflowExtentRetireAndRelocate exercises key-overflow extents (> InlineT)
+// across overwrite, Delete, DeleteRange, RelocateRange, and Drop, verifying
+// retireKeyExtent and onKeyExt unit conservation.
+func TestKeyOverflowExtentRetireAndRelocate(t *testing.T) {
+	mp := newMemPager()
+	cfg := node.Config{
+		PageSize:    4096,
+		GroupTarget: 4,
+		Checksums:   true,
+	}
+	cfg.InlineT = node.DeriveInlineT(&cfg)
+
+	tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchPlain{}, 0, mp, nil)
+	makeBigKey := func(i int) []byte {
+		hdr := fmt.Appendf(nil, "bigkey-%03d-", i)
+		return append(hdr, bytes.Repeat([]byte{byte('a' + (i % 26))}, 5200)...)
+	}
+
+	for i := 0; i < 16; i++ {
+		if err := tr.Put(makeBigKey(i), fmt.Appendf(nil, "val-%03d-v1", i)); err != nil {
+			t.Fatalf("Put %d: %v", i, err)
+		}
+	}
+	if err := tr.Put(makeBigKey(0), []byte("val-000-v2")); err != nil {
+		t.Fatalf("overwrite big key 0: %v", err)
+	}
+	if existed, err := tr.Delete(makeBigKey(1)); err != nil || !existed {
+		t.Fatalf("Delete big key 1 = (%v, %v), want (true, nil)", existed, err)
+	}
+	if err := tr.DeleteRange(makeBigKey(2), makeBigKey(6)); err != nil {
+		t.Fatalf("DeleteRange big keys [2,6): %v", err)
+	}
+
+	moved, done, err := tr.RelocateRange(2, mp.next, 64, func(_, _, _ int) bool { return true }, nil)
+	if err != nil || !done || moved == 0 {
+		t.Fatalf("RelocateRange = (moved=%d, done=%v, err=%v), want (>0, true, nil)", moved, done, err)
+	}
+
+	for i := 0; i < 16; i++ {
+		got, ok, err := tr.Get(makeBigKey(i))
+		if err != nil {
+			t.Fatalf("Get(%d): %v", i, err)
+		}
+		if i >= 1 && i < 6 {
+			if ok {
+				t.Fatalf("key %d survived deletion", i)
+			}
+			continue
+		}
+		want := fmt.Appendf(nil, "val-%03d-v1", i)
+		if i == 0 {
+			want = []byte("val-000-v2")
+		}
+		if !ok || !bytes.Equal(got, want) {
+			t.Fatalf("key %d = (%q, %v), want (%q, true)", i, got, ok, want)
+		}
+	}
+
+	if err := tr.Drop(); err != nil {
+		t.Fatalf("Drop: %v", err)
+	}
+	for u := node.UnitID(1); u < mp.next; u++ {
+		if _, allocated := mp.allocEnd[u]; !allocated {
+			continue
+		}
+		if mp.retired[u] != 1 {
+			t.Fatalf("unit %d retired %d times, want 1", u, mp.retired[u])
+		}
+	}
+}

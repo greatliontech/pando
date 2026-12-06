@@ -143,6 +143,7 @@ func (c *Coordinator) waitCommitLoop(
 	ctx context.Context,
 	closeCh <-chan struct{},
 	afterSeq uint64,
+	checkAbort func() error,
 	checkDiskSeq func() (uint64, error),
 ) (uint64, error) {
 	hdr := c.header()
@@ -160,11 +161,12 @@ func (c *Coordinator) waitCommitLoop(
 
 	// Zero-lost-wakeup ordering without a per-call closeCh watcher goroutine:
 	// Waiters was incremented before entering waitCommitLoop; each iteration
-	// loads fseq = hdr.FutexSeq BEFORE checking CommittedSeq, ctx.Done(),
-	// closeCh, and c.closing. DB.Close() closes db.closing BEFORE calling
-	// coord.WakeWaiters() (which increments hdr.FutexSeq and calls FUTEX_WAKE
-	// whenever Waiters > 0), and Coordinator.Drain() closes c.closing BEFORE
-	// incrementing hdr.FutexSeq and calling wakeFutex.
+	// loads fseq = hdr.FutexSeq BEFORE checking CommittedSeq, checkAbort,
+	// ctx.Done(), closeCh, and c.closing. DB.Close() closes db.waitClose BEFORE
+	// calling coord.WakeWaiters() (which increments hdr.FutexSeq and calls
+	// FUTEX_WAKE whenever Waiters > 0), setFault() latches p.fault BEFORE
+	// notifyFaultWaiters() calls WakeWaiters(), and Coordinator.Drain() closes
+	// c.closing BEFORE incrementing hdr.FutexSeq and calling wakeFutex.
 	const pollCap = 50 * time.Millisecond
 	lastCheck := time.Now()
 	for {
@@ -172,26 +174,46 @@ func (c *Coordinator) waitCommitLoop(
 		if cur := atomic.LoadUint64(&hdr.CommittedSeq); cur > afterSeq {
 			return cur, nil
 		}
+		if checkAbort != nil {
+			if err := checkAbort(); err != nil {
+				return 0, err
+			}
+		}
 		select {
-		case <-ctx.Done():
-			return 0, ctx.Err()
 		case <-closeCh:
 			return 0, ErrCoordinatorClosed
 		case <-c.closing:
 			return 0, ErrCoordinatorClosed
+		case <-ctx.Done():
+			if checkAbort != nil {
+				if err := checkAbort(); err != nil {
+					return 0, err
+				}
+			}
+			return 0, ctx.Err()
 		default:
 		}
 		errno := futexWaitTimeout(&hdr.FutexSeq, fseq, pollCap)
 		if cur := atomic.LoadUint64(&hdr.CommittedSeq); cur > afterSeq {
 			return cur, nil
 		}
+		if checkAbort != nil {
+			if err := checkAbort(); err != nil {
+				return 0, err
+			}
+		}
 		select {
-		case <-ctx.Done():
-			return 0, ctx.Err()
 		case <-closeCh:
 			return 0, ErrCoordinatorClosed
 		case <-c.closing:
 			return 0, ErrCoordinatorClosed
+		case <-ctx.Done():
+			if checkAbort != nil {
+				if err := checkAbort(); err != nil {
+					return 0, err
+				}
+			}
+			return 0, ctx.Err()
 		default:
 		}
 		// Check durable meta (and local Faulted state) on timeout, elapsed

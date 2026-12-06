@@ -3,11 +3,13 @@
 package pando_test
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/simulation"
@@ -245,4 +247,121 @@ func dstEraWitness(t *testing.T, runs, hits *atomic.Int64, want int64, era strin
 		t.Fatalf("no cut landed %s: that era was never exercised", era)
 	}
 	t.Logf("%d of %d cuts landed %s", hits.Load(), want, era)
+}
+
+// TestDSTExploreOptionsMemoryConcurrencyAndClone exercises Options{Memory: true}
+// under godst systematic DPOR schedule exploration (testing anonymous mmap,
+// mprotect windows, madvise shrink decommit, concurrent UpdateScopedContext +
+// View + Snapshot.CloneTo export into simulated OS storage, and Close).
+func TestDSTExploreOptionsMemoryConcurrencyAndClone(t *testing.T) {
+	simulation.ExploreTest(t, 37, simulation.ExploreOptions{
+		Mode:         simulation.Exhaustive,
+		MaxSchedules: 32,
+	}, func() error {
+		var viol dstViol
+		simulation.Host("mem", func() {
+			db, err := pando.OpenOrCreate("", pando.Options{
+				Memory:  true,
+				MaxSize: 32 << 20,
+			}, func(tx *pando.Tx) error {
+				for _, tn := range []string{"a", "b"} {
+					tr, err := tx.CreateTree(tn, pando.TreeConfig{Leaf: pando.LeafSegregated, Branch: pando.BranchSegregated})
+					if err != nil {
+						return err
+					}
+					if err := tr.Put([]byte("seed"), []byte("init")); err != nil {
+						return err
+					}
+				}
+				return nil
+			})
+			if err != nil {
+				viol.record(err)
+				return
+			}
+
+			var wg sync.WaitGroup
+			for w := 0; w < 2; w++ {
+				wg.Add(1)
+				treeName := "a"
+				if w == 1 {
+					treeName = "b"
+				}
+				go func(tn string) {
+					defer wg.Done()
+					if uerr := db.UpdateScopedContext(context.Background(), []string{tn}, func(tx *pando.Tx) error {
+						tr, err := tx.Tree(tn)
+						if err != nil {
+							return err
+						}
+						for i := 0; i < 6; i++ {
+							if err := tr.Put(fmt.Appendf(nil, "k/%d", i), []byte("val-payload")); err != nil {
+								return err
+							}
+						}
+						return nil
+					}); uerr != nil {
+						viol.record(uerr)
+					}
+				}(treeName)
+			}
+
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if verr := db.View(func(tx *pando.Tx) error {
+					tr, err := tx.Tree("a")
+					if err != nil {
+						return err
+					}
+					v, ok, err := tr.Get([]byte("seed"))
+					if err != nil || !ok || string(v) != "init" {
+						return fmt.Errorf("seed = (%q, %v, %v)", v, ok, err)
+					}
+					return nil
+				}); verr != nil {
+					viol.record(verr)
+				}
+			}()
+
+			wg.Wait()
+			if _, cerr := db.CompactStep(16); cerr != nil {
+				viol.record(cerr)
+			}
+			sn, serr := db.Snapshot()
+			if serr != nil {
+				viol.record(serr)
+			} else {
+				if cerr := sn.CloneTo(dstPath); cerr != nil {
+					viol.record(cerr)
+				}
+				_ = sn.Close()
+			}
+			if cerr := db.Close(); cerr != nil {
+				viol.record(cerr)
+				return
+			}
+
+			diskDB, oerr := pando.Open(dstPath, pando.Options{ReadOnly: true, MaxSize: 32 << 20})
+			if oerr != nil {
+				viol.record(oerr)
+				return
+			}
+			defer diskDB.Close()
+			if verr := diskDB.View(func(tx *pando.Tx) error {
+				trA, err := tx.Tree("a")
+				if err != nil {
+					return err
+				}
+				_, ok, err := trA.Get([]byte("k/5"))
+				if err != nil || !ok {
+					return fmt.Errorf("cloned a/k/5 = (%v, %v)", ok, err)
+				}
+				return nil
+			}); verr != nil {
+				viol.record(verr)
+			}
+		})
+		return viol.err
+	})
 }

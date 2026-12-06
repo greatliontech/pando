@@ -703,11 +703,13 @@ func TestPublicSurfaceNoMergeAndSingleAmortizer(t *testing.T) {
 	// UpdateScoped) and sorted stream bulk replacement (Tree.Load) — never a
 	// merge or value-combining callback.
 	allowedFuncMethods := map[string]bool{
-		"*pando.DB.View":         true,
-		"*pando.DB.Update":       true,
-		"*pando.DB.UpdateScoped": true,
-		"*pando.Snapshot.View":   true,
-		"*pando.Tree.Load":       true,
+		"*pando.DB.View":                true,
+		"*pando.DB.Update":              true,
+		"*pando.DB.UpdateContext":       true,
+		"*pando.DB.UpdateScoped":        true,
+		"*pando.DB.UpdateScopedContext": true,
+		"*pando.Snapshot.View":          true,
+		"*pando.Tree.Load":              true,
 	}
 	checkMethodSet := func(pt reflect.Type) {
 		for i := 0; i < pt.NumMethod(); i++ {

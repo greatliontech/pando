@@ -3,12 +3,14 @@ package pager
 import (
 	"cmp"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"slices"
 	"sync/atomic"
 	"time"
+	"unsafe"
 
 	"github.com/greatliontech/pando/internal/file"
 	"github.com/greatliontech/pando/internal/node"
@@ -82,6 +84,42 @@ func (p *Pager) writeBackAdoptedSlot(a, b []byte, slot int) error {
 		return fmt.Errorf("pager: adopted slot barrier: %w", err)
 	}
 	return nil
+}
+
+func (p *Pager) ensureAdoptedSynced() error {
+	if p.adoptedSynced || p.coord == nil {
+		return nil
+	}
+	if err := p.writeBackAdoptedSlot(p.coord.adoptedRaw[0][:], p.coord.adoptedRaw[1][:], p.coord.adoptedSlot); err != nil {
+		return p.setFault(err)
+	}
+	p.adoptedSynced = true
+	return nil
+}
+
+func loadMappedSlotAtomic(dst *[file.EncryptedSlotSize]byte, src []byte) {
+	const words = file.EncryptedSlotSize / 8
+	for i := 0; i < words; i++ {
+		w := atomic.LoadUint64((*uint64)(unsafe.Pointer(&src[i*8])))
+		binary.NativeEndian.PutUint64(dst[i*8:], w)
+	}
+}
+
+func (p *Pager) readSlotsFast(a, b *[file.EncryptedSlotSize]byte) error {
+	const minMappedBytes = file.SlotBOffset + file.EncryptedSlotSize
+	// On Windows (WindowsShrinkGate == true), (*osVFS).Truncate temporarily
+	// unmaps all views [0, prev) back to PAGE_NOACCESS placeholders under
+	// p.shrinkMu, so reading p.m without ShrinkRLock (e.g. from WaitCommit or
+	// pre-ShrinkRLock stabilizeReaderMeta) could fault; fall back to Pread.
+	if _, isOS := p.f.(*osVFS); !WindowsShrinkGate && isOS && len(p.m) >= minMappedBytes && p.liveFileSize.Load() >= metaBytes {
+		base := uintptr(unsafe.Pointer(&p.m[0]))
+		if base&7 == 0 {
+			loadMappedSlotAtomic(a, p.m[:file.EncryptedSlotSize])
+			loadMappedSlotAtomic(b, p.m[file.SlotBOffset:file.SlotBOffset+file.EncryptedSlotSize])
+			return nil
+		}
+	}
+	return p.preadSlotsRaw(a, b)
 }
 
 func (p *Pager) preadSlotsRaw(a, b *[file.EncryptedSlotSize]byte) error {
@@ -236,36 +274,80 @@ func (p *Pager) ReadDurableSeq() (uint64, error) {
 	if err := p.Faulted(); err != nil {
 		return 0, err
 	}
-	m, _, err := p.readDiskSlotsWithCipher(nil)
+	if p.coord != nil {
+		var raw [2][file.EncryptedSlotSize]byte
+		if err := p.readSlotsFast(&raw[0], &raw[1]); err == nil {
+			if vc := p.coord.verifiedSlots.Load(); vc != nil && vc.raw == raw {
+				return vc.meta.Seq, nil
+			}
+		}
+	}
+	var raw [2][file.EncryptedSlotSize]byte
+	m, slot, err := p.readDiskSlotsWithCipher(&raw)
 	if err != nil {
 		return 0, err
+	}
+	if p.coord != nil {
+		p.coord.storeVerifiedSlots(&raw, m, slot)
 	}
 	return m.Seq, nil
 }
 
-func (p *Pager) stabilizeReaderMeta(coord *Coordinator, slotIdx int) (file.Meta, int, error) {
+func (c *Coordinator) storeVerifiedSlots(raw *[2][file.EncryptedSlotSize]byte, m file.Meta, slot int) {
+	if cur := c.verifiedSlots.Load(); cur != nil && cur.raw == *raw {
+		return
+	}
+	c.verifiedSlots.Store(&verifiedSlotCache{
+		raw:  *raw,
+		meta: m,
+		slot: slot,
+	})
+}
+
+func (p *Pager) readReaderSlotsWithCipher(coord *Coordinator, rawOut *[2][file.EncryptedSlotSize]byte) (file.Meta, int, error) {
+	if err := p.readSlotsFast(&rawOut[0], &rawOut[1]); err == nil {
+		if vc := coord.verifiedSlots.Load(); vc != nil && vc.raw == *rawOut {
+			return vc.meta, vc.slot, nil
+		}
+	}
+	m, slot, err := p.readDiskSlotsWithCipher(rawOut)
+	if err != nil {
+		return file.Meta{}, 0, err
+	}
+	coord.storeVerifiedSlots(rawOut, m, slot)
+	return m, slot, nil
+}
+
+func (p *Pager) stabilizeReaderMeta(coord *Coordinator, slotIdx int, rawOut *[2][file.EncryptedSlotSize]byte) (file.Meta, int, error) {
 	// Publish conservative floor sentinel (Seq=1, Root=0) BEFORE reading m1 so
 	// no concurrent writer can reclaim m1's pages or shrink below m1's frontier
 	// before m1 is published, while MaintStates/SweepLeaked treats Root=0 as an
 	// empty registry without walking any unverified page ID.
 	coord.PublishReaderSlot(slotIdx, 1, 0)
 	var raw1, raw2 [2][file.EncryptedSlotSize]byte
-	m1, slot1, err := p.readDiskSlotsWithCipher(&raw1)
+	m1, slot1, err := p.readReaderSlotsWithCipher(coord, &raw1)
 	if err != nil {
 		return file.Meta{}, 0, err
 	}
 	for {
 		coord.PublishReaderSlot(slotIdx, m1.Seq, node.UnitID(m1.Root))
-		if err := p.preadSlotsRaw(&raw2[0], &raw2[1]); err == nil && raw2 == raw1 {
+		if err := p.readSlotsFast(&raw2[0], &raw2[1]); err == nil && raw2 == raw1 {
+			if rawOut != nil {
+				*rawOut = raw1
+			}
 			return m1, slot1, nil
 		}
-		m2, slot2, err := p.readDiskSlotsWithCipher(&raw1)
+		m2, slot2, err := p.readReaderSlotsWithCipher(coord, &raw2)
 		if err != nil {
 			return file.Meta{}, 0, err
 		}
 		if m2 == m1 {
+			if rawOut != nil {
+				*rawOut = raw2
+			}
 			return m1, slot1, nil
 		}
+		raw1 = raw2
 		m1, slot1 = m2, slot2
 	}
 }
@@ -498,13 +580,14 @@ func (p *Pager) openCrossProcess(path string, copts CoordinatorOptions, key []by
 	// <path>, and loading the RPL chain so no concurrent writer can reclaim
 	// RPL segments mid-open.
 	var (
+		raw  [2][file.EncryptedSlotSize]byte
 		m    file.Meta
 		slot int
 	)
 	slotIdx, serr := coord.AcquireReaderSlot()
 	if serr == nil {
 		defer coord.ReleaseReaderSlot(slotIdx)
-		m, slot, err = p.stabilizeReaderMeta(coord, slotIdx)
+		m, slot, err = p.stabilizeReaderMeta(coord, slotIdx, &raw)
 		if err != nil {
 			return err
 		}
@@ -513,10 +596,11 @@ func (p *Pager) openCrossProcess(path string, copts CoordinatorOptions, key []by
 			return werr
 		}
 		defer coord.ReleaseWriter()
-		m, slot, err = p.readDiskSlotsWithCipher(nil)
+		m, slot, err = p.readDiskSlotsWithCipher(&raw)
 		if err != nil {
 			return err
 		}
+		coord.storeVerifiedSlots(&raw, m, slot)
 	} else {
 		return serr
 	}
@@ -542,6 +626,8 @@ func (p *Pager) openCrossProcess(path string, copts CoordinatorOptions, key []by
 	p.anchor = m.Seq
 	p.anchorMeta = m
 	p.adoptedSynced = false
+	coord.adoptedRaw = raw
+	coord.adoptedSlot = slot
 	if frontierBytes := int64(m.HighWater) * UnitSize; sz > minPhysicalStoreBytes(frontierBytes) {
 		p.pendingShrink = frontierBytes
 		p.pendingShrinkSeq = m.Seq
@@ -581,7 +667,7 @@ func (p *Pager) Coordinator() *Coordinator { return p.coord }
 // Meta.Seq advances past this handle's prior observedSeq, and returns a pinned
 // *Snap over the persistent mapping without remapping.
 func (p *Pager) AcquireSharedSnap(slotIdx, hint int, committed *atomic.Pointer[Snap]) (*Snap, int, error) {
-	m, _, err := p.stabilizeReaderMeta(p.coord, slotIdx)
+	m, _, err := p.stabilizeReaderMeta(p.coord, slotIdx, nil)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -657,9 +743,10 @@ func (p *Pager) AcquireSharedSnap(slotIdx, hint int, committed *atomic.Pointer[S
 
 // SyncFromDiskForWrite synchronizes Pager write state with <path> while the
 // caller holds <path>.lock's exclusive writer lock (REQ-core-cross-process):
-// writing back and barriering any un-synced adopted meta slot
-// (REQ-format-adopted-meta), adopting any newer peer commit, reloading the
-// RPL, resetting local allocSeqs/caches/packed state, and refreshing fileSize.
+// adopting any newer peer commit, recording any un-synced adopted meta slot for
+// pre-commit write-back and barrier in Commit/Checkpoint (REQ-format-adopted-meta),
+// reloading the RPL, resetting local allocSeqs/caches/packed state, and
+// refreshing fileSize.
 func (p *Pager) SyncFromDiskForWrite(committed *atomic.Pointer[Snap]) (adopted bool, err error) {
 	var raw [2][file.EncryptedSlotSize]byte
 	m, slot, err := p.readDiskSlotsWithCipher(&raw)
@@ -674,11 +761,10 @@ func (p *Pager) SyncFromDiskForWrite(committed *atomic.Pointer[Snap]) (adopted b
 	}
 
 	if m.Seq == p.meta.Seq {
+		p.coord.storeVerifiedSlots(&raw, m, slot)
 		if !p.adoptedSynced {
-			if err := p.writeBackAdoptedSlot(raw[0][:], raw[1][:], slot); err != nil {
-				return false, p.setFault(err)
-			}
-			p.adoptedSynced = true
+			p.coord.adoptedRaw = raw
+			p.coord.adoptedSlot = slot
 		}
 		if err := p.syncWriterFileSize(m, false); err != nil {
 			return false, err
@@ -687,12 +773,14 @@ func (p *Pager) SyncFromDiskForWrite(committed *atomic.Pointer[Snap]) (adopted b
 		return false, nil
 	}
 
-	// A peer writer committed newer state: write back and barrier the adopted
-	// slot before building on top of it (REQ-format-adopted-meta).
-	if err := p.writeBackAdoptedSlot(raw[0][:], raw[1][:], slot); err != nil {
-		return false, p.setFault(err)
-	}
-	p.adoptedSynced = true
+	// Record the peer's newest slot for pre-commit write-back and barrier in
+	// ensureAdoptedSynced so read-only or aborted batches pay zero barriers
+	// while any committing batch barriers the fallback slot before touching
+	// the file (REQ-format-adopted-meta).
+	p.coord.storeVerifiedSlots(&raw, m, slot)
+	p.adoptedSynced = false
+	p.coord.adoptedRaw = raw
+	p.coord.adoptedSlot = slot
 
 	if err := p.syncWriterFileSize(m, true); err != nil {
 		return false, err

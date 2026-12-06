@@ -93,26 +93,123 @@ func (ent *catEntry) writer(t *tree.Tree, root node.UnitID, w tree.PageWriter, u
 	t.ResetWriterBound(ent.cfg, ent.leaf.impl, ent.branch.impl, ent.bb, root, w, units)
 }
 
+const catMaxSliceEntries = 31
+
+type catNamedEntry struct {
+	name string
+	ent  catEntry
+}
+
+func catEntryEqual(a, b catEntry) bool {
+	return a.rec == b.rec && a.cfg == b.cfg && a.leaf.pub == b.leaf.pub && a.branch.pub == b.branch.pub
+}
+
 // catalog caches resolved registry entries for one committed state,
 // keyed by commit sequence, keeping the first entry inline so single-tree
-// workloads pay neither map allocation nor hash probing.
+// workloads pay neither slice nor map allocation, using a flat slice for
+// multi-tree stores up to 32 trees, and storing *catEntry pointers when
+// promoted to a map so map buckets stay inline (sizeof(catEntry) > 128)
+// and unchanged entries share their immutable *catEntry across commits.
 type catalog struct {
-	seq   uint64
-	has0  bool
-	name0 string
-	ent0  catEntry
-	m     map[string]catEntry
+	seq     uint64
+	has0    bool
+	name0   string
+	ent0    catEntry
+	entries []catNamedEntry
+	m       map[string]*catEntry
+}
+
+func (cat *catalog) hasName(name string) bool {
+	if cat.has0 && cat.name0 == name {
+		return true
+	}
+	for i := range cat.entries {
+		if cat.entries[i].name == name {
+			return true
+		}
+	}
+	if len(cat.m) > 0 {
+		_, ok := cat.m[name]
+		return ok
+	}
+	return false
 }
 
 func (cat *catalog) lookup(name string) (catEntry, bool) {
 	if cat.has0 && cat.name0 == name {
 		return cat.ent0, true
 	}
+	for i := range cat.entries {
+		if cat.entries[i].name == name {
+			return cat.entries[i].ent, true
+		}
+	}
 	if len(cat.m) > 0 {
-		ent, ok := cat.m[name]
-		return ent, ok
+		if p, ok := cat.m[name]; ok {
+			return *p, true
+		}
 	}
 	return catEntry{}, false
+}
+
+func (cat *catalog) put(name string, ent catEntry, extraCap int) {
+	if !cat.has0 || cat.name0 == name {
+		cat.has0, cat.name0, cat.ent0 = true, name, ent
+		return
+	}
+	if cat.m != nil {
+		if prev, ok := cat.m[name]; ok && catEntryEqual(*prev, ent) {
+			return
+		}
+		p := new(catEntry)
+		*p = ent
+		cat.m[name] = p
+		return
+	}
+	for i := range cat.entries {
+		if cat.entries[i].name == name {
+			cat.entries[i].ent = ent
+			return
+		}
+	}
+	if len(cat.entries) < catMaxSliceEntries {
+		if cap(cat.entries) == 0 && extraCap > 1 {
+			cat.entries = make([]catNamedEntry, 0, min(catMaxSliceEntries, extraCap))
+		}
+		cat.entries = append(cat.entries, catNamedEntry{name: name, ent: ent})
+		return
+	}
+	slab := make([]catEntry, len(cat.entries)+1)
+	cat.m = make(map[string]*catEntry, max(32, len(cat.entries)+extraCap+1))
+	for i, kv := range cat.entries {
+		slab[i] = kv.ent
+		cat.m[kv.name] = &slab[i]
+	}
+	cat.entries = nil
+	slab[len(slab)-1] = ent
+	cat.m[name] = &slab[len(slab)-1]
+}
+
+func cloneCatalogBase(old *catalog, seq uint64, extra int) catalog {
+	next := catalog{seq: seq}
+	if old == nil || old.seq != seq {
+		return next
+	}
+	next.has0, next.name0, next.ent0 = old.has0, old.name0, old.ent0
+	if len(old.m) > 0 {
+		next.m = make(map[string]*catEntry, len(old.m)+extra)
+		for k, v := range old.m {
+			next.m[k] = v
+		}
+	} else if len(old.entries) > 0 {
+		if extra > 0 && len(old.entries)+extra <= catMaxSliceEntries {
+			next.entries = make([]catNamedEntry, len(old.entries), len(old.entries)+extra)
+			copy(next.entries, old.entries)
+		} else {
+			next.entries = slices.Clone(old.entries)
+		}
+	}
+	return next
 }
 
 func (db *DB) publishCatEntry(seq uint64, name string, ent catEntry) {
@@ -120,28 +217,13 @@ func (db *DB) publishCatEntry(seq uint64, name string, ent catEntry) {
 	if old != nil && old.seq > seq {
 		return
 	}
-	if old == nil || old.seq != seq || (!old.has0 && len(old.m) == 0) {
+	if old == nil || old.seq != seq || (!old.has0 && len(old.entries) == 0 && len(old.m) == 0) {
 		db.cat.Store(&catalog{seq: seq, has0: true, name0: name, ent0: ent})
 		return
 	}
-	if old.has0 && old.name0 == name {
-		var m map[string]catEntry
-		if len(old.m) > 0 {
-			m = make(map[string]catEntry, len(old.m))
-			for k, v := range old.m {
-				m[k] = v
-			}
-		}
-		db.cat.Store(&catalog{seq: seq, has0: true, name0: name, ent0: ent, m: m})
-		return
-	}
-	capHint := max(8, len(old.m)+4)
-	m := make(map[string]catEntry, capHint)
-	for k, v := range old.m {
-		m[k] = v
-	}
-	m[name] = ent
-	db.cat.Store(&catalog{seq: seq, has0: old.has0, name0: old.name0, ent0: old.ent0, m: m})
+	next := cloneCatalogBase(old, seq, 1)
+	next.put(name, ent, 1)
+	db.cat.Store(&next)
 }
 
 func (db *DB) advanceCatalog(tx *Tx, newSeq uint64) {
@@ -149,45 +231,53 @@ func (db *DB) advanceCatalog(tx *Tx, newSeq uint64) {
 	if old != nil && old.seq > newSeq {
 		return
 	}
-	if tx.open0 != nil && len(tx.open) == 0 &&
-		(old == nil || old.seq != tx.seq || (len(old.m) == 0 && (!old.has0 || old.name0 == tx.open0Name))) {
+	if tx.open0 != nil && len(tx.openRest) == 0 && len(tx.open) == 0 &&
+		(old == nil || old.seq != tx.seq || (len(old.entries) == 0 && len(old.m) == 0 && (!old.has0 || old.name0 == tx.open0Name))) {
 		ent := tx.open0.ent
 		ent.rec.Root = tx.open0.t.Root()
 		db.cat.Store(&catalog{seq: newSeq, has0: true, name0: tx.open0Name, ent0: ent})
 		return
 	}
+	extra := 0
 	var next catalog
-	next.seq = newSeq
 	if old != nil && old.seq == tx.seq {
-		next.has0, next.name0, next.ent0 = old.has0, old.name0, old.ent0
-		if len(old.m) > 0 {
-			next.m = make(map[string]catEntry, len(old.m)+len(tx.open))
-			for k, v := range old.m {
-				next.m[k] = v
+		if tx.open0 != nil && !old.hasName(tx.open0Name) {
+			extra++
+		}
+		for i := range tx.openRest {
+			if !old.hasName(tx.openRest[i].name) {
+				extra++
 			}
 		}
-	}
-	put := func(name string, ent catEntry) {
-		if !next.has0 || next.name0 == name {
-			next.has0, next.name0, next.ent0 = true, name, ent
-			return
+		for name := range tx.open {
+			if !old.hasName(name) {
+				extra++
+			}
 		}
-		if next.m == nil {
-			next.m = make(map[string]catEntry, max(8, len(tx.open)+1))
+		next = cloneCatalogBase(old, tx.seq, extra)
+	} else {
+		extra = len(tx.openRest) + len(tx.open)
+		if tx.open0 != nil {
+			extra++
 		}
-		next.m[name] = ent
 	}
+	next.seq = newSeq
 	if tx.open0 != nil {
 		ent := tx.open0.ent
 		ent.rec.Root = tx.open0.t.Root()
-		put(tx.open0Name, ent)
+		next.put(tx.open0Name, ent, extra)
+	}
+	for _, sl := range tx.openRest {
+		ent := sl.h.ent
+		ent.rec.Root = sl.h.t.Root()
+		next.put(sl.name, ent, extra)
 	}
 	for name, h := range tx.open {
 		ent := h.ent
 		ent.rec.Root = h.t.Root()
-		put(name, ent)
+		next.put(name, ent, extra)
 	}
-	if next.has0 || len(next.m) > 0 {
+	if next.has0 || len(next.entries) > 0 || len(next.m) > 0 {
 		db.cat.Store(&next)
 	}
 }

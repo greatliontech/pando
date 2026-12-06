@@ -5,17 +5,26 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/greatliontech/pando/internal/pager"
+)
+
+const (
+	updateQueued   uint32 = 0
+	updateRunning  uint32 = 1
+	updateCanceled uint32 = 2
 )
 
 // update is one queued Update closure and its reply channel; a
 // checkpoint request rides the same queue with a nil fn.
 type update struct {
 	fn         func(*Tx) error
+	ctx        context.Context
 	scope      []string // declared write scope; nil = whole database
 	scopeBuf   []string
+	state      atomic.Uint32
 	pooled     bool
 	checkpoint bool
 	// first marks a creation's initializing update: its batch
@@ -61,6 +70,8 @@ func (db *DB) releaseUpdate(u *update) {
 		return
 	}
 	u.fn = nil
+	u.ctx = nil
+	u.state.Store(updateQueued)
 	clear(u.scopeBuf[:cap(u.scopeBuf)])
 	u.scopeBuf = u.scopeBuf[:0]
 	u.scope = nil
@@ -95,6 +106,27 @@ func (db *DB) Update(fn func(*Tx) error) error {
 	return db.enqueue(u)
 }
 
+// UpdateContext is Update honoring ctx prior to closure execution: if ctx
+// is already done on entry, cancels while waiting for a saturated write
+// queue, or cancels while queued before fn begins (including while waiting
+// for <path>.lock's cross-process writer grant), fn is never called and
+// ctx.Err() is returned (with ErrClosed, ErrFaulted, and ErrReadOnly taking
+// precedence on closed, faulted, or read-only handles). Once fn begins
+// executing, UpdateContext waits for the batch outcome so a committed
+// transaction is never reported as canceled.
+func (db *DB) UpdateContext(ctx context.Context, fn func(*Tx) error) error {
+	if ctx == nil || ctx.Done() == nil {
+		return db.Update(fn)
+	}
+	if db.p.ReadOnly() {
+		return db.checkWritable()
+	}
+	u := db.acquireUpdate()
+	u.fn = fn
+	u.ctx = ctx
+	return db.enqueue(u)
+}
+
 // enqueue submits one update to the write path and waits for its
 // batch's outcome, re-raising a closure panic in the caller.
 func (db *DB) enqueue(u *update) error {
@@ -113,15 +145,62 @@ func (db *DB) enqueue(u *update) error {
 		db.releaseUpdate(u)
 		return ErrReadOnly
 	}
+	ctx := u.ctx
+	var ctxDone <-chan struct{}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			db.gate.exit(mu)
+			db.releaseUpdate(u)
+			return err
+		}
+		ctxDone = ctx.Done()
+		u.state.Store(updateQueued)
+	}
 	select {
 	case db.writeq <- u:
 	default:
 		db.stats.waiters.Add(1)
-		db.writeq <- u
-		db.stats.waiters.Add(^uint64(0))
+		select {
+		case db.writeq <- u:
+			db.stats.waiters.Add(^uint64(0))
+		case <-db.waitClose:
+			db.stats.waiters.Add(^uint64(0))
+			db.gate.exit(mu)
+			db.releaseUpdate(u)
+			return ErrClosed
+		case <-ctxDone:
+			db.stats.waiters.Add(^uint64(0))
+			db.gate.exit(mu)
+			ctxErr := ctx.Err()
+			db.releaseUpdate(u)
+			if db.gate.closing.Load() {
+				return ErrClosed
+			}
+			if err := db.p.Faulted(); err != nil {
+				return err
+			}
+			return ctxErr
+		}
 	}
 	db.gate.exit(mu)
-	<-u.done
+	if ctxDone != nil {
+		select {
+		case <-u.done:
+		case <-ctxDone:
+			if u.state.CompareAndSwap(updateQueued, updateCanceled) {
+				if db.gate.closing.Load() {
+					return ErrClosed
+				}
+				if err := db.p.Faulted(); err != nil {
+					return err
+				}
+				return ctx.Err()
+			}
+			<-u.done
+		}
+	} else {
+		<-u.done
+	}
 	panicVal := u.panicVal
 	err := u.err
 	db.releaseUpdate(u)
@@ -148,6 +227,26 @@ func (db *DB) UpdateScoped(scope []string, fn func(*Tx) error) error {
 	}
 	u := db.acquireUpdate()
 	u.fn = fn
+	if u.scopeBuf == nil {
+		u.scopeBuf = make([]string, 0, max(4, len(scope)))
+	}
+	u.scopeBuf = append(u.scopeBuf[:0], scope...)
+	u.scope = u.scopeBuf
+	return db.enqueue(u)
+}
+
+// UpdateScopedContext is UpdateScoped honoring ctx prior to closure
+// execution with the same cancellation guarantees as UpdateContext.
+func (db *DB) UpdateScopedContext(ctx context.Context, scope []string, fn func(*Tx) error) error {
+	if ctx == nil || ctx.Done() == nil {
+		return db.UpdateScoped(scope, fn)
+	}
+	if db.p.ReadOnly() {
+		return db.checkWritable()
+	}
+	u := db.acquireUpdate()
+	u.fn = fn
+	u.ctx = ctx
 	if u.scopeBuf == nil {
 		u.scopeBuf = make([]string, 0, max(4, len(scope)))
 	}
@@ -209,11 +308,86 @@ func (db *DB) drainClosed() {
 	for {
 		select {
 		case u := <-db.writeq:
+			if u.ctx != nil && !u.state.CompareAndSwap(updateQueued, updateRunning) {
+				db.releaseUpdate(u)
+				continue
+			}
 			u.err = ErrClosed
 			u.signalDone()
 		default:
 			return
 		}
+	}
+}
+
+func claimUpdate(u *update) bool {
+	if u.ctx == nil {
+		return true
+	}
+	if !u.state.CompareAndSwap(updateQueued, updateRunning) {
+		return false
+	}
+	if err := u.ctx.Err(); err != nil {
+		u.err = err
+		return false
+	}
+	return true
+}
+
+func allBatchDone(batch []*update) bool {
+	for _, u := range batch {
+		if u.ctx == nil {
+			return false
+		}
+		if u.state.Load() != updateCanceled && u.ctx.Err() == nil {
+			return false
+		}
+	}
+	return len(batch) > 0
+}
+
+func batchAcquireCtx(batch []*update) (context.Context, func()) {
+	if len(batch) == 0 {
+		return context.Background(), nil
+	}
+	firstCtx := batch[0].ctx
+	if firstCtx == nil {
+		return context.Background(), nil
+	}
+	sameCtx := true
+	for i := 1; i < len(batch); i++ {
+		if batch[i].ctx == nil {
+			return context.Background(), nil
+		}
+		if batch[i].ctx != firstCtx {
+			sameCtx = false
+		}
+	}
+	if sameCtx {
+		return firstCtx, nil
+	}
+	ctxs := make([]context.Context, len(batch))
+	for i, u := range batch {
+		ctxs[i] = u.ctx
+	}
+	bctx, cancel := context.WithCancel(context.Background())
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for _, c := range ctxs {
+			select {
+			case <-c.Done():
+			case <-stop:
+				return
+			}
+		}
+		cancel()
+	}()
+	return bctx, func() {
+		close(stop)
+		<-done
+		cancel()
 	}
 }
 
@@ -359,6 +533,9 @@ func (db *DB) partitionScoped(batch []*update) [][]*update {
 func (db *DB) runShardGroup(g []*update, sh *pager.Shard, gtx *Tx) {
 	var sp pager.ShardSavepoint
 	for _, u := range g {
+		if !claimUpdate(u) {
+			continue
+		}
 		db.stats.updates.Add(1)
 		gtx.setScope(u.scope)
 		sh.SaveInto(&sp)
@@ -415,6 +592,18 @@ func (db *DB) applyParallel(leader *Tx, groups [][]*update) error {
 func (db *DB) failBatch(batch []*update, err error) {
 	db.stats.applying.Store(0)
 	for _, u := range batch {
+		if u.ctx != nil {
+			if !u.state.CompareAndSwap(updateQueued, updateRunning) {
+				if u.state.Load() == updateCanceled {
+					db.releaseUpdate(u)
+					continue
+				}
+			} else if cerr := u.ctx.Err(); cerr != nil && !errors.Is(err, ErrClosed) && !errors.Is(err, ErrFaulted) {
+				u.err = cerr
+				u.signalDone()
+				continue
+			}
+		}
 		u.err = err
 		u.signalDone()
 	}
@@ -422,6 +611,10 @@ func (db *DB) failBatch(batch []*update, err error) {
 
 // runBatch applies a batch and publishes it.
 func (db *DB) runBatch(batch []*update) {
+	if batch[0].ctx != nil && allBatchDone(batch) {
+		db.failBatch(batch, context.Canceled)
+		return
+	}
 	db.stats.batches.Add(1)
 	t0 := time.Now()
 	tx := db.writeTx
@@ -433,7 +626,12 @@ func (db *DB) runBatch(batch []*update) {
 		return
 	}
 	if db.coord != nil {
-		if werr := db.coord.AcquireWriterDirect(context.Background(), db.closing); werr != nil {
+		bctx, stopBatchCtx := batchAcquireCtx(batch)
+		werr := db.coord.AcquireWriterDirect(bctx, db.waitClose)
+		if stopBatchCtx != nil {
+			stopBatchCtx()
+		}
+		if werr != nil {
 			if errors.Is(werr, pager.ErrCoordinatorClosed) {
 				werr = ErrClosed
 			}
@@ -441,6 +639,11 @@ func (db *DB) runBatch(batch []*update) {
 			return
 		}
 		defer db.coord.ReleaseWriter()
+
+		if batch[0].ctx != nil && allBatchDone(batch) {
+			db.failBatch(batch, context.Canceled)
+			return
+		}
 
 		adopted, serr := db.p.SyncFromDiskForWrite(&db.committed)
 		if serr != nil {
@@ -474,7 +677,7 @@ func (db *DB) runBatch(batch []*update) {
 		commitErr = db.applyParallel(tx, groups)
 	} else {
 		for _, u := range batch {
-			if u.checkpoint {
+			if u.checkpoint || !claimUpdate(u) {
 				continue
 			}
 			db.stats.updates.Add(1)
@@ -549,6 +752,10 @@ func (db *DB) runBatch(batch []*update) {
 	tx.release()
 	db.stats.applying.Store(0)
 	for _, u := range batch {
+		if u.ctx != nil && u.state.Load() == updateCanceled {
+			db.releaseUpdate(u)
+			continue
+		}
 		if u.checkpoint {
 			u.err = ckptErr
 		} else if u.err == nil && commitErr != nil {

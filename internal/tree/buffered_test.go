@@ -1106,3 +1106,117 @@ func TestQuiescentBranchRefusesBufferState(t *testing.T) {
 		t.Fatalf("a collapse over a message-carrying branch: %v", err)
 	}
 }
+
+// TestBufferedCollapseToLoneLeafAppliesPlainPutAndDel exercises buffered.go's
+// lone-leaf and transient empty-root (t.root == 0) collapse re-entry paths
+// (enqueueRoot -> applyMsgPlain for both opPut and opDel) when drain-applied
+// deletes empty every leaf below buffered puts, as well as full-tree emptying
+// and re-growth.
+func TestBufferedCollapseToLoneLeafAppliesPlainPutAndDel(t *testing.T) {
+	for _, opKind := range []string{"put", "del", "empty-then-regrow"} {
+		t.Run(opKind, func(t *testing.T) {
+			mp := newMemPager()
+			cfg := node.Config{
+				PageSize:    4096,
+				GroupTarget: 4,
+				Checksums:   true,
+			}
+			cfg.InlineT = node.DeriveInlineT(&cfg)
+
+			tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, 0, mp, nil)
+			val := bytes.Repeat([]byte{'x'}, 180)
+			const nKeys = 40
+			for i := 0; i < nKeys; i++ {
+				k := fmt.Appendf(nil, "k/%04d", i)
+				if err := tr.Put(k, val); err != nil {
+					t.Fatalf("Put %d: %v", i, err)
+				}
+			}
+
+			delLimit := nKeys - 2
+			if opKind == "empty-then-regrow" {
+				delLimit = nKeys
+			}
+			for i := 0; i < delLimit; i++ {
+				k := fmt.Appendf(nil, "k/%04d", i)
+				if _, err := tr.Delete(k); err != nil {
+					t.Fatalf("Delete %d: %v", i, err)
+				}
+			}
+			switch opKind {
+			case "put":
+				bigVal := bytes.Repeat([]byte{'B'}, 9000)
+				if err := tr.Put([]byte("k/9999"), bigVal); err != nil {
+					t.Fatalf("Put after collapse: %v", err)
+				}
+				got, ok, err := tr.Get([]byte("k/9999"))
+				if err != nil || !ok || !bytes.Equal(got, bigVal) {
+					t.Fatalf("Get(k/9999) = (len=%d, %v, %v)", len(got), ok, err)
+				}
+			case "del":
+				if existed, err := tr.Delete(fmt.Appendf(nil, "k/%04d", nKeys-2)); err != nil || !existed {
+					t.Fatalf("Delete after collapse = (%v, %v), want (true, nil)", existed, err)
+				}
+			case "empty-then-regrow":
+				// Force drain of the all-delete root buffer via an oversized Put,
+				// then delete that key so the buffered tree reaches Root() == 0.
+				bigVal := bytes.Repeat([]byte{'R'}, 9000)
+				if err := tr.Put([]byte("k/sole"), bigVal); err != nil {
+					t.Fatalf("Put into all-deleted buffered tree: %v", err)
+				}
+				if existed, err := tr.Delete([]byte("k/sole")); err != nil || !existed {
+					t.Fatalf("Delete sole key = (%v, %v)", existed, err)
+				}
+				if tr.Root() != 0 {
+					t.Fatalf("Root() = %d after deleting all keys, want 0", tr.Root())
+				}
+				if err := tr.Put([]byte("k/reborn"), []byte("fresh")); err != nil {
+					t.Fatalf("Put after Root()==0: %v", err)
+				}
+			}
+
+			tr.Touch()
+			if tr.FrameUnits() != 1 {
+				t.Fatalf("FrameUnits = %d, want 1", tr.FrameUnits())
+			}
+
+			c := tr.Cursor()
+			var keys []string
+			for ok := c.First(); ok; ok = c.Next() {
+				keys = append(keys, string(c.Key()))
+			}
+			if err := c.Err(); err != nil {
+				t.Fatalf("Cursor Err: %v", err)
+			}
+			c.ReleasePages()
+			if len(keys) == 0 {
+				t.Fatal("expected surviving keys after collapse")
+			}
+		})
+	}
+}
+
+// TestBufferedApplyMsgPlainMissingDeleteReturnsCorrupt verifies that a buffered
+// delete reaching applyMsgPlain (on either a lone-leaf or empty-root tree) for
+// an entry absent from the leaf state returns ErrCorrupt rather than silently
+// succeeding.
+func TestBufferedApplyMsgPlainMissingDeleteReturnsCorrupt(t *testing.T) {
+	mp := newMemPager()
+	cfg := node.Config{
+		PageSize:    4096,
+		GroupTarget: 4,
+		Checksums:   true,
+	}
+	cfg.InlineT = node.DeriveInlineT(&cfg)
+
+	tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, 0, mp, nil)
+	if err := tr.applyMsgPlain(node.Msg{Op: opDel, Key: []byte("absent-on-empty")}); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("applyMsgPlain(opDel) on empty root = %v, want ErrCorrupt", err)
+	}
+	if err := tr.Put([]byte("present"), []byte("v")); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	if err := tr.applyMsgPlain(node.Msg{Op: opDel, Key: []byte("absent-on-leaf")}); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("applyMsgPlain(opDel) on lone leaf = %v, want ErrCorrupt", err)
+	}
+}

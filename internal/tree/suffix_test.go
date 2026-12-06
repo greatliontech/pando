@@ -546,3 +546,58 @@ func TestCursorDirectionSwitchOracle(t *testing.T) {
 		}
 	}
 }
+
+func TestSuffixScanEmptyRootAndShortKeys(t *testing.T) {
+	for _, buffered := range []bool{false, true} {
+		mp := newMemPager()
+		cfg := node.Config{PageSize: 4096, SuffixWidth: 4, GroupTarget: 4, Checksums: true}
+		var br Branch = node.BranchPlain{}
+		if buffered {
+			br = node.BranchBuffered{}
+		}
+		cfg.InlineT = node.DeriveInlineT(&cfg)
+		tr := NewWriter(cfg, node.LeafInterleaved{}, br, 0, mp, nil)
+
+		c := tr.Cursor()
+		c.SetSuffixBounds([]byte{0, 0, 0, 1}, []byte{0, 0, 0, 9})
+		if err := c.Err(); err != nil {
+			t.Fatalf("SetSuffixBounds on empty tree: %v", err)
+		}
+		if c.First() || c.Last() || c.SeekGE([]byte("a")) || c.SeekLT([]byte("z")) {
+			t.Fatal("empty suffix-bounded cursor positioned on entry")
+		}
+		if err := c.Err(); err != nil {
+			t.Fatalf("empty suffix-bounded cursor Err: %v", err)
+		}
+
+		if err := tr.Put([]byte("ab"), []byte("short")); err != nil {
+			t.Fatal(err)
+		}
+		if err := tr.Put([]byte{'k', 0, 0, 0, 5}, []byte("five")); err != nil {
+			t.Fatal(err)
+		}
+		if err := tr.Put([]byte{'k', 0, 0, 0, 9}, []byte("nine")); err != nil {
+			t.Fatal(err)
+		}
+
+		c2 := tr.Cursor()
+		c2.SetSuffixBounds([]byte{0, 0, 0, 5}, []byte{0, 0, 0, 5})
+		if err := c2.Err(); err != nil {
+			t.Fatal(err)
+		}
+		if !c2.First() || !bytes.Equal(c2.Key(), []byte{'k', 0, 0, 0, 5}) || c2.Next() {
+			t.Fatal("singleton forward suffix scan mismatch")
+		}
+		if !c2.Last() || !bytes.Equal(c2.Key(), []byte{'k', 0, 0, 0, 5}) || c2.Prev() {
+			t.Fatal("singleton reverse suffix scan mismatch")
+		}
+
+		c2.SetSuffixBounds([]byte{0, 0, 0, 8}, []byte{0, 0, 0, 2})
+		if err := c2.Err(); err != nil {
+			t.Fatal(err)
+		}
+		if c2.First() || c2.Last() {
+			t.Fatal("inverted suffix bounds matched an entry")
+		}
+	}
+}

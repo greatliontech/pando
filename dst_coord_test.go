@@ -140,7 +140,7 @@ func TestDSTCoordinatorMultiProcessCrashReapAndFutex(t *testing.T) {
 						}
 						defer c.Close()
 						close(waiterParked)
-						seq, err := c.WaitCommit(context.Background(), nil, 5, nil)
+						seq, err := c.WaitCommit(context.Background(), nil, 5, nil, nil)
 						if err != nil {
 							waiterErr <- err
 							return

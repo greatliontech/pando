@@ -243,6 +243,13 @@ func (t *Tree) delBuffered(key []byte) (bool, error) {
 
 // enqueueRoot shadows the root and enqueues m at its buffer.
 func (t *Tree) enqueueRoot(m node.Msg) error {
+	if t.root == 0 {
+		// Prior messages in an active drain can delete every leaf-resident
+		// entry and collapse t.root to 0 before the drain's later buffered
+		// puts (or the triggering message) re-enter here.
+		t.dirty = true
+		return t.applyMsgPlain(m)
+	}
 	id, buf, isLeaf, err := t.writableNode(t.root)
 	if err != nil {
 		return err
@@ -1247,7 +1254,7 @@ func (t *Tree) applyOversized(path []level, id node.UnitID, buf []byte, m node.M
 }
 
 // applyMsgPlain applies a message through the plain write path — the
-// lone-leaf-root case, where no buffers exist.
+// empty-root or lone-leaf-root case, where no buffers exist.
 func (t *Tree) applyMsgPlain(m node.Msg) error {
 	if err := validateMsg(m); err != nil {
 		return err
@@ -1255,6 +1262,12 @@ func (t *Tree) applyMsgPlain(m node.Msg) error {
 	if m.Op == opPut {
 		return t.putPlain(m.Key, m.Val)
 	}
-	_, err := t.delPlain(m.Key)
-	return err
+	ok, err := t.delPlain(m.Key)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return fmt.Errorf("%w: buffered delete of %x found no entry", ErrCorrupt, m.Key)
+	}
+	return nil
 }

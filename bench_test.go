@@ -2,6 +2,7 @@ package pando
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"math/rand/v2"
 	"os"
@@ -970,5 +971,432 @@ func BenchmarkReadOnlyOpenAndView(b *testing.B) {
 				}
 			}
 		})
+	})
+}
+
+// BenchmarkMemoryStore measures Options{Memory: true} across zero-alloc point
+// Views, single-caller Updates, 8-way group commits, and parallel disjoint
+// UpdateScoped batches without filesystem I/O.
+//
+//gofresh:pure
+func BenchmarkMemoryStore(b *testing.B) {
+	seedMem := func(b *testing.B, nTrees int) (*DB, [][]byte) {
+		b.Helper()
+		const nKeys = 8192
+		keys := make([][]byte, nKeys)
+		for i := range keys {
+			keys[i] = fmt.Appendf(nil, "mk/%08d", i)
+		}
+		val := bytes.Repeat([]byte{'M'}, 64)
+		db, err := OpenOrCreate("", Options{Memory: true, MaxSize: 256 << 20}, func(tx *Tx) error {
+			for t := 0; t < nTrees; t++ {
+				name := fmt.Sprintf("t%d", t)
+				tr, err := tx.CreateTree(name, TreeConfig{Leaf: LeafSegregated, Branch: BranchSegregated})
+				if err != nil {
+					return err
+				}
+				if t == 0 {
+					for _, k := range keys {
+						if err := tr.Put(k, val); err != nil {
+							return err
+						}
+					}
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			b.Fatal(err)
+		}
+		b.Cleanup(func() { _ = db.Close() })
+		return db, keys
+	}
+
+	b.Run("view-get", func(b *testing.B) {
+		db, keys := seedMem(b, 1)
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; b.Loop(); i++ {
+			k := keys[(i*2654435761)&8191]
+			if err := db.View(func(tx *Tx) error {
+				tr, err := tx.Tree("t0")
+				if err != nil {
+					return err
+				}
+				v, ok, err := tr.Get(k)
+				if err != nil || !ok || len(v) == 0 {
+					return fmt.Errorf("get: (%d, %v, %v)", len(v), ok, err)
+				}
+				return nil
+			}); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+
+	b.Run("update-commit", func(b *testing.B) {
+		db, keys := seedMem(b, 1)
+		val := bytes.Repeat([]byte{'U'}, 64)
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; b.Loop(); i++ {
+			k := keys[(i*2654435761)&8191]
+			if err := db.Update(func(tx *Tx) error {
+				tr, err := tx.Tree("t0")
+				if err != nil {
+					return err
+				}
+				return tr.Put(k, val)
+			}); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+
+	b.Run("group-commit-8", func(b *testing.B) {
+		const workers = 8
+		db, keys := seedMem(b, 1)
+		val := bytes.Repeat([]byte{'G'}, 64)
+		var roundCh [workers]chan int
+		var doneWg sync.WaitGroup
+		var exitWg sync.WaitGroup
+		for w := 0; w < workers; w++ {
+			roundCh[w] = make(chan int, 1)
+			exitWg.Add(1)
+			go func(w int, ch <-chan int) {
+				defer exitWg.Done()
+				for r := range ch {
+					k := keys[((r*workers+w)*97)&8191]
+					if err := db.Update(func(tx *Tx) error {
+						tr, err := tx.Tree("t0")
+						if err != nil {
+							return err
+						}
+						return tr.Put(k, val)
+					}); err != nil {
+						panic(err)
+					}
+					doneWg.Done()
+				}
+			}(w, roundCh[w])
+		}
+		b.Cleanup(func() {
+			for w := 0; w < workers; w++ {
+				close(roundCh[w])
+			}
+			exitWg.Wait()
+		})
+		b.ReportAllocs()
+		b.ResetTimer()
+		for r := 0; b.Loop(); r++ {
+			doneWg.Add(workers)
+			for w := 0; w < workers; w++ {
+				roundCh[w] <- r
+			}
+			doneWg.Wait()
+		}
+	})
+
+	b.Run("scoped-parallel-6", func(b *testing.B) {
+		const trees, updates, puts = 6, 12, 64
+		db, _ := seedMem(b, trees)
+		val := bytes.Repeat([]byte{'S'}, 48)
+		var treeNames [trees]string
+		var scopes [trees][]string
+		for i := 0; i < trees; i++ {
+			treeNames[i] = fmt.Sprintf("t%d", i)
+			scopes[i] = []string{treeNames[i]}
+		}
+		var roundCh [updates]chan int
+		var doneWg sync.WaitGroup
+		var exitWg sync.WaitGroup
+		for u := 0; u < updates; u++ {
+			roundCh[u] = make(chan int, 1)
+			exitWg.Add(1)
+			go func(u int, ch <-chan int) {
+				defer exitWg.Done()
+				name := treeNames[u%trees]
+				scope := scopes[u%trees]
+				var kbuf [20]byte
+				for r := range ch {
+					if err := db.UpdateScoped(scope, func(tx *Tx) error {
+						tr, err := tx.Tree(name)
+						if err != nil {
+							return err
+						}
+						for k := 0; k < puts; k++ {
+							key := appendBenchDec(append(kbuf[:0], "s/"...), uint64((r&255)*puts+k), 6)
+							key = appendBenchDec(append(key, '/'), uint64(u), 2)
+							if err := tr.Put(key, val); err != nil {
+								return err
+							}
+						}
+						return nil
+					}); err != nil {
+						panic(err)
+					}
+					doneWg.Done()
+				}
+			}(u, roundCh[u])
+		}
+		b.Cleanup(func() {
+			for u := 0; u < updates; u++ {
+				close(roundCh[u])
+			}
+			exitWg.Wait()
+		})
+		b.ReportAllocs()
+		b.ResetTimer()
+		for r := 0; b.Loop(); r++ {
+			doneWg.Add(updates)
+			for u := 0; u < updates; u++ {
+				roundCh[u] <- r
+			}
+			doneWg.Wait()
+		}
+	})
+}
+
+// BenchmarkMultiTreeAndSnapshotView measures Tx.Tree handle reuse and catalog
+// lookup across 1 tree (open0 fast slot), 7 trees (ocifs's exact tree count),
+// 16 trees (openRest + catalog.entries slice), and 36 trees (tx.open +
+// catalog.m pointer-map overflow) on DB.View, single-process Snapshot.View,
+// and anchored DB.Update.
+//
+//gofresh:pure
+func BenchmarkMultiTreeAndSnapshotView(b *testing.B) {
+	for _, nTrees := range []int{1, 7, 16, 36} {
+		b.Run(fmt.Sprintf("trees=%d", nTrees), func(b *testing.B) {
+			dir := benchDir(b)
+			names := make([]string, nTrees)
+			for i := range names {
+				names[i] = fmt.Sprintf("tree-%02d", i)
+			}
+			const nKeys = 1024
+			keys := make([][]byte, nKeys)
+			for i := range keys {
+				keys[i] = fmt.Appendf(nil, "k/%06d", i)
+			}
+			val := bytes.Repeat([]byte{'T'}, 48)
+			db, err := Create(filepath.Join(dir, "mt.pando"), Options{Anchored: true}, func(tx *Tx) error {
+				for _, name := range names {
+					tr, err := tx.CreateTree(name, TreeConfig{Leaf: LeafSegregated, Branch: BranchSegregated})
+					if err != nil {
+						return err
+					}
+					for _, k := range keys {
+						if err := tr.Put(k, val); err != nil {
+							return err
+						}
+					}
+				}
+				return nil
+			})
+			if err != nil {
+				b.Fatal(err)
+			}
+			b.Cleanup(func() { _ = db.Close() })
+
+			if err := db.View(func(tx *Tx) error {
+				for _, name := range names {
+					tr, err := tx.Tree(name)
+					if err != nil {
+						return err
+					}
+					if _, ok, err := tr.Get(keys[0]); err != nil || !ok {
+						return fmt.Errorf("warm %s: (%v, %v)", name, ok, err)
+					}
+				}
+				return nil
+			}); err != nil {
+				b.Fatal(err)
+			}
+
+			sn, err := db.Snapshot()
+			if err != nil {
+				b.Fatal(err)
+			}
+			b.Cleanup(func() { _ = sn.Close() })
+
+			b.Run("db-view", func(b *testing.B) {
+				b.ReportAllocs()
+				b.ResetTimer()
+				for i := 0; b.Loop(); i++ {
+					k := keys[i&(nKeys-1)]
+					if err := db.View(func(tx *Tx) error {
+						for _, name := range names {
+							tr, err := tx.Tree(name)
+							if err != nil {
+								return err
+							}
+							if _, ok, err := tr.Get(k); err != nil || !ok {
+								return fmt.Errorf("%s get: (%v, %v)", name, ok, err)
+							}
+						}
+						return nil
+					}); err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
+
+			b.Run("snapshot-view", func(b *testing.B) {
+				b.ReportAllocs()
+				b.ResetTimer()
+				for i := 0; b.Loop(); i++ {
+					k := keys[i&(nKeys-1)]
+					if err := sn.View(func(tx *Tx) error {
+						for _, name := range names {
+							tr, err := tx.Tree(name)
+							if err != nil {
+								return err
+							}
+							if _, ok, err := tr.Get(k); err != nil || !ok {
+								return fmt.Errorf("%s get: (%v, %v)", name, ok, err)
+							}
+						}
+						return nil
+					}); err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
+
+			b.Run("anchored-update", func(b *testing.B) {
+				b.ReportAllocs()
+				b.ResetTimer()
+				for i := 0; b.Loop(); i++ {
+					k := keys[i&(nKeys-1)]
+					target := names[i%len(names)]
+					if err := db.Update(func(tx *Tx) error {
+						for _, name := range names {
+							tr, err := tx.Tree(name)
+							if err != nil {
+								return err
+							}
+							if name == target {
+								if err := tr.Put(k, val); err != nil {
+									return err
+								}
+							} else if _, ok, err := tr.Get(k); err != nil || !ok {
+								return fmt.Errorf("%s get: (%v, %v)", name, ok, err)
+							}
+						}
+						return nil
+					}); err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
+		})
+	}
+}
+
+// BenchmarkUpdateContextAndWaitCommit measures UpdateContext overhead (with
+// context.Background fast path and a live cancellable context) and
+// single-process WaitCommit (both immediate already-committed return and
+// writer-to-waiter broadcast wake).
+//
+//gofresh:pure
+func BenchmarkUpdateContextAndWaitCommit(b *testing.B) {
+	db, err := OpenOrCreate("", Options{Memory: true, MaxSize: 128 << 20}, func(tx *Tx) error {
+		tr, err := tx.CreateTree("t", TreeConfig{Leaf: LeafSegregated, Branch: BranchSegregated})
+		if err != nil {
+			return err
+		}
+		return tr.Put([]byte("seed"), []byte("v"))
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(func() { _ = db.Close() })
+
+	const nKeys = 4096
+	keys := make([][]byte, nKeys)
+	for i := range keys {
+		keys[i] = fmt.Appendf(nil, "uc/%06d", i)
+	}
+	val := bytes.Repeat([]byte{'C'}, 48)
+
+	b.Run("update-ctx-background", func(b *testing.B) {
+		bg := context.Background()
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; b.Loop(); i++ {
+			k := keys[i&(nKeys-1)]
+			if err := db.UpdateContext(bg, func(tx *Tx) error {
+				tr, err := tx.Tree("t")
+				if err != nil {
+					return err
+				}
+				return tr.Put(k, val)
+			}); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+
+	b.Run("update-ctx-cancelable", func(b *testing.B) {
+		liveCtx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; b.Loop(); i++ {
+			k := keys[i&(nKeys-1)]
+			if err := db.UpdateContext(liveCtx, func(tx *Tx) error {
+				tr, err := tx.Tree("t")
+				if err != nil {
+					return err
+				}
+				return tr.Put(k, val)
+			}); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+
+	b.Run("waitcommit-already-committed", func(b *testing.B) {
+		bg := context.Background()
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			if _, err := db.WaitCommit(bg, 0); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+
+	b.Run("waitcommit-wake-roundtrip", func(b *testing.B) {
+		bg := context.Background()
+		reqCh := make(chan int, 1)
+		exitCh := make(chan struct{})
+		go func() {
+			defer close(exitCh)
+			for idx := range reqCh {
+				k := keys[idx&(nKeys-1)]
+				if err := db.Update(func(tx *Tx) error {
+					tr, err := tx.Tree("t")
+					if err != nil {
+						return err
+					}
+					return tr.Put(k, val)
+				}); err != nil {
+					panic(err)
+				}
+			}
+		}()
+		b.Cleanup(func() {
+			close(reqCh)
+			<-exitCh
+		})
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; b.Loop(); i++ {
+			cur := db.committed.Load().Seq()
+			reqCh <- i
+			if _, err := db.WaitCommit(bg, cur); err != nil {
+				b.Fatal(err)
+			}
+		}
 	})
 }

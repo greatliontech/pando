@@ -2,21 +2,27 @@ package pando
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"fmt"
 	"math/rand/v2"
+	"path/filepath"
 	"sort"
 	"testing"
 )
 
-// Consumer-shaped corpora: the two real consumers' key/value shapes
-// and operation traces, composed over the public engine surface. The
-// corpus derivations are the conclusions of the consumer contracts —
-// mindns docs/storage-design.md (reversed-label keys, the query
-// resolution trace) and protodb docs/specs/engine-interface.md +
-// mvcc.md (version-suffixed keys, newest-first reads, the raft
-// apply-batch write shape; the suffix stores the inverted HLC so
-// plain byte order yields newest-first on a forward seek).
+// Consumer-shaped corpora: the three real consumers' key/value shapes
+// and operation traces, composed over the public engine surface:
+//   - mindns docs/storage-design.md (reversed-label keys, the query
+//     resolution trace);
+//   - protodb docs/specs/engine-interface.md + mvcc.md (version-suffixed
+//     keys, newest-first reads, the raft apply-batch write shape; the
+//     suffix stores the inverted HLC so plain byte order yields
+//     newest-first on a forward seek);
+//   - ocifs docs/specs/store.md (7 bookkeeping trees — refs, layeridx,
+//     mounts, uppers, localimages, ops, gc — under CrossProcess
+//     coordination with multi-layer View assembly, UpdateContext root
+//     publication, and GC mark + DeleteRange + CompactStep).
 
 // --- mindns corpus -----------------------------------------------------
 //
@@ -620,4 +626,221 @@ func BenchmarkProtodbReverse(b *testing.B) {
 			}
 		})
 	}
+}
+
+// --- ocifs bookkeeping corpus ------------------------------------------
+//
+// Workload family 3 from docs/specs/overview.md: 7 named trees matching
+// ocifs's bookkeeping schema (refs, layeridx, mounts, uppers, localimages,
+// ops, gc) opened under CrossProcess coordination:
+//   - mount-assemble-view: single DB.View reading a tag from refs, a mount
+//     record from mounts, and 12 layer-index offsets from layeridx;
+//   - publish-root-update: DB.UpdateContext checking gc's condemned prefix
+//     and atomically updating refs + ops + localimages;
+//   - gc-sweep-and-compact: root-set scan across refs/mounts/uppers/ops,
+//     condemned batch DeleteRange in gc + layeridx, and cadenced CompactStep.
+//
+//gofresh:pure
+func BenchmarkOCIFSBookkeeping(b *testing.B) {
+	const nImages = 128
+	const layersPerImg = 12
+	dir := benchDir(b)
+	path := filepath.Join(dir, "bookkeeping.pando")
+	cpOpt := Options{
+		CrossProcess: &CrossProcessOptions{MaxReaders: 64},
+	}
+
+	treeNames := [7]string{"refs", "layeridx", "mounts", "uppers", "localimages", "ops", "gc"}
+	refKeys := make([][]byte, nImages)
+	mountKeys := make([][]byte, nImages)
+	imgKeys := make([][]byte, nImages)
+	opKeys := make([][]byte, nImages)
+	condemnedLo := make([][]byte, nImages)
+	condemnedHi := make([][]byte, nImages)
+	layerKeys := make([][layersPerImg][]byte, nImages)
+
+	for i := 0; i < nImages; i++ {
+		refKeys[i] = fmt.Appendf(nil, "ghcr.io/org/app:tag-%04d", i)
+		mountKeys[i] = fmt.Appendf(nil, "mnt-%08x", uint32(i*2654435761))
+		imgKeys[i] = fmt.Appendf(nil, "sha256:%064x", i+1)
+		opKeys[i] = fmt.Appendf(nil, "op-%08d", i)
+		condemnedLo[i] = fmt.Appendf(nil, "c/blob/%04d/", i)
+		condemnedHi[i] = fmt.Appendf(nil, "c/blob/%04d/~", i)
+		for l := 0; l < layersPerImg; l++ {
+			layerKeys[i][l] = fmt.Appendf(nil, "sha256:%064x", i*layersPerImg+l+1)
+		}
+	}
+
+	refVal := bytes.Repeat([]byte{'D'}, 71)
+	mountVal := bytes.Repeat([]byte{'M'}, 192)
+	layerVal := bytes.Repeat([]byte{'L'}, 96)
+	imgVal := bytes.Repeat([]byte{'I'}, 256)
+
+	db, err := OpenOrCreate(path, cpOpt, func(tx *Tx) error {
+		for _, tn := range treeNames {
+			if _, err := tx.CreateTree(tn, TreeConfig{Leaf: LeafSegregated, Branch: BranchSegregated}); err != nil {
+				return err
+			}
+		}
+		refsT, _ := tx.Tree("refs")
+		mountsT, _ := tx.Tree("mounts")
+		layerT, _ := tx.Tree("layeridx")
+		localT, _ := tx.Tree("localimages")
+		for i := 0; i < nImages; i++ {
+			if err := refsT.Put(refKeys[i], refVal); err != nil {
+				return err
+			}
+			if err := mountsT.Put(mountKeys[i], mountVal); err != nil {
+				return err
+			}
+			if err := localT.Put(imgKeys[i], imgVal); err != nil {
+				return err
+			}
+			for l := 0; l < layersPerImg; l++ {
+				if err := layerT.Put(layerKeys[i][l], layerVal); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(func() { _ = db.Close() })
+
+	if err := db.View(func(tx *Tx) error {
+		for _, tn := range treeNames {
+			if _, err := tx.Tree(tn); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		b.Fatal(err)
+	}
+
+	b.Run("mount-assemble-view", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; b.Loop(); i++ {
+			idx := i & (nImages - 1)
+			if err := db.View(func(tx *Tx) error {
+				refsT, err := tx.Tree("refs")
+				if err != nil {
+					return err
+				}
+				if _, ok, err := refsT.Get(refKeys[idx]); err != nil || !ok {
+					return fmt.Errorf("ref get: (%v, %v)", ok, err)
+				}
+				mountsT, err := tx.Tree("mounts")
+				if err != nil {
+					return err
+				}
+				if _, ok, err := mountsT.Get(mountKeys[idx]); err != nil || !ok {
+					return fmt.Errorf("mount get: (%v, %v)", ok, err)
+				}
+				layerT, err := tx.Tree("layeridx")
+				if err != nil {
+					return err
+				}
+				for l := 0; l < layersPerImg; l++ {
+					if _, ok, err := layerT.Get(layerKeys[idx][l]); err != nil || !ok {
+						return fmt.Errorf("layer %d get: (%v, %v)", l, ok, err)
+					}
+				}
+				return nil
+			}); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+
+	b.Run("publish-root-update", func(b *testing.B) {
+		bg := context.Background()
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; b.Loop(); i++ {
+			idx := i & (nImages - 1)
+			if err := db.UpdateContext(bg, func(tx *Tx) error {
+				gcT, err := tx.Tree("gc")
+				if err != nil {
+					return err
+				}
+				c := gcT.Cursor()
+				if c.SeekGE(condemnedLo[idx]) && bytes.Compare(c.Key(), condemnedHi[idx]) < 0 {
+					return fmt.Errorf("unexpected condemned digest")
+				}
+				if err := c.Err(); err != nil {
+					return err
+				}
+				refsT, err := tx.Tree("refs")
+				if err != nil {
+					return err
+				}
+				if err := refsT.Put(refKeys[idx], refVal); err != nil {
+					return err
+				}
+				localT, err := tx.Tree("localimages")
+				if err != nil {
+					return err
+				}
+				if err := localT.Put(imgKeys[idx], imgVal); err != nil {
+					return err
+				}
+				opsT, err := tx.Tree("ops")
+				if err != nil {
+					return err
+				}
+				_, err = opsT.Delete(opKeys[idx])
+				return err
+			}); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+
+	b.Run("gc-sweep-and-compact", func(b *testing.B) {
+		bg := context.Background()
+		var cKeyBuf [32]byte
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; b.Loop(); i++ {
+			idx := i & (nImages - 1)
+			if err := db.UpdateContext(bg, func(tx *Tx) error {
+				for _, rootTree := range [3]string{"refs", "mounts", "uppers"} {
+					tr, err := tx.Tree(rootTree)
+					if err != nil {
+						return err
+					}
+					cur := tr.Cursor()
+					for ok := cur.First(); ok; ok = cur.Next() {
+						if _, verr := cur.Value(); verr != nil {
+							return verr
+						}
+					}
+					if err := cur.Err(); err != nil {
+						return err
+					}
+				}
+				gcT, err := tx.Tree("gc")
+				if err != nil {
+					return err
+				}
+				for j := 0; j < 8; j++ {
+					ck := append(cKeyBuf[:0], condemnedLo[idx]...)
+					ck = appendBenchDec(ck, uint64(j), 2)
+					if err := gcT.Put(ck, []byte{1}); err != nil {
+						return err
+					}
+				}
+				return gcT.DeleteRange(condemnedLo[idx], condemnedHi[idx])
+			}); err != nil {
+				b.Fatal(err)
+			}
+			if _, err := db.compactStep(32, true, false); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
 }

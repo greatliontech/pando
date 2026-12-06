@@ -1171,3 +1171,126 @@ func TestDSTExploreSingleProcessWaitCommitAndCloseRace(t *testing.T) {
 		return runErr
 	})
 }
+
+// TestDSTExploreUpdateContextCancelAndClose uses godst DPOR schedule
+// exploration to interleave UpdateContext cancellation, uncanceled Update,
+// and DB.Close(), verifying that every closure either commits durably (and
+// never reports Canceled when committed) or returns Canceled / ErrClosed
+// without executing or racing on pooled update structs.
+func TestDSTExploreUpdateContextCancelAndClose(t *testing.T) {
+	simulation.ExploreTest(t, 37, simulation.ExploreOptions{
+		Mode:         simulation.Exhaustive,
+		MaxSchedules: 64,
+	}, func() error {
+		var runErr error
+		var errMu sync.Mutex
+		recordViol := func(err error) {
+			errMu.Lock()
+			if runErr == nil {
+				runErr = err
+			}
+			errMu.Unlock()
+		}
+
+		simulation.Host("db", func() {
+			opt := pando.Options{MaxSize: 1 << 24}
+			pando.SetWriteQueueCapForTest(&opt, 1)
+			db, err := pando.Create(dstPath, opt, func(tx *pando.Tx) error {
+				_, err := tx.CreateTree("kv", pando.TreeConfig{})
+				return err
+			})
+			if err != nil {
+				recordViol(fmt.Errorf("Create: %w", err))
+				return
+			}
+
+			var ctxRan atomic.Bool
+			var ctxResult error
+			ctx, cancel := context.WithCancel(context.Background())
+
+			var wg sync.WaitGroup
+			wg.Add(5)
+
+			go func() {
+				defer wg.Done()
+				runtime.Gosched()
+				ctxResult = db.UpdateContext(ctx, func(tx *pando.Tx) error {
+					ctxRan.Store(true)
+					tr, err := tx.Tree("kv")
+					if err != nil {
+						return err
+					}
+					return tr.Put([]byte("c"), []byte("1"))
+				})
+			}()
+
+			go func() {
+				defer wg.Done()
+				runtime.Gosched()
+				cancel()
+			}()
+
+			for w := range 2 {
+				go func() {
+					defer wg.Done()
+					runtime.Gosched()
+					uerr := db.Update(func(tx *pando.Tx) error {
+						tr, err := tx.Tree("kv")
+						if err != nil {
+							return err
+						}
+						return tr.Put([]byte(fmt.Sprintf("u-%d", w)), []byte("1"))
+					})
+					if uerr != nil && !errors.Is(uerr, pando.ErrClosed) {
+						recordViol(fmt.Errorf("Update(%d): %w", w, uerr))
+					}
+				}()
+			}
+
+			go func() {
+				defer wg.Done()
+				runtime.Gosched()
+				runtime.Gosched()
+				if cerr := db.Close(); cerr != nil && !errors.Is(cerr, pando.ErrClosed) {
+					recordViol(fmt.Errorf("Close: %w", cerr))
+				}
+			}()
+
+			wg.Wait()
+			_ = db.Close()
+
+			if ctxResult != nil && !errors.Is(ctxResult, context.Canceled) && !errors.Is(ctxResult, pando.ErrClosed) {
+				recordViol(fmt.Errorf("UpdateContext = %v", ctxResult))
+				return
+			}
+			if ctxRan.Load() && errors.Is(ctxResult, context.Canceled) {
+				recordViol(fmt.Errorf("UpdateContext ran closure yet reported Canceled"))
+				return
+			}
+
+			reopen, err := pando.Open(dstPath, pando.Options{MaxSize: 1 << 24, ReadOnly: true})
+			if err != nil {
+				recordViol(fmt.Errorf("reopen: %w", err))
+				return
+			}
+			defer reopen.Close()
+			if verr := reopen.View(func(tx *pando.Tx) error {
+				tr, err := tx.Tree("kv")
+				if err != nil {
+					return err
+				}
+				_, hasC, err := tr.Get([]byte("c"))
+				if err != nil {
+					return err
+				}
+				if (ctxResult == nil) != hasC {
+					return fmt.Errorf("ctxResult=%v disagreed with durable presence hasC=%v", ctxResult, hasC)
+				}
+				return nil
+			}); verr != nil {
+				recordViol(verr)
+			}
+		})
+		return runErr
+	})
+}

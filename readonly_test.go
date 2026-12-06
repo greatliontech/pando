@@ -445,11 +445,20 @@ func TestReadOnlyConfigAndMutationRefusals(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = db.Close() })
 
+	canceledCtx, cancelFn := context.WithCancel(context.Background())
+	cancelFn()
+
 	if err := db.Update(neverCalled); !errors.Is(err, ErrReadOnly) {
 		t.Fatalf("Update = %v, want ErrReadOnly", err)
 	}
+	if err := db.UpdateContext(canceledCtx, neverCalled); !errors.Is(err, ErrReadOnly) {
+		t.Fatalf("UpdateContext(canceled) = %v, want ErrReadOnly", err)
+	}
 	if err := db.UpdateScoped([]string{"kv"}, neverCalled); !errors.Is(err, ErrReadOnly) {
 		t.Fatalf("UpdateScoped(kv) = %v, want ErrReadOnly", err)
+	}
+	if err := db.UpdateScopedContext(canceledCtx, []string{"kv"}, neverCalled); !errors.Is(err, ErrReadOnly) {
+		t.Fatalf("UpdateScopedContext(canceled, kv) = %v, want ErrReadOnly", err)
 	}
 	if err := db.UpdateScoped(nil, neverCalled); !errors.Is(err, ErrReadOnly) {
 		t.Fatalf("UpdateScoped(nil) = %v, want ErrReadOnly", err)
@@ -499,7 +508,9 @@ func TestReadOnlyConfigAndMutationRefusals(t *testing.T) {
 		call func() error
 	}{
 		{"Update", func() error { return db.Update(neverCalled) }},
+		{"UpdateContext", func() error { return db.UpdateContext(canceledCtx, neverCalled) }},
 		{"UpdateScoped", func() error { return db.UpdateScoped([]string{"kv"}, neverCalled) }},
+		{"UpdateScopedContext", func() error { return db.UpdateScopedContext(canceledCtx, []string{"kv"}, neverCalled) }},
 		{"Checkpoint", db.Checkpoint},
 		{"CompactStep(16)", func() error { _, err := db.CompactStep(16); return err }},
 		{"CompactStep(0)", func() error { _, err := db.CompactStep(0); return err }},

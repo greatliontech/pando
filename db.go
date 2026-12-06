@@ -204,10 +204,25 @@ type Options struct {
 	// concurrent read-only handles (including on 0444 files inside 0555
 	// directories or read-only mounts) while excluding single-process
 	// writers and CrossProcess handles with ErrLocked. Incompatible with
-	// Create, Anchored, CrossProcess, and Maintenance; mutating methods on
-	// the returned DB return ErrReadOnly (REQ-core-single-open,
+	// Create, Memory, Anchored, CrossProcess, and Maintenance; mutating
+	// methods on the returned DB return ErrReadOnly (REQ-core-single-open,
 	// REQ-batch-read-only).
 	ReadOnly bool
+	// Memory creates an ephemeral, pathless single-process store backed by
+	// anonymous virtual memory with zero filesystem files, locks, or
+	// barriers (REQ-core-memory). Supported by Create and OpenOrCreate
+	// with path == ""; refused by Open (which never creates) and
+	// incompatible with ReadOnly and CrossProcess. When MaxSize == 0,
+	// MaxSize defaults to 64 GiB, committing physical pages lazily on
+	// write, releasing shrunk tail pages back to the OS, and unmapping the
+	// reservation on Close. Snapshot.CloneTo(dstPath) exports any pinned
+	// state to a durable file on disk.
+	Memory bool
+
+	// writeQueueCap overrides defaultWriteQueueDepth in tests so DPOR and
+	// saturation matrices can exercise full-queue transitions with small
+	// goroutine counts. Zero uses defaultWriteQueueDepth (256).
+	writeQueueCap int
 }
 
 // MapHints are opt-in, advisory memory-mapping hints on the shared read
@@ -339,7 +354,7 @@ func openWithVFS(path string, opt Options, vfs pager.VFS) (*DB, error) {
 	if err != nil {
 		return nil, err
 	}
-	db, err := newDB(p)
+	db, err := newDB(p, opt.writeQueueCap)
 	if err != nil {
 		p.Close()
 		return nil, err
@@ -350,13 +365,18 @@ func openWithVFS(path string, opt Options, vfs pager.VFS) (*DB, error) {
 
 const openOrCreateMaxRetries = 8
 
-// OpenOrCreate opens an existing store at path without calling init when Open
+// OpenOrCreate creates and initializes an in-memory store via
+// Create(path, opt, init) when Options.Memory is set (requiring path == ""),
+// and otherwise opens an existing store at path without calling init when Open
 // succeeds, creates and initializes a new store via Create(path, opt, init)
 // when path is absent (fs.ErrNotExist; refusing with ErrReadOnly if
 // Options.ReadOnly is set), and falls back to Open(path, opt) without calling
 // init again if a concurrent creator wins Install (fs.ErrExist), bounding
 // retries if path is concurrently unlinked (REQ-core-open-or-create).
 func OpenOrCreate(path string, opt Options, init func(*Tx) error) (*DB, error) {
+	if opt.Memory {
+		return Create(path, opt, init)
+	}
 	if _, err := pagerOptions(path, opt, nil, false); err != nil {
 		return nil, err
 	}
@@ -388,13 +408,14 @@ func OpenOrCreate(path string, opt Options, init func(*Tx) error) (*DB, error) {
 	return nil, fmt.Errorf("pando: OpenOrCreate %s exceeded concurrent unlink retries: %w", path, lastErr)
 }
 
-// Create makes a fresh store at path and returns it open: a path that
-// exists, whatever it holds, is refused with an error wrapping
-// fs.ErrExist before anything is written; otherwise the file is built
-// under a temporary name beside the path — created exclusively, locked
-// before any byte — init run as the store's first committed Update and
-// made durable (anchored sync checkpoints it), and only then installed
-// at path via exclusive rename and directory barrier (REQ-core-create).
+// Create makes a fresh store and returns it open: when Options.Memory is set
+// (requiring path == ""), it builds an ephemeral anonymous-VM store
+// (REQ-core-memory); otherwise a path that exists, whatever it holds, is
+// refused with an error wrapping fs.ErrExist before anything is written, the
+// file is built under a temporary name beside path — created exclusively,
+// locked before any byte — init is run as the store's first committed Update
+// and made durable (anchored sync checkpoints it), and only then installed at
+// path via exclusive rename and directory barrier (REQ-core-create).
 func Create(path string, opt Options, init func(*Tx) error) (*DB, error) {
 	return createWithVFS(path, opt, nil, init)
 }
@@ -407,7 +428,7 @@ func createWithVFS(path string, opt Options, vfs pager.VFS, init func(*Tx) error
 	var db *DB
 	err = pager.CreateInstalled(path, popt, func(p *pager.Pager, setClose func(func() error)) error {
 		var werr error
-		if db, werr = newDB(p); werr != nil {
+		if db, werr = newDB(p, opt.writeQueueCap); werr != nil {
 			return werr
 		}
 		setClose(db.Close)
@@ -458,6 +479,7 @@ func pagerOptions(path string, opt Options, vfs pager.VFS, fresh bool) (pager.Op
 		EncryptionKey: opt.EncryptionKey,
 		Anchored:      opt.Anchored,
 		ReadOnly:      opt.ReadOnly,
+		Memory:        opt.Memory,
 		NoFullFsync:   opt.NoFullFsync,
 		Hints:         pager.MapHints(opt.Hints),
 		VFS:           vfs,
@@ -473,11 +495,13 @@ func pagerOptions(path string, opt Options, vfs pager.VFS, fresh bool) (pager.Op
 	return popt, nil
 }
 
+const defaultWriteQueueDepth = 256
+
 // newDB wires the handle over an open pager, verifies the registry
 // B+tree's frames, and starts the write path; a refused wiring leaves
 // the pager the caller's to close. The maintenance loop is the caller's
 // to start (startLoop), after a creation's first commit.
-func newDB(p *pager.Pager) (*DB, error) {
+func newDB(p *pager.Pager, writeQueueCap int) (*DB, error) {
 	regLeaf, regBranch := tree.RegistryLayouts()
 	db := &DB{
 		p:         p,
@@ -490,7 +514,11 @@ func newDB(p *pager.Pager) (*DB, error) {
 	}
 	db.viewPool.New = func() any { return &Tx{} }
 	if !p.ReadOnly() {
-		db.writeq = make(chan *update, 256)
+		qcap := defaultWriteQueueDepth
+		if writeQueueCap > 0 {
+			qcap = writeQueueCap
+		}
+		db.writeq = make(chan *update, qcap)
 		db.updatePool.New = func() any {
 			return &update{
 				pooled:   true,
@@ -641,11 +669,27 @@ func (db *DB) notifyFaultWaiters() {
 	}
 }
 
-// WaitCommit returns (currentSeq, nil) immediately whenever the latest
-// committed Seq > afterSeq, or blocks until a commit advances Seq > afterSeq,
-// ctx cancels (ctx.Err()), or DB.Close begins (ErrClosed)
-// (REQ-core-commit-seq-and-wait). In single-process mode, unwaited commits pay
-// zero allocations and zero atomic RMW operations.
+// waitCommitAbortErr enforces ErrClosed > ErrFaulted > fallback precedence on
+// WaitCommit error exits.
+func (db *DB) waitCommitAbortErr(fallback error) error {
+	if db.gate.closing.Load() {
+		return ErrClosed
+	}
+	if ferr := db.p.Faulted(); ferr != nil {
+		return ferr
+	}
+	if errors.Is(fallback, pager.ErrCoordinatorClosed) {
+		return ErrClosed
+	}
+	return fallback
+}
+
+// WaitCommit returns (currentSeq, nil) immediately when the latest committed
+// sequence already exceeds afterSeq, or blocks until a commit advances Seq >
+// afterSeq, ctx is canceled (ctx.Err()), the barrier fault latch trips
+// (ErrFaulted), or DB.Close begins (ErrClosed) (REQ-core-commit-seq-and-wait).
+// In single-process mode, unwaited commits pay zero allocations and zero atomic
+// RMW operations.
 func (db *DB) WaitCommit(ctx context.Context, afterSeq uint64) (uint64, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -657,11 +701,11 @@ func (db *DB) WaitCommit(ctx context.Context, afterSeq uint64) (uint64, error) {
 		return 0, err
 	}
 	if db.coord != nil {
-		seq, err := db.coord.WaitCommit(ctx, db.waitClose, afterSeq, db.p.ReadDurableSeq)
-		if errors.Is(err, pager.ErrCoordinatorClosed) {
-			return 0, ErrClosed
+		seq, err := db.coord.WaitCommit(ctx, db.waitClose, afterSeq, db.p.Faulted, db.p.ReadDurableSeq)
+		if err != nil {
+			return 0, db.waitCommitAbortErr(err)
 		}
-		return seq, err
+		return seq, nil
 	}
 
 	for {
@@ -676,8 +720,8 @@ func (db *DB) WaitCommit(ctx context.Context, afterSeq uint64) (uint64, error) {
 		}
 		select {
 		case <-ctx.Done():
-			return 0, ctx.Err()
-		case <-db.closing:
+			return 0, db.waitCommitAbortErr(ctx.Err())
+		case <-db.waitClose:
 			return 0, ErrClosed
 		default:
 		}
@@ -706,8 +750,8 @@ func (db *DB) WaitCommit(ctx context.Context, afterSeq uint64) (uint64, error) {
 		select {
 		case <-*chp:
 		case <-ctx.Done():
-			return 0, ctx.Err()
-		case <-db.closing:
+			return 0, db.waitCommitAbortErr(ctx.Err())
+		case <-db.waitClose:
 			return 0, ErrClosed
 		}
 	}

@@ -1,6 +1,7 @@
 package pager
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -336,7 +337,7 @@ func TestCoordinatorReaderSlotsWriterContentionShrinkAndWaitCommit(t *testing.T)
 
 	// 5. WaitCommit immediate path, Dekker wakeup across handles, ctx cancel, and closeCh wake.
 	cA.PublishCommit(25)
-	if seq, err := cB.WaitCommit(context.Background(), nil, 20, nil); err != nil || seq != 25 {
+	if seq, err := cB.WaitCommit(context.Background(), nil, 20, nil, nil); err != nil || seq != 25 {
 		t.Fatalf("immediate WaitCommit = (%d, %v), want (25, nil)", seq, err)
 	}
 
@@ -358,7 +359,7 @@ func TestCoordinatorReaderSlotsWriterContentionShrinkAndWaitCommit(t *testing.T)
 	waitRes := make(chan waitOutcome, 3)
 	for i := 0; i < 3; i++ {
 		go func() {
-			seq, werr := cB.WaitCommit(context.Background(), nil, 25, nil)
+			seq, werr := cB.WaitCommit(context.Background(), nil, 25, nil, nil)
 			waitRes <- waitOutcome{seq: seq, err: werr}
 		}()
 	}
@@ -375,7 +376,7 @@ func TestCoordinatorReaderSlotsWriterContentionShrinkAndWaitCommit(t *testing.T)
 	defer doCancel()
 	cancelDone := make(chan error, 1)
 	go func() {
-		_, werr := cB.WaitCommit(ctxCancel, nil, 26, nil)
+		_, werr := cB.WaitCommit(ctxCancel, nil, 26, nil, nil)
 		cancelDone <- werr
 	}()
 	waitForWaiters(1)
@@ -387,7 +388,7 @@ func TestCoordinatorReaderSlotsWriterContentionShrinkAndWaitCommit(t *testing.T)
 	closeCh := make(chan struct{})
 	closeDone := make(chan error, 1)
 	go func() {
-		_, werr := cB.WaitCommit(context.Background(), closeCh, 26, nil)
+		_, werr := cB.WaitCommit(context.Background(), closeCh, 26, nil, nil)
 		closeDone <- werr
 	}()
 	waitForWaiters(1)
@@ -396,12 +397,35 @@ func TestCoordinatorReaderSlotsWriterContentionShrinkAndWaitCommit(t *testing.T)
 		t.Fatalf("closeCh WaitCommit = %v, want ErrCoordinatorClosed", err)
 	}
 
+	// checkAbort (e.g. local ErrFaulted) wakes immediately on WakeWaiters
+	// without waiting for checkDiskSeq cadence, and wins over a concurrently
+	// canceled ctx.
+	var faultLatched atomic.Bool
+	abortCtx, abortCancel := context.WithCancel(context.Background())
+	abortDone := make(chan error, 1)
+	go func() {
+		_, werr := cB.WaitCommit(abortCtx, nil, 26, func() error {
+			if faultLatched.Load() {
+				return ErrFaulted
+			}
+			return nil
+		}, nil)
+		abortDone <- werr
+	}()
+	waitForWaiters(1)
+	faultLatched.Store(true)
+	abortCancel()
+	cB.WakeWaiters()
+	if err := <-abortDone; !errors.Is(err, ErrFaulted) {
+		t.Fatalf("checkAbort WaitCommit = %v, want ErrFaulted", err)
+	}
+
 	// Already-cancelled ctx still returns (dseq, nil) immediately when durable
 	// Meta.Seq > afterSeq (e.g. peer writer crashed before PublishCommit),
 	// without dirtying Waiters.
 	preCancelled, preCancel := context.WithCancel(context.Background())
 	preCancel()
-	if got, err := cB.WaitCommit(preCancelled, nil, 26, func() (uint64, error) { return 27, nil }); err != nil || got != 27 {
+	if got, err := cB.WaitCommit(preCancelled, nil, 26, nil, func() (uint64, error) { return 27, nil }); err != nil || got != 27 {
 		t.Fatalf("WaitCommit with cancelled ctx and newer durable seq = (%d, %v), want (27, nil)", got, err)
 	}
 	if w := atomic.LoadUint32(&cB.header().Waiters); w != 0 {
@@ -766,7 +790,7 @@ func TestCoordinatorConcurrentCloseMisalignedHeaderAndOddShrink(t *testing.T) {
 					}
 				case 2:
 					ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
-					_, _ = rc.WaitCommit(ctx, nil, 999999, func() (uint64, error) { return 1, nil })
+					_, _ = rc.WaitCommit(ctx, nil, 999999, nil, func() (uint64, error) { return 1, nil })
 					cancel()
 					_, _ = rc.ReadStabilizedSize(func() (int64, error) { return 4096, nil })
 					_ = rc.ReapStaleReaders()
@@ -883,7 +907,7 @@ func TestCoordinatorWaitCommitPollFallback(t *testing.T) {
 		c.PublishCommit(7)
 	}()
 	ctx1, cancel1 := context.WithTimeout(context.Background(), 2*time.Second)
-	got, err := c.waitCommitPoll(ctx1, nil, 3, func() (uint64, error) {
+	got, err := c.waitCommitPoll(ctx1, nil, 3, nil, func() (uint64, error) {
 		signalPolled1()
 		return 3, nil
 	})
@@ -919,7 +943,7 @@ func TestCoordinatorWaitCommitPollFallback(t *testing.T) {
 		}
 	}()
 	ctx2, cancel2 := context.WithTimeout(context.Background(), 1500*time.Millisecond)
-	_, err = c.waitCommitPoll(ctx2, nil, 7, func() (uint64, error) {
+	_, err = c.waitCommitPoll(ctx2, nil, 7, nil, func() (uint64, error) {
 		select {
 		case <-polled2:
 			if wakeChecks.Add(1) >= 48 {
@@ -947,7 +971,7 @@ func TestCoordinatorWaitCommitPollFallback(t *testing.T) {
 		close(closeCh)
 	}()
 	ctx3, cancel3 := context.WithTimeout(context.Background(), 2*time.Second)
-	_, err = c.waitCommitPoll(ctx3, closeCh, 7, func() (uint64, error) {
+	_, err = c.waitCommitPoll(ctx3, closeCh, 7, nil, func() (uint64, error) {
 		signalPolled3()
 		return 7, nil
 	})
@@ -1126,7 +1150,7 @@ func FuzzCoordinatorLiveSharedMemoryCorruption(f *testing.F) {
 		cVictim.PublishCommit(committedSeq)
 		cVictim.WakeWaiters()
 		ctx, cancel := context.WithTimeout(context.Background(), 400*time.Microsecond)
-		_, _ = cVictim.WaitCommit(ctx, nil, ^uint64(0)-1, func() (uint64, error) { return 2, nil })
+		_, _ = cVictim.WaitCommit(ctx, nil, ^uint64(0)-1, nil, func() (uint64, error) { return 2, nil })
 		cancel()
 	})
 }
@@ -1502,5 +1526,132 @@ func TestPagerPostUnsettledHealingAllocTrackingAndShrink(t *testing.T) {
 	}
 	if pA.pendingShrink != 0 || pA.fileSize >= preShrinkFileSize {
 		t.Fatalf("expected deferred shrink completed once Unsettled slot settled: pendingShrink=%d fileSize=%d pre=%d", pA.pendingShrink, pA.fileSize, preShrinkFileSize)
+	}
+}
+
+// TestCrossProcessPagerCommitWithoutSyncWritesValidAdoptedSlot verifies that
+// opening a CrossProcess *Pager directly (via both the normal reader-slot open
+// path and the ErrReadersFull writer-lock fallback) populates coord.adoptedRaw
+// and coord.adoptedSlot so calling Commit or Checkpoint without a preceding
+// SyncFromDiskForWrite writes back the valid adopted slot rather than zeros.
+func TestCrossProcessPagerCommitWithoutSyncWritesValidAdoptedSlot(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		readersFull bool
+		encrypted   bool
+	}{
+		{name: "reader-slot-plain", readersFull: false, encrypted: false},
+		{name: "reader-slot-encrypted", readersFull: false, encrypted: true},
+		{name: "readers-full-plain", readersFull: true, encrypted: false},
+		{name: "readers-full-encrypted", readersFull: true, encrypted: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "direct.pando")
+			var key []byte
+			if tc.encrypted {
+				key = bytes.Repeat([]byte{0x91}, file.KeySize)
+			}
+			copt := &CoordinatorOptions{MaxReaders: 1}
+			var seed *Pager
+			if err := CreateInstalled(path, Options{
+				Checksums:     !tc.encrypted,
+				EncryptionKey: key,
+				CrossProcess:  copt,
+			}, func(p *Pager, _ func(func() error)) error {
+				seed = p
+				id, buf := p.AllocFrames(1, 1)
+				buf[0] = node.PageLeafInterleaved
+				return p.Commit(id)
+			}); err != nil {
+				t.Fatalf("CreateInstalled: %v", err)
+			}
+
+			heldSlot := -1
+			if tc.readersFull {
+				var err error
+				heldSlot, err = seed.Coordinator().AcquireReaderSlot()
+				if err != nil {
+					seed.Close()
+					t.Fatalf("AcquireReaderSlot on seed: %v", err)
+				}
+				seed.Coordinator().PublishReaderSlot(heldSlot, 1, node.UnitID(seed.Meta().Root))
+			} else {
+				if err := seed.Close(); err != nil {
+					t.Fatalf("seed Close: %v", err)
+				}
+				seed = nil
+			}
+			defer func() {
+				if seed != nil {
+					if heldSlot >= 0 {
+						seed.Coordinator().ReleaseReaderSlot(heldSlot)
+					}
+					_ = seed.Close()
+				}
+			}()
+
+			peer, err := Open(path, Options{
+				Checksums:     !tc.encrypted,
+				EncryptionKey: key,
+				CrossProcess:  copt,
+			})
+			if err != nil {
+				t.Fatalf("peer Open: %v", err)
+			}
+			defer func() { _ = peer.Close() }()
+
+			if heldSlot >= 0 {
+				seed.Coordinator().ReleaseReaderSlot(heldSlot)
+				heldSlot = -1
+			}
+
+			if err := peer.Coordinator().AcquireWriterDirect(context.Background(), nil); err != nil {
+				t.Fatalf("AcquireWriterDirect: %v", err)
+			}
+			// Simulate an unanchored adopted Slot A on stable media before peer's
+			// first Commit writes Slot B: ensureAdoptedSynced must write back and
+			// barrier coord.adoptedRaw[0] before touching Slot B.
+			wf, werr := os.OpenFile(path, os.O_WRONLY, 0)
+			if werr != nil {
+				peer.Coordinator().ReleaseWriter()
+				t.Fatalf("open for pre-commit slot clobber: %v", werr)
+			}
+			_, werr = wf.WriteAt(make([]byte, 16), 0)
+			_ = wf.Close()
+			if werr != nil {
+				peer.Coordinator().ReleaseWriter()
+				t.Fatalf("clobber Slot A header: %v", werr)
+			}
+			id2, buf2 := peer.AllocFrames(1, 1)
+			buf2[0] = node.PageLeafInterleaved
+			cerr := peer.Commit(id2)
+			peer.Coordinator().PublishCommit(peer.Meta().Seq)
+			peer.Coordinator().ReleaseWriter()
+			if cerr != nil {
+				t.Fatalf("direct Commit without SyncFromDiskForWrite: %v", cerr)
+			}
+
+			var rawA, rawB [file.EncryptedSlotSize]byte
+			if err := peer.readSlotsFast(&rawA, &rawB); err != nil {
+				t.Fatalf("readSlotsFast: %v", err)
+			}
+			if !file.SlotEnvelopeValid(rawA[:]) {
+				t.Fatal("Slot A envelope destroyed by direct Commit without SyncFromDiskForWrite")
+			}
+			if !file.SlotEnvelopeValid(rawB[:]) {
+				t.Fatal("Slot B envelope invalid after Commit")
+			}
+
+			var pA, pB [file.EncryptedSlotSize]byte
+			if err := peer.preadSlotsRaw(&pA, &pB); err != nil {
+				t.Fatalf("preadSlotsRaw: %v", err)
+			}
+			if rawA != pA || rawB != pB {
+				t.Fatal("readSlotsFast bytes differed from preadSlotsRaw (endianness or offset mismatch)")
+			}
+			if seq, err := peer.ReadDurableSeq(); err != nil || seq != 2 {
+				t.Fatalf("ReadDurableSeq = (%d, %v), want (2, nil)", seq, err)
+			}
+		})
 	}
 }

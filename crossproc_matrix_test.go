@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/greatliontech/pando/internal/file"
 	"github.com/greatliontech/pando/internal/node"
 	"github.com/greatliontech/pando/internal/pager"
 )
@@ -1116,5 +1117,316 @@ func TestCrossProcessRPLQuarantineSurvivesPeerSyncUntilSweep(t *testing.T) {
 
 	if rep, err := dbA.Scrub(); err != nil || len(rep.Faults) != 0 {
 		t.Fatalf("Scrub after quarantine sweep: err=%v faults=%v", err, rep.Faults)
+	}
+}
+
+// TestSingleProcessZeroCrossProcessTax enforces the single-process zero-tax
+// contract (REQ-core-cross-process): when Options.CrossProcess == nil, zero
+// coordinator state or sidecars are created across any operation, warm
+// single-process DB.View and Snapshot.View allocate 0 objects/op across both
+// 1-tree and 7-tree schemas (when !freshHandles), and UpdateContext with an
+// uncancellable context incurs zero allocation overhead over Update.
+func TestSingleProcessZeroCrossProcessTax(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		opt   Options
+		trees int
+	}{
+		{name: "every-commit-1tree", opt: Options{}, trees: 1},
+		{name: "every-commit-7trees", opt: Options{}, trees: 7},
+		{name: "anchored-7trees", opt: Options{Anchored: true}, trees: 7},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "store.pando")
+			treeNames := make([]string, tc.trees)
+			for i := range treeNames {
+				treeNames[i] = fmt.Sprintf("t%d", i)
+			}
+
+			db, err := Create(path, tc.opt, func(tx *Tx) error {
+				for _, name := range treeNames {
+					tr, err := tx.CreateTree(name, TreeConfig{Leaf: LeafSegregated, Branch: BranchSegregated})
+					if err != nil {
+						return err
+					}
+					for k := range 32 {
+						if err := tr.Put(fmt.Appendf(nil, "k/%04d", k), fmt.Appendf(nil, "v/%s/%04d", name, k)); err != nil {
+							return err
+						}
+					}
+				}
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+
+			if db.coord != nil || db.p.Coordinator() != nil {
+				t.Fatal("single-process DB initialized a non-nil Coordinator")
+			}
+
+			assertSingleStoreFile := func(stage string) {
+				t.Helper()
+				ents, err := os.ReadDir(dir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(ents) != 1 || ents[0].Name() != "store.pando" {
+					t.Fatalf("%s left unexpected directory entries: %v", stage, ents)
+				}
+			}
+			assertSingleStoreFile("after Create")
+
+			probeKey := []byte("k/0015")
+			viewFn := func(tx *Tx) error {
+				for _, name := range treeNames {
+					tr, err := tx.Tree(name)
+					if err != nil {
+						return err
+					}
+					v, ok, err := tr.Get(probeKey)
+					if err != nil || !ok || len(v) == 0 {
+						return fmt.Errorf("%s get failed: (%q, %v, %v)", name, v, ok, err)
+					}
+				}
+				return nil
+			}
+			for range 4 {
+				if err := db.View(viewFn); err != nil {
+					t.Fatal(err)
+				}
+			}
+			sn, err := db.Snapshot()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer sn.Close()
+			if err := sn.View(viewFn); err != nil {
+				t.Fatal(err)
+			}
+
+			if !freshHandles {
+				if allocs := testing.AllocsPerRun(100, func() {
+					if err := db.View(viewFn); err != nil {
+						t.Fatal(err)
+					}
+				}); allocs != 0 {
+					t.Fatalf("warm single-process DB.View(%d trees) allocated %.2f objects/op, want 0", tc.trees, allocs)
+				}
+				if allocs := testing.AllocsPerRun(100, func() {
+					if err := sn.View(viewFn); err != nil {
+						t.Fatal(err)
+					}
+				}); allocs != 0 {
+					t.Fatalf("warm single-process Snapshot.View(%d trees) allocated %.2f objects/op, want 0", tc.trees, allocs)
+				}
+
+				noopWrite := func(*Tx) error { return nil }
+				baseAllocs := testing.AllocsPerRun(50, func() {
+					if err := db.Update(noopWrite); err != nil {
+						t.Fatal(err)
+					}
+				})
+				ctxAllocs := testing.AllocsPerRun(50, func() {
+					if err := db.UpdateContext(context.Background(), noopWrite); err != nil {
+						t.Fatal(err)
+					}
+				})
+				if ctxAllocs > baseAllocs {
+					t.Fatalf("UpdateContext(Background) allocated %.2f objects/op > Update %.2f", ctxAllocs, baseAllocs)
+				}
+			}
+			_ = sn.Close()
+
+			if err := db.UpdateScoped([]string{treeNames[0]}, func(tx *Tx) error {
+				tr, err := tx.Tree(treeNames[0])
+				if err != nil {
+					return err
+				}
+				return tr.Put([]byte("k/extra"), []byte("val"))
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Checkpoint(); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.CompactStep(8); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.DefragStep(8); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.SweepLeaked(); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.Scrub(); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.WaitCommit(context.Background(), 0); err != nil {
+				t.Fatal(err)
+			}
+			assertSingleStoreFile("after all operations")
+
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			assertSingleStoreFile("after Close")
+		})
+	}
+}
+
+// TestCrossProcessSlotCacheBitrotAndRPLChurn verifies that mapped-slot reading
+// (readSlotsFast) and Coordinator.verifiedSlots caching across plain and
+// XAES-256-GCM stores never serve stale metadata across multi-handle churn,
+// RPL multi-segment retirement/compaction, or on-disk meta-slot bitrot.
+func TestCrossProcessSlotCacheBitrotAndRPLChurn(t *testing.T) {
+	encKey := bytes.Repeat([]byte{0x5A}, 32)
+	for _, tc := range []struct {
+		name string
+		key  []byte
+	}{
+		{name: "plain", key: nil},
+		{name: "encrypted", key: encKey},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "cp-cache.pando")
+			cpOpt := Options{
+				EncryptionKey: tc.key,
+				CrossProcess:  &CrossProcessOptions{MaxReaders: 16, RetryInterval: 5 * time.Millisecond},
+			}
+			trees := []string{"refs", "layeridx", "mounts", "uppers", "localimages", "ops", "gc"}
+
+			h0, err := Create(path, cpOpt, func(tx *Tx) error {
+				for _, name := range trees {
+					if _, err := tx.CreateTree(name, TreeConfig{Leaf: LeafSegregated, Branch: BranchSegregated}); err != nil {
+						return err
+					}
+				}
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer h0.Close()
+
+			h1, err := Open(path, cpOpt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer h1.Close()
+
+			h2, err := Open(path, cpOpt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer h2.Close()
+
+			handles := []*DB{h0, h1, h2}
+			payload := bytes.Repeat([]byte{'x'}, 512)
+
+			for step := range 15 {
+				writer := handles[step%len(handles)]
+				reader := handles[(step+1)%len(handles)]
+				if err := writer.Update(func(tx *Tx) error {
+					tr, err := tx.Tree(trees[step%len(trees)])
+					if err != nil {
+						return err
+					}
+					for k := range 40 {
+						if err := tr.Put(fmt.Appendf(nil, "s%02d/k%03d", step, k), payload); err != nil {
+							return err
+						}
+					}
+					if step >= 2 {
+						prevTr, err := tx.Tree(trees[(step-2)%len(trees)])
+						if err != nil {
+							return err
+						}
+						if err := prevTr.DeleteRange(
+							fmt.Appendf(nil, "s%02d/", step-2),
+							fmt.Appendf(nil, "s%02d/~", step-2),
+						); err != nil {
+							return err
+						}
+					}
+					return nil
+				}); err != nil {
+					t.Fatalf("step %d Update: %v", step, err)
+				}
+
+				if err := reader.Update(func(*Tx) error { return nil }); err != nil {
+					t.Fatalf("step %d noop Update: %v", step, err)
+				}
+				if step%5 == 4 {
+					if _, err := reader.CompactStep(32); err != nil {
+						t.Fatalf("step %d CompactStep: %v", step, err)
+					}
+					if err := handles[(step+2)%len(handles)].Checkpoint(); err != nil {
+						t.Fatalf("step %d Checkpoint: %v", step, err)
+					}
+				}
+
+				for range 2 {
+					if err := reader.View(func(tx *Tx) error {
+						names, err := tx.Trees(nil, nil)
+						if err != nil {
+							return err
+						}
+						want := slices.Clone(trees)
+						slices.Sort(want)
+						if !slices.Equal(names, want) {
+							return fmt.Errorf("trees = %v, want %v", names, want)
+						}
+						tr, err := tx.Tree(trees[step%len(trees)])
+						if err != nil {
+							return err
+						}
+						v, ok, err := tr.Get(fmt.Appendf(nil, "s%02d/k000", step))
+						if err != nil || !ok || !bytes.Equal(v, payload) {
+							return fmt.Errorf("step %d reader missed fresh write", step)
+						}
+						return nil
+					}); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+
+			for i, h := range handles {
+				if swept, err := h.SweepLeaked(); err != nil || swept != 0 {
+					t.Fatalf("h%d SweepLeaked = (%d, %v)", i, swept, err)
+				}
+				if rep, err := h.Scrub(); err != nil || len(rep.Faults) != 0 {
+					t.Fatalf("h%d Scrub = (%+v, %v)", i, rep, err)
+				}
+			}
+
+			f, err := os.OpenFile(path, os.O_RDWR, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, off := range []int64{88, file.SlotBOffset + 88} {
+				var b [1]byte
+				if _, err := f.ReadAt(b[:], off); err != nil {
+					_ = f.Close()
+					t.Fatal(err)
+				}
+				b[0] ^= 0xFF
+				if _, err := f.WriteAt(b[:], off); err != nil {
+					_ = f.Close()
+					t.Fatal(err)
+				}
+			}
+			_ = f.Close()
+
+			if err := h1.View(func(*Tx) error { return nil }); !errors.Is(err, ErrCorrupt) || !errors.Is(err, ErrDigest) {
+				t.Fatalf("h1.View after dual-slot bitrot with warm cache = %v, want ErrCorrupt+ErrDigest", err)
+			}
+			if _, err := h1.p.ReadDurableSeq(); !errors.Is(err, ErrCorrupt) || !errors.Is(err, ErrDigest) {
+				t.Fatalf("h1.ReadDurableSeq after dual-slot bitrot with warm cache = %v, want ErrCorrupt+ErrDigest", err)
+			}
+		})
 	}
 }

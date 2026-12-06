@@ -131,7 +131,7 @@ func (c *Coordinator) initPlatform(nonce uint64, ensureDir bool) error {
 	}
 	c.plat.readersDir = dir
 	c.plat.aliveFile = af
-	c.plat.slotFiles = make([]*os.File, c.maxReaders)
+	c.plat.slotFiles = nil
 	return nil
 }
 
@@ -228,15 +228,24 @@ func (c *Coordinator) tryLockOSSlot(idx int) (contended bool, err error) {
 		return true, nil
 	}
 	c.plat.slotMu.Lock()
+	if idx >= len(c.plat.slotFiles) {
+		need := min(c.maxReaders, max(8, max(idx+1, len(c.plat.slotFiles)*2)))
+		grown := make([]*os.File, need)
+		copy(grown, c.plat.slotFiles)
+		c.plat.slotFiles = grown
+	}
 	c.plat.slotFiles[idx] = f
 	c.plat.slotMu.Unlock()
 	return false, nil
 }
 
 func (c *Coordinator) unlockOSSlot(idx int) {
+	var f *os.File
 	c.plat.slotMu.Lock()
-	f := c.plat.slotFiles[idx]
-	c.plat.slotFiles[idx] = nil
+	if idx < len(c.plat.slotFiles) {
+		f = c.plat.slotFiles[idx]
+		c.plat.slotFiles[idx] = nil
+	}
 	c.plat.slotMu.Unlock()
 	if f != nil {
 		_ = unix.Flock(int(f.Fd()), unix.LOCK_UN)

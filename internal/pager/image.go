@@ -87,7 +87,22 @@ func CreateInstalled(path string, opt Options, build func(p *Pager, setClose fun
 		shared:      false,
 		noFullFsync: opt.NoFullFsync,
 	}
-	return createAndInstallVFS(path, opt.VFS, openOpts, true, func(v VFS, setClose func(func() error), setInstall func(func() error)) error {
+	ownedMem := false
+	if opt.VFS == nil && opt.Memory {
+		if opt.MaxSize == 0 {
+			opt.MaxSize = DefaultMemoryMaxSize
+		}
+		mv, err := NewMemoryVFS(opt.MaxSize)
+		if err != nil {
+			return err
+		}
+		opt.VFS = mv
+		ownedMem = true
+	}
+	err := createAndInstallVFS(path, opt.VFS, openOpts, true, func(v VFS, setClose func(func() error), setInstall func(func() error)) error {
+		if ownedMem {
+			setClose(v.Close)
+		}
 		opt.VFS = v
 		p, err := open(path, opt, true)
 		if err != nil {
@@ -104,6 +119,7 @@ func CreateInstalled(path string, opt Options, build func(p *Pager, setClose fun
 		}
 		return build(p, setClose)
 	})
+	return err
 }
 
 // WriteImage writes a store file at path holding exactly the state s
