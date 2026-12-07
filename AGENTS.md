@@ -50,18 +50,13 @@ unset ANTIGRAVITY_SOURCE_METADATA && env PATH="$HOME/.local/bin:$HOME/go/bin:$PA
 
 ### Benchmarks (`pew` under stock `/usr/bin/go`)
 
-- Every new or reshaped benchmark arm must be audited ephemerally with `go tool pprof` (`-top` and `-list` over scratch `-cpuprofile` and `-memprofile` captures outside the repo) for **both** subject attribution (confirming the timed loop measures engine work, never setup/teardown) **and** engine hotspots (tightening avoidable heap allocations, copies, or inner-loop bottlenecks before locking baselines).
-- Profiles are ephemeral optimization tools and are never committed (`benchmarks/.profiles/` is gitignored); `benchmarks/` tracks pure statistical `pew` baselines only. Run **zero other commands** on the machine while `pew` executes.
-- Baseline posture: `benchmarks/` holds unpinned `valid` recordings (`pew status ./...` -> `104/104 valid`). Keep all package-level error sentinels as `const` string-backed error types (forbidding package-level `errors.New(...)`, cross-package `var` aliases, or `fmt.Errorf` globals), avoid non-`sync.Pool` writable package-level slice/array/struct globals (e.g. return zero-length slices via a `var b [0]byte; return b[:0:0]` helper), and mark deterministic `Benchmark*` declarations `//gofresh:pure` so unpinned `pew status ./...` remains `valid` and `stipulator check` has zero uncacheable sentinel witnesses:
-
-```bash
-unset ANTIGRAVITY_SOURCE_METADATA && env PATH="/usr/bin:$HOME/.local/bin:$HOME/go/bin:$PATH" GOTOOLCHAIN=local ~/.local/bin/mlock run ~/.local/bin/pew status ./...
-unset ANTIGRAVITY_SOURCE_METADATA && env PATH="/usr/bin:$HOME/.local/bin:$HOME/go/bin:$PATH" GOTOOLCHAIN=local MLOCK_QUIET_MAX=2h ~/.local/bin/mlock quiet "<reason>" ~/.local/bin/pew run ./...
-```
+- Every new or reshaped benchmark arm must be audited ephemerally with `go tool pprof` (`-top` and `-list` over scratch `-cpuprofile` and `-memprofile` captures outside the repo) for **both** subject attribution (confirming the timed loop measures engine work, never setup/teardown) **and** engine hotspots (tightening avoidable heap allocations, copies, or inner-loop bottlenecks).
+- `benchmarks/` and `.gomutant/` are gitignored and never committed to keep the Go module archive small and clean. Run **zero other commands** on the machine while `pew` executes locally.
+- Keep all package-level error sentinels as `const` string-backed error types (forbidding package-level `errors.New(...)`, cross-package `var` aliases, or `fmt.Errorf` globals), avoid non-`sync.Pool` writable package-level slice/array/struct globals (e.g. return zero-length slices via a `var b [0]byte; return b[:0:0]` helper), and mark deterministic `Benchmark*` declarations `//gofresh:pure` so `stipulator check` has zero uncacheable sentinel witnesses and local `pew` runs stay valid.
 
 ## 4. Standing Vouches
 
-- **`benchmarks/vouches` and `.stipulator/policy.textproto` dynamic-state vouches must stay aligned:**
+- **`.stipulator/policy.textproto` dynamic-state vouches:**
   - `github.com/greatliontech/hamt:defaultSeed`: per-process `maphash.Seed` initialized once at package init.
   - `github.com/zeebo/xxh3:key`: fixed `xxh3` secret constants.
   - `pgregory.net/rapid` post-init generator/lookup singletons and deterministic memo caches (`anyRuneGen`, `anyRuneGenNoNL`, `charClassGens`, `compiledRegexps`, `defaultRunes`, `defaultTables`, `expandedTables`, `regexpNames`, `visBitSetColor`, `visBitUnsetColor`, `visTmpl`).
