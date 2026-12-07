@@ -3,19 +3,11 @@ package pando
 import (
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/greatliontech/pando/internal/node"
-	"github.com/greatliontech/pando/internal/pager"
 	"github.com/greatliontech/pando/internal/tree"
 )
-
-// ErrReadOnly reports a mutation attempted through a read-only transaction
-// or read-only database handle, or a creation requested with Options.ReadOnly.
-const ErrReadOnly = pager.ErrReadOnly
-
-// ErrOutOfScope reports a write to a tree outside the update's
-// declared scope.
-const ErrOutOfScope errSentinel = "pando: tree outside the update's declared write scope"
 
 const (
 	txInitRestCap  = 7
@@ -98,6 +90,9 @@ func (tx *Tx) writable(verb, name string) error {
 }
 
 func (tx *Tx) writableSlow(verb, name string) error {
+	if tx.db == nil {
+		panic("pando: transaction handle used after closure returned")
+	}
 	if tx.w == nil {
 		return ErrReadOnly
 	}
@@ -405,7 +400,7 @@ func (tx *Tx) Tree(name string) (*Tree, error) {
 	}
 	ent, err := tx.resolve(name)
 	if err != nil {
-		return nil, err
+		return nil, translateErr(err)
 	}
 	return tx.openHandle(name, &ent, ent.rec.Root), nil
 }
@@ -419,7 +414,7 @@ func (tx *Tx) CreateTree(name string, cfg TreeConfig) (*Tree, error) {
 		return nil, fmt.Errorf("%w: %q", ErrTreeExists, name)
 	}
 	if _, ok, err := tx.reg().Get(tx.keyBytes(name)); err != nil {
-		return nil, err
+		return nil, translateErr(err)
 	} else if ok && !tx.wasDropped(name) {
 		return nil, fmt.Errorf("%w: %q", ErrTreeExists, name)
 	}
@@ -440,7 +435,7 @@ func (tx *Tx) CreateTree(name string, cfg TreeConfig) (*Tree, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := geometryDomainCheck(cfg.NodeSizeExp); err != nil {
+	if err := geometryDomainCheck(uint8(cfg.NodeSize)); err != nil {
 		return nil, fmt.Errorf("pando: %v", err)
 	}
 	rec := tree.RegRecord{
@@ -450,18 +445,18 @@ func (tx *Tx) CreateTree(name string, cfg TreeConfig) (*Tree, error) {
 		BranchType:  brow.impl.Type(),
 		Policy:      pol,
 		SpillDepth:  cfg.SidecarDepth,
-		NodeSizeExp: cfg.NodeSizeExp,
+		NodeSizeExp: uint8(cfg.NodeSize),
 	}
 	nc, err := tx.db.geometryConfig(rec)
 	if err != nil {
-		return nil, err
+		return nil, translateErr(err)
 	}
 	if err := nc.Validate(); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("pando: %s", strings.TrimPrefix(err.Error(), "node: "))
 	}
 	if !tx.deferRegistry {
 		if err := tx.reg().Put(tx.keyBytes(name), tree.EncodeRegRecordInto(&tx.recBuf, rec)); err != nil {
-			return nil, tx.poison(err)
+			return nil, translateErr(tx.poison(err))
 		}
 	} else {
 		tx.created = append(tx.created, name)
@@ -474,7 +469,7 @@ func (tx *Tx) CreateTree(name string, cfg TreeConfig) (*Tree, error) {
 func (tx *Tx) finishDropTree(name string) error {
 	if !tx.deferRegistry {
 		if _, err := tx.reg().Delete(tx.keyBytes(name)); err != nil {
-			return tx.poison(err)
+			return translateErr(tx.poison(err))
 		}
 	}
 	tx.dropped = append(tx.dropped, name)
@@ -493,7 +488,7 @@ func (tx *Tx) DropTree(name string) error {
 		return err
 	}
 	if err := h.t.Drop(); err != nil {
-		return tx.poison(err)
+		return translateErr(tx.poison(err))
 	}
 	return tx.finishDropTree(name)
 }
@@ -524,11 +519,11 @@ func (tx *Tx) DropTreeLenient(name string) (DropReport, error) {
 		return rep, err
 	}
 	err = h.t.DropLenient(func(id node.UnitID, units int, err error) {
-		rep.Faults = append(rep.Faults, DropFault{Page: uint64(id), Units: units, Err: err})
+		rep.Faults = append(rep.Faults, DropFault{Page: uint64(id), Units: units, Err: translateErr(err)})
 		rep.SkippedUnits += units
 	})
 	if err != nil {
-		return DropReport{}, tx.poison(err)
+		return DropReport{}, translateErr(tx.poison(err))
 	}
 	if err := tx.finishDropTree(name); err != nil {
 		return DropReport{}, err

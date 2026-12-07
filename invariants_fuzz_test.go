@@ -37,14 +37,14 @@ func FuzzCoreCOWCommitAndSnapshotIsolation(f *testing.F) {
 		}
 		dir := t.TempDir()
 		path := filepath.Join(dir, "cow.pando")
-		exp0 := uint8(data[0] % 5)
-		exp1 := uint8((data[0] >> 3) % 5)
-		db, err := Create(path, Options{Anchored: true, MaxSize: 64 << 20, Windows: WindowsOff}, func(tx *Tx) error {
+		exp0 := NodeSize(data[0] % 5)
+		exp1 := NodeSize((data[0] >> 3) % 5)
+		db, err := Create(path, Options{Anchored: true, MaxSize: 64 << 20, WriteWindows: WriteWindowsOff}, func(tx *Tx) error {
 			for _, name := range []string{"t0", "t1"} {
-				cfg := TreeConfig{NodeSizeExp: exp0}
+				cfg := TreeConfig{NodeSize: exp0}
 				if name == "t1" {
 					cfg = TreeConfig{
-						NodeSizeExp:  exp1,
+						NodeSize:     exp1,
 						Leaf:         LeafSegregated,
 						Branch:       BranchBuffered,
 						BufferFence:  true,
@@ -378,7 +378,7 @@ func FuzzStrategyConfigAndWalkCompleteness(f *testing.F) {
 			BufferFence:  b1&1 != 0,
 			SidecarDepth: (b1 >> 1) & 0x03,
 			Drain:        DrainPolicy((b1 >> 3) & 1),
-			NodeSizeExp:  (b1 >> 4) % 3, // 4, 8, or 16 KiB nodes
+			NodeSize:     NodeSize((b1 >> 4) % 3), // 4, 8, or 16 KiB nodes
 		}
 		hasBufOpts := inCfg.BufferFence || inCfg.SidecarDepth != 0 || inCfg.Drain != DrainFull
 		validCfg := inCfg
@@ -394,7 +394,7 @@ func FuzzStrategyConfigAndWalkCompleteness(f *testing.F) {
 
 		dir := t.TempDir()
 		path := filepath.Join(dir, "strat.pando")
-		db, err := Create(path, Options{Anchored: true, Windows: WindowsOff}, func(tx *Tx) error {
+		db, err := Create(path, Options{Anchored: true, WriteWindows: WriteWindowsOff}, func(tx *Tx) error {
 			if inCfg.Branch != BranchBuffered && hasBufOpts {
 				if _, rerr := tx.CreateTree("bad", inCfg); rerr == nil {
 					return fmt.Errorf("CreateTree accepted buffer knobs on non-buffered branch %+v", inCfg)
@@ -425,7 +425,7 @@ func FuzzStrategyConfigAndWalkCompleteness(f *testing.F) {
 			if err != nil {
 				return err
 			}
-			nodeBytes := 4096 << int(wantCfg.NodeSizeExp)
+			nodeBytes := wantCfg.NodeSize.Bytes()
 			for i := 2; i < len(data); i++ {
 				x := data[i]
 				var k, v []byte
@@ -478,7 +478,7 @@ func FuzzStrategyConfigAndWalkCompleteness(f *testing.F) {
 			t.Fatal(err)
 		}
 		firstClosed = true
-		db, err = Open(path, Options{Anchored: true, Windows: WindowsOff})
+		db, err = Open(path, Options{Anchored: true, WriteWindows: WriteWindowsOff})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -526,7 +526,7 @@ func FuzzStrategyConfigAndWalkCompleteness(f *testing.F) {
 		if err != nil || len(scrubRep.Faults) != 0 {
 			t.Fatalf("Scrub err=%v faults=%v", err, scrubRep.Faults)
 		}
-		runUnits := 1 << int(wantCfg.NodeSizeExp)
+		runUnits := 1 << int(wantCfg.NodeSize)
 		if len(oracle) > 0 && (scrubRep.Units < 1+runUnits || (scrubRep.Units-1)%runUnits != 0) {
 			t.Fatalf("Scrub Units=%d incompatible with registry(1) + k*%d node runs", scrubRep.Units, runUnits)
 		}
@@ -546,7 +546,7 @@ func FuzzStrategyConfigAndWalkCompleteness(f *testing.F) {
 			t.Fatalf("CloneTo: %v", err)
 		}
 		_ = snap.Close()
-		cloned, err := Open(clonePath, Options{Windows: WindowsOff})
+		cloned, err := Open(clonePath, Options{WriteWindows: WriteWindowsOff})
 		if err != nil {
 			t.Fatalf("open clone: %v", err)
 		}
@@ -598,6 +598,12 @@ func TestPublicSurfaceNoMergeAndSingleAmortizer(t *testing.T) {
 		_ = ErrTreeNotFound
 		_ = ErrTreeExists
 		_ = ErrUnsorted
+		_ = ErrCursorInvalidated
+		_ = Node4KiB
+		_ = Node8KiB
+		_ = Node16KiB
+		_ = Node32KiB
+		_ = Node64KiB
 	)
 
 	// 1. Struct fields across all exported configuration, report, and handle
@@ -751,10 +757,36 @@ func TestPublicSurfaceNoMergeAndSingleAmortizer(t *testing.T) {
 		reflect.TypeFor[DropFault](),
 	}
 	enumTypes := []reflect.Type{
-		reflect.TypeFor[WindowPolicy](),
+		reflect.TypeFor[Error](),
+		reflect.TypeFor[WriteWindowPolicy](),
 		reflect.TypeFor[LeafLayout](),
 		reflect.TypeFor[BranchLayout](),
 		reflect.TypeFor[DrainPolicy](),
+		reflect.TypeFor[NodeSize](),
+	}
+	for _, errConst := range []struct {
+		name string
+		val  any
+	}{
+		{"ErrClosed", ErrClosed},
+		{"ErrFaulted", ErrFaulted},
+		{"ErrCorrupt", ErrCorrupt},
+		{"ErrDigest", ErrDigest},
+		{"ErrStructure", ErrStructure},
+		{"ErrLocked", ErrLocked},
+		{"ErrNoSpace", ErrNoSpace},
+		{"ErrMaxSize", ErrMaxSize},
+		{"ErrInvalidKey", ErrInvalidKey},
+		{"ErrReadersFull", ErrReadersFull},
+		{"ErrReadOnly", ErrReadOnly},
+		{"ErrOutOfScope", ErrOutOfScope},
+		{"ErrTreeNotFound", ErrTreeNotFound},
+		{"ErrTreeExists", ErrTreeExists},
+		{"ErrSnapshotClosed", ErrSnapshotClosed},
+		{"ErrUnsorted", ErrUnsorted},
+		{"ErrCursorInvalidated", ErrCursorInvalidated},
+	} {
+		checkPublicPkgPath("pando."+errConst.name, reflect.TypeOf(errConst.val))
 	}
 	for _, rt := range dataTypes {
 		checkPublicPkgPath(rt.Name(), rt)
@@ -874,7 +906,7 @@ func TestPublicSurfaceNoMergeAndSingleAmortizer(t *testing.T) {
 	}
 	wantFields := []string{
 		"SuffixWidth", "GroupTarget", "Leaf", "Branch",
-		"BufferFence", "SidecarDepth", "Drain", "NodeSizeExp",
+		"BufferFence", "SidecarDepth", "Drain", "NodeSize",
 	}
 	if !slices.Equal(gotFields, wantFields) {
 		t.Fatalf("TreeConfig fields = %v, want %v", gotFields, wantFields)
@@ -889,7 +921,7 @@ func TestPublicSurfaceNoMergeAndSingleAmortizer(t *testing.T) {
 			BranchType:  br,
 		})
 		raw[13] = 1 // Policy bit 0 set on non-buffered branch
-		if _, err := tree.DecodeRegRecord(raw); !errors.Is(err, ErrCorrupt) {
+		if _, err := tree.DecodeRegRecord(raw); !errors.Is(err, node.ErrCorrupt) {
 			t.Fatalf("non-buffered branch %#x accepted Policy=1: %v", br, err)
 		}
 	}

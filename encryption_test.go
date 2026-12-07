@@ -314,16 +314,16 @@ func TestPropEncryptedDBStateful(t *testing.T) {
 		leaf := rapid.SampledFrom([]LeafLayout{LeafInterleaved, LeafSegregated}).Draw(t, "leaf")
 		branch := rapid.SampledFrom([]BranchLayout{BranchPlain, BranchSegregated, BranchBuffered}).Draw(t, "branch")
 		tcfgA := TreeConfig{
-			NodeSizeExp: exp,
-			Leaf:        leaf,
-			Branch:      branch,
+			NodeSize: NodeSize(exp),
+			Leaf:     leaf,
+			Branch:   branch,
 		}
 		if branch == BranchBuffered {
 			tcfgA.BufferFence = rapid.Bool().Draw(t, "fence")
 			tcfgA.SidecarDepth = uint8(rapid.IntRange(0, 2).Draw(t, "sidecar"))
 		}
 		tcfgB := TreeConfig{
-			NodeSizeExp: 1,
+			NodeSize:    Node8KiB,
 			SuffixWidth: 8,
 			Leaf:        LeafSegregated,
 			Branch:      BranchBuffered,

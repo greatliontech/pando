@@ -198,7 +198,7 @@ func BenchmarkEncryptedScrubAndCloneTo(b *testing.B) {
 	dir := benchDir(b)
 	path := filepath.Join(dir, "enc-maint.pando")
 	db, err := Create(path, Options{Anchored: true, EncryptionKey: key}, func(tx *Tx) error {
-		tr, err := tx.CreateTree("data", TreeConfig{NodeSizeExp: 2, Leaf: LeafSegregated, Branch: BranchSegregated})
+		tr, err := tx.CreateTree("data", TreeConfig{NodeSize: Node16KiB, Leaf: LeafSegregated, Branch: BranchSegregated})
 		if err != nil {
 			return err
 		}

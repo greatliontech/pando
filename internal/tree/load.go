@@ -9,7 +9,7 @@ import (
 
 // ErrUnsorted reports a bulk-load source that yielded a key not strictly
 // above its predecessor.
-const ErrUnsorted Error = "tree: bulk-load input not strictly ascending"
+const ErrUnsorted Error = "pando: bulk-load input not strictly ascending"
 
 // loadRun is the page count of one fresh-region run the loader draws
 // pages from: large enough that a load's leaves land physically

@@ -4235,15 +4235,15 @@ func (v *windowCountingVFS) WindowClose(m []byte, off, length int64) error {
 	return v.w.WindowClose(m, off, length)
 }
 
-// TestWindowPolicySelectsThePath pins Options.Windows
+// TestWindowPolicySelectsThePath pins Options.WriteWindows
 // (REQ-reclaim-space-edges): a bulk load and a large value, which
 // write through map-write windows where the platform offers them,
-// open windows under WindowsAuto on this filesystem and under
-// WindowsOn over a vfs reporting copy-on-write allocation, and none
-// under WindowsAuto over that vfs or under WindowsOff anywhere; the
+// open windows under WriteWindowsAuto on this filesystem and under
+// WriteWindowsOn over a vfs reporting copy-on-write allocation, and none
+// under WriteWindowsAuto over that vfs or under WriteWindowsOff anywhere; the
 // store reads back identical either way.
 func TestWindowPolicySelectsThePath(t *testing.T) {
-	load := func(t *testing.T, policy WindowPolicy, cow bool) (loadOpens, putOpens int64, got map[string]int) {
+	load := func(t *testing.T, policy WriteWindowPolicy, cow bool) (loadOpens, putOpens int64, got map[string]int) {
 		path := filepath.Join(t.TempDir(), "db.pando")
 		osv, err := pager.CreateOSVFS(path)
 		if err != nil {
@@ -4255,7 +4255,7 @@ func TestWindowPolicySelectsThePath(t *testing.T) {
 			WindowOpen(m []byte, off, length int64) error
 			WindowClose(m []byte, off, length int64) error
 		})
-		db, err := openOrCreateWithVFS(path, Options{Windows: policy}, v)
+		db, err := openOrCreateWithVFS(path, Options{WriteWindows: policy}, v)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -4316,14 +4316,14 @@ func TestWindowPolicySelectsThePath(t *testing.T) {
 	var want map[string]int
 	for _, arm := range []struct {
 		name     string
-		policy   WindowPolicy
+		policy   WriteWindowPolicy
 		cow      bool
 		windowed bool
 	}{
-		{"auto on this filesystem", WindowsAuto, false, true},
-		{"auto over copy-on-write allocation", WindowsAuto, true, false},
-		{"off", WindowsOff, false, false},
-		{"on over copy-on-write allocation", WindowsOn, true, true},
+		{"auto on this filesystem", WriteWindowsAuto, false, true},
+		{"auto over copy-on-write allocation", WriteWindowsAuto, true, false},
+		{"off", WriteWindowsOff, false, false},
+		{"on over copy-on-write allocation", WriteWindowsOn, true, true},
 	} {
 		t.Run(arm.name, func(t *testing.T) {
 			loadOpens, putOpens, got := load(t, arm.policy, arm.cow)
@@ -4342,13 +4342,13 @@ func TestWindowPolicySelectsThePath(t *testing.T) {
 	}
 }
 
-// TestOpenRefusesAnUnknownWindowPolicy pins Options.Windows' domain:
+// TestOpenRefusesAnUnknownWindowPolicy pins Options.WriteWindows' domain:
 // a value outside the three policies is refused at Open and creates
 // nothing — never defaulted to the window path, the unsafe direction
 // on the filesystems the policy exists to refuse.
 func TestOpenRefusesAnUnknownWindowPolicy(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "db.pando")
-	if _, err := openOrCreate(path, Options{Windows: WindowPolicy(3)}); err == nil || !strings.Contains(err.Error(), "unknown window policy 3") {
+	if _, err := openOrCreate(path, Options{WriteWindows: WriteWindowPolicy(3)}); err == nil || !strings.Contains(err.Error(), "unknown window policy 3") {
 		t.Fatalf("Open with an unknown window policy = %v, want a refusal naming it", err)
 	}
 	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {

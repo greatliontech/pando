@@ -23,7 +23,7 @@ func (sn *Snapshot) CloneTo(path string) error {
 	}
 	defer sn.gate.exit()
 	if err := sn.db.p.Faulted(); err != nil {
-		return err
+		return translateErr(err)
 	}
 	if pager.WindowsShrinkGate {
 		sn.db.p.ShrinkRLock()
@@ -31,9 +31,9 @@ func (sn *Snapshot) CloneTo(path string) error {
 	}
 	reached, err := sn.db.reachOf(sn.s)
 	if err != nil {
-		return err
+		return translateErr(err)
 	}
-	return pager.WriteImage(path, sn.s, reached.runs)
+	return translateErr(pager.WriteImage(path, sn.s, reached.runs))
 }
 
 // reachOf marks every unit the pinned state reaches, reading through

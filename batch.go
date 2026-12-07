@@ -57,7 +57,7 @@ func (db *DB) checkWritable() error {
 	readOnly := db.p.ReadOnly()
 	db.gate.exit(mu)
 	if err != nil {
-		return err
+		return translateErr(err)
 	}
 	if readOnly {
 		return ErrReadOnly
@@ -138,7 +138,7 @@ func (db *DB) enqueue(u *update) error {
 	if err := db.p.Faulted(); err != nil {
 		db.gate.exit(mu)
 		db.releaseUpdate(u)
-		return err
+		return translateErr(err)
 	}
 	if db.p.ReadOnly() {
 		db.gate.exit(mu)
@@ -177,7 +177,7 @@ func (db *DB) enqueue(u *update) error {
 				return ErrClosed
 			}
 			if err := db.p.Faulted(); err != nil {
-				return err
+				return translateErr(err)
 			}
 			return ctxErr
 		}
@@ -192,7 +192,7 @@ func (db *DB) enqueue(u *update) error {
 					return ErrClosed
 				}
 				if err := db.p.Faulted(); err != nil {
-					return err
+					return translateErr(err)
 				}
 				return ctx.Err()
 			}
@@ -202,7 +202,7 @@ func (db *DB) enqueue(u *update) error {
 		<-u.done
 	}
 	panicVal := u.panicVal
-	err := u.err
+	err := translateErr(u.err)
 	db.releaseUpdate(u)
 	if panicVal != nil {
 		panic(panicVal)
@@ -266,6 +266,25 @@ func (db *DB) Checkpoint() error {
 	}
 	u := db.acquireUpdate()
 	u.checkpoint = true
+	return db.enqueue(u)
+}
+
+// CheckpointContext is Checkpoint honoring ctx prior to checkpoint execution:
+// if ctx is already done on entry, cancels while waiting for a saturated write
+// queue, or cancels before the checkpoint begins (including while waiting for
+// <path>.lock's cross-process writer grant), ctx.Err() is returned (with
+// ErrClosed, ErrFaulted, and ErrReadOnly taking precedence). Once the
+// checkpoint begins executing, CheckpointContext waits for its outcome.
+func (db *DB) CheckpointContext(ctx context.Context) error {
+	if ctx == nil || ctx.Done() == nil {
+		return db.Checkpoint()
+	}
+	if db.p.ReadOnly() {
+		return db.checkWritable()
+	}
+	u := db.acquireUpdate()
+	u.checkpoint = true
+	u.ctx = ctx
 	return db.enqueue(u)
 }
 
@@ -590,6 +609,7 @@ func (db *DB) applyParallel(leader *Tx, groups [][]*update) error {
 }
 
 func (db *DB) failBatch(batch []*update, err error) {
+	err = translateErr(err)
 	db.stats.applying.Store(0)
 	for _, u := range batch {
 		if u.ctx != nil {
@@ -611,6 +631,10 @@ func (db *DB) failBatch(batch []*update, err error) {
 
 // runBatch applies a batch and publishes it.
 func (db *DB) runBatch(batch []*update) {
+	if err := db.p.Faulted(); err != nil {
+		db.failBatch(batch, err)
+		return
+	}
 	if batch[0].ctx != nil && allBatchDone(batch) {
 		db.failBatch(batch, context.Canceled)
 		return
@@ -620,10 +644,6 @@ func (db *DB) runBatch(batch []*update) {
 	tx := db.writeTx
 	if freshHandles {
 		tx = &Tx{}
-	}
-	if err := db.p.Faulted(); err != nil {
-		db.failBatch(batch, err)
-		return
 	}
 	if db.coord != nil {
 		bctx, stopBatchCtx := batchAcquireCtx(batch)
@@ -664,12 +684,6 @@ func (db *DB) runBatch(batch []*update) {
 		}
 	}
 	tx.reset(db, db.p, db.p, db.p.Root(), db.p.Meta().Seq)
-	ckpt := false
-	for _, u := range batch {
-		if u.checkpoint {
-			ckpt = true
-		}
-	}
 	db.saveDefragInto(&db.batchDefragSP)
 	var commitErr error
 	if groups := db.partitionScoped(batch); groups != nil {
@@ -737,6 +751,19 @@ func (db *DB) runBatch(batch []*update) {
 		db.p.SetCircuitExclusions(nil)
 		db.defrag = nil
 	}
+	ckpt := false
+	for _, u := range batch {
+		if !u.checkpoint {
+			continue
+		}
+		if claimUpdate(u) {
+			ckpt = true
+		} else if u.err != nil {
+			if ferr := db.p.Faulted(); ferr != nil {
+				u.err = ferr
+			}
+		}
+	}
 	var ckptErr error
 	if ckpt {
 		ckptErr = db.p.Checkpoint()
@@ -754,7 +781,9 @@ func (db *DB) runBatch(batch []*update) {
 			continue
 		}
 		if u.checkpoint {
-			u.err = ckptErr
+			if u.err == nil {
+				u.err = ckptErr
+			}
 		} else if u.err == nil && commitErr != nil {
 			u.err = commitErr
 		}

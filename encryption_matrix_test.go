@@ -31,7 +31,7 @@ func TestEncryptedLenientDropSweepAndLargeExtents(t *testing.T) {
 	p1 := filepath.Join(dir, "lenient-enc.pando")
 	db, err := Create(p1, Options{EncryptionKey: key}, func(tx *Tx) error {
 		h, err := tx.CreateTree("healthy", TreeConfig{
-			NodeSizeExp:  1,
+			NodeSize:     Node8KiB,
 			Leaf:         LeafSegregated,
 			Branch:       BranchBuffered,
 			BufferFence:  true,
@@ -51,9 +51,9 @@ func TestEncryptedLenientDropSweepAndLargeExtents(t *testing.T) {
 		}
 
 		vtr, err := tx.CreateTree("victim", TreeConfig{
-			NodeSizeExp: 1, // 8 KiB 2-unit frames
-			Leaf:        LeafSegregated,
-			Branch:      BranchSegregated,
+			NodeSize: Node8KiB, // 8 KiB 2-unit frames
+			Leaf:     LeafSegregated,
+			Branch:   BranchSegregated,
 		})
 		if err != nil {
 			return err
@@ -206,9 +206,9 @@ func TestEncryptedLenientDropSweepAndLargeExtents(t *testing.T) {
 
 	db2, err := Create(p2, Options{EncryptionKey: key, MaxSize: 64 << 20}, func(tx *Tx) error {
 		tr, err := tx.CreateTree("blobs", TreeConfig{
-			NodeSizeExp: 1,
-			Leaf:        LeafSegregated,
-			Branch:      BranchSegregated,
+			NodeSize: Node8KiB,
+			Leaf:     LeafSegregated,
+			Branch:   BranchSegregated,
 		})
 		if err != nil {
 			return err
@@ -529,7 +529,7 @@ func TestEncryptedMultiUnitTamperAndTransplantAttribution(t *testing.T) {
 				p := filepath.Join(dir, name)
 				db, err := Create(p, Options{EncryptionKey: key, MaxSize: 128 << 20}, func(tx *Tx) error {
 					tr, err := tx.CreateTree("buf", TreeConfig{
-						NodeSizeExp:  exp,
+						NodeSize:     NodeSize(exp),
 						Leaf:         LeafSegregated,
 						Branch:       BranchBuffered,
 						BufferFence:  true,

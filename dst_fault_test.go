@@ -1347,9 +1347,9 @@ func TestDSTSometimesMixedNemesis(t *testing.T) {
 				anchoredModel := make(map[string]string)
 				modelHistory := []map[string]string{maps.Clone(anchoredModel)}
 				anchoredIdx := 0
-				winPolicy := pando.WindowsAuto
+				winPolicy := pando.WriteWindowsAuto
 				if si%3 == 2 {
-					winPolicy = pando.WindowsOff
+					winPolicy = pando.WriteWindowsOff
 				}
 				anchored := si%2 == 1
 
@@ -1370,13 +1370,13 @@ func TestDSTSometimesMixedNemesis(t *testing.T) {
 						}
 					}
 					if simulation.Sometimes("nemesis.multi-unit-nodes", 0.4) {
-						vCfg.NodeSizeExp = 1
+						vCfg.NodeSize = pando.Node8KiB
 					}
 
 					db, err := pando.Create(dstPath, pando.Options{
-						MaxSize:  1 << 26,
-						Anchored: anchored,
-						Windows:  winPolicy,
+						MaxSize:      1 << 26,
+						Anchored:     anchored,
+						WriteWindows: winPolicy,
 					}, func(tx *pando.Tx) error {
 						_, err := tx.CreateTree("mvcc", vCfg)
 						return err
@@ -1514,9 +1514,9 @@ func TestDSTSometimesMixedNemesis(t *testing.T) {
 
 				simulation.Host("db", func() {
 					db, err := pando.Open(dstPath, pando.Options{
-						MaxSize:  1 << 26,
-						Anchored: anchored,
-						Windows:  winPolicy,
+						MaxSize:      1 << 26,
+						Anchored:     anchored,
+						WriteWindows: winPolicy,
 					})
 					if err != nil {
 						t.Fatalf("reopen: %v", err)
@@ -1698,15 +1698,15 @@ func TestDSTEncryptedMaintCrashTear(t *testing.T) {
 							EncryptionKey: key,
 						}, func(tx *pando.Tx) error {
 							kv, err := tx.CreateTree("kv", pando.TreeConfig{
-								NodeSizeExp: 1,
-								Leaf:        pando.LeafSegregated,
-								Branch:      pando.BranchSegregated,
+								NodeSize: pando.Node8KiB,
+								Leaf:     pando.LeafSegregated,
+								Branch:   pando.BranchSegregated,
 							})
 							if err != nil {
 								return err
 							}
 							buf, err := tx.CreateTree("buf", pando.TreeConfig{
-								NodeSizeExp:  1,
+								NodeSize:     pando.Node8KiB,
 								Leaf:         pando.LeafSegregated,
 								Branch:       pando.BranchBuffered,
 								BufferFence:  true,

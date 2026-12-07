@@ -2926,7 +2926,7 @@ bindings {
   backend: "go"
   symbol: "github.com/greatliontech/pando.Options"
   role: BINDING_ROLE_IMPLEMENTS
-  shape_hash: "e73c1c991e7834502f40b15feb1644d1e5083dba8b5eb97f1141d95efebcc135"
+  shape_hash: "2e910d59a989dc4c0e4a8d7dec0555029a2293c0003977c4fe393b517b9b431b"
 }
 
 bindings {
@@ -2997,4 +2997,15 @@ bindings {
   symbol: "github.com/greatliontech/pando.TestOptionsMemoryContractShrinkCloneAndConcurrency"
   role: BINDING_ROLE_TESTS
   shape_hash: "d543e479eb558bb2c535d5c873a75907d3f3f7b9be003c6319f7ea5cf0fe44ed"
+}
+
+bindings {
+  requirement_id: "REQ-core-corruption-verdict"
+  content_hash: "0a4cae6937f4873ae9f0577457a94d98760b4c4cadb019c644cb7c8a1ce0e84a"
+  source_hash: "c413b66b2207e52dbb955c91e316c4bb14620325260a165a685a3d688cc202f2"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestPublicSentinelErrorsAndTranslation"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "4c7e87b5e71ec3aea6d2db9ff23e577a1c3c4adbe3923f9daa88c4b0530ce448"
+  clause_ordinal: 3
 }

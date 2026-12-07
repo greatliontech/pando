@@ -9,7 +9,7 @@ import (
 
 // ErrCursorInvalidated reports a cursor used after a mutation of its
 // tree: the pages it stands on may no longer exist in the tree's state.
-const ErrCursorInvalidated Error = "tree: cursor invalidated by tree mutation"
+const ErrCursorInvalidated Error = "pando: cursor invalidated by tree mutation"
 
 // cursorLevel is one branch on the cursor's descent: the page (borrowed
 // — stable at fixed generation), the child index the descent took

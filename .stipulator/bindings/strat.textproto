@@ -150,3 +150,13 @@ bindings {
   role: BINDING_ROLE_TESTS
   shape_hash: "e0c49dcb1a636b9937f24d836c5b54f3010c82946f587650d9bde11969b1819d"
 }
+
+bindings {
+  requirement_id: "REQ-strat-registry-config"
+  content_hash: "ebdb5d483e020668de76efdfd65bc2b0977a75c7222adb24bd5c4a44926add2a"
+  source_hash: "eeb9242111b0c93263630bf1f4568a6dda42f662501e22451eb25f32fe92b7af"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestNodeSizeHelpersAndConfigRoundTrip"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "e9bb91d2c74ab2a95d8edcda9efa7bae0a099ad8b6cbd586e6ddbb410fac6fd2"
+}

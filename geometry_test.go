@@ -26,7 +26,7 @@ func TestEngineGeometryEndToEnd(t *testing.T) {
 	oracle := map[string]map[string]string{}
 	if err := db.Update(func(tx *Tx) error {
 		for _, e := range exps {
-			cfg := TreeConfig{NodeSizeExp: e}
+			cfg := TreeConfig{NodeSize: NodeSize(e)}
 			if e == 1 {
 				// One buffered arm with a sidecar chain: sidecar
 				// frames are node-run-sized, and the engine walks
@@ -163,7 +163,7 @@ func TestEngineGeometryEndToEnd(t *testing.T) {
 func TestEngineGeometryScrubInterior(t *testing.T) {
 	db, path := openTemp(t, Options{})
 	if err := db.Update(func(tx *Tx) error {
-		tr, err := tx.CreateTree("g", TreeConfig{NodeSizeExp: 1})
+		tr, err := tx.CreateTree("g", TreeConfig{NodeSize: Node8KiB})
 		if err != nil {
 			return err
 		}
@@ -238,21 +238,21 @@ func TestCreateTreeGeometryValidation(t *testing.T) {
 	// so only the cap guard can refuse it — an arm the domain check
 	// could catch (e.g. 7) would test that check twice.
 	err := db.Update(func(tx *Tx) error {
-		_, err := tx.CreateTree("bad", TreeConfig{NodeSizeExp: 51})
+		_, err := tx.CreateTree("bad", TreeConfig{NodeSize: NodeSize(51)})
 		return err
 	})
 	if err == nil || errors.Is(err, tree.ErrCorrupt) || !strings.Contains(err.Error(), "structural cap") {
 		t.Fatalf("beyond-cap exponent = %v, want the cap guard's validation refusal", err)
 	}
 	err = db.Update(func(tx *Tx) error {
-		_, err := tx.CreateTree("bad", TreeConfig{NodeSizeExp: 5})
+		_, err := tx.CreateTree("bad", TreeConfig{NodeSize: NodeSize(5)})
 		return err
 	})
 	if err == nil || errors.Is(err, tree.ErrCorrupt) {
 		t.Fatalf("beyond-domain node size = %v, want a validation refusal (not ErrCorrupt)", err)
 	}
 	if err := db.Update(func(tx *Tx) error {
-		_, err := tx.CreateTree("edge", TreeConfig{NodeSizeExp: 4})
+		_, err := tx.CreateTree("edge", TreeConfig{NodeSize: Node64KiB})
 		return err
 	}); err != nil {
 		t.Fatalf("CreateTree refused the exactly-64KiB edge: %v", err)

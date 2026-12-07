@@ -2448,7 +2448,7 @@ func (p *Pager) Checkpoint() error {
 // barrier failed (REQ-format-failed-barrier): the state it holds
 // beyond the newest durable anchor cannot be trusted, so nothing is
 // served until a reopen recovers that anchor.
-const ErrFaulted Error = "pager: barrier failed; reopen to recover the newest durable anchor"
+const ErrFaulted Error = "pando: barrier failed; reopen to recover the newest durable anchor"
 
 // The space edges (REQ-reclaim-space-edges): ErrNoSpace wraps the
 // disk's refusal to allocate — surfaced where the filesystem
@@ -2460,8 +2460,8 @@ const ErrFaulted Error = "pager: barrier failed; reopen to recover the newest du
 // verdict, and neither latches, except a refusal met by the slot
 // write or its barrier, which the fault latch wraps.
 const (
-	ErrNoSpace Error = "pager: no space"
-	ErrMaxSize Error = "pager: allocation frontier beyond MaxSize"
+	ErrNoSpace Error = "pando: no space"
+	ErrMaxSize Error = "pando: allocation frontier beyond MaxSize"
 )
 
 // classSpace names the disk's refusal to allocate under ErrNoSpace;
@@ -2493,7 +2493,7 @@ func syncOf(v VFS) error                        { return classSpace(v.Sync()) }
 
 // ErrLocked refuses an open while another open of the same store file
 // is live, in this process or any other (REQ-core-single-open).
-const ErrLocked Error = "pager: store file is open elsewhere"
+const ErrLocked Error = "pando: store file is open elsewhere"
 
 // faultRecord is the latched failure; a pointer so the latch is one
 // atomic store the admission paths read without a lock.

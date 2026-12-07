@@ -24,7 +24,7 @@ import (
 
 // ErrReadersFull reports that all MaxReaders cross-process reader slots
 // in <path>.lock are currently occupied (REQ-core-cross-process).
-const ErrReadersFull Error = "pager: cross-process reader table full"
+const ErrReadersFull Error = "pando: cross-process reader table full"
 
 // ErrCoordinatorClosed reports an operation on a closed Coordinator.
 const ErrCoordinatorClosed Error = "pager: coordinator closed"
@@ -210,16 +210,16 @@ func parseCoordHeader(raw []byte, fileSize int64) (coordHeader, bool) {
 // coordinator configuration across DB and Pager entry points.
 func validateCrossProcessCoordinatorOptions(path string, anchored, hasCustomVFS bool, opts CoordinatorOptions) error {
 	if anchored {
-		return fmt.Errorf("pager: CrossProcess mode requires every-commit sync (Anchored must be false)")
+		return fmt.Errorf("pando: CrossProcess mode requires every-commit sync (Anchored must be false)")
 	}
 	if hasCustomVFS || path == "" {
-		return fmt.Errorf("pager: CrossProcess mode requires an OS filesystem path")
+		return fmt.Errorf("pando: CrossProcess mode requires an OS filesystem path")
 	}
 	if opts.MaxReaders < 0 || opts.MaxReaders > MaxAllowedReaders {
-		return fmt.Errorf("pager: invalid MaxReaders %d", opts.MaxReaders)
+		return fmt.Errorf("pando: invalid MaxReaders %d", opts.MaxReaders)
 	}
 	if opts.RetryInterval < 0 {
-		return fmt.Errorf("pager: invalid RetryInterval %v", opts.RetryInterval)
+		return fmt.Errorf("pando: invalid RetryInterval %v", opts.RetryInterval)
 	}
 	return nil
 }

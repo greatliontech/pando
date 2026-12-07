@@ -58,7 +58,7 @@ func TestCrossProcessCloneToUnderPeerChurnAndShrink(t *testing.T) {
 					Branch:       BranchBuffered,
 					BufferFence:  true,
 					SidecarDepth: 1,
-					NodeSizeExp:  1,
+					NodeSize:     Node8KiB,
 				})
 				if err != nil {
 					return err
@@ -541,7 +541,7 @@ func TestCrossProcessMultiGeometryStrategiesAndDualMaintenance(t *testing.T) {
 	hA, err := Create(path, mkOpt(), func(tx *Tx) error {
 		for exp := uint8(1); exp <= 4; exp++ {
 			cfg := TreeConfig{
-				NodeSizeExp: exp,
+				NodeSize:    NodeSize(exp),
 				SuffixWidth: 8,
 				Leaf:        LeafLayout(exp % 2),
 				Branch:      BranchSegregated,
@@ -555,7 +555,7 @@ func TestCrossProcessMultiGeometryStrategiesAndDualMaintenance(t *testing.T) {
 				return err
 			}
 		}
-		_, err := tx.CreateTree("dropme", TreeConfig{NodeSizeExp: 2, Branch: BranchBuffered, SidecarDepth: 1})
+		_, err := tx.CreateTree("dropme", TreeConfig{NodeSize: Node16KiB, Branch: BranchBuffered, SidecarDepth: 1})
 		return err
 	})
 	if err != nil {
@@ -1424,7 +1424,7 @@ func TestCrossProcessSlotCacheBitrotAndRPLChurn(t *testing.T) {
 			if err := h1.View(func(*Tx) error { return nil }); !errors.Is(err, ErrCorrupt) || !errors.Is(err, ErrDigest) {
 				t.Fatalf("h1.View after dual-slot bitrot with warm cache = %v, want ErrCorrupt+ErrDigest", err)
 			}
-			if _, err := h1.p.ReadDurableSeq(); !errors.Is(err, ErrCorrupt) || !errors.Is(err, ErrDigest) {
+			if _, err := h1.p.ReadDurableSeq(); !errors.Is(err, node.ErrCorrupt) || !errors.Is(err, node.ErrDigest) {
 				t.Fatalf("h1.ReadDurableSeq after dual-slot bitrot with warm cache = %v, want ErrCorrupt+ErrDigest", err)
 			}
 		})

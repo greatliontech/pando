@@ -376,5 +376,8 @@ func (db *DB) Scrub() (ScrubReport, error) {
 	})
 	db.stats.scrubbedUnits.Add(uint64(rep.Units))
 	db.stats.scrubFaults.Add(uint64(len(rep.Faults)))
-	return rep, err
+	for i := range rep.Faults {
+		rep.Faults[i].Err = translateErr(rep.Faults[i].Err)
+	}
+	return rep, translateErr(err)
 }

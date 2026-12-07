@@ -40,7 +40,7 @@ Every tree strategy operates under one unified durability and reclamation plane:
 | Leaf encoding | `LeafInterleaved` (`0x01`), `LeafSegregated` (`0x02`) + `GroupTarget` |
 | Branch encoding | `BranchPlain` (`0x03`), `BranchSegregated` (`0x04`), `BranchBuffered` (`0x05`) |
 | Write amortizer | Off, or `BranchBuffered` with optional prefix fence (`BufferFence`), `DrainFull` / `DrainFullest`, and `SidecarDepth` `0..255` |
-| Node geometry | `NodeSizeExp` `0..4` (`4, 8, 16, 32, or 64 KiB` nodes over fixed `4 KiB` units) |
+| Node geometry | `TreeConfig.NodeSize` (`Node4KiB..Node64KiB`, persisted as `NodeSizeExp` `0..4`: `4, 8, 16, 32, or 64 KiB` nodes over fixed `4 KiB` units) |
 
 Declared consumer workload shapes:
 - **`point-versioned`:** scattered logical keys with trailing version suffixes (`SuffixWidth > 0`), newest-version point reads, and logical-key collapse scans (`protodb` primary row trees — unbuffered B+tree).

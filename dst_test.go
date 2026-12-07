@@ -977,7 +977,7 @@ func TestDSTMixedGeometry(t *testing.T) {
 						}
 						if err := db.Update(func(tx *pando.Tx) error {
 							for e, n := range names {
-								if _, err := tx.CreateTree(n, pando.TreeConfig{NodeSizeExp: uint8(e)}); err != nil {
+								if _, err := tx.CreateTree(n, pando.TreeConfig{NodeSize: pando.NodeSize(e)}); err != nil {
 									return err
 								}
 							}
@@ -1063,9 +1063,9 @@ func TestDSTMixedGeometryDeleteRangeAndDefragCrash(t *testing.T) {
 						db, err := pando.Create(dstPath, pando.Options{MaxSize: 128 << 20}, func(tx *pando.Tx) error {
 							for e, name := range names {
 								cfg := pando.TreeConfig{
-									NodeSizeExp: uint8(e),
-									Leaf:        pando.LeafSegregated,
-									Branch:      pando.BranchSegregated,
+									NodeSize: pando.NodeSize(e),
+									Leaf:     pando.LeafSegregated,
+									Branch:   pando.BranchSegregated,
 								}
 								if e%2 == 1 {
 									cfg.Branch = pando.BranchBuffered

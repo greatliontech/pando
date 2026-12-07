@@ -16,115 +16,35 @@ import (
 )
 
 // UnitSize is the store's fixed 4096-byte allocation unit (Stats.*Units,
-// CompactStep/DefragStep budgets, and TreeConfig.NodeSizeExp base).
+// CompactStep/DefragStep budgets, and TreeConfig.NodeSize base).
 const UnitSize = 4096
 
 var (
 	_ [UnitSize - node.UnitSize]struct{}
 	_ [node.UnitSize - UnitSize]struct{}
-	_ [WindowsAuto - WindowPolicy(pager.WindowsAuto)]struct{}
-	_ [WindowPolicy(pager.WindowsAuto) - WindowsAuto]struct{}
-	_ [WindowsOff - WindowPolicy(pager.WindowsOff)]struct{}
-	_ [WindowPolicy(pager.WindowsOff) - WindowsOff]struct{}
-	_ [WindowsOn - WindowPolicy(pager.WindowsOn)]struct{}
-	_ [WindowPolicy(pager.WindowsOn) - WindowsOn]struct{}
+	_ [WriteWindowsAuto - WriteWindowPolicy(pager.WindowsAuto)]struct{}
+	_ [WriteWindowPolicy(pager.WindowsAuto) - WriteWindowsAuto]struct{}
+	_ [WriteWindowsOff - WriteWindowPolicy(pager.WindowsOff)]struct{}
+	_ [WriteWindowPolicy(pager.WindowsOff) - WriteWindowsOff]struct{}
+	_ [WriteWindowsOn - WriteWindowPolicy(pager.WindowsOn)]struct{}
+	_ [WriteWindowPolicy(pager.WindowsOn) - WriteWindowsOn]struct{}
 )
 
-// errSentinel is an immutable public sentinel error for pando-tier refusals.
-type errSentinel string
-
-func (e errSentinel) Error() string { return string(e) }
-
-// ErrClosed reports an operation on a closed database.
-const ErrClosed errSentinel = "pando: database closed"
-
-// ErrFaulted wraps every refusal after a barrier failed — a
-// checkpoint's in anchored sync, a slot barrier in either mode: the
-// engine's state beyond its newest durable anchor has no durable copy
-// and, once the kernel dropped the failed writeback's pages, no
-// reliable cached one either, so reads and writes refuse until a
-// reopen recovers that anchor (REQ-format-failed-barrier). The wrapped
-// error carries the barrier's own failure.
-const ErrFaulted = pager.ErrFaulted
-
-// ErrCorrupt is the one verdict a consumer sees when the store cannot
-// be trusted: every read of a rotten or malformed page, an Open that
-// refuses a rotten or malformed file, every fault a scrub reports and
-// a sweep refused on a mismatch wrap it, reachable by errors.Is.
-// Beneath it, ErrDigest says a stored digest or AEAD authentication tag
-// did not match the bytes (the medium changed them) and ErrStructure
-// says the bytes are not a well-formed page, record or file — the format
-// violated, or an invariant the engine's own structure should have
-// upheld failed; a file in which no slot carries the store's magic is
-// malformed, and one whose slots carry it (whatever their version bytes)
-// but none verifies is the medium's: a store at its path always holds a
-// durable verifying slot, and a crash tears only the slot being
-// replaced, so none verifying means a durable slot was changed.
-// Every verdict wraps one of the two. A configuration the file cannot
-// serve (a mapping bound below its frontier, a format version other
-// than this engine's, or a missing/wrong/malformed EncryptionKey
-// reported via ErrInvalidKey) is refused without a verdict.
-const (
-	ErrCorrupt   = node.ErrCorrupt
-	ErrDigest    = node.ErrDigest
-	ErrStructure = node.ErrStructure
-)
-
-// ErrLocked is Open's refusal when an incompatible OS file lock is held
-// on the store file — in this process or another (REQ-core-single-open).
-// Single-process writable opens (Options.CrossProcess == nil && !Options.ReadOnly)
-// take an exclusive OS lock on the store file; read-only opens (Options.ReadOnly)
-// take a shared OS lock on the store file with zero sidecars and exclude both
-// single-process writers and cross-process coordinators; cross-process opens
-// (Options.CrossProcess != nil) take a shared OS lock on the store file and
-// coordinate through <path>.lock, excluding both single-process writers and
-// read-only handles. A lock that cannot be taken for any other reason (e.g. a
-// filesystem without lock support, ENOLCK) refuses the open as a wrapped error
-// rather than ErrLocked.
-const ErrLocked = pager.ErrLocked
-
-// The space edges (REQ-reclaim-space-edges). ErrNoSpace: the disk
-// refused to allocate — at a batch's commit, every update of the
-// batch fails with it, whether the slab write or the data barrier
-// answered (a window whose allocation is refused has fallen back to
-// slab buffers); at creation or recovery the open fails with it, a
-// refused creation leaving no file a later open judges. ErrMaxSize:
-// the mapping bound refused the batch's allocation frontier, every
-// update of the batch failing with it; an open whose recovered
-// frontier exceeds its MaxSize refuses with it as a configuration
-// refusal. Neither is a corruption verdict, and neither latches —
-// except a refusal met by the slot write or its barrier, which is
-// the fault latch's: ErrFaulted wrapping the edge's error.
-const (
-	ErrNoSpace = pager.ErrNoSpace
-	ErrMaxSize = pager.ErrMaxSize
-)
-
-// ErrInvalidKey reports a malformed encryption key length, opening an
-// encrypted store without Options.EncryptionKey (or an unencrypted store
-// with one), or a wrong key whose KeyCheck commitment fails on all
-// outer-digest-valid candidate meta slots (REQ-format-encryption). It is
-// never wrapped as ErrCorrupt.
-const ErrInvalidKey = pager.ErrInvalidKey
-
-// ErrReadersFull reports that all CrossProcessOptions.MaxReaders reader
-// slots in <path>.lock are concurrently held by live snapshots or views
-// when Options.CrossProcess != nil (REQ-core-cross-process).
-const ErrReadersFull = pager.ErrReadersFull
-
-// WindowPolicy selects the map-write window path (Options.Windows).
-type WindowPolicy int
+// WriteWindowPolicy selects how bulk loads and large values write into the
+// store file (Options.WriteWindows).
+type WriteWindowPolicy int
 
 const (
-	// WindowsAuto takes the window path except on a filesystem
-	// detected to allocate copy-on-write.
-	WindowsAuto WindowPolicy = iota
-	// WindowsOff takes the slab path throughout.
-	WindowsOff
-	// WindowsOn takes the window path whatever the filesystem's
-	// type, the caller guaranteeing the space or accepting a full
-	// disk's fault.
-	WindowsOn
+	// WriteWindowsAuto uses direct map-write windows where supported and falls
+	// back to slab pwrite on copy-on-write filesystems (such as btrfs, ZFS,
+	// and bcachefs).
+	WriteWindowsAuto WriteWindowPolicy = iota
+	// WriteWindowsOff always uses slab pwrite buffers (recommended for
+	// thin-provisioned block devices where fallocate cannot guarantee space).
+	WriteWindowsOff
+	// WriteWindowsOn always uses direct map-write windows regardless of
+	// filesystem type.
+	WriteWindowsOn
 )
 
 // CrossProcessOptions configures opt-in local cross-process coordination
@@ -166,24 +86,12 @@ type Options struct {
 	// write-cache power-loss loss is acceptable; ignored on Linux,
 	// FreeBSD, and Windows).
 	NoFullFsync bool
-	// Windows is the map-write window policy — whether a bulk load or
-	// a large value writes through a window into the mapping or takes
-	// the slab path (copy into buffers, pwrite at commit). A window
-	// reserves its blocks with fallocate before the first write, so a
-	// full disk answers there as ErrNoSpace; on a filesystem whose
-	// allocation is copy-on-write (btrfs, zfs, bcachefs) the write
-	// fault or its writeback reserves data space and a full disk
-	// answers with SIGBUS at the fault, which no process catches, or
-	// a failed barrier later. WindowsAuto (the default) detects those
-	// filesystems by type and takes the slab path there; WindowsOff
-	// takes it everywhere — the declaration for what the engine
-	// cannot see, a thin-provisioned block device; WindowsOn takes
-	// the window path whatever the type, for a caller that guarantees
-	// the space (a reserved pool, quota headroom) or accepts the
-	// fault. Any other value is refused at Open. Per open, never
-	// persisted: a store written either way reads back the same
-	// (REQ-reclaim-space-edges).
-	Windows WindowPolicy
+	// WriteWindows selects whether bulk loads and large values write through
+	// direct mmap write windows (Linux) or slab pwrite buffers. The default
+	// (WriteWindowsAuto) disables direct windows on copy-on-write filesystems
+	// to avoid SIGBUS on out-of-space faults; use WriteWindowsOff on
+	// thin-provisioned storage. Per-open setting (never persisted).
+	WriteWindows WriteWindowPolicy
 	// Maintenance enables the engine-owned background maintenance
 	// loop (sweep on surfaced leaks, compaction steps, periodic
 	// scrubs). Nil = no loop; the per-operation calls remain
@@ -348,16 +256,16 @@ func Open(path string, opt Options) (*DB, error) {
 func openWithVFS(path string, opt Options, vfs pager.VFS) (*DB, error) {
 	popt, err := pagerOptions(path, opt, vfs, false)
 	if err != nil {
-		return nil, err
+		return nil, translateErr(err)
 	}
 	p, err := pager.Open(path, popt)
 	if err != nil {
-		return nil, err
+		return nil, translateErr(err)
 	}
 	db, err := newDB(p, opt.writeQueueCap)
 	if err != nil {
 		p.Close()
-		return nil, err
+		return nil, translateErr(err)
 	}
 	db.startLoop(opt)
 	return db, nil
@@ -378,7 +286,7 @@ func OpenOrCreate(path string, opt Options, init func(*Tx) error) (*DB, error) {
 		return Create(path, opt, init)
 	}
 	if _, err := pagerOptions(path, opt, nil, false); err != nil {
-		return nil, err
+		return nil, translateErr(err)
 	}
 	var lastErr error
 	for attempt := 0; attempt < openOrCreateMaxRetries; attempt++ {
@@ -423,7 +331,7 @@ func Create(path string, opt Options, init func(*Tx) error) (*DB, error) {
 func createWithVFS(path string, opt Options, vfs pager.VFS, init func(*Tx) error) (*DB, error) {
 	popt, err := pagerOptions(path, opt, vfs, true)
 	if err != nil {
-		return nil, err
+		return nil, translateErr(err)
 	}
 	var db *DB
 	err = pager.CreateInstalled(path, popt, func(p *pager.Pager, setClose func(func() error)) error {
@@ -447,13 +355,13 @@ func createWithVFS(path string, opt Options, vfs pager.VFS, init func(*Tx) error
 		return nil
 	})
 	if err != nil {
-		return nil, err
+		return nil, translateErr(err)
 	}
 	if popt.CrossProcess != nil {
 		if db.p.Coordinator() == nil {
 			if err := db.p.AttachCoordinator(path, *popt.CrossProcess); err != nil {
 				_ = db.Close()
-				return nil, err
+				return nil, translateErr(err)
 			}
 		}
 		db.coord = db.p.Coordinator()
@@ -483,7 +391,7 @@ func pagerOptions(path string, opt Options, vfs pager.VFS, fresh bool) (pager.Op
 		NoFullFsync:   opt.NoFullFsync,
 		Hints:         pager.MapHints(opt.Hints),
 		VFS:           vfs,
-		Windows:       pager.WindowPolicy(opt.Windows),
+		Windows:       pager.WindowPolicy(opt.WriteWindows),
 		CrossProcess:  crossProc,
 	}
 	if err := pager.ValidateOptions(path, popt, fresh); err != nil {
@@ -606,7 +514,7 @@ func (db *DB) Close() error {
 		db.defrag = nil
 	}
 	db.snapGate.Wait()
-	return db.p.Close()
+	return translateErr(db.p.Close())
 }
 
 // View runs fn over a read-only snapshot of the latest committed state.
@@ -619,10 +527,10 @@ func (db *DB) View(fn func(*Tx) error) error {
 	}
 	defer db.gate.exit(mu)
 	if err := db.p.Faulted(); err != nil {
-		return err
+		return translateErr(err)
 	}
 	if db.coord != nil {
-		return db.viewCrossProcess(gidx, fn)
+		return translateErr(db.viewCrossProcess(gidx, fn))
 	}
 	if pager.WindowsShrinkGate {
 		db.p.ShrinkRLock()
@@ -630,7 +538,7 @@ func (db *DB) View(fn func(*Tx) error) error {
 	}
 	s, stripe := pinSnapHint(&db.committed, gidx)
 	defer s.Release(stripe)
-	return db.runView(s, fn)
+	return translateErr(db.runView(s, fn))
 }
 
 func (db *DB) viewCrossProcess(gidx int, fn func(*Tx) error) error {
@@ -676,12 +584,12 @@ func (db *DB) waitCommitAbortErr(fallback error) error {
 		return ErrClosed
 	}
 	if ferr := db.p.Faulted(); ferr != nil {
-		return ferr
+		return translateErr(ferr)
 	}
 	if errors.Is(fallback, pager.ErrCoordinatorClosed) {
 		return ErrClosed
 	}
-	return fallback
+	return translateErr(fallback)
 }
 
 // WaitCommit returns (currentSeq, nil) immediately when the latest committed
@@ -698,7 +606,7 @@ func (db *DB) WaitCommit(ctx context.Context, afterSeq uint64) (uint64, error) {
 		return 0, ErrClosed
 	}
 	if err := db.p.Faulted(); err != nil {
-		return 0, err
+		return 0, translateErr(err)
 	}
 	if db.coord != nil {
 		seq, err := db.coord.WaitCommit(ctx, db.waitClose, afterSeq, db.p.Faulted, db.p.ReadDurableSeq)
@@ -713,7 +621,7 @@ func (db *DB) WaitCommit(ctx context.Context, afterSeq uint64) (uint64, error) {
 			return 0, ErrClosed
 		}
 		if err := db.p.Faulted(); err != nil {
-			return 0, err
+			return 0, translateErr(err)
 		}
 		if cur := db.committed.Load().Seq(); cur > afterSeq {
 			return cur, nil
@@ -742,7 +650,7 @@ func (db *DB) WaitCommit(ctx context.Context, afterSeq uint64) (uint64, error) {
 			return 0, ErrClosed
 		}
 		if err := db.p.Faulted(); err != nil {
-			return 0, err
+			return 0, translateErr(err)
 		}
 		if cur := db.committed.Load().Seq(); cur > afterSeq {
 			return cur, nil

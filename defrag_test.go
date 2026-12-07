@@ -785,16 +785,16 @@ func TestStopWithoutABarIssuesNoUpdate(t *testing.T) {
 // defragRot = base + treeIdx + 1 so Circuit 2 starts at "b_unwedged",
 // vacates W_B, and marks W_B packed.
 func TestWedgePathAdvancesRotation(t *testing.T) {
-	db, _ := openTemp(t, Options{Windows: WindowsOff})
+	db, _ := openTemp(t, Options{WriteWindows: WriteWindowsOff})
 	defer db.Close()
 
-	// Step 1: Create height-2 "a_wedged" (NodeSizeExp: 2 -> 4-unit nodes; two
+	// Step 1: Create height-2 "a_wedged" (Node16KiB -> 4-unit nodes; two
 	// 10 KiB inline entries split into 2 leaves under 1 root branch) with its
 	// second leaf placed at [W_A-3, W_A+1), followed by 3 droppable units at
 	// W_A+1..3, and "b_unwedged" (1-unit root leaf at W_B+0 + 3 droppable units
 	// at W_B+1..3).
 	if err := db.Update(func(tx *Tx) error {
-		a, err := tx.CreateTree("a_wedged", TreeConfig{NodeSizeExp: 2, GroupTarget: 1})
+		a, err := tx.CreateTree("a_wedged", TreeConfig{NodeSize: Node16KiB, GroupTarget: 1})
 		if err != nil {
 			return err
 		}
@@ -1040,7 +1040,7 @@ func TestCloseClearsInFlightDefragCircuitAndScrubMalformedRootRegistry(t *testin
 		// so rep.Units pins exact multi-unit and registry unit charging across
 		// non-root tree frames, tree roots, non-root registry leaves, and regRoot.
 		if err := db.Update(func(tx *Tx) error {
-			tr, err := tx.CreateTree("enc", TreeConfig{NodeSizeExp: 1, Branch: BranchBuffered, SidecarDepth: 2})
+			tr, err := tx.CreateTree("enc", TreeConfig{NodeSize: Node8KiB, Branch: BranchBuffered, SidecarDepth: 2})
 			if err != nil {
 				return err
 			}

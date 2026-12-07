@@ -32,13 +32,13 @@ func (f *suffixFilter) set(w int, lo, hi []byte) error {
 		return nil
 	}
 	if w == 0 {
-		return Error("tree: SetSuffixBounds requires SuffixWidth > 0")
+		return Error("pando: SetSuffixBounds requires SuffixWidth > 0")
 	}
 	if lo != nil && len(lo) != w {
-		return fmt.Errorf("tree: suffix min length %d != SuffixWidth %d", len(lo), w)
+		return fmt.Errorf("pando: suffix min length %d != SuffixWidth %d", len(lo), w)
 	}
 	if hi != nil && len(hi) != w {
-		return fmt.Errorf("tree: suffix max length %d != SuffixWidth %d", len(hi), w)
+		return fmt.Errorf("pando: suffix max length %d != SuffixWidth %d", len(hi), w)
 	}
 	f.active = true
 	f.hasMin = lo != nil

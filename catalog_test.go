@@ -69,8 +69,16 @@ func assertCatalogInvariants(t catalogTB, db *DB) {
 			if err != nil {
 				return fmt.Errorf("serveRecord(%q): %w", name, err)
 			}
-			if !catEntryEqual(got, want) {
+			if !catEntrySpecEqual(got, want) {
 				return fmt.Errorf("catalog mismatch for %q at seq=%d: got=%+v want=%+v", name, c.seq, got.rec, want.rec)
+			}
+			if got.units != nil {
+				db.treeUnitsMu.Lock()
+				wantUnits := db.treeUnits[name]
+				db.treeUnitsMu.Unlock()
+				if got.units != wantUnits {
+					return fmt.Errorf("catalog units mismatch for %q at seq=%d: got=%p want=%p", name, c.seq, got.units, wantUnits)
+				}
 			}
 			return nil
 		}
@@ -161,7 +169,7 @@ func TestCatalogTierTransitionsChurnAndMaintenance(t *testing.T) {
 			Leaf:        LeafSegregated,
 			Branch:      BranchPlain,
 			SuffixWidth: 8,
-			NodeSizeExp: 1,
+			NodeSize:    Node8KiB,
 		})
 		if err != nil {
 			return err
@@ -185,7 +193,7 @@ func TestCatalogTierTransitionsChurnAndMaintenance(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		if got := tr0.Config(); got.SuffixWidth != 8 || got.NodeSizeExp != 1 || got.Branch != BranchPlain {
+		if got := tr0.Config(); got.SuffixWidth != 8 || got.NodeSize != Node8KiB || got.Branch != BranchPlain {
 			return fmt.Errorf("recreated config = %+v", got)
 		}
 		if _, err := tx.Tree(names[1]); !errors.Is(err, ErrTreeNotFound) {

@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"github.com/greatliontech/pando/internal/file"
-	"github.com/greatliontech/pando/internal/node"
 )
 
 // MaintenanceOptions configures the engine-owned background loop —
@@ -88,7 +87,7 @@ func (db *DB) maintTick(opt MaintenanceOptions, n int) {
 		_, err := db.SweepLeaked()
 		failed(err)
 		db.sched.sweepRefusedAt = 0
-		if errors.Is(err, node.ErrCorrupt) {
+		if errors.Is(err, ErrCorrupt) {
 			db.sched.sweepRefusedAt = n
 		}
 	}
@@ -107,14 +106,14 @@ func (db *DB) maintTick(opt MaintenanceOptions, n int) {
 			if runC && db.sched.compactRefusedAt == 0 {
 				_, err := db.compactStep(opt.CompactBudget, true, accelerated)
 				failed(err)
-				if errors.Is(err, node.ErrCorrupt) {
+				if errors.Is(err, ErrCorrupt) {
 					db.sched.compactRefusedAt = n
 				}
 			}
 			if runD && db.sched.defragRefusedAt == 0 {
 				_, err := db.defragStep(opt.CompactBudget, true, accelerated)
 				failed(err)
-				if errors.Is(err, node.ErrCorrupt) {
+				if errors.Is(err, ErrCorrupt) {
 					db.sched.defragRefusedAt = n
 				}
 			}

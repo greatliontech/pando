@@ -6,9 +6,6 @@ import (
 	"github.com/greatliontech/pando/internal/pager"
 )
 
-// ErrSnapshotClosed reports a View on a closed Snapshot.
-const ErrSnapshotClosed errSentinel = "pando: snapshot closed"
-
 // Snapshot is a long-lived pinned read view of one committed state:
 // reads through it observe that state regardless of later commits,
 // and every borrowed slice stays valid until Close. An open snapshot
@@ -46,7 +43,7 @@ func (db *DB) Snapshot() (*Snapshot, error) {
 	}
 	defer db.gate.exit(mu)
 	if err := db.p.Faulted(); err != nil {
-		return nil, err
+		return nil, translateErr(err)
 	}
 	if db.coord != nil {
 		slotIdx, err := db.coord.AcquireReaderSlot()
@@ -54,12 +51,12 @@ func (db *DB) Snapshot() (*Snapshot, error) {
 			if errors.Is(err, pager.ErrCoordinatorClosed) {
 				return nil, ErrClosed
 			}
-			return nil, err
+			return nil, translateErr(err)
 		}
 		s, stripe, err := db.p.AcquireSharedSnap(slotIdx, gidx, &db.committed)
 		if err != nil {
 			db.coord.ReleaseReaderSlot(slotIdx)
-			return nil, err
+			return nil, translateErr(err)
 		}
 		db.snapGate.Add(1)
 		return &Snapshot{db: db, s: s, stripe: stripe, slotIdx: slotIdx}, nil
@@ -84,13 +81,13 @@ func (sn *Snapshot) View(fn func(*Tx) error) error {
 	}
 	defer sn.gate.exit()
 	if err := sn.db.p.Faulted(); err != nil {
-		return err
+		return translateErr(err)
 	}
 	if pager.WindowsShrinkGate {
 		sn.db.p.ShrinkRLock()
 		defer sn.db.p.ShrinkRUnlock()
 	}
-	return sn.db.runView(sn.s, fn)
+	return translateErr(sn.db.runView(sn.s, fn))
 }
 
 // Close releases the pin, waiting out in-flight Views. Idempotent;

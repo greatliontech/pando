@@ -422,7 +422,7 @@ func TestDSTBlockedPinTargetedTakeAndSidecarCascade(t *testing.T) {
 							Branch:       pando.BranchBuffered,
 							BufferFence:  true,
 							SidecarDepth: 2,
-							NodeSizeExp:  1, // 8 KiB 2-unit node frames
+							NodeSize:     pando.Node8KiB, // 8 KiB 2-unit node frames
 						}); err != nil {
 							return err
 						}
@@ -612,7 +612,7 @@ func TestDSTEncryptedCrashTearAndMaintenance(t *testing.T) {
 						EncryptionKey: key,
 					}, func(tx *pando.Tx) error {
 						if _, err := tx.CreateTree("rows", pando.TreeConfig{
-							NodeSizeExp: 2, // 16 KiB (4 units) so 4 KiB block tears split frames!
+							NodeSize:    pando.Node16KiB, // 16 KiB (4 units) so 4 KiB block tears split frames!
 							SuffixWidth: 8,
 							Leaf:        pando.LeafSegregated,
 							Branch:      pando.BranchSegregated,
@@ -620,7 +620,7 @@ func TestDSTEncryptedCrashTearAndMaintenance(t *testing.T) {
 							return err
 						}
 						_, err := tx.CreateTree("idx", pando.TreeConfig{
-							NodeSizeExp:  1, // 8 KiB (2 units)
+							NodeSize:     pando.Node8KiB, // 8 KiB (2 units)
 							Leaf:         pando.LeafInterleaved,
 							Branch:       pando.BranchBuffered,
 							BufferFence:  true,

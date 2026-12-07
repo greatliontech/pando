@@ -1,6 +1,6 @@
 # Write concurrency and the batch contract
 
-This spec defines the observable semantics of `Update`, `UpdateContext`, `UpdateScoped`, `UpdateScopedContext`, `Checkpoint`, write-pressure telemetry, and transaction handle lifetimes. Root commit atomicity, total commit order, and snapshot isolation are governed by `overview.md`.
+This spec defines the observable semantics of `Update`, `UpdateContext`, `UpdateScoped`, `UpdateScopedContext`, `Checkpoint`, `CheckpointContext`, write-pressure telemetry, and transaction handle lifetimes. Root commit atomicity, total commit order, and snapshot isolation are governed by `overview.md`.
 
 ## Terminology
 
@@ -28,11 +28,11 @@ This spec defines the observable semantics of `Update`, `UpdateContext`, `Update
 
 **REQ-batch-scope-write** (invariant): A closure executing under `UpdateScoped` or `UpdateScopedContext` MUST NOT create, drop, or mutate any tree outside its declared write scope; out-of-scope write attempts fail with `ErrOutOfScope` and leave the target tree untouched.
 
-**REQ-batch-read-only** (behavior): Every mutating call inside `DB.View` or `Snapshot.View` (`CreateTree`, `DropTree`, `DropTreeLenient`, `Put`, `Load`, `Delete`, `DeleteRange`) and every mutating handle operation on a `DB` opened with `Options.ReadOnly` (`Update`, `UpdateContext`, `UpdateScoped`, `UpdateScopedContext`, `Checkpoint`, `CompactStep`, `DefragStep`, `SweepLeaked`) MUST fail with `ErrReadOnly` without invoking any update closure or modifying any state (`ErrClosed` taking precedence after `Close`).
+**REQ-batch-read-only** (behavior): Every mutating call inside `DB.View` or `Snapshot.View` (`CreateTree`, `DropTree`, `DropTreeLenient`, `Put`, `Load`, `Delete`, `DeleteRange`) and every mutating handle operation on a `DB` opened with `Options.ReadOnly` (`Update`, `UpdateContext`, `UpdateScoped`, `UpdateScopedContext`, `Checkpoint`, `CheckpointContext`, `CompactStep`, `DefragStep`, `SweepLeaked`) MUST fail with `ErrReadOnly` without invoking any update closure or modifying any state (`ErrClosed` taking precedence after `Close`).
 
 **REQ-batch-scope-order** (invariant): Closures within a batch whose write scopes intersect (with unscoped `Update` and `UpdateContext` closures intersecting all scopes) MUST execute in arrival order relative to one another.
 
-**REQ-batch-checkpoint-rider** (behavior): `DB.Checkpoint` MUST ride the write queue and make durable every commit accepted prior to its return, including any batch published alongside it.
+**REQ-batch-checkpoint-rider** (behavior): `DB.Checkpoint` and `DB.CheckpointContext` MUST ride the write queue and make durable every commit accepted prior to their return, including any batch published alongside them (with `CheckpointContext` honoring pre-execution `ctx` cancellation under `ErrClosed`/`ErrFaulted`/`ErrReadOnly` precedence).
 
 **REQ-batch-write-pressure** (behavior): `DB` MUST expose instantaneous (non-monotonic) admission telemetry via both `Stats` and lock-free `WritePressure()` — reporting `WriteBacklog` (queued updates plus applying batch items, including queued checkpoints), `WriteWaiters` (goroutines currently blocked on full queue admission), and `WriteSlots` (queue capacity bounding each half of `WriteBacklog`) — blocking callers when saturated without shedding or reordering updates.
 

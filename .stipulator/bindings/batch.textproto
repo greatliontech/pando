@@ -203,8 +203,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-batch-checkpoint-rider"
-  content_hash: "8d9b35b207acc5395909d1c8169112ff7344908be3ac5ce71d3242c911120cf6"
-  source_hash: "a3604d8806aa8ed749e1196a9440412d4997b19346e40e284a6e8c47f3bf84fe"
+  content_hash: "11cd67f488b940a91927267007bd64b963f2301c68c2c5e4460c9d94034ae76d"
+  source_hash: "ffc78ca456642074cfd6b5acda87b055a000a1b3cba0da4c70e097dc78effc11"
   backend: "go"
   symbol: "github.com/greatliontech/pando.TestScopedCheckpointRider"
   role: BINDING_ROLE_TESTS
@@ -283,8 +283,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-batch-read-only"
-  content_hash: "85066e3a0326439dfffc9d59f17f89c72e1f8211853230458d5e50448e7d7ffa"
-  source_hash: "aec642db0fbc2cd1c2c14ae5febdcdb70b09228681371df6e5f8b7af9c67b3ad"
+  content_hash: "d99e69974f8b9051f5a9a5a8f119d8e6e62cf073bbf8e5661ebee587003312d0"
+  source_hash: "4481080ba8e2b5b826917cd3b155cab376bd83e3c95288b7ffc3f6809c1e6864"
   backend: "go"
   symbol: "github.com/greatliontech/pando.TestReadClosuresRefuseEveryWrite"
   role: BINDING_ROLE_TESTS
@@ -473,8 +473,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-batch-read-only"
-  content_hash: "85066e3a0326439dfffc9d59f17f89c72e1f8211853230458d5e50448e7d7ffa"
-  source_hash: "aec642db0fbc2cd1c2c14ae5febdcdb70b09228681371df6e5f8b7af9c67b3ad"
+  content_hash: "d99e69974f8b9051f5a9a5a8f119d8e6e62cf073bbf8e5661ebee587003312d0"
+  source_hash: "4481080ba8e2b5b826917cd3b155cab376bd83e3c95288b7ffc3f6809c1e6864"
   backend: "go"
   symbol: "github.com/greatliontech/pando.DB.checkWritable"
   role: BINDING_ROLE_IMPLEMENTS
@@ -483,8 +483,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-batch-read-only"
-  content_hash: "85066e3a0326439dfffc9d59f17f89c72e1f8211853230458d5e50448e7d7ffa"
-  source_hash: "aec642db0fbc2cd1c2c14ae5febdcdb70b09228681371df6e5f8b7af9c67b3ad"
+  content_hash: "d99e69974f8b9051f5a9a5a8f119d8e6e62cf073bbf8e5661ebee587003312d0"
+  source_hash: "4481080ba8e2b5b826917cd3b155cab376bd83e3c95288b7ffc3f6809c1e6864"
   backend: "go"
   symbol: "github.com/greatliontech/pando.TestReadOnlyConfigAndMutationRefusals"
   role: BINDING_ROLE_TESTS
@@ -493,8 +493,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-batch-read-only"
-  content_hash: "85066e3a0326439dfffc9d59f17f89c72e1f8211853230458d5e50448e7d7ffa"
-  source_hash: "aec642db0fbc2cd1c2c14ae5febdcdb70b09228681371df6e5f8b7af9c67b3ad"
+  content_hash: "d99e69974f8b9051f5a9a5a8f119d8e6e62cf073bbf8e5661ebee587003312d0"
+  source_hash: "4481080ba8e2b5b826917cd3b155cab376bd83e3c95288b7ffc3f6809c1e6864"
   backend: "go"
   symbol: "github.com/greatliontech/pando/internal/pager.TestReadOnlyPagerZeroWritesAndRefusals"
   role: BINDING_ROLE_TESTS
@@ -513,8 +513,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-batch-read-only"
-  content_hash: "85066e3a0326439dfffc9d59f17f89c72e1f8211853230458d5e50448e7d7ffa"
-  source_hash: "aec642db0fbc2cd1c2c14ae5febdcdb70b09228681371df6e5f8b7af9c67b3ad"
+  content_hash: "d99e69974f8b9051f5a9a5a8f119d8e6e62cf073bbf8e5661ebee587003312d0"
+  source_hash: "4481080ba8e2b5b826917cd3b155cab376bd83e3c95288b7ffc3f6809c1e6864"
   backend: "go"
   symbol: "github.com/greatliontech/pando.TestDBContractBoundaryTable"
   role: BINDING_ROLE_TESTS
@@ -669,4 +669,44 @@ bindings {
   symbol: "github.com/greatliontech/pando.TestUpdateContextAndScopedContext"
   role: BINDING_ROLE_TESTS
   shape_hash: "7ece92ad9ad7f4aad74c65dd542a2a952d4604521f5f1ee65622b72d07cc95cd"
+}
+
+bindings {
+  requirement_id: "REQ-batch-checkpoint-rider"
+  content_hash: "11cd67f488b940a91927267007bd64b963f2301c68c2c5e4460c9d94034ae76d"
+  source_hash: "ffc78ca456642074cfd6b5acda87b055a000a1b3cba0da4c70e097dc78effc11"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.DB.CheckpointContext"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "0b5073580409887ff1dcbd4ba7b7aa15638a4c6874da22188db56d2d52a8fe37"
+}
+
+bindings {
+  requirement_id: "REQ-batch-checkpoint-rider"
+  content_hash: "11cd67f488b940a91927267007bd64b963f2301c68c2c5e4460c9d94034ae76d"
+  source_hash: "ffc78ca456642074cfd6b5acda87b055a000a1b3cba0da4c70e097dc78effc11"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestCheckpointContextCancellationAndPrecedence"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "0db092bd311e603f0b33ee86c572505ec0e680401eb974993a5a133a8164b9f8"
+}
+
+bindings {
+  requirement_id: "REQ-batch-read-only"
+  content_hash: "d99e69974f8b9051f5a9a5a8f119d8e6e62cf073bbf8e5661ebee587003312d0"
+  source_hash: "4481080ba8e2b5b826917cd3b155cab376bd83e3c95288b7ffc3f6809c1e6864"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestCheckpointContextCancellationAndPrecedence"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "0db092bd311e603f0b33ee86c572505ec0e680401eb974993a5a133a8164b9f8"
+}
+
+bindings {
+  requirement_id: "REQ-batch-handle-lifetime"
+  content_hash: "94b543d9a088b773a54ddb6cf773f5930ed2062ffb6168362c9bf97c61a76bfc"
+  source_hash: "836338370f0a6c15b3ed9642342766968c4efc4aa6e556cff0ad34f62971e44e"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestPostReleaseTxAndTreeConfigPanic"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "66f0936921139ee15e1c65aef6f7f819a2eb47876526edbacd6190ad17b0d8bd"
 }

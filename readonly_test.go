@@ -466,6 +466,9 @@ func TestReadOnlyConfigAndMutationRefusals(t *testing.T) {
 	if err := db.Checkpoint(); !errors.Is(err, ErrReadOnly) {
 		t.Fatalf("Checkpoint = %v, want ErrReadOnly", err)
 	}
+	if err := db.CheckpointContext(canceledCtx); !errors.Is(err, ErrReadOnly) {
+		t.Fatalf("CheckpointContext(canceled) = %v, want ErrReadOnly", err)
+	}
 	if _, err := db.CompactStep(16); !errors.Is(err, ErrReadOnly) {
 		t.Fatalf("CompactStep(16) = %v, want ErrReadOnly", err)
 	}
@@ -512,6 +515,7 @@ func TestReadOnlyConfigAndMutationRefusals(t *testing.T) {
 		{"UpdateScoped", func() error { return db.UpdateScoped([]string{"kv"}, neverCalled) }},
 		{"UpdateScopedContext", func() error { return db.UpdateScopedContext(canceledCtx, []string{"kv"}, neverCalled) }},
 		{"Checkpoint", db.Checkpoint},
+		{"CheckpointContext", func() error { return db.CheckpointContext(canceledCtx) }},
 		{"CompactStep(16)", func() error { _, err := db.CompactStep(16); return err }},
 		{"CompactStep(0)", func() error { _, err := db.CompactStep(0); return err }},
 		{"DefragStep(16)", func() error { _, err := db.DefragStep(16); return err }},

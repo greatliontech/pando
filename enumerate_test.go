@@ -414,7 +414,7 @@ func TestTreeConfigReadsBackPersistedRecord(t *testing.T) {
 	cfgs := map[string]TreeConfig{
 		"plain":    {},
 		"seg":      {Leaf: LeafSegregated, Branch: BranchSegregated, SuffixWidth: 13, GroupTarget: 8},
-		"buffered": {Branch: BranchBuffered, BufferFence: true, SidecarDepth: 3, Drain: DrainFullest, NodeSizeExp: 1},
+		"buffered": {Branch: BranchBuffered, BufferFence: true, SidecarDepth: 3, Drain: DrainFullest, NodeSize: Node8KiB},
 	}
 	want := map[string]TreeConfig{}
 	if err := db.Update(func(tx *Tx) error {

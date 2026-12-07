@@ -5,13 +5,9 @@ import (
 	"github.com/greatliontech/pando/internal/tree"
 )
 
-// ErrUnsorted reports a bulk-load source that yielded a key not
-// strictly above its predecessor.
-const ErrUnsorted = tree.ErrUnsorted
-
 // Tree is a handle on one named tree within a transaction, valid only
 // until the transaction's closure returns or DropTree/DropTreeLenient
-// drops the tree (REQ-batch-handle-lifetime).
+// drops the tree.
 type Tree struct {
 	tx      *Tx
 	name    string
@@ -22,8 +18,12 @@ type Tree struct {
 
 func (tx *Tx) openHandle(name string, ent *catEntry, root node.UnitID) *Tree {
 	t := tx.allocTree()
+	units := ent.units
 	if tx.w != nil {
-		ent.writer(t, root, tx.w, tx.db.treeUnitCounter(name))
+		if units == nil {
+			units = tx.db.treeUnitCounter(name)
+		}
+		ent.writer(t, root, tx.w, units)
 	} else {
 		ent.reader(t, root, tx.r)
 	}
@@ -31,13 +31,16 @@ func (tx *Tx) openHandle(name string, ent *catEntry, root node.UnitID) *Tree {
 	cursors := h.cursors[:0]
 	*h = Tree{tx: tx, name: name, ent: *ent, t: t, cursors: cursors}
 	h.ent.rec.Root = root
+	h.ent.units = units
 	tx.putOpen(name, h)
 	return h
 }
 
-// Config returns the tree's configuration as the registry persists it
-// (REQ-strat-registry-config).
+// Config returns the tree's configuration as persisted in the registry.
 func (t *Tree) Config() TreeConfig {
+	if t.tx == nil || t.t == nil {
+		panic("pando: tree handle used after closure returned or tree dropped")
+	}
 	rec := t.ent.rec
 	cfg := TreeConfig{
 		SuffixWidth:  int(rec.SuffixWidth),
@@ -46,7 +49,7 @@ func (t *Tree) Config() TreeConfig {
 		Branch:       t.ent.branch.pub,
 		BufferFence:  rec.Policy&tree.PolicyFence != 0,
 		SidecarDepth: rec.SpillDepth,
-		NodeSizeExp:  rec.NodeSizeExp,
+		NodeSize:     NodeSize(rec.NodeSizeExp),
 	}
 	if rec.Policy&tree.PolicyDrainFullest != 0 {
 		cfg.Drain = DrainFullest
@@ -58,16 +61,23 @@ func (t *Tree) Config() TreeConfig {
 // transaction's closure returns or, in a write transaction, until the
 // tree is next mutated. ok is false when absent.
 func (t *Tree) Get(key []byte) (val []byte, ok bool, err error) {
-	return t.t.Get(key)
+	val, ok, err = t.t.Get(key)
+	if err != nil {
+		return nil, false, translateErr(err)
+	}
+	return val, ok, nil
 }
 
 // EstimateSpan returns an estimated fraction in [0, 1] of the tree's
 // keyspace covered by half-open [lo, hi) (nil lo unbounded below, nil hi
 // unbounded above) from interior branch fanout divergence and leaf
-// restart-group positions without decoding leaf entries
-// (REQ-core-estimate-span).
+// restart-group positions without decoding leaf entries.
 func (t *Tree) EstimateSpan(lo, hi []byte) (float64, error) {
-	return t.t.EstimateSpan(lo, hi)
+	frac, err := t.t.EstimateSpan(lo, hi)
+	if err != nil {
+		return 0, translateErr(err)
+	}
+	return frac, nil
 }
 
 // Put stores val under key, replacing any existing value.
@@ -75,25 +85,24 @@ func (t *Tree) Put(key, val []byte) error {
 	if err := t.tx.writable("write", t.name); err != nil {
 		return err
 	}
-	return t.tx.poison(t.t.Put(key, val))
+	return translateErr(t.tx.poison(t.t.Put(key, val)))
 }
 
 // Load atomically replaces the tree's contents within the transaction
-// from a strictly ascending (key, value) stream (REQ-core-bulk-load).
+// from a strictly ascending (key, value) stream.
 func (t *Tree) Load(next func() (key, val []byte, ok bool, err error)) error {
 	if err := t.tx.writable("write", t.name); err != nil {
 		return err
 	}
-	return t.tx.poison(t.t.Load(next))
+	return translateErr(t.tx.poison(t.t.Load(next)))
 }
 
-// DeleteRange removes every key k with lo <= k < hi
-// (REQ-reclaim-range-delete).
+// DeleteRange removes every key k with lo <= k < hi.
 func (t *Tree) DeleteRange(lo, hi []byte) error {
 	if err := t.tx.writable("write", t.name); err != nil {
 		return err
 	}
-	return t.tx.poison(t.t.DeleteRange(lo, hi))
+	return translateErr(t.tx.poison(t.t.DeleteRange(lo, hi)))
 }
 
 // Delete removes key's entry; ok reports whether it existed.
@@ -102,7 +111,7 @@ func (t *Tree) Delete(key []byte) (bool, error) {
 		return false, err
 	}
 	ok, err := t.t.Delete(key)
-	return ok, t.tx.poison(err)
+	return ok, translateErr(t.tx.poison(err))
 }
 
 // Cursor iterates a tree in key order: First/Last/SeekGE/SeekLT
@@ -166,14 +175,20 @@ func (c *Cursor) SetSuffixBounds(min, max []byte) { c.c.SetSuffixBounds(min, max
 func (c *Cursor) Valid() bool { return c.c.Valid() }
 
 // Err returns the error that invalidated the cursor, if any.
-func (c *Cursor) Err() error { return c.c.Err() }
+func (c *Cursor) Err() error { return translateErr(c.c.Err()) }
 
 // Key returns the current full key, valid until the next positioning
 // call.
 func (c *Cursor) Key() []byte { return c.c.Key() }
 
 // Value returns the current value, borrowed from the snapshot.
-func (c *Cursor) Value() ([]byte, error) { return c.c.Value() }
+func (c *Cursor) Value() ([]byte, error) {
+	v, err := c.c.Value()
+	if err != nil {
+		return nil, translateErr(err)
+	}
+	return v, nil
+}
 
 // PrefixEnd returns the smallest key greater than every key carrying
 // prefix — the exclusive upper bound of a prefix scan. nil means no

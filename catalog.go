@@ -11,12 +11,6 @@ import (
 	"github.com/greatliontech/pando/internal/tree"
 )
 
-// ErrTreeNotFound reports an open of a tree the registry does not hold.
-const ErrTreeNotFound errSentinel = "pando: tree not found"
-
-// ErrTreeExists reports a create of a name the registry already holds.
-const ErrTreeExists errSentinel = "pando: tree already exists"
-
 // LeafLayout selects a tree's leaf encoding.
 type LeafLayout uint8
 
@@ -54,6 +48,31 @@ const (
 	DrainFullest
 )
 
+// NodeSize selects a tree's node page size (4 KiB through 64 KiB).
+// The zero value (Node4KiB) uses 4 KiB nodes.
+type NodeSize uint8
+
+const (
+	// Node4KiB uses 4 KiB (1 allocation unit) tree nodes.
+	Node4KiB NodeSize = 0
+	// Node8KiB uses 8 KiB (2 allocation units) tree nodes.
+	Node8KiB NodeSize = 1
+	// Node16KiB uses 16 KiB (4 allocation units) tree nodes.
+	Node16KiB NodeSize = 2
+	// Node32KiB uses 32 KiB (8 allocation units) tree nodes.
+	Node32KiB NodeSize = 3
+	// Node64KiB uses 64 KiB (16 allocation units) tree nodes.
+	Node64KiB NodeSize = 4
+)
+
+// Bytes returns the node size in bytes, or 0 if s is outside Node4KiB..Node64KiB.
+func (s NodeSize) Bytes() int {
+	if s > Node64KiB {
+		return 0
+	}
+	return UnitSize << s
+}
+
 // TreeConfig is a tree's per-creation configuration; the zero value is
 // a plain byte-ordered tree with derived defaults.
 type TreeConfig struct {
@@ -70,20 +89,21 @@ type TreeConfig struct {
 	SidecarDepth uint8
 	Drain        DrainPolicy
 
-	// NodeSizeExp declares the tree's node size as
-	// 4096 x 2^NodeSizeExp bytes (REQ-format-node-geometry), in 0..4
-	// (4..64 KiB).
-	NodeSizeExp uint8
+	// NodeSize selects the tree's node page size (Node4KiB through Node64KiB;
+	// default Node4KiB).
+	NodeSize NodeSize
 }
 
 // catEntry is one resolved registry entry: the record plus its bound
-// layouts and node configuration, valid for one committed sequence.
+// layouts, node configuration, and optional cached write-attribution counters,
+// valid for one committed sequence.
 type catEntry struct {
 	rec    tree.RegRecord
 	cfg    node.Config
 	leaf   leafRow
 	branch branchRow
 	bb     tree.BufferedBranch
+	units  *tree.UnitCounters
 }
 
 func (ent *catEntry) reader(t *tree.Tree, root node.UnitID, r tree.PageReader) {
@@ -101,8 +121,12 @@ type catNamedEntry struct {
 	ent  catEntry
 }
 
-func catEntryEqual(a, b catEntry) bool {
+func catEntrySpecEqual(a, b catEntry) bool {
 	return a.rec == b.rec && a.cfg == b.cfg && a.leaf.pub == b.leaf.pub && a.branch.pub == b.branch.pub
+}
+
+func catEntryEqual(a, b catEntry) bool {
+	return catEntrySpecEqual(a, b) && a.units == b.units
 }
 
 // catalog caches resolved registry entries for one committed state,
@@ -277,7 +301,7 @@ func (db *DB) publishCatEntry(seq uint64, name string, ent catEntry) {
 			return
 		}
 		if old != nil && old.seq == seq {
-			if prev := old.lookup(name); prev != nil && catEntryEqual(*prev, ent) {
+			if prev := old.lookup(name); prev != nil && catEntrySpecEqual(*prev, ent) {
 				return
 			}
 		}
@@ -639,7 +663,7 @@ func (tx *Tx) Trees(lo, hi []byte) ([]string, error) {
 		return nil
 	})
 	if err != nil {
-		return nil, err
+		return nil, translateErr(err)
 	}
 	if tx.deferRegistry {
 		for _, name := range tx.created {

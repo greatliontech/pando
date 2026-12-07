@@ -35,7 +35,7 @@ func genValidTreeConfig(t *rapid.T, label string) TreeConfig {
 		GroupTarget: rapid.SampledFrom([]int{0, 2, 8, 16}).Draw(t, label+".gt"),
 		Leaf:        LeafLayout(rapid.IntRange(0, 1).Draw(t, label+".leaf")),
 		Branch:      branch,
-		NodeSizeExp: uint8(exp),
+		NodeSize:    NodeSize(exp),
 	}
 	if branch == BranchBuffered {
 		cfg.BufferFence = rapid.Bool().Draw(t, label+".fence")
@@ -57,9 +57,9 @@ func TestPropDBMultiTreeSnapshotMaintAndClone(t *testing.T) {
 			return
 		}
 		opt := Options{
-			Anchored:    rapid.Bool().Draw(t, "anchored"),
-			NoChecksums: rapid.Bool().Draw(t, "noChecksums"),
-			Windows:     rapid.SampledFrom([]WindowPolicy{WindowsOff, WindowsAuto}).Draw(t, "windows"),
+			Anchored:     rapid.Bool().Draw(t, "anchored"),
+			NoChecksums:  rapid.Bool().Draw(t, "noChecksums"),
+			WriteWindows: rapid.SampledFrom([]WriteWindowPolicy{WriteWindowsOff, WriteWindowsAuto}).Draw(t, "windows"),
 		}
 		iter++
 		dir := filepath.Join(baseDir, fmt.Sprintf("run-%d", iter))
@@ -416,7 +416,7 @@ func TestPropDBMultiTreeSnapshotMaintAndClone(t *testing.T) {
 			t.Fatalf("reopened View: %v", err)
 		}
 
-		clonedDB, err := Open(clonePath, Options{Windows: WindowsOff})
+		clonedDB, err := Open(clonePath, Options{WriteWindows: WriteWindowsOff})
 		if err != nil {
 			t.Fatalf("open clone: %v", err)
 		}
@@ -495,13 +495,13 @@ func runBatchEquivalence(t testFataller, dir string, specs []batchEquivSpec, wit
 		}
 		return nil
 	}
-	dbBatch, err := Create(filepath.Join(dir, "batch.pando"), Options{Anchored: true, Windows: WindowsOff}, initFn)
+	dbBatch, err := Create(filepath.Join(dir, "batch.pando"), Options{Anchored: true, WriteWindows: WriteWindowsOff}, initFn)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer dbBatch.Close()
 
-	dbSerial, err := Create(filepath.Join(dir, "serial.pando"), Options{Anchored: true, Windows: WindowsOff}, initFn)
+	dbSerial, err := Create(filepath.Join(dir, "serial.pando"), Options{Anchored: true, WriteWindows: WriteWindowsOff}, initFn)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -879,8 +879,8 @@ func TestDBContractBoundaryTable(t *testing.T) {
 		name string
 		opt  Options
 	}{
-		{"neg-window-policy", Options{Windows: WindowPolicy(-1)}},
-		{"unknown-window-policy", Options{Windows: WindowPolicy(99)}},
+		{"neg-window-policy", Options{WriteWindows: WriteWindowPolicy(-1)}},
+		{"unknown-window-policy", Options{WriteWindows: WriteWindowPolicy(99)}},
 	} {
 		t.Run("Options/"+oc.name, func(t *testing.T) {
 			p := filepath.Join(t.TempDir(), "badopt.pando")
@@ -892,7 +892,7 @@ func TestDBContractBoundaryTable(t *testing.T) {
 	}
 
 	// 3. TreeConfig validation table + View ErrReadOnly + corrupt registry GroupTarget=0.
-	db, err := Create(filepath.Join(t.TempDir(), "contract.pando"), Options{Windows: WindowsOff}, func(tx *Tx) error {
+	db, err := Create(filepath.Join(t.TempDir(), "contract.pando"), Options{WriteWindows: WriteWindowsOff}, func(tx *Tx) error {
 		tr, err := tx.CreateTree("ok", TreeConfig{})
 		if err != nil {
 			return err
@@ -915,7 +915,7 @@ func TestDBContractBoundaryTable(t *testing.T) {
 		{"over-u16-suffix", TreeConfig{SuffixWidth: 70000}},
 		{"neg-group-target", TreeConfig{GroupTarget: -1}},
 		{"over-u8-group-target", TreeConfig{GroupTarget: 256}},
-		{"exp-5", TreeConfig{NodeSizeExp: 5}},
+		{"exp-5", TreeConfig{NodeSize: NodeSize(5)}},
 		{"fence-on-plain", TreeConfig{Branch: BranchPlain, BufferFence: true}},
 		{"sidecar-on-segregated", TreeConfig{Branch: BranchSegregated, SidecarDepth: 1}},
 		{"drain-fullest-on-plain", TreeConfig{Branch: BranchPlain, Drain: DrainFullest}},
@@ -1002,7 +1002,7 @@ func TestDBContractBoundaryTable(t *testing.T) {
 	// NOT unscoped whole-DB Update, so co-batching it with two disjoint scoped
 	// updates still partitions into ParallelBatches!
 	t.Run("nil-scope-partitions-with-disjoint-scopes", func(t *testing.T) {
-		pdb, err := Create(filepath.Join(t.TempDir(), "part.pando"), Options{Anchored: true, Windows: WindowsOff}, func(tx *Tx) error {
+		pdb, err := Create(filepath.Join(t.TempDir(), "part.pando"), Options{Anchored: true, WriteWindows: WriteWindowsOff}, func(tx *Tx) error {
 			for _, tn := range []string{"a", "b"} {
 				if _, err := tx.CreateTree(tn, TreeConfig{}); err != nil {
 					return err
@@ -1071,7 +1071,7 @@ func TestPropConcurrentReadersAndScopedWriters(t *testing.T) {
 		}
 		defer os.RemoveAll(dir)
 
-		db, err := Create(filepath.Join(dir, "conc.pando"), Options{Anchored: anchored, Windows: WindowsOff}, func(tx *Tx) error {
+		db, err := Create(filepath.Join(dir, "conc.pando"), Options{Anchored: anchored, WriteWindows: WriteWindowsOff}, func(tx *Tx) error {
 			for _, name := range []string{"t0", "t1", "t2", "t3"} {
 				cfg := TreeConfig{}
 				if name == "t1" {
@@ -1290,7 +1290,7 @@ func FuzzDBCorruptPageAndSlotVerdicts(f *testing.F) {
 		noChecksums := mode&1 != 0
 		dir := t.TempDir()
 		path := filepath.Join(dir, "rot.pando")
-		db, err := Create(path, Options{NoChecksums: noChecksums, Windows: WindowsOff}, func(tx *Tx) error {
+		db, err := Create(path, Options{NoChecksums: noChecksums, WriteWindows: WriteWindowsOff}, func(tx *Tx) error {
 			t0, err := tx.CreateTree("t0", TreeConfig{})
 			if err != nil {
 				return err
@@ -1340,7 +1340,7 @@ func FuzzDBCorruptPageAndSlotVerdicts(f *testing.F) {
 			t.Fatal(err)
 		}
 
-		odb, err := Open(path, Options{Windows: WindowsOff})
+		odb, err := Open(path, Options{WriteWindows: WriteWindowsOff})
 		if err != nil {
 			if !errors.Is(err, ErrCorrupt) && !errors.Is(err, ErrMaxSize) && !strings.Contains(err.Error(), "unrecognized format version") {
 				t.Fatalf("Open returned unexpected non-verdict error: %v", err)
@@ -1473,7 +1473,7 @@ func TestRegistryCorruptSeparatorAndPtr0Verdicts(t *testing.T) {
 	buildMultiLeafRegistry := func(t *testing.T) string {
 		t.Helper()
 		path := filepath.Join(t.TempDir(), "regrot.pando")
-		db, err := Create(path, Options{NoChecksums: true, Windows: WindowsOff}, func(tx *Tx) error {
+		db, err := Create(path, Options{NoChecksums: true, WriteWindows: WriteWindowsOff}, func(tx *Tx) error {
 			for i := 0; i < 160; i++ {
 				name := fmt.Sprintf("tree_%04d_padding_for_branch_split", i)
 				if _, err := tx.CreateTree(name, TreeConfig{}); err != nil {
@@ -1522,7 +1522,7 @@ func TestRegistryCorruptSeparatorAndPtr0Verdicts(t *testing.T) {
 		if err := os.WriteFile(path, raw, 0o600); err != nil {
 			t.Fatal(err)
 		}
-		odb, err := Open(path, Options{Windows: WindowsOff})
+		odb, err := Open(path, Options{WriteWindows: WriteWindowsOff})
 		if !errors.Is(err, ErrCorrupt) {
 			if odb != nil {
 				_ = odb.Close()
@@ -1550,7 +1550,7 @@ func TestRegistryCorruptSeparatorAndPtr0Verdicts(t *testing.T) {
 		if err := os.WriteFile(path, raw, 0o600); err != nil {
 			t.Fatal(err)
 		}
-		odb, err := Open(path, Options{Windows: WindowsOff})
+		odb, err := Open(path, Options{WriteWindows: WriteWindowsOff})
 		if err != nil {
 			t.Fatalf("Open: %v", err)
 		}

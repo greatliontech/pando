@@ -908,7 +908,7 @@ func TestJudgedWalksOverTreesOfDifferentGeometry(t *testing.T) {
 		exp  uint8
 	}{{"small", 0}, {"big", 2}} {
 		if err := db.Update(func(tx *Tx) error {
-			h, err := tx.CreateTree(tr.name, TreeConfig{NodeSizeExp: tr.exp})
+			h, err := tx.CreateTree(tr.name, TreeConfig{NodeSize: NodeSize(tr.exp)})
 			if err != nil {
 				return err
 			}

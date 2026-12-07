@@ -250,7 +250,7 @@ func TestBackendModesOracleMatrix(t *testing.T) {
 		cfg  TreeConfig
 	}{
 		{"plain", TreeConfig{Leaf: LeafInterleaved, Branch: BranchPlain}},
-		{"seg16k", TreeConfig{Leaf: LeafSegregated, Branch: BranchSegregated, NodeSizeExp: 2}},
+		{"seg16k", TreeConfig{Leaf: LeafSegregated, Branch: BranchSegregated, NodeSize: Node16KiB}},
 		{"bufsfx", TreeConfig{
 			Leaf:         LeafSegregated,
 			Branch:       BranchBuffered,
