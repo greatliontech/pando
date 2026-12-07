@@ -89,14 +89,18 @@ func (db *DB) enqueueFirst(fn func(*Tx) error) error {
 	return db.enqueue(u)
 }
 
-// Update queues fn for the write path and waits for its outcome: fn ran
-// against the serialized write state and its changes are durable — in
-// anchored sync, published, becoming durable at the next Checkpoint or
-// Close — or fn failed (error or panic) and its changes were rolled
-// back; other closures in the same batch are isolated from the
-// failure. Batching is the engine's: closures queued together commit
-// under one fsync. fn must not call Update on the same DB (the write
-// path is single).
+// Update executes fn in a serialized read-write transaction and waits for its
+// commit outcome. Concurrent Update calls group-commit automatically under one
+// durability barrier.
+//
+// In every-commit mode (default), a nil return means fn's changes are durable;
+// in Anchored mode they are published in memory and become durable at the next
+// Checkpoint, CheckpointContext, or Close. If fn returns an error, panics, or
+// triggers a mid-flight mutation error (which poisons the transaction as
+// abort-only even if fn subsequently returns nil), fn's changes roll back
+// cleanly without affecting other updates in the same batch (panics are
+// re-raised to the caller after rollback). fn must not call Update, Checkpoint,
+// or Close on the same DB.
 func (db *DB) Update(fn func(*Tx) error) error {
 	if db.p.ReadOnly() {
 		return db.checkWritable()
@@ -106,14 +110,13 @@ func (db *DB) Update(fn func(*Tx) error) error {
 	return db.enqueue(u)
 }
 
-// UpdateContext is Update honoring ctx prior to closure execution: if ctx
-// is already done on entry, cancels while waiting for a saturated write
-// queue, or cancels while queued before fn begins (including while waiting
-// for <path>.lock's cross-process writer grant), fn is never called and
-// ctx.Err() is returned (with ErrClosed, ErrFaulted, and ErrReadOnly taking
-// precedence on closed, faulted, or read-only handles). Once fn begins
-// executing, UpdateContext waits for the batch outcome so a committed
-// transaction is never reported as canceled.
+// UpdateContext is like Update, honoring ctx before fn starts executing: if
+// ctx is already done on entry, cancels while waiting for a full write queue,
+// or cancels while waiting to execute (including waiting for <path>.lock in
+// CrossProcess mode), fn is never called and ctx.Err() is returned (with
+// ErrClosed, ErrFaulted, and ErrReadOnly taking precedence). Once fn starts
+// running, UpdateContext waits for the batch outcome so a committed transaction
+// is never reported as canceled.
 func (db *DB) UpdateContext(ctx context.Context, fn func(*Tx) error) error {
 	if ctx == nil || ctx.Done() == nil {
 		return db.Update(fn)
@@ -210,17 +213,14 @@ func (db *DB) enqueue(u *update) error {
 	return err
 }
 
-// UpdateScoped is Update with a declared write scope: fn may read any
-// tree but write only the named ones — an out-of-scope write returns
-// ErrOutOfScope to the closure, and creating or dropping a tree
-// requires its name in the scope. Closures whose scopes share no tree
-// may apply concurrently within one batch; the published state is
-// always equivalent to applying the batch serially in arrival order,
-// and closures with intersecting scopes (or any unscoped Update in
-// the batch) keep their relative order. Reads of trees a concurrent
-// closure writes see the start-of-batch state. A nil or empty scope
-// declares the empty set — the closure may read anything and write
-// nothing (use Update for the undeclared whole-database scope).
+// UpdateScoped is like Update with an explicit write scope: fn may read any
+// tree but may only mutate, create, or drop trees named in scope (out-of-scope
+// writes return ErrOutOfScope). Closures in the same batch with disjoint scopes
+// may execute in parallel while producing the exact state of serial arrival
+// order; intersecting scopes and unscoped Updates preserve their relative
+// order. Reads of trees written by a concurrent disjoint closure observe
+// start-of-batch state. A nil or empty scope declares a read-only scope (use
+// Update for whole-database write access).
 func (db *DB) UpdateScoped(scope []string, fn func(*Tx) error) error {
 	if db.p.ReadOnly() {
 		return db.checkWritable()
@@ -235,7 +235,7 @@ func (db *DB) UpdateScoped(scope []string, fn func(*Tx) error) error {
 	return db.enqueue(u)
 }
 
-// UpdateScopedContext is UpdateScoped honoring ctx prior to closure
+// UpdateScopedContext is like UpdateScoped, honoring ctx prior to closure
 // execution with the same cancellation guarantees as UpdateContext.
 func (db *DB) UpdateScopedContext(ctx context.Context, scope []string, fn func(*Tx) error) error {
 	if ctx == nil || ctx.Done() == nil {
@@ -255,11 +255,9 @@ func (db *DB) UpdateScopedContext(ctx context.Context, scope []string, fn func(*
 	return db.enqueue(u)
 }
 
-// Checkpoint durably anchors every Update that returned success before
-// Checkpoint returned: one barrier pair covering everything since the
-// last anchor. Meaningful in anchored sync (where commits publish in
-// memory); in every-commit sync it is a no-op. Close checkpoints
-// implicitly.
+// Checkpoint durably flushes all commits accepted prior to its return in one
+// barrier pair. Meaningful in Anchored mode (where Update publishes in memory);
+// in every-commit mode it is a no-op. DB.Close checkpoints implicitly.
 func (db *DB) Checkpoint() error {
 	if db.p.ReadOnly() {
 		return db.checkWritable()
@@ -269,12 +267,12 @@ func (db *DB) Checkpoint() error {
 	return db.enqueue(u)
 }
 
-// CheckpointContext is Checkpoint honoring ctx prior to checkpoint execution:
-// if ctx is already done on entry, cancels while waiting for a saturated write
-// queue, or cancels before the checkpoint begins (including while waiting for
-// <path>.lock's cross-process writer grant), ctx.Err() is returned (with
-// ErrClosed, ErrFaulted, and ErrReadOnly taking precedence). Once the
-// checkpoint begins executing, CheckpointContext waits for its outcome.
+// CheckpointContext is like Checkpoint, honoring ctx before the checkpoint
+// begins: if ctx is already done on entry, cancels while waiting for a full
+// write queue, or cancels before checkpointing starts (including waiting for
+// <path>.lock in CrossProcess mode), ctx.Err() is returned (with ErrClosed,
+// ErrFaulted, and ErrReadOnly taking precedence). Once checkpointing starts,
+// CheckpointContext waits for its outcome.
 func (db *DB) CheckpointContext(ctx context.Context) error {
 	if ctx == nil || ctx.Done() == nil {
 		return db.Checkpoint()

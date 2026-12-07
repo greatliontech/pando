@@ -42,49 +42,54 @@ const (
 	// WriteWindowsOff always uses slab pwrite buffers (recommended for
 	// thin-provisioned block devices where fallocate cannot guarantee space).
 	WriteWindowsOff
-	// WriteWindowsOn always uses direct map-write windows regardless of
-	// filesystem type.
+	// WriteWindowsOn uses direct map-write windows where supported (Linux,
+	// unencrypted, single-process file stores) regardless of filesystem type;
+	// encrypted, CrossProcess, Memory, and non-Linux stores always use slab
+	// writes.
 	WriteWindowsOn
 )
 
 // CrossProcessOptions configures opt-in local cross-process coordination
-// (1 writer + N readers) via a disposable <path>.lock sidecar
-// (REQ-core-cross-process). Nil on Options keeps exclusive single-process
-// mode at zero memory, atomic, or sidecar cost.
+// (1 writer + N readers) via a disposable <path>.lock sidecar. A nil pointer on
+// Options selects exclusive single-process mode with zero coordination
+// overhead.
 type CrossProcessOptions struct {
 	// MaxReaders bounds concurrent cross-process View and Snapshot pins
-	// across all open handles (default 4096).
+	// across all open handles (default 4096; maximum 1<<20).
 	MaxReaders int
-	// RetryInterval sets the exclusive writer-lock poll cadence when
-	// another process holds a write batch (default 50ms).
+	// RetryInterval sets the upper bound for exclusive writer-lock polling
+	// when another process holds a write batch (default 50ms).
 	RetryInterval time.Duration
 }
 
-// Options configures Open and Create. The zero value is ready to use.
+// Options configures Open, Create, and OpenOrCreate. The zero value opens a
+// single-process, checksummed, every-commit-durable database with default
+// settings.
 type Options struct {
-	// MaxSize bounds the mapping reservation (default 1 TiB; virtual
-	// address space is the only cost).
+	// MaxSize bounds the store's virtual mapping reservation and maximum file
+	// size. Defaults to 1 TiB for file-backed stores and 64 GiB when Memory is
+	// true. Virtual address space is the only upfront cost; reopening with a
+	// larger MaxSize allows further growth.
 	MaxSize int64
-	// NoChecksums disables page digests at creation. Checksums are on by
-	// default; reopening adopts the file's setting. Ignored when
-	// EncryptionKey is set (XAES-256-GCM authenticates all frames and runs).
+	// NoChecksums disables page and overflow digests when creating a store.
+	// Checksums are enabled by default; reopening adopts the store's persisted
+	// setting. Ignored when EncryptionKey is set (XAES-256-GCM authenticates
+	// all frames and overflow runs).
 	NoChecksums bool
 	// EncryptionKey enables store-level C2SP XAES-256-GCM encryption-at-rest
 	// when non-empty. Must be empty (unencrypted) or exactly 32 bytes; any
-	// other length, or opening an encrypted store without its matching key
-	// (or an unencrypted store with a key), fails with ErrInvalidKey.
+	// other length, opening an encrypted store with a missing or wrong key, or
+	// supplying a key for an unencrypted store fails with ErrInvalidKey.
 	EncryptionKey []byte
-	// Anchored selects the anchored sync mode: Update returns once its
-	// batch publishes in memory — no barrier per commit — and
-	// Checkpoint (or Close) makes everything since the last anchor
-	// durable in one barrier pair. A crash loses at most the commits
-	// since the last anchor, never consistency. Default: every commit
-	// syncs.
+	// Anchored selects anchored durability: Update returns once its batch is
+	// published in memory (no per-commit sync barrier), and Checkpoint,
+	// CheckpointContext, or Close flushes all commits since the last anchor in
+	// one barrier pair. A crash loses at most un-checkpointed commits and never
+	// corrupts the store. Incompatible with CrossProcess and ReadOnly.
 	Anchored bool
-	// NoFullFsync opts macOS durability barriers down from
-	// fcntl(F_FULLFSYNC) to host-buffer fsync(2) (faster when drive
-	// write-cache power-loss loss is acceptable; ignored on Linux,
-	// FreeBSD, and Windows).
+	// NoFullFsync relaxes macOS durability barriers from fcntl(F_FULLFSYNC) to
+	// fsync(2). Faster when drive write-cache loss on power failure is
+	// acceptable; ignored on Linux, FreeBSD, and Windows.
 	NoFullFsync bool
 	// WriteWindows selects whether bulk loads and large values write through
 	// direct mmap write windows (Linux) or slab pwrite buffers. The default
@@ -92,39 +97,33 @@ type Options struct {
 	// to avoid SIGBUS on out-of-space faults; use WriteWindowsOff on
 	// thin-provisioned storage. Per-open setting (never persisted).
 	WriteWindows WriteWindowPolicy
-	// Maintenance enables the engine-owned background maintenance
-	// loop (sweep on surfaced leaks, compaction steps, periodic
-	// scrubs). Nil = no loop; the per-operation calls remain
-	// available either way.
+	// Maintenance enables an engine-managed background maintenance loop for
+	// leak sweeps, incremental compaction/defragmentation, and periodic scrubs.
+	// Nil disables background maintenance; explicit maintenance methods remain
+	// callable either way. Incompatible with ReadOnly.
 	Maintenance *MaintenanceOptions
-	// Hints are opt-in platform hints on the read mapping — advisory,
-	// silently ignored where the platform, kernel, or build lacks
-	// support; correctness never depends on one landing.
+	// Hints supplies advisory memory-mapping hints on the read mapping. Hints
+	// are silently ignored where unsupported by the OS or kernel.
 	Hints MapHints
-	// CrossProcess enables local cross-process coordination (1 writer +
-	// N readers) via <path>.lock when non-nil; requires every-commit
-	// sync (Anchored == false). Nil (default) locks <path> exclusively
-	// with zero cross-process overhead (REQ-core-cross-process).
+	// CrossProcess enables local cross-process coordination (1 writer + N
+	// readers) via a disposable <path>.lock sidecar when non-nil. Requires
+	// every-commit durability (Anchored == false) and a local filesystem path.
+	// Incompatible with ReadOnly and Memory.
 	CrossProcess *CrossProcessOptions
-	// ReadOnly opens an existing quiescent store in read-only mode
-	// (O_RDONLY / GENERIC_READ) under a shared non-blocking OS lock with
-	// zero sidecars and zero writes, syncs, or truncations, allowing N
-	// concurrent read-only handles (including on 0444 files inside 0555
-	// directories or read-only mounts) while excluding single-process
-	// writers and CrossProcess handles with ErrLocked. Incompatible with
-	// Create, Memory, Anchored, CrossProcess, and Maintenance; mutating
-	// methods on the returned DB return ErrReadOnly (REQ-core-single-open,
-	// REQ-batch-read-only).
+	// ReadOnly opens an existing quiescent store read-only (O_RDONLY /
+	// GENERIC_READ) under a shared OS lock with zero writes, truncations,
+	// syncs, or sidecars. Multiple ReadOnly handles may open the same store
+	// concurrently (including on 0444 files or read-only mounts) while
+	// excluding single-process writers and CrossProcess handles with ErrLocked.
+	// Incompatible with Create, Memory, Anchored, CrossProcess, and
+	// Maintenance; mutating methods return ErrReadOnly.
 	ReadOnly bool
 	// Memory creates an ephemeral, pathless single-process store backed by
-	// anonymous virtual memory with zero filesystem files, locks, or
-	// barriers (REQ-core-memory). Supported by Create and OpenOrCreate
-	// with path == ""; refused by Open (which never creates) and
-	// incompatible with ReadOnly and CrossProcess. When MaxSize == 0,
-	// MaxSize defaults to 64 GiB, committing physical pages lazily on
-	// write, releasing shrunk tail pages back to the OS, and unmapping the
-	// reservation on Close. Snapshot.CloneTo(dstPath) exports any pinned
-	// state to a durable file on disk.
+	// anonymous virtual memory with zero filesystem files, locks, or sync
+	// barriers. Supported by Create and OpenOrCreate with path == ""; refused
+	// by Open and incompatible with ReadOnly and CrossProcess. Physical pages
+	// commit lazily on write and release on shrink or Close. Use
+	// Snapshot.CloneTo to export a pinned state to a file on disk.
 	Memory bool
 
 	// writeQueueCap overrides defaultWriteQueueDepth in tests so DPOR and
@@ -133,25 +132,23 @@ type Options struct {
 	writeQueueCap int
 }
 
-// MapHints are opt-in, advisory memory-mapping hints on the shared read
-// mapping. All are advisory: a platform, kernel, or build without the
-// capability ignores them silently — correctness never depends on a hint
-// landing.
+// MapHints configures advisory OS hints on the store's shared read mapping.
+// Unsupported hints are ignored silently and never affect correctness.
 type MapHints struct {
-	// Populate pages the mapping in up to the recovered high-water mark at
-	// open ahead of first access, trading open latency for fault-free first
-	// reads (the cold-start scan shape).
+	// Populate prefaults mapped pages up to the recovered high-water mark at
+	// Open, trading open latency for fewer page faults on initial reads.
 	Populate bool
-	// Cold advises the mapped pages unlikely-to-be-needed at close, releasing
-	// page-cache pressure early on shutdown.
+	// Cold advises the OS on Close that mapped pages are unlikely to be needed
+	// again soon, releasing page-cache pressure early.
 	Cold bool
-	// Prefetch advises large extent runs (runs of at least four units) before
-	// they are read.
+	// Prefetch advises the OS ahead of reading large overflow runs (at least
+	// four 4 KiB units).
 	Prefetch bool
 }
 
-// DB is one open database: many concurrent snapshot readers, one
-// serialized write path with group commit.
+// DB is an open pando database handle safe for concurrent use by multiple
+// goroutines: concurrent snapshot readers do not block writers, and concurrent
+// updates group-commit through a single serialized write path.
 type DB struct {
 	p         *pager.Pager
 	committed atomic.Pointer[pager.Snap]
@@ -236,19 +233,11 @@ type DB struct {
 	partGroups     [][]*update
 }
 
-// Open opens the existing store at path. A missing path is refused
-// with an error wrapping fs.ErrNotExist — Open never creates a store;
-// Create and OpenOrCreate do, and a store being created is absent from
-// its path until installed — and a file that is not a store with
-// ErrCorrupt. Default single-process opens (!Options.ReadOnly &&
-// Options.CrossProcess == nil) take an exclusive OS lock on the store
-// file; Options.ReadOnly opens take a shared OS lock with zero sidecars
-// or writes (excluding writers and CrossProcess coordinators); and
-// Options.CrossProcess != nil opens take a shared OS lock coordinated
-// via <path>.lock (excluding single-process writers and ReadOnly
-// handles). Any incompatible lock refuses with ErrLocked, and a store
-// file that cannot be locked at all refuses with a wrapped error before
-// anything reads or writes the file.
+// Open opens an existing store at path. It never creates a file: a missing path
+// fails with an error wrapping fs.ErrNotExist, an incompatible OS lock fails
+// with ErrLocked, a mismatched encryption key fails with ErrInvalidKey, and an
+// invalid or damaged store fails with ErrCorrupt. Options.Memory is rejected by
+// Open; use Create or OpenOrCreate for in-memory stores.
 func Open(path string, opt Options) (*DB, error) {
 	return openWithVFS(path, opt, nil)
 }
@@ -273,14 +262,12 @@ func openWithVFS(path string, opt Options, vfs pager.VFS) (*DB, error) {
 
 const openOrCreateMaxRetries = 8
 
-// OpenOrCreate creates and initializes an in-memory store via
-// Create(path, opt, init) when Options.Memory is set (requiring path == ""),
-// and otherwise opens an existing store at path without calling init when Open
-// succeeds, creates and initializes a new store via Create(path, opt, init)
-// when path is absent (fs.ErrNotExist; refusing with ErrReadOnly if
-// Options.ReadOnly is set), and falls back to Open(path, opt) without calling
-// init again if a concurrent creator wins Install (fs.ErrExist), bounding
-// retries if path is concurrently unlinked (REQ-core-open-or-create).
+// OpenOrCreate opens an existing store at path without calling init, or creates
+// and initializes a new store via Create(path, opt, init) if path does not
+// exist. If a concurrent opener creates the store first, OpenOrCreate opens the
+// newly installed store without calling init again. init may be nil. When
+// Options.Memory is set (requiring path == ""), OpenOrCreate delegates directly
+// to Create.
 func OpenOrCreate(path string, opt Options, init func(*Tx) error) (*DB, error) {
 	if opt.Memory {
 		return Create(path, opt, init)
@@ -316,14 +303,17 @@ func OpenOrCreate(path string, opt Options, init func(*Tx) error) (*DB, error) {
 	return nil, fmt.Errorf("pando: OpenOrCreate %s exceeded concurrent unlink retries: %w", path, lastErr)
 }
 
-// Create makes a fresh store and returns it open: when Options.Memory is set
-// (requiring path == ""), it builds an ephemeral anonymous-VM store
-// (REQ-core-memory); otherwise a path that exists, whatever it holds, is
-// refused with an error wrapping fs.ErrExist before anything is written, the
-// file is built under a temporary name beside path — created exclusively,
-// locked before any byte — init is run as the store's first committed Update
-// and made durable (anchored sync checkpoints it), and only then installed at
-// path via exclusive rename and directory barrier (REQ-core-create).
+// Create builds a fresh store and returns it open. init (if non-nil) runs as
+// commit 1 to create initial trees and seed data before the store becomes
+// visible.
+//
+// For file-backed stores, Create fails with an error wrapping fs.ErrExist if
+// path already exists; otherwise it builds and syncs the initial commit in a
+// temporary sibling file and atomically installs it at path via non-replacing
+// rename. If init or installation fails, no file is left at path.
+//
+// When Options.Memory is true (requiring path == ""), Create builds an
+// ephemeral anonymous virtual-memory store with no filesystem artifacts.
 func Create(path string, opt Options, init func(*Tx) error) (*DB, error) {
 	return createWithVFS(path, opt, nil, init)
 }
@@ -494,8 +484,15 @@ func (db *DB) startLoop(opt Options) {
 	}
 }
 
-// Close shuts the write path down and closes the file. In-flight
-// updates finish; queued ones that lost the race fail with ErrClosed.
+// Close shuts down the database, flushing any un-anchored commits in Anchored
+// mode, stopping background maintenance, and releasing locks and memory
+// mappings.
+//
+// In-flight updates and views finish normally; queued updates that do not start
+// fail with ErrClosed. Close blocks until every open Snapshot on this DB has
+// been closed — a leaked Snapshot will cause Close to block indefinitely. Do
+// not call Close from inside a View, Update, or Snapshot.View closure. Calling
+// Close more than once returns ErrClosed.
 func (db *DB) Close() error {
 	if !db.gate.shut(func() {
 		close(db.waitClose)
@@ -517,9 +514,10 @@ func (db *DB) Close() error {
 	return translateErr(db.p.Close())
 }
 
-// View runs fn over a read-only snapshot of the latest committed state.
-// Borrowed slices returned by reads are valid until fn returns; Close
-// waits for live Views before unmapping. fn must not call Close.
+// View runs fn over a consistent read-only snapshot of the latest committed
+// state. Borrowed value slices returned by Tree.Get and Cursor.Value are
+// read-only and valid only until fn returns; do not modify them, and copy if
+// needed longer. fn must not call DB.Close.
 func (db *DB) View(fn func(*Tx) error) error {
 	mu, gidx, ok := db.gate.enter()
 	if !ok {
@@ -592,12 +590,11 @@ func (db *DB) waitCommitAbortErr(fallback error) error {
 	return translateErr(fallback)
 }
 
-// WaitCommit returns (currentSeq, nil) immediately when the latest committed
-// sequence already exceeds afterSeq, or blocks until a commit advances Seq >
-// afterSeq, ctx is canceled (ctx.Err()), the barrier fault latch trips
-// (ErrFaulted), or DB.Close begins (ErrClosed) (REQ-core-commit-seq-and-wait).
-// In single-process mode, unwaited commits pay zero allocations and zero atomic
-// RMW operations.
+// WaitCommit returns (currentSeq, nil) immediately if the latest committed
+// sequence already exceeds afterSeq, or blocks until a commit advances
+// Seq > afterSeq, ctx is canceled (returning ctx.Err()), the handle latches on
+// a barrier fault (ErrFaulted), or DB.Close begins (ErrClosed). Works in both
+// single-process and CrossProcess modes.
 func (db *DB) WaitCommit(ctx context.Context, afterSeq uint64) (uint64, error) {
 	if ctx == nil {
 		ctx = context.Background()

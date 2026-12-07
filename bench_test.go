@@ -1158,7 +1158,7 @@ func BenchmarkMemoryStore(b *testing.B) {
 }
 
 // BenchmarkMultiTreeAndSnapshotView measures Tx.Tree handle reuse and catalog
-// lookup across 1 tree (open0 fast slot), 7 trees (ocifs's exact tree count),
+// lookup across 1 tree (open0 fast slot), 7 trees (typical bookkeeping schema),
 // 16 trees (openRest + catalog.entries slice), and 36 trees (tx.open +
 // catalog.m persistent CHAMP map) on DB.View, single-process Snapshot.View,
 // and anchored DB.Update.

@@ -5,18 +5,16 @@ import (
 	"github.com/greatliontech/pando/internal/pager"
 )
 
-// CloneTo writes a store file at path holding exactly the state this
-// snapshot pins (REQ-core-clone): the pinned meta as the image's slot
-// and every unit the state reaches — the registry, every tree's node
-// frames, sidecar chains and extent runs — byte-identical at the same
-// unit id, each frame and run verified against its digest as it is
-// read, so a rotten source refuses with ErrCorrupt and leaves nothing
-// at the path. The path must not exist (fs.ErrExist otherwise); the
-// image lands whole or not at all under the creation discipline.
-// Writers, other snapshots and maintenance continue on the source
-// throughout. Opening the image yields a store observably identical
-// to a View of this snapshot; the units the state does not reach are
-// holes the image's first leak sweep returns to its pool.
+// CloneTo writes a standalone, consistent sparse store file at path holding
+// the exact database state pinned by this snapshot while concurrent readers,
+// writers, and maintenance continue undisturbed on the source DB.
+//
+// path must not already exist (returns an error wrapping fs.ErrExist
+// otherwise). Every copied page and overflow run is re-verified against its
+// checksum or AEAD tag during the copy; corruption aborts with ErrCorrupt and
+// leaves path absent. Works from any source durability mode or an in-memory
+// store (Options.Memory). Encrypted clones require the same EncryptionKey when
+// opened.
 func (sn *Snapshot) CloneTo(path string) error {
 	if !sn.gate.enter() {
 		return ErrSnapshotClosed

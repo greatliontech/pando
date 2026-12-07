@@ -76,12 +76,11 @@ func dnsCorpus(n int) Corpus {
 	return finish("dns", 0, es)
 }
 
-// hlcCorpus: protodb-shaped MVCC keys — keyspace prefix, collection id,
-// document id, then a bare 12-byte bit-inverted hybrid-logical-clock
-// suffix (complemented wall then complemented logical) so newer versions
-// sort first; the tree declares width 12, no framing. Adjacent versions of
-// one document share almost the whole key; the suffix tail is
-// high-entropy.
+// hlcCorpus: MVCC keys — keyspace prefix, collection id, document id, then a
+// bare 12-byte bit-inverted hybrid-logical-clock suffix (complemented wall then
+// complemented logical) so newer versions sort first; the tree declares width
+// 12, no framing. Adjacent versions of one document share almost the whole key;
+// the suffix tail is high-entropy.
 func hlcCorpus(n int) Corpus {
 	r := rnd(2)
 	const baseWall = uint64(1_700_000_000_000_000_000)

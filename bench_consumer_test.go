@@ -11,26 +11,23 @@ import (
 	"testing"
 )
 
-// Consumer-shaped corpora: the three real consumers' key/value shapes
-// and operation traces, composed over the public engine surface:
-//   - mindns docs/storage-design.md (reversed-label keys, the query
-//     resolution trace);
-//   - protodb docs/specs/engine-interface.md + mvcc.md (version-suffixed
-//     keys, newest-first reads, the raft apply-batch write shape; the
-//     suffix stores the inverted HLC so plain byte order yields
-//     newest-first on a forward seek);
-//   - ocifs docs/specs/store.md (7 bookkeeping trees — refs, layeridx,
-//     mounts, uppers, localimages, ops, gc — under CrossProcess
-//     coordination with multi-layer View assembly, UpdateContext root
-//     publication, and GC mark + DeleteRange + CompactStep).
+// Workload-shaped corpora: three canonical workload families composed over the
+// public engine surface:
+//   - Authoritative DNS (reversed-label keys and full query resolution trace);
+//   - Versioned MVCC storage (version-suffixed keys, newest-first reads, and
+//     batched write-apply shape; the suffix stores a bitwise-inverted HLC so
+//     plain byte order yields newest-first on a forward seek);
+//   - Multi-process local state bookkeeping (7 named trees — refs, layeridx,
+//     mounts, uppers, localimages, ops, gc — under CrossProcess coordination
+//     with multi-tree View assembly, UpdateContext publication, and GC mark +
+//     DeleteRange + CompactStep).
 
-// --- mindns corpus -----------------------------------------------------
+// --- DNS corpus --------------------------------------------------------
 //
-// Key form (storage-design.md): reversed_labels | 0x00 | class(2) |
-// type(2) — labels TLD-first with 0xFF separators, numeric type codes.
-// Fixed seeds throughout and bounded probe sets (4096 query
-// descriptors over the corpus) make these warm-cache floors — the
-// numbers price the engine's steady serving path, not cold starts.
+// Key form: reversed_labels | 0x00 | class(2) | type(2) — labels TLD-first
+// with 0xFF separators and numeric type codes. Fixed seeds throughout and
+// bounded probe sets (4096 query descriptors over the corpus) measure warm
+// steady-state serving paths rather than cold starts.
 
 func dnsTypeCode(rtype string) uint16 {
 	switch rtype {
@@ -230,14 +227,12 @@ func dnsBuildQueries(rng *rand.Rand, nHosts, n int) []dnsQuery {
 	return qs
 }
 
-// BenchmarkDNS: the mindns operation set on its corpus.
-//   - query: the FULL resolution trace per op (storage-design.md
-//     §Query Resolution): the ancestor walk's delegation/DNAME checks
-//     per ancestor, the direct lookup, the miss path's existence check
-//     and wildcard walk, and the DNSSEC fraction's adjacent-name
-//     cursor steps — all inside one snapshot, the per-query pin shape.
-//   - get: the weighted point lookup alone (the cache-hit floor).
-//   - axfr: the full-zone forward scan (zone transfer serve).
+// BenchmarkDNS exercises an authoritative DNS workload on the reversed-label corpus:
+//   - query: full query-resolution trace per op (ancestor delegation/DNAME checks,
+//     direct lookup, miss existence check and wildcard walk, and DNSSEC adjacent-name
+//     cursor steps) inside one snapshot;
+//   - get: weighted point lookup alone (cache-hit floor);
+//   - axfr: full-zone forward scan (zone transfer serve).
 //
 //gofresh:pure
 func BenchmarkDNS(b *testing.B) {
@@ -337,20 +332,14 @@ func BenchmarkDNS(b *testing.B) {
 	})
 }
 
-// --- protodb corpus ----------------------------------------------------
+// --- MVCC corpus -------------------------------------------------------
 
-// pdbKey is K ∥ 0x00 ∥ inverted-HLC(12): the version suffix stores
-// the bitwise complement so plain byte order reads newest-first on a
-// forward seek (protodb's pando adapter shape; its Pebble adapter
-// gets the same order from a reversed suffix comparer instead).
-// The pando-adapter key form is K ∥ bare 12-byte inverted HLC
-// (complemented wall, complemented logical): under the engine's
-// declared per-tree suffix width, protodb's 0x00-sentinel +
-// 0x0d-length framing is Pebble-specific dead structure and drops
-// (its substrate audit's own finding — the framing exists solely so
-// Pebble's Split can recover the suffix boundary from key bytes).
-// A bare prefix sorts before any suffixed key, so SeekGE(K) lands on
-// K's newest version with no separator byte.
+// pdbKey encodes logical_key || inverted-HLC(12): storing the bitwise
+// complement of the 12-byte hybrid logical clock (complemented wall,
+// complemented logical) makes plain byte order yield newest-first on a
+// forward seek. Because the tree declares SuffixWidth: 12, no extra
+// sentinel or length framing is needed: a bare logical prefix sorts before
+// any suffixed key, so SeekGE(prefix) lands on the newest version directly.
 func pdbKey(buf []byte, logical uint32, hlc uint64) []byte {
 	const hexDigits = "0123456789abcdef"
 	buf = append(buf[:0], "acct/"...)
@@ -383,14 +372,12 @@ func pdbConfigs() [4]pdbConfig {
 	}
 }
 
-// BenchmarkProtodbApply: the raft apply-batch write shape — one
-// Update per committed batch, each writing entries new versions of
-// scattered logical keys with a serialized-message payload. Reports
-// per-entry cost; the flush-policy matrix is the per-tree defaults
-// determination for write-heavy MVCC keyspaces.
+// BenchmarkMVCCApply exercises the batched MVCC apply write shape — one
+// Update per committed batch, each writing new versions of scattered logical
+// keys with a serialized-message payload across plain and buffered trees.
 //
 //gofresh:pure
-func BenchmarkProtodbApply(b *testing.B) {
+func BenchmarkMVCCApply(b *testing.B) {
 	const entriesPerBatch = 32
 	const keySpace = 100000
 	for _, mode := range []struct {
@@ -479,15 +466,12 @@ func BenchmarkProtodbApply(b *testing.B) {
 	}
 }
 
-// BenchmarkProtodbRead: the newest-version point read — a forward
-// SeekGE on the logical-key prefix lands on the newest version
-// (inverted-HLC suffix), mvcc.md's single-visit read. Measured over a
-// version-churned tree in the same flush-policy matrix (buffered
-// lookups pay the message-run probe; the fence variant prices its
-// discount).
+// BenchmarkMVCCRead measures newest-version point reads — a forward SeekGE on
+// the logical-key prefix landing on the newest inverted-HLC version across
+// plain and buffered flush policies.
 //
 //gofresh:pure
-func BenchmarkProtodbRead(b *testing.B) {
+func BenchmarkMVCCRead(b *testing.B) {
 	const keySpace = 20000
 	const versions = 6
 	for _, pc := range pdbConfigs() {
@@ -546,14 +530,12 @@ func BenchmarkProtodbRead(b *testing.B) {
 	}
 }
 
-// BenchmarkProtodbReverse: the WithReverse scan shape — one SeekLT
-// then a descending run of Prev steps per op, over the same
-// version-churned matrix as BenchmarkProtodbRead. The buffered
-// backward step is the merge cursor's incremental in-leaf form; this bench
-// prices it against the plain tree.
+// BenchmarkMVCCReverse measures reverse cursor scans — one SeekLT followed by
+// a descending run of Prev steps per op over the same version-churned matrix
+// as BenchmarkMVCCRead.
 //
 //gofresh:pure
-func BenchmarkProtodbReverse(b *testing.B) {
+func BenchmarkMVCCReverse(b *testing.B) {
 	const keySpace = 20000
 	const versions = 6
 	const steps = 16
@@ -628,11 +610,11 @@ func BenchmarkProtodbReverse(b *testing.B) {
 	}
 }
 
-// --- ocifs bookkeeping corpus ------------------------------------------
+// --- multi-tree bookkeeping corpus -------------------------------------
 //
-// Workload family 3 from docs/specs/overview.md: 7 named trees matching
-// ocifs's bookkeeping schema (refs, layeridx, mounts, uppers, localimages,
-// ops, gc) opened under CrossProcess coordination:
+// Workload family 3 from docs/specs/overview.md: 7 named bookkeeping trees
+// (refs, layeridx, mounts, uppers, localimages, ops, gc) opened under
+// CrossProcess coordination:
 //   - mount-assemble-view: single DB.View reading a tag from refs, a mount
 //     record from mounts, and 12 layer-index offsets from layeridx;
 //   - publish-root-update: DB.UpdateContext checking gc's condemned prefix
@@ -641,7 +623,7 @@ func BenchmarkProtodbReverse(b *testing.B) {
 //     condemned batch DeleteRange in gc + layeridx, and cadenced CompactStep.
 //
 //gofresh:pure
-func BenchmarkOCIFSBookkeeping(b *testing.B) {
+func BenchmarkMultiTreeBookkeeping(b *testing.B) {
 	const nImages = 128
 	const layersPerImg = 12
 	dir := benchDir(b)

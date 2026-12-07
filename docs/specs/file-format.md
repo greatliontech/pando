@@ -1,6 +1,6 @@
 # File head, node page, and overflow formats
 
-This spec defines the on-disk wire format of the database file head, registry records, fixed 4 KiB allocation units, per-tree node geometry, leaf and branch encodings, B-epsilon message buffers, per-page suffix bounds, and key/value overflow runs. Retired-page-log segments and reclamation rules live in `reclamation.md`. Historical layout benchmark spikes are recoverable via `git log --all -- spike/`.
+This spec defines the on-disk wire format of the database file head, registry records, fixed 4 KiB allocation units, per-tree node geometry, leaf and branch encodings, B-epsilon message buffers, per-page suffix bounds, and key/value overflow runs. Retired-page-log segments and reclamation rules live in `reclamation.md`.
 
 ## Terminology
 

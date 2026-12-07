@@ -43,11 +43,11 @@ Every tree strategy operates under one unified durability and reclamation plane:
 | Node geometry | `TreeConfig.NodeSize` (`Node4KiB..Node64KiB`, persisted as `NodeSizeExp` `0..4`: `4, 8, 16, 32, or 64 KiB` nodes over fixed `4 KiB` units) |
 
 Declared consumer workload shapes:
-- **`point-versioned`:** scattered logical keys with trailing version suffixes (`SuffixWidth > 0`), newest-version point reads, and logical-key collapse scans (`protodb` primary row trees — unbuffered B+tree).
-- **`scattered-tiny`:** high-entropy small entries (`20–80 B`) under heavy insert/delete fan-out (`protodb` secondary and search index trees — `BranchBuffered` with sidecar chains).
-- **`scattered-ordered`:** high-entropy zero-suffix keys with strict-predecessor (`SeekLT`) and successor (`SeekGE`) probes and zero-copy value borrows (`mindns` NSEC3 trees).
-- **`append-ordered`:** right-edge sequential key arrivals with forward cursor scans (`mindns` IXFR changelogs, monotonic logs).
-- **`read-hot`:** read-dominated trees with localized batch updates and zero-allocation borrowed `View` reads (`mindns` RRset trees).
+- **`point-versioned`:** scattered logical keys with trailing version suffixes (`SuffixWidth > 0`), newest-version point reads, and logical-key collapse scans (MVCC primary row trees — unbuffered B+tree).
+- **`scattered-tiny`:** high-entropy small entries (`20–80 B`) under heavy insert/delete fan-out (secondary and search index trees — `BranchBuffered` with sidecar chains).
+- **`scattered-ordered`:** high-entropy zero-suffix keys with strict-predecessor (`SeekLT`) and successor (`SeekGE`) probes and zero-copy value borrows (DNSSEC NSEC3 trees).
+- **`append-ordered`:** right-edge sequential key arrivals with forward cursor scans (IXFR changelogs, monotonic logs).
+- **`read-hot`:** read-dominated trees with localized batch updates and zero-allocation borrowed `View` reads (DNS RRset trees).
 - **`small-hot`:** shallow (`height <= 2`) metadata/catalog trees (`Plain` branches + `Interleaved` leaves).
 
 Sorted bulk `Load` (`REQ-core-bulk-load`) builds any shape bottom-up at `~1.04×` leaf+branch write-amplification floor before serving normal reads and writes.

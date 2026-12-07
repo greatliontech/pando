@@ -9,10 +9,11 @@ import (
 	"github.com/greatliontech/pando/internal/tree"
 )
 
-// SweepLeaked reclaims leaked units: everything allocated but
-// unreachable from every acquirable state (current, anchor, pinned
-// snapshots), not accounted by the retired-page log, and not meta
-// (REQ-maint-sweep).
+// SweepLeaked scans all acquirable states (current, durable anchor, and live
+// snapshots) and returns any orphaned 4 KiB units — such as space left behind
+// by Tx.DropTreeLenient, Snapshot.CloneTo sparse holes, or quarantined
+// retired-page-log recovery — back to the free pool. Returns the number of
+// reclaimed units, or ErrCorrupt if any reachable page fails verification.
 func (db *DB) SweepLeaked() (int, error) {
 	swept := 0
 	var oldestMarked uint64
@@ -235,25 +236,28 @@ func (db *DB) walkReach(root node.UnitID, r tree.PageReader, w *reachWalk) error
 	return err
 }
 
-// ScrubFault is one fault a scrub surfaced: a digest mismatch
-// (ErrDigest) or a structure the digest accepted that refuses to
-// parse (ErrStructure), each against the page or the run's head that
-// holds it.
+// ScrubFault describes one integrity or structural fault reported by DB.Scrub.
 type ScrubFault struct {
-	Page uint64 // page id, or the run's head; 0 = no page named
-	Err  error
+	Page uint64 // starting 4 KiB unit ID of the damaged page or extent run (0 if not page-specific)
+	Err  error  // error wrapping ErrCorrupt (and ErrDigest or ErrStructure)
 }
 
-// ScrubReport summarizes a scrub pass.
+// ScrubReport summarizes a DB.Scrub verification pass.
 type ScrubReport struct {
-	Units  int // node units verified — a node counts its whole frame run (REQ-maint-scrub)
-	Runs   int // extent runs verified
-	Faults []ScrubFault
+	Units  int          // total 4 KiB node units verified (multi-unit nodes count their full run)
+	Runs   int          // total overflow extent runs verified
+	Faults []ScrubFault // integrity or structural faults discovered; check len(Faults) even when err == nil
 }
 
-// Scrub re-verifies the stored digest and structural validity of every
-// node and extent run reachable from the current committed state,
-// bypassing verification caches (REQ-maint-scrub).
+// Scrub re-verifies the checksum or AEAD authentication tag and structural
+// validity of every node and overflow run reachable from the current committed
+// state, bypassing verification caches.
+//
+// Important: Scrub returns (rep, nil) even when tree pages or non-root registry
+// pages are corrupt; always check len(rep.Faults) > 0 in addition to err != nil.
+// A non-nil err is returned only when the read view cannot be acquired (such
+// as ErrClosed, ErrFaulted, or ErrReadersFull) or when the registry root
+// itself cannot be verified.
 func (db *DB) Scrub() (ScrubReport, error) {
 	var rep ScrubReport
 	err := db.View(func(tx *Tx) error {

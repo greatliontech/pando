@@ -19,11 +19,18 @@ type openTreeSlot struct {
 	h    *Tree
 }
 
-// Tx is one transaction: read-only over a pinned snapshot (View) or the
-// write path's serialized batch state (Update). Not safe for concurrent
-// use. Transactions, tree handles, cursors, and borrowed slices are all
-// valid only until the closure returns — the state is pooled
-// (REQ-batch-handle-lifetime).
+// Tx is a database transaction — read-only inside View and Snapshot.View, or
+// read-write inside Update, UpdateContext, UpdateScoped, UpdateScopedContext,
+// and Create/OpenOrCreate initializers.
+//
+// Tx is not safe for concurrent use. The Tx handle, every Tree and Cursor
+// opened from it, and all borrowed value slices are valid only until the
+// enclosing closure returns. Using a released handle panics (deterministically
+// under -race).
+//
+// In a write transaction, if any mutating call returns a non-nil error
+// mid-flight, Tx becomes abort-only (poisoned) and rolls back even if the
+// closure subsequently returns nil.
 type Tx struct {
 	db        *DB
 	r         tree.PageReader
@@ -370,11 +377,10 @@ func (tx *Tx) poison(err error) error {
 	return err
 }
 
-// Seq reports the transaction's commit sequence (REQ-core-commit-seq-and-wait):
-// the pinned committed Seq (>= 1, matching Snapshot.Seq) in View and
-// Snapshot.View, and the batch's candidate commit Seq (baseSeq + 1, so 1
-// inside Create's initializer; published iff the batch commits) in Update
-// and UpdateScoped.
+// Seq returns the transaction's commit sequence number: the pinned committed
+// sequence (>= 1, matching Snapshot.Seq) in read views, or the batch's
+// candidate commit sequence (baseSeq + 1, so 1 inside Create's initializer;
+// published if and only if the batch commits) in write transactions.
 func (tx *Tx) Seq() uint64 {
 	if tx.db == nil {
 		panic("pando: transaction handle used after closure returned")
@@ -385,7 +391,8 @@ func (tx *Tx) Seq() uint64 {
 	return tx.seq
 }
 
-// Tree opens an existing named tree.
+// Tree opens an existing named tree within tx, returning ErrTreeNotFound if
+// name does not exist.
 func (tx *Tx) Tree(name string) (*Tree, error) {
 	if h, ok := tx.getOpen(name); ok {
 		return h, nil
@@ -405,7 +412,10 @@ func (tx *Tx) Tree(name string) (*Tree, error) {
 	return tx.openHandle(name, &ent, ent.rec.Root), nil
 }
 
-// CreateTree creates a named tree with cfg.
+// CreateTree creates a new named tree with cfg and returns its handle. Returns
+// ErrReadOnly in a read view, ErrOutOfScope if name is outside an UpdateScoped
+// write scope, ErrTreeExists if name already exists, or an error if cfg is
+// invalid.
 func (tx *Tx) CreateTree(name string, cfg TreeConfig) (*Tree, error) {
 	if err := tx.writable("create", name); err != nil {
 		return nil, err
@@ -477,8 +487,10 @@ func (tx *Tx) finishDropTree(name string) error {
 	return nil
 }
 
-// DropTree removes the named tree in this transaction and retires every
-// unit reachable through its page linkage (REQ-reclaim-drop-tree).
+// DropTree deletes the named tree, invalidates any existing Tree and Cursor
+// handles for it in tx, and retires all of its pages for reclamation. Re-verifies
+// every page pointer during the drop and aborts with ErrCorrupt (poisoning tx)
+// if any page fails verification; use DropTreeLenient to drop a damaged tree.
 func (tx *Tx) DropTree(name string) error {
 	if err := tx.writable("drop", name); err != nil {
 		return err
@@ -493,22 +505,25 @@ func (tx *Tx) DropTree(name string) error {
 	return tx.finishDropTree(name)
 }
 
-// DropFault is one fault a lenient drop could not vouch for.
+// DropFault describes one corrupt or unreadable page or extent run skipped by
+// Tx.DropTreeLenient.
 type DropFault struct {
-	Page  uint64
-	Units int
-	Err   error
+	Page  uint64 // starting 4 KiB unit ID of the skipped page or extent run
+	Units int    // number of 4 KiB units skipped
+	Err   error  // verification or structural error encountered
 }
 
-// DropReport is what a lenient drop left to the sweep.
+// DropReport summarizes the damaged pages skipped by Tx.DropTreeLenient and
+// left for DB.SweepLeaked to reclaim.
 type DropReport struct {
 	Faults       []DropFault
 	SkippedUnits int
 }
 
-// DropTreeLenient removes a tree whose strict drop refuses, retiring
-// every verified reachable run once and leaving skipped faults to
-// SweepLeaked (REQ-reclaim-drop-lenient).
+// DropTreeLenient deletes a tree that DropTree refuses due to corruption,
+// retiring every verified page and skipping damaged subtrees. Skipped units
+// are reported in DropReport and reclaimed by a subsequent DB.SweepLeaked
+// (or automatically when Options.Maintenance is enabled).
 func (tx *Tx) DropTreeLenient(name string) (DropReport, error) {
 	var rep DropReport
 	if err := tx.writable("drop", name); err != nil {

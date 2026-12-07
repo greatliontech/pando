@@ -6,20 +6,16 @@ import (
 	"github.com/greatliontech/pando/internal/pager"
 )
 
-// Snapshot is a long-lived pinned read view of one committed state:
-// reads through it observe that state regardless of later commits,
-// and every borrowed slice stays valid until Close. An open snapshot
-// keeps every unit its state references off-limits to reuse and
-// compaction; churn born after the pin recycles normally, so the
-// space cost of holding one is bounded by the pinned state plus its
-// unreclaimed history, not by ongoing writes — still, hold snapshots
-// for as long as needed and no longer. Safe for concurrent use by any
-// number of goroutines, Close included: a View that began before a
-// concurrent Close completes under the pin; Close is idempotent. A
-// View closure must not call this snapshot's Close (the view gate is
-// held shared for the closure's duration and is not upgradeable) nor
-// DB.Close (which waits for every open snapshot) — either composition
-// deadlocks, exactly as an Update closure must not call Update.
+// Snapshot is a long-lived pinned read view of one committed database state.
+// Reads through Snapshot.View and online backups via Snapshot.CloneTo observe
+// that exact state regardless of concurrent or subsequent commits and
+// maintenance.
+//
+// Snapshot is safe for concurrent use by multiple goroutines, including Close.
+// Holding a Snapshot prevents space referenced by the pinned state from being
+// reclaimed or compacted, and DB.Close blocks until all open Snapshots are
+// closed — always close Snapshots promptly when done. Do not call
+// Snapshot.Close or DB.Close from inside a Snapshot.View closure.
 type Snapshot struct {
 	db      *DB
 	s       *pager.Snap
@@ -34,8 +30,10 @@ type Snapshot struct {
 	gate closeGate
 }
 
-// Snapshot pins the newest committed state and returns the handle.
-// Refused, at once, once Close has begun (REQ-reclaim-close-drain).
+// Snapshot pins the latest committed state and returns a Snapshot handle.
+// Fails with ErrClosed once DB.Close has begun, ErrFaulted if the DB has
+// latched, or ErrReadersFull if all CrossProcessOptions.MaxReaders slots are
+// occupied. Always call Snapshot.Close when finished.
 func (db *DB) Snapshot() (*Snapshot, error) {
 	mu, gidx, ok := db.gate.enter()
 	if !ok {
@@ -66,15 +64,14 @@ func (db *DB) Snapshot() (*Snapshot, error) {
 	return &Snapshot{db: db, s: s, stripe: stripe, slotIdx: -1}, nil
 }
 
-// Seq is the commit seq this snapshot pins.
+// Seq returns the commit sequence number pinned by this snapshot.
 func (sn *Snapshot) Seq() uint64 { return sn.s.Seq() }
 
-// View runs fn against the snapshot's state. Borrowed slices obey the
-// usual closure lifetime; the snapshot itself outlives any number of
-// Views until Close. Reads nested inside fn belong on fn's own Tx; a
-// View issued from inside fn once this snapshot's Close is pending
-// returns ErrSnapshotClosed at once rather than deadlocking against
-// it.
+// View runs fn against the snapshot's pinned state. Borrowed value slices
+// returned by Tree.Get and Cursor.Value are read-only and valid only until fn
+// returns; do not modify them, and copy if needed longer. Returns
+// ErrSnapshotClosed once Close has begun. fn must not call Snapshot.Close or
+// DB.Close.
 func (sn *Snapshot) View(fn func(*Tx) error) error {
 	if !sn.gate.enter() {
 		return ErrSnapshotClosed
@@ -90,9 +87,9 @@ func (sn *Snapshot) View(fn func(*Tx) error) error {
 	return translateErr(sn.db.runView(sn.s, fn))
 }
 
-// Close releases the pin, waiting out in-flight Views. Idempotent;
-// after it, Views refuse and the engine's close (and reclamation past
-// this state) may proceed.
+// Close releases the snapshot pin after waiting for any in-flight Views and
+// CloneTo calls to finish. Close is idempotent and always returns nil;
+// subsequent Views and CloneTo calls return ErrSnapshotClosed.
 func (sn *Snapshot) Close() error {
 	// The release runs inside the shut: no View is inside and none can
 	// enter, and a concurrent Close that loses returns only after the

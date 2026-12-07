@@ -112,11 +112,11 @@ func BenchmarkEncryptedViewGet(b *testing.B) {
 	})
 }
 
-// BenchmarkEncryptedProtodbApply measures MVCC batch apply throughput and
+// BenchmarkEncryptedMVCCApply measures MVCC batch apply throughput and
 // allocations on an encrypted store across plain and buffered-sidecar trees.
 //
 //gofresh:pure
-func BenchmarkEncryptedProtodbApply(b *testing.B) {
+func BenchmarkEncryptedMVCCApply(b *testing.B) {
 	key := bytes.Repeat([]byte{0x62}, 32)
 	const entriesPerBatch = 32
 	const keySpace = 50000

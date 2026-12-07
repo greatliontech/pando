@@ -8,15 +8,18 @@ import (
 	"github.com/greatliontech/pando/internal/file"
 )
 
-// MaintenanceOptions configures the engine-owned background loop —
-// off unless set (REQ-maint-loop).
+// MaintenanceOptions configures the engine-owned background maintenance loop
+// enabled via Options.Maintenance.
 type MaintenanceOptions struct {
-	// Interval between maintenance ticks.
+	// Interval is the duration between maintenance ticks (<= 0 defaults to 1m).
 	Interval time.Duration
-	// CompactBudget is the per-tick relocation budget in units
-	// (default 256; negative disables compaction).
+	// CompactBudget is the per-tick relocation budget in 4 KiB units for both
+	// compaction and defragmentation (0 defaults to 256; negative disables both
+	// background compaction and background defragmentation while still allowing
+	// leak sweeps and scrubs).
 	CompactBudget int
-	// ScrubEvery runs a full scrub every n ticks (0 = never).
+	// ScrubEvery runs a full DB.Scrub every n ticks (<= 0 disables background
+	// scrubs).
 	ScrubEvery int
 }
 

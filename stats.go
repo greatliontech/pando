@@ -31,54 +31,57 @@ type dbStats struct {
 	maintErrors               atomic.Uint64
 }
 
-// Stats is a snapshot of the engine's counters. ApplyNanos and
-// SyncNanos split the write path at the apply/publication boundary.
+// Stats is a point-in-time snapshot of database telemetry and counters.
+// Cumulative counters measure activity since this DB handle was opened;
+// gauges (Quarantined, SkippedUnits, OpenPins, PinnedStates, OldestPinnedSeq,
+// WriteBacklog, WriteWaiters, ReclaimBacklogUnits, FrontierUnits) reflect
+// instantaneous state.
 type Stats struct {
-	Commits         uint64 // durable root swaps
-	Batches         uint64 // write batches (>= Commits: all-failed batches publish nothing)
-	ParallelBatches uint64 // batches whose scoped updates partitioned into parallel groups
-	Updates         uint64 // Update closures run
-	UpdateErrors    uint64 // closures that returned an error (rolled back)
-	ApplyNanos      uint64 // time applying closures
-	SyncNanos       uint64 // time in commit I/O (write + fsync + meta)
-	RetiredUnits    uint64 // units handed to reclamation by committed batches
-	ReusedUnits     uint64 // units served from the retired-page log this open
-	Quarantined     uint64 // unsettled retired-page-log truncations seen at open or cross-process sync
-	SkippedUnits    uint64 // units lenient drops left to the sweep
+	Commits         uint64 // committed root swaps
+	Batches         uint64 // write batches executed (>= Commits: all-failed batches publish nothing)
+	ParallelBatches uint64 // batches whose scoped updates partitioned into parallel worker groups
+	Updates         uint64 // Update closures executed
+	UpdateErrors    uint64 // closures that failed, panicked, or rolled back due to transaction poisoning
+	ApplyNanos      uint64 // cumulative nanoseconds spent executing update closures
+	SyncNanos       uint64 // cumulative nanoseconds spent in commit I/O (writes, sync barriers, meta slots)
+	RetiredUnits    uint64 // 4 KiB units retired by committed batches
+	ReusedUnits     uint64 // 4 KiB units served from reclaimed space during this open
+	Quarantined     uint64 // retired-page-log truncations pending SweepLeaked
+	SkippedUnits    uint64 // 4 KiB units skipped by DropTreeLenient pending SweepLeaked
 
-	// Open-snapshot accounting (instantaneous).
-	OpenPins        uint64 // live pins: public Snapshots plus in-flight Views
-	PinnedStates    uint64 // distinct committed states those pins hold
-	OldestPinnedSeq uint64 // oldest pinned commit seq; 0 = nothing pinned
+	// Instantaneous snapshot-pin accounting.
+	OpenPins        uint64 // live pins: open Snapshots plus in-flight Views
+	PinnedStates    uint64 // distinct committed states held by live pins
+	OldestPinnedSeq uint64 // oldest pinned commit sequence (0 when nothing is pinned)
 
-	// Write pressure (REQ-batch-write-pressure) and the reclaim
-	// backlog (REQ-reclaim-backlog).
-	WriteBacklog        uint64 // updates queued or in the applying batch
-	WriteWaiters        uint64 // callers blocked at admission: the saturation edge
-	WriteSlots          uint64 // the write queue's slots
-	ReclaimBacklogUnits uint64 // log-listed units awaiting reuse or release
-	FrontierUnits       uint64 // allocation frontier in units at the last published state
-	MaxSizeUnits        uint64 // mapping bound in units (MaxSize / 4096)
-	WrittenBytes        uint64 // physical bytes written this open (slab/window writes + meta slots)
+	// Instantaneous write-queue pressure and storage frontier gauges.
+	WriteBacklog        uint64 // updates and checkpoints queued or in the currently applying batch
+	WriteWaiters        uint64 // callers currently blocked waiting for a free write-queue slot
+	WriteSlots          uint64 // write queue capacity
+	ReclaimBacklogUnits uint64 // retired 4 KiB units awaiting reuse or tail release
+	FrontierUnits       uint64 // file allocation frontier in 4 KiB units at the last published state
+	MaxSizeUnits        uint64 // configured MaxSize bound in 4 KiB units (MaxSize / UnitSize)
+	WrittenBytes        uint64 // cumulative physical bytes written during this open
 
-	// Per-tree write attribution (this open).
-	TreeUnits         map[string]uint64
-	RegistryUnits     uint64
-	RPLUnits          uint64
-	TreeUnitKinds     map[string]UnitKinds
-	RegistryUnitKinds UnitKinds
+	// Cumulative per-tree write attribution during this open (units allocated,
+	// not live tree size).
+	TreeUnits         map[string]uint64    // cumulative 4 KiB units allocated per named tree
+	RegistryUnits     uint64               // cumulative 4 KiB units allocated by the internal tree registry
+	RPLUnits          uint64               // cumulative 4 KiB units allocated by retired-page-log segments
+	TreeUnitKinds     map[string]UnitKinds // per-tree allocation breakdown by page kind
+	RegistryUnitKinds UnitKinds            // registry allocation breakdown by page kind
 
-	// Maintenance counters (this open).
-	SweptUnits     uint64 // leaked units a sweep re-entered into reclamation
-	ScrubbedUnits  uint64 // node units a scrub re-verified
-	ScrubFaults    uint64 // faults scrubs surfaced
-	RelocatedUnits uint64 // units maintenance relocation vacated
-	ReleasedUnits  uint64 // units released by frontier lowering
-	MaintErrors    uint64 // background-loop operations that failed (REQ-maint-loop-failure)
-	MaintSteps     uint64 // compaction/defrag steps run — loop ticks and explicit calls
-	MaintSkips     uint64 // loop ticks the idle cadences declined
-	MaintTailFree  uint64 // steps whose tail-free probe reported releasable
-	DefragPacked   uint64 // units re-entered contiguous by completed defrag circuits
+	// Cumulative maintenance counters during this open.
+	SweptUnits     uint64 // leaked 4 KiB units reclaimed by SweepLeaked
+	ScrubbedUnits  uint64 // node 4 KiB units verified by Scrub
+	ScrubFaults    uint64 // integrity/structural faults reported by Scrub
+	RelocatedUnits uint64 // 4 KiB units vacated by CompactStep and DefragStep
+	ReleasedUnits  uint64 // 4 KiB units lowered from the allocation frontier (truncating/decommitting once unpinned)
+	MaintErrors    uint64 // background maintenance loop operations that returned an error
+	MaintSteps     uint64 // total compaction and defragmentation steps run
+	MaintSkips     uint64 // background loop ticks skipped by idle cadence or live snapshot pins
+	MaintTailFree  uint64 // compaction steps whose tail probe observed releasable space
+	DefragPacked   uint64 // 4 KiB units coalesced by completed defragmentation circuits
 }
 
 // treeUnitCounter returns the per-tree write-attribution counter for
@@ -97,32 +100,31 @@ func (db *DB) treeUnitCounter(name string) *tree.UnitCounters {
 	return c
 }
 
-// UnitKinds is one tree's write-attribution decomposition
-// (Stats.TreeUnitKinds): units by the node kind produced, with Total()
-// deriving the whole count from the same reading.
+// UnitKinds breaks down cumulative 4 KiB units allocated by page kind
+// (Stats.TreeUnitKinds and Stats.RegistryUnitKinds).
 type UnitKinds struct {
-	Leaf     uint64
-	Branch   uint64 // all branch layouts; a buffered tree's buffer churn lands here
-	Sidecar  uint64
-	Overflow uint64
-	Bulk     uint64
+	Leaf     uint64 // leaf node pages
+	Branch   uint64 // interior branch pages (including buffered branch churn)
+	Sidecar  uint64 // BranchBuffered message-buffer sidecar pages
+	Overflow uint64 // key and value overflow extent runs
+	Bulk     uint64 // pages built by Tree.Load
 }
 
-// Total is the whole attribution count — the sum of the kind columns.
+// Total returns the sum of all page-kind columns.
 func (k UnitKinds) Total() uint64 {
 	return tree.UnitKinds(k).Total()
 }
 
-// WritePressure is the write path's admission state alone
-// (REQ-batch-write-pressure).
+// WritePressure holds instantaneous write-queue admission gauges without
+// allocating maps (see DB.WritePressure).
 type WritePressure struct {
-	Backlog uint64 // updates queued or in the applying batch
-	Waiters uint64 // callers blocked at admission: the saturation edge
-	Slots   uint64 // the queue's slots: the bound each half of Backlog obeys
+	Backlog uint64 // updates and checkpoints queued or currently applying
+	Waiters uint64 // callers blocked waiting for a free queue slot
+	Slots   uint64 // write queue capacity
 }
 
-// WritePressure reads the write path's admission state: three loads,
-// no mutex, no allocation.
+// WritePressure reads the write path's admission state with zero locks and
+// zero allocations. Safe to call during or after DB.Close.
 func (db *DB) WritePressure() WritePressure {
 	return WritePressure{
 		Backlog: uint64(len(db.writeq)) + db.stats.applying.Load(),
@@ -131,7 +133,9 @@ func (db *DB) WritePressure() WritePressure {
 	}
 }
 
-// Stats returns a snapshot of the engine's counters.
+// Stats returns a snapshot of the database's telemetry and counters. Safe to
+// call concurrently and during or after DB.Close (after Close completes, live
+// load gauges read 0 and storage gauges reflect the final committed state).
 func (db *DB) Stats() Stats {
 	pressure := db.WritePressure()
 	pins, states, oldest := db.p.PinStats()

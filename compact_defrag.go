@@ -9,18 +9,24 @@ import (
 	"github.com/greatliontech/pando/internal/tree"
 )
 
-// CompactReport summarizes one compaction step.
+// CompactReport summarizes one DB.CompactStep call.
 type CompactReport struct {
-	Moved    int    // units vacated off the tail this step
-	Done     bool   // every tree finished under the budget
-	Released uint64 // units released by frontier lowering, lifetime
+	Moved    int    // live 4 KiB units relocated off the file tail in this step (may exceed budget for one oversized run)
+	Done     bool   // true when all trees finished within the step budget
+	Released uint64 // cumulative 4 KiB units lowered from the allocation frontier during this open
 }
 
-// CompactStep relocates up to budget live units off the file's tail
-// (the region above highWater-budget) to reclaimed low space, then
-// arms a release: a wholly free tail lowers the allocation frontier
-// and shrinks the file at the next slot-writing commit
-// (REQ-maint-compact).
+// CompactStep advances tail compaction by one step using a relocation budget
+// of up to budget 4 KiB units (budget must be > 0; one single oversized run
+// larger than budget may still be relocated from already-pooled space).
+//
+// Relocation and frontier lowering alternate across steps: one step relocates
+// live units off the file tail and retires them, and a follow-up step drains
+// the retired-page log, checkpoints durably, and lowers the allocation
+// frontier (shrinking the file once no pinned snapshots reference the freed
+// tail). Call repeatedly while rep.Moved > 0 or rep.Released increases (or
+// until Stats.FrontierUnits reaches your target), or enable automatic
+// compaction via Options.Maintenance.
 func (db *DB) CompactStep(budget int) (CompactReport, error) {
 	return db.compactStep(budget, false, false)
 }
@@ -156,14 +162,14 @@ func relocateAll(tx *Tx, names []string, lo, hi node.UnitID, budget int, canAllo
 	return moved, done, nil
 }
 
-// DefragReport is one defragmentation slice's outcome.
+// DefragReport summarizes one DB.DefragStep slice.
 type DefragReport struct {
-	Windows     int      // windows the ACTIVE circuit targets; 0 = no circuit and no pack-worthy window
-	Moved       int      // live units vacated by this slice
-	Packed      int      // units re-entered unified at circuit completion
-	Marked      int      // windows verified wholly reclaimable and ledgered at completion
-	Chosen      []uint64 // window start unit ids, set on the circuit-STARTING slice only
-	CircuitDone bool     // this slice completed the circuit
+	Windows     int      // number of fragmented regions targeted by the active circuit (0 when none needed)
+	Moved       int      // live 4 KiB units vacated from target regions in this slice
+	Packed      int      // 4 KiB units coalesced into contiguous free runs at circuit completion
+	Marked      int      // target regions verified wholly free and packed at completion
+	Chosen      []uint64 // starting unit IDs of target regions (populated on the circuit-starting slice only)
+	CircuitDone bool     // true when this slice finished the active defragmentation circuit
 }
 
 type defragCircuit struct {
@@ -234,8 +240,13 @@ func (c *defragCircuit) wedgeAdvance(moved int, paused []int) bool {
 	return false
 }
 
-// DefragStep advances defragmentation by ONE bounded slice
-// (REQ-maint-defrag).
+// DefragStep advances incremental free-space defragmentation by one bounded
+// slice of up to budget 4 KiB units (budget must be > 0). A defragmentation
+// circuit evacuates live pages from fragmented regions across one or more
+// calls so reclaimed space coalesces into contiguous multi-unit runs for large
+// nodes and overflow extents. Use CompactStep to shrink file size and
+// DefragStep to reduce internal fragmentation (both run automatically when
+// Options.Maintenance is enabled).
 func (db *DB) DefragStep(budget int) (DefragReport, error) {
 	return db.defragStep(budget, false, false)
 }

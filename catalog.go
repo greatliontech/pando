@@ -73,21 +73,39 @@ func (s NodeSize) Bytes() int {
 	return UnitSize << s
 }
 
-// TreeConfig is a tree's per-creation configuration; the zero value is
-// a plain byte-ordered tree with derived defaults.
+// TreeConfig configures a tree at Tx.CreateTree time and is persisted in the
+// database registry. The zero value creates a standard byte-ordered B+tree
+// with LeafInterleaved, BranchPlain, GroupTarget 16, SuffixWidth 0, and
+// Node4KiB nodes.
 type TreeConfig struct {
-	// SuffixWidth declares a fixed-width trailing version suffix; byte
-	// order over the whole key is version order. 0 = no suffix.
+	// SuffixWidth declares a fixed-width trailing version suffix in bytes
+	// (0..65535; 0 disables). When non-zero, keys of equal length sharing the
+	// first len(key)-SuffixWidth bytes belong to the same logical key,
+	// enabling Cursor.NextLogical and per-page suffix pruning via
+	// Cursor.SetSuffixBounds.
 	SuffixWidth int
-	// GroupTarget tunes the leaf restart-group size (default 16).
+	// GroupTarget tunes the leaf prefix-compression restart-group interval
+	// (1..255; 0 defaults to 16). Larger values improve key compression;
+	// smaller values reduce binary-search decode work on point reads.
 	GroupTarget int
-	Leaf        LeafLayout
-	Branch      BranchLayout
+	// Leaf selects the leaf page encoding (LeafInterleaved or LeafSegregated).
+	Leaf LeafLayout
+	// Branch selects the interior branch encoding (BranchPlain,
+	// BranchSegregated, or B-epsilon BranchBuffered).
+	Branch BranchLayout
 
-	// Flush policy — meaningful only with Branch: BranchBuffered.
-	BufferFence  bool
+	// BufferFence enables prefix-fenced flushing on BranchBuffered trees.
+	// Setting BufferFence to true is rejected by CreateTree unless
+	// Branch == BranchBuffered.
+	BufferFence bool
+	// SidecarDepth sets the maximum sidecar buffer chain depth (0..255) per
+	// buffered branch before draining to children. Non-zero values are
+	// rejected by CreateTree unless Branch == BranchBuffered.
 	SidecarDepth uint8
-	Drain        DrainPolicy
+	// Drain selects how a full BranchBuffered message buffer flushes to
+	// children (DrainFull or DrainFullest). Non-zero values (DrainFullest) are
+	// rejected by CreateTree unless Branch == BranchBuffered.
+	Drain DrainPolicy
 
 	// NodeSize selects the tree's node page size (Node4KiB through Node64KiB;
 	// default Node4KiB).
@@ -651,8 +669,10 @@ func (tx *Tx) resolve(name string) (catEntry, error) {
 	return ent, nil
 }
 
-// Trees enumerates, in byte order, the tree names in [lo, hi) from the
-// transaction's own state (REQ-core-tree-enumeration).
+// Trees returns all tree names in half-open [lo, hi) in ascending byte order
+// as seen by tx (reflecting committed state plus tx's own uncommitted creates
+// and drops). A nil lo is unbounded below and a nil hi is unbounded above;
+// pass (nil, nil) to list every tree.
 func (tx *Tx) Trees(lo, hi []byte) ([]string, error) {
 	var names []string
 	err := walkRegistry(tx.reg(), lo, hi, func(name string) error {
