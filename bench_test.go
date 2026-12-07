@@ -1160,7 +1160,7 @@ func BenchmarkMemoryStore(b *testing.B) {
 // BenchmarkMultiTreeAndSnapshotView measures Tx.Tree handle reuse and catalog
 // lookup across 1 tree (open0 fast slot), 7 trees (ocifs's exact tree count),
 // 16 trees (openRest + catalog.entries slice), and 36 trees (tx.open +
-// catalog.m pointer-map overflow) on DB.View, single-process Snapshot.View,
+// catalog.m persistent CHAMP map) on DB.View, single-process Snapshot.View,
 // and anchored DB.Update.
 //
 //gofresh:pure
@@ -1399,4 +1399,248 @@ func BenchmarkUpdateContextAndWaitCommit(b *testing.B) {
 			}
 		}
 	})
+}
+
+// BenchmarkCatalogScale isolates catalog lookup, per-commit advancement,
+// multi-tree batch updates, parallel UpdateScoped folding, and CreateTree /
+// DropTree churn across 16..4096 named trees over an in-memory store.
+//
+//gofresh:pure
+func BenchmarkCatalogScale(b *testing.B) {
+	const nKeys = 64
+	keys := make([][]byte, nKeys)
+	for i := range keys {
+		keys[i] = fmt.Appendf(nil, "ck/%06d", i)
+	}
+	val := bytes.Repeat([]byte{'K'}, 48)
+
+	for _, nTrees := range []int{16, 256, 1024, 4096} {
+		b.Run(fmt.Sprintf("trees=%d", nTrees), func(b *testing.B) {
+			mask := nTrees - 1
+			names := make([]string, nTrees)
+			scopes := make([][]string, nTrees)
+			for i := range names {
+				names[i] = fmt.Sprintf("cat-tree-%05d", i)
+				scopes[i] = []string{names[i]}
+			}
+
+			seedCatalogDB := func(b *testing.B) *DB {
+				b.Helper()
+				db, err := OpenOrCreate("", Options{Memory: true, MaxSize: 1 << 30}, func(tx *Tx) error {
+					for _, name := range names {
+						tr, err := tx.CreateTree(name, TreeConfig{Leaf: LeafSegregated, Branch: BranchSegregated})
+						if err != nil {
+							return err
+						}
+						for _, k := range keys {
+							if err := tr.Put(k, val); err != nil {
+								return err
+							}
+						}
+					}
+					return nil
+				})
+				if err != nil {
+					b.Fatal(err)
+				}
+				b.Cleanup(func() { _ = db.Close() })
+				if err := db.View(func(tx *Tx) error {
+					for _, name := range names {
+						tr, err := tx.Tree(name)
+						if err != nil {
+							return err
+						}
+						if _, ok, err := tr.Get(keys[0]); err != nil || !ok {
+							return fmt.Errorf("warm %s: (%v, %v)", name, ok, err)
+						}
+					}
+					return nil
+				}); err != nil {
+					b.Fatal(err)
+				}
+				return db
+			}
+
+			b.Run("db-view-1", func(b *testing.B) {
+				db := seedCatalogDB(b)
+				b.ReportAllocs()
+				b.ResetTimer()
+				for i := 0; b.Loop(); i++ {
+					name := names[(i*97)&mask]
+					k := keys[i&(nKeys-1)]
+					if err := db.View(func(tx *Tx) error {
+						tr, err := tx.Tree(name)
+						if err != nil {
+							return err
+						}
+						v, ok, err := tr.Get(k)
+						if err != nil || !ok || len(v) == 0 {
+							return fmt.Errorf("get %s: (%d, %v, %v)", name, len(v), ok, err)
+						}
+						return nil
+					}); err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
+
+			b.Run("update-1", func(b *testing.B) {
+				db := seedCatalogDB(b)
+				b.ReportAllocs()
+				b.ResetTimer()
+				for i := 0; b.Loop(); i++ {
+					name := names[(i*97)&mask]
+					k := keys[i&(nKeys-1)]
+					if err := db.Update(func(tx *Tx) error {
+						tr, err := tx.Tree(name)
+						if err != nil {
+							return err
+						}
+						return tr.Put(k, val)
+					}); err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
+
+			b.Run("update-batch8", func(b *testing.B) {
+				db := seedCatalogDB(b)
+				b.ReportAllocs()
+				b.ResetTimer()
+				for i := 0; b.Loop(); i++ {
+					k := keys[i&(nKeys-1)]
+					base := i * 8
+					if err := db.Update(func(tx *Tx) error {
+						for j := 0; j < 8; j++ {
+							tr, err := tx.Tree(names[((base+j)*97)&mask])
+							if err != nil {
+								return err
+							}
+							if err := tr.Put(k, val); err != nil {
+								return err
+							}
+						}
+						return nil
+					}); err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
+
+			b.Run("scoped-parallel-4", func(b *testing.B) {
+				const workers = 4
+				db := seedCatalogDB(b)
+				var roundCh [workers]chan int
+				var doneWg sync.WaitGroup
+				var exitWg sync.WaitGroup
+				for w := 0; w < workers; w++ {
+					roundCh[w] = make(chan int, 1)
+					exitWg.Add(1)
+					go func(w int, ch <-chan int) {
+						defer exitWg.Done()
+						for r := range ch {
+							idx := ((r*workers + w) * 97) & mask
+							k := keys[(r+w)&(nKeys-1)]
+							if err := db.UpdateScoped(scopes[idx], func(tx *Tx) error {
+								tr, err := tx.Tree(names[idx])
+								if err != nil {
+									return err
+								}
+								return tr.Put(k, val)
+							}); err != nil {
+								panic(err)
+							}
+							doneWg.Done()
+						}
+					}(w, roundCh[w])
+				}
+				b.Cleanup(func() {
+					for w := 0; w < workers; w++ {
+						close(roundCh[w])
+					}
+					exitWg.Wait()
+				})
+				b.ReportAllocs()
+				b.ResetTimer()
+				for r := 0; b.Loop(); r++ {
+					doneWg.Add(workers)
+					for w := 0; w < workers; w++ {
+						roundCh[w] <- r
+					}
+					doneWg.Wait()
+					k := keys[r&(nKeys-1)]
+					nProbe := min(nTrees, 36)
+					if err := db.View(func(tx *Tx) error {
+						for p := 0; p < nProbe; p++ {
+							probe := names[((r*workers+workers+p)*97)&mask]
+							tr, err := tx.Tree(probe)
+							if err != nil {
+								return err
+							}
+							if _, ok, err := tr.Get(k); err != nil || !ok {
+								return fmt.Errorf("probe %s: (%v, %v)", probe, ok, err)
+							}
+						}
+						return nil
+					}); err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
+
+			b.Run("create-drop-view", func(b *testing.B) {
+				db := seedCatalogDB(b)
+				const eph = "ephemeral-bench-tree"
+				nProbe := min(nTrees, 36)
+				b.ReportAllocs()
+				b.ResetTimer()
+				for i := 0; b.Loop(); i++ {
+					if err := db.Update(func(tx *Tx) error {
+						tr, err := tx.CreateTree(eph, TreeConfig{Leaf: LeafSegregated, Branch: BranchSegregated})
+						if err != nil {
+							return err
+						}
+						return tr.Put(keys[0], val)
+					}); err != nil {
+						b.Fatal(err)
+					}
+					if err := db.View(func(tx *Tx) error {
+						for p := 0; p < nProbe; p++ {
+							probe := names[((i*36+p)*97)&mask]
+							tr, err := tx.Tree(probe)
+							if err != nil {
+								return err
+							}
+							if _, ok, err := tr.Get(keys[0]); err != nil || !ok {
+								return fmt.Errorf("probeA %s: (%v, %v)", probe, ok, err)
+							}
+						}
+						return nil
+					}); err != nil {
+						b.Fatal(err)
+					}
+					if err := db.Update(func(tx *Tx) error {
+						return tx.DropTree(eph)
+					}); err != nil {
+						b.Fatal(err)
+					}
+					if err := db.View(func(tx *Tx) error {
+						for p := 0; p < nProbe; p++ {
+							probe := names[((i*36+18+p)*97)&mask]
+							tr, err := tx.Tree(probe)
+							if err != nil {
+								return err
+							}
+							if _, ok, err := tr.Get(keys[1]); err != nil || !ok {
+								return fmt.Errorf("probeB %s: (%v, %v)", probe, ok, err)
+							}
+						}
+						return nil
+					}); err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
+		})
+	}
 }

@@ -3,6 +3,7 @@ module github.com/greatliontech/pando
 go 1.27.0
 
 require (
+	github.com/greatliontech/hamt v0.1.2
 	github.com/greatliontech/xaes v0.1.0
 	github.com/zeebo/xxh3 v1.1.0
 	golang.org/x/sys v0.47.0

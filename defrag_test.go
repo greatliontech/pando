@@ -1654,12 +1654,14 @@ func TestCompactAndDefragRollbackStateAndCountersOnFailure(t *testing.T) {
 		if err != nil || rep1.Windows == 0 || rep1.CircuitDone {
 			t.Fatalf("slice 1 on wide registry = (%+v, %v)", rep1, err)
 		}
-		// Drop "t001" so db.catalog is invalidated and subsequent tx.Tree calls must walk the registry leaves.
+		// Drop "t001" (exercising ErrTreeNotFound skip) and clear db.cat so
+		// subsequent tx.Tree calls must walk the registry leaves.
 		if err := db.Update(func(tx *Tx) error {
 			return tx.DropTree("t001")
 		}); err != nil {
 			t.Fatal(err)
 		}
+		db.cat.Store(nil)
 		leaves := registryLeaves(t, db)
 		if len(leaves) < 3 {
 			t.Fatalf("expected >= 3 registry leaves, got %d", len(leaves))

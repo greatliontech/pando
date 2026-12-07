@@ -1,3 +1,5 @@
+github.com/greatliontech/hamt v0.1.2 h1:tGUYGwnJ2BXl7OzSw3xsyOC0n9MczJ6X7SQqNyOSek4=
+github.com/greatliontech/hamt v0.1.2/go.mod h1:R7D8C0jzaYX7nFZQz6HfX4TLDjL1hvzBbIQw+WX9LvI=
 github.com/greatliontech/xaes v0.1.0 h1:60RDo4CyjGOov1s2wkvhUG2LieFngn5lV+s76MWHJi4=
 github.com/greatliontech/xaes v0.1.0/go.mod h1:iTjfViNGxK6WMTYmF9LmfNd/aRUoQIDx3ZxMvwV2d04=
 github.com/klauspost/cpuid/v2 v2.2.10 h1:tBs3QSyvjDyFTq3uoc/9xFpCuOsJQFNPiAhYdw2skhE=

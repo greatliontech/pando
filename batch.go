@@ -700,7 +700,6 @@ func (db *DB) runBatch(batch []*update) {
 	if commitErr != nil {
 		db.p.Abort()
 	} else if tx.anyDirty() || first {
-		pureDataBatch := !(tx.regReady && tx.regState.Dirty()) && len(tx.dropped) == 0 && len(tx.created) == 0
 		commitErr = tx.flushRegistry()
 		retired := uint64(len(db.p.Retired()))
 		t1 := time.Now()
@@ -721,9 +720,7 @@ func (db *DB) runBatch(batch []*update) {
 			db.stats.commits.Add(1)
 			db.stats.retiredUnits.Add(retired)
 			db.stats.reusedUnits.Store(db.p.ReusedUnits())
-			if pureDataBatch {
-				db.advanceCatalog(tx, db.p.Meta().Seq)
-			}
+			db.advanceCatalog(tx, db.p.Meta().Seq)
 			db.p.SnapshotPublish(&db.committed)
 			if tx.skipFaults > 0 {
 				db.recordSkip(db.p.Meta().Seq, tx.skipped)

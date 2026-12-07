@@ -20,7 +20,7 @@ type Tree struct {
 	cursors []*Cursor
 }
 
-func (tx *Tx) openHandle(name string, ent catEntry, root node.UnitID) *Tree {
+func (tx *Tx) openHandle(name string, ent *catEntry, root node.UnitID) *Tree {
 	t := tx.allocTree()
 	if tx.w != nil {
 		ent.writer(t, root, tx.w, tx.db.treeUnitCounter(name))
@@ -29,8 +29,8 @@ func (tx *Tx) openHandle(name string, ent catEntry, root node.UnitID) *Tree {
 	}
 	h := tx.allocHandle()
 	cursors := h.cursors[:0]
-	ent.rec.Root = root
-	*h = Tree{tx: tx, name: name, ent: ent, t: t, cursors: cursors}
+	*h = Tree{tx: tx, name: name, ent: *ent, t: t, cursors: cursors}
+	h.ent.rec.Root = root
 	tx.putOpen(name, h)
 	return h
 }

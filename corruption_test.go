@@ -329,6 +329,8 @@ func TestReadsOverAPageRottedAfterOpenAreAVerdict(t *testing.T) {
 			t.Fatal(err)
 		}
 		// The leaf is verified: the read above went through the cache.
+		// Clear the resolved-entry catalog so tx.Tree reads through the rotted registry leaf.
+		db.cat.Store(nil)
 		rotAt(t, path, leaves[1], 4, []byte{0xFF, 0xFF})
 		err := db.View(func(tx *Tx) error { _, err := tx.Tree(name); return err })
 		verdictIs(t, "a tree looked up through a registry leaf rotted after its verification", err, ErrStructure)

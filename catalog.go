@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"slices"
 
+	"github.com/greatliontech/hamt"
 	"github.com/greatliontech/pando/internal/node"
 	"github.com/greatliontech/pando/internal/pager"
 	"github.com/greatliontech/pando/internal/tree"
@@ -105,65 +106,129 @@ func catEntryEqual(a, b catEntry) bool {
 }
 
 // catalog caches resolved registry entries for one committed state,
-// keyed by commit sequence, keeping the first entry inline so single-tree
-// workloads pay neither slice nor map allocation, using a flat slice for
-// multi-tree stores up to 32 trees, and storing *catEntry pointers when
-// promoted to a map so map buckets stay inline (sizeof(catEntry) > 128)
-// and unchanged entries share their immutable *catEntry across commits.
+// keyed by commit sequence. Tier 0 keeps a single entry inline so
+// single-tree workloads pay zero slice or map allocations; Tier 1 adds a
+// flat slice up to 32 trees; Tier 2 (> 32 trees) promotes exclusively into
+// a persistent 32-way CHAMP map (hamt.Map[string, *catEntry], clearing has0
+// and entries) so commits and concurrent reader fills share unchanged
+// subtrees and immutable *catEntry values in O(log32 T) instead of cloning
+// the full catalog.
 type catalog struct {
 	seq     uint64
 	has0    bool
 	name0   string
 	ent0    catEntry
 	entries []catNamedEntry
-	m       map[string]*catEntry
+	m       hamt.Map[string, *catEntry]
+}
+
+func (cat *catalog) empty() bool {
+	return !cat.has0 && len(cat.entries) == 0 && cat.m.Len() == 0
 }
 
 func (cat *catalog) hasName(name string) bool {
-	if cat.has0 && cat.name0 == name {
-		return true
-	}
-	for i := range cat.entries {
-		if cat.entries[i].name == name {
-			return true
-		}
-	}
-	if len(cat.m) > 0 {
-		_, ok := cat.m[name]
-		return ok
-	}
-	return false
+	return cat.lookup(name) != nil
 }
 
-func (cat *catalog) lookup(name string) (catEntry, bool) {
+func (cat *catalog) lookup(name string) *catEntry {
 	if cat.has0 && cat.name0 == name {
-		return cat.ent0, true
+		return &cat.ent0
+	}
+	return cat.lookupSlow(name)
+}
+
+func (cat *catalog) lookupSlow(name string) *catEntry {
+	for i := range cat.entries {
+		if cat.entries[i].name == name {
+			return &cat.entries[i].ent
+		}
+	}
+	if cat.m.Len() > 0 {
+		p, _ := cat.m.Get(name)
+		return p
+	}
+	return nil
+}
+
+func (cat *catalog) delete(name string) {
+	if cat.m.Len() > 0 {
+		cat.m = cat.m.Delete(name)
+		return
+	}
+	if !cat.has0 {
+		return
+	}
+	if cat.name0 == name {
+		if n := len(cat.entries); n > 0 {
+			last := n - 1
+			cat.name0, cat.ent0 = cat.entries[last].name, cat.entries[last].ent
+			if last == 0 {
+				cat.entries = nil
+			} else {
+				cat.entries[last] = catNamedEntry{}
+				cat.entries = cat.entries[:last]
+			}
+			return
+		}
+		cat.has0, cat.name0, cat.ent0 = false, "", catEntry{}
+		cat.entries = nil
+		return
 	}
 	for i := range cat.entries {
 		if cat.entries[i].name == name {
-			return cat.entries[i].ent, true
+			last := len(cat.entries) - 1
+			cat.entries[i] = cat.entries[last]
+			if last == 0 {
+				cat.entries = nil
+			} else {
+				cat.entries[last] = catNamedEntry{}
+				cat.entries = cat.entries[:last]
+			}
+			return
 		}
 	}
-	if len(cat.m) > 0 {
-		if p, ok := cat.m[name]; ok {
-			return *p, true
+}
+
+func (cat *catalog) promoteWithBatch(tail []catNamedEntry) {
+	base := 0
+	if cat.has0 {
+		base = 1 + len(cat.entries)
+	}
+	slab := make([]catEntry, base+len(tail))
+	b := hamt.NewBuilder[string, *catEntry]()
+	off := 0
+	if cat.has0 {
+		slab[0] = cat.ent0
+		b.Set(cat.name0, &slab[0])
+		off = 1
+		for i := range cat.entries {
+			slab[off] = cat.entries[i].ent
+			b.Set(cat.entries[i].name, &slab[off])
+			off++
 		}
 	}
-	return catEntry{}, false
+	for i := range tail {
+		slab[off] = tail[i].ent
+		b.Set(tail[i].name, &slab[off])
+		off++
+	}
+	cat.m = b.Map()
+	cat.has0, cat.name0, cat.ent0 = false, "", catEntry{}
+	cat.entries = nil
 }
 
 func (cat *catalog) put(name string, ent catEntry, extraCap int) {
-	if !cat.has0 || cat.name0 == name {
-		cat.has0, cat.name0, cat.ent0 = true, name, ent
-		return
-	}
-	if cat.m != nil {
-		if prev, ok := cat.m[name]; ok && catEntryEqual(*prev, ent) {
+	if cat.m.Len() > 0 {
+		if prev, ok := cat.m.Get(name); ok && catEntryEqual(*prev, ent) {
 			return
 		}
 		p := new(catEntry)
 		*p = ent
-		cat.m[name] = p
+		cat.m = cat.m.Set(name, p)
+		return
+	}
+	if !cat.has0 || cat.name0 == name {
+		cat.has0, cat.name0, cat.ent0 = true, name, ent
 		return
 	}
 	for i := range cat.entries {
@@ -179,15 +244,9 @@ func (cat *catalog) put(name string, ent catEntry, extraCap int) {
 		cat.entries = append(cat.entries, catNamedEntry{name: name, ent: ent})
 		return
 	}
-	slab := make([]catEntry, len(cat.entries)+1)
-	cat.m = make(map[string]*catEntry, max(32, len(cat.entries)+extraCap+1))
-	for i, kv := range cat.entries {
-		slab[i] = kv.ent
-		cat.m[kv.name] = &slab[i]
-	}
-	cat.entries = nil
-	slab[len(slab)-1] = ent
-	cat.m[name] = &slab[len(slab)-1]
+	var one [1]catNamedEntry
+	one[0] = catNamedEntry{name: name, ent: ent}
+	cat.promoteWithBatch(one[:])
 }
 
 func cloneCatalogBase(old *catalog, seq uint64, extra int) catalog {
@@ -195,13 +254,12 @@ func cloneCatalogBase(old *catalog, seq uint64, extra int) catalog {
 	if old == nil || old.seq != seq {
 		return next
 	}
+	if old.m.Len() > 0 {
+		next.m = old.m
+		return next
+	}
 	next.has0, next.name0, next.ent0 = old.has0, old.name0, old.ent0
-	if len(old.m) > 0 {
-		next.m = make(map[string]*catEntry, len(old.m)+extra)
-		for k, v := range old.m {
-			next.m[k] = v
-		}
-	} else if len(old.entries) > 0 {
+	if len(old.entries) > 0 {
 		if extra > 0 && len(old.entries)+extra <= catMaxSliceEntries {
 			next.entries = make([]catNamedEntry, len(old.entries), len(old.entries)+extra)
 			copy(next.entries, old.entries)
@@ -213,72 +271,197 @@ func cloneCatalogBase(old *catalog, seq uint64, extra int) catalog {
 }
 
 func (db *DB) publishCatEntry(seq uint64, name string, ent catEntry) {
-	old := db.cat.Load()
-	if old != nil && old.seq > seq {
-		return
+	for {
+		old := db.cat.Load()
+		if old != nil && old.seq > seq {
+			return
+		}
+		if old != nil && old.seq == seq {
+			if prev := old.lookup(name); prev != nil && catEntryEqual(*prev, ent) {
+				return
+			}
+		}
+		var next catalog
+		if old == nil || old.seq != seq || old.empty() {
+			next = catalog{seq: seq, has0: true, name0: name, ent0: ent}
+		} else {
+			next = cloneCatalogBase(old, seq, 1)
+			next.put(name, ent, 1)
+		}
+		if db.cat.CompareAndSwap(old, &next) {
+			return
+		}
 	}
-	if old == nil || old.seq != seq || (!old.has0 && len(old.entries) == 0 && len(old.m) == 0) {
-		db.cat.Store(&catalog{seq: seq, has0: true, name0: name, ent0: ent})
-		return
-	}
-	next := cloneCatalogBase(old, seq, 1)
-	next.put(name, ent, 1)
-	db.cat.Store(&next)
 }
 
 func (db *DB) advanceCatalog(tx *Tx, newSeq uint64) {
-	old := db.cat.Load()
-	if old != nil && old.seq > newSeq {
-		return
-	}
-	if tx.open0 != nil && len(tx.openRest) == 0 && len(tx.open) == 0 &&
-		(old == nil || old.seq != tx.seq || (len(old.entries) == 0 && len(old.m) == 0 && (!old.has0 || old.name0 == tx.open0Name))) {
-		ent := tx.open0.ent
-		ent.rec.Root = tx.open0.t.Root()
-		db.cat.Store(&catalog{seq: newSeq, has0: true, name0: tx.open0Name, ent0: ent})
-		return
-	}
-	extra := 0
-	var next catalog
-	if old != nil && old.seq == tx.seq {
-		if tx.open0 != nil && !old.hasName(tx.open0Name) {
-			extra++
-		}
-		for i := range tx.openRest {
-			if !old.hasName(tx.openRest[i].name) {
-				extra++
-			}
-		}
-		for name := range tx.open {
-			if !old.hasName(name) {
-				extra++
-			}
-		}
-		next = cloneCatalogBase(old, tx.seq, extra)
-	} else {
-		extra = len(tx.openRest) + len(tx.open)
+	singleTree := len(tx.dropped) == 0 && len(tx.folded) == 0 &&
+		tx.open0 != nil && len(tx.openRest) == 0 && len(tx.open) == 0
+	noDelta := len(tx.dropped) == 0 && len(tx.folded) == 0 &&
+		tx.open0 == nil && len(tx.openRest) == 0 && len(tx.open) == 0
+	if !singleTree && !noDelta && len(tx.folded) == 0 {
 		if tx.open0 != nil {
-			extra++
+			ent := tx.open0.ent
+			ent.rec.Root = tx.open0.t.Root()
+			tx.folded = append(tx.folded, catNamedEntry{name: tx.open0Name, ent: ent})
+		}
+		for _, sl := range tx.openRest {
+			ent := sl.h.ent
+			ent.rec.Root = sl.h.t.Root()
+			tx.folded = append(tx.folded, catNamedEntry{name: sl.name, ent: ent})
+		}
+		for name, h := range tx.open {
+			ent := h.ent
+			ent.rec.Root = h.t.Root()
+			tx.folded = append(tx.folded, catNamedEntry{name: name, ent: ent})
 		}
 	}
-	next.seq = newSeq
-	if tx.open0 != nil {
-		ent := tx.open0.ent
-		ent.rec.Root = tx.open0.t.Root()
-		next.put(tx.open0Name, ent, extra)
-	}
-	for _, sl := range tx.openRest {
-		ent := sl.h.ent
-		ent.rec.Root = sl.h.t.Root()
-		next.put(sl.name, ent, extra)
-	}
-	for name, h := range tx.open {
-		ent := h.ent
-		ent.rec.Root = h.t.Root()
-		next.put(name, ent, extra)
-	}
-	if next.has0 || len(next.entries) > 0 || len(next.m) > 0 {
-		db.cat.Store(&next)
+
+	for {
+		old := db.cat.Load()
+		if old != nil && old.seq > newSeq {
+			return
+		}
+		if singleTree {
+			if old == nil || old.seq != tx.seq ||
+				(len(old.entries) == 0 && old.m.Len() == 0 && (!old.has0 || old.name0 == tx.open0Name)) {
+				ent := tx.open0.ent
+				ent.rec.Root = tx.open0.t.Root()
+				if db.cat.CompareAndSwap(old, &catalog{seq: newSeq, has0: true, name0: tx.open0Name, ent0: ent}) {
+					return
+				}
+				continue
+			}
+			if len(tx.folded) == 0 {
+				ent := tx.open0.ent
+				ent.rec.Root = tx.open0.t.Root()
+				tx.folded = append(tx.folded, catNamedEntry{name: tx.open0Name, ent: ent})
+			}
+		} else if noDelta {
+			var next catalog
+			if old != nil && old.seq == tx.seq {
+				next = *old
+			}
+			next.seq = newSeq
+			if db.cat.CompareAndSwap(old, &next) {
+				return
+			}
+			continue
+		}
+
+		upserts := tx.folded
+		if old != nil && old.seq == tx.seq && old.m.Len() > 0 {
+			nDeletes := 0
+			var lastDel string
+			for i, name := range tx.dropped {
+				if slices.Contains(tx.dropped[:i], name) {
+					continue
+				}
+				if _, open := tx.getOpen(name); open {
+					continue
+				}
+				if _, ok := old.m.Get(name); ok {
+					nDeletes++
+					lastDel = name
+				}
+			}
+			changed := tx.catBatch[:0]
+			for i := range upserts {
+				kv := upserts[i]
+				if prev, ok := old.m.Get(kv.name); ok && catEntryEqual(*prev, kv.ent) {
+					continue
+				}
+				changed = append(changed, kv)
+			}
+			tx.catBatch = changed
+
+			next := catalog{seq: newSeq}
+			switch {
+			case nDeletes == 0 && len(changed) == 0:
+				next.m = old.m
+			case nDeletes == 1 && len(changed) == 0:
+				next.m = old.m.Delete(lastDel)
+			case nDeletes == 0 && len(changed) == 1:
+				p := new(catEntry)
+				*p = changed[0].ent
+				next.m = old.m.Set(changed[0].name, p)
+			default:
+				b := old.m.Builder()
+				if nDeletes > 0 {
+					for _, name := range tx.dropped {
+						if _, open := tx.getOpen(name); !open {
+							b.Delete(name)
+						}
+					}
+				}
+				if len(changed) > 0 {
+					slab := make([]catEntry, len(changed))
+					for i := range changed {
+						slab[i] = changed[i].ent
+						b.Set(changed[i].name, &slab[i])
+					}
+				}
+				next.m = b.Map()
+			}
+			if db.cat.CompareAndSwap(old, &next) {
+				return
+			}
+			continue
+		}
+
+		extra := len(upserts)
+		if old != nil && old.seq == tx.seq {
+			extra = 0
+			anyChanged := false
+			for i := range upserts {
+				if prev := old.lookup(upserts[i].name); prev == nil {
+					extra++
+					anyChanged = true
+				} else if !catEntryEqual(*prev, upserts[i].ent) {
+					anyChanged = true
+				}
+			}
+			nDel := 0
+			for i, name := range tx.dropped {
+				if slices.Contains(tx.dropped[:i], name) {
+					continue
+				}
+				if _, open := tx.getOpen(name); !open && old.hasName(name) {
+					nDel++
+				}
+			}
+			if extra == 0 && nDel == 0 && !anyChanged {
+				next := *old
+				next.seq = newSeq
+				if db.cat.CompareAndSwap(old, &next) {
+					return
+				}
+				continue
+			}
+			extra = max(0, extra-nDel)
+		}
+		next := cloneCatalogBase(old, tx.seq, extra)
+		next.seq = newSeq
+		for _, name := range tx.dropped {
+			if _, open := tx.getOpen(name); !open {
+				next.delete(name)
+			}
+		}
+		if next.empty() && len(upserts) > 1+catMaxSliceEntries {
+			next.promoteWithBatch(upserts)
+		} else {
+			for i := range upserts {
+				kv := upserts[i]
+				if next.has0 && len(next.entries) == catMaxSliceEntries && !next.hasName(kv.name) {
+					next.promoteWithBatch(upserts[i:])
+					break
+				}
+				next.put(kv.name, kv.ent, len(upserts)-i)
+			}
+		}
+		if db.cat.CompareAndSwap(old, &next) {
+			return
+		}
 	}
 }
 
@@ -427,11 +610,6 @@ func policyByte(cfg TreeConfig) (byte, error) {
 }
 
 func (tx *Tx) resolve(name string) (catEntry, error) {
-	if cat := tx.db.cat.Load(); cat != nil && cat.seq == tx.seq {
-		if ent, ok := cat.lookup(name); ok {
-			return ent, nil
-		}
-	}
 	raw, ok, err := tx.reg().Get(tx.keyBytes(name))
 	if err != nil {
 		return catEntry{}, err
@@ -443,7 +621,9 @@ func (tx *Tx) resolve(name string) (catEntry, error) {
 	if err != nil {
 		return catEntry{}, err
 	}
-	tx.db.publishCatEntry(tx.seq, name, ent)
+	if !(tx.regReady && tx.regState.Dirty()) {
+		tx.db.publishCatEntry(tx.seq, name, ent)
+	}
 	return ent, nil
 }
 

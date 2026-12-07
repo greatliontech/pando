@@ -11,6 +11,10 @@ invocations {
     args: "-test.timeout=30m"
     plain_witness: true
     dynamic_state_vouches {
+      package: "github.com/greatliontech/hamt"
+      variable: "defaultSeed"
+    }
+    dynamic_state_vouches {
       package: "github.com/zeebo/xxh3"
       variable: "key"
     }
