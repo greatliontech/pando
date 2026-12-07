@@ -2,6 +2,7 @@ package pando
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"os"
 	"runtime"
@@ -23,7 +24,7 @@ func TestCompactEscalatesOversizedRun(t *testing.T) {
 	// Low filler the drop will free, then one value whose extent run
 	// (64KB ~ 16+ pages) exceeds the step budget (8).
 	filler := make([]byte, 3000)
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.CreateTree("fill", TreeConfig{})
 		if err != nil {
 			return err
@@ -43,7 +44,7 @@ func TestCompactEscalatesOversizedRun(t *testing.T) {
 	for i := range big {
 		big[i] = byte(i*7 + i>>8)
 	}
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.CreateTree("t", TreeConfig{})
 		if err != nil {
 			return err
@@ -52,7 +53,7 @@ func TestCompactEscalatesOversizedRun(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.Update(func(tx *Tx) error { return tx.DropTree("fill") }); err != nil {
+	if err := db.Update(context.Background(), func(tx *Tx) error { return tx.DropTree("fill") }); err != nil {
 		t.Fatal(err)
 	}
 	before, err := os.Stat(path)
@@ -62,7 +63,7 @@ func TestCompactEscalatesOversizedRun(t *testing.T) {
 
 	done := false
 	for i := 0; i < 80 && !done; i++ {
-		rep, err := db.CompactStep(8)
+		rep, err := db.CompactStep(context.Background(), 8)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -113,7 +114,7 @@ func TestAccelerationSchedule(t *testing.T) {
 	}
 	defer snap.Close()
 	for i := 0; i < 3; i++ {
-		if err := db.Update(func(tx *Tx) error {
+		if err := db.Update(context.Background(), func(tx *Tx) error {
 			tr, err := tx.Tree("t0")
 			if err != nil {
 				return err
@@ -124,7 +125,7 @@ func TestAccelerationSchedule(t *testing.T) {
 		}
 	}
 	snap.Close()
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.Tree("t0")
 		if err != nil {
 			return err
@@ -135,7 +136,7 @@ func TestAccelerationSchedule(t *testing.T) {
 	}
 
 	// The cadenced step's top reads the latch and arms.
-	if _, err := db.compactStep(64, true, false); err != nil {
+	if _, err := db.compactStep(context.Background(), 64, true, false); err != nil {
 		t.Fatal(err)
 	}
 	if db.sched.accelQuota != maintAccelQuota {
@@ -145,7 +146,7 @@ func TestAccelerationSchedule(t *testing.T) {
 	// An empty chooser stands acceleration down. The loop runs the
 	// base pair accelerated while armed, which is also what carries
 	// the step past the bootstrap start gate to the chooser.
-	if _, err := db.defragStep(64, true, true); err != nil {
+	if _, err := db.defragStep(context.Background(), 64, true, true); err != nil {
 		t.Fatal(err)
 	}
 	if db.sched.accelQuota != 0 {
@@ -175,7 +176,7 @@ func TestAccelerationSchedule(t *testing.T) {
 	// flight, so no stand-down fires and the per-arming quota ALONE
 	// bounds the extras — base pair plus exactly quota extra pairs.
 	big := make([]byte, 3000)
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.CreateTree("frag", TreeConfig{})
 		if err != nil {
 			return err
@@ -189,7 +190,7 @@ func TestAccelerationSchedule(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.Tree("frag")
 		if err != nil {
 			return err
@@ -218,7 +219,7 @@ func TestAccelerationSchedule(t *testing.T) {
 	}
 	// Drive the circuit out so its bar does not outlive the test.
 	for i := 0; i < 400 && db.defrag != nil; i++ {
-		if _, err := db.DefragStep(4); err != nil {
+		if _, err := db.DefragStep(context.Background(), 4); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -232,7 +233,7 @@ func TestDefragRotationStartsWhereRecorded(t *testing.T) {
 	defer db.Close()
 	big := make([]byte, 3000)
 	for ti := 0; ti < 3; ti++ {
-		if err := db.Update(func(tx *Tx) error {
+		if err := db.Update(context.Background(), func(tx *Tx) error {
 			tr, err := tx.CreateTree(fmt.Sprintf("t%d", ti), TreeConfig{})
 			if err != nil {
 				return err
@@ -249,7 +250,7 @@ func TestDefragRotationStartsWhereRecorded(t *testing.T) {
 	}
 	// Strand fragmentation so the chooser has targets: delete every
 	// second key of t0.
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.Tree("t0")
 		if err != nil {
 			return err
@@ -266,7 +267,7 @@ func TestDefragRotationStartsWhereRecorded(t *testing.T) {
 	db.defragRot = 1
 	// A small budget keeps the circuit alive across calls (the visit
 	// bound scales off it), so the in-flight state is observable.
-	rep, err := db.DefragStep(4)
+	rep, err := db.DefragStep(context.Background(), 4)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -284,7 +285,7 @@ func TestDefragRotationStartsWhereRecorded(t *testing.T) {
 	}
 	// Drive to completion so no bar outlives the test.
 	for i := 0; i < 400; i++ {
-		rep, err := db.DefragStep(4)
+		rep, err := db.DefragStep(context.Background(), 4)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -305,7 +306,7 @@ func TestMarklessCircuitStandsAccelerationDown(t *testing.T) {
 	db, _ := openTemp(t, Options{})
 	defer db.Close()
 	big := make([]byte, 3000)
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.CreateTree("victim", TreeConfig{})
 		if err != nil {
 			return err
@@ -321,7 +322,7 @@ func TestMarklessCircuitStandsAccelerationDown(t *testing.T) {
 	}
 	// Strand fragmentation inside victim's page range so the chooser
 	// targets windows still holding its live pages.
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.Tree("victim")
 		if err != nil {
 			return err
@@ -338,7 +339,7 @@ func TestMarklessCircuitStandsAccelerationDown(t *testing.T) {
 	db.sched.accelQuota = maintAccelQuota
 	// Start the circuit (accelerated start skips the bootstrap gate);
 	// a small budget keeps it in flight.
-	if _, err := db.defragStep(4, true, true); err != nil {
+	if _, err := db.defragStep(context.Background(), 4, true, true); err != nil {
 		t.Fatal(err)
 	}
 	if db.defrag == nil {
@@ -356,7 +357,7 @@ func TestMarklessCircuitStandsAccelerationDown(t *testing.T) {
 	db.defrag.windows = []node.UnitRange{{Lo: liveLo, Hi: liveLo + 4}}
 	db.defrag.winSize = 4
 	db.defrag.treeIdx = len(db.defrag.names) + 1
-	rep, err := db.defragStep(4, true, true)
+	rep, err := db.defragStep(context.Background(), 4, true, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -381,7 +382,7 @@ func TestForceCompletionRecordsRotation(t *testing.T) {
 	defer db.Close()
 	big := make([]byte, 3000)
 	for ti := 0; ti < 2; ti++ {
-		if err := db.Update(func(tx *Tx) error {
+		if err := db.Update(context.Background(), func(tx *Tx) error {
 			tr, err := tx.CreateTree(fmt.Sprintf("t%d", ti), TreeConfig{})
 			if err != nil {
 				return err
@@ -396,7 +397,7 @@ func TestForceCompletionRecordsRotation(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.Tree("t0")
 		if err != nil {
 			return err
@@ -413,7 +414,7 @@ func TestForceCompletionRecordsRotation(t *testing.T) {
 
 	// Slice-cap half: white-box the slice counter to the brink; the
 	// next slice force-completes and records base + treeIdx.
-	if _, err := db.DefragStep(4); err != nil {
+	if _, err := db.DefragStep(context.Background(), 4); err != nil {
 		t.Fatal(err)
 	}
 	if db.defrag == nil {
@@ -424,7 +425,7 @@ func TestForceCompletionRecordsRotation(t *testing.T) {
 		t.Fatalf("fixture: first slice advanced past tree 0 (treeIdx %d) — the exact-recording pin needs a pause inside it", db.defrag.treeIdx)
 	}
 	wantBase := db.defrag.base
-	rep, err := db.DefragStep(4)
+	rep, err := db.DefragStep(context.Background(), 4)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -455,7 +456,7 @@ func runMaintTickWithBacklogAfterPairs(t *testing.T, db *DB, opt MaintenanceOpti
 		dn := make(chan struct{})
 		go func() {
 			defer close(dn)
-			_ = db.Update(func(*Tx) error {
+			_ = db.Update(context.Background(), func(*Tx) error {
 				close(st)
 				<-gate
 				return nil
@@ -545,10 +546,10 @@ func runMaintTickWithBacklogAfterPairs(t *testing.T, db *DB, opt MaintenanceOpti
 		fgErrs := make(chan error, 2)
 		submitFG := func(fn func(*Tx) error) {
 			if scoped != nil {
-				fgErrs <- db.UpdateScoped(scoped, fn)
+				fgErrs <- db.UpdateScoped(context.Background(), scoped, fn)
 				return
 			}
-			fgErrs <- db.Update(fn)
+			fgErrs <- db.Update(context.Background(), fn)
 		}
 		go submitFG(func(tx *Tx) error {
 			close(fgStarted)
@@ -626,7 +627,7 @@ func TestMaintTickYieldsAccelerationUnderWriteBacklog(t *testing.T) {
 	// its defrag circuit in flight across all ticks below, plus a
 	// disjoint tree for UpdateScoped foreground writers.
 	big := make([]byte, 3000)
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		if _, err := tx.CreateTree("fg", TreeConfig{}); err != nil {
 			return err
 		}
@@ -643,7 +644,7 @@ func TestMaintTickYieldsAccelerationUnderWriteBacklog(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.Tree("frag")
 		if err != nil {
 			return err
@@ -657,7 +658,7 @@ func TestMaintTickYieldsAccelerationUnderWriteBacklog(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.DefragStep(4); err != nil {
+	if _, err := db.DefragStep(context.Background(), 4); err != nil {
 		t.Fatal(err)
 	}
 	if db.defrag == nil {
@@ -718,7 +719,7 @@ func TestMaintTickYieldsAccelerationUnderWriteBacklog(t *testing.T) {
 	}
 	defer snap.Close()
 	for i := 0; i < 3; i++ {
-		if err := db.UpdateScoped([]string{"fg"}, func(tx *Tx) error {
+		if err := db.UpdateScoped(context.Background(), []string{"fg"}, func(tx *Tx) error {
 			tr, err := tx.Tree("fg")
 			if err != nil {
 				return err
@@ -729,7 +730,7 @@ func TestMaintTickYieldsAccelerationUnderWriteBacklog(t *testing.T) {
 		}
 	}
 	snap.Close()
-	if err := db.UpdateScoped([]string{"fg"}, func(tx *Tx) error {
+	if err := db.UpdateScoped(context.Background(), []string{"fg"}, func(tx *Tx) error {
 		tr, err := tx.Tree("fg")
 		if err != nil {
 			return err
@@ -754,11 +755,11 @@ func TestMaintTickYieldsAccelerationUnderWriteBacklog(t *testing.T) {
 	rel, done := stallCommitter(db)
 	explicitErrs := make(chan error, 2)
 	go func() {
-		_, err := db.CompactStep(4)
+		_, err := db.CompactStep(context.Background(), 4)
 		explicitErrs <- err
 	}()
 	go func() {
-		_, err := db.DefragStep(4)
+		_, err := db.DefragStep(context.Background(), 4)
 		explicitErrs <- err
 	}()
 	for len(db.writeq) < 2 {
@@ -777,7 +778,7 @@ func TestMaintTickYieldsAccelerationUnderWriteBacklog(t *testing.T) {
 
 	// Drain the circuit cleanly before Close.
 	for i := 0; i < 800 && db.defrag != nil; i++ {
-		if _, err := db.DefragStep(4); err != nil {
+		if _, err := db.DefragStep(context.Background(), 4); err != nil {
 			t.Fatal(err)
 		}
 	}

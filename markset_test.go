@@ -1,6 +1,7 @@
 package pando
 
 import (
+	"context"
 	"testing"
 
 	"github.com/greatliontech/pando/internal/file"
@@ -32,7 +33,7 @@ func TestMarkSetBounds(t *testing.T) {
 func TestMarkAcquirableCoversTheMetaRegion(t *testing.T) {
 	db, _ := openTemp(t, Options{})
 	defer db.Close()
-	mark, _, err := db.markAcquirable()
+	mark, _, err := db.markAcquirable(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -59,10 +60,10 @@ func TestMarkAcquirableCoversEveryState(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer sn.Close()
-	if err := db.Update(func(tx *Tx) error { return tx.DropTree("t0") }); err != nil {
+	if err := db.Update(context.Background(), func(tx *Tx) error { return tx.DropTree("t0") }); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.Checkpoint(); err != nil {
+	if err := db.Checkpoint(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	states, err := db.p.MaintStates()
@@ -72,7 +73,7 @@ func TestMarkAcquirableCoversEveryState(t *testing.T) {
 	if len(states) < 3 || states[0].Seq != states[1].Seq || states[2].Seq >= states[0].Seq {
 		t.Fatalf("fixture: states %v, want the published state twice then an older pinned one", seqsOf(states))
 	}
-	mark, _, err := db.markAcquirable()
+	mark, _, err := db.markAcquirable(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -97,7 +98,7 @@ func TestMarkAcquirableCoversEveryState(t *testing.T) {
 }
 
 func (db *DB) markState(m file.Meta, mark *markSet) error {
-	return db.walkReach(node.UnitID(m.Root), db.p, &reachWalk{
+	return db.walkReach(context.Background(), node.UnitID(m.Root), db.p, &reachWalk{
 		mark:   mark,
 		verify: db.committed.Load().ScrubFrame,
 	})

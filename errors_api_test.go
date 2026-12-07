@@ -197,7 +197,7 @@ func TestPublicSentinelErrorsAndTranslation(t *testing.T) {
 	}
 	defer db.Close()
 
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.Tree("items")
 		if err != nil {
 			return err
@@ -221,7 +221,7 @@ func TestPublicSentinelErrorsAndTranslation(t *testing.T) {
 	}
 
 	// End-to-end ErrUnsorted via Tree.Load.
-	err = db.Update(func(tx *Tx) error {
+	err = db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.Tree("items")
 		if err != nil {
 			return err
@@ -330,7 +330,7 @@ func TestCheckpointContextCancellationAndPrecedence(t *testing.T) {
 	}
 
 	// Produce an un-anchored commit in Anchored mode.
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.Tree("t")
 		if err != nil {
 			return err
@@ -347,12 +347,12 @@ func TestCheckpointContextCancellationAndPrecedence(t *testing.T) {
 	// Pre-canceled and expired contexts return ctx.Err() without advancing the anchor.
 	canceledCtx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if err := db.CheckpointContext(canceledCtx); !errors.Is(err, context.Canceled) {
+	if err := db.Checkpoint(canceledCtx); !errors.Is(err, context.Canceled) {
 		t.Fatalf("pre-canceled CheckpointContext = %v, want context.Canceled", err)
 	}
 	dlCtx, dlCancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
 	defer dlCancel()
-	if err := db.CheckpointContext(dlCtx); !errors.Is(err, context.DeadlineExceeded) {
+	if err := db.Checkpoint(dlCtx); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("expired CheckpointContext = %v, want context.DeadlineExceeded", err)
 	}
 	if got := anchorSeq(); got != anchorBefore {
@@ -368,7 +368,7 @@ func TestCheckpointContextCancellationAndPrecedence(t *testing.T) {
 	coRelease := make(chan struct{})
 	coUpdateErr := make(chan error, 1)
 	go func() {
-		coUpdateErr <- db.Update(func(tx *Tx) error {
+		coUpdateErr <- db.Update(context.Background(), func(tx *Tx) error {
 			close(coStarted)
 			<-coRelease
 			tr, err := tx.Tree("t")
@@ -381,7 +381,7 @@ func TestCheckpointContextCancellationAndPrecedence(t *testing.T) {
 	coCtx, coCancel := context.WithCancel(context.Background())
 	coCkptErr := make(chan error, 1)
 	go func() {
-		coCkptErr <- db.CheckpointContext(coCtx)
+		coCkptErr <- db.Checkpoint(coCtx)
 	}()
 	deadline := time.Now().Add(5 * time.Second)
 	for db.WritePressure().Backlog < 3 {
@@ -420,16 +420,16 @@ func TestCheckpointContextCancellationAndPrecedence(t *testing.T) {
 	// advances durable meta seq BEFORE Close.
 	liveCtx, liveCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer liveCancel()
-	if err := db.CheckpointContext(liveCtx); err != nil {
+	if err := db.Checkpoint(liveCtx); err != nil {
 		t.Fatalf("live cancelable CheckpointContext = %v", err)
 	}
 	if got, want := anchorSeq(), db.committed.Load().Seq(); got != want {
 		t.Fatalf("live cancelable CheckpointContext anchor = %d, want committed seq %d", got, want)
 	}
-	if err := db.CheckpointContext(context.Background()); err != nil {
+	if err := db.Checkpoint(context.Background()); err != nil {
 		t.Fatalf("Background CheckpointContext = %v", err)
 	}
-	if err := db.CheckpointContext(nil); err != nil {
+	if err := db.Checkpoint(nil); err != nil {
 		t.Fatalf("nil-ctx CheckpointContext = %v", err)
 	}
 
@@ -444,7 +444,7 @@ func TestCheckpointContextCancellationAndPrecedence(t *testing.T) {
 	defer pLiveCancel()
 	pCancCtx, pCancCancel := context.WithCancel(context.Background())
 	go func() {
-		pErr1 <- db.UpdateScoped([]string{"t"}, func(tx *Tx) error {
+		pErr1 <- db.UpdateScoped(context.Background(), []string{"t"}, func(tx *Tx) error {
 			tr, err := tx.Tree("t")
 			if err != nil {
 				return err
@@ -453,7 +453,7 @@ func TestCheckpointContextCancellationAndPrecedence(t *testing.T) {
 		})
 	}()
 	go func() {
-		pErr2 <- db.UpdateScoped([]string{"t2"}, func(tx *Tx) error {
+		pErr2 <- db.UpdateScoped(context.Background(), []string{"t2"}, func(tx *Tx) error {
 			tr, err := tx.Tree("t2")
 			if err != nil {
 				return err
@@ -461,8 +461,8 @@ func TestCheckpointContextCancellationAndPrecedence(t *testing.T) {
 			return tr.Put([]byte("k2"), []byte("v2"))
 		})
 	}()
-	go func() { cLiveErr <- db.CheckpointContext(pLiveCtx) }()
-	go func() { cCancErr <- db.CheckpointContext(pCancCtx) }()
+	go func() { cLiveErr <- db.Checkpoint(pLiveCtx) }()
+	go func() { cCancErr <- db.Checkpoint(pCancCtx) }()
 	deadline = time.Now().Add(5 * time.Second)
 	for db.WritePressure().Backlog < 5 {
 		if time.Now().After(deadline) {
@@ -474,7 +474,7 @@ func TestCheckpointContextCancellationAndPrecedence(t *testing.T) {
 	// Saturate queue with one more CheckpointContext waiter, then cancel it to check WriteWaiters.
 	satCtx, satCancel := context.WithCancel(context.Background())
 	satErr := make(chan error, 1)
-	go func() { satErr <- db.CheckpointContext(satCtx) }()
+	go func() { satErr <- db.Checkpoint(satCtx) }()
 	deadline = time.Now().Add(5 * time.Second)
 	for db.WritePressure().Waiters < 1 {
 		if time.Now().After(deadline) {
@@ -516,7 +516,7 @@ func TestCheckpointContextCancellationAndPrecedence(t *testing.T) {
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.CheckpointContext(canceledCtx); !errors.Is(err, ErrClosed) {
+	if err := db.Checkpoint(canceledCtx); !errors.Is(err, ErrClosed) {
 		t.Fatalf("closed CheckpointContext(canceled) = %v, want ErrClosed", err)
 	}
 
@@ -526,7 +526,7 @@ func TestCheckpointContextCancellationAndPrecedence(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer ro.Close()
-	if err := ro.CheckpointContext(canceledCtx); !errors.Is(err, ErrReadOnly) {
+	if err := ro.Checkpoint(canceledCtx); !errors.Is(err, ErrReadOnly) {
 		t.Fatalf("ReadOnly CheckpointContext(canceled) = %v, want ErrReadOnly", err)
 	}
 	if err := ro.View(func(tx *Tx) error {
@@ -559,7 +559,7 @@ func TestCheckpointContextCancellationAndPrecedence(t *testing.T) {
 		inClosure, relClosure := make(chan struct{}), make(chan struct{})
 		b1Err := make(chan error, 1)
 		go func() {
-			b1Err <- fdb.Update(func(tx *Tx) error {
+			b1Err <- fdb.Update(context.Background(), func(tx *Tx) error {
 				tr, err := tx.Tree("t")
 				if err != nil {
 					return err
@@ -573,7 +573,7 @@ func TestCheckpointContextCancellationAndPrecedence(t *testing.T) {
 
 		qCtx, qCancel := context.WithCancel(context.Background())
 		qErr := make(chan error, 1)
-		go func() { qErr <- fdb.CheckpointContext(qCtx) }()
+		go func() { qErr <- fdb.Checkpoint(qCtx) }()
 		for fdb.WritePressure().Backlog < 2 {
 			time.Sleep(time.Millisecond)
 		}
@@ -588,7 +588,7 @@ func TestCheckpointContextCancellationAndPrecedence(t *testing.T) {
 		if err := <-qErr; !errors.Is(err, ErrFaulted) {
 			t.Fatalf("queued CheckpointContext behind fault = %v, want ErrFaulted", err)
 		}
-		if err := fdb.CheckpointContext(canceledCtx); !errors.Is(err, ErrFaulted) {
+		if err := fdb.Checkpoint(canceledCtx); !errors.Is(err, ErrFaulted) {
 			t.Fatalf("entry CheckpointContext(canceled) on faulted DB = %v, want ErrFaulted", err)
 		}
 	})
@@ -610,7 +610,7 @@ func TestCheckpointContextCancellationAndPrecedence(t *testing.T) {
 		coCtx, coCancel := context.WithCancel(context.Background())
 		coCkptErr := make(chan error, 1)
 		go func() {
-			coUpErr <- fdb.Update(func(tx *Tx) error {
+			coUpErr <- fdb.Update(context.Background(), func(tx *Tx) error {
 				tr, err := tx.Tree("t")
 				if err != nil {
 					return err
@@ -620,7 +620,7 @@ func TestCheckpointContextCancellationAndPrecedence(t *testing.T) {
 				return tr.Put([]byte("k"), []byte("fault-cobatch"))
 			})
 		}()
-		go func() { coCkptErr <- fdb.CheckpointContext(coCtx) }()
+		go func() { coCkptErr <- fdb.Checkpoint(coCtx) }()
 		for fdb.WritePressure().Backlog < 3 {
 			time.Sleep(time.Millisecond)
 		}
@@ -665,7 +665,7 @@ func TestCheckpointContextCancellationAndPrecedence(t *testing.T) {
 	}()
 	cpCtx, cpCancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
 	defer cpCancel()
-	if err := h2.CheckpointContext(cpCtx); !errors.Is(err, context.DeadlineExceeded) {
+	if err := h2.Checkpoint(cpCtx); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("CrossProcess contended CheckpointContext = %v, want context.DeadlineExceeded", err)
 	}
 }
@@ -693,7 +693,7 @@ func TestPostReleaseTxAndTreeConfigPanic(t *testing.T) {
 	var releasedWriteTx *Tx
 	var releasedWriteTree *Tree
 	var droppedTree *Tree
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.Tree("keep")
 		if err != nil {
 			return err
@@ -826,7 +826,7 @@ func TestWarmWriteCatalogReusesUnitCounters(t *testing.T) {
 			// Write transaction opens t00 and t01 without mutating either tree
 			// (Roots unchanged; registry touched to force commit) so both Tier 1
 			// slice and Tier 2 HAMT check units nil -> non-nil with zero spec delta.
-			if err := db.Update(func(tx *Tx) error {
+			if err := db.Update(context.Background(), func(tx *Tx) error {
 				if _, err := tx.Tree("t00"); err != nil {
 					return err
 				}
@@ -848,7 +848,7 @@ func TestWarmWriteCatalogReusesUnitCounters(t *testing.T) {
 			errCh := make(chan error, len(targets))
 			for _, name := range targets {
 				go func(treeName string) {
-					errCh <- db.UpdateScoped([]string{treeName}, func(tx *Tx) error {
+					errCh <- db.UpdateScoped(context.Background(), []string{treeName}, func(tx *Tx) error {
 						tr, err := tx.Tree(treeName)
 						if err != nil {
 							return err

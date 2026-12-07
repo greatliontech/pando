@@ -2,6 +2,7 @@ package pando
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -47,7 +48,7 @@ func diskRefusalFailsTheBatch(t *testing.T, refuse func(fv *faultVFS, on bool)) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		_, err := tx.CreateTree("t", TreeConfig{})
 		return err
 	}); err != nil {
@@ -58,7 +59,7 @@ func diskRefusalFailsTheBatch(t *testing.T, refuse func(fv *faultVFS, on bool)) 
 	results := make(chan error, 2)
 	for i := 0; i < 2; i++ {
 		go func() {
-			results <- db.Update(func(tx *Tx) error {
+			results <- db.Update(context.Background(), func(tx *Tx) error {
 				tr, err := tx.Tree("t")
 				if err != nil {
 					return err
@@ -99,7 +100,7 @@ func diskRefusalFailsTheBatch(t *testing.T, refuse func(fv *faultVFS, on bool)) 
 		}); err != nil {
 			t.Fatal(err)
 		}
-		rep, err := db.Scrub()
+		rep, err := db.Scrub(context.Background())
 		if err != nil || len(rep.Faults) != 0 {
 			t.Fatalf("scrub %s: %v, faults %v", when, err, rep.Faults)
 		}
@@ -114,7 +115,7 @@ func diskRefusalFailsTheBatch(t *testing.T, refuse func(fv *faultVFS, on bool)) 
 	}
 	defer db.Close()
 	absent(db, "after a reopen")
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.Tree("t")
 		if err != nil {
 			return err
@@ -141,7 +142,7 @@ func TestSlotBarrierRefusalLatchesWithItsCause(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		_, err := tx.CreateTree("t", TreeConfig{})
 		return err
 	}); err != nil {
@@ -149,7 +150,7 @@ func TestSlotBarrierRefusalLatchesWithItsCause(t *testing.T) {
 	}
 	fv.skipSyncs.Store(1) // the data barrier passes, the slot's refuses
 	fv.failSyncSpace.Store(true)
-	err = db.Update(func(tx *Tx) error {
+	err = db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.Tree("t")
 		if err != nil {
 			return err
@@ -160,7 +161,7 @@ func TestSlotBarrierRefusalLatchesWithItsCause(t *testing.T) {
 		t.Fatalf("a slot barrier refused by the disk = %v, want ErrFaulted wrapping ErrNoSpace", err)
 	}
 	fv.failSyncSpace.Store(false)
-	if err := db.Update(func(*Tx) error { return nil }); !errors.Is(err, ErrFaulted) {
+	if err := db.Update(context.Background(), func(*Tx) error { return nil }); !errors.Is(err, ErrFaulted) {
 		t.Fatalf("after the latched refusal = %v, want ErrFaulted until reopen", err)
 	}
 }
@@ -268,7 +269,7 @@ func TestRecoveryRefusalFailsTheOpen(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := db.Update(func(tx *Tx) error {
+			if err := db.Update(context.Background(), func(tx *Tx) error {
 				tr, err := tx.CreateTree("t", TreeConfig{})
 				if err != nil {
 					return err
@@ -331,7 +332,7 @@ func TestMappingBoundRefusesTheBatchAndTheOpen(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		_, err := tx.CreateTree("t", TreeConfig{})
 		return err
 	}); err != nil {
@@ -343,7 +344,7 @@ func TestMappingBoundRefusesTheBatchAndTheOpen(t *testing.T) {
 	release, stalled := stallCommitter(db)
 	results := make(chan error, 2)
 	go func() {
-		results <- db.Update(func(tx *Tx) error {
+		results <- db.Update(context.Background(), func(tx *Tx) error {
 			tr, err := tx.Tree("t")
 			if err != nil {
 				return err
@@ -357,7 +358,7 @@ func TestMappingBoundRefusesTheBatchAndTheOpen(t *testing.T) {
 		})
 	}()
 	go func() {
-		results <- db.Update(func(tx *Tx) error {
+		results <- db.Update(context.Background(), func(tx *Tx) error {
 			tr, err := tx.Tree("t")
 			if err != nil {
 				return err
@@ -375,7 +376,7 @@ func TestMappingBoundRefusesTheBatchAndTheOpen(t *testing.T) {
 			t.Fatalf("an update of the batch past the mapping bound = %v, want ErrMaxSize alone", err)
 		}
 	}
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.Tree("t")
 		if err != nil {
 			return err
@@ -385,7 +386,7 @@ func TestMappingBoundRefusesTheBatchAndTheOpen(t *testing.T) {
 		t.Fatalf("the batch after the bound's refusal = %v: the refusal latched", err)
 	}
 	// Grow within the bound, then reopen under a smaller one.
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.Tree("t")
 		if err != nil {
 			return err

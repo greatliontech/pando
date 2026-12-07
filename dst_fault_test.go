@@ -4,6 +4,7 @@ package pando_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -65,7 +66,7 @@ func dstWorkloadThroughFaults(db *pando.DB, p *dstFaultProgress, from, n int64, 
 				default:
 				}
 				before := p.committed.Load()
-				if err := db.Checkpoint(); err != nil {
+				if err := db.Checkpoint(context.Background()); err != nil {
 					if errors.Is(err, pando.ErrClosed) {
 						return
 					}
@@ -102,7 +103,7 @@ func dstWorkloadThroughFaults(db *pando.DB, p *dstFaultProgress, from, n int64, 
 			simulation.HealWriteback("db")
 		}
 		attempts++
-		err := db.Update(func(tx *pando.Tx) error { return dstCommitStep(tx, i) })
+		err := db.Update(context.Background(), func(tx *pando.Tx) error { return dstCommitStep(tx, i) })
 		if err != nil {
 			if errors.Is(err, pando.ErrClosed) {
 				return
@@ -150,7 +151,7 @@ func TestDSTAnchoredCheckpointAfterFailedBarrier(t *testing.T) {
 						if err != nil {
 							return
 						}
-						if err := db.Update(func(tx *pando.Tx) error {
+						if err := db.Update(context.Background(), func(tx *pando.Tx) error {
 							_, err := tx.CreateTree("t", pando.TreeConfig{})
 							return err
 						}); err != nil {
@@ -164,7 +165,7 @@ func TestDSTAnchoredCheckpointAfterFailedBarrier(t *testing.T) {
 						dstWorkloadThroughFaults(db, &p, 1, n1, false, stop, 0, 0, 0)
 						// One checkpoint returns: the anchor the engine
 						// must recover, whatever happens next.
-						if err := db.Checkpoint(); err != nil {
+						if err := db.Checkpoint(context.Background()); err != nil {
 							return
 						}
 						p.checkpoint.Store(p.committed.Load())
@@ -176,13 +177,13 @@ func TestDSTAnchoredCheckpointAfterFailedBarrier(t *testing.T) {
 						// that returned success would seal a state the
 						// platter never held.
 						simulation.FailWriteback("db")
-						if err := db.Checkpoint(); err == nil {
+						if err := db.Checkpoint(context.Background()); err == nil {
 							simulation.HealWriteback("db")
 							return // no barrier failed: the guard reports it
 						}
 						p.faults.Add(1)
 						simulation.HealWriteback("db")
-						if err := db.Checkpoint(); !errors.Is(err, pando.ErrFaulted) {
+						if err := db.Checkpoint(context.Background()); !errors.Is(err, pando.ErrFaulted) {
 							p.wrongAnswer.Store(1)
 							return
 						}
@@ -267,7 +268,7 @@ func TestDSTEveryCommitReopenAfterFailedBarrier(t *testing.T) {
 						if err != nil {
 							return
 						}
-						if err := db.Update(func(tx *pando.Tx) error {
+						if err := db.Update(context.Background(), func(tx *pando.Tx) error {
 							_, err := tx.CreateTree("t", pando.TreeConfig{})
 							return err
 						}); err != nil {
@@ -364,7 +365,7 @@ func dstReopen(p *dstFaultProgress, anchored bool) *pando.DB {
 			return db
 		}
 		if !hasTree {
-			if err := db.Update(func(tx *pando.Tx) error {
+			if err := db.Update(context.Background(), func(tx *pando.Tx) error {
 				_, err := tx.CreateTree("t", pando.TreeConfig{})
 				return err
 			}); err != nil {
@@ -422,13 +423,13 @@ func dstLatest(db *pando.DB) (latest int64, hasTree bool, err error) {
 func dstReopeningWorkload(db *pando.DB, p *dstFaultProgress, n int64, anchored bool) {
 	i := int64(1)
 	for i <= n {
-		err := db.Update(func(tx *pando.Tx) error { return dstCommitStep(tx, i) })
+		err := db.Update(context.Background(), func(tx *pando.Tx) error { return dstCommitStep(tx, i) })
 		if err == nil {
 			p.committed.Store(i)
 			i++
 			if anchored && i%5 == 0 {
 				before := p.committed.Load()
-				switch cerr := db.Checkpoint(); {
+				switch cerr := db.Checkpoint(context.Background()); {
 				case cerr == nil:
 					p.checkpoint.Store(before)
 				case errors.Is(cerr, pando.ErrFaulted):
@@ -546,7 +547,7 @@ func TestDSTEveryCommitThroughWritebackPulses(t *testing.T) {
 						if err != nil {
 							return
 						}
-						if err := db.Update(func(tx *pando.Tx) error {
+						if err := db.Update(context.Background(), func(tx *pando.Tx) error {
 							_, err := tx.CreateTree("t", pando.TreeConfig{})
 							return err
 						}); err != nil {
@@ -593,7 +594,7 @@ func TestDSTDiskFailurePulses(t *testing.T) {
 						if err != nil {
 							return
 						}
-						if err := db.Update(func(tx *pando.Tx) error {
+						if err := db.Update(context.Background(), func(tx *pando.Tx) error {
 							_, err := tx.CreateTree("t", pando.TreeConfig{})
 							return err
 						}); err != nil {
@@ -656,7 +657,7 @@ func TestDSTBitRotSurfacesLoudly(t *testing.T) {
 					if err != nil {
 						t.Fatalf("open: %v", err)
 					}
-					if err := db.Update(func(tx *pando.Tx) error {
+					if err := db.Update(context.Background(), func(tx *pando.Tx) error {
 						tr, err := tx.CreateTree("t", pando.TreeConfig{})
 						if err != nil {
 							return err
@@ -685,7 +686,7 @@ func TestDSTBitRotSurfacesLoudly(t *testing.T) {
 						return
 					}
 					defer db.Close()
-					rep, serr := db.Scrub()
+					rep, serr := db.Scrub(context.Background())
 					if serr != nil && !loudErr(serr) {
 						t.Fatalf("scrub failed for a reason that is not the rot: %v", serr)
 					}
@@ -874,7 +875,7 @@ func TestDSTSparseLimitDiskMidCommitENOSPC(t *testing.T) {
 					// Inflate HighWater via a large second tree, then drop it so
 					// the store has a high frontier, eligible RPL runs, and small
 					// live reachable state.
-					if err := db.Update(func(tx *pando.Tx) error {
+					if err := db.Update(context.Background(), func(tx *pando.Tx) error {
 						tr, err := tx.CreateTree("dropme", pando.TreeConfig{})
 						if err != nil {
 							return err
@@ -889,14 +890,14 @@ func TestDSTSparseLimitDiskMidCommitENOSPC(t *testing.T) {
 					}); err != nil {
 						t.Fatalf("populate dropme: %v", err)
 					}
-					if err := db.Update(func(tx *pando.Tx) error {
+					if err := db.Update(context.Background(), func(tx *pando.Tx) error {
 						return tx.DropTree("dropme")
 					}); err != nil {
 						t.Fatalf("drop dropme: %v", err)
 					}
 					// Advance one small commit so the dropped runs sit at or below
 					// the reclaim floor and become eligible for RPL reuse.
-					if err := db.Update(func(tx *pando.Tx) error {
+					if err := db.Update(context.Background(), func(tx *pando.Tx) error {
 						tr, err := tx.Tree("t")
 						if err != nil {
 							return err
@@ -921,7 +922,7 @@ func TestDSTSparseLimitDiskMidCommitENOSPC(t *testing.T) {
 						t.Fatalf("Snapshot: %v", err)
 					}
 					simulation.LimitDisk("db", int64(st.FrontierUnits+24)*4096)
-					if err := sn.CloneTo(clonePath); err != nil {
+					if err := sn.CloneTo(context.Background(), clonePath); err != nil {
 						t.Fatalf("sparse CloneTo failed under tight block quota: %v", err)
 					}
 					sn.Close()
@@ -946,10 +947,10 @@ func TestDSTSparseLimitDiskMidCommitENOSPC(t *testing.T) {
 					// and aborts cleanly as ErrNoSpace when Commit's pwrite exhausts
 					// the 16 blocks — leaving the RPL run intact so a 1-unit Put under
 					// the same LimitDisk reuses it and commits cleanly.
-					if _, err := cloned.SweepLeaked(); err != nil {
+					if _, err := cloned.SweepLeaked(context.Background()); err != nil {
 						t.Fatalf("clone SweepLeaked: %v", err)
 					}
-					if err := cloned.Update(func(tx *pando.Tx) error {
+					if err := cloned.Update(context.Background(), func(tx *pando.Tx) error {
 						tr, err := tx.Tree("t")
 						if err != nil {
 							return err
@@ -972,7 +973,7 @@ func TestDSTSparseLimitDiskMidCommitENOSPC(t *testing.T) {
 					}
 					simulation.LimitDisk("db", (statBlocks(dstPath)+statBlocks(clonePath))*512+16*4096)
 					cIdx := 0
-					err = cloned.Update(func(tx *pando.Tx) error {
+					err = cloned.Update(context.Background(), func(tx *pando.Tx) error {
 						tr, err := tx.Tree("t")
 						if err != nil {
 							return err
@@ -994,7 +995,7 @@ func TestDSTSparseLimitDiskMidCommitENOSPC(t *testing.T) {
 					// a 1-unit Put reuses the intact RPL run without growing FrontierUnits.
 					stBeforePut := cloned.Stats()
 					simulation.LimitDisk("db", (statBlocks(dstPath)+statBlocks(clonePath))*512+8*4096)
-					if err := cloned.Update(func(tx *pando.Tx) error {
+					if err := cloned.Update(context.Background(), func(tx *pando.Tx) error {
 						tr, err := tx.Tree("t")
 						if err != nil {
 							return err
@@ -1022,7 +1023,7 @@ func TestDSTSparseLimitDiskMidCommitENOSPC(t *testing.T) {
 						t.Fatalf("expected >=40 sparse RPL units left on clone, got %d", remBacklog)
 					}
 					simulation.LimitDisk("db", (statBlocks(dstPath)+statBlocks(clonePath))*512+16*4096)
-					if err := cloned.Update(func(tx *pando.Tx) error {
+					if err := cloned.Update(context.Background(), func(tx *pando.Tx) error {
 						tr, err := tx.Tree("t")
 						if err != nil {
 							return err
@@ -1089,7 +1090,7 @@ func TestDSTSparseLimitDiskMidCommitENOSPC(t *testing.T) {
 
 					loadIdx := 0
 					loadVal := bytes.Repeat([]byte{'L'}, 1024)
-					err = db.Update(func(tx *pando.Tx) error {
+					err = db.Update(context.Background(), func(tx *pando.Tx) error {
 						tr, err := tx.Tree("t")
 						if err != nil {
 							return err
@@ -1111,7 +1112,7 @@ func TestDSTSparseLimitDiskMidCommitENOSPC(t *testing.T) {
 					// fallback -> mid-commit slab pwrite ENOSPC (exceeding both the
 					// RPL pool and the 3-block fresh quota).
 					bigExt := bytes.Repeat([]byte{'E'}, int(st.FrontierUnits+16)*4096)
-					err = db.Update(func(tx *pando.Tx) error {
+					err = db.Update(context.Background(), func(tx *pando.Tx) error {
 						tr, err := tx.Tree("t")
 						if err != nil {
 							return err
@@ -1152,7 +1153,7 @@ func TestDSTSparseLimitDiskMidCommitENOSPC(t *testing.T) {
 					if err := db.View(func(tx *pando.Tx) error { return checkBase(tx, false) }); err != nil {
 						t.Fatalf("live View after mid-commit ENOSPC: %v", err)
 					}
-					if err := db.Update(func(tx *pando.Tx) error {
+					if err := db.Update(context.Background(), func(tx *pando.Tx) error {
 						tr, err := tx.Tree("t")
 						if err != nil {
 							return err
@@ -1171,7 +1172,7 @@ func TestDSTSparseLimitDiskMidCommitENOSPC(t *testing.T) {
 					// Trigger one more mid-commit ENOSPC immediately before CrashHost
 					// so CrashTear exercises unreferenced hole-filling dirty pages
 					// written by an aborted commit past HighWater.
-					err = db.Update(func(tx *pando.Tx) error {
+					err = db.Update(context.Background(), func(tx *pando.Tx) error {
 						tr, err := tx.Tree("t")
 						if err != nil {
 							return err
@@ -1192,7 +1193,7 @@ func TestDSTSparseLimitDiskMidCommitENOSPC(t *testing.T) {
 						t.Fatalf("post-crash Open after mid-commit ENOSPC: %v", err)
 					}
 					defer db.Close()
-					rep, err := db.Scrub()
+					rep, err := db.Scrub(context.Background())
 					if err != nil || len(rep.Faults) != 0 {
 						t.Fatalf("post-crash Scrub = %v, faults=%v", err, rep.Faults)
 					}
@@ -1212,7 +1213,7 @@ func TestDSTSparseLimitDiskMidCommitENOSPC(t *testing.T) {
 					}); err != nil {
 						t.Fatal(err)
 					}
-					if err := db.Update(func(tx *pando.Tx) error {
+					if err := db.Update(context.Background(), func(tx *pando.Tx) error {
 						tr, err := tx.Tree("t")
 						if err != nil {
 							return err
@@ -1223,7 +1224,7 @@ func TestDSTSparseLimitDiskMidCommitENOSPC(t *testing.T) {
 					}
 					// CompactStep shrinks the inflated frontier and Truncate releases
 					// physical 4 KiB blocks back to the host quota.
-					if err := db.Update(func(tx *pando.Tx) error {
+					if err := db.Update(context.Background(), func(tx *pando.Tx) error {
 						tr, err := tx.Tree("t")
 						if err != nil {
 							return err
@@ -1234,7 +1235,7 @@ func TestDSTSparseLimitDiskMidCommitENOSPC(t *testing.T) {
 						t.Fatalf("delete post-unlimit: %v", err)
 					}
 					for range 8 {
-						if _, err := db.CompactStep(64); err != nil {
+						if _, err := db.CompactStep(context.Background(), 64); err != nil {
 							t.Fatalf("CompactStep shrink: %v", err)
 						}
 					}
@@ -1242,7 +1243,7 @@ func TestDSTSparseLimitDiskMidCommitENOSPC(t *testing.T) {
 						t.Fatalf("expected CompactStep to shrink frontier below 64, got %d", shrunk)
 					}
 					simulation.LimitDisk("db", 96*4096)
-					if err := db.Update(func(tx *pando.Tx) error {
+					if err := db.Update(context.Background(), func(tx *pando.Tx) error {
 						tr, err := tx.Tree("t")
 						if err != nil {
 							return err
@@ -1395,7 +1396,7 @@ func TestDSTSometimesMixedNemesis(t *testing.T) {
 						}
 
 						staged := maps.Clone(model)
-						err := db.Update(func(tx *pando.Tx) error {
+						err := db.Update(context.Background(), func(tx *pando.Tx) error {
 							tr, err := tx.Tree("mvcc")
 							if err != nil {
 								return err
@@ -1470,22 +1471,22 @@ func TestDSTSometimesMixedNemesis(t *testing.T) {
 						}
 
 						if simulation.Sometimes("nemesis.maint-compact", 0.25) {
-							if _, err := db.CompactStep(8); err != nil {
+							if _, err := db.CompactStep(context.Background(), 8); err != nil {
 								t.Fatalf("CompactStep: %v", err)
 							}
 						}
 						if simulation.Sometimes("nemesis.maint-defrag", 0.25) {
-							if _, err := db.DefragStep(8); err != nil {
+							if _, err := db.DefragStep(context.Background(), 8); err != nil {
 								t.Fatalf("DefragStep: %v", err)
 							}
 						}
 						if simulation.Sometimes("nemesis.maint-sweep", 0.15) {
-							if _, err := db.SweepLeaked(); err != nil {
+							if _, err := db.SweepLeaked(context.Background()); err != nil {
 								t.Fatalf("SweepLeaked: %v", err)
 							}
 						}
 						if anchored && simulation.Sometimes("nemesis.checkpoint", 0.35) {
-							if err := db.Checkpoint(); err != nil {
+							if err := db.Checkpoint(context.Background()); err != nil {
 								t.Fatalf("Checkpoint: %v", err)
 							}
 							anchoredModel = maps.Clone(model)
@@ -1522,7 +1523,7 @@ func TestDSTSometimesMixedNemesis(t *testing.T) {
 						t.Fatalf("reopen: %v", err)
 					}
 					defer db.Close()
-					rep, err := db.Scrub()
+					rep, err := db.Scrub(context.Background())
 					if err != nil || len(rep.Faults) != 0 {
 						t.Fatalf("reopen Scrub = %v, faults=%v", err, rep.Faults)
 					}
@@ -1591,7 +1592,7 @@ func TestDSTSometimesMixedNemesis(t *testing.T) {
 					ver := uint64(10 + wi*10)
 					go func() {
 						runtime.Gosched()
-						errCh <- db.UpdateScoped([]string{scope}, func(tx *pando.Tx) error {
+						errCh <- db.UpdateScoped(context.Background(), []string{scope}, func(tx *pando.Tx) error {
 							tr, err := tx.Tree(scope)
 							if err != nil {
 								return err
@@ -1661,7 +1662,7 @@ func TestDSTCrashRecoverySlowDisk(t *testing.T) {
 						if err != nil {
 							return
 						}
-						if err := db.Update(func(tx *pando.Tx) error {
+						if err := db.Update(context.Background(), func(tx *pando.Tx) error {
 							_, err := tx.CreateTree("t", pando.TreeConfig{})
 							return err
 						}); err != nil {
@@ -1728,7 +1729,7 @@ func TestDSTEncryptedMaintCrashTear(t *testing.T) {
 						}
 
 						for i := int64(1); i <= 160; i++ {
-							if err := db.Update(func(tx *pando.Tx) error {
+							if err := db.Update(context.Background(), func(tx *pando.Tx) error {
 								kv, err := tx.Tree("kv")
 								if err != nil {
 									return err
@@ -1759,12 +1760,12 @@ func TestDSTEncryptedMaintCrashTear(t *testing.T) {
 							committed.Store(i)
 
 							if i%4 == 0 {
-								if _, err := db.CompactStep(32); err != nil {
+								if _, err := db.CompactStep(context.Background(), 32); err != nil {
 									return
 								}
 								time.Sleep(500 * time.Microsecond)
 							} else if i%4 == 2 {
-								if _, err := db.DefragStep(32); err != nil {
+								if _, err := db.DefragStep(context.Background(), 32); err != nil {
 									return
 								}
 								time.Sleep(500 * time.Microsecond)
@@ -1793,11 +1794,11 @@ func TestDSTEncryptedMaintCrashTear(t *testing.T) {
 					}
 					defer rdb.Close()
 
-					rep, err := rdb.Scrub()
+					rep, err := rdb.Scrub(context.Background())
 					if err != nil || len(rep.Faults) != 0 {
 						t.Fatalf("post-crash Scrub = (%+v, %v)", rep, err)
 					}
-					if swept, err := rdb.SweepLeaked(); err != nil || swept != 0 {
+					if swept, err := rdb.SweepLeaked(context.Background()); err != nil || swept != 0 {
 						t.Fatalf("post-crash SweepLeaked = (%d, %v), want (0, nil)", swept, err)
 					}
 

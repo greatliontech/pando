@@ -105,7 +105,7 @@ func TestCrossProcessSubprocessSIGKILLRecovery(t *testing.T) {
 
 	// Churn 12 parent commits while child reader 2 STILL holds its Seq=1 Snapshot!
 	for i := 0; i < 12; i++ {
-		if err := db.Update(func(tx *Tx) error {
+		if err := db.Update(context.Background(), func(tx *Tx) error {
 			tr, err := tx.Tree("kv")
 			if err != nil {
 				return err
@@ -189,7 +189,7 @@ func TestCrossProcessSubprocessSIGKILLRecovery(t *testing.T) {
 	}
 
 	// Parent immediately acquires the released writer lock, adopts subprocess commits, writes, and scrubs!
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.Tree("kv")
 		if err != nil {
 			return err
@@ -203,7 +203,7 @@ func TestCrossProcessSubprocessSIGKILLRecovery(t *testing.T) {
 		t.Fatalf("parent Update after writer SIGKILL: %v", err)
 	}
 
-	rep, err := db.Scrub()
+	rep, err := db.Scrub(context.Background())
 	if err != nil || len(rep.Faults) != 0 {
 		t.Fatalf("Scrub after subprocess SIGKILLs = (%+v, %v), want 0 faults", rep, err)
 	}
@@ -262,7 +262,7 @@ func TestHelperCrossProcessWorker(t *testing.T) {
 
 	case "commit-then-hold-writer":
 		for step := 1; step <= 5; step++ {
-			if err := db.Update(func(tx *Tx) error {
+			if err := db.Update(context.Background(), func(tx *Tx) error {
 				tr, err := tx.Tree("kv")
 				if err != nil {
 					return err
@@ -274,7 +274,7 @@ func TestHelperCrossProcessWorker(t *testing.T) {
 			}
 		}
 		// Hold <path>.lock's exclusive writer lock inside an uncommitted Update until parent SIGKILLs us!
-		_ = db.Update(func(tx *Tx) error {
+		_ = db.Update(context.Background(), func(tx *Tx) error {
 			tr, err := tx.Tree("kv")
 			if err != nil {
 				return err

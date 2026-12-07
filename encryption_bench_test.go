@@ -2,6 +2,7 @@ package pando
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"math/rand/v2"
 	"os"
@@ -163,7 +164,7 @@ func BenchmarkEncryptedMVCCApply(b *testing.B) {
 			b.ReportAllocs()
 			b.ResetTimer()
 			for b.Loop() {
-				if err := db.Update(func(tx *Tx) error {
+				if err := db.Update(context.Background(), func(tx *Tx) error {
 					tr, err := tx.Tree("rows")
 					if err != nil {
 						return err
@@ -213,7 +214,7 @@ func BenchmarkEncryptedScrubAndCloneTo(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
-	if err := db.Checkpoint(); err != nil {
+	if err := db.Checkpoint(context.Background()); err != nil {
 		b.Fatal(err)
 	}
 	defer db.Close()
@@ -222,7 +223,7 @@ func BenchmarkEncryptedScrubAndCloneTo(b *testing.B) {
 		b.ReportAllocs()
 		b.ResetTimer()
 		for b.Loop() {
-			rep, err := db.Scrub()
+			rep, err := db.Scrub(context.Background())
 			if err != nil || len(rep.Faults) != 0 {
 				b.Fatalf("Scrub: err=%v faults=%v", err, rep.Faults)
 			}
@@ -257,7 +258,7 @@ func BenchmarkEncryptedScrubAndCloneTo(b *testing.B) {
 			}
 			dst := dstPaths[next]
 			next++
-			if err := sn.CloneTo(dst); err != nil {
+			if err := sn.CloneTo(context.Background(), dst); err != nil {
 				b.Fatal(err)
 			}
 		}
@@ -305,7 +306,7 @@ func BenchmarkEncryptedUpdateCommit(b *testing.B) {
 		b.ResetTimer()
 		for i := 0; b.Loop(); i++ {
 			k := appendBenchDec(append(kbuf[:0], "ek-"...), uint64(i&65535), 8)
-			if err := db.Update(func(tx *Tx) error {
+			if err := db.Update(context.Background(), func(tx *Tx) error {
 				tr, err := tx.Tree("t")
 				if err != nil {
 					return err
@@ -329,7 +330,7 @@ func BenchmarkEncryptedUpdateCommit(b *testing.B) {
 			for pb.Next() {
 				i := seq.Add(1)
 				k := appendBenchDec(append(kbuf[:0], "eg-"...), i, 9)
-				if err := db.Update(func(tx *Tx) error {
+				if err := db.Update(context.Background(), func(tx *Tx) error {
 					tr, err := tx.Tree("t")
 					if err != nil {
 						return err
@@ -381,14 +382,14 @@ func BenchmarkEncryptedMaintenance(b *testing.B) {
 		db := seed(b)
 		defer db.Close()
 		for i := 0; i < 30; i++ {
-			if _, err := db.CompactStep(256); err != nil {
+			if _, err := db.CompactStep(context.Background(), 256); err != nil {
 				b.Fatal(err)
 			}
 		}
 		b.ReportAllocs()
 		b.ResetTimer()
 		for b.Loop() {
-			if _, err := db.CompactStep(256); err != nil {
+			if _, err := db.CompactStep(context.Background(), 256); err != nil {
 				b.Fatal(err)
 			}
 		}
@@ -397,7 +398,7 @@ func BenchmarkEncryptedMaintenance(b *testing.B) {
 	b.Run("defrag-converged", func(b *testing.B) {
 		db := seed(b)
 		defer db.Close()
-		if err := db.Update(func(tx *Tx) error {
+		if err := db.Update(context.Background(), func(tx *Tx) error {
 			tr, err := tx.Tree("t")
 			if err != nil {
 				return err
@@ -407,14 +408,14 @@ func BenchmarkEncryptedMaintenance(b *testing.B) {
 			b.Fatal(err)
 		}
 		for i := 0; i < 16; i++ {
-			if _, err := db.DefragStep(256); err != nil {
+			if _, err := db.DefragStep(context.Background(), 256); err != nil {
 				b.Fatal(err)
 			}
 		}
 		b.ReportAllocs()
 		b.ResetTimer()
 		for b.Loop() {
-			if _, err := db.DefragStep(256); err != nil {
+			if _, err := db.DefragStep(context.Background(), 256); err != nil {
 				b.Fatal(err)
 			}
 		}
@@ -426,7 +427,7 @@ func BenchmarkEncryptedMaintenance(b *testing.B) {
 		b.ReportAllocs()
 		b.ResetTimer()
 		for b.Loop() {
-			if _, err := db.SweepLeaked(); err != nil {
+			if _, err := db.SweepLeaked(context.Background()); err != nil {
 				b.Fatal(err)
 			}
 		}

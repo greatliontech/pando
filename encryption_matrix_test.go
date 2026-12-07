@@ -121,7 +121,7 @@ func TestEncryptedLenientDropSweepAndLargeExtents(t *testing.T) {
 	}()
 
 	// Strict DropTree must fail with ErrCorrupt + ErrDigest and leave both trees intact.
-	derr := db.Update(func(tx *Tx) error {
+	derr := db.Update(context.Background(), func(tx *Tx) error {
 		return tx.DropTree("victim")
 	})
 	if !errors.Is(derr, ErrCorrupt) || !errors.Is(derr, ErrDigest) {
@@ -131,7 +131,7 @@ func TestEncryptedLenientDropSweepAndLargeExtents(t *testing.T) {
 	// DropTreeLenient must record the child-frame fault at victimChild, drop "victim",
 	// and set LeakPending without disturbing "healthy".
 	var dropRep DropReport
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		var lerr error
 		dropRep, lerr = tx.DropTreeLenient("victim")
 		return lerr
@@ -159,7 +159,7 @@ func TestEncryptedLenientDropSweepAndLargeExtents(t *testing.T) {
 
 	// SweepLeaked must reclaim all leaked units from "victim" without attempting to
 	// decrypt the unreachable rotted child leaf, and settle FlagLeakPending.
-	reclaimed, err := db.SweepLeaked()
+	reclaimed, err := db.SweepLeaked(context.Background())
 	if err != nil {
 		t.Fatalf("SweepLeaked: %v", err)
 	}
@@ -169,7 +169,7 @@ func TestEncryptedLenientDropSweepAndLargeExtents(t *testing.T) {
 	if db.committed.Load().Meta().Flags&file.FlagLeakPending != 0 {
 		t.Fatal("FlagLeakPending remained set after SweepLeaked")
 	}
-	srep, err := db.Scrub()
+	srep, err := db.Scrub(context.Background())
 	if err != nil || len(srep.Faults) != 0 {
 		t.Fatalf("post-sweep Scrub = (%+v, %v)", srep, err)
 	}
@@ -233,7 +233,7 @@ func TestEncryptedLenientDropSweepAndLargeExtents(t *testing.T) {
 	defer db2.Close()
 
 	// Delete low-unit filler so CompactStep relocates and re-encrypts the >64 KiB runs.
-	if err := db2.Update(func(tx *Tx) error {
+	if err := db2.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.Tree("blobs")
 		if err != nil {
 			return err
@@ -243,17 +243,17 @@ func TestEncryptedLenientDropSweepAndLargeExtents(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i := 0; i < 4; i++ {
-		if _, err := db2.CompactStep(64); err != nil {
+		if _, err := db2.CompactStep(context.Background(), 64); err != nil {
 			t.Fatalf("CompactStep(%d): %v", i, err)
 		}
 	}
-	if _, err := db2.DefragStep(64); err != nil {
+	if _, err := db2.DefragStep(context.Background(), 64); err != nil {
 		t.Fatalf("DefragStep: %v", err)
 	}
 
 	verifyHuge := func(label string, h *DB) {
 		t.Helper()
-		rep, err := h.Scrub()
+		rep, err := h.Scrub(context.Background())
 		if err != nil || len(rep.Faults) != 0 {
 			t.Fatalf("%s Scrub = (%+v, %v)", label, rep, err)
 		}
@@ -299,7 +299,7 @@ func TestEncryptedLenientDropSweepAndLargeExtents(t *testing.T) {
 		t.Fatal(err)
 	}
 	cloneP2 := filepath.Join(dir, "huge-clone.pando")
-	if err := sn.CloneTo(cloneP2); err != nil {
+	if err := sn.CloneTo(context.Background(), cloneP2); err != nil {
 		_ = sn.Close()
 		t.Fatalf("CloneTo(>64KiB extents): %v", err)
 	}
@@ -367,7 +367,7 @@ func TestMaxSizeExactFrontierBoundaryPlainEncryptedAndCrossProcess(t *testing.T)
 				if exactUnits-db.Stats().FrontierUnits >= 3 {
 					valLen = 1800
 				}
-				uerr := db.Update(func(tx *Tx) error {
+				uerr := db.Update(context.Background(), func(tx *Tx) error {
 					tr, err := tx.Tree("t")
 					if err != nil {
 						return err
@@ -392,7 +392,7 @@ func TestMaxSizeExactFrontierBoundaryPlainEncryptedAndCrossProcess(t *testing.T)
 			if err != nil {
 				t.Fatal(err)
 			}
-			overErr := db.Update(func(tx *Tx) error {
+			overErr := db.Update(context.Background(), func(tx *Tx) error {
 				tr, err := tx.Tree("t")
 				if err != nil {
 					return err
@@ -430,7 +430,7 @@ func TestMaxSizeExactFrontierBoundaryPlainEncryptedAndCrossProcess(t *testing.T)
 			if err != nil {
 				t.Fatalf("Open(exact MaxSize): %v", err)
 			}
-			if rep, serr := rdb.Scrub(); serr != nil || len(rep.Faults) != 0 {
+			if rep, serr := rdb.Scrub(context.Background()); serr != nil || len(rep.Faults) != 0 {
 				_ = rdb.Close()
 				t.Fatalf("reopen exact MaxSize Scrub = (%+v, %v)", rep, serr)
 			}
@@ -466,7 +466,7 @@ func TestMaxSizeExactFrontierBoundaryPlainEncryptedAndCrossProcess(t *testing.T)
 			defer hLarge.Close()
 
 			// hLarge grows HighWater past 16 units (32 KiB extent = 9 units + nodes).
-			if err := hLarge.Update(func(tx *Tx) error {
+			if err := hLarge.Update(context.Background(), func(tx *Tx) error {
 				tr, err := tx.Tree("kv")
 				if err != nil {
 					return err
@@ -491,12 +491,12 @@ func TestMaxSizeExactFrontierBoundaryPlainEncryptedAndCrossProcess(t *testing.T)
 			if _, serr := hSmall.Snapshot(); !errors.Is(serr, ErrMaxSize) || errors.Is(serr, ErrCorrupt) {
 				t.Fatalf("hSmall Snapshot over outgrown store = %v, want ErrMaxSize", serr)
 			}
-			if uerr := hSmall.Update(func(*Tx) error { return nil }); !errors.Is(uerr, ErrMaxSize) || errors.Is(uerr, ErrCorrupt) {
+			if uerr := hSmall.Update(context.Background(), func(*Tx) error { return nil }); !errors.Is(uerr, ErrMaxSize) || errors.Is(uerr, ErrCorrupt) {
 				t.Fatalf("hSmall Update over outgrown store = %v, want ErrMaxSize", uerr)
 			}
 
 			// Meanwhile hLarge remains completely healthy.
-			if rep, serr := hLarge.Scrub(); serr != nil || len(rep.Faults) != 0 {
+			if rep, serr := hLarge.Scrub(context.Background()); serr != nil || len(rep.Faults) != 0 {
 				t.Fatalf("hLarge Scrub = (%+v, %v)", rep, serr)
 			}
 		})
@@ -558,7 +558,7 @@ func TestEncryptedMultiUnitTamperAndTransplantAttribution(t *testing.T) {
 				// Now stream buffered Puts into the root branch until it spills a 0x07 sidecar!
 				var branchHead, sideHead node.UnitID
 				for batch := 0; batch < 24 && sideHead == 0; batch++ {
-					if err := db.Update(func(tx *Tx) error {
+					if err := db.Update(context.Background(), func(tx *Tx) error {
 						tr, err := tx.Tree("buf")
 						if err != nil {
 							return err
@@ -669,7 +669,7 @@ func TestEncryptedMultiUnitTamperAndTransplantAttribution(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					uerr := dbU.Update(func(tx *Tx) error {
+					uerr := dbU.Update(context.Background(), func(tx *Tx) error {
 						tr, err := tx.Tree("buf")
 						if err != nil {
 							return err
@@ -703,9 +703,9 @@ func TestEncryptedMultiUnitTamperAndTransplantAttribution(t *testing.T) {
 					}
 
 					// 3. Scrub must report ErrCorrupt + ErrDigest attributed to expectHead!
-					rep, serr := db.Scrub()
-					if serr != nil {
-						t.Fatalf("%s Scrub top-level err = %v, want nil with tree Fault", c.name, serr)
+					rep, serr := db.Scrub(context.Background())
+					if !errors.Is(serr, ErrCorrupt) || !errors.Is(serr, ErrDigest) {
+						t.Fatalf("%s Scrub top-level err = %v, want ErrCorrupt+ErrDigest", c.name, serr)
 					}
 					foundHead := false
 					for _, flt := range rep.Faults {
@@ -772,18 +772,18 @@ func TestEmptyDBCloneSweepScrubMaintAndWaitCommit(t *testing.T) {
 					}); err != nil {
 						t.Fatalf("%s View: %v", label, err)
 					}
-					if rep, err := h.Scrub(); err != nil || len(rep.Faults) != 0 {
+					if rep, err := h.Scrub(context.Background()); err != nil || len(rep.Faults) != 0 {
 						t.Fatalf("%s Scrub = (%+v, %v)", label, rep, err)
 					}
-					if _, err := h.CompactStep(16); err != nil {
+					if _, err := h.CompactStep(context.Background(), 16); err != nil {
 						t.Fatalf("%s CompactStep: %v", label, err)
 					}
-					if _, err := h.DefragStep(16); err != nil {
+					if _, err := h.DefragStep(context.Background(), 16); err != nil {
 						t.Fatalf("%s DefragStep: %v", label, err)
 					}
 				}
 				checkEmptyOps("source", db)
-				if swept, err := db.SweepLeaked(); err != nil || swept != 0 {
+				if swept, err := db.SweepLeaked(context.Background()); err != nil || swept != 0 {
 					t.Fatalf("source SweepLeaked = (%d, %v), want (0, nil)", swept, err)
 				}
 
@@ -792,7 +792,7 @@ func TestEmptyDBCloneSweepScrubMaintAndWaitCommit(t *testing.T) {
 					t.Fatal(err)
 				}
 				clonePath := filepath.Join(dir, "empty-clone.pando")
-				if err := sn.CloneTo(clonePath); err != nil {
+				if err := sn.CloneTo(context.Background(), clonePath); err != nil {
 					_ = sn.Close()
 					t.Fatalf("CloneTo(empty): %v", err)
 				}
@@ -810,7 +810,7 @@ func TestEmptyDBCloneSweepScrubMaintAndWaitCommit(t *testing.T) {
 						st.FrontierUnits, leakSet)
 				}
 				checkEmptyOps("clone", cdb)
-				if swept, err := cdb.SweepLeaked(); err != nil || swept != 0 {
+				if swept, err := cdb.SweepLeaked(context.Background()); err != nil || swept != 0 {
 					_ = cdb.Close()
 					t.Fatalf("empty clone SweepLeaked = (%d, %v), want (0, nil)", swept, err)
 				}

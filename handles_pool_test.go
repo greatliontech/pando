@@ -3,6 +3,7 @@
 package pando
 
 import (
+	"context"
 	"testing"
 
 	"github.com/greatliontech/pando/internal/tree"
@@ -17,7 +18,7 @@ import (
 // transaction is one object, so the reissue is certain.
 func TestRetainedHandleRefusesUntilReissued(t *testing.T) {
 	db, _ := openTemp(t, Options{})
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.CreateTree("t", TreeConfig{})
 		if err != nil {
 			return err
@@ -27,7 +28,7 @@ func TestRetainedHandleRefusesUntilReissued(t *testing.T) {
 		t.Fatal(err)
 	}
 	var kept *Tree
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.Tree("t")
 		kept = tr
 		return err
@@ -43,7 +44,7 @@ func TestRetainedHandleRefusesUntilReissued(t *testing.T) {
 		t.Fatal("a handle retained past its closure served before any reissue")
 	}
 	revived := false
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		if _, err := tx.Tree("t"); err != nil {
 			return err
 		}
@@ -66,7 +67,7 @@ func TestRetainedHandleRefusesUntilReissued(t *testing.T) {
 // tree, the same handle object — no handle allocation per closure.
 func TestUpdateHandlesAreReissued(t *testing.T) {
 	db, _ := openTemp(t, Options{})
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		_, err := tx.CreateTree("t", TreeConfig{})
 		return err
 	}); err != nil {
@@ -76,7 +77,7 @@ func TestUpdateHandlesAreReissued(t *testing.T) {
 	var handles [3]*Tree
 	var trees [3]*tree.Tree
 	for i := range txs {
-		if err := db.Update(func(tx *Tx) error {
+		if err := db.Update(context.Background(), func(tx *Tx) error {
 			tr, err := tx.Tree("t")
 			if err != nil {
 				return err

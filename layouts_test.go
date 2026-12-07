@@ -1,6 +1,7 @@
 package pando
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"slices"
@@ -33,7 +34,7 @@ func TestLayoutNamesPersistTheirPageType(t *testing.T) {
 		for branch, bb := range branchBytes {
 			name := fmt.Sprintf("l%d-b%d", leaf, branch)
 			cfg := TreeConfig{Leaf: leaf, Branch: branch}
-			if err := db.Update(func(tx *Tx) error {
+			if err := db.Update(context.Background(), func(tx *Tx) error {
 				tr, err := tx.CreateTree(name, cfg)
 				if err != nil {
 					return err
@@ -96,7 +97,7 @@ func TestUnknownLayoutByteIsCorrupt(t *testing.T) {
 		rec.BranchType = b
 		cases[fmt.Sprintf("branch-%#x", b)] = rec
 	}
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		for name, rec := range cases {
 			if err := tx.reg().Put([]byte(name), tree.EncodeRegRecord(rec)); err != nil {
 				return err

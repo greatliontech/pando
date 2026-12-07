@@ -127,7 +127,7 @@ func seedReadOnlyFixture(t *testing.T, path string, key []byte, smallUnaligned b
 	}
 	if !smallUnaligned {
 		// Add a second commit with deletes so Slot B and RPL segments are populated.
-		if err := db.Update(func(tx *Tx) error {
+		if err := db.Update(context.Background(), func(tx *Tx) error {
 			tr, err := tx.Tree("kv")
 			if err != nil {
 				return err
@@ -221,7 +221,7 @@ func TestReadOnlyPermissionsEncryptedCloneScrubAndZeroWrites(t *testing.T) {
 				t.Fatalf("openWithVFS(ReadOnly): %v", err)
 			}
 			checkOracle(t, wdb, oracle)
-			if rep, err := wdb.Scrub(); err != nil || len(rep.Faults) != 0 || rep.Units == 0 {
+			if rep, err := wdb.Scrub(context.Background()); err != nil || len(rep.Faults) != 0 || rep.Units == 0 {
 				t.Fatalf("Scrub on wrapped ReadOnly DB = (%+v, %v)", rep, err)
 			}
 			if err := wdb.Close(); err != nil {
@@ -301,7 +301,7 @@ func TestReadOnlyPermissionsEncryptedCloneScrubAndZeroWrites(t *testing.T) {
 				t.Fatalf("Snapshot.Seq() = %d, want %d", sn.Seq(), pinnedSeq)
 			}
 			cloneDest := filepath.Join(t.TempDir(), "cloned.pando")
-			if err := sn.CloneTo(cloneDest); err != nil {
+			if err := sn.CloneTo(context.Background(), cloneDest); err != nil {
 				t.Fatalf("Snapshot.CloneTo from ReadOnly DB: %v", err)
 			}
 			if err := sn.Close(); err != nil {
@@ -314,10 +314,10 @@ func TestReadOnlyPermissionsEncryptedCloneScrubAndZeroWrites(t *testing.T) {
 			}
 			t.Cleanup(func() { _ = clonedDB.Close() })
 			checkOracle(t, clonedDB, oracle)
-			if _, err := clonedDB.SweepLeaked(); err != nil {
+			if _, err := clonedDB.SweepLeaked(context.Background()); err != nil {
 				t.Fatalf("SweepLeaked on cloned store: %v", err)
 			}
-			if rep, err := clonedDB.Scrub(); err != nil || len(rep.Faults) != 0 {
+			if rep, err := clonedDB.Scrub(context.Background()); err != nil || len(rep.Faults) != 0 {
 				t.Fatalf("Scrub on cloned store: (%+v, %v)", rep, err)
 			}
 			if err := clonedDB.Close(); err != nil {
@@ -333,7 +333,7 @@ func TestReadOnlyPermissionsEncryptedCloneScrubAndZeroWrites(t *testing.T) {
 			if wp.Backlog != 0 || wp.Waiters != 0 || wp.Slots != 0 || st.WriteSlots != 0 {
 				t.Fatalf("unexpected ReadOnly WritePressure=%+v WriteSlots=%d", wp, st.WriteSlots)
 			}
-			if rep, err := db.Scrub(); err != nil || len(rep.Faults) != 0 || rep.Units == 0 {
+			if rep, err := db.Scrub(context.Background()); err != nil || len(rep.Faults) != 0 || rep.Units == 0 {
 				t.Fatalf("Scrub on ReadOnly DB = (%+v, %v)", rep, err)
 			}
 
@@ -448,41 +448,50 @@ func TestReadOnlyConfigAndMutationRefusals(t *testing.T) {
 	canceledCtx, cancelFn := context.WithCancel(context.Background())
 	cancelFn()
 
-	if err := db.Update(neverCalled); !errors.Is(err, ErrReadOnly) {
+	if err := db.Update(context.Background(), neverCalled); !errors.Is(err, ErrReadOnly) {
 		t.Fatalf("Update = %v, want ErrReadOnly", err)
 	}
-	if err := db.UpdateContext(canceledCtx, neverCalled); !errors.Is(err, ErrReadOnly) {
-		t.Fatalf("UpdateContext(canceled) = %v, want ErrReadOnly", err)
+	if err := db.Update(canceledCtx, neverCalled); !errors.Is(err, ErrReadOnly) {
+		t.Fatalf("Update(canceled) = %v, want ErrReadOnly", err)
 	}
-	if err := db.UpdateScoped([]string{"kv"}, neverCalled); !errors.Is(err, ErrReadOnly) {
+	if err := db.UpdateScoped(context.Background(), []string{"kv"}, neverCalled); !errors.Is(err, ErrReadOnly) {
 		t.Fatalf("UpdateScoped(kv) = %v, want ErrReadOnly", err)
 	}
-	if err := db.UpdateScopedContext(canceledCtx, []string{"kv"}, neverCalled); !errors.Is(err, ErrReadOnly) {
-		t.Fatalf("UpdateScopedContext(canceled, kv) = %v, want ErrReadOnly", err)
+	if err := db.UpdateScoped(canceledCtx, []string{"kv"}, neverCalled); !errors.Is(err, ErrReadOnly) {
+		t.Fatalf("UpdateScoped(canceled, kv) = %v, want ErrReadOnly", err)
 	}
-	if err := db.UpdateScoped(nil, neverCalled); !errors.Is(err, ErrReadOnly) {
+	if err := db.UpdateScoped(context.Background(), nil, neverCalled); !errors.Is(err, ErrReadOnly) {
 		t.Fatalf("UpdateScoped(nil) = %v, want ErrReadOnly", err)
 	}
-	if err := db.Checkpoint(); !errors.Is(err, ErrReadOnly) {
+	if err := db.Checkpoint(context.Background()); !errors.Is(err, ErrReadOnly) {
 		t.Fatalf("Checkpoint = %v, want ErrReadOnly", err)
 	}
-	if err := db.CheckpointContext(canceledCtx); !errors.Is(err, ErrReadOnly) {
-		t.Fatalf("CheckpointContext(canceled) = %v, want ErrReadOnly", err)
+	if err := db.Checkpoint(canceledCtx); !errors.Is(err, ErrReadOnly) {
+		t.Fatalf("Checkpoint(canceled) = %v, want ErrReadOnly", err)
 	}
-	if _, err := db.CompactStep(16); !errors.Is(err, ErrReadOnly) {
+	if _, err := db.CompactStep(context.Background(), 16); !errors.Is(err, ErrReadOnly) {
 		t.Fatalf("CompactStep(16) = %v, want ErrReadOnly", err)
 	}
-	if _, err := db.CompactStep(0); !errors.Is(err, ErrReadOnly) {
+	if _, err := db.CompactStep(canceledCtx, 16); !errors.Is(err, ErrReadOnly) {
+		t.Fatalf("CompactStep(canceled, 16) = %v, want ErrReadOnly", err)
+	}
+	if _, err := db.CompactStep(context.Background(), 0); !errors.Is(err, ErrReadOnly) {
 		t.Fatalf("CompactStep(0) = %v, want ErrReadOnly", err)
 	}
-	if _, err := db.DefragStep(16); !errors.Is(err, ErrReadOnly) {
+	if _, err := db.DefragStep(context.Background(), 16); !errors.Is(err, ErrReadOnly) {
 		t.Fatalf("DefragStep(16) = %v, want ErrReadOnly", err)
 	}
-	if _, err := db.DefragStep(0); !errors.Is(err, ErrReadOnly) {
+	if _, err := db.DefragStep(canceledCtx, 16); !errors.Is(err, ErrReadOnly) {
+		t.Fatalf("DefragStep(canceled, 16) = %v, want ErrReadOnly", err)
+	}
+	if _, err := db.DefragStep(context.Background(), 0); !errors.Is(err, ErrReadOnly) {
 		t.Fatalf("DefragStep(0) = %v, want ErrReadOnly", err)
 	}
-	if swept, err := db.SweepLeaked(); !errors.Is(err, ErrReadOnly) || swept != 0 {
+	if swept, err := db.SweepLeaked(context.Background()); !errors.Is(err, ErrReadOnly) || swept != 0 {
 		t.Fatalf("SweepLeaked = (%d, %v), want (0, ErrReadOnly)", swept, err)
+	}
+	if swept, err := db.SweepLeaked(canceledCtx); !errors.Is(err, ErrReadOnly) || swept != 0 {
+		t.Fatalf("SweepLeaked(canceled) = (%d, %v), want (0, ErrReadOnly)", swept, err)
 	}
 	checkOracle(t, db, oracle)
 
@@ -510,20 +519,24 @@ func TestReadOnlyConfigAndMutationRefusals(t *testing.T) {
 		name string
 		call func() error
 	}{
-		{"Update", func() error { return db.Update(neverCalled) }},
-		{"UpdateContext", func() error { return db.UpdateContext(canceledCtx, neverCalled) }},
-		{"UpdateScoped", func() error { return db.UpdateScoped([]string{"kv"}, neverCalled) }},
-		{"UpdateScopedContext", func() error { return db.UpdateScopedContext(canceledCtx, []string{"kv"}, neverCalled) }},
-		{"Checkpoint", db.Checkpoint},
-		{"CheckpointContext", func() error { return db.CheckpointContext(canceledCtx) }},
-		{"CompactStep(16)", func() error { _, err := db.CompactStep(16); return err }},
-		{"CompactStep(0)", func() error { _, err := db.CompactStep(0); return err }},
-		{"DefragStep(16)", func() error { _, err := db.DefragStep(16); return err }},
-		{"DefragStep(0)", func() error { _, err := db.DefragStep(0); return err }},
-		{"SweepLeaked", func() error { _, err := db.SweepLeaked(); return err }},
+		{"Update", func() error { return db.Update(context.Background(), neverCalled) }},
+		{"Update(canceled)", func() error { return db.Update(canceledCtx, neverCalled) }},
+		{"UpdateScoped", func() error { return db.UpdateScoped(context.Background(), []string{"kv"}, neverCalled) }},
+		{"UpdateScoped(canceled)", func() error { return db.UpdateScoped(canceledCtx, []string{"kv"}, neverCalled) }},
+		{"Checkpoint", func() error { return db.Checkpoint(context.Background()) }},
+		{"Checkpoint(canceled)", func() error { return db.Checkpoint(canceledCtx) }},
+		{"CompactStep(16)", func() error { _, err := db.CompactStep(context.Background(), 16); return err }},
+		{"CompactStep(canceled)", func() error { _, err := db.CompactStep(canceledCtx, 16); return err }},
+		{"CompactStep(0)", func() error { _, err := db.CompactStep(context.Background(), 0); return err }},
+		{"DefragStep(16)", func() error { _, err := db.DefragStep(context.Background(), 16); return err }},
+		{"DefragStep(canceled)", func() error { _, err := db.DefragStep(canceledCtx, 16); return err }},
+		{"DefragStep(0)", func() error { _, err := db.DefragStep(context.Background(), 0); return err }},
+		{"SweepLeaked", func() error { _, err := db.SweepLeaked(context.Background()); return err }},
+		{"SweepLeaked(canceled)", func() error { _, err := db.SweepLeaked(canceledCtx); return err }},
 		{"View", func() error { return db.View(neverCalled) }},
 		{"Snapshot", func() error { _, err := db.Snapshot(); return err }},
-		{"Scrub", func() error { _, err := db.Scrub(); return err }},
+		{"Scrub", func() error { _, err := db.Scrub(context.Background()); return err }},
+		{"Scrub(canceled)", func() error { _, err := db.Scrub(canceledCtx); return err }},
 		{"WaitCommit", func() error { _, err := db.WaitCommit(context.Background(), 0); return err }},
 		{"Close", db.Close},
 	} {
@@ -1213,10 +1226,10 @@ func TestReadOnlyInvalidKeyLockReleaseAndTamperedFrameVerdicts(t *testing.T) {
 					t.Fatalf("ReadOnly View(%s) wrapper failed: %v", target, err)
 				}
 
-				// Scrub must record >= 1 ErrCorrupt + ErrDigest fault.
-				rep, scrubErr := roDB.Scrub()
-				if scrubErr != nil {
-					t.Fatalf("ReadOnly Scrub(%s) unexpected top-level err: %v", target, scrubErr)
+				// Scrub must return ErrCorrupt + ErrDigest and record >= 1 matching fault.
+				rep, scrubErr := roDB.Scrub(context.Background())
+				if !errors.Is(scrubErr, ErrCorrupt) || !errors.Is(scrubErr, ErrDigest) {
+					t.Fatalf("ReadOnly Scrub(%s) err = %v, want ErrCorrupt + ErrDigest", target, scrubErr)
 				}
 				if len(rep.Faults) == 0 || !errors.Is(rep.Faults[0].Err, ErrCorrupt) || !errors.Is(rep.Faults[0].Err, ErrDigest) {
 					t.Fatalf("ReadOnly Scrub(%s) faults = %+v, want ErrCorrupt + ErrDigest", target, rep.Faults)
@@ -1230,7 +1243,7 @@ func TestReadOnlyInvalidKeyLockReleaseAndTamperedFrameVerdicts(t *testing.T) {
 				defer func() { _ = sn.Close() }()
 				cloneDir := t.TempDir()
 				cloneDest := filepath.Join(cloneDir, "clone.pando")
-				cloneErr := sn.CloneTo(cloneDest)
+				cloneErr := sn.CloneTo(context.Background(), cloneDest)
 				if !errors.Is(cloneErr, ErrCorrupt) || !errors.Is(cloneErr, ErrDigest) {
 					t.Fatalf("ReadOnly CloneTo(%s) = %v, want ErrCorrupt + ErrDigest", target, cloneErr)
 				}

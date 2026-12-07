@@ -2,6 +2,7 @@ package pando
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -22,7 +23,7 @@ func TestPublicCursorReverse(t *testing.T) {
 	defer db.Close()
 	const n = 1000
 	key := func(i int) []byte { return []byte(fmt.Sprintf("k%05d", i)) }
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.CreateTree("t", TreeConfig{})
 		if err != nil {
 			return err
@@ -109,7 +110,7 @@ func TestPublicCursorReverse(t *testing.T) {
 func TestPublicCursorErrReportsARottenPage(t *testing.T) {
 	db, path := openTemp(t, Options{})
 	var root uint64
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.CreateTree("t", TreeConfig{})
 		if err != nil {
 			return err

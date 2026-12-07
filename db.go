@@ -49,10 +49,13 @@ const (
 	WriteWindowsOn
 )
 
-// CrossProcessOptions configures opt-in local cross-process coordination
-// (1 writer + N readers) via a disposable <path>.lock sidecar. A nil pointer on
-// Options selects exclusive single-process mode with zero coordination
-// overhead.
+// CrossProcessOptions configures opt-in local multi-process coordination via a
+// disposable <path>.lock sidecar. Every participating process opens with a
+// non-nil CrossProcess option (do not mix ReadOnly with CrossProcess): any
+// open process may write (serialized one active write batch at a time across
+// processes) while up to MaxReaders Views and Snapshots run concurrently. A
+// nil pointer on Options selects exclusive single-process mode with zero
+// coordination overhead.
 type CrossProcessOptions struct {
 	// MaxReaders bounds concurrent cross-process View and Snapshot pins
 	// across all open handles (default 4096; maximum 1<<20).
@@ -82,10 +85,10 @@ type Options struct {
 	// supplying a key for an unencrypted store fails with ErrInvalidKey.
 	EncryptionKey []byte
 	// Anchored selects anchored durability: Update returns once its batch is
-	// published in memory (no per-commit sync barrier), and Checkpoint,
-	// CheckpointContext, or Close flushes all commits since the last anchor in
-	// one barrier pair. A crash loses at most un-checkpointed commits and never
-	// corrupts the store. Incompatible with CrossProcess and ReadOnly.
+	// published in memory (no per-commit sync barrier), and Checkpoint or Close
+	// flushes all commits since the last anchor in one barrier pair. A crash
+	// loses at most un-checkpointed commits and never corrupts the store.
+	// Incompatible with CrossProcess and ReadOnly.
 	Anchored bool
 	// NoFullFsync relaxes macOS durability barriers from fcntl(F_FULLFSYNC) to
 	// fsync(2). Faster when drive write-cache loss on power failure is
@@ -105,8 +108,10 @@ type Options struct {
 	// Hints supplies advisory memory-mapping hints on the read mapping. Hints
 	// are silently ignored where unsupported by the OS or kernel.
 	Hints MapHints
-	// CrossProcess enables local cross-process coordination (1 writer + N
-	// readers) via a disposable <path>.lock sidecar when non-nil. Requires
+	// CrossProcess enables local multi-process coordination via a disposable
+	// <path>.lock sidecar when non-nil: all participating processes open with
+	// CrossProcess, any process may write (serialized one active write batch at
+	// a time) while up to MaxReaders readers run concurrently. Requires
 	// every-commit durability (Anchored == false) and a local filesystem path.
 	// Incompatible with ReadOnly and Memory.
 	CrossProcess *CrossProcessOptions
@@ -338,7 +343,7 @@ func createWithVFS(path string, opt Options, vfs pager.VFS, init func(*Tx) error
 			return werr
 		}
 		if opt.Anchored {
-			if werr = db.Checkpoint(); werr != nil {
+			if werr = db.Checkpoint(context.Background()); werr != nil {
 				return werr
 			}
 		}
@@ -495,6 +500,9 @@ func (db *DB) startLoop(opt Options) {
 // Close more than once returns ErrClosed.
 func (db *DB) Close() error {
 	if !db.gate.shut(func() {
+		if db.maint != nil {
+			db.maint.cancel()
+		}
 		close(db.waitClose)
 		db.notifyFaultWaiters()
 	}) {

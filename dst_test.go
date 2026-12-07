@@ -4,6 +4,7 @@ package pando_test
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"slices"
@@ -232,7 +233,7 @@ func dstWorkload(db *pando.DB, p *dstProgress, n int, anchored bool) {
 		go func() {
 			for {
 				before := p.committed.Load()
-				if err := db.Checkpoint(); err != nil {
+				if err := db.Checkpoint(context.Background()); err != nil {
 					return // closed or crashed mid-flight
 				}
 				// Everything committed before the call is now anchored.
@@ -247,7 +248,7 @@ func dstWorkload(db *pando.DB, p *dstProgress, n int, anchored bool) {
 		}()
 	}
 	for i := int64(1); i <= int64(n); i++ {
-		err := db.Update(func(tx *pando.Tx) error { return dstCommitStep(tx, i) })
+		err := db.Update(context.Background(), func(tx *pando.Tx) error { return dstCommitStep(tx, i) })
 		if err != nil {
 			return // crashed underneath us
 		}
@@ -336,7 +337,7 @@ func TestDSTCrashRecoveryEveryCommit(t *testing.T) {
 						if err != nil {
 							return
 						}
-						if err := db.Update(func(tx *pando.Tx) error {
+						if err := db.Update(context.Background(), func(tx *pando.Tx) error {
 							_, err := tx.CreateTree("t", pando.TreeConfig{})
 							return err
 						}); err != nil {
@@ -393,7 +394,7 @@ func TestDSTAnchoredBound(t *testing.T) {
 						if err != nil {
 							return
 						}
-						if err := db.Update(func(tx *pando.Tx) error {
+						if err := db.Update(context.Background(), func(tx *pando.Tx) error {
 							// Buffered with a flush policy: drain
 							// cascades, spills, and fullest-band
 							// drains ride the same crash schedules as
@@ -434,7 +435,7 @@ func TestDSTReadersUnderChurn(t *testing.T) {
 						t.Fatalf("open: %v", err)
 					}
 					defer db.Close()
-					if err := db.Update(func(tx *pando.Tx) error {
+					if err := db.Update(context.Background(), func(tx *pando.Tx) error {
 						tr, err := tx.CreateTree("t", pando.TreeConfig{})
 						if err != nil {
 							return err
@@ -488,7 +489,7 @@ func TestDSTReadersUnderChurn(t *testing.T) {
 						}()
 					}
 					for round := 1; round <= 6; round++ {
-						if err := db.Update(func(tx *pando.Tx) error {
+						if err := db.Update(context.Background(), func(tx *pando.Tx) error {
 							tr, err := tx.Tree("t")
 							if err != nil {
 								return err
@@ -552,7 +553,7 @@ func TestDSTBulkLoadUnderCrash(t *testing.T) {
 						if err != nil {
 							return
 						}
-						if err := db.Update(func(tx *pando.Tx) error {
+						if err := db.Update(context.Background(), func(tx *pando.Tx) error {
 							_, err := tx.CreateTree("t", pando.TreeConfig{})
 							return err
 						}); err != nil {
@@ -571,7 +572,7 @@ func TestDSTBulkLoadUnderCrash(t *testing.T) {
 								i++
 								return kb, vb, true, nil
 							}
-							if err := db.Update(func(tx *pando.Tx) error {
+							if err := db.Update(context.Background(), func(tx *pando.Tx) error {
 								tr, err := tx.Tree("t")
 								if err != nil {
 									return err
@@ -687,7 +688,7 @@ func dstScopedWorkload(db *pando.DB, p *dstScopedProgress, rounds int) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			errs[0] = db.Update(func(tx *pando.Tx) error {
+			errs[0] = db.Update(context.Background(), func(tx *pando.Tx) error {
 				close(slowStarted)
 				time.Sleep(2 * time.Millisecond)
 				return nil
@@ -702,7 +703,7 @@ func dstScopedWorkload(db *pando.DB, p *dstScopedProgress, rounds int) {
 			wg.Add(1)
 			go func(w int) {
 				defer wg.Done()
-				errs[1+w] = db.UpdateScoped([]string{names[w]}, func(tx *pando.Tx) error {
+				errs[1+w] = db.UpdateScoped(context.Background(), []string{names[w]}, func(tx *pando.Tx) error {
 					tr, err := tx.Tree(names[w])
 					if err != nil {
 						return err
@@ -717,7 +718,7 @@ func dstScopedWorkload(db *pando.DB, p *dstScopedProgress, rounds int) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			errs[3] = db.Checkpoint()
+			errs[3] = db.Checkpoint(context.Background())
 		}()
 		wg.Wait()
 		for _, err := range errs {
@@ -761,7 +762,7 @@ func TestDSTScopedAnchoredBound(t *testing.T) {
 						if err != nil {
 							return
 						}
-						if err := db.Update(func(tx *pando.Tx) error {
+						if err := db.Update(context.Background(), func(tx *pando.Tx) error {
 							for _, n := range []string{"a", "b"} {
 								if _, err := tx.CreateTree(n, pando.TreeConfig{}); err != nil {
 									return err
@@ -840,7 +841,7 @@ func TestDSTMaintenanceCrash(t *testing.T) {
 						if err != nil {
 							return
 						}
-						if err := db.Update(func(tx *pando.Tx) error {
+						if err := db.Update(context.Background(), func(tx *pando.Tx) error {
 							_, err := tx.CreateTree("t", pando.TreeConfig{})
 							return err
 						}); err != nil {
@@ -861,7 +862,7 @@ func TestDSTMaintenanceCrash(t *testing.T) {
 						// and a short sleep hands the scheduler a
 						// crash window inside the maintenance era.
 						for i := int64(1); i <= 4000; i++ {
-							err := db.Update(func(tx *pando.Tx) error { return dstCommitStep(tx, i) })
+							err := db.Update(context.Background(), func(tx *pando.Tx) error { return dstCommitStep(tx, i) })
 							if err != nil {
 								return // crash mid-flight
 							}
@@ -876,10 +877,10 @@ func TestDSTMaintenanceCrash(t *testing.T) {
 								pinnedAt = i
 							}
 							if i%20 == 0 {
-								if _, err := db.CompactStep(64); err != nil {
+								if _, err := db.CompactStep(context.Background(), 64); err != nil {
 									return
 								}
-								if _, err := db.SweepLeaked(); err != nil {
+								if _, err := db.SweepLeaked(context.Background()); err != nil {
 									return
 								}
 								if anchored {
@@ -937,12 +938,12 @@ func TestDSTMaintenanceCrash(t *testing.T) {
 					// the crash orphaned escapes the reachability
 					// argument (a stale relocation target is exactly a
 					// leaked page the sweep must re-enter).
-					swept, err := db.SweepLeaked()
+					swept, err := db.SweepLeaked(context.Background())
 					if err != nil {
 						t.Fatal(err)
 					}
 					_ = swept // any count is legal; the sweep itself must succeed
-					if _, err := db.CompactStep(64); err != nil {
+					if _, err := db.CompactStep(context.Background(), 64); err != nil {
 						t.Fatal(err)
 					}
 					if err := db.View(func(tx *pando.Tx) error {
@@ -975,7 +976,7 @@ func TestDSTMixedGeometry(t *testing.T) {
 						if err != nil {
 							return
 						}
-						if err := db.Update(func(tx *pando.Tx) error {
+						if err := db.Update(context.Background(), func(tx *pando.Tx) error {
 							for e, n := range names {
 								if _, err := tx.CreateTree(n, pando.TreeConfig{NodeSize: pando.NodeSize(e)}); err != nil {
 									return err
@@ -986,7 +987,7 @@ func TestDSTMixedGeometry(t *testing.T) {
 							return
 						}
 						for i := int64(1); i <= 300; i++ {
-							err := db.Update(func(tx *pando.Tx) error {
+							err := db.Update(context.Background(), func(tx *pando.Tx) error {
 								for _, n := range names {
 									if err := dstCommitStepOn(tx, n, i); err != nil {
 										return err
@@ -1039,7 +1040,7 @@ func TestDSTMixedGeometry(t *testing.T) {
 					// any-count contract): no maintenance ran, so a
 					// crash alone cannot orphan pages — anything swept
 					// is a live unit misread as leaked.
-					if swept, err := db.SweepLeaked(); err != nil || swept != 0 {
+					if swept, err := db.SweepLeaked(context.Background()); err != nil || swept != 0 {
 						t.Fatalf("post-recovery sweep: swept=%d err=%v", swept, err)
 					}
 				})
@@ -1083,7 +1084,7 @@ func TestDSTMixedGeometryDeleteRangeAndDefragCrash(t *testing.T) {
 						}
 
 						for step := int64(1); step <= 120; step++ {
-							if err := db.Update(func(tx *pando.Tx) error {
+							if err := db.Update(context.Background(), func(tx *pando.Tx) error {
 								for _, name := range names {
 									tr, err := tx.Tree(name)
 									if err != nil {
@@ -1116,7 +1117,7 @@ func TestDSTMixedGeometryDeleteRangeAndDefragCrash(t *testing.T) {
 							committed.Store(step)
 
 							if step%5 == 0 {
-								if _, err := db.DefragStep(32); err != nil {
+								if _, err := db.DefragStep(context.Background(), 32); err != nil {
 									return
 								}
 								time.Sleep(500 * time.Microsecond)
@@ -1134,11 +1135,11 @@ func TestDSTMixedGeometryDeleteRangeAndDefragCrash(t *testing.T) {
 					}
 					defer rdb.Close()
 
-					rep, err := rdb.Scrub()
+					rep, err := rdb.Scrub(context.Background())
 					if err != nil || len(rep.Faults) != 0 {
 						t.Fatalf("post-crash Scrub = (%+v, %v)", rep, err)
 					}
-					if swept, err := rdb.SweepLeaked(); err != nil || swept != 0 {
+					if swept, err := rdb.SweepLeaked(context.Background()); err != nil || swept != 0 {
 						t.Fatalf("post-crash SweepLeaked = (%d, %v), want (0, nil)", swept, err)
 					}
 

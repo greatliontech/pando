@@ -3,6 +3,7 @@
 package pando_test
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"runtime"
@@ -31,7 +32,7 @@ func TestDSTLockReleasedByCrash(t *testing.T) {
 					go simulation.Process("holder", func() {
 						db, err := create()
 						if err == nil {
-							err = db.Update(func(tx *pando.Tx) error {
+							err = db.Update(context.Background(), func(tx *pando.Tx) error {
 								tr, err := tx.CreateTree("t", pando.TreeConfig{})
 								if err != nil {
 									return err
@@ -216,7 +217,7 @@ func TestDSTReadOnlySharingCrashAndModeExclusion(t *testing.T) {
 					go simulation.Process("cp-holder", func() {
 						db, err := pando.Open(dstPath, cpOpt)
 						if err == nil {
-							err = db.Update(func(tx *pando.Tx) error {
+							err = db.Update(context.Background(), func(tx *pando.Tx) error {
 								tr, err := tx.Tree("t")
 								if err != nil {
 									return err

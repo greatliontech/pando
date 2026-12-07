@@ -2,6 +2,7 @@ package pando
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -20,7 +21,7 @@ func TestSwallowedErrorRollsBack(t *testing.T) {
 	db, path := openTemp(t, Options{})
 	// A key past the derived inline threshold gets a key extent.
 	bigKey := append(bytes.Repeat([]byte{'K'}, 3000), []byte("-tail")...)
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.CreateTree("t", TreeConfig{})
 		if err != nil {
 			return err
@@ -63,7 +64,7 @@ func TestSwallowedErrorRollsBack(t *testing.T) {
 	defer db2.Close()
 	// The closure's second mutation fails (the upsert ties through the
 	// corrupt extent) — and the closure swallows it.
-	err = db2.Update(func(tx *Tx) error {
+	err = db2.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.Tree("t")
 		if err != nil {
 			return err
@@ -101,7 +102,7 @@ func TestSwallowedErrorRollsBack(t *testing.T) {
 func TestRunDigestCatchesFollowerCorruption(t *testing.T) {
 	db, path := openTemp(t, Options{})
 	big := bytes.Repeat([]byte{0xd7}, 2*4096+33)
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.CreateTree("t", TreeConfig{})
 		if err != nil {
 			return err
@@ -140,7 +141,7 @@ func TestRunDigestCatchesFollowerCorruption(t *testing.T) {
 func TestPoisonKeepsTheFirstFailure(t *testing.T) {
 	db, _ := openTemp(t, Options{})
 	defer db.Close()
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		for _, n := range []string{"t", "u", "w"} {
 			if _, err := tx.CreateTree(n, TreeConfig{}); err != nil {
 				return err
@@ -164,7 +165,7 @@ func TestPoisonKeepsTheFirstFailure(t *testing.T) {
 		}
 	}
 	failing := func() ([]byte, []byte, bool, error) { return nil, nil, false, errBoom }
-	err := db.Update(func(tx *Tx) error {
+	err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.Tree("t")
 		if err != nil {
 			return err

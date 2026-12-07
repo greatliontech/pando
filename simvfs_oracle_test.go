@@ -2,6 +2,7 @@ package pando
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"maps"
@@ -630,7 +631,7 @@ func (m *modelDB) AssertMatches(t testing.TB, db *DB, checkConfig bool) {
 	}
 
 	if db.p.Checksums() || db.p.Encrypted() {
-		rep, err := db.Scrub()
+		rep, err := db.Scrub(context.Background())
 		if err != nil || len(rep.Faults) != 0 {
 			t.Fatalf("Scrub = (faults=%v, err=%v), want clean", rep.Faults, err)
 		}

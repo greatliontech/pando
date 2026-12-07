@@ -88,7 +88,7 @@ func TestOptionsMemoryContractShrinkCloneAndConcurrency(t *testing.T) {
 	}
 
 	bigPayload := bytes.Repeat([]byte{'M'}, 8192)
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.Tree("items")
 		if err != nil {
 			return err
@@ -112,7 +112,7 @@ func TestOptionsMemoryContractShrinkCloneAndConcurrency(t *testing.T) {
 		t.Fatalf("Snapshot: %v", err)
 	}
 	clonePath := filepath.Join(t.TempDir(), "exported.pando")
-	if err := sn.CloneTo(clonePath); err != nil {
+	if err := sn.CloneTo(context.Background(), clonePath); err != nil {
 		sn.Close()
 		t.Fatalf("Snapshot.CloneTo from Memory DB: %v", err)
 	}
@@ -148,7 +148,7 @@ func TestOptionsMemoryContractShrinkCloneAndConcurrency(t *testing.T) {
 		}
 	}
 
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.Tree("items")
 		if err != nil {
 			return err
@@ -158,7 +158,7 @@ func TestOptionsMemoryContractShrinkCloneAndConcurrency(t *testing.T) {
 		t.Fatalf("DeleteRange: %v", err)
 	}
 	for i := 0; i < 24; i++ {
-		rep, err := db.CompactStep(256)
+		rep, err := db.CompactStep(context.Background(), 256)
 		if err != nil {
 			t.Fatalf("CompactStep %d: %v", i, err)
 		}
@@ -171,7 +171,7 @@ func TestOptionsMemoryContractShrinkCloneAndConcurrency(t *testing.T) {
 		t.Fatalf("MemoryVFS did not decommit shrunk tail: shrunk=%d >= peak=%d", shrunkCommitted, peakCommitted)
 	}
 
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		_, err := tx.CreateTree("aux", TreeConfig{})
 		return err
 	}); err != nil {
@@ -204,7 +204,7 @@ func TestOptionsMemoryContractShrinkCloneAndConcurrency(t *testing.T) {
 				treeName = "aux"
 			}
 			for j := 0; j < 25; j++ {
-				if err := db.UpdateScopedContext(context.Background(), []string{treeName}, func(tx *Tx) error {
+				if err := db.UpdateScoped(context.Background(), []string{treeName}, func(tx *Tx) error {
 					tr, err := tx.Tree(treeName)
 					if err != nil {
 						return err
@@ -235,7 +235,7 @@ func TestOptionsMemoryContractShrinkCloneAndConcurrency(t *testing.T) {
 	if err := <-waitDone; err != nil {
 		t.Fatalf("WaitCommit on Memory DB: %v", err)
 	}
-	if leaked, err := db.SweepLeaked(); err != nil || leaked != 0 {
+	if leaked, err := db.SweepLeaked(context.Background()); err != nil || leaked != 0 {
 		t.Fatalf("SweepLeaked = (%d, %v), want (0, nil)", leaked, err)
 	}
 }
@@ -282,7 +282,7 @@ func TestBackendModesOracleMatrix(t *testing.T) {
 			}()
 
 			bigVal := bytes.Repeat([]byte{0x5A}, 10_000)
-			if err := db.Update(func(tx *Tx) error {
+			if err := db.Update(context.Background(), func(tx *Tx) error {
 				for _, tc := range configs {
 					tr, err := tx.Tree(tc.name)
 					if err != nil {
@@ -326,7 +326,7 @@ func TestBackendModesOracleMatrix(t *testing.T) {
 				v := fmt.Appendf(nil, "lval-%04d", i)
 				loaded = append(loaded, [2][]byte{k, v})
 			}
-			if err := db.UpdateContext(context.Background(), func(tx *Tx) error {
+			if err := db.Update(context.Background(), func(tx *Tx) error {
 				trPlain, err := tx.Tree("plain")
 				if err != nil {
 					return err
@@ -386,13 +386,13 @@ func TestBackendModesOracleMatrix(t *testing.T) {
 				t.Fatalf("Snapshot.Close: %v", err)
 			}
 
-			if _, err := db.CompactStep(64); err != nil {
+			if _, err := db.CompactStep(context.Background(), 64); err != nil {
 				t.Fatalf("CompactStep: %v", err)
 			}
-			if _, err := db.DefragStep(64); err != nil {
+			if _, err := db.DefragStep(context.Background(), 64); err != nil {
 				t.Fatalf("DefragStep: %v", err)
 			}
-			if leaked, err := db.SweepLeaked(); err != nil || leaked != 0 {
+			if leaked, err := db.SweepLeaked(context.Background()); err != nil || leaked != 0 {
 				t.Fatalf("SweepLeaked = (%d, %v), want (0, nil)", leaked, err)
 			}
 			model.AssertMatches(t, db, true)

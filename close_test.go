@@ -23,7 +23,7 @@ func stallCommitter(db *DB) (release func(), stalled <-chan struct{}) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		_ = db.Update(func(*Tx) error {
+		_ = db.Update(context.Background(), func(*Tx) error {
 			close(started)
 			<-gate
 			return nil
@@ -73,7 +73,7 @@ func closeWithQueuedUpdates(t *testing.T) {
 	defer release()
 	results := make(chan error, queued)
 	for i := 0; i < queued; i++ {
-		go func() { results <- db.Update(func(*Tx) error { return nil }) }()
+		go func() { results <- db.Update(context.Background(), func(*Tx) error { return nil }) }()
 	}
 	deadline := time.Now().Add(10 * time.Second)
 	for db.Stats().WriteBacklog < queued+1 {
@@ -106,7 +106,7 @@ func closeWithQueuedUpdates(t *testing.T) {
 		t.Fatal("Close never returned")
 	}
 	<-stalled
-	if err := db.Update(func(*Tx) error { return nil }); !errors.Is(err, ErrClosed) {
+	if err := db.Update(context.Background(), func(*Tx) error { return nil }); !errors.Is(err, ErrClosed) {
 		t.Fatal(fmt.Errorf("update after Close = %v, want ErrClosed", err))
 	}
 }
@@ -117,7 +117,7 @@ func closeWithQueuedUpdates(t *testing.T) {
 func TestCloseUpdateRace(t *testing.T) {
 	for round := 0; round < 20; round++ {
 		db, _ := openTemp(t, Options{})
-		if err := db.Update(func(tx *Tx) error {
+		if err := db.Update(context.Background(), func(tx *Tx) error {
 			_, err := tx.CreateTree("t", TreeConfig{})
 			return err
 		}); err != nil {
@@ -129,7 +129,7 @@ func TestCloseUpdateRace(t *testing.T) {
 			go func(w int) {
 				defer wg.Done()
 				for i := 0; ; i++ {
-					err := db.Update(func(tx *Tx) error {
+					err := db.Update(context.Background(), func(tx *Tx) error {
 						tr, err := tx.Tree("t")
 						if err != nil {
 							return err
@@ -160,7 +160,7 @@ func TestCloseUpdateRace(t *testing.T) {
 // borrowed mapping slices — it blocks until live Views return.
 func TestCloseWaitsForViews(t *testing.T) {
 	db, _ := openTemp(t, Options{})
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.CreateTree("t", TreeConfig{})
 		if err != nil {
 			return err
@@ -274,7 +274,7 @@ func TestStatsAfterCloseReturnsTheFinalSnapshot(t *testing.T) {
 		t.Run(mode.name, func(t *testing.T) {
 			db, _ := openTemp(t, mode.opt)
 			for i := 0; i < 3; i++ {
-				if err := db.Update(func(tx *Tx) error {
+				if err := db.Update(context.Background(), func(tx *Tx) error {
 					tr, err := tx.CreateTree(fmt.Sprintf("t%d", i), TreeConfig{})
 					if err != nil {
 						return err
@@ -291,7 +291,7 @@ func TestStatsAfterCloseReturnsTheFinalSnapshot(t *testing.T) {
 			}
 			// Churn: retired units list a reclaim backlog — a level, not
 			// a load count, that Close leaves standing.
-			if err := db.Update(func(tx *Tx) error {
+			if err := db.Update(context.Background(), func(tx *Tx) error {
 				tr, err := tx.Tree("t0")
 				if err != nil {
 					return err
@@ -300,7 +300,7 @@ func TestStatsAfterCloseReturnsTheFinalSnapshot(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
-			if err := db.Update(func(tx *Tx) error { return fmt.Errorf("a refused closure") }); err == nil {
+			if err := db.Update(context.Background(), func(tx *Tx) error { return fmt.Errorf("a refused closure") }); err == nil {
 				t.Fatal("the failing closure succeeded")
 			}
 			before := db.Stats()
@@ -462,7 +462,7 @@ func TestLifecycleCloseAndWaitMatrix(t *testing.T) {
 					releasePeer = func() { once.Do(func() { close(peerGate) }) }
 					defer releasePeer()
 					go func() {
-						peerDone <- peer.Update(func(tx *Tx) error {
+						peerDone <- peer.Update(context.Background(), func(tx *Tx) error {
 							close(peerEntered)
 							<-peerGate
 							tr, err := tx.Tree("a")
@@ -560,7 +560,7 @@ func TestLifecycleCloseAndWaitMatrix(t *testing.T) {
 						var uerr error
 						switch idx % 3 {
 						case 0:
-							uerr = db.Update(func(tx *Tx) error {
+							uerr = db.Update(context.Background(), func(tx *Tx) error {
 								tr, err := tx.Tree("a")
 								if err != nil {
 									return err
@@ -568,7 +568,7 @@ func TestLifecycleCloseAndWaitMatrix(t *testing.T) {
 								return tr.Put([]byte(key), []byte("ok"))
 							})
 						case 1:
-							uerr = db.UpdateContext(cancelCtx, func(tx *Tx) error {
+							uerr = db.Update(cancelCtx, func(tx *Tx) error {
 								tr, err := tx.Tree("a")
 								if err != nil {
 									return err
@@ -576,7 +576,7 @@ func TestLifecycleCloseAndWaitMatrix(t *testing.T) {
 								return tr.Put([]byte(key), []byte("ok"))
 							})
 						case 2:
-							uerr = db.UpdateScopedContext(cancelCtx, []string{"b"}, func(tx *Tx) error {
+							uerr = db.UpdateScoped(cancelCtx, []string{"b"}, func(tx *Tx) error {
 								tr, err := tx.Tree("b")
 								if err != nil {
 									return err
@@ -683,7 +683,7 @@ func TestLifecycleCloseAndWaitMatrix(t *testing.T) {
 					t.Fatalf("reopen ReadOnly: %v", err)
 				}
 				defer verifyDB.Close()
-				if rep, err := verifyDB.Scrub(); err != nil || len(rep.Faults) != 0 {
+				if rep, err := verifyDB.Scrub(context.Background()); err != nil || len(rep.Faults) != 0 {
 					t.Fatalf("reopen Scrub = (%+v, %v)", rep, err)
 				}
 				if err := verifyDB.View(func(tx *Tx) error {

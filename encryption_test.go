@@ -2,6 +2,7 @@ package pando
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -53,7 +54,7 @@ func TestEncryptedKeyConfigRefusalTable(t *testing.T) {
 		t.Fatal(err)
 	}
 	clear(callerKey) // caller wipes key immediately after Create
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.Tree("t")
 		if err != nil {
 			return err
@@ -147,7 +148,7 @@ func TestCompactRelocateDetectsPostOpenOverflowRot(t *testing.T) {
 				// Create low-unit free space, then place an overflow value high above it,
 				// then delete the low keys so CompactStep relocates the high overflow run downward!
 				bigVal := bytes.Repeat([]byte{0x3c}, 2*4096+77)
-				if err := db.Update(func(tx *Tx) error {
+				if err := db.Update(context.Background(), func(tx *Tx) error {
 					tr, err := tx.CreateTree("t", TreeConfig{})
 					if err != nil {
 						return err
@@ -161,7 +162,7 @@ func TestCompactRelocateDetectsPostOpenOverflowRot(t *testing.T) {
 				}); err != nil {
 					t.Fatal(err)
 				}
-				if err := db.Update(func(tx *Tx) error {
+				if err := db.Update(context.Background(), func(tx *Tx) error {
 					tr, err := tx.Tree("t")
 					if err != nil {
 						return err
@@ -214,7 +215,7 @@ func TestCompactRelocateDetectsPostOpenOverflowRot(t *testing.T) {
 				}
 				_ = f.Close()
 
-				_, cerr := db.CompactStep(6)
+				_, cerr := db.CompactStep(context.Background(), 6)
 				if !errors.Is(cerr, ErrCorrupt) || !errors.Is(cerr, ErrDigest) {
 					t.Fatalf("CompactStep over post-warm rotted overflow run = %v, want ErrCorrupt+ErrDigest", cerr)
 				}
@@ -241,7 +242,7 @@ func TestEncryptedWarmViewZeroAllocs(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			db, _ := openTemp(t, Options{EncryptionKey: key})
 			defer db.Close()
-			if err := db.Update(func(tx *Tx) error {
+			if err := db.Update(context.Background(), func(tx *Tx) error {
 				tr, err := tx.CreateTree("t", tc.cfg)
 				if err != nil {
 					return err
@@ -375,7 +376,7 @@ func TestPropEncryptedDBStateful(t *testing.T) {
 					}
 					batch = append(batch, kv{k, v})
 				}
-				if err := db.Update(func(tx *Tx) error {
+				if err := db.Update(context.Background(), func(tx *Tx) error {
 					tr, err := tx.Tree("a")
 					if err != nil {
 						return err
@@ -398,7 +399,7 @@ func TestPropEncryptedDBStateful(t *testing.T) {
 				hiID := rapid.IntRange(loID, 61).Draw(t, fmt.Sprintf("hi%d", step))
 				lo := fmt.Sprintf("k/%04d", loID)
 				hi := fmt.Sprintf("k/%04d", hiID)
-				if err := db.Update(func(tx *Tx) error {
+				if err := db.Update(context.Background(), func(tx *Tx) error {
 					tr, err := tx.Tree("a")
 					if err != nil {
 						return err
@@ -418,7 +419,7 @@ func TestPropEncryptedDBStateful(t *testing.T) {
 				vA := append(bytes.Clone(canary), []byte("-scoped")...)
 				errs := make(chan error, 2)
 				go func() {
-					errs <- db.UpdateScoped([]string{"a"}, func(tx *Tx) error {
+					errs <- db.UpdateScoped(context.Background(), []string{"a"}, func(tx *Tx) error {
 						tr, err := tx.Tree("a")
 						if err != nil {
 							return err
@@ -431,7 +432,7 @@ func TestPropEncryptedDBStateful(t *testing.T) {
 				binary.BigEndian.PutUint64(sfx[:], uint64(step+1))
 				bKey = append([]byte(fmt.Sprintf("row/%02d", step%4)), sfx[:]...)
 				go func() {
-					errs <- db.UpdateScoped([]string{"b"}, func(tx *Tx) error {
+					errs <- db.UpdateScoped(context.Background(), []string{"b"}, func(tx *Tx) error {
 						tr, err := tx.Tree("b")
 						if err != nil {
 							return err
@@ -454,7 +455,7 @@ func TestPropEncryptedDBStateful(t *testing.T) {
 				}
 				slices.Sort(keys)
 				val := append(bytes.Clone(canary), []byte("-loaded")...)
-				if err := db.Update(func(tx *Tx) error {
+				if err := db.Update(context.Background(), func(tx *Tx) error {
 					tr, err := tx.Tree("a")
 					if err != nil {
 						return err
@@ -478,17 +479,17 @@ func TestPropEncryptedDBStateful(t *testing.T) {
 			case 5:
 				// Maintenance: Checkpoint, CompactStep, DefragStep, Scrub.
 				if anchored {
-					if err := db.Checkpoint(); err != nil {
+					if err := db.Checkpoint(context.Background()); err != nil {
 						t.Fatal(err)
 					}
 				}
-				if _, err := db.CompactStep(32); err != nil {
+				if _, err := db.CompactStep(context.Background(), 32); err != nil {
 					t.Fatal(err)
 				}
-				if _, err := db.DefragStep(32); err != nil {
+				if _, err := db.DefragStep(context.Background(), 32); err != nil {
 					t.Fatal(err)
 				}
-				rep, err := db.Scrub()
+				rep, err := db.Scrub(context.Background())
 				if err != nil || len(rep.Faults) != 0 {
 					t.Fatalf("Scrub: err=%v faults=%v", err, rep.Faults)
 				}
@@ -519,7 +520,7 @@ func TestPropEncryptedDBStateful(t *testing.T) {
 			t.Fatal(err)
 		}
 		clonePath := filepath.Join(dir, "clone.pando")
-		if err := sn.CloneTo(clonePath); err != nil {
+		if err := sn.CloneTo(context.Background(), clonePath); err != nil {
 			sn.Close()
 			t.Fatalf("CloneTo: %v", err)
 		}
@@ -535,11 +536,11 @@ func TestPropEncryptedDBStateful(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Open(%s): %v", p, err)
 			}
-			if _, err := cdb.SweepLeaked(); err != nil {
+			if _, err := cdb.SweepLeaked(context.Background()); err != nil {
 				_ = cdb.Close()
 				t.Fatalf("SweepLeaked(%s): %v", p, err)
 			}
-			srep, err := cdb.Scrub()
+			srep, err := cdb.Scrub(context.Background())
 			if err != nil || len(srep.Faults) != 0 {
 				_ = cdb.Close()
 				t.Fatalf("Scrub(%s): err=%v faults=%v", p, err, srep.Faults)
@@ -661,7 +662,7 @@ func FuzzEncryptedTamperAndTransplantVerdicts(f *testing.F) {
 			f.Fatal(err)
 		}
 		// Second commit so both Slot A and Slot B are populated!
-		if err := db.Update(func(tx *Tx) error {
+		if err := db.Update(context.Background(), func(tx *Tx) error {
 			tr, err := tx.Tree("t")
 			if err != nil {
 				return err
@@ -763,7 +764,7 @@ func FuzzEncryptedTamperAndTransplantVerdicts(f *testing.F) {
 		}
 
 		// Exercise cold-cache Update (writableNode -> Shadow) before View warms plainCache.
-		uerr := db.Update(func(tx *Tx) error {
+		uerr := db.Update(context.Background(), func(tx *Tx) error {
 			tr, err := tx.Tree("t")
 			if err != nil {
 				return err
@@ -788,7 +789,7 @@ func FuzzEncryptedTamperAndTransplantVerdicts(f *testing.F) {
 			return nil
 		})
 		checkVerdict("View", verr)
-		rep, serr := db.Scrub()
+		rep, serr := db.Scrub(context.Background())
 		checkVerdict("Scrub", serr)
 		for _, flt := range rep.Faults {
 			checkVerdict("ScrubFault", flt.Err)
@@ -852,14 +853,14 @@ func TestSweepLeakedRefusesCorruptHugeExtentLength(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := db2.SweepLeaked(); !errors.Is(err, ErrCorrupt) || !errors.Is(err, ErrStructure) {
+		if _, err := db2.SweepLeaked(context.Background()); !errors.Is(err, ErrCorrupt) || !errors.Is(err, ErrStructure) {
 			db2.Close()
 			t.Fatalf("badLen=%#x SweepLeaked = %v, want ErrCorrupt+ErrStructure", badLen, err)
 		}
-		rep, err := db2.Scrub()
+		rep, err := db2.Scrub(context.Background())
 		db2.Close()
-		if err != nil || len(rep.Faults) == 0 || !errors.Is(rep.Faults[0].Err, ErrCorrupt) || !errors.Is(rep.Faults[0].Err, ErrStructure) {
-			t.Fatalf("badLen=%#x Scrub = (%+v, %v), want Fault with ErrCorrupt+ErrStructure", badLen, rep, err)
+		if !errors.Is(err, ErrCorrupt) || !errors.Is(err, ErrStructure) || len(rep.Faults) == 0 || !errors.Is(rep.Faults[0].Err, ErrCorrupt) || !errors.Is(rep.Faults[0].Err, ErrStructure) {
+			t.Fatalf("badLen=%#x Scrub = (%+v, %v), want ErrCorrupt+ErrStructure and matching Fault", badLen, rep, err)
 		}
 	}
 }

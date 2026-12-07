@@ -2,6 +2,7 @@ package pando
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -102,7 +103,7 @@ func TestSecondOpenRefused(t *testing.T) {
 			t.Fatalf("second open %d: %v, want ErrLocked", i, err)
 		}
 	}
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.CreateTree("t", TreeConfig{})
 		if err != nil {
 			return err
@@ -179,7 +180,7 @@ func TestOptionsNoFullFsyncLifecycle(t *testing.T) {
 		}
 		dbInit := db
 		t.Cleanup(func() { _ = dbInit.Close() })
-		if err := db.Update(func(tx *Tx) error {
+		if err := db.Update(context.Background(), func(tx *Tx) error {
 			tr, err := tx.Tree("t")
 			if err != nil {
 				return err
@@ -189,7 +190,7 @@ func TestOptionsNoFullFsyncLifecycle(t *testing.T) {
 			t.Fatal(err)
 		}
 		if anchored {
-			if err := db.Checkpoint(); err != nil {
+			if err := db.Checkpoint(context.Background()); err != nil {
 				t.Fatal(err)
 			}
 		}

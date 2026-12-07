@@ -1,6 +1,7 @@
 package tree
 
 import (
+	"context"
 	"fmt"
 
 	"github.com/greatliontech/pando/internal/node"
@@ -78,7 +79,14 @@ type visitFuncs struct {
 	// ValidateSidecar) on every accepted node and sidecar frame — the
 	// scrub walk's structural check even when page checksums are off.
 	validate bool
+	// ctx, when non-nil and cancelable, aborts the walk promptly on
+	// cancellation, returning ctx.Err() directly without wrapping it in
+	// ErrRootRejected or ErrCorrupt or handing it to unreadable.
+	ctx context.Context
 }
+
+func noopKeyExt(node.KeyExtentRef) {}
+func noopValExt(node.ExtentRef)    {}
 
 // visit walks the subtree at id, dispatching every element to f. The
 // nil-callback defaults install ONCE here — writing through the
@@ -86,16 +94,93 @@ type visitFuncs struct {
 // recursion passes f's fields straight into the node-tier scans and
 // a walk costs no per-node adapter allocations.
 func (t *Tree) visit(id node.UnitID, depth int, f *visitFuncs) error {
+	if f.ctx != nil && f.ctx.Done() == nil {
+		f.ctx = nil
+	}
 	if f.keyExt == nil {
-		f.keyExt = func(node.KeyExtentRef) {}
+		f.keyExt = noopKeyExt
 	}
 	if f.valExt == nil {
-		f.valExt = func(node.ExtentRef) {}
+		f.valExt = noopValExt
 	}
 	return t.visitRec(id, depth, f)
 }
 
+// reportMalformed handles a page whose structure refused to parse — its
+// extent references, its sidecar link or chain, its child table — after
+// its verdict accepted the bytes: at the root the walk fails with the
+// verdict naming the page; below, a walk with a malformed or unreadable
+// hook is handed the page's id with the verdict and returns nil so the
+// walk goes on with whatever of the page still parses (the scrub
+// surfaces every fault it can reach); a walk without a hook fails with
+// the verdict (the drop retires nothing, the sweep marks nothing).
+func (t *Tree) reportMalformed(id node.UnitID, depth int, f *visitFuncs, reported *bool, err error) error {
+	if *reported {
+		return nil
+	}
+	*reported = true
+	v := t.verdict(id, err)
+	decide := f.malformed
+	if decide == nil {
+		decide = f.unreadable
+	}
+	if depth > 0 && decide != nil && decide(id, v) {
+		return nil
+	}
+	return v
+}
+
+func (t *Tree) visitSidecarChain(sid node.UnitID, judgedVerdict bool, f *visitFuncs) error {
+	hooks := chainHooks{
+		judge:      f.judge || judgedVerdict,
+		ctx:        f.ctx,
+		unreadable: f.unreadable,
+	}
+	var sideErr error
+	if f.judge {
+		// A retiring walk sees a chain page only once its
+		// frame is judged and accepted: a rejected page is
+		// never retired, and the chain ends there.
+		hooks.page = func(sid node.UnitID, sb []byte) bool {
+			if f.verdict != nil && f.verdict(sid, sb) != nil {
+				return false
+			}
+			if f.sidecar != nil {
+				f.sidecar(sid)
+			}
+			return true
+		}
+	} else {
+		hooks.visit = f.sidecar
+		hooks.page = func(sid node.UnitID, sb []byte) bool {
+			if f.verdict != nil && f.verdict(sid, sb) != nil {
+				return false
+			}
+			if f.validate {
+				if err := t.validateSidecar(sb); err != nil {
+					v := t.verdict(sid, err)
+					if f.unreadable != nil && f.unreadable(sid, v) {
+						return false
+					}
+					sideErr = v
+					return false
+				}
+			}
+			return true
+		}
+	}
+	if err := t.walkChain(sid, hooks); err != nil {
+		return err
+	}
+	return sideErr
+}
+
 func (t *Tree) visitRec(id node.UnitID, depth int, f *visitFuncs) error {
+	if f.ctx != nil {
+		if err := f.ctx.Err(); err != nil {
+			return err
+		}
+	}
 	if depth > maxDepth {
 		return fmt.Errorf("%w: tree walk exceeded depth %d", ErrCorrupt, maxDepth)
 	}
@@ -129,35 +214,11 @@ func (t *Tree) visitRec(id node.UnitID, depth int, f *visitFuncs) error {
 			return nil
 		}
 	}
-	// malformed is the page's own structure refusing to parse — its
-	// extent references, its sidecar link or chain, its child table —
-	// after its verdict accepted the bytes: at the root the walk fails
-	// with the verdict naming the page; below, a walk with an
-	// unreadable hook is handed the page's id with the verdict and
-	// returns nil, and the walk goes on with whatever of the page
-	// still parses (the scrub surfaces every fault it can reach); a
-	// walk without a hook fails with the verdict (the drop retires
-	// nothing, the sweep marks nothing).
 	reported := false
-	malformed := func(err error) error {
-		if reported {
-			return nil
-		}
-		reported = true
-		v := t.verdict(id, err)
-		decide := f.malformed
-		if decide == nil {
-			decide = f.unreadable
-		}
-		if depth > 0 && decide != nil && decide(id, v) {
-			return nil
-		}
-		return v
-	}
 	if isLeaf {
 		if f.validate {
 			if err := t.leaf.Validate(&t.cfg, b); err != nil {
-				if err := malformed(err); err != nil {
+				if err := t.reportMalformed(id, depth, f, &reported, err); err != nil {
 					return err
 				}
 				if f.leave != nil {
@@ -167,11 +228,23 @@ func (t *Tree) visitRec(id node.UnitID, depth int, f *visitFuncs) error {
 			}
 		}
 		if err := t.leaf.ExtentRefs(&t.cfg, b, f.keyExt, f.valExt); err != nil {
-			if err := malformed(err); err != nil {
+			if err := t.reportMalformed(id, depth, f, &reported, err); err != nil {
 				return err
 			}
-		} else if f.leafPage != nil {
-			f.leafPage(id, b)
+		} else {
+			if f.ctx != nil {
+				if err := f.ctx.Err(); err != nil {
+					return err
+				}
+			}
+			if f.leafPage != nil {
+				f.leafPage(id, b)
+				if f.ctx != nil {
+					if err := f.ctx.Err(); err != nil {
+						return err
+					}
+				}
+			}
 		}
 		if f.leave != nil {
 			f.leave(id)
@@ -180,7 +253,7 @@ func (t *Tree) visitRec(id node.UnitID, depth int, f *visitFuncs) error {
 	}
 	if f.validate {
 		if err := t.validateBranch(b); err != nil {
-			if err := malformed(err); err != nil {
+			if err := t.reportMalformed(id, depth, f, &reported, err); err != nil {
 				return err
 			}
 			if f.leave != nil {
@@ -200,72 +273,36 @@ func (t *Tree) visitRec(id node.UnitID, depth int, f *visitFuncs) error {
 		// accepted branch itself names.
 		sid, has, err := t.bb.Sidecar(&t.cfg, b)
 		if err != nil {
-			if err := malformed(err); err != nil {
+			if err := t.reportMalformed(id, depth, f, &reported, err); err != nil {
 				return err
 			}
 			has = false
 		}
 		if has {
-			hooks := chainHooks{judge: f.judge || judgedVerdict}
-			var sideErr error
-			if f.judge {
-				// A retiring walk sees a chain page only once its
-				// frame is judged and accepted: a rejected page is
-				// never retired, and the chain ends there.
-				hooks.page = func(sid node.UnitID, sb []byte) bool {
-					if f.verdict != nil && f.verdict(sid, sb) != nil {
-						return false
+			if sid == 0 {
+				if f.ctx != nil {
+					if err := f.ctx.Err(); err != nil {
+						return err
 					}
-					if f.sidecar != nil {
-						f.sidecar(sid)
-					}
-					return true
 				}
-			} else {
-				hooks.visit = f.sidecar
-				hooks.page = func(sid node.UnitID, sb []byte) bool {
-					if f.verdict != nil && f.verdict(sid, sb) != nil {
-						return false
-					}
-					if f.validate {
-						if err := t.validateSidecar(sb); err != nil {
-							v := t.verdict(sid, err)
-							if f.unreadable != nil && f.unreadable(sid, v) {
-								return false
-							}
-							sideErr = v
-							return false
-						}
-					}
-					return true
+				// The flag set and no page named: the BRANCH's
+				// structure is what rotted, and the report names
+				// it — a fault at unit 0 names nothing.
+				if err := t.reportMalformed(id, depth, f, &reported, errSidecarUnitZero()); err != nil {
+					return err
 				}
-			}
-			if f.unreadable != nil {
-				hooks.unreadable = func(sid node.UnitID, err error) bool {
-					if sid == 0 {
-						// The flag set and no page named: the BRANCH's
-						// structure is what rotted, and the report names
-						// it — a fault at unit 0 names nothing.
-						return malformed(err) == nil
-					}
-					return f.unreadable(sid, err)
-				}
-			}
-			if err := t.walkChain(sid, hooks); err != nil {
-				if sid == 0 {
-					// The hook, if any, already declined: the verdict
-					// names the branch.
-					return t.verdict(id, err)
-				}
+			} else if err := t.visitSidecarChain(sid, judgedVerdict, f); err != nil {
 				return err
-			}
-			if sideErr != nil {
-				return sideErr
 			}
 		}
 	}
 	if err := t.branch.SepExtentRefs(&t.cfg, b, f.keyExt); err != nil {
-		if err := malformed(err); err != nil {
+		if err := t.reportMalformed(id, depth, f, &reported, err); err != nil {
+			return err
+		}
+	}
+	if f.ctx != nil {
+		if err := f.ctx.Err(); err != nil {
 			return err
 		}
 	}
@@ -275,7 +312,7 @@ func (t *Tree) visitRec(id node.UnitID, depth int, f *visitFuncs) error {
 	t.visitKids[depth] = t.visitKids[depth][:0]
 	t.visitKidDepth = depth
 	if err := t.branch.Children(&t.cfg, b, t.visitKidSink); err != nil {
-		if err := malformed(err); err != nil {
+		if err := t.reportMalformed(id, depth, f, &reported, err); err != nil {
 			return err
 		}
 		// A child table that refuses names no child trustworthy.

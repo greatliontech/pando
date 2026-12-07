@@ -1,7 +1,9 @@
 package pager
 
 import (
+	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"slices"
 	"testing"
@@ -111,7 +113,7 @@ func TestPagerWriteImageMaintReachLeakAndDefragPrimitives(t *testing.T) {
 	// WriteImage from memory-backed Snap onto real OS disk file, then Open and verify!
 	sn2 := p.Snapshot()
 	imgPath := filepath.Join(t.TempDir(), "cloned.pando")
-	if err := WriteImage(imgPath, sn2, func(yield func(first node.UnitID, n int) error) error {
+	if err := WriteImage(context.Background(), imgPath, sn2, func(yield func(first node.UnitID, n int) error) error {
 		return yield(newRoot, 1)
 	}); err != nil {
 		t.Fatalf("WriteImage: %v", err)
@@ -127,9 +129,35 @@ func TestPagerWriteImageMaintReachLeakAndDefragPrimitives(t *testing.T) {
 
 	// WriteImage must refuse an out-of-bounds run with ErrStructure and leave path absent.
 	badPath := filepath.Join(t.TempDir(), "bad.pando")
-	if err := WriteImage(badPath, sn2, func(yield func(first node.UnitID, n int) error) error {
+	if err := WriteImage(context.Background(), badPath, sn2, func(yield func(first node.UnitID, n int) error) error {
 		return yield(p.HighWater()+100, 1)
 	}); !errors.Is(err, node.ErrStructure) {
 		t.Fatalf("WriteImage(out-of-bounds) = %v, want ErrStructure", err)
+	}
+
+	// Pre-canceled and mid-run canceled WriteImage must return ctx.Err() and leave dir clean.
+	cancelDir := t.TempDir()
+	preCtx, preCancel := context.WithCancel(context.Background())
+	preCancel()
+	if err := WriteImage(preCtx, filepath.Join(cancelDir, "pre.pando"), sn2, func(yield func(first node.UnitID, n int) error) error {
+		t.Fatal("reached should not run when ctx is pre-canceled")
+		return nil
+	}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("WriteImage(pre-canceled) = %v, want context.Canceled", err)
+	}
+	midCtx, midCancel := context.WithCancel(context.Background())
+	var yieldErr error
+	if err := WriteImage(midCtx, filepath.Join(cancelDir, "mid.pando"), sn2, func(yield func(first node.UnitID, n int) error) error {
+		if err := yield(newRoot, 1); err != nil {
+			return err
+		}
+		midCancel()
+		yieldErr = yield(newRoot, 1)
+		return yieldErr
+	}); !errors.Is(err, context.Canceled) || !errors.Is(yieldErr, context.Canceled) {
+		t.Fatalf("WriteImage(mid-canceled) = (%v, yieldErr=%v), want context.Canceled from yield", err, yieldErr)
+	}
+	if entries, err := os.ReadDir(cancelDir); err != nil || len(entries) != 0 {
+		t.Fatalf("canceled WriteImage leaked files in dir: entries=%v err=%v", entries, err)
 	}
 }

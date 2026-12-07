@@ -145,7 +145,7 @@ func dnsZoneDB(b *testing.B, nHosts int) (*DB, string) {
 	}
 	b.Cleanup(func() { db.Close() })
 	const zone = "com.example."
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.CreateTree(zone, TreeConfig{})
 		if err != nil {
 			return err
@@ -402,7 +402,7 @@ func BenchmarkMVCCApply(b *testing.B) {
 				// A fixed seeded base keeps per-op tree depth stable:
 				// without it the tree's size scales with b.N, coupling
 				// a config's speed to the tree it is then measured on.
-				if err := db.Update(func(tx *Tx) error {
+				if err := db.Update(context.Background(), func(tx *Tx) error {
 					tr, err := tx.CreateTree("kv", pc.cfg)
 					if err != nil {
 						return err
@@ -439,7 +439,7 @@ func BenchmarkMVCCApply(b *testing.B) {
 				b.ReportAllocs()
 				b.ResetTimer()
 				for b.Loop() {
-					if err := db.Update(func(tx *Tx) error {
+					if err := db.Update(context.Background(), func(tx *Tx) error {
 						tr, err := tx.Tree("kv")
 						if err != nil {
 							return err
@@ -482,7 +482,7 @@ func BenchmarkMVCCRead(b *testing.B) {
 				b.Fatal(err)
 			}
 			b.Cleanup(func() { db.Close() })
-			if err := db.Update(func(tx *Tx) error {
+			if err := db.Update(context.Background(), func(tx *Tx) error {
 				tr, err := tx.CreateTree("kv", pc.cfg)
 				if err != nil {
 					return err
@@ -547,7 +547,7 @@ func BenchmarkMVCCReverse(b *testing.B) {
 				b.Fatal(err)
 			}
 			b.Cleanup(func() { db.Close() })
-			if err := db.Update(func(tx *Tx) error {
+			if err := db.Update(context.Background(), func(tx *Tx) error {
 				tr, err := tx.CreateTree("kv", pc.cfg)
 				if err != nil {
 					return err
@@ -744,7 +744,7 @@ func BenchmarkMultiTreeBookkeeping(b *testing.B) {
 		b.ResetTimer()
 		for i := 0; b.Loop(); i++ {
 			idx := i & (nImages - 1)
-			if err := db.UpdateContext(bg, func(tx *Tx) error {
+			if err := db.Update(bg, func(tx *Tx) error {
 				gcT, err := tx.Tree("gc")
 				if err != nil {
 					return err
@@ -789,7 +789,7 @@ func BenchmarkMultiTreeBookkeeping(b *testing.B) {
 		b.ResetTimer()
 		for i := 0; b.Loop(); i++ {
 			idx := i & (nImages - 1)
-			if err := db.UpdateContext(bg, func(tx *Tx) error {
+			if err := db.Update(bg, func(tx *Tx) error {
 				for _, rootTree := range [3]string{"refs", "mounts", "uppers"} {
 					tr, err := tx.Tree(rootTree)
 					if err != nil {
@@ -820,7 +820,7 @@ func BenchmarkMultiTreeBookkeeping(b *testing.B) {
 			}); err != nil {
 				b.Fatal(err)
 			}
-			if _, err := db.compactStep(32, true, false); err != nil {
+			if _, err := db.compactStep(context.Background(), 32, true, false); err != nil {
 				b.Fatal(err)
 			}
 		}

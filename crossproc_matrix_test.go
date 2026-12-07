@@ -109,7 +109,7 @@ func TestCrossProcessCloneToUnderPeerChurnAndShrink(t *testing.T) {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				if err := dbA.Update(func(tx *Tx) error {
+				if err := dbA.Update(context.Background(), func(tx *Tx) error {
 					plain, err := tx.Tree("plain")
 					if err != nil {
 						return err
@@ -125,7 +125,7 @@ func TestCrossProcessCloneToUnderPeerChurnAndShrink(t *testing.T) {
 					return
 				}
 				for step := 0; step < 12; step++ {
-					if err := dbA.Update(func(tx *Tx) error {
+					if err := dbA.Update(context.Background(), func(tx *Tx) error {
 						plain, err := tx.Tree("plain")
 						if err != nil {
 							return err
@@ -148,7 +148,7 @@ func TestCrossProcessCloneToUnderPeerChurnAndShrink(t *testing.T) {
 						return
 					}
 					if step%3 == 2 {
-						if _, err := dbA.CompactStep(64); err != nil {
+						if _, err := dbA.CompactStep(context.Background(), 64); err != nil {
 							errCh <- err
 							return
 						}
@@ -159,7 +159,7 @@ func TestCrossProcessCloneToUnderPeerChurnAndShrink(t *testing.T) {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				if err := sn.CloneTo(clonePath); err != nil {
+				if err := sn.CloneTo(context.Background(), clonePath); err != nil {
 					errCh <- fmt.Errorf("CloneTo: %w", err)
 				}
 			}()
@@ -178,7 +178,7 @@ func TestCrossProcessCloneToUnderPeerChurnAndShrink(t *testing.T) {
 			}
 			sn = nil
 			for i := 0; i < 3; i++ {
-				if _, err := dbA.CompactStep(128); err != nil {
+				if _, err := dbA.CompactStep(context.Background(), 128); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -222,7 +222,7 @@ func TestCrossProcessCloneToUnderPeerChurnAndShrink(t *testing.T) {
 				t.Fatalf("Open(ReadOnly) clone: %v", err)
 			}
 			verifyPinnedState(roDB)
-			if rep, err := roDB.Scrub(); err != nil || len(rep.Faults) != 0 {
+			if rep, err := roDB.Scrub(context.Background()); err != nil || len(rep.Faults) != 0 {
 				_ = roDB.Close()
 				t.Fatalf("ReadOnly clone Scrub = (%+v, %v)", rep, err)
 			}
@@ -235,12 +235,12 @@ func TestCrossProcessCloneToUnderPeerChurnAndShrink(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Open(SingleProcess) clone: %v", err)
 			}
-			if _, err := spDB.SweepLeaked(); err != nil {
+			if _, err := spDB.SweepLeaked(context.Background()); err != nil {
 				_ = spDB.Close()
 				t.Fatalf("clone SweepLeaked: %v", err)
 			}
 			verifyPinnedState(spDB)
-			if rep, err := spDB.Scrub(); err != nil || len(rep.Faults) != 0 {
+			if rep, err := spDB.Scrub(context.Background()); err != nil || len(rep.Faults) != 0 {
 				_ = spDB.Close()
 				t.Fatalf("SingleProcess clone Scrub = (%+v, %v)", rep, err)
 			}
@@ -313,7 +313,7 @@ func TestCrossProcessUpdateScopedAndDefragCircuitPeerInterruption(t *testing.T) 
 			scopeName := fmt.Sprintf("s%d", g%4)
 			for r := 0; r < 6; r++ {
 				failThis := g == 3 && r == 2
-				uerr := h.UpdateScoped([]string{scopeName}, func(tx *Tx) error {
+				uerr := h.UpdateScoped(context.Background(), []string{scopeName}, func(tx *Tx) error {
 					tr, err := tx.Tree(scopeName)
 					if err != nil {
 						return err
@@ -386,7 +386,7 @@ func TestCrossProcessUpdateScopedAndDefragCircuitPeerInterruption(t *testing.T) 
 	// interrupt it mid-circuit via (a) peer commit on hB and (b) peer Snapshot pin on hB.
 	buildFragmented := func(tag string) {
 		val := bytes.Repeat([]byte("F"), 1150) // 3 entries per 4 KiB leaf
-		if err := hA.Update(func(tx *Tx) error {
+		if err := hA.Update(context.Background(), func(tx *Tx) error {
 			tr, err := tx.CreateTree(tag, TreeConfig{})
 			if err != nil {
 				return err
@@ -403,7 +403,7 @@ func TestCrossProcessUpdateScopedAndDefragCircuitPeerInterruption(t *testing.T) 
 		}); err != nil {
 			t.Fatal(err)
 		}
-		if err := hA.Update(func(tx *Tx) error {
+		if err := hA.Update(context.Background(), func(tx *Tx) error {
 			tr, err := tx.Tree(tag)
 			if err != nil {
 				return err
@@ -429,7 +429,7 @@ func TestCrossProcessUpdateScopedAndDefragCircuitPeerInterruption(t *testing.T) 
 	}
 
 	buildFragmented("fragA")
-	rep1, err := hA.DefragStep(4)
+	rep1, err := hA.DefragStep(context.Background(), 4)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -441,7 +441,7 @@ func TestCrossProcessUpdateScopedAndDefragCircuitPeerInterruption(t *testing.T) 
 		t.Fatalf("expected active defrag circuit after slice 1: defrag=%v excl=%d", hA.defrag != nil, hA.p.CircuitExclusionCount())
 	}
 	// (a) Peer commit on hB must cause hA's next write to adopt and clear the stale circuit!
-	if err := hB.Update(func(tx *Tx) error {
+	if err := hB.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.Tree("s0")
 		if err != nil {
 			return err
@@ -450,7 +450,7 @@ func TestCrossProcessUpdateScopedAndDefragCircuitPeerInterruption(t *testing.T) 
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := hA.Update(func(tx *Tx) error {
+	if err := hA.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.Tree("s0")
 		if err != nil {
 			return err
@@ -466,7 +466,7 @@ func TestCrossProcessUpdateScopedAndDefragCircuitPeerInterruption(t *testing.T) 
 	// (b) Re-open a circuit, then pin a peer Snapshot on hB and verify cadenced defragStep aborts it
 	// while explicit DefragStep preserves hB's pinned Snapshot intact!
 	buildFragmented("fragB")
-	rep2, err := hA.DefragStep(4)
+	rep2, err := hA.DefragStep(context.Background(), 4)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -479,7 +479,7 @@ func TestCrossProcessUpdateScopedAndDefragCircuitPeerInterruption(t *testing.T) 
 		t.Fatal(err)
 	}
 	skipsBefore := hA.Stats().MaintSkips
-	if _, err := hA.defragStep(4, true, true); err != nil {
+	if _, err := hA.defragStep(context.Background(), 4, true, true); err != nil {
 		_ = peerSnap.Close()
 		t.Fatal(err)
 	}
@@ -490,7 +490,7 @@ func TestCrossProcessUpdateScopedAndDefragCircuitPeerInterruption(t *testing.T) 
 	}
 	// Explicit DefragStep while peerSnap is held must never corrupt peerSnap's view.
 	for i := 0; i < 4; i++ {
-		if _, err := hA.DefragStep(32); err != nil {
+		if _, err := hA.DefragStep(context.Background(), 32); err != nil {
 			_ = peerSnap.Close()
 			t.Fatal(err)
 		}
@@ -513,7 +513,7 @@ func TestCrossProcessUpdateScopedAndDefragCircuitPeerInterruption(t *testing.T) 
 	}
 	_ = peerSnap.Close()
 
-	if srep, err := hB.Scrub(); err != nil || len(srep.Faults) != 0 {
+	if srep, err := hB.Scrub(context.Background()); err != nil || len(srep.Faults) != 0 {
 		t.Fatalf("final Scrub = (%+v, %v)", srep, err)
 	}
 }
@@ -577,7 +577,7 @@ func TestCrossProcessMultiGeometryStrategiesAndDualMaintenance(t *testing.T) {
 	}
 
 	// Bulk Load g2 (16 KiB) and g4 (64 KiB) from hA, and populate g1 (8 KiB) and g3 (32 KiB) from hB.
-	if err := hA.Update(func(tx *Tx) error {
+	if err := hA.Update(context.Background(), func(tx *Tx) error {
 		for _, tn := range []string{"g2", "g4"} {
 			tr, err := tx.Tree(tn)
 			if err != nil {
@@ -609,7 +609,7 @@ func TestCrossProcessMultiGeometryStrategiesAndDualMaintenance(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := hB.Update(func(tx *Tx) error {
+	if err := hB.Update(context.Background(), func(tx *Tx) error {
 		for _, tn := range []string{"g1", "g3"} {
 			tr, err := tx.Tree(tn)
 			if err != nil {
@@ -705,7 +705,7 @@ func TestCrossProcessMultiGeometryStrategiesAndDualMaintenance(t *testing.T) {
 		}
 	}
 
-	rep, err := hA.Scrub()
+	rep, err := hA.Scrub(context.Background())
 	if err != nil || len(rep.Faults) != 0 {
 		t.Fatalf("Scrub after dual maintenance = (%+v, %v)", rep, err)
 	}
@@ -792,7 +792,7 @@ func TestCrossProcessCorruptLiveReaderSlotSweepAndStats(t *testing.T) {
 
 	// Advance dbA so trackAllocs is active, then write Seq=4's payload and pin it on dbB!
 	for step := 0; step < 2; step++ {
-		if err := dbA.Update(func(tx *Tx) error {
+		if err := dbA.Update(context.Background(), func(tx *Tx) error {
 			tr, err := tx.Tree("kv")
 			if err != nil {
 				return err
@@ -803,7 +803,7 @@ func TestCrossProcessCorruptLiveReaderSlotSweepAndStats(t *testing.T) {
 		}
 	}
 	pinnedPayload := bytes.Repeat([]byte("PINNED-UNSETTLED-SLOT-PAYLOAD-"), 200) // ~6 KiB extent
-	if err := dbA.Update(func(tx *Tx) error {
+	if err := dbA.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.Tree("kv")
 		if err != nil {
 			return err
@@ -819,7 +819,7 @@ func TestCrossProcessCorruptLiveReaderSlotSweepAndStats(t *testing.T) {
 	defer snVictim.Close()
 
 	// Retire "victim"'s units on dbA (born at AllocSeq >= 4, retired at Seq >= 5).
-	if err := dbA.Update(func(tx *Tx) error {
+	if err := dbA.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.Tree("kv")
 		if err != nil {
 			return err
@@ -847,11 +847,11 @@ func TestCrossProcessCorruptLiveReaderSlotSweepAndStats(t *testing.T) {
 	if st.OpenPins < 2 {
 		t.Fatalf("stuck odd Gen on locked slots reported OpenPins=%d, want >=2", st.OpenPins)
 	}
-	if _, serr := dbA.SweepLeaked(); !errors.Is(serr, ErrCorrupt) || !errors.Is(serr, ErrStructure) {
+	if _, serr := dbA.SweepLeaked(context.Background()); !errors.Is(serr, ErrCorrupt) || !errors.Is(serr, ErrStructure) {
 		t.Fatalf("SweepLeaked with unsettled live slot = %v, want ErrCorrupt+ErrStructure", serr)
 	}
 	for round := 0; round < 6; round++ {
-		if err := dbA.Update(func(tx *Tx) error {
+		if err := dbA.Update(context.Background(), func(tx *Tx) error {
 			tr, err := tx.Tree("kv")
 			if err != nil {
 				return err
@@ -861,10 +861,10 @@ func TestCrossProcessCorruptLiveReaderSlotSweepAndStats(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := dbA.CompactStep(16); err != nil {
+	if _, err := dbA.CompactStep(context.Background(), 16); err != nil {
 		t.Fatalf("CompactStep with stuck odd Gen slot: %v", err)
 	}
-	if _, err := dbA.DefragStep(16); err != nil {
+	if _, err := dbA.DefragStep(context.Background(), 16); err != nil {
 		t.Fatalf("DefragStep with stuck odd Gen slot: %v", err)
 	}
 	// snVictim's borrowed mmap payload MUST remain 100% intact!
@@ -892,7 +892,7 @@ func TestCrossProcessCorruptLiveReaderSlotSweepAndStats(t *testing.T) {
 	// SweepLeaked must refuse with ErrCorrupt + ErrStructure without panicking!
 	for _, badRoot := range []uint64{1, 999999} {
 		setRawSlot(8, 1, badRoot)
-		_, serr := dbA.SweepLeaked()
+		_, serr := dbA.SweepLeaked(context.Background())
 		if !errors.Is(serr, ErrCorrupt) || !errors.Is(serr, ErrStructure) {
 			t.Fatalf("SweepLeaked with corrupt live slot Root=%d = %v, want ErrCorrupt+ErrStructure", badRoot, serr)
 		}
@@ -901,7 +901,7 @@ func TestCrossProcessCorruptLiveReaderSlotSweepAndStats(t *testing.T) {
 	// 3. Seq = ^uint64(0) with Root = 0: Stats(), CompactStep(), and WaitCommit(immediate) must not panic or overflow!
 	setRawSlot(10, ^uint64(0), 0)
 	_ = dbA.Stats()
-	if _, err := dbA.CompactStep(8); err != nil {
+	if _, err := dbA.CompactStep(context.Background(), 8); err != nil {
 		t.Fatalf("CompactStep with Seq=MaxUint64: %v", err)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -922,7 +922,7 @@ func TestCrossProcessRPLQuarantineSurvivesPeerSyncUntilSweep(t *testing.T) {
 		t.Fatal(err)
 	}
 	val := bytes.Repeat([]byte("Q"), 3200)
-	if err := seed.Update(func(tx *Tx) error {
+	if err := seed.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.CreateTree("q", TreeConfig{})
 		if err != nil {
 			return err
@@ -945,7 +945,7 @@ func TestCrossProcessRPLQuarantineSurvivesPeerSyncUntilSweep(t *testing.T) {
 		t.Fatal(err)
 	}
 	for step := 0; step < 160; step++ {
-		if err := seed.Update(func(tx *Tx) error {
+		if err := seed.Update(context.Background(), func(tx *Tx) error {
 			tr, err := tx.Tree("q")
 			if err != nil {
 				return err
@@ -989,7 +989,7 @@ func TestCrossProcessRPLQuarantineSurvivesPeerSyncUntilSweep(t *testing.T) {
 	}
 
 	// Peer dbB commits a write, publishing the truncated RPL chain on disk.
-	if err := dbB.Update(func(tx *Tx) error {
+	if err := dbB.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.Tree("q")
 		if err != nil {
 			return err
@@ -1001,7 +1001,7 @@ func TestCrossProcessRPLQuarantineSurvivesPeerSyncUntilSweep(t *testing.T) {
 
 	// dbA commits its own foreground write, running SyncFromDiskForWrite -> loadRPL()
 	// over dbB's clean truncated RPL chain. Quarantined must remain > 0 until SweepLeaked succeeds!
-	if err := dbA.Update(func(tx *Tx) error {
+	if err := dbA.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.Tree("q")
 		if err != nil {
 			return err
@@ -1015,7 +1015,7 @@ func TestCrossProcessRPLQuarantineSurvivesPeerSyncUntilSweep(t *testing.T) {
 	}
 
 	// A SweepLeaked on dbA reclaims the orphaned RPL units and clears Quarantined.
-	swept, err := dbA.SweepLeaked()
+	swept, err := dbA.SweepLeaked(context.Background())
 	if err != nil {
 		t.Fatalf("dbA.SweepLeaked: %v", err)
 	}
@@ -1026,7 +1026,7 @@ func TestCrossProcessRPLQuarantineSurvivesPeerSyncUntilSweep(t *testing.T) {
 		t.Fatalf("dbA.Stats().Quarantined after SweepLeaked = %d, want 0", got)
 	}
 	// Peer dbB's subsequent SweepLeaked adopts dbA's swept state cleanly (0 newly swept) and clears its Quarantined.
-	sweptB, err := dbB.SweepLeaked()
+	sweptB, err := dbB.SweepLeaked(context.Background())
 	if err != nil {
 		t.Fatalf("dbB.SweepLeaked: %v", err)
 	}
@@ -1041,7 +1041,7 @@ func TestCrossProcessRPLQuarantineSurvivesPeerSyncUntilSweep(t *testing.T) {
 	// first so those extent units are LIVE at lagSnap, acquire lagSnap on dbA, then
 	// overwrite "lag/%04d" across 160 commits on dbB (retiring lagSnap's units into
 	// meta2.RPLHead), corrupt meta2.RPLHead on disk, and have dbA adopt via Update.
-	if err := dbB.Update(func(tx *Tx) error {
+	if err := dbB.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.Tree("q")
 		if err != nil {
 			return err
@@ -1060,7 +1060,7 @@ func TestCrossProcessRPLQuarantineSurvivesPeerSyncUntilSweep(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i := 0; i < 160; i++ {
-		if err := dbB.Update(func(tx *Tx) error {
+		if err := dbB.Update(context.Background(), func(tx *Tx) error {
 			tr, err := tx.Tree("q")
 			if err != nil {
 				return err
@@ -1077,7 +1077,7 @@ func TestCrossProcessRPLQuarantineSurvivesPeerSyncUntilSweep(t *testing.T) {
 		t.Fatalf("expected 2nd multi-segment RPL chain on dbB, got head=%d tail=%d", meta2.RPLHead, meta2.RPLTail)
 	}
 	rotAt(t, path, node.UnitID(meta2.RPLHead), 0, []byte{0xEE})
-	if err := dbA.Update(func(tx *Tx) error {
+	if err := dbA.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.Tree("q")
 		if err != nil {
 			return err
@@ -1093,7 +1093,7 @@ func TestCrossProcessRPLQuarantineSurvivesPeerSyncUntilSweep(t *testing.T) {
 	}
 	// SweepLeaked while lagSnap (oldestMarked < qNewestSeq) is open marks lagSnap's
 	// still-live extents and MUST retain Quarantined > 0 until lagSnap closes!
-	if _, err := dbA.SweepLeaked(); err != nil {
+	if _, err := dbA.SweepLeaked(context.Background()); err != nil {
 		_ = lagSnap.Close()
 		t.Fatalf("dbA.SweepLeaked under lagSnap: %v", err)
 	}
@@ -1104,7 +1104,7 @@ func TestCrossProcessRPLQuarantineSurvivesPeerSyncUntilSweep(t *testing.T) {
 	if err := lagSnap.Close(); err != nil {
 		t.Fatal(err)
 	}
-	sweptAfter, err := dbA.SweepLeaked()
+	sweptAfter, err := dbA.SweepLeaked(context.Background())
 	if err != nil {
 		t.Fatalf("dbA.SweepLeaked after lagSnap close: %v", err)
 	}
@@ -1115,7 +1115,7 @@ func TestCrossProcessRPLQuarantineSurvivesPeerSyncUntilSweep(t *testing.T) {
 		t.Fatalf("dbA.Stats().Quarantined after lagSnap close + SweepLeaked = %d, want 0", got)
 	}
 
-	if rep, err := dbA.Scrub(); err != nil || len(rep.Faults) != 0 {
+	if rep, err := dbA.Scrub(context.Background()); err != nil || len(rep.Faults) != 0 {
 		t.Fatalf("Scrub after quarantine sweep: err=%v faults=%v", err, rep.Faults)
 	}
 }
@@ -1225,22 +1225,22 @@ func TestSingleProcessZeroCrossProcessTax(t *testing.T) {
 
 				noopWrite := func(*Tx) error { return nil }
 				baseAllocs := testing.AllocsPerRun(50, func() {
-					if err := db.Update(noopWrite); err != nil {
+					if err := db.Update(nil, noopWrite); err != nil {
 						t.Fatal(err)
 					}
 				})
 				ctxAllocs := testing.AllocsPerRun(50, func() {
-					if err := db.UpdateContext(context.Background(), noopWrite); err != nil {
+					if err := db.Update(context.Background(), noopWrite); err != nil {
 						t.Fatal(err)
 					}
 				})
 				if ctxAllocs > baseAllocs {
-					t.Fatalf("UpdateContext(Background) allocated %.2f objects/op > Update %.2f", ctxAllocs, baseAllocs)
+					t.Fatalf("Update(Background) allocated %.2f objects/op > Update(nil) %.2f", ctxAllocs, baseAllocs)
 				}
 			}
 			_ = sn.Close()
 
-			if err := db.UpdateScoped([]string{treeNames[0]}, func(tx *Tx) error {
+			if err := db.UpdateScoped(context.Background(), []string{treeNames[0]}, func(tx *Tx) error {
 				tr, err := tx.Tree(treeNames[0])
 				if err != nil {
 					return err
@@ -1249,19 +1249,19 @@ func TestSingleProcessZeroCrossProcessTax(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
-			if err := db.Checkpoint(); err != nil {
+			if err := db.Checkpoint(context.Background()); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := db.CompactStep(8); err != nil {
+			if _, err := db.CompactStep(context.Background(), 8); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := db.DefragStep(8); err != nil {
+			if _, err := db.DefragStep(context.Background(), 8); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := db.SweepLeaked(); err != nil {
+			if _, err := db.SweepLeaked(context.Background()); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := db.Scrub(); err != nil {
+			if _, err := db.Scrub(context.Background()); err != nil {
 				t.Fatal(err)
 			}
 			if _, err := db.WaitCommit(context.Background(), 0); err != nil {
@@ -1329,7 +1329,7 @@ func TestCrossProcessSlotCacheBitrotAndRPLChurn(t *testing.T) {
 			for step := range 15 {
 				writer := handles[step%len(handles)]
 				reader := handles[(step+1)%len(handles)]
-				if err := writer.Update(func(tx *Tx) error {
+				if err := writer.Update(context.Background(), func(tx *Tx) error {
 					tr, err := tx.Tree(trees[step%len(trees)])
 					if err != nil {
 						return err
@@ -1356,14 +1356,14 @@ func TestCrossProcessSlotCacheBitrotAndRPLChurn(t *testing.T) {
 					t.Fatalf("step %d Update: %v", step, err)
 				}
 
-				if err := reader.Update(func(*Tx) error { return nil }); err != nil {
+				if err := reader.Update(context.Background(), func(*Tx) error { return nil }); err != nil {
 					t.Fatalf("step %d noop Update: %v", step, err)
 				}
 				if step%5 == 4 {
-					if _, err := reader.CompactStep(32); err != nil {
+					if _, err := reader.CompactStep(context.Background(), 32); err != nil {
 						t.Fatalf("step %d CompactStep: %v", step, err)
 					}
-					if err := handles[(step+2)%len(handles)].Checkpoint(); err != nil {
+					if err := handles[(step+2)%len(handles)].Checkpoint(context.Background()); err != nil {
 						t.Fatalf("step %d Checkpoint: %v", step, err)
 					}
 				}
@@ -1395,10 +1395,10 @@ func TestCrossProcessSlotCacheBitrotAndRPLChurn(t *testing.T) {
 			}
 
 			for i, h := range handles {
-				if swept, err := h.SweepLeaked(); err != nil || swept != 0 {
+				if swept, err := h.SweepLeaked(context.Background()); err != nil || swept != 0 {
 					t.Fatalf("h%d SweepLeaked = (%d, %v)", i, swept, err)
 				}
-				if rep, err := h.Scrub(); err != nil || len(rep.Faults) != 0 {
+				if rep, err := h.Scrub(context.Background()); err != nil || len(rep.Faults) != 0 {
 					t.Fatalf("h%d Scrub = (%+v, %v)", i, rep, err)
 				}
 			}

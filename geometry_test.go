@@ -1,6 +1,7 @@
 package pando
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -24,7 +25,7 @@ func TestEngineGeometryEndToEnd(t *testing.T) {
 	db, path := openTemp(t, Options{})
 	name := func(e uint8) string { return fmt.Sprintf("geo%d", e) }
 	oracle := map[string]map[string]string{}
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		for _, e := range exps {
 			cfg := TreeConfig{NodeSize: NodeSize(e)}
 			if e == 1 {
@@ -68,7 +69,7 @@ func TestEngineGeometryEndToEnd(t *testing.T) {
 			if round == 32 {
 				t.Fatal("the buffered arm reached no live sidecar chain")
 			}
-			if err := db.Update(func(tx *Tx) error {
+			if err := db.Update(context.Background(), func(tx *Tx) error {
 				tr, err := tx.Tree(name(1))
 				if err != nil {
 					return err
@@ -114,7 +115,7 @@ func TestEngineGeometryEndToEnd(t *testing.T) {
 	// every multi-unit frame is reachable, so the sweep frees NOTHING
 	// — head-only marking would sweep live tails (and later reuse
 	// would stomp committed node content).
-	swept, err := db.SweepLeaked()
+	swept, err := db.SweepLeaked(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -123,7 +124,7 @@ func TestEngineGeometryEndToEnd(t *testing.T) {
 	}
 	check(db)
 
-	rep, err := db.Scrub()
+	rep, err := db.Scrub(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -140,7 +141,7 @@ func TestEngineGeometryEndToEnd(t *testing.T) {
 		t.Fatalf("scrub charged %d units, reachable frames hold %d", rep.Units, want)
 	}
 
-	if _, err := db.CompactStep(256); err != nil {
+	if _, err := db.CompactStep(context.Background(), 256); err != nil {
 		t.Fatal(err)
 	}
 	check(db)
@@ -162,7 +163,7 @@ func TestEngineGeometryEndToEnd(t *testing.T) {
 // does not exist and miss interior damage entirely.
 func TestEngineGeometryScrubInterior(t *testing.T) {
 	db, path := openTemp(t, Options{})
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.CreateTree("g", TreeConfig{NodeSize: Node8KiB})
 		if err != nil {
 			return err
@@ -176,7 +177,7 @@ func TestEngineGeometryScrubInterior(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if rep, err := db.Scrub(); err != nil || len(rep.Faults) != 0 {
+	if rep, err := db.Scrub(context.Background()); err != nil || len(rep.Faults) != 0 {
 		t.Fatalf("pre-corruption scrub: %v %v", rep.Faults, err)
 	}
 	// Find a leaf frame of tree g and corrupt a byte inside its
@@ -216,9 +217,9 @@ func TestEngineGeometryScrubInterior(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db2.Close()
-	rep, err := db2.Scrub()
-	if err != nil {
-		t.Fatal(err)
+	rep, err := db2.Scrub(context.Background())
+	if !errors.Is(err, ErrCorrupt) || !errors.Is(err, ErrDigest) {
+		t.Fatalf("scrub over interior corruption err = %v, want ErrCorrupt+ErrDigest", err)
 	}
 	if len(rep.Faults) == 0 {
 		t.Fatal("scrub missed interior corruption of a multi-unit frame")
@@ -237,21 +238,21 @@ func TestCreateTreeGeometryValidation(t *testing.T) {
 	// check's shift wraps (unit << 51 leaves the positive int range),
 	// so only the cap guard can refuse it — an arm the domain check
 	// could catch (e.g. 7) would test that check twice.
-	err := db.Update(func(tx *Tx) error {
+	err := db.Update(context.Background(), func(tx *Tx) error {
 		_, err := tx.CreateTree("bad", TreeConfig{NodeSize: NodeSize(51)})
 		return err
 	})
 	if err == nil || errors.Is(err, tree.ErrCorrupt) || !strings.Contains(err.Error(), "structural cap") {
 		t.Fatalf("beyond-cap exponent = %v, want the cap guard's validation refusal", err)
 	}
-	err = db.Update(func(tx *Tx) error {
+	err = db.Update(context.Background(), func(tx *Tx) error {
 		_, err := tx.CreateTree("bad", TreeConfig{NodeSize: NodeSize(5)})
 		return err
 	})
 	if err == nil || errors.Is(err, tree.ErrCorrupt) {
 		t.Fatalf("beyond-domain node size = %v, want a validation refusal (not ErrCorrupt)", err)
 	}
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		_, err := tx.CreateTree("edge", TreeConfig{NodeSize: Node64KiB})
 		return err
 	}); err != nil {

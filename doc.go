@@ -19,10 +19,13 @@
 // # Transactions and Lifetimes
 //
 // Read transactions run through [DB.View] or [Snapshot.View]; write
-// transactions run through [DB.Update], [DB.UpdateContext], [DB.UpdateScoped],
-// or [DB.UpdateScopedContext]. Concurrent updates batch automatically under one
-// commit barrier pair, and disjoint [DB.UpdateScoped] scopes apply in parallel
-// while preserving serial arrival-order equivalence.
+// transactions run through [DB.Update] or [DB.UpdateScoped]. Concurrent updates
+// batch automatically under one commit barrier pair, and disjoint
+// [DB.UpdateScoped] scopes apply in parallel while preserving serial
+// arrival-order equivalence. Every blocking or full-scan operation ([DB.Update],
+// [DB.UpdateScoped], [DB.Checkpoint], [DB.WaitCommit], [Snapshot.CloneTo],
+// [DB.Scrub], [DB.SweepLeaked], [DB.CompactStep], and [DB.DefragStep]) accepts
+// a [context.Context] as its first argument.
 //
 // Every [*Tx], [*Tree], and [*Cursor] handle is valid only until its enclosing
 // closure returns (or until [Tx.DropTree] or [Tx.DropTreeLenient] drops that
@@ -32,22 +35,26 @@
 // or retaining longer. [Cursor.Key] returns a read-only slice valid only until
 // the next cursor positioning call or closure exit; do not modify it.
 //
-// Mutating a tree invalidates open cursors on that tree ([Cursor.Err] reports
-// [ErrCursorInvalidated]). If any mutating operation fails mid-flight inside an
-// update closure, the transaction becomes abort-only and rolls back even if the
-// closure returns nil.
+// Mutating a tree invalidates open cursors on that tree immediately
+// ([Cursor.Valid] becomes false, [Cursor.Value] and [Cursor.Err] report
+// [ErrCursorInvalidated]); mutating a different tree in the same transaction
+// leaves other trees' cursors valid. If any mutating operation fails mid-flight
+// inside an update closure, the transaction becomes abort-only and rolls back
+// even if the closure returns nil.
 //
 // # Durability and Access Modes
 //
 // By default every non-empty commit batch syncs durably before returning. Set
 // [Options.Anchored] to publish commits in memory and sync explicitly via
-// [DB.Checkpoint], [DB.CheckpointContext], or [DB.Close].
+// [DB.Checkpoint] or [DB.Close].
 //
 // Default opens lock the store file exclusively for one process with zero
 // coordination overhead. Set [Options.ReadOnly] for shared zero-write access
-// (including on read-only mounts), or [Options.CrossProcess] for local
-// 1-writer + N-reader coordination via a disposable <path>.lock sidecar paired
-// with [Tx.Seq] and [DB.WaitCommit].
+// on quiescent stores or read-only mounts (excluding writers and CrossProcess
+// handles), or set [Options.CrossProcess] on every participating process for
+// local multi-process access via a disposable <path>.lock sidecar — any peer
+// may write (serialized one active write batch at a time) while concurrent
+// readers run in parallel, paired with [Tx.Seq] and [DB.WaitCommit].
 //
 // # Error Handling
 //

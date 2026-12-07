@@ -2,6 +2,7 @@ package pando
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"maps"
@@ -211,10 +212,12 @@ func TestPropDBMultiTreeSnapshotMaintAndClone(t *testing.T) {
 				tn := names[rapid.IntRange(0, len(names)-1).Draw(t, fmt.Sprintf("tn%d", step))]
 				subOp := rapid.IntRange(0, 5).Draw(t, fmt.Sprintf("sub%d", step))
 				useScoped := rapid.Bool().Draw(t, fmt.Sprintf("scoped%d", step))
-				runMut := db.Update
+				runMut := func(fn func(*Tx) error) error {
+					return db.Update(context.Background(), fn)
+				}
 				if useScoped {
 					runMut = func(fn func(*Tx) error) error {
-						return db.UpdateScoped([]string{tn}, fn)
+						return db.UpdateScoped(context.Background(), []string{tn}, fn)
 					}
 				}
 				kIdx := rapid.IntRange(0, 15).Draw(t, fmt.Sprintf("k%d", step))
@@ -289,7 +292,7 @@ func TestPropDBMultiTreeSnapshotMaintAndClone(t *testing.T) {
 				cand := rapid.SampledFrom([]string{"t0", "t1", "t2"}).Draw(t, fmt.Sprintf("cand%d", step))
 				if _, exists := curTrees[cand]; !exists {
 					cfg := genValidTreeConfig(t, fmt.Sprintf("cfg%d", step))
-					if err := db.Update(func(tx *Tx) error {
+					if err := db.Update(context.Background(), func(tx *Tx) error {
 						_, err := tx.CreateTree(cand, cfg)
 						return err
 					}); err != nil {
@@ -299,7 +302,7 @@ func TestPropDBMultiTreeSnapshotMaintAndClone(t *testing.T) {
 					curConfigs[cand] = normalizeCfg(cfg)
 				} else if len(curTrees) > 1 {
 					lenient := rapid.Bool().Draw(t, fmt.Sprintf("lenient%d", step))
-					if err := db.Update(func(tx *Tx) error {
+					if err := db.Update(context.Background(), func(tx *Tx) error {
 						if lenient {
 							rep, err := tx.DropTreeLenient(cand)
 							if err != nil {
@@ -337,23 +340,23 @@ func TestPropDBMultiTreeSnapshotMaintAndClone(t *testing.T) {
 			case 5:
 				// Online CompactStep or DefragStep.
 				if rapid.Bool().Draw(t, fmt.Sprintf("maintKind%d", step)) {
-					if _, err := db.CompactStep(8); err != nil {
+					if _, err := db.CompactStep(context.Background(), 8); err != nil {
 						t.Fatalf("CompactStep: %v", err)
 					}
 				} else {
-					if _, err := db.DefragStep(8); err != nil {
+					if _, err := db.DefragStep(context.Background(), 8); err != nil {
 						t.Fatalf("DefragStep: %v", err)
 					}
 				}
 
 			case 6:
-				if err := db.Checkpoint(); err != nil {
+				if err := db.Checkpoint(context.Background()); err != nil {
 					t.Fatalf("Checkpoint: %v", err)
 				}
 
 			case 7:
 				// Scrub + unit-attribution sum invariant (REQ-format-unit-attribution).
-				rep, err := db.Scrub()
+				rep, err := db.Scrub(context.Background())
 				if err != nil || len(rep.Faults) != 0 {
 					t.Fatalf("Scrub err=%v faults=%v", err, rep.Faults)
 				}
@@ -386,7 +389,7 @@ func TestPropDBMultiTreeSnapshotMaintAndClone(t *testing.T) {
 			t.Fatal(err)
 		}
 		clonePath := filepath.Join(dir, "cloned.pando")
-		if err := sn.CloneTo(clonePath); err != nil {
+		if err := sn.CloneTo(context.Background(), clonePath); err != nil {
 			_ = sn.Close()
 			t.Fatalf("CloneTo: %v", err)
 		}
@@ -396,10 +399,10 @@ func TestPropDBMultiTreeSnapshotMaintAndClone(t *testing.T) {
 		}
 		pins = nil
 
-		if err := db.Checkpoint(); err != nil {
+		if err := db.Checkpoint(context.Background()); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := db.SweepLeaked(); err != nil {
+		if _, err := db.SweepLeaked(context.Background()); err != nil {
 			t.Fatalf("SweepLeaked: %v", err)
 		}
 		closed = true
@@ -742,9 +745,9 @@ func runBatchEquivalence(t testFataller, dir string, specs []batchEquivSpec, wit
 			scoped, sc := scopeFor(sp)
 			fn := makeFn(sp, &batchCalls[i], true)
 			if scoped {
-				batchErrs[i] = dbBatch.UpdateScoped(sc, fn)
+				batchErrs[i] = dbBatch.UpdateScoped(context.Background(), sc, fn)
 			} else {
-				batchErrs[i] = dbBatch.Update(fn)
+				batchErrs[i] = dbBatch.Update(context.Background(), fn)
 			}
 		}(i, sp)
 		waitWriteQ(i + 1)
@@ -755,7 +758,7 @@ func runBatchEquivalence(t testFataller, dir string, specs []batchEquivSpec, wit
 		ckptWG.Add(1)
 		go func() {
 			defer ckptWG.Done()
-			ckptErr = dbBatch.Checkpoint()
+			ckptErr = dbBatch.Checkpoint(context.Background())
 		}()
 		waitWriteQ(len(specs) + 1)
 	}
@@ -786,9 +789,9 @@ func runBatchEquivalence(t testFataller, dir string, specs []batchEquivSpec, wit
 			scoped, sc := scopeFor(sp)
 			fn := makeFn(sp, &serialCalls[i], false)
 			if scoped {
-				serErr = dbSerial.UpdateScoped(sc, fn)
+				serErr = dbSerial.UpdateScoped(context.Background(), sc, fn)
 			} else {
-				serErr = dbSerial.Update(fn)
+				serErr = dbSerial.Update(context.Background(), fn)
 			}
 		}()
 		if got := serialCalls[i].Load(); got != 1 {
@@ -922,7 +925,7 @@ func TestDBContractBoundaryTable(t *testing.T) {
 	}
 	for _, bc := range badTreeCfgs {
 		t.Run("TreeConfig/"+bc.name, func(t *testing.T) {
-			err := db.Update(func(tx *Tx) error {
+			err := db.Update(context.Background(), func(tx *Tx) error {
 				_, err := tx.CreateTree("bad", bc.cfg)
 				return err
 			})
@@ -966,7 +969,7 @@ func TestDBContractBoundaryTable(t *testing.T) {
 
 	// 5. Corrupt registry record with GroupTarget == 0 is refused as ErrCorrupt + ErrStructure,
 	// while Scrub reports 1 fault and continues verifying healthy "ok".
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		raw := tree.EncodeRegRecord(tree.RegRecord{
 			GroupTarget: 0,
 			LeafType:    node.PageLeafInterleaved,
@@ -993,8 +996,8 @@ func TestDBContractBoundaryTable(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	srep, err := db.Scrub()
-	if err != nil || len(srep.Faults) != 1 || !errors.Is(srep.Faults[0].Err, ErrStructure) {
+	srep, err := db.Scrub(context.Background())
+	if !errors.Is(err, ErrCorrupt) || !errors.Is(err, ErrStructure) || len(srep.Faults) != 1 || !errors.Is(srep.Faults[0].Err, ErrStructure) {
 		t.Fatalf("Scrub over GroupTarget=0 record: err=%v faults=%v", err, srep.Faults)
 	}
 
@@ -1017,13 +1020,13 @@ func TestDBContractBoundaryTable(t *testing.T) {
 
 		if !runCoScoped(t, pdb, []func() error{
 			func() error {
-				return pdb.UpdateScoped(nil, func(tx *Tx) error {
+				return pdb.UpdateScoped(context.Background(), nil, func(tx *Tx) error {
 					_, err := tx.Tree("a")
 					return err
 				})
 			},
 			func() error {
-				return pdb.UpdateScoped([]string{"a"}, func(tx *Tx) error {
+				return pdb.UpdateScoped(context.Background(), []string{"a"}, func(tx *Tx) error {
 					tr, err := tx.Tree("a")
 					if err != nil {
 						return err
@@ -1032,7 +1035,7 @@ func TestDBContractBoundaryTable(t *testing.T) {
 				})
 			},
 			func() error {
-				return pdb.UpdateScoped([]string{"b"}, func(tx *Tx) error {
+				return pdb.UpdateScoped(context.Background(), []string{"b"}, func(tx *Tx) error {
 					tr, err := tx.Tree("b")
 					if err != nil {
 						return err
@@ -1117,7 +1120,7 @@ func TestPropConcurrentReadersAndScopedWriters(t *testing.T) {
 					switch (w + op) % 4 {
 					case 0, 1:
 						// Multi-tree atomic Update stamping identical epoch into t0 and t1!
-						if err := db.Update(func(tx *Tx) error {
+						if err := db.Update(context.Background(), func(tx *Tx) error {
 							ep := fmt.Sprintf("%06d", epochGen.Add(1))
 							t0, err := tx.Tree("t0")
 							if err != nil {
@@ -1144,7 +1147,7 @@ func TestPropConcurrentReadersAndScopedWriters(t *testing.T) {
 						if w%2 == 1 {
 							scTree = "t3"
 						}
-						if err := db.UpdateScoped([]string{scTree}, func(tx *Tx) error {
+						if err := db.UpdateScoped(context.Background(), []string{scTree}, func(tx *Tx) error {
 							tr, err := tx.Tree(scTree)
 							if err != nil {
 								return err
@@ -1156,10 +1159,10 @@ func TestPropConcurrentReadersAndScopedWriters(t *testing.T) {
 						}
 					default:
 						if op%2 == 0 {
-							_, err := db.CompactStep(4)
+							_, err := db.CompactStep(context.Background(), 4)
 							recordErr(err)
 						} else {
-							recordErr(db.Checkpoint())
+							recordErr(db.Checkpoint(context.Background()))
 						}
 					}
 				}
@@ -1387,7 +1390,7 @@ func FuzzDBCorruptPageAndSlotVerdicts(f *testing.F) {
 			return nil
 		})
 
-		srep, serr := odb.Scrub()
+		srep, serr := odb.Scrub(context.Background())
 		if serr != nil && !errors.Is(serr, ErrCorrupt) {
 			t.Fatalf("Scrub returned non-ErrCorrupt error: %v", serr)
 		}
@@ -1397,7 +1400,7 @@ func FuzzDBCorruptPageAndSlotVerdicts(f *testing.F) {
 			}
 		}
 
-		derr := odb.Update(func(tx *Tx) error {
+		derr := odb.Update(context.Background(), func(tx *Tx) error {
 			drep, err := tx.DropTreeLenient("t0")
 			if err != nil {
 				return err
@@ -1423,7 +1426,7 @@ func FuzzDBCorruptPageAndSlotVerdicts(f *testing.F) {
 				t.Fatalf("%s returned non-ErrCorrupt error (noChecksums=%v): %v", where, noChecksums, merr)
 			}
 		}
-		checkMutErr("Update(t1.mutations)", odb.Update(func(tx *Tx) error {
+		checkMutErr("Update(t1.mutations)", odb.Update(context.Background(), func(tx *Tx) error {
 			tr, err := tx.Tree("t1")
 			if err != nil {
 				return err
@@ -1450,14 +1453,14 @@ func FuzzDBCorruptPageAndSlotVerdicts(f *testing.F) {
 				return tx.DropTree("t1")
 			}
 		}))
-		_, cerr := odb.CompactStep(4)
+		_, cerr := odb.CompactStep(context.Background(), 4)
 		checkMutErr("CompactStep", cerr)
-		_, dfErr := odb.DefragStep(4)
+		_, dfErr := odb.DefragStep(context.Background(), 4)
 		checkMutErr("DefragStep", dfErr)
-		_, swErr := odb.SweepLeaked()
+		_, swErr := odb.SweepLeaked(context.Background())
 		checkMutErr("SweepLeaked", swErr)
 		if sn, snErr := odb.Snapshot(); snErr == nil {
-			clErr := sn.CloneTo(filepath.Join(dir, "cloned.pando"))
+			clErr := sn.CloneTo(context.Background(), filepath.Join(dir, "cloned.pando"))
 			_ = sn.Close()
 			checkMutErr("CloneTo", clErr)
 		} else {

@@ -2,6 +2,7 @@ package pando
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"fmt"
 	"slices"
@@ -186,7 +187,7 @@ func FuzzKeyNeutrality(f *testing.F) {
 		width := in.cfg.SuffixWidth
 		db, _ := openTemp(t, Options{})
 		defer db.Close()
-		if err := db.Update(func(tx *Tx) error {
+		if err := db.Update(context.Background(), func(tx *Tx) error {
 			tr, err := tx.CreateTree("t", in.cfg)
 			if err != nil {
 				return err
@@ -209,7 +210,7 @@ func FuzzKeyNeutrality(f *testing.F) {
 			}
 		}
 		if len(deleted) > 0 {
-			if err := db.Update(func(tx *Tx) error {
+			if err := db.Update(context.Background(), func(tx *Tx) error {
 				tr, err := tx.Tree("t")
 				if err != nil {
 					return err

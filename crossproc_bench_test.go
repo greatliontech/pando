@@ -376,7 +376,7 @@ func BenchmarkCrossProcessUpdateCommit(b *testing.B) {
 		b.ResetTimer()
 		for i := 0; b.Loop(); i++ {
 			k := appendBenchDec(append(kbuf[:0], "cu-"...), uint64(i), 9)
-			if err := db.Update(func(tx *Tx) error {
+			if err := db.Update(context.Background(), func(tx *Tx) error {
 				tr, err := tx.Tree("t")
 				if err != nil {
 					return err
@@ -409,7 +409,7 @@ func BenchmarkCrossProcessUpdateCommit(b *testing.B) {
 		b.ResetTimer()
 		for i := 0; b.Loop(); i++ {
 			k := appendBenchDec(append(kbuf[:0], "ca-"...), uint64(i), 9)
-			if err := handles[i&1].Update(func(tx *Tx) error {
+			if err := handles[i&1].Update(context.Background(), func(tx *Tx) error {
 				tr, err := tx.Tree("t")
 				if err != nil {
 					return err
@@ -460,7 +460,7 @@ func BenchmarkCrossProcessScopedParallelApply(b *testing.B) {
 				scope := scopes[u%trees]
 				var kbuf [20]byte
 				for r := range ch {
-					err := db.UpdateScoped(scope, func(tx *Tx) error {
+					err := db.UpdateScoped(context.Background(), scope, func(tx *Tx) error {
 						tr, err := tx.Tree(name)
 						if err != nil {
 							return err
@@ -516,7 +516,7 @@ func BenchmarkCrossProcessWaitCommit(b *testing.B) {
 			b.Fatal(err)
 		}
 		defer dbW.Close()
-		if err := dbW.Update(func(tx *Tx) error {
+		if err := dbW.Update(context.Background(), func(tx *Tx) error {
 			tr, err := tx.Tree("t")
 			if err != nil {
 				return err
@@ -565,7 +565,7 @@ func BenchmarkCrossProcessWaitCommit(b *testing.B) {
 			var kbuf [20]byte
 			for step := range reqCh {
 				k := appendBenchDec(append(kbuf[:0], "wk-"...), uint64(step), 8)
-				if err := dbW.Update(func(tx *Tx) error {
+				if err := dbW.Update(context.Background(), func(tx *Tx) error {
 					tr, err := tx.Tree("t")
 					if err != nil {
 						return err

@@ -1,6 +1,7 @@
 package pando
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"math/rand/v2"
@@ -20,7 +21,7 @@ func TestTreesEnumeratesRangeInByteOrder(t *testing.T) {
 	db, _ := openTemp(t, Options{})
 	defer db.Close()
 	names := []string{"b", "a", "\xff", "ab", "c", "\x01", "abc", "b\x80"}
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		for _, n := range names {
 			if _, err := tx.CreateTree(n, TreeConfig{}); err != nil {
 				return err
@@ -70,7 +71,7 @@ func TestTreesEnumeratesRangeInByteOrder(t *testing.T) {
 func TestTreesSeesOwnCreatesAndDrops(t *testing.T) {
 	db, _ := openTemp(t, Options{})
 	defer db.Close()
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		for _, n := range []string{"a", "b", "c"} {
 			if _, err := tx.CreateTree(n, TreeConfig{}); err != nil {
 				return err
@@ -87,7 +88,7 @@ func TestTreesSeesOwnCreatesAndDrops(t *testing.T) {
 	defer snap.Close()
 	// Serial registry: the write transaction's own changes, then the
 	// rollback of a failed closure.
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		if _, err := tx.CreateTree("d", TreeConfig{}); err != nil {
 			return err
 		}
@@ -106,7 +107,7 @@ func TestTreesSeesOwnCreatesAndDrops(t *testing.T) {
 		t.Fatal(err)
 	}
 	sentinel := errors.New("rolled back")
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		if _, err := tx.CreateTree("e", TreeConfig{}); err != nil {
 			return err
 		}
@@ -143,7 +144,7 @@ func TestTreesSeesOwnCreatesAndDrops(t *testing.T) {
 		}
 		n1, n2, n3 := fmt.Sprintf("x1-%d", attempt), fmt.Sprintf("x2-%d", attempt), fmt.Sprintf("x3-%d", attempt)
 		victim := fmt.Sprintf("v-%d", attempt)
-		if err := db.Update(func(tx *Tx) error {
+		if err := db.Update(context.Background(), func(tx *Tx) error {
 			for _, n := range []string{victim, n3} {
 				if _, err := tx.CreateTree(n, TreeConfig{}); err != nil {
 					return err
@@ -156,7 +157,7 @@ func TestTreesSeesOwnCreatesAndDrops(t *testing.T) {
 		var deferred [3]bool
 		partitioned := runCoScoped(t, db, []func() error{
 			func() error {
-				return db.UpdateScoped([]string{n1, victim}, func(tx *Tx) error {
+				return db.UpdateScoped(context.Background(), []string{n1, victim}, func(tx *Tx) error {
 					deferred[0] = tx.deferRegistry
 					if _, err := tx.CreateTree(n1, TreeConfig{}); err != nil {
 						return err
@@ -175,7 +176,7 @@ func TestTreesSeesOwnCreatesAndDrops(t *testing.T) {
 				})
 			},
 			func() error {
-				return db.UpdateScoped([]string{n2}, func(tx *Tx) error {
+				return db.UpdateScoped(context.Background(), []string{n2}, func(tx *Tx) error {
 					deferred[1] = tx.deferRegistry
 					if _, err := tx.CreateTree(n2, TreeConfig{}); err != nil {
 						return err
@@ -198,7 +199,7 @@ func TestTreesSeesOwnCreatesAndDrops(t *testing.T) {
 				// deferred registry: the committed key is hidden by the
 				// drop intent and the name must come back through the
 				// create intent.
-				return db.UpdateScoped([]string{n3}, func(tx *Tx) error {
+				return db.UpdateScoped(context.Background(), []string{n3}, func(tx *Tx) error {
 					deferred[2] = tx.deferRegistry
 					if err := tx.DropTree(n3); err != nil {
 						return err
@@ -311,9 +312,9 @@ func TestTreesMatchesModelUnderChurn(t *testing.T) {
 		}
 		var err error
 		if rng.IntN(2) == 0 {
-			err = db.Update(body)
+			err = db.Update(context.Background(), body)
 		} else {
-			err = db.UpdateScoped(scope, body) // alone in its batch: the serial scoped mode
+			err = db.UpdateScoped(context.Background(), scope, body) // alone in its batch: the serial scoped mode
 		}
 		switch {
 		case rollback && errors.Is(err, sentinel):
@@ -342,7 +343,7 @@ func TestTreesMatchesModelUnderChurn(t *testing.T) {
 func TestTreesSeesRecreationAcrossBatchClosures(t *testing.T) {
 	db, _ := openTemp(t, Options{})
 	defer db.Close()
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		_, err := tx.CreateTree("a", TreeConfig{})
 		return err
 	}); err != nil {
@@ -356,7 +357,7 @@ func TestTreesSeesRecreationAcrossBatchClosures(t *testing.T) {
 		wg.Add(2)
 		go func() {
 			defer wg.Done()
-			errs[0] = db.Update(func(tx *Tx) error {
+			errs[0] = db.Update(context.Background(), func(tx *Tx) error {
 				close(started)
 				time.Sleep(50 * time.Millisecond) // the next two queue behind this one
 				return nil
@@ -365,11 +366,11 @@ func TestTreesSeesRecreationAcrossBatchClosures(t *testing.T) {
 		<-started
 		go func() {
 			defer wg.Done()
-			errs[1] = db.Update(func(tx *Tx) error { return tx.DropTree("a") })
+			errs[1] = db.Update(context.Background(), func(tx *Tx) error { return tx.DropTree("a") })
 		}()
 		time.Sleep(5 * time.Millisecond) // the drop queues first; the re-create queues behind it
 		var got []string
-		err := db.Update(func(tx *Tx) error {
+		err := db.Update(context.Background(), func(tx *Tx) error {
 			if _, err := tx.CreateTree("a", TreeConfig{}); err != nil {
 				return err
 			}
@@ -382,7 +383,7 @@ func TestTreesSeesRecreationAcrossBatchClosures(t *testing.T) {
 			// The queue order inverted under load: the re-create ran
 			// first and the drop after it. "a" is gone; put it back and
 			// try the pair again.
-			if err := db.Update(func(tx *Tx) error {
+			if err := db.Update(context.Background(), func(tx *Tx) error {
 				_, err := tx.CreateTree("a", TreeConfig{})
 				return err
 			}); err != nil {
@@ -417,7 +418,7 @@ func TestTreeConfigReadsBackPersistedRecord(t *testing.T) {
 		"buffered": {Branch: BranchBuffered, BufferFence: true, SidecarDepth: 3, Drain: DrainFullest, NodeSize: Node8KiB},
 	}
 	want := map[string]TreeConfig{}
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		for name, cfg := range cfgs {
 			tr, err := tx.CreateTree(name, cfg)
 			if err != nil {
@@ -474,7 +475,7 @@ func TestTreeConfigReadsBackPersistedRecord(t *testing.T) {
 func TestArbitraryByteTreeNamesAccepted(t *testing.T) {
 	db, path := openTemp(t, Options{})
 	names := []string{"", "\x00leading", "a", "a\x00b", "a\x00history", "z\xff\x00"}
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		for _, n := range names {
 			tr, err := tx.CreateTree(n, TreeConfig{})
 			if err != nil {
@@ -518,10 +519,10 @@ func TestArbitraryByteTreeNamesAccepted(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if rep, err := db2.Scrub(); err != nil || len(rep.Faults) != 0 {
+	if rep, err := db2.Scrub(context.Background()); err != nil || len(rep.Faults) != 0 {
 		t.Fatalf("Scrub = %+v, %v", rep, err)
 	}
-	if _, err := db2.CompactStep(64); err != nil {
+	if _, err := db2.CompactStep(context.Background(), 64); err != nil {
 		t.Fatalf("CompactStep: %v", err)
 	}
 }
@@ -540,7 +541,7 @@ func plantedRecord() tree.RegRecord {
 // trees (REQ-maint-scrub); resolving it by name fails alone.
 func TestUndecodableRecordIsOneFaultNotAHalt(t *testing.T) {
 	db, path := openTemp(t, Options{})
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.CreateTree("ok", TreeConfig{})
 		if err != nil {
 			return err
@@ -553,7 +554,7 @@ func TestUndecodableRecordIsOneFaultNotAHalt(t *testing.T) {
 	// on record, counted by the reachability walk, not the scrub: the
 	// oracle for "continues over the other trees".
 	want := reachableFrameUnits(t, db)
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		bad := plantedRecord()
 		bad.Policy = tree.PolicyFence // a policy on a plain branch: undecodable
 		return tx.reg().Put([]byte("bad"), tree.EncodeRegRecord(bad))
@@ -584,9 +585,9 @@ func TestUndecodableRecordIsOneFaultNotAHalt(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	rep, err := db.Scrub()
-	if err != nil {
-		t.Fatalf("scrub halted on an undecodable record: %v", err)
+	rep, err := db.Scrub(context.Background())
+	if !errors.Is(err, ErrCorrupt) || !errors.Is(err, ErrStructure) {
+		t.Fatalf("scrub over undecodable record err = %v, want ErrCorrupt+ErrStructure", err)
 	}
 	named := 0
 	for _, f := range rep.Faults {

@@ -2,6 +2,7 @@ package tree
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 
 	"github.com/greatliontech/pando/internal/node"
@@ -597,6 +598,9 @@ type chainHooks struct {
 	// the chain there and the walk returns nil; false, or a nil hook,
 	// returns the error.
 	unreadable func(sid node.UnitID, err error) bool
+	// ctx, when non-nil, cancels the chain walk before reading the next
+	// sidecar page and returns ctx.Err() directly.
+	ctx context.Context
 }
 
 func errSidecarUnitZero() error {
@@ -611,6 +615,11 @@ func errSidecarWalkExceeds() error {
 // maxSidecarWalk (a longer chain is a corrupt cycle, never a legal
 // chain), through the hooks.
 func (t *Tree) walkChain(head node.UnitID, h chainHooks) error {
+	if h.ctx != nil {
+		if err := h.ctx.Err(); err != nil {
+			return err
+		}
+	}
 	if head == 0 {
 		// A linked chain always has a head: the sidecar flag with no
 		// page behind it is a malformed branch, refused like any other
@@ -622,6 +631,11 @@ func (t *Tree) walkChain(head node.UnitID, h chainHooks) error {
 		return err
 	}
 	for sid, walked := head, 0; sid != 0; walked++ {
+		if h.ctx != nil {
+			if err := h.ctx.Err(); err != nil {
+				return err
+			}
+		}
 		if walked > maxSidecarWalk {
 			// A corrupt cycle, never a legal chain: the page the bound
 			// tripped at is one of the cycle's, named to the hook.

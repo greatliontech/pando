@@ -101,7 +101,7 @@ func FuzzCoreCOWCommitAndSnapshotIsolation(f *testing.F) {
 					return nil
 				},
 			}
-			if err := db.walkReach(node.UnitID(snap.Meta().Root), snap, &rw); err != nil {
+			if err := db.walkReach(context.Background(), node.UnitID(snap.Meta().Root), snap, &rw); err != nil {
 				t.Fatalf("walkReach: %v", err)
 			}
 			return pages
@@ -176,7 +176,7 @@ func FuzzCoreCOWCommitAndSnapshotIsolation(f *testing.F) {
 				if arg&0x80 != 0 {
 					v0 = string(bytes.Repeat([]byte{arg}, 4200)) // overflow extent
 				}
-				if err := db.Update(func(tx *Tx) error {
+				if err := db.Update(context.Background(), func(tx *Tx) error {
 					t0, err := tx.Tree("t0")
 					if err != nil {
 						return err
@@ -236,14 +236,14 @@ func FuzzCoreCOWCommitAndSnapshotIsolation(f *testing.F) {
 
 			case 4:
 				// Advance durable anchor via Checkpoint.
-				if err := db.Checkpoint(); err != nil {
+				if err := db.Checkpoint(context.Background()); err != nil {
 					t.Fatal(err)
 				}
 				anchorPages = capturePhysical()
 
 			case 5:
 				// Online compaction step (exercises relocation under pins/anchor and checkpoints on exit).
-				if _, err := db.CompactStep(8); err != nil {
+				if _, err := db.CompactStep(context.Background(), 8); err != nil {
 					t.Fatal(err)
 				}
 				anchorPages = capturePhysical()
@@ -255,7 +255,7 @@ func FuzzCoreCOWCommitAndSnapshotIsolation(f *testing.F) {
 				hiIdx := loIdx + int(1+(arg>>4)%6)
 				lo0, hi0 := fmt.Sprintf("k/%02d", loIdx), fmt.Sprintf("k/%02d", hiIdx)
 				lo1, hi1 := fmt.Sprintf("idx/%02d", loIdx), fmt.Sprintf("idx/%02d", hiIdx)
-				if err := db.Update(func(tx *Tx) error {
+				if err := db.Update(context.Background(), func(tx *Tx) error {
 					t0, err := tx.Tree("t0")
 					if err != nil {
 						return err
@@ -289,7 +289,7 @@ func FuzzCoreCOWCommitAndSnapshotIsolation(f *testing.F) {
 
 			case 7:
 				// Online defragmentation step (checkpoints on exit like CompactStep and must preserve live snapshots).
-				if _, err := db.DefragStep(8); err != nil {
+				if _, err := db.DefragStep(context.Background(), 8); err != nil {
 					t.Fatalf("DefragStep: %v", err)
 				}
 				anchorPages = capturePhysical()
@@ -420,7 +420,7 @@ func FuzzStrategyConfigAndWalkCompleteness(f *testing.F) {
 		}()
 
 		oracle := map[string][]byte{}
-		if err := db.Update(func(tx *Tx) error {
+		if err := db.Update(context.Background(), func(tx *Tx) error {
 			tr, err := tx.Tree("s")
 			if err != nil {
 				return err
@@ -456,7 +456,7 @@ func FuzzStrategyConfigAndWalkCompleteness(f *testing.F) {
 		// HighWater and verify range-delete walk completeness (REQ-strat-walk-complete).
 		if len(oracle) > 1 {
 			lo, hi := []byte("big/"), []byte("k/08/")
-			if err := db.Update(func(tx *Tx) error {
+			if err := db.Update(context.Background(), func(tx *Tx) error {
 				tr, err := tx.Tree("s")
 				if err != nil {
 					return err
@@ -522,7 +522,7 @@ func FuzzStrategyConfigAndWalkCompleteness(f *testing.F) {
 
 		// Walk completeness across Scrub, SweepLeaked, CloneTo, CompactStep,
 		// and DropTree (REQ-strat-walk-complete).
-		scrubRep, err := db.Scrub()
+		scrubRep, err := db.Scrub(context.Background())
 		if err != nil || len(scrubRep.Faults) != 0 {
 			t.Fatalf("Scrub err=%v faults=%v", err, scrubRep.Faults)
 		}
@@ -531,7 +531,7 @@ func FuzzStrategyConfigAndWalkCompleteness(f *testing.F) {
 			t.Fatalf("Scrub Units=%d incompatible with registry(1) + k*%d node runs", scrubRep.Units, runUnits)
 		}
 
-		swept, err := db.SweepLeaked()
+		swept, err := db.SweepLeaked(context.Background())
 		if err != nil || swept != 0 {
 			t.Fatalf("SweepLeaked on clean store: reclaimed=%d err=%v", swept, err)
 		}
@@ -541,7 +541,7 @@ func FuzzStrategyConfigAndWalkCompleteness(f *testing.F) {
 			t.Fatal(err)
 		}
 		clonePath := filepath.Join(dir, "clone.pando")
-		if err := snap.CloneTo(clonePath); err != nil {
+		if err := snap.CloneTo(context.Background(), clonePath); err != nil {
 			_ = snap.Close()
 			t.Fatalf("CloneTo: %v", err)
 		}
@@ -553,18 +553,18 @@ func FuzzStrategyConfigAndWalkCompleteness(f *testing.F) {
 		checkContents(cloned)
 		_ = cloned.Close()
 
-		if _, err := db.CompactStep(16); err != nil {
+		if _, err := db.CompactStep(context.Background(), 16); err != nil {
 			t.Fatalf("CompactStep: %v", err)
 		}
 		checkContents(db)
 
-		if err := db.Update(func(tx *Tx) error { return tx.DropTree("s") }); err != nil {
+		if err := db.Update(context.Background(), func(tx *Tx) error { return tx.DropTree("s") }); err != nil {
 			t.Fatalf("DropTree: %v", err)
 		}
-		if err := db.Checkpoint(); err != nil {
+		if err := db.Checkpoint(context.Background()); err != nil {
 			t.Fatal(err)
 		}
-		sweptAfterDrop, err := db.SweepLeaked()
+		sweptAfterDrop, err := db.SweepLeaked(context.Background())
 		if err != nil || sweptAfterDrop != 0 {
 			t.Fatalf("DropTree leaked %d units (err=%v) — walk incomplete", sweptAfterDrop, err)
 		}
@@ -709,13 +709,11 @@ func TestPublicSurfaceNoMergeAndSingleAmortizer(t *testing.T) {
 	// UpdateScoped) and sorted stream bulk replacement (Tree.Load) — never a
 	// merge or value-combining callback.
 	allowedFuncMethods := map[string]bool{
-		"*pando.DB.View":                true,
-		"*pando.DB.Update":              true,
-		"*pando.DB.UpdateContext":       true,
-		"*pando.DB.UpdateScoped":        true,
-		"*pando.DB.UpdateScopedContext": true,
-		"*pando.Snapshot.View":          true,
-		"*pando.Tree.Load":              true,
+		"*pando.DB.View":         true,
+		"*pando.DB.Update":       true,
+		"*pando.DB.UpdateScoped": true,
+		"*pando.Snapshot.View":   true,
+		"*pando.Tree.Load":       true,
 	}
 	checkMethodSet := func(pt reflect.Type) {
 		for i := 0; i < pt.NumMethod(); i++ {

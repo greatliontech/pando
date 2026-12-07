@@ -36,10 +36,15 @@ func (tx *Tx) openHandle(name string, ent *catEntry, root node.UnitID) *Tree {
 	return h
 }
 
+const (
+	errReleasedTreeMsg   = "pando: tree handle used after closure returned or tree dropped"
+	errReleasedCursorMsg = "pando: cursor handle used after closure returned or tree dropped"
+)
+
 // Config returns the tree's configuration as persisted in the registry.
 func (t *Tree) Config() TreeConfig {
-	if t.tx == nil || t.t == nil {
-		panic("pando: tree handle used after closure returned or tree dropped")
+	if t == nil || t.tx == nil || t.t == nil {
+		panic(errReleasedTreeMsg)
 	}
 	rec := t.ent.rec
 	cfg := TreeConfig{
@@ -62,6 +67,9 @@ func (t *Tree) Config() TreeConfig {
 // returns (and in a write transaction, only until this tree is next mutated).
 // Do not modify the returned slice; copy it if you need to mutate or retain it.
 func (t *Tree) Get(key []byte) (val []byte, ok bool, err error) {
+	if t == nil || t.t == nil {
+		panic(errReleasedTreeMsg)
+	}
 	val, ok, err = t.t.Get(key)
 	if err != nil {
 		return nil, false, translateErr(err)
@@ -75,6 +83,9 @@ func (t *Tree) Get(key []byte) (val []byte, ok bool, err error) {
 // without decoding leaf entries. Returns 0 for an empty tree or when lo >= hi
 // (with hi != nil), and 1 for [nil, nil) on a non-empty tree.
 func (t *Tree) EstimateSpan(lo, hi []byte) (float64, error) {
+	if t == nil || t.t == nil {
+		panic(errReleasedTreeMsg)
+	}
 	frac, err := t.t.EstimateSpan(lo, hi)
 	if err != nil {
 		return 0, translateErr(err)
@@ -87,6 +98,9 @@ func (t *Tree) EstimateSpan(lo, hi []byte) (float64, error) {
 // Mutating the tree invalidates any open Cursors on it. A non-nil error
 // returned mid-flight poisons the transaction as abort-only.
 func (t *Tree) Put(key, val []byte) error {
+	if t == nil || t.tx == nil || t.t == nil {
+		panic(errReleasedTreeMsg)
+	}
 	if err := t.tx.writable("write", t.name); err != nil {
 		return err
 	}
@@ -103,6 +117,9 @@ func (t *Tree) Put(key, val []byte) error {
 // poisons the transaction as abort-only, and any open Cursors on this tree are
 // invalidated.
 func (t *Tree) Load(next func() (key, val []byte, ok bool, err error)) error {
+	if t == nil || t.tx == nil || t.t == nil {
+		panic(errReleasedTreeMsg)
+	}
 	if err := t.tx.writable("write", t.name); err != nil {
 		return err
 	}
@@ -115,6 +132,9 @@ func (t *Tree) Load(next func() (key, val []byte, ok bool, err error)) error {
 // is a no-op. Invalidates open Cursors on this tree; a mid-flight error poisons
 // the transaction.
 func (t *Tree) DeleteRange(lo, hi []byte) error {
+	if t == nil || t.tx == nil || t.t == nil {
+		panic(errReleasedTreeMsg)
+	}
 	if err := t.tx.writable("write", t.name); err != nil {
 		return err
 	}
@@ -125,6 +145,9 @@ func (t *Tree) DeleteRange(lo, hi []byte) error {
 // Invalidates open Cursors on this tree; a mid-flight error poisons the
 // transaction.
 func (t *Tree) Delete(key []byte) (bool, error) {
+	if t == nil || t.tx == nil || t.t == nil {
+		panic(errReleasedTreeMsg)
+	}
 	if err := t.tx.writable("write", t.name); err != nil {
 		return false, err
 	}
@@ -137,10 +160,11 @@ func (t *Tree) Delete(key []byte) (bool, error) {
 //
 // Cursor is not safe for concurrent use and is valid only until the enclosing
 // transaction closure returns or the tree is dropped. Mutating the tree
-// invalidates open cursors on it (subsequent movement returns false and Err
-// reports ErrCursorInvalidated). Always check c.Err() after an iteration loop
-// terminates to distinguish normal exhaustion from I/O, corruption, or
-// invalidation errors.
+// invalidates open cursors on it (Valid becomes false, movement returns false,
+// Value returns ErrCursorInvalidated, and Err reports ErrCursorInvalidated);
+// mutating a different tree in the same transaction does not invalidate c.
+// Always check c.Err() after an iteration loop terminates to distinguish normal
+// exhaustion from I/O, corruption, or invalidation errors.
 //
 // Key returns a cursor-owned read-only slice valid only until the next
 // positioning call or closure exit. Value returns a borrowed read-only slice
@@ -153,10 +177,10 @@ type Cursor struct {
 
 // Cursor opens a new cursor over the tree's current state.
 func (t *Tree) Cursor() *Cursor {
-	tx, inner := t.tx, t.t
-	if tx == nil || inner == nil {
-		panic("pando: cursor opened on a released or dropped tree handle")
+	if t == nil || t.tx == nil || t.t == nil {
+		panic(errReleasedTreeMsg)
 	}
+	tx, inner := t.tx, t.t
 	cur := tx.allocCursor()
 	tc := tx.allocTreeCursor()
 	tc.Reset(inner)
@@ -166,30 +190,65 @@ func (t *Tree) Cursor() *Cursor {
 }
 
 // First positions at the smallest key and reports whether the cursor is valid.
-func (c *Cursor) First() bool { return c.c.First() }
+func (c *Cursor) First() bool {
+	if c == nil || c.c == nil {
+		panic(errReleasedCursorMsg)
+	}
+	return c.c.First()
+}
 
 // Last positions at the greatest key and reports whether the cursor is valid.
-func (c *Cursor) Last() bool { return c.c.Last() }
+func (c *Cursor) Last() bool {
+	if c == nil || c.c == nil {
+		panic(errReleasedCursorMsg)
+	}
+	return c.c.Last()
+}
 
 // SeekGE positions at the first entry with key >= probe and reports whether
 // the cursor is valid.
-func (c *Cursor) SeekGE(probe []byte) bool { return c.c.SeekGE(probe) }
+func (c *Cursor) SeekGE(probe []byte) bool {
+	if c == nil || c.c == nil {
+		panic(errReleasedCursorMsg)
+	}
+	return c.c.SeekGE(probe)
+}
 
 // SeekLT positions at the last entry with key < probe (the strict predecessor)
 // and reports whether the cursor is valid.
-func (c *Cursor) SeekLT(probe []byte) bool { return c.c.SeekLT(probe) }
+func (c *Cursor) SeekLT(probe []byte) bool {
+	if c == nil || c.c == nil {
+		panic(errReleasedCursorMsg)
+	}
+	return c.c.SeekLT(probe)
+}
 
 // Next advances to the following entry and reports whether the cursor is valid.
-func (c *Cursor) Next() bool { return c.c.Next() }
+func (c *Cursor) Next() bool {
+	if c == nil || c.c == nil {
+		panic(errReleasedCursorMsg)
+	}
+	return c.c.Next()
+}
 
 // Prev steps to the preceding entry and reports whether the cursor is valid.
-func (c *Cursor) Prev() bool { return c.c.Prev() }
+func (c *Cursor) Prev() bool {
+	if c == nil || c.c == nil {
+		panic(errReleasedCursorMsg)
+	}
+	return c.c.Prev()
+}
 
 // NextLogical advances past any remaining versions of the current logical key
 // (defined by TreeConfig.SuffixWidth), landing on the first entry of the next
 // logical key. Equivalent to Next when SuffixWidth == 0 or when the current
 // key is shorter than SuffixWidth.
-func (c *Cursor) NextLogical() bool { return c.c.NextLogical() }
+func (c *Cursor) NextLogical() bool {
+	if c == nil || c.c == nil {
+		panic(errReleasedCursorMsg)
+	}
+	return c.c.NextLogical()
+}
 
 // SetSuffixBounds restricts cursor positioning and stepping to entries with
 // len(key) >= SuffixWidth whose trailing SuffixWidth-byte suffix lies within
@@ -199,26 +258,49 @@ func (c *Cursor) NextLogical() bool { return c.c.NextLogical() }
 //
 // Passing a non-nil bound when SuffixWidth == 0 or with len(bound) != SuffixWidth
 // invalidates c and records the error on c.Err().
-func (c *Cursor) SetSuffixBounds(min, max []byte) { c.c.SetSuffixBounds(min, max) }
+func (c *Cursor) SetSuffixBounds(min, max []byte) {
+	if c == nil || c.c == nil {
+		panic(errReleasedCursorMsg)
+	}
+	c.c.SetSuffixBounds(min, max)
+}
 
 // Valid reports whether the cursor currently points to an entry. Check Err()
 // when Valid() is false to distinguish exhaustion from an error.
-func (c *Cursor) Valid() bool { return c.c.Valid() }
+func (c *Cursor) Valid() bool {
+	if c == nil || c.c == nil {
+		panic(errReleasedCursorMsg)
+	}
+	return c.c.Valid()
+}
 
 // Err returns the error that invalidated the cursor, if any (such as
 // ErrCorrupt, ErrCursorInvalidated, or an invalid SetSuffixBounds argument).
-func (c *Cursor) Err() error { return translateErr(c.c.Err()) }
+func (c *Cursor) Err() error {
+	if c == nil || c.c == nil {
+		panic(errReleasedCursorMsg)
+	}
+	return translateErr(c.c.Err())
+}
 
 // Key returns the current entry's full key as a read-only slice valid only
 // until the next positioning call or closure exit. Do not modify the returned
 // slice; copy it if you need to mutate or retain it.
-func (c *Cursor) Key() []byte { return c.c.Key() }
+func (c *Cursor) Key() []byte {
+	if c == nil || c.c == nil {
+		panic(errReleasedCursorMsg)
+	}
+	return c.c.Key()
+}
 
 // Value returns the current entry's value as a borrowed read-only slice valid
 // until the transaction closure returns (and in a write transaction, until the
 // tree is next mutated). Do not modify the returned slice; copy it if you need
 // to mutate or retain it.
 func (c *Cursor) Value() ([]byte, error) {
+	if c == nil || c.c == nil {
+		panic(errReleasedCursorMsg)
+	}
 	v, err := c.c.Value()
 	if err != nil {
 		return nil, translateErr(err)

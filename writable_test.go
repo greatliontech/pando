@@ -1,6 +1,7 @@
 package pando
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"testing"
@@ -15,7 +16,7 @@ import (
 func TestReadClosuresRefuseEveryWrite(t *testing.T) {
 	db, _ := openTemp(t, Options{})
 	defer db.Close()
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.CreateTree("t", TreeConfig{})
 		if err != nil {
 			return err

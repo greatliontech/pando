@@ -1,6 +1,7 @@
 package pando
 
 import (
+	"context"
 	"path/filepath"
 	"testing"
 )
@@ -19,7 +20,7 @@ func TestStatsTreeUnits(t *testing.T) {
 	}
 	defer db.Close()
 
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		for _, name := range []string{"big", "small", "ext"} {
 			if _, err := tx.CreateTree(name, TreeConfig{}); err != nil {
 				return err
@@ -42,7 +43,7 @@ func TestStatsTreeUnits(t *testing.T) {
 	// place). The per-batch stamp forces real rewrites.
 	val := make([]byte, 512)
 	for b := range 25 {
-		if err := db.Update(func(tx *Tx) error {
+		if err := db.Update(context.Background(), func(tx *Tx) error {
 			big, err := tx.Tree("big")
 			if err != nil {
 				return err
@@ -74,7 +75,7 @@ func TestStatsTreeUnits(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		small, err := tx.Tree("small")
 		if err != nil {
 			return err
@@ -191,7 +192,7 @@ func TestStatsTreeUnits(t *testing.T) {
 	beforeBig, beforeSmall := st.TreeUnits["big"], st.TreeUnits["small"]
 	done := make(chan error, 2)
 	go func() {
-		done <- db.UpdateScoped([]string{"big"}, func(tx *Tx) error {
+		done <- db.UpdateScoped(context.Background(), []string{"big"}, func(tx *Tx) error {
 			tr, err := tx.Tree("big")
 			if err != nil {
 				return err
@@ -205,7 +206,7 @@ func TestStatsTreeUnits(t *testing.T) {
 		})
 	}()
 	go func() {
-		done <- db.UpdateScoped([]string{"small"}, func(tx *Tx) error {
+		done <- db.UpdateScoped(context.Background(), []string{"small"}, func(tx *Tx) error {
 			tr, err := tx.Tree("small")
 			if err != nil {
 				return err
@@ -262,7 +263,7 @@ func TestStatsReadOnlyOpenAttributesNothing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.CreateTree("t", TreeConfig{})
 		if err != nil {
 			return err

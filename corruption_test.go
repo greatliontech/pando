@@ -2,6 +2,7 @@ package pando
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -33,7 +34,7 @@ func TestCorruptionVerdictsReachThePublicSentinel(t *testing.T) {
 	t.Run("read", func(t *testing.T) {
 		db, path := openTemp(t, Options{})
 		var root uint64
-		if err := db.Update(func(tx *Tx) error {
+		if err := db.Update(context.Background(), func(tx *Tx) error {
 			tr, err := tx.CreateTree("t", TreeConfig{})
 			if err != nil {
 				return err
@@ -77,12 +78,13 @@ func TestCorruptionVerdictsReachThePublicSentinel(t *testing.T) {
 			return err
 		})
 		both(t, "a read through a rotten root", err, ErrDigest)
-		rep, err := db.Scrub()
-		if err != nil || len(rep.Faults) == 0 {
-			t.Fatalf("scrub over the rotten root: %v, %d faults", err, len(rep.Faults))
+		rep, err := db.Scrub(context.Background())
+		both(t, "scrub over the rotten root", err, ErrDigest)
+		if len(rep.Faults) == 0 {
+			t.Fatalf("scrub over the rotten root: %v, 0 faults", err)
 		}
 		both(t, "the scrub's fault", rep.Faults[0].Err, ErrDigest)
-		_, err = db.SweepLeaked()
+		_, err = db.SweepLeaked(context.Background())
 		both(t, "the sweep refused on the rotten root", err, ErrDigest)
 	})
 	t.Run("extent-run", func(t *testing.T) {
@@ -90,7 +92,7 @@ func TestCorruptionVerdictsReachThePublicSentinel(t *testing.T) {
 		// own: the run digest is its net, and its verdict is the
 		// medium's — on the read and on the scrub alike.
 		db, path := openTemp(t, Options{})
-		if err := db.Update(func(tx *Tx) error {
+		if err := db.Update(context.Background(), func(tx *Tx) error {
 			tr, err := tx.CreateTree("t", TreeConfig{})
 			if err != nil {
 				return err
@@ -117,8 +119,9 @@ func TestCorruptionVerdictsReachThePublicSentinel(t *testing.T) {
 			return err
 		})
 		both(t, "a read through a rotten extent run", err, ErrDigest)
-		rep, err := db.Scrub()
-		if err != nil || len(rep.Faults) != 1 {
+		rep, err := db.Scrub(context.Background())
+		both(t, "scrub over the rotten run", err, ErrDigest)
+		if len(rep.Faults) != 1 {
 			t.Fatalf("scrub over the rotten run: %v, %d faults", err, len(rep.Faults))
 		}
 		both(t, "the scrub's fault on the run", rep.Faults[0].Err, ErrDigest)
@@ -128,7 +131,7 @@ func TestCorruptionVerdictsReachThePublicSentinel(t *testing.T) {
 		// whose head is not an overflow head is the structure's, and
 		// the scrub's fault says so.
 		db, path := openTemp(t, Options{NoChecksums: true})
-		if err := db.Update(func(tx *Tx) error {
+		if err := db.Update(context.Background(), func(tx *Tx) error {
 			tr, err := tx.CreateTree("t", TreeConfig{})
 			if err != nil {
 				return err
@@ -162,9 +165,10 @@ func TestCorruptionVerdictsReachThePublicSentinel(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer db.Close()
-		rep, err := db.Scrub()
-		if err != nil || len(rep.Faults) == 0 {
-			t.Fatalf("scrub over the stomped head: %v, %d faults", err, len(rep.Faults))
+		rep, err := db.Scrub(context.Background())
+		both(t, "scrub over the stomped head", err, ErrStructure)
+		if len(rep.Faults) == 0 {
+			t.Fatalf("scrub over the stomped head: %v, 0 faults", err)
 		}
 		both(t, "the scrub's fault on a run with no overflow head", rep.Faults[0].Err, ErrStructure)
 	})
@@ -202,7 +206,7 @@ func TestCorruptionVerdictsReachThePublicSentinel(t *testing.T) {
 	} {
 		t.Run(arm.name, func(t *testing.T) {
 			db, path := openTemp(t, Options{NoChecksums: true})
-			if err := db.Update(func(tx *Tx) error {
+			if err := db.Update(context.Background(), func(tx *Tx) error {
 				tr, err := tx.CreateTree("t", TreeConfig{})
 				if err != nil {
 					return err
@@ -227,16 +231,17 @@ func TestCorruptionVerdictsReachThePublicSentinel(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer db.Close()
-			rep, err := db.Scrub()
-			if err != nil || len(rep.Faults) == 0 {
-				t.Fatalf("scrub: %v, %d faults", err, len(rep.Faults))
+			rep, err := db.Scrub(context.Background())
+			both(t, "scrub", err, ErrStructure)
+			if len(rep.Faults) == 0 {
+				t.Fatalf("scrub: %v, 0 faults", err)
 			}
 			both(t, "the scrub's fault", rep.Faults[0].Err, ErrStructure)
 		})
 	}
 	t.Run("open-rotten-registry", func(t *testing.T) {
 		db, path := openTemp(t, Options{})
-		if err := db.Update(func(tx *Tx) error {
+		if err := db.Update(context.Background(), func(tx *Tx) error {
 			_, err := tx.CreateTree("t", TreeConfig{})
 			return err
 		}); err != nil {
@@ -274,7 +279,7 @@ func TestCorruptionVerdictsReachThePublicSentinel(t *testing.T) {
 	t.Run("malformed-record", func(t *testing.T) {
 		db, _ := openTemp(t, Options{})
 		defer db.Close()
-		if err := db.Update(func(tx *Tx) error {
+		if err := db.Update(context.Background(), func(tx *Tx) error {
 			bad := plantedRecord()
 			bad.Policy = tree.PolicyFence // a policy on a plain branch: undecodable
 			return tx.reg().Put([]byte("bad"), tree.EncodeRegRecord(bad))
@@ -283,8 +288,9 @@ func TestCorruptionVerdictsReachThePublicSentinel(t *testing.T) {
 		}
 		err := db.View(func(tx *Tx) error { _, err := tx.Tree("bad"); return err })
 		both(t, "a record the engine cannot decode", err, ErrStructure)
-		rep, err := db.Scrub()
-		if err != nil || len(rep.Faults) != 1 {
+		rep, err := db.Scrub(context.Background())
+		both(t, "scrub over the malformed record", err, ErrStructure)
+		if len(rep.Faults) != 1 {
 			t.Fatalf("scrub over the malformed record: %v, %d faults", err, len(rep.Faults))
 		}
 		both(t, "the scrub's fault on it", rep.Faults[0].Err, ErrStructure)
@@ -339,7 +345,7 @@ func TestReadsOverAPageRottedAfterOpenAreAVerdict(t *testing.T) {
 		db, path := openTemp(t, Options{})
 		defer db.Close()
 		var root uint64
-		if err := db.Update(func(tx *Tx) error {
+		if err := db.Update(context.Background(), func(tx *Tx) error {
 			tr, err := tx.CreateTree("t", TreeConfig{})
 			if err != nil {
 				return err
@@ -407,7 +413,7 @@ func writesOverARottedLeaf(t *testing.T, opt Options, kind error, named string) 
 	db, path := openTemp(t, opt)
 	defer db.Close()
 	var root uint64
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.CreateTree("t", TreeConfig{})
 		if err != nil {
 			return err
@@ -430,7 +436,7 @@ func writesOverARottedLeaf(t *testing.T, opt Options, kind error, named string) 
 	// The leaf's data end rotted past the page: the readers parse it
 	// (the entries are intact), the writer's copy is refused.
 	rotAt(t, path, node.UnitID(root), 6, []byte{0xFF, 0xFF})
-	err := db.Update(func(tx *Tx) error {
+	err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.Tree("t")
 		if err != nil {
 			return err
@@ -442,7 +448,7 @@ func writesOverARottedLeaf(t *testing.T, opt Options, kind error, named string) 
 	if !strings.Contains(err.Error(), fmt.Sprintf(named, root)) {
 		t.Fatalf("the verdict does not name the committed page %d: %v", root, err)
 	}
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.CreateTree("u", TreeConfig{})
 		if err != nil {
 			return err
@@ -483,7 +489,7 @@ func longerReferenceFixture(t *testing.T, db *DB, path string) (root uint64, big
 	t.Helper()
 	big := bytes.Repeat([]byte{'v'}, 6000)
 	big2 = bytes.Repeat([]byte{'w'}, 6000)
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.CreateTree("t", TreeConfig{})
 		if err != nil {
 			return err
@@ -542,7 +548,7 @@ func retireALongerReference(t *testing.T, opt Options, want string) {
 	db, path := openTemp(t, opt)
 	defer db.Close()
 	_, big2 := longerReferenceFixture(t, db, path)
-	err := db.Update(func(tx *Tx) error {
+	err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.Tree("t")
 		if err != nil {
 			return err
@@ -573,7 +579,7 @@ func retireALongerReference(t *testing.T, opt Options, want string) {
 // cached by a read.
 func branchRoot(t *testing.T, db *DB, name string, keys int) uint64 {
 	t.Helper()
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.CreateTree(name, TreeConfig{})
 		if err != nil {
 			return err
@@ -622,7 +628,7 @@ func branchRoot(t *testing.T, db *DB, name string, keys int) uint64 {
 // refused, the neighbouring tree intact.
 func TestRetiringWalksJudgeAFrameRottedAfterOpen(t *testing.T) {
 	update := func(op func(tx *Tx) error) func(db *DB) error {
-		return func(db *DB) error { return db.Update(op) }
+		return func(db *DB) error { return db.Update(context.Background(), op) }
 	}
 	for _, arm := range []struct {
 		name string
@@ -643,7 +649,7 @@ func TestRetiringWalksJudgeAFrameRottedAfterOpen(t *testing.T) {
 			}
 			return tr.DeleteRange([]byte("a-000100"), []byte("a-000900"))
 		})},
-		{"compact", func(db *DB) error { _, err := db.CompactStep(64); return err }},
+		{"compact", func(db *DB) error { _, err := db.CompactStep(context.Background(), 64); return err }},
 	} {
 		t.Run(arm.name, func(t *testing.T) {
 			db, path := openTemp(t, Options{})
@@ -656,7 +662,7 @@ func TestRetiringWalksJudgeAFrameRottedAfterOpen(t *testing.T) {
 			branchRoot(t, db, "c", 3000)
 			bRoot := node.UnitID(branchRoot(t, db, "b", 3000))
 			root := node.UnitID(branchRoot(t, db, "a", 3000))
-			if err := db.Update(func(tx *Tx) error { return tx.DropTree("c") }); err != nil {
+			if err := db.Update(context.Background(), func(tx *Tx) error { return tx.DropTree("c") }); err != nil {
 				t.Fatal(err)
 			}
 			// The root branch's first child pointer rotted after its
@@ -704,7 +710,7 @@ func TestRetiringWalksJudgeAFrameRottedAfterOpen(t *testing.T) {
 // newest-first. Every page is cached as verified by its commit.
 func chainOf(t *testing.T, db *DB, name string, want int) []node.UnitID {
 	t.Helper()
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		_, err := tx.CreateTree(name, TreeConfig{Branch: BranchBuffered, BufferFence: true, SidecarDepth: 2})
 		return err
 	}); err != nil {
@@ -712,7 +718,7 @@ func chainOf(t *testing.T, db *DB, name string, want int) []node.UnitID {
 	}
 	next := 0
 	for batch := 0; batch < 500; batch++ {
-		if err := db.Update(func(tx *Tx) error {
+		if err := db.Update(context.Background(), func(tx *Tx) error {
 			tr, err := tx.Tree(name)
 			if err != nil {
 				return err
@@ -771,8 +777,11 @@ func chainOf(t *testing.T, db *DB, name string, want int) []node.UnitID {
 // neighbouring tree intact.
 func TestRetiringWalksJudgeAChainPageRottedAfterOpen(t *testing.T) {
 	update := func(op func(tx *Tx) error) func(db *DB) error {
-		return func(db *DB) error { return db.Update(op) }
+		return func(db *DB) error {
+			return db.Update(context.Background(), op)
+		}
 	}
+
 	// putUntil appends fresh keys until the buffer's next spill or
 	// drain touches the chain: the first error is the operation's.
 	putUntil := update(func(tx *Tx) error {
@@ -803,7 +812,7 @@ func TestRetiringWalksJudgeAChainPageRottedAfterOpen(t *testing.T) {
 			return tr.DeleteRange([]byte("a-000010"), []byte("a-000090"))
 		})},
 		{"drop", 1, 0, update(func(tx *Tx) error { return tx.DropTree("a") })},
-		{"compact", 1, 0, func(db *DB) error { _, err := db.CompactStep(64); return err }},
+		{"compact", 1, 0, func(db *DB) error { _, err := db.CompactStep(context.Background(), 64); return err }},
 	} {
 		t.Run(arm.name, func(t *testing.T) {
 			db, path := openTemp(t, Options{})
@@ -813,7 +822,7 @@ func TestRetiringWalksJudgeAChainPageRottedAfterOpen(t *testing.T) {
 			branchRoot(t, db, "c", 3000)
 			bChain := chainOf(t, db, "b", 1)
 			chain := chainOf(t, db, "a", arm.pages)
-			if err := db.Update(func(tx *Tx) error { return tx.DropTree("c") }); err != nil {
+			if err := db.Update(context.Background(), func(tx *Tx) error { return tx.DropTree("c") }); err != nil {
 				t.Fatal(err)
 			}
 			// The chain page's link rotted after the page's verification
@@ -907,7 +916,7 @@ func TestJudgedWalksOverTreesOfDifferentGeometry(t *testing.T) {
 		name string
 		exp  uint8
 	}{{"small", 0}, {"big", 2}} {
-		if err := db.Update(func(tx *Tx) error {
+		if err := db.Update(context.Background(), func(tx *Tx) error {
 			h, err := tx.CreateTree(tr.name, TreeConfig{NodeSize: NodeSize(tr.exp)})
 			if err != nil {
 				return err
@@ -922,10 +931,10 @@ func TestJudgedWalksOverTreesOfDifferentGeometry(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := db.CompactStep(256); err != nil {
+	if _, err := db.CompactStep(context.Background(), 256); err != nil {
 		t.Fatalf("a compaction step over both geometries: %v", err)
 	}
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		if err := tx.DropTree("small"); err != nil {
 			return err
 		}
@@ -947,7 +956,7 @@ func TestRangeDeleteRootCollapseJudgesThePromotedPage(t *testing.T) {
 	db, path := openTemp(t, Options{})
 	defer db.Close()
 	bRoot := node.UnitID(branchRoot(t, db, "b", 3000))
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.CreateTree("a", TreeConfig{})
 		if err != nil {
 			return err
@@ -1001,7 +1010,7 @@ func TestRangeDeleteRootCollapseJudgesThePromotedPage(t *testing.T) {
 	c1Sep0, _ := sep0(c1) // c1 is a branch: the tree is three levels deep
 	// C1 loses every child but its first: a committed zero-separator
 	// pass-through below the root.
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.Tree("a")
 		if err != nil {
 			return err
@@ -1029,7 +1038,7 @@ func TestRangeDeleteRootCollapseJudgesThePromotedPage(t *testing.T) {
 	// Everything from the root's second child on goes: the root
 	// collapses onto the pass-through, and the pass-through's pointer
 	// would become the tree's root.
-	err := db.Update(func(tx *Tx) error {
+	err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.Tree("a")
 		if err != nil {
 			return err
@@ -1065,7 +1074,7 @@ func TestRangeDeleteRootCollapseJudgesThePromotedPage(t *testing.T) {
 func TestScrubContinuesPastAMalformedBranch(t *testing.T) {
 	db, path := openTemp(t, Options{NoChecksums: true})
 	defer db.Close()
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.CreateTree("a", TreeConfig{})
 		if err != nil {
 			return err
@@ -1122,9 +1131,9 @@ func TestScrubContinuesPastAMalformedBranch(t *testing.T) {
 	// rotted to one no layout owns.
 	rotAt(t, path, b1, 2, []byte{0xFF, 0xFF})
 	rotAt(t, path, leaf, 0, []byte{0x7f})
-	rep, err := db.Scrub()
-	if err != nil {
-		t.Fatalf("scrub: %v", err)
+	rep, err := db.Scrub(context.Background())
+	if !errors.Is(err, ErrCorrupt) || !errors.Is(err, ErrStructure) {
+		t.Fatalf("scrub err = %v, want ErrCorrupt+ErrStructure", err)
 	}
 	var sawB1, sawLeaf bool
 	for _, f := range rep.Faults {
@@ -1140,7 +1149,7 @@ func TestScrubContinuesPastAMalformedBranch(t *testing.T) {
 	if !sawB1 || !sawLeaf {
 		t.Fatalf("scrub faults %v: want the malformed branch %d (ErrStructure) and the rotted leaf %d under its sibling", rep.Faults, b1, leaf)
 	}
-	if _, err := db.SweepLeaked(); err == nil || !errors.Is(err, ErrCorrupt) {
+	if _, err := db.SweepLeaked(context.Background()); err == nil || !errors.Is(err, ErrCorrupt) {
 		t.Fatalf("a sweep over the malformed branch = %v, want refused as ErrCorrupt", err)
 	}
 }
@@ -1176,7 +1185,7 @@ func TestScrubServesNoRecordOfAMalformedRegistryLeaf(t *testing.T) {
 			// The sound scrub's unit count, and the records on the leaf
 			// about to rot: each names a one-unit tree the rotted scrub
 			// must not serve.
-			clean, err := db.Scrub()
+			clean, err := db.Scrub(context.Background())
 			if err != nil || len(clean.Faults) != 0 {
 				t.Fatalf("fixture: the sound scrub = %+v %v", clean, err)
 			}
@@ -1190,9 +1199,9 @@ func TestScrubServesNoRecordOfAMalformedRegistryLeaf(t *testing.T) {
 				t.Fatalf("fixture: the leaf's records: %d %v", records, err)
 			}
 			rotAt(t, path, leaves[1], arm.off, arm.rot)
-			rep, err := db.Scrub()
-			if err != nil {
-				t.Fatalf("scrub: %v", err)
+			rep, err := db.Scrub(context.Background())
+			if !errors.Is(err, ErrCorrupt) || !errors.Is(err, ErrStructure) {
+				t.Fatalf("scrub err = %v, want ErrCorrupt+ErrStructure", err)
 			}
 			if len(rep.Faults) != 1 || rep.Faults[0].Page != uint64(leaves[1]) || !errors.Is(rep.Faults[0].Err, ErrStructure) || !strings.Contains(rep.Faults[0].Err.Error(), arm.text) {
 				t.Fatalf("scrub faults %v, want one against the registry leaf %d saying %q", rep.Faults, leaves[1], arm.text)
@@ -1266,7 +1275,7 @@ func TestOverflowHeadGolden(t *testing.T) {
 func testOverflowHeadGolden(t *testing.T, noSum bool) {
 	db, path := openTemp(t, Options{NoChecksums: noSum})
 	big := bytes.Repeat([]byte{0xe3}, 2*4096+33)
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.CreateTree("t", TreeConfig{})
 		if err != nil {
 			return err
@@ -1316,7 +1325,7 @@ func testOverflowHeadGolden(t *testing.T, noSum bool) {
 // meta blocks leaves the store opening to its committed state.
 func TestMetaBytesPastTheSlotAreUnprotected(t *testing.T) {
 	db, path := openTemp(t, Options{})
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.CreateTree("t", TreeConfig{})
 		if err != nil {
 			return err
@@ -1364,7 +1373,7 @@ func TestMetaBytesPastTheSlotAreUnprotected(t *testing.T) {
 func TestRunDigestVerifiedOncePerOpen(t *testing.T) {
 	db, path := openTemp(t, Options{})
 	big := bytes.Repeat([]byte{0xd9}, 2*4096+33)
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.CreateTree("t", TreeConfig{})
 		if err != nil {
 			return err
@@ -1429,7 +1438,7 @@ func TestScrubRejectsMalformedFramesBeforeChasingUntrustedPointers(t *testing.T)
 	t.Run("interior-branch-halts-descent", func(t *testing.T) {
 		db, path := openTemp(t, Options{NoChecksums: true})
 		defer db.Close()
-		if err := db.Update(func(tx *Tx) error {
+		if err := db.Update(context.Background(), func(tx *Tx) error {
 			tr, err := tx.CreateTree("t", TreeConfig{Leaf: LeafInterleaved, Branch: BranchPlain})
 			if err != nil {
 				return err
@@ -1448,7 +1457,7 @@ func TestScrubRejectsMalformedFramesBeforeChasingUntrustedPointers(t *testing.T)
 		}); err != nil {
 			t.Fatal(err)
 		}
-		clean, err := db.Scrub()
+		clean, err := db.Scrub(context.Background())
 		if err != nil || len(clean.Faults) != 0 {
 			t.Fatalf("clean scrub = %+v, %v", clean, err)
 		}
@@ -1476,9 +1485,9 @@ func TestScrubRejectsMalformedFramesBeforeChasingUntrustedPointers(t *testing.T)
 		// Rot ExtOrZero [10:12] on interior branch b1: Children would still
 		// succeed, so Validate must reject b1 before descending into its kids.
 		rotAt(t, path, b1, 10, []byte{0x01, 0x00})
-		rep, err := db.Scrub()
-		if err != nil {
-			t.Fatalf("scrub: %v", err)
+		rep, err := db.Scrub(context.Background())
+		if !errors.Is(err, ErrCorrupt) || !errors.Is(err, ErrStructure) {
+			t.Fatalf("scrub err = %v, want ErrCorrupt+ErrStructure", err)
 		}
 		if len(rep.Faults) != 1 || rep.Faults[0].Page != uint64(b1) || !errors.Is(rep.Faults[0].Err, ErrStructure) {
 			t.Fatalf("faults = %v, want single ErrStructure on branch %d", rep.Faults, b1)
@@ -1492,7 +1501,7 @@ func TestScrubRejectsMalformedFramesBeforeChasingUntrustedPointers(t *testing.T)
 		db, path := openTemp(t, Options{NoChecksums: true})
 		defer db.Close()
 		var leafID node.UnitID
-		if err := db.Update(func(tx *Tx) error {
+		if err := db.Update(context.Background(), func(tx *Tx) error {
 			tr, err := tx.CreateTree("t", TreeConfig{Leaf: LeafSegregated, Branch: BranchSegregated})
 			if err != nil {
 				return err
@@ -1540,9 +1549,9 @@ func TestScrubRejectsMalformedFramesBeforeChasingUntrustedPointers(t *testing.T)
 		// VBase). Validate must reject voff < VBase before ExtentRefs
 		// decodes key bytes as a phantom ExtentRef.
 		rotAt(t, path, leafID, 15, []byte{20, 0})
-		rep, err := db.Scrub()
-		if err != nil {
-			t.Fatalf("scrub: %v", err)
+		rep, err := db.Scrub(context.Background())
+		if !errors.Is(err, ErrCorrupt) || !errors.Is(err, ErrStructure) {
+			t.Fatalf("scrub err = %v, want ErrCorrupt+ErrStructure", err)
 		}
 		if len(rep.Faults) != 1 || rep.Faults[0].Page != uint64(leafID) || !errors.Is(rep.Faults[0].Err, ErrStructure) {
 			t.Fatalf("faults = %v, want single ErrStructure on leaf %d without phantom extent faults", rep.Faults, leafID)
@@ -1571,7 +1580,7 @@ func TestScrubBufferedMessageContractNoChecksums(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer db.Close()
-			if err := db.Update(func(tx *Tx) error {
+			if err := db.Update(context.Background(), func(tx *Tx) error {
 				tr, err := tx.CreateTree("buf", TreeConfig{
 					Branch:       BranchBuffered,
 					SidecarDepth: 1,
@@ -1622,7 +1631,7 @@ func TestScrubBufferedMessageContractNoChecksums(t *testing.T) {
 				if sideID == 0 {
 					// Spill once on disk by building a valid sidecar run + corrupt message on sideID
 					// if the workload didn't leave a linked sidecar at root.
-					if err := db.Update(func(tx *Tx) error {
+					if err := db.Update(context.Background(), func(tx *Tx) error {
 						tr, err := tx.Tree("buf")
 						if err != nil {
 							return err
@@ -1696,9 +1705,9 @@ func TestScrubBufferedMessageContractNoChecksums(t *testing.T) {
 				faultPage = rootID
 			}
 
-			rep, err := db.Scrub()
-			if err != nil {
-				t.Fatalf("Scrub: %v", err)
+			rep, err := db.Scrub(context.Background())
+			if !errors.Is(err, ErrCorrupt) || !errors.Is(err, ErrStructure) {
+				t.Fatalf("Scrub err = %v, want ErrCorrupt+ErrStructure", err)
 			}
 			if len(rep.Faults) != 1 || rep.Faults[0].Page != uint64(faultPage) || !errors.Is(rep.Faults[0].Err, ErrCorrupt) || !errors.Is(rep.Faults[0].Err, ErrStructure) {
 				t.Fatalf("Scrub faults = %+v, want 1 ErrCorrupt+ErrStructure fault on page %d", rep.Faults, faultPage)

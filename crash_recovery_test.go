@@ -2,6 +2,7 @@ package pando
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"math/rand/v2"
@@ -61,7 +62,7 @@ func TestDeterministicSimVFSCrashAndSubsetTearMatrix(t *testing.T) {
 			commitStates = append(commitStates, anchorModel)
 
 			sv.SetDiskLimit(sv.size + 4096)
-			limErr := db.Update(func(tx *Tx) error {
+			limErr := db.Update(context.Background(), func(tx *Tx) error {
 				tr, err := tx.Tree("kv")
 				if err != nil {
 					return err
@@ -75,7 +76,7 @@ func TestDeterministicSimVFSCrashAndSubsetTearMatrix(t *testing.T) {
 			}
 
 			for step := 1; step <= 6; step++ {
-				if err := db.Update(func(tx *Tx) error {
+				if err := db.Update(context.Background(), func(tx *Tx) error {
 					kvT, err := tx.Tree("kv")
 					if err != nil {
 						return err
@@ -106,7 +107,7 @@ func TestDeterministicSimVFSCrashAndSubsetTearMatrix(t *testing.T) {
 				if !tc.anchored {
 					anchorModel = snap
 				} else if step == 3 {
-					if err := db.Checkpoint(); err != nil {
+					if err := db.Checkpoint(context.Background()); err != nil {
 						_ = db.Close()
 						t.Fatalf("Checkpoint: %v", err)
 					}

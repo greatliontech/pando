@@ -1,6 +1,7 @@
 package pando
 
 import (
+	"context"
 	"errors"
 	"sync"
 	"time"
@@ -34,8 +35,10 @@ const (
 
 // maintLoop is the background scheduler over sweep, compact, defrag, and scrub.
 type maintLoop struct {
-	stop chan struct{}
-	wg   sync.WaitGroup
+	ctx    context.Context
+	cancel context.CancelFunc
+	stop   chan struct{}
+	wg     sync.WaitGroup
 }
 
 func (db *DB) startMaintenance(opt MaintenanceOptions) {
@@ -46,7 +49,8 @@ func (db *DB) startMaintenance(opt MaintenanceOptions) {
 		opt.CompactBudget = 256
 	}
 	db.sched.accelQuota = maintAccelQuota
-	db.maint = &maintLoop{stop: make(chan struct{})}
+	mctx, cancel := context.WithCancel(context.Background())
+	db.maint = &maintLoop{ctx: mctx, cancel: cancel, stop: make(chan struct{})}
 	db.maint.wg.Add(1)
 	go func() {
 		defer db.maint.wg.Done()
@@ -56,6 +60,8 @@ func (db *DB) startMaintenance(opt MaintenanceOptions) {
 		for {
 			select {
 			case <-db.maint.stop:
+				return
+			case <-mctx.Done():
 				return
 			case <-tick.C:
 			}
@@ -69,11 +75,25 @@ func (db *DB) startMaintenance(opt MaintenanceOptions) {
 // goroutine so the batching semantics are unit-testable; called only
 // from that goroutine (sched is its confined state).
 func (db *DB) maintTick(opt MaintenanceOptions, n int) {
+	ctx := context.Background()
+	if db.maint != nil && db.maint.ctx != nil {
+		ctx = db.maint.ctx
+	}
+	shuttingDown := func() bool {
+		return ctx.Err() != nil || db.gate.closing.Load()
+	}
+	if shuttingDown() {
+		return
+	}
 	if db.coord != nil {
 		db.coord.ReapStaleReaders()
 	}
 	failed := func(err error) {
 		if err != nil {
+			// Normal shutdown cancellation or closure from Close()/stopMaintenance() is not a maintenance fault.
+			if errors.Is(err, ErrClosed) || (ctx.Err() != nil && errors.Is(err, context.Canceled)) {
+				return
+			}
 			db.stats.maintErrors.Add(1)
 		}
 	}
@@ -83,12 +103,18 @@ func (db *DB) maintTick(opt MaintenanceOptions, n int) {
 		// When compaction is disabled, sync with peer commits on ticks where
 		// <path>.lock advanced so peer-armed FlagLeakPending or RPL quarantine
 		// still triggers SweepLeaked.
-		failed(db.Update(func(*Tx) error { return nil }))
+		failed(db.Update(ctx, func(*Tx) error { return nil }))
+		if shuttingDown() {
+			return
+		}
 		leak = db.p.Quarantined() > 0 || db.leakArmed() || db.committed.Load().Meta().Flags&file.FlagLeakPending != 0
 	}
 	if leak && (refused == 0 || (n-refused)%maintDrainEvery == 0) {
-		_, err := db.SweepLeaked()
+		_, err := db.SweepLeaked(ctx)
 		failed(err)
+		if shuttingDown() {
+			return
+		}
 		db.sched.sweepRefusedAt = 0
 		if errors.Is(err, ErrCorrupt) {
 			db.sched.sweepRefusedAt = n
@@ -106,16 +132,25 @@ func (db *DB) maintTick(opt MaintenanceOptions, n int) {
 			db.sched.defragRefusedAt = 0
 		}
 		pair := func(accelerated bool) bool {
+			if shuttingDown() {
+				return false
+			}
 			if runC && db.sched.compactRefusedAt == 0 {
-				_, err := db.compactStep(opt.CompactBudget, true, accelerated)
+				_, err := db.compactStep(ctx, opt.CompactBudget, true, accelerated)
 				failed(err)
+				if shuttingDown() {
+					return false
+				}
 				if errors.Is(err, ErrCorrupt) {
 					db.sched.compactRefusedAt = n
 				}
 			}
 			if runD && db.sched.defragRefusedAt == 0 {
-				_, err := db.defragStep(opt.CompactBudget, true, accelerated)
+				_, err := db.defragStep(ctx, opt.CompactBudget, true, accelerated)
 				failed(err)
+				if shuttingDown() {
+					return false
+				}
 				if errors.Is(err, ErrCorrupt) {
 					db.sched.defragRefusedAt = n
 				}
@@ -134,8 +169,11 @@ func (db *DB) maintTick(opt MaintenanceOptions, n int) {
 			ok = pair(true)
 		}
 	}
+	if shuttingDown() {
+		return
+	}
 	if opt.ScrubEvery > 0 && n%opt.ScrubEvery == 0 {
-		_, err := db.Scrub()
+		_, err := db.Scrub(ctx)
 		failed(err)
 	}
 }
@@ -144,11 +182,12 @@ func (db *DB) stopMaintenance() {
 	if db.maint == nil {
 		return
 	}
+	db.maint.cancel()
 	close(db.maint.stop)
 	db.maint.wg.Wait()
 	db.maint = nil
 	if !db.gate.closing.Load() && (db.defrag != nil || db.p.CircuitExclusionCount() > 0) {
-		_ = db.Update(func(tx *Tx) error {
+		_ = db.Update(context.Background(), func(tx *Tx) error {
 			db.p.SetCircuitExclusions(nil)
 			db.defrag = nil
 			return nil

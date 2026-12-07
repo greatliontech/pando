@@ -65,7 +65,7 @@ func TestDSTExploreCrossProcessWriterReadersAndWaitCommit(t *testing.T) {
 					defer db.Close()
 					for i := 0; i < 2; i++ {
 						runtime.Gosched()
-						viol.record(db.Update(func(tx *pando.Tx) error {
+						viol.record(db.Update(context.Background(), func(tx *pando.Tx) error {
 							return dstPutAtomicPair(tx, &epGen)
 						}))
 					}
@@ -95,7 +95,7 @@ func TestDSTExploreCrossProcessWriterReadersAndWaitCommit(t *testing.T) {
 					_ = sn.Close()
 					viol.record(verr)
 
-					viol.record(db.Update(func(tx *pando.Tx) error {
+					viol.record(db.Update(context.Background(), func(tx *pando.Tx) error {
 						return dstPutAtomicPair(tx, &epGen)
 					}))
 				})
@@ -162,7 +162,7 @@ func TestDSTExploreCrossProcessWriterReadersAndWaitCommit(t *testing.T) {
 					viol.record(verr)
 					return
 				}
-				if rep, serr := db.Scrub(); serr != nil || len(rep.Faults) != 0 {
+				if rep, serr := db.Scrub(context.Background()); serr != nil || len(rep.Faults) != 0 {
 					viol.record(fmt.Errorf("verifier Scrub = (%+v, %v)", rep, serr))
 				}
 			})
@@ -246,7 +246,7 @@ func TestDSTCrossProcessCrashTearShrinkEncryptionAndReap(t *testing.T) {
 
 								// Grow tail with large values while victim pins Seq 1, then kill victim and shrink!
 								for step := int64(1); step <= 4; step++ {
-									if uerr := db.Update(func(tx *pando.Tx) error {
+									if uerr := db.Update(context.Background(), func(tx *pando.Tx) error {
 										tr, err := tx.Tree("kv")
 										if err != nil {
 											return err
@@ -322,7 +322,7 @@ func TestDSTCrossProcessCrashTearShrinkEncryptionAndReap(t *testing.T) {
 								})
 
 								// Delete tail values and compact/shrink while reader process runs concurrent Views!
-								if uerr := db.Update(func(tx *pando.Tx) error {
+								if uerr := db.Update(context.Background(), func(tx *pando.Tx) error {
 									tr, _ := tx.Tree("kv")
 									for step := int64(1); step <= 4; step++ {
 										_, _ = tr.Delete([]byte(fmt.Sprintf("tail-%d", step)))
@@ -337,7 +337,7 @@ func TestDSTCrossProcessCrashTearShrinkEncryptionAndReap(t *testing.T) {
 								}
 								durableStep.Store(5)
 								for c := 0; c < 4; c++ {
-									if _, cerr := db.CompactStep(128); cerr != nil {
+									if _, cerr := db.CompactStep(context.Background(), 128); cerr != nil {
 										close(stopReader)
 										<-readerDone
 										_ = db.Close()
@@ -352,7 +352,7 @@ func TestDSTCrossProcessCrashTearShrinkEncryptionAndReap(t *testing.T) {
 									return
 								}
 								// Settle any shrink deferred while reader held a transient pre-stabilize slot.
-								if cerr := db.Checkpoint(); cerr != nil {
+								if cerr := db.Checkpoint(context.Background()); cerr != nil {
 									_ = db.Close()
 									phase1Done <- cerr
 									return
@@ -430,7 +430,7 @@ func TestDSTCrossProcessCrashTearShrinkEncryptionAndReap(t *testing.T) {
 								// Phase 2: continuous CrossProcess commits cut mid-flight by CrashHost!
 								const maxStep = 80
 								for step := int64(6); step <= maxStep; step++ {
-									if uerr := db.Update(func(tx *pando.Tx) error {
+									if uerr := db.Update(context.Background(), func(tx *pando.Tx) error {
 										tr, err := tx.Tree("kv")
 										if err != nil {
 											return err
@@ -520,16 +520,16 @@ func TestDSTCrossProcessCrashTearShrinkEncryptionAndReap(t *testing.T) {
 									verifyDone <- err
 									return
 								}
-								rep, serr := db.Scrub()
+								rep, serr := db.Scrub(context.Background())
 								if serr != nil || len(rep.Faults) != 0 {
 									verifyDone <- fmt.Errorf("reboot Scrub = (%+v, %v)", rep, serr)
 									return
 								}
-								if _, lerr := db.SweepLeaked(); lerr != nil {
+								if _, lerr := db.SweepLeaked(context.Background()); lerr != nil {
 									verifyDone <- fmt.Errorf("reboot SweepLeaked: %w", lerr)
 									return
 								}
-								verifyDone <- db.Update(func(tx *pando.Tx) error {
+								verifyDone <- db.Update(context.Background(), func(tx *pando.Tx) error {
 									tr, err := tx.Tree("kv")
 									if err != nil {
 										return err
@@ -611,7 +611,7 @@ func TestDSTCrossProcessLimitDiskRecovery(t *testing.T) {
 					close(peerViewed)
 					<-peerResumed
 					// Peer Update after UnlimitDisk must adopt Seq=1 and commit Seq=2 cleanly!
-					if uerr := dbR.Update(func(tx *pando.Tx) error {
+					if uerr := dbR.Update(context.Background(), func(tx *pando.Tx) error {
 						tr, err := tx.Tree("kv")
 						if err != nil {
 							return err
@@ -631,7 +631,7 @@ func TestDSTCrossProcessLimitDiskRecovery(t *testing.T) {
 					return
 				}
 				simulation.LimitDisk("db", st.Size()+32*1024)
-				uerr := dbW.Update(func(tx *pando.Tx) error {
+				uerr := dbW.Update(context.Background(), func(tx *pando.Tx) error {
 					tr, err := tx.Tree("kv")
 					if err != nil {
 						return err
@@ -675,7 +675,7 @@ func TestDSTCrossProcessLimitDiskRecovery(t *testing.T) {
 					done <- verr
 					return
 				}
-				rep, serr := dbW.Scrub()
+				rep, serr := dbW.Scrub(context.Background())
 				if serr != nil || len(rep.Faults) != 0 {
 					done <- fmt.Errorf("Scrub = (%+v, %v)", rep, serr)
 					return
@@ -799,7 +799,7 @@ func TestDSTExploreCrossProcessCloseRacingWaitCommitAndOps(t *testing.T) {
 					go func() {
 						defer wg.Done()
 						runtime.Gosched()
-						uerr := db0.Update(func(tx *pando.Tx) error {
+						uerr := db0.Update(context.Background(), func(tx *pando.Tx) error {
 							return dstPutAtomicPair(tx, &epGen)
 						})
 						if uerr != nil && !errors.Is(uerr, pando.ErrClosed) {
@@ -835,7 +835,7 @@ func TestDSTExploreCrossProcessCloseRacingWaitCommitAndOps(t *testing.T) {
 
 					for i := 0; i < 2; i++ {
 						runtime.Gosched()
-						if uerr := db1.Update(func(tx *pando.Tx) error {
+						if uerr := db1.Update(context.Background(), func(tx *pando.Tx) error {
 							return dstPutAtomicPair(tx, &epGen)
 						}); uerr != nil {
 							viol.record(fmt.Errorf("p1 Update %d: %w", i, uerr))
@@ -844,13 +844,13 @@ func TestDSTExploreCrossProcessCloseRacingWaitCommitAndOps(t *testing.T) {
 					}
 
 					<-p0Closed
-					if uerr := db1.Update(func(tx *pando.Tx) error {
+					if uerr := db1.Update(context.Background(), func(tx *pando.Tx) error {
 						return dstPutAtomicPair(tx, &epGen)
 					}); uerr != nil {
 						viol.record(fmt.Errorf("p1 post-p0-Close Update: %w", uerr))
 						return
 					}
-					rep, serr := db1.Scrub()
+					rep, serr := db1.Scrub(context.Background())
 					if serr != nil || len(rep.Faults) != 0 {
 						viol.record(fmt.Errorf("p1 Scrub = (%+v, %v)", rep, serr))
 					}
@@ -925,7 +925,7 @@ func TestDSTCrossProcessCloneUnderPeerChurnShrinkAndCrash(t *testing.T) {
 								}
 								// Delete odd k/%03d keys BEFORE pin so the pinned snapshot spans
 								// ~24 non-contiguous runs (multiple Pwrite calls inside CloneTo!).
-								if err := dbW.Update(func(tx *pando.Tx) error {
+								if err := dbW.Update(context.Background(), func(tx *pando.Tx) error {
 									kv, err := tx.Tree("kv")
 									if err != nil {
 										return err
@@ -943,7 +943,7 @@ func TestDSTCrossProcessCloneUnderPeerChurnShrinkAndCrash(t *testing.T) {
 								close(readyCh)
 								<-pinnedCh
 
-								if err := dbW.Update(func(tx *pando.Tx) error {
+								if err := dbW.Update(context.Background(), func(tx *pando.Tx) error {
 									kv, err := tx.Tree("kv")
 									if err != nil {
 										return err
@@ -961,7 +961,7 @@ func TestDSTCrossProcessCloneUnderPeerChurnShrinkAndCrash(t *testing.T) {
 									setupErr <- fmt.Errorf("writer post-pin Update: %w", err)
 									return
 								}
-								if _, err := dbW.CompactStep(32); err != nil {
+								if _, err := dbW.CompactStep(context.Background(), 32); err != nil {
 									setupErr <- fmt.Errorf("writer post-pin CompactStep: %w", err)
 									return
 								}
@@ -969,7 +969,7 @@ func TestDSTCrossProcessCloneUnderPeerChurnShrinkAndCrash(t *testing.T) {
 								close(churnedCh)
 
 								for step := 0; step < 60; step++ {
-									if err := dbW.Update(func(tx *pando.Tx) error {
+									if err := dbW.Update(context.Background(), func(tx *pando.Tx) error {
 										kv, err := tx.Tree("kv")
 										if err != nil {
 											return err
@@ -979,7 +979,7 @@ func TestDSTCrossProcessCloneUnderPeerChurnShrinkAndCrash(t *testing.T) {
 										return
 									}
 									if step%4 == 0 {
-										_, _ = dbW.CompactStep(16)
+										_, _ = dbW.CompactStep(context.Background(), 16)
 									}
 								}
 							})
@@ -1017,7 +1017,7 @@ func TestDSTCrossProcessCloneUnderPeerChurnShrinkAndCrash(t *testing.T) {
 								close(pinnedCh)
 								<-churnedCh
 								close(cloneStarted)
-								_ = sn.CloneTo(clonePath)
+								_ = sn.CloneTo(context.Background(), clonePath)
 							})
 						})
 
@@ -1041,7 +1041,7 @@ func TestDSTCrossProcessCloneUnderPeerChurnShrinkAndCrash(t *testing.T) {
 								t.Fatalf("post-crash source Open: %v", err)
 							}
 							defer srcDB.Close()
-							if rep, serr := srcDB.Scrub(); serr != nil || len(rep.Faults) != 0 {
+							if rep, serr := srcDB.Scrub(context.Background()); serr != nil || len(rep.Faults) != 0 {
 								t.Fatalf("post-crash source Scrub = (%+v, %v)", rep, serr)
 							}
 
@@ -1057,7 +1057,7 @@ func TestDSTCrossProcessCloneUnderPeerChurnShrinkAndCrash(t *testing.T) {
 								if err != nil {
 									t.Fatalf("post-crash Snapshot: %v", err)
 								}
-								if err := sn2.CloneTo(clonePath); err != nil {
+								if err := sn2.CloneTo(context.Background(), clonePath); err != nil {
 									_ = sn2.Close()
 									t.Fatalf("retry CloneTo after interrupted clone: %v", err)
 								}
@@ -1067,7 +1067,7 @@ func TestDSTCrossProcessCloneUnderPeerChurnShrinkAndCrash(t *testing.T) {
 									t.Fatalf("Open retried clone: %v", err)
 								}
 								defer cdb.Close()
-								if rep, serr := cdb.Scrub(); serr != nil || len(rep.Faults) != 0 {
+								if rep, serr := cdb.Scrub(context.Background()); serr != nil || len(rep.Faults) != 0 {
 									t.Fatalf("retried clone Scrub = (%+v, %v)", rep, serr)
 								}
 								return
@@ -1082,7 +1082,7 @@ func TestDSTCrossProcessCloneUnderPeerChurnShrinkAndCrash(t *testing.T) {
 								t.Fatalf("Open completed clone: %v", err)
 							}
 							defer cdb.Close()
-							if rep, serr := cdb.Scrub(); serr != nil || len(rep.Faults) != 0 {
+							if rep, serr := cdb.Scrub(context.Background()); serr != nil || len(rep.Faults) != 0 {
 								t.Fatalf("completed clone Scrub = (%+v, %v)", rep, serr)
 							}
 							if err := cdb.View(func(tx *pando.Tx) error {
@@ -1167,7 +1167,7 @@ func TestDSTExploreCrossProcessIntraHandleWriterAndReader(t *testing.T) {
 						defer innerWG.Done()
 						for i := 0; i < 2; i++ {
 							runtime.Gosched()
-							viol.record(db.Update(func(tx *pando.Tx) error {
+							viol.record(db.Update(context.Background(), func(tx *pando.Tx) error {
 								return dstPutAtomicPair(tx, &epGen)
 							}))
 						}
@@ -1192,7 +1192,7 @@ func TestDSTExploreCrossProcessIntraHandleWriterAndReader(t *testing.T) {
 							_ = sn.Close()
 							viol.record(verr)
 						}
-						if rep, serr := db.Scrub(); serr != nil || len(rep.Faults) != 0 {
+						if rep, serr := db.Scrub(context.Background()); serr != nil || len(rep.Faults) != 0 {
 							viol.record(fmt.Errorf("p0 intra Scrub: %+v, %v", rep, serr))
 						}
 					}()
@@ -1209,7 +1209,7 @@ func TestDSTExploreCrossProcessIntraHandleWriterAndReader(t *testing.T) {
 						return
 					}
 					defer db.Close()
-					viol.record(db.Update(func(tx *pando.Tx) error {
+					viol.record(db.Update(context.Background(), func(tx *pando.Tx) error {
 						return dstPutAtomicPair(tx, &epGen)
 					}))
 				})
@@ -1276,7 +1276,7 @@ func TestDSTExploreCrossProcessSaturatedQueueCancelAndClose(t *testing.T) {
 					}
 					defer db1.Close()
 					openWG.Wait()
-					viol.record(db1.Update(func(tx *pando.Tx) error {
+					viol.record(db1.Update(context.Background(), func(tx *pando.Tx) error {
 						tr, err := tx.Tree("kv")
 						if err != nil {
 							return err
@@ -1309,7 +1309,7 @@ func TestDSTExploreCrossProcessSaturatedQueueCancelAndClose(t *testing.T) {
 					for i := range 2 {
 						go func() {
 							defer wg.Done()
-							uerr := db0.Update(func(tx *pando.Tx) error {
+							uerr := db0.Update(context.Background(), func(tx *pando.Tx) error {
 								tr, err := tx.Tree("kv")
 								if err != nil {
 									return err
@@ -1324,7 +1324,7 @@ func TestDSTExploreCrossProcessSaturatedQueueCancelAndClose(t *testing.T) {
 
 					go func() {
 						defer wg.Done()
-						uerr := db0.UpdateContext(ctx, func(tx *pando.Tx) error {
+						uerr := db0.Update(ctx, func(tx *pando.Tx) error {
 							tr, err := tx.Tree("kv")
 							if err != nil {
 								return err

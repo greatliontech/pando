@@ -3,6 +3,7 @@
 package pando
 
 import (
+	"context"
 	"fmt"
 	"testing"
 )
@@ -19,7 +20,7 @@ import (
 // the committer, where a test failure would end the committer instead.
 func TestRetainedHandlesRefuseEveryLaterUse(t *testing.T) {
 	db, _ := openTemp(t, Options{})
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.CreateTree("t", TreeConfig{})
 		if err != nil {
 			return err
@@ -39,7 +40,7 @@ func TestRetainedHandlesRefuseEveryLaterUse(t *testing.T) {
 	}
 	var keptUpd *Tree
 	var keptUpdTx *Tx
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.Tree("t")
 		keptUpd, keptUpdTx = tr, tx
 		return err
@@ -69,7 +70,7 @@ func TestRetainedHandlesRefuseEveryLaterUse(t *testing.T) {
 	}
 	// The objects themselves are fresh: a later update closure is
 	// handed neither the kept transaction nor the kept handle.
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.Tree("t")
 		if err != nil {
 			return err
@@ -97,7 +98,7 @@ func TestRetainedHandlesRefuseEveryLaterUse(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		if err := db.Update(func(tx *Tx) error {
+		if err := db.Update(context.Background(), func(tx *Tx) error {
 			tr, err := tx.Tree("t")
 			if err != nil {
 				return err
@@ -115,7 +116,7 @@ func TestRetainedHandlesRefuseEveryLaterUse(t *testing.T) {
 	// the recreation would be handed it back; under the race build
 	// the freelist stays empty, the recreation is fresh and the
 	// dropped handle refuses.
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		dropped, err := tx.Tree("t")
 		if err != nil {
 			return err

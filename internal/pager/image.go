@@ -1,6 +1,7 @@
 package pager
 
 import (
+	"context"
 	"errors"
 	"fmt"
 
@@ -135,11 +136,35 @@ func CreateInstalled(path string, opt Options, build func(p *Pager, setClose fun
 // createAndInstallVFS. reached yields the state's reachable runs in
 // ascending order; a run the pinned view cannot serve is a structural
 // refusal.
-func WriteImage(path string, s *Snap, reached func(yield func(first node.UnitID, n int) error) error) error {
-	return createAndInstallVFS(path, nil, osOpenOptions{create: true}, false, func(v VFS, _ func(func() error), _ func(func() error)) error {
+func WriteImage(ctx context.Context, path string, s *Snap, reached func(yield func(first node.UnitID, n int) error) error) error {
+	if ctx != nil && ctx.Done() == nil {
+		ctx = nil
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	return createAndInstallVFS(path, nil, osOpenOptions{create: true}, false, func(v VFS, _ func(func() error), setInstall func(func() error)) error {
+		if ctx != nil {
+			setInstall(func() error {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				return classSpace(v.Install())
+			})
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
 		if sv, ok := v.(sparseVFS); ok {
 			if err := sv.SetSparse(); err != nil {
 				return classSpace(fmt.Errorf("pager: clone: mark sparse: %w", err))
+			}
+		}
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return err
 			}
 		}
 		if err := v.Truncate(int64(s.highWater) * UnitSize); err != nil {
@@ -152,6 +177,11 @@ func WriteImage(path string, s *Snap, reached func(yield func(first node.UnitID,
 			}
 			off := int64(first) * UnitSize
 			for len(b) > 0 {
+				if ctx != nil {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+				}
 				w := min(len(b), imageChunk)
 				if err := pwriteTo(v, b[:w], off); err != nil {
 					return fmt.Errorf("pager: clone: write run %d+%d: %w", first, n, err)
@@ -163,9 +193,19 @@ func WriteImage(path string, s *Snap, reached func(yield func(first node.UnitID,
 		if err != nil {
 			return err
 		}
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
 		// The data barrier before the slot names the data.
 		if err := syncOf(v); err != nil {
 			return fmt.Errorf("pager: clone: data barrier: %w", err)
+		}
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 		}
 		m := s.meta
 		m.RPLHead, m.RPLTail, m.RPLHeadSkip = 0, 0, 0
@@ -177,6 +217,11 @@ func WriteImage(path string, s *Snap, reached func(yield func(first node.UnitID,
 		}
 		if err := pwriteTo(v, slot, 0); err != nil {
 			return fmt.Errorf("pager: clone: write the slot: %w", err)
+		}
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 		}
 		if err := syncOf(v); err != nil {
 			return fmt.Errorf("pager: clone: slot barrier: %w", err)

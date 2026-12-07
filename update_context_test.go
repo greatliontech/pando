@@ -30,7 +30,7 @@ func TestCloseSaturatedWriteQueueDoesNotDeadlock(t *testing.T) {
 		results := make(chan error, total)
 		for i := 0; i < total; i++ {
 			go func() {
-				results <- db.Update(func(*Tx) error { return nil })
+				results <- db.Update(context.Background(), func(*Tx) error { return nil })
 			}()
 		}
 
@@ -104,7 +104,7 @@ func TestCloseSaturatedWriteQueueDoesNotDeadlock(t *testing.T) {
 		releasePeer := func() { once.Do(func() { close(peerRelease) }) }
 		defer releasePeer()
 		go func() {
-			peerDone <- peer.Update(func(tx *Tx) error {
+			peerDone <- peer.Update(context.Background(), func(tx *Tx) error {
 				close(peerEntered)
 				<-peerRelease
 				tr, err := tx.Tree("kv")
@@ -124,7 +124,7 @@ func TestCloseSaturatedWriteQueueDoesNotDeadlock(t *testing.T) {
 		results := make(chan error, total)
 		for i := 0; i < total; i++ {
 			go func() {
-				results <- victim.Update(func(*Tx) error {
+				results <- victim.Update(context.Background(), func(*Tx) error {
 					ran.Add(1)
 					return nil
 				})
@@ -223,7 +223,7 @@ func TestSingleProcessWaitCommitWakesDuringActiveViewOnClose(t *testing.T) {
 // writer-lock cancellation.
 func TestUpdateContextAndScopedContext(t *testing.T) {
 	db, _ := openTemp(t, Options{})
-	if err := db.UpdateContext(nil, func(tx *Tx) error { //nolint:staticcheck // intentional nil-ctx check
+	if err := db.Update(nil, func(tx *Tx) error { //nolint:staticcheck // intentional nil-ctx check
 		for _, name := range []string{"a", "b", "c"} {
 			if _, err := tx.CreateTree(name, TreeConfig{}); err != nil {
 				return err
@@ -242,12 +242,12 @@ func TestUpdateContextAndScopedContext(t *testing.T) {
 	}
 	cctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if err := db.UpdateContext(cctx, neverFn); !errors.Is(err, context.Canceled) {
+	if err := db.Update(cctx, neverFn); !errors.Is(err, context.Canceled) {
 		t.Fatalf("pre-canceled UpdateContext = %v, want Canceled", err)
 	}
 	dctx, dcancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
 	dcancel()
-	if err := db.UpdateScopedContext(dctx, []string{"a"}, neverFn); !errors.Is(err, context.DeadlineExceeded) {
+	if err := db.UpdateScoped(dctx, []string{"a"}, neverFn); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("pre-expired UpdateScopedContext = %v, want DeadlineExceeded", err)
 	}
 	if called.Load() != 0 {
@@ -257,7 +257,7 @@ func TestUpdateContextAndScopedContext(t *testing.T) {
 	// 2. Scope enforcement under UpdateScopedContext with live context.
 	liveCtx, liveCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer liveCancel()
-	if err := db.UpdateScopedContext(liveCtx, []string{"a"}, func(tx *Tx) error {
+	if err := db.UpdateScoped(liveCtx, []string{"a"}, func(tx *Tx) error {
 		trB, err := tx.Tree("b")
 		if err != nil {
 			return err
@@ -274,18 +274,18 @@ func TestUpdateContextAndScopedContext(t *testing.T) {
 	qCtx, qCancel := context.WithCancel(context.Background())
 	qDone := make(chan error, 1)
 	go func() {
-		qDone <- db.UpdateContext(qCtx, neverFn)
+		qDone <- db.Update(qCtx, neverFn)
 	}()
 
 	scCtxCancel, scCancel := context.WithCancel(context.Background())
 	scCancelDone := make(chan error, 1)
 	go func() {
-		scCancelDone <- db.UpdateScopedContext(scCtxCancel, []string{"a"}, neverFn)
+		scCancelDone <- db.UpdateScoped(scCtxCancel, []string{"a"}, neverFn)
 	}()
 
 	scSiblingDone := make(chan error, 1)
 	go func() {
-		scSiblingDone <- db.UpdateScopedContext(liveCtx, []string{"b"}, func(tx *Tx) error {
+		scSiblingDone <- db.UpdateScoped(liveCtx, []string{"b"}, func(tx *Tx) error {
 			tr, err := tx.Tree("b")
 			if err != nil {
 				return err
@@ -333,15 +333,15 @@ func TestUpdateContextAndScopedContext(t *testing.T) {
 	pDoneA := make(chan error, 1)
 	pDoneB := make(chan error, 1)
 	pDoneC := make(chan error, 1)
-	go func() { pDoneA <- db.UpdateScopedContext(pCtxA, []string{"a"}, neverFn) }()
+	go func() { pDoneA <- db.UpdateScoped(pCtxA, []string{"a"}, neverFn) }()
 	go func() {
-		pDoneB <- db.UpdateScopedContext(liveCtx, []string{"b"}, func(tx *Tx) error {
+		pDoneB <- db.UpdateScoped(liveCtx, []string{"b"}, func(tx *Tx) error {
 			tr, _ := tx.Tree("b")
 			return tr.Put([]byte("par-b"), []byte("ok"))
 		})
 	}()
 	go func() {
-		pDoneC <- db.UpdateScopedContext(liveCtx, []string{"c"}, func(tx *Tx) error {
+		pDoneC <- db.UpdateScoped(liveCtx, []string{"c"}, func(tx *Tx) error {
 			tr, _ := tx.Tree("c")
 			return tr.Put([]byte("par-c"), []byte("ok"))
 		})
@@ -380,7 +380,7 @@ func TestUpdateContextAndScopedContext(t *testing.T) {
 		fctx, fcancel := context.WithCancel(context.Background())
 		go func() {
 			defer fillerWG.Done()
-			_ = db.UpdateContext(fctx, func(*Tx) error { return nil })
+			_ = db.Update(fctx, func(*Tx) error { return nil })
 		}()
 		go func() {
 			<-fillerStop
@@ -398,7 +398,7 @@ func TestUpdateContextAndScopedContext(t *testing.T) {
 	}
 	satCtx, satCancel := context.WithCancel(context.Background())
 	satDone := make(chan error, 1)
-	go func() { satDone <- db.UpdateContext(satCtx, neverFn) }()
+	go func() { satDone <- db.Update(satCtx, neverFn) }()
 	deadline = time.Now().Add(5 * time.Second)
 	for db.WritePressure().Waiters < 1 {
 		if time.Now().After(deadline) {
@@ -428,7 +428,7 @@ func TestUpdateContextAndScopedContext(t *testing.T) {
 
 	// 5. Context canceling mid-closure MUST still report committed nil outcome!
 	midCtx, midCancel := context.WithCancel(context.Background())
-	if err := db.UpdateContext(midCtx, func(tx *Tx) error {
+	if err := db.Update(midCtx, func(tx *Tx) error {
 		tr, err := tx.Tree("a")
 		if err != nil {
 			return err
@@ -446,7 +446,7 @@ func TestUpdateContextAndScopedContext(t *testing.T) {
 	// Verify state and exercise updatePool reuse across 64 subsequent updates.
 	for i := 0; i < 64; i++ {
 		uc, ucancel := context.WithTimeout(context.Background(), 5*time.Second)
-		err := db.UpdateContext(uc, func(tx *Tx) error {
+		err := db.Update(uc, func(tx *Tx) error {
 			tr, err := tx.Tree("a")
 			if err != nil {
 				return err
@@ -505,7 +505,7 @@ func TestCrossProcessUpdateContextCancelsWriterLockWait(t *testing.T) {
 	defer releaseA()
 
 	go func() {
-		doneA <- dbA.Update(func(tx *Tx) error {
+		doneA <- dbA.Update(context.Background(), func(tx *Tx) error {
 			close(entered)
 			<-release
 			tr, err := tx.Tree("kv")
@@ -527,7 +527,7 @@ func TestCrossProcessUpdateContextCancelsWriterLockWait(t *testing.T) {
 	ctx1, cancel1 := context.WithTimeout(context.Background(), 25*time.Millisecond)
 	defer cancel1()
 	t0 := time.Now()
-	if err := dbB.UpdateContext(ctx1, neverFn); !errors.Is(err, context.DeadlineExceeded) {
+	if err := dbB.Update(ctx1, neverFn); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("contended UpdateContext = %v, want DeadlineExceeded", err)
 	}
 	if elapsed := time.Since(t0); elapsed > 2*time.Second {
@@ -540,8 +540,8 @@ func TestCrossProcessUpdateContextCancelsWriterLockWait(t *testing.T) {
 	defer cancel3()
 	res2 := make(chan error, 1)
 	res3 := make(chan error, 1)
-	go func() { res2 <- dbB.UpdateContext(ctx2, neverFn) }()
-	go func() { res3 <- dbB.UpdateScopedContext(ctx3, []string{"kv"}, neverFn) }()
+	go func() { res2 <- dbB.Update(ctx2, neverFn) }()
+	go func() { res3 <- dbB.UpdateScoped(ctx3, []string{"kv"}, neverFn) }()
 	time.Sleep(10 * time.Millisecond)
 	cancel2()
 	if err := <-res2; !errors.Is(err, context.Canceled) {
@@ -561,7 +561,7 @@ func TestCrossProcessUpdateContextCancelsWriterLockWait(t *testing.T) {
 	}
 	okCtx, okCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer okCancel()
-	if err := dbB.UpdateContext(okCtx, func(tx *Tx) error {
+	if err := dbB.Update(okCtx, func(tx *Tx) error {
 		tr, err := tx.Tree("kv")
 		if err != nil {
 			return err
@@ -583,7 +583,7 @@ func TestCrossProcessUpdateContextCancelsWriterLockWait(t *testing.T) {
 func TestMultiTreeInlineAndOverflowCatalogAndRollback(t *testing.T) {
 	db, _ := openTemp(t, Options{})
 	const nTrees = 36
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		for i := 0; i < nTrees; i++ {
 			tr, err := tx.CreateTree(fmt.Sprintf("t%02d", i), TreeConfig{})
 			if err != nil {
@@ -607,7 +607,7 @@ func TestMultiTreeInlineAndOverflowCatalogAndRollback(t *testing.T) {
 	errAbort := errors.New("intentional rollback")
 
 	go func() {
-		ok1 <- db.Update(func(tx *Tx) error {
+		ok1 <- db.Update(context.Background(), func(tx *Tx) error {
 			for i := 0; i < 7; i++ {
 				tr, err := tx.Tree(fmt.Sprintf("t%02d", i))
 				if err != nil {
@@ -629,7 +629,7 @@ func TestMultiTreeInlineAndOverflowCatalogAndRollback(t *testing.T) {
 		time.Sleep(time.Millisecond)
 	}
 	go func() {
-		failMid <- db.Update(func(tx *Tx) error {
+		failMid <- db.Update(context.Background(), func(tx *Tx) error {
 			// Open remaining trees 7..35, drop t02 (slice) and t34 (map), create temp, then abort!
 			for i := 0; i < nTrees; i++ {
 				tr, err := tx.Tree(fmt.Sprintf("t%02d", i))
@@ -660,7 +660,7 @@ func TestMultiTreeInlineAndOverflowCatalogAndRollback(t *testing.T) {
 		time.Sleep(time.Millisecond)
 	}
 	go func() {
-		ok2 <- db.Update(func(tx *Tx) error {
+		ok2 <- db.Update(context.Background(), func(tx *Tx) error {
 			for i := 7; i < nTrees; i++ {
 				tr, err := tx.Tree(fmt.Sprintf("t%02d", i))
 				if err != nil {
@@ -718,7 +718,7 @@ func TestMultiTreeInlineAndOverflowCatalogAndRollback(t *testing.T) {
 
 	// Warm catalog.m now holds all 36 trees; update 2 trees (1 mutated, 1 read-only)
 	// so advanceCatalog exercises cloneCatalogBase(old.m) and catEntryEqual sharing.
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr34, err := tx.Tree("t34")
 		if err != nil {
 			return err
@@ -868,7 +868,7 @@ func TestUpdateContextDifferentialAndPanicMatrix(t *testing.T) {
 					ch <- r
 				}()
 				if sp.ckpt {
-					r.err = db.Checkpoint()
+					r.err = db.Checkpoint(context.Background())
 					return
 				}
 				body := func(tx *Tx) error {
@@ -909,13 +909,13 @@ func TestUpdateContextDifferentialAndPanicMatrix(t *testing.T) {
 				}
 				switch {
 				case sp.scoped && sp.useCtx:
-					r.err = db.UpdateScopedContext(c, []string{sp.tree}, body)
+					r.err = db.UpdateScoped(c, []string{sp.tree}, body)
 				case sp.scoped:
-					r.err = db.UpdateScoped([]string{sp.tree}, body)
+					r.err = db.UpdateScoped(context.Background(), []string{sp.tree}, body)
 				case sp.useCtx:
-					r.err = db.UpdateContext(c, body)
+					r.err = db.Update(c, body)
 				default:
-					r.err = db.Update(body)
+					r.err = db.Update(context.Background(), body)
 				}
 			}(i, op, ctx, cancel)
 
@@ -977,10 +977,10 @@ func TestUpdateContextDifferentialAndPanicMatrix(t *testing.T) {
 		}
 	}
 
-	if swept, err := db.SweepLeaked(); err != nil || swept != 0 {
+	if swept, err := db.SweepLeaked(context.Background()); err != nil || swept != 0 {
 		t.Fatalf("SweepLeaked = (%d, %v), want (0, nil)", swept, err)
 	}
-	if rep, err := db.Scrub(); err != nil || len(rep.Faults) != 0 {
+	if rep, err := db.Scrub(context.Background()); err != nil || len(rep.Faults) != 0 {
 		t.Fatalf("Scrub = (%+v, %v)", rep, err)
 	}
 
@@ -1043,7 +1043,7 @@ func TestScopedLargeScopeMapOverflowAndReuse(t *testing.T) {
 		wg.Add(2)
 		go func() {
 			defer wg.Done()
-			errCh <- db.UpdateScopedContext(context.Background(), scopeA, func(tx *Tx) error {
+			errCh <- db.UpdateScoped(context.Background(), scopeA, func(tx *Tx) error {
 				trOut, err := tx.Tree("t20")
 				if err != nil {
 					return err
@@ -1065,7 +1065,7 @@ func TestScopedLargeScopeMapOverflowAndReuse(t *testing.T) {
 		}()
 		go func() {
 			defer wg.Done()
-			errCh <- db.UpdateScoped(scopeB, func(tx *Tx) error {
+			errCh <- db.UpdateScoped(context.Background(), scopeB, func(tx *Tx) error {
 				for _, tn := range scopeB {
 					tr, err := tx.Tree(tn)
 					if err != nil {
@@ -1086,7 +1086,7 @@ func TestScopedLargeScopeMapOverflowAndReuse(t *testing.T) {
 			}
 		}
 
-		if err := db.UpdateScoped([]string{"t00", "t01"}, func(tx *Tx) error {
+		if err := db.UpdateScoped(context.Background(), []string{"t00", "t01"}, func(tx *Tx) error {
 			tr09, err := tx.Tree("t09")
 			if err != nil {
 				return err
@@ -1135,7 +1135,7 @@ func TestBatchAcquireCtxMultiCallerAndFaultedPrecedence(t *testing.T) {
 		bIn, bRelease := make(chan struct{}), make(chan struct{})
 		b1Done := make(chan error, 1)
 		go func() {
-			b1Done <- dbB.Update(func(*Tx) error {
+			b1Done <- dbB.Update(context.Background(), func(*Tx) error {
 				close(bIn)
 				<-bRelease
 				return nil
@@ -1154,7 +1154,7 @@ func TestBatchAcquireCtxMultiCallerAndFaultedPrecedence(t *testing.T) {
 		errs := make(chan error, 3)
 		for _, c := range []context.Context{c1, c2, c3} {
 			go func(ctx context.Context) {
-				errs <- dbB.UpdateContext(ctx, func(*Tx) error {
+				errs <- dbB.Update(ctx, func(*Tx) error {
 					ran.Add(1)
 					return nil
 				})
@@ -1184,7 +1184,7 @@ func TestBatchAcquireCtxMultiCallerAndFaultedPrecedence(t *testing.T) {
 		aHeld2, aRel2 := make(chan struct{}), make(chan struct{})
 		aDone2 := make(chan error, 1)
 		go func() {
-			aDone2 <- dbA.Update(func(*Tx) error {
+			aDone2 <- dbA.Update(context.Background(), func(*Tx) error {
 				close(aHeld2)
 				<-aRel2
 				return nil
@@ -1195,7 +1195,7 @@ func TestBatchAcquireCtxMultiCallerAndFaultedPrecedence(t *testing.T) {
 		c0, stop0 := context.WithCancel(context.Background())
 		c0Err := make(chan error, 1)
 		go func() {
-			c0Err <- dbB.UpdateContext(c0, func(*Tx) error { return nil })
+			c0Err <- dbB.Update(c0, func(*Tx) error { return nil })
 		}()
 		for dbB.Stats().WriteBacklog < 1 {
 			time.Sleep(time.Millisecond)
@@ -1208,9 +1208,9 @@ func TestBatchAcquireCtxMultiCallerAndFaultedPrecedence(t *testing.T) {
 		defer cancelD2()
 		d1Err := make(chan error, 1)
 		d2Err := make(chan error, 1)
-		go func() { d1Err <- dbB.UpdateContext(d1, func(*Tx) error { ran.Add(10); return nil }) }()
+		go func() { d1Err <- dbB.Update(d1, func(*Tx) error { ran.Add(10); return nil }) }()
 		go func() {
-			d2Err <- dbB.UpdateScopedContext(d2, []string{"t"}, func(*Tx) error { ran.Add(100); return nil })
+			d2Err <- dbB.UpdateScoped(d2, []string{"t"}, func(*Tx) error { ran.Add(100); return nil })
 		}()
 		for dbB.Stats().WriteBacklog < 3 {
 			time.Sleep(time.Millisecond)
@@ -1265,7 +1265,7 @@ func TestBatchAcquireCtxMultiCallerAndFaultedPrecedence(t *testing.T) {
 		inClosure, releaseClosure := make(chan struct{}), make(chan struct{})
 		b1Err := make(chan error, 1)
 		go func() {
-			b1Err <- db.Update(func(tx *Tx) error {
+			b1Err <- db.Update(context.Background(), func(tx *Tx) error {
 				tr, err := tx.Tree("t")
 				if err != nil {
 					return err
@@ -1284,10 +1284,10 @@ func TestBatchAcquireCtxMultiCallerAndFaultedPrecedence(t *testing.T) {
 		qErr2 := make(chan error, 1)
 		wErr := make(chan error, 1)
 		go func() {
-			qErr1 <- db.UpdateContext(qCtx1, func(*Tx) error { return nil })
+			qErr1 <- db.Update(qCtx1, func(*Tx) error { return nil })
 		}()
 		go func() {
-			qErr2 <- db.UpdateScopedContext(qCtx2, []string{"t"}, func(*Tx) error { return nil })
+			qErr2 <- db.UpdateScoped(qCtx2, []string{"t"}, func(*Tx) error { return nil })
 		}()
 		go func() {
 			_, err := db.WaitCommit(wCtx, 1)
@@ -1317,10 +1317,10 @@ func TestBatchAcquireCtxMultiCallerAndFaultedPrecedence(t *testing.T) {
 
 		preCanceled, preStop := context.WithCancel(context.Background())
 		preStop()
-		if err := db.UpdateContext(preCanceled, func(*Tx) error { return nil }); !errors.Is(err, ErrFaulted) {
+		if err := db.Update(preCanceled, func(*Tx) error { return nil }); !errors.Is(err, ErrFaulted) {
 			t.Fatalf("UpdateContext(canceled) on faulted DB = %v, want ErrFaulted", err)
 		}
-		if err := db.UpdateScopedContext(preCanceled, []string{"t"}, func(*Tx) error { return nil }); !errors.Is(err, ErrFaulted) {
+		if err := db.UpdateScoped(preCanceled, []string{"t"}, func(*Tx) error { return nil }); !errors.Is(err, ErrFaulted) {
 			t.Fatalf("UpdateScopedContext(canceled) on faulted DB = %v, want ErrFaulted", err)
 		}
 		if _, err := db.WaitCommit(preCanceled, 0); !errors.Is(err, ErrFaulted) {

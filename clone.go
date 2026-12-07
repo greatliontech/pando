@@ -1,6 +1,8 @@
 package pando
 
 import (
+	"context"
+
 	"github.com/greatliontech/pando/internal/node"
 	"github.com/greatliontech/pando/internal/pager"
 )
@@ -15,7 +17,13 @@ import (
 // leaves path absent. Works from any source durability mode or an in-memory
 // store (Options.Memory). Encrypted clones require the same EncryptionKey when
 // opened.
-func (sn *Snapshot) CloneTo(path string) error {
+//
+// ctx is honored on entry (with ErrSnapshotClosed and ErrFaulted taking
+// precedence), during the reachability and verification walk, between 16 MiB
+// image write chunks, and prior to atomic installation at path. On cancellation
+// before installation, any temporary file is removed so path remains absent and
+// sn remains usable.
+func (sn *Snapshot) CloneTo(ctx context.Context, path string) error {
 	if !sn.gate.enter() {
 		return ErrSnapshotClosed
 	}
@@ -23,15 +31,23 @@ func (sn *Snapshot) CloneTo(path string) error {
 	if err := sn.db.p.Faulted(); err != nil {
 		return translateErr(err)
 	}
+	if ctx != nil && ctx.Done() == nil {
+		ctx = nil
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
 	if pager.WindowsShrinkGate {
 		sn.db.p.ShrinkRLock()
 		defer sn.db.p.ShrinkRUnlock()
 	}
-	reached, err := sn.db.reachOf(sn.s)
+	reached, err := sn.db.reachOf(ctx, sn.s)
 	if err != nil {
 		return translateErr(err)
 	}
-	return translateErr(pager.WriteImage(path, sn.s, reached.runs))
+	return translateErr(pager.WriteImage(ctx, path, sn.s, reached.runs))
 }
 
 // reachOf marks every unit the pinned state reaches, reading through
@@ -42,9 +58,9 @@ func (sn *Snapshot) CloneTo(path string) error {
 // into the image as truth; an image carries no page the pinned state
 // cannot vouch for. The meta region is not marked: an image writes
 // its own slot.
-func (db *DB) reachOf(s *pager.Snap) (*markSet, error) {
+func (db *DB) reachOf(ctx context.Context, s *pager.Snap) (*markSet, error) {
 	mark := newMarkSet(s.HighWater())
-	if err := db.walkReach(s.Root(), s, &reachWalk{mark: mark, verify: s.ScrubFrame, run: s.ScrubRun}); err != nil {
+	if err := db.walkReach(ctx, s.Root(), s, &reachWalk{mark: mark, verify: s.ScrubFrame, run: s.ScrubRun}); err != nil {
 		return nil, err
 	}
 	return mark, nil

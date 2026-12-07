@@ -2,6 +2,7 @@ package pando
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -28,7 +29,7 @@ func cloneFixture(t *testing.T, db *DB) {
 		{Leaf: LeafSegregated, Branch: BranchBuffered, SuffixWidth: 4, SidecarDepth: 2},
 		{Leaf: LeafInterleaved, Branch: BranchBuffered},
 	}
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		for i, cfg := range shapes {
 			tr, err := tx.CreateTree(fmt.Sprintf("tree%d", i), cfg)
 			if err != nil {
@@ -53,7 +54,7 @@ func cloneFixture(t *testing.T, db *DB) {
 		t.Fatal(err)
 	}
 	for round := 0; round < 4; round++ {
-		if err := db.Update(func(tx *Tx) error {
+		if err := db.Update(context.Background(), func(tx *Tx) error {
 			for i := range shapes {
 				tr, err := tx.Tree(fmt.Sprintf("tree%d", i))
 				if err != nil {
@@ -159,7 +160,7 @@ func TestCloneToIsTheSnapshotsState(t *testing.T) {
 			}
 			// A state past the pin, committed before the clone starts,
 			// and a second pin on it: the image must hold neither.
-			if err := db.Update(func(tx *Tx) error {
+			if err := db.Update(context.Background(), func(tx *Tx) error {
 				tr, err := tx.CreateTree("after-pin", TreeConfig{})
 				if err != nil {
 					return err
@@ -188,7 +189,7 @@ func TestCloneToIsTheSnapshotsState(t *testing.T) {
 						return
 					default:
 					}
-					_ = db.Update(func(tx *Tx) error {
+					_ = db.Update(context.Background(), func(tx *Tx) error {
 						tr, err := tx.Tree("tree1")
 						if err != nil {
 							return err
@@ -207,7 +208,7 @@ func TestCloneToIsTheSnapshotsState(t *testing.T) {
 			}()
 			<-first
 			clonePath := filepath.Join(filepath.Dir(path), "clone.pando")
-			if err := snap.CloneTo(clonePath); err != nil {
+			if err := snap.CloneTo(context.Background(), clonePath); err != nil {
 				close(stop)
 				wg.Wait()
 				t.Fatal(err)
@@ -246,7 +247,7 @@ func TestCloneToIsTheSnapshotsState(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
-			rep, err := c.Scrub()
+			rep, err := c.Scrub(context.Background())
 			if err != nil || len(rep.Faults) != 0 {
 				t.Fatalf("scrub of the clone: %v %+v", err, rep.Faults)
 			}
@@ -264,13 +265,13 @@ func TestCloneToIsTheSnapshotsState(t *testing.T) {
 			if !c.p.LeakPending() {
 				t.Fatal("the image's leak mark is not set")
 			}
-			if swept, err := c.SweepLeaked(); err != nil || swept == 0 {
+			if swept, err := c.SweepLeaked(context.Background()); err != nil || swept == 0 {
 				t.Fatalf("the clone's sweep: %d, %v", swept, err)
 			}
 			if c.p.LeakPending() {
 				t.Fatal("the sweep did not settle the image's leak mark")
 			}
-			if err := c.Update(func(tx *Tx) error {
+			if err := c.Update(context.Background(), func(tx *Tx) error {
 				tr, err := tx.Tree("tree0")
 				if err != nil {
 					return err
@@ -297,7 +298,7 @@ func TestCloneToRefusesAnExistingPath(t *testing.T) {
 	if err := os.WriteFile(other, []byte("x"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := snap.CloneTo(other); !errors.Is(err, fs.ErrExist) {
+	if err := snap.CloneTo(context.Background(), other); !errors.Is(err, fs.ErrExist) {
 		t.Fatalf("clone onto an existing path = %v, want fs.ErrExist", err)
 	}
 	if raw, _ := os.ReadFile(other); string(raw) != "x" {
@@ -307,7 +308,7 @@ func TestCloneToRefusesAnExistingPath(t *testing.T) {
 		t.Fatalf("temporaries left: %v", left)
 	}
 	// The source still clones elsewhere.
-	if err := snap.CloneTo(filepath.Join(filepath.Dir(path), "fine")); err != nil {
+	if err := snap.CloneTo(context.Background(), filepath.Join(filepath.Dir(path), "fine")); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -318,7 +319,7 @@ func TestCloneToRefusesAnExistingPath(t *testing.T) {
 func TestCloneOfAnUnanchoredState(t *testing.T) {
 	db, path := openTemp(t, Options{Anchored: true})
 	defer db.Close()
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.CreateTree("t", TreeConfig{})
 		if err != nil {
 			return err
@@ -327,7 +328,7 @@ func TestCloneOfAnUnanchoredState(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.Checkpoint(); err != nil {
+	if err := db.Checkpoint(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	ms0, err := db.p.MaintStates()
@@ -335,7 +336,7 @@ func TestCloneOfAnUnanchoredState(t *testing.T) {
 		t.Fatal(err)
 	}
 	anchored := ms0[1].Seq // the anchor's meta
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.Tree("t")
 		if err != nil {
 			return err
@@ -353,7 +354,7 @@ func TestCloneOfAnUnanchoredState(t *testing.T) {
 		t.Fatal("fixture: the pinned state is the anchored one")
 	}
 	clonePath := filepath.Join(filepath.Dir(path), "clone.pando")
-	if err := snap.CloneTo(clonePath); err != nil {
+	if err := snap.CloneTo(context.Background(), clonePath); err != nil {
 		t.Fatal(err)
 	}
 	ms1, err := db.p.MaintStates()
@@ -459,7 +460,7 @@ func testCloneOfARottenSourceRefuses(t *testing.T, want byte, warm bool) {
 	}
 	defer snap.Close()
 	clonePath := filepath.Join(filepath.Dir(path), "clone.pando")
-	if err := snap.CloneTo(clonePath); !errors.Is(err, ErrCorrupt) {
+	if err := snap.CloneTo(context.Background(), clonePath); !errors.Is(err, ErrCorrupt) {
 		t.Fatalf("clone of a rotten source = %v, want ErrCorrupt", err)
 	}
 	if _, err := os.Stat(clonePath); !errors.Is(err, fs.ErrNotExist) {
@@ -477,7 +478,7 @@ func TestCloneCostIsTheReachedUnits(t *testing.T) {
 	db, path := openTemp(t, Options{})
 	defer db.Close()
 	big := bytes.Repeat([]byte{0xee}, 64*4096)
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.CreateTree("t", TreeConfig{})
 		if err != nil {
 			return err
@@ -493,7 +494,7 @@ func TestCloneCostIsTheReachedUnits(t *testing.T) {
 	}
 	// Retire almost everything: the frontier stays, the reached set
 	// shrinks to a few units.
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.Tree("t")
 		if err != nil {
 			return err
@@ -513,7 +514,7 @@ func TestCloneCostIsTheReachedUnits(t *testing.T) {
 	}
 	defer snap.Close()
 	clonePath := filepath.Join(filepath.Dir(path), "clone.pando")
-	if err := snap.CloneTo(clonePath); err != nil {
+	if err := snap.CloneTo(context.Background(), clonePath); err != nil {
 		t.Fatal(err)
 	}
 	size, allocated, hasBlocks := statCloneSizeAndAllocated(t, clonePath)
@@ -541,7 +542,7 @@ func BenchmarkCloneTo(b *testing.B) {
 	}
 	defer db.Close()
 	val := bytes.Repeat([]byte{0x5a}, 200)
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.CreateTree("t", TreeConfig{})
 		if err != nil {
 			return err
@@ -582,7 +583,7 @@ func BenchmarkCloneTo(b *testing.B) {
 		}
 		dst := dstPaths[next]
 		next++
-		if err := snap.CloneTo(dst); err != nil {
+		if err := snap.CloneTo(context.Background(), dst); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -651,7 +652,7 @@ func TestCloneAndScrubOverflowCorruptionRefusal(t *testing.T) {
 	sv.CorruptDurableAt(corruptOff+128, 0xFF)
 
 	dstPath := filepath.Join(t.TempDir(), "should-not-exist.pando")
-	cerr := sn.CloneTo(dstPath)
+	cerr := sn.CloneTo(context.Background(), dstPath)
 	if !errors.Is(cerr, ErrCorrupt) || !errors.Is(cerr, ErrDigest) {
 		t.Fatalf("CloneTo over rotted overflow run = %v, want ErrCorrupt+ErrDigest", cerr)
 	}
@@ -659,9 +660,9 @@ func TestCloneAndScrubOverflowCorruptionRefusal(t *testing.T) {
 		t.Fatalf("failed CloneTo left destination file at %s: %v", dstPath, err)
 	}
 
-	rep, serr := db.Scrub()
-	if serr != nil {
-		t.Fatalf("Scrub returned unexpected operational error: %v", serr)
+	rep, serr := db.Scrub(context.Background())
+	if !errors.Is(serr, ErrCorrupt) {
+		t.Fatalf("Scrub err = %v, want ErrCorrupt", serr)
 	}
 	if len(rep.Faults) == 0 {
 		t.Fatal("Scrub reported 0 faults on corrupted overflow run")

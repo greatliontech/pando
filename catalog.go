@@ -674,6 +674,9 @@ func (tx *Tx) resolve(name string) (catEntry, error) {
 // and drops). A nil lo is unbounded below and a nil hi is unbounded above;
 // pass (nil, nil) to list every tree.
 func (tx *Tx) Trees(lo, hi []byte) ([]string, error) {
+	if tx == nil || tx.db == nil {
+		panic(errReleasedTxMsg)
+	}
 	var names []string
 	err := walkRegistry(tx.reg(), lo, hi, func(name string) error {
 		if tx.deferRegistry && tx.wasDropped(name) {

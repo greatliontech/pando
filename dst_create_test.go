@@ -98,7 +98,7 @@ func TestDSTCreateCrash(t *testing.T) {
 							}
 							progress.Store(1)
 							for i := 0; i < after; i++ {
-								if err := db.Update(func(tx *pando.Tx) error {
+								if err := db.Update(context.Background(), func(tx *pando.Tx) error {
 									tr, err := tx.Tree("t")
 									if err != nil {
 										return err
@@ -289,7 +289,7 @@ func TestDSTExploreOptionsMemoryConcurrencyAndClone(t *testing.T) {
 				}
 				go func(tn string) {
 					defer wg.Done()
-					if uerr := db.UpdateScopedContext(context.Background(), []string{tn}, func(tx *pando.Tx) error {
+					if uerr := db.UpdateScoped(context.Background(), []string{tn}, func(tx *pando.Tx) error {
 						tr, err := tx.Tree(tn)
 						if err != nil {
 							return err
@@ -325,14 +325,14 @@ func TestDSTExploreOptionsMemoryConcurrencyAndClone(t *testing.T) {
 			}()
 
 			wg.Wait()
-			if _, cerr := db.CompactStep(16); cerr != nil {
+			if _, cerr := db.CompactStep(context.Background(), 16); cerr != nil {
 				viol.record(cerr)
 			}
 			sn, serr := db.Snapshot()
 			if serr != nil {
 				viol.record(serr)
 			} else {
-				if cerr := sn.CloneTo(dstPath); cerr != nil {
+				if cerr := sn.CloneTo(context.Background(), dstPath); cerr != nil {
 					viol.record(cerr)
 				}
 				_ = sn.Close()

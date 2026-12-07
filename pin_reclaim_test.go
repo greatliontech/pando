@@ -2,6 +2,7 @@ package pando
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -25,7 +26,7 @@ func TestScopedChurnUnderPin(t *testing.T) {
 	defer db.Close()
 
 	names := []string{"a", "b", "c", "d", "e", "f"}
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		for _, name := range names {
 			if _, err := tx.CreateTree(name, TreeConfig{}); err != nil {
 				return err
@@ -47,7 +48,7 @@ func TestScopedChurnUnderPin(t *testing.T) {
 				// a mutable value buffer.
 				v := append([]byte(nil), val...)
 				v[0] = stamp
-				done <- db.UpdateScoped([]string{name}, func(tx *Tx) error {
+				done <- db.UpdateScoped(context.Background(), []string{name}, func(tx *Tx) error {
 					tr, err := tx.Tree(name)
 					if err != nil {
 						return err

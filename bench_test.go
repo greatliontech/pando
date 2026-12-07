@@ -51,7 +51,7 @@ func benchDB(b *testing.B) *DB {
 		b.Fatal(err)
 	}
 	b.Cleanup(func() { db.Close() })
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.CreateTree("t", TreeConfig{})
 		if err != nil {
 			return err
@@ -116,7 +116,7 @@ func BenchmarkUpdateCommit(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; b.Loop(); i++ {
 		k := appendBenchDec(append(kbuf[:0], "k-"...), uint64(i), 9)
-		if err := db.Update(func(tx *Tx) error {
+		if err := db.Update(context.Background(), func(tx *Tx) error {
 			tr, err := tx.Tree("t")
 			if err != nil {
 				return err
@@ -148,7 +148,7 @@ func BenchmarkUpdateGroupCommit(b *testing.B) {
 		for pb.Next() {
 			i := seq.Add(1)
 			k := appendBenchDec(append(kbuf[:0], "g-"...), i, 9)
-			if err := db.Update(func(tx *Tx) error {
+			if err := db.Update(context.Background(), func(tx *Tx) error {
 				tr, err := tx.Tree("t")
 				if err != nil {
 					return err
@@ -202,7 +202,7 @@ func BenchmarkBulkLoad(b *testing.B) {
 		for b.Loop() {
 			if next == len(names) {
 				b.StopTimer()
-				if err := db.Update(func(tx *Tx) error {
+				if err := db.Update(context.Background(), func(tx *Tx) error {
 					for _, nm := range names {
 						if err := tx.DropTree(nm); err != nil {
 							return err
@@ -217,7 +217,7 @@ func BenchmarkBulkLoad(b *testing.B) {
 			}
 			name := names[next]
 			next++
-			if err := db.Update(func(tx *Tx) error {
+			if err := db.Update(context.Background(), func(tx *Tx) error {
 				tr, err := tx.CreateTree(name, TreeConfig{})
 				if err != nil {
 					return err
@@ -273,7 +273,7 @@ func BenchmarkScopedParallelApply(b *testing.B) {
 			treeNames[i] = fmt.Sprintf("t%d", i)
 			scopes[i] = []string{treeNames[i]}
 		}
-		if err := db.Update(func(tx *Tx) error {
+		if err := db.Update(context.Background(), func(tx *Tx) error {
 			for i := 0; i < trees; i++ {
 				if _, err := tx.CreateTree(treeNames[i], TreeConfig{}); err != nil {
 					return err
@@ -314,9 +314,9 @@ func BenchmarkScopedParallelApply(b *testing.B) {
 					}
 					var uerr error
 					if scoped {
-						uerr = db.UpdateScoped(scope, fn)
+						uerr = db.UpdateScoped(context.Background(), scope, fn)
 					} else {
-						uerr = db.Update(fn)
+						uerr = db.Update(context.Background(), fn)
 					}
 					if uerr != nil {
 						panic(uerr)
@@ -363,7 +363,7 @@ func BenchmarkMaintenance(b *testing.B) {
 		if err != nil {
 			b.Fatal(err)
 		}
-		if err := db.Update(func(tx *Tx) error {
+		if err := db.Update(context.Background(), func(tx *Tx) error {
 			tr, err := tx.CreateTree("t", TreeConfig{})
 			if err != nil {
 				return err
@@ -398,7 +398,7 @@ func BenchmarkMaintenance(b *testing.B) {
 		b.ReportAllocs()
 		b.ResetTimer()
 		for b.Loop() {
-			if _, err := db.SweepLeaked(); err != nil {
+			if _, err := db.SweepLeaked(context.Background()); err != nil {
 				b.Fatal(err)
 			}
 		}
@@ -411,7 +411,7 @@ func BenchmarkMaintenance(b *testing.B) {
 		b.ResetTimer()
 		var pages int
 		for b.Loop() {
-			rep, err := db.Scrub()
+			rep, err := db.Scrub(context.Background())
 			if err != nil {
 				b.Fatal(err)
 			}
@@ -423,14 +423,14 @@ func BenchmarkMaintenance(b *testing.B) {
 		db := seed(b)
 		defer db.Close()
 		for i := 0; i < 30; i++ {
-			if _, err := db.CompactStep(256); err != nil {
+			if _, err := db.CompactStep(context.Background(), 256); err != nil {
 				b.Fatal(err)
 			}
 		}
 		b.ReportAllocs()
 		b.ResetTimer()
 		for b.Loop() {
-			if _, err := db.CompactStep(256); err != nil {
+			if _, err := db.CompactStep(context.Background(), 256); err != nil {
 				b.Fatal(err)
 			}
 		}
@@ -438,7 +438,7 @@ func BenchmarkMaintenance(b *testing.B) {
 	b.Run("defrag-converged", func(b *testing.B) {
 		db := seed(b)
 		defer db.Close()
-		if err := db.Update(func(tx *Tx) error {
+		if err := db.Update(context.Background(), func(tx *Tx) error {
 			tr, err := tx.Tree("t")
 			if err != nil {
 				return err
@@ -448,14 +448,14 @@ func BenchmarkMaintenance(b *testing.B) {
 			b.Fatal(err)
 		}
 		for i := 0; i < 16; i++ {
-			if _, err := db.DefragStep(256); err != nil {
+			if _, err := db.DefragStep(context.Background(), 256); err != nil {
 				b.Fatal(err)
 			}
 		}
 		b.ReportAllocs()
 		b.ResetTimer()
 		for b.Loop() {
-			if _, err := db.DefragStep(256); err != nil {
+			if _, err := db.DefragStep(context.Background(), 256); err != nil {
 				b.Fatal(err)
 			}
 		}
@@ -468,7 +468,7 @@ func BenchmarkMaintenance(b *testing.B) {
 		b.ReportAllocs()
 		b.ResetTimer()
 		for i := 0; b.Loop(); i++ {
-			if err := db.Update(func(tx *Tx) error {
+			if err := db.Update(context.Background(), func(tx *Tx) error {
 				tr, err := tx.Tree("t")
 				if err != nil {
 					return err
@@ -499,7 +499,7 @@ func BenchmarkMaintenance(b *testing.B) {
 		b.ReportAllocs()
 		b.ResetTimer()
 		for i := 0; b.Loop(); i++ {
-			if err := db.Update(func(tx *Tx) error {
+			if err := db.Update(context.Background(), func(tx *Tx) error {
 				tr, err := tx.Tree("t")
 				if err != nil {
 					return err
@@ -522,7 +522,7 @@ func BenchmarkMaintenance(b *testing.B) {
 			// The loop's cadenced mode — the path production runs
 			// every tick; the unconditional public path is the
 			// explicit-caller shape and carries no skip dynamics.
-			if _, err := db.compactStep(64, true, false); err != nil {
+			if _, err := db.compactStep(context.Background(), 64, true, false); err != nil {
 				b.Fatal(err)
 			}
 			iters++
@@ -541,7 +541,7 @@ func BenchmarkMaintenance(b *testing.B) {
 		b.ReportAllocs()
 		b.ResetTimer()
 		for i := 0; b.Loop(); i++ {
-			if err := db.Update(func(tx *Tx) error {
+			if err := db.Update(context.Background(), func(tx *Tx) error {
 				tr, err := tx.Tree("t")
 				if err != nil {
 					return err
@@ -561,7 +561,7 @@ func BenchmarkMaintenance(b *testing.B) {
 			}); err != nil {
 				b.Fatal(err)
 			}
-			if _, err := db.DefragStep(64); err != nil {
+			if _, err := db.DefragStep(context.Background(), 64); err != nil {
 				b.Fatal(err)
 			}
 		}
@@ -592,7 +592,7 @@ func BenchmarkMaintenance(b *testing.B) {
 				names[p] = fmt.Sprintf("d%d", p)
 			}
 			build := func() error {
-				return db.Update(func(tx *Tx) error {
+				return db.Update(context.Background(), func(tx *Tx) error {
 					for _, name := range names {
 						tr, err := tx.CreateTree(name, TreeConfig{})
 						if err != nil {
@@ -630,7 +630,7 @@ func BenchmarkMaintenance(b *testing.B) {
 				}
 				name := names[next]
 				next++
-				if err := db.Update(func(tx *Tx) error {
+				if err := db.Update(context.Background(), func(tx *Tx) error {
 					if lenient {
 						_, err := tx.DropTreeLenient(name)
 						return err
@@ -688,7 +688,7 @@ func BenchmarkAnchoredUpdateAndCheckpoint(b *testing.B) {
 			b.Fatal(err)
 		}
 		defer db.Close()
-		if err := db.Update(func(tx *Tx) error {
+		if err := db.Update(context.Background(), func(tx *Tx) error {
 			_, err := tx.CreateTree("t", TreeConfig{})
 			return err
 		}); err != nil {
@@ -700,7 +700,7 @@ func BenchmarkAnchoredUpdateAndCheckpoint(b *testing.B) {
 		b.ResetTimer()
 		for i := 0; b.Loop(); i++ {
 			k := appendBenchDec(append(kbuf[:0], "ak/"...), uint64(i&65535), 8)
-			if err := db.Update(func(tx *Tx) error {
+			if err := db.Update(context.Background(), func(tx *Tx) error {
 				tr, err := tx.Tree("t")
 				if err != nil {
 					return err
@@ -718,7 +718,7 @@ func BenchmarkAnchoredUpdateAndCheckpoint(b *testing.B) {
 			b.Fatal(err)
 		}
 		defer db.Close()
-		if err := db.Update(func(tx *Tx) error {
+		if err := db.Update(context.Background(), func(tx *Tx) error {
 			_, err := tx.CreateTree("t", TreeConfig{})
 			return err
 		}); err != nil {
@@ -731,7 +731,7 @@ func BenchmarkAnchoredUpdateAndCheckpoint(b *testing.B) {
 		for i := 0; b.Loop(); i++ {
 			for j := 0; j < 32; j++ {
 				k := appendBenchDec(append(kbuf[:0], "ck/"...), uint64((i*32+j)&65535), 8)
-				if err := db.Update(func(tx *Tx) error {
+				if err := db.Update(context.Background(), func(tx *Tx) error {
 					tr, err := tx.Tree("t")
 					if err != nil {
 						return err
@@ -741,7 +741,7 @@ func BenchmarkAnchoredUpdateAndCheckpoint(b *testing.B) {
 					b.Fatal(err)
 				}
 			}
-			if err := db.Checkpoint(); err != nil {
+			if err := db.Checkpoint(context.Background()); err != nil {
 				b.Fatal(err)
 			}
 		}
@@ -767,7 +767,7 @@ func BenchmarkTxDeleteAndDeleteRange(b *testing.B) {
 			keys[i] = []byte(fmt.Sprintf("dk/%08d", i))
 		}
 		val := []byte("value-payload-0123456789")
-		if err := db.Update(func(tx *Tx) error {
+		if err := db.Update(context.Background(), func(tx *Tx) error {
 			tr, err := tx.CreateTree("t", TreeConfig{Leaf: LeafSegregated, Branch: BranchSegregated})
 			if err != nil {
 				return err
@@ -790,7 +790,7 @@ func BenchmarkTxDeleteAndDeleteRange(b *testing.B) {
 		b.ResetTimer()
 		for i := 0; b.Loop(); i++ {
 			k := keys[(i*2654435761)&16383]
-			if err := db.Update(func(tx *Tx) error {
+			if err := db.Update(context.Background(), func(tx *Tx) error {
 				tr, err := tx.Tree("t")
 				if err != nil {
 					return err
@@ -811,7 +811,7 @@ func BenchmarkTxDeleteAndDeleteRange(b *testing.B) {
 		b.ResetTimer()
 		for i := 0; b.Loop(); i++ {
 			lo := (i * 97) & 16351
-			if err := db.Update(func(tx *Tx) error {
+			if err := db.Update(context.Background(), func(tx *Tx) error {
 				tr, err := tx.Tree("t")
 				if err != nil {
 					return err
@@ -1041,7 +1041,7 @@ func BenchmarkMemoryStore(b *testing.B) {
 		b.ResetTimer()
 		for i := 0; b.Loop(); i++ {
 			k := keys[(i*2654435761)&8191]
-			if err := db.Update(func(tx *Tx) error {
+			if err := db.Update(context.Background(), func(tx *Tx) error {
 				tr, err := tx.Tree("t0")
 				if err != nil {
 					return err
@@ -1067,7 +1067,7 @@ func BenchmarkMemoryStore(b *testing.B) {
 				defer exitWg.Done()
 				for r := range ch {
 					k := keys[((r*workers+w)*97)&8191]
-					if err := db.Update(func(tx *Tx) error {
+					if err := db.Update(context.Background(), func(tx *Tx) error {
 						tr, err := tx.Tree("t0")
 						if err != nil {
 							return err
@@ -1119,7 +1119,7 @@ func BenchmarkMemoryStore(b *testing.B) {
 				scope := scopes[u%trees]
 				var kbuf [20]byte
 				for r := range ch {
-					if err := db.UpdateScoped(scope, func(tx *Tx) error {
+					if err := db.UpdateScoped(context.Background(), scope, func(tx *Tx) error {
 						tr, err := tx.Tree(name)
 						if err != nil {
 							return err
@@ -1268,7 +1268,7 @@ func BenchmarkMultiTreeAndSnapshotView(b *testing.B) {
 				for i := 0; b.Loop(); i++ {
 					k := keys[i&(nKeys-1)]
 					target := names[i%len(names)]
-					if err := db.Update(func(tx *Tx) error {
+					if err := db.Update(context.Background(), func(tx *Tx) error {
 						for _, name := range names {
 							tr, err := tx.Tree(name)
 							if err != nil {
@@ -1324,7 +1324,7 @@ func BenchmarkUpdateContextAndWaitCommit(b *testing.B) {
 		b.ResetTimer()
 		for i := 0; b.Loop(); i++ {
 			k := keys[i&(nKeys-1)]
-			if err := db.UpdateContext(bg, func(tx *Tx) error {
+			if err := db.Update(bg, func(tx *Tx) error {
 				tr, err := tx.Tree("t")
 				if err != nil {
 					return err
@@ -1343,7 +1343,7 @@ func BenchmarkUpdateContextAndWaitCommit(b *testing.B) {
 		b.ResetTimer()
 		for i := 0; b.Loop(); i++ {
 			k := keys[i&(nKeys-1)]
-			if err := db.UpdateContext(liveCtx, func(tx *Tx) error {
+			if err := db.Update(liveCtx, func(tx *Tx) error {
 				tr, err := tx.Tree("t")
 				if err != nil {
 					return err
@@ -1374,7 +1374,7 @@ func BenchmarkUpdateContextAndWaitCommit(b *testing.B) {
 			defer close(exitCh)
 			for idx := range reqCh {
 				k := keys[idx&(nKeys-1)]
-				if err := db.Update(func(tx *Tx) error {
+				if err := db.Update(context.Background(), func(tx *Tx) error {
 					tr, err := tx.Tree("t")
 					if err != nil {
 						return err
@@ -1491,7 +1491,7 @@ func BenchmarkCatalogScale(b *testing.B) {
 				for i := 0; b.Loop(); i++ {
 					name := names[(i*97)&mask]
 					k := keys[i&(nKeys-1)]
-					if err := db.Update(func(tx *Tx) error {
+					if err := db.Update(context.Background(), func(tx *Tx) error {
 						tr, err := tx.Tree(name)
 						if err != nil {
 							return err
@@ -1510,7 +1510,7 @@ func BenchmarkCatalogScale(b *testing.B) {
 				for i := 0; b.Loop(); i++ {
 					k := keys[i&(nKeys-1)]
 					base := i * 8
-					if err := db.Update(func(tx *Tx) error {
+					if err := db.Update(context.Background(), func(tx *Tx) error {
 						for j := 0; j < 8; j++ {
 							tr, err := tx.Tree(names[((base+j)*97)&mask])
 							if err != nil {
@@ -1541,7 +1541,7 @@ func BenchmarkCatalogScale(b *testing.B) {
 						for r := range ch {
 							idx := ((r*workers + w) * 97) & mask
 							k := keys[(r+w)&(nKeys-1)]
-							if err := db.UpdateScoped(scopes[idx], func(tx *Tx) error {
+							if err := db.UpdateScoped(context.Background(), scopes[idx], func(tx *Tx) error {
 								tr, err := tx.Tree(names[idx])
 								if err != nil {
 									return err
@@ -1595,7 +1595,7 @@ func BenchmarkCatalogScale(b *testing.B) {
 				b.ReportAllocs()
 				b.ResetTimer()
 				for i := 0; b.Loop(); i++ {
-					if err := db.Update(func(tx *Tx) error {
+					if err := db.Update(context.Background(), func(tx *Tx) error {
 						tr, err := tx.CreateTree(eph, TreeConfig{Leaf: LeafSegregated, Branch: BranchSegregated})
 						if err != nil {
 							return err
@@ -1619,7 +1619,7 @@ func BenchmarkCatalogScale(b *testing.B) {
 					}); err != nil {
 						b.Fatal(err)
 					}
-					if err := db.Update(func(tx *Tx) error {
+					if err := db.Update(context.Background(), func(tx *Tx) error {
 						return tx.DropTree(eph)
 					}); err != nil {
 						b.Fatal(err)

@@ -2,6 +2,7 @@ package pando
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"testing"
 )
@@ -27,7 +28,7 @@ func TestBufferedTreeHoldsTheEmptyKey(t *testing.T) {
 			t.Run(fmt.Sprintf("%d-keys/leaf%d-branch%d", len(keys), shape.Leaf, shape.Branch), func(t *testing.T) {
 				db, _ := openTemp(t, Options{})
 				defer db.Close()
-				if err := db.Update(func(tx *Tx) error {
+				if err := db.Update(context.Background(), func(tx *Tx) error {
 					tr, err := tx.CreateTree("t", shape)
 					if err != nil {
 						return err
@@ -100,7 +101,7 @@ func TestBufferedTreeHoldsTheEmptyKey(t *testing.T) {
 				// the empty key is gone from every walk, and the backward
 				// walk terminates (a masked empty-key candidate fed back as
 				// a nil bound would read as unbounded and loop).
-				if err := db.Update(func(tx *Tx) error {
+				if err := db.Update(context.Background(), func(tx *Tx) error {
 					tr, err := tx.Tree("t")
 					if err != nil {
 						return err
@@ -115,7 +116,7 @@ func TestBufferedTreeHoldsTheEmptyKey(t *testing.T) {
 				}); err != nil {
 					t.Fatal(err)
 				}
-				if err := db.Update(func(tx *Tx) error {
+				if err := db.Update(context.Background(), func(tx *Tx) error {
 					tr, err := tx.Tree("t")
 					if err != nil {
 						return err

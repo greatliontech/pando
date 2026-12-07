@@ -2,6 +2,7 @@ package pando
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -19,7 +20,7 @@ import (
 func lenientDrop(t *testing.T, db *DB, name string) DropReport {
 	t.Helper()
 	var rep DropReport
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		var err error
 		rep, err = tx.DropTreeLenient(name)
 		return err
@@ -60,7 +61,7 @@ func rottedChildFixture(t *testing.T, db *DB, path string) (root, child, bRoot n
 	branchRoot(t, db, "c", 3000)
 	bRoot = node.UnitID(branchRoot(t, db, "b", 3000))
 	root = node.UnitID(branchRoot(t, db, "a", 3000))
-	if err := db.Update(func(tx *Tx) error { return tx.DropTree("c") }); err != nil {
+	if err := db.Update(context.Background(), func(tx *Tx) error { return tx.DropTree("c") }); err != nil {
 		t.Fatal(err)
 	}
 	child = firstBranchChild(t, db, "a")
@@ -87,7 +88,7 @@ func TestLenientDropSkipsARottedFrame(t *testing.T) {
 	db, path := openTemp(t, Options{})
 	defer db.Close()
 	_, child, _ := rottedChildFixture(t, db, path)
-	if err := db.Update(func(tx *Tx) error { return tx.DropTree("a") }); !errors.Is(err, ErrDigest) {
+	if err := db.Update(context.Background(), func(tx *Tx) error { return tx.DropTree("a") }); !errors.Is(err, ErrDigest) {
 		t.Fatalf("the strict drop over the rotted frame = %v, want the digest verdict", err)
 	}
 	rep := lenientDrop(t, db, "a")
@@ -111,7 +112,7 @@ func TestLenientDropSkipsARottedFrame(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	swept, err := db.SweepLeaked()
+	swept, err := db.SweepLeaked(context.Background())
 	if err != nil {
 		t.Fatalf("the sweep after the lenient drop: %v", err)
 	}
@@ -122,7 +123,7 @@ func TestLenientDropSkipsARottedFrame(t *testing.T) {
 		t.Fatalf("Stats.SkippedUnits after a completed sweep = %d, want 0", s.SkippedUnits)
 	}
 	// The tree can be made again under its name.
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.CreateTree("a", TreeConfig{})
 		if err != nil {
 			return err
@@ -154,7 +155,7 @@ func TestLenientDropSkipsTheRottedRoot(t *testing.T) {
 		t.Fatalf("a lenient drop of a rejected root retired %d units, want the registry's one page at most", retired)
 	}
 	treeAbsent(t, db, "a")
-	swept, err := db.SweepLeaked()
+	swept, err := db.SweepLeaked(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -185,7 +186,7 @@ func TestLenientDropSkipsARefusedExtentRun(t *testing.T) {
 		t.Fatalf("Stats.SkippedUnits = %d, want the report's %d", s.SkippedUnits, rep.SkippedUnits)
 	}
 	treeAbsent(t, db, "t")
-	swept, err := db.SweepLeaked()
+	swept, err := db.SweepLeaked(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -220,7 +221,7 @@ func TestLenientDropSkipPublishesWithTheBatch(t *testing.T) {
 	defer db.Close()
 	rottedChildFixture(t, db, path)
 	errAfter := errors.New("the closure refused after the drop")
-	err := db.Update(func(tx *Tx) error {
+	err := db.Update(context.Background(), func(tx *Tx) error {
 		if _, err := tx.DropTreeLenient("a"); err != nil {
 			return err
 		}
@@ -243,14 +244,14 @@ func TestLenientDropSkipPublishesWithTheBatch(t *testing.T) {
 	var rep DropReport
 	if !runCoScoped(t, db2, []func() error{
 		func() error {
-			return db2.UpdateScoped([]string{"a"}, func(tx *Tx) error {
+			return db2.UpdateScoped(context.Background(), []string{"a"}, func(tx *Tx) error {
 				var err error
 				rep, err = tx.DropTreeLenient("a")
 				return err
 			})
 		},
 		func() error {
-			return db2.UpdateScoped([]string{"b"}, func(tx *Tx) error {
+			return db2.UpdateScoped(context.Background(), []string{"b"}, func(tx *Tx) error {
 				tr, err := tx.Tree("b")
 				if err != nil {
 					return err
@@ -293,7 +294,7 @@ func TestLenientDropSweepWaitsForThePinnedState(t *testing.T) {
 		}
 	}()
 	lenientDrop(t, db, "a")
-	if _, err := db.SweepLeaked(); !errors.Is(err, ErrCorrupt) {
+	if _, err := db.SweepLeaked(context.Background()); !errors.Is(err, ErrCorrupt) {
 		t.Fatalf("a sweep over a pinned state that reaches the rotted frame = %v, want the corruption verdict", err)
 	}
 	if s := db.Stats(); s.SkippedUnits != 1 {
@@ -303,7 +304,7 @@ func TestLenientDropSweepWaitsForThePinnedState(t *testing.T) {
 	if err := snap.Close(); err != nil {
 		t.Fatal(err)
 	}
-	swept, err := db.SweepLeaked()
+	swept, err := db.SweepLeaked(context.Background())
 	if err != nil {
 		t.Fatalf("the sweep after the release: %v", err)
 	}
@@ -355,7 +356,7 @@ func TestLenientDropSignalStandsUntilNoOlderStateIsMarked(t *testing.T) {
 		}
 	}()
 	rep := lenientDrop(t, db, "t")
-	swept, err := db.SweepLeaked()
+	swept, err := db.SweepLeaked(context.Background())
 	if err != nil {
 		t.Fatalf("a sweep over a pinned state with sound frames: %v", err)
 	}
@@ -366,7 +367,7 @@ func TestLenientDropSignalStandsUntilNoOlderStateIsMarked(t *testing.T) {
 	if err := snap.Close(); err != nil {
 		t.Fatal(err)
 	}
-	swept, err = db.SweepLeaked()
+	swept, err = db.SweepLeaked(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -386,7 +387,7 @@ func TestLenientDropOfAFailedClosureArmsNothingInItsBatch(t *testing.T) {
 	errAfter := errors.New("the closure refused after the drop")
 	runCoBatched(t, db, []func() error{
 		func() error {
-			err := db.Update(func(tx *Tx) error {
+			err := db.Update(context.Background(), func(tx *Tx) error {
 				if _, err := tx.DropTreeLenient("a"); err != nil {
 					return err
 				}
@@ -398,7 +399,7 @@ func TestLenientDropOfAFailedClosureArmsNothingInItsBatch(t *testing.T) {
 			return fmt.Errorf("the refusing closure: %v", err)
 		},
 		func() error {
-			return db.Update(func(tx *Tx) error {
+			return db.Update(context.Background(), func(tx *Tx) error {
 				tr, err := tx.Tree("b")
 				if err != nil {
 					return err
@@ -426,7 +427,7 @@ func TestLenientDropArmsTheSweepOnAZeroUnitFault(t *testing.T) {
 	branchRoot(t, db, "a", 3000)
 	// The first leaf gains a value extent: what a refused parse of
 	// that leaf leaves to the sweep.
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.Tree("a")
 		if err != nil {
 			return err
@@ -534,7 +535,7 @@ func TestLenientDropSettleCommitsWhenNothingLeaked(t *testing.T) {
 	if !db.p.LeakPending() {
 		t.Fatal("the drop's commit did not mark the meta")
 	}
-	swept, err := db.SweepLeaked()
+	swept, err := db.SweepLeaked(context.Background())
 	if err != nil || swept != 0 {
 		t.Fatalf("the sweep = %d, %v; want nothing reclaimed and no error", swept, err)
 	}
@@ -562,7 +563,7 @@ func TestSweepWithNoMarkPublishesNothing(t *testing.T) {
 	defer db.Close()
 	branchRoot(t, db, "a", 300)
 	c := db.Stats().Commits
-	swept, err := db.SweepLeaked()
+	swept, err := db.SweepLeaked(context.Background())
 	if err != nil || swept != 0 {
 		t.Fatalf("the sweep = %d, %v; want nothing reclaimed and no error", swept, err)
 	}

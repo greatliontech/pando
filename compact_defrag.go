@@ -1,6 +1,7 @@
 package pando
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"slices"
@@ -27,11 +28,15 @@ type CompactReport struct {
 // tail). Call repeatedly while rep.Moved > 0 or rep.Released increases (or
 // until Stats.FrontierUnits reaches your target), or enable automatic
 // compaction via Options.Maintenance.
-func (db *DB) CompactStep(budget int) (CompactReport, error) {
-	return db.compactStep(budget, false, false)
+//
+// ctx is honored before the relocation transaction begins (with ErrClosed,
+// ErrFaulted, ErrReadOnly, and budget validation taking precedence) and before
+// the follow-up Checkpoint begins.
+func (db *DB) CompactStep(ctx context.Context, budget int) (CompactReport, error) {
+	return db.compactStep(ctx, budget, false, false)
 }
 
-func (db *DB) compactStep(budget int, cadenced, accelerated bool) (CompactReport, error) {
+func (db *DB) compactStep(ctx context.Context, budget int, cadenced, accelerated bool) (CompactReport, error) {
 	var rep CompactReport
 	if err := db.checkWritable(); err != nil {
 		return rep, err
@@ -41,7 +46,7 @@ func (db *DB) compactStep(budget int, cadenced, accelerated bool) (CompactReport
 	}
 	relBefore := db.p.ReleasedUnits()
 	skipped, owed := false, false
-	err := db.Update(func(tx *Tx) error {
+	err := db.Update(ctx, func(tx *Tx) error {
 		db.stats.maintSteps.Add(1)
 		if cadenced && db.p.TakeLaggingReleased() {
 			db.sched.accelQuota = maintAccelQuota
@@ -116,7 +121,7 @@ func (db *DB) compactStep(budget int, cadenced, accelerated bool) (CompactReport
 	}
 	db.stats.relocatedUnits.Add(uint64(rep.Moved))
 	if !skipped || owed {
-		if cerr := db.Checkpoint(); cerr != nil {
+		if cerr := db.Checkpoint(ctx); cerr != nil {
 			err = cerr
 		}
 	}
@@ -247,11 +252,15 @@ func (c *defragCircuit) wedgeAdvance(moved int, paused []int) bool {
 // nodes and overflow extents. Use CompactStep to shrink file size and
 // DefragStep to reduce internal fragmentation (both run automatically when
 // Options.Maintenance is enabled).
-func (db *DB) DefragStep(budget int) (DefragReport, error) {
-	return db.defragStep(budget, false, false)
+//
+// ctx is honored before the defragmentation transaction begins (with ErrClosed,
+// ErrFaulted, ErrReadOnly, and budget validation taking precedence) and before
+// the follow-up Checkpoint begins.
+func (db *DB) DefragStep(ctx context.Context, budget int) (DefragReport, error) {
+	return db.defragStep(ctx, budget, false, false)
 }
 
-func (db *DB) defragStep(budget int, cadenced, accelerated bool) (DefragReport, error) {
+func (db *DB) defragStep(ctx context.Context, budget int, cadenced, accelerated bool) (DefragReport, error) {
 	var rep DefragReport
 	if err := db.checkWritable(); err != nil {
 		return rep, err
@@ -260,7 +269,7 @@ func (db *DB) defragStep(budget int, cadenced, accelerated bool) (DefragReport, 
 		return rep, fmt.Errorf("pando: defrag budget %d", budget)
 	}
 	skipped, owed := false, false
-	err := db.Update(func(tx *Tx) error {
+	err := db.Update(ctx, func(tx *Tx) error {
 		db.stats.maintSteps.Add(1)
 		if db.defrag != nil && db.defrag.completed {
 			if cadenced {
@@ -396,7 +405,7 @@ func (db *DB) defragStep(budget int, cadenced, accelerated bool) (DefragReport, 
 	}
 	db.stats.relocatedUnits.Add(uint64(rep.Moved))
 	if !skipped || owed {
-		if cerr := db.Checkpoint(); cerr != nil {
+		if cerr := db.Checkpoint(ctx); cerr != nil {
 			err = cerr
 		}
 	}

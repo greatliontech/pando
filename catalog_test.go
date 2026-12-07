@@ -2,6 +2,7 @@ package pando
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"maps"
@@ -124,7 +125,7 @@ func TestCatalogTierTransitionsChurnAndMaintenance(t *testing.T) {
 	for i := range names {
 		names[i] = fmt.Sprintf("tree-%03d", i)
 		val := fmt.Appendf(nil, "v-%03d", i)
-		if err := db.Update(func(tx *Tx) error {
+		if err := db.Update(context.Background(), func(tx *Tx) error {
 			cfg := TreeConfig{
 				Leaf:        LeafLayout(i % 2),
 				Branch:      BranchSegregated,
@@ -161,7 +162,7 @@ func TestCatalogTierTransitionsChurnAndMaintenance(t *testing.T) {
 	}
 
 	// Same-batch DropTree + CreateTree with altered TreeConfig, plus Drop + Create + Drop.
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		if err := tx.DropTree(names[0]); err != nil {
 			return err
 		}
@@ -206,18 +207,18 @@ func TestCatalogTierTransitionsChurnAndMaintenance(t *testing.T) {
 
 	// Maintenance commits (SweepLeaked, DefragStep, CompactStep) must each commit
 	// (advancing Seq) and update/carry forward Tier-2 catalog entries without dropping.
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		db.p.MarkLeak()
 		tx.reg().Touch()
 		return nil
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.Checkpoint(); err != nil {
+	if err := db.Checkpoint(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	seqBeforeSweep := db.committed.Load().Seq()
-	if _, err := db.SweepLeaked(); err != nil {
+	if _, err := db.SweepLeaked(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	if gotSeq := db.committed.Load().Seq(); gotSeq <= seqBeforeSweep {
@@ -231,7 +232,7 @@ func TestCatalogTierTransitionsChurnAndMaintenance(t *testing.T) {
 	// Build fragmented low windows in names[2] and tail data in names[3] so both
 	// DefragStep and CompactStep relocate pages and commit over the Tier-2 catalog.
 	bigVal := bytes.Repeat([]byte("M"), 2048)
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr2, err := tx.Tree(names[2])
 		if err != nil {
 			return err
@@ -254,7 +255,7 @@ func TestCatalogTierTransitionsChurnAndMaintenance(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr2, err := tx.Tree(names[2])
 		if err != nil {
 			return err
@@ -270,14 +271,14 @@ func TestCatalogTierTransitionsChurnAndMaintenance(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.Checkpoint(); err != nil {
+	if err := db.Checkpoint(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 
 	seqBeforeDefrag := db.committed.Load().Seq()
 	defragMovedOrPacked := false
 	for step := 0; step < 32; step++ {
-		repD, err := db.DefragStep(4)
+		repD, err := db.DefragStep(context.Background(), 4)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -294,7 +295,7 @@ func TestCatalogTierTransitionsChurnAndMaintenance(t *testing.T) {
 			defragMovedOrPacked, db.committed.Load().Seq(), seqBeforeDefrag)
 	}
 
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr2, err := tx.Tree(names[2])
 		if err != nil {
 			return err
@@ -303,11 +304,11 @@ func TestCatalogTierTransitionsChurnAndMaintenance(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.Checkpoint(); err != nil {
+	if err := db.Checkpoint(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	seqBeforeCompact := db.committed.Load().Seq()
-	repC, err := db.CompactStep(64)
+	repC, err := db.CompactStep(context.Background(), 64)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -322,7 +323,7 @@ func TestCatalogTierTransitionsChurnAndMaintenance(t *testing.T) {
 		if i == 1 {
 			continue
 		}
-		if err := db.Update(func(tx *Tx) error {
+		if err := db.Update(context.Background(), func(tx *Tx) error {
 			return tx.DropTree(names[i])
 		}); err != nil {
 			t.Fatalf("drop %s: %v", names[i], err)
@@ -332,7 +333,7 @@ func TestCatalogTierTransitionsChurnAndMaintenance(t *testing.T) {
 	if cat := db.cat.Load(); cat == nil || !cat.empty() || cat.seq != db.committed.Load().Seq() {
 		t.Fatalf("after dropping all trees: cat=%+v want empty at seq=%d", cat, db.committed.Load().Seq())
 	}
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		_, err := tx.CreateTree("fresh-tier0", TreeConfig{})
 		return err
 	}); err != nil {
@@ -374,7 +375,7 @@ func TestCatalogTierTransitionsChurnAndMaintenance(t *testing.T) {
 	}
 	defer func() { _ = sliceDB.Close() }()
 	for _, dropIdx := range []int{0, 3, 5, 1, 2, 4} {
-		if err := sliceDB.Update(func(tx *Tx) error {
+		if err := sliceDB.Update(context.Background(), func(tx *Tx) error {
 			return tx.DropTree(fmt.Sprintf("s-%d", dropIdx))
 		}); err != nil {
 			t.Fatal(err)
@@ -416,7 +417,7 @@ func TestCatalogDirtyRegistryRollbackDoesNotPolluteCache(t *testing.T) {
 	}
 
 	boom := errors.New("abort closure")
-	err = db.Update(func(tx *Tx) error {
+	err = db.Update(context.Background(), func(tx *Tx) error {
 		// Dirty tx.reg() first via CreateTree, then resolve cold existing tree "t-05", then abort.
 		if _, err := tx.CreateTree("uncommitted-tree", TreeConfig{SuffixWidth: 4}); err != nil {
 			return err
@@ -469,7 +470,7 @@ func TestCatalogUpdateScopedParallelFoldAndOutOfScopeReads(t *testing.T) {
 	holdWg.Add(1)
 	go func() {
 		defer holdWg.Done()
-		if err := db.Update(func(tx *Tx) error {
+		if err := db.Update(context.Background(), func(tx *Tx) error {
 			close(holdEntered)
 			<-holdRelease
 			tr, err := tx.Tree("t-63")
@@ -497,7 +498,7 @@ func TestCatalogUpdateScopedParallelFoldAndOutOfScopeReads(t *testing.T) {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		errs[0] = db.UpdateScoped([]string{"t-00", "sc-empty", "sc-data", "sc-transient"}, func(tx *Tx) error {
+		errs[0] = db.UpdateScoped(context.Background(), []string{"t-00", "sc-empty", "sc-data", "sc-transient"}, func(tx *Tx) error {
 			for _, roName := range []string{"t-01", "t-02"} {
 				ro, err := tx.Tree(roName)
 				if err != nil {
@@ -540,7 +541,7 @@ func TestCatalogUpdateScopedParallelFoldAndOutOfScopeReads(t *testing.T) {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		errs[1] = db.UpdateScoped([]string{"t-01"}, func(tx *Tx) error {
+		errs[1] = db.UpdateScoped(context.Background(), []string{"t-01"}, func(tx *Tx) error {
 			t1, err := tx.Tree("t-01")
 			if err != nil {
 				return err
@@ -554,7 +555,7 @@ func TestCatalogUpdateScopedParallelFoldAndOutOfScopeReads(t *testing.T) {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		errs[2] = db.UpdateScoped([]string{"t-02"}, func(tx *Tx) error {
+		errs[2] = db.UpdateScoped(context.Background(), []string{"t-02"}, func(tx *Tx) error {
 			return tx.DropTree("t-02")
 		})
 	}()
@@ -567,7 +568,7 @@ func TestCatalogUpdateScopedParallelFoldAndOutOfScopeReads(t *testing.T) {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		errs[3] = db.UpdateScoped([]string{"t-03", "t-05"}, func(tx *Tx) error {
+		errs[3] = db.UpdateScoped(context.Background(), []string{"t-03", "t-05"}, func(tx *Tx) error {
 			for _, roName := range []string{"t-01", "t-02"} {
 				ro, err := tx.Tree(roName)
 				if err != nil {
@@ -600,7 +601,7 @@ func TestCatalogUpdateScopedParallelFoldAndOutOfScopeReads(t *testing.T) {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		errs[4] = db.UpdateScoped([]string{"t-04"}, func(tx *Tx) error {
+		errs[4] = db.UpdateScoped(context.Background(), []string{"t-04"}, func(tx *Tx) error {
 			t4, err := tx.Tree("t-04")
 			if err != nil {
 				return err
@@ -685,7 +686,7 @@ func TestCatalogUpdateScopedParallelFoldAndOutOfScopeReads(t *testing.T) {
 	holdWg.Add(1)
 	go func() {
 		defer holdWg.Done()
-		if err := db.Update(func(tx *Tx) error {
+		if err := db.Update(context.Background(), func(tx *Tx) error {
 			close(hold2Entered)
 			<-hold2Release
 			return errGateAbort
@@ -700,7 +701,7 @@ func TestCatalogUpdateScopedParallelFoldAndOutOfScopeReads(t *testing.T) {
 	wg2.Add(1)
 	go func() {
 		defer wg2.Done()
-		g0Err = db.UpdateScoped([]string{"t-10", "t-11"}, func(tx *Tx) error {
+		g0Err = db.UpdateScoped(context.Background(), []string{"t-10", "t-11"}, func(tx *Tx) error {
 			tr10, err := tx.Tree("t-10")
 			if err != nil {
 				return err
@@ -715,7 +716,7 @@ func TestCatalogUpdateScopedParallelFoldAndOutOfScopeReads(t *testing.T) {
 	wg2.Add(1)
 	go func() {
 		defer wg2.Done()
-		g1Err = db.UpdateScoped([]string{"t-12"}, func(tx *Tx) error {
+		g1Err = db.UpdateScoped(context.Background(), []string{"t-12"}, func(tx *Tx) error {
 			for _, roName := range []string{"t-10", "t-11"} {
 				ro, err := tx.Tree(roName)
 				if err != nil {
@@ -764,7 +765,7 @@ func TestCatalogUpdateScopedParallelFoldAndOutOfScopeReads(t *testing.T) {
 	holdWg.Add(1)
 	go func() {
 		defer holdWg.Done()
-		if err := db.Update(func(tx *Tx) error {
+		if err := db.Update(context.Background(), func(tx *Tx) error {
 			close(hold3Entered)
 			<-hold3Release
 			return errGateAbort
@@ -782,7 +783,7 @@ func TestCatalogUpdateScopedParallelFoldAndOutOfScopeReads(t *testing.T) {
 		wg3.Add(1)
 		go func(g int, name string) {
 			defer wg3.Done()
-			bulkErrs[g] = db.UpdateScoped([]string{name}, func(tx *Tx) error {
+			bulkErrs[g] = db.UpdateScoped(context.Background(), []string{name}, func(tx *Tx) error {
 				tr, err := tx.CreateTree(name, TreeConfig{})
 				if err != nil {
 					return err
@@ -844,7 +845,7 @@ func TestCatalogCoBatchedPartialSavepointRollback(t *testing.T) {
 					holdWg.Add(1)
 					go func() {
 						defer holdWg.Done()
-						_ = db.Update(func(tx *Tx) error {
+						_ = db.Update(context.Background(), func(tx *Tx) error {
 							close(holdEntered)
 							<-holdRelease
 							return errGate
@@ -861,9 +862,9 @@ func TestCatalogCoBatchedPartialSavepointRollback(t *testing.T) {
 					scope := []string{"t-00", "t-01", "t-02", "t-temp"}
 					runClosure := func(s []string, fn func(*Tx) error) error {
 						if scoped {
-							return db.UpdateScoped(s, fn)
+							return db.UpdateScoped(context.Background(), s, fn)
 						}
-						return db.Update(fn)
+						return db.Update(context.Background(), fn)
 					}
 
 					var wg sync.WaitGroup
@@ -931,7 +932,7 @@ func TestCatalogCoBatchedPartialSavepointRollback(t *testing.T) {
 						wg.Add(1)
 						go func() {
 							defer wg.Done()
-							errOther = db.UpdateScoped([]string{"t-10"}, func(tx *Tx) error {
+							errOther = db.UpdateScoped(context.Background(), []string{"t-10"}, func(tx *Tx) error {
 								tr10, err := tx.Tree("t-10")
 								if err != nil {
 									return err
@@ -1075,7 +1076,7 @@ func TestCatalogConcurrentPublishAndLaggingSnapshotMonotonicity(t *testing.T) {
 	}
 	defer func() { _ = sn.Close() }()
 
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.Tree("ct-000")
 		if err != nil {
 			return err
@@ -1154,7 +1155,7 @@ func TestCatalogConcurrentPublishAndLaggingSnapshotMonotonicity(t *testing.T) {
 	for step := 0; step < 60; step++ {
 		idx := (step * 11) % nTrees
 		name := fmt.Sprintf("ct-%03d", idx)
-		if err := db.Update(func(tx *Tx) error {
+		if err := db.Update(context.Background(), func(tx *Tx) error {
 			tr, err := tx.Tree(name)
 			if err != nil {
 				return err
@@ -1208,7 +1209,7 @@ func TestPropCatalogStatefulDifferential(t *testing.T) {
 			case 0: // Create batch (1..12 trees, rapidly crossing 1 and 32 boundaries)
 				n := rapid.IntRange(1, 12).Draw(rt, "nCreate")
 				startIdx := rapid.IntRange(0, len(pool)-1).Draw(rt, "startIdx")
-				if err := db.Update(func(tx *Tx) error {
+				if err := db.Update(context.Background(), func(tx *Tx) error {
 					for j := 0; j < n; j++ {
 						name := pool[(startIdx+j)%len(pool)]
 						if _, exists := model[name]; exists {
@@ -1246,7 +1247,7 @@ func TestPropCatalogStatefulDifferential(t *testing.T) {
 				live := slices.Sorted(maps.Keys(model))
 				n := min(len(live), rapid.IntRange(1, 6).Draw(rt, "nMut"))
 				base := rapid.IntRange(0, len(live)-1).Draw(rt, "mutBase")
-				if err := db.Update(func(tx *Tx) error {
+				if err := db.Update(context.Background(), func(tx *Tx) error {
 					for j := 0; j < n; j++ {
 						name := live[(base+j)%len(live)]
 						tr, err := tx.Tree(name)
@@ -1272,7 +1273,7 @@ func TestPropCatalogStatefulDifferential(t *testing.T) {
 				live := slices.Sorted(maps.Keys(model))
 				n := min(len(live), rapid.IntRange(1, 4).Draw(rt, "nDrop"))
 				recreateFirst := rapid.Bool().Draw(rt, "recreateFirst")
-				if err := db.Update(func(tx *Tx) error {
+				if err := db.Update(context.Background(), func(tx *Tx) error {
 					for j := 0; j < n; j++ {
 						name := live[j]
 						if err := tx.DropTree(name); err != nil {
@@ -1310,7 +1311,7 @@ func TestPropCatalogStatefulDifferential(t *testing.T) {
 				wg.Add(2)
 				go func() {
 					defer wg.Done()
-					errA = db.UpdateScoped([]string{a}, func(tx *Tx) error {
+					errA = db.UpdateScoped(context.Background(), []string{a}, func(tx *Tx) error {
 						if _, err := tx.Tree(bName); err != nil {
 							return err
 						}
@@ -1323,7 +1324,7 @@ func TestPropCatalogStatefulDifferential(t *testing.T) {
 				}()
 				go func() {
 					defer wg.Done()
-					errB = db.UpdateScoped([]string{bName}, func(tx *Tx) error {
+					errB = db.UpdateScoped(context.Background(), []string{bName}, func(tx *Tx) error {
 						if _, err := tx.Tree(a); err != nil {
 							return err
 						}
@@ -1344,7 +1345,7 @@ func TestPropCatalogStatefulDifferential(t *testing.T) {
 			case 4: // Rolled-back Update (leaves model and catalog untainted)
 				saved := cloneModel()
 				sentinel := errors.New("prop-abort")
-				err := db.Update(func(tx *Tx) error {
+				err := db.Update(context.Background(), func(tx *Tx) error {
 					if _, err := tx.CreateTree("temp-abort", TreeConfig{}); err != nil && !errors.Is(err, ErrTreeExists) {
 						return err
 					}
@@ -1364,13 +1365,13 @@ func TestPropCatalogStatefulDifferential(t *testing.T) {
 				model = saved
 
 			case 5: // SweepLeaked / DefragStep / CompactStep
-				if _, err := db.SweepLeaked(); err != nil {
+				if _, err := db.SweepLeaked(context.Background()); err != nil {
 					rt.Fatal(err)
 				}
-				if _, err := db.DefragStep(4); err != nil {
+				if _, err := db.DefragStep(context.Background(), 4); err != nil {
 					rt.Fatal(err)
 				}
-				if _, err := db.CompactStep(16); err != nil {
+				if _, err := db.CompactStep(context.Background(), 16); err != nil {
 					rt.Fatal(err)
 				}
 

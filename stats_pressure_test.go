@@ -2,6 +2,7 @@ package pando
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"path/filepath"
 	"testing"
@@ -21,7 +22,7 @@ func TestWriteWaitersCountBlockedCallers(t *testing.T) {
 	queued := cap(db.writeq)
 	results := make(chan error, queued+1)
 	for i := 0; i < queued; i++ {
-		go func() { results <- db.Update(func(*Tx) error { return nil }) }()
+		go func() { results <- db.Update(context.Background(), func(*Tx) error { return nil }) }()
 	}
 	deadline := time.Now().Add(10 * time.Second)
 	for db.Stats().WriteBacklog < uint64(queued)+1 {
@@ -33,7 +34,7 @@ func TestWriteWaitersCountBlockedCallers(t *testing.T) {
 	if st := db.Stats(); st.WriteWaiters != 0 {
 		t.Fatalf("a full queue with no further caller shows %d waiters", st.WriteWaiters)
 	}
-	go func() { results <- db.Update(func(*Tx) error { return nil }) }()
+	go func() { results <- db.Update(context.Background(), func(*Tx) error { return nil }) }()
 	for db.Stats().WriteWaiters < 1 {
 		if time.Now().After(deadline) {
 			t.Fatal("the caller past the queue's capacity never became a waiter")
@@ -61,7 +62,7 @@ func TestWriteWaitersCountBlockedCallers(t *testing.T) {
 func TestUpdatesCountEveryClosureOfAPartitionedBatch(t *testing.T) {
 	db, _ := openTemp(t, Options{})
 	defer db.Close()
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		for _, n := range []string{"a", "b"} {
 			if _, err := tx.CreateTree(n, TreeConfig{}); err != nil {
 				return err
@@ -75,7 +76,7 @@ func TestUpdatesCountEveryClosureOfAPartitionedBatch(t *testing.T) {
 		before := db.Stats().Updates
 		scoped := func(name string) func() error {
 			return func() error {
-				return db.UpdateScoped([]string{name}, func(tx *Tx) error {
+				return db.UpdateScoped(context.Background(), []string{name}, func(tx *Tx) error {
 					tr, err := tx.Tree(name)
 					if err != nil {
 						return err
@@ -115,7 +116,7 @@ func TestReclaimBacklogUnitsAreTheLogsListedUnits(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer sn.Close()
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.Tree("t0")
 		if err != nil {
 			return err
@@ -152,7 +153,7 @@ func TestWriteSlotsBoundTheBacklog(t *testing.T) {
 	slots := int(db.Stats().WriteSlots)
 	results := make(chan error, slots)
 	for i := 0; i < slots; i++ {
-		go func() { results <- db.Update(func(*Tx) error { return nil }) }()
+		go func() { results <- db.Update(context.Background(), func(*Tx) error { return nil }) }()
 	}
 	deadline := time.Now().Add(10 * time.Second)
 	for db.Stats().WriteBacklog < uint64(slots)+1 {
@@ -194,7 +195,7 @@ func TestWritePressureIsStatsWithoutTheMaps(t *testing.T) {
 	slots := cap(db.writeq)
 	results := make(chan error, slots+1)
 	for i := 0; i < slots+1; i++ {
-		go func() { results <- db.Update(func(*Tx) error { return nil }) }()
+		go func() { results <- db.Update(context.Background(), func(*Tx) error { return nil }) }()
 	}
 	deadline := time.Now().Add(10 * time.Second)
 	for db.WritePressure().Waiters < 1 {
@@ -241,7 +242,7 @@ func TestFrontierAndBoundUnits(t *testing.T) {
 	if s0.MaxSizeUnits != (1<<26)/4096 || s0.FrontierUnits != db.p.Meta().HighWater || s0.FrontierUnits == 0 {
 		t.Fatalf("fresh: frontier %d, bound %d; want the published frontier and %d", s0.FrontierUnits, s0.MaxSizeUnits, (1<<26)/4096)
 	}
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.CreateTree("t", TreeConfig{})
 		if err != nil {
 			return err
@@ -278,7 +279,7 @@ func TestFrontierAndBoundUnits(t *testing.T) {
 func TestStatsRacesAPublishingCommit(t *testing.T) {
 	db, _ := openTemp(t, Options{})
 	defer db.Close()
-	if err := db.Update(func(tx *Tx) error { _, err := tx.CreateTree("t", TreeConfig{}); return err }); err != nil {
+	if err := db.Update(context.Background(), func(tx *Tx) error { _, err := tx.CreateTree("t", TreeConfig{}); return err }); err != nil {
 		t.Fatal(err)
 	}
 	stop := make(chan struct{})
@@ -301,7 +302,7 @@ func TestStatsRacesAPublishingCommit(t *testing.T) {
 		}
 	}()
 	for i := 0; i < 100; i++ {
-		if err := db.Update(func(tx *Tx) error {
+		if err := db.Update(context.Background(), func(tx *Tx) error {
 			tr, err := tx.Tree("t")
 			if err != nil {
 				return err
@@ -338,7 +339,7 @@ func TestApplyingBatchIsAtMostTheSlots(t *testing.T) {
 	results := make(chan error, slots+1)
 	// The first queued closure holds the next batch open once it runs.
 	go func() {
-		results <- db.Update(func(*Tx) error {
+		results <- db.Update(context.Background(), func(*Tx) error {
 			close(entered)
 			<-hold
 			return nil
@@ -352,7 +353,7 @@ func TestApplyingBatchIsAtMostTheSlots(t *testing.T) {
 		time.Sleep(time.Millisecond)
 	}
 	for i := 1; i < slots+1; i++ {
-		go func() { results <- db.Update(func(*Tx) error { return nil }) }()
+		go func() { results <- db.Update(context.Background(), func(*Tx) error { return nil }) }()
 	}
 	for db.Stats().WriteWaiters < 1 {
 		if time.Now().After(deadline) {
@@ -386,12 +387,12 @@ func TestApplyingBatchIsAtMostTheSlots(t *testing.T) {
 func TestFrontierIsThePublishedState(t *testing.T) {
 	db, _ := openTemp(t, Options{})
 	defer db.Close()
-	if err := db.Update(func(tx *Tx) error { _, err := tx.CreateTree("t", TreeConfig{}); return err }); err != nil {
+	if err := db.Update(context.Background(), func(tx *Tx) error { _, err := tx.CreateTree("t", TreeConfig{}); return err }); err != nil {
 		t.Fatal(err)
 	}
 	before := db.Stats().FrontierUnits
 	var inside, live uint64
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.Tree("t")
 		if err != nil {
 			return err

@@ -3,6 +3,7 @@
 package pando_test
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -99,7 +100,7 @@ func TestDSTCloneCrash(t *testing.T) {
 							// own goroutine: the image must hold none of them.
 							go func() {
 								for i := 0; i < after; i++ {
-									if err := db.Update(func(tx *pando.Tx) error {
+									if err := db.Update(context.Background(), func(tx *pando.Tx) error {
 										tr, err := tx.Tree("t")
 										if err != nil {
 											return err
@@ -111,7 +112,7 @@ func TestDSTCloneCrash(t *testing.T) {
 								}
 							}()
 							progress.Store(1)
-							if err := snap.CloneTo(clonePath); err != nil {
+							if err := snap.CloneTo(context.Background(), clonePath); err != nil {
 								return
 							}
 							progress.Store(2)
@@ -166,7 +167,7 @@ func TestDSTCloneCrash(t *testing.T) {
 							if err != nil {
 								t.Fatal(err)
 							}
-							if err := snap.CloneTo(clonePath); err != nil {
+							if err := snap.CloneTo(context.Background(), clonePath); err != nil {
 								t.Fatalf("the clone after a crashed clone (%d temporaries left): %v", len(left), err)
 							}
 							snap.Close()

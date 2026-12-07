@@ -184,7 +184,18 @@ func (c *Cursor) ReleasePages() {
 func (c *Cursor) Valid() bool { return c.valid && c.gen == c.t.gen }
 
 // Err returns the error that invalidated the cursor, if any.
-func (c *Cursor) Err() error { return c.err }
+func (c *Cursor) Err() error {
+	if c.err != nil {
+		return c.err
+	}
+	if c.t != nil && c.gen != c.t.gen {
+		if (c.gen^c.t.gen)&^genPoisonBit != 0 {
+			return ErrCursorInvalidated
+		}
+		return c.t.errPoisoned()
+	}
+	return nil
+}
 
 // Key returns the current entry's full key, valid until the next
 // positioning call.
@@ -218,7 +229,7 @@ func (c *Cursor) Value() ([]byte, error) {
 
 func (c *Cursor) valueSlow() ([]byte, error) {
 	if !c.Valid() {
-		return nil, c.err
+		return nil, c.Err()
 	}
 	e := &c.ents[c.idx]
 	return c.t.extent(e.ve.Page, e.ve.Len)

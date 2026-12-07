@@ -1,6 +1,7 @@
 package pando
 
 import (
+	"context"
 	"errors"
 	"fmt"
 
@@ -14,11 +15,19 @@ import (
 // by Tx.DropTreeLenient, Snapshot.CloneTo sparse holes, or quarantined
 // retired-page-log recovery — back to the free pool. Returns the number of
 // reclaimed units, or ErrCorrupt if any reachable page fails verification.
-func (db *DB) SweepLeaked() (int, error) {
+//
+// ctx is honored before execution begins (with ErrClosed, ErrFaulted, and
+// ErrReadOnly taking precedence) and during the read-only reachability mark
+// phase (rolling back with zero side effects on cancellation). Once retirement
+// mutations begin, SweepLeaked waits for the batch outcome.
+func (db *DB) SweepLeaked(ctx context.Context) (int, error) {
+	if ctx != nil && ctx.Done() == nil {
+		ctx = nil
+	}
 	swept := 0
 	var oldestMarked uint64
-	err := db.Update(func(tx *Tx) error {
-		mark, oldest, err := db.markAcquirable()
+	err := db.Update(ctx, func(tx *Tx) error {
+		mark, oldest, err := db.markAcquirable(ctx)
 		if err != nil {
 			return err
 		}
@@ -80,7 +89,12 @@ func (m *markSet) has(id node.UnitID) bool {
 // markAcquirable marks every page reachable from every acquirable
 // state, plus the meta region, and reports the oldest marked state's
 // commit seq.
-func (db *DB) markAcquirable() (*markSet, uint64, error) {
+func (db *DB) markAcquirable(ctx context.Context) (*markSet, uint64, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, 0, err
+		}
+	}
 	mark := newMarkSet(db.p.HighWater())
 	mark.run(0, int(db.p.MetaUnitCount()))
 	states, err := db.p.MaintStates()
@@ -93,6 +107,11 @@ func (db *DB) markAcquirable() (*markSet, uint64, error) {
 		verify: db.committed.Load().ScrubFrame,
 	}
 	for i, m := range states {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return nil, 0, err
+			}
+		}
 		if m.Seq < oldest {
 			oldest = m.Seq
 		}
@@ -109,7 +128,7 @@ func (db *DB) markAcquirable() (*markSet, uint64, error) {
 		if dup {
 			continue
 		}
-		if err := db.walkReach(node.UnitID(m.Root), db.p, &rw); err != nil {
+		if err := db.walkReach(ctx, node.UnitID(m.Root), db.p, &rw); err != nil {
 			return nil, 0, err
 		}
 	}
@@ -123,6 +142,7 @@ type reachWalk struct {
 
 	db       *DB
 	r        tree.PageReader
+	ctx      context.Context
 	regCfg   node.Config
 	regLeaf  tree.Leaf
 	reg      tree.Tree
@@ -184,6 +204,12 @@ func (w *reachWalk) onRegLeaf(id node.UnitID, b []byte) {
 	if w.fault != nil {
 		return
 	}
+	if w.ctx != nil {
+		if err := w.ctx.Err(); err != nil {
+			w.latch(err)
+			return
+		}
+	}
 	w.raws = w.raws[:0]
 	w.extFault = false
 	if derr := w.regLeaf.DecodeAll(&w.regCfg, b, &w.kb, w.regEntryFn); derr != nil {
@@ -195,13 +221,19 @@ func (w *reachWalk) onRegLeaf(id node.UnitID, b []byte) {
 		return
 	}
 	for _, raw := range w.raws {
+		if w.ctx != nil {
+			if err := w.ctx.Err(); err != nil {
+				w.latch(err)
+				return
+			}
+		}
 		ent, rec, serr := w.db.serveRecord(raw)
 		if serr != nil {
 			w.latch(serr)
 			return
 		}
 		ent.reader(&w.tr, rec.Root, w.r)
-		if terr := w.tr.ReachRecords(w.frameFn, w.runFn, nil, nil); terr != nil {
+		if terr := w.tr.ReachRecordsContext(w.ctx, w.frameFn, w.runFn, nil, nil); terr != nil {
 			w.latch(terr)
 			return
 		}
@@ -214,11 +246,20 @@ func (w *reachWalk) onRegLeaf(id node.UnitID, b []byte) {
 // walkReach marks every unit the state rooted at root reaches through
 // r in a single structural pass over the registry and every named tree:
 // each registry leaf is verified and decoded whole before any of its
-// records are served, and the first verification, structural, or
-// record-decode fault aborts the walk.
-func (db *DB) walkReach(root node.UnitID, r tree.PageReader, w *reachWalk) error {
+// records are served, and the first verification, structural,
+// record-decode, or cancellation error aborts the walk.
+func (db *DB) walkReach(ctx context.Context, root node.UnitID, r tree.PageReader, w *reachWalk) error {
+	if ctx != nil && ctx.Done() == nil {
+		ctx = nil
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
 	w.db = db
 	w.r = r
+	w.ctx = ctx
 	w.fault = nil
 	if w.regLeaf == nil {
 		w.regLeaf = db.regLeaf
@@ -229,7 +270,7 @@ func (db *DB) walkReach(root node.UnitID, r tree.PageReader, w *reachWalk) error
 		w.regEntryFn = w.onRegEntry
 	}
 	db.resetRegistry(&w.reg, root, r, nil)
-	err := w.reg.ReachRecords(w.frameFn, w.runFn, w.regLeafFn, nil)
+	err := w.reg.ReachRecordsContext(ctx, w.frameFn, w.runFn, w.regLeafFn, nil)
 	if w.fault != nil {
 		return w.fault
 	}
@@ -246,20 +287,43 @@ type ScrubFault struct {
 type ScrubReport struct {
 	Units  int          // total 4 KiB node units verified (multi-unit nodes count their full run)
 	Runs   int          // total overflow extent runs verified
-	Faults []ScrubFault // integrity or structural faults discovered; check len(Faults) even when err == nil
+	Faults []ScrubFault // all integrity or structural faults discovered across the store
 }
 
 // Scrub re-verifies the checksum or AEAD authentication tag and structural
 // validity of every node and overflow run reachable from the current committed
 // state, bypassing verification caches.
 //
-// Important: Scrub returns (rep, nil) even when tree pages or non-root registry
-// pages are corrupt; always check len(rep.Faults) > 0 in addition to err != nil.
-// A non-nil err is returned only when the read view cannot be acquired (such
-// as ErrClosed, ErrFaulted, or ErrReadersFull) or when the registry root
-// itself cannot be verified.
-func (db *DB) Scrub() (ScrubReport, error) {
+// Scrub walks the entire database to collect every reachable fault into
+// rep.Faults rather than stopping at the first corrupt tree or non-root
+// registry page. If any fault is found, Scrub returns both the complete rep
+// and a non-nil error wrapping ErrCorrupt (plus ErrDigest and/or ErrStructure
+// matching the discovered fault kinds). Only a clean scrub returns (rep, nil).
+//
+// ctx is honored on entry (with ErrClosed and ErrFaulted taking precedence)
+// and across visited frames, sidecars, extent runs, and trees. On cancellation,
+// Scrub stops promptly and returns the partial rep verified so far together
+// with ctx.Err() (without adding ctx.Err() to rep.Faults or wrapping it in
+// ErrCorrupt).
+func (db *DB) Scrub(ctx context.Context) (ScrubReport, error) {
 	var rep ScrubReport
+	if ctx != nil && ctx.Done() == nil {
+		ctx = nil
+	}
+	if ctx != nil {
+		if cerr := ctx.Err(); cerr != nil {
+			mu, _, ok := db.gate.enter()
+			if !ok {
+				return rep, ErrClosed
+			}
+			faulted := db.p.Faulted()
+			db.gate.exit(mu)
+			if faulted != nil {
+				return rep, translateErr(faulted)
+			}
+			return rep, cerr
+		}
+	}
 	err := db.View(func(tx *Tx) error {
 		reg := tx.reg()
 		snap, ok := tx.r.(*pager.Snap)
@@ -303,12 +367,16 @@ func (db *DB) Scrub() (ScrubReport, error) {
 			rep.Faults = append(rep.Faults, ScrubFault{Page: uint64(id), Err: err})
 			return true
 		}
-		scrubTree := func(t *tree.Tree) {
-			err := t.ScrubRecords(verify, verifyRun, nil, unreadable)
+		scrubTree := func(t *tree.Tree) error {
+			err := t.ScrubRecordsContext(ctx, verify, verifyRun, nil, unreadable)
+			if isCtxErr(ctx, err) {
+				return err
+			}
 			if err != nil && !errors.Is(err, tree.ErrRootRejected) {
 				chargeEncryptedDigest(t.FrameUnits(), err)
 				rep.Faults = append(rep.Faults, ScrubFault{Page: uint64(t.Root()), Err: err})
 			}
+			return nil
 		}
 		regLeaf := db.regLeaf
 		regCfg := db.regCfg
@@ -320,7 +388,9 @@ func (db *DB) Scrub() (ScrubReport, error) {
 		}
 		var records []record
 		var rootErr error
-		err := reg.ScrubRecords(
+		var cancelErr error
+		err := reg.ScrubRecordsContext(
+			ctx,
 			func(id node.UnitID, units int) error {
 				if err := verify(id, units); err != nil {
 					rep.Faults[len(rep.Faults)-1] = ScrubFault{Page: uint64(id), Err: fmt.Errorf("registry page %d: its records unverified, none served, nothing under it reached: %w", id, err)}
@@ -330,6 +400,15 @@ func (db *DB) Scrub() (ScrubReport, error) {
 			},
 			verifyRun,
 			func(id node.UnitID, b []byte) {
+				if cancelErr != nil {
+					return
+				}
+				if ctx != nil {
+					if cerr := ctx.Err(); cerr != nil {
+						cancelErr = cerr
+						return
+					}
+				}
 				clear(records)
 				records = records[:0]
 				if err := regLeaf.DecodeAll(&regCfg, b, &kb, func(k, v []byte, ke *node.KeyExtentRef, ve *node.ExtentRef) {
@@ -343,6 +422,12 @@ func (db *DB) Scrub() (ScrubReport, error) {
 					return
 				}
 				for _, r := range records {
+					if ctx != nil {
+						if cerr := ctx.Err(); cerr != nil {
+							cancelErr = cerr
+							return
+						}
+					}
 					if r.ext {
 						rep.Faults = append(rep.Faults, ScrubFault{Err: fmt.Errorf("tree %q: %w: registry record carried as an extent", r.name, tree.ErrCorrupt)})
 						continue
@@ -353,7 +438,10 @@ func (db *DB) Scrub() (ScrubReport, error) {
 						continue
 					}
 					ent.reader(scrubT, rec.Root, tx.r)
-					scrubTree(scrubT)
+					if cerr := scrubTree(scrubT); cerr != nil {
+						cancelErr = cerr
+						return
+					}
 				}
 			},
 			func(id node.UnitID, err error) bool {
@@ -362,6 +450,12 @@ func (db *DB) Scrub() (ScrubReport, error) {
 				return true
 			},
 		)
+		if cancelErr != nil {
+			return cancelErr
+		}
+		if isCtxErr(ctx, err) {
+			return err
+		}
 		if err != nil {
 			if !errors.Is(err, tree.ErrRootRejected) {
 				if encrypted && errors.Is(err, pager.ErrPageDigest) {
@@ -383,5 +477,53 @@ func (db *DB) Scrub() (ScrubReport, error) {
 	for i := range rep.Faults {
 		rep.Faults[i].Err = translateErr(rep.Faults[i].Err)
 	}
-	return rep, translateErr(err)
+	if err != nil {
+		return rep, translateErr(err)
+	}
+	if len(rep.Faults) > 0 {
+		return rep, scrubFaultsErr(rep.Faults)
+	}
+	return rep, nil
+}
+
+func scrubFaultsErr(faults []ScrubFault) error {
+	if len(faults) == 1 {
+		return faults[0].Err
+	}
+	first := faults[0].Err
+	hasDigest := errors.Is(first, ErrDigest)
+	hasStruct := errors.Is(first, ErrStructure)
+	var extra error
+	for _, f := range faults[1:] {
+		if !hasDigest && errors.Is(f.Err, ErrDigest) {
+			extra = f.Err
+			break
+		}
+		if !hasStruct && errors.Is(f.Err, ErrStructure) {
+			extra = f.Err
+			break
+		}
+	}
+	if extra != nil {
+		return fmt.Errorf("pando: scrub found %d faults: %w; %w", len(faults), first, extra)
+	}
+	return fmt.Errorf("pando: scrub found %d faults: %w", len(faults), first)
+}
+
+func isCtxErr(ctx context.Context, err error) bool {
+	if ctx == nil || err == nil {
+		return false
+	}
+	cerr := ctx.Err()
+	if cerr == nil {
+		return false
+	}
+	if errors.Is(err, cerr) {
+		return true
+	}
+	if (errors.Is(cerr, context.Canceled) && errors.Is(err, context.Canceled)) ||
+		(errors.Is(cerr, context.DeadlineExceeded) && errors.Is(err, context.DeadlineExceeded)) {
+		return true
+	}
+	return err.Error() == cerr.Error() && !errors.Is(err, node.ErrCorrupt) && !errors.Is(err, tree.ErrRootRejected)
 }

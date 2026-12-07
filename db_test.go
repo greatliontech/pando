@@ -2,6 +2,7 @@ package pando
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -38,7 +39,7 @@ func openTemp(t *testing.T, opt Options) (*DB, string) {
 // of them.
 func TestReopenDurability(t *testing.T) {
 	db, path := openTemp(t, Options{})
-	err := db.Update(func(tx *Tx) error {
+	err := db.Update(context.Background(), func(tx *Tx) error {
 		records, err := tx.CreateTree("records", TreeConfig{})
 		if err != nil {
 			return err
@@ -59,7 +60,7 @@ func TestReopenDurability(t *testing.T) {
 	}
 	// A big value through the overflow path, in its own commit.
 	big := bytes.Repeat([]byte{0xc3}, 3*4096+17)
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		records, err := tx.Tree("records")
 		if err != nil {
 			return err
@@ -111,7 +112,7 @@ func TestReopenDurability(t *testing.T) {
 func TestGroupCommitConcurrency(t *testing.T) {
 	db, _ := openTemp(t, Options{})
 	defer db.Close()
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		_, err := tx.CreateTree("t", TreeConfig{})
 		return err
 	}); err != nil {
@@ -152,7 +153,7 @@ func TestGroupCommitConcurrency(t *testing.T) {
 			for i := 0; i < per; i++ {
 				k := []byte(fmt.Sprintf("w%d-%04d", w, i))
 				pair := []byte(fmt.Sprintf("%d-%d", w, i))
-				if err := db.Update(func(tx *Tx) error {
+				if err := db.Update(context.Background(), func(tx *Tx) error {
 					tr, err := tx.Tree("t")
 					if err != nil {
 						return err
@@ -215,7 +216,7 @@ func TestGroupCommitConcurrency(t *testing.T) {
 func TestFailureIsolation(t *testing.T) {
 	db, _ := openTemp(t, Options{})
 	defer db.Close()
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.CreateTree("t", TreeConfig{})
 		if err != nil {
 			return err
@@ -225,7 +226,7 @@ func TestFailureIsolation(t *testing.T) {
 		t.Fatal(err)
 	}
 	boom := errors.New("boom")
-	err := db.Update(func(tx *Tx) error {
+	err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.Tree("t")
 		if err != nil {
 			return err
@@ -257,7 +258,7 @@ func TestFailureIsolation(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The database remains fully usable.
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.Tree("t")
 		if err != nil {
 			return err
@@ -273,7 +274,7 @@ func TestFailureIsolation(t *testing.T) {
 func TestUpdatePanicRollsBack(t *testing.T) {
 	db, _ := openTemp(t, Options{})
 	defer db.Close()
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.CreateTree("t", TreeConfig{})
 		if err != nil {
 			return err
@@ -288,7 +289,7 @@ func TestUpdatePanicRollsBack(t *testing.T) {
 				t.Fatal("panic did not propagate")
 			}
 		}()
-		_ = db.Update(func(tx *Tx) error {
+		_ = db.Update(context.Background(), func(tx *Tx) error {
 			tr, _ := tx.Tree("t")
 			_ = tr.Put([]byte("k"), []byte("v2"))
 			panic("closure exploded")
@@ -312,13 +313,13 @@ func TestUpdatePanicRollsBack(t *testing.T) {
 // create, read-only refusal, closed database.
 func TestTxAPIErrors(t *testing.T) {
 	db, _ := openTemp(t, Options{})
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		_, err := tx.CreateTree("t", TreeConfig{})
 		return err
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		_, err := tx.CreateTree("t", TreeConfig{})
 		if !errors.Is(err, ErrTreeExists) {
 			return fmt.Errorf("duplicate create: %v", err)
@@ -351,7 +352,7 @@ func TestTxAPIErrors(t *testing.T) {
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.Update(func(tx *Tx) error { return nil }); !errors.Is(err, ErrClosed) {
+	if err := db.Update(context.Background(), func(tx *Tx) error { return nil }); !errors.Is(err, ErrClosed) {
 		t.Fatalf("update after close: %v", err)
 	}
 }
@@ -362,7 +363,7 @@ func TestTxAPIErrors(t *testing.T) {
 func TestPublicCursor(t *testing.T) {
 	db, _ := openTemp(t, Options{})
 	defer db.Close()
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		plain, err := tx.CreateTree("plain", TreeConfig{})
 		if err != nil {
 			return err
@@ -509,7 +510,7 @@ func TestPinSnapRevalidates(t *testing.T) {
 func TestViewReleasesPin(t *testing.T) {
 	db, _ := openTemp(t, Options{})
 	defer db.Close()
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.CreateTree("t", TreeConfig{})
 		if err != nil {
 			return err
@@ -548,7 +549,7 @@ func TestReuseUnderLoad(t *testing.T) {
 	}
 	var midSize int64
 	for round := 0; round < 30; round++ {
-		if err := db.Update(func(tx *Tx) error {
+		if err := db.Update(context.Background(), func(tx *Tx) error {
 			tr, err := tx.CreateTree("churn", TreeConfig{})
 			if err != nil {
 				if tr, err = tx.Tree("churn"); err != nil {
@@ -619,7 +620,7 @@ func TestPinnedViewSurvivesReuse(t *testing.T) {
 	db, _ := openTemp(t, Options{})
 	defer db.Close()
 	before := map[string]string{}
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.CreateTree("t", TreeConfig{})
 		if err != nil {
 			return err
@@ -640,7 +641,7 @@ func TestPinnedViewSurvivesReuse(t *testing.T) {
 	// without this the floor starves the pool and the test would pass
 	// without exercising reuse-under-pin at all.
 	for warm := 0; warm < 3; warm++ {
-		if err := db.Update(func(tx *Tx) error {
+		if err := db.Update(context.Background(), func(tx *Tx) error {
 			tr, err := tx.Tree("t")
 			if err != nil {
 				return err
@@ -688,7 +689,7 @@ func TestPinnedViewSurvivesReuse(t *testing.T) {
 	// Churn: overwrite and delete everything, repeatedly — plenty of
 	// retirement and reuse while the View stays pinned.
 	for round := 0; round < 12; round++ {
-		if err := db.Update(func(tx *Tx) error {
+		if err := db.Update(context.Background(), func(tx *Tx) error {
 			tr, err := tx.Tree("t")
 			if err != nil {
 				return err
@@ -728,7 +729,7 @@ func TestPinnedViewSurvivesReuse(t *testing.T) {
 func TestDropTree(t *testing.T) {
 	db, path := openTemp(t, Options{})
 	big := bytes.Repeat([]byte{0xd7}, 2*4096+33)
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		doomed, err := tx.CreateTree("doomed", TreeConfig{})
 		if err != nil {
 			return err
@@ -751,7 +752,7 @@ func TestDropTree(t *testing.T) {
 		t.Fatal(err)
 	}
 	retiredBefore := db.Stats().RetiredUnits
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		return tx.DropTree("doomed")
 	}); err != nil {
 		t.Fatal(err)
@@ -784,7 +785,7 @@ func TestDropTree(t *testing.T) {
 	// The dropped pages come back: churn and watch the file not grow.
 	st0, _ := os.Stat(path)
 	for i := 0; i < 8; i++ {
-		if err := db.Update(func(tx *Tx) error {
+		if err := db.Update(context.Background(), func(tx *Tx) error {
 			keeper, err := tx.Tree("keeper")
 			if err != nil {
 				return err
@@ -819,7 +820,7 @@ func TestDropTree(t *testing.T) {
 func TestDropTreeRollback(t *testing.T) {
 	db, _ := openTemp(t, Options{})
 	defer db.Close()
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.CreateTree("t", TreeConfig{})
 		if err != nil {
 			return err
@@ -834,7 +835,7 @@ func TestDropTreeRollback(t *testing.T) {
 		t.Fatal(err)
 	}
 	boom := errors.New("boom")
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		if err := tx.DropTree("t"); err != nil {
 			return err
 		}
@@ -864,13 +865,13 @@ func TestDropTreeRollback(t *testing.T) {
 func TestDropTreeHandleDies(t *testing.T) {
 	db, _ := openTemp(t, Options{})
 	defer db.Close()
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		_, err := tx.CreateTree("t", TreeConfig{})
 		return err
 	}); err != nil {
 		t.Fatal(err)
 	}
-	err := db.Update(func(tx *Tx) error {
+	err := db.Update(context.Background(), func(tx *Tx) error {
 		h, err := tx.Tree("t")
 		if err != nil {
 			return err
@@ -901,7 +902,7 @@ func TestDropTreeHandleDies(t *testing.T) {
 // the unexported Options.vfs seam.)
 func TestAnchoredMode(t *testing.T) {
 	db, path := openTemp(t, Options{Anchored: true})
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.CreateTree("t", TreeConfig{})
 		if err != nil {
 			return err
@@ -923,10 +924,10 @@ func TestAnchoredMode(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.Checkpoint(); err != nil {
+	if err := db.Checkpoint(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.Tree("t")
 		if err != nil {
 			return err
@@ -965,7 +966,7 @@ func TestAnchoredMode(t *testing.T) {
 func TestBufferedTreePublic(t *testing.T) {
 	db, path := openTemp(t, Options{})
 	oracle := map[string]string{}
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.CreateTree("buf", TreeConfig{Branch: BranchBuffered})
 		if err != nil {
 			return err
@@ -1035,7 +1036,7 @@ func TestBufferedTreePublic(t *testing.T) {
 		t.Fatal(err)
 	}
 	verify(db2)
-	if err := db2.Update(func(tx *Tx) error {
+	if err := db2.Update(context.Background(), func(tx *Tx) error {
 		return tx.DropTree("buf")
 	}); err != nil {
 		t.Fatal(err)
@@ -1086,7 +1087,7 @@ func TestLoadPublic(t *testing.T) {
 		}
 		return "rdata-" + k
 	}
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		zone, err := tx.CreateTree("zone", TreeConfig{})
 		if err != nil {
 			return err
@@ -1157,7 +1158,7 @@ func TestLoadPublic(t *testing.T) {
 	// Replace wholesale: a smaller load over the populated tree.
 	keys2 := keys[:5000]
 	val2 := func(k string) string { return "v2-" + k }
-	if err := db2.Update(func(tx *Tx) error {
+	if err := db2.Update(context.Background(), func(tx *Tx) error {
 		zone, err := tx.Tree("zone")
 		if err != nil {
 			return err
@@ -1173,7 +1174,7 @@ func TestLoadPublic(t *testing.T) {
 	// The old pages come back through reuse: a further load must serve
 	// some of its runs from the retired-page log.
 	reusedBefore := db2.Stats().ReusedUnits
-	if err := db2.Update(func(tx *Tx) error {
+	if err := db2.Update(context.Background(), func(tx *Tx) error {
 		zone, err := tx.Tree("zone")
 		if err != nil {
 			return err
@@ -1193,7 +1194,7 @@ func TestLoadPublic(t *testing.T) {
 // with ErrReadOnly and the transaction stays usable.
 func TestLoadReadOnlyPublic(t *testing.T) {
 	db, _ := openTemp(t, Options{})
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.CreateTree("t", TreeConfig{})
 		if err != nil {
 			return err
@@ -1225,7 +1226,7 @@ func TestLoadReadOnlyPublic(t *testing.T) {
 // and leaves the prior state intact.
 func TestLoadUnsortedRollsBack(t *testing.T) {
 	db, _ := openTemp(t, Options{})
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.CreateTree("t", TreeConfig{})
 		if err != nil {
 			return err
@@ -1234,7 +1235,7 @@ func TestLoadUnsortedRollsBack(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	err := db.Update(func(tx *Tx) error {
+	err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.Tree("t")
 		if err != nil {
 			return err
@@ -1269,7 +1270,7 @@ func TestDeleteRangePublic(t *testing.T) {
 		keys = append(keys, fmt.Sprintf("zone%02d/%06d", i%10, i))
 	}
 	sort.Strings(keys)
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.CreateTree("z", TreeConfig{})
 		if err != nil {
 			return err
@@ -1279,7 +1280,7 @@ func TestDeleteRangePublic(t *testing.T) {
 		t.Fatal(err)
 	}
 	retiredBefore := db.Stats().RetiredUnits
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.Tree("z")
 		if err != nil {
 			return err
@@ -1373,7 +1374,7 @@ func TestScopedParallelDifferential(t *testing.T) {
 		return nil
 	}
 	setup := func(db *DB) {
-		if err := db.Update(func(tx *Tx) error {
+		if err := db.Update(context.Background(), func(tx *Tx) error {
 			for i := 0; i < trees; i++ {
 				if _, err := tx.CreateTree(fmt.Sprintf("t%02d", i), TreeConfig{}); err != nil {
 					return err
@@ -1389,7 +1390,7 @@ func TestScopedParallelDifferential(t *testing.T) {
 	setup(ref)
 	for _, o := range ops {
 		o := o
-		if err := ref.Update(func(tx *Tx) error { return apply(tx, o) }); err != nil {
+		if err := ref.Update(context.Background(), func(tx *Tx) error { return apply(tx, o) }); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -1402,7 +1403,7 @@ func TestScopedParallelDifferential(t *testing.T) {
 		wg.Add(1)
 		go func(i int, o op) {
 			defer wg.Done()
-			errs[i] = par.UpdateScoped([]string{o.tree}, func(tx *Tx) error { return apply(tx, o) })
+			errs[i] = par.UpdateScoped(context.Background(), []string{o.tree}, func(tx *Tx) error { return apply(tx, o) })
 		}(i, o)
 	}
 	wg.Wait()
@@ -1475,7 +1476,7 @@ func incrCounter(name string) func(*Tx) error {
 // holds if same-scope closures serialize.
 func TestScopedOrderWitness(t *testing.T) {
 	db, _ := openTemp(t, Options{})
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.CreateTree("ctr", TreeConfig{})
 		if err != nil {
 			return err
@@ -1490,7 +1491,7 @@ func TestScopedOrderWitness(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if err := db.UpdateScoped([]string{"ctr"}, incrCounter("ctr")); err != nil {
+			if err := db.UpdateScoped(context.Background(), []string{"ctr"}, incrCounter("ctr")); err != nil {
 				t.Error(err)
 			}
 		}()
@@ -1528,7 +1529,7 @@ func TestScopedOrderWitness(t *testing.T) {
 func TestScopedRegistryIsAReader(t *testing.T) {
 	db, _ := openTemp(t, Options{})
 	const trees = 8
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		for i := 0; i < trees; i++ {
 			if _, err := tx.CreateTree(fmt.Sprintf("t%d", i), TreeConfig{}); err != nil {
 				return err
@@ -1547,7 +1548,7 @@ func TestScopedRegistryIsAReader(t *testing.T) {
 			go func(i int) {
 				defer wg.Done()
 				name := fmt.Sprintf("t%d", i)
-				err := db.UpdateScoped([]string{name}, func(tx *Tx) error {
+				err := db.UpdateScoped(context.Background(), []string{name}, func(tx *Tx) error {
 					if tx.deferRegistry {
 						grouped.Add(1)
 						if err := tx.reg().Put([]byte("escaped"), []byte("x")); errors.Is(err, tree.ErrReadOnly) {
@@ -1595,7 +1596,7 @@ func TestScopedRegistryIsAReader(t *testing.T) {
 // its effects rolled back while the concurrent group publishes.
 func TestScopedRefusalAndIsolation(t *testing.T) {
 	db, _ := openTemp(t, Options{})
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		for _, n := range []string{"a", "b"} {
 			if _, err := tx.CreateTree(n, TreeConfig{}); err != nil {
 				return err
@@ -1606,7 +1607,7 @@ func TestScopedRefusalAndIsolation(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Refusal without poison.
-	if err := db.UpdateScoped([]string{"a"}, func(tx *Tx) error {
+	if err := db.UpdateScoped(context.Background(), []string{"a"}, func(tx *Tx) error {
 		ta, err := tx.Tree("a")
 		if err != nil {
 			return err
@@ -1647,7 +1648,7 @@ func TestScopedRefusalAndIsolation(t *testing.T) {
 	wg.Add(3)
 	go func() {
 		defer wg.Done()
-		failErr = db.UpdateScoped([]string{"a"}, func(tx *Tx) error {
+		failErr = db.UpdateScoped(context.Background(), []string{"a"}, func(tx *Tx) error {
 			tr, _ := tx.Tree("a")
 			_ = tr.Put([]byte("doomed"), []byte("x"))
 			return fmt.Errorf("boom")
@@ -1656,7 +1657,7 @@ func TestScopedRefusalAndIsolation(t *testing.T) {
 	go func() {
 		defer wg.Done()
 		defer func() { panicked <- recover() }()
-		_ = db.UpdateScoped([]string{"b"}, func(tx *Tx) error {
+		_ = db.UpdateScoped(context.Background(), []string{"b"}, func(tx *Tx) error {
 			tr, _ := tx.Tree("b")
 			_ = tr.Put([]byte("doomed2"), []byte("x"))
 			panic("kaboom")
@@ -1664,7 +1665,7 @@ func TestScopedRefusalAndIsolation(t *testing.T) {
 	}()
 	go func() {
 		defer wg.Done()
-		okErr = db.UpdateScoped([]string{"a"}, func(tx *Tx) error {
+		okErr = db.UpdateScoped(context.Background(), []string{"a"}, func(tx *Tx) error {
 			tr, err := tx.Tree("a")
 			if err != nil {
 				return err
@@ -1714,7 +1715,7 @@ func TestScopedCreateDropIntents(t *testing.T) {
 		go func(i int) {
 			defer wg.Done()
 			name := fmt.Sprintf("zone%d", i)
-			errs[i] = db.UpdateScoped([]string{name}, func(tx *Tx) error {
+			errs[i] = db.UpdateScoped(context.Background(), []string{name}, func(tx *Tx) error {
 				tr, err := tx.CreateTree(name, TreeConfig{})
 				if err != nil {
 					return err
@@ -1732,7 +1733,7 @@ func TestScopedCreateDropIntents(t *testing.T) {
 			t.Fatalf("create %d: %v", i, err)
 		}
 	}
-	if err := db.UpdateScoped([]string{"zone1"}, func(tx *Tx) error {
+	if err := db.UpdateScoped(context.Background(), []string{"zone1"}, func(tx *Tx) error {
 		if err := tx.DropTree("zone1"); err != nil {
 			return err
 		}
@@ -1773,7 +1774,7 @@ func TestScopedCreateDropIntents(t *testing.T) {
 // unscoped closures never loses an increment.
 func TestScopedMixedWithUnscoped(t *testing.T) {
 	db, _ := openTemp(t, Options{})
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.CreateTree("ctr", TreeConfig{})
 		if err != nil {
 			return err
@@ -1786,7 +1787,7 @@ func TestScopedMixedWithUnscoped(t *testing.T) {
 	// A second counter tree so scoped closures CAN partition into two
 	// groups — the unscoped closures write both trees, so a batch
 	// holding one must serialize whole or lose increments.
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.CreateTree("ctr2", TreeConfig{})
 		if err != nil {
 			return err
@@ -1807,7 +1808,7 @@ func TestScopedMixedWithUnscoped(t *testing.T) {
 			want2++
 			go func() {
 				defer wg.Done()
-				if err := db.Update(func(tx *Tx) error {
+				if err := db.Update(context.Background(), func(tx *Tx) error {
 					if err := incr(tx); err != nil {
 						return err
 					}
@@ -1820,7 +1821,7 @@ func TestScopedMixedWithUnscoped(t *testing.T) {
 			want1++
 			go func() {
 				defer wg.Done()
-				if err := db.UpdateScoped([]string{"ctr"}, incr); err != nil {
+				if err := db.UpdateScoped(context.Background(), []string{"ctr"}, incr); err != nil {
 					t.Error(err)
 				}
 			}()
@@ -1828,7 +1829,7 @@ func TestScopedMixedWithUnscoped(t *testing.T) {
 			want2++
 			go func() {
 				defer wg.Done()
-				if err := db.UpdateScoped([]string{"ctr2"}, incr2); err != nil {
+				if err := db.UpdateScoped(context.Background(), []string{"ctr2"}, incr2); err != nil {
 					t.Error(err)
 				}
 			}()
@@ -1857,7 +1858,7 @@ func TestScopedMixedWithUnscoped(t *testing.T) {
 func TestScopedFailureRetiresShardPages(t *testing.T) {
 	db, _ := openTemp(t, Options{})
 	defer db.Close()
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		for _, n := range []string{"a", "b"} {
 			if _, err := tx.CreateTree(n, TreeConfig{}); err != nil {
 				return err
@@ -1870,7 +1871,7 @@ func TestScopedFailureRetiresShardPages(t *testing.T) {
 	before := db.Stats().RetiredUnits
 	if !runCoScoped(t, db, []func() error{
 		func() error {
-			err := db.UpdateScoped([]string{"a"}, func(tx *Tx) error {
+			err := db.UpdateScoped(context.Background(), []string{"a"}, func(tx *Tx) error {
 				tr, err := tx.Tree("a")
 				if err != nil {
 					return err
@@ -1889,7 +1890,7 @@ func TestScopedFailureRetiresShardPages(t *testing.T) {
 			return nil
 		},
 		func() error {
-			return db.UpdateScoped([]string{"b"}, func(tx *Tx) error {
+			return db.UpdateScoped(context.Background(), []string{"b"}, func(tx *Tx) error {
 				tr, err := tx.Tree("b")
 				if err != nil {
 					return err
@@ -1966,7 +1967,7 @@ func TestScopedFailedDropRollsBack(t *testing.T) {
 	t.Run("parallel", func(t *testing.T) {
 		db, _ := openTemp(t, Options{})
 		defer db.Close()
-		if err := db.Update(func(tx *Tx) error {
+		if err := db.Update(context.Background(), func(tx *Tx) error {
 			for _, n := range []string{"a", "b"} {
 				tr, err := tx.CreateTree(n, TreeConfig{})
 				if err != nil {
@@ -1982,7 +1983,7 @@ func TestScopedFailedDropRollsBack(t *testing.T) {
 		}
 		if !runCoScoped(t, db, []func() error{
 			func() error {
-				err := db.UpdateScoped([]string{"a"}, func(tx *Tx) error {
+				err := db.UpdateScoped(context.Background(), []string{"a"}, func(tx *Tx) error {
 					if err := tx.DropTree("a"); err != nil {
 						return err
 					}
@@ -1994,7 +1995,7 @@ func TestScopedFailedDropRollsBack(t *testing.T) {
 				return nil
 			},
 			func() error {
-				return db.UpdateScoped([]string{"b"}, func(tx *Tx) error {
+				return db.UpdateScoped(context.Background(), []string{"b"}, func(tx *Tx) error {
 					tr, err := tx.Tree("b")
 					if err != nil {
 						return err
@@ -2022,7 +2023,7 @@ func TestScopedFailedDropRollsBack(t *testing.T) {
 	t.Run("serial", func(t *testing.T) {
 		db, _ := openTemp(t, Options{})
 		defer db.Close()
-		if err := db.Update(func(tx *Tx) error {
+		if err := db.Update(context.Background(), func(tx *Tx) error {
 			_, err := tx.CreateTree("a", TreeConfig{})
 			return err
 		}); err != nil {
@@ -2031,7 +2032,7 @@ func TestScopedFailedDropRollsBack(t *testing.T) {
 		var readErr error
 		runCoBatched(t, db, []func() error{
 			func() error {
-				err := db.UpdateScoped([]string{"a"}, func(tx *Tx) error {
+				err := db.UpdateScoped(context.Background(), []string{"a"}, func(tx *Tx) error {
 					if err := tx.DropTree("a"); err != nil {
 						return err
 					}
@@ -2044,7 +2045,7 @@ func TestScopedFailedDropRollsBack(t *testing.T) {
 			},
 			func() error {
 				// Unscoped: forces the whole batch serial behind the dropper.
-				readErr = db.Update(func(tx *Tx) error {
+				readErr = db.Update(context.Background(), func(tx *Tx) error {
 					_, err := tx.Tree("a")
 					return err
 				})
@@ -2063,7 +2064,7 @@ func TestScopedFailedDropRollsBack(t *testing.T) {
 func TestScopedEmptyScope(t *testing.T) {
 	db, _ := openTemp(t, Options{})
 	defer db.Close()
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.CreateTree("a", TreeConfig{})
 		if err != nil {
 			return err
@@ -2072,7 +2073,7 @@ func TestScopedEmptyScope(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	err := db.UpdateScoped(nil, func(tx *Tx) error {
+	err := db.UpdateScoped(context.Background(), nil, func(tx *Tx) error {
 		tr, err := tx.Tree("a")
 		if err != nil {
 			return err
@@ -2103,7 +2104,7 @@ func TestScopedEmptyScope(t *testing.T) {
 func TestScopedDropRecreate(t *testing.T) {
 	db, _ := openTemp(t, Options{})
 	defer db.Close()
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		for _, n := range []string{"a", "b"} {
 			tr, err := tx.CreateTree(n, TreeConfig{})
 			if err != nil {
@@ -2147,7 +2148,7 @@ func TestScopedDropRecreate(t *testing.T) {
 		})
 	}
 	// Serial shape.
-	if err := db.Update(recreate); err != nil {
+	if err := db.Update(context.Background(), recreate); err != nil {
 		t.Fatal(err)
 	}
 	if err := check(); err != nil {
@@ -2155,9 +2156,9 @@ func TestScopedDropRecreate(t *testing.T) {
 	}
 	// Parallel shape: the fold replays the registry intents.
 	if !runCoScoped(t, db, []func() error{
-		func() error { return db.UpdateScoped([]string{"a"}, recreate) },
+		func() error { return db.UpdateScoped(context.Background(), []string{"a"}, recreate) },
 		func() error {
-			return db.UpdateScoped([]string{"b"}, func(tx *Tx) error {
+			return db.UpdateScoped(context.Background(), []string{"b"}, func(tx *Tx) error {
 				tr, err := tx.Tree("b")
 				if err != nil {
 					return err
@@ -2179,7 +2180,7 @@ func TestScopedDropRecreate(t *testing.T) {
 func TestScopedConcurrentReadIsolation(t *testing.T) {
 	db, _ := openTemp(t, Options{})
 	defer db.Close()
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		for _, n := range []string{"a", "b"} {
 			tr, err := tx.CreateTree(n, TreeConfig{})
 			if err != nil {
@@ -2219,7 +2220,7 @@ func TestScopedConcurrentReadIsolation(t *testing.T) {
 		// attempt (ok below) may judge the value it saw.
 		ok := runCoScoped(t, db, []func() error{
 			func() error {
-				return db.UpdateScoped([]string{"b"}, func(tx *Tx) error {
+				return db.UpdateScoped(context.Background(), []string{"b"}, func(tx *Tx) error {
 					tr, err := tx.Tree("b")
 					if err != nil {
 						return err
@@ -2232,7 +2233,7 @@ func TestScopedConcurrentReadIsolation(t *testing.T) {
 				})
 			},
 			func() error {
-				return db.UpdateScoped([]string{"a"}, func(tx *Tx) error {
+				return db.UpdateScoped(context.Background(), []string{"a"}, func(tx *Tx) error {
 					select {
 					case <-wrote:
 						sawSignal.Store(true)
@@ -2281,7 +2282,7 @@ func TestBatchPriorWriteSurvivesFailedDrop(t *testing.T) {
 	setup := func(t *testing.T) *DB {
 		t.Helper()
 		db, _ := openTemp(t, Options{})
-		if err := db.Update(func(tx *Tx) error {
+		if err := db.Update(context.Background(), func(tx *Tx) error {
 			for _, n := range []string{"x", "other"} {
 				tr, err := tx.CreateTree(n, TreeConfig{})
 				if err != nil {
@@ -2336,7 +2337,7 @@ func TestBatchPriorWriteSurvivesFailedDrop(t *testing.T) {
 			defer db.Close()
 			runCoBatched(t, db, []func() error{
 				func() error { // arrives first: the successful writer
-					return db.Update(func(tx *Tx) error {
+					return db.Update(context.Background(), func(tx *Tx) error {
 						tr, err := tx.Tree("x")
 						if err != nil {
 							return err
@@ -2345,7 +2346,7 @@ func TestBatchPriorWriteSurvivesFailedDrop(t *testing.T) {
 					})
 				},
 				func() error { // arrives second: the failing dropper
-					if err := db.Update(shape.fail); err == nil {
+					if err := db.Update(context.Background(), shape.fail); err == nil {
 						return fmt.Errorf("failing closure succeeded")
 					}
 					return nil
@@ -2360,7 +2361,7 @@ func TestBatchPriorWriteSurvivesFailedDrop(t *testing.T) {
 			defer db.Close()
 			ok := runCoScoped(t, db, []func() error{
 				func() error { // same group, enqueued first
-					return db.UpdateScoped([]string{"x"}, func(tx *Tx) error {
+					return db.UpdateScoped(context.Background(), []string{"x"}, func(tx *Tx) error {
 						tr, err := tx.Tree("x")
 						if err != nil {
 							return err
@@ -2369,13 +2370,13 @@ func TestBatchPriorWriteSurvivesFailedDrop(t *testing.T) {
 					})
 				},
 				func() error { // same group, enqueued second behind the writer
-					if err := db.UpdateScoped([]string{"x"}, shape.fail); err == nil {
+					if err := db.UpdateScoped(context.Background(), []string{"x"}, shape.fail); err == nil {
 						return fmt.Errorf("failing closure succeeded")
 					}
 					return nil
 				},
 				func() error { // disjoint group: forces partitioning
-					return db.UpdateScoped([]string{"other"}, func(tx *Tx) error {
+					return db.UpdateScoped(context.Background(), []string{"other"}, func(tx *Tx) error {
 						tr, err := tx.Tree("other")
 						if err != nil {
 							return err
@@ -2401,7 +2402,7 @@ func TestBatchPriorWriteSurvivesFailedDrop(t *testing.T) {
 func TestScopedNoUnionLeak(t *testing.T) {
 	db, _ := openTemp(t, Options{})
 	defer db.Close()
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		for _, n := range []string{"a", "b", "c"} {
 			if _, err := tx.CreateTree(n, TreeConfig{}); err != nil {
 				return err
@@ -2414,7 +2415,7 @@ func TestScopedNoUnionLeak(t *testing.T) {
 	var leak error
 	ok := runCoScoped(t, db, []func() error{
 		func() error {
-			return db.UpdateScoped([]string{"a", "b"}, func(tx *Tx) error {
+			return db.UpdateScoped(context.Background(), []string{"a", "b"}, func(tx *Tx) error {
 				tr, err := tx.Tree("a")
 				if err != nil {
 					return err
@@ -2425,7 +2426,7 @@ func TestScopedNoUnionLeak(t *testing.T) {
 		func() error {
 			// Enqueued second via runCoBatched so the {a,b} group-mate is ahead
 			// in arrival order and this closure lands in the same group behind it.
-			err := db.UpdateScoped([]string{"a"}, func(tx *Tx) error {
+			err := db.UpdateScoped(context.Background(), []string{"a"}, func(tx *Tx) error {
 				tr, err := tx.Tree("b")
 				if err != nil {
 					return err
@@ -2438,7 +2439,7 @@ func TestScopedNoUnionLeak(t *testing.T) {
 			return nil
 		},
 		func() error { // disjoint group: forces partitioning
-			return db.UpdateScoped([]string{"c"}, func(tx *Tx) error {
+			return db.UpdateScoped(context.Background(), []string{"c"}, func(tx *Tx) error {
 				tr, err := tx.Tree("c")
 				if err != nil {
 					return err
@@ -2460,7 +2461,7 @@ func TestScopedNoUnionLeak(t *testing.T) {
 func TestScopedCheckpointRider(t *testing.T) {
 	db, _ := openTemp(t, Options{})
 	defer db.Close()
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		for _, n := range []string{"a", "b"} {
 			if _, err := tx.CreateTree(n, TreeConfig{}); err != nil {
 				return err
@@ -2472,7 +2473,7 @@ func TestScopedCheckpointRider(t *testing.T) {
 	}
 	put := func(name string) func() error {
 		return func() error {
-			return db.UpdateScoped([]string{name}, func(tx *Tx) error {
+			return db.UpdateScoped(context.Background(), []string{name}, func(tx *Tx) error {
 				tr, err := tx.Tree(name)
 				if err != nil {
 					return err
@@ -2483,7 +2484,7 @@ func TestScopedCheckpointRider(t *testing.T) {
 	}
 	if !runCoScoped(t, db, []func() error{
 		put("a"), put("b"),
-		func() error { return db.Checkpoint() },
+		func() error { return db.Checkpoint(context.Background()) },
 	}) {
 		t.Fatal("checkpoint did not ride a partitioned batch")
 	}
@@ -2494,7 +2495,7 @@ func TestScopedCheckpointRider(t *testing.T) {
 // policy — and non-buffered branch layouts refuse them.
 func TestFlushPolicyPublic(t *testing.T) {
 	db, path := openTemp(t, Options{})
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.CreateTree("pol", TreeConfig{
 			Branch:       BranchBuffered,
 			BufferFence:  true,
@@ -2520,7 +2521,7 @@ func TestFlushPolicyPublic(t *testing.T) {
 		{Drain: DrainFullest},
 		{Branch: BranchBuffered, Drain: DrainPolicy(9)},
 	} {
-		if err := db.Update(func(tx *Tx) error {
+		if err := db.Update(context.Background(), func(tx *Tx) error {
 			_, err := tx.CreateTree("bad", cfg)
 			return err
 		}); err == nil {
@@ -2537,7 +2538,7 @@ func TestFlushPolicyPublic(t *testing.T) {
 	defer db2.Close()
 	// The reopened tree reads its content back and keeps buffering
 	// under the persisted policy (writes + reads still correct).
-	if err := db2.Update(func(tx *Tx) error {
+	if err := db2.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.Tree("pol")
 		if err != nil {
 			return err
@@ -2614,7 +2615,7 @@ func TestOpenWithMapHints(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.CreateTree("t", TreeConfig{})
 		if err != nil {
 			return err
@@ -2654,7 +2655,7 @@ func TestWriteBacklogCountsApplying(t *testing.T) {
 	db, _ := openTemp(t, Options{})
 	defer db.Close()
 	saw := uint64(0)
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		saw = db.Stats().WriteBacklog
 		tr, err := tx.CreateTree("t", TreeConfig{})
 		if err != nil {
@@ -2673,7 +2674,7 @@ func TestWriteBacklogCountsApplying(t *testing.T) {
 	// once, repeatedly, so a clear that slipped after the wake would
 	// show in some iteration's race.
 	for i := 0; i < 1000; i++ {
-		if err := db.Update(func(tx *Tx) error {
+		if err := db.Update(context.Background(), func(tx *Tx) error {
 			tr, err := tx.Tree("t")
 			if err != nil {
 				return err
@@ -2697,7 +2698,7 @@ func TestWriteBacklogCountsApplying(t *testing.T) {
 func TestWriteBacklogCountsCollectedBatch(t *testing.T) {
 	db, _ := openTemp(t, Options{})
 	defer db.Close()
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		_, err := tx.CreateTree("t", TreeConfig{})
 		return err
 	}); err != nil {
@@ -2710,7 +2711,7 @@ func TestWriteBacklogCountsCollectedBatch(t *testing.T) {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		_ = db.Update(func(tx *Tx) error {
+		_ = db.Update(context.Background(), func(tx *Tx) error {
 			close(pinned)
 			<-gate
 			return nil
@@ -2722,7 +2723,7 @@ func TestWriteBacklogCountsCollectedBatch(t *testing.T) {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			_ = db.Update(func(tx *Tx) error {
+			_ = db.Update(context.Background(), func(tx *Tx) error {
 				b := db.Stats().WriteBacklog
 				for {
 					cur := maxSeen.Load()
@@ -2915,7 +2916,7 @@ func TestRunBatchStatsAndAbortPaths(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.CreateTree("t", TreeConfig{})
 		if err != nil {
 			return err
@@ -2925,7 +2926,7 @@ func TestRunBatchStatsAndAbortPaths(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Churn a value so a batch retires pages.
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.Tree("t")
 		if err != nil {
 			return err
@@ -2946,7 +2947,7 @@ func TestRunBatchStatsAndAbortPaths(t *testing.T) {
 	}
 	// Nothing dirty: the batch aborts, no commit is minted.
 	preCommits := db.Stats().Commits
-	if err := db.Update(func(tx *Tx) error { return nil }); err != nil {
+	if err := db.Update(context.Background(), func(tx *Tx) error { return nil }); err != nil {
 		t.Fatal(err)
 	}
 	if got := db.Stats().Commits; got != preCommits {
@@ -2956,7 +2957,7 @@ func TestRunBatchStatsAndAbortPaths(t *testing.T) {
 	// publishes, and the batch state resets for the retry.
 	fv.failSync.Store(true)
 	preFail := db.Stats()
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.Tree("t")
 		if err != nil {
 			return err
@@ -2987,7 +2988,7 @@ func TestRunBatchStatsAndAbortPaths(t *testing.T) {
 		t.Fatal(err)
 	}
 	fv.failSync.Store(false)
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.Tree("t")
 		if err != nil {
 			return err
@@ -3013,7 +3014,7 @@ func TestRunBatchStatsAndAbortPaths(t *testing.T) {
 // sentinel errors before touching the tree.
 func TestLoadGuards(t *testing.T) {
 	db, _ := openTemp(t, Options{})
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		_, err := tx.CreateTree("t", TreeConfig{})
 		return err
 	}); err != nil {
@@ -3032,7 +3033,7 @@ func TestLoadGuards(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.UpdateScoped([]string{"other"}, func(tx *Tx) error {
+	if err := db.UpdateScoped(context.Background(), []string{"other"}, func(tx *Tx) error {
 		if _, err := tx.CreateTree("other", TreeConfig{}); err != nil {
 			return err
 		}
@@ -3066,7 +3067,7 @@ func TestLoadGuards(t *testing.T) {
 // SERVES.
 func TestUnservedGeometryRefusals(t *testing.T) {
 	db, _ := openTemp(t, Options{})
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.CreateTree("ok", TreeConfig{})
 		if err != nil {
 			return err
@@ -3090,7 +3091,7 @@ func TestUnservedGeometryRefusals(t *testing.T) {
 		BranchType:  node.PageBranchPlain,
 	})
 	raw[15] = 5
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		return tx.reg().Put([]byte("0geo"), raw)
 	}); err != nil {
 		t.Fatal(err)
@@ -3098,9 +3099,9 @@ func TestUnservedGeometryRefusals(t *testing.T) {
 	if err := db.View(func(tx *Tx) error { _, e := tx.Tree("0geo"); return e }); !errors.Is(err, tree.ErrCorrupt) {
 		t.Fatalf("resolve of a beyond-domain record = %v, want ErrCorrupt", err)
 	}
-	rep, err := db.Scrub()
-	if err != nil {
-		t.Fatalf("scrub aborted on an unservable tree: %v", err)
+	rep, err := db.Scrub(context.Background())
+	if !errors.Is(err, ErrCorrupt) || !errors.Is(err, ErrStructure) {
+		t.Fatalf("scrub over unservable tree err = %v, want ErrCorrupt+ErrStructure", err)
 	}
 	if len(rep.Faults) != 1 || !errors.Is(rep.Faults[0].Err, tree.ErrCorrupt) {
 		t.Fatalf("scrub faults %v: want exactly one, the unservable tree's corruption class", rep.Faults)
@@ -3112,7 +3113,7 @@ func TestUnservedGeometryRefusals(t *testing.T) {
 	if rep.Units != want {
 		t.Fatalf("scrub verified %d units after the unservable record, want the %d reachable: the pass did not continue over the served tree", rep.Units, want)
 	}
-	if _, err := db.SweepLeaked(); err == nil {
+	if _, err := db.SweepLeaked(context.Background()); err == nil {
 		t.Fatal("the reachability-acting sweep proceeded past an unservable tree")
 	}
 	// Exactly 64 KiB is domain-VALID ("at most 64 KiB"): exponent 4
@@ -3124,7 +3125,7 @@ func TestUnservedGeometryRefusals(t *testing.T) {
 	// abort the reachability-acting sweep: a swallowed walk error
 	// would read a partially-walked tree's pages as unreachable.
 	db2, _ := openTemp(t, Options{})
-	if err := db2.Update(func(tx *Tx) error {
+	if err := db2.Update(context.Background(), func(tx *Tx) error {
 		if _, err := tx.CreateTree("ok", TreeConfig{}); err != nil {
 			return err
 		}
@@ -3134,7 +3135,7 @@ func TestUnservedGeometryRefusals(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db2.SweepLeaked(); err == nil {
+	if _, err := db2.SweepLeaked(context.Background()); err == nil {
 		t.Fatal("the sweep proceeded past a tree whose walk failed")
 	}
 }
@@ -3169,7 +3170,7 @@ func TestScopedIntersectingApplyInArrivalOrder(t *testing.T) {
 	db, _ := openTemp(t, Options{})
 	defer db.Close()
 	scopes := []string{"even", "odd"}
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		for _, n := range scopes {
 			if _, err := tx.CreateTree(n, TreeConfig{}); err != nil {
 				return err
@@ -3181,7 +3182,7 @@ func TestScopedIntersectingApplyInArrivalOrder(t *testing.T) {
 	}
 	gateIn, gateOut := make(chan struct{}), make(chan struct{})
 	go func() {
-		_ = db.Update(func(tx *Tx) error {
+		_ = db.Update(context.Background(), func(tx *Tx) error {
 			close(gateIn)
 			<-gateOut
 			return nil
@@ -3249,7 +3250,7 @@ func TestScopedIntersectingApplyInArrivalOrder(t *testing.T) {
 func TestViewReleasesPinOnUnwind(t *testing.T) {
 	db, _ := openTemp(t, Options{})
 	defer db.Close()
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.CreateTree("t", TreeConfig{})
 		if err != nil {
 			return err
@@ -3352,7 +3353,7 @@ func TestViewReleasesPinOnUnwind(t *testing.T) {
 // returns from, which is the timeout arm below.
 func TestNestedAcquisitionUnderPendingCloseRefuses(t *testing.T) {
 	db, _ := openTemp(t, Options{})
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		_, err := tx.CreateTree("t", TreeConfig{})
 		return err
 	}); err != nil {
@@ -3379,7 +3380,7 @@ func TestNestedAcquisitionUnderPendingCloseRefuses(t *testing.T) {
 					return errors.New("the Close never became pending")
 				}
 			}
-			innerUpdate = db.Update(func(*Tx) error { return nil })
+			innerUpdate = db.Update(context.Background(), func(*Tx) error { return nil })
 			return nil
 		})
 	}()
@@ -3523,7 +3524,7 @@ func TestFailedBarrierRefusesUntilReopen(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.CreateTree("t", TreeConfig{})
 		if err != nil {
 			return err
@@ -3532,10 +3533,10 @@ func TestFailedBarrierRefusesUntilReopen(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.Checkpoint(); err != nil {
+	if err := db.Checkpoint(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.Tree("t")
 		if err != nil {
 			return err
@@ -3545,13 +3546,13 @@ func TestFailedBarrierRefusesUntilReopen(t *testing.T) {
 		t.Fatal(err)
 	}
 	fv.failSync.Store(true)
-	if err := db.Checkpoint(); !errors.Is(err, ErrFaulted) {
+	if err := db.Checkpoint(context.Background()); !errors.Is(err, ErrFaulted) {
 		t.Fatalf("checkpoint under the fault = %v, want ErrFaulted", err)
 	}
 	fv.failSync.Store(false)
 	for name, op := range map[string]func() error{
-		"checkpoint": db.Checkpoint,
-		"update":     func() error { return db.Update(func(*Tx) error { return nil }) },
+		"checkpoint": func() error { return db.Checkpoint(context.Background()) },
+		"update":     func() error { return db.Update(context.Background(), func(*Tx) error { return nil }) },
 		"view":       func() error { return db.View(func(*Tx) error { return nil }) },
 		"snapshot":   func() error { _, err := db.Snapshot(); return err },
 	} {
@@ -3600,7 +3601,7 @@ func TestFailedSlotBarrierRefusesQueuedUpdates(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		_, err := tx.CreateTree("t", TreeConfig{})
 		return err
 	}); err != nil {
@@ -3615,7 +3616,7 @@ func TestFailedSlotBarrierRefusesQueuedUpdates(t *testing.T) {
 	defer releaseGateOut()
 	faulting := make(chan error, 1)
 	go func() {
-		faulting <- db.Update(func(tx *Tx) error {
+		faulting <- db.Update(context.Background(), func(tx *Tx) error {
 			tr, err := tx.Tree("t")
 			if err != nil {
 				return err
@@ -3630,7 +3631,7 @@ func TestFailedSlotBarrierRefusesQueuedUpdates(t *testing.T) {
 	queued := make(chan error, 2)
 	for i := 0; i < 2; i++ {
 		go func() {
-			queued <- db.Update(func(*Tx) error { ran.Add(1); return nil })
+			queued <- db.Update(context.Background(), func(*Tx) error { ran.Add(1); return nil })
 		}()
 	}
 	// Both are in the queue before the gate opens: the committer is
@@ -3696,7 +3697,7 @@ func TestFailedSlotBarrierRefusesQueuedUpdates(t *testing.T) {
 func TestScopedCreatesFoldFromEveryWorker(t *testing.T) {
 	db, _ := openTemp(t, Options{})
 	defer db.Close()
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		for _, n := range []string{"a", "b"} {
 			if _, err := tx.CreateTree(n, TreeConfig{}); err != nil {
 				return err
@@ -3712,7 +3713,7 @@ func TestScopedCreatesFoldFromEveryWorker(t *testing.T) {
 	// intent alone): both paths must reach the leader.
 	create := func(scope, name string, write bool) func() error {
 		return func() error {
-			return db.UpdateScoped([]string{scope, name}, func(tx *Tx) error {
+			return db.UpdateScoped(context.Background(), []string{scope, name}, func(tx *Tx) error {
 				tr, err := tx.CreateTree(name, TreeConfig{})
 				if err != nil || !write {
 					return err
@@ -3752,7 +3753,7 @@ func TestScopedReadsVerifyExtentRuns(t *testing.T) {
 	db, path := openTemp(t, Options{})
 	big := bytes.Repeat([]byte{0xd7}, 2*4096+33)
 	fresh := bytes.Repeat([]byte{0xd8}, 2*4096+33)
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		for _, n := range []string{"t", "u"} {
 			if _, err := tx.CreateTree(n, TreeConfig{}); err != nil {
 				return err
@@ -3770,7 +3771,7 @@ func TestScopedReadsVerifyExtentRuns(t *testing.T) {
 	var wrote []byte
 	if !runCoScoped(t, db, []func() error{
 		func() error {
-			return db.UpdateScoped([]string{"t"}, func(tx *Tx) error {
+			return db.UpdateScoped(context.Background(), []string{"t"}, func(tx *Tx) error {
 				tr, err := tx.Tree("t")
 				if err != nil {
 					return err
@@ -3785,7 +3786,7 @@ func TestScopedReadsVerifyExtentRuns(t *testing.T) {
 			})
 		},
 		func() error {
-			return db.UpdateScoped([]string{"u"}, func(tx *Tx) error {
+			return db.UpdateScoped(context.Background(), []string{"u"}, func(tx *Tx) error {
 				tr, err := tx.Tree("u")
 				if err != nil {
 					return err
@@ -3815,7 +3816,7 @@ func TestScopedReadsVerifyExtentRuns(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db2.Close()
-	if err := db2.Update(func(tx *Tx) error {
+	if err := db2.Update(context.Background(), func(tx *Tx) error {
 		_, err := tx.CreateTree("w", TreeConfig{})
 		return err
 	}); err != nil {
@@ -3824,7 +3825,7 @@ func TestScopedReadsVerifyExtentRuns(t *testing.T) {
 	readErr = nil
 	if !runCoScoped(t, db2, []func() error{
 		func() error {
-			return db2.UpdateScoped([]string{"t"}, func(tx *Tx) error {
+			return db2.UpdateScoped(context.Background(), []string{"t"}, func(tx *Tx) error {
 				tr, err := tx.Tree("t")
 				if err != nil {
 					return err
@@ -3834,7 +3835,7 @@ func TestScopedReadsVerifyExtentRuns(t *testing.T) {
 			})
 		},
 		func() error {
-			return db2.UpdateScoped([]string{"w"}, func(tx *Tx) error {
+			return db2.UpdateScoped(context.Background(), []string{"w"}, func(tx *Tx) error {
 				tr, err := tx.Tree("w")
 				if err != nil {
 					return err
@@ -3882,7 +3883,7 @@ func rotOverflowFollower(t *testing.T, path string, fill byte) {
 func TestRetainedGroupHandleRefusesForever(t *testing.T) {
 	db, _ := openTemp(t, Options{})
 	defer db.Close()
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		for _, n := range []string{"a", "b"} {
 			if _, err := tx.CreateTree(n, TreeConfig{}); err != nil {
 				return err
@@ -3895,7 +3896,7 @@ func TestRetainedGroupHandleRefusesForever(t *testing.T) {
 	var kept *Tree
 	if !runCoScoped(t, db, []func() error{
 		func() error {
-			return db.UpdateScoped([]string{"a"}, func(tx *Tx) error {
+			return db.UpdateScoped(context.Background(), []string{"a"}, func(tx *Tx) error {
 				tr, err := tx.Tree("a")
 				if err != nil {
 					return err
@@ -3905,7 +3906,7 @@ func TestRetainedGroupHandleRefusesForever(t *testing.T) {
 			})
 		},
 		func() error {
-			return db.UpdateScoped([]string{"b"}, func(tx *Tx) error {
+			return db.UpdateScoped(context.Background(), []string{"b"}, func(tx *Tx) error {
 				tr, err := tx.Tree("b")
 				if err != nil {
 					return err
@@ -3918,7 +3919,7 @@ func TestRetainedGroupHandleRefusesForever(t *testing.T) {
 	}
 	// A later batch, so the kept handle's refusal is observed after
 	// the engine moved on, not only at the fold.
-	if err := db.Update(func(*Tx) error { return nil }); err != nil {
+	if err := db.Update(context.Background(), func(*Tx) error { return nil }); err != nil {
 		t.Fatal(err)
 	}
 	for _, op := range []struct {
@@ -3965,7 +3966,7 @@ func TestPublicationFailureFailsEveryClosureOfTheBatch(t *testing.T) {
 			t.Run(store.name+"/"+arm, func(t *testing.T) {
 				db, path := openTemp(t, store.opt)
 				defer db.Close()
-				if err := db.Update(func(tx *Tx) error {
+				if err := db.Update(context.Background(), func(tx *Tx) error {
 					for _, n := range []string{"a", "b"} {
 						tr, err := tx.CreateTree(n, TreeConfig{})
 						if err != nil {
@@ -4009,18 +4010,18 @@ func TestPublicationFailureFailsEveryClosureOfTheBatch(t *testing.T) {
 					// the refused batch — the update refused at the flush,
 					// the rider judged on its own.
 					runCoBatched(t, db, []func() error{
-						func() error { errA = db.Update(put("a")); return nil },
-						func() error { errCkpt = db.Checkpoint(); return nil },
+						func() error { errA = db.Update(context.Background(), put("a")); return nil },
+						func() error { errCkpt = db.Checkpoint(context.Background()); return nil },
 					})
-					errB = db.Update(put("b"))
+					errB = db.Update(context.Background(), put("b"))
 				case "fold":
 					// The two scoped closures and a checkpoint co-batched:
 					// the batch partitioned, and it was the stall batch's
 					// one successor, so the rider shared it.
 					if !runCoScoped(t, db, []func() error{
-						func() error { errA = db.UpdateScoped([]string{"a"}, put("a")); return nil },
-						func() error { errB = db.UpdateScoped([]string{"b"}, put("b")); return nil },
-						func() error { errCkpt = db.Checkpoint(); return nil },
+						func() error { errA = db.UpdateScoped(context.Background(), []string{"a"}, put("a")); return nil },
+						func() error { errB = db.UpdateScoped(context.Background(), []string{"b"}, put("b")); return nil },
+						func() error { errCkpt = db.Checkpoint(context.Background()); return nil },
 					}) {
 						t.Fatal("the scoped updates and the checkpoint did not partition")
 					}
@@ -4061,7 +4062,7 @@ func TestPublicationFailureFailsEveryClosureOfTheBatch(t *testing.T) {
 				// retirement of its does (the scrub finds every page
 				// sound and referenced).
 				rotAt(t, path, regLeaf, 6, sound[:])
-				if err := db.Update(put("a")); err != nil {
+				if err := db.Update(context.Background(), put("a")); err != nil {
 					t.Fatalf("the batch after the heal: %v", err)
 				}
 				if err := db.View(func(tx *Tx) error {
@@ -4079,14 +4080,14 @@ func TestPublicationFailureFailsEveryClosureOfTheBatch(t *testing.T) {
 				}); err != nil {
 					t.Fatal(err)
 				}
-				if swept, err := db.SweepLeaked(); err != nil || swept != 0 {
+				if swept, err := db.SweepLeaked(context.Background()); err != nil || swept != 0 {
 					t.Fatalf("the refused batch leaked %d units (err %v): an abandoned batch must release every page it allocated", swept, err)
 				}
 				// A retirement of the refused batch — b's leaf, retired by
 				// its closure's shadow — would be served to the churn
 				// below while b still references it; b reads through.
 				for i := 0; i < 4; i++ {
-					if err := db.Update(func(tx *Tx) error {
+					if err := db.Update(context.Background(), func(tx *Tx) error {
 						tr, err := tx.Tree("a")
 						if err != nil {
 							return err
@@ -4109,7 +4110,7 @@ func TestPublicationFailureFailsEveryClosureOfTheBatch(t *testing.T) {
 				}); err != nil {
 					t.Fatal(err)
 				}
-				if _, err := db.Scrub(); err != nil {
+				if _, err := db.Scrub(context.Background()); err != nil {
 					t.Fatalf("the scrub after the refused batch: %v", err)
 				}
 				if st := db.Stats(); st.ScrubFaults != 0 {
@@ -4141,7 +4142,7 @@ func TestOfflineCopyOpensToTheClosedState(t *testing.T) {
 func offlineCopyOpensToTheClosedState(t *testing.T, opt Options) {
 	db, path := openTemp(t, opt)
 	for i := 0; i < 3; i++ {
-		if err := db.Update(func(tx *Tx) error {
+		if err := db.Update(context.Background(), func(tx *Tx) error {
 			tr, err := tx.CreateTree(fmt.Sprintf("t%d", i), TreeConfig{})
 			if err != nil {
 				return err
@@ -4156,7 +4157,7 @@ func offlineCopyOpensToTheClosedState(t *testing.T, opt Options) {
 			t.Fatal(err)
 		}
 	}
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.Tree("t1")
 		if err != nil {
 			return err
@@ -4260,7 +4261,7 @@ func TestWindowPolicySelectsThePath(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer db.Close()
-		if err := db.Update(func(tx *Tx) error {
+		if err := db.Update(context.Background(), func(tx *Tx) error {
 			tr, err := tx.CreateTree("bulk", TreeConfig{})
 			if err != nil {
 				return err
@@ -4372,7 +4373,7 @@ func TestRetainedCursorPanicsAfterReleaseAndDrop(t *testing.T) {
 
 	db, _ := openTemp(t, Options{})
 	defer db.Close()
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		for _, name := range []string{"t", "dropme"} {
 			tr, err := tx.CreateTree(name, TreeConfig{})
 			if err != nil {
@@ -4412,7 +4413,7 @@ func TestRetainedCursorPanicsAfterReleaseAndDrop(t *testing.T) {
 	mustPanic("post-View EstimateSpan", func() { _, _ = leakedTree.EstimateSpan([]byte("z"), []byte("a")) })
 
 	var leakedUpdate *Cursor
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.Tree("dropme")
 		if err != nil {
 			return err
@@ -4461,7 +4462,7 @@ func TestWarmViewZeroAllocs(t *testing.T) {
 		{"buffered-sidecar", TreeConfig{SuffixWidth: 8, Leaf: LeafSegregated, Branch: BranchBuffered, BufferFence: true, SidecarDepth: 2}, 1500},
 	}
 	for _, s := range shapes {
-		if err := db.Update(func(tx *Tx) error {
+		if err := db.Update(context.Background(), func(tx *Tx) error {
 			tr, err := tx.CreateTree(s.name, s.cfg)
 			if err != nil {
 				return err
@@ -4559,7 +4560,7 @@ func TestEstimateSpanAndSuffixBoundsPublic(t *testing.T) {
 		b[w-1] = v
 		return b
 	}
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.CreateTree("mvcc", TreeConfig{SuffixWidth: w, Leaf: LeafSegregated, Branch: BranchBuffered, BufferFence: true, SidecarDepth: 1})
 		if err != nil {
 			return err

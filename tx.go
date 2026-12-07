@@ -20,8 +20,7 @@ type openTreeSlot struct {
 }
 
 // Tx is a database transaction — read-only inside View and Snapshot.View, or
-// read-write inside Update, UpdateContext, UpdateScoped, UpdateScopedContext,
-// and Create/OpenOrCreate initializers.
+// read-write inside Update, UpdateScoped, and Create/OpenOrCreate initializers.
 //
 // Tx is not safe for concurrent use. The Tx handle, every Tree and Cursor
 // opened from it, and all borrowed value slices are valid only until the
@@ -89,16 +88,18 @@ func (tx *Tx) inScope(name string) bool {
 	return slices.Contains(tx.scopeSlice, name)
 }
 
+const errReleasedTxMsg = "pando: transaction handle used after closure returned"
+
 func (tx *Tx) writable(verb, name string) error {
-	if tx.w != nil && !tx.scoped {
+	if tx != nil && tx.w != nil && !tx.scoped {
 		return nil
 	}
 	return tx.writableSlow(verb, name)
 }
 
 func (tx *Tx) writableSlow(verb, name string) error {
-	if tx.db == nil {
-		panic("pando: transaction handle used after closure returned")
+	if tx == nil || tx.db == nil {
+		panic(errReleasedTxMsg)
 	}
 	if tx.w == nil {
 		return ErrReadOnly
@@ -382,8 +383,8 @@ func (tx *Tx) poison(err error) error {
 // candidate commit sequence (baseSeq + 1, so 1 inside Create's initializer;
 // published if and only if the batch commits) in write transactions.
 func (tx *Tx) Seq() uint64 {
-	if tx.db == nil {
-		panic("pando: transaction handle used after closure returned")
+	if tx == nil || tx.db == nil {
+		panic(errReleasedTxMsg)
 	}
 	if tx.w != nil {
 		return tx.seq + 1
@@ -394,6 +395,9 @@ func (tx *Tx) Seq() uint64 {
 // Tree opens an existing named tree within tx, returning ErrTreeNotFound if
 // name does not exist.
 func (tx *Tx) Tree(name string) (*Tree, error) {
+	if tx == nil || tx.db == nil {
+		panic(errReleasedTxMsg)
+	}
 	if h, ok := tx.getOpen(name); ok {
 		return h, nil
 	}

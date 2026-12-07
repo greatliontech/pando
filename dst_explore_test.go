@@ -49,7 +49,7 @@ func TestDSTExploreGroupCommitSnapshotAndCloseRace(t *testing.T) {
 				defer wg.Done()
 				for i := 0; i < 3; i++ {
 					runtime.Gosched()
-					viol.recordIgnoreClosed(db.Update(func(tx *pando.Tx) error {
+					viol.recordIgnoreClosed(db.Update(context.Background(), func(tx *pando.Tx) error {
 						return dstPutAtomicPair(tx, &epGen)
 					}))
 				}
@@ -61,7 +61,7 @@ func TestDSTExploreGroupCommitSnapshotAndCloseRace(t *testing.T) {
 				defer wg.Done()
 				for i := 0; i < 3; i++ {
 					runtime.Gosched()
-					viol.recordIgnoreClosed(db.UpdateScoped([]string{"s"}, func(tx *pando.Tx) error {
+					viol.recordIgnoreClosed(db.UpdateScoped(context.Background(), []string{"s"}, func(tx *pando.Tx) error {
 						tr, err := tx.Tree("s")
 						if err != nil {
 							return err
@@ -313,7 +313,7 @@ func TestDSTLenientDropLeakSweepAcrossCorruptCrash(t *testing.T) {
 					}
 
 					var dropFaults int
-					if err := db2.Update(func(tx *pando.Tx) error {
+					if err := db2.Update(context.Background(), func(tx *pando.Tx) error {
 						rep, err := tx.DropTreeLenient("rotted")
 						if err != nil {
 							return err
@@ -330,7 +330,7 @@ func TestDSTLenientDropLeakSweepAcrossCorruptCrash(t *testing.T) {
 					simulation.SlowDisk("db", dstDiskLatency)
 					go func() {
 						for step := int64(1); step <= 180; step++ {
-							if err := db2.Update(func(tx *pando.Tx) error {
+							if err := db2.Update(context.Background(), func(tx *pando.Tx) error {
 								h, err := tx.Tree("healthy")
 								if err != nil {
 									return err
@@ -359,14 +359,14 @@ func TestDSTLenientDropLeakSweepAcrossCorruptCrash(t *testing.T) {
 					}
 					defer rdb.Close()
 
-					reclaimed, err := rdb.SweepLeaked()
+					reclaimed, err := rdb.SweepLeaked(context.Background())
 					if err != nil {
 						t.Fatalf("post-crash SweepLeaked: %v", err)
 					}
 					if reclaimed == 0 {
 						t.Fatalf("expected post-crash SweepLeaked to reclaim stranded rotted units, got 0")
 					}
-					srep, err := rdb.Scrub()
+					srep, err := rdb.Scrub(context.Background())
 					if err != nil || len(srep.Faults) != 0 {
 						t.Fatalf("post-sweep Scrub: err=%v faults=%v", err, srep.Faults)
 					}
@@ -437,7 +437,7 @@ func TestDSTBlockedPinTargetedTakeAndSidecarCascade(t *testing.T) {
 					// the 540 live odd keys keep intervening unit runs occupied so
 					// coalesceRetired cannot merge the deleted runs, producing >= 540
 					// distinct pin-blocked RPL entries (> rplBlockedBudget = 512).
-					if err := db.Update(func(tx *pando.Tx) error {
+					if err := db.Update(context.Background(), func(tx *pando.Tx) error {
 						tr, err := tx.Tree("pin_churn")
 						if err != nil {
 							return err
@@ -458,7 +458,7 @@ func TestDSTBlockedPinTargetedTakeAndSidecarCascade(t *testing.T) {
 						t.Fatal(err)
 					}
 
-					if err := db.Update(func(tx *pando.Tx) error {
+					if err := db.Update(context.Background(), func(tx *pando.Tx) error {
 						tr, err := tx.Tree("pin_churn")
 						if err != nil {
 							return err
@@ -477,7 +477,7 @@ func TestDSTBlockedPinTargetedTakeAndSidecarCascade(t *testing.T) {
 					// entries, then verify ReusedUnits advances on the next multi-unit write
 					// (proving pullFree hit rplBlockedBudget=512 and targetedTake emitted
 					// on-disk CONSUMED markers!).
-					if err := db.Update(func(tx *pando.Tx) error {
+					if err := db.Update(context.Background(), func(tx *pando.Tx) error {
 						m, err := tx.Tree("multi")
 						if err != nil {
 							return err
@@ -492,7 +492,7 @@ func TestDSTBlockedPinTargetedTakeAndSidecarCascade(t *testing.T) {
 					}); err != nil {
 						t.Fatal(err)
 					}
-					if err := db.Update(func(tx *pando.Tx) error {
+					if err := db.Update(context.Background(), func(tx *pando.Tx) error {
 						m, err := tx.Tree("multi")
 						if err != nil {
 							return err
@@ -502,7 +502,7 @@ func TestDSTBlockedPinTargetedTakeAndSidecarCascade(t *testing.T) {
 						t.Fatal(err)
 					}
 					reusedBefore := db.Stats().ReusedUnits
-					if err := db.Update(func(tx *pando.Tx) error {
+					if err := db.Update(context.Background(), func(tx *pando.Tx) error {
 						m, err := tx.Tree("multi")
 						if err != nil {
 							return err
@@ -526,7 +526,7 @@ func TestDSTBlockedPinTargetedTakeAndSidecarCascade(t *testing.T) {
 					simulation.SlowDisk("db", dstDiskLatency)
 					go func() {
 						for step := int64(1); step <= 140; step++ {
-							if err := db.Update(func(tx *pando.Tx) error {
+							if err := db.Update(context.Background(), func(tx *pando.Tx) error {
 								m, err := tx.Tree("multi")
 								if err != nil {
 									return err
@@ -567,7 +567,7 @@ func TestDSTBlockedPinTargetedTakeAndSidecarCascade(t *testing.T) {
 					if q := rdb.Stats().Quarantined; q != 0 {
 						t.Fatalf("post-crash Quarantined = %d, want 0", q)
 					}
-					srep, err := rdb.Scrub()
+					srep, err := rdb.Scrub(context.Background())
 					if err != nil || len(srep.Faults) != 0 {
 						t.Fatalf("post-crash Scrub: err=%v faults=%v", err, srep.Faults)
 					}
@@ -633,7 +633,7 @@ func TestDSTEncryptedCrashTearAndMaintenance(t *testing.T) {
 					}
 
 					// Seed initial committed state and hold a live Snapshot across the crash.
-					if err := db.Update(func(tx *pando.Tx) error {
+					if err := db.Update(context.Background(), func(tx *pando.Tx) error {
 						rows, err := tx.Tree("rows")
 						if err != nil {
 							return err
@@ -656,7 +656,7 @@ func TestDSTEncryptedCrashTearAndMaintenance(t *testing.T) {
 					simulation.SlowDisk("db", dstDiskLatency)
 					go func() {
 						for step := int64(1); step <= 100; step++ {
-							if err := db.Update(func(tx *pando.Tx) error {
+							if err := db.Update(context.Background(), func(tx *pando.Tx) error {
 								rows, err := tx.Tree("rows")
 								if err != nil {
 									return err
@@ -720,11 +720,11 @@ func TestDSTEncryptedCrashTearAndMaintenance(t *testing.T) {
 					}
 					defer rdb.Close()
 
-					srep, err := rdb.Scrub()
+					srep, err := rdb.Scrub(context.Background())
 					if err != nil || len(srep.Faults) != 0 {
 						t.Fatalf("post-crash Scrub: err=%v faults=%v", err, srep.Faults)
 					}
-					if _, err := rdb.SweepLeaked(); err != nil {
+					if _, err := rdb.SweepLeaked(context.Background()); err != nil {
 						t.Fatalf("post-crash SweepLeaked: %v", err)
 					}
 					if err := rdb.View(func(tx *pando.Tx) error {
@@ -751,7 +751,7 @@ func TestDSTEncryptedCrashTearAndMaintenance(t *testing.T) {
 					}
 					defer sn.Close()
 					clonePath := dstPath + ".clone"
-					if err := sn.CloneTo(clonePath); err != nil {
+					if err := sn.CloneTo(context.Background(), clonePath); err != nil {
 						t.Fatalf("CloneTo: %v", err)
 					}
 					cdb, err := pando.Open(clonePath, pando.Options{MaxSize: 1 << 26, EncryptionKey: key})
@@ -759,7 +759,7 @@ func TestDSTEncryptedCrashTearAndMaintenance(t *testing.T) {
 						t.Fatalf("Open cloned encrypted store: %v", err)
 					}
 					defer cdb.Close()
-					crep, err := cdb.Scrub()
+					crep, err := cdb.Scrub(context.Background())
 					if err != nil || len(crep.Faults) != 0 {
 						t.Fatalf("cloned Scrub: err=%v faults=%v", err, crep.Faults)
 					}
@@ -838,7 +838,7 @@ func TestDSTExploreStripedGateNestedViewAndClose(t *testing.T) {
 			go func() {
 				defer wg.Done()
 				runtime.Gosched()
-				recordViol(db.Update(func(tx *pando.Tx) error {
+				recordViol(db.Update(context.Background(), func(tx *pando.Tx) error {
 					tr, err := tx.Tree("t")
 					if err != nil {
 						return err
@@ -914,7 +914,7 @@ func TestDSTEncryptedAnchoredFaultsAndBackgroundMaint(t *testing.T) {
 					}
 
 					// Seed baseline + Checkpoint epoch 1.
-					if err := db.Update(func(tx *pando.Tx) error {
+					if err := db.Update(context.Background(), func(tx *pando.Tx) error {
 						ta, err := tx.Tree("a")
 						if err != nil {
 							return err
@@ -928,7 +928,7 @@ func TestDSTEncryptedAnchoredFaultsAndBackgroundMaint(t *testing.T) {
 					}); err != nil {
 						t.Fatal(err)
 					}
-					if err := db.Checkpoint(); err != nil {
+					if err := db.Checkpoint(context.Background()); err != nil {
 						t.Fatal(err)
 					}
 					checkpointedEpoch = 1
@@ -936,7 +936,7 @@ func TestDSTEncryptedAnchoredFaultsAndBackgroundMaint(t *testing.T) {
 					// Exercise tight LimitDisk ErrNoSpace abort without latching ErrFaulted.
 					hw := db.Stats().FrontierUnits
 					simulation.LimitDisk("db", int64(hw+1)*4096)
-					limErr := db.Update(func(tx *pando.Tx) error {
+					limErr := db.Update(context.Background(), func(tx *pando.Tx) error {
 						ta, err := tx.Tree("a")
 						if err != nil {
 							return err
@@ -954,7 +954,7 @@ func TestDSTEncryptedAnchoredFaultsAndBackgroundMaint(t *testing.T) {
 					}
 
 					// Exercise FailWriteback on Checkpoint -> ErrFaulted -> Close + same-boot Open!
-					if err := db.UpdateScoped([]string{"b"}, func(tx *pando.Tx) error {
+					if err := db.UpdateScoped(context.Background(), []string{"b"}, func(tx *pando.Tx) error {
 						tb, err := tx.Tree("b")
 						if err != nil {
 							return err
@@ -964,7 +964,7 @@ func TestDSTEncryptedAnchoredFaultsAndBackgroundMaint(t *testing.T) {
 						t.Fatal(err)
 					}
 					simulation.FailWriteback("db")
-					fErr := db.Checkpoint()
+					fErr := db.Checkpoint(context.Background())
 					simulation.HealWriteback("db")
 					if !errors.Is(fErr, pando.ErrFaulted) {
 						t.Fatalf("Checkpoint under FailWriteback = %v, want ErrFaulted", fErr)
@@ -980,7 +980,7 @@ func TestDSTEncryptedAnchoredFaultsAndBackgroundMaint(t *testing.T) {
 					// then leave unanchored epoch 3 + background maintenance running across CrashHost!
 					errs := make(chan error, 2)
 					go func() {
-						errs <- db.UpdateScoped([]string{"a"}, func(tx *pando.Tx) error {
+						errs <- db.UpdateScoped(context.Background(), []string{"a"}, func(tx *pando.Tx) error {
 							ta, err := tx.Tree("a")
 							if err != nil {
 								return err
@@ -992,7 +992,7 @@ func TestDSTEncryptedAnchoredFaultsAndBackgroundMaint(t *testing.T) {
 						})
 					}()
 					go func() {
-						errs <- db.UpdateScoped([]string{"b"}, func(tx *pando.Tx) error {
+						errs <- db.UpdateScoped(context.Background(), []string{"b"}, func(tx *pando.Tx) error {
 							tb, err := tx.Tree("b")
 							if err != nil {
 								return err
@@ -1005,16 +1005,16 @@ func TestDSTEncryptedAnchoredFaultsAndBackgroundMaint(t *testing.T) {
 							t.Fatal(err)
 						}
 					}
-					if _, err := db.DefragStep(16); err != nil {
+					if _, err := db.DefragStep(context.Background(), 16); err != nil {
 						t.Fatal(err)
 					}
-					if err := db.Checkpoint(); err != nil {
+					if err := db.Checkpoint(context.Background()); err != nil {
 						t.Fatal(err)
 					}
 					checkpointedEpoch = 2
 
 					// Unanchored writes + active background Maintenance ticks cut by CrashHost!
-					_ = db.Update(func(tx *pando.Tx) error {
+					_ = db.Update(context.Background(), func(tx *pando.Tx) error {
 						ta, err := tx.Tree("a")
 						if err != nil {
 							return err
@@ -1043,7 +1043,7 @@ func TestDSTEncryptedAnchoredFaultsAndBackgroundMaint(t *testing.T) {
 						t.Fatalf("post-crash Open: %v", err)
 					}
 					defer rdb.Close()
-					rep, err := rdb.Scrub()
+					rep, err := rdb.Scrub(context.Background())
 					if err != nil || len(rep.Faults) != 0 {
 						t.Fatalf("post-crash Scrub: err=%v faults=%v", err, rep.Faults)
 					}
@@ -1142,7 +1142,7 @@ func TestDSTExploreSingleProcessWaitCommitAndCloseRace(t *testing.T) {
 				defer wg.Done()
 				for i := 1; i <= 2; i++ {
 					runtime.Gosched()
-					uerr := db.Update(func(tx *pando.Tx) error {
+					uerr := db.Update(context.Background(), func(tx *pando.Tx) error {
 						tr, err := tx.Tree("kv")
 						if err != nil {
 							return err
@@ -1214,7 +1214,7 @@ func TestDSTExploreUpdateContextCancelAndClose(t *testing.T) {
 			go func() {
 				defer wg.Done()
 				runtime.Gosched()
-				ctxResult = db.UpdateContext(ctx, func(tx *pando.Tx) error {
+				ctxResult = db.Update(ctx, func(tx *pando.Tx) error {
 					ctxRan.Store(true)
 					tr, err := tx.Tree("kv")
 					if err != nil {
@@ -1234,7 +1234,7 @@ func TestDSTExploreUpdateContextCancelAndClose(t *testing.T) {
 				go func() {
 					defer wg.Done()
 					runtime.Gosched()
-					uerr := db.Update(func(tx *pando.Tx) error {
+					uerr := db.Update(context.Background(), func(tx *pando.Tx) error {
 						tr, err := tx.Tree("kv")
 						if err != nil {
 							return err

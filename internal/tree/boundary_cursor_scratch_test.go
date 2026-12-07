@@ -2,6 +2,7 @@ package tree
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"math/rand/v2"
@@ -61,15 +62,18 @@ func TestCursorMidWindowPoisonSetRootResetBoundAndEncryptedWalkScrub(t *testing.
 				t.Fatalf("expected pure genPoisonBit flip (low=%d -> %d, raw=%#x)", lowGenBefore, tr.gen&^genPoisonBit, tr.gen)
 			}
 
-			// Valid(), Key(), and pre-step Value() must immediately refuse despite standing mid-window!
+			// Valid(), Key(), Err(), and pre-step Value() must immediately refuse with ErrPoisoned despite standing mid-window!
 			if cFwd.Valid() || cFwd.Key() != nil {
 				t.Fatalf("mid-window cFwd stayed Valid=%v Key=%q under genPoisonBit", cFwd.Valid(), cFwd.Key())
 			}
-			if val, verr := cFwd.Value(); val != nil || verr != nil {
-				t.Fatalf("pre-step cFwd.Value() under genPoisonBit = (%q, %v), want (nil, nil)", val, verr)
+			if !errors.Is(cFwd.Err(), ErrPoisoned) || errors.Is(cFwd.Err(), ErrCursorInvalidated) {
+				t.Fatalf("pre-step cFwd.Err() under genPoisonBit = %v, want ErrPoisoned (not ErrCursorInvalidated)", cFwd.Err())
 			}
-			if val, verr := cRev.Value(); val != nil || verr != nil {
-				t.Fatalf("pre-step cRev.Value() under genPoisonBit = (%q, %v), want (nil, nil)", val, verr)
+			if val, verr := cFwd.Value(); val != nil || !errors.Is(verr, ErrPoisoned) {
+				t.Fatalf("pre-step cFwd.Value() under genPoisonBit = (%q, %v), want (nil, ErrPoisoned)", val, verr)
+			}
+			if val, verr := cRev.Value(); val != nil || !errors.Is(verr, ErrPoisoned) {
+				t.Fatalf("pre-step cRev.Value() under genPoisonBit = (%q, %v), want (nil, ErrPoisoned)", val, verr)
 			}
 			// Next() and Prev() must NOT take the in-window fast path (c.gen != c.t.gen due to genPoisonBit),
 			// must enter liveSlow, and must latch ErrPoisoned (never ErrCursorInvalidated)!
@@ -315,4 +319,55 @@ func TestCursorMidWindowPoisonSetRootResetBoundAndEncryptedWalkScrub(t *testing.
 			}
 		}
 	})
+}
+
+func TestVisitContextCancellationStopsBeforeNextPage(t *testing.T) {
+	cfg := node.Config{PageSize: 4096, GroupTarget: 16, Checksums: true}
+	m := newMemPager()
+	tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchPlain{}, 0, m, nil)
+	for i := 0; i < 400; i++ {
+		if err := tr.Put(fmt.Appendf(nil, "k%05d", i), bytes.Repeat([]byte{'v'}, 80)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m.commitAll()
+	rd := NewReader(cfg, node.LeafInterleaved{}, node.BranchPlain{}, tr.Root(), m)
+
+	for _, name := range []string{"scrub", "reach"} {
+		t.Run(name, func(t *testing.T) {
+			for _, tc := range []struct {
+				label     string
+				stopAt    int
+				rejectErr error
+			}{
+				{"root-clean", 1, nil},
+				{"leaf-clean", 2, nil},
+				{"leaf-rejected", 2, ErrCorrupt},
+			} {
+				ctx, cancel := context.WithCancel(context.Background())
+				calls := 0
+				pageFn := func(node.UnitID, int) error {
+					calls++
+					if calls == tc.stopAt {
+						cancel()
+						return tc.rejectErr
+					}
+					return nil
+				}
+				var err error
+				if name == "scrub" {
+					err = rd.ScrubRecordsContext(ctx, pageFn, func(node.UnitID, int) {}, nil, nil)
+				} else {
+					err = rd.ReachRecordsContext(ctx, pageFn, func(node.UnitID, int) {}, nil, nil)
+				}
+				cancel()
+				if !errors.Is(err, context.Canceled) || errors.Is(err, ErrCorrupt) || errors.Is(err, ErrRootRejected) {
+					t.Fatalf("%s(%s) = %v, want raw context.Canceled", name, tc.label, err)
+				}
+				if calls != tc.stopAt {
+					t.Fatalf("%s(%s) visited %d pages after cancel, want %d", name, tc.label, calls, tc.stopAt)
+				}
+			}
+		})
+	}
 }

@@ -2,6 +2,7 @@ package pando
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"testing"
 	"unsafe"
@@ -53,7 +54,7 @@ func testReadsBorrowTheMapping(t *testing.T, leaf LeafLayout) {
 	defer db.Close()
 	inline := bytes.Repeat([]byte{0x5c}, 100)
 	big := bytes.Repeat([]byte{0xa7}, 3*4096+17)
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.CreateTree("t", TreeConfig{Leaf: leaf})
 		if err != nil {
 			return err
@@ -115,7 +116,7 @@ func testReadsBorrowTheMapping(t *testing.T, leaf LeafLayout) {
 	// Overwrite both keys repeatedly: the old pages retire, and reuse
 	// would rewrite them were the snapshot not pinning its state.
 	for i := 0; i < 8; i++ {
-		if err := db.Update(func(tx *Tx) error {
+		if err := db.Update(context.Background(), func(tx *Tx) error {
 			tr, err := tx.Tree("t")
 			if err != nil {
 				return err

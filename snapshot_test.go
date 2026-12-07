@@ -1,6 +1,7 @@
 package pando
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -17,7 +18,7 @@ import (
 func TestSnapshotStability(t *testing.T) {
 	db, _ := openTemp(t, Options{})
 	defer db.Close()
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.CreateTree("t", TreeConfig{})
 		if err != nil {
 			return err
@@ -38,7 +39,7 @@ func TestSnapshotStability(t *testing.T) {
 	defer sn.Close()
 	pinnedSeq := sn.Seq()
 	// Churn hard: overwrite everything, range-delete, compact.
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.Tree("t")
 		if err != nil {
 			return err
@@ -53,7 +54,7 @@ func TestSnapshotStability(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i := 0; i < 10; i++ {
-		if _, err := db.CompactStep(256); err != nil {
+		if _, err := db.CompactStep(context.Background(), 256); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -113,7 +114,7 @@ func TestSnapshotStability(t *testing.T) {
 // snapshot releases, and new snapshots refuse once closing began.
 func TestSnapshotDrainGatesClose(t *testing.T) {
 	db, _ := openTemp(t, Options{})
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		_, err := tx.CreateTree("t", TreeConfig{})
 		return err
 	}); err != nil {
@@ -174,14 +175,14 @@ func TestSnapshotHoldsFloor(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = sn.Close() }()
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		return tx.DropTree("t1")
 	}); err != nil {
 		t.Fatal(err)
 	}
 	delete(oracle, "t1")
 	for i := 0; i < 10; i++ {
-		if _, err := db.CompactStep(256); err != nil {
+		if _, err := db.CompactStep(context.Background(), 256); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -206,7 +207,7 @@ func TestSnapshotHoldsFloor(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i := 0; i < 20 && db.Stats().ReleasedUnits == 0; i++ {
-		if _, err := db.CompactStep(256); err != nil {
+		if _, err := db.CompactStep(context.Background(), 256); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -223,7 +224,7 @@ func TestSnapshotHoldsFloor(t *testing.T) {
 func TestSnapshotViewCloseRace(t *testing.T) {
 	db, _ := openTemp(t, Options{})
 	defer db.Close()
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.CreateTree("t", TreeConfig{})
 		if err != nil {
 			return err
@@ -273,7 +274,7 @@ func TestSnapshotViewCloseRace(t *testing.T) {
 	go func() { closeDone <- sn.Close() }()
 	// Churn hard while the View is parked and the Close is racing.
 	for r := 0; r < 6; r++ {
-		if err := db.Update(func(tx *Tx) error {
+		if err := db.Update(context.Background(), func(tx *Tx) error {
 			tr, err := tx.Tree("t")
 			if err != nil {
 				return err
@@ -287,7 +288,7 @@ func TestSnapshotViewCloseRace(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := db.CompactStep(256); err != nil {
+		if _, err := db.CompactStep(context.Background(), 256); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -324,7 +325,7 @@ func TestSnapshotViewRefusesAfterFault(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		_, err := tx.CreateTree("t", TreeConfig{})
 		return err
 	}); err != nil {
@@ -339,7 +340,7 @@ func TestSnapshotViewRefusesAfterFault(t *testing.T) {
 		t.Fatalf("view before the fault: %v", err)
 	}
 	fv.failSync.Store(true)
-	if err := db.Checkpoint(); !errors.Is(err, ErrFaulted) {
+	if err := db.Checkpoint(context.Background()); !errors.Is(err, ErrFaulted) {
 		t.Fatalf("checkpoint under the fault = %v, want ErrFaulted", err)
 	}
 	fv.failSync.Store(false)

@@ -2,6 +2,7 @@ package pando_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"fmt"
 	"log"
@@ -27,7 +28,8 @@ func ExampleOpenOrCreate() {
 	}
 	defer db.Close()
 
-	if err := db.Update(func(tx *pando.Tx) error {
+	ctx := context.Background()
+	if err := db.Update(ctx, func(tx *pando.Tx) error {
 		users, err := tx.Tree("users")
 		if err != nil {
 			return err
@@ -121,7 +123,8 @@ func ExampleDB_UpdateScoped() {
 	defer db.Close()
 
 	// Scoped writes to disjoint trees can execute concurrently within one batch.
-	if err := db.UpdateScoped([]string{"orders"}, func(tx *pando.Tx) error {
+	ctx := context.Background()
+	if err := db.UpdateScoped(ctx, []string{"orders"}, func(tx *pando.Tx) error {
 		orders, err := tx.Tree("orders")
 		if err != nil {
 			return err
@@ -176,7 +179,8 @@ func ExampleDB_Snapshot() {
 	defer snap.Close()
 
 	// Concurrent updates do not affect the pinned snapshot.
-	if err := db.Update(func(tx *pando.Tx) error {
+	ctx := context.Background()
+	if err := db.Update(ctx, func(tx *pando.Tx) error {
 		tr, err := tx.Tree("state")
 		if err != nil {
 			return err
@@ -188,7 +192,7 @@ func ExampleDB_Snapshot() {
 
 	// Export the pinned snapshot online to a standalone file on disk.
 	backupPath := filepath.Join(dir, "backup.pando")
-	if err := snap.CloneTo(backupPath); err != nil {
+	if err := snap.CloneTo(ctx, backupPath); err != nil {
 		log.Fatal(err)
 	}
 

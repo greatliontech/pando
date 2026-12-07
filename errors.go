@@ -80,7 +80,7 @@ const (
 	ErrReadOnly Error = "pando: read-only"
 
 	// ErrOutOfScope reports a write, create, or drop of a tree not listed in an
-	// UpdateScoped or UpdateScopedContext call's declared write scope.
+	// UpdateScoped call's declared write scope.
 	ErrOutOfScope Error = "pando: tree outside the update's declared write scope"
 
 	// ErrTreeNotFound reports opening or dropping a tree name that does not

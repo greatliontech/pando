@@ -267,7 +267,7 @@ func TestTxSeqAndWaitCommitSingleAndCrossProcess(t *testing.T) {
 
 	// Rolled-back Update must not advance Seq; next Update still sees candidate Seq == 2.
 	var rbSeq uint64
-	_ = db.Update(func(tx *Tx) error {
+	_ = db.Update(context.Background(), func(tx *Tx) error {
 		rbSeq = tx.Seq()
 		tr, _ := tx.Tree("a")
 		_ = tr.Put([]byte("k"), []byte("rolled-back"))
@@ -277,7 +277,7 @@ func TestTxSeqAndWaitCommitSingleAndCrossProcess(t *testing.T) {
 		t.Fatalf("rolled-back Update Tx.Seq() = %d, want 2", rbSeq)
 	}
 
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		escapedTx = tx
 		if got := tx.Seq(); got != 2 {
 			return fmt.Errorf("Update after rollback Tx.Seq() = %d, want 2", got)
@@ -306,7 +306,7 @@ func TestTxSeqAndWaitCommitSingleAndCrossProcess(t *testing.T) {
 	holdInBatch := make(chan struct{})
 	allowFinish := make(chan struct{})
 	go func() {
-		_ = db.Update(func(tx *Tx) error {
+		_ = db.Update(context.Background(), func(tx *Tx) error {
 			close(holdInBatch)
 			<-allowFinish
 			tr, _ := tx.Tree("a")
@@ -320,7 +320,7 @@ func TestTxSeqAndWaitCommitSingleAndCrossProcess(t *testing.T) {
 	wgPar.Add(2)
 	go func() {
 		defer wgPar.Done()
-		if err := db.UpdateScoped([]string{"a"}, func(tx *Tx) error {
+		if err := db.UpdateScoped(context.Background(), []string{"a"}, func(tx *Tx) error {
 			seqA.Store(tx.Seq())
 			tr, err := tx.Tree("a")
 			if err != nil {
@@ -333,7 +333,7 @@ func TestTxSeqAndWaitCommitSingleAndCrossProcess(t *testing.T) {
 	}()
 	go func() {
 		defer wgPar.Done()
-		if err := db.UpdateScoped([]string{"b"}, func(tx *Tx) error {
+		if err := db.UpdateScoped(context.Background(), []string{"b"}, func(tx *Tx) error {
 			seqB.Store(tx.Seq())
 			tr, err := tx.Tree("b")
 			if err != nil {
@@ -426,7 +426,7 @@ func TestTxSeqAndWaitCommitSingleAndCrossProcess(t *testing.T) {
 	for i := 0; i < 64; i++ {
 		runtime.Gosched()
 	}
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, _ := tx.Tree("a")
 		return tr.Put([]byte("k"), []byte("v5"))
 	}); err != nil {
@@ -519,7 +519,7 @@ func TestTxSeqAndWaitCommitSingleAndCrossProcess(t *testing.T) {
 		}
 		runtime.Gosched()
 	}
-	if err := dbW.Update(func(tx *Tx) error {
+	if err := dbW.Update(context.Background(), func(tx *Tx) error {
 		tr, _ := tx.Tree("t")
 		return tr.Put([]byte("hello"), []byte("world"))
 	}); err != nil {
@@ -624,7 +624,7 @@ func TestTxSeqAndWaitCommitSingleAndCrossProcess(t *testing.T) {
 	// Pass data barrier (1st sync), write Slot B (Seq=2), then fail slot barrier (2nd sync)!
 	fv.skipSyncs.Store(1)
 	fv.failSync.Store(true)
-	uerr := dbFault.Update(func(tx *Tx) error {
+	uerr := dbFault.Update(context.Background(), func(tx *Tx) error {
 		tr, _ := tx.Tree("t")
 		return tr.Put([]byte("k"), []byte("unbarriered"))
 	})
@@ -726,7 +726,7 @@ func TestCrossProcessReadersFullReclaimSafetyCacheInvalidationAndMaint(t *testin
 				t.Fatalf("Open dbC while reader table full: %v", err)
 			}
 			t.Cleanup(func() { _ = dbC.Close() })
-			if err := dbC.Update(func(tx *Tx) error {
+			if err := dbC.Update(context.Background(), func(tx *Tx) error {
 				tr, err := tx.Tree("data")
 				if err != nil {
 					return err
@@ -740,7 +740,7 @@ func TestCrossProcessReadersFullReclaimSafetyCacheInvalidationAndMaint(t *testin
 
 			// 2. Reclamation safety under peer pin (sn2 on dbB holds Seq == 1 while dbA churns 20 commits).
 			for round := 0; round < 20; round++ {
-				if err := dbA.Update(func(tx *Tx) error {
+				if err := dbA.Update(context.Background(), func(tx *Tx) error {
 					tr, err := tx.Tree("data")
 					if err != nil {
 						return err
@@ -787,7 +787,7 @@ func TestCrossProcessReadersFullReclaimSafetyCacheInvalidationAndMaint(t *testin
 
 			// 3. After releasing sn2, dbA deletes churn keys and reuses reclaimed unit IDs;
 			// dbB's next View must invalidate plainCache + verifiedSets and read fresh bytes!
-			if err := dbA.Update(func(tx *Tx) error {
+			if err := dbA.Update(context.Background(), func(tx *Tx) error {
 				tr, err := tx.Tree("data")
 				if err != nil {
 					return err
@@ -800,7 +800,7 @@ func TestCrossProcessReadersFullReclaimSafetyCacheInvalidationAndMaint(t *testin
 				t.Fatal(err)
 			}
 			for round := 0; round < 6; round++ {
-				if err := dbA.Update(func(tx *Tx) error {
+				if err := dbA.Update(context.Background(), func(tx *Tx) error {
 					tr, _ := tx.Tree("data")
 					return tr.Put([]byte("large"), bytes.Repeat([]byte{byte('0' + round)}, 20*1024))
 				}); err != nil {
@@ -830,7 +830,7 @@ func TestCrossProcessReadersFullReclaimSafetyCacheInvalidationAndMaint(t *testin
 			}
 			sizePeak := sizePeakInfo.Size()
 
-			if err := dbA.Update(func(tx *Tx) error {
+			if err := dbA.Update(context.Background(), func(tx *Tx) error {
 				tr, _ := tx.Tree("data")
 				_, _ = tr.Delete([]byte("large"))
 				return nil
@@ -839,14 +839,14 @@ func TestCrossProcessReadersFullReclaimSafetyCacheInvalidationAndMaint(t *testin
 			}
 			// Drain RPL across two small commits so tail units become pool-reclaimable.
 			for i := 0; i < 4; i++ {
-				if _, err := dbA.CompactStep(64); err != nil {
+				if _, err := dbA.CompactStep(context.Background(), 64); err != nil {
 					t.Fatalf("pre-pin CompactStep %d: %v", i, err)
 				}
 			}
 			// Re-grow tail, hold peer snapshot BEFORE lowering frontier? Wait: a snapshot BEFORE delete pins the tail pages;
 			// a snapshot AFTER delete (so tail pages ARE free in RPL) at Seq < compactCommitSeq allows HighWater to lower
 			// while deferring OS file truncation until snBeforeCompact closes!
-			if err := dbA.Update(func(tx *Tx) error {
+			if err := dbA.Update(context.Background(), func(tx *Tx) error {
 				tr, _ := tx.Tree("data")
 				for i := 0; i < 8; i++ {
 					if err := tr.Put([]byte(fmt.Sprintf("tail-%d", i)), bytes.Repeat([]byte("T"), 16*1024)); err != nil {
@@ -864,7 +864,7 @@ func TestCrossProcessReadersFullReclaimSafetyCacheInvalidationAndMaint(t *testin
 			grownSize := grownInfo.Size()
 			_ = sizePeak
 
-			if err := dbA.Update(func(tx *Tx) error {
+			if err := dbA.Update(context.Background(), func(tx *Tx) error {
 				tr, _ := tx.Tree("data")
 				for i := 0; i < 8; i++ {
 					_, _ = tr.Delete([]byte(fmt.Sprintf("tail-%d", i)))
@@ -881,7 +881,7 @@ func TestCrossProcessReadersFullReclaimSafetyCacheInvalidationAndMaint(t *testin
 			}
 			defer snBeforeCompact.Close()
 			for i := 0; i < 4; i++ {
-				if _, err := dbA.CompactStep(128); err != nil {
+				if _, err := dbA.CompactStep(context.Background(), 128); err != nil {
 					t.Fatalf("CompactStep under peer pin: %v", err)
 				}
 			}
@@ -922,7 +922,7 @@ func TestCrossProcessReadersFullReclaimSafetyCacheInvalidationAndMaint(t *testin
 					}
 				}
 			}()
-			if err := dbB.Update(func(tx *Tx) error {
+			if err := dbB.Update(context.Background(), func(tx *Tx) error {
 				tr, err := tx.Tree("data")
 				if err != nil {
 					return err
@@ -938,7 +938,7 @@ func TestCrossProcessReadersFullReclaimSafetyCacheInvalidationAndMaint(t *testin
 			// If dbB.Update coincided with a transient (Seq=1, Root=0) pre-stabilize
 			// window in the tight dbA.View loop and deferred truncation, peer dbB's
 			// Checkpoint still derives pendingShrink from (sz, HighWater) and shrinks!
-			if err := dbB.Checkpoint(); err != nil {
+			if err := dbB.Checkpoint(context.Background()); err != nil {
 				t.Fatal(err)
 			}
 
@@ -959,7 +959,7 @@ func TestCrossProcessReadersFullReclaimSafetyCacheInvalidationAndMaint(t *testin
 				names:   []string{"data"},
 			}
 			dbA.p.SetCircuitExclusions([]node.UnitRange{{Lo: 4, Hi: 8}})
-			if err := dbB.Update(func(tx *Tx) error {
+			if err := dbB.Update(context.Background(), func(tx *Tx) error {
 				tr, err := tx.Tree("data")
 				if err != nil {
 					return err
@@ -968,7 +968,7 @@ func TestCrossProcessReadersFullReclaimSafetyCacheInvalidationAndMaint(t *testin
 			}); err != nil {
 				t.Fatal(err)
 			}
-			if err := dbA.Update(func(tx *Tx) error {
+			if err := dbA.Update(context.Background(), func(tx *Tx) error {
 				tr, err := tx.Tree("data")
 				if err != nil {
 					return err
@@ -981,7 +981,7 @@ func TestCrossProcessReadersFullReclaimSafetyCacheInvalidationAndMaint(t *testin
 				t.Fatalf("defrag circuit not abandoned on peer commit adoption: defrag=%v excl=%d", dbA.defrag, dbA.p.CircuitExclusionCount())
 			}
 
-			rep, err := dbB.Scrub()
+			rep, err := dbB.Scrub(context.Background())
 			if err != nil || len(rep.Faults) != 0 {
 				t.Fatalf("Scrub = (%+v, %v), want 0 faults", rep, err)
 			}
@@ -1019,7 +1019,7 @@ func TestCrossProcessReadersFullReclaimSafetyCacheInvalidationAndMaint(t *testin
 				seenRoots = append(seenRoots, recordRoot())
 				var reusedRoot node.UnitID
 				for round := 0; round < 16; round++ {
-					if uerr := dbA.Update(func(tx *Tx) error {
+					if uerr := dbA.Update(context.Background(), func(tx *Tx) error {
 						tr, terr := tx.Tree("data")
 						if terr != nil {
 							return terr
@@ -1047,7 +1047,7 @@ func TestCrossProcessReadersFullReclaimSafetyCacheInvalidationAndMaint(t *testin
 				relanded := false
 				for round := 0; round < 32; round++ {
 					var curR node.UnitID
-					if uerr := dbA.Update(func(tx *Tx) error {
+					if uerr := dbA.Update(context.Background(), func(tx *Tx) error {
 						tr, _ := tx.Tree("data")
 						if perr := tr.Put([]byte("inline"), []byte(fmt.Sprintf("reland-%d", round))); perr != nil {
 							return perr
@@ -1143,14 +1143,14 @@ func TestCrossProcessReadersFullReclaimSafetyCacheInvalidationAndMaint(t *testin
 
 		// While snReachingVictim is open on dbB, dbC.SweepLeaked walks snReachingVictim's Root via <path>.lock
 		// and refuses with ErrDigest!
-		if _, err := dbC.SweepLeaked(); !errors.Is(err, ErrDigest) {
+		if _, err := dbC.SweepLeaked(context.Background()); !errors.Is(err, ErrDigest) {
 			t.Fatalf("dbC.SweepLeaked while peer pins rotted tree = %v, want ErrDigest", err)
 		}
 		_ = snReachingVictim.Close()
 
 		// Now only snEarly (Seq 1 < dropSeq) remains open on dbB: dbC.SweepLeaked reclaims victimChild,
 		// AND retains FlagLeakPending because snEarly precedes dbC's open/adopted Seq!
-		swept, err := dbC.SweepLeaked()
+		swept, err := dbC.SweepLeaked(context.Background())
 		if err != nil || swept != 1 {
 			t.Fatalf("dbC.SweepLeaked under snEarly = (%d, %v), want (1, nil)", swept, err)
 		}
@@ -1162,7 +1162,7 @@ func TestCrossProcessReadersFullReclaimSafetyCacheInvalidationAndMaint(t *testin
 		// on a daemon handle opened BEFORE a second lenient drop: maintTick must sync
 		// peer FlagLeakPending and run SweepLeaked automatically!
 		_ = snEarly.Close()
-		if _, err := dbC.SweepLeaked(); err != nil {
+		if _, err := dbC.SweepLeaked(context.Background()); err != nil {
 			t.Fatalf("final dbC.SweepLeaked: %v", err)
 		}
 		if dbC.p.LeakPending() {
@@ -1223,7 +1223,7 @@ func TestCrossProcessReadersFullReclaimSafetyCacheInvalidationAndMaint(t *testin
 		}
 		defer snOnly.Close()
 
-		if err := dbFullA.Update(func(tx *Tx) error {
+		if err := dbFullA.Update(context.Background(), func(tx *Tx) error {
 			tr, err := tx.CreateTree("victim3", TreeConfig{})
 			if err != nil {
 				return err
@@ -1240,7 +1240,7 @@ func TestCrossProcessReadersFullReclaimSafetyCacheInvalidationAndMaint(t *testin
 		}
 		var v3Child node.UnitID
 		// Since all reader slots are full, inspect victim3's child inside a read-only Update on dbFullA.
-		if err := dbFullA.Update(func(tx *Tx) error {
+		if err := dbFullA.Update(context.Background(), func(tx *Tx) error {
 			raw, _, err := tx.reg().Get([]byte("victim3"))
 			if err != nil {
 				return err
@@ -1264,14 +1264,14 @@ func TestCrossProcessReadersFullReclaimSafetyCacheInvalidationAndMaint(t *testin
 		}
 		defer dbFullC.Close()
 
-		if swept, err := dbFullC.SweepLeaked(); err != nil || swept != 1 {
+		if swept, err := dbFullC.SweepLeaked(context.Background()); err != nil || swept != 1 {
 			t.Fatalf("dbFullC.SweepLeaked under snOnly = (%d, %v), want (1, nil)", swept, err)
 		}
 		if !dbFullC.p.LeakPending() {
 			t.Fatal("dbFullC cleared FlagLeakPending while snOnly preceded the lenient drop")
 		}
 		_ = snOnly.Close()
-		if _, err := dbFullC.SweepLeaked(); err != nil {
+		if _, err := dbFullC.SweepLeaked(context.Background()); err != nil {
 			t.Fatal(err)
 		}
 		if dbFullC.p.LeakPending() {
@@ -1338,7 +1338,7 @@ func TestCrossProcessReadersFullReclaimSafetyCacheInvalidationAndMaint(t *testin
 			t.Fatalf("fixture: sentinelSlot %d >= snSeq1.slotIdx %d", sentinelSlot, snSeq1.slotIdx)
 		}
 		dbDedupA.coord.PublishReaderSlot(sentinelSlot, 1, 0)
-		if _, err := dbDedupA.SweepLeaked(); !errors.Is(err, ErrDigest) {
+		if _, err := dbDedupA.SweepLeaked(context.Background()); !errors.Is(err, ErrDigest) {
 			dbDedupA.coord.ReleaseReaderSlot(sentinelSlot)
 			t.Fatalf("SweepLeaked skipped {Seq:1, Root:R} behind {Seq:1, Root:0} sentinel: got %v, want ErrDigest", err)
 		}
@@ -1442,7 +1442,7 @@ func TestPropCrossProcessMultiHandleEquivalence(t *testing.T) {
 				v := string(bytes.Repeat([]byte{'a' + byte(step%26)}, valLen))
 				var observedSeq uint64
 				changed := false
-				if err := h.Update(func(tx *Tx) error {
+				if err := h.Update(context.Background(), func(tx *Tx) error {
 					observedSeq = tx.Seq()
 					tr, err := tx.Tree("kv")
 					if err != nil {
@@ -1517,13 +1517,13 @@ func TestPropCrossProcessMultiHandleEquivalence(t *testing.T) {
 					snaps = append(snaps[:idx], snaps[idx+1:]...)
 				}
 			case 5: // CompactStep / DefragStep / SweepLeaked
-				if _, err := h.CompactStep(32); err != nil {
+				if _, err := h.CompactStep(context.Background(), 32); err != nil {
 					t.Fatal(err)
 				}
-				if _, err := h.DefragStep(32); err != nil {
+				if _, err := h.DefragStep(context.Background(), 32); err != nil {
 					t.Fatal(err)
 				}
-				if _, err := h.SweepLeaked(); err != nil {
+				if _, err := h.SweepLeaked(context.Background()); err != nil {
 					t.Fatal(err)
 				}
 				// Maintenance commits may have advanced curSeq; sync model history to latest durable Seq.
@@ -1566,11 +1566,11 @@ func TestPropCrossProcessMultiHandleEquivalence(t *testing.T) {
 		}
 		snaps = nil
 
-		swept, err := h0.SweepLeaked()
+		swept, err := h0.SweepLeaked(context.Background())
 		if err != nil || swept != 0 {
 			t.Fatalf("final SweepLeaked = (%d, %v), want (0, nil)", swept, err)
 		}
-		rep, err := h1.Scrub()
+		rep, err := h1.Scrub(context.Background())
 		if err != nil || len(rep.Faults) != 0 {
 			t.Fatalf("final Scrub = (%+v, %v), want clean", rep, err)
 		}
@@ -1725,7 +1725,7 @@ func TestCrossProcessIntraHandleAndPeerConcurrentRaceMatrix(t *testing.T) {
 				for i := 0; i < rounds; i++ {
 					g := gen.Add(1)
 					val := fmt.Appendf(nil, "%04d", g)
-					recordErr(hA.Update(func(tx *Tx) error {
+					recordErr(hA.Update(context.Background(), func(tx *Tx) error {
 						ta, err := tx.Tree("a")
 						if err != nil {
 							return err
@@ -1742,7 +1742,7 @@ func TestCrossProcessIntraHandleAndPeerConcurrentRaceMatrix(t *testing.T) {
 						}
 						return ta.Put(fmt.Appendf(nil, "k/%04d", i), bytes.Repeat([]byte{'x'}, 512))
 					}))
-					recordErr(hA.UpdateScoped([]string{"s1"}, func(tx *Tx) error {
+					recordErr(hA.UpdateScoped(context.Background(), []string{"s1"}, func(tx *Tx) error {
 						tr, err := tx.Tree("s1")
 						if err != nil {
 							return err
@@ -1757,18 +1757,18 @@ func TestCrossProcessIntraHandleAndPeerConcurrentRaceMatrix(t *testing.T) {
 				defer wg.Done()
 				<-start
 				for i := 0; i < rounds/2; i++ {
-					recordErr(hA.UpdateScoped([]string{"s2"}, func(tx *Tx) error {
+					recordErr(hA.UpdateScoped(context.Background(), []string{"s2"}, func(tx *Tx) error {
 						tr, err := tx.Tree("s2")
 						if err != nil {
 							return err
 						}
 						return tr.Put(fmt.Appendf(nil, "s2/%04d", i), bytes.Repeat([]byte{'q'}, 256))
 					}))
-					_, err := hA.CompactStep(4)
+					_, err := hA.CompactStep(context.Background(), 4)
 					recordErr(err)
-					_, err = hA.DefragStep(4)
+					_, err = hA.DefragStep(context.Background(), 4)
 					recordErr(err)
-					_, err = hA.SweepLeaked()
+					_, err = hA.SweepLeaked(context.Background())
 					recordErr(err)
 				}
 			}()
@@ -1804,7 +1804,7 @@ func TestCrossProcessIntraHandleAndPeerConcurrentRaceMatrix(t *testing.T) {
 					if werr != nil && !errors.Is(werr, context.DeadlineExceeded) {
 						recordErr(werr)
 					}
-					rep, serr := hA.Scrub()
+					rep, serr := hA.Scrub(context.Background())
 					if serr != nil {
 						recordErr(serr)
 					} else if len(rep.Faults) != 0 {
@@ -1822,7 +1822,7 @@ func TestCrossProcessIntraHandleAndPeerConcurrentRaceMatrix(t *testing.T) {
 				for i := 0; i < rounds/2; i++ {
 					g := gen.Add(1)
 					val := fmt.Appendf(nil, "%04d", g)
-					recordErr(hB.Update(func(tx *Tx) error {
+					recordErr(hB.Update(context.Background(), func(tx *Tx) error {
 						ta, err := tx.Tree("a")
 						if err != nil {
 							return err
@@ -1885,7 +1885,7 @@ func TestCrossProcessIntraHandleAndPeerConcurrentRaceMatrix(t *testing.T) {
 			<-start
 			payload := bytes.Repeat([]byte{'G'}, 3072)
 			for i := 0; i < commits; i++ {
-				if err := dbFault.Update(func(tx *Tx) error {
+				if err := dbFault.Update(context.Background(), func(tx *Tx) error {
 					tr, err := tx.Tree("t")
 					if err != nil {
 						return err
@@ -1896,7 +1896,7 @@ func TestCrossProcessIntraHandleAndPeerConcurrentRaceMatrix(t *testing.T) {
 					return
 				}
 				if i%4 == 3 {
-					if err := dbFault.Update(func(tx *Tx) error {
+					if err := dbFault.Update(context.Background(), func(tx *Tx) error {
 						tr, err := tx.Tree("t")
 						if err != nil {
 							return err
@@ -1907,7 +1907,7 @@ func TestCrossProcessIntraHandleAndPeerConcurrentRaceMatrix(t *testing.T) {
 						errCh <- err
 						return
 					}
-					if _, err := dbFault.CompactStep(8); err != nil {
+					if _, err := dbFault.CompactStep(context.Background(), 8); err != nil {
 						errCh <- err
 						return
 					}

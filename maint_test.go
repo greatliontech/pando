@@ -2,6 +2,7 @@ package pando
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -30,7 +31,7 @@ func seedMaint(t *testing.T, db *DB, trees, n int) map[string]map[string]string 
 		name := fmt.Sprintf("t%d", ti)
 		chained := ti == trees-1
 		oracle[name] = map[string]string{}
-		if err := db.Update(func(tx *Tx) error {
+		if err := db.Update(context.Background(), func(tx *Tx) error {
 			cfg := TreeConfig{}
 			if chained {
 				cfg = TreeConfig{Branch: BranchBuffered, SidecarDepth: 3}
@@ -102,7 +103,7 @@ func TestSweepHealthyFindsNothing(t *testing.T) {
 	defer db.Close()
 	oracle := seedMaint(t, db, 3, 800)
 	// Churn: deletes feed the RPL so listed/pooled accounting is live.
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.Tree("t0")
 		if err != nil {
 			return err
@@ -127,7 +128,7 @@ func TestSweepHealthyFindsNothing(t *testing.T) {
 		})
 	}()
 	<-pinHeld
-	swept, err := db.SweepLeaked()
+	swept, err := db.SweepLeaked(context.Background())
 	close(release)
 	if err != nil {
 		t.Fatal(err)
@@ -146,7 +147,7 @@ func TestSweepReclaimsLeak(t *testing.T) {
 	defer db.Close()
 	oracle := seedMaint(t, db, 2, 500)
 	const leak = 7
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		// Fabricate the leak: allocate pages and lose them (written,
 		// unreferenced, unlisted — the quarantined-page shape).
 		for i := 0; i < leak; i++ {
@@ -162,7 +163,7 @@ func TestSweepReclaimsLeak(t *testing.T) {
 		t.Fatal(err)
 	}
 	oracle["t0"]["anchor"] = "v"
-	swept, err := db.SweepLeaked()
+	swept, err := db.SweepLeaked(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -174,7 +175,7 @@ func TestSweepReclaimsLeak(t *testing.T) {
 	}
 	// A second sweep finds nothing: the first one's own commit is
 	// clean and the reclaimed pages are accounted.
-	swept2, err := db.SweepLeaked()
+	swept2, err := db.SweepLeaked(context.Background())
 	if err != nil || swept2 != 0 {
 		t.Fatalf("second sweep: %d, %v", swept2, err)
 	}
@@ -193,7 +194,7 @@ func TestScrubCleanAndCorrupt(t *testing.T) {
 	// tree enumeration instead of exercising collect-and-continue).
 	// A sidecar-armed buffered tree rides along so the scrub walk
 	// covers sidecar pages end to end.
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.CreateTree("seg", TreeConfig{Leaf: LeafSegregated})
 		if err != nil {
 			return err
@@ -216,7 +217,7 @@ func TestScrubCleanAndCorrupt(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	rep, err := db.Scrub()
+	rep, err := db.Scrub(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -276,9 +277,9 @@ func TestScrubCleanAndCorrupt(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db2.Close()
-	rep2, err := db2.Scrub()
-	if err != nil {
-		t.Fatal(err)
+	rep2, err := db2.Scrub(context.Background())
+	if !errors.Is(err, ErrCorrupt) || !errors.Is(err, ErrDigest) {
+		t.Fatalf("scrub over corrupted pages err = %v, want ErrCorrupt+ErrDigest", err)
 	}
 	pageFaults, runFaults, sidecarFaults := 0, 0, 0
 	for _, f := range rep2.Faults {
@@ -317,7 +318,7 @@ func TestScrubCatchesOverflowHeadRot(t *testing.T) {
 	}{{"reserved", 200}, {"type", 0}} {
 		t.Run(flip.name, func(t *testing.T) {
 			db, path := openTemp(t, Options{})
-			if err := db.Update(func(tx *Tx) error {
+			if err := db.Update(context.Background(), func(tx *Tx) error {
 				tr, err := tx.CreateTree("big", TreeConfig{})
 				if err != nil {
 					return err
@@ -367,9 +368,9 @@ func TestScrubCatchesOverflowHeadRot(t *testing.T) {
 			}); !errors.Is(err, ErrCorrupt) || !errors.Is(err, ErrDigest) {
 				t.Fatalf("a read through the rotten head answered %v, want the head's digest fault", err)
 			}
-			rep, err := db2.Scrub()
-			if err != nil {
-				t.Fatal(err)
+			rep, err := db2.Scrub(context.Background())
+			if !errors.Is(err, ErrCorrupt) || !errors.Is(err, ErrDigest) {
+				t.Fatalf("scrub over rotten overflow heads err = %v, want ErrCorrupt+ErrDigest", err)
 			}
 			headFaults := 0
 			for _, f := range rep.Faults {
@@ -392,7 +393,7 @@ func TestCompactShrinksFile(t *testing.T) {
 	db, path := openTemp(t, Options{})
 	oracle := seedMaint(t, db, 3, 1200)
 	// Free the bulk: drop two of the three trees.
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		if err := tx.DropTree("t1"); err != nil {
 			return err
 		}
@@ -408,7 +409,7 @@ func TestCompactShrinksFile(t *testing.T) {
 	}
 	var released uint64
 	for i := 0; i < 60; i++ {
-		rep, err := db.CompactStep(512)
+		rep, err := db.CompactStep(context.Background(), 512)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -434,7 +435,7 @@ func TestCompactShrinksFile(t *testing.T) {
 	// Conservation witness: compaction leaked nothing — a sweep over
 	// the compacted state finds zero unaccounted pages (orphaned
 	// relocation targets would surface exactly here).
-	if swept, err := db.SweepLeaked(); err != nil || swept != 0 {
+	if swept, err := db.SweepLeaked(context.Background()); err != nil || swept != 0 {
 		t.Fatalf("post-compaction sweep: %d leaked, %v", swept, err)
 	}
 	if err := db.Close(); err != nil {
@@ -448,7 +449,7 @@ func TestCompactShrinksFile(t *testing.T) {
 	checkOracle(t, db2, oracle)
 	// Clean scrub on the compacted file: relocation preserved every
 	// digest and reference.
-	rep, err := db2.Scrub()
+	rep, err := db2.Scrub(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -489,7 +490,7 @@ func TestCompactConvergesInteriorFree(t *testing.T) {
 	db, _ := openTemp(t, Options{})
 	defer db.Close()
 	oracle := seedMaint(t, db, 1, 1200)
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.Tree("t0")
 		if err != nil {
 			return err
@@ -505,7 +506,7 @@ func TestCompactConvergesInteriorFree(t *testing.T) {
 	}
 	start := db.p.HighWater()
 	for i := 0; i < 40; i++ {
-		if _, err := db.CompactStep(256); err != nil {
+		if _, err := db.CompactStep(context.Background(), 256); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -514,7 +515,7 @@ func TestCompactConvergesInteriorFree(t *testing.T) {
 		t.Fatalf("frontier converged %d -> %d; interior-free compaction stalled", start, end)
 	}
 	checkOracle(t, db, oracle)
-	rep, err := db.Scrub()
+	rep, err := db.Scrub(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -535,7 +536,7 @@ func TestSweepSharesBatch(t *testing.T) {
 	var swept int
 	runCoBatched(t, db, []func() error{
 		func() error { // co-batched writer: allocates AND retires in the batch ahead of SweepLeaked
-			return db.Update(func(tx *Tx) error {
+			return db.Update(context.Background(), func(tx *Tx) error {
 				tr, err := tx.Tree("t0")
 				if err != nil {
 					return err
@@ -552,7 +553,7 @@ func TestSweepSharesBatch(t *testing.T) {
 		},
 		func() error {
 			var err error
-			swept, err = db.SweepLeaked()
+			swept, err = db.SweepLeaked(context.Background())
 			return err
 		},
 	})
@@ -562,7 +563,7 @@ func TestSweepSharesBatch(t *testing.T) {
 	// Churn past the floor so a wrongly-listed live page would be
 	// reused and the loss become visible, then verify everything.
 	for r := 0; r < 5; r++ {
-		if err := db.Update(func(tx *Tx) error {
+		if err := db.Update(context.Background(), func(tx *Tx) error {
 			tr, err := tx.Tree("t0")
 			if err != nil {
 				return err
@@ -582,7 +583,7 @@ func TestSweepSharesBatch(t *testing.T) {
 func TestCompactReleaseAnchored(t *testing.T) {
 	db, path := openTemp(t, Options{Anchored: true})
 	oracle := seedMaint(t, db, 3, 1200)
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		if err := tx.DropTree("t1"); err != nil {
 			return err
 		}
@@ -597,11 +598,11 @@ func TestCompactReleaseAnchored(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i := 0; i < 40; i++ {
-		if _, err := db.CompactStep(512); err != nil {
+		if _, err := db.CompactStep(context.Background(), 512); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := db.Checkpoint(); err != nil {
+	if err := db.Checkpoint(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	if got := db.Stats().ReleasedUnits; got == 0 {
@@ -644,7 +645,7 @@ func TestScrubBesideWrites(t *testing.T) {
 				return
 			default:
 			}
-			if err := db.Update(func(tx *Tx) error {
+			if err := db.Update(context.Background(), func(tx *Tx) error {
 				tr, err := tx.Tree("t0")
 				if err != nil {
 					return err
@@ -657,7 +658,7 @@ func TestScrubBesideWrites(t *testing.T) {
 		}
 	}()
 	for i := 0; i < 10; i++ {
-		rep, err := db.Scrub()
+		rep, err := db.Scrub(context.Background())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -677,7 +678,7 @@ func TestSweepQuarantineCycle(t *testing.T) {
 	db, path := openTemp(t, Options{})
 	oracle := seedMaint(t, db, 2, 600)
 	// Churn so the retired-page log carries a real chain.
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.Tree("t0")
 		if err != nil {
 			return err
@@ -703,7 +704,7 @@ func TestSweepQuarantineCycle(t *testing.T) {
 	if db2.Stats().Quarantined == 0 {
 		t.Fatal("corrupted chain surfaced no quarantine")
 	}
-	swept, err := db2.SweepLeaked()
+	swept, err := db2.SweepLeaked(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -718,7 +719,7 @@ func TestSweepQuarantineCycle(t *testing.T) {
 	}
 	checkOracle(t, db2, oracle)
 	// The reclaimed space is genuinely reusable: churn and verify.
-	if err := db2.Update(func(tx *Tx) error {
+	if err := db2.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.Tree("t0")
 		if err != nil {
 			return err
@@ -732,7 +733,7 @@ func TestSweepQuarantineCycle(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	rep, err := db2.Scrub()
+	rep, err := db2.Scrub(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -757,7 +758,7 @@ func TestCompactSkipReportsUnfinished(t *testing.T) {
 	sawSkip := false
 	for i := 0; i < 400 && !sawSkip; i++ {
 		before := db.stats.maintSkips.Load()
-		rep, err := db.compactStep(64, true, false)
+		rep, err := db.compactStep(context.Background(), 64, true, false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -782,7 +783,7 @@ func TestCompactSkipReportsUnfinished(t *testing.T) {
 	sawFull := false
 	for i := 0; i < maintCompactPassEvery+1; i++ {
 		before := db.stats.maintSkips.Load()
-		rep, err := db.compactStep(64, true, false)
+		rep, err := db.compactStep(context.Background(), 64, true, false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -816,7 +817,7 @@ func TestCompactIdleWithoutRelease(t *testing.T) {
 	// space, so a relocation attempt has somewhere to move pages to,
 	// while both trees stay live (no droppable bulk, no releasable
 	// tail).
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		for _, name := range []string{"t0", "t1"} {
 			tr, err := tx.Tree(name)
 			if err != nil {
@@ -841,7 +842,7 @@ func TestCompactIdleWithoutRelease(t *testing.T) {
 	// (Release checks use lifetime-counter deltas — CompactReport's
 	// Released is lifetime, not per-step.)
 	relBefore := db.Stats().ReleasedUnits
-	rep, err := db.compactStep(8, true, false)
+	rep, err := db.compactStep(context.Background(), 8, true, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -861,7 +862,7 @@ func TestCompactIdleWithoutRelease(t *testing.T) {
 	// loop tick 2 of a fresh DB (the public leg below consumes no
 	// tick number), safely inside the maintCompactPassEvery window, so
 	// the bootstrap pass cannot mask the verdict.
-	if _, err := db.compactStep(8, true, false); err != nil {
+	if _, err := db.compactStep(context.Background(), 8, true, false); err != nil {
 		t.Fatal(err)
 	}
 	st = db.Stats()
@@ -874,7 +875,7 @@ func TestCompactIdleWithoutRelease(t *testing.T) {
 	// loop tick declines — an explicit CompactStep still runs its
 	// full pass.
 	skipsBeforePublic := st.MaintSkips
-	if _, err := db.CompactStep(8); err != nil {
+	if _, err := db.CompactStep(context.Background(), 8); err != nil {
 		t.Fatal(err)
 	}
 	if got := db.Stats().MaintSkips; got != skipsBeforePublic {
@@ -886,7 +887,7 @@ func TestCompactIdleWithoutRelease(t *testing.T) {
 	// again. Dropping most of one tree makes tail space droppable;
 	// drive private ticks until a release fires, then assert the
 	// very next tick is not skipped.
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		return tx.DropTree("t1")
 	}); err != nil {
 		t.Fatal(err)
@@ -894,7 +895,7 @@ func TestCompactIdleWithoutRelease(t *testing.T) {
 	released := false
 	relBase := db.Stats().ReleasedUnits
 	for i := 0; i < 200 && !released; i++ {
-		if _, err := db.compactStep(256, true, false); err != nil {
+		if _, err := db.compactStep(context.Background(), 256, true, false); err != nil {
 			t.Fatal(err)
 		}
 		released = db.Stats().ReleasedUnits > relBase
@@ -904,7 +905,7 @@ func TestCompactIdleWithoutRelease(t *testing.T) {
 	}
 	st = db.Stats()
 	skipsAfterRelease := st.MaintSkips
-	if _, err := db.compactStep(256, true, false); err != nil {
+	if _, err := db.compactStep(context.Background(), 256, true, false); err != nil {
 		t.Fatal(err)
 	}
 	st = db.Stats()
@@ -925,7 +926,7 @@ func TestCadenceWindowUnshiftable(t *testing.T) {
 	seedMaint(t, db, 1, 400)
 	// Reach idle: a fruitless cadenced tick under steady state.
 	for i := 0; i < 2*maintCompactPassEvery; i++ {
-		if _, err := db.compactStep(64, true, false); err != nil {
+		if _, err := db.compactStep(context.Background(), 64, true, false); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -947,17 +948,17 @@ func TestCadenceWindowUnshiftable(t *testing.T) {
 	// would decline every tick — under the private tick counter the
 	// alignment is inert.
 	if db.stats.maintSteps.Load()%2 == 0 {
-		if _, err := db.CompactStep(64); err != nil {
+		if _, err := db.CompactStep(context.Background(), 64); err != nil {
 			t.Fatal(err)
 		}
 	}
 	// Interleave: public call, then loop tick, for a full window.
 	skipsBefore := db.Stats().MaintSkips
 	for i := 0; i < maintCompactPassEvery; i++ {
-		if _, err := db.CompactStep(64); err != nil {
+		if _, err := db.CompactStep(context.Background(), 64); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := db.compactStep(64, true, false); err != nil {
+		if _, err := db.compactStep(context.Background(), 64, true, false); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -980,10 +981,10 @@ func TestSweepSparesPinnedOlderState(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer sn.Close()
-	if err := db.Update(func(tx *Tx) error { return tx.DropTree("t0") }); err != nil {
+	if err := db.Update(context.Background(), func(tx *Tx) error { return tx.DropTree("t0") }); err != nil {
 		t.Fatal(err)
 	}
-	swept, err := db.SweepLeaked()
+	swept, err := db.SweepLeaked(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1047,7 +1048,7 @@ func registryLeaves(t *testing.T, db *DB) []node.UnitID {
 // spans several leaves under a branch root.
 func seedWideRegistry(t *testing.T, db *DB, trees int) {
 	t.Helper()
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		for i := 0; i < trees; i++ {
 			tr, err := tx.CreateTree(fmt.Sprintf("t%03d", i), TreeConfig{})
 			if err != nil {
@@ -1122,9 +1123,12 @@ func TestScrubRejectsARegistryLeafRottedAfterOpen(t *testing.T) {
 			}
 			rotAt(t, path, rotten, arm.off, []byte{0xFF})
 			rotAt(t, path, laterRoot, 512, []byte{0xFF, 0xFF, 0xFF, 0xFF})
-			rep, err := db.Scrub()
-			if err != nil {
-				t.Fatalf("scrub returned %v: the pass did not continue past the rotten leaf", err)
+			rep, err := db.Scrub(context.Background())
+			if !errors.Is(err, ErrCorrupt) || !errors.Is(err, ErrDigest) {
+				t.Fatalf("scrub over rotten registry leaf err = %v, want ErrCorrupt+ErrDigest", err)
+			}
+			if arm.off == 0 && !errors.Is(err, ErrStructure) {
+				t.Fatalf("scrub over mixed structure+digest faults err = %v, want both ErrStructure and ErrDigest", err)
 			}
 			byPage := map[uint64][]error{}
 			for _, f := range rep.Faults {
@@ -1159,7 +1163,7 @@ func TestScrubRejectsARegistryLeafRottedAfterOpen(t *testing.T) {
 		seedWideRegistry(t, db, trees)
 		root := db.committed.Load().Root()
 		rotAt(t, path, root, 700, []byte{0xFF, 0xFF})
-		rep, err := db.Scrub()
+		rep, err := db.Scrub(context.Background())
 		if !errors.Is(err, tree.ErrRootRejected) || !errors.Is(err, pager.ErrPageDigest) {
 			t.Fatalf("scrub over a rotted registry root = %v, want the root rejected with its digest fault", err)
 		}
@@ -1247,7 +1251,7 @@ func TestSweepRefusesARegistryRottedAfterOpen(t *testing.T) {
 				patchOff, patch = 5, []byte{0xFF}
 			}
 			rotAt(t, path, leaf, patchOff, patch)
-			swept, err := db.SweepLeaked()
+			swept, err := db.SweepLeaked(context.Background())
 			if err == nil {
 				t.Fatalf("a sweep over a rotted registry completed and re-entered %d units", swept)
 			}
@@ -1289,7 +1293,7 @@ func TestSweepRefusesARegistryRottedAfterOpen(t *testing.T) {
 func TestSweepRefusesATreeBranchRottedAfterOpen(t *testing.T) {
 	db, path := openTemp(t, Options{})
 	defer db.Close()
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.CreateTree("t", TreeConfig{})
 		if err != nil {
 			return err
@@ -1322,7 +1326,7 @@ func TestSweepRefusesATreeBranchRottedAfterOpen(t *testing.T) {
 		t.Fatal(err)
 	}
 	rotAt(t, path, root, 700, []byte{0xFF, 0xFF})
-	swept, err := db.SweepLeaked()
+	swept, err := db.SweepLeaked(context.Background())
 	if !errors.Is(err, pager.ErrPageDigest) || swept != 0 {
 		t.Fatalf("sweep over a rotted branch = %d, %v; want nothing re-entered and the digest fault", swept, err)
 	}
@@ -1337,7 +1341,7 @@ func TestSweepRefusesATreeBranchRottedAfterOpen(t *testing.T) {
 func TestScrubRejectsAnInteriorBranchRottedAfterOpen(t *testing.T) {
 	db, path := openTemp(t, Options{})
 	defer db.Close()
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.CreateTree("t", TreeConfig{})
 		if err != nil {
 			return err
@@ -1380,9 +1384,9 @@ func TestScrubRejectsAnInteriorBranchRottedAfterOpen(t *testing.T) {
 		t.Fatal(err)
 	}
 	rotAt(t, path, interior, 5, []byte{0xFF})
-	rep, err := db.Scrub()
-	if err != nil {
-		t.Fatalf("scrub returned %v: the pass did not continue past the rotten branch", err)
+	rep, err := db.Scrub(context.Background())
+	if !errors.Is(err, ErrCorrupt) || !errors.Is(err, ErrDigest) {
+		t.Fatalf("scrub over rotten interior branch err = %v, want ErrCorrupt+ErrDigest", err)
 	}
 	if len(rep.Faults) != 1 || rep.Faults[0].Page != uint64(interior) || !errors.Is(rep.Faults[0].Err, pager.ErrPageDigest) {
 		t.Fatalf("faults %v: want exactly the rotten branch %d's digest fault", rep.Faults, interior)
@@ -1392,7 +1396,7 @@ func TestScrubRejectsAnInteriorBranchRottedAfterOpen(t *testing.T) {
 	if want := regFrames + treeFrames - (subtreeFrames - 1); rep.Units != want {
 		t.Fatalf("scrub verified %d units, want %d: every frame outside the rotten branch's subtree", rep.Units, want)
 	}
-	swept, err := db.SweepLeaked()
+	swept, err := db.SweepLeaked(context.Background())
 	if !errors.Is(err, pager.ErrPageDigest) || swept != 0 {
 		t.Fatalf("sweep over a rotted interior branch = %d, %v; want nothing re-entered and the digest fault", swept, err)
 	}
@@ -1447,9 +1451,9 @@ func TestScrubRejectsASidecarRottedAfterOpen(t *testing.T) {
 				t.Fatalf("fixture: no sidecar chain of two or more pages (head %d, behind %d)", head, behind)
 			}
 			rotAt(t, path, head, arm.off, bytes.Repeat([]byte{0xFF}, 8))
-			rep, err := db.Scrub()
-			if err != nil {
-				t.Fatal(err)
+			rep, err := db.Scrub(context.Background())
+			if !errors.Is(err, ErrCorrupt) {
+				t.Fatalf("scrub over rotten sidecar err = %v, want ErrCorrupt", err)
 			}
 			if len(rep.Faults) != 1 || rep.Faults[0].Page != uint64(head) {
 				t.Fatalf("faults %v: want exactly the rotten chain head %d's", rep.Faults, head)
@@ -1505,7 +1509,7 @@ func rotRPLSegments(t *testing.T, path string) {
 func TestLoopCountsFailuresAndRetriesARefusedSweepAtCadence(t *testing.T) {
 	db, path := openTemp(t, Options{})
 	seedMaint(t, db, 2, 600)
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.Tree("t0")
 		if err != nil {
 			return err
@@ -1570,14 +1574,14 @@ func TestLoopCountsCompactionAndDefragFailures(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		_, err := tx.CreateTree("t", TreeConfig{})
 		return err
 	}); err != nil {
 		t.Fatal(err)
 	}
 	fv.failSync.Store(true)
-	if err := db.Checkpoint(); !errors.Is(err, ErrFaulted) {
+	if err := db.Checkpoint(context.Background()); !errors.Is(err, ErrFaulted) {
 		t.Fatalf("checkpoint under the fault = %v, want ErrFaulted", err)
 	}
 	fv.failSync.Store(false)
@@ -1635,7 +1639,7 @@ func TestLoopRetriesARefusedCompactionAtCadence(t *testing.T) {
 // that follows — and the tree reads as corrupt rather than vanishing.
 func TestSweepRefusesAStructurallyRottenRoot(t *testing.T) {
 	db, path := openTemp(t, Options{NoChecksums: true})
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		for _, name := range []string{"sound", "rotten"} {
 			tr, err := tx.CreateTree(name, TreeConfig{})
 			if err != nil {
@@ -1716,13 +1720,13 @@ func TestSweepRefusesAStructurallyRottenRoot(t *testing.T) {
 	if err := readRotten(); !errors.Is(err, ErrCorrupt) {
 		t.Fatalf("fixture: the rotten root reads %v, want ErrCorrupt", err)
 	}
-	if swept, err := db2.SweepLeaked(); !errors.Is(err, ErrCorrupt) || swept != 0 {
+	if swept, err := db2.SweepLeaked(context.Background()); !errors.Is(err, ErrCorrupt) || swept != 0 {
 		t.Fatalf("the sweep over a tree whose root refuses to parse = %d, %v; want ErrCorrupt and nothing re-entered", swept, err)
 	}
 	// Reuse after the refused sweep: no allocation lands on any unit
 	// the tree reached.
 	for i := 0; i < 20; i++ {
-		if err := db2.Update(func(tx *Tx) error {
+		if err := db2.Update(context.Background(), func(tx *Tx) error {
 			tr, err := tx.Tree("sound")
 			if err != nil {
 				return err

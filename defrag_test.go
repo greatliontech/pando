@@ -2,6 +2,7 @@ package pando
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -34,7 +35,7 @@ func TestDefragPacksStrandedFragmentation(t *testing.T) {
 	for i := range big {
 		big[i] = 0x7E
 	}
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.CreateTree("t", TreeConfig{})
 		if err != nil {
 			return err
@@ -48,7 +49,7 @@ func TestDefragPacksStrandedFragmentation(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.Tree("t")
 		if err != nil {
 			return err
@@ -65,7 +66,7 @@ func TestDefragPacksStrandedFragmentation(t *testing.T) {
 
 	// One more commit so the retirements are behind the anchor and
 	// eligible.
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.Tree("t")
 		if err != nil {
 			return err
@@ -82,7 +83,7 @@ func TestDefragPacksStrandedFragmentation(t *testing.T) {
 	// The disease: a 40-page extent cannot be served by the scattered
 	// singles — the frontier grows by at least the run.
 	hwBefore := db.p.HighWater()
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.Tree("t")
 		if err != nil {
 			return err
@@ -107,7 +108,7 @@ func TestDefragPacksStrandedFragmentation(t *testing.T) {
 		if i > 200 {
 			t.Fatal("200 slices without completing a circuit")
 		}
-		rep, err := db.DefragStep(64)
+		rep, err := db.DefragStep(context.Background(), 64)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -127,7 +128,7 @@ func TestDefragPacksStrandedFragmentation(t *testing.T) {
 	}
 	// Eligibility: the re-retired window needs the anchor past its
 	// seq — one settling commit.
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.Tree("t")
 		if err != nil {
 			return err
@@ -151,7 +152,7 @@ func TestDefragPacksStrandedFragmentation(t *testing.T) {
 		wide2[i] = 0x22
 	}
 	hwBefore = db.p.HighWater()
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.Tree("t")
 		if err != nil {
 			return err
@@ -176,7 +177,7 @@ func TestDefragPacksStrandedFragmentation(t *testing.T) {
 func TestDefragCadenceBootstrapOnly(t *testing.T) {
 	db, _ := openTemp(t, Options{})
 	defer db.Close()
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		_, err := tx.CreateTree("t", TreeConfig{})
 		return err
 	}); err != nil {
@@ -186,7 +187,7 @@ func TestDefragCadenceBootstrapOnly(t *testing.T) {
 	// Ticks 1..N-1 skip regardless of state; tick N runs its pass.
 	for i := 1; i < maintDefragStartEvery; i++ {
 		skipsBefore := db.Stats().MaintSkips
-		if _, err := db.defragStep(64, true, false); err != nil {
+		if _, err := db.defragStep(context.Background(), 64, true, false); err != nil {
 			t.Fatal(err)
 		}
 		if got := db.Stats().MaintSkips; got != skipsBefore+1 {
@@ -194,7 +195,7 @@ func TestDefragCadenceBootstrapOnly(t *testing.T) {
 		}
 	}
 	skipsBefore := db.Stats().MaintSkips
-	if _, err := db.defragStep(64, true, false); err != nil {
+	if _, err := db.defragStep(context.Background(), 64, true, false); err != nil {
 		t.Fatal(err)
 	}
 	if got := db.Stats().MaintSkips; got != skipsBefore {
@@ -202,11 +203,11 @@ func TestDefragCadenceBootstrapOnly(t *testing.T) {
 	}
 
 	// An explicit call stays unconditional mid-window.
-	if _, err := db.defragStep(64, true, false); err != nil { // tick N+1: skips
+	if _, err := db.defragStep(context.Background(), 64, true, false); err != nil { // tick N+1: skips
 		t.Fatal(err)
 	}
 	skipsBefore = db.Stats().MaintSkips
-	if _, err := db.DefragStep(64); err != nil {
+	if _, err := db.DefragStep(context.Background(), 64); err != nil {
 		t.Fatal(err)
 	}
 	if got := db.Stats().MaintSkips; got != skipsBefore {
@@ -239,7 +240,7 @@ func testDefragConvergesQuiescent(t *testing.T, keys int) {
 	db, _ := openTemp(t, Options{})
 	defer db.Close()
 	big := make([]byte, 3000)
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.CreateTree("t", TreeConfig{})
 		if err != nil {
 			return err
@@ -253,7 +254,7 @@ func testDefragConvergesQuiescent(t *testing.T, keys int) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.Tree("t")
 		if err != nil {
 			return err
@@ -279,7 +280,7 @@ func testDefragConvergesQuiescent(t *testing.T, keys int) {
 	marked := map[uint64]bool{}
 	var chosenThisCircuit []uint64
 	for i := 0; i < 400; i++ {
-		rep, err := db.DefragStep(64)
+		rep, err := db.DefragStep(context.Background(), 64)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -316,7 +317,7 @@ func testDefragConvergesQuiescent(t *testing.T, keys int) {
 	// And stays converged: the terminal state is stable.
 	packedAt := db.Stats().DefragPacked
 	for i := 0; i < 3; i++ {
-		rep, err := db.DefragStep(64)
+		rep, err := db.DefragStep(context.Background(), 64)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -337,7 +338,7 @@ func TestDefragCadenceDefersUnderPin(t *testing.T) {
 	db, _ := openTemp(t, Options{})
 	defer db.Close()
 	big := make([]byte, 3000)
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.CreateTree("t", TreeConfig{})
 		if err != nil {
 			return err
@@ -355,7 +356,7 @@ func TestDefragCadenceDefersUnderPin(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.Tree("t")
 		if err != nil {
 			return err
@@ -375,12 +376,12 @@ func TestDefragCadenceDefersUnderPin(t *testing.T) {
 
 	// Advance to the bootstrap tick under the pin: it must defer.
 	for i := 1; i < maintDefragStartEvery; i++ {
-		if _, err := db.defragStep(64, true, false); err != nil {
+		if _, err := db.defragStep(context.Background(), 64, true, false); err != nil {
 			t.Fatal(err)
 		}
 	}
 	skipsBefore := db.Stats().MaintSkips
-	if _, err := db.defragStep(64, true, false); err != nil {
+	if _, err := db.defragStep(context.Background(), 64, true, false); err != nil {
 		t.Fatal(err)
 	}
 	if got := db.Stats().MaintSkips; got != skipsBefore+1 {
@@ -391,12 +392,12 @@ func TestDefragCadenceDefersUnderPin(t *testing.T) {
 	// fragmentation.
 	snap.Close()
 	for i := 1; i < maintDefragStartEvery; i++ {
-		if _, err := db.defragStep(64, true, false); err != nil {
+		if _, err := db.defragStep(context.Background(), 64, true, false); err != nil {
 			t.Fatal(err)
 		}
 	}
 	skipsBefore = db.Stats().MaintSkips
-	rep, err := db.defragStep(64, true, false)
+	rep, err := db.defragStep(context.Background(), 64, true, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -421,7 +422,7 @@ func TestDefragCoexistsWithCompaction(t *testing.T) {
 	build := func(t *testing.T) *DB {
 		db, _ := openTemp(t, Options{})
 		big := make([]byte, 3000)
-		if err := db.Update(func(tx *Tx) error {
+		if err := db.Update(context.Background(), func(tx *Tx) error {
 			tr, err := tx.CreateTree("t", TreeConfig{})
 			if err != nil {
 				return err
@@ -435,7 +436,7 @@ func TestDefragCoexistsWithCompaction(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		if err := db.Update(func(tx *Tx) error {
+		if err := db.Update(context.Background(), func(tx *Tx) error {
 			tr, err := tx.Tree("t")
 			if err != nil {
 				return err
@@ -455,17 +456,17 @@ func TestDefragCoexistsWithCompaction(t *testing.T) {
 	dbA := build(t) // compaction alone — the control
 	defer dbA.Close()
 	for i := 0; i < 40; i++ {
-		if _, err := dbA.CompactStep(64); err != nil {
+		if _, err := dbA.CompactStep(context.Background(), 64); err != nil {
 			t.Fatal(err)
 		}
 	}
 	dbB := build(t) // the pair, alternating like the loop
 	defer dbB.Close()
 	for i := 0; i < 40; i++ {
-		if _, err := dbB.CompactStep(64); err != nil {
+		if _, err := dbB.CompactStep(context.Background(), 64); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := dbB.DefragStep(64); err != nil {
+		if _, err := dbB.DefragStep(context.Background(), 64); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -474,7 +475,7 @@ func TestDefragCoexistsWithCompaction(t *testing.T) {
 	// listed — finish it, then let compaction settle, before
 	// comparing end states.
 	for i := 0; i < 200; i++ {
-		rep, err := dbB.DefragStep(64)
+		rep, err := dbB.DefragStep(context.Background(), 64)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -483,13 +484,13 @@ func TestDefragCoexistsWithCompaction(t *testing.T) {
 		}
 	}
 	for i := 0; i < 20; i++ {
-		if _, err := dbB.CompactStep(64); err != nil {
+		if _, err := dbB.CompactStep(context.Background(), 64); err != nil {
 			t.Fatal(err)
 		}
 	}
 	// The control gets the same extra compaction allowance.
 	for i := 0; i < 20; i++ {
-		if _, err := dbA.CompactStep(64); err != nil {
+		if _, err := dbA.CompactStep(context.Background(), 64); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -520,7 +521,7 @@ func TestDefragCompletionVerifiesWholly(t *testing.T) {
 	db, _ := openTemp(t, Options{})
 	defer db.Close()
 	big := make([]byte, 3000)
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.CreateTree("t", TreeConfig{})
 		if err != nil {
 			return err
@@ -534,7 +535,7 @@ func TestDefragCompletionVerifiesWholly(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.Tree("t")
 		if err != nil {
 			return err
@@ -552,7 +553,7 @@ func TestDefragCompletionVerifiesWholly(t *testing.T) {
 	// Start a circuit, then interleave compaction (exempt from the
 	// bar; its lowest-first placement lands in the chosen windows —
 	// the lowest free space) while driving the circuit to done.
-	rep, err := db.DefragStep(64)
+	rep, err := db.DefragStep(context.Background(), 64)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -562,10 +563,10 @@ func TestDefragCompletionVerifiesWholly(t *testing.T) {
 	windows := rep.Windows
 	var final DefragReport
 	for i := 0; i < 200; i++ {
-		if _, err := db.CompactStep(64); err != nil {
+		if _, err := db.CompactStep(context.Background(), 64); err != nil {
 			t.Fatal(err)
 		}
-		rep, err := db.DefragStep(64)
+		rep, err := db.DefragStep(context.Background(), 64)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -598,7 +599,7 @@ func TestDefragPinAbandonsCircuit(t *testing.T) {
 	db, _ := openTemp(t, Options{})
 	defer db.Close()
 	big := make([]byte, 3000)
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.CreateTree("t", TreeConfig{})
 		if err != nil {
 			return err
@@ -612,7 +613,7 @@ func TestDefragPinAbandonsCircuit(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.Tree("t")
 		if err != nil {
 			return err
@@ -628,7 +629,7 @@ func TestDefragPinAbandonsCircuit(t *testing.T) {
 	}
 
 	// Start a circuit (explicit slice) — the bar is installed.
-	rep, err := db.DefragStep(64)
+	rep, err := db.DefragStep(context.Background(), 64)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -645,7 +646,7 @@ func TestDefragPinAbandonsCircuit(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer snap.Close()
-	if _, err := db.defragStep(64, true, false); err != nil {
+	if _, err := db.defragStep(context.Background(), 64, true, false); err != nil {
 		t.Fatal(err)
 	}
 	if got := db.p.CircuitExclusionCount(); got != 0 {
@@ -662,7 +663,7 @@ func TestDefragCircuitTeardownOnStop(t *testing.T) {
 	db, _ := openTemp(t, Options{})
 	defer db.Close()
 	big := make([]byte, 3000)
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.CreateTree("t", TreeConfig{})
 		if err != nil {
 			return err
@@ -676,7 +677,7 @@ func TestDefragCircuitTeardownOnStop(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.Tree("t")
 		if err != nil {
 			return err
@@ -690,7 +691,7 @@ func TestDefragCircuitTeardownOnStop(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	rep, err := db.DefragStep(64)
+	rep, err := db.DefragStep(context.Background(), 64)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -793,7 +794,7 @@ func TestWedgePathAdvancesRotation(t *testing.T) {
 	// second leaf placed at [W_A-3, W_A+1), followed by 3 droppable units at
 	// W_A+1..3, and "b_unwedged" (1-unit root leaf at W_B+0 + 3 droppable units
 	// at W_B+1..3).
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		a, err := tx.CreateTree("a_wedged", TreeConfig{NodeSize: Node16KiB, GroupTarget: 1})
 		if err != nil {
 			return err
@@ -816,7 +817,7 @@ func TestWedgePathAdvancesRotation(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		a, err := tx.Tree("a_wedged")
 		if err != nil {
 			return err
@@ -891,7 +892,7 @@ func TestWedgePathAdvancesRotation(t *testing.T) {
 	// Drain any RPL units retired by Step 2 using 1-unit leaves so zero
 	// 4-unit runs survive outside [W_A, W_B].
 	if db.Stats().ReclaimBacklogUnits > 0 {
-		if err := db.Update(func(tx *Tx) error {
+		if err := db.Update(context.Background(), func(tx *Tx) error {
 			for s := 0; db.p.Metrics().ListedUnits+db.p.Metrics().PoolUnits > 0; s++ {
 				zs, err := tx.CreateTree(fmt.Sprintf("z_sink_%02d", s), TreeConfig{})
 				if err != nil {
@@ -907,7 +908,7 @@ func TestWedgePathAdvancesRotation(t *testing.T) {
 		}
 	}
 
-	if err := db.Update(func(tx *Tx) error {
+	if err := db.Update(context.Background(), func(tx *Tx) error {
 		zk, err := tx.Tree("z_keep")
 		if err != nil {
 			return err
@@ -927,7 +928,7 @@ func TestWedgePathAdvancesRotation(t *testing.T) {
 	// no-progress slices because no unbarred 2-unit run exists outside [W_A, W_B].
 	var c1Done bool
 	for i := 0; i < maintWedgeSlices+2; i++ {
-		rep, err := db.DefragStep(4)
+		rep, err := db.DefragStep(context.Background(), 4)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -951,7 +952,7 @@ func TestWedgePathAdvancesRotation(t *testing.T) {
 	totalMoved := 0
 	var c2Final DefragReport
 	for i := 0; i < maintWedgeSlices+3; i++ {
-		rep, err := db.DefragStep(4)
+		rep, err := db.DefragStep(context.Background(), 4)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -965,7 +966,7 @@ func TestWedgePathAdvancesRotation(t *testing.T) {
 		t.Fatalf("circuit 2 after wedge rotation: done=%v moved=%d marked=%d, want true, >=1, 1",
 			c2Final.CircuitDone, totalMoved, c2Final.Marked)
 	}
-	if rep, err := db.Scrub(); err != nil || len(rep.Faults) != 0 {
+	if rep, err := db.Scrub(context.Background()); err != nil || len(rep.Faults) != 0 {
 		t.Fatalf("Scrub after wedge rotation: err=%v faults=%v", err, rep.Faults)
 	}
 }
@@ -994,7 +995,7 @@ func TestCloseClearsInFlightDefragCircuitAndScrubMalformedRootRegistry(t *testin
 		// reg.ScrubRecords's Validate catches it).
 		db, path := openTemp(t, Options{NoChecksums: true})
 		defer db.Close()
-		if err := db.Update(func(tx *Tx) error {
+		if err := db.Update(context.Background(), func(tx *Tx) error {
 			tr, err := tx.CreateTree("only", TreeConfig{})
 			if err != nil {
 				return err
@@ -1005,7 +1006,7 @@ func TestCloseClearsInFlightDefragCircuitAndScrubMalformedRootRegistry(t *testin
 		}
 		root := db.committed.Load().Root()
 		rotAt(t, path, root, 6, []byte{0x0D, 0x00})
-		rep, err := db.Scrub()
+		rep, err := db.Scrub(context.Background())
 		if !errors.Is(err, ErrCorrupt) || !errors.Is(err, ErrStructure) {
 			t.Fatalf("Scrub on malformed NoChecksums registry root = %v, want ErrCorrupt+ErrStructure", err)
 		}
@@ -1023,9 +1024,9 @@ func TestCloseClearsInFlightDefragCircuitAndScrubMalformedRootRegistry(t *testin
 			t.Fatalf("expected >= 3 registry leaves, got %d", len(leaves))
 		}
 		rotAt(t, path2, leaves[1], 6, []byte{0x0D, 0x00})
-		rep2, err2 := db2.Scrub()
-		if err2 != nil {
-			t.Fatalf("non-root registry Validate failure aborted Scrub: %v", err2)
+		rep2, err2 := db2.Scrub(context.Background())
+		if !errors.Is(err2, ErrCorrupt) || !errors.Is(err2, ErrStructure) {
+			t.Fatalf("non-root registry Validate err = %v, want ErrCorrupt+ErrStructure", err2)
 		}
 		if len(rep2.Faults) != 1 || rep2.Faults[0].Page != uint64(leaves[1]) || !errors.Is(rep2.Faults[0].Err, ErrStructure) {
 			t.Fatalf("non-root registry Validate faults = %+v, want 1 ErrStructure on %d", rep2.Faults, leaves[1])
@@ -1039,7 +1040,7 @@ func TestCloseClearsInFlightDefragCircuitAndScrubMalformedRootRegistry(t *testin
 		// NodeSizeExp: 1 (2 units/frame) + multi-leaf registry (200 small trees)
 		// so rep.Units pins exact multi-unit and registry unit charging across
 		// non-root tree frames, tree roots, non-root registry leaves, and regRoot.
-		if err := db.Update(func(tx *Tx) error {
+		if err := db.Update(context.Background(), func(tx *Tx) error {
 			tr, err := tx.CreateTree("enc", TreeConfig{NodeSize: Node8KiB, Branch: BranchBuffered, SidecarDepth: 2})
 			if err != nil {
 				return err
@@ -1068,7 +1069,7 @@ func TestCloseClearsInFlightDefragCircuitAndScrubMalformedRootRegistry(t *testin
 			t.Fatalf("PlainCacheEntries after clear = %d, want 0", got)
 		}
 
-		cleanRep, err := db.Scrub()
+		cleanRep, err := db.Scrub(context.Background())
 		if err != nil || len(cleanRep.Faults) != 0 || cleanRep.Units == 0 {
 			t.Fatalf("encrypted Scrub = (%+v, %v)", cleanRep, err)
 		}
@@ -1076,7 +1077,7 @@ func TestCloseClearsInFlightDefragCircuitAndScrubMalformedRootRegistry(t *testin
 			t.Fatalf("encrypted Scrub populated %d plainCache entries, want 0", got)
 		}
 
-		if _, err := db.SweepLeaked(); err != nil {
+		if _, err := db.SweepLeaked(context.Background()); err != nil {
 			t.Fatalf("encrypted SweepLeaked: %v", err)
 		}
 		if got := db.p.PlainCacheEntries(); got != 0 {
@@ -1088,7 +1089,7 @@ func TestCloseClearsInFlightDefragCircuitAndScrubMalformedRootRegistry(t *testin
 			t.Fatal(err)
 		}
 		clonePath := filepath.Join(t.TempDir(), "enc-clone.pando")
-		if err := sn.CloneTo(clonePath); err != nil {
+		if err := sn.CloneTo(context.Background(), clonePath); err != nil {
 			_ = sn.Close()
 			t.Fatalf("encrypted CloneTo: %v", err)
 		}
@@ -1148,7 +1149,7 @@ func TestCloseClearsInFlightDefragCircuitAndScrubMalformedRootRegistry(t *testin
 		}
 		flip := func(u node.UnitID) { flipAt(u, 16) }
 		assertClean := func(stage string) {
-			rep, err := db.Scrub()
+			rep, err := db.Scrub(context.Background())
 			if err != nil || len(rep.Faults) != 0 || rep.Units != cleanRep.Units {
 				t.Fatalf("%s restore Scrub = (%+v, %v), want clean Units=%d", stage, rep, err, cleanRep.Units)
 			}
@@ -1158,10 +1159,10 @@ func TestCloseClearsInFlightDefragCircuitAndScrubMalformedRootRegistry(t *testin
 		// cleanRep.Units (since a leaf has no children beneath it and its own
 		// 2 units are charged on ErrPageDigest). Fix back afterward.
 		flip(encLeaf)
-		repLeaf, err := db.Scrub()
+		repLeaf, err := db.Scrub(context.Background())
 		flip(encLeaf)
-		if err != nil || len(repLeaf.Faults) != 1 || repLeaf.Faults[0].Page != uint64(encLeaf) || repLeaf.Units != cleanRep.Units {
-			t.Fatalf("tampered encrypted leaf: rep=%+v err=%v, want Units=%d on %d", repLeaf, err, cleanRep.Units, encLeaf)
+		if !errors.Is(err, ErrCorrupt) || !errors.Is(err, ErrDigest) || len(repLeaf.Faults) != 1 || repLeaf.Faults[0].Page != uint64(encLeaf) || repLeaf.Units != cleanRep.Units {
+			t.Fatalf("tampered encrypted leaf: rep=%+v err=%v, want ErrCorrupt+ErrDigest Units=%d on %d", repLeaf, err, cleanRep.Units, encLeaf)
 		}
 		assertClean("encLeaf")
 
@@ -1173,11 +1174,11 @@ func TestCloseClearsInFlightDefragCircuitAndScrubMalformedRootRegistry(t *testin
 			return h.t.Reach(func(_ node.UnitID, u int) { encTotalUnits += u }, func(node.UnitID, int) {})
 		})
 		flip(encRoot)
-		repTreeRoot, err := db.Scrub()
+		repTreeRoot, err := db.Scrub(context.Background())
 		flip(encRoot)
 		wantTreeRootUnits := cleanRep.Units - encTotalUnits + 2
-		if err != nil || len(repTreeRoot.Faults) != 1 || repTreeRoot.Faults[0].Page != uint64(encRoot) || repTreeRoot.Units != wantTreeRootUnits {
-			t.Fatalf("tampered encrypted tree root: rep=%+v err=%v, want Units=%d on %d", repTreeRoot, err, wantTreeRootUnits, encRoot)
+		if !errors.Is(err, ErrCorrupt) || !errors.Is(err, ErrDigest) || len(repTreeRoot.Faults) != 1 || repTreeRoot.Faults[0].Page != uint64(encRoot) || repTreeRoot.Units != wantTreeRootUnits {
+			t.Fatalf("tampered encrypted tree root: rep=%+v err=%v, want ErrCorrupt+ErrDigest Units=%d on %d", repTreeRoot, err, wantTreeRootUnits, encRoot)
 		}
 		assertClean("encRoot")
 
@@ -1201,11 +1202,11 @@ func TestCloseClearsInFlightDefragCircuitAndScrubMalformedRootRegistry(t *testin
 			})
 		})
 		flip(regLeaves[0])
-		repRegLeaf, err := db.Scrub()
+		repRegLeaf, err := db.Scrub(context.Background())
 		flip(regLeaves[0])
 		wantRegLeafUnits := cleanRep.Units - regLeafRecords
-		if err != nil || len(repRegLeaf.Faults) != 1 || repRegLeaf.Faults[0].Page != uint64(regLeaves[0]) || repRegLeaf.Units != wantRegLeafUnits {
-			t.Fatalf("tampered encrypted non-root registry leaf: rep=%+v err=%v, want Units=%d on %d", repRegLeaf, err, wantRegLeafUnits, regLeaves[0])
+		if !errors.Is(err, ErrCorrupt) || !errors.Is(err, ErrDigest) || len(repRegLeaf.Faults) != 1 || repRegLeaf.Faults[0].Page != uint64(regLeaves[0]) || repRegLeaf.Units != wantRegLeafUnits {
+			t.Fatalf("tampered encrypted non-root registry leaf: rep=%+v err=%v, want ErrCorrupt+ErrDigest Units=%d on %d", repRegLeaf, err, wantRegLeafUnits, regLeaves[0])
 		}
 		assertClean("regLeaf")
 
@@ -1228,7 +1229,7 @@ func TestCloseClearsInFlightDefragCircuitAndScrubMalformedRootRegistry(t *testin
 		}
 		regRoot := db.committed.Load().Root()
 		flipAt(regRoot, 0)
-		repRot, errRot := db.Scrub()
+		repRot, errRot := db.Scrub(context.Background())
 		if !errors.Is(errRot, ErrCorrupt) || !errors.Is(errRot, ErrDigest) {
 			t.Fatalf("encrypted Scrub over tampered warm registry root = %v, want ErrCorrupt+ErrDigest", errRot)
 		}
@@ -1282,7 +1283,7 @@ func TestCompactAndDefragRollbackStateAndCountersOnFailure(t *testing.T) {
 		// first and relocates Moved > 0 units into "00-spacer"'s freed low space before
 		// hitting "b").
 		for _, name := range []string{"00-spacer", "b", "a"} {
-			if err := db.Update(func(tx *Tx) error {
+			if err := db.Update(context.Background(), func(tx *Tx) error {
 				tr, err := tx.CreateTree(name, TreeConfig{})
 				if err != nil {
 					return err
@@ -1297,12 +1298,12 @@ func TestCompactAndDefragRollbackStateAndCountersOnFailure(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		if err := db.Update(func(tx *Tx) error {
+		if err := db.Update(context.Background(), func(tx *Tx) error {
 			return tx.DropTree("00-spacer")
 		}); err != nil {
 			t.Fatal(err)
 		}
-		if err := db.Update(func(tx *Tx) error {
+		if err := db.Update(context.Background(), func(tx *Tx) error {
 			trB, err := tx.Tree("b")
 			if err != nil {
 				return err
@@ -1326,7 +1327,7 @@ func TestCompactAndDefragRollbackStateAndCountersOnFailure(t *testing.T) {
 		// 1. Mid-walk ErrCorrupt on tree "b" after relocating pages of tree "a":
 		// flip byte 0 (page type) so t.nodePage(bTail) rejects even with pageVerified set.
 		flipByte(t, path, bTail, 0)
-		rep, err := db.CompactStep(128)
+		rep, err := db.CompactStep(context.Background(), 128)
 		flipByte(t, path, bTail, 0)
 		if !errors.Is(err, ErrCorrupt) {
 			t.Fatalf("CompactStep on corrupt tree b = %v, want ErrCorrupt", err)
@@ -1340,7 +1341,7 @@ func TestCompactAndDefragRollbackStateAndCountersOnFailure(t *testing.T) {
 
 		// 2. Commit-time ErrNoSpace after the closure relocated pages cleanly.
 		fv.failWrites.Store(true)
-		repSpace, errSpace := db.CompactStep(64)
+		repSpace, errSpace := db.CompactStep(context.Background(), 64)
 		fv.failWrites.Store(false)
 		if !errors.Is(errSpace, ErrNoSpace) {
 			t.Fatalf("CompactStep under failWrites = %v, want ErrNoSpace", errSpace)
@@ -1353,7 +1354,7 @@ func TestCompactAndDefragRollbackStateAndCountersOnFailure(t *testing.T) {
 		}
 
 		// Restored store compacts cleanly afterward.
-		repOK, err := db.CompactStep(64)
+		repOK, err := db.CompactStep(context.Background(), 64)
 		if err != nil || repOK.Moved == 0 {
 			t.Fatalf("CompactStep after restore = (%+v, %v), want Moved > 0", repOK, err)
 		}
@@ -1365,7 +1366,7 @@ func TestCompactAndDefragRollbackStateAndCountersOnFailure(t *testing.T) {
 	t.Run("defragStep-rolls-back-circuit-exclusions-and-counters-on-slice-and-commit-errors", func(t *testing.T) {
 		db, path, fv := openFaultDB(t)
 		val := bytes.Repeat([]byte("D"), 3000)
-		if err := db.Update(func(tx *Tx) error {
+		if err := db.Update(context.Background(), func(tx *Tx) error {
 			t1, err := tx.CreateTree("01-first", TreeConfig{})
 			if err != nil {
 				return err
@@ -1394,7 +1395,7 @@ func TestCompactAndDefragRollbackStateAndCountersOnFailure(t *testing.T) {
 			t.Fatal(err)
 		}
 		// Delete 3 of every 4 entries in "a" to create 4-unit pack-worthy windows with 1 live page.
-		if err := db.Update(func(tx *Tx) error {
+		if err := db.Update(context.Background(), func(tx *Tx) error {
 			trA, err := tx.Tree("a")
 			if err != nil {
 				return err
@@ -1411,7 +1412,7 @@ func TestCompactAndDefragRollbackStateAndCountersOnFailure(t *testing.T) {
 			t.Fatal(err)
 		}
 		// Advance one commit so retired pages become eligible in DefragTargets.
-		if err := db.Update(func(tx *Tx) error {
+		if err := db.Update(context.Background(), func(tx *Tx) error {
 			t2, err := tx.Tree("02-victim")
 			if err != nil {
 				return err
@@ -1436,7 +1437,7 @@ func TestCompactAndDefragRollbackStateAndCountersOnFailure(t *testing.T) {
 		// 1. Circuit-opening failure: corrupt 02-victim type byte so slice 1 finishes "01-first"
 		// (c.treeIdx: 0->1) and fails with ErrCorrupt on "02-victim". db.defrag and circuitExcl must roll back to nil/0!
 		flipByte(t, path, bLeaf, 0)
-		repFailOpen, err := db.DefragStep(4)
+		repFailOpen, err := db.DefragStep(context.Background(), 4)
 		flipByte(t, path, bLeaf, 0)
 		if !errors.Is(err, ErrCorrupt) {
 			t.Fatalf("DefragStep opening failure = %v, want ErrCorrupt", err)
@@ -1455,7 +1456,7 @@ func TestCompactAndDefragRollbackStateAndCountersOnFailure(t *testing.T) {
 		// where "00-big" (~85 inline leaves > 64 visit budget) pauses mid-tree on slice 1,
 		// then inject mid-circuit failure on slice 2 and verify exact cursor restoration.
 		inlineVal := bytes.Repeat([]byte("I"), 500)
-		if err := db.Update(func(tx *Tx) error {
+		if err := db.Update(context.Background(), func(tx *Tx) error {
 			tr0, err := tx.CreateTree("00-big", TreeConfig{})
 			if err != nil {
 				return err
@@ -1469,7 +1470,7 @@ func TestCompactAndDefragRollbackStateAndCountersOnFailure(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		rep1, err := db.DefragStep(4)
+		rep1, err := db.DefragStep(context.Background(), 4)
 		if err != nil || rep1.Windows == 0 || rep1.CircuitDone || db.defrag == nil || db.defrag.treeIdx != 0 || len(db.defrag.resume) == 0 {
 			t.Fatalf("slice 1 = (%+v, %v), defrag=%+v; want paused inside 00-big", rep1, err, db.defrag)
 		}
@@ -1481,7 +1482,7 @@ func TestCompactAndDefragRollbackStateAndCountersOnFailure(t *testing.T) {
 
 		// Slice 2 finishes 00-big (treeIdx 0->1), finishes 01-first (1->2), and hits 02-victim!
 		flipByte(t, path, bLeaf, 0)
-		repMidFail, err := db.DefragStep(4)
+		repMidFail, err := db.DefragStep(context.Background(), 4)
 		flipByte(t, path, bLeaf, 0)
 		if !errors.Is(err, ErrCorrupt) {
 			t.Fatalf("mid-circuit DefragStep on corrupt b = %v, want ErrCorrupt", err)
@@ -1513,7 +1514,7 @@ func TestCompactAndDefragRollbackStateAndCountersOnFailure(t *testing.T) {
 		preReloc := db.Stats().RelocatedUnits
 
 		fv.failWrites.Store(true)
-		repCommitFail, cerr := db.DefragStep(4)
+		repCommitFail, cerr := db.DefragStep(context.Background(), 4)
 		fv.failWrites.Store(false)
 		if !errors.Is(cerr, ErrNoSpace) {
 			t.Fatalf("Commit-failed DefragStep = %v, want ErrNoSpace", cerr)
@@ -1543,7 +1544,7 @@ func TestCompactAndDefragRollbackStateAndCountersOnFailure(t *testing.T) {
 		res1Ch := make(chan stepRes, 1)
 		res2Ch := make(chan stepRes, 1)
 		go func() {
-			r, e := db.DefragStep(4)
+			r, e := db.DefragStep(context.Background(), 4)
 			res1Ch <- stepRes{r, e}
 		}()
 		deadline := time.Now().Add(5 * time.Second)
@@ -1556,7 +1557,7 @@ func TestCompactAndDefragRollbackStateAndCountersOnFailure(t *testing.T) {
 			runtime.Gosched()
 		}
 		go func() {
-			r, e := db.defragStep(4, true, false)
+			r, e := db.defragStep(context.Background(), 4, true, false)
 			res2Ch <- stepRes{r, e}
 		}()
 		for len(db.writeq) < 2 {
@@ -1586,7 +1587,7 @@ func TestCompactAndDefragRollbackStateAndCountersOnFailure(t *testing.T) {
 		if got := db.Stats().DefragPacked; got != prePacked+uint64(doneRep.Packed) {
 			t.Fatalf("DefragPacked after completion = %d, want %d", got, prePacked+uint64(doneRep.Packed))
 		}
-		if rep, err := db.Scrub(); err != nil || len(rep.Faults) != 0 {
+		if rep, err := db.Scrub(context.Background()); err != nil || len(rep.Faults) != 0 {
 			t.Fatalf("Scrub after defrag rollback recovery: err=%v faults=%v", err, rep.Faults)
 		}
 	})
@@ -1596,7 +1597,7 @@ func TestCompactAndDefragRollbackStateAndCountersOnFailure(t *testing.T) {
 		defer db.Close()
 		seedWideRegistry(t, db, 400)
 		val := bytes.Repeat([]byte("R"), 3000)
-		if err := db.Update(func(tx *Tx) error {
+		if err := db.Update(context.Background(), func(tx *Tx) error {
 			tr, err := tx.Tree("t000")
 			if err != nil {
 				return err
@@ -1610,7 +1611,7 @@ func TestCompactAndDefragRollbackStateAndCountersOnFailure(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		if err := db.Update(func(tx *Tx) error {
+		if err := db.Update(context.Background(), func(tx *Tx) error {
 			tr, err := tx.Tree("t000")
 			if err != nil {
 				return err
@@ -1626,7 +1627,7 @@ func TestCompactAndDefragRollbackStateAndCountersOnFailure(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		if err := db.Update(func(tx *Tx) error {
+		if err := db.Update(context.Background(), func(tx *Tx) error {
 			tr, err := tx.Tree("t001")
 			if err != nil {
 				return err
@@ -1635,7 +1636,7 @@ func TestCompactAndDefragRollbackStateAndCountersOnFailure(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		if err := db.Update(func(tx *Tx) error {
+		if err := db.Update(context.Background(), func(tx *Tx) error {
 			tr, err := tx.Tree("t399")
 			if err != nil {
 				return err
@@ -1650,13 +1651,13 @@ func TestCompactAndDefragRollbackStateAndCountersOnFailure(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		rep1, err := db.DefragStep(4)
+		rep1, err := db.DefragStep(context.Background(), 4)
 		if err != nil || rep1.Windows == 0 || rep1.CircuitDone {
 			t.Fatalf("slice 1 on wide registry = (%+v, %v)", rep1, err)
 		}
 		// Drop "t001" (exercising ErrTreeNotFound skip) and clear db.cat so
 		// subsequent tx.Tree calls must walk the registry leaves.
-		if err := db.Update(func(tx *Tx) error {
+		if err := db.Update(context.Background(), func(tx *Tx) error {
 			return tx.DropTree("t001")
 		}); err != nil {
 			t.Fatal(err)
@@ -1672,7 +1673,7 @@ func TestCompactAndDefragRollbackStateAndCountersOnFailure(t *testing.T) {
 		flipByte(t, path, targetLeaf, 0)
 		var regErr error
 		for i := 0; i < 32; i++ {
-			r, serr := db.DefragStep(4)
+			r, serr := db.DefragStep(context.Background(), 4)
 			if serr != nil {
 				regErr = serr
 				break
