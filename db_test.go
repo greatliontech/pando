@@ -2823,7 +2823,8 @@ const errInjected injectedErr = "injected fault"
 // the optional window capability, window writes fall back to slabs.
 type faultVFS struct {
 	pager.VFS
-	failSync atomic.Bool
+	failSync  atomic.Bool
+	syncDelay atomic.Int64 // optional nanoseconds to sleep in Sync for deterministic coarse-clock tests
 	// failWrites makes every write refuse as a full disk; failSyncSpace
 	// makes the barrier refuse so (a delayed-allocation filesystem's
 	// answer), after skipSyncs barriers pass.
@@ -2886,6 +2887,9 @@ func (f *faultVFS) Truncate(size int64) error {
 }
 
 func (f *faultVFS) Sync() error {
+	if d := f.syncDelay.Load(); d > 0 {
+		time.Sleep(time.Duration(d))
+	}
 	if f.failSync.Load() || f.failSyncSpace.Load() {
 		if f.skipSyncs.Load() > 0 {
 			f.skipSyncs.Add(-1)
@@ -2925,8 +2929,12 @@ func TestRunBatchStatsAndAbortPaths(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	// Churn a value so a batch retires pages.
+	// Churn a value so a batch retires pages, and ensure at least one monotonic
+	// clock tick elapses inside both apply and sync so coarse Windows timers
+	// record ApplyNanos > 0 and SyncNanos > 0 deterministically.
+	fv.syncDelay.Store(int64(time.Millisecond))
 	if err := db.Update(context.Background(), func(tx *Tx) error {
+		time.Sleep(time.Millisecond)
 		tr, err := tx.Tree("t")
 		if err != nil {
 			return err
@@ -2935,6 +2943,7 @@ func TestRunBatchStatsAndAbortPaths(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	fv.syncDelay.Store(0)
 	st := db.Stats()
 	if st.Commits < 2 || st.Updates < 2 || st.Batches < st.Commits {
 		t.Fatalf("counters did not move: %+v", st)
