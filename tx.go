@@ -45,7 +45,7 @@ type Tx struct {
 	open      map[string]*Tree
 
 	// freelists: handle, tree, and cursor objects live across pool
-	// cycles so warm closures allocate nothing; under -race builds
+	// cycles so warm closures allocate nothing, whereas under -race builds
 	// (freshHandles) nothing is pooled so post-closure use panics
 	// deterministically.
 	freeT  []*tree.Tree
@@ -380,8 +380,9 @@ func (tx *Tx) poison(err error) error {
 
 // Seq returns the transaction's commit sequence number: the pinned committed
 // sequence (>= 1, matching Snapshot.Seq) in read views, or the batch's
-// candidate commit sequence (baseSeq + 1, so 1 inside Create's initializer;
-// published if and only if the batch commits) in write transactions.
+// candidate commit sequence (baseSeq + 1, which is 1 inside Create's
+// initializer and is published if and only if the batch commits) in write
+// transactions.
 func (tx *Tx) Seq() uint64 {
 	if tx == nil || tx.db == nil {
 		panic(errReleasedTxMsg)
@@ -494,7 +495,7 @@ func (tx *Tx) finishDropTree(name string) error {
 // DropTree deletes the named tree, invalidates any existing Tree and Cursor
 // handles for it in tx, and retires all of its pages for reclamation. Re-verifies
 // every page pointer during the drop and aborts with ErrCorrupt (poisoning tx)
-// if any page fails verification; use DropTreeLenient to drop a damaged tree.
+// if any page fails verification — use DropTreeLenient to drop a damaged tree.
 func (tx *Tx) DropTree(name string) error {
 	if err := tx.writable("drop", name); err != nil {
 		return err

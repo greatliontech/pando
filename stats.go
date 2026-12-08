@@ -32,7 +32,7 @@ type dbStats struct {
 }
 
 // Stats is a point-in-time snapshot of database telemetry and counters.
-// Cumulative counters measure activity since this DB handle was opened;
+// Cumulative counters measure activity since this DB handle was opened, while
 // gauges (Quarantined, SkippedUnits, OpenPins, PinnedStates, OldestPinnedSeq,
 // WriteBacklog, WriteWaiters, ReclaimBacklogUnits, FrontierUnits) reflect
 // instantaneous state.

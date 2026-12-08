@@ -79,14 +79,14 @@ func (s NodeSize) Bytes() int {
 // Node4KiB nodes.
 type TreeConfig struct {
 	// SuffixWidth declares a fixed-width trailing version suffix in bytes
-	// (0..65535; 0 disables). When non-zero, keys of equal length sharing the
+	// (0..65535, where 0 disables suffixes). When non-zero, keys of equal length sharing the
 	// first len(key)-SuffixWidth bytes belong to the same logical key,
 	// enabling Cursor.NextLogical and per-page suffix pruning via
 	// Cursor.SetSuffixBounds.
 	SuffixWidth int
 	// GroupTarget tunes the leaf prefix-compression restart-group interval
-	// (1..255; 0 defaults to 16). Larger values improve key compression;
-	// smaller values reduce binary-search decode work on point reads.
+	// (1..255, where 0 defaults to 16). Larger values improve key compression,
+	// while smaller values reduce binary-search decode work on point reads.
 	GroupTarget int
 	// Leaf selects the leaf page encoding (LeafInterleaved or LeafSegregated).
 	Leaf LeafLayout
@@ -107,7 +107,7 @@ type TreeConfig struct {
 	// rejected by CreateTree unless Branch == BranchBuffered.
 	Drain DrainPolicy
 
-	// NodeSize selects the tree's node page size (Node4KiB through Node64KiB;
+	// NodeSize selects the tree's node page size (Node4KiB through Node64KiB,
 	// default Node4KiB).
 	NodeSize NodeSize
 }
@@ -149,8 +149,8 @@ func catEntryEqual(a, b catEntry) bool {
 
 // catalog caches resolved registry entries for one committed state,
 // keyed by commit sequence. Tier 0 keeps a single entry inline so
-// single-tree workloads pay zero slice or map allocations; Tier 1 adds a
-// flat slice up to 32 trees; Tier 2 (> 32 trees) promotes exclusively into
+// single-tree workloads pay zero slice or map allocations. Tier 1 adds a
+// flat slice up to 32 trees. Tier 2 (> 32 trees) promotes exclusively into
 // a persistent 32-way CHAMP map (hamt.Map[string, *catEntry], clearing has0
 // and entries) so commits and concurrent reader fills share unchanged
 // subtrees and immutable *catEntry values in O(log32 T) instead of cloning
@@ -533,7 +533,7 @@ type layoutTable struct {
 }
 
 // layoutRows returns the table by value so no package-level mutable
-// slice exists; layouts_test.go pins exact parity with node.LeafTypes()
+// slice exists. layouts_test.go pins exact parity with node.LeafTypes()
 // and node.BranchTypes().
 func layoutRows() layoutTable {
 	return layoutTable{
@@ -671,7 +671,7 @@ func (tx *Tx) resolve(name string) (catEntry, error) {
 
 // Trees returns all tree names in half-open [lo, hi) in ascending byte order
 // as seen by tx (reflecting committed state plus tx's own uncommitted creates
-// and drops). A nil lo is unbounded below and a nil hi is unbounded above;
+// and drops). A nil lo is unbounded below and a nil hi is unbounded above —
 // pass (nil, nil) to list every tree.
 func (tx *Tx) Trees(lo, hi []byte) ([]string, error) {
 	if tx == nil || tx.db == nil {

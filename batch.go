@@ -17,12 +17,12 @@ const (
 	updateCanceled uint32 = 2
 )
 
-// update is one queued Update closure and its reply channel; a
+// update is one queued Update closure and its reply channel. A
 // checkpoint request rides the same queue with a nil fn.
 type update struct {
 	fn         func(*Tx) error
 	ctx        context.Context
-	scope      []string // declared write scope; nil = whole database
+	scope      []string // declared write scope (nil = whole database)
 	scopeBuf   []string
 	state      atomic.Uint32
 	pooled     bool
@@ -102,8 +102,8 @@ func (db *DB) enqueueFirst(fn func(*Tx) error) error {
 // nil or non-cancelable ctx (such as context.Background()) takes a zero-overhead
 // fast path.
 //
-// In every-commit mode (default), a nil return means fn's changes are durable;
-// in Anchored mode they are published in memory and become durable at the next
+// In every-commit mode (default), a nil return means fn's changes are durable.
+// In Anchored mode they are published in memory and become durable at the next
 // Checkpoint or Close. If fn returns an error, panics, or triggers a mid-flight
 // mutation error (which poisons the transaction as abort-only even if fn
 // subsequently returns nil), fn's changes roll back cleanly without affecting
@@ -208,7 +208,7 @@ func (db *DB) enqueue(u *update) error {
 // tree but may only mutate, create, or drop trees named in scope (out-of-scope
 // writes return ErrOutOfScope). Closures in the same batch with disjoint scopes
 // may execute in parallel while producing the exact state of serial arrival
-// order; intersecting scopes and unscoped Updates preserve their relative
+// order. Intersecting scopes and unscoped Updates preserve their relative
 // order. Reads of trees written by a concurrent disjoint closure observe
 // start-of-batch state. A nil or empty scope declares a read-only scope (use
 // Update for whole-database write access).
@@ -233,8 +233,8 @@ func (db *DB) UpdateScoped(ctx context.Context, scope []string, fn func(*Tx) err
 }
 
 // Checkpoint durably flushes all commits accepted prior to its return in one
-// barrier pair. Meaningful in Anchored mode (where Update publishes in memory);
-// in every-commit mode it is a no-op. DB.Close checkpoints implicitly.
+// barrier pair. Meaningful in Anchored mode (where Update publishes in memory)
+// and a no-op in every-commit mode. DB.Close checkpoints implicitly.
 //
 // ctx is honored before the checkpoint begins: if ctx is already done on entry,
 // cancels while waiting for a full write queue, or cancels before checkpointing
@@ -414,7 +414,7 @@ func ufRoot(parent []int, x int) int {
 // partitionScoped groups a batch's scoped updates by scope
 // intersection (union-find over tree names) using committer-confined
 // scratch buffers on db: closures naming a common tree share a group
-// and keep arrival order; disjoint groups commute. Returns nil when
+// and keep arrival order, while disjoint groups commute. Returns nil when
 // the batch must run serially — any unscoped update, any checkpoint-only
 // batch, or fewer than two groups.
 func (db *DB) partitionScoped(batch []*update) [][]*update {

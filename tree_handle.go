@@ -65,7 +65,7 @@ func (t *Tree) Config() TreeConfig {
 // Get returns the value stored under key and whether key exists. The returned
 // value slice is a borrowed read-only view valid until the transaction closure
 // returns (and in a write transaction, only until this tree is next mutated).
-// Do not modify the returned slice; copy it if you need to mutate or retain it.
+// Do not modify the returned slice, and copy it if you need to mutate or retain it.
 func (t *Tree) Get(key []byte) (val []byte, ok bool, err error) {
 	if t == nil || t.t == nil {
 		panic(errReleasedTreeMsg)
@@ -78,7 +78,7 @@ func (t *Tree) Get(key []byte) (val []byte, ok bool, err error) {
 }
 
 // EstimateSpan estimates the fraction in [0, 1] of the tree's keyspace covered
-// by half-open [lo, hi) (nil lo is unbounded below; nil hi is unbounded above).
+// by half-open [lo, hi) (nil lo is unbounded below and nil hi is unbounded above).
 // Uses interior branch fanout divergence and leaf restart-group positions
 // without decoding leaf entries. Returns 0 for an empty tree or when lo >= hi
 // (with hi != nil), and 1 for [nil, nil) on a non-empty tree.
@@ -109,7 +109,7 @@ func (t *Tree) Put(key, val []byte) error {
 
 // Load atomically replaces all entries in the tree from a strictly ascending
 // stream produced by next. next returns (key, val, true, nil) for each entry,
-// ok == false when exhausted, or a non-nil error to abort; key and val slices
+// ok == false when exhausted, or a non-nil error to abort. key and val slices
 // are copied by Load and may be reused by the caller between calls.
 //
 // If next yields a key less than or equal to the previous key (including
@@ -129,8 +129,8 @@ func (t *Tree) Load(next func() (key, val []byte, ok bool, err error)) error {
 // DeleteRange removes every key k satisfying lo <= k < hi in byte order.
 // A nil lo is unbounded below (start of tree), a nil hi is unbounded above
 // (end of tree), both nil clears the entire tree, and lo >= hi (with hi != nil)
-// is a no-op. Invalidates open Cursors on this tree; a mid-flight error poisons
-// the transaction.
+// is a no-op. Invalidates open Cursors on this tree, and a mid-flight error
+// poisons the transaction.
 func (t *Tree) DeleteRange(lo, hi []byte) error {
 	if t == nil || t.tx == nil || t.t == nil {
 		panic(errReleasedTreeMsg)
@@ -142,7 +142,7 @@ func (t *Tree) DeleteRange(lo, hi []byte) error {
 }
 
 // Delete removes key from the tree and reports whether key existed.
-// Invalidates open Cursors on this tree; a mid-flight error poisons the
+// Invalidates open Cursors on this tree, and a mid-flight error poisons the
 // transaction.
 func (t *Tree) Delete(key []byte) (bool, error) {
 	if t == nil || t.tx == nil || t.t == nil {
@@ -161,15 +161,15 @@ func (t *Tree) Delete(key []byte) (bool, error) {
 // Cursor is not safe for concurrent use and is valid only until the enclosing
 // transaction closure returns or the tree is dropped. Mutating the tree
 // invalidates open cursors on it (Valid becomes false, movement returns false,
-// Value returns ErrCursorInvalidated, and Err reports ErrCursorInvalidated);
-// mutating a different tree in the same transaction does not invalidate c.
+// Value returns ErrCursorInvalidated, and Err reports ErrCursorInvalidated),
+// while mutating a different tree in the same transaction does not invalidate c.
 // Always check c.Err() after an iteration loop terminates to distinguish normal
 // exhaustion from I/O, corruption, or invalidation errors.
 //
 // Key returns a cursor-owned read-only slice valid only until the next
 // positioning call or closure exit. Value returns a borrowed read-only slice
 // valid until the closure returns (or until the tree is mutated in a write
-// transaction). Do not modify slices returned by Key or Value; copy before
+// transaction). Do not modify slices returned by Key or Value, and copy before
 // modifying or retaining.
 type Cursor struct {
 	c *tree.Cursor
@@ -285,7 +285,7 @@ func (c *Cursor) Err() error {
 
 // Key returns the current entry's full key as a read-only slice valid only
 // until the next positioning call or closure exit. Do not modify the returned
-// slice; copy it if you need to mutate or retain it.
+// slice, and copy it if you need to mutate or retain it.
 func (c *Cursor) Key() []byte {
 	if c == nil || c.c == nil {
 		panic(errReleasedCursorMsg)
@@ -295,8 +295,8 @@ func (c *Cursor) Key() []byte {
 
 // Value returns the current entry's value as a borrowed read-only slice valid
 // until the transaction closure returns (and in a write transaction, until the
-// tree is next mutated). Do not modify the returned slice; copy it if you need
-// to mutate or retain it.
+// tree is next mutated). Do not modify the returned slice, and copy it if you
+// need to mutate or retain it.
 func (c *Cursor) Value() ([]byte, error) {
 	if c == nil || c.c == nil {
 		panic(errReleasedCursorMsg)

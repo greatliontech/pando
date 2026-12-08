@@ -18,7 +18,7 @@
 //
 // # Transactions and Lifetimes
 //
-// Read transactions run through [DB.View] or [Snapshot.View]; write
+// Read transactions run through [DB.View] or [Snapshot.View], and write
 // transactions run through [DB.Update] or [DB.UpdateScoped]. Concurrent updates
 // batch automatically under one commit barrier pair, and disjoint
 // [DB.UpdateScoped] scopes apply in parallel while preserving serial
@@ -31,16 +31,16 @@
 // closure returns (or until [Tx.DropTree] or [Tx.DropTreeLenient] drops that
 // tree). Value slices returned by [Tree.Get] and [Cursor.Value] are borrowed
 // read-only slices valid until the closure returns (and in a write transaction,
-// until that tree is next mutated); never modify them, and copy before mutating
+// until that tree is next mutated). Never modify them, and copy before mutating
 // or retaining longer. [Cursor.Key] returns a read-only slice valid only until
-// the next cursor positioning call or closure exit; do not modify it.
+// the next cursor positioning call or closure exit. Do not modify it.
 //
 // Mutating a tree invalidates open cursors on that tree immediately
-// ([Cursor.Valid] becomes false, [Cursor.Value] and [Cursor.Err] report
-// [ErrCursorInvalidated]); mutating a different tree in the same transaction
-// leaves other trees' cursors valid. If any mutating operation fails mid-flight
-// inside an update closure, the transaction becomes abort-only and rolls back
-// even if the closure returns nil.
+// ([Cursor.Valid] becomes false, and [Cursor.Value] and [Cursor.Err] report
+// [ErrCursorInvalidated]), while mutating a different tree in the same
+// transaction leaves other trees' cursors valid. If any mutating operation
+// fails mid-flight inside an update closure, the transaction becomes abort-only
+// and rolls back even if the closure returns nil.
 //
 // # Durability and Access Modes
 //

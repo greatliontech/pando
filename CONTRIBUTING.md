@@ -4,7 +4,7 @@ Thank you for considering contributing to `pando`.
 
 ## Prerequisites
 
-- Go `1.27` or newer (`pando` is pure Go and builds/tests with `CGO_ENABLED=0`; running `go test -race` requires `CGO_ENABLED=1` and a C compiler)
+- Go `1.27` or newer (`pando` is pure Go and builds and tests with `CGO_ENABLED=0` — running `go test -race` requires `CGO_ENABLED=1` and a C compiler)
 - A 64-bit platform on `linux`, `darwin`, `freebsd`, or `windows`
 
 ## Running Checks Locally
@@ -31,16 +31,16 @@ go test -race -p 2 -timeout 25m -count=1 ./...
 
 For quick iteration during development, `go test -short -count=1 ./...` runs the fast subset.
 
-## Specifications and Extended Verification
+## Architecture, Specifications, and Extended Verification
 
-Behavioral contracts, wire formats, and invariants live in [`docs/specs/`](docs/specs/overview.md).
+Architectural rationale lives in [`docs/architecture.md`](docs/architecture.md), and normative behavioral contracts, wire formats, and invariants live in [`docs/specs/`](docs/specs/overview.md).
 
 In addition to stock Go checks, CI also runs:
 
 - **Contract verification** via `stipulator` against `.stipulator/` bindings
 - **Deterministic simulation and DPOR tests** (`//go:build dst`) under the `greatliontech/godst` toolchain
 
-Contributors do not need `stipulator` or `godst` installed locally; stock `go test` and `go vet` cover the full standard suite, and CI validates the extended gates on pull requests.
+Contributors do not need `stipulator` or `godst` installed locally. Stock `go test` and `go vet` cover the full standard suite, and CI validates the extended gates on pull requests.
 
 ## Pull Requests
 

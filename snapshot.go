@@ -69,7 +69,7 @@ func (sn *Snapshot) Seq() uint64 { return sn.s.Seq() }
 
 // View runs fn against the snapshot's pinned state. Borrowed value slices
 // returned by Tree.Get and Cursor.Value are read-only and valid only until fn
-// returns; do not modify them, and copy if needed longer. Returns
+// returns. Do not modify them, and copy if needed longer. Returns
 // ErrSnapshotClosed once Close has begun. fn must not call Snapshot.Close or
 // DB.Close.
 func (sn *Snapshot) View(fn func(*Tx) error) error {
@@ -88,7 +88,7 @@ func (sn *Snapshot) View(fn func(*Tx) error) error {
 }
 
 // Close releases the snapshot pin after waiting for any in-flight Views and
-// CloneTo calls to finish. Close is idempotent and always returns nil;
+// CloneTo calls to finish. Close is idempotent and always returns nil, and
 // subsequent Views and CloneTo calls return ErrSnapshotClosed.
 func (sn *Snapshot) Close() error {
 	// The release runs inside the shut: no View is inside and none can

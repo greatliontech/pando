@@ -33,7 +33,7 @@ const (
 
 	// ErrFaulted reports that a durability barrier failed and the DB has
 	// latched against further reads and writes. Close and reopen the store to
-	// recover the newest durable state; the wrapped error carries the I/O
+	// recover the newest durable state — the wrapped error carries the I/O
 	// failure.
 	ErrFaulted Error = "pando: barrier failed; reopen to recover the newest durable anchor"
 
@@ -58,7 +58,7 @@ const (
 
 	// ErrNoSpace reports that the filesystem ran out of space while creating,
 	// opening, or committing. A failed data write aborts the batch without
-	// latching the DB; a space error during a meta-slot write or barrier
+	// latching the DB, whereas a space error during a meta-slot write or barrier
 	// latches and wraps both ErrFaulted and ErrNoSpace.
 	ErrNoSpace Error = "pando: no space"
 

@@ -15,9 +15,9 @@ type MaintenanceOptions struct {
 	// Interval is the duration between maintenance ticks (<= 0 defaults to 1m).
 	Interval time.Duration
 	// CompactBudget is the per-tick relocation budget in 4 KiB units for both
-	// compaction and defragmentation (0 defaults to 256; negative disables both
-	// background compaction and background defragmentation while still allowing
-	// leak sweeps and scrubs).
+	// compaction and defragmentation (0 defaults to 256, and a negative value
+	// disables both background compaction and background defragmentation while
+	// still allowing leak sweeps and scrubs).
 	CompactBudget int
 	// ScrubEvery runs a full DB.Scrub every n ticks (<= 0 disables background
 	// scrubs).
@@ -72,7 +72,7 @@ func (db *DB) startMaintenance(opt MaintenanceOptions) {
 }
 
 // maintTick is one loop tick's dispatch — extracted from the loop
-// goroutine so the batching semantics are unit-testable; called only
+// goroutine so the batching semantics are unit-testable, and called only
 // from that goroutine (sched is its confined state).
 func (db *DB) maintTick(opt MaintenanceOptions, n int) {
 	ctx := context.Background()

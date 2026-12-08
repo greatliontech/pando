@@ -13,7 +13,7 @@ import (
 //
 // path must not already exist (returns an error wrapping fs.ErrExist
 // otherwise). Every copied page and overflow run is re-verified against its
-// checksum or AEAD tag during the copy; corruption aborts with ErrCorrupt and
+// checksum or AEAD tag during the copy, and corruption aborts with ErrCorrupt and
 // leaves path absent. Works from any source durability mode or an in-memory
 // store (Options.Memory). Encrypted clones require the same EncryptionKey when
 // opened.
@@ -55,7 +55,7 @@ func (sn *Snapshot) CloneTo(ctx context.Context, path string) error {
 // sidecar chains and extent runs, each frame and run re-verified
 // against its digest as it is reached, caches notwithstanding — a
 // frame rotted since the open verified it would otherwise be copied
-// into the image as truth; an image carries no page the pinned state
+// into the image as truth, and an image carries no page the pinned state
 // cannot vouch for. The meta region is not marked: an image writes
 // its own slot.
 func (db *DB) reachOf(ctx context.Context, s *pager.Snap) (*markSet, error) {

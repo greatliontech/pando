@@ -18,7 +18,7 @@ type CompactReport struct {
 }
 
 // CompactStep advances tail compaction by one step using a relocation budget
-// of up to budget 4 KiB units (budget must be > 0; one single oversized run
+// of up to budget 4 KiB units (budget must be > 0, and one single oversized run
 // larger than budget may still be relocated from already-pooled space).
 //
 // Relocation and frontier lowering alternate across steps: one step relocates
@@ -182,11 +182,11 @@ type defragCircuit struct {
 	winSize   int
 	names     []string
 	base      int   // rotation offset the names were built with
-	treeIdx   int   // index into names; len(names) = the registry's turn
+	treeIdx   int   // index into names (len(names) = the registry's turn)
 	resume    []int // current tree's paused child-index path
 	slices    int   // slices this circuit has run (the duration cap)
 	wedged    int   // consecutive no-progress same-position slices
-	completed bool  // unifying slice finished; awaiting end-of-batch exclusion teardown
+	completed bool  // unifying slice finished, awaiting end-of-batch exclusion teardown
 }
 
 type defragSavepoint struct {

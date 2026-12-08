@@ -6,10 +6,10 @@ import (
 	"github.com/greatliontech/pando/internal/tree"
 )
 
-// The tree tier declares the interfaces it consumes; the node layouts
+// The tree tier declares the interfaces it consumes, and the node layouts
 // and the pager satisfy them implicitly — the packages below never
 // import tree. The five layouts' conformance is pinned by the typed
-// layout table (layoutRows); what remains here is the capability no
+// layout table (layoutRows), leaving here only the capability no
 // table field asks for and the pager's two roles.
 var (
 	// The buffered capability is detected by assertion at reset, so a
