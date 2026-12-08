@@ -1020,6 +1020,7 @@ func rotAt(t *testing.T, path string, unit node.UnitID, off int, b []byte) {
 		t.Fatal(err)
 	}
 	if _, err := f.WriteAt(b, int64(unit)*4096+int64(off)); err != nil {
+		_ = f.Close()
 		t.Fatal(err)
 	}
 	if err := f.Close(); err != nil {

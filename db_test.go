@@ -3852,9 +3852,9 @@ func TestScopedReadsVerifyExtentRuns(t *testing.T) {
 }
 
 // rotOverflowFollower corrupts one byte in the second follower of the
-// closed store's overflow run whose first follower begins with fill —
-// the run holding a value of that byte — through the file, so the
-// run's digest no longer matches on the next open.
+// closed-or-open store's overflow run whose first follower begins with fill —
+// the run holding a value of that byte — in place through the file so the
+// shared mapping sees the rot and the run's digest fails on a fresh open.
 func rotOverflowFollower(t *testing.T, path string, fill byte) {
 	t.Helper()
 	raw, err := os.ReadFile(path)
@@ -3864,10 +3864,7 @@ func rotOverflowFollower(t *testing.T, path string, fill byte) {
 	const ps = 4096
 	for off := 2 * ps; off+3*ps <= len(raw); off += ps {
 		if node.TypeOf(raw[off:off+ps]) == node.PageOverflowHead && raw[off+ps] == fill {
-			raw[off+2*ps+70] ^= 0xff
-			if err := os.WriteFile(path, raw, 0o644); err != nil {
-				t.Fatal(err)
-			}
+			rotAt(t, path, node.UnitID(off/ps+2), 70, []byte{raw[off+2*ps+70] ^ 0xff})
 			return
 		}
 	}
@@ -4244,6 +4241,9 @@ func (v *windowCountingVFS) WindowClose(m []byte, off, length int64) error {
 // under WriteWindowsAuto over that vfs or under WriteWindowsOff anywhere; the
 // store reads back identical either way.
 func TestWindowPolicySelectsThePath(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("OS write windows require Linux mprotect")
+	}
 	load := func(t *testing.T, policy WriteWindowPolicy, cow bool) (loadOpens, putOpens int64, got map[string]int) {
 		path := filepath.Join(t.TempDir(), "db.pando")
 		osv, err := pager.CreateOSVFS(path)

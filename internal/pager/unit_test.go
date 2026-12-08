@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"runtime/debug"
 	"syscall"
 	"testing"
@@ -89,11 +90,13 @@ func TestOpenClosesFileOnFailure(t *testing.T) {
 			t.Fatal("Open accepted a file with no valid meta slot")
 		}
 	}
-	// The slack of 2 absorbs unrelated runtime descriptors appearing
-	// mid-test; even a partial leak (some failure paths closing,
-	// others not) exceeds it across 10 Opens.
-	if after := lowestFree(); after > before+2 {
-		t.Fatalf("%d failed Opens moved the lowest free descriptor from %d to %d", opens, before, after)
+	// POSIX guarantees lowest-free FD reuse across closes, whereas Windows allocates
+	// Win32 HANDLE values from a sparse handle table, so skip only the FD
+	// numeric delta check there while still asserting lock release below.
+	if runtime.GOOS != "windows" {
+		if after := lowestFree(); after > before+2 {
+			t.Fatalf("%d failed Opens moved the lowest free descriptor from %d to %d", opens, before, after)
+		}
 	}
 	same := garbage("same")
 	for i := 0; i < opens; i++ {
@@ -642,11 +645,19 @@ func TestOpenKeepsTheVfsCapabilities(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer p.Close()
-	if _, ok := p.f.(windowedVFS); !ok {
-		t.Fatal("the OS vfs's window capability is not seen through the pager")
+	if runtime.GOOS == "linux" {
+		if _, ok := p.f.(windowedVFS); !ok {
+			t.Fatal("the Linux OS vfs's window capability is not seen through the pager")
+		}
 	}
-	if _, ok := p.f.(hintVFS); !ok {
-		t.Fatal("the OS vfs's hint capability is not seen through the pager")
+	if runtime.GOOS != "windows" {
+		if _, ok := p.f.(hintVFS); !ok {
+			t.Fatal("the Unix OS vfs's hint capability is not seen through the pager")
+		}
+	} else {
+		if _, ok := p.f.(mappedGrowthVFS); !ok {
+			t.Fatal("the Windows OS vfs's EnsureMapped capability is not seen through the pager")
+		}
 	}
 }
 

@@ -552,22 +552,41 @@ func TestReleaseShrinkDefersForPins(t *testing.T) {
 	}
 	peak := fileSizeOf(t, p)
 	pin.Release(pinStr)
-	// The gate's liveness half: a POST-release pin — whose window
-	// already reflects the lowered frontier the owed shrink targets —
-	// must NOT defer it. (Deeper FUTURE releases under a live pin do
-	// defer, exactly as pins freeze the reclaim floor itself, so the
-	// rounds below stop arming: only the already-owed shrink lands.)
 	postPin := p.Snapshot()
 	postStr := postPin.Acquire()
-	defer postPin.Release(postStr)
+	postReleased := false
+	defer func() {
+		if !postReleased {
+			postPin.Release(postStr)
+		}
+	}()
 	for r := 0; r < 10 && fileSizeOf(t, p) >= peak; r++ {
 		round(4, r, false)
 	}
 	if err := p.Checkpoint(); err != nil {
 		t.Fatal(err)
 	}
-	if got := fileSizeOf(t, p); got >= peak {
-		t.Fatalf("owed shrink never applied under a post-release pin: peak %d, now %d", peak, got)
+	if WindowsShrinkGate {
+		// On Windows, shrinking requires unmapping all active views before
+		// SetEndOfFile, so ANY live pin (including post-release pins) must
+		// defer the owed shrink until released.
+		if got := fileSizeOf(t, p); got < peak {
+			t.Fatalf("Windows shrink applied while post-release pin was active: peak %d, now %d", peak, got)
+		}
+		postPin.Release(postStr)
+		postReleased = true
+		if err := p.Checkpoint(); err != nil {
+			t.Fatal(err)
+		}
+		if got := fileSizeOf(t, p); got >= peak {
+			t.Fatalf("owed shrink never applied after releasing Windows post-release pin: peak %d, now %d", peak, got)
+		}
+	} else {
+		// On Unix, a post-release pin whose window already reflects the lowered
+		// frontier must not defer the already-owed shrink.
+		if got := fileSizeOf(t, p); got >= peak {
+			t.Fatalf("owed shrink never applied under a post-release pin: peak %d, now %d", peak, got)
+		}
 	}
 	p.Abort()
 }

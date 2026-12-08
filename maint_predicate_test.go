@@ -466,7 +466,6 @@ func runMaintTickWithBacklogAfterPairs(t *testing.T, db *DB, opt MaintenanceOpti
 		return st, func() { once.Do(func() { close(gate) }) }, dn
 	}
 
-	baseSteps := db.stats.maintSteps.Load()
 	curRelease, curDone := stallCommitter(db)
 	tickDone := make(chan struct{})
 	go func() {
@@ -475,14 +474,10 @@ func runMaintTickWithBacklogAfterPairs(t *testing.T, db *DB, opt MaintenanceOpti
 	}()
 
 	totalBatches := 4 * pairsBeforeBacklog
-	holdingTreeMu := false
 	wait := func(cond func() bool, what string) {
 		for !cond() {
 			select {
 			case <-tickDone:
-				if holdingTreeMu {
-					db.treeUnitsMu.Unlock()
-				}
 				curRelease()
 				t.Fatalf("maintTick exited early before step (%s)", what)
 			default:
@@ -506,21 +501,41 @@ func runMaintTickWithBacklogAfterPairs(t *testing.T, db *DB, opt MaintenanceOpti
 			if step%4 == 0 {
 				// Pair boundary: let this pair's final Checkpoint return
 				// with WritePressure().Backlog == 0 so maintTick enters
-				// the next accelerated pair, then catch that pair's
-				// compactStep.Update inside tx.Tree on treeUnitsMu.
-				wantSteps := baseSteps + uint64(2*(step/4)+1)
-				db.treeUnitsMu.Lock()
-				holdingTreeMu = true
-				curRelease()
-				<-curDone
-				wait(func() bool { return db.stats.maintSteps.Load() >= wantSteps }, fmt.Sprintf("pair %d compactStep", step/4+1))
-				nextStarted, nextRelease, nextDone := enqueueStall()
-				for len(db.writeq) < 1 {
-					runtime.Gosched()
-				}
-				holdingTreeMu = false
-				db.treeUnitsMu.Unlock()
-				<-nextStarted
+				// the next accelerated pair, then deterministically pause
+				// that pair's compactStep.Update via maintCompactHook so
+				// we can enqueue the next committer stall before it commits.
+				nextRelease, nextDone := func() (func(), <-chan struct{}) {
+					entered := make(chan struct{})
+					gate := make(chan struct{})
+					var enterOnce, closeOnce sync.Once
+					releaseGate := func() { closeOnce.Do(func() { close(gate) }) }
+					hook := func() {
+						enterOnce.Do(func() {
+							close(entered)
+							<-gate
+						})
+					}
+					db.maintCompactHook.Store(&hook)
+					defer func() {
+						db.maintCompactHook.Store(nil)
+						releaseGate()
+					}()
+					curRelease()
+					<-curDone
+					select {
+					case <-entered:
+					case <-tickDone:
+						t.Fatalf("maintTick exited early before step (pair %d compactStep)", step/4+1)
+					}
+					nextStarted, nextRel, nextDn := enqueueStall()
+					for len(db.writeq) < 1 {
+						runtime.Gosched()
+					}
+					db.maintCompactHook.Store(nil)
+					releaseGate()
+					<-nextStarted
+					return nextRel, nextDn
+				}()
 				curRelease, curDone = nextRelease, nextDone
 				step++ // compactStep.Update of the new pair just completed
 				continue

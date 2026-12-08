@@ -236,6 +236,10 @@ type DB struct {
 	partGroupOf    []int
 	partSlot       []int
 	partGroups     [][]*update
+
+	// Optional test hook fired inside compactStep's Update callback after
+	// maintSteps increments (nil in production).
+	maintCompactHook atomic.Pointer[func()]
 }
 
 // Open opens an existing store at path. It never creates a file: a missing path

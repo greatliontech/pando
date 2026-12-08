@@ -499,11 +499,14 @@ func TestPropPagerReclaimPinAndCrashStateMachine(t *testing.T) {
 				}
 				published = p.Snapshot()
 
-				// Drain any pre-existing eligible entries sitting at the RPL FIFO head
-				// ahead of burstPin's blocked entries (plus any runs pulled into freePool)
-				// so AllocFrames(1, 2) must stop at rplBlockedBudget and exercise targetedTake!
+				// Drain all pre-existing eligible entries sitting at the RPL FIFO head
+				// up to rplBlockedBudget (plus any runs pulled into freePool) without
+				// invoking targetedTake, so AllocFrames(1, 2) must stop at
+				// rplBlockedBudget and exercise targetedTake on bornID.
+				for p.pullOne() == pulled {
+				}
 				var drained []liveObj
-				for p.blockedUsed == 0 || p.poolHas(1) {
+				for p.poolHas(1) {
 					did, dbuf := p.AllocFrames(1, 1)
 					clear(dbuf)
 					dbuf[0] = node.PageLeafInterleaved

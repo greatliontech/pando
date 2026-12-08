@@ -77,10 +77,24 @@ func TestCoordinatorLifecycleReconcileAndStaleReplace(t *testing.T) {
 
 	// 3. Single-process commits advance diskSeq (5 -> 12) while <path>.lock has CommittedSeq = 5:
 	// reopening reconciles CommittedSeq upward to 12 in place without replacing the sidecar inode.
-	stLagBefore, err := os.Stat(lockPath)
-	if err != nil {
-		t.Fatal(err)
+	statWithID := func(p string) os.FileInfo {
+		t.Helper()
+		// Opening the file and calling f.Stat() populates Windows' file index
+		// eagerly via GetFileInformationByHandle, whereas os.Stat defers
+		// loadFileId until os.SameFile (which would re-open p after rename).
+		f, err := os.Open(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fi, err := f.Stat()
+		_ = f.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = os.SameFile(fi, fi)
+		return fi
 	}
+	stLagBefore := statWithID(lockPath)
 	diskSeq.Store(12)
 	c3, err := OpenCoordinator(storePath, id1, CoordinatorOptions{MaxReaders: 32, RetryInterval: 5 * time.Millisecond}, readSeq)
 	if err != nil {
@@ -90,10 +104,7 @@ func TestCoordinatorLifecycleReconcileAndStaleReplace(t *testing.T) {
 	if got := c3.CommittedSeq(); got != 12 || c3.maxReaders != 8 {
 		t.Fatalf("reconciled CommittedSeq=%d maxReaders=%d, want 12/8 (in-place)", got, c3.maxReaders)
 	}
-	stLagAfter, err := os.Stat(lockPath)
-	if err != nil {
-		t.Fatal(err)
-	}
+	stLagAfter := statWithID(lockPath)
 	if !os.SameFile(stLagBefore, stLagAfter) {
 		t.Fatal("lagging CommittedSeq reconciliation unexpectedly replaced sidecar inode")
 	}
@@ -101,10 +112,7 @@ func TestCoordinatorLifecycleReconcileAndStaleReplace(t *testing.T) {
 
 	// 4. Offline backup restore lowers diskSeq (12 -> 7) while no writer is active:
 	// CommittedSeq (12) > diskSeq (7) triggers stale sidecar replacement!
-	stBefore, err := os.Stat(lockPath)
-	if err != nil {
-		t.Fatal(err)
-	}
+	stBefore := statWithID(lockPath)
 	diskSeq.Store(7)
 	c4, err := OpenCoordinator(storePath, id1, CoordinatorOptions{MaxReaders: 16, RetryInterval: 5 * time.Millisecond}, readSeq)
 	if err != nil {
@@ -114,10 +122,7 @@ func TestCoordinatorLifecycleReconcileAndStaleReplace(t *testing.T) {
 	if got := c4.CommittedSeq(); got != 7 || c4.maxReaders != 16 {
 		t.Fatalf("replaced CommittedSeq=%d maxReaders=%d, want 7/16", got, c4.maxReaders)
 	}
-	stAfter, err := os.Stat(lockPath)
-	if err != nil {
-		t.Fatal(err)
-	}
+	stAfter := statWithID(lockPath)
 	if os.SameFile(stBefore, stAfter) {
 		t.Fatal("stale sidecar with CommittedSeq > durableSeq was not replaced")
 	}

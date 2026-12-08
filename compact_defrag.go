@@ -48,6 +48,9 @@ func (db *DB) compactStep(ctx context.Context, budget int, cadenced, accelerated
 	skipped, owed := false, false
 	err := db.Update(ctx, func(tx *Tx) error {
 		db.stats.maintSteps.Add(1)
+		if hook := db.maintCompactHook.Load(); hook != nil {
+			(*hook)()
+		}
 		if cadenced && db.p.TakeLaggingReleased() {
 			db.sched.accelQuota = maintAccelQuota
 		}
