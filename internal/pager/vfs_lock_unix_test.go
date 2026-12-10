@@ -19,3 +19,13 @@ func assertClosedFD(t *testing.T, fd uintptr, prev os.FileInfo) {
 		t.Fatalf("fstat of the refused descriptor: %v", err)
 	}
 }
+
+func dupHeldHandle(t *testing.T, f *os.File) uintptr {
+	t.Helper()
+	dupFD, err := syscall.Dup(int(f.Fd()))
+	if err != nil {
+		t.Fatalf("dup store fd: %v", err)
+	}
+	t.Cleanup(func() { _ = syscall.Close(dupFD) })
+	return uintptr(dupFD)
+}

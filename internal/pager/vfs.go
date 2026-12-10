@@ -149,8 +149,11 @@ type osOpenOptions struct {
 // over one shadow-paged file interleave root swaps and recovery
 // write-backs, so a second open — in this process or another — is
 // refused with ErrLocked, and an open that cannot take the lock for
-// any other reason refuses too. The kernel releases the lock when
-// the descriptor and the mapping are gone — Close, or process death.
+// any other reason refuses too. Close explicitly releases the advisory
+// lock before closing the descriptor so a concurrent fork/clone child
+// transiently inheriting the open file description prior to execve
+// cannot keep the lock pinned past Close; the kernel also releases it
+// on process death.
 func OpenOSVFS(path string) (*osVFS, error) {
 	return openOSVFSOpts(path, osOpenOptions{}, osHooks{})
 }
@@ -315,14 +318,14 @@ func openOSVFSOpts(path string, opts osOpenOptions, hooks osHooks) (*osVFS, erro
 	v := newOSVFS(f, name, path, opts, h, customDirSync)
 	// A creation refused past the create removes what it made: the
 	// temporary is this call's alone, and a leftover is space nothing
-	// reclaims (REQ-core-create). Unlinked before the descriptor
-	// closes.
+	// reclaims (REQ-core-create). Unlinked before the lock releases
+	// and the descriptor closes.
 	fail := func(err error) (*osVFS, error) {
 		if opts.create {
-			undoCreate(v, f.Close, &err)
+			undoCreate(v, v.Close, &err)
 			return nil, err
 		}
-		f.Close()
+		_ = v.Close()
 		return nil, err
 	}
 	if err := h.lock(f, !opts.shared); err != nil {
@@ -331,6 +334,7 @@ func openOSVFSOpts(path string, opts osOpenOptions, hooks osHooks) (*osVFS, erro
 		}
 		return fail(fmt.Errorf("pager: lock store file: %w", err))
 	}
+	v.locked.Store(true)
 	// The lock holds an inode, not a name: an open that reached the
 	// file before its removal unlinked it would lock the orphan once
 	// the remover let go, and recover whatever its page cache still
@@ -343,7 +347,7 @@ func openOSVFSOpts(path string, opts osOpenOptions, hooks osHooks) (*osVFS, erro
 		return fail(fmt.Errorf("pager: stat store file: %w", err))
 	}
 	if unlinked {
-		f.Close()
+		_ = v.Close()
 		return nil, fmt.Errorf("pager: store file %s: %w", path, fs.ErrNotExist)
 	}
 	if opts.readOnly {
@@ -407,7 +411,19 @@ func (v *osVFS) Pwrite(b []byte, off int64) error {
 	return err
 }
 
-func (v *osVFS) Close() error { return v.f.Close() }
+func (v *osVFS) Close() error {
+	// Explicitly release this open file description's advisory lock before
+	// closing the descriptor. Relying on close(2) leaves an OFD flock held
+	// until every duplicated descriptor closes — including transient copies
+	// held by a concurrent fork/clone child between clone and execve — which
+	// breaks Pager.Close's invariant that the store lock drops before the
+	// coordinator liveness lock releases and causes immediate post-Close
+	// opens to fail with ErrLocked.
+	if v.locked.Swap(false) {
+		_ = v.unlockStoreFile()
+	}
+	return v.f.Close()
+}
 
 // Install publishes a created file at its path: an exclusive rename
 // of the temporary onto the path — fs.ErrExist when the path exists by

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"sync/atomic"
 
 	"golang.org/x/sys/unix"
 )
@@ -23,6 +24,7 @@ type osVFS struct {
 	rename      func(oldpath, newpath string) error
 	cow         bool
 	noFullFsync bool
+	locked      atomic.Bool
 }
 
 func newOSVFS(f *os.File, name, path string, opts osOpenOptions, h osHooks, _ bool) *osVFS {
@@ -46,6 +48,10 @@ func lockStoreFile(f *os.File, exclusive bool) error {
 
 func (v *osVFS) downgradeToSharedLock() error {
 	return unix.Flock(int(v.f.Fd()), unix.LOCK_SH|unix.LOCK_NB)
+}
+
+func (v *osVFS) unlockStoreFile() error {
+	return unix.Flock(int(v.f.Fd()), unix.LOCK_UN)
 }
 
 func isLockContended(err error) bool {

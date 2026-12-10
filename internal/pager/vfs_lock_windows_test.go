@@ -19,3 +19,14 @@ func assertClosedFD(t *testing.T, fd uintptr, _ os.FileInfo) {
 		t.Fatalf("GetFileInformationByHandle of refused handle: %v", err)
 	}
 }
+
+func dupHeldHandle(t *testing.T, f *os.File) uintptr {
+	t.Helper()
+	curr := windows.CurrentProcess()
+	var dup windows.Handle
+	if err := windows.DuplicateHandle(curr, windows.Handle(f.Fd()), curr, &dup, 0, false, windows.DUPLICATE_SAME_ACCESS); err != nil {
+		t.Fatalf("DuplicateHandle store handle: %v", err)
+	}
+	t.Cleanup(func() { _ = windows.CloseHandle(dup) })
+	return uintptr(dup)
+}

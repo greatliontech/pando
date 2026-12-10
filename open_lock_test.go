@@ -9,6 +9,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -290,4 +292,94 @@ func TestHelperHoldOpen(t *testing.T) {
 	var b [1]byte
 	os.Stdin.Read(b[:]) // blocks until the parent kills this process
 	os.Exit(0)
+}
+
+// TestCloseReopenUnderConcurrentSubprocess exercises rapid Close -> Open
+// transitions across SingleProcess, CrossProcess, and ReadOnly modes while
+// sibling goroutines concurrently fork/exec child processes (REQ-core-single-open,
+// REQ-core-cross-process).
+func TestCloseReopenUnderConcurrentSubprocess(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "db.pando")
+	db, err := Create(path, Options{MaxSize: 1 << 20}, func(tx *Tx) error {
+		tr, err := tx.CreateTree("t", TreeConfig{})
+		if err != nil {
+			return err
+		}
+		return tr.Put([]byte("k"), []byte("v"))
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		stop      atomic.Bool
+		completed atomic.Int64
+		subErrMu  sync.Mutex
+		subErr    error
+		started   sync.WaitGroup
+		wg        sync.WaitGroup
+	)
+	for range 2 {
+		started.Add(1)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			started.Done()
+			for !stop.Load() {
+				cmd := exec.Command(os.Args[0], "-test.run=^$")
+				if err := cmd.Run(); err != nil {
+					subErrMu.Lock()
+					if subErr == nil {
+						subErr = err
+					}
+					subErrMu.Unlock()
+					return
+				}
+				completed.Add(1)
+			}
+		}()
+	}
+	started.Wait()
+	defer func() {
+		stop.Store(true)
+		wg.Wait()
+	}()
+
+	cpOpt := Options{MaxSize: 1 << 20, CrossProcess: &CrossProcessOptions{}}
+	spOpt := Options{MaxSize: 1 << 20}
+	roOpt := Options{MaxSize: 1 << 20, ReadOnly: true}
+	cycle := []struct {
+		name string
+		opt  Options
+	}{
+		{"crossprocess-1", cpOpt},
+		{"crossprocess-2", cpOpt},
+		{"singleprocess", spOpt},
+		{"readonly", roOpt},
+	}
+	for i := 0; i < 25 || (completed.Load() < 4 && i < 200); i++ {
+		for _, tc := range cycle {
+			h, err := Open(path, tc.opt)
+			if err != nil {
+				t.Fatalf("iter %d open %s under concurrent subprocesses: %v", i, tc.name, err)
+			}
+			if err := h.Close(); err != nil {
+				t.Fatalf("iter %d close %s: %v", i, tc.name, err)
+			}
+		}
+	}
+	stop.Store(true)
+	wg.Wait()
+	subErrMu.Lock()
+	err = subErr
+	subErrMu.Unlock()
+	if err != nil {
+		t.Fatalf("concurrent subprocess helper failed: %v", err)
+	}
+	if completed.Load() == 0 {
+		t.Fatal("no concurrent subprocess completed during open/close loop")
+	}
 }

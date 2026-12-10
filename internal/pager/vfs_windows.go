@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"unsafe"
 
@@ -78,6 +79,7 @@ type osVFS struct {
 	shared        bool
 	readOnly      bool
 	customDirSync bool
+	locked        atomic.Bool
 
 	mu          sync.Mutex
 	wm          winMapping
@@ -86,12 +88,10 @@ type osVFS struct {
 }
 
 func newOSVFS(f *os.File, name, path string, opts osOpenOptions, h osHooks, customDirSync bool) *osVFS {
-	var logical int64
-	if !opts.create {
-		if sz, err := fileSizeByHandle(f); err == nil {
-			logical = sz
-		}
-	}
+	// Keep newOSVFS pure (zero pre-lock syscalls): Map initializes logicalSize
+	// from the locked file's actual size before aligning to 64 KiB, preventing a
+	// TOCTOU race where a pre-lock size read could truncate concurrent growth
+	// on Close.
 	return &osVFS{
 		f:             f,
 		name:          name,
@@ -101,7 +101,6 @@ func newOSVFS(f *os.File, name, path string, opts osOpenOptions, h osHooks, cust
 		shared:        opts.shared,
 		readOnly:      opts.readOnly,
 		customDirSync: customDirSync,
-		logicalSize:   logical,
 	}
 }
 
@@ -233,12 +232,23 @@ func (v *osVFS) downgradeToSharedLock() error {
 		return err
 	}
 	if err := windows.UnlockFileEx(windows.Handle(v.f.Fd()), 0, 2, 0, storeExclOverlapped()); err != nil {
+		_ = windows.UnlockFileEx(windows.Handle(v.f.Fd()), 0, 1, 0, storeSharedOverlapped())
 		return err
 	}
 	v.mu.Lock()
 	v.shared = true
 	v.mu.Unlock()
 	return nil
+}
+
+func (v *osVFS) unlockStoreFile() error {
+	v.mu.Lock()
+	shared := v.shared
+	v.mu.Unlock()
+	if shared {
+		return windows.UnlockFileEx(windows.Handle(v.f.Fd()), 0, 1, 0, storeSharedOverlapped())
+	}
+	return windows.UnlockFileEx(windows.Handle(v.f.Fd()), 0, 2, 0, storeExclOverlapped())
 }
 
 func isLockContended(err error) bool {

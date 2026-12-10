@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"sync/atomic"
 	"syscall"
 
 	"golang.org/x/sys/unix"
@@ -24,6 +25,7 @@ type osVFS struct {
 	dirSync func(dir string) error              // directory barrier (osHooks)
 	rename  func(oldpath, newpath string) error // exclusive rename (osHooks)
 	cow     bool                                // filesystem allocates copy-on-write (fstatfs at open)
+	locked  atomic.Bool                         // store advisory flock acquired by openOSVFSOpts
 }
 
 func newOSVFS(f *os.File, name, path string, _ osOpenOptions, h osHooks, _ bool) *osVFS {
@@ -46,6 +48,10 @@ func lockStoreFile(f *os.File, exclusive bool) error {
 
 func (v *osVFS) downgradeToSharedLock() error {
 	return syscall.Flock(int(v.f.Fd()), syscall.LOCK_SH|syscall.LOCK_NB)
+}
+
+func (v *osVFS) unlockStoreFile() error {
+	return syscall.Flock(int(v.f.Fd()), syscall.LOCK_UN)
 }
 
 func isLockContended(err error) bool {

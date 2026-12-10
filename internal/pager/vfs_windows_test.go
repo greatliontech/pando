@@ -150,3 +150,67 @@ func TestWindowsPlaceholderMappingGrowShrinkAndUnpad(t *testing.T) {
 		t.Fatalf("closed store length = %d, want exact logical size %d", st.Size(), 3*UnitSize)
 	}
 }
+
+// TestWindowsOpenDoesNotTruncatePreLockGrowth verifies that newOSVFS does not
+// snapshot file size before h.lock acquires the exclusive store lock: if a
+// concurrent writer grows the store between openStoreFile and lockStoreFile,
+// Map -> Unmap -> Close must preserve the post-lock grown length rather than
+// truncating back to the pre-lock size.
+func TestWindowsOpenDoesNotTruncatePreLockGrowth(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "grow.pando")
+	const initialLen = 16 * UnitSize
+	const grownLen = 50 * UnitSize // non-64KiB-aligned so Map pads to 256 KiB and Unmap trims back to logicalSize
+	if err := os.WriteFile(path, make([]byte, initialLen), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	grew := false
+	v, err := openOSVFSOpts(path, osOpenOptions{}, osHooks{
+		lock: func(f *os.File, exclusive bool) error {
+			// Simulate a concurrent writer extending the store before this opener
+			// acquires the exclusive lock (between newOSVFS and h.lock).
+			w, werr := openStoreFile(path, false)
+			if werr != nil {
+				return werr
+			}
+			terr := w.Truncate(grownLen)
+			cerr := w.Close()
+			if terr != nil {
+				return terr
+			}
+			if cerr != nil {
+				return cerr
+			}
+			grew = true
+			return lockStoreFile(f, exclusive)
+		},
+	})
+	if err != nil {
+		t.Fatalf("openOSVFSOpts: %v", err)
+	}
+	if !grew {
+		_ = v.Close()
+		t.Fatal("lock hook did not run")
+	}
+
+	m, err := v.Map(1 << 20)
+	if err != nil {
+		_ = v.Close()
+		t.Fatalf("Map: %v", err)
+	}
+	if err := v.Unmap(m); err != nil {
+		_ = v.Close()
+		t.Fatalf("Unmap: %v", err)
+	}
+	if err := v.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	st, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Size() != grownLen {
+		t.Fatalf("closed store length = %d, want post-lock grown size %d (must not truncate to pre-lock %d)", st.Size(), grownLen, initialLen)
+	}
+}
