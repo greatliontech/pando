@@ -17,35 +17,33 @@ Import DAG: `internal/file` and `internal/node` are leaves; `internal/pager -> {
 
 ## 3. Toolchains, Exhaustive Testing, & Verification Commands
 
-Always `unset ANTIGRAVITY_SOURCE_METADATA` before invoking `~/.local/bin/mlock` so `gofresh`, `stipulator`, and `pew` build-environment digests remain stable.
-
 - **Exhaustive case-matrix testing (cases, never mere LOC):** Cover combinatorial feature interactions, degenerate/boundary inputs, error/recovery paths, and independent reference oracles using the appropriate mechanism per surface: `rapid` property/state-machine tests for B+tree/B-epsilon/allocator invariants, `Fuzz*` targets for on-disk frame/meta/extent/AEAD wire codecs, table-driven matrices for validation and edge boundaries, and `-tags dst` simulation + DPOR `ExploreTest` for concurrency, torn writes, `LimitDisk`, bitrot, and crash recovery.
 
 ### Stock Go (`/usr/bin/go`) — Vet, Race, & `stipulator`
 
 ```bash
-unset ANTIGRAVITY_SOURCE_METADATA && env PATH="/usr/bin:$HOME/.local/bin:$HOME/go/bin:$PATH" GOTOOLCHAIN=local ~/.local/bin/mlock run go vet ./...
-unset ANTIGRAVITY_SOURCE_METADATA && env PATH="/usr/bin:$HOME/.local/bin:$HOME/go/bin:$PATH" GOTOOLCHAIN=local ~/.local/bin/mlock run go test -race -p 2 -timeout 25m -count=1 ./...
-unset ANTIGRAVITY_SOURCE_METADATA && env PATH="/usr/bin:$HOME/.local/bin:$HOME/go/bin:$PATH" GOTOOLCHAIN=local ~/.local/bin/mlock run ~/.local/bin/stipulator verify --no-test
-unset ANTIGRAVITY_SOURCE_METADATA && env PATH="/usr/bin:$HOME/.local/bin:$HOME/go/bin:$PATH" GOTOOLCHAIN=local ~/.local/bin/mlock run ~/.local/bin/stipulator check
+env PATH="/usr/bin:$HOME/.local/bin:$HOME/go/bin:$PATH" GOTOOLCHAIN=local ~/.local/bin/mlock run go vet ./...
+env PATH="/usr/bin:$HOME/.local/bin:$HOME/go/bin:$PATH" GOTOOLCHAIN=local ~/.local/bin/mlock run go test -race -p 2 -timeout 25m -count=1 ./...
+env PATH="/usr/bin:$HOME/.local/bin:$HOME/go/bin:$PATH" GOTOOLCHAIN=local ~/.local/bin/mlock run ~/.local/bin/stipulator verify --no-test
+env PATH="/usr/bin:$HOME/.local/bin:$HOME/go/bin:$PATH" GOTOOLCHAIN=local ~/.local/bin/mlock run ~/.local/bin/stipulator check
 ```
 
 ### Deterministic Simulation (`go1.27.4-dst.17` at `~/.local/bin/go`)
 
 ```bash
-unset ANTIGRAVITY_SOURCE_METADATA && env PATH="$HOME/.local/bin:$HOME/go/bin:$PATH" GOTOOLCHAIN=local ~/.local/bin/mlock run go vet -tags dst ./...
-unset ANTIGRAVITY_SOURCE_METADATA && env PATH="$HOME/.local/bin:$HOME/go/bin:$PATH" GOTOOLCHAIN=local ~/.local/bin/mlock run ./scripts/test-dst.sh
-unset ANTIGRAVITY_SOURCE_METADATA && env PATH="$HOME/.local/bin:$HOME/go/bin:$PATH" GOTOOLCHAIN=local ~/.local/bin/mlock run go test -tags dst -race -count=1 -run '^TestDSTExplore|^TestDSTSometimesMixedNemesis$/^explore-' .
+env PATH="$HOME/.local/bin:$HOME/go/bin:$PATH" GOTOOLCHAIN=local ~/.local/bin/mlock run go vet -tags dst ./...
+env PATH="$HOME/.local/bin:$HOME/go/bin:$PATH" GOTOOLCHAIN=local ~/.local/bin/mlock run ./scripts/test-dst.sh
+env PATH="$HOME/.local/bin:$HOME/go/bin:$PATH" GOTOOLCHAIN=local ~/.local/bin/mlock run go test -tags dst -race -count=1 -run '^TestDSTExplore|^TestDSTSometimesMixedNemesis$/^explore-' .
 ```
 
 ### Mutation Probes (`gomutant`)
 
 ```bash
 # Stock build selection (uses stock /usr/bin/go)
-unset ANTIGRAVITY_SOURCE_METADATA && env PATH="/usr/bin:$HOME/.local/bin:$HOME/go/bin:$PATH" GOTOOLCHAIN=local ~/.local/bin/mlock run ~/.local/bin/gomutant ephemeral --test-pkg <pkg> --run <TestName> --batch - < edits.json
+env PATH="/usr/bin:$HOME/.local/bin:$HOME/go/bin:$PATH" GOTOOLCHAIN=local ~/.local/bin/mlock run ~/.local/bin/gomutant ephemeral --test-pkg <pkg> --run <TestName> --batch - < edits.json
 
 # DST-tagged selection (uses ~/.local/bin/go)
-unset ANTIGRAVITY_SOURCE_METADATA && env PATH="$HOME/.local/bin:$HOME/go/bin:$PATH" GOTOOLCHAIN=local ~/.local/bin/mlock run ~/.local/bin/gomutant ephemeral --tag dst --test-pkg . --run <TestName> --batch - < edits.json
+env PATH="$HOME/.local/bin:$HOME/go/bin:$PATH" GOTOOLCHAIN=local ~/.local/bin/mlock run ~/.local/bin/gomutant ephemeral --tag dst --test-pkg . --run <TestName> --batch - < edits.json
 ```
 
 ### Benchmarks (`pew` under stock `/usr/bin/go`)
