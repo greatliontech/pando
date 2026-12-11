@@ -234,10 +234,11 @@ func segCmpRestartTail(p []byte, off, lo, lim int, tail []byte, tc TailCompare) 
 // TailCompare ties.
 func segSeekTail(page []byte, cs, nR, lim, headsBase int, tail []byte, tc TailCompare) (int, bool) {
 	probeHead := head4(tail)
+	heads := page[headsBase : headsBase+head4Size*nR]
 	lo, hi, j := 0, nR-1, -1
 	for lo <= hi {
 		m := int(uint(lo+hi) >> 1)
-		hm := getHead4(page[headsBase+head4Size*m:])
+		hm := getHead4(heads[head4Size*m:])
 		var cc int
 		if hm < probeHead {
 			cc = -1
@@ -263,7 +264,7 @@ func segSeekTail(page []byte, cs, nR, lim, headsBase int, tail []byte, tc TailCo
 // Fit is Build's dry run: how many of es fit one page, sized by the
 // same greedy pass, no page written. lcps is AdjacentLCPs(es) or nil.
 func (l LeafSegregated) Fit(c *Config, es []Entry, lcps []int) int {
-	count, _, _, _ := segFit(c, es, lcps, nil)
+	count, _, _, _ := segFit(c, es, lcps, nil, nil)
 	return count
 }
 
@@ -271,45 +272,68 @@ func (l LeafSegregated) Fit(c *Config, es []Entry, lcps []int) int {
 // post-prefix key-region bytes + content bytes + trailer (RestartMeta,
 // RestartHeads, SharedPrefix, PrefixLen) against the page; groups non-nil
 // overrides uniform c.GroupTarget with explicit per-group entry counts.
-// Because SharedPrefix shrinks monotonically as entries are added and
-// each extra entry adds a strictly positive byte delta, one greedy pass
-// finds the largest fitting prefix.
-func segFit(c *Config, es []Entry, lcps []int, groups []uint8) (count, nR, p, valBytes int) {
+// When deltaLCPs is non-nil, each fitted delta entry's adjacent LCP is
+// recorded at deltaLCPs[i] so Build's encode pass never recomputes lcp.
+// Because prefix equality is transitive (lcp(K_0..K_i) == min(p, lcp(K_{i-1}, K_i)))
+// and SharedPrefix shrinks monotonically as entries are added, one greedy
+// pass finds the largest fitting prefix without redundant prefix scans.
+func segFit(c *Config, es []Entry, lcps []int, groups []uint8, deltaLCPs []uint16) (count, nR, p, valBytes int) {
 	ce := c.contentEnd()
 	cs := c.contentStart()
-	ovfCap := max(0, c.inlineT()-head4Size)
+	inlineT := c.inlineT()
+	ovfCap := max(0, inlineT-head4Size)
 	rawKeyBytes, groupCnt := 0, 0
 	target := c.GroupTarget
 	ovf := false
 	var prev []byte
 	for i, e := range es {
 		restart := groupCnt == 0 || groupCnt == target || e.KeyExt != nil
-		var ksz int
+		var ksz, adj int
 		if restart {
-			res := residentLen(c, e)
-			ksz = 5 + res
+			res := len(e.Key)
 			if e.KeyExt != nil {
+				res = min(res, inlineT)
 				ovf = true
 				ovfCap = min(ovfCap, max(0, res-head4Size))
 			}
-		} else if lcps != nil {
-			ksz = 7 + len(e.Key) - lcps[i]
+			ksz = 5 + res
 		} else {
-			ksz = 7 + len(e.Key) - lcp(prev, e.Key)
+			if lcps != nil {
+				adj = lcps[i]
+			} else {
+				adj = lcp(prev, e.Key)
+			}
+			ksz = 7 + len(e.Key) - adj
+			if i < len(deltaLCPs) {
+				deltaLCPs[i] = uint16(adj)
+			}
 		}
 		nnR := nR
 		if restart {
 			nnR++
 		}
 		np := 0
-		switch {
-		case i == 1:
-			np = lcp(es[0].Key, e.Key)
-		case i > 1:
-			np = lcp(es[0].Key[:p], e.Key)
-		}
-		if ovf {
-			np = min(np, ovfCap)
+		if i > 0 {
+			if !restart {
+				if i == 1 {
+					np = adj
+				} else if p > 0 {
+					np = min(p, adj)
+				}
+			} else if lcps != nil {
+				if i == 1 {
+					np = lcps[1]
+				} else if p > 0 {
+					np = min(p, lcps[i])
+				}
+			} else if i == 1 {
+				np = lcp(es[0].Key, e.Key)
+			} else if p > 0 {
+				np = lcp(es[0].Key[:p], e.Key)
+			}
+			if ovf {
+				np = min(np, ovfCap)
+			}
 		}
 		// Net shared-prefix delta: +np in trailer, -nnR*np across restarts = -(nnR-1)*np.
 		if cs+rawKeyBytes+ksz-(nnR-1)*np+valBytes+segContentLen(e)+segRestartEntrySize*nnR+segPrefixLenSize > ce {
@@ -346,29 +370,49 @@ func (l LeafSegregated) Build(c *Config, page []byte, es []Entry) int {
 }
 
 func (l LeafSegregated) build(c *Config, page []byte, es []Entry, groups []uint8) int {
-	clear(page[:c.PageSize])
+	if c.PageSize > UnitSize && len(es) > 256 {
+		return l.buildLarge(c, page, es, groups)
+	}
+	var lcpSmall [256]uint16
+	var deltaLCPs []uint16
+	if len(es) > 1 {
+		deltaLCPs = lcpSmall[:min(len(es), len(lcpSmall))]
+	}
+	return l.buildWithLCPs(c, page, es, groups, deltaLCPs)
+}
+
+//go:noinline
+func (l LeafSegregated) buildLarge(c *Config, page []byte, es []Entry, groups []uint8) int {
+	var lcpLarge [4096]uint16
+	return l.buildWithLCPs(c, page, es, groups, lcpLarge[:min(len(es), len(lcpLarge))])
+}
+
+func (l LeafSegregated) buildWithLCPs(c *Config, page []byte, es []Entry, groups []uint8, deltaLCPs []uint16) int {
+	clear(page[:headerSize])
 	putPageType(page, l.Type())
-	if c.SuffixWidth > 0 {
+	hasSuffix := c.SuffixWidth > 0
+	if hasSuffix {
 		resetSuffixBounds(page)
 	}
 	ce := c.contentEnd()
 	cs := c.contentStart()
-	count, nR, p, valBytes := segFit(c, es, nil, groups)
+	inlineT := c.inlineT()
+	count, nR, p, valBytes := segFit(c, es, nil, groups, deltaLCPs)
 	prefixBase := ce - segPrefixLenSize - p
 	headsBase := prefixBase - head4Size*nR
 	lim := headsBase - restartSize*nR
 	if p > 0 {
 		copy(page[prefixBase:ce-segPrefixLenSize], es[0].Key[:p])
-		le.PutUint16(page[ce-segPrefixLenSize:], uint16(p))
 	}
+	le.PutUint16(page[ce-segPrefixLenSize:], uint16(p))
 	// Pass 2: encode.
 	de := cs
 	voff := lim - valBytes
-	vb := voff
+	vb0 := voff
 	nR, groupCnt, extCnt := 0, 0, 0
 	target := c.GroupTarget
 	var prev []byte
-	for _, e := range es[:count] {
+	for i, e := range es[:count] {
 		restart := groupCnt == 0 || groupCnt == target || e.KeyExt != nil
 		if restart {
 			if groups != nil && nR < len(groups) && groups[nR] > 0 {
@@ -381,10 +425,12 @@ func (l LeafSegregated) build(c *Config, page []byte, es []Entry, groups []uint8
 			if e.ValExt != nil {
 				flags |= entryValExt
 			}
+			res := len(e.Key)
 			if e.KeyExt != nil {
 				flags |= entryKeyExt
+				res = min(res, inlineT)
 			}
-			kl := residentLen(c, e) - p
+			kl := res - p
 			rk := e.Key[p : p+kl]
 			segPutHead(page, headsBase, nR, rk)
 			nR++
@@ -396,7 +442,12 @@ func (l LeafSegregated) build(c *Config, page []byte, es []Entry, groups []uint8
 			de += 5 + kl
 		} else {
 			segBumpRestartCnt(page, lim, nR-1, 1)
-			sFull := lcp(prev, e.Key)
+			var sFull int
+			if i < len(deltaLCPs) {
+				sFull = int(deltaLCPs[i])
+			} else {
+				sFull = lcp(prev, e.Key)
+			}
 			s := sFull - p
 			u := len(e.Key) - sFull
 			flags := byte(0)
@@ -422,7 +473,9 @@ func (l LeafSegregated) build(c *Config, page []byte, es []Entry, groups []uint8
 			voff += len(e.Val)
 		}
 		extCnt += b2i(e.KeyExt != nil) + b2i(e.ValExt != nil)
-		widenSuffixBoundsEntry(c, page, e)
+		if hasSuffix {
+			widenSuffixBoundsEntry(c, page, e)
+		}
 		if e.KeyExt != nil {
 			groupCnt = target
 		} else {
@@ -430,7 +483,12 @@ func (l LeafSegregated) build(c *Config, page []byte, es []Entry, groups []uint8
 		}
 		prev = e.Key
 	}
+	// Zero only the unwritten middle gap [de, vb0) and trailer [ce, PageSize)
+	// rather than double-writing the entire frame ahead of encode.
+	clear(page[de:vb0])
+	clear(page[ce:c.PageSize])
 	putHeader(page, count, nR, de, extCnt)
+	vb := vb0
 	if count == 0 {
 		vb = 0 // the emptied-page convention: no value region
 	}
@@ -587,10 +645,19 @@ func (l LeafSegregated) DecodeAll(c *Config, page []byte, kb *[]byte, sink func(
 	if !ok {
 		return errSegTable
 	}
-	buf := (*kb)[:0]
+	cs := c.contentStart()
+	buf := *kb
+	if cap(buf) < p+128 {
+		buf = make([]byte, 0, max(128, p+128))
+	} else {
+		buf = buf[:0]
+	}
+	if p > 0 {
+		buf = append(buf, page[prefixBase:prefixBase+p]...)
+	}
 	var err error
 	for j := 0; j < nR; j++ {
-		if buf, err = segDecodeGroup(c, page, j, nR, p, lim, prefixBase, buf, sink); err != nil {
+		if buf, err = segDecodeGroup(page, cs, j, nR, p, lim, buf, sink); err != nil {
 			break
 		}
 	}
@@ -599,12 +666,12 @@ func (l LeafSegregated) DecodeAll(c *Config, page []byte, kb *[]byte, sink func(
 }
 
 // segDecodeGroup is DecodeAll's per-group body, shared with the
-// cursor's group-granular DecodeGroup. nR, p, lim, and prefixBase are
-// the trailer geometry segLeafTable established; every entry field read
-// from the page is bounded before it is indexed by, and a value's
-// content must lie between its offset and its successor's.
-func segDecodeGroup(c *Config, page []byte, j, nR, p, lim, prefixBase int, buf []byte, sink func(k, v []byte, ke *KeyExtentRef, ve *ExtentRef)) ([]byte, error) {
-	cs := c.contentStart()
+// cursor's group-granular DecodeGroup. nR, p, and lim are the trailer
+// geometry segLeafTable established, and buf[:p] already holds the
+// page's SharedPrefix; every entry field read from the page is bounded
+// before it is indexed by, and each entry's value offset is read once
+// and carried forward from the predecessor's lookahead bound.
+func segDecodeGroup(page []byte, cs, j, nR, p, lim int, buf []byte, sink func(k, v []byte, ke *KeyExtentRef, ve *ExtentRef)) ([]byte, error) {
 	base := lim + restartSize*j
 	off := int(le.Uint16(page[base:]))
 	cnt := int(page[base+2])
@@ -618,6 +685,9 @@ func segDecodeGroup(c *Config, page []byte, j, nR, p, lim, prefixBase int, buf [
 			return buf, errSegEntry
 		}
 		groupEnd = int(le.Uint16(content[no+3:]))
+		if groupEnd > len(content) {
+			return buf, errSegEntry
+		}
 	}
 	if !within(off, 5, cs, len(content)) {
 		return buf, errSegEntry
@@ -629,10 +699,21 @@ func segDecodeGroup(c *Config, page []byte, j, nR, p, lim, prefixBase int, buf [
 	if off+5+kl > len(content) {
 		return buf, errSegEntry
 	}
-	buf = append(buf[:0], page[prefixBase:prefixBase+p]...)
-	buf = append(buf, content[off+5:off+5+kl]...)
-	rem := content[off+5+kl:]
-	// Lookahead bound: the successor delta's VOff, else the ceiling.
+	rem := content[off+5:]
+	if kl <= 32 && len(rem) >= 32 && p+32 <= cap(buf) {
+		dst := buf[p : p+32]
+		le.PutUint64(dst[0:8], le.Uint64(rem[0:8]))
+		le.PutUint64(dst[8:16], le.Uint64(rem[8:16]))
+		le.PutUint64(dst[16:24], le.Uint64(rem[16:24]))
+		le.PutUint64(dst[24:32], le.Uint64(rem[24:32]))
+		buf = buf[:p+kl]
+	} else {
+		buf = append(buf[:p], rem[:kl]...)
+	}
+	rem = rem[kl:]
+	// Lookahead bound: the successor delta's VOff (also carried into
+	// iteration 1 as vo so rem[5:7] and len(rem) < 7 are checked once
+	// per delta), else the ceiling.
 	bound := groupEnd
 	if cnt > 1 {
 		if len(rem) < 7 {
@@ -642,6 +723,8 @@ func segDecodeGroup(c *Config, page []byte, j, nR, p, lim, prefixBase int, buf [
 	}
 	// The inline-value form is the scan's whole cost: its bound is
 	// checked in place; the reference forms route through the helper.
+	// Passing either check establishes cs <= voff <= bound <= len(content),
+	// so iteration 1 enters with vo == bound >= cs proven inductively.
 	if flags&(entryKeyExt|entryValExt) == 0 {
 		if voff < cs || bound < voff || bound > len(content) {
 			return buf, errSegEntry
@@ -654,35 +737,48 @@ func segDecodeGroup(c *Config, page []byte, j, nR, p, lim, prefixBase int, buf [
 		}
 		sink(buf, val, ke, ve)
 	}
+	sufLen := kl
 	for i := 1; i < cnt; i++ {
-		if len(rem) < 7 {
-			return buf, errSegEntry
-		}
 		hdr := rem[:7]
 		dflags := hdr[0]
 		sh := int(le.Uint16(hdr[1:3]))
 		u := int(le.Uint16(hdr[3:5]))
-		vo := int(le.Uint16(hdr[5:7]))
+		vo := bound
 		end := 7 + u
-		if sh > len(buf)-p || end > len(rem) {
+		if sh > sufLen || end > len(rem) {
 			return buf, errSegEntry
 		}
-		buf = append(buf[:p+sh], rem[7:end]...)
+		sufLen = sh + u
+		ps := p + sh
+		if u <= 32 && len(rem) >= 39 && ps+32 <= cap(buf) {
+			dst := buf[ps : ps+32]
+			le.PutUint64(dst[0:8], le.Uint64(rem[7:15]))
+			le.PutUint64(dst[8:16], le.Uint64(rem[15:23]))
+			le.PutUint64(dst[16:24], le.Uint64(rem[23:31]))
+			le.PutUint64(dst[24:32], le.Uint64(rem[31:39]))
+			buf = buf[:ps+u]
+		} else {
+			buf = append(buf[:ps], rem[7:end]...)
+		}
 		rem = rem[end:]
-		dbound := groupEnd
 		if i < cnt-1 {
 			if len(rem) < 7 {
 				return buf, errSegEntry
 			}
-			dbound = int(le.Uint16(rem[5:7]))
-		}
-		if dflags&entryValExt == 0 {
-			if vo < cs || dbound < vo || dbound > len(content) {
+			bound = int(le.Uint16(rem[5:7]))
+			if bound < vo || bound > len(content) {
 				return buf, errSegEntry
 			}
-			sink(buf, content[vo:dbound], nil, nil)
 		} else {
-			if !within(vo, valExtSize, cs, len(content)) || dbound < vo+valExtSize {
+			bound = groupEnd
+			if bound < vo {
+				return buf, errSegEntry
+			}
+		}
+		if dflags&entryValExt == 0 {
+			sink(buf, content[vo:bound], nil, nil)
+		} else {
+			if bound-vo < valExtSize {
 				return buf, errSegEntry
 			}
 			veRef := getValExt(content[vo:])
@@ -721,9 +817,9 @@ func segWriteDeltaRaw(dst []byte, s int, uns []byte, voff int, valExt bool) int 
 
 // patchVOffs adds deltaBelow to the VOff of every entry whose page-wide
 // index is < belowIdx and deltaRest to the others — patching decisions
-// by entry order, never by value address. Every caller's patch has
-// exactly this two-band shape; plain integers keep the per-entry loop
-// free of indirect calls.
+// by entry order, never by value address. Full-group bands dispatch 4
+// independent restart groups in lockstep so out-of-order execution hides
+// L1 load-to-use latency across large 64 KiB leaves.
 func patchVOffs(p []byte, lim, belowIdx, deltaBelow, deltaRest int) {
 	if belowIdx <= 0 {
 		deltaBelow = deltaRest
@@ -732,51 +828,142 @@ func patchVOffs(p []byte, lim, belowIdx, deltaBelow, deltaRest int) {
 		return
 	}
 	nR := pageRestarts(p)
+	if nR == 0 {
+		return
+	}
+	if deltaBelow == deltaRest {
+		patchGroupRangeVOffs(p, lim, 0, nR, uint16(deltaBelow))
+		return
+	}
 	gi := 0
-	for j := 0; j < nR; j++ {
-		if gi >= belowIdx && deltaRest == 0 {
-			return
+	j := 0
+	for j < nR {
+		cnt := int(p[lim+restartSize*j+2])
+		if gi+cnt > belowIdx {
+			break
 		}
+		gi += cnt
+		j++
+	}
+	if j > 0 && deltaBelow != 0 {
+		patchGroupRangeVOffs(p, lim, 0, j, uint16(deltaBelow))
+	}
+	if j < nR && gi < belowIdx {
 		base := lim + restartSize*j
 		off := int(le.Uint16(p[base:]))
 		cnt := int(p[base+2])
-		if gi+cnt <= belowIdx {
-			patchGroupVOffs(p, off, cnt, deltaBelow)
-			gi += cnt
-			continue
-		}
-		if gi >= belowIdx {
-			patchGroupVOffs(p, off, cnt, deltaRest)
-			gi += cnt
-			continue
-		}
-		kl := int(le.Uint16(p[off+1:]))
-		le.PutUint16(p[off+3:], uint16(int(le.Uint16(p[off+3:]))+deltaBelow))
+		ub := uint16(deltaBelow)
+		ur := uint16(deltaRest)
+		r := p[off : off+5]
+		kl := int(le.Uint16(r[1:3]))
+		le.PutUint16(r[3:5], le.Uint16(r[3:5])+ub)
 		gi++
 		off += 5 + kl
 		for i := 1; i < cnt; i++ {
 			if gi >= belowIdx && deltaRest == 0 {
 				return
 			}
-			u := int(le.Uint16(p[off+3:]))
-			d := deltaRest
+			e := p[off : off+7]
+			u := int(le.Uint16(e[3:5]))
+			ud := ur
 			if gi < belowIdx {
-				d = deltaBelow
+				ud = ub
 			}
-			le.PutUint16(p[off+5:], uint16(int(le.Uint16(p[off+5:]))+d))
+			le.PutUint16(e[5:7], le.Uint16(e[5:7])+ud)
 			gi++
 			off += 7 + u
 		}
+		j++
+	}
+	if j < nR && deltaRest != 0 {
+		patchGroupRangeVOffs(p, lim, j, nR, uint16(deltaRest))
 	}
 }
 
-func patchGroupVOffs(p []byte, off, cnt, d int) {
-	kl := int(le.Uint16(p[off+1:]))
-	le.PutUint16(p[off+3:], uint16(int(le.Uint16(p[off+3:]))+d))
-	off += 5 + kl
-	for i := 1; i < cnt; i++ {
-		u := int(le.Uint16(p[off+3:]))
-		le.PutUint16(p[off+5:], uint16(int(le.Uint16(p[off+5:]))+d))
+func patchGroupRangeVOffs(p []byte, lim, startGroup, endGroup int, ud uint16) {
+	j := startGroup
+	for ; j+4 <= endGroup; j += 4 {
+		meta := p[lim+restartSize*j : lim+restartSize*(j+4)]
+		off0, cnt0 := int(le.Uint16(meta[0:2])), int(meta[2])
+		off1, cnt1 := int(le.Uint16(meta[4:6])), int(meta[6])
+		off2, cnt2 := int(le.Uint16(meta[8:10])), int(meta[10])
+		off3, cnt3 := int(le.Uint16(meta[12:14])), int(meta[14])
+		common := min(min(cnt0, cnt1), min(cnt2, cnt3))
+		if common < 1 {
+			patch1GroupVOffs(p, off0, cnt0, ud)
+			patch1GroupVOffs(p, off1, cnt1, ud)
+			patch1GroupVOffs(p, off2, cnt2, ud)
+			patch1GroupVOffs(p, off3, cnt3, ud)
+			continue
+		}
+		r0 := p[off0 : off0+5]
+		r1 := p[off1 : off1+5]
+		r2 := p[off2 : off2+5]
+		r3 := p[off3 : off3+5]
+		kl0 := int(le.Uint16(r0[1:3]))
+		kl1 := int(le.Uint16(r1[1:3]))
+		kl2 := int(le.Uint16(r2[1:3]))
+		kl3 := int(le.Uint16(r3[1:3]))
+		le.PutUint16(r0[3:5], le.Uint16(r0[3:5])+ud)
+		le.PutUint16(r1[3:5], le.Uint16(r1[3:5])+ud)
+		le.PutUint16(r2[3:5], le.Uint16(r2[3:5])+ud)
+		le.PutUint16(r3[3:5], le.Uint16(r3[3:5])+ud)
+		off0 += 5 + kl0
+		off1 += 5 + kl1
+		off2 += 5 + kl2
+		off3 += 5 + kl3
+		for i := 1; i < common; i++ {
+			e0 := p[off0 : off0+7]
+			e1 := p[off1 : off1+7]
+			e2 := p[off2 : off2+7]
+			e3 := p[off3 : off3+7]
+			u0 := int(le.Uint16(e0[3:5]))
+			u1 := int(le.Uint16(e1[3:5]))
+			u2 := int(le.Uint16(e2[3:5]))
+			u3 := int(le.Uint16(e3[3:5]))
+			le.PutUint16(e0[5:7], le.Uint16(e0[5:7])+ud)
+			le.PutUint16(e1[5:7], le.Uint16(e1[5:7])+ud)
+			le.PutUint16(e2[5:7], le.Uint16(e2[5:7])+ud)
+			le.PutUint16(e3[5:7], le.Uint16(e3[5:7])+ud)
+			off0 += 7 + u0
+			off1 += 7 + u1
+			off2 += 7 + u2
+			off3 += 7 + u3
+		}
+		if cnt0 > common {
+			patchDeltasVOffs(p, off0, cnt0-common, ud)
+		}
+		if cnt1 > common {
+			patchDeltasVOffs(p, off1, cnt1-common, ud)
+		}
+		if cnt2 > common {
+			patchDeltasVOffs(p, off2, cnt2-common, ud)
+		}
+		if cnt3 > common {
+			patchDeltasVOffs(p, off3, cnt3-common, ud)
+		}
+	}
+	for ; j < endGroup; j++ {
+		base := lim + restartSize*j
+		patch1GroupVOffs(p, int(le.Uint16(p[base:])), int(p[base+2]), ud)
+	}
+}
+
+func patch1GroupVOffs(p []byte, off, cnt int, ud uint16) {
+	if cnt <= 0 {
+		return
+	}
+	r := p[off : off+5]
+	kl := int(le.Uint16(r[1:3]))
+	le.PutUint16(r[3:5], le.Uint16(r[3:5])+ud)
+	patchDeltasVOffs(p, off+5+kl, cnt-1, ud)
+}
+
+func patchDeltasVOffs(p []byte, off, rem int, ud uint16) {
+	for i := 0; i < rem; i++ {
+		e := p[off : off+7]
+		u := int(le.Uint16(e[3:5]))
+		le.PutUint16(e[5:7], le.Uint16(e[5:7])+ud)
 		off += 7 + u
 	}
 }

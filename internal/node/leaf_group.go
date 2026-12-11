@@ -85,7 +85,16 @@ func (l LeafSegregated) DecodeGroup(c *Config, page []byte, j int, kb *[]byte, s
 	if j < 0 || j >= nR {
 		return errSegGroup
 	}
+	buf := *kb
+	if cap(buf) < p+128 {
+		buf = make([]byte, 0, max(128, p+128))
+	} else {
+		buf = buf[:0]
+	}
+	if p > 0 {
+		buf = append(buf, page[prefixBase:prefixBase+p]...)
+	}
 	var err error
-	*kb, err = segDecodeGroup(c, page, j, nR, p, lim, prefixBase, (*kb)[:0], sink)
+	*kb, err = segDecodeGroup(page, c.contentStart(), j, nR, p, lim, buf, sink)
 	return err
 }

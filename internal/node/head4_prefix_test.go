@@ -667,3 +667,460 @@ func TestBranchBufferedOmitsSepHeadsAndPreservesGap(t *testing.T) {
 		t.Fatalf("0x05 Validate with 11B marked span = %v, want ErrStructure", err)
 	}
 }
+
+// TestPatchVOffsParallelGroupsMatrix verifies 4-group-parallel patchVOffs
+// against a sequential entry-by-entry reference across group counts 0..13,
+// uniform and non-uniform group sizes (exercising common==1 and cntK>common on
+// every lane 0..3), and every belowIdx / (deltaBelow, deltaRest) combination.
+func TestPatchVOffsParallelGroupsMatrix(t *testing.T) {
+	refPatch := func(p []byte, lim, belowIdx, deltaBelow, deltaRest int) {
+		if belowIdx <= 0 {
+			deltaBelow = deltaRest
+		}
+		if deltaBelow == 0 && deltaRest == 0 {
+			return
+		}
+		nR := pageRestarts(p)
+		gi := 0
+		for j := 0; j < nR; j++ {
+			base := lim + restartSize*j
+			off := int(le.Uint16(p[base:]))
+			cnt := int(p[base+2])
+			for i := 0; i < cnt; i++ {
+				d := deltaRest
+				if gi < belowIdx {
+					d = deltaBelow
+				}
+				if i == 0 {
+					kl := int(le.Uint16(p[off+1:]))
+					le.PutUint16(p[off+3:], uint16(int(le.Uint16(p[off+3:]))+d))
+					off += 5 + kl
+				} else {
+					u := int(le.Uint16(p[off+3:]))
+					le.PutUint16(p[off+5:], uint16(int(le.Uint16(p[off+5:]))+d))
+					off += 7 + u
+				}
+				gi++
+			}
+		}
+	}
+
+	cfg := &Config{PageSize: 16384, GroupTarget: 8, Checksums: true}
+	shapes := [][]uint8{
+		{},
+		{1},
+		{4, 4, 4},
+		{8, 8, 8, 8},
+		{1, 2, 9, 4, 7},
+		{6, 1, 8, 3, 2, 11, 1, 5, 4},
+		{3, 7, 2, 9, 1, 6, 4, 8, 5, 2, 10, 1, 3},
+	}
+	deltas := [][2]int{
+		{0, 0},
+		{-12, 0},
+		{24, 0},
+		{0, 8},
+		{20, 8},
+		{16, 16},
+	}
+	for si, groups := range shapes {
+		total := 0
+		for _, g := range groups {
+			total += int(g)
+		}
+		es := make([]Entry, total)
+		for i := range es {
+			es[i] = Entry{
+				Key: []byte(fmt.Sprintf("pv/grp/%05d/s%d", i, i%7)),
+				Val: bytes.Repeat([]byte{'v'}, i%11),
+			}
+		}
+		basePage := make([]byte, cfg.PageSize)
+		if got := BuildLeafGroups(cfg, PageLeafSegregated, basePage, es, groups); got != total {
+			t.Fatalf("shape %d built %d, want %d", si, got, total)
+		}
+		_, _, lim, _, _, ok := segLeafTable(cfg, basePage)
+		if !ok {
+			t.Fatalf("shape %d segLeafTable failed", si)
+		}
+		for below := -1; below <= total+1; below++ {
+			for _, dv := range deltas {
+				gotPage := bytes.Clone(basePage)
+				wantPage := bytes.Clone(basePage)
+				patchVOffs(gotPage, lim, below, dv[0], dv[1])
+				refPatch(wantPage, lim, below, dv[0], dv[1])
+				if !bytes.Equal(gotPage, wantPage) {
+					t.Fatalf("shape %d below=%d deltas=%v mismatch", si, below, dv)
+				}
+			}
+		}
+	}
+}
+
+// TestLeafAndBranchBuildDirtyBufferEquivalence verifies that LeafSegregated,
+// BranchSegregated, and BranchBuffered gap-only clearing produces byte-identical
+// frames whether the destination slice starts zeroed or filled with 0xA5
+// canary bytes (across 4 KiB >256-entry lcpSmall-overflow and 64 KiB >256-entry
+// buildLarge pages, empty/singleton/full counts, SuffixWidth, Checksums,
+// Encrypted, and KeyExt/ValExt overflow entries).
+func TestLeafAndBranchBuildDirtyBufferEquivalence(t *testing.T) {
+	for _, pageSize := range []int{4096, 65536} {
+		for _, sfxW := range []int{0, 8} {
+			for _, mode := range []int{0, 1, 2} { // plain, checksums, encrypted
+				cfg := &Config{
+					PageSize:    pageSize,
+					GroupTarget: 8,
+					InlineT:     32,
+					SuffixWidth: sfxW,
+					Checksums:   mode == 1,
+					Encrypted:   mode == 2,
+					BufferFence: true,
+				}
+				var esShared, esNoPref, esCompact []Entry
+				var sepsShared, sepsNoPref []Sep
+				nItems := 60
+				if pageSize == 65536 {
+					nItems = 600 // exercises buildLarge (> 256 entries)
+				}
+				for i := 0; i < nItems; i++ {
+					ks := []byte(fmt.Sprintf("shared/p/%06d/sfx12345", i))
+					kn := []byte(fmt.Sprintf("%02x/nop/%06d/sfx12345", i%97, i))
+					v := []byte(fmt.Sprintf("val-%d", i))
+					esShared = append(esShared, Entry{Key: ks, Val: v})
+					esNoPref = append(esNoPref, Entry{Key: kn, Val: v})
+					sepsShared = append(sepsShared, Sep{Key: ks, Ptr: UnitID(10 + i)})
+					sepsNoPref = append(sepsNoPref, Sep{Key: kn, Ptr: UnitID(10 + i)})
+				}
+				slices.SortFunc(esNoPref, func(a, b Entry) int { return bytes.Compare(a.Key, b.Key) })
+				slices.SortFunc(sepsNoPref, func(a, b Sep) int { return bytes.Compare(a.Key, b.Key) })
+
+				// Compact >256-entry slice on 4 KiB pages crosses len(lcpSmall)==256
+				// so buildWithLCPs exercises its i >= len(deltaLCPs) fallback.
+				for i := 0; i < 420; i++ {
+					esCompact = append(esCompact, Entry{
+						Key: []byte(fmt.Sprintf("cp/%04d", i)),
+					})
+				}
+
+				// Strictly sorted mixed KeyExt + ValExt + KeyExt&ValExt + inline
+				// entries sharing 30..34 bytes (> InlineT-4 = 28) so ovfCap clamping
+				// is active on 0x02 leaves (p == 28), 0x04 branches (p == 28), and
+				// 0x05 branches (p == 32).
+				ovfPref := bytes.Repeat([]byte{'O'}, cfg.InlineT)
+				kOvf1 := append(bytes.Clone(ovfPref), "a1"...)
+				kOvf2 := append(bytes.Clone(ovfPref), "a2"...)
+				ke1 := KeyExtentRef{Page: 0x501, Len: uint32(len(kOvf1))}
+				ke2 := KeyExtentRef{Page: 0x502, Len: uint32(len(kOvf2))}
+				ve1 := ExtentRef{Page: 0x601, Len: 8192}
+				ve2 := ExtentRef{Page: 0x602, Len: 12288}
+				esOvf := []Entry{
+					{Key: kOvf1, Val: []byte("ke-only"), KeyExt: &ke1},
+					{Key: kOvf2, KeyExt: &ke2, ValExt: &ve2},
+					{Key: append(bytes.Clone(ovfPref[:30]), "p0"...), Val: []byte("inl")},
+					{Key: append(bytes.Clone(ovfPref[:30]), "p1"...), ValExt: &ve1},
+				}
+				sepsOvf := []Sep{
+					{Key: kOvf1, Ptr: 71, KeyExt: &ke1},
+					{Key: kOvf2, Ptr: 72, KeyExt: &ke2},
+				}
+
+				ls := LeafSegregated{}
+				for ci, es := range [][]Entry{nil, esShared[:1], esShared, esNoPref, esCompact, esOvf} {
+					clean := make([]byte, cfg.PageSize)
+					dirty := bytes.Repeat([]byte{0xA5}, cfg.PageSize)
+					n1 := ls.Build(cfg, clean, es)
+					n2 := ls.Build(cfg, dirty, es)
+					if n1 != n2 || !bytes.Equal(clean, dirty) {
+						t.Fatalf("LeafSegregated ps=%d sfx=%d mode=%d case=%d dirty buffer mismatch (n=%d/%d)",
+							pageSize, sfxW, mode, ci, n1, n2)
+					}
+					if ci == 4 && n1 <= 256 {
+						t.Fatalf("esCompact fit only %d entries on %dB page, want > 256 to exercise deltaLCPs fallback", n1, pageSize)
+					}
+					if ci == 5 {
+						_, pOvf, _, _, _, ok := segLeafTable(cfg, dirty)
+						if !ok || pOvf != cfg.InlineT-head4Size {
+							t.Fatalf("LeafSegregated esOvf PrefixLen = %d (ok=%v), want %d", pOvf, ok, cfg.InlineT-head4Size)
+						}
+					}
+					if err := ls.Validate(cfg, dirty); err != nil {
+						t.Fatalf("LeafSegregated case=%d Validate: %v", ci, err)
+					}
+					// Fit with and without precomputed AdjacentLCPs must agree with Build.
+					lcps := AdjacentLCPs(nil, es)
+					if fitNil, fitLCP := ls.Fit(cfg, es, nil), ls.Fit(cfg, es, lcps); fitNil != n1 || fitLCP != n1 {
+						t.Fatalf("LeafSegregated.Fit case=%d mismatch: build=%d fitNil=%d fitLCP=%d", ci, n1, fitNil, fitLCP)
+					}
+					var kb []byte
+					decCnt := 0
+					if err := ls.DecodeAll(cfg, dirty, &kb, func(k, v []byte, ke *KeyExtentRef, ve *ExtentRef) {
+						want := es[decCnt]
+						wantKey := want.Key
+						if want.KeyExt != nil {
+							wantKey = wantKey[:min(len(wantKey), cfg.InlineT)]
+						}
+						if !bytes.Equal(k, wantKey) || (ke != nil) != (want.KeyExt != nil) || (ve != nil) != (want.ValExt != nil) {
+							t.Fatalf("case=%d entry %d decode mismatch: got %q want %q", ci, decCnt, k, wantKey)
+						}
+						if ke != nil && *ke != *want.KeyExt {
+							t.Fatalf("case=%d entry %d KeyExt=%+v, want %+v", ci, decCnt, *ke, *want.KeyExt)
+						}
+						if ve != nil && *ve != *want.ValExt {
+							t.Fatalf("case=%d entry %d ValExt=%+v, want %+v", ci, decCnt, *ve, *want.ValExt)
+						}
+						if want.ValExt == nil && !bytes.Equal(v, want.Val) {
+							t.Fatalf("case=%d entry %d val mismatch", ci, decCnt)
+						}
+						decCnt++
+					}); err != nil || decCnt != n1 {
+						t.Fatalf("case=%d DecodeAll=(%d, %v), want %d", ci, decCnt, err, n1)
+					}
+				}
+				for _, br := range []branch{BranchSegregated{}, BranchBuffered{}} {
+					for ci, ps := range [][]Sep{nil, sepsShared[:1], sepsShared, sepsNoPref, sepsOvf} {
+						clean := make([]byte, cfg.PageSize)
+						dirty := bytes.Repeat([]byte{0xA5}, cfg.PageSize)
+						n1 := br.Build(cfg, clean, ps, 42)
+						n2 := br.Build(cfg, dirty, ps, 42)
+						if n1 != n2 || !bytes.Equal(clean, dirty) {
+							t.Fatalf("%T ps=%d sfx=%d mode=%d case=%d dirty buffer mismatch (n=%d/%d)",
+								br, pageSize, sfxW, mode, ci, n1, n2)
+						}
+						if err := br.(interface{ Validate(*Config, []byte) error }).Validate(cfg, dirty); err != nil {
+							t.Fatalf("%T case=%d Validate: %v", br, ci, err)
+						}
+						if ci == 4 {
+							wantP := cfg.InlineT - head4Size
+							if br.Type() == PageBranchSegBuffer {
+								wantP = cfg.InlineT
+							}
+							if gotP := pagePrefix(dirty); gotP != wantP {
+								t.Fatalf("%T sepsOvf PrefixLen = %d, want %d", br, gotP, wantP)
+							}
+						}
+						var kb []byte
+						decCnt := 0
+						if err := br.DecodeAll(cfg, dirty, &kb, func(s Sep) {
+							want := ps[decCnt]
+							wantKey := want.Key
+							if want.KeyExt != nil {
+								wantKey = wantKey[:min(len(wantKey), cfg.InlineT)]
+							}
+							if !bytes.Equal(s.Key, wantKey) || s.Ptr != want.Ptr || (s.KeyExt != nil) != (want.KeyExt != nil) {
+								t.Fatalf("%T case=%d sep %d decode mismatch", br, ci, decCnt)
+							}
+							if s.KeyExt != nil && *s.KeyExt != *want.KeyExt {
+								t.Fatalf("%T case=%d sep %d KeyExt=%+v, want %+v", br, ci, decCnt, *s.KeyExt, *want.KeyExt)
+							}
+							decCnt++
+						}); err != nil || decCnt != n1 {
+							t.Fatalf("%T case=%d DecodeAll=(%d, %v), want %d", br, ci, decCnt, err, n1)
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+// TestSegDecodeGroupInlineCopyAndRotBoundaries covers segDecodeGroup's <=32B
+// word-copy fast path and >32B / cap-exceeding / short-tail append fallbacks
+// across restart (GroupTarget=1) and delta (GroupTarget=8) lengths 0..160
+// (including kl==0, brim-full empty-value pages where len(rem) < 32 and
+// len(rem) < 39 right below lim, and ps+32 > cap(buf)), exact DecodeGroup
+// entry verification, and isolated negative controls on malformed VOff bounds.
+func TestSegDecodeGroupInlineCopyAndRotBoundaries(t *testing.T) {
+	ls := LeafSegregated{}
+
+	verifyPageDecode := func(t *testing.T, cfg *Config, page []byte, want []Entry) {
+		t.Helper()
+		kb := make([]byte, 0, 1)
+		var gotAll []Entry
+		if err := ls.DecodeAll(cfg, page, &kb, func(k, v []byte, _ *KeyExtentRef, _ *ExtentRef) {
+			gotAll = append(gotAll, Entry{Key: bytes.Clone(k), Val: bytes.Clone(v)})
+		}); err != nil {
+			t.Fatalf("DecodeAll: %v", err)
+		}
+		if len(gotAll) != len(want) {
+			t.Fatalf("DecodeAll count = %d, want %d", len(gotAll), len(want))
+		}
+		var gotGroups []Entry
+		for g := 0; g < Groups(page); g++ {
+			kbGroup := make([]byte, 0, 1)
+			if err := ls.DecodeGroup(cfg, page, g, &kbGroup, func(k, v []byte, _ *KeyExtentRef, _ *ExtentRef) {
+				gotGroups = append(gotGroups, Entry{Key: bytes.Clone(k), Val: bytes.Clone(v)})
+			}); err != nil {
+				t.Fatalf("DecodeGroup(%d): %v", g, err)
+			}
+		}
+		if len(gotGroups) != len(want) {
+			t.Fatalf("DecodeGroup total = %d, want %d", len(gotGroups), len(want))
+		}
+		for i := range want {
+			if !bytes.Equal(gotAll[i].Key, want[i].Key) || !bytes.Equal(gotAll[i].Val, want[i].Val) {
+				t.Fatalf("DecodeAll[%d] = (%q, %q), want (%q, %q)", i, gotAll[i].Key, gotAll[i].Val, want[i].Key, want[i].Val)
+			}
+			if !bytes.Equal(gotGroups[i].Key, want[i].Key) || !bytes.Equal(gotGroups[i].Val, want[i].Val) {
+				t.Fatalf("DecodeGroup[%d] = (%q, %q), want (%q, %q)", i, gotGroups[i].Key, gotGroups[i].Val, want[i].Key, want[i].Val)
+			}
+		}
+	}
+
+	for _, gt := range []int{1, 8} {
+		for _, withPrefix := range []bool{false, true} {
+			cfg := &Config{PageSize: 4096, GroupTarget: gt, Checksums: true}
+			var pref []byte
+			if withPrefix {
+				pref = []byte("common/page/prefix/")
+			}
+			var es []Entry
+			// Entry 0 has kl == 0 ("" when !withPrefix, exact pref when withPrefix).
+			es = append(es, Entry{Key: bytes.Clone(pref), Val: []byte("v0")})
+			lengths := []int{1, 2, 7, 8, 9, 15, 16, 17, 24, 31, 32, 33, 48, 64, 150}
+			for i, uLen := range lengths {
+				k := append(bytes.Clone(pref), fmt.Sprintf("%02d/", i+1)...)
+				if uLen > 3 {
+					k = append(k, bytes.Repeat([]byte{byte('a' + (i % 26))}, uLen-3)...)
+				}
+				val := []byte(fmt.Sprintf("v-%02d", i+1))
+				if i == 0 {
+					// 15-byte value on entry 1 (first delta at gt=8) so setting
+					// entryValExt isolates bound - vo == 15 < valExtSize (16).
+					val = bytes.Repeat([]byte{'V'}, valExtSize-1)
+				}
+				es = append(es, Entry{Key: k, Val: val})
+			}
+			page := make([]byte, cfg.PageSize)
+			if n := ls.Build(cfg, page, es); n != len(es) {
+				t.Fatalf("gt=%d withPrefix=%v built %d, want %d", gt, withPrefix, n, len(es))
+			}
+			verifyPageDecode(t, cfg, page, es)
+
+			// Direct segDecodeGroup call with cap(buf) == p+31 (< p+32) over a
+			// kl <= 32, len(rem) >= 32 restart group to exercise p+32 > cap(buf).
+			nRPage, pPage, limPage, _, prefBasePage, ok := segLeafTable(cfg, page)
+			if !ok {
+				t.Fatal("segLeafTable failed")
+			}
+			tightRestartBuf := append(make([]byte, 0, pPage+31), page[prefBasePage:prefBasePage+pPage]...)
+			var gotDirect0 Entry
+			var sawDirect0 bool
+			if _, err := segDecodeGroup(page, cfg.contentStart(), 1%nRPage, nRPage, pPage, limPage, tightRestartBuf, func(k, v []byte, _ *KeyExtentRef, _ *ExtentRef) {
+				if !sawDirect0 {
+					gotDirect0 = Entry{Key: bytes.Clone(k), Val: bytes.Clone(v)}
+					sawDirect0 = true
+				}
+			}); err != nil || !sawDirect0 {
+				t.Fatalf("direct segDecodeGroup(cap=p+31) = (%v, %v)", sawDirect0, err)
+			}
+			wantIdx := 0
+			if nRPage > 1 {
+				wantIdx = gt
+			}
+			if !bytes.Equal(gotDirect0.Key, es[wantIdx].Key) || !bytes.Equal(gotDirect0.Val, es[wantIdx].Val) {
+				t.Fatalf("direct segDecodeGroup(cap=p+31) got %q, want %q", gotDirect0.Key, es[wantIdx].Key)
+			}
+
+			if gt == 8 {
+				// Dedicated intra-group cap(buf) == p+128 boundary fixture:
+				// Group 0 restart has post-prefix kl == 100 (does not grow buf),
+				// delta 1 has sh == 96, u == 4 (ps+32 == p+128 == cap(buf)),
+				// delta 2 has sh == 97, u == 4 (ps+32 == p+129 > cap(buf) while
+				// u <= 32 and len(rem) >= 39 via 48B values), and a diverging
+				// entry keeps page-wide SharedPrefix == len(pref).
+				base100 := append(bytes.Clone(pref), bytes.Repeat([]byte{'m'}, 96)...)
+				capEs := []Entry{
+					{Key: append(bytes.Clone(base100), "aaaa"...), Val: bytes.Repeat([]byte{'v'}, 48)},
+					{Key: append(bytes.Clone(base100), "bbbb"...), Val: bytes.Repeat([]byte{'v'}, 48)},
+					{Key: append(bytes.Clone(base100), "bcccc"...), Val: bytes.Repeat([]byte{'v'}, 48)},
+					{Key: append(bytes.Clone(pref), "z-keep-prefix"...), Val: bytes.Repeat([]byte{'v'}, 48)},
+				}
+				capPage := make([]byte, cfg.PageSize)
+				if n := ls.Build(cfg, capPage, capEs); n != len(capEs) {
+					t.Fatalf("capEs built %d, want %d", n, len(capEs))
+				}
+				verifyPageDecode(t, cfg, capPage, capEs)
+			}
+
+			// Brim-full all-empty-value page: forces VBase == lim and packs
+			// DataEnd within <25 bytes of lim so the final restart/delta entry
+			// reaches len(rem) < 32 (gt=1) / len(rem) < 39 (gt=8).
+			var packed []Entry
+			for i := 0; i < 600; i++ {
+				k := append(bytes.Clone(pref), fmt.Sprintf("pk/%04d/tail", i)...)
+				packed = append(packed, Entry{Key: k})
+			}
+			fullPage := make([]byte, cfg.PageSize)
+			nFit := ls.Build(cfg, fullPage, packed)
+			if nFit < 50 || nFit >= len(packed) {
+				t.Fatalf("gt=%d packed nFit=%d", gt, nFit)
+			}
+			if gt == 8 && nFit%gt == 1 {
+				// Trim the lone 1-entry trailing restart so the final group ends
+				// on a delta entry right below lim.
+				nFit--
+				if got := ls.Build(cfg, fullPage, packed[:nFit]); got != nFit {
+					t.Fatalf("trimmed packed Build = %d, want %d", got, nFit)
+				}
+			}
+			nRFull, _, limFull, _, _, ok := segLeafTable(cfg, fullPage)
+			if !ok {
+				t.Fatal("packed segLeafTable failed")
+			}
+			lastGroupOff := segRestartOff(fullPage, limFull, nRFull-1)
+			lastGroupCnt := segRestartCnt(fullPage, limFull, nRFull-1)
+			if gt == 1 {
+				if remRestart := limFull - (lastGroupOff + 5); remRestart >= 32 {
+					t.Fatalf("gt=1 expected final restart len(rem) < 32, got %d", remRestart)
+				}
+			} else {
+				if lastGroupCnt <= 1 {
+					t.Fatalf("gt=8 expected final group to carry >=2 entries, got %d", lastGroupCnt)
+				}
+				curOff := lastGroupOff + 5 + int(le.Uint16(fullPage[lastGroupOff+1:]))
+				for i := 1; i < lastGroupCnt-1; i++ {
+					curOff += 7 + int(le.Uint16(fullPage[curOff+3:]))
+				}
+				if remDelta := limFull - curOff; remDelta >= 39 {
+					t.Fatalf("gt=8 expected final delta len(rem) < 39, got %d", remDelta)
+				}
+			}
+			verifyPageDecode(t, cfg, fullPage, packed[:nFit])
+
+			if gt == 8 {
+				// Paired negative controls on VOff bounds in segDecodeGroup.
+				_, _, lim, _, _, ok := segLeafTable(cfg, page)
+				if !ok {
+					t.Fatal("segLeafTable failed")
+				}
+				var kb []byte
+				// 1. Next group's restart VOff > lim (groupEnd > len(content)).
+				badGroupEnd := bytes.Clone(page)
+				off1 := segRestartOff(badGroupEnd, lim, 1)
+				le.PutUint16(badGroupEnd[off1+3:], uint16(lim+1))
+				if err := ls.DecodeGroup(cfg, badGroupEnd, 0, &kb, func(_, _ []byte, _ *KeyExtentRef, _ *ExtentRef) {}); !errors.Is(err, ErrStructure) {
+					t.Fatalf("DecodeGroup(groupEnd > lim) = %v, want ErrStructure", err)
+				}
+				// 2. Delta 2 VOff < Delta 1 VOff (bound < vo).
+				badDeltaOrder := bytes.Clone(page)
+				off0 := segRestartOff(badDeltaOrder, lim, 0)
+				kl0 := int(le.Uint16(badDeltaOrder[off0+1:]))
+				d1 := off0 + 5 + kl0
+				u1 := int(le.Uint16(badDeltaOrder[d1+3:]))
+				d2 := d1 + 7 + u1
+				vo1 := le.Uint16(badDeltaOrder[d1+5:])
+				le.PutUint16(badDeltaOrder[d2+5:], vo1-1)
+				if err := ls.DecodeGroup(cfg, badDeltaOrder, 0, &kb, func(_, _ []byte, _ *KeyExtentRef, _ *ExtentRef) {}); !errors.Is(err, ErrStructure) {
+					t.Fatalf("DecodeGroup(delta bound < vo) = %v, want ErrStructure", err)
+				}
+				// 3. Single-bit flip: Delta 1 carries a 15B value (bound - vo == 15),
+				// so setting entryValExt isolates bound - vo < valExtSize (16).
+				badValExt := bytes.Clone(page)
+				badValExt[d1] |= entryValExt
+				if err := ls.DecodeGroup(cfg, badValExt, 0, &kb, func(_, _ []byte, _ *KeyExtentRef, _ *ExtentRef) {}); !errors.Is(err, ErrStructure) {
+					t.Fatalf("DecodeGroup(short delta valExt) = %v, want ErrStructure", err)
+				}
+			}
+		}
+	}
+}

@@ -140,7 +140,7 @@ func segbPtrBase(ce, p, n int) int {
 // segbBuildInto is the segregated build body, shared with the buffered
 // variant (headStride == head4Size on 0x04, 0 on 0x05).
 func segbBuildInto(c *Config, page []byte, ps []Sep, p0 UnitID, typ byte, headStride int) int {
-	clear(page[:c.PageSize])
+	clear(page[:headerSize])
 	if c.SuffixWidth > 0 {
 		resetSuffixBounds(page)
 	}
@@ -164,14 +164,16 @@ func segbBuildInto(c *Config, page []byte, ps []Sep, p0 UnitID, typ byte, headSt
 			ovfCap = min(ovfCap, max(0, min(len(s.Key), inlineT)-headStride))
 		}
 		np := 0
-		switch {
-		case k == 2:
+		if k == 2 {
 			np = lcp(ps[0].Key, s.Key)
-		case k > 2:
+			if ovf {
+				np = min(np, ovfCap)
+			}
+		} else if k > 2 && p > 0 {
 			np = lcp(ps[0].Key[:p], s.Key)
-		}
-		if ovf {
-			np = min(np, ovfCap)
+			if ovf {
+				np = min(np, ovfCap)
+			}
 		}
 		nb := base + segbSpanLen(inlineT, s, 0)
 		sl := segbSpanLen(inlineT, s, np)
@@ -182,7 +184,7 @@ func segbBuildInto(c *Config, page []byte, ps []Sep, p0 UnitID, typ byte, headSt
 		fit, p, base = k, np, nb
 	}
 	if p > 0 {
-		copy(page[ce-p:], ps[0].Key[:p])
+		copy(page[ce-p:ce], ps[0].Key[:p])
 	}
 	dirBase := bs + headStride*fit
 	dirEnd := dirBase + 2*(fit+1)
@@ -212,6 +214,8 @@ func segbBuildInto(c *Config, page []byte, ps []Sep, p0 UnitID, typ byte, headSt
 		le.PutUint64(page[ptrBase+8*i:], uint64(s.Ptr))
 	}
 	le.PutUint16(page[dirBase+2*fit:], uint16(ho)) // sentinel offset
+	clear(page[dirEnd+ho : ptrBase])
+	clear(page[ce:c.PageSize])
 	putBranchHeader(c, page, typ, fit, dirEnd+ho, p, p0)
 	return fit
 }
@@ -438,35 +442,46 @@ func (l BranchSegregated) DecodeAll(c *Config, page []byte, kb *[]byte, sink fun
 }
 
 func segbDecodeAll(c *Config, page []byte, kb *[]byte, sink func(s Sep), headStride int) error {
-	n, p, dirBase, hb, heapEnd, _, ce, ok := segbDirAt(c, page, headStride)
+	n, p, dirBase, hb, heapEnd, ptrBase, ce, ok := segbDirAt(c, page, headStride)
 	if !ok {
 		return errSegbLayout
 	}
-	prefix := page[ce-p : ce]
+	if p == 0 {
+		for i := 0; i < n; i++ {
+			off, end, ovf, ok := segbSpanAt(page, dirBase, i, heapEnd)
+			if !ok {
+				return errSegbSpan
+			}
+			span := page[hb+off : hb+end]
+			s := Sep{Ptr: UnitID(le.Uint64(page[ptrBase+8*i:]))}
+			if ovf {
+				ke := getKeyExt(span[len(span)-keyExtSize:])
+				s.KeyExt = &ke
+				span = span[:len(span)-keyExtSize]
+			}
+			s.Key = span
+			sink(s)
+		}
+		return nil
+	}
+	buf := append((*kb)[:0], page[ce-p:ce]...)
 	for i := 0; i < n; i++ {
-		// segbSpanAt's body in line: the rebuild and scan workhorse.
-		raw := int(le.Uint16(page[dirBase+2*i:]))
-		off, ovf := raw&^ovfMark, raw&ovfMark != 0
-		end := int(le.Uint16(page[dirBase+2*i+2:])) &^ ovfMark
-		if off > end || end > heapEnd || (ovf && end-off < keyExtSize) {
+		off, end, ovf, ok := segbSpanAt(page, dirBase, i, heapEnd)
+		if !ok {
 			return errSegbSpan
 		}
 		span := page[hb+off : hb+end]
-		s := Sep{Ptr: UnitID(le.Uint64(page[ce-p-8*(n-i):]))}
+		s := Sep{Ptr: UnitID(le.Uint64(page[ptrBase+8*i:]))}
 		if ovf {
 			ke := getKeyExt(span[len(span)-keyExtSize:])
 			s.KeyExt = &ke
 			span = span[:len(span)-keyExtSize]
 		}
-		if p > 0 {
-			*kb = append((*kb)[:0], prefix...)
-			*kb = append(*kb, span...)
-			s.Key = *kb
-		} else {
-			s.Key = span
-		}
+		buf = append(buf[:p], span...)
+		s.Key = buf
 		sink(s)
 	}
+	*kb = buf
 	return nil
 }
 
