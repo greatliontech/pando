@@ -531,9 +531,9 @@ func TestDeleteReturnsFreedRefs(t *testing.T) {
 }
 
 // TestSegBranchPrefixPastThreshold: overflow separators whose full keys
-// share more than T-4 bytes clamp the page prefix to T-4 — preserving at
-// least 4 resident post-prefix bytes for exact head4 ordering and preventing
-// negative resident lengths.
+// share past the inline threshold clamp the page prefix to T-4 on
+// BranchSegregated (0x04, preserving 4 resident post-prefix bytes for
+// SepHeads) and to T on BranchBuffered (0x05, which omits SepHeads).
 func TestSegBranchPrefixPastThreshold(t *testing.T) {
 	cfg := testConfig(0)
 	cfg.InlineT = 64
@@ -552,8 +552,12 @@ func TestSegBranchPrefixPastThreshold(t *testing.T) {
 		if n := b.Build(cfg, page, seps, 7); n != 2 { // must not panic
 			t.Fatalf("%T built %d of 2", b, n)
 		}
-		if p := pagePrefix(page); p > cfg.inlineT()-head4Size {
-			t.Fatalf("%T page prefix %d exceeds T-4=%d", b, p, cfg.inlineT()-head4Size)
+		maxP := cfg.inlineT() - head4Size
+		if b.Type() == PageBranchSegBuffer {
+			maxP = cfg.inlineT()
+		}
+		if p := pagePrefix(page); p != maxP {
+			t.Fatalf("%T page prefix %d, want %d", b, p, maxP)
 		}
 		if got := descend(b, cfg, page, k1, store.tc); got != 1 {
 			t.Fatalf("%T k1 routed to %#x", b, got)

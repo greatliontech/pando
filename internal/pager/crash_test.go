@@ -1093,9 +1093,9 @@ func TestVersionGate(t *testing.T) {
 	if _, err := openOrCreate("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: rv}); err != nil {
 		t.Fatalf("torn version byte masked the valid sibling: %v", err)
 	}
-	// Both slots claim an unsupported version (v1 past or v3 future) with
+	// Both slots claim an unsupported version (v1/v2 past or future) with
 	// intact magic: refuse by name without ErrCorrupt.
-	for _, ver := range []byte{1, byte(file.FormatVersion + 1)} {
+	for _, ver := range []byte{1, 2, byte(file.FormatVersion + 1)} {
 		rv2 := v.reboot()
 		for _, off := range []int64{0, file.SlotBOffset} {
 			forgeVersion(t, rv2, off, ver)
@@ -1127,8 +1127,8 @@ func TestVersionGate(t *testing.T) {
 	}
 	// A DIGEST-COHERENT unsupported-version slot pair (sealed whole by
 	// EncodeMeta): classification must still be by magic and version alone
-	// — same named refusal for both past v1 and future v3.
-	for _, ver := range []uint32{1, file.FormatVersion + 1} {
+	// — same named refusal for both past v1/v2 and future versions.
+	for _, ver := range []uint32{1, 2, file.FormatVersion + 1} {
 		rv4 := v.reboot()
 		slot := make([]byte, file.SlotSize)
 		file.EncodeMeta(slot, file.Meta{Version: ver, UnitSize: 4096, Seq: 9, HighWater: 1})

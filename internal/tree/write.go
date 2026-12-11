@@ -1242,10 +1242,10 @@ func (t *Tree) contains(key []byte) (bool, error) {
 // were individually retired before this point; only separator key
 // extents freed here are retired.
 func (t *Tree) removeEmpty(path []level, emptyID node.UnitID) error {
-	t.structGen++
 	t.retireNode(emptyID)
 	li := len(path) - 1
 	if li < 0 {
+		t.structGen++
 		t.root = 0
 		return nil
 	}
@@ -1263,10 +1263,15 @@ func (t *Tree) removeEmpty(path []level, emptyID node.UnitID) error {
 	if lv.idx == -1 {
 		if len(seps) == 0 {
 			// The branch's only child is gone: the branch goes too.
+			// Retiring a branch invalidates any active drain frame holding it.
+			t.structGen++
 			return t.removeEmpty(path[:li], lv.id)
 		}
 		// The first separator's child becomes the below-first child; its
-		// key is no longer stored anywhere.
+		// key is no longer stored anywhere. Rebuilding lv.buf in place
+		// keeps lv.id and every ancestor separator interval valid (just
+		// like a non-deep pushSep splice/rebuild), and deliver re-runs
+		// DescendIdx on lv.buf per message.
 		if seps[0].KeyExt != nil {
 			t.retireKeyExtent(*seps[0].KeyExt)
 			if err := t.checkTC(); err != nil {
@@ -1306,6 +1311,7 @@ func (t *Tree) removeEmpty(path []level, emptyID node.UnitID) error {
 		// its leaves shallower than their cousins, violating the
 		// uniform-depth invariant; the pass-through page is legal and
 		// costs one hop until a wider retirement removes it.
+		t.structGen++
 		t.retireNode(lv.id)
 		t.root = t.branch.Ptr0(&t.cfg, lv.buf)
 	}

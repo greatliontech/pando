@@ -452,8 +452,13 @@ func TestBufferedDrainSplitResidue(t *testing.T) {
 	sawRounds := 0
 	put := func(k string) {
 		t.Helper()
+		opBefore := tr.structGen
 		if err := tr.Put([]byte(k), []byte("val-pad-pad-pad")); err != nil {
 			t.Fatal(err)
+		}
+		if uint64(tr.reinjects) > tr.structGen-opBefore {
+			t.Fatalf("put %q charged %d reinjects across %d structGen events",
+				k, tr.reinjects, tr.structGen-opBefore)
 		}
 		if tr.reinjects > 0 {
 			sawRounds++
@@ -646,6 +651,10 @@ func TestBufferedNestedSplitResidue(t *testing.T) {
 	oracle[trig] = "t"
 	if tr.structGen == before {
 		t.Fatal("fixture drift: the trigger did not cascade — retune, never retire")
+	}
+	if uint64(tr.reinjects) > tr.structGen-before {
+		t.Fatalf("nested split cascade charged %d reinjects across %d structGen events",
+			tr.reinjects, tr.structGen-before)
 	}
 	for k, want := range oracle {
 		v, ok, err := tr.Get([]byte(k))

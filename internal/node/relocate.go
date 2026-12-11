@@ -224,8 +224,8 @@ func (l LeafSegregated) ExtentRefs(c *Config, page []byte, keyExt func(KeyExtent
 
 // segbVisitSepRefs is the shared segregated-family separator walk:
 // overflow separators keep their key-extent ref at the span's tail.
-func segbVisitSepRefs(c *Config, page []byte, f func(off int)) error {
-	n, _, dirBase, hb, heapEnd, _, _, ok := segbDir(c, page)
+func segbVisitSepRefs(c *Config, page []byte, headStride int, f func(off int)) error {
+	n, _, dirBase, hb, heapEnd, _, _, ok := segbDirAt(c, page, headStride)
 	if !ok {
 		return errSegbLayout
 	}
@@ -243,55 +243,53 @@ func segbVisitSepRefs(c *Config, page []byte, f func(off int)) error {
 
 // segbRemapSepExtents rewrites remapped separator key-extent head
 // ids over the shared walk.
-func segbRemapSepExtents(c *Config, page []byte, want byte, remap func(UnitID) (UnitID, bool)) (int, error) {
+func segbRemapSepExtents(c *Config, page []byte, want byte, headStride int, remap func(UnitID) (UnitID, bool)) (int, error) {
 	if !owns(page, want) {
 		return 0, nil
 	}
 	n := 0
-	err := segbVisitSepRefs(c, page, func(off int) { n += remapAt(page, off, remap) })
+	err := segbVisitSepRefs(c, page, headStride, func(off int) { n += remapAt(page, off, remap) })
 	return n, err
 }
-func segbSepExtentRefs(c *Config, page []byte, want byte, keyExt func(KeyExtentRef)) error {
+func segbSepExtentRefs(c *Config, page []byte, want byte, headStride int, keyExt func(KeyExtentRef)) error {
 	if !owns(page, want) {
 		return nil
 	}
-	return segbVisitSepRefs(c, page, func(off int) { keyExt(getKeyExt(page[off:])) })
+	return segbVisitSepRefs(c, page, headStride, func(off int) { keyExt(getKeyExt(page[off:])) })
 }
 
 // RemapSepExtents rewrites every remapped separator key-extent head
 // id in place.
 func (l BranchSegregated) RemapSepExtents(c *Config, page []byte, remap func(UnitID) (UnitID, bool)) (int, error) {
-	return segbRemapSepExtents(c, page, l.Type(), remap)
+	return segbRemapSepExtents(c, page, l.Type(), head4Size, remap)
 }
 
 // RemapSepExtents rewrites every remapped separator key-extent head
 // id in place; buffer state (messages, fence, sidecar link) is
 // untouched — the walk never enters the gap.
 func (l BranchBuffered) RemapSepExtents(c *Config, page []byte, remap func(UnitID) (UnitID, bool)) (int, error) {
-	return segbRemapSepExtents(c, page, l.Type(), remap)
+	return segbRemapSepExtents(c, page, l.Type(), 0, remap)
 }
 
 // SepExtentRefs enumerates separator key-extent references read-only.
 func (l BranchSegregated) SepExtentRefs(c *Config, page []byte, keyExt func(KeyExtentRef)) error {
-	return segbSepExtentRefs(c, page, l.Type(), keyExt)
+	return segbSepExtentRefs(c, page, l.Type(), head4Size, keyExt)
 }
 
 // SepExtentRefs enumerates separator key-extent references read-only;
 // buffer state is untouched — the walk never enters the gap.
 func (l BranchBuffered) SepExtentRefs(c *Config, page []byte, keyExt func(KeyExtentRef)) error {
-	return segbSepExtentRefs(c, page, l.Type(), keyExt)
+	return segbSepExtentRefs(c, page, l.Type(), 0, keyExt)
 }
 
 // segbChildren is the shared segregated-family child walk: Ptr0
-// first, then the pointer array below the prefix in separator order
-// (REQ-format-segregated-branch; the buffered branch is bit-valid
-// segregated and its buffer never occupies the array). want is the
-// caller layout's type byte — the foreign-page guard is per layout.
-func segbChildren(c *Config, page []byte, want byte, f func(UnitID)) error {
+// first, then the pointer array below the prefix in separator order.
+// want is the caller layout's type byte — the foreign-page guard is per layout.
+func segbChildren(c *Config, page []byte, want byte, headStride int, f func(UnitID)) error {
 	if !owns(page, want) {
 		return nil
 	}
-	n, p, _, _, _, _, ce, ok := segbDir(c, page)
+	n, p, _, _, _, _, ce, ok := segbDirAt(c, page, headStride)
 	if !ok {
 		return errSegbLayout
 	}
@@ -305,13 +303,13 @@ func segbChildren(c *Config, page []byte, want byte, f func(UnitID)) error {
 // Children walks the child pointers header-only, Ptr0 first then each
 // separator's pointer in order.
 func (l BranchSegregated) Children(c *Config, page []byte, f func(UnitID)) error {
-	return segbChildren(c, page, l.Type(), f)
+	return segbChildren(c, page, l.Type(), head4Size, f)
 }
 
 // Children walks the child pointers header-only; buffer state is
 // untouched — the walk never enters the gap.
 func (l BranchBuffered) Children(c *Config, page []byte, f func(UnitID)) error {
-	return segbChildren(c, page, l.Type(), f)
+	return segbChildren(c, page, l.Type(), 0, f)
 }
 
 // plainVisitSepRefs walks the plain branch's separator ref offsets.

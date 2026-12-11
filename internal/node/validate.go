@@ -196,7 +196,7 @@ func (l LeafSegregated) Validate(c *Config, page []byte) error {
 		if pos+5+kl > lim {
 			return errSegEntry
 		}
-		if be.Uint32(page[headsBase+head4Size*j:]) != head4(content[pos+5:pos+5+kl]) {
+		if getHead4(page[headsBase+head4Size*j:]) != head4(content[pos+5:pos+5+kl]) {
 			return errSegShape
 		}
 		pos += 5 + kl
@@ -275,14 +275,14 @@ func (l BranchSegregated) Validate(c *Config, page []byte) error {
 	if !owns(page, l.Type()) {
 		return errSegbShape
 	}
-	return segbValidate(c, page)
+	return segbValidate(c, page, head4Size)
 }
 
-func segbValidate(c *Config, page []byte) error {
+func segbValidate(c *Config, page []byte, headStride int) error {
 	if len(page) < c.PageSize || ExtentCount(page) != 0 {
 		return errSegbShape
 	}
-	n, p, dirBase, hb, heapEnd, _, _, ok := segbDir(c, page)
+	n, p, dirBase, hb, heapEnd, _, _, ok := segbDirAt(c, page, headStride)
 	if !ok {
 		return errSegbLayout
 	}
@@ -292,7 +292,7 @@ func segbValidate(c *Config, page []byte) error {
 		return errSegbShape
 	}
 	bs := branchStart(c)
-	maxOvfP := max(0, c.inlineT()-head4Size)
+	maxOvfP := max(0, c.inlineT()-headStride)
 	prev := 0
 	for i := 0; i < n; i++ {
 		off, end, ovf, ok := segbSpanAt(page, dirBase, i, heapEnd)
@@ -305,11 +305,11 @@ func segbValidate(c *Config, page []byte) error {
 		sufEnd := end
 		if ovf {
 			sufEnd -= keyExtSize
-			if p > maxOvfP || sufEnd-off < head4Size {
+			if p > maxOvfP || sufEnd-off < headStride {
 				return errSegbShape
 			}
 		}
-		if be.Uint32(page[bs+head4Size*i:]) != head4(page[hb+off:hb+sufEnd]) {
+		if headStride > 0 && getHead4(page[bs+head4Size*i:]) != head4(page[hb+off:hb+sufEnd]) {
 			return errSegbShape
 		}
 		prev = end
@@ -320,13 +320,13 @@ func segbValidate(c *Config, page []byte) error {
 	return nil
 }
 
-// Validate checks the buffered branch: the segregated facts, then
-// the window's run packed and its fence well-formed.
+// Validate checks the buffered branch: the segregated facts (without
+// SepHeads), then the window's run packed and its fence well-formed.
 func (l BranchBuffered) Validate(c *Config, page []byte) error {
 	if !owns(page, l.Type()) {
 		return errBufShape
 	}
-	if err := segbValidate(c, page); err != nil {
+	if err := segbValidate(c, page, 0); err != nil {
 		return err
 	}
 	g, ok, err := bufGeometry(c, page)

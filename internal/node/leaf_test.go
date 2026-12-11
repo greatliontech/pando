@@ -250,7 +250,7 @@ func auditLeaf(t *testing.T, cfg *Config, l leaf, page []byte, model []Entry, op
 		kl := int(le.Uint16(page[off+1:]))
 		switch l.(type) {
 		case LeafSegregated:
-			if got, want := be.Uint32(page[segHeads+head4Size*j:]), head4(page[off+5:off+5+kl]); got != want {
+			if got, want := getHead4(page[segHeads+head4Size*j:]), head4(page[off+5:off+5+kl]); got != want {
 				t.Fatalf("op %d: RestartHeads[%d] = %#08x, want %#08x (p=%d)", op, j, got, want, segPref)
 			}
 			end = off + 5 + kl
@@ -518,8 +518,8 @@ func TestLeafGoldenEncoding(t *testing.T) {
 		if segRestartOff(page, lim, 0) != off || segRestartCnt(page, lim, 0) != 2 {
 			t.Fatalf("RestartMeta[0] wrong")
 		}
-		if be.Uint32(page[headsBase:]) != head4([]byte("apple")) || be.Uint32(page[headsBase+4:]) != head4([]byte("banana")) {
-			t.Fatalf("RestartHeads wrong: %#08x %#08x", be.Uint32(page[headsBase:]), be.Uint32(page[headsBase+4:]))
+		if getHead4(page[headsBase:]) != head4([]byte("apple")) || getHead4(page[headsBase+4:]) != head4([]byte("banana")) {
+			t.Fatalf("RestartHeads wrong: %#08x %#08x", getHead4(page[headsBase:]), getHead4(page[headsBase+4:]))
 		}
 	})
 
@@ -550,9 +550,9 @@ func TestLeafGoldenEncoding(t *testing.T) {
 		if le.Uint16(page[d+1:]) != 1 || le.Uint16(page[d+3:]) != 1 || page[d+7] != 'b' {
 			t.Fatalf("delta 1 wrong: s=%d u=%d b=%q", le.Uint16(page[d+1:]), le.Uint16(page[d+3:]), page[d+7])
 		}
-		if be.Uint32(page[headsBase:]) != head4([]byte("aa")) || be.Uint32(page[headsBase+4:]) != head4([]byte("zz")) {
+		if getHead4(page[headsBase:]) != head4([]byte("aa")) || getHead4(page[headsBase+4:]) != head4([]byte("zz")) {
 			t.Fatalf("RestartHeads = (%#08x, %#08x), want (%#08x, %#08x)",
-				be.Uint32(page[headsBase:]), be.Uint32(page[headsBase+4:]),
+				getHead4(page[headsBase:]), getHead4(page[headsBase+4:]),
 				head4([]byte("aa")), head4([]byte("zz")))
 		}
 		if err := l.Validate(cfg, page); err != nil {
@@ -686,7 +686,7 @@ func TestRestartTableGolden(t *testing.T) {
 				}
 				if isSeg {
 					kl := int(le.Uint16(page[off+1:]))
-					if got, want := be.Uint32(page[segHeads+4*j:]), head4(page[off+5:off+5+kl]); got != want {
+					if got, want := getHead4(page[segHeads+4*j:]), head4(page[off+5:off+5+kl]); got != want {
 						t.Fatalf("RestartHeads[%d] = %#08x, want %#08x", j, got, want)
 					}
 				}

@@ -161,8 +161,8 @@ const (
 	// restartSize is one restart-table record: Offset u16 | Count u8 | pad u8.
 	restartSize = 4
 
-	// head4Size is the 4-byte big-endian post-prefix key head stored per
-	// separator on segregated branches (0x04/0x05) and per restart group on
+	// head4Size is the 4-byte little-endian u32 post-prefix key head stored per
+	// separator on segregated branches (0x04) and per restart group on
 	// segregated leaves (0x02).
 	head4Size = 4
 
@@ -184,16 +184,17 @@ var (
 	be = binary.BigEndian
 )
 
-// head4 packs the leading up to 4 bytes of b into a big-endian uint32,
-// right-padded with zero bytes. For any two byte slices a and b:
+// head4 packs the leading up to 4 bytes of b into a uint32 in big-endian byte
+// significance, right-padded with zero bytes. For any two byte slices a and b:
 //   - head4(a) < head4(b) implies bytes.Compare(a, b) < 0
 //   - head4(a) > head4(b) implies bytes.Compare(a, b) > 0
 //
 // Only head4(a) == head4(b) requires full byte comparison.
 func head4(b []byte) uint32 {
+	if len(b) >= 4 {
+		return be.Uint32(b)
+	}
 	switch len(b) {
-	case 0:
-		return 0
 	case 1:
 		return uint32(b[0]) << 24
 	case 2:
@@ -201,12 +202,16 @@ func head4(b []byte) uint32 {
 	case 3:
 		return uint32(b[0])<<24 | uint32(b[1])<<16 | uint32(b[2])<<8
 	default:
-		return be.Uint32(b)
+		return 0
 	}
 }
 
 func putHead4(dst, b []byte) {
-	be.PutUint32(dst, head4(b))
+	le.PutUint32(dst, head4(b))
+}
+
+func getHead4(src []byte) uint32 {
+	return le.Uint32(src)
 }
 
 // Config carries the per-tree facts every page operation needs. It is
@@ -426,6 +431,7 @@ func BranchTypes() [3]byte {
 //	interleaved leaf:  2 x (7 + T + 12 + 16) + 2 x 4
 //	segregated leaf:   2 x (5 + T) + 2 x (12 + 16) + 2 x (4 + 4) + 2 (zero shared prefix)
 //	plain branch:      2 x (T + 12 + 8) + 2 x 4
+//	buffered branch:   2 x (T + 12) + 2 x 8 + 3 x 2                  (zero shared prefix, no SepHeads)
 //	segregated branch: 2 x (T + 12) + 2 x 8 + 2 x 4 + 3 x 2          (zero shared prefix)
 //
 // and the segregated (and buffered) branch's heap additionally stays
@@ -454,11 +460,18 @@ func DeriveInlineT(c *Config) int {
 		if v := branchUsable/2 - (12 + 8 + plainDirEntry); v < t {
 			t = v
 		}
+	case PageBranchSegBuffer:
+		if v := (branchUsable-2)/2 - (12 + 8 + 2); v < t {
+			t = v
+		}
+		if v := segbHeapMax/2 - keyExtSize; v < t {
+			t = v
+		}
 	default:
-		// PageBranchSegBase / PageBranchSegBuffer (and undeclared branch layouts)
-		// bind at 26 bytes per entry (12B keyExt + 8B ptr + 4B head + 2B offset)
-		// plus the 2-byte sentinel, strictly tighter than PageBranchPlain's 24;
-		// segbHeapMax still caps >32 KiB nodes.
+		// PageBranchSegBase (and undeclared branch layouts) bind at 26 bytes per
+		// entry (12B keyExt + 8B ptr + 4B head + 2B offset) plus the 2-byte
+		// sentinel, strictly tighter than PageBranchPlain's 24 and
+		// PageBranchSegBuffer's 22+sentinel; segbHeapMax still caps >32 KiB nodes.
 		if v := (branchUsable-2)/2 - (12 + 8 + head4Size + 2); v < t {
 			t = v
 		}

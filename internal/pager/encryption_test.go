@@ -354,7 +354,7 @@ func TestRecoverShortFilesAndMalformedMetaInvariants(t *testing.T) {
 
 	// 1. Short unsupported-version header (< EncryptedSlotSize, e.g. 16 B and 100 B)
 	// must hit REQ-format-version-gate ("unrecognized format version N"), not ErrCorrupt.
-	for _, ver := range []uint32{1, file.FormatVersion + 1} {
+	for _, ver := range []uint32{1, 2, file.FormatVersion + 1} {
 		want := fmt.Sprintf("unrecognized format version %d", ver)
 		for _, n := range []int{16, 100} {
 			buf := make([]byte, n)

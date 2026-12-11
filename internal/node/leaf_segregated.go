@@ -237,7 +237,7 @@ func segSeekTail(page []byte, cs, nR, lim, headsBase int, tail []byte, tc TailCo
 	lo, hi, j := 0, nR-1, -1
 	for lo <= hi {
 		m := int(uint(lo+hi) >> 1)
-		hm := be.Uint32(page[headsBase+head4Size*m:])
+		hm := getHead4(page[headsBase+head4Size*m:])
 		var cc int
 		if hm < probeHead {
 			cc = -1

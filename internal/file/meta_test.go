@@ -22,13 +22,15 @@ func TestMetaRoundTrip(t *testing.T) {
 	if !ok || got != m {
 		t.Fatalf("roundtrip: %+v ok=%v", got, ok)
 	}
-	// Pre-v2 format version 1 is rejected by DecodeMeta.
-	v1 := m
-	v1.Version = 1
-	v1buf := make([]byte, SlotSize)
-	EncodeMeta(v1buf, v1)
-	if _, ok := DecodeMeta(v1buf); ok {
-		t.Fatal("v1 meta slot decoded under v2 FormatVersion")
+	// Pre-v3 format versions (1 and 2) are rejected by DecodeMeta.
+	for _, oldVer := range []uint32{1, 2} {
+		old := m
+		old.Version = oldVer
+		oldBuf := make([]byte, SlotSize)
+		EncodeMeta(oldBuf, old)
+		if _, ok := DecodeMeta(oldBuf); ok {
+			t.Fatalf("v%d meta slot decoded under v%d FormatVersion", oldVer, FormatVersion)
+		}
 	}
 	// Torn at every byte: any single-byte damage fails the check.
 	for i := 0; i < SlotSize; i++ {
@@ -142,11 +144,10 @@ func TestDecodeMetaGate(t *testing.T) {
 			t.Fatalf("foreign magic byte %d with a matching digest decoded", i)
 		}
 	}
-	// Both version directions refuse: a sub-current version (no prior
-	// version was ever released — 0 stands in for
-	// REQ-format-version-gate's case) and a future one. Encode seals
-	// over the version field, so no reseal is needed.
-	for _, v := range []uint32{FormatVersion - 1, FormatVersion + 1} {
+	// Zeroed, prior (v1, v2), and future format versions must all be
+	// refused by DecodeMeta. Encode seals over the version field, so no
+	// reseal is needed.
+	for _, v := range []uint32{0, 1, FormatVersion - 1, FormatVersion + 1} {
 		if _, ok := DecodeMeta(mkSlot(Meta{Version: v, UnitSize: 4096, Seq: 9})); ok {
 			t.Fatalf("version %d slot decoded", v)
 		}

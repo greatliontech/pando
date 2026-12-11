@@ -178,15 +178,17 @@ type Tree struct {
 	bb BufferedBranch
 
 	// Buffered-path state: reinjects bounds the drain/reinject cycle
-	// per public operation. structGen is the structural-change signal —
-	// a monotone counter bumped by pushSep-deep and removeEmpty. Every
-	// drain frame snapshots it before each delivery and compares after:
-	// a counter (unlike a consumed flag) lets NESTED drains observe a
-	// change without blinding their ancestors' frames — an outer frame
-	// holding a page whose separators moved must also re-enter its
-	// residue, or it delivers through stale routing (a silently lost
-	// write).
+	// per public operation (at most once per distinct structGen advance
+	// tracked in reinjectGen). structGen is the structural-change signal —
+	// a monotone counter bumped by pushSep-deep and branch/root-collapsing
+	// removeEmpty. Every drain frame snapshots it before each delivery and
+	// compares after: a counter (unlike a consumed flag) lets NESTED
+	// drains observe a change without blinding their ancestors' frames —
+	// an outer frame holding a page whose separators moved must also
+	// re-enter its residue, or it delivers through stale routing (a
+	// silently lost write).
 	reinjects    int
+	reinjectGen  uint64
 	structGen    uint64
 	drainStack   []*drainFrame
 	drainTop     int

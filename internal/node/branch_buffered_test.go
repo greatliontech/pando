@@ -152,9 +152,12 @@ func TestBufferedDescendUntouched(t *testing.T) {
 		seps := fixtureSeps(msgs, load)
 		for _, cfg := range bufferedConfigs() {
 			plain := make([]byte, cfg.PageSize)
-			seg.Build(cfg, plain, seps, 0x0fff)
+			nFit := seg.Build(cfg, plain, seps, 0x0fff)
+			fitted := seps[:nFit]
 			page := make([]byte, cfg.PageSize)
-			buf.Build(cfg, page, seps, 0x0fff)
+			if got := buf.Build(cfg, page, fitted, 0x0fff); got != nFit {
+				t.Fatalf("%s/s%d: buffered build consumed %d, want %d", cfgName(cfg), load, got, nFit)
+			}
 			for _, m := range msgs[:200] {
 				if !appendMessage(buf, cfg, page, m) {
 					break
@@ -167,14 +170,22 @@ func TestBufferedDescendUntouched(t *testing.T) {
 				}
 			}
 			// Byte-identity outside the buffer's maximal legal region
-			// [DataEnd, ptrBase): the type and flags bytes legitimately
-			// differ, nothing else below the region may.
+			// [DataEnd, ptrBase): 0x05 omits 0x04's 4*n-byte SepHeads array,
+			// so header [2:6], [8:branchStart], directory+heap (shifted by
+			// head4Size*n), and [ptrBase:] must all match the plain 0x04 page
+			// as well as a raw buffer-free 0x05 build.
+			fresh := make([]byte, cfg.PageSize)
+			segbBuildInto(cfg, fresh, fitted, 0x0fff, PageBranchSegBuffer, 0)
 			n := pageCount(page)
 			p := pagePrefix(page)
 			lo := pageDataEnd(page)
 			hi := cfg.contentEnd() - p - 8*n
-			if !bytes.Equal(page[2:lo], plain[2:lo]) {
-				t.Fatalf("%s/s%d: bytes below the buffer region differ from plain", cfgName(cfg), load)
+			bs := branchStart(cfg)
+			if !bytes.Equal(page[2:lo], fresh[2:lo]) {
+				t.Fatalf("%s/s%d: bytes below the buffer region differ from raw 0x05 build", cfgName(cfg), load)
+			}
+			if !bytes.Equal(page[bs:lo], plain[bs+head4Size*n:pageDataEnd(plain)]) {
+				t.Fatalf("%s/s%d: directory+heap bytes differ from shifted plain 0x04 build", cfgName(cfg), load)
 			}
 			if !bytes.Equal(page[hi:], plain[hi:]) {
 				t.Fatalf("%s/s%d: bytes above the buffer region differ from plain", cfgName(cfg), load)
@@ -189,14 +200,14 @@ func TestBufferedDescendUntouched(t *testing.T) {
 // corpus-derived pages can have coincidental zeros at the stomp
 // positions and hide the fault by luck.
 func TestBufferTightGapNoStomp(t *testing.T) {
-	seg := BranchSegregated{}
 	buf := BranchBuffered{}
-	// Largest fitting count of 24-byte 0xAA separators — the brim-full
-	// page with the tightest gap this geometry produces.
+	// Largest fitting count of 24-byte 0xAA separators in 0x05's layout — the
+	// brim-full page with the tightest gap this geometry produces, built into
+	// ref via segbBuildInto (zero buffer bookkeeping) as the byte oracle.
 	var seps []Sep
-	var plain []byte
+	var ref []byte
 	baseCfg := testConfig(0)
-	count := 135
+	count := 160
 	for ; count > 0; count-- {
 		seps = seps[:0]
 		for i := 0; i < count; i++ {
@@ -204,14 +215,14 @@ func TestBufferTightGapNoStomp(t *testing.T) {
 			k[0], k[1] = byte(i/10), byte('0'+i%10)
 			seps = append(seps, Sep{Key: k, Ptr: UnitID(i + 1)})
 		}
-		plain = make([]byte, baseCfg.PageSize)
-		if seg.Build(baseCfg, plain, seps, 1) == count {
+		ref = make([]byte, baseCfg.PageSize)
+		if segbBuildInto(baseCfg, ref, seps, 1, PageBranchSegBuffer, 0) == count {
 			break
 		}
 	}
-	n := pageCount(plain)
-	p := pagePrefix(plain)
-	gap := (baseCfg.contentEnd() - p - 8*n) - pageDataEnd(plain)
+	n := pageCount(ref)
+	p := pagePrefix(ref)
+	gap := (baseCfg.contentEnd() - p - 8*n) - pageDataEnd(ref)
 	// Premise: the gap cannot hold the FENCED bookkeeping; the fenced
 	// config must therefore carry no buffer state at all.
 	if gap >= fenceBlock+4 {
@@ -238,30 +249,30 @@ func TestBufferTightGapNoStomp(t *testing.T) {
 					t.Fatal("phantom buffered messages")
 				}
 				// No buffer state at all: everything but type and flags
-				// matches the plain build byte for byte.
-				if !bytes.Equal(page[2:], plain[2:]) {
+				// matches the unbuffered 0x05 reference build byte for byte.
+				if !bytes.Equal(page[2:], ref[2:]) {
 					t.Fatal("fenced bookkeeping stomped page bytes")
 				}
 				return
 			}
 			// Unfenced: the tiny window is legal; whatever happened, the
 			// 0xAA bytes outside [DataEnd, ptrBase) must be untouched and
-			// descend must match the plain page. Drain and reset run
+			// descend must match the separator oracle. Drain and reset run
 			// first: their bookkeeping is bounded by the window, and on
 			// a gap too narrow for a fence block a misfired fence reset
 			// would land below lo — inside the suffix heap.
 			buf.DrainBuffer(cfg, page, func(Msg) {})
 			resetBuffer(buf, cfg, page)
 			lo := pageDataEnd(page)
-			if !bytes.Equal(page[2:lo], plain[2:lo]) {
-				t.Fatal("bytes below the buffer window differ from plain")
+			if !bytes.Equal(page[2:lo], ref[2:lo]) {
+				t.Fatal("bytes below the buffer window differ from raw 0x05 build")
 			}
 			ptrBase := cfg.contentEnd() - p - 8*n
-			if !bytes.Equal(page[ptrBase:], plain[ptrBase:]) {
-				t.Fatal("bytes above the buffer window differ from plain")
+			if !bytes.Equal(page[ptrBase:], ref[ptrBase:]) {
+				t.Fatal("bytes above the buffer window differ from raw 0x05 build")
 			}
 			for i := 0; i < len(seps); i += 7 {
-				if descend(buf, cfg, page, seps[i].Key, nil) != descend(seg, baseCfg, plain, seps[i].Key, nil) {
+				if descend(buf, cfg, page, seps[i].Key, nil) != sepOracle(seps, 1, seps[i].Key) {
 					t.Fatal("descend diverges on the tight-gap page")
 				}
 			}

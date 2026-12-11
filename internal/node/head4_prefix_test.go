@@ -89,6 +89,21 @@ func TestHead4OrderingAndBoundaries(t *testing.T) {
 	if err := bs.Validate(cfg, branchPage); err != nil {
 		t.Fatalf("branch Validate: %v", err)
 	}
+	// Pin little-endian u32 wire representation for head4 on both 0x02 and 0x04.
+	_, _, _, leafHeadsBase, _, ok := segLeafTable(cfg, leafPage)
+	if !ok {
+		t.Fatal("segLeafTable failed")
+	}
+	branchHeadsBase := branchStart(cfg)
+	for i, k := range corpus {
+		want := head4(k)
+		if got := le.Uint32(leafPage[leafHeadsBase+head4Size*i:]); got != want {
+			t.Fatalf("leaf RestartHeads[%d] le.Uint32 = %#08x, want %#08x", i, got, want)
+		}
+		if got := le.Uint32(branchPage[branchHeadsBase+head4Size*i:]); got != want {
+			t.Fatalf("branch SepHeads[%d] le.Uint32 = %#08x, want %#08x", i, got, want)
+		}
+	}
 	for i, s := range seps {
 		got, err := bs.Descend(cfg, branchPage, s.Key, nil)
 		if err != nil || got != s.Ptr {
@@ -101,8 +116,9 @@ func TestHead4OrderingAndBoundaries(t *testing.T) {
 	}
 }
 
-// TestLeafSegregatedSharedPrefixLifecycle pins every Format v2 LeafSegregated
-// transition: out-of-prefix Search/SeekGroup/Delete, prefix-breaking Insert
+// TestLeafSegregatedSharedPrefixLifecycle pins every LeafSegregated (0x02)
+// shared-prefix and RestartHeads transition: out-of-prefix Search/SeekGroup/Delete,
+// prefix-breaking Insert
 // (both staged rebuild success and byte-untouched refusal), in-place j<0 head
 // insert updating RestartHeads[0], restart promotion updating RestartHeads[j],
 // segRemoveGroupSlot across first/middle/last groups, 2->1 preserving p>0,
@@ -508,4 +524,146 @@ func TestPropLeafSegregatedSharedPrefixAndHeads(t *testing.T) {
 			}
 		}
 	})
+}
+
+// TestBranchBufferedOmitsSepHeadsAndPreservesGap pins the 0x05 buffered-branch
+// layout: BranchBuffered omits SepHeads (directory begins directly at
+// branchStart(c)),
+// preserves 4*Count extra free-gap bytes for message buffering relative to
+// BranchSegregated (0x04), allows overflow SharedPrefix up to full T (resident
+// suffix length 0 + 12B KeyExtentRef), and enforces Validate bounds (rejecting
+// p > T and marked spans shorter than keyExtSize).
+func TestBranchBufferedOmitsSepHeadsAndPreservesGap(t *testing.T) {
+	cfg := &Config{PageSize: 4096, GroupTarget: 8, InlineT: 32, Checksums: true, BufferFence: true}
+	bs := BranchSegregated{}
+	bb := BranchBuffered{}
+
+	seps := make([]Sep, 24)
+	for i := range seps {
+		seps[i] = Sep{
+			Key: []byte(fmt.Sprintf("tenant/alpha/%04d", i*3)),
+			Ptr: UnitID(100 + i),
+		}
+	}
+	segPage := make([]byte, cfg.PageSize)
+	bufPage := make([]byte, cfg.PageSize)
+	if n := bs.Build(cfg, segPage, seps, 77); n != len(seps) {
+		t.Fatalf("BranchSegregated built %d, want %d", n, len(seps))
+	}
+	if n := bb.Build(cfg, bufPage, seps, 77); n != len(seps) {
+		t.Fatalf("BranchBuffered built %d, want %d", n, len(seps))
+	}
+	if err := bs.Validate(cfg, segPage); err != nil {
+		t.Fatalf("BranchSegregated Validate: %v", err)
+	}
+	if err := bb.Validate(cfg, bufPage); err != nil {
+		t.Fatalf("BranchBuffered Validate: %v", err)
+	}
+
+	// Directory on 0x05 starts immediately at branchStart(cfg), so DataEnd is
+	// 4*Count bytes lower and the free gap is 4*Count bytes wider than 0x04.
+	if got, want := segbPageDirBase(cfg, bufPage), branchStart(cfg); got != want {
+		t.Fatalf("0x05 dirBase = %d, want %d", got, want)
+	}
+	if got, want := pageDataEnd(segPage)-pageDataEnd(bufPage), head4Size*len(seps); got != want {
+		t.Fatalf("DataEnd delta (0x04 - 0x05) = %d, want %d", got, want)
+	}
+	g, ok, err := bufGeometry(cfg, bufPage)
+	if err != nil || !ok {
+		t.Fatalf("0x05 bufGeometry = (ok=%v, err=%v)", ok, err)
+	}
+	segGap := segbPtrBase(cfg.contentEnd(), pagePrefix(segPage), len(seps)) - pageDataEnd(segPage)
+	bufRawGap := segbPtrBase(cfg.contentEnd(), pagePrefix(bufPage), len(seps)) - pageDataEnd(bufPage)
+	if bufRawGap-segGap != head4Size*len(seps) || g.lo != pageDataEnd(bufPage) {
+		t.Fatalf("0x05 gap = %d (g.lo=%d), 0x04 gap = %d; want +%d", bufRawGap, g.lo, segGap, head4Size*len(seps))
+	}
+
+	// Descend, DescendIdx, SepAt, DecodeAll, and in-place InsertSep match 0x04.
+	if ok, err := bs.InsertSep(cfg, segPage, Sep{Key: []byte("tenant/alpha/0010"), Ptr: 999}, nil); err != nil || !ok {
+		t.Fatalf("0x04 InsertSep = (%v, %v)", ok, err)
+	}
+	if ok, err := bb.InsertSep(cfg, bufPage, Sep{Key: []byte("tenant/alpha/0010"), Ptr: 999}, nil); err != nil || !ok {
+		t.Fatalf("0x05 InsertSep = (%v, %v)", ok, err)
+	}
+	if err := bb.Validate(cfg, bufPage); err != nil {
+		t.Fatalf("0x05 Validate after InsertSep: %v", err)
+	}
+	for _, probe := range []string{
+		"aaaa",
+		"tenant/alpha/",
+		"tenant/alpha/0000",
+		"tenant/alpha/0009",
+		"tenant/alpha/0010",
+		"tenant/alpha/0011",
+		"tenant/alpha/0069",
+		"zzzz",
+	} {
+		si, sc, serr := bs.DescendIdx(cfg, segPage, []byte(probe), nil)
+		bi, bc, berr := bb.DescendIdx(cfg, bufPage, []byte(probe), nil)
+		if serr != nil || berr != nil || si != bi || sc != bc {
+			t.Fatalf("DescendIdx(%q): 0x04=(%d,%d,%v) vs 0x05=(%d,%d,%v)", probe, si, sc, serr, bi, bc, berr)
+		}
+	}
+
+	// Overflow separators sharing >= T bytes: 0x05 reaches p == T (0-byte suffix + 12B KeyExt).
+	store := extStore{}
+	sharedT := bytes.Repeat([]byte{'X'}, cfg.inlineT())
+	ok1 := append(bytes.Clone(sharedT), 0x01)
+	ok2 := append(bytes.Clone(sharedT), 0x02)
+	store[0xC1] = bytes.Clone(ok1[cfg.inlineT():])
+	store[0xC2] = bytes.Clone(ok2[cfg.inlineT():])
+	ovfSeps := []Sep{
+		{Key: ok1[:cfg.inlineT()], Ptr: 11, KeyExt: &KeyExtentRef{Page: 0xC1, Len: uint32(len(ok1))}},
+		{Key: ok2[:cfg.inlineT()], Ptr: 22, KeyExt: &KeyExtentRef{Page: 0xC2, Len: uint32(len(ok2))}},
+	}
+	ovfBuf := make([]byte, cfg.PageSize)
+	if n := bb.Build(cfg, ovfBuf, ovfSeps, 5); n != 2 {
+		t.Fatalf("0x05 ovf Build = %d, want 2", n)
+	}
+	if p := pagePrefix(ovfBuf); p != cfg.inlineT() {
+		t.Fatalf("0x05 ovf PrefixLen = %d, want T=%d", p, cfg.inlineT())
+	}
+	if err := bb.Validate(cfg, ovfBuf); err != nil {
+		t.Fatalf("0x05 ovf p==T positive control Validate: %v", err)
+	}
+	for _, tc := range []struct {
+		k    []byte
+		want UnitID
+	}{{sharedT, 5}, {ok1, 11}, {ok2, 22}} {
+		got, err := bb.Descend(cfg, ovfBuf, tc.k, store.tc)
+		if err != nil || got != tc.want {
+			t.Fatalf("0x05 ovf Descend(%x) = (%d, %v), want %d", tc.k, got, err, tc.want)
+		}
+	}
+	var kb []byte
+	for i, wantPtr := range []UnitID{11, 22} {
+		s, err := bb.SepAt(cfg, ovfBuf, i, &kb)
+		if err != nil || s.Ptr != wantPtr || s.KeyExt == nil || !bytes.Equal(s.Key, sharedT) {
+			t.Fatalf("0x05 ovf SepAt(%d) = (%x, %d, %v, %v)", i, s.Key, s.Ptr, s.KeyExt, err)
+		}
+	}
+
+	// Paired negative control A: p == T + 1 on 0x05 with an overflow separator must fail Validate.
+	badP := bytes.Clone(ovfBuf)
+	ce := cfg.contentEnd()
+	pBad := cfg.inlineT() + 1
+	copy(badP[ce-pBad:ce], bytes.Repeat([]byte{'X'}, pBad))
+	newPtrBase := segbPtrBase(ce, pBad, 2)
+	oldPtrBase := segbPtrBase(ce, cfg.inlineT(), 2)
+	copy(badP[newPtrBase:newPtrBase+16], ovfBuf[oldPtrBase:oldPtrBase+16])
+	putBranchHeader(cfg, badP, PageBranchSegBuffer, 2, pageDataEnd(ovfBuf), pBad, 5)
+	badP[1] = ovfBuf[1]
+	initBuffer(cfg, badP)
+	if err := bb.Validate(cfg, badP); !errors.Is(err, ErrStructure) {
+		t.Fatalf("0x05 Validate with p=T+1 = %v, want ErrStructure", err)
+	}
+
+	// Paired negative control B: marked span shorter than keyExtSize (11B) on 0x05 must fail Validate.
+	badSpan := bytes.Clone(ovfBuf)
+	dirBase := branchStart(cfg)
+	end0, _ := segbSlotAt(badSpan, dirBase, 1)
+	le.PutUint16(badSpan[dirBase:], uint16(end0-keyExtSize+1)|ovfMark)
+	if err := bb.Validate(cfg, badSpan); !errors.Is(err, ErrStructure) {
+		t.Fatalf("0x05 Validate with 11B marked span = %v, want ErrStructure", err)
+	}
 }

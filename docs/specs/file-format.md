@@ -16,13 +16,13 @@ This spec defines the on-disk wire format of the database file head, registry re
 
 **inline threshold** (term): the per-tree byte count `T` above which a key stores its bytes past `T` in a key extent; derived from the tree's node size and declared leaf/branch layouts.
 
-**segregated leaf** (term): leaf layout (`0x02`) packing post-prefix entry headers and keys forward from the page header, values in entry order in a contiguous region, and a page trailer holding ascending restart metadata, parallel 4-byte post-prefix restart key heads, a page-wide shared prefix, and its 2-byte length.
+**segregated leaf** (term): leaf layout (`0x02`) packing post-prefix entry headers and keys forward from the page header, values in entry order in a contiguous region, and a page trailer holding ascending restart metadata, parallel 4-byte little-endian `u32` post-prefix restart key heads, a page-wide shared prefix, and its 2-byte length.
 
 **interleaved leaf** (term): leaf layout (`0x01`) placing each entry's fixed-width header fields immediately before its key and inline value bytes.
 
 **plain branch** (term): branch layout (`0x03`) storing full separator keys and child pointers in backward-packed cells indexed by a forward `(Offset, KeyLen)` directory.
 
-**segregated branch** (term): branch layout (`0x04`) storing one page-wide shared prefix at content end, contiguous 4-byte post-prefix separator key heads ahead of heap-relative `u16` suffix offsets with a sentinel, packed separator suffixes, and a contiguous child-pointer array.
+**segregated branch** (term): branch layout (`0x04`) storing one page-wide shared prefix at content end, contiguous 4-byte little-endian `u32` post-prefix separator key heads ahead of heap-relative `u16` suffix offsets with a sentinel, packed separator suffixes, and a contiguous child-pointer array.
 
 **message** (term): one inline buffered write operation (`Put` or `Delete`, full inline key, and inline value) awaiting delivery down a buffered tree (messages too large for an empty branch buffer window bypass message buffers directly to leaves).
 
@@ -37,7 +37,7 @@ This spec defines the on-disk wire format of the database file head, registry re
 | offset | field | meaning |
 |---|---|---|
 | `0:8` | `Magic` | `"pando\x00db"` |
-| `8:12` | `Version` `u32` | format version (`2`; `0` is invalid damage) |
+| `8:12` | `Version` `u32` | format version (`3`; `0` is invalid damage) |
 | `12:16` | `UnitSize` `u32` | fixed allocation unit size (`4096`; `REQ-format-units`) |
 | `16:24` | `Seq` `u64` | monotonic commit sequence (`>= 1`; encrypted in `[16:64]` when `Flags` bit `2 == 1`) |
 | `24:32` | `HighWater` `u64` | first unallocated unit ID (`>= 2`) |
@@ -102,7 +102,7 @@ This spec defines the on-disk wire format of the database file head, registry re
 2. Every node page, sidecar page, overflow head, and RPL segment (`0x01..0x08`) reserves its trailing `40` bytes (`Tag[16] || Nonce[24]`) and encrypts `[0 : frameBytes-40]` under 33-byte `AAD = "pnd1" || StoreID[16] || 0x01 || firstUnit(u64) || unitCount(u32)` so page swaps, unit-count truncation/extension, and cross-store transplants fail authentication with `ErrCorrupt` + `ErrDigest`.
 3. Every overflow run with `F >= 1` follower units encrypts its `4096 × F` follower bytes into exact `4096 × F` ciphertext bytes at `head+1 .. head+F` under 33-byte `AAD = "pnd1" || StoreID[16] || 0x02 || (head+1)(u64) || F(u32)` and records `(BodyNonce[24], BodyTag[16])` in the plaintext `0x06` overflow head at `[24:64]` before sealing the head page itself.
 
-**REQ-format-version-gate** (behavior): `Open` MUST inspect `Magic` and `Version` before verifying slot digests under format-version-2 rules and refuse any non-`2` non-zero `Version` as an unsupported format version rather than `ErrCorrupt`.
+**REQ-format-version-gate** (behavior): `Open` MUST inspect `Magic` and `Version` before verifying slot digests under format-version-3 rules and refuse any non-`3` non-zero `Version` as an unsupported format version rather than `ErrCorrupt`.
 
 **REQ-format-page-header** (wire): Every node and sidecar page (`0x01..0x05`, `0x07`) MUST start with a 12-byte little-endian header — followed on node pages (`0x01..0x05`) by the 16-byte suffix-bounds pair at `[12:28]` when `SuffixWidth > 0`, and on branch pages (`0x03..0x05`) by the 8-byte child-0 unit ID immediately thereafter:
 
@@ -122,7 +122,7 @@ This spec defines the on-disk wire format of the database file head, registry re
 
 **REQ-format-leaf-variants** (wire): Every leaf of a tree MUST use the tree's declared `LeafType` (`0x01` interleaved or `0x02` segregated).
 
-**REQ-format-restart-table** (wire): Leaf entries MUST be partitioned into restart groups indexed by 4-byte metadata records (`Offset u16`, `Count u8`, `0 u8`) — growing downward from the content end (`contentEnd - 4*(j+1)` for group `j`) on interleaved leaves (`0x01`), and packed on segregated leaves (`0x02`) as a content-end trailer storing `PrefixLen u16` at `[contentEnd-2 : contentEnd]` (`0` when `Count == 0`, capped at `<= T - 4` whenever any entry carries `KeyExt`), `SharedPrefix` (`PrefixLen` bytes) at `[prefixBase : contentEnd-2]`, ascending parallel 4-byte big-endian post-prefix restart key heads (`RestartHeads`, `nR × 4` bytes, right-padded with `0x00`) at `[headsBase : prefixBase]`, and ascending 4-byte metadata records (`RestartMeta`, `nR × 4` bytes) at `[metaBase : headsBase]`.
+**REQ-format-restart-table** (wire): Leaf entries MUST be partitioned into restart groups indexed by 4-byte metadata records (`Offset u16`, `Count u8`, `0 u8`) — growing downward from the content end (`contentEnd - 4*(j+1)` for group `j`) on interleaved leaves (`0x01`), and packed on segregated leaves (`0x02`) as a content-end trailer storing `PrefixLen u16` at `[contentEnd-2 : contentEnd]` (`0` when `Count == 0`, capped at `<= T - 4` whenever any entry carries `KeyExt`), `SharedPrefix` (`PrefixLen` bytes) at `[prefixBase : contentEnd-2]`, ascending parallel 4-byte little-endian `u32` post-prefix restart key heads (`RestartHeads`, `nR × 4` bytes, each packing up to 4 leading post-prefix bytes in big-endian significance right-padded with `0x00`) at `[headsBase : prefixBase]`, and ascending 4-byte metadata records (`RestartMeta`, `nR × 4` bytes) at `[metaBase : headsBase]`.
 
 **REQ-format-group-contiguity** (invariant): Restart groups on a leaf MUST pack contiguously in ascending key order from the end of the fixed header, with `DataEnd` equal to the byte immediately past the last group.
 
@@ -140,13 +140,13 @@ This spec defines the on-disk wire format of the database file head, registry re
 
 **REQ-format-plain-branch** (wire): Plain branch (`0x03`) pages MUST store child `0` after the header, a forward directory of `(Offset u16, KeyLen u16)` records in ascending separator order ending at `DataEnd`, and backward-packed cells (`residentKey + [keyExt 12B] + childID u64`) in `[CellTop:contentEnd]`.
 
-**REQ-format-segregated-branch** (wire): Segregated branch (`0x04`, `0x05`) pages MUST store the page-wide shared separator prefix at the top of content (`PrefixLen <= T - 4` whenever any overflow separator is present, `0` when `Count < 2`), an array of `Count` right-child `u64` unit IDs directly below it (with child `0` after the header), a contiguous array of `Count` 4-byte big-endian post-prefix separator key heads (`SepHeads`, right-padded with `0x00`) immediately after child `0`, a forward directory of `Count + 1` heap-relative `u16` offsets (non-decreasing, final sentinel unmarked) directly after `SepHeads`, and packed separator suffixes in `[heapBase:DataEnd]`.
+**REQ-format-segregated-branch** (wire): Segregated branch (`0x04`) pages MUST store the page-wide shared separator prefix at the top of content (`PrefixLen <= T - 4` whenever any overflow separator is present, `0` when `Count < 2`), an array of `Count` right-child `u64` unit IDs directly below it (with child `0` after the header), a contiguous array of `Count` 4-byte little-endian `u32` post-prefix separator key heads (`SepHeads`, each packing up to 4 leading post-prefix bytes in big-endian significance right-padded with `0x00`) immediately after child `0`, a forward directory of `Count + 1` heap-relative `u16` offsets (non-decreasing, final sentinel unmarked) directly after `SepHeads`, and packed separator suffixes in `[heapBase:DataEnd]`.
 
-**REQ-format-segregated-heap-bound** (wire): A segregated branch's suffix heap length MUST stay strictly below `32768` bytes (`0x8000`) at all node sizes so directory bit `15` unambiguously encodes the key-extent marker (`REQ-format-branch-overflow-marker`).
+**REQ-format-segregated-heap-bound** (wire): Every segregated branch (`0x04`) and buffered branch (`0x05`) MUST keep its suffix heap length strictly below `32768` bytes (`0x8000`) at all node sizes so directory bit `15` unambiguously encodes the key-extent marker (`REQ-format-branch-overflow-marker`).
 
 ## Message buffers
 
-**REQ-format-buffered-branch** (wire): Buffered branch (`0x05`) pages MUST encode separators and child pointers identically to `0x04` segregated branches, place all message-buffer structures strictly inside the free gap between the suffix heap (`DataEnd`) and the child-pointer array, and maintain conservative `Flags` bit `3` (`0x08`, `SubtreeBuffered`) set to `1` whenever the page carries any in-page message or linked sidecar OR any descendant `0x05` branch carries bit `3 == 1`, so `Flags & 0x08 == 0` guarantees an empty buffered subtree.
+**REQ-format-buffered-branch** (wire): Buffered branch (`0x05`) pages MUST store the page-wide shared separator prefix at the top of content (`PrefixLen <= T` whenever any overflow separator is present, `0` when `Count < 2`), an array of `Count` right-child `u64` unit IDs directly below it (with child `0` after the header), a forward directory of `Count + 1` heap-relative `u16` offsets (non-decreasing, final sentinel unmarked) immediately after child `0` (omitting `SepHeads`), and packed separator suffixes in `[heapBase:DataEnd]`, place all message-buffer structures strictly inside the free gap between the suffix heap (`DataEnd`) and the child-pointer array, and maintain conservative `Flags` bit `3` (`0x08`, `SubtreeBuffered`) set to `1` whenever the page carries any in-page message or linked sidecar OR any descendant `0x05` branch carries bit `3 == 1`, so `Flags & 0x08 == 0` guarantees an empty buffered subtree.
 
 **REQ-format-buffer-window** (invariant): Message-buffer metadata, fence bytes, sidecar head pointer, offset table, and message payloads MUST fit wholly within the branch's free gap; if the gap cannot hold the required metadata, the page carries zero in-page messages without encroaching on the suffix heap.
 

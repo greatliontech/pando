@@ -204,6 +204,7 @@ func resolveMsg(m node.Msg) ([]byte, bool, error) {
 // no buffer to enter and takes the plain path (its first split builds
 // a buffered branch root, and subsequent writes buffer).
 func (t *Tree) putBuffered(key, val []byte) error {
+	t.reinjects, t.reinjectGen = 0, t.structGen
 	if t.root == 0 {
 		return t.putPlain(key, val)
 	}
@@ -212,13 +213,13 @@ func (t *Tree) putBuffered(key, val []byte) error {
 	} else if isLeaf {
 		return t.putPlain(key, val)
 	}
-	t.reinjects = 0
 	return t.enqueueRoot(node.Msg{Op: opPut, Key: key, Val: val})
 }
 
 // delBuffered reports presence through the buffers (a read), then
 // enqueues the delete message.
 func (t *Tree) delBuffered(key []byte) (bool, error) {
+	t.reinjects, t.reinjectGen = 0, t.structGen
 	if t.root == 0 {
 		return false, nil
 	}
@@ -231,7 +232,6 @@ func (t *Tree) delBuffered(key []byte) (bool, error) {
 	if err != nil || !present {
 		return false, err
 	}
-	t.reinjects = 0
 	return true, t.enqueueRoot(node.Msg{Op: opDel, Key: key})
 }
 
@@ -273,6 +273,16 @@ func (t *Tree) enqueueRoot(m node.Msg) error {
 // cap poisons the batch, so the cap must sit above every legitimate
 // geometry, not merely the common one.
 const maxReinjects = 64
+
+// noteReinjectRound records at most one reinjection round per distinct
+// structGen advance so unwinding a multi-level drain stack across depth d
+// charges one round for that structural event rather than 2*d.
+func (t *Tree) noteReinjectRound() {
+	if t.reinjectGen != t.structGen {
+		t.reinjectGen = t.structGen
+		t.reinjects++
+	}
+}
 
 // markPathSubtreeBuffered sets the conservative subtree-buffered bit on
 // every buffered branch ancestor in path.
@@ -323,7 +333,7 @@ func (t *Tree) enqueue(path []level, id node.UnitID, buf []byte, m node.Msg) err
 				return err
 			}
 			if deep {
-				t.reinjects++
+				t.noteReinjectRound()
 				return t.reinject(m)
 			}
 			if ok, err := t.bb.AppendMessage(&t.cfg, buf, m); err != nil {
@@ -343,7 +353,7 @@ func (t *Tree) enqueue(path []level, id node.UnitID, buf []byte, m node.Msg) err
 	if deep {
 		// The branch (or an ancestor) split under the drain: routing
 		// through the held page is stale. Re-enter from the root.
-		t.reinjects++
+		t.noteReinjectRound()
 		return t.reinject(m)
 	}
 	if ok, err := t.bb.AppendMessage(&t.cfg, buf, m); err != nil {
@@ -843,23 +853,23 @@ func (t *Tree) drainFullest(path []level, id node.UnitID, buf []byte) (deep bool
 		} else if ok {
 			continue
 		}
-		// Band delivery can splice a separator into THIS page in place
-		// (a leaf split below that stays non-deep), and the splice
-		// shrinks the buffer window — the kept run is not guaranteed
-		// to re-fit. Reinjecting at the root would position old
-		// messages as newest (ancestors may hold newer same-key
-		// residue), and delivering only the unappended tail would
-		// split a same-key group across the append/deliver boundary —
-		// so the whole kept run goes DOWN instead: reset (discarding
-		// the appended prefix; keep still holds every message in run
-		// order) and deliver it all one level, exactly a full drain of
-		// the remainder. Downward motion preserves position-is-age.
-		// Still sidecar-free: non-deep band delivery cannot have
-		// enqueued into this page (arming happens only via enqueue,
-		// and re-entry into this page implies a deep return earlier).
-		// Sidecar-free by the argument above; uniform chain
-		// disposal as belt (a silent discard would leak if the
-		// argument ever weakens).
+		// Band delivery can splice or rebuild a separator into THIS page
+		// in place (a leaf split below that stays non-deep), and that
+		// shrinks the buffer window — the kept run is not guaranteed to
+		// re-fit. Reinjecting at the root would position old messages as
+		// newest (ancestors may hold newer same-key residue), and
+		// delivering only the unappended tail would split a same-key
+		// group across the append/deliver boundary — so the whole kept
+		// run goes DOWN instead: reset (discarding the appended prefix;
+		// keep still holds every message in run order) and deliver it all
+		// one level, exactly a full drain of the remainder. Downward
+		// motion preserves position-is-age, and because non-deep window
+		// shrinkage occurs only on leaf-parent branches, downward deliver
+		// lands directly in leaves where upsertLeaf widens buf's suffix
+		// bounds for every kept Put. Still sidecar-free: non-deep band
+		// delivery cannot have enqueued into this page (arming happens
+		// only via enqueue, and re-entry into this page implies a deep
+		// return earlier); uniform chain disposal runs as belt.
 		if err := t.resetBuffer(id, buf); err != nil {
 			return false, err
 		}
@@ -910,17 +920,18 @@ func (t *Tree) deliver(path []level, id node.UnitID, buf []byte, msgs, keepers [
 				return deep, false, err
 			}
 		}
-		// pushSep and removeEmpty bump the structural-change counter: an
-		// in-place splice keeps this page's routing valid, but a branch
-		// split, root growth, or collapse moves separators this loop
-		// cannot see. The per-frame snapshot comparison (never a
+		// pushSep-deep and branch/root-collapsing removeEmpty bump the
+		// structural-change counter: an in-place splice, rebuild, or leaf
+		// unlink keeps this page's routing valid, but a branch split, root
+		// growth, or branch/root collapse moves separators this loop cannot
+		// see. The per-frame snapshot comparison (never a
 		// consumed flag) is what lets THIS frame notice a change raised
 		// inside a nested drain — an outer frame blind to it would
 		// deliver the rest through stale routing and silently lose
 		// writes. Deliver the rest through fresh routing instead.
 		if t.structGen != snap {
 			deep = true
-			t.reinjects++ // one ROUND: this drain's residue re-enters
+			t.noteReinjectRound() // one ROUND: this drain's residue re-enters
 			for _, rem := range msgs[i+1:] {
 				if err := t.reinject(rem); err != nil {
 					return deep, false, err
@@ -1289,7 +1300,7 @@ func (t *Tree) applyOversized(path []level, id node.UnitID, buf []byte, m node.M
 			if deep {
 				// Structure changed under us; the message is still
 				// undelivered — re-enter it whole.
-				t.reinjects++
+				t.noteReinjectRound()
 				return t.reinject(m)
 			}
 		}

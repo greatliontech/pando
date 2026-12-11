@@ -298,7 +298,7 @@ func auditBranch(t *testing.T, cfg *Config, b branch, page []byte, want int, op 
 		for i := 0; i < n; i++ {
 			off := int(le.Uint16(page[dirBase+2*i:]))
 			end := int(le.Uint16(page[dirBase+2*(i+1):]))
-			if got, want := be.Uint32(page[bs+head4Size*i:]), head4(page[hb+off:hb+end]); got != want {
+			if got, want := getHead4(page[bs+head4Size*i:]), head4(page[hb+off:hb+end]); got != want {
 				t.Fatalf("op %d: SepHeads[%d] = %#08x, want %#08x", op, i, got, want)
 			}
 		}
@@ -435,7 +435,7 @@ func TestBranchGoldenEncoding(t *testing.T) {
 		// Contiguous 4-byte post-prefix SepHeads immediately after child 0.
 		wantHeads := []uint32{head4([]byte("aa")), head4([]byte("mm")), head4([]byte("zz"))}
 		for i, w := range wantHeads {
-			if got := be.Uint32(page[bs+head4Size*i:]); got != w {
+			if got := getHead4(page[bs+head4Size*i:]); got != w {
 				t.Fatalf("SepHeads[%d] = %#08x, want %#08x", i, got, w)
 			}
 		}
@@ -568,7 +568,7 @@ func TestSegregatedHeapBoundAt64K(t *testing.T) {
 				if n < 64 {
 					t.Fatalf("only %d separators fit", n)
 				}
-				if end := le.Uint16(page[segbDirBase(cfg, n)+2*n:]); end&ovfMark != 0 {
+				if end := le.Uint16(page[segbPageDirBase(cfg, page)+2*n:]); end&ovfMark != 0 {
 					t.Fatalf("heap end %d reaches the marker bit", end)
 				}
 				fitted := seps[:n]
@@ -586,8 +586,9 @@ func TestSegregatedHeapBoundAt64K(t *testing.T) {
 				// heap refuses rather than aliasing.
 				for i := n; i < len(seps); i++ {
 					if insertSep(b, cfg, page, seps[i], nil) {
-						if cnt := pageCount(page); le.Uint16(page[segbDirBase(cfg, cnt)+2*cnt:])&ovfMark != 0 {
-							t.Fatalf("splice of separator %d carried the heap end to %d", i, le.Uint16(page[segbDirBase(cfg, cnt)+2*cnt:]))
+						dirBase := segbPageDirBase(cfg, page)
+						if cnt := pageCount(page); le.Uint16(page[dirBase+2*cnt:])&ovfMark != 0 {
+							t.Fatalf("splice of separator %d carried the heap end to %d", i, le.Uint16(page[dirBase+2*cnt:]))
 						}
 					}
 				}

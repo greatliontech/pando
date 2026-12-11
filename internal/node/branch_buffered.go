@@ -27,11 +27,28 @@ import "bytes"
 // moves both window ends, so the tree drains first (a branch split or
 // child change follows a drain in the B-epsilon flow anyway). The buffer
 // window re-initializes at the new geometry after the splice.
-type BranchBuffered struct {
-	BranchSegregated
+type BranchBuffered struct{}
+
+func (BranchBuffered) Type() byte                          { return PageBranchSegBuffer }
+func (BranchBuffered) Ptr0(c *Config, page []byte) UnitID  { return ptr0(c, page) }
+func (BranchBuffered) SepCount(_ *Config, page []byte) int { return pageCount(page) }
+
+func (l BranchBuffered) Descend(c *Config, page []byte, key []byte, tc TailCompare) (UnitID, error) {
+	_, child, err := segbDescendIdx(c, page, key, tc, 0)
+	return child, err
 }
 
-func (BranchBuffered) Type() byte { return PageBranchSegBuffer }
+func (l BranchBuffered) DescendIdx(c *Config, page []byte, key []byte, tc TailCompare) (int, UnitID, error) {
+	return segbDescendIdx(c, page, key, tc, 0)
+}
+
+func (l BranchBuffered) SepAt(c *Config, page []byte, i int, kb *[]byte) (Sep, error) {
+	return segbSepAt(c, page, i, kb, 0)
+}
+
+func (l BranchBuffered) DecodeAll(c *Config, page []byte, kb *[]byte, sink func(s Sep)) error {
+	return segbDecodeAll(c, page, kb, sink, 0)
+}
 
 // errBuf* are the buffered branch's and the sidecar's verdicts: a
 // window or run table outside its region, a message outside its
@@ -47,11 +64,8 @@ const (
 	errSideIndex StructError = "type 0x7 page: message index past the run"
 )
 
-// SetChild overrides the promoted segregated method: the shared core is
-// identical (pointer-array bytes never touch the gap), but the
-// foreign-page guard must accept THIS layout's type byte — the promoted
-// form would panic on every buffered page (found by the Branch-contract
-// conformance test the moment the layout joined).
+// SetChild overwrites separator idx's child pointer in place (-1 names
+// Ptr0), guarding for PageBranchSegBuffer without disturbing the buffer gap.
 func (l BranchBuffered) SetChild(c *Config, page []byte, idx int, child UnitID) {
 	segbSetChild(c, page, l.Type(), idx, child)
 }
@@ -580,11 +594,12 @@ func fenceSkip(page []byte, fb int, key []byte) (skip, ok bool) {
 	return bytes.Compare(kf[:min(len(kf), maxL)], page[fb+2+fenceLen:fb+2+fenceLen+maxL]) > 0, true
 }
 
-// Build encodes the separators exactly as the segregated layout does,
-// stamps the buffered type byte, records the fence choice in the flags
-// byte, and initializes the buffer window when the gap can hold it.
+// Build encodes the separators without SepHeads (preserving the entire free
+// gap between suffix heap and child pointers for the message buffer), stamps
+// the buffered type byte, records the fence choice in the flags byte, and
+// initializes the buffer window when the gap can hold it.
 func (l BranchBuffered) Build(c *Config, page []byte, ps []Sep, p0 UnitID) int {
-	n := segbBuildInto(c, page, ps, p0, l.Type())
+	n := segbBuildInto(c, page, ps, p0, l.Type(), 0)
 	if c.BufferFence {
 		page[1] |= flagBufferFence
 	}
@@ -1011,7 +1026,7 @@ func (l BranchBuffered) InsertSep(c *Config, page []byte, s Sep, tc TailCompare)
 	if n, err := l.BufferCount(c, page); err != nil || n != 0 {
 		return false, err
 	}
-	if ok, err := segbInsertSepBody(c, page, l.Type(), s, tc); !ok || err != nil {
+	if ok, err := segbInsertSepBody(c, page, l.Type(), s, tc, 0); !ok || err != nil {
 		return false, err
 	}
 	initBuffer(c, page)
