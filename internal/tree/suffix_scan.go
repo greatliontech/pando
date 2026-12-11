@@ -9,14 +9,15 @@ import (
 )
 
 type suffixFilter struct {
-	active  bool
-	empty   bool
-	hasMin  bool
-	hasMax  bool
-	minBuf  []byte
-	maxBuf  []byte
-	qMinU64 uint64
-	qMaxU64 uint64
+	active     bool
+	empty      bool
+	hasMin     bool
+	hasMax     bool
+	tailActive bool
+	minBuf     []byte
+	maxBuf     []byte
+	qMinU64    uint64
+	qMaxU64    uint64
 }
 
 func (f *suffixFilter) clear() {
@@ -24,6 +25,7 @@ func (f *suffixFilter) clear() {
 	f.empty = false
 	f.hasMin = false
 	f.hasMax = false
+	f.tailActive = false
 }
 
 func (f *suffixFilter) set(w int, lo, hi []byte) error {
@@ -43,20 +45,39 @@ func (f *suffixFilter) set(w int, lo, hi []byte) error {
 	f.active = true
 	f.hasMin = lo != nil
 	f.qMinU64 = 0
+	minTail := false
 	if lo != nil {
 		f.minBuf = append(f.minBuf[:0], lo...)
 		var qMin8 [8]byte
 		copy(qMin8[:], lo)
 		f.qMinU64 = binary.BigEndian.Uint64(qMin8[:])
+		if w > 8 {
+			for _, b := range lo[8:] {
+				if b != 0 {
+					minTail = true
+					break
+				}
+			}
+		}
 	}
 	f.hasMax = hi != nil
 	f.qMaxU64 = ^uint64(0)
+	maxTail := false
 	if hi != nil {
 		f.maxBuf = append(f.maxBuf[:0], hi...)
 		qMax8 := [8]byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}
 		copy(qMax8[:], hi)
 		f.qMaxU64 = binary.BigEndian.Uint64(qMax8[:])
+		if w > 8 {
+			for _, b := range hi[8:] {
+				if b != 0xff {
+					maxTail = true
+					break
+				}
+			}
+		}
 	}
+	f.tailActive = minTail || maxTail
 	f.empty = lo != nil && hi != nil && bytes.Compare(lo, hi) > 0
 	return nil
 }
@@ -72,44 +93,34 @@ func (f *suffixFilter) matchPage(cfg *node.Config, page []byte) bool {
 // matchKey reports whether full key has length >= w and its trailing
 // w-byte suffix falls within inclusive [min, max].
 func (f *suffixFilter) matchKey(w int, key []byte) bool {
-	if w >= 8 {
-		if len(key) < w {
-			return false
-		}
-		sv := binary.BigEndian.Uint64(key[len(key)-w:])
-		if sv > f.qMinU64 && sv < f.qMaxU64 {
-			return true
-		}
-		if sv < f.qMinU64 || sv > f.qMaxU64 {
-			return false
-		}
-		if w == 8 {
-			return true
-		}
-	}
-	return f.matchKeySlow(w, key)
-}
-
-func (f *suffixFilter) matchKeySlow(w int, key []byte) bool {
 	if len(key) < w {
 		return false
 	}
-	s := key[len(key)-w:]
 	if w >= 8 {
+		s := key[len(key)-w:]
 		sv := binary.BigEndian.Uint64(s)
 		if sv < f.qMinU64 || sv > f.qMaxU64 {
 			return false
 		}
-		if w > 8 {
-			if f.hasMin && sv == f.qMinU64 && bytes.Compare(s[8:], f.minBuf[8:]) < 0 {
-				return false
-			}
-			if f.hasMax && sv == f.qMaxU64 && bytes.Compare(s[8:], f.maxBuf[8:]) > 0 {
-				return false
-			}
+		if !f.tailActive || (sv > f.qMinU64 && sv < f.qMaxU64) {
+			return true
 		}
-		return true
+		return f.matchKeyTail(s[8:], sv)
 	}
+	return f.matchKeyShort(key[len(key)-w:])
+}
+
+func (f *suffixFilter) matchKeyTail(sTail []byte, sv uint64) bool {
+	if f.hasMin && sv == f.qMinU64 && bytes.Compare(sTail, f.minBuf[8:]) < 0 {
+		return false
+	}
+	if f.hasMax && sv == f.qMaxU64 && bytes.Compare(sTail, f.maxBuf[8:]) > 0 {
+		return false
+	}
+	return true
+}
+
+func (f *suffixFilter) matchKeyShort(s []byte) bool {
 	var padded [8]byte
 	copy(padded[:], s)
 	sv := binary.BigEndian.Uint64(padded[:])

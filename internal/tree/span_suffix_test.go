@@ -817,6 +817,90 @@ func TestSetSuffixBoundsSkipsDisjointSubtrees(t *testing.T) {
 	}
 }
 
+func TestSuffixFilterTailActiveBoundaries(t *testing.T) {
+	const w = 13 // 8B head + 5B tail
+	for _, lc := range allTreeLayouts() {
+		t.Run(lc.name, func(t *testing.T) {
+			cfg := node.Config{PageSize: 4096, GroupTarget: 8, SuffixWidth: w, Checksums: true, BufferFence: true, SpillDepth: 1}
+			mp := newMemPager()
+			wt := NewWriter(cfg, lc.leaf, lc.branch, 0, mp, nil)
+
+			mk := func(id int, head8 uint64, tail5 [5]byte) []byte {
+				var sfx [w]byte
+				binary.BigEndian.PutUint64(sfx[:8], head8)
+				copy(sfx[8:], tail5[:])
+				return append(fmt.Appendf(nil, "k/%04d/", id), sfx[:]...)
+			}
+			const hLo = uint64(0x20000000_00000010)
+			const hHi = uint64(0x40000000_00000020)
+			entries := [][]byte{
+				mk(0, hLo, [5]byte{0x00, 0x00, 0x00, 0x00, 0x00}), // ties hLo, zero tail
+				mk(1, hLo, [5]byte{0x00, 0x00, 0x00, 0x00, 0x04}), // ties hLo, < loTail (0x05)
+				mk(2, hLo, [5]byte{0x00, 0x00, 0x00, 0x00, 0x05}), // exact min match
+				mk(3, hLo, [5]byte{0x00, 0x00, 0x00, 0x00, 0x06}), // ties hLo, > loTail
+				mk(4, 0x30000000_00000000, [5]byte{0xaa, 0xbb, 0xcc, 0xdd, 0xee}),
+				mk(5, hHi, [5]byte{0xff, 0xff, 0xff, 0xff, 0xf9}), // ties hHi, < hiTail (0xfa)
+				mk(6, hHi, [5]byte{0xff, 0xff, 0xff, 0xff, 0xfa}), // exact max match
+				mk(7, hHi, [5]byte{0xff, 0xff, 0xff, 0xff, 0xfb}), // ties hHi, > hiTail
+				mk(8, hHi, [5]byte{0xff, 0xff, 0xff, 0xff, 0xff}), // ties hHi, 0xff tail
+			}
+			for i, k := range entries {
+				if err := wt.Put(k, fmt.Appendf(nil, "v%d", i)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			mp.commitAll()
+			rd := NewReader(cfg, lc.leaf, lc.branch, wt.Root(), mp)
+			cur := rd.Cursor()
+
+			collect := func(lo, hi []byte) []int {
+				cur.SetSuffixBounds(lo, hi)
+				if cur.Err() != nil {
+					t.Fatalf("SetSuffixBounds: %v", cur.Err())
+				}
+				var got []int
+				for ok := cur.First(); ok; ok = cur.Next() {
+					idx := slices.IndexFunc(entries, func(e []byte) bool { return bytes.Equal(e, cur.Key()) })
+					got = append(got, idx)
+				}
+				if cur.Err() != nil {
+					t.Fatalf("scan err: %v", cur.Err())
+				}
+				return got
+			}
+
+			// 1. Zero-padded lo[8:] and 0xFF-padded hi[8:] -> tailActive == false -> all 9 entries match!
+			var loPassive, hiPassive [w]byte
+			binary.BigEndian.PutUint64(loPassive[:8], hLo)
+			binary.BigEndian.PutUint64(hiPassive[:8], hHi)
+			for i := 8; i < w; i++ {
+				hiPassive[i] = 0xff
+			}
+			if got := collect(loPassive[:], hiPassive[:]); !slices.Equal(got, []int{0, 1, 2, 3, 4, 5, 6, 7, 8}) {
+				t.Fatalf("passive tail bounds got %v, want [0..8]", got)
+			}
+
+			// 2. Non-zero lo[12]=0x05 and non-0xFF hi[12]=0xfa -> tailActive == true -> [2, 3, 4, 5, 6]!
+			loActive, hiActive := loPassive, hiPassive
+			loActive[w-1] = 0x05
+			hiActive[w-1] = 0xfa
+			if got := collect(loActive[:], hiActive[:]); !slices.Equal(got, []int{2, 3, 4, 5, 6}) {
+				t.Fatalf("active tail bounds got %v, want [2 3 4 5 6]", got)
+			}
+
+			// 3. Only lo tail active (hi == nil) -> [2..8].
+			if got := collect(loActive[:], nil); !slices.Equal(got, []int{2, 3, 4, 5, 6, 7, 8}) {
+				t.Fatalf("min-only active tail bounds got %v, want [2..8]", got)
+			}
+
+			// 4. Only hi tail active (lo == nil) -> [0..6].
+			if got := collect(nil, hiActive[:]); !slices.Equal(got, []int{0, 1, 2, 3, 4, 5, 6}) {
+				t.Fatalf("max-only active tail bounds got %v, want [0..6]", got)
+			}
+		})
+	}
+}
+
 //gofresh:pure
 func BenchmarkEstimateSpan(b *testing.B) {
 	for _, lc := range allTreeLayouts() {

@@ -407,6 +407,7 @@ func (db *DB) advanceCatalog(tx *Tx, newSeq uint64) {
 					lastDel = name
 				}
 			}
+			clear(tx.catBatch)
 			changed := tx.catBatch[:0]
 			for i := range upserts {
 				kv := upserts[i]

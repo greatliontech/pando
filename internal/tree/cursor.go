@@ -550,19 +550,49 @@ func (c *Cursor) pickLast(lv *cursorLevel) (int, node.UnitID, bool) {
 	return len(lv.kids) - 1, lv.kids[len(lv.kids)-1], true
 }
 
-// pickSeek routes by probe through the branch's own descent.
-func (c *Cursor) pickSeek(probe []byte) func(lv *cursorLevel) (int, node.UnitID, bool) {
-	return func(lv *cursorLevel) (int, node.UnitID, bool) {
-		i, child, err := c.t.branch.DescendIdx(&c.t.cfg, lv.page, probe, c.t.tcFn)
+// descendSeek routes from t.root to the leaf covering probe without per-level
+// closure dispatch.
+func (c *Cursor) descendSeek(firstB []byte, firstIsLeaf bool, probe []byte) bool {
+	id := c.t.root
+	for depth := 0; ; depth++ {
+		if depth > maxDepth {
+			c.fail(fmt.Errorf("%w: descent exceeded depth %d", ErrCorrupt, maxDepth))
+			return false
+		}
+		var b []byte
+		var isLeaf bool
+		if depth == 0 && firstB != nil {
+			b, isLeaf = firstB, firstIsLeaf
+		} else {
+			var err error
+			b, isLeaf, err = c.t.nodePage(id)
+			if err != nil {
+				c.fail(err)
+				return false
+			}
+		}
+		if isLeaf {
+			c.bindLeaf(id, b)
+			return true
+		}
+		lv := c.pushBranch(id, b)
+		i, child, err := c.t.branch.DescendIdx(&c.t.cfg, b, probe, c.t.tcFn)
 		if err != nil {
-			c.fail(c.t.verdict(lv.id, err))
-			return 0, 0, false
+			c.fail(c.t.verdict(id, err))
+			return false
 		}
-		if err := c.t.checkTC(); err != nil {
+		if c.t.tcErr != nil {
+			err := c.t.tcErr
+			c.t.tcErr = nil
 			c.fail(err)
-			return 0, 0, false
+			return false
 		}
-		return i + 1, child, true
+		if child == 0 {
+			c.fail(fmt.Errorf("%w: descent chose the null page", ErrCorrupt))
+			return false
+		}
+		lv.idx = i + 1
+		id = child
 	}
 }
 
@@ -653,6 +683,7 @@ func (c *Cursor) First() bool {
 		return false
 	}
 	c.reset()
+	c.fenceMiss = 0
 	if c.sfxEmpty {
 		return c.checkEmptySuffixRoot(rootB, rootIsLeaf)
 	}
@@ -692,6 +723,7 @@ func (c *Cursor) Last() bool {
 		return false
 	}
 	c.reset()
+	c.fenceMiss = 0
 	if c.sfxEmpty {
 		return c.checkEmptySuffixRoot(rootB, rootIsLeaf)
 	}
@@ -738,7 +770,7 @@ func (c *Cursor) SeekGE(probe []byte) bool {
 		c.reset()
 		return false
 	}
-	if c.leafPage != nil {
+	if c.leafPage != nil && c.fenceMiss < 2 {
 		// Tier 1: in-window containment proves probe routes to c.leafPage
 		// without SepAt or branch reads and re-arms fence hysteresis.
 		if c.grp >= 0 && len(c.ents) > 0 &&
@@ -750,18 +782,16 @@ func (c *Cursor) SeekGE(probe []byte) bool {
 		}
 		// Tier 2: leaf routing fence [fenceLo, fenceHi) for cross-group or
 		// leaf-edge probes on the pinned leaf (paused after 2 uncorrelated misses).
-		if c.fenceMiss < 2 {
-			if c.probeInLeafFence(probe) {
-				c.invalidate()
-				c.fwdRun = 0
-				c.fenceMiss = 0
-				if c.grp == 0 && len(c.ents) > 0 && bytes.Compare(probe, c.key(0)) <= 0 {
-					return c.guardSeekGE(c.settleForward(0), probe)
-				}
-				goto seekPinnedLeaf
+		if c.probeInLeafFence(probe) {
+			c.invalidate()
+			c.fwdRun = 0
+			c.fenceMiss = 0
+			if c.grp == 0 && len(c.ents) > 0 && bytes.Compare(probe, c.key(0)) <= 0 {
+				return c.guardSeekGE(c.settleForward(0), probe)
 			}
-			c.fenceMiss++
+			goto seekPinnedLeaf
 		}
+		c.fenceMiss++
 	}
 	{
 		prevLeaf := c.leafID
@@ -781,7 +811,7 @@ func (c *Cursor) SeekGE(probe []byte) bool {
 				return c.guardSeekGE(c.settleForward(0), probe)
 			}
 		} else {
-			if !c.descendWith(c.t.root, rootB, rootIsLeaf, c.pickSeek(probe)) {
+			if !c.descendSeek(rootB, rootIsLeaf, probe) {
 				return false
 			}
 			if prevLeaf != 0 && c.leafID == prevLeaf {
@@ -836,7 +866,7 @@ func (c *Cursor) SeekLT(probe []byte) bool {
 		c.reset()
 		return false
 	}
-	if c.leafPage != nil {
+	if c.leafPage != nil && c.fenceMiss < 2 {
 		if c.grp >= 0 && len(c.ents) > 0 &&
 			bytes.Compare(probe, c.key(0)) > 0 && bytes.Compare(probe, c.key(len(c.ents)-1)) <= 0 {
 			c.invalidate()
@@ -844,18 +874,16 @@ func (c *Cursor) SeekLT(probe []byte) bool {
 			c.fenceMiss = 0
 			return c.guardSeekLT(c.settleBackward(c.searchEnts(probe)-1), probe)
 		}
-		if c.fenceMiss < 2 {
-			if c.probeInLeafFence(probe) {
-				c.invalidate()
-				c.fwdRun = 0
-				c.fenceMiss = 0
-				if c.grp >= 0 && len(c.ents) > 0 && c.grp+c.win == c.nGrps && bytes.Compare(probe, c.key(len(c.ents)-1)) > 0 {
-					return c.guardSeekLT(c.settleBackward(len(c.ents)-1), probe)
-				}
-				goto seekPinnedLeafLT
+		if c.probeInLeafFence(probe) {
+			c.invalidate()
+			c.fwdRun = 0
+			c.fenceMiss = 0
+			if c.grp >= 0 && len(c.ents) > 0 && c.grp+c.win == c.nGrps && bytes.Compare(probe, c.key(len(c.ents)-1)) > 0 {
+				return c.guardSeekLT(c.settleBackward(len(c.ents)-1), probe)
 			}
-			c.fenceMiss++
+			goto seekPinnedLeafLT
 		}
+		c.fenceMiss++
 	}
 	{
 		prevLeaf := c.leafID
@@ -872,7 +900,7 @@ func (c *Cursor) SeekLT(probe []byte) bool {
 				return c.guardSeekLT(c.settleBackward(len(c.ents)-1), probe)
 			}
 		} else {
-			if !c.descendWith(c.t.root, rootB, rootIsLeaf, c.pickSeek(probe)) {
+			if !c.descendSeek(rootB, rootIsLeaf, probe) {
 				return false
 			}
 			if prevLeaf != 0 && c.leafID == prevLeaf {
@@ -935,6 +963,7 @@ func (c *Cursor) nextSlow() bool {
 	if !c.live() || !c.valid {
 		return false
 	}
+	c.fenceMiss = 0
 	return c.settleForward(c.idx + 1)
 }
 
@@ -952,6 +981,7 @@ func (c *Cursor) prevSlow() bool {
 	if !c.live() || !c.valid {
 		return false
 	}
+	c.fenceMiss = 0
 	return c.settleBackward(c.idx - 1)
 }
 

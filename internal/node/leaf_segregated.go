@@ -992,24 +992,49 @@ type segCursor struct {
 
 func (cu *segCursor) startGroup(j int) {
 	cu.off = segRestartOff(cu.p, cu.lim, j)
-	kl := int(le.Uint16(cu.p[cu.off+1:]))
-	cu.voff = int(le.Uint16(cu.p[cu.off+3:]))
+	rh := cu.p[cu.off : cu.off+5]
+	kl := int(le.Uint16(rh[1:3]))
+	cu.voff = int(le.Uint16(rh[3:5]))
 	cu.s, cu.u = 0, kl
-	cu.valExt = cu.p[cu.off]&entryValExt != 0
+	cu.valExt = rh[0]&entryValExt != 0
 	cu.end = cu.off + 5 + kl
 	cu.idx = 0
-	cu.sc.key = append(cu.sc.key[:0], cu.p[cu.off+5:cu.off+5+kl]...)
+	rem := cu.p[cu.off+5:]
+	if kl <= 32 && len(rem) >= 32 && cap(cu.sc.key) >= 32 {
+		dst := cu.sc.key[:32]
+		le.PutUint64(dst[0:8], le.Uint64(rem[0:8]))
+		le.PutUint64(dst[8:16], le.Uint64(rem[8:16]))
+		le.PutUint64(dst[16:24], le.Uint64(rem[16:24]))
+		le.PutUint64(dst[24:32], le.Uint64(rem[24:32]))
+		cu.sc.key = cu.sc.key[:kl]
+	} else {
+		cu.sc.key = append(cu.sc.key[:0], rem[:kl]...)
+	}
 }
 
 func (cu *segCursor) next() {
 	cu.off = cu.end
-	cu.s = int(le.Uint16(cu.p[cu.off+1:]))
-	cu.u = int(le.Uint16(cu.p[cu.off+3:]))
-	cu.voff = int(le.Uint16(cu.p[cu.off+5:]))
-	cu.valExt = cu.p[cu.off]&entryValExt != 0
+	hdr := cu.p[cu.off : cu.off+7]
+	cu.s = int(le.Uint16(hdr[1:3]))
+	cu.u = int(le.Uint16(hdr[3:5]))
+	cu.voff = int(le.Uint16(hdr[5:7]))
+	cu.valExt = hdr[0]&entryValExt != 0
 	cu.end = cu.off + 7 + cu.u
 	cu.idx++
-	cu.sc.key = append(cu.sc.key[:cu.s], cu.p[cu.off+7:cu.off+7+cu.u]...)
+	cu.appendUns(cu.s, cu.u, cu.p[cu.off+7:])
+}
+
+func (cu *segCursor) appendUns(s, u int, rem []byte) {
+	if u <= 32 && len(rem) >= 32 && s+32 <= cap(cu.sc.key) {
+		dst := cu.sc.key[s : s+32]
+		le.PutUint64(dst[0:8], le.Uint64(rem[0:8]))
+		le.PutUint64(dst[8:16], le.Uint64(rem[8:16]))
+		le.PutUint64(dst[16:24], le.Uint64(rem[16:24]))
+		le.PutUint64(dst[24:32], le.Uint64(rem[24:32]))
+		cu.sc.key = cu.sc.key[:s+u]
+	} else {
+		cu.sc.key = append(cu.sc.key[:s], rem[:u]...)
+	}
 }
 
 func (cu *segCursor) uns() []byte { return cu.p[cu.off+7 : cu.off+7+cu.u] }
@@ -1312,15 +1337,30 @@ func (l LeafSegregated) Insert(c *Config, page []byte, sc *Scratch, e Entry, tc 
 	cnt := segRestartCnt(page, lim, j)
 	cu := segCursor{p: page, lim: lim, sc: sc}
 	cu.startGroup(j)
+	ord, l0 := compareLCP(sc.key, tail)
+	if ord > 0 {
+		return false, errSegShape
+	}
 	for cu.idx < cnt-1 {
-		save := cu
-		sc.prev = append(sc.prev[:0], sc.key...)
-		cu.next()
-		if bytes.Compare(sc.key, tail) > 0 {
-			cu = save
-			sc.key = append(sc.key[:0], sc.prev...)
-			break
+		nextOff := cu.end
+		hdr := page[nextOff : nextOff+7]
+		ns := int(le.Uint16(hdr[1:3]))
+		nu := int(le.Uint16(hdr[3:5]))
+		rem := page[nextOff+7:]
+		if ns <= l0 {
+			cc, li := compareLCP(rem[:nu], tail[ns:])
+			if cc > 0 {
+				break
+			}
+			l0 = ns + li
 		}
+		cu.off = nextOff
+		cu.s, cu.u = ns, nu
+		cu.voff = int(le.Uint16(hdr[5:7]))
+		cu.valExt = hdr[0]&entryValExt != 0
+		cu.end = nextOff + 7 + nu
+		cu.idx++
+		cu.appendUns(ns, nu, rem)
 	}
 	// Value insertion point: the next entry's value address, page-wide.
 	insIdx := cu.idx // predecessor's index within the group
@@ -1331,7 +1371,7 @@ func (l LeafSegregated) Insert(c *Config, page []byte, sc *Scratch, e Entry, tc 
 		no := segRestartOff(page, lim, j+1)
 		voffAt = int(le.Uint16(page[no+3:]))
 	}
-	s := lcp(sc.key, tail)
+	s := l0
 	// New entry carries its final VOff; older content below the hole is
 	// patched before the key splice, so the walk sees only old entries.
 	nb := append(sc.nb[:0], sc.tmp[:segWriteDeltaRaw(sc.tmp, s, tail[s:], voffAt-vlen, e.ValExt != nil)]...)
@@ -1339,10 +1379,9 @@ func (l LeafSegregated) Insert(c *Config, page []byte, sc *Scratch, e Entry, tc 
 	delta := len(nb)
 	if cu.idx < cnt-1 {
 		cu.next()
-		sc.succ = append(sc.succ[:0], sc.key...)
-		sN := lcp(tail, sc.succ)
+		sN := lcp(tail, sc.key)
 		// The successor's own content does not move (it sits at voffAt).
-		nb = append(nb, sc.tmp[:segWriteDeltaRaw(sc.tmp, sN, sc.succ[sN:], cu.voff, cu.valExt)]...)
+		nb = append(nb, sc.tmp[:segWriteDeltaRaw(sc.tmp, sN, sc.key[sN:], cu.voff, cu.valExt)]...)
 		delta = len(nb) - (cu.end - spliceEnd)
 		spliceEnd = cu.end
 	}

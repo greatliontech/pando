@@ -184,9 +184,13 @@ func (tx *Tx) resetWith(db *DB, r tree.PageReader, w, regW tree.PageWriter, regR
 	tx.regReady = false
 	tx.poisoned = nil
 	tx.clearScope()
+	clear(tx.dropped)
 	tx.dropped = tx.dropped[:0]
+	clear(tx.created)
 	tx.created = tx.created[:0]
+	clear(tx.folded)
 	tx.folded = tx.folded[:0]
+	clear(tx.catBatch)
 	tx.catBatch = tx.catBatch[:0]
 	tx.skipped, tx.skipFaults = 0, 0
 	tx.deferRegistry = deferRegistry
@@ -242,24 +246,24 @@ func (tx *Tx) release() {
 	tx.db, tx.r, tx.w, tx.regW = nil, nil, nil, nil
 	tx.clearScope()
 	tx.poisoned = nil
-	if cap(tx.dropped) > 0 {
-		clear(tx.dropped[:cap(tx.dropped)])
+	if len(tx.dropped) > 0 {
+		clear(tx.dropped)
 		tx.dropped = tx.dropped[:0]
 	}
-	if cap(tx.created) > 0 {
-		clear(tx.created[:cap(tx.created)])
+	if len(tx.created) > 0 {
+		clear(tx.created)
 		tx.created = tx.created[:0]
 	}
-	if cap(tx.folded) > 0 {
-		clear(tx.folded[:cap(tx.folded)])
+	if len(tx.folded) > 0 {
+		clear(tx.folded)
 		tx.folded = tx.folded[:0]
 	}
-	if cap(tx.catBatch) > 0 {
-		clear(tx.catBatch[:cap(tx.catBatch)])
+	if len(tx.catBatch) > 0 {
+		clear(tx.catBatch)
 		tx.catBatch = tx.catBatch[:0]
 	}
-	if cap(tx.snapNames) > 0 {
-		clear(tx.snapNames[:cap(tx.snapNames)])
+	if len(tx.snapNames) > 0 {
+		clear(tx.snapNames)
 		tx.snapNames = tx.snapNames[:0]
 		tx.snapRoots = tx.snapRoots[:0]
 		tx.snapDirty = tx.snapDirty[:0]
@@ -566,6 +570,7 @@ type txSnap struct {
 }
 
 func (tx *Tx) snap() txSnap {
+	clear(tx.snapNames)
 	names := tx.snapNames[:0]
 	roots := tx.snapRoots[:0]
 	dirty := tx.snapDirty[:0]
@@ -619,6 +624,7 @@ func (tx *Tx) restore(s txSnap) {
 	} else {
 		tx.regRoot = s.regRoot
 	}
+	clear(tx.created[s.createdLen:])
 	tx.created = tx.created[:s.createdLen]
 	tx.skipped, tx.skipFaults = s.skipped, s.skipFaults
 	var reDropped map[string]struct{}
@@ -627,6 +633,7 @@ func (tx *Tx) restore(s txSnap) {
 		for _, name := range tx.dropped[s.droppedLen:] {
 			reDropped[name] = struct{}{}
 		}
+		clear(tx.dropped[s.droppedLen:])
 	}
 	tx.dropped = tx.dropped[:s.droppedLen]
 	kept := map[string]struct{}{}

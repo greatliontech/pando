@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 
 	"pgregory.net/rapid"
@@ -929,42 +930,43 @@ func TestLeafAndBranchBuildDirtyBufferEquivalence(t *testing.T) {
 // (including kl==0, brim-full empty-value pages where len(rem) < 32 and
 // len(rem) < 39 right below lim, and ps+32 > cap(buf)), exact DecodeGroup
 // entry verification, and isolated negative controls on malformed VOff bounds.
-func TestSegDecodeGroupInlineCopyAndRotBoundaries(t *testing.T) {
+func verifyPageDecode(t *testing.T, cfg *Config, page []byte, want []Entry) {
+	t.Helper()
 	ls := LeafSegregated{}
-
-	verifyPageDecode := func(t *testing.T, cfg *Config, page []byte, want []Entry) {
-		t.Helper()
-		kb := make([]byte, 0, 1)
-		var gotAll []Entry
-		if err := ls.DecodeAll(cfg, page, &kb, func(k, v []byte, _ *KeyExtentRef, _ *ExtentRef) {
-			gotAll = append(gotAll, Entry{Key: bytes.Clone(k), Val: bytes.Clone(v)})
+	kb := make([]byte, 0, 1)
+	var gotAll []Entry
+	if err := ls.DecodeAll(cfg, page, &kb, func(k, v []byte, _ *KeyExtentRef, _ *ExtentRef) {
+		gotAll = append(gotAll, Entry{Key: bytes.Clone(k), Val: bytes.Clone(v)})
+	}); err != nil {
+		t.Fatalf("DecodeAll: %v", err)
+	}
+	if len(gotAll) != len(want) {
+		t.Fatalf("DecodeAll count = %d, want %d", len(gotAll), len(want))
+	}
+	var gotGroups []Entry
+	for g := 0; g < Groups(page); g++ {
+		kbGroup := make([]byte, 0, 1)
+		if err := ls.DecodeGroup(cfg, page, g, &kbGroup, func(k, v []byte, _ *KeyExtentRef, _ *ExtentRef) {
+			gotGroups = append(gotGroups, Entry{Key: bytes.Clone(k), Val: bytes.Clone(v)})
 		}); err != nil {
-			t.Fatalf("DecodeAll: %v", err)
-		}
-		if len(gotAll) != len(want) {
-			t.Fatalf("DecodeAll count = %d, want %d", len(gotAll), len(want))
-		}
-		var gotGroups []Entry
-		for g := 0; g < Groups(page); g++ {
-			kbGroup := make([]byte, 0, 1)
-			if err := ls.DecodeGroup(cfg, page, g, &kbGroup, func(k, v []byte, _ *KeyExtentRef, _ *ExtentRef) {
-				gotGroups = append(gotGroups, Entry{Key: bytes.Clone(k), Val: bytes.Clone(v)})
-			}); err != nil {
-				t.Fatalf("DecodeGroup(%d): %v", g, err)
-			}
-		}
-		if len(gotGroups) != len(want) {
-			t.Fatalf("DecodeGroup total = %d, want %d", len(gotGroups), len(want))
-		}
-		for i := range want {
-			if !bytes.Equal(gotAll[i].Key, want[i].Key) || !bytes.Equal(gotAll[i].Val, want[i].Val) {
-				t.Fatalf("DecodeAll[%d] = (%q, %q), want (%q, %q)", i, gotAll[i].Key, gotAll[i].Val, want[i].Key, want[i].Val)
-			}
-			if !bytes.Equal(gotGroups[i].Key, want[i].Key) || !bytes.Equal(gotGroups[i].Val, want[i].Val) {
-				t.Fatalf("DecodeGroup[%d] = (%q, %q), want (%q, %q)", i, gotGroups[i].Key, gotGroups[i].Val, want[i].Key, want[i].Val)
-			}
+			t.Fatalf("DecodeGroup(%d): %v", g, err)
 		}
 	}
+	if len(gotGroups) != len(want) {
+		t.Fatalf("DecodeGroup total = %d, want %d", len(gotGroups), len(want))
+	}
+	for i := range want {
+		if !bytes.Equal(gotAll[i].Key, want[i].Key) || !bytes.Equal(gotAll[i].Val, want[i].Val) {
+			t.Fatalf("DecodeAll[%d] = (%q, %q), want (%q, %q)", i, gotAll[i].Key, gotAll[i].Val, want[i].Key, want[i].Val)
+		}
+		if !bytes.Equal(gotGroups[i].Key, want[i].Key) || !bytes.Equal(gotGroups[i].Val, want[i].Val) {
+			t.Fatalf("DecodeGroup[%d] = (%q, %q), want (%q, %q)", i, gotGroups[i].Key, gotGroups[i].Val, want[i].Key, want[i].Val)
+		}
+	}
+}
+
+func TestSegDecodeGroupInlineCopyAndRotBoundaries(t *testing.T) {
+	ls := LeafSegregated{}
 
 	for _, gt := range []int{1, 8} {
 		for _, withPrefix := range []bool{false, true} {
@@ -1122,5 +1124,219 @@ func TestSegDecodeGroupInlineCopyAndRotBoundaries(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// TestValidateRelocateAndUnsortedInsertGuards pins:
+//   - segbValidate & LeafSegregated.Validate short (<4B) and >=4B head4 checks
+//     plus negative controls;
+//   - segVisitExtRefs & ivlVisitExtRefs truncated final-delta rejection paired
+//     with positive RemapExtents / ExtentRefs controls;
+//   - LeafSegregated.Insert intra-group prefix-monotonicity fast path (ns > l0,
+//     ns == l0, ns < l0, 31/32/33B word-copy boundaries) and structurally valid
+//     unsorted pages (FuzzValidatedPagesAreWriterSafe) plus rotted RestartHead guard.
+func TestValidateRelocateAndUnsortedInsertGuards(t *testing.T) {
+	cfg := &Config{PageSize: 4096, GroupTarget: 8, Checksums: true}
+	ls := LeafSegregated{}
+	li := LeafInterleaved{}
+	bs := BranchSegregated{}
+	bb := BranchBuffered{}
+
+	// 1. Short (<4B) and >=4B post-prefix separator suffixes in segbValidate (0x04 & 0x05).
+	seps := []Sep{
+		{Key: []byte("pfx/"), Ptr: 11},      // 0B suffix
+		{Key: []byte("pfx/a"), Ptr: 12},     // 1B suffix
+		{Key: []byte("pfx/ab"), Ptr: 13},    // 2B suffix
+		{Key: []byte("pfx/abc"), Ptr: 14},   // 3B suffix
+		{Key: []byte("pfx/abcd"), Ptr: 15},  // 4B suffix
+		{Key: []byte("pfx/abcde"), Ptr: 16}, // 5B suffix
+	}
+	bpage := make([]byte, cfg.PageSize)
+	if got := bs.Build(cfg, bpage, seps, 10); got != len(seps) {
+		t.Fatalf("BranchSegregated.Build = %d, want %d", got, len(seps))
+	}
+	if err := bs.Validate(cfg, bpage); err != nil {
+		t.Fatalf("BranchSegregated.Validate short suffixes: %v", err)
+	}
+	bstart := branchStart(cfg)
+	for i := range seps {
+		bad := bytes.Clone(bpage)
+		bad[bstart+head4Size*i] ^= 0x01
+		if err := bs.Validate(cfg, bad); !errors.Is(err, ErrStructure) {
+			t.Fatalf("BranchSegregated.Validate missed head4 rot at slot %d: %v", i, err)
+		}
+	}
+	bufPage := make([]byte, cfg.PageSize)
+	if got := bb.Build(cfg, bufPage, seps, 10); got != len(seps) {
+		t.Fatalf("BranchBuffered.Build = %d, want %d", got, len(seps))
+	}
+	if err := bb.Validate(cfg, bufPage); err != nil {
+		t.Fatalf("BranchBuffered.Validate short suffixes: %v", err)
+	}
+
+	// 2. LeafSegregated.Insert across ns > l0, ns == l0, ns < l0 and 31/32/33B deltas,
+	// plus short (<4B) restart suffixes in LeafSegregated.Validate.
+	var sc Scratch
+	lpage := make([]byte, cfg.PageSize)
+	seed := []Entry{
+		{Key: []byte("pfx/"), Val: []byte("v0")},
+		{Key: []byte("pfx/a_" + strings.Repeat("1", 29)), Val: []byte("v1")}, // u=31
+		{Key: []byte("pfx/a_" + strings.Repeat("1", 29) + "x"), Val: []byte("v2")},
+		{Key: []byte("pfx/b_" + strings.Repeat("2", 30)), Val: []byte("v3")}, // u=32
+		{Key: []byte("pfx/c_" + strings.Repeat("3", 31)), Val: []byte("v4")}, // u=33
+	}
+	if got := ls.Build(cfg, lpage, seed); got != len(seed) {
+		t.Fatalf("LeafSegregated.Build = %d, want %d", got, len(seed))
+	}
+	if err := ls.Validate(cfg, lpage); err != nil {
+		t.Fatalf("LeafSegregated.Validate seed: %v", err)
+	}
+	// Flip group 0's 0B-suffix RestartHead and confirm Validate rejects it.
+	_, _, lim0, heads0, _, ok := segLeafTable(cfg, lpage)
+	if !ok {
+		t.Fatal("segLeafTable failed")
+	}
+	_ = lim0
+	badHeadLeaf := bytes.Clone(lpage)
+	badHeadLeaf[heads0] ^= 0x80
+	if err := ls.Validate(cfg, badHeadLeaf); !errors.Is(err, ErrStructure) {
+		t.Fatalf("LeafSegregated.Validate missed short-suffix RestartHead rot: %v", err)
+	}
+	// Insert between entries exercising ns > l0 (pfx/a_111...x < pfx/b_0), ns == l0, and ns < l0.
+	wantModel := slices.Clone(seed)
+	for _, ins := range []Entry{
+		{Key: []byte("pfx/b_0"), Val: []byte("vb0")},
+		{Key: []byte("pfx/b_" + strings.Repeat("2", 30) + "z"), Val: []byte("vbz")},
+		{Key: []byte("pfx/d"), Val: []byte("vd")},
+	} {
+		ok, err := ls.Insert(cfg, lpage, &sc, ins, nil)
+		if err != nil || !ok {
+			t.Fatalf("LeafSegregated.Insert(%q) = (%v, %v), want (true, nil)", ins.Key, ok, err)
+		}
+		if err := ls.Validate(cfg, lpage); err != nil {
+			t.Fatalf("post-Insert(%q) Validate: %v", ins.Key, err)
+		}
+		pos, _ := slices.BinarySearchFunc(wantModel, ins, func(a, b Entry) int { return bytes.Compare(a.Key, b.Key) })
+		wantModel = slices.Insert(wantModel, pos, ins)
+		verifyPageDecode(t, cfg, lpage, wantModel)
+	}
+
+	// 3. Unsorted structurally valid LeafSegregated page (FuzzValidatedPagesAreWriterSafe)
+	// plus unvalidated RestartHead mismatch guard (ord > 0 -> errSegShape):
+	unsortedCfg := &Config{PageSize: 4096, GroupTarget: 2, Checksums: true}
+	unsorted := make([]byte, unsortedCfg.PageSize)
+	baseUnsorted := []Entry{
+		{Key: []byte("aaaa"), Val: []byte("0")},
+		{Key: []byte("aaab"), Val: []byte("1")},
+		{Key: []byte("mmmm"), Val: []byte("2")},
+		{Key: []byte("mmmn"), Val: []byte("3")},
+		{Key: []byte("zzzz"), Val: []byte("4")},
+	}
+	if got := ls.Build(unsortedCfg, unsorted, baseUnsorted); got != len(baseUnsorted) {
+		t.Fatalf("Build baseUnsorted = %d, want %d", got, len(baseUnsorted))
+	}
+	_, pU, limU, headsU, _, ok := segLeafTable(unsortedCfg, unsorted)
+	if !ok || pU != 0 {
+		t.Fatalf("segLeafTable baseUnsorted: ok=%v p=%d, want true/0", ok, pU)
+	}
+	// Swap Group 0 ("zzzz") and Group 1 ("aaaa") restarts so groups are out of order
+	// while RestartHeads match their restarts (passes Validate).
+	offU0 := segRestartOff(unsorted, limU, 0)
+	offU1 := segRestartOff(unsorted, limU, 1)
+	copy(unsorted[offU0+5:offU0+9], "zzzz")
+	putHead4(unsorted[headsU:], []byte("zzzz"))
+	copy(unsorted[offU1+5:offU1+9], "aaaa")
+	putHead4(unsorted[headsU+head4Size:], []byte("aaaa"))
+	if err := ls.Validate(unsortedCfg, unsorted); err != nil {
+		t.Fatalf("unsorted page failed Validate: %v", err)
+	}
+	for _, probe := range []string{"a", "aaaa", "aaac", "bbb", "zzzz9"} {
+		trial := bytes.Clone(unsorted)
+		ok, err := ls.Insert(unsortedCfg, trial, &sc, Entry{Key: []byte(probe), Val: []byte("x")}, nil)
+		if err != nil || !ok {
+			t.Fatalf("unsorted Insert(%q) = (%v, %v), want (true, nil)", probe, ok, err)
+		}
+		if err := ls.Validate(unsortedCfg, trial); err != nil {
+			t.Fatalf("unsorted post-Insert(%q) failed Validate: %v", probe, err)
+		}
+	}
+	// Rotted RestartHead[1] ("0000" while K_{1,0} == "mmmm" > "bbb") is refused with ErrStructure.
+	rottedHead := bytes.Clone(unsorted)
+	copy(rottedHead[offU1+5:offU1+9], "mmmm")
+	putHead4(rottedHead[headsU+head4Size:], []byte("0000"))
+	if _, err := ls.Insert(unsortedCfg, rottedHead, &sc, Entry{Key: []byte("bbb"), Val: []byte("x")}, nil); !errors.Is(err, ErrStructure) {
+		t.Fatalf("Insert on rotted RestartHead = %v, want ErrStructure", err)
+	}
+
+	// 4. segVisitExtRefs & ivlVisitExtRefs positive and truncated-final-delta negative controls.
+	ve1 := ExtentRef{Page: 41, Len: 8192}
+	ve2 := ExtentRef{Page: 77, Len: 8192}
+	extEntries := []Entry{
+		{Key: []byte("ext/0"), ValExt: &ve1},
+		{Key: []byte("ext/1"), Val: []byte("inline")},
+		{Key: []byte("ext/2"), ValExt: &ve2},
+	}
+	segExtPage := make([]byte, cfg.PageSize)
+	if got := ls.Build(cfg, segExtPage, extEntries); got != 3 {
+		t.Fatalf("segExt Build = %d, want 3", got)
+	}
+	var gotSegPages []UnitID
+	if err := ls.ExtentRefs(cfg, segExtPage, func(KeyExtentRef) {}, func(r ExtentRef) { gotSegPages = append(gotSegPages, r.Page) }); err != nil {
+		t.Fatalf("seg ExtentRefs: %v", err)
+	}
+	if !slices.Equal(gotSegPages, []UnitID{41, 77}) {
+		t.Fatalf("seg ExtentRefs = %v, want [41 77]", gotSegPages)
+	}
+	if n, err := ls.RemapExtents(cfg, segExtPage, func(id UnitID) (UnitID, bool) { return id + 100, id == 77 }); err != nil || n != 1 {
+		t.Fatalf("seg RemapExtents = (%d, %v), want (1, nil)", n, err)
+	}
+	// Corrupt final delta's u on segExtPage so 7+u > len(rem) and verify errSegEntry.
+	_, _, limE, _, _, _ := segLeafTable(cfg, segExtPage)
+	offE := segRestartOff(segExtPage, limE, 0)
+	klE := int(le.Uint16(segExtPage[offE+1:]))
+	d1E := offE + 5 + klE
+	u1E := int(le.Uint16(segExtPage[d1E+3:]))
+	d2E := d1E + 7 + u1E
+	badSegExt := bytes.Clone(segExtPage)
+	le.PutUint16(badSegExt[d2E+3:], uint16(limE))
+	if err := ls.ExtentRefs(cfg, badSegExt, func(KeyExtentRef) {}, func(ExtentRef) {}); !errors.Is(err, ErrStructure) {
+		t.Fatalf("seg ExtentRefs(truncated final delta) = %v, want ErrStructure", err)
+	}
+	// Also test delta value-offset overlapping predecessor's ValExt reference
+	// (dvo - prevVOff == valExtSize - 1 < prevRefs) in LeafSegregated.Validate.
+	badDeltaRefs := bytes.Clone(segExtPage)
+	voff0E := le.Uint16(badDeltaRefs[offE+3:])
+	le.PutUint16(badDeltaRefs[d1E+5:], voff0E+valExtSize-1)
+	if err := ls.Validate(cfg, badDeltaRefs); !errors.Is(err, ErrStructure) {
+		t.Fatalf("LeafSegregated.Validate(delta dvo-prevVOff < prevRefs) = %v, want ErrStructure", err)
+	}
+
+	ivlExtPage := make([]byte, cfg.PageSize)
+	if got := li.Build(cfg, ivlExtPage, extEntries); got != 3 {
+		t.Fatalf("ivlExt Build = %d, want 3", got)
+	}
+	var gotIvlPages []UnitID
+	if err := li.ExtentRefs(cfg, ivlExtPage, func(KeyExtentRef) {}, func(r ExtentRef) { gotIvlPages = append(gotIvlPages, r.Page) }); err != nil {
+		t.Fatalf("ivl ExtentRefs: %v", err)
+	}
+	if !slices.Equal(gotIvlPages, []UnitID{41, 77}) {
+		t.Fatalf("ivl ExtentRefs = %v, want [41 77]", gotIvlPages)
+	}
+	if n, err := li.RemapExtents(cfg, ivlExtPage, func(id UnitID) (UnitID, bool) { return id + 200, id == 41 }); err != nil || n != 1 {
+		t.Fatalf("ivl RemapExtents = (%d, %v), want (1, nil)", n, err)
+	}
+	_, limI, _ := leafTable(cfg, ivlExtPage)
+	ceI := cfg.contentEnd()
+	offI := int(le.Uint16(ivlExtPage[ceI-restartSize:]))
+	klI := int(le.Uint16(ivlExtPage[offI+1:]))
+	vlI := int(le.Uint32(ivlExtPage[offI+3:]))
+	d1I := offI + 7 + klI + vlI
+	u1I := int(le.Uint16(ivlExtPage[d1I+3:]))
+	dvl1I := int(le.Uint32(ivlExtPage[d1I+5:]))
+	d2I := d1I + 9 + u1I + dvl1I
+	badIvlExt := bytes.Clone(ivlExtPage)
+	le.PutUint16(badIvlExt[d2I+3:], uint16(limI))
+	if err := li.ExtentRefs(cfg, badIvlExt, func(KeyExtentRef) {}, func(ExtentRef) {}); !errors.Is(err, ErrStructure) {
+		t.Fatalf("ivl ExtentRefs(truncated final delta) = %v, want ErrStructure", err)
 	}
 }

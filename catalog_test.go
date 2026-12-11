@@ -1430,3 +1430,151 @@ func TestPropCatalogStatefulDifferential(t *testing.T) {
 		}
 	})
 }
+
+func assertTxBackingTailsZeroed(t *testing.T, where string, tx *Tx) {
+	t.Helper()
+	for i, s := range tx.dropped[len(tx.dropped):cap(tx.dropped)] {
+		if s != "" {
+			t.Fatalf("%s: tx.dropped[%d] past len = %q, want empty", where, len(tx.dropped)+i, s)
+		}
+	}
+	for i, s := range tx.created[len(tx.created):cap(tx.created)] {
+		if s != "" {
+			t.Fatalf("%s: tx.created[%d] past len = %q, want empty", where, len(tx.created)+i, s)
+		}
+	}
+	for i, kv := range tx.folded[len(tx.folded):cap(tx.folded)] {
+		if kv != (catNamedEntry{}) {
+			t.Fatalf("%s: tx.folded[%d] past len = %+v, want zero", where, len(tx.folded)+i, kv)
+		}
+	}
+	for i, kv := range tx.catBatch[len(tx.catBatch):cap(tx.catBatch)] {
+		if kv != (catNamedEntry{}) {
+			t.Fatalf("%s: tx.catBatch[%d] past len = %+v, want zero", where, len(tx.catBatch)+i, kv)
+		}
+	}
+	for i, s := range tx.snapNames[len(tx.snapNames):cap(tx.snapNames)] {
+		if s != "" {
+			t.Fatalf("%s: tx.snapNames[%d] past len = %q, want empty", where, len(tx.snapNames)+i, s)
+		}
+	}
+}
+
+func TestCatalogTxSliceTailZeroedAcrossReleaseAndRestore(t *testing.T) {
+	const nTrees = 96
+	db, err := Create("", Options{Memory: true, MaxSize: 128 << 20}, func(tx *Tx) error {
+		for i := 0; i < nTrees; i++ {
+			tr, err := tx.CreateTree(fmt.Sprintf("tz-%03d", i), TreeConfig{Leaf: LeafSegregated, Branch: BranchSegregated})
+			if err != nil {
+				return err
+			}
+			if err := tr.Put([]byte("k"), []byte("v")); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+
+	// Run a 40-tree Update now that db.cat is in Tier-2 CHAMP mode (m.Len() == 96)
+	// so advanceCatalog populates tx.catBatch to high capacity as well.
+	if err := db.Update(context.Background(), func(tx *Tx) error {
+		for i := 0; i < 40; i++ {
+			tr, err := tx.Tree(fmt.Sprintf("tz-%03d", i))
+			if err != nil {
+				return err
+			}
+			if err := tr.Put([]byte("k"), []byte("v1")); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if !freshHandles {
+		assertTxBackingTailsZeroed(t, "post-40tree-Update writeTx", db.writeTx)
+		if cap(db.writeTx.folded) < nTrees || cap(db.writeTx.catBatch) < 40 {
+			t.Fatalf("expected writeTx folded/catBatch cap >= (%d, 40), got (%d, %d)", nTrees, cap(db.writeTx.folded), cap(db.writeTx.catBatch))
+		}
+	}
+
+	// Small update after large Create exercises O(len) clearing on high-capacity slices,
+	// plus snap() shrink (opening 6 trees then 1 tree) and restore() truncation of created/dropped.
+	errAbort := errors.New("abort-inner")
+	var observed *Tx
+	err = db.Update(context.Background(), func(tx *Tx) error {
+		observed = tx
+		for i := 0; i < 6; i++ {
+			if _, err := tx.Tree(fmt.Sprintf("tz-%03d", i)); err != nil {
+				return err
+			}
+		}
+		sp0 := tx.snap()
+		if len(tx.snapNames) != 6 {
+			return fmt.Errorf("snap0 len = %d, want 6", len(tx.snapNames))
+		}
+		// Simulate deferred-registry created + dropped growth followed by savepoint restore
+		// and a smaller snap() so all 5 slice tails shrink before release().
+		tx.created = append(tx.created, "eph-1", "eph-2", "eph-3")
+		tx.dropped = append(tx.dropped, "tz-090", "tz-091")
+		tx.restore(sp0)
+		assertTxBackingTailsZeroed(t, "post-restore", tx)
+		for i := 1; i < 6; i++ {
+			tx.discard(fmt.Sprintf("tz-%03d", i))
+		}
+		_ = tx.snap()
+		if len(tx.snapNames) != 1 {
+			return fmt.Errorf("snap1 len = %d, want 1", len(tx.snapNames))
+		}
+		assertTxBackingTailsZeroed(t, "post-shrunk-snap", tx)
+		tr0, err := tx.Tree("tz-000")
+		if err != nil {
+			return err
+		}
+		if err := tr0.Put([]byte("k2"), []byte("v2")); err != nil {
+			return err
+		}
+		return errAbort
+	})
+	if !errors.Is(err, errAbort) {
+		t.Fatalf("Update err = %v, want errAbort", err)
+	}
+	assertTxBackingTailsZeroed(t, "post-abort-release", observed)
+
+	// Commit a 2-tree update so advanceCatalog exercises tx.catBatch reuse on a shrunk delta.
+	if err := db.Update(context.Background(), func(tx *Tx) error {
+		observed = tx
+		for _, name := range []string{"tz-000", "tz-001"} {
+			tr, err := tx.Tree(name)
+			if err != nil {
+				return err
+			}
+			if err := tr.Put([]byte("k"), []byte("v-updated")); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	assertTxBackingTailsZeroed(t, "post-2tree-commit", observed)
+
+	// Directly exercise advanceCatalog's CAS-retry pre-clear when tx.catBatch
+	// already carries entries from an earlier CAS attempt that shrank on retry.
+	curCat := db.cat.Load()
+	retryTx := &Tx{db: db, seq: curCat.seq}
+	var dummyEnt, changedEnt catEntry
+	changedEnt.rec.Root = 999999
+	retryTx.catBatch = []catNamedEntry{{name: "stale-a", ent: dummyEnt}, {name: "stale-b", ent: dummyEnt}, {name: "stale-c", ent: dummyEnt}}
+	retryTx.folded = []catNamedEntry{{name: "tz-000", ent: changedEnt}}
+	db.advanceCatalog(retryTx, curCat.seq+100)
+	if len(retryTx.catBatch) != 1 {
+		t.Fatalf("retryTx.catBatch len = %d, want 1", len(retryTx.catBatch))
+	}
+	assertTxBackingTailsZeroed(t, "post-advanceCatalog-retry", retryTx)
+}

@@ -716,6 +716,47 @@ func TestCursorRoutingFenceSeek(t *testing.T) {
 			if !c2.SeekGE(keys[firstIdx]) || pr.total != 0 || c2.fenceState != fenceArmed {
 				t.Fatalf("post-rearm cross-group seek: valid=%v reads=%d state=%d", c2.Valid(), pr.total, c2.fenceState)
 			}
+			// Also verify First(), Last(), cross-group Next() (nextSlow), and cross-group Prev() (prevSlow)
+			// each re-arm fenceMiss = 0 after 2 uncorrelated misses!
+			disarm := func() {
+				if !c2.SeekGE(keys[0]) || !c2.SeekGE(keys[nKeys/2]) || !c2.SeekGE(keys[nKeys-1]) || c2.fenceMiss != 2 {
+					t.Fatalf("disarm helper failed: fenceMiss=%d err=%v", c2.fenceMiss, c2.Err())
+				}
+			}
+			disarm()
+			if !c2.First() || c2.fenceMiss != 0 {
+				t.Fatalf("First did not reset fenceMiss: valid=%v fenceMiss=%d", c2.Valid(), c2.fenceMiss)
+			}
+			disarm()
+			if !c2.Last() || c2.fenceMiss != 0 {
+				t.Fatalf("Last did not reset fenceMiss: valid=%v fenceMiss=%d", c2.Valid(), c2.fenceMiss)
+			}
+			disarm()
+			// Seek to keys[firstIdx] while disarmed (stays fenceMiss == 2), then step Next() across group 0 -> 1.
+			if !c2.SeekGE(keys[firstIdx]) || c2.fenceMiss != 2 {
+				t.Fatalf("expected fenceMiss=2 after 3rd uncorrelated seek, got %d", c2.fenceMiss)
+			}
+			for c2.grp == 0 {
+				if !c2.Next() {
+					t.Fatalf("Next across group 0->1 failed: %v", c2.Err())
+				}
+			}
+			if c2.fenceMiss != 0 {
+				t.Fatalf("cross-group Next did not reset fenceMiss: got %d", c2.fenceMiss)
+			}
+			disarm()
+			if !c2.SeekGE(keys[lastIdx]) || c2.fenceMiss != 2 {
+				t.Fatalf("expected fenceMiss=2 after uncorrelated seek to lastIdx, got %d", c2.fenceMiss)
+			}
+			startGrp := c2.grp
+			for c2.grp == startGrp {
+				if !c2.Prev() {
+					t.Fatalf("Prev across group boundary failed: %v", c2.Err())
+				}
+			}
+			if c2.fenceMiss != 0 {
+				t.Fatalf("cross-group Prev did not reset fenceMiss: got %d", c2.fenceMiss)
+			}
 
 			// Widened multi-group window (c.win > 1) after forward Next() steps:
 			// verify Tier 1 SeekGE/SeekLT across group boundaries inside c.ents and
@@ -824,6 +865,22 @@ func TestCursorRoutingFenceSeek(t *testing.T) {
 		}
 		if c.probeInLeafFence(keys[n/2]) || c.fenceState != fenceDisarmed {
 			t.Fatalf("overflow cursor probeInLeafFence did not disarm: fenceState=%d, want %d", c.fenceState, fenceDisarmed)
+		}
+		// Corrupt a root overflow separator's KeyExt page and verify descendSeek
+		// aborts immediately at the branch on c.t.tcErr without binding a child leaf.
+		var kb []byte
+		corruptedSep := false
+		if err := (node.BranchSegregated{}).DecodeAll(&cfg, mp.arenaAt(wt.Root()), &kb, func(s node.Sep) {
+			if s.KeyExt != nil && !corruptedSep {
+				mp.arenaAt(s.KeyExt.Page)[0] = 0x7f
+				corruptedSep = true
+			}
+		}); err != nil || !corruptedSep {
+			t.Fatalf("root DecodeAll: err=%v corruptedSep=%v", err, corruptedSep)
+		}
+		cBad := rd.Cursor()
+		if cBad.SeekGE(pfx) || cBad.Err() == nil || cBad.leafPage != nil {
+			t.Fatalf("SeekGE over corrupt separator extent: valid=%v err=%v leafBound=%v", cBad.Valid(), cBad.Err(), cBad.leafPage != nil)
 		}
 	})
 }

@@ -154,49 +154,53 @@ func (l LeafSegregated) Validate(c *Config, page []byte) error {
 		return nil
 	}
 	content := page[:lim:lim]
+	meta := page[lim : lim+restartSize*nR]
+	heads := page[headsBase : headsBase+head4Size*nR]
 	pos, total, totalExts := cs, 0, 0
 	vb := vbase(page)
-	maxOvfP := max(0, c.inlineT()-head4Size)
-	prevVOff, prevRefs, first := 0, 0, true
-	value := func(flags byte, voff int) bool {
-		if voff < vb || voff > lim {
-			return false
-		}
-		if first {
-			first = false
-			if voff != vb {
-				return false
-			}
-		} else if voff < prevVOff || voff-prevVOff < prevRefs {
-			return false
-		}
-		prevVOff, prevRefs = voff, refSize(flags)
-		totalExts += b2i(flags&entryKeyExt != 0) + b2i(flags&entryValExt != 0)
-		return true
+	if vb < cs || vb > lim {
+		return errSegShape
 	}
+	maxOvfP := max(0, c.inlineT()-head4Size)
+	prevVOff, prevRefs := 0, 0
 	for j := 0; j < nR; j++ {
-		off, cnt := segRestartOff(page, lim, j), segRestartCnt(page, lim, j)
-		if off != pos || cnt == 0 || page[lim+restartSize*j+3] != 0 {
+		m := meta[restartSize*j : restartSize*(j+1)]
+		off, cnt := int(le.Uint16(m[0:2])), int(m[2])
+		if off != pos || cnt == 0 || m[3] != 0 {
 			return errSegShape
 		}
 		if pos+5 > lim {
 			return errSegEntry
 		}
-		flags := content[pos]
-		kl := int(le.Uint16(content[pos+1:]))
-		voff := int(le.Uint16(content[pos+3:]))
+		rh := content[pos : pos+5]
+		flags := rh[0]
+		kl := int(le.Uint16(rh[1:3]))
+		voff := int(le.Uint16(rh[3:5]))
 		if flags&entryKeyExt != 0 {
 			if cnt != 1 || p > maxOvfP || kl < head4Size || !within(voff, keyExtSize, cs, lim) || getKeyExt(content[voff:]).Len <= uint32(c.inlineT()) {
 				return errSegShape // an overflow restart is a singleton, its key past the threshold and head4 exact
 			}
 		}
-		if !value(flags, voff) {
+		if j == 0 {
+			if voff != vb {
+				return errSegShape
+			}
+		} else if voff > lim || voff-prevVOff < prevRefs {
 			return errSegShape
 		}
+		prevVOff, prevRefs = voff, refSize(flags)
+		totalExts += b2i(flags&entryKeyExt != 0) + b2i(flags&entryValExt != 0)
 		if pos+5+kl > lim {
 			return errSegEntry
 		}
-		if getHead4(page[headsBase+head4Size*j:]) != head4(content[pos+5:pos+5+kl]) {
+		rk := content[pos+5 : pos+5+kl]
+		var want uint32
+		if kl >= 4 {
+			want = be.Uint32(rk)
+		} else {
+			want = head4(rk)
+		}
+		if le.Uint32(heads[head4Size*j:]) != want {
 			return errSegShape
 		}
 		pos += 5 + kl
@@ -205,12 +209,20 @@ func (l LeafSegregated) Validate(c *Config, page []byte) error {
 			if pos+7 > lim {
 				return errSegEntry
 			}
-			dflags := content[pos]
-			sh := int(le.Uint16(content[pos+1:]))
-			u := int(le.Uint16(content[pos+3:]))
-			dvo := int(le.Uint16(content[pos+5:]))
-			if sh > keyLen || dflags&entryKeyExt != 0 || !value(dflags, dvo) {
+			hdr := content[pos : pos+7]
+			dflags := hdr[0]
+			sh := int(le.Uint16(hdr[1:3]))
+			u := int(le.Uint16(hdr[3:5]))
+			dvo := int(le.Uint16(hdr[5:7]))
+			if sh > keyLen || dflags&entryKeyExt != 0 || dvo > lim || dvo-prevVOff < prevRefs {
 				return errSegShape
+			}
+			prevVOff = dvo
+			if dflags&entryValExt != 0 {
+				prevRefs = valExtSize
+				totalExts++
+			} else {
+				prevRefs = 0
 			}
 			pos += 7 + u
 			if pos > lim {
@@ -286,35 +298,66 @@ func segbValidate(c *Config, page []byte, headStride int) error {
 	if !ok {
 		return errSegbLayout
 	}
+	dir := page[dirBase : dirBase+2*(n+1)]
 	// The sentinel is never marked: the splice reads it raw as the
 	// heap's extent.
-	if le.Uint16(page[dirBase+2*n:])&ovfMark != 0 {
+	if le.Uint16(dir[2*n:])&ovfMark != 0 {
 		return errSegbShape
 	}
-	bs := branchStart(c)
+	heap := page[hb : hb+heapEnd]
 	maxOvfP := max(0, c.inlineT()-headStride)
-	prev := 0
-	for i := 0; i < n; i++ {
-		off, end, ovf, ok := segbSpanAt(page, dirBase, i, heapEnd)
-		if !ok {
-			return errSegbSpan
-		}
-		if off < prev {
-			return errSegbShape
-		}
-		sufEnd := end
-		if ovf {
-			sufEnd -= keyExtSize
-			if p > maxOvfP || sufEnd-off < headStride {
+	raw := int(le.Uint16(dir[0:2]))
+	if headStride > 0 {
+		bs := branchStart(c)
+		heads := page[bs : bs+head4Size*n]
+		for i := 0; i < n; i++ {
+			off, ovf := raw&^ovfMark, raw&ovfMark != 0
+			nextRaw := int(le.Uint16(dir[2*i+2:]))
+			end := nextRaw &^ ovfMark
+			if off > end || end > heapEnd {
+				return errSegbSpan
+			}
+			sufEnd := end
+			if ovf {
+				if end-off < keyExtSize {
+					return errSegbSpan
+				}
+				sufEnd = end - keyExtSize
+				if p > maxOvfP || sufEnd-off < head4Size {
+					return errSegbShape
+				}
+			}
+			var want uint32
+			if sufEnd-off >= 4 {
+				want = be.Uint32(heap[off:])
+			} else {
+				want = head4(heap[off:sufEnd])
+			}
+			if le.Uint32(heads[head4Size*i:]) != want {
 				return errSegbShape
 			}
+			raw = nextRaw
 		}
-		if headStride > 0 && getHead4(page[bs+head4Size*i:]) != head4(page[hb+off:hb+sufEnd]) {
-			return errSegbShape
+	} else {
+		for i := 0; i < n; i++ {
+			off, ovf := raw&^ovfMark, raw&ovfMark != 0
+			nextRaw := int(le.Uint16(dir[2*i+2:]))
+			end := nextRaw &^ ovfMark
+			if off > end || end > heapEnd {
+				return errSegbSpan
+			}
+			if ovf {
+				if end-off < keyExtSize {
+					return errSegbSpan
+				}
+				if p > maxOvfP {
+					return errSegbShape
+				}
+			}
+			raw = nextRaw
 		}
-		prev = end
 	}
-	if prev > heapEnd || pageDataEnd(page) != hb+heapEnd {
+	if pageDataEnd(page) != hb+heapEnd {
 		return errSegbShape
 	}
 	return nil
