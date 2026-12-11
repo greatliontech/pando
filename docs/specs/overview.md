@@ -7,6 +7,8 @@
 - **Versioned database storage:** multi-version concurrency control over fixed-width trailing version suffixes (`SuffixWidth: 13`), anchored sync durability paired with an external WAL, parallel disjoint-scope batch commits (`UpdateScoped`), fast interior-fanout range cardinality estimation (`EstimateSpan`), per-page suffix-bound subtree skipping (`SetSuffixBounds`), and B-epsilon buffered secondary index trees.
 - **Shared multi-process local state:** daemon and CLI processes sharing one local store under `Options.CrossProcess` (`1 writer + N readers`, `every-commit` durability), atomic first-opener initialization via `OpenOrCreate`, transaction sequence inspection via `Tx.Seq`, and cross-process commit wakeups via `DB.WaitCommit` — imposing zero memory, atomic, or sidecar cost on single-process stores.
 
+> **Pre-v1 stability notice:** Prior to `v1.0.0`, Go APIs and the on-disk file format may undergo breaking changes without automatic in-place migration; incompatible format versions fail closed at `Open` with an unrecognized-format-version error (not `ErrCorrupt`). Do not rely on `v0.x` stores for irreplaceable data without external backups and pinned module versions.
+
 ## How to read these specs
 
 The settled contract is split across `docs/specs/*.md`. Each spec states its scope, defines its terminology, and declares falsifiable `REQ-*` clauses.

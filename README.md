@@ -7,6 +7,9 @@
 
 Named for the quaking-aspen grove that is one clonal organism — many named trees, one shared root.
 
+> [!WARNING]
+> **Pre-v1 software (`v0.x`):** `pando` is under active development prior to `v1.0.0`. Breaking API and on-disk file-format changes may occur between `v0.x` releases without automatic in-place migration, and bugs or incompatible format upgrades can cause data loss or prevent older database files from opening (unrecognized format versions are rejected at `Open`). Exercise caution, keep backups, and pin exact versions before using `pando` with important data.
+
 ## Features
 
 - **Multi-tree atomic commits:** Store multiple named ordered trees in a single database file. Every transaction commits changes across all touched trees in one atomic root swap.
