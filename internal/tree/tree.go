@@ -139,18 +139,18 @@ type Tree struct {
 	// and probes outside [hintLo, hintHi) skip the leaf search altogether.
 	// Disarmed if either bounding separator is an overflow form
 	// (KeyExt != nil) or fails SepAt.
-	hintBounds     bool
-	hintHasLo      bool
-	hintHasHi      bool
-	hintFenceState uint8
-	hintLoIdx      int32
-	hintHiIdx      int32
-	hintLoID       node.UnitID
-	hintHiID       node.UnitID
-	hintLo, hintHi []byte
-	quiescentGen   uint64 // matches gen on read-only views when root quiescence is cached
-	quiescent      bool
-	chainSink      func(sid node.UnitID, sb []byte) bool
+	hintBounds      bool
+	hintHasLo       bool
+	hintHasHi       bool
+	hintFenceState  uint8
+	hintLoIdx       int32
+	hintHiIdx       int32
+	hintLoID        node.UnitID
+	hintHiID        node.UnitID
+	hintLo, hintHi  []byte
+	quiescentGen    uint64 // matches gen on read-only views when root quiescence is cached
+	quiescent       bool
+	chainSink       func(sid node.UnitID, sb []byte) bool
 	judgedIDs       []node.UnitID
 	judgedChainSink func(sid node.UnitID, sb []byte) bool
 

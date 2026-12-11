@@ -188,6 +188,7 @@ var (
 // right-padded with zero bytes. For any two byte slices a and b:
 //   - head4(a) < head4(b) implies bytes.Compare(a, b) < 0
 //   - head4(a) > head4(b) implies bytes.Compare(a, b) > 0
+//
 // Only head4(a) == head4(b) requires full byte comparison.
 func head4(b []byte) uint32 {
 	switch len(b) {
