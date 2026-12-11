@@ -1412,3 +1412,95 @@ func BenchmarkScrubRecords(b *testing.B) {
 		runCase(b, rd, false)
 	})
 }
+
+//gofresh:pure
+func BenchmarkCursorPrefixAndBounds(b *testing.B) {
+	for _, lc := range []struct {
+		name   string
+		leaf   Leaf
+		branch Branch
+	}{
+		{"ivl-plain", node.LeafInterleaved{}, node.BranchPlain{}},
+		{"seg-segb", node.LeafSegregated{}, node.BranchSegregated{}},
+		{"ivl-buf", node.LeafInterleaved{}, node.BranchBuffered{}},
+	} {
+		b.Run(lc.name, func(b *testing.B) {
+			cfg := node.Config{PageSize: 4096, GroupTarget: 16, Checksums: true, BufferFence: true, SpillDepth: 1}
+			m := newBenchMemPager()
+			tr := NewWriter(cfg, lc.leaf, lc.branch, 0, m, nil)
+			for p := 0; p < 100; p++ {
+				for i := 0; i < 64; i++ {
+					k := []byte(fmt.Sprintf("tenant/%04d/row/%04d", p, i))
+					if err := tr.Put(k, []byte("value-payload-0123456789abcdef")); err != nil {
+						b.Fatal(err)
+					}
+				}
+			}
+			m.commitAll()
+			rd := NewReader(cfg, lc.leaf, lc.branch, tr.Root(), m)
+			prefix := []byte("tenant/0042/")
+			lo := []byte("tenant/0042/row/0000")
+			hi := []byte("tenant/0042/row/0064")
+
+			b.Run("SetPrefix", func(b *testing.B) {
+				c := rd.Cursor()
+				c.SetPrefix(prefix)
+				for ok := c.First(); ok; ok = c.Next() {
+					_ = c.Key()
+				}
+				b.ReportAllocs()
+				for b.Loop() {
+					c.SetPrefix(prefix)
+					n := 0
+					for ok := c.First(); ok; ok = c.Next() {
+						n += len(c.Key())
+					}
+					if n == 0 || c.Err() != nil {
+						b.Fatalf("n=%d err=%v", n, c.Err())
+					}
+				}
+			})
+
+			b.Run("SetBounds", func(b *testing.B) {
+				c := rd.Cursor()
+				c.SetBounds(lo, hi)
+				for ok := c.First(); ok; ok = c.Next() {
+					_ = c.Key()
+				}
+				b.ReportAllocs()
+				for b.Loop() {
+					c.SetBounds(lo, hi)
+					n := 0
+					for ok := c.First(); ok; ok = c.Next() {
+						n += len(c.Key())
+					}
+					if n == 0 || c.Err() != nil {
+						b.Fatalf("n=%d err=%v", n, c.Err())
+					}
+				}
+			})
+
+			b.Run("ManualSeekAndCompare", func(b *testing.B) {
+				c := rd.Cursor()
+				if !c.SeekGE(prefix) {
+					b.Fatal("warmup SeekGE missed")
+				}
+				b.ReportAllocs()
+				for b.Loop() {
+					end, hasEnd := AppendPrefixEnd(nil, prefix)
+					n := 0
+					for ok := c.SeekGE(prefix); ok; ok = c.Next() {
+						k := c.Key()
+						if hasEnd && bytes.Compare(k, end) >= 0 {
+							break
+						}
+						n += len(k)
+					}
+					if n == 0 || c.Err() != nil {
+						b.Fatalf("n=%d err=%v", n, c.Err())
+					}
+				}
+			})
+		})
+	}
+}

@@ -52,10 +52,12 @@ type Cursor struct {
 	kbuf         []byte
 	plainKbuf    []byte // plain-cursor kbuf backing array retained across mc switches
 	idx          int
-	plainWin     int // len(ents)-1 when valid && !sfxOn && mc == nil, else 0
+	plainWin     int // in-bounds inline step ceiling when valid && !sfxOn && mc == nil, else 0
 	valid        bool
 	sfxOn        bool
 	sfxEmpty     bool
+	boundsOn     bool
+	boundsEmpty  bool
 	err          error
 	logBuf       []byte // NextLogical's copy of the current key
 	decodeFailed bool
@@ -87,6 +89,7 @@ type Cursor struct {
 	mc     *mergeCursor
 	mcPool *mergeCursor
 	sfx    *suffixFilter
+	bounds *keyBounds
 }
 
 const (
@@ -148,6 +151,7 @@ func (c *Cursor) attachMC(t *Tree) {
 	}
 	c.mcPool.reset(t)
 	c.mcPool.sfx = c.sfx
+	c.mcPool.bounds = c.bounds
 	c.mc = c.mcPool
 }
 
@@ -217,9 +221,12 @@ func (c *Cursor) Reset(t *Tree) {
 	c.grp, c.win, c.nGrps, c.fwdRun = 0, 0, 0, 0
 	c.ents = c.ents[:0]
 	c.idx, c.plainWin = 0, 0
-	c.valid, c.sfxOn, c.sfxEmpty, c.err = false, false, false, nil
+	c.valid, c.sfxOn, c.sfxEmpty, c.boundsOn, c.boundsEmpty, c.err = false, false, false, false, false, nil
 	if c.sfx != nil {
 		c.sfx.clear()
+	}
+	if c.bounds != nil {
+		c.bounds.clear()
 	}
 	if t.bb != nil {
 		if t.w == nil && t.quiescentGen == t.gen {
@@ -258,9 +265,12 @@ func (c *Cursor) ReleasePages() {
 	c.kidLv = nil
 	c.t = nil
 	c.idx, c.plainWin = 0, 0
-	c.valid, c.sfxOn, c.sfxEmpty, c.err = false, false, false, nil
+	c.valid, c.sfxOn, c.sfxEmpty, c.boundsOn, c.boundsEmpty, c.err = false, false, false, false, false, nil
 	if c.sfx != nil {
 		c.sfx.clear()
+	}
+	if c.bounds != nil {
+		c.bounds.clear()
 	}
 	if c.mcPool != nil {
 		c.mcPool.releasePages()
@@ -665,6 +675,9 @@ func (c *Cursor) searchEnts(probe []byte) int {
 
 // First positions at the tree's smallest key.
 func (c *Cursor) First() bool {
+	if c.boundsOn && !c.boundsEmpty && c.bounds.hasLo {
+		return c.SeekGE(c.bounds.lo)
+	}
 	var rootB []byte
 	var rootIsLeaf bool
 	if c.bufMode != bufModePlain {
@@ -684,7 +697,7 @@ func (c *Cursor) First() bool {
 	}
 	c.reset()
 	c.fenceMiss = 0
-	if c.sfxEmpty {
+	if c.sfxEmpty || c.boundsEmpty {
 		return c.checkEmptySuffixRoot(rootB, rootIsLeaf)
 	}
 	if c.t.root == 0 {
@@ -705,6 +718,9 @@ func (c *Cursor) First() bool {
 
 // Last positions at the tree's greatest key.
 func (c *Cursor) Last() bool {
+	if c.boundsOn && !c.boundsEmpty && c.bounds.hasHi {
+		return c.SeekLT(c.bounds.hi)
+	}
 	var rootB []byte
 	var rootIsLeaf bool
 	if c.bufMode != bufModePlain {
@@ -724,7 +740,7 @@ func (c *Cursor) Last() bool {
 	}
 	c.reset()
 	c.fenceMiss = 0
-	if c.sfxEmpty {
+	if c.sfxEmpty || c.boundsEmpty {
 		return c.checkEmptySuffixRoot(rootB, rootIsLeaf)
 	}
 	if c.t.root == 0 {
@@ -762,9 +778,18 @@ func (c *Cursor) SeekGE(probe []byte) bool {
 	if !c.live() {
 		return false
 	}
-	if c.sfxEmpty {
+	if c.sfxEmpty || c.boundsEmpty {
 		c.reset()
 		return c.checkEmptySuffixRoot(rootB, rootIsLeaf)
+	}
+	if c.boundsOn {
+		if c.bounds.hasLo && bytes.Compare(probe, c.bounds.lo) < 0 {
+			probe = c.bounds.lo
+		}
+		if c.bounds.hasHi && bytes.Compare(probe, c.bounds.hi) >= 0 {
+			c.reset()
+			return c.checkEmptySuffixRoot(rootB, rootIsLeaf)
+		}
 	}
 	if c.t.root == 0 {
 		c.reset()
@@ -858,9 +883,18 @@ func (c *Cursor) SeekLT(probe []byte) bool {
 	if !c.live() {
 		return false
 	}
-	if c.sfxEmpty {
+	if c.sfxEmpty || c.boundsEmpty {
 		c.reset()
 		return c.checkEmptySuffixRoot(rootB, rootIsLeaf)
+	}
+	if c.boundsOn {
+		if c.bounds.hasHi && bytes.Compare(probe, c.bounds.hi) > 0 {
+			probe = c.bounds.hi
+		}
+		if len(probe) == 0 || (c.bounds.hasLo && bytes.Compare(probe, c.bounds.lo) <= 0) {
+			c.reset()
+			return c.checkEmptySuffixRoot(rootB, rootIsLeaf)
+		}
 	}
 	if c.t.root == 0 {
 		c.reset()
@@ -1001,6 +1035,9 @@ func (c *Cursor) settleForward(i int) bool {
 		}
 		i = 0
 	}
+	if c.boundsOn {
+		return c.settleForwardBounded(i)
+	}
 	c.idx, c.valid, c.plainWin = i, true, len(c.ents)-1
 	return true
 }
@@ -1021,6 +1058,9 @@ func (c *Cursor) settleBackward(i int) bool {
 			return false
 		}
 		i = len(c.ents) - 1
+	}
+	if c.boundsOn {
+		return c.settleBackwardBounded(i)
 	}
 	c.idx, c.valid, c.plainWin = i, true, len(c.ents)-1
 	return true
@@ -1097,6 +1137,10 @@ func (c *Cursor) NextLogical() bool {
 					return false
 				}
 				if !c.sfxOn || !node.SameLogicalKey(c.logBuf, c.Key(), w) {
+					if bytes.Compare(c.Key(), c.logBuf) <= 0 {
+						c.fail(errCorruptSeekOrder)
+						return false
+					}
 					return true
 				}
 				c.invalidate()

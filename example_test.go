@@ -50,13 +50,9 @@ func ExampleOpenOrCreate() {
 		if err != nil {
 			return err
 		}
-		prefix := []byte("user:")
-		end := pando.PrefixEnd(prefix)
 		c := users.Cursor()
-		for ok := c.SeekGE(prefix); ok; ok = c.Next() {
-			if end != nil && bytes.Compare(c.Key(), end) >= 0 {
-				break
-			}
+		c.SetPrefix([]byte("user:"))
+		for ok := c.First(); ok; ok = c.Next() {
 			val, err := c.Value()
 			if err != nil {
 				return err
@@ -281,6 +277,44 @@ func ExampleCursor_SetSuffixBounds() {
 	// Output:
 	// a@10
 	// b@15
+}
+
+func ExampleCursor_SetBounds() {
+	db, err := pando.Create("", pando.Options{Memory: true}, func(tx *pando.Tx) error {
+		tr, err := tx.CreateTree("events", pando.TreeConfig{})
+		if err != nil {
+			return err
+		}
+		for _, k := range []string{"2026-01", "2026-02", "2026-03", "2026-04"} {
+			if err := tr.Put([]byte(k), []byte("ok")); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer db.Close()
+
+	if err := db.View(func(tx *pando.Tx) error {
+		tr, err := tx.Tree("events")
+		if err != nil {
+			return err
+		}
+		c := tr.Cursor()
+		c.SetBounds([]byte("2026-02"), []byte("2026-04"))
+		for ok := c.First(); ok; ok = c.Next() {
+			fmt.Println(string(c.Key()))
+		}
+		return c.Err()
+	}); err != nil {
+		log.Fatal(err)
+	}
+
+	// Output:
+	// 2026-02
+	// 2026-03
 }
 
 func ExampleTree_Load() {

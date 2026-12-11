@@ -156,7 +156,9 @@ func (t *Tree) Delete(key []byte) (bool, error) {
 }
 
 // Cursor iterates a Tree in byte-lexicographic key order. Position it with
-// First, Last, SeekGE, or SeekLT and step with Next, Prev, or NextLogical.
+// First, Last, SeekGE, or SeekLT, step with Next, Prev, or NextLogical, and
+// optionally restrict iteration to a key range or prefix with SetBounds or
+// SetPrefix and to a version-suffix window with SetSuffixBounds.
 //
 // Cursor is not safe for concurrent use and is valid only until the enclosing
 // transaction closure returns or the tree is dropped. Mutating the tree
@@ -250,6 +252,36 @@ func (c *Cursor) NextLogical() bool {
 	return c.c.NextLogical()
 }
 
+// SetBounds restricts all positioning and stepping on c (First, Last, SeekGE,
+// SeekLT, Next, Prev, NextLogical) to keys within half-open [lo, hi). A nil lo
+// is unbounded below, a nil hi is unbounded above, passing (nil, nil) clears
+// key bounds, and lo >= hi (with hi != nil) yields an empty scan.
+//
+// SetBounds copies non-nil bounds into cursor-owned scratch (allocating zero
+// heap memory on reused cursors once warm), unpositions c, and composes
+// orthogonally with SetSuffixBounds (setting or clearing one does not affect
+// the other).
+func (c *Cursor) SetBounds(lo, hi []byte) {
+	if c == nil || c.c == nil {
+		panic(errReleasedCursorMsg)
+	}
+	c.c.SetBounds(lo, hi)
+}
+
+// SetPrefix restricts all positioning and stepping on c to keys carrying
+// prefix (equivalent to SetBounds(prefix, PrefixEnd(prefix)), clearing key
+// bounds when len(prefix) == 0 and leaving the upper bound open when prefix is
+// non-empty all-0xFF) without allocating a PrefixEnd slice on the heap.
+//
+// SetPrefix copies prefix into cursor-owned scratch, unpositions c, and
+// composes orthogonally with SetSuffixBounds.
+func (c *Cursor) SetPrefix(prefix []byte) {
+	if c == nil || c.c == nil {
+		panic(errReleasedCursorMsg)
+	}
+	c.c.SetPrefix(prefix)
+}
+
 // SetSuffixBounds restricts cursor positioning and stepping to entries with
 // len(key) >= SuffixWidth whose trailing SuffixWidth-byte suffix lies within
 // inclusive [min, max], skipping subtrees whose per-page suffix bounds are
@@ -309,15 +341,14 @@ func (c *Cursor) Value() ([]byte, error) {
 }
 
 // PrefixEnd returns the smallest key greater than every key carrying
-// prefix — the exclusive upper bound of a prefix scan. nil means no
+// prefix — the exclusive upper bound of a prefix range (useful with
+// Tree.DeleteRange, Tree.EstimateSpan, and Tx.Trees; for cursor prefix
+// scans prefer Cursor.SetPrefix, which avoids allocating). nil means no
 // such key exists (the prefix is empty or all 0xFF): scan to the end.
 func PrefixEnd(prefix []byte) []byte {
-	for i := len(prefix) - 1; i >= 0; i-- {
-		if prefix[i] != 0xff {
-			end := append([]byte(nil), prefix[:i+1]...)
-			end[i]++
-			return end
-		}
+	end, ok := tree.AppendPrefixEnd(nil, prefix)
+	if !ok {
+		return nil
 	}
-	return nil
+	return end
 }

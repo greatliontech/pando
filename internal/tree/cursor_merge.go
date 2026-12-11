@@ -107,6 +107,7 @@ type mergeCursor struct {
 	predLeafBnd  []byte
 	predLeafSink func(k, v []byte, ke *node.KeyExtentRef, ve *node.ExtentRef)
 	sfx          *suffixFilter
+	bounds       *keyBounds
 }
 
 func (m *mergeCursor) reset(t *Tree) {
@@ -626,6 +627,12 @@ func (m *mergeCursor) advanceFrontier() bool {
 // failed.
 func (m *mergeCursor) stepForward() bool {
 	sfxOn := m.sfxActive()
+	bndsOn := m.boundsActive()
+	hasHi := bndsOn && m.bounds.hasHi
+	var hi []byte
+	if hasHi {
+		hi = m.bounds.hi
+	}
 	w := m.t.cfg.SuffixWidth
 	for {
 		if !m.live() {
@@ -674,6 +681,12 @@ func (m *mergeCursor) stepForward() bool {
 			}
 		}
 		if !haveCand {
+			if hasHi {
+				if f := m.frontier(); f != nil && bytes.Compare(f, hi) >= 0 {
+					m.valid = false
+					return false
+				}
+			}
 			if !m.advanceFrontier() {
 				m.valid = false
 				return false
@@ -681,12 +694,20 @@ func (m *mergeCursor) stepForward() bool {
 			continue
 		}
 		if f := m.frontier(); f != nil && bytes.Compare(cand, f) >= 0 {
+			if hasHi && bytes.Compare(f, hi) >= 0 {
+				m.valid = false
+				return false
+			}
 			// Unexplored subtrees may hold smaller keys.
 			if !m.advanceFrontier() {
 				m.valid = false
 				return false
 			}
 			continue
+		}
+		if hasHi && bytes.Compare(cand, hi) >= 0 {
+			m.valid = false
+			return false
 		}
 		// Shallowest equal level wins; find the winner level's newest
 		// (last) equal message and advance every source past the key.
@@ -770,7 +791,7 @@ func (m *mergeCursor) seekLeaf(bound []byte) {
 // stale within its life.
 func (m *mergeCursor) position(bound []byte) bool {
 	m.valid = false
-	if m.sfxEmpty() {
+	if m.sfxEmpty() || m.boundsEmpty() {
 		return m.checkEmptySuffixRoot()
 	}
 	if m.t.root == 0 {
@@ -830,6 +851,9 @@ func (m *mergeCursor) First() bool {
 	if !m.live() {
 		return false
 	}
+	if m.boundsActive() && !m.boundsEmpty() && m.bounds.hasLo {
+		return m.SeekGE(m.bounds.lo)
+	}
 	return m.position(nil)
 }
 
@@ -839,6 +863,19 @@ func (m *mergeCursor) SeekGE(probe []byte) bool {
 	}
 	if probe == nil {
 		probe = emptyKey() // a nil probe is the empty key; nil bounds mean unbounded below
+	}
+	if m.boundsActive() {
+		if m.boundsEmpty() {
+			m.valid = false
+			return m.checkEmptySuffixRoot()
+		}
+		if m.bounds.hasLo && bytes.Compare(probe, m.bounds.lo) < 0 {
+			probe = m.bounds.lo
+		}
+		if m.bounds.hasHi && bytes.Compare(probe, m.bounds.hi) >= 0 {
+			m.valid = false
+			return m.checkEmptySuffixRoot()
+		}
 	}
 	return m.position(probe)
 }
@@ -856,8 +893,13 @@ func (m *mergeCursor) Next() bool {
 // it walks candidate keys from the top and emits the survivor.
 func (m *mergeCursor) backStep(bound []byte) bool {
 	m.valid = false
-	if m.sfxEmpty() {
+	if m.sfxEmpty() || m.boundsEmpty() {
 		return m.checkEmptySuffixRoot()
+	}
+	hasLo := m.boundsActive() && m.bounds.hasLo
+	var lo []byte
+	if hasLo {
+		lo = m.bounds.lo
 	}
 	// The merge's backward form re-uses the forward machinery: find
 	// the greatest LIVE key < bound by scanning the candidate set from
@@ -869,8 +911,12 @@ func (m *mergeCursor) backStep(bound []byte) bool {
 		if !m.live() {
 			return false
 		}
+		if hasLo && bound != nil && bytes.Compare(bound, lo) <= 0 {
+			m.valid = false
+			return false
+		}
 		k, ok := m.predCandidate(bound)
-		if !ok {
+		if !ok || (hasLo && bytes.Compare(k, lo) < 0) {
 			m.valid = false
 			return false
 		}
@@ -963,6 +1009,11 @@ func (m *mergeCursor) predRec(id node.UnitID, depth int, bound []byte) bool {
 		}
 	}
 	sfxOn := m.sfxActive()
+	hasLo := m.boundsActive() && m.bounds.hasLo
+	var boundLo []byte
+	if hasLo {
+		boundLo = m.bounds.lo
+	}
 	w := m.t.cfg.SuffixWidth
 	hi := run.Len()
 	if bound != nil && hi > 0 {
@@ -992,6 +1043,9 @@ func (m *mergeCursor) predRec(id node.UnitID, depth int, bound []byte) bool {
 		}
 		k := msg.Key
 		if bound == nil || bytes.Compare(k, bound) < 0 {
+			if hasLo && bytes.Compare(k, boundLo) < 0 {
+				break
+			}
 			if !m.predHaveBest || bytes.Compare(k, m.predBest) > 0 {
 				m.predBest = append(m.predBest[:0], k...)
 				m.predHaveBest = true
@@ -1034,7 +1088,7 @@ func (m *mergeCursor) predRec(id node.UnitID, depth int, bound []byte) bool {
 		if !ok || !m.predRec(kid, depth+1, bound) {
 			return false
 		}
-		if m.predHaveBest {
+		if m.predHaveBest || hasLo {
 			if i == 0 {
 				break
 			}
@@ -1045,7 +1099,8 @@ func (m *mergeCursor) predRec(id node.UnitID, depth int, bound []byte) bool {
 			if cap(low) > cap(m.predScratch) {
 				m.predScratch = low[:0]
 			}
-			if bytes.Compare(m.predBest, low) >= 0 {
+			if (m.predHaveBest && bytes.Compare(m.predBest, low) >= 0) ||
+				(hasLo && bytes.Compare(boundLo, low) >= 0) {
 				break
 			}
 		}
@@ -1137,6 +1192,9 @@ func (m *mergeCursor) onPredGroupEntry(k, v []byte, ke *node.KeyExtentRef, ve *n
 	if m.predLeafSfx && !m.sfx.matchKey(m.predLeafW, full) {
 		return
 	}
+	if m.boundsActive() && m.bounds.hasLo && bytes.Compare(full, m.bounds.lo) < 0 {
+		return
+	}
 	if (m.predLeafBnd == nil || bytes.Compare(full, m.predLeafBnd) < 0) &&
 		(!m.predLeafHave || bytes.Compare(full, m.predLeafBest) > 0) {
 		m.predLeafBest = append(m.predLeafBest[:0], full...)
@@ -1148,6 +1206,9 @@ func (m *mergeCursor) Last() bool {
 	if !m.live() {
 		return false
 	}
+	if m.boundsActive() && !m.boundsEmpty() && m.bounds.hasHi {
+		return m.SeekLT(m.bounds.hi)
+	}
 	return m.backStep(nil)
 }
 
@@ -1157,6 +1218,19 @@ func (m *mergeCursor) SeekLT(probe []byte) bool {
 	}
 	if probe == nil {
 		probe = emptyKey() // a nil probe is the empty key; nil bounds mean unbounded below
+	}
+	if m.boundsActive() {
+		if m.boundsEmpty() {
+			m.valid = false
+			return m.checkEmptySuffixRoot()
+		}
+		if m.bounds.hasHi && bytes.Compare(probe, m.bounds.hi) > 0 {
+			probe = m.bounds.hi
+		}
+		if len(probe) == 0 || (m.bounds.hasLo && bytes.Compare(probe, m.bounds.lo) <= 0) {
+			m.valid = false
+			return m.checkEmptySuffixRoot()
+		}
 	}
 	return m.backStep(probe)
 }
@@ -1275,6 +1349,11 @@ func (m *mergeCursor) stepPrevInLeaf(origBound []byte) bool {
 		}
 	}
 	sfxOn := m.sfxActive()
+	hasLo := m.boundsActive() && m.bounds.hasLo
+	var lo []byte
+	if hasLo {
+		lo = m.bounds.lo
+	}
 	w := m.t.cfg.SuffixWidth
 	bound := origBound
 	boundIsOrig := true
@@ -1376,6 +1455,9 @@ func (m *mergeCursor) stepPrevInLeaf(origBound []byte) bool {
 			if !haveCand && lowF == nil {
 				return false
 			}
+			if hasLo && lowF != nil && bytes.Compare(lowF, lo) <= 0 {
+				return false
+			}
 			if !m.retreatFrontier() {
 				return false
 			}
@@ -1399,6 +1481,9 @@ func (m *mergeCursor) stepPrevInLeaf(origBound []byte) bool {
 		}
 		if !boundIsOrig && origBound != nil && bytes.Compare(cand, origBound) >= 0 {
 			m.fail(errCorruptSeekOrder)
+			return false
+		}
+		if hasLo && bytes.Compare(cand, lo) < 0 {
 			return false
 		}
 		var win node.Msg
@@ -1433,6 +1518,9 @@ func (m *mergeCursor) stepPrevInLeaf(origBound []byte) bool {
 			}
 		}
 		if haveMsg && win.Op == opDel {
+			if hasLo && bytes.Compare(cand, lo) <= 0 {
+				return false
+			}
 			for i := range m.lv {
 				m.lv[i].mi = m.lv[i].prevEq
 			}
@@ -1470,6 +1558,10 @@ func (m *mergeCursor) stepPrevInLeaf(origBound []byte) bool {
 
 func (m *mergeCursor) Prev() bool {
 	if !m.live() || !m.valid {
+		m.valid = false
+		return false
+	}
+	if m.boundsActive() && m.bounds.hasLo && bytes.Compare(m.key, m.bounds.lo) <= 0 {
 		m.valid = false
 		return false
 	}

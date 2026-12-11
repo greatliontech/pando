@@ -4540,6 +4540,15 @@ func TestWarmViewZeroAllocs(t *testing.T) {
 						c.Next()
 					}
 					c.SetSuffixBounds(nil, nil)
+					c.SetPrefix(probeA[:7])
+					for ok := c.First(); ok; ok = c.Next() {
+						_ = c.Key()
+					}
+					c.SetBounds(probeA, probeB)
+					for ok := c.First(); ok; ok = c.Next() {
+						_ = c.Key()
+					}
+					c.SetBounds(nil, nil)
 					if !c.First() || !c.Last() || !c.SeekLT(probeB) {
 						return fmt.Errorf("reverse positioning failed")
 					}

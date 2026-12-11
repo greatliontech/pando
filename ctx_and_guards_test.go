@@ -1003,6 +1003,8 @@ func TestReleasedAndDroppedHandleExplicitPanics(t *testing.T) {
 		expectPandoPanic(t, prefix+".Next", func() { _ = c.Next() })
 		expectPandoPanic(t, prefix+".Prev", func() { _ = c.Prev() })
 		expectPandoPanic(t, prefix+".NextLogical", func() { _ = c.NextLogical() })
+		expectPandoPanic(t, prefix+".SetBounds", func() { c.SetBounds(nil, nil) })
+		expectPandoPanic(t, prefix+".SetPrefix", func() { c.SetPrefix(nil) })
 		expectPandoPanic(t, prefix+".SetSuffixBounds", func() { c.SetSuffixBounds(nil, nil) })
 		expectPandoPanic(t, prefix+".Valid", func() { _ = c.Valid() })
 		expectPandoPanic(t, prefix+".Err", func() { _ = c.Err() })

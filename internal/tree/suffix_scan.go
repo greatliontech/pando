@@ -189,7 +189,16 @@ func (c *Cursor) settleForwardMatch(i int) bool {
 			}
 			i = 0
 		}
-		if c.sfx.matchKey(c.t.cfg.SuffixWidth, c.key(i)) {
+		k := c.key(i)
+		if c.boundsOn && c.bounds.hasHi && bytes.Compare(k, c.bounds.hi) >= 0 {
+			c.valid, c.idx, c.plainWin = false, 0, 0
+			return false
+		}
+		if c.sfx.matchKey(c.t.cfg.SuffixWidth, k) {
+			if c.boundsOn && c.bounds.hasLo && bytes.Compare(k, c.bounds.lo) < 0 {
+				c.fail(errCorruptSeekOrder)
+				return false
+			}
 			c.idx, c.valid, c.plainWin = i, true, 0
 			return true
 		}
@@ -209,7 +218,16 @@ func (c *Cursor) settleBackwardMatch(i int) bool {
 			}
 			i = len(c.ents) - 1
 		}
-		if c.sfx.matchKey(c.t.cfg.SuffixWidth, c.key(i)) {
+		k := c.key(i)
+		if c.boundsOn && c.bounds.hasLo && bytes.Compare(k, c.bounds.lo) < 0 {
+			c.valid, c.idx, c.plainWin = false, 0, 0
+			return false
+		}
+		if c.sfx.matchKey(c.t.cfg.SuffixWidth, k) {
+			if c.boundsOn && c.bounds.hasHi && bytes.Compare(k, c.bounds.hi) >= 0 {
+				c.fail(errCorruptSeekOrder)
+				return false
+			}
 			c.idx, c.valid, c.plainWin = i, true, 0
 			return true
 		}
@@ -255,6 +273,20 @@ func (c *Cursor) stepNextSibling() (node.UnitID, bool) {
 				c.fail(fmt.Errorf("%w: descent chose the null page", ErrCorrupt))
 				return 0, false
 			}
+			if c.boundsOn && c.bounds.hasHi {
+				s, err := c.t.branch.SepAt(&c.t.cfg, lv.page, lv.idx-1, &c.t.kb)
+				if err != nil {
+					c.fail(c.t.verdict(lv.id, err))
+					return 0, false
+				}
+				if bytes.Compare(s.Key, c.bounds.hi) >= 0 {
+					c.stack = c.stack[:0]
+					c.leafID, c.leafPage = 0, nil
+					c.fenceState = fenceUnknown
+					c.invalidate()
+					return 0, false
+				}
+			}
 			return kid, true
 		}
 		c.stack = c.stack[:len(c.stack)-1]
@@ -283,6 +315,20 @@ func (c *Cursor) stepPrevSibling() (node.UnitID, bool) {
 			if kid == 0 {
 				c.fail(fmt.Errorf("%w: descent chose the null page", ErrCorrupt))
 				return 0, false
+			}
+			if c.boundsOn && c.bounds.hasLo {
+				s, err := c.t.branch.SepAt(&c.t.cfg, lv.page, lv.idx, &c.t.kb)
+				if err != nil {
+					c.fail(c.t.verdict(lv.id, err))
+					return 0, false
+				}
+				if s.KeyExt == nil && bytes.Compare(s.Key, c.bounds.lo) <= 0 {
+					c.stack = c.stack[:0]
+					c.leafID, c.leafPage = 0, nil
+					c.fenceState = fenceUnknown
+					c.invalidate()
+					return 0, false
+				}
 			}
 			return kid, true
 		}

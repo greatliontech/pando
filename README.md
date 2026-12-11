@@ -17,7 +17,7 @@ Named for the quaking-aspen grove that is one clonal organism — many named tre
 - **Replay-free shadow paging:** Two 4 KiB-disjoint meta slots alternate on commit for instant crash recovery with no internal WAL replay. Choose between `every-commit` durability (default) and `Options.Anchored` with explicit `Checkpoint`.
 - **Group commit & parallel scoped writes:** Concurrent `Update` calls batch automatically under one commit barrier pair, while `UpdateScoped` executes disjoint tree scopes in parallel within one batch with exact serial arrival-order equivalence. All blocking and full-scan operations accept a `context.Context` first.
 - **Per-tree storage tuning:** Configure leaf layout (`LeafInterleaved` or `LeafSegregated`), branch layout (`BranchPlain`, `BranchSegregated`, or B-epsilon `BranchBuffered` with sidecar spill chains), restart-group size, and node size (`Node4KiB` through `Node64KiB`) independently per tree.
-- **MVCC & query primitives:** Declare a fixed-width trailing version suffix (`TreeConfig.SuffixWidth`) for logical-key skipping (`Cursor.NextLogical`) and per-page suffix-bound subtree pruning (`Cursor.SetSuffixBounds`), plus branch-fanout cardinality estimation (`Tree.EstimateSpan`) on any tree.
+- **Range, prefix, & MVCC query primitives:** Restrict cursors to half-open `[lo, hi)` key ranges (`Cursor.SetBounds`) or prefixes (`Cursor.SetPrefix`) with zero heap allocations, declare a fixed-width trailing version suffix (`TreeConfig.SuffixWidth`) for logical-key skipping (`Cursor.NextLogical`) and per-page suffix-bound subtree pruning (`Cursor.SetSuffixBounds`), and estimate range selectivity from interior fanout (`Tree.EstimateSpan`) on any tree.
 - **Encryption-at-rest:** Optional store-level C2SP `XAES-256-GCM` encryption (`Options.EncryptionKey`) with key commitment and zero plaintext written into `MAP_SHARED`.
 - **Flexible access modes:**
   - **Single-process (default):** Exclusive OS lock with zero coordination overhead.
@@ -44,7 +44,6 @@ go get github.com/greatliontech/pando
 package main
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"log"
@@ -78,19 +77,15 @@ func main() {
 		log.Fatal(err)
 	}
 
-	// Read with zero-copy borrowed slices and prefix iteration.
+	// Read with zero-copy borrowed slices and zero-allocation prefix iteration.
 	err = db.View(func(tx *pando.Tx) error {
 		users, err := tx.Tree("users")
 		if err != nil {
 			return err
 		}
-		prefix := []byte("user:")
-		end := pando.PrefixEnd(prefix)
 		c := users.Cursor()
-		for ok := c.SeekGE(prefix); ok; ok = c.Next() {
-			if end != nil && bytes.Compare(c.Key(), end) >= 0 {
-				break
-			}
+		c.SetPrefix([]byte("user:"))
+		for ok := c.First(); ok; ok = c.Next() {
 			val, err := c.Value()
 			if err != nil {
 				return err

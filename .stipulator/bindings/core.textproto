@@ -3040,3 +3040,113 @@ bindings {
   shape_hash: "af4bf8ec9907cb0bfaab8f203684e72a5c1c02b3164fdd5d3f7b378db7370b16"
   clause_ordinal: 3
 }
+
+bindings {
+  requirement_id: "REQ-core-cursor-bounds"
+  content_hash: "088f2b6b2ca3cb97ba22a53ab88f6f92d70f8f46c05a0342ee85857e1c5b7406"
+  source_hash: "5f5523c1e995844808cfb1f5d8b4c9336fcbf02b1e4f02be9f94cb82f44d62bc"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.Cursor.SetBounds"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "53798373b21b1ba737d61544f51991279b3ebf261b79e4daab64c94161aaae6f"
+}
+
+bindings {
+  requirement_id: "REQ-core-cursor-bounds"
+  content_hash: "088f2b6b2ca3cb97ba22a53ab88f6f92d70f8f46c05a0342ee85857e1c5b7406"
+  source_hash: "5f5523c1e995844808cfb1f5d8b4c9336fcbf02b1e4f02be9f94cb82f44d62bc"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.Cursor.SetPrefix"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "968830344e2a4acd523aec1334f059a2d477d99afb7326688784db81c7418bd3"
+}
+
+bindings {
+  requirement_id: "REQ-core-cursor-bounds"
+  content_hash: "088f2b6b2ca3cb97ba22a53ab88f6f92d70f8f46c05a0342ee85857e1c5b7406"
+  source_hash: "5f5523c1e995844808cfb1f5d8b4c9336fcbf02b1e4f02be9f94cb82f44d62bc"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.PrefixEnd"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "1ff84341f52bb10533cbf56fba036a05789042521c9229d644c1ede8be63258f"
+}
+
+bindings {
+  requirement_id: "REQ-core-cursor-bounds"
+  content_hash: "088f2b6b2ca3cb97ba22a53ab88f6f92d70f8f46c05a0342ee85857e1c5b7406"
+  source_hash: "5f5523c1e995844808cfb1f5d8b4c9336fcbf02b1e4f02be9f94cb82f44d62bc"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/tree.Cursor.SetBounds"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "36c34e9ba5b502e5e0a3ce8922cd2a5d4d3886623f37e105345f0490827aaad9"
+}
+
+bindings {
+  requirement_id: "REQ-core-cursor-bounds"
+  content_hash: "088f2b6b2ca3cb97ba22a53ab88f6f92d70f8f46c05a0342ee85857e1c5b7406"
+  source_hash: "5f5523c1e995844808cfb1f5d8b4c9336fcbf02b1e4f02be9f94cb82f44d62bc"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/tree.Cursor.SetPrefix"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "1b9394ba8a8e206e8814b9978942a43df250f4eeff6341e85d2ca2089165056c"
+}
+
+bindings {
+  requirement_id: "REQ-core-cursor-bounds"
+  content_hash: "088f2b6b2ca3cb97ba22a53ab88f6f92d70f8f46c05a0342ee85857e1c5b7406"
+  source_hash: "5f5523c1e995844808cfb1f5d8b4c9336fcbf02b1e4f02be9f94cb82f44d62bc"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/tree.AppendPrefixEnd"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "ae949e8ff98c919e79d581b3dd172d02dacc8c1f55aa06d5de9db35bf61a4569"
+}
+
+bindings {
+  requirement_id: "REQ-core-cursor-bounds"
+  content_hash: "088f2b6b2ca3cb97ba22a53ab88f6f92d70f8f46c05a0342ee85857e1c5b7406"
+  source_hash: "5f5523c1e995844808cfb1f5d8b4c9336fcbf02b1e4f02be9f94cb82f44d62bc"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestPublicCursorSetBoundsAndSetPrefix"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "46346d31a9bd3175e187b29903b4078055bccc7b804e575fbcd52e98e84f7b58"
+}
+
+bindings {
+  requirement_id: "REQ-core-cursor-bounds"
+  content_hash: "088f2b6b2ca3cb97ba22a53ab88f6f92d70f8f46c05a0342ee85857e1c5b7406"
+  source_hash: "5f5523c1e995844808cfb1f5d8b4c9336fcbf02b1e4f02be9f94cb82f44d62bc"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestPrefixEndCarriesPastTrailingFF"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "4c5765e9d2958a1caabfc6d182ebe0ab462bb260acd2e7fca45bc2a0fb8f988f"
+}
+
+bindings {
+  requirement_id: "REQ-core-cursor-bounds"
+  content_hash: "088f2b6b2ca3cb97ba22a53ab88f6f92d70f8f46c05a0342ee85857e1c5b7406"
+  source_hash: "5f5523c1e995844808cfb1f5d8b4c9336fcbf02b1e4f02be9f94cb82f44d62bc"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/tree.TestSetBoundsAndSetPrefixDifferentialOracle"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "efba53e2281f520c850111be4a63d9152483a369237deeb9e2fddd9151c7047d"
+}
+
+bindings {
+  requirement_id: "REQ-core-cursor-bounds"
+  content_hash: "088f2b6b2ca3cb97ba22a53ab88f6f92d70f8f46c05a0342ee85857e1c5b7406"
+  source_hash: "5f5523c1e995844808cfb1f5d8b4c9336fcbf02b1e4f02be9f94cb82f44d62bc"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/tree.TestPropCursorBoundsPrefixAndSuffixStateful"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "1b18b19d3448af5053e9dba3c72dd836edd04d7effbf00a99fc8efa0eea29294"
+}
+
+bindings {
+  requirement_id: "REQ-core-cursor-bounds"
+  content_hash: "088f2b6b2ca3cb97ba22a53ab88f6f92d70f8f46c05a0342ee85857e1c5b7406"
+  source_hash: "5f5523c1e995844808cfb1f5d8b4c9336fcbf02b1e4f02be9f94cb82f44d62bc"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/tree.TestSetBoundsLeafSkipZeroAllocsAndErrorVerdicts"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "ba6c09f5c9a16aa7ddd6426de8c5efa92aa2030e4401b2c8d553d30da5c4a729"
+}
