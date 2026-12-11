@@ -132,8 +132,8 @@ func (c *Cursor) SetSuffixBounds(min, max []byte) {
 		return
 	}
 	c.reset()
+	c.fenceMiss = 0
 	c.ents = c.ents[:0]
-	c.leafID, c.leafPage = 0, nil
 	if c.mc != nil {
 		c.mc.valid = false
 		c.mc.lv = c.mc.lv[:0]
@@ -206,27 +206,23 @@ func (c *Cursor) settleBackwardMatch(i int) bool {
 	}
 }
 
-func (c *Cursor) checkEmptySuffixRoot() bool {
+func (c *Cursor) checkEmptySuffixRoot(rootB []byte, rootIsLeaf bool) bool {
 	if c.t.root == 0 {
 		return false
 	}
-	b, isLeaf, err := c.t.nodePage(c.t.root)
-	if err != nil {
-		c.fail(err)
-		return false
+	b, isLeaf := rootB, rootIsLeaf
+	if b == nil {
+		var err error
+		b, isLeaf, err = c.t.nodePage(c.t.root)
+		if err != nil {
+			c.fail(err)
+			return false
+		}
 	}
 	if !isLeaf && c.t.branch.Ptr0(&c.t.cfg, b) == 0 {
 		c.fail(fmt.Errorf("%w: descent chose the null page", ErrCorrupt))
 	}
 	return false
-}
-
-func (c *Cursor) bindMatchedLeaf(id node.UnitID, b []byte) {
-	c.leafID, c.leafPage = id, b
-	c.nGrps = node.Groups(b)
-	c.grp = -1
-	c.ents = c.ents[:0]
-	c.plainWin = 0
 }
 
 // stepNextSibling advances c.stack to the next unexplored right sibling
@@ -236,6 +232,8 @@ func (c *Cursor) stepNextSibling() (node.UnitID, bool) {
 	for len(c.stack) > 0 {
 		lv := &c.stack[len(c.stack)-1]
 		if !c.ensureKids(lv) {
+			c.leafID, c.leafPage = 0, nil
+			c.fenceState = fenceUnknown
 			c.invalidate()
 			return 0, false
 		}
@@ -250,6 +248,8 @@ func (c *Cursor) stepNextSibling() (node.UnitID, bool) {
 		}
 		c.stack = c.stack[:len(c.stack)-1]
 	}
+	c.leafID, c.leafPage = 0, nil
+	c.fenceState = fenceUnknown
 	c.invalidate()
 	return 0, false
 }
@@ -261,6 +261,8 @@ func (c *Cursor) stepPrevSibling() (node.UnitID, bool) {
 	for len(c.stack) > 0 {
 		lv := &c.stack[len(c.stack)-1]
 		if !c.ensureKids(lv) {
+			c.leafID, c.leafPage = 0, nil
+			c.fenceState = fenceUnknown
 			c.invalidate()
 			return 0, false
 		}
@@ -275,6 +277,8 @@ func (c *Cursor) stepPrevSibling() (node.UnitID, bool) {
 		}
 		c.stack = c.stack[:len(c.stack)-1]
 	}
+	c.leafID, c.leafPage = 0, nil
+	c.fenceState = fenceUnknown
 	c.invalidate()
 	return 0, false
 }
@@ -282,16 +286,24 @@ func (c *Cursor) stepPrevSibling() (node.UnitID, bool) {
 // descendFirstMatch iteratively finds the leftmost leaf at or to the
 // right of curID (walking c.stack siblings when subtrees are disjoint)
 // whose page suffix bounds overlap c.sfx.
-func (c *Cursor) descendFirstMatch(curID node.UnitID) bool {
+func (c *Cursor) descendFirstMatch(curID node.UnitID, firstB []byte, firstIsLeaf bool) bool {
 	for {
 		if len(c.stack) > maxDepth {
 			c.fail(fmt.Errorf("%w: descent exceeded depth %d", ErrCorrupt, maxDepth))
 			return false
 		}
-		b, isLeaf, err := c.t.nodePage(curID)
-		if err != nil {
-			c.fail(err)
-			return false
+		var b []byte
+		var isLeaf bool
+		if firstB != nil {
+			b, isLeaf = firstB, firstIsLeaf
+			firstB = nil
+		} else {
+			var err error
+			b, isLeaf, err = c.t.nodePage(curID)
+			if err != nil {
+				c.fail(err)
+				return false
+			}
 		}
 		if !c.sfx.matchPage(&c.t.cfg, b) {
 			var ok bool
@@ -302,7 +314,7 @@ func (c *Cursor) descendFirstMatch(curID node.UnitID) bool {
 			continue
 		}
 		if isLeaf {
-			c.bindMatchedLeaf(curID, b)
+			c.bindLeaf(curID, b)
 			return true
 		}
 		lv := c.pushBranch(curID, b)
@@ -319,16 +331,24 @@ func (c *Cursor) descendFirstMatch(curID node.UnitID) bool {
 // descendLastMatch iteratively finds the rightmost leaf at or to the
 // left of curID (walking c.stack siblings when subtrees are disjoint)
 // whose page suffix bounds overlap c.sfx.
-func (c *Cursor) descendLastMatch(curID node.UnitID) bool {
+func (c *Cursor) descendLastMatch(curID node.UnitID, firstB []byte, firstIsLeaf bool) bool {
 	for {
 		if len(c.stack) > maxDepth {
 			c.fail(fmt.Errorf("%w: descent exceeded depth %d", ErrCorrupt, maxDepth))
 			return false
 		}
-		b, isLeaf, err := c.t.nodePage(curID)
-		if err != nil {
-			c.fail(err)
-			return false
+		var b []byte
+		var isLeaf bool
+		if firstB != nil {
+			b, isLeaf = firstB, firstIsLeaf
+			firstB = nil
+		} else {
+			var err error
+			b, isLeaf, err = c.t.nodePage(curID)
+			if err != nil {
+				c.fail(err)
+				return false
+			}
 		}
 		if !c.sfx.matchPage(&c.t.cfg, b) {
 			var ok bool
@@ -339,7 +359,7 @@ func (c *Cursor) descendLastMatch(curID node.UnitID) bool {
 			continue
 		}
 		if isLeaf {
-			c.bindMatchedLeaf(curID, b)
+			c.bindLeaf(curID, b)
 			return true
 		}
 		lv := c.pushBranch(curID, b)
@@ -365,17 +385,24 @@ func (c *Cursor) descendLastMatch(curID node.UnitID) bool {
 // immediately to the next matching right leaf (forward) or previous
 // matching left leaf (!forward, with its last group decoded) and
 // returns hitProbeLeaf == false, ok == true.
-func (c *Cursor) seekDescendMatch(probe []byte, forward bool) (hitProbeLeaf bool, ok bool) {
+func (c *Cursor) seekDescendMatch(probe []byte, forward bool, rootB []byte, rootIsLeaf bool) (hitProbeLeaf bool, ok bool) {
 	curID := c.t.root
 	for depth := 0; ; depth++ {
 		if depth > maxDepth {
 			c.fail(fmt.Errorf("%w: descent exceeded depth %d", ErrCorrupt, maxDepth))
 			return false, false
 		}
-		b, isLeaf, err := c.t.nodePage(curID)
-		if err != nil {
-			c.fail(err)
-			return false, false
+		var b []byte
+		var isLeaf bool
+		if depth == 0 && rootB != nil {
+			b, isLeaf = rootB, rootIsLeaf
+		} else {
+			var err error
+			b, isLeaf, err = c.t.nodePage(curID)
+			if err != nil {
+				c.fail(err)
+				return false, false
+			}
 		}
 		if !c.sfx.matchPage(&c.t.cfg, b) {
 			if forward {
@@ -390,7 +417,7 @@ func (c *Cursor) seekDescendMatch(probe []byte, forward bool) (hitProbeLeaf bool
 			return false, true
 		}
 		if isLeaf {
-			c.bindMatchedLeaf(curID, b)
+			c.bindLeaf(curID, b)
 			return true, true
 		}
 		lv := c.pushBranch(curID, b)

@@ -35,7 +35,7 @@ func (t *Tree) DeleteRange(lo, hi []byte) error {
 	// Every cached position and the append cache stand on state this
 	// walk may retire or rebuild.
 	t.gen++
-	t.hintBounds = false
+	t.clearHint()
 	t.wcValid = false
 	var rd rangeWalk
 	newRoot, _, err := t.rangeDelete(&rd, t.root, lo, hi, 0)

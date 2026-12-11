@@ -63,6 +63,20 @@ type Cursor struct {
 	kidLv        *cursorLevel
 	kidSink      func(node.UnitID)
 
+	// Routing-fence short-circuit state for the currently pinned plain leaf
+	// (c.leafPage != nil). Derived lazily from c.stack on repeat SeekGE/SeekLT
+	// calls and reset whenever c.leafPage changes or c.stack exhausts.
+	// fenceMiss mirrors Tree.hintMiss: two consecutive out-of-leaf seeks pause
+	// loadCursorFence on uncorrelated workloads until correlation returns
+	// (an in-window hit or a descent landing on the same leaf).
+	fenceState uint8
+	fenceMiss  uint8
+	fenceHasLo bool
+	fenceHasHi bool
+	bufMode    uint8 // 0 = plain, 1 = buffered pending root check, 2 = mergeCursor
+	fenceLo    []byte
+	fenceHi    []byte
+
 	// mc, when non-nil, is the buffered tree's merge implementation.
 	// Only the POSITIONING methods dispatch; each mirrors the merge
 	// result into the plain fields above (one synthetic entry), so the
@@ -75,12 +89,25 @@ type Cursor struct {
 	sfx    *suffixFilter
 }
 
+const (
+	fenceUnknown uint8 = iota
+	fenceArmed
+	fenceDisarmed
+)
+
+const (
+	bufModePlain uint8 = iota
+	bufModePending
+	bufModeMerge
+)
+
 // syncMC mirrors the merge cursor's position into the plain accessor
 // fields: the current entry becomes a one-element window whose key
 // buffer aliases the merge cursor's owned key (stable until the next
 // positioning call, exactly the accessors' contract).
 func (c *Cursor) syncMC(ok bool) bool {
 	m := c.mc
+	m.seedPage = nil
 	if m.err != nil {
 		c.fail(m.err)
 		return false
@@ -112,6 +139,70 @@ func (c *Cursor) invalidate() {
 	c.plainWin = 0
 }
 
+func (c *Cursor) attachMC(t *Tree) {
+	if c.mc == nil && cap(c.kbuf) > cap(c.plainKbuf) {
+		c.plainKbuf = c.kbuf[:0]
+	}
+	if c.mcPool == nil {
+		c.mcPool = &mergeCursor{}
+	}
+	c.mcPool.reset(t)
+	c.mcPool.sfx = c.sfx
+	c.mc = c.mcPool
+}
+
+func (c *Cursor) detachMC() {
+	if c.mc != nil {
+		c.kbuf = c.plainKbuf[:0]
+		c.mc = nil
+	} else {
+		c.kbuf = c.kbuf[:0]
+	}
+}
+
+// resolveBuffered probes a buffered tree's root once on the cursor's first
+// positioning call: a quiescent root (empty, leaf, or flagSubtreeBuffered == 0)
+// runs the plain Cursor path directly (zero merge overhead, full leaf-fence
+// short-circuit); a buffered root attaches mergeCursor lazily. Returning
+// (rootB, rootIsLeaf) lets the caller consume the already-read root page
+// without a second Frame read; on the merge path the root page is seeded into
+// c.mc for the immediate positioning call.
+func (c *Cursor) resolveBuffered() (rootB []byte, rootIsLeaf bool, ok bool) {
+	if !c.live() {
+		return nil, false, false
+	}
+	if c.t.w == nil && c.t.quiescentGen == c.t.gen {
+		if c.t.quiescent {
+			c.bufMode = bufModePlain
+		} else {
+			c.attachMC(c.t)
+			c.bufMode = bufModeMerge
+		}
+		return nil, false, true
+	}
+	if c.t.root == 0 {
+		c.bufMode = bufModePlain
+		return nil, false, true
+	}
+	b, isLeaf, err := c.t.nodePage(c.t.root)
+	if err != nil {
+		c.fail(err)
+		return nil, false, false
+	}
+	q := isLeaf || !node.SubtreeBuffered(b)
+	if c.t.w == nil {
+		c.t.quiescentGen, c.t.quiescent = c.t.gen, q
+	}
+	if q {
+		c.bufMode = bufModePlain
+		return b, isLeaf, true
+	}
+	c.attachMC(c.t)
+	c.bufMode = bufModeMerge
+	c.mc.seedRoot(b, isLeaf)
+	return nil, false, true
+}
+
 // Reset binds c to t's current state while retaining c's internal slice
 // capacities across pooled transaction reuse.
 func (c *Cursor) Reset(t *Tree) {
@@ -122,6 +213,7 @@ func (c *Cursor) Reset(t *Tree) {
 	c.t, c.gen = t, t.gen&^genPoisonBit
 	c.stack = c.stack[:0]
 	c.leafID, c.leafPage = 0, nil
+	c.fenceState, c.fenceMiss, c.fenceHasLo, c.fenceHasHi = fenceUnknown, 0, false, false
 	c.grp, c.win, c.nGrps, c.fwdRun = 0, 0, 0, 0
 	c.ents = c.ents[:0]
 	c.idx, c.plainWin = 0, 0
@@ -130,22 +222,21 @@ func (c *Cursor) Reset(t *Tree) {
 		c.sfx.clear()
 	}
 	if t.bb != nil {
-		if c.mc == nil && cap(c.kbuf) > cap(c.plainKbuf) {
-			c.plainKbuf = c.kbuf[:0]
-		}
-		if c.mcPool == nil {
-			c.mcPool = &mergeCursor{}
-		}
-		c.mcPool.reset(t)
-		c.mcPool.sfx = c.sfx
-		c.mc = c.mcPool
-	} else {
-		if c.mc != nil {
-			c.kbuf = c.plainKbuf[:0]
+		if t.w == nil && t.quiescentGen == t.gen {
+			if t.quiescent {
+				c.detachMC()
+				c.bufMode = bufModePlain
+			} else {
+				c.attachMC(t)
+				c.bufMode = bufModeMerge
+			}
 		} else {
-			c.kbuf = c.kbuf[:0]
+			c.detachMC()
+			c.bufMode = bufModePending
 		}
-		c.mc = nil
+	} else {
+		c.detachMC()
+		c.bufMode = bufModePlain
 	}
 }
 
@@ -160,6 +251,10 @@ func (c *Cursor) ReleasePages() {
 	clear(c.ents[:cap(c.ents)])
 	c.ents = c.ents[:0]
 	c.leafID, c.leafPage = 0, nil
+	c.fenceState, c.fenceMiss, c.fenceHasLo, c.fenceHasHi = fenceUnknown, 0, false, false
+	c.fenceLo = c.fenceLo[:0]
+	c.fenceHi = c.fenceHi[:0]
+	c.bufMode = bufModePlain
 	c.kidLv = nil
 	c.t = nil
 	c.idx, c.plainWin = 0, 0
@@ -263,20 +358,15 @@ func (c *Cursor) liveSlow() bool {
 	return false
 }
 
-// enterLeaf binds the cursor to leaf id without decoding; callers pick
-// the group to open.
-func (c *Cursor) enterLeaf(id node.UnitID) bool {
-	b, err := c.t.typedPage(id, c.t.cfg.LeafType)
-	if err != nil {
-		c.fail(err)
-		return false
-	}
+// bindLeaf binds the cursor to an already-verified leaf page without decoding;
+// callers pick the group to open.
+func (c *Cursor) bindLeaf(id node.UnitID, b []byte) {
 	c.leafID, c.leafPage = id, b
+	c.fenceState = fenceUnknown
 	c.nGrps = node.Groups(b)
 	c.grp = -1
 	c.ents = c.ents[:0]
 	c.plainWin = 0
-	return true
 }
 
 func (c *Cursor) onGroupEntry(k, v []byte, ke *node.KeyExtentRef, ve *node.ExtentRef) {
@@ -409,18 +499,30 @@ func (c *Cursor) ensureKids(lv *cursorLevel) bool {
 // below-first-separator child) and the child id; it may decode the
 // level's children if it needs them.
 func (c *Cursor) descend(id node.UnitID, pick func(lv *cursorLevel) (int, node.UnitID, bool)) bool {
+	return c.descendWith(id, nil, false, pick)
+}
+
+func (c *Cursor) descendWith(id node.UnitID, firstB []byte, firstIsLeaf bool, pick func(lv *cursorLevel) (int, node.UnitID, bool)) bool {
 	for depth := 0; ; depth++ {
 		if depth > maxDepth {
 			c.fail(fmt.Errorf("%w: descent exceeded depth %d", ErrCorrupt, maxDepth))
 			return false
 		}
-		b, isLeaf, err := c.t.nodePage(id)
-		if err != nil {
-			c.fail(err)
-			return false
+		var b []byte
+		var isLeaf bool
+		if depth == 0 && firstB != nil {
+			b, isLeaf = firstB, firstIsLeaf
+		} else {
+			var err error
+			b, isLeaf, err = c.t.nodePage(id)
+			if err != nil {
+				c.fail(err)
+				return false
+			}
 		}
 		if isLeaf {
-			return c.enterLeaf(id)
+			c.bindLeaf(id, b)
+			return true
 		}
 		lv := c.pushBranch(id, b)
 		idx, child, ok := pick(lv)
@@ -467,30 +569,101 @@ func (c *Cursor) pickSeek(probe []byte) func(lv *cursorLevel) (int, node.UnitID,
 // reset clears position state for a fresh seek.
 func (c *Cursor) reset() {
 	c.stack = c.stack[:0]
+	c.leafID, c.leafPage = 0, nil
+	c.fenceState = fenceUnknown
 	c.invalidate()
 	c.fwdRun = 0
 }
 
+// loadCursorFence derives the pinned leaf's exact half-open routing interval
+// [fenceLo, fenceHi) from c.stack (the root-to-leaf branch path). Disarms
+// cleanly if either bounding separator is an overflow form or fails SepAt.
+func (c *Cursor) loadCursorFence() {
+	var loPage, hiPage []byte
+	loIdx, hiIdx := -1, -1
+	for i := len(c.stack) - 1; i >= 0 && (loPage == nil || hiPage == nil); i-- {
+		lv := &c.stack[i]
+		if loPage == nil && lv.idx > 0 {
+			loPage, loIdx = lv.page, lv.idx-1
+		}
+		if hiPage == nil && lv.idx < node.Count(lv.page) {
+			hiPage, hiIdx = lv.page, lv.idx
+		}
+	}
+	var ok bool
+	c.fenceLo, c.fenceHasLo, c.fenceHi, c.fenceHasHi, ok = c.t.loadRoutingFence(loPage, loIdx, hiPage, hiIdx, c.fenceLo, c.fenceHi)
+	if !ok {
+		c.fenceState = fenceDisarmed
+		return
+	}
+	c.fenceState = fenceArmed
+}
+
+// probeInLeafFence reports whether probe is provably routed to c.leafPage.
+func (c *Cursor) probeInLeafFence(probe []byte) bool {
+	if c.leafPage == nil {
+		return false
+	}
+	if c.fenceState == fenceUnknown {
+		c.loadCursorFence()
+	}
+	if c.fenceState != fenceArmed {
+		return false
+	}
+	if c.fenceHasLo && bytes.Compare(probe, c.fenceLo) < 0 {
+		return false
+	}
+	if c.fenceHasHi && bytes.Compare(probe, c.fenceHi) >= 0 {
+		return false
+	}
+	return true
+}
+
+// searchEnts returns the smallest index in [0, len(c.ents)] with key >= probe.
+func (c *Cursor) searchEnts(probe []byte) int {
+	lo, hi := 0, len(c.ents)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if bytes.Compare(c.key(mid), probe) < 0 {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	return lo
+}
+
 // First positions at the tree's smallest key.
 func (c *Cursor) First() bool {
-	if c.mc != nil {
-		return c.syncMC(c.mc.First())
+	var rootB []byte
+	var rootIsLeaf bool
+	if c.bufMode != bufModePlain {
+		if c.bufMode == bufModePending {
+			var ok bool
+			rootB, rootIsLeaf, ok = c.resolveBuffered()
+			if !ok {
+				return false
+			}
+		}
+		if c.mc != nil {
+			return c.syncMC(c.mc.First())
+		}
 	}
 	if !c.live() {
 		return false
 	}
 	c.reset()
 	if c.sfxEmpty {
-		return c.checkEmptySuffixRoot()
+		return c.checkEmptySuffixRoot(rootB, rootIsLeaf)
 	}
 	if c.t.root == 0 {
 		return false
 	}
 	if c.sfxOn {
-		if !c.descendFirstMatch(c.t.root) {
+		if !c.descendFirstMatch(c.t.root, rootB, rootIsLeaf) {
 			return false
 		}
-	} else if !c.descend(c.t.root, c.pickFirst) {
+	} else if !c.descendWith(c.t.root, rootB, rootIsLeaf, c.pickFirst) {
 		return false
 	}
 	if !c.decodeGrpN(0, 1) {
@@ -501,24 +674,35 @@ func (c *Cursor) First() bool {
 
 // Last positions at the tree's greatest key.
 func (c *Cursor) Last() bool {
-	if c.mc != nil {
-		return c.syncMC(c.mc.Last())
+	var rootB []byte
+	var rootIsLeaf bool
+	if c.bufMode != bufModePlain {
+		if c.bufMode == bufModePending {
+			var ok bool
+			rootB, rootIsLeaf, ok = c.resolveBuffered()
+			if !ok {
+				return false
+			}
+		}
+		if c.mc != nil {
+			return c.syncMC(c.mc.Last())
+		}
 	}
 	if !c.live() {
 		return false
 	}
 	c.reset()
 	if c.sfxEmpty {
-		return c.checkEmptySuffixRoot()
+		return c.checkEmptySuffixRoot(rootB, rootIsLeaf)
 	}
 	if c.t.root == 0 {
 		return false
 	}
 	if c.sfxOn {
-		if !c.descendLastMatch(c.t.root) {
+		if !c.descendLastMatch(c.t.root, rootB, rootIsLeaf) {
 			return false
 		}
-	} else if !c.descend(c.t.root, c.pickLast) {
+	} else if !c.descendWith(c.t.root, rootB, rootIsLeaf, c.pickLast) {
 		return false
 	}
 	if !c.decodeGrpN(c.nGrps-1, 1) {
@@ -529,33 +713,83 @@ func (c *Cursor) Last() bool {
 
 // SeekGE positions at the first entry with key >= probe.
 func (c *Cursor) SeekGE(probe []byte) bool {
-	if c.mc != nil {
-		return c.syncMC(c.mc.SeekGE(probe))
+	var rootB []byte
+	var rootIsLeaf bool
+	if c.bufMode != bufModePlain {
+		if c.bufMode == bufModePending {
+			var ok bool
+			rootB, rootIsLeaf, ok = c.resolveBuffered()
+			if !ok {
+				return false
+			}
+		}
+		if c.mc != nil {
+			return c.syncMC(c.mc.SeekGE(probe))
+		}
 	}
 	if !c.live() {
 		return false
 	}
-	c.reset()
 	if c.sfxEmpty {
-		return c.checkEmptySuffixRoot()
+		c.reset()
+		return c.checkEmptySuffixRoot(rootB, rootIsLeaf)
 	}
 	if c.t.root == 0 {
+		c.reset()
 		return false
 	}
-	if c.sfxOn {
-		hit, ok := c.seekDescendMatch(probe, true)
-		if !ok {
-			return false
+	if c.leafPage != nil {
+		// Tier 1: in-window containment proves probe routes to c.leafPage
+		// without SepAt or branch reads and re-arms fence hysteresis.
+		if c.grp >= 0 && len(c.ents) > 0 &&
+			bytes.Compare(probe, c.key(0)) >= 0 && bytes.Compare(probe, c.key(len(c.ents)-1)) <= 0 {
+			c.invalidate()
+			c.fwdRun = 0
+			c.fenceMiss = 0
+			return c.guardSeekGE(c.settleForward(c.searchEnts(probe)), probe)
 		}
-		if !hit {
-			if !c.decodeGrpN(0, 1) {
+		// Tier 2: leaf routing fence [fenceLo, fenceHi) for cross-group or
+		// leaf-edge probes on the pinned leaf (paused after 2 uncorrelated misses).
+		if c.fenceMiss < 2 {
+			if c.probeInLeafFence(probe) {
+				c.invalidate()
+				c.fwdRun = 0
+				c.fenceMiss = 0
+				if c.grp == 0 && len(c.ents) > 0 && bytes.Compare(probe, c.key(0)) <= 0 {
+					return c.guardSeekGE(c.settleForward(0), probe)
+				}
+				goto seekPinnedLeaf
+			}
+			c.fenceMiss++
+		}
+	}
+	{
+		prevLeaf := c.leafID
+		c.reset()
+		if c.sfxOn {
+			hit, ok := c.seekDescendMatch(probe, true, rootB, rootIsLeaf)
+			if !ok {
 				return false
 			}
-			return c.guardSeekGE(c.settleForward(0), probe)
+			if prevLeaf != 0 && c.leafID == prevLeaf {
+				c.fenceMiss = 0
+			}
+			if !hit {
+				if !c.decodeGrpN(0, 1) {
+					return false
+				}
+				return c.guardSeekGE(c.settleForward(0), probe)
+			}
+		} else {
+			if !c.descendWith(c.t.root, rootB, rootIsLeaf, c.pickSeek(probe)) {
+				return false
+			}
+			if prevLeaf != 0 && c.leafID == prevLeaf {
+				c.fenceMiss = 0
+			}
 		}
-	} else if !c.descend(c.t.root, c.pickSeek(probe)) {
-		return false
 	}
+seekPinnedLeaf:
 	g, err := c.t.leaf.SeekGroup(&c.t.cfg, c.leafPage, probe, c.t.tcFn)
 	if err != nil {
 		c.fail(c.t.verdict(c.leafID, err))
@@ -571,45 +805,82 @@ func (c *Cursor) SeekGE(probe []byte) bool {
 	if !c.decodeGrpN(g, 1) {
 		return false
 	}
-	lo, hi := 0, len(c.ents)
-	for lo < hi {
-		mid := int(uint(lo+hi) >> 1)
-		if bytes.Compare(c.key(mid), probe) < 0 {
-			lo = mid + 1
-		} else {
-			hi = mid
-		}
-	}
-	return c.guardSeekGE(c.settleForward(lo), probe)
+	return c.guardSeekGE(c.settleForward(c.searchEnts(probe)), probe)
 }
 
 // SeekLT positions at the last entry with key < probe — the strict
 // predecessor.
 func (c *Cursor) SeekLT(probe []byte) bool {
-	if c.mc != nil {
-		return c.syncMC(c.mc.SeekLT(probe))
+	var rootB []byte
+	var rootIsLeaf bool
+	if c.bufMode != bufModePlain {
+		if c.bufMode == bufModePending {
+			var ok bool
+			rootB, rootIsLeaf, ok = c.resolveBuffered()
+			if !ok {
+				return false
+			}
+		}
+		if c.mc != nil {
+			return c.syncMC(c.mc.SeekLT(probe))
+		}
 	}
 	if !c.live() {
 		return false
 	}
-	c.reset()
 	if c.sfxEmpty {
-		return c.checkEmptySuffixRoot()
+		c.reset()
+		return c.checkEmptySuffixRoot(rootB, rootIsLeaf)
 	}
 	if c.t.root == 0 {
+		c.reset()
 		return false
 	}
-	if c.sfxOn {
-		hit, ok := c.seekDescendMatch(probe, false)
-		if !ok {
-			return false
+	if c.leafPage != nil {
+		if c.grp >= 0 && len(c.ents) > 0 &&
+			bytes.Compare(probe, c.key(0)) > 0 && bytes.Compare(probe, c.key(len(c.ents)-1)) <= 0 {
+			c.invalidate()
+			c.fwdRun = 0
+			c.fenceMiss = 0
+			return c.guardSeekLT(c.settleBackward(c.searchEnts(probe)-1), probe)
 		}
-		if !hit {
-			return c.guardSeekLT(c.settleBackward(len(c.ents)-1), probe)
+		if c.fenceMiss < 2 {
+			if c.probeInLeafFence(probe) {
+				c.invalidate()
+				c.fwdRun = 0
+				c.fenceMiss = 0
+				if c.grp >= 0 && len(c.ents) > 0 && c.grp+c.win == c.nGrps && bytes.Compare(probe, c.key(len(c.ents)-1)) > 0 {
+					return c.guardSeekLT(c.settleBackward(len(c.ents)-1), probe)
+				}
+				goto seekPinnedLeafLT
+			}
+			c.fenceMiss++
 		}
-	} else if !c.descend(c.t.root, c.pickSeek(probe)) {
-		return false
 	}
+	{
+		prevLeaf := c.leafID
+		c.reset()
+		if c.sfxOn {
+			hit, ok := c.seekDescendMatch(probe, false, rootB, rootIsLeaf)
+			if !ok {
+				return false
+			}
+			if prevLeaf != 0 && c.leafID == prevLeaf {
+				c.fenceMiss = 0
+			}
+			if !hit {
+				return c.guardSeekLT(c.settleBackward(len(c.ents)-1), probe)
+			}
+		} else {
+			if !c.descendWith(c.t.root, rootB, rootIsLeaf, c.pickSeek(probe)) {
+				return false
+			}
+			if prevLeaf != 0 && c.leafID == prevLeaf {
+				c.fenceMiss = 0
+			}
+		}
+	}
+seekPinnedLeafLT:
 	g, err := c.t.leaf.SeekGroup(&c.t.cfg, c.leafPage, probe, c.t.tcFn)
 	if err != nil {
 		c.fail(c.t.verdict(c.leafID, err))
@@ -631,16 +902,7 @@ func (c *Cursor) SeekLT(probe []byte) bool {
 	if !c.decodeGrpN(g, 1) {
 		return false
 	}
-	lo, hi := 0, len(c.ents)
-	for lo < hi {
-		mid := int(uint(lo+hi) >> 1)
-		if bytes.Compare(c.key(mid), probe) < 0 {
-			lo = mid + 1
-		} else {
-			hi = mid
-		}
-	}
-	return c.guardSeekLT(c.settleBackward(lo-1), probe)
+	return c.guardSeekLT(c.settleBackward(c.searchEnts(probe)-1), probe)
 }
 
 func (c *Cursor) guardSeekGE(ok bool, probe []byte) bool {
@@ -743,7 +1005,7 @@ func (c *Cursor) advanceLeaf() bool {
 		return false
 	}
 	if c.sfxOn {
-		return c.descendFirstMatch(kid)
+		return c.descendFirstMatch(kid, nil, false)
 	}
 	return c.descend(kid, c.pickFirst)
 }
@@ -761,7 +1023,7 @@ func (c *Cursor) prevLeaf() bool {
 		return false
 	}
 	if c.sfxOn {
-		return c.descendLastMatch(kid) && c.decodeGrpN(c.nGrps-1, 1)
+		return c.descendLastMatch(kid, nil, false) && c.decodeGrpN(c.nGrps-1, 1)
 	}
 	return c.descend(kid, c.pickLast) && c.decodeGrpN(c.nGrps-1, 1)
 }

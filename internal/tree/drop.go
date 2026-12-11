@@ -116,7 +116,7 @@ func (t *Tree) drop(skip func(id node.UnitID, units int, err error)) error {
 	t.dirty = true
 	// Every cached position into the old state is now meaningless.
 	t.gen++
-	t.hintBounds = false
+	t.clearHint()
 	t.wcValid = false
 	return nil
 }

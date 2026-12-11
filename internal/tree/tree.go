@@ -128,21 +128,29 @@ type Tree struct {
 	hintGen  uint64
 	hintMiss uint8 // consecutive probe misses; the probe disarms at the cap
 
-	// The containment upgrade: the hinted leaf's stored key range,
-	// extracted lazily when correlation shows (a descent landing on the
-	// hinted leaf). Within [hintLo, hintHi] the leaf's routing window
-	// contains the probe, so absence in the leaf proves absence in the
-	// tree — the NXDOMAIN shape needs no descent. Not armed when either
-	// edge key is an overflow form: truncated resident bounds cannot
-	// prove containment.
-	hintBounds      bool
-	hintFirst       bool
-	hintLoOK        bool
-	hintHiOK        bool
-	hintLo, hintHi  []byte
-	hintLoSink      func(k, v []byte, ke *node.KeyExtentRef, ve *node.ExtentRef)
-	hintHiSink      func(k, v []byte, ke *node.KeyExtentRef, ve *node.ExtentRef)
-	chainSink       func(sid node.UnitID, sb []byte) bool
+	// The routing-fence containment upgrade: the hinted leaf's exact
+	// half-open routing interval [hintLo, hintHi) captured during the
+	// first descent as (hintLoID, hintLoIdx) / (hintHiID, hintHiIdx) —
+	// plain value IDs with zero borrowed page pointers or GC write
+	// barriers — and materialized lazily on the first hintProbe (zero
+	// SepAt cost on uncorrelated descents). Within [hintLo, hintHi) the
+	// leaf owns the entire key range — including leaf-edge gaps — so
+	// absence proves tree-wide absence immediately without descending,
+	// and probes outside [hintLo, hintHi) skip the leaf search altogether.
+	// Disarmed if either bounding separator is an overflow form
+	// (KeyExt != nil) or fails SepAt.
+	hintBounds     bool
+	hintHasLo      bool
+	hintHasHi      bool
+	hintFenceState uint8
+	hintLoIdx      int32
+	hintHiIdx      int32
+	hintLoID       node.UnitID
+	hintHiID       node.UnitID
+	hintLo, hintHi []byte
+	quiescentGen   uint64 // matches gen on read-only views when root quiescence is cached
+	quiescent      bool
+	chainSink      func(sid node.UnitID, sb []byte) bool
 	judgedIDs       []node.UnitID
 	judgedChainSink func(sid node.UnitID, sb []byte) bool
 
@@ -162,9 +170,10 @@ type Tree struct {
 
 	// bb is non-nil when branch carries the message-buffer capability:
 	// the write path buffers messages at the root and drains them down
-	// in batches, the read path consults buffers along the descent, and
-	// the descent hint and rightmost write cache stay off (both bypass
-	// interior levels, which is exactly where buffered state lives).
+	// in batches, the rightmost write cache stays off, and buffered or
+	// writable reads consult branch buffers along the descent (read-only
+	// quiescent trees whose root carries flagSubtreeBuffered == 0 bypass
+	// buffers and dispatch Get through getPlain + hintProbe).
 	// Placed with the buffered-path state, below the hot fields.
 	bb BufferedBranch
 
@@ -270,6 +279,20 @@ func (t *Tree) ResetReader(cfg node.Config, leaf Leaf, branch Branch, root node.
 
 const genPoisonBit uint64 = 1 << 63
 
+const (
+	hintFenceNone uint8 = iota
+	hintFencePending
+	hintFenceDisarmed
+)
+
+func (t *Tree) clearHint() {
+	t.hintID = 0
+	t.hintBounds = false
+	t.hintHasLo, t.hintHasHi = false, false
+	t.hintFenceState = hintFenceNone
+	t.hintLoID, t.hintHiID = 0, 0
+}
+
 // ResetReaderBound is ResetReader when cfg already carries LeafType,
 // BranchType, and a positive InlineT matching leaf and branch, and bb is
 // branch's pre-resolved BufferedBranch capability (nil when unbuffered).
@@ -289,14 +312,12 @@ func (t *Tree) ResetReaderBound(cfg node.Config, leaf Leaf, branch Branch, bb Bu
 	t.wcValid, t.hintBounds = false, false
 	t.drainTop, t.enqPathTop = 0, 0
 	t.units = nil
-	t.gen = (t.gen &^ genPoisonBit) + 1 // outstanding cursors on the previous state die
+	t.gen = (t.gen &^ genPoisonBit) + 1 // invalidates outstanding cursors, hintGen, and quiescentGen
 }
 
 func (t *Tree) initSinks() {
 	t.sinkOwner = t
 	t.tcFn = t.tc
-	t.hintLoSink = t.onHintLo
-	t.hintHiSink = t.onHintHi
 	t.chainSink = t.onChainPage
 	t.judgedChainSink = t.onJudgedChainPage
 	t.visitKidSink = t.onVisitKid
@@ -685,6 +706,8 @@ func (t *Tree) SetRoot(root node.UnitID, dirty bool) {
 	t.poisoned = nil
 	t.gen = (t.gen &^ genPoisonBit) + 1 // outstanding cursors stand on discarded state
 	t.wcValid = false
+	t.clearHint()
+	t.quiescentGen, t.quiescent = 0, false
 }
 
 // Poisoned returns the error that made the write state abort-only, or
@@ -891,9 +914,29 @@ func (t *Tree) Get(key []byte) (val []byte, ok bool, err error) {
 		return nil, false, nil
 	}
 	if t.bb != nil {
+		if t.w == nil && t.quiescentGen == t.gen && t.quiescent {
+			return t.getPlain(key)
+		}
 		return t.getBuffered(key)
 	}
 	return t.getPlain(key)
+}
+
+func (t *Tree) recordHintLeaf(id, loID node.UnitID, loIdx int, hiID node.UnitID, hiIdx int) {
+	if id == t.hintID && t.hintGen == t.gen {
+		t.hintMiss = 0
+		if t.hintBounds || t.hintFenceState != hintFenceNone {
+			return
+		}
+	} else {
+		if t.hintGen != t.gen {
+			t.hintMiss = 0
+		}
+		t.hintID, t.hintGen, t.hintBounds = id, t.gen, false
+	}
+	t.hintLoID, t.hintLoIdx = loID, int32(loIdx)
+	t.hintHiID, t.hintHiIdx = hiID, int32(hiIdx)
+	t.hintFenceState = hintFencePending
 }
 
 // getPlain is the unbuffered point get, outlined verbatim so the
@@ -918,6 +961,8 @@ func (t *Tree) getPlain(key []byte) (val []byte, ok bool, err error) {
 		}
 	}
 	id := t.root
+	var loID, hiID node.UnitID
+	loIdx, hiIdx := -1, -1
 	for depth := 0; ; depth++ {
 		if depth > maxDepth {
 			return nil, false, fmt.Errorf("%w: descent exceeded depth %d", ErrCorrupt, maxDepth)
@@ -927,26 +972,9 @@ func (t *Tree) getPlain(key []byte) (val []byte, ok bool, err error) {
 			return nil, false, err
 		}
 		if isLeaf {
-			if t.hintGen != t.gen {
-				// Bounds from another generation may describe a page id
-				// that an in-place rebuild has since repartitioned:
-				// trusting them would prove absence for keys that moved
-				// to a sibling. Fresh landing, fresh extraction.
-				t.hintBounds = false
+			if depth > 0 {
+				t.recordHintLeaf(id, loID, loIdx, hiID, hiIdx)
 			}
-			if id == t.hintID {
-				// The hint would have answered: a burst of correlated
-				// reads re-arms a probe the miss streak had disarmed —
-				// and earns the containment extraction, so repeated
-				// absent probes in this leaf's range stop descending.
-				t.hintMiss = 0
-				if !t.hintBounds {
-					t.extractHintBounds(b)
-				}
-			} else {
-				t.hintBounds = false
-			}
-			t.hintID, t.hintGen = id, t.gen
 			v, ve, hasVE, ok, err := t.leaf.Search(&t.cfg, b, key, &t.kb, t.tcFn)
 			if err != nil {
 				return nil, false, t.verdict(id, err)
@@ -966,25 +994,164 @@ func (t *Tree) getPlain(key []byte) (val []byte, ok bool, err error) {
 			}
 			return v, true, nil
 		}
-		next, err := t.branch.Descend(&t.cfg, b, key, t.tcFn)
+		i, next, err := t.branch.DescendIdx(&t.cfg, b, key, t.tcFn)
 		if err != nil {
 			return nil, false, t.verdict(id, err)
 		}
 		if err := t.checkTC(); err != nil {
 			return nil, false, err
 		}
+		if i >= 0 {
+			loID, loIdx = id, i
+		}
+		if i+1 < node.Count(b) {
+			hiID, hiIdx = id, i+1
+		}
 		id = next
 	}
 }
 
-// hintProbe searches the hinted leaf. Only a positive hit is
-// meaningful; every failure mode — unreadable page, foreign type, a
-// comparator error, plain absence — reports a miss and the caller runs
-// the full descent, which surfaces real corruption properly: a FAILED
-// verification is never marked verified, so the descent's own
-// Frame read of the same frame repeats the check instead of dedup-
-// skipping it.
+// getPlainFrom resumes a plain descent from an already-verified page at
+// startDepth (used by getBuffered when encountering a quiescent root or
+// quiescent sub-branch). Keeping getPlain's own loop flat avoids adding a
+// non-inlined wrapper frame to every unbuffered point lookup.
+func (t *Tree) getPlainFrom(id node.UnitID, firstB []byte, firstIsLeaf bool, startDepth int, key []byte, armHint bool) (val []byte, ok bool, err error) {
+	var loID, hiID node.UnitID
+	loIdx, hiIdx := -1, -1
+	for depth := startDepth; ; depth++ {
+		if depth > maxDepth {
+			return nil, false, fmt.Errorf("%w: descent exceeded depth %d", ErrCorrupt, maxDepth)
+		}
+		var b []byte
+		var isLeaf bool
+		if depth == startDepth && firstB != nil {
+			b, isLeaf = firstB, firstIsLeaf
+		} else {
+			b, isLeaf, err = t.nodePage(id)
+			if err != nil {
+				return nil, false, err
+			}
+		}
+		if isLeaf {
+			if armHint && depth > 0 {
+				t.recordHintLeaf(id, loID, loIdx, hiID, hiIdx)
+			}
+			v, ve, hasVE, ok, err := t.leaf.Search(&t.cfg, b, key, &t.kb, t.tcFn)
+			if err != nil {
+				return nil, false, t.verdict(id, err)
+			}
+			if err := t.checkTC(); err != nil {
+				return nil, false, err
+			}
+			if !ok {
+				return nil, false, nil
+			}
+			if hasVE {
+				ext, err := t.extent(ve.Page, ve.Len)
+				if err != nil {
+					return nil, false, err
+				}
+				return ext, true, nil
+			}
+			return v, true, nil
+		}
+		i, next, err := t.branch.DescendIdx(&t.cfg, b, key, t.tcFn)
+		if err != nil {
+			return nil, false, t.verdict(id, err)
+		}
+		if err := t.checkTC(); err != nil {
+			return nil, false, err
+		}
+		if armHint {
+			if i >= 0 {
+				loID, loIdx = id, i
+			}
+			if i+1 < node.Count(b) {
+				hiID, hiIdx = id, i+1
+			}
+		}
+		id = next
+	}
+}
+
+// loadRoutingFence materializes a leaf's exact half-open routing interval
+// [lo, hi) from the lowest enclosing branch separators recorded during
+// descent. An overflow bounding separator (KeyExt != nil) or a SepAt
+// verdict disarms the fence cleanly (ok == false).
+func (t *Tree) loadRoutingFence(loPage []byte, loIdx int, hiPage []byte, hiIdx int, loDst, hiDst []byte) (lo []byte, hasLo bool, hi []byte, hasHi bool, ok bool) {
+	lo, hi = loDst[:0], hiDst[:0]
+	if loPage != nil {
+		s, err := t.branch.SepAt(&t.cfg, loPage, loIdx, &t.kb)
+		if err != nil || s.KeyExt != nil {
+			return lo, false, hi, false, false
+		}
+		lo = append(lo, s.Key...)
+		hasLo = true
+	}
+	if hiPage != nil {
+		s, err := t.branch.SepAt(&t.cfg, hiPage, hiIdx, &t.kb)
+		if err != nil || s.KeyExt != nil {
+			return lo, false, hi, false, false
+		}
+		hi = append(hi, s.Key...)
+		hasHi = true
+	}
+	return lo, hasLo, hi, hasHi, true
+}
+
+// loadHintFence materializes the hinted leaf's exact routing fence [hintLo, hintHi)
+// from the branch page IDs recorded during its first descent.
+func (t *Tree) loadHintFence() {
+	var loPage, hiPage []byte
+	var err error
+	if t.hintLoID != 0 {
+		loPage, err = t.typedPage(t.hintLoID, t.cfg.BranchType)
+		if err != nil {
+			t.hintBounds = false
+			t.hintFenceState = hintFenceDisarmed
+			return
+		}
+	}
+	if t.hintHiID != 0 {
+		if t.hintHiID == t.hintLoID {
+			hiPage = loPage
+		} else {
+			hiPage, err = t.typedPage(t.hintHiID, t.cfg.BranchType)
+			if err != nil {
+				t.hintBounds = false
+				t.hintFenceState = hintFenceDisarmed
+				return
+			}
+		}
+	}
+	var ok bool
+	t.hintLo, t.hintHasLo, t.hintHi, t.hintHasHi, ok = t.loadRoutingFence(loPage, int(t.hintLoIdx), hiPage, int(t.hintHiIdx), t.hintLo, t.hintHi)
+	if !ok {
+		t.hintBounds = false
+		t.hintFenceState = hintFenceDisarmed
+		return
+	}
+	t.hintBounds = true
+	t.hintFenceState = hintFenceNone
+}
+
+// hintProbe checks the hinted leaf using its routing fence [hintLo, hintHi).
+// When the fence is armed and key falls outside [hintLo, hintHi), the leaf
+// search is skipped immediately. When key lies inside [hintLo, hintHi), both
+// hits and misses are authoritative — proving absence on the very first miss
+// including in leaf-edge gaps — while any frame/decode/comparator fault
+// falls through to a full descent so real corruption surfaces properly.
 func (t *Tree) hintProbe(key []byte) (val []byte, ve node.ExtentRef, hasVE, ok, absent bool) {
+	if !t.hintBounds && t.hintFenceState == hintFencePending {
+		t.loadHintFence()
+	}
+	if t.hintBounds {
+		if (t.hintHasLo && bytes.Compare(key, t.hintLo) < 0) ||
+			(t.hintHasHi && bytes.Compare(key, t.hintHi) >= 0) {
+			t.hintMiss++
+			return nil, node.ExtentRef{}, false, false, false
+		}
+	}
 	var b []byte
 	if t.cfg.Checksums || t.cfg.Encrypted {
 		var err error
@@ -1014,57 +1181,14 @@ func (t *Tree) hintProbe(key []byte) (val []byte, ve node.ExtentRef, hasVE, ok, 
 	}
 	if found {
 		t.hintMiss = 0
-		if !t.hintBounds {
-			// A probe hit is correlation evidence, and the page is in
-			// hand: arm the containment bounds now.
-			t.extractHintBounds(b)
-		}
 		return v, ve, hasVE, true, false
 	}
-	if t.hintBounds &&
-		bytes.Compare(key, t.hintLo) >= 0 && bytes.Compare(key, t.hintHi) <= 0 {
-		// Contained and absent from the leaf: absent from the tree —
-		// the containment proof, and a hit for the streak.
+	if t.hintBounds {
+		// Contained within the leaf's exact routing interval [hintLo, hintHi)
+		// and absent from the leaf: proven absent from the tree.
 		t.hintMiss = 0
 		return nil, node.ExtentRef{}, false, false, true
 	}
 	t.hintMiss++
 	return nil, node.ExtentRef{}, false, false, false
-}
-
-func (t *Tree) onHintLo(k, _ []byte, ke *node.KeyExtentRef, _ *node.ExtentRef) {
-	if t.hintFirst {
-		t.hintLo = append(t.hintLo[:0], k...)
-		t.hintLoOK = ke == nil
-		t.hintFirst = false
-	}
-}
-
-func (t *Tree) onHintHi(k, _ []byte, ke *node.KeyExtentRef, _ *node.ExtentRef) {
-	t.hintHi = append(t.hintHi[:0], k...)
-	t.hintHiOK = ke == nil
-}
-
-// extractHintBounds copies the leaf's first and last stored keys. An
-// overflow edge key leaves the bounds disarmed: its resident bytes
-// cannot bound containment safely.
-func (t *Tree) extractHintBounds(b []byte) {
-	n := node.Groups(b)
-	if n == 0 {
-		return
-	}
-	if t.hintLoSink == nil {
-		t.hintLoSink = t.onHintLo
-		t.hintHiSink = t.onHintHi
-	}
-	t.hintFirst, t.hintLoOK, t.hintHiOK = true, false, false
-	err := t.leaf.DecodeGroup(&t.cfg, b, 0, &t.kb, t.hintLoSink)
-	if err != nil {
-		// A verdict here disarms the bounds; the descent that reads
-		// the page surfaces it.
-		t.hintBounds = false
-		return
-	}
-	err = t.leaf.DecodeGroup(&t.cfg, b, n-1, &t.kb, t.hintHiSink)
-	t.hintBounds = err == nil && t.hintLoOK && t.hintHiOK
 }

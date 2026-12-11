@@ -220,7 +220,7 @@ func (t *Tree) RelocateCircuitSlice(wins []node.UnitRange, budget, visitBudget i
 		t.root = nid
 		t.dirty = true
 		t.gen++
-		t.hintBounds = false
+		t.clearHint()
 		t.wcValid = false
 	}
 	if err == errMaintSpace {
@@ -229,7 +229,7 @@ func (t *Tree) RelocateCircuitSlice(wins []node.UnitRange, budget, visitBudget i
 	moved, visited, stopPath, stopped := rw.moved, rw.visited, rw.stopPath, rw.stopped
 	rw.clearRefs()
 	if err != nil {
-		t.hintBounds = false
+		t.clearHint()
 		t.wcValid = false
 		return moved, visited, nil, false, t.poison(err)
 	}

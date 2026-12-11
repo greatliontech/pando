@@ -49,6 +49,8 @@ const (
 // getBuffered is Get over a buffered tree: buffers along the descent
 // answer before the leaf does. A put message's value is served borrowed
 // from the branch page — the same lifetime contract as a leaf value.
+// Quiescent roots and quiescent subtrees (flagSubtreeBuffered == 0) hand
+// off directly to the canonical plain descent (getPlainFrom).
 func (t *Tree) getBuffered(key []byte) (val []byte, ok bool, err error) {
 	id := t.root
 	for depth := 0; ; depth++ {
@@ -59,25 +61,16 @@ func (t *Tree) getBuffered(key []byte) (val []byte, ok bool, err error) {
 		if err != nil {
 			return nil, false, err
 		}
-		if isLeaf {
-			v, ve, hasVE, ok, err := t.leaf.Search(&t.cfg, b, key, &t.kb, t.tcFn)
-			if err != nil {
-				return nil, false, t.verdict(id, err)
+		if depth == 0 {
+			q := isLeaf || !node.SubtreeBuffered(b)
+			if t.w == nil {
+				t.quiescentGen, t.quiescent = t.gen, q
 			}
-			if err := t.checkTC(); err != nil {
-				return nil, false, err
+			if q {
+				return t.getPlainFrom(id, b, isLeaf, 0, key, t.w == nil)
 			}
-			if !ok {
-				return nil, false, nil
-			}
-			if hasVE {
-				ext, err := t.extent(ve.Page, ve.Len)
-				if err != nil {
-					return nil, false, err
-				}
-				return ext, true, nil
-			}
-			return v, true, nil
+		} else if isLeaf || !node.SubtreeBuffered(b) {
+			return t.getPlainFrom(id, b, isLeaf, depth, key, false)
 		}
 		m, found, err := t.bb.BufferRead(&t.cfg, b, key)
 		if err != nil {

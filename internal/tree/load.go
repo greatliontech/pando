@@ -50,7 +50,7 @@ func (t *Tree) Load(next func() (key, val []byte, ok bool, err error)) error {
 	// build below allocates only, so the cache and hint stay off until
 	// the next descent.
 	t.gen++
-	t.hintBounds = false
+	t.clearHint()
 	t.wcValid = false
 
 	ld := loader{t: t}

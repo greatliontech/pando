@@ -78,6 +78,8 @@ type mergeCursor struct {
 	// are immutable.
 	leafID   node.UnitID
 	leafPage []byte
+	seedPage []byte // transient one-shot root page seeded by Cursor.resolveBuffered
+	seedLeaf bool
 	grp      int // decoded restart group of leafPage
 	nGrps    int
 
@@ -118,6 +120,7 @@ func (m *mergeCursor) reset(t *Tree) {
 	m.earena = m.earena[:0]
 	m.li = 0
 	m.leafID, m.leafPage = 0, nil
+	m.seedPage, m.seedLeaf = nil, false
 	m.grp, m.nGrps = 0, 0
 	if m.key == nil {
 		m.key = []byte{} // non-nil: a valid empty key is never nil
@@ -146,6 +149,7 @@ func (m *mergeCursor) releasePages() {
 	clear(m.predMsgs[:cap(m.predMsgs)])
 	m.predMsgs = m.predMsgs[:0]
 	m.leafID, m.leafPage = 0, nil
+	m.seedPage, m.seedLeaf = nil, false
 	m.val, m.ve = nil, nil
 	m.t = nil
 	m.valid, m.err = false, nil
@@ -173,11 +177,20 @@ func (m *mergeCursor) live() bool {
 	return true
 }
 
+func (m *mergeCursor) seedRoot(b []byte, isLeaf bool) {
+	m.seedPage, m.seedLeaf = b, isLeaf
+}
+
 // nodeOf reads, verifies and types a node page through the tree's one
 // classification: the page and whether it is the tree's leaf; a page
 // of neither node kind fails the cursor as corrupt before any layout
 // reads it.
 func (m *mergeCursor) nodeOf(id node.UnitID) (b []byte, isLeaf bool, ok bool) {
+	if m.seedPage != nil && id == m.t.root {
+		b, isLeaf = m.seedPage, m.seedLeaf
+		m.seedPage, m.seedLeaf = nil, false
+		return b, isLeaf, true
+	}
 	b, isLeaf, err := m.t.nodePage(id)
 	if err != nil {
 		m.fail(err)
@@ -208,6 +221,10 @@ func (m *mergeCursor) pushLevel(id node.UnitID, b []byte) *mLevel {
 	lv.prev = node.Msg{}
 	lv.prevAt = -1
 	lv.prevOrdAt = -1
+	if !node.SubtreeBuffered(b) {
+		lv.run = runView{t: m.t, id: id, page: b, n: 0}
+		return lv
+	}
 	run, err := m.t.bufferedRunInto(id, b, lv.msgsBuf[:0])
 	if err != nil {
 		lv.run = runView{}
@@ -932,6 +949,8 @@ func (m *mergeCursor) predRec(id node.UnitID, depth int, bound []byte) bool {
 	var run runView
 	if depth < len(m.lv) && m.lv[depth].id == id {
 		run = m.lv[depth].run
+	} else if !node.SubtreeBuffered(b) {
+		run = runView{t: m.t, id: id, page: b, n: 0}
 	} else {
 		var verr error
 		run, verr = m.t.bufferedRunInto(id, b, m.predMsgs[:0])

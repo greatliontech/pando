@@ -699,6 +699,23 @@ func TestTreeBoundaryAndGateTable(t *testing.T) {
 				if built := bb.Build(&scfg, rootPage, seps, ptr0); built != len(seps) {
 					t.Fatalf("rebuild rootPage built %d/%d", built, len(seps))
 				}
+				// First verify quiescent BranchBuffered bypass (flagSubtreeBuffered == 0):
+				// SeekGE and cached-leaf SeekGE still enforce probe-order postconditions.
+				rdQ := NewReader(scfg, lc.leaf, node.BranchBuffered{}, wtb.Root(), mpb)
+				cQ := rdQ.Cursor()
+				if cQ.SeekGE([]byte("iz")) || !errors.Is(cQ.Err(), ErrCorrupt) {
+					t.Fatalf("quiescent buffered SeekGE err=%v valid=%v, want ErrCorrupt", cQ.Err(), cQ.Valid())
+				}
+				cQSame := rdQ.Cursor()
+				if !cQSame.First() {
+					t.Fatalf("quiescent buffered First failed: %v", cQSame.Err())
+				}
+				if cQSame.SeekGE([]byte("iz")) || !errors.Is(cQSame.Err(), ErrCorrupt) {
+					t.Fatalf("quiescent buffered cached-leaf SeekGE(iz): valid=%v key=%q err=%v, want ErrCorrupt", cQSame.Valid(), cQSame.Key(), cQSame.Err())
+				}
+				// Now mark rootPage subtree-buffered so mergeCursor runs and verifies
+				// its frontier/order guards across SeekGE, Last, SeekLT, and cached-leaf SeekGE.
+				node.SetSubtreeBuffered(rootPage, true)
 				rd := NewReader(scfg, lc.leaf, node.BranchBuffered{}, wtb.Root(), mpb)
 				c := rd.Cursor()
 				if c.SeekGE([]byte("iz")) {
