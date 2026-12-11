@@ -281,12 +281,21 @@ func (t *Tree) enqueueRoot(m node.Msg) error {
 // geometry, not merely the common one.
 const maxReinjects = 64
 
+// markPathSubtreeBuffered sets the conservative subtree-buffered bit on
+// every buffered branch ancestor in path.
+func markPathSubtreeBuffered(path []level) {
+	for i := range path {
+		node.SetSubtreeBuffered(path[i].buf, true)
+	}
+}
+
 // enqueue places m in the buffer of the branch at (id, buf), draining
 // it first when full; path holds the branch's ancestors (top-down).
 func (t *Tree) enqueue(path []level, id node.UnitID, buf []byte, m node.Msg) error {
 	if ok, err := t.bb.AppendMessage(&t.cfg, buf, m); err != nil {
 		return t.verdict(id, err)
 	} else if ok {
+		markPathSubtreeBuffered(path)
 		// No ancestor widening: the node-tier append widened THIS
 		// page's suffix bounds, and every ancestor already widened when
 		// the message passed through it (all messages enter at the root
@@ -297,6 +306,9 @@ func (t *Tree) enqueue(path []level, id node.UnitID, buf []byte, m node.Msg) err
 	}
 	if t.cfg.SpillDepth > 0 {
 		if ok, err := t.spill(id, buf, m); err != nil || ok {
+			if err == nil {
+				markPathSubtreeBuffered(path)
+			}
 			return err
 		}
 		// The sidecar cannot absorb more: a drain is forced.
@@ -324,6 +336,7 @@ func (t *Tree) enqueue(path []level, id node.UnitID, buf []byte, m node.Msg) err
 			if ok, err := t.bb.AppendMessage(&t.cfg, buf, m); err != nil {
 				return t.verdict(id, err)
 			} else if ok {
+				markPathSubtreeBuffered(path)
 				return nil
 			}
 			// The fullest band alone freed too little; fall through
@@ -343,6 +356,7 @@ func (t *Tree) enqueue(path []level, id node.UnitID, buf []byte, m node.Msg) err
 	if ok, err := t.bb.AppendMessage(&t.cfg, buf, m); err != nil {
 		return t.verdict(id, err)
 	} else if ok {
+		markPathSubtreeBuffered(path)
 		return nil
 	}
 	// The message alone does not fit an empty buffer: apply it directly
@@ -722,7 +736,13 @@ func (t *Tree) drain(path []level, id node.UnitID, buf []byte) (deep bool, err e
 	if err := t.resetBuffer(id, buf); err != nil {
 		return false, err
 	}
-	return t.deliver(path, id, buf, msgs, nil)
+	deep, allLeaves, err := t.deliver(path, id, buf, msgs, nil)
+	if err == nil && !deep && allLeaves {
+		// Uniform leaf depth guarantees every child of this branch is a leaf:
+		// with an empty in-page buffer and no sidecar, the entire subtree is quiescent.
+		node.SetSubtreeBuffered(buf, false)
+	}
+	return deep, err
 }
 
 // resetBuffer empties the branch's buffer bookkeeping and retires the
@@ -813,9 +833,16 @@ func (t *Tree) drainFullest(path []level, id node.UnitID, buf []byte) (deep bool
 	keep := append(df.keep[:0], msgs[:lo]...)
 	keep = append(keep, msgs[hi:]...)
 	df.keep = keep
-	deep, err = t.deliver(path, id, buf, msgs[lo:hi], keep)
+	var allLeaves bool
+	deep, allLeaves, err = t.deliver(path, id, buf, msgs[lo:hi], keep)
 	if err != nil || deep {
 		return deep, err
+	}
+	if len(keep) == 0 {
+		if allLeaves {
+			node.SetSubtreeBuffered(buf, false)
+		}
+		return false, nil
 	}
 	for _, k := range keep {
 		if ok, err := t.bb.AppendMessage(&t.cfg, buf, k); err != nil {
@@ -843,7 +870,10 @@ func (t *Tree) drainFullest(path []level, id node.UnitID, buf []byte) (deep bool
 		if err := t.resetBuffer(id, buf); err != nil {
 			return false, err
 		}
-		d2, err := t.deliver(path, id, buf, keep, nil)
+		d2, allLeaves2, err := t.deliver(path, id, buf, keep, nil)
+		if err == nil && !d2 && allLeaves2 {
+			node.SetSubtreeBuffered(buf, false)
+		}
 		return deep || d2, err
 	}
 	return deep, nil
@@ -853,32 +883,39 @@ func (t *Tree) drainFullest(path []level, id node.UnitID, buf []byte) (deep bool
 // keepers are undelivered messages the CALLER still owns; on a
 // structural change they re-enter at the root along with the
 // undelivered tail, because the caller's held page can no longer
-// re-append them safely.
-func (t *Tree) deliver(path []level, id node.UnitID, buf []byte, msgs, keepers []node.Msg) (deep bool, err error) {
+// re-append them safely. allLeaves reports whether at least one message
+// was delivered and every delivered child was a leaf (uniform tree depth
+// implies all children of buf are leaves).
+func (t *Tree) deliver(path []level, id node.UnitID, buf []byte, msgs, keepers []node.Msg) (deep, allLeaves bool, err error) {
+	sawLeaf, sawBranch := false, false
 	for i := 0; i < len(msgs); i++ {
 		snap := t.structGen
 		m := msgs[i]
 		idx, child, err := t.branch.DescendIdx(&t.cfg, buf, m.Key, t.tcFn)
 		if err != nil {
-			return deep, t.verdict(id, err)
+			return deep, false, t.verdict(id, err)
 		}
 		if err := t.checkTC(); err != nil {
-			return deep, err
+			return deep, false, err
 		}
 		cid, cbuf, cleaf, err := t.writableNode(child)
 		if err != nil {
-			return deep, err
+			return deep, false, err
 		}
 		if cid != child {
 			t.branch.SetChild(&t.cfg, buf, idx, cid)
 		}
 		childPath := append(path, level{id: id, idx: idx, buf: buf})
 		if cleaf {
+			sawLeaf = true
 			if err := t.applyMsgAtLeaf(childPath, cid, cbuf, m); err != nil {
-				return deep, err
+				return deep, false, err
 			}
-		} else if err := t.enqueue(childPath, cid, cbuf, m); err != nil {
-			return deep, err
+		} else {
+			sawBranch = true
+			if err := t.enqueue(childPath, cid, cbuf, m); err != nil {
+				return deep, false, err
+			}
 		}
 		// pushSep and removeEmpty bump the structural-change counter: an
 		// in-place splice keeps this page's routing valid, but a branch
@@ -893,18 +930,18 @@ func (t *Tree) deliver(path []level, id node.UnitID, buf []byte, msgs, keepers [
 			t.reinjects++ // one ROUND: this drain's residue re-enters
 			for _, rem := range msgs[i+1:] {
 				if err := t.reinject(rem); err != nil {
-					return deep, err
+					return deep, false, err
 				}
 			}
 			for _, rem := range keepers {
 				if err := t.reinject(rem); err != nil {
-					return deep, err
+					return deep, false, err
 				}
 			}
-			return deep, nil
+			return deep, false, nil
 		}
 	}
-	return deep, nil
+	return deep, sawLeaf && !sawBranch, nil
 }
 
 // mergedRunViewInto returns the merged view of a sidecar-extended buffer:

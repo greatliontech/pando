@@ -100,12 +100,14 @@ func FuzzOverflowKeyCutAndSingleton(f *testing.F) {
 			if err := l.Validate(cfg, page); err != nil {
 				t.Fatalf("%s: Validate: %v", leafName(l), err)
 			}
-			ce := cfg.contentEnd()
+			grpCounts, ok := LeafGroupCounts(cfg, page, nil)
+			if !ok {
+				t.Fatalf("%s: LeafGroupCounts failed", leafName(l))
+			}
 			nGrps := Groups(page)
 			var kb []byte
 			for g := 0; g < nGrps; g++ {
-				rec := page[ce-4*(g+1) : ce-4*g]
-				grpCnt := int(rec[2])
+				grpCnt := int(grpCounts[g])
 				idx := 0
 				if err := l.DecodeGroup(cfg, page, g, &kb, func(k, _ []byte, ke *KeyExtentRef, _ *ExtentRef) {
 					if ke != nil {

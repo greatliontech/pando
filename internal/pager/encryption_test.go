@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"math"
 	"strings"
 	"testing"
@@ -351,15 +352,18 @@ func TestRecoverShortFilesAndMalformedMetaInvariants(t *testing.T) {
 		return v
 	}
 
-	// 1. Short v2 header (< EncryptedSlotSize, e.g. 16 B and 100 B) must hit
-	// REQ-format-version-gate ("unrecognized format version 2"), not ErrCorrupt.
-	for _, n := range []int{16, 100} {
-		buf := make([]byte, n)
-		copy(buf[0:8], "pando\x00db")
-		binary.LittleEndian.PutUint32(buf[8:12], 2)
-		_, err := Open("", Options{MaxSize: 1 << 20, VFS: seedVFS(buf)})
-		if err == nil || errors.Is(err, node.ErrCorrupt) || !strings.Contains(err.Error(), "unrecognized format version 2") {
-			t.Fatalf("%d-byte v2 file Open = %v, want unrecognized format version 2 without ErrCorrupt", n, err)
+	// 1. Short unsupported-version header (< EncryptedSlotSize, e.g. 16 B and 100 B)
+	// must hit REQ-format-version-gate ("unrecognized format version N"), not ErrCorrupt.
+	for _, ver := range []uint32{1, file.FormatVersion + 1} {
+		want := fmt.Sprintf("unrecognized format version %d", ver)
+		for _, n := range []int{16, 100} {
+			buf := make([]byte, n)
+			copy(buf[0:8], "pando\x00db")
+			binary.LittleEndian.PutUint32(buf[8:12], ver)
+			_, err := Open("", Options{MaxSize: 1 << 20, VFS: seedVFS(buf)})
+			if err == nil || errors.Is(err, node.ErrCorrupt) || !strings.Contains(err.Error(), want) {
+				t.Fatalf("%d-byte v%d file Open = %v, want %q without ErrCorrupt", n, ver, err, want)
+			}
 		}
 	}
 

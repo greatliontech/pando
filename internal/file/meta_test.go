@@ -12,7 +12,7 @@ import (
 // TestMetaRoundTrip pins the slot wire form and its self-check.
 func TestMetaRoundTrip(t *testing.T) {
 	m := Meta{
-		Version: 1, UnitSize: 8192, Seq: 42, HighWater: 7,
+		Version: FormatVersion, UnitSize: 8192, Seq: 42, HighWater: 7,
 		Root: 5, RPLHead: 9, RPLTail: 11, RPLHeadSkip: 3, Flags: FlagChecksums,
 		StoreID: [StoreIDSize]byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16},
 	}
@@ -21,6 +21,14 @@ func TestMetaRoundTrip(t *testing.T) {
 	got, ok := DecodeMeta(buf)
 	if !ok || got != m {
 		t.Fatalf("roundtrip: %+v ok=%v", got, ok)
+	}
+	// Pre-v2 format version 1 is rejected by DecodeMeta.
+	v1 := m
+	v1.Version = 1
+	v1buf := make([]byte, SlotSize)
+	EncodeMeta(v1buf, v1)
+	if _, ok := DecodeMeta(v1buf); ok {
+		t.Fatal("v1 meta slot decoded under v2 FormatVersion")
 	}
 	// Torn at every byte: any single-byte damage fails the check.
 	for i := 0; i < SlotSize; i++ {

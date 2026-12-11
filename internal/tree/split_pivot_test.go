@@ -562,37 +562,35 @@ func TestSeparatorTruncationAvoidsVersionSuffixes(t *testing.T) {
 				mp := newMemPager()
 				tr := NewWriter(cfg, node.LeafSegregated{}, node.BranchSegregated{}, 0, mp, nil)
 				pref := strings.Repeat("P", 900)
-				val := bytes.Repeat([]byte("V"), 190)
+				val := bytes.Repeat([]byte("V"), 95)
 				if !appendOrder {
 					// Seed a higher leaf first so the target leaf is not rightmost.
 					for v := 0; v < 12; v++ {
-						if err := tr.Put([]byte(pref+"Z"+suffix(v)), val); err != nil {
+						if err := tr.Put([]byte("Z"+pref+suffix(v)), val); err != nil {
 							t.Fatal(err)
 						}
 					}
 				}
 				tr.splitEscalations = 0
-				// Seed Group 0 with A(0) and B(9) while cnt < GroupTarget(4),
-				// splice A(1..4) and B(0..8) mid-group to reach 15 entries in
-				// Group 0, then append B(10) to force splitLeaf at n == 16.
-				if err := tr.Put([]byte(pref+"A"+suffix(0)), val); err != nil {
+				// Leading discriminator ("A"/"B"/"C") prevents page-wide SharedPrefix
+				// from collapsing the 900B shared body across distinct logical keys
+				// inside a half: seed A(0), B(0), C(0) into Group 0, grow B(1..9)
+				// in-place inside Group 0, then insert B(10) to force splitLeaf where
+				// neither distinct-logical-key split (A|B or B|C) fits at GroupTarget=4
+				// without escalating GroupTarget.
+				if err := tr.Put([]byte("A"+pref+suffix(0)), val); err != nil {
 					t.Fatal(err)
 				}
-				if err := tr.Put([]byte(pref+"B"+suffix(9)), val); err != nil {
+				if err := tr.Put([]byte("B"+pref+suffix(0)), val); err != nil {
 					t.Fatal(err)
 				}
-				for v := 1; v < 5; v++ {
-					if err := tr.Put([]byte(pref+"A"+suffix(v)), val); err != nil {
+				if err := tr.Put([]byte("C"+pref+suffix(0)), val); err != nil {
+					t.Fatal(err)
+				}
+				for v := 1; v <= 10; v++ {
+					if err := tr.Put([]byte("B"+pref+suffix(v)), val); err != nil {
 						t.Fatal(err)
 					}
-				}
-				for v := 0; v < 9; v++ {
-					if err := tr.Put([]byte(pref+"B"+suffix(v)), val); err != nil {
-						t.Fatal(err)
-					}
-				}
-				if err := tr.Put([]byte(pref+"B"+suffix(10)), val); err != nil {
-					t.Fatal(err)
 				}
 				if tr.splitEscalations == 0 {
 					t.Fatalf("expected splitLeaf to escalate GroupTarget for distinct-logical-key split")

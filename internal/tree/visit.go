@@ -24,7 +24,10 @@ import (
 // ErrRootRejected is a verifying walk's answer to a root its verdict
 // rejected: nothing is reachable, the walk ends with it, wrapping the
 // verdict's own error.
-const ErrRootRejected Error = "tree: root page rejected"
+const (
+	ErrRootRejected    Error            = "tree: root page rejected"
+	errSubtreeBuffered node.StructError = "type 0x5 page: buffered child under quiescent parent"
+)
 
 // visitFuncs receives a subtree's elements in deterministic DFS order:
 // the node page, its sidecar (buffered branches), its extent refs in
@@ -103,7 +106,7 @@ func (t *Tree) visit(id node.UnitID, depth int, f *visitFuncs) error {
 	if f.valExt == nil {
 		f.valExt = noopValExt
 	}
-	return t.visitRec(id, depth, f)
+	return t.visitRec(id, depth, f, false)
 }
 
 // reportMalformed handles a page whose structure refused to parse — its
@@ -175,7 +178,7 @@ func (t *Tree) visitSidecarChain(sid node.UnitID, judgedVerdict bool, f *visitFu
 	return sideErr
 }
 
-func (t *Tree) visitRec(id node.UnitID, depth int, f *visitFuncs) error {
+func (t *Tree) visitRec(id node.UnitID, depth int, f *visitFuncs, parentQuiescent bool) error {
 	if f.ctx != nil {
 		if err := f.ctx.Err(); err != nil {
 			return err
@@ -261,6 +264,11 @@ func (t *Tree) visitRec(id node.UnitID, depth int, f *visitFuncs) error {
 			}
 			return nil
 		}
+		if t.bb != nil && parentQuiescent && node.SubtreeBuffered(b) {
+			if err := t.reportMalformed(id, depth, f, &reported, errSubtreeBuffered); err != nil {
+				return err
+			}
+		}
 	}
 	if t.bb != nil && (f.sidecar != nil || f.verdict != nil) {
 		// The whole chain, newest-first: a walk that reported only the
@@ -319,8 +327,9 @@ func (t *Tree) visitRec(id node.UnitID, depth int, f *visitFuncs) error {
 		t.visitKids[depth] = t.visitKids[depth][:0]
 	}
 	kids := t.visitKids[depth]
+	childParentQuiescent := t.bb != nil && !node.SubtreeBuffered(b)
 	for _, kid := range kids {
-		if err := t.visitRec(kid, depth+1, f); err != nil {
+		if err := t.visitRec(kid, depth+1, f, childParentQuiescent); err != nil {
 			return err
 		}
 	}

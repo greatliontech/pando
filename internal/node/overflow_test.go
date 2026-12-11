@@ -52,15 +52,30 @@ func ovfFixture(c *Config, store extStore) []Entry {
 // of one with resident length T, and no delta ever follows one.
 func auditSingletons(t *testing.T, cfg *Config, l leaf, page []byte) {
 	t.Helper()
-	nR := pageRestarts(page)
+	_, isSeg := l.(LeafSegregated)
+	var nR, p, lim int
+	if isSeg {
+		var ok bool
+		nR, p, lim, _, _, ok = segLeafTable(cfg, page)
+		if !ok {
+			t.Fatal("segLeafTable failed")
+		}
+	} else {
+		nR = pageRestarts(page)
+	}
 	for j := 0; j < nR; j++ {
-		off := restartOff(cfg, page, j)
+		var off, cnt int
+		if isSeg {
+			off, cnt = segRestartOff(page, lim, j), segRestartCnt(page, lim, j)
+		} else {
+			off, cnt = restartOff(cfg, page, j), restartCnt(cfg, page, j)
+		}
 		if page[off]&entryKeyExt != 0 {
-			if cnt := restartCnt(cfg, page, j); cnt != 1 {
+			if cnt != 1 {
 				t.Fatalf("overflow restart in group %d of size %d, want singleton", j, cnt)
 			}
-			if kl := int(le.Uint16(page[off+1:])); kl != cfg.inlineT() {
-				t.Fatalf("overflow resident length %d, want T=%d", kl, cfg.inlineT())
+			if kl := int(le.Uint16(page[off+1:])); kl+p != cfg.inlineT() {
+				t.Fatalf("overflow resident length %d + prefix %d = %d, want T=%d", kl, p, kl+p, cfg.inlineT())
 			}
 		}
 	}
@@ -516,8 +531,9 @@ func TestDeleteReturnsFreedRefs(t *testing.T) {
 }
 
 // TestSegBranchPrefixPastThreshold: overflow separators whose full keys
-// share more than T bytes clamp the page prefix to T — the unclamped
-// prefix made residents negative (a build panic).
+// share more than T-4 bytes clamp the page prefix to T-4 — preserving at
+// least 4 resident post-prefix bytes for exact head4 ordering and preventing
+// negative resident lengths.
 func TestSegBranchPrefixPastThreshold(t *testing.T) {
 	cfg := testConfig(0)
 	cfg.InlineT = 64
@@ -536,8 +552,8 @@ func TestSegBranchPrefixPastThreshold(t *testing.T) {
 		if n := b.Build(cfg, page, seps, 7); n != 2 { // must not panic
 			t.Fatalf("%T built %d of 2", b, n)
 		}
-		if p := pagePrefix(page); p > cfg.inlineT() {
-			t.Fatalf("%T page prefix %d exceeds T=%d", b, p, cfg.inlineT())
+		if p := pagePrefix(page); p > cfg.inlineT()-head4Size {
+			t.Fatalf("%T page prefix %d exceeds T-4=%d", b, p, cfg.inlineT()-head4Size)
 		}
 		if got := descend(b, cfg, page, k1, store.tc); got != 1 {
 			t.Fatalf("%T k1 routed to %#x", b, got)

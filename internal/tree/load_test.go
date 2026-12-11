@@ -57,7 +57,7 @@ func loadShapes() []opShape {
 		key: func(rng *rand.Rand, i int) []byte {
 			return []byte(strings.Repeat("k", 700) + fmt.Sprintf("/%08d", i))
 		},
-		val: func(rng *rand.Rand, i int) []byte { return []byte("v") },
+		val: func(rng *rand.Rand, i int) []byte { return bytes.Repeat([]byte("v"), 48) },
 	}
 	chain := opShape{
 		name: "prefixchain",

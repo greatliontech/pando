@@ -21,9 +21,10 @@ func segbRefFits(c *Config, ps []Sep) bool {
 		p = lcp(ps[0].Key, ps[k-1].Key)
 	}
 	heap := 0
+	ovfCap := max(0, c.inlineT()-head4Size)
 	for _, s := range ps {
 		if s.KeyExt != nil {
-			p = min(p, c.inlineT())
+			p = min(p, min(ovfCap, max(0, min(len(s.Key), c.inlineT())-head4Size)))
 		}
 	}
 	for _, s := range ps {
@@ -33,7 +34,7 @@ func segbRefFits(c *Config, ps []Sep) bool {
 			heap += len(s.Key) - p
 		}
 	}
-	return branchStart(c)+2*(k+1)+heap+8*k+p <= c.contentEnd() && heap <= segbHeapMax
+	return branchStart(c)+head4Size*k+2*(k+1)+heap+8*k+p <= c.contentEnd() && heap <= segbHeapMax
 }
 
 // TestSegregatedBuildFillIsLargest pins Build's contract for all

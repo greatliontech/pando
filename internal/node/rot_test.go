@@ -293,7 +293,16 @@ func TestSearchReboundsTheRestartItRereads(t *testing.T) {
 		if l.Build(c, page, []Entry{e}) != 1 {
 			t.Fatalf("%s: the overflow entry did not build", leafName(l))
 		}
-		off := restartOff(c, page, 0)
+		var off int
+		if _, ok := l.(LeafSegregated); ok {
+			_, _, lim, _, _, ok := segLeafTable(c, page)
+			if !ok {
+				t.Fatal("segLeafTable failed")
+			}
+			off = segRestartOff(page, lim, 0)
+		} else {
+			off = restartOff(c, page, 0)
+		}
 		rotting := func(ref KeyExtentRef, tail []byte) int {
 			le.PutUint16(page[off+1:], 0xFFFF) // the restart's KeyLen, after the compare read it
 			return store.tc(ref, tail)

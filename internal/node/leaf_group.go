@@ -35,20 +35,25 @@ func (l LeafInterleaved) SeekGroup(c *Config, page []byte, key []byte, tc TailCo
 
 // SeekGroup returns the last group whose restart key is <= key, or -1.
 func (l LeafSegregated) SeekGroup(c *Config, page []byte, key []byte, tc TailCompare) (int, error) {
-	nR, lim, ok := leafTable(c, page)
+	nR, p, lim, headsBase, prefixBase, ok := segLeafTable(c, page)
 	if !ok {
 		return 0, errSegTable
 	}
-	cs := c.contentStart()
-	bad := false
-	j := phase1(nR, func(g int) int {
-		cc, ok := segCmpRestart(c, page, restartOff(c, page, g), cs, lim, key, tc)
-		if !ok {
-			bad = true
+	if nR == 0 {
+		return -1, nil
+	}
+	tail := key
+	if p > 0 {
+		switch gatePrefix(key, page[prefixBase:prefixBase+p]) {
+		case -1:
+			return -1, nil
+		case 1:
+			return nR - 1, nil
 		}
-		return cc
-	})
-	if bad {
+		tail = key[p:]
+	}
+	j, ok := segSeekTail(page, c.contentStart(), nR, lim, headsBase, tail, tc)
+	if !ok {
 		return 0, errSegEntry
 	}
 	return j, nil
@@ -73,7 +78,7 @@ func (l LeafInterleaved) DecodeGroup(c *Config, page []byte, j int, kb *[]byte, 
 
 // DecodeGroup walks group j's entries in order.
 func (l LeafSegregated) DecodeGroup(c *Config, page []byte, j int, kb *[]byte, sink func(k, v []byte, ke *KeyExtentRef, ve *ExtentRef)) error {
-	nR, lim, ok := leafTable(c, page)
+	nR, p, lim, _, prefixBase, ok := segLeafTable(c, page)
 	if !ok {
 		return errSegTable
 	}
@@ -81,6 +86,6 @@ func (l LeafSegregated) DecodeGroup(c *Config, page []byte, j int, kb *[]byte, s
 		return errSegGroup
 	}
 	var err error
-	*kb, err = segDecodeGroup(c, page, j, nR, lim, (*kb)[:0], sink)
+	*kb, err = segDecodeGroup(c, page, j, nR, p, lim, prefixBase, (*kb)[:0], sink)
 	return err
 }

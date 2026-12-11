@@ -159,18 +159,30 @@ func TestValidateRejectsEachShapeRot(t *testing.T) {
 		}},
 		{"seg/vbase-not-the-first-value", PageLeafSegregated, func(p []byte) { putVBase(p, vbase(p)+1) }},
 		{"seg/value-offsets-unordered", PageLeafSegregated, func(p []byte) {
-			off := restartOff(c, p, 1)
+			_, _, lim, _, _, _ := segLeafTable(c, p)
+			off := segRestartOff(p, lim, 1)
 			le.PutUint16(p[off+3:], uint16(vbase(p))) // group 1's restart value back at the base
 		}},
 		{"seg/data-end-past-vbase", PageLeafSegregated, func(p []byte) { le.PutUint16(p[6:], uint16(vbase(p)+1)) }},
+		{"seg/restart-head-mismatch", PageLeafSegregated, func(p []byte) {
+			_, _, _, headsBase, _, _ := segLeafTable(c, p)
+			p[headsBase] ^= 0xff
+		}},
+		{"seg/restart-meta-pad-nonzero", PageLeafSegregated, func(p []byte) {
+			_, _, lim, _, _, _ := segLeafTable(c, p)
+			p[lim+3] = 1
+		}},
 		{"plain/cell-top-below-the-directory", PageBranchPlain, func(p []byte) { putCellTop(p, branchStart(c)) }},
 		{"plain/data-end-not-the-directory-end", PageBranchPlain, func(p []byte) { le.PutUint16(p[6:], uint16(pageDataEnd(p)+4)) }},
 		{"segb/slots-unordered", PageBranchSegBase, func(p []byte) {
-			bs := branchStart(c)
+			dirBase := segbDirBase(c, pageCount(p))
 			off3, _ := segbSlot(c, p, 3)
-			le.PutUint16(p[bs+2:], uint16(off3)) // slot 1 starts past its own end (slot 2's start)
+			le.PutUint16(p[dirBase+2:], uint16(off3)) // slot 1 starts past its own end (slot 2's start)
 		}},
 		{"segb/data-end-not-the-heap-end", PageBranchSegBase, func(p []byte) { le.PutUint16(p[6:], uint16(pageDataEnd(p)-1)) }},
+		{"segb/sep-head-mismatch", PageBranchSegBase, func(p []byte) {
+			p[branchStart(c)] ^= 0xff
+		}},
 		{"buffered/run-not-packed", PageBranchSegBuffer, func(p []byte) {
 			g, _, _ := bufGeometry(c, p)
 			le.PutUint16(p[g.hi-2:], uint16(int(le.Uint16(p[g.hi-2:]))+1)) // used, one past the messages
@@ -182,9 +194,13 @@ func TestValidateRejectsEachShapeRot(t *testing.T) {
 		{"buffered/linked-without-a-window", PageBranchSegBuffer, func(p []byte) {
 			le.PutUint16(p[6:], uint16(ce)) // the data end at the content end: no window
 		}},
+		{"buffered/active-buffer-without-subtree-flag", PageBranchSegBuffer, func(p []byte) {
+			p[1] &^= flagSubtreeBuffered
+		}},
 		{"segb/sentinel-marked", PageBranchSegBase, func(p []byte) {
 			n := pageCount(p)
-			le.PutUint16(p[branchStart(c)+2*n:], le.Uint16(p[branchStart(c)+2*n:])|ovfMark)
+			dirBase := segbDirBase(c, n)
+			le.PutUint16(p[dirBase+2*n:], le.Uint16(p[dirBase+2*n:])|ovfMark)
 		}},
 		{"buffered/run-out-of-key-order", PageBranchSegBuffer, func(p []byte) {
 			g, _, _ := bufGeometry(c, p)
@@ -215,12 +231,24 @@ func TestValidateRejectsEachShapeRot(t *testing.T) {
 			le.PutUint32(p[off+7+kl+8:], 1) // the reference's Len: no tail
 		}},
 		{"segb/marked-span-too-short", PageBranchSegBase, func(p []byte) {
-			bs := branchStart(c)
-			if le.Uint16(p[bs:])&ovfMark == 0 {
+			dirBase := segbDirBase(c, pageCount(p))
+			if le.Uint16(p[dirBase:])&ovfMark == 0 {
 				panic("fixture: slot 0 is not marked on the overflow page")
 			}
 			end, _ := segbSlot(c, p, 1)
-			le.PutUint16(p[bs:], uint16(end-keyExtSize+1)|ovfMark) // 11 bytes of span
+			le.PutUint16(p[dirBase:], uint16(end-keyExtSize+1)|ovfMark) // 11 bytes of span
+		}},
+		{"segb/marked-span-short-suffix-for-head4", PageBranchSegBase, func(p []byte) {
+			dirBase := segbDirBase(c, pageCount(p))
+			if le.Uint16(p[dirBase:])&ovfMark == 0 {
+				panic("fixture: slot 0 is not marked on the overflow page")
+			}
+			end, _ := segbSlot(c, p, 1)
+			// 3 resident bytes (< head4Size=4) + 12B keyExt = 15B span.
+			newOff := end - keyExtSize - 3
+			le.PutUint16(p[dirBase:], uint16(newOff)|ovfMark)
+			_, _, _, hb, _, _, _, _ := segbDir(c, p)
+			putHead4(p[branchStart(c):], p[hb+newOff:hb+end-keyExtSize])
 		}},
 		{"sidecar/message-offset-past-used", PageBufferSidecar, func(p []byte) {
 			_, used := runMeta(p, ce)
@@ -393,11 +421,74 @@ func TestEmptyBuildsValidate(t *testing.T) {
 			t.Fatalf("%s: an empty build does not validate: %v", leafName(l), err)
 		}
 	}
+	// Empty segregated leaf with non-zero PrefixLen must fail validation.
+	emptySeg := make([]byte, c.PageSize)
+	(LeafSegregated{}).Build(c, emptySeg, nil)
+	le.PutUint16(emptySeg[c.contentEnd()-segPrefixLenSize:], 1)
+	if err := (LeafSegregated{}).Validate(c, emptySeg); !errors.Is(err, ErrStructure) {
+		t.Fatalf("empty segregated leaf with PrefixLen=1 = %v, want ErrStructure", err)
+	}
 	for _, b := range []branch{BranchPlain{}, BranchSegregated{}, BranchBuffered{}} {
 		page := make([]byte, c.PageSize)
 		b.Build(c, page, nil, 1)
 		if err := validateAny(c, page); err != nil {
 			t.Fatalf("type %#x: an empty build does not validate: %v", page[0], err)
+		}
+	}
+	// Segregated/buffered branches must reject PrefixLen != 0 when Count < 2
+	// (REQ-format-segregated-branch) on both Validate and reader/splice paths.
+	for _, b := range []branch{BranchSegregated{}, BranchBuffered{}} {
+		for _, seps := range [][]Sep{nil, {{Key: []byte("solo"), Ptr: 2}}} {
+			page := make([]byte, c.PageSize)
+			b.Build(c, page, seps, 1)
+			le.PutUint16(page[4:], 1) // illegal PrefixLen=1 for Count < 2
+			if err := validateAny(c, page); !errors.Is(err, ErrStructure) {
+				t.Fatalf("type %#x Count=%d PrefixLen=1 Validate = %v, want ErrStructure", page[0], len(seps), err)
+			}
+			if _, err := b.Descend(c, page, []byte("a"), nil); !errors.Is(err, ErrStructure) {
+				t.Fatalf("type %#x Count=%d PrefixLen=1 Descend = %v, want ErrStructure", page[0], len(seps), err)
+			}
+			var kb []byte
+			if len(seps) == 1 {
+				if _, err := b.SepAt(c, page, 0, &kb); !errors.Is(err, ErrStructure) {
+					t.Fatalf("type %#x Count=1 PrefixLen=1 SepAt = %v, want ErrStructure", page[0], err)
+				}
+			}
+			if _, err := b.InsertSep(c, page, Sep{Key: []byte("next"), Ptr: 3}, nil); !errors.Is(err, ErrStructure) {
+				t.Fatalf("type %#x Count=%d PrefixLen=1 InsertSep = %v, want ErrStructure", page[0], len(seps), err)
+			}
+			if bb, ok := b.(BranchBuffered); ok {
+				// Buffer APIs must reject Count < 2 && PrefixLen != 0 directly
+				// via bufBase/bufWindow/bufGeometry rather than reading a
+				// PrefixLen-shifted window.
+				if _, err := bb.BufferCount(c, page); !errors.Is(err, ErrStructure) {
+					t.Fatalf("0x5 Count=%d PrefixLen=1 BufferCount = %v, want ErrStructure", len(seps), err)
+				}
+				if _, _, err := bb.BufferRead(c, page, []byte("a")); !errors.Is(err, ErrStructure) {
+					t.Fatalf("0x5 Count=%d PrefixLen=1 BufferRead = %v, want ErrStructure", len(seps), err)
+				}
+				if _, err := bb.BufferAt(c, page, 0); !errors.Is(err, ErrStructure) {
+					t.Fatalf("0x5 Count=%d PrefixLen=1 BufferAt = %v, want ErrStructure", len(seps), err)
+				}
+				if _, _, err := bb.ResetBuffer(c, cappedPage(page)); !errors.Is(err, ErrStructure) {
+					t.Fatalf("0x5 Count=%d PrefixLen=1 ResetBuffer = %v, want ErrStructure", len(seps), err)
+				}
+				// Sidecar link check on a Count < 2 && PrefixLen != 0 page.
+				linkedPg := cappedPage(page)
+				linkedPg[1] |= flagBufferSidecar
+				if _, _, err := bb.Sidecar(c, linkedPg); !errors.Is(err, ErrStructure) {
+					t.Fatalf("0x5 Count=%d PrefixLen=1 Sidecar = %v, want ErrStructure", len(seps), err)
+				}
+				// InsertSep with non-zero u16 at the shifted runCount slot:
+				// without bufBase rejection, BufferCount would report cnt=1 and
+				// InsertSep would silently return (false, nil) instead of ErrStructure.
+				shiftedHi := segbPtrBase(c.contentEnd(), 1, len(seps))
+				nonZeroCnt := cappedPage(page)
+				le.PutUint16(nonZeroCnt[shiftedHi-4:], 1)
+				if _, err := bb.InsertSep(c, nonZeroCnt, Sep{Key: []byte("next"), Ptr: 3}, nil); !errors.Is(err, ErrStructure) {
+					t.Fatalf("0x5 Count=%d PrefixLen=1 shifted-cnt InsertSep = %v, want ErrStructure", len(seps), err)
+				}
+			}
 		}
 	}
 }

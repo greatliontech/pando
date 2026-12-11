@@ -570,8 +570,26 @@ func TestCursorGateClearsParkedTCErrAndRefusesPoisonedTree(t *testing.T) {
 			// Keep exactly 2 groups on child 0 so phase1(2) probes group 0 first
 			// (parking t.tcErr on the stomped overflow head) and group 1 second
 			// (returning a structural error on its out-of-bounds restart offset).
-			binary.LittleEndian.PutUint16(leaf0[4:6], 2)
-			binary.LittleEndian.PutUint16(leaf0[4096-4*2:], 0xfff0)
+			if lc.leaf.Type() == node.PageLeafSegregated {
+				p := int(binary.LittleEndian.Uint16(leaf0[4096-2:]))
+				origHeads := 4096 - 2 - p - 4*nR
+				origLim := origHeads - 4*nR
+				var meta0, head0 [4]byte
+				copy(meta0[:], leaf0[origLim:origLim+4])
+				copy(head0[:], leaf0[origHeads:origHeads+4])
+				binary.LittleEndian.PutUint16(leaf0[4:6], 2)
+				newHeads := 4096 - 2 - p - 4*2
+				newLim := newHeads - 4*2
+				copy(leaf0[newLim:newLim+4], meta0[:])
+				copy(leaf0[newHeads:newHeads+4], head0[:])
+				// Match group 0's head on group 1 so head4 ties and segSeekTail
+				// reads RestartMeta[1]'s out-of-bounds offset.
+				copy(leaf0[newHeads+4:newHeads+8], head0[:])
+				binary.LittleEndian.PutUint16(leaf0[newLim+4:], 0xfff0)
+			} else {
+				binary.LittleEndian.PutUint16(leaf0[4:6], 2)
+				binary.LittleEndian.PutUint16(leaf0[4096-4*2:], 0xfff0)
+			}
 			stompedOvf := false
 			for id := node.UnitID(1); id < mp.next; id++ {
 				if p := mp.arenaAt(id); len(p) > 0 && p[0] == node.PageOverflowHead {

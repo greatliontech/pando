@@ -85,7 +85,7 @@ func (l LeafInterleaved) VersionRunEnd(c *Config, page []byte, g int, key []byte
 
 // VersionRunEnd is the segregated form of the same header walk.
 func (l LeafSegregated) VersionRunEnd(c *Config, page []byte, g int, key []byte) (idx int, all bool, err error) {
-	nR, lim, ok := leafTable(c, page)
+	nR, p, lim, _, prefixBase, ok := segLeafTable(c, page)
 	if !ok {
 		return 0, false, errSegTable
 	}
@@ -93,7 +93,7 @@ func (l LeafSegregated) VersionRunEnd(c *Config, page []byte, g int, key []byte)
 		return 0, false, errSegGroup
 	}
 	cs := c.contentStart()
-	base := c.contentEnd() - restartSize*(g+1)
+	base := lim + restartSize*g
 	off := int(le.Uint16(page[base:]))
 	cnt := int(page[base+2])
 	if !within(off, 5, cs, lim) {
@@ -104,11 +104,20 @@ func (l LeafSegregated) VersionRunEnd(c *Config, page []byte, g int, key []byte)
 	if !within(off+5, kl, cs, lim) {
 		return 0, false, errSegEntry
 	}
-	if flags&entryKeyExt != 0 || !SameLogicalKey(page[off+5:off+5+kl], key, c.SuffixWidth) {
+	curLen := len(key)
+	if flags&entryKeyExt != 0 || p+kl != curLen {
 		return 0, false, nil
 	}
-	curLen := len(key)
 	pl := logicalPrefixLen(curLen, c.SuffixWidth)
+	if p > 0 {
+		cmpLen := min(p, pl)
+		if !bytes.Equal(page[prefixBase:prefixBase+cmpLen], key[:cmpLen]) {
+			return 0, false, nil
+		}
+	}
+	if pl > p && !bytes.Equal(page[off+5:off+5+pl-p], key[p:pl]) {
+		return 0, false, nil
+	}
 	next := off + 5 + kl
 	for i := 1; i < cnt; i++ {
 		if !within(next, 7, cs, lim) {
@@ -119,7 +128,7 @@ func (l LeafSegregated) VersionRunEnd(c *Config, page []byte, g int, key []byte)
 		if next+7+u > lim {
 			return 0, false, errSegEntry
 		}
-		if sh+u != curLen || sh < pl {
+		if p+sh+u != curLen || p+sh < pl {
 			return i, false, nil
 		}
 		next += 7 + u

@@ -131,11 +131,11 @@ func (l LeafInterleaved) ExtentRefs(c *Config, page []byte, keyExt func(KeyExten
 
 // segVisitExtRefs is ivlVisitExtRefs' segregated-leaf sibling.
 func segVisitExtRefs(c *Config, page []byte, f func(off int, key bool)) error {
-	nR, lim, ok := leafTable(c, page)
+	nR, _, lim, _, _, ok := segLeafTable(c, page)
 	if !ok {
 		return errSegTable
 	}
-	cs, ce := c.contentStart(), c.contentEnd()
+	cs := c.contentStart()
 	cnt, de, vb, extCnt := pageCount(page), pageDataEnd(page), vbase(page), ExtentCount(page)
 	if (nR == 0) != (cnt == 0) || cnt < nR || de < cs || de > lim || extCnt > 2*cnt ||
 		(nR == 0 && vb != 0) || (nR > 0 && (vb < de || vb > lim)) {
@@ -146,7 +146,7 @@ func segVisitExtRefs(c *Config, page []byte, f func(off int, key bool)) error {
 	}
 	seen := 0
 	for j := 0; j < nR; j++ {
-		base := ce - restartSize*(j+1)
+		base := lim + restartSize*j
 		off := int(le.Uint16(page[base:]))
 		cnt := int(page[base+2])
 		if !within(off, 5, cs, lim) {
@@ -225,12 +225,12 @@ func (l LeafSegregated) ExtentRefs(c *Config, page []byte, keyExt func(KeyExtent
 // segbVisitSepRefs is the shared segregated-family separator walk:
 // overflow separators keep their key-extent ref at the span's tail.
 func segbVisitSepRefs(c *Config, page []byte, f func(off int)) error {
-	n, _, hb, heapEnd, _, _, ok := segbDir(c, page)
+	n, _, dirBase, hb, heapEnd, _, _, ok := segbDir(c, page)
 	if !ok {
 		return errSegbLayout
 	}
 	for i := 0; i < n; i++ {
-		_, end, ovf, ok := segbSpan(c, page, i, heapEnd)
+		_, end, ovf, ok := segbSpanAt(page, dirBase, i, heapEnd)
 		if !ok {
 			return errSegbSpan
 		}
@@ -291,7 +291,7 @@ func segbChildren(c *Config, page []byte, want byte, f func(UnitID)) error {
 	if !owns(page, want) {
 		return nil
 	}
-	n, p, _, _, _, ce, ok := segbDir(c, page)
+	n, p, _, _, _, _, ce, ok := segbDir(c, page)
 	if !ok {
 		return errSegbLayout
 	}

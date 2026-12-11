@@ -142,7 +142,8 @@ const (
 	//
 	//	[0]     Type     u8
 	//	[1]     Flags    u8   (0x05 pages: bit 0 = fence present,
-	//	                       bit 1 = sidecar linked, bit 2 = fence armed)
+	//	                       bit 1 = sidecar linked, bit 2 = fence armed,
+	//	                       bit 3 = subtree buffered)
 	//	[2:4]   Count    u16
 	//	[4:6]   leaves: Restarts u16 | branches: PrefixLen u16
 	//	[6:8]   DataEnd  u16
@@ -160,12 +161,52 @@ const (
 	// restartSize is one restart-table record: Offset u16 | Count u8 | pad u8.
 	restartSize = 4
 
+	// head4Size is the 4-byte big-endian post-prefix key head stored per
+	// separator on segregated branches (0x04/0x05) and per restart group on
+	// segregated leaves (0x02).
+	head4Size = 4
+
+	// segPrefixLenSize is the trailing u16 PrefixLen stored at [contentEnd-2:contentEnd]
+	// on segregated leaves (0x02).
+	segPrefixLenSize = 2
+
+	// segRestartEntrySize is the combined per-restart trailer cost on segregated
+	// leaves (0x02): 4B RestartMeta + 4B RestartHeads.
+	segRestartEntrySize = restartSize + head4Size
+
 	// MaxGroupEntries is the u8 entry-count wire bound of one restart group
 	// (REQ-format-restart-table).
 	MaxGroupEntries = 255
 )
 
-var le = binary.LittleEndian
+var (
+	le = binary.LittleEndian
+	be = binary.BigEndian
+)
+
+// head4 packs the leading up to 4 bytes of b into a big-endian uint32,
+// right-padded with zero bytes. For any two byte slices a and b:
+//   - head4(a) < head4(b) implies bytes.Compare(a, b) < 0
+//   - head4(a) > head4(b) implies bytes.Compare(a, b) > 0
+// Only head4(a) == head4(b) requires full byte comparison.
+func head4(b []byte) uint32 {
+	switch len(b) {
+	case 0:
+		return 0
+	case 1:
+		return uint32(b[0]) << 24
+	case 2:
+		return uint32(b[0])<<24 | uint32(b[1])<<16
+	case 3:
+		return uint32(b[0])<<24 | uint32(b[1])<<16 | uint32(b[2])<<8
+	default:
+		return be.Uint32(b)
+	}
+}
+
+func putHead4(dst, b []byte) {
+	be.PutUint32(dst, head4(b))
+}
 
 // Config carries the per-tree facts every page operation needs. It is
 // plain data: one value per open tree, shared read-only across operations.
@@ -226,6 +267,9 @@ func (c *Config) Validate() error {
 	}
 	if c.SpillDepth < 0 || c.SpillDepth > MaxSpillDepth {
 		return fmt.Errorf("node: spill depth %d outside [0, %d]", c.SpillDepth, MaxSpillDepth)
+	}
+	if c.InlineT < 0 || (c.InlineT > 0 && c.InlineT < head4Size) {
+		return fmt.Errorf("node: inline threshold %d outside [0] or [%d, %d]", c.InlineT, head4Size, DeriveInlineT(c))
 	}
 	if max := DeriveInlineT(c); c.InlineT > max {
 		return fmt.Errorf("node: inline threshold %d exceeds the geometry's maximum %d", c.InlineT, max)
@@ -379,9 +423,9 @@ func BranchTypes() [3]byte {
 // records):
 //
 //	interleaved leaf:  2 x (7 + T + 12 + 16) + 2 x 4
-//	segregated leaf:   2 x (5 + T) + 2 x (12 + 16) + 2 x 4
+//	segregated leaf:   2 x (5 + T) + 2 x (12 + 16) + 2 x (4 + 4) + 2 (zero shared prefix)
 //	plain branch:      2 x (T + 12 + 8) + 2 x 4
-//	segregated branch: 2 x (T + 12) + 2 x 8 + 3 x 2   (zero shared prefix)
+//	segregated branch: 2 x (T + 12) + 2 x 8 + 2 x 4 + 3 x 2          (zero shared prefix)
 //
 // and the segregated (and buffered) branch's heap additionally stays
 // inside its offsets' 15-bit domain (segbHeapMax): 2 x (T + 12) <=
@@ -391,14 +435,15 @@ func DeriveInlineT(c *Config) int {
 	t := 1 << 30
 	leafUsable := c.contentEnd() - c.contentStart()
 	switch c.LeafType {
-	case PageLeafSegregated:
-		if v := leafUsable/2 - (5 + 12 + 16 + restartSize); v < t {
+	case PageLeafInterleaved:
+		if v := leafUsable/2 - (7 + 12 + 16 + restartSize); v < t {
 			t = v
 		}
 	default:
-		// PageLeafInterleaved (and undeclared leaf layouts) bind at 7 header bytes
-		// per restart entry, strictly tighter than PageLeafSegregated's 5.
-		if v := leafUsable/2 - (7 + 12 + 16 + restartSize); v < t {
+		// PageLeafSegregated (and undeclared leaf layouts) bind at 41 bytes per
+		// restart entry plus the 2-byte PrefixLen trailer, strictly tighter than
+		// PageLeafInterleaved's 39.
+		if v := (leafUsable-segPrefixLenSize)/2 - (5 + 12 + 16 + segRestartEntrySize); v < t {
 			t = v
 		}
 	}
@@ -408,17 +453,12 @@ func DeriveInlineT(c *Config) int {
 		if v := branchUsable/2 - (12 + 8 + plainDirEntry); v < t {
 			t = v
 		}
-	case PageBranchSegBase, PageBranchSegBuffer:
-		if v := (branchUsable-2)/2 - (12 + 8 + 2); v < t {
-			t = v
-		}
-		if v := segbHeapMax/2 - keyExtSize; v < t {
-			t = v
-		}
 	default:
-		// Plain branch's 24-byte per-entry overhead strictly dominates segregated
-		// branch's 23-byte per-entry overhead; segbHeapMax still caps >32 KiB nodes.
-		if v := branchUsable/2 - (12 + 8 + plainDirEntry); v < t {
+		// PageBranchSegBase / PageBranchSegBuffer (and undeclared branch layouts)
+		// bind at 26 bytes per entry (12B keyExt + 8B ptr + 4B head + 2B offset)
+		// plus the 2-byte sentinel, strictly tighter than PageBranchPlain's 24;
+		// segbHeapMax still caps >32 KiB nodes.
+		if v := (branchUsable-2)/2 - (12 + 8 + head4Size + 2); v < t {
 			t = v
 		}
 		if v := segbHeapMax/2 - keyExtSize; v < t {
@@ -713,19 +753,38 @@ func MergedEntriesPos(c *Config, l leaf, page []byte, sc *Scratch, e *Entry, tc 
 // validating that the restart table lies in-page, every group count is
 // non-zero, and the group counts sum to pageCount(page).
 func LeafGroupCounts(c *Config, page []byte, dst []uint8) ([]uint8, bool) {
-	nR, _, ok := leafTable(c, page)
-	if !ok {
+	if len(page) < c.PageSize {
 		return nil, false
 	}
 	dst = dst[:0]
 	total := 0
-	for j := 0; j < nR; j++ {
-		cnt := restartCnt(c, page, j)
-		if cnt == 0 {
+	switch pageType(page) {
+	case PageLeafSegregated:
+		nR, _, lim, _, _, ok := segLeafTable(c, page)
+		if !ok {
 			return nil, false
 		}
-		total += cnt
-		dst = append(dst, uint8(cnt))
+		for j := 0; j < nR; j++ {
+			cnt := segRestartCnt(page, lim, j)
+			if cnt == 0 {
+				return nil, false
+			}
+			total += cnt
+			dst = append(dst, uint8(cnt))
+		}
+	default:
+		nR, _, ok := leafTable(c, page)
+		if !ok {
+			return nil, false
+		}
+		for j := 0; j < nR; j++ {
+			cnt := restartCnt(c, page, j)
+			if cnt == 0 {
+				return nil, false
+			}
+			total += cnt
+			dst = append(dst, uint8(cnt))
+		}
 	}
 	if total != pageCount(page) {
 		return nil, false

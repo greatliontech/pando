@@ -281,18 +281,26 @@ func auditBranch(t *testing.T, cfg *Config, b branch, page []byte, want int, op 
 			t.Fatalf("op %d: empty plain branch CellTop %d, want 0 by convention", op, top)
 		}
 	case BranchSegregated:
+		dirBase := segbDirBase(cfg, n)
 		hb := segbHeapBase(cfg, n)
-		sentinel := int(le.Uint16(page[bs+2*n:]))
+		sentinel := int(le.Uint16(page[dirBase+2*n:]))
 		if de != hb+sentinel {
 			t.Fatalf("op %d: seg DataEnd %d want heapBase %d + sentinel %d", op, de, hb, sentinel)
 		}
 		prev := -1
 		for i := 0; i <= n; i++ {
-			o := int(le.Uint16(page[bs+2*i:]))
+			o := int(le.Uint16(page[dirBase+2*i:]))
 			if o < prev {
 				t.Fatalf("op %d: directory offsets not monotone at %d: %d < %d", op, i, o, prev)
 			}
 			prev = o
+		}
+		for i := 0; i < n; i++ {
+			off := int(le.Uint16(page[dirBase+2*i:]))
+			end := int(le.Uint16(page[dirBase+2*(i+1):]))
+			if got, want := be.Uint32(page[bs+head4Size*i:]), head4(page[hb+off:hb+end]); got != want {
+				t.Fatalf("op %d: SepHeads[%d] = %#08x, want %#08x", op, i, got, want)
+			}
 		}
 		if de > ce-p-8*n {
 			t.Fatalf("op %d: heap end %d overlaps ptr array %d", op, de, ce-p-8*n)
@@ -424,10 +432,18 @@ func TestBranchGoldenEncoding(t *testing.T) {
 			t.Fatalf("prefix bytes %q", page[ce-p:ce])
 		}
 		bs := branchStart(cfg)
-		// Heap-relative directory with sentinel: offsets 0,2,4 then 6.
+		// Contiguous 4-byte post-prefix SepHeads immediately after child 0.
+		wantHeads := []uint32{head4([]byte("aa")), head4([]byte("mm")), head4([]byte("zz"))}
+		for i, w := range wantHeads {
+			if got := be.Uint32(page[bs+head4Size*i:]); got != w {
+				t.Fatalf("SepHeads[%d] = %#08x, want %#08x", i, got, w)
+			}
+		}
+		// Heap-relative directory with sentinel directly after SepHeads: offsets 0,2,4 then 6.
+		dirBase := segbDirBase(cfg, 3)
 		wantOffs := []int{0, 2, 4, 6}
 		for i, w := range wantOffs {
-			if got := int(le.Uint16(page[bs+2*i:])); got != w {
+			if got := int(le.Uint16(page[dirBase+2*i:])); got != w {
 				t.Fatalf("dir slot %d = %d, want %d", i, got, w)
 			}
 		}
@@ -552,7 +568,7 @@ func TestSegregatedHeapBoundAt64K(t *testing.T) {
 				if n < 64 {
 					t.Fatalf("only %d separators fit", n)
 				}
-				if end := le.Uint16(page[branchStart(cfg)+2*n:]); end&ovfMark != 0 {
+				if end := le.Uint16(page[segbDirBase(cfg, n)+2*n:]); end&ovfMark != 0 {
 					t.Fatalf("heap end %d reaches the marker bit", end)
 				}
 				fitted := seps[:n]
@@ -570,8 +586,8 @@ func TestSegregatedHeapBoundAt64K(t *testing.T) {
 				// heap refuses rather than aliasing.
 				for i := n; i < len(seps); i++ {
 					if insertSep(b, cfg, page, seps[i], nil) {
-						if end := le.Uint16(page[branchStart(cfg)+2*pageCount(page):]); end&ovfMark != 0 {
-							t.Fatalf("splice of separator %d carried the heap end to %d", i, end)
+						if cnt := pageCount(page); le.Uint16(page[segbDirBase(cfg, cnt)+2*cnt:])&ovfMark != 0 {
+							t.Fatalf("splice of separator %d carried the heap end to %d", i, le.Uint16(page[segbDirBase(cfg, cnt)+2*cnt:]))
 						}
 					}
 				}
@@ -640,16 +656,16 @@ func TestBranchOverflowMarkerGolden(t *testing.T) {
 		if n := (BranchSegregated{}).Build(cfg, page, seps, 0xabcd); n != 2 {
 			t.Fatalf("built %d", n)
 		}
-		bs := branchStart(cfg)
+		dirBase := segbDirBase(cfg, 2)
 		p := pagePrefix(page)
-		dirEnd := bs + 2*(2+1)
-		raw := le.Uint16(page[bs+2:])
+		hb := segbHeapBase(cfg, 2)
+		raw := le.Uint16(page[dirBase+2:])
 		if raw&0x8000 == 0 {
 			t.Fatalf("offset %#x: overflow bit 15 clear", raw)
 		}
 		off := int(raw &^ 0x8000)
-		end := int(le.Uint16(page[bs+4:]) &^ 0x8000) // the sentinel
-		span := page[dirEnd+off : dirEnd+end]
+		end := int(le.Uint16(page[dirBase+4:]) &^ 0x8000) // the sentinel
+		span := page[hb+off : hb+end]
 		// The resident bytes cover prefix-end..T; the reference is the
 		// span's trailing 12 bytes, excluded from resident arithmetic.
 		res := tt - p
@@ -660,7 +676,7 @@ func TestBranchOverflowMarkerGolden(t *testing.T) {
 			t.Fatal("resident bytes differ from key[prefix:T]")
 		}
 		wantRef(t, span[res:])
-		if raw0 := le.Uint16(page[bs:]); raw0&0x8000 != 0 {
+		if raw0 := le.Uint16(page[dirBase:]); raw0&0x8000 != 0 {
 			t.Fatalf("inline separator's offset %#x carries the overflow bit", raw0)
 		}
 	})
@@ -683,11 +699,11 @@ func TestBranchOverflowMarkerGolden(t *testing.T) {
 		if p != len(pre) {
 			t.Fatalf("page prefix %d, want %d", p, len(pre))
 		}
-		bs := branchStart(cfg)
-		dirEnd := bs + 2*(2+1)
-		off := int(le.Uint16(page[bs+2:]) &^ 0x8000)
-		end := int(le.Uint16(page[bs+4:]) &^ 0x8000)
-		span := page[dirEnd+off : dirEnd+end]
+		dirBase := segbDirBase(cfg, 2)
+		hb := segbHeapBase(cfg, 2)
+		off := int(le.Uint16(page[dirBase+2:]) &^ 0x8000)
+		end := int(le.Uint16(page[dirBase+4:]) &^ 0x8000)
+		span := page[hb+off : hb+end]
 		res := tt - p
 		if len(span) != res+12 {
 			t.Fatalf("heap span %d bytes, want %d resident + 12", len(span), res)
@@ -700,6 +716,25 @@ func TestBranchOverflowMarkerGolden(t *testing.T) {
 		}
 		if got := le.Uint32(span[res+8:]); got != refP.Len {
 			t.Fatalf("TotalLen = %d, want %d", got, refP.Len)
+		}
+		// Overflow prefix cap: two overflow separators sharing >= T bytes must
+		// cap PrefixLen at T - 4 so at least 4 resident bytes survive for head4.
+		ovf1 := append(bytes.Repeat([]byte{'Q'}, tt), 'a', '1')
+		ovf2 := append(bytes.Repeat([]byte{'Q'}, tt), 'a', '2')
+		r1 := KeyExtentRef{Page: 0x5151, Len: uint32(len(ovf1))}
+		r2 := KeyExtentRef{Page: 0x5252, Len: uint32(len(ovf2))}
+		page2 := make([]byte, cfg.PageSize)
+		if n := (BranchSegregated{}).Build(cfg, page2, []Sep{
+			{Key: ovf1, Ptr: 0x11, KeyExt: &r1},
+			{Key: ovf2, Ptr: 0x22, KeyExt: &r2},
+		}, 0x01); n != 2 {
+			t.Fatalf("ovf cap build = %d, want 2", n)
+		}
+		if gotP := pagePrefix(page2); gotP != tt-head4Size {
+			t.Fatalf("ovf cap prefix = %d, want %d", gotP, tt-head4Size)
+		}
+		if err := (BranchSegregated{}).Validate(cfg, page2); err != nil {
+			t.Fatalf("ovf cap Validate: %v", err)
 		}
 	})
 }

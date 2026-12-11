@@ -63,10 +63,15 @@ func (l BranchBuffered) SetChild(c *Config, page []byte, idx int, child UnitID) 
 // valid: armed by the first widen, cleared by every reset. An all-zero
 // band cannot double as "unset" because zero-length message keys are
 // legal.
+// flagSubtreeBuffered is a conservative bit on 0x05 buffered branches:
+// set whenever the page holds any in-page message or linked sidecar OR
+// any descendant 0x05 branch may hold buffered messages. Clear guarantees
+// the entire subtree has zero buffered messages.
 const (
-	flagBufferFence   = 0x01
-	flagBufferSidecar = 0x02
-	flagFenceArmed    = 0x04
+	flagBufferFence     = 0x01
+	flagBufferSidecar   = 0x02
+	flagFenceArmed      = 0x04
+	flagSubtreeBuffered = 0x08
 )
 
 // linked reports whether an owned buffered page carries a sidecar link
@@ -82,6 +87,27 @@ func fenced(page []byte) bool { return len(page) >= 2 && page[1]&flagBufferFence
 // bounds (flagFenceArmed): set by the first widen, cleared by a reset;
 // an unarmed fence never skips.
 func armed(page []byte) bool { return len(page) >= 2 && page[1]&flagFenceArmed != 0 }
+
+func subtreeBuffered(page []byte) bool { return len(page) >= 2 && page[1]&flagSubtreeBuffered != 0 }
+
+// SubtreeBuffered reports whether a buffered branch page conservatively
+// indicates buffered messages in this page or its subtree.
+func SubtreeBuffered(page []byte) bool {
+	return owns(page, PageBranchSegBuffer) && subtreeBuffered(page)
+}
+
+// SetSubtreeBuffered sets or clears the conservative subtree-buffered bit on
+// an owned writable buffered branch page.
+func SetSubtreeBuffered(page []byte, v bool) {
+	if !owns(page, PageBranchSegBuffer) {
+		return
+	}
+	if v {
+		page[1] |= flagSubtreeBuffered
+	} else {
+		page[1] &^= flagSubtreeBuffered
+	}
+}
 
 // Msg is one buffered write awaiting application further down the tree.
 type Msg struct {
@@ -121,9 +147,14 @@ func getMsg(src []byte) (Msg, int, bool) {
 // low edge (segbPtrBase over the page's own count and prefix) — the
 // one derivation the fence block, the sidecar-id field and the buffer
 // window are all laid out downward from (fence highest, id below it,
-// the window's run meta below that).
-func bufBase(c *Config, page []byte) int {
-	return segbPtrBase(c.contentEnd(), pagePrefix(page), pageCount(page))
+// the window's run meta below that). ok is false when Count < 2 carries
+// a non-zero PrefixLen (REQ-format-segregated-branch).
+func bufBase(c *Config, page []byte) (int, bool) {
+	n, p := pageCount(page), pagePrefix(page)
+	if n < 2 && p != 0 {
+		return 0, false
+	}
+	return segbPtrBase(c.contentEnd(), p, n), true
 }
 
 // bufGeom is a buffered page's trailer geometry, read once from the
@@ -164,7 +195,10 @@ func bufWindow(c *Config, page []byte) (g bufGeom, ok bool, err error) {
 		return g, false, errBufShort
 	}
 	g.lo = pageDataEnd(page)
-	g.base = bufBase(c, page)
+	var baseOK bool
+	if g.base, baseOK = bufBase(c, page); !baseOK {
+		return g, false, errBufWindow
+	}
 	g.fenced, g.linked = fenced(page), linked(page)
 	g.hi = g.base
 	if g.fenced {
@@ -198,7 +232,10 @@ func bufGeometry(c *Config, page []byte) (g bufGeom, ok bool, err error) {
 		return g, false, errBufShort
 	}
 	g.lo = pageDataEnd(page)
-	g.base = bufBase(c, page)
+	var baseOK bool
+	if g.base, baseOK = bufBase(c, page); !baseOK {
+		return g, false, errBufWindow
+	}
 	g.fenced, g.linked = fenced(page), linked(page)
 	g.hi = g.base
 	if g.fenced {
@@ -593,6 +630,7 @@ func (l BranchBuffered) AppendMessage(c *Config, page []byte, m Msg) (bool, erro
 	if !runAppend(page, g.lo, g.hi, m) {
 		return false, nil
 	}
+	page[1] |= flagSubtreeBuffered
 	if g.fenced {
 		fenceWiden(page, g.fenceOff(), m.Key)
 	}
@@ -741,6 +779,7 @@ func (l BranchBuffered) SetSidecar(c *Config, page []byte, side []byte, id UnitI
 		page[1] &^= flagBufferSidecar
 		return false, err
 	}
+	page[1] |= flagSubtreeBuffered
 	le.PutUint64(page[g.sidOff():], uint64(id))
 	initBuffer(c, page)
 	return true, nil
@@ -927,6 +966,7 @@ func (l BranchBuffered) SpillMessage(c *Config, page []byte, side []byte, sc *Sc
 	if !runAppend(page, g.lo, g.hi, m) {
 		panic("node: append to emptied in-page run failed despite fit check")
 	}
+	page[1] |= flagSubtreeBuffered
 	if g.fenced {
 		fenceWiden(page, g.fenceOff(), m.Key)
 	}

@@ -142,7 +142,7 @@ func (l LeafSegregated) Validate(c *Config, page []byte) error {
 	if len(page) < c.PageSize || !owns(page, l.Type()) {
 		return errSegShape
 	}
-	nR, lim, ok := leafTable(c, page)
+	nR, p, lim, headsBase, _, ok := segLeafTable(c, page)
 	if !ok {
 		return errSegTable
 	}
@@ -156,6 +156,7 @@ func (l LeafSegregated) Validate(c *Config, page []byte) error {
 	content := page[:lim:lim]
 	pos, total, totalExts := cs, 0, 0
 	vb := vbase(page)
+	maxOvfP := max(0, c.inlineT()-head4Size)
 	prevVOff, prevRefs, first := 0, 0, true
 	value := func(flags byte, voff int) bool {
 		if voff < vb || voff > lim {
@@ -174,8 +175,8 @@ func (l LeafSegregated) Validate(c *Config, page []byte) error {
 		return true
 	}
 	for j := 0; j < nR; j++ {
-		off, cnt := restartOff(c, page, j), restartCnt(c, page, j)
-		if off != pos || cnt == 0 {
+		off, cnt := segRestartOff(page, lim, j), segRestartCnt(page, lim, j)
+		if off != pos || cnt == 0 || page[lim+restartSize*j+3] != 0 {
 			return errSegShape
 		}
 		if pos+5 > lim {
@@ -185,17 +186,20 @@ func (l LeafSegregated) Validate(c *Config, page []byte) error {
 		kl := int(le.Uint16(content[pos+1:]))
 		voff := int(le.Uint16(content[pos+3:]))
 		if flags&entryKeyExt != 0 {
-			if cnt != 1 || !within(voff, keyExtSize, cs, lim) || getKeyExt(content[voff:]).Len <= uint32(c.inlineT()) {
-				return errSegShape // an overflow restart is a singleton, its key past the threshold
+			if cnt != 1 || p > maxOvfP || kl < head4Size || !within(voff, keyExtSize, cs, lim) || getKeyExt(content[voff:]).Len <= uint32(c.inlineT()) {
+				return errSegShape // an overflow restart is a singleton, its key past the threshold and head4 exact
 			}
 		}
 		if !value(flags, voff) {
 			return errSegShape
 		}
-		pos += 5 + kl
-		if pos > lim {
+		if pos+5+kl > lim {
 			return errSegEntry
 		}
+		if be.Uint32(page[headsBase+head4Size*j:]) != head4(content[pos+5:pos+5+kl]) {
+			return errSegShape
+		}
+		pos += 5 + kl
 		keyLen := kl
 		for i := 1; i < cnt; i++ {
 			if pos+7 > lim {
@@ -278,22 +282,34 @@ func segbValidate(c *Config, page []byte) error {
 	if len(page) < c.PageSize || ExtentCount(page) != 0 {
 		return errSegbShape
 	}
-	n, _, hb, heapEnd, _, _, ok := segbDir(c, page)
+	n, p, dirBase, hb, heapEnd, _, _, ok := segbDir(c, page)
 	if !ok {
 		return errSegbLayout
 	}
 	// The sentinel is never marked: the splice reads it raw as the
 	// heap's extent.
-	if le.Uint16(page[branchStart(c)+2*n:])&ovfMark != 0 {
+	if le.Uint16(page[dirBase+2*n:])&ovfMark != 0 {
 		return errSegbShape
 	}
+	bs := branchStart(c)
+	maxOvfP := max(0, c.inlineT()-head4Size)
 	prev := 0
 	for i := 0; i < n; i++ {
-		off, end, _, ok := segbSpan(c, page, i, heapEnd)
+		off, end, ovf, ok := segbSpanAt(page, dirBase, i, heapEnd)
 		if !ok {
 			return errSegbSpan
 		}
 		if off < prev {
+			return errSegbShape
+		}
+		sufEnd := end
+		if ovf {
+			sufEnd -= keyExtSize
+			if p > maxOvfP || sufEnd-off < head4Size {
+				return errSegbShape
+			}
+		}
+		if be.Uint32(page[bs+head4Size*i:]) != head4(page[hb+off:hb+sufEnd]) {
 			return errSegbShape
 		}
 		prev = end
@@ -328,6 +344,9 @@ func (l BranchBuffered) Validate(c *Config, page []byte) error {
 		if int(page[fb]) > fenceLen || int(page[fb+1]) > fenceLen {
 			return errBufFence
 		}
+	}
+	if (g.linked || runCount(page, g.hi) > 0) && !subtreeBuffered(page) {
+		return errBufShape
 	}
 	return validateRun(page, g.lo, g.hi, errBufShape)
 }

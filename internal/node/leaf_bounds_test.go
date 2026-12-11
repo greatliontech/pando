@@ -39,8 +39,12 @@ func TestLeafGroupCapRebuild(t *testing.T) {
 				t.Fatalf("only %d entries inserted; the wrap threshold was never crossed", len(model))
 			}
 			cap := groupCap(cfg)
-			for j := 0; j < pageRestarts(page); j++ {
-				if cnt := restartCnt(cfg, page, j); cnt > cap {
+			counts, ok := LeafGroupCounts(cfg, page, nil)
+			if !ok {
+				t.Fatal("LeafGroupCounts failed")
+			}
+			for j, cnt := range counts {
+				if int(cnt) > cap {
 					t.Fatalf("group %d holds %d entries, cap %d", j, cnt, cap)
 				}
 			}

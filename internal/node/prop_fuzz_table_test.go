@@ -169,12 +169,15 @@ func TestPropLeafStatefulAlgebra(t *testing.T) {
 				t.Fatalf("%s ExtentCount=%d, want %d", leafName(l), gotExt, wantExtCnt)
 			}
 
-			ce := cfg.contentEnd()
+			grpCounts, ok := LeafGroupCounts(cfg, page, nil)
+			if !ok {
+				t.Fatalf("%s LeafGroupCounts failed", leafName(l))
+			}
 			nGrps := Groups(page)
 			var kb []byte
 			var decodedKeys []string
 			for g := 0; g < nGrps; g++ {
-				grpCnt := int(page[ce-4*(g+1)+2])
+				grpCnt := int(grpCounts[g])
 				inGrp := 0
 				if err := l.DecodeGroup(cfg, page, g, &kb, func(k, v []byte, ke *KeyExtentRef, ve *ExtentRef) {
 					var fk []byte
@@ -756,6 +759,9 @@ func TestNodeKeyAndInlineTBoundaryTable(t *testing.T) {
 		{"bad-neg-suffix", Config{PageSize: 4096, GroupTarget: 16, SuffixWidth: -1}, true},
 		{"bad-spill-neg", Config{PageSize: 4096, GroupTarget: 16, SpillDepth: -1}, true},
 		{"bad-spill-over", Config{PageSize: 4096, GroupTarget: 16, SpillDepth: MaxSpillDepth + 1}, true},
+		{"bad-inlinet-neg", Config{PageSize: 4096, GroupTarget: 16, InlineT: -1}, true},
+		{"bad-inlinet-below-head4", Config{PageSize: 4096, GroupTarget: 16, InlineT: 3}, true},
+		{"valid-inlinet-head4", Config{PageSize: 4096, GroupTarget: 16, InlineT: 4}, false},
 		{"bad-inlinet-over-max", Config{PageSize: 4096, GroupTarget: 16, InlineT: 4096}, true},
 	}
 	for _, tc := range cfgCases {

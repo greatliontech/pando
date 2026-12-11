@@ -212,23 +212,47 @@ func verifyLeaf(t *testing.T, cfg *Config, l leaf, page []byte, model []Entry, o
 func auditLeaf(t *testing.T, cfg *Config, l leaf, page []byte, model []Entry, op int) {
 	t.Helper()
 	nR := pageRestarts(page)
+	_, isSeg := l.(LeafSegregated)
+	var segLim, segHeads, segPref int
+	if isSeg {
+		var ok bool
+		nR, segPref, segLim, segHeads, _, ok = segLeafTable(cfg, page)
+		if !ok {
+			t.Fatalf("op %d: segLeafTable failed", op)
+		}
+	}
+	getOff := func(j int) int {
+		if isSeg {
+			return segRestartOff(page, segLim, j)
+		}
+		return restartOff(cfg, page, j)
+	}
+	getCnt := func(j int) int {
+		if isSeg {
+			return segRestartCnt(page, segLim, j)
+		}
+		return restartCnt(cfg, page, j)
+	}
 	sum := 0
 	for j := 0; j < nR; j++ {
-		sum += restartCnt(cfg, page, j)
+		sum += getCnt(j)
 	}
 	if sum != len(model) {
 		t.Fatalf("op %d: group counts sum to %d, model has %d", op, sum, len(model))
 	}
 	end := cfg.contentStart()
 	for j := 0; j < nR; j++ {
-		off := restartOff(cfg, page, j)
+		off := getOff(j)
 		if off != end {
 			t.Fatalf("op %d: group %d starts at %d, walk expected %d", op, j, off, end)
 		}
-		cnt := restartCnt(cfg, page, j)
+		cnt := getCnt(j)
 		kl := int(le.Uint16(page[off+1:]))
 		switch l.(type) {
 		case LeafSegregated:
+			if got, want := be.Uint32(page[segHeads+head4Size*j:]), head4(page[off+5:off+5+kl]); got != want {
+				t.Fatalf("op %d: RestartHeads[%d] = %#08x, want %#08x (p=%d)", op, j, got, want, segPref)
+			}
 			end = off + 5 + kl
 			for i := 1; i < cnt; i++ {
 				end += 7 + int(le.Uint16(page[end+3:]))
@@ -250,12 +274,15 @@ func auditLeaf(t *testing.T, cfg *Config, l leaf, page []byte, model []Entry, op
 	if got := ExtentCount(page); got != wantExts {
 		t.Fatalf("op %d: ExtentCount header %d, model implies %d", op, got, wantExts)
 	}
-	if _, ok := l.(LeafSegregated); ok {
+	if isSeg {
 		total := 0
 		for _, e := range model {
 			total += len(e.Val)
 		}
 		want := segVregEnd(cfg, page) - total
+		if len(model) == 0 {
+			want = 0
+		}
 		if vbase(page) != want {
 			t.Fatalf("op %d: vbase header %d, model implies %d", op, vbase(page), want)
 		}
@@ -484,6 +511,53 @@ func TestLeafGoldenEncoding(t *testing.T) {
 		if int(le.Uint16(page[d+5:])) != vb+2 {
 			t.Fatalf("delta VOff %d, want %d", le.Uint16(page[d+5:]), vb+2)
 		}
+		nR, p, lim, headsBase, _, ok := segLeafTable(cfg, page)
+		if !ok || nR != 2 || p != 0 {
+			t.Fatalf("segLeafTable = (nR=%d, p=%d, ok=%v), want (2, 0, true)", nR, p, ok)
+		}
+		if segRestartOff(page, lim, 0) != off || segRestartCnt(page, lim, 0) != 2 {
+			t.Fatalf("RestartMeta[0] wrong")
+		}
+		if be.Uint32(page[headsBase:]) != head4([]byte("apple")) || be.Uint32(page[headsBase+4:]) != head4([]byte("banana")) {
+			t.Fatalf("RestartHeads wrong: %#08x %#08x", be.Uint32(page[headsBase:]), be.Uint32(page[headsBase+4:]))
+		}
+	})
+
+	t.Run("segregated-with-prefix", func(t *testing.T) {
+		l := LeafSegregated{}
+		pes := []Entry{
+			{Key: []byte("com.example.aa"), Val: []byte("1")},
+			{Key: []byte("com.example.ab"), Val: []byte("22")},
+			{Key: []byte("com.example.zz"), Val: []byte("333")},
+		}
+		page := make([]byte, cfg.PageSize)
+		if n := l.Build(cfg, page, pes); n != 3 {
+			t.Fatalf("built %d entries, want 3", n)
+		}
+		nR, p, _, headsBase, prefixBase, ok := segLeafTable(cfg, page)
+		if !ok || nR != 2 || p != len("com.example.") {
+			t.Fatalf("segLeafTable = (nR=%d, p=%d, ok=%v), want (2, %d, true)", nR, p, ok, len("com.example."))
+		}
+		if got := string(page[prefixBase : prefixBase+p]); got != "com.example." {
+			t.Fatalf("SharedPrefix = %q, want %q", got, "com.example.")
+		}
+		off := cfg.contentStart()
+		// Restart 0 stores post-prefix "aa" (KL=2); delta stores S=1 ("a"), U=1 ("b").
+		if le.Uint16(page[off+1:]) != 2 || string(page[off+5:off+7]) != "aa" {
+			t.Fatalf("restart 0 suffix wrong: kl=%d key=%q", le.Uint16(page[off+1:]), page[off+5:off+7])
+		}
+		d := off + 7
+		if le.Uint16(page[d+1:]) != 1 || le.Uint16(page[d+3:]) != 1 || page[d+7] != 'b' {
+			t.Fatalf("delta 1 wrong: s=%d u=%d b=%q", le.Uint16(page[d+1:]), le.Uint16(page[d+3:]), page[d+7])
+		}
+		if be.Uint32(page[headsBase:]) != head4([]byte("aa")) || be.Uint32(page[headsBase+4:]) != head4([]byte("zz")) {
+			t.Fatalf("RestartHeads = (%#08x, %#08x), want (%#08x, %#08x)",
+				be.Uint32(page[headsBase:]), be.Uint32(page[headsBase+4:]),
+				head4([]byte("aa")), head4([]byte("zz")))
+		}
+		if err := l.Validate(cfg, page); err != nil {
+			t.Fatalf("Validate: %v", err)
+		}
 	})
 }
 
@@ -561,11 +635,10 @@ func FuzzLeafSplice(f *testing.F) {
 }
 
 // TestRestartTableGolden pins the restart table's wire layout against
-// literal bytes: records of four bytes — Offset u16, Count u8, a
-// reserved byte that is zero — growing downward from the content end,
-// record j ending at contentEnd − 4j, one per group in key order, each
-// Offset naming a restart entry and the Counts summing to the entry
-// count.
+// literal bytes: 4-byte records (Offset u16, Count u8, reserved 0 u8)
+// growing downward from contentEnd on interleaved leaves (0x01), and
+// ascending RestartMeta + RestartHeads + SharedPrefix + PrefixLen at
+// contentEnd on segregated leaves (0x02).
 func TestRestartTableGolden(t *testing.T) {
 	for _, l := range leafLayouts() {
 		t.Run(leafName(l), func(t *testing.T) {
@@ -579,9 +652,27 @@ func TestRestartTableGolden(t *testing.T) {
 				t.Fatalf("built %d", n)
 			}
 			ce := cfg.contentEnd()
+			_, isSeg := l.(LeafSegregated)
+			var segLim, segHeads, segPref int
+			if isSeg {
+				var nR, pBase int
+				var ok bool
+				nR, segPref, segLim, segHeads, pBase, ok = segLeafTable(cfg, page)
+				if !ok || nR != 4 || segPref != len("key-0") {
+					t.Fatalf("segLeafTable = (nR=%d, p=%d, ok=%v), want (4, %d, true)", nR, segPref, ok, len("key-0"))
+				}
+				if got := string(page[pBase : pBase+segPref]); got != "key-0" {
+					t.Fatalf("SharedPrefix = %q, want %q", got, "key-0")
+				}
+			}
 			sum, prev, groups := 0, -1, 0
 			for j := 0; sum < 7; j++ {
-				rec := page[ce-4*(j+1) : ce-4*j]
+				var rec []byte
+				if isSeg {
+					rec = page[segLim+4*j : segLim+4*(j+1)]
+				} else {
+					rec = page[ce-4*(j+1) : ce-4*j]
+				}
 				off := int(le.Uint16(rec[0:2]))
 				cnt := int(rec[2])
 				if rec[3] != 0 {
@@ -592,6 +683,12 @@ func TestRestartTableGolden(t *testing.T) {
 				}
 				if page[off]&entryRestart == 0 {
 					t.Fatalf("record %d: offset %d names no restart entry (flags %#x)", j, off, page[off])
+				}
+				if isSeg {
+					kl := int(le.Uint16(page[off+1:]))
+					if got, want := be.Uint32(page[segHeads+4*j:]), head4(page[off+5:off+5+kl]); got != want {
+						t.Fatalf("RestartHeads[%d] = %#08x, want %#08x", j, got, want)
+					}
 				}
 				prev, sum, groups = off, sum+cnt, groups+1
 			}

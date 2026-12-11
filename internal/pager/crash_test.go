@@ -1093,17 +1093,21 @@ func TestVersionGate(t *testing.T) {
 	if _, err := openOrCreate("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: rv}); err != nil {
 		t.Fatalf("torn version byte masked the valid sibling: %v", err)
 	}
-	// Both slots claim version 2 with intact magic: refuse by name.
-	rv2 := v.reboot()
-	for _, off := range []int64{0, file.SlotBOffset} {
-		forgeVersion(t, rv2, off, 2)
+	// Both slots claim an unsupported version (v1 past or v3 future) with
+	// intact magic: refuse by name without ErrCorrupt.
+	for _, ver := range []byte{1, byte(file.FormatVersion + 1)} {
+		rv2 := v.reboot()
+		for _, off := range []int64{0, file.SlotBOffset} {
+			forgeVersion(t, rv2, off, ver)
+		}
+		_, err = openOrCreate("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: rv2})
+		want := fmt.Sprintf("format version %d", ver)
+		if err == nil || errors.Is(err, node.ErrCorrupt) || !bytes.Contains([]byte(err.Error()), []byte(want)) {
+			t.Fatalf("unsupported v%d file: got %v, want refusal naming %q without ErrCorrupt", ver, err, want)
+		}
 	}
-	_, err = openOrCreate("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: rv2})
-	if err == nil || !bytes.Contains([]byte(err.Error()), []byte("format version 2")) {
-		t.Fatalf("future-version file: got %v, want refusal naming version 2", err)
-	}
-	// Fully-torn slot A (magic destroyed) beside a v2 slot B: the probe
-	// must preserve the version evidence and refuse by name, not
+	// Fully-torn slot A (magic destroyed) beside an unsupported-version slot B:
+	// the probe must preserve the version evidence and refuse by name, not
 	// misdiagnose as torn.
 	rv3 := v.reboot()
 	for i := int64(0); i < 8; i++ {
@@ -1114,24 +1118,29 @@ func TestVersionGate(t *testing.T) {
 			t.Fatalf("test premise broken: slot A still classifies as a slot in the %s view", view.name)
 		}
 	}
-	forgeVersion(t, rv3, file.SlotBOffset, 2)
+	futureVer := byte(file.FormatVersion + 1)
+	forgeVersion(t, rv3, file.SlotBOffset, futureVer)
 	_, err = openOrCreate("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: rv3})
-	if err == nil || !bytes.Contains([]byte(err.Error()), []byte("format version 2")) {
-		t.Fatalf("torn-A + v2-B: got %v, want refusal naming version 2", err)
+	wantFuture := fmt.Sprintf("format version %d", futureVer)
+	if err == nil || !bytes.Contains([]byte(err.Error()), []byte(wantFuture)) {
+		t.Fatalf("torn-A + v%d-B: got %v, want refusal naming %q", futureVer, err, wantFuture)
 	}
-	// A DIGEST-COHERENT v2 slot pair (sealed whole by EncodeMeta, so
-	// even the current family would verify it): classification must
-	// still be by magic and version alone — same named refusal.
-	rv4 := v.reboot()
-	slot := make([]byte, file.SlotSize)
-	file.EncodeMeta(slot, file.Meta{Version: 2, UnitSize: 4096, Seq: 9, HighWater: 1})
-	for _, off := range []int64{0, file.SlotBOffset} {
-		copy(rv4.durable[off:], slot)
-		copy(rv4.volatile[off:], slot)
-	}
-	_, err = openOrCreate("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: rv4})
-	if err == nil || !bytes.Contains([]byte(err.Error()), []byte("format version 2")) {
-		t.Fatalf("digest-coherent v2 pair: got %v, want refusal naming version 2", err)
+	// A DIGEST-COHERENT unsupported-version slot pair (sealed whole by
+	// EncodeMeta): classification must still be by magic and version alone
+	// — same named refusal for both past v1 and future v3.
+	for _, ver := range []uint32{1, file.FormatVersion + 1} {
+		rv4 := v.reboot()
+		slot := make([]byte, file.SlotSize)
+		file.EncodeMeta(slot, file.Meta{Version: ver, UnitSize: 4096, Seq: 9, HighWater: 1})
+		for _, off := range []int64{0, file.SlotBOffset} {
+			copy(rv4.durable[off:], slot)
+			copy(rv4.volatile[off:], slot)
+		}
+		_, err = openOrCreate("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: rv4})
+		want := fmt.Sprintf("format version %d", ver)
+		if err == nil || !bytes.Contains([]byte(err.Error()), []byte(want)) {
+			t.Fatalf("digest-coherent v%d pair: got %v, want refusal naming %q", ver, err, want)
+		}
 	}
 	// The complementary error class: slots that do not CLASSIFY (magic
 	// destroyed in both) are damage — the refusal is the recovery

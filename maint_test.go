@@ -52,7 +52,7 @@ func seedMaint(t *testing.T, db *DB, trees, n int) map[string]map[string]string 
 				oracle[name][k] = v
 			}
 			if chained {
-				for i := 0; i < 6000; i++ {
+				for i := 0; i < 6125; i++ {
 					k := fmt.Sprintf("post/%016x", uint64(i)*0x9E3779B97F4A7C15)
 					v := fmt.Sprintf("p%d", i)
 					if err := tr.Put([]byte(k), []byte(v)); err != nil {

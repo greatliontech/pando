@@ -919,36 +919,75 @@ func TestAppendCacheVoidedByRightmostSplit(t *testing.T) {
 // a set no target-cadence split can halve — the search must escalate
 // the group target instead of failing an in-spec put.
 func TestLeafSplitDenserThanRebuild(t *testing.T) {
-	// Two prefix lengths: the density gap opens where a split half needs
-	// more restarts at the target cadence than the page affords —
-	// segregated leaves hit it around 700 shared bytes, interleaved ones
-	// only near the inline threshold (~1900 of T=2003), where a single
-	// escalated group is the only feasible encoding.
+	// Three key shapes: uniform prefixes of 700 and 1900 bytes hit the
+	// density gap on interleaved leaves (and segregated leaves under p=0
+	// bucketed keys where distinct leading prefixes keep page-wide
+	// SharedPrefix at 0 while entries within each bucket share a 700-byte
+	// body).
 	escalated := map[string]bool{}
-	for _, plen := range []int{700, 1900} {
-		prefix := strings.Repeat("k", plen)
+	workloads := []struct {
+		name        string
+		n           int
+		groupTarget int
+		key         func(j int) string
+		val         []byte
+	}{
+		{"p700", 3000, 16, func(j int) string { return strings.Repeat("k", 700) + fmt.Sprintf("/%08d", j) }, []byte("v")},
+		{"p1900", 800, 16, func(j int) string { return strings.Repeat("k", 1900) + fmt.Sprintf("/%08d", j) }, []byte("v")},
+	}
+	for _, wl := range workloads {
 		for _, lc := range layoutCases() {
-			t.Run(fmt.Sprintf("%s/p%d", lc.name, plen), func(t *testing.T) {
-				cfg := node.Config{PageSize: 4096, GroupTarget: 16}
+			t.Run(fmt.Sprintf("%s/%s", lc.name, wl.name), func(t *testing.T) {
+				cfg := node.Config{PageSize: 4096, GroupTarget: wl.groupTarget}
 				mp := newMemPager()
 				tr := NewWriter(cfg, lc.leaf, lc.branch, 0, mp, nil)
 				rng := rand.New(rand.NewPCG(1, 1))
 				oracle := map[string]string{}
-				n := 3000
-				if plen == 1900 {
-					n = 800 // a handful of entries per page suffices
-				}
-				for _, j := range rng.Perm(n) {
-					k := prefix + fmt.Sprintf("/%08d", j)
-					if err := tr.Put([]byte(k), []byte("v")); err != nil {
+				for _, j := range rng.Perm(wl.n) {
+					k := wl.key(j)
+					if err := tr.Put([]byte(k), wl.val); err != nil {
 						t.Fatalf("put %d: %v", j, err)
 					}
-					oracle[k] = "v"
+					oracle[k] = string(wl.val)
 				}
 				escalated[lc.name] = escalated[lc.name] || tr.splitEscalations > 0
 				checkAgainst(t, tr, oracle, rng)
 			})
 		}
+	}
+	// Multi-bucket p=0 dense-group shape: three leading discriminators (A/B/C)
+	// sharing a 1000B body grow one 16-entry group at GroupTarget=4; on the
+	// 17th insert, every split point leaves at least one half with p=0 and >= 3
+	// restarts that overflow 4 KiB at GroupTarget=4, forcing splitLeaf to
+	// escalate GroupTarget even on LeafSegregated with SharedPrefix.
+	for _, lc := range layoutCases() {
+		t.Run(lc.name+"/dense-bucket", func(t *testing.T) {
+			cfg := node.Config{PageSize: 4096, GroupTarget: 4}
+			mp := newMemPager()
+			tr := NewWriter(cfg, lc.leaf, lc.branch, 0, mp, nil)
+			body := strings.Repeat("k", 1000)
+			val := bytes.Repeat([]byte("v"), 45)
+			oracle := map[string]string{}
+			put := func(k string) {
+				if err := tr.Put([]byte(k), val); err != nil {
+					t.Fatalf("put %q: %v", k, err)
+				}
+				oracle[k] = string(val)
+			}
+			// Seed A0, B0, C0 into group 0 (cnt=3 < GroupTarget=4), then grow
+			// group 0 to groupCap=16 before triggering split on the 17th entry.
+			put("A/" + body + "/00")
+			put("B/" + body + "/00")
+			put("C/" + body + "/00")
+			for i := 1; i <= 6; i++ {
+				put(fmt.Sprintf("A/%s/%02d", body, i))
+				put(fmt.Sprintf("C/%s/%02d", body, i))
+			}
+			put("B/" + body + "/01")
+			put("B/" + body + "/02")
+			escalated[lc.name] = escalated[lc.name] || tr.splitEscalations > 0
+			checkAgainst(t, tr, oracle, rand.New(rand.NewPCG(1, 2)))
+		})
 	}
 	for _, lc := range layoutCases() {
 		if !escalated[lc.name] {
@@ -976,7 +1015,14 @@ func TestBranchSplitFullFormMedian(t *testing.T) {
 			mp := newMemPager()
 			tr := NewWriter(cfg, lc.leaf, lc.branch, 0, mp, nil)
 			oracle := map[string]string{}
-			for _, i := range []int{163, 249, 152, 189, 251, 172, 171, 134, 218, 5, 3} {
+			order := []int{163, 249, 152, 189, 251, 172, 171, 134, 218, 5, 3}
+			if lc.leaf.Type() == node.PageLeafSegregated {
+				// LeafSegregated's SharedPrefix compresses the shared overflow
+				// prefix once per leaf, packing ~60 overflow keys per leaf; use
+				// enough shuffled keys to reach depth >= 4 under BranchPlain.
+				order = rand.New(rand.NewPCG(42, 7)).Perm(400)
+			}
+			for _, i := range order {
 				k := key(i)
 				if err := tr.Put([]byte(k), []byte("v")); err != nil {
 					t.Fatal(err)

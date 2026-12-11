@@ -931,6 +931,15 @@ func (t *Tree) pushSep(path []level, li int, s node.Sep) (deep bool, err error) 
 		if built != 1 {
 			return true, fmt.Errorf("%w: single separator does not fit an empty branch", ErrCorrupt)
 		}
+		if t.bb != nil {
+			subBuf, err := t.anyChildSubtreeBuffered(t.root, s.Ptr)
+			if err != nil {
+				return true, err
+			}
+			if subBuf {
+				node.SetSubtreeBuffered(buf, true)
+			}
+		}
 		if err := t.recomputeBranchBounds(id, buf); err != nil {
 			return true, err
 		}
@@ -991,7 +1000,23 @@ func (t *Tree) rebuildInsertSep(id node.UnitID, page []byte, s node.Sep) (bool, 
 // page copy for a protection it cannot use; every list a caller
 // passes is scratch-backed or cloned, never the page's own bytes.
 // Retiring what the new list no longer references is the caller's.
+func (t *Tree) anyChildSubtreeBuffered(c0, c1 node.UnitID) (bool, error) {
+	b0, isLeaf0, err := t.nodePage(c0)
+	if err != nil {
+		return false, err
+	}
+	if !isLeaf0 && node.SubtreeBuffered(b0) {
+		return true, nil
+	}
+	b1, isLeaf1, err := t.nodePage(c1)
+	if err != nil {
+		return false, err
+	}
+	return !isLeaf1 && node.SubtreeBuffered(b1), nil
+}
+
 func (t *Tree) rebuildBranch(id node.UnitID, page []byte, seps []node.Sep, p0 node.UnitID, staged bool) (fit bool, err error) {
+	wasSubBuf := t.bb != nil && node.SubtreeBuffered(page)
 	dst := page
 	if staged {
 		dst = node.StagingPage(&t.cfg, &t.sc)
@@ -1001,6 +1026,9 @@ func (t *Tree) rebuildBranch(id node.UnitID, page []byte, seps []node.Sep, p0 no
 	}
 	if staged {
 		copy(page[:t.cfg.PageSize], dst)
+	}
+	if wasSubBuf {
+		node.SetSubtreeBuffered(page, true)
 	}
 	if err := t.recomputeBranchBounds(id, page); err != nil {
 		return false, err
@@ -1015,6 +1043,7 @@ func (t *Tree) rebuildBranch(id node.UnitID, page []byte, seps []node.Sep, p0 no
 // new sibling.
 func (t *Tree) splitBranch(id node.UnitID, page []byte, s node.Sep) (node.Sep, error) {
 	cfg := &t.cfg
+	wasSubBuf := t.bb != nil && node.SubtreeBuffered(page)
 	seps, err := node.MergedSeps(cfg, t.branch, page, &t.sc, &s, t.tcFn)
 	if err != nil {
 		return node.Sep{}, t.verdict(id, err)
@@ -1062,6 +1091,9 @@ func (t *Tree) splitBranch(id node.UnitID, page []byte, s node.Sep) (node.Sep, e
 	rid, rbuf := t.allocNode(kindBranch)
 	if t.branch.Build(cfg, rbuf, seps[m+1:], seps[m].Ptr) != n-m-1 {
 		return node.Sep{}, fmt.Errorf("%w: branch split: feasible right pivot failed to build", ErrCorrupt)
+	}
+	if wasSubBuf {
+		node.SetSubtreeBuffered(rbuf, true)
 	}
 	// The promoted separator must carry its FULL key: decoded overflow
 	// separators hold only the resident prefix, and every insertion

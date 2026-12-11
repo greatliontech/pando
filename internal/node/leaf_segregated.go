@@ -2,31 +2,37 @@ package node
 
 import "bytes"
 
-// LeafSegregated is the key-segregated leaf layout: entry headers and key
-// bytes pack contiguously from the front (the search region), value bytes
-// pack in entry order into their own region just below the restart table.
-// A search touches only the search region until the hit, then one jump for
-// the value. Deltas share against the immediate predecessor.
+// LeafSegregated is the key-segregated leaf layout: entry headers and
+// post-prefix key bytes pack contiguously from the front (the search
+// region), value bytes pack in entry order into their own region just
+// below the page trailer, and the trailer at contentEnd holds ascending
+// RestartMeta (nR x 4B), ascending 4-byte post-prefix RestartHeads
+// (nR x 4B), SharedPrefix (p bytes), and PrefixLen (u16). A search
+// gates SharedPrefix once, binary-searches RestartHeads in a dense
+// cache-line array, and touches only the search region until the hit,
+// then one jump for the value. Deltas share against the immediate
+// predecessor past SharedPrefix.
 //
 // Entry forms (restart / delta):
 //
-//	[F][KL u16][VOff u16][key]        [F][S u16][U u16][VOff u16][uns]
+//	[F][KL u16][VOff u16][keySuffix]   [F][S u16][U u16][VOff u16][uns]
 //
 // VOff is the absolute page offset of the entry's value-region content;
 // its length is the next entry's VOff (content packs in entry order) or
-// the value-region end. Any maintenance of value offsets decides which
-// entries to adjust by entry order, never by comparing value addresses:
-// zero-length values make adjacent entries share an address, and an
-// address rule misclassifies the boundary entry.
+// the value-region end (RestartMeta base). Any maintenance of value
+// offsets decides which entries to adjust by entry order, never by
+// comparing value addresses: zero-length values make adjacent entries
+// share an address, and an address rule misclassifies the boundary entry.
 //
 // Overflow forms ride the flags byte. A value extent stores its 16-byte
 // reference as the entry's value-region content. An overflow key stores
-// its resident first T bytes in the key region and prepends the 12-byte
-// key-extent reference to the entry's value-region content — reference
-// placement in the value region keeps the search region pure key bytes;
-// the reference is read only when a comparison ties through all resident
-// bytes. Overflow-key entries are always the restart entry of a group of
-// one.
+// its resident post-prefix bytes (bytes [p:T], always >= 4 bytes by
+// capping p <= T-4 whenever any overflow key is present so RestartHeads
+// remains exact) in the key region and prepends the 12-byte key-extent
+// reference to the entry's value-region content — reference placement in
+// the value region keeps the search region pure key bytes; the reference
+// is read only when a comparison ties through all resident bytes.
+// Overflow-key entries are always the restart entry of a group of one.
 type LeafSegregated struct{}
 
 // errSegEntry is the segregated leaf's verdict on an entry whose
@@ -50,9 +56,89 @@ func segContentLen(e Entry) int {
 	return n
 }
 
-// segVregEnd is the end of the value region: the restart-table base.
+// segLeafTable bounds a segregated leaf page's trailer before anything is
+// read through it: the restart count nR, page-wide shared prefix length p,
+// RestartMeta base lim (= value-region end), RestartHeads base headsBase,
+// and SharedPrefix base prefixBase. ok=false on a short page, a non-zero
+// prefix on an empty page, or a trailer reaching into the header.
+func segLeafTable(c *Config, page []byte) (nR, p, lim, headsBase, prefixBase int, ok bool) {
+	if len(page) < c.PageSize {
+		return 0, 0, 0, 0, 0, false
+	}
+	ce := c.contentEnd()
+	nR = pageRestarts(page)
+	p = int(le.Uint16(page[ce-segPrefixLenSize:]))
+	if nR == 0 && p != 0 {
+		return 0, 0, 0, 0, 0, false
+	}
+	prefixBase = ce - segPrefixLenSize - p
+	headsBase = prefixBase - head4Size*nR
+	lim = headsBase - restartSize*nR
+	return nR, p, lim, headsBase, prefixBase, lim >= c.contentStart()
+}
+
+func segRestartOff(p []byte, lim, j int) int {
+	return int(le.Uint16(p[lim+restartSize*j:]))
+}
+
+func segRestartCnt(p []byte, lim, j int) int {
+	return int(p[lim+restartSize*j+2])
+}
+
+func segPutRestart(p []byte, lim, j, off, cnt int) {
+	base := lim + restartSize*j
+	le.PutUint16(p[base:], uint16(off))
+	p[base+2] = uint8(cnt)
+	p[base+3] = 0
+}
+
+func segBumpRestartCnt(p []byte, lim, j, delta int) {
+	p[lim+restartSize*j+2] = uint8(segRestartCnt(p, lim, j) + delta)
+}
+
+func segPutHead(p []byte, headsBase, j int, suffix []byte) {
+	putHead4(p[headsBase+head4Size*j:], suffix)
+}
+
+// segShiftData moves key-region bytes [from, dataEnd) by delta and adds
+// delta to the RestartMeta offsets of groups >= fromGroup.
+func segShiftData(p []byte, lim, nR, from, dataEnd, delta, fromGroup int) {
+	if delta != 0 && dataEnd > from {
+		copy(p[from+delta:dataEnd+delta], p[from:dataEnd])
+	}
+	if delta == 0 {
+		return
+	}
+	for g := fromGroup; g < nR; g++ {
+		base := lim + restartSize*g
+		le.PutUint16(p[base:], uint16(int(le.Uint16(p[base:]))+delta))
+	}
+}
+
+// segRemoveGroupSlot deletes group j from the ascending RestartMeta and
+// RestartHeads arrays, sliding surviving slots up toward prefixBase so
+// RestartMeta now begins at lim+segRestartEntrySize. Overlap order:
+// Heads[0..j) up 4 -> Meta[j+1..nR) up 4 -> Meta[0..j) up 8.
+func segRemoveGroupSlot(p []byte, lim, headsBase, nR, j int) {
+	if j > 0 {
+		copy(p[headsBase+head4Size:headsBase+head4Size*(j+1)],
+			p[headsBase:headsBase+head4Size*j])
+	}
+	if j+1 < nR {
+		copy(p[lim+restartSize*(j+1)+restartSize:headsBase+restartSize],
+			p[lim+restartSize*(j+1):headsBase])
+	}
+	if j > 0 {
+		copy(p[lim+segRestartEntrySize:lim+segRestartEntrySize+restartSize*j],
+			p[lim:lim+restartSize*j])
+	}
+}
+
+// segVregEnd is the end of the value region: the RestartMeta base.
 func segVregEnd(c *Config, p []byte) int {
-	return c.contentEnd() - restartSize*pageRestarts(p)
+	ce := c.contentEnd()
+	pref := int(le.Uint16(p[ce-segPrefixLenSize:]))
+	return ce - segPrefixLenSize - pref - segRestartEntrySize*pageRestarts(p)
 }
 
 // segEntryVOff reads the VOff field of the entry at off; restart is whether
@@ -71,7 +157,7 @@ func segEntryVOff(p []byte, off int, restart bool) int {
 // entry page-wide is bounded by the value-region end lim. O(1): only
 // the j+1 slot is consulted. ok=false when the successor's header does
 // not lie inside [lo, lim).
-func segValBound(c *Config, p []byte, nextOff, rem, j, nR, lo, lim int) (int, bool) {
+func segValBound(p []byte, nextOff, rem, j, nR, lo, lim int) (int, bool) {
 	if rem > 0 {
 		if !within(nextOff, 7, lo, lim) {
 			return 0, false
@@ -79,7 +165,7 @@ func segValBound(c *Config, p []byte, nextOff, rem, j, nR, lo, lim int) (int, bo
 		return segEntryVOff(p, nextOff, false), true
 	}
 	if j+1 < nR {
-		no := restartOff(c, p, j+1)
+		no := segRestartOff(p, lim, j+1)
 		if !within(no, 5, lo, lim) {
 			return 0, false
 		}
@@ -117,11 +203,11 @@ func segEntryContent(p []byte, flags byte, voff, bound, lo, lim int) (val []byte
 	return val, ke, ve, true
 }
 
-// segCmpRestart orders the restart entry at off against a full probe
-// key, resolving overflow ties through the reference stored at the
-// head of the entry's value-region content, bounding both to [lo,
-// lim): ok=false when either does not lie there.
-func segCmpRestart(c *Config, p []byte, off, lo, lim int, key []byte, tc TailCompare) (int, bool) {
+// segCmpRestartTail orders the post-prefix restart entry at off against a
+// post-prefix probe tail, resolving overflow ties through the reference
+// stored at the head of the entry's value-region content, bounding both to
+// [lo, lim): ok=false when either does not lie there.
+func segCmpRestartTail(p []byte, off, lo, lim int, tail []byte, tc TailCompare) (int, bool) {
 	if !within(off, 5, lo, lim) {
 		return 0, false
 	}
@@ -136,48 +222,100 @@ func segCmpRestart(c *Config, p []byte, off, lo, lim int, key []byte, tc TailCom
 		if !within(voff, keyExtSize, lo, lim) {
 			return 0, false
 		}
-		return cmpOvf(rk, getKeyExt(p[voff:]), key, tc), true
+		return cmpOvf(rk, getKeyExt(p[voff:]), tail, tc), true
 	}
-	return bytes.Compare(rk, key), true
+	return bytes.Compare(rk, tail), true
+}
+
+// segSeekTail binary-searches the ascending RestartHeads array for the last
+// group whose restart key suffix orders <= tail (or -1 when tail precedes
+// group 0), consulting the full key-region restart entry only when the
+// 4-byte head ties. Preserves phase1's overshoot guarantee on parked
+// TailCompare ties.
+func segSeekTail(page []byte, cs, nR, lim, headsBase int, tail []byte, tc TailCompare) (int, bool) {
+	probeHead := head4(tail)
+	lo, hi, j := 0, nR-1, -1
+	for lo <= hi {
+		m := int(uint(lo+hi) >> 1)
+		hm := be.Uint32(page[headsBase+head4Size*m:])
+		var cc int
+		if hm < probeHead {
+			cc = -1
+		} else if hm > probeHead {
+			cc = 1
+		} else {
+			var ok bool
+			cc, ok = segCmpRestartTail(page, segRestartOff(page, lim, m), cs, lim, tail, tc)
+			if !ok {
+				return 0, false
+			}
+		}
+		if cc <= 0 {
+			j = m
+			lo = m + 1
+		} else {
+			hi = m - 1
+		}
+	}
+	return j, true
 }
 
 // Fit is Build's dry run: how many of es fit one page, sized by the
 // same greedy pass, no page written. lcps is AdjacentLCPs(es) or nil.
 func (l LeafSegregated) Fit(c *Config, es []Entry, lcps []int) int {
-	count, _, _ := segFit(c, es, lcps, nil)
+	count, _, _, _ := segFit(c, es, lcps, nil)
 	return count
 }
 
 // segFit is the greedy fit pass behind Build, Fit, and BuildLeafGroups:
-// key-region bytes + content bytes + table against the page; groups non-nil
+// post-prefix key-region bytes + content bytes + trailer (RestartMeta,
+// RestartHeads, SharedPrefix, PrefixLen) against the page; groups non-nil
 // overrides uniform c.GroupTarget with explicit per-group entry counts.
-// lcps, when given, supplies lcp(es[i-1].Key, es[i].Key) at i (index 0
-// unused) so a caller fitting many suffixes of one set pays the prefix
-// comparisons once.
-func segFit(c *Config, es []Entry, lcps []int, groups []uint8) (count, nR, valBytes int) {
+// Because SharedPrefix shrinks monotonically as entries are added and
+// each extra entry adds a strictly positive byte delta, one greedy pass
+// finds the largest fitting prefix.
+func segFit(c *Config, es []Entry, lcps []int, groups []uint8) (count, nR, p, valBytes int) {
 	ce := c.contentEnd()
 	cs := c.contentStart()
-	keyBytes, groupCnt := 0, 0
+	ovfCap := max(0, c.inlineT()-head4Size)
+	rawKeyBytes, groupCnt := 0, 0
 	target := c.GroupTarget
+	ovf := false
 	var prev []byte
 	for i, e := range es {
 		restart := groupCnt == 0 || groupCnt == target || e.KeyExt != nil
 		var ksz int
 		if restart {
-			ksz = 5 + residentLen(c, e)
+			res := residentLen(c, e)
+			ksz = 5 + res
+			if e.KeyExt != nil {
+				ovf = true
+				ovfCap = min(ovfCap, max(0, res-head4Size))
+			}
 		} else if lcps != nil {
 			ksz = 7 + len(e.Key) - lcps[i]
 		} else {
 			ksz = 7 + len(e.Key) - lcp(prev, e.Key)
 		}
-		table := restartSize * nR
+		nnR := nR
 		if restart {
-			table += restartSize
+			nnR++
 		}
-		if cs+keyBytes+ksz+valBytes+segContentLen(e)+table > ce {
+		np := 0
+		switch {
+		case i == 1:
+			np = lcp(es[0].Key, e.Key)
+		case i > 1:
+			np = lcp(es[0].Key[:p], e.Key)
+		}
+		if ovf {
+			np = min(np, ovfCap)
+		}
+		// Net shared-prefix delta: +np in trailer, -nnR*np across restarts = -(nnR-1)*np.
+		if cs+rawKeyBytes+ksz-(nnR-1)*np+valBytes+segContentLen(e)+segRestartEntrySize*nnR+segPrefixLenSize > ce {
 			break
 		}
-		keyBytes += ksz
+		rawKeyBytes += ksz
 		valBytes += segContentLen(e)
 		if restart {
 			if groups != nil && nR < len(groups) && groups[nR] > 0 {
@@ -188,6 +326,7 @@ func segFit(c *Config, es []Entry, lcps []int, groups []uint8) (count, nR, valBy
 			nR++
 			groupCnt = 0
 		}
+		p = np
 		if e.KeyExt != nil {
 			groupCnt = target
 		} else {
@@ -196,11 +335,11 @@ func segFit(c *Config, es []Entry, lcps []int, groups []uint8) (count, nR, valBy
 		count++
 		prev = e.Key
 	}
-	return count, nR, valBytes
+	return count, nR, p, valBytes
 }
 
 // Build fills page with as many entries as fit and returns how many it
-// consumed. Content ends exactly at the restart-table base. Suffix
+// consumed. Content ends exactly at the RestartMeta base. Suffix
 // bounds, when declared, are recomputed exactly.
 func (l LeafSegregated) Build(c *Config, page []byte, es []Entry) int {
 	return l.build(c, page, es, nil)
@@ -214,10 +353,17 @@ func (l LeafSegregated) build(c *Config, page []byte, es []Entry, groups []uint8
 	}
 	ce := c.contentEnd()
 	cs := c.contentStart()
-	count, nR, valBytes := segFit(c, es, nil, groups)
+	count, nR, p, valBytes := segFit(c, es, nil, groups)
+	prefixBase := ce - segPrefixLenSize - p
+	headsBase := prefixBase - head4Size*nR
+	lim := headsBase - restartSize*nR
+	if p > 0 {
+		copy(page[prefixBase:ce-segPrefixLenSize], es[0].Key[:p])
+		le.PutUint16(page[ce-segPrefixLenSize:], uint16(p))
+	}
 	// Pass 2: encode.
 	de := cs
-	voff := ce - restartSize*nR - valBytes
+	voff := lim - valBytes
 	vb := voff
 	nR, groupCnt, extCnt := 0, 0, 0
 	target := c.GroupTarget
@@ -230,9 +376,7 @@ func (l LeafSegregated) build(c *Config, page []byte, es []Entry, groups []uint8
 			} else {
 				target = c.GroupTarget
 			}
-			putRestart(c, page, nR, de, 1)
-			nR++
-			groupCnt = 0
+			segPutRestart(page, lim, nR, de, 1)
 			flags := byte(entryRestart)
 			if e.ValExt != nil {
 				flags |= entryValExt
@@ -240,16 +384,21 @@ func (l LeafSegregated) build(c *Config, page []byte, es []Entry, groups []uint8
 			if e.KeyExt != nil {
 				flags |= entryKeyExt
 			}
-			kl := residentLen(c, e)
+			kl := residentLen(c, e) - p
+			rk := e.Key[p : p+kl]
+			segPutHead(page, headsBase, nR, rk)
+			nR++
+			groupCnt = 0
 			page[de] = flags
 			le.PutUint16(page[de+1:], uint16(kl))
 			le.PutUint16(page[de+3:], uint16(voff))
-			copy(page[de+5:], e.Key[:kl])
+			copy(page[de+5:], rk)
 			de += 5 + kl
 		} else {
-			bumpRestartCnt(c, page, nR-1, 1)
-			s := lcp(prev, e.Key)
-			u := len(e.Key) - s
+			segBumpRestartCnt(page, lim, nR-1, 1)
+			sFull := lcp(prev, e.Key)
+			s := sFull - p
+			u := len(e.Key) - sFull
 			flags := byte(0)
 			if e.ValExt != nil {
 				flags |= entryValExt
@@ -258,7 +407,7 @@ func (l LeafSegregated) build(c *Config, page []byte, es []Entry, groups []uint8
 			le.PutUint16(page[de+1:], uint16(s))
 			le.PutUint16(page[de+3:], uint16(u))
 			le.PutUint16(page[de+5:], uint16(voff))
-			copy(page[de+7:], e.Key[s:])
+			copy(page[de+7:], e.Key[sFull:])
 			de += 7 + u
 		}
 		if e.KeyExt != nil {
@@ -318,29 +467,29 @@ func segSearchVal(p []byte, flags byte, voff, bound, lo, lim int) (val []byte, v
 // corruption checks). Hand-flattened per the search profile.
 func (l LeafSegregated) Search(c *Config, page []byte, key []byte, kb *[]byte, tc TailCompare) ([]byte, ExtentRef, bool, bool, error) {
 	_ = kb
-	nR, lim, ok := leafTable(c, page)
+	nR, p, lim, headsBase, prefixBase, ok := segLeafTable(c, page)
 	if !ok {
 		return nil, ExtentRef{}, false, false, errSegTable
 	}
-	cs, ce := c.contentStart(), c.contentEnd()
-	lo, hi, j := 0, nR-1, -1
-	for lo <= hi {
-		m := int(uint(lo+hi) >> 1)
-		cc, ok := segCmpRestart(c, page, int(le.Uint16(page[ce-restartSize*(m+1):])), cs, lim, key, tc)
-		if !ok {
-			return nil, ExtentRef{}, false, false, errSegEntry
+	if nR == 0 {
+		return nil, ExtentRef{}, false, false, nil
+	}
+	tail := key
+	if p > 0 {
+		if len(key) < p || !bytes.Equal(key[:p], page[prefixBase:prefixBase+p]) {
+			return nil, ExtentRef{}, false, false, nil
 		}
-		if cc <= 0 {
-			j = m
-			lo = m + 1
-		} else {
-			hi = m - 1
-		}
+		tail = key[p:]
+	}
+	cs := c.contentStart()
+	j, ok := segSeekTail(page, cs, nR, lim, headsBase, tail, tc)
+	if !ok {
+		return nil, ExtentRef{}, false, false, errSegEntry
 	}
 	if j < 0 {
 		return nil, ExtentRef{}, false, false, nil
 	}
-	base := ce - restartSize*(j+1)
+	base := lim + restartSize*j
 	off := int(le.Uint16(page[base:]))
 	cnt := int(page[base+2])
 	content := page[:lim:lim] // as ivlDecodeGroup: the bounds cover the compiler's
@@ -365,12 +514,12 @@ func (l LeafSegregated) Search(c *Config, page []byte, key []byte, kb *[]byte, t
 		if !within(voff, keyExtSize, cs, len(content)) {
 			return nil, ExtentRef{}, false, false, errSegEntry
 		}
-		cmp = cmpOvf(rk, getKeyExt(content[voff:]), key, tc)
+		cmp = cmpOvf(rk, getKeyExt(content[voff:]), tail, tc)
 	} else {
-		cmp, l0 = compareLCP(rk, key)
+		cmp, l0 = compareLCP(rk, tail)
 	}
 	if cmp == 0 {
-		bound, ok := segValBound(c, page, next, cnt-1, j, nR, cs, len(content))
+		bound, ok := segValBound(page, next, cnt-1, j, nR, cs, len(content))
 		if !ok {
 			return nil, ExtentRef{}, false, false, errSegEntry
 		}
@@ -402,16 +551,16 @@ func (l LeafSegregated) Search(c *Config, page []byte, key []byte, kb *[]byte, t
 		uns := rem[7:end]
 		rem = rem[end:]
 		switch {
-		case sh > l0: // entry < key
+		case sh > l0: // entry < tail
 			curKeyLen = sh + u
 			continue
-		case sh < l0: // entry > key
+		case sh < l0: // entry > tail
 			return nil, ExtentRef{}, false, false, nil
 		}
-		cc, li := compareLCP(uns, key[l0:])
+		cc, li := compareLCP(uns, tail[l0:])
 		if cc == 0 {
 			nx := len(content) - len(rem)
-			bound, ok := segValBound(c, page, nx, cnt-1-i, j, nR, cs, len(content))
+			bound, ok := segValBound(page, nx, cnt-1-i, j, nR, cs, len(content))
 			if !ok {
 				return nil, ExtentRef{}, false, false, errSegEntry
 			}
@@ -434,14 +583,14 @@ func (l LeafSegregated) Search(c *Config, page []byte, key []byte, kb *[]byte, t
 // valid only until the next call. Overflow keys surface resident bytes
 // plus their reference.
 func (l LeafSegregated) DecodeAll(c *Config, page []byte, kb *[]byte, sink func(k, v []byte, ke *KeyExtentRef, ve *ExtentRef)) error {
-	nR, lim, ok := leafTable(c, page)
+	nR, p, lim, _, prefixBase, ok := segLeafTable(c, page)
 	if !ok {
 		return errSegTable
 	}
 	buf := (*kb)[:0]
 	var err error
 	for j := 0; j < nR; j++ {
-		if buf, err = segDecodeGroup(c, page, j, nR, lim, buf, sink); err != nil {
+		if buf, err = segDecodeGroup(c, page, j, nR, p, lim, prefixBase, buf, sink); err != nil {
 			break
 		}
 	}
@@ -450,13 +599,13 @@ func (l LeafSegregated) DecodeAll(c *Config, page []byte, kb *[]byte, sink func(
 }
 
 // segDecodeGroup is DecodeAll's per-group body, shared with the
-// cursor's group-granular DecodeGroup. nR and lim are the table
-// leafTable established; every entry field read from the page is
-// bounded before it is indexed by, and a value's content must lie
-// between its offset and its successor's.
-func segDecodeGroup(c *Config, page []byte, j, nR, lim int, buf []byte, sink func(k, v []byte, ke *KeyExtentRef, ve *ExtentRef)) ([]byte, error) {
-	cs, ce := c.contentStart(), c.contentEnd()
-	base := ce - restartSize*(j+1)
+// cursor's group-granular DecodeGroup. nR, p, lim, and prefixBase are
+// the trailer geometry segLeafTable established; every entry field read
+// from the page is bounded before it is indexed by, and a value's
+// content must lie between its offset and its successor's.
+func segDecodeGroup(c *Config, page []byte, j, nR, p, lim, prefixBase int, buf []byte, sink func(k, v []byte, ke *KeyExtentRef, ve *ExtentRef)) ([]byte, error) {
+	cs := c.contentStart()
+	base := lim + restartSize*j
 	off := int(le.Uint16(page[base:]))
 	cnt := int(page[base+2])
 	content := page[:lim:lim] // as ivlDecodeGroup: the bounds cover the compiler's
@@ -464,7 +613,7 @@ func segDecodeGroup(c *Config, page []byte, j, nR, lim int, buf []byte, sink fun
 	// the value-region end for the last group.
 	groupEnd := len(content)
 	if j+1 < nR {
-		no := int(le.Uint16(page[base-restartSize:]))
+		no := int(le.Uint16(page[base+restartSize:]))
 		if !within(no, 5, cs, len(content)) {
 			return buf, errSegEntry
 		}
@@ -480,7 +629,8 @@ func segDecodeGroup(c *Config, page []byte, j, nR, lim int, buf []byte, sink fun
 	if off+5+kl > len(content) {
 		return buf, errSegEntry
 	}
-	buf = append(buf[:0], content[off+5:off+5+kl]...)
+	buf = append(buf[:0], page[prefixBase:prefixBase+p]...)
+	buf = append(buf, content[off+5:off+5+kl]...)
 	rem := content[off+5+kl:]
 	// Lookahead bound: the successor delta's VOff, else the ceiling.
 	bound := groupEnd
@@ -514,10 +664,10 @@ func segDecodeGroup(c *Config, page []byte, j, nR, lim int, buf []byte, sink fun
 		u := int(le.Uint16(hdr[3:5]))
 		vo := int(le.Uint16(hdr[5:7]))
 		end := 7 + u
-		if sh > len(buf) || end > len(rem) {
+		if sh > len(buf)-p || end > len(rem) {
 			return buf, errSegEntry
 		}
-		buf = append(buf[:sh], rem[7:end]...)
+		buf = append(buf[:p+sh], rem[7:end]...)
 		rem = rem[end:]
 		dbound := groupEnd
 		if i < cnt-1 {
@@ -574,21 +724,20 @@ func segWriteDeltaRaw(dst []byte, s int, uns []byte, voff int, valExt bool) int 
 // by entry order, never by value address. Every caller's patch has
 // exactly this two-band shape; plain integers keep the per-entry loop
 // free of indirect calls.
-func patchVOffs(c *Config, p []byte, belowIdx, deltaBelow, deltaRest int) {
+func patchVOffs(p []byte, lim, belowIdx, deltaBelow, deltaRest int) {
 	if belowIdx <= 0 {
 		deltaBelow = deltaRest
 	}
 	if deltaBelow == 0 && deltaRest == 0 {
 		return
 	}
-	ce := c.contentEnd()
 	nR := pageRestarts(p)
 	gi := 0
 	for j := 0; j < nR; j++ {
 		if gi >= belowIdx && deltaRest == 0 {
 			return
 		}
-		base := ce - restartSize*(j+1)
+		base := lim + restartSize*j
 		off := int(le.Uint16(p[base:]))
 		cnt := int(p[base+2])
 		if gi+cnt <= belowIdx {
@@ -633,20 +782,20 @@ func patchGroupVOffs(p []byte, off, cnt, d int) {
 }
 
 // groupIndexBase returns the page-wide index of group j's restart entry.
-func groupIndexBase(c *Config, p []byte, j int) int {
+func groupIndexBase(p []byte, lim, j int) int {
 	base := 0
 	for g := 0; g < j; g++ {
-		base += restartCnt(c, p, g)
+		base += segRestartCnt(p, lim, g)
 	}
 	return base
 }
 
 // segCursor walks one group of a segregated page's key region,
-// maintaining the full key in sc.key. Only inline-key groups are walked;
-// overflow singletons are handled at the restart.
+// maintaining the post-prefix key suffix in sc.key. Only inline-key
+// groups are walked; overflow singletons are handled at the restart.
 type segCursor struct {
-	c          *Config
 	p          []byte
+	lim        int
 	sc         *Scratch
 	off, end   int
 	idx        int
@@ -655,7 +804,7 @@ type segCursor struct {
 }
 
 func (cu *segCursor) startGroup(j int) {
-	cu.off = restartOff(cu.c, cu.p, j)
+	cu.off = segRestartOff(cu.p, cu.lim, j)
 	kl := int(le.Uint16(cu.p[cu.off+1:]))
 	cu.voff = int(le.Uint16(cu.p[cu.off+3:]))
 	cu.s, cu.u = 0, kl
@@ -680,15 +829,15 @@ func (cu *segCursor) uns() []byte { return cu.p[cu.off+7 : cu.off+7+cu.u] }
 
 // segVlenAt computes the value-region content length of the entry at
 // cursor position cu within group j of cnt entries.
-func segVlenAt(c *Config, p []byte, cu *segCursor, j, cnt int) int {
+func segVlenAt(p []byte, cu *segCursor, j, nR, cnt, lim int) int {
 	if cu.idx < cnt-1 {
 		return int(le.Uint16(p[cu.end+5:])) - cu.voff // next is a delta
 	}
-	if j+1 < pageRestarts(p) {
-		no := restartOff(c, p, j+1)
+	if j+1 < nR {
+		no := segRestartOff(p, lim, j+1)
 		return int(le.Uint16(p[no+3:])) - cu.voff // next group's restart
 	}
-	return segVregEnd(c, p) - cu.voff
+	return lim - cu.voff
 }
 
 // segOpenValueHole shifts [vbase, voffAt) down by len(content), writes
@@ -706,20 +855,23 @@ func segOpenValueHole(page, content []byte, voffAt, vb int) {
 // references; false when absent.
 func (l LeafSegregated) Delete(c *Config, page []byte, sc *Scratch, key []byte, tc TailCompare) ([]ExtentRef, bool, error) {
 	sc.ensure(c)
-	nR, lim, ok := leafTable(c, page)
+	nR, p, lim, headsBase, prefixBase, ok := segLeafTable(c, page)
 	if !ok {
 		return nil, false, errSegTable
 	}
-	cs := c.contentStart()
-	bad := false
-	j := phase1(nR, func(g int) int {
-		cc, ok := segCmpRestart(c, page, restartOff(c, page, g), cs, lim, key, tc)
-		if !ok {
-			bad = true
+	if nR == 0 {
+		return nil, false, nil
+	}
+	tail := key
+	if p > 0 {
+		if len(key) < p || !bytes.Equal(key[:p], page[prefixBase:prefixBase+p]) {
+			return nil, false, nil
 		}
-		return cc
-	})
-	if bad {
+		tail = key[p:]
+	}
+	cs := c.contentStart()
+	j, ok := segSeekTail(page, cs, nR, lim, headsBase, tail, tc)
+	if !ok {
 		return nil, false, errSegEntry
 	}
 	if j < 0 {
@@ -727,9 +879,9 @@ func (l LeafSegregated) Delete(c *Config, page []byte, sc *Scratch, key []byte, 
 	}
 	ce := c.contentEnd()
 	dataEnd := pageDataEnd(page)
-	cnt := restartCnt(c, page, j)
+	cnt := segRestartCnt(page, lim, j)
 	vb := vbase(page)
-	off := restartOff(c, page, j)
+	off := segRestartOff(page, lim, j)
 
 	if page[off]&entryKeyExt != 0 {
 		// Overflow singleton: matches iff the restart comparison ties to
@@ -737,17 +889,17 @@ func (l LeafSegregated) Delete(c *Config, page []byte, sc *Scratch, key []byte, 
 		if cnt != 1 {
 			return nil, false, errSegEntry // a marked restart must be a singleton
 		}
-		if cc, ok := segCmpRestart(c, page, off, cs, lim, key, tc); !ok {
+		if cc, ok := segCmpRestartTail(page, off, cs, lim, tail, tc); !ok {
 			return nil, false, errSegEntry
 		} else if cc != 0 {
 			return nil, false, nil
 		}
 		kl := int(le.Uint16(page[off+1:]))
 		voffDel := segEntryVOff(page, off, true)
-		giDel := groupIndexBase(c, page, j)
-		vlen := segVregEnd(c, page) - voffDel
+		giDel := groupIndexBase(page, lim, j)
+		vlen := lim - voffDel
 		if j+1 < nR {
-			vlen = segEntryVOff(page, restartOff(c, page, j+1), true) - voffDel
+			vlen = segEntryVOff(page, segRestartOff(page, lim, j+1), true) - voffDel
 		}
 		var freed []ExtentRef
 		_, ke, ve, ok := segEntryContent(page, page[off], voffDel, voffDel+vlen, cs, lim)
@@ -765,32 +917,34 @@ func (l LeafSegregated) Delete(c *Config, page []byte, sc *Scratch, key []byte, 
 			return nil, false, errSegShape
 		}
 		sz := 5 + kl
-		shiftData(c, page, off+sz, dataEnd, -sz, j+1)
-		removeGroupSlot(c, page, j)
+		segShiftData(page, lim, nR, off+sz, dataEnd, -sz, j+1)
+		segRemoveGroupSlot(page, lim, headsBase, nR, j)
 		putHeader(page, pageCount(page)-1, nR-1, dataEnd-sz, extCnt-len(freed))
 		nR--
 		if nR == 0 {
+			le.PutUint16(page[ce-segPrefixLenSize:], 0)
 			putVBase(page, 0)
 			return freed, true, nil
 		}
+		newLim := lim + segRestartEntrySize
 		copy(page[vb+vlen:voffDel+vlen], page[vb:voffDel])
-		copy(page[vb+vlen+restartSize:ce-restartSize*nR], page[vb+vlen:ce-restartSize*(nR+1)])
-		patchVOffs(c, page, giDel, vlen+restartSize, restartSize)
-		putVBase(page, vb+vlen+restartSize)
+		copy(page[vb+vlen+segRestartEntrySize:newLim], page[vb+vlen:lim])
+		patchVOffs(page, newLim, giDel, vlen+segRestartEntrySize, segRestartEntrySize)
+		putVBase(page, vb+vlen+segRestartEntrySize)
 		return freed, true, nil
 	}
 
-	cu := segCursor{c: c, p: page, sc: sc}
+	cu := segCursor{p: page, lim: lim, sc: sc}
 	cu.startGroup(j)
-	for !bytes.Equal(sc.key, key) {
-		if cu.idx == cnt-1 || bytes.Compare(sc.key, key) > 0 {
+	for !bytes.Equal(sc.key, tail) {
+		if cu.idx == cnt-1 || bytes.Compare(sc.key, tail) > 0 {
 			return nil, false, nil
 		}
 		cu.next()
 	}
 	voffDel := cu.voff
-	giDel := groupIndexBase(c, page, j) + cu.idx
-	vlen := segVlenAt(c, page, &cu, j, cnt)
+	giDel := groupIndexBase(page, lim, j) + cu.idx
+	vlen := segVlenAt(page, &cu, j, nR, cnt, lim)
 	var freed []ExtentRef
 	if cu.valExt {
 		r := getValExt(page[voffDel:])
@@ -806,15 +960,16 @@ func (l LeafSegregated) Delete(c *Config, page []byte, sc *Scratch, key []byte, 
 	switch {
 	case cu.idx == 0 && cnt == 1:
 		sz := cu.end - cu.off
-		shiftData(c, page, cu.end, dataEnd, -sz, j+1)
-		removeGroupSlot(c, page, j)
+		segShiftData(page, lim, nR, cu.end, dataEnd, -sz, j+1)
+		segRemoveGroupSlot(page, lim, headsBase, nR, j)
 		putHeader(page, pageCount(page)-1, nR-1, dataEnd-sz, extCnt-len(freed))
 		slotRemoved = true
 		nR--
 		if nR == 0 {
 			// Emptied page: VBase is meaningless at Count == 0, and the
-			// value-region end (contentEnd) exceeds u16 at 64 KiB pages
-			// without checksums — store 0 by convention.
+			// value-region end exceeds u16 at 64 KiB pages without
+			// checksums — store 0 by convention and clear PrefixLen.
+			le.PutUint16(page[ce-segPrefixLenSize:], 0)
 			putVBase(page, 0)
 			return freed, true, nil
 		}
@@ -828,16 +983,17 @@ func (l LeafSegregated) Delete(c *Config, page []byte, sc *Scratch, key []byte, 
 		cu.next()
 		nb := append(sc.nb[:0], sc.tmp[:segWriteRestartRaw(sc.tmp, sc.key, cu.voff, cu.valExt)]...)
 		delta := len(nb) - (cu.end - start)
-		shiftData(c, page, cu.end, dataEnd, delta, j+1)
+		segShiftData(page, lim, nR, cu.end, dataEnd, delta, j+1)
 		copy(page[start:], nb)
-		bumpRestartCnt(c, page, j, -1)
+		segBumpRestartCnt(page, lim, j, -1)
+		segPutHead(page, headsBase, j, sc.key)
 		putHeader(page, pageCount(page)-1, nR, dataEnd+delta, extCnt-len(freed))
 		sc.nb = nb[:0]
 
 	case cu.idx == cnt-1:
 		sz := cu.end - cu.off
-		shiftData(c, page, cu.end, dataEnd, -sz, j+1)
-		bumpRestartCnt(c, page, j, -1)
+		segShiftData(page, lim, nR, cu.end, dataEnd, -sz, j+1)
+		segBumpRestartCnt(page, lim, j, -1)
 		putHeader(page, pageCount(page)-1, nR, dataEnd-sz, extCnt-len(freed))
 
 	default:
@@ -854,9 +1010,9 @@ func (l LeafSegregated) Delete(c *Config, page []byte, sc *Scratch, key []byte, 
 		if dataEnd+delta > vb {
 			return nil, false, nil
 		}
-		shiftData(c, page, cu.end, dataEnd, delta, j+1)
+		segShiftData(page, lim, nR, cu.end, dataEnd, delta, j+1)
 		copy(page[start:], nb)
-		bumpRestartCnt(c, page, j, -1)
+		segBumpRestartCnt(page, lim, j, -1)
 		putHeader(page, pageCount(page)-1, nR, dataEnd+delta, extCnt-len(freed))
 	}
 
@@ -865,11 +1021,13 @@ func (l LeafSegregated) Delete(c *Config, page []byte, sc *Scratch, key []byte, 
 	// content sat below the hole.
 	copy(page[vb+vlen:voffDel+vlen], page[vb:voffDel])
 	addAll := 0
+	newLim := lim
 	if slotRemoved {
-		copy(page[vb+vlen+restartSize:ce-restartSize*nR], page[vb+vlen:ce-restartSize*(nR+1)])
-		addAll = restartSize
+		newLim = lim + segRestartEntrySize
+		copy(page[vb+vlen+segRestartEntrySize:newLim], page[vb+vlen:lim])
+		addAll = segRestartEntrySize
 	}
-	patchVOffs(c, page, giDel, vlen+addAll, addAll)
+	patchVOffs(page, newLim, giDel, vlen+addAll, addAll)
 	putVBase(page, vb+vlen+addAll)
 	return freed, true, nil
 }
@@ -894,7 +1052,7 @@ func segEncContent(sc *Scratch, e Entry) []byte {
 // widen on success and never narrow.
 func (l LeafSegregated) Insert(c *Config, page []byte, sc *Scratch, e Entry, tc TailCompare) (bool, error) {
 	sc.ensure(c)
-	nR, lim, ok := leafTable(c, page)
+	nR, p, lim, headsBase, prefixBase, ok := segLeafTable(c, page)
 	if !ok {
 		return false, errSegTable
 	}
@@ -902,27 +1060,31 @@ func (l LeafSegregated) Insert(c *Config, page []byte, sc *Scratch, e Entry, tc 
 		// First entry of a fresh page.
 		return l.Build(c, page, []Entry{e}) == 1, nil
 	}
-	if 5+residentLen(c, e)+segContentLen(e)+restartSize > c.contentEnd()-c.contentStart() {
+	if 5+residentLen(c, e)+segContentLen(e)+segRestartEntrySize+segPrefixLenSize > c.contentEnd()-c.contentStart() {
 		// Larger than an empty page can hold; encoding it into scratch
 		// would overrun before any fit check ran.
 		return false, nil
 	}
+	if p > 0 && (len(e.Key) < p || !bytes.Equal(e.Key[:p], page[prefixBase:prefixBase+p])) {
+		// New key breaks the page-wide shared prefix: rebuild with the
+		// shorter prefix, staged so a failure leaves page untouched.
+		return rebuildWithInsert(c, l, page, sc, e, tc)
+	}
+	tail := e.Key[p:]
+	cs := c.contentStart()
 	dataEnd := pageDataEnd(page)
 	vb := vbase(page)
-	bad := false
-	j := phase1(nR, func(g int) int {
-		cc, ok := segCmpRestart(c, page, restartOff(c, page, g), c.contentStart(), lim, e.Key, tc)
-		if !ok {
-			bad = true
-		}
-		return cc
-	})
-	if bad {
+	j, ok := segSeekTail(page, cs, nR, lim, headsBase, tail, tc)
+	if !ok {
 		return false, errSegEntry
 	}
-	tbase := c.contentEnd() - restartSize*(max(j, 0)+1)
+	tbase := lim + restartSize*max(j, 0)
+	targetOff := int(le.Uint16(page[tbase:]))
+	if !within(targetOff, 5, cs, lim) {
+		return false, errSegEntry
+	}
 	if int(page[tbase+2]) >= groupCap(c) ||
-		e.KeyExt != nil || page[int(le.Uint16(page[tbase:]))]&entryKeyExt != 0 {
+		e.KeyExt != nil || page[targetOff]&entryKeyExt != 0 {
 		// The receiving group is at cap (one more bump risks the u8
 		// count's wire bound), or overflow keys are involved (singletons
 		// never share delta bytes): re-group the whole page instead.
@@ -935,13 +1097,13 @@ func (l LeafSegregated) Insert(c *Config, page []byte, sc *Scratch, e Entry, tc 
 		// New head of group 0: e becomes the restart, the old restart
 		// demotes; its value address is the insertion point, so no older
 		// content sits below the hole and nothing needs patching.
-		start := restartOff(c, page, 0)
-		cu := segCursor{c: c, p: page, sc: sc}
+		start := targetOff
+		cu := segCursor{p: page, lim: lim, sc: sc}
 		cu.startGroup(0)
 		voffAt := cu.voff
 		sc.del = append(sc.del[:0], sc.key...)
-		nb := append(sc.nb[:0], sc.tmp[:segWriteRestartRaw(sc.tmp, e.Key, voffAt-vlen, e.ValExt != nil)]...)
-		s1 := lcp(e.Key, sc.del)
+		nb := append(sc.nb[:0], sc.tmp[:segWriteRestartRaw(sc.tmp, tail, voffAt-vlen, e.ValExt != nil)]...)
+		s1 := lcp(tail, sc.del)
 		nb = append(nb, sc.tmp[:segWriteDeltaRaw(sc.tmp, s1, sc.del[s1:], voffAt, cu.valExt)]...)
 		delta := len(nb) - (cu.end - start)
 		sc.nb = nb[:0]
@@ -950,23 +1112,24 @@ func (l LeafSegregated) Insert(c *Config, page []byte, sc *Scratch, e Entry, tc 
 		}
 		// The new entry is index 0: no older entry sits below the hole, so
 		// nothing patches.
-		shiftData(c, page, cu.end, dataEnd, delta, 1)
+		segShiftData(page, lim, nR, cu.end, dataEnd, delta, 1)
 		copy(page[start:], nb)
-		bumpRestartCnt(c, page, 0, 1)
+		segBumpRestartCnt(page, lim, 0, 1)
+		segPutHead(page, headsBase, 0, tail)
 		putHeader(page, pageCount(page)+1, nR, dataEnd+delta, ExtentCount(page)+b2i(e.ValExt != nil))
 		segOpenValueHole(page, content, voffAt, vb)
 		widenSuffixBoundsEntry(c, page, e)
 		return true, nil
 	}
 
-	cnt := restartCnt(c, page, j)
-	cu := segCursor{c: c, p: page, sc: sc}
+	cnt := segRestartCnt(page, lim, j)
+	cu := segCursor{p: page, lim: lim, sc: sc}
 	cu.startGroup(j)
 	for cu.idx < cnt-1 {
 		save := cu
 		sc.prev = append(sc.prev[:0], sc.key...)
 		cu.next()
-		if bytes.Compare(sc.key, e.Key) > 0 {
+		if bytes.Compare(sc.key, tail) > 0 {
 			cu = save
 			sc.key = append(sc.key[:0], sc.prev...)
 			break
@@ -974,23 +1137,23 @@ func (l LeafSegregated) Insert(c *Config, page []byte, sc *Scratch, e Entry, tc 
 	}
 	// Value insertion point: the next entry's value address, page-wide.
 	insIdx := cu.idx // predecessor's index within the group
-	voffAt := segVregEnd(c, page)
+	voffAt := lim
 	if cu.idx < cnt-1 {
 		voffAt = int(le.Uint16(page[cu.end+5:]))
 	} else if j+1 < nR {
-		no := restartOff(c, page, j+1)
+		no := segRestartOff(page, lim, j+1)
 		voffAt = int(le.Uint16(page[no+3:]))
 	}
-	s := lcp(sc.key, e.Key)
+	s := lcp(sc.key, tail)
 	// New entry carries its final VOff; older content below the hole is
 	// patched before the key splice, so the walk sees only old entries.
-	nb := append(sc.nb[:0], sc.tmp[:segWriteDeltaRaw(sc.tmp, s, e.Key[s:], voffAt-vlen, e.ValExt != nil)]...)
+	nb := append(sc.nb[:0], sc.tmp[:segWriteDeltaRaw(sc.tmp, s, tail[s:], voffAt-vlen, e.ValExt != nil)]...)
 	spliceEnd := cu.end
 	delta := len(nb)
 	if cu.idx < cnt-1 {
 		cu.next()
 		sc.succ = append(sc.succ[:0], sc.key...)
-		sN := lcp(e.Key, sc.succ)
+		sN := lcp(tail, sc.succ)
 		// The successor's own content does not move (it sits at voffAt).
 		nb = append(nb, sc.tmp[:segWriteDeltaRaw(sc.tmp, sN, sc.succ[sN:], cu.voff, cu.valExt)]...)
 		delta = len(nb) - (cu.end - spliceEnd)
@@ -1001,12 +1164,12 @@ func (l LeafSegregated) Insert(c *Config, page []byte, sc *Scratch, e Entry, tc 
 		return false, nil
 	}
 	// Pre-insert entries below the insertion index sit below the hole.
-	giNew := groupIndexBase(c, page, j) + insIdx + 1
-	patchVOffs(c, page, giNew, -vlen, 0)
+	giNew := groupIndexBase(page, lim, j) + insIdx + 1
+	patchVOffs(page, lim, giNew, -vlen, 0)
 	start := spliceEnd - (len(nb) - delta)
-	shiftData(c, page, spliceEnd, dataEnd, delta, j+1)
+	segShiftData(page, lim, nR, spliceEnd, dataEnd, delta, j+1)
 	copy(page[start:], nb)
-	bumpRestartCnt(c, page, j, 1)
+	segBumpRestartCnt(page, lim, j, 1)
 	putHeader(page, pageCount(page)+1, nR, dataEnd+delta, ExtentCount(page)+b2i(e.ValExt != nil))
 	segOpenValueHole(page, content, voffAt, vb)
 	widenSuffixBoundsEntry(c, page, e)

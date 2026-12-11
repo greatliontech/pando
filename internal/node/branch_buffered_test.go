@@ -537,7 +537,7 @@ func TestBufferedBranchContract(t *testing.T) {
 	msgs := msgStream(600)
 	seg := BranchSegregated{}
 	buf := BranchBuffered{}
-	for _, load := range []int{20, 60, 120} {
+	for _, load := range []int{20, 60, 100} {
 		seps := fixtureSeps(msgs, load)
 		for _, cfg := range bufferedConfigs() {
 			plain := make([]byte, cfg.PageSize)
@@ -867,10 +867,14 @@ func TestBufferAPIsRefuseWrongTypeUntouched(t *testing.T) {
 	// Reset is bookkeeping, not a scrub: stale message bytes may
 	// remain inside the buffer window, but everything OUTSIDE it —
 	// header, separators, children — must match a fresh build.
+	if !SubtreeBuffered(nf) {
+		t.Fatal("ResetBuffer cleared conservative flagSubtreeBuffered")
+	}
 	fresh := make([]byte, cfg.PageSize)
 	if l.Build(cfg, fresh, []Sep{{Key: []byte("m"), Ptr: 0x2122232425262728}}, 0x3132333435363738) != 1 {
 		t.Fatal("buffered rebuild")
 	}
+	fresh[1] |= flagSubtreeBuffered
 	lo, hi, ok, _ := windowOf(cfg, nf)
 	if !ok {
 		t.Fatal("no buffer window on the buffered page")
@@ -880,7 +884,7 @@ func TestBufferAPIsRefuseWrongTypeUntouched(t *testing.T) {
 	}
 	// Fence-carrying page: an append arms the fence; the reset must
 	// disarm and zero it — outside the window the page returns to its
-	// freshly built image, armed-flag byte included.
+	// freshly built image, armed-flag byte cleared and subtree-buffered preserved.
 	fcfg := sidecarConfig(true)
 	fp := make([]byte, fcfg.PageSize)
 	if l.Build(fcfg, fp, []Sep{{Key: []byte("m"), Ptr: 0x4142434445464748}}, 0x5152535455565758) != 1 {
@@ -892,13 +896,17 @@ func TestBufferAPIsRefuseWrongTypeUntouched(t *testing.T) {
 	if _, had := resetBuffer(l, fcfg, fp); had {
 		t.Fatal("phantom sidecar on the fence page")
 	}
+	if !SubtreeBuffered(fp) {
+		t.Fatal("fence ResetBuffer cleared conservative flagSubtreeBuffered")
+	}
 	ffresh := make([]byte, fcfg.PageSize)
 	if l.Build(fcfg, ffresh, []Sep{{Key: []byte("m"), Ptr: 0x4142434445464748}}, 0x5152535455565758) != 1 {
 		t.Fatal("fence rebuild")
 	}
+	ffresh[1] |= flagSubtreeBuffered
 	// DrainBuffer owes the same disarm ("cleared by every reset"): a
 	// drained fence page returns to the fresh image outside its
-	// window, armed bit included.
+	// window, armed bit cleared and subtree-buffered preserved.
 	dp := make([]byte, fcfg.PageSize)
 	if l.Build(fcfg, dp, []Sep{{Key: []byte("m"), Ptr: 0x4142434445464748}}, 0x5152535455565758) != 1 {
 		t.Fatal("fence build")
@@ -910,6 +918,9 @@ func TestBufferAPIsRefuseWrongTypeUntouched(t *testing.T) {
 	l.DrainBuffer(fcfg, dp, func(Msg) { drained++ })
 	if drained != 1 {
 		t.Fatalf("fence drain sank %d messages, want 1", drained)
+	}
+	if !SubtreeBuffered(dp) {
+		t.Fatal("fence DrainBuffer cleared conservative flagSubtreeBuffered")
 	}
 	flo, fhi, fok, _ := windowOf(fcfg, fp)
 	if !fok {

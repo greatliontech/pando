@@ -72,7 +72,7 @@ const (
 	SlotBOffset = 4096
 
 	// FormatVersion is the current file format.
-	FormatVersion = 1
+	FormatVersion = 2
 
 	// FlagChecksums marks page digests enabled at creation.
 	FlagChecksums = 1 << 0
@@ -175,7 +175,7 @@ func validUnencryptedSlot(src []byte) bool {
 
 // DecodeMeta parses one CURRENT-version slot; ok is false for a
 // missing, foreign, torn, or other-version slot. Verification is
-// dispatched by version — one family per version, XXH3-64 for v1.
+// dispatched by version — one family per version, XXH3-64 for v2.
 func DecodeMeta(src []byte) (Meta, bool) {
 	if !validUnencryptedSlot(src) {
 		return Meta{}, false
@@ -276,7 +276,7 @@ func EncodeMetaSlot(dst []byte, slotIdx int, m Meta, c *Cipher) error {
 	return nil
 }
 
-// SlotEnvelopeValid reports whether src carries a format-version-1 meta slot
+// SlotEnvelopeValid reports whether src carries a format-version-2 meta slot
 // with a valid outer XXH3-64 envelope digest.
 func SlotEnvelopeValid(src []byte) bool {
 	ok, _ := checkSlotEnvelope(src)
