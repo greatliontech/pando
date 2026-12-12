@@ -374,32 +374,7 @@ func (t *Tree) spill(id node.UnitID, buf []byte, m node.Msg) (ok bool, err error
 		return false, t.verdict(id, err)
 	}
 	if has {
-		if ok, err := t.spillHead(id, buf, sid, m); err != nil || ok {
-			return ok, err
-		}
-		// The head cannot absorb the spill. Below the declared bound
-		// the chain extends — a fresh empty head whose next is the
-		// former head; at the bound the caller drains
-		// (REQ-format-buffer-sidecar: the chain never grows past it).
-		pages, err := t.chain(sid)
-		if err != nil {
-			return false, err
-		}
-		if len(pages) >= t.cfg.SpillDepth {
-			return false, nil
-		}
-		fresh := node.StagingPage(&t.cfg, &t.sc)
-		node.InitSidecar(&t.cfg, fresh)
-		if !node.SetSidecarNext(fresh, sid) {
-			return false, fmt.Errorf("%w: fresh sidecar refused its chain link", ErrCorrupt)
-		}
-		if ok, err := t.bb.SpillMessage(&t.cfg, buf, fresh, &t.sc, m); err != nil {
-			return false, t.verdict(id, err)
-		} else if !ok {
-			return false, nil
-		}
-		err = t.installHead(id, buf, fresh)
-		return err == nil, err
+		return t.spillHead(id, buf, sid, m)
 	}
 	// The first link shrinks the window. Replay the original run
 	// into a private image so even a failed replay needs no rollback.
@@ -454,32 +429,57 @@ func (t *Tree) spill(id node.UnitID, buf []byte, m node.Msg) (ok bool, err error
 	return true, nil
 }
 
-// spillHead tries the existing head. A cold or savepoint-frozen head
-// is merged on a reverified private copy: a refused spill must leave the
+// spillHead tries the existing head, then a prepend within the bound.
+// A cold or savepoint-frozen head is merged on a reverified private
+// copy: a refused spill must leave the
 // original page linked, not allocate a shadow just to prepend or drain.
 func (t *Tree) spillHead(id node.UnitID, buf []byte, sid node.UnitID, m node.Msg) (bool, error) {
 	side := t.w.Writable(sid, t.runUnits)
 	shadow := side == nil
+	var pages []node.UnitID
 	if shadow {
+		// Replacing the head adopts its tail and retires the original.
+		// A back-link would leave that retired frame reachable.
+		side = node.StagingPage(&t.cfg, &t.sc)
 		var err error
-		side, err = t.judgedSidecar(sid)
+		pages, err = t.judgedChain(sid, side)
 		if err != nil {
 			return false, err
-		}
-		if err := t.validateSidecar(side); err != nil {
-			return false, t.verdict(sid, err)
 		}
 	}
 	if ok, err := t.bb.SpillMessage(&t.cfg, buf, side, &t.sc, m); err != nil {
 		return false, t.verdict(id, err)
-	} else if !ok || !shadow {
-		return ok, nil
+	} else if ok {
+		if shadow {
+			if err := t.installHead(id, buf, side); err != nil {
+				return false, err
+			}
+			t.retireNode(sid)
+		}
+		return true, nil
 	}
-	if err := t.installHead(id, buf, side); err != nil {
-		return false, err
+	if !shadow {
+		var err error
+		pages, err = t.judgedChain(sid, nil)
+		if err != nil {
+			return false, err
+		}
 	}
-	t.retireNode(sid)
-	return true, nil
+	if len(pages) >= t.cfg.SpillDepth {
+		return false, nil
+	}
+	fresh := node.StagingPage(&t.cfg, &t.sc)
+	node.InitSidecar(&t.cfg, fresh)
+	if !node.SetSidecarNext(fresh, sid) {
+		return false, fmt.Errorf("%w: fresh sidecar refused its chain link", ErrCorrupt)
+	}
+	if ok, err := t.bb.SpillMessage(&t.cfg, buf, fresh, &t.sc, m); err != nil {
+		return false, t.verdict(id, err)
+	} else if !ok {
+		return false, nil
+	}
+	err := t.installHead(id, buf, fresh)
+	return err == nil, err
 }
 
 // installHead publishes a staged replacement or extension after it fits.
@@ -529,24 +529,71 @@ func (t *Tree) chain(head node.UnitID) ([]node.ChainPage, error) {
 	return t.chainScratch, err
 }
 
-func (t *Tree) onJudgedChainPage(sid node.UnitID, _ []byte) bool {
-	t.judgedIDs = append(t.judgedIDs, sid)
-	return true
+// Two frames in the same tree have the same size, in allocation units.
+func (t *Tree) framesOverlap(a, b node.UnitID) bool {
+	return max(a, b)-min(a, b) < node.UnitID(t.runUnits)
 }
 
-// judgedChain is chain for a walk whose outcome retires by the chain's
-// page names — the drain's disposal, the range delete's: every frame
-// is copied and judged (judgedSidecar) before its link is read, so a
-// link rotted after its frame's verification names no page to a
-// retirement. Only the ids come back; one scratch serves every frame.
-func (t *Tree) judgedChain(head node.UnitID) ([]node.UnitID, error) {
-	t.judgedIDs = t.judgedIDs[:0]
-	sink := t.judgedChainSink
-	if sink == nil {
-		sink = t.onJudgedChainPage
+// Check the chain before shadowing its owner or promoting it to
+// root. A sidecar can start inside a multi-unit branch, or have
+// been retired through another subtree during range deletion.
+func (t *Tree) checkChainOwner(owner node.UnitID, branch []byte) error {
+	head, has, err := t.bb.Sidecar(&t.cfg, branch)
+	if err != nil {
+		return t.verdict(owner, err)
 	}
-	err := t.walkChain(head, chainHooks{judge: true, page: sink})
-	return t.judgedIDs, err
+	if !has {
+		return nil
+	}
+	var fault error
+	err = t.walkChain(head, chainHooks{judge: true, page: func(sid node.UnitID, _ []byte) bool {
+		if t.framesOverlap(owner, sid) {
+			fault = fmt.Errorf("%w: sidecar %d overlaps branch %d", ErrCorrupt, sid, owner)
+			return false
+		}
+		if t.dropRetired != nil && t.dropRetired.any(sid, t.runUnits) {
+			fault = fmt.Errorf("%w: inherited sidecar %d already retired", ErrCorrupt, sid)
+			return false
+		}
+		return true
+	}})
+	if err != nil {
+		return err
+	}
+	return fault
+}
+
+// judgedChain validates the frames a writer adopts or retires on
+// private copies, checking whole node runs for overlap before any
+// retirement. A spill also saves the first judged image in dst.
+func (t *Tree) judgedChain(head node.UnitID, dst []byte) ([]node.UnitID, error) {
+	t.judgedIDs = t.judgedIDs[:0]
+	var fault error
+	sink := func(sid node.UnitID, side []byte) bool {
+		if len(t.judgedIDs) >= t.cfg.SpillDepth {
+			fault = fmt.Errorf("%w: sidecar chain at %d exceeds depth %d", ErrCorrupt, head, t.cfg.SpillDepth)
+			return false
+		}
+		for _, id := range t.judgedIDs {
+			if t.framesOverlap(id, sid) {
+				fault = fmt.Errorf("%w: sidecar %d overlaps sidecar %d", ErrCorrupt, sid, id)
+				return false
+			}
+		}
+		if err := t.validateSidecar(side); err != nil {
+			fault = t.verdict(sid, err)
+			return false
+		}
+		if len(t.judgedIDs) == 0 {
+			copy(dst, side)
+		}
+		t.judgedIDs = append(t.judgedIDs, sid)
+		return true
+	}
+	if err := t.walkChain(head, chainHooks{judge: true, page: sink}); err != nil {
+		return nil, err
+	}
+	return t.judgedIDs, fault
 }
 
 // chainHooks shapes one walk of a sidecar chain (walkChain): the
@@ -645,7 +692,7 @@ func (t *Tree) walkChain(head node.UnitID, h chainHooks) error {
 // one that retires by a link it has not judged frees another tree's
 // page on a rotted link.
 func (t *Tree) retireChain(head node.UnitID) error {
-	pages, err := t.judgedChain(head)
+	pages, err := t.judgedChain(head, nil)
 	if err != nil {
 		return err
 	}

@@ -413,27 +413,47 @@ func validateRun(b []byte, lo, hi int, shape error) error {
 	if tb < lo || lo+used > tb {
 		return shape
 	}
-	sum := 0
-	var prev []byte
-	for i := 0; i < cnt; i++ {
-		off := int(le.Uint16(b[hi-4-2*(i+1):]))
-		if off >= used {
+	if cnt == 0 {
+		if used != 0 {
 			return shape
 		}
-		m, n, ok := getMsg(b[lo+off : lo+used])
+		return nil
+	}
+	// A length sum alone admits repeated offsets and pointers into
+	// message payloads. Mark the physical record starts. A table with
+	// the same count and strictly increasing (key, offset) pairs then
+	// names each start exactly once, in arrival order within a key.
+	var starts [MaxPageSize / 8]byte
+	off := 0
+	for range cnt {
+		_, n, ok := getMsg(b[lo+off : lo+used])
+		if !ok {
+			return shape
+		}
+		starts[off/8] |= 1 << (off % 8)
+		off += n
+	}
+	if off != used {
+		return shape
+	}
+	var prev []byte
+	prevOff := -1
+	for i := 0; i < cnt; i++ {
+		off := int(le.Uint16(b[hi-4-2*(i+1):]))
+		mask := byte(1 << (off % 8))
+		if off >= used || starts[off/8]&mask == 0 {
+			return shape
+		}
+		m, _, ok := getMsg(b[lo+off : lo+used])
 		if !ok {
 			return shape
 		}
 		// The table walk is the sorted run (arrival-stable within a
 		// key): the spill's merge and tail append rely on it.
-		if i > 0 && bytes.Compare(m.Key, prev) < 0 {
+		if cmp := bytes.Compare(m.Key, prev); cmp < 0 || cmp == 0 && off <= prevOff {
 			return shape
 		}
-		prev = m.Key
-		sum += n
-	}
-	if sum != used {
-		return shape
+		prev, prevOff = m.Key, off
 	}
 	return nil
 }

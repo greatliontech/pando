@@ -770,6 +770,120 @@ func TestDeleteRangeRootCollapseTypesPromotedChild(t *testing.T) {
 	}
 }
 
+// A boundary rebuilt on the left can still lose a surviving child
+// through a later drop on the right, and conversely.
+func TestDeleteRangeAcrossSiblings(t *testing.T) {
+	for _, later := range []bool{false, true} {
+		t.Run(fmt.Sprintf("dropLater=%v", later), func(t *testing.T) {
+			cfg := node.Config{PageSize: 4096, GroupTarget: 16}
+			m := newMemPager()
+			ll, bb := node.LeafInterleaved{}, node.BranchSegregated{}
+			leaf := func(key string) node.UnitID {
+				id, b := m.AllocRun(1)
+				if ll.Build(&cfg, b, []node.Entry{{Key: []byte(key)}}) != 1 {
+					t.Fatal("build leaf")
+				}
+				return id
+			}
+			branch := func(first node.UnitID, seps ...node.Sep) node.UnitID {
+				id, b := m.AllocRun(1)
+				if bb.Build(&cfg, b, seps, first) != len(seps) {
+					t.Fatal("build branch")
+				}
+				return id
+			}
+			var left, right, shared node.UnitID
+			var lo, hi []byte
+			if later {
+				shared = leaf("a")
+				left = branch(shared, node.Sep{Key: []byte("f"), Ptr: leaf("f")}, node.Sep{Key: []byte("k"), Ptr: leaf("k")})
+				right = branch(shared)
+				lo = []byte("k")
+			} else {
+				shared = leaf("z")
+				left = branch(shared)
+				right = branch(leaf("n"), node.Sep{Key: []byte("s"), Ptr: leaf("s")}, node.Sep{Key: []byte("z"), Ptr: shared})
+				hi = []byte("s")
+			}
+			root := branch(left, node.Sep{Key: []byte("m"), Ptr: right})
+			m.commitAll()
+			tr := NewWriter(cfg, ll, bb, root, m, nil)
+			if err := tr.DeleteRange(lo, hi); !errors.Is(err, node.ErrStructure) || tr.Poisoned() == nil {
+				t.Fatalf("shared leaf %d: err=%v retired=%d", shared, err, m.retired[shared])
+			}
+		})
+	}
+}
+
+// The surviving child becomes the new root. Neither that branch nor
+// any inherited sidecar may also be retired through the other child.
+func TestDeleteRangePromotedOwnership(t *testing.T) {
+	for _, mode := range []string{"none", "child", "tail", "fork", "window"} {
+		t.Run(mode, func(t *testing.T) {
+			cfg := node.Config{PageSize: 4096, GroupTarget: 16, SpillDepth: 2}
+			m := newMemPager()
+			ll, bb := node.LeafInterleaved{}, node.BranchBuffered{}
+			leaf := func(k string) node.UnitID {
+				id, data := m.AllocRun(1)
+				if ll.Build(&cfg, data, []node.Entry{{Key: []byte(k)}}) != 1 {
+					t.Fatal("build leaf")
+				}
+				return id
+			}
+			build := func(first node.UnitID, seps ...node.Sep) (node.UnitID, node.UnitID) {
+				id, b := m.AllocRun(1)
+				if bb.Build(&cfg, b, seps, first) != len(seps) {
+					t.Fatal("build branch")
+				}
+				if mode == "child" {
+					return id, 0
+				}
+				head, side := m.AllocRun(1)
+				node.InitSidecar(&cfg, side)
+				if !setSidecar(bb, &cfg, b, side, head) {
+					t.Fatal("link sidecar")
+				}
+				return id, head
+			}
+			// A non-unary promoted branch stops collapse before the
+			// pass-through's bufferState check. Its link must still parse.
+			var seps []node.Sep
+			if mode == "fork" || mode == "window" {
+				seps = []node.Sep{{Key: []byte("b"), Ptr: leaf("b")}}
+			}
+			left, head := build(leaf("a"), seps...)
+			right, other := build(leaf("z"))
+			switch mode {
+			case "child":
+				right = left
+			case "tail":
+				node.SetSidecarNext(m.Unit(head), other)
+			case "window":
+				b := m.Unit(left)
+				b[6], b[7] = 0, 0 // DataEnd below the content start
+			}
+			root, page := m.AllocRun(1)
+			if bb.Build(&cfg, page, []node.Sep{{Key: []byte("m"), Ptr: right}}, left) != 1 {
+				t.Fatal("build root")
+			}
+			node.SetSubtreeBuffered(page, true)
+			m.commitAll()
+			tr := NewWriter(cfg, ll, bb, root, m, nil)
+			err := tr.DeleteRange([]byte("m"), nil)
+			if mode != "none" && mode != "fork" {
+				if !errors.Is(err, node.ErrStructure) || tr.Poisoned() == nil {
+					t.Fatalf("%s: err=%v root=%d", mode, err, tr.Root())
+				}
+				return
+			}
+			if err != nil || tr.Root() != left {
+				t.Fatalf("disjoint child not promoted: err=%v root=%d", err, tr.Root())
+			}
+			auditConservation(t, tr, m)
+		})
+	}
+}
+
 // TestDeleteRangeRootCollapseStopsAtLinkedSidecar: the root chain's
 // collapse stops at a promoted child that carries buffer state the
 // collapse would have to consume — here a linked sidecar over an EMPTY

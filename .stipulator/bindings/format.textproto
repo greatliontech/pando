@@ -2546,3 +2546,43 @@ bindings {
   role: BINDING_ROLE_TESTS
   shape_hash: "da4b69b895f3d6eca0666d6729acf4f907384f505b6780987a9f8a213cf97d2b"
 }
+
+bindings {
+  requirement_id: "REQ-format-buffer-sidecar"
+  content_hash: "49f3f78af30b4e2cfe06446dc0cbf129f1ffb70d8c2ba0984d5a3e101cd2a046"
+  source_hash: "ea8957b0c18746773a829b83f9a532d7d695740166b4961eff0dcdfb426a5550"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/tree.TestSpillRefusesCyclicTail"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "185487067091c99e7e5de750235ebac89d3f72d2afb9f4be63b8c64719839b89"
+}
+
+bindings {
+  requirement_id: "REQ-format-message-encoding"
+  content_hash: "edf0387a516f6d7261e9894aa1ce050f9dfef7f58e5cc7d9a78a764e96f24943"
+  source_hash: "edcc104c3ec62c517dc4102f5a5bd42ecbe652694b4e6da0ce275fd0e593540e"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/node.TestValidateRunOffsets"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "6ac1ce7eae156a1d67a179d042fc610bc12ced1fbaef0834e1802b0403c7e287"
+}
+
+bindings {
+  requirement_id: "REQ-format-buffer-sidecar"
+  content_hash: "49f3f78af30b4e2cfe06446dc0cbf129f1ffb70d8c2ba0984d5a3e101cd2a046"
+  source_hash: "ea8957b0c18746773a829b83f9a532d7d695740166b4961eff0dcdfb426a5550"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/tree.TestInheritedChain"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "c9ea8c37763c2c632f3cd4af1c0e1aa6d2666db6eaaa413b785f83dc1ec92e49"
+}
+
+bindings {
+  requirement_id: "REQ-format-message-encoding"
+  content_hash: "edf0387a516f6d7261e9894aa1ce050f9dfef7f58e5cc7d9a78a764e96f24943"
+  source_hash: "edcc104c3ec62c517dc4102f5a5bd42ecbe652694b4e6da0ce275fd0e593540e"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/node.TestCollectRunPayloadBound"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "d21e52f255b846c17035b5e616b337c812ae025931319cd40c3bd61b4ab912d1"
+}

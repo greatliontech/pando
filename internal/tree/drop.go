@@ -51,14 +51,8 @@ func (t *Tree) drop(skip func(id node.UnitID, units int, err error)) error {
 	if t.root == 0 {
 		return nil
 	}
-	// Every unit this walk retires, once: a second naming is a
-	// rotted reference, refused.
-	t.dropSet.reset()
-	t.dropRetired = &t.dropSet
-	defer func() {
-		t.dropSet.reset()
-		t.dropRetired = nil
-	}()
+	t.beginRetireWalk()
+	defer t.endRetireWalk()
 	var err error
 	if skip == nil {
 		err = t.dropSubtree(t.root, 0)
@@ -119,6 +113,18 @@ func (t *Tree) drop(skip func(id node.UnitID, units int, err error)) error {
 	t.clearHint()
 	t.wcValid = false
 	return nil
+}
+
+// Drop and range deletion both retire whole subtrees. Keep one set
+// across the entire walk so even partially overlapping runs in
+// different subtrees cannot retire a unit twice.
+func (t *Tree) beginRetireWalk() {
+	t.dropRetired = &t.dropSet
+}
+
+func (t *Tree) endRetireWalk() {
+	t.dropSet.reset()
+	t.dropRetired = nil
 }
 
 // dropSubtree retires the subtree under id, extents included — the

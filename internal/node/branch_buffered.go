@@ -310,15 +310,20 @@ func collectRun(dst []Msg, b []byte, lo, hi int) ([]Msg, bool) {
 	if tb < lo {
 		return dst, false
 	}
+	// A repeated offset can make individually readable messages
+	// collectively much larger than their frame. Bound the payload
+	// before any caller detaches it from the borrowed page.
+	remaining := tb - lo
 	for i := 0; i < cnt; i++ {
 		off := lo + int(le.Uint16(b[hi-4-2*(i+1):]))
 		if off > tb {
 			return dst, false
 		}
-		m, _, ok := getMsg(b[off:tb])
-		if !ok {
+		m, n, ok := getMsg(b[off:tb])
+		if !ok || n > remaining {
 			return dst, false
 		}
+		remaining -= n
 		dst = append(dst, m)
 	}
 	return dst, true

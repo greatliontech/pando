@@ -70,6 +70,11 @@ func (t *Tree) writableNode(id node.UnitID) (nid node.UnitID, buf []byte, isLeaf
 	if err != nil {
 		return 0, nil, false, t.verdict(id, err)
 	}
+	if !isLeaf && t.bb != nil && t.runUnits > 1 {
+		if err := t.checkChainOwner(id, buf); err != nil {
+			return 0, nil, false, err
+		}
+	}
 	kind := kindBranch
 	if isLeaf {
 		kind = kindLeaf

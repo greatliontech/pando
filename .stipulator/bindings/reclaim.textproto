@@ -1400,3 +1400,83 @@ bindings {
   shape_hash: "bb8bbb36a073abeb8e2d04604cb912bbb9a1300e7d4251e436d50f58003a9ca9"
   clause_label: "anchored"
 }
+
+bindings {
+  requirement_id: "REQ-reclaim-conservation"
+  content_hash: "1b72f60fb4ab0af93b39aece93cca4c7d7cf3190794c0cf1237bc5507d12c20f"
+  source_hash: "aa8d4b387ac111533381ce0533656848e14be4bf8fc3d8ce1fa96dd25ee02874"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/tree.TestSpillRefusesCyclicTail"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "185487067091c99e7e5de750235ebac89d3f72d2afb9f4be63b8c64719839b89"
+}
+
+bindings {
+  requirement_id: "REQ-reclaim-conservation"
+  content_hash: "1b72f60fb4ab0af93b39aece93cca4c7d7cf3190794c0cf1237bc5507d12c20f"
+  source_hash: "aa8d4b387ac111533381ce0533656848e14be4bf8fc3d8ce1fa96dd25ee02874"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/tree.TestInheritedChain"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "c9ea8c37763c2c632f3cd4af1c0e1aa6d2666db6eaaa413b785f83dc1ec92e49"
+}
+
+bindings {
+  requirement_id: "REQ-reclaim-conservation"
+  content_hash: "1b72f60fb4ab0af93b39aece93cca4c7d7cf3190794c0cf1237bc5507d12c20f"
+  source_hash: "aa8d4b387ac111533381ce0533656848e14be4bf8fc3d8ce1fa96dd25ee02874"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/tree.TestSidecarOverlapsBranch"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "323767c56edb0f68b1f05b6b22acc21844cd8800a145b7d1b652bc18882ce4e5"
+}
+
+bindings {
+  requirement_id: "REQ-reclaim-range-delete"
+  content_hash: "124c90bcbfa197df73f6b4e157920a469ff81a67a4f86dd68849be935e24bb73"
+  source_hash: "c11529036e7befa65625d5d26e8225e19327a89dd7792b267ade43c394f4c87c"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/tree.TestInheritedChain"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "c9ea8c37763c2c632f3cd4af1c0e1aa6d2666db6eaaa413b785f83dc1ec92e49"
+}
+
+bindings {
+  requirement_id: "REQ-reclaim-range-delete"
+  content_hash: "124c90bcbfa197df73f6b4e157920a469ff81a67a4f86dd68849be935e24bb73"
+  source_hash: "c11529036e7befa65625d5d26e8225e19327a89dd7792b267ade43c394f4c87c"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/tree.TestDeleteRangePromotedOwnership"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "5cdb155164167f0003807ae863555718d95556a17f51a76c546a0e91666f364b"
+}
+
+bindings {
+  requirement_id: "REQ-reclaim-conservation"
+  content_hash: "1b72f60fb4ab0af93b39aece93cca4c7d7cf3190794c0cf1237bc5507d12c20f"
+  source_hash: "aa8d4b387ac111533381ce0533656848e14be4bf8fc3d8ce1fa96dd25ee02874"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/tree.TestDeleteRangePromotedOwnership"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "5cdb155164167f0003807ae863555718d95556a17f51a76c546a0e91666f364b"
+}
+
+bindings {
+  requirement_id: "REQ-reclaim-range-delete"
+  content_hash: "124c90bcbfa197df73f6b4e157920a469ff81a67a4f86dd68849be935e24bb73"
+  source_hash: "c11529036e7befa65625d5d26e8225e19327a89dd7792b267ade43c394f4c87c"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/tree.TestDeleteRangeAcrossSiblings"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "e4cc5a2ba3b89df6aeb79c2aa7a76a3cb871144d32ceee7801de6bf5b3ad566a"
+}
+
+bindings {
+  requirement_id: "REQ-reclaim-conservation"
+  content_hash: "1b72f60fb4ab0af93b39aece93cca4c7d7cf3190794c0cf1237bc5507d12c20f"
+  source_hash: "aa8d4b387ac111533381ce0533656848e14be4bf8fc3d8ce1fa96dd25ee02874"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/tree.TestDeleteRangeAcrossSiblings"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "e4cc5a2ba3b89df6aeb79c2aa7a76a3cb871144d32ceee7801de6bf5b3ad566a"
+}

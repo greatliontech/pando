@@ -37,10 +37,23 @@ func (t *Tree) DeleteRange(lo, hi []byte) error {
 	t.gen++
 	t.clearHint()
 	t.wcValid = false
+	t.beginRetireWalk()
+	defer t.endRetireWalk()
 	var rd rangeWalk
 	newRoot, _, err := t.rangeDelete(&rd, t.root, lo, hi, 0)
 	if err != nil {
 		return t.poison(err)
+	}
+	if err := t.checkTC(); err != nil {
+		return t.poison(err)
+	}
+	// Either boundary can be rebuilt before the other subtrees
+	// retire. Check all retained pointers against the completed walk,
+	// before collapse intentionally retires unary survivors.
+	for _, child := range rd.survivors {
+		if t.dropSet.any(child, t.runUnits) {
+			return t.poison(fmt.Errorf("%w: surviving child %d already retired", ErrCorrupt, child))
+		}
 	}
 	t.root = newRoot
 	t.dirty = true
@@ -58,11 +71,22 @@ func (t *Tree) DeleteRange(lo, hi []byte) error {
 		// kind is corrupt, never a branch to retire and unwrap — and
 		// judged, since the collapse retires it and adopts the page
 		// its pointer names as the root.
+		if t.dropSet.any(t.root, t.runUnits) {
+			return t.poison(fmt.Errorf("%w: promoted page %d already retired", ErrCorrupt, t.root))
+		}
 		b, isLeaf, err := t.judgedPage(t.root, 0)
 		if err != nil {
 			return t.poison(err)
 		}
-		if isLeaf || node.Count(b) != 0 {
+		if isLeaf {
+			break
+		}
+		if t.bb != nil {
+			if err := t.checkChainOwner(t.root, b); err != nil {
+				return t.poison(err)
+			}
+		}
+		if node.Count(b) != 0 {
 			break
 		}
 		linked, msgs, err := t.bufferState(b)
@@ -84,6 +108,9 @@ func (t *Tree) DeleteRange(lo, hi []byte) error {
 		t.root = next
 	}
 	if err := t.replayCollected(&rd); err != nil {
+		return t.poison(err)
+	}
+	if err := t.checkTC(); err != nil {
 		return t.poison(err)
 	}
 	return nil
@@ -115,11 +142,11 @@ func (t *Tree) replayCollected(rd *rangeWalk) error {
 	return nil
 }
 
-// rangeWalk carries one DeleteRange's cross-node state: the purged
-// buffers' surviving messages, each group tagged with the depth of the
-// buffer it came from.
+// rangeWalk carries the retained pointers of both rebuilt boundaries
+// and the purged buffers' surviving messages, grouped by source depth.
 type rangeWalk struct {
-	msgs []msgGroup
+	survivors []node.UnitID
+	msgs      []msgGroup
 }
 
 type msgGroup struct {
@@ -561,6 +588,10 @@ func (t *Tree) rangeDeleteBranch(rd *rangeWalk, id node.UnitID, b []byte, lo, hi
 	if len(surv) == 0 {
 		t.retireNode(id)
 		return 0, true, nil
+	}
+	rd.survivors = slices.Grow(rd.survivors, len(surv))
+	for _, child := range surv {
+		rd.survivors = append(rd.survivors, child.id)
 	}
 	// Rebuild: first survivor becomes ptr0 (its low, if any, is no
 	// longer stored — retire its extent); the rest keep their lows. A

@@ -14,6 +14,81 @@ import (
 // writer runs over without a panic (never weaker than the writers'
 // need). The shape rots that must be refused are pinned by name.
 
+// Equal-sized aliases preserve the summed length; a pointer into a
+// value can even name a syntactically valid record of the right size.
+func TestValidateRunOffsets(t *testing.T) {
+	t.Run("payload meets directory", func(t *testing.T) {
+		cfg := &Config{PageSize: 4096}
+		side := make([]byte, cfg.PageSize)
+		InitSidecar(cfg, side)
+		hi := cfg.contentEnd()
+		// One record, a two-byte offset and the four-byte trailer.
+		used := hi - sidecarRunLo - 6
+		msg := Msg{Op: 1, Key: []byte("a"), Val: make([]byte, used-6)}
+		if !runAppend(side, sidecarRunLo, hi, msg) {
+			t.Fatal("exact fit refused")
+		}
+		if err := ValidateSidecar(cfg, side); err != nil {
+			t.Fatal(err)
+		}
+		// Both lengths still agree, but the value now claims the first
+		// byte of its own offset. The offset itself is still zero.
+		le.PutUint16(side[sidecarRunLo+3:], uint16(len(msg.Val)+1))
+		le.PutUint16(side[hi-2:], uint16(used+1))
+		if err := ValidateSidecar(cfg, side); !errors.Is(err, ErrStructure) {
+			t.Fatalf("directory overlap accepted: %v", err)
+		}
+	})
+	for _, tc := range []struct {
+		name          string
+		first, second uint16
+	}{
+		{"duplicate", 0, 0},
+		{"interior", 0, 6},
+		{"reversed arrivals", 12, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &Config{PageSize: 4096}
+			side := make([]byte, cfg.PageSize)
+			InitSidecar(cfg, side)
+			hi := cfg.contentEnd()
+			for _, v := range []byte{'a', 'b'} {
+				if !runAppend(side, sidecarRunLo, hi, Msg{Op: 1, Key: []byte("a"), Val: []byte{1, 1, 0, 6, 0, v}}) {
+					t.Fatal("append")
+				}
+			}
+			if err := ValidateSidecar(cfg, side); err != nil {
+				t.Fatal(err)
+			}
+			le.PutUint16(side[hi-6:], tc.first)
+			le.PutUint16(side[hi-8:], tc.second)
+			if err := ValidateSidecar(cfg, side); !errors.Is(err, ErrStructure) {
+				t.Fatalf("invalid offset accepted: %v", err)
+			}
+		})
+	}
+}
+
+// The directory alone fits, but following both offsets would make
+// the drain copy more message bytes than the page can contain.
+func TestCollectRunPayloadBound(t *testing.T) {
+	cfg := &Config{PageSize: 4096}
+	side := make([]byte, cfg.PageSize)
+	InitSidecar(cfg, side)
+	hi := cfg.contentEnd()
+	if !runAppend(side, sidecarRunLo, hi, Msg{Op: 1, Key: []byte("a"), Val: make([]byte, 3000)}) {
+		t.Fatal("append")
+	}
+	if _, err := appendSidecarRun(nil, cfg, side); err != nil {
+		t.Fatal(err)
+	}
+	le.PutUint16(side[hi-4:], 2)
+	le.PutUint16(side[hi-8:], 0)
+	if _, err := appendSidecarRun(nil, cfg, side); !errors.Is(err, ErrStructure) {
+		t.Fatalf("oversubscribed payload: %v", err)
+	}
+}
+
 // validateAny dispatches on the page's type byte.
 func validateAny(c *Config, page []byte) error {
 	switch TypeOf(page) {

@@ -77,7 +77,7 @@ func TestOversizedPutAvoidsSpill(t *testing.T) {
 					if !errors.Is(err, node.ErrCorrupt) || !errors.Is(err, want) || mp.retired[sid] != 0 || mp.next != next+node.UnitID(units) {
 						t.Fatalf("bad head: err=%v retired=%d units allocated=%d, want root shadow only", err, mp.retired[sid], mp.next-next)
 					}
-					if !bytes.Equal(mp.Writable(tr.Root(), units), b) {
+					if !bytes.Equal(mp.Run(tr.Root(), units), b) {
 						t.Fatal("bad head reached drain before the spill refused it")
 					}
 					return
@@ -227,6 +227,174 @@ func TestSpillCommittedHead(t *testing.T) {
 				t.Fatalf("lost same-key arrival order: %d messages, %v", len(msgs), err)
 			}
 		})
+	}
+}
+
+// A committed head may merge successfully even though its tail leads
+// back to it. Retiring that head would free a still-reachable page.
+func TestSpillRefusesCyclicTail(t *testing.T) {
+	for _, length := range []int{1, 2} {
+		t.Run(fmt.Sprint(length), func(t *testing.T) {
+			cfg := node.Config{PageSize: 4096, GroupTarget: 16, SpillDepth: 3}
+			mp := newMemPager()
+			bl, ll := node.BranchBuffered{}, node.LeafInterleaved{}
+			leaf, data := mp.AllocRun(1)
+			if ll.Build(&cfg, data, []node.Entry{{Key: []byte("a")}}) != 1 {
+				t.Fatal("build leaf")
+			}
+			root, page := mp.AllocRun(1)
+			bl.Build(&cfg, page, nil, leaf)
+			tr := NewWriter(cfg, ll, bl, root, mp, nil)
+			for _, n := range []int{2000, 2055} {
+				if err := tr.Put([]byte("a"), bytes.Repeat([]byte{1}, n)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			sid, linked := sidecar(bl, &cfg, page)
+			if !linked {
+				t.Fatal("missing initial spill")
+			}
+			tail := mp.Run(sid, 1)
+			if length == 2 {
+				next, older := mp.AllocRun(1)
+				node.InitSidecar(&cfg, older)
+				node.SetSidecarNext(tail, next)
+				tail = older
+			}
+			mp.commitAll()
+			node.SetSidecarNext(tail, sid)
+			tr = NewWriter(cfg, ll, bl, root, mp, nil)
+			err := tr.Put([]byte("a"), bytes.Repeat([]byte{2}, 2001))
+			if !errors.Is(err, node.ErrStructure) || mp.retired[sid] != 0 {
+				t.Fatalf("cyclic tail: err=%v, retired head %d times", err, mp.retired[sid])
+			}
+		})
+	}
+}
+
+// The complete inherited chain must be valid before a replacement
+// takes ownership or a drain retires even its first unit.
+func TestInheritedChain(t *testing.T) {
+	for _, fault := range []string{"none", "depth", "overlap", "offset", "digest"} {
+		t.Run(fault, func(t *testing.T) {
+			cfg := node.Config{PageSize: 8192, GroupTarget: 16, SpillDepth: 3}
+			mp := newMemPager()
+			bl, ll := node.BranchBuffered{}, node.LeafInterleaved{}
+			leaf, data := mp.AllocRun(2)
+			if ll.Build(&cfg, data, []node.Entry{{Key: []byte("a")}}) != 1 {
+				t.Fatal("build leaf")
+			}
+			root, page := mp.AllocRun(2)
+			bl.Build(&cfg, page, nil, leaf)
+			sid, head := mp.AllocRun(2)
+			node.InitSidecar(&cfg, head)
+			if !setSidecar(bl, &cfg, page, head, sid) ||
+				!appendMessage(bl, &cfg, page, node.Msg{Op: opPut, Key: []byte("a"), Val: make([]byte, 6000)}) {
+				t.Fatal("prepare branch")
+			}
+			// A single allocation lets the fake mapping expose two
+			// individually valid frames even if they overlap by a unit.
+			mid, _ := mp.AllocRun(4)
+			last := mid + 2
+			if fault == "overlap" {
+				last--
+			}
+			middle, tail := mp.Run(mid, 2), mp.Run(last, 2)
+			node.InitSidecar(&cfg, middle)
+			node.InitSidecar(&cfg, tail)
+			node.SetSidecarNext(head, mid)
+			node.SetSidecarNext(middle, last)
+			mp.commitAll()
+			tr := NewWriter(cfg, ll, bl, root, mp, nil)
+			if fault == "digest" {
+				// Fail after the branch shadow's ownership check:
+				// the spill must reverify the inherited frames.
+				var err error
+				tr.root, _, _, err = tr.writableNode(root)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			switch fault {
+			case "depth":
+				tr.cfg.SpillDepth = 2
+			case "offset":
+				// Two valid equal-sized records, the table aliases the first.
+				copy(tail[20:], []byte{1, 1, 0, 0, 0, 'a', 1, 1, 0, 0, 0, 'b'})
+				copy(tail[len(tail)-8:], []byte{0, 0, 0, 0, 2, 0, 12, 0})
+			case "digest":
+				mp.judgeErr = map[node.UnitID]error{last: fmt.Errorf("%w: injected", node.ErrDigest)}
+			}
+			err := tr.Put([]byte("a"), make([]byte, 3000))
+			if fault == "none" {
+				if err != nil {
+					t.Fatal(err)
+				}
+				chain := chainOf(t, tr, mp.Run(tr.Root(), 2))
+				if len(chain) != 3 || chain[0] == sid || chain[1] != mid || chain[2] != last || mp.retired[sid] != 1 {
+					t.Fatalf("replacement lost tail: %v", chain)
+				}
+				auditConservation(t, tr, mp)
+				return
+			}
+			var want error = node.ErrStructure
+			if fault == "digest" {
+				want = node.ErrDigest
+			}
+			if !errors.Is(err, want) {
+				t.Fatalf("replacement: %v, want %v", err, want)
+			}
+			if err := tr.retireChain(sid); !errors.Is(err, want) {
+				t.Fatalf("retirement: %v, want %v", err, want)
+			}
+			for id := sid; id < mid+4; id++ {
+				if mp.retired[id] != 0 {
+					t.Fatalf("retired unit %d from malformed chain", id)
+				}
+			}
+			if fault == "overlap" {
+				tr = NewWriter(cfg, ll, bl, root, mp, nil)
+				if err := tr.DeleteRange(nil, nil); !errors.Is(err, node.ErrStructure) || mp.retired[last] > 1 {
+					t.Fatalf("whole-tree delete: err=%v shared unit retired %d times", err, mp.retired[last])
+				}
+			}
+		})
+	}
+}
+
+// A tail may look like an empty sidecar while occupying the last
+// unit of the branch being shadowed. Its header lies inside a value.
+func TestSidecarOverlapsBranch(t *testing.T) {
+	cfg := node.Config{PageSize: 8192, GroupTarget: 16, SpillDepth: 3}
+	mp := newMemPager()
+	bl, ll := node.BranchBuffered{}, node.LeafInterleaved{}
+	leaf, data := mp.AllocRun(2)
+	if ll.Build(&cfg, data, []node.Entry{{Key: []byte("a")}}) != 1 {
+		t.Fatal("build leaf")
+	}
+	root, storage := mp.AllocRun(3)
+	page := storage[:cfg.PageSize]
+	bl.Build(&cfg, page, nil, leaf)
+	sid, head := mp.AllocRun(2)
+	node.InitSidecar(&cfg, head)
+	if !setSidecar(bl, &cfg, page, head, sid) ||
+		!appendMessage(bl, &cfg, page, node.Msg{Op: opPut, Key: []byte("a"), Val: make([]byte, 6000)}) {
+		t.Fatal("prepare branch")
+	}
+	tail := storage[node.UnitSize:]
+	tail[0] = node.PageBufferSidecar
+	clear(tail[len(tail)-4:])
+	if err := node.ValidateSidecar(&cfg, tail); err != nil {
+		t.Fatal(err)
+	}
+	if err := bl.Validate(&cfg, page); err != nil {
+		t.Fatal(err)
+	}
+	mp.commitAll()
+	node.SetSidecarNext(head, root+1)
+	tr := NewWriter(cfg, ll, bl, root, mp, nil)
+	if err := tr.Put([]byte("a"), make([]byte, 3000)); !errors.Is(err, node.ErrStructure) || mp.retired[root+1] != 0 {
+		t.Fatalf("branch overlaps its tail: err=%v shared unit retired %d times", err, mp.retired[root+1])
 	}
 }
 
