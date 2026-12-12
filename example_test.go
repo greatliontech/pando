@@ -779,3 +779,103 @@ func ExampleDB_Scrub() {
 	// Output:
 	// faults=0 commits>=2:true
 }
+
+func ExampleTx_DropTreeLenient() {
+	dir, err := os.MkdirTemp("", "pando-lenient-*")
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+
+	path := filepath.Join(dir, "app.pando")
+	const marker = "corrupt-target-leaf-payload"
+
+	db, err := pando.Create(path, pando.Options{}, func(tx *pando.Tx) error {
+		healthy, err := tx.CreateTree("healthy", pando.TreeConfig{})
+		if err != nil {
+			return err
+		}
+		if err := healthy.Put([]byte("k"), []byte("intact")); err != nil {
+			return err
+		}
+		damaged, err := tx.CreateTree("damaged", pando.TreeConfig{})
+		if err != nil {
+			return err
+		}
+		return damaged.Put([]byte("bad"), []byte(marker))
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		log.Fatal(err)
+	}
+
+	// Simulate bitrot inside the "damaged" tree's leaf page on disk.
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		log.Fatal(err)
+	}
+	off := bytes.Index(raw, []byte(marker))
+	if off < 0 {
+		log.Fatal("marker not found")
+	}
+	raw[off] ^= 0xff
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		log.Fatal(err)
+	}
+
+	db, err = pando.Open(path, pando.Options{})
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer db.Close()
+
+	ctx := context.Background()
+	// Strict DropTree re-verifies every reachable node and sidecar frame and
+	// aborts with ErrCorrupt on the damaged leaf.
+	strictErr := db.Update(ctx, func(tx *pando.Tx) error {
+		return tx.DropTree("damaged")
+	})
+
+	// Run DropTreeLenient in a fresh Update to excise the damaged tree, then
+	// reclaim its skipped units with SweepLeaked.
+	var drep pando.DropReport
+	if err := db.Update(ctx, func(tx *pando.Tx) error {
+		var derr error
+		drep, derr = tx.DropTreeLenient("damaged")
+		return derr
+	}); err != nil {
+		log.Fatal(err)
+	}
+	swept, err := db.SweepLeaked(ctx)
+	if err != nil {
+		log.Fatal(err)
+	}
+	srep, err := db.Scrub(ctx)
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	var kept string
+	if err := db.View(func(tx *pando.Tx) error {
+		tr, err := tx.Tree("healthy")
+		if err != nil {
+			return err
+		}
+		v, _, err := tr.Get([]byte("k"))
+		if err != nil {
+			return err
+		}
+		kept = string(v)
+		return nil
+	}); err != nil {
+		log.Fatal(err)
+	}
+
+	fmt.Printf("strictErr=%v skipped=%d swept=%d scrubFaults=%d healthy=%s\n",
+		errors.Is(strictErr, pando.ErrCorrupt), drep.SkippedUnits, swept, len(srep.Faults), kept)
+
+	// Output:
+	// strictErr=true skipped=1 swept=1 scrubFaults=0 healthy=intact
+}

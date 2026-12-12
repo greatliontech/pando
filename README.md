@@ -42,7 +42,7 @@ Named for the quaking-aspen grove that is one clonal organism — many named tre
 - **Flexible access modes:**
   - **Single-process (default):** Exclusive OS lock with zero coordination overhead.
   - **Read-only (`Options.ReadOnly`):** Shared lock with zero writes or sidecars, working directly on read-only mounts and `0444` files.
-  - **Cross-process (`Options.CrossProcess`):** Opt-in local multi-process access via a disposable `<path>.lock` sidecar — every participating process opens with `CrossProcess`, any process can write (serialized one active write batch at a time) while up to `MaxReaders` readers run concurrently, paired with `OpenOrCreate`, `Tx.Seq`, and `DB.WaitCommit`.
+  - **Cross-process (`Options.CrossProcess`):** Opt-in local multi-process access via a disposable `<path>.lock` sidecar. Every participating process opens with `CrossProcess`, any process can write (serialized one active write batch at a time) while up to `MaxReaders` readers run concurrently, paired with `OpenOrCreate`, `Tx.Seq`, and `DB.WaitCommit`.
   - **In-memory (`Options.Memory`):** Ephemeral anonymous virtual-memory store with zero filesystem files and optional export to disk via `Snapshot.CloneTo`.
 - **Online maintenance & backups:** Online sparse backups (`Snapshot.CloneTo`), full integrity verification (`Scrub`), incremental tail compaction (`CompactStep`), free-space defragmentation (`DefragStep`), leak sweeping (`SweepLeaked`), and an optional background loop (`Options.Maintenance`).
 
@@ -129,7 +129,7 @@ func main() {
 | `OpenOrCreate(path, opt, init)` | Opens an existing store without running `init`, or creates and initializes it if absent (handling concurrent first-open races safely). Supports `Options.Memory` when `path == ""`. |
 
 ```go
-// Ephemeral in-memory store (anonymous virtual memory; zero filesystem files).
+// Ephemeral in-memory store (anonymous virtual memory with zero filesystem files).
 memDB, err := pando.Create("", pando.Options{Memory: true}, func(tx *pando.Tx) error {
 	_, err := tx.CreateTree("cache", pando.TreeConfig{})
 	return err
@@ -195,7 +195,7 @@ if err := eg.Wait(); err != nil {
 	return err
 }
 
-// List trees matching a prefix and drop an obsolete tree.
+// List trees matching a prefix and drop obsolete healthy trees.
 err = db.Update(ctx, func(tx *pando.Tx) error {
 	pfx := []byte("tmp_")
 	names, err := tx.Trees(pfx, pando.PrefixEnd(pfx))
@@ -211,10 +211,38 @@ err = db.Update(ctx, func(tx *pando.Tx) error {
 })
 ```
 
+**`DropTree` vs. `DropTreeLenient` (recovering from single-tree corruption):**
+- **`Tx.DropTree(name)`** walks and re-verifies every reachable node and sidecar frame as it retires the tree's node, sidecar, and overflow-extent 4 KiB units into the retired-page log (validating overflow extent descriptors for bounds and duplicate retirement without reading extent bodies, and reading overflow extent heads only on unchecksummed, unencrypted stores). If any visited frame or extent reference fails verification, `DropTree` aborts with `ErrCorrupt` and poisons `Tx` as abort-only so corruption is never silently masked during routine drops.
+- **`Tx.DropTreeLenient(name)`** is the recovery escape hatch for excising a damaged tree while keeping the rest of the database online. Because a failed `DropTree` poisons its `Tx`, run `DropTreeLenient` in a **new** `Update` transaction. It removes `name` from the catalog, retires every verified unit run it can reach, skips damaged or cyclical frames and extent references instead of aborting, and records every skipped fault in `DropReport.Faults` (with directly skipped run sizes in `DropReport.SkippedUnits` and `Stats.SkippedUnits`, arming the persistent leak flag in the meta slot whenever any fault occurs). `DB.SweepLeaked(ctx)` then reclaims both directly skipped units and any unwalkable descendants beneath skipped or malformed frames. Because `SweepLeaked` verifies every acquirable state (current, durable anchor, and open snapshots), call it after any pre-drop snapshots close and (in `Anchored` mode) after `db.Checkpoint(ctx)` advances the durable anchor past the drop (or enable `Options.Maintenance`, which backs off and retries automatically).
+
+```go
+err = db.Update(ctx, func(tx *pando.Tx) error {
+	return tx.DropTree("corrupt_cache")
+})
+if errors.Is(err, pando.ErrCorrupt) {
+	// DropTree poisoned the previous Tx, so excise the damaged tree in a fresh Update.
+	var drep pando.DropReport
+	if err := db.Update(ctx, func(tx *pando.Tx) error {
+		var derr error
+		drep, derr = tx.DropTreeLenient("corrupt_cache")
+		return derr
+	}); err != nil {
+		return err
+	}
+	if len(drep.Faults) > 0 {
+		// In Anchored mode, call db.Checkpoint(ctx) first, and ensure any pre-drop
+		// Snapshots are closed so the damaged state is no longer acquirable.
+		if _, err := db.SweepLeaked(ctx); err != nil {
+			return err
+		}
+	}
+}
+```
+
 **Lifetime and safety rules:**
 - **Handle lifetimes:** `*Tx`, `*Tree`, and `*Cursor` handles are valid only until their enclosing closure returns (or until `DropTree` / `DropTreeLenient` drops that tree). Using a released or dropped handle panics with `"pando: ..."`.
 - **Borrowed read-only slices (never modify):**
-  - `Tree.Get` and `Cursor.Value` return borrowed `[]byte` slices backed directly by read-only mmap pages, shared plaintext cache buffers, or live write slabs. **Never mutate the returned slice**; call `bytes.Clone` if you need to modify it or keep it past closure exit (or, inside `Update`, past the next mutation of that tree).
+  - `Tree.Get` and `Cursor.Value` return borrowed `[]byte` slices backed directly by read-only mmap pages, shared plaintext cache buffers, or live write slabs. **Never mutate the returned slice.** Call `bytes.Clone` if you need to modify it or keep it past closure exit (or, inside `Update`, past the next mutation of that tree).
   - `Cursor.Key` returns a cursor-owned read-only slice valid only until the next positioning call (`First`, `Last`, `SeekGE`, `SeekLT`, `Next`, `Prev`, `NextLogical`) or closure exit.
 - **Cursor invalidation:** Mutating a tree (`Put`, `Delete`, `DeleteRange`, `Load`) invalidates open cursors on *that* tree immediately (`ErrCursorInvalidated`), while leaving cursors on *other* trees in the same `Tx` valid.
 - **Transaction poisoning:** Returning a non-nil error from your closure rolls back the transaction. In addition, if any mutating operation fails mid-flight (unlike pre-flight checks such as `ErrTreeExists`, `ErrTreeNotFound`, `ErrOutOfScope`, `ErrReadOnly`, or invalid `TreeConfig`), `Tx` is poisoned as abort-only and rolls back even if your closure returns `nil`.
@@ -275,7 +303,7 @@ err := db.View(func(tx *pando.Tx) error {
 
 - **`Tree.Load`:** Replaces all entries in a tree bottom-up from a strictly ascending stream (`ErrUnsorted` if out-of-order or duplicate), packing leaves and branches densely without per-key split churn.
 - **`Tree.DeleteRange(lo, hi)`:** Drops entire interior subtrees inside half-open `[lo, hi)` in O(log N + boundary) without visiting every deleted leaf entry. Pair with `pando.PrefixEnd(prefix)` to delete an entire prefix.
-- **`Tree.EstimateSpan(lo, hi)`:** Estimates the fraction `[0.0, 1.0]` of the tree's keyspace covered by `[lo, hi)` from interior branch fanout and leaf restart positions without decoding leaf entries — useful for query planners choosing between an index scan and a filter.
+- **`Tree.EstimateSpan(lo, hi)`:** Estimates the fraction `[0.0, 1.0]` of the tree's keyspace covered by `[lo, hi)` from interior branch fanout and leaf restart positions without decoding leaf entries, which is useful for query planners choosing between an index scan and a filter.
 
 ```go
 // Bottom-up sorted bulk load.
@@ -410,7 +438,7 @@ err := db.View(func(tx *pando.Tx) error {
 ### 7. Durability Modes, Pinned Snapshots, and Online Backups
 
 - **Every-commit (default, `Options.Anchored: false`):** Every non-empty commit batch runs a data sync barrier, writes the alternating meta slot, and syncs the slot before `Update` returns.
-- **Anchored (`Options.Anchored: true`):** `Update` publishes batches in memory with zero per-commit `fsync` barriers; `db.Checkpoint(ctx)` (and `db.Close()`) flushes all commits since the last anchor in one barrier pair. Crashes recover cleanly to the last durable anchor with zero corruption.
+- **Anchored (`Options.Anchored: true`):** `Update` publishes batches in memory with zero per-commit `fsync` barriers, while `db.Checkpoint(ctx)` (and `db.Close()`) flushes all commits since the last anchor in one barrier pair. Crashes recover cleanly to the last durable anchor with zero corruption.
 - **Long-lived `Snapshot` & `Snapshot.CloneTo`:** `db.Snapshot()` pins a point-in-time committed state across arbitrary goroutines and time windows without blocking writers, and `snap.CloneTo(ctx, dstPath)` writes a verified, sparse standalone backup file online. Remember to `snap.Close()` before `db.Close()`.
 
 ```go
@@ -452,9 +480,9 @@ if err := snap.CloneTo(ctx, "backups/ingest-snapshot.pando"); err != nil {
 
 ### 8. Cross-Process Sharing and Commit Wakeups (`WaitCommit`)
 
-When multiple local OS processes share one database file, open **every** participating process with `Options.CrossProcess: &pando.CrossProcessOptions{}` (requires `Anchored: false`; do not mix `Options.ReadOnly` with `CrossProcess`). Any process can run `Update` (serialized across processes via a disposable `<path>.lock` sidecar) while up to `MaxReaders` concurrent `View`/`Snapshot` readers run without blocking writers.
+When multiple local OS processes share one database file, open **every** participating process with `Options.CrossProcess: &pando.CrossProcessOptions{}` (requires `Anchored: false`, and cannot be mixed with `Options.ReadOnly`). Any process can run `Update` (serialized across processes via a disposable `<path>.lock` sidecar) while up to `MaxReaders` concurrent `View`/`Snapshot` readers run without blocking writers.
 
-Pair `Tx.Seq()` with `DB.WaitCommit(ctx, afterSeq)` (supported in both single-process and `CrossProcess` modes; uses `FUTEX_WAIT` on Linux when cross-process) to wake followers immediately without polling loops:
+Pair `Tx.Seq()` with `DB.WaitCommit(ctx, afterSeq)` (supported in both single-process and `CrossProcess` modes, using `FUTEX_WAIT` on Linux when cross-process) to wake followers immediately without polling loops:
 
 ```go
 db, err := pando.OpenOrCreate("shared.pando", pando.Options{
@@ -522,7 +550,7 @@ db, err := pando.OpenOrCreate("service.pando", pando.Options{
 // Option B: Explicit on-demand verification, leak sweep, compaction, and telemetry.
 rep, err := db.Scrub(ctx)
 if err != nil {
-	// errors.Is(err, pando.ErrCorrupt); inspect rep.Faults for every damaged unit.
+	// errors.Is(err, pando.ErrCorrupt) is true here. Inspect rep.Faults for every damaged unit.
 	return err
 }
 
@@ -568,7 +596,7 @@ Match all sentinel errors with `errors.Is`:
 | `ErrReadersFull` | All `CrossProcessOptions.MaxReaders` reader slots are occupied. Retry or increase `MaxReaders`. |
 | `ErrReadOnly` | Mutation attempted on a `View` transaction or `Options.ReadOnly` handle. |
 | `ErrOutOfScope` | Write/create/drop of a tree outside an `UpdateScoped` call's declared scope. |
-| `ErrTreeNotFound` / `ErrTreeExists` | Missing or duplicate tree name in `Tx.Tree` / `Tx.CreateTree` / `Tx.DropTree`. |
+| `ErrTreeNotFound` / `ErrTreeExists` | Missing or duplicate tree name in `Tx.Tree` / `Tx.CreateTree` / `Tx.DropTree` / `Tx.DropTreeLenient`. |
 | `ErrUnsorted` | `Tree.Load` yielded a key not strictly greater than the previous key (poisons the transaction). |
 | `ErrCursorInvalidated` | `Cursor` used after its `Tree` was mutated in the same write transaction. |
 | `ErrClosed` / `ErrSnapshotClosed` | Operation attempted on a closed `DB` or `Snapshot`. |
