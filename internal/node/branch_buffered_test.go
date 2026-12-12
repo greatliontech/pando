@@ -47,6 +47,41 @@ func cfgName(c *Config) string {
 	return "plain"
 }
 
+// The third separator exactly meets the target. An extra byte (or a
+// fourth separator) crosses it. Both build and splice charge the gap
+// before the fence, not the space remaining after metadata.
+func TestBufferedPackingBoundary(t *testing.T) {
+	l := BranchBuffered{}
+	cfg := &Config{PageSize: 4096, GroupTarget: 16, BufferFence: true, BufferReserve: 3072}
+	page := make([]byte, cfg.PageSize)
+	// 12 header + 8 ptr0 + 8 offsets + 24 pointers + 972 key bytes.
+	seps := []Sep{
+		{Key: bytes.Repeat([]byte{'a'}, 324), Ptr: 2},
+		{Key: bytes.Repeat([]byte{'b'}, 324), Ptr: 3},
+		{Key: bytes.Repeat([]byte{'c'}, 324), Ptr: 4},
+		{Key: []byte("d"), Ptr: 5},
+	}
+	if n := l.BuildPacked(cfg, page, seps, 1); n != 3 {
+		t.Fatalf("packed %d, want 3", n)
+	}
+	l.Build(cfg, page, seps[:2], 1)
+	before := bytes.Clone(page)
+	long := seps[2]
+	long.Key = append(bytes.Clone(long.Key), 'x')
+	if ok, err := l.InsertSep(cfg, page, long, nil); ok || err != nil || !bytes.Equal(page, before) {
+		t.Fatalf("oversized splice changed the page: %v, %v", ok, err)
+	}
+	if ok, err := l.InsertSep(cfg, page, seps[2], nil); !ok || err != nil {
+		t.Fatalf("exact splice: %v, %v", ok, err)
+	}
+	if n := l.Build(cfg, page, seps, 1); n != 4 {
+		t.Fatalf("physical capacity reduced to %d", n)
+	}
+	if err := l.Validate(cfg, page); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // TestBufferOracle: append until full, every buffered key reads back its
 // newest message, absent keys miss (fences must never false-negative),
 // drain yields the exact multiset in key order (arrival-stable within a
@@ -175,7 +210,7 @@ func TestBufferedDescendUntouched(t *testing.T) {
 			// head4Size*n), and [ptrBase:] must all match the plain 0x04 page
 			// as well as a raw buffer-free 0x05 build.
 			fresh := make([]byte, cfg.PageSize)
-			segbBuildInto(cfg, fresh, fitted, 0x0fff, PageBranchSegBuffer, 0)
+			segbBuildInto(cfg, fresh, fitted, 0x0fff, PageBranchSegBuffer, 0, 0)
 			n := pageCount(page)
 			p := pagePrefix(page)
 			lo := pageDataEnd(page)
@@ -216,7 +251,7 @@ func TestBufferTightGapNoStomp(t *testing.T) {
 			seps = append(seps, Sep{Key: k, Ptr: UnitID(i + 1)})
 		}
 		ref = make([]byte, baseCfg.PageSize)
-		if segbBuildInto(baseCfg, ref, seps, 1, PageBranchSegBuffer, 0) == count {
+		if segbBuildInto(baseCfg, ref, seps, 1, PageBranchSegBuffer, 0, 0) == count {
 			break
 		}
 	}

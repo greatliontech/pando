@@ -40,8 +40,8 @@ func TestRegRecordRejectsUnknownBits(t *testing.T) {
 		off  int
 		val  byte
 	}{
-		{"unknown policy bit 2", 13, 0x04},
-		{"unknown policy bit 3", 13, 0x08},
+		{"5 percent reserve on plain branch", 13, 0x04},
+		{"10 percent reserve on plain branch", 13, 0x08},
 		{"high policy bit", 13, 0x80},
 		{"spill depth on non-buffered branch", 14, 1},
 		{"exponent beyond the 64 KiB domain", 15, 5},

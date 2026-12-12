@@ -97,6 +97,192 @@ func loadShapes() []opShape {
 	return append(shapes(), deep, fat, chain, heavy, bigval)
 }
 
+// A dense branch remains legal under a high reserve. A range deletion
+// must rebuild its surviving subset, while the next insertion must
+// split it even when the new separator would fit physically.
+func TestReserveDenseBranch(t *testing.T) {
+	cfg := node.Config{PageSize: 4096, GroupTarget: 16, BufferReserve: 3891, BufferFence: true}
+	mp := newMemPager()
+	ll, bl := node.LeafInterleaved{}, node.BranchBuffered{}
+	oracle := make(map[string]string)
+	leaf := func(key string) node.UnitID {
+		id, page := mp.AllocRun(1)
+		if ll.Build(&cfg, page, []node.Entry{{Key: []byte(key), Val: []byte(key)}}) != 1 {
+			t.Fatal("build leaf")
+		}
+		oracle[key] = key
+		return id
+	}
+	first := leaf("0000")
+	var seps []node.Sep
+	for i := 1; i <= 80; i++ {
+		k := fmt.Sprintf("%04d", i)
+		seps = append(seps, node.Sep{Key: []byte(k), Ptr: leaf(k)})
+	}
+	root, page := mp.AllocRun(1)
+	if bl.Build(&cfg, page, seps, first) != len(seps) {
+		t.Fatal("dense fixture did not fit")
+	}
+	mp.commitAll()
+	tr := NewWriter(cfg, ll, bl, root, mp, nil)
+	if err := tr.DeleteRange([]byte("0030"), []byte("0040")); err != nil {
+		t.Fatal(err)
+	}
+	rangeOracle(oracle, []byte("0030"), []byte("0040"))
+	rng := rand.New(rand.NewPCG(123, 123))
+	checkOracle(t, tr, oracle, rng)
+	id, page, isLeaf, err := tr.writableNode(tr.Root())
+	if err != nil || isLeaf || node.Count(page) != 70 {
+		t.Fatalf("surviving dense root: %v, leaf=%v", err, isLeaf)
+	}
+	tr.root = id
+	s := node.Sep{Key: []byte("0081"), Ptr: leaf("0081")}
+	deep, err := tr.pushSep([]level{{id: id, buf: page}}, 0, s)
+	if err != nil || !deep || tr.Root() == id {
+		t.Fatalf("expected growth to split the dense root: deep=%v err=%v", deep, err)
+	}
+	newRoot := mp.Run(tr.Root(), 1)
+	var kb []byte
+	right, err := bl.SepAt(&cfg, newRoot, 0, &kb)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, child := range []node.UnitID{bl.Ptr0(&cfg, newRoot), right.Ptr} {
+		if n := node.Count(mp.Run(child, 1)); n <= (4096-3891-22)/10 {
+			t.Fatalf("expected both split halves above the packing target; child %d has %d separators", child, n)
+		}
+	}
+	checkOracle(t, tr, oracle, rng)
+}
+
+// A single oversized put can force more than 64 genuine structural
+// changes as a full chain descends through a low-fanout tree.
+func TestReserveDeepDrain(t *testing.T) {
+	cfg := node.Config{PageSize: 4096, GroupTarget: 16, BufferReserve: 3891, SpillDepth: 255}
+	mp := newMemPager()
+	tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, 0, mp, nil)
+	oracle := make(map[string]string)
+	prefix := strings.Repeat("x", 180)
+	for i := 0; i <= 303; i++ {
+		k := fmt.Sprintf("%s%04d", prefix, i)
+		size := 1500
+		if i == 303 {
+			mp.commitAll()
+			size = 5000
+		}
+		v := bytes.Repeat([]byte{byte(i)}, size)
+		if err := tr.Put([]byte(k), v); err != nil {
+			t.Fatalf("put %d: %v", i, err)
+		}
+		oracle[k] = string(v)
+	}
+	if tr.reinjects <= 64 {
+		t.Fatalf("only %d rounds, fixture missed the cascade", tr.reinjects)
+	}
+	checkEnqueuePathsReleased(t, tr)
+	checkOracle(t, tr, oracle, rand.New(rand.NewPCG(123, 123)))
+
+	// Fail the next oversized descent after it has borrowed a path
+	// through the root. An error must unwind it before pool cleanup.
+	if treeDepth(t, tr) < 3 {
+		t.Fatal("expected a branch below the root")
+	}
+	mp.commitAll()
+	child := tr.branch.Ptr0(&cfg, mp.arenaAt(tr.Root()))
+	grandchild := tr.branch.Ptr0(&cfg, mp.arenaAt(child))
+	mp.judgeErr = map[node.UnitID]error{grandchild: node.ErrDigest}
+	if err := tr.Put([]byte(prefix+"0000"), make([]byte, 5000)); !errors.Is(err, node.ErrDigest) {
+		t.Fatalf("oversized put through damaged grandchild: %v", err)
+	}
+	checkEnqueuePathsReleased(t, tr)
+}
+
+// Path scratch must grow with nesting, never with the number
+// of successive writes or retries in a transaction.
+func checkEnqueuePathsReleased(t *testing.T, tr *Tree) {
+	t.Helper()
+	if tr.enqPathTop != 0 {
+		t.Fatalf("%d enqueue paths still in use after Put", tr.enqPathTop)
+	}
+	for _, path := range tr.enqPathStack {
+		for _, lv := range path {
+			if lv.buf != nil {
+				t.Fatalf("released enqueue path retained page %d", lv.id)
+			}
+		}
+	}
+}
+
+// A child drain splits while receiving the last put, before its
+// matching delete. Both must re-enter the root, in that order.
+func TestReserveNestedTrigger(t *testing.T) {
+	for _, fullest := range []bool{false, true} {
+		t.Run(fmt.Sprintf("fullest=%v", fullest), func(t *testing.T) {
+			cfg := node.Config{PageSize: 4096, GroupTarget: 16, BufferReserve: 3891, DrainFullest: fullest}
+			mp := newMemPager()
+			tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, 0, mp, nil)
+			oracle := make(map[string]string)
+			prefix := strings.Repeat("x", 180)
+			key := func(i int) string { return fmt.Sprintf("%s%04d", prefix, i) }
+			for i := range 12 {
+				oracle[key(i)] = strings.Repeat("v", 1500)
+			}
+			if err := tr.Load(sortedSource(oracle)); err != nil {
+				t.Fatal(err)
+			}
+			put := func(i, size int) {
+				t.Helper()
+				v := strings.Repeat("v", size)
+				if err := tr.Put([]byte(key(i)), []byte(v)); err != nil {
+					t.Fatal(err)
+				}
+				oracle[key(i)] = v
+			}
+			for i := 12; i <= 14; i++ {
+				put(i, 1500)
+			}
+			if ok, err := tr.Delete([]byte(key(14))); !ok || err != nil {
+				t.Fatalf("delete: %v, %v", ok, err)
+			}
+			delete(oracle, key(14))
+			put(15, 5000)
+			if tr.reinjects == 0 {
+				t.Fatal("missed nested split")
+			}
+			checkOracle(t, tr, oracle, rand.New(rand.NewPCG(123, 123)))
+			auditConservation(t, tr, mp)
+		})
+	}
+}
+
+func TestReserveSortedLoad(t *testing.T) {
+	for _, n := range []int{160, 3200} {
+		cfg := node.Config{PageSize: 4096, GroupTarget: 16, BufferReserve: 3891}
+		mp := newMemPager()
+		tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, 0, mp, nil)
+		oracle := make(map[string]string)
+		for i := range n {
+			oracle[fmt.Sprintf("key/%06d", i)] = strings.Repeat("x", 900)
+		}
+		if err := tr.Load(sortedSource(oracle)); err != nil {
+			t.Fatal(err)
+		}
+		branches := 0
+		walkBuffered(t, tr, func(b []byte, _ []node.ChainPage) {
+			branches++
+			// Even ignoring the prefix and heap, the 20-byte header,
+			// directory sentinel and ten bytes per separator must fit.
+			if got := node.Count(b); got > (4096-3891-22)/10 {
+				t.Fatalf("n=%d: %d separators consumed the reserved gap", n, got)
+			}
+		})
+		if branches < 3 {
+			t.Fatalf("n=%d: only %d branches, expected several fills", n, branches)
+		}
+		checkOracle(t, tr, oracle, rand.New(rand.NewPCG(11, 12)))
+	}
+}
+
 // TestLoadDifferential: a bulk-loaded tree reads identically to one
 // built by puts of the same pairs — walk, Get, absent probes, and
 // forward/backward cursor scans with seeks — across layouts, shapes,

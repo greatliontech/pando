@@ -324,6 +324,44 @@ func reachableFrameUnits(t *testing.T, db *DB) int {
 	return total
 }
 
+// TestBufferReservePolicy covers both byte domains independently: an
+// invalid code must not wrap into a valid percentage (or vice versa).
+func TestBufferReservePolicy(t *testing.T) {
+	db, _ := openTemp(t, Options{})
+	defer db.Close()
+	for i := range 256 {
+		pol, err := policyByte(TreeConfig{Branch: BranchBuffered, BufferReservePercent: uint8(i)})
+		if i >= 100 || i%5 != 0 {
+			if err == nil {
+				t.Fatalf("accepted %d percent", i)
+			}
+		} else if err != nil || int(pol) != i/5<<2 {
+			t.Fatalf("%d percent: policy %#x, %v", i, pol, err)
+		}
+		for exp := uint8(0); exp <= 4; exp++ {
+			raw := tree.EncodeRegRecord(tree.RegRecord{
+				GroupTarget: 16, LeafType: node.PageLeafInterleaved, BranchType: node.PageBranchSegBuffer, NodeSizeExp: exp,
+			})
+			raw[13] = byte(i)
+			rec, err := tree.DecodeRegRecord(raw)
+			if i >= 80 {
+				if !errors.Is(err, tree.ErrCorrupt) {
+					t.Fatalf("invalid policy %#x: %v", i, err)
+				}
+				continue
+			}
+			pct := i / 4 * 5
+			if err != nil || rec.Policy != byte(i) || int(rec.BufferReservePercent()) != pct {
+				t.Fatalf("policy %#x: %+v, %v", i, rec, err)
+			}
+			cfg := db.nodeConfig(rec)
+			if int(cfg.BufferReserve) != (4096<<exp)*pct/100 || cfg.BufferFence != (i&1 != 0) || cfg.DrainFullest != (i&2 != 0) {
+				t.Fatalf("policy %#x: %+v", i, cfg)
+			}
+		}
+	}
+}
+
 // TestNodeConfigCarriesThePolicyBits pins the record-to-configuration
 // mapping of the flush-policy bits and the geometry fields: each
 // policy bit sets exactly its own knob, the node size is the unit

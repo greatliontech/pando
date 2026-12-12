@@ -368,7 +368,7 @@ func (ld *loader) addSep(lv int, s node.Sep) error {
 			}
 			l.pageID, l.page = id, page
 		}
-		n := ld.t.branch.Build(&ld.t.cfg, l.page, l.seps[1:], l.seps[0].Ptr)
+		n := ld.t.packBranch(l.page, l.seps[1:], l.seps[0].Ptr)
 		if n == 0 {
 			return fmt.Errorf("%w: separator does not fit an empty branch", ErrCorrupt)
 		}
@@ -486,7 +486,7 @@ func (ld *loader) finish() (node.UnitID, error) {
 				}
 				l.pageID, l.page = id, page
 			}
-			n := ld.t.branch.Build(&ld.t.cfg, l.page, l.seps[1:], l.seps[0].Ptr)
+			n := ld.t.packBranch(l.page, l.seps[1:], l.seps[0].Ptr)
 			if n == 0 {
 				return 0, fmt.Errorf("%w: separator does not fit an empty branch", ErrCorrupt)
 			}

@@ -2497,10 +2497,11 @@ func TestFlushPolicyPublic(t *testing.T) {
 	db, path := openTemp(t, Options{})
 	if err := db.Update(context.Background(), func(tx *Tx) error {
 		tr, err := tx.CreateTree("pol", TreeConfig{
-			Branch:       BranchBuffered,
-			BufferFence:  true,
-			SidecarDepth: 1,
-			Drain:        DrainFullest,
+			Branch:               BranchBuffered,
+			BufferFence:          true,
+			BufferReservePercent: 75,
+			SidecarDepth:         1,
+			Drain:                DrainFullest,
 		})
 		if err != nil {
 			return err
@@ -2517,6 +2518,10 @@ func TestFlushPolicyPublic(t *testing.T) {
 	// Refusals: policy without the buffered branch layout.
 	for _, cfg := range []TreeConfig{
 		{BufferFence: true},
+		{BufferReservePercent: 75},
+		{Branch: BranchSegregated, BufferReservePercent: 5},
+		{Branch: BranchBuffered, BufferReservePercent: 73},
+		{Branch: BranchBuffered, BufferReservePercent: 100},
 		{SidecarDepth: 1},
 		{Drain: DrainFullest},
 		{Branch: BranchBuffered, Drain: DrainPolicy(9)},
@@ -2558,15 +2563,15 @@ func TestFlushPolicyPublic(t *testing.T) {
 			return err
 		}
 		// The record→runtime seam, pinned directly: the persisted
-		// policy byte carries all three bits and nodeConfig activates
+		// policy byte carries both flags and the reserve, and nodeConfig activates
 		// them — value correctness alone would hold under ANY policy,
 		// so it cannot witness the plumbing.
-		wantPol := tree.PolicyFence | tree.PolicyDrainFullest
+		wantPol := tree.PolicyFence | tree.PolicyDrainFullest | 15<<2
 		if tr.ent.rec.Policy != wantPol || tr.ent.rec.SpillDepth != 1 {
 			return fmt.Errorf("reopened record policy %#x depth %d, want %#x depth 1", tr.ent.rec.Policy, tr.ent.rec.SpillDepth, wantPol)
 		}
 		nc := tx.db.nodeConfig(tr.ent.rec)
-		if !nc.BufferFence || nc.SpillDepth != 1 || !nc.DrainFullest {
+		if !nc.BufferFence || nc.SpillDepth != 1 || !nc.DrainFullest || nc.BufferReserve != 3072 || tr.Config().BufferReservePercent != 75 {
 			return fmt.Errorf("nodeConfig dropped policy knobs: %+v", nc)
 		}
 		for _, probe := range []struct{ k, want string }{

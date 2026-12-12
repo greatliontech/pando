@@ -609,7 +609,17 @@ func fenceSkip(page []byte, fb int, key []byte) (skip, ok bool) {
 // the buffered type byte, records the fence choice in the flags byte, and
 // initializes the buffer window when the gap can hold it.
 func (l BranchBuffered) Build(c *Config, page []byte, ps []Sep, p0 UnitID) int {
-	n := segbBuildInto(c, page, ps, p0, l.Type(), 0)
+	return l.build(c, page, ps, p0, 0)
+}
+
+// BuildPacked applies the tree's free-gap target for new separator
+// fills. Physical rebuilds and split feasibility use Build instead.
+func (l BranchBuffered) BuildPacked(c *Config, page []byte, ps []Sep, p0 UnitID) int {
+	return l.build(c, page, ps, p0, int(c.BufferReserve))
+}
+
+func (l BranchBuffered) build(c *Config, page []byte, ps []Sep, p0 UnitID, reserve int) int {
+	n := segbBuildInto(c, page, ps, p0, l.Type(), 0, reserve)
 	if c.BufferFence {
 		page[1] |= flagBufferFence
 	}
@@ -1050,7 +1060,7 @@ func (l BranchBuffered) InsertSep(c *Config, page []byte, s Sep, tc TailCompare)
 	if n, err := l.BufferCount(c, page); err != nil || n != 0 {
 		return false, err
 	}
-	if ok, err := segbInsertSepBody(c, page, l.Type(), s, tc, 0); !ok || err != nil {
+	if ok, err := segbInsertSepBody(c, page, l.Type(), s, tc, 0, int(c.BufferReserve)); !ok || err != nil {
 		return false, err
 	}
 	initBuffer(c, page)

@@ -59,7 +59,7 @@ This spec defines the on-disk wire format of the database file head, registry re
 
 **REQ-format-adopted-meta** (behavior): An adopted meta slot (selected at writable `Open` or adopted from a cross-process peer) MUST be written back and synced by a barrier before the handle writes any commit or shrinks the store so an un-synced page-cached slot from a prior writer cannot be overwritten as the sole fallback.
 
-**REQ-format-registry-record** (wire): Each entry in the registry B+tree (fixed at interleaved leaves, plain branches, `SuffixWidth = 0`, `GroupTarget = 16`, 4 KiB nodes) MUST map the tree's name bytes to a 16-byte little-endian record — with decoders rejecting unknown `LeafType` / `BranchType` values, unknown `Policy` bits, non-zero `Policy` or `SpillDepth` on non-buffered branches, and `NodeSizeExp > 4`:
+**REQ-format-registry-record** (wire): Each entry in the registry B+tree (fixed at interleaved leaves, plain branches, `SuffixWidth = 0`, `GroupTarget = 16`, 4 KiB nodes) MUST map the tree's name bytes to a 16-byte little-endian record — with decoders rejecting unknown `LeafType` / `BranchType` values, `Policy` reserve codes above `19`, non-zero `Policy` or `SpillDepth` on non-buffered branches, and `NodeSizeExp > 4`:
 
 | offset | field | meaning |
 |---|---|---|
@@ -68,7 +68,7 @@ This spec defines the on-disk wire format of the database file head, registry re
 | `10` | `GroupTarget` `u8` | restart-group target (`>= 1`) |
 | `11` | `LeafType` `u8` | leaf page type (`0x01` or `0x02`) |
 | `12` | `BranchType` `u8` | branch page type (`0x03`, `0x04`, or `0x05`) |
-| `13` | `Policy` `u8` | bit `0`: buffer fence enabled; bit `1`: drain fullest child band only; bits `2..7`: `0` |
+| `13` | `Policy` `u8` | bit `0`: buffer fence enabled; bit `1`: for an enqueue-triggered drain without a linked sidecar, try the child band with the most message bytes first (`DrainFullest`); bits `2..7`: unsigned reserve code `0..19` in units of five percent of node size (`0` = no reserve) |
 | `14` | `SpillDepth` `u8` | max buffered sidecar chain length (`0` = in-page only) |
 | `15` | `NodeSizeExp` `u8` | node size exponent `0..4` (`4096 << NodeSizeExp`) |
 

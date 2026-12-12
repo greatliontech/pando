@@ -992,19 +992,15 @@ func (t *Tree) rebuildInsertSep(id node.UnitID, page []byte, s node.Sep) (bool, 
 	return t.rebuildBranch(id, page, seps, t.branch.Ptr0(&t.cfg, page), true)
 }
 
-// rebuildBranch re-encodes a branch page from a separator list and a
-// below-first child, then recomputes its suffix bounds — the one
-// rebuild behind the separator push's fallback, the branch split's
-// left page, the empty-child collapse's two arms and the range
-// delete's surviving subset. Staged, the build lands in the staging
-// page and is copied over only once every separator fit, so a page
-// whose list does not fit is left untouched (fit false, nil): the
-// form for the one caller that recovers from a misfit, the push's
-// fallback. In place, the build writes the page directly — the form
-// for every caller whose misfit is corrupt anyway, which pays no
-// page copy for a protection it cannot use; every list a caller
-// passes is scratch-backed or cloned, never the page's own bytes.
-// Retiring what the new list no longer references is the caller's.
+// packBranch chooses a fill for bulk load or growth. A reserve is a
+// reason to start another page, never a physical limit on valid pages.
+func (t *Tree) packBranch(dst []byte, seps []node.Sep, p0 node.UnitID) int {
+	if t.bb != nil {
+		return t.bb.BuildPacked(&t.cfg, dst, seps, p0)
+	}
+	return t.branch.Build(&t.cfg, dst, seps, p0)
+}
+
 func (t *Tree) anyChildSubtreeBuffered(c0, c1 node.UnitID) (bool, error) {
 	b0, isLeaf0, err := t.nodePage(c0)
 	if err != nil {
@@ -1020,17 +1016,20 @@ func (t *Tree) anyChildSubtreeBuffered(c0, c1 node.UnitID) (bool, error) {
 	return !isLeaf1 && node.SubtreeBuffered(b1), nil
 }
 
-func (t *Tree) rebuildBranch(id node.UnitID, page []byte, seps []node.Sep, p0 node.UnitID, staged bool) (fit bool, err error) {
+// rebuildBranch stages a growing separator set: a packing refusal must
+// leave the old page intact for splitting. A split or collapse already
+// has a physically feasible list, possibly denser than today's target,
+// and writes it directly. The caller owns retirement of removed runs.
+func (t *Tree) rebuildBranch(id node.UnitID, page []byte, seps []node.Sep, p0 node.UnitID, growing bool) (fit bool, err error) {
 	wasSubBuf := t.bb != nil && node.SubtreeBuffered(page)
-	dst := page
-	if staged {
-		dst = node.StagingPage(&t.cfg, &t.sc)
-	}
-	if t.branch.Build(&t.cfg, dst, seps, p0) != len(seps) {
-		return false, nil
-	}
-	if staged {
+	if growing {
+		dst := node.StagingPage(&t.cfg, &t.sc)
+		if t.packBranch(dst, seps, p0) != len(seps) {
+			return false, nil
+		}
 		copy(page[:t.cfg.PageSize], dst)
+	} else if t.branch.Build(&t.cfg, page, seps, p0) != len(seps) {
+		return false, nil
 	}
 	if wasSubBuf {
 		node.SetSubtreeBuffered(page, true)
@@ -1239,13 +1238,11 @@ func (t *Tree) contains(key []byte) (bool, error) {
 	}
 }
 
-// removeEmpty unlinks an emptied child from the branch at the path's
-// end, collapsing branches that lose their last routing decision: a
-// branch left with zero separators routes everything to its remaining
-// below-first child and is replaced by it; an emptied root resets the
-// tree. The retired page's extents stay live — its entries moved or
-// were individually retired before this point; only separator key
-// extents freed here are retired.
+// removeEmpty unlinks an emptied child and recursively removes branches
+// left without children. A unary root gives way to its sole child;
+// non-root unary branches stay to preserve uniform leaf depth. An empty
+// root resets the tree. The removed entries have already moved or been
+// retired; only discarded separators' key extents need retiring here.
 func (t *Tree) removeEmpty(path []level, emptyID node.UnitID) error {
 	t.retireNode(emptyID)
 	li := len(path) - 1

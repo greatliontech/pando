@@ -176,7 +176,7 @@ type Tree struct {
 	// Placed with the buffered-path state, below the hot fields.
 	bb BufferedBranch
 
-	// Buffered-path state: reinjects bounds the drain/reinject cycle
+	// Buffered-path state: reinjects counts drain/reinjection rounds
 	// per public operation (at most once per distinct structGen advance
 	// tracked in reinjectGen). structGen is the structural-change signal —
 	// a monotone counter bumped by pushSep-deep and branch/root-collapsing

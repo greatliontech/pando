@@ -84,6 +84,9 @@ func TestPropTreeStatefulOracle(t *testing.T) {
 			SpillDepth:   rapid.SampledFrom([]int{0, 1, 2, 8, node.MaxSpillDepth}).Draw(t, "spillDepth"),
 			DrainFullest: rapid.Bool().Draw(t, "drainFullest"),
 		}
+		if _, buffered := lc.branch.(BufferedBranch); buffered {
+			cfg.BufferReserve = uint16(cfg.PageSize * rapid.IntRange(0, 19).Draw(t, "reserveCode") / 20)
+		}
 
 		mp := newMemPager()
 		wt := NewWriter(cfg, lc.leaf, lc.branch, 0, mp, nil)
@@ -520,6 +523,11 @@ func FuzzRegRecordUntrustedBytes(f *testing.F) {
 		Policy: PolicyFence | PolicyDrainFullest, SpillDepth: 2, NodeSizeExp: 1,
 	})
 	f.Add(valid)
+	for _, policy := range []byte{4, 63, 79, 80, 255} {
+		b := bytes.Clone(valid)
+		b[13] = policy
+		f.Add(b)
+	}
 	f.Add(make([]byte, 16))
 	f.Add([]byte{1, 2, 3})
 
@@ -534,7 +542,8 @@ func FuzzRegRecordUntrustedBytes(f *testing.F) {
 		if len(b) != 16 {
 			t.Fatalf("DecodeRegRecord accepted len=%d", len(b))
 		}
-		if rec.GroupTarget == 0 || rec.NodeSizeExp > MaxNodeSizeExp {
+		if rec.GroupTarget == 0 || rec.NodeSizeExp > MaxNodeSizeExp || rec.Policy >= 80 ||
+			rec.BranchType != node.PageBranchSegBuffer && (rec.Policy != 0 || rec.SpillDepth != 0) {
 			t.Fatalf("DecodeRegRecord accepted out-of-domain fields: %+v", rec)
 		}
 		re := EncodeRegRecord(rec)
@@ -563,7 +572,7 @@ func TestTreeBoundaryAndGateTable(t *testing.T) {
 		{"unknown-leaf-branch-byte", func(b []byte) []byte { b[11] = node.PageBranchPlain; return b }},
 		{"unknown-branch-0", func(b []byte) []byte { b[12] = 0; return b }},
 		{"unknown-branch-leaf-byte", func(b []byte) []byte { b[12] = node.PageLeafSegregated; return b }},
-		{"unknown-policy-bit-0x04", func(b []byte) []byte { b[12] = node.PageBranchSegBuffer; b[13] = 0x04; return b }},
+		{"unknown-reserve-code", func(b []byte) []byte { b[12] = node.PageBranchSegBuffer; b[13] = 20 << 2; return b }},
 		{"policy-on-plain-branch", func(b []byte) []byte { b[13] = PolicyFence; return b }},
 		{"spill-on-segregated-branch", func(b []byte) []byte { b[12] = node.PageBranchSegBase; b[14] = 1; return b }},
 		{"exp-5", func(b []byte) []byte { b[15] = 5; return b }},

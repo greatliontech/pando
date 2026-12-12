@@ -392,14 +392,15 @@ func TestPropBranchRoutingAndBufferedAlgebra(t *testing.T) {
 			ps = 4096
 		}
 		cfg := &Config{
-			PageSize:    ps,
-			GroupTarget: 4,
-			SuffixWidth: rapid.SampledFrom([]int{0, 4, 8, 13}).Draw(t, "sfx"),
-			InlineT:     rapid.SampledFrom([]int{32, 64}).Draw(t, "inlineT"),
-			Checksums:   !enc && rapid.Bool().Draw(t, "checksums"),
-			Encrypted:   enc,
-			BufferFence: rapid.Bool().Draw(t, "fence"),
-			SpillDepth:  rapid.IntRange(0, 2).Draw(t, "spillDepth"),
+			PageSize:      ps,
+			GroupTarget:   4,
+			SuffixWidth:   rapid.SampledFrom([]int{0, 4, 8, 13}).Draw(t, "sfx"),
+			InlineT:       rapid.SampledFrom([]int{32, 64}).Draw(t, "inlineT"),
+			Checksums:     !enc && rapid.Bool().Draw(t, "checksums"),
+			Encrypted:     enc,
+			BufferFence:   rapid.Bool().Draw(t, "fence"),
+			SpillDepth:    rapid.IntRange(0, 2).Draw(t, "spillDepth"),
+			BufferReserve: uint16(ps * rapid.IntRange(0, 19).Draw(t, "reserveCode") / 20),
 		}
 		inlineT := cfg.inlineT()
 		extents := map[UnitID][]byte{}
@@ -444,6 +445,23 @@ func TestPropBranchRoutingAndBufferedAlgebra(t *testing.T) {
 		for _, br := range []validatableBranch{BranchPlain{}, BranchSegregated{}, BranchBuffered{}} {
 			page := make([]byte, cfg.PageSize)
 			built := br.Build(cfg, page, seps, p0)
+			if bb, ok := br.(BranchBuffered); ok {
+				// Derive the target fill independently from the actual
+				// wire gap of each physically encodable prefix.
+				want := built
+				for want > 2 {
+					bb.Build(cfg, page, seps[:want], p0)
+					gap := cfg.contentEnd() - pagePrefix(page) - 8*want - pageDataEnd(page)
+					if gap >= int(cfg.BufferReserve) {
+						break
+					}
+					want--
+				}
+				built = bb.BuildPacked(cfg, page, seps, p0)
+				if built != want {
+					t.Fatalf("reserve %d: built %d separators, want %d", cfg.BufferReserve, built, want)
+				}
+			}
 			if built == 0 {
 				t.Fatalf("%T built=0", br)
 			}
@@ -914,6 +932,12 @@ func TestNodeKeyAndInlineTBoundaryTable(t *testing.T) {
 							}
 							if built := br.Build(cfg, page, seps, 100); built != 2 {
 								t.Fatalf("branch %T overflow fit (%+v): built=%d, want 2", br, cfg, built)
+							}
+							if bb, ok := br.(BranchBuffered); ok {
+								cfg.BufferReserve = uint16(pageSize * 95 / 100)
+								if built := bb.BuildPacked(cfg, page, seps, 100); built != 2 {
+									t.Fatalf("reserved overflow fit (%+v): built=%d, want 2", cfg, built)
+								}
 							}
 							if err := br.Validate(cfg, page); err != nil {
 								t.Fatalf("branch %T overflow Validate (%+v): %v", br, cfg, err)

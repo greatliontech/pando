@@ -97,7 +97,7 @@ func segbSpanAt(page []byte, dirBase, i, heapEnd int) (off, end int, ovf, ok boo
 // below two stores no prefix). Suffix bounds, when declared, reset to
 // the empty interval — the tree tier sets them from child bounds.
 func (l BranchSegregated) Build(c *Config, page []byte, ps []Sep, p0 UnitID) int {
-	return segbBuildInto(c, page, ps, p0, l.Type(), head4Size)
+	return segbBuildInto(c, page, ps, p0, l.Type(), head4Size, 0)
 }
 
 // segbSpanLen is s's heap-span byte length under page prefix p: the
@@ -118,12 +118,16 @@ func segbSpanLen(inlineT int, s Sep, p int) int {
 // node holds as many separators as the bound admits.
 const segbHeapMax = ovfMark - 1
 
-// segbFits reports whether one more separator (span sl) fits a page
+// segbFitsAt reports whether one more separator (span sl) fits a page
 // already holding fit separators and heap bytes under page prefix p:
 // the directory (n+1 offsets), heap, pointer array and prefix within
-// the content, and the heap within its offsets' domain. The build's
-// fixpoint passes, its final fit, and the in-place splice share it.
-func segbFitsAt(bs, ce, p, fit, heap, sl, headStride int) bool {
+// the content, and the heap within its offsets' domain. The first two
+// separators always have the physical capacity promised by DeriveInlineT:
+// bulk loading may need to spare the second for the next page.
+func segbFitsAt(bs, ce, p, fit, heap, sl, headStride, reserve int) bool {
+	if fit >= 2 {
+		ce -= reserve
+	}
 	return bs+headStride*(fit+1)+2*(fit+2)+heap+sl+8*(fit+1)+p <= ce && heap+sl <= segbHeapMax
 }
 
@@ -139,7 +143,7 @@ func segbPtrBase(ce, p, n int) int {
 
 // segbBuildInto is the segregated build body, shared with the buffered
 // variant (headStride == head4Size on 0x04, 0 on 0x05).
-func segbBuildInto(c *Config, page []byte, ps []Sep, p0 UnitID, typ byte, headStride int) int {
+func segbBuildInto(c *Config, page []byte, ps []Sep, p0 UnitID, typ byte, headStride, reserve int) int {
 	clear(page[:headerSize])
 	if c.SuffixWidth > 0 {
 		resetSuffixBounds(page)
@@ -178,7 +182,7 @@ func segbBuildInto(c *Config, page []byte, ps []Sep, p0 UnitID, typ byte, headSt
 		nb := base + segbSpanLen(inlineT, s, 0)
 		sl := segbSpanLen(inlineT, s, np)
 		heap := nb - k*np
-		if !segbFitsAt(bs, ce, np, k-1, heap-sl, sl, headStride) {
+		if !segbFitsAt(bs, ce, np, k-1, heap-sl, sl, headStride, reserve) {
 			break
 		}
 		fit, p, base = k, np, nb
@@ -502,14 +506,14 @@ func segbDecodeAll(c *Config, page []byte, kb *[]byte, sink func(s Sep), headStr
 // established prefix — the tree rebuilds instead). s.Key must be absent.
 // The page must have been initialized by Build.
 func (l BranchSegregated) InsertSep(c *Config, page []byte, s Sep, tc TailCompare) (bool, error) {
-	return segbInsertSepBody(c, page, l.Type(), s, tc, head4Size)
+	return segbInsertSepBody(c, page, l.Type(), s, tc, head4Size, 0)
 }
 
 // segbInsertSepBody is the splice body shared by the segregated family;
 // want is the caller layout's type byte — the foreign-page guard is
 // per layout (the buffered variant adds its own preconditions before
 // delegating). False on a page never Built or of another layout.
-func segbInsertSepBody(c *Config, page []byte, want byte, s Sep, tc TailCompare, headStride int) (bool, error) {
+func segbInsertSepBody(c *Config, page []byte, want byte, s Sep, tc TailCompare, headStride, reserve int) (bool, error) {
 	if !owns(page, want) {
 		return false, nil
 	}
@@ -527,7 +531,7 @@ func segbInsertSepBody(c *Config, page []byte, want byte, s Sep, tc TailCompare,
 	}
 	t := s.Key[p:]
 	sl := len(t)
-	if !segbFitsAt(bs, ce, p, n, heapEnd, sl, headStride) {
+	if !segbFitsAt(bs, ce, p, n, heapEnd, sl, headStride, reserve) {
 		return false, nil
 	}
 	var (

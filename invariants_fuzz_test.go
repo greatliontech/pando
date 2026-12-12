@@ -362,6 +362,8 @@ func FuzzStrategyConfigAndWalkCompleteness(f *testing.F) {
 	f.Add([]byte{0x5a, 0x1d, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05})
 	// BranchBuffered with BufferFence=false, SidecarDepth=1, DrainFull, NodeSizeExp=2.
 	f.Add([]byte{0x41, 0x22, 0x00, 0x01, 0x02, 0x05, 0x08})
+	f.Add([]byte{0x5a, 0x1d, 15, 0x01, 0x02, 0x03, 0x04, 0x05})
+	f.Add([]byte{0x40, 0, 19, 3, 5, 6})
 
 	f.Fuzz(func(t *testing.T, data []byte) {
 		if len(data) < 3 {
@@ -371,19 +373,21 @@ func FuzzStrategyConfigAndWalkCompleteness(f *testing.F) {
 		sfxChoices := []int{0, 4, 13}
 		grpChoices := []int{0, 2, 16}
 		inCfg := TreeConfig{
-			SuffixWidth:  sfxChoices[int(b0)%len(sfxChoices)],
-			GroupTarget:  grpChoices[int(b0>>2)%len(grpChoices)],
-			Leaf:         LeafLayout((b0 >> 4) & 1),
-			Branch:       BranchLayout(int(b0>>5) % 3),
-			BufferFence:  b1&1 != 0,
-			SidecarDepth: (b1 >> 1) & 0x03,
-			Drain:        DrainPolicy((b1 >> 3) & 1),
-			NodeSize:     NodeSize((b1 >> 4) % 3), // 4, 8, or 16 KiB nodes
+			SuffixWidth:          sfxChoices[int(b0)%len(sfxChoices)],
+			GroupTarget:          grpChoices[int(b0>>2)%len(grpChoices)],
+			Leaf:                 LeafLayout((b0 >> 4) & 1),
+			Branch:               BranchLayout(int(b0>>5) % 3),
+			BufferFence:          b1&1 != 0,
+			BufferReservePercent: (data[2] % 20) * 5,
+			SidecarDepth:         (b1 >> 1) & 0x03,
+			Drain:                DrainPolicy((b1 >> 3) & 1),
+			NodeSize:             NodeSize((b1 >> 4) % 3), // 4, 8, or 16 KiB nodes
 		}
-		hasBufOpts := inCfg.BufferFence || inCfg.SidecarDepth != 0 || inCfg.Drain != DrainFull
+		hasBufOpts := inCfg.BufferFence || inCfg.BufferReservePercent != 0 || inCfg.SidecarDepth != 0 || inCfg.Drain != DrainFull
 		validCfg := inCfg
 		if validCfg.Branch != BranchBuffered {
 			validCfg.BufferFence = false
+			validCfg.BufferReservePercent = 0
 			validCfg.SidecarDepth = 0
 			validCfg.Drain = DrainFull
 		}
@@ -904,7 +908,7 @@ func TestPublicSurfaceNoMergeAndSingleAmortizer(t *testing.T) {
 	}
 	wantFields := []string{
 		"SuffixWidth", "GroupTarget", "Leaf", "Branch",
-		"BufferFence", "SidecarDepth", "Drain", "NodeSize",
+		"BufferFence", "BufferReservePercent", "SidecarDepth", "Drain", "NodeSize",
 	}
 	if !slices.Equal(gotFields, wantFields) {
 		t.Fatalf("TreeConfig fields = %v, want %v", gotFields, wantFields)

@@ -43,8 +43,10 @@ type DrainPolicy uint8
 const (
 	// DrainFull delivers the whole buffer to its children.
 	DrainFull DrainPolicy = iota
-	// DrainFullest delivers only the fullest child band, keeping the
-	// rest buffered.
+	// DrainFullest handles a full, unlinked branch during enqueue by
+	// trying the child band with the most message bytes first. Linked
+	// branches, insufficient space after a partial drain and descent
+	// for a direct oversized write require full drains.
 	DrainFullest
 )
 
@@ -99,15 +101,19 @@ type TreeConfig struct {
 	// outside the buffered prefix range. Setting BufferFence to true is
 	// rejected by CreateTree unless Branch == BranchBuffered.
 	BufferFence bool
+	// BufferReservePercent targets a gap for messages and their bookkeeping
+	// in BranchBuffered nodes, as a percentage of node size (0..95 in steps
+	// of 5). Zero packs separators densely. Higher targets reduce fanout.
+	// Two separators, splits and subset rebuilds may use the full page.
+	// Other branch layouts require zero.
+	BufferReservePercent uint8
 	// SidecarDepth sets the maximum sidecar buffer chain depth (0..255) per
 	// buffered branch before draining to children. Non-zero values are
 	// rejected by CreateTree unless Branch == BranchBuffered.
 	SidecarDepth uint8
 	// Drain selects how a full BranchBuffered message buffer flushes to
-	// children (DrainFull or DrainFullest). DrainFullest flushes only the
-	// fullest child band on sidecar-free in-page buffers (branches with a
-	// linked sidecar always flush in full). Non-zero values (DrainFullest) are
-	// rejected by CreateTree unless Branch == BranchBuffered.
+	// children (DrainFull or DrainFullest). Other branch layouts require
+	// the zero value, DrainFull.
 	Drain DrainPolicy
 
 	// NodeSize selects the tree's node page size (Node4KiB through Node64KiB,
@@ -631,6 +637,7 @@ func (db *DB) nodeConfig(rec tree.RegRecord) node.Config {
 		SpillDepth:   int(rec.SpillDepth),
 		DrainFullest: rec.Policy&tree.PolicyDrainFullest != 0,
 	}
+	cfg.BufferReserve = uint16(cfg.PageSize * int(rec.BufferReservePercent()) / 100)
 	if cfg.PageSize >= node.UnitSize && cfg.PageSize <= node.MaxPageSize {
 		cfg.InlineT = node.DeriveInlineT(&cfg)
 	}
@@ -638,7 +645,10 @@ func (db *DB) nodeConfig(rec tree.RegRecord) node.Config {
 }
 
 func policyByte(cfg TreeConfig) (byte, error) {
-	var p byte
+	p, err := tree.ReservePolicy(cfg.BufferReservePercent)
+	if err != nil {
+		return 0, err
+	}
 	if cfg.BufferFence {
 		p |= tree.PolicyFence
 	}

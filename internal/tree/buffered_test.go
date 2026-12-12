@@ -973,6 +973,32 @@ func TestBufferedRightEdgeDensity(t *testing.T) {
 	}
 }
 
+// The right child has fewer messages but more bytes. Draining it alone
+// leaves room for the incoming put beside both left-child messages.
+func TestFullestByBytes(t *testing.T) {
+	cfg := node.Config{PageSize: 4096, GroupTarget: 16, DrainFullest: true}
+	mp := newMemPager()
+	tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, 0, mp, nil)
+	oracle := make(map[string]string)
+	for _, k := range []string{"a", "b", "c", "d"} {
+		oracle[k] = strings.Repeat(k, 1500)
+	}
+	if err := tr.Load(sortedSource(oracle)); err != nil {
+		t.Fatal(err)
+	}
+	for i, k := range []string{"a", "b", "d", "c"} {
+		oracle[k] = strings.Repeat(k, []int{700, 700, 1750, 1200}[i])
+		if err := tr.Put([]byte(k), []byte(oracle[k])); err != nil {
+			t.Fatal(err)
+		}
+	}
+	msgs, err := tr.collectAllMsgs(tr.Root(), mp.arenaAt(tr.Root()))
+	if err != nil || len(msgs) != 3 || string(msgs[0].Key) != "a" || string(msgs[1].Key) != "b" || string(msgs[2].Key) != "c" {
+		t.Fatalf("expected a,b,c pending after draining d; got %d messages, err=%v", len(msgs), err)
+	}
+	checkOracle(t, tr, oracle, rand.New(rand.NewPCG(11, 12)))
+}
+
 // TestFullestKeptRunRefit: fat shared-prefix separators make band
 // delivery splice large pivots into the draining page IN PLACE
 // (non-deep), shrinking the buffer window past the kept run — the

@@ -160,3 +160,157 @@ bindings {
   role: BINDING_ROLE_TESTS
   shape_hash: "e9bb91d2c74ab2a95d8edcda9efa7bae0a099ad8b6cbd586e6ddbb410fac6fd2"
 }
+
+bindings {
+  requirement_id: "REQ-strat-buffer-reserve"
+  content_hash: "829a9bb460409deddb03df11e2e486e49417b77c18a40d968a4166ad34d04a25"
+  source_hash: "2dbf94e6728c99cf80b8441e62d2a294a53d2f5b429bfec969f76c732cbfcb9a"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestBufferReservePolicy"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "87b7fbfd3143eefa869d6fba713733cb2d97218053813981b5b69f515b610a31"
+  clause_ordinal: 1
+}
+
+bindings {
+  requirement_id: "REQ-strat-buffer-reserve"
+  content_hash: "829a9bb460409deddb03df11e2e486e49417b77c18a40d968a4166ad34d04a25"
+  source_hash: "2dbf94e6728c99cf80b8441e62d2a294a53d2f5b429bfec969f76c732cbfcb9a"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestFlushPolicyPublic"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "62ad08c8ce41d4fb80ffd8011336a6e2aa84fbcbb5bb17e836c08943e6055b95"
+  clause_ordinal: 1
+}
+
+bindings {
+  requirement_id: "REQ-strat-buffer-reserve"
+  content_hash: "829a9bb460409deddb03df11e2e486e49417b77c18a40d968a4166ad34d04a25"
+  source_hash: "2dbf94e6728c99cf80b8441e62d2a294a53d2f5b429bfec969f76c732cbfcb9a"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/node.TestPropBranchRoutingAndBufferedAlgebra"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "2d34a5076c3afb27ff1b47e474b132589011edae79967f999d46c595e26978f0"
+  clause_ordinal: 2
+}
+
+bindings {
+  requirement_id: "REQ-strat-buffer-reserve"
+  content_hash: "829a9bb460409deddb03df11e2e486e49417b77c18a40d968a4166ad34d04a25"
+  source_hash: "2dbf94e6728c99cf80b8441e62d2a294a53d2f5b429bfec969f76c732cbfcb9a"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/node.TestBufferedPackingBoundary"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "292417e607d42f0daa1959326ce53b83437d327ed3aa7050d2a78e5840fa86ed"
+  clause_ordinal: 2
+}
+
+bindings {
+  requirement_id: "REQ-strat-buffer-reserve"
+  content_hash: "829a9bb460409deddb03df11e2e486e49417b77c18a40d968a4166ad34d04a25"
+  source_hash: "2dbf94e6728c99cf80b8441e62d2a294a53d2f5b429bfec969f76c732cbfcb9a"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/node.TestNodeKeyAndInlineTBoundaryTable"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "54aaeabefc44210430885c36224b31a4c116b229adcae48e4444752fb1e9c61e"
+  clause_ordinal: 2
+}
+
+bindings {
+  requirement_id: "REQ-strat-buffer-reserve"
+  content_hash: "829a9bb460409deddb03df11e2e486e49417b77c18a40d968a4166ad34d04a25"
+  source_hash: "2dbf94e6728c99cf80b8441e62d2a294a53d2f5b429bfec969f76c732cbfcb9a"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/tree.TestReserveDenseBranch"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "f38e0d3b81e75f0004e18a932aa59228bab1634439c2a2d10064828aa2eef31c"
+  clause_ordinal: 3
+}
+
+bindings {
+  requirement_id: "REQ-strat-buffer-reserve"
+  content_hash: "829a9bb460409deddb03df11e2e486e49417b77c18a40d968a4166ad34d04a25"
+  source_hash: "2dbf94e6728c99cf80b8441e62d2a294a53d2f5b429bfec969f76c732cbfcb9a"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/tree.TestReserveSortedLoad"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "615076691ecc0369af6614acb8b25d5a2add1ef442f648cc748d251a5893072d"
+  clause_ordinal: 2
+}
+
+bindings {
+  requirement_id: "REQ-strat-buffer-reserve"
+  content_hash: "829a9bb460409deddb03df11e2e486e49417b77c18a40d968a4166ad34d04a25"
+  source_hash: "2dbf94e6728c99cf80b8441e62d2a294a53d2f5b429bfec969f76c732cbfcb9a"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/tree.TestReserveDenseBranch"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "f38e0d3b81e75f0004e18a932aa59228bab1634439c2a2d10064828aa2eef31c"
+  clause_ordinal: 2
+}
+
+bindings {
+  requirement_id: "REQ-strat-buffer-reserve"
+  content_hash: "829a9bb460409deddb03df11e2e486e49417b77c18a40d968a4166ad34d04a25"
+  source_hash: "2dbf94e6728c99cf80b8441e62d2a294a53d2f5b429bfec969f76c732cbfcb9a"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/node.TestBufferedPackingBoundary"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "292417e607d42f0daa1959326ce53b83437d327ed3aa7050d2a78e5840fa86ed"
+  clause_ordinal: 3
+}
+
+bindings {
+  requirement_id: "REQ-strat-buffer-reserve"
+  content_hash: "829a9bb460409deddb03df11e2e486e49417b77c18a40d968a4166ad34d04a25"
+  source_hash: "2dbf94e6728c99cf80b8441e62d2a294a53d2f5b429bfec969f76c732cbfcb9a"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.policyByte"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "14123c2279739d8f1ff838529271fe42b6a84866cfbf75789ac4891f07c6c8e0"
+  clause_ordinal: 1
+}
+
+bindings {
+  requirement_id: "REQ-strat-buffer-reserve"
+  content_hash: "829a9bb460409deddb03df11e2e486e49417b77c18a40d968a4166ad34d04a25"
+  source_hash: "2dbf94e6728c99cf80b8441e62d2a294a53d2f5b429bfec969f76c732cbfcb9a"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/node.segbFitsAt"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "068a38cf2cd57b9ace9a12f2d1b3df0464f878a4245aa0f7e0e7541957ce9f7c"
+  clause_ordinal: 2
+}
+
+bindings {
+  requirement_id: "REQ-strat-buffer-reserve"
+  content_hash: "829a9bb460409deddb03df11e2e486e49417b77c18a40d968a4166ad34d04a25"
+  source_hash: "2dbf94e6728c99cf80b8441e62d2a294a53d2f5b429bfec969f76c732cbfcb9a"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/tree.Tree.rebuildBranch"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "648a8075598bfc732b5ab8cb70537100df1058b8236b11c59b6f1529fc017c36"
+  clause_ordinal: 3
+}
+
+bindings {
+  requirement_id: "REQ-strat-buffer-reserve"
+  content_hash: "829a9bb460409deddb03df11e2e486e49417b77c18a40d968a4166ad34d04a25"
+  source_hash: "2dbf94e6728c99cf80b8441e62d2a294a53d2f5b429bfec969f76c732cbfcb9a"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/tree.TestReserveDeepDrain"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "cde566b87a6cafdfc1dc5075aaa99b70002c3bfebef6ab0a6d6191b937d9bb54"
+  clause_ordinal: 2
+}
+
+bindings {
+  requirement_id: "REQ-strat-buffer-reserve"
+  content_hash: "829a9bb460409deddb03df11e2e486e49417b77c18a40d968a4166ad34d04a25"
+  source_hash: "2dbf94e6728c99cf80b8441e62d2a294a53d2f5b429bfec969f76c732cbfcb9a"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/tree.TestReserveNestedTrigger"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "2866c699e6808b03f5c3677b7b2f596309cacdd845276dd67065d0ea34a8e56a"
+  clause_ordinal: 2
+}

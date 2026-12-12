@@ -233,44 +233,39 @@ func (t *Tree) delBuffered(key []byte) (bool, error) {
 	return true, t.enqueueRoot(node.Msg{Op: opDel, Key: key})
 }
 
-// enqueueRoot shadows the root and enqueues m at its buffer.
+// enqueueRoot retries the triggering message iteratively. A retry
+// requires a structural change during delivery: at least one older
+// message reached a leaf and was consumed. The finite pending work,
+// not the height or fanout, bounds the number of such changes.
 func (t *Tree) enqueueRoot(m node.Msg) error {
-	if t.root == 0 {
-		// Prior messages in an active drain can delete every leaf-resident
-		// entry and collapse t.root to 0 before the drain's later buffered
-		// puts (or the triggering message) re-enter here.
-		t.dirty = true
-		return t.applyMsgPlain(m)
-	}
-	id, buf, isLeaf, err := t.writableNode(t.root)
-	if err != nil {
-		return err
-	}
-	t.root = id
-	t.dirty = true
-	if isLeaf {
-		// The tree collapsed to a lone leaf (drain-applied deletes can
-		// remove every branch); apply directly.
-		return t.applyMsgPlain(m)
-	}
 	pb := t.pushEnqueuePath()
 	defer t.popEnqueuePath(pb)
-	return t.enqueue(pb[:0], id, buf, m)
+	for {
+		// Drain-applied deletes can collapse the tree to a single
+		// leaf or remove the last leaf before this message lands.
+		if t.root == 0 {
+			t.dirty = true
+			return t.applyMsgPlain(m)
+		}
+		id, buf, isLeaf, err := t.writableNode(t.root)
+		if err != nil {
+			return err
+		}
+		t.root = id
+		t.dirty = true
+		if isLeaf {
+			return t.applyMsgPlain(m)
+		}
+		snap := t.structGen
+		retry, err := t.enqueue(pb[:0], id, buf, m)
+		if err != nil || !retry {
+			return err
+		}
+		if snap == t.structGen {
+			return fmt.Errorf("%w: drain retry without structural progress", ErrCorrupt)
+		}
+	}
 }
-
-// maxReinjects bounds the drain/reinject cycle per public operation,
-// counted in ROUNDS — structural-change events, each re-entering that
-// drain's whole undelivered residue — not messages (one round
-// legitimately reinjects a full buffer's worth). The bound argument:
-// rounds per operation <= branch structural events in its cascade
-// <= (messages moved) / (separator capacity) x depth. At 4 KiB pages
-// (window tens of messages, separator capacity ~hundreds) that is
-// single digits. At 64 KiB both scale ~16x and the ratio holds, but
-// the absolute worst case (a full window cascading through a deep
-// tree) can reach dozens — 64 covers it with margin. Exceeding the
-// cap poisons the batch, so the cap must sit above every legitimate
-// geometry, not merely the common one.
-const maxReinjects = 64
 
 // noteReinjectRound records at most one reinjection round per distinct
 // structGen advance so unwinding a multi-level drain stack across depth d
@@ -292,9 +287,10 @@ func markPathSubtreeBuffered(path []level) {
 
 // enqueue places m in the buffer of the branch at (id, buf), draining
 // it first when full; path holds the branch's ancestors (top-down).
-func (t *Tree) enqueue(path []level, id node.UnitID, buf []byte, m node.Msg) error {
+// A retry leaves m undelivered: routing changed during the drain.
+func (t *Tree) enqueue(path []level, id node.UnitID, buf []byte, m node.Msg) (retry bool, err error) {
 	if ok, err := t.bb.AppendMessage(&t.cfg, buf, m); err != nil {
-		return t.verdict(id, err)
+		return false, t.verdict(id, err)
 	} else if ok {
 		markPathSubtreeBuffered(path)
 		// No ancestor widening: the node-tier append widened THIS
@@ -303,14 +299,14 @@ func (t *Tree) enqueue(path []level, id node.UnitID, buf []byte, m node.Msg) err
 		// and only ever move down the path whose bounds they walked;
 		// bounds never narrow in place, and the rebuild sites recompute
 		// only over empty buffers by the drain discipline).
-		return nil
+		return false, nil
 	}
 	if t.cfg.SpillDepth > 0 {
 		if ok, err := t.spill(id, buf, m); err != nil || ok {
 			if err == nil {
 				markPathSubtreeBuffered(path)
 			}
-			return err
+			return false, err
 		}
 		// The sidecar cannot absorb more: a drain is forced.
 	}
@@ -324,41 +320,31 @@ func (t *Tree) enqueue(path []level, id node.UnitID, buf []byte, m node.Msg) err
 		// separator splices shrank it, drainFullest delivers the kept
 		// run down instead (see its fallback).
 		if _, has, err := t.bb.Sidecar(&t.cfg, buf); err != nil {
-			return t.verdict(id, err)
+			return false, t.verdict(id, err)
 		} else if !has {
 			deep, err := t.drainFullest(path, id, buf)
-			if err != nil {
-				return err
-			}
-			if deep {
-				t.noteReinjectRound()
-				return t.reinject(m)
+			if err != nil || deep {
+				return deep, err
 			}
 			if ok, err := t.bb.AppendMessage(&t.cfg, buf, m); err != nil {
-				return t.verdict(id, err)
+				return false, t.verdict(id, err)
 			} else if ok {
 				markPathSubtreeBuffered(path)
-				return nil
+				return false, nil
 			}
 			// The fullest band alone freed too little; fall through
 			// to a full drain of the kept remainder.
 		}
 	}
 	deep, err := t.drain(path, id, buf)
-	if err != nil {
-		return err
-	}
-	if deep {
-		// The branch (or an ancestor) split under the drain: routing
-		// through the held page is stale. Re-enter from the root.
-		t.noteReinjectRound()
-		return t.reinject(m)
+	if err != nil || deep {
+		return deep, err
 	}
 	if ok, err := t.bb.AppendMessage(&t.cfg, buf, m); err != nil {
-		return t.verdict(id, err)
+		return false, t.verdict(id, err)
 	} else if ok {
 		markPathSubtreeBuffered(path)
-		return nil
+		return false, nil
 	}
 	// The message alone does not fit an empty buffer: apply it directly
 	// below this (just-drained) branch, draining the rest of its path.
@@ -702,17 +688,6 @@ func (t *Tree) retireChain(head node.UnitID) error {
 	return nil
 }
 
-// reinject re-enters a message from the root after a structural change
-// invalidated held pages. Order-safe: the residue is strictly newer
-// than anything already delivered for its key, and the root is the
-// newest position there is.
-func (t *Tree) reinject(m node.Msg) error {
-	if t.reinjects > maxReinjects {
-		return fmt.Errorf("%w: drain reinjection exceeded %d rounds", ErrCorrupt, maxReinjects)
-	}
-	return t.enqueueRoot(m)
-}
-
 // drain empties the branch's buffer into its children: messages for
 // buffered children append into their buffers (recursively draining
 // them when full), messages for leaves apply through the ordinary
@@ -898,6 +873,7 @@ func (t *Tree) deliver(path []level, id node.UnitID, buf []byte, msgs, keepers [
 			t.branch.SetChild(&t.cfg, buf, idx, cid)
 		}
 		childPath := append(path, level{id: id, idx: idx, buf: buf})
+		next := i + 1
 		if cleaf {
 			sawLeaf = true
 			if err := t.applyMsgAtLeaf(childPath, cid, cbuf, m); err != nil {
@@ -905,8 +881,12 @@ func (t *Tree) deliver(path []level, id node.UnitID, buf []byte, msgs, keepers [
 			}
 		} else {
 			sawBranch = true
-			if err := t.enqueue(childPath, cid, cbuf, m); err != nil {
+			if retry, err := t.enqueue(childPath, cid, cbuf, m); err != nil {
 				return deep, false, err
+			} else if retry {
+				// The nested drain consumed older work, but not m.
+				// It must precede any newer messages for its key.
+				next = i
 			}
 		}
 		// pushSep-deep and branch/root-collapsing removeEmpty bump the
@@ -921,13 +901,13 @@ func (t *Tree) deliver(path []level, id node.UnitID, buf []byte, msgs, keepers [
 		if t.structGen != snap {
 			deep = true
 			t.noteReinjectRound() // one ROUND: this drain's residue re-enters
-			for _, rem := range msgs[i+1:] {
-				if err := t.reinject(rem); err != nil {
+			for _, rem := range msgs[next:] {
+				if err := t.enqueueRoot(rem); err != nil {
 					return deep, false, err
 				}
 			}
 			for _, rem := range keepers {
-				if err := t.reinject(rem); err != nil {
+				if err := t.enqueueRoot(rem); err != nil {
 					return deep, false, err
 				}
 			}
@@ -1033,7 +1013,7 @@ func (t *Tree) bufferedRunInto(id node.UnitID, b []byte, dst []node.Msg) (runVie
 
 // drainFrame holds LIFO call-stack scratch for one active drain or
 // sidecar arm. Stack discipline (rather than tree-depth indexing) is
-// load-bearing: deliver calls reinject -> enqueueRoot at depth 0 while
+// load-bearing: deliver calls enqueueRoot at depth 0 while
 // still iterating over its own msgs and keepers.
 type drainFrame struct {
 	msgs  []node.Msg
@@ -1201,8 +1181,8 @@ func (t *Tree) collectAllMsgs(id node.UnitID, buf []byte) ([]node.Msg, error) {
 
 // applyMsgAtLeaf applies one message to a leaf through the ordinary
 // upsert/delete machinery; path's last element is the leaf's parent.
-// Structural changes surface through the pathChanged signal, raised by
-// pushSep and removeEmpty themselves.
+// pushSep and removeEmpty advance structGen when a structural change
+// invalidates the delivery path.
 func (t *Tree) applyMsgAtLeaf(path []level, leafID node.UnitID, leafBuf []byte, m node.Msg) error {
 	if err := validateMsg(m); err != nil {
 		return err
@@ -1254,45 +1234,39 @@ func (t *Tree) applyMsgAtLeaf(path []level, leafID node.UnitID, leafBuf []byte, 
 // direct descent below the just-drained branch, draining every buffered
 // branch it passes — the whole path must be message-free for a direct
 // leaf apply to sit at the correct age position.
-func (t *Tree) applyOversized(path []level, id node.UnitID, buf []byte, m node.Msg) error {
+func (t *Tree) applyOversized(path []level, id node.UnitID, buf []byte, m node.Msg) (retry bool, err error) {
 	for depth := 0; ; depth++ {
 		if depth > maxDepth {
-			return fmt.Errorf("%w: oversized apply exceeded depth %d", ErrCorrupt, maxDepth)
+			return false, fmt.Errorf("%w: oversized apply exceeded depth %d", ErrCorrupt, maxDepth)
 		}
 		idx, child, err := t.branch.DescendIdx(&t.cfg, buf, m.Key, t.tcFn)
 		if err != nil {
-			return t.verdict(id, err)
+			return false, t.verdict(id, err)
 		}
 		if err := t.checkTC(); err != nil {
-			return err
+			return false, err
 		}
 		cid, cbuf, cleaf, err := t.writableNode(child)
 		if err != nil {
-			return err
+			return false, err
 		}
 		if cid != child {
 			t.branch.SetChild(&t.cfg, buf, idx, cid)
 		}
 		path = append(path, level{id: id, idx: idx, buf: buf})
 		if cleaf {
-			return t.applyMsgAtLeaf(path, cid, cbuf, m)
+			return false, t.applyMsgAtLeaf(path, cid, cbuf, m)
 		}
 		has, n, err := t.bufferState(cbuf)
 		if err != nil {
-			return t.verdict(cid, err)
+			return false, t.verdict(cid, err)
 		}
 		if has || n > 0 {
 			// Message-free means BOTH runs: sidecar residency is
 			// buffered content exactly like the in-page run.
 			deep, err := t.drain(path, cid, cbuf)
-			if err != nil {
-				return err
-			}
-			if deep {
-				// Structure changed under us; the message is still
-				// undelivered — re-enter it whole.
-				t.noteReinjectRound()
-				return t.reinject(m)
+			if err != nil || deep {
+				return deep, err
 			}
 		}
 		id, buf = cid, cbuf

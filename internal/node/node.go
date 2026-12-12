@@ -267,18 +267,18 @@ type Config struct {
 	// layouts it runs. Zero, or a byte naming no layout, leaves that side
 	// undeclared, and the derivation then covers every layout of the side
 	// — the conservative threshold.
-	LeafType    byte
-	BranchType  byte
-	Checksums   bool // page digests enabled: the last 8 page bytes are reserved
-	Encrypted   bool // XAES-256-GCM enabled: the last 40 page bytes are reserved
-	BufferFence bool // buffered branches carry the key-prefix fence band
+	LeafType      byte
+	BranchType    byte
+	Checksums     bool   // page digests enabled: the last 8 page bytes are reserved
+	Encrypted     bool   // XAES-256-GCM enabled: the last 40 page bytes are reserved
+	BufferFence   bool   // buffered branches carry the key-prefix fence band
+	BufferReserve uint16 // target free gap in bytes when packing buffered branches
 
 	// Flush-policy carriers: per-tree runtime policy rides the shared
 	// config so one path (the registry record) configures every tier.
-	// The node tier consults only BufferFence; the tree tier owns the
-	// rest.
+	// The tree tier owns the chain bound and drain choice.
 	SpillDepth   int  // sidecar chain bound in [0, MaxSpillDepth]: 0 = no sidecar; k = full in-page runs spill into a chain of at most k pages before a drain is forced
-	DrainFullest bool // drains deliver only the fullest child band
+	DrainFullest bool // enqueue tries the fullest child band first when unlinked
 }
 
 // inlineT resolves the effective threshold.

@@ -48,13 +48,14 @@ func (t *Tree) Config() TreeConfig {
 	}
 	rec := t.ent.rec
 	cfg := TreeConfig{
-		SuffixWidth:  int(rec.SuffixWidth),
-		GroupTarget:  int(rec.GroupTarget),
-		Leaf:         t.ent.leaf.pub,
-		Branch:       t.ent.branch.pub,
-		BufferFence:  rec.Policy&tree.PolicyFence != 0,
-		SidecarDepth: rec.SpillDepth,
-		NodeSize:     NodeSize(rec.NodeSizeExp),
+		SuffixWidth:          int(rec.SuffixWidth),
+		GroupTarget:          int(rec.GroupTarget),
+		Leaf:                 t.ent.leaf.pub,
+		Branch:               t.ent.branch.pub,
+		BufferFence:          rec.Policy&tree.PolicyFence != 0,
+		BufferReservePercent: rec.BufferReservePercent(),
+		SidecarDepth:         rec.SpillDepth,
+		NodeSize:             NodeSize(rec.NodeSizeExp),
 	}
 	if rec.Policy&tree.PolicyDrainFullest != 0 {
 		cfg.Drain = DrainFullest

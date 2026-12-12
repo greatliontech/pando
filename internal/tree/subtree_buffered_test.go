@@ -242,6 +242,20 @@ func TestSubtreeBufferedLifecycleAndScrub(t *testing.T) {
 			t.Fatalf("positive control Scrub failed: %v", err)
 		}
 
+		// The second oversized put drains an already empty root.
+		// Delivering nothing cannot prove its children are leaves:
+		// the rightmost child still holds the first drain's writes.
+		if err := tr.Put([]byte("k/000000/big"), bytes.Repeat([]byte("Y"), 5000)); err != nil {
+			t.Fatal(err)
+		}
+		if got, ok, err := tr.Get([]byte("k/000740/m")); err != nil || !ok || string(got) != "msg" {
+			t.Fatalf("buffered sibling after empty drain: got %q, %v, %v", got, ok, err)
+		}
+		rootBuf = mp.arenaAt(tr.Root())
+		if err := scrubCheck(t, tr); err != nil {
+			t.Fatalf("Scrub after empty drain: %v", err)
+		}
+
 		// Negative control: clear bit 3 on the empty-buffered root. Local
 		// BranchBuffered.Validate on root still passes, so ONLY the cross-page
 		// parent->child invariant catches the corruption.
@@ -260,8 +274,8 @@ func TestSubtreeBufferedLifecycleAndScrub(t *testing.T) {
 // invariants:
 //  1. Sustained sidecar Put+Delete churn that repeatedly empties and unlinks
 //     leaves mid-drain on LeafSegregated + BranchBuffered{SpillDepth: 1,
-//     BufferFence: true} does NOT spuriously bump structGen or trip
-//     maxReinjects (regression net for BenchmarkBufferedFlushAndDelete/sidecar).
+//     BufferFence: true} does NOT spuriously bump structGen or cause
+//     excessive reinjection (BenchmarkBufferedFlushAndDelete/sidecar).
 //  2. Genuine multi-level branch/root collapse mid-drain DOES bump structGen,
 //     charges at most one reinjection round per distinct structGen advance via
 //     noteReinjectRound, and preserves every surviving buffered write.
@@ -333,7 +347,7 @@ func TestBufferedSidecarLeafEmptyChurnAndCollapse(t *testing.T) {
 				}
 				oracle[k] = val
 			}
-			if tr.reinjects > maxReinjects/2 {
+			if tr.reinjects > 32 {
 				t.Fatalf("round %d reinjects = %d, unexpectedly high", round, tr.reinjects)
 			}
 		}

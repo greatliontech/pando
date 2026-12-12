@@ -375,18 +375,20 @@ err := db.Update(ctx, func(tx *pando.Tx) error {
 	// 3. Write-heavy random ingestion (B-epsilon buffered branches):
 	//    Amortizes scattered small Puts/Deletes in interior branch buffers + sidecar chains,
 	//    using BufferFence to skip in-page buffer searches on out-of-range point lookups.
-	//    (For sidecar-free in-page buffers with SidecarDepth: 0, set Drain: pando.DrainFullest
-	//    to flush only the hottest child band.)
+	//    If enqueue needs to drain an unlinked branch, try the fullest child band first.
 	_, err := tx.CreateTree("ingest", pando.TreeConfig{
 		Leaf:         pando.LeafSegregated,
 		Branch:       pando.BranchBuffered,
 		BufferFence:  true,
 		SidecarDepth: 2,
+		Drain:        pando.DrainFullest,
 		NodeSize:     pando.Node16KiB,
 	})
 	return err
 })
 ```
+
+On `BranchBuffered` trees, `BufferReservePercent` sets a target for the share of each branch left for messages and their bookkeeping. Set it in steps of five from `0` (dense separator packing, the default) through `95`. A larger gap batches more writes before spilling but reduces fanout and can add a tree level. `SidecarDepth` independently limits the extra pages a read may need to search. Both settings persist at creation. Earlier format-v3 readers reject records with a nonzero reserve.
 
 ### 6. Versioned & MVCC Keys (`SuffixWidth`, `SetSuffixBounds`, `NextLogical`)
 

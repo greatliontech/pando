@@ -138,6 +138,8 @@ type Branch interface {
 // operations mutate and are legal only on writable pages.
 type BufferedBranch interface {
 	Branch
+	// BuildPacked fills a branch subject to the message buffer target.
+	BuildPacked(c *node.Config, page []byte, ps []node.Sep, ptr0 node.UnitID) int
 	// AppendMessage buffers m; false means it does not fit (the tree
 	// drains, then retries).
 	AppendMessage(c *node.Config, page []byte, m node.Msg) (bool, error)

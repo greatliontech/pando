@@ -23,7 +23,7 @@ import (
 //	[10]    GroupTarget u8  restart-group size target
 //	[11]    LeafType u8     leaf layout's page type byte
 //	[12]    BranchType u8   branch layout's page type byte
-//	[13]    Policy u8       flush-policy bits
+//	[13]    Policy u8       buffer flags and reserve code
 //	[14]    SpillDepth u8   sidecar chain bound (0 = no sidecar)
 //	[15]    NodeSizeExp u8  node-size exponent (node = unit x 2^exp)
 //
@@ -42,18 +42,32 @@ type RegRecord struct {
 	GroupTarget uint8
 	LeafType    byte
 	BranchType  byte
-	Policy      byte  // flush-policy bits (PolicyFence, PolicyDrainFullest)
+	Policy      byte  // buffer flags and reserve code
 	SpillDepth  uint8 // sidecar chain bound: 0 = no sidecar
 	NodeSizeExp uint8 // node-size exponent: node = unit x 2^exp (REQ-format-node-geometry)
 }
 
-// Flush-policy bits of a registry record's Policy byte. Zero selects
-// unfenced buffers and full drains.
+// Zero selects unfenced buffers, full drains and dense packing.
 const (
 	PolicyFence        byte = 0x01 // buffered pages carry the key-prefix fence band
-	PolicyDrainFullest byte = 0x02 // drains deliver only the fullest child band
-	policyKnown             = PolicyFence | PolicyDrainFullest
+	PolicyDrainFullest byte = 0x02 // enqueue tries the fullest child band first when unlinked
+	reserveShift            = 2
+	reserveStep             = 5
+	maxReserveCode          = 100/reserveStep - 1
 )
+
+// ReservePolicy encodes the percentage in the high six policy bits.
+func ReservePolicy(percent uint8) (byte, error) {
+	if percent%reserveStep != 0 || percent/reserveStep > maxReserveCode {
+		return 0, fmt.Errorf("pando: buffer reserve %d must be a multiple of 5 in [0, 95]", percent)
+	}
+	return (percent / reserveStep) << reserveShift, nil
+}
+
+// BufferReservePercent returns the validated record's branch packing target.
+func (r RegRecord) BufferReservePercent() uint8 {
+	return (r.Policy >> reserveShift) * reserveStep
+}
 
 // EncodeRegRecordInto writes r into dst and returns dst[:]. An exponent
 // beyond the structural cap is a caller bug and panics.
@@ -98,8 +112,8 @@ func DecodeRegRecord(b []byte) (RegRecord, error) {
 	if !slices.Contains(branches[:], b[12]) {
 		return RegRecord{}, fmt.Errorf("%w: registry record carries unknown branch layout %#x", ErrCorrupt, b[12])
 	}
-	if b[13]&^policyKnown != 0 {
-		return RegRecord{}, fmt.Errorf("%w: registry record carries unknown policy bits %x", ErrCorrupt, b[13])
+	if b[13]>>reserveShift > maxReserveCode {
+		return RegRecord{}, fmt.Errorf("%w: registry record carries unknown reserve code %d", ErrCorrupt, b[13]>>reserveShift)
 	}
 	if b[15] > MaxNodeSizeExp {
 		return RegRecord{}, fmt.Errorf("%w: registry record carries node-size exponent %d beyond the 64 KiB domain", ErrCorrupt, b[15])
