@@ -10,6 +10,26 @@ Named for the quaking-aspen grove that is one clonal organism — many named tre
 > [!WARNING]
 > **Pre-v1 software (`v0.x`):** `pando` is under active development prior to `v1.0.0`. Breaking API and on-disk file-format changes may occur between `v0.x` releases without automatic in-place migration, and bugs or incompatible format upgrades can cause data loss or prevent older database files from opening (unrecognized format versions are rejected at `Open`). Exercise caution, keep backups, and pin exact versions before using `pando` with important data.
 
+## Contents
+
+- [Features](#features)
+- [Requirements & Installation](#requirements--installation)
+- [Quick Start](#quick-start)
+- [Feature Guide & Recipes](#feature-guide--recipes)
+  - [1. Opening, In-Memory, and Read-Only Stores](#1-opening-in-memory-and-read-only-stores)
+  - [2. Multi-Tree Transactions, Parallel `UpdateScoped`, and Slice Lifetimes](#2-multi-tree-transactions-parallel-updatescoped-and-slice-lifetimes)
+  - [3. Cursors, Prefixes, Half-Open Ranges, and Predecessor Seeks](#3-cursors-prefixes-half-open-ranges-and-predecessor-seeks)
+  - [4. Bulk Loading, Range Deletion, and Span Estimation](#4-bulk-loading-range-deletion-and-span-estimation)
+  - [5. Per-Tree Storage Layout Tuning (`TreeConfig`)](#5-per-tree-storage-layout-tuning-treeconfig)
+  - [6. Versioned & MVCC Keys (`SuffixWidth`, `SetSuffixBounds`, `NextLogical`)](#6-versioned--mvcc-keys-suffixwidth-setsuffixbounds-nextlogical)
+  - [7. Durability Modes, Pinned Snapshots, and Online Backups](#7-durability-modes-pinned-snapshots-and-online-backups)
+  - [8. Cross-Process Sharing and Commit Wakeups (`WaitCommit`)](#8-cross-process-sharing-and-commit-wakeups-waitcommit)
+  - [9. Encryption-at-Rest (`XAES-256-GCM`)](#9-encryption-at-rest-xaes-256-gcm)
+  - [10. Online Maintenance, Scrubbing, and Telemetry (`Stats`)](#10-online-maintenance-scrubbing-and-telemetry-stats)
+- [Error Handling](#error-handling)
+- [Architecture, Specifications, and Testing](#architecture-specifications-and-testing)
+- [License](#license)
+
 ## Features
 
 - **Multi-tree atomic commits:** Store multiple named ordered trees in a single database file. Every transaction commits changes across all touched trees in one atomic root swap.
@@ -26,13 +46,11 @@ Named for the quaking-aspen grove that is one clonal organism — many named tre
   - **In-memory (`Options.Memory`):** Ephemeral anonymous virtual-memory store with zero filesystem files and optional export to disk via `Snapshot.CloneTo`.
 - **Online maintenance & backups:** Online sparse backups (`Snapshot.CloneTo`), full integrity verification (`Scrub`), incremental tail compaction (`CompactStep`), free-space defragmentation (`DefragStep`), leak sweeping (`SweepLeaked`), and an optional background loop (`Options.Maintenance`).
 
-## Requirements
+## Requirements & Installation
 
 - **Go:** `1.27` or newer (`CGO_ENABLED=0`)
 - **Platforms:** 64-bit `linux`, `darwin`, `freebsd`, and `windows` (writable and cross-process modes on Windows require Windows 10 1803+ / Windows Server 2019+)
 - **Filesystem:** Local filesystem supporting `mmap` and OS advisory file locks (network filesystems such as NFS/SMB are unsupported)
-
-## Installation
 
 ```sh
 go get github.com/greatliontech/pando
@@ -100,79 +118,442 @@ func main() {
 }
 ```
 
-## Core Concepts
+## Feature Guide & Recipes
 
-### Opening, Creating, and Closing
+### 1. Opening, In-Memory, and Read-Only Stores
 
 | Function | Behavior |
 |---|---|
 | `Open(path, opt)` | Opens an existing store and never creates a file (fails with `fs.ErrNotExist` if absent). Rejects `Options.Memory`. |
-| `Create(path, opt, init)` | Creates a new store and runs `init` (if non-nil) as commit `1` before installing `path` atomically. Fails with `fs.ErrExist` if `path` exists. Supports `Options.Memory` when `path == ""`. |
+| `Create(path, opt, init)` | Builds a new store in a sibling temporary file, runs `init` (if non-nil) as commit `1`, and installs `path` atomically (fails with `fs.ErrExist` if `path` exists). Supports `Options.Memory` when `path == ""`. |
 | `OpenOrCreate(path, opt, init)` | Opens an existing store without running `init`, or creates and initializes it if absent (handling concurrent first-open races safely). Supports `Options.Memory` when `path == ""`. |
+
+```go
+// Ephemeral in-memory store (anonymous virtual memory; zero filesystem files).
+memDB, err := pando.Create("", pando.Options{Memory: true}, func(tx *pando.Tx) error {
+	_, err := tx.CreateTree("cache", pando.TreeConfig{})
+	return err
+})
+if err != nil {
+	return err
+}
+defer memDB.Close()
+
+// Shared read-only open on an existing quiescent store (works on 0444 files and RO mounts).
+roDB, err := pando.Open("app.pando", pando.Options{ReadOnly: true})
+if err != nil {
+	return err
+}
+defer roDB.Close()
+```
 
 `DB.Close()` drains in-flight updates and views, **blocks until all open `*Snapshot` handles are closed**, implicitly checkpoints in `Anchored` mode, and releases locks and mappings. Never call `DB.Close()` from inside a `View`, `Update`, or `Snapshot.View` closure. Calling `Close` more than once returns `ErrClosed`.
 
-### Transactions, Lifetimes, and Rollback
+### 2. Multi-Tree Transactions, Parallel `UpdateScoped`, and Slice Lifetimes
 
-- **Handle lifetimes:** `*Tx`, `*Tree`, and `*Cursor` handles are valid only until their enclosing `View`, `Snapshot.View`, or `Update`/`UpdateScoped` closure returns (or until `DropTree` / `DropTreeLenient` drops that tree). Using a released or dropped handle panics with an explicit `"pando: ..."` message (deterministically under `-race`).
-- **Borrowed read-only slices (do not modify):**
-  - `Tree.Get` and `Cursor.Value` return borrowed, read-only `[]byte` slices backed directly by read-only mmap pages, shared plaintext cache buffers, or live write slabs. **Never modify the returned slice** (doing so faults on read-only mappings or corrupts cached data). Copy it (`bytes.Clone`) if you need to mutate or retain it past closure exit (or, in a write transaction, past the next mutation of that tree).
-  - `Cursor.Key` returns a cursor-owned read-only slice valid only until the next positioning call (`First`, `Last`, `SeekGE`, `SeekLT`, `Next`, `Prev`, `NextLogical`) or closure exit. Do not modify it, and copy it if needed longer.
-- **Cursor invalidation:** Mutating a tree (`Put`, `Delete`, `DeleteRange`, `Load`) invalidates open cursors on *that* tree immediately (`Valid()` becomes `false`, `Value()` and `Err()` return `ErrCursorInvalidated`, and subsequent movement returns `false`). Mutating a *different* tree in the same transaction does not invalidate open cursors on unaffected trees.
-- **Transaction poisoning:** If any mutating call (`Put`, `Delete`, `DeleteRange`, `Load`, `CreateTree`, `DropTree`, `DropTreeLenient`) returns a non-nil error mid-flight (pre-flight validation errors such as `ErrTreeExists`, `ErrTreeNotFound`, `ErrOutOfScope`, `ErrReadOnly`, or invalid `TreeConfig` do not poison `Tx`), the transaction becomes abort-only and rolls back completely even if your closure catches the error and returns `nil`.
-- **Parallel scoped updates:** Use `UpdateScoped(ctx, trees, fn)` to declare the subset of trees a closure may mutate. Disjoint scopes apply concurrently within one batch while preserving serial arrival-order equivalence, and writing outside the declared scope returns `ErrOutOfScope`.
-
-### Durability Modes and Backups
-
-- **Every-commit (default, `Options.Anchored == false`):** Every non-empty commit batch runs a data sync barrier, writes the alternating meta slot, and runs a slot sync barrier before `Update` returns.
-- **Anchored (`Options.Anchored == true`):** `Update` publishes changes in memory without per-commit barriers, while `Checkpoint(ctx)` (and `Close`) flush all commits since the last anchor in one barrier pair. Crashes recover cleanly to the last durable anchor with no corruption. Ideal when paired with an external WAL or bulk ingestion.
-- **Online backup (`Snapshot.CloneTo`):** `snap.CloneTo(ctx, path)` exports a consistent, sparse, standalone copy of a pinned snapshot to a new path while concurrent reads, writes, and maintenance continue uninterrupted. Every copied page and overflow run is re-verified, and cancellation removes any temporary file so `path` remains absent.
-- **Offline copy:** Copying the store file (`<path>` alone, omitting any disposable `<path>.lock` sidecar or macOS/FreeBSD `.readers-<nonce>` directory) is safe only after all open handles have completed `Close`. Never copy a live store file directly — use `Snapshot.CloneTo` instead.
-
-### Access Modes
-
-- **Single-process (default):** Acquires an exclusive OS lock on `<path>`. Zero sidecar files or cross-process atomic overhead.
-- **Read-only (`Options.ReadOnly: true`):** Opens `<path>` read-only under a shared OS lock with zero writes, truncations, syncs, or sidecars. Multiple `ReadOnly` handles may coexist while excluding writers and `CrossProcess` handles (`ErrLocked`).
-- **Cross-process (`Options.CrossProcess: &CrossProcessOptions{}`):** Enables local multi-process access via a disposable `<path>.lock` sidecar (requires `Anchored: false`). All participating processes open symmetrically with `CrossProcess` (do not mix `ReadOnly` with `CrossProcess` — `ReadOnly` is for quiescent stores and excludes live writers): any open process may write (serialized one active write batch at a time across processes) while up to `MaxReaders` concurrent `View`/`Snapshot` readers run without blocking. Pair with `OpenOrCreate`, `Tx.Seq()`, and `DB.WaitCommit(ctx, afterSeq)` for event-driven reader wakeups.
-- **In-memory (`Options.Memory: true`):** Pathless (`path == ""`) ephemeral store backed by anonymous virtual memory (default `MaxSize` 64 GiB). Supports full transactions, encryption, maintenance, and `Snapshot.CloneTo(ctx, dstPath)` export to disk.
-
-### Per-Tree Storage Tuning (`TreeConfig`)
-
-Each tree's layout is configured at `CreateTree` time and persisted in the database registry:
-
-- **`Leaf`:** `LeafInterleaved` (default, lowest point-read latency) or `LeafSegregated` (better key-prefix scan locality and density).
-- **`Branch`:** `BranchPlain` (default, fast for shallow trees), `BranchSegregated` (prefix-compressed separators for higher fanout), or `BranchBuffered` (B-epsilon message buffer amortizing scattered small writes). When `Branch == BranchBuffered`, you can also tune `BufferFence`, `SidecarDepth` (`0..255`), and `Drain` (`DrainFull` or `DrainFullest`).
-- **`NodeSize`:** `Node4KiB` (default), `Node8KiB`, `Node16KiB`, `Node32KiB`, or `Node64KiB`. Larger nodes increase fanout and amortize tree height over fixed 4 KiB allocation units.
-- **`GroupTarget`:** Leaf prefix-compression restart-group interval (`1..255`, default `16`).
-- **`SuffixWidth`:** Fixed-width trailing version suffix in bytes (`0..65535`, `0` disables). When `SuffixWidth > 0`, keys of equal length sharing the first `len(key)-SuffixWidth` bytes belong to the same logical key, enabling `Cursor.NextLogical()` and per-page min/max suffix skipping via `Cursor.SetSuffixBounds(min, max)`.
-- **Bulk operations:** `Tree.Load` replaces a tree bottom-up from a strictly ascending stream. `Tree.DeleteRange(lo, hi)` drops entire subtrees in `[lo, hi)` without per-key deletes. `Tree.EstimateSpan(lo, hi)` estimates the fraction of keyspace in `[lo, hi)` from interior fanout without decoding leaves.
-
-### Encryption-at-Rest
-
-Set `Options.EncryptionKey` to a 32-byte key to encrypt all meta slots, tree frames, retired-page-log segments, and overflow runs with C2SP `XAES-256-GCM`:
+A single `DB` holds any number of named trees (discoverable via `Tx.Trees(lo, hi)`). Mutations across multiple trees inside one `Update` commit atomically, while `UpdateScoped` allows concurrent goroutines mutating *disjoint* tree sets to execute in parallel within a single group-committed batch:
 
 ```go
-import "crypto/rand"
+// Atomic multi-tree write.
+err := db.Update(ctx, func(tx *pando.Tx) error {
+	orders, err := tx.Tree("orders")
+	if err != nil {
+		return err
+	}
+	audit, err := tx.Tree("audit")
+	if err != nil {
+		return err
+	}
+	if err := orders.Put([]byte("ord:1001"), []byte("paid")); err != nil {
+		return err
+	}
+	return audit.Put([]byte("2026-03-01T12:00:00Z/ord:1001"), []byte("created"))
+})
 
-key := make([]byte, 32)
-if _, err := rand.Read(key); err != nil {
-	log.Fatal(err)
+// Parallel scoped writes: goroutines declaring disjoint scopes ("orders" vs "metrics")
+// apply concurrently and fold into one shared commit barrier pair.
+var eg errgroup.Group
+eg.Go(func() error {
+	return db.UpdateScoped(ctx, []string{"orders"}, func(tx *pando.Tx) error {
+		tr, err := tx.Tree("orders")
+		if err != nil {
+			return err
+		}
+		return tr.Put([]byte("ord:1002"), []byte("pending"))
+	})
+})
+eg.Go(func() error {
+	return db.UpdateScoped(ctx, []string{"metrics"}, func(tx *pando.Tx) error {
+		tr, err := tx.Tree("metrics")
+		if err != nil {
+			return err
+		}
+		return tr.Put([]byte("orders_total"), []byte("2"))
+	})
+})
+if err := eg.Wait(); err != nil {
+	return err
 }
-db, err := pando.Create("secret.pando", pando.Options{EncryptionKey: key}, nil)
+
+// List trees matching a prefix and drop an obsolete tree.
+err = db.Update(ctx, func(tx *pando.Tx) error {
+	pfx := []byte("tmp_")
+	names, err := tx.Trees(pfx, pando.PrefixEnd(pfx))
+	if err != nil {
+		return err
+	}
+	for _, name := range names {
+		if err := tx.DropTree(name); err != nil {
+			return err
+		}
+	}
+	return nil
+})
 ```
 
-Opening an encrypted store without its matching key (or an unencrypted store with a key) returns `ErrInvalidKey` (never `ErrCorrupt`). Plaintext never enters `MAP_SHARED` or the OS page cache.
+**Lifetime and safety rules:**
+- **Handle lifetimes:** `*Tx`, `*Tree`, and `*Cursor` handles are valid only until their enclosing closure returns (or until `DropTree` / `DropTreeLenient` drops that tree). Using a released or dropped handle panics with `"pando: ..."`.
+- **Borrowed read-only slices (never modify):**
+  - `Tree.Get` and `Cursor.Value` return borrowed `[]byte` slices backed directly by read-only mmap pages, shared plaintext cache buffers, or live write slabs. **Never mutate the returned slice**; call `bytes.Clone` if you need to modify it or keep it past closure exit (or, inside `Update`, past the next mutation of that tree).
+  - `Cursor.Key` returns a cursor-owned read-only slice valid only until the next positioning call (`First`, `Last`, `SeekGE`, `SeekLT`, `Next`, `Prev`, `NextLogical`) or closure exit.
+- **Cursor invalidation:** Mutating a tree (`Put`, `Delete`, `DeleteRange`, `Load`) invalidates open cursors on *that* tree immediately (`ErrCursorInvalidated`), while leaving cursors on *other* trees in the same `Tx` valid.
+- **Transaction poisoning:** Returning a non-nil error from your closure rolls back the transaction. In addition, if any mutating operation fails mid-flight (unlike pre-flight checks such as `ErrTreeExists`, `ErrTreeNotFound`, `ErrOutOfScope`, `ErrReadOnly`, or invalid `TreeConfig`), `Tx` is poisoned as abort-only and rolls back even if your closure returns `nil`.
 
-### Maintenance and Integrity Verification
+### 3. Cursors, Prefixes, Half-Open Ranges, and Predecessor Seeks
 
-`pando` reclaims retired space automatically into new allocations via its retired-page log. To shrink file size, coalesce fragmented free space, or verify on-disk integrity, use the explicit verbs or enable the background loop via `Options.Maintenance`:
+`Cursor` supports unrestricted, prefix-bounded (`SetPrefix`), and half-open `[lo, hi)` range-bounded (`SetBounds`) traversal in both forward and reverse directions with **zero heap allocations** on warm cursors. Always check `c.Err()` after any cursor loop to distinguish normal exhaustion from corruption or invalidation errors.
 
-- **`DB.Scrub(ctx)`:** Re-verifies every reachable page digest / AEAD tag and structure, bypassing verification caches. Walks the entire store to populate `rep.Faults` with every reachable fault, and returns a non-nil error wrapping `ErrCorrupt` whenever `len(rep.Faults) > 0` (only a clean scrub returns `(rep, nil)`).
-- **`DB.CompactStep(ctx, budget)`:** Relocates live 4 KiB units off the file's tail into reclaimed lower space and drains/checkpoints across follow-up steps so the file's allocation frontier can shrink. Call repeatedly while `rep.Moved > 0` or `rep.Released` advances (or enable `Options.Maintenance`).
-- **`DB.DefragStep(ctx, budget)`:** Advances incremental free-space defragmentation by one bounded slice to coalesce fragmented units into contiguous multi-unit runs.
-- **`DB.SweepLeaked(ctx)`:** Reclaims units orphaned by `DropTreeLenient` or quarantined retired-page-log recovery.
+```go
+err := db.View(func(tx *pando.Tx) error {
+	tr, err := tx.Tree("events")
+	if err != nil {
+		return err
+	}
+	c := tr.Cursor()
 
-### Error Handling
+	// 1. Prefix scan (forward or reverse) without manual bytes.HasPrefix boilerplate.
+	c.SetPrefix([]byte("tenant:42/"))
+	for ok := c.First(); ok; ok = c.Next() {
+		v, err := c.Value()
+		if err != nil {
+			return err
+		}
+		fmt.Printf("%s -> %s\n", c.Key(), v)
+	}
+	if err := c.Err(); err != nil {
+		return err
+	}
+
+	// 2. Half-open [lo, hi) range scan in reverse order, reusing the same cursor.
+	c.SetBounds([]byte("tenant:42/2026-01"), []byte("tenant:42/2026-04"))
+	for ok := c.Last(); ok; ok = c.Prev() {
+		fmt.Printf("rev: %s\n", c.Key())
+	}
+	if err := c.Err(); err != nil {
+		return err
+	}
+
+	// 3. Keyset pagination inside [lo, hi): resume strictly after lastSeenKey.
+	resumeAfter := append(bytes.Clone(lastSeenKey), 0x00)
+	for n := 0; n < pageSize && (n == 0 && c.SeekGE(resumeAfter) || n > 0 && c.Next()); n++ {
+		fmt.Printf("page item: %s\n", c.Key())
+	}
+	if err := c.Err(); err != nil {
+		return err
+	}
+
+	// 4. Unbounded strict-predecessor lookup: greatest key < probe.
+	c.SetBounds(nil, nil) // clear key bounds
+	if c.SeekLT([]byte("tenant:42/2026-03-15")) {
+		fmt.Printf("preceding checkpoint: %s\n", c.Key())
+	}
+	return c.Err()
+})
+```
+
+### 4. Bulk Loading, Range Deletion, and Span Estimation
+
+- **`Tree.Load`:** Replaces all entries in a tree bottom-up from a strictly ascending stream (`ErrUnsorted` if out-of-order or duplicate), packing leaves and branches densely without per-key split churn.
+- **`Tree.DeleteRange(lo, hi)`:** Drops entire interior subtrees inside half-open `[lo, hi)` in O(log N + boundary) without visiting every deleted leaf entry. Pair with `pando.PrefixEnd(prefix)` to delete an entire prefix.
+- **`Tree.EstimateSpan(lo, hi)`:** Estimates the fraction `[0.0, 1.0]` of the tree's keyspace covered by `[lo, hi)` from interior branch fanout and leaf restart positions without decoding leaf entries — useful for query planners choosing between an index scan and a filter.
+
+```go
+// Bottom-up sorted bulk load.
+err := db.Update(ctx, func(tx *pando.Tx) error {
+	tr, err := tx.Tree("events")
+	if err != nil {
+		return err
+	}
+	i := 0
+	return tr.Load(func() (key, val []byte, ok bool, err error) {
+		if i >= len(sortedRows) {
+			return nil, nil, false, nil
+		}
+		row := sortedRows[i]
+		i++
+		return row.Key, row.Val, true, nil
+	})
+})
+
+// Estimate prefix selectivity before deleting an entire prefix range.
+pfx := []byte("tenant:expired/")
+end := pando.PrefixEnd(pfx)
+
+err = db.View(func(tx *pando.Tx) error {
+	tr, err := tx.Tree("events")
+	if err != nil {
+		return err
+	}
+	frac, err := tr.EstimateSpan(pfx, end)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("prefix covers ~%.1f%% of tree\n", frac*100)
+	return nil
+})
+
+err = db.Update(ctx, func(tx *pando.Tx) error {
+	tr, err := tx.Tree("events")
+	if err != nil {
+		return err
+	}
+	return tr.DeleteRange(pfx, end)
+})
+```
+
+### 5. Per-Tree Storage Layout Tuning (`TreeConfig`)
+
+Each tree's physical layout is chosen at `CreateTree` time and persisted in the catalog (inspectable via `Tree.Config()`):
+
+```go
+err := db.Update(ctx, func(tx *pando.Tx) error {
+	// 1. Point-read latency floor (default zero value):
+	//    4 KiB interleaved leaves + plain branches.
+	if _, err := tx.CreateTree("sessions", pando.TreeConfig{}); err != nil {
+		return err
+	}
+
+	// 2. High-density prefix/range-scan index (e.g. DNS, time-series, paths):
+	//    Segregated key/value regions + shared-prefix 4-byte-head branches + 16 KiB nodes.
+	if _, err := tx.CreateTree("paths", pando.TreeConfig{
+		Leaf:        pando.LeafSegregated,
+		Branch:      pando.BranchSegregated,
+		NodeSize:    pando.Node16KiB,
+		GroupTarget: 32,
+	}); err != nil {
+		return err
+	}
+
+	// 3. Write-heavy random ingestion (B-epsilon buffered branches):
+	//    Amortizes scattered small Puts/Deletes in interior branch buffers + sidecar chains,
+	//    using BufferFence to skip in-page buffer searches on out-of-range point lookups.
+	//    (For sidecar-free in-page buffers with SidecarDepth: 0, set Drain: pando.DrainFullest
+	//    to flush only the hottest child band.)
+	_, err := tx.CreateTree("ingest", pando.TreeConfig{
+		Leaf:         pando.LeafSegregated,
+		Branch:       pando.BranchBuffered,
+		BufferFence:  true,
+		SidecarDepth: 2,
+		NodeSize:     pando.Node16KiB,
+	})
+	return err
+})
+```
+
+### 6. Versioned & MVCC Keys (`SuffixWidth`, `SetSuffixBounds`, `NextLogical`)
+
+Setting `TreeConfig.SuffixWidth` (for example, `8` bytes for a `uint64` timestamp or HLC) teaches `pando` that keys of equal length sharing their leading `len(key) - SuffixWidth` bytes are versions of the same logical key, and stamps per-page `[minSuffix, maxSuffix]` summaries onto every leaf and branch header:
+
+- Encode timestamps bitwise-inverted (`^ts` in big-endian) so the **newest** version of each logical key sorts first.
+- `c.SetSuffixBounds(minSfx, maxSfx)` prunes entire subtrees whose `[minSuffix, maxSuffix]` interval is disjoint from `[minSfx, maxSfx]`, and composes orthogonally with `c.SetPrefix` and `c.SetBounds`.
+- `c.NextLogical()` jumps directly past older versions of the current logical key to the next logical key's newest visible version.
+
+```go
+encodeMVCC := func(logical []byte, ts uint64) []byte {
+	k := make([]byte, len(logical)+8)
+	copy(k, logical)
+	binary.BigEndian.PutUint64(k[len(logical):], ^ts)
+	return k
+}
+encodeSfx := func(ts uint64) []byte {
+	var b [8]byte
+	binary.BigEndian.PutUint64(b[:], ^ts)
+	return b[:]
+}
+
+// Point-in-time prefix query as of snapshotTS = 150:
+// - SetPrefix restricts logical keys to "acct:9/"
+// - SetSuffixBounds(encodeSfx(150), nil) restricts versions to ts <= 150 (inverted suffix >= ^150)
+// - NextLogical emits only the newest visible version (ts <= 150) per logical key.
+err := db.View(func(tx *pando.Tx) error {
+	tr, err := tx.Tree("mvcc_accounts")
+	if err != nil {
+		return err
+	}
+	c := tr.Cursor()
+	c.SetPrefix([]byte("acct:9/"))
+	c.SetSuffixBounds(encodeSfx(150), nil)
+	for ok := c.First(); ok; ok = c.NextLogical() {
+		raw := c.Key()
+		logical := raw[:len(raw)-8]
+		ts := ^binary.BigEndian.Uint64(raw[len(raw)-8:])
+		val, err := c.Value()
+		if err != nil {
+			return err
+		}
+		fmt.Printf("%s @ ts=%d -> %s\n", logical, ts, val)
+	}
+	return c.Err()
+})
+```
+
+### 7. Durability Modes, Pinned Snapshots, and Online Backups
+
+- **Every-commit (default, `Options.Anchored: false`):** Every non-empty commit batch runs a data sync barrier, writes the alternating meta slot, and syncs the slot before `Update` returns.
+- **Anchored (`Options.Anchored: true`):** `Update` publishes batches in memory with zero per-commit `fsync` barriers; `db.Checkpoint(ctx)` (and `db.Close()`) flushes all commits since the last anchor in one barrier pair. Crashes recover cleanly to the last durable anchor with zero corruption.
+- **Long-lived `Snapshot` & `Snapshot.CloneTo`:** `db.Snapshot()` pins a point-in-time committed state across arbitrary goroutines and time windows without blocking writers, and `snap.CloneTo(ctx, dstPath)` writes a verified, sparse standalone backup file online. Remember to `snap.Close()` before `db.Close()`.
+
+```go
+// Anchored ingestion + explicit durable checkpoint.
+db, err := pando.OpenOrCreate("ingest.pando", pando.Options{Anchored: true}, initFn)
+if err != nil {
+	return err
+}
+defer db.Close()
+
+for _, batch := range batches {
+	if err := applyBatch(ctx, db, batch); err != nil {
+		return err
+	}
+}
+if err := db.Checkpoint(ctx); err != nil {
+	return err
+}
+
+// Pin a point-in-time snapshot for consistent multi-query reads and online backup.
+snap, err := db.Snapshot()
+if err != nil {
+	return err
+}
+defer snap.Close()
+
+if err := snap.View(func(tx *pando.Tx) error {
+	fmt.Printf("pinned commit seq = %d\n", tx.Seq())
+	return nil
+}); err != nil {
+	return err
+}
+
+// Online backup while live writes continue on db.
+if err := snap.CloneTo(ctx, "backups/ingest-snapshot.pando"); err != nil {
+	return err
+}
+```
+
+### 8. Cross-Process Sharing and Commit Wakeups (`WaitCommit`)
+
+When multiple local OS processes share one database file, open **every** participating process with `Options.CrossProcess: &pando.CrossProcessOptions{}` (requires `Anchored: false`; do not mix `Options.ReadOnly` with `CrossProcess`). Any process can run `Update` (serialized across processes via a disposable `<path>.lock` sidecar) while up to `MaxReaders` concurrent `View`/`Snapshot` readers run without blocking writers.
+
+Pair `Tx.Seq()` with `DB.WaitCommit(ctx, afterSeq)` (supported in both single-process and `CrossProcess` modes; uses `FUTEX_WAIT` on Linux when cross-process) to wake followers immediately without polling loops:
+
+```go
+db, err := pando.OpenOrCreate("shared.pando", pando.Options{
+	CrossProcess: &pando.CrossProcessOptions{MaxReaders: 1024},
+}, func(tx *pando.Tx) error {
+	_, err := tx.CreateTree("jobs", pando.TreeConfig{})
+	return err
+})
+if err != nil {
+	return err
+}
+defer db.Close()
+
+// Reactive follower loop: wake immediately whenever any process commits a new sequence.
+var seenSeq uint64
+for {
+	nextSeq, err := db.WaitCommit(ctx, seenSeq)
+	if err != nil {
+		return err // ctx.Err(), pando.ErrClosed, or pando.ErrFaulted
+	}
+	if err := db.View(func(tx *pando.Tx) error {
+		seenSeq = tx.Seq()
+		// Read latest state at seenSeq (>= nextSeq)...
+		return nil
+	}); err != nil {
+		return err
+	}
+}
+```
+
+### 9. Encryption-at-Rest (`XAES-256-GCM`)
+
+Set `Options.EncryptionKey` to a 32-byte key to encrypt all meta slots, tree frames, sidecars, retired-page-log segments, and overflow runs with C2SP `XAES-256-GCM` (with key commitment and per-commit fresh nonces):
+
+```go
+key := make([]byte, 32)
+if _, err := rand.Read(key); err != nil {
+	return err
+}
+
+db, err := pando.OpenOrCreate("vault.pando", pando.Options{
+	EncryptionKey: key,
+}, func(tx *pando.Tx) error {
+	_, err := tx.CreateTree("secrets", pando.TreeConfig{})
+	return err
+})
+```
+
+Opening an encrypted store without its matching key (or an unencrypted store with a key, or a key with `len != 32`) fails immediately at `Open` with `pando.ErrInvalidKey` (never `ErrCorrupt`). Plaintext never enters `MAP_SHARED` or the OS page cache.
+
+### 10. Online Maintenance, Scrubbing, and Telemetry (`Stats`)
+
+`pando` reuses retired 4 KiB units automatically via its retired-page log. To verify every reachable page on disk, shrink the file's tail frontier after large deletes, coalesce fragmented free space, or reclaim units skipped by `DropTreeLenient`, either enable the background scheduler via `Options.Maintenance` or drive the bounded verbs explicitly:
+
+```go
+// Option A: Engine-managed background maintenance loop.
+db, err := pando.OpenOrCreate("service.pando", pando.Options{
+	Maintenance: &pando.MaintenanceOptions{
+		Interval:      30 * time.Second,
+		CompactBudget: 256, // 256 x 4 KiB = 1 MiB relocation budget per tick
+		ScrubEvery:    120, // full integrity scrub every 120 ticks (~1 hour)
+	},
+}, nil)
+
+// Option B: Explicit on-demand verification, leak sweep, compaction, and telemetry.
+rep, err := db.Scrub(ctx)
+if err != nil {
+	// errors.Is(err, pando.ErrCorrupt); inspect rep.Faults for every damaged unit.
+	return err
+}
+
+if _, err := db.SweepLeaked(ctx); err != nil {
+	return err
+}
+
+// Step tail compaction while live tail units move or the allocation frontier lowers.
+prevReleased := db.Stats().ReleasedUnits
+for {
+	crep, err := db.CompactStep(ctx, 512)
+	if err != nil {
+		return err
+	}
+	if crep.Moved == 0 && crep.Released == prevReleased {
+		break
+	}
+	prevReleased = crep.Released
+}
+
+if _, err := db.DefragStep(ctx, 512); err != nil {
+	return err
+}
+
+st := db.Stats()
+wp := db.WritePressure() // zero-lock, zero-alloc admission gauge
+fmt.Printf("commits=%d frontier=%dKiB backlog=%d/%d\n",
+	st.Commits, st.FrontierUnits*4, wp.Backlog, wp.Slots)
+```
+
+## Error Handling
 
 Match all sentinel errors with `errors.Is`:
 

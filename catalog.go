@@ -94,16 +94,19 @@ type TreeConfig struct {
 	// BranchSegregated, or B-epsilon BranchBuffered).
 	Branch BranchLayout
 
-	// BufferFence enables prefix-fenced flushing on BranchBuffered trees.
-	// Setting BufferFence to true is rejected by CreateTree unless
-	// Branch == BranchBuffered.
+	// BufferFence stores a 50-byte [min, max] key-prefix fence on each
+	// BranchBuffered node to skip in-page buffer searches for point lookups
+	// outside the buffered prefix range. Setting BufferFence to true is
+	// rejected by CreateTree unless Branch == BranchBuffered.
 	BufferFence bool
 	// SidecarDepth sets the maximum sidecar buffer chain depth (0..255) per
 	// buffered branch before draining to children. Non-zero values are
 	// rejected by CreateTree unless Branch == BranchBuffered.
 	SidecarDepth uint8
 	// Drain selects how a full BranchBuffered message buffer flushes to
-	// children (DrainFull or DrainFullest). Non-zero values (DrainFullest) are
+	// children (DrainFull or DrainFullest). DrainFullest flushes only the
+	// fullest child band on sidecar-free in-page buffers (branches with a
+	// linked sidecar always flush in full). Non-zero values (DrainFullest) are
 	// rejected by CreateTree unless Branch == BranchBuffered.
 	Drain DrainPolicy
 
