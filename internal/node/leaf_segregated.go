@@ -235,21 +235,35 @@ func segCmpRestartTail(p []byte, off, lo, lim int, tail []byte, tc TailCompare) 
 func segSeekTail(page []byte, cs, nR, lim, headsBase int, tail []byte, tc TailCompare) (int, bool) {
 	probeHead := head4(tail)
 	heads := page[headsBase : headsBase+head4Size*nR]
-	lo, hi, j := 0, nR-1, -1
+	ub := upperBoundHead4(heads, probeHead)
+	if ub == 0 {
+		return -1, true
+	}
+	if getHead4At(heads, ub-1) < probeHead {
+		return ub - 1, true
+	}
+	if ub == 1 || getHead4At(heads, ub-2) < probeHead {
+		cc, ok := segCmpRestartTail(page, segRestartOff(page, lim, ub-1), cs, lim, tail, tc)
+		if !ok {
+			return 0, false
+		}
+		if cc <= 0 {
+			return ub - 1, true
+		}
+		return ub - 2, true
+	}
+	j := -1
+	lo, hi := 0, ub-1
 	for lo <= hi {
 		m := int(uint(lo+hi) >> 1)
-		hm := getHead4(heads[head4Size*m:])
-		var cc int
-		if hm < probeHead {
-			cc = -1
-		} else if hm > probeHead {
-			cc = 1
-		} else {
-			var ok bool
-			cc, ok = segCmpRestartTail(page, segRestartOff(page, lim, m), cs, lim, tail, tc)
-			if !ok {
-				return 0, false
-			}
+		if getHead4At(heads, m) < probeHead {
+			j = m
+			lo = m + 1
+			continue
+		}
+		cc, ok := segCmpRestartTail(page, segRestartOff(page, lim, m), cs, lim, tail, tc)
+		if !ok {
+			return 0, false
 		}
 		if cc <= 0 {
 			j = m

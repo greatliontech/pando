@@ -214,6 +214,46 @@ func getHead4(src []byte) uint32 {
 	return le.Uint32(src)
 }
 
+func getHead4At(heads []byte, idx int) uint32 {
+	return le.Uint32(heads[idx*4 : idx*4+4])
+}
+
+// lowerBoundHead4 returns the smallest index i in [0, len(heads)/4) with
+// head[i] >= pt, or len(heads)/4 if all heads are < pt. Marked noinline so
+// the hot binary-search loop runs frameless in registers without spilling
+// the caller's page-directory state on every iteration.
+//
+//go:noinline
+func lowerBoundHead4(heads []byte, pt uint32) int {
+	lo, hi := 0, len(heads)>>2
+	for lo < hi {
+		m := (lo + hi) >> 1
+		if le.Uint32(heads[m*4:m*4+4]) < pt {
+			lo = m + 1
+		} else {
+			hi = m
+		}
+	}
+	return lo
+}
+
+// upperBoundHead4 returns the smallest index i in [0, len(heads)/4) with
+// head[i] > pt, or len(heads)/4 if all heads are <= pt.
+//
+//go:noinline
+func upperBoundHead4(heads []byte, pt uint32) int {
+	lo, hi := 0, len(heads)>>2
+	for lo < hi {
+		m := (lo + hi) >> 1
+		if le.Uint32(heads[m*4:m*4+4]) <= pt {
+			lo = m + 1
+		} else {
+			hi = m
+		}
+	}
+	return lo
+}
+
 // Config carries the per-tree facts every page operation needs. It is
 // plain data: one value per open tree, shared read-only across operations.
 type Config struct {

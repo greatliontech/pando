@@ -120,12 +120,18 @@ func (c *Cursor) syncMC(ok bool) bool {
 		return false
 	}
 	c.kbuf = m.key
-	c.ents = c.ents[:0]
-	e := wEnt{ko: 0, kl: len(m.key), val: m.val}
-	if m.ve != nil {
-		e.ve, e.hasVE = *m.ve, true
+	if cap(c.ents) == 0 {
+		c.ents = make([]wEnt, 1)
+	} else {
+		c.ents = c.ents[:1]
 	}
-	c.ents = append(c.ents, e)
+	ep := &c.ents[0]
+	ep.ko, ep.kl, ep.val = 0, len(m.key), m.val
+	if m.ve != nil {
+		ep.ve, ep.hasVE = *m.ve, true
+	} else {
+		ep.hasVE = false
+	}
 	c.idx = 0
 	return true
 }

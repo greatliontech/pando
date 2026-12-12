@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -502,6 +503,275 @@ func TestBufferedSidecarLeafEmptyChurnAndCollapse(t *testing.T) {
 		}
 		if foundHigh != len(highKeys) {
 			t.Fatalf("suffix-bounded cursor found %d keys in [990,1000], want %d", foundHigh, len(highKeys))
+		}
+	})
+}
+
+// TestBufferedSiblingSeparatorCarryAndZigZag exercises mergeCursor's
+// curLow/nextLow buffer-swap carry across forward, reverse, and rapid
+// Prev<->Next sibling zig-zags on BranchBuffered pages with SharedPrefix==0,
+// SharedPrefix>0, empty/short keys, and overflow KeyExt separators.
+func TestBufferedSiblingSeparatorCarryAndZigZag(t *testing.T) {
+	type kv struct {
+		k, v []byte
+	}
+	cases := []struct {
+		name    string
+		inlineT int
+		keyFn   func(i int) []byte
+		addZero bool
+	}{
+		{
+			name: "no_shared_prefix",
+			keyFn: func(i int) []byte {
+				return []byte(fmt.Sprintf("%c/item/%04d/%s", 'a'+(i%20), i, strings.Repeat("p", 32)))
+			},
+		},
+		{
+			name: "shared_prefix",
+			keyFn: func(i int) []byte {
+				return []byte(fmt.Sprintf("shared/tenant/prefix/%04d/%s", i, strings.Repeat("q", 32)))
+			},
+		},
+		{
+			name:    "empty_and_short_keys",
+			addZero: true,
+			keyFn: func(i int) []byte {
+				return []byte(fmt.Sprintf("%04d/%s", i, strings.Repeat("s", 40)))
+			},
+		},
+		{
+			name:    "overflow_separators_shared_prefix",
+			inlineT: 48,
+			keyFn: func(i int) []byte {
+				// 96-byte prefix before index forces minimal leaf-split separators > 48B (KeyExt != nil).
+				return []byte(fmt.Sprintf("ovf/%s/%04d/tail", strings.Repeat("M", 96), i))
+			},
+		},
+		{
+			name:    "overflow_separators_no_shared_prefix",
+			inlineT: 48,
+			keyFn: func(i int) []byte {
+				band := 'a' + (i / 25)
+				return []byte(fmt.Sprintf("%c/%s/%04d/tail", band, strings.Repeat("N", 96), i))
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := node.Config{
+				PageSize:    4096,
+				GroupTarget: 8,
+				InlineT:     tc.inlineT,
+				Checksums:   true,
+				BufferFence: true,
+			}
+			mp := newMemPager()
+			tr := NewWriter(cfg, node.LeafSegregated{}, node.BranchBuffered{}, 0, mp, nil)
+
+			oracleMap := make(map[string][]byte)
+			if tc.addZero {
+				oracleMap[""] = []byte("empty-base")
+				oracleMap["\x00"] = []byte("nul-base")
+			}
+			for i := 0; i < 120; i++ {
+				k := tc.keyFn(i * 2)
+				v := []byte(fmt.Sprintf("base-%03d-%s", i, strings.Repeat("v", 24)))
+				oracleMap[string(k)] = v
+			}
+
+			baseKeys := make([]string, 0, len(oracleMap))
+			for k := range oracleMap {
+				baseKeys = append(baseKeys, k)
+			}
+			slices.Sort(baseKeys)
+			idx := 0
+			if err := tr.Load(func() ([]byte, []byte, bool, error) {
+				if idx >= len(baseKeys) {
+					return nil, nil, false, nil
+				}
+				k := baseKeys[idx]
+				idx++
+				return []byte(k), oracleMap[k], true, nil
+			}); err != nil {
+				t.Fatalf("Load: %v", err)
+			}
+
+			// Inject buffered Put/overwrite/Delete messages across child boundaries
+			// while keeping total message count small enough to remain buffered in branches.
+			for i := 0; i < 24; i++ {
+				switch i % 3 {
+				case 0: // new interleaved key
+					k := tc.keyFn(i*10 + 1)
+					v := []byte(fmt.Sprintf("buf-new-%02d", i))
+					if err := tr.Put(k, v); err != nil {
+						t.Fatalf("Put new %d: %v", i, err)
+					}
+					oracleMap[string(k)] = v
+				case 1: // overwrite existing key
+					k := tc.keyFn(i * 10)
+					v := []byte(fmt.Sprintf("buf-upd-%02d", i))
+					if err := tr.Put(k, v); err != nil {
+						t.Fatalf("Put upd %d: %v", i, err)
+					}
+					oracleMap[string(k)] = v
+				case 2: // delete existing key
+					k := tc.keyFn(i * 10)
+					if _, err := tr.Delete(k); err != nil {
+						t.Fatalf("Delete %d: %v", i, err)
+					}
+					delete(oracleMap, string(k))
+				}
+			}
+
+			rootPage, err := mp.Frame(tr.Root(), cfg.FrameUnits())
+			if err != nil {
+				t.Fatalf("root Frame: %v", err)
+			}
+			if !node.SubtreeBuffered(rootPage) {
+				t.Fatal("expected root BranchBuffered page to remain SubtreeBuffered")
+			}
+
+			wantKeys := make([]string, 0, len(oracleMap))
+			for k := range oracleMap {
+				wantKeys = append(wantKeys, k)
+			}
+			slices.Sort(wantKeys)
+			want := make([]kv, len(wantKeys))
+			for i, k := range wantKeys {
+				want[i] = kv{k: []byte(k), v: oracleMap[k]}
+			}
+
+			rd := NewReader(cfg, node.LeafSegregated{}, node.BranchBuffered{}, tr.Root(), mp)
+			cur := rd.Cursor()
+
+			checkAt := func(step string, pos int, ok bool) {
+				t.Helper()
+				if !ok {
+					t.Fatalf("%s: cursor invalid at pos %d (err=%v)", step, pos, cur.Err())
+				}
+				if !bytes.Equal(cur.Key(), want[pos].k) {
+					t.Fatalf("%s: pos %d key=%q, want %q", step, pos, cur.Key(), want[pos].k)
+				}
+				v, err := cur.Value()
+				if err != nil || !bytes.Equal(v, want[pos].v) {
+					t.Fatalf("%s: pos %d val=(%q, %v), want %q", step, pos, v, err, want[pos].v)
+				}
+			}
+
+			runSweep := func() {
+				// 1. Forward zig-zag across every adjacent pair (Next -> Prev -> Next).
+				checkAt("First", 0, cur.First())
+				for i := 0; i+1 < len(want); i++ {
+					checkAt("fwd-Next1", i+1, cur.Next())
+					checkAt("fwd-Prev", i, cur.Prev())
+					checkAt("fwd-Next2", i+1, cur.Next())
+				}
+				if cur.Next() || cur.Err() != nil {
+					t.Fatalf("expected EOF after forward zig-zag, err=%v", cur.Err())
+				}
+
+				// 2. Reverse zig-zag across every adjacent pair (Prev -> Next -> Prev).
+				last := len(want) - 1
+				checkAt("Last", last, cur.Last())
+				for i := last; i > 0; i-- {
+					checkAt("rev-Prev1", i-1, cur.Prev())
+					checkAt("rev-Next", i, cur.Next())
+					checkAt("rev-Prev2", i-1, cur.Prev())
+				}
+				if cur.Prev() || cur.Err() != nil {
+					t.Fatalf("expected BOF after reverse zig-zag, err=%v", cur.Err())
+				}
+			}
+
+			runSweep()
+			if tc.inlineT == 0 {
+				if allocs := testing.AllocsPerRun(5, runSweep); allocs != 0 {
+					t.Fatalf("warm sibling zig-zag allocs = %v, want 0", allocs)
+				}
+			} else {
+				// Inject an unreadable separator extent on a clone of the reader view
+				// and verify forward sibling stepping fails cleanly with ErrCorrupt.
+				var sepPages []node.UnitID
+				_ = (node.BranchBuffered{}).SepExtentRefs(&cfg, rootPage, func(ref node.KeyExtentRef) {
+					sepPages = append(sepPages, ref.Page)
+				})
+				if len(sepPages) == 0 {
+					t.Fatal("expected at least one overflow separator KeyExt on root BranchBuffered page")
+				}
+				mp.verifyErr[sepPages[0]] = errors.New("injected separator extent rot")
+				defer delete(mp.verifyErr, sepPages[0])
+				badRd := NewReader(cfg, node.LeafSegregated{}, node.BranchBuffered{}, tr.Root(), mp)
+				badCur := badRd.Cursor()
+				for ok := badCur.First(); ok; ok = badCur.Next() {
+				}
+				if !errors.Is(badCur.Err(), ErrCorrupt) {
+					t.Fatalf("corrupt overflow separator Err() = %v, want ErrCorrupt", badCur.Err())
+				}
+			}
+		})
+	}
+
+	t.Run("unchecksummed_prev_intra_group_disorder", func(t *testing.T) {
+		cfg := node.Config{PageSize: 4096, GroupTarget: 8, Checksums: false, BufferFence: true}
+		mp := newMemPager()
+		tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, 0, mp, nil)
+		// Bulk-load enough entries to split into >= 2 leaves under BranchBuffered,
+		// then add one buffered Put so mergeCursor is active.
+		var keys []string
+		for i := 0; i < 80; i++ {
+			keys = append(keys, fmt.Sprintf("key/%04d/%s", i*2, strings.Repeat("x", 48)))
+		}
+		idx := 0
+		if err := tr.Load(func() ([]byte, []byte, bool, error) {
+			if idx >= len(keys) {
+				return nil, nil, false, nil
+			}
+			k := keys[idx]
+			idx++
+			return []byte(k), []byte("val"), true, nil
+		}); err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		if err := tr.Put([]byte("key/0001/buf"), []byte("vbuf")); err != nil {
+			t.Fatalf("Put: %v", err)
+		}
+		mp.commitAll()
+
+		// Positive control before rot: full reverse scan succeeds cleanly.
+		cleanRd := NewReader(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, tr.Root(), mp)
+		cleanCur := cleanRd.Cursor()
+		cnt := 0
+		for ok := cleanCur.Last(); ok; ok = cleanCur.Prev() {
+			cnt++
+		}
+		if cleanCur.Err() != nil || cnt != 81 {
+			t.Fatalf("clean reverse scan: cnt=%d err=%v, want 81 nil", cnt, cleanCur.Err())
+		}
+
+		// Corrupt a delta entry ("0156" -> "0150", < predecessor "0154") inside the
+		// rightmost leaf's final group on the unchecksummed arena.
+		rootPage := mp.Run(tr.Root(), 1)
+		nsep := (node.BranchBuffered{}).SepCount(&cfg, rootPage)
+		lastSep, err := (node.BranchBuffered{}).SepAt(&cfg, rootPage, nsep-1, nil)
+		if err != nil {
+			t.Fatalf("SepAt: %v", err)
+		}
+		leafRaw := mp.Run(lastSep.Ptr, 1)
+		needle := []byte("6/" + strings.Repeat("x", 48))
+		pos := bytes.LastIndex(leafRaw, needle)
+		if pos < 0 {
+			t.Fatal("failed to locate target delta key suffix in rightmost leaf")
+		}
+		leafRaw[pos] = '0' // "0156" -> "0150", breaking strict intra-group ascending order
+
+		badRd := NewReader(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, tr.Root(), mp)
+		badCur := badRd.Cursor()
+		for ok := badCur.Last(); ok; ok = badCur.Prev() {
+		}
+		if !errors.Is(badCur.Err(), ErrCorrupt) {
+			t.Fatalf("disordered group reverse scan Err() = %v, want ErrCorrupt", badCur.Err())
 		}
 	})
 }

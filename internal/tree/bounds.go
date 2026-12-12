@@ -148,6 +148,7 @@ func (c *Cursor) prepareBoundsChange() bool {
 	c.fwdRun = 0
 	if c.mc != nil {
 		c.mc.valid = false
+		c.mc.lastFromLeaf = false
 	}
 	return true
 }

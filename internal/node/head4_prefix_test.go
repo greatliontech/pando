@@ -1340,3 +1340,204 @@ func TestValidateRelocateAndUnsortedInsertGuards(t *testing.T) {
 		t.Fatalf("ivl ExtentRefs(truncated final delta) = %v, want ErrStructure", err)
 	}
 }
+
+// TestHead4BinarySearchTieRunsAndOvershoot verifies lowerBoundHead4,
+// upperBoundHead4, BranchSegregated.findIdx, and LeafSegregated.SeekGroup
+// across 0-tie, 1-tie, and multi-tie head4 runs at start/middle/end boundaries
+// plus parked TailCompare overshoot on overflow ties.
+func TestHead4BinarySearchTieRunsAndOvershoot(t *testing.T) {
+	u32Corpus := []uint32{0, 1, 2, 0x61626300, 0x61626364, 0x61626365, 0xfffffffe, 0xffffffff}
+	for n := 0; n <= 12; n++ {
+		vals := make([]uint32, n)
+		for pat := 0; pat < 5; pat++ {
+			for i := 0; i < n; i++ {
+				switch pat {
+				case 0: // strictly increasing
+					vals[i] = uint32(10 + i*4)
+				case 1: // all equal
+					vals[i] = 0x61626364
+				case 2: // 2-way ties
+					vals[i] = uint32(10 + (i/2)*4)
+				case 3: // tie block at start, middle, or end
+					if i < 3 {
+						vals[i] = 10
+					} else if i >= n-3 {
+						vals[i] = 100
+					} else {
+						vals[i] = uint32(20 + i*2)
+					}
+				case 4: // boundary extremes
+					if i < n/2 {
+						vals[i] = 0
+					} else {
+						vals[i] = 0xffffffff
+					}
+				}
+			}
+			raw := make([]byte, 4*n)
+			for i, v := range vals {
+				le.PutUint32(raw[4*i:], v)
+			}
+			probes := slices.Clone(u32Corpus)
+			for _, v := range vals {
+				probes = append(probes, v-1, v, v+1)
+			}
+			for _, pt := range probes {
+				wantLB := n
+				for i, v := range vals {
+					if v >= pt {
+						wantLB = i
+						break
+					}
+				}
+				if got := lowerBoundHead4(raw, pt); got != wantLB {
+					t.Fatalf("n=%d pat=%d lowerBoundHead4(%#x) = %d, want %d (vals=%x)", n, pat, pt, got, wantLB, vals)
+				}
+				wantUB := n
+				for i, v := range vals {
+					if v > pt {
+						wantUB = i
+						break
+					}
+				}
+				if got := upperBoundHead4(raw, pt); got != wantUB {
+					t.Fatalf("n=%d pat=%d upperBoundHead4(%#x) = %d, want %d (vals=%x)", n, pat, pt, got, wantUB, vals)
+				}
+			}
+		}
+	}
+
+	// Build keys with SharedPrefix "org/service/" followed by tie runs of
+	// length 1, 2, 3, and 8 at start, middle, and end of the key list.
+	cfg := &Config{PageSize: 4096, GroupTarget: 1, Checksums: true}
+	var keys [][]byte
+	addRun := func(head string, count int) {
+		for i := 0; i < count; i++ {
+			keys = append(keys, []byte(fmt.Sprintf("org/service/%s/%02d", head, i*2+1)))
+		}
+	}
+	addRun("aaaa", 3) // start multi-tie
+	addRun("bbbb", 1) // 1-tie
+	addRun("cccc", 8) // middle multi-tie
+	addRun("dddd", 1) // 1-tie
+	addRun("eeee", 2) // 2-tie
+	addRun("ffff", 4) // end multi-tie
+
+	var es []Entry
+	var seps []Sep
+	for i, k := range keys {
+		es = append(es, Entry{Key: k, Val: []byte{byte(i)}})
+		seps = append(seps, Sep{Key: k, Ptr: UnitID(200 + i)})
+	}
+	ls := LeafSegregated{}
+	bs := BranchSegregated{}
+	leafPage := make([]byte, cfg.PageSize)
+	branchPage := make([]byte, cfg.PageSize)
+	if got := ls.Build(cfg, leafPage, es); got != len(es) {
+		t.Fatalf("leaf Build = %d, want %d", got, len(es))
+	}
+	if got := bs.Build(cfg, branchPage, seps, 199); got != len(seps) {
+		t.Fatalf("branch Build = %d, want %d", got, len(seps))
+	}
+
+	var probes [][]byte
+	for _, head := range []string{"0000", "aaaa", "aaab", "bbbb", "bbbc", "cccc", "dddd", "eeee", "ffff", "zzzz"} {
+		probes = append(probes,
+			[]byte("org/service/"+head),
+			[]byte("org/service/"+head+"/00"),
+			[]byte("org/service/"+head+"/01"),
+			[]byte("org/service/"+head+"/02"),
+			[]byte("org/service/"+head+"/07"),
+			[]byte("org/service/"+head+"/08"),
+			[]byte("org/service/"+head+"/99"),
+		)
+	}
+	var kb []byte
+	for _, q := range probes {
+		wantGroup := -1
+		wantExact := -1
+		for i, k := range keys {
+			c := bytes.Compare(k, q)
+			if c <= 0 {
+				wantGroup = i
+			}
+			if c == 0 {
+				wantExact = i
+			}
+		}
+		gotG, err := ls.SeekGroup(cfg, leafPage, q, nil)
+		if err != nil || gotG != wantGroup {
+			t.Fatalf("SeekGroup(%q) = (%d, %v), want %d", q, gotG, err, wantGroup)
+		}
+		v, _, _, found, err := ls.Search(cfg, leafPage, q, &kb, nil)
+		if err != nil || found != (wantExact >= 0) || (found && int(v[0]) != wantExact) {
+			t.Fatalf("Search(%q) = (%v, %v, %v), want exact=%d", q, v, found, err, wantExact)
+		}
+		gotIdx, gotPtr, err := bs.DescendIdx(cfg, branchPage, q, nil)
+		wantPtr := UnitID(199)
+		if wantGroup >= 0 {
+			wantPtr = UnitID(200 + wantGroup)
+		}
+		if err != nil || gotIdx != wantGroup || gotPtr != wantPtr {
+			t.Fatalf("DescendIdx(%q) = (%d, %d, %v), want (%d, %d)", q, gotIdx, gotPtr, err, wantGroup, wantPtr)
+		}
+	}
+
+	// Parked TailCompare tie (tc returning 0 on unreadable overflow extent)
+	// across both 1-tie and multi-tie overflow runs must never undershoot.
+	ovfCfg := &Config{PageSize: 4096, GroupTarget: 1, InlineT: 32, Checksums: true}
+	store := extStore{}
+	var ovfEs []Entry
+	var ovfSeps []Sep
+	var ovfKeys [][]byte
+	for i := 0; i < 4; i++ {
+		// Resident 32B prefix identical across i=1,2,3 (3-tie run), differing only in extent tail.
+		tag := "B"
+		if i == 0 {
+			tag = "A"
+		}
+		k := append([]byte("pfx/"+tag+"/"), bytes.Repeat([]byte{'X'}, 30)...)
+		k = append(k, byte('0'+i*2))
+		ovfKeys = append(ovfKeys, k)
+		e := store.addKey(ovfCfg, k, []byte{byte(i)}, UnitID(10+i))
+		ovfEs = append(ovfEs, e)
+		ovfSeps = append(ovfSeps, Sep{Key: e.Key, KeyExt: e.KeyExt, Ptr: UnitID(50 + i)})
+	}
+	ovfLeaf := make([]byte, ovfCfg.PageSize)
+	ovfBranch := make([]byte, ovfCfg.PageSize)
+	if got := ls.Build(ovfCfg, ovfLeaf, ovfEs); got != len(ovfEs) {
+		t.Fatalf("ovfLeaf Build = %d", got)
+	}
+	if got := bs.Build(ovfCfg, ovfBranch, ovfSeps, 49); got != len(ovfSeps) {
+		t.Fatalf("ovfBranch Build = %d", got)
+	}
+	parkedZeroTC := func(KeyExtentRef, []byte) int { return 0 }
+	for i, k := range ovfKeys {
+		// Under conservative tie (0), SeekGroup must never undershoot the covering group.
+		g, err := ls.SeekGroup(ovfCfg, ovfLeaf, k, parkedZeroTC)
+		if err != nil || g < i {
+			t.Fatalf("parked tie SeekGroup(%d) = (%d, %v), want >= %d", i, g, err, i)
+		}
+		// For DescendIdx, corrupting any single overflow separator badIdx either
+		// invokes TailCompare on badIdx (so Tree.checkTC surfaces the parked fault)
+		// or routes to the exact true separator index i without touching badIdx.
+		for badIdx := range ovfSeps {
+			badPage := ovfSeps[badIdx].KeyExt.Page
+			parked := false
+			singleBadTC := func(ref KeyExtentRef, tail []byte) int {
+				if ref.Page == badPage {
+					parked = true
+					return 0
+				}
+				return store.tc(ref, tail)
+			}
+			idx, _, err := bs.DescendIdx(ovfCfg, ovfBranch, k, singleBadTC)
+			if err != nil {
+				t.Fatalf("singleBadTC(bad=%d) DescendIdx(%d) err = %v", badIdx, i, err)
+			}
+			if !parked && idx != i {
+				t.Fatalf("singleBadTC(bad=%d) DescendIdx(%d) = %d without parking", badIdx, i, idx)
+			}
+		}
+	}
+}

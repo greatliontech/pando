@@ -293,15 +293,27 @@ func (l BranchSegregated) findIdx(c *Config, page []byte, n, dirBase, hb, heapEn
 	bs := branchStart(c)
 	heads := page[bs : bs+head4Size*n]
 	pt := head4(t)
-	lo, hi := 0, n-1
+	lo := lowerBoundHead4(heads, pt)
+	if lo == n || getHead4At(heads, lo) != pt {
+		return lo, false, nil
+	}
+	if lo+1 == n || getHead4At(heads, lo+1) != pt {
+		cc, ok := segbCmpAt(page, dirBase, lo, hb, heapEnd, t, tc)
+		if !ok {
+			return 0, false, errSegbSpan
+		}
+		if cc == 0 {
+			return lo, true, nil
+		}
+		if cc < 0 {
+			return lo + 1, false, nil
+		}
+		return lo, false, nil
+	}
+	hi := n - 1
 	for lo <= hi {
 		m := int(uint(lo+hi) >> 1)
-		h := getHead4(heads[head4Size*m:])
-		if h < pt {
-			lo = m + 1
-			continue
-		}
-		if h > pt {
+		if getHead4At(heads, m) > pt {
 			hi = m - 1
 			continue
 		}
