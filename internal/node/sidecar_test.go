@@ -752,6 +752,27 @@ func TestSidecarAt(t *testing.T) {
 			t.Fatalf("SidecarAt(%d) = (%+v, %v), want (%+v, nil)", i, got, err, w)
 		}
 	}
+	for _, tc := range []struct {
+		key string
+		pos int
+	}{{"", 0}, {"k-aaa", 0}, {"k-aaz", 1}, {"k-bbb", 1}, {"k-bbb\x00", 3}} {
+		if got, err := SidecarLowerBound(cfg, side, n, []byte(tc.key), nil); err != nil || got != tc.pos {
+			t.Fatalf("lower bound %q = %d, %v; want %d", tc.key, got, err, tc.pos)
+		}
+	}
+	if _, err := SidecarLowerBound(cfg, side, n+1, nil, nil); !errors.Is(err, ErrStructure) {
+		t.Fatalf("changed count: %v", err)
+	}
+	const rejected StructError = "rejected middle slot"
+	check := func(m Msg) error {
+		if string(m.Val) == "v1" {
+			return rejected
+		}
+		return nil
+	}
+	if _, err := SidecarLowerBound(cfg, side, n, []byte("k-aaa"), check); err != rejected {
+		t.Fatalf("skipped validation on a non-result probe: %v", err)
+	}
 	for _, badIdx := range []int{-1, len(want)} {
 		if _, err := SidecarAt(cfg, side, badIdx); !errors.Is(err, ErrStructure) {
 			t.Fatalf("SidecarAt(%d) = %v, want ErrStructure", badIdx, err)
@@ -770,5 +791,10 @@ func TestSidecarAt(t *testing.T) {
 	le.PutUint16(corruptOff[hi-6:], 0xFFFF)
 	if _, err := SidecarAt(cfg, corruptOff, 0); !errors.Is(err, ErrStructure) {
 		t.Fatalf("SidecarAt(corrupt offset) = %v, want ErrStructure", err)
+	}
+	var detail StructError
+	if _, err := SidecarLowerBound(cfg, corruptOff, n, nil, nil); !errors.Is(err, ErrStructure) ||
+		!errors.As(err, &detail) || detail == "" {
+		t.Fatalf("SidecarLowerBound(corrupt offset) = %v, want a structural diagnosis", err)
 	}
 }

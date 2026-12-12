@@ -61,11 +61,10 @@ type msgStream struct {
 	prevEq int // scratch equal-range start during reverse step
 	run    runView
 	// Cache the decoded heads on either side of the split.
-	cur       node.Msg
-	curAt     int // mi value cur decodes; -1 = invalid
-	prev      node.Msg
-	prevAt    int // mi-1 value prev decodes; -1 = invalid
-	prevOrdAt int // mi value whose (mi-2, mi-1) order was verified; -1 = none
+	cur    node.Msg
+	curAt  int // mi value cur decodes; -1 = invalid
+	prev   node.Msg
+	prevAt int // split mi for which prev decodes mi-1; -1 = invalid
 }
 
 type mergeCursor struct {
@@ -74,10 +73,10 @@ type mergeCursor struct {
 
 	lv   []mLevel
 	runs []msgStream
-	// Only consuming a message, changing direction, repositioning or
-	// changing the set of runs invalidates a cached message minimum.
-	// Leaf-only steps can compare against it directly.
-	minRun   int
+	// headRun names the forward minimum when minKnown or the reverse
+	// maximum after a reverse leaf emission (lastFromLeaf). Leaf-only
+	// steps can compare against that head without re-scanning the runs.
+	headRun  int
 	minKnown bool
 	ents     []wEnt
 	earena   []byte // key arena for ents, reset per decode
@@ -207,7 +206,7 @@ func (m *mergeCursor) truncate(depth int) {
 func (m *mergeCursor) addRun(v runView) {
 	if v.n != 0 {
 		m.minKnown = false
-		m.runs = append(m.runs, msgStream{run: v, curAt: -1, prevAt: -1, prevOrdAt: -1})
+		m.runs = append(m.runs, msgStream{run: v, curAt: -1, prevAt: -1})
 	}
 }
 
@@ -495,6 +494,15 @@ func (m *mergeCursor) seekMsgs(bound []byte) bool {
 			return false
 		}
 		m.minKnown = false
+		if bound != nil && s.run.side {
+			idx, err := node.SidecarLowerBound(&m.t.cfg, s.run.page, s.run.n, bound, validateMsg)
+			if err != nil {
+				m.fail(m.t.verdict(s.run.id, err))
+				return false
+			}
+			s.mi = idx
+			continue
+		}
 		lo, hi := 0, s.run.Len()
 		for bound != nil && lo < hi {
 			mid := int(uint(lo+hi) >> 1)
@@ -517,7 +525,7 @@ func (m *mergeCursor) seekMsgs(bound []byte) bool {
 // minimum finds the newest run at the smallest pending key. The first
 // run wins ties. A cached index stays valid across leaf-only steps.
 func (m *mergeCursor) minimum() bool {
-	m.minRun = -1
+	m.headRun = -1
 	for i := range m.runs {
 		s := &m.runs[i]
 		if s.mi == s.run.n {
@@ -527,8 +535,8 @@ func (m *mergeCursor) minimum() bool {
 		if !ok {
 			return false
 		}
-		if m.minRun < 0 || bytes.Compare(msg.Key, m.runs[m.minRun].cur.Key) < 0 {
-			m.minRun = i
+		if m.headRun < 0 || bytes.Compare(msg.Key, m.runs[m.headRun].cur.Key) < 0 {
+			m.headRun = i
 		}
 	}
 	m.minKnown = true
@@ -776,7 +784,7 @@ func (m *mergeCursor) stepForward() bool {
 			return false
 		}
 		winner := -1
-		if i := m.minRun; i >= 0 {
+		if i := m.headRun; i >= 0 {
 			k := m.runs[i].cur.Key
 			if !haveCand || bytes.Compare(k, cand) <= 0 {
 				cand, winner, haveCand = k, i, true
@@ -1037,9 +1045,48 @@ func (m *mergeCursor) verifyPrevGroup(lowF []byte, checkNext bool) bool {
 	return true
 }
 
+// maximum finds the newest run at the largest eligible key below bound.
+// As in minimum, an earlier run wins ties. Retreating the split leaves
+// the prior position available to a subsequent forward step.
+func (m *mergeCursor) maximum(bound []byte) bool {
+	m.headRun = -1
+	for i := range m.runs {
+		s := &m.runs[i]
+		for s.mi > 0 {
+			pm, ok := m.prevMsg(s)
+			if !ok {
+				return false
+			}
+			if bound != nil && bytes.Compare(pm.Key, bound) >= 0 {
+				s.mi--
+				continue
+			}
+			if s.mi > 1 {
+				prev, ok := m.msgAt(s, s.mi-2)
+				if !ok {
+					return false
+				}
+				if bytes.Compare(prev.Key, pm.Key) > 0 {
+					m.fail(errCorruptSeekOrder)
+					return false
+				}
+			}
+			if m.sfxActive() && !m.sfx.matchKey(m.t.cfg.SuffixWidth, pm.Key) {
+				s.mi--
+				continue
+			}
+			if m.headRun < 0 || bytes.Compare(pm.Key, m.runs[m.headRun].prev.Key) > 0 {
+				m.headRun = i
+			}
+			break
+		}
+	}
+	return true
+}
+
 // stepPrevInLeaf steps backward strictly below origBound across groups,
 // sibling subtrees, and suffix-pruned subtrees,
-// keeping lv.mi and m.li positioned just past the emitted key so
+// keeping each run and the leaf positioned just past the emitted key so
 // subsequent Prev() and Next() calls remain incremental.
 func (m *mergeCursor) stepPrevInLeaf(origBound []byte) bool {
 	m.minKnown = false
@@ -1062,7 +1109,7 @@ func (m *mergeCursor) stepPrevInLeaf(origBound []byte) bool {
 	w := m.t.cfg.SuffixWidth
 	bound := origBound
 	boundIsOrig := true
-	wasLeafAtEntry := wasLeaf
+	reuseMax := wasLeaf
 	crossedGrp := false
 	for {
 		if !m.live() {
@@ -1112,40 +1159,14 @@ func (m *mergeCursor) stepPrevInLeaf(origBound []byte) bool {
 			cand = m.entKey(m.li - 1)
 		}
 		winner := -1
-		skipMsgBound := wasLeafAtEntry && boundIsOrig
-		for i := range m.runs {
-			lv := &m.runs[i]
-			for lv.mi > 0 {
-				pm, ok := m.prevMsg(lv)
-				if !ok {
-					return false
-				}
-				if !skipMsgBound && bound != nil && bytes.Compare(pm.Key, bound) >= 0 {
-					lv.mi--
-					continue
-				}
-				if lv.mi > 1 && lv.prevOrdAt != lv.mi {
-					prev2, ok2 := m.msgAt(lv, lv.mi-2)
-					if !ok2 {
-						return false
-					}
-					if bytes.Compare(prev2.Key, pm.Key) > 0 {
-						m.fail(errCorruptSeekOrder)
-						return false
-					}
-					lv.prevOrdAt = lv.mi
-				}
-				if sfxOn && !m.sfx.matchKey(w, pm.Key) {
-					lv.mi--
-					continue
-				}
-				switch {
-				case !haveCand || bytes.Compare(pm.Key, cand) > 0:
-					cand, winner, haveCand = pm.Key, i, true
-				case bytes.Equal(pm.Key, cand) && (winner == -1 || i < winner):
-					winner = i
-				}
-				break
+		if !reuseMax && !m.maximum(bound) {
+			return false
+		}
+		reuseMax = false
+		if i := m.headRun; i >= 0 {
+			k := m.runs[i].prev.Key
+			if !haveCand || bytes.Compare(k, cand) >= 0 {
+				cand, winner, haveCand = k, i, true
 			}
 		}
 		if !haveCand || (winner != -1 && lowF != nil && bytes.Compare(cand, lowF) < 0) {
@@ -1155,7 +1176,6 @@ func (m *mergeCursor) stepPrevInLeaf(origBound []byte) bool {
 			if hasLo && lowF != nil && bytes.Compare(lowF, lo) <= 0 {
 				return false
 			}
-			wasLeafAtEntry = false
 			if !m.crossFrontier(true) {
 				return false
 			}
@@ -1224,7 +1244,6 @@ func (m *mergeCursor) stepPrevInLeaf(origBound []byte) bool {
 				bound = m.predBound
 			}
 			boundIsOrig = false
-			wasLeafAtEntry = false
 			crossedGrp = false
 			continue
 		}

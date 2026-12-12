@@ -439,35 +439,40 @@ func (l BranchBuffered) MergedRun(c *Config, page []byte, chain []ChainPage, sc 
 	return acc, nil
 }
 
-// runRank is the count of the run's messages whose key is <= key —
-// the run's last-<= walk: a new message's insertion rank
-// (after its equals, so arrival order within a key survives the
-// table order) and one past the newest message for key.
-func runRank(b []byte, lo, hi, cnt int, key []byte) (int, bool) {
+// runBound splits before equal messages for a cursor, after them for
+// arrival-stable insertion and newest-wins point lookup. A cursor can
+// check the tree-level message contract at every probed slot.
+func runBound(b []byte, lo, hi, cnt int, key []byte, after bool, check func(Msg) error) (int, error) {
+	const malformed StructError = "message outside its run"
 	// cnt is the caller's own read; the table's base follows from it
 	// once, and each probed slot is in-window by construction.
 	tb := hi - 4 - 2*cnt
 	if tb < lo {
-		return 0, false
+		return 0, malformed
 	}
 	l, r := 0, cnt
 	for l < r {
 		mid := int(uint(l+r) >> 1)
 		off := lo + int(le.Uint16(b[hi-4-2*(mid+1):]))
 		if off > tb {
-			return 0, false
+			return 0, malformed
 		}
 		m, _, ok := getMsg(b[off:tb])
 		if !ok {
-			return 0, false
+			return 0, malformed
 		}
-		if bytes.Compare(m.Key, key) <= 0 {
+		if check != nil {
+			if err := check(m); err != nil {
+				return 0, err
+			}
+		}
+		if cmp := bytes.Compare(m.Key, key); cmp < 0 || after && cmp == 0 {
 			l = mid + 1
 		} else {
 			r = mid
 		}
 	}
-	return l, true
+	return l, nil
 }
 
 // runAppend inserts m at its sorted rank (after equal keys). False:
@@ -477,8 +482,8 @@ func runAppend(b []byte, lo, hi int, m Msg) bool {
 	if !runFits(lo, hi, cnt, used, m) {
 		return false
 	}
-	rank, ok := runRank(b, lo, hi, cnt, m.Key)
-	if !ok {
+	rank, err := runBound(b, lo, hi, cnt, m.Key, true, nil)
+	if err != nil {
 		return false
 	}
 	tblLo := hi - 4 - 2*(cnt+1)
@@ -528,8 +533,8 @@ func runWrite(b []byte, lo, hi, cnt, used, rank int, m Msg) {
 // lie inside it.
 func runSearch(b []byte, lo, hi int, key []byte) (Msg, bool, bool) {
 	cnt := runCount(b, hi)
-	idx, ok := runRank(b, lo, hi, cnt, key)
-	if !ok {
+	idx, err := runBound(b, lo, hi, cnt, key, true, nil)
+	if err != nil {
 		return Msg{}, false, false
 	}
 	if idx == 0 {
@@ -901,6 +906,20 @@ func SidecarAt(c *Config, side []byte, i int) (Msg, error) {
 		return Msg{}, errSideRun
 	}
 	return m, nil
+}
+
+// SidecarLowerBound finds the first message at or above key (n if
+// none), verifying the cursor's saved count and checking each probe
+// with check when non-nil.
+func SidecarLowerBound(c *Config, side []byte, n int, key []byte, check func(Msg) error) (int, error) {
+	lo, hi, ok, err := sidecarRun(c, side)
+	if err != nil {
+		return 0, err
+	}
+	if !ok || runCount(side, hi) != n {
+		return 0, errSideRun
+	}
+	return runBound(side, lo, hi, n, key, false, check)
 }
 
 // SidecarRead returns the newest sidecar message for key. The in-page

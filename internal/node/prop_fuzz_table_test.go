@@ -1195,6 +1195,8 @@ func FuzzBufferedDualPageAndSidecarChainUntrustedBytes(f *testing.F) {
 			}
 			_, _, err = SidecarRead(cfg, sp, []byte("k/0010/00000001"))
 			checkErr("SidecarRead", err)
+			_, err = SidecarLowerBound(cfg, sp, scnt, []byte("k/0010/00000001"), nil)
+			checkErr("SidecarLowerBound", err)
 		}
 
 		var sc Scratch

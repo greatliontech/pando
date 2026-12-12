@@ -2506,3 +2506,13 @@ bindings {
   role: BINDING_ROLE_TESTS
   shape_hash: "fb6187c5e5862842db8679e96e89a9bb56b38803279dd79693ed21257ac8fbef"
 }
+
+bindings {
+  requirement_id: "REQ-format-message-encoding"
+  content_hash: "edf0387a516f6d7261e9894aa1ce050f9dfef7f58e5cc7d9a78a764e96f24943"
+  source_hash: "edcc104c3ec62c517dc4102f5a5bd42ecbe652694b4e6da0ce275fd0e593540e"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/node.SidecarLowerBound"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "0dd0136b968da338cae9119a061360dd51cd22692c6d2a566c63355b0b9afb3f"
+}

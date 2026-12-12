@@ -374,20 +374,28 @@ func TestSidecarCursorBadRecord(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Rot KLen at the first binary-search probe of the oldest run.
+	// Damage the first binary-search probe of the oldest run. Neither
+	// extreme returns that slot: even discarded probes must be checked.
 	at := bytes.Index(page, msg.Key)
 	if at < 5 {
 		t.Fatal("missing message")
 	}
-	binary.LittleEndian.PutUint16(page[at-4:], 0xffff)
 	c := tr.Cursor()
-	// A fresh run has no cached interval, even at its left edge.
-	for _, probe := range [][]byte{nil, msg.Key} {
-		for _, seek := range []func([]byte) bool{c.SeekGE, c.SeekLT} {
-			c.Reset(tr)
-			if seek(probe) || c.Valid() || !errors.Is(c.Err(), ErrCorrupt) ||
-				!strings.Contains(c.Err().Error(), fmt.Sprintf("page %d:", id)) {
-				t.Fatalf("bad sidecar %d: valid=%v err=%v", id, c.Valid(), c.Err())
+	for _, field := range []string{"op", "length"} {
+		page[at-5] = msg.Op
+		if field == "op" {
+			page[at-5] = 0xff
+		} else {
+			binary.LittleEndian.PutUint16(page[at-4:], 0xffff)
+		}
+		// A fresh run has no cached interval, even at its left edge.
+		for _, probe := range [][]byte{nil, msg.Key, indexKey(4096, 4)} {
+			for _, seek := range []func([]byte) bool{c.SeekGE, c.SeekLT} {
+				c.Reset(tr)
+				if seek(probe) || c.Valid() || !errors.Is(c.Err(), node.ErrCorrupt) ||
+					!errors.Is(c.Err(), node.ErrStructure) || !strings.Contains(c.Err().Error(), fmt.Sprintf("page %d:", id)) {
+					t.Fatalf("bad %s on sidecar %d: valid=%v err=%v", field, id, c.Valid(), c.Err())
+				}
 			}
 		}
 	}
