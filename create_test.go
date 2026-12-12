@@ -452,40 +452,26 @@ func noTemporaries(t *testing.T, path string) {
 // until the handle closes, after which the store opens.
 func TestOpenDuringCreateFindsThePathAbsent(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "db.pando")
-	entered := make(chan struct{})
-	release := make(chan struct{})
-	type result struct {
-		db  *DB
-		err error
-	}
-	done := make(chan result, 1)
-	go func() {
-		db, err := Create(path, Options{}, func(tx *Tx) error {
-			close(entered)
-			<-release
-			return putInit("t", "k", "v")(tx)
-		})
-		done <- result{db, err}
-	}()
-	<-entered
-	if db, err := Open(path, Options{}); !errors.Is(err, fs.ErrNotExist) {
-		if db != nil {
-			db.Close()
+	created, err := Create(path, Options{}, func(tx *Tx) error {
+		if db, err := Open(path, Options{}); !errors.Is(err, fs.ErrNotExist) {
+			if db != nil {
+				db.Close()
+			}
+			return fmt.Errorf("Open during a creation = %v, want fs.ErrNotExist", err)
 		}
-		t.Fatalf("Open during a creation = %v, want fs.ErrNotExist", err)
-	}
-	close(release)
-	r := <-done
-	if r.err != nil {
-		t.Fatal(r.err)
+		return putInit("t", "k", "v")(tx)
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
 	if db, err := Open(path, Options{}); !errors.Is(err, ErrLocked) {
 		if db != nil {
 			db.Close()
 		}
+		created.Close()
 		t.Fatalf("Open of a held created store = %v, want ErrLocked", err)
 	}
-	if err := r.db.Close(); err != nil {
+	if err := created.Close(); err != nil {
 		t.Fatal(err)
 	}
 	db, err := Open(path, Options{})
@@ -508,43 +494,48 @@ func TestOpenRacingACreationNeverSeesCorruption(t *testing.T) {
 	for round := 0; round < 50; round++ {
 		path := filepath.Join(t.TempDir(), fmt.Sprintf("db%d", round))
 		created := make(chan struct{})
-		var opens, absent, locked atomic.Int64
-		var bad atomic.Pointer[error]
+		done := make(chan struct{})
+		var absent, locked int
+		var bad error
 		go func() {
+			defer close(done)
 			for {
+				db, err := Open(path, Options{})
+				switch {
+				case errors.Is(err, fs.ErrNotExist):
+					absent++
+				case errors.Is(err, ErrLocked):
+					locked++
+				default:
+					if db != nil {
+						db.Close()
+					}
+					bad = fmt.Errorf("round %d: Open racing a creation = %v", round, err)
+					return
+				}
 				select {
 				case <-created:
 					return
 				default:
 				}
-				db, err := Open(path, Options{})
-				opens.Add(1)
-				switch {
-				case errors.Is(err, fs.ErrNotExist):
-					absent.Add(1)
-				case errors.Is(err, ErrLocked):
-					locked.Add(1)
-				default:
-					if db != nil {
-						db.Close()
-					}
-					e := fmt.Errorf("round %d: Open racing a creation = %v", round, err)
-					bad.CompareAndSwap(nil, &e)
-					return
-				}
 			}
 		}()
 		db, err := Create(path, Options{}, putInit("t", "k", "v"))
+		close(created)
+		// Hold the creator's lock until even an in-flight Open has
+		// returned. Once Close releases it, success is legitimate.
+		<-done
 		if err != nil {
 			t.Fatalf("round %d: the creation: %v", round, err)
 		}
-		close(created)
-		db.Close()
-		if e := bad.Load(); e != nil {
-			t.Fatal(*e)
+		if err := db.Close(); err != nil {
+			t.Fatalf("round %d: close: %v", round, err)
+		}
+		if bad != nil {
+			t.Fatal(bad)
 		}
 		if round == 0 {
-			t.Logf("round 0: %d opens, %d absent, %d locked", opens.Load(), absent.Load(), locked.Load())
+			t.Logf("round 0: %d opens, %d absent, %d locked", absent+locked, absent, locked)
 		}
 	}
 }
