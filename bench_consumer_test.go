@@ -7,20 +7,24 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"path/filepath"
+	"slices"
 	"sort"
 	"testing"
 )
 
 // Workload-shaped corpora: three canonical workload families composed over the
 // public engine surface:
-//   - Authoritative DNS (reversed-label keys and full query resolution trace);
-//   - Versioned MVCC storage (version-suffixed keys, newest-first reads, and
-//     batched write-apply shape; the suffix stores a bitwise-inverted HLC so
-//     plain byte order yields newest-first on a forward seek);
+//   - Authoritative DNS (reversed-label keys, full query resolution trace, and
+//     NSEC3 strict-predecessor owner-hash probes);
+//   - Versioned MVCC storage (12-byte and 13-byte version-suffixed keys,
+//     newest-first and suffix-filtered reads, NextLogical version skipping,
+//     batched write-apply shape, and mixed primary + secondary-index commits;
+//     the suffix stores a bitwise-inverted HLC so plain byte order yields
+//     newest-first on a forward seek);
 //   - Multi-process local state bookkeeping (7 named trees — refs, layeridx,
 //     mounts, uppers, localimages, ops, gc — under CrossProcess coordination
-//     with multi-tree View assembly, UpdateContext publication, and GC mark +
-//     DeleteRange + CompactStep).
+//     with multi-tree View assembly, Update publication, and GC root scan +
+//     condemned staging/DeleteRange in gc + compactStep).
 
 // --- DNS corpus --------------------------------------------------------
 //
@@ -617,10 +621,11 @@ func BenchmarkMVCCReverse(b *testing.B) {
 // CrossProcess coordination:
 //   - mount-assemble-view: single DB.View reading a tag from refs, a mount
 //     record from mounts, and 12 layer-index offsets from layeridx;
-//   - publish-root-update: DB.UpdateContext checking gc's condemned prefix
-//     and atomically updating refs + ops + localimages;
-//   - gc-sweep-and-compact: root-set scan across refs/mounts/uppers/ops,
-//     condemned batch DeleteRange in gc + layeridx, and cadenced CompactStep.
+//   - publish-root-update: DB.Update checking gc's condemned prefix and
+//     atomically updating refs + localimages and deleting the completed op in ops;
+//   - gc-sweep-and-compact: root-set scan across refs/mounts/uppers, staging 8
+//     condemned entries and batch DeleteRange in gc within DB.Update, followed
+//     by compactStep on each iteration.
 //
 //gofresh:pure
 func BenchmarkMultiTreeBookkeeping(b *testing.B) {
@@ -825,4 +830,988 @@ func BenchmarkMultiTreeBookkeeping(b *testing.B) {
 			}
 		}
 	})
+}
+
+// --- model-verified consumer harnesses ---------------------------------
+
+// traceRow holds one independent reference key-value pair derived directly from
+// workload inputs (never by scanning the database under test).
+type traceRow struct{ k, v []byte }
+type traceRows []traceRow
+
+func (r traceRows) sort() {
+	slices.SortFunc(r, func(a, b traceRow) int { return bytes.Compare(a.k, b.k) })
+}
+
+func (r traceRows) lower(k []byte) int {
+	return sort.Search(len(r), func(i int) bool { return bytes.Compare(r[i].k, k) >= 0 })
+}
+
+func (r traceRows) position(c *Cursor, ok bool, i int) error {
+	if err := c.Err(); err != nil {
+		return err
+	}
+	if ok != (0 <= i && i < len(r)) || c.Valid() != ok || (!ok && c.Key() != nil) {
+		return fmt.Errorf("cursor at %d/%d: moved=%v valid=%v key=%x", i, len(r), ok, c.Valid(), c.Key())
+	}
+	if ok {
+		v, err := c.Value()
+		if err != nil {
+			return err
+		}
+		if !bytes.Equal(c.Key(), r[i].k) || !bytes.Equal(v, r[i].v) {
+			return fmt.Errorf("entry %d: got %x=%x, want %x=%x", i, c.Key(), v, r[i].k, r[i].v)
+		}
+	}
+	return nil
+}
+
+func (r traceRows) seekGE(c *Cursor, k []byte) error {
+	ok := c.SeekGE(k)
+	if r != nil {
+		return r.position(c, ok, r.lower(k))
+	}
+	if !ok {
+		return c.Err()
+	}
+	return nil
+}
+
+func (r traceRows) get(k, v []byte, ok bool) error {
+	i := r.lower(k)
+	found := i < len(r) && bytes.Equal(r[i].k, k)
+	if found != ok || (found && !bytes.Equal(v, r[i].v)) || (!found && v != nil) {
+		return fmt.Errorf("get %x: got (%x, %v), want found=%v at %d", k, v, ok, found, i)
+	}
+	return nil
+}
+
+func (r traceRows) check(db *DB, name string) error {
+	return db.View(func(tx *Tx) error {
+		tr, err := tx.Tree(name)
+		if err != nil {
+			return err
+		}
+		c := tr.Cursor()
+		ok := c.First()
+		for i := range r {
+			if err := r.position(c, ok, i); err != nil {
+				return fmt.Errorf("%s: %w", name, err)
+			}
+			ok = c.Next()
+		}
+		return r.position(c, ok, len(r))
+	})
+}
+
+// traceStore opens an in-memory store for unit tests and a real filesystem
+// store for benchmarks unless Options.Memory is explicitly requested.
+func traceStore(t testing.TB, opt Options) *DB {
+	t.Helper()
+	var path string
+	if b, ok := t.(*testing.B); ok && !opt.Memory {
+		path = filepath.Join(benchDir(b), "trace.pando")
+	} else {
+		opt.Memory = true
+	}
+	db, err := Create(path, opt, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	return db
+}
+
+func traceLiveUnits(t testing.TB, db *DB, before, after Stats, batches int) int {
+	t.Helper()
+	if after.Commits-before.Commits != uint64(batches) {
+		t.Fatalf("got %d commits, want %d", after.Commits-before.Commits, batches)
+	}
+	scrub, err := db.Scrub(context.Background())
+	if err != nil || scrub.Runs != 0 {
+		t.Fatalf("expected clean inline trees, got %+v, err=%v", scrub, err)
+	}
+	return scrub.Units
+}
+
+func reportTraceWrites(b *testing.B, db *DB, before, after Stats, batches int, trees ...string) {
+	b.Helper()
+	live := traceLiveUnits(b, db, before, after, batches)
+	n := float64(batches)
+	b.ReportMetric(float64(after.WrittenBytes-before.WrittenBytes)/n, "written-B/batch")
+	b.ReportMetric(float64(after.ReusedUnits-before.ReusedUnits)/n, "reused-units/batch")
+	for _, name := range trees {
+		b.ReportMetric(float64(after.TreeUnits[name]-before.TreeUnits[name])/n, name+"-units/batch")
+	}
+	b.ReportMetric(float64(after.RegistryUnits-before.RegistryUnits)/n, "registry-units/batch")
+	b.ReportMetric(float64(after.RPLUnits-before.RPLUnits)/n, "rpl-units/batch")
+	b.ReportMetric(float64(live), "live-node-units")
+	b.ReportMetric(float64(after.FrontierUnits), "frontier-units")
+}
+
+// install bulk-loads r into name, optionally staging changes modified keys in a
+// second commit so buffered trees serve genuine pending messages before reads.
+func (r traceRows) install(t testing.TB, db *DB, name string, cfg TreeConfig, changes int) {
+	t.Helper()
+	load := r
+	var pending traceRows
+	if changes > 0 {
+		load = slices.Clone(r)
+		for i := range changes {
+			j := i * len(r) / changes
+			pending = append(pending, r[j])
+			load[j].v = bytes.Clone(r[j].v)
+			load[j].v[0] ^= 0xff
+		}
+	}
+	if err := db.Update(context.Background(), func(tx *Tx) error {
+		tr, err := tx.CreateTree(name, cfg)
+		if err != nil {
+			return err
+		}
+		want := normalizeModelCfg(cfg)
+		if got := tr.Config(); got != want {
+			return fmt.Errorf("%s: configured %+v, got %+v", name, want, got)
+		}
+		i := 0
+		return tr.Load(func() ([]byte, []byte, bool, error) {
+			if i == len(load) {
+				return nil, nil, false, nil
+			}
+			p := load[i]
+			i++
+			return p.k, p.v, true, nil
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	before := db.Stats().TreeUnitKinds[name]
+	if cfg.Branch == BranchBuffered && (before.Bulk < 2 || before.Bulk != before.Total()) {
+		t.Fatalf("%s: expected only bulk pages, got %+v", name, before)
+	}
+	if changes != 0 {
+		if err := db.Update(context.Background(), func(tx *Tx) error {
+			tr, err := tx.Tree(name)
+			if err != nil {
+				return err
+			}
+			for _, p := range pending {
+				if err := tr.Put(p.k, p.v); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		after := db.Stats().TreeUnitKinds[name]
+		if cfg.Branch == BranchBuffered && (after.Leaf != before.Leaf || after.Branch <= before.Branch) {
+			t.Fatalf("%s: pending writes not established: %+v -> %+v", name, before, after)
+		}
+	}
+	if err := r.check(db, name); err != nil {
+		t.Fatal(err)
+	}
+}
+
+const dnsZone = "com.example."
+
+func dnsZoneTrace(t testing.TB, nHosts int) (*DB, traceRows) {
+	t.Helper()
+	db := traceStore(t, Options{})
+	zl := dnsZoneLabels()
+	apex := dnsNameKey(zl[:])
+	pairs := traceRows{
+		{dnsRecordKey(apex, "SOA"), make([]byte, 60)},
+		{dnsRecordKey(apex, "NS"), make([]byte, 40)},
+	}
+	for h := range nHosts {
+		name := dnsNameKey(append(append([]string(nil), zl[:]...), dnsHostLabels(h)...))
+		for _, rt := range dnsRecTypes() {
+			v := make([]byte, rt.size)
+			for i := range v {
+				v[i] = byte(h + i)
+			}
+			pairs = append(pairs, traceRow{dnsRecordKey(name, rt.rtype), v})
+		}
+	}
+	pairs.sort()
+	pairs.install(t, db, dnsZone, TreeConfig{}, 0)
+	return db, pairs
+}
+
+func (q *dnsQuery) resolve(db *DB, want traceRows) error {
+	return db.View(func(tx *Tx) error {
+		tr, err := tx.Tree(dnsZone)
+		if err != nil {
+			return err
+		}
+		c := tr.Cursor()
+		for _, k := range q.ancestors {
+			if err := want.seekGE(c, k); err != nil {
+				return err
+			}
+		}
+		v, ok, err := tr.Get(q.direct)
+		if err != nil {
+			return err
+		}
+		if ok == q.miss {
+			return fmt.Errorf("direct %x: found=%v, miss=%v", q.direct, ok, q.miss)
+		}
+		if want != nil {
+			if err := want.get(q.direct, v, ok); err != nil {
+				return err
+			}
+		}
+		if !ok {
+			if err := want.seekGE(c, q.existence); err != nil {
+				return err
+			}
+			for _, k := range q.wildcards {
+				v, found, err := tr.Get(k)
+				if err != nil || found {
+					return fmt.Errorf("wildcard %x: found=%v err=%v", k, found, err)
+				}
+				if want != nil {
+					if err := want.get(k, v, found); err != nil {
+						return err
+					}
+				}
+			}
+		}
+		if q.dnssec {
+			prev := c.SeekLT(q.existence)
+			if want != nil {
+				if err := want.position(c, prev, want.lower(q.existence)-1); err != nil {
+					return err
+				}
+			}
+			if prev {
+				next := c.Next()
+				if want != nil {
+					return want.position(c, next, want.lower(q.existence))
+				}
+			}
+		}
+		return c.Err()
+	})
+}
+
+func dnsPointKeys(t testing.TB, db *DB, want traceRows, nHosts int) [][]byte {
+	t.Helper()
+	rng := rand.New(rand.NewPCG(7, 9))
+	zl := dnsZoneLabels()
+	keys := make([][]byte, 4096)
+	for i := range keys {
+		hostIdx := rng.IntN(nHosts)
+		labels := append(append([]string(nil), zl[:]...), dnsHostLabels(hostIdx)...)
+		keys[i] = dnsRecordKey(dnsNameKey(labels), dnsPickType(rng))
+	}
+	if err := db.View(func(tx *Tx) error {
+		tr, err := tx.Tree(dnsZone)
+		if err != nil {
+			return err
+		}
+		for _, k := range keys {
+			v, ok, err := tr.Get(k)
+			if err != nil {
+				return err
+			}
+			if err := want.get(k, v, ok); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return keys
+}
+
+func traceHash(rng *rand.Rand) []byte {
+	k := make([]byte, 20)
+	binary.BigEndian.PutUint64(k, rng.Uint64())
+	binary.BigEndian.PutUint64(k[8:], rng.Uint64())
+	binary.BigEndian.PutUint32(k[16:], rng.Uint32())
+	return k
+}
+
+// dnsSigned constructs an NSEC3-shaped tree of 160-bit owner hashes where each
+// value names the next owner in circular hash order, while SeekLT itself must
+// never wrap at the lower edge.
+func dnsSigned(t testing.TB, n int) (*DB, [][]byte) {
+	t.Helper()
+	db := traceStore(t, Options{})
+	rng := rand.New(rand.NewPCG(47, 53))
+	rows := make(traceRows, n)
+	for i := range rows {
+		rows[i].k = traceHash(rng)
+	}
+	rows.sort()
+	for i := range rows {
+		rows[i].v = rows[(i+1)%n].k
+	}
+	rows.install(t, db, "nsec3", TreeConfig{}, 0)
+	probes := make([][]byte, 4096)
+	probes[0], probes[1] = rows[0].k, make([]byte, 20)
+	probes[2], probes[3] = rows[n-1].k, bytes.Repeat([]byte{0xff}, 20)
+	for i := 4; i < len(probes); i += 2 {
+		probes[i] = rows[rng.IntN(n)].k
+		probes[i+1] = traceHash(rng)
+	}
+	for i, k := range probes {
+		if err := dnsPredecessor(db, k, rows); err != nil {
+			t.Fatalf("predecessor %d (%x): %v", i, k, err)
+		}
+	}
+	return db, probes
+}
+
+func dnsPredecessor(db *DB, k []byte, want traceRows) error {
+	return db.View(func(tx *Tx) error {
+		tr, err := tx.Tree("nsec3")
+		if err != nil {
+			return err
+		}
+		c := tr.Cursor()
+		ok := c.SeekLT(k)
+		if want != nil {
+			return want.position(c, ok, want.lower(k)-1)
+		}
+		if !ok {
+			return c.Err()
+		}
+		_, err = c.Value()
+		return err
+	})
+}
+
+// BenchmarkDNSSignedPredecessor measures strict-predecessor SeekLT probes over
+// high-entropy 160-bit NSEC3 owner hashes.
+//
+//gofresh:pure
+func BenchmarkDNSSignedPredecessor(b *testing.B) {
+	const nOwners = 20000
+	db, probes := dnsSigned(b, nOwners)
+	b.ReportAllocs()
+	for i := 0; b.Loop(); i++ {
+		if err := dnsPredecessor(db, probes[i&4095], nil); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func pdbIDs(rng *rand.Rand, keySpace uint32, count int) []uint32 {
+	ids := make([]uint32, count)
+	for i := range ids {
+		ids[i] = rng.Uint32N(keySpace)
+	}
+	return ids
+}
+
+func pdbSeed(t testing.TB, db *DB, cfg TreeConfig, ids []uint32, clock uint64) {
+	t.Helper()
+	if err := db.Update(context.Background(), func(tx *Tx) error {
+		tr, err := tx.CreateTree("kv", cfg)
+		if err != nil {
+			return err
+		}
+		var key []byte
+		payload := make([]byte, 220)
+		for _, id := range ids {
+			clock++
+			key = pdbKey(key, id, clock)
+			if err := tr.Put(key, payload); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func pdbRows(ids []uint32, clock uint64) traceRows {
+	rows := make(traceRows, len(ids))
+	v := make([]byte, 220)
+	for i, id := range ids {
+		rows[i] = traceRow{pdbKey(make([]byte, 0, 32), id, clock+uint64(i)+1), v}
+	}
+	return rows
+}
+
+func checkPDBApply(t testing.TB, db *DB, seed, ids []uint32, payload []byte, count int) {
+	t.Helper()
+	want := pdbRows(seed, 1<<39)
+	for i := range count {
+		key := pdbKey(make([]byte, 0, 32), ids[i%len(ids)], 1<<40+uint64(i)+1)
+		want = append(want, traceRow{key, payload})
+	}
+	want.sort()
+	if err := want.check(db, "kv"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+const (
+	pdbBatchSize    = 32
+	pdbReverseSteps = 16
+)
+
+type pdbApplyStream struct {
+	ids     []uint32
+	payload []byte
+	key     [32]byte
+	ordinal int
+}
+
+func (s *pdbApplyStream) batch(db *DB) error {
+	return db.Update(context.Background(), func(tx *Tx) error {
+		tr, err := tx.Tree("kv")
+		if err != nil {
+			return err
+		}
+		for range pdbBatchSize {
+			id := s.ids[s.ordinal&(len(s.ids)-1)]
+			s.ordinal++
+			k := pdbKey(s.key[:0], id, 1<<40+uint64(s.ordinal))
+			if err := tr.Put(k, s.payload); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func pdbReadTrace(t testing.TB, cfg TreeConfig, keySpace uint32, reverse bool) (*DB, [][]byte) {
+	t.Helper()
+	db := traceStore(t, Options{})
+	ids := pdbIDs(rand.New(rand.NewPCG(3, 5)), keySpace, 6*int(keySpace))
+	pdbSeed(t, db, cfg, ids, 1<<40)
+	rows := pdbRows(ids, 1<<40)
+	rows.sort()
+	n, rng := 4096, rand.New(rand.NewPCG(17, 19))
+	if reverse {
+		n, rng = 512, rand.New(rand.NewPCG(23, 29))
+	}
+	probes := make([][]byte, n)
+	for i := range probes {
+		k := fmt.Appendf(nil, "acct/%08x/doc", rng.Uint32N(keySpace))
+		if reverse {
+			k = append(k, bytes.Repeat([]byte{0xff}, 12)...)
+		}
+		probes[i] = k
+		if err := db.View(func(tx *Tx) error {
+			tr, err := tx.Tree("kv")
+			if err != nil {
+				return err
+			}
+			c := tr.Cursor()
+			j := rows.lower(k)
+			if !reverse {
+				return rows.position(c, c.SeekGE(k), j)
+			}
+			j--
+			ok := c.SeekLT(k)
+			for range pdbReverseSteps {
+				if err := rows.position(c, ok, j); err != nil || !ok {
+					return err
+				}
+				ok = c.Prev()
+				j--
+			}
+			return rows.position(c, ok, j)
+		}); err != nil {
+			t.Fatalf("probe %d (%x): %v", i, k, err)
+		}
+	}
+	return db, probes
+}
+
+// versionKey encodes an inverted 12-byte HLC followed by a 1-byte record tag
+// (SuffixWidth: 13), including logical-clock ties on the wall component and
+// varying the leading suffix byte so 12-byte grouping would disagree.
+func versionKey(id, version int) []byte {
+	k := pdbKey(nil, uint32(id), uint64(version/2)<<56)
+	binary.BigEndian.PutUint32(k[len(k)-4:], ^uint32(version&1))
+	return append(k, 1)
+}
+
+func indexConfig(buffered bool) TreeConfig {
+	cfg := TreeConfig{Leaf: LeafSegregated, Branch: BranchSegregated}
+	if buffered {
+		cfg.Branch = BranchBuffered
+		cfg.BufferFence = true
+		cfg.SidecarDepth = 2
+	}
+	return cfg
+}
+
+func versionTrace(t testing.TB, state string) (*DB, [][]byte, traceRows, traceRows) {
+	t.Helper()
+	const ids = 4095
+	var all, visible, newest traceRows
+	for id := range ids {
+		found := false
+		for v := 6; v >= 1; v-- {
+			if (id%17 == 0 && v <= 4) || (id%5 == 1 && v == 4) {
+				continue
+			}
+			k := versionKey(id, v)
+			p := traceRow{k, binary.BigEndian.AppendUint64(nil, uint64(id*10+v))}
+			all = append(all, p)
+			if v <= 4 {
+				visible = append(visible, p)
+				if !found {
+					newest = append(newest, p)
+					found = true
+				}
+			}
+		}
+	}
+	db := traceStore(t, Options{})
+	cfg := indexConfig(state != "unbuffered")
+	cfg.SuffixWidth = 13
+	changes := 0
+	if state == "active" {
+		changes = 96 // more than one 4 KiB window of 45-byte messages
+	}
+	all.install(t, db, "versions", cfg, changes)
+	if state == "active" && db.Stats().TreeUnitKinds["versions"].Sidecar == 0 {
+		t.Fatal("expected sidecar writes in the active version trace")
+	}
+	probes := make([][]byte, ids+1)
+	for i, id := range rand.New(rand.NewPCG(61, 67)).Perm(len(probes)) {
+		k := versionKey(id, 4)
+		probes[i] = k
+		ok, err := versionSeek(db, k, all)
+		hit := id < ids && id%17 != 0
+		if err != nil || ok != hit {
+			t.Fatalf("version seek %x: hit=%v err=%v, want hit=%v", k, ok, err, hit)
+		}
+	}
+	return db, probes, visible, newest
+}
+
+func versionSeek(db *DB, k []byte, want traceRows) (bool, error) {
+	var hit bool
+	err := db.View(func(tx *Tx) error {
+		tr, err := tx.Tree("versions")
+		if err != nil {
+			return err
+		}
+		c := tr.Cursor()
+		ok := c.SeekGE(k)
+		hit = ok && bytes.HasPrefix(c.Key(), k[:len(k)-13])
+		if want != nil {
+			return want.position(c, ok, want.lower(k))
+		}
+		if !hit {
+			return c.Err()
+		}
+		_, err = c.Value()
+		return err
+	})
+	return hit, err
+}
+
+func versionScan(db *DB, mode string, minSuffix []byte, want traceRows) (int, error) {
+	n := 0
+	reverse, logical := mode == "reverse", mode == "logical"
+	err := db.View(func(tx *Tx) error {
+		tr, err := tx.Tree("versions")
+		if err != nil {
+			return err
+		}
+		c := tr.Cursor()
+		c.SetSuffixBounds(minSuffix, nil)
+		var ok bool
+		if reverse {
+			ok = c.Last()
+		} else {
+			ok = c.First()
+		}
+		for {
+			if want != nil {
+				i := n
+				if reverse {
+					i = len(want) - 1 - n
+				}
+				if err := want.position(c, ok, i); err != nil {
+					return err
+				}
+			} else if ok {
+				if _, err := c.Value(); err != nil {
+					return err
+				}
+			}
+			if !ok {
+				return c.Err()
+			}
+			n++
+			switch {
+			case logical:
+				ok = c.NextLogical()
+			case reverse:
+				ok = c.Prev()
+			default:
+				ok = c.Next()
+			}
+		}
+	})
+	return n, err
+}
+
+func checkVersionScan(t testing.TB, db *DB, mode string, minSuffix []byte, visible, newest traceRows) int {
+	t.Helper()
+	want := visible
+	if mode == "logical" {
+		want = newest
+	}
+	if _, err := versionScan(db, mode, minSuffix, want); err != nil {
+		t.Fatalf("%s: %v", mode, err)
+	}
+	return len(want)
+}
+
+// BenchmarkMVCC13Read measures SuffixWidth: 13 newest-visible point seeks,
+// NextLogical version skipping, and SetSuffixBounds selective forward and
+// reverse scans across unbuffered, idle-buffered, and active-sidecar trees.
+//
+//gofresh:pure
+func BenchmarkMVCC13Read(b *testing.B) {
+	for _, state := range []string{"unbuffered", "idle", "active"} {
+		for _, mode := range []string{"seek", "logical", "forward", "reverse"} {
+			b.Run(state+"/"+mode, func(b *testing.B) {
+				db, probes, visible, newest := versionTrace(b, state)
+				b.ReportAllocs()
+				if mode == "seek" {
+					for i := 0; b.Loop(); i++ {
+						if _, err := versionSeek(db, probes[i&4095], nil); err != nil {
+							b.Fatal(err)
+						}
+					}
+					return
+				}
+				minSuffix := probes[0][len(probes[0])-13:]
+				count := checkVersionScan(b, db, mode, minSuffix, visible, newest)
+				for b.Loop() {
+					if n, err := versionScan(db, mode, minSuffix, nil); err != nil || n != count {
+						b.Fatalf("%s: %d entries, err=%v, want %d", mode, n, err, count)
+					}
+				}
+				b.ReportMetric(float64(count), "entries/op")
+			})
+		}
+	}
+}
+
+const (
+	mixedOwners = 512
+	mixedWidth  = 16
+)
+
+type mixedAccount struct {
+	current, previous, reserved []byte
+	name                        [2][]byte
+}
+
+type mixedMove struct {
+	key, from, to []byte
+	conflict      []byte
+}
+
+type mixedTrace struct {
+	accounts []mixedAccount
+	batches  [][]mixedMove
+}
+
+func newMixedTrace() mixedTrace {
+	rng := rand.New(rand.NewPCG(71, 73))
+	accounts := make([]mixedAccount, mixedOwners)
+	first := 0
+	for i, id := range rng.Perm(mixedOwners) {
+		accounts[i] = mixedAccount{
+			current: versionKey(id, 2), previous: versionKey(id, 1),
+			reserved: traceHash(rng), name: [2][]byte{traceHash(rng), traceHash(rng)},
+		}
+		if bytes.Compare(accounts[i].name[0], accounts[first].name[0]) < 0 {
+			first = i
+		}
+	}
+	last := len(accounts) - 1
+	accounts[first], accounts[last] = accounts[last], accounts[first]
+	trace := mixedTrace{accounts: accounts}
+	prev, taken := accounts[last].current, accounts[last].name[0]
+	for pass := range 2 {
+		for i := 0; i < len(accounts); i += mixedWidth {
+			a := accounts[i]
+			other := accounts[i+1]
+			from, to := a.name[pass], a.name[1-pass]
+			batch := []mixedMove{
+				{a.current, to, from, from},                      // stale primary
+				{a.current, from, other.reserved, other.current}, // reserved name
+				{a.current, from, taken, prev},                   // occupied name
+			}
+			for _, a := range accounts[i : i+mixedWidth] {
+				prev, taken = a.current, a.name[1-pass]
+				batch = append(batch, mixedMove{a.current, a.name[pass], taken, nil})
+			}
+			trace.batches = append(trace.batches, batch)
+		}
+	}
+	return trace
+}
+
+func (m mixedTrace) rows(done int) (primary, reserved, index traceRows) {
+	primary = make(traceRows, 0, 2*mixedOwners)
+	reserved = make(traceRows, 0, mixedOwners)
+	index = make(traceRows, 0, mixedOwners)
+	for i, a := range m.accounts {
+		name := a.name[0]
+		if i < done && done <= i+mixedOwners {
+			name = a.name[1]
+		}
+		primary = append(primary, traceRow{a.current, name}, traceRow{a.previous, a.reserved})
+		reserved = append(reserved, traceRow{a.reserved, a.current})
+		index = append(index, traceRow{name, a.current})
+	}
+	primary.sort()
+	reserved.sort()
+	index.sort()
+	return
+}
+
+func (m mixedTrace) check(t testing.TB, db *DB, done int) {
+	t.Helper()
+	primary, reserved, index := m.rows(done)
+	for _, tree := range []struct {
+		name string
+		rows traceRows
+	}{{"primary", primary}, {"reserved", reserved}, {"index", index}} {
+		if err := tree.rows.check(db, tree.name); err != nil {
+			t.Fatalf("%s after %d transfers: %v", tree.name, done, err)
+		}
+	}
+}
+
+func (m mixedMove) apply(primary, reserved, index *Tree) ([]byte, error) {
+	c := primary.Cursor()
+	if !c.SeekGE(m.key[:len(m.key)-13]) || !bytes.Equal(c.Key(), m.key) {
+		return nil, fmt.Errorf("primary %x: got %x, err=%v", m.key, c.Key(), c.Err())
+	}
+	current, err := c.Value()
+	if err != nil || !bytes.Equal(current, m.from) {
+		return current, err
+	}
+	if owner, ok, err := reserved.Get(m.to); err != nil || ok {
+		return owner, err
+	}
+	if owner, ok, err := index.Get(m.to); err != nil || ok {
+		return owner, err
+	}
+	if ok, err := index.Delete(current); err != nil || !ok {
+		return nil, fmt.Errorf("delete index %x: found=%v err=%v", current, ok, err)
+	}
+	if err := index.Put(m.to, m.key); err != nil {
+		return nil, err
+	}
+	return nil, primary.Put(m.key, m.to)
+}
+
+func mixedUpdate(db *DB, batch []mixedMove, check bool) error {
+	return db.Update(context.Background(), func(tx *Tx) error {
+		primary, err := tx.Tree("primary")
+		if err != nil {
+			return err
+		}
+		reserved, err := tx.Tree("reserved")
+		if err != nil {
+			return err
+		}
+		index, err := tx.Tree("index")
+		if err != nil {
+			return err
+		}
+		moved := 0
+		for _, move := range batch {
+			conflict, err := move.apply(primary, reserved, index)
+			if err != nil {
+				return err
+			}
+			if check && !bytes.Equal(conflict, move.conflict) {
+				return fmt.Errorf("transfer %x to %x: conflict %x, want %x", move.key, move.to, conflict, move.conflict)
+			}
+			if conflict == nil {
+				moved++
+			}
+		}
+		if moved != mixedWidth {
+			return fmt.Errorf("moved %d names, want %d", moved, mixedWidth)
+		}
+		return nil
+	})
+}
+
+func (m mixedTrace) prepare(t testing.TB, db *DB, buffered bool) {
+	t.Helper()
+	ctx := context.Background()
+	primary, reserved, index := m.rows(0)
+	primary.install(t, db, "primary", TreeConfig{SuffixWidth: 13}, 0)
+	reserved.install(t, db, "reserved", indexConfig(buffered), 0)
+	index.install(t, db, "index", indexConfig(buffered), mixedWidth)
+	if err := db.Checkpoint(ctx); err != nil {
+		t.Fatalf("post-install checkpoint: %v", err)
+	}
+	start := db.Stats()
+	prev := start.TreeUnitKinds["index"]
+	fills, drains := 0, 0
+	for i, batch := range m.batches {
+		if err := mixedUpdate(db, batch, true); err != nil {
+			t.Fatalf("batch %d: %v", i, err)
+		}
+		m.check(t, db, (i+1)*mixedWidth)
+		now := db.Stats().TreeUnitKinds["index"]
+		if now.Leaf > prev.Leaf {
+			drains++
+		} else if now.Branch > prev.Branch {
+			fills++
+		}
+		prev = now
+	}
+	if buffered && (fills < 2 || drains < 2 || prev.Sidecar <= start.TreeUnitKinds["index"].Sidecar) {
+		t.Fatalf("expected repeated fills and drains with spills: fills=%d drains=%d index=%+v", fills, drains, prev)
+	}
+	if err := db.Checkpoint(ctx); err != nil {
+		t.Fatalf("post-warmup checkpoint: %v", err)
+	}
+}
+
+func (m mixedTrace) finish(t testing.TB, db *DB, buffered bool, before, after Stats) {
+	t.Helper()
+	if after.TreeUnits["reserved"] != before.TreeUnits["reserved"] {
+		t.Fatal("reserved index was not quiescent")
+	}
+	start, end := before.TreeUnitKinds["index"], after.TreeUnitKinds["index"]
+	if end.Leaf <= start.Leaf || (buffered && end.Sidecar <= start.Sidecar) {
+		t.Fatalf("missing sustained index work: %+v -> %+v", start, end)
+	}
+	m.check(t, db, 0)
+}
+
+// BenchmarkMVCCMixed measures full 64-commit anchored cycles (followed by one
+// cycle-end Checkpoint so retired units recycle in steady state) of mixed
+// primary and secondary-index batches (16 compare-and-swap transfers plus 1
+// stale primary read and 2 secondary-index conflict reads per commit) across
+// file and memory backends and unbuffered vs buffered secondary-index policies.
+//
+//gofresh:pure
+func BenchmarkMVCCMixed(b *testing.B) {
+	ctx := context.Background()
+	for _, backend := range []string{"file", "memory"} {
+		for _, policy := range []string{"unbuffered", "buffered"} {
+			b.Run(backend+"/"+policy, func(b *testing.B) {
+				db := traceStore(b, Options{Memory: backend == "memory", Anchored: true})
+				trace := newMixedTrace()
+				buffered := policy == "buffered"
+				trace.prepare(b, db, buffered)
+				// Run one post-checkpoint cycle + checkpoint before sampling stats so the
+				// allocator free pool and frontier settle to their steady-state working set.
+				for _, batch := range trace.batches {
+					if err := mixedUpdate(db, batch, false); err != nil {
+						b.Fatal(err)
+					}
+				}
+				if err := db.Checkpoint(ctx); err != nil {
+					b.Fatal(err)
+				}
+				before := db.Stats()
+				n := 0
+				b.ReportAllocs()
+				for b.Loop() {
+					for _, batch := range trace.batches {
+						if err := mixedUpdate(db, batch, false); err != nil {
+							b.Fatal(err)
+						}
+						n++
+					}
+					if err := db.Checkpoint(ctx); err != nil {
+						b.Fatal(err)
+					}
+				}
+				after := db.Stats()
+				trace.finish(b, db, buffered, before, after)
+				reportTraceWrites(b, db, before, after, n, "primary", "index")
+				b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(n), "ns/batch")
+				start, end := before.TreeUnitKinds["index"], after.TreeUnitKinds["index"]
+				b.ReportMetric(float64(end.Leaf-start.Leaf)/float64(n), "index-leaf-units/batch")
+				b.ReportMetric(float64(end.Sidecar-start.Sidecar)/float64(n), "index-sidecar-units/batch")
+			})
+		}
+	}
+}
+
+func TestConsumerWorkloadsMatchModel(t *testing.T) {
+	t.Run("DNS", func(t *testing.T) {
+		const hosts = 256
+		db, want := dnsZoneTrace(t, hosts)
+		dnsPointKeys(t, db, want, hosts)
+		for i, q := range dnsBuildQueries(rand.New(rand.NewPCG(7, 9)), hosts, 4096) {
+			if err := q.resolve(db, want); err != nil {
+				t.Fatalf("query %d: %v", i, err)
+			}
+		}
+		dnsSigned(t, 20000)
+	})
+	t.Run("MVCC12Apply", func(t *testing.T) {
+		db := traceStore(t, Options{Anchored: true})
+		seed := pdbIDs(rand.New(rand.NewPCG(41, 43)), 512, 1024)
+		pdbSeed(t, db, TreeConfig{SuffixWidth: 12, Branch: BranchBuffered, SidecarDepth: 1}, seed, 1<<39)
+		ids := pdbIDs(rand.New(rand.NewPCG(11, 13)), 512, 64)
+		payload := bytes.Repeat([]byte{0xab}, 220)
+		before := db.Stats()
+		stream := pdbApplyStream{ids: ids, payload: payload}
+		for batch := range 3 {
+			if err := stream.batch(db); err != nil {
+				t.Fatal(err)
+			}
+			checkPDBApply(t, db, seed, ids, payload, (batch+1)*pdbBatchSize)
+		}
+		traceLiveUnits(t, db, before, db.Stats(), 3)
+	})
+	for _, pc := range pdbConfigs() {
+		t.Run("MVCC12Read/"+pc.name, func(t *testing.T) {
+			pdbReadTrace(t, pc.cfg, 512, false)
+			pdbReadTrace(t, pc.cfg, 512, true)
+		})
+	}
+	for _, state := range []string{"unbuffered", "idle", "active"} {
+		t.Run("MVCC13/"+state, func(t *testing.T) {
+			db, probes, visible, newest := versionTrace(t, state)
+			for _, mode := range []string{"logical", "forward", "reverse"} {
+				checkVersionScan(t, db, mode, probes[0][len(probes[0])-13:], visible, newest)
+			}
+		})
+	}
+	for _, buffered := range []bool{false, true} {
+		t.Run(fmt.Sprintf("MVCCMixed/buffered=%v", buffered), func(t *testing.T) {
+			db := traceStore(t, Options{Anchored: true})
+			trace := newMixedTrace()
+			trace.prepare(t, db, buffered)
+			before := db.Stats()
+			for _, batch := range trace.batches {
+				if err := mixedUpdate(db, batch, false); err != nil {
+					t.Fatal(err)
+				}
+			}
+			after := db.Stats()
+			trace.finish(t, db, buffered, before, after)
+			traceLiveUnits(t, db, before, after, len(trace.batches))
+		})
+	}
 }

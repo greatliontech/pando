@@ -382,12 +382,12 @@ func TestPropLeafStatefulAlgebra(t *testing.T) {
 }
 
 // TestPropBranchRoutingAndBufferedAlgebra exercises BranchPlain, BranchSegregated,
-// and BranchBuffered routing (including KeyExt shared-prefix ties), TailCompare
-// error parking, and stateful BranchBuffered message append/spill/MergedRun dedup.
+// and BranchBuffered routing (including KeyExt shared-prefix ties), stable
+// BranchBuffered append/spill/merge and newest-wins reads.
 func TestPropBranchRoutingAndBufferedAlgebra(t *testing.T) {
 	rapid.Check(t, func(t *rapid.T) {
 		enc := rapid.Bool().Draw(t, "encrypted")
-		ps := rapid.SampledFrom([]int{4096, 8192, 16384, 65536}).Draw(t, "pageSize")
+		ps := rapid.SampledFrom([]int{4096, 8192, 16384, 32768, 65536}).Draw(t, "pageSize")
 		if testing.Short() && ps == 65536 && rapid.IntRange(0, 3).Draw(t, "thinBranch64k") != 0 {
 			ps = 4096
 		}
@@ -494,28 +494,22 @@ func TestPropBranchRoutingAndBufferedAlgebra(t *testing.T) {
 			for p := 0; p < 8; p++ {
 				probes = append(probes, genEdgeKey(t, cfg, fmt.Sprintf("bprobe%d", p)))
 			}
-			for _, pr := range probes {
-				wantIdx, wantPtr := oracleChild(pr)
-				gotIdx, gotPtr, err := br.DescendIdx(cfg, page, pr, tc)
-				if err != nil || gotIdx != wantIdx || gotPtr != wantPtr {
-					t.Fatalf("%T DescendIdx(%x)=(%d,%d,%v), want (%d,%d,nil)",
-						br, pr, gotIdx, gotPtr, err, wantIdx, wantPtr)
+			checkRouting := func() {
+				t.Helper()
+				for _, pr := range probes {
+					wantIdx, wantPtr := oracleChild(pr)
+					gotIdx, gotPtr, err := br.DescendIdx(cfg, page, pr, tc)
+					if err != nil || gotIdx != wantIdx || gotPtr != wantPtr {
+						t.Fatalf("%T DescendIdx(%x)=(%d,%d,%v), want (%d,%d,nil)",
+							br, pr, gotIdx, gotPtr, err, wantIdx, wantPtr)
+					}
 				}
 			}
+			checkRouting()
 
-			// Exercise BranchBuffered message append + multi-page sidecar spill + MergedRun newest-wins dedup.
-			if bb, ok := br.(BranchBuffered); ok {
-				var sc Scratch
-				side := make([]byte, cfg.PageSize)
-				InitSidecar(cfg, side)
-				var sideOlder []byte
-				type latestMsg struct {
-					op  byte
-					val []byte
-				}
-				latest := map[string]latestMsg{}
-				spilled := false
+			if _, ok := br.(BranchBuffered); ok {
 				nMsgs := rapid.IntRange(6, 36).Draw(t, "nMsgs")
+				msgs := make([]Msg, nMsgs)
 				for mIdx := 0; mIdx < nMsgs; mIdx++ {
 					mk := genEdgeKey(t, cfg, fmt.Sprintf("mk%d", mIdx))
 					op := byte(1) // opPut
@@ -526,91 +520,141 @@ func TestPropBranchRoutingAndBufferedAlgebra(t *testing.T) {
 						vLen := rapid.SampledFrom([]int{2, 64, 384}).Draw(t, fmt.Sprintf("mvl%d", mIdx))
 						mv = bytes.Repeat([]byte{byte(mIdx + 1)}, vLen)
 					}
-					msg := Msg{Op: op, Key: mk, Val: mv}
-					appended, err := bb.AppendMessage(cfg, page, msg)
-					if err != nil {
-						t.Fatalf("AppendMessage: %v", err)
-					}
-					if !appended {
-						if !spilled {
-							ok, serr := bb.SetSidecar(cfg, page, side, 777)
-							if serr != nil {
-								t.Fatalf("SetSidecar: %v", serr)
-							}
-							if !ok {
-								break
-							}
-							spilled = true
-						}
-						spOK, serr := bb.SpillMessage(cfg, page, side, &sc, msg)
-						if serr != nil {
-							t.Fatalf("SpillMessage: %v", serr)
-						}
-						if !spOK && cfg.SpillDepth >= 2 && sideOlder == nil {
-							// Push current head sidecar down to sideOlder and link a fresh head sidecar!
-							sideOlder = side
-							side = make([]byte, cfg.PageSize)
-							InitSidecar(cfg, side)
-							if !SetSidecarNext(side, 777) {
-								t.Fatal("SetSidecarNext failed")
-							}
-							if ok, rerr := bb.RelinkSidecar(cfg, page, 778); !ok || rerr != nil {
-								t.Fatalf("RelinkSidecar: ok=%v err=%v", ok, rerr)
-							}
-							spOK, serr = bb.SpillMessage(cfg, page, side, &sc, msg)
-							if serr != nil {
-								t.Fatalf("SpillMessage on 2nd sidecar: %v", serr)
-							}
-						}
-						if !spOK {
-							break
-						}
-					}
-					latest[string(mk)] = latestMsg{op: op, val: bytes.Clone(mv)}
+					msgs[mIdx] = Msg{Op: op, Key: mk, Val: mv}
 				}
-				if err := bb.Validate(cfg, page); err != nil {
-					t.Fatalf("BranchBuffered post-msg Validate: %v", err)
-				}
-				var chain []ChainPage
-				if spilled {
-					if err := ValidateSidecar(cfg, side); err != nil {
-						t.Fatalf("ValidateSidecar: %v", err)
-					}
-					chain = append(chain, ChainPage{Buf: side})
-					if sideOlder != nil {
-						if err := ValidateSidecar(cfg, sideOlder); err != nil {
-							t.Fatalf("ValidateSidecar(older): %v", err)
-						}
-						chain = append(chain, ChainPage{Buf: sideOlder})
-					}
-				}
-				merged, err := bb.MergedRun(cfg, page, chain, &sc, nil)
-				if err != nil {
-					t.Fatalf("MergedRun: %v", err)
-				}
-				// MergedRun is strictly ascending in key (arrival-stable within equal keys;
-				// taking the last message per key yields the newest-wins state!).
-				gotLatest := map[string]latestMsg{}
-				var prevKey []byte
-				for i, m := range merged {
-					if i > 0 && bytes.Compare(prevKey, m.Key) > 0 {
-						t.Fatalf("MergedRun unsorted: %x > %x", prevKey, m.Key)
-					}
-					prevKey = bytes.Clone(m.Key)
-					gotLatest[string(m.Key)] = latestMsg{op: m.Op, val: bytes.Clone(m.Val)}
-				}
-				if len(gotLatest) != len(latest) {
-					t.Fatalf("MergedRun distinct keys=%d, want %d", len(gotLatest), len(latest))
-				}
-				for k, want := range latest {
-					got, ok := gotLatest[k]
-					if !ok || got.op != want.op || !bytes.Equal(got.val, want.val) {
-						t.Fatalf("MergedRun key %x = %+v, want %+v", k, got, want)
-					}
-				}
+				checkBufferedAlgebra(t, cfg, page, msgs)
+				checkRouting()
 			}
 		}
 	})
+}
+
+func checkBufferedAlgebra(t *rapid.T, cfg *Config, page []byte, msgs []Msg) {
+	t.Helper()
+	bb := BranchBuffered{}
+	var sc Scratch
+	var chain []ChainPage
+	if cfg.SpillDepth > 0 {
+		chain = []ChainPage{{ID: 777, Buf: newEmptySidecar(cfg)}}
+		if !setSidecar(bb, cfg, page, chain[0].Buf, chain[0].ID) {
+			t.Fatal("link refused on empty branch")
+		}
+	}
+	lo, hi, ok, err := windowOf(cfg, page)
+	if !ok || err != nil {
+		t.Fatalf("missing buffer window: %v", err)
+	}
+	// Split the generated stream across runs. A distinct put of the first
+	// key pads each run to be spilled exactly full, even at 64 KiB.
+	var arrivals []Msg
+	next := 0
+	wantIn := 0
+	for run := 0; run <= cfg.SpillDepth; run++ {
+		start := next
+		room := hi - lo - 4 - 7 - len(msgs[0].Key) // trailer, slot and record header, key
+		for next < len(msgs)*(run+1)/(cfg.SpillDepth+1) {
+			cost := 7 + len(msgs[next].Key) + len(msgs[next].Val)
+			if cost >= room { // leave at least one byte to distinguish the put
+				break
+			}
+			room -= cost
+			next++
+		}
+		if next == start {
+			t.Fatal("no generated message fits in run")
+		}
+		if run == cfg.SpillDepth {
+			room = 1
+		}
+		tag := Msg{Op: 1, Key: msgs[0].Key, Val: bytes.Repeat([]byte{0xf0 + byte(run)}, room)}
+		if appendMessage(bb, cfg, page, tag) != (run == 0) {
+			t.Fatalf("unexpected append result starting run %d", run)
+		}
+		if run > 0 {
+			if run > 1 {
+				if spillMessage(bb, cfg, page, chain[0].Buf, &sc, tag) {
+					t.Fatal("two full branch runs fit one sidecar")
+				}
+				head := ChainPage{ID: chain[0].ID + 1, Buf: newEmptySidecar(cfg)}
+				if !SetSidecarNext(head.Buf, chain[0].ID) || !relinkSidecar(bb, cfg, page, head.ID) {
+					t.Fatal("chain extension refused")
+				}
+				chain = append([]ChainPage{head}, chain...)
+			}
+			if !spillMessage(bb, cfg, page, chain[0].Buf, &sc, tag) {
+				t.Fatalf("spill %d refused on fresh head", run)
+			}
+			if got := sidecarCount(cfg, chain[0].Buf); got != wantIn {
+				t.Fatalf("spill %d moved %d messages, want %d", run, got, wantIn)
+			}
+		}
+		arrivals = append(arrivals, tag)
+		for _, m := range msgs[start:next] {
+			if !appendMessage(bb, cfg, page, m) {
+				t.Fatalf("fitting append refused in run %d", run)
+			}
+			arrivals = append(arrivals, m)
+		}
+		wantIn = 1 + next - start
+	}
+	if next < len(msgs) && appendMessage(bb, cfg, page, msgs[next]) {
+		t.Fatal("append exceeded the modeled window")
+	}
+	checkBufferedRuns(t, cfg, page, chain, &sc, arrivals)
+}
+
+// Check the links independently: MergedRun consumes already-resolved pages.
+// Compare all arrivals in stable key order and point reads in newest-first order.
+func checkBufferedRuns(t rapid.TB, cfg *Config, page []byte, chain []ChainPage, sc *Scratch, arrivals []Msg) {
+	t.Helper()
+	bb := BranchBuffered{}
+	if err := bb.Validate(cfg, page); err != nil {
+		t.Fatalf("BranchBuffered post-msg Validate: %v", err)
+	}
+	if fenced(page) != cfg.BufferFence || armed(page) != cfg.BufferFence {
+		t.Fatalf("live buffer fence flags %#x, configured %v", page[1], cfg.BufferFence)
+	}
+	id, linked := sidecar(bb, cfg, page)
+	if linked != (cfg.SpillDepth > 0) || len(chain) != cfg.SpillDepth || bufferCount(bb, cfg, page) == 0 {
+		t.Fatalf("expected live branch with chain depth %d", cfg.SpillDepth)
+	}
+	for _, p := range chain {
+		if id != p.ID || sidecarCount(cfg, p.Buf) == 0 {
+			t.Fatalf("expected populated sidecar %d, link %d", p.ID, id)
+		}
+		if err := ValidateSidecar(cfg, p.Buf); err != nil {
+			t.Fatalf("ValidateSidecar(%d): %v", p.ID, err)
+		}
+		id = SidecarNext(p.Buf)
+	}
+	if id != 0 {
+		t.Fatalf("unexpected chain tail %d", id)
+	}
+	latest := map[string]Msg{}
+	for _, m := range arrivals {
+		latest[string(m.Key)] = m
+	}
+	checkMessageOrder(t, mergedRun(bb, cfg, page, chain, sc, nil), arrivals)
+	for k, want := range latest {
+		if cfg.BufferFence {
+			// A point miss in the in-page run still consults the sidecars.
+			// Check the band itself covers their keys too.
+			off := cfg.contentEnd() - pagePrefix(page) - 8*pageCount(page) - 50
+			if skip, ok := fenceSkip(page, off, want.Key); skip || !ok {
+				t.Fatalf("fence excludes buffered key %x", k)
+			}
+		}
+		got, ok := bufferRead(bb, cfg, page, want.Key)
+		for _, p := range chain {
+			if ok {
+				break
+			}
+			got, ok = sidecarRead(cfg, p.Buf, want.Key)
+		}
+		if !ok || !sameMessage(got, want) {
+			t.Fatalf("missing or stale message for key %x", k)
+		}
+	}
 }
 
 // FuzzNodeCorruptPageNoPanic mutates built node/sidecar pages and raw byte
@@ -1090,6 +1134,10 @@ func FuzzBufferedDualPageAndSidecarChainUntrustedBytes(f *testing.F) {
 	f.Add(byte(0x00), []byte{0x00, 0x00, 0x01, 0x02}, []byte{0x00, 0x0c, 0x99, 0x01}, []byte{0x0f, 0xfc, 0xff, 0x7f})
 	f.Add(byte(0x13), []byte{0x0f, 0xd4, 0xff, 0xff}, []byte{0x0f, 0xd4, 0xff, 0xff}, []byte{})
 	f.Add(byte(0x8a), []byte{0xff, 0xd4, 0x40, 0x00}, []byte{0x00, 0x14, 0x80, 0x01}, []byte{0xff, 0xd6, 0x20, 0x00})
+	// Clean chains exercise successful reads, merges and writer transitions.
+	for _, bits := range []byte{0x00, 0x21, 0x4a, 0x70, 0x9a} {
+		f.Add(bits, []byte{}, []byte{}, []byte{})
+	}
 
 	pageSizes := [5]int{4096, 8192, 16384, 32768, 65536}
 	type dualGolden struct {
@@ -1101,7 +1149,7 @@ func FuzzBufferedDualPageAndSidecarChainUntrustedBytes(f *testing.F) {
 		mu     sync.Mutex
 		golden = map[byte]dualGolden{}
 	)
-	getDual := func(key byte, cfg *Config) dualGolden {
+	getDual := func(t *testing.T, key byte, cfg *Config) dualGolden {
 		mu.Lock()
 		defer mu.Unlock()
 		if g, ok := golden[key]; ok {
@@ -1114,29 +1162,48 @@ func FuzzBufferedDualPageAndSidecarChainUntrustedBytes(f *testing.F) {
 			{Key: []byte("k/0020/00000002"), Ptr: 3},
 			{Key: []byte("k/0030/00000003"), Ptr: 4},
 		}
-		bb.Build(cfg, bpage, seps, 1)
-		side2 := make([]byte, cfg.PageSize)
-		InitSidecar(cfg, side2)
-		_, _ = bb.SetSidecar(cfg, bpage, side2, 11)
+		if bb.Build(cfg, bpage, seps, 1) != len(seps) {
+			t.Fatal("buffered branch build refused")
+		}
+		side1, side2 := newEmptySidecar(cfg), newEmptySidecar(cfg)
+		if !setSidecar(bb, cfg, bpage, side2, 11) {
+			t.Fatal("initial link refused")
+		}
+		// Even two batches fit together at 4 KiB. Spill explicitly at each
+		// boundary so every geometry has three populated runs.
 		var sc Scratch
-		sc.ensure(cfg)
-		for i := 0; i < 64; i++ {
-			m := Msg{Op: 1, Key: []byte(fmt.Sprintf("k/%04d/00000001", i)), Val: []byte("old")}
-			if ok, _ := bb.AppendMessage(cfg, bpage, m); !ok {
-				_, _ = bb.SpillMessage(cfg, bpage, side2, &sc, m)
+		var arrivals []Msg
+		head := side2
+		for run, value := range []string{"old", "mid", "new"} {
+			if run == 2 {
+				if !SetSidecarNext(side1, 11) || !relinkSidecar(bb, cfg, bpage, 10) {
+					t.Fatal("chain extension refused")
+				}
+				head = side1
+			}
+			for i := range 64 {
+				// Repeat half of the oldest keys, leaving some tail-only hits.
+				version := run + 1
+				if run == 2 && i%2 == 0 {
+					version = 1
+				}
+				m := Msg{Op: 1, Key: []byte(fmt.Sprintf("k/%04d/%08d", i, version)), Val: []byte(value)}
+				if run == 1 && i%2 != 0 {
+					m.Op, m.Val = 2, nil
+				}
+				if run > 0 && i == 0 {
+					if !spillMessage(bb, cfg, bpage, head, &sc, m) {
+						t.Fatalf("spill %d refused", run)
+					}
+					checkSidecarCount(t, cfg, head, 64)
+				} else if !appendMessage(bb, cfg, bpage, m) {
+					t.Fatalf("run %d append %d refused", run, i)
+				}
+				arrivals = append(arrivals, m)
 			}
 		}
-		// Spill side2 into a 2-page chain (bpage -> side1 -> side2).
-		side1 := make([]byte, cfg.PageSize)
-		InitSidecar(cfg, side1)
-		SetSidecarNext(side1, 11)
-		_, _ = bb.RelinkSidecar(cfg, bpage, 10)
-		for i := 0; i < 64; i++ {
-			m := Msg{Op: byte(1 + i%2), Key: []byte(fmt.Sprintf("k/%04d/00000002", i)), Val: []byte("mid")}
-			if ok, _ := bb.AppendMessage(cfg, bpage, m); !ok {
-				_, _ = bb.SpillMessage(cfg, bpage, side1, &sc, m)
-			}
-		}
+		chain := []ChainPage{{ID: 10, Buf: side1}, {ID: 11, Buf: side2}}
+		checkBufferedRuns(t, cfg, bpage, chain, &sc, arrivals)
 		g := dualGolden{bpage: bpage, side1: side1, side2: side2}
 		golden[key] = g
 		return g
@@ -1159,7 +1226,7 @@ func FuzzBufferedDualPageAndSidecarChainUntrustedBytes(f *testing.F) {
 			SpillDepth:  2,
 		}
 		gKey := byte(psIdx)<<5 | (cfgBits & 0x1b)
-		dg := getDual(gKey, cfg)
+		dg := getDual(t, gKey, cfg)
 
 		applyMuts := func(src, muts []byte, rawMode bool) []byte {
 			out := make([]byte, cfg.PageSize, cfg.PageSize)

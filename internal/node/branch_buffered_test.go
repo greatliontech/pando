@@ -2,13 +2,18 @@ package node
 
 import (
 	"bytes"
+	"slices"
 	"sort"
 	"testing"
+
+	"pgregory.net/rapid"
 )
 
-// msgStream derives a deterministic message stream from a corpus: keys
-// with alternating op bytes and short values (buffered messages are
-// small writes; the gap is a scarce region).
+// msgStream exercises the node codec with opaque operation bytes. Both
+// tags carry short values, so tag 2 is not a legal tree delete. The
+// merged-run fixture uses tag 7 for key substitutions, including repeats.
+// For tree writes and live deletes, use BenchmarkWriteScattered and
+// BenchmarkBufferedFlushAndDelete in internal/tree.
 func msgStream(n int) []Msg {
 	c := dnsCorpus(n)
 	msgs := make([]Msg, 0, len(c.Entries))
@@ -16,6 +21,26 @@ func msgStream(n int) []Msg {
 		msgs = append(msgs, Msg{Op: byte(1 + i%2), Key: e.Key, Val: e.Val[:min(12, len(e.Val))]})
 	}
 	return msgs
+}
+
+func sameMessage(a, b Msg) bool {
+	return a.Op == b.Op && bytes.Equal(a.Key, b.Key) && bytes.Equal(a.Val, b.Val)
+}
+
+// A stable key sort preserves all equal-key arrivals, oldest first.
+func checkMessageOrder(t rapid.TB, got, arrivals []Msg) {
+	t.Helper()
+	if len(got) != len(arrivals) {
+		t.Fatalf("got %d messages, want %d", len(got), len(arrivals))
+	}
+	want := slices.Clone(arrivals)
+	slices.SortStableFunc(want, func(a, b Msg) int { return bytes.Compare(a.Key, b.Key) })
+	for i, m := range want {
+		if !sameMessage(got[i], m) {
+			t.Fatalf("message %d: got op %d key %x, want op %d key %x (values equal: %t)",
+				i, got[i].Op, got[i].Key, m.Op, m.Key, bytes.Equal(got[i].Val, m.Val))
+		}
+	}
 }
 
 // fixtureSeps builds branch separators from the stream's sorted keys,
@@ -130,7 +155,7 @@ func TestBufferOracle(t *testing.T) {
 				if !ok {
 					t.Fatalf("miss on buffered key %x", k)
 				}
-				if got.Op != want.Op || !bytes.Equal(got.Val, want.Val) {
+				if !sameMessage(got, want) {
 					t.Fatalf("key %x: stale message", k)
 				}
 			}
@@ -153,16 +178,7 @@ func TestBufferOracle(t *testing.T) {
 			l.DrainBuffer(cfg, page, func(m Msg) {
 				drained = append(drained, Msg{Op: m.Op, Key: bytes.Clone(m.Key), Val: bytes.Clone(m.Val)})
 			})
-			if len(drained) != len(model) {
-				t.Fatalf("drained %d, appended %d", len(drained), len(model))
-			}
-			want := append([]Msg(nil), model...)
-			sort.SliceStable(want, func(i, j int) bool { return bytes.Compare(want[i].Key, want[j].Key) < 0 })
-			for i := range want {
-				if want[i].Op != drained[i].Op || !bytes.Equal(drained[i].Key, want[i].Key) || !bytes.Equal(drained[i].Val, want[i].Val) {
-					t.Fatalf("drain order/content mismatch at %d", i)
-				}
-			}
+			checkMessageOrder(t, drained, model)
 			if bufferCount(l, cfg, page) != 0 {
 				t.Fatal("buffer not empty after drain")
 			}
@@ -423,16 +439,17 @@ func TestBufferGoldenEncoding(t *testing.T) {
 }
 
 // FuzzBufferOps drives append/read/drain/link/spill cycles against a
-// two-run model: inRun mirrors the in-page run, sideRun the sidecar
-// (kept in drain order — merging side-first-on-ties equals a stable
-// key-sort of side-then-in concatenation).
+// two-run model: inRun and sideRun hold the in-page and spilled
+// arrivals respectively. A spill moves the whole in-page run.
 func FuzzBufferOps(f *testing.F) {
 	f.Add([]byte{0x01, 0x42, 0x03, 0x80, 0x11, 0x22, 0xf0})
 	f.Add([]byte{0xff, 0x00, 0xaa, 0x55, 0x10, 0x20, 0x30})
 	f.Add([]byte{0x04, 0x01, 0x01, 0x05, 0x40, 0x09, 0x05, 0x41, 0x09, 0x03, 0x00, 0x00})
+	// Link, fill a 4 KiB page with 25-byte messages including offsets, spill.
+	f.Add(append([]byte{4, 0, 0}, bytes.Repeat([]byte{5, 16, 1}, 180)...))
 	f.Fuzz(func(t *testing.T, data []byte) {
 		l := BranchBuffered{}
-		for _, cfg := range bufferedConfigs() {
+		for _, cfg := range []*Config{sidecarConfig(false), sidecarConfig(true)} {
 			page := make([]byte, cfg.PageSize)
 			seps := []Sep{{Key: []byte{0x20}, Ptr: 1}, {Key: []byte{0x60}, Ptr: 2}}
 			l.Build(cfg, page, seps, 9)
@@ -440,21 +457,6 @@ func FuzzBufferOps(f *testing.F) {
 			var sc Scratch
 			linked := false
 			var inRun, sideRun []Msg
-			mergeModel := func() []Msg {
-				all := append(append([]Msg(nil), sideRun...), inRun...)
-				sort.SliceStable(all, func(i, j int) bool { return bytes.Compare(all[i].Key, all[j].Key) < 0 })
-				return all
-			}
-			checkDrain := func(drained, want []Msg) {
-				if len(drained) != len(want) {
-					t.Fatalf("drained %d, model %d", len(drained), len(want))
-				}
-				for i := range want {
-					if want[i].Op != drained[i].Op || !bytes.Equal(want[i].Key, drained[i].Key) || !bytes.Equal(want[i].Val, drained[i].Val) {
-						t.Fatalf("drain mismatch at %d", i)
-					}
-				}
-			}
 			for i := 0; i+2 < len(data); i += 3 {
 				op, a, v := data[i], data[i+1], data[i+2]
 				switch op % 6 {
@@ -485,7 +487,7 @@ func FuzzBufferOps(f *testing.F) {
 					if ok != (want != nil) {
 						t.Fatalf("read(%x) presence %v, model %v", key, ok, want != nil)
 					}
-					if ok && (got.Op != want.Op || !bytes.Equal(got.Val, want.Val)) {
+					if ok && !sameMessage(got, *want) {
 						t.Fatalf("read(%x) wrong message", key)
 					}
 				case 3:
@@ -495,12 +497,11 @@ func FuzzBufferOps(f *testing.F) {
 					}
 					if linked {
 						l.DrainSpilled(cfg, page, side, &sc, collect)
-						checkDrain(drained, mergeModel())
-						sideRun = sideRun[:0]
 					} else {
 						l.DrainBuffer(cfg, page, collect)
-						checkDrain(drained, mergeModel())
 					}
+					checkMessageOrder(t, drained, append(sideRun, inRun...))
+					sideRun = sideRun[:0]
 					inRun = inRun[:0]
 				case 4:
 					if linked {
@@ -528,7 +529,7 @@ func FuzzBufferOps(f *testing.F) {
 					if appendMessage(l, cfg, page, m) {
 						inRun = append(inRun, m)
 					} else if linked && spillMessage(l, cfg, page, side, &sc, m) {
-						sideRun = mergeModel()
+						sideRun = append(sideRun, inRun...)
 						inRun = append(inRun[:0], m)
 					}
 				}
@@ -541,9 +542,7 @@ func FuzzBufferOps(f *testing.F) {
 				t.Fatalf("Validate buffered branch: %v", err)
 			}
 			if linked {
-				if got := sidecarCount(cfg, side); got != len(sideRun) {
-					t.Fatalf("sidecar count %d, model %d", got, len(sideRun))
-				}
+				checkSidecarCount(t, cfg, side, len(sideRun))
 				if err := ValidateSidecar(cfg, side); err != nil {
 					t.Fatalf("ValidateSidecar: %v", err)
 				}
@@ -585,7 +584,7 @@ func TestBufferedBranchContract(t *testing.T) {
 	buf := BranchBuffered{}
 	for _, load := range []int{20, 60, 100} {
 		seps := fixtureSeps(msgs, load)
-		for _, cfg := range bufferedConfigs() {
+		for _, cfg := range append(bufferedConfigs(), sidecarConfig(false), sidecarConfig(true)) {
 			plain := make([]byte, cfg.PageSize)
 			if seg.Build(cfg, plain, seps, 0x0fff) != len(seps) {
 				t.Fatalf("s%d: plain build refused", load)
@@ -594,7 +593,14 @@ func TestBufferedBranchContract(t *testing.T) {
 			if buf.Build(cfg, page, seps, 0x0fff) != len(seps) {
 				t.Fatalf("s%d: buffered build refused", load)
 			}
-			// Live buffer state: in-page messages, then a sidecar spill.
+			// Linking moves the run trailer, so link before the first append.
+			var chain []ChainPage
+			if cfg.SpillDepth > 0 {
+				chain = []ChainPage{{ID: 0x77, Buf: newEmptySidecar(cfg)}}
+				if !setSidecar(buf, cfg, page, chain[0].Buf, chain[0].ID) {
+					t.Fatal("link refused on empty branch")
+				}
+			}
 			appended := 0
 			for _, m := range msgs[:150] {
 				if !appendMessage(buf, cfg, page, m) {
@@ -602,12 +608,18 @@ func TestBufferedBranchContract(t *testing.T) {
 				}
 				appended++
 			}
-			side := make([]byte, cfg.PageSize)
-			if appended > 0 {
-				if setSidecar(buf, cfg, page, side, 0x77) {
-					spillMessage(buf, cfg, page, side, &Scratch{}, msgs[appended%len(msgs)])
-				}
+			if appended == 0 {
+				t.Fatal("no messages fit")
 			}
+			var sc Scratch
+			if len(chain) > 0 {
+				if !spillMessage(buf, cfg, page, chain[0].Buf, &sc, msgs[appended]) {
+					t.Fatal("spill refused")
+				}
+				checkSidecarCount(t, cfg, chain[0].Buf, appended)
+				appended++
+			}
+			checkBufferedRuns(t, cfg, page, chain, &sc, msgs[:appended])
 			// DescendIdx and Ptr0 agree for probes around every separator.
 			if buf.Ptr0(cfg, page) != seg.Ptr0(cfg, plain) {
 				t.Fatalf("%s/s%d: Ptr0 diverges", cfgName(cfg), load)
@@ -639,7 +651,9 @@ func TestBufferedBranchContract(t *testing.T) {
 				}
 			}
 			// SetChild re-points identically and leaves the buffer intact.
-			before := bufferCount(buf, cfg, page)
+			lo, hi := pageDataEnd(page), cfg.contentEnd()-pagePrefix(page)-8*len(seps)
+			before, flags := bytes.Clone(page[lo:hi]), page[1]
+			wantIn := bufferCount(buf, cfg, page)
 			buf.SetChild(cfg, page, -1, 0xABCD)
 			seg.SetChild(cfg, plain, -1, 0xABCD)
 			buf.SetChild(cfg, page, len(seps)/2, 0xBEEF)
@@ -651,7 +665,7 @@ func TestBufferedBranchContract(t *testing.T) {
 			if bc := descend(buf, cfg, page, k, nil); bc != 0xBEEF || bc != descend(seg, cfg, plain, k, nil) {
 				t.Fatalf("%s/s%d: SetChild(mid) diverges", cfgName(cfg), load)
 			}
-			if bufferCount(buf, cfg, page) != before {
+			if page[1] != flags || !bytes.Equal(page[lo:hi], before) || bufferCount(buf, cfg, page) != wantIn {
 				t.Fatalf("%s/s%d: SetChild disturbed the buffer", cfgName(cfg), load)
 			}
 			// The guard stays per-layout: crossing the family's types is

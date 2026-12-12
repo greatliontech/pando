@@ -24,7 +24,7 @@ func sortedOracle(oracle map[string]string) (keys []string) {
 
 // cursorCheck runs the full cursor-vs-oracle equivalence: forward scan,
 // backward scan, random seeks with local walks, and direction changes.
-func cursorCheck(t *testing.T, tr *Tree, oracle map[string]string, rng *rand.Rand) {
+func cursorCheck(t testing.TB, tr *Tree, oracle map[string]string, rng *rand.Rand) {
 	t.Helper()
 	keys := sortedOracle(oracle)
 	cur := tr.Cursor()

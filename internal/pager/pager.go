@@ -2212,9 +2212,10 @@ func stampFrame(fb []byte) {
 
 // stampFrames writes the batch's trailing digests at each allocation's
 // declared frame granule. Window allocations are skipped — closeWindows
-// stamps them while their mapping is still writable. An exempt frame
-// head (overflow followers, RPL segment units — always frame 1) carries
-// content in its trailing bytes and is skipped.
+// stamps them while their mapping is still writable. Overflow follower
+// units (p.exempt; RPL 0x08 segments are ordinary 1-unit frames that
+// carry a trailing XXH3-64 frame digest) carry payload in their trailing
+// bytes and are skipped.
 func (p *Pager) stampFrames() {
 	if !p.checksums {
 		return

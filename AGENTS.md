@@ -28,12 +28,14 @@ env PATH="/usr/bin:$HOME/.local/bin:$HOME/go/bin:$PATH" GOTOOLCHAIN=local ~/.loc
 env PATH="/usr/bin:$HOME/.local/bin:$HOME/go/bin:$PATH" GOTOOLCHAIN=local ~/.local/bin/mlock run ~/.local/bin/stipulator check
 ```
 
-### Deterministic Simulation (`go1.27.4-dst.17` at `~/.local/bin/go`)
+### Deterministic Simulation (`godst`)
+
+Use the `GODST_VERSION` pinned in `.github/workflows/ci.yaml`. Set `GODST` to the absolute path of that toolchain's `go` executable. The coordinator and memory tests require simulation of Linux OFD locks and private anonymous mappings.
 
 ```bash
-env PATH="$HOME/.local/bin:$HOME/go/bin:$PATH" GOTOOLCHAIN=local ~/.local/bin/mlock run go vet -tags dst ./...
-env PATH="$HOME/.local/bin:$HOME/go/bin:$PATH" GOTOOLCHAIN=local ~/.local/bin/mlock run ./scripts/test-dst.sh
-env PATH="$HOME/.local/bin:$HOME/go/bin:$PATH" GOTOOLCHAIN=local ~/.local/bin/mlock run go test -tags dst -race -count=1 -run '^TestDSTExplore|^TestDSTSometimesMixedNemesis$/^explore-' .
+env -u GOROOT GOTOOLCHAIN=local ~/.local/bin/mlock run "$GODST" vet -tags dst ./...
+env GODST="$GODST" ~/.local/bin/mlock run ./scripts/test-dst.sh -timeout 30m
+env -u GOROOT GOTOOLCHAIN=local ~/.local/bin/mlock run "$GODST" test -tags dst -race -timeout 30m -count=1 -run '^TestDSTExplore|^TestDSTSometimesMixedNemesis$/^explore-' .
 ```
 
 ### Mutation Probes (`gomutant`)
@@ -42,14 +44,20 @@ env PATH="$HOME/.local/bin:$HOME/go/bin:$PATH" GOTOOLCHAIN=local ~/.local/bin/ml
 # Stock build selection (uses stock /usr/bin/go)
 env PATH="/usr/bin:$HOME/.local/bin:$HOME/go/bin:$PATH" GOTOOLCHAIN=local ~/.local/bin/mlock run ~/.local/bin/gomutant ephemeral --test-pkg <pkg> --run <TestName> --batch - < edits.json
 
-# DST-tagged selection (uses ~/.local/bin/go)
-env PATH="$HOME/.local/bin:$HOME/go/bin:$PATH" GOTOOLCHAIN=local ~/.local/bin/mlock run ~/.local/bin/gomutant ephemeral --tag dst --test-pkg . --run <TestName> --batch - < edits.json
+# DST-tagged selection (uses the same godst toolchain)
+env -u GOROOT PATH="${GODST%/*}:$PATH" GOTOOLCHAIN=local ~/.local/bin/mlock run ~/.local/bin/gomutant ephemeral --tag dst --test-pkg . --run <TestName> --batch - < edits.json
 ```
+
+### Performance changes
+
+- Before editing a hot path, map every affected caller, measure and profile the current implementation, and compare work against the workload floor. Do only the work each caller needs while preserving every contract (corruption checks, rollback, and slice ownership).
+- Isolate one change at a time against the last correct algorithm, retaining only measured improvements. Require direct-caller measurements before adding callbacks or policy flags in a shared loop, and inspect inlining, escape diagnostics, and assembly where relevant.
+- Run repeated, matched before/after benchmarks across ordinary, idle, feature-disabled, and worst-case inputs, comparing time, `B/op`, `allocs/op`, and physical space/work. Never call `b.StopTimer()`, `b.StartTimer()`, `b.ResetTimer()`, or `time.Now()` inside `for b.Loop()`, and qualify whole-engine releases against prior releases across representative public-API workloads.
 
 ### Benchmarks (`pew` under stock `/usr/bin/go`)
 
 - Every new or reshaped benchmark arm must be audited ephemerally with `go tool pprof` (`-top` and `-list` over scratch `-cpuprofile` and `-memprofile` captures outside the repo) for **both** subject attribution (confirming the timed loop measures engine work, never setup/teardown) **and** engine hotspots (tightening avoidable heap allocations, copies, or inner-loop bottlenecks).
-- `benchmarks/` and `.gomutant/` are gitignored and never committed to keep the Go module archive small and clean. Run **zero other commands** on the machine while `pew` executes locally.
+- Run benchmarks from the main agent in the background under `mlock quiet "<reason>" <cmd>`. Run **zero other commands** on the machine while `pew` executes locally. `benchmarks/` and `.gomutant/` are gitignored and never committed to keep the Go module archive small and clean.
 - Keep all package-level error sentinels as `const` string-backed error types (forbidding package-level `errors.New(...)`, cross-package `var` aliases, or `fmt.Errorf` globals), avoid non-`sync.Pool` writable package-level slice/array/struct globals (e.g. return zero-length slices via a `var b [0]byte; return b[:0:0]` helper), and mark deterministic `Benchmark*` declarations `//gofresh:pure` so `stipulator check` has zero uncacheable sentinel witnesses and local `pew` runs stay valid.
 
 ## 4. Standing Vouches

@@ -30,6 +30,19 @@ func indexKey(id, version int) []byte {
 // the same key competes across runs and within a run.
 func deepIndex(tb testing.TB, rows int, model map[string]string) *Tree {
 	tb.Helper()
+	tr, _ := buildDeepIndex(tb, rows, model, 0)
+	return tr
+}
+
+// Both deep benchmarks use the same stream, including its last partial
+// in-page run, even across layouts with different separator costs.
+const deepBenchmarkPuts = 1152
+
+// A fixed put count pins the scattered-write trace even when recording
+// a model. Require full depth at that exact point, without adapting the
+// workload to the page layout. Return the original sidecars newest first.
+func buildDeepIndex(tb testing.TB, rows int, model map[string]string, fixedPuts int) (*Tree, []node.ChainPage) {
+	tb.Helper()
 	cfg := node.Config{PageSize: 8192, GroupTarget: 16, SuffixWidth: 13,
 		SpillDepth: 8, BufferFence: true, DrainFullest: true, Checksums: true}
 	mp := newBenchMemPager()
@@ -52,13 +65,18 @@ func deepIndex(tb testing.TB, rows int, model map[string]string) *Tree {
 	}
 	mp.commitAll()
 	tr = NewWriter(cfg, leaf, branch, tr.Root(), mp, nil)
-	for step := 1; step <= 4096; step++ {
+	steps, checkEvery := 4096, 32
+	if fixedPuts > 0 {
+		steps, checkEvery = fixedPuts, fixedPuts
+	}
+	mixed := model != nil && fixedPuts == 0
+	for step := 1; step <= steps; step++ {
 		id := (step*114007 + 5131) % rows
 		k := indexKey(id, 5+step%2)
-		if model != nil && step%3 != 0 {
+		if mixed && step%3 != 0 {
 			k = indexKey((step%29)*rows/29, 4)
 		}
-		if model != nil && step%5 == 0 {
+		if mixed && step%5 == 0 {
 			_, exists := model[string(k)]
 			if ok, err := tr.Delete(k); err != nil || ok != exists {
 				tb.Fatalf("Delete(%x) = %v, %v; want %v", k, ok, err, exists)
@@ -66,14 +84,14 @@ func deepIndex(tb testing.TB, rows int, model map[string]string) *Tree {
 			delete(model, string(k))
 		} else {
 			binary.BigEndian.PutUint64(val[:], uint64(step))
-			if err := tr.Put(k, val[:]); err != nil {
-				tb.Fatal(err)
-			}
 			if model != nil {
 				model[string(k)] = string(val[:])
 			}
+			if err := tr.Put(k, val[:]); err != nil {
+				tb.Fatal(err)
+			}
 		}
-		if step%32 != 0 {
+		if step%checkEvery != 0 {
 			continue
 		}
 		root := mp.Run(tr.Root(), tr.runUnits)
@@ -94,11 +112,11 @@ func deepIndex(tb testing.TB, rows int, model map[string]string) *Tree {
 		}
 		if len(chain) == cfg.SpillDepth && n > 0 {
 			mp.commitAll()
-			return NewReader(cfg, leaf, branch, tr.Root(), mp)
+			return NewReader(cfg, leaf, branch, tr.Root(), mp), chain
 		}
 	}
-	tb.Fatal("did not reach eight sidecars and a populated in-page run")
-	return nil
+	tb.Fatalf("did not reach eight sidecars and a populated in-page run in %d steps", steps)
+	return nil, nil
 }
 
 func TestDeepSidecarCursor(t *testing.T) {
@@ -407,7 +425,7 @@ func TestSidecarCursorBadRecord(t *testing.T) {
 //gofresh:pure
 func BenchmarkDeepSidecarCursor(b *testing.B) {
 	const rows = 1 << 16
-	tr := deepIndex(b, rows, nil)
+	tr, _ := buildDeepIndex(b, rows, nil, deepBenchmarkPuts)
 	rng := rand.New(rand.NewPCG(1234, 5678))
 	probes := make([][]byte, benchProbeMask+1)
 	for i := range probes {
@@ -462,4 +480,286 @@ func BenchmarkDeepSidecarCursor(b *testing.B) {
 			}
 		})
 	}
+}
+
+// The checksummed fixture reads every node and sidecar through Frame.
+// Trace only the untimed pass; the benchmark uses the original reader.
+type deepGetTrace struct {
+	PageReader
+	ids []node.UnitID
+}
+
+func (r *deepGetTrace) Frame(id node.UnitID, n int) ([]byte, error) {
+	r.ids = append(r.ids, id)
+	return r.PageReader.Frame(id, n)
+}
+
+type deepGetCase struct {
+	name   string
+	keys   [][]byte
+	frames int
+	hit    bool
+}
+
+// checkMergedContents verifies the full merged cursor view against want,
+// including buffered updates that a leaf-only walk would miss.
+func checkMergedContents(tb testing.TB, tr *Tree, want map[string]string) {
+	tb.Helper()
+	cursorCheck(tb, tr, want, rand.New(rand.NewPCG(13, 17)))
+}
+
+func deepGetFixture(tb testing.TB) (*Tree, []deepGetCase) {
+	tb.Helper()
+	const rows, run, sample = 1 << 16, 143, 64
+	want := make(map[string]string, 4*rows+deepBenchmarkPuts)
+	tr, chain := buildDeepIndex(tb, rows, want, deepBenchmarkPuts)
+	root := tr.r.Run(tr.Root(), tr.runUnits)
+	if n := bufferCount(tr.bb, &tr.cfg, root); n != 8 || len(chain) != 8 || len(want) != 4*rows+8*run+8 {
+		tb.Fatalf("in-page=%d sidecars=%d keys=%d", n, len(chain), len(want))
+	}
+	// Root, newest-to-oldest sidecars, then one lower branch and a leaf.
+	path := [11]node.UnitID{tr.Root()}
+	for i, page := range chain {
+		if n := sidecarCount(&tr.cfg, page.Buf); n != run {
+			tb.Fatalf("sidecar %d: %d messages, want %d", i+1, n, run)
+		}
+		path[i+1] = page.ID
+	}
+	checkMergedContents(tb, tr, want)
+
+	// The first link can shrink a 144-message window to 143. Sorted
+	// replay then swaps puts 104 and 144 between the oldest two runs.
+	// Both IDs are in the upper half; use lower-half rows for identical
+	// ranks in both runs, including the loaded and absent versions.
+	var inPage, first, deepest, leaf, miss [][]byte
+	for step := 1; step <= deepBenchmarkPuts; step++ {
+		id := (step*114007 + 5131) % rows
+		version := 5 + step%2
+		switch {
+		case step > 8*run:
+			inPage = append(inPage, indexKey(id, version))
+		case step > 7*run && len(first) < sample:
+			first = append(first, indexKey(id, version))
+		case step <= run && id < rows/2 && len(deepest) < sample:
+			deepest = append(deepest, indexKey(id, version))
+			leaf = append(leaf, indexKey(id, 4))
+			miss = append(miss, indexKey(id, 7))
+		}
+	}
+	if len(inPage) != 8 || len(first) != sample || len(deepest) != sample {
+		tb.Fatalf("probe counts: in-page=%d first=%d deepest=%d", len(inPage), len(first), len(deepest))
+	}
+	cases := []deepGetCase{
+		{"InPage", inPage, 1, true},
+		{"FirstSidecar", first, 2, true},
+		{"DeepestSidecar", deepest, 9, true},
+		{"Leaf", leaf, 11, true},
+		{"Miss", miss, 11, false},
+	}
+	trace := &deepGetTrace{PageReader: tr.r}
+	rd := NewReader(tr.cfg, tr.leaf, tr.branch, tr.Root(), trace)
+	for _, tc := range cases {
+		for i, key := range tc.keys {
+			if tc.frames == len(path) {
+				// Both versions must reach the same loaded leaf.
+				path[9] = descend(tr.branch, &tr.cfg, root, leaf[i], nil)
+				child := tr.r.Run(path[9], tr.runUnits)
+				path[10] = descend(tr.branch, &tr.cfg, child, leaf[i], nil)
+			}
+			trace.ids = trace.ids[:0]
+			v, ok, err := rd.Get(key)
+			value, live := want[string(key)]
+			if err != nil || live != tc.hit || ok != live || string(v) != value || (!ok && v != nil) {
+				tb.Fatalf("%s Get(%x) = %x,%v,%v; want %x,%v", tc.name, key, v, ok, err, value, tc.hit)
+			}
+			if !slices.Equal(trace.ids, path[:tc.frames]) {
+				tb.Fatalf("%s Get(%x) read %v, want %v", tc.name, key, trace.ids, path[:tc.frames])
+			}
+		}
+	}
+	return tr, cases
+}
+
+func TestDeepSidecarGet(t *testing.T) {
+	tr, cases := deepGetFixture(t)
+	c := tr.Cursor()
+	for _, tc := range cases {
+		for _, key := range tc.keys {
+			v, ok, err := tr.Get(key)
+			if err != nil || ok != tc.hit || (!ok && v != nil) {
+				t.Fatalf("%s Get(%x) = %x,%v,%v", tc.name, key, v, ok, err)
+			}
+			// Even the misses have an older version immediately above them.
+			if !c.SeekGE(key) || bytes.Equal(c.Key(), key) != ok {
+				t.Fatalf("SeekGE(%x) = %x, %v", key, c.Key(), c.Err())
+			}
+			if ok {
+				want, err := c.Value()
+				if err != nil || len(v) != 12 || len(want) != len(v) || &v[0] != &want[0] {
+					t.Fatalf("%s Get(%x) did not borrow the cursor value: %v", tc.name, key, err)
+				}
+			}
+		}
+	}
+}
+
+// BenchmarkDeepSidecarGet isolates each stopping point on a loaded buffered tree.
+//
+//gofresh:pure
+func BenchmarkDeepSidecarGet(b *testing.B) {
+	tr, cases := deepGetFixture(b)
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			mask := len(tc.keys) - 1 // 8 or 64 precomputed probes
+			b.ReportAllocs()
+			for i := 0; b.Loop(); i++ {
+				v, ok, err := tr.Get(tc.keys[i&mask])
+				if err != nil || ok != tc.hit || (v != nil) != tc.hit {
+					b.Fatal(ok, err)
+				}
+			}
+		})
+	}
+}
+
+// Check both roots after the cut: the committed view must still match
+// the input trace, and the writer must expose exactly its survivors.
+func checkDeepCut(tb testing.TB, base, tr *Tree, chain []node.ChainPage, want map[string]string, lo, hi []byte) (removed, retained int) {
+	tb.Helper()
+	checkMergedContents(tb, base, want)
+	before := len(want)
+	rangeOracle(want, lo, hi)
+	checkMergedContents(tb, tr, want)
+
+	// Each of the eight original sidecars spans two allocation units.
+	retired := make(map[node.UnitID]int)
+	for _, page := range chain {
+		for i := range base.runUnits {
+			retired[page.ID+node.UnitID(i)] = 0
+		}
+	}
+	if len(retired) != 16 {
+		tb.Fatalf("original root chain spans %d distinct units, want 16", len(retired))
+	}
+	for _, id := range base.r.(*memPager).retiredList {
+		if _, ok := retired[id]; ok {
+			retired[id]++
+		}
+	}
+	for id, n := range retired {
+		if n != 1 {
+			tb.Fatalf("sidecar unit %d retired %d times, want once", id, n)
+		}
+	}
+	check := func(first node.UnitID, units int) {
+		for i := range units {
+			if id := first + node.UnitID(i); retired[id] != 0 {
+				tb.Fatalf("retired sidecar unit %d still reachable", id)
+			}
+		}
+	}
+	if err := tr.Reach(check, check); err != nil {
+		tb.Fatal(err)
+	}
+	return before - len(want), len(want)
+}
+
+func TestDeepSidecarDeleteRangeReplay(t *testing.T) {
+	const rows = 1024
+	want := make(map[string]string)
+	base, chain := buildDeepIndex(t, rows, want, 0)
+	// Both boundaries split a version group. Version 3 on the left
+	// must disappear; version 2 on the right must remain.
+	lo, hi := indexKey(rows/4, 3), indexKey(3*rows/4, 2)
+
+	// Witness both directions of an equal-key conflict across runs:
+	// a newer delete on the left and a newer put on the right.
+	var deleted, revived bool
+	tail := chain[len(chain)-1].Buf
+	for i := range sidecarCount(&base.cfg, tail) {
+		old, err := node.SidecarAt(&base.cfg, tail, i)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fresh, ok, err := node.SidecarRead(&base.cfg, chain[0].Buf, old.Key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !ok {
+			continue
+		}
+		v, live := want[string(old.Key)]
+		if bytes.Compare(old.Key, lo) < 0 && old.Op == opPut && fresh.Op == opDel && !live {
+			deleted = true
+		}
+		if bytes.Compare(old.Key, hi) >= 0 && old.Op == opDel && fresh.Op == opPut && live && string(fresh.Val) == v {
+			revived = true
+		}
+	}
+	if !deleted || !revived {
+		t.Fatalf("missing cross-run conflicts: deleted=%v revived=%v", deleted, revived)
+	}
+	m := base.r.(*memPager)
+	m.retiredList = m.retiredList[:0]
+	tr := NewWriter(base.cfg, base.leaf, base.branch, base.Root(), m, nil)
+	if err := tr.DeleteRange(lo, hi); err != nil {
+		t.Fatal(err)
+	}
+	checkDeepCut(t, base, tr, chain, want, lo, hi)
+}
+
+// BenchmarkDeepSidecarDeleteRange removes the middle half of a sorted
+// versioned index with eight sidecars at the root. All scattered puts
+// must still be pending, with work to discard inside the cut and replay
+// on both sides. Checkpoint rewind executes inline in O(1) without
+// stopping or starting the benchmark timer inside b.Loop.
+//
+//gofresh:pure
+func BenchmarkDeepSidecarDeleteRange(b *testing.B) {
+	const rows, puts = 1 << 16, deepBenchmarkPuts
+	want := make(map[string]string, 4*rows+puts)
+	base, chain := buildDeepIndex(b, rows, want, puts)
+	m := base.r.(*memPager)
+	lo, hi := indexKey(rows/4, 7), indexKey(3*rows/4, 7)
+	inPage := bufferCount(base.bb, &base.cfg, m.Run(base.Root(), base.runUnits))
+	var left, middle, right int
+	for _, page := range chain {
+		for i := range sidecarCount(&base.cfg, page.Buf) {
+			msg, err := node.SidecarAt(&base.cfg, page.Buf, i)
+			if err != nil {
+				b.Fatal(err)
+			}
+			switch {
+			case bytes.Compare(msg.Key, lo) < 0:
+				left++
+			case bytes.Compare(msg.Key, hi) >= 0:
+				right++
+			default:
+				middle++
+			}
+		}
+	}
+	if inPage+left+middle+right != puts || len(want) != 4*rows+puts || left == 0 || middle == 0 || right == 0 {
+		b.Fatalf("root=%d sidecars=%d/%d/%d keys=%d", inPage, left, middle, right, len(want))
+	}
+
+	cp := m.save()
+	m.retiredList = m.retiredList[:0]
+	tr := NewWriter(base.cfg, base.leaf, base.branch, base.Root(), m, nil)
+	if err := tr.DeleteRange(lo, hi); err != nil { // warm writer and pager scratch
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		m.restore(cp)
+		tr.ResetWriter(base.cfg, base.leaf, base.branch, base.Root(), m, nil)
+		if err := tr.DeleteRange(lo, hi); err != nil {
+			b.Fatal(err)
+		}
+	}
+	removed, retained := checkDeepCut(b, base, tr, chain, want, lo, hi)
+	b.ReportMetric(float64(removed), "removed/op")
+	b.ReportMetric(float64(retained), "retained/op")
+	b.ReportMetric(float64(len(m.retiredList)), "retired-units/op")
+	b.ReportMetric(float64(m.next-cp.next), "units/op")
 }

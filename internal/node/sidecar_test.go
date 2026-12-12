@@ -2,14 +2,35 @@ package node
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"runtime"
-	"sort"
 	"testing"
 )
 
 func zeroPage(cfg *Config) []byte { return make([]byte, cfg.PageSize) }
+
+// A sidecar's header has only a type byte. Even on a nonempty page,
+// the message count lives solely in the run trailer, before any footer.
+func checkSidecarCount(t *testing.T, cfg *Config, side []byte, want int) {
+	t.Helper()
+	if got := [12]byte(side); got != [12]byte{0x07} {
+		t.Fatalf("sidecar header %x, want type 07 followed by zeros", got)
+	}
+	end := len(side)
+	if cfg.Encrypted {
+		end -= 40
+	} else if cfg.Checksums {
+		end -= 8
+	}
+	if got := int(binary.LittleEndian.Uint16(side[end-4:])); got != want {
+		t.Fatalf("sidecar trailer count %d, model %d", got, want)
+	}
+	if got := sidecarCount(cfg, side); got != want {
+		t.Fatalf("decoded sidecar count %d, model %d", got, want)
+	}
+}
 
 // TestSidecarSpillOracle: appends overflow the in-page run into the
 // sidecar via SpillMessage; reads see the newest message across both
@@ -22,15 +43,28 @@ func TestSidecarSpillOracle(t *testing.T) {
 	// sidecar before it fills.
 	seps := fixtureSeps(msgs, 100)
 	l := BranchBuffered{}
-	for _, cfg := range bufferedConfigs() {
-		t.Run(cfgName(cfg), func(t *testing.T) {
+	raw, encrypted := sidecarConfig(false), sidecarConfig(true)
+	raw.Checksums, encrypted.Checksums = false, false
+	encrypted.Encrypted = true
+	for _, tc := range []struct {
+		name string
+		cfg  *Config
+	}{
+		{"plain", sidecarConfig(false)},
+		{"fenced", sidecarConfig(true)},
+		{"raw", raw},
+		{"encrypted", encrypted},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := tc.cfg
 			var sc Scratch
 			page := make([]byte, cfg.PageSize)
 			if n := l.Build(cfg, page, seps, 0x0fff); n != len(seps) {
 				t.Fatalf("only %d separators fit", n)
 			}
-			side := make([]byte, cfg.PageSize)
+			side := bytes.Repeat([]byte{0xff}, cfg.PageSize)
 			InitSidecar(cfg, side)
+			checkSidecarCount(t, cfg, side, 0)
 			if !setSidecar(l, cfg, page, side, 0x51de) {
 				t.Fatal("SetSidecar failed")
 			}
@@ -45,6 +79,8 @@ func TestSidecarSpillOracle(t *testing.T) {
 					if !spillMessage(l, cfg, page, side, &sc, m) {
 						return false
 					}
+					// All earlier arrivals have spilled; m starts the next run.
+					checkSidecarCount(t, cfg, side, len(model))
 					spills++
 				}
 				model = append(model, m)
@@ -86,7 +122,7 @@ func TestSidecarSpillOracle(t *testing.T) {
 				if !ok {
 					t.Fatalf("miss on buffered key %x", k)
 				}
-				if got.Op != want.Op || !bytes.Equal(got.Val, want.Val) {
+				if !sameMessage(got, want) {
 					t.Fatalf("key %x: stale message (got op %d val %x)", k, got.Op, got.Val)
 				}
 			}
@@ -112,17 +148,7 @@ func TestSidecarSpillOracle(t *testing.T) {
 			l.DrainSpilled(cfg, page, side, &Scratch{}, func(m Msg) {
 				drained = append(drained, Msg{Op: m.Op, Key: bytes.Clone(m.Key), Val: bytes.Clone(m.Val)})
 			})
-			if len(drained) != len(model) {
-				t.Fatalf("drained %d, appended %d", len(drained), len(model))
-			}
-			want := append([]Msg(nil), model...)
-			sort.SliceStable(want, func(i, j int) bool { return bytes.Compare(want[i].Key, want[j].Key) < 0 })
-			for i := range want {
-				if want[i].Op != drained[i].Op || !bytes.Equal(drained[i].Key, want[i].Key) || !bytes.Equal(drained[i].Val, want[i].Val) {
-					t.Fatalf("drain order/content mismatch at %d: got op %d key %x, want op %d key %x",
-						i, drained[i].Op, drained[i].Key, want[i].Op, want[i].Key)
-				}
-			}
+			checkMessageOrder(t, drained, model)
 			if bufferCount(l, cfg, page) != 0 || sidecarCount(cfg, side) != 0 {
 				t.Fatal("runs not empty after merged drain")
 			}
@@ -501,15 +527,14 @@ func TestAppendRunsMatchTheirWalks(t *testing.T) {
 	if sidecarCount(cfg, side) == 0 || bufferCount(l, cfg, page) == 0 {
 		t.Fatal("test premise broken: both runs must hold messages")
 	}
-	same := func(a, b Msg) bool { return a.Op == b.Op && bytes.Equal(a.Key, b.Key) && bytes.Equal(a.Val, b.Val) }
 	prefix := []Msg{{Op: 9, Key: []byte("prefix")}}
 	got, err := l.appendBufferRun(cfg, page, prefix)
 	must(err)
-	if len(got) != 1+bufferCount(l, cfg, page) || !same(got[0], prefix[0]) {
+	if len(got) != 1+bufferCount(l, cfg, page) || !sameMessage(got[0], prefix[0]) {
 		t.Fatalf("buffer run: %d messages after the prefix, want %d", len(got)-1, bufferCount(l, cfg, page))
 	}
 	for i, m := range got[1:] {
-		if !same(m, bufferAt(l, cfg, page, i)) {
+		if !sameMessage(m, bufferAt(l, cfg, page, i)) {
 			t.Fatalf("buffer run message %d differs from BufferAt", i)
 		}
 	}
@@ -520,7 +545,7 @@ func TestAppendRunsMatchTheirWalks(t *testing.T) {
 	}
 	lo, hi, _, _ := sidecarRun(cfg, side)
 	for i, m := range got[1:] {
-		if r, ok := runAt(side, lo, hi, i); !ok || !same(m, r) {
+		if r, ok := runAt(side, lo, hi, i); !ok || !sameMessage(m, r) {
 			t.Fatalf("sidecar run message %d differs from the run", i)
 		}
 	}
@@ -590,11 +615,12 @@ func TestSpillDrainWarmScratchAllocatesNothing(t *testing.T) {
 }
 
 // buildMergedRunFixture builds a buffered page with a sidecar chain of
-// exactly depth pages, every run non-empty, fed from a message stream
-// of n with every thirteenth message an equal key behind a much
-// earlier arrival (in an older run once a chain holds the past);
-// added reports each message that landed and whether it was such a
-// duplicate. The chain is extended as the tree extends it: a fresh
+// exactly depth pages, every run non-empty. At positive multiples of
+// 13, substitute the key at half the index in the original stream.
+// added reports each arrival; dup marks a candidate for a tie, not a
+// guaranteed repeat. For example, index 26 uses key 13, but index 13
+// used key 6. Check actual run membership before relying on a tie.
+// The chain is extended as the tree extends it: a fresh
 // head linked to the former one when the head cannot absorb a spill;
 // the spills run on sc, the scratch the caller's merged runs then
 // share with them, as the tree's one scratch does.
@@ -663,11 +689,11 @@ func buildMergedRunFixture(tb testing.TB, cfg *Config, sc *Scratch, depth, n int
 // dst allocates exactly the run once, a warm dst nothing — and never
 // aliasing the scratch, whose next use overwrites it.
 func TestMergedRunOverChains(t *testing.T) {
-	cfg := sidecarConfig(false)
 	l := BranchBuffered{}
-	same := func(a, b Msg) bool { return a.Op == b.Op && bytes.Equal(a.Key, b.Key) && bytes.Equal(a.Val, b.Val) }
 	for depth := 0; depth <= 3; depth++ {
 		t.Run(fmt.Sprintf("depth%d", depth), func(t *testing.T) {
+			cfg := sidecarConfig(false)
+			cfg.SpillDepth = depth
 			sc := &Scratch{}
 			var model []Msg // arrival order
 			var dups [][]byte
@@ -699,19 +725,13 @@ func TestMergedRunOverChains(t *testing.T) {
 					t.Fatal("premise: no equal key spans two runs")
 				}
 			}
-			want := append([]Msg(nil), model...)
-			sort.SliceStable(want, func(i, j int) bool { return bytes.Compare(want[i].Key, want[j].Key) < 0 })
 			got := mergedRun(l, cfg, page, chain, sc, nil)
-			if len(got) != len(want) || cap(got) != len(want) {
-				t.Fatalf("merged %d messages in a buffer of %d, appended %d", len(got), cap(got), len(want))
+			checkMessageOrder(t, got, model)
+			if cap(got) != len(model) {
+				t.Fatalf("merged %d messages in a buffer of %d", len(got), cap(got))
 			}
 			if n := testing.AllocsPerRun(5, func() { mergedRun(l, cfg, page, chain, sc, nil) }); n != 1 {
 				t.Fatalf("a cold merged run allocated %v times, want the one buffer", n)
-			}
-			for i := range want {
-				if !same(got[i], want[i]) {
-					t.Fatalf("merged run differs at %d: got op %d key %x, want op %d key %x", i, got[i].Op, got[i].Key, want[i].Op, want[i].Key)
-				}
 			}
 			if cap(sc.msgs) > 0 && &got[0] == &sc.msgs[:1][0] || cap(sc.merged) > 0 && &got[0] == &sc.merged[:1][0] {
 				t.Fatal("the merged run aliases the scratch")
@@ -748,7 +768,7 @@ func TestSidecarAt(t *testing.T) {
 	}
 	for i, w := range want {
 		got, err := SidecarAt(cfg, side, i)
-		if err != nil || got.Op != w.Op || !bytes.Equal(got.Key, w.Key) || !bytes.Equal(got.Val, w.Val) {
+		if err != nil || !sameMessage(got, w) {
 			t.Fatalf("SidecarAt(%d) = (%+v, %v), want (%+v, nil)", i, got, err, w)
 		}
 	}

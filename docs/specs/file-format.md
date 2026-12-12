@@ -110,9 +110,9 @@ This spec defines the on-disk wire format of the database file head, registry re
 |---|---|---|
 | `0` | `Type` `u8` | page type (`REQ-format-page-type`) |
 | `1` | `Flags` `u8` | type-specific flags (`0` unless specified) |
-| `2:4` | `Count` `u16` | entry count (leaf/sidecar) or separator count (branch) |
+| `2:4` | `Count` `u16` | leaf: entry count; branch: separator count; sidecar: `0` (message count in the run trailer only, `REQ-format-message-encoding`) |
 | `4:6` | `Aux` `u16` | leaf: restart-group count; segregated/buffered branch: shared prefix length; plain branch/sidecar: `0` |
-| `6:8` | `DataEnd` `u16` | end offset of forward-packed content (groups, directory, or suffix heap) |
+| `6:8` | `DataEnd` `u16` | leaf/branch: end offset of forward-packed content (groups, directory, or suffix heap); sidecar: `0` |
 | `8:10` | `RegionBase` `u16` | segregated leaf: `VBase` (`0` when empty); plain branch: `CellTop` (`0` when empty); others: `0` |
 | `10:12` | `ExtOrZero` `u16` | leaf: overflow extent reference count (`REQ-format-leaf-extent-count`); branch/sidecar: `0` |
 
