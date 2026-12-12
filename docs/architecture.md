@@ -40,10 +40,14 @@ Every tree in a `DB` chooses its own node layout at `CreateTree` time:
 - Leaves can be `LeafInterleaved` (key and value stored together for single-touch point lookups) or `LeafSegregated` (keys packed contiguously ahead of values for dense prefix scanning).
 - Branches can be `BranchPlain`, `BranchSegregated` (prefix-compressed separators for higher fanout), or `BranchBuffered` (B-epsilon interior nodes reserving page space — plus an optional bounded chain of `SidecarDepth` spill pages — to buffer upsert and delete messages before draining them down to children in batches).
 
+`BufferReservePercent` trades separator fanout for room to batch writes in each buffered branch. It guides bulk loading and separator growth. Splits and deletions can still use the full page, so a packing target never invalidates an existing branch. `SidecarDepth` adds space independently, at the cost of more runs to search. A linked branch drains its entire chain, even with `DrainFullest`.
+
 Buffered cursors search the sorted offsets of each pending run on the descent path. `SeekGE` and `SeekLT` use opposite sides of the same lower bound, so a predecessor masked by a delete can be skipped without restarting at the root. The cursor compares run heads with the leaf stream and observes sibling boundaries before emitting a key. For repeated seeks through the same branch, it can amortize the searches by merging that branch's runs into a cursor-local view. Values stay borrowed from their original pages in either case.
 
 ### Why
 Real applications rarely have one uniform access pattern across every table and index. Primary tables and configuration catalogs are often read-heavy or append-mostly, while secondary indexes suffer random single-key churn across a large keyspace. Selecting B+tree vs. B-epsilon *per tree* inside one atomic database gives read-heavy trees zero interior merge overhead while write-heavy trees amortize random I/O across buffered flushes.
+
+For a scattered index, compare both layouts over multiple fill and drain cycles with the same keys, leaf layout and node size. Buffering can cut physical writes by combining changes to the same leaves, yet make point reads and the batches that trigger drains slower. Include any conflict reads in the write workload. Compare bytes written per batch and tail latency alongside tree height and live page counts: a freshly loaded index has no pending messages, and a single snapshot can miss most of the drain cost.
 
 ### Why alternatives were rejected
 - **Mandatory B-epsilon buffering on every tree:** Even an empty interior buffer check and merge cursor setup add overhead to hot point lookups and tight cursor scans. Unbuffered trees in `pando` take a direct B+tree fast path with zero merge machinery.

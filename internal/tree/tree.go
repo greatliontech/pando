@@ -106,8 +106,8 @@ type Tree struct {
 	// vouch for in place of park: the page or run head, the units it
 	// names that go unretired, and the verdict (DropLenient).
 	skip func(id node.UnitID, units int, err error)
-	// dropRetired, while a drop walks, holds every unit the walk
-	// retired: a unit named twice — a reference rotted onto a run or
+	// dropRetired tracks units retired during Drop or DeleteRange.
+	// A unit named twice — a reference rotted onto a run or
 	// frame already retired, which a judge cannot see on a store
 	// without checksums — is a verdict, never a second retirement.
 	dropRetired *unitSet
@@ -504,8 +504,8 @@ func (t *Tree) retireNode(id node.UnitID) {
 	t.retireRun(id, t.runUnits)
 }
 
-// retireRun hands a run of n units at first to Retire — under a drop
-// walk, once: a run any unit of which the walk already retired is
+// retireRun hands a run of n units at first to RetireRun. During a
+// drop or range deletion, a run sharing any previously retired unit is
 // refused whole as the structure's verdict (parked, or a lenient
 // drop's skip, named by its head), none of it retired again.
 func (t *Tree) retireRun(first node.UnitID, n int) {
@@ -519,11 +519,10 @@ func (t *Tree) retireRun(first node.UnitID, n int) {
 	t.w.RetireRun(first, n)
 }
 
-// unitSet is a drop walk's retirement set: a paged bitmap over unit
-// ids — one 4 KiB block of bits per region of 32 Ki units, a block
-// allocated the first time the walk retires a unit in its region —
-// so its memory is proportional to the regions the tree touches,
-// bounded by the units it retires, never by the file (a dense bitmap
+// unitSet tracks units during structural walks. Its paged bitmap
+// uses one 4 KiB block per region of 32 Ki units, acquired on the
+// first mark in that region. The number of active blocks is bounded
+// by the number of marked units, regardless of file size (a dense bitmap
 // sized by the highest id would zero one bit per unit of the file
 // below the tree, tens of megabytes for a tiny tree at a large
 // file's tail; a map per unit was measured at +90% on an
