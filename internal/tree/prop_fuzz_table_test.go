@@ -81,7 +81,7 @@ func TestPropTreeStatefulOracle(t *testing.T) {
 			Checksums:    !enc && rapid.Bool().Draw(t, "checksums"),
 			Encrypted:    enc,
 			BufferFence:  rapid.Bool().Draw(t, "fence"),
-			SpillDepth:   rapid.IntRange(0, 2).Draw(t, "spillDepth"),
+			SpillDepth:   rapid.SampledFrom([]int{0, 1, 2, 8, node.MaxSpillDepth}).Draw(t, "spillDepth"),
 			DrainFullest: rapid.Bool().Draw(t, "drainFullest"),
 		}
 
@@ -110,6 +110,9 @@ func TestPropTreeStatefulOracle(t *testing.T) {
 				burst := rapid.IntRange(8, 28).Draw(t, fmt.Sprintf("burst%d", step))
 				if testing.Short() && burst > 14 {
 					burst = 14
+				}
+				if _, buffered := lc.branch.(BufferedBranch); buffered && cfg.SpillDepth >= 8 && exp == 0 && step == 0 {
+					burst = 400 // enough small messages to span multiple sidecars
 				}
 				for b := 0; b < burst; b++ {
 					var k []byte

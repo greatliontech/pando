@@ -3150,3 +3150,33 @@ bindings {
   role: BINDING_ROLE_TESTS
   shape_hash: "ba6c09f5c9a16aa7ddd6426de8c5efa92aa2030e4401b2c8d553d30da5c4a729"
 }
+
+bindings {
+  requirement_id: "REQ-core-cursor-order"
+  content_hash: "efb3a8915ff26f8460520bf8239eb74b6e9deec5b0c67d29fec834edfa638d8c"
+  source_hash: "e98558df4bf2710617e3ec45076e432ae42924d36ccc2e35ff333eeecc977262"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/tree.TestDeepSidecarCursor"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "25f9f50680752e7eb13c61896458dbc0b35869bd5942be475705eabd85ce894c"
+}
+
+bindings {
+  requirement_id: "REQ-core-cursor-bounds"
+  content_hash: "088f2b6b2ca3cb97ba22a53ab88f6f92d70f8f46c05a0342ee85857e1c5b7406"
+  source_hash: "5f5523c1e995844808cfb1f5d8b4c9336fcbf02b1e4f02be9f94cb82f44d62bc"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/tree.TestDeepSidecarCursor"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "25f9f50680752e7eb13c61896458dbc0b35869bd5942be475705eabd85ce894c"
+}
+
+bindings {
+  requirement_id: "REQ-core-suffix-scan"
+  content_hash: "9b874b764bd945f98216c896e9d9c1574033e93f31afdaa472cee4030019c8e1"
+  source_hash: "2841fb146c4eac900a5a315f564371d856949a93922e77b390f7cd9f93630846"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/tree.TestDeepSidecarCursor"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "25f9f50680752e7eb13c61896458dbc0b35869bd5942be475705eabd85ce894c"
+}
