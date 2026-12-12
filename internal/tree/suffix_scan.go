@@ -147,7 +147,7 @@ func (c *Cursor) SetSuffixBounds(min, max []byte) {
 	c.ents = c.ents[:0]
 	if c.mc != nil {
 		c.mc.valid = false
-		c.mc.lv = c.mc.lv[:0]
+		c.mc.truncate(0)
 		c.mc.ents = c.mc.ents[:0]
 		c.mc.leafID, c.mc.leafPage = 0, nil
 	}
@@ -506,7 +506,7 @@ func (m *mergeCursor) sfxEmpty() bool {
 
 func (m *mergeCursor) checkEmptySuffixRoot() bool {
 	if m.t.root == 0 {
-		m.lv = m.lv[:0]
+		m.truncate(0)
 		m.leafID = 0
 		return false
 	}
@@ -518,21 +518,4 @@ func (m *mergeCursor) checkEmptySuffixRoot() bool {
 		m.fail(fmt.Errorf("%w: descent chose the null page", ErrCorrupt))
 	}
 	return false
-}
-
-// advanceMatchingMsg advances lv.mi past buffered messages whose keys
-// fall outside the active suffix bounds (curMsg validates each message).
-func (m *mergeCursor) advanceMatchingMsg(lv *mLevel) bool {
-	w := m.t.cfg.SuffixWidth
-	for lv.mi < lv.run.Len() {
-		cm, ok := m.curMsg(lv)
-		if !ok {
-			return false
-		}
-		if m.sfx.matchKey(w, cm.Key) {
-			return true
-		}
-		lv.mi++
-	}
-	return true
 }

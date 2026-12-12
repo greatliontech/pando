@@ -40,6 +40,8 @@ Every tree in a `DB` chooses its own node layout at `CreateTree` time:
 - Leaves can be `LeafInterleaved` (key and value stored together for single-touch point lookups) or `LeafSegregated` (keys packed contiguously ahead of values for dense prefix scanning).
 - Branches can be `BranchPlain`, `BranchSegregated` (prefix-compressed separators for higher fanout), or `BranchBuffered` (B-epsilon interior nodes reserving page space — plus an optional bounded chain of `SidecarDepth` spill pages — to buffer upsert and delete messages before draining them down to children in batches).
 
+Buffered cursors search the sorted offsets of each pending run on the descent path. `SeekGE` and `SeekLT` use opposite sides of the same lower bound, so a predecessor masked by a delete can be skipped without restarting at the root. The cursor compares run heads with the leaf stream and observes sibling boundaries before emitting a key. For repeated seeks through the same branch, it can amortize the searches by merging that branch's runs into a cursor-local view. Values stay borrowed from their original pages in either case.
+
 ### Why
 Real applications rarely have one uniform access pattern across every table and index. Primary tables and configuration catalogs are often read-heavy or append-mostly, while secondary indexes suffer random single-key churn across a large keyspace. Selecting B+tree vs. B-epsilon *per tree* inside one atomic database gives read-heavy trees zero interior merge overhead while write-heavy trees amortize random I/O across buffered flushes.
 

@@ -1049,7 +1049,7 @@ func TestQuiescentBranchBufferedBypass(t *testing.T) {
 	})
 
 	// 4. Dirty height-3 buffered tree with buffered root + quiescent child sub-branches:
-	// Get and mergeCursor (pushLevel + predRec) must skip quiescent sub-branch buffers
+	// Get and mergeCursor must skip quiescent sub-branch buffers
 	// and match the full oracle across Get, First, Last, SeekGE, SeekLT, Next, Prev.
 	t.Run("dirty-root-with-quiescent-subbranches", func(t *testing.T) {
 		cfg := node.Config{PageSize: 4096, GroupTarget: 8, Checksums: true, BufferFence: true}

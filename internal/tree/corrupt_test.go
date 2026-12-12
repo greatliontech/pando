@@ -495,15 +495,9 @@ func TestOverflowDescendTieFailureSurfaces(t *testing.T) {
 	}
 }
 
-// TestOverflowBackwardTieFailureSurfaces: the backward path's descend
-// compares (predCandidate's DescendIdx, leafPred's SeekGroup) also tie
-// through overflow extents. The walk must surface an error, never a
-// silent wrong or missing predecessor. Probed evidence: removing BOTH
-// backward tc guards still passes this test — conservative ties only
-// overshoot (equal keeps restarts eligible), and every overshot
-// group's decode hits the corrupt restart entry loudly in the scan
-// sink — so the guards are early surfacing, not the only barrier;
-// this test pins the barrier itself.
+// TestOverflowBackwardTieFailureSurfaces: routing and group search
+// can tie through overflow extents. Backward positioning must surface
+// a failed read, never a silent wrong or missing predecessor.
 func TestOverflowBackwardTieFailureSurfaces(t *testing.T) {
 	cfg := node.Config{PageSize: 4096, GroupTarget: 4, InlineT: 64}
 	longPrefix := "L" + strings.Repeat("Q", 70)

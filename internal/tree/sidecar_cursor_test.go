@@ -1,10 +1,14 @@
 package tree
 
 import (
+	"bytes"
 	"encoding/binary"
+	"errors"
+	"fmt"
 	"maps"
 	"math/rand/v2"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/greatliontech/pando/internal/node"
@@ -151,6 +155,239 @@ func TestDeepSidecarCursor(t *testing.T) {
 					}
 					check(c.NextLogical(), j)
 				}
+			}
+		}
+	}
+}
+
+// Both cursors use the same tree's chain scratch. The root sidecar
+// competes with a newer-in-its-branch but globally older child message.
+// Repeated positioning must retain this priority after either cursor
+// merges its root and re-routes through the two different child chains.
+func TestSidecarCursorSharedTree(t *testing.T) {
+	cfg := node.Config{PageSize: 4096, GroupTarget: 4, SpillDepth: 1}
+	mp := newMemPager()
+	bl, ll := node.BranchBuffered{}, node.LeafInterleaved{}
+	leaf := func(key string) node.UnitID {
+		id, page := mp.AllocRun(1)
+		if ll.Build(&cfg, page, []node.Entry{{Key: []byte(key), Val: []byte("leaf")}}) != 1 {
+			t.Fatal("build leaf")
+		}
+		return id
+	}
+	branch := func(left, right node.UnitID, sep, old, fresh string) node.UnitID {
+		id, page := mp.AllocRun(1)
+		sid, side := mp.AllocRun(1)
+		node.InitSidecar(&cfg, side)
+		if bl.Build(&cfg, page, []node.Sep{{Key: []byte(sep), Ptr: right}}, left) != 1 ||
+			!setSidecar(bl, &cfg, page, side, sid) ||
+			!appendMessage(bl, &cfg, page, node.Msg{Op: opPut, Key: []byte(old), Val: []byte(sep)}) ||
+			!spillMessage(bl, &cfg, page, side, &node.Scratch{}, node.Msg{Op: opPut, Key: []byte(fresh), Val: []byte(sep)}) {
+			t.Fatal("build branch", sep)
+		}
+		return id
+	}
+	left := branch(leaf(""), leaf("h"), "h", "b", "j")
+	right := branch(leaf("m"), leaf("v"), "v", "s", "x")
+	root := branch(left, right, "m", "j", "s")
+	mp.commitAll()
+	tr := NewReader(cfg, ll, bl, root, mp)
+	a, b := tr.Cursor(), tr.Cursor()
+	check := func(c *Cursor, ok bool, key, val string) {
+		t.Helper()
+		v, err := c.Value()
+		if !ok || c.Key() == nil || string(c.Key()) != key || err != nil || string(v) != val {
+			t.Fatalf("got %q=%q (%v, %v), want %q=%q", c.Key(), v, err, c.Err(), key, val)
+		}
+	}
+	for range 8 {
+		check(a, a.SeekGE([]byte("j")), "j", "m")
+		check(b, b.SeekLT([]byte("v")), "s", "m")
+		check(a, a.Next(), "m", "leaf")
+		check(b, b.Prev(), "m", "leaf")
+		check(b, b.Prev(), "j", "m")
+		check(a, a.Next(), "s", "m")
+		check(b, b.Prev(), "h", "leaf")
+		check(a, a.Next(), "v", "leaf")
+		check(b, b.Prev(), "b", "h")
+		check(a, a.Next(), "x", "v")
+		check(b, b.Prev(), "", "leaf")
+	}
+}
+
+// A sidecar-only put must stay borrowed through both positioning
+// directions and the transition to a cached, multi-seek view.
+func TestSidecarCursorLifetime(t *testing.T) {
+	tr := deepIndex(t, 4096, nil)
+	root := tr.r.Run(tr.Root(), tr.runUnits)
+	chain := chainOf(t, tr, root)
+	tail := tr.r.Run(chain[len(chain)-1], tr.runUnits)
+	msg, err := node.SidecarAt(&tr.cfg, tail, 0)
+	if err != nil || len(msg.Val) != 12 {
+		t.Fatalf("tail message: %v, %v", msg, err)
+	}
+	r := newPageCountReader(tr.r)
+	tr = NewReader(tr.cfg, tr.leaf, tr.branch, tr.Root(), r)
+	c := tr.Cursor()
+	above := append(bytes.Clone(msg.Key), 0)
+	check := func(ok bool) {
+		t.Helper()
+		if !ok || !bytes.Equal(c.Key(), msg.Key) {
+			t.Fatalf("got %x, %v; want %x", c.Key(), c.Err(), msg.Key)
+		}
+		v, err := c.Value()
+		if err != nil || len(v) != len(msg.Val) || &v[0] != &msg.Val[0] {
+			t.Fatalf("lost sidecar borrow: %x, %v", v, err)
+		}
+	}
+	check(c.SeekLT(above))
+	for _, id := range chain {
+		if n := r.reads[id]; n != 1 {
+			t.Fatalf("initial predecessor read sidecar %d %d times", id, n)
+		}
+	}
+	if len(c.mc.runs) < len(chain) || len(c.mc.lv[0].merged) != 0 {
+		t.Fatal("initial seek materialized the chain")
+	}
+	for range 2048 {
+		check(c.SeekGE(msg.Key))
+	}
+	check(c.SeekLT(above))
+	if len(c.mc.lv[0].merged) == 0 {
+		t.Fatal("repeated seeks never amortized the chain")
+	}
+	// Reset hides old stack slots. Release must scrub their full capacity
+	// even if no subsequent positioning touched them.
+	c.Reset(tr)
+	c.ReleasePages()
+	m := c.mcPool
+	for _, lv := range m.lv[:cap(m.lv)] {
+		if lv.page != nil {
+			t.Fatal("retained branch after release")
+		}
+		for _, x := range lv.merged[:cap(lv.merged)] {
+			if x.Key != nil || x.Val != nil {
+				t.Fatal("retained merged message after release")
+			}
+		}
+	}
+	for _, s := range m.runs[:cap(m.runs)] {
+		if s.run.page != nil || s.run.t != nil || s.run.msgs != nil || s.cur.Key != nil || s.prev.Key != nil {
+			t.Fatal("retained run after release")
+		}
+	}
+}
+
+// A backward search verifies only the prefix it can return. Forward
+// steps can extend that prefix past an entry skipped by the filter;
+// switching back must check the extended prefix for disorder.
+func TestMergeCursorReverseAfterFilteredAdvance(t *testing.T) {
+	cfg := node.Config{PageSize: 4096, GroupTarget: 8, SuffixWidth: 1}
+	mp := newMemPager()
+	ll, bl := node.LeafInterleaved{}, node.BranchBuffered{}
+	id, leaf := mp.AllocRun(1)
+	var entries []node.Entry
+	for _, k := range []string{"b1", "d1", "f1", "h0", "j1"} {
+		entries = append(entries, node.Entry{Key: []byte(k)})
+	}
+	if ll.Build(&cfg, leaf, entries) != len(entries) || node.Groups(leaf) != 1 {
+		t.Fatal("expected a single leaf group")
+	}
+	root, page := mp.AllocRun(1)
+	bl.Build(&cfg, page, nil, id)
+	mn, mx := node.SuffixBounds(&cfg, leaf)
+	node.WidenSuffixBoundsPair(&cfg, page, mn, mx)
+	if !appendMessage(bl, &cfg, page, node.Msg{Op: opPut, Key: []byte("z1")}) {
+		t.Fatal("build buffered root")
+	}
+	mp.commitAll()
+	at := bytes.Index(leaf, []byte("h0"))
+	if at < 0 {
+		t.Fatal("missing filtered key")
+	}
+	for _, corrupt := range []bool{false, true} {
+		if corrupt {
+			leaf[at] = 'a'
+		}
+		c := NewReader(cfg, ll, bl, root, mp).Cursor()
+		c.SetSuffixBounds([]byte("1"), []byte("1"))
+		if !c.SeekLT([]byte("c1")) || string(c.Key()) != "b1" {
+			t.Fatalf("seek: %q, %v", c.Key(), c.Err())
+		}
+		for _, k := range []string{"d1", "f1", "j1"} {
+			if !c.Next() || string(c.Key()) != k {
+				t.Fatalf("advance to %s: %q, %v", k, c.Key(), c.Err())
+			}
+		}
+		if corrupt {
+			if c.Prev() || !errors.Is(c.Err(), node.ErrStructure) {
+				t.Fatalf("accepted disordered group: %q, %v", c.Key(), c.Err())
+			}
+		} else if !c.Prev() || string(c.Key()) != "f1" {
+			t.Fatalf("clean predecessor: %q, %v", c.Key(), c.Err())
+		}
+	}
+}
+
+// A stale cursor must refuse even absolute positioning before consulting
+// the new root. A read fault there must not mask the invalidation.
+func TestSidecarCursorInvalidation(t *testing.T) {
+	rd := deepIndex(t, 1024, nil)
+	mp := rd.r.(*memPager)
+	tr := NewWriter(rd.cfg, rd.leaf, rd.branch, rd.Root(), mp, nil)
+	first, last, ge, lt := tr.Cursor(), tr.Cursor(), tr.Cursor(), tr.Cursor()
+	key := indexKey(512, 4)
+	for _, c := range []*Cursor{first, last, ge, lt} {
+		if !c.SeekGE(key) || c.mc == nil {
+			t.Fatalf("expected a positioned buffered cursor: %v", c.Err())
+		}
+	}
+	if err := tr.Put(key, []byte("new")); err != nil {
+		t.Fatal(err)
+	}
+	if tr.Root() == rd.Root() {
+		t.Fatal("mutation did not replace the committed root")
+	}
+	mp.verifyErr[tr.Root()] = node.DigestError("new root")
+	check := func(c *Cursor, ok bool) {
+		t.Helper()
+		if ok || c.Valid() || !errors.Is(c.Err(), ErrCursorInvalidated) {
+			t.Fatalf("stale cursor: positioned=%v valid=%v err=%v", ok, c.Valid(), c.Err())
+		}
+	}
+	check(first, first.First())
+	check(last, last.Last())
+	check(ge, ge.SeekGE(key))
+	check(lt, lt.SeekLT(key))
+}
+
+func TestSidecarCursorBadRecord(t *testing.T) {
+	tr := deepIndex(t, 4096, nil)
+	chain := chainOf(t, tr, tr.r.Run(tr.Root(), tr.runUnits))
+	id := chain[len(chain)-1]
+	page := tr.r.Run(id, tr.runUnits)
+	n, err := node.SidecarCount(&tr.cfg, page)
+	if err != nil || n == 0 {
+		t.Fatalf("tail count = %d, %v", n, err)
+	}
+	msg, err := node.SidecarAt(&tr.cfg, page, n/2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Rot KLen at the first binary-search probe of the oldest run.
+	at := bytes.Index(page, msg.Key)
+	if at < 5 {
+		t.Fatal("missing message")
+	}
+	binary.LittleEndian.PutUint16(page[at-4:], 0xffff)
+	c := tr.Cursor()
+	// A fresh run has no cached interval, even at its left edge.
+	for _, probe := range [][]byte{nil, msg.Key} {
+		for _, seek := range []func([]byte) bool{c.SeekGE, c.SeekLT} {
+			c.Reset(tr)
+			if seek(probe) || c.Valid() || !errors.Is(c.Err(), ErrCorrupt) ||
+				!strings.Contains(c.Err().Error(), fmt.Sprintf("page %d:", id)) {
+				t.Fatalf("bad sidecar %d: valid=%v err=%v", id, c.Valid(), c.Err())
 			}
 		}
 	}

@@ -3180,3 +3180,55 @@ bindings {
   role: BINDING_ROLE_TESTS
   shape_hash: "25f9f50680752e7eb13c61896458dbc0b35869bd5942be475705eabd85ce894c"
 }
+
+bindings {
+  requirement_id: "REQ-core-zero-copy"
+  content_hash: "76b59ee45e6944ced092384bb1ebe719b6663394fa9d8210dee4d87ec4e3e025"
+  source_hash: "98c6d5f51fec1572b5b2c2f1f769b7865f016d812e72b58f1530b6b50fe4ebf8"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/tree.TestSidecarCursorLifetime"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "d33f7720babea4b182ed2250594fbafd36b9159f09e18e2eb0983c597026d26a"
+}
+
+bindings {
+  requirement_id: "REQ-core-corruption-verdict"
+  content_hash: "0a4cae6937f4873ae9f0577457a94d98760b4c4cadb019c644cb7c8a1ce0e84a"
+  source_hash: "c413b66b2207e52dbb955c91e316c4bb14620325260a165a685a3d688cc202f2"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/tree.TestSidecarCursorBadRecord"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "c7e9b4b5d9412c1a27bf002f7b76e12bb25156f9fcf16b5fd69fa8532b99c539"
+  clause_ordinal: 1
+}
+
+bindings {
+  requirement_id: "REQ-core-cursor-order"
+  content_hash: "efb3a8915ff26f8460520bf8239eb74b6e9deec5b0c67d29fec834edfa638d8c"
+  source_hash: "e98558df4bf2710617e3ec45076e432ae42924d36ccc2e35ff333eeecc977262"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/tree.TestSidecarCursorSharedTree"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "9fa536587a5bd8dcaee5d0a90e8612ffc5be7376bada71efd516f2222bc3e448"
+}
+
+bindings {
+  requirement_id: "REQ-core-cursor-order"
+  content_hash: "efb3a8915ff26f8460520bf8239eb74b6e9deec5b0c67d29fec834edfa638d8c"
+  source_hash: "e98558df4bf2710617e3ec45076e432ae42924d36ccc2e35ff333eeecc977262"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/tree.TestSidecarCursorInvalidation"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "fe2e60230538d08a039b3dc8dbc28629f8e725900b8cc355f302b48e4d1a80a3"
+}
+
+bindings {
+  requirement_id: "REQ-core-corruption-verdict"
+  content_hash: "0a4cae6937f4873ae9f0577457a94d98760b4c4cadb019c644cb7c8a1ce0e84a"
+  source_hash: "c413b66b2207e52dbb955c91e316c4bb14620325260a165a685a3d688cc202f2"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/tree.TestMergeCursorReverseAfterFilteredAdvance"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "b15da2712994b69dc325c41d6401d632a9be38b53620ed1e6f26d7a858acecf5"
+  clause_ordinal: 1
+}

@@ -538,10 +538,8 @@ func TestCursorFailureIsSticky(t *testing.T) {
 	}
 }
 
-// TestMergeCursorReverseFrontierAndLogicalStepping exercises reverse merge-cursor
-// navigation (landLeafRight, descendRightFrom, retreatFrontier, backStep,
-// prevMsgSlow, stepPrevInLeaf, and NextLogical) over multi-level buffered trees
-// with interleaved buffered puts, buffered deletes, and leaf-resident versions.
+// TestMergeCursorReverseFrontierAndLogicalStepping crosses sibling boundaries
+// and a tombstoned gap with versions in leaves and branch buffers.
 func TestMergeCursorReverseFrontierAndLogicalStepping(t *testing.T) {
 	mp := newMemPager()
 	cfg := node.Config{

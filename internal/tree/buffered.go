@@ -948,14 +948,8 @@ func (t *Tree) deliver(path []level, id node.UnitID, buf []byte, msgs, keepers [
 	return deep, sawLeaf && !sawBranch, nil
 }
 
-// mergedRunViewInto returns the merged view of a sidecar-extended buffer:
-// the node tier's merged run over the page and its resolved chain —
-// key order, older runs' entries first on equal keys — writing into
-// dst[:0] (the collection rides the tree's scratch), empty when every run
-// is. nil with no error when the page carries no sidecar (callers use
-// the in-page run directly). Borrowed: the Msg slices point into the
-// pages.
-func (t *Tree) mergedRunViewInto(id node.UnitID, buf []byte, dst []node.Msg) ([]node.Msg, error) {
+// branchChain borrows the branch's sidecar chain, nil if unlinked.
+func (t *Tree) branchChain(id node.UnitID, buf []byte) ([]node.ChainPage, error) {
 	sid, has, err := t.bb.Sidecar(&t.cfg, buf)
 	if err != nil {
 		return nil, t.verdict(id, err)
@@ -963,8 +957,15 @@ func (t *Tree) mergedRunViewInto(id node.UnitID, buf []byte, dst []node.Msg) ([]
 	if !has {
 		return nil, nil
 	}
-	pages, err := t.chain(sid)
-	if err != nil {
+	return t.chain(sid)
+}
+
+// mergedRunViewInto materializes a linked branch's entire message buffer
+// for delivery, oldest first on ties. Unlinked branches return nil; the
+// caller reads the in-page run directly.
+func (t *Tree) mergedRunViewInto(id node.UnitID, buf []byte, dst []node.Msg) ([]node.Msg, error) {
+	pages, err := t.branchChain(id, buf)
+	if err != nil || pages == nil {
 		return nil, err
 	}
 	msgs, err := t.bb.MergedRun(&t.cfg, buf, pages, &t.sc, dst)
@@ -974,34 +975,36 @@ func (t *Tree) mergedRunViewInto(id node.UnitID, buf []byte, dst []node.Msg) ([]
 	return msgs, nil
 }
 
-// runView is a branch page's buffered run for read-only iteration,
-// key-sorted, arrival-stable: the in-page run read through BufferAt —
-// zero-copy, borrowing the page — when no sidecar is linked, or the
-// merged view when one is: a freshly allocated slice whose messages
-// borrow the branch page and every chain page. Messages borrow either
-// way; a caller that outlives the pages copies (copyRun).
+// runView borrows one sorted, arrival-stable run: an in-page buffer,
+// one sidecar, or the materialized merge used for draining. A caller
+// that outlives the pages copies (copyRun).
 type runView struct {
 	t    *Tree
-	id   node.UnitID // the branch page, named in a verdict
+	id   node.UnitID // page named in a verdict
 	page []byte
-	msgs []node.Msg // the merged view; nil reads the in-page run
+	msgs []node.Msg
+	side bool
 	n    int
 }
 
 // Len is the run's message count.
 func (v runView) Len() int { return v.n }
 
-// At returns message i of the run; an in-page message outside its
+// At returns message i of the run; an on-page message outside its
 // run — the committed page rotted since the view was made — is the
 // structure's verdict, named with the page, and every message is checked
 // against the tree-tier op/value contract.
-func (v runView) At(i int) (node.Msg, error) {
+func (v *runView) At(i int) (node.Msg, error) {
 	var m node.Msg
 	if v.msgs != nil {
 		m = v.msgs[i]
 	} else {
 		var err error
-		m, err = v.t.bb.BufferAt(&v.t.cfg, v.page, i)
+		if v.side {
+			m, err = node.SidecarAt(&v.t.cfg, v.page, i)
+		} else {
+			m, err = v.t.bb.BufferAt(&v.t.cfg, v.page, i)
+		}
 		if err != nil {
 			return node.Msg{}, v.t.verdict(v.id, err)
 		}
@@ -1012,8 +1015,7 @@ func (v runView) At(i int) (node.Msg, error) {
 	return m, nil
 }
 
-// inPageRun views the in-page run alone — for the paths that know no
-// sidecar is linked (the arm, which spills into a fresh one).
+// inPageRun borrows the branch's own run, excluding any linked sidecars.
 func (t *Tree) inPageRun(id node.UnitID, b []byte) (runView, error) {
 	n, err := t.bb.BufferCount(&t.cfg, b)
 	if err != nil {

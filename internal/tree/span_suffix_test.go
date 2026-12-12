@@ -234,8 +234,8 @@ func TestSetSuffixBoundsOracle(t *testing.T) {
 					put(append([]byte("m"), mkSfx(0x52, 7)...), "m-v2")
 
 					// Seed multi-group leaves: group 0 gets hot suffix 0x50, while
-					// later groups get cold suffix 0x10 (exercises leafPred scanning
-					// past g and g-1 back to group 0!).
+					// later groups get cold suffix 0x10, forcing backward seeks
+					// to scan past several groups to reach group 0.
 					for lk := 0; lk < 90; lk++ {
 						prefix := fmt.Sprintf("doc/%04d/", lk)
 						if lk == 45 {
