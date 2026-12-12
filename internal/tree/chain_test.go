@@ -2,12 +2,233 @@ package tree
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"math/rand/v2"
 	"testing"
 
 	"github.com/greatliontech/pando/internal/node"
 )
+
+// A rejected spill must make no allocation, even on a committed chain
+// whose head would need a shadow for a successful merge.
+func TestOversizedPutAvoidsSpill(t *testing.T) {
+	for _, size := range []int{4096, 8192} {
+		for _, state := range []string{"empty", "pending", "bands", "linked", "rotted", "digest"} {
+			t.Run(fmt.Sprintf("%d/%s", size, state), func(t *testing.T) {
+				cfg := node.Config{PageSize: size, GroupTarget: 16, SpillDepth: 8, BufferFence: true, DrainFullest: true}
+				mp := newMemPager()
+				ll, bl := node.LeafInterleaved{}, node.BranchBuffered{}
+				units := size / node.UnitSize
+				leaf := func(key string) node.UnitID {
+					id, b := mp.AllocRun(units)
+					if ll.Build(&cfg, b, []node.Entry{{Key: []byte(key), Val: []byte("leaf")}}) != 1 {
+						t.Fatal("build leaf")
+					}
+					return id
+				}
+				root, b := mp.AllocRun(units)
+				if bl.Build(&cfg, b, []node.Sep{{Key: []byte("m"), Ptr: leaf("m")}}, leaf("a")) != 1 {
+					t.Fatal("build root")
+				}
+				older := node.Msg{Op: opPut, Key: []byte("b"), Val: []byte("older")}
+				var sid node.UnitID
+				var side []byte
+				if state == "linked" || state == "rotted" || state == "digest" {
+					sid, side = mp.AllocRun(units)
+					node.InitSidecar(&cfg, side)
+					if !setSidecar(bl, &cfg, b, side, sid) || !appendMessage(bl, &cfg, b, older) ||
+						!spillMessage(bl, &cfg, b, side, &node.Scratch{}, node.Msg{Op: opPut, Key: []byte("a"), Val: []byte("pending")}) {
+						t.Fatal("prepare sidecar")
+					}
+				} else if state == "bands" {
+					older.Key = []byte("z")
+					if !appendMessage(bl, &cfg, b, older) || !appendMessage(bl, &cfg, b, node.Msg{Op: opPut, Key: []byte{}}) {
+						t.Fatal("prepare both bands")
+					}
+				} else if state == "pending" && !appendMessage(bl, &cfg, b, older) {
+					t.Fatal("prepare in-page run")
+				}
+				mp.commitAll()
+				if state == "rotted" {
+					side[size-1] = 0xff // used bytes beyond the run's offset table
+				} else if state == "digest" {
+					mp.judgeErr = map[node.UnitID]error{sid: fmt.Errorf("%w: injected", node.ErrDigest)}
+				}
+				next := mp.next
+				var counts UnitCounters
+				tr := NewWriter(cfg, ll, bl, root, mp, &counts)
+				large := bytes.Repeat([]byte{0xc3}, size)
+				if state == "bands" {
+					// Leave exactly seven bytes after the put: room for the
+					// empty key's record and offset, not an eight-byte link.
+					const overhead = 12 + 8 + 4 + 1 + 8 + 50 + 4 + 2 + 5 + 1
+					large = large[:size-overhead-7]
+				}
+				err := tr.Put([]byte("a"), large)
+				if got := counts.Snapshot().Sidecar; got != 0 {
+					t.Fatalf("allocated %d sidecar units for an impossible spill", got)
+				}
+				if state == "rotted" || state == "digest" {
+					var want error = node.ErrStructure
+					if state == "digest" {
+						want = node.ErrDigest
+					}
+					if !errors.Is(err, node.ErrCorrupt) || !errors.Is(err, want) || mp.retired[sid] != 0 || mp.next != next+node.UnitID(units) {
+						t.Fatalf("bad head: err=%v retired=%d units allocated=%d, want root shadow only", err, mp.retired[sid], mp.next-next)
+					}
+					if !bytes.Equal(mp.Writable(tr.Root(), units), b) {
+						t.Fatal("bad head reached drain before the spill refused it")
+					}
+					return
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				if state == "bands" {
+					head := mp.Run(tr.Root(), units)
+					if _, has := sidecar(bl, &cfg, head); has || bufferCount(bl, &cfg, head) != 2 || len(bufferAt(bl, &cfg, head, 0).Key) != 0 {
+						t.Fatal("expected only the larger band to drain")
+					}
+				}
+				if sid != 0 {
+					for i := range units {
+						if mp.retired[sid+node.UnitID(i)] != 1 {
+							t.Fatalf("drain did not retire head unit %d exactly once", i)
+						}
+					}
+				}
+				if got, ok, err := tr.Get([]byte("a")); err != nil || !ok || !bytes.Equal(got, large) {
+					t.Fatalf("oversized value: %v, %v, %d bytes", err, ok, len(got))
+				}
+				if got, ok, err := tr.Get(older.Key); err != nil || ok != (state != "empty") || ok && !bytes.Equal(got, older.Val) {
+					t.Fatalf("earlier write: %v, %v, %q", err, ok, got)
+				}
+			})
+		}
+	}
+}
+
+// The last eight bytes of an unlinked window can hold message data.
+// Arming a sidecar there must not destroy the very run being replayed.
+func TestFirstSpillLinkBoundary(t *testing.T) {
+	cfg := node.Config{PageSize: 4096, GroupTarget: 16, SpillDepth: 1, BufferFence: true}
+	for _, shrink := range []int{0, 7, 8} {
+		t.Run(fmt.Sprint(shrink), func(t *testing.T) {
+			mp := newMemPager()
+			bl, ll := node.BranchBuffered{}, node.LeafInterleaved{}
+			leaf, data := mp.AllocRun(1)
+			if ll.Build(&cfg, data, []node.Entry{{Key: []byte("a")}}) != 1 {
+				t.Fatal("build leaf")
+			}
+			root, page := mp.AllocRun(1)
+			bl.Build(&cfg, page, nil, leaf)
+			older := node.Msg{Op: opPut, Key: []byte("a"), Val: bytes.Repeat([]byte{0x55}, cfg.PageSize)}
+			for !appendMessage(bl, &cfg, page, older) {
+				if len(older.Val) == 0 {
+					t.Fatal("no window")
+				}
+				older.Val = older.Val[:len(older.Val)-1]
+			}
+			resetBuffer(bl, &cfg, page)
+			older.Val = older.Val[:len(older.Val)-shrink]
+			incoming := node.Msg{Op: opPut, Key: []byte("a"), Val: []byte("later")}
+			if !appendMessage(bl, &cfg, page, older) || appendMessage(bl, &cfg, page, incoming) {
+				t.Fatal("prepare full window")
+			}
+			before, next := bytes.Clone(page), mp.next
+			tr := NewWriter(cfg, ll, bl, root, mp, nil)
+			ok, err := tr.spill(root, page, incoming)
+			if err != nil || ok != (shrink == 8) {
+				t.Fatalf("spill=%v, err=%v", ok, err)
+			}
+			if !ok {
+				if !bytes.Equal(before, page) || next != mp.next {
+					t.Fatal("failed replay allocated or modified the original run")
+				}
+				return
+			}
+			msgs, err := tr.collectAllMsgs(root, page)
+			if err != nil || len(msgs) != 2 || !bytes.Equal(msgs[0].Val, older.Val) || !bytes.Equal(msgs[1].Val, incoming.Val) || mp.next != next+1 {
+				t.Fatalf("replayed %d messages with %d new units: %v", len(msgs), mp.next-next, err)
+			}
+		})
+	}
+}
+
+// Exercise the three outcomes when a committed head is already linked:
+// replace it on merge, keep it on prepend, or leave both pages untouched
+// for a drain at the depth limit.
+func TestSpillCommittedHead(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		depth, size int
+	}{
+		{"merge", 1, 200},
+		{"prepend", 2, 3000},
+		{"drain", 1, 3000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := node.Config{PageSize: 8192, GroupTarget: 16, SpillDepth: tc.depth}
+			mp := newMemPager()
+			bl := node.BranchBuffered{}
+			leaf, data := mp.AllocRun(2)
+			if (node.LeafInterleaved{}).Build(&cfg, data, []node.Entry{{Key: []byte("k")}}) != 1 {
+				t.Fatal("build leaf")
+			}
+			sid, side := mp.AllocRun(2)
+			node.InitSidecar(&cfg, side)
+			root, page := mp.AllocRun(2)
+			bl.Build(&cfg, page, nil, leaf)
+			msg := func(fill byte, n int) node.Msg {
+				return node.Msg{Op: opPut, Key: []byte("k"), Val: bytes.Repeat([]byte{fill}, n)}
+			}
+			pending, incoming := msg('b', 6000), msg('c', 3000)
+			if !setSidecar(bl, &cfg, page, side, sid) || !appendMessage(bl, &cfg, page, msg('a', tc.size)) ||
+				!spillMessage(bl, &cfg, page, side, &node.Scratch{}, pending) || appendMessage(bl, &cfg, page, incoming) {
+				t.Fatal("prepare full window")
+			}
+			mp.commitAll()
+			old := bytes.Clone(side)
+			var counts UnitCounters
+			tr := NewWriter(cfg, node.LeafInterleaved{}, bl, root, mp, &counts)
+			id, buf, _, err := tr.writableNode(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			next := mp.next
+			ok, err := tr.spill(id, buf, incoming)
+			if err != nil || ok != (tc.name != "drain") || !bytes.Equal(side, old) {
+				t.Fatalf("spill=%v err=%v committed head changed=%v", ok, err, !bytes.Equal(side, old))
+			}
+			wantRetired := 0
+			if tc.name == "merge" {
+				wantRetired = 1
+			}
+			for i := range 2 {
+				if got := mp.retired[sid+node.UnitID(i)]; got != wantRetired {
+					t.Fatalf("head unit %d retired %d times", i, got)
+				}
+			}
+			got := counts.Snapshot().Sidecar
+			if !ok {
+				if got != 0 || mp.next != next || !bytes.Equal(buf, page) {
+					t.Fatal("refusal allocated or changed the branch")
+				}
+				return
+			}
+			chain := chainOf(t, tr, buf)
+			if got != 2 || mp.next != next+2 || len(chain) != tc.depth || chain[0] != next || tc.name == "prepend" && chain[1] != sid {
+				t.Fatalf("chain %v, %d units, expected one new head at %d", chain, got, next)
+			}
+			msgs, err := tr.collectAllMsgs(id, buf)
+			if err != nil || len(msgs) != 3 || !bytes.Equal(msgs[0].Val, msg('a', tc.size).Val) ||
+				!bytes.Equal(msgs[1].Val, pending.Val) || !bytes.Equal(msgs[2].Val, incoming.Val) {
+				t.Fatalf("lost same-key arrival order: %d messages, %v", len(msgs), err)
+			}
+		})
+	}
+}
 
 // chainOf walks a branch page's sidecar chain, returning the ids
 // newest-first (production accessors — the raw-walk independence

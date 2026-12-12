@@ -3232,3 +3232,14 @@ bindings {
   shape_hash: "b15da2712994b69dc325c41d6401d632a9be38b53620ed1e6f26d7a858acecf5"
   clause_ordinal: 1
 }
+
+bindings {
+  requirement_id: "REQ-core-corruption-verdict"
+  content_hash: "0a4cae6937f4873ae9f0577457a94d98760b4c4cadb019c644cb7c8a1ce0e84a"
+  source_hash: "c413b66b2207e52dbb955c91e316c4bb14620325260a165a685a3d688cc202f2"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/tree.TestOversizedPutAvoidsSpill"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "ae0db76c92aaeefafb6fee3331c65de37e586ec7441574813f354f77578878a9"
+  clause_ordinal: 2
+}

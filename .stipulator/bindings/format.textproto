@@ -2516,3 +2516,33 @@ bindings {
   role: BINDING_ROLE_IMPLEMENTS
   shape_hash: "0dd0136b968da338cae9119a061360dd51cd22692c6d2a566c63355b0b9afb3f"
 }
+
+bindings {
+  requirement_id: "REQ-format-buffer-sidecar"
+  content_hash: "49f3f78af30b4e2cfe06446dc0cbf129f1ffb70d8c2ba0984d5a3e101cd2a046"
+  source_hash: "ea8957b0c18746773a829b83f9a532d7d695740166b4961eff0dcdfb426a5550"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/tree.TestSpillCommittedHead"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "d0416ba18676e52ea4d1ec53a6cb79d6f4bdbcd980091eed4e1651e9035cdf86"
+}
+
+bindings {
+  requirement_id: "REQ-format-message-encoding"
+  content_hash: "edf0387a516f6d7261e9894aa1ce050f9dfef7f58e5cc7d9a78a764e96f24943"
+  source_hash: "edcc104c3ec62c517dc4102f5a5bd42ecbe652694b4e6da0ce275fd0e593540e"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/tree.TestOversizedPutAvoidsSpill"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "ae0db76c92aaeefafb6fee3331c65de37e586ec7441574813f354f77578878a9"
+}
+
+bindings {
+  requirement_id: "REQ-format-buffer-window"
+  content_hash: "33875987ed512b9e2a1038dff74529da991a36c06dd7744b332643f1ff748174"
+  source_hash: "d7eb90b7601e35cb003eae10372becb5d5973379a865480c032ae6b224fd4062"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/tree.TestFirstSpillLinkBoundary"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "da4b69b895f3d6eca0666d6729acf4f907384f505b6780987a9f8a213cf97d2b"
+}

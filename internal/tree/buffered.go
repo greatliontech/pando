@@ -34,11 +34,9 @@ import (
 // buffer. The rebuild fallback guards this invariant explicitly — a
 // rebuild of a message-carrying page would silently discard writes.
 //
-// Sidecar runs are read and drained but never armed here: arming is a
-// flush-policy choice (SetSidecar requires an empty buffer, so it binds
-// at build or post-drain time), and flush policy is workload-gated
-// behind counters — the wire capability stays exercised at the node
-// tier.
+// When SpillDepth permits, a full in-page run can spill into a
+// sidecar. The first link needs an empty window, so the spill replays
+// the run into a staged branch with the link already in place.
 
 // Message op vocabulary — the tree tier's, opaque to the node layer.
 const (
@@ -318,7 +316,7 @@ func (t *Tree) enqueue(path []level, id node.UnitID, buf []byte, m node.Msg) err
 	}
 	if t.cfg.DrainFullest {
 		// The fullest-band variant runs only sidecar-free: a
-		// sidecar-extended buffer holds up to two windows of content,
+		// sidecar-extended buffer can hold several windows of content,
 		// and parking a kept remainder anywhere but this page (the
 		// root, say) would position old messages as newest — with a
 		// sidecar linked the forced drain is full. Sidecar-free, the
@@ -367,181 +365,136 @@ func (t *Tree) enqueue(path []level, id node.UnitID, buf []byte, m node.Msg) err
 	return t.applyOversized(path, id, buf, m)
 }
 
-// spill absorbs m through the sidecar: an armed sidecar takes the
-// current in-page run (SpillMessage merges it older-side) and m lands
-// in the emptied window; an unarmed page arms one first — the run is
-// collected, the buffer reset (SetSidecar binds empty-to-empty), the
-// run replayed, and the append/spill retried. ok=false with the
-// buffer's CONTENT preserved (possibly redistributed across the two
-// runs) means the sidecar is full too: the caller must drain.
+// spill tries the existing head before adding a new one. Stage each
+// prospective head until the spill succeeds: a refusal leaves the
+// original branch and chain intact for the caller's drain.
 func (t *Tree) spill(id node.UnitID, buf []byte, m node.Msg) (ok bool, err error) {
 	sid, has, err := t.bb.Sidecar(&t.cfg, buf)
 	if err != nil {
 		return false, t.verdict(id, err)
 	}
 	if has {
-		side, hid, err := t.writableSidecar(id, buf, sid)
-		if err != nil {
-			return false, err
-		}
-		if ok, err := t.bb.SpillMessage(&t.cfg, buf, side, &t.sc, m); err != nil {
-			return false, t.verdict(id, err)
-		} else if ok {
-			return true, nil
+		if ok, err := t.spillHead(id, buf, sid, m); err != nil || ok {
+			return ok, err
 		}
 		// The head cannot absorb the spill. Below the declared bound
 		// the chain extends — a fresh empty head whose next is the
 		// former head; at the bound the caller drains
 		// (REQ-format-buffer-sidecar: the chain never grows past it).
-		pages, err := t.chain(hid)
+		pages, err := t.chain(sid)
 		if err != nil {
 			return false, err
 		}
 		if len(pages) >= t.cfg.SpillDepth {
 			return false, nil
 		}
-		nsid, nside, err := t.newSidecar()
-		if err != nil {
-			return false, err
-		}
-		if !node.SetSidecarNext(nside, hid) {
+		fresh := node.StagingPage(&t.cfg, &t.sc)
+		node.InitSidecar(&t.cfg, fresh)
+		if !node.SetSidecarNext(fresh, sid) {
 			return false, fmt.Errorf("%w: fresh sidecar refused its chain link", ErrCorrupt)
 		}
-		if ok, err := t.bb.RelinkSidecar(&t.cfg, buf, nsid); err != nil {
+		if ok, err := t.bb.SpillMessage(&t.cfg, buf, fresh, &t.sc, m); err != nil {
 			return false, t.verdict(id, err)
 		} else if !ok {
-			return false, fmt.Errorf("%w: relink of chain head on an unlinked page", ErrCorrupt)
+			return false, nil
 		}
-		ok, err := t.bb.SpillMessage(&t.cfg, buf, nside, &t.sc, m)
-		if err != nil {
-			return false, t.verdict(id, err)
-		}
-		return ok, nil
+		err = t.installHead(id, buf, fresh)
+		return err == nil, err
 	}
-	// Arm: the buffer must be empty for the id field to take its slot,
-	// so collect, reset, bind, replay.
+	// The first link shrinks the window. Replay the original run
+	// into a private image so even a failed replay needs no rollback.
 	run, err := t.inPageRun(id, buf)
 	if err != nil {
 		return false, err
 	}
-	df := t.pushDrain()
-	defer t.popDrain(df)
-	msgs, err := df.copyView(run, t.cfg.PageSize)
-	if err != nil {
-		return false, err
-	}
-	sid, side, err := t.newSidecar()
-	if err != nil {
-		return false, err
-	}
-	if _, _, err := t.bb.ResetBuffer(&t.cfg, buf); err != nil {
-		return false, t.verdict(id, err)
-	}
-	if ok, err := t.bb.SetSidecar(&t.cfg, buf, side, sid); err != nil {
-		return false, t.verdict(id, err)
-	} else if !ok {
-		// The gap cannot hold the id field (REQ-format-buffer-window
-		// bounds bookkeeping to the gap): put the run back and report
-		// unspillable. The replay cannot fail — the window is exactly
-		// the one the run occupied.
-		t.retireNode(sid)
-		if err := t.replay(id, buf, msgs); err != nil {
-			return false, err
-		}
+	if run.n == 0 {
+		// The append already failed on an empty window. There is
+		// nothing to move, and a sidecar link would only shrink it.
 		return false, nil
 	}
-	for _, r := range msgs {
-		if ok, err := t.bb.AppendMessage(&t.cfg, buf, r); err != nil {
-			return false, t.verdict(id, err)
-		} else if ok {
-			continue
-		}
-		if ok, err := t.bb.SpillMessage(&t.cfg, buf, side, &t.sc, r); err != nil {
-			return false, t.verdict(id, err)
-		} else if ok {
-			continue
-		}
-		// The sidecar cannot hold this run's shape (an oversized
-		// message, or the merged spill overflowing the sidecar
-		// window): revert to the plain full buffer — the replay into
-		// the original window cannot fail — and let the caller drain.
-		sid2, had, err := t.bb.ResetBuffer(&t.cfg, buf)
-		if err != nil {
-			return false, t.verdict(id, err)
-		}
-		if had {
-			if err := t.retireChain(sid2); err != nil {
+	df := t.pushDrain()
+	defer t.popDrain(df)
+	df.blob = append(df.blob[:0], buf...)
+	stage := df.blob
+	side := node.StagingPage(&t.cfg, &t.sc)
+	node.InitSidecar(&t.cfg, side)
+	if _, _, err := t.bb.ResetBuffer(&t.cfg, stage); err != nil {
+		return false, t.verdict(id, err)
+	}
+	// Only the staged image sees the placeholder id. Nothing follows
+	// the link until installHead replaces it with the allocated id.
+	if ok, err := t.bb.SetSidecar(&t.cfg, stage, side, 0); err != nil {
+		return false, t.verdict(id, err)
+	} else if !ok {
+		return false, nil
+	}
+	for i := 0; i <= run.Len(); i++ {
+		r := m
+		if i < run.Len() {
+			r, err = run.At(i)
+			if err != nil {
 				return false, err
 			}
 		}
-		if err := t.replay(id, buf, msgs); err != nil {
+		if ok, err := t.bb.AppendMessage(&t.cfg, stage, r); err != nil {
+			return false, t.verdict(id, err)
+		} else if ok {
+			continue
+		}
+		if ok, err := t.bb.SpillMessage(&t.cfg, stage, side, &t.sc, r); err != nil {
+			return false, t.verdict(id, err)
+		} else if !ok {
+			return false, nil
+		}
+	}
+	if err := t.installHead(id, stage, side); err != nil {
+		return false, err
+	}
+	copy(buf, stage)
+	return true, nil
+}
+
+// spillHead tries the existing head. A cold or savepoint-frozen head
+// is merged on a reverified private copy: a refused spill must leave the
+// original page linked, not allocate a shadow just to prepend or drain.
+func (t *Tree) spillHead(id node.UnitID, buf []byte, sid node.UnitID, m node.Msg) (bool, error) {
+	side := t.w.Writable(sid, t.runUnits)
+	shadow := side == nil
+	if shadow {
+		var err error
+		side, err = t.judgedSidecar(sid)
+		if err != nil {
 			return false, err
 		}
-		return false, nil
+		if err := t.validateSidecar(side); err != nil {
+			return false, t.verdict(sid, err)
+		}
 	}
-	if ok, err := t.bb.AppendMessage(&t.cfg, buf, m); err != nil {
+	if ok, err := t.bb.SpillMessage(&t.cfg, buf, side, &t.sc, m); err != nil {
 		return false, t.verdict(id, err)
-	} else if ok {
-		return true, nil
+	} else if !ok || !shadow {
+		return ok, nil
 	}
-	// m itself cannot be placed (the sidecar is full, or m alone
-	// exceeds the window): the buffer's content is preserved across
-	// the two runs; the caller drains the merged view.
-	ok, err = t.bb.SpillMessage(&t.cfg, buf, side, &t.sc, m)
-	if err != nil {
-		return false, t.verdict(id, err)
+	if err := t.installHead(id, buf, side); err != nil {
+		return false, err
 	}
-	return ok, nil
+	t.retireNode(sid)
+	return true, nil
 }
 
-// replay puts a collected run back into the window it came from —
-// the revert of an arming that could not complete. The window is
-// exactly the one the run occupied, so a refused append is a fault.
-func (t *Tree) replay(id node.UnitID, buf []byte, msgs []node.Msg) error {
-	for _, r := range msgs {
-		if ok, err := t.bb.AppendMessage(&t.cfg, buf, r); err != nil {
-			return t.verdict(id, err)
-		} else if !ok {
-			return fmt.Errorf("%w: buffered run replay overflowed its own window", ErrCorrupt)
-		}
+// installHead publishes a staged replacement or extension after it fits.
+func (t *Tree) installHead(id node.UnitID, buf, side []byte) error {
+	nid, dst := t.allocNode(kindSidecar)
+	if dst == nil {
+		return fmt.Errorf("%w: sidecar allocation failed", ErrCorrupt)
+	}
+	copy(dst, side)
+	if ok, err := t.bb.RelinkSidecar(&t.cfg, buf, nid); err != nil {
+		return t.verdict(id, err)
+	} else if !ok {
+		return fmt.Errorf("%w: relink of sidecar %d on an unlinked page", ErrCorrupt, nid)
 	}
 	return nil
-}
-
-// writableSidecar shadows the linked sidecar page for this batch and
-// relinks the branch to the shadow — writableNode's order for a chain
-// page: typed raw before the copy, the copy judged and validated.
-func (t *Tree) writableSidecar(id node.UnitID, buf []byte, sid node.UnitID) ([]byte, node.UnitID, error) {
-	if b := t.w.Writable(sid, t.runUnits); b != nil {
-		return b, sid, nil
-	}
-	if !t.cfg.Encrypted {
-		src, err := t.rawFrame(sid, t.runUnits)
-		if err != nil {
-			return nil, 0, err
-		}
-		if node.TypeOf(src) != node.PageBufferSidecar {
-			return nil, 0, fmt.Errorf("%w: page %d type %#x, want %#x", ErrCorrupt, sid, node.TypeOf(src), node.PageBufferSidecar)
-		}
-	}
-	nid, nb, err := t.w.Shadow(sid, t.runUnits)
-	if err != nil {
-		return nil, 0, corruptRead(err)
-	}
-	if node.TypeOf(nb) != node.PageBufferSidecar {
-		return nil, 0, fmt.Errorf("%w: page %d type %#x, want %#x", ErrCorrupt, sid, node.TypeOf(nb), node.PageBufferSidecar)
-	}
-	if err := t.validateSidecar(nb); err != nil {
-		return nil, 0, t.verdict(sid, err)
-	}
-	t.countUnits(t.runUnits, kindSidecar)
-	t.retireNode(sid)
-	if ok, err := t.bb.RelinkSidecar(&t.cfg, buf, nid); err != nil {
-		return nil, 0, t.verdict(id, err)
-	} else if !ok {
-		return nil, 0, fmt.Errorf("%w: relink of sidecar %d on an unlinked page", ErrCorrupt, sid)
-	}
-	return nb, nid, nil
 }
 
 // Why chains rather than denser leaves: leaf density cannot
@@ -702,16 +655,6 @@ func (t *Tree) retireChain(head node.UnitID) error {
 	return nil
 }
 
-// newSidecar allocates and stamps a fresh sidecar page.
-func (t *Tree) newSidecar() (node.UnitID, []byte, error) {
-	id, b := t.allocNode(kindSidecar)
-	if b == nil {
-		return 0, nil, fmt.Errorf("%w: sidecar allocation failed", ErrCorrupt)
-	}
-	node.InitSidecar(&t.cfg, b)
-	return id, b, nil
-}
-
 // reinject re-enters a message from the root after a structural change
 // invalidated held pages. Order-safe: the residue is strictly newer
 // than anything already delivered for its key, and the root is the
@@ -749,8 +692,7 @@ func (t *Tree) drain(path []level, id node.UnitID, buf []byte) (deep bool, err e
 }
 
 // resetBuffer empties the branch's buffer bookkeeping and retires the
-// sidecar chain it had — the one reset every drain and every revert
-// shares.
+// sidecar chain it had.
 func (t *Tree) resetBuffer(id node.UnitID, buf []byte) error {
 	sid, had, err := t.bb.ResetBuffer(&t.cfg, buf)
 	if err != nil {

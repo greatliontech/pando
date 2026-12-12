@@ -256,7 +256,7 @@ func TestSidecarShadowOverARottedPageIsAVerdict(t *testing.T) {
 	le := uint16(0xFFF0)
 	sideBuf[4096-2], sideBuf[4096-1] = byte(le), byte(le>>8)
 	tr.gen++
-	_, _, err := tr.writableSidecar(tr.root, rootBuf, sid)
+	_, err := tr.spillHead(tr.root, rootBuf, sid, node.Msg{Op: opPut, Key: []byte("k")})
 	if !errors.Is(err, ErrCorrupt) || !errors.Is(err, node.ErrStructure) {
 		t.Fatalf("a spill's shadow of a rotted sidecar = %v, want ErrCorrupt carrying ErrStructure", err)
 	}
@@ -300,7 +300,7 @@ func TestSidecarShadowRefusesAForeignType(t *testing.T) {
 			sideBuf[0] = tc.typ
 			tr.gen++
 			next := mb.next
-			_, _, err := tr.writableSidecar(tr.root, rootBuf, sid)
+			_, err := tr.spillHead(tr.root, rootBuf, sid, node.Msg{Op: opPut, Key: []byte("k")})
 			if !errors.Is(err, ErrCorrupt) {
 				t.Fatalf("a spill's shadow of a page typed %#x = %v, want ErrCorrupt", tc.typ, err)
 			}
