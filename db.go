@@ -357,12 +357,6 @@ func createWithVFS(path string, opt Options, vfs pager.VFS, init func(*Tx) error
 		return nil, translateErr(err)
 	}
 	if popt.CrossProcess != nil {
-		if db.p.Coordinator() == nil {
-			if err := db.p.AttachCoordinator(path, *popt.CrossProcess); err != nil {
-				_ = db.Close()
-				return nil, translateErr(err)
-			}
-		}
 		db.coord = db.p.Coordinator()
 	}
 	db.startLoop(opt)

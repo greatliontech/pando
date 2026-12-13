@@ -2024,3 +2024,110 @@ func TestCrossProcessWaitCommitWakesDuringActiveViewOnClose(t *testing.T) {
 		t.Fatal(verr)
 	}
 }
+
+func TestCrossProcessAndOpenStatsWrittenBytes(t *testing.T) {
+	encKey := bytes.Repeat([]byte{0x73}, 32)
+	for _, tc := range []struct {
+		name    string
+		key     []byte
+		slotLen uint64
+	}{
+		{name: "plain", key: nil, slotLen: 96},
+		{name: "encrypted", key: encKey, slotLen: 152},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "wb-stats.pando")
+			baseOpt := Options{EncryptionKey: tc.key}
+			db0, err := Create(path, baseOpt, func(tx *Tx) error {
+				_, err := tx.CreateTree("t", TreeConfig{})
+				return err
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := db0.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			// 1. ReadOnly Open: 0 B.
+			roOpt := baseOpt
+			roOpt.ReadOnly = true
+			ro, err := Open(path, roOpt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := ro.Stats().WrittenBytes; got != 0 {
+				_ = ro.Close()
+				t.Fatalf("ReadOnly Stats().WrittenBytes = %d, want 0", got)
+			}
+			if err := ro.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			// 2. Single-process writable Open: counts adopted slot (96 B / 152 B) immediately.
+			sp, err := Open(path, baseOpt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := sp.Stats().WrittenBytes; got != tc.slotLen {
+				_ = sp.Close()
+				t.Fatalf("single-process Open Stats().WrittenBytes = %d, want %d", got, tc.slotLen)
+			}
+			if err := sp.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			// 3. CrossProcess Open + alternating peer writers: 0 B at open, adopted slot charged once per adoption.
+			cpOpt := baseOpt
+			cpOpt.CrossProcess = &CrossProcessOptions{MaxReaders: 8, RetryInterval: 2 * time.Millisecond}
+			a, err := Open(path, cpOpt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer a.Close()
+			b, err := Open(path, cpOpt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer b.Close()
+
+			if a.Stats().WrittenBytes != 0 || b.Stats().WrittenBytes != 0 {
+				t.Fatalf("CrossProcess Open Stats().WrittenBytes = (%d, %d), want (0, 0)", a.Stats().WrittenBytes, b.Stats().WrittenBytes)
+			}
+			if err := a.Checkpoint(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if got := a.Stats().WrittenBytes; got != tc.slotLen {
+				t.Fatalf("CrossProcess Checkpoint adopted write-back = %d, want %d", got, tc.slotLen)
+			}
+			// Second Checkpoint with no new commits adds 0 B.
+			if err := a.Checkpoint(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if got := a.Stats().WrittenBytes; got != tc.slotLen {
+				t.Fatalf("repeated CrossProcess Checkpoint WrittenBytes = %d, want %d", got, tc.slotLen)
+			}
+
+			if err := a.Update(context.Background(), func(tx *Tx) error {
+				tr, err := tx.Tree("t")
+				if err != nil {
+					return err
+				}
+				return tr.Put([]byte("k1"), []byte("v1"))
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			// Peer b has still written 0 B until its own first write/checkpoint adopts a's slot.
+			if got := b.Stats().WrittenBytes; got != 0 {
+				t.Fatalf("idle peer b WrittenBytes = %d, want 0", got)
+			}
+			if err := b.Checkpoint(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if got := b.Stats().WrittenBytes; got != tc.slotLen {
+				t.Fatalf("peer b Checkpoint after adopting a's commit WrittenBytes = %d, want %d", got, tc.slotLen)
+			}
+		})
+	}
+}

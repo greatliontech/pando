@@ -195,6 +195,9 @@ func (p *Pager) closeWindows(from int, stamp bool) error {
 			continue
 		}
 		a.open = false
+		if stamp {
+			p.writtenBytes.Add(uint64(a.n) * UnitSize)
+		}
 	}
 	return firstErr
 }

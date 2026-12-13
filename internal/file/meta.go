@@ -311,9 +311,10 @@ func (c *Cipher) openMeta(slotIdx byte, src []byte) (Meta, error) {
 	flags := le.Uint64(src[64:72])
 	sc := c.getScratch()
 	aad := c.putMetaAAD(&sc.aad, slotIdx, flags, unitSize, version)
+	copy(sc.nonce[:], src[112:136])
 	copy(sc.sealed[0:48], src[16:64])
 	copy(sc.sealed[48:64], src[136:152])
-	if _, err := c.aead.Open(sc.plain[:0], src[112:136], sc.sealed[:], aad); err != nil {
+	if _, err := c.aead.Open(sc.plain[:0], sc.nonce[:], sc.sealed[:], aad); err != nil {
 		clear(sc.plain[:])
 		c.putScratch(sc)
 		return Meta{}, ErrTamperedMeta
@@ -346,28 +347,40 @@ func (c *Cipher) openMeta(slotIdx byte, src []byte) (Meta, error) {
 // tampering or slot transplants (ErrTamperedMeta), and structural field
 // violations inside a verified slot (ErrMetaStructure).
 func RecoverStore(slotA, slotB, key []byte) (Meta, int, *Cipher, error) {
+	m, slot, c, _, err := RecoverStoreSlots(slotA, slotB, key)
+	return m, slot, c, err
+}
+
+// RecoverStoreSlots recovers the newest valid meta slot across unencrypted and
+// encrypted stores without mutating or copying slotA or slotB, and reports
+// bothValid when both slots passed outer envelope and structural/cipher
+// validation.
+func RecoverStoreSlots(slotA, slotB, key []byte) (Meta, int, *Cipher, bool, error) {
 	if err := ValidateKeyLength(key); err != nil {
-		return Meta{}, 0, nil, err
+		return Meta{}, 0, nil, false, err
 	}
 	okA, encA := checkSlotEnvelope(slotA)
 	okB, encB := checkSlotEnvelope(slotB)
 	if !okA && !okB {
-		return Meta{}, 0, nil, ErrNoValidMeta
+		return Meta{}, 0, nil, false, ErrNoValidMeta
 	}
 	if okA && okB && encA != encB {
-		return Meta{}, 0, nil, ErrTamperedMeta
+		return Meta{}, 0, nil, false, ErrTamperedMeta
 	}
 	encrypted := (okA && encA) || (okB && encB)
 	if !encrypted {
 		if len(key) != 0 {
-			return Meta{}, 0, nil, fmt.Errorf("%w: store is not encrypted", ErrInvalidKey)
+			return Meta{}, 0, nil, false, fmt.Errorf("%w: store is not encrypted", ErrInvalidKey)
 		}
 		m, slot, err := recoverUnencryptedChecked(slotA, slotB, okA, okB)
-		return m, slot, nil, err
+		if err != nil {
+			return Meta{}, 0, nil, false, err
+		}
+		return m, slot, nil, okA && okB, nil
 	}
 
 	if len(key) == 0 {
-		return Meta{}, 0, nil, fmt.Errorf("%w: store is encrypted", ErrInvalidKey)
+		return Meta{}, 0, nil, false, fmt.Errorf("%w: store is encrypted", ErrInvalidKey)
 	}
 	var storeID [StoreIDSize]byte
 	if okA && okB {
@@ -376,16 +389,16 @@ func RecoverStore(slotA, slotB, key []byte) (Meta, int, *Cipher, error) {
 		if idA != idB {
 			cA, err := NewCipher(key, idA)
 			if err != nil {
-				return Meta{}, 0, nil, err
+				return Meta{}, 0, nil, false, err
 			}
 			cB, err := NewCipher(key, idB)
 			if err != nil {
-				return Meta{}, 0, nil, err
+				return Meta{}, 0, nil, false, err
 			}
 			if !cA.VerifyKeyCheck(slotA[96:112]) && !cB.VerifyKeyCheck(slotB[96:112]) {
-				return Meta{}, 0, nil, fmt.Errorf("%w: key commitment mismatch", ErrInvalidKey)
+				return Meta{}, 0, nil, false, fmt.Errorf("%w: key commitment mismatch", ErrInvalidKey)
 			}
-			return Meta{}, 0, nil, ErrTamperedMeta
+			return Meta{}, 0, nil, false, ErrTamperedMeta
 		}
 		storeID = idA
 	} else if okA {
@@ -395,38 +408,58 @@ func RecoverStore(slotA, slotB, key []byte) (Meta, int, *Cipher, error) {
 	}
 	c, err := NewCipher(key, storeID)
 	if err != nil {
-		return Meta{}, 0, nil, err
+		return Meta{}, 0, nil, false, err
 	}
 
-	return decodeRecoveredSlots(slotA, slotB, okA, okB, c)
+	m, slot, c, err := decodeRecoveredSlots(slotA, slotB, okA, okB, c)
+	if err != nil {
+		return Meta{}, 0, nil, false, err
+	}
+	return m, slot, c, okA && okB, nil
+}
+
+// RecoverSlots recovers the newest valid meta slot using an already
+// initialized store Cipher (nil for unencrypted stores) without mutating or
+// copying slotA or slotB, and reports bothValid when both slots passed outer
+// envelope and structural/cipher validation.
+func RecoverSlots(slotA, slotB []byte, cipher *Cipher) (m Meta, activeSlot int, bothValid bool, err error) {
+	okA, encA := checkSlotEnvelope(slotA)
+	okB, encB := checkSlotEnvelope(slotB)
+	if !okA && !okB {
+		return Meta{}, 0, false, ErrNoValidMeta
+	}
+	if okA && okB && encA != encB {
+		return Meta{}, 0, false, ErrTamperedMeta
+	}
+	encrypted := (okA && encA) || (okB && encB)
+	if !encrypted {
+		if cipher != nil {
+			return Meta{}, 0, false, fmt.Errorf("%w: store is not encrypted", ErrInvalidKey)
+		}
+		m, activeSlot, err = recoverUnencryptedChecked(slotA, slotB, okA, okB)
+		if err != nil {
+			return Meta{}, 0, false, err
+		}
+		return m, activeSlot, okA && okB, nil
+	}
+	if cipher == nil {
+		return Meta{}, 0, false, fmt.Errorf("%w: store is encrypted", ErrInvalidKey)
+	}
+	if (okA && [StoreIDSize]byte(slotA[72:88]) != cipher.salt) || (okB && [StoreIDSize]byte(slotB[72:88]) != cipher.salt) {
+		return Meta{}, 0, false, ErrTamperedMeta
+	}
+	m, activeSlot, _, err = decodeRecoveredSlots(slotA, slotB, okA, okB, cipher)
+	if err != nil {
+		return Meta{}, 0, false, err
+	}
+	return m, activeSlot, okA && okB, nil
 }
 
 // RecoverWithCipher recovers the newest valid meta slot using an already
 // initialized store Cipher (nil for unencrypted stores), avoiding per-read
 // key derivation and master-key retention on open handles.
 func RecoverWithCipher(slotA, slotB []byte, c *Cipher) (Meta, int, error) {
-	okA, encA := checkSlotEnvelope(slotA)
-	okB, encB := checkSlotEnvelope(slotB)
-	if !okA && !okB {
-		return Meta{}, 0, ErrNoValidMeta
-	}
-	if okA && okB && encA != encB {
-		return Meta{}, 0, ErrTamperedMeta
-	}
-	encrypted := (okA && encA) || (okB && encB)
-	if !encrypted {
-		if c != nil {
-			return Meta{}, 0, fmt.Errorf("%w: store is not encrypted", ErrInvalidKey)
-		}
-		return recoverUnencryptedChecked(slotA, slotB, okA, okB)
-	}
-	if c == nil {
-		return Meta{}, 0, fmt.Errorf("%w: store is encrypted", ErrInvalidKey)
-	}
-	if (okA && [StoreIDSize]byte(slotA[72:88]) != c.salt) || (okB && [StoreIDSize]byte(slotB[72:88]) != c.salt) {
-		return Meta{}, 0, ErrTamperedMeta
-	}
-	m, slot, _, err := decodeRecoveredSlots(slotA, slotB, okA, okB, c)
+	m, slot, _, err := RecoverSlots(slotA, slotB, c)
 	return m, slot, err
 }
 

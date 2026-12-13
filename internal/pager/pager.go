@@ -785,23 +785,39 @@ func (p *Pager) recover(key []byte) error {
 	}
 	// The adopted slot is written back and barriered before any commit
 	// is accepted over it (REQ-format-adopted-meta).
-	return p.writeBackAdoptedSlot(a, b, slot)
+	return p.writeBackAdoptedSlot(a, b, slot, m)
 }
 
-// readAt reads into b at off through the file (the mapping may not exist
+// readAt reads into dst at off through the file (the mapping may not exist
 // yet during recovery), zero-filling any tail past EOF so a file shorter
 // than EncryptedSlotSize still surfaces its existing header or
 // unencrypted 96-byte slot cleanly.
-func (p *Pager) readAt(b []byte, off int64) error {
-	sz := p.liveFileSize.Load()
-	if pr, ok := p.f.(preadVFS); ok {
-		if off < 0 || off >= sz {
-			clear(b)
-			return nil
+func (p *Pager) readAt(dst []byte, off int64) error {
+	if off < 0 {
+		clear(dst)
+		return nil
+	}
+	if osv, ok := p.f.(*osVFS); ok {
+		n, err := osv.Pread(dst, off)
+		n = max(0, min(n, len(dst)))
+		clear(dst[n:])
+		if err != nil && !errors.Is(err, io.EOF) {
+			return err
 		}
-		want := min(int64(len(b)), sz-off)
-		n, err := pr.Pread(b[:want], off)
-		clear(b[n:])
+		return nil
+	}
+	if pr, ok := p.f.(preadVFS); ok {
+		var scratch [file.EncryptedSlotSize]byte
+		buf := scratch[:]
+		if len(dst) <= len(buf) {
+			buf = buf[:len(dst)]
+		} else {
+			buf = make([]byte, len(dst))
+		}
+		n, err := pr.Pread(buf, off)
+		n = max(0, min(n, len(dst)))
+		copy(dst[:n], buf[:n])
+		clear(dst[n:])
 		if err != nil && !errors.Is(err, io.EOF) {
 			return err
 		}
@@ -809,30 +825,31 @@ func (p *Pager) readAt(b []byte, off int64) error {
 	}
 	if p.m != nil {
 		p.ShrinkRLock()
-		sz = p.liveFileSize.Load()
+		sz := p.liveFileSize.Load()
 		mapLen := int64(len(p.m))
-		if off < 0 || off >= sz || off >= mapLen {
+		if off >= sz || off >= mapLen {
 			p.ShrinkRUnlock()
-			clear(b)
+			clear(dst)
 			return nil
 		}
-		want := min(int64(len(b)), sz-off, mapLen-off)
-		n := copy(b, p.m[off:off+want])
+		want := min(int64(len(dst)), sz-off, mapLen-off)
+		n := copy(dst, p.m[off:off+want])
 		p.ShrinkRUnlock()
-		clear(b[n:])
+		clear(dst[n:])
 		return nil
 	}
-	if off < 0 || off >= sz {
-		clear(b)
+	sz := p.liveFileSize.Load()
+	if off >= sz {
+		clear(dst)
 		return nil
 	}
-	want := min(int64(len(b)), sz-off)
+	want := min(int64(len(dst)), sz-off)
 	m, err := p.f.Map(off + want)
 	if err != nil {
 		return err
 	}
-	n := copy(b, m[off:off+want])
-	clear(b[n:])
+	n := copy(dst, m[off:off+want])
+	clear(dst[n:])
 	return p.f.Unmap(m)
 }
 
@@ -1631,6 +1648,8 @@ func (p *Pager) Commit(root node.UnitID) error {
 		}
 		// Windows close — digests stamped, protection back to read-only —
 		// before the data barrier and before either publication path below.
+		// Each closed window run charges its bytes inside closeWindows as soon
+		// as WindowClose succeeds.
 		if err := p.closeWindows(0, true); err != nil {
 			return err
 		}
@@ -2258,9 +2277,6 @@ func (p *Pager) finishPublish() {
 			p.runVerified.set(h)
 		}
 	}
-	// Window pages' bytes hit the file through the mapping, not
-	// Pwrite: counted here, once per successful publish.
-	p.writtenBytes.Add(uint64(len(p.winPages)) * UnitSize)
 	p.listedUnits.Store(p.sumListed())
 	p.recycle()
 }
@@ -2399,13 +2415,22 @@ func (p *Pager) writeSlot(m file.Meta) error {
 	}
 	slotOff := int64(target) * file.SlotBOffset
 	if err := p.pwrite(buf, slotOff); err != nil {
+		if p.coord != nil {
+			p.coord.invalidateVerifiedSlots()
+		}
 		return err
 	}
 	p.writtenBytes.Add(uint64(len(buf)))
 	if err := p.sync(); err != nil {
+		if p.coord != nil {
+			p.coord.invalidateVerifiedSlots()
+		}
 		return err
 	}
-	p.lastSlot = 1 - p.lastSlot
+	p.lastSlot = target
+	if p.coord != nil {
+		p.coord.recordWrittenSlot(target, buf, m)
+	}
 	return nil
 }
 

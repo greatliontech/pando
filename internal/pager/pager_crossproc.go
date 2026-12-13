@@ -6,7 +6,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"io"
 	"slices"
 	"sync/atomic"
 	"time"
@@ -71,17 +70,27 @@ func validateRecoveredMeta(m file.Meta) error {
 	return nil
 }
 
-func (p *Pager) writeBackAdoptedSlot(a, b []byte, slot int) error {
+func (p *Pager) writeBackAdoptedSlot(a, b []byte, slot int, m file.Meta) error {
 	slotLen := file.SlotEncodedSize(p.cipher)
 	adopted, off := a[:slotLen], int64(0)
 	if slot == 1 {
 		adopted, off = b[:slotLen], file.SlotBOffset
 	}
 	if err := p.pwrite(adopted, off); err != nil {
+		if p.coord != nil {
+			p.coord.invalidateVerifiedSlots()
+		}
 		return fmt.Errorf("pager: adopted slot write-back: %w", err)
 	}
+	p.writtenBytes.Add(uint64(len(adopted)))
 	if err := p.sync(); err != nil {
+		if p.coord != nil {
+			p.coord.invalidateVerifiedSlots()
+		}
 		return fmt.Errorf("pager: adopted slot barrier: %w", err)
+	}
+	if p.coord != nil {
+		p.coord.recordWrittenSlot(slot, adopted, m)
 	}
 	return nil
 }
@@ -90,7 +99,7 @@ func (p *Pager) ensureAdoptedSynced() error {
 	if p.adoptedSynced || p.coord == nil {
 		return nil
 	}
-	if err := p.writeBackAdoptedSlot(p.coord.adoptedRaw[0][:], p.coord.adoptedRaw[1][:], p.coord.adoptedSlot); err != nil {
+	if err := p.writeBackAdoptedSlot(p.coord.adoptedRaw[0][:], p.coord.adoptedRaw[1][:], p.coord.adoptedSlot, p.anchorMeta); err != nil {
 		return p.setFault(err)
 	}
 	p.adoptedSynced = true
@@ -119,89 +128,18 @@ func (p *Pager) readSlotsFast(a, b *[file.EncryptedSlotSize]byte) error {
 			return nil
 		}
 	}
-	return p.preadSlotsRaw(a, b)
+	return p.readSlotsRaw(a, b)
 }
 
-func (p *Pager) preadSlotsRaw(a, b *[file.EncryptedSlotSize]byte) error {
-	if osv, ok := p.f.(*osVFS); ok {
-		nA, err := osv.Pread(a[:], 0)
-		clear(a[nA:])
-		if err != nil && !errors.Is(err, io.EOF) {
-			return err
-		}
-		nB, err := osv.Pread(b[:], file.SlotBOffset)
-		clear(b[nB:])
-		if err != nil && !errors.Is(err, io.EOF) {
-			return err
-		}
-		return nil
-	}
-	return p.preadSlotsFallback(a, b)
-}
-
-func (p *Pager) preadSlotsFallback(a, b *[file.EncryptedSlotSize]byte) error {
-	var tmpA, tmpB [file.EncryptedSlotSize]byte
-	pr, ok := p.f.(preadVFS)
-	if !ok {
-		if err := p.readAt(tmpA[:], 0); err != nil {
-			return err
-		}
-		if err := p.readAt(tmpB[:], file.SlotBOffset); err != nil {
-			return err
-		}
-		*a, *b = tmpA, tmpB
-		return nil
-	}
-	nA, err := pr.Pread(tmpA[:], 0)
-	clear(tmpA[nA:])
-	if err != nil && !errors.Is(err, io.EOF) {
+func (p *Pager) readSlotsRaw(a, b *[file.EncryptedSlotSize]byte) error {
+	if err := p.readAt(a[:], 0); err != nil {
 		return err
 	}
-	nB, err := pr.Pread(tmpB[:], file.SlotBOffset)
-	clear(tmpB[nB:])
-	if err != nil && !errors.Is(err, io.EOF) {
-		return err
-	}
-	*a, *b = tmpA, tmpB
-	return nil
+	return p.readAt(b[:], file.SlotBOffset)
 }
 
 type slotReadScratch struct {
 	a, b, a2, b2 [file.EncryptedSlotSize]byte
-}
-
-func plainSlotClean(slot []byte) bool {
-	return len(slot) >= file.SlotSize &&
-		le.Uint32(slot[60:64]) == 0 &&
-		le.Uint64(slot[64:72])&^(file.FlagChecksums|file.FlagLeakPending) == 0
-}
-
-func (p *Pager) decodeDiskSlots(slotA, slotB, key []byte, useKey bool) (file.Meta, int, *file.Cipher, error) {
-	if !useKey && p.cipher == nil {
-		envA := file.SlotEnvelopeValid(slotA)
-		envB := file.SlotEnvelopeValid(slotB)
-		okA := envA && plainSlotClean(slotA)
-		okB := envB && plainSlotClean(slotB)
-		if (okA || okB) && okA == envA && okB == envB &&
-			!(okA && okB && [file.StoreIDSize]byte(slotA[72:88]) != [file.StoreIDSize]byte(slotB[72:88])) {
-			m, s, err := file.Recover(slotA, slotB)
-			if err == nil {
-				return m, s, nil, nil
-			}
-		}
-	}
-	return p.decodeDiskSlotsSlow(slotA, slotB, key, useKey)
-}
-
-func (p *Pager) decodeDiskSlotsSlow(slotA, slotB, key []byte, useKey bool) (file.Meta, int, *file.Cipher, error) {
-	var cpA, cpB [file.EncryptedSlotSize]byte
-	copy(cpA[:], slotA)
-	copy(cpB[:], slotB)
-	if useKey {
-		return file.RecoverStore(cpA[:], cpB[:], key)
-	}
-	m, s, err := file.RecoverWithCipher(cpA[:], cpB[:], p.cipher)
-	return m, s, p.cipher, err
 }
 
 // readSlotsStable reads Slot A and Slot B from <path> and decodes them,
@@ -216,19 +154,30 @@ func (p *Pager) readSlotsStable(
 	rawOut *[2][file.EncryptedSlotSize]byte,
 ) (file.Meta, int, *file.Cipher, error) {
 	var sc slotReadScratch
-	if err := p.preadSlotsRaw(&sc.a, &sc.b); err != nil {
+	if err := p.readSlotsRaw(&sc.a, &sc.b); err != nil {
 		return file.Meta{}, 0, nil, err
 	}
+	var (
+		m         file.Meta
+		slot      int
+		c         *file.Cipher
+		bothValid bool
+		err       error
+	)
 	for attempt := 0; attempt < 32; attempt++ {
-		m, slot, c, err := p.decodeDiskSlots(sc.a[:], sc.b[:], key, useKey)
+		if useKey {
+			m, slot, c, bothValid, err = file.RecoverStoreSlots(sc.a[:], sc.b[:], key)
+		} else {
+			m, slot, bothValid, err = file.RecoverSlots(sc.a[:], sc.b[:], p.cipher)
+			c = p.cipher
+		}
 		if err == nil {
 			if verr := validateRecoveredMeta(m); verr != nil {
 				return file.Meta{}, 0, nil, verr
 			}
-			bothValid := file.SlotEnvelopeValid(sc.a[:]) && file.SlotEnvelopeValid(sc.b[:])
 			untouchedSlotB := slot == 0 && m.Seq == 1 && sc.b == ([file.EncryptedSlotSize]byte{})
 			if !bothValid && !untouchedSlotB {
-				if rerr := p.preadSlotsRaw(&sc.a2, &sc.b2); rerr != nil {
+				if rerr := p.readSlotsRaw(&sc.a2, &sc.b2); rerr != nil {
 					return file.Meta{}, 0, nil, rerr
 				}
 				if sc.a != sc.a2 || sc.b != sc.b2 {
@@ -241,7 +190,7 @@ func (p *Pager) readSlotsStable(
 			}
 			return m, slot, c, nil
 		}
-		if rerr := p.preadSlotsRaw(&sc.a2, &sc.b2); rerr != nil {
+		if rerr := p.readSlotsRaw(&sc.a2, &sc.b2); rerr != nil {
 			return file.Meta{}, 0, nil, rerr
 		}
 		if sc.a == sc.a2 && sc.b == sc.b2 {
@@ -249,7 +198,11 @@ func (p *Pager) readSlotsStable(
 		}
 		sc.a, sc.b = sc.a2, sc.b2
 	}
-	_, _, _, err := p.decodeDiskSlots(sc.a[:], sc.b[:], key, useKey)
+	if useKey {
+		_, _, _, _, err = file.RecoverStoreSlots(sc.a[:], sc.b[:], key)
+	} else {
+		_, _, _, err = file.RecoverSlots(sc.a[:], sc.b[:], p.cipher)
+	}
 	return file.Meta{}, 0, nil, classifyMetaErr(sc.a[:], sc.b[:], err)
 }
 
@@ -274,21 +227,17 @@ func (p *Pager) ReadDurableSeq() (uint64, error) {
 	if err := p.Faulted(); err != nil {
 		return 0, err
 	}
-	if p.coord != nil {
-		var raw [2][file.EncryptedSlotSize]byte
-		if err := p.readSlotsFast(&raw[0], &raw[1]); err == nil {
-			if vc := p.coord.verifiedSlots.Load(); vc != nil && vc.raw == raw {
-				return vc.meta.Seq, nil
-			}
-		}
-	}
 	var raw [2][file.EncryptedSlotSize]byte
-	m, slot, err := p.readDiskSlotsWithCipher(&raw)
+	if p.coord != nil {
+		m, _, err := p.readVerifiedSlotsWithCipher(p.coord, &raw)
+		if err != nil {
+			return 0, err
+		}
+		return m.Seq, nil
+	}
+	m, _, err := p.readDiskSlotsWithCipher(&raw)
 	if err != nil {
 		return 0, err
-	}
-	if p.coord != nil {
-		p.coord.storeVerifiedSlots(&raw, m, slot)
 	}
 	return m.Seq, nil
 }
@@ -304,7 +253,21 @@ func (c *Coordinator) storeVerifiedSlots(raw *[2][file.EncryptedSlotSize]byte, m
 	})
 }
 
-func (p *Pager) readReaderSlotsWithCipher(coord *Coordinator, rawOut *[2][file.EncryptedSlotSize]byte) (file.Meta, int, error) {
+func (c *Coordinator) invalidateVerifiedSlots() {
+	c.verifiedSlots.Store(nil)
+}
+
+func (c *Coordinator) recordWrittenSlot(target int, slotBytes []byte, m file.Meta) {
+	cur := c.verifiedSlots.Load()
+	if cur == nil || (target != 0 && target != 1) {
+		return
+	}
+	raw := cur.raw
+	copy(raw[target][:], slotBytes)
+	c.storeVerifiedSlots(&raw, m, target)
+}
+
+func (p *Pager) readVerifiedSlotsWithCipher(coord *Coordinator, rawOut *[2][file.EncryptedSlotSize]byte) (file.Meta, int, error) {
 	if err := p.readSlotsFast(&rawOut[0], &rawOut[1]); err == nil {
 		if vc := coord.verifiedSlots.Load(); vc != nil && vc.raw == *rawOut {
 			return vc.meta, vc.slot, nil
@@ -325,7 +288,7 @@ func (p *Pager) stabilizeReaderMeta(coord *Coordinator, slotIdx int, rawOut *[2]
 	// empty registry without walking any unverified page ID.
 	coord.PublishReaderSlot(slotIdx, 1, 0)
 	var raw1, raw2 [2][file.EncryptedSlotSize]byte
-	m1, slot1, err := p.readReaderSlotsWithCipher(coord, &raw1)
+	m1, slot1, err := p.readVerifiedSlotsWithCipher(coord, &raw1)
 	if err != nil {
 		return file.Meta{}, 0, err
 	}
@@ -337,7 +300,7 @@ func (p *Pager) stabilizeReaderMeta(coord *Coordinator, slotIdx int, rawOut *[2]
 			}
 			return m1, slot1, nil
 		}
-		m2, slot2, err := p.readReaderSlotsWithCipher(coord, &raw2)
+		m2, slot2, err := p.readVerifiedSlotsWithCipher(coord, &raw2)
 		if err != nil {
 			return file.Meta{}, 0, err
 		}
@@ -345,7 +308,7 @@ func (p *Pager) stabilizeReaderMeta(coord *Coordinator, slotIdx int, rawOut *[2]
 			if rawOut != nil {
 				*rawOut = raw2
 			}
-			return m1, slot1, nil
+			return m2, slot2, nil
 		}
 		raw1 = raw2
 		m1, slot1 = m2, slot2
@@ -406,6 +369,18 @@ func (p *Pager) syncWriterFileSize(m file.Meta, adopted bool) error {
 	return nil
 }
 
+func closeFailedCrossProcessOpen(p *Pager, osv *osVFS) {
+	if p.m != nil {
+		_ = osv.Unmap(p.m)
+		p.m = nil
+	}
+	_ = osv.Close()
+	if p.coord != nil {
+		_ = p.coord.Close()
+		p.coord = nil
+	}
+}
+
 func openCrossProcessOS(path string, opt Options) (*Pager, error) {
 	const (
 		uncoordinatedLockGrace = 25 * time.Millisecond
@@ -456,15 +431,7 @@ func openCrossProcessOS(path string, opt Options) (*Pager, error) {
 			}
 			p := newBasePager(osv, size, opt)
 			if err := p.openCrossProcess(path, *opt.CrossProcess, opt.EncryptionKey, false, osv.downgradeToSharedLock); err != nil {
-				if p.m != nil {
-					_ = osv.Unmap(p.m)
-					p.m = nil
-				}
-				_ = osv.Close()
-				if p.coord != nil {
-					_ = p.coord.Close()
-					p.coord = nil
-				}
+				closeFailedCrossProcessOpen(p, osv)
 				return nil, err
 			}
 			return p, nil
@@ -515,15 +482,7 @@ func openCrossProcessOS(path string, opt Options) (*Pager, error) {
 			continue
 		}
 		if err != nil {
-			if p.m != nil {
-				_ = osv.Unmap(p.m)
-				p.m = nil
-			}
-			_ = osv.Close()
-			if p.coord != nil {
-				_ = p.coord.Close()
-				p.coord = nil
-			}
+			closeFailedCrossProcessOpen(p, osv)
 			return nil, err
 		}
 		return p, nil
@@ -749,7 +708,7 @@ func (p *Pager) AcquireSharedSnap(slotIdx, hint int, committed *atomic.Pointer[S
 // refreshing fileSize.
 func (p *Pager) SyncFromDiskForWrite(committed *atomic.Pointer[Snap]) (adopted bool, err error) {
 	var raw [2][file.EncryptedSlotSize]byte
-	m, slot, err := p.readDiskSlotsWithCipher(&raw)
+	m, slot, err := p.readVerifiedSlotsWithCipher(p.coord, &raw)
 	if err != nil {
 		return false, err
 	}
@@ -761,30 +720,33 @@ func (p *Pager) SyncFromDiskForWrite(committed *atomic.Pointer[Snap]) (adopted b
 	}
 
 	if m.Seq == p.meta.Seq {
-		p.coord.storeVerifiedSlots(&raw, m, slot)
-		if !p.adoptedSynced {
-			p.coord.adoptedRaw = raw
-			p.coord.adoptedSlot = slot
+		if m != p.meta {
+			return false, fmt.Errorf("%w: store meta diverged at sequence %d", node.ErrStructure, m.Seq)
 		}
 		if err := p.syncWriterFileSize(m, false); err != nil {
 			return false, err
 		}
+		if !p.adoptedSynced || slot != p.lastSlot {
+			p.adoptedSynced = false
+			p.coord.adoptedRaw = raw
+			p.coord.adoptedSlot = slot
+			p.lastSlot = slot
+		}
 		p.evalAllocTracking()
 		return false, nil
+	}
+
+	if err := p.syncWriterFileSize(m, true); err != nil {
+		return false, err
 	}
 
 	// Record the peer's newest slot for pre-commit write-back and barrier in
 	// ensureAdoptedSynced so read-only or aborted batches pay zero barriers
 	// while any committing batch barriers the fallback slot before touching
 	// the file (REQ-format-adopted-meta).
-	p.coord.storeVerifiedSlots(&raw, m, slot)
 	p.adoptedSynced = false
 	p.coord.adoptedRaw = raw
 	p.coord.adoptedSlot = slot
-
-	if err := p.syncWriterFileSize(m, true); err != nil {
-		return false, err
-	}
 	p.meta = m
 	p.lastSlot = slot
 	p.anchor = m.Seq

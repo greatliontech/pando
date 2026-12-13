@@ -596,3 +596,351 @@ func TestPagerPwriteCoalescingAndMidCommitFailure(t *testing.T) {
 		}
 	})
 }
+
+func TestWrittenBytesAdoptedSlotsAndWindowFailures(t *testing.T) {
+	encKey := bytes.Repeat([]byte{0x6B}, file.KeySize)
+
+	// 1. Writable Open vs ReadOnly Open + fault-injected writeBackAdoptedSlot across plain and encrypted stores.
+	for _, tc := range []struct {
+		name    string
+		key     []byte
+		slotLen uint64
+	}{
+		{name: "plain", key: nil, slotLen: file.SlotSize},
+		{name: "encrypted", key: encKey, slotLen: file.EncryptedSlotSize},
+	} {
+		t.Run("open-"+tc.name, func(t *testing.T) {
+			v := newMemVFS()
+			p0, err := Create("", Options{
+				MaxSize:       16 << 20,
+				Checksums:     len(tc.key) == 0,
+				EncryptionKey: tc.key,
+				VFS:           v,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			id, buf := p0.AllocFrames(1, 1)
+			clear(buf)
+			buf[0] = byte(node.PageLeafInterleaved)
+			if err := p0.Commit(id); err != nil {
+				t.Fatal(err)
+			}
+			if got, want := p0.WrittenBytes(), uint64(UnitSize)+tc.slotLen; got != want || uint64(v.pwrote) != want {
+				t.Fatalf("Create+Commit(1) WrittenBytes=%d pwrote=%d, want %d", got, v.pwrote, want)
+			}
+			if err := p0.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			// ReadOnly Open: 0 writes, WrittenBytes == 0.
+			pwBeforeRO := v.pwrote
+			ro, err := Open("", Options{
+				MaxSize:       16 << 20,
+				ReadOnly:      true,
+				Checksums:     len(tc.key) == 0,
+				EncryptionKey: tc.key,
+				VFS:           v,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if ro.WrittenBytes() != 0 || v.pwrote != pwBeforeRO {
+				t.Fatalf("ReadOnly Open WrittenBytes=%d pwroteDelta=%d, want 0, 0", ro.WrittenBytes(), v.pwrote-pwBeforeRO)
+			}
+			if err := ro.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			// Faulted adopted-slot Pwrite during recover: +0 B.
+			pFailWrite := newBasePager(v, v.size, Options{
+				MaxSize:       16 << 20,
+				Checksums:     len(tc.key) == 0,
+				EncryptionKey: tc.key,
+			})
+			pwBeforeFailW := v.pwrote
+			v.failNext(1)
+			if err := pFailWrite.recover(tc.key); !errors.Is(err, errTransient) {
+				t.Fatalf("recover with failed Pwrite = %v, want errTransient", err)
+			}
+			if pFailWrite.WrittenBytes() != 0 || v.pwrote != pwBeforeFailW {
+				t.Fatalf("failed-Pwrite recover WrittenBytes=%d pwroteDelta=%d, want 0, 0",
+					pFailWrite.WrittenBytes(), v.pwrote-pwBeforeFailW)
+			}
+
+			// Succeeded adopted-slot Pwrite + failed Sync during recover: +slotLen B.
+			pFailSync := newBasePager(v, v.size, Options{
+				MaxSize:       16 << 20,
+				Checksums:     len(tc.key) == 0,
+				EncryptionKey: tc.key,
+			})
+			pwBeforeFailS := v.pwrote
+			v.failSyncs = 1
+			if err := pFailSync.recover(tc.key); !errors.Is(err, errTransient) {
+				t.Fatalf("recover with failed Sync = %v, want errTransient", err)
+			}
+			if got := pFailSync.WrittenBytes(); got != tc.slotLen || uint64(v.pwrote-pwBeforeFailS) != tc.slotLen {
+				t.Fatalf("failed-Sync recover WrittenBytes=%d pwroteDelta=%d, want %d",
+					got, v.pwrote-pwBeforeFailS, tc.slotLen)
+			}
+
+			// Clean writable Open: counts slotLen once at open, and does not rewrite on Commit.
+			pwBeforeRW := v.pwrote
+			rw, err := Open("", Options{
+				MaxSize:       16 << 20,
+				Checksums:     len(tc.key) == 0,
+				EncryptionKey: tc.key,
+				VFS:           v,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer rw.Close()
+			if got := rw.WrittenBytes(); got != tc.slotLen || uint64(v.pwrote-pwBeforeRW) != tc.slotLen {
+				t.Fatalf("writable Open WrittenBytes=%d pwroteDelta=%d, want %d", got, v.pwrote-pwBeforeRW, tc.slotLen)
+			}
+			id2, buf2 := rw.AllocFrames(1, 1)
+			clear(buf2)
+			buf2[0] = byte(node.PageLeafInterleaved)
+			if err := rw.Commit(id2); err != nil {
+				t.Fatal(err)
+			}
+			wantAfterCommit := tc.slotLen + UnitSize + tc.slotLen
+			if got := rw.WrittenBytes(); got != wantAfterCommit || uint64(v.pwrote-pwBeforeRW) != wantAfterCommit {
+				t.Fatalf("writable Open+Commit(1) WrittenBytes=%d pwroteDelta=%d, want %d",
+					got, v.pwrote-pwBeforeRW, wantAfterCommit)
+			}
+		})
+	}
+
+	// 2. Write-window WrittenBytes accounting across RollbackTo, Abort, WindowClose failure,
+	// post-closeWindows data-sync failure, meta-slot Pwrite/Sync failures, and Anchored Commit.
+	t.Run("window-rollback-abort-and-close-fail", func(t *testing.T) {
+		v := newMemVFS()
+		p, err := Create("", Options{MaxSize: 16 << 20, Checksums: true, Windows: WindowsOn, VFS: v})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer p.Close()
+
+		// Save + AllocWindowFrames + RollbackTo before Commit -> 0 B.
+		sp := p.Save()
+		if _, wbuf, ok := p.AllocWindowFrames(2, 1); !ok {
+			t.Fatal("expected window allocation")
+		} else {
+			wbuf[0] = byte(node.PageLeafInterleaved)
+		}
+		p.RollbackTo(sp)
+		if p.WrittenBytes() != 0 {
+			t.Fatalf("WrittenBytes after RollbackTo = %d, want 0", p.WrittenBytes())
+		}
+
+		// AllocWindowFrames + Abort before Commit -> 0 B.
+		if _, wbuf, ok := p.AllocWindowFrames(3, 1); !ok {
+			t.Fatal("expected window allocation")
+		} else {
+			wbuf[0] = byte(node.PageLeafInterleaved)
+		}
+		p.Abort()
+		if p.WrittenBytes() != 0 {
+			t.Fatalf("WrittenBytes after pre-Commit Abort = %d, want 0", p.WrittenBytes())
+		}
+
+		// Slab Pwrite failure before closeWindows(0, true) -> 0 window B charged.
+		sID, sBuf := p.AllocFrames(1, 1)
+		clear(sBuf)
+		sBuf[0] = byte(node.PageLeafInterleaved)
+		if _, wbuf, ok := p.AllocWindowFrames(2, 1); !ok {
+			t.Fatal("expected window allocation")
+		} else {
+			clear(wbuf)
+			wbuf[0] = byte(node.PageLeafInterleaved)
+			wbuf[UnitSize] = byte(node.PageLeafInterleaved)
+		}
+		v.failNext(1) // Truncate grow fails or Pwrite fails before closeWindows
+		if err := p.Commit(sID); !errors.Is(err, errTransient) {
+			t.Fatalf("Commit before closeWindows = %v, want errTransient", err)
+		}
+		if p.WrittenBytes() != 0 {
+			t.Fatalf("WrittenBytes when failing before closeWindows = %d, want 0", p.WrittenBytes())
+		}
+		p.Abort()
+
+		// WindowClose failure -> 0 B; retry on same open batch charges window bytes exactly once.
+		wID, wBuf, ok := p.AllocWindowFrames(3, 1)
+		if !ok {
+			t.Fatal("expected window allocation")
+		}
+		for off := 0; off < len(wBuf); off += UnitSize {
+			clear(wBuf[off : off+UnitSize])
+			wBuf[off] = byte(node.PageLeafInterleaved)
+		}
+		v.failClose = 1
+		if err := p.Commit(wID); !errors.Is(err, errTransient) {
+			t.Fatalf("Commit with WindowClose failure = %v, want errTransient", err)
+		}
+		if p.WrittenBytes() != 0 {
+			t.Fatalf("WrittenBytes on WindowClose failure = %d, want 0", p.WrittenBytes())
+		}
+		if err := p.Commit(wID); err != nil {
+			t.Fatalf("Commit retry after WindowClose failure: %v", err)
+		}
+		if got, want := p.WrittenBytes(), uint64(3*UnitSize+file.SlotSize); got != want {
+			t.Fatalf("WrittenBytes after WindowClose retry = %d, want %d", got, want)
+		}
+
+		// Pre-slot data sync failure after closeWindows(0, true) succeeds:
+		// retains 3*4096 window bytes across Abort, then charges next batch cleanly!
+		wbBeforeDataSyncFail := p.WrittenBytes()
+		w2, wb2, ok := p.AllocWindowFrames(3, 1)
+		if !ok {
+			t.Fatal("expected window allocation")
+		}
+		for off := 0; off < len(wb2); off += UnitSize {
+			clear(wb2[off : off+UnitSize])
+			wb2[off] = byte(node.PageLeafInterleaved)
+		}
+		v.failSyncs = 1
+		if err := p.Commit(w2); !errors.Is(err, errTransient) {
+			t.Fatalf("Commit with data Sync failure = %v, want errTransient", err)
+		}
+		if p.Faulted() != nil {
+			t.Fatalf("pre-slot data Sync failure unexpectedly faulted store: %v", p.Faulted())
+		}
+		p.Abort()
+		if got, want := p.WrittenBytes()-wbBeforeDataSyncFail, uint64(3*UnitSize); got != want {
+			t.Fatalf("WrittenBytes delta after post-closeWindows data Sync failure + Abort = %d, want %d", got, want)
+		}
+
+		// Clean window commit right after Abort verifies per-window open tracking charges cleanly.
+		wbBeforeClean := p.WrittenBytes()
+		w3, wb3, ok := p.AllocWindowFrames(1, 1)
+		if !ok {
+			t.Fatal("expected window allocation")
+		}
+		clear(wb3)
+		wb3[0] = byte(node.PageLeafInterleaved)
+		if err := p.Commit(w3); err != nil {
+			t.Fatalf("clean Commit after aborted window batch: %v", err)
+		}
+		if got, want := p.WrittenBytes()-wbBeforeClean, uint64(UnitSize+file.SlotSize); got != want {
+			t.Fatalf("WrittenBytes delta on post-Abort window Commit = %d, want %d", got, want)
+		}
+
+		// Savepoint RollbackTo after pre-slot data-sync failure (without Abort), followed by a new
+		// window allocation and Commit: charges both the closed first window and the post-rollback window!
+		wbBeforeSP := p.WrittenBytes()
+		sp2 := p.Save()
+		w4, wb4, ok := p.AllocWindowFrames(2, 1)
+		if !ok {
+			t.Fatal("expected window allocation")
+		}
+		for off := 0; off < len(wb4); off += UnitSize {
+			clear(wb4[off : off+UnitSize])
+			wb4[off] = byte(node.PageLeafInterleaved)
+		}
+		v.failSyncs = 1
+		if err := p.Commit(w4); !errors.Is(err, errTransient) {
+			t.Fatalf("Commit(w4) with data Sync failure = %v, want errTransient", err)
+		}
+		p.RollbackTo(sp2)
+		w5, wb5, ok := p.AllocWindowFrames(3, 1)
+		if !ok {
+			t.Fatal("expected window allocation")
+		}
+		for off := 0; off < len(wb5); off += UnitSize {
+			clear(wb5[off : off+UnitSize])
+			wb5[off] = byte(node.PageLeafInterleaved)
+		}
+		if err := p.Commit(w5); err != nil {
+			t.Fatalf("Commit(w5) after RollbackTo: %v", err)
+		}
+		if got, want := p.WrittenBytes()-wbBeforeSP, uint64((2+3)*UnitSize+file.SlotSize); got != want {
+			t.Fatalf("WrittenBytes delta across data-sync fail + RollbackTo + Commit = %d, want %d", got, want)
+		}
+	})
+
+	for _, tc := range []struct {
+		name      string
+		failSlotW bool
+		wantDelta uint64
+	}{
+		{name: "window-slot-pwrite-fails", failSlotW: true, wantDelta: 2 * UnitSize},
+		{name: "window-slot-sync-fails", failSlotW: false, wantDelta: 2*UnitSize + file.SlotSize},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			v := newMemVFS()
+			p, err := Create("", Options{MaxSize: 16 << 20, Checksums: true, Windows: WindowsOn, VFS: v})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer p.Close()
+
+			seedID, seedBuf := p.AllocFrames(2, 1)
+			for off := 0; off < len(seedBuf); off += UnitSize {
+				clear(seedBuf[off : off+UnitSize])
+				seedBuf[off] = byte(node.PageLeafInterleaved)
+			}
+			if err := p.Commit(seedID); err != nil {
+				t.Fatal(err)
+			}
+
+			wbBefore := p.WrittenBytes()
+			wID, wBuf, ok := p.AllocWindowFrames(2, 1)
+			if !ok {
+				t.Fatal("expected window allocation")
+			}
+			for off := 0; off < len(wBuf); off += UnitSize {
+				clear(wBuf[off : off+UnitSize])
+				wBuf[off] = byte(node.PageLeafInterleaved)
+			}
+			// Pre-update p.fileSize after WindowOpen's grow so Commit issues zero Truncate
+			// and zero slab Pwrites; the only Pwrite in Commit is writeSlot's meta-slot write.
+			p.fileSize = v.size
+			p.liveFileSize.Store(v.size)
+			if tc.failSlotW {
+				v.failOps = 1 // consumed by writeSlot's Pwrite
+			} else {
+				v.skipSyncs = 1 // data Sync succeeds
+				v.failSyncs = 1 // meta-slot Sync fails after slot Pwrite succeeded
+			}
+			err = p.Commit(wID)
+			if !errors.Is(err, ErrFaulted) {
+				t.Fatalf("Commit = %v, want ErrFaulted", err)
+			}
+			if got := p.WrittenBytes() - wbBefore; got != tc.wantDelta {
+				t.Fatalf("WrittenBytes delta = %d, want %d", got, tc.wantDelta)
+			}
+		})
+	}
+
+	t.Run("window-anchored-no-double-count", func(t *testing.T) {
+		v := newMemVFS()
+		p, err := Create("", Options{MaxSize: 16 << 20, Checksums: true, Anchored: true, Windows: WindowsOn, VFS: v})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer p.Close()
+
+		wID, wBuf, ok := p.AllocWindowFrames(2, 1)
+		if !ok {
+			t.Fatal("expected window allocation")
+		}
+		for off := 0; off < len(wBuf); off += UnitSize {
+			clear(wBuf[off : off+UnitSize])
+			wBuf[off] = byte(node.PageLeafInterleaved)
+		}
+		if err := p.Commit(wID); err != nil {
+			t.Fatal(err)
+		}
+		if got, want := p.WrittenBytes(), uint64(2*UnitSize); got != want {
+			t.Fatalf("Anchored window Commit WrittenBytes = %d, want %d", got, want)
+		}
+		if err := p.Checkpoint(); err != nil {
+			t.Fatal(err)
+		}
+		if got, want := p.WrittenBytes(), uint64(2*UnitSize+file.SlotSize); got != want {
+			t.Fatalf("Anchored window Checkpoint WrittenBytes = %d, want %d", got, want)
+		}
+	})
+}

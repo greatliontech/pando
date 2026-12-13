@@ -343,3 +343,217 @@ func TestSlotEncodedSizeAndEnvelopeValidMatrix(t *testing.T) {
 		}
 	}
 }
+
+func resealEncrypted(b []byte) {
+	binary.LittleEndian.PutUint64(b[88:96], encryptedMetaDigest(b))
+}
+
+func TestRecoverSlotsAndRecoverStoreSlotsMatrix(t *testing.T) {
+	id1, err := NewStoreID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	id2, err := NewStoreID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	key1 := bytes.Repeat([]byte{0x41}, KeySize)
+	key2 := bytes.Repeat([]byte{0x82}, KeySize)
+	c1, err := NewCipher(key1, id1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c2, err := NewCipher(key1, id2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cWrong, err := NewCipher(key2, id1)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mkPlain := func(seq uint64, id [StoreIDSize]byte) [EncryptedSlotSize]byte {
+		var buf [EncryptedSlotSize]byte
+		EncodeMeta(buf[:SlotSize], Meta{
+			Version: FormatVersion, UnitSize: 4096, Seq: seq, HighWater: 8 + seq,
+			Root: 2 + seq, Flags: FlagChecksums, StoreID: id,
+		})
+		return buf
+	}
+	mkEnc := func(slotIdx int, seq uint64, c *Cipher) [EncryptedSlotSize]byte {
+		var buf [EncryptedSlotSize]byte
+		if err := EncodeMetaSlot(buf[:], slotIdx, Meta{
+			Version: FormatVersion, UnitSize: 4096, Seq: seq, HighWater: 8 + seq,
+			Root: 2 + seq, Flags: FlagEncrypted | FlagLeakPending, StoreID: c.Salt(),
+		}, c); err != nil {
+			t.Fatal(err)
+		}
+		return buf
+	}
+
+	var zeroSlot [EncryptedSlotSize]byte
+	pA4 := mkPlain(4, id1)
+	pB5 := mkPlain(5, id1)
+	pA6 := mkPlain(6, id1)
+	pB6 := mkPlain(6, id1)
+	pTorn := pB5
+	pTorn[88] ^= 0x01
+	pOtherB := mkPlain(5, id2)
+
+	pBadRes := mkPlain(3, id1)
+	pBadRes[60] = 1
+	reseal(pBadRes[:SlotSize])
+
+	pBadFlag := mkPlain(3, id1)
+	binary.LittleEndian.PutUint64(pBadFlag[64:72], FlagChecksums|(1<<9))
+	reseal(pBadFlag[:SlotSize])
+
+	eA4 := mkEnc(0, 4, c1)
+	eB5 := mkEnc(1, 5, c1)
+	eA6 := mkEnc(0, 6, c1)
+	eB6 := mkEnc(1, 6, c1)
+	eTorn := eB5
+	eTorn[88] ^= 0x01
+	eOtherB := mkEnc(1, 5, c2)
+
+	eBadKC := eB5
+	eBadKC[96] ^= 0xFF
+	resealEncrypted(eBadKC[:])
+
+	eBadTag := eB5
+	eBadTag[140] ^= 0xFF
+	resealEncrypted(eBadTag[:])
+
+	// Craft AEAD-authenticated encrypted slot with non-zero reserved [44:48].
+	var eBadRes [EncryptedSlotSize]byte
+	{
+		sc := c1.getScratch()
+		gcm, gerr := c1.aead.NextNonce(&sc.nonce)
+		if gerr != nil {
+			t.Fatal(gerr)
+		}
+		flags := uint64(FlagEncrypted)
+		binary.LittleEndian.PutUint64(sc.plain[0:8], 7)
+		binary.LittleEndian.PutUint64(sc.plain[8:16], 16)
+		binary.LittleEndian.PutUint32(sc.plain[44:48], 1) // non-zero reserved
+		aad := c1.putMetaAAD(&sc.aad, 0, flags, 4096, FormatVersion)
+		gcm.Seal(sc.sealed[:0], sc.nonce[12:24], sc.plain[:], aad)
+		binary.LittleEndian.PutUint64(eBadRes[0:8], magicLE)
+		binary.LittleEndian.PutUint32(eBadRes[8:12], FormatVersion)
+		binary.LittleEndian.PutUint32(eBadRes[12:16], 4096)
+		copy(eBadRes[16:64], sc.sealed[0:48])
+		binary.LittleEndian.PutUint64(eBadRes[64:72], flags)
+		copy(eBadRes[72:88], c1.salt[:])
+		copy(eBadRes[96:112], c1.keyCheck[:])
+		copy(eBadRes[112:136], sc.nonce[:])
+		copy(eBadRes[136:152], sc.sealed[48:64])
+		clear(sc.plain[:])
+		c1.putScratch(sc)
+		resealEncrypted(eBadRes[:])
+	}
+
+	// Craft AEAD-authenticated encrypted slot carrying disallowed flag bits.
+	var eBadFlags [EncryptedSlotSize]byte
+	{
+		sc := c1.getScratch()
+		gcm, gerr := c1.aead.NextNonce(&sc.nonce)
+		if gerr != nil {
+			t.Fatal(gerr)
+		}
+		flags := uint64(FlagEncrypted | FlagChecksums)
+		binary.LittleEndian.PutUint64(sc.plain[0:8], 7)
+		binary.LittleEndian.PutUint64(sc.plain[8:16], 16)
+		aad := c1.putMetaAAD(&sc.aad, 0, flags, 4096, FormatVersion)
+		gcm.Seal(sc.sealed[:0], sc.nonce[12:24], sc.plain[:], aad)
+		binary.LittleEndian.PutUint64(eBadFlags[0:8], magicLE)
+		binary.LittleEndian.PutUint32(eBadFlags[8:12], FormatVersion)
+		binary.LittleEndian.PutUint32(eBadFlags[12:16], 4096)
+		copy(eBadFlags[16:64], sc.sealed[0:48])
+		binary.LittleEndian.PutUint64(eBadFlags[64:72], flags)
+		copy(eBadFlags[72:88], c1.salt[:])
+		copy(eBadFlags[96:112], c1.keyCheck[:])
+		copy(eBadFlags[112:136], sc.nonce[:])
+		copy(eBadFlags[136:152], sc.sealed[48:64])
+		clear(sc.plain[:])
+		c1.putScratch(sc)
+		resealEncrypted(eBadFlags[:])
+	}
+
+	type tc struct {
+		name      string
+		a, b      [EncryptedSlotSize]byte
+		cipher    *Cipher
+		key       []byte
+		skipStore bool
+		wantSeq   uint64
+		wantSlot  int
+		wantBoth  bool
+		wantErr   error
+	}
+	cases := []tc{
+		{name: "plain-single-A", a: pA4, b: zeroSlot, wantSeq: 4, wantSlot: 0, wantBoth: false},
+		{name: "plain-single-B-torn-A", a: pTorn, b: pB5, wantSeq: 5, wantSlot: 1, wantBoth: false},
+		{name: "plain-both-B-newer", a: pA4, b: pB5, wantSeq: 5, wantSlot: 1, wantBoth: true},
+		{name: "plain-both-A-newer", a: pA6, b: pB5, wantSeq: 6, wantSlot: 0, wantBoth: true},
+		{name: "plain-tie-picks-A", a: pA6, b: pB6, wantSeq: 6, wantSlot: 0, wantBoth: true},
+		{name: "plain-neither-valid", a: pTorn, b: zeroSlot, wantErr: ErrNoValidMeta},
+		{name: "plain-reserved-nonzero-sibling", a: pBadRes, b: pB5, wantErr: ErrMetaStructure},
+		{name: "plain-bad-flags-sibling", a: pBadFlag, b: pB5, wantErr: ErrMetaStructure},
+		{name: "plain-storeid-mismatch", a: pA4, b: pOtherB, wantErr: ErrTamperedMeta},
+		{name: "plain-unexpected-cipher-or-key", a: pA4, b: pB5, cipher: c1, key: key1, wantErr: ErrInvalidKey},
+
+		{name: "enc-single-A", a: eA4, b: zeroSlot, cipher: c1, key: key1, wantSeq: 4, wantSlot: 0, wantBoth: false},
+		{name: "enc-single-B-torn-A", a: eTorn, b: eB5, cipher: c1, key: key1, wantSeq: 5, wantSlot: 1, wantBoth: false},
+		{name: "enc-both-B-newer", a: eA4, b: eB5, cipher: c1, key: key1, wantSeq: 5, wantSlot: 1, wantBoth: true},
+		{name: "enc-both-A-newer", a: eA6, b: eB5, cipher: c1, key: key1, wantSeq: 6, wantSlot: 0, wantBoth: true},
+		{name: "enc-tie-picks-A", a: eA6, b: eB6, cipher: c1, key: key1, wantSeq: 6, wantSlot: 0, wantBoth: true},
+		{name: "enc-missing-cipher-or-key", a: eA4, b: eB5, cipher: nil, key: nil, wantErr: ErrInvalidKey},
+		{name: "enc-wrong-key", a: eA4, b: eB5, cipher: cWrong, key: key2, wantErr: ErrInvalidKey},
+		{name: "enc-storeid-mismatch-right-key", a: eA4, b: eOtherB, cipher: c1, key: key1, wantErr: ErrTamperedMeta},
+		{name: "enc-storeid-mismatch-wrong-key", a: eA4, b: eOtherB, key: key2, skipStore: false, cipher: nil, wantErr: ErrInvalidKey},
+		{name: "enc-tampered-sibling-keycheck", a: eA4, b: eBadKC, cipher: c1, key: key1, wantErr: ErrTamperedMeta},
+		{name: "enc-tampered-aead-tag", a: eA4, b: eBadTag, cipher: c1, key: key1, wantErr: ErrTamperedMeta},
+		{name: "enc-reserved-nonzero-inside-aead", a: eBadRes, b: eB5, cipher: c1, key: key1, wantErr: ErrMetaStructure},
+		{name: "enc-bad-flags-inside-aead", a: eBadFlags, b: eB5, cipher: c1, key: key1, wantErr: ErrMetaStructure},
+		{name: "mixed-plain-and-enc", a: pA4, b: eB5, cipher: c1, key: key1, wantErr: ErrTamperedMeta},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if !(c.name == "enc-storeid-mismatch-wrong-key") {
+				aCopy, bCopy := c.a, c.b
+				m, slot, both, err := RecoverSlots(aCopy[:], bCopy[:], c.cipher)
+				if aCopy != c.a || bCopy != c.b {
+					t.Fatal("RecoverSlots mutated caller slot slices")
+				}
+				if c.wantErr != nil {
+					if !errors.Is(err, c.wantErr) || both {
+						t.Fatalf("RecoverSlots = (seq=%d, slot=%d, both=%v, err=%v), want err=%v both=false", m.Seq, slot, both, err, c.wantErr)
+					}
+				} else if err != nil || m.Seq != c.wantSeq || slot != c.wantSlot || both != c.wantBoth {
+					t.Fatalf("RecoverSlots = (seq=%d, slot=%d, both=%v, err=%v), want (seq=%d, slot=%d, both=%v, nil)",
+						m.Seq, slot, both, err, c.wantSeq, c.wantSlot, c.wantBoth)
+				}
+			}
+			if !c.skipStore {
+				aCopy, bCopy := c.a, c.b
+				m, slot, _, both, err := RecoverStoreSlots(aCopy[:], bCopy[:], c.key)
+				if aCopy != c.a || bCopy != c.b {
+					t.Fatal("RecoverStoreSlots mutated caller slot slices")
+				}
+				if c.wantErr != nil {
+					if !errors.Is(err, c.wantErr) || both {
+						t.Fatalf("RecoverStoreSlots = (seq=%d, slot=%d, both=%v, err=%v), want err=%v both=false", m.Seq, slot, both, err, c.wantErr)
+					}
+				} else if err != nil || m.Seq != c.wantSeq || slot != c.wantSlot || both != c.wantBoth {
+					t.Fatalf("RecoverStoreSlots = (seq=%d, slot=%d, both=%v, err=%v), want (seq=%d, slot=%d, both=%v, nil)",
+						m.Seq, slot, both, err, c.wantSeq, c.wantSlot, c.wantBoth)
+				}
+			}
+		})
+	}
+
+	if _, _, _, both, err := RecoverStoreSlots(eA4[:], eB5[:], []byte{1, 2, 3}); !errors.Is(err, ErrInvalidKey) || both {
+		t.Fatalf("RecoverStoreSlots(short key) = (both=%v, err=%v), want (false, ErrInvalidKey)", both, err)
+	}
+}

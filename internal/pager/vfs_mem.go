@@ -27,14 +27,13 @@ const (
 // Windows), committing physical pages lazily on write, releasing shrunk tail
 // pages back to the OS, and unmapping the reservation on Close.
 type MemoryVFS struct {
-	mu           sync.Mutex
-	raw          []byte
-	maxSize      int64
-	gran         int64
-	committed    int64
-	size         atomic.Int64
-	closed       bool
-	closedAtomic atomic.Bool
+	mu        sync.Mutex
+	raw       []byte
+	maxSize   int64
+	gran      int64
+	committed int64
+	size      atomic.Int64
+	closed    atomic.Bool
 }
 
 func alignMemUp(n, gran int64) (int64, bool) {
@@ -99,7 +98,7 @@ func (v *MemoryVFS) ensureCommittedLocked(need int64) error {
 func (v *MemoryVFS) Pread(b []byte, off int64) (int, error) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	if v.closed {
+	if v.closed.Load() {
 		return 0, errMemVFSClosed
 	}
 	if off < 0 {
@@ -124,7 +123,7 @@ func (v *MemoryVFS) Pread(b []byte, off int64) (int, error) {
 func (v *MemoryVFS) Pwrite(b []byte, off int64) error {
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	if v.closed {
+	if v.closed.Load() {
 		return errMemVFSClosed
 	}
 	if off < 0 {
@@ -149,7 +148,7 @@ func (v *MemoryVFS) Pwrite(b []byte, off int64) error {
 
 // Sync is a zero-syscall barrier on an ephemeral in-memory store.
 func (v *MemoryVFS) Sync() error {
-	if v.closedAtomic.Load() {
+	if v.closed.Load() {
 		return errMemVFSClosed
 	}
 	return nil
@@ -160,7 +159,7 @@ func (v *MemoryVFS) Sync() error {
 func (v *MemoryVFS) Truncate(size int64) error {
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	if v.closed {
+	if v.closed.Load() {
 		return errMemVFSClosed
 	}
 	if size < 0 {
@@ -201,7 +200,7 @@ func (v *MemoryVFS) Truncate(size int64) error {
 func (v *MemoryVFS) Map(maxSize int64) ([]byte, error) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	if v.closed {
+	if v.closed.Load() {
 		return nil, errMemVFSClosed
 	}
 	if maxSize <= 0 || maxSize > v.maxSize {
@@ -216,10 +215,14 @@ func (v *MemoryVFS) Unmap([]byte) error { return nil }
 
 // Size reports the current logical store size in bytes.
 func (v *MemoryVFS) Size() (int64, error) {
-	if v.closedAtomic.Load() {
+	if v.closed.Load() {
 		return 0, errMemVFSClosed
 	}
-	return v.size.Load(), nil
+	sz := v.size.Load()
+	if v.closed.Load() {
+		return 0, errMemVFSClosed
+	}
+	return sz, nil
 }
 
 // OSPageSize returns UnitSize so window writes operate at 4 KiB unit
@@ -230,7 +233,7 @@ func (v *MemoryVFS) OSPageSize() int64 { return UnitSize }
 func (v *MemoryVFS) WindowOpen(_ []byte, off, length int64) error {
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	if v.closed {
+	if v.closed.Load() {
 		return errMemVFSClosed
 	}
 	if off < 0 || length < 0 {
@@ -251,7 +254,7 @@ func (v *MemoryVFS) WindowOpen(_ []byte, off, length int64) error {
 
 // WindowClose completes an in-place write window without extra syscalls.
 func (v *MemoryVFS) WindowClose(_ []byte, _, _ int64) error {
-	if v.closedAtomic.Load() {
+	if v.closed.Load() {
 		return errMemVFSClosed
 	}
 	return nil
@@ -275,11 +278,10 @@ func (v *MemoryVFS) CommittedBytes() int64 {
 func (v *MemoryVFS) Close() error {
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	if v.closed {
+	if v.closed.Load() {
 		return nil
 	}
-	v.closed = true
-	v.closedAtomic.Store(true)
+	v.closed.Store(true)
 	raw := v.raw
 	v.raw = nil
 	v.committed = 0

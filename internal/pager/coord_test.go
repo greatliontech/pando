@@ -1648,15 +1648,292 @@ func TestCrossProcessPagerCommitWithoutSyncWritesValidAdoptedSlot(t *testing.T) 
 			}
 
 			var pA, pB [file.EncryptedSlotSize]byte
-			if err := peer.preadSlotsRaw(&pA, &pB); err != nil {
-				t.Fatalf("preadSlotsRaw: %v", err)
+			if err := peer.readSlotsRaw(&pA, &pB); err != nil {
+				t.Fatalf("readSlotsRaw: %v", err)
 			}
 			if rawA != pA || rawB != pB {
-				t.Fatal("readSlotsFast bytes differed from preadSlotsRaw (endianness or offset mismatch)")
+				t.Fatal("readSlotsFast bytes differed from readSlotsRaw (endianness or offset mismatch)")
 			}
 			if seq, err := peer.ReadDurableSeq(); err != nil || seq != 2 {
 				t.Fatalf("ReadDurableSeq = (%d, %v), want (2, nil)", seq, err)
 			}
 		})
+	}
+}
+
+type slotFaultVFS struct {
+	VFS
+	failPwriteAt int
+	pwrites      int
+	failSyncAt   int
+	syncs        int
+}
+
+func (f *slotFaultVFS) Pwrite(b []byte, off int64) error {
+	f.pwrites++
+	if f.failPwriteAt > 0 && f.pwrites == f.failPwriteAt {
+		return errTransient
+	}
+	return f.VFS.Pwrite(b, off)
+}
+
+func (f *slotFaultVFS) Sync() error {
+	f.syncs++
+	if f.failSyncAt > 0 && f.syncs == f.failSyncAt {
+		return errTransient
+	}
+	return f.VFS.Sync()
+}
+
+func TestCrossProcessVerifiedSlotsWriteSyncAndWrittenBytes(t *testing.T) {
+	encKey := bytes.Repeat([]byte{0x4D}, file.KeySize)
+	for _, tc := range []struct {
+		name           string
+		key            []byte
+		slotLen        uint64
+		first1PageWant uint64
+	}{
+		{name: "plain", key: nil, slotLen: file.SlotSize, first1PageWant: UnitSize + 2*file.SlotSize},
+		{name: "encrypted", key: encKey, slotLen: file.EncryptedSlotSize, first1PageWant: UnitSize + 2*file.EncryptedSlotSize},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "cp-wb.pando")
+			copt := &CoordinatorOptions{MaxReaders: 8, RetryInterval: time.Millisecond}
+			popt := Options{
+				MaxSize:       16 << 20,
+				Checksums:     len(tc.key) == 0,
+				EncryptionKey: tc.key,
+				CrossProcess:  copt,
+			}
+
+			var creator *Pager
+			if err := CreateInstalled(path, popt, func(p *Pager, _ func(func() error)) error {
+				creator = p
+				id, buf := p.AllocFrames(4, 1)
+				for off := 0; off < len(buf); off += UnitSize {
+					clear(buf[off : off+UnitSize])
+					buf[off] = byte(node.PageLeafInterleaved)
+				}
+				return p.Commit(id)
+			}); err != nil {
+				t.Fatalf("CreateInstalled: %v", err)
+			}
+			if err := creator.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			hA, err := Open(path, popt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = hA.Close() }()
+			hB, err := Open(path, popt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = hB.Close() }()
+
+			// CrossProcess open defers adopted-slot write-back: 0 B at open on both handles.
+			if hA.WrittenBytes() != 0 || hB.WrittenBytes() != 0 {
+				t.Fatalf("CrossProcess Open WrittenBytes = (%d, %d), want (0, 0)", hA.WrittenBytes(), hB.WrittenBytes())
+			}
+
+			commit1Page := func(h *Pager, wantAdopted bool, wantDelta uint64) {
+				t.Helper()
+				if err := h.Coordinator().AcquireWriterDirect(context.Background(), nil); err != nil {
+					t.Fatal(err)
+				}
+				before := h.WrittenBytes()
+				adopted, serr := h.SyncFromDiskForWrite(nil)
+				if serr != nil {
+					h.Coordinator().ReleaseWriter()
+					t.Fatalf("SyncFromDiskForWrite: %v", serr)
+				}
+				if adopted != wantAdopted {
+					h.Coordinator().ReleaseWriter()
+					t.Fatalf("SyncFromDiskForWrite adopted=%v, want %v", adopted, wantAdopted)
+				}
+				if h.WrittenBytes() != before {
+					h.Coordinator().ReleaseWriter()
+					t.Fatalf("SyncFromDiskForWrite wrote %d bytes before Commit", h.WrittenBytes()-before)
+				}
+				id, buf := h.AllocFrames(1, 1)
+				clear(buf)
+				buf[0] = byte(node.PageLeafInterleaved)
+				cerr := h.Commit(id)
+				if cerr == nil {
+					h.Coordinator().PublishCommit(h.Meta().Seq)
+				}
+				h.Coordinator().ReleaseWriter()
+				if cerr != nil {
+					t.Fatalf("Commit: %v", cerr)
+				}
+				if got := h.WrittenBytes() - before; got != wantDelta {
+					t.Fatalf("Commit(1 page) WrittenBytes delta = %d, want %d", got, wantDelta)
+				}
+				vc := h.Coordinator().verifiedSlots.Load()
+				if vc == nil || vc.meta.Seq != h.Meta().Seq || vc.slot != h.lastSlot {
+					t.Fatalf("verifiedSlots after Commit = %+v, want Seq=%d slot=%d", vc, h.Meta().Seq, h.lastSlot)
+				}
+			}
+
+			// hA first 1-page commit: adopted slot + 1 page + new slot = 4288 B plain / 4400 B encrypted.
+			commit1Page(hA, false, tc.first1PageWant)
+			// hA second consecutive 1-page commit (verifiedSlots fast-path hit, no peer adoption): 1 page + new slot.
+			commit1Page(hA, false, UnitSize+tc.slotLen)
+
+			// hB adopts hA's commit -> re-arms adoptedSynced=false -> first commit writes 4288 / 4400 B, second writes 4192 / 4248 B.
+			commit1Page(hB, true, tc.first1PageWant)
+			commit1Page(hB, false, UnitSize+tc.slotLen)
+
+			// hA adopts hB's commit -> re-arms adoptedSynced=false -> writes 4288 / 4400 B once.
+			commit1Page(hA, true, tc.first1PageWant)
+
+			// External file truncation below HighWater while [0..8192) meta slots remain untouched
+			// (verifiedSlots HIT!) must still fail in SyncFromDiskForWrite via syncWriterFileSize,
+			// leaving an adopting peer's adoptedSynced/adoptedSlot/meta untouched!
+			if err := os.Truncate(path, 2*UnitSize); err != nil {
+				t.Fatal(err)
+			}
+			hBSeqBefore := hB.Meta().Seq
+			hBSyncedBefore := hB.adoptedSynced
+			hBSlotBefore := hB.Coordinator().adoptedSlot
+			if err := hB.Coordinator().AcquireWriterDirect(context.Background(), nil); err != nil {
+				t.Fatal(err)
+			}
+			_, terrB := hB.SyncFromDiskForWrite(nil)
+			hB.Coordinator().ReleaseWriter()
+			if !errors.Is(terrB, node.ErrStructure) {
+				t.Fatalf("hB SyncFromDiskForWrite after external truncation = %v, want node.ErrStructure", terrB)
+			}
+			if hB.Meta().Seq != hBSeqBefore || hB.adoptedSynced != hBSyncedBefore || hB.Coordinator().adoptedSlot != hBSlotBefore {
+				t.Fatalf("failed SyncFromDiskForWrite mutated hB adoption state: seq=%d->%d synced=%v->%v slot=%d->%d",
+					hBSeqBefore, hB.Meta().Seq, hBSyncedBefore, hB.adoptedSynced, hBSlotBefore, hB.Coordinator().adoptedSlot)
+			}
+			if err := hA.Coordinator().AcquireWriterDirect(context.Background(), nil); err != nil {
+				t.Fatal(err)
+			}
+			_, terr := hA.SyncFromDiskForWrite(nil)
+			hA.Coordinator().ReleaseWriter()
+			if !errors.Is(terr, node.ErrStructure) {
+				t.Fatalf("SyncFromDiskForWrite after external truncation with warm verifiedSlots = %v, want node.ErrStructure", terr)
+			}
+
+			// External dual-slot bitrot with warm verifiedSlots must miss cache and fail with ErrDigest!
+			wf, err := os.OpenFile(path, os.O_RDWR, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, off := range []int64{88, file.SlotBOffset + 88} {
+				var b [1]byte
+				if _, err := wf.ReadAt(b[:], off); err != nil {
+					_ = wf.Close()
+					t.Fatal(err)
+				}
+				b[0] ^= 0xFF
+				if _, err := wf.WriteAt(b[:], off); err != nil {
+					_ = wf.Close()
+					t.Fatal(err)
+				}
+			}
+			_ = wf.Close()
+			if err := hB.Coordinator().AcquireWriterDirect(context.Background(), nil); err != nil {
+				t.Fatal(err)
+			}
+			_, berr := hB.SyncFromDiskForWrite(nil)
+			hB.Coordinator().ReleaseWriter()
+			if !errors.Is(berr, node.ErrCorrupt) || !errors.Is(berr, node.ErrDigest) {
+				t.Fatalf("SyncFromDiskForWrite after dual-slot bitrot with warm verifiedSlots = %v, want ErrCorrupt+ErrDigest", berr)
+			}
+		})
+
+		// Fault-injected CrossProcess writeBackAdoptedSlot & writeSlot:
+		// verifies +0 B vs +slotLen B, ErrFaulted latch, and verifiedSlots invalidation.
+		for _, fc := range []struct {
+			name      string
+			failMode  string
+			wantDelta uint64
+		}{
+			{name: "adopted-pwrite-fail", failMode: "adopted-pwrite", wantDelta: 0},
+			{name: "adopted-sync-fail", failMode: "adopted-sync", wantDelta: tc.slotLen},
+			{name: "writeslot-pwrite-fail", failMode: "slot-pwrite", wantDelta: tc.slotLen + UnitSize},
+			{name: "writeslot-sync-fail", failMode: "slot-sync", wantDelta: 2*tc.slotLen + UnitSize},
+		} {
+			t.Run(tc.name+"-"+fc.name, func(t *testing.T) {
+				fpath := filepath.Join(t.TempDir(), "cp-fault.pando")
+				seedOpt := Options{
+					MaxSize:       16 << 20,
+					Checksums:     len(tc.key) == 0,
+					EncryptionKey: tc.key,
+				}
+				var seedP *Pager
+				if err := CreateInstalled(fpath, seedOpt, func(p *Pager, _ func(func() error)) error {
+					seedP = p
+					id, buf := p.AllocFrames(2, 1)
+					clear(buf)
+					buf[0] = byte(node.PageLeafInterleaved)
+					buf[UnitSize] = byte(node.PageLeafInterleaved)
+					return p.Commit(id)
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if err := seedP.Close(); err != nil {
+					t.Fatal(err)
+				}
+
+				osv, err := openOSVFSOpts(fpath, osOpenOptions{shared: true}, osHooks{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				fv := &slotFaultVFS{VFS: osv}
+				p, err := Open(fpath, Options{
+					MaxSize:       16 << 20,
+					Checksums:     len(tc.key) == 0,
+					EncryptionKey: tc.key,
+					CrossProcess:  &CoordinatorOptions{MaxReaders: 4, RetryInterval: time.Millisecond},
+					VFS:           osv,
+				})
+				if err != nil {
+					_ = osv.Close()
+					t.Fatal(err)
+				}
+				defer func() { _ = p.Close() }()
+				p.f = fv
+
+				if p.Coordinator().verifiedSlots.Load() == nil {
+					t.Fatal("expected verifiedSlots populated at CrossProcess Open")
+				}
+				if err := p.Coordinator().AcquireWriterDirect(context.Background(), nil); err != nil {
+					t.Fatal(err)
+				}
+				defer p.Coordinator().ReleaseWriter()
+
+				switch fc.failMode {
+				case "adopted-pwrite":
+					fv.failPwriteAt = 1
+				case "adopted-sync":
+					fv.failSyncAt = 1
+				case "slot-pwrite":
+					// Pwrite 1 = adopted slot, Pwrite 2 = 1 data page, Pwrite 3 = new meta slot.
+					fv.failPwriteAt = 3
+				case "slot-sync":
+					// Sync 1 = adopted-slot barrier, Sync 2 = data barrier, Sync 3 = new meta-slot barrier.
+					fv.failSyncAt = 3
+				}
+				id, buf := p.AllocFrames(1, 1)
+				clear(buf)
+				buf[0] = byte(node.PageLeafInterleaved)
+				cerr := p.Commit(id)
+				if !errors.Is(cerr, ErrFaulted) {
+					t.Fatalf("Commit(%s) = %v, want ErrFaulted", fc.failMode, cerr)
+				}
+				if got := p.WrittenBytes(); got != fc.wantDelta {
+					t.Fatalf("WrittenBytes(%s) = %d, want %d", fc.failMode, got, fc.wantDelta)
+				}
+				if vc := p.Coordinator().verifiedSlots.Load(); vc != nil {
+					t.Fatalf("verifiedSlots not invalidated on %s failure: %+v", fc.failMode, vc)
+				}
+			})
+		}
 	}
 }
