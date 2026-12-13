@@ -88,36 +88,10 @@ func plainCellSize(c *Config, s Sep) int {
 // and the overflow marker.
 func plainRecord(c *Config, page []byte, i int) (off, kl int, ovf bool) {
 	bs := branchStart(c)
-	off = int(le.Uint16(page[bs+plainDirEntry*i:]))
-	raw := int(le.Uint16(page[bs+plainDirEntry*i+2:]))
+	rec := le.Uint32(page[bs+plainDirEntry*i:])
+	off = int(uint16(rec))
+	raw := int(rec >> 16)
 	return off, raw &^ ovfMark, raw&ovfMark != 0
-}
-
-// plainCmp orders record i's separator against a full probe key;
-// ok=false when the cell does not lie inside [dirEnd, ce). The
-// record and cell reads are in line — plainCell's body — because the
-// descent's binary search runs through here (the call layer measured).
-func plainCmp(c *Config, page []byte, i, dirEnd, ce int, key []byte, tc TailCompare) (int, bool) {
-	bs := branchStart(c)
-	off := int(le.Uint16(page[bs+plainDirEntry*i:]))
-	raw := int(le.Uint16(page[bs+plainDirEntry*i+2:]))
-	kl := raw &^ ovfMark
-	// Two compares bound the cell: kl is a u15, the sizes are positive.
-	if raw&ovfMark != 0 {
-		it := c.inlineT()
-		if kl != it || off < dirEnd || off+kl+keyExtSize+8 > ce {
-			return 0, false
-		}
-		ke := getKeyExt(page[off+kl:])
-		if ke.Len <= uint32(it) {
-			return 0, false
-		}
-		return cmpOvf(page[off:off+kl], ke, key, tc), true
-	}
-	if off < dirEnd || off+kl+8 > ce {
-		return 0, false
-	}
-	return bytes.Compare(page[off:off+kl], key), true
 }
 
 // plainPtrAt returns record i's child pointer; ok=false when the cell
@@ -152,11 +126,28 @@ func plainPutCell(c *Config, page []byte, top int, s Sep) (newTop, kl int, raw u
 	return top, kl, rawKL
 }
 
+// Fit is Build's dry run: how many of ps fit one page, no page written.
+func (l BranchPlain) Fit(c *Config, ps []Sep) int {
+	ce := c.contentEnd()
+	bs := branchStart(c)
+	top := ce
+	n := 0
+	for _, s := range ps {
+		cell := plainCellSize(c, s)
+		if bs+plainDirEntry*(n+1) > top-cell {
+			break
+		}
+		top -= cell
+		n++
+	}
+	return n
+}
+
 // Build fills page from sorted separators and returns how many fit.
 // Suffix bounds, when declared, reset to the empty interval — the tree
 // tier sets them from child bounds.
 func (l BranchPlain) Build(c *Config, page []byte, ps []Sep, p0 UnitID) int {
-	clear(page[:c.PageSize])
+	clear(page[:headerSize])
 	if c.SuffixWidth > 0 {
 		resetSuffixBounds(page)
 	}
@@ -175,7 +166,10 @@ func (l BranchPlain) Build(c *Config, page []byte, ps []Sep, p0 UnitID) int {
 		le.PutUint16(page[bs+plainDirEntry*n+2:], raw)
 		n++
 	}
-	putBranchHeader(c, page, l.Type(), n, bs+plainDirEntry*n, 0, p0)
+	dirEnd := bs + plainDirEntry*n
+	clear(page[dirEnd:top])
+	clear(page[ce:c.PageSize])
+	putBranchHeader(c, page, l.Type(), n, dirEnd, 0, p0)
 	if n == 0 {
 		// Empty-page convention: CellTop 0 means "no cells, top is the
 		// content end" — the true top (contentEnd) exceeds u16 at 64 KiB
@@ -192,18 +186,41 @@ func (l BranchPlain) Build(c *Config, page []byte, ps []Sep, p0 UnitID) int {
 // the directory plainDir bounded; a cell outside the content is the
 // verdict.
 func (l BranchPlain) findIdx(c *Config, page []byte, n, dirEnd, ce int, key []byte, tc TailCompare) (int, bool, error) {
-	bad := false
-	i, exact := binarySearch(n, func(m int) int {
-		cc, ok := plainCmp(c, page, m, dirEnd, ce, key, tc)
-		if !ok {
-			bad = true
+	bs := branchStart(c)
+	lo, hi := 0, n-1
+	for lo <= hi {
+		m := int(uint(lo+hi) >> 1)
+		rec := le.Uint32(page[bs+plainDirEntry*m:])
+		off := int(uint16(rec))
+		raw := int(rec >> 16)
+		kl := raw &^ ovfMark
+		var cc int
+		if raw&ovfMark != 0 {
+			it := c.inlineT()
+			if kl != it || off < dirEnd || off+kl+keyExtSize+8 > ce {
+				return 0, false, errPlainCell
+			}
+			ke := getKeyExt(page[off+kl:])
+			if ke.Len <= uint32(it) {
+				return 0, false, errPlainCell
+			}
+			cc = cmpOvf(page[off:off+kl], ke, key, tc)
+		} else {
+			if off < dirEnd || off+kl+8 > ce {
+				return 0, false, errPlainCell
+			}
+			cc = bytes.Compare(page[off:off+kl], key)
 		}
-		return cc
-	})
-	if bad {
-		return 0, false, errPlainCell
+		if cc == 0 {
+			return m, true, nil
+		}
+		if cc < 0 {
+			lo = m + 1
+		} else {
+			hi = m - 1
+		}
 	}
-	return i, exact, nil
+	return lo, false, nil
 }
 
 // Descend returns the child covering key.
@@ -337,6 +354,25 @@ func (l BranchPlain) InsertSep(c *Config, page []byte, s Sep, tc TailCompare) (b
 
 // SepCount is the separator count (children = SepCount + 1).
 func (BranchPlain) SepCount(c *Config, page []byte) int { return pageCount(page) }
+
+// ChildAt returns child pointer ci in [0, SepCount] without copying keys.
+func (l BranchPlain) ChildAt(c *Config, page []byte, ci int) (UnitID, error) {
+	n, dirEnd, ce, ok := plainDir(c, page)
+	if !ok {
+		return 0, errPlainDir
+	}
+	if ci < 0 || ci > n {
+		return 0, errPlainIndex
+	}
+	if ci == 0 {
+		return ptr0(c, page), nil
+	}
+	ptr, ok := plainPtrAt(c, page, ci-1, dirEnd, ce)
+	if !ok {
+		return 0, errPlainCell
+	}
+	return ptr, nil
+}
 
 // SepAt returns separator i without touching its neighbours: the key
 // view borrows the page (kb unused here — plain cells store full

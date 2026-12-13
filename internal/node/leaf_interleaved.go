@@ -62,7 +62,7 @@ func (l LeafInterleaved) Fit(c *Config, es []Entry, lcps []int) int {
 // many suffixes of one set pays the prefix comparisons once.
 func (l LeafInterleaved) build(c *Config, page []byte, es []Entry, lcps []int, groups []uint8) int {
 	if page != nil {
-		clear(page[:c.PageSize])
+		clear(page[:headerSize])
 		putPageType(page, l.Type())
 		if c.SuffixWidth > 0 {
 			resetSuffixBounds(page)
@@ -124,6 +124,8 @@ func (l LeafInterleaved) build(c *Config, page []byte, es []Entry, lcps []int, g
 		prev = e.Key
 	}
 	if page != nil {
+		clear(page[de : ce-restartSize*nR])
+		clear(page[ce:c.PageSize])
 		putHeader(page, count, nR, de, extCnt)
 	}
 	return count
@@ -490,52 +492,6 @@ func ivlDecodeGroup(c *Config, page []byte, j, lim int, buf []byte, sink func(k,
 	return buf, nil
 }
 
-// ivlCursor walks one group of an interleaved page, maintaining the full
-// key in sc.key and the predecessor in sc.prev. It only walks inline-key
-// groups; overflow singletons are handled at the restart.
-type ivlCursor struct {
-	c        *Config
-	p        []byte
-	sc       *Scratch
-	off, end int // current entry byte range
-	idx      int // index within group
-	s, u, vl int
-	valExt   bool
-}
-
-func (cu *ivlCursor) startGroup(j int) {
-	cu.off = restartOff(cu.c, cu.p, j)
-	kl := int(le.Uint16(cu.p[cu.off+1:]))
-	cu.vl = int(le.Uint32(cu.p[cu.off+3:]))
-	cu.s, cu.u = 0, kl
-	cu.valExt = cu.p[cu.off]&entryValExt != 0
-	cu.end = cu.off + 7 + kl + cu.vl
-	cu.idx = 0
-	cu.sc.key = append(cu.sc.key[:0], cu.p[cu.off+7:cu.off+7+kl]...)
-	cu.sc.prev = cu.sc.prev[:0]
-}
-
-func (cu *ivlCursor) next() {
-	cu.sc.prev = append(cu.sc.prev[:0], cu.sc.key...)
-	cu.off = cu.end
-	cu.s = int(le.Uint16(cu.p[cu.off+1:]))
-	cu.u = int(le.Uint16(cu.p[cu.off+3:]))
-	cu.vl = int(le.Uint32(cu.p[cu.off+5:]))
-	cu.valExt = cu.p[cu.off]&entryValExt != 0
-	cu.end = cu.off + 9 + cu.u + cu.vl
-	cu.idx++
-	cu.sc.key = append(cu.sc.key[:cu.s], cu.p[cu.off+9:cu.off+9+cu.u]...)
-}
-
-// val returns the raw stored value field (inline bytes or an encoded
-// reference — re-encodes carry it verbatim with the valExt flag).
-func (cu *ivlCursor) val() []byte {
-	if cu.idx == 0 {
-		return cu.p[cu.off+7+cu.u : cu.end]
-	}
-	return cu.p[cu.off+9+cu.u : cu.end]
-}
-
 // ivlWriteRestartRaw / ivlWriteDeltaRaw encode an inline-key entry whose
 // value field is carried verbatim (valb may be inline bytes or an
 // already-encoded reference; valExt sets the flag).
@@ -574,26 +530,39 @@ func (l LeafInterleaved) Delete(c *Config, page []byte, sc *Scratch, key []byte,
 	if !ok {
 		return nil, false, errIvlTable
 	}
-	cs := c.contentStart()
-	bad := false
-	j := phase1(nR, func(g int) int {
-		cc, ok := ivlCmpRestart(c, page, restartOff(c, page, g), cs, lim, key, tc)
+	cs, ce := c.contentStart(), c.contentEnd()
+	lo, hi, j := 0, nR-1, -1
+	for lo <= hi {
+		m := int(uint(lo+hi) >> 1)
+		cc, ok := ivlCmpRestart(c, page, int(le.Uint16(page[ce-restartSize*(m+1):])), cs, lim, key, tc)
 		if !ok {
-			bad = true
+			return nil, false, errIvlEntry
 		}
-		return cc
-	})
-	if bad {
-		return nil, false, errIvlEntry
+		if cc <= 0 {
+			j = m
+			lo = m + 1
+		} else {
+			hi = m - 1
+		}
 	}
 	if j < 0 {
 		return nil, false, nil
 	}
-	ce := c.contentEnd()
 	dataEnd := pageDataEnd(page)
-	cnt := restartCnt(c, page, j)
-	off := restartOff(c, page, j)
-	if page[off]&entryKeyExt != 0 {
+	if dataEnd < cs || dataEnd > lim {
+		return nil, false, errIvlShape
+	}
+	base := ce - restartSize*(j+1)
+	off := int(le.Uint16(page[base:]))
+	cnt := int(page[base+2])
+	if cnt == 0 || !within(off, 7, cs, dataEnd) {
+		return nil, false, errIvlEntry
+	}
+	flags := page[off]
+	if !validRestartFlags(flags) {
+		return nil, false, errIvlEntry
+	}
+	if flags&entryKeyExt != 0 {
 		// Overflow singleton: it matches iff the restart comparison ties
 		// to zero; the group dies with it.
 		if cnt != 1 {
@@ -603,6 +572,11 @@ func (l LeafInterleaved) Delete(c *Config, page []byte, sc *Scratch, key []byte,
 			return nil, false, errIvlEntry
 		} else if cc != 0 {
 			return nil, false, nil
+		}
+		kl := int(le.Uint16(page[off+1:]))
+		vl := int(le.Uint32(page[off+3:]))
+		if (flags&entryValExt != 0 && vl != valExtSize) || off+7+kl+keyExtSize+vl > dataEnd {
+			return nil, false, errIvlEntry
 		}
 		e, end := ivlRestartView(page, off)
 		var freed []ExtentRef
@@ -620,95 +594,147 @@ func (l LeafInterleaved) Delete(c *Config, page []byte, sc *Scratch, key []byte,
 		putHeader(page, pageCount(page)-1, nR-1, dataEnd-sz, extCnt-len(freed))
 		return freed, true, nil
 	}
-	cu := ivlCursor{c: c, p: page, sc: sc}
-	cu.startGroup(j)
-	for !bytes.Equal(sc.key, key) {
-		if cu.idx == cnt-1 || bytes.Compare(sc.key, key) > 0 {
+	kl := int(le.Uint16(page[off+1:]))
+	vl := int(le.Uint32(page[off+3:]))
+	end := off + 7 + kl + vl
+	if (flags&entryValExt != 0 && vl != valExtSize) || !within(off+7, kl, cs, dataEnd) || end > dataEnd {
+		return nil, false, errIvlEntry
+	}
+	rk := page[off+7 : off+7+kl]
+	cmp, l0 := compareLCP(rk, key)
+	if cmp > 0 {
+		return nil, false, nil
+	}
+	if cmp == 0 {
+		var freed []ExtentRef
+		if flags&entryValExt != 0 {
+			freed = append(freed, getValExt(page[off+7+kl:]))
+		}
+		extCnt := ExtentCount(page)
+		if extCnt < len(freed) {
+			return nil, false, errIvlShape
+		}
+		if cnt == 1 {
+			sz := end - off
+			shiftData(c, page, end, dataEnd, -sz, j+1)
+			removeGroupSlot(c, page, j)
+			putHeader(page, pageCount(page)-1, nR-1, dataEnd-sz, extCnt-len(freed))
+			return freed, true, nil
+		}
+		// The restart dies; promote entry 1 to restart and shift the
+		// unchanged remaining tail [end1, dataEnd) directly in O(1).
+		if end+9 > dataEnd {
+			return nil, false, errIvlEntry
+		}
+		hdr1 := page[end : end+9]
+		dflags1 := hdr1[0]
+		s1 := int(le.Uint16(hdr1[1:3]))
+		u1 := int(le.Uint16(hdr1[3:5]))
+		vl1 := int(le.Uint32(hdr1[5:9]))
+		end1 := end + 9 + u1 + vl1
+		if !validDeltaFlags(dflags1) || (dflags1&entryValExt != 0 && vl1 != valExtSize) || s1 > kl || end1 > dataEnd {
+			return nil, false, errIvlEntry
+		}
+		newLen := 7 + s1 + u1 + vl1
+		sc.tmp[0] = entryRestart | (dflags1 & entryValExt)
+		le.PutUint16(sc.tmp[1:3], uint16(s1+u1))
+		le.PutUint32(sc.tmp[3:7], uint32(vl1))
+		copy(sc.tmp[7:], rk[:s1])
+		copy(sc.tmp[7+s1:], page[end+9:end1])
+		delta := newLen - (end1 - off)
+		if dataEnd+delta > lim {
 			return nil, false, nil
 		}
-		cu.next()
-	}
-	var freed []ExtentRef
-	if cu.valExt {
-		r := getValExt(cu.val())
-		freed = append(freed, r)
-	}
-	extCnt := ExtentCount(page)
-	if extCnt < len(freed) {
-		return nil, false, errIvlShape
-	}
-
-	switch {
-	case cu.idx == 0 && cnt == 1:
-		// The group dies with its only entry.
-		sz := cu.end - cu.off
-		shiftData(c, page, cu.end, dataEnd, -sz, j+1)
-		removeGroupSlot(c, page, j)
-		putHeader(page, pageCount(page)-1, nR-1, dataEnd-sz, extCnt-len(freed))
-		return freed, true, nil
-
-	case cu.idx == 0:
-		// The restart dies; the successor is promoted to restart. Later
-		// predecessor deltas reference the promoted successor's unchanged
-		// key; carry them verbatim.
-		start := cu.off
-		cu.next()
-		sc.succ = append(sc.succ[:0], sc.key...)
-		sc.val = append(sc.val[:0], cu.val()...)
-		nb := append(sc.nb[:0], sc.tmp[:ivlWriteRestartRaw(sc.tmp, sc.succ, sc.val, cu.valExt)]...)
-		groupEnd := cu.end
-		if cnt > 2 {
-			cu2 := cu
-			for cu2.idx < cnt-1 {
-				cu2.next()
-			}
-			nb = append(nb, page[groupEnd:cu2.end]...)
-			groupEnd = cu2.end
-		}
-		delta := len(nb) - (groupEnd - start)
-		sc.nb = nb[:0]
-		// Provably shrinking (delta = s - kl_del - vl_del - 9 < 0); the
-		// check is a cheap belt kept for symmetry with the growing paths.
-		if dataEnd+delta > ce-restartSize*nR {
-			return nil, false, nil
-		}
-		shiftData(c, page, groupEnd, dataEnd, delta, j+1)
-		copy(page[start:], nb)
-		bumpRestartCnt(c, page, j, -1)
-		putHeader(page, pageCount(page)-1, nR, dataEnd+delta, extCnt-len(freed))
-		return freed, true, nil
-
-	case cu.idx == cnt-1:
-		// A last entry has no successor. Pure removal.
-		sz := cu.end - cu.off
-		shiftData(c, page, cu.end, dataEnd, -sz, j+1)
-		bumpRestartCnt(c, page, j, -1)
-		putHeader(page, pageCount(page)-1, nR, dataEnd-sz, extCnt-len(freed))
-		return freed, true, nil
-
-	default:
-		// A predecessor delta dies mid-group: its successor re-encodes
-		// against the deleted entry's predecessor. The bridged bytes come
-		// from the deleted key: S' = min(S_del, S_succ).
-		start := cu.off
-		sDel := cu.s
-		sc.del = append(sc.del[:0], sc.key...)
-		cu.next()
-		sN := min(sDel, cu.s)
-		sc.uns = append(sc.uns[:0], sc.del[sN:cu.s]...)
-		sc.uns = append(sc.uns, cu.p[cu.off+9:cu.off+9+cu.u]...)
-		nb := append(sc.nb[:0], sc.tmp[:ivlWriteDeltaRaw(sc.tmp, sN, sc.uns, cu.val(), cu.valExt)]...)
-		delta := len(nb) - (cu.end - start)
-		sc.nb = nb[:0]
-		if dataEnd+delta > ce-restartSize*nR {
-			return nil, false, nil
-		}
-		shiftData(c, page, cu.end, dataEnd, delta, j+1)
-		copy(page[start:], nb)
+		shiftData(c, page, end1, dataEnd, delta, j+1)
+		copy(page[off:], sc.tmp[:newLen])
 		bumpRestartCnt(c, page, j, -1)
 		putHeader(page, pageCount(page)-1, nR, dataEnd+delta, extCnt-len(freed))
 		return freed, true, nil
 	}
+
+	curKeyLen := kl
+	curOff := end
+	for idx := 1; idx < cnt; idx++ {
+		if curOff+9 > dataEnd {
+			return nil, false, errIvlEntry
+		}
+		hdr := page[curOff : curOff+9]
+		dflags := hdr[0]
+		sh := int(le.Uint16(hdr[1:3]))
+		u := int(le.Uint16(hdr[3:5]))
+		dvl := int(le.Uint32(hdr[5:9]))
+		voff := curOff + 9 + u
+		curEnd := voff + dvl
+		if !validDeltaFlags(dflags) || (dflags&entryValExt != 0 && dvl != valExtSize) || sh > curKeyLen || curEnd > dataEnd {
+			return nil, false, errIvlEntry
+		}
+		if sh > l0 {
+			curKeyLen = sh + u
+			curOff = curEnd
+			continue
+		}
+		if sh < l0 {
+			return nil, false, nil
+		}
+		cc, li := compareLCP(page[curOff+9:voff], key[l0:])
+		if cc > 0 {
+			return nil, false, nil
+		}
+		if cc < 0 {
+			curKeyLen = sh + u
+			l0 += li
+			curOff = curEnd
+			continue
+		}
+		var freed []ExtentRef
+		if dflags&entryValExt != 0 {
+			freed = append(freed, getValExt(page[voff:]))
+		}
+		extCnt := ExtentCount(page)
+		if extCnt < len(freed) {
+			return nil, false, errIvlShape
+		}
+		if idx == cnt-1 {
+			sz := curEnd - curOff
+			shiftData(c, page, curEnd, dataEnd, -sz, j+1)
+			bumpRestartCnt(c, page, j, -1)
+			putHeader(page, pageCount(page)-1, nR, dataEnd-sz, extCnt-len(freed))
+			return freed, true, nil
+		}
+		// Mid-group delta dies: its full key equals probe key, so the
+		// bridged bytes [min(sh, sSucc), sSucc) slice directly from key.
+		if curEnd+9 > dataEnd {
+			return nil, false, errIvlEntry
+		}
+		shdr := page[curEnd : curEnd+9]
+		sflags := shdr[0]
+		sSucc := int(le.Uint16(shdr[1:3]))
+		uSucc := int(le.Uint16(shdr[3:5]))
+		vlSucc := int(le.Uint32(shdr[5:9]))
+		succEnd := curEnd + 9 + uSucc + vlSucc
+		if !validDeltaFlags(sflags) || (sflags&entryValExt != 0 && vlSucc != valExtSize) || sSucc > len(key) || succEnd > dataEnd {
+			return nil, false, errIvlEntry
+		}
+		sN := min(sh, sSucc)
+		bridge := sSucc - sN
+		newLen := 9 + bridge + uSucc + vlSucc
+		sc.tmp[0] = sflags & entryValExt
+		le.PutUint16(sc.tmp[1:3], uint16(sN))
+		le.PutUint16(sc.tmp[3:5], uint16(bridge+uSucc))
+		le.PutUint32(sc.tmp[5:9], uint32(vlSucc))
+		copy(sc.tmp[9:], key[sN:sSucc])
+		copy(sc.tmp[9+bridge:], page[curEnd+9:succEnd])
+		delta := newLen - (succEnd - curOff)
+		if dataEnd+delta > lim {
+			return nil, false, nil
+		}
+		shiftData(c, page, succEnd, dataEnd, delta, j+1)
+		copy(page[curOff:], sc.tmp[:newLen])
+		bumpRestartCnt(c, page, j, -1)
+		putHeader(page, pageCount(page)-1, nR, dataEnd+delta, extCnt-len(freed))
+		return freed, true, nil
+	}
+	return nil, false, nil
 }
 
 // encStoredVal returns e's stored value field bytes, encoding a
@@ -745,114 +771,164 @@ func (l LeafInterleaved) Insert(c *Config, page []byte, sc *Scratch, e Entry, tc
 		copy(page[:c.PageSize], stage)
 		return true, nil
 	}
-	ce := c.contentEnd()
-	if ivlRestartSize(c, e)+restartSize > ce-c.contentStart() {
+	cs, ce := c.contentStart(), c.contentEnd()
+	if ivlRestartSize(c, e)+restartSize > ce-cs {
 		// Larger than an empty page can hold; encoding it into scratch
 		// would overrun before any fit check ran.
 		return false, nil
 	}
 	dataEnd := pageDataEnd(page)
-	bad := false
-	j := phase1(nR, func(g int) int {
-		cc, ok := ivlCmpRestart(c, page, restartOff(c, page, g), c.contentStart(), lim, e.Key, tc)
+	if dataEnd < cs || dataEnd > lim {
+		return false, errIvlShape
+	}
+	lo, hi, j := 0, nR-1, -1
+	for lo <= hi {
+		m := int(uint(lo+hi) >> 1)
+		cc, ok := ivlCmpRestart(c, page, int(le.Uint16(page[ce-restartSize*(m+1):])), cs, lim, e.Key, tc)
 		if !ok {
-			bad = true
+			return false, errIvlEntry
 		}
-		return cc
-	})
-	if bad {
-		return false, errIvlEntry
+		if cc <= 0 {
+			j = m
+			lo = m + 1
+		} else {
+			hi = m - 1
+		}
 	}
 	tbase := ce - restartSize*(max(j, 0)+1)
-	if int(page[tbase+2]) >= groupCap(c) ||
-		e.KeyExt != nil || page[int(le.Uint16(page[tbase:]))]&entryKeyExt != 0 {
+	targetOff := int(le.Uint16(page[tbase:]))
+	cnt := int(page[tbase+2])
+	if cnt == 0 || !within(targetOff, 7, cs, dataEnd) {
+		return false, errIvlEntry
+	}
+	if cnt >= groupCap(c) || e.KeyExt != nil || page[targetOff]&entryKeyExt != 0 {
 		// The receiving group is at cap (one more bump risks the u8
 		// count's wire bound), or overflow keys are involved (singletons
 		// never share delta bytes): re-group the whole page instead.
 		return rebuildWithInsert(c, l, page, sc, e, tc)
 	}
 	if j < 0 {
-		return l.insertAtGroupHead(c, page, sc, e, 0, dataEnd)
+		return l.insertAtGroupHead(c, page, sc, e, 0, dataEnd, lim)
 	}
-	cnt := restartCnt(c, page, j)
-	cu := ivlCursor{c: c, p: page, sc: sc}
-	cu.startGroup(j)
-	// Advance until sc.key holds e.Key's predecessor within the group.
-	for cu.idx < cnt-1 {
-		save := cu
-		sc.prev = append(sc.prev[:0], sc.key...)
-		cu.next()
-		if bytes.Compare(sc.key, e.Key) > 0 {
-			cu = save
-			sc.key = append(sc.key[:0], sc.prev...)
-			break
+	flags0 := page[targetOff]
+	kl0 := int(le.Uint16(page[targetOff+1:]))
+	vl0 := int(le.Uint32(page[targetOff+3:]))
+	predEnd := targetOff + 7 + kl0 + vl0
+	if !validRestartFlags(flags0) || (flags0&entryValExt != 0 && vl0 != valExtSize) || !within(targetOff+7, kl0, cs, dataEnd) || predEnd > dataEnd {
+		return false, errIvlEntry
+	}
+	ord, l0 := compareLCP(page[targetOff+7:targetOff+7+kl0], e.Key)
+	if ord > 0 {
+		return false, errIvlShape
+	}
+	curKeyLen := kl0
+	hasSucc := false
+	var succOff, succEnd, succS, succU, succVL, succLi int
+	var succFlags byte
+	curOff := predEnd
+	for idx := 1; idx < cnt; idx++ {
+		if curOff+9 > dataEnd {
+			return false, errIvlEntry
 		}
+		hdr := page[curOff : curOff+9]
+		dflags := hdr[0]
+		ns := int(le.Uint16(hdr[1:3]))
+		nu := int(le.Uint16(hdr[3:5]))
+		nvl := int(le.Uint32(hdr[5:9]))
+		nextEnd := curOff + 9 + nu + nvl
+		if !validDeltaFlags(dflags) || (dflags&entryValExt != 0 && nvl != valExtSize) || ns > curKeyLen || nextEnd > dataEnd {
+			return false, errIvlEntry
+		}
+		if ns <= l0 {
+			cc, li := compareLCP(page[curOff+9:curOff+9+nu], e.Key[ns:])
+			if cc > 0 {
+				hasSucc = true
+				succOff, succEnd = curOff, nextEnd
+				succFlags, succS, succU, succVL, succLi = dflags, ns, nu, nvl, li
+				break
+			}
+			l0 = ns + li
+		}
+		curKeyLen = ns + nu
+		predEnd = nextEnd
+		curOff = nextEnd
 	}
-	s := lcp(sc.key, e.Key)
 	valb, vx := encStoredVal(sc, e)
-	nb := append(sc.nb[:0], sc.tmp[:ivlWriteDeltaRaw(sc.tmp, s, e.Key[s:], valb, vx)]...)
-	spliceEnd := cu.end
-	delta := len(nb)
-	if cu.idx < cnt-1 {
-		// The old successor re-encodes against e.Key.
-		cu.next()
-		sc.succ = append(sc.succ[:0], sc.key...)
-		sN := lcp(e.Key, sc.succ)
-		nb = append(nb, sc.tmp[:ivlWriteDeltaRaw(sc.tmp, sN, sc.succ[sN:], cu.val(), cu.valExt)]...)
-		delta = len(nb) - (cu.end - spliceEnd)
-		spliceEnd = cu.end
+	sfxRV, hasSfx := boundRegionU64(c.SuffixWidth, e.Key)
+	newDeltaLen := 9 + (len(e.Key) - l0) + len(valb)
+	if !hasSucc || succLi == 0 {
+		if dataEnd+newDeltaLen > lim {
+			return false, nil
+		}
+		n1 := ivlWriteDeltaRaw(sc.tmp, l0, e.Key[l0:], valb, vx)
+		shiftData(c, page, predEnd, dataEnd, n1, j+1)
+		copy(page[predEnd:], sc.tmp[:n1])
+		bumpRestartCnt(c, page, j, 1)
+		putHeader(page, pageCount(page)+1, nR, dataEnd+n1, ExtentCount(page)+b2i(vx))
+		if hasSfx {
+			widenSuffixBoundsU64(page, sfxRV)
+		}
+		return true, nil
 	}
-	sc.nb = nb[:0]
-	if dataEnd+delta > ce-restartSize*nR {
+	delta := newDeltaLen - succLi
+	if dataEnd+delta > lim {
 		return false, nil
 	}
-	start := spliceEnd - (len(nb) - delta)
-	shiftData(c, page, spliceEnd, dataEnd, delta, j+1)
-	copy(page[start:], nb)
+	n1 := ivlWriteDeltaRaw(sc.tmp, l0, e.Key[l0:], valb, vx)
+	sN := succS + succLi
+	newSuccU := succU - succLi
+	sc.tmp[n1] = succFlags & entryValExt
+	le.PutUint16(sc.tmp[n1+1:n1+3], uint16(sN))
+	le.PutUint16(sc.tmp[n1+3:n1+5], uint16(newSuccU))
+	le.PutUint32(sc.tmp[n1+5:n1+9], uint32(succVL))
+	copy(sc.tmp[n1+9:], page[succOff+9+succLi:succEnd])
+	totalNew := n1 + 9 + newSuccU + succVL
+	shiftData(c, page, succEnd, dataEnd, delta, j+1)
+	copy(page[predEnd:], sc.tmp[:totalNew])
 	bumpRestartCnt(c, page, j, 1)
 	putHeader(page, pageCount(page)+1, nR, dataEnd+delta, ExtentCount(page)+b2i(vx))
-	widenSuffixBoundsEntry(c, page, e)
+	if hasSfx {
+		widenSuffixBoundsU64(page, sfxRV)
+	}
 	return true, nil
 }
 
 // insertAtGroupHead makes e the new restart of group j; the old restart
 // demotes to a delta. Later predecessor deltas reference the old
-// restart's unchanged key. Both keys are inline (overflow routed to the
-// rebuild path by the caller).
-func (l LeafInterleaved) insertAtGroupHead(c *Config, page []byte, sc *Scratch, e Entry, j, dataEnd int) (bool, error) {
-	ce := c.contentEnd()
+// restart's unchanged key and shift directly in O(1). Both keys are
+// inline (overflow routed to the rebuild path by the caller).
+func (l LeafInterleaved) insertAtGroupHead(c *Config, page []byte, sc *Scratch, e Entry, j, dataEnd, lim int) (bool, error) {
 	nR := pageRestarts(page)
-	cnt := restartCnt(c, page, j)
 	start := restartOff(c, page, j)
-	cu := ivlCursor{c: c, p: page, sc: sc}
-	cu.startGroup(j)
-	sc.del = append(sc.del[:0], sc.key...) // old restart key
-	oldVal := append(sc.succ[:0], cu.val()...)
-	sc.succ = oldVal
-	oldVX := cu.valExt
+	flags0 := page[start]
+	kl0 := int(le.Uint16(page[start+1:]))
+	vl0 := int(le.Uint32(page[start+3:]))
+	end0 := start + 7 + kl0 + vl0
+	if !validRestartFlags(flags0) || (flags0&entryValExt != 0 && vl0 != valExtSize) || !within(start+7, kl0, c.contentStart(), dataEnd) || end0 > dataEnd {
+		return false, errIvlEntry
+	}
+	rk0 := page[start+7 : start+7+kl0]
+	val0 := page[start+7+kl0 : end0]
+	oldVX := flags0&entryValExt != 0
 
 	valb, vx := encStoredVal(sc, e)
-	nb := append(sc.nb[:0], sc.tmp[:ivlWriteRestartRaw(sc.tmp, e.Key, valb, vx)]...)
-	s1 := lcp(e.Key, sc.del)
-	nb = append(nb, sc.tmp[:ivlWriteDeltaRaw(sc.tmp, s1, sc.del[s1:], oldVal, oldVX)]...)
-	groupEnd := cu.end
-	if cnt > 1 {
-		cu2 := cu
-		for cu2.idx < cnt-1 {
-			cu2.next()
-		}
-		nb = append(nb, page[groupEnd:cu2.end]...)
-		groupEnd = cu2.end
-	}
-	delta := len(nb) - (groupEnd - start)
-	sc.nb = nb[:0]
-	if dataEnd+delta > ce-restartSize*nR {
+	sfxRV, hasSfx := boundRegionU64(c.SuffixWidth, e.Key)
+	s1 := lcp(e.Key, rk0)
+	newRestartLen := 7 + len(e.Key) + len(valb)
+	demotedLen := 9 + (kl0 - s1) + vl0
+	totalNew := newRestartLen + demotedLen
+	delta := totalNew - (end0 - start)
+	if dataEnd+delta > lim {
 		return false, nil
 	}
-	shiftData(c, page, groupEnd, dataEnd, delta, j+1)
-	copy(page[start:], nb)
+	n1 := ivlWriteRestartRaw(sc.tmp, e.Key, valb, vx)
+	n2 := ivlWriteDeltaRaw(sc.tmp[n1:], s1, rk0[s1:], val0, oldVX)
+	shiftData(c, page, end0, dataEnd, delta, j+1)
+	copy(page[start:], sc.tmp[:n1+n2])
 	bumpRestartCnt(c, page, j, 1)
 	putHeader(page, pageCount(page)+1, nR, dataEnd+delta, ExtentCount(page)+b2i(vx))
-	widenSuffixBoundsEntry(c, page, e)
+	if hasSfx {
+		widenSuffixBoundsU64(page, sfxRV)
+	}
 	return true, nil
 }

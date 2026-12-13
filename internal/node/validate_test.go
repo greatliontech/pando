@@ -141,6 +141,12 @@ func writeEverything(c *Config, page, side []byte) {
 		b.RemapSepExtents(c, page, func(id UnitID) (UnitID, bool) { return id + 1, true })
 		if TypeOf(page) == PageBranchSegBuffer {
 			bb := BranchBuffered{}
+			// Exercise ArmSidecar directly over the incoming Validate-accepted
+			// unlinked 0x05 run before subsequent writers reset or link page.
+			armPage := cappedPage(page)
+			armedSide0 := make([]byte, c.PageSize, c.PageSize)
+			InitSidecar(c, armedSide0)
+			bb.ArmSidecar(c, armPage, armedSide0, 13, &sc, Msg{Op: 1, Key: []byte("k2"), Val: []byte("z")})
 			for i := 0; i < 8; i++ {
 				m := Msg{Op: 1, Key: []byte(fmt.Sprintf("k%05d", i*7)), Val: []byte("x")}
 				if ok, _ := bb.AppendMessage(c, page, m); !ok {
@@ -165,6 +171,9 @@ func writeEverything(c *Config, page, side []byte) {
 			bb.RelinkSidecar(c, page, 11)
 			bb.ResetBuffer(c, page)
 			bb.AppendMessage(c, page, Msg{Op: 1, Key: []byte("k"), Val: []byte("y")})
+			armedSide := make([]byte, c.PageSize, c.PageSize)
+			InitSidecar(c, armedSide)
+			bb.ArmSidecar(c, page, armedSide, 13, &sc, Msg{Op: 1, Key: []byte("k2"), Val: []byte("z")})
 		}
 	case PageBufferSidecar:
 		SetSidecarNext(page, 5)
@@ -193,6 +202,22 @@ func TestBuiltPagesValidateAndWritersPreserveIt(t *testing.T) {
 			if TypeOf(page) == PageBranchSegBuffer {
 				if err := ValidateSidecar(c, chain); err != nil {
 					t.Fatalf("width %d: the writers broke the sidecar's validity: %v", w, err)
+				}
+				if !linked(src) {
+					armPage := cappedPage(src)
+					armedSide := make([]byte, c.PageSize, c.PageSize)
+					InitSidecar(c, armedSide)
+					var sc Scratch
+					if ok, err := (BranchBuffered{}).ArmSidecar(c, armPage, armedSide, 77, &sc, Msg{Op: 1, Key: []byte("k0000999"), Val: []byte("v")}); err != nil {
+						t.Fatalf("width %d page %d: ArmSidecar err: %v", w, pi, err)
+					} else if ok {
+						if err := validateAny(c, armPage); err != nil {
+							t.Fatalf("width %d page %d: ArmSidecar broke branch validity: %v", w, pi, err)
+						}
+						if err := ValidateSidecar(c, armedSide); err != nil {
+							t.Fatalf("width %d page %d: ArmSidecar broke sidecar validity: %v", w, pi, err)
+						}
+					}
 				}
 			}
 		}

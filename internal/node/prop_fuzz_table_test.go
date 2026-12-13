@@ -445,6 +445,13 @@ func TestPropBranchRoutingAndBufferedAlgebra(t *testing.T) {
 		for _, br := range []validatableBranch{BranchPlain{}, BranchSegregated{}, BranchBuffered{}} {
 			page := make([]byte, cfg.PageSize)
 			built := br.Build(cfg, page, seps, p0)
+			if fit := br.Fit(cfg, seps); fit != built {
+				t.Fatalf("%T Fit=%d != Build=%d", br, fit, built)
+			}
+			dirtyPage := bytes.Repeat([]byte{0xaa}, cfg.PageSize)
+			if br.Build(cfg, dirtyPage, seps, p0) != built || !bytes.Equal(dirtyPage, page) {
+				t.Fatalf("%T narrow clear left dirty bytes in page", br)
+			}
 			if bb, ok := br.(BranchBuffered); ok {
 				// Derive the target fill independently from the actual
 				// wire gap of each physically encodable prefix.
@@ -461,12 +468,31 @@ func TestPropBranchRoutingAndBufferedAlgebra(t *testing.T) {
 				if built != want {
 					t.Fatalf("reserve %d: built %d separators, want %d", cfg.BufferReserve, built, want)
 				}
+				if gotFit := bb.FitPacked(cfg, seps); gotFit != built {
+					t.Fatalf("reserve %d: FitPacked=%d, want %d", cfg.BufferReserve, gotFit, built)
+				}
 			}
 			if built == 0 {
 				t.Fatalf("%T built=0", br)
 			}
 			if err := br.Validate(cfg, page); err != nil {
 				t.Fatalf("%T Validate: %v", br, err)
+			}
+			if got0, err := br.ChildAt(cfg, page, 0); err != nil || got0 != p0 {
+				t.Fatalf("%T ChildAt(0)=(%d,%v), want (%d,nil)", br, got0, err, p0)
+			}
+			var sepKB []byte
+			for ci := 1; ci <= built; ci++ {
+				gotKid, err := br.ChildAt(cfg, page, ci)
+				wantSep, sErr := br.SepAt(cfg, page, ci-1, &sepKB)
+				if err != nil || sErr != nil || gotKid != wantSep.Ptr {
+					t.Fatalf("%T ChildAt(%d)=(%d,%v), SepAt=(%d,%v)", br, ci, gotKid, err, wantSep.Ptr, sErr)
+				}
+			}
+			for _, badCI := range []int{-1, built + 1} {
+				if _, err := br.ChildAt(cfg, page, badCI); !errors.Is(err, ErrStructure) {
+					t.Fatalf("%T ChildAt(%d)=%v, want ErrStructure", br, badCI, err)
+				}
 			}
 			fittedFull := fullKeys[:built]
 			fittedSeps := seps[:built]
@@ -644,7 +670,10 @@ func checkBufferedRuns(t rapid.TB, cfg *Config, page []byte, chain []ChainPage, 
 				t.Fatalf("fence excludes buffered key %x", k)
 			}
 		}
-		got, ok := bufferRead(bb, cfg, page, want.Key)
+		got, ok, fenceSkipped, err := bb.BufferReadFence(cfg, page, want.Key)
+		if err != nil || fenceSkipped {
+			t.Fatalf("BufferReadFence(%x) = (skipped=%v, err=%v), want (false, nil)", want.Key, fenceSkipped, err)
+		}
 		for _, p := range chain {
 			if ok {
 				break
@@ -653,6 +682,28 @@ func checkBufferedRuns(t rapid.TB, cfg *Config, page []byte, chain []ChainPage, 
 		}
 		if !ok || !sameMessage(got, want) {
 			t.Fatalf("missing or stale message for key %x", k)
+		}
+	}
+	inCnt, err := bb.BufferCount(cfg, page)
+	if err != nil {
+		t.Fatalf("BufferCount: %v", err)
+	}
+	for k := range latest {
+		probe := []byte(k)
+		wantLB := inCnt
+		for i := 0; i < inCnt; i++ {
+			im, err := bb.BufferAt(cfg, page, i)
+			if err != nil {
+				t.Fatalf("BufferAt(%d): %v", i, err)
+			}
+			if bytes.Compare(im.Key, probe) >= 0 {
+				wantLB = i
+				break
+			}
+		}
+		gotLB, err := bb.BufferLowerBound(cfg, page, inCnt, probe, nil)
+		if err != nil || gotLB != wantLB {
+			t.Fatalf("BufferLowerBound(%x) = (%d, %v), want (%d, nil)", probe, gotLB, err, wantLB)
 		}
 	}
 }
@@ -1273,6 +1324,12 @@ func FuzzBufferedDualPageAndSidecarChainUntrustedBytes(f *testing.F) {
 		}
 		_, _, err = bb.BufferRead(cfg, page, []byte("k/0010/00000001"))
 		checkErr("BufferRead", err)
+		_, _, _, err = bb.BufferReadFence(cfg, page, []byte("k/0010/00000001"))
+		checkErr("BufferReadFence", err)
+		_, err = bb.BufferLowerBound(cfg, page, cnt, []byte("k/0010/00000001"), nil)
+		checkErr("BufferLowerBound", err)
+		_, err = bb.CanSpill(cfg, page, s1, Msg{Op: 1, Key: []byte("k/0010/00000001"), Val: []byte("v")})
+		checkErr("CanSpill", err)
 
 		for _, sp := range [][]byte{s1, s2} {
 			_ = SidecarNext(sp)
@@ -1312,6 +1369,676 @@ func FuzzBufferedDualPageAndSidecarChainUntrustedBytes(f *testing.F) {
 			InitSidecar(cfg, freshSide)
 			_, err = bb.SetSidecar(cfg, wp, freshSide, 99)
 			checkErr("SetSidecar", err)
+			_, _, err = bb.ResetBuffer(cfg, wp)
+			checkErr("ResetBuffer2", err)
+			_, err = bb.AppendMessage(cfg, wp, m)
+			checkErr("AppendMessage2", err)
+			InitSidecar(cfg, freshSide)
+			_, err = bb.ArmSidecar(cfg, wp, freshSide, 101, &sc, Msg{Op: 2, Key: []byte("k/0100")})
+			checkErr("ArmSidecar", err)
+		}
+	})
+}
+
+func TestPropMergedRunPairwiseArrivalStability(t *testing.T) {
+	rapid.Check(t, func(t *rapid.T) {
+		cfg := &Config{
+			PageSize:    rapid.SampledFrom([]int{4096, 8192}).Draw(t, "pageSize"),
+			BufferFence: rapid.Bool().Draw(t, "fence"),
+			SpillDepth:  32,
+			Checksums:   true,
+		}
+		bb := BranchBuffered{}
+		page := make([]byte, cfg.PageSize)
+		seps := []Sep{
+			{Key: []byte("k/04"), Ptr: 2},
+			{Key: []byte("k/08"), Ptr: 3},
+		}
+		if bb.Build(cfg, page, seps, 1) != len(seps) {
+			t.Fatal("build failed")
+		}
+		depth := rapid.IntRange(0, 17).Draw(t, "depth")
+		chain := make([]ChainPage, depth)
+		for i := range chain {
+			s := newEmptySidecar(cfg)
+			chain[i] = ChainPage{ID: UnitID(100 + i), Buf: s}
+		}
+		// Populate oldest-first (chain[depth-1] .. chain[0], then in-page) with
+		// a narrow key alphabet so equal keys collide across arbitrary subsets
+		// of runs, plus occasional intentionally empty runs to exercise nRuns
+		// parity and 0/1-run short-circuits.
+		var arrivals []Msg
+		seq := 0
+		for r := depth - 1; r >= 0; r-- {
+			nInRun := rapid.IntRange(0, 9).Draw(t, fmt.Sprintf("nSide%d", r))
+			for j := 0; j < nInRun; j++ {
+				seq++
+				k := []byte(fmt.Sprintf("k/%02d", rapid.IntRange(0, 11).Draw(t, fmt.Sprintf("sk%d_%d", r, j))))
+				m := Msg{Op: byte(1 + seq%2), Key: k}
+				if m.Op == 1 {
+					m.Val = []byte(fmt.Sprintf("v-%04d", seq))
+				}
+				if !runAppend(chain[r].Buf, sidecarRunLo, cfg.contentEnd(), m) {
+					t.Fatal("sidecar runAppend failed")
+				}
+				arrivals = append(arrivals, m)
+			}
+		}
+		nInPage := rapid.IntRange(0, 9).Draw(t, "nInPage")
+		for j := 0; j < nInPage; j++ {
+			seq++
+			k := []byte(fmt.Sprintf("k/%02d", rapid.IntRange(0, 11).Draw(t, fmt.Sprintf("pk%d", j))))
+			m := Msg{Op: byte(1 + seq%2), Key: k}
+			if m.Op == 1 {
+				m.Val = []byte(fmt.Sprintf("v-%04d", seq))
+			}
+			ok, err := bb.AppendMessage(cfg, page, m)
+			if err != nil || !ok {
+				t.Fatalf("in-page AppendMessage = (%v, %v)", ok, err)
+			}
+			arrivals = append(arrivals, m)
+		}
+
+		var sc Scratch
+		gotNil, err := bb.MergedRun(cfg, page, chain, &sc, nil)
+		if err != nil {
+			t.Fatalf("MergedRun(nil): %v", err)
+		}
+		checkMessageOrder(t, gotNil, arrivals)
+		if len(gotNil) > 0 {
+			if cap(sc.msgs) > 0 && &gotNil[0] == &sc.msgs[:1][0] {
+				t.Fatal("MergedRun(nil) aliased sc.msgs")
+			}
+			if cap(sc.merged) > 0 && &gotNil[0] == &sc.merged[:1][0] {
+				t.Fatal("MergedRun(nil) aliased sc.merged")
+			}
+		}
+		pre := make([]Msg, 0, len(arrivals)+4)
+		gotPre, err := bb.MergedRun(cfg, page, chain, &sc, pre)
+		if err != nil {
+			t.Fatalf("MergedRun(pre): %v", err)
+		}
+		checkMessageOrder(t, gotPre, arrivals)
+		if len(gotPre) > 0 && &gotPre[0] != &pre[:1][0] {
+			t.Fatal("MergedRun(pre) did not land in caller dst")
+		}
+	})
+}
+
+func TestSpecializedNodePathsAndGuards(t *testing.T) {
+	t.Run("LeafInterleaved-dirty-clear-and-aliased-splice-matrix", func(t *testing.T) {
+		for _, sfx := range []int{0, 8} {
+			cfg := &Config{PageSize: 4096, GroupTarget: 4, SuffixWidth: sfx, InlineT: 48, Checksums: true}
+			l := LeafInterleaved{}
+			entries := []Entry{
+				{Key: []byte("p/aaa/00000001"), Val: []byte("v1")},
+				{Key: []byte("p/aaa/00000003"), Val: []byte("v3")},
+				{Key: []byte("p/aab/00000005"), Val: []byte("v5")},
+				{Key: []byte("p/aac/00000007"), Val: []byte("v7")},
+				{Key: []byte("p/bbb/00000009"), Val: []byte("v9")},
+				{Key: []byte("p/bbc/00000011"), Val: []byte("v11")},
+			}
+			clean := make([]byte, cfg.PageSize)
+			dirty := bytes.Repeat([]byte{0xaa}, cfg.PageSize)
+			if l.Build(cfg, clean, entries) != len(entries) || l.Build(cfg, dirty, entries) != len(entries) {
+				t.Fatal("Build failed")
+			}
+			if !bytes.Equal(clean, dirty) {
+				t.Fatal("LeafInterleaved.Build left dirty gap or trailer bytes")
+			}
+
+			var sc Scratch
+			// Insert with Key/Val slices staged directly inside the shifted page region
+			// (aliasing safety across both entry bytes and SuffixBounds widening),
+			// exercising head demotion (j < 0), succLi > 0, succLi == 0, and tail across
+			// both LeafInterleaved and LeafSegregated.
+			for _, lf := range []leaf{LeafInterleaved{}, LeafSegregated{}} {
+				seedEnts := slices.Clone(entries)
+				// Give the last entry a distinctive high-byte value so shifting page bytes
+				// across an aliased Key staging slot overwrites the staged region with 0x39/'9'
+				// rather than zeroes if e.Key is read after the splice.
+				seedEnts[len(seedEnts)-1].Val = []byte("v999999999999999999999999")
+				pg := make([]byte, cfg.PageSize)
+				if lf.Build(cfg, pg, seedEnts) != len(seedEnts) {
+					t.Fatalf("%T Build failed", lf)
+				}
+				expected := slices.Clone(seedEnts)
+				for _, ins := range []struct {
+					name string
+					key  string
+					val  string
+				}{
+					{"head-j<0", "p/000/00000000", "v0"},
+					{"mid-succLi>0", "p/aaa/00000002", "v2"},
+					{"mid-succLi==0", "p/aaa/99999990", "v90"},
+					{"tail", "p/zzz/00000099", "vz"},
+				} {
+					stageOff := pageDataEnd(pg)
+					copy(pg[stageOff:stageOff+len(ins.key)], ins.key)
+					copy(pg[stageOff+len(ins.key):stageOff+len(ins.key)+len(ins.val)], ins.val)
+					aliased := Entry{
+						Key: pg[stageOff : stageOff+len(ins.key)],
+						Val: pg[stageOff+len(ins.key) : stageOff+len(ins.key)+len(ins.val)],
+					}
+					if ok, err := lf.Insert(cfg, pg, &sc, aliased, nil); err != nil || !ok {
+						t.Fatalf("%T aliased %s Insert = (%v, %v)", lf, ins.name, ok, err)
+					}
+					expected = append(expected, Entry{Key: []byte(ins.key), Val: []byte(ins.val)})
+					slices.SortFunc(expected, func(a, b Entry) int { return bytes.Compare(a.Key, b.Key) })
+					if cfg.SuffixWidth > 0 {
+						gotMin, gotMax := SuffixBounds(cfg, pg)
+						var wantMin, wantMax [boundLen]byte
+						for i := range wantMin {
+							wantMin[i] = 0xff
+						}
+						for _, exp := range expected {
+							var reg [boundLen]byte
+							if boundRegion(cfg, exp.Key, &reg) {
+								if bytes.Compare(reg[:], wantMin[:]) < 0 {
+									wantMin = reg
+								}
+								if bytes.Compare(reg[:], wantMax[:]) > 0 {
+									wantMax = reg
+								}
+							}
+						}
+						if gotMin != wantMin || gotMax != wantMax {
+							t.Fatalf("%T aliased %s SuffixBounds = (%x, %x), want (%x, %x)", lf, ins.name, gotMin, gotMax, wantMin, wantMax)
+						}
+					}
+				}
+			}
+
+			// Also exercise LeafInterleaved in-place Insert + Delete round-trip on clean.
+			de := pageDataEnd(clean)
+			copy(clean[de:de+14], "p/000/00000000")
+			copy(clean[de+14:de+16], "v0")
+			if ok, err := l.Insert(cfg, clean, &sc, Entry{Key: clean[de : de+14], Val: clean[de+14 : de+16]}, nil); err != nil || !ok {
+				t.Fatalf("aliased head Insert = (%v, %v)", ok, err)
+			}
+			if err := l.Validate(cfg, clean); err != nil {
+				t.Fatalf("post-head-insert Validate: %v", err)
+			}
+			if ok, err := l.Insert(cfg, clean, &sc, Entry{Key: []byte("p/aaa/00000002"), Val: []byte("v2")}, nil); err != nil || !ok {
+				t.Fatalf("mid-group succLi>0 Insert = (%v, %v)", ok, err)
+			}
+			if ok, err := l.Insert(cfg, clean, &sc, Entry{Key: []byte("p/aaa/99999999"), Val: []byte("v99")}, nil); err != nil || !ok {
+				t.Fatalf("mid-group succLi==0 Insert = (%v, %v)", ok, err)
+			}
+			if err := l.Validate(cfg, clean); err != nil {
+				t.Fatalf("post-mid-inserts Validate: %v", err)
+			}
+			// Delete restart of multi-entry group (cnt > 2) and mid-group deltas (sSucc > sh and sSucc < sh).
+			for _, delK := range []string{"p/000/00000000", "p/aaa/00000002", "p/aaa/99999999"} {
+				if _, ok, err := l.Delete(cfg, clean, &sc, []byte(delK), nil); err != nil || !ok {
+					t.Fatalf("Delete(%q) = (%v, %v)", delK, ok, err)
+				}
+				if err := l.Validate(cfg, clean); err != nil {
+					t.Fatalf("post-Delete(%q) Validate: %v", delK, err)
+				}
+			}
+			var got []Entry
+			var kb []byte
+			if err := l.DecodeAll(cfg, clean, &kb, func(k, v []byte, _ *KeyExtentRef, _ *ExtentRef) {
+				got = append(got, Entry{Key: bytes.Clone(k), Val: bytes.Clone(v)})
+			}); err != nil {
+				t.Fatalf("DecodeAll: %v", err)
+			}
+			if len(got) != len(entries) {
+				t.Fatalf("len(got)=%d, want %d", len(got), len(entries))
+			}
+			for i := range entries {
+				if !bytes.Equal(got[i].Key, entries[i].Key) || !bytes.Equal(got[i].Val, entries[i].Val) {
+					t.Fatalf("entry %d = (%q,%q), want (%q,%q)", i, got[i].Key, got[i].Val, entries[i].Key, entries[i].Val)
+				}
+			}
+
+			// Negative control: corrupt delta Shared > curKeyLen on unvalidated page must fail closed with ErrStructure.
+			rot := bytes.Clone(clean)
+			off0 := restartOff(cfg, rot, 0)
+			kl0 := int(le.Uint16(rot[off0+1:]))
+			vl0 := int(le.Uint32(rot[off0+3:]))
+			le.PutUint16(rot[off0+7+kl0+vl0+1:], uint16(kl0+5))
+			snap := bytes.Clone(rot)
+			if ok, err := l.Insert(cfg, rot, &sc, Entry{Key: []byte("p/aad/00000008"), Val: []byte("x")}, nil); !errors.Is(err, ErrStructure) || ok {
+				t.Fatalf("rotted delta Insert = (%v, %v), want (false, ErrStructure)", ok, err)
+			}
+			if !bytes.Equal(rot, snap) {
+				t.Fatal("rotted delta Insert mutated page")
+			}
+			if _, ok, err := l.Delete(cfg, rot, &sc, []byte("p/aac/00000007"), nil); !errors.Is(err, ErrStructure) || ok {
+				t.Fatalf("rotted delta Delete = (%v, %v), want (false, ErrStructure)", ok, err)
+			}
+			if !bytes.Equal(rot, snap) {
+				t.Fatal("rotted delta Delete mutated page")
+			}
+		}
+	})
+
+	t.Run("ArmSidecar-CanSpill-BufferReadFence-BufferLowerBound-and-negative-controls", func(t *testing.T) {
+		cfg := &Config{PageSize: 4096, SuffixWidth: 8, BufferFence: true, SpillDepth: 2, Checksums: true}
+		bb := BranchBuffered{}
+		page := make([]byte, cfg.PageSize)
+		seps := []Sep{
+			{Key: []byte("m/10/00000005"), Ptr: 2},
+			{Key: []byte("m/20/00000005"), Ptr: 3},
+		}
+		if bb.Build(cfg, page, seps, 1) != len(seps) {
+			t.Fatal("Build failed")
+		}
+		// Unarmed fence never skips.
+		if _, found, skipped, err := bb.BufferReadFence(cfg, page, []byte("a/00/00000005")); err != nil || found || skipped {
+			t.Fatalf("unarmed BufferReadFence = (found=%v, skipped=%v, err=%v)", found, skipped, err)
+		}
+		var sc Scratch
+		emptySide := newEmptySidecar(cfg)
+		// ArmSidecar refuses empty in-page run without mutating page or sidecar.
+		snapEmpty := bytes.Clone(page)
+		if ok, err := bb.ArmSidecar(cfg, page, emptySide, 55, &sc, Msg{Op: 1, Key: []byte("m/15/00000002"), Val: []byte("v")}); err != nil || ok {
+			t.Fatalf("empty ArmSidecar = (%v, %v), want (false, nil)", ok, err)
+		}
+		if !bytes.Equal(page, snapEmpty) {
+			t.Fatal("refused ArmSidecar mutated page")
+		}
+
+		// Append messages including duplicate keys, then ArmSidecar in O(K)
+		// with a trigger key that widens BOTH the fence band (above "m/18/...")
+		// and SuffixBounds (above "00000007" to "00000099", while a second
+		// ArmSidecar check widens below both min bounds).
+		seed := []Msg{
+			{Op: 1, Key: []byte("m/12/00000004"), Val: []byte("old")},
+			{Op: 1, Key: []byte("m/18/00000007"), Val: []byte("v18")},
+			{Op: 1, Key: []byte("m/12/00000004"), Val: []byte("newer")},
+		}
+		for _, m := range seed {
+			if ok, err := bb.AppendMessage(cfg, page, m); err != nil || !ok {
+				t.Fatalf("AppendMessage = (%v, %v)", ok, err)
+			}
+		}
+		// Negative control: understated inBytes trailer in ArmSidecar fails closed with zero mutation.
+		rotArmPage := bytes.Clone(page)
+		gArm, ok, err := bufWindow(cfg, rotArmPage)
+		if !ok || err != nil {
+			t.Fatalf("bufWindow: ok=%v err=%v", ok, err)
+		}
+		le.PutUint16(rotArmPage[gArm.hi-2:], 1)
+		snapRotArmPage := bytes.Clone(rotArmPage)
+		snapEmptySide := bytes.Clone(emptySide)
+		if ok, err := bb.ArmSidecar(cfg, rotArmPage, emptySide, 55, &sc, Msg{Op: 1, Key: []byte("m/25/00000099"), Val: []byte("v")}); !errors.Is(err, ErrStructure) || ok {
+			t.Fatalf("ArmSidecar understated inBytes = (%v, %v), want (false, ErrStructure)", ok, err)
+		}
+		if !bytes.Equal(rotArmPage, snapRotArmPage) || !bytes.Equal(emptySide, snapEmptySide) {
+			t.Fatal("ArmSidecar mutated page or side on understated inBytes")
+		}
+
+		// Also verify ArmSidecar widens min fence & min SuffixBounds on a clone.
+		minClone := bytes.Clone(page)
+		minSide := newEmptySidecar(cfg)
+		if ok, err := bb.ArmSidecar(cfg, minClone, minSide, 54, &sc, Msg{Op: 1, Key: []byte("b/01/00000001"), Val: []byte("vmin")}); err != nil || !ok {
+			t.Fatalf("minClone ArmSidecar = (%v, %v)", ok, err)
+		}
+		minB, maxB := SuffixBounds(cfg, minClone)
+		if string(minB[:]) != "00000001" || string(maxB[:]) != "00000007" {
+			t.Fatalf("minClone post-ArmSidecar SuffixBounds = (%q, %q), want (00000001, 00000007)", minB, maxB)
+		}
+		if _, found, skipped, err := bb.BufferReadFence(cfg, minClone, []byte("b/05/00000002")); err != nil || found || skipped {
+			t.Fatalf("minClone fence after ArmSidecar min-widen = (found=%v, skipped=%v, err=%v), want skipped=false", found, skipped, err)
+		}
+
+		trigger := Msg{Op: 1, Key: []byte("w/25/00000099"), Val: []byte("v25")}
+		if ok, err := bb.ArmSidecar(cfg, page, emptySide, 55, &sc, trigger); err != nil || !ok {
+			t.Fatalf("ArmSidecar = (%v, %v), want (true, nil)", ok, err)
+		}
+		gotMin, gotMax := SuffixBounds(cfg, page)
+		if string(gotMin[:]) != "00000004" || string(gotMax[:]) != "00000099" {
+			t.Fatalf("post-ArmSidecar SuffixBounds = (%q, %q), want (00000004, 00000099)", gotMin, gotMax)
+		}
+		if err := bb.Validate(cfg, page); err != nil {
+			t.Fatalf("post-ArmSidecar page Validate: %v", err)
+		}
+		if err := ValidateSidecar(cfg, emptySide); err != nil {
+			t.Fatalf("post-ArmSidecar side Validate: %v", err)
+		}
+		// Fence stayed armed, widened its max bound over trigger ("w/25/..."), and covers spilled messages ("m/12/...".."m/18/...").
+		if _, found, skipped, err := bb.BufferReadFence(cfg, page, []byte("a/00/00000000")); err != nil || found || !skipped {
+			t.Fatalf("below-min BufferReadFence = (found=%v, skipped=%v, err=%v), want skipped=true", found, skipped, err)
+		}
+		if _, found, skipped, err := bb.BufferReadFence(cfg, page, []byte("z/99/00000000")); err != nil || found || !skipped {
+			t.Fatalf("above-max BufferReadFence = (found=%v, skipped=%v, err=%v), want skipped=true", found, skipped, err)
+		}
+		if _, found, skipped, err := bb.BufferReadFence(cfg, page, []byte("u/00/00000050")); err != nil || found || skipped {
+			t.Fatalf("max-widened band BufferReadFence = (found=%v, skipped=%v, err=%v), want skipped=false", found, skipped, err)
+		}
+		if _, found, skipped, err := bb.BufferReadFence(cfg, page, []byte("m/12/00000004")); err != nil || found || skipped {
+			t.Fatalf("spilled-key BufferReadFence = (found=%v, skipped=%v, err=%v), want (false, false, nil)", found, skipped, err)
+		}
+		if sm, sfound, err := SidecarRead(cfg, emptySide, []byte("m/12/00000004")); err != nil || !sfound || string(sm.Val) != "newer" {
+			t.Fatalf("SidecarRead spilled duplicate = (%+v, %v, %v), want newer", sm, sfound, err)
+		}
+		// Negative control: sideCnt == 0 && sideBytes != 0 in SpillMessage fails closed with zero mutation.
+		zeroCntBadBytesSide := newEmptySidecar(cfg)
+		le.PutUint16(zeroCntBadBytesSide[cfg.contentEnd()-2:], 7)
+		snapPage0 := bytes.Clone(page)
+		snapSide0 := bytes.Clone(zeroCntBadBytesSide)
+		if ok, err := bb.SpillMessage(cfg, page, zeroCntBadBytesSide, &sc, Msg{Op: 1, Key: []byte("m/14/00000005"), Val: []byte("x")}); !errors.Is(err, ErrStructure) || ok {
+			t.Fatalf("SpillMessage sideCnt==0&&sideBytes!=0 = (%v, %v), want (false, ErrStructure)", ok, err)
+		}
+		if !bytes.Equal(page, snapPage0) || !bytes.Equal(zeroCntBadBytesSide, snapSide0) {
+			t.Fatal("SpillMessage mutated page or side on sideCnt==0&&sideBytes!=0")
+		}
+
+		// CanSpill agrees with SpillMessage.
+		nextMsg := Msg{Op: 2, Key: []byte("m/12/00000004")}
+		if can, err := bb.CanSpill(cfg, page, emptySide, nextMsg); err != nil || !can {
+			t.Fatalf("CanSpill = (%v, %v), want (true, nil)", can, err)
+		}
+		if ok, err := bb.SpillMessage(cfg, page, emptySide, &sc, nextMsg); err != nil || !ok {
+			t.Fatalf("SpillMessage = (%v, %v), want (true, nil)", ok, err)
+		}
+		merged, err := bb.MergedRun(cfg, page, []ChainPage{{ID: 55, Buf: emptySide}}, &sc, nil)
+		if err != nil {
+			t.Fatalf("MergedRun: %v", err)
+		}
+		checkMessageOrder(t, merged, append(append(slices.Clone(seed), trigger), nextMsg))
+
+		// BufferLowerBound positive & negative controls.
+		if lb, err := bb.BufferLowerBound(cfg, page, 1, []byte("m/12/00000004"), nil); err != nil || lb != 0 {
+			t.Fatalf("BufferLowerBound exact = (%d, %v), want (0, nil)", lb, err)
+		}
+		if lb, err := bb.BufferLowerBound(cfg, page, 1, []byte("x/99/00000001"), nil); err != nil || lb != 1 {
+			t.Fatalf("BufferLowerBound past = (%d, %v), want (1, nil)", lb, err)
+		}
+		if _, err := bb.BufferLowerBound(cfg, page, 2, []byte("m/12"), nil); !errors.Is(err, ErrStructure) {
+			t.Fatalf("BufferLowerBound stale count = %v, want ErrStructure", err)
+		}
+		foreign := make([]byte, cfg.PageSize)
+		(BranchSegregated{}).Build(cfg, foreign, seps, 1)
+		if _, err := bb.BufferLowerBound(cfg, foreign, 0, []byte("m"), nil); !errors.Is(err, ErrStructure) {
+			t.Fatalf("BufferLowerBound foreign = %v, want ErrStructure", err)
+		}
+
+		// Negative control: rotted used-bytes trailer mismatch in SpillMessage must fail closed without mutating page or side.
+		rotSide := bytes.Clone(emptySide)
+		le.PutUint16(rotSide[cfg.contentEnd()-2:], 1) // understated sideBytes != actualSide
+		snapPage := bytes.Clone(page)
+		snapSide := bytes.Clone(rotSide)
+		if ok, err := bb.SpillMessage(cfg, page, rotSide, &sc, Msg{Op: 1, Key: []byte("m/30/00000001"), Val: []byte("x")}); !errors.Is(err, ErrStructure) || ok {
+			t.Fatalf("SpillMessage understated sideBytes = (%v, %v), want (false, ErrStructure)", ok, err)
+		}
+		if !bytes.Equal(page, snapPage) || !bytes.Equal(rotSide, snapSide) {
+			t.Fatal("SpillMessage mutated page or side on sideBytes mismatch")
+		}
+
+		// Negative control: unsorted key < probe to the right of an exact match in runSearch -> ErrStructure.
+		unsortedSide := newEmptySidecar(cfg)
+		hi := cfg.contentEnd()
+		off0 := 0
+		n0 := putMsg(unsortedSide[sidecarRunLo+off0:], Msg{Op: 1, Key: []byte("m"), Val: []byte("1")})
+		off1 := n0
+		n1 := putMsg(unsortedSide[sidecarRunLo+off1:], Msg{Op: 1, Key: []byte("m"), Val: []byte("2")})
+		off2 := n0 + n1
+		n2 := putMsg(unsortedSide[sidecarRunLo+off2:], Msg{Op: 1, Key: []byte("a"), Val: []byte("bad")})
+		le.PutUint16(unsortedSide[hi-6:], uint16(off0))
+		le.PutUint16(unsortedSide[hi-8:], uint16(off1))
+		le.PutUint16(unsortedSide[hi-10:], uint16(off2))
+		le.PutUint16(unsortedSide[hi-4:], 3)
+		le.PutUint16(unsortedSide[hi-2:], uint16(n0+n1+n2))
+		if _, _, err := SidecarRead(cfg, unsortedSide, []byte("m")); !errors.Is(err, ErrStructure) {
+			t.Fatalf("SidecarRead over unsorted duplicate tail = %v, want ErrStructure", err)
+		}
+	})
+
+	t.Run("Overflow-LCP-clamping-and-ChildAt-negative-controls", func(t *testing.T) {
+		cfg := &Config{PageSize: 4096, GroupTarget: 4, InlineT: 48, Checksums: true}
+		// Full-key overflow separators sharing > InlineT prefix bytes must clamp PrefixLen to InlineT - headStride.
+		longPrefix := bytes.Repeat([]byte{'X'}, 200)
+		k1 := append(bytes.Clone(longPrefix), "001"...)
+		k2 := append(bytes.Clone(longPrefix), "002"...)
+		ke1 := KeyExtentRef{Page: 11, Len: uint32(len(k1))}
+		ke2 := KeyExtentRef{Page: 12, Len: uint32(len(k2))}
+		seps := []Sep{
+			{Key: k1, Ptr: 21, KeyExt: &ke1},
+			{Key: k2, Ptr: 22, KeyExt: &ke2},
+		}
+		for _, br := range []branch{BranchPlain{}, BranchSegregated{}, BranchBuffered{}} {
+			p := bytes.Repeat([]byte{0xee}, cfg.PageSize)
+			fit := br.Fit(cfg, seps)
+			built := br.Build(cfg, p, seps, 20)
+			if fit != 2 || built != 2 {
+				t.Fatalf("%T overflow Fit=%d Build=%d, want 2", br, fit, built)
+			}
+			if err := validateAny(cfg, p); err != nil {
+				t.Fatalf("%T overflow Validate: %v", br, err)
+			}
+			for ci, want := range []UnitID{20, 21, 22} {
+				if got, err := br.ChildAt(cfg, p, ci); err != nil || got != want {
+					t.Fatalf("%T ChildAt(%d)=(%d,%v), want (%d,nil)", br, ci, got, err, want)
+				}
+			}
+		}
+		// Segregated leaf full-key overflow entries sharing > InlineT bytes must clamp PrefixLen to InlineT - 4.
+		ls := LeafSegregated{}
+		ents := []Entry{
+			{Key: k1, Val: []byte("a"), KeyExt: &ke1},
+			{Key: k2, Val: []byte("b"), KeyExt: &ke2},
+		}
+		lp := make([]byte, cfg.PageSize)
+		if ls.Fit(cfg, ents, nil) != 2 || ls.Build(cfg, lp, ents) != 2 {
+			t.Fatal("LeafSegregated overflow Fit/Build != 2")
+		}
+		if err := ls.Validate(cfg, lp); err != nil {
+			t.Fatalf("LeafSegregated overflow Validate: %v", err)
+		}
+	})
+
+	t.Run("Aliased-buffered-runs-MergedEntries-MergedSeps-InsertSep-and-runMetaOK", func(t *testing.T) {
+		cfg := &Config{PageSize: 4096, GroupTarget: 4, SuffixWidth: 8, BufferFence: true, SpillDepth: 2, Checksums: true}
+		bb := BranchBuffered{}
+		var sc Scratch
+
+		// 1. AppendMessage with Key and Val borrowed from page's own free buffer window
+		// (reachable after drain/ResetBuffer when a batch writer passes a zero-copy slice back into Put).
+		apPage := make([]byte, cfg.PageSize)
+		seps := []Sep{
+			{Key: []byte("m/10/00000005"), Ptr: 2},
+			{Key: []byte("m/20/00000005"), Ptr: 3},
+		}
+		if bb.Build(cfg, apPage, seps, 1) != len(seps) {
+			t.Fatal("Build failed")
+		}
+		if ok, err := bb.AppendMessage(cfg, apPage, Msg{Op: 1, Key: []byte("m/15/00000005"), Val: []byte("seedval99999999")}); err != nil || !ok {
+			t.Fatalf("seed AppendMessage = (%v, %v)", ok, err)
+		}
+		gAp, ok, err := bufWindow(cfg, apPage)
+		if !ok || err != nil {
+			t.Fatalf("bufWindow: %v %v", ok, err)
+		}
+		_, usedAp := runMeta(apPage, gAp.hi)
+		// Stage aliased Key and Val right at gAp.lo+usedAp (the exact write target of the next message!)
+		// and insert at rank 0 so both the payload write AND offset-table shift run while Key/Val alias apPage.
+		kStr, vStr := "b/02/00000001", "val_from_free_gap_123456"
+		copy(apPage[gAp.lo+usedAp:], kStr)
+		copy(apPage[gAp.lo+usedAp+len(kStr):], vStr)
+		aliasedAp := Msg{
+			Op:  1,
+			Key: apPage[gAp.lo+usedAp : gAp.lo+usedAp+len(kStr)],
+			Val: apPage[gAp.lo+usedAp+len(kStr) : gAp.lo+usedAp+len(kStr)+len(vStr)],
+		}
+		if ok, err := bb.AppendMessage(cfg, apPage, aliasedAp); err != nil || !ok {
+			t.Fatalf("aliased AppendMessage = (%v, %v)", ok, err)
+		}
+		if err := bb.Validate(cfg, apPage); err != nil {
+			t.Fatalf("aliased AppendMessage Validate: %v", err)
+		}
+		if got, found, skipped, err := bb.BufferReadFence(cfg, apPage, []byte(kStr)); err != nil || !found || skipped || string(got.Val) != vStr {
+			t.Fatalf("aliased AppendMessage BufferReadFence = (%+v, found=%v, skipped=%v, err=%v)", got, found, skipped, err)
+		}
+		apMin, apMax := SuffixBounds(cfg, apPage)
+		if string(apMin[:]) != "00000001" || string(apMax[:]) != "00000005" {
+			t.Fatalf("aliased AppendMessage SuffixBounds = (%q, %q), want (00000001, 00000005)", apMin, apMax)
+		}
+
+		// 2. ArmSidecar with m.Key and m.Val borrowed from page[g.lo:] (overwritten by runWriteSingleStaged),
+		// followed by SpillMessage with m.Key and m.Val borrowed from side[sidecarRunLo:] (overwritten by runBuildSorted).
+		side := newEmptySidecar(cfg)
+		akStr, avStr := "a/01/00000000", "arm_aliased_value_payload"
+		copy(apPage[gAp.lo+5:], akStr)
+		copy(apPage[gAp.lo+5+len(akStr):], avStr)
+		// Re-build clean page with a valid message whose value bytes hold akStr + avStr so page is 100% valid before ArmSidecar.
+		if bb.Build(cfg, apPage, seps, 1) != len(seps) {
+			t.Fatal("Build failed")
+		}
+		carrier := append([]byte(akStr), avStr...)
+		if ok, err := bb.AppendMessage(cfg, apPage, Msg{Op: 1, Key: []byte("m/15/00000005"), Val: carrier}); err != nil || !ok {
+			t.Fatalf("carrier AppendMessage = (%v, %v)", ok, err)
+		}
+		gAp, _, _ = bufWindow(cfg, apPage)
+		valOff := gAp.lo + 5 + len("m/15/00000005")
+		armAliased := Msg{
+			Op:  1,
+			Key: apPage[valOff : valOff+len(akStr)],
+			Val: apPage[valOff+len(akStr) : valOff+len(akStr)+len(avStr)],
+		}
+		if ok, err := bb.ArmSidecar(cfg, apPage, side, 88, &sc, armAliased); err != nil || !ok {
+			t.Fatalf("aliased ArmSidecar = (%v, %v)", ok, err)
+		}
+		if err := bb.Validate(cfg, apPage); err != nil {
+			t.Fatalf("aliased ArmSidecar page Validate: %v", err)
+		}
+		if err := ValidateSidecar(cfg, side); err != nil {
+			t.Fatalf("aliased ArmSidecar side Validate: %v", err)
+		}
+		if got, found, skipped, err := bb.BufferReadFence(cfg, apPage, []byte(akStr)); err != nil || !found || skipped || string(got.Val) != avStr {
+			t.Fatalf("aliased ArmSidecar BufferReadFence = (%+v, found=%v, skipped=%v, err=%v)", got, found, skipped, err)
+		}
+		armMin, armMax := SuffixBounds(cfg, apPage)
+		if string(armMin[:]) != "00000000" || string(armMax[:]) != "00000005" {
+			t.Fatalf("aliased ArmSidecar SuffixBounds = (%q, %q), want (00000000, 00000005)", armMin, armMax)
+		}
+
+		// Now borrow skStr and svStr directly from side (which SpillMessage will overwrite via runBuildSorted!).
+		skStr, svStr := "z/99/00000099", "spill_aliased_from_sidecar"
+		sideCarrier := append([]byte(skStr), svStr...)
+		if ok, err := bb.AppendMessage(cfg, apPage, Msg{Op: 1, Key: []byte("m/16/00000006"), Val: sideCarrier}); err != nil || !ok {
+			t.Fatalf("sideCarrier AppendMessage = (%v, %v)", ok, err)
+		}
+		// Seed apPage with a key sorting BEFORE "m/16/..." so MergeMsgs + runBuildSorted
+		// overwrites sm.Val's exact byte range in side during the next SpillMessage!
+		if ok, err := bb.SpillMessage(cfg, apPage, side, &sc, Msg{Op: 1, Key: []byte("m/01/00000002"), Val: []byte("overwriting_carrier_bytes_in_sidecar_run")}); err != nil || !ok {
+			t.Fatalf("seed SpillMessage = (%v, %v)", ok, err)
+		}
+		sm, sfound, err := SidecarRead(cfg, side, []byte("m/16/00000006"))
+		if err != nil || !sfound {
+			t.Fatalf("SidecarRead carrier: %v %v", sfound, err)
+		}
+		spillAliased := Msg{
+			Op:  1,
+			Key: sm.Val[:len(skStr)],
+			Val: sm.Val[len(skStr) : len(skStr)+len(svStr)],
+		}
+		if ok, err := bb.SpillMessage(cfg, apPage, side, &sc, spillAliased); err != nil || !ok {
+			t.Fatalf("aliased SpillMessage = (%v, %v)", ok, err)
+		}
+		if err := bb.Validate(cfg, apPage); err != nil {
+			t.Fatalf("aliased SpillMessage page Validate: %v", err)
+		}
+		if err := ValidateSidecar(cfg, side); err != nil {
+			t.Fatalf("aliased SpillMessage side Validate: %v", err)
+		}
+		if got, found, skipped, err := bb.BufferReadFence(cfg, apPage, []byte(skStr)); err != nil || !found || skipped || string(got.Val) != svStr {
+			t.Fatalf("aliased SpillMessage BufferReadFence = (%+v, found=%v, skipped=%v, err=%v)", got, found, skipped, err)
+		}
+		spMin, spMax := SuffixBounds(cfg, apPage)
+		if string(spMin[:]) != "00000000" || string(spMax[:]) != "00000099" {
+			t.Fatalf("aliased SpillMessage SuffixBounds = (%q, %q), want (00000000, 00000099)", spMin, spMax)
+		}
+
+		// 3. MergedEntriesPos & MergedSeps must detach inserted Entry/Sep slices into sc.blob so overwriting source page is safe.
+		lf := LeafInterleaved{}
+		leafPg := make([]byte, cfg.PageSize)
+		lf.Build(cfg, leafPg, []Entry{{Key: []byte("k/10/00000001"), Val: []byte("k/05/00000002_val5")}})
+		borrowedVal, _, _, found, err := lf.Search(cfg, leafPg, []byte("k/10/00000001"), &sc.key, nil)
+		if err != nil || !found {
+			t.Fatalf("Search: %v %v", found, err)
+		}
+		insEnt := Entry{Key: borrowedVal[:13], Val: borrowedVal[14:]}
+		mergedEnts, pos, err := MergedEntriesPos(cfg, lf, leafPg, &sc, &insEnt, nil)
+		if err != nil || pos != 0 || len(mergedEnts) != 2 {
+			t.Fatalf("MergedEntriesPos = (len=%d, pos=%d, err=%v)", len(mergedEnts), pos, err)
+		}
+		clear(leafPg)
+		if string(mergedEnts[0].Key) != "k/05/00000002" || string(mergedEnts[0].Val) != "val5" {
+			t.Fatalf("MergedEntriesPos aliased cleared source page: (%q, %q)", mergedEnts[0].Key, mergedEnts[0].Val)
+		}
+
+		brPg := make([]byte, cfg.PageSize)
+		bsLayout := BranchSegregated{}
+		bsLayout.Build(cfg, brPg, []Sep{
+			{Key: []byte("p/10/00000001"), Ptr: 10},
+			{Key: []byte("p/30_p/20/00000001"), Ptr: 30},
+		}, 5)
+		// Borrow "p/20/00000001" directly from inside separator 1's suffix-heap bytes on brPg
+		// (which segbSpliceSep shifts right before writing the new separator and head4!).
+		idxSub := bytes.Index(brPg[:pageDataEnd(brPg)], []byte("p/20/00000001"))
+		if idxSub < 0 {
+			t.Fatal("expected substring p/20/00000001 in brPg suffix heap")
+		}
+		if ok, err := bsLayout.InsertSep(cfg, brPg, Sep{Key: brPg[idxSub : idxSub+13], Ptr: 20}, nil); err != nil || !ok {
+			t.Fatalf("aliased BranchSegregated.InsertSep = (%v, %v)", ok, err)
+		}
+		if err := bsLayout.Validate(cfg, brPg); err != nil {
+			t.Fatalf("aliased BranchSegregated.InsertSep Validate: %v", err)
+		}
+		var sepKB []byte
+		if gotSep, err := bsLayout.SepAt(cfg, brPg, 1, &sepKB); err != nil || string(gotSep.Key) != "p/20/00000001" || gotSep.Ptr != 20 {
+			t.Fatalf("aliased BranchSegregated.InsertSep SepAt(1) = (%q, %d, %v)", gotSep.Key, gotSep.Ptr, err)
+		}
+		deBr := pageDataEnd(brPg)
+		copy(brPg[deBr:deBr+13], "p/15/00000001")
+		insSep := Sep{Key: brPg[deBr : deBr+13], Ptr: 15}
+		mergedSeps, err := MergedSeps(cfg, bsLayout, brPg, &sc, &insSep, nil)
+		if err != nil || len(mergedSeps) != 4 {
+			t.Fatalf("MergedSeps = (len=%d, err=%v)", len(mergedSeps), err)
+		}
+		clear(brPg)
+		if string(mergedSeps[1].Key) != "p/15/00000001" || mergedSeps[1].Ptr != 15 {
+			t.Fatalf("MergedSeps aliased cleared source page: %+v", mergedSeps[1])
+		}
+
+		// 4. Negative controls: Count == 0 && Bytes != 0 fails closed with ErrStructure across AppendMessage, ArmSidecar, and CanSpill.
+		badEmptyBranch := make([]byte, cfg.PageSize)
+		bb.Build(cfg, badEmptyBranch, seps, 1)
+		gBad, _, _ := bufWindow(cfg, badEmptyBranch)
+		le.PutUint16(badEmptyBranch[gBad.hi-2:], 9) // cnt == 0, used == 9
+		snapBadBranch := bytes.Clone(badEmptyBranch)
+		if ok, err := bb.AppendMessage(cfg, badEmptyBranch, Msg{Op: 1, Key: []byte("m/11/00000001"), Val: []byte("v")}); !errors.Is(err, ErrStructure) || ok {
+			t.Fatalf("AppendMessage cnt==0&&used!=0 = (%v, %v), want (false, ErrStructure)", ok, err)
+		}
+		if !bytes.Equal(badEmptyBranch, snapBadBranch) {
+			t.Fatal("AppendMessage mutated badEmptyBranch")
+		}
+		cleanSide := newEmptySidecar(cfg)
+		if ok, err := bb.ArmSidecar(cfg, badEmptyBranch, cleanSide, 99, &sc, Msg{Op: 1, Key: []byte("m/11/00000001"), Val: []byte("v")}); !errors.Is(err, ErrStructure) || ok {
+			t.Fatalf("ArmSidecar branch cnt==0&&used!=0 = (%v, %v), want (false, ErrStructure)", ok, err)
+		}
+		badSide := newEmptySidecar(cfg)
+		le.PutUint16(badSide[cfg.contentEnd()-2:], 9)
+		validBranch := make([]byte, cfg.PageSize)
+		bb.Build(cfg, validBranch, seps, 1)
+		bb.AppendMessage(cfg, validBranch, Msg{Op: 1, Key: []byte("m/12/00000001"), Val: []byte("v")})
+		if ok, err := bb.ArmSidecar(cfg, validBranch, badSide, 99, &sc, Msg{Op: 1, Key: []byte("m/13/00000001"), Val: []byte("v")}); !errors.Is(err, ErrStructure) || ok {
+			t.Fatalf("ArmSidecar side cnt==0&&used!=0 = (%v, %v), want (false, ErrStructure)", ok, err)
+		}
+		// Linked branch for CanSpill negative controls.
+		bb.ArmSidecar(cfg, validBranch, cleanSide, 99, &sc, Msg{Op: 1, Key: []byte("m/13/00000001"), Val: []byte("v")})
+		if can, err := bb.CanSpill(cfg, validBranch, badSide, Msg{Op: 1, Key: []byte("m/14/00000001"), Val: []byte("v")}); !errors.Is(err, ErrStructure) || can {
+			t.Fatalf("CanSpill side cnt==0&&used!=0 = (%v, %v), want (false, ErrStructure)", can, err)
+		}
+		gLinked, _, _ := bufWindow(cfg, validBranch)
+		le.PutUint16(validBranch[gLinked.hi-4:], 0)
+		le.PutUint16(validBranch[gLinked.hi-2:], 9)
+		if can, err := bb.CanSpill(cfg, validBranch, cleanSide, Msg{Op: 1, Key: []byte("m/14/00000001"), Val: []byte("v")}); !errors.Is(err, ErrStructure) || can {
+			t.Fatalf("CanSpill branch cnt==0&&used!=0 = (%v, %v), want (false, ErrStructure)", can, err)
 		}
 	})
 }

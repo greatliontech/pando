@@ -633,7 +633,6 @@ type Scratch struct {
 	key       []byte  // full key of the entry under the cursor
 	prev      []byte  // its predecessor's full key
 	del       []byte  // saved copy of a key about to be overwritten
-	succ      []byte  // saved copy of a successor key
 	val       []byte  // saved copy of a value
 	uns       []byte  // unshared-bytes assembly
 	nb        []byte  // replacement-block assembly
@@ -796,6 +795,19 @@ func MergedEntriesPos(c *Config, l leaf, page []byte, sc *Scratch, e *Entry, tc 
 	if err != nil {
 		return nil, -1, err
 	}
+	var ins Entry
+	if e != nil {
+		eko := len(sc.blob)
+		sc.blob = append(sc.blob, e.Key...)
+		evo := len(sc.blob)
+		sc.blob = append(sc.blob, e.Val...)
+		ins = Entry{
+			Key:    sc.blob[eko : eko+len(e.Key)],
+			Val:    sc.blob[evo : evo+len(e.Val)],
+			KeyExt: e.KeyExt,
+			ValExt: e.ValExt,
+		}
+	}
 	if need := len(sc.spans) + 1; cap(sc.ents) < need {
 		sc.ents = make([]Entry, 0, max(128, need))
 	}
@@ -808,13 +820,13 @@ func MergedEntriesPos(c *Config, l leaf, page []byte, sc *Scratch, e *Entry, tc 
 		if !inserted {
 			var cmp int
 			if sp.hasKE {
-				cmp = cmpOvf(k, sp.ke, e.Key, tc)
+				cmp = cmpOvf(k, sp.ke, ins.Key, tc)
 			} else {
-				cmp = bytes.Compare(k, e.Key)
+				cmp = bytes.Compare(k, ins.Key)
 			}
 			if cmp > 0 {
 				insertIdx = len(sc.ents)
-				sc.ents = append(sc.ents, *e)
+				sc.ents = append(sc.ents, ins)
 				inserted = true
 			}
 		}
@@ -829,7 +841,7 @@ func MergedEntriesPos(c *Config, l leaf, page []byte, sc *Scratch, e *Entry, tc 
 	}
 	if !inserted {
 		insertIdx = len(sc.ents)
-		sc.ents = append(sc.ents, *e)
+		sc.ents = append(sc.ents, ins)
 	}
 	return sc.ents, insertIdx, nil
 }
@@ -932,6 +944,16 @@ func MergedSeps(c *Config, b branch, page []byte, sc *Scratch, s *Sep, tc TailCo
 	if err != nil {
 		return nil, err
 	}
+	var ins Sep
+	if s != nil {
+		sko := len(sc.blob)
+		sc.blob = append(sc.blob, s.Key...)
+		ins = Sep{
+			Key:    sc.blob[sko : sko+len(s.Key)],
+			Ptr:    s.Ptr,
+			KeyExt: s.KeyExt,
+		}
+	}
 	if need := len(sc.spans) + 1; cap(sc.seps) < need {
 		sc.seps = make([]Sep, 0, max(128, need))
 	}
@@ -943,12 +965,12 @@ func MergedSeps(c *Config, b branch, page []byte, sc *Scratch, s *Sep, tc TailCo
 		if !inserted {
 			var cmp int
 			if sp.hasKE {
-				cmp = cmpOvf(k, sp.ke, s.Key, tc)
+				cmp = cmpOvf(k, sp.ke, ins.Key, tc)
 			} else {
-				cmp = bytes.Compare(k, s.Key)
+				cmp = bytes.Compare(k, ins.Key)
 			}
 			if cmp > 0 {
-				sc.seps = append(sc.seps, *s)
+				sc.seps = append(sc.seps, ins)
 				inserted = true
 			}
 		}
@@ -959,7 +981,7 @@ func MergedSeps(c *Config, b branch, page []byte, sc *Scratch, s *Sep, tc TailCo
 		sc.seps = append(sc.seps, d)
 	}
 	if !inserted {
-		sc.seps = append(sc.seps, *s)
+		sc.seps = append(sc.seps, ins)
 	}
 	return sc.seps, nil
 }
@@ -1197,57 +1219,4 @@ func compareLCP(a, b []byte) (cmp, l int) {
 		d = int(a[l]) - int(b[l])
 	}
 	return (d >> 63) | int(uint(-d)>>63), l
-}
-
-// binarySearch returns the first index in [0, n) whose element orders
-// >= the probe under cmp — the sign of element i against the probe —
-// and whether that element matched exactly. idx == n when every
-// element orders below the probe. A parked conservative tie (a tail
-// comparison that cannot read its key extent reports equality and
-// parks the failure) can make cmp zero at several indices; the exact
-// early exit then lands on an unspecified member of that tie run, and
-// callers trust the result only after checking the parked failure.
-func binarySearch(n int, cmp func(i int) int) (idx int, exact bool) {
-	lo, hi := 0, n-1
-	for lo <= hi {
-		m := int(uint(lo+hi) >> 1)
-		cc := cmp(m)
-		if cc == 0 {
-			return m, true
-		}
-		if cc < 0 {
-			lo = m + 1
-		} else {
-			hi = m - 1
-		}
-	}
-	return lo, false
-}
-
-// phase1 binary-searches an nR-record restart table for the last
-// group whose restart key is <= the probe. cmp must return the sign
-// of group j's restart key against the probe (overflow ties
-// included); a restart that cannot be read is the comparator's to
-// record (it answers 0 and sets its caller's flag), which keeps
-// phase1 inlinable. Not a
-// binarySearch adaptation: parked conservative ties make cmp
-// non-strict, and phase1's consumers rely on its overshoot bound —
-// the landing never undershoots the true position, because a parked
-// zero only ever stands in for a genuine sign and no group at or
-// below the true position can report > 0 (the merge cursor's
-// backward walk is reasoned from exactly that bound). Over a
-// contiguous zero run the bound concretizes to the run's last
-// member; scattered zeros may land earlier, still never below.
-func phase1(nR int, cmp func(j int) int) int {
-	lo, hi, j := 0, nR-1, -1
-	for lo <= hi {
-		m := int(uint(lo+hi) >> 1)
-		if cmp(m) <= 0 {
-			j = m
-			lo = m + 1
-		} else {
-			hi = m - 1
-		}
-	}
-	return j
 }

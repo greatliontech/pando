@@ -11,24 +11,30 @@ func Groups(p []byte) int { return int(le.Uint16(p[4:])) }
 
 // SeekGroup returns the last group whose restart key is <= key, or -1
 // when key precedes every restart (the key, if present, would then be
-// in no group; a lower-bound scan starts at group 0). A restart the
+// in no group; a lower-bound scan starts at group 0). On parked
+// conservative TailCompare ties (where an unreadable extent reports 0),
+// advancing on cc <= 0 ensures the landing never undershoots the true
+// position, which backward cursor group walks rely on. A restart the
 // table names outside the content is the structure's verdict.
 func (l LeafInterleaved) SeekGroup(c *Config, page []byte, key []byte, tc TailCompare) (int, error) {
 	nR, lim, ok := leafTable(c, page)
 	if !ok {
 		return 0, errIvlTable
 	}
-	cs := c.contentStart()
-	bad := false
-	j := phase1(nR, func(g int) int {
-		cc, ok := ivlCmpRestart(c, page, restartOff(c, page, g), cs, lim, key, tc)
+	cs, ce := c.contentStart(), c.contentEnd()
+	lo, hi, j := 0, nR-1, -1
+	for lo <= hi {
+		m := int(uint(lo+hi) >> 1)
+		cc, ok := ivlCmpRestart(c, page, int(le.Uint16(page[ce-restartSize*(m+1):])), cs, lim, key, tc)
 		if !ok {
-			bad = true
+			return 0, errIvlEntry
 		}
-		return cc
-	})
-	if bad {
-		return 0, errIvlEntry
+		if cc <= 0 {
+			j = m
+			lo = m + 1
+		} else {
+			hi = m - 1
+		}
 	}
 	return j, nil
 }

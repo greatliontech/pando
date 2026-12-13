@@ -239,8 +239,9 @@ func segCmpRestartTail(c *Config, p []byte, off, prefLen, lo, lim int, tail []by
 // segSeekTail binary-searches the ascending RestartHeads array for the last
 // group whose restart key suffix orders <= tail (or -1 when tail precedes
 // group 0), consulting the full key-region restart entry only when the
-// 4-byte head ties. Preserves phase1's overshoot guarantee on parked
-// TailCompare ties.
+// 4-byte head ties. On parked conservative TailCompare ties (where an
+// unreadable extent reports equality), the landing never undershoots the
+// true position, matching SeekGroup's overshoot bound.
 func segSeekTail(c *Config, page []byte, cs, nR, p, lim, headsBase int, tail []byte, tc TailCompare) (int, bool) {
 	probeHead := head4(tail)
 	heads := page[headsBase : headsBase+head4Size*nR]
@@ -308,25 +309,33 @@ func segFit(c *Config, es []Entry, lcps []int, groups []uint8, deltaLCPs []uint1
 	rawKeyBytes, groupCnt := 0, 0
 	target := c.GroupTarget
 	ovf := false
-	var prev []byte
+	var firstKey, prev []byte
+	if len(es) > 0 {
+		firstKey = es[0].Key
+		if es[0].KeyExt != nil && len(firstKey) > inlineT {
+			firstKey = firstKey[:inlineT]
+		}
+	}
 	for i, e := range es {
 		restart := groupCnt == 0 || groupCnt == target || e.KeyExt != nil
+		ek := e.Key
 		var ksz, adj int
 		if restart {
-			res := len(e.Key)
 			if e.KeyExt != nil {
-				res = min(res, inlineT)
+				if len(ek) > inlineT {
+					ek = ek[:inlineT]
+				}
 				ovf = true
-				ovfCap = min(ovfCap, max(0, res-head4Size))
+				ovfCap = min(ovfCap, max(0, len(ek)-head4Size))
 			}
-			ksz = 5 + res
+			ksz = 5 + len(ek)
 		} else {
 			if lcps != nil {
 				adj = lcps[i]
 			} else {
-				adj = lcp(prev, e.Key)
+				adj = lcp(prev, ek)
 			}
-			ksz = 7 + len(e.Key) - adj
+			ksz = 7 + len(ek) - adj
 			if i < len(deltaLCPs) {
 				deltaLCPs[i] = uint16(adj)
 			}
@@ -343,19 +352,32 @@ func segFit(c *Config, es []Entry, lcps []int, groups []uint8, deltaLCPs []uint1
 				} else if p > 0 {
 					np = min(p, adj)
 				}
+				if ovf {
+					np = min(np, ovfCap)
+				}
 			} else if lcps != nil {
 				if i == 1 {
 					np = lcps[1]
 				} else if p > 0 {
 					np = min(p, lcps[i])
 				}
+				if ovf {
+					np = min(np, ovfCap)
+				}
 			} else if i == 1 {
-				np = lcp(es[0].Key, e.Key)
+				a := firstKey
+				if ovf && len(a) > ovfCap {
+					a = a[:ovfCap]
+				}
+				np = lcp(a, ek)
 			} else if p > 0 {
-				np = lcp(es[0].Key[:p], e.Key)
-			}
-			if ovf {
-				np = min(np, ovfCap)
+				lim := p
+				if ovf && lim > ovfCap {
+					lim = ovfCap
+				}
+				if lim > 0 {
+					np = lcp(firstKey[:lim], ek)
+				}
 			}
 		}
 		// Net shared-prefix delta: +np in trailer, -nnR*np across restarts = -(nnR-1)*np.
@@ -1379,6 +1401,7 @@ func (l LeafSegregated) Insert(c *Config, page []byte, sc *Scratch, e Entry, tc 
 	}
 	content := segEncContent(sc, e)
 	vlen := len(content)
+	sfxRV, hasSfx := boundRegionU64(c.SuffixWidth, e.Key)
 
 	if j < 0 {
 		// New head of group 0: e becomes the restart, the old restart
@@ -1388,6 +1411,7 @@ func (l LeafSegregated) Insert(c *Config, page []byte, sc *Scratch, e Entry, tc 
 		cu := segCursor{p: page, lim: lim, sc: sc}
 		cu.startGroup(0)
 		voffAt := cu.voff
+		head0 := head4(tail)
 		sc.del = append(sc.del[:0], sc.key...)
 		nb := append(sc.nb[:0], sc.tmp[:segWriteRestartRaw(sc.tmp, tail, voffAt-vlen, e.ValExt != nil)]...)
 		s1 := lcp(tail, sc.del)
@@ -1402,10 +1426,12 @@ func (l LeafSegregated) Insert(c *Config, page []byte, sc *Scratch, e Entry, tc 
 		segShiftData(page, lim, nR, cu.end, dataEnd, delta, 1)
 		copy(page[start:], nb)
 		segBumpRestartCnt(page, lim, 0, 1)
-		segPutHead(page, headsBase, 0, tail)
+		le.PutUint32(page[headsBase:], head0)
 		putHeader(page, pageCount(page)+1, nR, dataEnd+delta, ExtentCount(page)+b2i(e.ValExt != nil))
 		segOpenValueHole(page, content, voffAt, vb)
-		widenSuffixBoundsEntry(c, page, e)
+		if hasSfx {
+			widenSuffixBoundsU64(page, sfxRV)
+		}
 		return true, nil
 	}
 
@@ -1473,6 +1499,8 @@ func (l LeafSegregated) Insert(c *Config, page []byte, sc *Scratch, e Entry, tc 
 	segBumpRestartCnt(page, lim, j, 1)
 	putHeader(page, pageCount(page)+1, nR, dataEnd+delta, ExtentCount(page)+b2i(e.ValExt != nil))
 	segOpenValueHole(page, content, voffAt, vb)
-	widenSuffixBoundsEntry(c, page, e)
+	if hasSfx {
+		widenSuffixBoundsU64(page, sfxRV)
+	}
 	return true, nil
 }

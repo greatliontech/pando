@@ -1,6 +1,9 @@
 package node
 
-import "bytes"
+import (
+	"bytes"
+	"math/bits"
+)
 
 // BranchBuffered is the segregated branch with a message buffer: a
 // bit-valid segregated page whose buffer occupies only the free gap
@@ -40,6 +43,10 @@ func (l BranchBuffered) Descend(c *Config, page []byte, key []byte, tc TailCompa
 
 func (l BranchBuffered) DescendIdx(c *Config, page []byte, key []byte, tc TailCompare) (int, UnitID, error) {
 	return segbDescendIdx(c, page, key, tc, 0)
+}
+
+func (l BranchBuffered) ChildAt(c *Config, page []byte, ci int) (UnitID, error) {
+	return segbChildAt(c, page, ci, 0)
 }
 
 func (l BranchBuffered) SepAt(c *Config, page []byte, i int, kb *[]byte) (Sep, error) {
@@ -294,33 +301,71 @@ func runAt(b []byte, lo, hi, i int) (Msg, bool) {
 	return m, ok
 }
 
+// pageMsgCap bounds the maximum number of messages a single page of size
+// c.PageSize can hold (5-byte header + 2-byte offset slot = 7 bytes min),
+// allowing Scratch slices to allocate once per page geometry instead of
+// reallocating stepwise across repeated spills.
+func pageMsgCap(c *Config) int {
+	return max(16, (c.contentEnd()-sidecarRunLo-4)/7)
+}
+
+func pageArenaCap(c *Config) int {
+	return max(64, c.contentEnd()-sidecarRunLo-4)
+}
+
 // collectRun appends the run's messages over [lo, hi) of b to dst in
 // run order, as views into b — the one collection behind the spill
 // and the tree tier's merged view.
 func collectRun(dst []Msg, b []byte, lo, hi int) ([]Msg, bool) {
+	out, _, ok := collectRunBytes(dst, b, lo, hi)
+	return out, ok
+}
+
+// collectRunBytes is collectRun additionally returning the exact summed
+// encoded byte length (5 + len(Key) + len(Val)) of the collected run.
+func collectRunBytes(dst []Msg, b []byte, lo, hi int) ([]Msg, int, bool) {
 	// The count and the table's base are this walk's own reads, once.
 	cnt := runCount(b, hi)
 	tb := hi - 4 - 2*cnt
 	if tb < lo {
-		return dst, false
+		return dst, 0, false
 	}
+	base := len(dst)
+	if cap(dst)-base < cnt {
+		grown := make([]Msg, base+cnt)
+		copy(grown, dst)
+		dst = grown
+	} else {
+		dst = dst[:base+cnt]
+	}
+	out := dst[base : base+cnt]
+	content := b[:tb:tb]
+	tbl := b[tb : hi-4]
 	// A repeated offset can make individually readable messages
 	// collectively much larger than their frame. Bound the payload
 	// before any caller detaches it from the borrowed page.
 	remaining := tb - lo
+	slot := len(tbl) - 2
 	for i := 0; i < cnt; i++ {
-		off := lo + int(le.Uint16(b[hi-4-2*(i+1):]))
-		if off > tb {
-			return dst, false
+		off := lo + int(le.Uint16(tbl[slot:slot+2]))
+		slot -= 2
+		if off+5 > tb {
+			return dst[:base], 0, false
 		}
-		m, n, ok := getMsg(b[off:tb])
-		if !ok || n > remaining {
-			return dst, false
+		kl := int(le.Uint16(content[off+1 : off+3]))
+		vl := int(le.Uint16(content[off+3 : off+5]))
+		n := 5 + kl + vl
+		if off+n > tb || n > remaining {
+			return dst[:base], 0, false
 		}
 		remaining -= n
-		dst = append(dst, m)
+		out[i] = Msg{
+			Op:  content[off],
+			Key: content[off+5 : off+5+kl],
+			Val: content[off+5+kl : off+n],
+		}
 	}
-	return dst, true
+	return dst, (tb - lo) - remaining, true
 }
 
 // detachMsgs copies each message's key and value bytes into arena and
@@ -372,26 +417,17 @@ type ChainPage struct {
 // the chain pages.
 //
 // The runs are collected oldest-first — chain tail .. chain head,
-// then the in-page run — into the scratch and folded through the
-// two-run merge, the accumulated older runs on the merge's older side
-// each time, so an equal key resolves to its oldest holder. Each
-// message is decoded once. The fold ping-pongs between dst and a
-// scratch buffer so it never writes the one it reads, phased so the
-// last merge lands in dst; the scratch buffer is touched only past
-// two runs (a chain deeper than one). The result is dst grown to the
-// run — a nil dst allocates exactly the run, a warm one allocates
-// nothing; dst must not be one of the scratch's own buffers. The
-// collection and the ping-pong ride the scratch, which the next spill
-// or merged run reuses.
+// then the in-page run — into the scratch and merged bottom-up in
+// O(S * d log d) pairwise rounds, always passing the older run on the
+// older side of MergeMsgs so arrival stability is preserved by
+// associativity across equal keys. Each message is decoded once. The
+// rounds ping-pong between dst and a scratch buffer phased by
+// bits.Len(k-1) parity so the final round always lands directly in dst
+// (touching sc.merged only when more than two non-empty runs are
+// active). The result is dst grown to the run — a nil dst allocates
+// exactly the run, a warm one allocates nothing; dst must not be one
+// of the scratch's own buffers.
 func (l BranchBuffered) MergedRun(c *Config, page []byte, chain []ChainPage, sc *Scratch, dst []Msg) ([]Msg, error) {
-	// The runs are counted before they are collected, on purpose: the
-	// count is a header read per run, and the exact total lets a cold
-	// scratch allocate exactly the run — a collection that grows the
-	// scratch as it goes would double past it (the buffers sized after
-	// the collection are exact either way) — while a warm scratch
-	// allocates nothing under either. Each run's window is decoded
-	// twice (the count, then the collection); caching it would save
-	// one decode per run against one per message.
 	total, err := l.BufferCount(c, page)
 	if err != nil {
 		return dst, err
@@ -403,45 +439,76 @@ func (l BranchBuffered) MergedRun(c *Config, page []byte, chain []ChainPage, sc 
 		}
 		total += n
 	}
-	all := sc.msgBuf(total)
-	bounds := sc.boundsBuf(len(chain) + 1) // each run's end in all, oldest-first
+	all := sc.msgBuf(max(total, pageMsgCap(c)))
+	bounds := sc.boundsBuf(max(len(chain)+2, 16))
+	bounds = append(bounds, 0)
 	for i := len(chain) - 1; i >= 0; i-- {
+		before := len(all)
 		if all, err = appendSidecarRun(all, c, chain[i].Buf); err != nil {
 			return dst, err
 		}
-		bounds = append(bounds, len(all))
+		if len(all) > before {
+			bounds = append(bounds, len(all))
+		}
 	}
+	before := len(all)
 	if all, err = l.appendBufferRun(c, page, all); err != nil {
 		return dst, err
 	}
-	bounds = append(bounds, len(all))
+	if len(all) > before {
+		bounds = append(bounds, len(all))
+	}
+	total = len(all)
+	nRuns := len(bounds) - 1
+	if nRuns == 0 {
+		return dst[:0], nil
+	}
 	if cap(dst) < total {
-		dst = make([]Msg, 0, total)
+		dst = make([]Msg, total)
+	} else {
+		dst = dst[:total]
 	}
-	acc := all[:bounds[0]]
-	merges := len(bounds) - 1
-	if merges == 0 {
-		// No chain: the one run, copied out of the scratch into dst.
-		return append(dst[:0], acc...), nil
+	if nRuns == 1 {
+		copy(dst, all)
+		return dst, nil
 	}
-	target, other := dst[:0], []Msg(nil)
-	if merges > 1 {
-		other = sc.mergedBuf(total)
-		if merges%2 == 0 {
-			target, other = other, target
+	rounds := bits.Len(uint(nRuns - 1))
+	in := all
+	var out, next []Msg
+	if rounds == 1 {
+		out = dst
+	} else {
+		work := sc.mergedBuf(max(total, pageMsgCap(c)))[:total]
+		if rounds%2 == 1 {
+			out, next = dst, work
+		} else {
+			out, next = work, dst
 		}
 	}
-	for i := 1; i < len(bounds); i++ {
-		acc = MergeMsgs(target[:0], acc, all[bounds[i-1]:bounds[i]])
-		target, other = other, acc
+	for m := nRuns; m > 1; {
+		pairs := m / 2
+		for p := 0; p < pairs; p++ {
+			lo, mid, hi := bounds[2*p], bounds[2*p+1], bounds[2*p+2]
+			MergeMsgs(out[lo:lo:hi], in[lo:mid], in[mid:hi])
+			bounds[p+1] = hi
+		}
+		if m%2 == 1 {
+			tailLo := bounds[m-1]
+			copy(out[tailLo:total], in[tailLo:total])
+			bounds[pairs+1] = total
+		}
+		m = (m + 1) / 2
+		bounds = bounds[:m+1]
+		in = out
+		out, next = next, out
 	}
-	return acc, nil
+	return dst, nil
 }
 
-// runBound splits before equal messages for a cursor, after them for
-// arrival-stable insertion and newest-wins point lookup. A cursor can
-// check the tree-level message contract at every probed slot.
-func runBound(b []byte, lo, hi, cnt int, key []byte, after bool, check func(Msg) error) (int, error) {
+// runBound finds the first message at or above key (cnt if none) for a
+// cursor lower-bound seek, checking the tree-level message contract at
+// every probed slot when check is non-nil.
+func runBound(b []byte, lo, hi, cnt int, key []byte, check func(Msg) error) (int, error) {
 	const malformed StructError = "message outside its run"
 	// cnt is the caller's own read; the table's base follows from it
 	// once, and each probed slot is in-window by construction.
@@ -465,7 +532,7 @@ func runBound(b []byte, lo, hi, cnt int, key []byte, after bool, check func(Msg)
 				return 0, err
 			}
 		}
-		if cmp := bytes.Compare(m.Key, key); cmp < 0 || after && cmp == 0 {
+		if bytes.Compare(m.Key, key) < 0 {
 			l = mid + 1
 		} else {
 			r = mid
@@ -474,39 +541,115 @@ func runBound(b []byte, lo, hi, cnt int, key []byte, after bool, check func(Msg)
 	return l, nil
 }
 
-// runAppend inserts m at its sorted rank (after equal keys). False:
-// no room.
-func runAppend(b []byte, lo, hi int, m Msg) bool {
-	cnt, used := runMeta(b, hi)
-	if !runFits(lo, hi, cnt, used, m) {
-		return false
+// runRank finds key's arrival-stable insertion rank (after equal keys)
+// over [lo, hi), probing the last slot first so sorted or equal-key
+// arrivals finish in O(1). ok=false when the table or any probed slot
+// overruns tb.
+func runRank(b []byte, lo, hi, cnt int, key []byte) (int, bool) {
+	tb := hi - 4 - 2*cnt
+	if tb < lo {
+		return 0, false
 	}
-	rank, err := runBound(b, lo, hi, cnt, m.Key, true, nil)
-	if err != nil {
-		return false
+	if cnt == 0 {
+		return 0, true
 	}
-	tblLo := hi - 4 - 2*(cnt+1)
-	copy(b[tblLo:hi-4-2*(rank+1)], b[tblLo+2:hi-4-2*(rank+1)+2])
-	runWrite(b, lo, hi, cnt, used, rank, m)
-	return true
+	lastOff := lo + int(le.Uint16(b[hi-4-2*cnt:]))
+	if lastOff+5 > tb {
+		return 0, false
+	}
+	lastKL := int(le.Uint16(b[lastOff+1:]))
+	lastVL := int(le.Uint16(b[lastOff+3:]))
+	if lastOff+5+lastKL+lastVL > tb {
+		return 0, false
+	}
+	if bytes.Compare(b[lastOff+5:lastOff+5+lastKL], key) <= 0 {
+		return cnt, true
+	}
+	l, r := 0, cnt-1
+	for l < r {
+		mid := int(uint(l+r) >> 1)
+		off := lo + int(le.Uint16(b[hi-4-2*(mid+1):]))
+		if off+5 > tb {
+			return 0, false
+		}
+		kl := int(le.Uint16(b[off+1:]))
+		vl := int(le.Uint16(b[off+3:]))
+		if off+5+kl+vl > tb {
+			return 0, false
+		}
+		if bytes.Compare(b[off+5:off+5+kl], key) <= 0 {
+			l = mid + 1
+		} else {
+			r = mid
+		}
+	}
+	return l, true
 }
 
-// runAppendTail appends m as the run's newest and greatest-or-equal
-// key — the write for a stream already in run order (the spill's
-// merged stream), which needs no rank search and no table shift. The
-// run's order is still enforced at the write: a key below the current
-// last is a caller fault and panics, so an unsorted run is never
-// written. False on no fit, as runAppend.
-func runAppendTail(b []byte, lo, hi int, m Msg) bool {
+func runMetaOK(lo, hi, cnt, used int) bool {
+	tb := hi - 4 - 2*cnt
+	return tb >= lo && lo+used <= tb && (cnt != 0 || used == 0)
+}
+
+func runAppendChecked(b []byte, lo, hi int, m Msg) (usedBefore int, fitted, valid bool) {
 	cnt, used := runMeta(b, hi)
+	if !runMetaOK(lo, hi, cnt, used) {
+		return 0, false, false
+	}
 	if !runFits(lo, hi, cnt, used, m) {
-		return false
+		return 0, false, true
 	}
-	if last, ok := runAt(b, lo, hi, cnt-1); cnt > 0 && (!ok || bytes.Compare(last.Key, m.Key) > 0) {
-		panic("node: tail append below the run's last key")
+	rank, ok := runRank(b, lo, hi, cnt, m.Key)
+	if !ok {
+		return 0, false, false
 	}
-	runWrite(b, lo, hi, cnt, used, cnt, m)
-	return true
+	runAppendAt(b, lo, hi, cnt, used, rank, m)
+	return used, true, true
+}
+
+func runAppendAt(b []byte, lo, hi, cnt, used, rank int, m Msg) {
+	kl := len(m.Key)
+	if kl > 256 {
+		runAppendAtLargeKey(b, lo, hi, cnt, used, rank, m)
+		return
+	}
+	var keyStack [256]byte
+	copy(keyStack[:kl], m.Key)
+	runAppendStagedKey(b, lo, hi, cnt, used, rank, m.Op, keyStack[:kl], m.Val)
+}
+
+//go:noinline
+func runAppendAtLargeKey(b []byte, lo, hi, cnt, used, rank int, m Msg) {
+	var keyStack [MaxPageSize]byte
+	kl := len(m.Key)
+	copy(keyStack[:kl], m.Key)
+	runAppendStagedKey(b, lo, hi, cnt, used, rank, m.Op, keyStack[:kl], m.Val)
+}
+
+func runAppendStagedKey(b []byte, lo, hi, cnt, used, rank int, op byte, stagedKey, val []byte) {
+	kl, vl := len(stagedKey), len(val)
+	// Copy val first (Go memmove) before writing the header/key or shifting
+	// the offset table so val safely aliases anywhere in b.
+	copy(b[lo+used+5+kl:lo+used+5+kl+vl], val)
+	dst := b[lo+used:]
+	dst[0] = op
+	le.PutUint16(dst[1:], uint16(kl))
+	le.PutUint16(dst[3:], uint16(vl))
+	copy(dst[5:5+kl], stagedKey)
+	if rank < cnt {
+		tblLo := hi - 4 - 2*(cnt+1)
+		copy(b[tblLo:hi-4-2*(rank+1)], b[tblLo+2:hi-4-2*(rank+1)+2])
+	}
+	le.PutUint16(b[hi-4-2*(rank+1):], uint16(used))
+	le.PutUint16(b[hi-4:], uint16(cnt+1))
+	le.PutUint16(b[hi-2:], uint16(used+5+kl+vl))
+}
+
+// runAppend inserts m at its sorted rank (after equal keys). False:
+// no room or malformed run.
+func runAppend(b []byte, lo, hi int, m Msg) bool {
+	_, fitted, valid := runAppendChecked(b, lo, hi, m)
+	return fitted && valid
 }
 
 // runFits reports whether m fits a run of cnt messages and used bytes
@@ -516,42 +659,79 @@ func runFits(lo, hi, cnt, used int, m Msg) bool {
 	return lo+used+msgSize(m) <= hi-4-2*(cnt+1)
 }
 
-// runWrite lands m in a run of cnt messages and used bytes: the bytes
-// after the used ones, the table entry at slot rank (the caller has
-// opened that slot), and the trailers. Shared by both appends.
-func runWrite(b []byte, lo, hi, cnt, used, rank int, m Msg) {
-	putMsg(b[lo+used:], m)
-	le.PutUint16(b[hi-4-2*(rank+1):], uint16(used))
-	le.PutUint16(b[hi-4:], uint16(cnt+1))
-	le.PutUint16(b[hi-2:], uint16(used+msgSize(m)))
+// runWriteSingleStaged resets [lo, hi) to a single pre-encoded message rawMsg.
+func runWriteSingleStaged(b []byte, lo, hi int, rawMsg []byte) {
+	copy(b[lo:], rawMsg)
+	le.PutUint16(b[hi-6:], 0)
+	le.PutUint16(b[hi-4:], 1)
+	le.PutUint16(b[hi-2:], uint16(len(rawMsg)))
 }
 
-// runSearch returns the newest message for key: the last equal entry.
-// runSearch finds the newest message under key in the run over [lo,
-// hi); the trailing bool is false when a message of the run does not
-// lie inside it.
+// runBuildSorted writes an already-sorted message slice into [lo, hi)
+// in one forward pass after capacity has been verified.
+func runBuildSorted(b []byte, lo, hi int, msgs []Msg) {
+	used := 0
+	slot := hi - 6
+	for i := range msgs {
+		m := msgs[i]
+		le.PutUint16(b[slot:], uint16(used))
+		slot -= 2
+		dst := b[lo+used:]
+		dst[0] = m.Op
+		kl, vl := len(m.Key), len(m.Val)
+		le.PutUint16(dst[1:], uint16(kl))
+		le.PutUint16(dst[3:], uint16(vl))
+		copy(dst[5:], m.Key)
+		copy(dst[5+kl:], m.Val)
+		used += 5 + kl + vl
+	}
+	le.PutUint16(b[hi-4:], uint16(len(msgs)))
+	le.PutUint16(b[hi-2:], uint16(used))
+}
+
+// runSearch returns the newest message for key (the last equal entry)
+// in the run over [lo, hi), recording equal hits directly during the
+// binary search without post-loop table re-reads or second key compares;
+// the trailing bool is false when a message of the run lies outside it
+// or an unsorted key orders below a prior exact match.
 func runSearch(b []byte, lo, hi int, key []byte) (Msg, bool, bool) {
 	cnt := runCount(b, hi)
-	idx, err := runBound(b, lo, hi, cnt, key, true, nil)
-	if err != nil {
+	tb := hi - 4 - 2*cnt
+	if tb < lo {
 		return Msg{}, false, false
 	}
-	if idx == 0 {
+	hitOff := -1
+	l, r := 0, cnt
+	for l < r {
+		mid := int(uint(l+r) >> 1)
+		off := lo + int(le.Uint16(b[hi-4-2*(mid+1):]))
+		if off+5 > tb {
+			return Msg{}, false, false
+		}
+		kl := int(le.Uint16(b[off+1:]))
+		vl := int(le.Uint16(b[off+3:]))
+		if off+5+kl+vl > tb {
+			return Msg{}, false, false
+		}
+		cmp := bytes.Compare(b[off+5:off+5+kl], key)
+		if cmp < 0 {
+			if hitOff >= 0 {
+				return Msg{}, false, false
+			}
+			l = mid + 1
+		} else if cmp == 0 {
+			hitOff = off
+			l = mid + 1
+		} else {
+			r = mid
+		}
+	}
+	if hitOff < 0 {
 		return Msg{}, false, true
 	}
-	// The hit through the same reads the rank used: cnt is this
-	// search's own, its table base follows.
-	tb := hi - 4 - 2*cnt
-	off := lo + int(le.Uint16(b[hi-4-2*idx:]))
-	if off > tb {
-		return Msg{}, false, false
-	}
-	m, _, ok := getMsg(b[off:tb])
+	m, _, ok := getMsg(b[hitOff:tb])
 	if !ok {
 		return Msg{}, false, false
-	}
-	if !bytes.Equal(m.Key, key) {
-		return Msg{}, false, true
 	}
 	return m, true, true
 }
@@ -567,12 +747,15 @@ func fenceReset(page []byte, fb int) {
 
 func fenceWiden(page []byte, fb int, key []byte) {
 	kf := key[:min(len(key), fenceLen)]
-	first := !armed(page)
-	page[1] |= flagFenceArmed
-	if first || bytes.Compare(kf, page[fb+2:fb+2+int(page[fb])]) < 0 {
+	if !armed(page) {
+		page[1] |= flagFenceArmed
 		page[fb] = uint8(copy(page[fb+2:fb+2+fenceLen], kf))
+		page[fb+1] = uint8(copy(page[fb+2+fenceLen:fb+2+2*fenceLen], kf))
+		return
 	}
-	if first || bytes.Compare(kf, page[fb+2+fenceLen:fb+2+fenceLen+int(page[fb+1])]) > 0 {
+	if bytes.Compare(kf, page[fb+2:fb+2+int(page[fb])]) < 0 {
+		page[fb] = uint8(copy(page[fb+2:fb+2+fenceLen], kf))
+	} else if bytes.Compare(kf, page[fb+2+fenceLen:fb+2+fenceLen+int(page[fb+1])]) > 0 {
 		page[fb+1] = uint8(copy(page[fb+2+fenceLen:fb+2+2*fenceLen], kf))
 	}
 }
@@ -596,6 +779,19 @@ func fenceSkip(page []byte, fb int, key []byte) (skip, ok bool) {
 		return true, true
 	}
 	return bytes.Compare(kf[:min(len(kf), maxL)], page[fb+2+fenceLen:fb+2+fenceLen+maxL]) > 0, true
+}
+
+// Fit is Build's dry run: how many of ps fit one page, no page written.
+func (l BranchBuffered) Fit(c *Config, ps []Sep) int {
+	fit, _ := segbFit(c, ps, 0, 0)
+	return fit
+}
+
+// FitPacked is BuildPacked's dry run: how many of ps fit one page subject
+// to the tree's free-gap target, no page written.
+func (l BranchBuffered) FitPacked(c *Config, ps []Sep) int {
+	fit, _ := segbFit(c, ps, 0, int(c.BufferReserve))
+	return fit
 }
 
 // Build encodes the separators without SepHeads (preserving the entire free
@@ -656,41 +852,79 @@ func (l BranchBuffered) AppendMessage(c *Config, page []byte, m Msg) (bool, erro
 	if !ok || err != nil {
 		return false, err
 	}
-	if !runAppend(page, g.lo, g.hi, m) {
+	usedBefore, fitted, valid := runAppendChecked(page, g.lo, g.hi, m)
+	if !valid {
+		return false, errBufRun
+	}
+	if !fitted {
 		return false, nil
 	}
+	writtenKey := page[g.lo+usedBefore+5 : g.lo+usedBefore+5+len(m.Key)]
 	page[1] |= flagSubtreeBuffered
 	if g.fenced {
-		fenceWiden(page, g.fenceOff(), m.Key)
+		fenceWiden(page, g.fenceOff(), writtenKey)
 	}
-	widenSuffixBoundsKey(c, page, m.Key)
+	widenSuffixBoundsKey(c, page, writtenKey)
 	return true, nil
 }
 
 // BufferRead returns the newest buffered message for key, consulting the
 // fence first when present.
 func (l BranchBuffered) BufferRead(c *Config, page []byte, key []byte) (Msg, bool, error) {
+	m, found, _, err := l.BufferReadFence(c, page, key)
+	return m, found, err
+}
+
+// BufferReadFence is BufferRead additionally reporting whether key was
+// excluded by an armed branch prefix fence (fenceSkipped). Because the
+// fence widens across appends and stays armed across sidecar spills
+// (REQ-format-buffer-fence), fenceSkipped == true proves key is absent
+// from both the in-page run and every linked sidecar run.
+func (l BranchBuffered) BufferReadFence(c *Config, page []byte, key []byte) (Msg, bool, bool, error) {
 	if !owns(page, l.Type()) {
-		return Msg{}, false, nil
+		return Msg{}, false, false, nil
 	}
 	g, ok, err := bufWindow(c, page)
 	if !ok || err != nil {
-		return Msg{}, false, err
+		return Msg{}, false, false, err
 	}
 	if g.fenced {
 		skip, ok := fenceSkip(page, g.fenceOff(), key)
 		if !ok {
-			return Msg{}, false, errBufFence
+			return Msg{}, false, false, errBufFence
 		}
 		if skip {
-			return Msg{}, false, nil
+			return Msg{}, false, true, nil
 		}
 	}
 	m, found, ok := runSearch(page, g.lo, g.hi, key)
 	if !ok {
-		return Msg{}, false, errBufRun
+		return Msg{}, false, false, errBufRun
 	}
-	return m, found, nil
+	return m, found, false, nil
+}
+
+// BufferLowerBound finds the first in-page buffered message at or above
+// key (n if none), verifying the cursor's saved count and checking each
+// probe with check when non-nil.
+func (l BranchBuffered) BufferLowerBound(c *Config, page []byte, n int, key []byte, check func(Msg) error) (int, error) {
+	if !owns(page, l.Type()) {
+		return 0, errBufRun
+	}
+	g, ok, err := bufWindow(c, page)
+	if err != nil {
+		return 0, err
+	}
+	if !ok {
+		if n != 0 {
+			return 0, errBufRun
+		}
+		return 0, nil
+	}
+	if runCount(page, g.hi) != n {
+		return 0, errBufRun
+	}
+	return runBound(page, g.lo, g.hi, n, key, check)
 }
 
 // appendBufferRun appends the in-page run to dst as views into page,
@@ -940,7 +1174,7 @@ func SidecarLowerBound(c *Config, side []byte, n int, key []byte, check func(Msg
 	if !ok || runCount(side, hi) != n {
 		return 0, errSideRun
 	}
-	return runBound(side, lo, hi, n, key, false, check)
+	return runBound(side, lo, hi, n, key, check)
 }
 
 // SidecarRead returns the newest sidecar message for key. The in-page
@@ -957,6 +1191,110 @@ func SidecarRead(c *Config, side []byte, key []byte) (Msg, bool, error) {
 	return m, found, nil
 }
 
+// ArmSidecar moves an unlinked buffered branch's non-empty in-page run
+// directly into an empty typed sidecar page in O(K), links the sidecar
+// at id, and places m into the newly linked 8-byte-narrower in-page
+// window while keeping any armed fence intact and widened over m.Key.
+// False — leaving both page and side unmutated — when preconditions or
+// capacity checks fail.
+func (l BranchBuffered) ArmSidecar(c *Config, page []byte, side []byte, id UnitID, sc *Scratch, m Msg) (bool, error) {
+	if !owns(page, l.Type()) || linked(page) {
+		return false, nil
+	}
+	if !owns(side, PageBufferSidecar) {
+		return false, nil
+	}
+	sideLo, sideHi, ok, err := sidecarRun(c, side)
+	if !ok || err != nil {
+		return false, err
+	}
+	sideCnt, sideBytes := runMeta(side, sideHi)
+	if !runMetaOK(sideLo, sideHi, sideCnt, sideBytes) {
+		return false, errSideRun
+	}
+	if sideCnt != 0 {
+		return false, nil
+	}
+	if SidecarNext(side) != 0 {
+		return false, nil
+	}
+	g, ok, err := bufWindow(c, page)
+	if !ok || err != nil {
+		return false, err
+	}
+	inCnt, inBytes := runMeta(page, g.hi)
+	if !runMetaOK(g.lo, g.hi, inCnt, inBytes) {
+		return false, errBufRun
+	}
+	if inCnt == 0 {
+		return false, nil
+	}
+	linkedHi := g.hi - 8
+	if g.lo+msgSize(m) > linkedHi-4-2 {
+		return false, nil
+	}
+	if sideLo+inBytes > sideHi-4-2*inCnt {
+		return false, nil
+	}
+	var actualBytes int
+	sc.msgs, actualBytes, ok = collectRunBytes(sc.msgBuf(max(inCnt, pageMsgCap(c))), page, g.lo, g.hi)
+	if !ok || actualBytes != inBytes {
+		return false, errBufRun
+	}
+	// Stage m into sc.tmp before mutating side or page so m.Key and m.Val
+	// safely borrow from either page or side inside a write transaction.
+	sc.ensure(c)
+	nMsg := putMsg(sc.tmp, m)
+	stagedKey := sc.tmp[5 : 5+len(m.Key)]
+	runBuildSorted(side, sideLo, sideHi, sc.msgs[:inCnt])
+	page[1] |= flagBufferSidecar | flagSubtreeBuffered
+	le.PutUint64(page[linkedHi:], uint64(id))
+	runWriteSingleStaged(page, g.lo, linkedHi, sc.tmp[:nMsg])
+	if g.fenced {
+		fenceWiden(page, g.fenceOff(), stagedKey)
+	}
+	widenSuffixBoundsKey(c, page, stagedKey)
+	return true, nil
+}
+
+func (l BranchBuffered) checkSpill(c *Config, page, side []byte, m Msg) (g bufGeom, sideLo, sideHi, inCnt, inBytes, sideCnt, sideBytes int, ok bool, err error) {
+	if !owns(page, l.Type()) || !linked(page) {
+		return bufGeom{}, 0, 0, 0, 0, 0, 0, false, nil
+	}
+	sideLo, sideHi, ok, err = sidecarRun(c, side)
+	if !ok || err != nil {
+		return bufGeom{}, 0, 0, 0, 0, 0, 0, false, err
+	}
+	g, ok, err = bufWindow(c, page)
+	if !ok || err != nil {
+		return bufGeom{}, 0, 0, 0, 0, 0, 0, false, err
+	}
+	inCnt, inBytes = runMeta(page, g.hi)
+	if !runMetaOK(g.lo, g.hi, inCnt, inBytes) {
+		return bufGeom{}, 0, 0, 0, 0, 0, 0, false, errBufRun
+	}
+	sideCnt, sideBytes = runMeta(side, sideHi)
+	if !runMetaOK(sideLo, sideHi, sideCnt, sideBytes) {
+		return bufGeom{}, 0, 0, 0, 0, 0, 0, false, errSideRun
+	}
+	// The retry after the merge appends into an EMPTY in-page run; if
+	// even that cannot hold m, refuse before mutating anything.
+	if g.lo+msgSize(m) > g.hi-4-2 {
+		return bufGeom{}, 0, 0, 0, 0, 0, 0, false, nil
+	}
+	if sideLo+sideBytes+inBytes > sideHi-4-2*(sideCnt+inCnt) {
+		return bufGeom{}, 0, 0, 0, 0, 0, 0, false, nil
+	}
+	return g, sideLo, sideHi, inCnt, inBytes, sideCnt, sideBytes, true, nil
+}
+
+// CanSpill reports in O(1) from run headers whether SpillMessage can fit
+// page's in-page run into side and m into page's emptied window.
+func (l BranchBuffered) CanSpill(c *Config, page []byte, side []byte, m Msg) (bool, error) {
+	_, _, _, _, _, _, _, ok, err := l.checkSpill(c, page, side, m)
+	return ok, err
+}
+
 // SpillMessage is the append fallback when the in-page run is full: the
 // whole in-page run merges into the sidecar run (older-side-first on
 // equal keys, preserving global arrival order), then m lands in the
@@ -964,92 +1302,98 @@ func SidecarRead(c *Config, side []byte, key []byte) (Msg, bool, error) {
 // cannot absorb the spill or m alone cannot fit the empty in-page
 // window: a drain is required.
 func (l BranchBuffered) SpillMessage(c *Config, page []byte, side []byte, sc *Scratch, m Msg) (bool, error) {
-	if !owns(page, l.Type()) || !linked(page) {
-		return false, nil
-	}
-	sideLo, sideHi, ok, err := sidecarRun(c, side)
+	g, sideLo, sideHi, inCnt, inBytes, sideCnt, sideBytes, ok, err := l.checkSpill(c, page, side, m)
 	if !ok || err != nil {
 		return false, err
 	}
-	g, ok, err := bufWindow(c, page)
-	if !ok || err != nil {
-		return false, err
+	msgCap := max(sideCnt+inCnt, pageMsgCap(c))
+	if sideCnt == 0 {
+		var actualIn int
+		sc.msgs, actualIn, ok = collectRunBytes(sc.msgBuf(msgCap), page, g.lo, g.hi)
+		if !ok || actualIn != inBytes {
+			return false, errBufRun
+		}
+		sc.ensure(c)
+		nMsg := putMsg(sc.tmp, m)
+		stagedKey := sc.tmp[5 : 5+len(m.Key)]
+		runBuildSorted(side, sideLo, sideHi, sc.msgs[:inCnt])
+		runWriteSingleStaged(page, g.lo, g.hi, sc.tmp[:nMsg])
+		page[1] |= flagSubtreeBuffered
+		if g.fenced {
+			fenceWiden(page, g.fenceOff(), stagedKey)
+		}
+		widenSuffixBoundsKey(c, page, stagedKey)
+		return true, nil
 	}
-	// The retry after the merge appends into an EMPTY in-page run; if
-	// even that cannot hold m, refuse before mutating anything.
-	if g.lo+msgSize(m) > g.hi-4-2 {
-		return false, nil
-	}
-	inCnt, inBytes := runMeta(page, g.hi)
-	sideCnt, sideBytes := runMeta(side, sideHi)
-	if sideLo+sideBytes+inBytes > sideHi-4-2*(sideCnt+inCnt) {
-		return false, nil // sidecar cannot absorb the spill: drain required
-	}
-	// Collect both runs as views, then detach the sidecar's: its
-	// rebuild below overwrites the bytes those views borrow. The
-	// in-page run stays borrowed — the page is written only after the
-	// rebuild has consumed every view (its reset and the appended
-	// message come last), an ordering the borrow depends on. Both
-	// capacities are known up front — the sidecar's used bytes bound
-	// the arena, the counts the message slice — so a warm scratch
-	// spills without allocating.
-	if cap(sc.arena) < sideBytes {
-		sc.arena = make([]byte, 0, sideBytes)
+	// Collect both runs as views, verifying their summed byte counts
+	// match the trailers before touching either page, stage m into
+	// sc.tmp while page and side are untouched, then detach the
+	// sidecar's views into sc.arena and rebuild side in one pass.
+	arenaCap := max(sideBytes, pageArenaCap(c))
+	if cap(sc.arena) < arenaCap {
+		sc.arena = make([]byte, 0, arenaCap)
 	}
 	sc.arena = sc.arena[:0]
-	sc.msgs, ok = collectRun(sc.msgBuf(sideCnt+inCnt), side, sideLo, sideHi)
-	if !ok {
+	var actualSide, actualIn int
+	sc.msgs, actualSide, ok = collectRunBytes(sc.msgBuf(msgCap), side, sideLo, sideHi)
+	if !ok || actualSide != sideBytes {
 		return false, errSideRun
 	}
-	sc.msgs, ok = collectRun(sc.msgs, page, g.lo, g.hi)
-	if !ok {
+	sc.msgs, actualIn, ok = collectRunBytes(sc.msgs, page, g.lo, g.hi)
+	if !ok || actualIn != inBytes {
 		return false, errBufRun
 	}
+	sc.ensure(c)
+	nMsg := putMsg(sc.tmp, m)
+	stagedKey := sc.tmp[5 : 5+len(m.Key)]
 	sc.arena = detachMsgs(sc.msgs[:sideCnt], sc.arena)
-	runReset(side, sideHi)
-	sc.merged = MergeMsgs(sc.mergedBuf(sideCnt+inCnt), sc.msgs[:sideCnt], sc.msgs[sideCnt:])
-	for _, next := range sc.merged {
-		if !runAppendTail(side, sideLo, sideHi, next) {
-			panic("node: spill merge overflow despite capacity check")
-		}
-	}
+	sc.merged = MergeMsgs(sc.mergedBuf(msgCap), sc.msgs[:sideCnt], sc.msgs[sideCnt:])
+	runBuildSorted(side, sideLo, sideHi, sc.merged)
 	// Not initBuffer: the fence deliberately stays armed — the buffer
 	// as a whole (in-page run plus sidecar) has not emptied. Widening
 	// the surviving band over m.Key below is conservative-correct and
 	// cheaper than reset-then-rearm.
-	runReset(page, g.hi)
-	if !runAppend(page, g.lo, g.hi, m) {
-		panic("node: append to emptied in-page run failed despite fit check")
-	}
+	runWriteSingleStaged(page, g.lo, g.hi, sc.tmp[:nMsg])
 	page[1] |= flagSubtreeBuffered
 	if g.fenced {
-		fenceWiden(page, g.fenceOff(), m.Key)
+		fenceWiden(page, g.fenceOff(), stagedKey)
 	}
-	widenSuffixBoundsKey(c, page, m.Key)
+	widenSuffixBoundsKey(c, page, stagedKey)
 	return true, nil
 }
 
 // MergeMsgs appends to dst the two sorted runs in key order, the
 // older run's message first on equal keys so arrival order survives
 // the merge — the one ordered merge behind the spill (the in-page
-// run into the sidecar) and the merged run over a sidecar chain
-// (folded run by run). Slice form on measurement: an accessor-closure
-// form cost the spill-and-drain cycle 7% (three indirect calls per
-// message); this one is direct indexing and one pass over the merged
-// order.
+// run into the sidecar) and the merged run over a sidecar chain.
 func MergeMsgs(dst, older, newer []Msg) []Msg {
-	i, j := 0, 0
+	base := len(dst)
+	total := len(older) + len(newer)
+	if cap(dst)-base < total {
+		grown := make([]Msg, base+total)
+		copy(grown, dst)
+		dst = grown
+	} else {
+		dst = dst[:base+total]
+	}
+	out := dst[base : base+total]
+	i, j, k := 0, 0, 0
 	for i < len(older) && j < len(newer) {
 		if bytes.Compare(older[i].Key, newer[j].Key) <= 0 {
-			dst = append(dst, older[i])
+			out[k] = older[i]
 			i++
 		} else {
-			dst = append(dst, newer[j])
+			out[k] = newer[j]
 			j++
 		}
+		k++
 	}
-	dst = append(dst, older[i:]...)
-	return append(dst, newer[j:]...)
+	if i < len(older) {
+		copy(out[k:], older[i:])
+	} else {
+		copy(out[k:], newer[j:])
+	}
+	return dst
 }
 
 // InsertSep splices s in under the buffered-splice contract — the page

@@ -73,6 +73,9 @@ func readEverything(c *Config, page, side []byte) {
 			b.DescendIdx(c, page, k, tc)
 		}
 		b.Ptr0(c, page)
+		for _, ci := range []int{-1, 0, 1, b.SepCount(c, page), b.SepCount(c, page) + 1} {
+			b.ChildAt(c, page, ci)
+		}
 		for _, i := range []int{0, 1, b.SepCount(c, page) - 1, 5} {
 			b.SepAt(c, page, i, &kb)
 		}
@@ -88,6 +91,9 @@ func readEverything(c *Config, page, side []byte) {
 			}
 			for _, k := range probes {
 				bb.BufferRead(c, page, k)
+				bb.BufferReadFence(c, page, k)
+				bb.BufferLowerBound(c, page, n, k, nil)
+				bb.CanSpill(c, page, side, Msg{Op: 1, Key: k, Val: []byte("v")})
 			}
 			bb.Sidecar(c, page)
 			var sc Scratch

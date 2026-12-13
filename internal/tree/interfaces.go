@@ -79,6 +79,9 @@ type Branch interface {
 	// consumed. ps is sorted and unique; ptr0 is the child for keys
 	// below the first separator.
 	Build(c *node.Config, page []byte, ps []node.Sep, ptr0 node.UnitID) int
+	// Fit is Build's dry run: how many of ps fit one page by the same
+	// physical sizing, no page written.
+	Fit(c *node.Config, ps []node.Sep) int
 	// Descend returns the child covering key: the pointer of the last
 	// separator <= key, or ptr0 when key precedes them all. tc resolves
 	// ties through overflow separators' resident bytes.
@@ -92,6 +95,10 @@ type Branch interface {
 	Ptr0(c *node.Config, page []byte) node.UnitID
 	// SepCount is the separator count (children = SepCount + 1).
 	SepCount(c *node.Config, page []byte) int
+	// ChildAt returns child pointer ci in [0, SepCount] (0 = Ptr0,
+	// ci > 0 = separator ci-1's right child) after verifying the page
+	// directory and cell/span bounds, without materializing separator keys.
+	ChildAt(c *node.Config, page []byte, ci int) (node.UnitID, error)
 	// SepAt returns separator i without decoding its neighbours —
 	// DecodeAll's per-index contract (borrowed views, kb assembly for
 	// prefix-shared layouts, resident bytes plus reference for
@@ -140,6 +147,9 @@ type BufferedBranch interface {
 	Branch
 	// BuildPacked fills a branch subject to the message buffer target.
 	BuildPacked(c *node.Config, page []byte, ps []node.Sep, ptr0 node.UnitID) int
+	// FitPacked is BuildPacked's dry run: how many of ps fit one page
+	// subject to the message buffer target, no page written.
+	FitPacked(c *node.Config, ps []node.Sep) int
 	// AppendMessage buffers m; false means it does not fit (the tree
 	// drains, then retries).
 	AppendMessage(c *node.Config, page []byte, m node.Msg) (bool, error)
@@ -148,6 +158,10 @@ type BufferedBranch interface {
 	// BufferAt returns message i in key order, arrival-stable within a
 	// key — read-only.
 	BufferAt(c *node.Config, page []byte, i int) (node.Msg, error)
+	// BufferLowerBound finds the first in-page buffered message at or
+	// above key (n if none), verifying the cursor's saved count and
+	// checking each probe with check when non-nil.
+	BufferLowerBound(c *node.Config, page []byte, n int, key []byte, check func(node.Msg) error) (int, error)
 	// MergedRun returns the in-page run merged with the resolved
 	// sidecar chain's runs (chain newest-first) in key order, older
 	// runs' entries first on equal keys, as views into the pages —
@@ -157,6 +171,9 @@ type BufferedBranch interface {
 	MergedRun(c *node.Config, page []byte, chain []node.ChainPage, sc *node.Scratch, dst []node.Msg) ([]node.Msg, error)
 	// BufferRead returns the newest in-page message for key.
 	BufferRead(c *node.Config, page []byte, key []byte) (node.Msg, bool, error)
+	// BufferReadFence is BufferRead additionally reporting whether key
+	// was excluded by an armed branch prefix fence.
+	BufferReadFence(c *node.Config, page []byte, key []byte) (m node.Msg, found, fenceSkipped bool, err error)
 	// Sidecar reports a linked sidecar overflow page, holding a run
 	// strictly older than the in-page one.
 	Sidecar(c *node.Config, page []byte) (node.UnitID, bool, error)
@@ -166,6 +183,14 @@ type BufferedBranch interface {
 	// SetSidecar links an empty typed sidecar page to a page with an
 	// empty buffer; false leaves both unchanged.
 	SetSidecar(c *node.Config, page []byte, side []byte, id node.UnitID) (bool, error)
+	// ArmSidecar moves an unlinked page's non-empty in-page run directly
+	// into an empty typed sidecar page, links the sidecar at id, and
+	// places m in the newly linked empty in-page window; false leaves
+	// both unchanged.
+	ArmSidecar(c *node.Config, page []byte, side []byte, id node.UnitID, sc *node.Scratch, m node.Msg) (bool, error)
+	// CanSpill reports in O(1) from run headers whether SpillMessage can
+	// fit page's in-page run into side and m into page's emptied window.
+	CanSpill(c *node.Config, page []byte, side []byte, m node.Msg) (bool, error)
 	// RelinkSidecar updates the linked sidecar's id in place — the
 	// COW shadow of a sidecar changes its id, not its contents.
 	RelinkSidecar(c *node.Config, page []byte, id node.UnitID) (bool, error)

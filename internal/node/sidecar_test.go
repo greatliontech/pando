@@ -411,18 +411,17 @@ func TestSidecarLinkGuardsRefuseForeign(t *testing.T) {
 	}
 }
 
-// TestRunAppendTailKeepsRunOrder: the tail append writes a stream in
-// run order without a rank search — and still enforces the order at
-// the write: a key below the run's last panics as a caller fault, an
-// equal key lands after its equals (arrival order), the run's bytes
-// equal the searched append's for the anchor stream and for seeded
-// random sorted streams with duplicates, and both appends refuse at
-// the same capacity edge — a message sized to the last free byte
-// lands, one byte more is refused with the run untouched.
-func TestRunAppendTailKeepsRunOrder(t *testing.T) {
+// TestRunBuildSortedMatchesSearchedAppend pins runBuildSorted — the
+// single-pass sidecar run writer used by ArmSidecar and SpillMessage —
+// against incremental runAppend: an equal key lands after its equals
+// (arrival order), the run's bytes equal the searched append's for the
+// anchor stream and for seeded random sorted streams with duplicates,
+// and runBuildSorted's capacity formula matches runAppend at the exact
+// last-free-byte edge.
+func TestRunBuildSortedMatchesSearchedAppend(t *testing.T) {
 	cfg := sidecarConfig(false)
 	lo, hi := sidecarRunLo, cfg.contentEnd()
-	tail, searched := newEmptySidecar(cfg), newEmptySidecar(cfg)
+	built, searched := newEmptySidecar(cfg), newEmptySidecar(cfg)
 	stream := []Msg{
 		{Op: 1, Key: []byte("a"), Val: []byte("1")},
 		{Op: 1, Key: []byte("b"), Val: []byte("2")},
@@ -430,72 +429,63 @@ func TestRunAppendTailKeepsRunOrder(t *testing.T) {
 		{Op: 1, Key: []byte("c"), Val: []byte("4")},
 	}
 	for _, m := range stream {
-		if !runAppendTail(tail, lo, hi, m) || !runAppend(searched, lo, hi, m) {
+		if !runAppend(searched, lo, hi, m) {
 			t.Fatalf("append of %q refused", m.Key)
 		}
 	}
-	if !bytes.Equal(tail, searched) {
-		t.Fatal("the tail append built a different run than the searched append")
+	runBuildSorted(built, lo, hi, stream)
+	if !bytes.Equal(built, searched) {
+		t.Fatal("runBuildSorted built a different run than searched runAppend")
 	}
-	if m, ok, sound := runSearch(tail, lo, hi, []byte("b")); !sound || !ok || string(m.Val) != "3" {
+	if m, ok, sound := runSearch(built, lo, hi, []byte("b")); !sound || !ok || string(m.Val) != "3" {
 		t.Fatalf("newest for b = (%q, %v), want (3, true)", m.Val, ok)
-	}
-	mustPanic(t, "tail append below the run's last key", func() {
-		runAppendTail(tail, lo, hi, Msg{Op: 1, Key: []byte("bb"), Val: []byte("5")})
-	})
-	if runCount(tail, hi) != 4 {
-		t.Fatalf("count %d after the refused append, want 4", runCount(tail, hi))
 	}
 	// Seeded random sorted streams with duplicates: byte-equal runs.
 	for seed := uint64(1); seed <= 8; seed++ {
 		r := rnd(seed)
-		tail, searched := newEmptySidecar(cfg), newEmptySidecar(cfg)
+		built, searched := newEmptySidecar(cfg), newEmptySidecar(cfg)
+		var fitting []Msg
 		key := 0
 		for i := 0; i < 200; i++ {
 			if r.IntN(3) != 0 {
 				key += 1 + r.IntN(3)
 			}
 			m := Msg{Op: byte(1 + r.IntN(2)), Key: []byte(fmt.Sprintf("k%05d", key)), Val: bytes.Repeat([]byte{byte(i)}, r.IntN(24))}
-			ta, sa := runAppendTail(tail, lo, hi, m), runAppend(searched, lo, hi, m)
-			if ta != sa {
-				t.Fatalf("seed %d, message %d: tail append %v, searched append %v", seed, i, ta, sa)
+			if runAppend(searched, lo, hi, m) {
+				fitting = append(fitting, m)
 			}
 		}
-		if !bytes.Equal(tail, searched) {
+		runBuildSorted(built, lo, hi, fitting)
+		if !bytes.Equal(built, searched) {
 			t.Fatalf("seed %d: the runs differ", seed)
 		}
 	}
 	// The capacity edge: fill with fixed messages until refusal, then
-	// a message sized to the last free byte lands and one byte more
-	// does not, on both appends alike, the run untouched by a refusal.
-	tail, searched = newEmptySidecar(cfg), newEmptySidecar(cfg)
+	// a message sized to the last free byte fits both runAppend and
+	// runBuildSorted, and one byte more fits neither.
+	searched = newEmptySidecar(cfg)
 	fill := Msg{Op: 1, Key: []byte("k"), Val: bytes.Repeat([]byte{0x5a}, 40)}
-	for runAppendTail(tail, lo, hi, fill) {
-		if !runAppend(searched, lo, hi, fill) {
-			t.Fatal("the searched append refused where the tail append landed")
-		}
+	var fitting []Msg
+	for runAppend(searched, lo, hi, fill) {
+		fitting = append(fitting, fill)
 	}
-	if runAppend(searched, lo, hi, fill) {
-		t.Fatal("the searched append landed where the tail append refused")
-	}
-	cnt, used := runMeta(tail, hi)
+	cnt, used := runMeta(searched, hi)
 	room := (hi - 4 - 2*(cnt+1)) - (lo + used)
 	if room < msgSize(Msg{Key: []byte("k")}) {
 		t.Fatalf("test premise broken: %d bytes of room cannot hold a message", room)
 	}
 	exact := Msg{Op: 1, Key: []byte("k"), Val: make([]byte, room-msgSize(Msg{Key: []byte("k")}))}
 	over := Msg{Op: 1, Key: []byte("k"), Val: append(bytes.Clone(exact.Val), 0)}
-	snap := bytes.Clone(tail)
-	if runAppendTail(tail, lo, hi, over) || runAppend(searched, lo, hi, over) {
-		t.Fatal("a message one byte past the room landed")
+	if lo+used+msgSize(over) <= hi-4-2*(cnt+1) || runAppend(searched, lo, hi, over) {
+		t.Fatal("a message one byte past the room fitted")
 	}
-	if !bytes.Equal(tail, snap) {
-		t.Fatal("the refused append touched the run")
-	}
-	if !runAppendTail(tail, lo, hi, exact) || !runAppend(searched, lo, hi, exact) {
+	if lo+used+msgSize(exact) > hi-4-2*(cnt+1) || !runAppend(searched, lo, hi, exact) {
 		t.Fatal("the message sized to the last free byte was refused")
 	}
-	if !bytes.Equal(tail, searched) {
+	fitting = append(fitting, exact)
+	built = newEmptySidecar(cfg)
+	runBuildSorted(built, lo, hi, fitting)
+	if !bytes.Equal(built, searched) {
 		t.Fatal("the runs differ at the capacity edge")
 	}
 }

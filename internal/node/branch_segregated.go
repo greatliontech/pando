@@ -82,8 +82,9 @@ func segbDirAt(c *Config, page []byte, headStride int) (n, p, dirBase, hb, heapE
 // span is not ordered, overruns the heap, or is marked with a malformed
 // resident cut or extent length.
 func segbSpanAt(c *Config, page []byte, dirBase, i, p, headStride, hb, heapEnd int) (off, end int, ovf, ok bool) {
-	off, ovf = segbSlotAt(page, dirBase, i)
-	end, _ = segbSlotAt(page, dirBase, i+1)
+	pair := le.Uint32(page[dirBase+2*i:])
+	off, ovf = int(pair)&0x7fff, pair&ovfMark != 0
+	end = int(pair>>16) & 0x7fff
 	if off > end || end > heapEnd {
 		return 0, 0, false, false
 	}
@@ -98,6 +99,12 @@ func segbSpanAt(c *Config, page []byte, dirBase, i, p, headStride, hb, heapEnd i
 		}
 	}
 	return off, end, ovf, true
+}
+
+// Fit is Build's dry run: how many of ps fit one page, no page written.
+func (l BranchSegregated) Fit(c *Config, ps []Sep) int {
+	fit, _ := segbFit(c, ps, head4Size, 0)
+	return fit
 }
 
 // Build fills page from sorted separators and returns how many fit:
@@ -153,42 +160,45 @@ func segbPtrBase(ce, p, n int) int {
 	return ce - p - 8*n
 }
 
-// segbBuildInto is the segregated build body, shared with the buffered
-// variant (headStride == head4Size on 0x04, 0 on 0x05).
-func segbBuildInto(c *Config, page []byte, ps []Sep, p0 UnitID, typ byte, headStride, reserve int) int {
-	clear(page[:headerSize])
-	if c.SuffixWidth > 0 {
-		resetSuffixBounds(page)
-	}
+// segbFit computes the largest front fill of ps that fits a segregated-family
+// branch page and its resulting shared prefix length p, clamping overflow lcp
+// comparisons to <= inlineT - headStride without writing any page bytes.
+func segbFit(c *Config, ps []Sep, headStride, reserve int) (fit, p int) {
 	ce := c.contentEnd()
 	bs := branchStart(c)
 	inlineT := c.inlineT()
-	// The fill grows one separator at a time: each step takes the
-	// fill's own prefix (the ends' common prefix of a sorted fill —
-	// never longer than the last fill's, so it is measured within it —
-	// clamped to the resident length once an overflow separator is
-	// in), charges every earlier span the bytes that prefix shed, adds
-	// the new span, and stops at the first fill that does not fit —
-	// the largest that does, by the monotonicity above. base is the
-	// fill's span bytes under an empty prefix; the heap is base less
-	// the prefix per span. A fill below two separators stores none.
-	fit, p, base, ovf, ovfCap := 0, 0, 0, false, max(0, inlineT-headStride)
+	base, ovf, ovfCap := 0, false, max(0, inlineT-headStride)
+	var firstKey []byte
+	if len(ps) > 0 {
+		firstKey = ps[0].Key
+		if ps[0].KeyExt != nil && len(firstKey) > inlineT {
+			firstKey = firstKey[:inlineT]
+		}
+	}
 	for k := 1; k <= len(ps); k++ {
 		s := ps[k-1]
+		sk := s.Key
 		if s.KeyExt != nil {
+			if len(sk) > inlineT {
+				sk = sk[:inlineT]
+			}
 			ovf = true
-			ovfCap = min(ovfCap, max(0, min(len(s.Key), inlineT)-headStride))
+			ovfCap = min(ovfCap, max(0, len(sk)-headStride))
 		}
 		np := 0
 		if k == 2 {
-			np = lcp(ps[0].Key, s.Key)
-			if ovf {
-				np = min(np, ovfCap)
+			a := firstKey
+			if ovf && len(a) > ovfCap {
+				a = a[:ovfCap]
 			}
+			np = lcp(a, sk)
 		} else if k > 2 && p > 0 {
-			np = lcp(ps[0].Key[:p], s.Key)
-			if ovf {
-				np = min(np, ovfCap)
+			lim := p
+			if ovf && lim > ovfCap {
+				lim = ovfCap
+			}
+			if lim > 0 {
+				np = lcp(firstKey[:lim], sk)
 			}
 		}
 		nb := base + segbSpanLen(inlineT, s, 0)
@@ -199,6 +209,20 @@ func segbBuildInto(c *Config, page []byte, ps []Sep, p0 UnitID, typ byte, headSt
 		}
 		fit, p, base = k, np, nb
 	}
+	return fit, p
+}
+
+// segbBuildInto is the segregated build body, shared with the buffered
+// variant (headStride == head4Size on 0x04, 0 on 0x05).
+func segbBuildInto(c *Config, page []byte, ps []Sep, p0 UnitID, typ byte, headStride, reserve int) int {
+	clear(page[:headerSize])
+	if c.SuffixWidth > 0 {
+		resetSuffixBounds(page)
+	}
+	ce := c.contentEnd()
+	bs := branchStart(c)
+	inlineT := c.inlineT()
+	fit, p := segbFit(c, ps, headStride, reserve)
 	if p > 0 {
 		copy(page[ce-p:ce], ps[0].Key[:p])
 	}
@@ -272,13 +296,13 @@ func segbHasMarked(page []byte, dirBase, n int) bool {
 // key's bytes past the resident cut. ok=false when the span does not
 // lie inside the heap or carries a malformed overflow cut.
 func segbCmpAt(c *Config, page []byte, dirBase, i, p, headStride, hb, heapEnd int, t []byte, tc TailCompare) (int, bool) {
-	raw := int(le.Uint16(page[dirBase+2*i:]))
-	off, ovf := raw&^ovfMark, raw&ovfMark != 0
-	end := int(le.Uint16(page[dirBase+2*i+2:])) &^ ovfMark
+	pair := le.Uint32(page[dirBase+2*i:])
+	off := int(pair) & 0x7fff
+	end := int(pair>>16) & 0x7fff
 	if off > end || end > heapEnd {
 		return 0, false
 	}
-	if !ovf {
+	if pair&ovfMark == 0 {
 		return bytes.Compare(page[hb+off:hb+end], t), true
 	}
 	if end-off < keyExtSize {
@@ -558,12 +582,35 @@ func segbInsertSepBody(c *Config, page []byte, want byte, s Sep, tc TailCompare,
 	if exact {
 		return false, nil
 	}
+	segbSpliceSep(page, bs, n, dirBase, hb, heapEnd, ptrBase, headStride, i, t, s.Ptr)
+	return true, nil
+}
+
+func segbSpliceSep(page []byte, bs, n, dirBase, hb, heapEnd, ptrBase, headStride, i int, t []byte, ptr UnitID) {
+	if len(t) > 256 {
+		segbSpliceSepLarge(page, bs, n, dirBase, hb, heapEnd, ptrBase, headStride, i, t, ptr)
+		return
+	}
+	var tStack [256]byte
+	copy(tStack[:len(t)], t)
+	segbSpliceSepStaged(page, bs, n, dirBase, hb, heapEnd, ptrBase, headStride, i, tStack[:len(t)], head4(t), ptr)
+}
+
+//go:noinline
+func segbSpliceSepLarge(page []byte, bs, n, dirBase, hb, heapEnd, ptrBase, headStride, i int, t []byte, ptr UnitID) {
+	var tStack [segbHeapMax]byte
+	copy(tStack[:len(t)], t)
+	segbSpliceSepStaged(page, bs, n, dirBase, hb, heapEnd, ptrBase, headStride, i, tStack[:len(t)], head4(t), ptr)
+}
+
+func segbSpliceSepStaged(page []byte, bs, n, dirBase, hb, heapEnd, ptrBase, headStride, i int, stagedT []byte, head uint32, ptr UnitID) {
+	sl := len(stagedT)
 	relOff := int(le.Uint16(page[dirBase+2*i:]))
 	growth := headStride + 2
 	// Heap shifts right by growth (optional 4B head + 2B offset slot).
 	copy(page[hb+growth+relOff+sl:hb+growth+heapEnd+sl], page[hb+relOff:hb+heapEnd])
 	copy(page[hb+growth:hb+growth+relOff], page[hb:hb+relOff])
-	copy(page[hb+growth+relOff:], t)
+	copy(page[hb+growth+relOff:], stagedT)
 	newDirBase := dirBase + headStride
 	copy(page[newDirBase+2*(i+1):newDirBase+2*(n+2)], page[dirBase+2*i:dirBase+2*(n+1)])
 	if headStride > 0 {
@@ -576,18 +623,53 @@ func segbInsertSepBody(c *Config, page []byte, want byte, s Sep, tc TailCompare,
 	}
 	if headStride > 0 {
 		copy(page[bs+head4Size*(i+1):bs+head4Size*(n+1)], page[bs+head4Size*i:bs+head4Size*n])
-		putHead4(page[bs+head4Size*i:], t)
+		le.PutUint32(page[bs+head4Size*i:], head)
 	}
 	// Pointer array: entries [0,i) slide down 8.
 	copy(page[ptrBase-8:ptrBase-8+8*i], page[ptrBase:ptrBase+8*i])
-	le.PutUint64(page[ptrBase-8+8*i:], uint64(s.Ptr))
+	le.PutUint64(page[ptrBase-8+8*i:], uint64(ptr))
 	le.PutUint16(page[2:], uint16(n+1))
 	le.PutUint16(page[6:], uint16(hb+growth+heapEnd+sl))
-	return true, nil
 }
 
 // SepCount is the separator count (children = SepCount + 1).
 func (BranchSegregated) SepCount(c *Config, page []byte) int { return pageCount(page) }
+
+// ChildAt returns child pointer ci in [0, SepCount] without materializing
+// separator keys.
+func (l BranchSegregated) ChildAt(c *Config, page []byte, ci int) (UnitID, error) {
+	return segbChildAt(c, page, ci, head4Size)
+}
+
+func segbChildAt(c *Config, page []byte, ci, headStride int) (UnitID, error) {
+	if len(page) < c.PageSize {
+		return 0, errSegbLayout
+	}
+	n, p, ce := pageCount(page), pagePrefix(page), c.contentEnd()
+	if n < 2 && p != 0 {
+		return 0, errSegbLayout
+	}
+	dirBase := branchStart(c) + headStride*n
+	hb, ptrBase := dirBase+2*(n+1), ce-p-8*n
+	if hb > ptrBase {
+		return 0, errSegbLayout
+	}
+	heapEnd, sentinelMarked := segbSlotAt(page, dirBase, n)
+	if sentinelMarked || hb+heapEnd > ptrBase || pageDataEnd(page) != hb+heapEnd {
+		return 0, errSegbLayout
+	}
+	if ci < 0 || ci > n {
+		return 0, errSegbIndex
+	}
+	if ci == 0 {
+		return ptr0(c, page), nil
+	}
+	i := ci - 1
+	if _, _, _, ok := segbSpanAt(c, page, dirBase, i, p, headStride, hb, heapEnd); !ok {
+		return 0, errSegbSpan
+	}
+	return UnitID(le.Uint64(page[ce-p-8*(n-i):])), nil
+}
 
 // SepAt returns separator i without decoding its neighbours: the key
 // materializes into kb when the page carries a shared prefix (the
@@ -620,9 +702,9 @@ func segbSepAt(c *Config, page []byte, i int, kb *[]byte, headStride int) (Sep, 
 	if i < 0 || i >= n {
 		return Sep{}, errSegbIndex
 	}
-	raw := int(le.Uint16(page[dirBase+2*i:]))
-	off, ovf := raw&^ovfMark, raw&ovfMark != 0
-	end := int(le.Uint16(page[dirBase+2*i+2:])) &^ ovfMark
+	pair := le.Uint32(page[dirBase+2*i:])
+	off, ovf := int(pair)&0x7fff, pair&ovfMark != 0
+	end := int(pair>>16) & 0x7fff
 	if off > end || end > heapEnd {
 		return Sep{}, errSegbSpan
 	}

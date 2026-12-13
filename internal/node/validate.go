@@ -594,7 +594,7 @@ func validateRunWithStarts(b []byte, lo, hi, cnt, used int, starts []byte, shape
 			return nil, nil, nil, shape
 		}
 		// The table walk is the sorted run (arrival-stable within a
-		// key): the spill's merge and tail append rely on it.
+		// key): the spill's merge and sorted run rebuild rely on it.
 		if cmp := bytes.Compare(m.Key, prev); cmp < 0 || cmp == 0 && off <= prevOff {
 			return nil, nil, nil, shape
 		}

@@ -47,10 +47,12 @@ const ovfMark = 0x8000
 type branch interface {
 	Type() byte
 	Build(c *Config, page []byte, ps []Sep, ptr0 UnitID) int
+	Fit(c *Config, ps []Sep) int
 	Descend(c *Config, page []byte, key []byte, tc TailCompare) (UnitID, error)
 	DescendIdx(c *Config, page []byte, key []byte, tc TailCompare) (int, UnitID, error)
 	Ptr0(c *Config, page []byte) UnitID
 	SepCount(c *Config, page []byte) int
+	ChildAt(c *Config, page []byte, ci int) (UnitID, error)
 	SepAt(c *Config, page []byte, i int, kb *[]byte) (Sep, error)
 	SetChild(c *Config, page []byte, idx int, child UnitID)
 	DecodeAll(c *Config, page []byte, kb *[]byte, sink func(s Sep)) error
