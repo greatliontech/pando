@@ -40,7 +40,18 @@ func (t *Tree) writeExtent(content []byte) node.UnitID {
 // the head's own is corruption, as is a foreign type byte or a failed
 // run digest or AEAD tag.
 func (t *Tree) extent(head node.UnitID, length uint64) ([]byte, error) {
-	verify := t.cfg.Checksums && !t.cfg.Encrypted && !t.r.RunVerified(head)
+	if t.hasReadEpoch && t.w != nil && t.readMaxEpoch < 2 {
+		followers, ok := node.ExtentFollowers(length)
+		if !ok {
+			if t.w.MaxAllocEpoch(head, 1) > t.readMaxEpoch {
+				return nil, t.verdict(head, errCommittedRefsWritable)
+			}
+			return nil, fmt.Errorf("%w: extent %d: a run of %d bytes is not readable", ErrCorrupt, head, length)
+		}
+		if t.w.MaxAllocEpoch(head, 1+followers) > t.readMaxEpoch {
+			return nil, t.verdict(head, errCommittedRefsWritable)
+		}
+	}
 	hb, err := t.headPage(head)
 	if err != nil {
 		return nil, err
@@ -52,7 +63,7 @@ func (t *Tree) extent(head node.UnitID, length uint64) ([]byte, error) {
 	if err != nil {
 		return nil, corruptRead(err)
 	}
-	if verify {
+	if t.cfg.Checksums && !t.cfg.Encrypted && !t.r.RunVerified(head) {
 		if err := node.VerifyRunDigest(hb, content); err != nil {
 			return nil, fmt.Errorf("extent %d: %w", head, err)
 		}
@@ -98,6 +109,9 @@ func (t *Tree) judgedExtent(head node.UnitID, length uint64) ([]byte, error) {
 func (t *Tree) keyTail(ref node.KeyExtentRef) ([]byte, error) {
 	tail, ok := t.keyExtContent(ref)
 	if !ok {
+		if t.hasReadEpoch && t.w != nil && t.readMaxEpoch < 2 && t.w.MaxAllocEpoch(ref.Page, 1) > t.readMaxEpoch {
+			return nil, t.verdict(ref.Page, errCommittedRefsWritable)
+		}
 		return nil, fmt.Errorf("%w: key extent %d: length %d at or below the inline threshold", ErrCorrupt, ref.Page, ref.Len)
 	}
 	return t.extent(ref.Page, tail)
@@ -145,6 +159,14 @@ func (t *Tree) tc(ref node.KeyExtentRef, keyTail []byte) int {
 func (t *Tree) retireExtent(freed node.ExtentRef) {
 	followers, ok := node.ExtentFollowers(freed.Len)
 	n := 1 + followers
+	if ok && t.hasRetireEpoch && t.w != nil && t.w.MaxAllocEpoch(freed.Page, n) > t.retireMaxEpoch {
+		units := 0
+		if t.skip != nil {
+			units = t.countUnretiredCommittedUnits(freed.Page, n, t.dropSeen)
+		}
+		t.refuseRun(freed.Page, units, t.verdict(freed.Page, errCommittedRefsWritable))
+		return
+	}
 	// The run is retired by a length two places agree on: the
 	// reference's and the head's. A reference rotted after its
 	// verification to a longer, still readable run would otherwise
@@ -155,7 +177,11 @@ func (t *Tree) retireExtent(freed node.ExtentRef) {
 	if !ok || !t.r.Readable(freed.Page, n) {
 		units := 0
 		if ok {
-			units = n
+			if t.skip != nil {
+				units = t.countUnretiredCommittedUnits(freed.Page, n, t.dropSeen)
+			} else {
+				units = n
+			}
 		}
 		t.refuseRun(freed.Page, units, fmt.Errorf("%w: extent %d: a run of %d bytes is not readable", ErrCorrupt, freed.Page, freed.Len))
 		return
@@ -168,11 +194,19 @@ func (t *Tree) retireExtent(freed node.ExtentRef) {
 	if !t.cfg.Checksums && !t.cfg.Encrypted {
 		hb, err := t.headPage(freed.Page)
 		if err != nil {
-			t.refuseRun(freed.Page, n, err)
+			units := n
+			if t.skip != nil {
+				units = t.countUnretiredCommittedUnits(freed.Page, n, t.dropSeen)
+			}
+			t.refuseRun(freed.Page, units, err)
 			return
 		}
 		if got := node.ExtentLen(hb); got != freed.Len {
-			t.refuseRun(freed.Page, n, fmt.Errorf("%w: extent %d length %d, the retiring reference says %d", ErrCorrupt, freed.Page, got, freed.Len))
+			units := n
+			if t.skip != nil {
+				units = t.countUnretiredCommittedUnits(freed.Page, n, t.dropSeen)
+			}
+			t.refuseRun(freed.Page, units, fmt.Errorf("%w: extent %d length %d, the retiring reference says %d", ErrCorrupt, freed.Page, got, freed.Len))
 			return
 		}
 	}

@@ -1,6 +1,7 @@
 package pando
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -433,7 +434,11 @@ func (tx *Tx) CreateTree(name string, cfg TreeConfig) (*Tree, error) {
 		return nil, fmt.Errorf("%w: %q", ErrTreeExists, name)
 	}
 	if _, ok, err := tx.reg().Get(tx.keyBytes(name)); err != nil {
-		return nil, translateErr(err)
+		err = translateErr(err)
+		if errors.Is(err, ErrCorrupt) {
+			tx.poison(err)
+		}
+		return nil, err
 	} else if ok && !tx.wasDropped(name) {
 		return nil, fmt.Errorf("%w: %q", ErrTreeExists, name)
 	}
@@ -506,6 +511,9 @@ func (tx *Tx) DropTree(name string) error {
 	}
 	h, err := tx.Tree(name)
 	if err != nil {
+		if errors.Is(err, ErrCorrupt) {
+			tx.poison(err)
+		}
 		return err
 	}
 	if err := h.t.Drop(); err != nil {
@@ -540,6 +548,9 @@ func (tx *Tx) DropTreeLenient(name string) (DropReport, error) {
 	}
 	h, err := tx.Tree(name)
 	if err != nil {
+		if errors.Is(err, ErrCorrupt) {
+			tx.poison(err)
+		}
 		return rep, err
 	}
 	err = h.t.DropLenient(func(id node.UnitID, units int, err error) {

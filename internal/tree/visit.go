@@ -97,6 +97,10 @@ func noopValExt(node.ExtentRef)    {}
 // recursion passes f's fields straight into the node-tier scans and
 // a walk costs no per-node adapter allocations.
 func (t *Tree) visit(id node.UnitID, depth int, f *visitFuncs) error {
+	return t.visitEpoch(id, depth, 2, f)
+}
+
+func (t *Tree) visitEpoch(id node.UnitID, depth int, parentEpoch uint8, f *visitFuncs) error {
 	if f.ctx != nil && f.ctx.Done() == nil {
 		f.ctx = nil
 	}
@@ -106,7 +110,7 @@ func (t *Tree) visit(id node.UnitID, depth int, f *visitFuncs) error {
 	if f.valExt == nil {
 		f.valExt = noopValExt
 	}
-	return t.visitRec(id, depth, f, false)
+	return t.visitRec(id, depth, f, false, parentEpoch)
 }
 
 // reportMalformed handles a page whose structure refused to parse — its
@@ -133,11 +137,15 @@ func (t *Tree) reportMalformed(id node.UnitID, depth int, f *visitFuncs, reporte
 	return v
 }
 
-func (t *Tree) visitSidecarChain(sid node.UnitID, judgedVerdict bool, f *visitFuncs) error {
+func (t *Tree) visitSidecarChain(owner, sid node.UnitID, judgedVerdict bool, parentEpoch uint8, f *visitFuncs) error {
 	hooks := chainHooks{
-		judge:      f.judge || judgedVerdict,
-		ctx:        f.ctx,
-		unreadable: f.unreadable,
+		owner:       owner,
+		judge:       f.judge || judgedVerdict,
+		checkEpoch:  f.judge && t.w != nil,
+		parentEpoch: parentEpoch,
+		ctx:         f.ctx,
+		unreadable:  f.unreadable,
+		malformed:   f.malformed,
 	}
 	var sideErr error
 	if f.judge {
@@ -178,7 +186,7 @@ func (t *Tree) visitSidecarChain(sid node.UnitID, judgedVerdict bool, f *visitFu
 	return sideErr
 }
 
-func (t *Tree) visitRec(id node.UnitID, depth int, f *visitFuncs, parentQuiescent bool) error {
+func (t *Tree) visitRec(id node.UnitID, depth int, f *visitFuncs, parentQuiescent bool, parentEpoch uint8) error {
 	if f.ctx != nil {
 		if err := f.ctx.Err(); err != nil {
 			return err
@@ -186,6 +194,17 @@ func (t *Tree) visitRec(id node.UnitID, depth int, f *visitFuncs, parentQuiescen
 	}
 	if depth > maxDepth {
 		return fmt.Errorf("%w: tree walk exceeded depth %d", ErrCorrupt, maxDepth)
+	}
+	thisEpoch := uint8(2)
+	if f.judge && t.w != nil {
+		hopEp, err := t.stepFrameEpoch(id, parentEpoch)
+		if err != nil {
+			if depth > 0 && f.unreadable != nil && f.unreadable(id, err) {
+				return nil
+			}
+			return err
+		}
+		thisEpoch = hopEp
 	}
 	var b []byte
 	var isLeaf bool
@@ -230,8 +249,11 @@ func (t *Tree) visitRec(id node.UnitID, depth int, f *visitFuncs, parentQuiescen
 				return nil
 			}
 		}
-		if err := t.leaf.ExtentRefs(&t.cfg, b, f.keyExt, f.valExt); err != nil {
-			if err := t.reportMalformed(id, depth, f, &reported, err); err != nil {
+		t.hasRetireEpoch, t.retireMaxEpoch = f.judge && t.w != nil && thisEpoch < 2, thisEpoch
+		extErr := t.leaf.ExtentRefs(&t.cfg, b, f.keyExt, f.valExt)
+		t.hasRetireEpoch = false
+		if extErr != nil {
+			if err := t.reportMalformed(id, depth, f, &reported, extErr); err != nil {
 				return err
 			}
 		} else {
@@ -299,13 +321,16 @@ func (t *Tree) visitRec(id node.UnitID, depth int, f *visitFuncs, parentQuiescen
 				if err := t.reportMalformed(id, depth, f, &reported, errSidecarUnitZero()); err != nil {
 					return err
 				}
-			} else if err := t.visitSidecarChain(sid, judgedVerdict, f); err != nil {
+			} else if err := t.visitSidecarChain(id, sid, judgedVerdict, thisEpoch, f); err != nil {
 				return err
 			}
 		}
 	}
-	if err := t.branch.SepExtentRefs(&t.cfg, b, f.keyExt); err != nil {
-		if err := t.reportMalformed(id, depth, f, &reported, err); err != nil {
+	t.hasRetireEpoch, t.retireMaxEpoch = f.judge && t.w != nil && thisEpoch < 2, thisEpoch
+	sepErr := t.branch.SepExtentRefs(&t.cfg, b, f.keyExt)
+	t.hasRetireEpoch = false
+	if sepErr != nil {
+		if err := t.reportMalformed(id, depth, f, &reported, sepErr); err != nil {
 			return err
 		}
 	}
@@ -329,7 +354,7 @@ func (t *Tree) visitRec(id node.UnitID, depth int, f *visitFuncs, parentQuiescen
 	kids := t.visitKids[depth]
 	childParentQuiescent := t.bb != nil && !node.SubtreeBuffered(b)
 	for _, kid := range kids {
-		if err := t.visitRec(kid, depth+1, f, childParentQuiescent); err != nil {
+		if err := t.visitRec(kid, depth+1, f, childParentQuiescent, thisEpoch); err != nil {
 			return err
 		}
 	}

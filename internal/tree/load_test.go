@@ -163,12 +163,14 @@ func TestReserveDeepDrain(t *testing.T) {
 	tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, 0, mp, nil)
 	oracle := make(map[string]string)
 	prefix := strings.Repeat("x", 180)
+	var beforeCascade uint64
 	for i := 0; i <= 303; i++ {
 		k := fmt.Sprintf("%s%04d", prefix, i)
 		size := 1500
 		if i == 303 {
 			mp.commitAll()
 			size = 5000
+			beforeCascade = tr.structGen
 		}
 		v := bytes.Repeat([]byte{byte(i)}, size)
 		if err := tr.Put([]byte(k), v); err != nil {
@@ -176,8 +178,8 @@ func TestReserveDeepDrain(t *testing.T) {
 		}
 		oracle[k] = string(v)
 	}
-	if tr.reinjects <= 64 {
-		t.Fatalf("only %d rounds, fixture missed the cascade", tr.reinjects)
+	if tr.structGen-beforeCascade <= 64 {
+		t.Fatalf("only %d structural events, fixture missed the cascade", tr.structGen-beforeCascade)
 	}
 	checkEnqueuePathsReleased(t, tr)
 	checkOracle(t, tr, oracle, rand.New(rand.NewPCG(123, 123)))
@@ -245,8 +247,9 @@ func TestReserveNestedTrigger(t *testing.T) {
 				t.Fatalf("delete: %v, %v", ok, err)
 			}
 			delete(oracle, key(14))
+			before := tr.structGen
 			put(15, 5000)
-			if tr.reinjects == 0 {
+			if tr.structGen == before {
 				t.Fatal("missed nested split")
 			}
 			checkOracle(t, tr, oracle, rand.New(rand.NewPCG(123, 123)))

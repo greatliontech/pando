@@ -148,6 +148,7 @@ func (p *Pager) openWindow(id node.UnitID, n int) ([]byte, error) {
 	if err := wv.WindowOpen(p.m, off, end-off); err != nil {
 		return nil, err
 	}
+	p.beginMapWrite()
 	return p.m[off:end], nil
 }
 

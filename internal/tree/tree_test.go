@@ -24,6 +24,8 @@ type memPager struct {
 	verifyErr map[node.UnitID]error       // injected digest failures
 	judgeErr  map[node.UnitID]error       // injected judge rejections (a frame rotted after its verification)
 	allocEnd  map[node.UnitID]node.UnitID // each unit -> its allocation's end (exclusive): the run-length bound
+	frameLen  map[node.UnitID]int         // head -> frameUnits (>0), multi-unit interior -> -1 (0-unit slice)
+	exempt    map[node.UnitID]struct{}    // overflow-extent follower units (never frame heads)
 
 	noWindows  bool // AllocWindowRun refuses: exercises the slab fallback
 	windowRuns int  // AllocWindowRun grants
@@ -32,6 +34,7 @@ type memPager struct {
 	freeChunks  [][]byte      // chunk buffers recycled across restore()
 	retiredList []node.UnitID // flat retire log in bench mode (mirrors Pager.retired)
 	allocEnds   []node.UnitID // dense id -> allocEnd for id < benchDenseLimit in bench mode
+	frameLens   []int         // dense id -> frameLen (>0 head, -1 interior, 0 raw) in bench mode
 }
 
 type memCheckpoint struct {
@@ -72,6 +75,8 @@ func newMemPager() *memPager {
 		runOK:     map[node.UnitID]bool{},
 		verifyErr: map[node.UnitID]error{},
 		allocEnd:  map[node.UnitID]node.UnitID{},
+		frameLen:  map[node.UnitID]int{},
+		exempt:    map[node.UnitID]struct{}{},
 	}
 }
 
@@ -92,6 +97,62 @@ func (m *memPager) allocEndOf(id node.UnitID) (node.UnitID, bool) {
 	return end, ok
 }
 
+func (m *memPager) frameLenOf(id node.UnitID) (int, bool) {
+	if m.bench && id < benchDenseLimit {
+		if int(id) < len(m.frameLens) && m.frameLens[id] != 0 {
+			if m.frameLens[id] < 0 {
+				return 0, true
+			}
+			return m.frameLens[id], true
+		}
+		return 0, false
+	}
+	fl, ok := m.frameLen[id]
+	if !ok {
+		return 0, false
+	}
+	if fl < 0 {
+		return 0, true
+	}
+	return fl, true
+}
+
+func (m *memPager) setFrameLen(id node.UnitID, fl int) {
+	if m.bench && id < benchDenseLimit {
+		if int(id) >= len(m.frameLens) {
+			grow := max(int(id)+1, max(4096, len(m.frameLens)*2))
+			nextLens := make([]int, min(grow, benchDenseLimit))
+			copy(nextLens, m.frameLens)
+			m.frameLens = nextLens
+		}
+		m.frameLens[id] = fl
+		return
+	}
+	m.frameLen[id] = fl
+}
+
+func (m *memPager) exemptOverlaps(first node.UnitID, n int) bool {
+	if n <= 0 || len(m.exempt) == 0 {
+		return false
+	}
+	rem := clampUnitSetRem(first, n)
+	last := first + node.UnitID(rem-1)
+	if rem <= uint64(len(m.exempt)) {
+		for i := uint64(0); i < rem; i++ {
+			if _, bad := m.exempt[first+node.UnitID(i)]; bad {
+				return true
+			}
+		}
+		return false
+	}
+	for id := range m.exempt {
+		if id >= first && id <= last {
+			return true
+		}
+	}
+	return false
+}
+
 func (m *memPager) save() memCheckpoint {
 	return memCheckpoint{next: m.next, committed: m.committed, chunks: len(m.chunks)}
 }
@@ -105,6 +166,9 @@ func (m *memPager) restore(cp memCheckpoint) {
 	if m.bench && cp.next < m.next && uint64(cp.next) < uint64(len(m.allocEnds)) {
 		clear(m.allocEnds[int(cp.next):int(min(uint64(m.next), uint64(len(m.allocEnds))))])
 	}
+	if m.bench && cp.next < m.next && uint64(cp.next) < uint64(len(m.frameLens)) {
+		clear(m.frameLens[int(cp.next):int(min(uint64(m.next), uint64(len(m.frameLens))))])
+	}
 	if !m.bench || m.next > benchDenseLimit {
 		start := cp.next
 		if m.bench && start < benchDenseLimit {
@@ -112,6 +176,18 @@ func (m *memPager) restore(cp memCheckpoint) {
 		}
 		for u := start; u < m.next; u++ {
 			delete(m.allocEnd, u)
+			delete(m.frameLen, u)
+		}
+	}
+	if len(m.exempt) > 0 && cp.next < m.next {
+		if cp.next == 1 {
+			clear(m.exempt)
+		} else {
+			for u := range m.exempt {
+				if u >= cp.next {
+					delete(m.exempt, u)
+				}
+			}
 		}
 	}
 	m.next = cp.next
@@ -168,6 +244,26 @@ func (m *memPager) Unit(id node.UnitID) []byte {
 }
 
 func (m *memPager) Readable(first node.UnitID, n int) bool {
+	if n <= 0 || first == 0 || first >= m.next || uint64(n) > uint64(m.next-first) {
+		return false
+	}
+	if _, isFollower := m.exempt[first]; isFollower {
+		return false
+	}
+	if fl, ok := m.frameLenOf(first); ok {
+		if fl == n {
+			return !m.exemptOverlaps(first, n) && m.slice(first, n) != nil
+		}
+		if fl == 1 && n > 1 {
+			end, ok := m.allocEndOf(first)
+			if !ok || first >= end || uint64(n) > uint64(end-first) {
+				return false
+			}
+			_, isExt := m.exempt[first+node.UnitID(n-1)]
+			return isExt && m.slice(first, n) != nil
+		}
+		return false
+	}
 	return m.Run(first, n) != nil
 }
 
@@ -175,11 +271,14 @@ func (m *memPager) Run(first node.UnitID, n int) []byte {
 	if n <= 0 || first == 0 || first >= m.next || uint64(n) > uint64(m.next-first) {
 		return nil
 	}
-	// The real pager's per-allocation bound (the dirty slice's clamped
-	// capacity): a run crossing its owning allocation's end is nil. A
-	// fake without this masks reads at the wrong run length — an
-	// extent head read at the node-frame length once hid exactly so.
-	if end, ok := m.allocEndOf(first); ok && (first >= end || uint64(n) > uint64(end-first)) {
+	if fl, ok := m.frameLenOf(first); ok {
+		if fl != n {
+			return nil
+		}
+	} else if end, ok := m.allocEndOf(first); ok && (first >= end || uint64(n) > uint64(end-first)) {
+		return nil
+	}
+	if m.exemptOverlaps(first, n) {
 		return nil
 	}
 	return m.slice(first, n)
@@ -221,7 +320,10 @@ func (m *memPager) ExtentBody(head node.UnitID, _ []byte, length uint64) ([]byte
 	if !ok {
 		return nil, fmt.Errorf("%w: extent %d: length %d past its run of 0 bytes", ErrCorrupt, head, length)
 	}
-	b := m.Run(head, 1+followers)
+	if !m.Readable(head, 1+followers) {
+		return nil, fmt.Errorf("%w: extent %d run unreadable", ErrCorrupt, head)
+	}
+	b := m.slice(head, 1+followers)
 	if b == nil {
 		return nil, fmt.Errorf("%w: extent %d run unreadable", ErrCorrupt, head)
 	}
@@ -249,8 +351,14 @@ func (m *memPager) ExtentBodyJudged(dst []byte, head node.UnitID, hb []byte, len
 }
 
 func (m *memPager) Verify(first node.UnitID, n int) error {
+	if fl, ok := m.frameLenOf(first); ok && fl != n {
+		return fmt.Errorf("verify of %d units at %d mismatches frame length %d", n, first, fl)
+	}
 	if end, ok := m.allocEndOf(first); ok && (n <= 0 || first >= end || uint64(n) > uint64(end-first)) {
 		return fmt.Errorf("verify of %d units at %d crosses the allocation ending at %d", n, first, end)
+	}
+	if m.exemptOverlaps(first, n) {
+		return fmt.Errorf("verify of %d units at %d overlaps overflow follower", n, first)
 	}
 	return m.verifyErr[first]
 }
@@ -259,10 +367,33 @@ func (m *memPager) Writable(id node.UnitID, n int) []byte {
 	if n <= 0 || id < m.committed || id >= m.next || uint64(n) > uint64(m.next-id) {
 		return nil
 	}
-	if end, ok := m.allocEndOf(id); ok && (id >= end || uint64(n) > uint64(end-id)) {
+	if fl, ok := m.frameLenOf(id); ok {
+		if fl != n {
+			return nil
+		}
+	} else if end, ok := m.allocEndOf(id); ok && (id >= end || uint64(n) > uint64(end-id)) {
+		return nil
+	}
+	if m.exemptOverlaps(id, n) {
 		return nil
 	}
 	return m.slice(id, n)
+}
+
+func (m *memPager) MaxAllocEpoch(first node.UnitID, n int) uint8 {
+	if n <= 0 {
+		return 0
+	}
+	lo := max(node.UnitID(1), m.committed)
+	if lo >= m.next {
+		return 0
+	}
+	rem := clampUnitSetRem(first, n)
+	last := first + node.UnitID(rem-1)
+	if first < m.next && last >= lo {
+		return 2
+	}
+	return 0
 }
 
 func (m *memPager) Shadow(id node.UnitID, n int) (node.UnitID, []byte, error) {
@@ -278,8 +409,35 @@ func (m *memPager) Shadow(id node.UnitID, n int) (node.UnitID, []byte, error) {
 	return nid, buf, nil
 }
 
+func (m *memPager) registerFrames(id node.UnitID, frames, frameUnits int) {
+	if frames <= 0 || frameUnits <= 0 {
+		return
+	}
+	for f := 0; f < frames; f++ {
+		fStart := id + node.UnitID(f*frameUnits)
+		fEnd := fStart + node.UnitID(frameUnits)
+		for i := 0; i < frameUnits; i++ {
+			u := fStart + node.UnitID(i)
+			end := fEnd
+			fl := frameUnits
+			if i > 0 {
+				end = u
+				fl = -1
+			}
+			if m.bench && u < benchDenseLimit {
+				m.allocEnds[u] = end
+			} else {
+				m.allocEnd[u] = end
+			}
+			m.setFrameLen(u, fl)
+		}
+	}
+}
+
 func (m *memPager) AllocFrames(frames, frameUnits int) (node.UnitID, []byte) {
-	return m.AllocRun(frames * frameUnits)
+	id, buf := m.AllocRun(frames * frameUnits)
+	m.registerFrames(id, frames, frameUnits)
+	return id, buf
 }
 
 func (m *memPager) AllocWindowFrames(frames, frameUnits int) (node.UnitID, []byte, bool) {
@@ -287,6 +445,7 @@ func (m *memPager) AllocWindowFrames(frames, frameUnits int) (node.UnitID, []byt
 		return 0, nil, false
 	}
 	id, buf := m.AllocRun(frames * frameUnits)
+	m.registerFrames(id, frames, frameUnits)
 	m.windowRuns++
 	return id, buf, true
 }
@@ -366,6 +525,10 @@ func (m *memPager) AllocRun(n int) (node.UnitID, []byte) {
 func (m *memPager) AllocExtent(contentLen uint64) (node.UnitID, []byte, []byte) {
 	pages := 1 + int((contentLen+memUnitSize-1)/memUnitSize)
 	id, buf := m.AllocRun(pages)
+	m.setFrameLen(id, 1)
+	for i := 1; i < pages; i++ {
+		m.exempt[id+node.UnitID(i)] = struct{}{}
+	}
 	return id, buf[:memUnitSize], buf[memUnitSize:]
 }
 

@@ -60,6 +60,7 @@ func (t *Tree) Load(next func() (key, val []byte, ok bool, err error)) error {
 	}
 	t.root = root
 	t.dirty = true
+	t.rootMaxEpoch = 2
 	return nil
 }
 

@@ -45,6 +45,8 @@ type mLevel struct {
 	curLow     []byte
 	curLowBuf  []byte
 	curLowSet  bool
+	quiescent  bool
+	epoch      uint8
 	nextLow    []byte
 	nextLowBuf []byte
 	page       []byte
@@ -87,12 +89,14 @@ type mergeCursor struct {
 	// re-seek. Sound for the cursor's life: any tree mutation
 	// invalidates the cursor permanently (gen check), so cached pages
 	// are immutable.
-	leafID   node.UnitID
-	leafPage []byte
-	seedPage []byte // transient one-shot root page seeded by Cursor.resolveBuffered
-	seedLeaf bool
-	grp      int // decoded restart group of leafPage
-	nGrps    int
+	leafID    node.UnitID
+	leafPage  []byte
+	seedPage  []byte // transient one-shot root page seeded by Cursor.resolveBuffered
+	seedLeaf  bool
+	leafEpoch uint8
+	seedEpoch uint8
+	grp       int // decoded restart group of leafPage
+	nGrps     int
 
 	key            []byte // current key, owned
 	val            []byte // borrowed value (nil when ve != nil)
@@ -120,8 +124,8 @@ func (m *mergeCursor) reset(t *Tree) {
 	m.ents = m.ents[:0]
 	m.earena = m.earena[:0]
 	m.li = 0
-	m.leafID, m.leafPage = 0, nil
-	m.seedPage, m.seedLeaf = nil, false
+	m.leafID, m.leafPage, m.leafEpoch = 0, nil, 0
+	m.seedPage, m.seedLeaf, m.seedEpoch = nil, false, 0
 	m.grp, m.nGrps = 0, 0
 	if m.key == nil {
 		m.key = []byte{} // non-nil: a valid empty key is never nil
@@ -142,8 +146,8 @@ func (m *mergeCursor) releasePages() {
 	m.truncate(0)
 	clear(m.ents[:cap(m.ents)])
 	m.ents = m.ents[:0]
-	m.leafID, m.leafPage = 0, nil
-	m.seedPage, m.seedLeaf = nil, false
+	m.leafID, m.leafPage, m.leafEpoch = 0, nil, 0
+	m.seedPage, m.seedLeaf, m.seedEpoch = nil, false, 0
 	m.val, m.ve = nil, nil
 	m.t = nil
 	m.valid, m.prevGrpChecked, m.lastFromLeaf, m.err = false, false, false, nil
@@ -172,26 +176,54 @@ func (m *mergeCursor) live() bool {
 	return true
 }
 
-func (m *mergeCursor) seedRoot(b []byte, isLeaf bool) {
-	m.seedPage, m.seedLeaf = b, isLeaf
+func (m *mergeCursor) seedRoot(b []byte, isLeaf bool, ep uint8) {
+	m.seedPage, m.seedLeaf, m.seedEpoch = b, isLeaf, ep
+}
+
+func (m *mergeCursor) parentEpoch() uint8 {
+	if n := len(m.lv); n > 0 {
+		return m.lv[n-1].epoch
+	}
+	return m.t.rootMaxEpoch
 }
 
 // nodeOf reads, verifies and types a node page through the tree's one
 // classification: the page and whether it is the tree's leaf; a page
 // of neither node kind fails the cursor as corrupt before any layout
 // reads it.
-func (m *mergeCursor) nodeOf(id node.UnitID) (b []byte, isLeaf bool, ok bool) {
+func (m *mergeCursor) nodeOf(id node.UnitID) (b []byte, isLeaf bool, ep uint8, ok bool) {
 	if m.seedPage != nil && id == m.t.root {
-		b, isLeaf = m.seedPage, m.seedLeaf
-		m.seedPage, m.seedLeaf = nil, false
-		return b, isLeaf, true
+		b, isLeaf, ep = m.seedPage, m.seedLeaf, m.seedEpoch
+		m.seedPage, m.seedLeaf, m.seedEpoch = nil, false, 0
+	} else {
+		var err error
+		if m.t.w != nil {
+			ep, err = m.t.stepFrameEpoch(id, m.parentEpoch())
+			if err != nil {
+				m.fail(err)
+				return nil, false, 0, false
+			}
+		}
+		b, isLeaf, err = m.t.nodePage(id)
+		if err != nil {
+			m.fail(err)
+			return nil, false, 0, false
+		}
 	}
-	b, isLeaf, err := m.t.nodePage(id)
-	if err != nil {
-		m.fail(err)
-		return nil, false, false
+	if !isLeaf && m.t.bb != nil {
+		if len(m.lv) > 0 && m.lv[len(m.lv)-1].quiescent {
+			if err := m.t.verifyQuiescentChildBranch(id, b); err != nil {
+				m.fail(err)
+				return nil, false, 0, false
+			}
+		} else if !node.SubtreeBuffered(b) {
+			if err := m.t.verifyQuiescentBranch(id, b); err != nil {
+				m.fail(err)
+				return nil, false, 0, false
+			}
+		}
 	}
-	return b, isLeaf, true
+	return b, isLeaf, ep, true
 }
 
 // truncate discards a path suffix and exactly the runs owned by it.
@@ -213,7 +245,7 @@ func (m *mergeCursor) addRun(v runView) {
 // pushLevel resolves the chain through the normal bounded, typed walk.
 // Copy the page descriptors: the walk's scratch belongs to the tree and
 // the next cursor (or even the next level) can overwrite it.
-func (m *mergeCursor) pushLevel(id node.UnitID, b []byte) *mLevel {
+func (m *mergeCursor) pushLevel(id node.UnitID, b []byte, ep uint8) *mLevel {
 	if n := len(m.lv); n < cap(m.lv) {
 		m.lv = m.lv[:n+1]
 	} else {
@@ -221,13 +253,19 @@ func (m *mergeCursor) pushLevel(id node.UnitID, b []byte) *mLevel {
 	}
 	lv := &m.lv[len(m.lv)-1]
 	lv.id = id
+	lv.epoch = ep
 	lv.nsep = m.t.branch.SepCount(&m.t.cfg, b)
 	lv.ci = -1
 	lv.curLow = nil
 	lv.curLowSet = false
 	lv.nextLow = nil
 	lv.page, lv.firstRun, lv.reseeks = b, len(m.runs), 0
-	if !node.SubtreeBuffered(b) {
+	// Sticky down quiescent subtrees by induction: nodeOf rejects any child
+	// with SubtreeBuffered(b) == true beneath a quiescent parent before
+	// pushLevel is reached, so every pushed descendant under a quiescent
+	// ancestor also satisfies !node.SubtreeBuffered(b).
+	lv.quiescent = !node.SubtreeBuffered(b)
+	if lv.quiescent {
 		return lv
 	}
 	run, err := m.t.inPageRun(id, b)
@@ -235,7 +273,7 @@ func (m *mergeCursor) pushLevel(id node.UnitID, b []byte) *mLevel {
 		m.fail(err)
 		return lv
 	}
-	pages, err := m.t.branchChain(id, b)
+	pages, err := m.t.branchChainEpoch(id, b, ep)
 	if err != nil {
 		m.fail(err)
 		return lv
@@ -286,7 +324,7 @@ func (m *mergeCursor) promote(depth int) bool {
 // fullSepLowInto resolves separator i's full key on branch page b into
 // dst (always returning a non-nil slice when ok), resolving any key
 // extent tail. False on a read failure (cursor failed).
-func (m *mergeCursor) fullSepLowInto(id node.UnitID, b []byte, i int, dst *[]byte) ([]byte, bool) {
+func (m *mergeCursor) fullSepLowInto(id node.UnitID, b []byte, ep uint8, i int, dst *[]byte) ([]byte, bool) {
 	*dst = (*dst)[:0]
 	s, err := m.t.branch.SepAt(&m.t.cfg, b, i, dst)
 	if err != nil {
@@ -303,7 +341,11 @@ func (m *mergeCursor) fullSepLowInto(id node.UnitID, b []byte, i int, dst *[]byt
 		low = append((*dst)[:0], s.Key...)
 	}
 	if s.KeyExt != nil {
+		if m.t.w != nil {
+			m.t.hasReadEpoch, m.t.readMaxEpoch = ep < 2, ep
+		}
 		tail, err := m.t.keyTail(*s.KeyExt)
+		m.t.hasReadEpoch = false
 		if err != nil {
 			m.fail(err)
 			return nil, false
@@ -344,7 +386,7 @@ func (m *mergeCursor) setChild(lv *mLevel, ci int) bool {
 	lv.curLowSet = haveCarry
 	lv.nextLow = nil
 	if ci < lv.nsep {
-		low, ok := m.fullSepLowInto(lv.id, lv.page, ci, &lv.nextLowBuf)
+		low, ok := m.fullSepLowInto(lv.id, lv.page, lv.epoch, ci, &lv.nextLowBuf)
 		if !ok {
 			lv.curLow = nil
 			lv.curLowSet = false
@@ -363,7 +405,7 @@ func (m *mergeCursor) lowFrontier() ([]byte, bool) {
 		lv := &m.lv[i]
 		if lv.ci > 0 {
 			if !lv.curLowSet {
-				low, ok := m.fullSepLowInto(lv.id, lv.page, lv.ci-1, &lv.curLowBuf)
+				low, ok := m.fullSepLowInto(lv.id, lv.page, lv.epoch, lv.ci-1, &lv.curLowBuf)
 				if !ok {
 					return nil, false
 				}
@@ -403,7 +445,11 @@ func (m *mergeCursor) routeFor(lv *mLevel, bound []byte) (int, bool) {
 	if bound == nil {
 		return 0, true
 	}
+	if m.t.w != nil {
+		m.t.hasReadEpoch, m.t.readMaxEpoch = lv.epoch < 2, lv.epoch
+	}
 	idx, _, err := m.t.branch.DescendIdx(&m.t.cfg, lv.page, bound, m.t.tcFn)
+	m.t.hasReadEpoch = false
 	if err != nil {
 		m.fail(m.t.verdict(lv.id, err))
 		return 0, false
@@ -553,11 +599,15 @@ func (m *mergeCursor) entKey(i int) []byte {
 // 0 when bound is nil or precedes every restart). The compare may tie
 // through an overflow restart's extent; a parked read failure surfaces
 // here.
-func (m *mergeCursor) groupFor(id node.UnitID, b []byte, bound []byte) (int, bool) {
+func (m *mergeCursor) groupFor(id node.UnitID, b []byte, ep uint8, bound []byte) (int, bool) {
 	if bound == nil {
 		return 0, true
 	}
+	if m.t.w != nil {
+		m.t.hasReadEpoch, m.t.readMaxEpoch = ep < 2, ep
+	}
 	sg, err := m.t.leaf.SeekGroup(&m.t.cfg, b, bound, m.t.tcFn)
+	m.t.hasReadEpoch = false
 	if err != nil {
 		m.fail(m.t.verdict(id, err))
 		return 0, false
@@ -571,9 +621,9 @@ func (m *mergeCursor) groupFor(id node.UnitID, b []byte, bound []byte) (int, boo
 
 // landLeaf decodes only the group covering bound, or the last group
 // when entering from the right edge.
-func (m *mergeCursor) landLeaf(b []byte, id node.UnitID, bound []byte, rightEdge bool) bool {
+func (m *mergeCursor) landLeaf(b []byte, id node.UnitID, ep uint8, bound []byte, rightEdge bool) bool {
 	m.prevGrpChecked = false
-	m.leafID, m.leafPage = id, b
+	m.leafID, m.leafPage, m.leafEpoch = id, b, ep
 	m.nGrps = node.Groups(b)
 	if m.nGrps == 0 {
 		m.ents = m.ents[:0]
@@ -584,7 +634,7 @@ func (m *mergeCursor) landLeaf(b []byte, id node.UnitID, bound []byte, rightEdge
 	g := m.nGrps - 1
 	if !rightEdge {
 		var ok bool
-		if g, ok = m.groupFor(id, b, bound); !ok {
+		if g, ok = m.groupFor(id, b, ep, bound); !ok {
 			return false
 		}
 	}
@@ -645,7 +695,11 @@ func (m *mergeCursor) decodeLeafGroup(g int) bool {
 		m.decodeSink = m.onGroupEntry
 	}
 	m.decodeFailed = false
+	if m.t.w != nil {
+		m.t.hasReadEpoch, m.t.readMaxEpoch = m.leafEpoch < 2, m.leafEpoch
+	}
 	derr := m.t.leaf.DecodeGroup(&m.t.cfg, m.leafPage, g, &m.t.kb, m.decodeSink)
+	m.t.hasReadEpoch = false
 	if derr != nil {
 		m.fail(m.t.verdict(m.leafID, derr))
 		return false
@@ -662,20 +716,20 @@ func (m *mergeCursor) descendFrom(id node.UnitID, bound []byte, rightEdge bool) 
 			m.fail(errCorruptDepth)
 			return false
 		}
-		b, isLeaf, ok := m.nodeOf(id)
+		b, isLeaf, ep, ok := m.nodeOf(id)
 		if !ok {
 			return false
 		}
 		if m.sfxActive() && !m.sfx.matchPage(&m.t.cfg, b) {
-			m.leafID, m.leafPage = 0, nil
+			m.leafID, m.leafPage, m.leafEpoch = 0, nil, 0
 			m.ents, m.earena = m.ents[:0], m.earena[:0]
 			m.li, m.grp, m.nGrps = 0, 0, 0
 			return true
 		}
 		if isLeaf {
-			return m.landLeaf(b, id, bound, rightEdge)
+			return m.landLeaf(b, id, ep, bound, rightEdge)
 		}
-		lv := m.pushLevel(id, b)
+		lv := m.pushLevel(id, b, ep)
 		if m.err != nil {
 			return false
 		}
@@ -918,7 +972,7 @@ func (m *mergeCursor) position(bound []byte) bool {
 	m.truncate(depth)
 	if id == m.leafID && m.leafID != 0 {
 		// Same leaf: re-seek the group window and the index only.
-		g, gok := m.groupFor(m.leafID, m.leafPage, bound)
+		g, gok := m.groupFor(m.leafID, m.leafPage, m.leafEpoch, bound)
 		if !gok {
 			return false
 		}

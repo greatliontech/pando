@@ -239,7 +239,7 @@ func FuzzTreeStructureCompletenessAndExtents(f *testing.F) {
 				}
 				var chain []node.ChainPage
 				if hasSide {
-					chain, err = rd.chain(sid)
+					chain, err = rd.chain(id, sid)
 					if err != nil {
 						t.Fatal(err)
 					}

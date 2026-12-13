@@ -47,7 +47,7 @@ func TestPlainCacheCollisionChainCompactionAndCrossKindInvalidation(t *testing.T
 	payloads := make([][]byte, 4)
 	for i, id := range cols {
 		payloads[i] = bytes.Repeat([]byte{byte(0x21 + i)}, UnitSize)
-		got := c.put(id, 1, false, slicesClone(payloads[i]))
+		got := c.put(nil, 0, id, 1, false, slicesClone(payloads[i]))
 		if !bytes.Equal(got, payloads[i]) {
 			t.Fatalf("put(%d) mismatch", id)
 		}
@@ -109,7 +109,7 @@ func TestPlainCacheCollisionChainCompactionAndCrossKindInvalidation(t *testing.T
 
 	// 2a. Oversized (> 4 MiB == plainCacheShardCap) bypasses caching cleanly.
 	huge := bytes.Repeat([]byte{0x7E}, plainCacheShardCap+UnitSize)
-	ret := c.put(cols[0], (plainCacheShardCap/UnitSize)+1, true, huge)
+	ret := c.put(nil, 0, cols[0], (plainCacheShardCap/UnitSize)+1, true, huge)
 	if !bytes.Equal(ret, huge) || c.get(cols[0], (plainCacheShardCap/UnitSize)+1, true) != nil {
 		t.Fatal("oversized buffer (> plainCacheShardCap) was unexpectedly cached")
 	}
@@ -120,19 +120,19 @@ func TestPlainCacheCollisionChainCompactionAndCrossKindInvalidation(t *testing.T
 	// pops {u0, gen=1} (skipped because current u0 has gen=1025!), then pops sh5IDs[1] to free 4 KiB!
 	sh5IDs := findShardUnits(5, 1030)
 	u0 := sh5IDs[0]
-	c.put(u0, 1, false, bytes.Repeat([]byte{0xA1}, UnitSize))
+	c.put(nil, 0, u0, 1, false, bytes.Repeat([]byte{0xA1}, UnitSize))
 	if c.get(u0, 1, true) != nil {
 		t.Fatal("mismatched isBody returned cached frame")
 	}
 	for i := 1; i <= 1023; i++ {
-		c.put(sh5IDs[i], 1, false, make([]byte, UnitSize))
+		c.put(nil, 0, sh5IDs[i], 1, false, make([]byte, UnitSize))
 	}
 	// Replace u0 under lock with (units=1, isBody=true) via putNode path (cache.go:184-189).
-	c.put(u0, 1, true, bytes.Repeat([]byte{0xA2}, UnitSize))
+	c.put(nil, 0, u0, 1, true, bytes.Repeat([]byte{0xA2}, UnitSize))
 	if c.get(u0, 1, false) != nil || !bytes.Equal(c.get(u0, 1, true), bytes.Repeat([]byte{0xA2}, UnitSize)) {
 		t.Fatal("kind replacement did not swap cached entry cleanly")
 	}
-	c.put(sh5IDs[1024], 1, false, make([]byte, UnitSize))
+	c.put(nil, 0, sh5IDs[1024], 1, false, make([]byte, UnitSize))
 	if got := c.get(u0, 1, true); !bytes.Equal(got, bytes.Repeat([]byte{0xA2}, UnitSize)) {
 		t.Fatal("stale ring item wrongly evicted re-inserted newer generation of u0")
 	}
@@ -145,7 +145,7 @@ func TestPlainCacheCollisionChainCompactionAndCrossKindInvalidation(t *testing.T
 	// at i=2049, evicts sh6IDs[1025] (head=1) and appends 2049 (len=1025, count=1024).
 	sh6IDs := findShardUnits(6, 2060)
 	for i := 0; i < 2050; i++ {
-		c.put(sh6IDs[i], 1, false, make([]byte, UnitSize))
+		c.put(nil, 0, sh6IDs[i], 1, false, make([]byte, UnitSize))
 	}
 	sh6 := &c.shards[6]
 	sh6.mu.Lock()
@@ -161,10 +161,10 @@ func TestPlainCacheCollisionChainCompactionAndCrossKindInvalidation(t *testing.T
 	// 2d. Ring compaction arm 2: sh.head == len(sh.ring) when sh.head <= 1024 (cache.go:202-204).
 	sh7IDs := findShardUnits(7, 12)
 	for i := 0; i < 10; i++ {
-		c.put(sh7IDs[i], 1, false, make([]byte, UnitSize))
+		c.put(nil, 0, sh7IDs[i], 1, false, make([]byte, UnitSize))
 	}
 	// Single 4 MiB entry evicts all 10 prior entries (sh.head == 10 == len(sh.ring) <= 1024) -> resets ring to [:0], then appends 1.
-	c.put(sh7IDs[10], plainCacheShardCap/UnitSize, true, make([]byte, plainCacheShardCap))
+	c.put(nil, 0, sh7IDs[10], plainCacheShardCap/UnitSize, true, make([]byte, plainCacheShardCap))
 	sh7 := &c.shards[7]
 	sh7.mu.Lock()
 	head7, len7, count7, bytes7 := sh7.head, len(sh7.ring), sh7.count.Load(), sh7.bytes
@@ -201,7 +201,9 @@ func TestPlainCacheCollisionChainCompactionAndCrossKindInvalidation(t *testing.T
 	if err != nil || len(gotBody) != int(extLen) || gotBody[0] != 0xCC {
 		t.Fatalf("ExtentBody initial read = (len=%d, %v)", len(gotBody), err)
 	}
-	if p.plainCache.get(extHead+1, 3, true) == nil {
+	var extAuth [file.AEADOverhead]byte
+	copy(extAuth[:], hbRead[node.ExtentBodyAuthOff:node.ExtentBodyAuthOff+file.AEADOverhead])
+	if p.plainCache.getAuth(extHead+1, 3, true, extAuth) == nil {
 		t.Fatal("expected overflow body cached under (extHead+1, 3, isBody=true)")
 	}
 
@@ -226,7 +228,7 @@ func TestPlainCacheCollisionChainCompactionAndCrossKindInvalidation(t *testing.T
 	if err := p.Commit(reusedFrames); err != nil {
 		t.Fatal(err)
 	}
-	if p.plainCache.get(extHead+1, 3, true) != nil {
+	if p.plainCache.getAuth(extHead+1, 3, true, extAuth) != nil {
 		t.Fatal("stale isBody=true entry survived reallocation as node frames on Commit")
 	}
 	for i := 0; i < 4; i++ {

@@ -23,6 +23,11 @@ func (t *Tree) EstimateSpan(lo, hi []byte) (float64, error) {
 		return 0, nil
 	}
 	if lo == nil && hi == nil {
+		if t.w != nil {
+			if _, err := t.stepFrameEpoch(t.root, t.rootMaxEpoch); err != nil {
+				return 0, err
+			}
+		}
 		b, isLeaf, err := t.nodePage(t.root)
 		if err != nil {
 			return 0, err
@@ -33,14 +38,14 @@ func (t *Tree) EstimateSpan(lo, hi []byte) (float64, error) {
 		return 1, nil
 	}
 	if lo == nil {
-		phi, err := t.boundPos(t.root, 0, 0, 1, hi, true)
+		phi, err := t.boundPos(t.root, 0, t.rootMaxEpoch, 0, 1, hi, true)
 		if err != nil {
 			return 0, err
 		}
 		return clampUnit(phi), nil
 	}
 	if hi == nil {
-		plo, err := t.boundPos(t.root, 0, 0, 1, lo, false)
+		plo, err := t.boundPos(t.root, 0, t.rootMaxEpoch, 0, 1, lo, false)
 		if err != nil {
 			return 0, err
 		}
@@ -51,24 +56,40 @@ func (t *Tree) EstimateSpan(lo, hi []byte) (float64, error) {
 	// once so common upper branches are verified and binary-searched once,
 	// then finish each bound down its diverging child subtree.
 	id := t.root
+	curEpoch := t.rootMaxEpoch
 	L, R := 0.0, 1.0
 	for depth := 0; ; depth++ {
 		if depth > maxDepth {
 			return 0, fmt.Errorf("%w: span estimate exceeded depth %d", ErrCorrupt, maxDepth)
+		}
+		if t.w != nil {
+			var err error
+			curEpoch, err = t.stepFrameEpoch(id, curEpoch)
+			if err != nil {
+				return 0, err
+			}
 		}
 		b, isLeaf, err := t.nodePage(id)
 		if err != nil {
 			return 0, err
 		}
 		if isLeaf {
+			if t.w != nil {
+				t.hasReadEpoch, t.readMaxEpoch = curEpoch < 2, curEpoch
+			}
 			glo, err := t.leaf.SeekGroup(&t.cfg, b, lo, t.tcFn)
+			t.hasReadEpoch = false
 			if err != nil {
 				return 0, t.verdict(id, err)
 			}
 			if err := t.checkTC(); err != nil {
 				return 0, err
 			}
+			if t.w != nil {
+				t.hasReadEpoch, t.readMaxEpoch = curEpoch < 2, curEpoch
+			}
 			ghi, err := t.leaf.SeekGroup(&t.cfg, b, hi, t.tcFn)
+			t.hasReadEpoch = false
 			if err != nil {
 				return 0, t.verdict(id, err)
 			}
@@ -85,14 +106,22 @@ func (t *Tree) EstimateSpan(lo, hi []byte) (float64, error) {
 		}
 		nsep := t.branch.SepCount(&t.cfg, b)
 		n := nsep + 1
+		if t.w != nil {
+			t.hasReadEpoch, t.readMaxEpoch = curEpoch < 2, curEpoch
+		}
 		idxLo, childLo, err := t.branch.DescendIdx(&t.cfg, b, lo, t.tcFn)
+		t.hasReadEpoch = false
 		if err != nil {
 			return 0, t.verdict(id, err)
 		}
 		if err := t.checkTC(); err != nil {
 			return 0, err
 		}
+		if t.w != nil {
+			t.hasReadEpoch, t.readMaxEpoch = curEpoch < 2, curEpoch
+		}
 		idxHi, childHi, err := t.branch.DescendIdx(&t.cfg, b, hi, t.tcFn)
+		t.hasReadEpoch = false
 		if err != nil {
 			return 0, t.verdict(id, err)
 		}
@@ -111,11 +140,11 @@ func (t *Tree) EstimateSpan(lo, hi []byte) (float64, error) {
 			id = childLo
 			continue
 		}
-		plo, err := t.boundPos(childLo, depth+1, spanGrid(L, R, ciLo, n), spanGrid(L, R, ciLo+1, n), lo, false)
+		plo, err := t.boundPos(childLo, depth+1, curEpoch, spanGrid(L, R, ciLo, n), spanGrid(L, R, ciLo+1, n), lo, false)
 		if err != nil {
 			return 0, err
 		}
-		phi, err := t.boundPos(childHi, depth+1, spanGrid(L, R, ciHi, n), spanGrid(L, R, ciHi+1, n), hi, true)
+		phi, err := t.boundPos(childHi, depth+1, curEpoch, spanGrid(L, R, ciHi, n), spanGrid(L, R, ciHi+1, n), hi, true)
 		if err != nil {
 			return 0, err
 		}
@@ -123,17 +152,29 @@ func (t *Tree) EstimateSpan(lo, hi []byte) (float64, error) {
 	}
 }
 
-func (t *Tree) boundPos(id node.UnitID, depth int, L, R float64, bound []byte, upper bool) (float64, error) {
+func (t *Tree) boundPos(id node.UnitID, depth int, parentEpoch uint8, L, R float64, bound []byte, upper bool) (float64, error) {
+	curEpoch := parentEpoch
 	for ; ; depth++ {
 		if depth > maxDepth {
 			return 0, fmt.Errorf("%w: span estimate exceeded depth %d", ErrCorrupt, maxDepth)
+		}
+		if t.w != nil {
+			var err error
+			curEpoch, err = t.stepFrameEpoch(id, curEpoch)
+			if err != nil {
+				return 0, err
+			}
 		}
 		b, isLeaf, err := t.nodePage(id)
 		if err != nil {
 			return 0, err
 		}
 		if isLeaf {
+			if t.w != nil {
+				t.hasReadEpoch, t.readMaxEpoch = curEpoch < 2, curEpoch
+			}
 			g, err := t.leaf.SeekGroup(&t.cfg, b, bound, t.tcFn)
+			t.hasReadEpoch = false
 			if err != nil {
 				return 0, t.verdict(id, err)
 			}
@@ -147,7 +188,11 @@ func (t *Tree) boundPos(id node.UnitID, depth int, L, R float64, bound []byte, u
 			return spanGrid(L, R, max(g, 0), nGrps), nil
 		}
 		n := t.branch.SepCount(&t.cfg, b) + 1
+		if t.w != nil {
+			t.hasReadEpoch, t.readMaxEpoch = curEpoch < 2, curEpoch
+		}
 		idx, child, err := t.branch.DescendIdx(&t.cfg, b, bound, t.tcFn)
+		t.hasReadEpoch = false
 		if err != nil {
 			return 0, t.verdict(id, err)
 		}

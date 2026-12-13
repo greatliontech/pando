@@ -122,21 +122,24 @@ func TestExtentFollowersUnstamped(t *testing.T) {
 	}
 }
 
-// TestRunBatchAndCommitted: Run resolves batch-local runs through their
-// slab buffer (any starting page inside the run) and committed runs
-// through the mapping, as one contiguous slice either way.
+// TestRunBatchAndCommitted: Run resolves batch-local frames through their
+// slab buffer at their exact declared frame length and committed runs
+// through the mapping as one contiguous slice.
 func TestRunBatchAndCommitted(t *testing.T) {
 	p, _ := openMem(t, Options{poisonRecycled: true})
-	id, buf := p.AllocRun(4)
+	id, buf := p.AllocFrames(2, 2)
 	for i := range buf {
 		buf[i] = byte(i)
 	}
-	mid := p.Run(id+1, 2)
-	if mid == nil {
-		t.Fatal("batch-local mid-run unreadable")
+	second := p.Run(id+2, 2)
+	if second == nil {
+		t.Fatal("batch-local second frame unreadable")
 	}
-	if &mid[0] != &buf[p.UnitSize():][0] {
+	if &second[0] != &buf[2*p.UnitSize():][0] {
 		t.Fatal("batch-local Run did not alias the slab buffer")
+	}
+	if p.Run(id, 4) != nil || p.Run(id+1, 2) != nil {
+		t.Fatal("batch-local Run straddled declared frame boundary")
 	}
 	if err := p.Commit(id); err != nil {
 		t.Fatal(err)
@@ -186,8 +189,8 @@ func TestVerifyOncePerVersion(t *testing.T) {
 		t.Fatal("fresh open did not verify the corrupt page")
 	}
 	// Reallocation clears verified state.
-	p.pageVerified.set(77)
-	if !p.pageVerified.has(77) {
+	p.pageVerified.set(77, 1)
+	if !p.pageVerified.has(77, 1) {
 		t.Fatal("set/has roundtrip")
 	}
 	for p.highWater < 77 {
@@ -197,7 +200,7 @@ func TestVerifyOncePerVersion(t *testing.T) {
 	if id2 != 77 {
 		t.Fatalf("expected to reallocate id 77, got %d", id2)
 	}
-	if p.pageVerified.has(77) {
+	if p.pageVerified.has(77, 1) {
 		t.Fatal("reallocation did not clear the verified bit")
 	}
 }

@@ -95,33 +95,41 @@ func TestFrameDigestDetectsInteriorCorruption(t *testing.T) {
 	}
 }
 
-// TestRunFastPathBounds pins the O(1) batch-local Run resolution: a
-// read inside one allocated run answers from any in-run offset, and a
-// read past the run's end is nil — the dirty slice's clamped capacity
-// is the boundary, so a neighbouring allocation's buffer can never be
-// crossed into.
+// TestRunFastPathBounds pins the O(1) batch-local Run resolution: each
+// frame head inside a multi-frame slab answers only at its exact declared
+// frame length, while interior units, prefix truncations, multi-frame
+// straddles, and past-end reads return nil.
 func TestRunFastPathBounds(t *testing.T) {
 	p, _ := openMem(t, Options{poisonRecycled: true})
-	id, buf := p.AllocRun(3)
+	id, buf := p.AllocFrames(2, 2)
 	for i := range buf {
 		buf[i] = 0x11
 	}
-	id2, buf2 := p.AllocRun(2)
+	id2, buf2 := p.AllocFrames(1, 2)
 	for i := range buf2 {
 		buf2[i] = 0x22
 	}
 	us := p.UnitSize()
-	if b := p.Run(id+1, 2); b == nil || len(b) != 2*us || b[0] != 0x11 {
-		t.Fatalf("mid-run read: %v len=%d", b == nil, len(b))
+	if b := p.Run(id, 2); b == nil || len(b) != 2*us || b[0] != 0x11 {
+		t.Fatalf("first frame read: %v len=%d", b == nil, len(b))
 	}
-	if b := p.Run(id+1, 3); b != nil {
+	if b := p.Run(id+2, 2); b == nil || len(b) != 2*us || b[0] != 0x11 {
+		t.Fatalf("second frame in slab read: %v len=%d", b == nil, len(b))
+	}
+	if b := p.Run(id, 1); b != nil {
+		t.Fatal("prefix truncation answered instead of nil")
+	}
+	if b := p.Run(id+1, 1); b != nil || p.Run(id+1, 2) != nil {
+		t.Fatal("mid-frame interior read answered instead of nil")
+	}
+	if b := p.Run(id+2, 3); b != nil {
 		t.Fatal("read past the run's end answered instead of nil")
 	}
 	if b := p.Run(id, 4); b != nil {
-		t.Fatal("read across two runs answered instead of nil")
+		t.Fatal("read straddling two frames in one slab answered instead of nil")
 	}
 	if b := p.Run(id2, 2); b == nil || b[0] != 0x22 {
-		t.Fatal("second run unreadable")
+		t.Fatal("second allocation unreadable")
 	}
 }
 
@@ -168,10 +176,10 @@ func TestShadowCopiesWholeFrame(t *testing.T) {
 	}
 }
 
-// TestRunWindowCapClamp pins register's three-index cap clamp on
-// window buffers: a window run's dirty slices are mapping memory, so
-// without the clamp a Run past the window run's end would extend into
-// foreign mapping bytes instead of answering nil.
+// TestRunWindowCapClamp pins register's exact per-frame slice bounds on
+// window buffers: a window frame's dirty slice is mapping memory, so
+// only the exact declared frame length answers while prefix truncations,
+// interiors, and past-end reads answer nil.
 func TestRunWindowCapClamp(t *testing.T) {
 	v := newMemVFS()
 	p, err := openOrCreate("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v})
@@ -179,7 +187,7 @@ func TestRunWindowCapClamp(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer p.Close()
-	id, buf, ok := p.AllocWindowRun(2)
+	id, buf, ok := p.AllocWindowFrames(1, 2)
 	if !ok {
 		t.Skip("no window support in this environment")
 	}
@@ -187,13 +195,16 @@ func TestRunWindowCapClamp(t *testing.T) {
 		buf[i] = 0x33
 	}
 	if b := p.Run(id, 2); b == nil || b[0] != 0x33 {
-		t.Fatal("window run unreadable through Run")
+		t.Fatal("window frame unreadable through Run")
+	}
+	if b := p.Run(id, 1); b != nil {
+		t.Fatal("Run prefix truncation on 2-unit window frame answered instead of nil")
 	}
 	if b := p.Run(id, 3); b != nil {
-		t.Fatal("Run past the window run's end answered instead of nil")
+		t.Fatal("Run past the window frame's end answered instead of nil")
 	}
-	if b := p.Run(id+1, 2); b != nil {
-		t.Fatal("mid-run Run past the end answered instead of nil")
+	if b := p.Run(id+1, 1); b != nil || p.Run(id+1, 2) != nil {
+		t.Fatal("mid-frame Run on window interior answered instead of nil")
 	}
 }
 

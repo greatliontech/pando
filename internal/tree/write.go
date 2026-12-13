@@ -29,7 +29,181 @@ type level struct {
 // references it. The shadow charges
 // its whole run under the kind it was typed as; sidecar and extent
 // pages are shadowed and counted at their own sites.
+func clampUnitInclusiveEnd(first node.UnitID, n int) node.UnitID {
+	un := uint64(n - 1)
+	if ^uint64(0)-uint64(first) < un {
+		return ^node.UnitID(0)
+	}
+	return first + node.UnitID(un)
+}
+
+func (t *Tree) maxAllocEpochExcludingShadow(first node.UnitID, n int) uint8 {
+	if n <= 0 {
+		return 0
+	}
+	exclFirst := t.frameRefShadowNID
+	if exclFirst == 0 || t.runUnits <= 0 {
+		return t.w.MaxAllocEpoch(first, n)
+	}
+	last := clampUnitInclusiveEnd(first, n)
+	exclLast := clampUnitInclusiveEnd(exclFirst, t.runUnits)
+	if last < exclFirst || first > exclLast {
+		return t.w.MaxAllocEpoch(first, n)
+	}
+	var maxEp uint8
+	if first < exclFirst {
+		maxEp = t.w.MaxAllocEpoch(first, int(exclFirst-first))
+		if maxEp == 2 {
+			return 2
+		}
+	}
+	if last > exclLast {
+		if ep := t.w.MaxAllocEpoch(exclLast+1, int(last-exclLast)); ep > maxEp {
+			maxEp = ep
+		}
+	}
+	return maxEp
+}
+
+func (t *Tree) onFrameRefChild(kid node.UnitID) {
+	if t.frameRefErr != nil {
+		return
+	}
+	if t.w.MaxAllocEpoch(kid, t.runUnits) > t.frameRefEpoch {
+		t.frameRefErr = t.verdict(kid, errCommittedRefsWritable)
+	}
+}
+
+func (t *Tree) onFrameRefKeyExt(ke node.KeyExtentRef) {
+	if t.frameRefErr != nil {
+		return
+	}
+	tail, ok := t.keyExtContent(ke)
+	if !ok {
+		if t.maxAllocEpochExcludingShadow(ke.Page, 1) > t.frameRefEpoch {
+			t.frameRefErr = t.verdict(ke.Page, errCommittedRefsWritable)
+			return
+		}
+		t.frameRefErr = fmt.Errorf("%w: key extent %d: length %d at or below the inline threshold", ErrCorrupt, ke.Page, ke.Len)
+		return
+	}
+	followers, ok := node.ExtentFollowers(tail)
+	if !ok {
+		t.frameRefErr = fmt.Errorf("%w: extent %d: a run of %d bytes is not readable", ErrCorrupt, ke.Page, tail)
+		return
+	}
+	units := 1 + followers
+	if t.w.MaxAllocEpoch(ke.Page, units) > t.frameRefEpoch {
+		if t.maxAllocEpochExcludingShadow(ke.Page, units) > t.frameRefEpoch {
+			t.frameRefErr = t.verdict(ke.Page, errCommittedRefsWritable)
+			return
+		}
+		t.frameRefErr = fmt.Errorf("%w: extent %d: a run of %d bytes is not readable", ErrCorrupt, ke.Page, tail)
+	}
+}
+
+func (t *Tree) onFrameRefValExt(ve node.ExtentRef) {
+	if t.frameRefErr != nil {
+		return
+	}
+	followers, ok := node.ExtentFollowers(ve.Len)
+	if !ok {
+		t.frameRefErr = fmt.Errorf("%w: extent %d: a run of %d bytes is not readable", ErrCorrupt, ve.Page, ve.Len)
+		return
+	}
+	units := 1 + followers
+	if t.w.MaxAllocEpoch(ve.Page, units) > t.frameRefEpoch {
+		if t.maxAllocEpochExcludingShadow(ve.Page, units) > t.frameRefEpoch {
+			t.frameRefErr = t.verdict(ve.Page, errCommittedRefsWritable)
+			return
+		}
+		t.frameRefErr = fmt.Errorf("%w: extent %d: a run of %d bytes is not readable", ErrCorrupt, ve.Page, ve.Len)
+	}
+}
+
+func (t *Tree) checkNodeFrameRefs(owner, shadowNID node.UnitID, buf []byte, isLeaf bool, frameEpoch uint8) error {
+	if t.w == nil || frameEpoch >= 2 {
+		return nil
+	}
+	if isLeaf {
+		if node.ExtentCount(buf) == 0 {
+			return nil
+		}
+		t.frameRefEpoch = frameEpoch
+		t.frameRefShadowNID = shadowNID
+		t.frameRefErr = nil
+		keySink := t.frameRefKeySink
+		if keySink == nil {
+			keySink = t.onFrameRefKeyExt
+		}
+		valSink := t.frameRefValSink
+		if valSink == nil {
+			valSink = t.onFrameRefValExt
+		}
+		if err := t.leaf.ExtentRefs(&t.cfg, buf, keySink, valSink); err != nil {
+			t.frameRefShadowNID = 0
+			t.frameRefErr = nil
+			return t.verdict(owner, err)
+		}
+		err := t.frameRefErr
+		t.frameRefShadowNID = 0
+		t.frameRefErr = nil
+		return err
+	}
+	t.frameRefEpoch = frameEpoch
+	t.frameRefShadowNID = shadowNID
+	t.frameRefErr = nil
+	kidSink := t.frameRefKidSink
+	if kidSink == nil {
+		kidSink = t.onFrameRefChild
+	}
+	if err := t.branch.Children(&t.cfg, buf, kidSink); err != nil {
+		t.frameRefShadowNID = 0
+		t.frameRefErr = nil
+		return t.verdict(owner, err)
+	}
+	if t.frameRefErr == nil {
+		keySink := t.frameRefKeySink
+		if keySink == nil {
+			keySink = t.onFrameRefKeyExt
+		}
+		if err := t.branch.SepExtentRefs(&t.cfg, buf, keySink); err != nil {
+			t.frameRefShadowNID = 0
+			t.frameRefErr = nil
+			return t.verdict(owner, err)
+		}
+	}
+	err := t.frameRefErr
+	t.frameRefShadowNID = 0
+	t.frameRefErr = nil
+	return err
+}
+
+func (t *Tree) stepFrameEpoch(id node.UnitID, parentEpoch uint8) (uint8, error) {
+	ep := t.w.MaxAllocEpoch(id, t.runUnits)
+	if ep > parentEpoch || (ep == 2 && t.w.Writable(id, t.runUnits) == nil) {
+		return 0, t.verdict(id, errCommittedRefsWritable)
+	}
+	return ep, nil
+}
+
+func (t *Tree) checkRootFrameEpoch() error {
+	if t.root != 0 && t.w != nil {
+		_, err := t.stepFrameEpoch(t.root, t.rootMaxEpoch)
+		return err
+	}
+	return nil
+}
+
 func (t *Tree) writableNode(id node.UnitID) (nid node.UnitID, buf []byte, isLeaf bool, err error) {
+	return t.writableChild(id, 2)
+}
+
+func (t *Tree) writableChild(id node.UnitID, parentEpoch uint8) (nid node.UnitID, buf []byte, isLeaf bool, err error) {
+	ep, err := t.stepFrameEpoch(id, parentEpoch)
+	if err != nil {
+		return 0, nil, false, err
+	}
 	if b := t.w.Writable(id, t.runUnits); b != nil {
 		isLeaf, ok := t.nodeKind(b)
 		if !ok {
@@ -70,8 +244,11 @@ func (t *Tree) writableNode(id node.UnitID) (nid node.UnitID, buf []byte, isLeaf
 	if err != nil {
 		return 0, nil, false, t.verdict(id, err)
 	}
-	if !isLeaf && t.bb != nil && t.runUnits > 1 {
-		if err := t.checkChainOwner(id, buf); err != nil {
+	if err := t.checkNodeFrameRefs(id, nid, buf, isLeaf, ep); err != nil {
+		return 0, nil, false, err
+	}
+	if !isLeaf && t.bb != nil {
+		if err := t.adoptBranchChain(id, buf, ep); err != nil {
 			return 0, nil, false, err
 		}
 	}
@@ -91,14 +268,19 @@ func (t *Tree) writableNode(id node.UnitID) (nid node.UnitID, buf []byte, isLeaf
 // append-detection half of the right-edge split policy).
 func (t *Tree) descendWrite(key []byte) (path []level, leafBuf []byte, leafID node.UnitID, rightmost bool, err error) {
 	t.path = t.path[:0]
-	id, buf, isLeaf, err := t.writableNode(t.root)
+	origRoot := t.root
+	parentEpoch := t.w.MaxAllocEpoch(origRoot, t.runUnits)
+	id, buf, isLeaf, err := t.writableChild(origRoot, t.rootMaxEpoch)
 	if err != nil {
 		return nil, nil, 0, false, err
 	}
-	if id != t.root {
+	if id != origRoot {
 		t.root = id
+	} else {
+		parentEpoch = 2
 	}
 	t.dirty = true
+	t.rootMaxEpoch = 2
 	rightmost = true
 	for depth := 0; ; depth++ {
 		if depth > maxDepth {
@@ -115,12 +297,16 @@ func (t *Tree) descendWrite(key []byte) (path []level, leafBuf []byte, leafID no
 			return nil, nil, 0, false, err
 		}
 		rightmost = rightmost && idx == node.Count(buf)-1
-		cid, cbuf, cleaf, err := t.writableNode(child)
+		childEpoch := t.w.MaxAllocEpoch(child, t.runUnits)
+		cid, cbuf, cleaf, err := t.writableChild(child, parentEpoch)
 		if err != nil {
 			return nil, nil, 0, false, err
 		}
 		if cid != child {
 			t.branch.SetChild(&t.cfg, buf, idx, cid)
+			parentEpoch = childEpoch
+		} else {
+			parentEpoch = 2
 		}
 		t.path = append(t.path, level{id: id, idx: idx, buf: buf})
 		id, buf, isLeaf = cid, cbuf, cleaf
@@ -170,6 +356,7 @@ func (t *Tree) appendFast(key, val []byte) (bool, error) {
 		t.wcLastKey = append(t.wcLastKey[:0], key...)
 		t.widenPathBounds(t.wcPath, key)
 		t.dirty = true
+		t.rootMaxEpoch = 2
 		return true, nil
 	}
 	if err := t.checkTC(); err != nil {
@@ -195,6 +382,7 @@ func (t *Tree) appendFast(key, val []byte) (bool, error) {
 	}
 	t.wcLastKey = append(t.wcLastKey[:0], key...)
 	t.dirty = true
+	t.rootMaxEpoch = 2
 	return true, nil
 }
 
@@ -246,6 +434,7 @@ func (t *Tree) putPlain(key, val []byte) error {
 		}
 		t.root = id
 		t.dirty = true
+		t.rootMaxEpoch = 2
 		return nil
 	}
 	path, leafBuf, leafID, rightmost, err := t.descendWrite(key)
@@ -373,22 +562,32 @@ func (t *Tree) pushLeafSplit(path []level, seps [2]node.Sep, nSeps int, rbuf, ke
 
 func (t *Tree) descendParentOf(dst []level, leafTarget node.UnitID, key []byte) ([]level, error) {
 	id := t.root
+	parentEpoch := t.rootMaxEpoch
 	for depth := 0; ; depth++ {
 		if depth > maxDepth {
 			return nil, fmt.Errorf("%w: descent exceeded depth %d", ErrCorrupt, maxDepth)
 		}
-		cid, buf, isLeaf, err := t.writableNode(id)
+		origID := id
+		origEpoch := t.w.MaxAllocEpoch(origID, t.runUnits)
+		cid, buf, isLeaf, err := t.writableChild(origID, parentEpoch)
 		if err != nil {
 			return nil, err
 		}
-		if cid != id {
+		if cid != origID {
 			if len(dst) == 0 {
 				t.root = cid
+				t.rootMaxEpoch = 2
 			} else {
 				prev := &dst[len(dst)-1]
 				t.branch.SetChild(&t.cfg, prev.buf, prev.idx, cid)
 			}
 			id = cid
+			parentEpoch = origEpoch
+		} else {
+			if len(dst) == 0 {
+				t.rootMaxEpoch = 2
+			}
+			parentEpoch = 2
 		}
 		if isLeaf {
 			return nil, fmt.Errorf("%w: expected branch parent above split leaf %d", ErrCorrupt, leafTarget)
@@ -898,6 +1097,36 @@ func (t *Tree) widenPathBoundsSlow(path []level, key []byte) {
 	}
 }
 
+const (
+	errHiddenBuffer          node.StructError = "type 0x5 page: quiescent branch carries buffered state"
+	errCommittedRefsWritable node.StructError = "committed frame references uncommitted writable unit"
+)
+
+// verifyQuiescentBranch enforces REQ-format-buffered-branch on the quiescent
+// (!node.SubtreeBuffered) read and cursor fast paths in O(1): a buffered
+// branch with Flags bit 3 cleared must carry neither a linked sidecar nor any
+// in-page message.
+func (t *Tree) verifyQuiescentBranch(id node.UnitID, b []byte) error {
+	linked, msgs, err := t.bufferState(b)
+	if err != nil {
+		return t.verdict(id, err)
+	}
+	if linked || msgs > 0 {
+		return t.verdict(id, errHiddenBuffer)
+	}
+	return nil
+}
+
+// verifyQuiescentChildBranch enforces REQ-format-buffered-branch on a child
+// branch beneath a quiescent parent (!node.SubtreeBuffered): the child must
+// neither set Flags bit 3 nor carry hidden buffered messages or a sidecar.
+func (t *Tree) verifyQuiescentChildBranch(id node.UnitID, b []byte) error {
+	if node.SubtreeBuffered(b) {
+		return t.verdict(id, errSubtreeBuffered)
+	}
+	return t.verifyQuiescentBranch(id, b)
+}
+
 // bufferState reports what buffer state a branch page carries: a
 // linked sidecar (its link, its chain's messages) and the in-page
 // message count — the one definition of "this page is not quiescent"
@@ -975,6 +1204,7 @@ func (t *Tree) pushSep(path []level, li int, s node.Sep) (deep bool, err error) 
 			return true, err
 		}
 		t.root = id
+		t.rootMaxEpoch = 2
 		return true, nil
 	}
 	lv := &path[li]
@@ -1200,6 +1430,9 @@ func (t *Tree) delPlain(key []byte) (bool, error) {
 	if t.root == 0 {
 		return false, nil
 	}
+	if err := t.checkRootFrameEpoch(); err != nil {
+		return false, err
+	}
 	found, err := t.contains(key)
 	if err != nil || !found {
 		return false, err
@@ -1235,16 +1468,28 @@ func (t *Tree) delPlain(key []byte) (bool, error) {
 // the batch.
 func (t *Tree) contains(key []byte) (bool, error) {
 	id := t.root
+	curEpoch := t.rootMaxEpoch
 	for depth := 0; ; depth++ {
 		if depth > maxDepth {
 			return false, fmt.Errorf("%w: descent exceeded depth %d", ErrCorrupt, maxDepth)
+		}
+		if t.w != nil {
+			var err error
+			curEpoch, err = t.stepFrameEpoch(id, curEpoch)
+			if err != nil {
+				return false, err
+			}
 		}
 		b, isLeaf, err := t.nodePage(id)
 		if err != nil {
 			return false, err
 		}
 		if isLeaf {
+			if t.w != nil {
+				t.hasReadEpoch, t.readMaxEpoch = curEpoch < 2, curEpoch
+			}
 			_, _, _, ok, err := t.leaf.Search(&t.cfg, b, key, &t.kb, t.tcFn)
+			t.hasReadEpoch = false
 			if err != nil {
 				return false, t.verdict(id, err)
 			}
@@ -1253,7 +1498,11 @@ func (t *Tree) contains(key []byte) (bool, error) {
 			}
 			return ok, nil
 		}
+		if t.w != nil {
+			t.hasReadEpoch, t.readMaxEpoch = curEpoch < 2, curEpoch
+		}
 		next, err := t.branch.Descend(&t.cfg, b, key, t.tcFn)
+		t.hasReadEpoch = false
 		if err != nil {
 			return false, t.verdict(id, err)
 		}
@@ -1275,6 +1524,7 @@ func (t *Tree) removeEmpty(path []level, emptyID node.UnitID) error {
 	if li < 0 {
 		t.structGen++
 		t.root = 0
+		t.rootMaxEpoch = 2
 		return nil
 	}
 	lv := &path[li]
@@ -1333,17 +1583,126 @@ func (t *Tree) removeEmpty(path []level, emptyID node.UnitID) error {
 		}
 	}
 	if node.Count(lv.buf) == 0 && li == 0 {
-		// A zero-separator ROOT is a unary hop the whole tree shares:
+		// A zero-separator ROOT chain is a unary hop the whole tree shares:
 		// collapsing it shrinks every leaf's depth together. A non-root
 		// zero-separator branch stays — collapsing one slot would leave
 		// its leaves shallower than their cousins, violating the
 		// uniform-depth invariant; the pass-through page is legal and
 		// costs one hop until a wider retirement removes it.
-		t.structGen++
-		t.retireNode(lv.id)
-		t.root = t.branch.Ptr0(&t.cfg, lv.buf)
+		if _, _, _, err := t.collapseUnaryRoot(); err != nil {
+			return err
+		}
 	}
 	return nil
+}
+
+// collapseUnaryRoot unwraps any chain of zero-separator, buffer-empty root
+// branches so uniform leaf depth is preserved while retiring each unwrapped
+// unary wrapper. Any newly promoted committed root page is re-judged
+// bypassing caches, structurally validated, and has its sidecar chain
+// adopted before installation.
+func (t *Tree) collapseUnaryRoot() (unwrapped bool, rootBuf []byte, rootIsLeaf bool, err error) {
+	var collapsed [maxDepth + 2]node.UnitID
+	curEpoch := t.rootMaxEpoch
+	for collapse := 0; t.root != 0; collapse++ {
+		if collapse > maxDepth {
+			return unwrapped, nil, false, fmt.Errorf("%w: unary root collapse exceeded depth %d", ErrCorrupt, maxDepth)
+		}
+		if t.dropRetired != nil && t.dropRetired.any(t.root, t.runUnits) {
+			return unwrapped, nil, false, fmt.Errorf("%w: promoted page %d already retired", ErrCorrupt, t.root)
+		}
+		for i := 0; i < collapse; i++ {
+			if t.framesOverlap(collapsed[i], t.root) {
+				return unwrapped, nil, false, fmt.Errorf("%w: promoted page %d overlaps collapsed root %d", ErrCorrupt, t.root, collapsed[i])
+			}
+		}
+		var b []byte
+		var isLeaf bool
+		if t.w != nil {
+			hopEp, err := t.stepFrameEpoch(t.root, curEpoch)
+			if err != nil {
+				return unwrapped, nil, false, err
+			}
+			if wbuf := t.w.Writable(t.root, t.runUnits); wbuf != nil {
+				var ok bool
+				isLeaf, ok = t.nodeKind(wbuf)
+				if !ok {
+					return unwrapped, nil, false, t.errForeignNode(t.root, node.TypeOf(wbuf))
+				}
+				b = wbuf
+			} else {
+				curEpoch = hopEp
+				b, isLeaf, err = t.judgedPage(t.root, 0)
+				if err != nil {
+					return unwrapped, nil, false, err
+				}
+				if isLeaf {
+					err = t.leaf.Validate(&t.cfg, b)
+				} else {
+					err = t.validateBranch(b)
+				}
+				if err != nil {
+					return unwrapped, nil, false, t.verdict(t.root, err)
+				}
+				if err := t.checkNodeFrameRefs(t.root, 0, b, isLeaf, hopEp); err != nil {
+					return unwrapped, nil, false, err
+				}
+			}
+		} else {
+			b, isLeaf, err = t.judgedPage(t.root, 0)
+			if err != nil {
+				return unwrapped, nil, false, err
+			}
+			if isLeaf {
+				err = t.leaf.Validate(&t.cfg, b)
+			} else {
+				err = t.validateBranch(b)
+			}
+			if err != nil {
+				return unwrapped, nil, false, t.verdict(t.root, err)
+			}
+		}
+		if !isLeaf && t.bb != nil {
+			if err := t.adoptBranchChain(t.root, b, curEpoch); err != nil {
+				return unwrapped, nil, false, err
+			}
+		}
+		stop := isLeaf || node.Count(b) != 0
+		if !stop {
+			linked, msgs, err := t.bufferState(b)
+			if err != nil {
+				return unwrapped, nil, false, t.verdict(t.root, err)
+			}
+			stop = linked || msgs > 0
+		}
+		if stop {
+			if unwrapped {
+				t.rootMaxEpoch = 2
+			}
+			return unwrapped, b, isLeaf, nil
+		}
+		next := t.branch.Ptr0(&t.cfg, b)
+		if next == 0 {
+			return unwrapped, nil, false, fmt.Errorf("%w: page %d: branch carries null ptr0", ErrCorrupt, t.root)
+		}
+		for i := 0; i < collapse; i++ {
+			if t.framesOverlap(collapsed[i], next) {
+				return unwrapped, nil, false, fmt.Errorf("%w: promoted page %d overlaps collapsed root %d", ErrCorrupt, next, collapsed[i])
+			}
+		}
+		if t.framesOverlap(t.root, next) {
+			return unwrapped, nil, false, fmt.Errorf("%w: promoted page %d overlaps collapsed root %d", ErrCorrupt, next, t.root)
+		}
+		collapsed[collapse] = t.root
+		t.structGen++
+		t.retireNode(t.root)
+		t.root = next
+		unwrapped = true
+	}
+	if unwrapped {
+		t.rootMaxEpoch = 2
+	}
+	return unwrapped, nil, false, nil
 }
 
 // retireKeyExtent retires a key extent's run given its reference — the
@@ -1352,6 +1711,10 @@ func (t *Tree) removeEmpty(path []level, emptyID node.UnitID) error {
 func (t *Tree) retireKeyExtent(ke node.KeyExtentRef) {
 	tail, ok := t.keyExtContent(ke)
 	if !ok {
+		if t.hasRetireEpoch && t.w != nil && t.w.MaxAllocEpoch(ke.Page, 1) > t.retireMaxEpoch {
+			t.refuseRun(ke.Page, 0, t.verdict(ke.Page, errCommittedRefsWritable))
+			return
+		}
 		// The run's length is unknowable from a reference the format
 		// refuses: no units named.
 		t.refuseRun(ke.Page, 0, fmt.Errorf("%w: key extent %d: length %d at or below the inline threshold", ErrCorrupt, ke.Page, ke.Len))

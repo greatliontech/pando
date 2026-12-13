@@ -276,9 +276,8 @@ func TestSubtreeBufferedLifecycleAndScrub(t *testing.T) {
 //     leaves mid-drain on LeafSegregated + BranchBuffered{SpillDepth: 1,
 //     BufferFence: true} does NOT spuriously bump structGen or cause
 //     excessive reinjection (BenchmarkBufferedFlushAndDelete/sidecar).
-//  2. Genuine multi-level branch/root collapse mid-drain DOES bump structGen,
-//     charges at most one reinjection round per distinct structGen advance via
-//     noteReinjectRound, and preserves every surviving buffered write.
+//  2. Genuine multi-level branch/root collapse mid-drain DOES bump structGen
+//     and preserves every surviving buffered write.
 //  3. drainFullest downward fallback after in-place leaf-split separator
 //     splicing shrinks the buffer window preserves exact SuffixBounds coverage
 //     across every ancestor and leaf (verified via checkBounds).
@@ -330,6 +329,7 @@ func TestBufferedSidecarLeafEmptyChurnAndCollapse(t *testing.T) {
 		delCursor := 0
 		nextPut := seedN
 		for round := 0; round < 200; round++ {
+			roundBefore := tr.structGen
 			for j := 0; j < 45 && delCursor < nextPut; j++ {
 				k := fmt.Sprintf("bf/%08d", delCursor)
 				delCursor++
@@ -347,8 +347,8 @@ func TestBufferedSidecarLeafEmptyChurnAndCollapse(t *testing.T) {
 				}
 				oracle[k] = val
 			}
-			if tr.reinjects > 32 {
-				t.Fatalf("round %d reinjects = %d, unexpectedly high", round, tr.reinjects)
+			if tr.structGen-roundBefore > 64 {
+				t.Fatalf("round %d structGen delta = %d, unexpectedly high", round, tr.structGen-roundBefore)
 			}
 		}
 
@@ -404,9 +404,8 @@ func TestBufferedSidecarLeafEmptyChurnAndCollapse(t *testing.T) {
 			if err != nil || !ok {
 				t.Fatalf("Delete %d = (%v, %v)", i, ok, err)
 			}
-			if uint64(tr.reinjects) > tr.structGen-opBefore {
-				t.Fatalf("Delete %d charged %d reinjects across %d structGen events",
-					i, tr.reinjects, tr.structGen-opBefore)
+			if tr.structGen < opBefore {
+				t.Fatalf("Delete %d moved structGen backwards", i)
 			}
 		}
 		bigFlush := bytes.Repeat([]byte("Z"), 5000)
@@ -416,17 +415,15 @@ func TestBufferedSidecarLeafEmptyChurnAndCollapse(t *testing.T) {
 			if err := tr.Put(fk, bigFlush); err != nil {
 				t.Fatalf("oversized drain Put %d: %v", b, err)
 			}
-			if uint64(tr.reinjects) > tr.structGen-opBefore {
-				t.Fatalf("oversized Put %d charged %d reinjects across %d structGen events",
-					b, tr.reinjects, tr.structGen-opBefore)
+			if tr.structGen < opBefore {
+				t.Fatalf("oversized Put %d moved structGen backwards", b)
 			}
 			opBefore = tr.structGen
 			if ok, err := tr.Delete(fk); err != nil || !ok {
 				t.Fatalf("Delete flush %d = (%v, %v)", b, ok, err)
 			}
-			if uint64(tr.reinjects) > tr.structGen-opBefore {
-				t.Fatalf("Delete flush %d charged %d reinjects across %d structGen events",
-					b, tr.reinjects, tr.structGen-opBefore)
+			if tr.structGen < opBefore {
+				t.Fatalf("Delete flush %d moved structGen backwards", b)
 			}
 		}
 		if tr.Root() != 0 {

@@ -102,7 +102,7 @@ func buildDeepIndex(tb testing.TB, rows int, model map[string]string, fixedPuts 
 		if !linked {
 			continue
 		}
-		chain, err := tr.chain(head)
+		chain, err := tr.chain(tr.Root(), head)
 		if err != nil {
 			tb.Fatal(err)
 		}

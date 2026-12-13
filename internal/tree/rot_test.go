@@ -430,8 +430,8 @@ func TestAChainLinkedAtUnitZeroIsRefused(t *testing.T) {
 		}
 	})
 	t.Run("cycle", func(t *testing.T) {
-		// The root's sidecar linked to itself: the walk bound trips, the
-		// page it trips at is handed to the hook, the walk goes on.
+		// The root's sidecar linked to itself: pairwise overlap trips on
+		// the cycle's page, the page is handed to the hook, the walk goes on.
 		mb, tr, at := build(t)
 		rootBuf := mb.arenaAt(tr.root)
 		bb := node.BranchBuffered{}
@@ -453,8 +453,8 @@ func TestAChainLinkedAtUnitZeroIsRefused(t *testing.T) {
 			func(node.UnitID, int) {},
 			func(node.UnitID, []byte) {},
 			func(id node.UnitID, err error) bool {
-				if !errors.Is(err, ErrCorrupt) || !strings.Contains(err.Error(), "exceeds") {
-					t.Fatalf("the unreadable hook was handed %v, want the bound's verdict", err)
+				if !errors.Is(err, ErrCorrupt) || !errors.Is(err, node.ErrStructure) || !strings.Contains(err.Error(), "overlaps") {
+					t.Fatalf("the unreadable hook was handed %v, want the overlap verdict", err)
 				}
 				handed = append(handed, id)
 				return true
@@ -464,6 +464,43 @@ func TestAChainLinkedAtUnitZeroIsRefused(t *testing.T) {
 		}
 		if len(handed) != 1 || handed[0] != sid {
 			t.Fatalf("the hook was handed %v, want the cycle's page %d once", handed, sid)
+		}
+	})
+	t.Run("spill-depth", func(t *testing.T) {
+		// A distinct three-page chain under SpillDepth=2: the third page
+		// trips the SpillDepth bound, is handed to the hook, and the walk
+		// continues past the chain.
+		mb, tr, at := build(t)
+		rootBuf := mb.arenaAt(tr.root)
+		s0, b0 := mb.AllocRun(1)
+		s1, b1 := mb.AllocRun(1)
+		s2, b2 := mb.AllocRun(1)
+		for _, sb := range [][]byte{b0, b1, b2} {
+			clear(sb)
+			node.InitSidecar(&tr.cfg, sb)
+		}
+		if !node.SetSidecarNext(b0, s1) || !node.SetSidecarNext(b1, s2) {
+			t.Fatal("harness: chain link refused")
+		}
+		binary.LittleEndian.PutUint64(rootBuf[at:], uint64(s0))
+		mb.commitAll()
+		var handed []node.UnitID
+		err := tr.ReachRecords(
+			func(node.UnitID, int) error { return nil },
+			func(node.UnitID, int) {},
+			func(node.UnitID, []byte) {},
+			func(id node.UnitID, err error) bool {
+				if !errors.Is(err, ErrCorrupt) || !errors.Is(err, node.ErrStructure) || !strings.Contains(err.Error(), "exceeds depth 2") {
+					t.Fatalf("the unreadable hook was handed %v, want SpillDepth verdict", err)
+				}
+				handed = append(handed, id)
+				return true
+			})
+		if err != nil {
+			t.Fatalf("a reach over an over-depth chain with a continuing hook = %v, want nil", err)
+		}
+		if len(handed) != 1 || handed[0] != s2 {
+			t.Fatalf("the hook was handed %v, want the excess page %d once", handed, s2)
 		}
 	})
 	t.Run("reach-at-root", func(t *testing.T) {

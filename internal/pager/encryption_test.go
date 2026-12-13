@@ -134,7 +134,7 @@ func TestPagerEncryptedLifecycleAndPlainCache(t *testing.T) {
 	borrowedSlice := gotFrame[32 : 32+len(frameCanary)]
 	borrowedExt := gotBody[16 : 16+len(extCanary)]
 	for u := node.UnitID(1000); u < 3200; u++ {
-		p.plainCache.put(u, 16, false, bytes.Repeat([]byte{0xee}, 16*UnitSize))
+		p.plainCache.put(p, p.writeSeq.Load(), u, 16, false, bytes.Repeat([]byte{0xee}, 16*UnitSize))
 	}
 	if !bytes.Equal(borrowedSlice, frameCanary) || !bytes.Equal(borrowedExt, extCanary) {
 		t.Fatal("plainCache eviction invalidated active borrowed slices")
@@ -502,10 +502,10 @@ func TestPlainCacheInvalidateAndClearBoundRing(t *testing.T) {
 	sh := &p.plainCache.shards[shIdx]
 	dirty := map[node.UnitID][]byte{2: buf}
 	for round := 0; round < 5000; round++ {
-		p.plainCache.put(2, 1, false, buf)
+		p.plainCache.put(p, p.writeSeq.Load(), 2, 1, false, buf)
 		p.plainCache.invalidateDirty(dirty)
 	}
-	p.plainCache.put(2, 1, false, buf)
+	p.plainCache.put(p, p.writeSeq.Load(), 2, 1, false, buf)
 	sh.mu.Lock()
 	ringLen := len(sh.ring)
 	liveLen := int(sh.count.Load())

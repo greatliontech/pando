@@ -63,7 +63,7 @@ func BenchmarkPlainCache(b *testing.B) {
 	pc := newPlainCache()
 	for i := 0; i < 256; i++ {
 		buf := bytes.Repeat([]byte{byte(i)}, UnitSize)
-		pc.put(node.UnitID(2+i), 1, false, buf)
+		pc.put(nil, 0, node.UnitID(2+i), 1, false, buf)
 	}
 
 	b.Run("get-hit-4K", func(b *testing.B) {
@@ -93,12 +93,12 @@ func BenchmarkPlainCache(b *testing.B) {
 		ids := findShardUnits(0, 2048)
 		payload := bytes.Repeat([]byte{0x5c}, UnitSize)
 		for i := 0; i < 1024; i++ {
-			evPC.put(ids[i], 1, false, payload)
+			evPC.put(nil, 0, ids[i], 1, false, payload)
 		}
 		b.ReportAllocs()
 		b.ResetTimer()
 		for i := 0; b.Loop(); i++ {
-			got := evPC.put(ids[1024+(i&1023)], 1, false, payload)
+			got := evPC.put(nil, 0, ids[1024+(i&1023)], 1, false, payload)
 			if len(got) != UnitSize {
 				b.Fatalf("len(got) = %d, want %d", len(got), UnitSize)
 			}

@@ -22,6 +22,7 @@ type cursorLevel struct {
 	kids     []node.UnitID
 	haveKids bool
 	idx      int
+	epoch    uint8
 }
 
 // Cursor iterates a tree in key order. Positioning decodes one leaf at
@@ -76,6 +77,7 @@ type Cursor struct {
 	fenceHasLo bool
 	fenceHasHi bool
 	bufMode    uint8 // 0 = plain, 1 = buffered pending root check, 2 = mergeCursor
+	leafEpoch  uint8
 	fenceLo    []byte
 	fenceHi    []byte
 
@@ -116,6 +118,7 @@ func (c *Cursor) syncMC(ok bool) bool {
 		return false
 	}
 	c.valid, c.plainWin, c.err = m.valid, 0, nil
+	c.leafEpoch = m.leafEpoch
 	if !ok {
 		return false
 	}
@@ -177,9 +180,9 @@ func (c *Cursor) detachMC() {
 // (rootB, rootIsLeaf) lets the caller consume the already-read root page
 // without a second Frame read; on the merge path the root page is seeded into
 // c.mc for the immediate positioning call.
-func (c *Cursor) resolveBuffered() (rootB []byte, rootIsLeaf bool, ok bool) {
+func (c *Cursor) resolveBuffered() (rootB []byte, rootIsLeaf bool, rootEpoch uint8, ok bool) {
 	if !c.live() {
-		return nil, false, false
+		return nil, false, 0, false
 	}
 	if c.t.w == nil && c.t.quiescentGen == c.t.gen {
 		if c.t.quiescent {
@@ -188,29 +191,44 @@ func (c *Cursor) resolveBuffered() (rootB []byte, rootIsLeaf bool, ok bool) {
 			c.attachMC(c.t)
 			c.bufMode = bufModeMerge
 		}
-		return nil, false, true
+		return nil, false, 0, true
 	}
 	if c.t.root == 0 {
 		c.bufMode = bufModePlain
-		return nil, false, true
+		return nil, false, 0, true
+	}
+	rootEpoch = c.t.rootMaxEpoch
+	if c.t.w != nil {
+		var err error
+		rootEpoch, err = c.t.stepFrameEpoch(c.t.root, rootEpoch)
+		if err != nil {
+			c.fail(err)
+			return nil, false, 0, false
+		}
 	}
 	b, isLeaf, err := c.t.nodePage(c.t.root)
 	if err != nil {
 		c.fail(err)
-		return nil, false, false
+		return nil, false, 0, false
 	}
 	q := isLeaf || !node.SubtreeBuffered(b)
+	if !isLeaf && q {
+		if err := c.t.verifyQuiescentBranch(c.t.root, b); err != nil {
+			c.fail(err)
+			return nil, false, 0, false
+		}
+	}
 	if c.t.w == nil {
 		c.t.quiescentGen, c.t.quiescent = c.t.gen, q
 	}
 	if q {
 		c.bufMode = bufModePlain
-		return b, isLeaf, true
+		return b, isLeaf, rootEpoch, true
 	}
 	c.attachMC(c.t)
 	c.bufMode = bufModeMerge
-	c.mc.seedRoot(b, isLeaf)
-	return nil, false, true
+	c.mc.seedRoot(b, isLeaf, rootEpoch)
+	return nil, false, 0, true
 }
 
 // Reset binds c to t's current state while retaining c's internal slice
@@ -222,7 +240,7 @@ func (c *Cursor) Reset(t *Tree) {
 	}
 	c.t, c.gen = t, t.gen&^genPoisonBit
 	c.stack = c.stack[:0]
-	c.leafID, c.leafPage = 0, nil
+	c.leafID, c.leafPage, c.leafEpoch = 0, nil, 0
 	c.fenceState, c.fenceMiss, c.fenceHasLo, c.fenceHasHi = fenceUnknown, 0, false, false
 	c.grp, c.win, c.nGrps, c.fwdRun = 0, 0, 0, 0
 	c.ents = c.ents[:0]
@@ -263,7 +281,7 @@ func (c *Cursor) ReleasePages() {
 	c.stack = c.stack[:0]
 	clear(c.ents[:cap(c.ents)])
 	c.ents = c.ents[:0]
-	c.leafID, c.leafPage = 0, nil
+	c.leafID, c.leafPage, c.leafEpoch = 0, nil, 0
 	c.fenceState, c.fenceMiss, c.fenceHasLo, c.fenceHasHi = fenceUnknown, 0, false, false
 	c.fenceLo = c.fenceLo[:0]
 	c.fenceHi = c.fenceHi[:0]
@@ -343,7 +361,12 @@ func (c *Cursor) valueSlow() ([]byte, error) {
 		return nil, c.Err()
 	}
 	e := &c.ents[c.idx]
-	return c.t.extent(e.ve.Page, e.ve.Len)
+	if c.t.w != nil {
+		c.t.hasReadEpoch, c.t.readMaxEpoch = c.leafEpoch < 2, c.leafEpoch
+	}
+	ext, err := c.t.extent(e.ve.Page, e.ve.Len)
+	c.t.hasReadEpoch = false
+	return ext, err
 }
 
 // fail invalidates the cursor with err (sticky).
@@ -376,8 +399,8 @@ func (c *Cursor) liveSlow() bool {
 
 // bindLeaf binds the cursor to an already-verified leaf page without decoding;
 // callers pick the group to open.
-func (c *Cursor) bindLeaf(id node.UnitID, b []byte) {
-	c.leafID, c.leafPage = id, b
+func (c *Cursor) bindLeaf(id node.UnitID, b []byte, ep uint8) {
+	c.leafID, c.leafPage, c.leafEpoch = id, b, ep
 	c.fenceState = fenceUnknown
 	c.nGrps = node.Groups(b)
 	c.grp = -1
@@ -438,6 +461,9 @@ func (c *Cursor) decodeGrpN(g, n int) bool {
 		c.decodeSink = c.onGroupEntry
 	}
 	c.decodeFailed = false
+	if c.t.w != nil {
+		c.t.hasReadEpoch, c.t.readMaxEpoch = c.leafEpoch < 2, c.leafEpoch
+	}
 	for j := g; j < min(g+n, c.nGrps) && !c.decodeFailed; j++ {
 		if err := c.t.leaf.DecodeGroup(&c.t.cfg, c.leafPage, j, &c.t.kb, c.decodeSink); err != nil {
 			c.fail(c.t.verdict(c.leafID, err))
@@ -445,6 +471,7 @@ func (c *Cursor) decodeGrpN(g, n int) bool {
 		}
 		c.win++
 	}
+	c.t.hasReadEpoch = false
 	return !c.decodeFailed
 }
 
@@ -468,17 +495,24 @@ func (c *Cursor) key(i int) []byte {
 }
 
 // pushBranch records a branch level without decoding its children.
-func (c *Cursor) pushBranch(id node.UnitID, b []byte) *cursorLevel {
+func (c *Cursor) pushBranch(id node.UnitID, b []byte, ep uint8) *cursorLevel {
 	if n := len(c.stack); n < cap(c.stack) {
 		c.stack = c.stack[:n+1]
 	} else {
 		c.stack = append(c.stack, cursorLevel{})
 	}
 	lv := &c.stack[len(c.stack)-1]
-	lv.id, lv.page = id, b
+	lv.id, lv.page, lv.epoch = id, b, ep
 	lv.kids, lv.haveKids = lv.kids[:0], false
 	lv.idx = 0
 	return lv
+}
+
+func (c *Cursor) parentEpoch() uint8 {
+	if n := len(c.stack); n > 0 {
+		return c.stack[n-1].epoch
+	}
+	return c.t.rootMaxEpoch
 }
 
 func (c *Cursor) onBranchChild(kid node.UnitID) {
@@ -510,15 +544,33 @@ func (c *Cursor) ensureKids(lv *cursorLevel) bool {
 	return true
 }
 
+// plainNodePage fetches a node page on the plain cursor path and, when the
+// tree uses buffered branches (c.t.bb != nil, meaning the root was judged
+// quiescent), enforces quiescent branch invariants before any routing or
+// suffix-bound pruning inspects the page.
+func (c *Cursor) plainNodePage(id node.UnitID) (b []byte, isLeaf bool, ep uint8, err error) {
+	if c.t.w != nil {
+		ep, err = c.t.stepFrameEpoch(id, c.parentEpoch())
+		if err != nil {
+			return nil, false, 0, err
+		}
+	}
+	b, isLeaf, err = c.t.nodePage(id)
+	if err != nil || isLeaf || c.t.bb == nil {
+		return b, isLeaf, ep, err
+	}
+	return b, false, ep, c.t.verifyQuiescentChildBranch(id, b)
+}
+
 // descend walks from id to a leaf, choosing the child by pick at every
 // branch. pick returns the array-position child index (0 = the
 // below-first-separator child) and the child id; it may decode the
 // level's children if it needs them.
 func (c *Cursor) descend(id node.UnitID, pick func(lv *cursorLevel) (int, node.UnitID, bool)) bool {
-	return c.descendWith(id, nil, false, pick)
+	return c.descendWith(id, nil, false, 0, pick)
 }
 
-func (c *Cursor) descendWith(id node.UnitID, firstB []byte, firstIsLeaf bool, pick func(lv *cursorLevel) (int, node.UnitID, bool)) bool {
+func (c *Cursor) descendWith(id node.UnitID, firstB []byte, firstIsLeaf bool, firstEpoch uint8, pick func(lv *cursorLevel) (int, node.UnitID, bool)) bool {
 	for depth := 0; ; depth++ {
 		if depth > maxDepth {
 			c.fail(fmt.Errorf("%w: descent exceeded depth %d", ErrCorrupt, maxDepth))
@@ -526,21 +578,22 @@ func (c *Cursor) descendWith(id node.UnitID, firstB []byte, firstIsLeaf bool, pi
 		}
 		var b []byte
 		var isLeaf bool
+		var ep uint8
 		if depth == 0 && firstB != nil {
-			b, isLeaf = firstB, firstIsLeaf
+			b, isLeaf, ep = firstB, firstIsLeaf, firstEpoch
 		} else {
 			var err error
-			b, isLeaf, err = c.t.nodePage(id)
+			b, isLeaf, ep, err = c.plainNodePage(id)
 			if err != nil {
 				c.fail(err)
 				return false
 			}
 		}
 		if isLeaf {
-			c.bindLeaf(id, b)
+			c.bindLeaf(id, b, ep)
 			return true
 		}
-		lv := c.pushBranch(id, b)
+		lv := c.pushBranch(id, b, ep)
 		idx, child, ok := pick(lv)
 		if !ok {
 			return false
@@ -568,7 +621,7 @@ func (c *Cursor) pickLast(lv *cursorLevel) (int, node.UnitID, bool) {
 
 // descendSeek routes from t.root to the leaf covering probe without per-level
 // closure dispatch.
-func (c *Cursor) descendSeek(firstB []byte, firstIsLeaf bool, probe []byte) bool {
+func (c *Cursor) descendSeek(firstB []byte, firstIsLeaf bool, firstEpoch uint8, probe []byte) bool {
 	id := c.t.root
 	for depth := 0; ; depth++ {
 		if depth > maxDepth {
@@ -577,22 +630,27 @@ func (c *Cursor) descendSeek(firstB []byte, firstIsLeaf bool, probe []byte) bool
 		}
 		var b []byte
 		var isLeaf bool
+		var ep uint8
 		if depth == 0 && firstB != nil {
-			b, isLeaf = firstB, firstIsLeaf
+			b, isLeaf, ep = firstB, firstIsLeaf, firstEpoch
 		} else {
 			var err error
-			b, isLeaf, err = c.t.nodePage(id)
+			b, isLeaf, ep, err = c.plainNodePage(id)
 			if err != nil {
 				c.fail(err)
 				return false
 			}
 		}
 		if isLeaf {
-			c.bindLeaf(id, b)
+			c.bindLeaf(id, b, ep)
 			return true
 		}
-		lv := c.pushBranch(id, b)
+		lv := c.pushBranch(id, b, ep)
+		if c.t.w != nil {
+			c.t.hasReadEpoch, c.t.readMaxEpoch = ep < 2, ep
+		}
 		i, child, err := c.t.branch.DescendIdx(&c.t.cfg, b, probe, c.t.tcFn)
+		c.t.hasReadEpoch = false
 		if err != nil {
 			c.fail(c.t.verdict(id, err))
 			return false
@@ -615,7 +673,7 @@ func (c *Cursor) descendSeek(firstB []byte, firstIsLeaf bool, probe []byte) bool
 // reset clears position state for a fresh seek.
 func (c *Cursor) reset() {
 	c.stack = c.stack[:0]
-	c.leafID, c.leafPage = 0, nil
+	c.leafID, c.leafPage, c.leafEpoch = 0, nil, 0
 	c.fenceState = fenceUnknown
 	c.invalidate()
 	c.fwdRun = 0
@@ -686,10 +744,11 @@ func (c *Cursor) First() bool {
 	}
 	var rootB []byte
 	var rootIsLeaf bool
+	var rootEpoch uint8
 	if c.bufMode != bufModePlain {
 		if c.bufMode == bufModePending {
 			var ok bool
-			rootB, rootIsLeaf, ok = c.resolveBuffered()
+			rootB, rootIsLeaf, rootEpoch, ok = c.resolveBuffered()
 			if !ok {
 				return false
 			}
@@ -710,10 +769,10 @@ func (c *Cursor) First() bool {
 		return false
 	}
 	if c.sfxOn {
-		if !c.descendFirstMatch(c.t.root, rootB, rootIsLeaf) {
+		if !c.descendFirstMatch(c.t.root, rootB, rootIsLeaf, rootEpoch) {
 			return false
 		}
-	} else if !c.descendWith(c.t.root, rootB, rootIsLeaf, c.pickFirst) {
+	} else if !c.descendWith(c.t.root, rootB, rootIsLeaf, rootEpoch, c.pickFirst) {
 		return false
 	}
 	if !c.decodeGrpN(0, 1) {
@@ -729,10 +788,11 @@ func (c *Cursor) Last() bool {
 	}
 	var rootB []byte
 	var rootIsLeaf bool
+	var rootEpoch uint8
 	if c.bufMode != bufModePlain {
 		if c.bufMode == bufModePending {
 			var ok bool
-			rootB, rootIsLeaf, ok = c.resolveBuffered()
+			rootB, rootIsLeaf, rootEpoch, ok = c.resolveBuffered()
 			if !ok {
 				return false
 			}
@@ -753,10 +813,10 @@ func (c *Cursor) Last() bool {
 		return false
 	}
 	if c.sfxOn {
-		if !c.descendLastMatch(c.t.root, rootB, rootIsLeaf) {
+		if !c.descendLastMatch(c.t.root, rootB, rootIsLeaf, rootEpoch) {
 			return false
 		}
-	} else if !c.descendWith(c.t.root, rootB, rootIsLeaf, c.pickLast) {
+	} else if !c.descendWith(c.t.root, rootB, rootIsLeaf, rootEpoch, c.pickLast) {
 		return false
 	}
 	if !c.decodeGrpN(c.nGrps-1, 1) {
@@ -769,10 +829,11 @@ func (c *Cursor) Last() bool {
 func (c *Cursor) SeekGE(probe []byte) bool {
 	var rootB []byte
 	var rootIsLeaf bool
+	var rootEpoch uint8
 	if c.bufMode != bufModePlain {
 		if c.bufMode == bufModePending {
 			var ok bool
-			rootB, rootIsLeaf, ok = c.resolveBuffered()
+			rootB, rootIsLeaf, rootEpoch, ok = c.resolveBuffered()
 			if !ok {
 				return false
 			}
@@ -828,7 +889,7 @@ func (c *Cursor) SeekGE(probe []byte) bool {
 		prevLeaf := c.leafID
 		c.reset()
 		if c.sfxOn {
-			hit, ok := c.seekDescendMatch(probe, true, rootB, rootIsLeaf)
+			hit, ok := c.seekDescendMatch(probe, true, rootB, rootIsLeaf, rootEpoch)
 			if !ok {
 				return false
 			}
@@ -842,7 +903,7 @@ func (c *Cursor) SeekGE(probe []byte) bool {
 				return c.guardSeekGE(c.settleForward(0), probe)
 			}
 		} else {
-			if !c.descendSeek(rootB, rootIsLeaf, probe) {
+			if !c.descendSeek(rootB, rootIsLeaf, rootEpoch, probe) {
 				return false
 			}
 			if prevLeaf != 0 && c.leafID == prevLeaf {
@@ -851,7 +912,11 @@ func (c *Cursor) SeekGE(probe []byte) bool {
 		}
 	}
 seekPinnedLeaf:
+	if c.t.w != nil {
+		c.t.hasReadEpoch, c.t.readMaxEpoch = c.leafEpoch < 2, c.leafEpoch
+	}
 	g, err := c.t.leaf.SeekGroup(&c.t.cfg, c.leafPage, probe, c.t.tcFn)
+	c.t.hasReadEpoch = false
 	if err != nil {
 		c.fail(c.t.verdict(c.leafID, err))
 		return false
@@ -874,10 +939,11 @@ seekPinnedLeaf:
 func (c *Cursor) SeekLT(probe []byte) bool {
 	var rootB []byte
 	var rootIsLeaf bool
+	var rootEpoch uint8
 	if c.bufMode != bufModePlain {
 		if c.bufMode == bufModePending {
 			var ok bool
-			rootB, rootIsLeaf, ok = c.resolveBuffered()
+			rootB, rootIsLeaf, rootEpoch, ok = c.resolveBuffered()
 			if !ok {
 				return false
 			}
@@ -929,7 +995,7 @@ func (c *Cursor) SeekLT(probe []byte) bool {
 		prevLeaf := c.leafID
 		c.reset()
 		if c.sfxOn {
-			hit, ok := c.seekDescendMatch(probe, false, rootB, rootIsLeaf)
+			hit, ok := c.seekDescendMatch(probe, false, rootB, rootIsLeaf, rootEpoch)
 			if !ok {
 				return false
 			}
@@ -940,7 +1006,7 @@ func (c *Cursor) SeekLT(probe []byte) bool {
 				return c.guardSeekLT(c.settleBackward(len(c.ents)-1), probe)
 			}
 		} else {
-			if !c.descendSeek(rootB, rootIsLeaf, probe) {
+			if !c.descendSeek(rootB, rootIsLeaf, rootEpoch, probe) {
 				return false
 			}
 			if prevLeaf != 0 && c.leafID == prevLeaf {
@@ -949,7 +1015,11 @@ func (c *Cursor) SeekLT(probe []byte) bool {
 		}
 	}
 seekPinnedLeafLT:
+	if c.t.w != nil {
+		c.t.hasReadEpoch, c.t.readMaxEpoch = c.leafEpoch < 2, c.leafEpoch
+	}
 	g, err := c.t.leaf.SeekGroup(&c.t.cfg, c.leafPage, probe, c.t.tcFn)
+	c.t.hasReadEpoch = false
 	if err != nil {
 		c.fail(c.t.verdict(c.leafID, err))
 		return false
@@ -1081,7 +1151,7 @@ func (c *Cursor) advanceLeaf() bool {
 		return false
 	}
 	if c.sfxOn {
-		return c.descendFirstMatch(kid, nil, false)
+		return c.descendFirstMatch(kid, nil, false, 0)
 	}
 	return c.descend(kid, c.pickFirst)
 }
@@ -1099,7 +1169,7 @@ func (c *Cursor) prevLeaf() bool {
 		return false
 	}
 	if c.sfxOn {
-		return c.descendLastMatch(kid, nil, false) && c.decodeGrpN(c.nGrps-1, 1)
+		return c.descendLastMatch(kid, nil, false, 0) && c.decodeGrpN(c.nGrps-1, 1)
 	}
 	return c.descend(kid, c.pickLast) && c.decodeGrpN(c.nGrps-1, 1)
 }

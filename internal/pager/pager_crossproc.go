@@ -659,10 +659,13 @@ func (p *Pager) AcquireSharedSnap(slotIdx, hint int, committed *atomic.Pointer[S
 	p.coord.observedShrinkSeq.Store(sseq)
 
 	if m.Seq > p.coord.observedSeq {
-		p.pageVerified.clearAll()
-		p.runVerified.clearAll()
+		p.verifyMu.Lock()
+		p.writeSeq.Add(2)
+		p.pageVerified.reset()
+		p.runVerified.reset()
 		p.presizeVerified(node.UnitID(m.HighWater))
 		p.ClearPlainCache()
+		p.verifyMu.Unlock()
 		p.coord.observedSeq = m.Seq
 	}
 
@@ -768,10 +771,13 @@ func (p *Pager) SyncFromDiskForWrite(committed *atomic.Pointer[Snap]) (adopted b
 
 	p.coord.readSyncMu.Lock()
 	if m.Seq > p.coord.observedSeq {
-		p.pageVerified.clearAll()
-		p.runVerified.clearAll()
+		p.verifyMu.Lock()
+		p.writeSeq.Add(2)
+		p.pageVerified.reset()
+		p.runVerified.reset()
 		p.presizeVerified(p.highWater)
 		p.ClearPlainCache()
+		p.verifyMu.Unlock()
 		p.coord.observedSeq = m.Seq
 	}
 	p.coord.readSyncMu.Unlock()

@@ -210,7 +210,7 @@ func (t *Tree) RelocateCircuitSlice(wins []node.UnitRange, budget, visitBudget i
 	}
 	rw := &t.relo
 	rw.init(t, wins, budget, visitBudget, resume, canAlloc, esc)
-	nid, changed, err := rw.node(t.root, 0)
+	nid, changed, err := rw.node(t.root, 0, t.rootMaxEpoch)
 	if changed || rw.moved > 0 || rw.mutated {
 		// Root updates apply even on an early-stop unwind: frames
 		// report their true state so no completed shadow is dropped.
@@ -219,6 +219,7 @@ func (t *Tree) RelocateCircuitSlice(wins []node.UnitRange, budget, visitBudget i
 		// under an already-writable root (nid == t.root, changed == false).
 		t.root = nid
 		t.dirty = true
+		t.rootMaxEpoch = 2
 		t.gen++
 		t.clearHint()
 		t.wcValid = false
@@ -250,12 +251,14 @@ type reloWalk struct {
 	wins []node.UnitRange // disjoint targets, sorted at entry: pages inside relocate out
 	// items/seen/remap/kids are walk-scoped scratch reused across nodes
 	// and across RelocateCircuitSlice calls on the same Tree.
-	items    []relocItem
-	seen     map[node.UnitID]struct{}
-	remap    map[node.UnitID]node.UnitID
-	kids     [][]node.UnitID
-	kidDepth int
-	refErr   error
+	items        []relocItem
+	seen         map[node.UnitID]struct{}
+	remap        map[node.UnitID]node.UnitID
+	kids         [][]node.UnitID
+	kidDepth     int
+	curOrigEpoch uint8
+	refErr       error
+	refVerbatim  bool
 	// The slice bounds and circuit resume state: visited counts
 	// processed nodes against visitBudget (0 = unbounded); path is
 	// the live child-index path; stopPath records where a pause
@@ -437,20 +440,51 @@ func (rw *reloWalk) spend(n int) bool {
 
 // node relocates the subtree at id, returning the (possibly new) id
 // and whether it changed.
-func (rw *reloWalk) node(id node.UnitID, depth int) (node.UnitID, bool, error) {
+func (rw *reloWalk) node(id node.UnitID, depth int, parentEpoch uint8) (node.UnitID, bool, error) {
 	t := rw.t
 	if depth > maxDepth {
 		return 0, false, fmt.Errorf("%w: relocation walk exceeded depth %d", ErrCorrupt, maxDepth)
 	}
+	origEpoch, err := t.stepFrameEpoch(id, parentEpoch)
+	if err != nil {
+		return 0, false, err
+	}
+	origW := origEpoch == 2
 	// Read as a reader: every page this walk relocates or retires by a
 	// name read here is repointed through this page's shadow, which
-	// is judged at the copy (writableNode) before anything can
+	// is judged at the copy (writableChild) before anything can
 	// commit — a rotted name is refused there and the batch rolls
 	// back, retirements included — so a frame the walk only descends
 	// through is never copied or hashed.
 	b, isLeaf, err := t.nodePage(id)
 	if err != nil {
 		return 0, false, err
+	}
+	if err := t.checkNodeFrameRefs(id, 0, b, isLeaf, origEpoch); err != nil {
+		return 0, false, err
+	}
+	if !isLeaf && t.bb != nil && origEpoch < 2 {
+		head, has, serr := t.bb.Sidecar(&t.cfg, b)
+		if serr != nil {
+			return 0, false, t.verdict(id, serr)
+		}
+		if has {
+			pages, cerr := t.chain(id, head)
+			if cerr != nil {
+				return 0, false, cerr
+			}
+			curEp := origEpoch
+			for _, p := range pages {
+				hopEp := t.w.MaxAllocEpoch(p.ID, t.runUnits)
+				hopW := t.w.Writable(p.ID, t.runUnits) != nil
+				if hopEp > curEp || (hopEp == 2 && !hopW) {
+					return 0, false, t.verdict(p.ID, errCommittedRefsWritable)
+				}
+				if !hopW {
+					curEp = hopEp
+				}
+			}
+		}
 	}
 	// The page itself first: shadowing allocates below the bound (the
 	// pager's maintenance bound governs placement) and retires id.
@@ -475,13 +509,13 @@ func (rw *reloWalk) node(id node.UnitID, depth int) (node.UnitID, bool, error) {
 	// Whole-run membership: a frame straddling a window boundary has
 	// live units inside even when its head sits outside — any overlap
 	// relocates the whole frame, exactly the extent-run rule below.
-	if !onSeekInterior && t.w.Writable(id, t.runUnits) == nil && node.Overlaps(rw.wins, id, id+node.UnitID(rw.t.runUnits)) {
+	if !onSeekInterior && !origW && node.Overlaps(rw.wins, id, id+node.UnitID(rw.t.runUnits)) {
 		if !rw.budgetOK(rw.t.runUnits) {
 			rw.recordPause()
 			return id, false, nil
 		}
 		var serr error
-		nid, wbuf, writable, serr = rw.shadowNode(nid, wbuf, writable)
+		nid, wbuf, writable, serr = rw.shadowNode(nid, wbuf, writable, origEpoch)
 		if serr != nil {
 			return nid, nid != id, serr
 		}
@@ -492,7 +526,7 @@ func (rw *reloWalk) node(id node.UnitID, depth int) (node.UnitID, bool, error) {
 	}
 	if isLeaf {
 		var rerr error
-		nid, wbuf, writable, rerr = rw.remapExtents(nid, wbuf, writable, true)
+		nid, wbuf, writable, rerr = rw.remapExtents(nid, wbuf, writable, true, origEpoch)
 		if rerr != nil {
 			return nid, nid != id, rerr
 		}
@@ -516,15 +550,33 @@ func (rw *reloWalk) node(id node.UnitID, depth int) (node.UnitID, bool, error) {
 			// branch's, each judged at the copy, head-first — every
 			// link a move acts on is judged before the next page is
 			// touched, and a mismatch rolls the batch back.
-			pages, err := t.chain(head)
+			pages, err := t.chain(nid, head)
 			if err != nil {
 				return nid, nid != id, err
 			}
+			branchCurEpoch := origEpoch
+			if writable || origW {
+				branchCurEpoch = 2
+			}
+			curEp := branchCurEpoch
 			deepest := -1
 			for i, p := range pages {
+				hopEp := t.w.MaxAllocEpoch(p.ID, t.runUnits)
+				hopW := t.w.Writable(p.ID, t.runUnits) != nil
+				if hopEp > curEp || (hopEp == 2 && !hopW) {
+					return nid, nid != id, t.verdict(p.ID, errCommittedRefsWritable)
+				}
+				if !hopW {
+					curEp = hopEp
+				}
 				// Whole-run membership, as for node frames above.
 				if node.Overlaps(rw.wins, p.ID, p.ID+node.UnitID(t.runUnits)) {
 					deepest = i
+				}
+			}
+			if deepest >= 0 {
+				if _, err := t.adoptChain(nid, head, nil, branchCurEpoch); err != nil {
+					return nid, nid != id, err
 				}
 			}
 			var prev []byte // the moved predecessor's shadow (nil = the branch holds the link)
@@ -548,7 +600,7 @@ func (rw *reloWalk) node(id node.UnitID, depth int) (node.UnitID, bool, error) {
 					break
 				}
 				var serr error
-				nid, wbuf, writable, serr = rw.shadowNode(nid, wbuf, writable)
+				nid, wbuf, writable, serr = rw.shadowNode(nid, wbuf, writable, origEpoch)
 				if serr != nil {
 					return nid, nid != id, serr
 				}
@@ -583,7 +635,7 @@ func (rw *reloWalk) node(id node.UnitID, depth int) (node.UnitID, bool, error) {
 	}
 	// Separator key extents above the bound.
 	var rerr error
-	nid, wbuf, writable, rerr = rw.remapExtents(nid, wbuf, writable, false)
+	nid, wbuf, writable, rerr = rw.remapExtents(nid, wbuf, writable, false, origEpoch)
 	if rerr != nil {
 		return nid, nid != id, rerr
 	}
@@ -624,7 +676,7 @@ func (rw *reloWalk) node(id node.UnitID, depth int) (node.UnitID, bool, error) {
 		if !writable {
 			rw.reserve++
 		}
-		cnid, changed, cerr := rw.node(kid, depth+1)
+		cnid, changed, cerr := rw.node(kid, depth+1, origEpoch)
 		rw.path = rw.path[:len(rw.path)-1]
 		if !writable {
 			rw.reserve--
@@ -638,7 +690,7 @@ func (rw *reloWalk) node(id node.UnitID, depth int) (node.UnitID, bool, error) {
 		// a hard error so the batch rolls back whole.
 		if changed {
 			var serr error
-			nid, wbuf, writable, serr = rw.shadowNode(nid, wbuf, writable)
+			nid, wbuf, writable, serr = rw.shadowNode(nid, wbuf, writable, origEpoch)
 			if serr != nil {
 				if serr == errMaintSpace {
 					serr = fmt.Errorf("%w: relocation repoint shadow refused for space — the ancestor reservation is broken", ErrCorrupt)
@@ -659,7 +711,7 @@ func (rw *reloWalk) node(id node.UnitID, depth int) (node.UnitID, bool, error) {
 // fresh shadow is needed: a collateral shadow (an ancestor repoint or a ref
 // rewrite on a below-bound page) must come from below-bound space too — fresh
 // growth would allocate above the boundary. errMaintSpace stops the walk cleanly.
-func (rw *reloWalk) shadowNode(nid node.UnitID, wbuf []byte, writable bool) (node.UnitID, []byte, bool, error) {
+func (rw *reloWalk) shadowNode(nid node.UnitID, wbuf []byte, writable bool, parentEpoch uint8) (node.UnitID, []byte, bool, error) {
 	if writable {
 		return nid, wbuf, true, nil
 	}
@@ -669,7 +721,7 @@ func (rw *reloWalk) shadowNode(nid node.UnitID, wbuf []byte, writable bool) (nod
 		rw.recordPause()
 		return nid, wbuf, false, errMaintSpace
 	}
-	wid, wb, _, err := t.writableNode(nid)
+	wid, wb, _, err := t.writableChild(nid, parentEpoch)
 	if err != nil {
 		return nid, wbuf, false, err
 	}
@@ -685,7 +737,26 @@ func (rw *reloWalk) onChild(kid node.UnitID) {
 }
 
 func (rw *reloWalk) collect(page node.UnitID, content uint64) {
-	if end := page + node.UnitID(node.ExtentRunUnits(content)); node.Overlaps(rw.wins, page, end) {
+	if rw.refErr != nil {
+		return
+	}
+	followers, ok := node.ExtentFollowers(content)
+	if !ok {
+		rw.refErr = fmt.Errorf("%w: extent %d: a run of %d bytes is not readable", ErrCorrupt, page, content)
+		return
+	}
+	units := 1 + followers
+	if rw.curOrigEpoch < 2 && rw.t.w.MaxAllocEpoch(page, units) > rw.curOrigEpoch {
+		rw.refErr = rw.t.verdict(page, errCommittedRefsWritable)
+		rw.refVerbatim = true
+		return
+	}
+	rem := clampUnitSetRem(page, units)
+	end := page + node.UnitID(rem)
+	if rem > 0 && page+node.UnitID(rem-1) == ^node.UnitID(0) {
+		end = ^node.UnitID(0)
+	}
+	if node.Overlaps(rw.wins, page, end) {
 		if _, ok := rw.seen[page]; !ok {
 			rw.seen[page] = struct{}{}
 			rw.items = append(rw.items, relocItem{page, content})
@@ -694,9 +765,17 @@ func (rw *reloWalk) collect(page node.UnitID, content uint64) {
 }
 
 func (rw *reloWalk) onKeyExt(ke node.KeyExtentRef) {
+	if rw.refErr != nil {
+		return
+	}
 	if tail, ok := rw.t.keyExtContent(ke); ok {
 		rw.collect(ke.Page, tail)
-	} else if rw.refErr == nil {
+	} else {
+		if rw.curOrigEpoch < 2 && rw.t.w.MaxAllocEpoch(ke.Page, 1) > rw.curOrigEpoch {
+			rw.refErr = rw.t.verdict(ke.Page, errCommittedRefsWritable)
+			rw.refVerbatim = true
+			return
+		}
 		rw.refErr = fmt.Errorf("%w: key extent %d: length %d at or below the inline threshold", ErrCorrupt, ke.Page, ke.Len)
 	}
 }
@@ -719,7 +798,7 @@ func (t *Tree) bset(buf []byte, i int, id node.UnitID) {
 // remapExtents relocates a node page's above-bound extent runs (leaf
 // entry key/value extents, or separator key extents) and rewrites the
 // refs in place. The content read happens before the old run retires.
-func (rw *reloWalk) remapExtents(nid node.UnitID, wbuf []byte, writable, isLeaf bool) (node.UnitID, []byte, bool, error) {
+func (rw *reloWalk) remapExtents(nid node.UnitID, wbuf []byte, writable, isLeaf bool, origEpoch uint8) (node.UnitID, []byte, bool, error) {
 	t := rw.t
 	// Collect the refs first: the remap pass must not allocate while
 	// walking page bytes (writeExtent may recycle buffers). The
@@ -732,7 +811,9 @@ func (rw *reloWalk) remapExtents(nid node.UnitID, wbuf []byte, writable, isLeaf 
 		clear(rw.seen)
 	}
 	rw.items = rw.items[:0]
+	rw.curOrigEpoch = origEpoch
 	rw.refErr = nil
+	rw.refVerbatim = false
 	keySink := t.reloKeySink
 	if keySink == nil {
 		keySink = rw.onKeyExt
@@ -747,7 +828,10 @@ func (rw *reloWalk) remapExtents(nid node.UnitID, wbuf []byte, writable, isLeaf 
 	} else {
 		err = t.branch.SepExtentRefs(&t.cfg, wbuf, keySink)
 	}
-	if err == nil {
+	if err == nil && rw.refErr != nil {
+		if rw.refVerbatim {
+			return nid, wbuf, writable, rw.refErr
+		}
 		err = rw.refErr
 	}
 	if err != nil {
@@ -761,7 +845,7 @@ func (rw *reloWalk) remapExtents(nid node.UnitID, wbuf []byte, writable, isLeaf 
 	// one retired-but-referenced. A failed shadow skips the page
 	// cleanly instead.
 	origID := nid
-	nid, wbuf, writable, err = rw.shadowNode(nid, wbuf, writable)
+	nid, wbuf, writable, err = rw.shadowNode(nid, wbuf, writable, origEpoch)
 	if err != nil {
 		return nid, wbuf, writable, err
 	}

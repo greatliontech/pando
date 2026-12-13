@@ -55,7 +55,7 @@ func TestLeafDecodePathsAgree(t *testing.T) {
 				nG := node.Groups(b)
 				// Plain path.
 				c := &Cursor{t: rd, gen: rd.gen}
-				c.bindLeaf(id, b)
+				c.bindLeaf(id, b, 0)
 				// Merge path.
 				mc := &mergeCursor{t: rd, gen: rd.gen}
 				mc.leafPage, mc.nGrps = b, nG

@@ -223,10 +223,20 @@ type PageReader interface {
 type PageWriter interface {
 	PageReader
 	// Writable returns frame id's buffer when the frame may be mutated
-	// in place — allocated in the open batch after the last savepoint —
-	// and nil otherwise (committed frames and savepoint-frozen frames
-	// must be shadowed instead).
+	// in place — allocated in the open batch after the last savepoint and
+	// carrying no digest-exempt overflow follower units — and nil
+	// otherwise (committed frames, savepoint-frozen frames, partial
+	// multi-unit overlaps, and overflow followers must not be mutated as
+	// frames).
 	Writable(id node.UnitID, n int) []byte
+	// MaxAllocEpoch reports the highest batch allocation epoch among the
+	// units in [first, first+n): 0 when every unit is committed (outside
+	// the open batch's dirty set), 1 when at least one unit was allocated
+	// earlier in the open batch and frozen by a savepoint while none was
+	// allocated after the last savepoint, and 2 when at least one unit
+	// was allocated after the last savepoint (including digest-exempt
+	// overflow followers). Non-positive n returns 0.
+	MaxAllocEpoch(first node.UnitID, n int) uint8
 	// Shadow allocates a fresh n-unit frame and copies frame id's bytes
 	// into its writable buffer: the copy-on-write primitive. The caller
 	// re-points the parent and retires the source run.

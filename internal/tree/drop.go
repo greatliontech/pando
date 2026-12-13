@@ -55,12 +55,19 @@ func (t *Tree) drop(skip func(id node.UnitID, units int, err error)) error {
 	defer t.endRetireWalk()
 	var err error
 	if skip == nil {
-		err = t.dropSubtree(t.root, 0)
+		err = t.dropSubtree(t.root, 0, t.rootMaxEpoch)
 	} else {
 		t.skip = skip
 		defer func() { t.skip = nil }()
-		var seen unitSet // every accepted frame, once — a paged set like the retirements', its own instance
-		err = t.visit(t.root, 0, &visitFuncs{
+		var seen unitSet     // every accepted frame run, once — a paged set like the retirements', its own instance
+		var rejected unitSet // every rejected frame head, once — deduplicating duplicate corrupt pointers
+		t.dropSeen = &seen
+		defer func() {
+			t.dropSeen = nil
+			seen.reset()
+			rejected.reset()
+		}()
+		err = t.visitEpoch(t.root, 0, t.rootMaxEpoch, &visitFuncs{
 			judge:   true,
 			keyExt:  t.retireKeyExtent,
 			valExt:  t.retireExtent,
@@ -68,24 +75,26 @@ func (t *Tree) drop(skip func(id node.UnitID, units int, err error)) error {
 			leave:   func(id node.UnitID) { t.retireNode(id) },
 			// Every accepted frame is seen once, pre-order, before
 			// anything of it is retired or descended: a second sight
-			// is a pointer rotted to a frame already walked.
+			// (including partial multi-unit frame overlap) is a pointer
+			// rotted to units already walked.
 			verdict: func(id node.UnitID, _ []byte) error {
-				if seen.any(id, 1) {
+				if seen.any(id, t.runUnits) {
 					err := fmt.Errorf("%w: page %d reached twice: a pointer rotted to a frame already walked", ErrCorrupt, id)
 					skip(id, 0, err)
 					return err
 				}
-				seen.set(id, 1)
+				seen.set(id, t.runUnits)
 				return nil
 			},
 			unreadable: func(id node.UnitID, err error) bool {
 				// Reported once: a second pointer to a rejected frame
 				// is the same fault, not a second one.
-				if seen.any(id, 1) {
+				if rejected.any(id, 1) {
 					return true
 				}
-				seen.set(id, 1)
-				skip(id, t.runUnits, err)
+				rejected.set(id, 1)
+				unretired := t.countUnretiredCommittedUnits(id, t.runUnits, &seen)
+				skip(id, unretired, err)
 				return true
 			},
 			malformed: func(id node.UnitID, err error) bool {
@@ -95,8 +104,10 @@ func (t *Tree) drop(skip func(id node.UnitID, units int, err error)) error {
 		})
 		if err != nil {
 			// Only the root, or the depth bound, fails a lenient
-			// walk: what is left is the sweep's.
-			skip(t.root, t.runUnits, err)
+			// walk: what is left is the sweep's. Live batch-dirty units
+			// belong to uncommitted batch allocations, never leaked disk space.
+			unretired := t.countUnretiredCommittedUnits(t.root, t.runUnits, nil)
+			skip(t.root, unretired, err)
 			err = nil
 		}
 	}
@@ -108,11 +119,41 @@ func (t *Tree) drop(skip func(id node.UnitID, units int, err error)) error {
 	}
 	t.root = 0
 	t.dirty = true
+	t.rootMaxEpoch = 2
 	// Every cached position into the old state is now meaningless.
 	t.gen++
 	t.clearHint()
 	t.wcValid = false
 	return nil
+}
+
+func (t *Tree) countUnretiredCommittedUnits(first node.UnitID, n int, seen *unitSet) int {
+	if n <= 0 {
+		return 0
+	}
+	rem := clampUnitSetRem(first, n)
+	var countSpan func(a node.UnitID, span uint64) int
+	countSpan = func(a node.UnitID, span uint64) int {
+		const maxChunk = uint64(^uint(0) >> 1)
+		total := 0
+		for span > maxChunk {
+			total += countSpan(a, maxChunk)
+			a += node.UnitID(maxChunk)
+			span -= maxChunk
+		}
+		ilen := int(span)
+		if (seen == nil || !seen.any(a, ilen)) &&
+			!t.dropSet.any(a, ilen) &&
+			(t.w == nil || t.w.MaxAllocEpoch(a, ilen) == 0) {
+			return total + ilen
+		}
+		if ilen == 1 {
+			return total
+		}
+		half := span / 2
+		return total + countSpan(a, half) + countSpan(a+node.UnitID(half), span-half)
+	}
+	return countSpan(first, rem)
 }
 
 // Drop and range deletion both retire whole subtrees. Keep one set
@@ -125,6 +166,10 @@ func (t *Tree) beginRetireWalk() {
 func (t *Tree) endRetireWalk() {
 	t.dropSet.reset()
 	t.dropRetired = nil
+	t.dropSeen = nil
+	t.hasRetireEpoch = false
+	t.rangeSurvivors = t.rangeSurvivors[:0]
+	t.survivorErr = nil
 }
 
 // dropSubtree retires the subtree under id, extents included — the
@@ -132,6 +177,6 @@ func (t *Tree) endRetireWalk() {
 // land here. depth continues the caller's walk depth. The sidecar page
 // dies with its branch: its messages are addressed into the subtree
 // being dropped.
-func (t *Tree) dropSubtree(id node.UnitID, depth int) error {
-	return t.visit(id, depth, &t.dropFuncs)
+func (t *Tree) dropSubtree(id node.UnitID, depth int, parentEpoch uint8) error {
+	return t.visitEpoch(id, depth, parentEpoch, &t.dropFuncs)
 }

@@ -1,14 +1,22 @@
 package pager
 
 import (
+	"bytes"
+	"encoding/binary"
 	"errors"
+	"fmt"
+	"math"
+	"math/bits"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/greatliontech/pando/internal/file"
 	"github.com/greatliontech/pando/internal/node"
+	"github.com/zeebo/xxh3"
 )
 
 func TestVerifiedSetChunkBoundariesAndConcurrency(t *testing.T) {
@@ -216,10 +224,15 @@ func TestVerifiedSetChunkBoundariesAndConcurrency(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = p.Close() })
 
-	if cs := p.pageVerified.chunks.Load(); cs == nil || len(*cs) != 1 {
-		t.Fatalf("Open at HighWater=65534 pre-sized %v pageVerified chunks, want 1", cs)
+	if cs := p.pageVerified[0].chunks.Load(); cs == nil || len(*cs) != 1 {
+		t.Fatalf("Open at HighWater=65534 pre-sized %v pageVerified[0] chunks, want 1", cs)
 	}
-	if rcs := p.runVerified.chunks.Load(); rcs == nil || len(*rcs) != 1 {
+	for cls := 1; cls < slabClasses; cls++ {
+		if cs := p.pageVerified[cls].chunks.Load(); cs != nil {
+			t.Fatalf("Open pre-sized pageVerified[%d] = %v, want nil on 4 KiB-only open", cls, cs)
+		}
+	}
+	if rcs := p.runVerified.bits.chunks.Load(); rcs == nil || len(*rcs) != 1 {
 		t.Fatalf("Open at HighWater=65534 pre-sized %v runVerified chunks, want 1", rcs)
 	}
 
@@ -253,8 +266,8 @@ func TestVerifiedSetChunkBoundariesAndConcurrency(t *testing.T) {
 	}
 	for i := 0; i < 4; i++ {
 		id := first + node.UnitID(i)
-		if !p.pageVerified.has(id) {
-			t.Fatalf("post-commit pageVerified.has(%d) == false across chunk seam", id)
+		if !p.pageVerified.has(id, 1) {
+			t.Fatalf("post-commit pageVerified.has(%d, 1) == false across chunk seam", id)
 		}
 		got, ferr := p.Frame(id, 1)
 		if ferr != nil || got[8] != byte(0x40+i) {
@@ -278,8 +291,8 @@ func TestVerifiedSetChunkBoundariesAndConcurrency(t *testing.T) {
 	}
 	for i := 0; i < 4; i++ {
 		id := reusedID + node.UnitID(i)
-		if p.pageVerified.has(id) {
-			t.Fatalf("reallocation failed to clear pageVerified(%d)", id)
+		if p.pageVerified.has(id, 1) {
+			t.Fatalf("reallocation failed to clear pageVerified(%d, 1)", id)
 		}
 		frame := reusedBuf[i*UnitSize : (i+1)*UnitSize]
 		clear(frame)
@@ -335,4 +348,2021 @@ func TestVerifiedSetChunkBoundariesAndConcurrency(t *testing.T) {
 	if _, err := p2.Frame(65536, 1); !errors.Is(err, ErrPageDigest) {
 		t.Fatalf("tampered Frame(65536) in chunk 1 = %v, want ErrPageDigest", err)
 	}
+}
+
+func TestExemptFollowerFrameRejectionAndMaxAllocEpoch(t *testing.T) {
+	// 1. On the same open checksummed Pager, committing a multi-unit overflow
+	// extent (both direct Pager.AllocExtent and Shard.AllocExtent + Fold) whose
+	// follower unit carries forged 0x01 leaf bytes without a valid trailing XXH3
+	// frame digest must leave followers unmarked in pageVerified so Pager.Frame
+	// and Snap.Frame reject H+1 immediately with ErrPageDigest.
+	t.Run("same-open-committed-follower-not-page-verified", func(t *testing.T) {
+		p, _ := openMem(t, Options{poisonRecycled: true, Checksums: true})
+		t.Cleanup(func() { _ = p.Close() })
+
+		root, rbuf := p.AllocFrames(1, 1)
+		clear(rbuf)
+		rbuf[0] = byte(node.PageLeafInterleaved)
+
+		contentLen := uint64(UnitSize + 128) // 1 head + 2 followers = 3 units
+		stampExtent := func(hb, body []byte, seed byte) []byte {
+			clear(hb)
+			hb[0] = node.PageOverflowHead
+			binary.LittleEndian.PutUint64(hb[node.ExtentLenOff:], contentLen)
+			clear(body)
+			body[0] = byte(node.PageLeafInterleaved) // forged 0x01 leaf header in follower 1!
+			for i := 16; i < int(contentLen); i++ {
+				body[i] = seed ^ byte(i)
+			}
+			binary.LittleEndian.PutUint64(hb[node.ExtentRunDigestOff:], xxh3.Hash(body[:contentLen]))
+			return bytes.Clone(body[:contentLen])
+		}
+
+		h1, hb1, body1 := p.AllocExtent(contentLen)
+		want1 := stampExtent(hb1, body1, 0x33)
+
+		sh := p.NewShard()
+		h2, hb2, body2 := sh.AllocExtent(contentLen)
+		want2 := stampExtent(hb2, body2, 0x77)
+		p.Fold(sh)
+
+		if err := p.Commit(root); err != nil {
+			t.Fatal(err)
+		}
+		sn := p.Snapshot()
+		stripe := sn.Acquire()
+		defer sn.Release(stripe)
+
+		for _, tc := range []struct {
+			name string
+			head node.UnitID
+			want []byte
+		}{
+			{"pager-extent", h1, want1},
+			{"shard-extent", h2, want2},
+		} {
+			if !p.pageVerified.has(tc.head, 1) {
+				t.Fatalf("%s: head %d not marked pageVerified at width 1", tc.name, tc.head)
+			}
+			if p.pageVerified.has(tc.head, 2) {
+				t.Fatalf("%s: 1-unit extent head %d erroneously marked pageVerified at width 2", tc.name, tc.head)
+			}
+			for _, f := range []node.UnitID{tc.head + 1, tc.head + 2} {
+				if p.pageVerified.has(f, 1) {
+					t.Fatalf("%s: exempt follower %d erroneously marked pageVerified", tc.name, f)
+				}
+				if _, err := p.Frame(f, 1); !errors.Is(err, ErrPageDigest) {
+					t.Fatalf("%s: Pager.Frame(%d, 1) = %v, want ErrPageDigest", tc.name, f, err)
+				}
+				if _, err := sn.Frame(f, 1); !errors.Is(err, ErrPageDigest) {
+					t.Fatalf("%s: Snap.Frame(%d, 1) = %v, want ErrPageDigest", tc.name, f, err)
+				}
+			}
+			// Cached and judged multi-unit frame reads [head, head+2) spanning head + follower fail digest verification.
+			if _, err := p.Frame(tc.head, 2); !errors.Is(err, ErrPageDigest) {
+				t.Fatalf("%s: Pager.Frame(%d, 2) = %v, want ErrPageDigest", tc.name, tc.head, err)
+			}
+			if _, err := sn.Frame(tc.head, 2); !errors.Is(err, ErrPageDigest) {
+				t.Fatalf("%s: Snap.Frame(%d, 2) = %v, want ErrPageDigest", tc.name, tc.head, err)
+			}
+			if _, err := p.ReadJudged(nil, tc.head, 2); !errors.Is(err, ErrPageDigest) {
+				t.Fatalf("%s: Pager.ReadJudged(%d, 2) = %v, want ErrPageDigest", tc.name, tc.head, err)
+			}
+			if _, err := sn.ReadJudged(nil, tc.head, 2); !errors.Is(err, ErrPageDigest) {
+				t.Fatalf("%s: Snap.ReadJudged(%d, 2) = %v, want ErrPageDigest", tc.name, tc.head, err)
+			}
+			// Legitimate head + ExtentBody reads succeed on both Pager and Snap.
+			hbRead, err := p.Frame(tc.head, 1)
+			if err != nil {
+				t.Fatalf("%s: Pager.Frame(head=%d, 1): %v", tc.name, tc.head, err)
+			}
+			gotP, err := p.ExtentBody(tc.head, hbRead, contentLen)
+			if err != nil || !bytes.Equal(gotP, tc.want) {
+				t.Fatalf("%s: Pager.ExtentBody = (len=%d, %v)", tc.name, len(gotP), err)
+			}
+			gotS, err := sn.ExtentBody(tc.head, hbRead, contentLen)
+			if err != nil || !bytes.Equal(gotS, tc.want) {
+				t.Fatalf("%s: Snap.ExtentBody = (len=%d, %v)", tc.name, len(gotS), err)
+			}
+		}
+	})
+
+	// 2. Across plain, checksummed, and encrypted stores on both Pager and Shard,
+	// verify 3-tier MaxAllocEpoch (0 committed, 1 savepoint-frozen, 2 active;
+	// fresh and reused units; huge n and ^UnitID(0) wraparound clamping) and
+	// exempt follower frame rejection before and after SaveInto while ExtentBody
+	// and ExtentBodyJudged succeed.
+	encKey := bytes.Repeat([]byte{0x6b}, 32)
+	modes := []struct {
+		name      string
+		opt       Options
+		wantFrame error
+	}{
+		{"plain", Options{poisonRecycled: true}, node.ErrStructure},
+		{"checksums", Options{poisonRecycled: true, Checksums: true}, ErrPageDigest},
+		{"encrypted", Options{poisonRecycled: true, EncryptionKey: encKey}, ErrPageDigest},
+	}
+
+	type rwSurface interface {
+		Readable(first node.UnitID, n int) bool
+		Run(first node.UnitID, n int) []byte
+		Frame(first node.UnitID, n int) ([]byte, error)
+		ReadJudged(dst []byte, first node.UnitID, n int) ([]byte, error)
+		ExtentBody(head node.UnitID, hb []byte, length uint64) ([]byte, error)
+		ExtentBodyJudged(dst []byte, head node.UnitID, hb []byte, length uint64) ([]byte, error)
+		Writable(id node.UnitID, n int) []byte
+		MaxAllocEpoch(first node.UnitID, n int) uint8
+		Shadow(id node.UnitID, n int) (node.UnitID, []byte, error)
+		AllocFrames(frames, frameUnits int) (node.UnitID, []byte)
+		AllocExtent(contentLen uint64) (node.UnitID, []byte, []byte)
+	}
+
+	for _, m := range modes {
+		for _, useShard := range []bool{false, true} {
+			surfName := "pager"
+			if useShard {
+				surfName = "shard"
+			}
+			t.Run(fmt.Sprintf("%s/%s", m.name, surfName), func(t *testing.T) {
+				p, _ := openMem(t, m.opt)
+				t.Cleanup(func() { _ = p.Close() })
+
+				// Seed committed pages + 4 retired reusable units so reuse paths
+				// (p.sinceReused on Pager, s.allocAt on Shard) are exercised!
+				committedFrame, cbuf := p.AllocFrames(1, 1)
+				clear(cbuf)
+				cbuf[0] = byte(node.PageLeafInterleaved)
+				reclaimBase, rbuf := p.AllocFrames(4, 1)
+				clear(rbuf)
+				if err := p.Commit(committedFrame); err != nil {
+					t.Fatal(err)
+				}
+				p.RetireRun(reclaimBase, 4)
+				anchor2, abuf := p.AllocFrames(1, 1)
+				clear(abuf)
+				abuf[0] = byte(node.PageLeafInterleaved)
+				if err := p.Commit(anchor2); err != nil {
+					t.Fatal(err)
+				}
+
+				var rw rwSurface = p
+				var sh *Shard
+				if useShard {
+					sh = p.NewShard()
+					rw = sh
+				}
+				save := func() (spP Savepoint, spS ShardSavepoint) {
+					if useShard {
+						sh.SaveInto(&spS)
+					} else {
+						p.SaveInto(&spP)
+					}
+					return
+				}
+				rollback := func(spP Savepoint, spS ShardSavepoint) {
+					if useShard {
+						sh.RollbackTo(spS)
+					} else {
+						p.RollbackTo(spP)
+					}
+				}
+
+				// Empty dirty set fast path & non-positive n.
+				if got := rw.MaxAllocEpoch(committedFrame, 1); got != 0 {
+					t.Fatalf("empty dirty MaxAllocEpoch = %d, want 0", got)
+				}
+				if got := rw.MaxAllocEpoch(committedFrame, 0); got != 0 {
+					t.Fatalf("n=0 MaxAllocEpoch = %d, want 0", got)
+				}
+
+				// Reused single-unit allocation + multi-unit allocation + 3-unit overflow extent.
+				reused1, rb1 := rw.AllocFrames(1, 1)
+				if reused1 != reclaimBase {
+					t.Fatalf("expected reused unit %d, got %d", reclaimBase, reused1)
+				}
+				clear(rb1)
+				rb1[0] = byte(node.PageLeafInterleaved)
+
+				extLen := uint64(UnitSize + 200) // 1 head + 2 followers = 3 units
+				extHead, extHB, extBody := rw.AllocExtent(extLen)
+				clear(extHB)
+				extHB[0] = node.PageOverflowHead
+				binary.LittleEndian.PutUint64(extHB[node.ExtentLenOff:], extLen)
+				clear(extBody)
+				extBody[0] = byte(node.PageLeafInterleaved)
+				for i := 8; i < int(extLen); i++ {
+					extBody[i] = byte(0xA0 + (i & 0x1f))
+				}
+				if m.opt.Checksums {
+					binary.LittleEndian.PutUint64(extHB[node.ExtentRunDigestOff:], xxh3.Hash(extBody[:extLen]))
+				}
+				wantExt := bytes.Clone(extBody[:extLen])
+
+				fresh2, fb2 := rw.AllocFrames(2, 2) // two 2-unit fresh frames [fresh2, fresh2+4) in one slab
+				clear(fb2)
+				fb2[0] = byte(node.PageLeafInterleaved)
+				fb2[2*UnitSize] = byte(node.PageLeafInterleaved)
+				if rw.Writable(fresh2, 2) == nil || rw.Writable(fresh2+2, 2) == nil {
+					t.Fatalf("aligned 2-unit frame heads in multi-frame slab must be Writable")
+				}
+				if rw.Writable(fresh2+1, 2) != nil || rw.Run(fresh2+1, 2) != nil {
+					t.Fatalf("unaligned straddling span [fresh2+1, fresh2+3) must not be Writable or Run-addressable")
+				}
+				if _, err := rw.Frame(fresh2+1, 2); !errors.Is(err, node.ErrStructure) {
+					t.Fatalf("Frame(fresh2+1, 2) = %v, want ErrStructure", err)
+				}
+
+				// Active post-savepoint checks (epoch 2).
+				for _, u := range []node.UnitID{reused1, extHead, extHead + 1, extHead + 2, fresh2, fresh2 + 1} {
+					if got := rw.MaxAllocEpoch(u, 1); got != 2 {
+						t.Fatalf("active unit %d MaxAllocEpoch = %d, want 2", u, got)
+					}
+				}
+				if got := rw.MaxAllocEpoch(committedFrame, 1); got != 0 {
+					t.Fatalf("committed unit %d MaxAllocEpoch = %d, want 0", committedFrame, got)
+				}
+				if got := rw.MaxAllocEpoch(1, math.MaxInt/UnitSize); got != 2 {
+					t.Fatalf("huge span MaxAllocEpoch = %d, want 2", got)
+				}
+				if got := rw.MaxAllocEpoch(^node.UnitID(0)-2, 16); got != 0 {
+					t.Fatalf("top-of-uint64 span wrapped to dirty units: MaxAllocEpoch = %d, want 0", got)
+				}
+				if got := rw.MaxAllocEpoch(reused1, 0); got != 0 {
+					t.Fatalf("n=0 on dirty unit MaxAllocEpoch = %d, want 0", got)
+				}
+				if got := rw.MaxAllocEpoch(reused1, -5); got != 0 {
+					t.Fatalf("n=-5 on dirty unit MaxAllocEpoch = %d, want 0", got)
+				}
+
+				checkExemptGuards := func(phase string, headWritable bool) {
+					t.Helper()
+					if (rw.Writable(extHead, 1) != nil) != headWritable {
+						t.Fatalf("%s: Writable(extHead=%d, 1) non-nil=%v, want %v", phase, extHead, rw.Writable(extHead, 1) != nil, headWritable)
+					}
+					if rw.Writable(extHead+1, 1) != nil {
+						t.Fatalf("%s: Writable(follower=%d, 1) must be nil", phase, extHead+1)
+					}
+					if rw.Writable(extHead, 2) != nil {
+						t.Fatalf("%s: Writable([head, follower]=%d+2) must be nil", phase, extHead)
+					}
+					if rw.Run(extHead+1, 1) != nil {
+						t.Fatalf("%s: Run(follower=%d, 1) must be nil", phase, extHead+1)
+					}
+					if rw.Run(extHead, 2) != nil {
+						t.Fatalf("%s: Run([head, follower]=%d+2) must be nil", phase, extHead)
+					}
+					if _, err := rw.Frame(extHead+1, 1); !errors.Is(err, m.wantFrame) {
+						t.Fatalf("%s: Frame(follower, 1) = %v, want %v", phase, err, m.wantFrame)
+					}
+					if _, err := rw.Frame(extHead, 2); !errors.Is(err, m.wantFrame) {
+						t.Fatalf("%s: Frame([head, follower], 2) = %v, want %v", phase, err, m.wantFrame)
+					}
+					if _, err := rw.ReadJudged(nil, extHead+1, 1); !errors.Is(err, m.wantFrame) {
+						t.Fatalf("%s: ReadJudged(follower, 1) = %v, want %v", phase, err, m.wantFrame)
+					}
+					if _, err := rw.ReadJudged(nil, extHead, 2); !errors.Is(err, m.wantFrame) {
+						t.Fatalf("%s: ReadJudged([head, follower], 2) = %v, want %v", phase, err, m.wantFrame)
+					}
+					if _, _, err := rw.Shadow(extHead+1, 1); !errors.Is(err, m.wantFrame) {
+						t.Fatalf("%s: Shadow(follower, 1) = %v, want %v", phase, err, m.wantFrame)
+					}
+					if _, _, err := rw.Shadow(extHead, 2); !errors.Is(err, m.wantFrame) {
+						t.Fatalf("%s: Shadow([head, follower], 2) = %v, want %v", phase, err, m.wantFrame)
+					}
+					// Legitimate head + ExtentBody / ExtentBodyJudged / Readable succeed!
+					if !rw.Readable(extHead, 3) {
+						t.Fatalf("%s: Readable(extHead, 3) = false, want true", phase)
+					}
+					hbRead, err := rw.Frame(extHead, 1)
+					if err != nil {
+						t.Fatalf("%s: Frame(extHead, 1): %v", phase, err)
+					}
+					gotBody, err := rw.ExtentBody(extHead, hbRead, extLen)
+					if err != nil || !bytes.Equal(gotBody, wantExt) {
+						t.Fatalf("%s: ExtentBody = (len=%d, %v)", phase, len(gotBody), err)
+					}
+					gotJudged, err := rw.ExtentBodyJudged(nil, extHead, hbRead, extLen)
+					if err != nil || !bytes.Equal(gotJudged, wantExt) {
+						t.Fatalf("%s: ExtentBodyJudged = (len=%d, %v)", phase, len(gotJudged), err)
+					}
+				}
+
+				checkExemptGuards("pre-savepoint", true)
+
+				// Open savepoint: earlier allocations freeze to epoch 1!
+				spP, spS := save()
+				for _, u := range []node.UnitID{reused1, extHead, extHead + 1, extHead + 2, fresh2, fresh2 + 1} {
+					if got := rw.MaxAllocEpoch(u, 1); got != 1 {
+						t.Fatalf("frozen unit %d MaxAllocEpoch = %d, want 1", u, got)
+					}
+				}
+				if got := rw.MaxAllocEpoch(1, math.MaxInt/UnitSize); got != 1 {
+					t.Fatalf("frozen huge span MaxAllocEpoch = %d, want 1", got)
+				}
+				checkExemptGuards("post-savepoint", false)
+
+				// Allocate fresh post-savepoint frame -> epoch 2 while frozen stays epoch 1.
+				postFresh, pfb := rw.AllocFrames(1, 1)
+				clear(pfb)
+				pfb[0] = byte(node.PageLeafInterleaved)
+				if got := rw.MaxAllocEpoch(postFresh, 1); got != 2 {
+					t.Fatalf("post-savepoint fresh MaxAllocEpoch = %d, want 2", got)
+				}
+				if got := rw.MaxAllocEpoch(fresh2, 2); got != 1 {
+					t.Fatalf("frozen fresh2 MaxAllocEpoch = %d, want 1", got)
+				}
+				loSpan := min(fresh2, postFresh)
+				hiSpan := max(fresh2, postFresh)
+				if got := rw.MaxAllocEpoch(loSpan, int(hiSpan-loSpan)+1); got != 2 {
+					t.Fatalf("mixed epoch 1+2 span MaxAllocEpoch = %d, want 2", got)
+				}
+				if got := rw.MaxAllocEpoch(1, math.MaxInt/UnitSize); got != 2 {
+					t.Fatalf("mixed huge span MaxAllocEpoch = %d, want 2", got)
+				}
+
+				// Rollback post-savepoint allocation: postFresh disappears (0), frozen remains dirty.
+				rollback(spP, spS)
+				if !useShard {
+					if got := rw.MaxAllocEpoch(postFresh, 1); got != 0 {
+						t.Fatalf("rolled-back postFresh MaxAllocEpoch = %d, want 0", got)
+					}
+				}
+				p.Abort()
+			})
+		}
+	}
+}
+
+func TestDirtyExactFrameBoundsAndSlabCoalescing(t *testing.T) {
+	encKey := bytes.Repeat([]byte{0x5a}, 32)
+	modes := []struct {
+		name string
+		opt  Options
+	}{
+		{"plain", Options{poisonRecycled: true, Windows: WindowsOff}},
+		{"checksums", Options{poisonRecycled: true, Checksums: true, Windows: WindowsOff}},
+		{"encrypted", Options{poisonRecycled: true, EncryptionKey: encKey, Windows: WindowsOff}},
+	}
+
+	type rwSurface interface {
+		Readable(first node.UnitID, n int) bool
+		Run(first node.UnitID, n int) []byte
+		Frame(first node.UnitID, n int) ([]byte, error)
+		ReadJudged(dst []byte, first node.UnitID, n int) ([]byte, error)
+		ExtentBody(head node.UnitID, hb []byte, length uint64) ([]byte, error)
+		ExtentBodyJudged(dst []byte, head node.UnitID, hb []byte, length uint64) ([]byte, error)
+		Writable(id node.UnitID, n int) []byte
+		Shadow(id node.UnitID, n int) (node.UnitID, []byte, error)
+		AllocFrames(frames, frameUnits int) (node.UnitID, []byte)
+		AllocExtent(contentLen uint64) (node.UnitID, []byte, []byte)
+	}
+
+	for _, m := range modes {
+		for _, useShard := range []bool{false, true} {
+			surf := "pager"
+			if useShard {
+				surf = "shard"
+			}
+			t.Run(fmt.Sprintf("%s/%s", m.name, surf), func(t *testing.T) {
+				rv := &recordingVFS{memVFS: newMemVFSSized(32 << 20)}
+				opt := m.opt
+				opt.MaxSize = 32 << 20
+				opt.VFS = rv
+				p, err := Create("", opt)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = p.Close() })
+
+				var rw rwSurface = p
+				var sh *Shard
+				if useShard {
+					sh = p.NewShard()
+					rw = sh
+				}
+
+				// 1. Multi-frame 4 KiB slab AllocFrames(32, 1): each head [s4+i, s4+i+1)
+				// answers only at n == 1; n == 2 straddles and ExtentBody are rejected.
+				s4, b4 := rw.AllocFrames(32, 1)
+				clear(b4)
+				for i := 0; i < 32; i++ {
+					b4[i*UnitSize] = byte(node.PageLeafInterleaved)
+					b4[i*UnitSize+8] = byte(i + 1)
+				}
+				for _, idx := range []int{0, 1, 15, 30, 31} {
+					id := s4 + node.UnitID(idx)
+					if !rw.Readable(id, 1) || rw.Writable(id, 1) == nil || rw.Run(id, 1) == nil {
+						t.Fatalf("4 KiB frame %d not readable/writable at n=1", id)
+					}
+					if f, err := rw.Frame(id, 1); err != nil || f[8] != byte(idx+1) {
+						t.Fatalf("Frame(%d, 1) = (%v, %v)", id, len(f), err)
+					}
+					for _, badN := range []int{-1, 0, 2, 4, 32, 1 << 52, (1 << 52) + 1} {
+						if rw.Readable(id, badN) {
+							t.Fatalf("Readable(%d, %d) == true on 1-unit frame in 32-frame slab", id, badN)
+						}
+						if rw.Writable(id, badN) != nil {
+							t.Fatalf("Writable(%d, %d) != nil on 1-unit frame in 32-frame slab", id, badN)
+						}
+						if rw.Run(id, badN) != nil {
+							t.Fatalf("Run(%d, %d) != nil on 1-unit frame in 32-frame slab", id, badN)
+						}
+						if _, err := rw.Frame(id, badN); !errors.Is(err, node.ErrStructure) {
+							t.Fatalf("Frame(%d, %d) = %v, want ErrStructure", id, badN, err)
+						}
+						if _, err := rw.ReadJudged(nil, id, badN); !errors.Is(err, node.ErrStructure) {
+							t.Fatalf("ReadJudged(%d, %d) = %v, want ErrStructure", id, badN, err)
+						}
+						if _, _, err := rw.Shadow(id, badN); !errors.Is(err, node.ErrStructure) {
+							t.Fatalf("Shadow(%d, %d) = %v, want ErrStructure", id, badN, err)
+						}
+					}
+				}
+				// Multi-frame node slab must NOT masquerade as an overflow extent body.
+				if _, err := rw.ExtentBody(s4, b4[:UnitSize], 128); !errors.Is(err, node.ErrStructure) {
+					t.Fatalf("ExtentBody on node slab = %v, want ErrStructure", err)
+				}
+				if _, err := rw.ExtentBodyJudged(nil, s4, b4[:UnitSize], 128); !errors.Is(err, node.ErrStructure) {
+					t.Fatalf("ExtentBodyJudged on node slab = %v, want ErrStructure", err)
+				}
+
+				// 2. Multi-frame 8 KiB slab AllocFrames(16, 2): frame heads answer only at n == 2
+				// (rejecting prefix n == 1 and straddle n == 4); interiors W+1 reject every n.
+				s8, b8 := rw.AllocFrames(16, 2)
+				clear(b8)
+				for i := 0; i < 16; i++ {
+					b8[i*2*UnitSize] = byte(node.PageLeafInterleaved)
+					b8[i*2*UnitSize+8] = byte(0x80 + i)
+				}
+				for _, fIdx := range []int{0, 1, 7, 15} {
+					head := s8 + node.UnitID(fIdx*2)
+					interior := head + 1
+					if !rw.Readable(head, 2) || rw.Writable(head, 2) == nil || rw.Run(head, 2) == nil {
+						t.Fatalf("8 KiB frame head %d not readable/writable at n=2", head)
+					}
+					if f, err := rw.Frame(head, 2); err != nil || len(f) != 2*UnitSize || f[8] != byte(0x80+fIdx) {
+						t.Fatalf("Frame(%d, 2) = (len=%d, %v)", head, len(f), err)
+					}
+					for _, badHeadN := range []int{-1, 0, 1, 3, 4, 32, 1 << 52, (1 << 52) + 2} {
+						if rw.Readable(head, badHeadN) || rw.Writable(head, badHeadN) != nil || rw.Run(head, badHeadN) != nil {
+							t.Fatalf("8 KiB head %d accepted bad width %d", head, badHeadN)
+						}
+						if _, err := rw.Frame(head, badHeadN); !errors.Is(err, node.ErrStructure) {
+							t.Fatalf("Frame(head=%d, %d) = %v, want ErrStructure", head, badHeadN, err)
+						}
+						if _, err := rw.ReadJudged(nil, head, badHeadN); !errors.Is(err, node.ErrStructure) {
+							t.Fatalf("ReadJudged(head=%d, %d) = %v, want ErrStructure", head, badHeadN, err)
+						}
+						if _, _, err := rw.Shadow(head, badHeadN); !errors.Is(err, node.ErrStructure) {
+							t.Fatalf("Shadow(head=%d, %d) = %v, want ErrStructure", head, badHeadN, err)
+						}
+					}
+					for _, intN := range []int{-1, 0, 1, 2, 4, 1 << 52, (1 << 52) + 1} {
+						if rw.Readable(interior, intN) || rw.Writable(interior, intN) != nil || rw.Run(interior, intN) != nil {
+							t.Fatalf("8 KiB interior %d accepted width %d", interior, intN)
+						}
+						if _, err := rw.Frame(interior, intN); !errors.Is(err, node.ErrStructure) {
+							t.Fatalf("Frame(interior=%d, %d) = %v, want ErrStructure", interior, intN, err)
+						}
+						if _, err := rw.ReadJudged(nil, interior, intN); !errors.Is(err, node.ErrStructure) {
+							t.Fatalf("ReadJudged(interior=%d, %d) = %v, want ErrStructure", interior, intN, err)
+						}
+						if _, _, err := rw.Shadow(interior, intN); !errors.Is(err, node.ErrStructure) {
+							t.Fatalf("Shadow(interior=%d, %d) = %v, want ErrStructure", interior, intN, err)
+						}
+					}
+				}
+
+				// 3. Real 3-unit overflow extent still passes Readable(extHead, 1..3) and ExtentBody.
+				extLen := uint64(UnitSize + 333)
+				extHead, extHB, extBody := rw.AllocExtent(extLen)
+				clear(extHB)
+				extHB[0] = node.PageOverflowHead
+				binary.LittleEndian.PutUint64(extHB[node.ExtentLenOff:], extLen)
+				for i := 0; i < int(extLen); i++ {
+					extBody[i] = byte(0x31 + (i % 97))
+				}
+				if m.opt.Checksums {
+					binary.LittleEndian.PutUint64(extHB[node.ExtentRunDigestOff:], xxh3.Hash(extBody[:extLen]))
+				}
+				for _, okN := range []int{1, 2, 3} {
+					if !rw.Readable(extHead, okN) {
+						t.Fatalf("Readable(extHead=%d, %d) = false, want true", extHead, okN)
+					}
+				}
+				if rw.Readable(extHead, 4) || rw.Readable(extHead+1, 1) || rw.Readable(extHead+1, 2) {
+					t.Fatal("Readable accepted past-end or follower start on overflow extent")
+				}
+				if got, err := rw.ExtentBody(extHead, extHB, extLen); err != nil || !bytes.Equal(got, extBody[:extLen]) {
+					t.Fatalf("ExtentBody on dirty extent = (len=%d, %v)", len(got), err)
+				}
+
+				// 4. Commit and verify unencrypted multi-frame slabs coalesce into 1 Pwrite per slab!
+				if useShard {
+					p.Fold(sh)
+				}
+				rv.resetRecording(0)
+				if err := p.Commit(s4); err != nil {
+					t.Fatalf("Commit: %v", err)
+				}
+				if len(m.opt.EncryptionKey) == 0 {
+					pw := rv.snapshotPwrites()
+					// Three contiguous slab allocations: s4 (32 units), s8 (32 units), extHead (3 units) -> exactly 3 data Pwrites!
+					if len(pw) != 3 || pw[0].n != 32*UnitSize || pw[1].n != 32*UnitSize || pw[2].n != 3*UnitSize {
+						t.Fatalf("unencrypted slab Pwrites = %+v, want [32*4096, 32*4096, 3*4096]", pw)
+					}
+				}
+				// Verify committed frames decode at their declared geometry after Commit.
+				if f, err := p.Frame(s4+31, 1); err != nil || f[8] != 32 {
+					t.Fatalf("committed 4 KiB frame = (len=%d, %v)", len(f), err)
+				}
+				if f, err := p.Frame(s8+30, 2); err != nil || f[8] != 0x80+15 {
+					t.Fatalf("committed 8 KiB frame = (len=%d, %v)", len(f), err)
+				}
+			})
+		}
+	}
+}
+
+func TestFrameVerifiedWidthClassesCrossGeometryAndPartialReuse(t *testing.T) {
+	// 1. Direct frameVerified unit checks: presize only fv[0], non-power-of-two widths
+	// are no-ops, clearUnit(0) clamps cleanly without uint64 underflow, and clearUnit(pid)
+	// invalidates every wider class frame [h, h+(1<<cls)) covering pid without touching neighbours.
+	var fv frameVerified
+	fv.presize(1024)
+	if fv[0].chunks.Load() == nil {
+		t.Fatal("presize did not initialize fv[0]")
+	}
+	for cls := 1; cls < slabClasses; cls++ {
+		if fv[cls].chunks.Load() != nil {
+			t.Fatalf("presize initialized fv[%d]", cls)
+		}
+	}
+	for _, badW := range []int{-1, 0, 3, 5, 7, 12, 32} {
+		fv.set(10, badW)
+		if fv.has(10, badW) {
+			t.Fatalf("invalid frame width %d reported verified", badW)
+		}
+	}
+	// Low-address underflow boundary at pid == 0 and pid == 1 across all classes 1,2,4,8,16.
+	for _, w := range []int{1, 2, 4, 8, 16} {
+		fv.set(0, w)
+		fv.set(1, w)
+		fv.set(20, w)
+	}
+	fv.clearUnit(0)
+	for _, w := range []int{1, 2, 4, 8, 16} {
+		if fv.has(0, w) {
+			t.Fatalf("clearUnit(0) left has(0, %d) == true", w)
+		}
+		if !fv.has(1, w) || !fv.has(20, w) {
+			t.Fatalf("clearUnit(0) disturbed disjoint frame at width %d", w)
+		}
+	}
+	// Interior unit pid == 35 belongs to [20, 36) at width 16 (20 + 15 == 35),
+	// [28, 36) at width 8, [32, 36) at width 4, [34, 36) at width 2, and [35, 36) at width 1,
+	// while [19, 35) at width 16 ends at 34 and MUST remain verified!
+	fv.set(19, 16)
+	fv.set(36, 16)
+	fv.set(34, 2)
+	fv.set(33, 2)
+	fv.clearUnit(35)
+	if fv.has(20, 16) || fv.has(34, 2) {
+		t.Fatalf("clearUnit(35) failed to clear straddling frames: has(20,16)=%v has(34,2)=%v", fv.has(20, 16), fv.has(34, 2))
+	}
+	if !fv.has(19, 16) || !fv.has(36, 16) || !fv.has(33, 2) {
+		t.Fatalf("clearUnit(35) cleared non-overlapping frames: (19,16)=%v (36,16)=%v (33,2)=%v",
+			fv.has(19, 16), fv.has(36, 16), fv.has(33, 2))
+	}
+	fv.reset()
+	for _, w := range []int{1, 2, 4, 8, 16} {
+		if fv.has(1, w) || fv.has(19, w) {
+			t.Fatalf("reset left verified bit at width %d", w)
+		}
+	}
+
+	// 2. Same-open checksummed Pager & Snap cross-geometry rejection + partial reuse invalidation.
+	v := newMemVFS()
+	p, err := Create("", Options{poisonRecycled: true, Checksums: true, MaxSize: 16 << 20, VFS: v})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = p.Close() })
+
+	cfg4K := node.Config{PageSize: 4096, GroupTarget: 8, Checksums: true}
+	cfg8K := node.Config{PageSize: 8192, GroupTarget: 8, Checksums: true}
+
+	// Valid 4 KiB 0x03 BranchPlain followed immediately by another valid 4 KiB leaf unit!
+	leaf4K, leaf4KBuf := p.AllocFrames(1, 1)
+	clear(leaf4KBuf)
+	(node.LeafInterleaved{}).Build(&cfg4K, leaf4KBuf, []node.Entry{{Key: []byte("a"), Val: []byte("1")}})
+
+	branch4K, branch4KBuf := p.AllocFrames(1, 1)
+	clear(branch4KBuf)
+	(node.BranchPlain{}).Build(&cfg4K, branch4KBuf, []node.Sep{{Key: []byte("m"), Ptr: leaf4K}}, leaf4K)
+
+	follow4K, follow4KBuf := p.AllocFrames(1, 1)
+	clear(follow4KBuf)
+	(node.LeafInterleaved{}).Build(&cfg4K, follow4KBuf, []node.Entry{{Key: []byte("z"), Val: []byte("2")}})
+	if follow4K != branch4K+1 {
+		t.Fatalf("expected follow4K=%d adjacent to branch4K=%d", follow4K, branch4K+1)
+	}
+
+	// Valid 8 KiB (2-unit) leaf frame [frame8K, frame8K+2) AND a second 8 KiB frame [ret8K, ret8K+2) for partial reuse.
+	frame8K, frame8KBuf := p.AllocFrames(1, 2)
+	clear(frame8KBuf)
+	(node.LeafInterleaved{}).Build(&cfg8K, frame8KBuf, []node.Entry{{Key: []byte("wide"), Val: bytes.Repeat([]byte{'W'}, 900)}})
+
+	ret8K, ret8KBuf := p.AllocFrames(1, 2)
+	clear(ret8KBuf)
+	(node.LeafInterleaved{}).Build(&cfg8K, ret8KBuf, []node.Entry{{Key: []byte("ret"), Val: bytes.Repeat([]byte{'R'}, 900)}})
+
+	if err := p.Commit(branch4K); err != nil {
+		t.Fatal(err)
+	}
+	sn := p.Snapshot()
+	stripe := sn.Acquire()
+
+	// Exact geometry succeeds on both Pager and Snap.
+	if _, err := p.Frame(branch4K, 1); err != nil {
+		t.Fatalf("Pager.Frame(branch4K, 1): %v", err)
+	}
+	if _, err := sn.Frame(branch4K, 1); err != nil {
+		t.Fatalf("Snap.Frame(branch4K, 1): %v", err)
+	}
+	if _, err := p.Frame(frame8K, 2); err != nil {
+		t.Fatalf("Pager.Frame(frame8K, 2): %v", err)
+	}
+	if _, err := sn.Frame(frame8K, 2); err != nil {
+		t.Fatalf("Snap.Frame(frame8K, 2): %v", err)
+	}
+
+	// Cross-geometry reads MUST run digestOf and fail with ErrPageDigest on the same open Pager and Snap!
+	if _, err := p.Frame(branch4K, 2); !errors.Is(err, ErrPageDigest) {
+		t.Fatalf("Pager.Frame(branch4K, 2) = %v, want ErrPageDigest", err)
+	}
+	if _, err := sn.Frame(branch4K, 2); !errors.Is(err, ErrPageDigest) {
+		t.Fatalf("Snap.Frame(branch4K, 2) = %v, want ErrPageDigest", err)
+	}
+	if _, err := p.Frame(frame8K, 1); !errors.Is(err, ErrPageDigest) {
+		t.Fatalf("Pager.Frame(frame8K, 1) = %v, want ErrPageDigest", err)
+	}
+	if _, err := sn.Frame(frame8K, 1); !errors.Is(err, ErrPageDigest) {
+		t.Fatalf("Snap.Frame(frame8K, 1) = %v, want ErrPageDigest", err)
+	}
+	sn.Release(stripe)
+
+	// 3. Partial reuse of ONLY interior unit ret8K+1 from retired 8 KiB [ret8K, ret8K+2) MUST clear has(ret8K, 2)!
+	if !p.pageVerified.has(ret8K, 2) {
+		t.Fatalf("expected ret8K=%d verified at width 2 after Commit", ret8K)
+	}
+	// Retire ONLY ret8K+1 (simulating partial reclamation / interior unit reallocation) and advance ReclaimFloor.
+	p.Retire(ret8K + 1)
+	anchor, abuf := p.AllocFrames(1, 1)
+	clear(abuf)
+	abuf[0] = byte(node.PageLeafInterleaved)
+	if err := p.Commit(anchor); err != nil {
+		t.Fatal(err)
+	}
+	reusedTail, rtBuf := p.AllocFrames(1, 1)
+	if reusedTail != ret8K+1 {
+		t.Fatalf("expected to reclaim ret8K+1=%d, got %d", ret8K+1, reusedTail)
+	}
+	if p.pageVerified.has(ret8K, 2) {
+		t.Fatalf("reallocating interior unit %d left pageVerified.has(%d, 2) == true", ret8K+1, ret8K)
+	}
+	clear(rtBuf)
+	(node.LeafInterleaved{}).Build(&cfg4K, rtBuf, []node.Entry{{Key: []byte("new4k"), Val: []byte("v")}})
+	if err := p.Commit(reusedTail); err != nil {
+		t.Fatal(err)
+	}
+	// Now [ret8K, ret8K+2) has old first unit + new 4 KiB second unit -> Frame(ret8K, 2) MUST fail with ErrPageDigest!
+	if _, err := p.Frame(ret8K, 2); !errors.Is(err, ErrPageDigest) {
+		t.Fatalf("Pager.Frame(ret8K=%d, 2) after interior unit reuse = %v, want ErrPageDigest", ret8K, err)
+	}
+	sn2 := p.Snapshot()
+	st2 := sn2.Acquire()
+	defer sn2.Release(st2)
+	if _, err := sn2.Frame(ret8K, 2); !errors.Is(err, ErrPageDigest) {
+		t.Fatalf("Snap.Frame(ret8K=%d, 2) after interior unit reuse = %v, want ErrPageDigest", ret8K, err)
+	}
+}
+
+func TestExtentVerifiedAndPlainCacheMultiUnitStraddleInvalidation(t *testing.T) {
+	// 1. Direct extentVerified boundary matrix: totalUnits <= 0 ignored, 1-unit vs
+	// 2..16-unit (spans only) vs >= 17-unit (spans + large), span width replacement,
+	// clearUnit(0/1) low-address bounds, ^UnitID(0) wraparound safety, and reset().
+	var ev extentVerified
+	for _, bad := range []int{-3, 0} {
+		ev.set(10, bad)
+		if ev.has(10) || len(ev.spans) != 0 || len(ev.large) != 0 {
+			t.Fatalf("extentVerified.set(10, %d) mutated state", bad)
+		}
+	}
+	// Low-address underflow check at pid == 0 and pid == 1.
+	ev.set(0, 2)
+	ev.set(2, 1)
+	ev.clearUnit(1)
+	if ev.has(0) || len(ev.spans) != 0 || !ev.has(2) {
+		t.Fatalf("clearUnit(1) on [0,2) + [2,3): has(0)=%v spans=%v has(2)=%v", ev.has(0), ev.spans, ev.has(2))
+	}
+	ev.set(0, 3)
+	ev.clearUnit(0)
+	if ev.has(0) || len(ev.spans) != 0 || !ev.has(2) {
+		t.Fatalf("clearUnit(0) left state: has(0)=%v spans=%v has(2)=%v", ev.has(0), ev.spans, ev.has(2))
+	}
+
+	// Replacement 20 -> 4 -> 1 cleans up ev.large and ev.spans.
+	ev.set(50, 20)
+	if len(ev.large) != 1 || ev.spans[50] != 20 {
+		t.Fatalf("set(50, 20): spans=%v large=%v", ev.spans, ev.large)
+	}
+	ev.set(50, 4)
+	if len(ev.large) != 0 || ev.spans[50] != 4 || !ev.has(50) {
+		t.Fatalf("set(50, 4) downgrade: spans=%v large=%v", ev.spans, ev.large)
+	}
+	ev.set(50, 1)
+	if len(ev.large) != 0 || len(ev.spans) != 0 || !ev.has(50) {
+		t.Fatalf("set(50, 1) downgrade: spans=%v large=%v", ev.spans, ev.large)
+	}
+
+	// Exact 16-unit boundary [10, 26) (spans only) and 17-unit boundary [40, 57) (spans + large),
+	// near-head clearUnit(62) on 20-unit [60, 80) removing from both spans and large,
+	// cross-chunk extent [65530, 65550) cleared via chunk-1 follower 65549, and clearUnit(^UnitID(0)).
+	ev.set(10, 16)
+	ev.set(40, 17)
+	ev.set(60, 20)
+	seamHead := node.UnitID(65530)
+	ev.set(seamHead, 20)
+
+	ev.clearUnit(26)              // first unit past [10, 26)
+	ev.clearUnit(57)              // first unit past [40, 57)
+	ev.clearUnit(65550)           // first unit past [65530, 65550)
+	ev.clearUnit(^node.UnitID(0)) // out-of-range clearUnit safe no-op
+	if !ev.has(10) || !ev.has(40) || !ev.has(seamHead) {
+		t.Fatalf("past-end clearUnit disturbed spans: 10=%v 40=%v seam=%v", ev.has(10), ev.has(40), ev.has(seamHead))
+	}
+	ev.clearUnit(25)    // last unit of [10, 26)
+	ev.clearUnit(56)    // last unit of [40, 57)
+	ev.clearUnit(62)    // within 15 units of [60, 80) -> must clear both spans[60] and large[60]
+	ev.clearUnit(65549) // chunk-1 follower of chunk-0 head 65530!
+	if ev.has(10) || ev.has(40) || ev.has(60) || ev.has(seamHead) || len(ev.spans) != 0 || len(ev.large) != 0 {
+		t.Fatalf("follower clearUnit left residue: 10=%v 40=%v 60=%v seam=%v spans=%v large=%v",
+			ev.has(10), ev.has(40), ev.has(60), ev.has(seamHead), ev.spans, ev.large)
+	}
+	ev.set(100, 18)
+	ev.reset()
+	if ev.has(2) || ev.has(50) || ev.has(100) || len(ev.spans) != 0 || len(ev.large) != 0 {
+		t.Fatalf("reset left residue: spans=%v large=%v", ev.spans, ev.large)
+	}
+
+	// 2. Checksummed Pager + Snap partial follower reuse of 3-unit [H, H+3) and
+	// 18-unit [H18, H18+18) overflow extents (leaving 0x06 heads untouched on disk!).
+	t.Run("checksums-partial-follower-reuse", func(t *testing.T) {
+		v := newMemVFS()
+		p, err := Create("", Options{poisonRecycled: true, Checksums: true, MaxSize: 16 << 20, VFS: v})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = p.Close() })
+
+		root, rbuf := p.AllocFrames(1, 1)
+		clear(rbuf)
+		rbuf[0] = byte(node.PageLeafInterleaved)
+
+		len3 := uint64(UnitSize + 250) // 1 head + 2 followers = 3 units
+		h3, hb3, body3 := p.AllocExtent(len3)
+		clear(hb3)
+		hb3[0] = node.PageOverflowHead
+		binary.LittleEndian.PutUint64(hb3[node.ExtentLenOff:], len3)
+		for i := 0; i < int(len3); i++ {
+			body3[i] = byte(0x41 + (i % 53))
+		}
+		binary.LittleEndian.PutUint64(hb3[node.ExtentRunDigestOff:], xxh3.Hash(body3[:len3]))
+
+		len18 := uint64(16*UnitSize + 500) // 1 head + 17 followers = 18 units (> 16 -> large!)
+		h18, hb18, body18 := p.AllocExtent(len18)
+		clear(hb18)
+		hb18[0] = node.PageOverflowHead
+		binary.LittleEndian.PutUint64(hb18[node.ExtentLenOff:], len18)
+		for i := 0; i < int(len18); i++ {
+			body18[i] = byte(0x61 + (i % 47))
+		}
+		binary.LittleEndian.PutUint64(hb18[node.ExtentRunDigestOff:], xxh3.Hash(body18[:len18]))
+
+		if err := p.Commit(root); err != nil {
+			t.Fatal(err)
+		}
+		if !p.RunVerified(h3) || !p.RunVerified(h18) {
+			t.Fatalf("expected post-commit RunVerified true for %d and %d", h3, h18)
+		}
+
+		// Reset runVerified to also prove cold Snap.ExtentBody verifies XXH3 and
+		// records the full span in extentVerified (while MarkRunVerified is a no-op).
+		p.runVerified.reset()
+		sn := p.Snapshot()
+		st := sn.Acquire()
+		p.MarkRunVerified(h3)
+		sn.MarkRunVerified(h3)
+		shNoop := p.NewShard()
+		shNoop.MarkRunVerified(h3)
+		p.Fold(shNoop)
+		if p.RunVerified(h3) || sn.RunVerified(h3) {
+			t.Fatal("MarkRunVerified must be a no-op on Pager, Shard, and Snap")
+		}
+
+		hb3Read, err := sn.Frame(h3, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := sn.ExtentBody(h3, hb3Read, len3); err != nil {
+			t.Fatalf("cold Snap.ExtentBody(h3): %v", err)
+		}
+		hb18Read, err := sn.Frame(h18, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := sn.ExtentBody(h18, hb18Read, len18); err != nil {
+			t.Fatalf("cold Snap.ExtentBody(h18): %v", err)
+		}
+		if !p.RunVerified(h3) || !p.RunVerified(h18) {
+			t.Fatal("ExtentBody did not populate span-tracked runVerified")
+		}
+		sn.Release(st)
+
+		// Retire ONLY tail followers [h3+1, h3+3) and h18+17, leaving 0x06 heads h3 and h18 untouched!
+		p.Retire(h3+1, h3+2, h18+17)
+		adv, advBuf := p.AllocFrames(1, 1)
+		clear(advBuf)
+		advBuf[0] = byte(node.PageLeafInterleaved)
+		if err := p.Commit(adv); err != nil {
+			t.Fatal(err)
+		}
+
+		reused, reusedBuf := p.AllocFrames(2, 1)
+		if reused != h3+1 {
+			t.Fatalf("expected reused follower run at %d, got %d", h3+1, reused)
+		}
+		// Allocate one more 1-unit frame to consume h18+17.
+		reused18, reused18Buf := p.AllocFrames(1, 1)
+		if reused18 != h18+17 {
+			t.Fatalf("expected reused tail follower %d, got %d", h18+17, reused18)
+		}
+		for i := 0; i < 2; i++ {
+			clear(reusedBuf[i*UnitSize : (i+1)*UnitSize])
+			reusedBuf[i*UnitSize] = byte(node.PageLeafInterleaved)
+			reusedBuf[i*UnitSize+16] = 0xCC
+		}
+		clear(reused18Buf)
+		reused18Buf[0] = byte(node.PageLeafInterleaved)
+		reused18Buf[16] = 0xDD
+		if p.RunVerified(h3) || p.RunVerified(h18) {
+			t.Fatalf("follower reallocation left RunVerified true: h3=%v h18=%v", p.RunVerified(h3), p.RunVerified(h18))
+		}
+		if err := p.Commit(reused); err != nil {
+			t.Fatal(err)
+		}
+		if p.RunVerified(h3) || p.RunVerified(h18) {
+			t.Fatalf("Commit after follower reuse re-set RunVerified on untouched heads: h3=%v h18=%v", p.RunVerified(h3), p.RunVerified(h18))
+		}
+
+		sn2 := p.Snapshot()
+		st2 := sn2.Acquire()
+		defer sn2.Release(st2)
+		for _, tc := range []struct {
+			head node.UnitID
+			len  uint64
+		}{
+			{h3, len3},
+			{h18, len18},
+		} {
+			// Head 0x06 frame itself is untouched and still passes Frame(head, 1)!
+			hbStillOK, ferr := p.Frame(tc.head, 1)
+			if ferr != nil {
+				t.Fatalf("untouched 0x06 head %d Frame failed: %v", tc.head, ferr)
+			}
+			if _, err := p.ExtentBody(tc.head, hbStillOK, tc.len); !errors.Is(err, node.ErrExtentRunDigest) {
+				t.Fatalf("Pager.ExtentBody(%d) after follower reuse = %v, want ErrExtentRunDigest", tc.head, err)
+			}
+			if _, err := sn2.ExtentBody(tc.head, hbStillOK, tc.len); !errors.Is(err, node.ErrExtentRunDigest) {
+				t.Fatalf("Snap.ExtentBody(%d) after follower reuse = %v, want ErrExtentRunDigest", tc.head, err)
+			}
+		}
+	})
+
+	// 3. Encrypted plainCache multi-unit straddle invalidation (both 8 KiB frame [U, U+2)
+	// reusing only U+1 and 3-unit overflow extent [H, H+3) reusing only H+2, including
+	// cross-shard hitMask==0 && multiCount>0, replacement, ring eviction, and ClearPlainCache).
+	t.Run("encrypted-plaincache-multi-unit-straddle", func(t *testing.T) {
+		// Verify cross-shard direct unit test on plainCache where dirty unit hashes to a
+		// different shard (with 0 cached entries -> hitMask == 0!) than the multi-unit head.
+		pc := newPlainCache()
+		var crossHead node.UnitID
+		for id := node.UnitID(10); ; id++ {
+			sh0, _ := plainSlotCoords(id)
+			sh1, _ := plainSlotCoords(id + 1)
+			if sh0 != sh1 {
+				crossHead = id
+				break
+			}
+		}
+		sh0, _ := plainSlotCoords(crossHead)
+		pc.put(nil, 0, crossHead, 2, false, make([]byte, 2*UnitSize))
+		if pc.shards[sh0].multiCount.Load() != 1 {
+			t.Fatalf("multiCount after 2-unit put = %d, want 1", pc.shards[sh0].multiCount.Load())
+		}
+		// Invalidating ONLY crossHead+1 (in shard sh1 != sh0, where sh1 is empty -> hitMask == 0!)
+		// MUST evict (crossHead, 2, false) from shard sh0 and drop multiCount back to 0!
+		pc.invalidateDirty(map[node.UnitID][]byte{crossHead + 1: nil})
+		if pc.get(crossHead, 2, false) != nil || pc.shards[sh0].multiCount.Load() != 0 {
+			t.Fatalf("cross-shard straddle invalidation failed: got=%v multiCount=%d",
+				pc.get(crossHead, 2, false), pc.shards[sh0].multiCount.Load())
+		}
+		// Replacement of 2-unit entry with 1-unit entry at same id must also decrement multiCount to 0.
+		pc.put(nil, 0, crossHead, 2, true, make([]byte, 2*UnitSize))
+		pc.put(nil, 0, crossHead, 1, false, make([]byte, UnitSize))
+		if pc.shards[sh0].multiCount.Load() != 0 {
+			t.Fatalf("2-unit -> 1-unit replacement left multiCount = %d, want 0", pc.shards[sh0].multiCount.Load())
+		}
+
+		// End-to-end encrypted Pager + Snap partial reuse of U+1 in [U, U+2) and H+2 in [H, H+3).
+		encKey := bytes.Repeat([]byte{0x4E}, file.KeySize)
+		v := newMemVFS()
+		p, err := Create("", Options{MaxSize: 16 << 20, EncryptionKey: encKey, VFS: v})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = p.Close() })
+
+		u8, u8Buf := p.AllocFrames(1, 2)
+		clear(u8Buf)
+		u8Buf[0] = byte(node.PageLeafInterleaved)
+		copy(u8Buf[32:], "WIDE-8K-FRAME")
+
+		extLen := uint64(UnitSize + 321) // 1 head + 2 followers [hExt+1, hExt+3)
+		hExt, hbExt, bodyExt := p.AllocExtent(extLen)
+		clear(hbExt)
+		hbExt[0] = node.PageOverflowHead
+		binary.LittleEndian.PutUint64(hbExt[node.ExtentLenOff:], extLen)
+		for i := 0; i < int(extLen); i++ {
+			bodyExt[i] = byte(0x90 + (i % 61))
+		}
+		if err := p.Commit(u8); err != nil {
+			t.Fatal(err)
+		}
+
+		// Warm plainCache for both (u8, 2, false) and (hExt+1, 2, true).
+		if _, err := p.Frame(u8, 2); err != nil {
+			t.Fatal(err)
+		}
+		hbDec, err := p.Frame(hExt, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := p.ExtentBody(hExt, hbDec, extLen); err != nil {
+			t.Fatal(err)
+		}
+		var hExtAuth [file.AEADOverhead]byte
+		copy(hExtAuth[:], hbDec[node.ExtentBodyAuthOff:node.ExtentBodyAuthOff+file.AEADOverhead])
+		if p.plainCache.get(u8, 2, false) == nil || p.plainCache.getAuth(hExt+1, 2, true, hExtAuth) == nil {
+			t.Fatal("expected multi-unit frame and overflow body in plainCache")
+		}
+
+		// Retire ONLY u8+1 and hExt+2 (leaving u8, hExt, and hExt+1 untouched on disk!).
+		p.Retire(u8+1, hExt+2)
+		adv, advBuf := p.AllocFrames(1, 1)
+		clear(advBuf)
+		advBuf[0] = byte(node.PageLeafInterleaved)
+		if err := p.Commit(adv); err != nil {
+			t.Fatal(err)
+		}
+
+		r1, r1Buf := p.AllocFrames(1, 1)
+		r2, r2Buf := p.AllocFrames(1, 1)
+		if r1 != u8+1 || r2 != hExt+2 {
+			t.Fatalf("reused units = (%d, %d), want (%d, %d)", r1, r2, u8+1, hExt+2)
+		}
+		clear(r1Buf)
+		r1Buf[0] = byte(node.PageLeafInterleaved)
+		clear(r2Buf)
+		r2Buf[0] = byte(node.PageLeafInterleaved)
+		if err := p.Commit(r1); err != nil {
+			t.Fatal(err)
+		}
+
+		if p.plainCache.get(u8, 2, false) != nil {
+			t.Fatal("stale 8 KiB frame (u8, 2, false) survived interior unit u8+1 reuse")
+		}
+		if p.plainCache.getAuth(hExt+1, 2, true, hExtAuth) != nil {
+			t.Fatal("stale 2-follower overflow body (hExt+1, 2, true) survived tail follower hExt+2 reuse")
+		}
+		for i := range p.plainCache.shards {
+			if mc := p.plainCache.shards[i].multiCount.Load(); mc != 0 {
+				t.Fatalf("shard %d multiCount = %d after straddle eviction, want 0", i, mc)
+			}
+		}
+
+		sn := p.Snapshot()
+		st := sn.Acquire()
+		defer sn.Release(st)
+		if _, err := p.Frame(u8, 2); !errors.Is(err, ErrPageDigest) {
+			t.Fatalf("Pager.Frame(u8, 2) after interior reuse = %v, want ErrPageDigest", err)
+		}
+		if _, err := sn.Frame(u8, 2); !errors.Is(err, ErrPageDigest) {
+			t.Fatalf("Snap.Frame(u8, 2) after interior reuse = %v, want ErrPageDigest", err)
+		}
+		hbStillOK, err := p.Frame(hExt, 1)
+		if err != nil {
+			t.Fatalf("untouched encrypted 0x06 head %d failed: %v", hExt, err)
+		}
+		if _, err := p.ExtentBody(hExt, hbStillOK, extLen); !errors.Is(err, node.ErrExtentRunDigest) {
+			t.Fatalf("Pager.ExtentBody(hExt) after tail follower reuse = %v, want ErrExtentRunDigest", err)
+		}
+		if _, err := sn.ExtentBody(hExt, hbStillOK, extLen); !errors.Is(err, node.ErrExtentRunDigest) {
+			t.Fatalf("Snap.ExtentBody(hExt) after tail follower reuse = %v, want ErrExtentRunDigest", err)
+		}
+
+		// Also verify ClearPlainCache resets multi and multiCount.
+		p.plainCache.put(p, p.writeSeq.Load(), 500, 4, false, make([]byte, 4*UnitSize))
+		p.ClearPlainCache()
+		for i := range p.plainCache.shards {
+			sh := &p.plainCache.shards[i]
+			sh.mu.Lock()
+			mc, mlen := sh.multiCount.Load(), len(sh.multi)
+			sh.mu.Unlock()
+			if mc != 0 || mlen != 0 {
+				t.Fatalf("ClearPlainCache left shard %d multiCount=%d len(multi)=%d", i, mc, mlen)
+			}
+		}
+	})
+}
+
+func TestWriteSeqFenceMidBatchRepopulationAndFailedWritebackCleanup(t *testing.T) {
+	// 1. Direct writeSeq seqlock fence checks for cacheFrameVerified, cacheRunVerified, and plainCache.put.
+	t.Run("seqlock-fence-drops-odd-and-stale-inserts", func(t *testing.T) {
+		pChk, _ := openMem(t, Options{Checksums: true})
+		t.Cleanup(func() { _ = pChk.Close() })
+
+		seq0 := pChk.writeSeq.Load()
+		if seq0&1 != 0 {
+			t.Fatalf("initial writeSeq = %d, want even", seq0)
+		}
+		pChk.beginMapWrite()
+		seqOdd := pChk.writeSeq.Load()
+		if seqOdd != seq0+1 || seqOdd&1 == 0 {
+			t.Fatalf("beginMapWrite writeSeq = %d, want odd %d", seqOdd, seq0+1)
+		}
+		// Odd seq0 (active map write) and pre-write seq0 (stale) must both drop insertions.
+		pChk.cacheFrameVerified(10, 2, seqOdd)
+		pChk.cacheFrameVerified(12, 1, seq0)
+		pChk.cacheRunVerified(20, 3, seqOdd)
+		pChk.cacheRunVerified(25, 2, seq0)
+		if pChk.pageVerified.has(10, 2) || pChk.pageVerified.has(12, 1) || pChk.RunVerified(20) || pChk.RunVerified(25) {
+			t.Fatal("cacheFrameVerified/cacheRunVerified accepted odd or stale seq0 during active map write")
+		}
+
+		pChk.endMapWrite()
+		seqEven2 := pChk.writeSeq.Load()
+		if seqEven2 != seq0+2 || seqEven2&1 != 0 {
+			t.Fatalf("endMapWrite writeSeq = %d, want even %d", seqEven2, seq0+2)
+		}
+		// Stale even seq0 (< seqEven2) must still be dropped; current seqEven2 succeeds.
+		pChk.cacheFrameVerified(12, 1, seq0)
+		pChk.cacheRunVerified(25, 2, seq0)
+		if pChk.pageVerified.has(12, 1) || pChk.RunVerified(25) {
+			t.Fatal("cacheFrameVerified/cacheRunVerified accepted stale even seq0 after endMapWrite")
+		}
+		pChk.cacheFrameVerified(12, 1, seqEven2)
+		pChk.cacheRunVerified(25, 2, seqEven2)
+		if !pChk.pageVerified.has(12, 1) || !pChk.RunVerified(25) {
+			t.Fatal("cacheFrameVerified/cacheRunVerified rejected current quiescent seqEven2")
+		}
+
+		// Encrypted plainCache.put seqlock checks.
+		encKey := bytes.Repeat([]byte{0x3C}, file.KeySize)
+		pEnc, _ := openMem(t, Options{EncryptionKey: encKey})
+		t.Cleanup(func() { _ = pEnc.Close() })
+
+		eSeq0 := pEnc.writeSeq.Load()
+		pEnc.beginMapWrite()
+		eOdd := pEnc.writeSeq.Load()
+		payload := bytes.Repeat([]byte{0x7A}, 2*UnitSize)
+		if got := pEnc.plainCache.put(pEnc, eOdd, 30, 2, false, payload); !bytes.Equal(got, payload) {
+			t.Fatal("plainCache.put with odd seq did not return caller buffer")
+		}
+		if got := pEnc.plainCache.put(pEnc, eSeq0, 32, 2, true, payload); !bytes.Equal(got, payload) {
+			t.Fatal("plainCache.put with stale seq did not return caller buffer")
+		}
+		if pEnc.plainCache.get(30, 2, false) != nil || pEnc.plainCache.get(32, 2, true) != nil || pEnc.PlainCacheEntries() != 0 {
+			t.Fatal("plainCache.put cached entry under odd or stale writeSeq")
+		}
+		pEnc.endMapWrite()
+		eEven2 := pEnc.writeSeq.Load()
+		pEnc.plainCache.put(pEnc, eSeq0, 30, 2, false, payload)
+		if pEnc.plainCache.get(30, 2, false) != nil {
+			t.Fatal("plainCache.put cached entry under stale even writeSeq")
+		}
+		pEnc.plainCache.put(pEnc, eEven2, 30, 2, false, payload)
+		if pEnc.plainCache.get(30, 2, false) == nil {
+			t.Fatal("plainCache.put rejected current quiescent writeSeq")
+		}
+	})
+
+	// 2. Mid-batch reader re-population on checksummed and encrypted Pager, plus
+	// rolled-back/aborted mmap windows and failed mid-Commit Pwrite / pre-slot Sync cleanup.
+	t.Run("mid-batch-repopulation-window-rollback-and-failed-commit", func(t *testing.T) {
+		rv := &recordingVFS{memVFS: newMemVFSSized(16 << 20)}
+		p, err := Create("", Options{MaxSize: 16 << 20, Checksums: true, Windows: WindowsOn, VFS: rv})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = p.Close() })
+
+		// Commit valid 1-unit frame u1, 2-unit frame [w2, w2+2), and 3-unit extent [h3, h3+3).
+		u1, u1Buf := p.AllocFrames(1, 1)
+		clear(u1Buf)
+		u1Buf[0] = byte(node.PageLeafInterleaved)
+		w2, w2Buf := p.AllocFrames(1, 2)
+		clear(w2Buf)
+		w2Buf[0] = byte(node.PageLeafInterleaved)
+		extLen := uint64(UnitSize + 100)
+		h3, hb3, body3 := p.AllocExtent(extLen)
+		clear(hb3)
+		hb3[0] = node.PageOverflowHead
+		binary.LittleEndian.PutUint64(hb3[node.ExtentLenOff:], extLen)
+		for i := 0; i < int(extLen); i++ {
+			body3[i] = 0x5B
+		}
+		binary.LittleEndian.PutUint64(hb3[node.ExtentRunDigestOff:], xxh3.Hash(body3[:extLen]))
+		if err := p.Commit(u1); err != nil {
+			t.Fatal(err)
+		}
+
+		// Capture a Snap referencing Seq 1's geometry (for whitebox corrupt-reference simulation
+		// after releasing its pin so u1, w2+1, and h3+2 pass ReclaimFloor!).
+		oldSnap := p.Snapshot()
+
+		p.Retire(u1, w2+1, h3+2)
+		adv, advBuf := p.AllocFrames(1, 1)
+		clear(advBuf)
+		advBuf[0] = byte(node.PageLeafInterleaved)
+		if err := p.Commit(adv); err != nil {
+			t.Fatal(err)
+		}
+
+		// (a) Window reuse + nested Save/RollbackTo + Abort:
+		// Open window 1 reusing u1 BEFORE Save, and window 2 reusing w2+1 AFTER Save!
+		win1, win1Buf, ok1 := p.AllocWindowFrames(1, 1)
+		if !ok1 || win1 != u1 {
+			t.Fatalf("AllocWindowFrames(1,1) = (%d, %v), want (%d, true)", win1, ok1, u1)
+		}
+		if p.writeSeq.Load()&1 == 0 {
+			t.Fatal("openWindow did not transition writeSeq to odd")
+		}
+		sp := p.Save()
+		win2, win2Buf, ok2 := p.AllocWindowFrames(1, 1)
+		if !ok2 || win2 != w2+1 {
+			t.Fatalf("AllocWindowFrames(1,1) #2 = (%d, %v), want (%d, true)", win2, ok2, w2+1)
+		}
+		// While windows are open (writeSeq odd!), oldSnap reads valid bytes before we clobber win2Buf:
+		// writeSeq fence must prevent oldSnap from re-setting pageVerified(w2, 2)!
+		if _, err := oldSnap.Frame(w2, 2); err != nil {
+			t.Fatalf("oldSnap.Frame(w2, 2) before window clobber: %v", err)
+		}
+		if p.pageVerified.has(w2, 2) {
+			t.Fatal("Snap.Frame re-populated pageVerified while write window was open (odd writeSeq)")
+		}
+		// Now clobber win2Buf in place (no digest!) and RollbackTo(sp):
+		win2Buf[0] = 0x77
+		win2Buf[100] ^= 0xFF
+		p.RollbackTo(sp)
+		// Window 1 is STILL open before sp, so writeSeq must still be odd!
+		if p.writeSeq.Load()&1 == 0 {
+			t.Fatal("RollbackTo cleared odd writeSeq while pre-savepoint window 1 remained open")
+		}
+		// Clobber win1Buf in place and Abort(): closes window 1, restores writeSeq to even, and leaves u1 & w2 unverified!
+		win1Buf[0] = 0x77
+		win1Buf[100] ^= 0xFF
+		p.Abort()
+		if p.writeSeq.Load()&1 != 0 {
+			t.Fatal("Abort left writeSeq odd after closing all windows")
+		}
+		if p.pageVerified.has(u1, 1) || p.pageVerified.has(w2, 2) {
+			t.Fatalf("aborted window writes left verified bits set: u1=%v w2=%v", p.pageVerified.has(u1, 1), p.pageVerified.has(w2, 2))
+		}
+		if _, err := oldSnap.Frame(u1, 1); !errors.Is(err, ErrPageDigest) {
+			t.Fatalf("Frame(u1, 1) after aborted window clobber = %v, want ErrPageDigest", err)
+		}
+		if _, err := oldSnap.Frame(w2, 2); !errors.Is(err, ErrPageDigest) {
+			t.Fatalf("Frame(w2, 2) after rolled-back window clobber = %v, want ErrPageDigest", err)
+		}
+
+		// Restore valid committed bytes at u1 and w2+1 so we can test slab mid-batch reader re-population + failed Pwrite!
+		fix1, fix1Buf := p.AllocFrames(1, 1)
+		fix2, fix2Buf := p.AllocFrames(1, 1)
+		fix3, fix3Buf := p.AllocFrames(1, 1)
+		if fix1 != u1 || fix2 != w2+1 || fix3 != h3+2 {
+			t.Fatalf("reused = (%d, %d, %d), want (%d, %d, %d)", fix1, fix2, fix3, u1, w2+1, h3+2)
+		}
+		clear(fix1Buf)
+		fix1Buf[0] = byte(node.PageLeafInterleaved)
+		clear(fix2Buf)
+		fix2Buf[0] = byte(node.PageLeafInterleaved)
+		clear(fix3Buf)
+		fix3Buf[0] = byte(node.PageLeafInterleaved)
+		if err := p.Commit(fix1); err != nil {
+			t.Fatal(err)
+		}
+
+		// Now commit fresh victim run [vHead, vHead+2) + 8K [vw8, vw8+2) + 3-unit extent [vh3, vh3+3),
+		// retire vHead+1, vw8+1, vh3+2, and advance ReclaimFloor!
+		vPair, vPairBuf := p.AllocFrames(2, 1)
+		clear(vPairBuf)
+		vPairBuf[0] = byte(node.PageLeafInterleaved)
+		vPairBuf[UnitSize] = byte(node.PageLeafInterleaved)
+		vw8, vw8Buf := p.AllocFrames(1, 2)
+		clear(vw8Buf)
+		vw8Buf[0] = byte(node.PageLeafInterleaved)
+		vh3, vhb3, vbody3 := p.AllocExtent(extLen)
+		clear(vhb3)
+		vhb3[0] = node.PageOverflowHead
+		binary.LittleEndian.PutUint64(vhb3[node.ExtentLenOff:], extLen)
+		for i := 0; i < int(extLen); i++ {
+			vbody3[i] = 0x3E
+		}
+		binary.LittleEndian.PutUint64(vhb3[node.ExtentRunDigestOff:], xxh3.Hash(vbody3[:extLen]))
+		if err := p.Commit(vPair); err != nil {
+			t.Fatal(err)
+		}
+		midSnap := p.Snapshot()
+
+		p.Retire(vPair, vPair+1, vw8+1, vh3+2)
+		adv2, adv2Buf := p.AllocFrames(1, 1)
+		clear(adv2Buf)
+		adv2Buf[0] = byte(node.PageLeafInterleaved)
+		if err := p.Commit(adv2); err != nil {
+			t.Fatal(err)
+		}
+
+		// (b) Failed mid-Commit Pwrite after 1st Pwrite overwrote [vPair, vPair+2) with an exempt follower
+		// AND after midSnap re-populated pageVerified(vPair+1, 1) mid-batch!
+		allocUntil := func(targets ...node.UnitID) node.UnitID {
+			need := map[node.UnitID]bool{}
+			for _, id := range targets {
+				need[id] = true
+			}
+			var last node.UnitID
+			for i := 0; i < 16 && len(need) > 0; i++ {
+				id, b := p.AllocFrames(1, 1)
+				clear(b)
+				b[0] = byte(node.PageLeafInterleaved)
+				b[24] = 0xEE
+				delete(need, id)
+				last = id
+			}
+			if len(need) > 0 {
+				t.Fatalf("failed to reclaim expected target units: remaining=%v", need)
+			}
+			return last
+		}
+
+		eReused, ehb, ebody := p.AllocExtent(1000) // 2 units -> reuses [vPair, vPair+2), making vPair+1 an exempt follower!
+		if eReused != vPair {
+			t.Fatalf("AllocExtent reused %d, want %d", eReused, vPair)
+		}
+		clear(ehb)
+		ehb[0] = node.PageOverflowHead
+		binary.LittleEndian.PutUint64(ehb[node.ExtentLenOff:], 1000)
+		clear(ebody)
+		ebody[0] = byte(node.PageLeafInterleaved) // forged leaf byte without trailing frame digest!
+		binary.LittleEndian.PutUint64(ehb[node.ExtentRunDigestOff:], xxh3.Hash(ebody[:1000]))
+
+		rW8 := allocUntil(vw8 + 1)
+
+		// Mid-batch (before Commit!), reset & re-populate pageVerified via midSnap reading old on-disk bytes!
+		p.pageVerified.reset()
+		p.runVerified.reset()
+		if _, err := midSnap.Frame(vPair+1, 1); err != nil {
+			t.Fatalf("mid-batch Snap.Frame(vPair+1): %v", err)
+		}
+		if _, err := midSnap.Frame(vw8, 2); err != nil {
+			t.Fatalf("mid-batch Snap.Frame(vw8, 2): %v", err)
+		}
+		if !p.pageVerified.has(vPair+1, 1) || !p.pageVerified.has(vw8, 2) {
+			t.Fatal("mid-batch Snap read did not populate pageVerified")
+		}
+
+		// Fail 2nd data Pwrite (after 1st Pwrite already overwrote lowest dirty run on disk; note vPair > prior RPL seg,
+		// so fail after vPair's Pwrite by failing the last Pwrite in the batch!):
+		rv.resetRecording(len(p.batchAllocs))
+		if err := p.Commit(rW8); !errors.Is(err, errTransient) {
+			t.Fatalf("expected mid-Commit Pwrite failure, got %v", err)
+		}
+		if p.writeSeq.Load()&1 != 0 {
+			t.Fatal("failed Commit left writeSeq odd")
+		}
+		if p.pageVerified.has(vPair+1, 1) || p.pageVerified.has(vw8, 2) {
+			t.Fatal("failed mid-Commit Pwrite left partially written dirty units marked verified")
+		}
+		p.Abort()
+
+		// (c) Full mid-batch re-population followed by successful Commit across frame (1 & 2 units) and extent run!
+		eReused2, ehb2, ebody2 := p.AllocExtent(1000)
+		if eReused2 != vPair {
+			t.Fatalf("AllocExtent #2 reused %d, want %d", eReused2, vPair)
+		}
+		clear(ehb2)
+		ehb2[0] = node.PageOverflowHead
+		binary.LittleEndian.PutUint64(ehb2[node.ExtentLenOff:], 1000)
+		clear(ebody2)
+		ebody2[0] = byte(node.PageLeafInterleaved)
+		binary.LittleEndian.PutUint64(ehb2[node.ExtentRunDigestOff:], xxh3.Hash(ebody2[:1000]))
+		rW82 := allocUntil(vw8+1, vh3+2)
+
+		// Mid-batch Snap reads old valid disk bytes for vw8 and vh3, re-populating pageVerified(vw8, 2) and runVerified(vh3)!
+		if _, err := midSnap.Frame(vw8, 2); err != nil {
+			t.Fatalf("mid-batch Snap.Frame(vw8, 2): %v", err)
+		}
+		vhbRead, err := midSnap.Frame(vh3, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := midSnap.ExtentBody(vh3, vhbRead, extLen); err != nil {
+			t.Fatalf("mid-batch Snap.ExtentBody(vh3): %v", err)
+		}
+		if !p.pageVerified.has(vw8, 2) || !p.RunVerified(vh3) {
+			t.Fatal("expected mid-batch Snap to re-populate pageVerified(vw8,2) and RunVerified(vh3)")
+		}
+
+		rv.resetRecording(0)
+		if err := p.Commit(rW82); err != nil {
+			t.Fatalf("Commit: %v", err)
+		}
+		if p.pageVerified.has(vPair+1, 1) || p.pageVerified.has(vw8, 2) || p.RunVerified(vh3) {
+			t.Fatalf("post-Commit invalidation missed mid-batch re-populated bits: follower=%v w8=%v h3=%v",
+				p.pageVerified.has(vPair+1, 1), p.pageVerified.has(vw8, 2), p.RunVerified(vh3))
+		}
+		if _, err := midSnap.Frame(vPair+1, 1); !errors.Is(err, ErrPageDigest) {
+			t.Fatalf("post-Commit Frame(vPair+1, 1) = %v, want ErrPageDigest", err)
+		}
+		if _, err := midSnap.Frame(vw8, 2); !errors.Is(err, ErrPageDigest) {
+			t.Fatalf("post-Commit Frame(vw8, 2) = %v, want ErrPageDigest", err)
+		}
+		if _, err := midSnap.ExtentBody(vh3, vhbRead, extLen); !errors.Is(err, node.ErrExtentRunDigest) {
+			t.Fatalf("post-Commit ExtentBody(vh3) = %v, want ErrExtentRunDigest", err)
+		}
+	})
+}
+
+func TestPlainCacheVerifyMuFenceAndFailedWindowCloseParity(t *testing.T) {
+	// 1. dirtyMask vs stale pre-lock hitMask inside plainCache.invalidateDirty:
+	// when multiMask != 0 forces shard acquisition after the pre-lock scan saw hitMask == 0,
+	// single-unit dirty entries inserted before sh.mu.Lock() must still be unlinked.
+	t.Run("invalidate-dirty-uses-dirty-mask-not-stale-hit-mask", func(t *testing.T) {
+		pc := newPlainCache()
+		var uShard0Dirty, uMidMulti, uTarget, uTargetMulti node.UnitID
+		const midShard = 1
+		const targetShard = 2
+		for id := node.UnitID(10); ; id++ {
+			shIdx, _ := plainSlotCoords(id)
+			if shIdx == 0 && uShard0Dirty == 0 {
+				uShard0Dirty = id
+			} else if shIdx == midShard && uMidMulti == 0 {
+				uMidMulti = id
+			} else if shIdx == targetShard && uTarget == 0 {
+				uTarget = id
+			} else if uTarget != 0 && shIdx == targetShard && id > uTarget+4 {
+				uTargetMulti = id
+				break
+			}
+		}
+		// Pre-populate uShard0Dirty in shard 0 (unlocked), a 2-unit entry in shard 1 (locked below),
+		// and a non-overlapping 2-unit entry in shard 2 (so shard 2 is in multiMask while hitMask
+		// for shard 2 is 0 during the pre-lock scan).
+		pc.put(nil, 0, uShard0Dirty, 1, false, []byte("shard0-canary"))
+		pc.put(nil, 0, uMidMulti, 2, false, make([]byte, 2*UnitSize))
+		pc.put(nil, 0, uTargetMulti, 2, false, make([]byte, 2*UnitSize))
+
+		pc.shards[midShard].mu.Lock()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			pc.invalidateDirty(map[node.UnitID][]byte{
+				uShard0Dirty: nil,
+				uTarget:      nil,
+			})
+		}()
+		// Once uShard0Dirty has been unlinked from shard 0, invalidateDirty is guaranteed
+		// to have completed its pre-lock scan (observing hitMask bit 2 == 0) and is parked
+		// on shard 1's mutex strictly before reaching shard 2.
+		for pc.get(uShard0Dirty, 1, false) != nil {
+			runtime.Gosched()
+		}
+		pc.put(nil, 0, uTarget, 1, false, []byte("late-single"))
+		pc.shards[midShard].mu.Unlock()
+		<-done
+
+		if got := pc.get(uTarget, 1, false); got != nil {
+			t.Fatalf("invalidateDirty skipped single-unit dirty key due to stale pre-lock hitMask: %q", got)
+		}
+		if got := pc.get(uTargetMulti, 2, false); got == nil {
+			t.Fatal("non-overlapping multi-unit entry was unexpectedly evicted")
+		}
+	})
+
+	// 2. plainCache.putNode verifyMu.RLock vs sealAndWriteEncrypted and Abort verifyMu.Lock:
+	// an in-flight reader miss that passed writeSeq == seq0 before Commit/Abort began must
+	// complete before invalidateDirty runs so stale pre-overwrite plaintext never survives.
+	t.Run("put-node-verifymu-fence-across-encrypted-commit-and-abort", func(t *testing.T) {
+		encKey := bytes.Repeat([]byte{0x6C}, file.KeySize)
+		rv := &recordingVFS{memVFS: newMemVFSSized(16 << 20)}
+		p, err := Create("", Options{MaxSize: 16 << 20, EncryptionKey: encKey, VFS: rv})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = p.Close() })
+
+		waitReaderRLock := func(onFail func()) {
+			deadline := time.Now().Add(5 * time.Second)
+			for {
+				if !p.verifyMu.TryLock() {
+					return
+				}
+				p.verifyMu.Unlock()
+				if time.Now().After(deadline) {
+					onFail()
+					t.Fatal("putNode did not acquire p.verifyMu.RLock before shard lock")
+				}
+				runtime.Gosched()
+			}
+		}
+
+		u1, u1Buf := p.AllocFrames(1, 1)
+		clear(u1Buf)
+		u1Buf[0] = byte(node.PageLeafInterleaved)
+		u1Buf[32] = 0x11
+		w2, w2Buf := p.AllocFrames(1, 2)
+		clear(w2Buf)
+		w2Buf[0] = byte(node.PageLeafInterleaved)
+		w2Buf[32] = 0x22
+		if err := p.Commit(u1); err != nil {
+			t.Fatal(err)
+		}
+		oldSnap := p.Snapshot()
+
+		p.Retire(u1, w2+1)
+		adv, advBuf := p.AllocFrames(1, 1)
+		clear(advBuf)
+		advBuf[0] = byte(node.PageLeafInterleaved)
+		if err := p.Commit(adv); err != nil {
+			t.Fatal(err)
+		}
+		p.ClearPlainCache()
+
+		// (a) Single-unit reuse u1: park reader inside putNode holding verifyMu.RLock, then verify
+		// encrypted Commit blocks on p.verifyMu.Lock() (!TryRLock()) before evicting stale1.
+		r1, r1Buf := p.AllocFrames(1, 1)
+		r2, r2Buf := p.AllocFrames(1, 1)
+		if r1 != u1 || r2 != w2+1 {
+			t.Fatalf("reused (%d, %d), want (%d, %d)", r1, r2, u1, w2+1)
+		}
+		clear(r1Buf)
+		r1Buf[0] = byte(node.PageLeafInterleaved)
+		r1Buf[32] = 0x99
+		clear(r2Buf)
+		r2Buf[0] = byte(node.PageLeafInterleaved)
+		r2Buf[32] = 0x88
+
+		seq0 := p.writeSeq.Load()
+		shIdx1, _ := plainSlotCoords(u1)
+		sh1 := &p.plainCache.shards[shIdx1]
+		stale1 := make([]byte, UnitSize)
+		stale1[0] = byte(node.PageLeafInterleaved)
+		stale1[32] = 0x11
+
+		sh1.mu.Lock()
+		var r1WG sync.WaitGroup
+		r1WG.Add(1)
+		go func() {
+			defer r1WG.Done()
+			p.plainCache.put(p, seq0, u1, 1, false, stale1)
+		}()
+		waitReaderRLock(func() {
+			sh1.mu.Unlock()
+			r1WG.Wait()
+		})
+
+		commitErr := make(chan error, 1)
+		go func() {
+			commitErr <- p.Commit(r1)
+		}()
+		for {
+			select {
+			case err := <-commitErr:
+				sh1.mu.Unlock()
+				r1WG.Wait()
+				t.Fatalf("encrypted Commit returned (%v) while reader putNode still held p.verifyMu.RLock", err)
+			default:
+			}
+			if !p.verifyMu.TryRLock() {
+				break
+			}
+			p.verifyMu.RUnlock()
+			runtime.Gosched()
+		}
+
+		sh1.mu.Unlock()
+		r1WG.Wait()
+		if err := <-commitErr; err != nil {
+			t.Fatalf("Commit: %v", err)
+		}
+		if got := p.PlainCacheEntries(); got != 0 {
+			t.Fatalf("PlainCacheEntries after Commit = %d, want 0 (stale putNode survived invalidateDirty)", got)
+		}
+		gotU1, err := oldSnap.Frame(u1, 1)
+		if err != nil {
+			t.Fatalf("post-Commit Frame(u1, 1): %v", err)
+		}
+		if gotU1[32] != 0x99 {
+			t.Fatalf("Frame(u1, 1)[32] = %#x, want new committed byte 0x99", gotU1[32])
+		}
+		if _, err := oldSnap.Frame(w2, 2); !errors.Is(err, ErrPageDigest) {
+			t.Fatalf("post-Commit Frame(w2, 2) = %v, want ErrPageDigest after w2+1 reuse", err)
+		}
+
+		// (b) 2-unit straddling reader (w2, 2) across Commit reusing w2+1, followed by Abort():
+		p.ClearPlainCache()
+		p.Retire(r1, r2)
+		adv2, adv2Buf := p.AllocFrames(1, 1)
+		clear(adv2Buf)
+		adv2Buf[0] = byte(node.PageLeafInterleaved)
+		if err := p.Commit(adv2); err != nil {
+			t.Fatal(err)
+		}
+		p.ClearPlainCache()
+
+		ab1, ab1Buf := p.AllocFrames(1, 1)
+		ab2, ab2Buf := p.AllocFrames(1, 1)
+		if ab1 != u1 || ab2 != w2+1 {
+			t.Fatalf("reused (%d, %d), want (%d, %d)", ab1, ab2, u1, w2+1)
+		}
+		clear(ab1Buf)
+		ab1Buf[0] = byte(node.PageLeafInterleaved)
+		clear(ab2Buf)
+		ab2Buf[0] = byte(node.PageLeafInterleaved)
+
+		// Force p.mapDirtied = true via a failed Commit Pwrite, then park a straddling 2-unit
+		// reader putNode across p.Abort() to verify Abort holds p.verifyMu.Lock() across invalidateDirty.
+		rv.resetRecording(1)
+		if err := p.Commit(ab1); !errors.Is(err, errTransient) {
+			t.Fatalf("expected failed Pwrite, got %v", err)
+		}
+		rv.resetRecording(0)
+
+		seqAbort := p.writeSeq.Load()
+		shIdx2, _ := plainSlotCoords(w2)
+		sh2 := &p.plainCache.shards[shIdx2]
+		stale2 := make([]byte, 2*UnitSize)
+		stale2[0] = byte(node.PageLeafInterleaved)
+		stale2[32] = 0x22
+
+		sh2.mu.Lock()
+		var abortReader sync.WaitGroup
+		abortReader.Add(1)
+		go func() {
+			defer abortReader.Done()
+			p.plainCache.put(p, seqAbort, w2, 2, false, stale2)
+		}()
+		waitReaderRLock(func() {
+			sh2.mu.Unlock()
+			abortReader.Wait()
+		})
+
+		abortDone := make(chan struct{})
+		go func() {
+			defer close(abortDone)
+			p.Abort()
+		}()
+		for {
+			select {
+			case <-abortDone:
+				sh2.mu.Unlock()
+				abortReader.Wait()
+				t.Fatal("Abort returned while reader putNode still held p.verifyMu.RLock")
+			default:
+			}
+			if !p.verifyMu.TryRLock() {
+				break
+			}
+			p.verifyMu.RUnlock()
+			runtime.Gosched()
+		}
+
+		sh2.mu.Unlock()
+		abortReader.Wait()
+		<-abortDone
+		if got := p.PlainCacheEntries(); got != 0 {
+			t.Fatalf("PlainCacheEntries after Abort = %d, want 0", got)
+		}
+	})
+
+	// 3. Failed WindowClose during RollbackTo and Abort must not leave writeSeq stuck odd
+	// once the discarded window allocations are truncated out of p.batchAllocs.
+	t.Run("failed-window-close-on-rollback-and-abort-restores-even-writeseq", func(t *testing.T) {
+		v := newMemVFSSized(16 << 20)
+		p, err := Create("", Options{MaxSize: 16 << 20, Checksums: true, Windows: WindowsOn, VFS: v})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = p.Close() })
+
+		baseID, baseBuf := p.AllocFrames(1, 1)
+		clear(baseBuf)
+		baseBuf[0] = byte(node.PageLeafInterleaved)
+		if err := p.Commit(baseID); err != nil {
+			t.Fatal(err)
+		}
+		sn := p.Snapshot()
+		defer sn.Release(sn.Acquire())
+
+		// (a) Zero pre-savepoint windows + failed WindowClose on RollbackTo(sp):
+		sp0 := p.Save()
+		if _, _, ok := p.AllocWindowFrames(1, 1); !ok {
+			t.Fatal("expected post-savepoint window allocation")
+		}
+		if p.writeSeq.Load()&1 == 0 {
+			t.Fatal("expected odd writeSeq while window is open")
+		}
+		v.failClose = 1
+		p.RollbackTo(sp0)
+		if p.mapWriteOpen || p.writeSeq.Load()&1 != 0 {
+			t.Fatalf("RollbackTo with failed post-sp WindowClose left mapWriteOpen=%v writeSeq=%d (want false, even)",
+				p.mapWriteOpen, p.writeSeq.Load())
+		}
+		p.pageVerified.reset()
+		if _, err := sn.Frame(baseID, 1); err != nil {
+			t.Fatalf("Snap.Frame(baseID): %v", err)
+		}
+		if !p.pageVerified.has(baseID, 1) {
+			t.Fatal("pageVerified caching remained disabled after RollbackTo with failed WindowClose")
+		}
+		p.Abort()
+
+		// (b) Pre-savepoint window stays open across RollbackTo(sp) even when post-sp WindowClose fails,
+		// and subsequent Abort() with failed WindowClose still restores even writeSeq!
+		if _, _, ok := p.AllocWindowFrames(1, 1); !ok {
+			t.Fatal("expected pre-savepoint window allocation")
+		}
+		sp1 := p.Save()
+		if _, _, ok := p.AllocWindowFrames(1, 1); !ok {
+			t.Fatal("expected post-savepoint window allocation")
+		}
+		v.failClose = 1
+		p.RollbackTo(sp1)
+		if !p.mapWriteOpen || p.writeSeq.Load()&1 == 0 {
+			t.Fatalf("RollbackTo cleared odd writeSeq while pre-savepoint window remained open: mapWriteOpen=%v writeSeq=%d",
+				p.mapWriteOpen, p.writeSeq.Load())
+		}
+
+		v.failClose = 1
+		p.Abort()
+		if p.mapWriteOpen || p.writeSeq.Load()&1 != 0 {
+			t.Fatalf("Abort with failed WindowClose left mapWriteOpen=%v writeSeq=%d (want false, even)",
+				p.mapWriteOpen, p.writeSeq.Load())
+		}
+		p.pageVerified.reset()
+		if _, err := sn.Frame(baseID, 1); err != nil {
+			t.Fatalf("Snap.Frame(baseID) after Abort: %v", err)
+		}
+		if !p.pageVerified.has(baseID, 1) {
+			t.Fatal("pageVerified caching remained disabled after Abort with failed WindowClose")
+		}
+	})
+
+	// 4. Encrypted overflow-extent plainCache entries: head-only unit reuse invalidation
+	// (both 1-follower and multi-follower), BodyAuth verification on cache hit, collision-chain
+	// prefix-clone auth preservation, and short hb refusal without panicking.
+	t.Run("encrypted-extent-body-head-reuse-auth-binding-and-short-hb", func(t *testing.T) {
+		encKey := bytes.Repeat([]byte{0x4E}, file.KeySize)
+		p, err := Create("", Options{MaxSize: 16 << 20, EncryptionKey: encKey, VFS: newMemVFSSized(16 << 20)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = p.Close() })
+
+		const (
+			len1 = uint64(512)            // 1 follower: [h1, h1+2)
+			len2 = uint64(UnitSize + 512) // 2 followers: [h2, h2+3)
+		)
+		h1, hb1, b1 := p.AllocExtent(len1)
+		clear(hb1)
+		hb1[0] = node.PageOverflowHead
+		binary.LittleEndian.PutUint64(hb1[node.ExtentLenOff:], len1)
+		for i := range b1[:len1] {
+			b1[i] = 0xA5
+		}
+		h2, hb2, b2 := p.AllocExtent(len2)
+		clear(hb2)
+		hb2[0] = node.PageOverflowHead
+		binary.LittleEndian.PutUint64(hb2[node.ExtentLenOff:], len2)
+		for i := range b2[:len2] {
+			b2[i] = 0x5A
+		}
+		if err := p.Commit(h1); err != nil {
+			t.Fatal(err)
+		}
+		sn := p.Snapshot()
+		defer sn.Release(sn.Acquire())
+
+		hb1Dec, err := p.Frame(h1, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hb2Dec, err := p.Frame(h2, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := p.ExtentBody(h1, hb1Dec, len1); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := p.ExtentBody(h2, hb2Dec, len2); err != nil {
+			t.Fatal(err)
+		}
+
+		var auth1, auth2 [file.AEADOverhead]byte
+		copy(auth1[:], hb1Dec[node.ExtentBodyAuthOff:node.ExtentBodyAuthOff+file.AEADOverhead])
+		copy(auth2[:], hb2Dec[node.ExtentBodyAuthOff:node.ExtentBodyAuthOff+file.AEADOverhead])
+		if p.plainCache.getAuth(h1+1, 1, true, auth1) == nil || p.plainCache.getAuth(h2+1, 2, true, auth2) == nil {
+			t.Fatal("expected 1-follower and 2-follower overflow bodies cached in plainCache")
+		}
+
+		// (a) Short hb slices refuse with ErrExtentRunDigest (warm cache, cold cache, and judged).
+		for _, shortLen := range []int{0, 24, node.ExtentBodyAuthOff + file.AEADOverhead - 1} {
+			if _, err := p.ExtentBody(h1, hb1Dec[:shortLen], len1); !errors.Is(err, node.ErrExtentRunDigest) {
+				t.Fatalf("encrypted warm ExtentBody with len(hb)=%d = %v, want ErrExtentRunDigest", shortLen, err)
+			}
+			if _, err := sn.ExtentBody(h1, hb1Dec[:shortLen], len1); !errors.Is(err, node.ErrExtentRunDigest) {
+				t.Fatalf("encrypted Snap.ExtentBody with len(hb)=%d = %v, want ErrExtentRunDigest", shortLen, err)
+			}
+			if _, err := p.ExtentBodyJudged(nil, h1, hb1Dec[:shortLen], len1); !errors.Is(err, node.ErrExtentRunDigest) {
+				t.Fatalf("encrypted ExtentBodyJudged with len(hb)=%d = %v, want ErrExtentRunDigest", shortLen, err)
+			}
+		}
+
+		// (b) Tampered BodyAuth bytes in hb must fail authentication even when plainCache is warm,
+		// while untampered hb1Dec continues hitting the cached plaintext.
+		for _, off := range []int{node.ExtentBodyAuthOff, node.ExtentBodyAuthOff + file.AEADOverhead - 1} {
+			badHB := bytes.Clone(hb1Dec)
+			badHB[off] ^= 0x01
+			if _, err := p.ExtentBody(h1, badHB, len1); !errors.Is(err, node.ErrExtentRunDigest) {
+				t.Fatalf("warm Pager.ExtentBody accepted tampered BodyAuth at byte %d: %v", off, err)
+			}
+			if _, err := sn.ExtentBody(h1, badHB, len1); !errors.Is(err, node.ErrExtentRunDigest) {
+				t.Fatalf("warm Snap.ExtentBody accepted tampered BodyAuth at byte %d: %v", off, err)
+			}
+		}
+		if got, err := p.ExtentBody(h1, hb1Dec, len1); err != nil || len(got) != int(len1) || got[0] != 0xA5 {
+			t.Fatalf("untampered warm ExtentBody failed after tampered probe: len=%d err=%v", len(got), err)
+		}
+
+		// (c) Head-only unit reuse: retire ONLY hh1 and hh2 (leaving hh1+1, hh2+1, hh2+2 untouched on disk!),
+		// advance ReclaimFloor, and reuse ONLY hh1 and hh2 as forged 0x06 overflow heads with zeroed BodyAuth.
+		p2, err := Create("", Options{MaxSize: 16 << 20, EncryptionKey: encKey, VFS: newMemVFSSized(16 << 20)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = p2.Close() })
+		hh1, hhb1, bb1 := p2.AllocExtent(len1)
+		clear(hhb1)
+		hhb1[0] = node.PageOverflowHead
+		binary.LittleEndian.PutUint64(hhb1[node.ExtentLenOff:], len1)
+		for i := range bb1[:len1] {
+			bb1[i] = 0xCC
+		}
+		hh2, hhb2, bb2 := p2.AllocExtent(len2)
+		clear(hhb2)
+		hhb2[0] = node.PageOverflowHead
+		binary.LittleEndian.PutUint64(hhb2[node.ExtentLenOff:], len2)
+		for i := range bb2[:len2] {
+			bb2[i] = 0xDD
+		}
+		if err := p2.Commit(hh1); err != nil {
+			t.Fatal(err)
+		}
+		hhb1Dec, err := p2.Frame(hh1, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hhb2Dec, err := p2.Frame(hh2, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := p2.ExtentBody(hh1, hhb1Dec, len1); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := p2.ExtentBody(hh2, hhb2Dec, len2); err != nil {
+			t.Fatal(err)
+		}
+		var p2Auth1, p2Auth2 [file.AEADOverhead]byte
+		copy(p2Auth1[:], hhb1Dec[node.ExtentBodyAuthOff:node.ExtentBodyAuthOff+file.AEADOverhead])
+		copy(p2Auth2[:], hhb2Dec[node.ExtentBodyAuthOff:node.ExtentBodyAuthOff+file.AEADOverhead])
+
+		// Retire ONLY the head units hh1 and hh2 (followers hh1+1, hh2+1, hh2+2 stay untouched!).
+		p2.Retire(hh1, hh2)
+		advID, advBuf := p2.AllocFrames(1, 1)
+		clear(advBuf)
+		advBuf[0] = byte(node.PageLeafInterleaved)
+		if err := p2.Commit(advID); err != nil {
+			t.Fatal(err)
+		}
+
+		// Reuse ONLY hh1 and hh2 as 1-unit frames carrying forged 0x06 overflow-head bytes (zero BodyAuth).
+		f1, fb1 := p2.AllocFrames(1, 1)
+		f2, fb2 := p2.AllocFrames(1, 1)
+		if f1 != hh1 || f2 != hh2 {
+			t.Fatalf("reused (%d, %d), want (%d, %d)", f1, f2, hh1, hh2)
+		}
+		clear(fb1)
+		fb1[0] = node.PageOverflowHead
+		binary.LittleEndian.PutUint64(fb1[node.ExtentLenOff:], len1)
+		clear(fb2)
+		fb2[0] = node.PageOverflowHead
+		binary.LittleEndian.PutUint64(fb2[node.ExtentLenOff:], len2)
+		if err := p2.Commit(f1); err != nil {
+			t.Fatal(err)
+		}
+
+		// Both (hh1+1, 1, true) and (hh2+1, 2, true) MUST be evicted from plainCache on head-only reuse!
+		if p2.plainCache.getAuth(hh1+1, 1, true, p2Auth1) != nil {
+			t.Fatal("1-follower overflow body survived head-only unit reuse in plainCache")
+		}
+		if p2.plainCache.getAuth(hh2+1, 2, true, p2Auth2) != nil {
+			t.Fatal("2-follower overflow body survived head-only unit reuse in plainCache")
+		}
+		for i := range p2.plainCache.shards {
+			if mc := p2.plainCache.shards[i].multiCount.Load(); mc != 0 {
+				t.Fatalf("shard %d multiCount = %d after head-only reuse eviction, want 0", i, mc)
+			}
+		}
+		forgedHB1, err := p2.Frame(hh1, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		forgedHB2, err := p2.Frame(hh2, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := p2.ExtentBody(hh1, forgedHB1, len1); !errors.Is(err, node.ErrExtentRunDigest) {
+			t.Fatalf("ExtentBody(hh1) with reused head and forged BodyAuth = %v, want ErrExtentRunDigest", err)
+		}
+		if _, err := p2.ExtentBody(hh2, forgedHB2, len2); !errors.Is(err, node.ErrExtentRunDigest) {
+			t.Fatalf("ExtentBody(hh2) with reused head and forged BodyAuth = %v, want ErrExtentRunDigest", err)
+		}
+
+		// (d) Collision-chain prefix clone in unlinkLocked preserves non-zero auth,
+		// and checksummed ExtentBody / ExtentBodyJudged enforce short hb (< 16 B),
+		// warm tampered RunDigest / mismatched length rejection, and post-commit follower rot detection.
+		cols := findCollidingUnits(4, 19, 2)
+		pc := newPlainCache()
+		var customAuth [file.AEADOverhead]byte
+		for i := range customAuth {
+			customAuth[i] = byte(0x31 + i)
+		}
+		pc.put(nil, 0, cols[0], 1, false, []byte("older-tail"))
+		pc.putAuth(nil, 0, cols[1], 1, true, customAuth, []byte("newer-head-body"))
+		// Unlinking cols[0] clones the prefix node cols[1].
+		pc.invalidateDirty(map[node.UnitID][]byte{cols[0]: nil})
+		if got := pc.getAuth(cols[1], 1, true, customAuth); !bytes.Equal(got, []byte("newer-head-body")) {
+			t.Fatalf("prefix-cloned node lost auth binding: got %q", got)
+		}
+		if got := pc.get(cols[1], 1, true); got != nil {
+			t.Fatalf("prefix-cloned node matched zero auth: %q", got)
+		}
+
+		vChk := newMemVFSSized(16 << 20)
+		pChk, err := Create("", Options{MaxSize: 16 << 20, Checksums: true, VFS: vChk})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = pChk.Close() })
+		hc, hbc, bc := pChk.AllocExtent(len1)
+		clear(hbc)
+		hbc[0] = node.PageOverflowHead
+		binary.LittleEndian.PutUint64(hbc[node.ExtentLenOff:], len1)
+		for i := range bc[:len1] {
+			bc[i] = 0x73
+		}
+		binary.LittleEndian.PutUint64(hbc[node.ExtentRunDigestOff:], xxh3.Hash(bc[:len1]))
+		hc0, hbc0, _ := pChk.AllocExtent(0)
+		clear(hbc0)
+		hbc0[0] = node.PageOverflowHead
+		if err := pChk.Commit(hc); err != nil {
+			t.Fatal(err)
+		}
+		snChk := pChk.Snapshot()
+		defer snChk.Release(snChk.Acquire())
+
+		hbcRead, err := pChk.Frame(hc, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pChk.ExtentBody(hc, hbcRead, len1); err != nil {
+			t.Fatal(err)
+		}
+		if !pChk.RunVerified(hc) {
+			t.Fatal("expected hc marked RunVerified")
+		}
+		// Short hb (< 16 B) refused on warm ExtentBody and ExtentBodyJudged across Pager and Snap.
+		if _, err := pChk.ExtentBody(hc, hbcRead[:node.ExtentRunDigestOff+7], len1); !errors.Is(err, node.ErrExtentRunDigest) {
+			t.Fatalf("checksummed warm ExtentBody with short hb = %v, want ErrExtentRunDigest", err)
+		}
+		if _, err := pChk.ExtentBodyJudged(nil, hc, hbcRead[:node.ExtentRunDigestOff+7], len1); !errors.Is(err, node.ErrExtentRunDigest) {
+			t.Fatalf("checksummed Pager.ExtentBodyJudged with short hb = %v, want ErrExtentRunDigest", err)
+		}
+		if _, err := snChk.ExtentBodyJudged(nil, hc, hbcRead[:node.ExtentRunDigestOff+7], len1); !errors.Is(err, node.ErrExtentRunDigest) {
+			t.Fatalf("checksummed Snap.ExtentBodyJudged with short hb = %v, want ErrExtentRunDigest", err)
+		}
+		// Tampered RunDigest in hb and mismatched length within same follower count refused even when RunVerified(hc) is warm.
+		badChkHB := bytes.Clone(hbcRead)
+		badChkHB[node.ExtentRunDigestOff] ^= 0x01
+		if _, err := pChk.ExtentBody(hc, badChkHB, len1); !errors.Is(err, node.ErrExtentRunDigest) {
+			t.Fatalf("warm checksummed Pager.ExtentBody accepted tampered RunDigest: %v", err)
+		}
+		if _, err := snChk.ExtentBody(hc, badChkHB, len1); !errors.Is(err, node.ErrExtentRunDigest) {
+			t.Fatalf("warm checksummed Snap.ExtentBody accepted tampered RunDigest: %v", err)
+		}
+		if _, err := pChk.ExtentBodyJudged(nil, hc, badChkHB, len1); !errors.Is(err, node.ErrExtentRunDigest) {
+			t.Fatalf("checksummed Pager.ExtentBodyJudged accepted tampered RunDigest: %v", err)
+		}
+		if _, err := pChk.ExtentBody(hc, hbcRead, len1-1); !errors.Is(err, node.ErrExtentRunDigest) {
+			t.Fatalf("warm checksummed Pager.ExtentBody accepted mismatched length: %v", err)
+		}
+		// Valid 0-length committed and dirty extents succeed, while meta-slot / unallocated / wrapping heads fail with ErrStructure.
+		if got0, err := pChk.ExtentBody(hc0, nil, 0); err != nil || len(got0) != 0 {
+			t.Fatalf("valid committed 0-length ExtentBody = (%d, %v), want (0, nil)", len(got0), err)
+		}
+		if got0, err := snChk.ExtentBodyJudged(nil, hc0, nil, 0); err != nil || len(got0) != 0 {
+			t.Fatalf("valid committed 0-length ExtentBodyJudged = (%d, %v), want (0, nil)", len(got0), err)
+		}
+		for _, badHead := range []node.UnitID{0, 1, pChk.HighWater(), ^node.UnitID(0)} {
+			for _, l := range []uint64{0, len1} {
+				if _, err := pChk.ExtentBody(badHead, hbcRead, l); !errors.Is(err, node.ErrStructure) {
+					t.Fatalf("Pager.ExtentBody(head=%d, len=%d) = %v, want ErrStructure", badHead, l, err)
+				}
+				if _, err := pChk.ExtentBodyJudged(nil, badHead, hbcRead, l); !errors.Is(err, node.ErrStructure) {
+					t.Fatalf("Pager.ExtentBodyJudged(head=%d, len=%d) = %v, want ErrStructure", badHead, l, err)
+				}
+				if _, err := snChk.ExtentBody(badHead, hbcRead, l); !errors.Is(err, node.ErrStructure) {
+					t.Fatalf("Snap.ExtentBody(head=%d, len=%d) = %v, want ErrStructure", badHead, l, err)
+				}
+				if _, err := snChk.ExtentBodyJudged(nil, badHead, hbcRead, l); !errors.Is(err, node.ErrStructure) {
+					t.Fatalf("Snap.ExtentBodyJudged(head=%d, len=%d) = %v, want ErrStructure", badHead, l, err)
+				}
+			}
+		}
+		// Post-commit follower bitrot must be caught by ExtentBodyJudged across Pager, Snap, and Shard even when RunVerified(hc) is warm.
+		vChk.volatile[int64(hc+1)*UnitSize] ^= 0x80
+		if _, err := pChk.ExtentBodyJudged(nil, hc, hbcRead, len1); !errors.Is(err, node.ErrExtentRunDigest) {
+			t.Fatalf("Pager.ExtentBodyJudged missed follower bitrot on warm run: %v", err)
+		}
+		if _, err := snChk.ExtentBodyJudged(nil, hc, hbcRead, len1); !errors.Is(err, node.ErrExtentRunDigest) {
+			t.Fatalf("Snap.ExtentBodyJudged missed follower bitrot on warm run: %v", err)
+		}
+		shChk := pChk.NewShard()
+		if _, err := shChk.ExtentBodyJudged(nil, hc, hbcRead, len1); !errors.Is(err, node.ErrExtentRunDigest) {
+			t.Fatalf("Shard.ExtentBodyJudged missed follower bitrot on warm run: %v", err)
+		}
+
+		// (e) 32-bit uint32 truncation guards on plainCache and encrypted AEAD readers (64-bit int platforms).
+		for _, outOfBoundsUnits := range []int{-1, 0, plainCacheMaxUnits + 1} {
+			if pc.get(cols[1], outOfBoundsUnits, true) != nil || pc.getAuth(cols[1], outOfBoundsUnits, true, customAuth) != nil || pc.getBody(cols[1], outOfBoundsUnits, customAuth[:]) != nil {
+				t.Fatalf("plainCache accepted out-of-bounds units=%d", outOfBoundsUnits)
+			}
+		}
+		if bits.UintSize == 64 {
+			wrap1 := (1 << (bits.UintSize - 32)) + 1 // uint32(wrap1) == 1
+			if pc.getAuth(cols[1], wrap1, true, customAuth) != nil || pc.getBody(cols[1], wrap1, customAuth[:]) != nil {
+				t.Fatalf("plainCache truncated 64-bit units=%d to 1 and matched 1-unit entry", wrap1)
+			}
+			pc.put(nil, 0, 777, wrap1, false, make([]byte, UnitSize))
+			if pc.get(777, 1, false) != nil || pc.get(777, wrap1, false) != nil {
+				t.Fatal("plainCache.put cached out-of-range 64-bit unit count")
+			}
+
+			rawFrame := p.rawRun(h1, 1)
+			rawExt := p.rawRun(h1, 2)
+			if _, err := readFrameCommitted(p, rawFrame, h1, wrap1); !errors.Is(err, ErrPageDigest) {
+				t.Fatalf("readFrameCommitted with n=(1<<32)+1 = %v, want ErrPageDigest", err)
+			}
+			if _, err := readJudgedCommitted(p, nil, rawFrame, h1, wrap1); !errors.Is(err, ErrPageDigest) {
+				t.Fatalf("readJudgedCommitted with n=(1<<32)+1 = %v, want ErrPageDigest", err)
+			}
+			if _, err := readExtentBodyCommitted(p, rawExt, hb1Dec, h1, wrap1, len1); !errors.Is(err, node.ErrExtentRunDigest) {
+				t.Fatalf("readExtentBodyCommitted with followers=(1<<32)+1 = %v, want ErrExtentRunDigest", err)
+			}
+			if _, err := readExtentBodyJudgedCommitted(p, nil, rawExt, hb1Dec, h1, wrap1, len1); !errors.Is(err, node.ErrExtentRunDigest) {
+				t.Fatalf("readExtentBodyJudgedCommitted with followers=(1<<32)+1 = %v, want ErrExtentRunDigest", err)
+			}
+		}
+	})
 }

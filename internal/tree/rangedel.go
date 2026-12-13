@@ -26,7 +26,7 @@ func (t *Tree) DeleteRange(lo, hi []byte) error {
 	if err := t.gate(); err != nil {
 		return err
 	}
-	if lo != nil && hi != nil && bytes.Compare(lo, hi) >= 0 {
+	if hi != nil && bytes.Compare(lo, hi) >= 0 {
 		return nil
 	}
 	if t.root == 0 {
@@ -40,7 +40,7 @@ func (t *Tree) DeleteRange(lo, hi []byte) error {
 	t.beginRetireWalk()
 	defer t.endRetireWalk()
 	var rd rangeWalk
-	newRoot, _, err := t.rangeDelete(&rd, t.root, lo, hi, 0)
+	newRoot, _, err := t.rangeDelete(&rd, t.root, lo, hi, 0, t.rootMaxEpoch)
 	if err != nil {
 		return t.poison(err)
 	}
@@ -48,64 +48,29 @@ func (t *Tree) DeleteRange(lo, hi []byte) error {
 		return t.poison(err)
 	}
 	// Either boundary can be rebuilt before the other subtrees
-	// retire. Check all retained pointers against the completed walk,
-	// before collapse intentionally retires unary survivors.
-	for _, child := range rd.survivors {
-		if t.dropSet.any(child, t.runUnits) {
-			return t.poison(fmt.Errorf("%w: surviving child %d already retired", ErrCorrupt, child))
+	// retire. Check every retained node frame and extent run interval
+	// against the completed walk before collapse intentionally retires
+	// unary root wrappers.
+	for _, s := range t.rangeSurvivors {
+		if t.dropSet.any(s.first, s.units) {
+			return t.poison(fmt.Errorf("%w: surviving run %d+%d already retired", ErrCorrupt, s.first, s.units))
 		}
 	}
 	t.root = newRoot
 	t.dirty = true
+	t.rootMaxEpoch = 2
 	// A zero-separator ROOT chain collapses: shrinking at the root
 	// lowers every leaf together, so uniform depth holds; non-root
 	// zero-separator branches stay as legal pass-throughs for the same
 	// reason.
-	for collapse := 0; t.root != 0; collapse++ {
-		if collapse > maxDepth {
-			return t.poison(fmt.Errorf("%w: unary root collapse exceeded depth %d", ErrCorrupt, maxDepth))
-		}
-		// The chain's next page is the promoted child, untyped by the
-		// walk when its subtree lay outside the range: classified
-		// before any layout reads it — a page that is neither node
-		// kind is corrupt, never a branch to retire and unwrap — and
-		// judged, since the collapse retires it and adopts the page
-		// its pointer names as the root.
-		if t.dropSet.any(t.root, t.runUnits) {
-			return t.poison(fmt.Errorf("%w: promoted page %d already retired", ErrCorrupt, t.root))
-		}
-		b, isLeaf, err := t.judgedPage(t.root, 0)
-		if err != nil {
+	unwrapped, rootBuf, rootIsLeaf, err := t.collapseUnaryRoot()
+	if err != nil {
+		return t.poison(err)
+	}
+	if unwrapped && t.root != 0 {
+		if err := t.checkPromotedRootSurvivors(rootBuf, rootIsLeaf); err != nil {
 			return t.poison(err)
 		}
-		if isLeaf {
-			break
-		}
-		if t.bb != nil {
-			if err := t.checkChainOwner(t.root, b); err != nil {
-				return t.poison(err)
-			}
-		}
-		if node.Count(b) != 0 {
-			break
-		}
-		linked, msgs, err := t.bufferState(b)
-		if err != nil {
-			return t.poison(t.verdict(t.root, err))
-		}
-		if linked || msgs > 0 {
-			// Buffer state this collapse would have to consume — a
-			// linked sidecar, or messages a promoted pass-through
-			// carries from ordinary drains; retiring the page would
-			// discard them. A zero-separator root is legal — stop here.
-			break
-		}
-		next := t.branch.Ptr0(&t.cfg, b)
-		if next == 0 {
-			return t.poison(fmt.Errorf("%w: page %d: branch carries null ptr0", ErrCorrupt, t.root))
-		}
-		t.retireNode(t.root)
-		t.root = next
 	}
 	if err := t.replayCollected(&rd); err != nil {
 		return t.poison(err)
@@ -142,11 +107,147 @@ func (t *Tree) replayCollected(rd *rangeWalk) error {
 	return nil
 }
 
-// rangeWalk carries the retained pointers of both rebuilt boundaries
-// and the purged buffers' surviving messages, grouped by source depth.
+type survivorRun struct {
+	first node.UnitID
+	units int
+}
+
+func (t *Tree) recordSurvivorNode(id node.UnitID) error {
+	if id == 0 {
+		return fmt.Errorf("%w: surviving child carries null unit id", ErrCorrupt)
+	}
+	t.rangeSurvivors = append(t.rangeSurvivors, survivorRun{first: id, units: t.runUnits})
+	return nil
+}
+
+func (t *Tree) recordSurvivorKeyExt(ke node.KeyExtentRef) error {
+	tail, ok := t.keyExtContent(ke)
+	if !ok {
+		return fmt.Errorf("%w: surviving key extent %d: length %d at or below the inline threshold", ErrCorrupt, ke.Page, ke.Len)
+	}
+	followers, ok := node.ExtentFollowers(tail)
+	if !ok {
+		return fmt.Errorf("%w: surviving key extent %d: length %d exceeds extent bound", ErrCorrupt, ke.Page, ke.Len)
+	}
+	t.rangeSurvivors = append(t.rangeSurvivors, survivorRun{first: ke.Page, units: 1 + followers})
+	return nil
+}
+
+func (t *Tree) recordSurvivorValExt(ve node.ExtentRef) error {
+	followers, ok := node.ExtentFollowers(ve.Len)
+	if !ok {
+		return fmt.Errorf("%w: surviving extent %d: length %d exceeds extent bound", ErrCorrupt, ve.Page, ve.Len)
+	}
+	t.rangeSurvivors = append(t.rangeSurvivors, survivorRun{first: ve.Page, units: 1 + followers})
+	return nil
+}
+
+func (t *Tree) checkSurvivorNode(id node.UnitID) error {
+	if id == 0 {
+		return fmt.Errorf("%w: surviving child carries null unit id", ErrCorrupt)
+	}
+	if t.dropSet.any(id, t.runUnits) {
+		return fmt.Errorf("%w: surviving page %d already retired", ErrCorrupt, id)
+	}
+	return nil
+}
+
+func (t *Tree) checkSurvivorKeyExt(ke node.KeyExtentRef) error {
+	tail, ok := t.keyExtContent(ke)
+	if !ok {
+		return fmt.Errorf("%w: surviving key extent %d: length %d at or below the inline threshold", ErrCorrupt, ke.Page, ke.Len)
+	}
+	followers, ok := node.ExtentFollowers(tail)
+	if !ok {
+		return fmt.Errorf("%w: surviving key extent %d: length %d exceeds extent bound", ErrCorrupt, ke.Page, ke.Len)
+	}
+	if t.dropSet.any(ke.Page, 1+followers) {
+		return fmt.Errorf("%w: surviving key extent %d already retired", ErrCorrupt, ke.Page)
+	}
+	return nil
+}
+
+func (t *Tree) checkSurvivorValExt(ve node.ExtentRef) error {
+	followers, ok := node.ExtentFollowers(ve.Len)
+	if !ok {
+		return fmt.Errorf("%w: surviving extent %d: length %d exceeds extent bound", ErrCorrupt, ve.Page, ve.Len)
+	}
+	if t.dropSet.any(ve.Page, 1+followers) {
+		return fmt.Errorf("%w: surviving extent %d already retired", ErrCorrupt, ve.Page)
+	}
+	return nil
+}
+
+func (t *Tree) onSurvivorKeyExt(ke node.KeyExtentRef) {
+	if t.survivorErr != nil {
+		return
+	}
+	if err := t.checkSurvivorKeyExt(ke); err != nil {
+		t.survivorErr = err
+	}
+}
+
+func (t *Tree) onSurvivorValExt(ve node.ExtentRef) {
+	if t.survivorErr != nil {
+		return
+	}
+	if err := t.checkSurvivorValExt(ve); err != nil {
+		t.survivorErr = err
+	}
+}
+
+func (t *Tree) onSurvivorChild(kid node.UnitID) {
+	if t.survivorErr != nil {
+		return
+	}
+	if err := t.checkSurvivorNode(kid); err != nil {
+		t.survivorErr = err
+	}
+}
+
+func (t *Tree) checkPromotedRootSurvivors(rootBuf []byte, isLeaf bool) error {
+	if err := t.checkSurvivorNode(t.root); err != nil {
+		return err
+	}
+	t.survivorErr = nil
+	keySink := t.survKeySink
+	if keySink == nil {
+		keySink = t.onSurvivorKeyExt
+	}
+	if isLeaf {
+		valSink := t.survValSink
+		if valSink == nil {
+			valSink = t.onSurvivorValExt
+		}
+		if err := t.leaf.ExtentRefs(&t.cfg, rootBuf, keySink, valSink); err != nil {
+			t.survivorErr = nil
+			return t.verdict(t.root, err)
+		}
+	} else {
+		kidSink := t.survKidSink
+		if kidSink == nil {
+			kidSink = t.onSurvivorChild
+		}
+		if err := t.branch.Children(&t.cfg, rootBuf, kidSink); err != nil {
+			t.survivorErr = nil
+			return t.verdict(t.root, err)
+		}
+		if t.survivorErr == nil {
+			if err := t.branch.SepExtentRefs(&t.cfg, rootBuf, keySink); err != nil {
+				t.survivorErr = nil
+				return t.verdict(t.root, err)
+			}
+		}
+	}
+	err := t.survivorErr
+	t.survivorErr = nil
+	return err
+}
+
+// rangeWalk carries the purged buffers' surviving messages, grouped by
+// source depth.
 type rangeWalk struct {
-	survivors []node.UnitID
-	msgs      []msgGroup
+	msgs []msgGroup
 }
 
 type msgGroup struct {
@@ -200,7 +301,7 @@ func (t *Tree) storedInRange(k []byte, ke *node.KeyExtentRef, lo, hi []byte) (bo
 // subtree emptied — an emptied subtree is fully retired before
 // returning. Only boundary nodes recurse; interior children retire
 // through the drop walk.
-func (t *Tree) rangeDelete(rd *rangeWalk, id node.UnitID, lo, hi []byte, depth int) (node.UnitID, bool, error) {
+func (t *Tree) rangeDelete(rd *rangeWalk, id node.UnitID, lo, hi []byte, depth int, parentEpoch uint8) (node.UnitID, bool, error) {
 	if depth > maxDepth {
 		return 0, false, fmt.Errorf("%w: range walk exceeded depth %d", ErrCorrupt, maxDepth)
 	}
@@ -208,7 +309,7 @@ func (t *Tree) rangeDelete(rd *rangeWalk, id node.UnitID, lo, hi []byte, depth i
 	// cover is decided there; the root call with two nil bounds is the
 	// one whole-tree case.
 	if lo == nil && hi == nil {
-		if err := t.dropSubtree(id, depth); err != nil {
+		if err := t.dropSubtree(id, depth, parentEpoch); err != nil {
 			return 0, false, err
 		}
 		if err := t.checkTC(); err != nil {
@@ -216,14 +317,18 @@ func (t *Tree) rangeDelete(rd *rangeWalk, id node.UnitID, lo, hi []byte, depth i
 		}
 		return 0, true, nil
 	}
-	nid, b, isLeaf, err := t.writableNode(id)
+	origEpoch := t.w.MaxAllocEpoch(id, t.runUnits)
+	nid, b, isLeaf, err := t.writableChild(id, parentEpoch)
 	if err != nil {
 		return 0, false, err
+	}
+	if nid == id {
+		origEpoch = 2
 	}
 	if isLeaf {
 		return t.rangeDeleteLeaf(nid, b, lo, hi)
 	}
-	return t.rangeDeleteBranch(rd, nid, b, lo, hi, depth)
+	return t.rangeDeleteBranch(rd, nid, b, lo, hi, depth, origEpoch)
 }
 
 type rangeSpan struct {
@@ -381,6 +486,9 @@ func (t *Tree) rangeDeleteLeaf(id node.UnitID, b []byte, lo, hi []byte) (node.Un
 		return 0, false, walkErr
 	}
 	if !removedAny {
+		if err := t.recordLeafSurvivors(id, rl.refs, rl.vrefs); err != nil {
+			return 0, false, err
+		}
 		return id, false, nil
 	}
 	nKept := len(rl.spans)
@@ -410,7 +518,27 @@ func (t *Tree) rangeDeleteLeaf(id node.UnitID, b []byte, lo, hi []byte) (node.Un
 	if err := t.buildLeafDense(b, kept, keptGroups); err != nil {
 		return 0, false, err
 	}
+	if err := t.recordLeafSurvivors(id, rl.refs, rl.vrefs); err != nil {
+		return 0, false, err
+	}
 	return id, false, nil
+}
+
+func (t *Tree) recordLeafSurvivors(id node.UnitID, refs []node.KeyExtentRef, vrefs []node.ExtentRef) error {
+	if err := t.recordSurvivorNode(id); err != nil {
+		return err
+	}
+	for _, ke := range refs {
+		if err := t.recordSurvivorKeyExt(ke); err != nil {
+			return err
+		}
+	}
+	for _, ve := range vrefs {
+		if err := t.recordSurvivorValExt(ve); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (t *Tree) onRangeBranchSep(s node.Sep) {
@@ -444,7 +572,7 @@ func (t *Tree) cmpRangeChild(lv *rangeBranchLevel, i int, bound []byte) (int, er
 // inside the range drop wholesale, at most two children recurse, the
 // page rebuilds from the survivors, and a unary or empty page
 // collapses.
-func (t *Tree) rangeDeleteBranch(rd *rangeWalk, id node.UnitID, b []byte, lo, hi []byte, depth int) (node.UnitID, bool, error) {
+func (t *Tree) rangeDeleteBranch(rd *rangeWalk, id node.UnitID, b []byte, lo, hi []byte, depth int, origEpoch uint8) (node.UnitID, bool, error) {
 	// Buffered messages addressed into the range die with it; the rest
 	// are collected for replay after the walk — a surviving message's
 	// whole target subtree may empty, so re-homing them here is not
@@ -463,7 +591,7 @@ func (t *Tree) rangeDeleteBranch(rd *rangeWalk, id node.UnitID, b []byte, lo, hi
 			// surviving messages ride the replay, and EVERY chain
 			// page retires — a head-only retire leaks the tail
 			// (REQ-reclaim-range-delete's full unreference).
-			if err := t.retireChain(sid); err != nil {
+			if err := t.retireChainEpoch(id, sid, origEpoch); err != nil {
 				return 0, false, err
 			}
 		}
@@ -551,8 +679,13 @@ func (t *Tree) rangeDeleteBranch(rd *rangeWalk, id node.UnitID, b []byte, lo, hi
 	surv := lv.surv[:0]
 	for i := range lv.fates {
 		f := &lv.fates[i]
+		if !f.recurse {
+			if _, err := t.stepFrameEpoch(f.id, origEpoch); err != nil {
+				return 0, false, err
+			}
+		}
 		if f.drop {
-			if err := t.dropSubtree(f.id, depth+1); err != nil {
+			if err := t.dropSubtree(f.id, depth+1, origEpoch); err != nil {
 				return 0, false, err
 			}
 			if err := t.checkTC(); err != nil {
@@ -567,7 +700,7 @@ func (t *Tree) rangeDeleteBranch(rd *rangeWalk, id node.UnitID, b []byte, lo, hi
 			continue
 		}
 		if f.recurse {
-			nid, emptied, err := t.rangeDelete(rd, f.id, lo, hi, depth+1)
+			nid, emptied, err := t.rangeDelete(rd, f.id, lo, hi, depth+1, origEpoch)
 			if err != nil {
 				return 0, false, err
 			}
@@ -589,10 +722,6 @@ func (t *Tree) rangeDeleteBranch(rd *rangeWalk, id node.UnitID, b []byte, lo, hi
 		t.retireNode(id)
 		return 0, true, nil
 	}
-	rd.survivors = slices.Grow(rd.survivors, len(surv))
-	for _, child := range surv {
-		rd.survivors = append(rd.survivors, child.id)
-	}
 	// Rebuild: first survivor becomes ptr0 (its low, if any, is no
 	// longer stored — retire its extent); the rest keep their lows. A
 	// single survivor leaves a legal zero-separator pass-through —
@@ -604,6 +733,21 @@ func (t *Tree) rangeDeleteBranch(rd *rangeWalk, id node.UnitID, b []byte, lo, hi
 			return 0, false, err
 		}
 		surv[0].hasKE = false
+	}
+	if err := t.recordSurvivorNode(id); err != nil {
+		return 0, false, err
+	}
+	for i := range surv {
+		if !surv[i].recurse {
+			if err := t.recordSurvivorNode(surv[i].id); err != nil {
+				return 0, false, err
+			}
+		}
+		if i >= 1 && surv[i].hasKE {
+			if err := t.recordSurvivorKeyExt(surv[i].ke); err != nil {
+				return 0, false, err
+			}
+		}
 	}
 	nSeps := len(surv) - 1
 	seps := slices.Grow(lv.seps[:0], nSeps)[:nSeps]

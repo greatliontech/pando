@@ -33,7 +33,7 @@ func walkBuffered(t *testing.T, tr *Tree, visit func(branch []byte, chain []node
 		}
 		var chain []node.ChainPage
 		if sid, has := sidecar(tr.bb, &tr.cfg, b); has {
-			pages, err := tr.chain(sid)
+			pages, err := tr.chain(id, sid)
 			if err != nil {
 				t.Fatalf("chain walk from %d: %v", sid, err)
 			}
@@ -449,33 +449,32 @@ func TestBufferedDrainSplitResidue(t *testing.T) {
 	m := newMemPager()
 	tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, 0, m, nil)
 	oracle := map[string]bool{}
-	sawRounds := 0
-	put := func(k string) {
+	sawCascade := 0
+	put := func(k string, track bool) {
 		t.Helper()
 		opBefore := tr.structGen
 		if err := tr.Put([]byte(k), []byte("val-pad-pad-pad")); err != nil {
 			t.Fatal(err)
 		}
-		if uint64(tr.reinjects) > tr.structGen-opBefore {
-			t.Fatalf("put %q charged %d reinjects across %d structGen events",
-				k, tr.reinjects, tr.structGen-opBefore)
+		if tr.structGen < opBefore {
+			t.Fatalf("put %q moved structGen backwards: %d -> %d", k, opBefore, tr.structGen)
 		}
-		if tr.reinjects > 0 {
-			sawRounds++
+		if track && tr.structGen > opBefore {
+			sawCascade++
 		}
 		oracle[k] = true
 	}
 	for i := 0; i < 30000; i++ {
-		put(fmt.Sprintf("band/%08d", i*4))
+		put(fmt.Sprintf("band/%08d", i*4), false)
 	}
 	for i := 0; i < 60000; i++ {
-		put(fmt.Sprintf("band/%08d.%03d", (i*37)%120000, i%997))
+		put(fmt.Sprintf("band/%08d.%03d", (i*37)%120000, i%997), true)
 	}
 	if d := treeDepth(t, tr); d < 3 {
 		t.Fatalf("fixture depth %d; the cascade shape needs 3", d)
 	}
-	if sawRounds == 0 {
-		t.Fatal("no operation ever took a reinjection round; the fixture exercised nothing")
+	if sawCascade == 0 {
+		t.Fatal("no operation ever triggered a structural drain cascade; the fixture exercised nothing")
 	}
 	for k := range oracle {
 		if _, ok, err := tr.Get([]byte(k)); !ok || err != nil {
@@ -651,10 +650,6 @@ func TestBufferedNestedSplitResidue(t *testing.T) {
 	oracle[trig] = "t"
 	if tr.structGen == before {
 		t.Fatal("fixture drift: the trigger did not cascade — retune, never retire")
-	}
-	if uint64(tr.reinjects) > tr.structGen-before {
-		t.Fatalf("nested split cascade charged %d reinjects across %d structGen events",
-			tr.reinjects, tr.structGen-before)
 	}
 	for k, want := range oracle {
 		v, ok, err := tr.Get([]byte(k))
@@ -904,6 +899,12 @@ func TestMergeBackwardSources(t *testing.T) {
 		t.Fatal("harness: spill refused")
 	}
 	tr.gen++ // invalidate cursors; open a fresh one
+	// With SpillDepth == 0, a linked sidecar is rejected on backward walks too.
+	c = tr.Cursor()
+	if c.Last() || !errors.Is(c.Err(), ErrCorrupt) {
+		t.Fatalf("Last over sidecar at SpillDepth=0: valid=%v err=%v, want ErrCorrupt", c.Valid(), c.Err())
+	}
+	tr.cfg.SpillDepth = 1
 	c = tr.Cursor()
 	if !c.Last() {
 		t.Fatalf("Last over a sidecar-extended buffer failed: %v", c.Err())

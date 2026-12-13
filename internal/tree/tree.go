@@ -111,6 +111,7 @@ type Tree struct {
 	// frame already retired, which a judge cannot see on a store
 	// without checksums — is a verdict, never a second retirement.
 	dropRetired *unitSet
+	dropSeen    *unitSet
 
 	// gen counts mutations in its low 63 bits and sets genPoisonBit when
 	// poisoned != nil; cursors capture gen &^ genPoisonBit at open and
@@ -124,9 +125,12 @@ type Tree struct {
 	// nothing and falls through to a full descent. Correlated point
 	// reads (a DNS query's ancestor walk) skip most descents this way;
 	// the generation guard kills the hint on any mutation.
-	hintID   node.UnitID
-	hintGen  uint64
-	hintMiss uint8 // consecutive probe misses; the probe disarms at the cap
+	hintID      node.UnitID
+	hintGen     uint64
+	hintMiss    uint8 // consecutive probe misses; the probe disarms at the cap
+	hintEpoch   uint8
+	hintLoEpoch uint8
+	hintHiEpoch uint8
 
 	// The routing-fence containment upgrade: the hinted leaf's exact
 	// half-open routing interval [hintLo, hintHi) captured during the
@@ -151,6 +155,12 @@ type Tree struct {
 	quiescentGen   uint64 // matches gen on read-only views when root quiescence is cached
 	quiescent      bool
 	chainSink      func(sid node.UnitID, sb []byte) bool
+	getChainSink   func(sid node.UnitID, sb []byte) bool
+	getKey         []byte
+	getMsg         node.Msg
+	getFound       bool
+	getErr         error
+	walkIDs        []node.UnitID
 	judgedIDs      []node.UnitID
 
 	// The rightmost write cache: after a write descent that took the
@@ -176,9 +186,7 @@ type Tree struct {
 	// Placed with the buffered-path state, below the hot fields.
 	bb BufferedBranch
 
-	// Buffered-path state: reinjects counts drain/reinjection rounds
-	// per public operation (at most once per distinct structGen advance
-	// tracked in reinjectGen). structGen is the structural-change signal —
+	// Buffered-path state: structGen is the structural-change signal —
 	// a monotone counter bumped by pushSep-deep and branch/root-collapsing
 	// removeEmpty. Every drain frame snapshots it before each delivery and
 	// compares after: a counter (unlike a consumed flag) lets NESTED
@@ -186,8 +194,6 @@ type Tree struct {
 	// an outer frame holding a page whose separators moved must also
 	// re-enter its residue, or it delivers through stale routing (a
 	// silently lost write).
-	reinjects    int
-	reinjectGen  uint64
 	structGen    uint64
 	drainStack   []*drainFrame
 	drainTop     int
@@ -206,11 +212,27 @@ type Tree struct {
 	tmpCfg   node.Config
 	splitCfg node.Config
 
-	rl              rangeLeafScratch
-	rangeLeafSink   func(k, v []byte, ke *node.KeyExtentRef, ve *node.ExtentRef)
-	rbLevels        []*rangeBranchLevel
-	rbCur           *rangeBranchLevel
-	rangeBranchSink func(node.Sep)
+	rl                rangeLeafScratch
+	rangeLeafSink     func(k, v []byte, ke *node.KeyExtentRef, ve *node.ExtentRef)
+	rbLevels          []*rangeBranchLevel
+	rbCur             *rangeBranchLevel
+	rangeBranchSink   func(node.Sep)
+	rangeSurvivors    []survivorRun
+	survivorErr       error
+	survKeySink       func(node.KeyExtentRef)
+	survValSink       func(node.ExtentRef)
+	survKidSink       func(node.UnitID)
+	frameRefEpoch     uint8
+	frameRefShadowNID node.UnitID
+	frameRefErr       error
+	frameRefKidSink   func(node.UnitID)
+	frameRefKeySink   func(node.KeyExtentRef)
+	frameRefValSink   func(node.ExtentRef)
+	hasRetireEpoch    bool
+	retireMaxEpoch    uint8
+	hasReadEpoch      bool
+	readMaxEpoch      uint8
+	rootMaxEpoch      uint8
 
 	// splitEscalations counts leaf splits that had to raise the rebuild
 	// group cadence above the configured target (see splitLeaf) — a
@@ -288,6 +310,7 @@ const (
 
 func (t *Tree) clearHint() {
 	t.hintID = 0
+	t.hintEpoch, t.hintLoEpoch, t.hintHiEpoch = 0, 0, 0
 	t.hintBounds = false
 	t.hintHasLo, t.hintHasHi = false, false
 	t.hintFenceState = hintFenceNone
@@ -310,6 +333,8 @@ func (t *Tree) ResetReaderBound(cfg node.Config, leaf Leaf, branch Branch, bb Bu
 		t.initSinks()
 	}
 	t.poisoned, t.tcErr, t.dirty = nil, nil, false
+	t.hasRetireEpoch, t.hasReadEpoch = false, false
+	t.rootMaxEpoch = 0
 	t.wcValid, t.hintBounds = false, false
 	t.drainTop, t.enqPathTop = 0, 0
 	t.units = nil
@@ -321,10 +346,17 @@ func (t *Tree) initSinks() {
 	t.tcFn = t.tc
 	t.sc.KeyTail = t.keyTail
 	t.chainSink = t.onChainPage
+	t.getChainSink = t.onGetChainPage
 	t.visitKidSink = t.onVisitKid
 	t.boundSepSink = t.onBoundSep
 	t.rangeLeafSink = t.onRangeLeafEntry
 	t.rangeBranchSink = t.onRangeBranchSep
+	t.survKeySink = t.onSurvivorKeyExt
+	t.survValSink = t.onSurvivorValExt
+	t.survKidSink = t.onSurvivorChild
+	t.frameRefKidSink = t.onFrameRefChild
+	t.frameRefKeySink = t.onFrameRefKeyExt
+	t.frameRefValSink = t.onFrameRefValExt
 	t.reloKeySink = t.relo.onKeyExt
 	t.reloValSink = t.relo.onValExt
 	t.reloKidSink = t.relo.onChild
@@ -347,6 +379,11 @@ func (t *Tree) ReleasePages() {
 			clear(t.chainScratch[:cap(t.chainScratch)])
 			t.chainScratch = t.chainScratch[:0]
 		}
+		t.getKey = nil
+		t.getMsg = node.Msg{}
+		t.getFound = false
+		t.getErr = nil
+		t.walkIDs = t.walkIDs[:0]
 		t.judgedIDs = t.judgedIDs[:0]
 		t.scDirty = false
 	}
@@ -399,6 +436,11 @@ func (t *Tree) releaseWritePages() {
 		lv.arena = lv.arena[:0]
 	}
 	t.rbCur = nil
+	t.rangeSurvivors = t.rangeSurvivors[:0]
+	t.survivorErr = nil
+	t.frameRefErr = nil
+	t.hasRetireEpoch = false
+	t.hasReadEpoch = false
 	t.rootSep[0] = node.Sep{}
 	t.relo.releasePages()
 	t.wcValid = false
@@ -596,39 +638,59 @@ func clampUnitSetRem(first node.UnitID, n int) uint64 {
 	return rem
 }
 
+func (s *unitSet) blockAny(blk *unitBlock, lo, hi int) bool {
+	w0, w1 := lo>>6, hi>>6
+	loMask := ^uint64(0) << (lo & 63)
+	hiMask := ^uint64(0) >> (63 - (hi & 63))
+	if w0 == w1 {
+		return blk[w0]&(loMask&hiMask) != 0
+	}
+	if blk[w0]&loMask != 0 {
+		return true
+	}
+	for w := w0 + 1; w < w1; w++ {
+		if blk[w] != 0 {
+			return true
+		}
+	}
+	return blk[w1]&hiMask != 0
+}
+
 // any reports whether any unit of [first, first+n) is set.
 func (s *unitSet) any(first node.UnitID, n int) bool {
-	if n <= 0 {
+	if n <= 0 || len(s.touched) == 0 {
+		return false
+	}
+	rem := clampUnitSetRem(first, n)
+	last := first + node.UnitID(rem-1)
+	rFirst := first / unitRegionBits
+	rLast := last / unitRegionBits
+	if uint64(rLast-rFirst) > uint64(len(s.touched)) {
+		for _, r := range s.touched {
+			if r < rFirst || r > rLast {
+				continue
+			}
+			lo, hi := 0, unitRegionBits-1
+			if r == rFirst {
+				lo = int(first % unitRegionBits)
+			}
+			if r == rLast {
+				hi = int(last % unitRegionBits)
+			}
+			if s.blockAny(s.blocks[r], lo, hi) {
+				return true
+			}
+		}
 		return false
 	}
 	cur := first
-	rem := clampUnitSetRem(first, n)
 	for rem > 0 {
 		r := cur / unitRegionBits
 		lo := int(cur % unitRegionBits)
 		take := min(rem, uint64(unitRegionBits-lo))
-		blk := s.block(r, false)
-		if blk != nil {
-			hi := lo + int(take) - 1
-			w0, w1 := lo>>6, hi>>6
-			loMask := ^uint64(0) << (lo & 63)
-			hiMask := ^uint64(0) >> (63 - (hi & 63))
-			if w0 == w1 {
-				if blk[w0]&(loMask&hiMask) != 0 {
-					return true
-				}
-			} else {
-				if blk[w0]&loMask != 0 {
-					return true
-				}
-				for w := w0 + 1; w < w1; w++ {
-					if blk[w] != 0 {
-						return true
-					}
-				}
-				if blk[w1]&hiMask != 0 {
-					return true
-				}
+		if blk := s.block(r, false); blk != nil {
+			if s.blockAny(blk, lo, lo+int(take)-1) {
+				return true
 			}
 		}
 		cur += node.UnitID(take)
@@ -677,6 +739,11 @@ func (t *Tree) ResetWriter(cfg node.Config, leaf Leaf, branch Branch, root node.
 	t.w = w
 	t.units = pages
 	t.scDirty, t.writeDirty = true, true
+	if w != nil && root != 0 {
+		t.rootMaxEpoch = w.MaxAllocEpoch(root, t.runUnits)
+	} else {
+		t.rootMaxEpoch = 2
+	}
 }
 
 // ResetWriterBound is ResetWriter when cfg already carries LeafType,
@@ -687,6 +754,11 @@ func (t *Tree) ResetWriterBound(cfg node.Config, leaf Leaf, branch Branch, bb Bu
 	t.w = w
 	t.units = pages
 	t.scDirty, t.writeDirty = true, true
+	if root == 0 {
+		t.rootMaxEpoch = 2
+	} else {
+		t.rootMaxEpoch = 0
+	}
 }
 
 // Root is the tree's current root page (0 = empty tree).
@@ -703,7 +775,13 @@ func (t *Tree) Dirty() bool { return t.dirty }
 // whatever poisoned the state, so the tree is usable again.
 func (t *Tree) SetRoot(root node.UnitID, dirty bool) {
 	t.root, t.dirty = root, dirty
+	if dirty || root == 0 {
+		t.rootMaxEpoch = 2
+	} else {
+		t.rootMaxEpoch = 0
+	}
 	t.poisoned = nil
+	t.hasRetireEpoch, t.hasReadEpoch = false, false
 	t.gen = (t.gen &^ genPoisonBit) + 1 // outstanding cursors stand on discarded state
 	t.wcValid = false
 	t.clearHint()
@@ -723,6 +801,7 @@ func (t *Tree) gate() error {
 		return t.errPoisoned()
 	}
 	t.tcErr = nil
+	t.hasRetireEpoch, t.hasReadEpoch = false, false
 	return nil
 }
 
@@ -915,14 +994,15 @@ func (t *Tree) Get(key []byte) (val []byte, ok bool, err error) {
 	}
 	if t.bb != nil {
 		if t.w == nil && t.quiescentGen == t.gen && t.quiescent {
-			return t.getPlain(key)
+			return t.getQuiescent(key)
 		}
 		return t.getBuffered(key)
 	}
 	return t.getPlain(key)
 }
 
-func (t *Tree) recordHintLeaf(id, loID node.UnitID, loIdx int, hiID node.UnitID, hiIdx int) {
+func (t *Tree) recordHintLeaf(id, loID node.UnitID, loIdx int, hiID node.UnitID, hiIdx int, leafEpoch, loEpoch, hiEpoch uint8) {
+	t.hintEpoch = leafEpoch
 	if id == t.hintID && t.hintGen == t.gen {
 		t.hintMiss = 0
 		if t.hintBounds || t.hintFenceState != hintFenceNone {
@@ -934,8 +1014,8 @@ func (t *Tree) recordHintLeaf(id, loID node.UnitID, loIdx int, hiID node.UnitID,
 		}
 		t.hintID, t.hintGen, t.hintBounds = id, t.gen, false
 	}
-	t.hintLoID, t.hintLoIdx = loID, int32(loIdx)
-	t.hintHiID, t.hintHiIdx = hiID, int32(hiIdx)
+	t.hintLoID, t.hintLoIdx, t.hintLoEpoch = loID, int32(loIdx), loEpoch
+	t.hintHiID, t.hintHiIdx, t.hintHiEpoch = hiID, int32(hiIdx), hiEpoch
 	t.hintFenceState = hintFencePending
 }
 
@@ -944,6 +1024,103 @@ func (t *Tree) recordHintLeaf(id, loID node.UnitID, loIdx int, hiID node.UnitID,
 // and block placement — the dispatch inside one big Get measured a
 // few percent on the box).
 func (t *Tree) getPlain(key []byte) (val []byte, ok bool, err error) {
+	if t.hintID != 0 && t.hintGen == t.gen && t.hintID != t.root && t.hintMiss < 2 {
+		v, ve, hasVE, ok, absent := t.hintProbe(key)
+		if ok {
+			if hasVE {
+				if t.w != nil {
+					t.hasReadEpoch, t.readMaxEpoch = t.hintEpoch < 2, t.hintEpoch
+				}
+				ext, err := t.extent(ve.Page, ve.Len)
+				t.hasReadEpoch = false
+				if err != nil {
+					return nil, false, err
+				}
+				return ext, true, nil
+			}
+			return v, true, nil
+		}
+		if absent {
+			return nil, false, nil
+		}
+	}
+	id := t.root
+	curEpoch := t.rootMaxEpoch
+	var loID, hiID node.UnitID
+	var loEpoch, hiEpoch uint8
+	loIdx, hiIdx := -1, -1
+	for depth := 0; ; depth++ {
+		if depth > maxDepth {
+			return nil, false, fmt.Errorf("%w: descent exceeded depth %d", ErrCorrupt, maxDepth)
+		}
+		if t.w != nil {
+			var err error
+			curEpoch, err = t.stepFrameEpoch(id, curEpoch)
+			if err != nil {
+				return nil, false, err
+			}
+		}
+		b, isLeaf, err := t.nodePage(id)
+		if err != nil {
+			return nil, false, err
+		}
+		if isLeaf {
+			if depth > 0 {
+				t.recordHintLeaf(id, loID, loIdx, hiID, hiIdx, curEpoch, loEpoch, hiEpoch)
+			}
+			if t.w != nil {
+				t.hasReadEpoch, t.readMaxEpoch = curEpoch < 2, curEpoch
+			}
+			v, ve, hasVE, ok, err := t.leaf.Search(&t.cfg, b, key, &t.kb, t.tcFn)
+			t.hasReadEpoch = false
+			if err != nil {
+				return nil, false, t.verdict(id, err)
+			}
+			if err := t.checkTC(); err != nil {
+				return nil, false, err
+			}
+			if !ok {
+				return nil, false, nil
+			}
+			if hasVE {
+				if t.w != nil {
+					t.hasReadEpoch, t.readMaxEpoch = curEpoch < 2, curEpoch
+				}
+				ext, err := t.extent(ve.Page, ve.Len)
+				t.hasReadEpoch = false
+				if err != nil {
+					return nil, false, err
+				}
+				return ext, true, nil
+			}
+			return v, true, nil
+		}
+		if t.w != nil {
+			t.hasReadEpoch, t.readMaxEpoch = curEpoch < 2, curEpoch
+		}
+		i, next, err := t.branch.DescendIdx(&t.cfg, b, key, t.tcFn)
+		t.hasReadEpoch = false
+		if err != nil {
+			return nil, false, t.verdict(id, err)
+		}
+		if err := t.checkTC(); err != nil {
+			return nil, false, err
+		}
+		if i >= 0 {
+			loID, loIdx, loEpoch = id, i, curEpoch
+		}
+		if i+1 < node.Count(b) {
+			hiID, hiIdx, hiEpoch = id, i+1, curEpoch
+		}
+		id = next
+	}
+}
+
+// getQuiescent serves Get on a read-only buffered tree whose root has already
+// been verified quiescent at t.gen, preserving the leaf routing-fence probe
+// while verifying quiescent invariants on every descendant 0x05 branch visited
+// on a hint miss.
+func (t *Tree) getQuiescent(key []byte) (val []byte, ok bool, err error) {
 	if t.hintID != 0 && t.hintGen == t.gen && t.hintID != t.root && t.hintMiss < 2 {
 		v, ve, hasVE, ok, absent := t.hintProbe(key)
 		if ok {
@@ -960,63 +1137,17 @@ func (t *Tree) getPlain(key []byte) (val []byte, ok bool, err error) {
 			return nil, false, nil
 		}
 	}
-	id := t.root
-	var loID, hiID node.UnitID
-	loIdx, hiIdx := -1, -1
-	for depth := 0; ; depth++ {
-		if depth > maxDepth {
-			return nil, false, fmt.Errorf("%w: descent exceeded depth %d", ErrCorrupt, maxDepth)
-		}
-		b, isLeaf, err := t.nodePage(id)
-		if err != nil {
-			return nil, false, err
-		}
-		if isLeaf {
-			if depth > 0 {
-				t.recordHintLeaf(id, loID, loIdx, hiID, hiIdx)
-			}
-			v, ve, hasVE, ok, err := t.leaf.Search(&t.cfg, b, key, &t.kb, t.tcFn)
-			if err != nil {
-				return nil, false, t.verdict(id, err)
-			}
-			if err := t.checkTC(); err != nil {
-				return nil, false, err
-			}
-			if !ok {
-				return nil, false, nil
-			}
-			if hasVE {
-				ext, err := t.extent(ve.Page, ve.Len)
-				if err != nil {
-					return nil, false, err
-				}
-				return ext, true, nil
-			}
-			return v, true, nil
-		}
-		i, next, err := t.branch.DescendIdx(&t.cfg, b, key, t.tcFn)
-		if err != nil {
-			return nil, false, t.verdict(id, err)
-		}
-		if err := t.checkTC(); err != nil {
-			return nil, false, err
-		}
-		if i >= 0 {
-			loID, loIdx = id, i
-		}
-		if i+1 < node.Count(b) {
-			hiID, hiIdx = id, i+1
-		}
-		id = next
-	}
+	return t.getPlainFrom(t.root, nil, false, 0, t.rootMaxEpoch, key, true)
 }
 
 // getPlainFrom resumes a plain descent from an already-verified page at
-// startDepth (used by getBuffered when encountering a quiescent root or
-// quiescent sub-branch). Keeping getPlain's own loop flat avoids adding a
-// non-inlined wrapper frame to every unbuffered point lookup.
-func (t *Tree) getPlainFrom(id node.UnitID, firstB []byte, firstIsLeaf bool, startDepth int, key []byte, armHint bool) (val []byte, ok bool, err error) {
+// startDepth (used by getBuffered and getQuiescent when encountering a
+// quiescent root or quiescent sub-branch). Keeping getPlain's own loop flat
+// avoids adding a non-inlined wrapper frame to every unbuffered point lookup.
+func (t *Tree) getPlainFrom(id node.UnitID, firstB []byte, firstIsLeaf bool, startDepth int, startEpoch uint8, key []byte, armHint bool) (val []byte, ok bool, err error) {
+	curEpoch := startEpoch
 	var loID, hiID node.UnitID
+	var loEpoch, hiEpoch uint8
 	loIdx, hiIdx := -1, -1
 	for depth := startDepth; ; depth++ {
 		if depth > maxDepth {
@@ -1027,16 +1158,31 @@ func (t *Tree) getPlainFrom(id node.UnitID, firstB []byte, firstIsLeaf bool, sta
 		if depth == startDepth && firstB != nil {
 			b, isLeaf = firstB, firstIsLeaf
 		} else {
+			if t.w != nil {
+				curEpoch, err = t.stepFrameEpoch(id, curEpoch)
+				if err != nil {
+					return nil, false, err
+				}
+			}
 			b, isLeaf, err = t.nodePage(id)
 			if err != nil {
 				return nil, false, err
 			}
+			if !isLeaf {
+				if err := t.verifyQuiescentChildBranch(id, b); err != nil {
+					return nil, false, err
+				}
+			}
 		}
 		if isLeaf {
 			if armHint && depth > 0 {
-				t.recordHintLeaf(id, loID, loIdx, hiID, hiIdx)
+				t.recordHintLeaf(id, loID, loIdx, hiID, hiIdx, curEpoch, loEpoch, hiEpoch)
+			}
+			if t.w != nil {
+				t.hasReadEpoch, t.readMaxEpoch = curEpoch < 2, curEpoch
 			}
 			v, ve, hasVE, ok, err := t.leaf.Search(&t.cfg, b, key, &t.kb, t.tcFn)
+			t.hasReadEpoch = false
 			if err != nil {
 				return nil, false, t.verdict(id, err)
 			}
@@ -1047,7 +1193,11 @@ func (t *Tree) getPlainFrom(id node.UnitID, firstB []byte, firstIsLeaf bool, sta
 				return nil, false, nil
 			}
 			if hasVE {
+				if t.w != nil {
+					t.hasReadEpoch, t.readMaxEpoch = curEpoch < 2, curEpoch
+				}
 				ext, err := t.extent(ve.Page, ve.Len)
+				t.hasReadEpoch = false
 				if err != nil {
 					return nil, false, err
 				}
@@ -1055,7 +1205,11 @@ func (t *Tree) getPlainFrom(id node.UnitID, firstB []byte, firstIsLeaf bool, sta
 			}
 			return v, true, nil
 		}
+		if t.w != nil {
+			t.hasReadEpoch, t.readMaxEpoch = curEpoch < 2, curEpoch
+		}
 		i, next, err := t.branch.DescendIdx(&t.cfg, b, key, t.tcFn)
+		t.hasReadEpoch = false
 		if err != nil {
 			return nil, false, t.verdict(id, err)
 		}
@@ -1064,10 +1218,10 @@ func (t *Tree) getPlainFrom(id node.UnitID, firstB []byte, firstIsLeaf bool, sta
 		}
 		if armHint {
 			if i >= 0 {
-				loID, loIdx = id, i
+				loID, loIdx, loEpoch = id, i, curEpoch
 			}
 			if i+1 < node.Count(b) {
-				hiID, hiIdx = id, i+1
+				hiID, hiIdx, hiEpoch = id, i+1, curEpoch
 			}
 		}
 		id = next
@@ -1105,6 +1259,13 @@ func (t *Tree) loadHintFence() {
 	var loPage, hiPage []byte
 	var err error
 	if t.hintLoID != 0 {
+		if t.w != nil {
+			if _, err = t.stepFrameEpoch(t.hintLoID, t.hintLoEpoch); err != nil {
+				t.hintBounds = false
+				t.hintFenceState = hintFenceDisarmed
+				return
+			}
+		}
 		loPage, err = t.typedPage(t.hintLoID, t.cfg.BranchType)
 		if err != nil {
 			t.hintBounds = false
@@ -1116,6 +1277,13 @@ func (t *Tree) loadHintFence() {
 		if t.hintHiID == t.hintLoID {
 			hiPage = loPage
 		} else {
+			if t.w != nil {
+				if _, err = t.stepFrameEpoch(t.hintHiID, t.hintHiEpoch); err != nil {
+					t.hintBounds = false
+					t.hintFenceState = hintFenceDisarmed
+					return
+				}
+			}
 			hiPage, err = t.typedPage(t.hintHiID, t.cfg.BranchType)
 			if err != nil {
 				t.hintBounds = false
@@ -1142,6 +1310,12 @@ func (t *Tree) loadHintFence() {
 // including in leaf-edge gaps — while any frame/decode/comparator fault
 // falls through to a full descent so real corruption surfaces properly.
 func (t *Tree) hintProbe(key []byte) (val []byte, ve node.ExtentRef, hasVE, ok, absent bool) {
+	if t.w != nil {
+		if _, err := t.stepFrameEpoch(t.hintID, t.hintEpoch); err != nil {
+			t.hintMiss++
+			return nil, node.ExtentRef{}, false, false, false
+		}
+	}
 	if !t.hintBounds && t.hintFenceState == hintFencePending {
 		t.loadHintFence()
 	}
@@ -1167,7 +1341,11 @@ func (t *Tree) hintProbe(key []byte) (val []byte, ve node.ExtentRef, hasVE, ok, 
 		t.hintMiss++
 		return nil, node.ExtentRef{}, false, false, false
 	}
+	if t.w != nil {
+		t.hasReadEpoch, t.readMaxEpoch = t.hintEpoch < 2, t.hintEpoch
+	}
 	v, ve, hasVE, found, err := t.leaf.Search(&t.cfg, b, key, &t.kb, t.tcFn)
+	t.hasReadEpoch = false
 	tcErr := t.checkTC()
 	if err != nil || tcErr != nil {
 		// A verdict on the hinted page reports a miss like every other

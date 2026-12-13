@@ -309,11 +309,11 @@ func TestInheritedChain(t *testing.T) {
 			if fault == "digest" {
 				// Fail after the branch shadow's ownership check:
 				// the spill must reverify the inherited frames.
-				var err error
-				tr.root, _, _, err = tr.writableNode(root)
+				nid, _, _, err := tr.writableNode(root)
 				if err != nil {
 					t.Fatal(err)
 				}
+				tr.SetRoot(nid, true)
 			}
 			switch fault {
 			case "depth":
@@ -344,7 +344,7 @@ func TestInheritedChain(t *testing.T) {
 			if !errors.Is(err, want) {
 				t.Fatalf("replacement: %v, want %v", err, want)
 			}
-			if err := tr.retireChain(sid); !errors.Is(err, want) {
+			if err := tr.retireChain(tr.Root(), sid); !errors.Is(err, want) {
 				t.Fatalf("retirement: %v, want %v", err, want)
 			}
 			for id := sid; id < mid+4; id++ {
@@ -406,7 +406,7 @@ func chainOf(t *testing.T, tr *Tree, b []byte) []node.UnitID {
 	var ids []node.UnitID
 	sid, has := sidecar(tr.bb, &tr.cfg, b)
 	for has {
-		if len(ids) > maxSidecarWalk {
+		if len(ids) > node.MaxSpillDepth+1 {
 			t.Fatal("chain walk runaway")
 		}
 		ids = append(ids, sid)

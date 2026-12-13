@@ -51,14 +51,21 @@ func maintShape(t *testing.T, cfg node.Config, lc layoutCase, n int) (*Tree, *me
 	if cfg.SpillDepth > 0 {
 		// Scattered churn arms sidecars (clustered writes drain before
 		// spilling); without it the sidecar relocation paths go
-		// unexercised — the vacuity checks below demand them.
-		for i := 0; i < 6000; i++ {
+		// unexercised — the vacuity checks below demand them. If step
+		// 6000 lands immediately after a root drain, continue deterministically
+		// into the next spill cycle until a sidecar is linked.
+		for i := 0; i < 8000; i++ {
 			k := fmt.Sprintf("post/%016x", rng.Uint64())
 			v := fmt.Sprintf("p%d", i)
 			if err := tr.Put([]byte(k), []byte(v)); err != nil {
 				t.Fatal(err)
 			}
 			oracle[k] = v
+			if i >= 5999 {
+				if _, linked := sidecar(tr.bb, &tr.cfg, m.Run(tr.Root(), tr.runUnits)); linked {
+					break
+				}
+			}
 		}
 	}
 	m.commitAll()

@@ -51,9 +51,16 @@ const (
 // off directly to the canonical plain descent (getPlainFrom).
 func (t *Tree) getBuffered(key []byte) (val []byte, ok bool, err error) {
 	id := t.root
+	curEpoch := t.rootMaxEpoch
 	for depth := 0; ; depth++ {
 		if depth > maxDepth {
 			return nil, false, fmt.Errorf("%w: descent exceeded depth %d", ErrCorrupt, maxDepth)
+		}
+		if t.w != nil {
+			curEpoch, err = t.stepFrameEpoch(id, curEpoch)
+			if err != nil {
+				return nil, false, err
+			}
 		}
 		b, isLeaf, err := t.nodePage(id)
 		if err != nil {
@@ -61,51 +68,89 @@ func (t *Tree) getBuffered(key []byte) (val []byte, ok bool, err error) {
 		}
 		if depth == 0 {
 			q := isLeaf || !node.SubtreeBuffered(b)
+			if !isLeaf && q {
+				if err := t.verifyQuiescentBranch(id, b); err != nil {
+					return nil, false, err
+				}
+			}
 			if t.w == nil {
 				t.quiescentGen, t.quiescent = t.gen, q
 			}
 			if q {
-				return t.getPlainFrom(id, b, isLeaf, 0, key, t.w == nil)
+				return t.getPlainFrom(id, b, isLeaf, 0, curEpoch, key, t.w == nil)
 			}
 		} else if isLeaf || !node.SubtreeBuffered(b) {
-			return t.getPlainFrom(id, b, isLeaf, depth, key, false)
+			if !isLeaf {
+				if err := t.verifyQuiescentBranch(id, b); err != nil {
+					return nil, false, err
+				}
+			}
+			return t.getPlainFrom(id, b, isLeaf, depth, curEpoch, key, false)
 		}
 		m, found, err := t.bb.BufferRead(&t.cfg, b, key)
 		if err != nil {
 			return nil, false, t.verdict(id, err)
 		}
-		if found {
-			return resolveMsg(m)
-		}
-		// The chain is newest-first from the head: the first hit is
-		// the newest buffered version below the in-page run.
 		sid, has, err := t.bb.Sidecar(&t.cfg, b)
 		if err != nil {
 			return nil, false, t.verdict(id, err)
 		}
-		if has {
-			if sid == 0 {
-				return nil, false, errSidecarUnitZero()
-			}
-			for walked := 0; sid != 0; walked++ {
-				if walked > maxSidecarWalk {
-					return nil, false, errSidecarWalkExceeds()
-				}
-				sb, err := t.sidecarPage(sid)
-				if err != nil {
+		if has && sid == 0 {
+			return nil, false, t.verdict(id, errSidecarUnitZero())
+		}
+		if found {
+			if has {
+				t.walkIDs = t.walkIDs[:0]
+				if _, err := t.checkChainHop(id, sid, 0); err != nil {
 					return nil, false, err
 				}
-				m, found, err := node.SidecarRead(&t.cfg, sb, key)
-				if err != nil {
-					return nil, false, t.verdict(sid, err)
+				if t.w != nil {
+					if _, err := t.stepFrameEpoch(sid, curEpoch); err != nil {
+						return nil, false, err
+					}
 				}
-				if found {
-					return resolveMsg(m)
-				}
-				sid = node.SidecarNext(sb)
+			}
+			return resolveMsg(m)
+		}
+		// The chain is newest-first from the head: the first hit is
+		// the newest buffered version below the in-page run.
+		if has {
+			sink := t.getChainSink
+			if sink == nil {
+				sink = t.onGetChainPage
+			}
+			t.getKey = key
+			t.getFound = false
+			t.getErr = nil
+			werr := t.walkChain(sid, chainHooks{
+				owner:           id,
+				checkEpoch:      t.w != nil,
+				parentEpoch:     curEpoch,
+				page:            sink,
+				checkNextOnStop: true,
+			})
+			t.getKey = nil
+			gerr := t.getErr
+			t.getErr = nil
+			found := t.getFound
+			t.getFound = false
+			gm := t.getMsg
+			t.getMsg = node.Msg{}
+			if gerr != nil {
+				return nil, false, gerr
+			}
+			if werr != nil {
+				return nil, false, werr
+			}
+			if found {
+				return resolveMsg(gm)
 			}
 		}
+		if t.w != nil {
+			t.hasReadEpoch, t.readMaxEpoch = curEpoch < 2, curEpoch
+		}
 		next, err := t.branch.Descend(&t.cfg, b, key, t.tcFn)
+		t.hasReadEpoch = false
 		if err != nil {
 			return nil, false, t.verdict(id, err)
 		}
@@ -178,9 +223,11 @@ func resolveMsg(m node.Msg) ([]byte, bool, error) {
 // no buffer to enter and takes the plain path (its first split builds
 // a buffered branch root, and subsequent writes buffer).
 func (t *Tree) putBuffered(key, val []byte) error {
-	t.reinjects, t.reinjectGen = 0, t.structGen
 	if t.root == 0 {
 		return t.putPlain(key, val)
+	}
+	if err := t.checkRootFrameEpoch(); err != nil {
+		return err
 	}
 	if _, isLeaf, err := t.nodePage(t.root); err != nil {
 		return err
@@ -193,9 +240,11 @@ func (t *Tree) putBuffered(key, val []byte) error {
 // delBuffered reports presence through the buffers (a read), then
 // enqueues the delete message.
 func (t *Tree) delBuffered(key []byte) (bool, error) {
-	t.reinjects, t.reinjectGen = 0, t.structGen
 	if t.root == 0 {
 		return false, nil
+	}
+	if err := t.checkRootFrameEpoch(); err != nil {
+		return false, err
 	}
 	if _, isLeaf, err := t.nodePage(t.root); err != nil {
 		return false, err
@@ -221,14 +270,16 @@ func (t *Tree) enqueueRoot(m node.Msg) error {
 		// leaf or remove the last leaf before this message lands.
 		if t.root == 0 {
 			t.dirty = true
+			t.rootMaxEpoch = 2
 			return t.applyMsgPlain(m)
 		}
-		id, buf, isLeaf, err := t.writableNode(t.root)
+		id, buf, isLeaf, err := t.writableChild(t.root, t.rootMaxEpoch)
 		if err != nil {
 			return err
 		}
 		t.root = id
 		t.dirty = true
+		t.rootMaxEpoch = 2
 		if isLeaf {
 			return t.applyMsgPlain(m)
 		}
@@ -240,16 +291,6 @@ func (t *Tree) enqueueRoot(m node.Msg) error {
 		if snap == t.structGen {
 			return fmt.Errorf("%w: drain retry without structural progress", ErrCorrupt)
 		}
-	}
-}
-
-// noteReinjectRound records at most one reinjection round per distinct
-// structGen advance so unwinding a multi-level drain stack across depth d
-// charges one round for that structural event rather than 2*d.
-func (t *Tree) noteReinjectRound() {
-	if t.reinjectGen != t.structGen {
-		t.reinjectGen = t.structGen
-		t.reinjects++
 	}
 }
 
@@ -404,7 +445,7 @@ func (t *Tree) spillHead(id node.UnitID, buf []byte, sid node.UnitID, m node.Msg
 		// A back-link would leave that retired frame reachable.
 		side = node.StagingPage(&t.cfg, &t.sc)
 		var err error
-		pages, err = t.judgedChain(sid, side)
+		pages, err = t.adoptChain(id, sid, side, 2)
 		if err != nil {
 			return false, err
 		}
@@ -422,7 +463,7 @@ func (t *Tree) spillHead(id node.UnitID, buf []byte, sid node.UnitID, m node.Msg
 	}
 	if !shadow {
 		var err error
-		pages, err = t.judgedChain(sid, nil)
+		pages, err = t.adoptChain(id, sid, nil, 2)
 		if err != nil {
 			return false, err
 		}
@@ -468,26 +509,48 @@ func (t *Tree) installHead(id node.UnitID, buf, side []byte) error {
 // alone cannot raise capacity past the gap the fanout leaves in a
 // shared page; extra spill pages can.
 
-// maxSidecarWalk bounds every chain walk, derived from THE bound
-// (node.MaxSpillDepth): a legal chain always passes; exceeding it is
-// a corrupt cycle, never a long chain.
-const maxSidecarWalk = node.MaxSpillDepth + 1
-
 func (t *Tree) onChainPage(sid node.UnitID, sb []byte) bool {
 	t.chainScratch = append(t.chainScratch, node.ChainPage{ID: sid, Buf: sb})
+	return true
+}
+
+func (t *Tree) onGetChainPage(sid node.UnitID, sb []byte) bool {
+	m, found, err := node.SidecarRead(&t.cfg, sb, t.getKey)
+	if err != nil {
+		t.getErr = t.verdict(sid, err)
+		return false
+	}
+	if found {
+		t.getMsg = m
+		t.getFound = true
+		return false
+	}
 	return true
 }
 
 // chain resolves the sidecar chain from its head id, newest-first,
 // each page borrowed from the mapping — a reader's chain backed by
 // t.chainScratch.
-func (t *Tree) chain(head node.UnitID) ([]node.ChainPage, error) {
+func (t *Tree) chain(owner, head node.UnitID) ([]node.ChainPage, error) {
+	parentEpoch := uint8(2)
+	if t.w != nil && owner != 0 {
+		parentEpoch = t.w.MaxAllocEpoch(owner, t.runUnits)
+	}
+	return t.chainEpoch(owner, head, parentEpoch)
+}
+
+func (t *Tree) chainEpoch(owner, head node.UnitID, parentEpoch uint8) ([]node.ChainPage, error) {
 	t.chainScratch = t.chainScratch[:0]
 	sink := t.chainSink
 	if sink == nil {
 		sink = t.onChainPage
 	}
-	err := t.walkChain(head, chainHooks{page: sink})
+	err := t.walkChain(head, chainHooks{
+		owner:       owner,
+		checkEpoch:  t.w != nil,
+		parentEpoch: parentEpoch,
+		page:        sink,
+	})
 	return t.chainScratch, err
 }
 
@@ -496,10 +559,9 @@ func (t *Tree) framesOverlap(a, b node.UnitID) bool {
 	return max(a, b)-min(a, b) < node.UnitID(t.runUnits)
 }
 
-// Check the chain before shadowing its owner or promoting it to
-// root. A sidecar can start inside a multi-unit branch, or have
-// been retired through another subtree during range deletion.
-func (t *Tree) checkChainOwner(owner node.UnitID, branch []byte) error {
+// adoptBranchChain validates a branch's linked sidecar chain before
+// shadowing the branch or promoting it to root.
+func (t *Tree) adoptBranchChain(owner node.UnitID, branch []byte, parentEpoch uint8) error {
 	head, has, err := t.bb.Sidecar(&t.cfg, branch)
 	if err != nil {
 		return t.verdict(owner, err)
@@ -507,65 +569,120 @@ func (t *Tree) checkChainOwner(owner node.UnitID, branch []byte) error {
 	if !has {
 		return nil
 	}
-	var fault error
-	err = t.walkChain(head, chainHooks{judge: true, page: func(sid node.UnitID, _ []byte) bool {
-		if t.framesOverlap(owner, sid) {
-			fault = fmt.Errorf("%w: sidecar %d overlaps branch %d", ErrCorrupt, sid, owner)
-			return false
-		}
-		if t.dropRetired != nil && t.dropRetired.any(sid, t.runUnits) {
-			fault = fmt.Errorf("%w: inherited sidecar %d already retired", ErrCorrupt, sid)
-			return false
-		}
-		return true
-	}})
-	if err != nil {
-		return err
+	if head == 0 {
+		return t.verdict(owner, errSidecarUnitZero())
 	}
-	return fault
+	_, err = t.adoptChain(owner, head, nil, parentEpoch)
+	return err
 }
 
-// judgedChain validates the frames a writer adopts or retires on
-// private copies, checking whole node runs for overlap before any
-// retirement. A spill also saves the first judged image in dst.
-func (t *Tree) judgedChain(head node.UnitID, dst []byte) ([]node.UnitID, error) {
+// adoptChain is the single canonical writer helper for adopting or
+// retiring a sidecar chain: it enforces SpillDepth, optional owner
+// disjointness, pairwise sidecar disjointness, monotonic allocation
+// epochs, and retirement-set disjointness across the entire chain.
+// Batch-writable sidecars are header-checked directly without
+// re-copying or re-walking their run, whereas committed or
+// savepoint-frozen inherited sidecars are copied, re-judged bypassing
+// caches (REQ-core-corruption-verdict), and structurally validated.
+// When dst is non-nil, the head sidecar's image is copied into dst.
+func (t *Tree) adoptChain(owner, head node.UnitID, dst []byte, parentEpoch uint8) ([]node.UnitID, error) {
+	if head == 0 {
+		return nil, errSidecarUnitZero()
+	}
+	t.scDirty = true
 	t.judgedIDs = t.judgedIDs[:0]
-	var fault error
-	sink := func(sid node.UnitID, side []byte) bool {
-		if len(t.judgedIDs) >= t.cfg.SpillDepth {
-			fault = fmt.Errorf("%w: sidecar chain at %d exceeds depth %d", ErrCorrupt, head, t.cfg.SpillDepth)
-			return false
+	curEpoch := parentEpoch
+	if t.w != nil && owner != 0 {
+		var ownerEp uint8
+		if t.w.Writable(owner, t.runUnits) != nil {
+			ownerEp = 2
+		} else {
+			ownerEp = t.w.MaxAllocEpoch(owner, t.runUnits)
 		}
-		for _, id := range t.judgedIDs {
-			if t.framesOverlap(id, sid) {
-				fault = fmt.Errorf("%w: sidecar %d overlaps sidecar %d", ErrCorrupt, sid, id)
-				return false
+		if ownerEp < curEpoch {
+			curEpoch = ownerEp
+		}
+	}
+	for sid, walked := head, 0; sid != 0; walked++ {
+		if owner != 0 && t.framesOverlap(owner, sid) {
+			return nil, fmt.Errorf("%w: sidecar %d overlaps branch %d", ErrCorrupt, sid, owner)
+		}
+		for _, prev := range t.judgedIDs {
+			if t.framesOverlap(prev, sid) {
+				return nil, fmt.Errorf("%w: sidecar %d overlaps sidecar %d", ErrCorrupt, sid, prev)
 			}
 		}
-		if err := t.validateSidecar(side); err != nil {
-			fault = t.verdict(sid, err)
-			return false
+		if walked >= t.cfg.SpillDepth {
+			return nil, fmt.Errorf("%w: sidecar chain at %d exceeds depth %d", ErrCorrupt, head, t.cfg.SpillDepth)
 		}
-		if len(t.judgedIDs) == 0 {
-			copy(dst, side)
+		if t.dropRetired != nil && t.dropRetired.any(sid, t.runUnits) {
+			return nil, fmt.Errorf("%w: inherited sidecar %d already retired", ErrCorrupt, sid)
+		}
+		var sb []byte
+		if t.w != nil {
+			hopEp := t.w.MaxAllocEpoch(sid, t.runUnits)
+			if hopEp > curEpoch {
+				return nil, t.verdict(sid, errCommittedRefsWritable)
+			}
+			if wbuf := t.w.Writable(sid, t.runUnits); wbuf != nil {
+				if node.TypeOf(wbuf) != node.PageBufferSidecar {
+					return nil, fmt.Errorf("%w: page %d type %#x, want %#x", ErrCorrupt, sid, node.TypeOf(wbuf), node.PageBufferSidecar)
+				}
+				if !node.SidecarHeaderOK(wbuf) {
+					return nil, fmt.Errorf("%w: page %d sidecar carries non-zero reserved header bytes", ErrCorrupt, sid)
+				}
+				sb = wbuf
+			} else if hopEp == 2 {
+				return nil, t.verdict(sid, errCommittedRefsWritable)
+			} else {
+				curEpoch = hopEp
+				var err error
+				sb, err = t.judgedSidecar(sid)
+				if err != nil {
+					return nil, err
+				}
+				if err := t.validateSidecar(sb); err != nil {
+					return nil, t.verdict(sid, err)
+				}
+			}
+		} else {
+			var err error
+			sb, err = t.judgedSidecar(sid)
+			if err != nil {
+				return nil, err
+			}
+			if err := t.validateSidecar(sb); err != nil {
+				return nil, t.verdict(sid, err)
+			}
+		}
+		if dst != nil && walked == 0 {
+			copy(dst, sb)
 		}
 		t.judgedIDs = append(t.judgedIDs, sid)
-		return true
+		sid = node.SidecarNext(sb)
 	}
-	if err := t.walkChain(head, chainHooks{judge: true, page: sink}); err != nil {
-		return nil, err
-	}
-	return t.judgedIDs, fault
+	return t.judgedIDs, nil
 }
 
 // chainHooks shapes one walk of a sidecar chain (walkChain): the
 // reader's, the retiring walk's and the structural visit's are the
 // one walk with different hooks.
 type chainHooks struct {
+	// owner, when non-zero, names the branch frame linking this chain
+	// so any sidecar overlapping owner's unit run is rejected.
+	owner node.UnitID
 	// judge copies and judges each frame before its link is read;
 	// page then sees the copy (judgedSidecar's scratch, valid until
 	// the next page).
 	judge bool
+	// checkEpoch enforces non-increasing batch allocation epochs
+	// starting at parentEpoch across every sidecar hop.
+	checkEpoch  bool
+	parentEpoch uint8
+	// checkNextOnStop validates the stopped page's SidecarNext link
+	// against SpillDepth and frame overlap when page returns false on
+	// an early hit.
+	checkNextOnStop bool
 	// visit sees each page id before its page is read, the read's
 	// outcome notwithstanding. Nil: no hook.
 	visit func(sid node.UnitID)
@@ -573,10 +690,13 @@ type chainHooks struct {
 	// past it reached.
 	page func(sid node.UnitID, sb []byte) bool
 	// unreadable decides a page whose read failed — the head named at
-	// unit 0 and the page the walk bound trips at included: true ends
-	// the chain there and the walk returns nil; false, or a nil hook,
-	// returns the error.
+	// unit 0 and a page past SpillDepth included: true ends the chain
+	// there and the walk returns nil; false, or a nil hook, returns the
+	// error.
 	unreadable func(sid node.UnitID, err error) bool
+	// malformed, when set, decides an overlapping or cyclic chain link
+	// in place of unreadable (nil falls back to unreadable).
+	malformed func(sid node.UnitID, err error) bool
 	// ctx, when non-nil, cancels the chain walk before reading the next
 	// sidecar page and returns ctx.Err() directly.
 	ctx context.Context
@@ -586,13 +706,29 @@ func errSidecarUnitZero() error {
 	return fmt.Errorf("%w: sidecar chain linked at unit 0", ErrCorrupt)
 }
 
-func errSidecarWalkExceeds() error {
-	return fmt.Errorf("%w: sidecar chain exceeds %d pages", ErrCorrupt, maxSidecarWalk)
+func (t *Tree) checkChainHop(owner, id node.UnitID, walked int) (malformed bool, err error) {
+	if owner != 0 && t.framesOverlap(owner, id) {
+		if id == owner {
+			return true, fmt.Errorf("%w: page %d reached twice: sidecar overlaps branch %d", ErrCorrupt, id, owner)
+		}
+		return true, fmt.Errorf("%w: sidecar %d overlaps branch %d", ErrCorrupt, id, owner)
+	}
+	for _, prev := range t.walkIDs {
+		if t.framesOverlap(prev, id) {
+			if id == prev {
+				return true, fmt.Errorf("%w: sidecar page %d reached twice: overlaps sidecar %d", ErrCorrupt, id, prev)
+			}
+			return true, fmt.Errorf("%w: sidecar %d overlaps sidecar %d", ErrCorrupt, id, prev)
+		}
+	}
+	if walked >= t.cfg.SpillDepth {
+		return false, fmt.Errorf("%w: sidecar chain exceeds depth %d", ErrCorrupt, t.cfg.SpillDepth)
+	}
+	return false, nil
 }
 
-// walkChain follows the chain from head, newest-first, bounded by
-// maxSidecarWalk (a longer chain is a corrupt cycle, never a legal
-// chain), through the hooks.
+// walkChain follows the chain from head, newest-first, enforcing
+// SpillDepth and pairwise/owner frame disjointness, through the hooks.
 func (t *Tree) walkChain(head node.UnitID, h chainHooks) error {
 	if h.ctx != nil {
 		if err := h.ctx.Err(); err != nil {
@@ -609,20 +745,43 @@ func (t *Tree) walkChain(head node.UnitID, h chainHooks) error {
 		}
 		return err
 	}
+	reportMalformed := func(id node.UnitID, err error) error {
+		decide := h.malformed
+		if decide == nil {
+			decide = h.unreadable
+		}
+		if decide != nil && decide(id, err) {
+			return nil
+		}
+		return err
+	}
+	t.scDirty = true
+	t.walkIDs = t.walkIDs[:0]
+	curEpoch := h.parentEpoch
 	for sid, walked := head, 0; sid != 0; walked++ {
 		if h.ctx != nil {
 			if err := h.ctx.Err(); err != nil {
 				return err
 			}
 		}
-		if walked > maxSidecarWalk {
-			// A corrupt cycle, never a legal chain: the page the bound
-			// tripped at is one of the cycle's, named to the hook.
-			err := errSidecarWalkExceeds()
+		if mal, err := t.checkChainHop(h.owner, sid, walked); err != nil {
+			if mal {
+				return reportMalformed(sid, err)
+			}
 			if h.unreadable != nil && h.unreadable(sid, err) {
 				return nil
 			}
 			return err
+		}
+		if h.checkEpoch && t.w != nil {
+			hopEp, err := t.stepFrameEpoch(sid, curEpoch)
+			if err != nil {
+				if h.unreadable != nil && h.unreadable(sid, err) {
+					return nil
+				}
+				return err
+			}
+			curEpoch = hopEp
 		}
 		if h.visit != nil {
 			h.visit(sid)
@@ -640,7 +799,20 @@ func (t *Tree) walkChain(head node.UnitID, h chainHooks) error {
 			}
 			return err
 		}
+		t.walkIDs = append(t.walkIDs, sid)
 		if !h.page(sid, sb) {
+			if h.checkNextOnStop {
+				if next := node.SidecarNext(sb); next != 0 {
+					if _, err := t.checkChainHop(h.owner, next, walked+1); err != nil {
+						return err
+					}
+					if h.checkEpoch && t.w != nil {
+						if _, err := t.stepFrameEpoch(next, curEpoch); err != nil {
+							return err
+						}
+					}
+				}
+			}
 			return nil
 		}
 		sid = node.SidecarNext(sb)
@@ -653,8 +825,12 @@ func (t *Tree) walkChain(head node.UnitID, h chainHooks) error {
 // from reclamation (REQ-core-reclaim-safety's walk completeness), and
 // one that retires by a link it has not judged frees another tree's
 // page on a rotted link.
-func (t *Tree) retireChain(head node.UnitID) error {
-	pages, err := t.judgedChain(head, nil)
+func (t *Tree) retireChain(owner, head node.UnitID) error {
+	return t.retireChainEpoch(owner, head, 2)
+}
+
+func (t *Tree) retireChainEpoch(owner, head node.UnitID, parentEpoch uint8) error {
+	pages, err := t.adoptChain(owner, head, nil, parentEpoch)
 	if err != nil {
 		return err
 	}
@@ -697,7 +873,7 @@ func (t *Tree) resetBuffer(id node.UnitID, buf []byte) error {
 		return t.verdict(id, err)
 	}
 	if had {
-		return t.retireChain(sid)
+		return t.retireChain(id, sid)
 	}
 	return nil
 }
@@ -876,7 +1052,6 @@ func (t *Tree) deliver(path []level, id node.UnitID, buf []byte, msgs, keepers [
 		// writes. Deliver the rest through fresh routing instead.
 		if t.structGen != snap {
 			deep = true
-			t.noteReinjectRound() // one ROUND: this drain's residue re-enters
 			for _, rem := range msgs[next:] {
 				if err := t.enqueueRoot(rem); err != nil {
 					return deep, false, err
@@ -895,6 +1070,14 @@ func (t *Tree) deliver(path []level, id node.UnitID, buf []byte, msgs, keepers [
 
 // branchChain borrows the branch's sidecar chain, nil if unlinked.
 func (t *Tree) branchChain(id node.UnitID, buf []byte) ([]node.ChainPage, error) {
+	parentEpoch := uint8(2)
+	if t.w != nil && id != 0 {
+		parentEpoch = t.w.MaxAllocEpoch(id, t.runUnits)
+	}
+	return t.branchChainEpoch(id, buf, parentEpoch)
+}
+
+func (t *Tree) branchChainEpoch(id node.UnitID, buf []byte, parentEpoch uint8) ([]node.ChainPage, error) {
 	sid, has, err := t.bb.Sidecar(&t.cfg, buf)
 	if err != nil {
 		return nil, t.verdict(id, err)
@@ -902,7 +1085,10 @@ func (t *Tree) branchChain(id node.UnitID, buf []byte) ([]node.ChainPage, error)
 	if !has {
 		return nil, nil
 	}
-	return t.chain(sid)
+	if sid == 0 {
+		return nil, t.verdict(id, errSidecarUnitZero())
+	}
+	return t.chainEpoch(id, sid, parentEpoch)
 }
 
 // mergedRunViewInto materializes a linked branch's entire message buffer

@@ -2,6 +2,7 @@ package pager
 
 import (
 	"fmt"
+	"math"
 	"math/rand/v2"
 	"slices"
 	"sync/atomic"
@@ -51,8 +52,9 @@ type Snap struct {
 	// The verified sets are the pager's, shared: the once-per-version
 	// cadence spans every view of this open, and their internals are
 	// safe for concurrent readers.
-	pv, rv *verifiedSet
-	p      *Pager
+	pv *frameVerified
+	rv *extentVerified
+	p  *Pager
 }
 
 // pinStripes is the pin-counter stripe count; a power of two so the
@@ -391,13 +393,13 @@ func (s *Snap) Run(first node.UnitID, n int) []byte {
 // Frame returns the verified (and, when encrypted, decrypted) n-unit frame
 // starting at first.
 func (s *Snap) Frame(first node.UnitID, n int) ([]byte, error) {
-	return readFrameCommitted(s.cipher, s.plainCache, s.checksums, s.pv, s.rawRun(first, n), first, n)
+	return readFrameCommitted(s.p, s.rawRun(first, n), first, n)
 }
 
 // ReadJudged copies and re-verifies (or directly decrypts and authenticates)
 // frame first+n into dst, bypassing read and plaintext caches.
 func (s *Snap) ReadJudged(dst []byte, first node.UnitID, n int) ([]byte, error) {
-	return readJudgedCommitted(s.cipher, s.checksums, s.pv, dst, s.rawRun(first, n), first, n)
+	return readJudgedCommitted(s.p, dst, s.rawRun(first, n), first, n)
 }
 
 // ExtentBody returns the verified (and, when encrypted, decrypted) follower
@@ -407,11 +409,7 @@ func (s *Snap) ExtentBody(head node.UnitID, hb []byte, length uint64) ([]byte, e
 	if err != nil {
 		return nil, err
 	}
-	var raw []byte
-	if length > 0 {
-		raw = s.rawRun(head+1, followers)
-	}
-	return readExtentBodyCommitted(s.cipher, s.plainCache, raw, hb, head, followers, length)
+	return readExtentBodyCommitted(s.p, s.rawRun(head, 1+followers), hb, head, followers, length)
 }
 
 // ExtentBodyJudged copies and re-verifies (or directly decrypts and
@@ -422,11 +420,7 @@ func (s *Snap) ExtentBodyJudged(dst []byte, head node.UnitID, hb []byte, length 
 	if err != nil {
 		return nil, err
 	}
-	var raw []byte
-	if length > 0 {
-		raw = s.rawRun(head+1, followers)
-	}
-	return readExtentBodyJudgedCommitted(s.cipher, dst, raw, hb, head, followers, length)
+	return readExtentBodyJudgedCommitted(s.p, dst, s.rawRun(head, 1+followers), hb, head, followers, length)
 }
 
 // ScrubFrame re-verifies one committed n-unit frame's trailing digest or
@@ -437,6 +431,9 @@ func (s *Snap) ScrubFrame(first node.UnitID, n int) error {
 		raw := s.rawRun(first, n)
 		if raw == nil {
 			return errUnreadable("scrub", first, n)
+		}
+		if uint64(n) > math.MaxUint32 {
+			return fmt.Errorf("%w: frame %d", ErrPageDigest, first)
 		}
 		if len(raw) <= node.MaxPageSize {
 			sb := s.p.getScrubBuf()
@@ -499,6 +496,9 @@ func (s *Snap) ScrubRun(head node.UnitID, pages int) error {
 			return err
 		}
 		if followers > 0 {
+			if uint64(followers) > math.MaxUint32 {
+				return fmt.Errorf("run %d: %w", head, node.ErrExtentRunDigest)
+			}
 			bodyBytes := followers * UnitSize
 			auth := hb.b[node.ExtentBodyAuthOff : node.ExtentBodyAuthOff+file.AEADOverhead]
 			if bodyBytes <= node.MaxPageSize {
@@ -540,5 +540,6 @@ func (s *Snap) ScrubRun(head node.UnitID, pages int) error {
 // checked this open.
 func (s *Snap) RunVerified(head node.UnitID) bool { return s.rv.has(head) }
 
-// MarkRunVerified records a successful extent-run digest check.
-func (s *Snap) MarkRunVerified(head node.UnitID) { s.rv.set(head) }
+// MarkRunVerified is a no-op on Snap: ExtentBody records committed run
+// verifications under the parent pager's writeback seqlock fence.
+func (s *Snap) MarkRunVerified(head node.UnitID) {}
