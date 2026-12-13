@@ -57,6 +57,18 @@ type visitFuncs struct {
 	// references have parsed — a malformed leaf is reported and hands
 	// out nothing — borrowed for the call.
 	leafPage func(id node.UnitID, b []byte)
+	// leafErr is the fail-closed counterpart to leafPage: a non-nil error
+	// aborts the walk immediately before doneSubtree fires on the leaf or
+	// any ancestor.
+	leafErr func(id node.UnitID, b []byte) error
+	// runErr points to a fail-closed extent-run error slot populated by
+	// keyExt/valExt callbacks; checked immediately after ExtentRefs and
+	// SepExtentRefs before doneSubtree or child descent.
+	runErr *error
+	// failFast disables sibling continuation on non-root verdict, sidecar,
+	// read, and parse failures so any error unwinds immediately without
+	// invoking doneSubtree on partial subtrees.
+	failFast bool
 	// unreadable decides a non-root page whose read failed: true skips
 	// the page and whatever it reached and the walk continues with the
 	// next sibling — for a chain page, the chain ends there and the
@@ -86,10 +98,23 @@ type visitFuncs struct {
 	// cancellation, returning ctx.Err() directly without wrapping it in
 	// ErrRootRejected or ErrCorrupt or handing it to unreadable.
 	ctx context.Context
+	// Optional multi-state reachability deduplication hooks (SweepLeaked):
+	// doneSubtree records a subtree whose entire walk completed within
+	// height <= maxDedupSubtreeHeight, and skipSubtree skips re-walking
+	// that immutable COW subtree at depth <= maxDedupSubtreeHeight.
+	skipSubtree func(id node.UnitID) bool
+	doneSubtree func(id node.UnitID)
 }
 
-func noopKeyExt(node.KeyExtentRef) {}
-func noopValExt(node.ExtentRef)    {}
+type frameTrackVerifiedReader interface {
+	FrameTrackVerified(first node.UnitID, n int) ([]byte, bool, error)
+}
+
+const maxDedupSubtreeHeight = maxDepth / 2
+
+func noopKeyExt(node.KeyExtentRef)          {}
+func noopValExt(node.ExtentRef)             {}
+func noopVerdict(node.UnitID, []byte) error { return nil }
 
 // visit walks the subtree at id, dispatching every element to f. The
 // nil-callback defaults install ONCE here — writing through the
@@ -110,7 +135,8 @@ func (t *Tree) visitEpoch(id node.UnitID, depth int, parentEpoch uint8, f *visit
 	if f.valExt == nil {
 		f.valExt = noopValExt
 	}
-	return t.visitRec(id, depth, f, false, parentEpoch)
+	_, err := t.visitRec(id, depth, f, false, parentEpoch)
+	return err
 }
 
 // reportMalformed handles a page whose structure refused to parse — its
@@ -131,21 +157,22 @@ func (t *Tree) reportMalformed(id node.UnitID, depth int, f *visitFuncs, reporte
 	if decide == nil {
 		decide = f.unreadable
 	}
-	if depth > 0 && decide != nil && decide(id, v) {
+	if !f.failFast && depth > 0 && decide != nil && decide(id, v) {
 		return nil
 	}
 	return v
 }
 
-func (t *Tree) visitSidecarChain(owner, sid node.UnitID, judgedVerdict bool, parentEpoch uint8, f *visitFuncs) error {
+func (t *Tree) visitSidecarChain(owner, sid node.UnitID, judgedVerdict, trackVerified bool, parentEpoch uint8, f *visitFuncs) error {
 	hooks := chainHooks{
-		owner:       owner,
-		judge:       f.judge || judgedVerdict,
-		checkEpoch:  f.judge && t.w != nil,
-		parentEpoch: parentEpoch,
-		ctx:         f.ctx,
-		unreadable:  f.unreadable,
-		malformed:   f.malformed,
+		owner:         owner,
+		judge:         f.judge || judgedVerdict,
+		trackVerified: trackVerified,
+		checkEpoch:    f.judge && t.w != nil,
+		parentEpoch:   parentEpoch,
+		ctx:           f.ctx,
+		unreadable:    f.unreadable,
+		malformed:     f.malformed,
 	}
 	var sideErr error
 	if f.judge {
@@ -153,8 +180,13 @@ func (t *Tree) visitSidecarChain(owner, sid node.UnitID, judgedVerdict bool, par
 		// frame is judged and accepted: a rejected page is
 		// never retired, and the chain ends there.
 		hooks.page = func(sid node.UnitID, sb []byte) bool {
-			if f.verdict != nil && f.verdict(sid, sb) != nil {
-				return false
+			if f.verdict != nil {
+				if verr := f.verdict(sid, sb); verr != nil {
+					if f.failFast {
+						sideErr = verr
+					}
+					return false
+				}
 			}
 			if f.sidecar != nil {
 				f.sidecar(sid)
@@ -164,13 +196,18 @@ func (t *Tree) visitSidecarChain(owner, sid node.UnitID, judgedVerdict bool, par
 	} else {
 		hooks.visit = f.sidecar
 		hooks.page = func(sid node.UnitID, sb []byte) bool {
-			if f.verdict != nil && f.verdict(sid, sb) != nil {
-				return false
+			if f.verdict != nil {
+				if verr := f.verdict(sid, sb); verr != nil {
+					if f.failFast {
+						sideErr = verr
+					}
+					return false
+				}
 			}
 			if f.validate {
 				if err := t.validateSidecar(sb); err != nil {
 					v := t.verdict(sid, err)
-					if f.unreadable != nil && f.unreadable(sid, v) {
+					if !f.failFast && f.unreadable != nil && f.unreadable(sid, v) {
 						return false
 					}
 					sideErr = v
@@ -186,23 +223,26 @@ func (t *Tree) visitSidecarChain(owner, sid node.UnitID, judgedVerdict bool, par
 	return sideErr
 }
 
-func (t *Tree) visitRec(id node.UnitID, depth int, f *visitFuncs, parentQuiescent bool, parentEpoch uint8) error {
+func (t *Tree) visitRec(id node.UnitID, depth int, f *visitFuncs, parentQuiescent bool, parentEpoch uint8) (int, error) {
 	if f.ctx != nil {
 		if err := f.ctx.Err(); err != nil {
-			return err
+			return 0, err
 		}
 	}
 	if depth > maxDepth {
-		return fmt.Errorf("%w: tree walk exceeded depth %d", ErrCorrupt, maxDepth)
+		return 0, fmt.Errorf("%w: tree walk exceeded depth %d", ErrCorrupt, maxDepth)
+	}
+	if depth <= maxDedupSubtreeHeight && f.skipSubtree != nil && f.skipSubtree(id) {
+		return maxDedupSubtreeHeight, nil
 	}
 	thisEpoch := uint8(2)
 	if f.judge && t.w != nil {
 		hopEp, err := t.stepFrameEpoch(id, parentEpoch)
 		if err != nil {
-			if depth > 0 && f.unreadable != nil && f.unreadable(id, err) {
-				return nil
+			if !f.failFast && depth > 0 && f.unreadable != nil && f.unreadable(id, err) {
+				return 0, nil
 			}
-			return err
+			return 0, err
 		}
 		thisEpoch = hopEp
 	}
@@ -212,28 +252,42 @@ func (t *Tree) visitRec(id node.UnitID, depth int, f *visitFuncs, parentQuiescen
 	// On encrypted stores, verifying walks (f.verdict != nil: Scrub,
 	// SweepLeaked, CloneTo) read and authenticate directly from disk into
 	// reusable scratch via judgedPage/judgedSidecar rather than populating
-	// plainCache and decrypting every frame a second time.
+	// plainCache and decrypting every frame a second time. On unencrypted
+	// stores, trackVerified records whether nodePage/sidecarPage just
+	// digest-verified a cold frame via Frame (before inspecting its type
+	// byte) so f.verdict skips hashing that cold frame twice while still
+	// re-verifying every previously cached frame unconditionally.
 	judgedVerdict := !f.judge && t.cfg.Encrypted && f.verdict != nil
+	trackVerified := !f.judge && !t.cfg.Encrypted && f.verdict != nil
+	fresh := false
 	if f.judge || judgedVerdict {
 		b, isLeaf, err = t.judgedPage(id, depth)
+	} else if trackVerified {
+		b, fresh, isLeaf, err = t.nodePageTrack(id)
 	} else {
 		b, isLeaf, err = t.nodePage(id)
 	}
 	if err != nil {
-		if depth > 0 && f.unreadable != nil && f.unreadable(id, err) {
-			return nil
+		if !f.failFast && depth > 0 && f.unreadable != nil && f.unreadable(id, err) {
+			return 0, nil
 		}
-		return err
+		return 0, err
 	}
 	if f.node != nil {
 		f.node(id)
 	}
 	if f.verdict != nil {
-		if err := f.verdict(id, b); err != nil {
+		t.justVerified = fresh
+		verr := f.verdict(id, b)
+		t.justVerified = false
+		if verr != nil {
 			if depth == 0 {
-				return fmt.Errorf("%w: page %d: %w", ErrRootRejected, id, err)
+				return 0, fmt.Errorf("%w: page %d: %w", ErrRootRejected, id, verr)
 			}
-			return nil
+			if f.failFast {
+				return 0, verr
+			}
+			return 0, nil
 		}
 	}
 	reported := false
@@ -241,12 +295,12 @@ func (t *Tree) visitRec(id node.UnitID, depth int, f *visitFuncs, parentQuiescen
 		if f.validate {
 			if err := t.leaf.Validate(&t.cfg, b); err != nil {
 				if err := t.reportMalformed(id, depth, f, &reported, err); err != nil {
-					return err
+					return 0, err
 				}
 				if f.leave != nil {
 					f.leave(id)
 				}
-				return nil
+				return 0, nil
 			}
 		}
 		t.hasRetireEpoch, t.retireMaxEpoch = f.judge && t.w != nil && thisEpoch < 2, thisEpoch
@@ -254,41 +308,52 @@ func (t *Tree) visitRec(id node.UnitID, depth int, f *visitFuncs, parentQuiescen
 		t.hasRetireEpoch = false
 		if extErr != nil {
 			if err := t.reportMalformed(id, depth, f, &reported, extErr); err != nil {
-				return err
+				return 0, err
 			}
 		} else {
+			if f.runErr != nil && *f.runErr != nil {
+				return 0, *f.runErr
+			}
 			if f.ctx != nil {
 				if err := f.ctx.Err(); err != nil {
-					return err
+					return 0, err
+				}
+			}
+			if f.leafErr != nil {
+				if err := f.leafErr(id, b); err != nil {
+					return 0, err
 				}
 			}
 			if f.leafPage != nil {
 				f.leafPage(id, b)
-				if f.ctx != nil {
-					if err := f.ctx.Err(); err != nil {
-						return err
-					}
+			}
+			if f.ctx != nil && (f.leafErr != nil || f.leafPage != nil) {
+				if err := f.ctx.Err(); err != nil {
+					return 0, err
 				}
 			}
 		}
 		if f.leave != nil {
 			f.leave(id)
 		}
-		return nil
+		if !reported && f.doneSubtree != nil {
+			f.doneSubtree(id)
+		}
+		return 0, nil
 	}
 	if f.validate {
 		if err := t.validateBranch(b); err != nil {
 			if err := t.reportMalformed(id, depth, f, &reported, err); err != nil {
-				return err
+				return 0, err
 			}
 			if f.leave != nil {
 				f.leave(id)
 			}
-			return nil
+			return 0, nil
 		}
 		if t.bb != nil && parentQuiescent && node.SubtreeBuffered(b) {
 			if err := t.reportMalformed(id, depth, f, &reported, errSubtreeBuffered); err != nil {
-				return err
+				return 0, err
 			}
 		}
 	}
@@ -304,7 +369,7 @@ func (t *Tree) visitRec(id node.UnitID, depth int, f *visitFuncs, parentQuiescen
 		sid, has, err := t.bb.Sidecar(&t.cfg, b)
 		if err != nil {
 			if err := t.reportMalformed(id, depth, f, &reported, err); err != nil {
-				return err
+				return 0, err
 			}
 			has = false
 		}
@@ -312,17 +377,17 @@ func (t *Tree) visitRec(id node.UnitID, depth int, f *visitFuncs, parentQuiescen
 			if sid == 0 {
 				if f.ctx != nil {
 					if err := f.ctx.Err(); err != nil {
-						return err
+						return 0, err
 					}
 				}
 				// The flag set and no page named: the BRANCH's
 				// structure is what rotted, and the report names
 				// it — a fault at unit 0 names nothing.
 				if err := t.reportMalformed(id, depth, f, &reported, errSidecarUnitZero()); err != nil {
-					return err
+					return 0, err
 				}
-			} else if err := t.visitSidecarChain(id, sid, judgedVerdict, thisEpoch, f); err != nil {
-				return err
+			} else if err := t.visitSidecarChain(id, sid, judgedVerdict, trackVerified, thisEpoch, f); err != nil {
+				return 0, err
 			}
 		}
 	}
@@ -331,12 +396,15 @@ func (t *Tree) visitRec(id node.UnitID, depth int, f *visitFuncs, parentQuiescen
 	t.hasRetireEpoch = false
 	if sepErr != nil {
 		if err := t.reportMalformed(id, depth, f, &reported, sepErr); err != nil {
-			return err
+			return 0, err
 		}
+	}
+	if f.runErr != nil && *f.runErr != nil {
+		return 0, *f.runErr
 	}
 	if f.ctx != nil {
 		if err := f.ctx.Err(); err != nil {
-			return err
+			return 0, err
 		}
 	}
 	for len(t.visitKids) <= depth {
@@ -346,22 +414,30 @@ func (t *Tree) visitRec(id node.UnitID, depth int, f *visitFuncs, parentQuiescen
 	t.visitKidDepth = depth
 	if err := t.branch.Children(&t.cfg, b, t.visitKidSink); err != nil {
 		if err := t.reportMalformed(id, depth, f, &reported, err); err != nil {
-			return err
+			return 0, err
 		}
 		// A child table that refuses names no child trustworthy.
 		t.visitKids[depth] = t.visitKids[depth][:0]
 	}
 	kids := t.visitKids[depth]
 	childParentQuiescent := t.bb != nil && !node.SubtreeBuffered(b)
+	height := 0
 	for _, kid := range kids {
-		if err := t.visitRec(kid, depth+1, f, childParentQuiescent, thisEpoch); err != nil {
-			return err
+		ch, err := t.visitRec(kid, depth+1, f, childParentQuiescent, thisEpoch)
+		if err != nil {
+			return 0, err
+		}
+		if ch+1 > height {
+			height = ch + 1
 		}
 	}
 	if f.leave != nil {
 		f.leave(id)
 	}
-	return nil
+	if !reported && height <= maxDedupSubtreeHeight && f.doneSubtree != nil {
+		f.doneSubtree(id)
+	}
+	return height, nil
 }
 
 func (t *Tree) onVisitKid(kid node.UnitID) {
@@ -373,7 +449,18 @@ func (t *Tree) onVisitKid(kid node.UnitID) {
 // the copy lives in the sidecar scratch, read for its link before the
 // next chain page replaces it.
 func (t *Tree) judgedSidecar(sid node.UnitID) ([]byte, error) {
-	buf, err := t.judgedCopy(&t.sbuf, sid, t.runUnits)
+	return t.judgedSidecarInto(&t.sbuf, sid)
+}
+
+func (t *Tree) judgedSidecarAt(sid node.UnitID, slot int) ([]byte, error) {
+	for len(t.sbufs) <= slot {
+		t.sbufs = append(t.sbufs, nil)
+	}
+	return t.judgedSidecarInto(&t.sbufs[slot], sid)
+}
+
+func (t *Tree) judgedSidecarInto(scratch *[]byte, sid node.UnitID) ([]byte, error) {
+	buf, err := t.judgedCopy(scratch, sid, t.runUnits)
 	if err != nil {
 		return nil, err
 	}

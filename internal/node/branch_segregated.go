@@ -734,3 +734,205 @@ func segbSepAt(c *Config, page []byte, i int, kb *[]byte, headStride int) (Sep, 
 	}
 	return s, nil
 }
+
+// OvfSepMustBeLess evaluates whether an overflow separator with resident
+// prefix ovfPrefix (full key ovfPrefix || tail, len(tail) >= 1) is strictly
+// less than bound without reading its extent tail. It returns (disarm, ok),
+// where ok=false means ovfFull >= bound is guaranteed (structural corruption)
+// and disarm=true means bound begins with ovfPrefix and extends past it.
+func OvfSepMustBeLess(ovfPrefix, bound []byte) (disarm, ok bool) {
+	if bytes.Compare(ovfPrefix, bound) >= 0 {
+		return false, false
+	}
+	if bytes.HasPrefix(bound, ovfPrefix) {
+		return true, true
+	}
+	return false, true
+}
+
+// OvfSepMustBeGreater evaluates whether an overflow separator with resident
+// prefix ovfPrefix (full key ovfPrefix || tail, len(tail) >= 1) is strictly
+// greater than bound without reading its extent tail. It returns (disarm, ok),
+// where ok=false means ovfFull < bound is guaranteed (structural corruption)
+// and disarm=true means bound begins with ovfPrefix and extends past it.
+func OvfSepMustBeGreater(ovfPrefix, bound []byte) (disarm, ok bool) {
+	k := min(len(ovfPrefix), len(bound))
+	if cmp := bytes.Compare(ovfPrefix[:k], bound[:k]); cmp != 0 {
+		return false, cmp > 0
+	}
+	if len(bound) > len(ovfPrefix) {
+		return true, true
+	}
+	return false, true
+}
+
+// VerifySegregatedChildFence verifies in O(log2 n) probes that BranchSegregated
+// (0x04) page's header, SepHeads binary-search path, and 4-byte tie pivots
+// route every key in the page-local child interval [lo, hi) to childIdx. When
+// childIdx > 0, lo must be separator childIdx-1's inline key on page; when
+// childIdx < SepCount(page), hi must be separator childIdx's inline key on page.
+func VerifySegregatedChildFence(c *Config, page []byte, childIdx int, lo, hi []byte) (bool, error) {
+	if !owns(page, PageBranchSegBase) || page[1] != 0 || pageRegionBase(page) != 0 || ExtentCount(page) != 0 {
+		return false, errSegbShape
+	}
+	n, p, dirBase, hb, heapEnd, _, ce, ok := segbDirAt(c, page, head4Size)
+	if !ok {
+		return false, errSegbLayout
+	}
+	if int(le.Uint16(page[dirBase:]))&^ovfMark != 0 {
+		return false, errSegbShape
+	}
+	if childIdx < 0 || childIdx > n {
+		return false, errSegbIndex
+	}
+	if n == 0 {
+		return false, nil
+	}
+	bs := branchStart(c)
+	heads := page[bs : bs+head4Size*n]
+	prefix := page[ce-p : ce]
+
+	var loT, hiT []byte
+	var loP uint32
+	hiP := ^uint32(0)
+	if childIdx > 0 {
+		if len(lo) < p || !bytes.Equal(lo[:p], prefix) {
+			return false, errSegbShape
+		}
+		loT = lo[p:]
+		loP = head4(loT)
+		if getHead4At(heads, childIdx-1) != loP {
+			return false, errSegbShape
+		}
+	}
+	if childIdx < n {
+		if len(hi) < p || !bytes.Equal(hi[:p], prefix) {
+			return false, errSegbShape
+		}
+		hiT = hi[p:]
+		hiP = head4(hiT)
+		if getHead4At(heads, childIdx) != hiP {
+			return false, errSegbShape
+		}
+	}
+
+	for loH, hiH := 0, n; loH < hiH; {
+		m := (loH + hiH) >> 1
+		hm := getHead4At(heads, m)
+		if m < childIdx {
+			if hm > loP {
+				return false, errSegbShape
+			}
+			loH = m + 1
+		} else {
+			if hm < hiP {
+				return false, errSegbShape
+			}
+			hiH = m
+		}
+	}
+
+	checkPivotLtLo := func(m int) (bool, error) {
+		off, end, ovf, spanOK := segbSpanAt(c, page, dirBase, m, p, head4Size, hb, heapEnd)
+		if !spanOK {
+			return false, errSegbSpan
+		}
+		if ovf {
+			suf := page[hb+off : hb+end-keyExtSize]
+			if getHead4At(heads, m) != head4(suf) {
+				return false, errSegbShape
+			}
+			disarm, ok := OvfSepMustBeLess(suf, loT)
+			if !ok {
+				return false, errSegbShape
+			}
+			return disarm, nil
+		}
+		suf := page[hb+off : hb+end]
+		if (p == 0 && len(suf) == 0) || getHead4At(heads, m) != head4(suf) || bytes.Compare(suf, loT) >= 0 {
+			return false, errSegbShape
+		}
+		return false, nil
+	}
+
+	checkPivotGtHi := func(m int) (bool, error) {
+		off, end, ovf, spanOK := segbSpanAt(c, page, dirBase, m, p, head4Size, hb, heapEnd)
+		if !spanOK {
+			return false, errSegbSpan
+		}
+		if ovf {
+			suf := page[hb+off : hb+end-keyExtSize]
+			if getHead4At(heads, m) != head4(suf) {
+				return false, errSegbShape
+			}
+			disarm, ok := OvfSepMustBeGreater(suf, hiT)
+			if !ok {
+				return false, errSegbShape
+			}
+			return disarm, nil
+		}
+		suf := page[hb+off : hb+end]
+		if (p == 0 && len(suf) == 0) || getHead4At(heads, m) != head4(suf) || bytes.Compare(hiT, suf) >= 0 {
+			return false, errSegbShape
+		}
+		return false, nil
+	}
+
+	if childIdx > 0 {
+		lo0 := lowerBoundHead4(heads, loP)
+		if lo0 > childIdx-1 || getHead4At(heads, lo0) != loP {
+			return false, errSegbShape
+		}
+		if lo0+1 == n || getHead4At(heads, lo0+1) != loP {
+			if lo0 != childIdx-1 {
+				return false, errSegbShape
+			}
+		} else {
+			for bLo, bHi := lo0, n-1; bLo <= bHi; {
+				m := int(uint(bLo+bHi) >> 1)
+				hm := getHead4At(heads, m)
+				if m < childIdx {
+					if hm > loP {
+						return false, errSegbShape
+					}
+					if m < childIdx-1 {
+						disarm, err := checkPivotLtLo(m)
+						if err != nil || disarm {
+							return disarm, err
+						}
+					}
+					bLo = m + 1
+				} else {
+					if hm <= loP {
+						if childIdx >= n {
+							return false, errSegbShape
+						}
+						if m > childIdx {
+							disarm, err := checkPivotGtHi(m)
+							if err != nil || disarm {
+								return disarm, err
+							}
+						}
+					}
+					bHi = m - 1
+				}
+			}
+		}
+	}
+
+	if childIdx < n && (childIdx == 0 || loP < hiP) {
+		if childIdx+1 < n && getHead4At(heads, childIdx+1) == hiP {
+			for bLo, bHi := childIdx, n-1; bLo <= bHi; {
+				m := int(uint(bLo+bHi) >> 1)
+				if getHead4At(heads, m) <= hiP && m > childIdx {
+					disarm, err := checkPivotGtHi(m)
+					if err != nil || disarm {
+						return disarm, err
+					}
+				}
+				bHi = m - 1
+			}
+		}
+	}
+	return false, nil
+}

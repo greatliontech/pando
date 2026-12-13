@@ -168,6 +168,7 @@ func (t *Tree) endRetireWalk() {
 	t.dropRetired = nil
 	t.dropSeen = nil
 	t.hasRetireEpoch = false
+	t.rm.reset()
 	t.rangeSurvivors = t.rangeSurvivors[:0]
 	t.survivorErr = nil
 }

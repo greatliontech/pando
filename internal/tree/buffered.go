@@ -1,7 +1,6 @@
 package tree
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 
@@ -112,9 +111,9 @@ func (t *Tree) getBuffered(key []byte) (val []byte, ok bool, err error) {
 			}
 			return resolveMsg(m)
 		}
-		// The chain is newest-first from the head: the first hit is
-		// the newest buffered version below the in-page run.
 		if has {
+			// The chain is newest-first from the head: the first hit is
+			// the newest buffered version below the in-page run.
 			sink := t.getChainSink
 			if sink == nil {
 				sink = t.onGetChainPage
@@ -174,6 +173,20 @@ func (t *Tree) sidecarPage(id node.UnitID) ([]byte, error) {
 	return b, nil
 }
 
+func (t *Tree) sidecarPageTrack(id node.UnitID) ([]byte, bool, error) {
+	b, fresh, err := t.frameTrack(id, t.runUnits)
+	if err != nil {
+		return nil, false, err
+	}
+	if node.TypeOf(b) != node.PageBufferSidecar {
+		return nil, false, fmt.Errorf("%w: page %d type %#x, want %#x", ErrCorrupt, id, node.TypeOf(b), node.PageBufferSidecar)
+	}
+	if !node.SidecarHeaderOK(b) {
+		return nil, false, fmt.Errorf("%w: page %d sidecar carries non-zero reserved header bytes", ErrCorrupt, id)
+	}
+	return b, fresh, nil
+}
+
 // validateMsg enforces the tree-tier message contract
 // (REQ-format-message-encoding): Op = 0x01 (Put) or Op = 0x02 (Delete)
 // with VLen == 0. Cold formatting lives out of line so validateMsg
@@ -219,22 +232,33 @@ func resolveMsg(m node.Msg) ([]byte, bool, error) {
 	return nil, false, nil
 }
 
+func (t *Tree) stageTopMsg(m *node.Msg) {
+	need := len(m.Key) + len(m.Val)
+	b := t.putScratch[:0]
+	if cap(b) < need {
+		b = make([]byte, 0, max(need, 128))
+	}
+	if len(m.Key) > 0 {
+		b = append(b, m.Key...)
+		m.Key = b[:len(b):len(b)]
+	}
+	if len(m.Val) > 0 {
+		vo := len(b)
+		b = append(b, m.Val...)
+		m.Val = b[vo:len(b):len(b)]
+	}
+	t.putScratch = b
+}
+
 // putBuffered enqueues a put at the root buffer. A leaf-only tree has
-// no buffer to enter and takes the plain path (its first split builds
-// a buffered branch root, and subsequent writes buffer).
+// no buffer to enter and applies directly onto the writable leaf root
+// (its first split builds a buffered branch root, and subsequent writes
+// buffer).
 func (t *Tree) putBuffered(key, val []byte) error {
 	if t.root == 0 {
 		return t.putPlain(key, val)
 	}
-	if err := t.checkRootFrameEpoch(); err != nil {
-		return err
-	}
-	if _, isLeaf, err := t.nodePage(t.root); err != nil {
-		return err
-	} else if isLeaf {
-		return t.putPlain(key, val)
-	}
-	return t.enqueueRoot(node.Msg{Op: opPut, Key: key, Val: val})
+	return t.enqueueRootTop(node.Msg{Op: opPut, Key: key, Val: val}, true)
 }
 
 // delBuffered reports presence through the buffers (a read), then
@@ -243,19 +267,11 @@ func (t *Tree) delBuffered(key []byte) (bool, error) {
 	if t.root == 0 {
 		return false, nil
 	}
-	if err := t.checkRootFrameEpoch(); err != nil {
-		return false, err
-	}
-	if _, isLeaf, err := t.nodePage(t.root); err != nil {
-		return false, err
-	} else if isLeaf {
-		return t.delPlain(key)
-	}
 	_, present, err := t.getBuffered(key)
 	if err != nil || !present {
 		return false, err
 	}
-	return true, t.enqueueRoot(node.Msg{Op: opDel, Key: key})
+	return true, t.enqueueRootTop(node.Msg{Op: opDel, Key: key}, true)
 }
 
 // enqueueRoot retries the triggering message iteratively. A retry
@@ -263,8 +279,11 @@ func (t *Tree) delBuffered(key []byte) (bool, error) {
 // message reached a leaf and was consumed. The finite pending work,
 // not the height or fanout, bounds the number of such changes.
 func (t *Tree) enqueueRoot(m node.Msg) error {
-	pb := t.pushEnqueuePath()
-	defer t.popEnqueuePath(pb)
+	return t.enqueueRootTop(m, false)
+}
+
+func (t *Tree) enqueueRootTop(m node.Msg, callerBorrowed bool) error {
+	staged := !callerBorrowed
 	for {
 		// Drain-applied deletes can collapse the tree to a single
 		// leaf or remove the last leaf before this message lands.
@@ -273,7 +292,8 @@ func (t *Tree) enqueueRoot(m node.Msg) error {
 			t.rootMaxEpoch = 2
 			return t.applyMsgPlain(m)
 		}
-		id, buf, isLeaf, err := t.writableChild(t.root, t.rootMaxEpoch)
+		origRoot := t.root
+		id, buf, isLeaf, err := t.writableChild(origRoot, t.rootMaxEpoch)
 		if err != nil {
 			return err
 		}
@@ -281,10 +301,14 @@ func (t *Tree) enqueueRoot(m node.Msg) error {
 		t.dirty = true
 		t.rootMaxEpoch = 2
 		if isLeaf {
-			return t.applyMsgPlain(m)
+			if !staged && id == origRoot {
+				t.stageTopMsg(&m)
+				staged = true
+			}
+			return t.applyMsgAtLeaf(nil, id, buf, m)
 		}
 		snap := t.structGen
-		retry, err := t.enqueue(pb[:0], id, buf, m)
+		retry, err := t.enqueueWithStage(nil, id, buf, &m, &staged)
 		if err != nil || !retry {
 			return err
 		}
@@ -306,7 +330,12 @@ func markPathSubtreeBuffered(path []level) {
 // it first when full; path holds the branch's ancestors (top-down).
 // A retry leaves m undelivered: routing changed during the drain.
 func (t *Tree) enqueue(path []level, id node.UnitID, buf []byte, m node.Msg) (retry bool, err error) {
-	if ok, err := t.bb.AppendMessage(&t.cfg, buf, m); err != nil {
+	staged := true
+	return t.enqueueWithStage(path, id, buf, &m, &staged)
+}
+
+func (t *Tree) enqueueWithStage(path []level, id node.UnitID, buf []byte, mp *node.Msg, staged *bool) (retry bool, err error) {
+	if ok, err := t.bb.AppendMessage(&t.cfg, buf, *mp); err != nil {
 		return false, t.verdict(id, err)
 	} else if ok {
 		markPathSubtreeBuffered(path)
@@ -318,8 +347,11 @@ func (t *Tree) enqueue(path []level, id node.UnitID, buf []byte, m node.Msg) (re
 		// only over empty buffers by the drain discipline).
 		return false, nil
 	}
+	chainAdopted := false
 	if t.cfg.SpillDepth > 0 {
-		if ok, err := t.spill(id, buf, m); err != nil || ok {
+		var ok bool
+		ok, chainAdopted, err = t.spillAdopt(id, buf, *mp)
+		if err != nil || ok {
 			if err == nil {
 				markPathSubtreeBuffered(path)
 			}
@@ -327,7 +359,17 @@ func (t *Tree) enqueue(path []level, id node.UnitID, buf []byte, m node.Msg) (re
 		}
 		// The sidecar cannot absorb more: a drain is forced.
 	}
-	if t.cfg.DrainFullest {
+	if !*staged {
+		t.stageTopMsg(mp)
+		*staged = true
+	}
+	if cap(path) == 0 {
+		pb := t.pushEnqueuePath()
+		defer t.popEnqueuePath(pb)
+		path = pb[:0]
+	}
+	m := *mp
+	if t.cfg.DrainFullest && !chainAdopted {
 		// The fullest-band variant runs only sidecar-free: a
 		// sidecar-extended buffer can hold several windows of content,
 		// and parking a kept remainder anywhere but this page (the
@@ -353,7 +395,7 @@ func (t *Tree) enqueue(path []level, id node.UnitID, buf []byte, m node.Msg) (re
 			// to a full drain of the kept remainder.
 		}
 	}
-	deep, err := t.drain(path, id, buf)
+	deep, err := t.drainWithChain(path, id, buf, chainAdopted)
 	if err != nil || deep {
 		return deep, err
 	}
@@ -372,117 +414,106 @@ func (t *Tree) enqueue(path []level, id node.UnitID, buf []byte, m node.Msg) (re
 // prospective head until the spill succeeds: a refusal leaves the
 // original branch and chain intact for the caller's drain.
 func (t *Tree) spill(id node.UnitID, buf []byte, m node.Msg) (ok bool, err error) {
+	ok, _, err = t.spillAdopt(id, buf, m)
+	return ok, err
+}
+
+func (t *Tree) spillAdopt(id node.UnitID, buf []byte, m node.Msg) (ok, chainAdopted bool, err error) {
 	sid, has, err := t.bb.Sidecar(&t.cfg, buf)
 	if err != nil {
-		return false, t.verdict(id, err)
+		return false, false, t.verdict(id, err)
 	}
 	if has {
-		return t.spillHead(id, buf, sid, m)
+		return t.spillHeadAdopt(id, buf, sid, m)
 	}
-	// The first link shrinks the window. Replay the original run
-	// into a private image so even a failed replay needs no rollback.
-	run, err := t.inPageRun(id, buf)
-	if err != nil {
-		return false, err
-	}
-	if run.n == 0 {
-		// The append already failed on an empty window. There is
-		// nothing to move, and a sidecar link would only shrink it.
-		return false, nil
-	}
-	df := t.pushDrain()
-	defer t.popDrain(df)
-	df.blob = append(df.blob[:0], buf...)
-	stage := df.blob
 	side := node.StagingPage(&t.cfg, &t.sc)
 	node.InitSidecar(&t.cfg, side)
-	if _, _, err := t.bb.ResetBuffer(&t.cfg, stage); err != nil {
-		return false, t.verdict(id, err)
+	ok, err = t.bb.ArmSidecar(&t.cfg, buf, side, 0, &t.sc, m)
+	if err != nil {
+		return false, false, t.verdict(id, err)
 	}
-	// Only the staged image sees the placeholder id. Nothing follows
-	// the link until installHead replaces it with the allocated id.
-	if ok, err := t.bb.SetSidecar(&t.cfg, stage, side, 0); err != nil {
-		return false, t.verdict(id, err)
-	} else if !ok {
-		return false, nil
+	if !ok {
+		return false, false, nil
 	}
-	for i := 0; i <= run.Len(); i++ {
-		r := m
-		if i < run.Len() {
-			r, err = run.At(i)
-			if err != nil {
-				return false, err
-			}
-		}
-		if ok, err := t.bb.AppendMessage(&t.cfg, stage, r); err != nil {
-			return false, t.verdict(id, err)
-		} else if ok {
-			continue
-		}
-		if ok, err := t.bb.SpillMessage(&t.cfg, stage, side, &t.sc, r); err != nil {
-			return false, t.verdict(id, err)
-		} else if !ok {
-			return false, nil
-		}
+	if err := t.installHead(id, buf, side); err != nil {
+		return false, false, err
 	}
-	if err := t.installHead(id, stage, side); err != nil {
-		return false, err
-	}
-	copy(buf, stage)
-	return true, nil
+	return true, false, nil
 }
 
 // spillHead tries the existing head, then a prepend within the bound.
 // A cold or savepoint-frozen head is merged on a reverified private
-// copy: a refused spill must leave the
-// original page linked, not allocate a shadow just to prepend or drain.
-func (t *Tree) spillHead(id node.UnitID, buf []byte, sid node.UnitID, m node.Msg) (bool, error) {
-	side := t.w.Writable(sid, t.runUnits)
-	shadow := side == nil
-	var pages []node.UnitID
-	if shadow {
-		// Replacing the head adopts its tail and retires the original.
-		// A back-link would leave that retired frame reachable.
-		side = node.StagingPage(&t.cfg, &t.sc)
-		var err error
-		pages, err = t.adoptChain(id, sid, side, 2)
+// copy: a refused spill must leave the original page linked, not
+// allocate a shadow just to prepend or drain, while preserving the
+// verified chain pages in scratch so an immediate forced drain does not
+// re-read or re-hash the chain.
+func (t *Tree) spillHead(id node.UnitID, buf []byte, sid node.UnitID, m node.Msg) (ok bool, err error) {
+	ok, _, err = t.spillHeadAdopt(id, buf, sid, m)
+	return ok, err
+}
+
+func (t *Tree) spillHeadAdopt(id node.UnitID, buf []byte, sid node.UnitID, m node.Msg) (ok, chainAdopted bool, err error) {
+	if side := t.w.Writable(sid, t.runUnits); side != nil {
+		ok, err = t.bb.SpillMessage(&t.cfg, buf, side, &t.sc, m)
 		if err != nil {
-			return false, err
+			return false, false, t.verdict(id, err)
 		}
+		if ok {
+			return true, false, nil
+		}
+		pages, err := t.adoptChainWalk(id, sid, nil, 2, true, nil)
+		if err != nil {
+			return false, false, err
+		}
+		if len(pages) >= t.cfg.SpillDepth {
+			return false, true, nil
+		}
+		return t.prependFreshSidecar(id, buf, sid, m, true)
 	}
-	if ok, err := t.bb.SpillMessage(&t.cfg, buf, side, &t.sc, m); err != nil {
-		return false, t.verdict(id, err)
-	} else if ok {
-		if shadow {
+	// Replacing the head adopts its tail and retires the original.
+	// A back-link would leave that retired frame reachable.
+	pages, err := t.adoptChainWalk(id, sid, nil, 2, true, nil)
+	if err != nil {
+		return false, false, err
+	}
+	can, err := t.bb.CanSpill(&t.cfg, buf, t.chainScratch[0].Buf, m)
+	if err != nil {
+		return false, false, t.verdict(id, err)
+	}
+	if can {
+		side := node.StagingPage(&t.cfg, &t.sc)
+		copy(side, t.chainScratch[0].Buf)
+		ok, err = t.bb.SpillMessage(&t.cfg, buf, side, &t.sc, m)
+		if err != nil {
+			return false, false, t.verdict(id, err)
+		}
+		if ok {
 			if err := t.installHead(id, buf, side); err != nil {
-				return false, err
+				return false, false, err
 			}
 			t.retireNode(sid)
-		}
-		return true, nil
-	}
-	if !shadow {
-		var err error
-		pages, err = t.adoptChain(id, sid, nil, 2)
-		if err != nil {
-			return false, err
+			return true, false, nil
 		}
 	}
 	if len(pages) >= t.cfg.SpillDepth {
-		return false, nil
+		return false, true, nil
 	}
+	return t.prependFreshSidecar(id, buf, sid, m, true)
+}
+
+func (t *Tree) prependFreshSidecar(id node.UnitID, buf []byte, sid node.UnitID, m node.Msg, chainAdopted bool) (bool, bool, error) {
 	fresh := node.StagingPage(&t.cfg, &t.sc)
 	node.InitSidecar(&t.cfg, fresh)
 	if !node.SetSidecarNext(fresh, sid) {
-		return false, fmt.Errorf("%w: fresh sidecar refused its chain link", ErrCorrupt)
+		return false, false, fmt.Errorf("%w: fresh sidecar refused its chain link", ErrCorrupt)
 	}
 	if ok, err := t.bb.SpillMessage(&t.cfg, buf, fresh, &t.sc, m); err != nil {
-		return false, t.verdict(id, err)
+		return false, false, t.verdict(id, err)
 	} else if !ok {
-		return false, nil
+		return false, chainAdopted, nil
 	}
 	err := t.installHead(id, buf, fresh)
-	return err == nil, err
+	return err == nil, false, err
 }
 
 // installHead publishes a staged replacement or extension after it fits.
@@ -586,11 +617,18 @@ func (t *Tree) adoptBranchChain(owner node.UnitID, branch []byte, parentEpoch ui
 // caches (REQ-core-corruption-verdict), and structurally validated.
 // When dst is non-nil, the head sidecar's image is copied into dst.
 func (t *Tree) adoptChain(owner, head node.UnitID, dst []byte, parentEpoch uint8) ([]node.UnitID, error) {
+	return t.adoptChainWalk(owner, head, dst, parentEpoch, false, nil)
+}
+
+func (t *Tree) adoptChainWalk(owner, head node.UnitID, dst []byte, parentEpoch uint8, keepPages bool, onPage func(sid node.UnitID, sb []byte) error) ([]node.UnitID, error) {
 	if head == 0 {
 		return nil, errSidecarUnitZero()
 	}
 	t.scDirty = true
 	t.judgedIDs = t.judgedIDs[:0]
+	if keepPages {
+		t.chainScratch = t.chainScratch[:0]
+	}
 	curEpoch := parentEpoch
 	if t.w != nil && owner != 0 {
 		var ownerEp uint8
@@ -637,7 +675,11 @@ func (t *Tree) adoptChain(owner, head node.UnitID, dst []byte, parentEpoch uint8
 			} else {
 				curEpoch = hopEp
 				var err error
-				sb, err = t.judgedSidecar(sid)
+				if keepPages {
+					sb, err = t.judgedSidecarAt(sid, walked)
+				} else {
+					sb, err = t.judgedSidecar(sid)
+				}
 				if err != nil {
 					return nil, err
 				}
@@ -647,7 +689,11 @@ func (t *Tree) adoptChain(owner, head node.UnitID, dst []byte, parentEpoch uint8
 			}
 		} else {
 			var err error
-			sb, err = t.judgedSidecar(sid)
+			if keepPages {
+				sb, err = t.judgedSidecarAt(sid, walked)
+			} else {
+				sb, err = t.judgedSidecar(sid)
+			}
 			if err != nil {
 				return nil, err
 			}
@@ -657,6 +703,14 @@ func (t *Tree) adoptChain(owner, head node.UnitID, dst []byte, parentEpoch uint8
 		}
 		if dst != nil && walked == 0 {
 			copy(dst, sb)
+		}
+		if keepPages {
+			t.chainScratch = append(t.chainScratch, node.ChainPage{ID: sid, Buf: sb})
+		}
+		if onPage != nil {
+			if err := onPage(sid, sb); err != nil {
+				return nil, err
+			}
 		}
 		t.judgedIDs = append(t.judgedIDs, sid)
 		sid = node.SidecarNext(sb)
@@ -675,6 +729,10 @@ type chainHooks struct {
 	// page then sees the copy (judgedSidecar's scratch, valid until
 	// the next page).
 	judge bool
+	// trackVerified uses FrameTrackVerified on unencrypted walks so page
+	// knows whether this exact read computed and passed the trailing
+	// XXH3-64 frame digest cold without a separate pre-probe race.
+	trackVerified bool
 	// checkEpoch enforces non-increasing batch allocation epochs
 	// starting at parentEpoch across every sidecar hop.
 	checkEpoch  bool
@@ -788,8 +846,11 @@ func (t *Tree) walkChain(head node.UnitID, h chainHooks) error {
 		}
 		var sb []byte
 		var err error
+		fresh := false
 		if h.judge {
 			sb, err = t.judgedSidecar(sid)
+		} else if h.trackVerified && !t.cfg.Encrypted {
+			sb, fresh, err = t.sidecarPageTrack(sid)
 		} else {
 			sb, err = t.sidecarPage(sid)
 		}
@@ -800,7 +861,10 @@ func (t *Tree) walkChain(head node.UnitID, h chainHooks) error {
 			return err
 		}
 		t.walkIDs = append(t.walkIDs, sid)
-		if !h.page(sid, sb) {
+		t.justVerified = fresh
+		keepGoing := h.page(sid, sb)
+		t.justVerified = false
+		if !keepGoing {
 			if h.checkNextOnStop {
 				if next := node.SidecarNext(sb); next != 0 {
 					if _, err := t.checkChainHop(h.owner, next, walked+1); err != nil {
@@ -847,13 +911,14 @@ func (t *Tree) retireChainEpoch(owner, head node.UnitID, parentEpoch uint8) erro
 // root growth, branch collapse) that invalidates routing through held
 // pages — the caller re-enters undelivered residue at the root.
 func (t *Tree) drain(path []level, id node.UnitID, buf []byte) (deep bool, err error) {
+	return t.drainWithChain(path, id, buf, false)
+}
+
+func (t *Tree) drainWithChain(path []level, id node.UnitID, buf []byte, chainAdopted bool) (deep bool, err error) {
 	df := t.pushDrain()
 	defer t.popDrain(df)
-	msgs, err := df.collectAll(t, id, buf)
+	msgs, err := df.collectAndReset(t, id, buf, chainAdopted)
 	if err != nil {
-		return false, err
-	}
-	if err := t.resetBuffer(id, buf); err != nil {
 		return false, err
 	}
 	deep, allLeaves, err := t.deliver(path, id, buf, msgs, nil)
@@ -1306,6 +1371,87 @@ func (df *drainFrame) copyView(v runView, pageSize int) ([]node.Msg, error) {
 	return df.msgs, nil
 }
 
+func (df *drainFrame) copyMsgs(src []node.Msg, pageSize int) ([]node.Msg, error) {
+	n := len(src)
+	if n == 0 {
+		return df.msgs[:0], nil
+	}
+	need := 0
+	for i := range src {
+		if err := validateMsg(src[i]); err != nil {
+			return nil, err
+		}
+		need += len(src[i].Key) + len(src[i].Val)
+	}
+	if cap(df.msgs) < n {
+		df.msgs = make([]node.Msg, n)
+	} else {
+		df.msgs = df.msgs[:n]
+	}
+	if cap(df.blob) < need {
+		df.blob = make([]byte, 0, max(need, 2*pageSize))
+	}
+	blob := df.blob[:0]
+	for i, m := range src {
+		ko := len(blob)
+		blob = append(blob, m.Key...)
+		m.Key = blob[ko:len(blob):len(blob)]
+		if m.Val != nil {
+			vo := len(blob)
+			blob = append(blob, m.Val...)
+			m.Val = blob[vo:len(blob):len(blob)]
+		}
+		df.msgs[i] = m
+	}
+	df.blob = blob
+	return df.msgs, nil
+}
+
+func (df *drainFrame) collectAndReset(t *Tree, id node.UnitID, buf []byte, chainAdopted bool) ([]node.Msg, error) {
+	sid, has, err := t.bb.Sidecar(&t.cfg, buf)
+	if err != nil {
+		return nil, t.verdict(id, err)
+	}
+	if !has {
+		v, err := t.inPageRun(id, buf)
+		if err != nil {
+			return nil, err
+		}
+		msgs, err := df.copyView(v, t.cfg.PageSize)
+		if err != nil {
+			return nil, err
+		}
+		if _, _, err := t.bb.ResetBuffer(&t.cfg, buf); err != nil {
+			return nil, t.verdict(id, err)
+		}
+		return msgs, nil
+	}
+	if sid == 0 {
+		return nil, t.verdict(id, errSidecarUnitZero())
+	}
+	if !chainAdopted {
+		if _, err := t.adoptChainWalk(id, sid, nil, 2, true, nil); err != nil {
+			return nil, err
+		}
+	}
+	merged, err := t.bb.MergedRun(&t.cfg, buf, t.chainScratch, &t.sc, df.merge[:0])
+	if err != nil {
+		return nil, t.verdict(id, err)
+	}
+	df.merge = merged
+	msgs, err := df.copyMsgs(merged, t.cfg.PageSize)
+	if err != nil {
+		return nil, err
+	}
+	if _, _, err := t.bb.ResetBuffer(&t.cfg, buf); err != nil {
+		return nil, t.verdict(id, err)
+	}
+	for _, pid := range t.judgedIDs {
+		t.retireNode(pid)
+	}
+	return msgs, nil
+}
+
 func (df *drainFrame) collectAll(t *Tree, id node.UnitID, buf []byte) ([]node.Msg, error) {
 	v, err := t.bufferedRunInto(id, buf, df.merge[:0])
 	if err != nil {
@@ -1315,30 +1461,6 @@ func (df *drainFrame) collectAll(t *Tree, id node.UnitID, buf []byte) ([]node.Ms
 		df.merge = v.msgs
 	}
 	return df.copyView(v, t.cfg.PageSize)
-}
-
-// copyRun deep-copies a run for callers that retain messages beyond a
-// single drain frame (such as range-delete collection).
-func copyRun(v runView) ([]node.Msg, error) {
-	out := make([]node.Msg, v.Len())
-	for i := range out {
-		m, err := v.At(i)
-		if err != nil {
-			return nil, err
-		}
-		out[i] = node.Msg{Op: m.Op, Key: bytes.Clone(m.Key), Val: bytes.Clone(m.Val)}
-	}
-	return out, nil
-}
-
-// collectAllMsgs deep-copies the whole buffered run — merged with the
-// sidecar chain's when one is linked.
-func (t *Tree) collectAllMsgs(id node.UnitID, buf []byte) ([]node.Msg, error) {
-	v, err := t.bufferedRun(id, buf)
-	if err != nil {
-		return nil, err
-	}
-	return copyRun(v)
 }
 
 // applyMsgAtLeaf applies one message to a leaf through the ordinary

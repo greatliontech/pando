@@ -666,3 +666,78 @@ func TestFrameRejectsShortDirtyRunOnPagerAndShard(t *testing.T) {
 	p.Fold(s)
 	p.Abort()
 }
+
+func TestFrameTrackVerifiedBoundsByCommittedHighWater(t *testing.T) {
+	p, _ := openMem(t, Options{poisonRecycled: true})
+	ids := make([]node.UnitID, 48)
+	for i := range ids {
+		id, b := p.AllocRun(1)
+		copy(b, payload(p.UnitSize(), 1, i))
+		ids[i] = id
+	}
+	if err := p.Commit(ids[0]); err != nil {
+		t.Fatal(err)
+	}
+	// Pin a snapshot so physical file truncation defers while committed
+	// HighWater lowers on tail release, leaving stale valid-digest frame
+	// bytes on disk at [p.meta.HighWater, fileSize/UnitSize).
+	p.Retire(ids[16:]...)
+	if err := p.Commit(ids[0]); err != nil {
+		t.Fatal(err)
+	}
+	for r := 0; r < 4; r++ {
+		p.MaintDrainLog()
+		id, b := p.AllocRun(1)
+		copy(b, payload(p.UnitSize(), 2, r))
+		p.Retire(id)
+		if err := p.Commit(ids[0]); err != nil {
+			t.Fatal(err)
+		}
+		p.Snapshot()
+	}
+	pin := p.Snapshot()
+	pinStr := pin.Acquire()
+	defer pin.Release(pinStr)
+
+	hwBefore := p.HighWater()
+	for r := 0; r < 6 && p.HighWater() >= hwBefore; r++ {
+		p.MaintDrainLog()
+		p.ArmRelease()
+		id, b := p.AllocRun(1)
+		copy(b, payload(p.UnitSize(), 3, r))
+		p.Retire(id)
+		if err := p.Commit(ids[0]); err != nil {
+			t.Fatal(err)
+		}
+		p.Snapshot()
+	}
+	committedHW := node.UnitID(p.Meta().HighWater)
+	if committedHW >= hwBefore {
+		t.Fatalf("expected lowered committed HighWater < %d, got %d", hwBefore, committedHW)
+	}
+
+	// Open a shard, allocate fresh units past committedHW (advancing p.highWater),
+	// then roll back the shard and fold it so p.highWater > committedHW while those
+	// units are absent from dirty!
+	s := p.NewShard()
+	sp := s.Save()
+	var staleID node.UnitID
+	for i := 0; i < 16; i++ {
+		uid, _ := s.AllocRun(1)
+		if uid >= committedHW && staleID == 0 {
+			staleID = uid
+		}
+	}
+	if staleID == 0 {
+		t.Fatalf("expected shard allocation >= committedHW %d", committedHW)
+	}
+	s.RollbackTo(sp)
+	if _, _, err := s.FrameTrackVerified(staleID, 1); !errors.Is(err, node.ErrStructure) {
+		t.Fatalf("Shard.FrameTrackVerified(%d >= committedHW %d) = %v, want ErrStructure", staleID, committedHW, err)
+	}
+	p.Fold(s)
+	if _, _, err := p.FrameTrackVerified(staleID, 1); !errors.Is(err, node.ErrStructure) {
+		t.Fatalf("Pager.FrameTrackVerified(%d >= committedHW %d) = %v, want ErrStructure", staleID, committedHW, err)
+	}
+	p.Abort()
+}

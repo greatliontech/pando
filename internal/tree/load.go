@@ -362,14 +362,7 @@ func (ld *loader) addSep(lv int, s node.Sep) error {
 	l.seps = append(l.seps, s)
 	l.raw += len(s.Key) + 24
 	for l.raw >= l.target && len(l.seps) > 1 {
-		if l.page == nil {
-			id, page, err := ld.nextPage()
-			if err != nil {
-				return err
-			}
-			l.pageID, l.page = id, page
-		}
-		n := ld.t.packBranch(l.page, l.seps[1:], l.seps[0].Ptr)
+		n := ld.t.fitPackedBranch(l.seps[1:])
 		if n == 0 {
 			return fmt.Errorf("%w: separator does not fit an empty branch", ErrCorrupt)
 		}
@@ -377,7 +370,7 @@ func (ld *loader) addSep(lv int, s node.Sep) error {
 			l.target *= 2
 			return nil
 		}
-		if err := ld.finalizeBranch(lv, n); err != nil {
+		if err := ld.finalizeBranch(lv, n, false); err != nil {
 			return err
 		}
 	}
@@ -390,12 +383,28 @@ func (ld *loader) addSep(lv int, s node.Sep) error {
 // instead — combined with every page fitting at least two separators
 // (the inline threshold's guarantee), no level can end with a lone
 // child, which is what lets finish treat that state as corruption.
-func (ld *loader) finalizeBranch(lv, n int) error {
+func (ld *loader) finalizeBranch(lv, n int, alreadyBuilt bool) error {
 	l := ld.levels[lv]
+	spare := false
 	if len(l.seps)-(n+1) == 1 && n > 1 {
 		n--
+		spare = true
+	}
+	if l.page == nil {
+		id, page, err := ld.nextPage()
+		if err != nil {
+			return err
+		}
+		l.pageID, l.page = id, page
+		alreadyBuilt = false
+	}
+	if spare {
 		if ld.t.branch.Build(&ld.t.cfg, l.page, l.seps[1:n+1], l.seps[0].Ptr) != n {
 			return fmt.Errorf("%w: branch subset failed to rebuild", ErrCorrupt)
+		}
+	} else if !alreadyBuilt {
+		if ld.t.packBranch(l.page, l.seps[1:n+1], l.seps[0].Ptr) != n {
+			return fmt.Errorf("%w: branch subset failed to build", ErrCorrupt)
 		}
 	}
 	if err := ld.t.recomputeBranchBounds(l.pageID, l.page); err != nil {
@@ -504,7 +513,7 @@ func (ld *loader) finish() (node.UnitID, error) {
 				l.seps = nil
 				break
 			}
-			if err := ld.finalizeBranch(lv, n); err != nil {
+			if err := ld.finalizeBranch(lv, n, true); err != nil {
 				return 0, err
 			}
 		}

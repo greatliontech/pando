@@ -178,6 +178,17 @@ func (c *Cursor) SetSuffixBounds(min, max []byte) {
 }
 
 func (c *Cursor) settleForwardMatch(i int) bool {
+	sfx := c.sfx
+	w := c.t.cfg.SuffixWidth
+	hasHi := c.boundsOn && c.bounds.hasHi
+	hasLo := c.boundsOn && c.bounds.hasLo
+	var hi, lo []byte
+	if hasHi {
+		hi = c.bounds.hi
+	}
+	if hasLo {
+		lo = c.bounds.lo
+	}
 	for {
 		for i >= len(c.ents) {
 			if c.grp+c.win < c.nGrps {
@@ -190,12 +201,12 @@ func (c *Cursor) settleForwardMatch(i int) bool {
 			i = 0
 		}
 		k := c.key(i)
-		if c.boundsOn && c.bounds.hasHi && bytes.Compare(k, c.bounds.hi) >= 0 {
+		if hasHi && bytes.Compare(k, hi) >= 0 {
 			c.valid, c.idx, c.plainWin = false, 0, 0
 			return false
 		}
-		if c.sfx.matchKey(c.t.cfg.SuffixWidth, k) {
-			if c.boundsOn && c.bounds.hasLo && bytes.Compare(k, c.bounds.lo) < 0 {
+		if sfx.matchKey(w, k) {
+			if hasLo && bytes.Compare(k, lo) < 0 {
 				c.fail(errCorruptSeekOrder)
 				return false
 			}
@@ -207,6 +218,17 @@ func (c *Cursor) settleForwardMatch(i int) bool {
 }
 
 func (c *Cursor) settleBackwardMatch(i int) bool {
+	sfx := c.sfx
+	w := c.t.cfg.SuffixWidth
+	hasLo := c.boundsOn && c.bounds.hasLo
+	hasHi := c.boundsOn && c.bounds.hasHi
+	var lo, hi []byte
+	if hasLo {
+		lo = c.bounds.lo
+	}
+	if hasHi {
+		hi = c.bounds.hi
+	}
 	for {
 		for i < 0 {
 			if c.grp > 0 {
@@ -219,12 +241,12 @@ func (c *Cursor) settleBackwardMatch(i int) bool {
 			i = len(c.ents) - 1
 		}
 		k := c.key(i)
-		if c.boundsOn && c.bounds.hasLo && bytes.Compare(k, c.bounds.lo) < 0 {
+		if hasLo && bytes.Compare(k, lo) < 0 {
 			c.valid, c.idx, c.plainWin = false, 0, 0
 			return false
 		}
-		if c.sfx.matchKey(c.t.cfg.SuffixWidth, k) {
-			if c.boundsOn && c.bounds.hasHi && bytes.Compare(k, c.bounds.hi) >= 0 {
+		if sfx.matchKey(w, k) {
+			if hasHi && bytes.Compare(k, hi) >= 0 {
 				c.fail(errCorruptSeekOrder)
 				return false
 			}
@@ -422,15 +444,13 @@ func (c *Cursor) descendLastMatch(curID node.UnitID, firstB []byte, firstIsLeaf 
 			return true
 		}
 		lv := c.pushBranch(curID, b, ep)
-		if !c.ensureKids(lv) {
+		n := c.t.branch.SepCount(&c.t.cfg, b)
+		child, err := c.t.branch.ChildAt(&c.t.cfg, b, n)
+		if err != nil {
+			c.fail(c.t.verdict(curID, err))
 			return false
 		}
-		if len(lv.kids) == 0 {
-			c.fail(fmt.Errorf("%w: empty branch child table", ErrCorrupt))
-			return false
-		}
-		lv.idx = len(lv.kids) - 1
-		child := lv.kids[lv.idx]
+		lv.idx = n
 		if child == 0 {
 			c.fail(fmt.Errorf("%w: descent chose the null page", ErrCorrupt))
 			return false

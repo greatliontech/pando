@@ -871,37 +871,27 @@ func (l BranchBuffered) AppendMessage(c *Config, page []byte, m Msg) (bool, erro
 // BufferRead returns the newest buffered message for key, consulting the
 // fence first when present.
 func (l BranchBuffered) BufferRead(c *Config, page []byte, key []byte) (Msg, bool, error) {
-	m, found, _, err := l.BufferReadFence(c, page, key)
-	return m, found, err
-}
-
-// BufferReadFence is BufferRead additionally reporting whether key was
-// excluded by an armed branch prefix fence (fenceSkipped). Because the
-// fence widens across appends and stays armed across sidecar spills
-// (REQ-format-buffer-fence), fenceSkipped == true proves key is absent
-// from both the in-page run and every linked sidecar run.
-func (l BranchBuffered) BufferReadFence(c *Config, page []byte, key []byte) (Msg, bool, bool, error) {
 	if !owns(page, l.Type()) {
-		return Msg{}, false, false, nil
+		return Msg{}, false, nil
 	}
 	g, ok, err := bufWindow(c, page)
 	if !ok || err != nil {
-		return Msg{}, false, false, err
+		return Msg{}, false, err
 	}
 	if g.fenced {
 		skip, ok := fenceSkip(page, g.fenceOff(), key)
 		if !ok {
-			return Msg{}, false, false, errBufFence
+			return Msg{}, false, errBufFence
 		}
 		if skip {
-			return Msg{}, false, true, nil
+			return Msg{}, false, nil
 		}
 	}
 	m, found, ok := runSearch(page, g.lo, g.hi, key)
 	if !ok {
-		return Msg{}, false, false, errBufRun
+		return Msg{}, false, errBufRun
 	}
-	return m, found, false, nil
+	return m, found, nil
 }
 
 // BufferLowerBound finds the first in-page buffered message at or above
@@ -1230,10 +1220,9 @@ func (l BranchBuffered) ArmSidecar(c *Config, page []byte, side []byte, id UnitI
 		return false, nil
 	}
 	linkedHi := g.hi - 8
-	if g.lo+msgSize(m) > linkedHi-4-2 {
-		return false, nil
-	}
-	if sideLo+inBytes > sideHi-4-2*inCnt {
+	avail := linkedHi - 4 - g.lo
+	maxLinkedMsg := avail - 2
+	if maxLinkedMsg < 5 || msgSize(m) > maxLinkedMsg {
 		return false, nil
 	}
 	var actualBytes int
@@ -1241,15 +1230,81 @@ func (l BranchBuffered) ArmSidecar(c *Config, page []byte, side []byte, id UnitI
 	if !ok || actualBytes != inBytes {
 		return false, errBufRun
 	}
+	if inBytes > maxLinkedMsg {
+		for i := range sc.msgs[:inCnt] {
+			if msgSize(sc.msgs[i]) > maxLinkedMsg {
+				return false, nil
+			}
+		}
+	}
+	k := inCnt
+	prefixBytes := inBytes
+	for k > 0 && prefixBytes+2*k > avail {
+		k--
+		prefixBytes -= msgSize(sc.msgs[k])
+	}
+	if k == 0 {
+		return false, nil
+	}
 	// Stage m into sc.tmp before mutating side or page so m.Key and m.Val
 	// safely borrow from either page or side inside a write transaction.
 	sc.ensure(c)
 	nMsg := putMsg(sc.tmp, m)
 	stagedKey := sc.tmp[5 : 5+len(m.Key)]
-	runBuildSorted(side, sideLo, sideHi, sc.msgs[:inCnt])
-	page[1] |= flagBufferSidecar | flagSubtreeBuffered
-	le.PutUint64(page[linkedHi:], uint64(id))
-	runWriteSingleStaged(page, g.lo, linkedHi, sc.tmp[:nMsg])
+	stagedM := Msg{Op: m.Op, Key: stagedKey, Val: sc.tmp[5+len(m.Key) : nMsg]}
+
+	remCnt := inCnt - k
+	remBytes := inBytes - prefixBytes
+	switch {
+	case remCnt == 0:
+		if sideLo+inBytes > sideHi-4-2*inCnt {
+			return false, nil
+		}
+		runBuildSorted(side, sideLo, sideHi, sc.msgs[:inCnt])
+		page[1] |= flagBufferSidecar | flagSubtreeBuffered
+		le.PutUint64(page[linkedHi:], uint64(id))
+		runWriteSingleStaged(page, g.lo, linkedHi, sc.tmp[:nMsg])
+	case remBytes+msgSize(m)+2*(remCnt+1) <= avail:
+		if sideLo+prefixBytes > sideHi-4-2*k {
+			return false, nil
+		}
+		if cap(sc.arena) < remBytes {
+			sc.arena = make([]byte, 0, max(remBytes, pageArenaCap(c)))
+		}
+		sc.arena = detachMsgs(sc.msgs[k:inCnt], sc.arena[:0])
+		runBuildSorted(side, sideLo, sideHi, sc.msgs[:k])
+		var one [1]Msg
+		one[0] = stagedM
+		sc.merged = MergeMsgs(sc.mergedBuf(remCnt+1), sc.msgs[k:inCnt], one[:])
+		page[1] |= flagBufferSidecar | flagSubtreeBuffered
+		le.PutUint64(page[linkedHi:], uint64(id))
+		runBuildSorted(page, g.lo, linkedHi, sc.merged[:remCnt+1])
+	case remCnt == 2 && remBytes+2*remCnt > avail && msgSize(sc.msgs[k+1])+msgSize(m)+4 <= avail:
+		sidePrefixBytes := prefixBytes + msgSize(sc.msgs[k])
+		if sideLo+sidePrefixBytes > sideHi-4-2*(k+1) {
+			return false, nil
+		}
+		tailLen := msgSize(sc.msgs[k+1])
+		if cap(sc.arena) < tailLen {
+			sc.arena = make([]byte, 0, max(tailLen, pageArenaCap(c)))
+		}
+		sc.arena = detachMsgs(sc.msgs[k+1:inCnt], sc.arena[:0])
+		runBuildSorted(side, sideLo, sideHi, sc.msgs[:k+1])
+		var one [1]Msg
+		one[0] = stagedM
+		sc.merged = MergeMsgs(sc.mergedBuf(2), sc.msgs[k+1:inCnt], one[:])
+		page[1] |= flagBufferSidecar | flagSubtreeBuffered
+		le.PutUint64(page[linkedHi:], uint64(id))
+		runBuildSorted(page, g.lo, linkedHi, sc.merged[:2])
+	default:
+		if sideLo+inBytes > sideHi-4-2*inCnt {
+			return false, nil
+		}
+		runBuildSorted(side, sideLo, sideHi, sc.msgs[:inCnt])
+		page[1] |= flagBufferSidecar | flagSubtreeBuffered
+		le.PutUint64(page[linkedHi:], uint64(id))
+		runWriteSingleStaged(page, g.lo, linkedHi, sc.tmp[:nMsg])
+	}
 	if g.fenced {
 		fenceWiden(page, g.fenceOff(), stagedKey)
 	}

@@ -365,6 +365,7 @@ func (p *Pager) syncWriterFileSize(m file.Meta, adopted bool) error {
 		if adopted {
 			p.pendingReleased = 0
 		}
+		p.syncReleaseOwed()
 	}
 	return nil
 }
@@ -590,6 +591,7 @@ func (p *Pager) openCrossProcess(path string, copts CoordinatorOptions, key []by
 	if frontierBytes := int64(m.HighWater) * UnitSize; sz > minPhysicalStoreBytes(frontierBytes) {
 		p.pendingShrink = frontierBytes
 		p.pendingShrinkSeq = m.Seq
+		p.syncReleaseOwed()
 	}
 
 	p.applyOpenHints()

@@ -398,6 +398,26 @@ func TestSidecarOverlapsBranch(t *testing.T) {
 	}
 }
 
+func copyRun(v runView) ([]node.Msg, error) {
+	out := make([]node.Msg, v.Len())
+	for i := range out {
+		m, err := v.At(i)
+		if err != nil {
+			return nil, err
+		}
+		out[i] = node.Msg{Op: m.Op, Key: bytes.Clone(m.Key), Val: bytes.Clone(m.Val)}
+	}
+	return out, nil
+}
+
+func (t *Tree) collectAllMsgs(id node.UnitID, buf []byte) ([]node.Msg, error) {
+	v, err := t.bufferedRun(id, buf)
+	if err != nil {
+		return nil, err
+	}
+	return copyRun(v)
+}
+
 // chainOf walks a branch page's sidecar chain, returning the ids
 // newest-first (production accessors — the raw-walk independence
 // lives in drop_test's auditWalk; this helper drives fixtures).

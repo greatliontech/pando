@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/greatliontech/pando/internal/node"
+	"pgregory.net/rapid"
 )
 
 type countingReader struct {
@@ -1186,4 +1187,1377 @@ func BenchmarkSuffixBoundsSelectivity(b *testing.B) {
 			})
 		})
 	}
+}
+
+func TestCallerAliasAndMergeCursorSpecializations(t *testing.T) {
+	// 1. Write-Tx caller-slice aliasing across plain appendFast, plain upsertLeaf
+	// on already-writable leaves, lone-leaf buffered root, ArmSidecar, SpillMessage,
+	// drainFullest, and full drain.
+	t.Run("caller-slice-aliasing", func(t *testing.T) {
+		type policy struct {
+			name  string
+			leaf  Leaf
+			br    Branch
+			spill int
+			full  bool
+		}
+		policies := []policy{
+			{"ivl-plain", node.LeafInterleaved{}, node.BranchPlain{}, 0, false},
+			{"seg-seg", node.LeafSegregated{}, node.BranchSegregated{}, 0, false},
+			{"ivl-buf-nospill", node.LeafInterleaved{}, node.BranchBuffered{}, 0, false},
+			{"seg-buf-fullest", node.LeafSegregated{}, node.BranchBuffered{}, 0, true},
+			{"seg-buf-spill", node.LeafSegregated{}, node.BranchBuffered{}, 2, false},
+		}
+		for _, p := range policies {
+			t.Run(p.name, func(t *testing.T) {
+				cfg := node.Config{
+					PageSize:     4096,
+					GroupTarget:  8,
+					SpillDepth:   p.spill,
+					DrainFullest: p.full,
+					BufferFence:  true,
+					Checksums:    true,
+				}
+				mp := newMemPager()
+				tr := NewWriter(cfg, p.leaf, p.br, 0, mp, nil)
+				oracle := make(map[string]string, 320)
+
+				// Sequential ascending inserts where each new key/val borrows the previous Get slice
+				// on an already-writable leaf (hits appendFast + lone-leaf buffered root).
+				k0 := []byte("alias/0000/payload-seed-0000")
+				if err := tr.Put(k0, k0); err != nil {
+					t.Fatal(err)
+				}
+				oracle[string(k0)] = string(k0)
+				for i := 1; i <= 180; i++ {
+					prevKey := fmt.Sprintf("alias/%04d/payload-seed-%04d", i-1, i-1)
+					borrowed, ok, err := tr.Get([]byte(prevKey))
+					if err != nil || !ok {
+						t.Fatalf("step %d Get(%s): ok=%v err=%v", i, prevKey, ok, err)
+					}
+					nextKey := []byte(fmt.Sprintf("alias/%04d/payload-seed-%04d", i, i))
+					// Overwrite prevKey using its own borrowed value slice, then insert nextKey
+					// using prevKey's borrowed slice as value!
+					if err := tr.Put(borrowed, borrowed); err != nil {
+						t.Fatalf("step %d self-overwrite Put: %v", i, err)
+					}
+					oracle[string(borrowed)] = string(borrowed)
+					// Re-fetch after self-overwrite and pass into nextKey.
+					borrowed2, ok, err := tr.Get([]byte(prevKey))
+					if err != nil || !ok {
+						t.Fatalf("step %d Get2(%s): ok=%v err=%v", i, prevKey, ok, err)
+					}
+					if err := tr.Put(nextKey, borrowed2); err != nil {
+						t.Fatalf("step %d next Put: %v", i, err)
+					}
+					oracle[string(nextKey)] = string(borrowed2)
+					// Update nextKey to equal nextKey so iteration i+1 borrows nextKey's string.
+					if err := tr.Put(nextKey, nextKey); err != nil {
+						t.Fatalf("step %d next self Put: %v", i, err)
+					}
+					oracle[string(nextKey)] = string(nextKey)
+				}
+
+				// Scattered mid-leaf upserts & deletes borrowing live slices directly from
+				// writable leaves, root buffers, and sidecars through spills and forced drains.
+				for i := 0; i < 140; i++ {
+					idx := (i*73 + 19) % 181
+					target := fmt.Sprintf("alias/%04d/payload-seed-%04d", idx, idx)
+					borrowed, ok, err := tr.Get([]byte(target))
+					if err != nil || !ok {
+						t.Fatalf("scattered %d Get(%s): ok=%v err=%v", i, target, ok, err)
+					}
+					if i%7 == 0 {
+						keyCopy := string(borrowed)
+						if delOK, err := tr.Delete(borrowed); err != nil || !delOK {
+							t.Fatalf("scattered %d Delete(borrowed): ok=%v err=%v", i, delOK, err)
+						}
+						if err := tr.Put([]byte(keyCopy), []byte(keyCopy)); err != nil {
+							t.Fatalf("scattered %d re-Put: %v", i, err)
+						}
+						oracle[keyCopy] = keyCopy
+					} else {
+						if err := tr.Put(borrowed, borrowed); err != nil {
+							t.Fatalf("scattered %d Put(borrowed, borrowed): %v", i, err)
+						}
+					}
+				}
+
+				for k, want := range oracle {
+					got, ok, err := tr.Get([]byte(k))
+					if err != nil || !ok || string(got) != want {
+						t.Fatalf("final Get(%q) = (%q, %v, %v), want %q", k, got, ok, err, want)
+					}
+				}
+			})
+		}
+	})
+
+	// 2. mergeCursor SetSuffixBounds minimum() skip + corruption verdicts, root !matchPage
+	// short-circuit, SeekGE/SeekLT(c.Key()) self-probe safety, and NextLogical VersionRunEnd skip.
+	t.Run("merge-cursor-suffix-and-nextlogical", func(t *testing.T) {
+		const w = 8
+		mkKey := func(logical string, ver uint64) []byte {
+			b := make([]byte, len(logical)+w)
+			copy(b, logical)
+			binary.BigEndian.PutUint64(b[len(logical):], ver)
+			return b
+		}
+		mkSfx := func(ver uint64) []byte {
+			var b [w]byte
+			binary.BigEndian.PutUint64(b[:], ver)
+			return b[:]
+		}
+
+		cfg := node.Config{
+			PageSize:    4096,
+			GroupTarget: 8,
+			SuffixWidth: w,
+			SpillDepth:  2,
+			BufferFence: true,
+			Checksums:   false,
+		}
+		mp := newMemPager()
+		wt := NewWriter(cfg, node.LeafSegregated{}, node.BranchBuffered{}, 0, mp, nil)
+		// Load 60 versions of "acct/0001/" (spanning 7+ restart groups!) plus 300 other keys
+		// with suffixes in [10..90] so height >= 2 and every page's SuffixBounds <= 90.
+		type pair struct {
+			k []byte
+			v []byte
+		}
+		var loaded []pair
+		for v := uint64(10); v < 70; v++ {
+			loaded = append(loaded, pair{mkKey("acct/0001/", v), fmt.Appendf(nil, "v1-%d", v)})
+		}
+		for i := 2; i <= 320; i++ {
+			ver := uint64(10 + (i % 75))
+			loaded = append(loaded, pair{mkKey(fmt.Sprintf("acct/%04d/", i), ver), fmt.Appendf(nil, "vi-%d", i)})
+		}
+		slices.SortFunc(loaded, func(a, b pair) int { return bytes.Compare(a.k, b.k) })
+		lIdx := 0
+		if err := wt.Load(func() ([]byte, []byte, bool, error) {
+			if lIdx >= len(loaded) {
+				return nil, nil, false, nil
+			}
+			p := loaded[lIdx]
+			lIdx++
+			return p.k, p.v, true, nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		mp.commitAll()
+		// Reopen writer and enqueue buffered messages at root (suffixes in [15..85], keeping max <= 90).
+		wt = NewWriter(cfg, node.LeafSegregated{}, node.BranchBuffered{}, wt.Root(), mp, nil)
+		if err := wt.Put(mkKey("acct/0009/", 85), []byte("buf-v85")); err != nil {
+			t.Fatal(err)
+		}
+		if err := wt.Put(mkKey("acct/0200/", 20), []byte("buf-200-excluded")); err != nil {
+			t.Fatal(err)
+		}
+		if err := wt.Put(mkKey("acct/0250/", 55), []byte("buf-250-included")); err != nil {
+			t.Fatal(err)
+		}
+		mp.commitAll()
+
+		// 2a. Root !matchPage O(1) short-circuit on active buffered root:
+		// suffixes [200..250] are disjoint from root's [10..90] SuffixBounds.
+		cr := &countingReader{PageReader: mp}
+		rd := NewReader(cfg, node.LeafSegregated{}, node.BranchBuffered{}, wt.Root(), cr)
+		c := rd.Cursor()
+		c.SetSuffixBounds(mkSfx(200), mkSfx(250))
+		for _, op := range []string{"First", "Last", "SeekGE", "SeekLT"} {
+			cr.runs = 0
+			var ok bool
+			switch op {
+			case "First":
+				ok = c.First()
+			case "Last":
+				ok = c.Last()
+			case "SeekGE":
+				ok = c.SeekGE(mkKey("acct/0050/", 200))
+			case "SeekLT":
+				ok = c.SeekLT(mkKey("acct/0250/", 250))
+			}
+			if ok || c.Err() != nil || cr.runs != 1 {
+				t.Fatalf("disjoint buffered root %s: ok=%v err=%v runs=%d, want (false, nil, 1)", op, ok, c.Err(), cr.runs)
+			}
+		}
+
+		// 2b. Self-probe c.SeekGE(c.Key()) and c.SeekLT(c.Key()) when c.Key() borrows m.earena,
+		// plus differential NextLogical equivalence (forward AND after Last/SeekLT with SetSuffixBounds).
+		c.SetSuffixBounds(mkSfx(40), mkSfx(90))
+		var stepKeys [][]byte
+		for ok := c.First(); ok; ok = c.Next() {
+			stepKeys = append(stepKeys, bytes.Clone(c.Key()))
+		}
+		if c.Err() != nil || len(stepKeys) < 40 {
+			t.Fatalf("filtered Next count=%d err=%v", len(stepKeys), c.Err())
+		}
+		var wantLogical [][]byte
+		for _, k := range stepKeys {
+			if len(wantLogical) == 0 || !node.SameLogicalKey(wantLogical[len(wantLogical)-1], k, w) {
+				wantLogical = append(wantLogical, k)
+			}
+		}
+		var gotLogical [][]byte
+		for ok := c.First(); ok; ok = c.NextLogical() {
+			gotLogical = append(gotLogical, bytes.Clone(c.Key()))
+		}
+		if c.Err() != nil || !slices.EqualFunc(gotLogical, wantLogical, bytes.Equal) {
+			t.Fatalf("NextLogical mismatch: got=%d want=%d err=%v", len(gotLogical), len(wantLogical), c.Err())
+		}
+
+		// Self-probe SeekGE(c.Key()) and SeekLT(c.Key()) across leaf-emitted keys!
+		if !c.First() {
+			t.Fatal("First")
+		}
+		firstKey := bytes.Clone(c.Key())
+		if !c.SeekGE(c.Key()) || !bytes.Equal(c.Key(), firstKey) {
+			t.Fatalf("self SeekGE(c.Key()) = %x, want %x (err=%v)", c.Key(), firstKey, c.Err())
+		}
+		if !c.NextLogical() {
+			t.Fatal("NextLogical")
+		}
+		secondLogical := bytes.Clone(c.Key())
+		if !c.SeekGE(c.Key()) || !bytes.Equal(c.Key(), secondLogical) {
+			t.Fatalf("self SeekGE #2 = %x, want %x (err=%v)", c.Key(), secondLogical, c.Err())
+		}
+		if !c.SeekLT(c.Key()) || bytes.Compare(c.Key(), secondLogical) >= 0 {
+			t.Fatalf("self SeekLT(c.Key()) = %x not < %x (err=%v)", c.Key(), secondLogical, c.Err())
+		}
+		// Step forward across group boundary (20+ entries) so c.Key() sits at entry 0 of a later
+		// restart group, then call c.SeekLT(c.Key()) which decodes the preceding group into m.earena!
+		if !c.First() {
+			t.Fatal("First for cross-group self SeekLT")
+		}
+		for step := 0; step < 17; step++ {
+			if !c.Next() {
+				t.Fatalf("step %d Next: %v", step, c.Err())
+			}
+		}
+		crossGrpKey := bytes.Clone(c.Key())
+		if !c.SeekLT(c.Key()) || c.Err() != nil || bytes.Compare(c.Key(), crossGrpKey) >= 0 {
+			t.Fatalf("cross-group self SeekLT(c.Key()) = %x vs %x (err=%v)", c.Key(), crossGrpKey, c.Err())
+		}
+		// NextLogical right after SeekLT under active SetSuffixBounds!
+		afterLT := bytes.Clone(c.Key())
+		if !c.NextLogical() || c.Err() != nil || node.SameLogicalKey(afterLT, c.Key(), w) || bytes.Compare(c.Key(), afterLT) <= 0 {
+			t.Fatalf("NextLogical after SeekLT: prev=%x got=%x err=%v", afterLT, c.Key(), c.Err())
+		}
+
+		// 2c. Negative control: unsorted suffix-excluded buffered messages in a linked 0x07 sidecar
+		// MUST fail closed with errCorruptSeekOrder inside minimum() (paired with positive control
+		// before swapping the sidecar's two u16 slot offsets).
+		savedRoot := bytes.Clone(mp.arenaAt(wt.Root()))
+		bb := node.BranchBuffered{}
+		rootBuf := mp.arenaAt(wt.Root())
+		_, _, _ = bb.ResetBuffer(&cfg, rootBuf)
+		sidBad, sideBad := mp.AllocRun(1)
+		node.InitSidecar(&cfg, sideBad)
+		if ok, err := bb.AppendMessage(&cfg, rootBuf, node.Msg{Op: opPut, Key: mkKey("acct/0002/", 12), Val: []byte("a")}); err != nil || !ok {
+			t.Fatalf("append msg0: ok=%v err=%v", ok, err)
+		}
+		if ok, err := bb.AppendMessage(&cfg, rootBuf, node.Msg{Op: opPut, Key: mkKey("acct/0300/", 13), Val: []byte("b")}); err != nil || !ok {
+			t.Fatalf("append msg1: ok=%v err=%v", ok, err)
+		}
+		var sc node.Scratch
+		if ok, err := bb.ArmSidecar(&cfg, rootBuf, sideBad, sidBad, &sc, node.Msg{Op: opPut, Key: mkKey("acct/0400/", 55), Val: []byte("ok")}); err != nil || !ok {
+			t.Fatalf("ArmSidecar: ok=%v err=%v", ok, err)
+		}
+		mp.commitAll()
+
+		// Positive control before swapping sidecar offsets: filtered scan succeeds with nil Err().
+		cGoodSide := NewReader(cfg, node.LeafSegregated{}, node.BranchBuffered{}, wt.Root(), mp).Cursor()
+		cGoodSide.SetSuffixBounds(mkSfx(40), mkSfx(90))
+		for ok := cGoodSide.First(); ok; ok = cGoodSide.Next() {
+		}
+		if cGoodSide.Err() != nil {
+			t.Fatalf("control before offset swap Err() = %v, want nil", cGoodSide.Err())
+		}
+
+		// Swap the two u16 offsets in sideBad's trailer [PageSize-8 : PageSize-4] (Checksums: false).
+		hiOff := cfg.PageSize
+		s0 := binary.LittleEndian.Uint16(sideBad[hiOff-6 : hiOff-4])
+		s1 := binary.LittleEndian.Uint16(sideBad[hiOff-8 : hiOff-6])
+		binary.LittleEndian.PutUint16(sideBad[hiOff-6:hiOff-4], s1)
+		binary.LittleEndian.PutUint16(sideBad[hiOff-8:hiOff-6], s0)
+
+		cBadRun := NewReader(cfg, node.LeafSegregated{}, node.BranchBuffered{}, wt.Root(), mp).Cursor()
+		cBadRun.SetSuffixBounds(mkSfx(40), mkSfx(90))
+		for ok := cBadRun.First(); ok; ok = cBadRun.Next() {
+		}
+		if !errors.Is(cBadRun.Err(), ErrCorrupt) || !strings.Contains(cBadRun.Err().Error(), "seek landed out of probe order") {
+			t.Fatalf("unsorted suffix-excluded sidecar run Err() = %v, want ErrCorrupt seek landed out of probe order", cBadRun.Err())
+		}
+
+		// 2d. Negative control: non-root child branch carrying a suffix-excluded buffered message
+		// beyond its ancestor separator frontier MUST still fail closed with ErrCorrupt!
+		copy(mp.arenaAt(wt.Root()), savedRoot)
+		// Build a 2-level buffered tree where child 0 (covering < sep0) holds a suffix-excluded
+		// buffered message >= sep0, while root holds SubtreeBuffered=true.
+		mpChild := newMemPager()
+		ll := node.LeafSegregated{}
+		leftID, leftB := mpChild.AllocRun(1)
+		ll.Build(&cfg, leftB, []node.Entry{{Key: mkKey("acct/0001/", 50), Val: []byte("L")}})
+		rightID, rightB := mpChild.AllocRun(1)
+		ll.Build(&cfg, rightB, []node.Entry{{Key: mkKey("acct/0900/", 50), Val: []byte("R")}})
+		childBrID, childBrB := mpChild.AllocRun(1)
+		bb.Build(&cfg, childBrB, nil, leftID)
+		// Include one matching in-range message (ver=50) so childBrB's SuffixBounds [12, 50]
+		// matches [40..90] and descendFrom enters childBrB, plus one suffix-excluded message
+		// (ver=12 < 40) with key "acct/0999/" >= root sep "acct/0500/"!
+		if ok, err := bb.AppendMessage(&cfg, childBrB, node.Msg{Op: opPut, Key: mkKey("acct/0002/", 50), Val: []byte("child-ok")}); err != nil || !ok {
+			t.Fatalf("append matching child msg: ok=%v err=%v", ok, err)
+		}
+		if ok, err := bb.AppendMessage(&cfg, childBrB, node.Msg{Op: opPut, Key: mkKey("acct/0999/", 12), Val: []byte("oob")}); err != nil || !ok {
+			t.Fatalf("inject oob child msg: ok=%v err=%v", ok, err)
+		}
+		rootBrID, rootBrB := mpChild.AllocRun(1)
+		bb.Build(&cfg, rootBrB, []node.Sep{{Key: []byte("acct/0500/"), Ptr: rightID}}, childBrID)
+		node.SetSubtreeBuffered(rootBrB, true)
+		// Widen root SuffixBounds to cover ver=50 so root matches [40..90].
+		if ok, err := bb.AppendMessage(&cfg, rootBrB, node.Msg{Op: opPut, Key: mkKey("acct/0000/", 50), Val: []byte("root-ok")}); err != nil || !ok {
+			t.Fatalf("append root msg: ok=%v err=%v", ok, err)
+		}
+		mpChild.commitAll()
+
+		cOOB := NewReader(cfg, ll, bb, rootBrID, mpChild).Cursor()
+		cOOB.SetSuffixBounds(mkSfx(40), mkSfx(90))
+		for ok := cOOB.First(); ok; ok = cOOB.Next() {
+		}
+		if !errors.Is(cOOB.Err(), ErrCorrupt) {
+			t.Fatalf("out-of-range suffix-excluded child message Err() = %v, want ErrCorrupt", cOOB.Err())
+		}
+	})
+
+	// 3. NextLogical skipping the last restart group (all == true) followed by
+	// Prev() or same-leaf SeekGE / SeekLT into that skipped last group.
+	t.Run("nextlogical-last-group-skip-then-prev-or-reseek", func(t *testing.T) {
+		const w = 8
+		mkKey := func(logical string, ver uint64) []byte {
+			b := make([]byte, len(logical)+w)
+			copy(b, logical)
+			binary.BigEndian.PutUint64(b[len(logical):], ver)
+			return b
+		}
+		cfg := node.Config{PageSize: 4096, GroupTarget: 4, SuffixWidth: w, SpillDepth: 1}
+		mp := newMemPager()
+		ll := node.LeafSegregated{}
+		bb := node.BranchBuffered{}
+
+		// Build leaf0 with 12 versions of "acct/0001/" (3 restart groups of 4 entries: ver 10..21)
+		// and leaf1 starting at "acct/0900/" so root separator is "acct/0900/".
+		var leaf0Ents []node.Entry
+		for v := uint64(10); v < 22; v++ {
+			leaf0Ents = append(leaf0Ents, node.Entry{Key: mkKey("acct/0001/", v), Val: fmt.Appendf(nil, "v-%d", v)})
+		}
+		leaf0ID, leaf0B := mp.AllocRun(1)
+		if ll.Build(&cfg, leaf0B, leaf0Ents) != len(leaf0Ents) || node.Groups(leaf0B) < 2 {
+			t.Fatalf("fixture leaf0 groups=%d", node.Groups(leaf0B))
+		}
+		leaf1ID, leaf1B := mp.AllocRun(1)
+		ll.Build(&cfg, leaf1B, []node.Entry{{Key: mkKey("acct/0900/", 10), Val: []byte("r")}})
+		rootID, rootB := mp.AllocRun(1)
+		bb.Build(&cfg, rootB, []node.Sep{{Key: []byte("acct/0900/"), Ptr: leaf1ID}}, leaf0ID)
+		// Buffer "acct/0500/" (inside leaf0's range < "acct/0900/"!) so NextLogical() skips
+		// leaf0's trailing groups via all == true and emits "acct/0500/" without crossing leaf0!
+		if ok, err := bb.AppendMessage(&cfg, rootB, node.Msg{Op: opPut, Key: mkKey("acct/0500/", 10), Val: []byte("buf500")}); err != nil || !ok {
+			t.Fatalf("append buf500: ok=%v err=%v", ok, err)
+		}
+		mp.commitAll()
+
+		rd := NewReader(cfg, ll, bb, rootID, mp)
+		c := rd.Cursor()
+		if !c.First() || !bytes.Equal(c.Key(), mkKey("acct/0001/", 10)) {
+			t.Fatalf("First = %x err=%v", c.Key(), c.Err())
+		}
+		if !c.NextLogical() || !bytes.Equal(c.Key(), mkKey("acct/0500/", 10)) {
+			t.Fatalf("NextLogical = %x err=%v", c.Key(), c.Err())
+		}
+		// Prev() must return the LAST entry of leaf0's skipped final group (ver=21), never ver=13!
+		if !c.Prev() || c.Err() != nil || !bytes.Equal(c.Key(), mkKey("acct/0001/", 21)) {
+			t.Fatalf("Prev after NextLogical group-skip = %x (err=%v), want ver=21 (%x)", c.Key(), c.Err(), mkKey("acct/0001/", 21))
+		}
+
+		// Same-leaf SeekGE and SeekLT into leaf0's skipped final group right after NextLogical!
+		if !c.First() || !c.NextLogical() {
+			t.Fatal("re-position via NextLogical")
+		}
+		if !c.SeekGE(mkKey("acct/0001/", 19)) || c.Err() != nil || !bytes.Equal(c.Key(), mkKey("acct/0001/", 19)) {
+			t.Fatalf("same-leaf SeekGE into skipped last group = %x (err=%v), want ver=19", c.Key(), c.Err())
+		}
+		if !c.First() || !c.NextLogical() {
+			t.Fatal("re-position via NextLogical #2")
+		}
+		if !c.SeekLT(mkKey("acct/0001/", 21)) || c.Err() != nil || !bytes.Equal(c.Key(), mkKey("acct/0001/", 20)) {
+			t.Fatalf("same-leaf SeekLT into skipped last group = %x (err=%v), want ver=20", c.Key(), c.Err())
+		}
+	})
+
+	// 4. Plain Cursor (c.mc == nil on both unbuffered and quiescent buffered trees):
+	// self-probe c.SeekLT(c.Key()) crossing from entry 0 of Leaf 1 to Leaf 0 and
+	// prefix-slice c.SeekGE(c.Key()[:n]) crossing to an earlier group on the same leaf.
+	t.Run("plain-cursor-self-probe-aliasing", func(t *testing.T) {
+		for _, lc := range allTreeLayouts() {
+			t.Run(lc.name, func(t *testing.T) {
+				cfg := node.Config{PageSize: 4096, GroupTarget: 4, Checksums: true}
+				mp := newMemPager()
+				wt := NewWriter(cfg, lc.leaf, lc.branch, 0, mp, nil)
+				const n = 260
+				idx := 0
+				if err := wt.Load(func() ([]byte, []byte, bool, error) {
+					if idx >= n {
+						return nil, nil, false, nil
+					}
+					k := fmt.Appendf(nil, "k/%06d/payload", idx)
+					idx++
+					return k, bytes.Repeat([]byte{'v'}, 48), true, nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+				mp.commitAll()
+				rd := NewReader(cfg, lc.leaf, lc.branch, wt.Root(), mp)
+				c := rd.Cursor()
+
+				// Walk every key forward and run c.SeekLT(c.Key()) at EVERY leaf/group boundary!
+				var allKeys [][]byte
+				for ok := c.First(); ok; ok = c.Next() {
+					allKeys = append(allKeys, bytes.Clone(c.Key()))
+				}
+				if len(allKeys) != n {
+					t.Fatalf("count=%d, want %d", len(allKeys), n)
+				}
+				for i := 1; i < n; i++ {
+					if !c.SeekGE(allKeys[i]) || !bytes.Equal(c.Key(), allKeys[i]) {
+						t.Fatalf("i=%d SeekGE err=%v", i, c.Err())
+					}
+					// Pass c.Key() (borrowing c.kbuf!) directly into SeekLT, crossing leaf & group boundaries.
+					if !c.SeekLT(c.Key()) || c.Err() != nil || !bytes.Equal(c.Key(), allKeys[i-1]) {
+						t.Fatalf("i=%d plain SeekLT(c.Key()) = %q (err=%v), want %q", i, c.Key(), c.Err(), allKeys[i-1])
+					}
+				}
+				// Prefix sub-slice c.Key()[:2] ("k/") from the last key on a multi-group leaf
+				// must land on allKeys[0] without clobbering probe during decodeGrpN(0, 1).
+				if !c.Last() {
+					t.Fatal("Last")
+				}
+				if !c.SeekGE(c.Key()[:2]) || c.Err() != nil || !bytes.Equal(c.Key(), allKeys[0]) {
+					t.Fatalf("plain SeekGE(c.Key()[:2]) = %q (err=%v), want %q", c.Key(), c.Err(), allKeys[0])
+				}
+
+				// Non-movement filter calls (SetBounds, SetBounds(nil, nil), SetPrefix) set
+				// c.valid = false while k := c.Key() remains valid until the next positioning
+				// call (REQ-core-zero-copy): SeekLT(k) and SeekGE(k[:2]) must not clobber k.
+				for i := 1; i < n; i += 7 {
+					if !c.SeekGE(allKeys[i]) {
+						t.Fatalf("i=%d SeekGE before SetBounds: %v", i, c.Err())
+					}
+					k := c.Key()
+					c.SetBounds([]byte("k/000000"), []byte("k/999999"))
+					if !c.SeekLT(k) || c.Err() != nil || !bytes.Equal(c.Key(), allKeys[i-1]) {
+						t.Fatalf("i=%d plain SeekLT(k) after SetBounds = %q (err=%v), want %q", i, c.Key(), c.Err(), allKeys[i-1])
+					}
+					k2 := c.Key()
+					c.SetBounds(nil, nil)
+					if i >= 2 {
+						if !c.SeekLT(k2) || c.Err() != nil || !bytes.Equal(c.Key(), allKeys[i-2]) {
+							t.Fatalf("i=%d plain SeekLT(k2) after clear SetBounds = %q (err=%v), want %q", i, c.Key(), c.Err(), allKeys[i-2])
+						}
+					}
+				}
+				if !c.Last() {
+					t.Fatal("Last before SetPrefix")
+				}
+				kp := c.Key()[:2]
+				c.SetPrefix([]byte("k/"))
+				if !c.SeekGE(kp) || c.Err() != nil || !bytes.Equal(c.Key(), allKeys[0]) {
+					t.Fatalf("plain SeekGE(kp) after SetPrefix = %q (err=%v), want %q", c.Key(), c.Err(), allKeys[0])
+				}
+			})
+		}
+
+		// Also cover SetSuffixBounds + active buffered mergeCursor (both leaf-sourced
+		// m.earena and buffered-message-sourced m.key) across non-movement filter calls!
+		t.Run("suffix-and-buffered-post-filter-self-probe", func(t *testing.T) {
+			const sfxW = 8
+			mkSfxKey := func(p string, v uint64) []byte {
+				b := make([]byte, len(p)+sfxW)
+				copy(b, p)
+				binary.BigEndian.PutUint64(b[len(p):], v)
+				return b
+			}
+			encSfx := func(v uint64) []byte {
+				var b [sfxW]byte
+				binary.BigEndian.PutUint64(b[:], v)
+				return b[:]
+			}
+			for _, buffered := range []bool{false, true} {
+				cfg := node.Config{PageSize: 4096, GroupTarget: 4, SuffixWidth: sfxW, Checksums: true, BufferFence: buffered, SpillDepth: 1}
+				var br Branch = node.BranchSegregated{}
+				if buffered {
+					br = node.BranchBuffered{}
+				}
+				mp := newMemPager()
+				wt := NewWriter(cfg, node.LeafSegregated{}, br, 0, mp, nil)
+				const n = 120
+				keys := make([][]byte, 0, n+1)
+				for i := 0; i < n; i++ {
+					v := uint64(10)
+					if i >= n/2 {
+						v = 20
+					}
+					keys = append(keys, mkSfxKey(fmt.Sprintf("k/%05d/long_key_tail_", i), v))
+				}
+				targetKey := keys[7] // entry 3 of group 1 on leaf 0
+				carrierKey := append([]byte("zz/"), targetKey...)
+				if !buffered {
+					keys = append(keys, carrierKey)
+				}
+				idx := 0
+				if err := wt.Load(func() ([]byte, []byte, bool, error) {
+					if idx >= len(keys) {
+						return nil, nil, false, nil
+					}
+					k := keys[idx]
+					idx++
+					return k, bytes.Repeat([]byte{'v'}, 48), true, nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+				// On buffered arm, enqueue carrierKey and bufProbeKey at the root so
+				// m.curKey aliases m.key as well as m.earena!
+				bufProbeKey := mkSfxKey("k/00090/buffered_msg_", 20)
+				if buffered {
+					if err := wt.Put(bufProbeKey, []byte("from-buf")); err != nil {
+						t.Fatal(err)
+					}
+					if err := wt.Put(carrierKey, []byte("carrier-buf")); err != nil {
+						t.Fatal(err)
+					}
+				}
+				mp.commitAll()
+
+				rd := NewReader(cfg, node.LeafSegregated{}, br, wt.Root(), mp)
+				c := rd.Cursor()
+				// 1. Walk across group & leaf boundaries: SeekGE(keys[i]) -> SetBounds -> SeekLT(c.Key()).
+				for i := 1; i < 40; i++ {
+					if !c.SeekGE(keys[i]) || !bytes.Equal(c.Key(), keys[i]) {
+						t.Fatalf("buffered=%v i=%d SeekGE: err=%v", buffered, i, c.Err())
+					}
+					kLeaf := c.Key()
+					c.SetBounds([]byte("k/"), []byte("zz/"))
+					if !c.SeekLT(kLeaf) || c.Err() != nil || !bytes.Equal(c.Key(), keys[i-1]) {
+						t.Fatalf("buffered=%v i=%d SeekLT(kLeaf) after SetBounds = %x (err=%v), want %x", buffered, i, c.Key(), c.Err(), keys[i-1])
+					}
+					c.SetBounds(nil, nil)
+				}
+				// 1b. Sub-slice c.Key()[3:] == targetKey (entry 3 of group 1 on leaf 0) after
+				// SetBounds(nil, nil) must land on targetKey without decodeGrpN/decodeLeafGroup/m.key clobber!
+				if !c.SeekGE(carrierKey) || !bytes.Equal(c.Key(), carrierKey) {
+					t.Fatalf("buffered=%v SeekGE(carrierKey): err=%v", buffered, c.Err())
+				}
+				subProbe := c.Key()[3:]
+				c.SetBounds([]byte("k/"), []byte("zz/"))
+				if !c.SeekGE(subProbe) || c.Err() != nil || !bytes.Equal(c.Key(), targetKey) {
+					t.Fatalf("buffered=%v SeekGE(c.Key()[3:]) after SetBounds = %x (err=%v), want %x", buffered, c.Key(), c.Err(), targetKey)
+				}
+				// Also test leaf-backed sub-slice on buffered arm (m.earena clobber on SeekGE):
+				if buffered {
+					// Embed targetKey inside a leaf entry too via fresh tree load.
+					mpL := newMemPager()
+					wtL := NewWriter(cfg, node.LeafSegregated{}, br, 0, mpL, nil)
+					leafKeys := append(slices.Clone(keys[:n]), carrierKey)
+					li := 0
+					if err := wtL.Load(func() ([]byte, []byte, bool, error) {
+						if li >= len(leafKeys) {
+							return nil, nil, false, nil
+						}
+						k := leafKeys[li]
+						li++
+						return k, bytes.Repeat([]byte{'v'}, 48), true, nil
+					}); err != nil {
+						t.Fatal(err)
+					}
+					if err := wtL.Put(bufProbeKey, []byte("from-buf")); err != nil {
+						t.Fatal(err)
+					}
+					mpL.commitAll()
+					cL := NewReader(cfg, node.LeafSegregated{}, br, wtL.Root(), mpL).Cursor()
+					if !cL.SeekGE(carrierKey) || !bytes.Equal(cL.Key(), carrierKey) {
+						t.Fatalf("cL SeekGE(carrierKey): err=%v", cL.Err())
+					}
+					subLeaf := cL.Key()[3:]
+					cL.SetBounds([]byte("k/"), []byte("zz/"))
+					if !cL.SeekGE(subLeaf) || cL.Err() != nil || !bytes.Equal(cL.Key(), targetKey) {
+						t.Fatalf("buffered leaf-earena SeekGE(c.Key()[3:]) after SetBounds = %x (err=%v), want %x", cL.Key(), cL.Err(), targetKey)
+					}
+				}
+				c.SetBounds(nil, nil)
+				midKey := keys[n/2]
+				// 2. Key in first half (suffix 10) -> SetSuffixBounds(20, 20) -> SeekGE(k) skipping leaf 0..mid-1!
+				if !c.First() {
+					t.Fatalf("buffered=%v First: %v", buffered, c.Err())
+				}
+				kFirst := c.Key()
+				c.SetSuffixBounds(encSfx(20), encSfx(20))
+				if !c.SeekGE(kFirst) || c.Err() != nil || !bytes.Equal(c.Key(), midKey) {
+					t.Fatalf("buffered=%v SeekGE(kFirst) after SetSuffixBounds = %x (err=%v), want %x", buffered, c.Key(), c.Err(), midKey)
+				}
+				// 3. Buffered-message-backed key (m.key) -> SetSuffixBounds(nil, nil) -> SeekGE(kMsg) & SeekLT(kMsg)!
+				if buffered {
+					if !c.SeekGE(bufProbeKey) || !bytes.Equal(c.Key(), bufProbeKey) {
+						t.Fatalf("SeekGE(bufProbeKey): err=%v", c.Err())
+					}
+					kMsg := c.Key()
+					c.SetSuffixBounds(nil, nil)
+					c.SetBounds([]byte("k/"), []byte("z/"))
+					if !c.SeekLT(kMsg) || c.Err() != nil || bytes.Compare(c.Key(), bufProbeKey) >= 0 {
+						t.Fatalf("SeekLT(kMsg) after filter reset = %x (err=%v)", c.Key(), c.Err())
+					}
+					if !c.SeekGE(bufProbeKey) {
+						t.Fatal("re-SeekGE(bufProbeKey)")
+					}
+					kMsg2 := c.Key()[:2]
+					c.SetPrefix([]byte("k/"))
+					if !c.SeekGE(kMsg2) || c.Err() != nil || !bytes.Equal(c.Key(), mkSfxKey("k/00000/long_key_tail_", 10)) {
+						t.Fatalf("SeekGE(kMsg[:2]) after SetPrefix = %x (err=%v)", c.Key(), c.Err())
+					}
+				}
+			}
+		})
+	})
+
+	// 5. Reverse SetSuffixBounds corruption verdicts on height>=2 BranchBuffered
+	// trees: out-of-range child-branch buffered messages (< ancestorLowFrontier),
+	// dual-corrupt separator + out-of-range buffered messages reaching emission,
+	// and inverted message pairs >= bound during maximum(bound).
+	t.Run("reverse-suffix-corrupt-msg-and-seek-order", func(t *testing.T) {
+		const w = 8
+		mkKey := func(logical string, ver uint64) []byte {
+			b := make([]byte, len(logical)+w)
+			copy(b, logical)
+			binary.BigEndian.PutUint64(b[len(logical):], ver)
+			return b
+		}
+		encodeSfx := func(ver uint64) []byte {
+			var b [w]byte
+			binary.BigEndian.PutUint64(b[:], ver)
+			return b[:]
+		}
+		cfg := node.Config{PageSize: 4096, GroupTarget: 4, SuffixWidth: w, SpillDepth: 1}
+		ll := node.LeafSegregated{}
+		bb := node.BranchBuffered{}
+
+		buildTwoLevel := func(childMsgKey []byte, childSep string) (*memPager, node.UnitID) {
+			mp := newMemPager()
+			l0ID, l0B := mp.AllocRun(1)
+			ll.Build(&cfg, l0B, []node.Entry{{Key: mkKey("a/0001/", 50), Val: []byte("a50")}})
+			l1ID, l1B := mp.AllocRun(1)
+			ll.Build(&cfg, l1B, []node.Entry{{Key: mkKey("m/0001/", 50), Val: []byte("m50")}})
+			l2ID, l2B := mp.AllocRun(1)
+			ll.Build(&cfg, l2B, []node.Entry{{Key: mkKey("z/0001/", 50), Val: []byte("z50")}})
+
+			child1ID, child1B := mp.AllocRun(1)
+			bb.Build(&cfg, child1B, []node.Sep{{Key: []byte(childSep), Ptr: l2ID}}, l1ID)
+			if len(childMsgKey) > 0 {
+				if ok, err := bb.AppendMessage(&cfg, child1B, node.Msg{Op: opPut, Key: childMsgKey, Val: []byte("msg")}); err != nil || !ok {
+					t.Fatalf("append child1 msg: ok=%v err=%v", ok, err)
+				}
+			}
+			// Widen child1's suffix bounds to [0, 100] so SetSuffixBounds([40, 60]) visits child1.
+			node.WidenSuffixBoundsPair(&cfg, child1B, [8]byte{0}, [8]byte{0, 0, 0, 0, 0, 0, 0, 100})
+
+			rootID, rootB := mp.AllocRun(1)
+			bb.Build(&cfg, rootB, []node.Sep{{Key: []byte("m/"), Ptr: child1ID}}, l0ID)
+			node.SetSubtreeBuffered(rootB, true)
+			node.WidenSuffixBoundsPair(&cfg, rootB, [8]byte{0}, [8]byte{0, 0, 0, 0, 0, 0, 0, 100})
+			mp.commitAll()
+			return mp, rootID
+		}
+
+		// Positive control: child1 (covering ["m/", +inf)) holds a valid in-range
+		// message "p/0001/" with excluded suffix ver=10 (outside [40, 60]).
+		{
+			mpPos, rootPos := buildTwoLevel(mkKey("p/0001/", 10), "z/")
+			rd := NewReader(cfg, ll, bb, rootPos, mpPos)
+			c := rd.Cursor()
+			c.SetSuffixBounds(encodeSfx(40), encodeSfx(60))
+			var got []string
+			for ok := c.Last(); ok; ok = c.Prev() {
+				got = append(got, string(c.Key()[:len(c.Key())-w]))
+			}
+			if c.Err() != nil {
+				t.Fatalf("positive reverse suffix scan err = %v, want nil", c.Err())
+			}
+			if len(got) != 3 || got[0] != "z/0001/" || got[1] != "m/0001/" || got[2] != "a/0001/" {
+				t.Fatalf("positive reverse suffix scan got = %v", got)
+			}
+		}
+
+		// Negative control A: child1 (covering ["m/", +inf)) holds a corrupt out-of-range
+		// message "b/0001/" (< "m/") with excluded suffix ver=10. Both reverse scan and
+		// forward scan (entry-edge crossing into child1) must fail closed with ErrCorrupt.
+		{
+			mpNeg, rootNeg := buildTwoLevel(mkKey("b/0001/", 10), "z/")
+			rd := NewReader(cfg, ll, bb, rootNeg, mpNeg)
+			c := rd.Cursor()
+			c.SetSuffixBounds(encodeSfx(40), encodeSfx(60))
+			for ok := c.Last(); ok; ok = c.Prev() {
+			}
+			if !errors.Is(c.Err(), ErrCorrupt) {
+				t.Fatalf("reverse suffix scan over out-of-range child message err = %v, want ErrCorrupt", c.Err())
+			}
+
+			cf := rd.Cursor()
+			cf.SetSuffixBounds(encodeSfx(40), encodeSfx(60))
+			for ok := cf.First(); ok; ok = cf.Next() {
+			}
+			if !errors.Is(cf.Err(), ErrCorrupt) {
+				t.Fatalf("forward suffix scan entering child1 with <ancLow message err = %v, want ErrCorrupt", cf.Err())
+			}
+		}
+
+		// Negative control A2: forward scan without SetSuffixBounds entering child1
+		// (covering ["m/", +inf)) holding corrupt message "b/0001/" (< l0's "d/0001/")
+		// must fail closed with ErrCorrupt before emitting out-of-order "b/0001/".
+		{
+			mp := newMemPager()
+			l0ID, l0B := mp.AllocRun(1)
+			ll.Build(&cfg, l0B, []node.Entry{{Key: mkKey("d/0001/", 50), Val: []byte("d50")}})
+			l1ID, l1B := mp.AllocRun(1)
+			ll.Build(&cfg, l1B, []node.Entry{{Key: mkKey("m/0001/", 50), Val: []byte("m50")}})
+			child1ID, child1B := mp.AllocRun(1)
+			bb.Build(&cfg, child1B, nil, l1ID)
+			if ok, err := bb.AppendMessage(&cfg, child1B, node.Msg{Op: opPut, Key: mkKey("b/0001/", 50), Val: []byte("bad")}); err != nil || !ok {
+				t.Fatalf("append child1 msg: ok=%v err=%v", ok, err)
+			}
+			rootID, rootB := mp.AllocRun(1)
+			bb.Build(&cfg, rootB, []node.Sep{{Key: []byte("m/"), Ptr: child1ID}}, l0ID)
+			node.SetSubtreeBuffered(rootB, true)
+			mp.commitAll()
+
+			rd := NewReader(cfg, ll, bb, rootID, mp)
+			c := rd.Cursor()
+			var prev []byte
+			for ok := c.First(); ok; ok = c.Next() {
+				if prev != nil && bytes.Compare(c.Key(), prev) <= 0 {
+					t.Fatalf("forward scan emitted out-of-order key %x after %x", c.Key(), prev)
+				}
+				prev = bytes.Clone(c.Key())
+			}
+			if !errors.Is(c.Err(), ErrCorrupt) {
+				t.Fatalf("forward scan entering child1 with <ancLow message err = %v, want ErrCorrupt", c.Err())
+			}
+		}
+
+		// Negative control A3: reverse scan crossing into child0 (covering (-inf, "m/"))
+		// holding corrupt message >= "m/" — covering >= prevKey ("z/9999/"), excluded
+		// suffix in ["m/", prevKey) ("r/0001/" ver=10), and phantom in-window key
+		// ("r/0001/" ver=50 without SetSuffixBounds) — paired with positive in-range
+		// child0 message ("d/0001/" < "m/").
+		{
+			buildChild0 := func(msgKey []byte) (*memPager, node.UnitID) {
+				mp := newMemPager()
+				l0ID, l0B := mp.AllocRun(1)
+				ll.Build(&cfg, l0B, []node.Entry{{Key: mkKey("a/0001/", 50), Val: []byte("a50")}})
+				l2ID, l2B := mp.AllocRun(1)
+				ll.Build(&cfg, l2B, []node.Entry{{Key: mkKey("z/0001/", 50), Val: []byte("z50")}})
+				child0ID, child0B := mp.AllocRun(1)
+				bb.Build(&cfg, child0B, nil, l0ID)
+				if ok, err := bb.AppendMessage(&cfg, child0B, node.Msg{Op: opPut, Key: msgKey, Val: []byte("m0")}); err != nil || !ok {
+					t.Fatalf("append child0 msg: ok=%v err=%v", ok, err)
+				}
+				node.WidenSuffixBoundsPair(&cfg, child0B, [8]byte{0}, [8]byte{0, 0, 0, 0, 0, 0, 0, 100})
+				rootID, rootB := mp.AllocRun(1)
+				bb.Build(&cfg, rootB, []node.Sep{{Key: []byte("m/"), Ptr: l2ID}}, child0ID)
+				node.SetSubtreeBuffered(rootB, true)
+				node.WidenSuffixBoundsPair(&cfg, rootB, [8]byte{0}, [8]byte{0, 0, 0, 0, 0, 0, 0, 100})
+				mp.commitAll()
+				return mp, rootID
+			}
+
+			// Positive control: child0 message "d/0001/" < "m/" scans cleanly in reverse.
+			mpOk, rootOk := buildChild0(mkKey("d/0001/", 50))
+			rdOk := NewReader(cfg, ll, bb, rootOk, mpOk)
+			cOk := rdOk.Cursor()
+			var okCount int
+			for ok := cOk.Last(); ok; ok = cOk.Prev() {
+				okCount++
+			}
+			if cOk.Err() != nil || okCount != 3 {
+				t.Fatalf("positive child0 reverse scan count=%d err=%v, want 3 nil", okCount, cOk.Err())
+			}
+
+			// 1) >= prevKey ("z/9999/" >= "z/0001/" >= "m/")
+			mpAbove, rootAbove := buildChild0(mkKey("z/9999/", 50))
+			cAbove := NewReader(cfg, ll, bb, rootAbove, mpAbove).Cursor()
+			for ok := cAbove.Last(); ok; ok = cAbove.Prev() {
+			}
+			if !errors.Is(cAbove.Err(), ErrCorrupt) {
+				t.Fatalf("reverse scan child0 msg >= prevKey err = %v, want ErrCorrupt", cAbove.Err())
+			}
+
+			// 2) excluded suffix in ["m/", prevKey) under SetSuffixBounds
+			mpExcl, rootExcl := buildChild0(mkKey("r/0001/", 10))
+			cExcl := NewReader(cfg, ll, bb, rootExcl, mpExcl).Cursor()
+			cExcl.SetSuffixBounds(encodeSfx(40), encodeSfx(60))
+			for ok := cExcl.Last(); ok; ok = cExcl.Prev() {
+			}
+			if !errors.Is(cExcl.Err(), ErrCorrupt) {
+				t.Fatalf("reverse suffix scan child0 excluded msg >= ancF err = %v, want ErrCorrupt", cExcl.Err())
+			}
+
+			// 3) phantom matching key in ["m/", prevKey) without SetSuffixBounds must never be emitted
+			mpPh, rootPh := buildChild0(mkKey("r/0001/", 50))
+			cPh := NewReader(cfg, ll, bb, rootPh, mpPh).Cursor()
+			for ok := cPh.Last(); ok; ok = cPh.Prev() {
+				if bytes.Equal(cPh.Key(), mkKey("r/0001/", 50)) {
+					t.Fatalf("reverse scan emitted phantom child0 key >= ancF: %x", cPh.Key())
+				}
+			}
+			if !errors.Is(cPh.Err(), ErrCorrupt) {
+				t.Fatalf("reverse scan child0 phantom msg >= ancF err = %v, want ErrCorrupt", cPh.Err())
+			}
+
+			// 4) SetBounds-bounded forward scans over child0 holding out-of-range msg >= "m/":
+			// both SetBounds(nil, "m/") + First/Next and SetBounds("d/", "m/") + First/SeekGE
+			// must fail closed with ErrCorrupt rather than returning clean exhaustion at "m/".
+			for _, bnd := range [][2][]byte{{nil, []byte("m/")}, {[]byte("d/"), []byte("m/")}} {
+				cb := NewReader(cfg, ll, bb, rootPh, mpPh).Cursor()
+				cb.SetBounds(bnd[0], bnd[1])
+				for ok := cb.First(); ok; ok = cb.Next() {
+				}
+				if !errors.Is(cb.Err(), ErrCorrupt) {
+					t.Fatalf("bounded forward (%q..%q) over child0 >=ancF msg err = %v, want ErrCorrupt", bnd[0], bnd[1], cb.Err())
+				}
+			}
+			cbSeek := NewReader(cfg, ll, bb, rootPh, mpPh).Cursor()
+			cbSeek.SetBounds([]byte("d/"), []byte("m/"))
+			cbSeek.SeekGE([]byte("d/"))
+			if !errors.Is(cbSeek.Err(), ErrCorrupt) {
+				t.Fatalf("bounded SeekGE over child0 >=ancF msg err = %v, want ErrCorrupt", cbSeek.Err())
+			}
+		}
+
+		// Negative control A4: SetBounds-bounded reverse scans over child1 (covering ["m/", +inf))
+		// holding out-of-range msg "b/0001/" < "m/": SetBounds("m/", nil) + Last/Prev and
+		// SetBounds("m/", "z/9999/") + Last / SeekLT must fail closed with ErrCorrupt.
+		{
+			mpRevBnd, rootRevBnd := buildTwoLevel(mkKey("b/0001/", 50), "z/")
+			for _, hi := range [][]byte{nil, []byte("z/9999/")} {
+				cb := NewReader(cfg, ll, bb, rootRevBnd, mpRevBnd).Cursor()
+				cb.SetBounds([]byte("m/"), hi)
+				for ok := cb.Last(); ok; ok = cb.Prev() {
+				}
+				if !errors.Is(cb.Err(), ErrCorrupt) {
+					t.Fatalf("bounded reverse (\"m/\"..%q) over child1 <ancLow msg err = %v, want ErrCorrupt", hi, cb.Err())
+				}
+			}
+			cbLT := NewReader(cfg, ll, bb, rootRevBnd, mpRevBnd).Cursor()
+			cbLT.SetBounds([]byte("m/"), []byte("z/9999/"))
+			cbLT.SeekLT([]byte("p/"))
+			if !errors.Is(cbLT.Err(), ErrCorrupt) {
+				t.Fatalf("bounded SeekLT over child1 <ancLow msg err = %v, want ErrCorrupt", cbLT.Err())
+			}
+		}
+
+		// Negative control B2 & C2: single-page corrupt child separator (empty child buffer)
+		// must fail closed via ensureBounds interval containment without SetSuffixBounds —
+		// preventing premature root Put/Delete consumption (out-of-order emission, tombstone
+		// resurrection, or reverse live-key loss) — plus 3-level mid+bot nesting.
+		{
+			// Forward: root has sep "m/" (ptr0=mid, ptr1=l2 ["r/0001/", "z/0001/"]) and valid
+			// root Delete("r/0001/"); mid (empty buffer) has corrupt sep "z/" >= "m/" between
+			// l0 ["a/0001/"] and l1 ["d/0001/"].
+			mpFwdSep := newMemPager()
+			fl0ID, fl0B := mpFwdSep.AllocRun(1)
+			ll.Build(&cfg, fl0B, []node.Entry{{Key: mkKey("a/0001/", 50), Val: []byte("a50")}})
+			fl1ID, fl1B := mpFwdSep.AllocRun(1)
+			ll.Build(&cfg, fl1B, []node.Entry{{Key: mkKey("d/0001/", 50), Val: []byte("d50")}})
+			fl2ID, fl2B := mpFwdSep.AllocRun(1)
+			ll.Build(&cfg, fl2B, []node.Entry{
+				{Key: mkKey("r/0001/", 50), Val: []byte("stale-r")},
+				{Key: mkKey("z/0001/", 50), Val: []byte("z50")},
+			})
+			midID, midB := mpFwdSep.AllocRun(1)
+			bb.Build(&cfg, midB, []node.Sep{{Key: []byte("z/"), Ptr: fl1ID}}, fl0ID)
+			frootID, frootB := mpFwdSep.AllocRun(1)
+			bb.Build(&cfg, frootB, []node.Sep{{Key: []byte("m/"), Ptr: fl2ID}}, midID)
+			if ok, err := bb.AppendMessage(&cfg, frootB, node.Msg{Op: opDel, Key: mkKey("r/0001/", 50)}); err != nil || !ok {
+				t.Fatalf("append root del: ok=%v err=%v", ok, err)
+			}
+			mpFwdSep.commitAll()
+
+			cf := NewReader(cfg, ll, bb, frootID, mpFwdSep).Cursor()
+			if cf.First() {
+				t.Fatalf("First() over mid with sep >= parent sep emitted %q instead of failing immediately", cf.Key())
+			}
+			if !errors.Is(cf.Err(), ErrCorrupt) {
+				t.Fatalf("corrupt child sep >= parent sep forward err = %v, want ErrCorrupt", cf.Err())
+			}
+
+			// Reverse: root has sep "m/" (ptr0=l0 ["a/0001/", "d/0001/", "g/0001/"], ptr1=mid1)
+			// and valid root Delete("d/0001/"); mid1 (empty buffer) has corrupt sep "a/" < "m/"
+			// between empty l1 and l2 ["z/0001/"].
+			mpRevSep := newMemPager()
+			rl0ID, rl0B := mpRevSep.AllocRun(1)
+			ll.Build(&cfg, rl0B, []node.Entry{
+				{Key: mkKey("a/0001/", 50), Val: []byte("a50")},
+				{Key: mkKey("d/0001/", 50), Val: []byte("d50")},
+				{Key: mkKey("g/0001/", 50), Val: []byte("g50")},
+			})
+			rl1ID, rl1B := mpRevSep.AllocRun(1)
+			ll.Build(&cfg, rl1B, nil)
+			rl2ID, rl2B := mpRevSep.AllocRun(1)
+			ll.Build(&cfg, rl2B, []node.Entry{{Key: mkKey("z/0001/", 50), Val: []byte("z50")}})
+			mid1ID, mid1B := mpRevSep.AllocRun(1)
+			bb.Build(&cfg, mid1B, []node.Sep{{Key: []byte("a/"), Ptr: rl2ID}}, rl1ID)
+			rrootID, rrootB := mpRevSep.AllocRun(1)
+			bb.Build(&cfg, rrootB, []node.Sep{{Key: []byte("m/"), Ptr: mid1ID}}, rl0ID)
+			if ok, err := bb.AppendMessage(&cfg, rrootB, node.Msg{Op: opDel, Key: mkKey("d/0001/", 50)}); err != nil || !ok {
+				t.Fatalf("append root del d: ok=%v err=%v", ok, err)
+			}
+			mpRevSep.commitAll()
+
+			cr := NewReader(cfg, ll, bb, rrootID, mpRevSep).Cursor()
+			if cr.Last() {
+				t.Fatalf("Last() over mid1 with sep < parent sep emitted %q instead of failing immediately", cr.Key())
+			}
+			if !errors.Is(cr.Err(), ErrCorrupt) {
+				t.Fatalf("corrupt child sep < parent sep reverse err = %v, want ErrCorrupt", cr.Err())
+			}
+
+			// Duplicate child branch ID across root's two slots (Ptr0 = dchildID, Ptr1 = dchildID
+			// where dchild has nsep=0 over an empty leaf and buffers "z/0001/", while root buffers
+			// "b/0001/"): SeekGE("z/") at ci=1 is valid ("z/0001/" >= "m/"), then re-seeking
+			// SeekGE("b/") on the SAME cursor changes root ci 1->0 with identical child ID dchildID;
+			// position must truncate deeper levels, re-run verifyLevelRuns under (-inf, "m/"), and fail!
+			mpDup := newMemPager()
+			dlID, dlB := mpDup.AllocRun(1)
+			ll.Build(&cfg, dlB, nil)
+			dchildID, dchildB := mpDup.AllocRun(1)
+			bb.Build(&cfg, dchildB, nil, dlID)
+			if ok, err := bb.AppendMessage(&cfg, dchildB, node.Msg{Op: opPut, Key: mkKey("z/0001/", 50), Val: []byte("z50")}); err != nil || !ok {
+				t.Fatalf("append dup child msg: ok=%v err=%v", ok, err)
+			}
+			drootID, drootB := mpDup.AllocRun(1)
+			bb.Build(&cfg, drootB, []node.Sep{{Key: []byte("m/"), Ptr: dchildID}}, dchildID)
+			if ok, err := bb.AppendMessage(&cfg, drootB, node.Msg{Op: opPut, Key: mkKey("b/0001/", 50), Val: []byte("b50")}); err != nil || !ok {
+				t.Fatalf("append dup root msg: ok=%v err=%v", ok, err)
+			}
+			mpDup.commitAll()
+			cDup := NewReader(cfg, ll, bb, drootID, mpDup).Cursor()
+			if !cDup.SeekGE([]byte("z/")) || cDup.Err() != nil {
+				t.Fatalf("initial SeekGE(\"z/\") on ci=1 failed: err=%v", cDup.Err())
+			}
+			if cDup.SeekGE([]byte("b/")) || !errors.Is(cDup.Err(), ErrCorrupt) {
+				t.Fatalf("re-SeekGE(\"b/\") across duplicate child branch ID = (valid=%v, key=%q, err=%v), want ErrCorrupt", cDup.Valid(), cDup.Key(), cDup.Err())
+			}
+
+			// 3-level nesting without SetSuffixBounds: root sep "m/" -> mid sep "z/" (>= "m/") -> bot msg "r/0001/".
+			mp3 := newMemPager()
+			tl0ID, tl0B := mp3.AllocRun(1)
+			ll.Build(&cfg, tl0B, []node.Entry{{Key: mkKey("a/0001/", 50), Val: []byte("a50")}})
+			tl1ID, tl1B := mp3.AllocRun(1)
+			ll.Build(&cfg, tl1B, []node.Entry{{Key: mkKey("d/0001/", 50), Val: []byte("d50")}})
+			tl2ID, tl2B := mp3.AllocRun(1)
+			ll.Build(&cfg, tl2B, []node.Entry{{Key: mkKey("z/0001/", 50), Val: []byte("z50")}})
+			bot0ID, bot0B := mp3.AllocRun(1)
+			bb.Build(&cfg, bot0B, nil, tl0ID)
+			if ok, err := bb.AppendMessage(&cfg, bot0B, node.Msg{Op: opPut, Key: mkKey("r/0001/", 50), Val: []byte("r")}); err != nil || !ok {
+				t.Fatalf("append bot0 msg: ok=%v err=%v", ok, err)
+			}
+			bot1ID, bot1B := mp3.AllocRun(1)
+			bb.Build(&cfg, bot1B, nil, tl1ID)
+			mid3ID, mid3B := mp3.AllocRun(1)
+			bb.Build(&cfg, mid3B, []node.Sep{{Key: []byte("z/"), Ptr: bot1ID}}, bot0ID)
+			node.SetSubtreeBuffered(mid3B, true)
+			bot2ID, bot2B := mp3.AllocRun(1)
+			bb.Build(&cfg, bot2B, nil, tl2ID)
+			root3ID, root3B := mp3.AllocRun(1)
+			bb.Build(&cfg, root3B, []node.Sep{{Key: []byte("m/"), Ptr: bot2ID}}, mid3ID)
+			node.SetSubtreeBuffered(root3B, true)
+			mp3.commitAll()
+
+			c3 := NewReader(cfg, ll, bb, root3ID, mp3).Cursor()
+			for ok := c3.First(); ok; ok = c3.Next() {
+			}
+			if !errors.Is(c3.Err(), ErrCorrupt) {
+				t.Fatalf("3-level unfiltered corrupt mid sep + bot msg err = %v, want ErrCorrupt", c3.Err())
+			}
+		}
+
+		// Negative control B (dual separator + message corruption): child1's own
+		// separator is corruptly "a/" (< "b/0001/" < root sep "m/"), so lowFrontier()
+		// at l2 is "a/" <= "b/0001/" and the out-of-range excluded message reaches
+		// winner in stepPrevInLeaf; must fail closed immediately with ErrCorrupt
+		// without ever emitting an excluded suffix outside [40, 60].
+		{
+			mpDualRev, rootDualRev := buildTwoLevel(mkKey("b/0001/", 10), "a/")
+			rd := NewReader(cfg, ll, bb, rootDualRev, mpDualRev)
+			c := rd.Cursor()
+			c.SetSuffixBounds(encodeSfx(40), encodeSfx(60))
+			for ok := c.Last(); ok; ok = c.Prev() {
+				k := c.Key()
+				ver := binary.BigEndian.Uint64(k[len(k)-w:])
+				if ver < 40 || ver > 60 {
+					t.Fatalf("dual-corrupt reverse suffix scan emitted excluded suffix ver=%d key=%x", ver, k)
+				}
+			}
+			if !errors.Is(c.Err(), ErrCorrupt) {
+				t.Fatalf("dual-corrupt reverse suffix scan err = %v, want ErrCorrupt", c.Err())
+			}
+		}
+
+		// Negative control C (forward dual separator + message corruption): child0
+		// covering (-inf, "m/") holds out-of-range excluded message "r/0001/" (>= "m/")
+		// while child0's own separator is corruptly "z/" (> "r/0001/").
+		{
+			mp := newMemPager()
+			l0ID, l0B := mp.AllocRun(1)
+			ll.Build(&cfg, l0B, []node.Entry{{Key: mkKey("a/0001/", 50), Val: []byte("a50")}})
+			l1ID, l1B := mp.AllocRun(1)
+			ll.Build(&cfg, l1B, []node.Entry{{Key: mkKey("d/0001/", 50), Val: []byte("d50")}})
+			l2ID, l2B := mp.AllocRun(1)
+			ll.Build(&cfg, l2B, []node.Entry{{Key: mkKey("z/0001/", 50), Val: []byte("z50")}})
+
+			child0ID, child0B := mp.AllocRun(1)
+			bb.Build(&cfg, child0B, []node.Sep{{Key: []byte("z/"), Ptr: l1ID}}, l0ID)
+			if ok, err := bb.AppendMessage(&cfg, child0B, node.Msg{Op: opPut, Key: mkKey("r/0001/", 10), Val: []byte("msg")}); err != nil || !ok {
+				t.Fatalf("append child0 msg: ok=%v err=%v", ok, err)
+			}
+			node.WidenSuffixBoundsPair(&cfg, child0B, [8]byte{0}, [8]byte{0, 0, 0, 0, 0, 0, 0, 100})
+
+			rootID, rootB := mp.AllocRun(1)
+			bb.Build(&cfg, rootB, []node.Sep{{Key: []byte("m/"), Ptr: l2ID}}, child0ID)
+			node.SetSubtreeBuffered(rootB, true)
+			node.WidenSuffixBoundsPair(&cfg, rootB, [8]byte{0}, [8]byte{0, 0, 0, 0, 0, 0, 0, 100})
+			mp.commitAll()
+
+			rd := NewReader(cfg, ll, bb, rootID, mp)
+			c := rd.Cursor()
+			c.SetSuffixBounds(encodeSfx(40), encodeSfx(60))
+			for ok := c.First(); ok; ok = c.Next() {
+			}
+			if !errors.Is(c.Err(), ErrCorrupt) {
+				t.Fatalf("dual-corrupt forward suffix scan err = %v, want ErrCorrupt", c.Err())
+			}
+		}
+
+		// Negative control D: inverted message order above bound in maximum(bound):
+		// Last() lands on right sibling l1 ("m/0005/"), then Prev() crosses left via
+		// crossFrontier(true) -> descendFrom(child0, nil, true) setting child0's mi=3
+		// over [k10, z30, z25] (where z30 > z25 >= bound "m/0005/"). maximum(bound)
+		// must check prev.Key <= pm.Key before skipping pm.Key >= bound and fail
+		// closed with ErrCorrupt (paired with sorted positive control [k10, z25, z30]
+		// when bounded or sorted in-range [k10, k20, k30]).
+		{
+			k10 := mkKey("k/0010/", 50)
+			k20 := mkKey("k/0020/", 50)
+			k30 := mkKey("k/0030/", 50)
+			mpPos := newMemPager()
+			pl0ID, pl0B := mpPos.AllocRun(1)
+			ll.Build(&cfg, pl0B, []node.Entry{{Key: mkKey("a/0001/", 50), Val: []byte("a50")}})
+			pl1ID, pl1B := mpPos.AllocRun(1)
+			ll.Build(&cfg, pl1B, []node.Entry{{Key: mkKey("m/0005/", 50), Val: []byte("m50")}})
+			pchild0ID, pchild0B := mpPos.AllocRun(1)
+			bb.Build(&cfg, pchild0B, nil, pl0ID)
+			for _, msg := range []node.Msg{
+				{Op: opPut, Key: k10, Val: []byte("v10")},
+				{Op: opPut, Key: k20, Val: []byte("v20")},
+				{Op: opPut, Key: k30, Val: []byte("v30")},
+			} {
+				if ok, err := bb.AppendMessage(&cfg, pchild0B, msg); err != nil || !ok {
+					t.Fatalf("append pos msg: ok=%v err=%v", ok, err)
+				}
+			}
+			prootID, prootB := mpPos.AllocRun(1)
+			bb.Build(&cfg, prootB, []node.Sep{{Key: []byte("m/"), Ptr: pl1ID}}, pchild0ID)
+			node.SetSubtreeBuffered(prootB, true)
+			mpPos.commitAll()
+
+			rdClean := NewReader(cfg, ll, bb, prootID, mpPos)
+			cc := rdClean.Cursor()
+			var cleanKeys [][]byte
+			for ok := cc.Last(); ok; ok = cc.Prev() {
+				cleanKeys = append(cleanKeys, bytes.Clone(cc.Key()))
+			}
+			if cc.Err() != nil || len(cleanKeys) != 5 {
+				t.Fatalf("positive sorted maximum(bound) count=%d err=%v, want 5 nil", len(cleanKeys), cc.Err())
+			}
+
+			// Corrupt child0's buffer to [k10, k30, k25, k40] (< ancF "zz/", so firstMsg <= lastMsg
+			// and [inLow, inHigh) containment on descendFrom pass!) with interior inverted pair
+			// k30 > k25 >= bound "k/0015/", while root holds opDel("k/0015/")? Instead, test interior
+			// unsorted buffered run [k10, k30, k25, k40] directly via Last() -> Prev(), asserting
+			// strict descending order before ErrCorrupt!
+			mpInv := newMemPager()
+			il0ID, il0B := mpInv.AllocRun(1)
+			ll.Build(&cfg, il0B, []node.Entry{{Key: mkKey("a/0001/", 50), Val: []byte("a50")}})
+			il1ID, il1B := mpInv.AllocRun(1)
+			ll.Build(&cfg, il1B, []node.Entry{{Key: mkKey("zz/0005/", 50), Val: []byte("zz50")}})
+			ichild0ID, ichild0B := mpInv.AllocRun(1)
+			bb.Build(&cfg, ichild0B, nil, il0ID)
+			k21 := mkKey("k/0021/", 50)
+			k25 := mkKey("k/0025/", 50)
+			k40 := mkKey("k/0040/", 50)
+			for _, msg := range []node.Msg{
+				{Op: opPut, Key: k10, Val: []byte("v10")},
+				{Op: opPut, Key: k21, Val: []byte("v21")},
+				{Op: opPut, Key: k25, Val: []byte("v25")},
+				{Op: opPut, Key: k40, Val: []byte("v40")},
+			} {
+				if ok, err := bb.AppendMessage(&cfg, ichild0B, msg); err != nil || !ok {
+					t.Fatalf("append inv msg: ok=%v err=%v", ok, err)
+				}
+			}
+			idx21 := bytes.Index(ichild0B, k21)
+			if idx21 < 0 {
+				t.Fatalf("missing k21 key in child0 page")
+			}
+			copy(ichild0B[idx21:], k30) // slots 0..3 now hold [k10, k30, k25, k40]
+			irootID, irootB := mpInv.AllocRun(1)
+			bb.Build(&cfg, irootB, []node.Sep{{Key: []byte("zz/"), Ptr: il1ID}}, ichild0ID)
+			node.SetSubtreeBuffered(irootB, true)
+			mpInv.commitAll()
+
+			rdInv := NewReader(cfg, ll, bb, irootID, mpInv)
+			ci := rdInv.Cursor()
+			var prevRev []byte
+			for ok := ci.Last(); ok; ok = ci.Prev() {
+				if prevRev != nil && bytes.Compare(ci.Key(), prevRev) >= 0 {
+					t.Fatalf("reverse scan emitted non-descending key %x after %x", ci.Key(), prevRev)
+				}
+				prevRev = bytes.Clone(ci.Key())
+			}
+			if !errors.Is(ci.Err(), ErrCorrupt) {
+				t.Fatalf("interior inverted pair during reverse scan err = %v, want ErrCorrupt", ci.Err())
+			}
+		}
+	})
+}
+
+func TestMergeCursorCorruptIntervalAndRunProperty(t *testing.T) {
+	const w = 8
+	mkKey := func(prefix string, idx int, ver uint64) []byte {
+		s := fmt.Sprintf("%s/%03d/", prefix, idx)
+		b := make([]byte, len(s)+w)
+		copy(b, s)
+		binary.BigEndian.PutUint64(b[len(s):], ver)
+		return b
+	}
+	encodeSfx := func(ver uint64) []byte {
+		var b [w]byte
+		binary.BigEndian.PutUint64(b[:], ver)
+		return b[:]
+	}
+
+	rapid.Check(t, func(rt *rapid.T) {
+		cfg := node.Config{
+			PageSize:    4096,
+			GroupTarget: rapid.IntRange(2, 4).Draw(rt, "groupTarget"),
+			SuffixWidth: w,
+			SpillDepth:  1,
+		}
+		ll := node.LeafSegregated{}
+		bb := node.BranchBuffered{}
+		mp := newMemPager()
+
+		// Build a valid 3-level buffered tree (root -> mid0 ["a"..<"m"), mid1 ["m"..+inf) -> bot0..bot3 -> leaves l0..l3)
+		// first as the positive control, then inject one of 8 structural corruptions and test all cursor operations.
+		ver0 := uint64(rapid.IntRange(40, 60).Draw(rt, "ver0"))
+		l0ID, l0B := mp.AllocRun(1)
+		ll.Build(&cfg, l0B, []node.Entry{
+			{Key: mkKey("b", 1, ver0), Val: []byte("b1")},
+			{Key: mkKey("c", 2, ver0), Val: []byte("c2")},
+		})
+		l1ID, l1B := mp.AllocRun(1)
+		ll.Build(&cfg, l1B, []node.Entry{
+			{Key: mkKey("g", 1, ver0), Val: []byte("g1")},
+			{Key: mkKey("h", 2, ver0), Val: []byte("h2")},
+		})
+		l2ID, l2B := mp.AllocRun(1)
+		ll.Build(&cfg, l2B, []node.Entry{
+			{Key: mkKey("n", 1, ver0), Val: []byte("n1")},
+			{Key: mkKey("p", 2, ver0), Val: []byte("p2")},
+		})
+		l3ID, l3B := mp.AllocRun(1)
+		ll.Build(&cfg, l3B, []node.Entry{
+			{Key: mkKey("u", 1, ver0), Val: []byte("u1")},
+			{Key: mkKey("w", 2, ver0), Val: []byte("w2")},
+		})
+
+		bot0ID, bot0B := mp.AllocRun(1)
+		bb.Build(&cfg, bot0B, nil, l0ID)
+		bot1ID, bot1B := mp.AllocRun(1)
+		bb.Build(&cfg, bot1B, nil, l1ID)
+		bot2ID, bot2B := mp.AllocRun(1)
+		bb.Build(&cfg, bot2B, nil, l2ID)
+		bot3ID, bot3B := mp.AllocRun(1)
+		bb.Build(&cfg, bot3B, nil, l3ID)
+
+		mid0ID, mid0B := mp.AllocRun(1)
+		bb.Build(&cfg, mid0B, []node.Sep{{Key: []byte("f/"), Ptr: bot1ID}}, bot0ID)
+		mid1ID, mid1B := mp.AllocRun(1)
+		bb.Build(&cfg, mid1B, []node.Sep{{Key: []byte("t/"), Ptr: bot3ID}}, bot2ID)
+
+		rootID, rootB := mp.AllocRun(1)
+		bb.Build(&cfg, rootB, []node.Sep{{Key: []byte("m/"), Ptr: mid1ID}}, mid0ID)
+
+		// Optional valid root message (Put or Delete).
+		if rapid.Bool().Draw(rt, "rootMsg") {
+			op := opPut
+			var val []byte = []byte("rootVal")
+			if rapid.Bool().Draw(rt, "rootDel") {
+				op = opDel
+				val = nil
+			}
+			rk := mkKey(rapid.SampledFrom([]string{"c", "g", "p", "u"}).Draw(rt, "rootKeyPfx"), 2, ver0)
+			if ok, err := bb.AppendMessage(&cfg, rootB, node.Msg{Op: op, Key: rk, Val: val}); err != nil || !ok {
+				rt.Fatalf("append valid root msg: ok=%v err=%v", ok, err)
+			}
+		}
+
+		faultKind := rapid.IntRange(0, 8).Draw(rt, "faultKind")
+		badVer := uint64(rapid.SampledFrom([]int{10, 50}).Draw(rt, "badVer"))
+		switch faultKind {
+		case 0: // bot1 (covering ["f/", "m/")) carries buffered msg < "f/"
+			_, _ = bb.AppendMessage(&cfg, bot1B, node.Msg{Op: opPut, Key: mkKey("a", 9, badVer), Val: []byte("x")})
+		case 1: // bot1 (covering ["f/", "m/")) carries buffered msg >= "m/"
+			_, _ = bb.AppendMessage(&cfg, bot1B, node.Msg{Op: opPut, Key: mkKey("r", 9, badVer), Val: []byte("x")})
+		case 2: // mid0 (covering (-inf, "m/")) carries buffered msg >= "m/"
+			_, _ = bb.AppendMessage(&cfg, mid0B, node.Msg{Op: opPut, Key: mkKey("y", 9, badVer), Val: []byte("x")})
+		case 3: // mid1 (covering ["m/", +inf)) carries buffered msg < "m/"
+			_, _ = bb.AppendMessage(&cfg, mid1B, node.Msg{Op: opPut, Key: mkKey("d", 9, badVer), Val: []byte("x")})
+		case 4: // mid0 separator >= root separator "m/"
+			bb.Build(&cfg, mid0B, []node.Sep{{Key: []byte("x/"), Ptr: bot1ID}}, bot0ID)
+		case 5: // mid1 separator < root separator "m/"
+			bb.Build(&cfg, mid1B, []node.Sep{{Key: []byte("c/"), Ptr: bot3ID}}, bot2ID)
+		case 6: // leaf l1 (covering ["f/", "m/")) carries entry < "f/" or >= "m/"
+			if rapid.Bool().Draw(rt, "leafHigh") {
+				ll.Build(&cfg, l1B, []node.Entry{{Key: mkKey("g", 1, ver0), Val: []byte("g1")}, {Key: mkKey("x", 1, ver0), Val: []byte("x1")}})
+			} else {
+				ll.Build(&cfg, l1B, []node.Entry{{Key: mkKey("a", 1, ver0), Val: []byte("a1")}, {Key: mkKey("g", 1, ver0), Val: []byte("g1")}})
+			}
+		case 7: // duplicate child pointer across root's two child slots (both -> mid1ID)
+			bb.Build(&cfg, rootB, []node.Sep{{Key: []byte("m/"), Ptr: mid1ID}}, mid1ID)
+		case 8: // corrupt 0-length branch separator "" on root or mid0
+			if rapid.Bool().Draw(rt, "zeroSepRoot") {
+				bb.Build(&cfg, rootB, []node.Sep{{Key: nil, Ptr: mid1ID}}, mid0ID)
+			} else {
+				bb.Build(&cfg, mid0B, []node.Sep{{Key: nil, Ptr: bot1ID}}, bot0ID)
+			}
+		}
+
+		for _, pg := range [][]byte{bot0B, bot1B, bot2B, bot3B, mid0B, mid1B, rootB} {
+			node.SetSubtreeBuffered(pg, true)
+			node.WidenSuffixBoundsPair(&cfg, pg, [8]byte{0}, [8]byte{0, 0, 0, 0, 0, 0, 0, 100})
+		}
+		mp.commitAll()
+
+		rd := NewReader(cfg, ll, bb, rootID, mp)
+		checkCursorSoundness := func(useBounds, useSfx bool, lo, hi []byte) (sawCorrupt bool) {
+			c := rd.Cursor()
+			if useBounds {
+				c.SetBounds(lo, hi)
+			}
+			if useSfx {
+				c.SetSuffixBounds(encodeSfx(35), encodeSfx(65))
+			}
+			assertKeyValid := func(k []byte) {
+				if useBounds {
+					if lo != nil && bytes.Compare(k, lo) < 0 {
+						rt.Fatalf("emitted key %q < lo %q", k, lo)
+					}
+					if hi != nil && bytes.Compare(k, hi) >= 0 {
+						rt.Fatalf("emitted key %q >= hi %q", k, hi)
+					}
+				}
+				if useSfx {
+					if len(k) < w {
+						rt.Fatalf("emitted short key %q under SetSuffixBounds", k)
+					}
+					v := binary.BigEndian.Uint64(k[len(k)-w:])
+					if v < 35 || v > 65 {
+						rt.Fatalf("emitted excluded suffix %d on key %q", v, k)
+					}
+				}
+			}
+
+			// Forward scan: strictly ascending keys and valid bounds/suffixes.
+			var prev []byte
+			for ok := c.First(); ok; ok = c.Next() {
+				k := bytes.Clone(c.Key())
+				assertKeyValid(k)
+				if prev != nil && bytes.Compare(k, prev) <= 0 {
+					rt.Fatalf("fault=%d forward out-of-order: %q after %q", faultKind, k, prev)
+				}
+				prev = k
+			}
+			fwdCorrupt := errors.Is(c.Err(), ErrCorrupt)
+
+			// Reverse scan: strictly descending keys and valid bounds/suffixes.
+			cRev := rd.Cursor()
+			if useBounds {
+				cRev.SetBounds(lo, hi)
+			}
+			if useSfx {
+				cRev.SetSuffixBounds(encodeSfx(35), encodeSfx(65))
+			}
+			prev = nil
+			for ok := cRev.Last(); ok; ok = cRev.Prev() {
+				k := bytes.Clone(cRev.Key())
+				assertKeyValid(k)
+				if prev != nil && bytes.Compare(k, prev) >= 0 {
+					rt.Fatalf("fault=%d reverse out-of-order: %q after %q", faultKind, k, prev)
+				}
+				prev = k
+			}
+			revCorrupt := errors.Is(cRev.Err(), ErrCorrupt)
+			return fwdCorrupt && revCorrupt
+		}
+
+		// Unbounded full scans (with and without SetSuffixBounds) must BOTH never violate
+		// monotonicity/filter bounds AND always detect the injected fault with ErrCorrupt.
+		if !checkCursorSoundness(false, false, nil, nil) {
+			rt.Fatalf("fault=%d unbounded scan missed ErrCorrupt", faultKind)
+		}
+		if !checkCursorSoundness(false, true, nil, nil) {
+			rt.Fatalf("fault=%d suffix-filtered full scan missed ErrCorrupt", faultKind)
+		}
+
+		// Bounded scans + re-seek across root separator "m/" (exercising position's ci!=oldCI truncation).
+		loSample := rapid.SampledFrom([][]byte{nil, []byte("e/"), []byte("m/")}).Draw(rt, "lo")
+		hiSample := rapid.SampledFrom([][]byte{nil, []byte("m/"), []byte("v/")}).Draw(rt, "hi")
+		_ = checkCursorSoundness(true, rapid.Bool().Draw(rt, "useSfxBnd"), loSample, hiSample)
+
+		cSeek := rd.Cursor()
+		if cSeek.SeekGE([]byte("p/")) {
+			if bytes.Compare(cSeek.Key(), []byte("p/")) < 0 {
+				rt.Fatalf("SeekGE(\"p/\") landed on %q", cSeek.Key())
+			}
+		}
+		if cSeek.Err() == nil && cSeek.SeekGE([]byte("b/")) {
+			if bytes.Compare(cSeek.Key(), []byte("b/")) < 0 {
+				rt.Fatalf("re-SeekGE(\"b/\") landed on %q", cSeek.Key())
+			}
+		}
+		if faultKind == 8 {
+			for _, probeFn := range []func(*Cursor){
+				func(c *Cursor) { c.SeekGE(nil) },
+				func(c *Cursor) { c.SetPrefix([]byte("b/")); c.First() },
+				func(c *Cursor) {
+					c.SetBounds([]byte("b/"), nil)
+					for ok := c.Last(); ok; ok = c.Prev() {
+					}
+				},
+			} {
+				cz := rd.Cursor()
+				probeFn(cz)
+				if !errors.Is(cz.Err(), ErrCorrupt) {
+					rt.Fatalf("0-length branch separator probe missed ErrCorrupt: valid=%v key=%q err=%v", cz.Valid(), cz.Key(), cz.Err())
+				}
+			}
+		}
+	})
 }

@@ -2,9 +2,9 @@ package tree
 
 import (
 	"bytes"
+	"cmp"
 	"fmt"
 	"slices"
-	"sort"
 
 	"github.com/greatliontech/pando/internal/node"
 )
@@ -89,18 +89,55 @@ func (t *Tree) DeleteRange(lo, hi []byte) error {
 // collection order — and newer shallow messages keep winning; within a
 // group the buffer's own order is age order. The tree is fully valid
 // here; replays may buffer, drain, or split like any write.
-func (t *Tree) replayCollected(rd *rangeWalk) error {
-	sort.SliceStable(rd.msgs, func(i, j int) bool { return rd.msgs[i].depth > rd.msgs[j].depth })
-	for i := range rd.msgs {
-		for _, m := range rd.msgs[i].msgs {
-			var err error
-			if m.Op == opPut {
-				err = t.put(m.Key, m.Val)
-			} else {
-				_, err = t.del(m.Key)
-			}
-			if err != nil {
-				return err
+func (t *Tree) replayCollected(_ *rangeWalk) error {
+	groups := t.rm.groups
+	if len(groups) == 0 {
+		return nil
+	}
+	if len(groups) > 1 {
+		slices.SortStableFunc(groups, func(a, b rangeMsgGroup) int {
+			return cmp.Compare(b.depth, a.depth)
+		})
+	}
+	spans := t.rm.spans
+	recs := t.rm.recs
+	arena := t.rm.arena
+	for _, g := range groups {
+		for s := g.spanEnd - 1; s >= g.spanStart; s-- {
+			sp := spans[s]
+			for r := sp.start; r < sp.end; r++ {
+				rec := recs[r]
+				var k []byte
+				if rec.kLen > 0 {
+					k = arena[rec.kOff : rec.kOff+rec.kLen : rec.kOff+rec.kLen]
+				} else {
+					k = emptyKey()
+				}
+				var err error
+				switch rec.op {
+				case opPut:
+					var v []byte
+					if rec.vLen > 0 {
+						v = arena[rec.vOff : rec.vOff+rec.vLen : rec.vOff+rec.vLen]
+					} else {
+						v = emptyKey()
+					}
+					err = t.put(k, v)
+				case opDel:
+					if rec.vLen != 0 {
+						return invalidMsgErr(node.Msg{Op: opDel, Val: make([]byte, rec.vLen)})
+					}
+					if t.bb != nil {
+						err = t.enqueueRoot(node.Msg{Op: opDel, Key: k})
+					} else {
+						_, err = t.del(k)
+					}
+				default:
+					return invalidMsgErr(node.Msg{Op: rec.op})
+				}
+				if err != nil {
+					return err
+				}
 			}
 		}
 	}
@@ -244,15 +281,127 @@ func (t *Tree) checkPromotedRootSurvivors(rootBuf []byte, isLeaf bool) error {
 	return err
 }
 
-// rangeWalk carries the purged buffers' surviving messages, grouped by
-// source depth.
-type rangeWalk struct {
-	msgs []msgGroup
+// rangeWalk is the zero-size DeleteRange traversal token; surviving
+// buffered messages accumulate in t.rm (rangeMsgScratch) so repeated
+// DeleteRange calls allocate zero heap slices.
+type rangeWalk struct{}
+
+type rangeMsgRec struct {
+	kOff, kLen int
+	vOff, vLen int
+	op         byte
 }
 
-type msgGroup struct {
-	depth int
-	msgs  []node.Msg
+type rangeMsgSpan struct {
+	start, end int
+}
+
+type rangeMsgGroup struct {
+	depth     int
+	spanStart int
+	spanEnd   int
+}
+
+type rangeMsgScratch struct {
+	groups []rangeMsgGroup
+	spans  []rangeMsgSpan
+	recs   []rangeMsgRec
+	arena  []byte
+}
+
+func (rm *rangeMsgScratch) reset() {
+	rm.groups = rm.groups[:0]
+	rm.spans = rm.spans[:0]
+	rm.recs = rm.recs[:0]
+	rm.arena = rm.arena[:0]
+}
+
+func (rm *rangeMsgScratch) appendMsg(m node.Msg) {
+	ko := len(rm.arena)
+	rm.arena = append(rm.arena, m.Key...)
+	vo := len(rm.arena)
+	if m.Op == opPut {
+		rm.arena = append(rm.arena, m.Val...)
+	}
+	rm.recs = append(rm.recs, rangeMsgRec{
+		kOff: ko,
+		kLen: len(m.Key),
+		vOff: vo,
+		vLen: len(m.Val),
+		op:   m.Op,
+	})
+}
+
+func msgInRange(key, lo, hi []byte) bool {
+	return (lo == nil || bytes.Compare(key, lo) >= 0) && (hi == nil || bytes.Compare(key, hi) < 0)
+}
+
+func (t *Tree) collectRangeBranchMsgs(id node.UnitID, b []byte, lo, hi []byte, depth int, origEpoch uint8) error {
+	inView, err := t.inPageRun(id, b)
+	if err != nil {
+		return err
+	}
+	sid, has, err := t.bb.Sidecar(&t.cfg, b)
+	if err != nil {
+		return t.verdict(id, err)
+	}
+	spanStart := len(t.rm.spans)
+	recStart := len(t.rm.recs)
+	for i := 0; i < inView.n; i++ {
+		m, err := inView.At(i)
+		if err != nil {
+			return err
+		}
+		if !msgInRange(m.Key, lo, hi) {
+			t.rm.appendMsg(m)
+		}
+	}
+	if len(t.rm.recs) > recStart {
+		t.rm.spans = append(t.rm.spans, rangeMsgSpan{start: recStart, end: len(t.rm.recs)})
+	}
+	if has {
+		if sid == 0 {
+			return t.verdict(id, errSidecarUnitZero())
+		}
+		// The page rebuilds without buffer state; filter surviving
+		// out-of-range messages and retire every chain frame in one
+		// judged adoption pass (REQ-reclaim-range-delete).
+		pages, err := t.adoptChainWalk(id, sid, nil, origEpoch, false, func(csid node.UnitID, sb []byte) error {
+			n, err := node.SidecarCount(&t.cfg, sb)
+			if err != nil {
+				return t.verdict(csid, err)
+			}
+			sv := runView{t: t, id: csid, page: sb, side: true, n: n}
+			sStart := len(t.rm.recs)
+			for i := 0; i < n; i++ {
+				m, err := sv.At(i)
+				if err != nil {
+					return err
+				}
+				if !msgInRange(m.Key, lo, hi) {
+					t.rm.appendMsg(m)
+				}
+			}
+			if len(t.rm.recs) > sStart {
+				t.rm.spans = append(t.rm.spans, rangeMsgSpan{start: sStart, end: len(t.rm.recs)})
+			}
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+		for _, p := range pages {
+			t.retireNode(p)
+		}
+	}
+	if len(t.rm.spans) > spanStart {
+		t.rm.groups = append(t.rm.groups, rangeMsgGroup{
+			depth:     depth,
+			spanStart: spanStart,
+			spanEnd:   len(t.rm.spans),
+		})
+	}
+	return nil
 }
 
 // cmpStored compares a stored key (resident bytes plus optional
@@ -316,6 +465,24 @@ func (t *Tree) rangeDelete(rd *rangeWalk, id node.UnitID, lo, hi []byte, depth i
 			return 0, false, err // a retirement under the drop parked a verdict
 		}
 		return 0, true, nil
+	}
+	if depth == 0 {
+		if need := len(lo) + len(hi); need > 0 {
+			b := t.putScratch[:0]
+			if cap(b) < need {
+				b = make([]byte, 0, max(need, 128))
+			}
+			if len(lo) > 0 {
+				b = append(b, lo...)
+				lo = b[:len(b):len(b)]
+			}
+			if len(hi) > 0 {
+				off := len(b)
+				b = append(b, hi...)
+				hi = b[off:len(b):len(b)]
+			}
+			t.putScratch = b
+		}
 	}
 	origEpoch := t.w.MaxAllocEpoch(id, t.runUnits)
 	nid, b, isLeaf, err := t.writableChild(id, parentEpoch)
@@ -578,35 +745,8 @@ func (t *Tree) rangeDeleteBranch(rd *rangeWalk, id node.UnitID, b []byte, lo, hi
 	// whole target subtree may empty, so re-homing them here is not
 	// generally possible.
 	if t.bb != nil {
-		all, err := t.collectAllMsgs(id, b)
-		if err != nil {
+		if err := t.collectRangeBranchMsgs(id, b, lo, hi, depth, origEpoch); err != nil {
 			return 0, false, err
-		}
-		sid, has, err := t.bb.Sidecar(&t.cfg, b)
-		if err != nil {
-			return 0, false, err
-		}
-		if has {
-			// The page rebuilds without buffer state; the chain's
-			// surviving messages ride the replay, and EVERY chain
-			// page retires — a head-only retire leaks the tail
-			// (REQ-reclaim-range-delete's full unreference).
-			if err := t.retireChainEpoch(id, sid, origEpoch); err != nil {
-				return 0, false, err
-			}
-		}
-		var keep []node.Msg
-		for _, m := range all {
-			in, err := t.storedInRange(m.Key, nil, lo, hi)
-			if err != nil {
-				return 0, false, err
-			}
-			if !in {
-				keep = append(keep, m)
-			}
-		}
-		if len(keep) > 0 {
-			rd.msgs = append(rd.msgs, msgGroup{depth: depth, msgs: keep})
 		}
 	}
 	// Decode children with resident-form lows into per-depth reusable

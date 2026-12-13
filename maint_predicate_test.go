@@ -473,7 +473,11 @@ func runMaintTickWithBacklogAfterPairs(t *testing.T, db *DB, opt MaintenanceOpti
 		db.maintTick(opt, tickN)
 	}()
 
-	totalBatches := 4 * pairsBeforeBacklog
+	batchesPerPair := 2
+	if db.p.Anchored() || db.coord != nil {
+		batchesPerPair = 4
+	}
+	totalBatches := batchesPerPair * pairsBeforeBacklog
 	wait := func(cond func() bool, what string) {
 		for !cond() {
 			select {
@@ -498,8 +502,8 @@ func runMaintTickWithBacklogAfterPairs(t *testing.T, db *DB, opt MaintenanceOpti
 			curRelease, curDone = midRelease, midDone
 		}
 		if step < totalBatches {
-			if step%4 == 0 {
-				// Pair boundary: let this pair's final Checkpoint return
+			if step%batchesPerPair == 0 {
+				// Pair boundary: let this pair's final step return
 				// with WritePressure().Backlog == 0 so maintTick enters
 				// the next accelerated pair, then deterministically pause
 				// that pair's compactStep.Update via maintCompactHook so
@@ -525,7 +529,7 @@ func runMaintTickWithBacklogAfterPairs(t *testing.T, db *DB, opt MaintenanceOpti
 					select {
 					case <-entered:
 					case <-tickDone:
-						t.Fatalf("maintTick exited early before step (pair %d compactStep)", step/4+1)
+						t.Fatalf("maintTick exited early before step (pair %d compactStep)", step/batchesPerPair+1)
 					}
 					nextStarted, nextRel, nextDn := enqueueStall()
 					for len(db.writeq) < 1 {
@@ -796,5 +800,32 @@ func TestMaintTickYieldsAccelerationUnderWriteBacklog(t *testing.T) {
 		if _, err := db.DefragStep(context.Background(), 4); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+func TestMaintTickYieldsAccelerationUnderWriteBacklogAnchored(t *testing.T) {
+	db, _ := openTemp(t, Options{Anchored: true})
+	defer db.Close()
+
+	seedMaint(t, db, 1, 200)
+	if err := db.Update(context.Background(), func(tx *Tx) error {
+		_, err := tx.CreateTree("fg", TreeConfig{})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Checkpoint(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	db.sched.accelQuota = 2
+	db.stats.maintIdle.Store(false)
+	before := db.Stats().MaintSteps
+	runMaintTickWithBacklogAfterPairs(t, db, MaintenanceOptions{CompactBudget: 4}, 4, 1, []string{"fg"})
+	if got := db.Stats().MaintSteps - before; got != 2 {
+		t.Fatalf("anchored backlog yield ran %d steps, want 2", got)
+	}
+	if db.sched.accelQuota != 1 {
+		t.Fatalf("anchored accelQuota after 1 pair = %d, want 1", db.sched.accelQuota)
 	}
 }

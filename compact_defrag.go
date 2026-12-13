@@ -124,7 +124,7 @@ func (db *DB) compactStep(ctx context.Context, budget int, cadenced, accelerated
 	}
 	db.stats.relocatedUnits.Add(uint64(rep.Moved))
 	if !skipped || owed {
-		if cerr := db.Checkpoint(ctx); cerr != nil {
+		if cerr := db.followUpCheckpoint(ctx); cerr != nil {
 			err = cerr
 		}
 	}
@@ -133,6 +133,21 @@ func (db *DB) compactStep(ctx context.Context, budget int, cadenced, accelerated
 	}
 	rep.Released = db.p.ReleasedUnits()
 	return rep, err
+}
+
+func (db *DB) followUpCheckpoint(ctx context.Context) error {
+	if !db.p.Anchored() && db.coord == nil && !db.p.ReleaseOwedAtomic() {
+		if err := db.checkWritable(); err != nil {
+			return err
+		}
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	return db.Checkpoint(ctx)
 }
 
 // relocateAll runs one budgeted relocation pass over every named
@@ -408,7 +423,7 @@ func (db *DB) defragStep(ctx context.Context, budget int, cadenced, accelerated 
 	}
 	db.stats.relocatedUnits.Add(uint64(rep.Moved))
 	if !skipped || owed {
-		if cerr := db.Checkpoint(ctx); cerr != nil {
+		if cerr := db.followUpCheckpoint(ctx); cerr != nil {
 			err = cerr
 		}
 	}

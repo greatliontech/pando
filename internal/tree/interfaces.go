@@ -171,9 +171,6 @@ type BufferedBranch interface {
 	MergedRun(c *node.Config, page []byte, chain []node.ChainPage, sc *node.Scratch, dst []node.Msg) ([]node.Msg, error)
 	// BufferRead returns the newest in-page message for key.
 	BufferRead(c *node.Config, page []byte, key []byte) (node.Msg, bool, error)
-	// BufferReadFence is BufferRead additionally reporting whether key
-	// was excluded by an armed branch prefix fence.
-	BufferReadFence(c *node.Config, page []byte, key []byte) (m node.Msg, found, fenceSkipped bool, err error)
 	// Sidecar reports a linked sidecar overflow page, holding a run
 	// strictly older than the in-page one.
 	Sidecar(c *node.Config, page []byte) (node.UnitID, bool, error)

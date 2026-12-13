@@ -116,6 +116,13 @@ func (s *Shard) Frame(first node.UnitID, n int) ([]byte, error) {
 	return s.p.frameFor(s.dirty, s.exempt, s.committedHW, s.fsize, first, n)
 }
 
+// FrameTrackVerified returns the verified (and, when encrypted, decrypted)
+// n-unit frame starting at first, plus freshlyVerified=true iff this call
+// itself computed and passed the unencrypted committed trailing XXH3-64 digest.
+func (s *Shard) FrameTrackVerified(first node.UnitID, n int) ([]byte, bool, error) {
+	return s.p.frameForTrack(s.dirty, s.exempt, s.committedHW, s.fsize, first, n)
+}
+
 // ReadJudged copies and re-verifies (or directly decrypts and authenticates)
 // frame first+n into dst, bypassing read and plaintext caches.
 func (s *Shard) ReadJudged(dst []byte, first node.UnitID, n int) ([]byte, error) {

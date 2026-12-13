@@ -524,14 +524,14 @@ func TestCursorRoutingFenceSeek(t *testing.T) {
 				t.Fatalf("1st SeekGE read %d pages, want exact depth %d (no double root/leaf read)", pr.total, treeDepth(t, wt))
 			}
 
-			// Tier 1: correlated SeekGE inside same decoded window: ZERO page reads
-			// and ZERO SepAt calls (fenceState stays fenceUnknown!).
+			// Tier 1: correlated SeekGE inside same decoded window: ZERO page reads,
+			// validating and arming the pinned leaf's root-to-leaf fence once.
 			pr.reset()
 			if !c.SeekGE(keys[mid]) || !bytes.Equal(c.Key(), keys[mid]) {
 				t.Fatalf("in-window SeekGE exact = (%v, %q, %v)", c.Valid(), c.Key(), c.Err())
 			}
-			if pr.total != 0 || c.fenceState != fenceUnknown {
-				t.Fatalf("in-window SeekGE reads=%d fenceState=%d, want 0/fenceUnknown", pr.total, c.fenceState)
+			if pr.total != 0 || c.fenceState != fenceArmed {
+				t.Fatalf("in-window SeekGE reads=%d fenceState=%d, want 0/fenceArmed", pr.total, c.fenceState)
 			}
 
 			// Tier 2: cross-group seek within the same pinned leaf lazily arms
@@ -1564,4 +1564,266 @@ func TestPropCursorReusedSeekOracle(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestRoutingFenceRejectsNonNestedAncestorsAndOutOfRangeWindow(t *testing.T) {
+	for _, lc := range allTreeLayouts() {
+		t.Run(lc.name, func(t *testing.T) {
+			cfg := node.Config{PageSize: 4096, GroupTarget: 4}
+			lf, br := lc.leaf, lc.branch
+
+			// Build a 3-level tree (root sep "m/" -> mid0, mid1 -> l0..l3) with
+			// optional corrupt mid0/mid1 separator or out-of-range l0 entry.
+			buildFixture := func(mid0Sep, mid1Sep string, l0Keys []string) (*memPager, node.UnitID) {
+				mp := newMemPager()
+				mkLeaf := func(ks ...string) node.UnitID {
+					id, b := mp.AllocRun(1)
+					ents := make([]node.Entry, len(ks))
+					for i, k := range ks {
+						ents[i] = node.Entry{Key: []byte(k), Val: []byte("v:" + k)}
+					}
+					lf.Build(&cfg, b, ents)
+					return id
+				}
+				l0 := mkLeaf(l0Keys...)
+				l1 := mkLeaf("g/1", "h/1")
+				l2 := mkLeaf("n/1", "p/1")
+				l3 := mkLeaf("u/1", "w/1")
+
+				mid0ID, mid0B := mp.AllocRun(1)
+				br.Build(&cfg, mid0B, []node.Sep{{Key: []byte(mid0Sep), Ptr: l1}}, l0)
+				mid1ID, mid1B := mp.AllocRun(1)
+				br.Build(&cfg, mid1B, []node.Sep{{Key: []byte(mid1Sep), Ptr: l3}}, l2)
+				rootID, rootB := mp.AllocRun(1)
+				br.Build(&cfg, rootB, []node.Sep{{Key: []byte("m/"), Ptr: mid1ID}}, mid0ID)
+				mp.commitAll()
+				return mp, rootID
+			}
+
+			// Positive control: nested separators ("f/" < "m/" < "t/") arm cleanly and serve exact answers.
+			{
+				mp, root := buildFixture("f/", "t/", []string{"b/1", "c/1"})
+				rd := NewReader(cfg, lf, br, root, mp)
+				if v, ok, err := rd.Get([]byte("b/1")); err != nil || !ok || string(v) != "v:b/1" {
+					t.Fatalf("positive Get(b/1) = (%q, %v, %v)", v, ok, err)
+				}
+				if v, ok, err := rd.Get([]byte("p/1")); err != nil || !ok || string(v) != "v:p/1" {
+					t.Fatalf("positive Get(p/1) = (%q, %v, %v)", v, ok, err)
+				}
+				c := rd.Cursor()
+				if !c.SeekGE([]byte("b/1")) || !c.SeekLT([]byte("w/")) || string(c.Key()) != "u/1" {
+					t.Fatalf("positive Cursor SeekGE->SeekLT = (%v, %q, %v), want u/1", c.Valid(), c.Key(), c.Err())
+				}
+			}
+
+			// 1. Corrupt mid0 separator "x/" >= root separator "m/":
+			//    - Tree.Get("b/1") then Tree.Get("p/1") must disarm hintFence and still find "p/1"!
+			//    - Cursor.SeekGE("b/1") then Cursor.SeekLT("w/") must fail closed with ErrCorrupt!
+			{
+				mp, root := buildFixture("x/", "t/", []string{"b/1", "c/1"})
+				rd := NewReader(cfg, lf, br, root, mp)
+				if v, ok, err := rd.Get([]byte("b/1")); err != nil || !ok || string(v) != "v:b/1" {
+					t.Fatalf("corrupt mid0 initial Get(b/1) = (%q, %v, %v)", v, ok, err)
+				}
+				for iter := 0; iter < 3; iter++ {
+					v, ok, err := rd.Get([]byte("p/1"))
+					if err != nil || !ok || string(v) != "v:p/1" {
+						t.Fatalf("iter %d Get(p/1) after corrupt mid0 hint = (%q, %v, %v), want v:p/1", iter, v, ok, err)
+					}
+				}
+				c := rd.Cursor()
+				if !c.SeekGE([]byte("b/1")) {
+					t.Fatalf("corrupt mid0 initial SeekGE(b/1): %v", c.Err())
+				}
+				if c.SeekLT([]byte("w/")) || !errors.Is(c.Err(), ErrCorrupt) {
+					t.Fatalf("corrupt mid0 SeekLT(w/) = (valid=%v, key=%q, err=%v), want ErrCorrupt", c.Valid(), c.Key(), c.Err())
+				}
+			}
+
+			// 2. Corrupt mid1 separator "c/" < root separator "m/":
+			//    - Tree.Get("u/1") then Tree.Get("g/1") must disarm hintFence and still find "g/1"!
+			//    - Cursor.SeekGE("u/1") then Cursor.SeekGE("f/") must fail closed with ErrCorrupt!
+			{
+				mp, root := buildFixture("f/", "c/", []string{"b/1", "c/1"})
+				rd := NewReader(cfg, lf, br, root, mp)
+				if v, ok, err := rd.Get([]byte("u/1")); err != nil || !ok || string(v) != "v:u/1" {
+					t.Fatalf("corrupt mid1 initial Get(u/1) = (%q, %v, %v)", v, ok, err)
+				}
+				for iter := 0; iter < 3; iter++ {
+					v, ok, err := rd.Get([]byte("g/1"))
+					if err != nil || !ok || string(v) != "v:g/1" {
+						t.Fatalf("iter %d Get(g/1) after corrupt mid1 hint = (%q, %v, %v), want v:g/1", iter, v, ok, err)
+					}
+				}
+				c := rd.Cursor()
+				if !c.SeekGE([]byte("u/1")) {
+					t.Fatalf("corrupt mid1 initial SeekGE(u/1): %v", c.Err())
+				}
+				if c.SeekGE([]byte("f/")) || !errors.Is(c.Err(), ErrCorrupt) {
+					t.Fatalf("corrupt mid1 SeekGE(f/) = (valid=%v, key=%q, err=%v), want ErrCorrupt", c.Valid(), c.Key(), c.Err())
+				}
+				// Also reach mid1's childIdx == 0 (Ptr0 -> l2) via sibling Next() when mid1Sep == "m/" == rootSep,
+				// exercising childIdx < nsep's s.Key <= lo ancestor containment guard without fallback:
+				mpEq, rootEq := buildFixture("f/", "m/", []string{"b/1", "c/1"})
+				cEq := NewReader(cfg, lf, br, rootEq, mpEq).Cursor()
+				if !cEq.SeekGE([]byte("h/1")) || !cEq.Next() || string(cEq.Key()) != "n/1" {
+					t.Fatalf("step into mid1 Ptr0 = (%v, %q, %v), want n/1", cEq.Valid(), cEq.Key(), cEq.Err())
+				}
+				if cEq.SeekGE([]byte("g/1")) || !errors.Is(cEq.Err(), ErrCorrupt) {
+					t.Fatalf("equal mid1Sep==rootSep SeekGE(g/1) = (valid=%v, key=%q, err=%v), want ErrCorrupt", cEq.Valid(), cEq.Key(), cEq.Err())
+				}
+			}
+
+			// 3. Tier-1 out-of-range leaf entry (l0 under (-inf, "f/") carries ["b/1", "z/1"]):
+			//    First() then SeekGE("p/1") (or SeekLT("u/1")) must fail closed with ErrCorrupt!
+			{
+				mp, root := buildFixture("f/", "t/", []string{"b/1", "z/1"})
+				rd := NewReader(cfg, lf, br, root, mp)
+				c1 := rd.Cursor()
+				if !c1.First() {
+					t.Fatalf("First: %v", c1.Err())
+				}
+				if c1.SeekGE([]byte("p/1")) || !errors.Is(c1.Err(), ErrCorrupt) {
+					t.Fatalf("Tier-1 out-of-range leaf SeekGE(p/1) = (valid=%v, key=%q, err=%v), want ErrCorrupt", c1.Valid(), c1.Key(), c1.Err())
+				}
+				c2 := rd.Cursor()
+				if !c2.First() {
+					t.Fatalf("First #2: %v", c2.Err())
+				}
+				if c2.SeekLT([]byte("u/1")) || !errors.Is(c2.Err(), ErrCorrupt) {
+					t.Fatalf("Tier-1 out-of-range leaf SeekLT(u/1) = (valid=%v, key=%q, err=%v), want ErrCorrupt", c2.Valid(), c2.Key(), c2.Err())
+				}
+			}
+
+			// 4. Corrupt 0-length branch separator "" on mid0:
+			//    Tree.Get disarms hintFence cleanly; Cursor fails closed with ErrCorrupt!
+			{
+				mp, root := buildFixture("", "t/", []string{"b/1", "c/1"})
+				rd := NewReader(cfg, lf, br, root, mp)
+				if _, _, err := rd.Get([]byte("b/1")); err != nil {
+					t.Fatalf("0-len sep initial Get: %v", err)
+				}
+				if v, ok, err := rd.Get([]byte("p/1")); err != nil || !ok || string(v) != "v:p/1" {
+					t.Fatalf("0-len sep Get(p/1) = (%q, %v, %v), want v:p/1", v, ok, err)
+				}
+				c := rd.Cursor()
+				if !c.First() {
+					t.Fatalf("0-len sep First: %v", c.Err())
+				}
+				if c.SeekGE([]byte("g/1")) || !errors.Is(c.Err(), ErrCorrupt) {
+					t.Fatalf("0-len sep Cursor SeekGE = (valid=%v, key=%q, err=%v), want ErrCorrupt", c.Valid(), c.Key(), c.Err())
+				}
+			}
+
+			// 5. Corrupt binary-search pivot (inline and overflow sep[2] < sep[0] on 3-sep branch)
+			//    and corrupt SepHeads on checksum-valid 0x04 BranchSegregated:
+			{
+				cfgCS := node.Config{PageSize: 4096, GroupTarget: 4, Checksums: true}
+				mp := newMemPager()
+				mkLeaf := func(ks ...string) node.UnitID {
+					id, b := mp.AllocFrames(1, 1)
+					ents := make([]node.Entry, len(ks))
+					for i, k := range ks {
+						ents[i] = node.Entry{Key: []byte(k), Val: []byte("v:" + k)}
+					}
+					lf.Build(&cfgCS, b, ents)
+					return id
+				}
+				c0 := mkLeaf("a/1", "e/1")
+				c1 := mkLeaf("f/1")
+				c2 := mkLeaf("g/1")
+				c3 := mkLeaf("z/1")
+
+				// Overflow root pivot at sep[1] (m = (0+2)>>1 = 1) with resident prefix
+				// "aa..." < hi = sep[0] = "f/" when First() landed on child 0 via Ptr0.
+				// Placing "e/1" in c0 ensures Tier-1 SeekGE("d/1") would stay inside c0
+				// ("e/1" >= "d/1") with zero fallback if OvfSepMustBeGreater missed it:
+				inlineT := cfgCS.InlineThreshold()
+				ovfTailID, ovfHeadB, ovfBodyB := mp.AllocExtent(8)
+				clear(ovfHeadB)
+				ovfHeadB[0] = node.PageOverflowHead
+				binary.LittleEndian.PutUint64(ovfHeadB[node.ExtentLenOff:], 8)
+				copy(ovfBodyB[:8], []byte("tail1234"))
+				ke := node.KeyExtentRef{Page: ovfTailID, Len: uint32(inlineT + 8)}
+
+				rootID, rootB := mp.AllocFrames(1, 1)
+				br.Build(&cfgCS, rootB, []node.Sep{
+					{Key: []byte("f/"), Ptr: c1},
+					{Key: bytes.Repeat([]byte("a"), inlineT), KeyExt: &ke, Ptr: c2},
+					{Key: []byte("z/"), Ptr: c3},
+				}, c0)
+				mp.commitAll()
+
+				rd := NewReader(cfgCS, lf, br, rootID, mp)
+				cur := rd.Cursor()
+				if !cur.First() {
+					t.Fatalf("ovf-pivot First: %v", cur.Err())
+				}
+				if cur.SeekGE([]byte("d/1")) || !errors.Is(cur.Err(), ErrCorrupt) {
+					t.Fatalf("ovf-pivot SeekGE = (valid=%v, key=%q, err=%v), want ErrCorrupt", cur.Valid(), cur.Key(), cur.Err())
+				}
+
+				if br.Type() == node.PageBranchSegBase {
+					mp2 := newMemPager()
+					mkLeaf2 := func(ks ...string) node.UnitID {
+						id, b := mp2.AllocFrames(1, 1)
+						ents := make([]node.Entry, len(ks))
+						for i, k := range ks {
+							ents[i] = node.Entry{Key: []byte(k), Val: []byte("v:" + k)}
+						}
+						lf.Build(&cfgCS, b, ents)
+						return id
+					}
+					l0 := mkLeaf2("a/1")
+					l1 := mkLeaf2("c/1")
+					l2 := mkLeaf2("e/1")
+					l3 := mkLeaf2("z/1")
+					rID, rB := mp2.AllocFrames(1, 1)
+					br.Build(&cfgCS, rB, []node.Sep{
+						{Key: []byte("b/"), Ptr: l1},
+						{Key: []byte("f/"), Ptr: l2},
+						{Key: []byte("y/"), Ptr: l3},
+					}, l0)
+					// Corrupt SepHeads[1] ("f/\x00\x00" -> "d/\x00\x00") on a Checksums:true config!
+					// Get("c/1") routes via SepHeads ("b/" < "c/1" < "d/") to child 1 (l1),
+					// while SepAt reports ["b/", "f/"), which would falsely claim "e/1" (actually routed to l2!) is absent!
+					binary.LittleEndian.PutUint32(rB[20+4:], binary.BigEndian.Uint32([]byte{'d', '/', 0, 0}))
+					mp2.commitAll()
+
+					rd2 := NewReader(cfgCS, lf, br, rID, mp2)
+					if v, ok, err := rd2.Get([]byte("c/1")); err != nil || !ok || string(v) != "v:c/1" {
+						t.Fatalf("corrupt SepHeads Get(c/1) = (%q, %v, %v)", v, ok, err)
+					}
+					if v, ok, err := rd2.Get([]byte("e/1")); err != nil || !ok || string(v) != "v:e/1" {
+						t.Fatalf("corrupt SepHeads Get(e/1) = (%q, %v, %v), want v:e/1 (disarmed hint)", v, ok, err)
+					}
+					cur2 := rd2.Cursor()
+					if !cur2.SeekGE([]byte("c/1")) {
+						t.Fatalf("corrupt SepHeads SeekGE(c/1): %v", cur2.Err())
+					}
+					if cur2.SeekGE([]byte("e/1")) || !errors.Is(cur2.Err(), ErrCorrupt) {
+						t.Fatalf("corrupt SepHeads Cursor SeekGE(e/1) = (valid=%v, key=%q, err=%v), want ErrCorrupt", cur2.Valid(), cur2.Key(), cur2.Err())
+					}
+					// Also test SepHeads[1] > hiP ("f/" -> "h/") with "e/2" present in l1 so
+					// SeekGE("d/1") stays in l1 ("e/2" >= "d/1") unless getHead4At(heads, childIdx) != hiP fires:
+					l1Hi := mkLeaf2("c/1", "e/2")
+					rHiID, rHiB := mp2.AllocFrames(1, 1)
+					br.Build(&cfgCS, rHiB, []node.Sep{
+						{Key: []byte("b/"), Ptr: l1Hi},
+						{Key: []byte("f/"), Ptr: l2},
+						{Key: []byte("y/"), Ptr: l3},
+					}, l0)
+					binary.LittleEndian.PutUint32(rHiB[20+4:], binary.BigEndian.Uint32([]byte{'h', '/', 0, 0}))
+					mp2.commitAll()
+					cur3 := NewReader(cfgCS, lf, br, rHiID, mp2).Cursor()
+					if !cur3.SeekGE([]byte("c/1")) {
+						t.Fatalf("corrupt SepHeads>hiP SeekGE(c/1): %v", cur3.Err())
+					}
+					if cur3.SeekGE([]byte("d/1")) || !errors.Is(cur3.Err(), ErrCorrupt) {
+						t.Fatalf("corrupt SepHeads>hiP Cursor SeekGE(d/1) = (valid=%v, key=%q, err=%v), want ErrCorrupt", cur3.Valid(), cur3.Key(), cur3.Err())
+					}
+				}
+			}
+		})
+	}
 }

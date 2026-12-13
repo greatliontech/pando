@@ -91,7 +91,6 @@ func readEverything(c *Config, page, side []byte) {
 			}
 			for _, k := range probes {
 				bb.BufferRead(c, page, k)
-				bb.BufferReadFence(c, page, k)
 				bb.BufferLowerBound(c, page, n, k, nil)
 				bb.CanSpill(c, page, side, Msg{Op: 1, Key: k, Val: []byte("v")})
 			}

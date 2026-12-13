@@ -83,6 +83,77 @@ func (t *Tree) ReachRecordsContext(ctx context.Context, page func(head node.Unit
 	return t.visitRecords(ctx, false, page, run, leaf, unreadable)
 }
 
+// ReachDedupContext walks and verifies every reachable node frame, sidecar
+// frame, overflow extent run, and optional leaf payload under fail-closed
+// all-or-nothing semantics, skipping already-completed immutable COW subtrees
+// via skipSubtree and recording completed subtrees via doneSubtree.
+//
+// Unlike ReachRecords and ScrubRecords, ReachDedupContext accepts no
+// unreadable continuation hook: any node, sidecar, extent-run, leaf,
+// structural, depth, or cancellation error aborts the walk immediately without
+// calling doneSubtree on the failing node or any of its ancestors.
+func (t *Tree) ReachDedupContext(
+	ctx context.Context,
+	page func(head node.UnitID, units int) error,
+	run func(head node.UnitID, units int) error,
+	leaf func(id node.UnitID, b []byte) error,
+	skipSubtree func(node.UnitID) bool,
+	doneSubtree func(node.UnitID),
+) error {
+	if ctx != nil && ctx.Done() == nil {
+		ctx = nil
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	if t.root == 0 {
+		return nil
+	}
+	var runErr error
+	vf := visitFuncs{
+		leafErr:     leaf,
+		runErr:      &runErr,
+		failFast:    true,
+		ctx:         ctx,
+		skipSubtree: skipSubtree,
+		doneSubtree: doneSubtree,
+	}
+	if page != nil {
+		vf.verdict = func(id node.UnitID, _ []byte) error { return page(id, t.runUnits) }
+	} else {
+		vf.verdict = noopVerdict
+	}
+	if run != nil {
+		vf.keyExt = func(ke node.KeyExtentRef) {
+			if runErr != nil {
+				return
+			}
+			if ctx != nil {
+				if err := ctx.Err(); err != nil {
+					runErr = err
+					return
+				}
+			}
+			runErr = run(ke.Page, t.keyExtRunUnits(ke))
+		}
+		vf.valExt = func(ve node.ExtentRef) {
+			if runErr != nil {
+				return
+			}
+			if ctx != nil {
+				if err := ctx.Err(); err != nil {
+					runErr = err
+					return
+				}
+			}
+			runErr = run(ve.Page, node.ExtentRunUnits(ve.Len))
+		}
+	}
+	return t.visit(t.root, 0, &vf)
+}
+
 // ScrubRecords is ReachRecords with full layout structural validation
 // enabled on every accepted node and sidecar frame (REQ-maint-scrub).
 func (t *Tree) ScrubRecords(page func(head node.UnitID, units int) error, run func(head node.UnitID, units int), leaf func(id node.UnitID, b []byte), unreadable func(id node.UnitID, err error) bool) error {
@@ -108,31 +179,36 @@ func (t *Tree) visitRecords(ctx context.Context, validate bool, page func(head n
 		return nil
 	}
 	vf := visitFuncs{
-		verdict:    func(id node.UnitID, _ []byte) error { return page(id, t.runUnits) },
+		verdict:    noopVerdict,
 		leafPage:   leaf,
 		unreadable: unreadable,
 		validate:   validate,
 		ctx:        ctx,
 	}
-	if ctx == nil {
-		vf.keyExt = func(ke node.KeyExtentRef) {
-			run(ke.Page, t.keyExtRunUnits(ke))
-		}
-		vf.valExt = func(ve node.ExtentRef) {
-			run(ve.Page, node.ExtentRunUnits(ve.Len))
-		}
-	} else {
-		vf.keyExt = func(ke node.KeyExtentRef) {
-			if ctx.Err() != nil {
-				return
+	if page != nil {
+		vf.verdict = func(id node.UnitID, _ []byte) error { return page(id, t.runUnits) }
+	}
+	if run != nil {
+		if ctx == nil {
+			vf.keyExt = func(ke node.KeyExtentRef) {
+				run(ke.Page, t.keyExtRunUnits(ke))
 			}
-			run(ke.Page, t.keyExtRunUnits(ke))
-		}
-		vf.valExt = func(ve node.ExtentRef) {
-			if ctx.Err() != nil {
-				return
+			vf.valExt = func(ve node.ExtentRef) {
+				run(ve.Page, node.ExtentRunUnits(ve.Len))
 			}
-			run(ve.Page, node.ExtentRunUnits(ve.Len))
+		} else {
+			vf.keyExt = func(ke node.KeyExtentRef) {
+				if ctx.Err() != nil {
+					return
+				}
+				run(ke.Page, t.keyExtRunUnits(ke))
+			}
+			vf.valExt = func(ve node.ExtentRef) {
+				if ctx.Err() != nil {
+					return
+				}
+				run(ve.Page, node.ExtentRunUnits(ve.Len))
+			}
 		}
 	}
 	return t.visit(t.root, 0, &vf)

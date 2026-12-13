@@ -98,6 +98,8 @@ type Tree struct {
 	chainScratch []node.ChainPage // sidecar-chain read scratch
 	jbufs        [][]byte         // judged-frame copies, one per walk depth (judgedPage)
 	sbuf         []byte           // the judged sidecar copy under a judging walk
+	sbufs        [][]byte         // per-hop judged sidecar copies for single-pass chain adoption
+	putScratch   []byte           // top-level Put/Delete caller-slice aliasing staging buffer
 	extHeadBuf   []byte           // judged overflow-head copy for relocation
 	extBodyBuf   []byte           // judged overflow-body copy for relocation
 	tcFn         node.TailCompare // cached t.tc method value (0-alloc comparator argument)
@@ -125,32 +127,30 @@ type Tree struct {
 	// nothing and falls through to a full descent. Correlated point
 	// reads (a DNS query's ancestor walk) skip most descents this way;
 	// the generation guard kills the hint on any mutation.
-	hintID      node.UnitID
-	hintGen     uint64
-	hintMiss    uint8 // consecutive probe misses; the probe disarms at the cap
-	hintEpoch   uint8
-	hintLoEpoch uint8
-	hintHiEpoch uint8
+	hintID    node.UnitID
+	hintGen   uint64
+	hintMiss  uint8 // consecutive probe misses; the probe disarms at the cap
+	hintEpoch uint8
+	hintDepth uint8
 
 	// The routing-fence containment upgrade: the hinted leaf's exact
 	// half-open routing interval [hintLo, hintHi) captured during the
-	// first descent as (hintLoID, hintLoIdx) / (hintHiID, hintHiIdx) —
+	// first descent as a root-to-leaf value stack (hintStack / hintExtra) —
 	// plain value IDs with zero borrowed page pointers or GC write
 	// barriers — and materialized lazily on the first hintProbe (zero
-	// SepAt cost on uncorrelated descents). Within [hintLo, hintHi) the
-	// leaf owns the entire key range — including leaf-edge gaps — so
-	// absence proves tree-wide absence immediately without descending,
-	// and probes outside [hintLo, hintHi) skip the leaf search altogether.
-	// Disarmed if either bounding separator is an overflow form
-	// (KeyExt != nil) or fails SepAt.
+	// SepAt cost on uncorrelated descents) with full top-down ancestor
+	// containment validation. Within [hintLo, hintHi) the leaf owns the
+	// entire key range — including leaf-edge gaps — so absence proves
+	// tree-wide absence immediately without descending, and probes outside
+	// [hintLo, hintHi) skip the leaf search altogether. Disarmed if any
+	// bounding separator is an overflow form (KeyExt != nil) or fails
+	// validation.
 	hintBounds     bool
 	hintHasLo      bool
 	hintHasHi      bool
 	hintFenceState uint8
-	hintLoIdx      int32
-	hintHiIdx      int32
-	hintLoID       node.UnitID
-	hintHiID       node.UnitID
+	hintStack      [8]hintLevel
+	hintExtra      []hintLevel
 	hintLo, hintHi []byte
 	quiescentGen   uint64 // matches gen on read-only views when root quiescence is cached
 	quiescent      bool
@@ -213,6 +213,7 @@ type Tree struct {
 	splitCfg node.Config
 
 	rl                rangeLeafScratch
+	rm                rangeMsgScratch
 	rangeLeafSink     func(k, v []byte, ke *node.KeyExtentRef, ve *node.ExtentRef)
 	rbLevels          []*rangeBranchLevel
 	rbCur             *rangeBranchLevel
@@ -256,10 +257,11 @@ type Tree struct {
 	reloKidSink func(node.UnitID)
 	reloLookup  func(node.UnitID) (node.UnitID, bool)
 
-	dirty      bool // root changed by this transaction
-	scDirty    bool // sc, chainScratch, or judgedIDs may hold slices since ReleasePages
-	writeDirty bool // write-only scratch may hold slices since ReleasePages
-	encDirty   bool // tree ran under Encrypted since ReleasePages
+	dirty        bool // root changed by this transaction
+	scDirty      bool // sc, chainScratch, or judgedIDs may hold slices since ReleasePages
+	writeDirty   bool // write-only scratch may hold slices since ReleasePages
+	encDirty     bool // tree ran under Encrypted since ReleasePages
+	justVerified bool // current visit verdict frame was just digest-checked cold by Frame
 }
 
 // NewReader opens a read view of a tree.
@@ -308,13 +310,20 @@ const (
 	hintFenceDisarmed
 )
 
+type hintLevel struct {
+	id    node.UnitID
+	idx   int32 // DescendIdx separator index (-1 = Ptr0; child ordinal is idx+1)
+	epoch uint8
+}
+
 func (t *Tree) clearHint() {
 	t.hintID = 0
-	t.hintEpoch, t.hintLoEpoch, t.hintHiEpoch = 0, 0, 0
+	t.hintEpoch = 0
+	t.hintDepth = 0
+	t.hintExtra = t.hintExtra[:0]
 	t.hintBounds = false
 	t.hintHasLo, t.hintHasHi = false, false
 	t.hintFenceState = hintFenceNone
-	t.hintLoID, t.hintHiID = 0, 0
 }
 
 // ResetReaderBound is ResetReader when cfg already carries LeafType,
@@ -327,6 +336,10 @@ func (t *Tree) ResetReaderBound(cfg node.Config, leaf Leaf, branch Branch, bb Bu
 	if bb != nil {
 		t.scDirty = true
 	}
+	if cfg.Encrypted {
+		t.encDirty = true
+	}
+	t.justVerified = false
 	t.r, t.w = r, nil
 	t.runUnits = cfg.FrameUnits()
 	if t.sinkOwner != t {
@@ -398,6 +411,8 @@ func (t *Tree) ReleasePages() {
 		t.releaseEncryptedPages()
 		t.encDirty = false
 	}
+	t.justVerified = false
+	t.hintExtra = t.hintExtra[:0]
 	t.r, t.w = nil, nil
 }
 
@@ -436,6 +451,8 @@ func (t *Tree) releaseWritePages() {
 		lv.arena = lv.arena[:0]
 	}
 	t.rbCur = nil
+	t.rm.reset()
+	t.putScratch = t.putScratch[:0]
 	t.rangeSurvivors = t.rangeSurvivors[:0]
 	t.survivorErr = nil
 	t.frameRefErr = nil
@@ -447,12 +464,43 @@ func (t *Tree) releaseWritePages() {
 }
 
 func (t *Tree) releaseEncryptedPages() {
+	t.sc.ScrubPlaintext()
+	clear(t.kb[:cap(t.kb)])
+	t.kb = t.kb[:0]
+	clear(t.hintLo[:cap(t.hintLo)])
+	t.hintLo = t.hintLo[:0]
+	clear(t.hintHi[:cap(t.hintHi)])
+	t.hintHi = t.hintHi[:0]
+	clear(t.wcLastKey[:cap(t.wcLastKey)])
+	t.wcLastKey = t.wcLastKey[:0]
+	for i := range t.sepBuf {
+		clear(t.sepBuf[i][:cap(t.sepBuf[i])])
+		t.sepBuf[i] = t.sepBuf[i][:0]
+	}
+	for _, df := range t.drainStack {
+		clear(df.blob[:cap(df.blob)])
+		df.blob = df.blob[:0]
+	}
+	clear(t.rl.arena[:cap(t.rl.arena)])
+	t.rl.arena = t.rl.arena[:0]
+	for _, lv := range t.rbLevels {
+		clear(lv.arena[:cap(lv.arena)])
+		lv.arena = lv.arena[:0]
+	}
 	for i := range t.jbufs {
 		clear(t.jbufs[i][:cap(t.jbufs[i])])
 		t.jbufs[i] = t.jbufs[i][:0]
 	}
 	clear(t.sbuf[:cap(t.sbuf)])
 	t.sbuf = t.sbuf[:0]
+	for i := range t.sbufs {
+		clear(t.sbufs[i][:cap(t.sbufs[i])])
+		t.sbufs[i] = t.sbufs[i][:0]
+	}
+	clear(t.putScratch[:cap(t.putScratch)])
+	t.putScratch = t.putScratch[:0]
+	clear(t.rm.arena[:cap(t.rm.arena)])
+	t.rm.arena = t.rm.arena[:0]
 	clear(t.extHeadBuf[:cap(t.extHeadBuf)])
 	t.extHeadBuf = t.extHeadBuf[:0]
 	clear(t.extBodyBuf[:cap(t.extBodyBuf)])
@@ -761,6 +809,12 @@ func (t *Tree) ResetWriterBound(cfg node.Config, leaf Leaf, branch Branch, bb Bu
 	}
 }
 
+// FreshlyVerified reports whether the active visit verdict callback's frame
+// was just digest-verified cold by Frame during this visit step, allowing
+// ScrubFrame callers to avoid hashing the same cold frame twice while still
+// re-verifying every previously cached frame unconditionally.
+func (t *Tree) FreshlyVerified() bool { return t.justVerified }
+
 // Root is the tree's current root page (0 = empty tree).
 func (t *Tree) Root() node.UnitID { return t.root }
 
@@ -939,6 +993,18 @@ func (t *Tree) headPage(id node.UnitID) ([]byte, error) {
 	return b, nil
 }
 
+func (t *Tree) frameTrack(id node.UnitID, units int) ([]byte, bool, error) {
+	if ftr, ok := t.r.(frameTrackVerifiedReader); ok {
+		b, fresh, err := ftr.FrameTrackVerified(id, units)
+		if err != nil {
+			return nil, false, corruptRead(err)
+		}
+		return b, fresh, nil
+	}
+	b, err := t.frame(id, units)
+	return b, false, err
+}
+
 // nodePage is page plus this tree's two legal node types: the declared
 // branch layout above the leaf level, the declared leaf layout at it.
 // It reports which one the page is.
@@ -952,6 +1018,18 @@ func (t *Tree) nodePage(id node.UnitID) (b []byte, isLeaf bool, err error) {
 		return nil, false, t.errForeignNode(id, node.TypeOf(b))
 	}
 	return b, isLeaf, nil
+}
+
+func (t *Tree) nodePageTrack(id node.UnitID) (b []byte, fresh bool, isLeaf bool, err error) {
+	b, fresh, err = t.frameTrack(id, t.runUnits)
+	if err != nil {
+		return nil, false, false, err
+	}
+	isLeaf, ok := t.nodeKind(b)
+	if !ok {
+		return nil, false, false, t.errForeignNode(id, node.TypeOf(b))
+	}
+	return b, fresh, isLeaf, nil
 }
 
 // nodeKind types page b as this tree's leaf or its branch — the one
@@ -1001,7 +1079,7 @@ func (t *Tree) Get(key []byte) (val []byte, ok bool, err error) {
 	return t.getPlain(key)
 }
 
-func (t *Tree) recordHintLeaf(id, loID node.UnitID, loIdx int, hiID node.UnitID, hiIdx int, leafEpoch, loEpoch, hiEpoch uint8) {
+func (t *Tree) recordHintLeaf(id node.UnitID, leafEpoch uint8, stack []hintLevel, extra []hintLevel) {
 	t.hintEpoch = leafEpoch
 	if id == t.hintID && t.hintGen == t.gen {
 		t.hintMiss = 0
@@ -1014,8 +1092,13 @@ func (t *Tree) recordHintLeaf(id, loID node.UnitID, loIdx int, hiID node.UnitID,
 		}
 		t.hintID, t.hintGen, t.hintBounds = id, t.gen, false
 	}
-	t.hintLoID, t.hintLoIdx, t.hintLoEpoch = loID, int32(loIdx), loEpoch
-	t.hintHiID, t.hintHiIdx, t.hintHiEpoch = hiID, int32(hiIdx), hiEpoch
+	copy(t.hintStack[:], stack)
+	t.hintDepth = uint8(len(stack) + len(extra))
+	if len(extra) > 0 {
+		t.hintExtra = append(t.hintExtra[:0], extra...)
+	} else {
+		t.hintExtra = t.hintExtra[:0]
+	}
 	t.hintFenceState = hintFencePending
 }
 
@@ -1046,9 +1129,8 @@ func (t *Tree) getPlain(key []byte) (val []byte, ok bool, err error) {
 	}
 	id := t.root
 	curEpoch := t.rootMaxEpoch
-	var loID, hiID node.UnitID
-	var loEpoch, hiEpoch uint8
-	loIdx, hiIdx := -1, -1
+	var hstack [8]hintLevel
+	var hextra []hintLevel
 	for depth := 0; ; depth++ {
 		if depth > maxDepth {
 			return nil, false, fmt.Errorf("%w: descent exceeded depth %d", ErrCorrupt, maxDepth)
@@ -1066,7 +1148,7 @@ func (t *Tree) getPlain(key []byte) (val []byte, ok bool, err error) {
 		}
 		if isLeaf {
 			if depth > 0 {
-				t.recordHintLeaf(id, loID, loIdx, hiID, hiIdx, curEpoch, loEpoch, hiEpoch)
+				t.recordHintLeaf(id, curEpoch, hstack[:min(depth, len(hstack))], hextra)
 			}
 			if t.w != nil {
 				t.hasReadEpoch, t.readMaxEpoch = curEpoch < 2, curEpoch
@@ -1106,11 +1188,10 @@ func (t *Tree) getPlain(key []byte) (val []byte, ok bool, err error) {
 		if err := t.checkTC(); err != nil {
 			return nil, false, err
 		}
-		if i >= 0 {
-			loID, loIdx, loEpoch = id, i, curEpoch
-		}
-		if i+1 < node.Count(b) {
-			hiID, hiIdx, hiEpoch = id, i+1, curEpoch
+		if depth < len(hstack) {
+			hstack[depth] = hintLevel{id: id, idx: int32(i), epoch: curEpoch}
+		} else {
+			hextra = append(hextra, hintLevel{id: id, idx: int32(i), epoch: curEpoch})
 		}
 		id = next
 	}
@@ -1145,10 +1226,10 @@ func (t *Tree) getQuiescent(key []byte) (val []byte, ok bool, err error) {
 // quiescent root or quiescent sub-branch). Keeping getPlain's own loop flat
 // avoids adding a non-inlined wrapper frame to every unbuffered point lookup.
 func (t *Tree) getPlainFrom(id node.UnitID, firstB []byte, firstIsLeaf bool, startDepth int, startEpoch uint8, key []byte, armHint bool) (val []byte, ok bool, err error) {
+	armHint = armHint && startDepth == 0
 	curEpoch := startEpoch
-	var loID, hiID node.UnitID
-	var loEpoch, hiEpoch uint8
-	loIdx, hiIdx := -1, -1
+	var hstack [8]hintLevel
+	var hextra []hintLevel
 	for depth := startDepth; ; depth++ {
 		if depth > maxDepth {
 			return nil, false, fmt.Errorf("%w: descent exceeded depth %d", ErrCorrupt, maxDepth)
@@ -1176,7 +1257,7 @@ func (t *Tree) getPlainFrom(id node.UnitID, firstB []byte, firstIsLeaf bool, sta
 		}
 		if isLeaf {
 			if armHint && depth > 0 {
-				t.recordHintLeaf(id, loID, loIdx, hiID, hiIdx, curEpoch, loEpoch, hiEpoch)
+				t.recordHintLeaf(id, curEpoch, hstack[:min(depth, len(hstack))], hextra)
 			}
 			if t.w != nil {
 				t.hasReadEpoch, t.readMaxEpoch = curEpoch < 2, curEpoch
@@ -1217,88 +1298,186 @@ func (t *Tree) getPlainFrom(id node.UnitID, firstB []byte, firstIsLeaf bool, sta
 			return nil, false, err
 		}
 		if armHint {
-			if i >= 0 {
-				loID, loIdx, loEpoch = id, i, curEpoch
-			}
-			if i+1 < node.Count(b) {
-				hiID, hiIdx, hiEpoch = id, i+1, curEpoch
+			if depth < len(hstack) {
+				hstack[depth] = hintLevel{id: id, idx: int32(i), epoch: curEpoch}
+			} else {
+				hextra = append(hextra, hintLevel{id: id, idx: int32(i), epoch: curEpoch})
 			}
 		}
 		id = next
 	}
 }
 
-// loadRoutingFence materializes a leaf's exact half-open routing interval
-// [lo, hi) from the lowest enclosing branch separators recorded during
-// descent. An overflow bounding separator (KeyExt != nil) or a SepAt
-// verdict disarms the fence cleanly (ok == false).
-func (t *Tree) loadRoutingFence(loPage []byte, loIdx int, hiPage []byte, hiIdx int, loDst, hiDst []byte) (lo []byte, hasLo bool, hi []byte, hasHi bool, ok bool) {
-	lo, hi = loDst[:0], hiDst[:0]
-	if loPage != nil {
-		s, err := t.branch.SepAt(&t.cfg, loPage, loIdx, &t.kb)
-		if err != nil || s.KeyExt != nil {
-			return lo, false, hi, false, false
+// stepRoutingFence validates one branch level (page b routed to childIdx in
+// [0, SepCount(b)]) against the incoming ancestor interval [lo, hi), returning
+// the tightened interval. It verifies non-empty inline bounding separators,
+// nested ancestor containment (newLo >= lo, newLo < hi, newHi > outLo,
+// newHi < hi), and binary-search pivot ordering along the decision path to
+// childIdx so every key in [outLo, outHi) routes to childIdx on b. An overflow
+// separator whose resident T-byte prefix does not violate [lo, hi) returns
+// disarm=true with err=nil.
+func (t *Tree) stepRoutingFence(
+	id node.UnitID,
+	b []byte,
+	childIdx int,
+	lo []byte, hasLo bool,
+	hi []byte, hasHi bool,
+) ([]byte, bool, []byte, bool, bool, error) {
+	nsep := t.branch.SepCount(&t.cfg, b)
+	if childIdx < 0 || childIdx > nsep {
+		return lo, false, hi, false, false, errCorruptSeekOrder
+	}
+	if nsep == 0 {
+		if err := t.branch.Validate(&t.cfg, b); err != nil {
+			return lo, false, hi, false, false, t.verdict(id, err)
 		}
-		lo = append(lo, s.Key...)
+		return lo, hasLo, hi, hasHi, false, nil
+	}
+	if childIdx > 0 {
+		s, err := t.branch.SepAt(&t.cfg, b, childIdx-1, &t.kb)
+		if err != nil {
+			return lo, false, hi, false, false, t.verdict(id, err)
+		}
+		if s.KeyExt != nil {
+			if hasLo {
+				if _, ok := node.OvfSepMustBeGreater(s.Key, lo); !ok {
+					return lo, false, hi, false, false, errCorruptSeekOrder
+				}
+			}
+			if hasHi {
+				if _, ok := node.OvfSepMustBeLess(s.Key, hi); !ok {
+					return lo, false, hi, false, false, errCorruptSeekOrder
+				}
+			}
+			return lo, false, hi, false, true, nil
+		}
+		if len(s.Key) == 0 ||
+			(hasLo && bytes.Compare(s.Key, lo) < 0) ||
+			(hasHi && bytes.Compare(s.Key, hi) >= 0) {
+			return lo, false, hi, false, false, errCorruptSeekOrder
+		}
+		lo = append(lo[:0], s.Key...)
 		hasLo = true
 	}
-	if hiPage != nil {
-		s, err := t.branch.SepAt(&t.cfg, hiPage, hiIdx, &t.kb)
-		if err != nil || s.KeyExt != nil {
-			return lo, false, hi, false, false
+	if childIdx < nsep {
+		s, err := t.branch.SepAt(&t.cfg, b, childIdx, &t.kb)
+		if err != nil {
+			return lo, false, hi, false, false, t.verdict(id, err)
 		}
-		hi = append(hi, s.Key...)
+		if s.KeyExt != nil {
+			if hasLo {
+				if _, ok := node.OvfSepMustBeGreater(s.Key, lo); !ok {
+					return lo, false, hi, false, false, errCorruptSeekOrder
+				}
+			}
+			if hasHi {
+				if _, ok := node.OvfSepMustBeLess(s.Key, hi); !ok {
+					return lo, false, hi, false, false, errCorruptSeekOrder
+				}
+			}
+			return lo, false, hi, false, true, nil
+		}
+		if len(s.Key) == 0 ||
+			(hasLo && bytes.Compare(s.Key, lo) <= 0) ||
+			(hasHi && bytes.Compare(s.Key, hi) >= 0) {
+			return lo, false, hi, false, false, errCorruptSeekOrder
+		}
+		hi = append(hi[:0], s.Key...)
 		hasHi = true
 	}
-	return lo, hasLo, hi, hasHi, true
+	if t.cfg.BranchType == node.PageBranchSegBase {
+		disarm, err := node.VerifySegregatedChildFence(&t.cfg, b, childIdx, lo, hi)
+		if err != nil {
+			return lo, false, hi, false, false, t.verdict(id, err)
+		}
+		return lo, hasLo, hi, hasHi, disarm, nil
+	}
+	for bLo, bHi := 0, nsep-1; bLo <= bHi; {
+		m := int(uint(bLo+bHi) >> 1)
+		if m < childIdx {
+			if m < childIdx-1 {
+				ms, err := t.branch.SepAt(&t.cfg, b, m, &t.kb)
+				if err != nil {
+					return lo, false, hi, false, false, t.verdict(id, err)
+				}
+				if ms.KeyExt != nil {
+					disarm, ok := node.OvfSepMustBeLess(ms.Key, lo)
+					if !ok {
+						return lo, false, hi, false, false, errCorruptSeekOrder
+					}
+					if disarm {
+						return lo, false, hi, false, true, nil
+					}
+				} else if len(ms.Key) == 0 || bytes.Compare(ms.Key, lo) >= 0 {
+					return lo, false, hi, false, false, errCorruptSeekOrder
+				}
+			}
+			bLo = m + 1
+		} else {
+			if m > childIdx {
+				ms, err := t.branch.SepAt(&t.cfg, b, m, &t.kb)
+				if err != nil {
+					return lo, false, hi, false, false, t.verdict(id, err)
+				}
+				if ms.KeyExt != nil {
+					disarm, ok := node.OvfSepMustBeGreater(ms.Key, hi)
+					if !ok {
+						return lo, false, hi, false, false, errCorruptSeekOrder
+					}
+					if disarm {
+						return lo, false, hi, false, true, nil
+					}
+				} else if len(ms.Key) == 0 || bytes.Compare(hi, ms.Key) >= 0 {
+					return lo, false, hi, false, false, errCorruptSeekOrder
+				}
+			}
+			bHi = m - 1
+		}
+	}
+	return lo, hasLo, hi, hasHi, false, nil
 }
 
-// loadHintFence materializes the hinted leaf's exact routing fence [hintLo, hintHi)
-// from the branch page IDs recorded during its first descent.
+// loadHintFence materializes and validates the hinted leaf's exact routing
+// fence [hintLo, hintHi) top-down across the root-to-leaf branch path recorded
+// during its first descent.
 func (t *Tree) loadHintFence() {
-	var loPage, hiPage []byte
-	var err error
-	if t.hintLoID != 0 {
+	n := int(t.hintDepth)
+	if n <= 0 {
+		t.hintBounds = false
+		t.hintFenceState = hintFenceDisarmed
+		return
+	}
+	lo, hi := t.hintLo[:0], t.hintHi[:0]
+	hasLo, hasHi := false, false
+	for d := 0; d < n; d++ {
+		var hl hintLevel
+		if d < len(t.hintStack) {
+			hl = t.hintStack[d]
+		} else {
+			hl = t.hintExtra[d-len(t.hintStack)]
+		}
 		if t.w != nil {
-			if _, err = t.stepFrameEpoch(t.hintLoID, t.hintLoEpoch); err != nil {
+			if _, err := t.stepFrameEpoch(hl.id, hl.epoch); err != nil {
 				t.hintBounds = false
 				t.hintFenceState = hintFenceDisarmed
 				return
 			}
 		}
-		loPage, err = t.typedPage(t.hintLoID, t.cfg.BranchType)
+		b, err := t.typedPage(hl.id, t.cfg.BranchType)
 		if err != nil {
 			t.hintBounds = false
 			t.hintFenceState = hintFenceDisarmed
 			return
 		}
-	}
-	if t.hintHiID != 0 {
-		if t.hintHiID == t.hintLoID {
-			hiPage = loPage
-		} else {
-			if t.w != nil {
-				if _, err = t.stepFrameEpoch(t.hintHiID, t.hintHiEpoch); err != nil {
-					t.hintBounds = false
-					t.hintFenceState = hintFenceDisarmed
-					return
-				}
-			}
-			hiPage, err = t.typedPage(t.hintHiID, t.cfg.BranchType)
-			if err != nil {
-				t.hintBounds = false
-				t.hintFenceState = hintFenceDisarmed
-				return
-			}
+		var disarm bool
+		lo, hasLo, hi, hasHi, disarm, err = t.stepRoutingFence(hl.id, b, int(hl.idx)+1, lo, hasLo, hi, hasHi)
+		if err != nil || disarm {
+			t.hintBounds = false
+			t.hintFenceState = hintFenceDisarmed
+			return
 		}
 	}
-	var ok bool
-	t.hintLo, t.hintHasLo, t.hintHi, t.hintHasHi, ok = t.loadRoutingFence(loPage, int(t.hintLoIdx), hiPage, int(t.hintHiIdx), t.hintLo, t.hintHi)
-	if !ok {
-		t.hintBounds = false
-		t.hintFenceState = hintFenceDisarmed
-		return
-	}
+	t.hintLo, t.hintHasLo, t.hintHi, t.hintHasHi = lo, hasLo, hi, hasHi
 	t.hintBounds = true
 	t.hintFenceState = hintFenceNone
 }

@@ -670,9 +670,9 @@ func checkBufferedRuns(t rapid.TB, cfg *Config, page []byte, chain []ChainPage, 
 				t.Fatalf("fence excludes buffered key %x", k)
 			}
 		}
-		got, ok, fenceSkipped, err := bb.BufferReadFence(cfg, page, want.Key)
-		if err != nil || fenceSkipped {
-			t.Fatalf("BufferReadFence(%x) = (skipped=%v, err=%v), want (false, nil)", want.Key, fenceSkipped, err)
+		got, ok, err := bb.BufferRead(cfg, page, want.Key)
+		if err != nil {
+			t.Fatalf("BufferRead(%x) = %v", want.Key, err)
 		}
 		for _, p := range chain {
 			if ok {
@@ -1324,8 +1324,6 @@ func FuzzBufferedDualPageAndSidecarChainUntrustedBytes(f *testing.F) {
 		}
 		_, _, err = bb.BufferRead(cfg, page, []byte("k/0010/00000001"))
 		checkErr("BufferRead", err)
-		_, _, _, err = bb.BufferReadFence(cfg, page, []byte("k/0010/00000001"))
-		checkErr("BufferReadFence", err)
 		_, err = bb.BufferLowerBound(cfg, page, cnt, []byte("k/0010/00000001"), nil)
 		checkErr("BufferLowerBound", err)
 		_, err = bb.CanSpill(cfg, page, s1, Msg{Op: 1, Key: []byte("k/0010/00000001"), Val: []byte("v")})
@@ -1615,7 +1613,7 @@ func TestSpecializedNodePathsAndGuards(t *testing.T) {
 		}
 	})
 
-	t.Run("ArmSidecar-CanSpill-BufferReadFence-BufferLowerBound-and-negative-controls", func(t *testing.T) {
+	t.Run("ArmSidecar-CanSpill-BufferRead-BufferLowerBound-and-negative-controls", func(t *testing.T) {
 		cfg := &Config{PageSize: 4096, SuffixWidth: 8, BufferFence: true, SpillDepth: 2, Checksums: true}
 		bb := BranchBuffered{}
 		page := make([]byte, cfg.PageSize)
@@ -1626,9 +1624,21 @@ func TestSpecializedNodePathsAndGuards(t *testing.T) {
 		if bb.Build(cfg, page, seps, 1) != len(seps) {
 			t.Fatal("Build failed")
 		}
+		checkFenceSkip := func(p []byte, k []byte) bool {
+			t.Helper()
+			g, ok, err := bufWindow(cfg, p)
+			if !ok || err != nil || !g.fenced {
+				t.Fatalf("bufWindow: ok=%v fenced=%v err=%v", ok, g.fenced, err)
+			}
+			skip, ok := fenceSkip(p, g.fenceOff(), k)
+			if !ok {
+				t.Fatalf("fenceSkip(%q) malformed", k)
+			}
+			return skip
+		}
 		// Unarmed fence never skips.
-		if _, found, skipped, err := bb.BufferReadFence(cfg, page, []byte("a/00/00000005")); err != nil || found || skipped {
-			t.Fatalf("unarmed BufferReadFence = (found=%v, skipped=%v, err=%v)", found, skipped, err)
+		if _, found, err := bb.BufferRead(cfg, page, []byte("a/00/00000005")); err != nil || found || checkFenceSkip(page, []byte("a/00/00000005")) {
+			t.Fatalf("unarmed BufferRead = (found=%v, err=%v)", found, err)
 		}
 		var sc Scratch
 		emptySide := newEmptySidecar(cfg)
@@ -1681,8 +1691,8 @@ func TestSpecializedNodePathsAndGuards(t *testing.T) {
 		if string(minB[:]) != "00000001" || string(maxB[:]) != "00000007" {
 			t.Fatalf("minClone post-ArmSidecar SuffixBounds = (%q, %q), want (00000001, 00000007)", minB, maxB)
 		}
-		if _, found, skipped, err := bb.BufferReadFence(cfg, minClone, []byte("b/05/00000002")); err != nil || found || skipped {
-			t.Fatalf("minClone fence after ArmSidecar min-widen = (found=%v, skipped=%v, err=%v), want skipped=false", found, skipped, err)
+		if _, found, err := bb.BufferRead(cfg, minClone, []byte("b/05/00000002")); err != nil || found || checkFenceSkip(minClone, []byte("b/05/00000002")) {
+			t.Fatalf("minClone fence after ArmSidecar min-widen = (found=%v, err=%v)", found, err)
 		}
 
 		trigger := Msg{Op: 1, Key: []byte("w/25/00000099"), Val: []byte("v25")}
@@ -1700,17 +1710,17 @@ func TestSpecializedNodePathsAndGuards(t *testing.T) {
 			t.Fatalf("post-ArmSidecar side Validate: %v", err)
 		}
 		// Fence stayed armed, widened its max bound over trigger ("w/25/..."), and covers spilled messages ("m/12/...".."m/18/...").
-		if _, found, skipped, err := bb.BufferReadFence(cfg, page, []byte("a/00/00000000")); err != nil || found || !skipped {
-			t.Fatalf("below-min BufferReadFence = (found=%v, skipped=%v, err=%v), want skipped=true", found, skipped, err)
+		if _, found, err := bb.BufferRead(cfg, page, []byte("a/00/00000000")); err != nil || found || !checkFenceSkip(page, []byte("a/00/00000000")) {
+			t.Fatalf("below-min BufferRead = (found=%v, err=%v), want fence skip", found, err)
 		}
-		if _, found, skipped, err := bb.BufferReadFence(cfg, page, []byte("z/99/00000000")); err != nil || found || !skipped {
-			t.Fatalf("above-max BufferReadFence = (found=%v, skipped=%v, err=%v), want skipped=true", found, skipped, err)
+		if _, found, err := bb.BufferRead(cfg, page, []byte("z/99/00000000")); err != nil || found || !checkFenceSkip(page, []byte("z/99/00000000")) {
+			t.Fatalf("above-max BufferRead = (found=%v, err=%v), want fence skip", found, err)
 		}
-		if _, found, skipped, err := bb.BufferReadFence(cfg, page, []byte("u/00/00000050")); err != nil || found || skipped {
-			t.Fatalf("max-widened band BufferReadFence = (found=%v, skipped=%v, err=%v), want skipped=false", found, skipped, err)
+		if _, found, err := bb.BufferRead(cfg, page, []byte("u/00/00000050")); err != nil || found || checkFenceSkip(page, []byte("u/00/00000050")) {
+			t.Fatalf("max-widened band BufferRead = (found=%v, err=%v), want fence in-band", found, err)
 		}
-		if _, found, skipped, err := bb.BufferReadFence(cfg, page, []byte("m/12/00000004")); err != nil || found || skipped {
-			t.Fatalf("spilled-key BufferReadFence = (found=%v, skipped=%v, err=%v), want (false, false, nil)", found, skipped, err)
+		if _, found, err := bb.BufferRead(cfg, page, []byte("m/12/00000004")); err != nil || found || checkFenceSkip(page, []byte("m/12/00000004")) {
+			t.Fatalf("spilled-key BufferRead = (found=%v, err=%v), want (false, nil)", found, err)
 		}
 		if sm, sfound, err := SidecarRead(cfg, emptySide, []byte("m/12/00000004")); err != nil || !sfound || string(sm.Val) != "newer" {
 			t.Fatalf("SidecarRead spilled duplicate = (%+v, %v, %v), want newer", sm, sfound, err)
@@ -1870,8 +1880,8 @@ func TestSpecializedNodePathsAndGuards(t *testing.T) {
 		if err := bb.Validate(cfg, apPage); err != nil {
 			t.Fatalf("aliased AppendMessage Validate: %v", err)
 		}
-		if got, found, skipped, err := bb.BufferReadFence(cfg, apPage, []byte(kStr)); err != nil || !found || skipped || string(got.Val) != vStr {
-			t.Fatalf("aliased AppendMessage BufferReadFence = (%+v, found=%v, skipped=%v, err=%v)", got, found, skipped, err)
+		if got, found, err := bb.BufferRead(cfg, apPage, []byte(kStr)); err != nil || !found || string(got.Val) != vStr {
+			t.Fatalf("aliased AppendMessage BufferRead = (%+v, found=%v, err=%v)", got, found, err)
 		}
 		apMin, apMax := SuffixBounds(cfg, apPage)
 		if string(apMin[:]) != "00000001" || string(apMax[:]) != "00000005" {
@@ -1908,8 +1918,8 @@ func TestSpecializedNodePathsAndGuards(t *testing.T) {
 		if err := ValidateSidecar(cfg, side); err != nil {
 			t.Fatalf("aliased ArmSidecar side Validate: %v", err)
 		}
-		if got, found, skipped, err := bb.BufferReadFence(cfg, apPage, []byte(akStr)); err != nil || !found || skipped || string(got.Val) != avStr {
-			t.Fatalf("aliased ArmSidecar BufferReadFence = (%+v, found=%v, skipped=%v, err=%v)", got, found, skipped, err)
+		if got, found, err := bb.BufferRead(cfg, apPage, []byte(akStr)); err != nil || !found || string(got.Val) != avStr {
+			t.Fatalf("aliased ArmSidecar BufferRead = (%+v, found=%v, err=%v)", got, found, err)
 		}
 		armMin, armMax := SuffixBounds(cfg, apPage)
 		if string(armMin[:]) != "00000000" || string(armMax[:]) != "00000005" {
@@ -1945,8 +1955,8 @@ func TestSpecializedNodePathsAndGuards(t *testing.T) {
 		if err := ValidateSidecar(cfg, side); err != nil {
 			t.Fatalf("aliased SpillMessage side Validate: %v", err)
 		}
-		if got, found, skipped, err := bb.BufferReadFence(cfg, apPage, []byte(skStr)); err != nil || !found || skipped || string(got.Val) != svStr {
-			t.Fatalf("aliased SpillMessage BufferReadFence = (%+v, found=%v, skipped=%v, err=%v)", got, found, skipped, err)
+		if got, found, err := bb.BufferRead(cfg, apPage, []byte(skStr)); err != nil || !found || string(got.Val) != svStr {
+			t.Fatalf("aliased SpillMessage BufferRead = (%+v, found=%v, err=%v)", got, found, err)
 		}
 		spMin, spMax := SuffixBounds(cfg, apPage)
 		if string(spMin[:]) != "00000000" || string(spMax[:]) != "00000099" {

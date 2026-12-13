@@ -1746,3 +1746,467 @@ func TestSweepRefusesAStructurallyRottenRoot(t *testing.T) {
 		t.Fatalf("after the sweep the rotten tree reads %v, want ErrCorrupt", err)
 	}
 }
+
+func TestCompactAndDefragFollowUpCheckpointPolicyAndPrecedence(t *testing.T) {
+	// 1. Single-process every-commit mode skips redundant follow-up Checkpoint:
+	// CompactStep and DefragStep advance commit Seq by at most 1 (the Update itself).
+	t.Run("every-commit-skips-noop-checkpoint", func(t *testing.T) {
+		db, _ := openTemp(t, Options{})
+		defer db.Close()
+		seedMaint(t, db, 1, 250)
+
+		var seqBefore uint64
+		_ = db.View(func(tx *Tx) error { seqBefore = tx.Seq(); return nil })
+		if _, err := db.CompactStep(context.Background(), 8); err != nil {
+			t.Fatal(err)
+		}
+		var seqAfterCompact uint64
+		_ = db.View(func(tx *Tx) error { seqAfterCompact = tx.Seq(); return nil })
+		if seqAfterCompact-seqBefore > 1 {
+			t.Fatalf("every-commit CompactStep advanced Seq by %d (%d -> %d), want <= 1",
+				seqAfterCompact-seqBefore, seqBefore, seqAfterCompact)
+		}
+
+		if _, err := db.DefragStep(context.Background(), 8); err != nil {
+			t.Fatal(err)
+		}
+		var seqAfterDefrag uint64
+		_ = db.View(func(tx *Tx) error { seqAfterDefrag = tx.Seq(); return nil })
+		if seqAfterDefrag-seqAfterCompact > 1 {
+			t.Fatalf("every-commit DefragStep advanced Seq by %d (%d -> %d), want <= 1",
+				seqAfterDefrag-seqAfterCompact, seqAfterCompact, seqAfterDefrag)
+		}
+	})
+
+	// 2. Anchored mode runs follow-up Checkpoint even when ReleaseOwed is false
+	// (e.g. DefragStep), making unanchored prior writes durable on disk immediately
+	// without relying on Close's final checkpoint.
+	t.Run("anchored-runs-followup-checkpoint", func(t *testing.T) {
+		db, path := openTemp(t, Options{Anchored: true})
+		defer db.Close()
+		oracle := seedMaint(t, db, 1, 250)
+		if err := db.Checkpoint(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Update(context.Background(), func(tx *Tx) error {
+			tr, err := tx.Tree("t0")
+			if err != nil {
+				return err
+			}
+			if err := tr.Put([]byte("anchored-k"), bytes.Repeat([]byte{'A'}, 200)); err != nil {
+				return err
+			}
+			oracle["t0"]["anchored-k"] = strings.Repeat("A", 200)
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.DefragStep(context.Background(), 16); err != nil {
+			t.Fatal(err)
+		}
+		// Copy raw on-disk bytes BEFORE db.Close() (simulating power loss right after DefragStep).
+		crashSnap, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		crashPath := filepath.Join(t.TempDir(), "crash.pando")
+		if err := os.WriteFile(crashPath, crashSnap, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		dbCrash, err := openOrCreate(crashPath, Options{ReadOnly: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer dbCrash.Close()
+		checkOracle(t, dbCrash, oracle)
+	})
+
+	// 3. Context cancellation occurring inside maintCompactHook (before followUpCheckpoint)
+	// returns context.Canceled even when follow-up Checkpoint is skipped, while ErrClosed wins.
+	t.Run("followup-context-and-closed-precedence", func(t *testing.T) {
+		db, _ := openTemp(t, Options{})
+		defer db.Close()
+		seedMaint(t, db, 1, 100)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		hook := func() { cancel() }
+		db.maintCompactHook.Store(&hook)
+		_, err := db.CompactStep(ctx, 4)
+		db.maintCompactHook.Store(nil)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("CompactStep with mid-step cancel = %v, want context.Canceled", err)
+		}
+
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.CompactStep(ctx, 4); !errors.Is(err, ErrClosed) {
+			t.Fatalf("CompactStep on closed DB with canceled ctx = %v, want ErrClosed", err)
+		}
+	})
+}
+
+func TestSweepLeakedMultiSnapshotDeduplicationAndCorruptPages(t *testing.T) {
+	db, path := openTemp(t, Options{Anchored: true})
+	// Create two trees with distinct strategies so both regSeen/seenRecords and
+	// per-strategy treeSeen deduplication are exercised across multiple snapshots.
+	if err := db.Update(context.Background(), func(tx *Tx) error {
+		t1, err := tx.CreateTree("seg", TreeConfig{Leaf: LeafSegregated, Branch: BranchSegregated})
+		if err != nil {
+			return err
+		}
+		t2, err := tx.CreateTree("buf", TreeConfig{Leaf: LeafInterleaved, Branch: BranchBuffered, SidecarDepth: 2})
+		if err != nil {
+			return err
+		}
+		val := bytes.Repeat([]byte{'S'}, 180)
+		for i := 0; i < 400; i++ {
+			k := fmt.Appendf(nil, "k/%06d", i)
+			if err := t1.Put(k, val); err != nil {
+				return err
+			}
+			if err := t2.Put(k, val); err != nil {
+				return err
+			}
+		}
+		// Create a third tree and DropTreeLenient it later to produce genuine leaked units!
+		tDrop, err := tx.CreateTree("dropme", TreeConfig{})
+		if err != nil {
+			return err
+		}
+		for i := 0; i < 120; i++ {
+			if err := tDrop.Put(fmt.Appendf(nil, "d/%06d", i), bytes.Repeat([]byte{'D'}, 600)); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Checkpoint(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	// Drop "dropme" into the RPL, checkpoint, close, and rot the RPL segment on disk
+	// so reopening quarantines dropme's units as genuine leaked space, then pin multiple
+	// live snapshots sharing ~98% of "seg" and "buf" COW pages before running SweepLeaked.
+	if err := db.Update(context.Background(), func(tx *Tx) error {
+		return tx.DropTree("dropme")
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Checkpoint(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	rotRPLSegments(t, path)
+	db, err := openOrCreate(path, Options{Anchored: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	snap2, err := db.Snapshot()
+	if err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	if err := db.Update(context.Background(), func(tx *Tx) error {
+		t1, err := tx.Tree("seg")
+		if err != nil {
+			return err
+		}
+		return t1.Put([]byte("k/000001"), bytes.Repeat([]byte{'U'}, 180))
+	}); err != nil {
+		snap2.Close()
+		db.Close()
+		t.Fatal(err)
+	}
+	snap3, err := db.Snapshot()
+	if err != nil {
+		snap2.Close()
+		db.Close()
+		t.Fatal(err)
+	}
+	if err := db.Update(context.Background(), func(tx *Tx) error {
+		t2, err := tx.Tree("buf")
+		if err != nil {
+			return err
+		}
+		return t2.Put([]byte("k/000002"), bytes.Repeat([]byte{'V'}, 180))
+	}); err != nil {
+		snap2.Close()
+		snap3.Close()
+		db.Close()
+		t.Fatal(err)
+	}
+
+	// Positive control: 4 acquirable states (current, anchor, snap2, snap3) -> distinct > 1!
+	// SweepLeaked deduplicates shared registry/tree subtrees while reclaiming dropme's leaked units
+	// and preserving every pinned snapshot page!
+	swept, err := db.SweepLeaked(context.Background())
+	if err != nil || swept < 10 {
+		snap2.Close()
+		snap3.Close()
+		db.Close()
+		t.Fatalf("multi-snapshot SweepLeaked = (%d, %v), want (>=10, nil)", swept, err)
+	}
+	// Second immediate SweepLeaked must find 0 remaining leaks, and Scrub must find 0 faults.
+	if swept2, err := db.SweepLeaked(context.Background()); err != nil || swept2 != 0 {
+		snap2.Close()
+		snap3.Close()
+		t.Fatalf("second SweepLeaked = (%d, %v), want (0, nil)", swept2, err)
+	}
+	for idx, sn := range []*Snapshot{snap2, snap3} {
+		if err := sn.View(func(tx *Tx) error {
+			tr, err := tx.Tree("seg")
+			if err != nil {
+				return err
+			}
+			v, ok, err := tr.Get([]byte("k/000200"))
+			if err != nil || !ok || len(v) != 180 {
+				return fmt.Errorf("snap%d Get: len=%d ok=%v err=%v", idx+2, len(v), ok, err)
+			}
+			return nil
+		}); err != nil {
+			snap2.Close()
+			snap3.Close()
+			t.Fatal(err)
+		}
+	}
+	snap2.Close()
+	snap3.Close()
+	if rep, err := db.Scrub(context.Background()); err != nil || len(rep.Faults) != 0 {
+		t.Fatalf("post-dedup Scrub: err=%v faults=%v", err, rep.Faults)
+	}
+
+	// Negative control: corrupt a shared user-tree root frame on disk while
+	// multiple acquirable states exist (anchor + newer unanchored commit) ->
+	// verify multi-state SweepLeaked detects the digest fault with ErrCorrupt + ErrDigest
+	// and reclaims 0 units!
+	if err := db.Checkpoint(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	var targetRoot node.UnitID
+	if err := db.View(func(tx *Tx) error {
+		rawRec, ok, err := tx.reg().Get([]byte("seg"))
+		if err != nil || !ok {
+			return fmt.Errorf("registry get seg: ok=%v err=%v", ok, err)
+		}
+		rec, err := tree.DecodeRegRecord(rawRec)
+		if err != nil {
+			return err
+		}
+		targetRoot = rec.Root
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Flip 1 payload byte inside targetRoot's 4 KiB frame (digest mismatch, meta slots intact!).
+	raw[int64(targetRoot)*4096+64] ^= 0xff
+	if err := os.WriteFile(path, raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dbCorrupt, err := openOrCreate(path, Options{Anchored: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dbCorrupt.Close()
+	// Advance "buf" without checkpointing so distinct == 2 (anchor + current) share "seg"'s targetRoot!
+	if err := dbCorrupt.Update(context.Background(), func(tx *Tx) error {
+		t2, err := tx.Tree("buf")
+		if err != nil {
+			return err
+		}
+		return t2.Put([]byte("k/000003"), bytes.Repeat([]byte{'W'}, 180))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if sweptBad, err := dbCorrupt.SweepLeaked(context.Background()); !errors.Is(err, ErrCorrupt) || !errors.Is(err, ErrDigest) || sweptBad != 0 {
+		t.Fatalf("SweepLeaked over rotted frame = (%d, %v), want (0, ErrCorrupt+ErrDigest)", sweptBad, err)
+	}
+}
+
+func TestColdOpenTypeByteRotReportsErrDigestAndChargesScrubUnits(t *testing.T) {
+	// Flipping byte 0 (Type) or zeroing a 4 KiB frame on disk BEFORE opening a
+	// checksummed unencrypted store must fail with ErrCorrupt + ErrDigest (never
+	// ErrStructure) across Scrub, SweepLeaked, and CloneTo, and ScrubReport.Units
+	// must charge the digest-checked frame.
+	for _, target := range []string{"node", "sidecar"} {
+		t.Run(target, func(t *testing.T) {
+			db, path := openTemp(t, Options{})
+			seedMaint(t, db, 1, 800)
+			cleanRep, err := db.Scrub(context.Background())
+			if err != nil || len(cleanRep.Faults) != 0 {
+				db.Close()
+				t.Fatalf("clean Scrub: rep=%+v err=%v", cleanRep, err)
+			}
+
+			var victim node.UnitID
+			var behind int
+			if err := db.View(func(tx *Tx) error {
+				tr, err := tx.Tree("t0")
+				if err != nil {
+					return err
+				}
+				if target == "node" {
+					// Pick a leaf of t0 (0 descendants beneath it, so cleanRep.Units == badRep.Units!).
+					return tr.t.Reach(func(id node.UnitID, _ int) {
+						b := tx.r.Run(id, 1)
+						if victim == 0 && (node.TypeOf(b) == node.PageLeafInterleaved || node.TypeOf(b) == node.PageLeafSegregated) {
+							victim = id
+						}
+					}, func(node.UnitID, int) {})
+				}
+				// Pick head sidecar of t0 and count chain pages behind it.
+				chained := map[node.UnitID]bool{}
+				return tr.t.Reach(func(id node.UnitID, _ int) {
+					if chained[id] || node.TypeOf(tx.r.Run(id, 1)) != node.PageBufferSidecar {
+						return
+					}
+					n := 0
+					for next := node.SidecarNext(tx.r.Run(id, 1)); next != 0; next = node.SidecarNext(tx.r.Run(next, 1)) {
+						chained[next] = true
+						n++
+					}
+					if victim == 0 || n > behind {
+						victim, behind = id, n
+					}
+				}, func(node.UnitID, int) {})
+			}); err != nil {
+				db.Close()
+				t.Fatal(err)
+			}
+			if victim == 0 {
+				db.Close()
+				t.Fatalf("no %s victim found", target)
+			}
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			// Zero byte 0 (Type -> 0x00) on disk before cold reopen!
+			raw, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw[int64(victim)*4096] = 0x00
+			if err := os.WriteFile(path, raw, 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			// 1. Cold open -> Scrub
+			dbScrub, err := openOrCreate(path, Options{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			rep, serr := dbScrub.Scrub(context.Background())
+			_ = dbScrub.Close()
+			if !errors.Is(serr, ErrCorrupt) || !errors.Is(serr, ErrDigest) {
+				t.Fatalf("cold Scrub(%s) err = %v, want ErrCorrupt+ErrDigest", target, serr)
+			}
+			if len(rep.Faults) != 1 || rep.Faults[0].Page != uint64(victim) || !errors.Is(rep.Faults[0].Err, ErrDigest) {
+				t.Fatalf("cold Scrub(%s) faults = %+v, want page %d ErrDigest", target, rep.Faults, victim)
+			}
+			wantUnits := cleanRep.Units - behind
+			if rep.Units != wantUnits {
+				t.Fatalf("cold Scrub(%s) Units = %d, want %d (rotted frame charged)", target, rep.Units, wantUnits)
+			}
+
+			// 2. Cold open -> SweepLeaked
+			dbSweep, err := openOrCreate(path, Options{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			swept, swErr := dbSweep.SweepLeaked(context.Background())
+			_ = dbSweep.Close()
+			if !errors.Is(swErr, ErrCorrupt) || !errors.Is(swErr, ErrDigest) || swept != 0 {
+				t.Fatalf("cold SweepLeaked(%s) = (%d, %v), want (0, ErrCorrupt+ErrDigest)", target, swept, swErr)
+			}
+
+			// 3. Cold open -> CloneTo
+			dbClone, err := openOrCreate(path, Options{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			sn, err := dbClone.Snapshot()
+			if err != nil {
+				dbClone.Close()
+				t.Fatal(err)
+			}
+			cloneDst := filepath.Join(t.TempDir(), "cloned.pando")
+			clErr := sn.CloneTo(context.Background(), cloneDst)
+			sn.Close()
+			_ = dbClone.Close()
+			if !errors.Is(clErr, ErrCorrupt) || !errors.Is(clErr, ErrDigest) {
+				t.Fatalf("cold CloneTo(%s) = %v, want ErrCorrupt+ErrDigest", target, clErr)
+			}
+		})
+	}
+
+	// Group-committed SweepLeaked alongside a sibling Update in the same batch:
+	// markAcquirable walks committed MaintStates() via db.committed.Load() (never
+	// overlaying sibling uncommitted db.p.dirty allocations onto committed states)
+	// while BatchReach preserves the sibling's newly allocated units!
+	t.Run("group-commit-sibling-dirty-isolation", func(t *testing.T) {
+		db, _ := openTemp(t, Options{})
+		defer db.Close()
+		oracle := seedMaint(t, db, 1, 200)
+
+		rel, done := stallCommitter(db)
+		var wg sync.WaitGroup
+		errCh := make(chan error, 2)
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			errCh <- db.Update(context.Background(), func(tx *Tx) error {
+				tr, err := tx.Tree("t0")
+				if err != nil {
+					return err
+				}
+				for i := 0; i < 80; i++ {
+					k := fmt.Sprintf("sib/%04d", i)
+					if err := tr.Put([]byte(k), bytes.Repeat([]byte{'G'}, 256)); err != nil {
+						return err
+					}
+				}
+				return nil
+			})
+		}()
+		go func() {
+			defer wg.Done()
+			swept, err := db.SweepLeaked(context.Background())
+			if err == nil && swept != 0 {
+				err = fmt.Errorf("healthy group-committed SweepLeaked swept %d units, want 0", swept)
+			}
+			errCh <- err
+		}()
+		for len(db.writeq) < 2 {
+			time.Sleep(time.Millisecond)
+		}
+		rel()
+		<-done
+		wg.Wait()
+		close(errCh)
+		for err := range errCh {
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		for i := 0; i < 80; i++ {
+			oracle["t0"][fmt.Sprintf("sib/%04d", i)] = strings.Repeat("G", 256)
+		}
+		checkOracle(t, db, oracle)
+		if rep, err := db.Scrub(context.Background()); err != nil || len(rep.Faults) != 0 {
+			t.Fatalf("post-group-sweep Scrub: rep=%+v err=%v", rep, err)
+		}
+	})
+}

@@ -391,12 +391,13 @@ type Pager struct {
 	// slot-writing moment consumes — an unrelated batch's Abort (a
 	// checkpoint-only batch aborts by design) must not discard a
 	// committed release, and a failed batch must not leave its own.
-	stagedShrink     int64
-	stagedReleased   uint64
-	pendingShrink    int64         // 0 = none; owed once a publish promoted it
-	pendingShrinkSeq uint64        // commit seq that promoted pendingShrink
-	pendingReleased  uint64        // units the owed release freed
-	releasedUnits    atomic.Uint64 // read off the write path
+	stagedShrink      int64
+	stagedReleased    uint64
+	pendingShrink     int64         // 0 = none; owed once a publish promoted it
+	pendingShrinkSeq  uint64        // commit seq that promoted pendingShrink
+	pendingReleased   uint64        // units the owed release freed
+	releaseOwedAtomic atomic.Bool   // atomic mirror of pendingShrink != 0 || stagedShrink != 0
+	releasedUnits     atomic.Uint64 // read off the write path
 	// writtenBytes counts physical bytes the engine wrote — page
 	// writes (map-window pages included: their bytes hit the file
 	// through the mapping) and meta-slot writes — the
@@ -878,6 +879,13 @@ func (p *Pager) Encrypted() bool { return p.cipher != nil }
 // VFS returns the pager's underlying storage backend.
 func (p *Pager) VFS() VFS { return p.f }
 
+// FrameTrackVerified returns the verified (and, when encrypted, decrypted)
+// n-unit frame starting at first, plus freshlyVerified=true iff this call
+// itself computed and passed the unencrypted committed trailing XXH3-64 digest.
+func (p *Pager) FrameTrackVerified(first node.UnitID, n int) ([]byte, bool, error) {
+	return p.frameForTrack(p.dirty, p.exempt, node.UnitID(p.meta.HighWater), p.fileSize, first, n)
+}
+
 // RunVerified reports whether head's extent run digest was already
 // checked this open.
 func (p *Pager) RunVerified(head node.UnitID) bool { return p.runVerified.has(head) }
@@ -1222,16 +1230,21 @@ func (p *Pager) runFor(dirty map[node.UnitID][]byte, exempt map[node.UnitID]stru
 }
 
 func (p *Pager) frameFor(dirty map[node.UnitID][]byte, exempt map[node.UnitID]struct{}, hw node.UnitID, fsize int64, first node.UnitID, n int) ([]byte, error) {
+	b, _, err := p.frameForTrack(dirty, exempt, hw, fsize, first, n)
+	return b, err
+}
+
+func (p *Pager) frameForTrack(dirty map[node.UnitID][]byte, exempt map[node.UnitID]struct{}, hw node.UnitID, fsize int64, first node.UnitID, n int) ([]byte, bool, error) {
 	if b, ok := dirty[first]; ok {
 		if exemptOverlaps(exempt, first, n) {
-			return nil, p.errExemptFrame("read", first, n)
+			return nil, false, p.errExemptFrame("read", first, n)
 		}
 		if d := sliceDirty(b, n); d != nil {
-			return d, nil
+			return d, false, nil
 		}
-		return nil, errUnreadable("read", first, n)
+		return nil, false, errUnreadable("read", first, n)
 	}
-	return readFrameCommitted(p, p.rawRunFor(dirty, hw, fsize, first, n), first, n)
+	return readFrameCommittedTrack(p, p.rawRunFor(dirty, hw, fsize, first, n), first, n)
 }
 
 func (p *Pager) readJudgedFor(dirty map[node.UnitID][]byte, exempt map[node.UnitID]struct{}, hw node.UnitID, fsize int64, dst []byte, first node.UnitID, n int) ([]byte, error) {
@@ -1852,6 +1865,7 @@ func (p *Pager) Commit(root node.UnitID) error {
 		if p.pendingShrink < hwBytes && p.fileSize > minPhysicalStoreBytes(hwBytes) {
 			p.pendingShrink = hwBytes
 			p.pendingShrinkSeq = p.meta.Seq
+			p.syncReleaseOwed()
 		}
 	}
 	p.applyShrink()
@@ -1911,6 +1925,7 @@ func (p *Pager) doRelease() {
 		p.frozen = w
 	}
 	p.stagedShrink = int64(w) * UnitSize
+	p.syncReleaseOwed()
 }
 
 // applyShrink truncates the file to a released frontier once the slot
@@ -1937,6 +1952,7 @@ func (p *Pager) applyShrink() {
 	}
 	if p.pendingShrink >= p.fileSize || p.pendingShrink < int64(p.highWater)*UnitSize {
 		p.pendingShrink, p.pendingShrinkSeq = 0, 0
+		p.syncReleaseOwed()
 		return
 	}
 	var extBuf [16]ReaderPin
@@ -1979,6 +1995,7 @@ func (p *Pager) applyShrink() {
 		return
 	}
 	p.pendingShrink, p.pendingShrinkSeq = 0, 0
+	p.syncReleaseOwed()
 }
 
 // stepPlacement is one maintenance step's placement, held whole: a
@@ -2259,10 +2276,22 @@ func (p *Pager) WrittenBytes() uint64 { return p.writtenBytes.Load() }
 // backlog, reported at the engine tier).
 func (p *Pager) ListedUnits() uint64 { return p.listedUnits.Load() }
 
+// Anchored reports whether the pager was opened in anchored sync mode.
+func (p *Pager) Anchored() bool { return p.anchored }
+
+func (p *Pager) syncReleaseOwed() {
+	p.releaseOwedAtomic.Store(p.pendingShrink != 0 || p.stagedShrink != 0)
+}
+
 // ReleaseOwed reports release state awaiting a slot-writing moment —
 // an owed shrink, or staged state an in-flight commit would promote.
 func (p *Pager) ReleaseOwed() bool {
 	return p.pendingShrink != 0 || p.stagedShrink != 0
+}
+
+// ReleaseOwedAtomic is ReleaseOwed safe to read off the committer goroutine.
+func (p *Pager) ReleaseOwedAtomic() bool {
+	return p.releaseOwedAtomic.Load()
 }
 
 // ArmRelease asks the next slot-writing moment (this commit in
@@ -2417,6 +2446,7 @@ func (p *Pager) finishPublish() {
 		p.pendingShrinkSeq = p.meta.Seq
 		p.pendingReleased += p.stagedReleased
 		p.stagedShrink, p.stagedReleased = 0, 0
+		p.syncReleaseOwed()
 	}
 	if p.checksums {
 		// Only stamped frame heads carry a trailing XXH3-64 digest;
@@ -2791,6 +2821,7 @@ func (p *Pager) resetTransientPoolState() {
 	p.blockedUsed = 0
 	p.scanValid = false
 	p.stagedShrink, p.stagedReleased = 0, 0
+	p.syncReleaseOwed()
 }
 
 func (p *Pager) Abort() {

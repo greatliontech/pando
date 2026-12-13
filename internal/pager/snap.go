@@ -536,6 +536,13 @@ func (s *Snap) ScrubRun(head node.UnitID, pages int) error {
 	return nil
 }
 
+// FrameTrackVerified returns the verified (and, when encrypted, decrypted)
+// n-unit frame starting at first, plus freshlyVerified=true iff this call
+// itself computed and passed the unencrypted trailing XXH3-64 frame digest.
+func (s *Snap) FrameTrackVerified(first node.UnitID, n int) ([]byte, bool, error) {
+	return readFrameCommittedTrack(s.p, s.rawRun(first, n), first, n)
+}
+
 // RunVerified reports whether head's extent run digest was already
 // checked this open.
 func (s *Snap) RunVerified(head node.UnitID) bool { return s.rv.has(head) }

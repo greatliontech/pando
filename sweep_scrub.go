@@ -83,7 +83,7 @@ func (m *markSet) run(first node.UnitID, count int) {
 	}
 }
 func (m *markSet) has(id node.UnitID) bool {
-	return m.bits[id>>6]&(1<<(id&63)) != 0
+	return id < m.hw && m.bits[id>>6]&(1<<(id&63)) != 0
 }
 
 // markAcquirable marks every page reachable from every acquirable
@@ -95,25 +95,46 @@ func (db *DB) markAcquirable(ctx context.Context) (*markSet, uint64, error) {
 			return nil, 0, err
 		}
 	}
-	mark := newMarkSet(db.p.HighWater())
+	hw := db.p.HighWater()
+	mark := newMarkSet(hw)
 	mark.run(0, int(db.p.MetaUnitCount()))
 	states, err := db.p.MaintStates()
 	if err != nil {
 		return nil, 0, err
 	}
 	oldest := ^uint64(0)
+	distinct := 0
+	for i, m := range states {
+		if m.Seq < oldest {
+			oldest = m.Seq
+		}
+		if m.Root == 0 {
+			continue
+		}
+		dup := false
+		for _, prev := range states[:i] {
+			if prev.Root != 0 && prev.Seq == m.Seq && prev.Root == m.Root {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			distinct++
+		}
+	}
+	snap := db.committed.Load()
 	rw := reachWalk{
 		mark:   mark,
-		verify: db.committed.Load().ScrubFrame,
+		verify: snap.ScrubFrame,
+	}
+	if distinct > 1 {
+		rw.enableDedup(hw)
 	}
 	for i, m := range states {
 		if ctx != nil {
 			if err := ctx.Err(); err != nil {
 				return nil, 0, err
 			}
-		}
-		if m.Seq < oldest {
-			oldest = m.Seq
 		}
 		if m.Root == 0 {
 			continue
@@ -128,7 +149,7 @@ func (db *DB) markAcquirable(ctx context.Context) (*markSet, uint64, error) {
 		if dup {
 			continue
 		}
-		if err := db.walkReach(ctx, node.UnitID(m.Root), db.p, &rw); err != nil {
+		if err := db.walkReach(ctx, node.UnitID(m.Root), snap, &rw); err != nil {
 			return nil, 0, err
 		}
 	}
@@ -152,10 +173,33 @@ type reachWalk struct {
 	fault    error
 	extFault bool
 
+	dedup       bool
+	hw          node.UnitID
+	regSeen     *markSet
+	curSeen     *markSet
+	seenRecords map[[tree.RegRecordSize]byte]struct{}
+	treeSeen    map[[8]byte]*markSet
+	regSkipFn   func(node.UnitID) bool
+	regDoneFn   func(node.UnitID)
+	treeSkipFn  func(node.UnitID) bool
+	treeDoneFn  func(node.UnitID)
+
 	frameFn    func(node.UnitID, int) error
-	runFn      func(node.UnitID, int)
-	regLeafFn  func(node.UnitID, []byte)
+	runFn      func(node.UnitID, int) error
+	regLeafFn  func(node.UnitID, []byte) error
 	regEntryFn func([]byte, []byte, *node.KeyExtentRef, *node.ExtentRef)
+}
+
+func (w *reachWalk) enableDedup(hw node.UnitID) {
+	w.dedup = true
+	w.hw = hw
+	w.regSeen = newMarkSet(hw)
+	w.seenRecords = make(map[[tree.RegRecordSize]byte]struct{}, 16)
+	w.treeSeen = make(map[[8]byte]*markSet, 4)
+	w.regSkipFn = w.regSeen.has
+	w.regDoneFn = w.regSeen.page
+	w.treeSkipFn = func(id node.UnitID) bool { return w.curSeen.has(id) }
+	w.treeDoneFn = func(id node.UnitID) { w.curSeen.page(id) }
 }
 
 func (w *reachWalk) latch(err error) {
@@ -166,9 +210,10 @@ func (w *reachWalk) latch(err error) {
 
 func (w *reachWalk) onFrame(id node.UnitID, units int) error {
 	w.mark.run(id, units)
-	if w.regCfg.Encrypted {
+	if w.regCfg.Encrypted || w.reg.FreshlyVerified() || w.tr.FreshlyVerified() {
 		// Encrypted frames were already decrypted and AEAD-authenticated
-		// directly from disk via ReadJudged during visitRec / walkChain.
+		// directly from disk via ReadJudged during visitRec / walkChain,
+		// and cold unencrypted frames were just digest-verified by Frame.
 		return nil
 	}
 	if err := w.verify(id, units); err != nil {
@@ -178,17 +223,21 @@ func (w *reachWalk) onFrame(id node.UnitID, units int) error {
 	return nil
 }
 
-func (w *reachWalk) onRun(head node.UnitID, units int) {
+func (w *reachWalk) onRun(head node.UnitID, units int) error {
 	w.mark.run(head, units)
 	if w.run != nil {
 		if err := w.run(head, units); err != nil {
 			w.latch(err)
+			return err
 		}
-		return
+		return nil
 	}
 	if !w.r.Readable(head, units) {
-		w.latch(fmt.Errorf("%w: sweep of run %d+%d: unreadable extent run", ErrStructure, head, units))
+		err := fmt.Errorf("%w: sweep of run %d+%d: unreadable extent run", ErrStructure, head, units)
+		w.latch(err)
+		return err
 	}
+	return nil
 }
 
 func (w *reachWalk) onRegEntry(_, v []byte, _ *node.KeyExtentRef, ve *node.ExtentRef) {
@@ -200,47 +249,70 @@ func (w *reachWalk) onRegEntry(_, v []byte, _ *node.KeyExtentRef, ve *node.Exten
 	w.raws = append(w.raws, v)
 }
 
-func (w *reachWalk) onRegLeaf(id node.UnitID, b []byte) {
+func (w *reachWalk) onRegLeaf(id node.UnitID, b []byte) error {
 	if w.fault != nil {
-		return
+		return w.fault
 	}
 	if w.ctx != nil {
 		if err := w.ctx.Err(); err != nil {
 			w.latch(err)
-			return
+			return err
 		}
 	}
 	w.raws = w.raws[:0]
 	w.extFault = false
 	if derr := w.regLeaf.DecodeAll(&w.regCfg, b, &w.kb, w.regEntryFn); derr != nil {
-		w.latch(fmt.Errorf("%w: registry page %d: %w", tree.ErrCorrupt, id, derr))
-		return
+		err := fmt.Errorf("%w: registry page %d: %w", tree.ErrCorrupt, id, derr)
+		w.latch(err)
+		return err
 	}
 	if w.extFault {
-		w.latch(fmt.Errorf("%w: registry record carried as an extent", tree.ErrCorrupt))
-		return
+		err := fmt.Errorf("%w: registry record carried as an extent", tree.ErrCorrupt)
+		w.latch(err)
+		return err
 	}
 	for _, raw := range w.raws {
 		if w.ctx != nil {
 			if err := w.ctx.Err(); err != nil {
 				w.latch(err)
-				return
+				return err
 			}
 		}
 		ent, rec, serr := w.db.serveRecord(raw)
 		if serr != nil {
 			w.latch(serr)
-			return
+			return serr
+		}
+		if rec.Root == 0 {
+			continue
+		}
+		var recKey [tree.RegRecordSize]byte
+		if w.dedup {
+			recKey = [tree.RegRecordSize]byte(raw)
+			if _, ok := w.seenRecords[recKey]; ok {
+				continue
+			}
+			stratKey := [8]byte(raw[8:16])
+			seen := w.treeSeen[stratKey]
+			if seen == nil {
+				seen = newMarkSet(w.hw)
+				w.treeSeen[stratKey] = seen
+			}
+			w.curSeen = seen
 		}
 		ent.reader(&w.tr, rec.Root, w.r)
-		if terr := w.tr.ReachRecordsContext(w.ctx, w.frameFn, w.runFn, nil, nil); terr != nil {
+		if terr := w.tr.ReachDedupContext(w.ctx, w.frameFn, w.runFn, nil, w.treeSkipFn, w.treeDoneFn); terr != nil {
 			w.latch(terr)
-			return
+			return w.fault
 		}
 		if w.fault != nil {
-			return
+			return w.fault
+		}
+		if w.dedup {
+			w.seenRecords[recKey] = struct{}{}
 		}
 	}
+	return nil
 }
 
 // walkReach marks every unit the state rooted at root reaches through
@@ -270,7 +342,7 @@ func (db *DB) walkReach(ctx context.Context, root node.UnitID, r tree.PageReader
 		w.regEntryFn = w.onRegEntry
 	}
 	db.resetRegistry(&w.reg, root, r, nil)
-	err := w.reg.ReachRecordsContext(ctx, w.frameFn, w.runFn, w.regLeafFn, nil)
+	err := w.reg.ReachDedupContext(ctx, w.frameFn, w.runFn, w.regLeafFn, w.regSkipFn, w.regDoneFn)
 	if w.fault != nil {
 		return w.fault
 	}
@@ -338,16 +410,17 @@ func (db *DB) Scrub(ctx context.Context) (ScrubReport, error) {
 				tx.freeT = append(tx.freeT, scrubT)
 			}
 		}()
-		chargeEncryptedDigest := func(units int, err error) {
-			if encrypted && errors.Is(err, pager.ErrPageDigest) {
+		chargeDigest := func(units int, err error) {
+			if errors.Is(err, pager.ErrPageDigest) {
 				rep.Units += units
 			}
 		}
 		verify := func(id node.UnitID, units int) error {
 			rep.Units += units
-			if encrypted {
+			if encrypted || reg.FreshlyVerified() || scrubT.FreshlyVerified() {
 				// Encrypted node/sidecar frames were already decrypted and
-				// AEAD-authenticated cache-free via ReadJudged.
+				// AEAD-authenticated cache-free via ReadJudged, and cold
+				// unencrypted frames were just digest-verified by Frame.
 				return nil
 			}
 			err := snap.ScrubFrame(id, units)
@@ -363,7 +436,7 @@ func (db *DB) Scrub(ctx context.Context) (ScrubReport, error) {
 			}
 		}
 		unreadable := func(id node.UnitID, err error) bool {
-			chargeEncryptedDigest(scrubT.FrameUnits(), err)
+			chargeDigest(scrubT.FrameUnits(), err)
 			rep.Faults = append(rep.Faults, ScrubFault{Page: uint64(id), Err: err})
 			return true
 		}
@@ -373,7 +446,7 @@ func (db *DB) Scrub(ctx context.Context) (ScrubReport, error) {
 				return err
 			}
 			if err != nil && !errors.Is(err, tree.ErrRootRejected) {
-				chargeEncryptedDigest(t.FrameUnits(), err)
+				chargeDigest(t.FrameUnits(), err)
 				rep.Faults = append(rep.Faults, ScrubFault{Page: uint64(t.Root()), Err: err})
 			}
 			return nil
@@ -445,7 +518,7 @@ func (db *DB) Scrub(ctx context.Context) (ScrubReport, error) {
 				}
 			},
 			func(id node.UnitID, err error) bool {
-				chargeEncryptedDigest(1, err)
+				chargeDigest(1, err)
 				rep.Faults = append(rep.Faults, ScrubFault{Page: uint64(id), Err: fmt.Errorf("registry page %d unreadable or malformed, its records unverified, none served: %w", id, err)})
 				return true
 			},
@@ -458,8 +531,8 @@ func (db *DB) Scrub(ctx context.Context) (ScrubReport, error) {
 		}
 		if err != nil {
 			if !errors.Is(err, tree.ErrRootRejected) {
-				if encrypted && errors.Is(err, pager.ErrPageDigest) {
-					chargeEncryptedDigest(1, err)
+				if errors.Is(err, pager.ErrPageDigest) {
+					chargeDigest(1, err)
 					werr := fmt.Errorf("registry page %d: its records unverified, none served, nothing under it reached: %w", reg.Root(), err)
 					rep.Faults = append(rep.Faults, ScrubFault{Page: uint64(reg.Root()), Err: werr})
 					return fmt.Errorf("%w: %w", tree.ErrRootRejected, werr)

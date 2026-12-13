@@ -753,6 +753,32 @@ func (sc *Scratch) ReleasePages() {
 	}
 }
 
+// ScrubPlaintext zeroes every byte-bearing scratch buffer up to its backing
+// capacity so pooled encrypted Tree handles retain zero decrypted key or value
+// bytes after transaction exit.
+func (sc *Scratch) ScrubPlaintext() {
+	clear(sc.key[:cap(sc.key)])
+	sc.key = sc.key[:0]
+	clear(sc.prev[:cap(sc.prev)])
+	sc.prev = sc.prev[:0]
+	clear(sc.del[:cap(sc.del)])
+	sc.del = sc.del[:0]
+	clear(sc.val[:cap(sc.val)])
+	sc.val = sc.val[:0]
+	clear(sc.uns[:cap(sc.uns)])
+	sc.uns = sc.uns[:0]
+	clear(sc.nb[:cap(sc.nb)])
+	sc.nb = sc.nb[:0]
+	clear(sc.tmp[:cap(sc.tmp)])
+	sc.tmp = sc.tmp[:0]
+	clear(sc.blob[:cap(sc.blob)])
+	sc.blob = sc.blob[:0]
+	clear(sc.page[:cap(sc.page)])
+	sc.page = sc.page[:0]
+	clear(sc.arena[:cap(sc.arena)])
+	sc.arena = sc.arena[:0]
+}
+
 // groupCap is the group size at which an insert re-groups the page. The
 // hard wire bound is 255 (Count is u8); staying near the group-size target
 // also keeps group scans short. Rebuild cost amortizes: a group must

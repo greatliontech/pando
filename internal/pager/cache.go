@@ -476,32 +476,44 @@ func readFrameCommitted(
 	first node.UnitID,
 	n int,
 ) ([]byte, error) {
+	b, _, err := readFrameCommittedTrack(p, raw, first, n)
+	return b, err
+}
+
+func readFrameCommittedTrack(
+	p *Pager,
+	raw []byte,
+	first node.UnitID,
+	n int,
+) ([]byte, bool, error) {
 	if raw == nil {
-		return nil, errUnreadable("read", first, n)
+		return nil, false, errUnreadable("read", first, n)
 	}
 	if p.cipher != nil {
 		if uint64(n) > math.MaxUint32 {
-			return nil, fmt.Errorf("%w: frame %d", ErrPageDigest, first)
+			return nil, false, fmt.Errorf("%w: frame %d", ErrPageDigest, first)
 		}
 		if b := p.plainCache.get(first, n, false); b != nil {
-			return b[:len(b):len(b)], nil
+			return b[:len(b):len(b)], false, nil
 		}
 		seq0 := p.writeSeq.Load()
 		plain := make([]byte, len(raw))
 		if err := p.cipher.OpenFrame(plain, raw, uint64(first), uint32(n)); err != nil {
-			return nil, fmt.Errorf("%w: frame %d", ErrPageDigest, first)
+			return nil, false, fmt.Errorf("%w: frame %d", ErrPageDigest, first)
 		}
 		plain = p.plainCache.put(p, seq0, first, n, false, plain)
-		return plain[:len(plain):len(plain)], nil
+		return plain[:len(plain):len(plain)], false, nil
 	}
+	fresh := false
 	if p.checksums && !p.pageVerified.has(first, n) {
 		seq0 := p.writeSeq.Load()
 		if err := digestOf(first, raw); err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		p.cacheFrameVerified(first, n, seq0)
+		fresh = true
 	}
-	return raw, nil
+	return raw, fresh, nil
 }
 
 func readJudgedCommitted(

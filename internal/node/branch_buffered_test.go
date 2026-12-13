@@ -1884,3 +1884,242 @@ func TestFenceCarryingRequiresBufferedType(t *testing.T) {
 		t.Fatal("control: an unfenced buffered page reported fence-carrying")
 	}
 }
+
+func TestArmSidecarLinkedWindowSplitAndRefusals(t *testing.T) {
+	cfg := &Config{PageSize: 4096, GroupTarget: 16, BufferFence: true, SuffixWidth: 4, SpillDepth: 2}
+	l := BranchBuffered{}
+	seps := []Sep{{Key: []byte("m0000"), Ptr: 7}}
+
+	// Compute exact unlinked and linked buffer windows on this branch shape.
+	probe := make([]byte, cfg.PageSize)
+	if l.Build(cfg, probe, seps, 3) != 1 {
+		t.Fatal("probe build")
+	}
+	g, ok, err := bufWindow(cfg, probe)
+	if !ok || err != nil {
+		t.Fatalf("bufWindow: ok=%v err=%v", ok, err)
+	}
+	unlinkedMax := g.hi - 4 - 2 - g.lo
+	linkedAvail := (g.hi - 8) - 4 - g.lo
+	linkedMax := linkedAvail - 2
+
+	// 1. Single message in [linkedMax+1 .. unlinkedMax] (shrink 0 and 7) refuses
+	// with zero page/side mutation; shrink 8 (exact linkedMax) succeeds.
+	for _, shrink := range []int{0, 7, 8} {
+		page := make([]byte, cfg.PageSize)
+		l.Build(cfg, page, seps, 3)
+		key := []byte("k0001")
+		valLen := (unlinkedMax - shrink) - 5 - len(key)
+		if ok, err := l.AppendMessage(cfg, page, Msg{Op: 1, Key: key, Val: bytes.Repeat([]byte{'x'}, valLen)}); err != nil || !ok {
+			t.Fatalf("shrink=%d initial append: ok=%v err=%v", shrink, ok, err)
+		}
+		side := make([]byte, cfg.PageSize)
+		InitSidecar(cfg, side)
+		pageBefore := slices.Clone(page)
+		sideBefore := slices.Clone(side)
+		sc := &Scratch{}
+		armed, err := l.ArmSidecar(cfg, page, side, 42, sc, Msg{Op: 1, Key: []byte("n0002"), Val: []byte("v")})
+		if err != nil {
+			t.Fatalf("shrink=%d ArmSidecar err: %v", shrink, err)
+		}
+		want := shrink == 8
+		if armed != want {
+			t.Fatalf("shrink=%d ArmSidecar = %v, want %v", shrink, armed, want)
+		}
+		if !want {
+			if !bytes.Equal(page, pageBefore) || !bytes.Equal(side, sideBefore) {
+				t.Fatalf("shrink=%d refused ArmSidecar mutated page or side", shrink)
+			}
+		} else {
+			sid, has, err := l.Sidecar(cfg, page)
+			if err != nil || !has || sid != 42 {
+				t.Fatalf("shrink=%d Sidecar = (%d, %v, %v)", shrink, sid, has, err)
+			}
+			if scCnt, _ := SidecarCount(cfg, side); scCnt != 1 {
+				t.Fatalf("shrink=%d SidecarCount = %d, want 1", shrink, scCnt)
+			}
+			if inCnt, _ := l.BufferCount(cfg, page); inCnt != 1 {
+				t.Fatalf("shrink=%d BufferCount = %d, want 1", shrink, inCnt)
+			}
+		}
+	}
+
+	// 1b. Trigger message m exceeding linkedMax by 1 byte (linkedMax+1) refuses unmutated,
+	// AND a 2-message unlinked run [7B empty msg, (linkedMax+1) payload msg] (summing to
+	// 7 + (linkedAvail+1) = linkedAvail+8 = exact unlinked window!) ALSO refuses unmutated
+	// because msg[1] alone exceeds linkedMax even though k=1 fits linkedAvail!
+	{
+		page := make([]byte, cfg.PageSize)
+		l.Build(cfg, page, seps, 3)
+		_, _ = l.AppendMessage(cfg, page, Msg{Op: 1, Key: []byte("k0001"), Val: []byte("v")})
+		side := make([]byte, cfg.PageSize)
+		InitSidecar(cfg, side)
+		pageBefore, sideBefore := slices.Clone(page), slices.Clone(side)
+		oversizeTrig := Msg{Op: 1, Key: []byte("t0001"), Val: bytes.Repeat([]byte{'z'}, (linkedMax+1)-5-5)}
+		if armed, err := l.ArmSidecar(cfg, page, side, 43, &Scratch{}, oversizeTrig); err != nil || armed {
+			t.Fatalf("oversize trigger (linkedMax+1) ArmSidecar = (%v, %v), want (false, nil)", armed, err)
+		}
+		if !bytes.Equal(page, pageBefore) || !bytes.Equal(side, sideBefore) {
+			t.Fatal("refused oversize trigger ArmSidecar mutated page or side")
+		}
+
+		page2 := make([]byte, cfg.PageSize)
+		l.Build(cfg, page2, seps, 3)
+		if ok, _ := l.AppendMessage(cfg, page2, Msg{Op: 2, Key: nil, Val: nil}); !ok {
+			t.Fatal("append 7B msg0")
+		}
+		m1Oversize := Msg{Op: 1, Key: []byte("z0009"), Val: bytes.Repeat([]byte{'w'}, (linkedMax+1)-5-5)}
+		if ok, _ := l.AppendMessage(cfg, page2, m1Oversize); !ok {
+			t.Fatal("append (linkedMax+1) msg1 in unlinked window")
+		}
+		side2 := make([]byte, cfg.PageSize)
+		InitSidecar(cfg, side2)
+		p2Before, s2Before := slices.Clone(page2), slices.Clone(side2)
+		bigTrig := Msg{Op: 1, Key: []byte("m0005"), Val: bytes.Repeat([]byte{'T'}, linkedMax-5-5)}
+		if armed, err := l.ArmSidecar(cfg, page2, side2, 44, &Scratch{}, bigTrig); err != nil || armed {
+			t.Fatalf("2-msg [7B, linkedMax+1] ArmSidecar = (%v, %v), want (false, nil)", armed, err)
+		}
+		if !bytes.Equal(page2, p2Before) || !bytes.Equal(side2, s2Before) {
+			t.Fatal("refused 2-msg [7B, linkedMax+1] ArmSidecar mutated page or side")
+		}
+	}
+
+	// 2. Multi-message window shrink (remCnt == 1 fitting alongside m, remCnt == 1
+	// spilled by large m, and remCnt == 2 with two 7-byte empty messages at tail).
+	for _, bigTrigger := range []bool{false, true} {
+		// remCnt == 1: 2 messages filling unlinked window (avail + 8 bytes total).
+		// With m0 = 30 B (28 payload + 2 slot), m1 = avail - 22 B, so small trig (17 B)
+		// fits alongside m1 in avail (avail - 5 <= avail -> side=1, in=2), whereas
+		// bigTrigger overflows avail and spills both m0 and m1 to side (side=2, in=1).
+		page := make([]byte, cfg.PageSize)
+		l.Build(cfg, page, seps, 3)
+		m0 := Msg{Op: 1, Key: []byte("a0001"), Val: []byte("123456789012345678")} // 5+5+18 = 28 (+2 = 30)
+		m1ValLen := (linkedAvail + 8) - 30 - 2 - 5 - 5
+		m1 := Msg{Op: 1, Key: []byte("z0009"), Val: bytes.Repeat([]byte{'b'}, m1ValLen)}
+		if ok, _ := l.AppendMessage(cfg, page, m0); !ok {
+			t.Fatal("append m0")
+		}
+		if ok, _ := l.AppendMessage(cfg, page, m1); !ok {
+			t.Fatal("append m1")
+		}
+		trigVal := []byte("small")
+		if bigTrigger {
+			trigVal = bytes.Repeat([]byte{'T'}, linkedMax-5-5)
+		}
+		// Alias trigger key slice into page when !bigTrigger to test staging safety.
+		inM0, _ := l.BufferAt(cfg, page, 0)
+		trig := Msg{Op: 1, Key: inM0.Key, Val: trigVal}
+		if bigTrigger {
+			trig.Key = []byte("m0005")
+		}
+		side := make([]byte, cfg.PageSize)
+		InitSidecar(cfg, side)
+		sc := &Scratch{}
+		if ok, err := l.ArmSidecar(cfg, page, side, 77, sc, trig); err != nil || !ok {
+			t.Fatalf("remCnt=1 big=%v ArmSidecar: ok=%v err=%v", bigTrigger, ok, err)
+		}
+		scCnt, _ := SidecarCount(cfg, side)
+		inCnt, _ := l.BufferCount(cfg, page)
+		if bigTrigger {
+			if scCnt != 2 || inCnt != 1 {
+				t.Fatalf("remCnt=1 big=true counts = (side=%d, in=%d), want (2, 1)", scCnt, inCnt)
+			}
+		} else {
+			if scCnt != 1 || inCnt != 2 {
+				t.Fatalf("remCnt=1 big=false counts = (side=%d, in=%d), want (1, 2)", scCnt, inCnt)
+			}
+		}
+		merged, err := l.MergedRun(cfg, page, []ChainPage{{ID: 77, Buf: side}}, sc, nil)
+		if err != nil || len(merged) != 3 {
+			t.Fatalf("remCnt=1 big=%v MergedRun: len=%d err=%v", bigTrigger, len(merged), err)
+		}
+
+		// remCnt == 2 with small tail ([linkedAvail-6, 7B, 7B], all Key: nil arrival-stable):
+		// k = 1, remCnt = 2, remBytes+4 = 14 <= avail -> small trigger fits (side=1, in=3)
+		// and bigTrigger overflows into default (side=3, in=1).
+		page3 := make([]byte, cfg.PageSize)
+		l.Build(cfg, page3, seps, 3)
+		m0EmptyVal := bytes.Repeat([]byte{'q'}, (linkedAvail-6)-2-5)
+		if ok, _ := l.AppendMessage(cfg, page3, Msg{Op: 1, Key: nil, Val: m0EmptyVal}); !ok {
+			t.Fatal("remCnt=2 append idx0")
+		}
+		if ok, _ := l.AppendMessage(cfg, page3, Msg{Op: 2, Key: nil, Val: nil}); !ok {
+			t.Fatal("remCnt=2 append idx1")
+		}
+		if ok, _ := l.AppendMessage(cfg, page3, Msg{Op: 2, Key: nil, Val: nil}); !ok {
+			t.Fatal("remCnt=2 append idx2")
+		}
+		side3 := make([]byte, cfg.PageSize)
+		InitSidecar(cfg, side3)
+		trig3 := Msg{Op: 1, Key: []byte("b0002"), Val: trigVal}
+		if ok, err := l.ArmSidecar(cfg, page3, side3, 88, sc, trig3); err != nil || !ok {
+			t.Fatalf("remCnt=2 big=%v ArmSidecar: ok=%v err=%v", bigTrigger, ok, err)
+		}
+		scCnt3, _ := SidecarCount(cfg, side3)
+		inCnt3, _ := l.BufferCount(cfg, page3)
+		if bigTrigger {
+			if scCnt3 != 3 || inCnt3 != 1 {
+				t.Fatalf("remCnt=2 big=true counts = (side=%d, in=%d), want (3, 1)", scCnt3, inCnt3)
+			}
+		} else {
+			if scCnt3 != 1 || inCnt3 != 3 {
+				t.Fatalf("remCnt=2 big=false counts = (side=%d, in=%d), want (1, 3)", scCnt3, inCnt3)
+			}
+		}
+
+		// remCnt == 2 with large middle ([7B, linkedAvail-6, 7B], all Key: nil arrival-stable):
+		// k = 1, remCnt = 2, remBytes+4 = linkedAvail+1 > avail! Under small trigger,
+		// idx0+idx1 spill to sidecar and idx2+trig stay in-page (arm 3 -> side=2, in=2).
+		page4 := make([]byte, cfg.PageSize)
+		l.Build(cfg, page4, seps, 3)
+		if ok, _ := l.AppendMessage(cfg, page4, Msg{Op: 2, Key: nil, Val: nil}); !ok {
+			t.Fatal("arm3 append idx0")
+		}
+		if ok, _ := l.AppendMessage(cfg, page4, Msg{Op: 1, Key: nil, Val: m0EmptyVal}); !ok {
+			t.Fatal("arm3 append idx1")
+		}
+		if ok, _ := l.AppendMessage(cfg, page4, Msg{Op: 2, Key: nil, Val: nil}); !ok {
+			t.Fatal("arm3 append idx2")
+		}
+		side4 := make([]byte, cfg.PageSize)
+		InitSidecar(cfg, side4)
+		if ok, err := l.ArmSidecar(cfg, page4, side4, 89, sc, trig3); err != nil || !ok {
+			t.Fatalf("arm3 big=%v ArmSidecar: ok=%v err=%v", bigTrigger, ok, err)
+		}
+		scCnt4, _ := SidecarCount(cfg, side4)
+		inCnt4, _ := l.BufferCount(cfg, page4)
+		if bigTrigger {
+			if scCnt4 != 3 || inCnt4 != 1 {
+				t.Fatalf("arm3 big=true counts = (side=%d, in=%d), want (3, 1)", scCnt4, inCnt4)
+			}
+		} else {
+			if scCnt4 != 2 || inCnt4 != 2 {
+				t.Fatalf("arm3 big=false counts = (side=%d, in=%d), want (2, 2)", scCnt4, inCnt4)
+			}
+		}
+		merged4, err := l.MergedRun(cfg, page4, []ChainPage{{ID: 89, Buf: side4}}, sc, nil)
+		if err != nil || len(merged4) != 4 || len(merged4[1].Val) != len(m0EmptyVal) || string(merged4[3].Key) != "b0002" {
+			t.Fatalf("arm3 big=%v MergedRun mismatch: len=%d err=%v", bigTrigger, len(merged4), err)
+		}
+	}
+
+	// 3. Negative controls: empty in-page buffer, already-linked branch,
+	// non-empty sidecar, and sidecar carrying non-zero Next.
+	sc := &Scratch{}
+	emptyBranch := make([]byte, cfg.PageSize)
+	l.Build(cfg, emptyBranch, seps, 3)
+	cleanSide := make([]byte, cfg.PageSize)
+	InitSidecar(cfg, cleanSide)
+	if ok, err := l.ArmSidecar(cfg, emptyBranch, cleanSide, 9, sc, Msg{Op: 1, Key: []byte("k")}); err != nil || ok {
+		t.Fatalf("empty branch ArmSidecar = (%v, %v), want (false, nil)", ok, err)
+	}
+	fullBranch := make([]byte, cfg.PageSize)
+	l.Build(cfg, fullBranch, seps, 3)
+	_, _ = l.AppendMessage(cfg, fullBranch, Msg{Op: 1, Key: []byte("k"), Val: []byte("v")})
+	linkedSide := make([]byte, cfg.PageSize)
+	InitSidecar(cfg, linkedSide)
+	SetSidecarNext(linkedSide, 5)
+	if ok, err := l.ArmSidecar(cfg, fullBranch, linkedSide, 9, sc, Msg{Op: 1, Key: []byte("k2")}); err != nil || ok {
+		t.Fatalf("non-zero SidecarNext ArmSidecar = (%v, %v), want (false, nil)", ok, err)
+	}
+}

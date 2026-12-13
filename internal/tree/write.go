@@ -263,18 +263,20 @@ func (t *Tree) writableChild(id node.UnitID, parentEpoch uint8) (nid node.UnitID
 
 // descendWrite walks root-to-leaf making every node on the path
 // writable, re-pointing parents across shadows as it goes. It returns
-// the branch path (top-down), the leaf's writable buffer, and whether
-// the descent took the rightmost pointer at every level (the
-// append-detection half of the right-edge split policy).
-func (t *Tree) descendWrite(key []byte) (path []level, leafBuf []byte, leafID node.UnitID, rightmost bool, err error) {
+// the branch path (top-down), the leaf's writable buffer, whether the
+// descent took the rightmost pointer at every level (the
+// append-detection half of the right-edge split policy), and whether
+// the target leaf was already batch-writable before this descent.
+func (t *Tree) descendWrite(key []byte) (path []level, leafBuf []byte, leafID node.UnitID, rightmost, leafWasWritable bool, err error) {
 	t.path = t.path[:0]
 	origRoot := t.root
 	parentEpoch := t.w.MaxAllocEpoch(origRoot, t.runUnits)
 	id, buf, isLeaf, err := t.writableChild(origRoot, t.rootMaxEpoch)
 	if err != nil {
-		return nil, nil, 0, false, err
+		return nil, nil, 0, false, false, err
 	}
-	if id != origRoot {
+	wasWritable := id == origRoot
+	if !wasWritable {
 		t.root = id
 	} else {
 		parentEpoch = 2
@@ -284,25 +286,26 @@ func (t *Tree) descendWrite(key []byte) (path []level, leafBuf []byte, leafID no
 	rightmost = true
 	for depth := 0; ; depth++ {
 		if depth > maxDepth {
-			return nil, nil, 0, false, fmt.Errorf("%w: descent exceeded depth %d", ErrCorrupt, maxDepth)
+			return nil, nil, 0, false, false, fmt.Errorf("%w: descent exceeded depth %d", ErrCorrupt, maxDepth)
 		}
 		if isLeaf {
-			return t.path, buf, id, rightmost, nil
+			return t.path, buf, id, rightmost, wasWritable, nil
 		}
 		idx, child, err := t.branch.DescendIdx(&t.cfg, buf, key, t.tcFn)
 		if err != nil {
-			return nil, nil, 0, false, t.verdict(id, err)
+			return nil, nil, 0, false, false, t.verdict(id, err)
 		}
 		if err := t.checkTC(); err != nil {
-			return nil, nil, 0, false, err
+			return nil, nil, 0, false, false, err
 		}
 		rightmost = rightmost && idx == node.Count(buf)-1
 		childEpoch := t.w.MaxAllocEpoch(child, t.runUnits)
 		cid, cbuf, cleaf, err := t.writableChild(child, parentEpoch)
 		if err != nil {
-			return nil, nil, 0, false, err
+			return nil, nil, 0, false, false, err
 		}
-		if cid != child {
+		wasWritable = cid == child
+		if !wasWritable {
 			t.branch.SetChild(&t.cfg, buf, idx, cid)
 			parentEpoch = childEpoch
 		} else {
@@ -346,6 +349,10 @@ func (t *Tree) appendFast(key, val []byte) (bool, error) {
 	e, err := t.buildEntry(key, val)
 	if err != nil {
 		return false, err
+	}
+	if len(key) > 0 {
+		t.putScratch = append(t.putScratch[:0], key...)
+		key = t.putScratch[:len(key):len(key)]
 	}
 	if ok, err := t.leaf.Insert(&t.cfg, leafBuf, &t.sc, e, t.tcFn); err != nil {
 		return false, t.verdict(t.wcLeafID, err)
@@ -437,9 +444,30 @@ func (t *Tree) putPlain(key, val []byte) error {
 		t.rootMaxEpoch = 2
 		return nil
 	}
-	path, leafBuf, leafID, rightmost, err := t.descendWrite(key)
+	path, leafBuf, leafID, rightmost, leafWasWritable, err := t.descendWrite(key)
 	if err != nil {
 		return err
+	}
+	if leafWasWritable {
+		// In a write transaction, caller key or inline val slices may borrow
+		// directly from leafBuf via Get; detach them before upsertLeaf's
+		// delete-before-insert step mutates leafBuf in place.
+		need := len(key) + len(e.Val)
+		b := t.putScratch[:0]
+		if cap(b) < need {
+			b = make([]byte, 0, max(need, 128))
+		}
+		if len(key) > 0 {
+			b = append(b, key...)
+			key = b[:len(b):len(b)]
+			e.Key = key
+		}
+		if e.ValExt == nil && len(e.Val) > 0 {
+			vo := len(b)
+			b = append(b, e.Val...)
+			e.Val = b[vo:len(b):len(b)]
+		}
+		t.putScratch = b
 	}
 	// The cache is a proof about the cached leaf's state at arming —
 	// rightmost, with wcLastKey its maximum. Any write into that leaf
@@ -1257,6 +1285,13 @@ func (t *Tree) packBranch(dst []byte, seps []node.Sep, p0 node.UnitID) int {
 	return t.branch.Build(&t.cfg, dst, seps, p0)
 }
 
+func (t *Tree) fitPackedBranch(seps []node.Sep) int {
+	if t.bb != nil {
+		return t.bb.FitPacked(&t.cfg, seps)
+	}
+	return t.branch.Fit(&t.cfg, seps)
+}
+
 func (t *Tree) anyChildSubtreeBuffered(c0, c1 node.UnitID) (bool, error) {
 	b0, isLeaf0, err := t.nodePage(c0)
 	if err != nil {
@@ -1313,8 +1348,7 @@ func (t *Tree) splitBranch(id node.UnitID, page []byte, s node.Sep) (node.Sep, e
 	}
 	n := len(seps)
 	p0 := t.branch.Ptr0(cfg, page)
-	stage := node.StagingPage(cfg, &t.sc)
-	mmax := min(t.branch.Build(cfg, stage, seps, p0), n-1)
+	mmax := min(t.branch.Fit(cfg, seps), n-1)
 	// The smallest pivot whose right side fits — one bisection, because
 	// a branch page's fit is monotone in the separator set it holds
 	// (unlike a leaf's, whose restart cadence shifts when an entry
@@ -1341,7 +1375,7 @@ func (t *Tree) splitBranch(id node.UnitID, page []byte, s node.Sep) (node.Sep, e
 	// prefix sends every span back to its full key, and the balanced
 	// pivot's right side can then exceed a page.
 	mmin := sort.Search(n, func(m int) bool {
-		return t.branch.Build(cfg, stage, seps[m+1:], seps[m].Ptr) == n-m-1
+		return t.branch.Fit(cfg, seps[m+1:]) == n-m-1
 	})
 	if mmin > mmax {
 		return node.Sep{}, fmt.Errorf("%w: branch split found no feasible pivot (%d separators, mmin %d, mmax %d)",
@@ -1437,7 +1471,7 @@ func (t *Tree) delPlain(key []byte) (bool, error) {
 	if err != nil || !found {
 		return false, err
 	}
-	path, leafBuf, leafID, _, err := t.descendWrite(key)
+	path, leafBuf, leafID, _, _, err := t.descendWrite(key)
 	if err != nil {
 		return false, err
 	}
