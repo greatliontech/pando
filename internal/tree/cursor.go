@@ -307,17 +307,13 @@ func (c *Cursor) ReleasePages() {
 	c.valid, c.sfxOn, c.sfxEmpty, c.boundsOn, c.boundsEmpty, c.err = false, false, false, false, false, nil
 	if c.sfx != nil {
 		if enc {
-			clear(c.sfx.minBuf[:cap(c.sfx.minBuf)])
-			c.sfx.minBuf = c.sfx.minBuf[:0]
-			clear(c.sfx.maxBuf[:cap(c.sfx.maxBuf)])
-			c.sfx.maxBuf = c.sfx.maxBuf[:0]
+			c.sfx.scrubPlaintext()
 		}
 		c.sfx.clear()
 	}
 	if c.bounds != nil {
 		if enc {
-			clear(c.bounds.loBuf[:cap(c.bounds.loBuf)])
-			clear(c.bounds.hiBuf[:cap(c.bounds.hiBuf)])
+			c.bounds.scrubPlaintext()
 		}
 		c.bounds.clear()
 	}
@@ -903,19 +899,15 @@ func (c *Cursor) SeekGE(probe []byte) bool {
 	if !c.live() {
 		return false
 	}
-	if len(probe) > 0 && (cap(c.kbuf) > 0 || cap(c.plainKbuf) > 0) {
-		c.logBuf = append(c.logBuf[:0], probe...)
-		probe = c.logBuf
-	}
+	probe = stageSeekProbe(probe, cap(c.kbuf) > 0 || cap(c.plainKbuf) > 0, &c.logBuf)
 	if c.sfxEmpty || c.boundsEmpty {
 		c.reset()
 		return c.checkEmptySuffixRoot(rootB, rootIsLeaf)
 	}
 	if c.boundsOn {
-		if c.bounds.hasLo && bytes.Compare(probe, c.bounds.lo) < 0 {
-			probe = c.bounds.lo
-		}
-		if c.bounds.hasHi && bytes.Compare(probe, c.bounds.hi) >= 0 {
+		var ok bool
+		probe, ok = c.bounds.clampSeekGE(probe)
+		if !ok {
 			c.reset()
 			return c.checkEmptySuffixRoot(rootB, rootIsLeaf)
 		}
@@ -1034,19 +1026,15 @@ func (c *Cursor) SeekLT(probe []byte) bool {
 	if !c.live() {
 		return false
 	}
-	if len(probe) > 0 && (cap(c.kbuf) > 0 || cap(c.plainKbuf) > 0) {
-		c.logBuf = append(c.logBuf[:0], probe...)
-		probe = c.logBuf
-	}
+	probe = stageSeekProbe(probe, cap(c.kbuf) > 0 || cap(c.plainKbuf) > 0, &c.logBuf)
 	if c.sfxEmpty || c.boundsEmpty {
 		c.reset()
 		return c.checkEmptySuffixRoot(rootB, rootIsLeaf)
 	}
 	if c.boundsOn {
-		if c.bounds.hasHi && bytes.Compare(probe, c.bounds.hi) > 0 {
-			probe = c.bounds.hi
-		}
-		if len(probe) == 0 || (c.bounds.hasLo && bytes.Compare(probe, c.bounds.lo) <= 0) {
+		var ok bool
+		probe, ok = c.bounds.clampSeekLT(probe)
+		if !ok {
 			c.reset()
 			return c.checkEmptySuffixRoot(rootB, rootIsLeaf)
 		}

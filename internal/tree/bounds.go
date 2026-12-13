@@ -39,6 +39,59 @@ func (b *keyBounds) clear() {
 	b.hiBuf = b.hiBuf[:0]
 }
 
+func (b *keyBounds) scrubPlaintext() {
+	clear(b.loBuf[:cap(b.loBuf)])
+	clear(b.hiBuf[:cap(b.hiBuf)])
+	b.loBuf = b.loBuf[:0]
+	b.hiBuf = b.hiBuf[:0]
+}
+
+// stageSeekProbe normalizes a nil probe to a non-nil empty key (keeping nil
+// reserved for unbounded internal merge bounds) and detaches non-empty probes
+// into *dst whenever the cursor has already populated a key arena, protecting
+// caller slices borrowed from c.Key() across filter changes and re-seeks while
+// keeping cold first seeks zero-copy and warm seeks zero-allocation.
+func stageSeekProbe(probe []byte, hasArena bool, dst *[]byte) []byte {
+	if probe == nil {
+		return emptyKey()
+	}
+	if len(probe) > 0 && hasArena {
+		*dst = append((*dst)[:0], probe...)
+		return *dst
+	}
+	return probe
+}
+
+// clampSeekGE clamps probe into an active [lo, hi) range for SeekGE, returning
+// ok=false when the bounded scan is empty (empty range or probe >= hi).
+func (b *keyBounds) clampSeekGE(probe []byte) ([]byte, bool) {
+	if b.empty {
+		return nil, false
+	}
+	if b.hasLo && bytes.Compare(probe, b.lo) < 0 {
+		probe = b.lo
+	}
+	if b.hasHi && bytes.Compare(probe, b.hi) >= 0 {
+		return nil, false
+	}
+	return probe, true
+}
+
+// clampSeekLT clamps probe into an active [lo, hi) range for SeekLT, returning
+// ok=false when no key strictly below probe can lie within [lo, hi).
+func (b *keyBounds) clampSeekLT(probe []byte) ([]byte, bool) {
+	if b.empty {
+		return nil, false
+	}
+	if b.hasHi && bytes.Compare(probe, b.hi) > 0 {
+		probe = b.hi
+	}
+	if len(probe) == 0 || (b.hasLo && bytes.Compare(probe, b.lo) <= 0) {
+		return nil, false
+	}
+	return probe, true
+}
+
 func (b *keyBounds) setRange(lo, hi []byte) {
 	if lo == nil && hi == nil {
 		b.clear()

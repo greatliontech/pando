@@ -1307,21 +1307,11 @@ func (m *mergeCursor) SeekGE(probe []byte) bool {
 	if !m.live() {
 		return false
 	}
-	if probe == nil {
-		probe = emptyKey() // a nil probe is the empty key; nil bounds mean unbounded below
-	} else if len(probe) > 0 && (cap(m.earena) > 0 || cap(m.key) > 0) {
-		m.seekBuf = append(m.seekBuf[:0], probe...)
-		probe = m.seekBuf
-	}
+	probe = stageSeekProbe(probe, cap(m.earena) > 0 || cap(m.key) > 0, &m.seekBuf)
 	if m.boundsActive() {
-		if m.boundsEmpty() {
-			m.valid = false
-			return m.checkEmptySuffixRoot()
-		}
-		if m.bounds.hasLo && bytes.Compare(probe, m.bounds.lo) < 0 {
-			probe = m.bounds.lo
-		}
-		if m.bounds.hasHi && bytes.Compare(probe, m.bounds.hi) >= 0 {
+		var ok bool
+		probe, ok = m.bounds.clampSeekGE(probe)
+		if !ok {
 			m.valid = false
 			return m.checkEmptySuffixRoot()
 		}
@@ -1362,21 +1352,11 @@ func (m *mergeCursor) SeekLT(probe []byte) bool {
 	if !m.live() {
 		return false
 	}
-	if probe == nil {
-		probe = emptyKey() // a nil probe is the empty key; nil bounds mean unbounded below
-	} else if len(probe) > 0 && (cap(m.earena) > 0 || cap(m.key) > 0) {
-		m.seekBuf = append(m.seekBuf[:0], probe...)
-		probe = m.seekBuf
-	}
+	probe = stageSeekProbe(probe, cap(m.earena) > 0 || cap(m.key) > 0, &m.seekBuf)
 	if m.boundsActive() {
-		if m.boundsEmpty() {
-			m.valid = false
-			return m.checkEmptySuffixRoot()
-		}
-		if m.bounds.hasHi && bytes.Compare(probe, m.bounds.hi) > 0 {
-			probe = m.bounds.hi
-		}
-		if len(probe) == 0 || (m.bounds.hasLo && bytes.Compare(probe, m.bounds.lo) <= 0) {
+		var ok bool
+		probe, ok = m.bounds.clampSeekLT(probe)
+		if !ok {
 			m.valid = false
 			return m.checkEmptySuffixRoot()
 		}

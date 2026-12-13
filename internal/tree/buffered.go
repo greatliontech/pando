@@ -233,21 +233,7 @@ func resolveMsg(m node.Msg) ([]byte, bool, error) {
 }
 
 func (t *Tree) stageTopMsg(m *node.Msg) {
-	need := len(m.Key) + len(m.Val)
-	b := t.putScratch[:0]
-	if cap(b) < need {
-		b = make([]byte, 0, max(need, 128))
-	}
-	if len(m.Key) > 0 {
-		b = append(b, m.Key...)
-		m.Key = b[:len(b):len(b)]
-	}
-	if len(m.Val) > 0 {
-		vo := len(b)
-		b = append(b, m.Val...)
-		m.Val = b[vo:len(b):len(b)]
-	}
-	t.putScratch = b
+	m.Key, m.Val = t.stagePair(m.Key, m.Val)
 }
 
 // putBuffered enqueues a put at the root buffer. A leaf-only tree has
@@ -1247,6 +1233,21 @@ type drainFrame struct {
 	keep  []node.Msg
 	merge []node.Msg
 	blob  []byte
+}
+
+func (df *drainFrame) reset() {
+	clear(df.msgs[:cap(df.msgs)])
+	df.msgs = df.msgs[:0]
+	clear(df.keep[:cap(df.keep)])
+	df.keep = df.keep[:0]
+	clear(df.merge[:cap(df.merge)])
+	df.merge = df.merge[:0]
+	df.blob = df.blob[:0]
+}
+
+func (df *drainFrame) scrubPlaintext() {
+	clear(df.blob[:cap(df.blob)])
+	df.blob = df.blob[:0]
 }
 
 func (t *Tree) pushDrain() *drainFrame {

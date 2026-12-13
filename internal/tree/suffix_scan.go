@@ -26,6 +26,19 @@ func (f *suffixFilter) clear() {
 	f.hasMin = false
 	f.hasMax = false
 	f.tailActive = false
+	f.qMinU64 = 0
+	f.qMaxU64 = 0
+	f.minBuf = f.minBuf[:0]
+	f.maxBuf = f.maxBuf[:0]
+}
+
+func (f *suffixFilter) scrubPlaintext() {
+	clear(f.minBuf[:cap(f.minBuf)])
+	f.minBuf = f.minBuf[:0]
+	clear(f.maxBuf[:cap(f.maxBuf)])
+	f.maxBuf = f.maxBuf[:0]
+	f.qMinU64 = 0
+	f.qMaxU64 = 0
 }
 
 func (f *suffixFilter) set(w int, lo, hi []byte) error {

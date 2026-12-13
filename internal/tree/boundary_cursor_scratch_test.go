@@ -318,6 +318,61 @@ func TestCursorMidWindowPoisonSetRootResetBoundAndEncryptedWalkScrub(t *testing.
 				t.Fatalf("%s retained non-zero plaintext after ReleasePages", name)
 			}
 		}
+
+		// Encrypted Cursor.ReleasePages must also scrub suffixFilter (minBuf, maxBuf, qMinU64, qMaxU64)
+		// and keyBounds (loBuf, hiBuf) completely.
+		sfxCfg := cfg
+		sfxCfg.SuffixWidth = 13
+		sfxRd := NewReader(sfxCfg, node.LeafInterleaved{}, node.BranchPlain{}, 0, m)
+		sfxCur := sfxRd.Cursor()
+		sfxCur.SetBounds([]byte("secret-lo-bound"), []byte("secret-hi-bound"))
+		sfxCur.SetSuffixBounds([]byte("1234567890123"), []byte("9876543210987"))
+		if sfxCur.sfx == nil || sfxCur.sfx.qMinU64 == 0 || sfxCur.sfx.qMaxU64 == 0 {
+			t.Fatal("expected non-zero qMinU64/qMaxU64 after SetSuffixBounds")
+		}
+		sfxCur.ReleasePages()
+		if sfxCur.sfx.qMinU64 != 0 || sfxCur.sfx.qMaxU64 != 0 || len(sfxCur.sfx.minBuf) != 0 || len(sfxCur.sfx.maxBuf) != 0 {
+			t.Fatalf("suffixFilter retained state after ReleasePages: qMin=%#x qMax=%#x lenMin=%d lenMax=%d",
+				sfxCur.sfx.qMinU64, sfxCur.sfx.qMaxU64, len(sfxCur.sfx.minBuf), len(sfxCur.sfx.maxBuf))
+		}
+		for name, buf := range map[string][]byte{
+			"sfx.minBuf":   sfxCur.sfx.minBuf,
+			"sfx.maxBuf":   sfxCur.sfx.maxBuf,
+			"bounds.loBuf": sfxCur.bounds.loBuf,
+			"bounds.hiBuf": sfxCur.bounds.hiBuf,
+		} {
+			if hasNonZero(buf) {
+				t.Fatalf("%s retained non-zero plaintext after Cursor.ReleasePages", name)
+			}
+		}
+
+		// Poisoned encrypted writer (e.g., unsorted Load formatting plaintext keys into
+		// t.poisoned) must also release poisoned, tcErr, and units on ReleasePages().
+		var poisonCtrs UnitCounters
+		poisonTr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchPlain{}, 0, m, &poisonCtrs)
+		loadStep := 0
+		if err := poisonTr.Load(func() ([]byte, []byte, bool, error) {
+			loadStep++
+			switch loadStep {
+			case 1:
+				return []byte("secret-z"), []byte("v1"), true, nil
+			case 2:
+				return []byte("secret-a"), []byte("v2"), true, nil
+			default:
+				return nil, nil, false, nil
+			}
+		}); !errors.Is(err, ErrUnsorted) {
+			t.Fatalf("expected ErrUnsorted, got %v", err)
+		}
+		if poisonTr.poisoned == nil || poisonTr.units == nil {
+			t.Fatal("expected non-nil poisoned and units before ReleasePages")
+		}
+		poisonTr.tcErr = errors.New("parked-secret-key")
+		poisonTr.ReleasePages()
+		if poisonTr.poisoned != nil || poisonTr.tcErr != nil || poisonTr.units != nil {
+			t.Fatalf("ReleasePages retained error/counter refs: poisoned=%v tcErr=%v units=%v",
+				poisonTr.poisoned, poisonTr.tcErr, poisonTr.units)
+		}
 	})
 }
 

@@ -96,14 +96,9 @@ type Tree struct {
 	path         []level          // write-descent scratch
 	sc2kids      []node.UnitID    // bounds-recompute scratch
 	chainScratch []node.ChainPage // sidecar-chain read scratch
-	jbufs        [][]byte         // judged-frame copies, one per walk depth (judgedPage)
-	sbuf         []byte           // the judged sidecar copy under a judging walk
-	sbufs        [][]byte         // per-hop judged sidecar copies for single-pass chain adoption
-	putScratch   []byte           // top-level Put/Delete caller-slice aliasing staging buffer
-	extHeadBuf   []byte           // judged overflow-head copy for relocation
-	extBodyBuf   []byte           // judged overflow-body copy for relocation
-	tcFn         node.TailCompare // cached t.tc method value (0-alloc comparator argument)
-	tcErr        error            // a parked fault: a comparator's extent read, a retirement's run (park)
+	judgedScratch
+	tcFn  node.TailCompare // cached t.tc method value (0-alloc comparator argument)
+	tcErr error            // a parked fault: a comparator's extent read, a retirement's run (park)
 	// skip, while a lenient drop walks, takes what the walk cannot
 	// vouch for in place of park: the page or run head, the units it
 	// names that go unretired, and the verdict (DropLenient).
@@ -413,7 +408,66 @@ func (t *Tree) ReleasePages() {
 	}
 	t.justVerified = false
 	t.hintExtra = t.hintExtra[:0]
+	t.poisoned, t.tcErr, t.units = nil, nil, nil
 	t.r, t.w = nil, nil
+}
+
+// judgedScratch groups the private judged-copy and top-level caller-staging
+// byte buffers owned by a Tree handle. Embedded by value on Tree for zero
+// indirection while encapsulating write-end reset, caller-slice detaching, and
+// encrypted plaintext scrubbing in one place.
+type judgedScratch struct {
+	jbufs      [][]byte // judged-frame copies, one per walk depth (judgedPage)
+	sbuf       []byte   // judged sidecar copy under a judging walk
+	sbufs      [][]byte // per-hop judged sidecar copies for single-pass chain adoption
+	putScratch []byte   // top-level Put/Delete/DeleteRange caller-slice aliasing staging buffer
+	extHeadBuf []byte   // judged overflow-head copy for relocation
+	extBodyBuf []byte   // judged overflow-body copy for relocation
+}
+
+func (s *judgedScratch) reset() {
+	s.putScratch = s.putScratch[:0]
+}
+
+func (s *judgedScratch) stagePair(a, b []byte) ([]byte, []byte) {
+	need := len(a) + len(b)
+	if need == 0 {
+		return a, b
+	}
+	buf := s.putScratch[:0]
+	if cap(buf) < need {
+		buf = make([]byte, 0, max(need, 128))
+	}
+	if len(a) > 0 {
+		buf = append(buf, a...)
+		a = buf[:len(buf):len(buf)]
+	}
+	if len(b) > 0 {
+		off := len(buf)
+		buf = append(buf, b...)
+		b = buf[off:len(buf):len(buf)]
+	}
+	s.putScratch = buf
+	return a, b
+}
+
+func (s *judgedScratch) scrubPlaintext() {
+	for i := range s.jbufs {
+		clear(s.jbufs[i][:cap(s.jbufs[i])])
+		s.jbufs[i] = s.jbufs[i][:0]
+	}
+	clear(s.sbuf[:cap(s.sbuf)])
+	s.sbuf = s.sbuf[:0]
+	for i := range s.sbufs {
+		clear(s.sbufs[i][:cap(s.sbufs[i])])
+		s.sbufs[i] = s.sbufs[i][:0]
+	}
+	clear(s.putScratch[:cap(s.putScratch)])
+	s.putScratch = s.putScratch[:0]
+	clear(s.extHeadBuf[:cap(s.extHeadBuf)])
+	s.extHeadBuf = s.extHeadBuf[:0]
+	clear(s.extBodyBuf[:cap(s.extBodyBuf)])
+	s.extBodyBuf = s.extBodyBuf[:0]
 }
 
 func (t *Tree) releaseWritePages() {
@@ -422,37 +476,20 @@ func (t *Tree) releaseWritePages() {
 	clear(t.wcPath[:cap(t.wcPath)])
 	t.wcPath = t.wcPath[:0]
 	for _, df := range t.drainStack {
-		clear(df.msgs[:cap(df.msgs)])
-		df.msgs = df.msgs[:0]
-		clear(df.keep[:cap(df.keep)])
-		df.keep = df.keep[:0]
-		clear(df.merge[:cap(df.merge)])
-		df.merge = df.merge[:0]
-		df.blob = df.blob[:0]
+		df.reset()
 	}
 	t.drainTop = 0
 	for _, pb := range t.enqPathStack {
 		clear(pb[:])
 	}
 	t.enqPathTop = 0
-	clear(t.rl.kept[:cap(t.rl.kept)])
-	t.rl.kept = t.rl.kept[:0]
-	t.rl.spans = t.rl.spans[:0]
-	t.rl.arena = t.rl.arena[:0]
-	t.rl.refs = t.rl.refs[:0]
-	t.rl.vrefs = t.rl.vrefs[:0]
-	t.rl.lo, t.rl.hi = nil, nil
-	t.rl.walkErr = nil
+	t.rl.reset()
 	for _, lv := range t.rbLevels {
-		clear(lv.seps[:cap(lv.seps)])
-		lv.seps = lv.seps[:0]
-		lv.fates = lv.fates[:0]
-		lv.surv = lv.surv[:0]
-		lv.arena = lv.arena[:0]
+		lv.reset()
 	}
 	t.rbCur = nil
 	t.rm.reset()
-	t.putScratch = t.putScratch[:0]
+	t.judgedScratch.reset()
 	t.rangeSurvivors = t.rangeSurvivors[:0]
 	t.survivorErr = nil
 	t.frameRefErr = nil
@@ -478,33 +515,14 @@ func (t *Tree) releaseEncryptedPages() {
 		t.sepBuf[i] = t.sepBuf[i][:0]
 	}
 	for _, df := range t.drainStack {
-		clear(df.blob[:cap(df.blob)])
-		df.blob = df.blob[:0]
+		df.scrubPlaintext()
 	}
-	clear(t.rl.arena[:cap(t.rl.arena)])
-	t.rl.arena = t.rl.arena[:0]
+	t.rl.scrubPlaintext()
 	for _, lv := range t.rbLevels {
-		clear(lv.arena[:cap(lv.arena)])
-		lv.arena = lv.arena[:0]
+		lv.scrubPlaintext()
 	}
-	for i := range t.jbufs {
-		clear(t.jbufs[i][:cap(t.jbufs[i])])
-		t.jbufs[i] = t.jbufs[i][:0]
-	}
-	clear(t.sbuf[:cap(t.sbuf)])
-	t.sbuf = t.sbuf[:0]
-	for i := range t.sbufs {
-		clear(t.sbufs[i][:cap(t.sbufs[i])])
-		t.sbufs[i] = t.sbufs[i][:0]
-	}
-	clear(t.putScratch[:cap(t.putScratch)])
-	t.putScratch = t.putScratch[:0]
-	clear(t.rm.arena[:cap(t.rm.arena)])
-	t.rm.arena = t.rm.arena[:0]
-	clear(t.extHeadBuf[:cap(t.extHeadBuf)])
-	t.extHeadBuf = t.extHeadBuf[:0]
-	clear(t.extBodyBuf[:cap(t.extBodyBuf)])
-	t.extBodyBuf = t.extBodyBuf[:0]
+	t.rm.scrubPlaintext()
+	t.judgedScratch.scrubPlaintext()
 }
 
 // UnitCounters is a tree's write-attribution counter set: the

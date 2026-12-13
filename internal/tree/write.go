@@ -350,10 +350,7 @@ func (t *Tree) appendFast(key, val []byte) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if len(key) > 0 {
-		t.putScratch = append(t.putScratch[:0], key...)
-		key = t.putScratch[:len(key):len(key)]
-	}
+	key, _ = t.stagePair(key, nil)
 	if ok, err := t.leaf.Insert(&t.cfg, leafBuf, &t.sc, e, t.tcFn); err != nil {
 		return false, t.verdict(t.wcLeafID, err)
 	} else if ok {
@@ -452,22 +449,12 @@ func (t *Tree) putPlain(key, val []byte) error {
 		// In a write transaction, caller key or inline val slices may borrow
 		// directly from leafBuf via Get; detach them before upsertLeaf's
 		// delete-before-insert step mutates leafBuf in place.
-		need := len(key) + len(e.Val)
-		b := t.putScratch[:0]
-		if cap(b) < need {
-			b = make([]byte, 0, max(need, 128))
+		if e.ValExt == nil {
+			key, e.Val = t.stagePair(key, e.Val)
+		} else {
+			key, _ = t.stagePair(key, nil)
 		}
-		if len(key) > 0 {
-			b = append(b, key...)
-			key = b[:len(b):len(b)]
-			e.Key = key
-		}
-		if e.ValExt == nil && len(e.Val) > 0 {
-			vo := len(b)
-			b = append(b, e.Val...)
-			e.Val = b[vo:len(b):len(b)]
-		}
-		t.putScratch = b
+		e.Key = key
 	}
 	// The cache is a proof about the cached leaf's state at arming —
 	// rightmost, with wcLastKey its maximum. Any write into that leaf

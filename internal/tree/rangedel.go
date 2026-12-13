@@ -316,6 +316,11 @@ func (rm *rangeMsgScratch) reset() {
 	rm.arena = rm.arena[:0]
 }
 
+func (rm *rangeMsgScratch) scrubPlaintext() {
+	clear(rm.arena[:cap(rm.arena)])
+	rm.arena = rm.arena[:0]
+}
+
 func (rm *rangeMsgScratch) appendMsg(m node.Msg) {
 	ko := len(rm.arena)
 	rm.arena = append(rm.arena, m.Key...)
@@ -467,22 +472,7 @@ func (t *Tree) rangeDelete(rd *rangeWalk, id node.UnitID, lo, hi []byte, depth i
 		return 0, true, nil
 	}
 	if depth == 0 {
-		if need := len(lo) + len(hi); need > 0 {
-			b := t.putScratch[:0]
-			if cap(b) < need {
-				b = make([]byte, 0, max(need, 128))
-			}
-			if len(lo) > 0 {
-				b = append(b, lo...)
-				lo = b[:len(b):len(b)]
-			}
-			if len(hi) > 0 {
-				off := len(b)
-				b = append(b, hi...)
-				hi = b[off:len(b):len(b)]
-			}
-			t.putScratch = b
-		}
+		lo, hi = t.stagePair(lo, hi)
 	}
 	origEpoch := t.w.MaxAllocEpoch(id, t.runUnits)
 	nid, b, isLeaf, err := t.writableChild(id, parentEpoch)
@@ -522,6 +512,22 @@ type rangeLeafScratch struct {
 	kept  []node.Entry
 }
 
+func (rl *rangeLeafScratch) reset() {
+	clear(rl.kept[:cap(rl.kept)])
+	rl.kept = rl.kept[:0]
+	rl.spans = rl.spans[:0]
+	rl.arena = rl.arena[:0]
+	rl.refs = rl.refs[:0]
+	rl.vrefs = rl.vrefs[:0]
+	rl.lo, rl.hi = nil, nil
+	rl.walkErr = nil
+}
+
+func (rl *rangeLeafScratch) scrubPlaintext() {
+	clear(rl.arena[:cap(rl.arena)])
+	rl.arena = rl.arena[:0]
+}
+
 type rangeChild struct {
 	id         node.UnitID
 	kOff, kLen int
@@ -537,6 +543,19 @@ type rangeBranchLevel struct {
 	fates []rangeChild
 	surv  []rangeChild
 	seps  []node.Sep
+}
+
+func (lv *rangeBranchLevel) reset() {
+	clear(lv.seps[:cap(lv.seps)])
+	lv.seps = lv.seps[:0]
+	lv.fates = lv.fates[:0]
+	lv.surv = lv.surv[:0]
+	lv.arena = lv.arena[:0]
+}
+
+func (lv *rangeBranchLevel) scrubPlaintext() {
+	clear(lv.arena[:cap(lv.arena)])
+	lv.arena = lv.arena[:0]
 }
 
 func (t *Tree) rbLevel(depth int) *rangeBranchLevel {
