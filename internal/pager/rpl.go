@@ -1581,3 +1581,291 @@ func (p *Pager) sumListed() uint64 {
 	p.walkListed(0, p.headSkip, func(e rplEntry) { n += uint64(e.count) })
 	return n
 }
+
+// doRelease lowers the allocation frontier over the pool-held tail:
+// the largest W such that every page in [W, highWater) sits in the
+// free pool. Those runs leave the pool (their terminal disposition is
+// "released", not re-retirement), and the file truncation is owed
+// once a meta slot names the lowered frontier. A tail touched by
+// anything not pool-held — live pages, this batch's writes, log
+// segments — bounds W above it, so nothing referenced is ever
+// released.
+func (p *Pager) doRelease() {
+	p.releaseArmed = false
+	p.poolNorm()
+	if len(p.freePool) == 0 {
+		return
+	}
+	runs := p.freePool
+	w := p.highWater
+	for i := len(runs) - 1; i >= 0; i-- {
+		if runs[i].first+node.UnitID(runs[i].n) < w {
+			break // gap: something not pool-held sits below w
+		}
+		if runs[i].first < w {
+			w = runs[i].first
+		}
+	}
+	// The releasing commit still needs pool pages for its own RPL
+	// segments (composeRPL runs after this): releasing the entire
+	// covered tail would force fresh growth at the very boundary just
+	// lowered — an oscillation that forfeits every shrink. Hold back a
+	// small segment reserve at the bottom of the released range, and
+	// skip releases smaller than it.
+	segReserve := p.segReserveUnits()
+	if w+segReserve >= p.highWater {
+		return
+	}
+	w += segReserve
+	// Released pages leave the ledger too: past the lowered frontier
+	// their ids can be re-handed out by fresh growth, which never
+	// strikes — a stale entry would name live pages (harm bounded to
+	// chooser/placement skips, but nothing else could ever clear it).
+	p.strikePacked(w, ^node.UnitID(0))
+	// w now sits segReserve pages above a run start — usually mid-run.
+	// The straddling run SPLITS at w: its below-w prefix stays pooled
+	// (the segment reserve), its at-or-above-w tail releases. Keeping
+	// the run whole would leave pool pages above the lowered frontier,
+	// and the pool serving one while fresh growth re-allocates the
+	// same id is a double allocation — two live pages aliased.
+	p.poolExcise(w, ^node.UnitID(0), nil)
+	p.stagedReleased = uint64(p.highWater - w)
+	p.highWater = w
+	if p.frozen > w {
+		p.frozen = w
+	}
+	p.stagedShrink = int64(w) * UnitSize
+	p.syncReleaseOwed()
+}
+
+// applyShrink truncates the file to a released frontier once the slot
+// naming it is durable. A failure leaves a longer-than-needed file —
+// harmless residue the next release retries. The after-the-slot
+// ordering is robustness, not a correctness dependency: released
+// pages were pool-held, hence RPL-listed in every prior durable
+// state, so a recovery landing on an older slot re-pulls them and
+// rewrites before any read — a shrink racing the crash either way
+// never strands a readable reference past the file end.
+func (p *Pager) applyShrink() {
+	// Reached only after a slot naming the lowered frontier is
+	// durable — the release is real from here even if the truncation
+	// itself fails (a longer-than-needed file is harmless residue).
+	// Self-guarding: a stale target below the CURRENT frontier is
+	// never applied — if the file grew past an owed shrink before a
+	// slot-writing moment consumed it, truncating to the stale target
+	// would chop committed pages; the shrink is simply forfeited (the
+	// release itself was already durable with its slot).
+	p.releasedUnits.Add(p.pendingReleased)
+	p.pendingReleased = 0
+	if p.pendingShrink == 0 {
+		return
+	}
+	if p.pendingShrink >= p.fileSize || p.pendingShrink < int64(p.highWater)*UnitSize {
+		p.pendingShrink, p.pendingShrinkSeq = 0, 0
+		p.syncReleaseOwed()
+		return
+	}
+	var extBuf [16]ReaderPin
+	for _, ep := range p.coordReadersInto(extBuf[:0], p.meta.Seq) {
+		if ep.Unsettled || ep.Seq < p.pendingShrinkSeq {
+			return
+		}
+	}
+	// Snapshot gate: a pinned snapshot whose window predates the
+	// release could turn a CORRUPT reference into the gap into a
+	// mapping fault mid-read (its valid references all sit below the
+	// target by the reclaim-floor argument, but the corrupt-reference
+	// contract is an error, never a fault). Defer the owed truncation
+	// until no such pin remains — retried at every slot-writing
+	// moment; the live-size clamp in Snap reads stays as the belt.
+	if WindowsShrinkGate {
+		p.shrinkMu.lock()
+		defer p.shrinkMu.unlock()
+	}
+	deferShrink := false
+	p.lockSnaps()
+	for _, sn := range p.snaps {
+		if sn.Refs() > 0 && (WindowsShrinkGate || sn.fileSize > p.pendingShrink) {
+			deferShrink = true
+			break
+		}
+	}
+	p.snapsMu.Unlock()
+	if deferShrink {
+		return
+	}
+	if p.coord != nil {
+		p.coord.BeginShrink()
+		defer p.coord.EndShrink()
+	}
+	if err := p.f.Truncate(p.pendingShrink); err == nil {
+		p.fileSize = p.pendingShrink
+		p.liveFileSize.Store(p.pendingShrink)
+	} else if WindowsShrinkGate && isShrinkBusy(err) {
+		return
+	}
+	p.pendingShrink, p.pendingShrinkSeq = 0, 0
+	p.syncReleaseOwed()
+}
+
+// RPLUnits reports retired-page-log storage composed this open, in
+// 4 KiB units — physical page writes attributed to no tree (the
+// dominant non-tree term of the write-attribution residual; scales
+// with retirement churn).
+func (p *Pager) RPLUnits() uint64 { return p.rplUnits.Load() }
+
+// ListedUnits reports the durable reclaim backlog: units listed in
+// the retired-page log awaiting reuse or release. One of the health
+// surface's two write-pressure classes (the other is the write-queue
+// backlog, reported at the engine tier).
+func (p *Pager) ListedUnits() uint64 { return p.listedUnits.Load() }
+
+func (p *Pager) syncReleaseOwed() {
+	p.releaseOwedAtomic.Store(p.pendingShrink != 0 || p.stagedShrink != 0)
+}
+
+// ReleaseOwed reports release state awaiting a slot-writing moment —
+// an owed shrink, or staged state an in-flight commit would promote.
+func (p *Pager) ReleaseOwed() bool {
+	return p.pendingShrink != 0 || p.stagedShrink != 0
+}
+
+// ReleaseOwedAtomic is ReleaseOwed safe to read off the committer goroutine.
+func (p *Pager) ReleaseOwedAtomic() bool {
+	return p.releaseOwedAtomic.Load()
+}
+
+// ArmRelease asks the next slot-writing moment (this commit in
+// every-commit sync; the next checkpoint in anchored sync) to lower
+// the frontier over the pool-held tail and shrink the file.
+func (p *Pager) ArmRelease() { p.releaseArmed = true }
+
+// ReleasedUnits reports units released by frontier lowering this open.
+func (p *Pager) ReleasedUnits() uint64 { return p.releasedUnits.Load() }
+
+// MaintStates returns the metas of every acquirable state: the
+// current published state, the anchor (recovery's landing), and every
+// pinned snapshot — the sweep's reachability sources. Returns an error
+// wrapping node.ErrStructure if any live OS-locked cross-process reader
+// slot has an unsettled generation seqlock whose pinned root cannot be
+// read safely. Write-path callers only.
+func (p *Pager) MaintStates() ([]file.Meta, error) {
+	var extBuf [16]ReaderPin
+	extPins := p.coordReadersInto(extBuf[:0], p.meta.Seq)
+	for _, ep := range extPins {
+		if ep.Unsettled {
+			return nil, fmt.Errorf("%w: cross-process reader slot (pid %d) has unsettled generation", node.ErrStructure, ep.PID)
+		}
+	}
+	p.lockSnaps()
+	out := make([]file.Meta, 0, 2+len(p.snaps)+len(extPins))
+	out = append(out, p.meta, p.anchorMeta)
+	for _, s := range p.snaps {
+		out = append(out, s.meta)
+	}
+	p.snapsMu.Unlock()
+	for _, ep := range extPins {
+		out = append(out, file.Meta{
+			Version:  file.FormatVersion,
+			UnitSize: UnitSize,
+			Seq:      ep.Seq,
+			Root:     uint64(ep.Root),
+		})
+	}
+	return out, nil
+}
+
+// accountedRuns visits every batch-local run pulled off the log but
+// not yet re-listed: the free pool and the pin-blocked set. The ONE
+// enumerator of the pulled state — an accounting pass that walks the
+// pool but forgets the blocked set classifies blocked pages leaked,
+// re-retires them, and double-lists the run (two future allocations
+// of one page).
+func (p *Pager) accountedRuns(f func(first node.UnitID, n int)) {
+	for _, r := range p.poolRuns() {
+		f(r.first, r.n)
+	}
+	for _, e := range p.blocked {
+		f(e.first, int(e.count))
+	}
+}
+
+// RPLReach visits the retired-page log's own footprint: every chain
+// segment, every listed run at or after the consumption cursor, and
+// the batch-local pulled state (accounted pages, not leaks).
+// Write-path callers only.
+func (p *Pager) RPLReach(listed func(first node.UnitID, count int)) {
+	for _, seg := range p.rpl {
+		listed(seg.id, 1)
+	}
+	p.walkListed(p.cursorSeg, p.cursorEnt, func(e rplEntry) {
+		listed(e.first, int(e.count))
+	})
+	p.accountedRuns(func(first node.UnitID, n int) { listed(first, n) })
+}
+
+// BatchReach visits the open batch's own footprint: every page the
+// batch has allocated and every page it has marked retired so far.
+// The sweep's accounting needs both — a shared group-commit batch may
+// hold earlier updates' work, published or properly listed by the
+// very commit the sweep rides, and neither class is a leak.
+// Write-path callers only.
+func (p *Pager) BatchReach(listed func(first node.UnitID, count int)) {
+	for _, a := range p.batchAllocs {
+		listed(a.first, a.n)
+	}
+	for _, id := range p.retired {
+		listed(id, 1)
+	}
+}
+
+// ClearQuarantinedThrough settles the surfaced quarantine count once a
+// sweep has marked every acquirable state with no state preceding the
+// newest quarantined RPL truncation (oldestMarked >= qNewestSeq).
+func (p *Pager) ClearQuarantinedThrough(oldestMarked uint64) {
+	p.quarantineMu.Lock()
+	if p.qCount > 0 && p.qNewestSeq <= oldestMarked {
+		p.qCount = 0
+		p.qNewestSeq = 0
+		p.quarantined.Store(0)
+	}
+	p.quarantineMu.Unlock()
+}
+
+// leakMark is what the next commit does to the meta's leak-pending
+// flag (REQ-reclaim-drop-lenient): keep it, set it (the batch holds
+// a lenient drop with a fault), or settle it (the batch holds a
+// sweep that settled every standing signal).
+const (
+	leakMarkKeep = iota
+	leakMarkSet
+	leakMarkSettle
+)
+
+// MarkLeak makes the next commit set the meta's leak-pending flag; a
+// settle requested earlier in the batch is overridden — the new leak
+// stands.
+func (p *Pager) MarkLeak() { p.leakMark = leakMarkSet }
+
+// SettleLeak makes the next commit clear the meta's leak-pending flag
+// unless a leak is marked in the same batch.
+func (p *Pager) SettleLeak() {
+	if p.leakMark != leakMarkSet {
+		p.leakMark = leakMarkSettle
+	}
+}
+
+// LeakPending reports the committed meta's leak-pending flag.
+func (p *Pager) LeakPending() bool { return p.meta.Flags&file.FlagLeakPending != 0 }
+
+// resetTransientPoolState resets batch-scoped pool, pin-blocked, staged-shrink,
+// leak-intent, and scan-validity state (shared by Abort and peer adoption).
+func (p *Pager) resetTransientPoolState() {
+	p.leakMark = leakMarkKeep
+	p.poolReset()
+	p.blocked = p.blocked[:0]
+	p.blockedUsed = 0
+	p.scanValid = false
+	p.stagedShrink, p.stagedReleased = 0, 0
+	p.syncReleaseOwed()
+}
