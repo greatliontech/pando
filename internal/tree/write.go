@@ -430,6 +430,9 @@ func (t *Tree) splitLeaf(leafID node.UnitID, page []byte, e node.Entry, rightEdg
 	stage := node.StagingPage(cfg, &t.sc)
 	kmax := t.leaf.Build(cfg, stage, ents)
 	if kmax == n {
+		if err := node.RecomputeSuffixBounds(cfg, stage, ents, t.keyTail); err != nil {
+			return seps, 0, nil, false, err
+		}
 		copy(page[:cfg.PageSize], stage)
 		return seps, 0, nil, appendedLast, nil
 	}
@@ -484,9 +487,13 @@ func (t *Tree) splitLeaf(leafID node.UnitID, page []byte, e node.Entry, rightEdg
 			if err := t.buildLeafDense(rbuf, ents[1:], origGroups); err != nil {
 				return seps, 0, nil, false, err
 			}
-			if t.leaf.Build(cfg, page, ents[:1]) != 1 {
+			if t.leaf.Build(cfg, stage, ents[:1]) != 1 {
 				return seps, 0, nil, false, fmt.Errorf("%w: leaf split: singleton left entry failed to build", ErrCorrupt)
 			}
+			if err := node.RecomputeSuffixBounds(cfg, stage, ents[:1], t.keyTail); err != nil {
+				return seps, 0, nil, false, err
+			}
+			copy(page[:cfg.PageSize], stage)
 			sep, err := t.splitSeparator(ents[0], ents[1])
 			if err != nil {
 				return seps, 0, nil, false, err
@@ -504,6 +511,9 @@ func (t *Tree) splitLeaf(leafID node.UnitID, page []byte, e node.Entry, rightEdg
 			if t.leaf.Build(cfg, rbuf, ents[n-1:]) != 1 {
 				return seps, 0, nil, false, fmt.Errorf("%w: leaf split: singleton right entry failed to build", ErrCorrupt)
 			}
+			if err := node.RecomputeSuffixBounds(cfg, rbuf, ents[n-1:], t.keyTail); err != nil {
+				return seps, 0, nil, false, err
+			}
 			sep, err := t.splitSeparator(ents[n-2], ents[n-1])
 			if err != nil {
 				return seps, 0, nil, false, err
@@ -512,18 +522,21 @@ func (t *Tree) splitLeaf(leafID node.UnitID, page []byte, e node.Entry, rightEdg
 			seps[0] = sep
 			return seps, 1, rbuf, true, nil
 		}
-		t.clipScratch = node.ClipGroupCounts(t.clipScratch[:0], origGroups, 0, insertIdx)
-		if err := t.buildLeafDense(page, ents[:insertIdx], t.clipScratch); err != nil {
-			return seps, 0, nil, false, err
-		}
 		midID, midBuf := t.allocNode(kindLeaf)
 		if t.leaf.Build(cfg, midBuf, ents[insertIdx:insertIdx+1]) != 1 {
 			return seps, 0, nil, false, fmt.Errorf("%w: 3-way leaf split: singleton middle entry failed to build", ErrCorrupt)
+		}
+		if err := node.RecomputeSuffixBounds(cfg, midBuf, ents[insertIdx:insertIdx+1], t.keyTail); err != nil {
+			return seps, 0, nil, false, err
 		}
 		var rid node.UnitID
 		rid, rbuf = t.allocNode(kindLeaf)
 		t.clipScratch = node.ClipGroupCounts(t.clipScratch[:0], origGroups, insertIdx, n-1)
 		if err := t.buildLeafDense(rbuf, ents[insertIdx+1:], t.clipScratch); err != nil {
+			return seps, 0, nil, false, err
+		}
+		t.clipScratch = node.ClipGroupCounts(t.clipScratch[:0], origGroups, 0, insertIdx)
+		if err := t.buildLeafDense(page, ents[:insertIdx], t.clipScratch); err != nil {
 			return seps, 0, nil, false, err
 		}
 		sep0, err := t.splitSeparator(ents[insertIdx-1], ents[insertIdx])
@@ -541,12 +554,19 @@ func (t *Tree) splitLeaf(leafID node.UnitID, page []byte, e node.Entry, rightEdg
 	}
 	var rid node.UnitID
 	rid, rbuf = t.allocNode(kindLeaf)
-	if t.leaf.Build(&t.splitCfg, page, ents[:k]) != k {
-		return seps, 0, nil, false, fmt.Errorf("%w: leaf split: feasible left pivot failed to build", ErrCorrupt)
-	}
 	if t.leaf.Build(&t.splitCfg, rbuf, ents[k:]) != n-k {
 		return seps, 0, nil, false, fmt.Errorf("%w: leaf split: feasible right pivot failed to build", ErrCorrupt)
 	}
+	if err := node.RecomputeSuffixBounds(&t.splitCfg, rbuf, ents[k:], t.keyTail); err != nil {
+		return seps, 0, nil, false, err
+	}
+	if t.leaf.Build(&t.splitCfg, stage, ents[:k]) != k {
+		return seps, 0, nil, false, fmt.Errorf("%w: leaf split: feasible left pivot failed to build", ErrCorrupt)
+	}
+	if err := node.RecomputeSuffixBounds(&t.splitCfg, stage, ents[:k], t.keyTail); err != nil {
+		return seps, 0, nil, false, err
+	}
+	copy(page[:cfg.PageSize], stage)
 	sep, err := t.splitSeparator(ents[k-1], ents[k])
 	if err != nil {
 		return seps, 0, nil, false, err
@@ -597,6 +617,9 @@ func (t *Tree) buildLeafDense(page []byte, ents []node.Entry, fallbackGroups []u
 	stage := node.StagingPage(&t.cfg, &t.sc)
 	for {
 		if t.leaf.Build(&t.tmpCfg, stage, ents) == len(ents) {
+			if err := node.RecomputeSuffixBounds(&t.tmpCfg, stage, ents, t.keyTail); err != nil {
+				return err
+			}
 			copy(page[:t.cfg.PageSize], stage)
 			return nil
 		}
@@ -606,6 +629,9 @@ func (t *Tree) buildLeafDense(page []byte, ents []node.Entry, fallbackGroups []u
 			t.tmpCfg.GroupTarget = min(t.tmpCfg.GroupTarget*2, node.MaxGroupEntries)
 		} else {
 			if len(fallbackGroups) > 0 && node.BuildLeafGroups(&t.cfg, t.leaf.Type(), stage, ents, fallbackGroups) == len(ents) {
+				if err := node.RecomputeSuffixBounds(&t.cfg, stage, ents, t.keyTail); err != nil {
+					return err
+				}
 				copy(page[:t.cfg.PageSize], stage)
 				t.splitEscalations++
 				return nil

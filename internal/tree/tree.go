@@ -319,6 +319,7 @@ func (t *Tree) ResetReaderBound(cfg node.Config, leaf Leaf, branch Branch, bb Bu
 func (t *Tree) initSinks() {
 	t.sinkOwner = t
 	t.tcFn = t.tc
+	t.sc.KeyTail = t.keyTail
 	t.chainSink = t.onChainPage
 	t.visitKidSink = t.onVisitKid
 	t.boundSepSink = t.onBoundSep
@@ -1167,14 +1168,11 @@ func (t *Tree) hintProbe(key []byte) (val []byte, ve node.ExtentRef, hasVE, ok, 
 		return nil, node.ExtentRef{}, false, false, false
 	}
 	v, ve, hasVE, found, err := t.leaf.Search(&t.cfg, b, key, &t.kb, t.tcFn)
-	if err != nil {
+	tcErr := t.checkTC()
+	if err != nil || tcErr != nil {
 		// A verdict on the hinted page reports a miss like every other
 		// probe failure: the full descent re-reads the page and
 		// surfaces it.
-		t.hintMiss++
-		return nil, node.ExtentRef{}, false, false, false
-	}
-	if err := t.checkTC(); err != nil {
 		t.hintMiss++
 		return nil, node.ExtentRef{}, false, false, false
 	}

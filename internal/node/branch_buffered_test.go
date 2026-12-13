@@ -1565,6 +1565,7 @@ func TestSpillDrainForeignRunAndNarrowWindow(t *testing.T) {
 // and the remap zero come from the guard, not the fixture.
 func TestBufferedAPIsForeignPageSweep(t *testing.T) {
 	cfg := sidecarConfig(false)
+	cfg.InlineT = 24
 	l := BranchBuffered{}
 	long := bytes.Repeat([]byte{0xBB}, 90)
 	seps := []Sep{

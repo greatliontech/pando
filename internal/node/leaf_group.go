@@ -21,7 +21,7 @@ func (l LeafInterleaved) SeekGroup(c *Config, page []byte, key []byte, tc TailCo
 	cs := c.contentStart()
 	bad := false
 	j := phase1(nR, func(g int) int {
-		cc, ok := ivlCmpRestart(page, restartOff(c, page, g), cs, lim, key, tc)
+		cc, ok := ivlCmpRestart(c, page, restartOff(c, page, g), cs, lim, key, tc)
 		if !ok {
 			bad = true
 		}
@@ -52,7 +52,7 @@ func (l LeafSegregated) SeekGroup(c *Config, page []byte, key []byte, tc TailCom
 		}
 		tail = key[p:]
 	}
-	j, ok := segSeekTail(page, c.contentStart(), nR, lim, headsBase, tail, tc)
+	j, ok := segSeekTail(c, page, c.contentStart(), nR, p, lim, headsBase, tail, tc)
 	if !ok {
 		return 0, errSegEntry
 	}
@@ -95,6 +95,6 @@ func (l LeafSegregated) DecodeGroup(c *Config, page []byte, j int, kb *[]byte, s
 		buf = append(buf, page[prefixBase:prefixBase+p]...)
 	}
 	var err error
-	*kb, err = segDecodeGroup(page, c.contentStart(), j, nR, p, lim, buf, sink)
+	*kb, err = segDecodeGroup(c, page, c.contentStart(), j, nR, p, lim, buf, sink)
 	return err
 }

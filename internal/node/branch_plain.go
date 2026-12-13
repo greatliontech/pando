@@ -46,14 +46,21 @@ func plainDir(c *Config, page []byte) (n, dirEnd, ce int, ok bool) {
 
 // plainCell is plainRecord plus the bound: the whole cell — resident
 // bytes, the reference when marked, the pointer — must lie inside
-// [dirEnd, ce).
+// [dirEnd, ce), with marked cells holding exact resident cut T and
+// KeyExt.Len > T.
 func plainCell(c *Config, page []byte, i, dirEnd, ce int) (off, kl int, ovf, ok bool) {
 	off, kl, ovf = plainRecord(c, page, i)
-	sz := kl + 8
-	if ovf {
-		sz += keyExtSize
+	if !ovf {
+		return off, kl, false, within(off, kl+8, dirEnd, ce)
 	}
-	return off, kl, ovf, within(off, sz, dirEnd, ce)
+	it := c.inlineT()
+	if kl != it || !within(off, kl+keyExtSize+8, dirEnd, ce) {
+		return 0, 0, false, false
+	}
+	if getKeyExt(page[off+kl:]).Len <= uint32(it) {
+		return 0, 0, false, false
+	}
+	return off, kl, true, true
 }
 
 func (BranchPlain) Type() byte { return PageBranchPlain }
@@ -97,10 +104,15 @@ func plainCmp(c *Config, page []byte, i, dirEnd, ce int, key []byte, tc TailComp
 	kl := raw &^ ovfMark
 	// Two compares bound the cell: kl is a u15, the sizes are positive.
 	if raw&ovfMark != 0 {
-		if off < dirEnd || off+kl+keyExtSize+8 > ce {
+		it := c.inlineT()
+		if kl != it || off < dirEnd || off+kl+keyExtSize+8 > ce {
 			return 0, false
 		}
-		return cmpOvf(page[off:off+kl], getKeyExt(page[off+kl:]), key, tc), true
+		ke := getKeyExt(page[off+kl:])
+		if ke.Len <= uint32(it) {
+			return 0, false
+		}
+		return cmpOvf(page[off:off+kl], ke, key, tc), true
 	}
 	if off < dirEnd || off+kl+8 > ce {
 		return 0, false

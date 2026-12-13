@@ -69,6 +69,7 @@ func mustPanic(t *testing.T, what string, fn func()) {
 // layout, not the fixture.
 func TestBranchLayoutForeignSweep(t *testing.T) {
 	cfg := testConfig(0)
+	cfg.InlineT = 24
 	long := bytes.Repeat([]byte{0xBB}, 90)
 	seps := []Sep{
 		{Key: []byte("a-key"), Ptr: 0x0102030405060708},
@@ -382,19 +383,21 @@ func TestPlainSpliceRoundTrips(t *testing.T) {
 	}
 	// SetChild through an extent-backed separator: the child moves,
 	// the key bytes and the extent ref do not.
+	ecfg := *cfg
+	ecfg.InlineT = 24
 	long := bytes.Repeat([]byte{0xBB}, 90)
 	eseps := []Sep{
 		{Key: []byte("a-key"), Ptr: 0x0102030405060708},
 		{Key: append([]byte("z-"), long[:22]...), Ptr: 0x1112131415161718, KeyExt: &KeyExtentRef{Page: UnitID(0xE1E2E3E4E5E6E7E8), Len: uint32(len(long))}},
 	}
-	epage := dirtyPage(cfg)
-	if plain.Build(cfg, epage, eseps, 0x2122232425262728) != 2 {
+	epage := dirtyPage(&ecfg)
+	if plain.Build(&ecfg, epage, eseps, 0x2122232425262728) != 2 {
 		t.Fatal("extent build")
 	}
-	plain.SetChild(cfg, epage, 1, UnitID(0xF1F2F3F4F5F6F7F8))
+	plain.SetChild(&ecfg, epage, 1, UnitID(0xF1F2F3F4F5F6F7F8))
 	var kb []byte
 	idx := 0
-	decodeSeps(plain, cfg, epage, &kb, func(s Sep) {
+	decodeSeps(plain, &ecfg, epage, &kb, func(s Sep) {
 		if idx == 1 {
 			if s.Ptr != UnitID(0xF1F2F3F4F5F6F7F8) {
 				t.Fatalf("extent sep's child = %#x, want the rewritten id", s.Ptr)
@@ -405,7 +408,7 @@ func TestPlainSpliceRoundTrips(t *testing.T) {
 		}
 		idx++
 	})
-	mustPanic(t, "SetChild out of range", func() { plain.SetChild(cfg, epage, 2, 5) })
+	mustPanic(t, "SetChild out of range", func() { plain.SetChild(&ecfg, epage, 2, 5) })
 }
 
 // TestSegregatedPrefixAndGateReturns pins the segregated descend
@@ -503,13 +506,15 @@ func TestSegregatedPrefixAndGateReturns(t *testing.T) {
 	}
 	// No-prefix page with an extent-backed separator: the same
 	// round-trips at p == 0.
+	ecfg := *cfg
+	ecfg.InlineT = 24
 	long := bytes.Repeat([]byte{0xBB}, 90)
 	nseps := []Sep{
 		{Key: []byte("a-key"), Ptr: 0x4142434445464748},
 		{Key: append([]byte("z-"), long[:22]...), Ptr: 0x5152535455565758, KeyExt: &KeyExtentRef{Page: UnitID(0xE1E2E3E4E5E6E7E8), Len: uint32(len(long))}},
 	}
-	np := make([]byte, cfg.PageSize)
-	if segr.Build(cfg, np, nseps, 0x6162636465666768) != 2 {
+	np := make([]byte, ecfg.PageSize)
+	if segr.Build(&ecfg, np, nseps, 0x6162636465666768) != 2 {
 		t.Fatal("no-prefix build")
 	}
 	if pagePrefix(np) != 0 {
@@ -517,7 +522,7 @@ func TestSegregatedPrefixAndGateReturns(t *testing.T) {
 	}
 	for i, want := range nseps {
 		var kb3 []byte
-		s := sepAt(segr, cfg, np, i, &kb3)
+		s := sepAt(segr, &ecfg, np, i, &kb3)
 		if !bytes.Equal(s.Key, want.Key) || s.Ptr != want.Ptr {
 			t.Fatalf("no-prefix SepAt(%d) = (%q,%#x), want (%q,%#x)", i, s.Key, s.Ptr, want.Key, want.Ptr)
 		}

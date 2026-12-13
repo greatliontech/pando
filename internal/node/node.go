@@ -137,18 +137,18 @@ const (
 	// when store-level encryption is enabled.
 	aeadTrailerSize = 40
 
-	// headerSize is the fixed node-page header. Two slots carry
-	// per-class meanings:
+	// headerSize is the fixed 12-byte header on node and sidecar frames
+	// (0x01..0x05, 0x07). Sidecars (0x07) store 0 across [1:12] (run
+	// count and byte length live in the run trailer):
 	//
 	//	[0]     Type     u8
 	//	[1]     Flags    u8   (0x05 pages: bit 0 = fence present,
 	//	                       bit 1 = sidecar linked, bit 2 = fence armed,
-	//	                       bit 3 = subtree buffered)
-	//	[2:4]   Count    u16
-	//	[4:6]   leaves: Restarts u16 | branches: PrefixLen u16
-	//	[6:8]   DataEnd  u16
-	//	[8:10]  leaves: VBase u16 (segregated; 0 when emptied)
-	//	        branches: CellTop u16 (plain; 0 when empty)
+	//	                       bit 3 = subtree buffered; all other types: 0)
+	//	[2:4]   Count    u16  (0x07: 0)
+	//	[4:6]   leaves: Restarts u16 | 0x04/0x05 branches: PrefixLen u16 | 0x03/0x07: 0
+	//	[6:8]   DataEnd  u16  (0x07: 0)
+	//	[8:10]  0x02 leaf: VBase u16 (0 when empty) | 0x03 branch: CellTop u16 (0 when empty) | others: 0
 	//	[10:12] leaves: ExtentCount u16 | branches/sidecars: 0 u16
 	headerSize = 12
 
@@ -352,6 +352,14 @@ const (
 	entryKeyExt  = 0x04 // key overflows: resident first T bytes + 12-byte reference
 )
 
+func validRestartFlags(flags byte) bool {
+	return (flags^entryRestart)&^(entryKeyExt|entryValExt) == 0
+}
+
+func validDeltaFlags(dflags byte) bool {
+	return dflags&^entryValExt == 0
+}
+
 // MaxExtentBytes is the largest payload byte length whose 1 + followers
 // 4 KiB unit count fits in int without overflow.
 const MaxExtentBytes = uint64(math.MaxInt/UnitSize-1) * UnitSize
@@ -419,6 +427,11 @@ func freedFromKeyExt(c *Config, ke KeyExtentRef) ExtentRef {
 // pages.
 type TailCompare func(ref KeyExtentRef, keyTail []byte) int
 
+// KeyTail returns an overflow key's extent bytes past the resident cut.
+// Injected by the tree tier via Scratch.KeyTail and RecomputeSuffixBounds
+// so Config values remain comparable.
+type KeyTail func(ref KeyExtentRef) ([]byte, error)
+
 // Entry is one key/value pair. Keys are unique and sorted where a slice
 // of entries feeds a builder. A non-nil KeyExt means Key holds exactly
 // the resident first T bytes and the remainder lives in the extent; a
@@ -433,6 +446,23 @@ const (
 	valExtSize = 16
 	keyExtSize = 12
 )
+
+// residentLen is the on-page key length: the full key, or the resident
+// cut for overflow keys.
+func residentLen(c *Config, e Entry) int {
+	if e.KeyExt != nil {
+		return min(len(e.Key), c.inlineT())
+	}
+	return len(e.Key)
+}
+
+// storedValLen is the on-page value-field length.
+func storedValLen(e Entry) int {
+	if e.ValExt != nil {
+		return valExtSize
+	}
+	return len(e.Val)
+}
 
 func putValExt(dst []byte, r ExtentRef) {
 	le.PutUint64(dst[0:], uint64(r.Page))
@@ -620,6 +650,7 @@ type Scratch struct {
 	sinkOwner *Scratch
 	entrySink func(k, v []byte, ke *KeyExtentRef, ve *ExtentRef)
 	sepSink   func(d Sep)
+	KeyTail   KeyTail
 }
 
 func (sc *Scratch) ensureSinks() {
@@ -826,7 +857,7 @@ func LeafGroupCounts(c *Config, page []byte, dst []uint8) ([]uint8, bool) {
 			total += cnt
 			dst = append(dst, uint8(cnt))
 		}
-	default:
+	case PageLeafInterleaved:
 		nR, _, ok := leafTable(c, page)
 		if !ok {
 			return nil, false
@@ -839,6 +870,8 @@ func LeafGroupCounts(c *Config, page []byte, dst []uint8) ([]uint8, bool) {
 			total += cnt
 			dst = append(dst, uint8(cnt))
 		}
+	default:
+		return nil, false
 	}
 	if total != pageCount(page) {
 		return nil, false
@@ -956,6 +989,9 @@ func rebuildWithInsert(c *Config, l leaf, page []byte, sc *Scratch, e Entry, tc 
 	if l.Build(c, stage, ents) != len(ents) {
 		return false, nil
 	}
+	if err := RecomputeSuffixBounds(c, stage, ents, sc.KeyTail); err != nil {
+		return false, err
+	}
 	copy(page[:c.PageSize], stage)
 	return true, nil
 }
@@ -994,8 +1030,10 @@ func pageType(p []byte) byte { return p[0] }
 // rejection lives.
 func owns(page []byte, t byte) bool { return len(page) >= headerSize && pageType(page) == t }
 func pageCount(p []byte) int        { return int(le.Uint16(p[2:])) }
+func pageAux(p []byte) int          { return int(le.Uint16(p[4:])) }
 func pageRestarts(p []byte) int     { return int(le.Uint16(p[4:])) }
 func pageDataEnd(p []byte) int      { return int(le.Uint16(p[6:])) }
+func pageRegionBase(p []byte) int   { return int(le.Uint16(p[8:])) }
 func vbase(p []byte) int            { return int(le.Uint16(p[8:])) }
 func putVBase(p []byte, v int)      { le.PutUint16(p[8:], uint16(v)) }
 func putPageType(p []byte, t byte)  { p[0] = t }

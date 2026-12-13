@@ -157,18 +157,21 @@ func getMsg(src []byte) (Msg, int, bool) {
 	return Msg{Op: src[0], Key: src[5 : 5+kl], Val: src[5+kl : 5+kl+vl]}, 5 + kl + vl, true
 }
 
-// bufBase is the buffered page's trailer base: the pointer array's
-// low edge (segbPtrBase over the page's own count and prefix) — the
-// one derivation the fence block, the sidecar-id field and the buffer
-// window are all laid out downward from (fence highest, id below it,
-// the window's run meta below that). ok is false when Count < 2 carries
-// a non-zero PrefixLen (REQ-format-segregated-branch).
-func bufBase(c *Config, page []byte) (int, bool) {
-	n, p := pageCount(page), pagePrefix(page)
-	if n < 2 && p != 0 {
-		return 0, false
+// bufBase bounds the separator directory and suffix heap via segbDirAt
+// (selecting the 4-byte head stride when inspecting a 0x04 fixture) and
+// returns the free gap's low edge (hb + heapEnd == DataEnd) and trailer
+// base (the pointer array's low edge, from which the fence block, the
+// sidecar-id field and the buffer window are all laid out downward).
+func bufBase(c *Config, page []byte) (lo, base int, ok bool) {
+	headStride := 0
+	if page[0] == PageBranchSegBase {
+		headStride = head4Size
 	}
-	return segbPtrBase(c.contentEnd(), p, n), true
+	_, _, _, hb, heapEnd, ptrBase, _, dirOK := segbDirAt(c, page, headStride)
+	if !dirOK {
+		return 0, 0, false
+	}
+	return hb + heapEnd, ptrBase, true
 }
 
 // bufGeom is a buffered page's trailer geometry, read once from the
@@ -201,16 +204,15 @@ func (g bufGeom) sidOff() int {
 // window holds must fit it, so that a run's message slots are then
 // in-page by construction (each message is bounded by runAt). ok=false
 // means the gap cannot hold even the bookkeeping: the page has no
-// buffer state. A window below the content, or a run table the window
-// cannot hold, is the structure's verdict.
+// buffer state. A malformed directory/heap layout, or a run table the
+// window cannot hold, is the structure's verdict.
 func bufWindow(c *Config, page []byte) (g bufGeom, ok bool, err error) {
 	// bufGeometry's body in line — one call per buffer read.
 	if len(page) < c.PageSize {
 		return g, false, errBufShort
 	}
-	g.lo = pageDataEnd(page)
 	var baseOK bool
-	if g.base, baseOK = bufBase(c, page); !baseOK {
+	if g.lo, g.base, baseOK = bufBase(c, page); !baseOK {
 		return g, false, errBufWindow
 	}
 	g.fenced, g.linked = fenced(page), linked(page)
@@ -220,9 +222,6 @@ func bufWindow(c *Config, page []byte) (g bufGeom, ok bool, err error) {
 	}
 	if g.linked {
 		g.hi -= 8
-	}
-	if g.lo < c.contentStart() {
-		return g, false, errBufWindow
 	}
 	if g.hi-4 < g.lo {
 		return g, false, nil
@@ -238,16 +237,14 @@ func bufWindow(c *Config, page []byte) (g bufGeom, ok bool, err error) {
 // when the page carries them. The resets read it — a reset
 // establishes the run, so the bytes at the run meta are whatever the
 // window held before (a flag flip moves the meta position) and are
-// not a verdict's subject. hi never exceeds the content end (the
-// trailer base is derived downward from it); the data end is the
-// page's own field and must not fall below the content start.
+// not a verdict's subject. bufBase bounds DataEnd == hb + heapEnd <=
+// ptrBase <= contentEnd before deriving hi.
 func bufGeometry(c *Config, page []byte) (g bufGeom, ok bool, err error) {
 	if len(page) < c.PageSize {
 		return g, false, errBufShort
 	}
-	g.lo = pageDataEnd(page)
 	var baseOK bool
-	if g.base, baseOK = bufBase(c, page); !baseOK {
+	if g.lo, g.base, baseOK = bufBase(c, page); !baseOK {
 		return g, false, errBufWindow
 	}
 	g.fenced, g.linked = fenced(page), linked(page)
@@ -257,9 +254,6 @@ func bufGeometry(c *Config, page []byte) (g bufGeom, ok bool, err error) {
 	}
 	if g.linked {
 		g.hi -= 8
-	}
-	if g.lo < c.contentStart() {
-		return g, false, errBufWindow
 	}
 	return g, g.hi-4 >= g.lo, nil
 }
@@ -799,11 +793,14 @@ func (l BranchBuffered) SetSidecar(c *Config, page []byte, side []byte, id UnitI
 	if !owns(page, l.Type()) || linked(page) {
 		return false, nil
 	}
-	if !owns(side, PageBufferSidecar) || SidecarNext(side) != 0 {
+	if !owns(side, PageBufferSidecar) {
 		return false, nil
 	}
 	if n, err := SidecarCount(c, side); err != nil || n != 0 {
 		return false, err
+	}
+	if SidecarNext(side) != 0 {
+		return false, nil
 	}
 	if n, err := l.BufferCount(c, page); err != nil || n != 0 {
 		return false, err
@@ -848,6 +845,12 @@ func (l BranchBuffered) RelinkSidecar(c *Config, page []byte, id UnitID) (bool, 
 // chain link; 0 = chain end).
 const sidecarRunLo = headerSize + 8
 
+// SidecarHeaderOK reports whether side begins with a valid 12-byte
+// sidecar header (Type = 0x07, reserved [1:12] = 0; REQ-format-page-header).
+func SidecarHeaderOK(side []byte) bool {
+	return len(side) >= headerSize && [headerSize]byte(side) == [headerSize]byte{PageBufferSidecar}
+}
+
 // sidecarRun is a sidecar page's run window — the content past the
 // chain link up to the content end — with ok false on a page that is
 // not a typed sidecar: the one guard-and-window behind every sidecar
@@ -859,6 +862,9 @@ func sidecarRun(c *Config, side []byte) (lo, hi int, ok bool, err error) {
 	}
 	if len(side) < c.PageSize {
 		return 0, 0, false, errSideShort
+	}
+	if !SidecarHeaderOK(side) {
+		return 0, 0, false, errSideShape
 	}
 	lo, hi = sidecarRunLo, c.contentEnd()
 	if cnt := runCount(side, hi); 4+2*cnt > hi-lo {
@@ -880,7 +886,7 @@ func InitSidecar(c *Config, side []byte) {
 // SidecarNext returns the chain link — the next-older sidecar's page
 // id, 0 at the chain end.
 func SidecarNext(side []byte) UnitID {
-	if len(side) < sidecarRunLo || !owns(side, PageBufferSidecar) {
+	if len(side) < sidecarRunLo || !SidecarHeaderOK(side) {
 		return 0
 	}
 	return UnitID(le.Uint64(side[headerSize:]))
@@ -890,7 +896,7 @@ func SidecarNext(side []byte) UnitID {
 // page; the caller owns chain-order correctness (the linked page's
 // run must be strictly older).
 func SetSidecarNext(side []byte, id UnitID) bool {
-	if len(side) < sidecarRunLo || !owns(side, PageBufferSidecar) {
+	if len(side) < sidecarRunLo || !SidecarHeaderOK(side) {
 		return false
 	}
 	le.PutUint64(side[headerSize:], uint64(id))

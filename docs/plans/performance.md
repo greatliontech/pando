@@ -2,7 +2,7 @@
 
 1. [x] Align sidecar header specification, frame-digest contract bindings, simulation toolchain guidance, and model-verified benchmark harnesses without in-loop timer stops.
 2. [x] Consolidate `internal/file` and `internal/pager` dual-slot recovery, cross-process verified-slot caching, and physical `WrittenBytes` accounting across adopted meta slots and write windows.
-3. [ ] Consolidate `internal/node` page validation, leaf entry-header structural guards, single-pass buffered-run verification, and exact overflow-key `SuffixBounds` recomputation.
+3. [x] Consolidate `internal/node` page validation, leaf entry-header structural guards, single-pass buffered-run verification, and exact overflow-key `SuffixBounds` recomputation.
 4. [ ] Consolidate `internal/tree` sidecar-chain walking, `SpillDepth` and fresh-adoption enforcement, unary root promotion, `DeleteRange` empty-start and survivor unit-interval conservation, and mutating `Tx` corruption poisoning.
 5. [ ] Specialize `internal/node` buffered run rank/point/lower-bound searches, pre-sized `SpillMessage` and `O(S · d log d)` `MergedRun`, `Branch.Fit` dry-run sizing, and `LeafInterleaved` in-place splice paths.
 6. [ ] Optimize `internal/tree` and root `pando` buffered write/spill/drain paths, zero-allocation `DeleteRange` message filtering and single-pass chain retirement, selective suffix-bound `mergeCursor` scans, and maintenance verification walks.

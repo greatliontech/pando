@@ -355,5 +355,8 @@ func (t *Tree) judgedSidecar(sid node.UnitID) ([]byte, error) {
 	if node.TypeOf(buf) != node.PageBufferSidecar {
 		return nil, fmt.Errorf("%w: page %d type %#x, want %#x", ErrCorrupt, sid, node.TypeOf(buf), node.PageBufferSidecar)
 	}
+	if !node.SidecarHeaderOK(buf) {
+		return nil, fmt.Errorf("%w: page %d sidecar carries non-zero reserved header bytes", ErrCorrupt, sid)
+	}
 	return buf, nil
 }

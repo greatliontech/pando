@@ -33,13 +33,137 @@ func boundRegionU64(w int, key []byte) (uint64, bool) {
 	if w == 0 || len(key) < w {
 		return 0, false
 	}
-	s := key[len(key)-w:]
-	if w >= boundLen {
-		return binary.BigEndian.Uint64(s), true
+	return boundPrefixU64(key[len(key)-w:]), true
+}
+
+// boundPrefixU64 packs the leading min(len(s), 8) bytes of s into a big-endian
+// 64-bit word, zero-padded on the right when len(s) < 8.
+func boundPrefixU64(s []byte) uint64 {
+	if len(s) >= boundLen {
+		return binary.BigEndian.Uint64(s)
 	}
 	var reg [boundLen]byte
 	copy(reg[:], s)
-	return binary.BigEndian.Uint64(reg[:]), true
+	return binary.BigEndian.Uint64(reg[:])
+}
+
+const errOvfSuffixTail StructError = "overflow key extent shorter than suffix bound region"
+
+// widenSuffixBoundsEntry widens page's suffix bounds with e's suffix region.
+// For a resident-truncated overflow key (len(e.Key) < int(e.KeyExt.Len)):
+//   - when KeyExt.Len < SuffixWidth, the full key carries no suffix (no-op);
+//   - when the leading min(SuffixWidth, 8) suffix bytes lie wholly inside
+//     resident e.Key, they widen page directly without extent I/O;
+//   - otherwise page widens conservatively to [0, ^0] until
+//     RecomputeSuffixBounds resolves the extent tail.
+func widenSuffixBoundsEntry(c *Config, page []byte, e Entry) {
+	w := c.SuffixWidth
+	if w <= 0 {
+		return
+	}
+	if e.KeyExt == nil {
+		widenSuffixBoundsKey(c, page, e.Key)
+		return
+	}
+	r, l := len(e.Key), int(e.KeyExt.Len)
+	if l < w {
+		return
+	}
+	if r >= l {
+		widenSuffixBoundsKey(c, page, e.Key[:l])
+		return
+	}
+	s := l - w
+	b := min(w, boundLen)
+	if s+b <= r {
+		widenSuffixBoundsU64(page, boundPrefixU64(e.Key[s:s+b]))
+		return
+	}
+	widenSuffixBoundsFull(page)
+}
+
+func entryNeedsTailBounds(w int, e Entry) bool {
+	if e.KeyExt == nil {
+		return false
+	}
+	r, l := len(e.Key), int(e.KeyExt.Len)
+	if r >= l || l < w {
+		return false
+	}
+	return (l-w)+min(w, boundLen) > r
+}
+
+// RecomputeSuffixBounds recomputes page's [12:28] suffix bounds tightly across
+// es, reading overflow key tails via kt only when at least one entry's bound
+// region extends past its resident key slice into KeyExt. On inline,
+// unversioned, ValExt-only, full-key, or resident-suffix leaves it exits
+// without extent I/O; when kt is nil it preserves Build's conservative bounds.
+// Any error from kt (or a tail shorter than the referenced suffix region)
+// aborts before overwriting page[12:28].
+func RecomputeSuffixBounds(c *Config, page []byte, es []Entry, kt KeyTail) error {
+	w := c.SuffixWidth
+	if w <= 0 || len(page) < suffixBoundsOff+2*boundLen || ExtentCount(page) == 0 {
+		return nil
+	}
+	hasTail := false
+	for i := range es {
+		if entryNeedsTailBounds(w, es[i]) {
+			hasTail = true
+			break
+		}
+	}
+	if !hasTail || kt == nil {
+		return nil
+	}
+	b := min(w, boundLen)
+	mn, mx := ^uint64(0), uint64(0)
+	for i := range es {
+		e := es[i]
+		if e.KeyExt == nil {
+			if rv, ok := boundRegionU64(w, e.Key); ok {
+				mn, mx = min(mn, rv), max(mx, rv)
+			}
+			continue
+		}
+		r, l := len(e.Key), int(e.KeyExt.Len)
+		if l < w {
+			continue
+		}
+		if r >= l {
+			if rv, ok := boundRegionU64(w, e.Key[:l]); ok {
+				mn, mx = min(mn, rv), max(mx, rv)
+			}
+			continue
+		}
+		s := l - w
+		if s+b <= r {
+			rv := boundPrefixU64(e.Key[s : s+b])
+			mn, mx = min(mn, rv), max(mx, rv)
+			continue
+		}
+		tail, err := kt(*e.KeyExt)
+		if err != nil {
+			return err
+		}
+		need := s + b - r
+		if len(tail) < need {
+			return errOvfSuffixTail
+		}
+		var rv uint64
+		if s < r {
+			var reg [boundLen]byte
+			n := copy(reg[:], e.Key[s:r])
+			copy(reg[n:b], tail[:b-n])
+			rv = binary.BigEndian.Uint64(reg[:])
+		} else {
+			tOff := s - r
+			rv = boundPrefixU64(tail[tOff : tOff+b])
+		}
+		mn, mx = min(mn, rv), max(mx, rv)
+	}
+	binary.BigEndian.PutUint64(page[suffixBoundsOff:suffixBoundsOff+boundLen], mn)
+	binary.BigEndian.PutUint64(page[suffixBoundsOff+boundLen:suffixBoundsOff+2*boundLen], mx)
+	return nil
 }
 
 // resetSuffixBounds writes the empty interval: min above every region,

@@ -1007,7 +1007,7 @@ func TestSegDecodeGroupInlineCopyAndRotBoundaries(t *testing.T) {
 			tightRestartBuf := append(make([]byte, 0, pPage+31), page[prefBasePage:prefBasePage+pPage]...)
 			var gotDirect0 Entry
 			var sawDirect0 bool
-			if _, err := segDecodeGroup(page, cfg.contentStart(), 1%nRPage, nRPage, pPage, limPage, tightRestartBuf, func(k, v []byte, _ *KeyExtentRef, _ *ExtentRef) {
+			if _, err := segDecodeGroup(cfg, page, cfg.contentStart(), 1%nRPage, nRPage, pPage, limPage, tightRestartBuf, func(k, v []byte, _ *KeyExtentRef, _ *ExtentRef) {
 				if !sawDirect0 {
 					gotDirect0 = Entry{Key: bytes.Clone(k), Val: bytes.Clone(v)}
 					sawDirect0 = true

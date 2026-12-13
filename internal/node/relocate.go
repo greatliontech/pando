@@ -47,25 +47,33 @@ func ivlVisitExtRefs(c *Config, page []byte, keyExt func(KeyExtentRef), valExt f
 		base := ce - restartSize*(j+1)
 		off := int(le.Uint16(page[base:]))
 		cnt := int(page[base+2])
-		if !within(off, 7, cs, lim) {
+		if cnt == 0 || !within(off, 7, cs, lim) {
 			return 0, errIvlEntry
 		}
 		rh := content[off : off+7]
 		flags := rh[0]
 		kl := int(le.Uint16(rh[1:3]))
 		vl := int(le.Uint32(rh[3:7]))
+		if !validRestartFlags(flags) || (flags&entryKeyExt != 0 && cnt != 1) || (flags&entryValExt != 0 && vl != valExtSize) {
+			return 0, errIvlEntry
+		}
 		pos := off + 7 + kl
 		if pos > lim {
 			return 0, errIvlEntry
 		}
 		if flags&entryKeyExt != 0 {
-			if pos+keyExtSize > lim {
+			it := c.inlineT()
+			if kl != it || pos+keyExtSize > lim {
+				return 0, errIvlEntry
+			}
+			ke := getKeyExt(content[pos:])
+			if ke.Len <= uint32(it) {
 				return 0, errIvlEntry
 			}
 			if remap != nil {
 				rewritten += remapAt(content, pos, remap)
 			} else {
-				keyExt(getKeyExt(content[pos:]))
+				keyExt(ke)
 			}
 			seen++
 			pos += keyExtSize
@@ -84,6 +92,7 @@ func ivlVisitExtRefs(c *Config, page []byte, keyExt func(KeyExtentRef), valExt f
 		if pos+vl > lim {
 			return 0, errIvlEntry
 		}
+		keyLen := kl
 		rem := content[pos+vl:]
 		for i := 1; i < cnt; i++ {
 			if len(rem) < 9 {
@@ -91,14 +100,15 @@ func ivlVisitExtRefs(c *Config, page []byte, keyExt func(KeyExtentRef), valExt f
 			}
 			hdr := rem[:9]
 			dflags := hdr[0]
+			sh := int(le.Uint16(hdr[1:3]))
 			u := int(le.Uint16(hdr[3:5]))
 			dvl := int(le.Uint32(hdr[5:9]))
 			vpos := 9 + u
-			if dvl < 0 || vpos > len(rem) || dvl > len(rem)-vpos {
+			if !validDeltaFlags(dflags) || sh > keyLen || dvl < 0 || vpos > len(rem) || dvl > len(rem)-vpos {
 				return 0, errIvlEntry
 			}
 			if dflags&entryValExt != 0 {
-				if dvl < valExtSize {
+				if dvl != valExtSize {
 					return 0, errIvlEntry
 				}
 				if remap != nil {
@@ -108,6 +118,7 @@ func ivlVisitExtRefs(c *Config, page []byte, keyExt func(KeyExtentRef), valExt f
 				}
 				seen++
 			}
+			keyLen = sh + u
 			rem = rem[vpos+dvl:]
 		}
 	}
@@ -138,7 +149,7 @@ func (l LeafInterleaved) ExtentRefs(c *Config, page []byte, keyExt func(KeyExten
 
 // segVisitExtRefs is ivlVisitExtRefs' segregated-leaf sibling.
 func segVisitExtRefs(c *Config, page []byte, keyExt func(KeyExtentRef), valExt func(ExtentRef), remap func(UnitID) (UnitID, bool)) (int, error) {
-	nR, _, lim, _, _, ok := segLeafTable(c, page)
+	nR, p, lim, _, _, ok := segLeafTable(c, page)
 	if !ok {
 		return 0, errSegTable
 	}
@@ -158,32 +169,59 @@ func segVisitExtRefs(c *Config, page []byte, keyExt func(KeyExtentRef), valExt f
 		m := meta[restartSize*j : restartSize*(j+1)]
 		off := int(le.Uint16(m[0:2]))
 		cnt := int(m[2])
-		if !within(off, 5, cs, lim) {
+		if cnt == 0 || !within(off, 5, cs, lim) {
 			return 0, errSegEntry
+		}
+		groupEnd := lim
+		if j+1 < nR {
+			no := int(le.Uint16(meta[restartSize*(j+1):]))
+			if !within(no, 5, cs, lim) {
+				return 0, errSegEntry
+			}
+			groupEnd = int(le.Uint16(content[no+3:]))
+			if groupEnd > lim {
+				return 0, errSegEntry
+			}
 		}
 		rh := content[off : off+5]
 		flags := rh[0]
 		kl := int(le.Uint16(rh[1:3]))
 		voff := int(le.Uint16(rh[3:5]))
 		next := off + 5 + kl
-		if next > lim {
+		if !validRestartFlags(flags) || (flags&entryKeyExt != 0 && cnt != 1) || next > lim {
+			return 0, errSegEntry
+		}
+		rem := content[next:]
+		bound := groupEnd
+		if cnt > 1 {
+			if len(rem) < 7 {
+				return 0, errSegEntry
+			}
+			bound = int(le.Uint16(rem[5:7]))
+		}
+		if voff < cs || bound < voff || bound > lim {
 			return 0, errSegEntry
 		}
 		pos := voff
 		if flags&entryKeyExt != 0 {
-			if !within(pos, keyExtSize, cs, lim) {
+			it := c.inlineT()
+			if p > it-head4Size || p+kl != it || pos+keyExtSize > bound {
+				return 0, errSegEntry
+			}
+			ke := getKeyExt(content[pos:])
+			if ke.Len <= uint32(it) {
 				return 0, errSegEntry
 			}
 			if remap != nil {
 				rewritten += remapAt(content, pos, remap)
 			} else {
-				keyExt(getKeyExt(content[pos:]))
+				keyExt(ke)
 			}
 			seen++
 			pos += keyExtSize
 		}
 		if flags&entryValExt != 0 {
-			if !within(pos, valExtSize, cs, lim) {
+			if pos+valExtSize != bound {
 				return 0, errSegEntry
 			}
 			if remap != nil {
@@ -193,22 +231,35 @@ func segVisitExtRefs(c *Config, page []byte, keyExt func(KeyExtentRef), valExt f
 			}
 			seen++
 		}
-		rem := content[next:]
+		sufLen := kl
 		for i := 1; i < cnt; i++ {
-			if len(rem) < 7 {
-				return 0, errSegEntry
-			}
 			hdr := rem[:7]
 			dflags := hdr[0]
+			sh := int(le.Uint16(hdr[1:3]))
 			u := int(le.Uint16(hdr[3:5]))
-			vo := int(le.Uint16(hdr[5:7]))
+			vo := bound
 			end := 7 + u
-			if end > len(rem) {
+			if !validDeltaFlags(dflags) || sh > sufLen || end > len(rem) {
 				return 0, errSegEntry
 			}
+			sufLen = sh + u
 			rem = rem[end:]
+			if i < cnt-1 {
+				if len(rem) < 7 {
+					return 0, errSegEntry
+				}
+				bound = int(le.Uint16(rem[5:7]))
+				if bound < vo || bound > lim {
+					return 0, errSegEntry
+				}
+			} else {
+				bound = groupEnd
+				if bound < vo {
+					return 0, errSegEntry
+				}
+			}
 			if dflags&entryValExt != 0 {
-				if vo < cs || vo+valExtSize > lim {
+				if bound-vo != valExtSize {
 					return 0, errSegEntry
 				}
 				if remap != nil {
@@ -246,12 +297,12 @@ func (l LeafSegregated) ExtentRefs(c *Config, page []byte, keyExt func(KeyExtent
 // segbVisitSepRefs is the shared segregated-family separator walk:
 // overflow separators keep their key-extent ref at the span's tail.
 func segbVisitSepRefs(c *Config, page []byte, headStride int, f func(off int)) error {
-	n, _, dirBase, hb, heapEnd, _, _, ok := segbDirAt(c, page, headStride)
+	n, p, dirBase, hb, heapEnd, _, _, ok := segbDirAt(c, page, headStride)
 	if !ok {
 		return errSegbLayout
 	}
 	for i := 0; i < n; i++ {
-		_, end, ovf, ok := segbSpanAt(page, dirBase, i, heapEnd)
+		_, end, ovf, ok := segbSpanAt(c, page, dirBase, i, p, headStride, hb, heapEnd)
 		if !ok {
 			return errSegbSpan
 		}

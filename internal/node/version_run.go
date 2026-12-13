@@ -50,29 +50,46 @@ func (l LeafInterleaved) VersionRunEnd(c *Config, page []byte, g int, key []byte
 	base := c.contentEnd() - restartSize*(g+1)
 	off := int(le.Uint16(page[base:]))
 	cnt := int(page[base+2])
-	if !within(off, 7, cs, lim) {
+	if cnt == 0 || !within(off, 7, cs, lim) {
 		return 0, false, errIvlEntry
 	}
 	flags := page[off]
 	kl := int(le.Uint16(page[off+1:]))
 	vl := int(le.Uint32(page[off+3:]))
-	if !within(off+7, kl, cs, lim) || off+7+kl+vl > lim {
+	if !validRestartFlags(flags) || (flags&entryKeyExt != 0 && cnt != 1) || (flags&entryValExt != 0 && vl != valExtSize) {
 		return 0, false, errIvlEntry
 	}
-	if flags&entryKeyExt != 0 || !SameLogicalKey(page[off+7:off+7+kl], key, c.SuffixWidth) {
+	pos := off + 7
+	if !within(pos, kl, cs, lim) {
+		return 0, false, errIvlEntry
+	}
+	rk := page[pos : pos+kl]
+	pos += kl
+	if flags&entryKeyExt != 0 {
+		it := c.inlineT()
+		if kl != it || pos+keyExtSize+vl > lim || getKeyExt(page[pos:]).Len <= uint32(it) {
+			return 0, false, errIvlEntry
+		}
+		return 0, false, nil
+	}
+	if pos+vl > lim {
+		return 0, false, errIvlEntry
+	}
+	if !SameLogicalKey(rk, key, c.SuffixWidth) {
 		return 0, false, nil
 	}
 	curLen := len(key)
 	pl := logicalPrefixLen(curLen, c.SuffixWidth)
-	next := off + 7 + kl + vl
+	next := pos + vl
 	for i := 1; i < cnt; i++ {
 		if !within(next, 9, cs, lim) {
 			return 0, false, errIvlEntry
 		}
+		dflags := page[next]
 		sh := int(le.Uint16(page[next+1:]))
 		u := int(le.Uint16(page[next+3:]))
 		dvl := int(le.Uint32(page[next+5:]))
-		if next+9+u+dvl > lim {
+		if !validDeltaFlags(dflags) || (dflags&entryValExt != 0 && dvl != valExtSize) || sh > curLen || next+9+u+dvl > lim {
 			return 0, false, errIvlEntry
 		}
 		if sh+u != curLen || sh < pl {
@@ -96,16 +113,59 @@ func (l LeafSegregated) VersionRunEnd(c *Config, page []byte, g int, key []byte)
 	base := lim + restartSize*g
 	off := int(le.Uint16(page[base:]))
 	cnt := int(page[base+2])
-	if !within(off, 5, cs, lim) {
+	if cnt == 0 || !within(off, 5, cs, lim) {
 		return 0, false, errSegEntry
+	}
+	groupEnd := lim
+	if g+1 < nR {
+		no := int(le.Uint16(page[base+restartSize:]))
+		if !within(no, 5, cs, lim) {
+			return 0, false, errSegEntry
+		}
+		groupEnd = int(le.Uint16(page[no+3:]))
+		if groupEnd > lim {
+			return 0, false, errSegEntry
+		}
 	}
 	flags := page[off]
 	kl := int(le.Uint16(page[off+1:]))
-	if !within(off+5, kl, cs, lim) {
+	voff := int(le.Uint16(page[off+3:]))
+	if !validRestartFlags(flags) || (flags&entryKeyExt != 0 && cnt != 1) || !within(off+5, kl, cs, lim) {
+		return 0, false, errSegEntry
+	}
+	next := off + 5 + kl
+	bound := groupEnd
+	if cnt > 1 {
+		if !within(next, 7, cs, lim) {
+			return 0, false, errSegEntry
+		}
+		bound = int(le.Uint16(page[next+5:]))
+	}
+	if voff < cs || bound < voff || bound > lim {
+		return 0, false, errSegEntry
+	}
+	if flags&entryKeyExt != 0 {
+		it := c.inlineT()
+		if p > it-head4Size || p+kl != it {
+			return 0, false, errSegEntry
+		}
+		if flags&entryValExt != 0 {
+			if bound-voff != keyExtSize+valExtSize {
+				return 0, false, errSegEntry
+			}
+		} else if bound-voff < keyExtSize {
+			return 0, false, errSegEntry
+		}
+		if getKeyExt(page[voff:]).Len <= uint32(it) {
+			return 0, false, errSegEntry
+		}
+		return 0, false, nil
+	}
+	if flags&entryValExt != 0 && bound-voff != valExtSize {
 		return 0, false, errSegEntry
 	}
 	curLen := len(key)
-	if flags&entryKeyExt != 0 || p+kl != curLen {
+	if p+kl != curLen {
 		return 0, false, nil
 	}
 	pl := logicalPrefixLen(curLen, c.SuffixWidth)
@@ -118,20 +178,38 @@ func (l LeafSegregated) VersionRunEnd(c *Config, page []byte, g int, key []byte)
 	if pl > p && !bytes.Equal(page[off+5:off+5+pl-p], key[p:pl]) {
 		return 0, false, nil
 	}
-	next := off + 5 + kl
+	sufLen := kl
 	for i := 1; i < cnt; i++ {
-		if !within(next, 7, cs, lim) {
-			return 0, false, errSegEntry
-		}
+		dflags := page[next]
 		sh := int(le.Uint16(page[next+1:]))
 		u := int(le.Uint16(page[next+3:]))
-		if next+7+u > lim {
+		vo := bound
+		end := next + 7 + u
+		if !validDeltaFlags(dflags) || sh > sufLen || end > lim {
+			return 0, false, errSegEntry
+		}
+		if i < cnt-1 {
+			if end+7 > lim {
+				return 0, false, errSegEntry
+			}
+			bound = int(le.Uint16(page[end+5:]))
+			if bound < vo || bound > lim {
+				return 0, false, errSegEntry
+			}
+		} else {
+			bound = groupEnd
+			if bound < vo {
+				return 0, false, errSegEntry
+			}
+		}
+		if dflags&entryValExt != 0 && bound-vo != valExtSize {
 			return 0, false, errSegEntry
 		}
 		if p+sh+u != curLen || p+sh < pl {
 			return i, false, nil
 		}
-		next += 7 + u
+		sufLen = sh + u
+		next = end
 	}
 	return 0, true, nil
 }

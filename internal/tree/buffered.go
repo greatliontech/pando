@@ -116,9 +116,17 @@ func (t *Tree) getBuffered(key []byte) (val []byte, ok bool, err error) {
 	}
 }
 
-// sidecarPage fetches a linked sidecar page through the typed read.
+// sidecarPage fetches a linked sidecar page through the typed read and
+// verifies its 12-byte reserved-zero header (REQ-format-page-header).
 func (t *Tree) sidecarPage(id node.UnitID) ([]byte, error) {
-	return t.typedPage(id, node.PageBufferSidecar)
+	b, err := t.typedPage(id, node.PageBufferSidecar)
+	if err != nil {
+		return nil, err
+	}
+	if !node.SidecarHeaderOK(b) {
+		return nil, fmt.Errorf("%w: page %d sidecar carries non-zero reserved header bytes", ErrCorrupt, id)
+	}
+	return b, nil
 }
 
 // validateMsg enforces the tree-tier message contract
@@ -141,50 +149,18 @@ func invalidMsgErr(m node.Msg) error {
 
 // validateBranch validates a branch frame's layout structure and, for
 // buffered branches, every in-page buffered message's tree-tier op/value
-// invariants.
+// invariants in a single pass.
 func (t *Tree) validateBranch(page []byte) error {
-	if err := t.branch.Validate(&t.cfg, page); err != nil {
-		return err
+	if t.bb != nil {
+		return t.bb.ValidateMessages(&t.cfg, page, validateMsg)
 	}
-	if t.bb == nil {
-		return nil
-	}
-	n, err := t.bb.BufferCount(&t.cfg, page)
-	if err != nil {
-		return err
-	}
-	for i := 0; i < n; i++ {
-		m, err := t.bb.BufferAt(&t.cfg, page, i)
-		if err != nil {
-			return err
-		}
-		if err := validateMsg(m); err != nil {
-			return err
-		}
-	}
-	return nil
+	return t.branch.Validate(&t.cfg, page)
 }
 
 // validateSidecar validates a sidecar frame's layout structure and every
-// buffered message's tree-tier op/value invariants.
+// buffered message's tree-tier op/value invariants in a single pass.
 func (t *Tree) validateSidecar(side []byte) error {
-	if err := node.ValidateSidecar(&t.cfg, side); err != nil {
-		return err
-	}
-	n, err := node.SidecarCount(&t.cfg, side)
-	if err != nil {
-		return err
-	}
-	for i := 0; i < n; i++ {
-		m, err := node.SidecarAt(&t.cfg, side, i)
-		if err != nil {
-			return err
-		}
-		if err := validateMsg(m); err != nil {
-			return err
-		}
-	}
-	return nil
+	return node.ValidateSidecarMessages(&t.cfg, side, validateMsg)
 }
 
 // resolveMsg turns the newest message for a key into Get's answer.

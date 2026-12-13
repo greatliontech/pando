@@ -33,23 +33,6 @@ const (
 
 func (LeafInterleaved) Type() byte { return PageLeafInterleaved }
 
-// residentLen is the on-page key length: the full key, or the resident
-// cut for overflow keys.
-func residentLen(c *Config, e Entry) int {
-	if e.KeyExt != nil {
-		return min(len(e.Key), c.inlineT())
-	}
-	return len(e.Key)
-}
-
-// storedValLen is the on-page value-field length.
-func storedValLen(e Entry) int {
-	if e.ValExt != nil {
-		return valExtSize
-	}
-	return len(e.Val)
-}
-
 func ivlRestartSize(c *Config, e Entry) int {
 	sz := 7 + residentLen(c, e) + storedValLen(e)
 	if e.KeyExt != nil {
@@ -59,21 +42,6 @@ func ivlRestartSize(c *Config, e Entry) int {
 }
 
 func ivlDeltaSize(u int, e Entry) int { return 9 + u + storedValLen(e) }
-
-// widenSuffixBoundsEntry widens with the entry's suffix region. A
-// resident-only overflow key (its full form truncated to T) cannot name
-// its suffix — the suffix may live in the extent — so it widens to the
-// full interval: maximally conservative, never wrong.
-func widenSuffixBoundsEntry(c *Config, page []byte, e Entry) {
-	if c.SuffixWidth == 0 {
-		return
-	}
-	if e.KeyExt != nil && len(e.Key) <= c.inlineT() {
-		widenSuffixBoundsFull(page)
-		return
-	}
-	widenSuffixBoundsKey(c, page, e.Key)
-}
 
 // Build fills page with as many entries as fit and returns how many it
 // consumed. Suffix bounds, when declared, are recomputed exactly.
@@ -235,22 +203,30 @@ func ivlRestartView(p []byte, off int) (e Entry, next int) {
 
 // ivlCmpRestart orders the restart entry at off against a full probe
 // key, bounding the entry to [lo, lim): ok=false when the entry does
-// not lie there.
-func ivlCmpRestart(p []byte, off, lo, lim int, key []byte, tc TailCompare) (int, bool) {
+// not lie there or carries a malformed overflow cut.
+func ivlCmpRestart(c *Config, p []byte, off, lo, lim int, key []byte, tc TailCompare) (int, bool) {
 	if !within(off, 7, lo, lim) {
 		return 0, false
 	}
 	flags := p[off]
+	if !validRestartFlags(flags) {
+		return 0, false
+	}
 	kl := int(le.Uint16(p[off+1:]))
 	if !within(off+7, kl, lo, lim) {
 		return 0, false
 	}
 	rk := p[off+7 : off+7+kl]
 	if flags&entryKeyExt != 0 {
-		if off+7+kl+keyExtSize > lim {
+		it := c.inlineT()
+		if kl != it || off+7+kl+keyExtSize > lim {
 			return 0, false
 		}
-		return cmpOvf(rk, getKeyExt(p[off+7+kl:]), key, tc), true
+		ke := getKeyExt(p[off+7+kl:])
+		if ke.Len <= uint32(it) {
+			return 0, false
+		}
+		return cmpOvf(rk, ke, key, tc), true
 	}
 	return bytes.Compare(rk, key), true
 }
@@ -271,7 +247,7 @@ func (l LeafInterleaved) Search(c *Config, page []byte, key []byte, kb *[]byte, 
 	lo, hi, j := 0, nR-1, -1
 	for lo <= hi {
 		m := int(uint(lo+hi) >> 1)
-		cc, ok := ivlCmpRestart(page, int(le.Uint16(page[ce-restartSize*(m+1):])), cs, lim, key, tc)
+		cc, ok := ivlCmpRestart(c, page, int(le.Uint16(page[ce-restartSize*(m+1):])), cs, lim, key, tc)
 		if !ok {
 			return nil, ExtentRef{}, false, false, errIvlEntry
 		}
@@ -291,13 +267,18 @@ func (l LeafInterleaved) Search(c *Config, page []byte, key []byte, kb *[]byte, 
 	content := page[:lim:lim] // as ivlDecodeGroup: the bounds cover the compiler's
 	// The restart's fields are read again here, so they are bounded
 	// again: the bytes may have changed since the search compared them.
-	if !within(off, 7, cs, len(content)) {
+	if cnt == 0 || !within(off, 7, cs, len(content)) {
 		return nil, ExtentRef{}, false, false, errIvlEntry
 	}
 	rh := content[off : off+7]
 	flags := rh[0]
 	kl := int(le.Uint16(rh[1:3]))
 	vl := int(le.Uint32(rh[3:7]))
+	if flags != entryRestart {
+		if !validRestartFlags(flags) || (flags&entryKeyExt != 0 && cnt != 1) || (flags&entryValExt != 0 && vl != valExtSize) {
+			return nil, ExtentRef{}, false, false, errIvlEntry
+		}
+	}
 	if !within(off+7, kl, cs, len(content)) {
 		return nil, ExtentRef{}, false, false, errIvlEntry
 	}
@@ -307,10 +288,15 @@ func (l LeafInterleaved) Search(c *Config, page []byte, key []byte, kb *[]byte, 
 	// lcp; overflow restarts route through the tail comparison instead.
 	var cmp, l0 int
 	if flags&entryKeyExt != 0 {
-		if pos+keyExtSize > len(content) {
+		it := c.inlineT()
+		if kl != it || pos+keyExtSize+vl > len(content) {
 			return nil, ExtentRef{}, false, false, errIvlEntry
 		}
-		cmp = cmpOvf(rk, getKeyExt(content[pos:]), key, tc)
+		ke := getKeyExt(content[pos:])
+		if ke.Len <= uint32(it) {
+			return nil, ExtentRef{}, false, false, errIvlEntry
+		}
+		cmp = cmpOvf(rk, ke, key, tc)
 	} else {
 		cmp, l0 = compareLCP(rk, key)
 	}
@@ -347,6 +333,9 @@ func (l LeafInterleaved) Search(c *Config, page []byte, key []byte, kb *[]byte, 
 		sh := int(le.Uint16(hdr[1:3]))
 		u := int(le.Uint16(hdr[3:5]))
 		dvl := int(le.Uint32(hdr[5:9]))
+		if dflags != 0 && (dflags != entryValExt || dvl != valExtSize) {
+			return nil, ExtentRef{}, false, false, errIvlEntry
+		}
 		voff := 9 + u
 		end := voff + dvl
 		if sh > curKeyLen || end > len(rem) {
@@ -363,9 +352,6 @@ func (l LeafInterleaved) Search(c *Config, page []byte, key []byte, kb *[]byte, 
 		cc, li := compareLCP(rem[9:voff], key[l0:])
 		if cc == 0 {
 			if dflags&entryValExt != 0 {
-				if voff+valExtSize > len(rem) {
-					return nil, ExtentRef{}, false, false, errIvlEntry
-				}
 				return nil, getValExt(rem[voff:]), true, true, nil
 			}
 			return rem[voff:end], ExtentRef{}, false, true, nil
@@ -418,13 +404,18 @@ func ivlDecodeGroup(c *Config, page []byte, j, lim int, buf []byte, sink func(k,
 	// its own checks on the reads the bounds cover, and a bound missed
 	// panics in the oracle instead of reading the table as content.
 	content := page[:lim:lim]
-	if !within(off, 7, cs, len(content)) {
+	if cnt == 0 || !within(off, 7, cs, len(content)) {
 		return buf, errIvlEntry
 	}
 	rh := content[off : off+7]
 	flags := rh[0]
 	kl := int(le.Uint16(rh[1:3]))
 	vl := int(le.Uint32(rh[3:7]))
+	if flags != entryRestart {
+		if !validRestartFlags(flags) || (flags&entryKeyExt != 0 && cnt != 1) || (flags&entryValExt != 0 && vl != valExtSize) {
+			return buf, errIvlEntry
+		}
+	}
 	pos := off + 7
 	if !within(pos, kl, cs, len(content)) {
 		return buf, errIvlEntry
@@ -441,10 +432,14 @@ func ivlDecodeGroup(c *Config, page []byte, j, lim int, buf []byte, sink func(k,
 		var ve *ExtentRef
 		var val []byte
 		if flags&entryKeyExt != 0 {
-			if pos+keyExtSize > len(content) {
+			it := c.inlineT()
+			if kl != it || pos+keyExtSize > len(content) {
 				return buf, errIvlEntry
 			}
 			keRef := getKeyExt(content[pos:])
+			if keRef.Len <= uint32(it) {
+				return buf, errIvlEntry
+			}
 			ke = &keRef
 			pos += keyExtSize
 		}
@@ -475,6 +470,9 @@ func ivlDecodeGroup(c *Config, page []byte, j, lim int, buf []byte, sink func(k,
 		sh := int(le.Uint16(hdr[1:3]))
 		u := int(le.Uint16(hdr[3:5]))
 		dvl := int(le.Uint32(hdr[5:9]))
+		if dflags != 0 && (dflags != entryValExt || dvl != valExtSize) {
+			return buf, errIvlEntry
+		}
 		voff := 9 + u
 		end := voff + dvl
 		if sh > len(buf) || end > len(rem) {
@@ -484,9 +482,6 @@ func ivlDecodeGroup(c *Config, page []byte, j, lim int, buf []byte, sink func(k,
 		if dflags&entryValExt == 0 {
 			sink(buf, rem[voff:end], nil, nil)
 		} else {
-			if voff+valExtSize > len(rem) {
-				return buf, errIvlEntry
-			}
 			veRef := getValExt(rem[voff:])
 			sink(buf, nil, nil, &veRef)
 		}
@@ -582,7 +577,7 @@ func (l LeafInterleaved) Delete(c *Config, page []byte, sc *Scratch, key []byte,
 	cs := c.contentStart()
 	bad := false
 	j := phase1(nR, func(g int) int {
-		cc, ok := ivlCmpRestart(page, restartOff(c, page, g), cs, lim, key, tc)
+		cc, ok := ivlCmpRestart(c, page, restartOff(c, page, g), cs, lim, key, tc)
 		if !ok {
 			bad = true
 		}
@@ -604,7 +599,7 @@ func (l LeafInterleaved) Delete(c *Config, page []byte, sc *Scratch, key []byte,
 		if cnt != 1 {
 			return nil, false, errIvlEntry // a marked restart must be a singleton
 		}
-		if cc, ok := ivlCmpRestart(page, off, cs, lim, key, tc); !ok {
+		if cc, ok := ivlCmpRestart(c, page, off, cs, lim, key, tc); !ok {
 			return nil, false, errIvlEntry
 		} else if cc != 0 {
 			return nil, false, nil
@@ -738,8 +733,17 @@ func (l LeafInterleaved) Insert(c *Config, page []byte, sc *Scratch, e Entry, tc
 		return false, errIvlTable
 	}
 	if nR == 0 {
-		// First entry of a fresh page.
-		return l.Build(c, page, []Entry{e}) == 1, nil
+		// First entry of a fresh or emptied page, staged so a failed fit
+		// or tail read leaves page untouched.
+		stage := StagingPage(c, sc)
+		if l.Build(c, stage, []Entry{e}) != 1 {
+			return false, nil
+		}
+		if err := RecomputeSuffixBounds(c, stage, []Entry{e}, sc.KeyTail); err != nil {
+			return false, err
+		}
+		copy(page[:c.PageSize], stage)
+		return true, nil
 	}
 	ce := c.contentEnd()
 	if ivlRestartSize(c, e)+restartSize > ce-c.contentStart() {
@@ -750,7 +754,7 @@ func (l LeafInterleaved) Insert(c *Config, page []byte, sc *Scratch, e Entry, tc
 	dataEnd := pageDataEnd(page)
 	bad := false
 	j := phase1(nR, func(g int) int {
-		cc, ok := ivlCmpRestart(page, restartOff(c, page, g), c.contentStart(), lim, e.Key, tc)
+		cc, ok := ivlCmpRestart(c, page, restartOff(c, page, g), c.contentStart(), lim, e.Key, tc)
 		if !ok {
 			bad = true
 		}

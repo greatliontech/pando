@@ -174,6 +174,10 @@ type BufferedBranch interface {
 	// window; false — nothing mutated — when the sidecar cannot absorb
 	// the spill: the tree must drain.
 	SpillMessage(c *node.Config, page []byte, side []byte, sc *node.Scratch, m node.Msg) (bool, error)
+	// ValidateMessages checks every structural fact Validate checks and,
+	// in the same run walk, checks each buffered message with check when
+	// non-nil.
+	ValidateMessages(c *node.Config, page []byte, check func(node.Msg) error) error
 }
 
 // PageReader is the tree's read seam: unit-run bytes by id. A nil
