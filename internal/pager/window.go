@@ -180,11 +180,15 @@ func (p *Pager) closeWindows(from int, stamp bool) error {
 		if !a.window || !a.open {
 			continue
 		}
-		if stamp && p.checksums {
-			for j := 0; j < a.n; j += a.frame {
-				head := a.first + node.UnitID(j)
-				if _, follower := p.exempt[head]; !follower {
-					stampFrame(p.dirty[head][:a.frame*UnitSize])
+		if stamp && p.checksums && a.n > 0 {
+			base := int64(a.first) * UnitSize
+			if a.extHead {
+				stampFrame(p.m[base : base+UnitSize])
+			} else {
+				step := int64(a.frame) * UnitSize
+				end := base + int64(a.n)*UnitSize
+				for off := base; off < end; off += step {
+					stampFrame(p.m[off : off+step])
 				}
 			}
 		}

@@ -208,33 +208,28 @@ type Pager struct {
 	savedAllocLen      int         // batchAllocs prefix frozen by the active savepoint (0 = none)
 	syncDroppedWindows bool        // true when a failed pre-slot Sync dropped closed window pages
 	dirty              map[node.UnitID][]byte
+	dirtyBloom         dirtyBloom
 	dirtyMin           node.UnitID
 	dirtyMax           node.UnitID
 	dirtyPeak          int
 	exempt             map[node.UnitID]struct{} // overflow followers: no trailing page digest
 	exemptPeak         int
-	extHeads           []node.UnitID         // overflow heads of the open batch
 	retired            []node.UnitID         // pages the batch unreferenced (feeds the retired-page log)
 	pool               [slabClasses][][]byte // recycled power-of-two slab buffers (1..16 units; contents undefined)
 	extraSlabs         [][]byte              // bounded cache of recycled non-power-of-two / >16-unit slab buffers
 	extraSlabBytes     int
-	shardPool          []*Shard      // recycled parallel-apply shards (committer-confined)
-	dirtyIDs           []node.UnitID // reusable sorted writeback unit-id scratch
+	shardPool          []*Shard // recycled parallel-apply shards (committer-confined)
 
 	// batchAllocs records every allocation of the open batch in order —
 	// the only allocation record valid under reuse, where allocated ids
 	// are no longer one contiguous range above a watermark. Savepoint
-	// rollback walks its suffix. sinceReused holds the reused page ids
-	// allocated since the last savepoint: the frozen watermark cannot
-	// answer Writable for them (their ids sit below it).
+	// rollback walks its suffix, and commit writeback/recycling reads each
+	// run's slab, window, and extHead state directly here. sinceReused
+	// holds reused page ids allocated since the last non-empty savepoint:
+	// the frozen watermark cannot answer Writable for them (their ids sit
+	// below it).
 	batchAllocs []batchAlloc
 	sinceReused map[node.UnitID]struct{}
-
-	// winPages (window.go) indexes the batch's window pages — in dirty
-	// like any batch page, but backed by the mapping, so the pwrite loop
-	// skips them and no buffer recycling ever touches them. Which
-	// windows are still open rides batchAllocs.
-	winPages map[node.UnitID]struct{}
 
 	// The retired-page log: the durable chain head-first in memory, the
 	// durable consumed prefix of its head segment, the batch-local
@@ -698,7 +693,6 @@ func newBasePager(v VFS, size int64, opt Options) *Pager {
 		p.dirty = map[node.UnitID][]byte{}
 		p.exempt = map[node.UnitID]struct{}{}
 		p.sinceReused = map[node.UnitID]struct{}{}
-		p.winPages = map[node.UnitID]struct{}{}
 		p.allocSeqs = map[node.UnitID]uint64{}
 	}
 	p.liveFileSize.Store(size)
@@ -882,7 +876,7 @@ func (p *Pager) VFS() VFS { return p.f }
 // n-unit frame starting at first, plus freshlyVerified=true iff this call
 // itself computed and passed the unencrypted committed trailing XXH3-64 digest.
 func (p *Pager) FrameTrackVerified(first node.UnitID, n int) ([]byte, bool, error) {
-	return p.frameForTrack(p.dirty, p.dirtyMin, p.dirtyMax, p.exempt, node.UnitID(p.meta.HighWater), p.fileSize, first, n)
+	return p.frameForTrack(p.dirty, &p.dirtyBloom, p.dirtyMin, p.dirtyMax, p.exempt, node.UnitID(p.meta.HighWater), p.fileSize, first, n)
 }
 
 // RunVerified reports whether head's extent run digest was already
@@ -893,19 +887,29 @@ func (p *Pager) RunVerified(head node.UnitID) bool { return p.runVerified.has(he
 // verifications under the writeback seqlock fence.
 func (p *Pager) MarkRunVerified(head node.UnitID) {}
 
-func (p *Pager) rawRunFor(dirty map[node.UnitID][]byte, dirtyMin, dirtyMax, hw node.UnitID, fsize int64, first node.UnitID, n int) []byte {
+func (p *Pager) rawRunFor(dirty map[node.UnitID][]byte, bloom *dirtyBloom, dirtyMin, dirtyMax, hw node.UnitID, fsize int64, first node.UnitID, n int) []byte {
 	b := sliceCommitted(p.m, first, hw, n, fsize, fsize)
-	if b != nil && dirtyOverlapsBounded(dirty, dirtyMin, dirtyMax, first, n) {
+	if b != nil && dirtyOverlapsBounded(dirty, bloom, dirtyMin, dirtyMax, first, n) {
 		return nil
 	}
 	return b
 }
 
-func (p *Pager) readableFor(dirty map[node.UnitID][]byte, dirtyMin, dirtyMax node.UnitID, exempt map[node.UnitID]struct{}, hw node.UnitID, fsize int64, first node.UnitID, n int) bool {
+// rawRunAfterCleanHead slices n committed units starting at first once the
+// caller has already established that unit first itself is absent from dirty.
+func (p *Pager) rawRunAfterCleanHead(dirty map[node.UnitID][]byte, bloom *dirtyBloom, dirtyMin, dirtyMax, hw node.UnitID, fsize int64, first node.UnitID, n int) []byte {
+	b := sliceCommitted(p.m, first, hw, n, fsize, fsize)
+	if b != nil && n > 1 && dirtyOverlapsBounded(dirty, bloom, dirtyMin, dirtyMax, first+1, n-1) {
+		return nil
+	}
+	return b
+}
+
+func (p *Pager) readableFor(dirty map[node.UnitID][]byte, bloom *dirtyBloom, dirtyMin, dirtyMax node.UnitID, exempt map[node.UnitID]struct{}, hw node.UnitID, fsize int64, first node.UnitID, n int) bool {
 	if n <= 0 {
 		return false
 	}
-	if len(dirty) > 0 && first >= dirtyMin && first <= dirtyMax {
+	if len(dirty) > 0 && first >= dirtyMin && first <= dirtyMax && bloom.mayHave(first) {
 		if b, ok := dirty[first]; ok {
 			if _, isFollower := exempt[first]; isFollower {
 				return false
@@ -920,7 +924,7 @@ func (p *Pager) readableFor(dirty map[node.UnitID][]byte, dirtyMin, dirtyMax nod
 			return false
 		}
 	}
-	return p.rawRunFor(dirty, dirtyMin, dirtyMax, hw, fsize, first, n) != nil
+	return p.rawRunAfterCleanHead(dirty, bloom, dirtyMin, dirtyMax, hw, fsize, first, n) != nil
 }
 
 func (p *Pager) errExemptFrame(what string, first node.UnitID, n int) error {
@@ -930,8 +934,8 @@ func (p *Pager) errExemptFrame(what string, first node.UnitID, n int) error {
 	return errUnreadable(what, first, n)
 }
 
-func (p *Pager) runFor(dirty map[node.UnitID][]byte, dirtyMin, dirtyMax node.UnitID, exempt map[node.UnitID]struct{}, hw node.UnitID, fsize int64, first node.UnitID, n int) []byte {
-	if len(dirty) > 0 && first >= dirtyMin && first <= dirtyMax {
+func (p *Pager) runFor(dirty map[node.UnitID][]byte, bloom *dirtyBloom, dirtyMin, dirtyMax node.UnitID, exempt map[node.UnitID]struct{}, hw node.UnitID, fsize int64, first node.UnitID, n int) []byte {
+	if len(dirty) > 0 && first >= dirtyMin && first <= dirtyMax && bloom.mayHave(first) {
 		if b, ok := dirty[first]; ok {
 			if exemptOverlaps(exempt, first, n) {
 				return nil
@@ -939,20 +943,21 @@ func (p *Pager) runFor(dirty map[node.UnitID][]byte, dirtyMin, dirtyMax node.Uni
 			return sliceDirty(b, n)
 		}
 	}
+	raw := p.rawRunAfterCleanHead(dirty, bloom, dirtyMin, dirtyMax, hw, fsize, first, n)
 	if p.cipher != nil {
-		b, _ := readFrameCommitted(p, p.rawRunFor(dirty, dirtyMin, dirtyMax, hw, fsize, first, n), first, n)
+		b, _ := readFrameCommitted(p, raw, first, n)
 		return b
 	}
-	return p.rawRunFor(dirty, dirtyMin, dirtyMax, hw, fsize, first, n)
+	return raw
 }
 
-func (p *Pager) frameFor(dirty map[node.UnitID][]byte, dirtyMin, dirtyMax node.UnitID, exempt map[node.UnitID]struct{}, hw node.UnitID, fsize int64, first node.UnitID, n int) ([]byte, error) {
-	b, _, err := p.frameForTrack(dirty, dirtyMin, dirtyMax, exempt, hw, fsize, first, n)
+func (p *Pager) frameFor(dirty map[node.UnitID][]byte, bloom *dirtyBloom, dirtyMin, dirtyMax node.UnitID, exempt map[node.UnitID]struct{}, hw node.UnitID, fsize int64, first node.UnitID, n int) ([]byte, error) {
+	b, _, err := p.frameForTrack(dirty, bloom, dirtyMin, dirtyMax, exempt, hw, fsize, first, n)
 	return b, err
 }
 
-func (p *Pager) frameForTrack(dirty map[node.UnitID][]byte, dirtyMin, dirtyMax node.UnitID, exempt map[node.UnitID]struct{}, hw node.UnitID, fsize int64, first node.UnitID, n int) ([]byte, bool, error) {
-	if len(dirty) > 0 && first >= dirtyMin && first <= dirtyMax {
+func (p *Pager) frameForTrack(dirty map[node.UnitID][]byte, bloom *dirtyBloom, dirtyMin, dirtyMax node.UnitID, exempt map[node.UnitID]struct{}, hw node.UnitID, fsize int64, first node.UnitID, n int) ([]byte, bool, error) {
+	if len(dirty) > 0 && first >= dirtyMin && first <= dirtyMax && bloom.mayHave(first) {
 		if b, ok := dirty[first]; ok {
 			if exemptOverlaps(exempt, first, n) {
 				return nil, false, p.errExemptFrame("read", first, n)
@@ -963,11 +968,11 @@ func (p *Pager) frameForTrack(dirty map[node.UnitID][]byte, dirtyMin, dirtyMax n
 			return nil, false, errUnreadable("read", first, n)
 		}
 	}
-	return readFrameCommittedTrack(p, p.rawRunFor(dirty, dirtyMin, dirtyMax, hw, fsize, first, n), first, n)
+	return readFrameCommittedTrack(p, p.rawRunAfterCleanHead(dirty, bloom, dirtyMin, dirtyMax, hw, fsize, first, n), first, n)
 }
 
-func (p *Pager) readJudgedFor(dirty map[node.UnitID][]byte, dirtyMin, dirtyMax node.UnitID, exempt map[node.UnitID]struct{}, hw node.UnitID, fsize int64, dst []byte, first node.UnitID, n int) ([]byte, error) {
-	if len(dirty) > 0 && first >= dirtyMin && first <= dirtyMax {
+func (p *Pager) readJudgedFor(dirty map[node.UnitID][]byte, bloom *dirtyBloom, dirtyMin, dirtyMax node.UnitID, exempt map[node.UnitID]struct{}, hw node.UnitID, fsize int64, dst []byte, first node.UnitID, n int) ([]byte, error) {
+	if len(dirty) > 0 && first >= dirtyMin && first <= dirtyMax && bloom.mayHave(first) {
 		if b, ok := dirty[first]; ok {
 			if exemptOverlaps(exempt, first, n) {
 				return nil, p.errExemptFrame("read", first, n)
@@ -985,15 +990,15 @@ func (p *Pager) readJudgedFor(dirty map[node.UnitID][]byte, dirtyMin, dirtyMax n
 			return dst, nil
 		}
 	}
-	return readJudgedCommitted(p, dst, p.rawRunFor(dirty, dirtyMin, dirtyMax, hw, fsize, first, n), first, n)
+	return readJudgedCommitted(p, dst, p.rawRunAfterCleanHead(dirty, bloom, dirtyMin, dirtyMax, hw, fsize, first, n), first, n)
 }
 
-func (p *Pager) extentBodyFor(dirty map[node.UnitID][]byte, dirtyMin, dirtyMax node.UnitID, exempt map[node.UnitID]struct{}, hw node.UnitID, fsize int64, head node.UnitID, hb []byte, length uint64) ([]byte, error) {
+func (p *Pager) extentBodyFor(dirty map[node.UnitID][]byte, bloom *dirtyBloom, dirtyMin, dirtyMax node.UnitID, exempt map[node.UnitID]struct{}, hw node.UnitID, fsize int64, head node.UnitID, hb []byte, length uint64) ([]byte, error) {
 	followers, err := extentFollowers(head, length)
 	if err != nil {
 		return nil, err
 	}
-	if len(dirty) > 0 && head >= dirtyMin && head <= dirtyMax {
+	if len(dirty) > 0 && head >= dirtyMin && head <= dirtyMax && bloom.mayHave(head) {
 		if b, ok := dirty[head]; ok {
 			if _, bad := exempt[head]; bad || len(b) != UnitSize || 1+followers > cap(b)/UnitSize {
 				return nil, fmt.Errorf("%w: extent %d run unreadable", node.ErrStructure, head)
@@ -1015,15 +1020,15 @@ func (p *Pager) extentBodyFor(dirty map[node.UnitID][]byte, dirtyMin, dirtyMax n
 			return d[UnitSize:end:end], nil
 		}
 	}
-	return readExtentBodyCommitted(p, p.rawRunFor(dirty, dirtyMin, dirtyMax, hw, fsize, head, 1+followers), hb, head, followers, length)
+	return readExtentBodyCommitted(p, p.rawRunAfterCleanHead(dirty, bloom, dirtyMin, dirtyMax, hw, fsize, head, 1+followers), hb, head, followers, length)
 }
 
-func (p *Pager) extentBodyJudgedFor(dirty map[node.UnitID][]byte, dirtyMin, dirtyMax node.UnitID, exempt map[node.UnitID]struct{}, hw node.UnitID, fsize int64, dst []byte, head node.UnitID, hb []byte, length uint64) ([]byte, error) {
+func (p *Pager) extentBodyJudgedFor(dirty map[node.UnitID][]byte, bloom *dirtyBloom, dirtyMin, dirtyMax node.UnitID, exempt map[node.UnitID]struct{}, hw node.UnitID, fsize int64, dst []byte, head node.UnitID, hb []byte, length uint64) ([]byte, error) {
 	followers, err := extentFollowers(head, length)
 	if err != nil {
 		return nil, err
 	}
-	if len(dirty) > 0 && head >= dirtyMin && head <= dirtyMax {
+	if len(dirty) > 0 && head >= dirtyMin && head <= dirtyMax && bloom.mayHave(head) {
 		if b, ok := dirty[head]; ok {
 			if _, bad := exempt[head]; bad || len(b) != UnitSize || 1+followers > cap(b)/UnitSize {
 				return nil, fmt.Errorf("%w: extent %d run unreadable", node.ErrStructure, head)
@@ -1049,48 +1054,48 @@ func (p *Pager) extentBodyJudgedFor(dirty map[node.UnitID][]byte, dirtyMin, dirt
 			return dst, nil
 		}
 	}
-	return readExtentBodyJudgedCommitted(p, dst, p.rawRunFor(dirty, dirtyMin, dirtyMax, hw, fsize, head, 1+followers), hb, head, followers, length)
+	return readExtentBodyJudgedCommitted(p, dst, p.rawRunAfterCleanHead(dirty, bloom, dirtyMin, dirtyMax, hw, fsize, head, 1+followers), hb, head, followers, length)
 }
 
 func (p *Pager) rawRun(first node.UnitID, n int) []byte {
-	return p.rawRunFor(p.dirty, p.dirtyMin, p.dirtyMax, node.UnitID(p.meta.HighWater), p.fileSize, first, n)
+	return p.rawRunFor(p.dirty, &p.dirtyBloom, p.dirtyMin, p.dirtyMax, node.UnitID(p.meta.HighWater), p.fileSize, first, n)
 }
 
 // Readable reports whether n consecutive units starting at first lie
 // inside the open batch's or committed readable bounds.
 func (p *Pager) Readable(first node.UnitID, n int) bool {
-	return p.readableFor(p.dirty, p.dirtyMin, p.dirtyMax, p.exempt, node.UnitID(p.meta.HighWater), p.fileSize, first, n)
+	return p.readableFor(p.dirty, &p.dirtyBloom, p.dirtyMin, p.dirtyMax, p.exempt, node.UnitID(p.meta.HighWater), p.fileSize, first, n)
 }
 
 // Run returns n consecutive units starting at first as one contiguous
 // borrowed slice.
 func (p *Pager) Run(first node.UnitID, n int) []byte {
-	return p.runFor(p.dirty, p.dirtyMin, p.dirtyMax, p.exempt, node.UnitID(p.meta.HighWater), p.fileSize, first, n)
+	return p.runFor(p.dirty, &p.dirtyBloom, p.dirtyMin, p.dirtyMax, p.exempt, node.UnitID(p.meta.HighWater), p.fileSize, first, n)
 }
 
 // Frame returns the verified (and, when encrypted, decrypted) n-unit frame
 // starting at first.
 func (p *Pager) Frame(first node.UnitID, n int) ([]byte, error) {
-	return p.frameFor(p.dirty, p.dirtyMin, p.dirtyMax, p.exempt, node.UnitID(p.meta.HighWater), p.fileSize, first, n)
+	return p.frameFor(p.dirty, &p.dirtyBloom, p.dirtyMin, p.dirtyMax, p.exempt, node.UnitID(p.meta.HighWater), p.fileSize, first, n)
 }
 
 // ReadJudged copies and re-verifies (or directly decrypts and authenticates)
 // frame first+n into dst, bypassing read and plaintext caches.
 func (p *Pager) ReadJudged(dst []byte, first node.UnitID, n int) ([]byte, error) {
-	return p.readJudgedFor(p.dirty, p.dirtyMin, p.dirtyMax, p.exempt, node.UnitID(p.meta.HighWater), p.fileSize, dst, first, n)
+	return p.readJudgedFor(p.dirty, &p.dirtyBloom, p.dirtyMin, p.dirtyMax, p.exempt, node.UnitID(p.meta.HighWater), p.fileSize, dst, first, n)
 }
 
 // ExtentBody returns the verified (and, when encrypted, decrypted) follower
 // payload of overflow run head for length bytes.
 func (p *Pager) ExtentBody(head node.UnitID, hb []byte, length uint64) ([]byte, error) {
-	return p.extentBodyFor(p.dirty, p.dirtyMin, p.dirtyMax, p.exempt, node.UnitID(p.meta.HighWater), p.fileSize, head, hb, length)
+	return p.extentBodyFor(p.dirty, &p.dirtyBloom, p.dirtyMin, p.dirtyMax, p.exempt, node.UnitID(p.meta.HighWater), p.fileSize, head, hb, length)
 }
 
 // ExtentBodyJudged copies and re-verifies (or directly decrypts and
 // authenticates) the follower payload of overflow run head into dst,
 // bypassing read and plaintext caches.
 func (p *Pager) ExtentBodyJudged(dst []byte, head node.UnitID, hb []byte, length uint64) ([]byte, error) {
-	return p.extentBodyJudgedFor(p.dirty, p.dirtyMin, p.dirtyMax, p.exempt, node.UnitID(p.meta.HighWater), p.fileSize, dst, head, hb, length)
+	return p.extentBodyJudgedFor(p.dirty, &p.dirtyBloom, p.dirtyMin, p.dirtyMax, p.exempt, node.UnitID(p.meta.HighWater), p.fileSize, dst, head, hb, length)
 }
 
 // digestOf checks a digest-bearing frame's trailing digest over the

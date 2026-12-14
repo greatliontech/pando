@@ -339,7 +339,7 @@ func TestSavepointRollbackRestoresEverything(t *testing.T) {
 	}
 	copy(kb, payload(p.UnitSize(), 7, 0))
 	sp := p.Save()
-	hw, retLen, extLen := p.highWater, len(p.retired), len(p.extHeads)
+	hw, retLen, allocLen := p.highWater, len(p.retired), len(p.batchAllocs)
 	gone, gb := p.AllocRun(2)
 	if gone != keep+2 {
 		t.Fatalf("expected the adjacent run %d, got %d", keep+2, gone)
@@ -348,9 +348,9 @@ func TestSavepointRollbackRestoresEverything(t *testing.T) {
 	p.Retire(x)
 	eh, _, _ := p.AllocExtent(uint64(p.UnitSize()))
 	p.RollbackTo(sp)
-	if p.highWater != hw || len(p.retired) != retLen || len(p.extHeads) != extLen {
-		t.Fatalf("rollback left frontier/retire/extent state: hw %d (want %d), retired %d (want %d), extents %d (want %d)",
-			p.highWater, hw, len(p.retired), retLen, len(p.extHeads), extLen)
+	if p.highWater != hw || len(p.retired) != retLen || len(p.batchAllocs) != allocLen {
+		t.Fatalf("rollback left frontier/retire/alloc state: hw %d (want %d), retired %d (want %d), allocs %d (want %d)",
+			p.highWater, hw, len(p.retired), retLen, len(p.batchAllocs), allocLen)
 	}
 	if _, dirty := p.dirty[gone]; dirty || p.Writable(gone, 1) != nil || p.Run(eh, 1) != nil {
 		t.Fatal("rolled-back pages still in the batch")

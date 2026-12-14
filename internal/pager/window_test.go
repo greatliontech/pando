@@ -20,6 +20,25 @@ func (p *Pager) openWindows() int {
 	return n
 }
 
+func (p *Pager) windowUnits() int {
+	n := 0
+	for _, a := range p.batchAllocs {
+		if a.window {
+			n += a.n
+		}
+	}
+	return n
+}
+
+func (p *Pager) isWindowUnit(id node.UnitID) bool {
+	for _, a := range p.batchAllocs {
+		if a.window && a.n > 0 && id >= a.first && id < a.first+node.UnitID(a.n) {
+			return true
+		}
+	}
+	return false
+}
+
 // commitGenWindowed mirrors commitGen through the window path: two
 // pages written in place through the mapping, committed as the root.
 func commitGenWindowed(t *testing.T, p *Pager, gen int) (node.UnitID, error) {
@@ -49,8 +68,8 @@ func TestWindowCommitAndRecover(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if p.openWindows() != 0 || len(p.winPages) != 0 {
-		t.Fatalf("window state leaked past commit: %d open, %d pages", p.openWindows(), len(p.winPages))
+	if p.openWindows() != 0 || p.windowUnits() != 0 {
+		t.Fatalf("window state leaked past commit: %d open, %d pages", p.openWindows(), p.windowUnits())
 	}
 	if v.syncedOpenWindows {
 		t.Fatal("a data barrier ran while a window was open")
@@ -109,11 +128,11 @@ func TestWindowExtentRouting(t *testing.T) {
 		t.Fatal(err)
 	}
 	small, _, _ := p.AllocExtent(windowExtentMin - 1)
-	if _, w := p.winPages[small]; w {
+	if p.isWindowUnit(small) {
 		t.Fatal("sub-threshold extent took the window path")
 	}
 	big, hb, content := p.AllocExtent(windowExtentMin)
-	if _, w := p.winPages[big]; !w {
+	if !p.isWindowUnit(big) {
 		t.Fatal("threshold extent did not take the window path")
 	}
 	if len(hb) != UnitSize || len(content) < int(windowExtentMin) {
@@ -136,7 +155,7 @@ func TestWindowExtentRouting(t *testing.T) {
 	}
 	defer lp.Close()
 	low, _, _ := lp.AllocExtent(windowExtentMin - 1)
-	if _, w := lp.winPages[low]; !w {
+	if !lp.isWindowUnit(low) {
 		t.Fatal("the lowered threshold did not route a sub-threshold extent through the window")
 	}
 	lp.Abort()
@@ -189,7 +208,7 @@ func TestWindowFallback(t *testing.T) {
 	copy(buf, payload(p.UnitSize(), 3, 0))
 	copy(buf2, payload(p.UnitSize(), 3, 1))
 	eid, _, _ := p.AllocExtent(windowExtentMin)
-	if _, w := p.winPages[eid]; w {
+	if p.isWindowUnit(eid) {
 		t.Fatal("extent took the window path on a refusing VFS")
 	}
 	if err := p.Commit(id); err != nil {
@@ -225,8 +244,8 @@ func TestWindowSavepointRollback(t *testing.T) {
 	}
 	wb[0] = 0xEE
 	p.RollbackTo(sp)
-	if p.openWindows() != 1 || len(p.winPages) != 1 {
-		t.Fatalf("rollback boundary wrong: %d open, %d pages", p.openWindows(), len(p.winPages))
+	if p.openWindows() != 1 || p.windowUnits() != 1 {
+		t.Fatalf("rollback boundary wrong: %d open, %d pages", p.openWindows(), p.windowUnits())
 	}
 	if v.openWins != 1 {
 		t.Fatalf("VFS sees %d open windows after rollback, want the pre-savepoint one", v.openWins)
@@ -263,7 +282,7 @@ func TestWindowAbortCloses(t *testing.T) {
 	if v.openWins != 0 {
 		t.Fatalf("abort left %d windows open", v.openWins)
 	}
-	if p.openWindows() != 0 || len(p.winPages) != 0 {
+	if p.openWindows() != 0 || p.windowUnits() != 0 {
 		t.Fatal("abort left window state")
 	}
 }

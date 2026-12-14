@@ -273,10 +273,8 @@ func (p *Pager) registerRun(id node.UnitID, n, frame int, reused bool, buf []byt
 			end = (i + frame) * UnitSize
 		}
 		p.dirty[pid] = buf[i*UnitSize : end : capEnd]
-		if window {
-			p.winPages[pid] = struct{}{}
-		}
-		if reused {
+		p.dirtyBloom.add(pid)
+		if reused && p.savedAllocLen > 0 {
 			p.sinceReused[pid] = struct{}{}
 		}
 	}
@@ -310,7 +308,6 @@ func (p *Pager) demoteClosedWindows(limit int) {
 				end = (j + a.frame) * UnitSize
 			}
 			p.dirty[pid] = buf[j*UnitSize : end : capEnd]
-			delete(p.winPages, pid)
 		}
 		a.window = false
 		a.slab = buf
@@ -338,7 +335,6 @@ func (p *Pager) AllocExtent(contentLen uint64) (node.UnitID, []byte, []byte) {
 	for i := 1; i < pages; i++ {
 		p.exempt[id+node.UnitID(i)] = struct{}{}
 	}
-	p.extHeads = append(p.extHeads, id)
 	return id, buf[:UnitSize], buf[UnitSize:]
 }
 
@@ -361,7 +357,7 @@ func (p *Pager) AllocExtent(contentLen uint64) (node.UnitID, []byte, []byte) {
 // watermark is the floor for fresh units — nothing per unit — and
 // this map the cost of reuse alone.
 func (p *Pager) Writable(id node.UnitID, n int) []byte {
-	if n <= 0 || len(p.dirty) == 0 || id < p.dirtyMin || id > p.dirtyMax {
+	if n <= 0 || len(p.dirty) == 0 || id < p.dirtyMin || id > p.dirtyMax || !p.dirtyBloom.mayHave(id) {
 		return nil
 	}
 	b, ok := p.dirty[id]
@@ -370,8 +366,10 @@ func (p *Pager) Writable(id node.UnitID, n int) []byte {
 	}
 	// Frame eligibility rides the head unit: a frame is allocated
 	// atomically, so its units share one position relative to every
-	// savepoint.
-	if id >= p.frozen {
+	// savepoint. When savedAllocLen == 0, no active savepoint freezes
+	// any batch allocation, so every dirty frame is writable without
+	// consulting frozen or sinceReused.
+	if p.savedAllocLen == 0 || id >= p.frozen {
 		return b[:len(b):len(b)]
 	}
 	if _, ok := p.sinceReused[id]; ok {
@@ -389,13 +387,13 @@ func (p *Pager) MaxAllocEpoch(first node.UnitID, n int) uint8 {
 		return 0
 	}
 	if n == 1 {
-		if first < p.dirtyMin || first > p.dirtyMax {
+		if first < p.dirtyMin || first > p.dirtyMax || !p.dirtyBloom.mayHave(first) {
 			return 0
 		}
 		if _, ok := p.dirty[first]; !ok {
 			return 0
 		}
-		if first >= p.frozen {
+		if p.savedAllocLen == 0 || first >= p.frozen {
 			return 2
 		}
 		if _, ok := p.sinceReused[first]; ok {
@@ -411,13 +409,13 @@ func (p *Pager) MaxAllocEpoch(first node.UnitID, n int) uint8 {
 	if rem <= uint64(len(p.dirty)) {
 		for i := uint64(0); i < rem; i++ {
 			id := first + node.UnitID(i)
-			if id < p.dirtyMin || id > p.dirtyMax {
+			if id < p.dirtyMin || id > p.dirtyMax || !p.dirtyBloom.mayHave(id) {
 				continue
 			}
 			if _, ok := p.dirty[id]; !ok {
 				continue
 			}
-			if id >= p.frozen {
+			if p.savedAllocLen == 0 || id >= p.frozen {
 				return 2
 			}
 			if _, ok := p.sinceReused[id]; ok {
@@ -431,7 +429,7 @@ func (p *Pager) MaxAllocEpoch(first node.UnitID, n int) uint8 {
 		if id < first || id > last {
 			continue
 		}
-		if id >= p.frozen {
+		if p.savedAllocLen == 0 || id >= p.frozen {
 			return 2
 		}
 		if _, ok := p.sinceReused[id]; ok {
@@ -465,7 +463,6 @@ func (p *Pager) Retired() []node.UnitID { return p.retired }
 type Savepoint struct {
 	hw             node.UnitID
 	retLen         int
-	extLen         int
 	allocLen       int
 	prevSavedAlloc int
 	curSeg         int
@@ -502,7 +499,6 @@ func (p *Pager) Save() Savepoint {
 func (p *Pager) SaveInto(sp *Savepoint) {
 	sp.hw = p.highWater
 	sp.retLen = len(p.retired)
-	sp.extLen = len(p.extHeads)
 	sp.allocLen = len(p.batchAllocs)
 	sp.prevSavedAlloc = p.savedAllocLen
 	sp.curSeg = p.cursorSeg
@@ -536,7 +532,9 @@ func (p *Pager) SaveInto(sp *Savepoint) {
 	sp.packed = append(sp.packed[:0], p.packed...)
 	p.savedAllocLen = len(p.batchAllocs)
 	p.frozen = p.highWater
-	clear(p.sinceReused)
+	if len(p.sinceReused) > 0 {
+		clear(p.sinceReused)
+	}
 }
 
 // RollbackTo discards everything allocated after sp: dirty pages, runs,
@@ -587,9 +585,6 @@ func (p *Pager) RollbackTo(sp Savepoint) {
 			// stays O(live recorded pages), never accreting rolled-back
 			// work (REQ-reclaim-alloc-tracking).
 			delete(p.allocSeqs, id)
-			if a.window {
-				delete(p.winPages, id)
-			}
 		}
 		if a.slab != nil {
 			p.putSlab(a.slab)
@@ -599,7 +594,6 @@ func (p *Pager) RollbackTo(sp Savepoint) {
 	p.batchAllocs = p.batchAllocs[:sp.allocLen]
 	p.demoteClosedWindows(sp.allocLen)
 	p.retired = p.retired[:sp.retLen]
-	p.extHeads = p.extHeads[:sp.extLen]
 	p.cursorSeg, p.cursorEnt = sp.curSeg, sp.curEnt
 	// Restore by COPY: the serve path mutates runs in place and
 	// poolNorm compacts through p.freePool[:0], so aliasing the
@@ -631,12 +625,20 @@ func (p *Pager) RollbackTo(sp Savepoint) {
 	p.highWater = sp.hw
 	p.frozen = sp.frozen
 	p.savedAllocLen = sp.prevSavedAlloc
-	clear(p.sinceReused)
-	for _, a := range p.batchAllocs[p.savedAllocLen:] {
-		if a.first < p.frozen {
-			for i := 0; i < a.n; i++ {
-				if pid := a.first + node.UnitID(i); pid < p.frozen {
-					p.sinceReused[pid] = struct{}{}
+	p.dirtyBloom = dirtyBloom{}
+	for _, a := range p.batchAllocs {
+		p.dirtyBloom.addRange(a.first, a.n)
+	}
+	if len(p.sinceReused) > 0 {
+		clear(p.sinceReused)
+	}
+	if p.savedAllocLen > 0 {
+		for _, a := range p.batchAllocs[p.savedAllocLen:] {
+			if a.first < p.frozen {
+				for i := 0; i < a.n; i++ {
+					if pid := a.first + node.UnitID(i); pid < p.frozen {
+						p.sinceReused[pid] = struct{}{}
+					}
 				}
 			}
 		}
@@ -664,7 +666,7 @@ func errUnreadable(what string, first node.UnitID, n int) error {
 // directly decrypts and authenticates, bypassing read and plaintext caches)
 // frame id's bytes into its writable buffer.
 func (p *Pager) Shadow(id node.UnitID, n int) (node.UnitID, []byte, error) {
-	if len(p.dirty) > 0 && id >= p.dirtyMin && id <= p.dirtyMax {
+	if len(p.dirty) > 0 && id >= p.dirtyMin && id <= p.dirtyMax && p.dirtyBloom.mayHave(id) {
 		if b, ok := p.dirty[id]; ok {
 			if exemptOverlaps(p.exempt, id, n) {
 				return 0, nil, p.errExemptFrame("shadow", id, n)
@@ -678,7 +680,7 @@ func (p *Pager) Shadow(id node.UnitID, n int) (node.UnitID, []byte, error) {
 			return nid, buf, nil
 		}
 	}
-	raw := p.rawRun(id, n)
+	raw := p.rawRunAfterCleanHead(p.dirty, &p.dirtyBloom, p.dirtyMin, p.dirtyMax, node.UnitID(p.meta.HighWater), p.fileSize, id, n)
 	if raw == nil {
 		return 0, nil, errUnreadable("shadow", id, n)
 	}
@@ -689,6 +691,33 @@ func (p *Pager) Shadow(id node.UnitID, n int) (node.UnitID, []byte, error) {
 	}
 	nid, reused := p.allocUnits(n)
 	return nid, p.registerRun(nid, n, n, reused, buf, false), nil
+}
+
+// orderedBatchAllocs returns p.batchAllocs in strictly ascending unit order,
+// avoiding any copy or sort when allocations already arrived in order.
+func (p *Pager) orderedBatchAllocs() (allocs []batchAlloc, copied bool) {
+	ordered := true
+	for i := 1; i < len(p.batchAllocs); i++ {
+		if p.batchAllocs[i].first < p.batchAllocs[i-1].first {
+			ordered = false
+			break
+		}
+	}
+	if ordered {
+		return p.batchAllocs, false
+	}
+	allocs = append(p.commitAllocs[:0], p.batchAllocs...)
+	slices.SortFunc(allocs, func(a, b batchAlloc) int {
+		return cmp.Compare(a.first, b.first)
+	})
+	return allocs, true
+}
+
+func (p *Pager) releaseOrderedBatchAllocs(allocs []batchAlloc, copied bool) {
+	if copied {
+		clear(allocs)
+		p.commitAllocs = allocs[:0]
+	}
 }
 
 // Commit publishes root as the new committed state: grow to the
@@ -783,44 +812,22 @@ func (p *Pager) Commit(root node.UnitID) error {
 		p.stampFrames()
 		// Ordered writeback: deterministic I/O schedules make crash-sweep
 		// failures replayable (map iteration order would vary the torn page
-		// per schedule index run to run).
-		if cap(p.dirtyIDs) < len(p.dirty) {
-			p.dirtyIDs = make([]node.UnitID, 0, len(p.dirty))
-		}
-		ids := p.dirtyIDs[:0]
-		for id := range p.dirty {
-			ids = append(ids, id)
-		}
-		slices.Sort(ids)
-		p.dirtyIDs = ids[:0]
-		for i := 0; i < len(ids); {
-			id := ids[i]
-			if _, w := p.winPages[id]; w {
-				i++
+		// per schedule index run to run). Each non-window batchAlloc owns
+		// one contiguous slab slice [0 : a.n*UnitSize].
+		allocs, copied := p.orderedBatchAllocs()
+		for _, a := range allocs {
+			if a.window || a.n <= 0 {
 				continue
 			}
-			b0 := p.dirty[id]
-			full := b0[:cap(b0)]
-			units := 1
-			for i+units < len(ids) && ids[i+units] == id+node.UnitID(units) && units*UnitSize < len(full) {
-				nid := ids[i+units]
-				if _, w := p.winPages[nid]; w {
-					break
-				}
-				nb := p.dirty[nid]
-				if cap(nb) < UnitSize || &nb[:UnitSize][0] != &full[units*UnitSize] {
-					break
-				}
-				units++
-			}
-			wb := full[:units*UnitSize]
-			if err := p.pwrite(wb, int64(id)*UnitSize); err != nil {
+			wb := a.slab[:a.n*UnitSize]
+			if err := p.pwrite(wb, int64(a.first)*UnitSize); err != nil {
+				p.releaseOrderedBatchAllocs(allocs, copied)
 				abortUnencryptedWriteback()
 				return err
 			}
 			p.writtenBytes.Add(uint64(len(wb)))
-			i += units
 		}
+		p.releaseOrderedBatchAllocs(allocs, copied)
 		// Windows close — digests stamped, protection back to read-only —
 		// before the data barrier and before either publication path below.
 		// Each closed window run charges its bytes inside closeWindows as soon
@@ -913,15 +920,17 @@ func (p *Pager) stampFrames() {
 		return
 	}
 	for _, a := range p.batchAllocs {
-		if a.window {
+		if a.window || a.n <= 0 {
 			continue
 		}
-		for j := 0; j < a.n; j += a.frame {
-			head := a.first + node.UnitID(j)
-			if _, skip := p.exempt[head]; skip {
-				continue
-			}
-			stampFrame(p.dirty[head][:a.frame*UnitSize])
+		if a.extHead {
+			stampFrame(a.slab[:UnitSize])
+			continue
+		}
+		step := a.frame * UnitSize
+		end := a.n * UnitSize
+		for off := 0; off < end; off += step {
+			stampFrame(a.slab[off : off+step])
 		}
 	}
 }
@@ -950,14 +959,16 @@ func (p *Pager) finishPublish() {
 		p.verifyMu.Lock()
 		p.clearVerifiedAllocsLocked(p.batchAllocs)
 		for _, a := range p.batchAllocs {
-			for j := 0; j < a.n; j += a.frame {
-				head := a.first + node.UnitID(j)
-				if _, skip := p.exempt[head]; !skip {
-					p.pageVerified.set(head, a.frame)
-				}
+			if a.n <= 0 {
+				continue
 			}
 			if a.extHead {
+				p.pageVerified.set(a.first, 1)
 				p.runVerified.set(a.first, a.n)
+				continue
+			}
+			for j := 0; j < a.n; j += a.frame {
+				p.pageVerified.set(a.first+node.UnitID(j), a.frame)
 			}
 		}
 		p.verifyMu.Unlock()
@@ -982,12 +993,14 @@ func (p *Pager) encStageBuf(nBytes int) []byte {
 // plaintext in p.dirty into staging buffers and writes contiguous runs in
 // strictly ascending unit order without modifying p.dirty in place.
 func (p *Pager) sealAndWriteEncrypted() error {
-	var allocs []batchAlloc
+	var (
+		allocs []batchAlloc
+		copied bool
+	)
 	p.beginMapWrite()
 	defer func() {
 		clear(p.headPlain[:])
-		clear(allocs)
-		p.commitAllocs = allocs[:0]
+		p.releaseOrderedBatchAllocs(allocs, copied)
 		p.verifyMu.Lock()
 		p.endMapWrite()
 		if p.plainCache != nil {
@@ -995,10 +1008,7 @@ func (p *Pager) sealAndWriteEncrypted() error {
 		}
 		p.verifyMu.Unlock()
 	}()
-	allocs = append(p.commitAllocs[:0], p.batchAllocs...)
-	slices.SortFunc(allocs, func(a, b batchAlloc) int {
-		return cmp.Compare(a.first, b.first)
-	})
+	allocs, copied = p.orderedBatchAllocs()
 
 	const maxStageUnits = node.MaxPageSize / UnitSize
 	stage := p.encStageBuf(node.MaxPageSize)
@@ -1020,6 +1030,9 @@ func (p *Pager) sealAndWriteEncrypted() error {
 	}
 
 	for _, a := range allocs {
+		if a.n <= 0 {
+			continue
+		}
 		if a.extHead {
 			if err := flushStaged(); err != nil {
 				return err
@@ -1027,11 +1040,10 @@ func (p *Pager) sealAndWriteEncrypted() error {
 			followers := a.n - 1
 			total := a.n * UnitSize
 			enc := p.encStageBuf(total)
-			copy(p.headPlain[:], p.dirty[a.first][:UnitSize])
+			copy(p.headPlain[:], a.slab[:UnitSize])
 			auth := p.headPlain[node.ExtentBodyAuthOff : node.ExtentBodyAuthOff+file.AEADOverhead]
 			if followers > 0 {
-				bodyBytes := followers * UnitSize
-				if err := p.cipher.SealOverflowBody(enc[UnitSize:total], p.dirty[a.first+1][:bodyBytes], auth, uint64(a.first+1), uint32(followers)); err != nil {
+				if err := p.cipher.SealOverflowBody(enc[UnitSize:total], a.slab[UnitSize:total], auth, uint64(a.first+1), uint32(followers)); err != nil {
 					return err
 				}
 			} else {
@@ -1046,15 +1058,16 @@ func (p *Pager) sealAndWriteEncrypted() error {
 			p.writtenBytes.Add(uint64(total))
 			continue
 		}
+		fbytes := a.frame * UnitSize
 		for j := 0; j < a.n; j += a.frame {
 			head := a.first + node.UnitID(j)
-			fbytes := a.frame * UnitSize
+			src := a.slab[j*UnitSize : j*UnitSize+fbytes]
 			if a.frame > maxStageUnits {
 				if err := flushStaged(); err != nil {
 					return err
 				}
 				enc := p.encStageBuf(fbytes)
-				if err := p.cipher.SealFrame(enc, p.dirty[head][:fbytes], uint64(head), uint32(a.frame)); err != nil {
+				if err := p.cipher.SealFrame(enc, src, uint64(head), uint32(a.frame)); err != nil {
 					return err
 				}
 				if err := p.pwrite(enc, int64(head)*UnitSize); err != nil {
@@ -1073,7 +1086,7 @@ func (p *Pager) sealAndWriteEncrypted() error {
 			}
 			off := stagedUnits * UnitSize
 			dst := stage[off : off+fbytes : off+fbytes]
-			if err := p.cipher.SealFrame(dst, p.dirty[head][:fbytes], uint64(head), uint32(a.frame)); err != nil {
+			if err := p.cipher.SealFrame(dst, src, uint64(head), uint32(a.frame)); err != nil {
 				return err
 			}
 			stagedUnits += a.frame
@@ -1168,25 +1181,31 @@ func (p *Pager) recycle() {
 	} else {
 		clear(p.dirty)
 	}
+	p.dirtyBloom = dirtyBloom{}
 	p.dirtyMin, p.dirtyMax = 0, 0
-	if n := len(p.exempt); n > p.exemptPeak {
-		p.exemptPeak = n
+	if n := len(p.exempt); n > 0 {
+		if n > p.exemptPeak {
+			p.exemptPeak = n
+		}
+		if p.exemptPeak > 64 && n*4 < p.exemptPeak {
+			capHint := max(n, 8)
+			p.exempt = make(map[node.UnitID]struct{}, capHint)
+			p.exemptPeak = capHint
+		} else {
+			clear(p.exempt)
+		}
+	} else if p.exemptPeak > 64 {
+		p.exempt = make(map[node.UnitID]struct{}, 8)
+		p.exemptPeak = 8
 	}
-	if p.exemptPeak > 64 && len(p.exempt)*4 < p.exemptPeak {
-		capHint := max(len(p.exempt), 8)
-		p.exempt = make(map[node.UnitID]struct{}, capHint)
-		p.exemptPeak = capHint
-	} else {
-		clear(p.exempt)
-	}
-	p.extHeads = p.extHeads[:0]
 	p.retired = p.retired[:0]
 	clear(p.batchAllocs)
 	p.batchAllocs = p.batchAllocs[:0]
 	p.savedAllocLen = 0
 	p.syncDroppedWindows = false
-	clear(p.sinceReused)
-	clear(p.winPages)
+	if len(p.sinceReused) > 0 {
+		clear(p.sinceReused)
+	}
 	p.mapDirtied = false
 	p.gateValid = false
 	p.hasPendingRPL = false

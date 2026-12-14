@@ -7,6 +7,8 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/zeebo/xxh3"
+
 	"github.com/greatliontech/pando/internal/file"
 	"github.com/greatliontech/pando/internal/node"
 )
@@ -141,41 +143,42 @@ func TestPlainCacheCollisionChainCompactionAndCrossKindInvalidation(t *testing.T
 		t.Fatal("oldest live entry sh5IDs[1] was not evicted at shard capacity")
 	}
 
-	// 2c. Ring compaction arm 1: sh.head > 1024 && sh.head*2 >= len(sh.ring) (cache.go:197-201).
-	// At i=2048, sh.head == 1025 && len == 2048 -> shifts 1023 live entries to [0..1023) and appends 2048 (len=1024);
-	// at i=2049, evicts sh6IDs[1025] (head=1) and appends 2049 (len=1025, count=1024).
+	// 2c. Circular ring wraparound at steady-state 1024-item capacity:
+	// First 1024 items fill the 1024-slot power-of-two ring (head=0, rlen=1024);
+	// the next 1026 items evict 1026 entries in FIFO order and wrap head to
+	// 1026 & 1023 == 2 without growing len(sh6.ring) past 1024.
 	sh6IDs := findShardUnits(6, 2060)
 	for i := 0; i < 2050; i++ {
 		c.put(nil, 0, sh6IDs[i], 1, false, make([]byte, UnitSize))
 	}
 	sh6 := &c.shards[6]
 	sh6.mu.Lock()
-	head6, len6, count6 := sh6.head, len(sh6.ring), sh6.count.Load()
+	head6, rlen6, cap6, count6 := sh6.head, sh6.rlen, len(sh6.ring), sh6.count.Load()
 	sh6.mu.Unlock()
-	if head6 != 1 || len6 != 1025 || count6 != 1024 {
-		t.Fatalf("shard 6 ring shift compaction state = (head=%d len=%d count=%d), want (1, 1025, 1024)", head6, len6, count6)
+	if head6 != 2 || rlen6 != 1024 || cap6 != 1024 || count6 != 1024 {
+		t.Fatalf("shard 6 circular ring state = (head=%d rlen=%d cap=%d count=%d), want (2, 1024, 1024, 1024)", head6, rlen6, cap6, count6)
 	}
-	if c.getFrame(sh6IDs[1025], 1) != nil || c.getFrame(sh6IDs[1026], 1) == nil || c.getFrame(sh6IDs[2048], 1) == nil {
-		t.Fatal("shard 6 ring shift compaction broke FIFO survival order")
+	if c.getFrame(sh6IDs[1025], 1) != nil || c.getFrame(sh6IDs[1026], 1) == nil || c.getFrame(sh6IDs[2049], 1) == nil {
+		t.Fatal("shard 6 circular ring wraparound broke FIFO survival order")
 	}
 
-	// 2d. Ring compaction arm 2: sh.head == len(sh.ring) when sh.head <= 1024 (cache.go:202-204).
+	// 2d. Full-drain ring reset: when a 4 MiB entry evicts all 10 prior entries,
+	// rlen reaches 0 and resets head to 0 before inserting the new entry.
 	sh7IDs := findShardUnits(7, 12)
 	for i := 0; i < 10; i++ {
 		c.put(nil, 0, sh7IDs[i], 1, false, make([]byte, UnitSize))
 	}
-	// Single 4 MiB entry evicts all 10 prior entries (sh.head == 10 == len(sh.ring) <= 1024) -> resets ring to [:0], then appends 1.
 	c.put(nil, 0, sh7IDs[10], plainCacheShardCap/UnitSize, true, make([]byte, plainCacheShardCap))
 	sh7 := &c.shards[7]
 	sh7.mu.Lock()
-	head7, len7, count7, bytes7 := sh7.head, len(sh7.ring), sh7.count.Load(), sh7.bytes
+	head7, rlen7, count7, bytes7 := sh7.head, sh7.rlen, sh7.count.Load(), sh7.bytes
 	sh7.mu.Unlock()
-	if head7 != 0 || len7 != 1 || count7 != 1 || bytes7 != plainCacheShardCap {
-		t.Fatalf("shard 7 full-drain ring reset failed: head=%d len=%d count=%d bytes=%d", head7, len7, count7, bytes7)
+	if head7 != 0 || rlen7 != 1 || count7 != 1 || bytes7 != plainCacheShardCap {
+		t.Fatalf("shard 7 full-drain ring reset failed: head=%d rlen=%d count=%d bytes=%d", head7, rlen7, count7, bytes7)
 	}
 
-	// 2e. Ring compaction arm 3: tombstone-dominated compaction when sh.bytes stays below plainCacheShardCap
-	// (active := len(sh.ring) - sh.head; active > max(2*live, 1024) in cache.go:248-262).
+	// 2e. Tombstone-dominated compaction when sh.bytes stays below plainCacheShardCap
+	// (sh.rlen > max(2*live, 1024)), both at head == 0 and at wrapped head > 0.
 	sh8IDs := findShardUnits(8, 1110)
 	for i := 0; i < 1100; i++ {
 		c.put(nil, 0, sh8IDs[i], 1, false, bytes.Repeat([]byte{byte(i)}, 64))
@@ -184,14 +187,14 @@ func TestPlainCacheCollisionChainCompactionAndCrossKindInvalidation(t *testing.T
 	for i := 10; i < 1100; i++ {
 		dead8[sh8IDs[i]] = nil
 	}
-	c.invalidateDirty(dead8) // unlinks 1090 nodes without advancing sh8.head (live=10, active=1100 > 1024)
+	c.invalidateDirty(dead8) // unlinks 1090 nodes without advancing sh8.head (live=10, rlen=1100 > 1024)
 	c.put(nil, 0, sh8IDs[1100], 1, false, bytes.Repeat([]byte{0xEE}, 64))
 	sh8 := &c.shards[8]
 	sh8.mu.Lock()
-	head8, len8, count8 := sh8.head, len(sh8.ring), sh8.count.Load()
+	head8, rlen8, count8 := sh8.head, sh8.rlen, sh8.count.Load()
 	sh8.mu.Unlock()
-	if head8 != 0 || len8 != 11 || count8 != 11 {
-		t.Fatalf("shard 8 tombstone ring compaction = (head=%d len=%d count=%d), want (0, 11, 11)", head8, len8, count8)
+	if head8 != 0 || rlen8 != 11 || count8 != 11 {
+		t.Fatalf("shard 8 tombstone ring compaction = (head=%d rlen=%d count=%d), want (0, 11, 11)", head8, rlen8, count8)
 	}
 	for i := 0; i < 10; i++ {
 		if got := c.getFrame(sh8IDs[i], 1); len(got) != 64 || got[0] != byte(i) {
@@ -984,7 +987,7 @@ func TestWrittenBytesAdoptedSlotsAndWindowFailures(t *testing.T) {
 		}
 
 		// Also verify that immediately after RollbackTo (before any subsequent Commit), closed windows
-		// are already demoted out of p.winPages so p.Writable returns a slab slice rather than a closed window slice.
+		// are already demoted to slab-backed batchAllocs so p.Writable returns a slab slice rather than a closed window slice.
 		spOut2 := p.Save()
 		wAct2, wbAct2, ok := p.AllocWindowFrames(1, 1)
 		if !ok {
@@ -1005,8 +1008,8 @@ func TestWrittenBytesAdoptedSlotsAndWindowFailures(t *testing.T) {
 			t.Fatalf("Commit(wAct2) failSyncs = %v, want errTransient", err)
 		}
 		p.RollbackTo(spIn2)
-		if _, stillWin := p.winPages[wAct2]; stillWin {
-			t.Fatal("RollbackTo left closed window wAct2 in p.winPages")
+		if p.isWindowUnit(wAct2) {
+			t.Fatal("RollbackTo left closed window wAct2 marked as window in batchAllocs")
 		}
 		mut2 := p.Writable(wAct2, 1)
 		if mut2 == nil {
@@ -1106,4 +1109,514 @@ func TestWrittenBytesAdoptedSlotsAndWindowFailures(t *testing.T) {
 			t.Fatalf("Anchored window Checkpoint WrittenBytes = %d, want %d", got, want)
 		}
 	})
+}
+
+func TestPagerDirtyBloomLazySavepointAndExtentHitPaths(t *testing.T) {
+	t.Run("wrapped-ring-tombstone-compaction-and-touched-clear", func(t *testing.T) {
+		v := newMemVFS()
+		key := bytes.Repeat([]byte{0x4b}, file.KeySize)
+		p, err := Create("", Options{MaxSize: 16 << 20, EncryptionKey: key, VFS: v})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer p.Close()
+
+		c := p.plainCache
+		ids := findShardUnits(9, 2300)
+		// 1. Insert 1100 x 64-byte items so len(sh9.ring) grows to 2048 (head=0, rlen=1100).
+		for i := 0; i < 1100; i++ {
+			c.put(nil, 0, ids[i], 1, false, bytes.Repeat([]byte{byte(i)}, 64))
+		}
+		// 2. Insert one large entry leaving room for exactly 10 x 64-byte survivors (ids[1090..1099]),
+		// advancing sh9.head to 1090 while len(sh9.ring) stays 2048, then invalidate the large entry.
+		bigID := ids[2200]
+		c.put(nil, 0, bigID, (plainCacheShardCap-640)/UnitSize, true, make([]byte, plainCacheShardCap-640))
+		c.invalidateDirty(map[node.UnitID][]byte{bigID: nil})
+		// 3. Insert 1040 more 64-byte items (wrapping around index 2047 -> 0 without resizing ring)
+		// and invalidate them so sh9.head == 1090 != 0, live == 10, and sh9.rlen == 1051 > 1024.
+		dead := make(map[node.UnitID][]byte, 1040)
+		for i := 1100; i < 2140; i++ {
+			c.put(nil, 0, ids[i], 1, false, bytes.Repeat([]byte{byte(i)}, 64))
+			dead[ids[i]] = nil
+		}
+		c.invalidateDirty(dead)
+		sh9 := &c.shards[9]
+		sh9.mu.Lock()
+		wrappedHead, preRlen := sh9.head, sh9.rlen
+		sh9.mu.Unlock()
+		if wrappedHead != 1090 || preRlen <= 1024 {
+			t.Fatalf("expected wrapped ring before compaction: head=%d rlen=%d", wrappedHead, preRlen)
+		}
+		c.put(nil, 0, ids[2201], 1, false, bytes.Repeat([]byte{0xCC}, 64))
+		sh9.mu.Lock()
+		head9, rlen9, count9 := sh9.head, sh9.rlen, sh9.count.Load()
+		sh9.mu.Unlock()
+		if head9 != 0 || rlen9 != 11 || count9 != 11 {
+			t.Fatalf("wrapped tombstone compaction = (head=%d rlen=%d count=%d), want (0, 11, 11)", head9, rlen9, count9)
+		}
+		for i := 1090; i < 1100; i++ {
+			if got := c.getFrame(ids[i], 1); !bytes.Equal(got, bytes.Repeat([]byte{byte(i)}, 64)) {
+				t.Fatalf("surviving entry ids[%d] lost across wrapped compaction", i)
+			}
+		}
+		p.ClearPlainCache()
+		if p.PlainCacheEntries() != 0 || sh9.touched.Load() {
+			t.Fatalf("after ClearPlainCache: entries=%d touched=%v", p.PlainCacheEntries(), sh9.touched.Load())
+		}
+		// Second ClearPlainCache hits the untouched fast path cleanly; re-insertion re-arms touched.
+		p.ClearPlainCache()
+		c.put(nil, 0, ids[0], 1, false, bytes.Repeat([]byte{0x7A}, 64))
+		if p.PlainCacheEntries() != 1 || !sh9.touched.Load() {
+			t.Fatalf("re-insert after ClearPlainCache: entries=%d touched=%v", p.PlainCacheEntries(), sh9.touched.Load())
+		}
+
+		// Wrapped circular-ring growth (sh.rlen == len(sh.ring) with sh.head > 0 -> firstPart < sh.rlen)
+		// followed by post-ClearPlainCache multi-step in-place power-of-two reslice growth (0 -> 64 -> 128).
+		p.ClearPlainCache()
+		sh10IDs := findShardUnits(10, 200)
+		// Fill 20 x 64-byte entries into initial 64-slot ring, evict 10 via one large entry (head == 10 > 0),
+		// invalidate the large entry, then insert 54 more 64-byte entries to wrap and reach rlen == 64 at head == 10;
+		// inserting one more entry triggers wrapped growth 64 -> 128 copying both [10..64) and [0..10)!
+		for i := 0; i < 20; i++ {
+			c.put(nil, 0, sh10IDs[i], 1, false, bytes.Repeat([]byte{byte(i)}, 64))
+		}
+		big10 := sh10IDs[199]
+		c.put(nil, 0, big10, (plainCacheShardCap-640)/UnitSize, true, make([]byte, plainCacheShardCap-640))
+		c.invalidateDirty(map[node.UnitID][]byte{big10: nil})
+		for i := 20; i < 73; i++ {
+			c.put(nil, 0, sh10IDs[i], 1, false, bytes.Repeat([]byte{byte(i)}, 64))
+		}
+		sh10 := &c.shards[10]
+		sh10.mu.Lock()
+		hPre, rPre, capPre := sh10.head, sh10.rlen, len(sh10.ring)
+		sh10.mu.Unlock()
+		if hPre != 10 || rPre != 64 || capPre != 64 {
+			t.Fatalf("pre-wrapped-growth shard 10 = (head=%d rlen=%d len=%d), want (10, 64, 64)", hPre, rPre, capPre)
+		}
+		// Trigger wrapped growth 64 -> 128!
+		c.put(nil, 0, sh10IDs[73], 1, false, bytes.Repeat([]byte{73}, 64))
+		sh10.mu.Lock()
+		hPost, rPost, capPost := sh10.head, sh10.rlen, len(sh10.ring)
+		sh10.mu.Unlock()
+		if hPost != 0 || rPost != 65 || capPost != 128 {
+			t.Fatalf("post-wrapped-growth shard 10 = (head=%d rlen=%d len=%d), want (0, 65, 128)", hPost, rPost, capPost)
+		}
+		// Verify FIFO order across BOTH unwrapped segments:
+		// 1) Evict firstPart down to 11 x 64-byte survivors (sh10IDs[63..73]), proving sh10IDs[62] (end of firstPart)
+		//    evicts while sh10IDs[63] (start of copied wrapped suffix fresh[54:64]) survives.
+		evict1 := sh10IDs[198]
+		c.put(nil, 0, evict1, 1, false, make([]byte, plainCacheShardCap-11*64))
+		if c.getFrame(sh10IDs[62], 1) != nil || !bytes.Equal(c.getFrame(sh10IDs[63], 1), bytes.Repeat([]byte{63}, 64)) {
+			t.Fatal("wrapped ring growth broke boundary between firstPart and wrapped suffix")
+		}
+		// 2) Invalidate evict1 and evict across fresh[54:64] down to 1 x 64-byte survivor (sh10IDs[73]),
+		//    proving every slot of the copied wrapped suffix unlinks its live entry in FIFO order.
+		c.invalidateDirty(map[node.UnitID][]byte{evict1: nil})
+		evict2 := sh10IDs[197]
+		c.put(nil, 0, evict2, 1, false, make([]byte, plainCacheShardCap-64))
+		if c.getFrame(sh10IDs[63], 1) != nil || c.getFrame(sh10IDs[72], 1) != nil || !bytes.Equal(c.getFrame(sh10IDs[73], 1), bytes.Repeat([]byte{73}, 64)) {
+			t.Fatal("wrapped ring growth failed to unlink wrapped suffix entries in FIFO order")
+		}
+		// ClearPlainCache retains cap(sh10.ring) >= 128 while setting len == 0; inserting 65 items reslices 0 -> 64 -> 128
+		// in place without reallocating the backing array, and preserves FIFO eviction across the resliced slots.
+		p.ClearPlainCache()
+		sh10.mu.Lock()
+		ringBase := &sh10.ring[:1][0]
+		sh10.mu.Unlock()
+		for i := 0; i < 65; i++ {
+			c.put(nil, 0, sh10IDs[i], 1, false, bytes.Repeat([]byte{byte(i)}, 64))
+		}
+		sh10.mu.Lock()
+		reslicedLen := len(sh10.ring)
+		sameBacking := reslicedLen == 128 && &sh10.ring[0] == ringBase
+		sh10.mu.Unlock()
+		if !sameBacking {
+			t.Fatalf("in-place power-of-two reslice growth reallocated or mis-sized ring: len=%d sameBacking=%v", reslicedLen, sameBacking)
+		}
+		c.put(nil, 0, sh10IDs[196], 1, false, make([]byte, plainCacheShardCap-64))
+		if c.getFrame(sh10IDs[0], 1) != nil || c.getFrame(sh10IDs[63], 1) != nil || !bytes.Equal(c.getFrame(sh10IDs[64], 1), bytes.Repeat([]byte{64}, 64)) {
+			t.Fatal("resliced ring FIFO eviction mismatch")
+		}
+	})
+
+	t.Run("multi-unit-clean-head-dirty-follower-rejection", func(t *testing.T) {
+		v := newMemVFS()
+		p, err := Create("", Options{MaxSize: 16 << 20, Checksums: true, VFS: v})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer p.Close()
+
+		// Commit two adjacent 1-unit frames at u0, u0+1 AND one 2-unit frame at u2.
+		u0, b0 := p.AllocFrames(2, 1)
+		b0[0] = byte(node.PageLeafInterleaved)
+		b0[UnitSize] = byte(node.PageLeafInterleaved)
+		u2, b2 := p.AllocFrames(1, 2)
+		b2[0] = byte(node.PageLeafSegregated)
+		if err := p.Commit(u0); err != nil {
+			t.Fatal(err)
+		}
+		// Retire and reallocate u0+1 so u0 is clean committed while u0+1 is dirty!
+		p.RetireRun(u0+1, 1)
+		if err := p.Commit(u0); err != nil {
+			t.Fatal(err)
+		}
+		reusedID, rb := p.AllocFrames(1, 1)
+		if reusedID != u0+1 {
+			t.Fatalf("reusedID = %d, want %d", reusedID, u0+1)
+		}
+		rb[0] = byte(node.PageLeafInterleaved)
+
+		// Positive control: 1-unit committed u0 and 2-unit committed u2 remain readable.
+		if !p.Readable(u0, 1) || !p.Readable(u2, 2) {
+			t.Fatalf("clean committed frames unexpectedly unreadable: u0=%v u2=%v", p.Readable(u0, 1), p.Readable(u2, 2))
+		}
+		// Negative control: 2-unit span [u0, u0+2) has clean head u0 and dirty follower u0+1.
+		if p.Readable(u0, 2) || p.Run(u0, 2) != nil {
+			t.Fatal("Pager allowed committed 2-unit read straddling dirty follower u0+1")
+		}
+		if _, err := p.Frame(u0, 2); !errors.Is(err, node.ErrStructure) {
+			t.Fatalf("Pager.Frame(u0, 2) = %v, want ErrStructure", err)
+		}
+		if _, err := p.ReadJudged(nil, u0, 2); !errors.Is(err, node.ErrStructure) {
+			t.Fatalf("Pager.ReadJudged(u0, 2) = %v, want ErrStructure", err)
+		}
+		if _, _, err := p.Shadow(u0, 2); !errors.Is(err, node.ErrStructure) {
+			t.Fatalf("Pager.Shadow(u0, 2) = %v, want ErrStructure", err)
+		}
+		p.Abort()
+
+		// Mirror on Shard: retire u0+1, commit, then allocate u0+1 on a Shard.
+		p.RetireRun(u0+1, 1)
+		if err := p.Commit(u0); err != nil {
+			t.Fatal(err)
+		}
+		sh := p.NewShard()
+		shID, shBuf := sh.AllocFrames(1, 1)
+		if shID != u0+1 {
+			t.Fatalf("Shard reusedID = %d, want %d", shID, u0+1)
+		}
+		shBuf[0] = byte(node.PageLeafInterleaved)
+		if !sh.Readable(u0, 1) || sh.Readable(u0, 2) || sh.Run(u0, 2) != nil {
+			t.Fatal("Shard clean-head/dirty-follower visibility mismatch")
+		}
+		if _, err := sh.Frame(u0, 2); !errors.Is(err, node.ErrStructure) {
+			t.Fatalf("Shard.Frame(u0, 2) = %v, want ErrStructure", err)
+		}
+		if _, _, err := sh.Shadow(u0, 2); !errors.Is(err, node.ErrStructure) {
+			t.Fatalf("Shard.Shadow(u0, 2) = %v, want ErrStructure", err)
+		}
+		p.Fold(sh)
+		p.Abort()
+	})
+
+	t.Run("lazy-savepoint-reused-epoch-transitions-and-unordered-writeback", func(t *testing.T) {
+		rec := &pwriteOrderVFS{memVFS: newMemVFS()}
+		p, err := Create("", Options{MaxSize: 16 << 20, Checksums: true, Windows: WindowsOff, VFS: rec})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer p.Close()
+
+		// Seed 4 units so we can retire a low ID and a higher ID and reallocate out of order.
+		base, baseBuf := p.AllocFrames(4, 1)
+		for i := 0; i < 4; i++ {
+			baseBuf[i*UnitSize] = byte(node.PageLeafInterleaved)
+		}
+		if err := p.Commit(base); err != nil {
+			t.Fatal(err)
+		}
+		p.RetireRun(base+1, 1)
+		if err := p.Commit(base); err != nil {
+			t.Fatal(err)
+		}
+
+		// Empty savepoint keeps savedAllocLen == 0; reused allocation below p.frozen stays
+		// writable (epoch 2) without touching p.sinceReused.
+		sp0 := p.Save()
+		if p.savedAllocLen != 0 {
+			t.Fatalf("savedAllocLen after empty Save = %d, want 0", p.savedAllocLen)
+		}
+		r1, rb1 := p.AllocFrames(1, 1)
+		if r1 != base+1 || r1 >= p.frozen {
+			t.Fatalf("expected reused unit < frozen (%d vs %d)", r1, p.frozen)
+		}
+		rb1[0] = byte(node.PageLeafInterleaved)
+		rb1[16] = 0x31
+		if len(p.sinceReused) != 0 || p.Writable(r1, 1) == nil || p.MaxAllocEpoch(r1, 1) != 2 {
+			t.Fatalf("savedAllocLen==0 reused state: sinceReused=%d writable=%v ep=%d", len(p.sinceReused), p.Writable(r1, 1) != nil, p.MaxAllocEpoch(r1, 1))
+		}
+
+		// Non-empty Save freezes r1 (epoch 1, Writable == nil); subsequent frontier alloc f2 is > r1.
+		sp1 := p.Save()
+		if p.savedAllocLen != 1 || p.Writable(r1, 1) != nil || p.MaxAllocEpoch(r1, 1) != 1 {
+			t.Fatalf("after sp1: savedAllocLen=%d writable=%v ep=%d", p.savedAllocLen, p.Writable(r1, 1) != nil, p.MaxAllocEpoch(r1, 1))
+		}
+		f2, fb2 := p.AllocFrames(1, 1)
+		fb2[0] = byte(node.PageLeafInterleaved)
+		fb2[16] = 0x32
+		if p.MaxAllocEpoch(r1, int(f2-r1+1)) != 2 || p.MaxAllocEpoch(r1, 1) != 1 {
+			t.Fatal("span MaxAllocEpoch across frozen+active mismatch")
+		}
+
+		// Rollback sp1 restores savedAllocLen == 0 so r1 becomes writable (epoch 2) again!
+		p.RollbackTo(sp1)
+		if p.savedAllocLen != 0 || len(p.sinceReused) != 0 || p.Writable(r1, 1) == nil || p.MaxAllocEpoch(r1, 1) != 2 {
+			t.Fatalf("after RollbackTo(sp1): savedAllocLen=%d sinceReused=%d writable=%v ep=%d",
+				p.savedAllocLen, len(p.sinceReused), p.Writable(r1, 1) != nil, p.MaxAllocEpoch(r1, 1))
+		}
+		_ = sp0
+		if err := p.Commit(r1); err != nil {
+			t.Fatal(err)
+		}
+
+		// Out-of-order batchAllocs writeback: allocate frontier unit first, then fold a shard
+		// carrying a lower reused unit so batchAllocs[1].first < batchAllocs[0].first.
+		p.RetireRun(base+2, 1)
+		if err := p.Commit(r1); err != nil {
+			t.Fatal(err)
+		}
+		// Consume a frontier unit directly via allocFresh-equivalent high-water after shard grabs reused base+2.
+		shLow := p.NewShard()
+		shHigh := p.NewShard()
+		lowID, lowBuf := shLow.AllocFrames(1, 1)
+		lowBuf[0] = byte(node.PageLeafInterleaved)
+		lowBuf[16] = 0xAA
+		// Test lazy allocAt backfill on shLow across nested SaveInto / RollbackTo.
+		if shLow.allocAtReady || len(shLow.allocAt) != 0 || shLow.Writable(lowID, 1) == nil || shLow.MaxAllocEpoch(lowID, 1) != 2 {
+			t.Fatal("Shard pre-SaveInto lazy allocAt invariant broken")
+		}
+		shSP := shLow.Save()
+		if !shLow.allocAtReady || len(shLow.allocAt) != 1 || shLow.Writable(lowID, 1) != nil || shLow.MaxAllocEpoch(lowID, 1) != 1 {
+			t.Fatal("Shard SaveInto backfill invariant broken")
+		}
+		extraID, extraBuf := shLow.AllocFrames(1, 1)
+		extraBuf[0] = byte(node.PageLeafInterleaved)
+		if shLow.Writable(extraID, 1) == nil || shLow.MaxAllocEpoch(lowID, int(extraID-lowID+1)) != 2 {
+			t.Fatal("Shard post-SaveInto active epoch invariant broken")
+		}
+		// Nested inner savepoint freezes extraID while keeping lowID frozen; rolling back
+		// shInner restores extraID to active epoch 2 while lowID stays frozen at epoch 1!
+		shInner := shLow.Save()
+		innerID, _ := shLow.AllocFrames(1, 1)
+		if shLow.Writable(extraID, 1) != nil || shLow.MaxAllocEpoch(extraID, 1) != 1 || shLow.Writable(innerID, 1) == nil {
+			t.Fatal("Shard nested SaveInto freeze invariant broken")
+		}
+		shLow.RollbackTo(shInner)
+		if shLow.Writable(lowID, 1) != nil || shLow.MaxAllocEpoch(lowID, 1) != 1 || shLow.Writable(extraID, 1) == nil || shLow.MaxAllocEpoch(extraID, 1) != 2 {
+			t.Fatal("Shard RollbackTo(shInner) freeze/unfreeze mismatch")
+		}
+		// Rolling back outer shSP unwinds back to saved == 0 so lowID returns to active epoch 2!
+		shLow.RollbackTo(shSP)
+		if shLow.saved != 0 || shLow.Writable(lowID, 1) == nil || shLow.MaxAllocEpoch(lowID, 1) != 2 {
+			t.Fatal("Shard RollbackTo(shSP) did not restore pre-savepoint writable epoch")
+		}
+
+		highID, highBuf := shHigh.AllocFrames(1, 1)
+		highBuf[0] = byte(node.PageLeafInterleaved)
+		highBuf[16] = 0xBB
+		if !(lowID < highID) {
+			t.Fatalf("expected lowID (%d) < highID (%d)", lowID, highID)
+		}
+		// Fold shHigh FIRST, then shLow so p.batchAllocs is [highID, lowID] (out of order!).
+		p.Fold(shHigh)
+		p.Fold(shLow)
+		rec.offs = rec.offs[:0]
+		if err := p.Commit(lowID); err != nil {
+			t.Fatal(err)
+		}
+		// Data pwrites (before meta slot at offset 0 or 4096) must be strictly ascending!
+		var dataOffs []int64
+		for _, off := range rec.offs {
+			if off >= metaBytes {
+				dataOffs = append(dataOffs, off)
+			}
+		}
+		if len(dataOffs) < 2 || dataOffs[0] != int64(lowID)*UnitSize || dataOffs[1] != int64(highID)*UnitSize {
+			t.Fatalf("unordered batchAllocs data pwrite offsets = %v, want [%d, %d, ...]", dataOffs, int64(lowID)*UnitSize, int64(highID)*UnitSize)
+		}
+
+		// Fold with active outer Pager savepoint (p.savedAllocLen > 0): pre-savepoint allocation freezes at epoch 1,
+		// while a folded Shard carrying a reused unit < p.frozen enters p.sinceReused (epoch 2, Writable != nil)
+		// and survives an inner Save + RollbackTo!
+		p.RetireRun(base, 1)
+		p.RetireRun(base+3, 1)
+		if err := p.Commit(lowID); err != nil {
+			t.Fatal(err)
+		}
+		preFoldID, preFoldBuf := p.AllocFrames(1, 1)
+		preFoldBuf[0] = byte(node.PageLeafInterleaved)
+		spActive := p.Save()
+		if p.savedAllocLen == 0 {
+			t.Fatal("expected p.savedAllocLen > 0 after non-empty Save")
+		}
+		shFold := p.NewShard()
+		foldReusedID, foldReusedBuf := shFold.AllocFrames(1, 1)
+		foldReusedBuf[0] = byte(node.PageLeafInterleaved)
+		if foldReusedID >= p.frozen {
+			t.Fatalf("expected folded shard unit to reuse ID < frozen (%d vs %d)", foldReusedID, p.frozen)
+		}
+		p.Fold(shFold)
+		if p.Writable(preFoldID, 1) != nil || p.MaxAllocEpoch(preFoldID, 1) != 1 {
+			t.Fatal("pre-savepoint unit should stay frozen across Fold")
+		}
+		if p.Writable(foldReusedID, 1) == nil || p.MaxAllocEpoch(foldReusedID, 1) != 2 {
+			t.Fatal("folded reused unit < p.frozen failed to enter p.sinceReused under p.savedAllocLen > 0")
+		}
+		spNested := p.Save()
+		_, _ = p.AllocFrames(1, 1)
+		p.RollbackTo(spNested)
+		if p.Writable(preFoldID, 1) != nil || p.Writable(foldReusedID, 1) == nil || p.MaxAllocEpoch(foldReusedID, 1) != 2 {
+			t.Fatal("folded reused unit lost writable epoch after nested Save + RollbackTo")
+		}
+		_ = spActive
+		if err := p.Commit(foldReusedID); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("snap-extent-body-warm-fast-paths-and-tamper-rejection", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			checksums bool
+			encrypted bool
+		}{
+			{name: "plain-no-checksums", checksums: false, encrypted: false},
+			{name: "plain-checksums", checksums: true, encrypted: false},
+			{name: "encrypted", checksums: false, encrypted: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var key []byte
+				if tc.encrypted {
+					key = bytes.Repeat([]byte{0x6d}, file.KeySize)
+				}
+				p, err := Create("", Options{
+					MaxSize:       16 << 20,
+					Checksums:     tc.checksums,
+					EncryptionKey: key,
+					VFS:           newMemVFS(),
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer p.Close()
+
+				const extLen = 6000
+				head, hb, body := p.AllocExtent(extLen)
+				for i := 0; i < extLen; i++ {
+					body[i] = byte(i*13 + 7)
+				}
+				initTestOverflowHead(hb, extLen)
+				if tc.checksums {
+					binary.LittleEndian.PutUint64(hb[node.ExtentRunDigestOff:], xxh3.Hash(body[:extLen]))
+				}
+				if err := p.Commit(head); err != nil {
+					t.Fatal(err)
+				}
+				sn := p.Snapshot()
+				headFrame, err := sn.Frame(head, 1)
+				if err != nil {
+					t.Fatal(err)
+				}
+				// Cold read populates runVerified / plainCache; second read exercises warm Snap.ExtentBody fast path.
+				gotCold, err := sn.ExtentBody(head, headFrame, extLen)
+				if err != nil || len(gotCold) != extLen {
+					t.Fatalf("cold ExtentBody: len=%d err=%v", len(gotCold), err)
+				}
+				gotWarm, err := sn.ExtentBody(head, headFrame, extLen)
+				if err != nil || !bytes.Equal(gotWarm, gotCold) {
+					t.Fatalf("warm ExtentBody mismatch: err=%v", err)
+				}
+				// Zero-length extent request returns empty zero-cap slice cleanly.
+				if z, err := sn.ExtentBody(head, headFrame, 0); err != nil || len(z) != 0 {
+					t.Fatalf("zero-length ExtentBody = (len=%d, err=%v)", len(z), err)
+				}
+				// Tampered header bytes must NOT take the warm hit fast path without catching the mismatch!
+				badHB := slicesClone(headFrame)
+				if tc.encrypted {
+					badHB[node.ExtentBodyAuthOff] ^= 0x01
+					if _, err := sn.ExtentBody(head, badHB, extLen); !errors.Is(err, node.ErrExtentRunDigest) {
+						t.Fatalf("encrypted tampered auth ExtentBody = %v, want ErrExtentRunDigest", err)
+					}
+				} else if tc.checksums {
+					badHB[node.ExtentRunDigestOff] ^= 0x01
+					if _, err := sn.ExtentBody(head, badHB, extLen); !errors.Is(err, node.ErrExtentRunDigest) {
+						t.Fatalf("checksummed tampered digest ExtentBody = %v, want ErrExtentRunDigest", err)
+					}
+				}
+			})
+		}
+
+		// Prefetch syscall discipline (Hints.Prefetch, run >= prefetchMinPages = 4 units):
+		// cold read issues at most 1 Prefetch (never double-prefetching across warm -> cold fallback),
+		// and warm encrypted plainCache hits issue 0 Prefetch calls on ciphertext mapping bytes.
+		for _, encrypted := range []bool{false, true} {
+			hv := &hintRecorder{VFS: newMemVFS()}
+			var key []byte
+			if encrypted {
+				key = bytes.Repeat([]byte{0x5e}, file.KeySize)
+			}
+			p, err := Create("", Options{
+				MaxSize:       16 << 20,
+				Checksums:     !encrypted,
+				EncryptionKey: key,
+				Hints:         MapHints{Prefetch: true},
+				VFS:           hv,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			const bigExt = 16 << 10 // 1 head + 4 followers = 5 units >= prefetchMinPages
+			head, hb, body := p.AllocExtent(bigExt)
+			for i := 0; i < bigExt; i++ {
+				body[i] = byte(i)
+			}
+			initTestOverflowHead(hb, bigExt)
+			if !encrypted {
+				binary.LittleEndian.PutUint64(hb[node.ExtentRunDigestOff:], xxh3.Hash(body[:bigExt]))
+			}
+			if err := p.Commit(head); err != nil {
+				t.Fatal(err)
+			}
+			if encrypted {
+				p.ClearPlainCache()
+			} else {
+				p.runVerified.reset()
+			}
+			sn := p.Snapshot()
+			headFrame, err := sn.Frame(head, 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			hv.prefetched = nil
+			if _, err := sn.ExtentBody(head, headFrame, bigExt); err != nil {
+				t.Fatal(err)
+			}
+			if len(hv.prefetched) != 1 {
+				t.Fatalf("encrypted=%v cold Snap.ExtentBody prefetched %d times, want 1", encrypted, len(hv.prefetched))
+			}
+			hv.prefetched = nil
+			if _, err := sn.ExtentBody(head, headFrame, bigExt); err != nil {
+				t.Fatal(err)
+			}
+			wantWarm := 1
+			if encrypted {
+				wantWarm = 0
+			}
+			if len(hv.prefetched) != wantWarm {
+				t.Fatalf("encrypted=%v warm Snap.ExtentBody prefetched %d times, want %d", encrypted, len(hv.prefetched), wantWarm)
+			}
+			_ = p.Close()
+		}
+	})
+}
+
+type pwriteOrderVFS struct {
+	*memVFS
+	offs []int64
+}
+
+func (v *pwriteOrderVFS) Pwrite(b []byte, off int64) error {
+	v.offs = append(v.offs, off)
+	return v.memVFS.Pwrite(b, off)
 }

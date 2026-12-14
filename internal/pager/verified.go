@@ -128,6 +128,9 @@ func (s *verifiedSet) clearRange(first node.UnitID, n int) {
 }
 
 func (s *verifiedSet) clearAll() {
+	if s.chunks.Load() == nil {
+		return
+	}
 	s.mu.Lock()
 	s.chunks.Store(nil)
 	s.mu.Unlock()
@@ -298,9 +301,16 @@ func (ev *extentVerified) clearUnit(pid node.UnitID) {
 }
 
 func (ev *extentVerified) reset() {
+	if !ev.hasAny.Load() && ev.bits.chunks.Load() == nil {
+		return
+	}
 	ev.mu.Lock()
-	clear(ev.spans)
-	clear(ev.large)
+	if len(ev.spans) > 0 {
+		clear(ev.spans)
+	}
+	if len(ev.large) > 0 {
+		clear(ev.large)
+	}
 	ev.bits.clearAll()
 	ev.hasAny.Store(false)
 	ev.mu.Unlock()

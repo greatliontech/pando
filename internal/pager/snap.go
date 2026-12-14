@@ -416,6 +416,43 @@ func (s *Snap) ReadJudged(dst []byte, first node.UnitID, n int) ([]byte, error) 
 // ExtentBody returns the verified (and, when encrypted, decrypted) follower
 // payload of overflow run head for length bytes.
 func (s *Snap) ExtentBody(head node.UnitID, hb []byte, length uint64) ([]byte, error) {
+	if length > 0 && length <= node.MaxExtentBytes {
+		followers := int(1 + (length-1)/UnitSize)
+		full := sliceCommitted(s.m, head, s.highWater, 1+followers, s.fileSize, s.live.Load())
+		if full != nil {
+			if s.cipher != nil {
+				if uint64(followers) <= math.MaxUint32 && len(hb) >= node.ExtentBodyAuthOff+file.AEADOverhead {
+					if b := s.plainCache.getBody(head+1, followers, hb[node.ExtentBodyAuthOff:node.ExtentBodyAuthOff+file.AEADOverhead]); uint64(len(b)) >= length {
+						return b[:length:length], nil
+					}
+				}
+			} else {
+				if s.prefetch != nil && 1+followers >= prefetchMinPages {
+					s.prefetch(full)
+				}
+				if !s.checksums {
+					end := UnitSize + int(length)
+					return full[UnitSize:end:end], nil
+				}
+				if len(hb) >= node.ExtentRunDigestOff+8 && s.rv.has(head) {
+					committedHB := full[:UnitSize]
+					if node.ExtentRunDigest(hb) == node.ExtentRunDigest(committedHB) && node.ExtentLen(committedHB) == length {
+						end := UnitSize + int(length)
+						return full[UnitSize:end:end], nil
+					}
+				}
+				return readExtentBodyCommitted(s.p, full, hb, head, followers, length)
+			}
+			if s.prefetch != nil && 1+followers >= prefetchMinPages {
+				s.prefetch(full)
+			}
+		}
+		return readExtentBodyCommitted(s.p, full, hb, head, followers, length)
+	}
+	return s.extentBodyEdge(head, hb, length)
+}
+
+func (s *Snap) extentBodyEdge(head node.UnitID, hb []byte, length uint64) ([]byte, error) {
 	followers, err := extentFollowers(head, length)
 	if err != nil {
 		return nil, err

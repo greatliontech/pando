@@ -13,24 +13,67 @@ import (
 const (
 	plainCacheShards     = 16
 	plainCacheShardBits  = 4
-	plainShardBuckets    = 512
-	plainShardBucketBits = 9
+	plainShardBuckets    = 2048
+	plainShardBucketBits = 11
 	// plainCacheShardCap bounds each shard to 4 MiB (64 MiB total across 16 shards).
 	plainCacheShardCap = 4 << 20
 	plainCacheMaxUnits = plainCacheShardCap / UnitSize
 )
 
-// plainNode is an immutable entry in a plainShard hash bucket chain.
-// Once published into sh.buckets[bkt], none of its fields (including next and
-// buf) are ever mutated, allowing 100% lock-free concurrent readers.
+// dirtyBloom is a compact 512-bit (64-byte, single cache line) two-bit batch
+// dirty-unit filter embedded in Pager and Shard so committed page reads and
+// epoch checks inside [dirtyMin, dirtyMax] reject clean unit IDs without
+// probing Go hash maps.
+type dirtyBloom [8]uint64
+
+func (b *dirtyBloom) add(id node.UnitID) {
+	h := uint64(id) * 0x9e3779b97f4a7c15
+	b[(h>>61)&7] |= (uint64(1) << ((h >> 55) & 63)) | (uint64(1) << ((h >> 49) & 63))
+}
+
+func (b *dirtyBloom) addRange(first node.UnitID, n int) {
+	for i := 0; i < n; i++ {
+		b.add(first + node.UnitID(i))
+	}
+}
+
+func (b *dirtyBloom) merge(other *dirtyBloom) {
+	for i := range b {
+		b[i] |= other[i]
+	}
+}
+
+func (b *dirtyBloom) mayHave(id node.UnitID) bool {
+	h := uint64(id) * 0x9e3779b97f4a7c15
+	mask := (uint64(1) << ((h >> 55) & 63)) | (uint64(1) << ((h >> 49) & 63))
+	return b[(h>>61)&7]&mask == mask
+}
+
+// plainNode is an immutable 64-byte (single cache line) entry in a plainShard
+// hash bucket chain. Once published into sh.buckets[bkt], none of its fields
+// (including next, auth, and buf) are ever mutated, allowing 100% lock-free
+// concurrent readers. Frame entries carry auth == nil; overflow-body entries
+// carry non-nil auth pointing to their immutable 40-byte AEAD header record.
 type plainNode struct {
-	id     node.UnitID
-	units  uint32
-	isBody bool
-	auth   [file.AEADOverhead]byte
-	gen    uint64
-	buf    []byte
-	next   *plainNode
+	id    node.UnitID
+	units uint32
+	auth  *[file.AEADOverhead]byte
+	gen   uint64
+	buf   []byte
+	next  *plainNode
+}
+
+type plainBodyNode struct {
+	nd   plainNode
+	auth [file.AEADOverhead]byte
+}
+
+func plainRingPow2Cap(minItems int) int {
+	c := 64
+	for c < minItems {
+		c <<= 1
+	}
+	return c
 }
 
 type plainRingItem struct {
@@ -47,10 +90,12 @@ type plainShard struct {
 	buckets    [plainShardBuckets]atomic.Pointer[plainNode]
 	count      atomic.Int64
 	multiCount atomic.Int64
+	touched    atomic.Bool
 	mu         sync.Mutex
 	multi      map[plainMultiKey]uint32
 	ring       []plainRingItem
 	head       int
+	rlen       int
 	bytes      int
 	gen        uint64
 	_          [64]byte // pad shards onto distinct cache lines
@@ -96,7 +141,7 @@ func newPlainCache() *plainCache {
 
 func plainSlotCoords(id node.UnitID) (shardIdx, bkt uint64) {
 	// Fibonacci hash avoids power-of-two node-alignment clustering across
-	// both shard selection (top 4 bits) and bucket selection (next 9 bits).
+	// both shard selection (top 4 bits) and bucket selection (next 11 bits).
 	h := uint64(id) * 0x9e3779b97f4a7c15
 	shardIdx = h >> (64 - plainCacheShardBits)
 	bkt = (h >> (64 - plainCacheShardBits - plainShardBucketBits)) & (plainShardBuckets - 1)
@@ -146,8 +191,8 @@ func (sh *plainShard) unlinkLocked(bkt uint64, id node.UnitID, matchGen bool, ge
 		}
 		sh.bytes -= len(p.buf)
 		sh.count.Add(-1)
-		if p.units > 1 || p.isBody {
-			k := plainMultiKey{id: p.id, isBody: p.isBody}
+		if p.units > 1 || p.auth != nil {
+			k := plainMultiKey{id: p.id, isBody: p.auth != nil}
 			if _, ok := sh.multi[k]; ok {
 				delete(sh.multi, k)
 				sh.multiCount.Add(-1)
@@ -162,7 +207,7 @@ func (c *plainCache) getFrame(first node.UnitID, units int) []byte {
 	if c != nil {
 		h := uint64(first) * 0x9e3779b97f4a7c15
 		for p := c.shards[h>>(64-plainCacheShardBits)].buckets[(h>>(64-plainCacheShardBits-plainShardBucketBits))&(plainShardBuckets-1)].Load(); p != nil; p = p.next {
-			if p.id == first && int(p.units) == units && !p.isBody {
+			if p.id == first && int(p.units) == units && p.auth == nil {
 				return p.buf
 			}
 		}
@@ -174,7 +219,7 @@ func (c *plainCache) getBody(first node.UnitID, units int, auth []byte) []byte {
 	if c != nil && len(auth) == file.AEADOverhead {
 		h := uint64(first) * 0x9e3779b97f4a7c15
 		for p := c.shards[h>>(64-plainCacheShardBits)].buckets[(h>>(64-plainCacheShardBits-plainShardBucketBits))&(plainShardBuckets-1)].Load(); p != nil; p = p.next {
-			if p.id == first && int(p.units) == units && p.isBody && p.auth == *(*[file.AEADOverhead]byte)(auth) {
+			if p.id == first && int(p.units) == units && p.auth != nil && *p.auth == *(*[file.AEADOverhead]byte)(auth) {
 				return p.buf
 			}
 		}
@@ -199,16 +244,29 @@ func (c *plainCache) putAuth(p *Pager, seq0 uint64, first node.UnitID, units int
 	}
 	shIdx, bkt := plainSlotCoords(first)
 	sh := &c.shards[shIdx]
-	if ent := sh.lookup(bkt, first); ent != nil && ent.units == uint32(units) && ent.isBody == isBody && ent.auth == auth {
+	if !isBody {
+		if ent := sh.lookup(bkt, first); ent != nil && ent.units == uint32(units) && ent.auth == nil {
+			return ent.buf
+		}
+		return c.putNode(p, seq0, sh, bkt, &plainNode{
+			id:    first,
+			units: uint32(units),
+			buf:   buf,
+		})
+	}
+	if ent := sh.lookup(bkt, first); ent != nil && ent.units == uint32(units) && ent.auth != nil && *ent.auth == auth {
 		return ent.buf
 	}
-	return c.putNode(p, seq0, sh, bkt, &plainNode{
-		id:     first,
-		units:  uint32(units),
-		isBody: isBody,
-		auth:   auth,
-		buf:    buf,
-	})
+	bn := &plainBodyNode{
+		nd: plainNode{
+			id:    first,
+			units: uint32(units),
+			buf:   buf,
+		},
+		auth: auth,
+	}
+	bn.nd.auth = &bn.auth
+	return c.putNode(p, seq0, sh, bkt, &bn.nd)
 }
 
 func (c *plainCache) putNode(p *Pager, seq0 uint64, sh *plainShard, bkt uint64, nd *plainNode) []byte {
@@ -226,40 +284,72 @@ func (c *plainCache) putNode(p *Pager, seq0 uint64, sh *plainShard, bkt uint64, 
 	defer sh.mu.Unlock()
 
 	if ent := sh.lookup(bkt, nd.id); ent != nil {
-		if ent.units == nd.units && ent.isBody == nd.isBody && ent.auth == nd.auth {
+		sameAuth := (nd.auth == nil && ent.auth == nil) || (nd.auth != nil && ent.auth != nil && *ent.auth == *nd.auth)
+		if ent.units == nd.units && sameAuth {
 			return ent.buf
 		}
 		sh.unlinkLocked(bkt, nd.id, false, 0)
 	}
-	for sh.bytes+len(nd.buf) > plainCacheShardCap && sh.head < len(sh.ring) {
-		v := sh.ring[sh.head]
-		sh.head++
-		_, evBkt := plainSlotCoords(v.id)
-		sh.unlinkLocked(evBkt, v.id, true, v.gen)
-	}
-	live := int(sh.count.Load())
-	if sh.head > 1024 && sh.head*2 >= len(sh.ring) {
-		rem := copy(sh.ring, sh.ring[sh.head:])
-		clear(sh.ring[rem:])
-		sh.ring = sh.ring[:rem]
-		sh.head = 0
-	} else if sh.head == len(sh.ring) {
-		sh.ring = sh.ring[:0]
-		sh.head = 0
-	} else if active := len(sh.ring) - sh.head; active > max(2*live, 1024) {
-		// Reclaim-driven invalidations unlink bucket nodes without advancing
-		// sh.head; compact dead ring slots when stale tombstones dominate
-		// even while sh.bytes stays below plainCacheShardCap.
-		kept := 0
-		for _, v := range sh.ring[sh.head:] {
-			if sh.hasGenLocked(v.id, v.gen) {
-				sh.ring[kept] = v
-				kept++
-			}
+	if rcap := len(sh.ring); rcap > 0 {
+		mask := rcap - 1
+		for sh.bytes+len(nd.buf) > plainCacheShardCap && sh.rlen > 0 {
+			v := sh.ring[sh.head]
+			sh.head = (sh.head + 1) & mask
+			sh.rlen--
+			_, evBkt := plainSlotCoords(v.id)
+			sh.unlinkLocked(evBkt, v.id, true, v.gen)
 		}
-		clear(sh.ring[kept:])
-		sh.ring = sh.ring[:kept]
+	}
+	if sh.rlen == 0 {
 		sh.head = 0
+	} else if live := int(sh.count.Load()); sh.rlen > max(2*live, 1024) {
+		// Reclaim-driven invalidations unlink bucket nodes without advancing
+		// sh.head; compact dead ring slots and resize the active power-of-two
+		// window down to fit the surviving entries.
+		mask := len(sh.ring) - 1
+		targetCap := plainRingPow2Cap(max(2*live, 1) + 1)
+		kept := 0
+		if sh.head != 0 || targetCap > cap(sh.ring) {
+			fresh := make([]plainRingItem, targetCap)
+			for i := 0; i < sh.rlen; i++ {
+				v := sh.ring[(sh.head+i)&mask]
+				if sh.hasGenLocked(v.id, v.gen) {
+					fresh[kept] = v
+					kept++
+				}
+			}
+			sh.ring = fresh
+		} else {
+			for i := 0; i < sh.rlen; i++ {
+				v := sh.ring[i]
+				if sh.hasGenLocked(v.id, v.gen) {
+					sh.ring[kept] = v
+					kept++
+				}
+			}
+			sh.ring = sh.ring[:targetCap]
+		}
+		sh.head = 0
+		sh.rlen = kept
+	}
+	if sh.rlen == len(sh.ring) {
+		newCap := max(64, len(sh.ring)*2)
+		if sh.head == 0 && newCap <= cap(sh.ring) && (cap(sh.ring)&(cap(sh.ring)-1)) == 0 {
+			sh.ring = sh.ring[:newCap]
+		} else {
+			fresh := make([]plainRingItem, newCap)
+			if sh.rlen > 0 {
+				firstPart := copy(fresh, sh.ring[sh.head:])
+				if firstPart < sh.rlen {
+					copy(fresh[firstPart:], sh.ring[:sh.rlen-firstPart])
+				}
+			}
+			sh.ring = fresh
+			sh.head = 0
+		}
+	}
+	if !sh.touched.Load() {
+		sh.touched.Store(true)
 	}
 	sh.gen++
 	nd.gen = sh.gen
@@ -267,17 +357,18 @@ func (c *plainCache) putNode(p *Pager, seq0 uint64, sh *plainShard, bkt uint64, 
 	sh.buckets[bkt].Store(nd)
 	sh.bytes += len(nd.buf)
 	sh.count.Add(1)
-	if nd.units > 1 || nd.isBody {
+	if nd.units > 1 || nd.auth != nil {
 		if sh.multi == nil {
 			sh.multi = make(map[plainMultiKey]uint32)
 		}
-		k := plainMultiKey{id: nd.id, isBody: nd.isBody}
+		k := plainMultiKey{id: nd.id, isBody: nd.auth != nil}
 		if _, exists := sh.multi[k]; !exists {
 			sh.multiCount.Add(1)
 		}
 		sh.multi[k] = nd.units
 	}
-	sh.ring = append(sh.ring, plainRingItem{id: nd.id, gen: sh.gen})
+	sh.ring[(sh.head+sh.rlen)&(len(sh.ring)-1)] = plainRingItem{id: nd.id, gen: sh.gen}
+	sh.rlen++
 	return nd.buf
 }
 
@@ -288,6 +379,9 @@ func (p *Pager) ClearPlainCache() {
 	}
 	for i := range p.plainCache.shards {
 		sh := &p.plainCache.shards[i]
+		if !sh.touched.Load() {
+			continue
+		}
 		sh.mu.Lock()
 		if sh.count.Load() > 0 {
 			for b := range sh.buckets {
@@ -301,12 +395,11 @@ func (p *Pager) ClearPlainCache() {
 			clear(sh.multi)
 			sh.multiCount.Store(0)
 		}
-		if len(sh.ring) > 0 || sh.head != 0 || sh.bytes != 0 {
-			clear(sh.ring)
-			sh.ring = sh.ring[:0]
-			sh.head = 0
-			sh.bytes = 0
-		}
+		sh.ring = sh.ring[:0]
+		sh.head = 0
+		sh.rlen = 0
+		sh.bytes = 0
+		sh.touched.Store(false)
 		sh.mu.Unlock()
 	}
 }
@@ -412,15 +505,15 @@ func clampUnitSpan(first node.UnitID, n int) (rem uint64, last node.UnitID) {
 }
 
 func dirtyOverlaps(dirty map[node.UnitID][]byte, first node.UnitID, n int) bool {
-	return dirtyOverlapsBounded(dirty, 0, ^node.UnitID(0), first, n)
+	return dirtyOverlapsBounded(dirty, nil, 0, ^node.UnitID(0), first, n)
 }
 
-func dirtyOverlapsBounded(dirty map[node.UnitID][]byte, dirtyMin, dirtyMax, first node.UnitID, n int) bool {
+func dirtyOverlapsBounded(dirty map[node.UnitID][]byte, bloom *dirtyBloom, dirtyMin, dirtyMax, first node.UnitID, n int) bool {
 	if n <= 0 || len(dirty) == 0 {
 		return false
 	}
 	if n == 1 {
-		if first < dirtyMin || first > dirtyMax {
+		if first < dirtyMin || first > dirtyMax || (bloom != nil && !bloom.mayHave(first)) {
 			return false
 		}
 		_, ok := dirty[first]
@@ -433,7 +526,7 @@ func dirtyOverlapsBounded(dirty map[node.UnitID][]byte, dirtyMin, dirtyMax, firs
 	if rem <= uint64(len(dirty)) {
 		for i := uint64(0); i < rem; i++ {
 			id := first + node.UnitID(i)
-			if id < dirtyMin || id > dirtyMax {
+			if id < dirtyMin || id > dirtyMax || (bloom != nil && !bloom.mayHave(id)) {
 				continue
 			}
 			if _, ok := dirty[id]; ok {
