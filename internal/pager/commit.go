@@ -440,6 +440,51 @@ func (p *Pager) MaxAllocEpoch(first node.UnitID, n int) uint8 {
 	return maxEp
 }
 
+// FirstAllocEpochAbove returns the first id in ids whose [id, id+n) unit span
+// has MaxAllocEpoch(id, n) > maxEpoch, or (0, false) when every span is at or
+// below maxEpoch.
+func (p *Pager) FirstAllocEpochAbove(ids []node.UnitID, n int, maxEpoch uint8) (node.UnitID, bool) {
+	if n <= 0 || len(ids) == 0 || maxEpoch >= 2 || len(p.dirty) == 0 {
+		return 0, false
+	}
+	if n == 1 {
+		dMin, dMax := p.dirtyMin, p.dirtyMax
+		if maxEpoch == 0 || p.savedAllocLen == 0 {
+			for _, id := range ids {
+				if id < dMin || id > dMax || !p.dirtyBloom.mayHave(id) {
+					continue
+				}
+				if _, ok := p.dirty[id]; ok {
+					return id, true
+				}
+			}
+			return 0, false
+		}
+		frozen := p.frozen
+		for _, id := range ids {
+			if id < dMin || id > dMax || !p.dirtyBloom.mayHave(id) {
+				continue
+			}
+			if _, ok := p.dirty[id]; !ok {
+				continue
+			}
+			if id >= frozen {
+				return id, true
+			}
+			if _, ok := p.sinceReused[id]; ok {
+				return id, true
+			}
+		}
+		return 0, false
+	}
+	for _, id := range ids {
+		if p.MaxAllocEpoch(id, n) > maxEpoch {
+			return id, true
+		}
+	}
+	return 0, false
+}
+
 // Retire hands over pages the new state no longer references; the
 // commit lists them in the retired-page log under its seq.
 func (p *Pager) Retire(ids ...node.UnitID) {

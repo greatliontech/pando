@@ -263,6 +263,49 @@ func (s *Shard) MaxAllocEpoch(first node.UnitID, n int) uint8 {
 	return maxEp
 }
 
+// FirstAllocEpochAbove returns the first id in ids whose [id, id+n) unit span
+// has MaxAllocEpoch(id, n) > maxEpoch, or (0, false) when every span is at or
+// below maxEpoch.
+func (s *Shard) FirstAllocEpochAbove(ids []node.UnitID, n int, maxEpoch uint8) (node.UnitID, bool) {
+	if n <= 0 || len(ids) == 0 || maxEpoch >= 2 || len(s.dirty) == 0 {
+		return 0, false
+	}
+	if n == 1 {
+		dMin, dMax := s.dirtyMin, s.dirtyMax
+		if !s.allocAtReady {
+			for _, id := range ids {
+				if id < dMin || id > dMax || !s.dirtyBloom.mayHave(id) {
+					continue
+				}
+				if _, ok := s.dirty[id]; ok {
+					return id, true
+				}
+			}
+			return 0, false
+		}
+		saved := s.saved
+		for _, id := range ids {
+			if id < dMin || id > dMax || !s.dirtyBloom.mayHave(id) {
+				continue
+			}
+			idx, ok := s.allocAt[id]
+			if !ok {
+				continue
+			}
+			if maxEpoch == 0 || idx >= saved {
+				return id, true
+			}
+		}
+		return 0, false
+	}
+	for _, id := range ids {
+		if s.MaxAllocEpoch(id, n) > maxEpoch {
+			return id, true
+		}
+	}
+	return 0, false
+}
+
 // register enters a shard allocation: each frame head carries its
 // exact frame byte length, multi-unit frame interiors carry length 0,
 // and every unit retains the remaining run capacity for writeback and

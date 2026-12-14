@@ -1620,3 +1620,300 @@ func (v *pwriteOrderVFS) Pwrite(b []byte, off int64) error {
 	v.offs = append(v.offs, off)
 	return v.memVFS.Pwrite(b, off)
 }
+
+func TestFirstAllocEpochAbovePagerAndShard(t *testing.T) {
+	type epochChecker interface {
+		MaxAllocEpoch(first node.UnitID, n int) uint8
+		FirstAllocEpochAbove(ids []node.UnitID, n int, maxEpoch uint8) (node.UnitID, bool)
+	}
+	verifyOracle := func(t *testing.T, label string, ec epochChecker, probes [][]node.UnitID) {
+		t.Helper()
+		for _, n := range []int{-1, 0, 1, 2, 4} {
+			for _, maxEp := range []uint8{0, 1, 2, 3, 255} {
+				for _, ids := range probes {
+					gotID, gotOK := ec.FirstAllocEpochAbove(ids, n, maxEp)
+					var wantID node.UnitID
+					var wantOK bool
+					if n > 0 {
+						for _, id := range ids {
+							if ec.MaxAllocEpoch(id, n) > maxEp {
+								wantID, wantOK = id, true
+								break
+							}
+						}
+					}
+					if gotOK != wantOK || gotID != wantID {
+						t.Fatalf("%s n=%d maxEp=%d ids=%v: FirstAllocEpochAbove=(%d, %v), want (%d, %v)",
+							label, n, maxEp, ids, gotID, gotOK, wantID, wantOK)
+					}
+				}
+			}
+		}
+	}
+
+	// 1. Pager: clean, empty-outer-savepoint (savedAllocLen==0 with dirty reused unit < frozen!),
+	// savepoint-frozen (epoch 1), post-savepoint reused below frozen (sinceReused, epoch 2),
+	// post-savepoint clean gap >= frozen with dirtyBloom collision, nested inner savepoint
+	// rollback (rebuilding sinceReused while savedAllocLen > 0), and outer rollbacks.
+	p2, err := Create("", Options{MaxSize: 16 << 20, VFS: newMemVFS()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p2.Close() }()
+	// Allocate 3 frames [low1, keepSep, low2] and retire only low1 and low2 so they stay
+	// two non-adjacent 1-unit RPL runs.
+	lowTriplet, lbuf := p2.AllocFrames(3, 1)
+	for i := 0; i < 3; i++ {
+		clear(lbuf[i*UnitSize : (i+1)*UnitSize])
+		lbuf[i*UnitSize] = byte(node.PageLeafInterleaved)
+	}
+	low1, keepSep, low2 := lowTriplet, lowTriplet+1, lowTriplet+2
+	if err := p2.Commit(keepSep); err != nil {
+		t.Fatal(err)
+	}
+	p2.RetireRun(low1, 1)
+	p2.RetireRun(low2, 1)
+	midRoot, mbuf := p2.AllocFrames(600, 1)
+	clear(mbuf)
+	for i := 0; i < 600; i++ {
+		mbuf[i*UnitSize] = byte(node.PageLeafInterleaved)
+	}
+	if err := p2.Commit(midRoot); err != nil {
+		t.Fatal(err)
+	}
+
+	// Clean batch state (len(p2.dirty) == 0).
+	verifyOracle(t, "pager-clean", p2, [][]node.UnitID{
+		nil,
+		{},
+		{0, low1, low2, midRoot, 999, ^node.UnitID(0) - 1},
+	})
+
+	// Empty outer savepoint sp0 advances p2.frozen to highWater (> low2) while leaving
+	// p2.savedAllocLen == 0. Reclaiming 1-unit low1 (< p2.frozen) now produces a dirty
+	// epoch-2 unit < p2.frozen that is NOT in sinceReused (exercising || p.savedAllocLen == 0).
+	sp0 := p2.Save()
+	reusedPreSP, rpBuf := p2.AllocFrames(1, 1)
+	clear(rpBuf)
+	if reusedPreSP != low1 || reusedPreSP >= p2.frozen || p2.savedAllocLen != 0 {
+		t.Fatalf("expected reusedPreSP=%d < frozen=%d with savedAllocLen=0, got id=%d savedAllocLen=%d",
+			low1, p2.frozen, reusedPreSP, p2.savedAllocLen)
+	}
+	// 2-unit demand skips 1-unit low2 (leaving low2 unallocated in freePool) and allocates at highWater.
+	preSP, pbuf := p2.AllocFrames(1, 2)
+	clear(pbuf)
+	probesP := [][]node.UnitID{
+		nil,
+		{},
+		{0, midRoot},
+		{reusedPreSP},
+		{midRoot, reusedPreSP, preSP, preSP + 1},
+		{midRoot, preSP + 1, preSP, reusedPreSP},
+		{preSP - 1, midRoot},
+		{^node.UnitID(0) - 1, reusedPreSP},
+	}
+	verifyOracle(t, "pager-pre-savepoint-with-reused-below-frozen", p2, probesP)
+
+	sp1 := p2.Save() // savedAllocLen > 0; freezes reusedPreSP and preSP at epoch 1
+	verifyOracle(t, "pager-frozen-only", p2, probesP)
+
+	// Post-sp1 1-unit demand takes low2 (< p2.frozen!) from freePool into sinceReused (epoch 2).
+	reusedBelowFrozen, rbfBuf := p2.AllocFrames(1, 1)
+	clear(rbfBuf)
+	if reusedBelowFrozen != low2 || reusedBelowFrozen >= p2.frozen {
+		t.Fatalf("expected reused ID %d < frozen %d, got %d", low2, p2.frozen, reusedBelowFrozen)
+	}
+	// Fold a shard that rolled back 600 units >= p2.frozen before allocating 64 higher frames,
+	// creating 600 clean units strictly inside [p2.frozen, p2.dirtyMax] so dirtyBloom collisions
+	// >= p2.frozen must be rejected by the p.dirty[id] map lookup!
+	shGap := p2.NewShard()
+	gsp := shGap.Save()
+	gapStart, _ := shGap.AllocFrames(600, 1)
+	shGap.RollbackTo(gsp)
+	wideStart, wBuf := shGap.AllocFrames(64, 1)
+	clear(wBuf)
+	p2.Fold(shGap)
+	postFresh := wideStart + 63
+	if gapStart < p2.frozen || postFresh != p2.dirtyMax {
+		t.Fatalf("unexpected gap geometry: gapStart=%d frozen=%d postFresh=%d dirtyMax=%d",
+			gapStart, p2.frozen, postFresh, p2.dirtyMax)
+	}
+
+	var lowBloomDecoy, highBloomDecoy node.UnitID
+	for cand := midRoot; cand < midRoot+600; cand++ {
+		if _, dirty := p2.dirty[cand]; !dirty && cand >= p2.dirtyMin && cand <= p2.dirtyMax && p2.dirtyBloom.mayHave(cand) {
+			lowBloomDecoy = cand
+			break
+		}
+	}
+	for cand := gapStart; cand < gapStart+600; cand++ {
+		if _, dirty := p2.dirty[cand]; !dirty && cand >= p2.frozen && cand <= p2.dirtyMax && p2.dirtyBloom.mayHave(cand) {
+			highBloomDecoy = cand
+			break
+		}
+	}
+	if lowBloomDecoy == 0 || highBloomDecoy == 0 {
+		t.Fatalf("expected clean dirtyBloom decoys (<frozen=%d, >=frozen=%d)", lowBloomDecoy, highBloomDecoy)
+	}
+
+	probesMixed := [][]node.UnitID{
+		nil,
+		{0, midRoot},
+		{lowBloomDecoy},
+		{highBloomDecoy},
+		{lowBloomDecoy, highBloomDecoy, midRoot},
+		{highBloomDecoy, reusedPreSP, preSP},
+		{lowBloomDecoy, highBloomDecoy, preSP, reusedBelowFrozen, postFresh},
+		{highBloomDecoy, reusedBelowFrozen, preSP, postFresh},
+		{highBloomDecoy, postFresh, reusedBelowFrozen, preSP},
+		{reusedBelowFrozen, preSP},
+		{reusedPreSP, preSP},
+		{postFresh}, // exact dirtyMax boundary
+		{midRoot - 1, midRoot},
+		{^node.UnitID(0), reusedBelowFrozen},
+	}
+	verifyOracle(t, "pager-mixed-frozen-sinceReused-fresh", p2, probesMixed)
+
+	// Nested inner savepoint sp2 -> allocate -> rollback to sp2 while p2.savedAllocLen > 0!
+	sp2 := p2.Save()
+	innerID, ibuf := p2.AllocFrames(2, 1)
+	clear(ibuf)
+	probesInner := append(append([][]node.UnitID(nil), probesMixed...), []node.UnitID{highBloomDecoy, innerID, innerID + 1})
+	verifyOracle(t, "pager-nested-sp2-live", p2, probesInner)
+	p2.RollbackTo(sp2)
+	verifyOracle(t, "pager-after-nested-rollback-to-sp2", p2, probesInner)
+
+	p2.RollbackTo(sp1)
+	verifyOracle(t, "pager-after-rollback-to-sp1", p2, probesInner)
+	p2.RollbackTo(sp0)
+	verifyOracle(t, "pager-after-rollback-to-sp0", p2, probesInner)
+
+	// Also cover id == p2.dirtyMin at epoch 2 while p2.savedAllocLen > 0:
+	// allocate 2-unit hiPre first (skipping 1-unit low1/low2 into freePool, dirtyMin = hiPre),
+	// freeze via spMin (savedAllocLen == 1 > 0), then reclaim low1 (< hiPre), lowering dirtyMin to low1!
+	hiPre, hiBuf := p2.AllocFrames(1, 2)
+	clear(hiBuf)
+	spMin := p2.Save()
+	lowPost, lpBuf := p2.AllocFrames(1, 1)
+	clear(lpBuf)
+	if lowPost != low1 || p2.dirtyMin != lowPost || p2.savedAllocLen == 0 {
+		t.Fatalf("expected lowPost=%d == dirtyMin=%d with savedAllocLen>0, got lowPost=%d dirtyMin=%d savedAllocLen=%d",
+			low1, p2.dirtyMin, lowPost, p2.dirtyMin, p2.savedAllocLen)
+	}
+	verifyOracle(t, "pager-post-spMin-dirtyMin-epoch2", p2, [][]node.UnitID{
+		{lowPost},
+		{lowPost, hiPre},
+		{hiPre, lowPost},
+	})
+	p2.RollbackTo(spMin)
+	verifyOracle(t, "pager-after-rollback-to-spMin-elevated-dirtyMin", p2, [][]node.UnitID{
+		{lowPost},
+		{lowPost, hiPre},
+		{hiPre},
+		{hiPre + 1},
+	})
+
+	// 2. Shard: clean, pre-savepoint (!allocAtReady + interior bloom decoy + exact dirtyMax),
+	// savepoint-frozen (epoch 1), post-savepoint (idx >= saved + exact dirtyMax), nested inner
+	// savepoint rollback (saved > 0), rollback to first savepoint, and rollback to empty (!allocAtReady).
+	p3, err := Create("", Options{MaxSize: 16 << 20, VFS: newMemVFS()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p3.Close() }()
+	shLow, slBuf := p3.AllocFrames(1, 1)
+	clear(slBuf)
+	slBuf[0] = byte(node.PageLeafInterleaved)
+	if err := p3.Commit(shLow); err != nil {
+		t.Fatal(err)
+	}
+	p3.RetireRun(shLow, 1)
+	shMid, smBuf := p3.AllocFrames(600, 1)
+	clear(smBuf)
+	for i := 0; i < 600; i++ {
+		smBuf[i*UnitSize] = byte(node.PageLeafInterleaved)
+	}
+	if err := p3.Commit(shMid); err != nil {
+		t.Fatal(err)
+	}
+
+	sh := p3.NewShard()
+	verifyOracle(t, "shard-clean", sh, [][]node.UnitID{nil, {}, {0, shLow, shMid, 999}})
+
+	// Check !allocAtReady before any Save() on sh!
+	shFirst, sfBuf := sh.AllocFrames(1, 1) // reclaims shLow (< shMid) -> s.dirtyMin = shLow
+	clear(sfBuf)
+	shA, saBuf := sh.AllocFrames(64, 1) // fresh -> s.dirtyMax = shA + 63
+	clear(saBuf)
+	shADMax := shA + 63
+	var shardBloomDecoy node.UnitID
+	for cand := shMid; cand < shMid+600; cand++ {
+		if _, dirty := sh.dirty[cand]; !dirty && cand >= sh.dirtyMin && cand <= sh.dirtyMax && sh.dirtyBloom.mayHave(cand) {
+			shardBloomDecoy = cand
+			break
+		}
+	}
+	if shardBloomDecoy == 0 {
+		t.Fatal("expected at least one interior clean dirtyBloom collision on Shard")
+	}
+	probesS := [][]node.UnitID{
+		nil,
+		{},
+		{0, shMid},
+		{shardBloomDecoy},
+		{shardBloomDecoy, shMid},
+		{shADMax}, // exact dirtyMax under !allocAtReady
+		{shardBloomDecoy, shADMax, shFirst},
+		{shardBloomDecoy, shFirst, shA},
+		{shA - 1, shMid},
+		{^node.UnitID(0) - 1, shADMax},
+	}
+	verifyOracle(t, "shard-pre-savepoint", sh, probesS)
+
+	ssp1 := sh.Save()
+	verifyOracle(t, "shard-frozen-only", sh, probesS)
+
+	shB, sbBuf := sh.AllocFrames(2, 1) // s.dirtyMax = shB + 1
+	clear(sbBuf)
+	shBDMax := shB + 1
+	probesSMixed := [][]node.UnitID{
+		nil,
+		{0, shMid},
+		{shardBloomDecoy},
+		{shardBloomDecoy, shMid},
+		{shADMax},
+		{shBDMax}, // exact dirtyMax under allocAtReady
+		{shardBloomDecoy, shADMax, shBDMax},
+		{shardBloomDecoy, shBDMax, shA},
+		{shFirst},
+		{shA},
+		{shB},
+		{shB - 1, shA},
+		{^node.UnitID(0), shBDMax},
+	}
+	verifyOracle(t, "shard-mixed-frozen-and-post", sh, probesSMixed)
+
+	// Nested inner savepoint on Shard (sh.saved > 0 after rollback) + full empty Shard savepoint rollback.
+	ssp2 := sh.Save()
+	shC, scBuf := sh.AllocFrames(2, 1)
+	clear(scBuf)
+	probesSInner := append(append([][]node.UnitID(nil), probesSMixed...), []node.UnitID{shardBloomDecoy, shC + 1})
+	verifyOracle(t, "shard-nested-ssp2-live", sh, probesSInner)
+	sh.RollbackTo(ssp2)
+	verifyOracle(t, "shard-after-nested-rollback-to-ssp2", sh, probesSInner)
+
+	sh.RollbackTo(ssp1)
+	verifyOracle(t, "shard-after-rollback-to-ssp1", sh, probesSInner)
+
+	shEmpty := p3.NewShard()
+	sspEmpty := shEmpty.Save()
+	shE, seBuf := shEmpty.AllocFrames(2, 1)
+	clear(seBuf)
+	verifyOracle(t, "shard-from-empty-savepoint-live", shEmpty, [][]node.UnitID{
+		{0, shE},
+		{0, shE + 1},
+		{shE, shE + 1},
+	})
+	shEmpty.RollbackTo(sspEmpty)
+	verifyOracle(t, "shard-after-rollback-to-empty", shEmpty, [][]node.UnitID{{0, shE, shE + 1}})
+}
