@@ -95,7 +95,6 @@ const (
 	flagBufferSidecar   = 0x02
 	flagFenceArmed      = 0x04
 	flagSubtreeBuffered = 0x08
-	bufKnownFlags       = flagBufferFence | flagBufferSidecar | flagFenceArmed | flagSubtreeBuffered
 )
 
 // linked reports whether an owned buffered page carries a sidecar link
@@ -510,30 +509,33 @@ func (l BranchBuffered) MergedRun(c *Config, page []byte, chain []ChainPage, sc 
 
 // runSeek finds the first message at or above key (cnt if none) for a
 // cursor lower-bound seek, checking the tree-level message contract at
-// every probed slot when check is non-nil and returning the already-decoded
-// boundary predecessor (idx-1 when idx > 0) and successor (idx when idx < cnt).
-func runSeek(b []byte, lo, hi, cnt int, key []byte, check func(Msg) error) (idx int, prev Msg, hasPrev bool, cur Msg, hasCur bool, err error) {
+// every probed slot when check is non-nil and writing the already-decoded
+// boundary predecessor (idx-1 when hasPrev) and successor (idx when hasCur)
+// into non-nil prevOut/curOut on success while keeping return values within
+// register-ABI width.
+func runSeek(b []byte, lo, hi, cnt int, key []byte, check func(Msg) error, prevOut, curOut *Msg) (idx int, hasPrev, hasCur bool, err error) {
 	const malformed StructError = "message outside its run"
 	// cnt is the caller's own read; the table's base follows from it
 	// once, and each probed slot is in-window by construction.
 	tb := hi - 4 - 2*cnt
 	if tb < lo {
-		return 0, Msg{}, false, Msg{}, false, malformed
+		return 0, false, false, malformed
 	}
+	var prev, cur Msg
 	l, r := 0, cnt
 	for l < r {
 		mid := int(uint(l+r) >> 1)
 		off := lo + int(le.Uint16(b[hi-4-2*(mid+1):]))
 		if off > tb {
-			return 0, Msg{}, false, Msg{}, false, malformed
+			return 0, false, false, malformed
 		}
 		m, _, ok := getMsg(b[off:tb])
 		if !ok {
-			return 0, Msg{}, false, Msg{}, false, malformed
+			return 0, false, false, malformed
 		}
 		if check != nil {
 			if err := check(m); err != nil {
-				return 0, Msg{}, false, Msg{}, false, err
+				return 0, false, false, err
 			}
 		}
 		if bytes.Compare(m.Key, key) < 0 {
@@ -544,38 +546,50 @@ func runSeek(b []byte, lo, hi, cnt int, key []byte, check func(Msg) error) (idx 
 			r = mid
 		}
 	}
-	return l, prev, hasPrev, cur, hasCur, nil
+	if hasPrev && prevOut != nil {
+		*prevOut = prev
+	}
+	if hasCur && curOut != nil {
+		*curOut = cur
+	}
+	return l, hasPrev, hasCur, nil
 }
 
-func runEndpoints(b []byte, lo, hi int) (first, last Msg, cnt int, ok bool) {
+func runEndpoints(b []byte, lo, hi int, firstOut, lastOut *Msg) (cnt int, ok bool) {
 	cnt = runCount(b, hi)
 	tb := hi - 4 - 2*cnt
 	if tb < lo {
-		return Msg{}, Msg{}, 0, false
+		return 0, false
 	}
 	if cnt == 0 {
-		return Msg{}, Msg{}, 0, true
+		return 0, true
 	}
 	off0 := lo + int(le.Uint16(b[hi-6:]))
 	if off0 > tb {
-		return Msg{}, Msg{}, 0, false
+		return 0, false
 	}
-	first, _, ok = getMsg(b[off0:tb])
+	first, _, ok := getMsg(b[off0:tb])
 	if !ok {
-		return Msg{}, Msg{}, 0, false
+		return 0, false
 	}
-	if cnt == 1 {
-		return first, first, 1, true
+	last := first
+	if cnt > 1 {
+		offLast := lo + int(le.Uint16(b[hi-4-2*cnt:]))
+		if offLast > tb {
+			return 0, false
+		}
+		last, _, ok = getMsg(b[offLast:tb])
+		if !ok {
+			return 0, false
+		}
 	}
-	offLast := lo + int(le.Uint16(b[hi-4-2*cnt:]))
-	if offLast > tb {
-		return Msg{}, Msg{}, 0, false
+	if firstOut != nil {
+		*firstOut = first
 	}
-	last, _, ok = getMsg(b[offLast:tb])
-	if !ok {
-		return Msg{}, Msg{}, 0, false
+	if lastOut != nil {
+		*lastOut = last
 	}
-	return first, last, cnt, true
+	return cnt, true
 }
 
 // runRank finds key's arrival-stable insertion rank (after equal keys)
@@ -992,48 +1006,49 @@ func (l BranchBuffered) BufferRead(c *Config, page []byte, key []byte) (Msg, boo
 // key (n if none), verifying the cursor's saved count and checking each
 // probe with check when non-nil.
 func (l BranchBuffered) BufferLowerBound(c *Config, page []byte, n int, key []byte, check func(Msg) error) (int, error) {
-	idx, _, _, _, _, err := l.BufferSeek(c, page, n, key, check)
+	idx, _, _, err := l.BufferSeek(c, page, n, key, check, nil, nil)
 	return idx, err
 }
 
-// BufferSeek is BufferLowerBound additionally returning the already-decoded
-// and check-validated messages immediately preceding (idx-1 when hasPrev) and
-// at (idx when hasCur) the lower-bound split.
-func (l BranchBuffered) BufferSeek(c *Config, page []byte, n int, key []byte, check func(Msg) error) (idx int, prev Msg, hasPrev bool, cur Msg, hasCur bool, err error) {
+// BufferSeek is BufferLowerBound additionally writing the already-decoded and
+// check-validated messages immediately preceding (idx-1 when hasPrev) and at
+// (idx when hasCur) the lower-bound split into non-nil prevOut/curOut on success.
+func (l BranchBuffered) BufferSeek(c *Config, page []byte, n int, key []byte, check func(Msg) error, prevOut, curOut *Msg) (idx int, hasPrev, hasCur bool, err error) {
 	if !owns(page, l.Type()) {
-		return 0, Msg{}, false, Msg{}, false, errBufRun
+		return 0, false, false, errBufRun
 	}
 	g, ok, err := bufWindow(c, page)
 	if err != nil {
-		return 0, Msg{}, false, Msg{}, false, err
+		return 0, false, false, err
 	}
 	if !ok {
 		if n != 0 {
-			return 0, Msg{}, false, Msg{}, false, errBufRun
+			return 0, false, false, errBufRun
 		}
-		return 0, Msg{}, false, Msg{}, false, nil
+		return 0, false, false, nil
 	}
 	if runCount(page, g.hi) != n {
-		return 0, Msg{}, false, Msg{}, false, errBufRun
+		return 0, false, false, errBufRun
 	}
-	return runSeek(page, g.lo, g.hi, n, key, check)
+	return runSeek(page, g.lo, g.hi, n, key, check, prevOut, curOut)
 }
 
 // BufferEndpoints decodes the first and last messages of page's in-page run
-// (plus its current message count) in a single window validation pass.
-func (l BranchBuffered) BufferEndpoints(c *Config, page []byte) (first, last Msg, n int, err error) {
+// into non-nil firstOut/lastOut (when n > 0) and returns its current message
+// count in a single window validation pass.
+func (l BranchBuffered) BufferEndpoints(c *Config, page []byte, firstOut, lastOut *Msg) (n int, err error) {
 	if !owns(page, l.Type()) {
-		return Msg{}, Msg{}, 0, errBufRun
+		return 0, errBufRun
 	}
 	g, ok, err := bufWindow(c, page)
 	if !ok || err != nil {
-		return Msg{}, Msg{}, 0, err
+		return 0, err
 	}
-	first, last, n, ok = runEndpoints(page, g.lo, g.hi)
+	n, ok = runEndpoints(page, g.lo, g.hi, firstOut, lastOut)
 	if !ok {
-		return Msg{}, Msg{}, 0, errBufRun
+		return 0, errBufRun
 	}
-	return first, last, n, nil
+	return n, nil
 }
 
 // appendBufferRun appends the in-page run to dst as views into page,
@@ -1276,39 +1291,40 @@ func SidecarAt(c *Config, side []byte, i int) (Msg, error) {
 // none), verifying the cursor's saved count and checking each probe
 // with check when non-nil.
 func SidecarLowerBound(c *Config, side []byte, n int, key []byte, check func(Msg) error) (int, error) {
-	idx, _, _, _, _, err := SidecarSeek(c, side, n, key, check)
+	idx, _, _, err := SidecarSeek(c, side, n, key, check, nil, nil)
 	return idx, err
 }
 
-// SidecarSeek is SidecarLowerBound additionally returning the already-decoded
-// and check-validated messages immediately preceding (idx-1 when hasPrev) and
-// at (idx when hasCur) the lower-bound split.
-func SidecarSeek(c *Config, side []byte, n int, key []byte, check func(Msg) error) (idx int, prev Msg, hasPrev bool, cur Msg, hasCur bool, err error) {
+// SidecarSeek is SidecarLowerBound additionally writing the already-decoded and
+// check-validated messages immediately preceding (idx-1 when hasPrev) and at
+// (idx when hasCur) the lower-bound split into non-nil prevOut/curOut on success.
+func SidecarSeek(c *Config, side []byte, n int, key []byte, check func(Msg) error, prevOut, curOut *Msg) (idx int, hasPrev, hasCur bool, err error) {
 	lo, hi, ok, err := sidecarRun(c, side)
 	if err != nil {
-		return 0, Msg{}, false, Msg{}, false, err
+		return 0, false, false, err
 	}
 	if !ok || runCount(side, hi) != n {
-		return 0, Msg{}, false, Msg{}, false, errSideRun
+		return 0, false, false, errSideRun
 	}
-	return runSeek(side, lo, hi, n, key, check)
+	return runSeek(side, lo, hi, n, key, check, prevOut, curOut)
 }
 
-// SidecarEndpoints decodes the first and last messages of side's run (plus its
-// current message count) in a single sidecar window validation pass.
-func SidecarEndpoints(c *Config, side []byte) (first, last Msg, n int, err error) {
+// SidecarEndpoints decodes the first and last messages of side's run into
+// non-nil firstOut/lastOut (when n > 0) and returns its current message count
+// in a single sidecar window validation pass.
+func SidecarEndpoints(c *Config, side []byte, firstOut, lastOut *Msg) (n int, err error) {
 	lo, hi, ok, err := sidecarRun(c, side)
 	if err != nil {
-		return Msg{}, Msg{}, 0, err
+		return 0, err
 	}
 	if !ok {
-		return Msg{}, Msg{}, 0, errSideIndex
+		return 0, errSideIndex
 	}
-	first, last, n, ok = runEndpoints(side, lo, hi)
+	n, ok = runEndpoints(side, lo, hi, firstOut, lastOut)
 	if !ok {
-		return Msg{}, Msg{}, 0, errSideRun
+		return 0, errSideRun
 	}
-	return first, last, n, nil
+	return n, nil
 }
 
 // SidecarRead returns the newest sidecar message for key. The in-page

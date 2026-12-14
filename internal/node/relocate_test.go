@@ -1286,13 +1286,12 @@ func TestPlainValidatePeelAndBitset64Parity(t *testing.T) {
 	}
 }
 
-func TestAppendBranchChildrenProbeIntervalBoundsAndRunSeekParity(t *testing.T) {
+func TestAppendBranchChildrenAndRunSeekParity(t *testing.T) {
 	cfg := &Config{PageSize: 4096, GroupTarget: 4, InlineT: 32}
 	if err := cfg.Validate(); err != nil {
 		t.Fatal(err)
 	}
 	it := cfg.inlineT()
-	tc := func(KeyExtentRef, []byte) int { return -1 }
 
 	inlineSets := [][]Sep{
 		// Shared prefix p > 0 on 0x04 / 0x05.
@@ -1317,26 +1316,6 @@ func TestAppendBranchChildrenProbeIntervalBoundsAndRunSeekParity(t *testing.T) {
 		},
 	}
 
-	probeKeys := [][]byte{
-		nil,
-		[]byte(""),
-		[]byte("a"),
-		[]byte("b/09"),
-		[]byte("b/10"),
-		[]byte("b/11"),
-		[]byte("m/20"),
-		[]byte("t"),
-		[]byte("tenant/alpha/000"),
-		[]byte("tenant/alpha/010"),
-		[]byte("tenant/alpha/015"),
-		[]byte("tenant/alpha/020"),
-		[]byte("tenant/alpha/030"),
-		[]byte("tenant/alpha/999"),
-		[]byte("tenant/beta/000"),
-		[]byte("x/30"),
-		[]byte("zzz"),
-	}
-
 	for _, b := range []branch{BranchPlain{}, BranchSegregated{}, BranchBuffered{}} {
 		for setIdx, seps := range append(append([][]Sep(nil), inlineSets...), ovfSets...) {
 			isOvf := setIdx >= len(inlineSets)
@@ -1354,185 +1333,10 @@ func TestAppendBranchChildrenProbeIntervalBoundsAndRunSeekParity(t *testing.T) {
 				t.Fatalf("type %#x set %d AppendBranchChildren=(%v, %v, %v), want (%v, %v, %v)",
 					b.Type(), setIdx, gotKids, gotMarked, gotErr, wantKids, wantMarked, wantErr)
 			}
-
-			// 2. ProbeOutsideChildInterval soundness: NEVER returns true for the childIdx
-			// DescendIdx actually selects, and returns true for every non-selected childIdx
-			// on inline separator sets.
-			n := b.SepCount(cfg, page)
-			for _, pk := range probeKeys {
-				idx, _, err := b.DescendIdx(cfg, page, pk, tc)
-				if err != nil {
-					t.Fatalf("DescendIdx(%q): %v", pk, err)
-				}
-				routed := idx + 1
-				if ProbeOutsideChildInterval(cfg, page, routed, pk) {
-					t.Fatalf("type %#x set %d: ProbeOutsideChildInterval(%q) falsely rejected true owner child %d",
-						b.Type(), setIdx, pk, routed)
-				}
-				if !isOvf {
-					for ci := 0; ci <= n; ci++ {
-						if ci == routed {
-							continue
-						}
-						if !ProbeOutsideChildInterval(cfg, page, ci, pk) {
-							t.Fatalf("type %#x set %d: ProbeOutsideChildInterval(%q, ci=%d, routed=%d) missed fast reject",
-								b.Type(), setIdx, pk, ci, routed)
-						}
-					}
-				}
-			}
-			// Out-of-range childIdx and corrupt header must conservatively return false.
-			if ProbeOutsideChildInterval(cfg, page, -1, []byte("a")) || ProbeOutsideChildInterval(cfg, page, n+1, []byte("a")) {
-				t.Fatalf("type %#x: out-of-range childIdx returned true", b.Type())
-			}
-			badHdr := bytes.Clone(page)
-			le.PutUint16(badHdr[10:12], 1) // non-zero ExtentCount on branch
-			if ProbeOutsideChildInterval(cfg, badHdr, 0, []byte("zzz")) {
-				t.Fatalf("type %#x: corrupt ExtentCount branch returned true", b.Type())
-			}
-
-			// 3. SegbChildBounds exact parity with SepAt(ci-1) and SepAt(ci) on 0x04 / 0x05.
-			if b.Type() == PageBranchSegBase || b.Type() == PageBranchSegBuffer {
-				var loBuf, hiBuf, kbLo, kbHi []byte
-				for ci := 0; ci <= n; ci++ {
-					needLo := ci > 0
-					needHi := ci < n
-					lo, loKE, hasLoKE, hi, hiKE, hasHiKE, err := SegbChildBounds(cfg, page, ci, needLo, needHi, &loBuf, &hiBuf)
-					if err != nil {
-						t.Fatalf("type %#x set %d ci=%d SegbChildBounds: %v", b.Type(), setIdx, ci, err)
-					}
-					if needLo {
-						wantLo, err := b.SepAt(cfg, page, ci-1, &kbLo)
-						if err != nil {
-							t.Fatal(err)
-						}
-						if lo == nil || !bytes.Equal(lo, wantLo.Key) || hasLoKE != (wantLo.KeyExt != nil) || (hasLoKE && loKE != *wantLo.KeyExt) {
-							t.Fatalf("type %#x set %d ci=%d lo=(%q, %v, %+v), want (%q, %+v)",
-								b.Type(), setIdx, ci, lo, hasLoKE, loKE, wantLo.Key, wantLo.KeyExt)
-						}
-					} else if lo != nil || hasLoKE {
-						t.Fatalf("ci=%d unexpected lo=%q hasLoKE=%v", ci, lo, hasLoKE)
-					}
-					if needHi {
-						wantHi, err := b.SepAt(cfg, page, ci, &kbHi)
-						if err != nil {
-							t.Fatal(err)
-						}
-						if hi == nil || !bytes.Equal(hi, wantHi.Key) || hasHiKE != (wantHi.KeyExt != nil) || (hasHiKE && hiKE != *wantHi.KeyExt) {
-							t.Fatalf("type %#x set %d ci=%d hi=(%q, %v, %+v), want (%q, %+v)",
-								b.Type(), setIdx, ci, hi, hasHiKE, hiKE, wantHi.Key, wantHi.KeyExt)
-						}
-					} else if hi != nil || hasHiKE {
-						t.Fatalf("ci=%d unexpected hi=%q hasHiKE=%v", ci, hi, hasHiKE)
-					}
-				}
-				if _, _, _, _, _, _, err := SegbChildBounds(cfg, page, 0, true, false, &loBuf, &hiBuf); err != errSegbIndex {
-					t.Fatalf("SegbChildBounds ci=0 needLo err=%v, want errSegbIndex", err)
-				}
-				if _, _, _, _, _, _, err := SegbChildBounds(cfg, page, n, false, true, &loBuf, &hiBuf); err != errSegbIndex {
-					t.Fatalf("SegbChildBounds ci=n needHi err=%v, want errSegbIndex", err)
-				}
-				if _, _, _, _, _, _, err := SegbChildBounds(cfg, page, -1, false, false, &loBuf, &hiBuf); err != errSegbIndex {
-					t.Fatalf("SegbChildBounds ci=-1 (!needLo,!needHi) err=%v, want errSegbIndex", err)
-				}
-				if _, _, _, _, _, _, err := SegbChildBounds(cfg, page, n+1, false, false, &loBuf, &hiBuf); err != errSegbIndex {
-					t.Fatalf("SegbChildBounds ci=n+1 (!needLo,!needHi) err=%v, want errSegbIndex", err)
-				}
-			}
-
-			// Unsorted exact-match and 0x04 singleton-head4-tie negative controls:
-			// (a) ["b", "m", "a"] at childIdx=2 with probe="m"
-			// (b) ["b", "mmmm1", "a"] at childIdx=2 with probe="mmmm2" (on 0x04, lowerBoundHead4
-			//     lands on lo=1 without probing sep[2]="a", and segbFindIdxTie takes its singleton-tie
-			//     branch returning routed=2!)
-			for _, uc := range []struct {
-				seps  []Sep
-				probe []byte
-			}{
-				{
-					seps:  []Sep{{Key: []byte("b"), Ptr: 41}, {Key: []byte("m"), Ptr: 42}, {Key: []byte("a"), Ptr: 43}},
-					probe: []byte("m"),
-				},
-				{
-					seps:  []Sep{{Key: []byte("b"), Ptr: 41}, {Key: []byte("mmmm1"), Ptr: 42}, {Key: []byte("a"), Ptr: 43}},
-					probe: []byte("mmmm2"),
-				},
-			} {
-				unsortedPage := make([]byte, cfg.PageSize)
-				if b.Build(cfg, unsortedPage, uc.seps, 40) == 3 {
-					uIdx, _, uErr := b.DescendIdx(cfg, unsortedPage, uc.probe, tc)
-					if uErr == nil && ProbeOutsideChildInterval(cfg, unsortedPage, uIdx+1, uc.probe) {
-						t.Fatalf("type %#x unsorted probe=%q falsely rejected DescendIdx-routed child %d",
-							b.Type(), uc.probe, uIdx+1)
-					}
-				}
-			}
-			// Randomized unsorted separator permutations (including 4-byte head ties):
-			// ProbeOutsideChildInterval must NEVER return true for the child DescendIdx selects!
-			rng := rand.New(rand.NewPCG(0x5E6B, uint64(b.Type())))
-			vocab := []string{"a", "aaaa1", "aaaa2", "aaaa3", "b", "mmmm1", "mmmm2", "z"}
-			for trial := 0; trial < 64; trial++ {
-				cnt := 2 + rng.IntN(5)
-				permSeps := make([]Sep, cnt)
-				for i := 0; i < cnt; i++ {
-					permSeps[i] = Sep{Key: []byte(vocab[rng.IntN(len(vocab))]), Ptr: UnitID(100 + i)}
-				}
-				permPage := make([]byte, cfg.PageSize)
-				if b.Build(cfg, permPage, permSeps, 99) != cnt {
-					continue
-				}
-				for _, pk := range vocab {
-					pIdx, _, pErr := b.DescendIdx(cfg, permPage, []byte(pk), tc)
-					if pErr == nil && ProbeOutsideChildInterval(cfg, permPage, pIdx+1, []byte(pk)) {
-						t.Fatalf("type %#x trial %d probe=%q falsely rejected routed child %d",
-							b.Type(), trial, pk, pIdx+1)
-					}
-				}
-			}
-			// Rotted SepHeads on 0x04: sep[0]="d" in heap, SepHeads[0]=head4("z") -> DescendIdx("m") routes to child 0,
-			// so ProbeOutsideChildInterval(0, "m") MUST return false.
-			if b.Type() == PageBranchSegBase {
-				rotHeads := make([]byte, cfg.PageSize)
-				b.Build(cfg, rotHeads, []Sep{{Key: []byte("d"), Ptr: 51}}, 50)
-				le.PutUint32(rotHeads[branchStart(cfg):], head4([]byte("z")))
-				rIdx, _, rErr := b.DescendIdx(cfg, rotHeads, []byte("m"), tc)
-				if rErr != nil || rIdx+1 != 0 {
-					t.Fatalf("0x04 rotted SepHeads DescendIdx=(%d, %v), want (-1, nil)", rIdx, rErr)
-				}
-				if ProbeOutsideChildInterval(cfg, rotHeads, 0, []byte("m")) {
-					t.Fatal("0x04 rotted SepHeads ProbeOutsideChildInterval(0, \"m\") falsely returned true")
-				}
-				// Also test p > 0 gatePrefix arm with rotted SepHeads[0].
-				rotPfxHeads := make([]byte, cfg.PageSize)
-				b.Build(cfg, rotPfxHeads, []Sep{
-					{Key: []byte("pfx/d"), Ptr: 61},
-					{Key: []byte("pfx/k"), Ptr: 62},
-				}, 60)
-				le.PutUint32(rotPfxHeads[branchStart(cfg):], head4([]byte("z")))
-				if ProbeOutsideChildInterval(cfg, rotPfxHeads, 1, []byte("aaa")) {
-					t.Fatal("0x04 p>0 rotted SepHeads ProbeOutsideChildInterval falsely returned true")
-				}
-			}
 		}
 	}
 
-	// Cold-nil scratch on a 0-length separator in SegbChildBounds must return non-nil []byte{}.
-	for _, b := range []branch{BranchSegregated{}, BranchBuffered{}} {
-		emptySepPage := make([]byte, cfg.PageSize)
-		b.Build(cfg, emptySepPage, []Sep{{Key: []byte{}, Ptr: 91}}, 90)
-		var coldLo, coldHi []byte
-		lo, _, hasLoKE, _, _, _, err := SegbChildBounds(cfg, emptySepPage, 1, true, false, &coldLo, &coldHi)
-		if err != nil || lo == nil || len(lo) != 0 || hasLoKE {
-			t.Fatalf("type %#x cold-nil 0-len lo=(%#v, %v, %v), want non-nil empty", b.Type(), lo, hasLoKE, err)
-		}
-		var coldLo2, coldHi2 []byte
-		_, _, _, hi, _, hasHiKE, err := SegbChildBounds(cfg, emptySepPage, 0, false, true, &coldLo2, &coldHi2)
-		if err != nil || hi == nil || len(hi) != 0 || hasHiKE {
-			t.Fatalf("type %#x cold-nil 0-len hi=(%#v, %v, %v), want non-nil empty", b.Type(), hi, hasHiKE, err)
-		}
-	}
-
-	// Foreign/empty/<headerSize AppendBranchChildren, mid-loop 0x03 corrupt-cell rollback, & SegbChildBounds controls.
+	// Foreign/empty/<headerSize AppendBranchChildren & mid-loop 0x03 corrupt-cell rollback controls.
 	leafPage := make([]byte, cfg.PageSize)
 	(LeafInterleaved{}).Build(cfg, leafPage, []Entry{{Key: []byte("k"), Val: []byte("v")}})
 	if out, marked, err := AppendBranchChildren(cfg, nil, []UnitID{7}); err != nil || marked || !slices.Equal(out, []UnitID{7}) {
@@ -1554,40 +1358,8 @@ func TestAppendBranchChildrenProbeIntervalBoundsAndRunSeekParity(t *testing.T) {
 	if out, marked, err := AppendBranchChildren(cfg, leafPage, []UnitID{7}); err != nil || marked || !slices.Equal(out, []UnitID{7}) {
 		t.Fatalf("AppendBranchChildren(leaf)=(%v, %v, %v)", out, marked, err)
 	}
-	var dummy []byte
-	if _, _, _, _, _, _, err := SegbChildBounds(cfg, leafPage, 0, false, false, &dummy, &dummy); err != errSegbLayout {
-		t.Fatalf("SegbChildBounds(leaf)=%v, want errSegbLayout", err)
-	}
-	if _, _, _, _, _, _, err := SegbChildBounds(cfg, make([]byte, cfg.PageSize-1), 0, false, false, &dummy, &dummy); err != errSegbLayout {
-		t.Fatalf("SegbChildBounds(short)=%v, want errSegbLayout", err)
-	}
-	{
-		// Corrupt needLo and needHi spans and overflow cuts on SegbChildBounds -> errSegbSpan.
-		sbPage := make([]byte, cfg.PageSize)
-		(BranchBuffered{}).Build(cfg, sbPage, inlineSets[0], 10)
-		dirBase := branchStart(cfg)
-		// Descending offsets: slot 0 > slot 1 so span 0 is inverted.
-		badSpan := bytes.Clone(sbPage)
-		le.PutUint16(badSpan[dirBase:], 8)
-		le.PutUint16(badSpan[dirBase+2:], 4)
-		if _, _, _, _, _, _, err := SegbChildBounds(cfg, badSpan, 1, true, false, &dummy, &dummy); err != errSegbSpan {
-			t.Fatalf("SegbChildBounds corrupt needLo span=%v, want errSegbSpan", err)
-		}
-		if _, _, _, _, _, _, err := SegbChildBounds(cfg, badSpan, 0, false, true, &dummy, &dummy); err != errSegbSpan {
-			t.Fatalf("SegbChildBounds corrupt needHi span=%v, want errSegbSpan", err)
-		}
-		// Mark inline slot 0 with ovfMark (short span != T+keyExtSize) -> segbOpenOvfSpan fails with errSegbSpan.
-		badOvf := bytes.Clone(sbPage)
-		le.PutUint16(badOvf[dirBase:], le.Uint16(badOvf[dirBase:])|uint16(ovfMark))
-		if _, _, _, _, _, _, err := SegbChildBounds(cfg, badOvf, 1, true, false, &dummy, &dummy); err != errSegbSpan {
-			t.Fatalf("SegbChildBounds corrupt needLo ovf=%v, want errSegbSpan", err)
-		}
-		if _, _, _, _, _, _, err := SegbChildBounds(cfg, badOvf, 0, false, true, &dummy, &dummy); err != errSegbSpan {
-			t.Fatalf("SegbChildBounds corrupt needHi ovf=%v, want errSegbSpan", err)
-		}
-	}
 
-	// 4. BufferSeek / SidecarSeek & BufferEndpoints / SidecarEndpoints parity across counts 0, 1, 6 (with duplicate keys).
+	// 2. BufferSeek / SidecarSeek & BufferEndpoints / SidecarEndpoints parity across counts 0, 1, 6 (with duplicate keys).
 	var bb BranchBuffered
 	sameMsg := func(a, b Msg) bool {
 		return a.Op == b.Op && bytes.Equal(a.Key, b.Key) && bytes.Equal(a.Val, b.Val)
@@ -1627,15 +1399,23 @@ func TestAppendBranchChildrenProbeIntervalBoundsAndRunSeekParity(t *testing.T) {
 			}
 		}
 
-		bFirst, bLast, bN, err := bb.BufferEndpoints(cfg, bPage)
+		sentinelMsg := Msg{Op: 0xEE, Key: []byte("untouched-k"), Val: []byte("untouched-v")}
+		bFirst, bLast := sentinelMsg, sentinelMsg
+		bN, err := bb.BufferEndpoints(cfg, bPage, &bFirst, &bLast)
 		if err != nil || bN != count {
 			t.Fatalf("count=%d BufferEndpoints=(%d, %v)", count, bN, err)
 		}
-		sFirst, sLast, sN, err := SidecarEndpoints(cfg, sPage)
+		sFirst, sLast := sentinelMsg, sentinelMsg
+		sN, err := SidecarEndpoints(cfg, sPage, &sFirst, &sLast)
 		if err != nil || sN != count {
 			t.Fatalf("count=%d SidecarEndpoints=(%d, %v)", count, sN, err)
 		}
-		if count > 0 {
+		if count == 0 {
+			if !sameMsg(bFirst, sentinelMsg) || !sameMsg(bLast, sentinelMsg) ||
+				!sameMsg(sFirst, sentinelMsg) || !sameMsg(sLast, sentinelMsg) {
+				t.Fatal("count=0 Endpoints mutated outputs")
+			}
+		} else {
 			want0, _ := bb.BufferAt(cfg, bPage, 0)
 			wantL, _ := bb.BufferAt(cfg, bPage, count-1)
 			if !sameMsg(bFirst, want0) || !sameMsg(bLast, wantL) ||
@@ -1643,44 +1423,59 @@ func TestAppendBranchChildrenProbeIntervalBoundsAndRunSeekParity(t *testing.T) {
 				t.Fatalf("count=%d endpoints mismatch: b=(%+v,%+v) s=(%+v,%+v) want=(%+v,%+v)",
 					count, bFirst, bLast, sFirst, sLast, want0, wantL)
 			}
+			// nil output pointers must also succeed cleanly.
+			if nNil, err := bb.BufferEndpoints(cfg, bPage, nil, nil); err != nil || nNil != count {
+				t.Fatalf("BufferEndpoints(nil, nil)=(%d, %v)", nNil, err)
+			}
+			if nNil, err := SidecarEndpoints(cfg, sPage, nil, nil); err != nil || nNil != count {
+				t.Fatalf("SidecarEndpoints(nil, nil)=(%d, %v)", nNil, err)
+			}
 		}
 
 		for _, sp := range seekProbes {
-			wantIdx, err := bb.BufferLowerBound(cfg, bPage, count, sp, nil)
-			if err != nil {
-				t.Fatal(err)
+			wantIdx := 0
+			for wantIdx < count && bytes.Compare(msgs[wantIdx].Key, sp) < 0 {
+				wantIdx++
+			}
+			if lb, err := bb.BufferLowerBound(cfg, bPage, count, sp, nil); err != nil || lb != wantIdx {
+				t.Fatalf("count=%d probe=%q BufferLowerBound=(%d, %v), want (%d, nil)", count, sp, lb, err, wantIdx)
+			}
+			if lb, err := SidecarLowerBound(cfg, sPage, count, sp, nil); err != nil || lb != wantIdx {
+				t.Fatalf("count=%d probe=%q SidecarLowerBound=(%d, %v), want (%d, nil)", count, sp, lb, err, wantIdx)
 			}
 			for _, isSide := range []bool{false, true} {
 				var idx int
-				var prev, cur Msg
+				prev, cur := sentinelMsg, sentinelMsg
 				var hasPrev, hasCur bool
 				if isSide {
-					idx, prev, hasPrev, cur, hasCur, err = SidecarSeek(cfg, sPage, count, sp, nil)
+					idx, hasPrev, hasCur, err = SidecarSeek(cfg, sPage, count, sp, nil, &prev, &cur)
 				} else {
-					idx, prev, hasPrev, cur, hasCur, err = bb.BufferSeek(cfg, bPage, count, sp, nil)
+					idx, hasPrev, hasCur, err = bb.BufferSeek(cfg, bPage, count, sp, nil, &prev, &cur)
 				}
-				if err != nil || idx != wantIdx || hasPrev != (idx > 0) || hasCur != (idx < count) {
+				if err != nil || idx != wantIdx || hasPrev != (wantIdx > 0) || hasCur != (wantIdx < count) {
 					t.Fatalf("count=%d side=%v probe=%q: got (idx=%d prev=%v cur=%v err=%v), want idx=%d",
 						count, isSide, sp, idx, hasPrev, hasCur, err, wantIdx)
 				}
 				if hasPrev {
-					wantPrev, _ := bb.BufferAt(cfg, bPage, idx-1)
-					if !sameMsg(prev, wantPrev) {
-						t.Fatalf("count=%d side=%v probe=%q prev=%+v, want %+v", count, isSide, sp, prev, wantPrev)
+					if !sameMsg(prev, msgs[wantIdx-1]) || bytes.Compare(prev.Key, sp) >= 0 {
+						t.Fatalf("count=%d side=%v probe=%q prev=%+v, want %+v (< probe)", count, isSide, sp, prev, msgs[wantIdx-1])
 					}
+				} else if !sameMsg(prev, sentinelMsg) {
+					t.Fatalf("count=%d side=%v probe=%q !hasPrev mutated prev=%+v", count, isSide, sp, prev)
 				}
 				if hasCur {
-					wantCur, _ := bb.BufferAt(cfg, bPage, idx)
-					if !sameMsg(cur, wantCur) {
-						t.Fatalf("count=%d side=%v probe=%q cur=%+v, want %+v", count, isSide, sp, cur, wantCur)
+					if !sameMsg(cur, msgs[wantIdx]) || bytes.Compare(cur.Key, sp) < 0 {
+						t.Fatalf("count=%d side=%v probe=%q cur=%+v, want %+v (>= probe)", count, isSide, sp, cur, msgs[wantIdx])
 					}
+				} else if !sameMsg(cur, sentinelMsg) {
+					t.Fatalf("count=%d side=%v probe=%q !hasCur mutated cur=%+v", count, isSide, sp, cur)
 				}
 			}
 		}
-		if _, _, _, _, _, err := bb.BufferSeek(cfg, bPage, count+1, []byte("k/02"), nil); err != errBufRun {
+		if _, _, _, err := bb.BufferSeek(cfg, bPage, count+1, []byte("k/02"), nil, nil, nil); err != errBufRun {
 			t.Fatalf("count=%d BufferSeek stale count=%v, want errBufRun", count, err)
 		}
-		if _, _, _, _, _, err := SidecarSeek(cfg, sPage, count+1, []byte("k/02"), nil); err != errSideRun {
+		if _, _, _, err := SidecarSeek(cfg, sPage, count+1, []byte("k/02"), nil, nil, nil); err != errSideRun {
 			t.Fatalf("count=%d SidecarSeek stale count=%v, want errSideRun", count, err)
 		}
 		if count > 1 {
@@ -1691,64 +1486,124 @@ func TestAppendBranchChildrenProbeIntervalBoundsAndRunSeekParity(t *testing.T) {
 				}
 				return nil
 			}
-			if _, _, _, _, _, err := bb.BufferSeek(cfg, bPage, count, []byte("k/02"), chk); err != sentinel {
+			errPrev, errCur := sentinelMsg, sentinelMsg
+			if _, _, _, err := bb.BufferSeek(cfg, bPage, count, []byte("k/02"), chk, &errPrev, &errCur); err != sentinel {
 				t.Fatalf("BufferSeek check rejection=%v, want sentinel", err)
 			}
-			if _, _, _, _, _, err := SidecarSeek(cfg, sPage, count, []byte("k/02"), chk); err != sentinel {
+			if !sameMsg(errPrev, sentinelMsg) || !sameMsg(errCur, sentinelMsg) {
+				t.Fatal("BufferSeek mutated output pointers on error")
+			}
+			if _, _, _, err := SidecarSeek(cfg, sPage, count, []byte("k/02"), chk, &errPrev, &errCur); err != sentinel {
 				t.Fatalf("SidecarSeek check rejection=%v, want sentinel", err)
 			}
-			// Corrupt slot-0 and slot-(count-1) offsets past tb -> errBufRun / errSideRun / malformed.
+			if !sameMsg(errPrev, sentinelMsg) || !sameMsg(errCur, sentinelMsg) {
+				t.Fatal("SidecarSeek mutated output pointers on error")
+			}
+			// Corrupt slot-0 and slot-(count-1) across exact boundaries:
+			// 1) off == tb + 1 (inside page, 1 byte past tb),
+			// 2) off == tb (empty b[tb:tb] slice -> getMsg !ok),
+			// 3) off < tb with inflated KLen past tb (in-window truncated getMsg !ok).
 			bg, _, _ := bufWindow(cfg, bPage)
+			bTB := bg.hi - 4 - 2*count
 			for _, slotOff := range []int{bg.hi - 6, bg.hi - 4 - 2*count} {
-				rotB := bytes.Clone(bPage)
-				le.PutUint16(rotB[slotOff:], 0xfff0)
-				if _, _, _, err := bb.BufferEndpoints(cfg, rotB); err != errBufRun {
-					t.Fatalf("BufferEndpoints corrupt slot=%v, want errBufRun", err)
+				origRel := int(le.Uint16(bPage[slotOff:]))
+				for _, badRel := range []uint16{uint16(bTB - bg.lo + 1), uint16(bTB - bg.lo), 0xfff0} {
+					rotB := bytes.Clone(bPage)
+					le.PutUint16(rotB[slotOff:], badRel)
+					e0, e1 := sentinelMsg, sentinelMsg
+					if _, err := bb.BufferEndpoints(cfg, rotB, &e0, &e1); err != errBufRun || !sameMsg(e0, sentinelMsg) || !sameMsg(e1, sentinelMsg) {
+						t.Fatalf("BufferEndpoints badRel=%#x err=%v, want errBufRun with untouched outputs", badRel, err)
+					}
+				}
+				rotTruncB := bytes.Clone(bPage)
+				le.PutUint16(rotTruncB[bg.lo+origRel+1:], 0x7fff)
+				e0, e1 := sentinelMsg, sentinelMsg
+				if _, err := bb.BufferEndpoints(cfg, rotTruncB, &e0, &e1); err != errBufRun || !sameMsg(e0, sentinelMsg) || !sameMsg(e1, sentinelMsg) {
+					t.Fatalf("BufferEndpoints truncated getMsg err=%v, want errBufRun with untouched outputs", err)
 				}
 			}
 			sHi := cfg.contentEnd()
+			sTB := sHi - 4 - 2*count
 			for _, slotOff := range []int{sHi - 6, sHi - 4 - 2*count} {
-				rotS := bytes.Clone(sPage)
-				le.PutUint16(rotS[slotOff:], 0xfff0)
-				if _, _, _, err := SidecarEndpoints(cfg, rotS); err != errSideRun {
-					t.Fatalf("SidecarEndpoints corrupt slot=%v, want errSideRun", err)
+				origRel := int(le.Uint16(sPage[slotOff:]))
+				for _, badRel := range []uint16{uint16(sTB - sidecarRunLo + 1), uint16(sTB - sidecarRunLo), 0xfff0} {
+					rotS := bytes.Clone(sPage)
+					le.PutUint16(rotS[slotOff:], badRel)
+					e0, e1 := sentinelMsg, sentinelMsg
+					if _, err := SidecarEndpoints(cfg, rotS, &e0, &e1); err != errSideRun || !sameMsg(e0, sentinelMsg) || !sameMsg(e1, sentinelMsg) {
+						t.Fatalf("SidecarEndpoints badRel=%#x err=%v, want errSideRun with untouched outputs", badRel, err)
+					}
+				}
+				rotTruncS := bytes.Clone(sPage)
+				le.PutUint16(rotTruncS[sidecarRunLo+origRel+1:], 0x7fff)
+				e0, e1 := sentinelMsg, sentinelMsg
+				if _, err := SidecarEndpoints(cfg, rotTruncS, &e0, &e1); err != errSideRun || !sameMsg(e0, sentinelMsg) || !sameMsg(e1, sentinelMsg) {
+					t.Fatalf("SidecarEndpoints truncated getMsg err=%v, want errSideRun with untouched outputs", err)
 				}
 			}
-			rotSeekB := bytes.Clone(bPage)
-			le.PutUint16(rotSeekB[bg.hi-4-2*((count>>1)+1):], 0xfff0)
-			if _, _, _, _, _, err := bb.BufferSeek(cfg, rotSeekB, count, []byte("k/00"), nil); !errors.Is(err, ErrStructure) {
-				t.Fatalf("BufferSeek corrupt midpoint=%v, want ErrStructure", err)
+			// Corrupt upper-half slot (count-1) and probe "k/99" so runSeek first sets
+			// prev/hasPrev on mid and then fails on the upper step without writing outputs.
+			lastSlotB := bg.hi - 4 - 2*count
+			origLastB := int(le.Uint16(bPage[lastSlotB:]))
+			for _, rotSeekB := range [][]byte{
+				func() []byte {
+					p := bytes.Clone(bPage)
+					le.PutUint16(p[lastSlotB:], uint16(bTB-bg.lo+1))
+					return p
+				}(),
+				func() []byte {
+					p := bytes.Clone(bPage)
+					le.PutUint16(p[bg.lo+origLastB+1:], 0x7fff)
+					return p
+				}(),
+			} {
+				e0, e1 := sentinelMsg, sentinelMsg
+				if _, _, _, err := bb.BufferSeek(cfg, rotSeekB, count, []byte("k/99"), nil, &e0, &e1); !errors.Is(err, ErrStructure) || !sameMsg(e0, sentinelMsg) || !sameMsg(e1, sentinelMsg) {
+					t.Fatalf("BufferSeek upper-step corrupt=(%v, %+v, %+v), want ErrStructure with untouched outputs", err, e0, e1)
+				}
 			}
-			rotSeekS := bytes.Clone(sPage)
-			le.PutUint16(rotSeekS[sHi-4-2*((count>>1)+1):], 0xfff0)
-			if _, _, _, _, _, err := SidecarSeek(cfg, rotSeekS, count, []byte("k/00"), nil); !errors.Is(err, ErrStructure) {
-				t.Fatalf("SidecarSeek corrupt midpoint=%v, want ErrStructure", err)
+			lastSlotS := sHi - 4 - 2*count
+			origLastS := int(le.Uint16(sPage[lastSlotS:]))
+			for _, rotSeekS := range [][]byte{
+				func() []byte {
+					p := bytes.Clone(sPage)
+					le.PutUint16(p[lastSlotS:], uint16(sTB-sidecarRunLo+1))
+					return p
+				}(),
+				func() []byte {
+					p := bytes.Clone(sPage)
+					le.PutUint16(p[sidecarRunLo+origLastS+1:], 0x7fff)
+					return p
+				}(),
+			} {
+				e0, e1 := sentinelMsg, sentinelMsg
+				if _, _, _, err := SidecarSeek(cfg, rotSeekS, count, []byte("k/99"), nil, &e0, &e1); !errors.Is(err, ErrStructure) || !sameMsg(e0, sentinelMsg) || !sameMsg(e1, sentinelMsg) {
+					t.Fatalf("SidecarSeek upper-step corrupt=(%v, %+v, %+v), want ErrStructure with untouched outputs", err, e0, e1)
+				}
 			}
 		}
 	}
 
 	// Foreign pages and brim-full unlinked 0x05 branch without a buffer window (g.hi - 4 < g.lo).
-	if _, _, _, err := bb.BufferEndpoints(cfg, leafPage); err != errBufRun {
+	if _, err := bb.BufferEndpoints(cfg, leafPage, nil, nil); err != errBufRun {
 		t.Fatalf("BufferEndpoints(foreign)=%v, want errBufRun", err)
 	}
-	if _, _, _, _, _, err := bb.BufferSeek(cfg, leafPage, 0, []byte("a"), nil); err != errBufRun {
+	if _, _, _, err := bb.BufferSeek(cfg, leafPage, 0, []byte("a"), nil, nil, nil); err != errBufRun {
 		t.Fatalf("BufferSeek(foreign)=%v, want errBufRun", err)
 	}
-	if _, _, _, err := SidecarEndpoints(cfg, leafPage); err != errSideIndex {
+	if _, err := SidecarEndpoints(cfg, leafPage, nil, nil); err != errSideIndex {
 		t.Fatalf("SidecarEndpoints(foreign)=%v, want errSideIndex", err)
 	}
-	if _, _, _, _, _, err := SidecarSeek(cfg, leafPage, 0, []byte("a"), nil); err != errSideRun {
+	if _, _, _, err := SidecarSeek(cfg, leafPage, 0, []byte("a"), nil, nil, nil); err != errSideRun {
 		t.Fatalf("SidecarSeek(foreign)=%v, want errSideRun", err)
 	}
 	{
-		// Pack separators until the free gap is < 4 bytes (no room even for run meta).
 		var dense []Sep
 		for i := 0; i < 120; i++ {
 			dense = append(dense, Sep{Key: fmt.Appendf(nil, "%04d/%s", i, bytes.Repeat([]byte{'d'}, 23)), Ptr: UnitID(i + 1)})
 		}
 		brim := make([]byte, cfg.PageSize)
 		fit := bb.Build(cfg, brim, dense, 1)
-		// Trim free gap by synthesising an exact zero-gap DataEnd == ptrBase (valid 0x05 without buffer window).
 		_, _, dirBase, hb, _, ptrBase, _, ok := segbDirAt(cfg, brim, 0)
 		if !ok {
 			t.Fatalf("brim segbDirAt ok=%v fit=%d", ok, fit)
@@ -1759,13 +1614,13 @@ func TestAppendBranchChildrenProbeIntervalBoundsAndRunSeekParity(t *testing.T) {
 		if _, wOK, wErr := bufWindow(cfg, brim); wErr != nil || wOK {
 			t.Fatalf("expected valid windowless 0x05 page, got ok=%v err=%v", wOK, wErr)
 		}
-		if _, _, n, err := bb.BufferEndpoints(cfg, brim); err != nil || n != 0 {
+		if n, err := bb.BufferEndpoints(cfg, brim, nil, nil); err != nil || n != 0 {
 			t.Fatalf("BufferEndpoints(windowless)=(%d, %v), want (0, nil)", n, err)
 		}
-		if idx, _, hasPrev, _, hasCur, err := bb.BufferSeek(cfg, brim, 0, []byte("a"), nil); err != nil || idx != 0 || hasPrev || hasCur {
+		if idx, hasPrev, hasCur, err := bb.BufferSeek(cfg, brim, 0, []byte("a"), nil, nil, nil); err != nil || idx != 0 || hasPrev || hasCur {
 			t.Fatalf("BufferSeek(windowless, n=0)=(%d, %v, %v, %v)", idx, hasPrev, hasCur, err)
 		}
-		if _, _, _, _, _, err := bb.BufferSeek(cfg, brim, 1, []byte("a"), nil); err != errBufRun {
+		if _, _, _, err := bb.BufferSeek(cfg, brim, 1, []byte("a"), nil, nil, nil); err != errBufRun {
 			t.Fatalf("BufferSeek(windowless, n=1)=%v, want errBufRun", err)
 		}
 	}

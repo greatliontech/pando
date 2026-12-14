@@ -85,20 +85,14 @@ func readEverything(c *Config, page, side []byte) {
 		b.AppendChildren(c, page, nil)
 		AppendBranchChildren(c, page, nil)
 		HasMarkedSeps(c, page)
-		for _, ci := range []int{-1, 0, 1, b.SepCount(c, page), b.SepCount(c, page) + 1} {
-			for _, k := range probes {
-				ProbeOutsideChildInterval(c, page, ci, k)
-			}
-			var loBuf, hiBuf []byte
-			SegbChildBounds(c, page, ci, ci > 0, ci >= 0 && ci < b.SepCount(c, page), &loBuf, &hiBuf)
-		}
 		b.SepExtentRefs(c, page, func(KeyExtentRef) {})
 		b.RemapSepExtents(c, cappedPage(page), func(id UnitID) (UnitID, bool) { return id + 1, true })
 		if TypeOf(page) == PageBranchSegBuffer {
 			bb := BranchBuffered{}
 			bb.VerifyQuiescent(c, page, false)
 			bb.VerifyQuiescent(c, page, true)
-			bb.BufferEndpoints(c, page)
+			var m0, m1 Msg
+			bb.BufferEndpoints(c, page, &m0, &m1)
 			n, _ := bb.BufferCount(c, page)
 			for _, i := range []int{0, 1, n - 1, 9} {
 				bb.BufferAt(c, page, i)
@@ -106,7 +100,7 @@ func readEverything(c *Config, page, side []byte) {
 			for _, k := range probes {
 				bb.BufferRead(c, page, k)
 				bb.BufferLowerBound(c, page, n, k, nil)
-				bb.BufferSeek(c, page, n, k, nil)
+				bb.BufferSeek(c, page, n, k, nil, &m0, &m1)
 				bb.CanSpill(c, page, side, Msg{Op: 1, Key: k, Val: []byte("v")})
 			}
 			bb.Sidecar(c, page)
@@ -117,12 +111,13 @@ func readEverything(c *Config, page, side []byte) {
 		}
 	case PageBufferSidecar:
 		HasMarkedSeps(c, page)
-		SidecarEndpoints(c, page)
+		var m0, m1 Msg
+		SidecarEndpoints(c, page, &m0, &m1)
 		scnt, _ := SidecarCount(c, page)
 		SidecarNext(page)
 		for _, k := range probes {
 			SidecarRead(c, page, k)
-			SidecarSeek(c, page, scnt, k, nil)
+			SidecarSeek(c, page, scnt, k, nil, &m0, &m1)
 		}
 	}
 }
