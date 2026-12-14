@@ -926,10 +926,14 @@ func BuildLeafGroups(c *Config, leafType byte, page []byte, es []Entry, groups [
 	}
 }
 
+type sepDecoder interface {
+	DecodeAll(c *Config, page []byte, kb *[]byte, sink func(s Sep)) error
+}
+
 // MergedSeps is MergedEntries for branch pages: page's separators with s
 // (when non-nil) merged into sorted position, Scratch-backed. The
 // below-first-separator pointer is the layout's Ptr0, unaffected here.
-func MergedSeps(c *Config, b branch, page []byte, sc *Scratch, s *Sep, tc TailCompare) ([]Sep, error) {
+func MergedSeps(c *Config, b sepDecoder, page []byte, sc *Scratch, s *Sep, tc TailCompare) ([]Sep, error) {
 	if cap(sc.blob) < 2*c.PageSize {
 		sc.blob = make([]byte, 0, 2*c.PageSize)
 	}

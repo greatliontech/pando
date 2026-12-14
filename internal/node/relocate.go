@@ -41,29 +41,30 @@ func ivlVisitExtRefs(c *Config, page []byte, keyExt func(KeyExtentRef), valExt f
 	if extCnt == 0 {
 		return 0, nil
 	}
-	content := page[:lim:lim]
+	content := page[:de:de]
 	seen, rewritten := 0, 0
+	expectOff, total := cs, 0
 	for j := 0; j < nR; j++ {
 		base := ce - restartSize*(j+1)
 		off := int(le.Uint16(page[base:]))
-		cnt := int(page[base+2])
-		if cnt == 0 || !within(off, 7, cs, lim) {
+		gcnt := int(page[base+2])
+		if off != expectOff || gcnt == 0 || page[base+3] != 0 || off+7 > de {
 			return 0, errIvlEntry
 		}
 		rh := content[off : off+7]
 		flags := rh[0]
 		kl := int(le.Uint16(rh[1:3]))
 		vl := int(le.Uint32(rh[3:7]))
-		if !validRestartFlags(flags) || (flags&entryKeyExt != 0 && cnt != 1) || (flags&entryValExt != 0 && vl != valExtSize) {
+		if !validRestartFlags(flags) || vl < 0 || (flags&entryKeyExt != 0 && gcnt != 1) || (flags&entryValExt != 0 && vl != valExtSize) {
 			return 0, errIvlEntry
 		}
 		pos := off + 7 + kl
-		if pos > lim {
+		if pos > de {
 			return 0, errIvlEntry
 		}
 		if flags&entryKeyExt != 0 {
 			it := c.inlineT()
-			if kl != it || pos+keyExtSize > lim {
+			if kl != it || pos+keyExtSize > de || vl > de-(pos+keyExtSize) {
 				return 0, errIvlEntry
 			}
 			ke := getKeyExt(content[pos:])
@@ -79,7 +80,7 @@ func ivlVisitExtRefs(c *Config, page []byte, keyExt func(KeyExtentRef), valExt f
 			pos += keyExtSize
 		}
 		if flags&entryValExt != 0 {
-			if pos+valExtSize > lim {
+			if pos+valExtSize > de {
 				return 0, errIvlEntry
 			}
 			if remap != nil {
@@ -89,22 +90,25 @@ func ivlVisitExtRefs(c *Config, page []byte, keyExt func(KeyExtentRef), valExt f
 			}
 			seen++
 		}
-		if pos+vl > lim {
+		if pos+vl > de {
 			return 0, errIvlEntry
 		}
 		keyLen := kl
-		rem := content[pos+vl:]
-		for i := 1; i < cnt; i++ {
-			if len(rem) < 9 {
+		pos += vl
+		for i := 1; i < gcnt; i++ {
+			if pos+9 > de {
 				return 0, errIvlEntry
 			}
-			hdr := rem[:9]
+			hdr := content[pos : pos+9]
 			dflags := hdr[0]
 			sh := int(le.Uint16(hdr[1:3]))
 			u := int(le.Uint16(hdr[3:5]))
 			dvl := int(le.Uint32(hdr[5:9]))
-			vpos := 9 + u
-			if !validDeltaFlags(dflags) || sh > keyLen || dvl < 0 || vpos > len(rem) || dvl > len(rem)-vpos {
+			if !validDeltaFlags(dflags) || sh > keyLen || dvl < 0 || u > de-pos-9 {
+				return 0, errIvlEntry
+			}
+			vpos := pos + 9 + u
+			if dvl > de-vpos {
 				return 0, errIvlEntry
 			}
 			if dflags&entryValExt != 0 {
@@ -112,17 +116,19 @@ func ivlVisitExtRefs(c *Config, page []byte, keyExt func(KeyExtentRef), valExt f
 					return 0, errIvlEntry
 				}
 				if remap != nil {
-					rewritten += remapAt(rem, vpos, remap)
+					rewritten += remapAt(content, vpos, remap)
 				} else {
-					valExt(getValExt(rem[vpos:]))
+					valExt(getValExt(content[vpos:]))
 				}
 				seen++
 			}
 			keyLen = sh + u
-			rem = rem[vpos+dvl:]
+			pos = vpos + dvl
 		}
+		expectOff = pos
+		total += gcnt
 	}
-	if seen != extCnt {
+	if expectOff != de || total != cnt || seen != extCnt {
 		return 0, errIvlShape
 	}
 	return rewritten, nil
@@ -165,20 +171,26 @@ func segVisitExtRefs(c *Config, page []byte, keyExt func(KeyExtentRef), valExt f
 	content := page[:lim:lim]
 	meta := page[lim : lim+restartSize*nR]
 	seen, rewritten := 0, 0
+	expectOff, expectVOff, total := cs, vb, 0
+	off := int(le.Uint16(meta[0:2]))
+	gcnt := int(meta[2])
+	if off != expectOff || gcnt == 0 || meta[3] != 0 || off+5 > de {
+		return 0, errSegEntry
+	}
 	for j := 0; j < nR; j++ {
-		m := meta[restartSize*j : restartSize*(j+1)]
-		off := int(le.Uint16(m[0:2]))
-		cnt := int(m[2])
-		if cnt == 0 || !within(off, 5, cs, lim) {
+		if off != expectOff || gcnt == 0 {
 			return 0, errSegEntry
 		}
 		groupEnd := lim
+		var nextOff, nextCnt int
 		if j+1 < nR {
-			no := int(le.Uint16(meta[restartSize*(j+1):]))
-			if !within(no, 5, cs, lim) {
+			nm := meta[restartSize*(j+1) : restartSize*(j+2)]
+			nextOff = int(le.Uint16(nm[0:2]))
+			nextCnt = int(nm[2])
+			if nextCnt == 0 || nm[3] != 0 || !within(nextOff, 5, cs, de) {
 				return 0, errSegEntry
 			}
-			groupEnd = int(le.Uint16(content[no+3:]))
+			groupEnd = int(le.Uint16(content[nextOff+3:]))
 			if groupEnd > lim {
 				return 0, errSegEntry
 			}
@@ -187,25 +199,24 @@ func segVisitExtRefs(c *Config, page []byte, keyExt func(KeyExtentRef), valExt f
 		flags := rh[0]
 		kl := int(le.Uint16(rh[1:3]))
 		voff := int(le.Uint16(rh[3:5]))
-		next := off + 5 + kl
-		if !validRestartFlags(flags) || (flags&entryKeyExt != 0 && cnt != 1) || next > lim {
+		rpos := off + 5 + kl
+		if !validRestartFlags(flags) || (flags&entryKeyExt != 0 && gcnt != 1) || rpos > de {
 			return 0, errSegEntry
 		}
-		rem := content[next:]
 		bound := groupEnd
-		if cnt > 1 {
-			if len(rem) < 7 {
+		if gcnt > 1 {
+			if rpos+7 > de {
 				return 0, errSegEntry
 			}
-			bound = int(le.Uint16(rem[5:7]))
+			bound = int(le.Uint16(content[rpos+5 : rpos+7]))
 		}
-		if voff < cs || bound < voff || bound > lim {
+		if voff != expectVOff || bound < voff || bound > lim {
 			return 0, errSegEntry
 		}
 		pos := voff
 		if flags&entryKeyExt != 0 {
 			it := c.inlineT()
-			if p > it-head4Size || p+kl != it || pos+keyExtSize > bound {
+			if p > it-head4Size || p+kl != it || pos+keyExtSize > bound || (flags&entryValExt != 0 && pos+keyExtSize+valExtSize != bound) {
 				return 0, errSegEntry
 			}
 			ke := getKeyExt(content[pos:])
@@ -232,23 +243,22 @@ func segVisitExtRefs(c *Config, page []byte, keyExt func(KeyExtentRef), valExt f
 			seen++
 		}
 		sufLen := kl
-		for i := 1; i < cnt; i++ {
-			hdr := rem[:7]
+		for i := 1; i < gcnt; i++ {
+			hdr := content[rpos : rpos+7]
 			dflags := hdr[0]
 			sh := int(le.Uint16(hdr[1:3]))
 			u := int(le.Uint16(hdr[3:5]))
 			vo := bound
-			end := 7 + u
-			if !validDeltaFlags(dflags) || sh > sufLen || end > len(rem) {
+			rpos += 7 + u
+			if !validDeltaFlags(dflags) || sh > sufLen || rpos > de {
 				return 0, errSegEntry
 			}
 			sufLen = sh + u
-			rem = rem[end:]
-			if i < cnt-1 {
-				if len(rem) < 7 {
+			if i < gcnt-1 {
+				if rpos+7 > de {
 					return 0, errSegEntry
 				}
-				bound = int(le.Uint16(rem[5:7]))
+				bound = int(le.Uint16(content[rpos+5 : rpos+7]))
 				if bound < vo || bound > lim {
 					return 0, errSegEntry
 				}
@@ -270,8 +280,12 @@ func segVisitExtRefs(c *Config, page []byte, keyExt func(KeyExtentRef), valExt f
 				seen++
 			}
 		}
+		expectOff = rpos
+		expectVOff = groupEnd
+		total += gcnt
+		off, gcnt = nextOff, nextCnt
 	}
-	if seen != extCnt {
+	if expectOff != de || total != cnt || seen != extCnt {
 		return 0, errSegShape
 	}
 	return rewritten, nil
@@ -296,25 +310,31 @@ func (l LeafSegregated) ExtentRefs(c *Config, page []byte, keyExt func(KeyExtent
 
 // segbVisitSepRefs is the shared segregated-family separator walk:
 // overflow separators keep their key-extent ref at the span's tail.
-func segbVisitSepRefs(c *Config, page []byte, headStride int, f func(off int)) error {
+func segbVisitSepRefs(c *Config, page []byte, headStride int, f func(off int, ke KeyExtentRef)) error {
 	n, p, dirBase, hb, heapEnd, _, _, ok := segbDirAt(c, page, headStride)
 	if !ok {
 		return errSegbLayout
 	}
+	if n == 0 {
+		return nil
+	}
+	dir := page[dirBase : dirBase+2*(n+1)]
+	prev := int(le.Uint16(dir[0:2]))
 	for i := 0; i < n; i++ {
-		pair := le.Uint32(page[dirBase+2*i:])
-		off := int(pair) & 0x7fff
-		end := int(pair>>16) & 0x7fff
+		next := int(le.Uint16(dir[2*(i+1):]))
+		off := prev & 0x7fff
+		end := next & 0x7fff
 		if off > end || end > heapEnd {
 			return errSegbSpan
 		}
-		if pair&ovfMark != 0 {
-			suf, _, ok := segbOpenOvfSpan(c, page[hb+off:hb+end], p, headStride)
+		if prev&ovfMark != 0 {
+			suf, ke, ok := segbOpenOvfSpan(c, page[hb+off:hb+end], p, headStride)
 			if !ok {
 				return errSegbSpan
 			}
-			f(hb + off + len(suf))
+			f(hb+off+len(suf), ke)
 		}
+		prev = next
 	}
 	return nil
 }
@@ -326,14 +346,14 @@ func segbRemapSepExtents(c *Config, page []byte, want byte, headStride int, rema
 		return 0, nil
 	}
 	n := 0
-	err := segbVisitSepRefs(c, page, headStride, func(off int) { n += remapAt(page, off, remap) })
+	err := segbVisitSepRefs(c, page, headStride, func(off int, _ KeyExtentRef) { n += remapAt(page, off, remap) })
 	return n, err
 }
 func segbSepExtentRefs(c *Config, page []byte, want byte, headStride int, keyExt func(KeyExtentRef)) error {
 	if !owns(page, want) {
 		return nil
 	}
-	return segbVisitSepRefs(c, page, headStride, func(off int) { keyExt(getKeyExt(page[off:])) })
+	return segbVisitSepRefs(c, page, headStride, func(_ int, ke KeyExtentRef) { keyExt(ke) })
 }
 
 // RemapSepExtents rewrites every remapped separator key-extent head
@@ -391,8 +411,47 @@ func (l BranchBuffered) Children(c *Config, page []byte, f func(UnitID)) error {
 	return segbChildren(c, page, l.Type(), 0, f)
 }
 
+func segbAppendChildren(c *Config, page []byte, want byte, headStride int, dst []UnitID) ([]UnitID, error) {
+	if !owns(page, want) {
+		return dst, nil
+	}
+	n, p, _, _, _, ptrBase, ce, ok := segbDirAt(c, page, headStride)
+	if !ok {
+		return dst, errSegbLayout
+	}
+	base := len(dst)
+	total := 1 + n
+	if cap(dst)-base < total {
+		grown := make([]UnitID, base+total)
+		copy(grown, dst)
+		dst = grown
+	} else {
+		dst = dst[:base+total]
+	}
+	out := dst[base : base+total]
+	out[0] = ptr0(c, page)
+	ptrs := page[ptrBase : ce-p]
+	for i := 0; i < n; i++ {
+		out[i+1] = UnitID(le.Uint64(ptrs[8*i:]))
+	}
+	return dst, nil
+}
+
+// AppendChildren appends Ptr0 followed by each separator's child pointer in
+// separator order to dst without materializing separator keys or invoking
+// per-child closures. On error, dst's original prefix is returned intact.
+func (l BranchSegregated) AppendChildren(c *Config, page []byte, dst []UnitID) ([]UnitID, error) {
+	return segbAppendChildren(c, page, l.Type(), head4Size, dst)
+}
+
+// AppendChildren appends Ptr0 followed by each separator's child pointer in
+// separator order to dst; buffer state is untouched.
+func (l BranchBuffered) AppendChildren(c *Config, page []byte, dst []UnitID) ([]UnitID, error) {
+	return segbAppendChildren(c, page, l.Type(), 0, dst)
+}
+
 // plainVisitSepRefs walks the plain branch's separator ref offsets.
-func plainVisitSepRefs(c *Config, page []byte, f func(off int)) error {
+func plainVisitSepRefs(c *Config, page []byte, f func(off int, ke KeyExtentRef)) error {
 	n, dirEnd, ce, ok := plainDir(c, page)
 	if !ok {
 		return errPlainDir
@@ -413,10 +472,14 @@ func plainVisitSepRefs(c *Config, page []byte, f func(off int)) error {
 			it = c.inlineT()
 		}
 		kl := raw &^ ovfMark
-		if kl != it || off < dirEnd || off+kl+keyExtSize+8 > ce || getKeyExt(page[off+kl:]).Len <= uint32(it) {
+		if kl != it || off < dirEnd || off+kl+keyExtSize+8 > ce {
 			return errPlainCell
 		}
-		f(off + kl)
+		ke := getKeyExt(page[off+kl:])
+		if ke.Len <= uint32(it) {
+			return errPlainCell
+		}
+		f(off+kl, ke)
 	}
 	return nil
 }
@@ -448,7 +511,7 @@ func (l BranchPlain) SepExtentRefs(c *Config, page []byte, keyExt func(KeyExtent
 	if !owns(page, l.Type()) {
 		return nil
 	}
-	return plainVisitSepRefs(c, page, func(off int) { keyExt(getKeyExt(page[off:])) })
+	return plainVisitSepRefs(c, page, func(_ int, ke KeyExtentRef) { keyExt(ke) })
 }
 
 // RemapSepExtents rewrites every remapped separator key-extent head
@@ -458,6 +521,77 @@ func (l BranchPlain) RemapSepExtents(c *Config, page []byte, remap func(UnitID) 
 		return 0, nil
 	}
 	n := 0
-	err := plainVisitSepRefs(c, page, func(off int) { n += remapAt(page, off, remap) })
+	err := plainVisitSepRefs(c, page, func(off int, _ KeyExtentRef) { n += remapAt(page, off, remap) })
 	return n, err
+}
+
+// AppendChildren appends Ptr0 followed by each separator's child pointer in
+// separator order to dst, rolling dst back to its entry length on any corrupt
+// cell or directory.
+func (l BranchPlain) AppendChildren(c *Config, page []byte, dst []UnitID) ([]UnitID, error) {
+	if !owns(page, l.Type()) {
+		return dst, nil
+	}
+	n, dirEnd, ce, ok := plainDir(c, page)
+	if !ok {
+		return dst, errPlainDir
+	}
+	base := len(dst)
+	total := 1 + n
+	if cap(dst)-base < total {
+		grown := make([]UnitID, base+total)
+		copy(grown, dst)
+		dst = grown
+	} else {
+		dst = dst[:base+total]
+	}
+	out := dst[base : base+total]
+	out[0] = ptr0(c, page)
+	for i := 0; i < n; i++ {
+		ptr, ok := plainPtrAt(c, page, i, dirEnd, ce)
+		if !ok {
+			return dst[:base], errPlainCell
+		}
+		out[i+1] = ptr
+	}
+	return dst, nil
+}
+
+// HasMarkedSeps reports whether a branch page's directory carries any
+// overflow-marked separator slot, returning true conservatively when a branch
+// directory header fails layout bounds under c.
+func HasMarkedSeps(c *Config, page []byte) bool {
+	if len(page) == 0 {
+		return false
+	}
+	switch page[0] {
+	case PageBranchSegBase, PageBranchSegBuffer:
+		headStride := 0
+		if page[0] == PageBranchSegBase {
+			headStride = head4Size
+		}
+		n, _, dirBase, _, _, _, _, ok := segbDirAt(c, page, headStride)
+		if !ok {
+			return true
+		}
+		return segbHasMarked(page, dirBase, n)
+	case PageBranchPlain:
+		n, _, _, ok := plainDir(c, page)
+		if !ok {
+			return true
+		}
+		bs := branchStart(c)
+		i := 0
+		for ; i+2 <= n; i += 2 {
+			if le.Uint64(page[bs+plainDirEntry*i:])&0x8000000080000000 != 0 {
+				return true
+			}
+		}
+		if i < n && int(le.Uint16(page[bs+plainDirEntry*i+2:]))&ovfMark != 0 {
+			return true
+		}
+		return false
+	default:
+		return false
+	}
 }

@@ -888,6 +888,46 @@ func ovfPrefixSufMustBeGreater(prefix, suf, bound []byte) (disarm, ok bool) {
 	return OvfSepMustBeGreater(suf, bound)
 }
 
+func segbScanHead4Pivots(heads []byte, n, childIdx int, loP, hiP uint32) (loAtPrev int, sawLoTie, ok bool) {
+	for loH, hiH := 0, n; loH < hiH; {
+		m := (loH + hiH) >> 1
+		hm := getHead4At(heads, m)
+		if m < childIdx {
+			if hm > loP {
+				return 0, false, false
+			}
+			if m == childIdx-1 {
+				loAtPrev = loH
+			} else if hm == loP {
+				sawLoTie = true
+			}
+			loH = m + 1
+		} else {
+			if hm < hiP {
+				return 0, false, false
+			}
+			hiH = m
+		}
+	}
+	return loAtPrev, sawLoTie, true
+}
+
+func segbLowerBoundLoP(heads []byte, childIdx int, loP, hiP uint32, loAtPrev int, sawLoTie bool) int {
+	if !sawLoTie && loP <= hiP {
+		lo := loAtPrev
+		for hi := childIdx - 1; lo < hi; {
+			m := (lo + hi) >> 1
+			if getHead4At(heads, m) < loP {
+				lo = m + 1
+			} else {
+				hi = m
+			}
+		}
+		return lo
+	}
+	return lowerBoundHead4(heads, loP)
+}
+
 func segbVerifyHead4ChildPivots(
 	c *Config,
 	page []byte,
@@ -912,20 +952,9 @@ func segbVerifyHead4ChildPivots(
 		}
 	}
 
-	for loH, hiH := 0, n; loH < hiH; {
-		m := (loH + hiH) >> 1
-		hm := getHead4At(heads, m)
-		if m < childIdx {
-			if hm > loP {
-				return false, errSegbShape
-			}
-			loH = m + 1
-		} else {
-			if hm < hiP {
-				return false, errSegbShape
-			}
-			hiH = m
-		}
+	loAtPrev, sawLoTie, ok := segbScanHead4Pivots(heads, n, childIdx, loP, hiP)
+	if !ok {
+		return false, errSegbShape
 	}
 
 	checkPivotLtLo := func(m int) (bool, error) {
@@ -979,7 +1008,7 @@ func segbVerifyHead4ChildPivots(
 	}
 
 	if childIdx > 0 {
-		lo0 := lowerBoundHead4(heads, loP)
+		lo0 := segbLowerBoundLoP(heads, childIdx, loP, hiP, loAtPrev, sawLoTie)
 		if lo0 > childIdx-1 || getHead4At(heads, lo0) != loP {
 			return false, errSegbShape
 		}

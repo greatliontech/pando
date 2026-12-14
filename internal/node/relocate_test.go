@@ -520,3 +520,617 @@ func TestSepExtentWalksInlineSpanAndCellBounds(t *testing.T) {
 		}
 	}
 }
+
+func TestAppendChildrenAndHasMarkedSeps(t *testing.T) {
+	for _, sw := range []int{0, 12} {
+		cfg := testConfig(sw)
+		cfg.InlineT = 48
+		it := cfg.inlineT()
+		for _, bc := range []struct {
+			name string
+			br   branch
+		}{
+			{"plain", BranchPlain{}},
+			{"segregated", BranchSegregated{}},
+			{"buffered", BranchBuffered{}},
+		} {
+			for n := 0; n <= 9; n++ {
+				for markIdx := -1; markIdx < n; markIdx++ {
+					seps := make([]Sep, n)
+					for i := 0; i < n; i++ {
+						if i == markIdx {
+							k := append(bytes.Repeat([]byte{byte('a' + i)}, it), "tail"...)
+							seps[i] = Sep{
+								Key:    k,
+								Ptr:    UnitID(100 + i),
+								KeyExt: &KeyExtentRef{Page: UnitID(900 + i), Len: uint32(len(k))},
+							}
+						} else {
+							seps[i] = Sep{
+								Key: []byte{byte('a' + i), 'x', byte('0' + i)},
+								Ptr: UnitID(100 + i),
+							}
+						}
+					}
+					page := make([]byte, cfg.PageSize)
+					if got := bc.br.Build(cfg, page, seps, 77); got != n {
+						t.Fatalf("%s sw=%d n=%d mark=%d: Build=%d", bc.name, sw, n, markIdx, got)
+					}
+					if got, want := HasMarkedSeps(cfg, page), markIdx >= 0; got != want {
+						t.Fatalf("%s sw=%d n=%d mark=%d: HasMarkedSeps=%v, want %v", bc.name, sw, n, markIdx, got, want)
+					}
+					var wantKids []UnitID
+					if err := bc.br.Children(cfg, page, func(id UnitID) { wantKids = append(wantKids, id) }); err != nil {
+						t.Fatalf("%s sw=%d n=%d: Children err=%v", bc.name, sw, n, err)
+					}
+					// Empty dst (growth path).
+					got1, err := bc.br.AppendChildren(cfg, page, nil)
+					if err != nil || !slicesEqualUnitID(got1, wantKids) {
+						t.Fatalf("%s sw=%d n=%d: AppendChildren(nil)=(%v, %v), want %v", bc.name, sw, n, got1, err, wantKids)
+					}
+					// Pre-populated dst with spare capacity (in-place path) and tight capacity (copy-grow path).
+					prefix := []UnitID{991, 992}
+					inPlaceBuf := make([]UnitID, len(prefix), len(prefix)+len(wantKids)+4)
+					copy(inPlaceBuf, prefix)
+					got2, err := bc.br.AppendChildren(cfg, page, inPlaceBuf)
+					wantPrefixed := append(append([]UnitID(nil), prefix...), wantKids...)
+					if err != nil || !slicesEqualUnitID(got2, wantPrefixed) {
+						t.Fatalf("%s sw=%d n=%d: AppendChildren(inPlace)=(%v, %v), want %v", bc.name, sw, n, got2, err, wantPrefixed)
+					}
+					tightBuf := append([]UnitID(nil), prefix...)
+					got3, err := bc.br.AppendChildren(cfg, page, tightBuf)
+					if err != nil || !slicesEqualUnitID(got3, wantPrefixed) {
+						t.Fatalf("%s sw=%d n=%d: AppendChildren(tight)=(%v, %v), want %v", bc.name, sw, n, got3, err, wantPrefixed)
+					}
+				}
+			}
+
+			// Foreign page leaves dst untouched and nil error.
+			foreign := make([]byte, cfg.PageSize)
+			foreign[0] = PageLeafInterleaved
+			seed := []UnitID{42}
+			gotForeign, err := bc.br.AppendChildren(cfg, foreign, seed)
+			if err != nil || !slicesEqualUnitID(gotForeign, seed) {
+				t.Fatalf("%s foreign AppendChildren=(%v, %v)", bc.name, gotForeign, err)
+			}
+
+			// Short page & excessive count: HasMarkedSeps returns true conservatively; AppendChildren fails preserving dst.
+			short := make([]byte, cfg.PageSize-1)
+			short[0] = bc.br.Type()
+			if !HasMarkedSeps(cfg, short) {
+				t.Fatalf("%s HasMarkedSeps(short)=false, want conservative true", bc.name)
+			}
+			if gotShort, err := bc.br.AppendChildren(cfg, short, seed); !errors.Is(err, ErrStructure) || !slicesEqualUnitID(gotShort, seed) {
+				t.Fatalf("%s short AppendChildren=(%v, %v)", bc.name, gotShort, err)
+			}
+			hugeCnt := make([]byte, cfg.PageSize)
+			hugeCnt[0] = bc.br.Type()
+			le.PutUint16(hugeCnt[2:4], 0x7fff)
+			if !HasMarkedSeps(cfg, hugeCnt) {
+				t.Fatalf("%s HasMarkedSeps(hugeCnt)=false, want conservative true", bc.name)
+			}
+			if gotHuge, err := bc.br.AppendChildren(cfg, hugeCnt, seed); !errors.Is(err, ErrStructure) || !slicesEqualUnitID(gotHuge, seed) {
+				t.Fatalf("%s hugeCnt AppendChildren=(%v, %v)", bc.name, gotHuge, err)
+			}
+			if bc.br.Type() != PageBranchPlain {
+				// Malformed 0x04/0x05 layout headers (n==1 with p>0, marked sentinel, DataEnd mismatch)
+				// must also return conservative true from HasMarkedSeps.
+				onePage := make([]byte, cfg.PageSize)
+				if bc.br.Build(cfg, onePage, []Sep{{Key: []byte("k1"), Ptr: 10}}, 5) != 1 {
+					t.Fatalf("%s Build 1 sep failed", bc.name)
+				}
+				badP := bytes.Clone(onePage)
+				putPagePrefix(badP, 2)
+				if !HasMarkedSeps(cfg, badP) {
+					t.Fatalf("%s HasMarkedSeps(n=1,p=2)=false, want conservative true", bc.name)
+				}
+				badDE := bytes.Clone(onePage)
+				le.PutUint16(badDE[6:8], uint16(pageDataEnd(badDE)+1))
+				if !HasMarkedSeps(cfg, badDE) {
+					t.Fatalf("%s HasMarkedSeps(badDataEnd)=false, want conservative true", bc.name)
+				}
+				badSent := bytes.Clone(onePage)
+				dBase := segbPageDirBase(cfg, badSent)
+				le.PutUint16(badSent[dBase+2:], le.Uint16(badSent[dBase+2:])|ovfMark)
+				if !HasMarkedSeps(cfg, badSent) {
+					t.Fatalf("%s HasMarkedSeps(markedSentinel)=false, want conservative true", bc.name)
+				}
+				if gotSent, err := bc.br.AppendChildren(cfg, badSent, seed); !errors.Is(err, ErrStructure) || !slicesEqualUnitID(gotSent, seed) {
+					t.Fatalf("%s badSent AppendChildren=(%v, %v)", bc.name, gotSent, err)
+				}
+			}
+		}
+
+		// BranchPlain corrupt cell at index 1 rolls dst back to entry prefix (no partial Ptr0/child0 leak).
+		pPage := make([]byte, cfg.PageSize)
+		plain := BranchPlain{}
+		if plain.Build(cfg, pPage, []Sep{{Key: []byte("aa"), Ptr: 11}, {Key: []byte("bb"), Ptr: 22}}, 10) != 2 {
+			t.Fatal("BranchPlain.Build failed")
+		}
+		bs := branchStart(cfg)
+		_, dirEnd, _, _ := plainDir(cfg, pPage)
+		le.PutUint16(pPage[bs+plainDirEntry*1:], uint16(dirEnd-1))
+		seed := []UnitID{55, 66}
+		gotBad, err := plain.AppendChildren(cfg, pPage, seed)
+		if !errors.Is(err, errPlainCell) || !slicesEqualUnitID(gotBad, seed) {
+			t.Fatalf("BranchPlain corrupt cell AppendChildren(tight)=(%v, %v), want (%v, errPlainCell)", gotBad, err, seed)
+		}
+		spareSeed := make([]UnitID, len(seed), len(seed)+8)
+		copy(spareSeed, seed)
+		gotBadSpare, err := plain.AppendChildren(cfg, pPage, spareSeed)
+		if !errors.Is(err, errPlainCell) || !slicesEqualUnitID(gotBadSpare, seed) {
+			t.Fatalf("BranchPlain corrupt cell AppendChildren(spare)=(%v, %v), want (%v, errPlainCell)", gotBadSpare, err, seed)
+		}
+
+		if HasMarkedSeps(cfg, nil) || HasMarkedSeps(cfg, []byte{PageLeafSegregated}) || HasMarkedSeps(cfg, []byte{PageBufferSidecar}) {
+			t.Fatal("HasMarkedSeps returned true for non-branch page")
+		}
+	}
+}
+
+func slicesEqualUnitID(a, b []UnitID) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func refVerifyQuiescent(c *Config, page []byte, child bool) error {
+	var bb BranchBuffered
+	if child && SubtreeBuffered(page) {
+		return errSubtreeBufferedChild
+	}
+	_, isLinked, err := bb.Sidecar(c, page)
+	if err != nil {
+		return err
+	}
+	msgs, err := bb.BufferCount(c, page)
+	if err != nil {
+		return err
+	}
+	if isLinked || msgs > 0 {
+		return errHiddenBuffer
+	}
+	return nil
+}
+
+func TestVerifyQuiescentParity(t *testing.T) {
+	var bb BranchBuffered
+	for _, fencedCfg := range []bool{false, true} {
+		for _, sw := range []int{0, 12} {
+			cfg := testConfig(sw)
+			cfg.BufferFence = fencedCfg
+			cfg.SpillDepth = 2
+
+			check := func(name string, p []byte) {
+				t.Helper()
+				for _, child := range []bool{false, true} {
+					got := bb.VerifyQuiescent(cfg, p, child)
+					want := refVerifyQuiescent(cfg, p, child)
+					if got != want {
+						t.Fatalf("%s fenced=%v sw=%d child=%v: VerifyQuiescent=%v, want %v", name, fencedCfg, sw, child, got, want)
+					}
+				}
+			}
+
+			// Foreign & empty slices.
+			check("nil", nil)
+			foreign := make([]byte, cfg.PageSize)
+			foreign[0] = PageBranchSegBase
+			check("foreign-0x04", foreign)
+
+			// Short 0x05 slices: unowned (< headerSize) and owned (headerSize <= len < PageSize)
+			// across plain, flagSubtreeBuffered, and flagBufferSidecar.
+			check("short-1B", []byte{PageBranchSegBuffer})
+			check("short-2B-plain", []byte{PageBranchSegBuffer, 0})
+			check("short-2B-subtree", []byte{PageBranchSegBuffer, flagSubtreeBuffered})
+			for _, shortLen := range []int{headerSize, cfg.PageSize - 1} {
+				for _, fl := range []byte{0, flagSubtreeBuffered, flagBufferSidecar, flagSubtreeBuffered | flagBufferSidecar} {
+					sp := make([]byte, shortLen)
+					sp[0] = PageBranchSegBuffer
+					sp[1] = fl
+					check(fmt.Sprintf("short-%dB-flags-%#x", shortLen, fl), sp)
+				}
+			}
+
+			// Valid quiescent 0x05 branch.
+			valid := make([]byte, cfg.PageSize)
+			seps := []Sep{{Key: []byte("alpha"), Ptr: 10}, {Key: []byte("omega"), Ptr: 20}}
+			if bb.Build(cfg, valid, seps, 5) != 2 {
+				t.Fatal("BranchBuffered.Build failed")
+			}
+			check("valid-quiescent", valid)
+
+			// Conservative flagSubtreeBuffered set with empty buffer: root allowed, child rejected.
+			withSubBit := bytes.Clone(valid)
+			SetSubtreeBuffered(withSubBit, true)
+			check("subtree-bit-only", withSubBit)
+
+			// Non-empty in-page message run.
+			withMsg := bytes.Clone(valid)
+			ok, err := bb.AppendMessage(cfg, withMsg, Msg{Op: 1, Key: []byte("beta"), Val: []byte("v")})
+			if err != nil || !ok {
+				t.Fatalf("AppendMessage=(%v, %v)", ok, err)
+			}
+			check("with-msg", withMsg)
+			withMsgClearBit := bytes.Clone(withMsg)
+			SetSubtreeBuffered(withMsgClearBit, false)
+			check("hidden-msg-clear-bit", withMsgClearBit)
+
+			// Linked sidecar (both empty run and corrupt runCount).
+			side := make([]byte, cfg.PageSize)
+			InitSidecar(cfg, side)
+			linkedPage := bytes.Clone(valid)
+			if ok, err := bb.SetSidecar(cfg, linkedPage, side, 888); err != nil || !ok {
+				t.Fatalf("SetSidecar=(%v, %v)", ok, err)
+			}
+			SetSubtreeBuffered(linkedPage, false)
+			check("hidden-linked-sidecar", linkedPage)
+
+			g, winOK, err := bufGeometry(cfg, linkedPage)
+			if err != nil || !winOK {
+				t.Fatalf("bufGeometry=(%v, %v)", winOK, err)
+			}
+			linkedBadRun := bytes.Clone(linkedPage)
+			le.PutUint16(linkedBadRun[g.hi-4:], 0x7fff)
+			check("linked-and-corrupt-runcount", linkedBadRun)
+
+			// Unlinked corrupt runCount: exact off-by-one boundary maxCnt vs maxCnt+1.
+			gValid, winValidOK, _ := bufGeometry(cfg, valid)
+			if winValidOK {
+				maxCnt := (gValid.hi - gValid.lo - 4) / 2
+				atMax := bytes.Clone(valid)
+				le.PutUint16(atMax[gValid.hi-4:], uint16(maxCnt))
+				check("unlinked-at-max-runcount", atMax)
+
+				overByOne := bytes.Clone(valid)
+				le.PutUint16(overByOne[gValid.hi-4:], uint16(maxCnt+1))
+				check("unlinked-over-by-one-runcount", overByOne)
+			}
+
+			// Corrupt directory shapes: n < 2 && p != 0, hb > ptrBase, marked sentinel, DataEnd mismatch.
+			badPrefix := make([]byte, cfg.PageSize)
+			if bb.Build(cfg, badPrefix, seps[:1], 5) != 1 {
+				t.Fatal("Build 1 sep failed")
+			}
+			putPagePrefix(badPrefix, 2)
+			check("n1-nonzero-prefix", badPrefix)
+
+			badCount := bytes.Clone(valid)
+			le.PutUint16(badCount[2:4], 9000)
+			check("hb-gt-ptrBase", badCount)
+
+			badSentinel := bytes.Clone(valid)
+			dirBase := branchStart(cfg)
+			rawSent := le.Uint16(badSentinel[dirBase+2*2:])
+			le.PutUint16(badSentinel[dirBase+2*2:], rawSent|ovfMark)
+			check("marked-sentinel", badSentinel)
+
+			badDataEnd := bytes.Clone(valid)
+			le.PutUint16(badDataEnd[6:8], uint16(pageDataEnd(badDataEnd)+1))
+			check("dataend-mismatch", badDataEnd)
+
+			// Brim-full gap (hi - 4 < lo): valid when unlinked, errBufWindow when linked bit forged.
+			var fullSeps []Sep
+			for i := 0; i < 400; i++ {
+				fullSeps = append(fullSeps, Sep{
+					Key: []byte{byte('a' + (i / 26)), byte('a' + (i % 26)), byte('0' + (i % 10)), 'k', 'e', 'y', 'p', 'a', 'd'},
+					Ptr: UnitID(10 + i),
+				})
+			}
+			brim := make([]byte, cfg.PageSize)
+			nFit := bb.Build(cfg, brim, fullSeps, 1)
+			// Trim free gap to <= 3 bytes by inflating final separator suffix up to ptrBase ( minus fenceBlock if fenced).
+			_, pLen, dBase, hb, _, ptrBase, _, dirOK := segbDirAt(cfg, brim, 0)
+			if !dirOK || nFit < 2 {
+				t.Fatalf("brim Build dirOK=%v nFit=%d", dirOK, nFit)
+			}
+			_ = pLen
+			targetHi := ptrBase
+			if fencedCfg {
+				targetHi -= fenceBlock
+			}
+			newHeapEnd := (targetHi - 2) - hb
+			if newHeapEnd >= 0 && newHeapEnd <= segbHeapMax {
+				le.PutUint16(brim[dBase+2*nFit:], uint16(newHeapEnd))
+				le.PutUint16(brim[6:8], uint16(hb+newHeapEnd))
+				check("brim-full-unlinked", brim)
+				brimLinked := bytes.Clone(brim)
+				brimLinked[1] |= flagBufferSidecar
+				check("brim-full-forged-linked", brimLinked)
+			}
+		}
+	}
+}
+
+func TestSegbVerifyHead4ChildPivotsBisimulation(t *testing.T) {
+	cfg := testConfig(0)
+	var sb BranchSegregated
+	for n := 1; n <= 17; n++ {
+		// 1. Distinct head4 separators across all childIdx in [0, n].
+		distinct := make([]Sep, n)
+		for i := 0; i < n; i++ {
+			distinct[i] = Sep{
+				Key: []byte{'p', 'f', 'x', byte('A' + i), '0', '1', '2'},
+				Ptr: UnitID(10 + i),
+			}
+		}
+		page := make([]byte, cfg.PageSize)
+		if sb.Build(cfg, page, distinct, 1) != n {
+			t.Fatalf("Build distinct n=%d failed", n)
+		}
+		for ci := 0; ci <= n; ci++ {
+			lo, hasLo, hi, hasHi, disarm, err := StepSegregatedChildFence(cfg, page, ci, nil, false, nil, false)
+			if err != nil || disarm {
+				t.Fatalf("n=%d ci=%d valid distinct failed: disarm=%v err=%v", n, ci, disarm, err)
+			}
+			if (ci > 0) != hasLo || (ci < n) != hasHi {
+				t.Fatalf("n=%d ci=%d bounds flags=(%v,%v)", n, ci, hasLo, hasHi)
+			}
+			if hasLo && !bytes.Equal(lo, distinct[ci-1].Key) {
+				t.Fatalf("n=%d ci=%d lo=%q, want %q", n, ci, lo, distinct[ci-1].Key)
+			}
+			if hasHi && !bytes.Equal(hi, distinct[ci].Key) {
+				t.Fatalf("n=%d ci=%d hi=%q, want %q", n, ci, hi, distinct[ci].Key)
+			}
+
+			// Verify exact lo0 bisimulation against lowerBoundHead4 across all single-slot unsorted corruptions k < ci-1,
+			// and verify StepSegregatedChildFence rejects whenever lo0 < ci-1 and heads[lo0+1] != loP (or when tie probe visits k).
+			if ci >= 2 {
+				bs := branchStart(cfg)
+				heads := page[bs : bs+head4Size*n]
+				loP := getHead4At(heads, ci-1)
+				hiP := ^uint32(0)
+				if ci < n {
+					hiP = getHead4At(heads, ci)
+				}
+				for k := 0; k < ci-1; k++ {
+					rot := bytes.Clone(page)
+					le.PutUint32(rot[bs+head4Size*k:], loP)
+					rotHeads := rot[bs : bs+head4Size*n]
+					loAtPrev, sawLoTie, loopOK := segbScanHead4Pivots(rotHeads, n, ci, loP, hiP)
+					if !loopOK {
+						t.Fatalf("n=%d ci=%d k=%d: unexpected segbScanHead4Pivots failure", n, ci, k)
+					}
+					gotLo0 := segbLowerBoundLoP(rotHeads, ci, loP, hiP, loAtPrev, sawLoTie)
+					wantLo0 := lowerBoundHead4(rotHeads, loP)
+					if gotLo0 != wantLo0 {
+						t.Fatalf("n=%d ci=%d k=%d: segbLowerBoundLoP=%d != lowerBoundHead4=%d", n, ci, k, gotLo0, wantLo0)
+					}
+					_, _, _, _, _, rerr := StepSegregatedChildFence(cfg, rot, ci, nil, false, nil, false)
+					if wantLo0 < ci-1 && getHead4At(rotHeads, wantLo0+1) != loP && !errors.Is(rerr, ErrStructure) {
+						t.Fatalf("n=%d ci=%d unsorted k=%d: lo0=%d with non-tie next slot accepted: err=%v", n, ci, k, wantLo0, rerr)
+					}
+				}
+			}
+		}
+
+		// 2. Tied head4 separators (exercising sawLoTie and loP == hiP paths).
+		tied := make([]Sep, n)
+		for i := 0; i < n; i++ {
+			tied[i] = Sep{
+				Key: []byte{'p', 'f', 'x', 'T', 'I', 'E', '0', byte('a' + i)},
+				Ptr: UnitID(50 + i),
+			}
+		}
+		tPage := make([]byte, cfg.PageSize)
+		if sb.Build(cfg, tPage, tied, 1) != n {
+			t.Fatalf("Build tied n=%d failed", n)
+		}
+		for ci := 0; ci <= n; ci++ {
+			_, _, _, _, disarm, err := StepSegregatedChildFence(cfg, tPage, ci, nil, false, nil, false)
+			if err != nil || disarm {
+				t.Fatalf("n=%d ci=%d valid tied failed: disarm=%v err=%v", n, ci, disarm, err)
+			}
+		}
+	}
+
+	// 3. Exhaustive 4-symbol combinator across n = 1..7 (all 4^n arbitrary sorted/unsorted/tied arrays):
+	// whenever segbScanHead4Pivots accepts and heads[ci-1] == loP (and heads[ci] == hiP when ci < n),
+	// segbLowerBoundLoP must equal lowerBoundHead4(heads, loP) identically.
+	for n := 1; n <= 7; n++ {
+		total := 1 << (2 * n)
+		heads := make([]byte, head4Size*n)
+		for mask := 0; mask < total; mask++ {
+			for i := 0; i < n; i++ {
+				v := uint32((mask >> (2 * i)) & 3)
+				le.PutUint32(heads[head4Size*i:], v)
+			}
+			for ci := 1; ci <= n; ci++ {
+				loP := getHead4At(heads, ci-1)
+				hiP := ^uint32(0)
+				if ci < n {
+					hiP = getHead4At(heads, ci)
+				}
+				loAtPrev, sawLoTie, ok := segbScanHead4Pivots(heads, n, ci, loP, hiP)
+				if !ok {
+					continue
+				}
+				got := segbLowerBoundLoP(heads, ci, loP, hiP, loAtPrev, sawLoTie)
+				want := lowerBoundHead4(heads, loP)
+				if got != want {
+					t.Fatalf("exhaustive n=%d mask=%#x ci=%d loP=%d hiP=%d: got=%d want=%d (loAtPrev=%d sawLoTie=%v)", n, mask, ci, loP, hiP, got, want, loAtPrev, sawLoTie)
+				}
+			}
+		}
+	}
+}
+
+func TestLeafExtentWalksValidateWholeRestartPayloadBeforeDispatch(t *testing.T) {
+	cfg := &Config{PageSize: 4096, GroupTarget: 4, InlineT: 32}
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	it := cfg.inlineT()
+	longKey := append(bytes.Repeat([]byte("k"), it), "overflow-tail"...)
+	ke := KeyExtentRef{Page: 555, Len: uint32(len(longKey))}
+	ve := ExtentRef{Page: 777, Len: 512}
+
+	// 1. LeafSegregated: restart entry with entryKeyExt|entryValExt whose [voff, bound)
+	// holds 14 bytes (>= keyExtSize=12, != keyExtSize+valExtSize=28) must not invoke
+	// keyExt or mutate page in RemapExtents before rejecting with errSegEntry.
+	var seg LeafSegregated
+	segPage := make([]byte, cfg.PageSize)
+	if seg.Build(cfg, segPage, []Entry{{Key: longKey, KeyExt: &ke, ValExt: &ve}}) != 1 {
+		t.Fatal("LeafSegregated.Build failed")
+	}
+	// Positive control.
+	var posKE int
+	if err := seg.ExtentRefs(cfg, segPage, func(KeyExtentRef) { posKE++ }, func(ExtentRef) {}); err != nil || posKE != 1 {
+		t.Fatalf("LeafSegregated positive control=(%d, %v)", posKE, err)
+	}
+	_, _, lim, _, _, ok := segLeafTable(cfg, segPage)
+	if !ok {
+		t.Fatal("segLeafTable failed")
+	}
+	off0 := int(le.Uint16(segPage[lim : lim+2]))
+	badSeg := bytes.Clone(segPage)
+	// Shrink [voff, lim) from 28 bytes to 14 bytes (moving forged ke to lim-14).
+	forgedVOff := lim - 14
+	putKeyExt(badSeg[forgedVOff:], ke)
+	le.PutUint16(badSeg[off0+3:off0+5], uint16(forgedVOff))
+	le.PutUint16(badSeg[8:10], uint16(forgedVOff)) // keep vbase consistent with header guard
+	snapSeg := bytes.Clone(badSeg)
+	called := 0
+	if err := seg.ExtentRefs(cfg, badSeg, func(KeyExtentRef) { called++ }, func(ExtentRef) { called++ }); !errors.Is(err, ErrStructure) || called != 0 {
+		t.Fatalf("LeafSegregated.ExtentRefs=(err=%v, called=%d), want (ErrStructure, 0)", err, called)
+	}
+	if n, err := seg.RemapExtents(cfg, badSeg, func(id UnitID) (UnitID, bool) { return id + 100, true }); !errors.Is(err, ErrStructure) || n != 0 {
+		t.Fatalf("LeafSegregated.RemapExtents=(%d, %v), want (0, ErrStructure)", n, err)
+	}
+	if !bytes.Equal(badSeg, snapSeg) {
+		t.Fatal("LeafSegregated.RemapExtents mutated page before rejecting malformed entryValExt bound")
+	}
+
+	// 2. LeafInterleaved: restart entry with entryKeyExt whose trailing value/valExt overruns lim
+	// must not invoke keyExt or mutate page in RemapExtents before rejecting with errIvlEntry.
+	var ivl LeafInterleaved
+	for _, withValExt := range []bool{false, true} {
+		ivlPage := make([]byte, cfg.PageSize)
+		e := Entry{Key: longKey, KeyExt: &ke, Val: []byte("inline-val")}
+		if withValExt {
+			e.Val = nil
+			e.ValExt = &ve
+		}
+		if ivl.Build(cfg, ivlPage, []Entry{e}) != 1 {
+			t.Fatal("LeafInterleaved.Build failed")
+		}
+		posKE, posVE := 0, 0
+		if err := ivl.ExtentRefs(cfg, ivlPage, func(KeyExtentRef) { posKE++ }, func(ExtentRef) { posVE++ }); err != nil || posKE != 1 || (withValExt && posVE != 1) {
+			t.Fatalf("LeafInterleaved(withValExt=%v) positive control=(%d, %d, %v)", withValExt, posKE, posVE, err)
+		}
+		cs := cfg.contentStart()
+		badIvl := bytes.Clone(ivlPage)
+		if withValExt {
+			// Shrink DataEnd so off==cs and pos+keyExtSize <= de hold (room for 14 bytes after key),
+			// while pos+keyExtSize+valExtSize > de fails!
+			le.PutUint16(badIvl[6:8], uint16(cs+7+it+14))
+		} else {
+			// Inflate inline vl past DataEnd after keyExt.
+			remAfterKE := pageDataEnd(ivlPage) - (cs + 7 + it + keyExtSize)
+			le.PutUint32(badIvl[cs+3:cs+7], uint32(remAfterKE+1))
+		}
+		snapIvl := bytes.Clone(badIvl)
+		called = 0
+		if err := ivl.ExtentRefs(cfg, badIvl, func(KeyExtentRef) { called++ }, func(ExtentRef) { called++ }); !errors.Is(err, ErrStructure) || called != 0 {
+			t.Fatalf("LeafInterleaved(withValExt=%v).ExtentRefs=(err=%v, called=%d), want (ErrStructure, 0)", withValExt, err, called)
+		}
+		if n, err := ivl.RemapExtents(cfg, badIvl, func(id UnitID) (UnitID, bool) { return id + 100, true }); !errors.Is(err, ErrStructure) || n != 0 {
+			t.Fatalf("LeafInterleaved(withValExt=%v).RemapExtents=(%d, %v), want (0, ErrStructure)", withValExt, n, err)
+		}
+		if !bytes.Equal(badIvl, snapIvl) {
+			t.Fatalf("LeafInterleaved(withValExt=%v).RemapExtents mutated page before rejecting overrun vl", withValExt)
+		}
+	}
+
+	// 3. LeafSegregated key/value region aliasing (VOff rotted into [cs, de) below VBase)
+	// must be rejected without dispatching bogus refs or overwriting key headers.
+	aliasPage := make([]byte, cfg.PageSize)
+	if seg.Build(cfg, aliasPage, []Entry{
+		{Key: []byte("k0001"), ValExt: &ExtentRef{Page: 601, Len: 256}},
+		{Key: []byte("k0002"), Val: []byte("inline-v2")},
+	}) != 2 {
+		t.Fatal("LeafSegregated 2-entry Build failed")
+	}
+	_, _, aliasLim, _, _, _ := segLeafTable(cfg, aliasPage)
+	aliasOff0 := int(le.Uint16(aliasPage[aliasLim : aliasLim+2]))
+	aliasKL0 := int(le.Uint16(aliasPage[aliasOff0+1 : aliasOff0+3]))
+	delta1Off := aliasOff0 + 5 + aliasKL0
+	cs := cfg.contentStart()
+	le.PutUint16(aliasPage[aliasOff0+3:aliasOff0+5], uint16(cs))
+	le.PutUint16(aliasPage[delta1Off+5:delta1Off+7], uint16(cs+valExtSize))
+	snapAlias := bytes.Clone(aliasPage)
+	called = 0
+	if err := seg.ExtentRefs(cfg, aliasPage, func(KeyExtentRef) { called++ }, func(ExtentRef) { called++ }); !errors.Is(err, ErrStructure) || called != 0 {
+		t.Fatalf("LeafSegregated aliased VOff ExtentRefs=(err=%v, called=%d), want (ErrStructure, 0)", err, called)
+	}
+	if n, err := seg.RemapExtents(cfg, aliasPage, func(id UnitID) (UnitID, bool) { return id + 1, true }); !errors.Is(err, ErrStructure) || n != 0 {
+		t.Fatalf("LeafSegregated aliased VOff RemapExtents=(%d, %v), want (0, ErrStructure)", n, err)
+	}
+	if !bytes.Equal(aliasPage, snapAlias) {
+		t.Fatal("LeafSegregated.RemapExtents overwrote key region on aliased VOff < VBase")
+	}
+
+	// 4. Duplicate/non-contiguous restart group offsets on both leaf layouts:
+	// Build [G0 ValExt, G1 inline] (so G0=[cs, mid), G1=[mid, de)), then forge nR=3, cnt=3, extCnt=2
+	// with table [G0@cs, G0@cs, G1@mid]: even final expectOff==de, total==cnt, seen==extCnt all match,
+	// so ONLY per-group off==expectOff catches the backward jump at j=1!
+	cfgG1 := &Config{PageSize: 4096, GroupTarget: 1, InlineT: 32}
+	twoGroup := []Entry{
+		{Key: []byte("g0"), ValExt: &ExtentRef{Page: 801, Len: 128}},
+		{Key: []byte("g1"), Val: []byte("inline-tail")},
+	}
+	ivlDup := make([]byte, cfgG1.PageSize)
+	if ivl.Build(cfgG1, ivlDup, twoGroup) != 2 {
+		t.Fatal("ivl 2-group Build failed")
+	}
+	ce1 := cfgG1.contentEnd()
+	g0Rec := le.Uint32(ivlDup[ce1-restartSize*1:])
+	g1Rec := le.Uint32(ivlDup[ce1-restartSize*2:])
+	le.PutUint16(ivlDup[2:4], 3)   // Count = 3
+	le.PutUint16(ivlDup[4:6], 3)   // nR = 3
+	le.PutUint16(ivlDup[10:12], 2) // extCnt = 2
+	le.PutUint32(ivlDup[ce1-restartSize*1:], g0Rec)
+	le.PutUint32(ivlDup[ce1-restartSize*2:], g0Rec) // j=1 jumps backward to G0!
+	le.PutUint32(ivlDup[ce1-restartSize*3:], g1Rec) // j=2 resumes at mid and finishes at de!
+	if err := ivl.ExtentRefs(cfgG1, ivlDup, func(KeyExtentRef) {}, func(ExtentRef) {}); !errors.Is(err, ErrStructure) {
+		t.Fatalf("LeafInterleaved duplicate restart offset accepted: %v", err)
+	}
+	if n, err := ivl.RemapExtents(cfgG1, bytes.Clone(ivlDup), func(id UnitID) (UnitID, bool) { return id + 1, true }); !errors.Is(err, ErrStructure) || n != 0 {
+		t.Fatalf("LeafInterleaved duplicate restart RemapExtents=(%d, %v), want (0, ErrStructure)", n, err)
+	}
+
+	// Build [G0("a0", ValExt), G1("b1", empty), G2("c2", 8B)] so p==0 and voff(G1)==voff(G2)==segDupLim-8;
+	// forging nR=4, cnt=4 with meta [r0, r1, r1, r2] shifts newLim to segDupLim-8 == voff(G1) == voff(G2),
+	// balancing VOff, expectOff==de, total==4==cnt, and seen==1==extCnt unless j=2 enforces off==expectOff!
+	segDup := make([]byte, cfgG1.PageSize)
+	if seg.Build(cfgG1, segDup, []Entry{
+		{Key: []byte("a0"), ValExt: &ExtentRef{Page: 801, Len: 128}},
+		{Key: []byte("b1"), Val: nil},
+		{Key: []byte("c2"), Val: make([]byte, restartSize+head4Size)},
+	}) != 3 {
+		t.Fatal("seg 3-group Build failed")
+	}
+	_, _, segDupLim, _, _, _ := segLeafTable(cfgG1, segDup)
+	r0 := le.Uint32(segDup[segDupLim+restartSize*0:])
+	r1 := le.Uint32(segDup[segDupLim+restartSize*1:])
+	r2 := le.Uint32(segDup[segDupLim+restartSize*2:])
+	le.PutUint16(segDup[2:4], 4) // Count = 4
+	le.PutUint16(segDup[4:6], 4) // nR = 4
+	newLim := segDupLim - (restartSize + head4Size)
+	le.PutUint32(segDup[newLim+restartSize*0:], r0)
+	le.PutUint32(segDup[newLim+restartSize*1:], r1)
+	le.PutUint32(segDup[newLim+restartSize*2:], r1) // j=2 repeats G1!
+	le.PutUint32(segDup[newLim+restartSize*3:], r2) // j=3 resumes G2 and finishes at de!
+	if err := seg.ExtentRefs(cfgG1, segDup, func(KeyExtentRef) {}, func(ExtentRef) {}); !errors.Is(err, ErrStructure) {
+		t.Fatalf("LeafSegregated duplicate restart offset accepted: %v", err)
+	}
+	if n, err := seg.RemapExtents(cfgG1, bytes.Clone(segDup), func(id UnitID) (UnitID, bool) { return id + 1, true }); !errors.Is(err, ErrStructure) || n != 0 {
+		t.Fatalf("LeafSegregated duplicate restart RemapExtents=(%d, %v), want (0, ErrStructure)", n, err)
+	}
+}

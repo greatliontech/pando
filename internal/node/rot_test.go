@@ -60,6 +60,7 @@ func readEverything(c *Config, page, side []byte) {
 		}
 		w.ExtentRefs(c, page, func(KeyExtentRef) {}, func(ExtentRef) {})
 		w.RemapExtents(c, cappedPage(page), func(id UnitID) (UnitID, bool) { return id + 1, true })
+		HasMarkedSeps(c, page)
 	case PageBranchPlain, PageBranchSegBase, PageBranchSegBuffer:
 		var b branch = BranchPlain{}
 		switch TypeOf(page) {
@@ -81,10 +82,14 @@ func readEverything(c *Config, page, side []byte) {
 		}
 		b.DecodeAll(c, page, &kb, sinkS)
 		b.Children(c, page, func(UnitID) {})
+		b.AppendChildren(c, page, nil)
+		HasMarkedSeps(c, page)
 		b.SepExtentRefs(c, page, func(KeyExtentRef) {})
 		b.RemapSepExtents(c, cappedPage(page), func(id UnitID) (UnitID, bool) { return id + 1, true })
 		if TypeOf(page) == PageBranchSegBuffer {
 			bb := BranchBuffered{}
+			bb.VerifyQuiescent(c, page, false)
+			bb.VerifyQuiescent(c, page, true)
 			n, _ := bb.BufferCount(c, page)
 			for _, i := range []int{0, 1, n - 1, 9} {
 				bb.BufferAt(c, page, i)
@@ -101,6 +106,7 @@ func readEverything(c *Config, page, side []byte) {
 			bb.MergedRun(c, page, nil, &sc, nil)
 		}
 	case PageBufferSidecar:
+		HasMarkedSeps(c, page)
 		SidecarCount(c, page)
 		SidecarNext(page)
 		for _, k := range probes {

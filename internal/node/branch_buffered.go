@@ -61,14 +61,16 @@ func (l BranchBuffered) DecodeAll(c *Config, page []byte, kb *[]byte, sink func(
 // window or run table outside its region, a message outside its
 // run, a fence band longer than its block, an index past the run.
 const (
-	errBufShort  StructError = "type 0x5 page: short page"
-	errBufWindow StructError = "type 0x5 page: buffer window outside the content"
-	errBufRun    StructError = "type 0x5 page: message run outside its window"
-	errBufFence  StructError = "type 0x5 page: fence band longer than its block"
-	errBufIndex  StructError = "type 0x5 page: message index past the run"
-	errSideShort StructError = "type 0x7 page: short page"
-	errSideRun   StructError = "type 0x7 page: message run outside its window"
-	errSideIndex StructError = "type 0x7 page: message index past the run"
+	errBufShort             StructError = "type 0x5 page: short page"
+	errBufWindow            StructError = "type 0x5 page: buffer window outside the content"
+	errBufRun               StructError = "type 0x5 page: message run outside its window"
+	errBufFence             StructError = "type 0x5 page: fence band longer than its block"
+	errBufIndex             StructError = "type 0x5 page: message index past the run"
+	errSubtreeBufferedChild StructError = "type 0x5 page: buffered child under quiescent parent"
+	errHiddenBuffer         StructError = "type 0x5 page: quiescent branch carries buffered state"
+	errSideShort            StructError = "type 0x7 page: short page"
+	errSideRun              StructError = "type 0x7 page: message run outside its window"
+	errSideIndex            StructError = "type 0x7 page: message index past the run"
 )
 
 // SetChild overwrites separator idx's child pointer in place (-1 names
@@ -839,6 +841,63 @@ func (l BranchBuffered) BufferCount(c *Config, page []byte) (int, error) {
 		return 0, err
 	}
 	return runCount(page, g.hi), nil
+}
+
+// VerifyQuiescent checks in a single flat pass that a buffered branch page on
+// a quiescent read or cursor descent (and, when child is true, beneath a
+// quiescent parent) has well-formed trailer geometry and carries neither a
+// linked sidecar nor any in-page message (nor FlagSubtreeBuffered when child
+// is true). Foreign page types return nil.
+func (l BranchBuffered) VerifyQuiescent(c *Config, page []byte, child bool) error {
+	if !owns(page, l.Type()) {
+		return nil
+	}
+	if child && subtreeBuffered(page) {
+		return errSubtreeBufferedChild
+	}
+	if len(page) < c.PageSize {
+		return errBufShort
+	}
+	flags := page[1]
+	n := pageCount(page)
+	p := pagePrefix(page)
+	if n < 2 && p != 0 {
+		return errBufWindow
+	}
+	ce := c.contentEnd()
+	dirBase := branchStart(c)
+	hb := dirBase + 2*(n+1)
+	ptrBase := ce - p - 8*n
+	if hb > ptrBase {
+		return errBufWindow
+	}
+	rawEnd := int(le.Uint16(page[dirBase+2*n:]))
+	lo := hb + (rawEnd &^ ovfMark)
+	if rawEnd&ovfMark != 0 || lo > ptrBase || pageDataEnd(page) != lo {
+		return errBufWindow
+	}
+	hi := ptrBase
+	if flags&flagBufferFence != 0 {
+		hi -= fenceBlock
+	}
+	isLinked := flags&flagBufferSidecar != 0
+	if isLinked {
+		hi -= 8
+	}
+	if hi-4 < lo {
+		if isLinked {
+			return errBufWindow
+		}
+		return nil
+	}
+	cnt := int(le.Uint16(page[hi-4:]))
+	if 4+2*cnt > hi-lo {
+		return errBufRun
+	}
+	if isLinked || cnt > 0 {
+		return errHiddenBuffer
+	}
+	return nil
 }
 
 // AppendMessage buffers m; false means the buffer is full (or the page
