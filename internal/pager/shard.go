@@ -29,14 +29,16 @@ type Shard struct {
 	committedHW node.UnitID
 	fsize       int64
 
-	dirty    map[node.UnitID][]byte
-	exempt   map[node.UnitID]struct{}
-	extHeads []node.UnitID
-	retired  []node.UnitID
-	slab     [][]byte
-	allocs   []batchAlloc
-	allocAt  map[node.UnitID]int // page id -> index into allocs
-	saved    int                 // allocs length at the last savepoint (0 = none)
+	dirty     map[node.UnitID][]byte
+	dirtyMin  node.UnitID
+	dirtyMax  node.UnitID
+	exempt    map[node.UnitID]struct{}
+	extHeads  []node.UnitID
+	retired   []node.UnitID
+	discarded []node.UnitID // physical shard allocations retired by RollbackTo; never unwound by outer savepoints
+	allocs    []batchAlloc
+	allocAt   map[node.UnitID]int // page id -> index into allocs
+	saved     int                 // allocs length at the last savepoint (0 = none)
 }
 
 // allocMu guards the pager state shards share: the high-water mark,
@@ -59,6 +61,7 @@ func (p *Pager) NewShard() *Shard {
 		s.p = p
 		s.committedHW = node.UnitID(p.meta.HighWater)
 		s.fsize = p.fileSize
+		s.dirtyMin, s.dirtyMax = 0, 0
 		s.saved = 0
 		return s
 	}
@@ -83,70 +86,83 @@ func (p *Pager) allocSpanBuf(n int) (node.UnitID, []byte) {
 	return id, p.finishSlab(n, raw)
 }
 
-func (p *Pager) returnShardSlabs(bs [][]byte) {
-	if len(bs) == 0 {
+func (p *Pager) returnShardSlab(b []byte) {
+	if len(b) == 0 {
 		return
 	}
 	p.allocMu.Lock()
-	for _, b := range bs {
-		p.putSlab(b)
+	p.putSlab(b)
+	p.allocMu.Unlock()
+}
+
+func (p *Pager) returnShardAllocs(as []batchAlloc) {
+	if len(as) == 0 {
+		return
+	}
+	p.allocMu.Lock()
+	for _, a := range as {
+		if a.slab != nil {
+			p.putSlab(a.slab)
+		}
 	}
 	p.allocMu.Unlock()
 }
 
 func (s *Shard) rawRun(first node.UnitID, n int) []byte {
-	return s.p.rawRunFor(s.dirty, s.committedHW, s.fsize, first, n)
+	return s.p.rawRunFor(s.dirty, s.dirtyMin, s.dirtyMax, s.committedHW, s.fsize, first, n)
 }
 
 // Readable reports whether n consecutive units starting at first lie
 // inside this shard's batch-local or committed readable bounds.
 func (s *Shard) Readable(first node.UnitID, n int) bool {
-	return s.p.readableFor(s.dirty, s.exempt, s.committedHW, s.fsize, first, n)
+	return s.p.readableFor(s.dirty, s.dirtyMin, s.dirtyMax, s.exempt, s.committedHW, s.fsize, first, n)
 }
 
 // Run mirrors Pager.Run over shard state: the dirty slice's exact
 // frame length resolves batch-local frames O(1).
 func (s *Shard) Run(first node.UnitID, n int) []byte {
-	return s.p.runFor(s.dirty, s.exempt, s.committedHW, s.fsize, first, n)
+	return s.p.runFor(s.dirty, s.dirtyMin, s.dirtyMax, s.exempt, s.committedHW, s.fsize, first, n)
 }
 
 // Frame returns the verified (and, when encrypted, decrypted) n-unit frame
 // starting at first.
 func (s *Shard) Frame(first node.UnitID, n int) ([]byte, error) {
-	return s.p.frameFor(s.dirty, s.exempt, s.committedHW, s.fsize, first, n)
+	return s.p.frameFor(s.dirty, s.dirtyMin, s.dirtyMax, s.exempt, s.committedHW, s.fsize, first, n)
 }
 
 // FrameTrackVerified returns the verified (and, when encrypted, decrypted)
 // n-unit frame starting at first, plus freshlyVerified=true iff this call
 // itself computed and passed the unencrypted committed trailing XXH3-64 digest.
 func (s *Shard) FrameTrackVerified(first node.UnitID, n int) ([]byte, bool, error) {
-	return s.p.frameForTrack(s.dirty, s.exempt, s.committedHW, s.fsize, first, n)
+	return s.p.frameForTrack(s.dirty, s.dirtyMin, s.dirtyMax, s.exempt, s.committedHW, s.fsize, first, n)
 }
 
 // ReadJudged copies and re-verifies (or directly decrypts and authenticates)
 // frame first+n into dst, bypassing read and plaintext caches.
 func (s *Shard) ReadJudged(dst []byte, first node.UnitID, n int) ([]byte, error) {
-	return s.p.readJudgedFor(s.dirty, s.exempt, s.committedHW, s.fsize, dst, first, n)
+	return s.p.readJudgedFor(s.dirty, s.dirtyMin, s.dirtyMax, s.exempt, s.committedHW, s.fsize, dst, first, n)
 }
 
 // ExtentBody returns the verified (and, when encrypted, decrypted) follower
 // payload of overflow run head for length bytes.
 func (s *Shard) ExtentBody(head node.UnitID, hb []byte, length uint64) ([]byte, error) {
-	return s.p.extentBodyFor(s.dirty, s.exempt, s.committedHW, s.fsize, head, hb, length)
+	return s.p.extentBodyFor(s.dirty, s.dirtyMin, s.dirtyMax, s.exempt, s.committedHW, s.fsize, head, hb, length)
 }
 
 // ExtentBodyJudged copies and re-verifies (or directly decrypts and
 // authenticates) the follower payload of overflow run head into dst,
 // bypassing read and plaintext caches.
 func (s *Shard) ExtentBodyJudged(dst []byte, head node.UnitID, hb []byte, length uint64) ([]byte, error) {
-	return s.p.extentBodyJudgedFor(s.dirty, s.exempt, s.committedHW, s.fsize, dst, head, hb, length)
+	return s.p.extentBodyJudgedFor(s.dirty, s.dirtyMin, s.dirtyMax, s.exempt, s.committedHW, s.fsize, dst, head, hb, length)
 }
 
 // RunVerified reports whether head's extent run digest is already verified in
 // this shard's dirty set or the parent pager's committed verification set.
 func (s *Shard) RunVerified(head node.UnitID) bool {
-	if _, ok := s.dirty[head]; ok {
-		return true
+	if len(s.dirty) > 0 && head >= s.dirtyMin && head <= s.dirtyMax {
+		if _, ok := s.dirty[head]; ok {
+			return true
+		}
 	}
 	return s.p.runVerified.has(head)
 }
@@ -163,7 +179,7 @@ func (s *Shard) MarkRunVerified(head node.UnitID) {}
 // its watermark because that is the floor for fresh units (the
 // pager's Writable records the measurement).
 func (s *Shard) Writable(id node.UnitID, n int) []byte {
-	if n <= 0 {
+	if n <= 0 || len(s.allocAt) == 0 || id < s.dirtyMin || id > s.dirtyMax {
 		return nil
 	}
 	i, ok := s.allocAt[id]
@@ -184,11 +200,31 @@ func (s *Shard) MaxAllocEpoch(first node.UnitID, n int) uint8 {
 	if n <= 0 || len(s.allocAt) == 0 {
 		return 0
 	}
+	if n == 1 {
+		if first < s.dirtyMin || first > s.dirtyMax {
+			return 0
+		}
+		idx, ok := s.allocAt[first]
+		if !ok {
+			return 0
+		}
+		if idx >= s.saved {
+			return 2
+		}
+		return 1
+	}
 	rem, last := clampUnitSpan(first, n)
+	if last < s.dirtyMin || first > s.dirtyMax {
+		return 0
+	}
 	var maxEp uint8
 	if rem <= uint64(len(s.allocAt)) {
 		for i := uint64(0); i < rem; i++ {
-			idx, ok := s.allocAt[first+node.UnitID(i)]
+			id := first + node.UnitID(i)
+			if id < s.dirtyMin || id > s.dirtyMax {
+				continue
+			}
+			idx, ok := s.allocAt[id]
 			if !ok {
 				continue
 			}
@@ -217,6 +253,19 @@ func (s *Shard) MaxAllocEpoch(first node.UnitID, n int) uint8 {
 // extent-body slicing.
 func (s *Shard) register(id node.UnitID, n, frame int, buf []byte) []byte {
 	capEnd := n * UnitSize
+	if n > 0 {
+		last := id + node.UnitID(n-1)
+		if len(s.dirty) == 0 {
+			s.dirtyMin, s.dirtyMax = id, last
+		} else {
+			if id < s.dirtyMin {
+				s.dirtyMin = id
+			}
+			if last > s.dirtyMax {
+				s.dirtyMax = last
+			}
+		}
+	}
 	for i := 0; i < n; i++ {
 		pid := id + node.UnitID(i)
 		end := i * UnitSize
@@ -226,8 +275,7 @@ func (s *Shard) register(id node.UnitID, n, frame int, buf []byte) []byte {
 		s.dirty[pid] = buf[i*UnitSize : end : capEnd]
 		s.allocAt[pid] = len(s.allocs)
 	}
-	s.slab = append(s.slab, buf)
-	s.allocs = append(s.allocs, batchAlloc{first: id, n: n, frame: frame})
+	s.allocs = append(s.allocs, batchAlloc{first: id, n: n, frame: frame, slab: buf})
 	return buf
 }
 
@@ -264,17 +312,19 @@ func (s *Shard) AllocExtent(contentLen uint64) (node.UnitID, []byte, []byte) {
 // Shadow copies and re-verifies (or directly decrypts and authenticates)
 // frame id into a fresh shard frame, bypassing read and plaintext caches.
 func (s *Shard) Shadow(id node.UnitID, n int) (node.UnitID, []byte, error) {
-	if b, ok := s.dirty[id]; ok {
-		if exemptOverlaps(s.exempt, id, n) {
-			return 0, nil, s.p.errExemptFrame("shadow", id, n)
+	if len(s.dirty) > 0 && id >= s.dirtyMin && id <= s.dirtyMax {
+		if b, ok := s.dirty[id]; ok {
+			if exemptOverlaps(s.exempt, id, n) {
+				return 0, nil, s.p.errExemptFrame("shadow", id, n)
+			}
+			d := sliceDirty(b, n)
+			if d == nil {
+				return 0, nil, errUnreadable("shadow", id, n)
+			}
+			nid, buf := s.AllocFrames(1, n)
+			copy(buf, d)
+			return nid, buf, nil
 		}
-		d := sliceDirty(b, n)
-		if d == nil {
-			return 0, nil, errUnreadable("shadow", id, n)
-		}
-		nid, buf := s.AllocFrames(1, n)
-		copy(buf, d)
-		return nid, buf, nil
 	}
 	raw := s.rawRun(id, n)
 	if raw == nil {
@@ -285,7 +335,7 @@ func (s *Shard) Shadow(id node.UnitID, n int) (node.UnitID, []byte, error) {
 	s.p.allocMu.Unlock()
 	buf := s.p.finishSlab(n, rawSlab)
 	if _, err := readJudgedCommitted(s.p, buf, raw, id, n); err != nil {
-		s.p.returnShardSlabs([][]byte{buf})
+		s.p.returnShardSlab(buf)
 		return 0, nil, err
 	}
 	s.p.allocMu.Lock()
@@ -312,8 +362,9 @@ type ShardSavepoint struct {
 	allocLen int
 	retLen   int
 	extLen   int
-	slabLen  int
 	prevSave int
+	dirtyMin node.UnitID
+	dirtyMax node.UnitID
 }
 
 // Save opens a savepoint: earlier shard allocations freeze.
@@ -327,7 +378,8 @@ func (s *Shard) Save() ShardSavepoint {
 func (s *Shard) SaveInto(sp *ShardSavepoint) {
 	*sp = ShardSavepoint{
 		allocLen: len(s.allocs), retLen: len(s.retired),
-		extLen: len(s.extHeads), slabLen: len(s.slab), prevSave: s.saved,
+		extLen: len(s.extHeads), prevSave: s.saved,
+		dirtyMin: s.dirtyMin, dirtyMax: s.dirtyMax,
 	}
 	s.saved = len(s.allocs)
 }
@@ -343,26 +395,28 @@ func (s *Shard) RollbackTo(sp ShardSavepoint) {
 			delete(s.dirty, id)
 			delete(s.exempt, id)
 			delete(s.allocAt, id)
-			s.retired = append(s.retired, id)
+			s.discarded = append(s.discarded, id)
 		}
 	}
-	s.p.returnShardSlabs(s.slab[sp.slabLen:])
-	clear(s.slab[sp.slabLen:])
+	s.p.returnShardAllocs(s.allocs[sp.allocLen:])
+	clear(s.allocs[sp.allocLen:])
 	s.allocs = s.allocs[:sp.allocLen]
-	s.slab = s.slab[:sp.slabLen]
 	s.extHeads = s.extHeads[:sp.extLen]
 	s.saved = sp.prevSave
+	s.dirtyMin = sp.dirtyMin
+	s.dirtyMax = sp.dirtyMax
 }
 
 // Fold merges the shard into the pager's open batch. Leader-only,
 // after every worker of the batch has joined; ids are disjoint across
-// shards, so the merges cannot conflict. Folded units then answer the
-// parent's Writable by the serial path's encodings: a fresh one (at
-// or above the watermark) is writable, a reused one is not recorded
-// among the parent's reused ids and shadows instead — conservative,
-// and never reached, since no writer touches a folded page after the
-// fold (the leader writes only its own registry pages).
+// shards, so the merges cannot conflict. Folded units answer the
+// parent's Writable and MaxAllocEpoch in the active post-savepoint
+// epoch: fresh units sit at or above p.frozen, and reused units below
+// p.frozen enter p.sinceReused.
 func (p *Pager) Fold(s *Shard) {
+	if len(s.dirty) > 0 {
+		p.noteDirtyRange(s.dirtyMin, s.dirtyMax, len(p.dirty) == 0)
+	}
 	for id, b := range s.dirty {
 		p.dirty[id] = b
 	}
@@ -371,21 +425,21 @@ func (p *Pager) Fold(s *Shard) {
 	}
 	p.extHeads = append(p.extHeads, s.extHeads...)
 	p.retired = append(p.retired, s.retired...)
-	p.slab = append(p.slab, s.slab...)
+	p.retired = append(p.retired, s.discarded...)
 	if p.checksums && len(s.allocs) > 0 {
 		p.verifyMu.Lock()
-		for i := 0; i < len(s.allocs); i++ {
-			a := s.allocs[i]
-			for j := 0; j < a.n; j++ {
-				pid := a.first + node.UnitID(j)
-				p.pageVerified.clearUnit(pid)
-				p.runVerified.clearUnit(pid)
-			}
-		}
+		p.clearVerifiedAllocsLocked(s.allocs)
 		p.verifyMu.Unlock()
 	}
 	for i := 0; i < len(s.allocs); i++ {
 		a := s.allocs[i]
+		if a.first < p.frozen {
+			for j := 0; j < a.n; j++ {
+				if pid := a.first + node.UnitID(j); pid < p.frozen {
+					p.sinceReused[pid] = struct{}{}
+				}
+			}
+		}
 		// Shard allocations belong to the same publishing batch; this
 		// fold is the ONLY recorder for a shard run's units — a run a
 		// rollback discarded never folds, so its retired units carry
@@ -399,11 +453,12 @@ func (p *Pager) Fold(s *Shard) {
 	clear(s.dirty)
 	clear(s.exempt)
 	clear(s.allocAt)
-	clear(s.slab)
-	s.slab = s.slab[:0]
+	clear(s.allocs)
 	s.allocs = s.allocs[:0]
 	s.extHeads = s.extHeads[:0]
 	s.retired = s.retired[:0]
+	s.discarded = s.discarded[:0]
+	s.dirtyMin, s.dirtyMax = 0, 0
 	s.saved = 0
 	s.p = nil
 	if len(p.shardPool) < 64 {

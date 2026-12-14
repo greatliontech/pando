@@ -71,7 +71,7 @@ func BenchmarkPlainCache(b *testing.B) {
 		b.ReportAllocs()
 		b.ResetTimer()
 		for i := 0; b.Loop(); i++ {
-			got := pc.get(node.UnitID(2+(i&255)), 1, false)
+			got := pc.getFrame(node.UnitID(2+(i&255)), 1)
 			if len(got) != UnitSize {
 				b.Fatalf("len(got) = %d, want %d", len(got), UnitSize)
 			}
@@ -82,7 +82,7 @@ func BenchmarkPlainCache(b *testing.B) {
 		b.ReportAllocs()
 		b.ResetTimer()
 		for i := 0; b.Loop(); i++ {
-			if got := pc.get(node.UnitID(10_000+(i&255)), 1, false); got != nil {
+			if got := pc.getFrame(node.UnitID(10_000+(i&255)), 1); got != nil {
 				b.Fatalf("unexpected hit: len=%d", len(got))
 			}
 		}
@@ -98,13 +98,9 @@ func BenchmarkPlainCache(b *testing.B) {
 		b.ReportAllocs()
 		b.ResetTimer()
 		for i := 0; b.Loop(); i++ {
-			got := evPC.put(nil, 0, ids[1024+(i&1023)], 1, false, payload)
+			got := evPC.put(nil, 0, ids[(1024+i)&2047], 1, false, payload)
 			if len(got) != UnitSize {
 				b.Fatalf("len(got) = %d, want %d", len(got), UnitSize)
-			}
-			// Also cycle lower half so entries continuously evict and re-insert.
-			if i&1023 == 1023 {
-				ids[0], ids[1024] = ids[1024], ids[0]
 			}
 		}
 	})
@@ -115,12 +111,13 @@ func BenchmarkPlainCache(b *testing.B) {
 		b.ReportAllocs()
 		b.ResetTimer()
 		b.RunParallel(func(pb *testing.PB) {
+			i := int(seq.Add(17))
 			for pb.Next() {
-				idx := int(seq.Add(1) & 255)
-				got := pc.get(node.UnitID(2+idx), 1, false)
+				got := pc.getFrame(node.UnitID(2+(i&255)), 1)
 				if len(got) != UnitSize {
 					b.Fatalf("len(got) = %d, want %d", len(got), UnitSize)
 				}
+				i++
 			}
 		})
 	})

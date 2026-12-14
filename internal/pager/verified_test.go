@@ -17,6 +17,7 @@ import (
 	"github.com/greatliontech/pando/internal/file"
 	"github.com/greatliontech/pando/internal/node"
 	"github.com/zeebo/xxh3"
+	"pgregory.net/rapid"
 )
 
 func TestVerifiedSetChunkBoundariesAndConcurrency(t *testing.T) {
@@ -1274,9 +1275,9 @@ func TestExtentVerifiedAndPlainCacheMultiUnitStraddleInvalidation(t *testing.T) 
 		// Invalidating ONLY crossHead+1 (in shard sh1 != sh0, where sh1 is empty -> hitMask == 0!)
 		// MUST evict (crossHead, 2, false) from shard sh0 and drop multiCount back to 0!
 		pc.invalidateDirty(map[node.UnitID][]byte{crossHead + 1: nil})
-		if pc.get(crossHead, 2, false) != nil || pc.shards[sh0].multiCount.Load() != 0 {
+		if pc.getFrame(crossHead, 2) != nil || pc.shards[sh0].multiCount.Load() != 0 {
 			t.Fatalf("cross-shard straddle invalidation failed: got=%v multiCount=%d",
-				pc.get(crossHead, 2, false), pc.shards[sh0].multiCount.Load())
+				pc.getFrame(crossHead, 2), pc.shards[sh0].multiCount.Load())
 		}
 		// Replacement of 2-unit entry with 1-unit entry at same id must also decrement multiCount to 0.
 		pc.put(nil, 0, crossHead, 2, true, make([]byte, 2*UnitSize))
@@ -1324,7 +1325,7 @@ func TestExtentVerifiedAndPlainCacheMultiUnitStraddleInvalidation(t *testing.T) 
 		}
 		var hExtAuth [file.AEADOverhead]byte
 		copy(hExtAuth[:], hbDec[node.ExtentBodyAuthOff:node.ExtentBodyAuthOff+file.AEADOverhead])
-		if p.plainCache.get(u8, 2, false) == nil || p.plainCache.getAuth(hExt+1, 2, true, hExtAuth) == nil {
+		if p.plainCache.getFrame(u8, 2) == nil || p.plainCache.getBody(hExt+1, 2, hExtAuth[:]) == nil {
 			t.Fatal("expected multi-unit frame and overflow body in plainCache")
 		}
 
@@ -1350,10 +1351,10 @@ func TestExtentVerifiedAndPlainCacheMultiUnitStraddleInvalidation(t *testing.T) 
 			t.Fatal(err)
 		}
 
-		if p.plainCache.get(u8, 2, false) != nil {
+		if p.plainCache.getFrame(u8, 2) != nil {
 			t.Fatal("stale 8 KiB frame (u8, 2, false) survived interior unit u8+1 reuse")
 		}
-		if p.plainCache.getAuth(hExt+1, 2, true, hExtAuth) != nil {
+		if p.plainCache.getBody(hExt+1, 2, hExtAuth[:]) != nil {
 			t.Fatal("stale 2-follower overflow body (hExt+1, 2, true) survived tail follower hExt+2 reuse")
 		}
 		for i := range p.plainCache.shards {
@@ -1453,17 +1454,18 @@ func TestWriteSeqFenceMidBatchRepopulationAndFailedWritebackCleanup(t *testing.T
 		if got := pEnc.plainCache.put(pEnc, eSeq0, 32, 2, true, payload); !bytes.Equal(got, payload) {
 			t.Fatal("plainCache.put with stale seq did not return caller buffer")
 		}
-		if pEnc.plainCache.get(30, 2, false) != nil || pEnc.plainCache.get(32, 2, true) != nil || pEnc.PlainCacheEntries() != 0 {
+		var zeroAuth [file.AEADOverhead]byte
+		if pEnc.plainCache.getFrame(30, 2) != nil || pEnc.plainCache.getBody(32, 2, zeroAuth[:]) != nil || pEnc.PlainCacheEntries() != 0 {
 			t.Fatal("plainCache.put cached entry under odd or stale writeSeq")
 		}
 		pEnc.endMapWrite()
 		eEven2 := pEnc.writeSeq.Load()
 		pEnc.plainCache.put(pEnc, eSeq0, 30, 2, false, payload)
-		if pEnc.plainCache.get(30, 2, false) != nil {
+		if pEnc.plainCache.getFrame(30, 2) != nil {
 			t.Fatal("plainCache.put cached entry under stale even writeSeq")
 		}
 		pEnc.plainCache.put(pEnc, eEven2, 30, 2, false, payload)
-		if pEnc.plainCache.get(30, 2, false) == nil {
+		if pEnc.plainCache.getFrame(30, 2) == nil {
 			t.Fatal("plainCache.put rejected current quiescent writeSeq")
 		}
 	})
@@ -1755,17 +1757,17 @@ func TestPlainCacheVerifyMuFenceAndFailedWindowCloseParity(t *testing.T) {
 		// Once uShard0Dirty has been unlinked from shard 0, invalidateDirty is guaranteed
 		// to have completed its pre-lock scan (observing hitMask bit 2 == 0) and is parked
 		// on shard 1's mutex strictly before reaching shard 2.
-		for pc.get(uShard0Dirty, 1, false) != nil {
+		for pc.getFrame(uShard0Dirty, 1) != nil {
 			runtime.Gosched()
 		}
 		pc.put(nil, 0, uTarget, 1, false, []byte("late-single"))
 		pc.shards[midShard].mu.Unlock()
 		<-done
 
-		if got := pc.get(uTarget, 1, false); got != nil {
+		if got := pc.getFrame(uTarget, 1); got != nil {
 			t.Fatalf("invalidateDirty skipped single-unit dirty key due to stale pre-lock hitMask: %q", got)
 		}
-		if got := pc.get(uTargetMulti, 2, false); got == nil {
+		if got := pc.getFrame(uTargetMulti, 2); got == nil {
 			t.Fatal("non-overlapping multi-unit entry was unexpectedly evicted")
 		}
 	})
@@ -2092,7 +2094,7 @@ func TestPlainCacheVerifyMuFenceAndFailedWindowCloseParity(t *testing.T) {
 		var auth1, auth2 [file.AEADOverhead]byte
 		copy(auth1[:], hb1Dec[node.ExtentBodyAuthOff:node.ExtentBodyAuthOff+file.AEADOverhead])
 		copy(auth2[:], hb2Dec[node.ExtentBodyAuthOff:node.ExtentBodyAuthOff+file.AEADOverhead])
-		if p.plainCache.getAuth(h1+1, 1, true, auth1) == nil || p.plainCache.getAuth(h2+1, 2, true, auth2) == nil {
+		if p.plainCache.getBody(h1+1, 1, auth1[:]) == nil || p.plainCache.getBody(h2+1, 2, auth2[:]) == nil {
 			t.Fatal("expected 1-follower and 2-follower overflow bodies cached in plainCache")
 		}
 
@@ -2193,10 +2195,10 @@ func TestPlainCacheVerifyMuFenceAndFailedWindowCloseParity(t *testing.T) {
 		}
 
 		// Both (hh1+1, 1, true) and (hh2+1, 2, true) MUST be evicted from plainCache on head-only reuse!
-		if p2.plainCache.getAuth(hh1+1, 1, true, p2Auth1) != nil {
+		if p2.plainCache.getBody(hh1+1, 1, p2Auth1[:]) != nil {
 			t.Fatal("1-follower overflow body survived head-only unit reuse in plainCache")
 		}
-		if p2.plainCache.getAuth(hh2+1, 2, true, p2Auth2) != nil {
+		if p2.plainCache.getBody(hh2+1, 2, p2Auth2[:]) != nil {
 			t.Fatal("2-follower overflow body survived head-only unit reuse in plainCache")
 		}
 		for i := range p2.plainCache.shards {
@@ -2232,10 +2234,11 @@ func TestPlainCacheVerifyMuFenceAndFailedWindowCloseParity(t *testing.T) {
 		pc.putAuth(nil, 0, cols[1], 1, true, customAuth, []byte("newer-head-body"))
 		// Unlinking cols[0] clones the prefix node cols[1].
 		pc.invalidateDirty(map[node.UnitID][]byte{cols[0]: nil})
-		if got := pc.getAuth(cols[1], 1, true, customAuth); !bytes.Equal(got, []byte("newer-head-body")) {
+		if got := pc.getBody(cols[1], 1, customAuth[:]); !bytes.Equal(got, []byte("newer-head-body")) {
 			t.Fatalf("prefix-cloned node lost auth binding: got %q", got)
 		}
-		if got := pc.get(cols[1], 1, true); got != nil {
+		var zeroBodyAuth [file.AEADOverhead]byte
+		if got := pc.getBody(cols[1], 1, zeroBodyAuth[:]); got != nil {
 			t.Fatalf("prefix-cloned node matched zero auth: %q", got)
 		}
 
@@ -2334,18 +2337,22 @@ func TestPlainCacheVerifyMuFenceAndFailedWindowCloseParity(t *testing.T) {
 		}
 
 		// (e) 32-bit uint32 truncation guards on plainCache and encrypted AEAD readers (64-bit int platforms).
+		pc.put(nil, 0, cols[0], 1, false, []byte("live-1u-frame"))
+		if pc.getFrame(cols[0], 1) == nil {
+			t.Fatal("expected live 1-unit frame cached in cols[0]")
+		}
 		for _, outOfBoundsUnits := range []int{-1, 0, plainCacheMaxUnits + 1} {
-			if pc.get(cols[1], outOfBoundsUnits, true) != nil || pc.getAuth(cols[1], outOfBoundsUnits, true, customAuth) != nil || pc.getBody(cols[1], outOfBoundsUnits, customAuth[:]) != nil {
+			if pc.getFrame(cols[0], outOfBoundsUnits) != nil || pc.getBody(cols[1], outOfBoundsUnits, customAuth[:]) != nil {
 				t.Fatalf("plainCache accepted out-of-bounds units=%d", outOfBoundsUnits)
 			}
 		}
 		if bits.UintSize == 64 {
 			wrap1 := (1 << (bits.UintSize - 32)) + 1 // uint32(wrap1) == 1
-			if pc.getAuth(cols[1], wrap1, true, customAuth) != nil || pc.getBody(cols[1], wrap1, customAuth[:]) != nil {
+			if pc.getFrame(cols[0], wrap1) != nil || pc.getBody(cols[1], wrap1, customAuth[:]) != nil {
 				t.Fatalf("plainCache truncated 64-bit units=%d to 1 and matched 1-unit entry", wrap1)
 			}
 			pc.put(nil, 0, 777, wrap1, false, make([]byte, UnitSize))
-			if pc.get(777, 1, false) != nil || pc.get(777, wrap1, false) != nil {
+			if pc.getFrame(777, 1) != nil || pc.getFrame(777, wrap1) != nil {
 				t.Fatal("plainCache.put cached out-of-range 64-bit unit count")
 			}
 
@@ -2362,6 +2369,688 @@ func TestPlainCacheVerifyMuFenceAndFailedWindowCloseParity(t *testing.T) {
 			}
 			if _, err := readExtentBodyJudgedCommitted(p, nil, rawExt, hb1Dec, h1, wrap1, len1); !errors.Is(err, node.ErrExtentRunDigest) {
 				t.Fatalf("readExtentBodyJudgedCommitted with followers=(1<<32)+1 = %v, want ErrExtentRunDigest", err)
+			}
+		}
+	})
+}
+
+func TestDirtyBoundsAndRangeClearInvariants(t *testing.T) {
+	t.Run("dirty-bounds-savepoint-shard-fold", func(t *testing.T) {
+		p, err := openOrCreate("", Options{
+			MaxSize:   1 << 24,
+			Checksums: true,
+			Windows:   WindowsOff,
+			VFS:       newFastMemVFS(1 << 24),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer p.Close()
+
+		// Seed 8 committed 1-unit frames [2..9] and retire [3, 8] across an anchor so reuse yields non-monotonic IDs.
+		var ids [8]node.UnitID
+		for i := range ids {
+			id, buf := p.AllocFrames(1, 1)
+			clear(buf)
+			buf[0] = node.PageLeafInterleaved
+			buf[8] = byte(i + 1)
+			ids[i] = id
+		}
+		if err := p.Commit(ids[0]); err != nil {
+			t.Fatal(err)
+		}
+		if p.dirtyMin != 0 || p.dirtyMax != 0 || p.MaxAllocEpoch(ids[0], 1) != 0 || p.Writable(ids[0], 1) != nil {
+			t.Fatalf("post-Commit dirty bounds not reset: min=%d max=%d", p.dirtyMin, p.dirtyMax)
+		}
+
+		p.Retire(ids[1], ids[6], ids[7]) // units 3, 8, and 9
+		anchorID, abuf := p.AllocFrames(1, 1)
+		clear(abuf)
+		abuf[0] = node.PageLeafInterleaved
+		if err := p.Commit(anchorID); err != nil {
+			t.Fatal(err)
+		}
+
+		spEmpty := p.Save()
+		uLow, bLow := p.AllocFrames(1, 1) // reuses unit 3
+		clear(bLow)
+		bLow[0] = node.PageLeafInterleaved
+		if uLow != ids[1] || p.dirtyMin != uLow || p.dirtyMax != uLow {
+			t.Fatalf("after first reuse uLow=%d: min=%d max=%d", uLow, p.dirtyMin, p.dirtyMax)
+		}
+		if p.MaxAllocEpoch(ids[0], 1) != 0 || p.MaxAllocEpoch(ids[7], 1) != 0 || p.MaxAllocEpoch(uLow, 1) != 2 {
+			t.Fatalf("unexpected MaxAllocEpoch around single dirty unit %d", uLow)
+		}
+		if p.MaxAllocEpoch(ids[0], 3) != 2 || p.MaxAllocEpoch(ids[2], 4) != 0 {
+			t.Fatalf("unexpected multi-unit MaxAllocEpoch around %d", uLow)
+		}
+
+		spOne := p.Save() // freezes uLow (epoch 1)
+		if p.MaxAllocEpoch(uLow, 1) != 1 || p.Writable(uLow, 1) != nil {
+			t.Fatalf("frozen uLow epoch=%d writable=%v", p.MaxAllocEpoch(uLow, 1), p.Writable(uLow, 1) != nil)
+		}
+		uHigh, bHigh := p.AllocFrames(1, 1) // reuses unit 8
+		clear(bHigh)
+		bHigh[0] = node.PageLeafInterleaved
+		uFresh, bFresh := p.AllocFrames(2, 1) // fresh [11, 12]
+		clear(bFresh)
+		bFresh[0] = node.PageLeafInterleaved
+		bFresh[UnitSize] = node.PageLeafInterleaved
+		if p.dirtyMin != uLow || p.dirtyMax != uFresh+1 {
+			t.Fatalf("expanded dirty bounds = [%d, %d], want [%d, %d]", p.dirtyMin, p.dirtyMax, uLow, uFresh+1)
+		}
+		if p.MaxAllocEpoch(ids[0], 10) != 2 || p.MaxAllocEpoch(uLow, 2) != 1 || p.Writable(uHigh, 1) == nil {
+			t.Fatal("MaxAllocEpoch / Writable mismatch across mixed frozen + active span")
+		}
+
+		// Roll back to spOne: dirty bounds must shrink back to [uLow, uLow], and uLow (allocated after spEmpty)
+		// must return to active epoch 2 (Writable != nil)!
+		p.RollbackTo(spOne)
+		if p.dirtyMin != uLow || p.dirtyMax != uLow || p.MaxAllocEpoch(uHigh, 1) != 0 || p.MaxAllocEpoch(uLow, 1) != 2 || p.Writable(uLow, 1) == nil {
+			t.Fatalf("post-RollbackTo(spOne) bounds=[%d,%d] ep(uHigh)=%d ep(uLow)=%d writable(uLow)=%v",
+				p.dirtyMin, p.dirtyMax, p.MaxAllocEpoch(uHigh, 1), p.MaxAllocEpoch(uLow, 1), p.Writable(uLow, 1) != nil)
+		}
+		// Nested savepoint check with two reused units: uLow frozen by spMid (epoch 1), uHigh active after spMid (epoch 2),
+		// and a third allocation after spTop rolled back -> uLow stays epoch 1 while uHigh returns to epoch 2!
+		spMid := p.Save()                     // freezes uLow
+		uHigh2, bHigh2 := p.AllocFrames(1, 1) // reuses unit 8
+		clear(bHigh2)
+		bHigh2[0] = node.PageLeafInterleaved
+		spTop := p.Save() // freezes uHigh2 too
+		uTop, bTop := p.AllocFrames(1, 1)
+		clear(bTop)
+		bTop[0] = node.PageLeafInterleaved
+		if p.MaxAllocEpoch(uLow, 1) != 1 || p.MaxAllocEpoch(uHigh2, 1) != 1 || p.MaxAllocEpoch(uTop, 1) != 2 {
+			t.Fatal("unexpected epochs before RollbackTo(spTop)")
+		}
+		p.RollbackTo(spTop)
+		if p.MaxAllocEpoch(uTop, 1) != 0 || p.MaxAllocEpoch(uLow, 1) != 1 || p.Writable(uLow, 1) != nil ||
+			p.MaxAllocEpoch(uHigh2, 1) != 2 || p.Writable(uHigh2, 1) == nil {
+			t.Fatalf("nested reused RollbackTo(spTop) split epoch: ep(uLow)=%d ep(uHigh2)=%d writable(uHigh2)=%v",
+				p.MaxAllocEpoch(uLow, 1), p.MaxAllocEpoch(uHigh2, 1), p.Writable(uHigh2, 1) != nil)
+		}
+		p.RollbackTo(spMid)
+		// Roll back to spEmpty: dirty bounds must reset to [0, 0].
+		p.RollbackTo(spEmpty)
+		if len(p.dirty) != 0 || p.dirtyMin != 0 || p.dirtyMax != 0 || p.MaxAllocEpoch(uLow, 1) != 0 {
+			t.Fatalf("post-RollbackTo(spEmpty) len=%d bounds=[%d,%d]", len(p.dirty), p.dirtyMin, p.dirtyMax)
+		}
+
+		// Also verify upward dirtyMin restoration on RollbackTo: allocate fresh (> ids[1]) before savepoint,
+		// then reuse lower unit ids[1] after savepoint (pulling dirtyMin down), then roll back!
+		p.freePool = p.freePool[:0]
+		p.poolLo, p.poolSorted, p.poolDirtyN, p.poolDeadN, p.poolMaxRun = 0, true, 0, 0, 0
+		uPreHigh, bPreHigh := p.allocFresh(1)
+		clear(bPreHigh)
+		bPreHigh[0] = node.PageLeafInterleaved
+		if p.dirtyMin != uPreHigh || p.dirtyMax != uPreHigh {
+			t.Fatalf("after allocFresh(%d): bounds=[%d,%d]", uPreHigh, p.dirtyMin, p.dirtyMax)
+		}
+		spUp := p.Save()
+		uPostLow, bPostLow := p.AllocFrames(1, 1) // reuses unit 3 < uPreHigh!
+		clear(bPostLow)
+		bPostLow[0] = node.PageLeafInterleaved
+		if uPostLow >= uPreHigh || p.dirtyMin != uPostLow || p.dirtyMax != uPreHigh {
+			t.Fatalf("after lower reuse uPostLow=%d: bounds=[%d,%d], want [%d,%d]",
+				uPostLow, p.dirtyMin, p.dirtyMax, uPostLow, uPreHigh)
+		}
+		p.RollbackTo(spUp)
+		if p.dirtyMin != uPreHigh || p.dirtyMax != uPreHigh || p.MaxAllocEpoch(uPostLow, 1) != 0 || p.MaxAllocEpoch(uPreHigh, 1) != 2 {
+			t.Fatalf("upward dirtyMin RollbackTo(spUp) failed: bounds=[%d,%d] ep(low)=%d ep(high)=%d",
+				p.dirtyMin, p.dirtyMax, p.MaxAllocEpoch(uPostLow, 1), p.MaxAllocEpoch(uPreHigh, 1))
+		}
+		p.RollbackTo(spEmpty)
+
+		// Exercise Shard dirty bounds, nested ShardSavepoint rollback (frozen pre-savepoint vs active post-pop), and Fold.
+		sh1 := p.NewShard()
+		shSP0 := sh1.Save()
+		s1pre, sb1pre := sh1.AllocFrames(1, 1)
+		clear(sb1pre)
+		sb1pre[0] = node.PageLeafInterleaved
+		shSP1 := sh1.Save() // freezes s1pre
+		s1a, sb1a := sh1.AllocFrames(1, 1)
+		clear(sb1a)
+		sb1a[0] = node.PageLeafInterleaved
+		sh1.Retire(ids[2])  // logical retirement inside shSP1 scope: must unwind when Rolling back shSP1!
+		shSP2 := sh1.Save() // freezes s1a as well
+		s1b, sb1b := sh1.AllocFrames(2, 1)
+		clear(sb1b)
+		if sh1.dirtyMin != min(s1pre, min(s1a, s1b)) || sh1.dirtyMax != max(max(s1pre, s1a), s1b+1) {
+			t.Fatalf("sh1 bounds=[%d,%d] after s1pre=%d s1a=%d s1b=%d+2", sh1.dirtyMin, sh1.dirtyMax, s1pre, s1a, s1b)
+		}
+		if sh1.MaxAllocEpoch(s1pre, 1) != 1 || sh1.MaxAllocEpoch(s1a, 1) != 1 || sh1.MaxAllocEpoch(s1b, 2) != 2 || sh1.MaxAllocEpoch(ids[0], 1) != 0 {
+			t.Fatal("Shard.MaxAllocEpoch mismatch before rollback")
+		}
+		sh1.RollbackTo(shSP2) // pops shSP2: s1b discarded, s1a returns to epoch 2, s1pre remains frozen at epoch 1!
+		wantMin1 := min(s1pre, s1a)
+		wantMax1 := max(s1pre, s1a)
+		if sh1.dirtyMin != wantMin1 || sh1.dirtyMax != wantMax1 || sh1.MaxAllocEpoch(s1b, 1) != 0 || sh1.MaxAllocEpoch(s1a, 1) != 2 || sh1.MaxAllocEpoch(s1pre, 1) != 1 {
+			t.Fatalf("sh1 post-RollbackTo(shSP2) bounds=[%d,%d] ep(s1pre)=%d ep(s1a)=%d",
+				sh1.dirtyMin, sh1.dirtyMax, sh1.MaxAllocEpoch(s1pre, 1), sh1.MaxAllocEpoch(s1a, 1))
+		}
+		sh1.RollbackTo(shSP1) // pops shSP1: s1a discarded, logical Retire(ids[2]) unwound, s1pre returns to epoch 2
+		if len(sh1.retired) != 0 || len(sh1.discarded) != 3 {
+			t.Fatalf("sh1 post-RollbackTo(shSP1) retired=%d (want 0) discarded=%d (want 3: s1b[2]+s1a[1])",
+				len(sh1.retired), len(sh1.discarded))
+		}
+		if sh1.dirtyMin != s1pre || sh1.dirtyMax != s1pre || sh1.MaxAllocEpoch(s1a, 1) != 0 || sh1.MaxAllocEpoch(s1pre, 1) != 2 {
+			t.Fatalf("sh1 post-RollbackTo(shSP1) bounds=[%d,%d] ep(s1pre)=%d",
+				sh1.dirtyMin, sh1.dirtyMax, sh1.MaxAllocEpoch(s1pre, 1))
+		}
+		sh1.RollbackTo(shSP0)
+		if len(sh1.dirty) != 0 || sh1.dirtyMin != 0 || sh1.dirtyMax != 0 || len(sh1.retired) != 0 || len(sh1.discarded) != 4 {
+			t.Fatalf("sh1 post-RollbackTo(shSP0) len=%d bounds=[%d,%d] retired=%d discarded=%d",
+				len(sh1.dirty), sh1.dirtyMin, sh1.dirtyMax, len(sh1.retired), len(sh1.discarded))
+		}
+		s1c, sb1c := sh1.AllocFrames(1, 1)
+		clear(sb1c)
+		sb1c[0] = node.PageLeafInterleaved
+
+		sh2 := p.NewShard()
+		s2a, sb2a := sh2.AllocFrames(3, 1)
+		clear(sb2a)
+		for k := 0; k < 3; k++ {
+			sb2a[k*UnitSize] = node.PageLeafInterleaved
+		}
+
+		p.Fold(sh2)
+		if p.dirtyMin != s2a || p.dirtyMax != s2a+2 {
+			t.Fatalf("after first Fold bounds=[%d,%d], want [%d,%d]", p.dirtyMin, p.dirtyMax, s2a, s2a+2)
+		}
+		p.Fold(sh1)
+		wantMin := min(s1c, s2a)
+		wantMax := max(s1c, s2a+2)
+		if p.dirtyMin != wantMin || p.dirtyMax != wantMax {
+			t.Fatalf("after second Fold bounds=[%d,%d], want [%d,%d]", p.dirtyMin, p.dirtyMax, wantMin, wantMax)
+		}
+		if s1c >= p.frozen {
+			t.Fatalf("expected sh1 allocation s1c=%d to reuse unit below p.frozen=%d", s1c, p.frozen)
+		}
+		if p.MaxAllocEpoch(s1c, 1) != 2 || p.Writable(s1c, 1) == nil || p.MaxAllocEpoch(s2a, 3) != 2 {
+			t.Fatalf("folded reused shard unit s1c=%d lost epoch 2 / writability: ep=%d writable=%v",
+				s1c, p.MaxAllocEpoch(s1c, 1), p.Writable(s1c, 1) != nil)
+		}
+		// Commit the folded batch (instead of only aborting!) to verify REQ-reclaim-conservation holds across
+		// nested Shard.RollbackTo compensation retirements (s1pre, s1a, s1b[0..1] all accounted in RPL, ids[2] NOT retired!).
+		if err := p.Commit(s2a); err != nil {
+			t.Fatalf("Commit after nested Shard.RollbackTo + Fold: %v", err)
+		}
+		// Live pages across commits so far:
+		// Commit 1 allocated 8 units [2..9]; Commit 2 retired 3 units (3,8,9 -> 5 live from Commit 1 + 1 anchorID = 6 live);
+		// Commit 3 (this commit) kept those 6 live + added s1c (1) + s2a (3) = 10 live units!
+		const wantLiveAfterFold = 10
+		gotAccounted := uint64(wantLiveAfterFold) + uint64(len(p.rpl)) + p.ListedUnits()
+		wantTotal := uint64(p.HighWater() - metaUnits)
+		if gotAccounted != wantTotal {
+			t.Fatalf("nested Shard.RollbackTo violated conservation: live(%d)+rplChain(%d)+listed(%d)=%d, want HighWater-2=%d",
+				wantLiveAfterFold, len(p.rpl), p.ListedUnits(), gotAccounted, wantTotal)
+		}
+		// Pop recycled shards from p.shardPool and verify dirty bounds & maps are clean.
+		for range 2 {
+			recycled := p.NewShard()
+			if len(recycled.dirty) != 0 || len(recycled.allocAt) != 0 || len(recycled.discarded) != 0 || recycled.dirtyMin != 0 || recycled.dirtyMax != 0 {
+				t.Fatalf("recycled Shard dirty state not clean: len=%d discarded=%d bounds=[%d,%d]",
+					len(recycled.dirty), len(recycled.discarded), recycled.dirtyMin, recycled.dirtyMax)
+			}
+			if recycled.MaxAllocEpoch(s1c, 1) != 0 || recycled.MaxAllocEpoch(s2a, 3) != 0 || recycled.Writable(s1c, 1) != nil {
+				t.Fatal("recycled Shard reported non-zero epoch or writable buffer for prior batch IDs")
+			}
+		}
+
+		// Paired ArmRelease + Abort vs ArmRelease + Commit check:
+		// retire a large tail run (>= 32 units > segReserveUnits), advance anchor so it's eligible,
+		// then verify ArmRelease() + Abort() clears releaseArmed so an unarmed Commit pulling the tail into freePool does NOT release it,
+		// whereas a subsequent explicit ArmRelease() + Commit() DOES lower HighWater!
+		tailRun, tailBuf := p.AllocFrames(32, 1)
+		clear(tailBuf)
+		for k := 0; k < 32; k++ {
+			tailBuf[k*UnitSize] = node.PageLeafInterleaved
+		}
+		if err := p.Commit(s2a); err != nil {
+			t.Fatal(err)
+		}
+		p.RetireRun(tailRun, 32)
+		if err := p.Commit(s2a); err != nil {
+			t.Fatal(err)
+		}
+		hwWithTail := p.HighWater()
+		relBefore := p.ReleasedUnits()
+		p.ArmRelease()
+		p.Abort()
+		if p.releaseArmed {
+			t.Fatal("Abort() failed to clear p.releaseArmed")
+		}
+		// Unarmed batch allocates 1 unit (pulling tailRun into freePool, leaving 31 tail units in freePool) and commits:
+		// must NOT lower HighWater or increment ReleasedUnits!
+		unarmed1, ub1 := p.AllocFrames(1, 1)
+		clear(ub1)
+		ub1[0] = node.PageLeafInterleaved
+		if err := p.Commit(s2a); err != nil {
+			t.Fatal(err)
+		}
+		if p.HighWater() != hwWithTail || p.ReleasedUnits() != relBefore {
+			t.Fatalf("unarmed Commit after ArmRelease+Abort released frontier: hw=%d (want %d) released=%d (want %d)",
+				p.HighWater(), hwWithTail, p.ReleasedUnits(), relBefore)
+		}
+		// Positive control: explicit ArmRelease() on next batch DOES lower HighWater!
+		p.Retire(unarmed1)
+		if err := p.Commit(s2a); err != nil {
+			t.Fatal(err)
+		}
+		pos1, pb1 := p.AllocFrames(1, 1)
+		clear(pb1)
+		pb1[0] = node.PageLeafInterleaved
+		_ = pos1
+		p.ArmRelease()
+		if err := p.Commit(s2a); err != nil {
+			t.Fatal(err)
+		}
+		if p.HighWater() >= hwWithTail || p.ReleasedUnits() <= relBefore {
+			t.Fatalf("explicit ArmRelease positive control did not lower HighWater: hw=%d (was %d) released=%d (was %d)",
+				p.HighWater(), hwWithTail, p.ReleasedUnits(), relBefore)
+		}
+	})
+
+	t.Run("range-clear-bitmap-and-extent-modes", func(t *testing.T) {
+		var fv frameVerified
+		// Multi-word (> 64 units) and cross-chunk (65536) clearRange coverage, plus multi-unit width class back-clearing.
+		for id := node.UnitID(10); id < 220; id++ {
+			fv.set(id, 1)
+		}
+		for id := node.UnitID(65520); id < 65560; id++ {
+			fv.set(id, 1)
+		}
+		fv.set(500, 4) // 16 KiB frame [500..503]
+		fv.set(504, 4) // 16 KiB frame [504..507]
+
+		fv.clearRange(20, 150) // clears [20..169] across 3 uint64 words
+		for id := node.UnitID(10); id < 220; id++ {
+			want := id < 20 || id >= 170
+			if got := fv.has(id, 1); got != want {
+				t.Fatalf("fv.has(%d, 1) = %v, want %v", id, got, want)
+			}
+		}
+		fv.clearRange(65530, 16) // clears [65530..65545] across chunk 0 -> chunk 1 seam
+		for id := node.UnitID(65520); id < 65560; id++ {
+			want := id < 65530 || id >= 65546
+			if got := fv.has(id, 1); got != want {
+				t.Fatalf("seam fv.has(%d, 1) = %v, want %v", id, got, want)
+			}
+		}
+		// Clearing interior unit 503 must clear [500..503] (4-unit frame at 500) while preserving [504..507]!
+		fv.clearRange(503, 1)
+		if fv.has(500, 4) || !fv.has(504, 4) {
+			t.Fatalf("4-unit interior clear: has(500,4)=%v has(504,4)=%v", fv.has(500, 4), fv.has(504, 4))
+		}
+		// Signed-int span overflow branch (n + int(back) < n when n == math.MaxInt and back > 0):
+		// must clear both [first-back, first) and [first, last] without disturbing < first-back!
+		fv.set(176, 16) // [176..191]: below lo = 205 - 15 = 190 -> survives!
+		fv.set(192, 16) // [192..207]: starts in [190, 205) -> cleared!
+		fv.set(256, 16) // [256..271]: starts in [205, last] -> cleared!
+		fv.clearRange(205, math.MaxInt)
+		if !fv.has(176, 16) || fv.has(192, 16) || fv.has(256, 16) {
+			t.Fatalf("math.MaxInt span-overflow clearRange: has(176,16)=%v has(192,16)=%v has(256,16)=%v",
+				fv.has(176, 16), fv.has(192, 16), fv.has(256, 16))
+		}
+
+		// extentVerified: cover hasAny fast-skip, small-map iteration branch, large-map probe-window branch, and >16-unit ev.large branch.
+		var ev extentVerified
+		if ev.hasAny.Load() {
+			t.Fatal("fresh extentVerified hasAny == true")
+		}
+		ev.clearRange(10, 5) // no-op when !hasAny
+
+		// Small-map mode (len(ev.spans) == 2 < 16 probe window):
+		ev.set(100, 4) // [100..103]
+		ev.set(200, 3) // [200..202]
+		ev.clearRange(103, 1)
+		if ev.has(100) || !ev.has(200) {
+			t.Fatalf("small-map follower clear: has(100)=%v has(200)=%v", ev.has(100), ev.has(200))
+		}
+
+		// Large-map probe-window mode (len(ev.spans) >= 24 > 16 probe window) + >16-unit ev.large head below loProbe!
+		ev.reset()
+		if ev.hasAny.Load() {
+			t.Fatal("reset extentVerified kept hasAny == true")
+		}
+		ev.set(10, 32) // [10..41] -> stored in ev.large; clearing unit 35 has loProbe = 20 > 10!
+		for h := node.UnitID(100); h < 300; h += 4 {
+			ev.set(h, 3) // 50 entries in ev.spans
+		}
+		ev.clearRange(35, 1)  // must hit ev.large loop (10 < loProbe=20, hEnd=41 >= 35)
+		ev.clearRange(142, 1) // follower of [140..142] -> must hit loProbe..last direct lookup while keeping 136 and 144!
+		if ev.has(10) {
+			t.Fatal("probe-window clearRange missed >16-unit ev.large extent [10..41] when clearing follower 35")
+		}
+		if ev.has(140) || !ev.has(136) || !ev.has(144) {
+			t.Fatalf("probe-window clearRange(142): has(140)=%v has(136)=%v has(144)=%v", ev.has(140), ev.has(136), ev.has(144))
+		}
+		// Exact 16-vs-17 loProbe boundary (loProbe = first - 15) + last == ^UnitID(0) probe-window termination:
+		ev.set(50, 16) // [50..65] (spans only): clearing tail unit 65 has loProbe = 50 -> hits probe loop at h=50!
+		ev.set(70, 17) // [70..86] (spans + large): clearing tail unit 86 has loProbe = 71 > 70 -> hits ev.large loop!
+		ev.clearRange(65, 1)
+		ev.clearRange(86, 1)
+		if ev.has(50) || ev.has(70) {
+			t.Fatalf("16-vs-17 tail follower clear failed: has(50)=%v has(70)=%v", ev.has(50), ev.has(70))
+		}
+		ev.clearRange(^node.UnitID(0)-2, 16) // enters probe-window loop with last == ^UnitID(0); must terminate cleanly!
+
+		// plainCache: putAuth rejects non-zero auth on !isBody so getFrame never aliases authenticated body tags.
+		rawPC := newPlainCache()
+		var nonZeroAuth [file.AEADOverhead]byte
+		nonZeroAuth[0] = 1
+		rawPC.putAuth(nil, 0, 55, 1, false, nonZeroAuth, []byte("bad-frame-auth"))
+		if rawPC.getFrame(55, 1) != nil || rawPC.getBody(55, 1, nonZeroAuth[:]) != nil || rawPC.shards[0].count.Load() != 0 {
+			t.Fatal("plainCache.putAuth cached !isBody entry with non-zero auth")
+		}
+		for i := range rawPC.shards {
+			if rawPC.shards[i].count.Load() != 0 {
+				t.Fatalf("plainCache shard %d count = %d after rejected !isBody putAuth", i, rawPC.shards[i].count.Load())
+			}
+		}
+	})
+}
+
+func TestPropPagerSavepointEpochAndWindowRollback(t *testing.T) {
+	type modelFrame struct {
+		first node.UnitID
+		units int
+		tag   byte
+	}
+	type modelSave struct {
+		sp       Savepoint
+		allocLen int
+		prevSave int
+		retLen   int
+	}
+
+	rapid.Check(t, func(rt *rapid.T) {
+		v := newMemVFSSized(8 << 20)
+		p, err := Create("", Options{
+			MaxSize:        8 << 20,
+			Checksums:      true,
+			Windows:        WindowsOn,
+			poisonRecycled: true,
+			VFS:            v,
+		})
+		if err != nil {
+			rt.Fatal(err)
+		}
+		defer p.Close()
+
+		committed := map[node.UnitID]modelFrame{}
+		var committedOrder []node.UnitID
+		var batch []modelFrame
+		var batchRetired []node.UnitID
+		var saves []modelSave
+		savedIdx := 0
+		var rootID node.UnitID
+		nextTag := byte(1)
+
+		initFrameBuf := func(buf []byte, units int, tag byte) {
+			clear(buf)
+			buf[0] = node.PageLeafInterleaved
+			buf[16] = tag
+			if units*UnitSize >= 64 {
+				buf[units*UnitSize-16] = tag ^ 0x5A
+			}
+		}
+
+		verifyBatchInvariants := func(step string) {
+			// Every batchAlloc must be either an open window (slab == nil) or a slab (!window && !open && slab != nil).
+			for i, a := range p.batchAllocs {
+				if a.window {
+					if !a.open || a.slab != nil {
+						rt.Fatalf("%s: batchAllocs[%d] invalid window state: window=%v open=%v slabNil=%v",
+							step, i, a.window, a.open, a.slab == nil)
+					}
+				} else if a.open || a.slab == nil {
+					rt.Fatalf("%s: batchAllocs[%d] invalid slab state: window=%v open=%v slabNil=%v",
+						step, i, a.window, a.open, a.slab == nil)
+				}
+			}
+			// Check exact ground-truth MaxAllocEpoch and Writable for every batch frame and committed frame.
+			batchUnitEpoch := map[node.UnitID]uint8{}
+			var minU, maxU node.UnitID
+			for idx, mf := range batch {
+				wantEp := uint8(2)
+				if idx < savedIdx {
+					wantEp = 1
+				}
+				for k := 0; k < mf.units; k++ {
+					u := mf.first + node.UnitID(k)
+					batchUnitEpoch[u] = wantEp
+					if len(batchUnitEpoch) == 1 {
+						minU, maxU = u, u
+					} else {
+						minU = min(minU, u)
+						maxU = max(maxU, u)
+					}
+				}
+				if got := p.MaxAllocEpoch(mf.first, mf.units); got != wantEp {
+					rt.Fatalf("%s: frame %d+%d MaxAllocEpoch=%d, want %d (savedIdx=%d idx=%d frozen=%d)",
+						step, mf.first, mf.units, got, wantEp, savedIdx, idx, p.frozen)
+				}
+				wb := p.Writable(mf.first, mf.units)
+				if (wb != nil) != (wantEp == 2) {
+					rt.Fatalf("%s: frame %d+%d Writable non-nil=%v, want %v (ep=%d)",
+						step, mf.first, mf.units, wb != nil, wantEp == 2, wantEp)
+				}
+			}
+			if len(batchUnitEpoch) == 0 {
+				if p.dirtyMin != 0 || p.dirtyMax != 0 {
+					rt.Fatalf("%s: empty dirty bounds=[%d,%d], want [0,0]", step, p.dirtyMin, p.dirtyMax)
+				}
+			} else if p.dirtyMin > minU || p.dirtyMax < maxU {
+				rt.Fatalf("%s: dirty bounds [%d,%d] fail to cover [%d,%d]",
+					step, p.dirtyMin, p.dirtyMax, minU, maxU)
+			}
+			for _, id := range committedOrder {
+				mf := committed[id]
+				var wantMax uint8
+				for k := 0; k < mf.units; k++ {
+					wantMax = max(wantMax, batchUnitEpoch[mf.first+node.UnitID(k)])
+				}
+				if got := p.MaxAllocEpoch(mf.first, mf.units); got != wantMax {
+					rt.Fatalf("%s: committed %d+%d MaxAllocEpoch=%d, want %d", step, mf.first, mf.units, got, wantMax)
+				}
+				if wantMax == 0 && p.Writable(mf.first, mf.units) != nil {
+					rt.Fatalf("%s: committed %d+%d unexpectedly Writable", step, mf.first, mf.units)
+				}
+			}
+		}
+
+		steps := rapid.IntRange(18, 45).Draw(rt, "steps")
+		for stepIdx := 0; stepIdx < steps; stepIdx++ {
+			op := rapid.IntRange(0, 7).Draw(rt, "op")
+			switch op {
+			case 0, 1: // AllocFrames or AllocWindowFrames on Pager
+				units := 1 << rapid.IntRange(0, 2).Draw(rt, "exp")
+				tag := nextTag
+				nextTag++
+				var id node.UnitID
+				var buf []byte
+				if op == 1 {
+					var ok bool
+					id, buf, ok = p.AllocWindowFrames(1, units)
+					if !ok {
+						id, buf = p.AllocFrames(1, units)
+					}
+				} else {
+					id, buf = p.AllocFrames(1, units)
+				}
+				initFrameBuf(buf, units, tag)
+				batch = append(batch, modelFrame{first: id, units: units, tag: tag})
+			case 2: // Savepoint push (up to depth 4)
+				if len(saves) < 4 {
+					var sp Savepoint
+					p.SaveInto(&sp)
+					saves = append(saves, modelSave{
+						sp:       sp,
+						allocLen: len(batch),
+						prevSave: savedIdx,
+						retLen:   len(batchRetired),
+					})
+					savedIdx = len(batch)
+				}
+			case 3: // Savepoint RollbackTo
+				if len(saves) > 0 {
+					top := saves[len(saves)-1]
+					saves = saves[:len(saves)-1]
+					p.RollbackTo(top.sp)
+					batch = batch[:top.allocLen]
+					savedIdx = top.prevSave
+					batchRetired = batchRetired[:top.retLen]
+				}
+			case 4: // Shard allocations + optional 1-or-2-level nested Shard save/rollback + Fold
+				if len(saves) == 0 {
+					sh := p.NewShard()
+					u1 := 1 << rapid.IntRange(0, 1).Draw(rt, "shExp1")
+					t1 := nextTag
+					nextTag++
+					id1, b1 := sh.AllocFrames(1, u1)
+					initFrameBuf(b1, u1, t1)
+					if rapid.Bool().Draw(rt, "shRollback") {
+						sspOuter := sh.Save()
+						_, bMid := sh.AllocFrames(1, 1)
+						initFrameBuf(bMid, 1, 0xDD)
+						if len(committedOrder) > 0 {
+							// Logical retire inside outer shard savepoint; must unwind if outer savepoint rolls back.
+							sh.Retire(committedOrder[0])
+						}
+						sspInner := sh.Save()
+						_, bDrop := sh.AllocFrames(1, 1)
+						initFrameBuf(bDrop, 1, 0xEE)
+						sh.RollbackTo(sspInner)
+						sh.RollbackTo(sspOuter)
+					}
+					p.Fold(sh)
+					batch = append(batch, modelFrame{first: id1, units: u1, tag: t1})
+				}
+			case 5: // Mutate an active (epoch-2) frame in place via Writable
+				if len(batch) > savedIdx {
+					idx := rapid.IntRange(savedIdx, len(batch)-1).Draw(rt, "mutIdx")
+					mf := &batch[idx]
+					wb := p.Writable(mf.first, mf.units)
+					if wb == nil {
+						rt.Fatalf("step %d: active frame %d+%d returned nil Writable", stepIdx, mf.first, mf.units)
+					}
+					mf.tag = nextTag
+					nextTag++
+					initFrameBuf(wb, mf.units, mf.tag)
+				}
+			case 6: // Retire one live committed frame not yet retired in this batch
+				if len(committedOrder) > 1 {
+					pick := rapid.IntRange(0, len(committedOrder)-1).Draw(rt, "retPick")
+					cand := committedOrder[pick]
+					already := false
+					for _, r := range batchRetired {
+						if r == cand {
+							already = true
+							break
+						}
+					}
+					if !already {
+						mf := committed[cand]
+						p.RetireRun(mf.first, mf.units)
+						batchRetired = append(batchRetired, cand)
+					}
+				}
+			case 7: // Commit (either clean, or injected Sync/WindowClose failure followed by RollbackTo or retry!)
+				if len(batch) == 0 {
+					continue
+				}
+				candRoot := batch[len(batch)-1].first
+				failMode := rapid.IntRange(0, 2).Draw(rt, "failMode")
+				if failMode == 1 {
+					v.failSyncs = 1
+					if err := p.Commit(candRoot); !errors.Is(err, errTransient) {
+						rt.Fatalf("step %d: expected errTransient on failSyncs, got %v", stepIdx, err)
+					}
+					if len(saves) > 0 && rapid.Bool().Draw(rt, "rollbackAfterFail") {
+						top := saves[len(saves)-1]
+						saves = saves[:len(saves)-1]
+						p.RollbackTo(top.sp)
+						batch = batch[:top.allocLen]
+						savedIdx = top.prevSave
+						batchRetired = batchRetired[:top.retLen]
+						break
+					}
+				} else if failMode == 2 && p.openWindows() > 0 {
+					v.failClose = 1
+					if err := p.Commit(candRoot); !errors.Is(err, errTransient) {
+						rt.Fatalf("step %d: expected errTransient on failClose, got %v", stepIdx, err)
+					}
+				}
+				if err := p.Commit(candRoot); err != nil {
+					rt.Fatalf("step %d: Commit(%d) failed: %v", stepIdx, candRoot, err)
+				}
+				if v.wroteAfterClose {
+					rt.Fatalf("step %d: wroteAfterClose tripped", stepIdx)
+				}
+				rootID = candRoot
+				for _, r := range batchRetired {
+					delete(committed, r)
+					for i, cid := range committedOrder {
+						if cid == r {
+							committedOrder = append(committedOrder[:i], committedOrder[i+1:]...)
+							break
+						}
+					}
+				}
+				for _, mf := range batch {
+					if _, exists := committed[mf.first]; !exists {
+						committedOrder = append(committedOrder, mf.first)
+					}
+					committed[mf.first] = mf
+				}
+				batch = batch[:0]
+				batchRetired = batchRetired[:0]
+				saves = saves[:0]
+				savedIdx = 0
+				// Verify exact REQ-reclaim-conservation after every Commit!
+				var liveUnits uint64
+				for _, mf := range committed {
+					liveUnits += uint64(mf.units)
+				}
+				if got, want := liveUnits+uint64(len(p.rpl))+p.ListedUnits(), uint64(p.HighWater()-metaUnits); got != want {
+					rt.Fatalf("step %d: unit conservation violated after Commit: live(%d)+rplChain(%d)+listed(%d)=%d, want HighWater-2=%d",
+						stepIdx, liveUnits, len(p.rpl), p.ListedUnits(), got, want)
+				}
+			}
+			verifyBatchInvariants(fmt.Sprintf("step-%d-op-%d", stepIdx, op))
+		}
+
+		if len(batch) > 0 {
+			candRoot := batch[len(batch)-1].first
+			if err := p.Commit(candRoot); err != nil {
+				rt.Fatalf("final Commit: %v", err)
+			}
+			rootID = candRoot
+			for _, r := range batchRetired {
+				delete(committed, r)
+			}
+			for _, mf := range batch {
+				committed[mf.first] = mf
+			}
+		}
+		if v.wroteAfterClose {
+			rt.Fatal("final wroteAfterClose tripped")
+		}
+		if rootID != 0 {
+			rp, err := Open("", Options{MaxSize: 8 << 20, Checksums: true, VFS: v.reboot()})
+			if err != nil {
+				rt.Fatalf("reboot Open: %v", err)
+			}
+			defer rp.Close()
+			for _, mf := range committed {
+				fr, err := rp.Frame(mf.first, mf.units)
+				if err != nil {
+					rt.Fatalf("reboot Frame(%d, %d): %v", mf.first, mf.units, err)
+				}
+				if fr[16] != mf.tag {
+					rt.Fatalf("reboot Frame(%d, %d)[16] = %#x, want %#x", mf.first, mf.units, fr[16], mf.tag)
+				}
 			}
 		}
 	})

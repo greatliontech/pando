@@ -78,7 +78,7 @@ func TestPlainCacheCollisionChainCompactionAndCrossKindInvalidation(t *testing.T
 				case <-stopReaders:
 					return
 				default:
-					if b := c.get(id, 1, false); b != nil {
+					if b := c.getFrame(id, 1); b != nil {
 						if len(b) != UnitSize || b[0] != want || b[UnitSize-1] != want {
 							t.Errorf("corrupted borrowed slice for %d: got %#x, want %#x", id, b[0], want)
 							return
@@ -91,15 +91,15 @@ func TestPlainCacheCollisionChainCompactionAndCrossKindInvalidation(t *testing.T
 
 	// Unlink middle node cols[1], then tail node cols[0], then new middle node cols[2], leaving cols[3].
 	c.invalidateDirty(map[node.UnitID][]byte{cols[1]: nil})
-	if c.get(cols[1], 1, false) != nil || c.get(cols[0], 1, false) == nil || c.get(cols[2], 1, false) == nil || c.get(cols[3], 1, false) == nil {
+	if c.getFrame(cols[1], 1) != nil || c.getFrame(cols[0], 1) == nil || c.getFrame(cols[2], 1) == nil || c.getFrame(cols[3], 1) == nil {
 		t.Fatal("middle-node unlink corrupted surviving collision-chain entries")
 	}
 	c.invalidateDirty(map[node.UnitID][]byte{cols[0]: nil})
-	if c.get(cols[0], 1, false) != nil || c.get(cols[2], 1, false) == nil || c.get(cols[3], 1, false) == nil {
+	if c.getFrame(cols[0], 1) != nil || c.getFrame(cols[2], 1) == nil || c.getFrame(cols[3], 1) == nil {
 		t.Fatal("tail-node unlink corrupted surviving collision-chain entries")
 	}
 	c.invalidateDirty(map[node.UnitID][]byte{cols[2]: nil})
-	if c.get(cols[2], 1, false) != nil || !bytes.Equal(c.get(cols[3], 1, false), payloads[3]) {
+	if c.getFrame(cols[2], 1) != nil || !bytes.Equal(c.getFrame(cols[3], 1), payloads[3]) {
 		t.Fatal("second unlink corrupted head entry")
 	}
 	stop()
@@ -108,9 +108,10 @@ func TestPlainCacheCollisionChainCompactionAndCrossKindInvalidation(t *testing.T
 	}
 
 	// 2a. Oversized (> 4 MiB == plainCacheShardCap) bypasses caching cleanly.
+	var zeroAuth [file.AEADOverhead]byte
 	huge := bytes.Repeat([]byte{0x7E}, plainCacheShardCap+UnitSize)
 	ret := c.put(nil, 0, cols[0], (plainCacheShardCap/UnitSize)+1, true, huge)
-	if !bytes.Equal(ret, huge) || c.get(cols[0], (plainCacheShardCap/UnitSize)+1, true) != nil {
+	if !bytes.Equal(ret, huge) || c.getBody(cols[0], (plainCacheShardCap/UnitSize)+1, zeroAuth[:]) != nil {
 		t.Fatal("oversized buffer (> plainCacheShardCap) was unexpectedly cached")
 	}
 
@@ -121,7 +122,7 @@ func TestPlainCacheCollisionChainCompactionAndCrossKindInvalidation(t *testing.T
 	sh5IDs := findShardUnits(5, 1030)
 	u0 := sh5IDs[0]
 	c.put(nil, 0, u0, 1, false, bytes.Repeat([]byte{0xA1}, UnitSize))
-	if c.get(u0, 1, true) != nil {
+	if c.getBody(u0, 1, zeroAuth[:]) != nil {
 		t.Fatal("mismatched isBody returned cached frame")
 	}
 	for i := 1; i <= 1023; i++ {
@@ -129,14 +130,14 @@ func TestPlainCacheCollisionChainCompactionAndCrossKindInvalidation(t *testing.T
 	}
 	// Replace u0 under lock with (units=1, isBody=true) via putNode path (cache.go:184-189).
 	c.put(nil, 0, u0, 1, true, bytes.Repeat([]byte{0xA2}, UnitSize))
-	if c.get(u0, 1, false) != nil || !bytes.Equal(c.get(u0, 1, true), bytes.Repeat([]byte{0xA2}, UnitSize)) {
+	if c.getFrame(u0, 1) != nil || !bytes.Equal(c.getBody(u0, 1, zeroAuth[:]), bytes.Repeat([]byte{0xA2}, UnitSize)) {
 		t.Fatal("kind replacement did not swap cached entry cleanly")
 	}
 	c.put(nil, 0, sh5IDs[1024], 1, false, make([]byte, UnitSize))
-	if got := c.get(u0, 1, true); !bytes.Equal(got, bytes.Repeat([]byte{0xA2}, UnitSize)) {
+	if got := c.getBody(u0, 1, zeroAuth[:]); !bytes.Equal(got, bytes.Repeat([]byte{0xA2}, UnitSize)) {
 		t.Fatal("stale ring item wrongly evicted re-inserted newer generation of u0")
 	}
-	if c.get(sh5IDs[1], 1, false) != nil {
+	if c.getFrame(sh5IDs[1], 1) != nil {
 		t.Fatal("oldest live entry sh5IDs[1] was not evicted at shard capacity")
 	}
 
@@ -154,7 +155,7 @@ func TestPlainCacheCollisionChainCompactionAndCrossKindInvalidation(t *testing.T
 	if head6 != 1 || len6 != 1025 || count6 != 1024 {
 		t.Fatalf("shard 6 ring shift compaction state = (head=%d len=%d count=%d), want (1, 1025, 1024)", head6, len6, count6)
 	}
-	if c.get(sh6IDs[1025], 1, false) != nil || c.get(sh6IDs[1026], 1, false) == nil || c.get(sh6IDs[2048], 1, false) == nil {
+	if c.getFrame(sh6IDs[1025], 1) != nil || c.getFrame(sh6IDs[1026], 1) == nil || c.getFrame(sh6IDs[2048], 1) == nil {
 		t.Fatal("shard 6 ring shift compaction broke FIFO survival order")
 	}
 
@@ -171,6 +172,34 @@ func TestPlainCacheCollisionChainCompactionAndCrossKindInvalidation(t *testing.T
 	sh7.mu.Unlock()
 	if head7 != 0 || len7 != 1 || count7 != 1 || bytes7 != plainCacheShardCap {
 		t.Fatalf("shard 7 full-drain ring reset failed: head=%d len=%d count=%d bytes=%d", head7, len7, count7, bytes7)
+	}
+
+	// 2e. Ring compaction arm 3: tombstone-dominated compaction when sh.bytes stays below plainCacheShardCap
+	// (active := len(sh.ring) - sh.head; active > max(2*live, 1024) in cache.go:248-262).
+	sh8IDs := findShardUnits(8, 1110)
+	for i := 0; i < 1100; i++ {
+		c.put(nil, 0, sh8IDs[i], 1, false, bytes.Repeat([]byte{byte(i)}, 64))
+	}
+	dead8 := make(map[node.UnitID][]byte, 1090)
+	for i := 10; i < 1100; i++ {
+		dead8[sh8IDs[i]] = nil
+	}
+	c.invalidateDirty(dead8) // unlinks 1090 nodes without advancing sh8.head (live=10, active=1100 > 1024)
+	c.put(nil, 0, sh8IDs[1100], 1, false, bytes.Repeat([]byte{0xEE}, 64))
+	sh8 := &c.shards[8]
+	sh8.mu.Lock()
+	head8, len8, count8 := sh8.head, len(sh8.ring), sh8.count.Load()
+	sh8.mu.Unlock()
+	if head8 != 0 || len8 != 11 || count8 != 11 {
+		t.Fatalf("shard 8 tombstone ring compaction = (head=%d len=%d count=%d), want (0, 11, 11)", head8, len8, count8)
+	}
+	for i := 0; i < 10; i++ {
+		if got := c.getFrame(sh8IDs[i], 1); len(got) != 64 || got[0] != byte(i) {
+			t.Fatalf("shard 8 live survivor %d lost after tombstone compaction", i)
+		}
+	}
+	if c.getFrame(sh8IDs[10], 1) != nil || len(c.getFrame(sh8IDs[1100], 1)) != 64 {
+		t.Fatal("shard 8 tombstone compaction misclassified dead vs newly inserted entry")
 	}
 
 	// 3. End-to-end encrypted Pager cross-kind invalidation (isBody=true <-> isBody=false)
@@ -203,7 +232,7 @@ func TestPlainCacheCollisionChainCompactionAndCrossKindInvalidation(t *testing.T
 	}
 	var extAuth [file.AEADOverhead]byte
 	copy(extAuth[:], hbRead[node.ExtentBodyAuthOff:node.ExtentBodyAuthOff+file.AEADOverhead])
-	if p.plainCache.getAuth(extHead+1, 3, true, extAuth) == nil {
+	if p.plainCache.getBody(extHead+1, 3, extAuth[:]) == nil {
 		t.Fatal("expected overflow body cached under (extHead+1, 3, isBody=true)")
 	}
 
@@ -228,7 +257,7 @@ func TestPlainCacheCollisionChainCompactionAndCrossKindInvalidation(t *testing.T
 	if err := p.Commit(reusedFrames); err != nil {
 		t.Fatal(err)
 	}
-	if p.plainCache.getAuth(extHead+1, 3, true, extAuth) != nil {
+	if p.plainCache.getBody(extHead+1, 3, extAuth[:]) != nil {
 		t.Fatal("stale isBody=true entry survived reallocation as node frames on Commit")
 	}
 	for i := 0; i < 4; i++ {
@@ -246,7 +275,7 @@ func TestPlainCacheCollisionChainCompactionAndCrossKindInvalidation(t *testing.T
 	if err := p.Commit(anchorRoot2); err != nil {
 		t.Fatal(err)
 	}
-	if p.plainCache.get(reusedFrames+1, 1, false) == nil {
+	if p.plainCache.getFrame(reusedFrames+1, 1) == nil {
 		t.Fatal("expected node frame cached before Shard reallocation")
 	}
 	sh := p.NewShard()
@@ -263,7 +292,7 @@ func TestPlainCacheCollisionChainCompactionAndCrossKindInvalidation(t *testing.T
 		t.Fatal(err)
 	}
 	for i := 0; i < 4; i++ {
-		if p.plainCache.get(reusedFrames+node.UnitID(i), 1, false) != nil {
+		if p.plainCache.getFrame(reusedFrames+node.UnitID(i), 1) != nil {
 			t.Fatalf("stale isBody=false frame %d survived Shard.Fold AllocExtent reuse", i)
 		}
 	}
@@ -444,7 +473,7 @@ func TestPagerPwriteCoalescingAndMidCommitFailure(t *testing.T) {
 		if _, err := p.Frame(g1, 1); err != nil {
 			t.Fatal(err)
 		}
-		if p.plainCache.get(g1, 1, false) == nil {
+		if p.plainCache.getFrame(g1, 1) == nil {
 			t.Fatal("expected g1 in plainCache")
 		}
 		p.Retire(g1)
@@ -493,12 +522,17 @@ func TestPagerPwriteCoalescingAndMidCommitFailure(t *testing.T) {
 		if gotDelta := p.WrittenBytes() - wbBefore; gotDelta != wantDelta {
 			t.Fatalf("WrittenBytes delta on 4th-Pwrite failure = %d, want %d", gotDelta, wantDelta)
 		}
-		if p.plainCache.get(g1, 1, false) != nil {
+		if p.plainCache.getFrame(g1, 1) != nil {
 			t.Fatal("defer plainCache.invalidateDirty did not run on failed encrypted Commit")
 		}
 		for i, b := range p.headPlain {
 			if b != 0 {
 				t.Fatalf("headPlain[%d] = %#x, want 0", i, b)
+			}
+		}
+		for i, ca := range p.commitAllocs[:cap(p.commitAllocs)] {
+			if ca.slab != nil {
+				t.Fatalf("commitAllocs[%d] retained non-nil slab after failed encrypted Commit", i)
 			}
 		}
 		// Plaintext in p.dirty must still be intact before Abort!
@@ -515,6 +549,11 @@ func TestPagerPwriteCoalescingAndMidCommitFailure(t *testing.T) {
 		okBuf[UnitSize] = byte(node.PageLeafInterleaved)
 		if err := p.Commit(okRoot); err != nil {
 			t.Fatalf("Commit after Abort failed: %v", err)
+		}
+		for i, ca := range p.commitAllocs[:cap(p.commitAllocs)] {
+			if ca.slab != nil {
+				t.Fatalf("commitAllocs[%d] retained non-nil slab after succeeded encrypted Commit", i)
+			}
 		}
 	})
 
@@ -829,8 +868,12 @@ func TestWrittenBytesAdoptedSlotsAndWindowFailures(t *testing.T) {
 			t.Fatalf("WrittenBytes delta on post-Abort window Commit = %d, want %d", got, want)
 		}
 
-		// Savepoint RollbackTo after pre-slot data-sync failure (without Abort), followed by a new
-		// window allocation and Commit: charges both the closed first window and the post-rollback window!
+		// Savepoint RollbackTo after pre-slot data-sync failure (without Abort), with a pre-savepoint
+		// retirement so composeRPL allocates a 1-unit RPL segment during the failed Commit, followed by
+		// a new window allocation and Commit: RollbackTo must discard pendingRPL so w5 never aliases RPLTail,
+		// and WrittenBytes charges the failed Commit's 1-unit RPL segment + closed first window + post-rollback
+		// RPL segment + post-rollback window + meta slot!
+		p.Retire(w3)
 		wbBeforeSP := p.WrittenBytes()
 		sp2 := p.Save()
 		w4, wb4, ok := p.AllocWindowFrames(2, 1)
@@ -857,8 +900,126 @@ func TestWrittenBytesAdoptedSlotsAndWindowFailures(t *testing.T) {
 		if err := p.Commit(w5); err != nil {
 			t.Fatalf("Commit(w5) after RollbackTo: %v", err)
 		}
-		if got, want := p.WrittenBytes()-wbBeforeSP, uint64((2+3)*UnitSize+file.SlotSize); got != want {
+		tailID := node.UnitID(p.Meta().RPLTail)
+		if tailID == 0 || (tailID >= w5 && tailID < w5+3) {
+			t.Fatalf("post-RollbackTo RPLTail=%d aliased live window allocation [%d,%d)", tailID, w5, w5+3)
+		}
+		if got, want := p.WrittenBytes()-wbBeforeSP, uint64((1+2+1+3)*UnitSize+file.SlotSize); got != want {
 			t.Fatalf("WrittenBytes delta across data-sync fail + RollbackTo + Commit = %d, want %d", got, want)
+		}
+
+		// Pre-savepoint window allocation across failed pre-slot Sync + RollbackTo + in-place Writable mutation + Commit + reboot:
+		// demoteClosedWindows must convert wPre from a PROT_READ closed window into a writable slab so Writable does not
+		// trip wroteAfterClose, stampFrames re-stamps the mutated payload, pwrite re-dirties v.dirty, and reboot recovers it!
+		wFrozen, wbFrozen, ok := p.AllocWindowFrames(1, 1)
+		if !ok {
+			t.Fatal("expected outer pre-savepoint window allocation")
+		}
+		clear(wbFrozen)
+		wbFrozen[0] = byte(node.PageLeafInterleaved)
+		wbFrozen[16] = 0x41
+		spOuter := p.Save() // freezes wFrozen (epoch 1)
+
+		wActive, wbActive, ok := p.AllocWindowFrames(2, 1)
+		if !ok {
+			t.Fatal("expected active window allocation")
+		}
+		for off := 0; off < len(wbActive); off += UnitSize {
+			clear(wbActive[off : off+UnitSize])
+			wbActive[off] = byte(node.PageLeafInterleaved)
+			wbActive[off+16] = 0x52
+		}
+		spInner := p.Save() // freezes wActive too while spInner is open
+		wDiscard, wbDiscard, ok := p.AllocWindowFrames(1, 1)
+		if !ok {
+			t.Fatal("expected inner window allocation")
+		}
+		clear(wbDiscard)
+		wbDiscard[0] = byte(node.PageLeafInterleaved)
+		v.failSyncs = 1
+		if err := p.Commit(wDiscard); !errors.Is(err, errTransient) {
+			t.Fatalf("Commit(wDiscard) with data Sync failure = %v, want errTransient", err)
+		}
+		p.RollbackTo(spInner)
+		// wFrozen (allocated before spOuter) must remain frozen (epoch 1, Writable == nil),
+		// while wActive (allocated after spOuter) returns to active epoch 2 (Writable != nil)!
+		if p.MaxAllocEpoch(wFrozen, 1) != 1 || p.Writable(wFrozen, 1) != nil {
+			t.Fatalf("wFrozen after RollbackTo(spInner): epoch=%d writable=%v", p.MaxAllocEpoch(wFrozen, 1), p.Writable(wFrozen, 1) != nil)
+		}
+		if p.MaxAllocEpoch(wActive, 1) != 2 {
+			t.Fatalf("wActive epoch after RollbackTo(spInner) = %d, want 2", p.MaxAllocEpoch(wActive, 1))
+		}
+		mutBuf := p.Writable(wActive, 1)
+		if mutBuf == nil {
+			t.Fatal("expected wActive to be Writable after RollbackTo(spInner)")
+		}
+		mutBuf[16] = 0x9E // mutates after prior digest stamp; next Commit must re-stamp!
+		_ = spOuter
+		if err := p.Commit(wActive); err != nil {
+			t.Fatalf("Commit(wActive) after Writable mutation: %v", err)
+		}
+		if v.wroteAfterClose {
+			t.Fatal("wroteAfterClose tripped on Writable mutation of demoted window")
+		}
+		rp, err := Open("", Options{MaxSize: 16 << 20, Checksums: true, VFS: v.reboot()})
+		if err != nil {
+			t.Fatalf("Open after reboot: %v", err)
+		}
+		defer rp.Close()
+		for _, chk := range []struct {
+			id   node.UnitID
+			want byte
+		}{
+			{wFrozen, 0x41},
+			{wActive, 0x9E},
+			{wActive + 1, 0x52},
+		} {
+			fr, err := rp.Frame(chk.id, 1)
+			if err != nil {
+				t.Fatalf("reboot Frame(%d, 1) failed digest/read: %v", chk.id, err)
+			}
+			if fr[16] != chk.want {
+				t.Fatalf("reboot Frame(%d, 1)[16] = %#x, want %#x", chk.id, fr[16], chk.want)
+			}
+		}
+
+		// Also verify that immediately after RollbackTo (before any subsequent Commit), closed windows
+		// are already demoted out of p.winPages so p.Writable returns a slab slice rather than a closed window slice.
+		spOut2 := p.Save()
+		wAct2, wbAct2, ok := p.AllocWindowFrames(1, 1)
+		if !ok {
+			t.Fatal("expected wAct2 window allocation")
+		}
+		clear(wbAct2)
+		wbAct2[0] = byte(node.PageLeafInterleaved)
+		wbAct2[16] = 0x63
+		spIn2 := p.Save()
+		_, wbDisc2, ok := p.AllocWindowFrames(1, 1)
+		if !ok {
+			t.Fatal("expected inner window allocation")
+		}
+		clear(wbDisc2)
+		wbDisc2[0] = byte(node.PageLeafInterleaved)
+		v.failSyncs = 1
+		if err := p.Commit(wAct2); !errors.Is(err, errTransient) {
+			t.Fatalf("Commit(wAct2) failSyncs = %v, want errTransient", err)
+		}
+		p.RollbackTo(spIn2)
+		if _, stillWin := p.winPages[wAct2]; stillWin {
+			t.Fatal("RollbackTo left closed window wAct2 in p.winPages")
+		}
+		mut2 := p.Writable(wAct2, 1)
+		if mut2 == nil {
+			t.Fatal("expected wAct2 Writable after RollbackTo")
+		}
+		mut2[16] = 0xC7
+		_ = spOut2
+		if err := p.Commit(wAct2); err != nil {
+			t.Fatalf("Commit(wAct2): %v", err)
+		}
+		frAct2, err := p.Frame(wAct2, 1)
+		if err != nil || frAct2[16] != 0xC7 {
+			t.Fatalf("Frame(wAct2) = (byte16=%#x, err=%v), want (0xC7, nil)", frAct2[16], err)
 		}
 	})
 

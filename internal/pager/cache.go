@@ -158,37 +158,25 @@ func (sh *plainShard) unlinkLocked(bkt uint64, id node.UnitID, matchGen bool, ge
 	return nil
 }
 
-func (c *plainCache) get(first node.UnitID, units int, isBody bool) []byte {
-	return c.getAuth(first, units, isBody, [file.AEADOverhead]byte{})
-}
-
-func (c *plainCache) getBody(first node.UnitID, units int, auth []byte) []byte {
-	if c == nil || units <= 0 || units > plainCacheMaxUnits || len(auth) != file.AEADOverhead {
-		return nil
-	}
-	shIdx, bkt := plainSlotCoords(first)
-	for p := c.shards[shIdx].buckets[bkt].Load(); p != nil; p = p.next {
-		if p.id == first {
-			if p.units == uint32(units) && p.isBody && p.auth == *(*[file.AEADOverhead]byte)(auth) {
+func (c *plainCache) getFrame(first node.UnitID, units int) []byte {
+	if c != nil {
+		h := uint64(first) * 0x9e3779b97f4a7c15
+		for p := c.shards[h>>(64-plainCacheShardBits)].buckets[(h>>(64-plainCacheShardBits-plainShardBucketBits))&(plainShardBuckets-1)].Load(); p != nil; p = p.next {
+			if p.id == first && int(p.units) == units && !p.isBody {
 				return p.buf
 			}
-			return nil
 		}
 	}
 	return nil
 }
 
-func (c *plainCache) getAuth(first node.UnitID, units int, isBody bool, auth [file.AEADOverhead]byte) []byte {
-	if c == nil || units <= 0 || units > plainCacheMaxUnits {
-		return nil
-	}
-	shIdx, bkt := plainSlotCoords(first)
-	for p := c.shards[shIdx].buckets[bkt].Load(); p != nil; p = p.next {
-		if p.id == first {
-			if p.units == uint32(units) && p.isBody == isBody && p.auth == auth {
+func (c *plainCache) getBody(first node.UnitID, units int, auth []byte) []byte {
+	if c != nil && len(auth) == file.AEADOverhead {
+		h := uint64(first) * 0x9e3779b97f4a7c15
+		for p := c.shards[h>>(64-plainCacheShardBits)].buckets[(h>>(64-plainCacheShardBits-plainShardBucketBits))&(plainShardBuckets-1)].Load(); p != nil; p = p.next {
+			if p.id == first && int(p.units) == units && p.isBody && p.auth == *(*[file.AEADOverhead]byte)(auth) {
 				return p.buf
 			}
-			return nil
 		}
 	}
 	return nil
@@ -200,6 +188,9 @@ func (c *plainCache) put(p *Pager, seq0 uint64, first node.UnitID, units int, is
 
 func (c *plainCache) putAuth(p *Pager, seq0 uint64, first node.UnitID, units int, isBody bool, auth [file.AEADOverhead]byte, buf []byte) []byte {
 	buf = buf[:len(buf):len(buf)]
+	if !isBody && auth != ([file.AEADOverhead]byte{}) {
+		return buf
+	}
 	if c == nil || units <= 0 || units > plainCacheMaxUnits || len(buf) > plainCacheShardCap {
 		return buf
 	}
@@ -421,13 +412,31 @@ func clampUnitSpan(first node.UnitID, n int) (rem uint64, last node.UnitID) {
 }
 
 func dirtyOverlaps(dirty map[node.UnitID][]byte, first node.UnitID, n int) bool {
+	return dirtyOverlapsBounded(dirty, 0, ^node.UnitID(0), first, n)
+}
+
+func dirtyOverlapsBounded(dirty map[node.UnitID][]byte, dirtyMin, dirtyMax, first node.UnitID, n int) bool {
 	if n <= 0 || len(dirty) == 0 {
 		return false
 	}
+	if n == 1 {
+		if first < dirtyMin || first > dirtyMax {
+			return false
+		}
+		_, ok := dirty[first]
+		return ok
+	}
 	rem, last := clampUnitSpan(first, n)
+	if last < dirtyMin || first > dirtyMax {
+		return false
+	}
 	if rem <= uint64(len(dirty)) {
 		for i := uint64(0); i < rem; i++ {
-			if _, ok := dirty[first+node.UnitID(i)]; ok {
+			id := first + node.UnitID(i)
+			if id < dirtyMin || id > dirtyMax {
+				continue
+			}
+			if _, ok := dirty[id]; ok {
 				return true
 			}
 		}
@@ -476,11 +485,38 @@ func readFrameCommitted(
 	first node.UnitID,
 	n int,
 ) ([]byte, error) {
-	b, _, err := readFrameCommittedTrack(p, raw, first, n)
+	if raw != nil {
+		if p.cipher == nil {
+			if !p.checksums || p.pageVerified.has(first, n) {
+				return raw, nil
+			}
+		} else if b := p.plainCache.getFrame(first, n); b != nil {
+			return b[:len(b):len(b)], nil
+		}
+	}
+	b, _, err := readFrameCommittedCold(p, raw, first, n)
 	return b, err
 }
 
 func readFrameCommittedTrack(
+	p *Pager,
+	raw []byte,
+	first node.UnitID,
+	n int,
+) ([]byte, bool, error) {
+	if raw != nil {
+		if p.cipher == nil {
+			if !p.checksums || p.pageVerified.has(first, n) {
+				return raw, false, nil
+			}
+		} else if b := p.plainCache.getFrame(first, n); b != nil {
+			return b[:len(b):len(b)], false, nil
+		}
+	}
+	return readFrameCommittedCold(p, raw, first, n)
+}
+
+func readFrameCommittedCold(
 	p *Pager,
 	raw []byte,
 	first node.UnitID,
@@ -493,7 +529,7 @@ func readFrameCommittedTrack(
 		if uint64(n) > math.MaxUint32 {
 			return nil, false, fmt.Errorf("%w: frame %d", ErrPageDigest, first)
 		}
-		if b := p.plainCache.get(first, n, false); b != nil {
+		if b := p.plainCache.getFrame(first, n); b != nil {
 			return b[:len(b):len(b)], false, nil
 		}
 		seq0 := p.writeSeq.Load()
@@ -580,13 +616,7 @@ func readExtentBodyCommitted(
 		if b := p.plainCache.getBody(head+1, followers, auth); b != nil {
 			return b[:length:length], nil
 		}
-		seq0 := p.writeSeq.Load()
-		plain := make([]byte, len(raw), len(raw)+file.TagSize)
-		if err := p.cipher.OpenOverflowBody(plain, raw, auth, uint64(head+1), uint32(followers)); err != nil {
-			return nil, fmt.Errorf("extent %d: %w", head, node.ErrExtentRunDigest)
-		}
-		plain = p.plainCache.putAuth(p, seq0, head+1, followers, true, *(*[file.AEADOverhead]byte)(auth), plain[:len(raw):len(raw)])
-		return plain[:length:length], nil
+		return decryptExtentBodyCold(p, raw, auth, head, followers, length)
 	}
 	if p.checksums {
 		if len(hb) < node.ExtentRunDigestOff+8 {
@@ -604,6 +634,22 @@ func readExtentBodyCommitted(
 		}
 	}
 	return raw[:length:length], nil
+}
+
+func decryptExtentBodyCold(
+	p *Pager,
+	raw, auth []byte,
+	head node.UnitID,
+	followers int,
+	length uint64,
+) ([]byte, error) {
+	seq0 := p.writeSeq.Load()
+	plain := make([]byte, len(raw), len(raw)+file.TagSize)
+	if err := p.cipher.OpenOverflowBody(plain, raw, auth, uint64(head+1), uint32(followers)); err != nil {
+		return nil, fmt.Errorf("extent %d: %w", head, node.ErrExtentRunDigest)
+	}
+	plain = p.plainCache.putAuth(p, seq0, head+1, followers, true, *(*[file.AEADOverhead]byte)(auth), plain[:len(raw):len(raw)])
+	return plain[:length:length], nil
 }
 
 func readExtentBodyJudgedCommitted(

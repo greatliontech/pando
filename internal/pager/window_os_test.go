@@ -2,10 +2,13 @@ package pager
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime/debug"
 	"testing"
+
+	"github.com/greatliontech/pando/internal/node"
 )
 
 // writable probes whether the byte at addr can be written, through the
@@ -140,5 +143,41 @@ func TestWindowCommitRetryOS(t *testing.T) {
 	}
 	if got := p.Run(id, 1); got == nil || got[0] != 0x3C {
 		t.Fatal("window content wrong after retried commit")
+	}
+
+	// Pre-savepoint window allocation across failed Sync + RollbackTo + in-place Writable mutation:
+	// without demoteClosedWindows in RollbackTo, mutBuf points into a PROT_READ mapping and faults with SIGSEGV!
+	spOuter := p.Save()
+	wAct, wbAct, ok := p.AllocWindowFrames(1, 1)
+	if !ok {
+		t.Fatal("window refused on real VFS")
+	}
+	clear(wbAct)
+	wbAct[0] = node.PageLeafInterleaved
+	wbAct[16] = 0x51
+	spInner := p.Save()
+	_, wbDisc, ok := p.AllocWindowFrames(1, 1)
+	if !ok {
+		t.Fatal("inner window refused on real VFS")
+	}
+	clear(wbDisc)
+	wbDisc[0] = node.PageLeafInterleaved
+	fv.failSyncs = 1
+	if err := p.Commit(wAct); !errors.Is(err, errTransient) {
+		t.Fatalf("expected errTransient on real VFS failSyncs, got %v", err)
+	}
+	p.RollbackTo(spInner)
+	mutBuf := p.Writable(wAct, 1)
+	if mutBuf == nil || !writable(mutBuf) {
+		t.Fatal("expected wAct Writable in demoted slab memory after RollbackTo(spInner)")
+	}
+	mutBuf[16] = 0xD4 // writes into demoted slab; would SIGSEGV if still pointing at PROT_READ mmap!
+	_ = spOuter
+	if err := p.Commit(wAct); err != nil {
+		t.Fatalf("Commit(wAct) on real VFS: %v", err)
+	}
+	fr, err := p.Frame(wAct, 1)
+	if err != nil || fr[16] != 0xD4 {
+		t.Fatalf("real VFS Frame(wAct) = (byte16=%#x, err=%v), want (0xD4, nil)", fr[16], err)
 	}
 }

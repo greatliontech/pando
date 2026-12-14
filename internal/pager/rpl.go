@@ -1862,6 +1862,7 @@ func (p *Pager) LeakPending() bool { return p.meta.Flags&file.FlagLeakPending !=
 // leak-intent, and scan-validity state (shared by Abort and peer adoption).
 func (p *Pager) resetTransientPoolState() {
 	p.leakMark = leakMarkKeep
+	p.releaseArmed = false
 	p.poolReset()
 	p.blocked = p.blocked[:0]
 	p.blockedUsed = 0

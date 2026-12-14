@@ -18,10 +18,11 @@ import (
 type batchAlloc struct {
 	first   node.UnitID
 	n       int
-	frame   int  // units per digest frame: node runs carry one trailing digest per frame; 1 = per-unit (extents, raw runs)
-	window  bool // buffer is mapping memory under a write window
-	open    bool // window still writable (closeWindows clears)
-	extHead bool // true when first is a 0x06 overflow head followed by n-1 follower units
+	frame   int    // units per digest frame: node runs carry one trailing digest per frame; 1 = per-unit (extents, raw runs)
+	slab    []byte // non-nil owned slab backing slice when !window
+	window  bool   // buffer is mapping memory under a write window
+	open    bool   // window still writable (closeWindows clears)
+	extHead bool   // true when first is a 0x06 overflow head followed by n-1 follower units
 }
 
 func (p *Pager) presizeVerified(units node.UnitID) {
@@ -241,16 +242,29 @@ func (p *Pager) register(id node.UnitID, n, frame int, reused bool, windowBuf []
 	return p.registerRun(id, n, frame, reused, buf, false)
 }
 
+func (p *Pager) noteDirtyRange(lo, hi node.UnitID, wasEmpty bool) {
+	if wasEmpty {
+		p.dirtyMin, p.dirtyMax = lo, hi
+		return
+	}
+	if lo < p.dirtyMin {
+		p.dirtyMin = lo
+	}
+	if hi > p.dirtyMax {
+		p.dirtyMax = hi
+	}
+}
+
 func (p *Pager) registerRun(id node.UnitID, n, frame int, reused bool, buf []byte, window bool) []byte {
 	capEnd := n * UnitSize
 	if p.checksums && n > 0 {
 		p.verifyMu.Lock()
-		for i := 0; i < n; i++ {
-			pid := id + node.UnitID(i)
-			p.pageVerified.clearUnit(pid)
-			p.runVerified.clearUnit(pid)
-		}
+		p.pageVerified.clearRange(id, n)
+		p.runVerified.clearRange(id, n)
 		p.verifyMu.Unlock()
+	}
+	if n > 0 {
+		p.noteDirtyRange(id, id+node.UnitID(n-1), len(p.dirty) == 0)
 	}
 	for i := 0; i < n; i++ {
 		pid := id + node.UnitID(i)
@@ -266,12 +280,42 @@ func (p *Pager) registerRun(id node.UnitID, n, frame int, reused bool, buf []byt
 			p.sinceReused[pid] = struct{}{}
 		}
 	}
+	var slabBuf []byte
 	if !window {
-		p.slab = append(p.slab, buf)
+		slabBuf = buf
 	}
 	p.recordAlloc(id, n)
-	p.batchAllocs = append(p.batchAllocs, batchAlloc{first: id, n: n, frame: frame, window: window, open: window})
+	p.batchAllocs = append(p.batchAllocs, batchAlloc{first: id, n: n, frame: frame, slab: slabBuf, window: window, open: window})
 	return buf
+}
+
+// demoteClosedWindows converts any closed map-write window allocations in
+// p.batchAllocs[:limit] into slab-backed allocations so post-failure retries
+// or post-RollbackTo mutations remain writable, re-stamp frame digests, and
+// re-dirty pages via pwrite after a failed barrier dropped page-cache dirty bits.
+func (p *Pager) demoteClosedWindows(limit int) {
+	for i := range p.batchAllocs[:min(limit, len(p.batchAllocs))] {
+		a := &p.batchAllocs[i]
+		if !a.window || a.open || a.n <= 0 {
+			continue
+		}
+		buf := p.finishSlab(a.n, p.takeSlabLocked(a.n))
+		off := int64(a.first) * UnitSize
+		copy(buf, p.m[off:off+int64(a.n)*UnitSize])
+		capEnd := a.n * UnitSize
+		for j := 0; j < a.n; j++ {
+			pid := a.first + node.UnitID(j)
+			end := j * UnitSize
+			if j%a.frame == 0 {
+				end = (j + a.frame) * UnitSize
+			}
+			p.dirty[pid] = buf[j*UnitSize : end : capEnd]
+			delete(p.winPages, pid)
+		}
+		a.window = false
+		a.slab = buf
+	}
+	p.syncDroppedWindows = false
 }
 
 // AllocExtent allocates an overflow run for contentLen extent bytes: a
@@ -317,7 +361,7 @@ func (p *Pager) AllocExtent(contentLen uint64) (node.UnitID, []byte, []byte) {
 // watermark is the floor for fresh units — nothing per unit — and
 // this map the cost of reuse alone.
 func (p *Pager) Writable(id node.UnitID, n int) []byte {
-	if n <= 0 {
+	if n <= 0 || len(p.dirty) == 0 || id < p.dirtyMin || id > p.dirtyMax {
 		return nil
 	}
 	b, ok := p.dirty[id]
@@ -344,11 +388,32 @@ func (p *Pager) MaxAllocEpoch(first node.UnitID, n int) uint8 {
 	if n <= 0 || len(p.dirty) == 0 {
 		return 0
 	}
+	if n == 1 {
+		if first < p.dirtyMin || first > p.dirtyMax {
+			return 0
+		}
+		if _, ok := p.dirty[first]; !ok {
+			return 0
+		}
+		if first >= p.frozen {
+			return 2
+		}
+		if _, ok := p.sinceReused[first]; ok {
+			return 2
+		}
+		return 1
+	}
 	rem, last := clampUnitSpan(first, n)
+	if last < p.dirtyMin || first > p.dirtyMax {
+		return 0
+	}
 	var maxEp uint8
 	if rem <= uint64(len(p.dirty)) {
 		for i := uint64(0); i < rem; i++ {
 			id := first + node.UnitID(i)
+			if id < p.dirtyMin || id > p.dirtyMax {
+				continue
+			}
 			if _, ok := p.dirty[id]; !ok {
 				continue
 			}
@@ -398,24 +463,28 @@ func (p *Pager) Retired() []node.UnitID { return p.retired }
 // Savepoint marks a rollback point inside the open batch. Savepoints
 // are LIFO: RollbackTo restores the most recent unrolled savepoint.
 type Savepoint struct {
-	hw         node.UnitID
-	slabLen    int
-	retLen     int
-	extLen     int
-	allocLen   int
-	curSeg     int
-	curEnt     int
-	pool       []freeRun
-	poolLo     int
-	poolSorted bool
-	poolDirtyN int
-	poolDeadN  int
-	poolMaxRun int
-	frozen     node.UnitID
-	blockedLen int
-	blockedUse int
-	mkLen      int
-	packed     []node.UnitRange
+	hw             node.UnitID
+	retLen         int
+	extLen         int
+	allocLen       int
+	prevSavedAlloc int
+	curSeg         int
+	curEnt         int
+	pool           []freeRun
+	poolLo         int
+	poolSorted     bool
+	poolDirtyN     int
+	poolDeadN      int
+	poolMaxRun     int
+	frozen         node.UnitID
+	dirtyMin       node.UnitID
+	dirtyMax       node.UnitID
+	blockedLen     int
+	blockedUse     int
+	mkLen          int
+	leakMark       int
+	releaseArmed   bool
+	packed         []node.UnitRange
 }
 
 // Save opens a savepoint: pages allocated before it freeze (mutating
@@ -432,10 +501,10 @@ func (p *Pager) Save() Savepoint {
 // Callers nesting multiple live savepoints must use distinct Savepoint values.
 func (p *Pager) SaveInto(sp *Savepoint) {
 	sp.hw = p.highWater
-	sp.slabLen = len(p.slab)
 	sp.retLen = len(p.retired)
 	sp.extLen = len(p.extHeads)
 	sp.allocLen = len(p.batchAllocs)
+	sp.prevSavedAlloc = p.savedAllocLen
 	sp.curSeg = p.cursorSeg
 	sp.curEnt = p.cursorEnt
 	// The pool is captured RAW — slice plus invariant metadata,
@@ -451,16 +520,21 @@ func (p *Pager) SaveInto(sp *Savepoint) {
 	sp.poolDeadN = p.poolDeadN
 	sp.poolMaxRun = p.poolMaxRun
 	sp.frozen = p.frozen
+	sp.dirtyMin = p.dirtyMin
+	sp.dirtyMax = p.dirtyMax
 	sp.blockedLen = len(p.blocked)
 	sp.blockedUse = p.blockedUsed
 	// pendingMk is append-only within a batch, so a length capture
 	// is exact — no by-value copy needed (contrast packed below).
 	sp.mkLen = len(p.pendingMk)
+	sp.leakMark = p.leakMark
+	sp.releaseArmed = p.releaseArmed
 	// By value, like pool: strikes only DROP entries, so within a
 	// batch len(p.packed) can fall below any recorded watermark —
 	// a length-based truncation would re-extend over the
 	// compacted array, resurrecting stale duplicates.
 	sp.packed = append(sp.packed[:0], p.packed...)
+	p.savedAllocLen = len(p.batchAllocs)
 	p.frozen = p.highWater
 	clear(p.sinceReused)
 }
@@ -496,11 +570,8 @@ func (p *Pager) RollbackTo(sp Savepoint) {
 				if !a.window {
 					continue
 				}
-				for i := 0; i < a.n; i++ {
-					pid := a.first + node.UnitID(i)
-					p.pageVerified.clearUnit(pid)
-					p.runVerified.clearUnit(pid)
-				}
+				p.pageVerified.clearRange(a.first, a.n)
+				p.runVerified.clearRange(a.first, a.n)
 			}
 		}
 		p.verifyMu.Unlock()
@@ -520,13 +591,13 @@ func (p *Pager) RollbackTo(sp Savepoint) {
 				delete(p.winPages, id)
 			}
 		}
+		if a.slab != nil {
+			p.putSlab(a.slab)
+		}
 	}
-	for _, b := range p.slab[sp.slabLen:] {
-		p.putSlab(b)
-	}
-	clear(p.slab[sp.slabLen:])
+	clear(p.batchAllocs[sp.allocLen:])
 	p.batchAllocs = p.batchAllocs[:sp.allocLen]
-	p.slab = p.slab[:sp.slabLen]
+	p.demoteClosedWindows(sp.allocLen)
 	p.retired = p.retired[:sp.retLen]
 	p.extHeads = p.extHeads[:sp.extLen]
 	p.cursorSeg, p.cursorEnt = sp.curSeg, sp.curEnt
@@ -559,6 +630,27 @@ func (p *Pager) RollbackTo(sp Savepoint) {
 	p.packed = append(p.packed[:0], sp.packed...)
 	p.highWater = sp.hw
 	p.frozen = sp.frozen
+	p.savedAllocLen = sp.prevSavedAlloc
+	clear(p.sinceReused)
+	for _, a := range p.batchAllocs[p.savedAllocLen:] {
+		if a.first < p.frozen {
+			for i := 0; i < a.n; i++ {
+				if pid := a.first + node.UnitID(i); pid < p.frozen {
+					p.sinceReused[pid] = struct{}{}
+				}
+			}
+		}
+	}
+	p.dirtyMin = sp.dirtyMin
+	p.dirtyMax = sp.dirtyMax
+	p.hasPendingRPL = false
+	p.pendingRPL = rplUpdate{}
+	if p.stagedShrink != 0 || p.stagedReleased != 0 {
+		p.stagedShrink, p.stagedReleased = 0, 0
+		p.syncReleaseOwed()
+	}
+	p.releaseArmed = sp.releaseArmed
+	p.leakMark = sp.leakMark
 }
 
 // errUnreadable is every verifier's and shadower's answer to a frame
@@ -572,17 +664,19 @@ func errUnreadable(what string, first node.UnitID, n int) error {
 // directly decrypts and authenticates, bypassing read and plaintext caches)
 // frame id's bytes into its writable buffer.
 func (p *Pager) Shadow(id node.UnitID, n int) (node.UnitID, []byte, error) {
-	if b, ok := p.dirty[id]; ok {
-		if exemptOverlaps(p.exempt, id, n) {
-			return 0, nil, p.errExemptFrame("shadow", id, n)
+	if len(p.dirty) > 0 && id >= p.dirtyMin && id <= p.dirtyMax {
+		if b, ok := p.dirty[id]; ok {
+			if exemptOverlaps(p.exempt, id, n) {
+				return 0, nil, p.errExemptFrame("shadow", id, n)
+			}
+			d := sliceDirty(b, n)
+			if d == nil {
+				return 0, nil, errUnreadable("shadow", id, n)
+			}
+			nid, buf := p.AllocFrames(1, n)
+			copy(buf, d)
+			return nid, buf, nil
 		}
-		d := sliceDirty(b, n)
-		if d == nil {
-			return 0, nil, errUnreadable("shadow", id, n)
-		}
-		nid, buf := p.AllocFrames(1, n)
-		copy(buf, d)
-		return nid, buf, nil
 	}
 	raw := p.rawRun(id, n)
 	if raw == nil {
@@ -672,6 +766,9 @@ func (p *Pager) Commit(root node.UnitID) error {
 			return err
 		}
 	} else {
+		if p.syncDroppedWindows {
+			p.demoteClosedWindows(len(p.batchAllocs))
+		}
 		p.beginMapWrite()
 		abortUnencryptedWriteback := func() {
 			p.verifyMu.Lock()
@@ -679,7 +776,7 @@ func (p *Pager) Commit(root node.UnitID) error {
 				p.endMapWrite()
 			}
 			if p.checksums {
-				p.clearVerifiedUnitsLocked(p.dirty)
+				p.clearVerifiedAllocsLocked(p.batchAllocs)
 			}
 			p.verifyMu.Unlock()
 		}
@@ -735,7 +832,7 @@ func (p *Pager) Commit(root node.UnitID) error {
 		p.verifyMu.Lock()
 		p.endMapWrite()
 		if p.checksums {
-			p.clearVerifiedUnitsLocked(p.dirty)
+			p.clearVerifiedAllocsLocked(p.batchAllocs)
 		}
 		p.verifyMu.Unlock()
 	}
@@ -749,7 +846,6 @@ func (p *Pager) Commit(root node.UnitID) error {
 	case leakMarkSettle:
 		m.Flags &^= file.FlagLeakPending
 	}
-	p.leakMark = leakMarkKeep
 	u := &p.pendingRPL
 	m.RPLHead = u.head
 	m.RPLTail = u.tail
@@ -767,6 +863,12 @@ func (p *Pager) Commit(root node.UnitID) error {
 		return nil
 	}
 	if err := p.sync(); err != nil {
+		for i := range p.batchAllocs {
+			if p.batchAllocs[i].window && !p.batchAllocs[i].open {
+				p.syncDroppedWindows = true
+				break
+			}
+		}
 		return err // a clean discard: no slot names this batch
 	}
 	// The meta slot is composed only after the data barrier: it never
@@ -829,6 +931,7 @@ func (p *Pager) stampFrames() {
 // verification is about content, not durability) and batch-state
 // recycling.
 func (p *Pager) finishPublish() {
+	p.leakMark = leakMarkKeep
 	// The ledger's batch boundary: this (now successful) batch's
 	// marks and strikes become the stable set Abort restores.
 	p.packedStable = append(p.packedStable[:0], p.packed...)
@@ -845,7 +948,7 @@ func (p *Pager) finishPublish() {
 		// followers carry raw payload and must remain unmarked so any
 		// corrupt frame read targeting them runs digestOf and fails.
 		p.verifyMu.Lock()
-		p.clearVerifiedUnitsLocked(p.dirty)
+		p.clearVerifiedAllocsLocked(p.batchAllocs)
 		for _, a := range p.batchAllocs {
 			for j := 0; j < a.n; j += a.frame {
 				head := a.first + node.UnitID(j)
@@ -879,8 +982,12 @@ func (p *Pager) encStageBuf(nBytes int) []byte {
 // plaintext in p.dirty into staging buffers and writes contiguous runs in
 // strictly ascending unit order without modifying p.dirty in place.
 func (p *Pager) sealAndWriteEncrypted() error {
+	var allocs []batchAlloc
 	p.beginMapWrite()
 	defer func() {
+		clear(p.headPlain[:])
+		clear(allocs)
+		p.commitAllocs = allocs[:0]
 		p.verifyMu.Lock()
 		p.endMapWrite()
 		if p.plainCache != nil {
@@ -888,11 +995,10 @@ func (p *Pager) sealAndWriteEncrypted() error {
 		}
 		p.verifyMu.Unlock()
 	}()
-	allocs := append(p.commitAllocs[:0], p.batchAllocs...)
+	allocs = append(p.commitAllocs[:0], p.batchAllocs...)
 	slices.SortFunc(allocs, func(a, b batchAlloc) int {
 		return cmp.Compare(a.first, b.first)
 	})
-	p.commitAllocs = allocs[:0]
 
 	const maxStageUnits = node.MaxPageSize / UnitSize
 	stage := p.encStageBuf(node.MaxPageSize)
@@ -916,7 +1022,6 @@ func (p *Pager) sealAndWriteEncrypted() error {
 	for _, a := range allocs {
 		if a.extHead {
 			if err := flushStaged(); err != nil {
-				clear(p.headPlain[:])
 				return err
 			}
 			followers := a.n - 1
@@ -927,18 +1032,15 @@ func (p *Pager) sealAndWriteEncrypted() error {
 			if followers > 0 {
 				bodyBytes := followers * UnitSize
 				if err := p.cipher.SealOverflowBody(enc[UnitSize:total], p.dirty[a.first+1][:bodyBytes], auth, uint64(a.first+1), uint32(followers)); err != nil {
-					clear(p.headPlain[:])
 					return err
 				}
 			} else {
 				clear(auth)
 			}
 			if err := p.cipher.SealFrame(enc[:UnitSize], p.headPlain[:], uint64(a.first), 1); err != nil {
-				clear(p.headPlain[:])
 				return err
 			}
 			if err := p.pwrite(enc, int64(a.first)*UnitSize); err != nil {
-				clear(p.headPlain[:])
 				return err
 			}
 			p.writtenBytes.Add(uint64(total))
@@ -949,16 +1051,13 @@ func (p *Pager) sealAndWriteEncrypted() error {
 			fbytes := a.frame * UnitSize
 			if a.frame > maxStageUnits {
 				if err := flushStaged(); err != nil {
-					clear(p.headPlain[:])
 					return err
 				}
 				enc := p.encStageBuf(fbytes)
 				if err := p.cipher.SealFrame(enc, p.dirty[head][:fbytes], uint64(head), uint32(a.frame)); err != nil {
-					clear(p.headPlain[:])
 					return err
 				}
 				if err := p.pwrite(enc, int64(head)*UnitSize); err != nil {
-					clear(p.headPlain[:])
 					return err
 				}
 				p.writtenBytes.Add(uint64(fbytes))
@@ -966,7 +1065,6 @@ func (p *Pager) sealAndWriteEncrypted() error {
 			}
 			if stagedUnits > 0 && (head != stagedStart+node.UnitID(stagedUnits) || stagedUnits+a.frame > maxStageUnits) {
 				if err := flushStaged(); err != nil {
-					clear(p.headPlain[:])
 					return err
 				}
 			}
@@ -976,18 +1074,12 @@ func (p *Pager) sealAndWriteEncrypted() error {
 			off := stagedUnits * UnitSize
 			dst := stage[off : off+fbytes : off+fbytes]
 			if err := p.cipher.SealFrame(dst, p.dirty[head][:fbytes], uint64(head), uint32(a.frame)); err != nil {
-				clear(p.headPlain[:])
 				return err
 			}
 			stagedUnits += a.frame
 		}
 	}
-	if err := flushStaged(); err != nil {
-		clear(p.headPlain[:])
-		return err
-	}
-	clear(p.headPlain[:])
-	return nil
+	return flushStaged()
 }
 
 // writeSlot writes m to the alternating meta slot and barriers it.
@@ -1061,8 +1153,10 @@ func (p *Pager) Checkpoint() error {
 // recycle reclaims the batch's slab buffers for reuse and clears the
 // open batch state while retaining backing map and slice capacities.
 func (p *Pager) recycle() {
-	for _, b := range p.slab {
-		p.putSlab(b)
+	for _, a := range p.batchAllocs {
+		if a.slab != nil {
+			p.putSlab(a.slab)
+		}
 	}
 	if n := len(p.dirty); n > p.dirtyPeak {
 		p.dirtyPeak = n
@@ -1074,6 +1168,7 @@ func (p *Pager) recycle() {
 	} else {
 		clear(p.dirty)
 	}
+	p.dirtyMin, p.dirtyMax = 0, 0
 	if n := len(p.exempt); n > p.exemptPeak {
 		p.exemptPeak = n
 	}
@@ -1086,15 +1181,17 @@ func (p *Pager) recycle() {
 	}
 	p.extHeads = p.extHeads[:0]
 	p.retired = p.retired[:0]
-	clear(p.slab)
-	p.slab = p.slab[:0]
+	clear(p.batchAllocs)
 	p.batchAllocs = p.batchAllocs[:0]
+	p.savedAllocLen = 0
+	p.syncDroppedWindows = false
 	clear(p.sinceReused)
 	clear(p.winPages)
 	p.mapDirtied = false
 	p.gateValid = false
 	p.hasPendingRPL = false
 	p.pendingRPL = rplUpdate{}
+	p.releaseArmed = false
 	p.frozen = p.highWater
 }
 
@@ -1111,7 +1208,7 @@ func (p *Pager) Abort() {
 		p.verifyMu.Lock()
 		p.endMapWrite()
 		if p.checksums {
-			p.clearVerifiedUnitsLocked(p.dirty)
+			p.clearVerifiedAllocsLocked(p.batchAllocs)
 		}
 		if p.plainCache != nil {
 			p.plainCache.invalidateDirty(p.dirty)

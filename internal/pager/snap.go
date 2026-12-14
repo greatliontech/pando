@@ -393,7 +393,18 @@ func (s *Snap) Run(first node.UnitID, n int) []byte {
 // Frame returns the verified (and, when encrypted, decrypted) n-unit frame
 // starting at first.
 func (s *Snap) Frame(first node.UnitID, n int) ([]byte, error) {
-	return readFrameCommitted(s.p, s.rawRun(first, n), first, n)
+	raw := s.rawRun(first, n)
+	if raw != nil {
+		if s.cipher == nil {
+			if !s.checksums || s.pv.has(first, n) {
+				return raw, nil
+			}
+		} else if b := s.plainCache.getFrame(first, n); b != nil {
+			return b[:len(b):len(b)], nil
+		}
+	}
+	b, _, err := readFrameCommittedCold(s.p, raw, first, n)
+	return b, err
 }
 
 // ReadJudged copies and re-verifies (or directly decrypts and authenticates)
@@ -540,7 +551,17 @@ func (s *Snap) ScrubRun(head node.UnitID, pages int) error {
 // n-unit frame starting at first, plus freshlyVerified=true iff this call
 // itself computed and passed the unencrypted trailing XXH3-64 frame digest.
 func (s *Snap) FrameTrackVerified(first node.UnitID, n int) ([]byte, bool, error) {
-	return readFrameCommittedTrack(s.p, s.rawRun(first, n), first, n)
+	raw := s.rawRun(first, n)
+	if raw != nil {
+		if s.cipher == nil {
+			if !s.checksums || s.pv.has(first, n) {
+				return raw, false, nil
+			}
+		} else if b := s.plainCache.getFrame(first, n); b != nil {
+			return b[:len(b):len(b)], false, nil
+		}
+	}
+	return readFrameCommittedCold(s.p, raw, first, n)
 }
 
 // RunVerified reports whether head's extent run digest was already

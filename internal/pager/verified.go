@@ -50,8 +50,8 @@ func (s *verifiedSet) presize(units node.UnitID) {
 
 func (s *verifiedSet) has(id node.UnitID) bool {
 	cs := s.chunks.Load()
-	c := int(uint64(id) >> verifiedChunkShift)
-	if cs == nil || c >= len(*cs) {
+	c := uint64(id) >> verifiedChunkShift
+	if cs == nil || c >= uint64(len(*cs)) {
 		return false
 	}
 	w := (uint64(id) & verifiedChunkMask) >> 6
@@ -74,12 +74,57 @@ func (s *verifiedSet) set(id node.UnitID) {
 
 func (s *verifiedSet) clear(id node.UnitID) {
 	cs := s.chunks.Load()
-	c := int(uint64(id) >> verifiedChunkShift)
-	if cs == nil || c >= len(*cs) {
+	c := uint64(id) >> verifiedChunkShift
+	if cs == nil || c >= uint64(len(*cs)) {
 		return
 	}
 	w := (uint64(id) & verifiedChunkMask) >> 6
 	(*cs)[c][w].And(^(uint64(1) << (id & 63)))
+}
+
+func (s *verifiedSet) clearRange(first node.UnitID, n int) {
+	if n <= 0 {
+		return
+	}
+	if n == 1 {
+		s.clear(first)
+		return
+	}
+	cs := s.chunks.Load()
+	if cs == nil {
+		return
+	}
+	chunks := *cs
+	cFirst := uint64(first) >> verifiedChunkShift
+	if cFirst >= uint64(len(chunks)) {
+		return
+	}
+	_, last := clampUnitSpan(first, n)
+	lastChunk := uint64(last) >> verifiedChunkShift
+	cLast := min(lastChunk, uint64(len(chunks)-1))
+	for c := cFirst; c <= cLast; c++ {
+		lo := 0
+		if c == cFirst {
+			lo = int(uint64(first) & verifiedChunkMask)
+		}
+		hi := verifiedChunkMask
+		if c == lastChunk {
+			hi = int(uint64(last) & verifiedChunkMask)
+		}
+		ch := chunks[c]
+		w0, w1 := lo>>6, hi>>6
+		loMask := ^uint64(0) << (lo & 63)
+		hiMask := ^uint64(0) >> (63 - (hi & 63))
+		if w0 == w1 {
+			ch[w0].And(^(loMask & hiMask))
+		} else {
+			ch[w0].And(^loMask)
+			for w := w0 + 1; w < w1; w++ {
+				ch[w].Store(0)
+			}
+			ch[w1].And(^hiMask)
+		}
+	}
 }
 
 func (s *verifiedSet) clearAll() {
@@ -105,28 +150,46 @@ func (fv *frameVerified) reset() {
 }
 
 func (fv *frameVerified) has(first node.UnitID, n int) bool {
+	if n == 1 {
+		return fv[0].has(first)
+	}
 	cls := slabClass(n)
 	return cls >= 0 && fv[cls].has(first)
 }
 
 func (fv *frameVerified) set(first node.UnitID, n int) {
+	if n == 1 {
+		fv[0].set(first)
+		return
+	}
 	if cls := slabClass(n); cls >= 0 {
 		fv[cls].set(first)
 	}
 }
 
-func (fv *frameVerified) clearUnit(pid node.UnitID) {
-	fv[0].clear(pid)
+func (fv *frameVerified) clearRange(first node.UnitID, n int) {
+	if n <= 0 {
+		return
+	}
+	fv[0].clearRange(first, n)
 	for cls := 1; cls < slabClasses; cls++ {
 		if fv[cls].chunks.Load() == nil {
 			continue
 		}
-		back := min(pid, node.UnitID((1<<cls)-1))
-		lo := pid - back
-		for off := node.UnitID(0); off <= back; off++ {
-			fv[cls].clear(lo + off)
+		back := min(first, node.UnitID((1<<cls)-1))
+		lo := first - back
+		span := n + int(back)
+		if span < n {
+			fv[cls].clearRange(lo, int(back))
+			fv[cls].clearRange(first, n)
+		} else {
+			fv[cls].clearRange(lo, span)
 		}
 	}
+}
+
+func (fv *frameVerified) clearUnit(pid node.UnitID) {
+	fv.clearRange(pid, 1)
 }
 
 // extentVerified tracks committed unencrypted overflow-extent run digest
@@ -134,10 +197,11 @@ func (fv *frameVerified) clearUnit(pid node.UnitID) {
 // reallocating any follower unit clears its head's verified bit. Hot-path
 // lookups read only the lock-free verifiedSet bitmap.
 type extentVerified struct {
-	bits  verifiedSet
-	mu    sync.Mutex
-	spans map[node.UnitID]int // head -> totalUnits for totalUnits >= 2
-	large map[node.UnitID]int // head -> totalUnits for totalUnits > 16
+	bits   verifiedSet
+	hasAny atomic.Bool
+	mu     sync.Mutex
+	spans  map[node.UnitID]int // head -> totalUnits for totalUnits >= 2
+	large  map[node.UnitID]int // head -> totalUnits for totalUnits > 16
 }
 
 func (ev *extentVerified) presize(units node.UnitID) {
@@ -171,32 +235,66 @@ func (ev *extentVerified) set(head node.UnitID, totalUnits int) {
 		delete(ev.large, head)
 	}
 	ev.bits.set(head)
+	ev.hasAny.Store(true)
 	ev.mu.Unlock()
 }
 
-func (ev *extentVerified) clearUnit(pid node.UnitID) {
-	ev.mu.Lock()
-	ev.bits.clear(pid)
-	delete(ev.spans, pid)
-	delete(ev.large, pid)
-	if len(ev.spans) > 0 {
-		back := min(pid, node.UnitID(15))
-		for h := pid - back; h < pid; h++ {
-			if u, ok := ev.spans[h]; ok && uint64(pid-h) < uint64(u) {
+func (ev *extentVerified) clearRangeLocked(first node.UnitID, n int) {
+	if n <= 0 {
+		return
+	}
+	ev.bits.clearRange(first, n)
+	if len(ev.spans) == 0 {
+		return
+	}
+	_, last := clampUnitSpan(first, n)
+	loProbe := first - min(first, node.UnitID(15))
+	if uint64(last-loProbe) < uint64(len(ev.spans)) {
+		for h := loProbe; ; h++ {
+			if u, ok := ev.spans[h]; ok {
+				if _, hEnd := clampUnitSpan(h, u); hEnd >= first {
+					delete(ev.spans, h)
+					delete(ev.large, h)
+					ev.bits.clear(h)
+				}
+			}
+			if h == last {
+				break
+			}
+		}
+		for h, u := range ev.large {
+			if h < loProbe {
+				if _, hEnd := clampUnitSpan(h, u); hEnd >= first {
+					delete(ev.large, h)
+					delete(ev.spans, h)
+					ev.bits.clear(h)
+				}
+			}
+		}
+		return
+	}
+	for h, u := range ev.spans {
+		if h <= last {
+			if _, hEnd := clampUnitSpan(h, u); hEnd >= first {
 				delete(ev.spans, h)
 				delete(ev.large, h)
 				ev.bits.clear(h)
 			}
 		}
 	}
-	for h, u := range ev.large {
-		if pid >= h && uint64(pid-h) < uint64(u) {
-			delete(ev.large, h)
-			delete(ev.spans, h)
-			ev.bits.clear(h)
-		}
+}
+
+func (ev *extentVerified) clearRange(first node.UnitID, n int) {
+	if n <= 0 || !ev.hasAny.Load() {
+		return
 	}
+	ev.mu.Lock()
+	ev.clearRangeLocked(first, n)
 	ev.mu.Unlock()
+}
+
+func (ev *extentVerified) clearUnit(pid node.UnitID) {
+	ev.clearRange(pid, 1)
 }
 
 func (ev *extentVerified) reset() {
@@ -204,6 +302,7 @@ func (ev *extentVerified) reset() {
 	clear(ev.spans)
 	clear(ev.large)
 	ev.bits.clearAll()
+	ev.hasAny.Store(false)
 	ev.mu.Unlock()
 }
 
@@ -235,10 +334,16 @@ func (p *Pager) hasOpenWindowBefore(limit int) bool {
 	return false
 }
 
-func (p *Pager) clearVerifiedUnitsLocked(dirty map[node.UnitID][]byte) {
-	for id := range dirty {
-		p.pageVerified.clearUnit(id)
-		p.runVerified.clearUnit(id)
+func (p *Pager) clearVerifiedAllocsLocked(allocs []batchAlloc) {
+	for _, a := range allocs {
+		p.pageVerified.clearRange(a.first, a.n)
+	}
+	if p.runVerified.hasAny.Load() {
+		p.runVerified.mu.Lock()
+		for _, a := range allocs {
+			p.runVerified.clearRangeLocked(a.first, a.n)
+		}
+		p.runVerified.mu.Unlock()
 	}
 }
 
